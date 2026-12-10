@@ -4,6 +4,7 @@ use std::{
 };
 
 use nara_core::Vec2;
+use nara_render_data::SkinWeight2d;
 use nara_render_data::mesh2d::{MAX_MESH2D_VERTICES, Mesh2dAsset, Mesh2dError};
 
 const WHITE: [f32; 4] = [1.0; 4];
@@ -56,10 +57,10 @@ fn cooked_geometry_round_trips_and_rejects_invalid_values() {
         Err(Mesh2dError::InvalidCooked(_))
     ));
     let mut wrong_version = cooked.clone();
-    wrong_version[4] = 2;
+    wrong_version[4] = 3;
     assert!(matches!(
         Mesh2dAsset::from_cooked(&wrong_version),
-        Err(Mesh2dError::UnsupportedVersion(2))
+        Err(Mesh2dError::UnsupportedVersion(3))
     ));
     let mut wrong_count = cooked.clone();
     wrong_count[6..10].copy_from_slice(&(MAX_MESH2D_VERTICES as u32 + 1).to_le_bytes());
@@ -102,6 +103,59 @@ fn cooked_geometry_rejects_the_first_invalid_vertex_or_index_before_allocating()
     assert!(matches!(
         reject(&wrong_index),
         Mesh2dError::InvalidIndex { index: 4 }
+    ));
+}
+
+#[test]
+fn weighted_nms2_round_trips_and_validates_before_allocating() {
+    let quad = Mesh2dAsset::quad(Vec2::ONE, WHITE).unwrap();
+    let v1 = quad.encode_cooked().unwrap();
+    let weights = vec![
+        SkinWeight2d::rigid(0),
+        SkinWeight2d {
+            joints: [0, 4, u16::MAX, 0],
+            weights: [0.25, 0.75, 0.0, 0.0],
+        },
+        SkinWeight2d::rigid(4),
+        SkinWeight2d::rigid(2),
+    ];
+    let construct = |weights| {
+        Mesh2dAsset::new_skinned(quad.vertices().to_vec(), quad.indices().to_vec(), weights)
+    };
+    let weighted = construct(weights.clone()).unwrap();
+    assert_eq!(weighted.required_joint_count(), 5);
+    let v2 = weighted.encode_cooked().unwrap();
+    assert_eq!(&v2[..6], b"NMS2\x02\0");
+    assert_eq!(&v2[6..v1.len()], &v1[6..]);
+    let decoded = Mesh2dAsset::from_cooked(&v2).unwrap();
+    assert_eq!(decoded.skin_weights(), Some(weights.as_slice()));
+    assert_eq!(decoded.encode_cooked().unwrap(), v2);
+    assert_eq!(Mesh2dAsset::from_cooked(&v1).unwrap().skin_weights(), None);
+    assert!(matches!(
+        construct(weights[..3].to_vec()),
+        Err(Mesh2dError::SkinWeightCount { .. })
+    ));
+    for invalid in [[0.0; 4], [f32::NAN, 0.0, 0.0, 0.0], [1.25, -0.25, 0.0, 0.0]] {
+        let mut bad = weights.clone();
+        bad[3].weights = invalid;
+        assert!(matches!(
+            construct(bad),
+            Err(Mesh2dError::InvalidSkinWeight { vertex: 3 })
+        ));
+    }
+
+    assert!(Mesh2dAsset::from_cooked(&v2[..v2.len() - 1]).is_err());
+    let mut bad = v2;
+    bad[v1.len() + 8..v1.len() + 12].copy_from_slice(&f32::INFINITY.to_le_bytes());
+    let (error, allocations) = DECODE_ALLOCATIONS.with(|allocations| {
+        allocations.set(Some(0));
+        let error = Mesh2dAsset::from_cooked(&bad).unwrap_err();
+        (error, allocations.take().unwrap())
+    });
+    assert_eq!(allocations, 0);
+    assert!(matches!(
+        error,
+        Mesh2dError::InvalidSkinWeight { vertex: 0 }
     ));
 }
 
@@ -169,8 +223,8 @@ fn importer_emits_the_canonical_mesh_product() {
     let asset = Mesh2dAsset::from_ron(SOURCE).unwrap();
     assert_eq!(asset.bounds_max(), Vec2::new(2.0, 3.0));
     assert!(matches!(
-        Mesh2dAsset::from_ron(&SOURCE.replace("version: 1", "version: 2")),
-        Err(Mesh2dError::UnsupportedVersion(2))
+        Mesh2dAsset::from_ron(&SOURCE.replace("version: 1", "version: 3")),
+        Err(Mesh2dError::UnsupportedVersion(3))
     ));
     let mut registry = ImporterRegistry::new();
     register_mesh2d_importer(&mut registry).unwrap();
@@ -183,6 +237,22 @@ fn importer_emits_the_canonical_mesh_product() {
         .unwrap();
     assert_eq!(bundle.primary().kind, NpakEntryKind::Mesh2d);
     assert_eq!(bundle.primary().bytes, asset.encode_cooked().unwrap());
+}
+
+#[cfg(feature = "authoring")]
+#[test]
+fn weighted_mesh_source_emits_the_v2_payload() {
+    let source = SOURCE.replace("version: 1", "version: 2").replace(
+        "indices: [0, 1, 2],",
+        "indices: [0, 1, 2], skin_weights: [\
+        (joints: (1, 0, 0, 0), weights: (1.0, 0.0, 0.0, 0.0)),\
+        (joints: (1, 0, 0, 0), weights: (0.5, 0.5, 0.0, 0.0)),\
+        (joints: (0, 0, 0, 0), weights: (1.0, 0.0, 0.0, 0.0))],",
+    );
+    let weighted = Mesh2dAsset::from_ron(&source).unwrap();
+    assert_eq!(weighted.required_joint_count(), 2);
+    assert_eq!(&weighted.encode_cooked().unwrap()[..6], b"NMS2\x02\0");
+    assert!(Mesh2dAsset::from_ron(&source.replace("version: 2", "version: 1")).is_err());
 }
 
 #[cfg(feature = "runtime")]

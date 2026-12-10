@@ -1,0 +1,233 @@
+use std::{
+    cell::{Cell, OnceCell},
+    rc::Rc,
+};
+
+use bytemuck::{Pod, Zeroable};
+use nara_core::{Affine2, Vec2};
+use nara_render_core::gpu::{
+    ComputeBindGroup, ComputeBinding, ComputeBuffer, ComputePassSpec, ComputePipelineSpec,
+    ComputeShader, GpuComputeGraph, GpuContext, WgpuRenderError,
+};
+use nara_render_data::{GpuParticleEmitter2d, GpuParticleSpawnShape2d};
+
+use crate::shader::builtin::GPU_PARTICLES_2D;
+
+const WORKGROUP: u32 = 64;
+pub(super) const LABEL: &str = "nara_gpu_particles_2d";
+
+pub(super) async fn compile(gpu: GpuContext) -> Result<Rc<[ComputeShader; 3]>, WgpuRenderError> {
+    let compile = async |entry_point| {
+        ComputePipelineSpec {
+            label: LABEL,
+            source: GPU_PARTICLES_2D,
+            entry_point,
+        }
+        .compile_async(&gpu)
+        .await
+    };
+    Ok(Rc::new([
+        compile("cs_advance").await?,
+        compile("cs_plan").await?,
+        compile("cs_compact").await?,
+    ]))
+}
+
+pub(super) struct EmitterGpu {
+    particles: ComputeBuffer,
+    alive: ComputeBuffer,
+    pub(super) indirect: ComputeBuffer,
+    pub(super) params: ComputeBuffer,
+    pub(super) graph: GpuComputeGraph,
+    pub(super) last_step: Cell<Option<u64>>,
+    draw_binding: OnceCell<wgpu::BindGroup>,
+}
+
+impl EmitterGpu {
+    pub(super) async fn create(
+        gpu: GpuContext,
+        shaders: Rc<[ComputeShader; 3]>,
+        capacity: u32,
+    ) -> Result<Rc<Self>, WgpuRenderError> {
+        use wgpu::BufferUsages as U;
+        let slots = u64::from(capacity);
+        let groups = capacity.div_ceil(WORKGROUP);
+        let buffer =
+            async |label, bytes, usage| ComputeBuffer::new_async(&gpu, label, bytes, usage).await;
+        let particles = buffer("nara_gpu_particles_2d_state", slots * 32, U::STORAGE).await?;
+        let alive = buffer("nara_gpu_particles_2d_alive", slots * 4, U::STORAGE).await?;
+        let indirect = buffer(
+            "nara_gpu_particles_2d_indirect",
+            32,
+            U::STORAGE | U::INDIRECT,
+        )
+        .await?;
+        let ranks = buffer(
+            "nara_gpu_particles_2d_ranks",
+            (slots + u64::from(groups)) * 4,
+            U::STORAGE,
+        )
+        .await?;
+        let params = buffer(
+            "nara_gpu_particles_2d_params",
+            size_of::<SimulationParams>() as u64,
+            U::UNIFORM | U::COPY_DST,
+        )
+        .await?;
+
+        let storage = |binding, buffer| ComputeBinding::StorageBuffer {
+            binding,
+            buffer,
+            read_only: false,
+        };
+        let uniform = ComputeBinding::UniformBuffer {
+            binding: 0,
+            buffer: &params,
+        };
+        let particle_binding = storage(1, &particles);
+        let alive_binding = storage(2, &alive);
+        let args = storage(3, &indirect);
+        let ranks = storage(4, &ranks);
+        let advance = [uniform, particle_binding, ranks];
+        let plan = [uniform, args, ranks];
+        let compact = [uniform, particle_binding, alive_binding, args, ranks];
+        let passes: [(&str, &[_], u32); 3] = [
+            ("nara_gpu_particles_2d_advance", &advance, groups),
+            ("nara_gpu_particles_2d_plan", &plan, 1),
+            ("nara_gpu_particles_2d_compact", &compact, groups),
+        ];
+        let mut graph = GpuComputeGraph::new();
+        for (pipeline, (label, bindings, x)) in shaders.iter().zip(passes) {
+            graph
+                .add_pass_async(
+                    &gpu,
+                    ComputePassSpec {
+                        label,
+                        pipeline,
+                        bind_groups: &[ComputeBindGroup { group: 0, bindings }],
+                        workgroups: [x, 1, 1],
+                    },
+                )
+                .await?;
+        }
+        Ok(Rc::new(Self {
+            particles,
+            alive,
+            indirect,
+            params,
+            graph,
+            last_step: Cell::default(),
+            draw_binding: OnceCell::new(),
+        }))
+    }
+
+    pub(super) fn draw_binding(
+        &self,
+        device: &wgpu::Device,
+        layout: &wgpu::BindGroupLayout,
+    ) -> wgpu::BindGroup {
+        self.draw_binding
+            .get_or_init(|| {
+                device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some(LABEL),
+                    layout,
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: self.particles.buffer().as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: self.alive.buffer().as_entire_binding(),
+                        },
+                    ],
+                })
+            })
+            .clone()
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+pub(super) struct SimulationParams {
+    spawn_axes: [f32; 4],
+    origin_shape: [f32; 4],
+    speed_lifetime: [f32; 4],
+    direction_forces: [f32; 4],
+    gravity_drag_dt: [f32; 4],
+    emission: [f32; 4],
+    counts: [u32; 4],
+    modes: [u32; 4],
+}
+
+impl SimulationParams {
+    pub(super) fn new(value: GpuParticleEmitter2d, transform: Affine2, dt: f32) -> Self {
+        let transform = if value.local_space {
+            Affine2::IDENTITY
+        } else {
+            transform
+        };
+        let (shape, extents) = match value.shape {
+            GpuParticleSpawnShape2d::Point => (0, Vec2::ZERO),
+            GpuParticleSpawnShape2d::Circle { radius, ring_only } => {
+                (1 + u32::from(ring_only), Vec2::splat(nonnegative(radius)))
+            }
+            GpuParticleSpawnShape2d::Box { half_extents } => (3, sane_vec(half_extents).abs()),
+            GpuParticleSpawnShape2d::Edge { half_length } => {
+                (4, Vec2::new(nonnegative(half_length), 0.0))
+            }
+        };
+        let speed = [nonnegative(value.speed_min), nonnegative(value.speed_max)];
+        let life = [value.lifetime_min, value.lifetime_max]
+            .map(|life| nonnegative(life).clamp(0.001, 3600.0));
+        let direction = sane_vec(value.direction).normalize_or(Vec2::Y);
+        let gravity = sane_vec(value.gravity);
+        let capacity = value.capacity();
+        Self {
+            spawn_axes: transform.matrix2.to_cols_array(),
+            origin_shape: [
+                transform.translation.x,
+                transform.translation.y,
+                extents.x,
+                extents.y,
+            ],
+            speed_lifetime: [
+                speed[0].min(speed[1]),
+                speed[0].max(speed[1]),
+                life[0].min(life[1]),
+                life[0].max(life[1]),
+            ],
+            direction_forces: [
+                direction.y.atan2(direction.x),
+                nonnegative(value.spread_radians).min(std::f32::consts::TAU),
+                sane(value.radial_accel),
+                sane(value.tangential_accel),
+            ],
+            gravity_drag_dt: [gravity.x, gravity.y, nonnegative(value.drag), dt],
+            emission: [nonnegative(value.emission_rate), 0.0, 0.0, 0.0],
+            counts: [
+                capacity,
+                capacity.div_ceil(WORKGROUP),
+                value.seed,
+                value.burst_count.min(capacity),
+            ],
+            modes: [shape, u32::from(value.one_shot), 0, 0],
+        }
+    }
+}
+
+fn sane_vec(value: Vec2) -> Vec2 {
+    Vec2::from_array(value.to_array().map(sane))
+}
+
+pub(super) fn nonnegative(value: f32) -> f32 {
+    sane(value).max(0.0)
+}
+
+fn sane(value: f32) -> f32 {
+    if value.is_finite() {
+        value.clamp(-1.0e6, 1.0e6)
+    } else {
+        0.0
+    }
+}

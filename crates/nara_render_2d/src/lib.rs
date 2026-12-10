@@ -34,9 +34,13 @@ pub mod trail;
 
 #[cfg(feature = "runtime")]
 pub use camera::{CAMERA_2D_PLUGIN_ID, Camera2d, Camera2dPlugin};
+#[cfg(all(feature = "sprite-render", feature = "wgpu"))]
+pub use gpu::GpuParticleEmitterState2d;
 pub use nara_render_data::{
-    Aabb2d, CanvasBlendMode2d, CanvasGroup2d, ClipMask2d, MultiMesh2d, MultiMesh2dInstance,
-    MultiMesh2dInstances, MultiMesh2dInstancesError, Pickable2d, RenderLayers, Trail2d,
+    Aabb2d, Bone2d, CanvasBlendMode2d, CanvasGroup2d, ClipMask2d, GpuParticleEmitter2d,
+    GpuParticleSpawnShape2d, MAX_GPU_PARTICLES_PER_EMITTER_2D, MeshSkin2d, MultiMesh2d,
+    MultiMesh2dInstance, MultiMesh2dInstances, MultiMesh2dInstancesError, Pickable2d, RenderLayers,
+    Skeleton2d, SkeletonEntity2d, SkinWeight2d, Trail2d,
 };
 #[cfg(feature = "sprites")]
 pub use picking::{PointerPickEvent2d, RayPick2d, pick_2d};

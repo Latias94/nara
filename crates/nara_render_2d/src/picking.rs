@@ -120,7 +120,7 @@ mod plugin {
     use crate::{
         camera::{CameraLayers2d, parallax::ParallaxScene},
         mesh_picking::{self, MeshPickItem},
-        mesh2d::Mesh2dAsset,
+        mesh2d::{Mesh2dAsset, skin::SkinScene},
         sprite::Sprite,
     };
 
@@ -220,6 +220,7 @@ mod plugin {
         sprites: PickableSpriteQuery<'w, 's>,
         meshes: Query<'w, 's, MeshPickItem<'static>, With<Pickable2d>>,
         mesh_assets: Option<Res<'w, Assets<Mesh2dAsset>>>,
+        skin_scene: SkinScene<'w, 's>,
         parents: Query<'w, 's, &'static ChildOf, Allow<Disabled>>,
         children: Query<'w, 's, &'static Children, Allow<Disabled>>,
         entities: &'w Entities,
@@ -344,6 +345,7 @@ mod plugin {
                             .placement(entity, projected.mapping)
                             .map(|pose| pose.presented)
                     },
+                    |entity, host, mesh| self.skin_scene.palette(entity, host, mesh),
                 )
             });
             sprite_hits

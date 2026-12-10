@@ -97,6 +97,7 @@ impl Plugin for SpriteRenderPlugin {
         {
             use nara_render_core::gpu::{GpuDeviceRequirements, RenderPassRegistry};
             subtrees::install(app)?;
+            crate::gpu::install_gpu_particles(app)?;
             app.add_systems(
                 CoreStage::Extract,
                 subtrees::extract_subtrees.after(RenderExtractSet::Views),

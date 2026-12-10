@@ -14,7 +14,7 @@ use nara_render_core::{
 
 use crate::{
     mesh_picking,
-    mesh2d::Mesh2dAsset,
+    mesh2d::{Mesh2dAsset, skin::SkinPalette},
     picking::{PointerPickEvent2d, in_viewport},
 };
 use nara_render_data::RenderLayers;
@@ -65,6 +65,7 @@ pub(crate) struct PickMesh2d {
     pub(crate) geometry: Mesh2dAsset,
     pub(crate) affine: Affine2,
     pub(crate) layers: RenderLayers,
+    pub(crate) palette: Option<SkinPalette>,
 }
 
 pub(crate) enum PresentedPick2d {
@@ -89,7 +90,8 @@ impl PresentedPick2d {
                     mapping.world_vector_to_clip(mesh.affine.matrix2.y_axis),
                     mapping.world_to_clip(mesh.affine.translation),
                 );
-                layers.intersects(mesh.layers) && mesh_picking::hit(&mesh.geometry, affine, clip)
+                layers.intersects(mesh.layers)
+                    && mesh_picking::hit(&mesh.geometry, affine, clip, mesh.palette.as_deref())
             }
         }
     }

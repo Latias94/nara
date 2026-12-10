@@ -15,6 +15,7 @@ mod canvas_group_2d;
 mod components2d;
 mod components3d;
 pub mod geometry;
+mod gpu_particles2d;
 pub mod gpu_particles3d;
 mod heightfield_sources;
 mod layers;
@@ -33,6 +34,7 @@ mod post_process3d;
 mod projection3d;
 mod reflection_capture3d;
 pub mod retarget3d;
+mod skeleton2d;
 mod skin3d;
 mod sprite;
 pub mod virtual_camera3d;
@@ -46,6 +48,9 @@ pub use audio_occlusion3d::AudioOcclusionProbe3d;
 pub use auto_exposure3d::AutoExposure3d;
 pub use camera_blend::CameraBlendState;
 pub use canvas_group_2d::{CanvasBlendMode2d, CanvasGroup2d, ClipMask2d};
+pub use gpu_particles2d::{
+    GpuParticleEmitter2d, GpuParticleSpawnShape2d, MAX_GPU_PARTICLES_PER_EMITTER_2D,
+};
 pub use gpu_particles3d::{GpuParticleEmitter3d, GpuParticleSpawnShape3d, VfxBlendMode};
 pub use heightfield_sources::{FoliageField3dSource, Terrain3dSource, TerrainLayer3d};
 pub use lightmap3d::{
@@ -77,6 +82,7 @@ pub use reflection_capture3d::{
 pub use retarget3d::{
     AnimationRetargetMap, BoneRetargetRule, HumanoidBone, RetargetRootMotion, RetargetTwist,
 };
+pub use skeleton2d::{Bone2d, MeshSkin2d, Skeleton2d, SkeletonEntity2d, SkinWeight2d};
 pub use skin3d::{MeshSkin3d, MeshSkinError};
 pub use volumetric_fog3d::{
     FogGridDimensions, FogVolume3d, FogVolumeBlend3d, FogVolumeShape3d, VolumetricFog3d,
@@ -144,7 +150,11 @@ macro_rules! render_components {
             CameraShake2d,
             CameraShake3d,
             ParticleEmitter2d,
+            GpuParticleEmitter2d,
             Mesh2dSource,
+            Skeleton2d,
+            Bone2d,
+            MeshSkin2d,
             LodGroup3d,
             LodSettings3d,
             Outline3d,

@@ -1,20 +1,37 @@
 use nara_core::Vec2;
 
-use super::{Mesh2dAsset, Mesh2dError, Mesh2dVertex, validate_counts, validate_geometry};
+use super::{
+    Mesh2dAsset, Mesh2dError, Mesh2dVertex, SkinWeight2d, SkinWeights, validate_counts,
+    validate_geometry, validate_weights,
+};
 
 const MAGIC: &[u8; 4] = b"NMS2";
 pub(super) const VERSION: u16 = 1;
+pub(super) const SKINNED_VERSION: u16 = 2;
 const HEADER_BYTES: usize = 14;
 const VERTEX_BYTES: usize = 32;
+const WEIGHT_BYTES: usize = 24;
 
 impl Mesh2dAsset {
     /// Writes NMS2 v1 as magic, `u16` version, `u32` vertex and index counts, vertices
-    /// (XY, UV, RGBA as eight `f32`s), and `u32` indices. All numbers are little-endian.
+    /// (XY, UV, RGBA as eight `f32`s), and `u32` indices. Weighted geometry uses v2 and
+    /// appends four `u16` joint indices and four `f32` weights per vertex. All numbers are
+    /// little-endian.
     pub fn encode_cooked(&self) -> Result<Vec<u8>, Mesh2dError> {
+        let skin = self.skin_weights();
         let mut bytes = Vec::new();
-        bytes.try_reserve_exact(payload_len(self.vertices().len(), self.indices().len()))?;
+        bytes.try_reserve_exact(payload_len(
+            self.vertices().len(),
+            self.indices().len(),
+            skin.is_some(),
+        ))?;
         bytes.extend_from_slice(MAGIC);
-        bytes.extend_from_slice(&VERSION.to_le_bytes());
+        let version = if skin.is_some() {
+            SKINNED_VERSION
+        } else {
+            VERSION
+        };
+        bytes.extend_from_slice(&version.to_le_bytes());
         bytes.extend_from_slice(&(self.vertices().len() as u32).to_le_bytes());
         bytes.extend_from_slice(&(self.indices().len() as u32).to_le_bytes());
         for vertex in self.vertices() {
@@ -31,6 +48,16 @@ impl Mesh2dAsset {
         for index in self.indices() {
             bytes.extend_from_slice(&index.to_le_bytes());
         }
+        if let Some(skin) = skin {
+            for weight in skin {
+                for joint in weight.joints {
+                    bytes.extend_from_slice(&joint.to_le_bytes());
+                }
+                for value in weight.weights {
+                    bytes.extend_from_slice(&value.to_le_bytes());
+                }
+            }
+        }
         Ok(bytes)
     }
 
@@ -42,9 +69,11 @@ impl Mesh2dAsset {
             return Err(Mesh2dError::InvalidCooked("incorrect magic"));
         }
         let version = u16::from_le_bytes([header[4], header[5]]);
-        if version != VERSION {
-            return Err(Mesh2dError::UnsupportedVersion(version));
-        }
+        let skinned = match version {
+            VERSION => false,
+            SKINNED_VERSION => true,
+            _ => return Err(Mesh2dError::UnsupportedVersion(version)),
+        };
         let [vertex_count, index_count] = std::array::from_fn(|index| {
             let offset = 6 + index * 4;
             u32::from_le_bytes(
@@ -54,17 +83,31 @@ impl Mesh2dAsset {
             ) as usize
         });
         validate_counts(vertex_count, index_count)?;
-        if bytes.len() != payload_len(vertex_count, index_count) {
+        if bytes.len() != payload_len(vertex_count, index_count, skinned) {
             return Err(Mesh2dError::InvalidCooked("incorrect mesh data length"));
         }
-        let (vertices, indices) = body.split_at(vertex_count * VERTEX_BYTES);
+        let (vertices, rest) = body.split_at(vertex_count * VERTEX_BYTES);
+        let (indices, weights) = rest.split_at(index_count * size_of::<u32>());
         let vertices = vertices.as_chunks::<VERTEX_BYTES>().0;
         let indices = indices.as_chunks::<4>().0;
+        let weights = weights.as_chunks::<WEIGHT_BYTES>().0;
         let bounds = validate_geometry(
             vertices.iter().map(decode_vertex),
             indices.iter().copied().map(u32::from_le_bytes),
             vertex_count,
         )?;
+        let skin = if skinned {
+            let joint_count = validate_weights(weights.iter().map(decode_weight))?;
+            let mut decoded_weights = Vec::new();
+            decoded_weights.try_reserve_exact(vertex_count)?;
+            decoded_weights.extend(weights.iter().map(decode_weight));
+            Some(SkinWeights {
+                vertices: decoded_weights,
+                joint_count,
+            })
+        } else {
+            None
+        };
         let mut decoded_vertices = Vec::new();
         decoded_vertices.try_reserve_exact(vertex_count)?;
         decoded_vertices.extend(vertices.iter().map(decode_vertex));
@@ -75,6 +118,7 @@ impl Mesh2dAsset {
             decoded_vertices,
             decoded_indices,
             bounds,
+            skin,
         ))
     }
 }
@@ -95,6 +139,17 @@ fn decode_vertex(vertex: &[u8; VERTEX_BYTES]) -> Mesh2dVertex {
     }
 }
 
-fn payload_len(vertices: usize, indices: usize) -> usize {
-    HEADER_BYTES + vertices * VERTEX_BYTES + indices * size_of::<u32>()
+fn decode_weight(weight: &[u8; WEIGHT_BYTES]) -> SkinWeight2d {
+    let (joints, weights) = weight.split_at(8);
+    let joints = joints.as_chunks::<2>().0;
+    let weights = weights.as_chunks::<4>().0;
+    SkinWeight2d {
+        joints: std::array::from_fn(|i| u16::from_le_bytes(joints[i])),
+        weights: std::array::from_fn(|i| f32::from_le_bytes(weights[i])),
+    }
+}
+
+fn payload_len(vertices: usize, indices: usize, skinned: bool) -> usize {
+    let stride = VERTEX_BYTES + usize::from(skinned) * WEIGHT_BYTES;
+    HEADER_BYTES + vertices * stride + indices * size_of::<u32>()
 }

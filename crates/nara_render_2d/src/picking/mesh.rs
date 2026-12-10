@@ -7,7 +7,10 @@ use nara_scene::spatial::{GlobalTransform2d, InheritedVisibility};
 
 use crate::{
     camera::{CameraLayers2d, parallax},
-    mesh2d::{Mesh2d, Mesh2dAsset},
+    mesh2d::{
+        Mesh2d, Mesh2dAsset,
+        skin::{SkinPalette, world_palette},
+    },
     picking::hierarchy_order,
     sprite::PainterOrder,
 };
@@ -57,7 +60,14 @@ pub(crate) fn pick_mesh(
         .iter(world)
         .filter_map(|(entity, mesh, global)| {
             let item = (entity, mesh, global, world.get(entity), world.get(entity));
-            hit_order(meshes, item, position, layers, &translation)
+            hit_order(
+                meshes,
+                item,
+                position,
+                layers,
+                &translation,
+                |entity, host, mesh| world_palette(world, entity, host, mesh),
+            )
         })
         .max_by(
             |(left_entity, left), (right_entity, right): &(Entity, PainterOrder)| {
@@ -74,6 +84,7 @@ pub(crate) fn hit_order(
     position: Vec2,
     layers: RenderLayers,
     translation: impl FnOnce(Entity) -> Option<Vec2>,
+    pose: impl FnOnce(Entity, Affine2, &Mesh2dAsset) -> Option<SkinPalette>,
 ) -> Option<(Entity, PainterOrder)> {
     if visibility.is_some_and(|visibility| !visibility.get())
         || !layers.intersects(rendered_layers.copied().unwrap_or_default())
@@ -83,13 +94,24 @@ pub(crate) fn hit_order(
     }
     let order = instance.painter_order(global)?;
     let mut affine = global.affine();
+    let mesh = meshes.get(instance.mesh)?;
+    let palette = if mesh.skin_weights().is_some() {
+        Some(pose(entity, affine, mesh)?)
+    } else {
+        None
+    };
     if let Some(translation) = translation(entity) {
         affine.translation = translation;
     }
-    hit(meshes.get(instance.mesh)?, affine, position).then_some((entity, order))
+    hit(mesh, affine, position, palette.as_deref()).then_some((entity, order))
 }
 
-pub(crate) fn hit(mesh: &Mesh2dAsset, affine: Affine2, point: Vec2) -> bool {
+pub(crate) fn hit(
+    mesh: &Mesh2dAsset,
+    affine: Affine2,
+    point: Vec2,
+    palette: Option<&[Affine2]>,
+) -> bool {
     let x = affine.matrix2.x_axis.as_dvec2();
     let y = affine.matrix2.y_axis.as_dvec2();
     let determinant = x.perp_dot(y);
@@ -100,13 +122,33 @@ pub(crate) fn hit(mesh: &Mesh2dAsset, affine: Affine2, point: Vec2) -> bool {
     let mut local = Vec2::ZERO.as_dvec2();
     local.x = relative.perp_dot(y) / determinant;
     local.y = x.perp_dot(relative) / determinant;
-    if !(local.cmpge(mesh.bounds_min().as_dvec2()) & local.cmple(mesh.bounds_max().as_dvec2()))
-        .all()
+    if palette.is_none()
+        && !(local.cmpge(mesh.bounds_min().as_dvec2()) & local.cmple(mesh.bounds_max().as_dvec2()))
+            .all()
     {
         return false;
     }
+    let skin = mesh.skin_weights().zip(palette);
+    let point_at = |index: u32| {
+        let index = index as usize;
+        let position = mesh.vertices()[index].position;
+        skin.map_or(position, |(weights, palette)| {
+            let weights = weights[index];
+            let total = weights.weights.iter().sum::<f32>();
+            weights
+                .joints
+                .into_iter()
+                .zip(weights.weights)
+                .filter(|&(_, weight)| weight > 0.0)
+                .map(|(joint, weight)| {
+                    palette[usize::from(joint)].transform_point2(position) * (weight / total)
+                })
+                .sum()
+        })
+        .as_dvec2()
+    };
     mesh.indices().as_chunks::<3>().0.iter().any(|triangle| {
-        let [a, b, c] = triangle.map(|index| mesh.vertices()[index as usize].position.as_dvec2());
+        let [a, b, c] = triangle.map(point_at);
         let ab = b - a;
         let ac = c - a;
         let area = ab.perp_dot(ac);

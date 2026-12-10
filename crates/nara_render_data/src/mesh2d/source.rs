@@ -8,8 +8,8 @@ use nara_core::Vec2;
 use serde::{Deserialize, Deserializer, de};
 
 use super::{
-    MAX_MESH2D_INDICES, MAX_MESH2D_VERTICES, Mesh2dAsset, Mesh2dError, Mesh2dVertex,
-    cooked::VERSION,
+    MAX_MESH2D_INDICES, MAX_MESH2D_VERTICES, Mesh2dAsset, Mesh2dError, Mesh2dVertex, SkinWeight2d,
+    cooked::{SKINNED_VERSION, VERSION},
 };
 
 pub const MAX_MESH2D_SOURCE_BYTES: usize = 64 * 1024 * 1024;
@@ -22,6 +22,11 @@ pub struct Mesh2dSourceDocument {
     pub vertices: Vec<Mesh2dVertex>,
     #[serde(deserialize_with = "bounded_list::<_, _, MAX_MESH2D_INDICES>")]
     pub indices: Vec<u32>,
+    #[serde(
+        default,
+        deserialize_with = "bounded_list::<_, _, MAX_MESH2D_VERTICES>"
+    )]
+    pub skin_weights: Vec<SkinWeight2d>,
 }
 
 impl Mesh2dSourceDocument {
@@ -30,13 +35,28 @@ impl Mesh2dSourceDocument {
             return Err(Mesh2dError::SourceTooLarge);
         }
         let document: Self = ron::from_str(std::str::from_utf8(bytes)?)?;
-        validate_version(document.version)?;
+        document.validate_version()?;
         Ok(document)
     }
 
     pub fn into_asset(self) -> Result<Mesh2dAsset, Mesh2dError> {
-        validate_version(self.version)?;
-        Mesh2dAsset::new(self.vertices, self.indices)
+        self.validate_version()?;
+        if self.version == SKINNED_VERSION {
+            Mesh2dAsset::new_skinned(self.vertices, self.indices, self.skin_weights)
+        } else {
+            Mesh2dAsset::new(self.vertices, self.indices)
+        }
+    }
+
+    fn validate_version(&self) -> Result<(), Mesh2dError> {
+        match self.version {
+            VERSION if self.skin_weights.is_empty() => Ok(()),
+            VERSION => Err(Mesh2dError::InvalidGeometry(
+                "skin weights require mesh version 2",
+            )),
+            SKINNED_VERSION => Ok(()),
+            version => Err(Mesh2dError::UnsupportedVersion(version)),
+        }
     }
 }
 
@@ -49,7 +69,7 @@ impl Mesh2dAsset {
 pub fn register_mesh2d_importer(registry: &mut ImporterRegistry) -> Result<(), ImportError> {
     registry.register_limited_path_independent_adapter_with_extensions(
         MESH_2D_IMPORTER,
-        "nara.mesh2d.nms2.v1",
+        "nara.mesh2d.nms2.v2",
         MAX_MESH2D_SOURCE_BYTES,
         MESH_2D_EXTENSIONS,
         |bytes, context| {
@@ -66,13 +86,6 @@ pub fn register_mesh2d_importer(registry: &mut ImporterRegistry) -> Result<(), I
             ImportedBundle::new(primary, Vec::new())
         },
     )
-}
-
-fn validate_version(version: u16) -> Result<(), Mesh2dError> {
-    if version != VERSION {
-        return Err(Mesh2dError::UnsupportedVersion(version));
-    }
-    Ok(())
 }
 
 pub(super) fn vector<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec2, D::Error> {
