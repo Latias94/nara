@@ -22,8 +22,10 @@ fn reproject_scatter(relative: vec3f, current: vec4f) -> vec4f {
         return current;
     }
     let previous = textureSampleLevel(previous_scatter, trilinear, uvw, 0.0);
-    // Reject across a change in medium density, including reprojection from vacuum.
-    // Current empty cells skip history entirely so a moving emitter leaves no fog in vacuum.
+    // Check radiance too so a purely emissive volume can enter or leave vacuum.
+    if all(previous == vec4f(0.0)) {
+        return current;
+    }
     let difference = abs(previous.a - current.a) / max(max(previous.a, current.a), 1.0e-6);
     let weight = fog.temporal.z * (1.0 - smoothstep(0.25, 0.85, difference));
     return mix(current, previous, weight);
@@ -37,7 +39,7 @@ fn cs_main(@builtin(global_invocation_id) thread: vec3u) {
     let ray = fog_ray(fog, froxel_uv(fog, thread.xy));
     let path_per_metre = length(ray.per_metre);
     var accumulated = vec3f(0.0);
-    var transmittance = 1.0;
+    var accumulated_depth = 0.0;
     var start = fog.distance.x;
     for (var z = 0u; z < fog.grid.z; z += 1u) {
         let cell = vec3u(thread.xy, z);
@@ -56,9 +58,9 @@ fn cs_main(@builtin(global_invocation_id) thread: vec3u) {
         if optical_depth > 1.0e-3 {
             source_weight = (1.0 - step_transmittance) / sample.a;
         }
-        accumulated += transmittance * sample.rgb * source_weight;
-        transmittance *= step_transmittance;
-        textureStore(integrated, cell, vec4f(min(accumulated, vec3f(HALF_FLOAT_MAX)), transmittance));
+        accumulated += exp(-accumulated_depth) * sample.rgb * source_weight;
+        accumulated_depth += optical_depth;
+        textureStore(integrated, cell, min(vec4f(accumulated, accumulated_depth), vec4f(HALF_FLOAT_MAX)));
         start = end;
     }
 }

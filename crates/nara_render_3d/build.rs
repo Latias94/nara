@@ -42,6 +42,7 @@ const SHADERS: &[BuiltinShader] = &[
     BuiltinShader::stock("PBR_HIZ", "pbr::hiz"),
     BuiltinShader::stock("PBR_CULL", "pbr::cull"),
     BuiltinShader::stock("GTAO", "pbr::gtao"),
+    BuiltinShader::stock("SSR_RESOLVE", "pbr::reflectance_resolve"),
     BuiltinShader::stock("MOTION_FULLSCREEN", "pbr::motion_fullscreen"),
     BuiltinShader {
         features: &[
@@ -100,21 +101,45 @@ fn main() -> Result<(), Box<dyn Error>> {
         .split_once("// Material replay declarations.")
         .ok_or("missing material replay declarations")?;
     fs::write(out.join("motion_material.txt"), format!("{view}\n{replay}"))?;
-    let reflectance = core_shaders.join("post/reflectance_mesh.wesl");
-    let packing = core_shaders.join("post/surface_reflectance.wesl");
-    println!("cargo:rerun-if-changed={}", reflectance.display());
-    println!("cargo:rerun-if-changed={}", packing.display());
-    let source = fs::read_to_string(reflectance)?;
-    let (_, replay) = source
-        .split_once("// Material replay declarations.")
-        .ok_or("missing reflectance replay declarations")?;
-    let source = fs::read_to_string(packing)?;
-    let (encoder, _) = source
-        .split_once("// Decode for screen-space reflections.")
-        .ok_or("missing reflectance encoder")?;
+    // Keep the stock material base stable for previously cooked shader products.
+    let lut = core_shaders.join("pbr/froxel_lut.wesl");
+    println!("cargo:rerun-if-changed={}", lut.display());
+    let lut = fs::read_to_string(lut)?;
+    let (surface_view, transparent) = include_str!("shaders/pbr/surface_view.wesl")
+        .split_once("// Transparent mesh entry points.")
+        .ok_or("missing transparent mesh declarations")?;
+    let surface_view = format!("{lut}\n{surface_view}");
     fs::write(
-        out.join("reflectance_material.txt"),
-        format!("{encoder}\n{replay}"),
+        out.join("transparent_material.txt"),
+        format!("{surface_view}{transparent}"),
     )?;
+    let reflectance = core_shaders.join("post/reflectance_mesh.wesl");
+    println!("cargo:rerun-if-changed={}", reflectance.display());
+    let source = fs::read_to_string(reflectance)?;
+    let (outputs, rest) = source
+        .split_once("// Full PBR layer attenuation.")
+        .ok_or("missing reflectance outputs")?;
+    let (full, rest) = rest
+        .split_once("// Lean PBR layer attenuation.")
+        .ok_or("missing full PBR replay")?;
+    let (lean, rest) = rest
+        .split_once("// Lit material replay.")
+        .ok_or("missing lean PBR replay")?;
+    let (lit, rest) = rest
+        .split_once("// Unlit material replay.")
+        .ok_or("missing lit replay")?;
+    let (unlit, entries) = rest
+        .split_once("// Material replay entry points.")
+        .ok_or("missing unlit replay")?;
+    for (tier, layers, value) in [
+        ("full", full, lit),
+        ("lean", lean, lit),
+        ("unlit", "", unlit),
+    ] {
+        fs::write(
+            out.join(format!("reflectance_{tier}.txt")),
+            format!("{surface_view}{outputs}{layers}{value}{entries}"),
+        )?;
+    }
     Ok(())
 }

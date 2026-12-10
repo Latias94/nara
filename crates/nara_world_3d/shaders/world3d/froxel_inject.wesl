@@ -25,7 +25,7 @@ struct Medium {
 const LUMA: vec3f = vec3f(0.2126, 0.7152, 0.0722);
 
 fn make_medium(density: f32, albedo: vec3f, emissive: vec3f, phase: f32) -> Medium {
-    let scattering = albedo * density;
+    let scattering = clamp(albedo, vec3f(0.0), vec3f(1.0)) * density;
     return Medium(scattering, density, emissive * density, dot(scattering, LUMA) * phase);
 }
 

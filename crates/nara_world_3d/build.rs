@@ -63,7 +63,12 @@ const SHADERS: &[BuiltinShader] = &[
     },
     BuiltinShader {
         capabilities: BuiltinCapabilities::Empty,
+        features: &[("FROXEL_MSAA", false)],
         ..BuiltinShader::stock("FROXEL_APPLY", "world3d::froxel_apply")
+    },
+    BuiltinShader {
+        features: &[("FROXEL_MSAA", true)],
+        ..BuiltinShader::stock("FROXEL_APPLY_MSAA", "world3d::froxel_apply")
     },
 ];
 

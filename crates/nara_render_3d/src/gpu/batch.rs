@@ -199,7 +199,7 @@ impl ViewDraws {
         &mut self,
         scene: &Scene,
         views: &[ExtractedView],
-        stages: [&[Box<dyn RenderFeature3d>]; 3],
+        stages: [&[Box<dyn RenderFeature3d>]; 4],
         (resolution, publish_csm): (u32, bool),
     ) -> bool {
         let mut active = false;
@@ -228,10 +228,11 @@ impl ViewDraws {
             let has_csm = batches
                 .cascades_for(scene, resolution, csm_consumer)
                 .is_some();
-            let [opaque, before, after] =
+            let [opaque, before, composite, after] =
                 stages.map(|features| StageNeeds::new(features, view, has_csm));
-            batches.feature_lighting = before.scene_lighting || after.scene_lighting;
-            active |= opaque.active || before.active || after.active;
+            batches.feature_lighting =
+                before.scene_lighting || composite.scene_lighting || after.scene_lighting;
+            active |= opaque.active || before.active || composite.active || after.active;
         }
         active
     }

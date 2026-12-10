@@ -1,3 +1,5 @@
+import package::pbr::froxel_lut::nara_surface_sample_fog;
+
 struct Params {
     view_proj: mat4x4f,
     inv_view_proj: mat4x4f,
@@ -16,7 +18,10 @@ struct Params {
     collision: vec4f, // Enabled, restitution, friction, soft fade distance.
     time_wind: vec4f, // Delta, elapsed, wind influence, camera exposure.
     counts: vec4u, // Capacity, total emissions, new emitter emissions, virtual frame.
-    control: vec4u, // Shape, seed, group count, reserved.
+    control: vec4u, // Shape, seed, group count, additive blend.
+    froxel_range: vec4f,
+    camera_origin: vec4f,
+    depth_axis: vec4f,
 }
 
 struct Particle {
@@ -47,6 +52,7 @@ struct Indirect {
 @group(0) @binding(5) var opaque_depth: texture_depth_2d;
 @group(0) @binding(6) var<storage, read> draw_particles: array<Particle>;
 @group(0) @binding(7) var<storage, read> draw_alive: array<u32>;
+@group(0) @binding(8) var froxel_lut: texture_storage_3d<rgba16float, read>;
 
 @compute @workgroup_size(1)
 fn cs_begin() {
@@ -265,5 +271,10 @@ struct Vertex {
     }
     let coverage = 1.0 - smoothstep(0.6, 1.0, length(input.uv));
     let alpha = input.color.a * coverage * fade;
-    return vec4f(input.color.rgb * (alpha * p.time_wind.w), alpha);
+    let uv = (input.position.xy - p.viewport.xy) / p.viewport.zw;
+    let distance = dot(input.world - p.camera_origin.xyz, p.depth_axis.xyz);
+    let fog = nara_surface_sample_fog(froxel_lut, uv, distance, p.froxel_range);
+    // Additive particles contribute only light attenuated along their own path.
+    let scatter = select(fog.rgb, vec3f(0.0), p.control.w != 0u);
+    return vec4f((input.color.rgb * fog.a + scatter) * (alpha * p.time_wind.w), alpha);
 }

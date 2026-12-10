@@ -12,5 +12,8 @@ pub use camera3d::{
     CameraShotOverrides3d, MsaaSamples, install_camera3d_extraction,
 };
 pub use material3d::{BaseColorRenderImage, StandardMaterial};
-pub use nara_render_data::Projection3d;
+pub use nara_render_data::{
+    DepthOfFieldSettings, FogGridDimensions, FogVolume3d, FogVolumeBlend3d, FogVolumeShape3d,
+    MotionBlurSettings, Projection3d, SsrSettings, TaaSettings, VolumetricFog3d,
+};
 pub use presented_meshes::{PresentedMeshDraw, PresentedMeshes3d, TargetMeshes, ViewDraws};

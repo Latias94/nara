@@ -41,7 +41,7 @@ fn henyey_greenstein(cosine: f32, g: f32) -> f32 {
     let world = relative + fog.origin_exposure.xyz;
     let pixel = fog.viewport.xy + uv * fog.viewport.zw;
     let sky = hemisphere_radiance(fog.sky_horizon.rgb, fog.sky_zenith.rgb, direction);
-    var incoming = fog.ambient_sky.rgb + min(view.ambient.rgb, vec3f(HALF_FLOAT_MAX)) + sky * fog.ambient_sky.w;
+    var incoming = fog.ambient_sky.rgb + view.ambient.rgb + sky * fog.ambient_sky.w;
     let rotation = shadow_rotation(pixel);
     // Fog samples are points in a medium, so they have no receiver normal or tangent plane.
     let point = vec3f(0.0);
@@ -67,7 +67,7 @@ fn henyey_greenstein(cosine: f32, g: f32) -> f32 {
             visibility *= cloud;
         }
         let phase = henyey_greenstein(dot(incident.xyz, direction), emission_phase.w);
-        incoming += min(light.radiance, vec3f(HALF_FLOAT_MAX)) * (incident.w * visibility * phase);
+        incoming += light.radiance * (incident.w * visibility * phase);
     }
 
     let radiance = medium_sample.rgb * incoming + emission_phase.rgb;

@@ -1,3 +1,5 @@
+import package::pbr::froxel_lut::{nara_surface_depth_slice, nara_surface_slice_depth};
+
 struct FogParameters {
     clip_to_relative: mat4x4f,
     relative_to_prev_clip: mat4x4f,
@@ -50,13 +52,11 @@ fn fog_ray(fog: FogParameters, uv: vec2f) -> FogRay {
 }
 
 fn slice_depth(fog: FogParameters, slice: f32) -> f32 {
-    let normalized = slice / f32(fog.grid.z);
-    return fog.distance.x * exp(pow(normalized, fog.distance.z) * fog.distance.w);
+    return nara_surface_slice_depth(fog.distance, f32(fog.grid.z), slice);
 }
 
 fn depth_slice(fog: FogParameters, depth: f32) -> f32 {
-    let normalized = clamp(log(depth / fog.distance.x) / fog.distance.w, 0.0, 1.0);
-    return f32(fog.grid.z) * pow(normalized, 1.0 / fog.distance.z);
+    return nara_surface_depth_slice(fog.distance, f32(fog.grid.z), depth);
 }
 
 fn froxel_position(fog: FogParameters, ray: FogRay, slice: u32) -> vec3f {

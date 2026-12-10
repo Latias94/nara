@@ -4,11 +4,12 @@ use nara_render_core::{
     graph::{PassId, ResourceId},
 };
 
-use crate::{MsaaSamples, Outline3d, Render3dShared, RenderFeature3d};
+use crate::{MsaaSamples, Outline3d, Render3dShared, RenderFeature3d, RenderFeature3dStage};
 
 use super::{
     DrawPass, Gpu3dPass, gtao, ibl, local_shadows, motion, msaa,
     pipeline::{DEPTH_FORMAT, OUTLINE_FORMAT},
+    reflectance,
     scene::ViewSettings,
     shadows, validate_viewport,
 };
@@ -53,19 +54,20 @@ pub(super) const MOTION: u8 = 36;
 pub(super) const MOTION_LOAD: u8 = 37;
 pub(super) const MOTION_RESOLVE: u8 = 38;
 pub(super) const REFLECTANCE: u8 = 39;
-pub(super) const REFLECTANCE_LOAD: u8 = 40;
-pub(super) const NORMAL_MSAA: u8 = 41;
-pub(super) const NORMAL_MSAA_LOAD: u8 = 42;
+pub(super) const SSR_RESOLVE: u8 = 40;
+pub(super) const OPAQUE_COMPOSITE: u8 = 41;
+const COMPOSITE_STAGE: usize = RenderFeature3dStage::OpaqueComposite as usize;
 
 #[derive(Clone, Default)]
 pub(super) struct SharedPlan {
-    outputs: Vec<(&'static str, PooledTextureDescriptor)>,
+    outputs: Vec<(&'static str, PooledTextureDescriptor, bool)>,
+    pub(super) fog_range: [f32; 4],
     pub(super) order: Vec<(usize, usize)>,
 }
 
 impl SharedPlan {
     pub(super) fn new(
-        stages: [&[Box<dyn RenderFeature3d>]; 3],
+        stages: [&[Box<dyn RenderFeature3d>]; 4],
         view: &ExtractedView,
         has_csm: bool,
     ) -> Result<Self, WgpuRenderError> {
@@ -77,6 +79,7 @@ impl SharedPlan {
                     continue;
                 }
                 let outputs = feature.shared_texture_outputs(view);
+                let late = stage == COMPOSITE_STAGE;
                 if outputs.is_empty() && feature.shared_texture_inputs().is_empty() {
                     continue;
                 }
@@ -105,14 +108,35 @@ impl SharedPlan {
                             "cloud shadow requires a filterable 2D texture",
                         ));
                     }
-                    plan.outputs.push((label, descriptor));
+                    if label == Render3dShared::FROXEL_FOG_LABEL {
+                        if !late
+                            || descriptor.dimension != wgpu::TextureDimension::D3
+                            || descriptor.format != wgpu::TextureFormat::Rgba16Float
+                            || descriptor.sample_count != 1
+                            || !descriptor
+                                .usage
+                                .contains(wgpu::TextureUsages::STORAGE_BINDING)
+                        {
+                            return Err(WgpuRenderError::InvalidTarget(
+                                "invalid 3D froxel fog LUT",
+                            ));
+                        }
+                        plan.fog_range = feature.froxel_fog_range(view).ok_or(
+                            WgpuRenderError::InvalidTarget("missing 3D froxel fog range"),
+                        )?;
+                    }
+                    plan.outputs.push((label, descriptor, late));
                 }
                 pending.push(((stage, index), feature.shared_texture_inputs(), outputs));
             }
         }
         let mut ready = Vec::new();
-        while !pending.is_empty() {
-            let index = pending
+        // Composite-stage producers run in registration order after all early producers.
+        let (late, mut early): (Vec<_>, Vec<_>) = pending
+            .into_iter()
+            .partition(|((stage, _), _, _)| *stage == COMPOSITE_STAGE);
+        while !early.is_empty() {
+            let index = early
                 .iter()
                 .position(|(_, inputs, _)| {
                     inputs.iter().all(|label| {
@@ -120,37 +144,65 @@ impl SharedPlan {
                     })
                 })
                 .ok_or(WgpuRenderError::InvalidTarget(
-                    "cyclic 3D shared texture dependencies",
+                    "unavailable early 3D shared texture dependency",
                 ))?;
-            let (feature, _, outputs) = pending.remove(index);
+            let (feature, _, outputs) = early.remove(index);
             ready.extend(outputs.into_iter().map(|entry| entry.0));
             plan.order.push(feature);
+        }
+        for (_, inputs, outputs) in late {
+            if inputs.iter().any(|label| {
+                !ready.contains(label) && plan.outputs.iter().any(|entry| entry.0 == *label)
+            }) {
+                return Err(WgpuRenderError::InvalidTarget(
+                    "unavailable 3D composite texture dependency",
+                ));
+            }
+            ready.extend(outputs.into_iter().map(|entry| entry.0));
         }
         Ok(plan)
     }
 
     fn declare(&self, graph: &mut ViewGraph<'_>) -> Vec<ResourceId> {
-        let reserved: Vec<_> = self
+        let mut shared: Vec<_> = self
             .outputs
             .iter()
-            .map(|&(label, descriptor)| graph.transient(label, descriptor))
+            .map(|&(label, descriptor, _)| graph.transient(label, descriptor))
             .collect();
-        if reserved.is_empty() {
-            if !self.order.is_empty() {
-                graph.add_pass(PassId("3d.shared_prepare"), SHARED_PREPARE, &[], &[]);
-            }
-            return reserved;
+        if !shared.is_empty() {
+            graph.add_pass(PassId("3d.shared_reserve"), SHARED_RESERVE, &[], &shared);
         }
-        graph.add_pass(PassId("3d.shared_reserve"), SHARED_RESERVE, &[], &reserved);
-        let written: Vec<_> = reserved.iter().map(|&id| graph.next_version(id)).collect();
-        // Reading the reservation gives the producer the exact pool residency token.
-        graph.add_pass(
-            PassId("3d.shared_prepare"),
-            SHARED_PREPARE,
-            &reserved,
-            &written,
-        );
-        written
+        if !self.order.is_empty() {
+            let mut written = Vec::new();
+            let reserved = shared.clone();
+            for (id, &(_, _, late)) in shared.iter_mut().zip(&self.outputs) {
+                if !late {
+                    *id = graph.next_version(*id);
+                    written.push(*id);
+                }
+            }
+            graph.add_pass(
+                PassId("3d.shared_prepare"),
+                SHARED_PREPARE,
+                &reserved,
+                &written,
+            );
+        }
+        shared
+    }
+
+    fn write_composite(
+        &self,
+        graph: &mut ViewGraph<'_>,
+        shared: &mut [ResourceId],
+        writes: &mut Vec<ResourceId>,
+    ) {
+        for (id, &(_, _, late)) in shared.iter_mut().zip(&self.outputs) {
+            if late {
+                *id = graph.next_version(*id);
+                writes.push(*id);
+            }
+        }
     }
 
     pub(super) fn textures<'a>(
@@ -168,7 +220,7 @@ impl SharedPlan {
         self.outputs
             .iter()
             .enumerate()
-            .map(|(index, &(label, _))| {
+            .map(|(index, &(label, _, _))| {
                 let index = start + index;
                 let view = graph.read(index)?.target.view;
                 let residency =
@@ -184,7 +236,7 @@ impl SharedPlan {
 }
 
 pub(super) fn cloud_projection(
-    stages: [&[Box<dyn RenderFeature3d>]; 3],
+    stages: [&[Box<dyn RenderFeature3d>]; 4],
     view: &ExtractedView,
     has_csm: bool,
 ) -> Option<crate::CloudShadowProjection> {
@@ -235,13 +287,13 @@ pub(super) fn plan(
     let has_csm = batches
         .cascades_for(&renderer.scene, resolution, csm_consumer)
         .is_some();
-    let [opaque, before, after] = renderer
+    let [opaque, before, composite, after] = renderer
         .feature_stages()
         .map(|features| StageNeeds::new(features, view, has_csm));
     let needs_gtao = needs_gtao(
         batches,
         settings,
-        [opaque, before, after]
+        [opaque, before, composite, after]
             .iter()
             .any(|stage| stage.depth_prepass),
     );
@@ -249,7 +301,7 @@ pub(super) fn plan(
     let needs_vfx = renderer.vfx_scene.has_layers(batches.layers);
     let transparent = !batches.transparent().is_empty() || needs_vfx;
     let after_opaque = opaque.active;
-    let before_transparent = before.active;
+    let before_transparent = before.active || composite.active;
     let after_transparent = after.active;
     let feature_needs_scene_color = before.scene_color || after.scene_color;
     let feature_needs_opaque_depth = before.opaque_depth || after.opaque_depth;
@@ -260,7 +312,7 @@ pub(super) fn plan(
     let keep_depth = graph.has_view_overlays();
     let publish_depth = graph.has_shared_transient_consumer(Render3dShared::DEPTH_LABEL);
     let publish_normal = graph.has_shared_transient_consumer(Render3dShared::NORMAL_LABEL);
-    let reflectance = publish_normal
+    let reflectance = graph.has_shared_transient_consumer(Render3dShared::SSR_SURFACE_LABEL)
         && settings.is_some_and(|settings| settings.ssr)
         && !batches.all_opaque().is_empty();
     let needs_final_depth = keep_depth || publish_depth || publish_normal;
@@ -318,7 +370,7 @@ pub(super) fn plan(
                 preserves_outside,
             )?;
             if publish_normal {
-                plan_normals(graph, depth, None, preserves_outside)?;
+                plan_normals(graph, depth, preserves_outside)?;
             }
             if keep_depth {
                 graph.set_view_depth(depth);
@@ -389,6 +441,7 @@ pub(super) fn plan(
             || needs_decals
             || needs_vfx
             || feature_needs_opaque_depth
+            || composite.active
             || publish_depth
             || publish_normal
             || motion,
@@ -434,8 +487,8 @@ pub(super) fn plan(
 
     let (opaque_color, color_input) = if multisampled {
         let mut descriptor = msaa::color_descriptor(extent, graph.format());
-        if reflectance {
-            // The material replay takes over this allocation after the MSAA color resolve.
+        if reflectance && graph.format() == reflectance::FORMAT {
+            // The replay can reuse the MSAA color allocation after its final resolve.
             descriptor.usage |= wgpu::TextureUsages::TEXTURE_BINDING;
         }
         let color = graph.transient("3d.msaa_color", descriptor);
@@ -492,11 +545,11 @@ pub(super) fn plan(
         raster_depth,
     ];
     let shared_plan = SharedPlan::new(renderer.feature_stages(), view, has_csm)?;
-    let shared = shared_plan.declare(graph);
+    let mut shared = shared_plan.declare(graph);
     renderer
         .shared_plans
         .borrow_mut()
-        .insert(view.id, shared_plan);
+        .insert(view.id, shared_plan.clone());
     let mut opaque_inputs = reads[..read_count].to_vec();
     opaque_inputs.extend_from_slice(&shared);
     let opaque_reads =
@@ -625,7 +678,7 @@ pub(super) fn plan(
             )?;
         }
     }
-    if before_transparent {
+    if before.active {
         let feature_depth = before.opaque_depth.then(|| {
             let snapshot = graph.transient(
                 "3d.before_transparent_opaque_depth",
@@ -649,7 +702,7 @@ pub(super) fn plan(
             snapshot
         });
         let color = graph.next_version(mesh_color);
-        let resolves = multisampled && !transparent && !after_transparent;
+        let resolves = multisampled && !composite.active && !transparent && !after_transparent;
         scene_color = if resolves {
             graph.next_version(prior_scene)
         } else {
@@ -684,6 +737,32 @@ pub(super) fn plan(
         );
         mesh_color = color;
         raster_depth = next_depth;
+    }
+    if composite.active {
+        let color = graph.next_version(mesh_color);
+        let resolves = multisampled && !transparent && !after_transparent;
+        scene_color = if resolves {
+            graph.next_version(prior_scene)
+        } else {
+            color
+        };
+        let mut writes = vec![color];
+        writes.extend(resolves.then_some(scene_color));
+        let mut inputs = vec![raster_depth, mesh_color];
+        inputs.extend(csm.filter(|_| composite.cascades || composite.scene_lighting));
+        if composite.scene_lighting {
+            inputs.extend([atlas, ao].into_iter().flatten());
+        }
+        inputs.extend_from_slice(&shared);
+        let reads = with_feature_scratch(graph, view, &renderer.opaque_composite, has_csm, &inputs);
+        shared_plan.write_composite(graph, &mut shared, &mut writes);
+        graph.add_pass(
+            PassId("3d.opaque_composite"),
+            OPAQUE_COMPOSITE,
+            &reads,
+            &writes,
+        );
+        mesh_color = color;
     }
     if transparent {
         let color = graph.next_version(mesh_color);
@@ -798,10 +877,12 @@ pub(super) fn plan(
     if reflectance {
         plan_reflectance(
             graph,
-            [raster_depth, final_depth],
-            opaque_snapshot,
+            raster_depth,
             samples,
-            preserves_outside,
+            std::iter::once(raster_depth)
+                .chain(opaque_snapshot)
+                .chain([csm, atlas, ao].into_iter().flatten())
+                .chain(shared.iter().copied()),
         )?;
         materials.capture_opaque_replay(
             &renderer.scene,
@@ -809,8 +890,9 @@ pub(super) fn plan(
             DrawPass::Reflectance(samples),
             &renderer.draws.instances,
         );
-    } else if publish_normal {
-        plan_normals(graph, final_depth, None, preserves_outside)?;
+    }
+    if publish_normal {
+        plan_normals(graph, final_depth, preserves_outside)?;
     }
     if motion {
         // Features and scene-color opaque draws can advance the raster depth after the prepass.
@@ -1026,9 +1108,8 @@ fn plan_depth_resolve(
 fn plan_normals(
     graph: &mut ViewGraph<'_>,
     depth: ResourceId,
-    samples: Option<[ResourceId; 2]>,
     load: bool,
-) -> Result<ResourceId, WgpuRenderError> {
+) -> Result<(), WgpuRenderError> {
     let (normals, prior) = plan_attachment(
         graph,
         Render3dShared::NORMAL_LABEL,
@@ -1036,48 +1117,57 @@ fn plan_normals(
         true,
         load,
     )?;
-    let mut reads = vec![depth];
-    reads.extend(samples.into_iter().flatten());
-    reads.extend(prior);
-    let step = match (samples.is_some(), prior.is_some()) {
-        (false, false) => NORMAL,
-        (false, true) => NORMAL_LOAD,
-        (true, false) => NORMAL_MSAA,
-        (true, true) => NORMAL_MSAA_LOAD,
-    };
+    let reads: Vec<_> = std::iter::once(depth).chain(prior).collect();
+    let step = if prior.is_some() { NORMAL_LOAD } else { NORMAL };
     graph.add_pass(
         PassId(Render3dShared::NORMAL_LABEL),
         step,
         &reads,
         &[normals],
     );
-    Ok(normals)
+    Ok(())
 }
 
 fn plan_reflectance(
     graph: &mut ViewGraph<'_>,
-    [raster_depth, depth]: [ResourceId; 2],
-    scene_color: Option<ResourceId>,
+    depth: ResourceId,
     samples: MsaaSamples,
-    preserve: bool,
+    reads: impl Iterator<Item = ResourceId>,
 ) -> Result<(), WgpuRenderError> {
-    let mut reads = vec![raster_depth];
-    let (step, target) = if samples == MsaaSamples::X4 {
-        let mut descriptor = msaa::color_descriptor(graph.extent(), gtao::NORMAL_FORMAT);
-        descriptor.usage |= wgpu::TextureUsages::TEXTURE_BINDING;
-        (
-            REFLECTANCE,
-            graph.transient("3d.normal_samples", descriptor),
-        )
-    } else {
-        let normal = plan_normals(graph, depth, None, preserve)?;
-        reads.push(normal);
-        (REFLECTANCE_LOAD, graph.next_version(normal))
-    };
-    reads.extend(scene_color);
-    graph.add_pass(PassId("3d.reflectance"), step, &reads, &[target]);
+    let labels = [
+        Render3dShared::SSR_SURFACE_LABEL,
+        Render3dShared::SSR_F0_LABEL,
+        Render3dShared::SSR_ENVIRONMENT_LABEL,
+    ];
+    let reads: Vec<_> = reads.collect();
+    let extent = graph.extent();
+    let targets = labels
+        .into_iter()
+        .map(|label| {
+            plan_attachment(
+                graph,
+                label,
+                PooledTextureDescriptor::target(extent, reflectance::FORMAT),
+                true,
+                false,
+            )
+            .map(|(target, _)| target)
+        })
+        .collect::<Result<Vec<_>, _>>()?;
     if samples == MsaaSamples::X4 {
-        plan_normals(graph, depth, Some([target, raster_depth]), preserve)?;
+        let mut descriptor = msaa::color_descriptor(extent, reflectance::FORMAT);
+        descriptor.usage |= wgpu::TextureUsages::TEXTURE_BINDING;
+        let multisampled = labels.map(|label| graph.transient(label, descriptor));
+        graph.add_pass(PassId("3d.reflectance"), REFLECTANCE, &reads, &multisampled);
+        let [surface, f0, environment] = multisampled;
+        graph.add_pass(
+            PassId("3d.reflectance_resolve"),
+            SSR_RESOLVE,
+            &[depth, surface, f0, environment],
+            &targets,
+        );
+    } else {
+        graph.add_pass(PassId("3d.reflectance"), REFLECTANCE, &reads, &targets);
     }
     Ok(())
 }

@@ -12,8 +12,8 @@ use nara_render_core::{
 use crate::{GtaoSettings, ViewJitter3d};
 
 use super::{
-    DeviceData, DrawPass, ViewRecord, motion::MotionBindings, pipeline::DEPTH_FORMAT,
-    scene::Camera, schedule, set_viewport, validate_viewport,
+    motion::MotionBindings, pipeline::DEPTH_FORMAT, scene::Camera, schedule, set_viewport,
+    validate_viewport,
 };
 
 const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::R8Unorm;
@@ -119,7 +119,7 @@ impl GtaoPipelines {
 
 #[derive(Default)]
 pub(super) struct NormalPipelines {
-    pipeline: [Option<(wgpu::RenderPipeline, wgpu::BindGroupLayout)>; 2],
+    pipeline: Option<(wgpu::RenderPipeline, wgpu::BindGroupLayout)>,
     groups: MotionBindings,
 }
 
@@ -136,8 +136,7 @@ impl NormalPipelines {
         step: u8,
         frame: u64,
     ) -> Result<(), WgpuRenderError> {
-        let multisampled = matches!(step, schedule::NORMAL_MSAA | schedule::NORMAL_MSAA_LOAD);
-        let preserve = matches!(step, schedule::NORMAL_LOAD | schedule::NORMAL_MSAA_LOAD);
+        let preserve = step == schedule::NORMAL_LOAD;
         let settings = GtaoView::for_reconstruction(view, 0.0, 0.0, jitter).ok_or(
             WgpuRenderError::InvalidTarget("3D normal reconstruction requires a valid camera"),
         )?;
@@ -146,43 +145,37 @@ impl NormalPipelines {
             wgpu::BufferUsages::UNIFORM,
             bytemuck::bytes_of(&settings),
         )?;
-        let (pipeline, layout) =
-            self.pipeline[usize::from(multisampled)].get_or_insert_with(|| {
-                let shader = context
-                    .device
-                    .create_shader_module(wgpu::ShaderModuleDescriptor {
-                        label: Some(NORMAL),
-                        source: wgpu::ShaderSource::Wgsl(GTAO.into()),
-                    });
-                let fragment = if multisampled {
-                    "fs_view_normal_msaa"
-                } else {
-                    "fs_view_normal"
-                };
-                let pipeline =
-                    create_pipeline(context.device, &shader, NORMAL, fragment, NORMAL_FORMAT);
-                let layout = pipeline.get_bind_group_layout(0);
-                (pipeline, layout)
-            });
-        let texture = |binding, index| -> Result<_, WgpuRenderError> {
-            Ok(wgpu::BindGroupEntry {
-                binding,
-                resource: wgpu::BindingResource::TextureView(graph.read(index)?.target.view),
-            })
-        };
-        let mut entries = Vec::with_capacity(4);
-        entries.push(wgpu::BindGroupEntry {
-            binding: 0,
-            resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                buffer: &uniform,
-                offset: 0,
-                size: wgpu::BufferSize::new(size_of::<GtaoView>() as u64),
-            }),
+        let (pipeline, layout) = self.pipeline.get_or_insert_with(|| {
+            let shader = context
+                .device
+                .create_shader_module(wgpu::ShaderModuleDescriptor {
+                    label: Some(NORMAL),
+                    source: wgpu::ShaderSource::Wgsl(GTAO.into()),
+                });
+            let pipeline = create_pipeline(
+                context.device,
+                &shader,
+                NORMAL,
+                "fs_view_normal",
+                NORMAL_FORMAT,
+            );
+            let layout = pipeline.get_bind_group_layout(0);
+            (pipeline, layout)
         });
-        entries.push(texture(1, 0)?);
-        if multisampled {
-            entries.extend([texture(3, 1)?, texture(4, 2)?]);
-        }
+        let entries = [
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                    buffer: &uniform,
+                    offset: 0,
+                    size: wgpu::BufferSize::new(size_of::<GtaoView>() as u64),
+                }),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: wgpu::BindingResource::TextureView(graph.read(0)?.target.view),
+            },
+        ];
         let binding = self.groups.group(
             context,
             layout,
@@ -202,78 +195,6 @@ impl NormalPipelines {
         raster.draw(0..3, 0..1);
         drop(raster);
         context.record_draw_calls(1);
-        Ok(())
-    }
-}
-
-impl DeviceData {
-    pub(super) fn record_reflectance(
-        &mut self,
-        context: &mut RenderPassContext<'_>,
-        record: ViewRecord<'_>,
-        graph: GraphPass<'_>,
-        preserve: bool,
-    ) -> Result<(), WgpuRenderError> {
-        let batches = record.batches.all_opaque();
-        let scene_color = (!record.batches.scene_color_opaque().is_empty())
-            .then(|| {
-                graph
-                    .read(1 + usize::from(preserve))
-                    .map(|read| read.target.view)
-            })
-            .transpose()?;
-        self.prepare_commands(
-            context,
-            record,
-            batches,
-            DrawPass::Reflectance(record.samples),
-            scene_color,
-            false,
-        )?;
-        let binding = self.normal.groups.group(
-            context,
-            &self.pipelines.depth_view_layout,
-            (
-                "nara_3d_reflectance",
-                &[record.data.view_uniform_entry(record.view.id)?],
-            ),
-            [Some(record.data.residency.clone()), None],
-            record.frame,
-        );
-        let mut raster = context
-            .encoder
-            .begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("nara_3d_reflectance"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: graph.write(0)?.target.view,
-                    depth_slice: None,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: normal_load(preserve),
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                    view: graph.read(0)?.target.view,
-                    depth_ops: None,
-                    stencil_ops: None,
-                }),
-                ..Default::default()
-            });
-        set_viewport(&mut raster, record.view.viewport);
-        raster.set_bind_group(0, &binding, &[]);
-        raster.set_bind_group(1, &record.data.geometry, &[]);
-        let draws = self
-            .commands
-            .iter()
-            .zip(batches)
-            .map(|(command, batch)| {
-                command.draw(&mut raster, record.scene, batch.instances.clone())
-            })
-            .sum();
-        drop(raster);
-        self.commands.clear();
-        context.record_draw_calls(draws);
         Ok(())
     }
 }

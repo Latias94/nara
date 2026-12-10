@@ -11,7 +11,8 @@ use nara_render_data::RenderLayers;
 use nara_scene::spatial::{GlobalTransform3d, InheritedVisibility};
 
 use crate::{
-    RenderFeature3d, RenderFeature3dPrepare, RenderFeature3dView,
+    Render3dShared, RenderFeature3d, RenderFeature3dPrepare, RenderFeature3dView,
+    gpu::fog::{empty_froxel_lut, froxel_lut_entry, froxel_lut_layout},
     shader::builtin::GPU_PARTICLES,
     vfx::{
         GpuParticleEmitter3d, GpuParticleSpawnClock, GpuParticleSpawnShape3d, VfxBlendMode,
@@ -105,6 +106,10 @@ impl RenderFeature3d for GpuParticles {
                             .residency
                             .as_ref()
                             .is_none_or(|token| token.strong_count() > 0)
+                        && view
+                            .fog_residency
+                            .as_ref()
+                            .is_none_or(|token| token.strong_count() > 0)
                 });
                 world
                     .get::<GpuParticleEmitter3d>(entity)
@@ -142,6 +147,11 @@ impl RenderFeature3d for GpuParticles {
             self.gpu = None;
         }
         let gpu = self.gpu.get_or_insert_with(|| DeviceParticles::new(device));
+        let fog = view.shared_texture(Render3dShared::FROXEL_FOG_LABEL);
+        let (lut, fog_residency) = match &fog {
+            Some((lut, token)) => (*lut, Some(token)),
+            None => (&gpu.empty_froxel_lut, None),
+        };
         let mut draws = 0;
         for emitter in self
             .emitters
@@ -162,33 +172,45 @@ impl RenderFeature3d for GpuParticles {
             if state.capacity != capacity {
                 *state = EmitterGpu::new(context, capacity);
             }
-            let binding = state.views.entry(view.view.id).or_insert_with(|| {
-                let uniform = buffer(
-                    context,
-                    size_of::<Params>() as u64,
-                    wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-                );
-                ViewBinding::new(
-                    device,
-                    &gpu.compute_layout,
-                    &gpu.draw_layout,
-                    uniform,
-                    &state.storage,
-                    depth,
-                )
-            });
-            if binding.depth != *depth {
-                *binding = ViewBinding::new(
-                    device,
-                    &gpu.compute_layout,
-                    &gpu.draw_layout,
-                    binding.uniform.clone(),
-                    &state.storage,
-                    depth,
-                );
-            }
+            let binding = state
+                .views
+                .entry(view.view.id)
+                .and_modify(|binding| {
+                    if binding.depth != *depth
+                        || binding.fog != *lut
+                        || !same_residency(
+                            binding.residency.as_ref(),
+                            view.opaque_depth_residency.as_ref(),
+                        )
+                        || !same_residency(binding.fog_residency.as_ref(), fog_residency)
+                    {
+                        *binding = ViewBinding::new(
+                            device,
+                            &gpu.compute_layout,
+                            &gpu.draw_layout,
+                            binding.uniform.clone(),
+                            &state.storage,
+                            [depth, lut],
+                        );
+                    }
+                })
+                .or_insert_with(|| {
+                    ViewBinding::new(
+                        device,
+                        &gpu.compute_layout,
+                        &gpu.draw_layout,
+                        buffer(
+                            context,
+                            size_of::<Params>() as u64,
+                            wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                        ),
+                        &state.storage,
+                        [depth, lut],
+                    )
+                });
             binding.used = self.capture;
             binding.residency = view.opaque_depth_residency.clone();
+            binding.fog_residency = fog_residency.cloned();
             let params = Params::new(view, emitter, self.time);
             context.write_buffer(&binding.uniform, 0, bytemuck::bytes_of(&params));
             {
@@ -261,6 +283,7 @@ struct DeviceParticles {
     compute: [wgpu::ComputePipeline; 4],
     draws: HashMap<DrawKey, wgpu::RenderPipeline>,
     emitters: HashMap<Entity, EmitterGpu>,
+    empty_froxel_lut: wgpu::TextureView,
 }
 
 impl DeviceParticles {
@@ -311,6 +334,7 @@ impl DeviceParticles {
                 depth(Stages::FRAGMENT),
                 buffer(6, Stages::VERTEX, readonly, None),
                 buffer(7, Stages::VERTEX, readonly, None),
+                froxel_lut_layout(8),
             ],
         });
         let layout = pipeline_layout(device, &compute_layout);
@@ -332,6 +356,7 @@ impl DeviceParticles {
             compute,
             draws: HashMap::new(),
             emitters: HashMap::new(),
+            empty_froxel_lut: empty_froxel_lut(device),
         }
     }
 }
@@ -443,10 +468,20 @@ fn buffer(
 struct ViewBinding {
     uniform: wgpu::Buffer,
     depth: wgpu::TextureView,
+    fog: wgpu::TextureView,
     compute: wgpu::BindGroup,
     draw: wgpu::BindGroup,
     used: u64,
     residency: Option<Weak<()>>,
+    fog_residency: Option<Weak<()>>,
+}
+
+fn same_residency(a: Option<&Weak<()>>, b: Option<&Weak<()>>) -> bool {
+    match (a, b) {
+        (Some(a), Some(b)) => a.ptr_eq(b),
+        (None, None) => true,
+        _ => false,
+    }
 }
 
 impl ViewBinding {
@@ -456,7 +491,7 @@ impl ViewBinding {
         draw: &wgpu::BindGroupLayout,
         uniform: wgpu::Buffer,
         storage: &Storage,
-        depth: &wgpu::TextureView,
+        [depth, fog]: [&wgpu::TextureView; 2],
     ) -> Self {
         fn buffer(binding: u32, buffer: &wgpu::Buffer) -> wgpu::BindGroupEntry<'_> {
             wgpu::BindGroupEntry {
@@ -488,15 +523,18 @@ impl ViewBinding {
                 depth_entry,
                 buffer(6, &storage.particles),
                 buffer(7, &storage.alive),
+                froxel_lut_entry(8, fog),
             ],
         });
         Self {
             uniform,
             depth: depth.clone(),
+            fog: fog.clone(),
             compute,
             draw,
             used: 0,
             residency: None,
+            fog_residency: None,
         }
     }
 }
@@ -522,6 +560,9 @@ struct Params {
     time_wind: [f32; 4],
     counts: [u32; 4],
     control: [u32; 4],
+    froxel_range: [f32; 4],
+    camera_origin: [f32; 4],
+    depth_axis: [f32; 4],
 }
 
 impl Params {
@@ -606,8 +647,16 @@ impl Params {
                 shape,
                 emitter.entity.to_bits() as u32,
                 capacity.div_ceil(WORKGROUP_SIZE),
-                0,
+                u32::from(settings.blend == VfxBlendMode::Additive),
             ],
+            froxel_range: view.froxel_range,
+            camera_origin: view.camera_position.extend(0.0).to_array(),
+            depth_axis: (view.raster_relative_world_to_clip.row(3)
+                - view.raster_relative_world_to_clip.row(2))
+            .truncate()
+            .normalize_or_zero()
+            .extend(0.0)
+            .to_array(),
         }
     }
 }

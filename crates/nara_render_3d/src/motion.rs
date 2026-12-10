@@ -38,7 +38,29 @@ impl Default for TemporalJitter3d {
 }
 
 impl TemporalJitter3d {
-    pub(crate) fn finite_scale(self) -> f32 {
+    /// Returns the jitter used by the renderer, including the default requested by TAA.
+    #[must_use]
+    pub fn for_view(
+        world: &World,
+        frame: &RenderFramePacket,
+        view: &ExtractedView,
+    ) -> Option<Self> {
+        world
+            .get::<Camera3d>(view.camera_entity)
+            .and(world.get::<Self>(view.camera_entity))
+            .copied()
+            .or_else(|| {
+                (frame.post_process_mode() == nara_render_core::PostProcessMode::Inherit
+                    && world
+                        .get::<crate::TaaSettings>(view.camera_entity)
+                        .is_some())
+                .then(Self::default)
+            })
+            .filter(|jitter| jitter.enabled)
+    }
+
+    #[must_use]
+    pub fn finite_scale(self) -> f32 {
         if self.scale.is_finite() {
             self.scale
         } else {

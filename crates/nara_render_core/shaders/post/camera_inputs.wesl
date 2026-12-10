@@ -11,10 +11,11 @@ struct CameraPost {
 @group(0) @binding(1) var scene: texture_2d<f32>;
 @group(0) @binding(2) var linear_sampler: sampler;
 @group(0) @binding(3) var depth: texture_depth_2d;
-// Velocity for temporal effects, packed normal and reflectance for SSR.
+// Velocity for temporal effects, shading normal and roughness for SSR.
 @group(0) @binding(4) var auxiliary: texture_2d<f32>;
-// View-local color history for TAA or tile velocities for motion blur.
+// View-local color history for TAA tile velocities for motion blur, or RGB F0 and reflectance weight for SSR.
 @group(0) @binding(5) var scratch: texture_2d<f32>;
+@group(0) @binding(6) var specular_environment_buffer: texture_2d<f32>;
 
 fn clamp_pixel(pixel: vec2i) -> vec2i {
     let edge = vec2i(camera.viewport.xy);

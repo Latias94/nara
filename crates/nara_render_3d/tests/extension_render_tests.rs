@@ -34,7 +34,7 @@ fn shared_depth_and_normals_read_back_across_mixed_sample_views() {
     let world_normal = tilt * Vec3::Z;
     world.spawn((
         quad(Vec2::splat(0.85)),
-        unlit(Color::WHITE, MaterialAlphaMode::Opaque),
+        StandardMaterial::metal(Color::WHITE, 0.08),
         Transform3d {
             rotation: tilt,
             translation: plane_center,
@@ -68,7 +68,11 @@ fn shared_depth_and_normals_read_back_across_mixed_sample_views() {
     propagate_scene(&mut world);
     let packet = single_target(image, [left, right, empty]);
     let mut renderer = renderer(&gpu, Gpu3dPass::default());
+    nara_render_3d::register_camera_post_process(renderer.passes_mut()).unwrap();
     register_probe(&mut renderer);
+    world
+        .entity_mut(left.camera_entity)
+        .insert(nara_render_3d::SsrSettings::default());
 
     for (left_samples, right_samples) in [
         (MsaaSamples::Off, MsaaSamples::X4),
@@ -84,6 +88,11 @@ fn shared_depth_and_normals_read_back_across_mixed_sample_views() {
         let input = RenderInput::capture(&world, packet.clone());
         for frame in 0..10 {
             let (output, report) = renderer.render_to_image(&world, &input).unwrap();
+            assert!(
+                report
+                    .shared_outputs(packet.target())
+                    .contains(&Render3dShared::SSR_SURFACE_LABEL)
+            );
             if frame >= 2 {
                 assert_allocation_free(&report);
             }

@@ -1,7 +1,11 @@
 #![cfg(not(target_arch = "wasm32"))]
 
 use nara_app::{App, FixedTime};
-use nara_asset::AssetPlugin;
+use nara_asset::{
+    AssetPlugin, AssetProductRef, AssetServer, Assets,
+    image::{ImageAsset, ImageColorSpace, ImageExtent, ImageFormat, SamplerDescriptor},
+    model::{MaterialTexture, TextureUvSet, UvTransform2d},
+};
 use nara_core::{Color, Quat, Vec2, Vec3};
 use nara_ecs::World;
 use nara_render_3d::{
@@ -539,6 +543,12 @@ fn ssr_reflects_hdr_emission_on_glossy_pbr_and_rejects_matte() {
         ));
         let mut runner = builder.start().unwrap();
         let reference = frame(&mut runner);
+        assert!(
+            !reference
+                .report
+                .shared_outputs(RenderFrameTarget::Image(primary))
+                .contains(&Render3dShared::SSR_SURFACE_LABEL)
+        );
         let glossy_no_ssr = Pixels::read(&runner, &reference, primary);
         assert!(
             glossy_no_ssr.at(96, 62)[0] > 200,
@@ -553,7 +563,7 @@ fn ssr_reflects_hdr_emission_on_glossy_pbr_and_rejects_matte() {
             output
                 .report
                 .shared_outputs(RenderFrameTarget::Image(primary))
-                .contains(&Render3dShared::NORMAL_LABEL)
+                .contains(&Render3dShared::SSR_SURFACE_LABEL)
         );
         assert_eq!(reflected.at(12, 12), glossy_no_ssr.at(12, 12), "sky pixel");
         let reflected_floor = (80..137)
@@ -584,6 +594,97 @@ fn ssr_reflects_hdr_emission_on_glossy_pbr_and_rejects_matte() {
             0
         );
     }
+}
+
+#[test]
+#[ignore = "requires a native Vulkan adapter"]
+fn ssr_uses_the_metal_tint_and_normal_map() {
+    let mut builder = fixture();
+    let target = builder.primary_image();
+    let world = builder.app_mut().world_mut().unwrap();
+    let camera = world
+        .spawn((
+            camera(target, PERSPECTIVE),
+            ssr_camera_pose(),
+            SsrSettings {
+                intensity: 0.0,
+                ..ssr_settings()
+            },
+        ))
+        .id();
+    let metal = StandardMaterial::metal(Color::rgb(0.015, 0.08, 0.9), 0.05);
+    let floor = world
+        .spawn((
+            floor_mesh(),
+            Transform3d::from_xyz(0.0, 0.0, -5.0),
+            metal.clone(),
+        ))
+        .id();
+    world.spawn(cuboid(
+        Vec3::new(1.25, 1.45, 0.65),
+        Vec3::new(0.0, 0.99, -4.7),
+        StandardMaterial::unlit(Color::WHITE).emissive(Vec3::splat(3.0)),
+    ));
+    let image = AssetProductRef::from_bytes([0x42; 32]).unwrap();
+    let handle = world
+        .resource_mut::<AssetServer>()
+        .reserve_product::<ImageAsset>(image)
+        .unwrap();
+    world.get_resource_or_init::<Assets<ImageAsset>>().insert(
+        handle,
+        ImageAsset::new(
+            ImageExtent::new(1, 1),
+            ImageFormat::Rgba8,
+            ImageColorSpace::Linear,
+            vec![248, 128, 172, 255],
+        )
+        .unwrap(),
+    );
+    let bumped = metal
+        .with_normal_map(MaterialTexture {
+            image,
+            sampler: SamplerDescriptor::NEAREST_CLAMP,
+            uv_set: TextureUvSet::Uv0,
+            uv_transform: UvTransform2d::IDENTITY,
+        })
+        .unwrap();
+    let mut runner = builder.start().unwrap();
+    let baseline = frame(&mut runner);
+    let baseline = Pixels::read(&runner, &baseline, target);
+    change(&mut runner, |world| {
+        world.get_mut::<SsrSettings>(camera).unwrap().intensity = 1.0
+    });
+    let reflected = frame(&mut runner);
+    let reflected = Pixels::read(&runner, &reflected, target);
+    change(&mut runner, |world| {
+        *world.get_mut::<StandardMaterial>(floor).unwrap() = bumped
+    });
+    let redirected = frame(&mut runner);
+    let redirected = Pixels::read(&runner, &redirected, target);
+    reflected.capture("ssr-colored-metal");
+    redirected.capture("ssr-normal-map");
+
+    let reflected_pixels: Vec<_> = (80..137)
+        .flat_map(|y| (60..132).map(move |x| (x, y)))
+        .filter(|&(x, y)| {
+            let [r, g, b, _] = reflected.at(x, y);
+            b > baseline.at(x, y)[2].saturating_add(80)
+                && b > r.saturating_add(80)
+                && b > g.saturating_add(45)
+        })
+        .collect();
+    assert!(
+        reflected_pixels.len() > 80,
+        "white light should reflect the base metal tint"
+    );
+    let redirected_pixels = reflected_pixels
+        .iter()
+        .filter(|&&(x, y)| reflected.at(x, y)[2] > redirected.at(x, y)[2].saturating_add(80))
+        .count();
+    assert!(
+        redirected_pixels > reflected_pixels.len() * 3 / 4,
+        "the normal map should redirect the reflection"
+    );
 }
 
 #[test]
@@ -708,6 +809,111 @@ fn split_screen_matches_independent_rtt_views_with_all_passes_and_msaa() {
                 assert!(
                     max_difference <= 2,
                     "{samples:?}, frame {index}, view {view}, split vs RTT difference {max_difference}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires a native Vulkan adapter"]
+fn overlapping_pip_keeps_its_depth_and_color_out_of_fullscreen_history() {
+    let mut builder = fixture();
+    let primary = builder.primary_image();
+    let world = builder.app_mut().world_mut().unwrap();
+    let reference = image(world, EXTENT);
+    let viewport = ViewportRect::new(78, 40, 76, 62).unwrap();
+    let pip_reference = image(world, viewport.extent());
+    let fullscreen_layer = RenderLayers::layer(0);
+    let pip_layer = RenderLayers::layer(1);
+    for target in [primary, reference] {
+        world.spawn((
+            camera(target, PERSPECTIVE),
+            fullscreen_layer,
+            DepthOfFieldSettings {
+                focus_distance: 4.0,
+                aperture_f_stop: 0.7,
+                focal_length_mm: 250.0,
+                max_blur_px: 16.0,
+            },
+            TaaSettings::default(),
+        ));
+    }
+    let mut spawn_pip = |target, viewport| {
+        world
+            .spawn((
+                Camera3d {
+                    viewport,
+                    order: 1,
+                    ..camera(target, PERSPECTIVE)
+                },
+                pip_layer,
+            ))
+            .id()
+    };
+    let pip = spawn_pip(primary, Some(viewport));
+    spawn_pip(pip_reference, None);
+    let subject = world
+        .spawn(cuboid(
+            Vec3::new(1.24, 0.82, 0.06),
+            Vec3::new(0.0, 0.0, -4.0),
+            StandardMaterial::unlit(Color::rgb(0.025, 0.35, 0.9)),
+        ))
+        .insert(fullscreen_layer)
+        .id();
+    world
+        .spawn(cuboid(
+            Vec3::new(6.0, 1.0, 0.06),
+            Vec3::new(0.0, -0.5, -9.0),
+            StandardMaterial::unlit(Color::rgb(0.025, 0.55, 0.12)),
+        ))
+        .insert(fullscreen_layer);
+    world
+        .spawn(cuboid(
+            Vec3::new(0.22, 0.36, 0.02),
+            Vec3::new(0.0, 0.0, -0.55),
+            StandardMaterial::unlit(Color::rgb(0.95, 0.035, 0.01)),
+        ))
+        .insert(pip_layer);
+
+    let mut runner = builder.start().unwrap();
+    for i in 0..10 {
+        change(&mut runner, |world| {
+            world.get_mut::<Transform3d>(subject).unwrap().translation.x = -0.4 + i as f32 * 0.09;
+            if i == 6 {
+                world.despawn(pip);
+            }
+        });
+        let result = frame(&mut runner);
+        let actual = Pixels::read(&runner, &result, primary);
+        let fullscreen = Pixels::read(&runner, &result, reference);
+        let inset = Pixels::read(&runner, &result, pip_reference);
+        if i == 5 {
+            actual.capture("overlapping-pip");
+        } else if i == 6 {
+            actual.capture("overlapping-pip-removed");
+        }
+        for y in 0..EXTENT.height {
+            for x in 0..EXTENT.width {
+                let inset_x = x.wrapping_sub(viewport.physical_x);
+                let inset_y = y.wrapping_sub(viewport.physical_y);
+                let expected =
+                    if i < 6 && inset_x < inset.extent.width && inset_y < inset.extent.height {
+                        inset.at(inset_x, inset_y)
+                    } else {
+                        fullscreen.at(x, y)
+                    };
+                let delta = actual
+                    .at(x, y)
+                    .into_iter()
+                    .zip(expected)
+                    .map(|(actual, expected)| actual.abs_diff(expected))
+                    .max()
+                    .unwrap();
+                assert!(
+                    delta <= 1,
+                    "frame {i} pixel ({x}, {y}), {:?} vs {expected:?}",
+                    actual.at(x, y)
                 );
             }
         }

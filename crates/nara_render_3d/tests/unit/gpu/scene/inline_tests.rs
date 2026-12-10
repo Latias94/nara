@@ -3,6 +3,44 @@ use nara_scene::spatial::InheritedVisibility;
 use super::*;
 
 #[test]
+fn orthographic_post_projection_measures_depth_from_the_camera_origin() {
+    let viewport = nara_render_core::ViewportRect::new(0, 0, 120, 80).unwrap();
+    let projection = crate::Projection3d::Orthographic {
+        viewport_height: 5.0,
+        near: 3.0,
+        far: 60.0,
+    }
+    .projection_matrix(viewport)
+    .unwrap();
+    let origin = Vec3::new(2.0, 4.0, 8.0);
+    let world_to_clip = projection * Mat4::from_translation(-origin);
+    let camera = Camera::new(ViewMapping3d::new(world_to_clip).unwrap()).unwrap();
+    let settings = ViewSettings {
+        samples: MsaaSamples::Off,
+        shading: CameraShading3d::Lit,
+        background: None,
+        camera_position: Some(origin),
+        gtao: None,
+        layers: RenderLayers::default(),
+        cut: None,
+        jitter: None,
+        motion_vectors: false,
+        ssr: false,
+        auto_exposure: None,
+        fog: None,
+        exposure: 0.0,
+        environment: EnvironmentSettings3d::default(),
+    };
+    let point = Vec3::new(0.0, 0.0, -7.0);
+    let clip = world_to_clip.project_point3(origin + point);
+    let reconstructed = camera
+        .post_projection(Some(&settings))
+        .inverse()
+        .project_point3(clip);
+    assert!(reconstructed.abs_diff_eq(point, 1.0e-4));
+}
+
+#[test]
 fn skin_winding_accounts_for_mixed_and_missing_influences() {
     let reflected = Mat4::from_scale(Vec3::new(-1.0, 1.0, 1.0));
     let singular = Mat4::from_scale(Vec3::new(0.0, 1.0, 1.0));
