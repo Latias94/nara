@@ -7,8 +7,8 @@ use nara_asset::model::{
 use nara_core::{Vec2, Vec3, Vec4};
 
 use super::{
-    AutoLodSpec, ConvexHull3d, VhacdSettings, average_cache_miss_ratio, decode_convex_hulls,
-    encode_convex_hulls, optimize_mesh_vertex_cache, simplify_mesh_qem, vhacd_decompose_mesh,
+    AutoLodSpec, ConvexHull3d, ConvexHullSetAsset, VhacdSettings, average_cache_miss_ratio,
+    decode_convex_hulls, optimize_mesh_vertex_cache, simplify_mesh_qem, vhacd_decompose_mesh,
 };
 
 #[test]
@@ -231,7 +231,9 @@ fn vhacd_splits_a_welded_concave_solid_and_bounds_cooked_hulls() {
             "uncovered vertex {point}"
         );
     }
-    let cooked = encode_convex_hulls(&pieces);
+    let cooked = ConvexHullSetAsset::new(pieces.clone())
+        .unwrap()
+        .encode_cooked();
     assert_eq!(decode_convex_hulls(&cooked).unwrap(), pieces);
     assert!(decode_convex_hulls(&cooked[..cooked.len() - 1]).is_err());
     let mut invalid = cooked;
@@ -312,9 +314,12 @@ fn streams(positions: &[Vec3], side: usize) -> MeshAttributes {
         skin: Some(
             positions
                 .iter()
-                .map(|p| VertexSkin {
-                    joints: [p.x as u16, p.y as u16 + 32, 0, 0],
-                    weights: [0.25, 0.75, 0.0, 0.0],
+                .map(|p| {
+                    let weight = (p.x / side as f32).clamp(0.0, 1.0);
+                    VertexSkin {
+                        joints: [0, 1, 0, 0],
+                        weights: [weight, 1.0 - weight, 0.0, 0.0],
+                    }
                 })
                 .collect(),
         ),

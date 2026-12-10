@@ -8,9 +8,9 @@ use baozi::{
     formats::gltf::material_source_index,
     scene::{
         AlphaMode, AttributeDomain, BlendMode, ColorChannel, ColorInterpretation, Material,
-        MaterialId, MeshId, MipmapFilter, Primitive, Sampler, ShadingModel, TexelFilter,
-        TextureAddressMode, TextureBinding, TextureBlendOp, TextureChannelSwizzle as Swizzle,
-        TextureRole,
+        MaterialId, MeshId, MipmapFilter, PbrMetallicRoughness, Primitive, Sampler, ShadingModel,
+        TexelFilter, TextureAddressMode, TextureBinding, TextureBlendOp,
+        TextureChannelSwizzle as Swizzle, TextureRole,
     },
 };
 use nara_asset::{
@@ -81,23 +81,16 @@ pub(super) fn encode(
         let source_index = material_source_index(scene, id);
         let index = source_index.map_or(id.index(), |source| source as usize);
         let key = match (format, source_index) {
-            ("gltf", Some(index)) => material
-                .name
-                .as_deref()
-                .filter(|name| name_counts.get(name) == Some(&1))
-                .map_or_else(
-                    || format!("material:gltf:{index}"),
-                    |name| format!("material:name:{name}"),
-                ),
+            ("gltf", Some(index)) => {
+                gltf_material_key(index, material.name.as_deref(), &name_counts)
+            }
             ("gltf", None) => "material:gltf:default".into(),
             ("stl", _) => "material:stl:default".into(),
-            ("obj", _) => {
-                let name = material
-                    .name
-                    .as_deref()
-                    .ok_or_else(|| material_error(material, index, "OBJ material has no name"))?;
-                format!("material:obj:{name}")
-            }
+            ("ply", _) => "material:ply:default".into(),
+            ("obj", _) => material.name.as_ref().map_or_else(
+                || "material:obj-default:default".into(),
+                |name| format!("material:obj:{name}"),
+            ),
             _ => {
                 return Err(material_error(
                     material,
@@ -107,12 +100,7 @@ pub(super) fn encode(
             }
         };
         let embedded = ctx.named_subproduct(&key)?;
-        let slot = match (source_index, key.strip_prefix("material:name:")) {
-            (Some(ordinal), Some(name)) if !is_slot_label(name) => {
-                format!("material:gltf:{ordinal}")
-            }
-            _ => key.clone(),
-        };
+        let slot = material_slot_key(&key, source_index);
         let primitives = used_primitives.get(&id).map_or(&[][..], Vec::as_slice);
         let is_slot = !primitives.is_empty();
         let target = if is_slot {
@@ -131,11 +119,9 @@ pub(super) fn encode(
                 product: target.is_none().then_some(embedded),
             });
         }
-        if is_slot {
-            material_slots.insert(slot, reference);
-        }
         materials.extend(primitives.iter().map(|&primitive| (primitive, reference)));
         if target.is_some() {
+            material_slots.insert(slot, reference);
             replaced.insert(id);
             continue;
         }
@@ -155,7 +141,7 @@ pub(super) fn encode(
             let mut mask_profiles = BTreeMap::<_, Vec<_>>::new();
             if matches!(default_profile, ImageProfile::AlphaCoverage { cutoff: 1.. }) {
                 for &(mesh, index) in primitives {
-                    let profile = constant_vertex_alpha(&scene[mesh].primitives[index])
+                    let profile = constant_vertex_alpha(&scene[mesh].primitives[index], format)
                         .filter(|&alpha| alpha < 1.0)
                         .map_or(default_profile, |alpha| {
                             ImageProfile::for_binding(role, color_space, format, &descriptor, alpha)
@@ -166,15 +152,9 @@ pub(super) fn encode(
                         .push((mesh, index));
                 }
             }
-            // Keep the material's existing product key for the unmodulated profile when used.
-            // Otherwise the first used profile keeps that key, independent of primitive order.
-            let profile = if mask_profiles.contains_key(&default_profile) {
-                default_profile
-            } else {
-                mask_profiles
-                    .first_key_value()
-                    .map_or(default_profile, |(&profile, _)| profile)
-            };
+            // The canonical material always uses the unmodulated profile. Profile and color
+            // variants retain their identities when another primitive disappears.
+            let profile = default_profile;
             let slot = match role {
                 BaseColor | Diffuse => &mut descriptor.base_color_texture,
                 MetallicRoughness => &mut descriptor.metallic_roughness_texture,
@@ -200,6 +180,8 @@ pub(super) fn encode(
                 SheenRoughness => &mut descriptor.sheen_roughness_texture,
                 Transmission => &mut descriptor.transmission_texture,
                 Thickness => &mut descriptor.thickness_texture,
+                // Restored by the glTF extension adapter after loading the red-channel mask.
+                IridescenceThickness => &mut descriptor.subsurface_texture,
                 Anisotropy => &mut descriptor.anisotropy_texture,
                 Height | Displacement => {
                     descriptor.height_scale = binding.strength;
@@ -241,9 +223,8 @@ pub(super) fn encode(
             });
             mask_profiles.remove(&profile);
             if !mask_profiles.is_empty() {
-                let mut by_image = HashMap::from([(image, reference)]);
                 for (profile, primitives) in mask_profiles {
-                    let image = images.request(
+                    let profile_image = images.request(
                         scene,
                         format,
                         ctx,
@@ -251,14 +232,13 @@ pub(super) fn encode(
                         profile,
                         &settings.texture_overrides,
                     )?;
-                    let variant = match by_image.entry(image) {
-                        std::collections::hash_map::Entry::Occupied(entry) => *entry.get(),
-                        std::collections::hash_map::Entry::Vacant(entry) => {
-                            let variant =
-                                ctx.named_subproduct(&format!("material:variant:{profile}:{key}"))?;
-                            variants.push((variant, image));
-                            *entry.insert(variant)
-                        }
+                    let variant = if profile_image == image {
+                        reference
+                    } else {
+                        let variant =
+                            ctx.named_subproduct(&format!("material:variant:{profile}:{key}"))?;
+                        variants.push((variant, profile_image));
+                        variant
                     };
                     materials.extend(primitives.into_iter().map(|primitive| (primitive, variant)));
                 }
@@ -270,16 +250,13 @@ pub(super) fn encode(
             .iter()
             .copied()
             .filter(|&(mesh, primitive)| {
-                format == "gltf" && gltf_color(&scene[mesh].primitives[primitive]).is_some()
+                vertex_color(&scene[mesh].primitives[primitive], format).is_some()
             })
             .collect();
-        let mut color_usage: HashMap<_, [usize; 2]> = HashMap::new();
-        for primitive in primitives {
-            color_usage.entry(materials[primitive]).or_default()[0] += 1;
-        }
-        for primitive in &colored {
-            color_usage.entry(materials[primitive]).or_default()[1] += 1;
-        }
+        let color_usage: HashSet<_> = colored
+            .iter()
+            .map(|primitive| materials[primitive])
+            .collect();
         let encode_product = |reference, descriptor| {
             let asset = Material3dAsset::new(descriptor)
                 .map_err(|error| material_error(material, index, error))?;
@@ -306,9 +283,7 @@ pub(super) fn encode(
             if let (Some(texture), Some(image)) = (&mut variant.base_color_texture, image) {
                 texture.image = image;
             }
-            let [total, with_color] = color_usage.get(&reference).copied().unwrap_or_default();
-            variant.use_vertex_colors = with_color != 0 && with_color == total;
-            if with_color != 0 && with_color < total {
+            if color_usage.contains(&reference) {
                 let colored_ref =
                     ctx.named_subproduct(&format!("material:vertex-colors:{reference}"))?;
                 color_variants.insert(reference, colored_ref);
@@ -325,6 +300,20 @@ pub(super) fn encode(
         for primitive in colored {
             if let Some(&variant) = color_variants.get(&materials[&primitive]) {
                 materials.insert(primitive, variant);
+            }
+        }
+        if is_slot {
+            let effective = primitives.iter().map(|primitive| materials[primitive]);
+            let preferred = effective
+                .clone()
+                .find(|&product| product == embedded)
+                .or_else(|| {
+                    let colored = color_variants.get(&embedded)?;
+                    effective.clone().find(|product| product == colored)
+                })
+                .or_else(|| effective.min());
+            if let Some(preferred) = preferred {
+                material_slots.insert(slot, preferred);
             }
         }
     }
@@ -352,15 +341,71 @@ pub(super) fn encode(
     })
 }
 
-pub(super) fn gltf_color(primitive: &Primitive) -> Option<&ColorChannel> {
-    primitive
-        .colors
-        .iter()
-        .find(|color| color.name.as_deref() == Some("COLOR_0"))
+pub(super) fn gltf_material_key(
+    ordinal: u32,
+    name: Option<&str>,
+    name_counts: &HashMap<&str, usize>,
+) -> String {
+    name.filter(|name| name_counts.get(name) == Some(&1))
+        .map_or_else(
+            || format!("material:gltf:{ordinal}"),
+            |name| format!("material:name:{name}"),
+        )
 }
 
-fn constant_vertex_alpha(primitive: &Primitive) -> Option<f32> {
-    let color = gltf_color(primitive)?;
+pub(super) fn material_slot_key(key: &str, source_index: Option<u32>) -> String {
+    match (source_index, key.strip_prefix("material:name:")) {
+        (Some(ordinal), Some(name)) if !is_slot_label(name) => format!("material:gltf:{ordinal}"),
+        _ => key.to_owned(),
+    }
+}
+
+pub(super) fn vertex_color<'a>(primitive: &'a Primitive, format: &str) -> Option<&'a ColorChannel> {
+    if format == "gltf" {
+        primitive
+            .colors
+            .iter()
+            .find(|color| color.name.as_deref() == Some("COLOR_0"))
+    } else {
+        primitive.primary_color()
+    }
+}
+
+pub(super) fn prepare_vertex_color_materials(scene: &mut Scene, format: &str) {
+    let needs_default = |primitive: &Primitive| {
+        primitive.material.is_none() && vertex_color(primitive, format).is_some()
+    };
+    let mut colors = scene
+        .meshes
+        .iter()
+        .flat_map(|mesh| &mesh.primitives)
+        .filter(|primitive| needs_default(primitive))
+        .filter_map(|primitive| vertex_color(primitive, format))
+        .peekable();
+    if colors.peek().is_none() {
+        return;
+    }
+    let mut material = Material::pbr_metallic_roughness(PbrMetallicRoughness {
+        metallic: 0.0,
+        ..Default::default()
+    });
+    if colors.any(|color| color.values.iter().any(|rgba| rgba[3] < 1.0)) {
+        material.alpha_mode = AlphaMode::Blend(BlendMode::Alpha);
+    }
+    let id = scene.add_material(material);
+    for primitive in scene
+        .meshes
+        .iter_mut()
+        .flat_map(|mesh| &mut mesh.primitives)
+    {
+        if needs_default(primitive) {
+            primitive.material = Some(id);
+        }
+    }
+}
+
+fn constant_vertex_alpha(primitive: &Primitive, format: &str) -> Option<f32> {
+    let color = vertex_color(primitive, format)?;
     // Indexed primitives can share one accessor while drawing different subsets of vertices.
     let corners = 0..primitive.corner_count();
     let mut alphas = corners.map(|corner| {
@@ -456,6 +501,7 @@ fn material_descriptor(
         descriptor.anisotropy_strength = anisotropy.strength;
         descriptor.anisotropy_rotation = anisotropy.rotation;
     }
+    super::gltf_displacement::apply_subsurface(material, &mut descriptor);
     Ok(descriptor)
 }
 
@@ -478,7 +524,9 @@ fn texture_options(
         BaseColor | Diffuse => Swizzle::RGBA,
         MetallicRoughness => Swizzle::BLUE_GREEN,
         Normal | Emissive | ClearcoatNormal | SheenColor | Anisotropy => Swizzle::RGB,
-        Occlusion | Clearcoat | Transmission | Height | Displacement => Swizzle::RED,
+        Occlusion | Clearcoat | Transmission | Height | Displacement | IridescenceThickness => {
+            Swizzle::RED
+        }
         ClearcoatRoughness | Thickness => Swizzle::GREEN,
         SheenRoughness => Swizzle::ALPHA,
         _ => return Err("unsupported role"),

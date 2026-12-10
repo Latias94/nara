@@ -378,22 +378,29 @@ pub struct ModelScene3dSource {
     pub enable_shadows: bool,
     /// Model node UUID in the source model's scope.
     pub animation_root: Option<String>,
-    /// Generates a static rest-pose collider per primitive when set to `bounds` or `trimesh`.
-    #[schema(default = "none".to_owned(), choices("none", "bounds", "trimesh"))]
+    /// Selects primitive bounds or triangles, or attaches one rest-pose compound from the
+    /// logical meshes' cooked convex hulls. The convex hulls require `geometry.vhacd` in Cook.
+    #[schema(default = "none".to_owned(), choices("none", "bounds", "trimesh", "convex_hull_set"))]
     pub collider: String,
 }
 
 impl ModelScene3dSource {
+    /// Primitive modes use renderer-spawned geometry. Physics hydrates cooked compounds directly.
     pub fn collider_mode(&self) -> Result<Option<MeshColliderMode>, ComponentCodecError> {
         match self.collider.as_str() {
-            "none" => Ok(None),
+            "none" | "convex_hull_set" => Ok(None),
             "bounds" => Ok(Some(MeshColliderMode::Bounds)),
             "trimesh" => Ok(Some(MeshColliderMode::TriMesh)),
             _ => Err(ComponentCodecError::invalid_field(
                 "collider",
-                "none, bounds, or trimesh",
+                "none, bounds, trimesh, or convex_hull_set",
             )),
         }
+    }
+
+    #[must_use]
+    pub fn uses_convex_hull_set(&self) -> bool {
+        self.collider == "convex_hull_set"
     }
 
     pub fn animation_root(&self) -> Result<Option<EntityUuid>, ComponentCodecError> {

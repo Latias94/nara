@@ -2,6 +2,7 @@ use std::{collections::BTreeMap, sync::Arc};
 
 use nara_asset::{
     AssetProductRef,
+    convex_hull::ConvexHullSetAsset,
     model::{MeshAsset, ModelAsset},
 };
 #[cfg(feature = "baozi-importer")]
@@ -22,6 +23,7 @@ pub(in super::super) struct MeshSources<'a> {
     index: &'a Inspection,
     meshes: BTreeMap<AssetProductRef, Result<Arc<MeshAsset>, MeshSourceError>>,
     models: BTreeMap<AssetProductRef, Result<Arc<ModelAsset>, MeshSourceError>>,
+    hull_sets: BTreeMap<AssetProductRef, Result<Arc<ConvexHullSetAsset>, MeshSourceError>>,
     digests: BTreeMap<AssetId, String>,
     #[cfg(feature = "baozi-importer")]
     bundles: BTreeMap<AssetId, Result<ImportedBundle, MeshSourceError>>,
@@ -33,10 +35,32 @@ impl<'a> MeshSources<'a> {
             index,
             meshes: BTreeMap::new(),
             models: BTreeMap::new(),
+            hull_sets: BTreeMap::new(),
             digests: BTreeMap::new(),
             #[cfg(feature = "baozi-importer")]
             bundles: BTreeMap::new(),
         }
+    }
+
+    pub(super) fn hull_set(
+        &mut self,
+        reference: AssetProductRef,
+    ) -> Result<Arc<ConvexHullSetAsset>, MeshSourceError> {
+        if let Some(set) = self.hull_sets.get(&reference) {
+            return set.clone();
+        }
+        #[cfg(feature = "baozi-importer")]
+        let asset = self
+            .bytes(reference, nara_asset::convex_hull::convex_collision_kind())
+            .and_then(|bytes| {
+                ConvexHullSetAsset::from_cooked(bytes)
+                    .map_err(|error| MeshSourceError::Unavailable(error.to_string()))
+            })
+            .map(Arc::new);
+        #[cfg(not(feature = "baozi-importer"))]
+        let asset = self.missing_importer(reference);
+        self.hull_sets.insert(reference, asset.clone());
+        asset
     }
 
     pub(in super::super) fn into_digests(self) -> BTreeMap<AssetId, String> {

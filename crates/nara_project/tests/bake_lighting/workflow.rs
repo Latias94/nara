@@ -1,0 +1,307 @@
+use std::collections::BTreeSet;
+
+use nara_asset::model::{ModelAsset, ModelNode, ModelPrimitive};
+use nara_core::Affine3A;
+use nara_render_data::{AtmosphericSky3d, RenderLayers};
+use nara_scene::components::ModelScene3dSource;
+
+use super::*;
+
+#[test]
+fn direct_and_ambient_are_opt_in_and_probe_matches_the_surface() {
+    let project = tempfile::tempdir().unwrap();
+    let root = project.path();
+    fixture(root);
+    edit_scene(&root.join("assets/box.scene.ron"), |scene| {
+        scene
+            .entities
+            .retain(|row| [1, 6, 8, 9, 10, 11].map(entity).contains(&row.id));
+        let sun = scene
+            .entities
+            .iter_mut()
+            .find(|row| row.id == entity(6))
+            .unwrap();
+        sun.set(&Transform3d::looking_at(Vec3::Y, Vec3::ZERO, Vec3::Z).unwrap())
+            .unwrap();
+        sun.set(&DirectionalLight {
+            color: Color::WHITE,
+            intensity: 1.0,
+            shadows_enabled: false,
+        })
+        .unwrap();
+        let other = scene
+            .entities
+            .iter_mut()
+            .find(|row| row.id == entity(8))
+            .unwrap();
+        other.set(&RenderLayers::layer(1)).unwrap();
+        let ambient = scene
+            .entities
+            .iter_mut()
+            .find(|row| row.id == entity(9))
+            .unwrap();
+        ambient
+            .set(&AmbientLight {
+                color: Color::rgb(0.2, 0.1, 0.05),
+                intensity: 1.0,
+            })
+            .unwrap();
+    });
+    cook(root);
+    for include in [false, true] {
+        let args = ["--samples", "8", "--bounces", "0", "--atlas-size", "64"];
+        let report = if include {
+            json(run(
+                root,
+                &args
+                    .into_iter()
+                    .chain(["--include-direct"])
+                    .collect::<Vec<_>>(),
+            ))
+        } else {
+            json(run(root, &args))
+        };
+        let bytes = read_output(root, &report);
+        let (atlas, probe) = decode(&bytes);
+        let pixel = atlas_pixel(&atlas, 32, 32);
+        let light = if include {
+            Vec3::splat(1.0 / std::f32::consts::PI) + Vec3::new(0.2, 0.1, 0.05)
+        } else {
+            Vec3::ZERO
+        };
+        assert!(
+            pixel.abs_diff_eq(light, 5e-4),
+            "pixel {pixel:?}, expected {light:?}"
+        );
+        assert!(probe.sh.evaluate(Vec3::Y).abs_diff_eq(pixel, 0.022));
+        let scene = CookedScene::parse(&bytes).unwrap();
+        let registry = registry();
+        let prepared = scene.prepare(&registry).unwrap();
+        assert_eq!(
+            prepared
+                .row(entity(6))
+                .unwrap()
+                .get::<DirectionalLight>()
+                .is_some(),
+            !include
+        );
+        assert_eq!(
+            prepared
+                .row(entity(9))
+                .unwrap()
+                .get::<AmbientLight>()
+                .is_some(),
+            !include
+        );
+        assert!(
+            prepared
+                .row(entity(8))
+                .unwrap()
+                .get::<PointLight>()
+                .is_some()
+        );
+    }
+}
+
+#[test]
+fn unsupported_environment_keeps_runtime_diffuse_ibl() {
+    let project = tempfile::tempdir().unwrap();
+    let root = project.path();
+    fixture(root);
+    edit_scene(&root.join("assets/box.scene.ron"), |scene| {
+        let mut camera = SceneEntity::new(entity(21), "Camera with panorama");
+        camera.set(&Camera3dSource::default()).unwrap();
+        camera.set(&AtmosphericSky3d::default()).unwrap();
+        scene.entities.push(camera);
+    });
+    cook(root);
+    let report = json(run(root, &["--samples", "1", "--atlas-size", "64"]));
+    let warnings = report["scenes"][0]["unbaked_environments"]
+        .as_array()
+        .unwrap();
+    assert_eq!(warnings.len(), 1);
+    assert_eq!(warnings[0]["entity"], entity(21).to_string());
+    assert!(
+        warnings[0]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("atmospheric sky")
+    );
+    let bytes = read_output(root, &report);
+    let scene = CookedScene::parse(&bytes).unwrap();
+    let registry = registry();
+    let prepared = scene.prepare(&registry).unwrap();
+    let source = prepared
+        .row(entity(1))
+        .unwrap()
+        .get::<Lightmap3dSource>()
+        .copied()
+        .unwrap();
+    assert!(!source.replaces_diffuse_ibl);
+    assert!(
+        !prepared
+            .row(entity(11))
+            .unwrap()
+            .get::<IrradianceProbe3d>()
+            .unwrap()
+            .enabled
+    );
+}
+
+#[test]
+fn repeated_model_draws_have_distinct_atlases_and_skipped_draws_have_no_binding() {
+    let project = tempfile::tempdir().unwrap();
+    let root = project.path();
+    fixture(root);
+    let primitive = ModelPrimitive {
+        mesh: primary(1),
+        material: Some(primary(11)),
+    };
+    let node = ModelNode {
+        id: entity(30),
+        name: "First placement".into(),
+        parent: None,
+        local_transform: Affine3A::IDENTITY,
+        primitives: vec![
+            primitive,
+            ModelPrimitive {
+                mesh: primary(2),
+                material: Some(primary(12)),
+            },
+        ],
+        skin: None,
+        morph_weights: None,
+        camera: None,
+        light: None,
+    };
+    let model = ModelAsset::new(vec![
+        node.clone(),
+        ModelNode {
+            id: entity(31),
+            name: "Second placement".into(),
+            local_transform: Affine3A::from_translation(Vec3::X * 5.0),
+            primitives: vec![primitive],
+            ..node
+        },
+    ])
+    .unwrap();
+    write_product(root, "model", 23, &model.encode_cooked().unwrap());
+    edit_scene(&root.join("assets/box.scene.ron"), |scene| {
+        scene.entities.clear();
+        let mut root = SceneEntity::new(entity(23), "Model instance");
+        root.set(&ModelScene3dSource {
+            model: primary(23),
+            material: None,
+            enable_cameras: false,
+            enable_shadows: false,
+            animation_root: None,
+            collider: "none".into(),
+        })
+        .unwrap();
+        root.set(&Lightmap3dSource {
+            atlas: Some(entity(24)),
+            ..Default::default()
+        })
+        .unwrap();
+        let mut atlas = SceneEntity::new(entity(24), "Shared authored atlas");
+        atlas.set(&LightmapAtlas3d::default()).unwrap();
+        scene.entities.extend([root, atlas]);
+    });
+    cook(root);
+    let report = json(run(root, &["--atlas-size", "64", "--samples", "1"]));
+    assert_eq!(report["scenes"][0]["atlas_pages"], 2);
+    assert_eq!(report["atlas_texel_coverage"], 2 * 64 * 64);
+    let bytes = read_output(root, &report);
+    let scene = CookedScene::parse(&bytes).unwrap();
+    let registry = registry();
+    let prepared = scene.prepare(&registry).unwrap();
+    assert!(
+        prepared
+            .row(entity(23))
+            .unwrap()
+            .get::<Lightmap3dSource>()
+            .is_none()
+    );
+    assert!(
+        prepared
+            .row(entity(23))
+            .unwrap()
+            .get::<ModelScene3dSource>()
+            .is_none()
+    );
+    let mut atlases = BTreeSet::new();
+    for row in prepared.rows() {
+        if let Some(mesh) = row.get::<Mesh3dSource>() {
+            if mesh.mesh == primitive.mesh {
+                let atlas = row.get::<Lightmap3dSource>().unwrap().atlas.unwrap();
+                assert_ne!(atlas, entity(24));
+                assert!(atlases.insert(atlas));
+            } else {
+                assert!(row.get::<Lightmap3dSource>().is_none());
+            }
+        }
+    }
+    assert_eq!(atlases.len(), 2);
+}
+
+#[test]
+fn dry_run_rejects_an_atlas_set_that_exceeds_the_scene_byte_budget() {
+    let project = tempfile::tempdir().unwrap();
+    let root = project.path();
+    fixture(root);
+    edit_scene(&root.join("assets/box.scene.ron"), |scene| {
+        let receiver = scene
+            .entities
+            .iter()
+            .find(|row| row.id == entity(1))
+            .unwrap()
+            .clone();
+        scene.entities = (31..39)
+            .map(|i| SceneEntity {
+                id: entity(i),
+                ..receiver.clone()
+            })
+            .collect();
+    });
+    cook(root);
+    let output = run(root, &["--atlas-size", "2048", "--dry-run"]);
+    assert!(!output.status.success());
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert!(
+        report["diagnostics"]
+            .to_string()
+            .contains("Cook entry byte budget"),
+        "{report}"
+    );
+    assert!(!root.join("assets/baked-lighting").exists());
+}
+
+#[test]
+fn batch_reports_scan_failures_and_does_not_publish_a_duplicate_baked_uuid() {
+    let project = tempfile::tempdir().unwrap();
+    let root = project.path();
+    fixture(root);
+    let first = json(run(root, &["--dry-run", "--atlas-size", "64"]));
+    let baked_id = first["scenes"][0]["baked_asset_id"].as_str().unwrap();
+    for name in ["duplicate-a", "duplicate-b"] {
+        fs::write(
+            root.join(format!("assets/{name}.fixture")),
+            b"conflicting UUID",
+        )
+        .unwrap();
+        fs::write(
+            root.join(format!("assets/{name}.fixture.meta")),
+            format!(r#"AssetMeta(id: "{baked_id}", importer: "nara.raw", settings: ())"#),
+        )
+        .unwrap();
+    }
+    let failed = run(root, &["--samples", "1", "--atlas-size", "64"]);
+    assert!(!failed.status.success());
+    let report: Value = serde_json::from_slice(&failed.stdout).unwrap();
+    let diagnostics = report["diagnostics"].to_string();
+    assert!(
+        diagnostics.contains("nara.assets.duplicate_asset_id"),
+        "{diagnostics}"
+    );
+    assert!(!root.join("assets/baked-lighting").exists());
+}

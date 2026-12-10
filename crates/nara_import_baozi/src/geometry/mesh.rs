@@ -194,11 +194,7 @@ pub(super) fn convert(
                 .collect::<Result<_, _>>()
         })
         .transpose()?;
-    let colors = if format == "gltf" {
-        crate::appearance::gltf_color(&primitive)
-    } else {
-        primitive.primary_color()
-    };
+    let colors = crate::appearance::vertex_color(&primitive, format);
     let attributes = MeshAttributes {
         normals,
         tangents,

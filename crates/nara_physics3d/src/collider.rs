@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use bevy_ecs::component::Component;
-use nara_asset::model::MeshTopology;
+use nara_asset::{convex_hull::ConvexHullSetAsset, model::MeshTopology};
 use nara_core::{Affine3A, Mat3, Vec3};
 use nara_physics::CollisionLayerMask;
 use nara_reflect::Schema;
@@ -171,6 +171,32 @@ impl CompoundCollider3d {
             return Err(PhysicsError::InvalidCollider);
         }
         Ok(Self { parts, shape })
+    }
+
+    /// Builds a compound from cooked hulls, applying the supplied mesh-to-body affine maps.
+    /// Recentering each part keeps the convex hull builder independent of distant mesh origins.
+    pub fn from_hull_sets<'a>(
+        sets: impl IntoIterator<Item = (&'a ConvexHullSetAsset, Affine3A)>,
+    ) -> Result<Self, PhysicsError> {
+        let parts: Arc<[_]> = sets
+            .into_iter()
+            .flat_map(|(set, affine)| {
+                set.hulls().iter().map(move |hull| {
+                    let center = hull.bounds.center();
+                    let pose = PhysicsPose3d {
+                        translation: affine.transform_point3(center),
+                        ..PhysicsPose3d::IDENTITY
+                    };
+                    let points = hull
+                        .vertices
+                        .iter()
+                        .map(|&vertex| affine.transform_vector3(vertex - center))
+                        .collect();
+                    (pose, Collider3d::ConvexHull { points })
+                })
+            })
+            .collect();
+        Self::new(parts)
     }
 
     #[must_use]

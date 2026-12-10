@@ -185,6 +185,17 @@ fn scene_ids() -> [AssetId; 2] {
     [key(1).source_id(), key(2).source_id()]
 }
 
+fn cook(
+    pack: &Pack,
+    scenes: &[AssetId],
+    declared: &[AssetId],
+    root: &Path,
+    stop: &mut impl FnMut() -> bool,
+) -> Result<(PublishedPacks, u64), DeliveryError> {
+    let receipt = CookReceipt::new("assets", Default::default())?;
+    super::cook(pack, scenes, declared, root, receipt, stop)
+}
+
 #[test]
 fn untrusted_cook_rejects_links_at_packs_before_writing_any_pack() {
     let root = tempfile::tempdir().unwrap();
@@ -303,17 +314,24 @@ fn pending_cook_restores_the_manifest_after_interrupted_rollback() {
     .unwrap();
     let manifest = packs.manifest.encode();
     let mut archive = state.stage_file(false).unwrap();
-    write_archive(&replacement, archive.file()).unwrap();
+    let archive_len = write_archive(&replacement, archive.file()).unwrap();
     archive.file().rewind().unwrap();
+    let archive_hash = hash(archive.file()).unwrap();
+    let mut receipt = CookReceipt::new("assets", Default::default())
+        .unwrap()
+        .stage(&state, archive_len, archive_hash)
+        .unwrap();
+    receipt.file().rewind().unwrap();
     let [json, binary] = replacement.pso_files();
     let mut journal = state.stage_file(false).unwrap();
     write_journal(
         journal.file(),
         [
-            hash(archive.file()).unwrap(),
+            archive_hash,
             blake3::hash(json.1),
             blake3::hash(binary.1),
             blake3::hash(&manifest),
+            hash(receipt.file()).unwrap(),
         ],
         previous,
     )
@@ -326,6 +344,7 @@ fn pending_cook_restores_the_manifest_after_interrupted_rollback() {
             .publish(name, true)
             .unwrap();
     }
+    receipt.publish(ARCHIVE_RECEIPT, true).unwrap();
     // A previous recovery attempt put the old archive back before it was interrupted.
     let (name, backup) = ROLLBACK_FILES[0];
     restore_file(&state, name, backup, previous[0]).unwrap();

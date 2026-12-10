@@ -1,4 +1,4 @@
-use nara_asset::{AssetProductRef, NpakEntryKind};
+use nara_asset::{AssetProductRef, NpakEntryKind, convex_hull::convex_collision_kind};
 
 use crate::components::{
     Billboard3dSource, Collider3dSource, EnvironmentMapSource, Mesh3dSource, ModelScene3dSource,
@@ -60,7 +60,15 @@ impl Links3d<'_> {
             (
                 "Collider3dSource.mesh",
                 self.collider.and_then(|collider| collider.mesh),
-                Mesh,
+                if self
+                    .collider
+                    .and_then(Collider3dSource::convex_hull_product)
+                    .is_some()
+                {
+                    convex_collision_kind()
+                } else {
+                    Mesh
+                },
             ),
             (
                 "Billboard3dSource.texture",

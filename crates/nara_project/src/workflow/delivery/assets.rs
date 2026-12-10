@@ -5,16 +5,17 @@ use std::{
 };
 
 use nara_asset::{
-    AssetMeta, AssetPathScope, AssetProductRef, AssetRecord, AssetSourcePath, ImportContext,
-    ImportedBundle, ImportedProduct, ImporterRegistry, PREFAB_IMPORTER, ProductCompression,
-    ProjectAssetDatabase, RAW_IMPORTER, SCENE_IMPORTER, SHADER_LIB_IMPORTER,
+    AssetMeta, AssetPathScope, AssetProductRef, AssetRecord, AssetSourcePath, BAKED_SCENE_IMPORTER,
+    ImportContext, ImportedBundle, ImportedProduct, ImporterRegistry, PREFAB_IMPORTER,
+    ProductCompression, ProjectAssetDatabase, RAW_IMPORTER, SCENE_IMPORTER, SHADER_LIB_IMPORTER,
+    convex_hull::{ConvexHullSetAsset, convex_collision_kind},
     cook::{ImportCache, ImportCacheError, ImportCacheGcPolicy, ImportCacheKey},
     cooked::{
         MAX_NPAK_LZ4_BYTES, NpakCompression, NpakEntryKind, NpakError, NpakInput, write_npak,
     },
     fret::{FretAtlasAsset, FretAtlasPage},
     image::{ImageAsset, ImageExtent},
-    model::{Material3dAsset, MeshAsset, ModelAsset, SkeletonAsset, TextureUvSet},
+    model::{Material3dAsset, MeshAsset, MeshTopology, ModelAsset, SkeletonAsset, TextureUvSet},
     requires_cooked_importer,
     source::ProjectAssetSource,
     tilemap::TileSetAsset,
@@ -31,8 +32,8 @@ use nara_render_core::{
     shader::validate_post_process_wgsl,
 };
 use nara_render_data::{
-    FoliageField3dSource, LodGroup3d, Mesh2dSource, MultiMesh2d, ParticleEmitter2d,
-    SpriteMaterialData, Terrain3dSource, WorldUi3d, WorldUiSource,
+    FoliageField3dSource, IrradianceProbe3d, LightmapAtlas3d, LodGroup3d, Mesh2dSource,
+    MultiMesh2d, ParticleEmitter2d, SpriteMaterialData, Terrain3dSource, WorldUi3d, WorldUiSource,
     animation::{SpriteAnimationSet, validate_sprite_animation_clip},
 };
 use nara_scene::{
@@ -46,6 +47,7 @@ use nara_scene::{
     cooked::{CookedPrefab, CookedRegistry, CookedScene, PreparedScene, UnknownComponentPolicy},
 };
 
+use super::freshness::CookInputs;
 use super::{CookPolicy, DeliveryError, DeliveryReport, ExportTarget, check_stop};
 use crate::workflow::schema::scene_schemas;
 
@@ -102,12 +104,26 @@ struct ProductLinks {
     skins: BTreeMap<(AssetProductRef, AssetProductRef, usize), AssetProductRef>,
     morphs: BTreeMap<(AssetProductRef, usize), (AssetProductRef, EntityUuid)>,
     mesh_morph_counts: BTreeMap<AssetProductRef, usize>,
-    primitive_materials: BTreeMap<(AssetProductRef, AssetProductRef), AssetProductRef>,
+    mesh_materials: BTreeMap<(AssetProductRef, AssetProductRef), AssetProductRef>,
+    model_material_overrides: BTreeMap<(AssetProductRef, AssetProductRef), AssetProductRef>,
+    model_colliders: BTreeMap<AssetProductRef, BTreeSet<AssetProductRef>>,
     mesh_uv_sets: BTreeMap<AssetProductRef, [bool; 2]>,
     material_uv_sets: BTreeMap<AssetProductRef, [bool; 2]>,
 }
 
 impl ProductLinks {
+    fn record_draw(
+        &mut self,
+        owner: AssetProductRef,
+        mesh: AssetProductRef,
+        material: Option<AssetProductRef>,
+    ) {
+        self.pso.draws.insert((mesh, material));
+        if let Some(material) = material {
+            self.mesh_materials.entry((mesh, material)).or_insert(owner);
+        }
+    }
+
     fn require_primary(&mut self, owner: AssetProductRef, target: AssetId, kind: NpakEntryKind) {
         self.product_kinds
             .push((owner, AssetProductRef::primary(target), kind, true));
@@ -167,6 +183,16 @@ impl Cooker {
         assets: &[AssetId],
         stop: &mut impl FnMut() -> bool,
     ) -> Result<Pack, DeliveryError> {
+        self.build_pack_with_inputs(scenes, assets, None, stop)
+    }
+
+    pub(super) fn build_pack_with_inputs(
+        &mut self,
+        scenes: &[AssetId],
+        assets: &[AssetId],
+        mut inputs: Option<&mut CookInputs>,
+        stop: &mut impl FnMut() -> bool,
+    ) -> Result<Pack, DeliveryError> {
         let mut pending: BTreeMap<_, _> = scenes
             .iter()
             .chain(assets)
@@ -189,7 +215,7 @@ impl Cooker {
                     }
                     error => error,
                 })?;
-                let (bundle, hit) = self.cook_asset(source)?;
+                let (bundle, hit) = self.cook_asset(source, inputs.as_deref_mut())?;
                 for product in bundle.into_products() {
                     let product_ref = product.reference;
                     let payload = self.pack_product(source, product, &mut links)?;
@@ -207,7 +233,46 @@ impl Cooker {
                 return Err(self.missing_product(reference, owner));
             }
         }
-        for (owner, reference, expected, immediate) in links.product_kinds {
+        // Every derived hull belongs to the same source bundle as its model node's linked mesh.
+        // Traversal has imported those bundles. Attach the hulls to the scene or prefab that
+        // requests collision so its segment closure includes them.
+        let mut hull_links = BTreeSet::new();
+        for (model, owners) in links.model_colliders {
+            check_stop(stop)?;
+            let Some(payload) = pack
+                .get(&model)
+                .filter(|payload| payload.kind == NpakEntryKind::Model)
+            else {
+                continue; // The model link already has a kind check below.
+            };
+            let asset = self.asset(model.source_id())?;
+            let model =
+                ModelAsset::from_cooked(&payload.bytes).map_err(|error| asset.error(error))?;
+            let hulls: BTreeSet<_> = model
+                .nodes()
+                .iter()
+                .filter(|node| {
+                    node.primitives.iter().any(|primitive| {
+                        links.pso.meshes.get(&primitive.mesh) == Some(&MeshTopology::TriangleList)
+                    })
+                })
+                .filter_map(|node| node.convex_hull_product())
+                .collect();
+            if hulls.is_empty() {
+                return Err(asset.error("convex hull collision requires a triangle mesh"));
+            }
+            for owner in owners {
+                hull_links.extend(hulls.iter().map(|&hull| (owner, hull)));
+            }
+        }
+        let hull_kind = convex_collision_kind();
+        let hull_links = hull_links
+            .into_iter()
+            .map(|(owner, hull)| (owner, hull, hull_kind, true));
+        for (owner, reference, expected, immediate) in
+            links.product_kinds.into_iter().chain(hull_links)
+        {
+            check_stop(stop)?;
             let actual = pack
                 .get(&reference)
                 .ok_or_else(|| self.missing_product(reference, Some(owner)))?
@@ -228,7 +293,19 @@ impl Cooker {
                 payload.dependencies.push(reference);
             }
         }
-        for ((mesh, material), owner) in links.primitive_materials {
+        for ((model, material), owner) in links.model_material_overrides {
+            check_stop(stop)?;
+            links.pso.model_overrides.insert((model, material));
+            if let Some(primitives) = links.pso.models.get(&model) {
+                for &(mesh, _) in primitives {
+                    links
+                        .mesh_materials
+                        .entry((mesh, material))
+                        .or_insert(owner);
+                }
+            }
+        }
+        for ((mesh, material), owner) in links.mesh_materials {
             check_stop(stop)?;
             let provided = links
                 .mesh_uv_sets
@@ -241,7 +318,7 @@ impl Cooker {
             for (set, (&provided, &required)) in provided.iter().zip(required).enumerate() {
                 if required && !provided {
                     return Err(self.asset(owner.source_id())?.error(format!(
-                        "model {owner} mesh {mesh} lacks UV set {set} required by material {material}"
+                        "product {owner} mesh {mesh} lacks UV set {set} required by material {material}"
                     )));
                 }
             }
@@ -390,18 +467,22 @@ impl Cooker {
         }
     }
 
-    fn cook_asset(&self, asset: Source<'_>) -> Result<(ImportedBundle, bool), DeliveryError> {
+    fn cook_asset(
+        &self,
+        asset: Source<'_>,
+        mut inputs: Option<&mut CookInputs>,
+    ) -> Result<(ImportedBundle, bool), DeliveryError> {
         let importer = asset.meta.importer();
         // Scene documents need the project Schema catalog and prefab graph before wire encoding.
         if importer == SCENE_IMPORTER {
-            let (bytes, hit) = self.cook_scene(asset)?;
+            let (bytes, hit) = self.cook_scene(asset, inputs.as_deref_mut())?;
             return Ok((
                 ImportedBundle::primary_only(asset.id, NpakEntryKind::Scene, bytes, Vec::new()),
                 hit,
             ));
         }
         if importer == PREFAB_IMPORTER {
-            let (bytes, hit) = self.cook_prefab(asset)?;
+            let (bytes, hit) = self.cook_prefab(asset, inputs.as_deref_mut())?;
             return Ok((
                 ImportedBundle::primary_only(asset.id, NpakEntryKind::Prefab, bytes, Vec::new()),
                 hit,
@@ -418,7 +499,7 @@ impl Cooker {
             .importers
             .resolve(asset.meta)
             .map_err(|error| asset.error(error))?;
-        let bytes = self.read(asset, adapter.source_limit())?;
+        let bytes = self.read(asset, adapter.source_limit(), inputs.as_deref_mut())?;
         let source = ProjectAssetSource::new(&self.source, &self.database);
         let context = ImportContext::new(asset.meta, &self.platform);
         let context = if adapter.uses_source_path() {
@@ -426,16 +507,20 @@ impl Cooker {
         } else {
             context.with_source(&source)
         };
-        match &self.cache {
+        let (bundle, dependencies, hit) = match &self.cache {
             Some(cache) => cache
-                .get_or_import_bundle(&self.importers, &bytes, &context)
-                .map_err(|error| asset.error(error)),
+                .get_or_import_bundle_with_dependencies(&self.importers, &bytes, &context)
+                .map_err(|error| asset.error(error))?,
             None => self
                 .importers
-                .import(&bytes, &context)
-                .map(|bundle| (bundle, false))
-                .map_err(|error| asset.error(error)),
+                .import_with_dependencies(&bytes, &context)
+                .map(|(bundle, dependencies)| (bundle, dependencies, false))
+                .map_err(|error| asset.error(error))?,
+        };
+        if let Some(inputs) = inputs {
+            inputs.record_dependencies(asset.record.path(), dependencies.as_ref());
         }
+        Ok((bundle, hit))
     }
 
     fn pack_product(
@@ -519,7 +604,14 @@ impl Cooker {
                 ));
             }
             NpakEntryKind::Raw => {}
-            NpakEntryKind::Custom(_) => compress = true,
+            NpakEntryKind::Custom(_) => {
+                if kind == convex_collision_kind() {
+                    ConvexHullSetAsset::from_cooked(&bytes).map_err(|error| {
+                        asset.error(format!("convex collision product {reference}: {error}"))
+                    })?;
+                }
+                compress = true;
+            }
             NpakEntryKind::Audio => {
                 let codec = validate_cooked_audio(&bytes).map_err(|error| asset.error(error))?;
                 let static_eligible =
@@ -597,7 +689,7 @@ impl Cooker {
                             .insert((primitive.mesh, primitive.material));
                         if let Some(material) = primitive.material {
                             links
-                                .primitive_materials
+                                .mesh_materials
                                 .entry((primitive.mesh, material))
                                 .or_insert(reference);
                         }
@@ -696,12 +788,16 @@ impl Cooker {
         })
     }
 
-    fn cook_scene(&self, asset: Source<'_>) -> Result<(Vec<u8>, bool), DeliveryError> {
-        let source = self.read(asset, DOCUMENT_LIMIT)?;
+    fn cook_scene(
+        &self,
+        asset: Source<'_>,
+        mut inputs: Option<&mut CookInputs>,
+    ) -> Result<(Vec<u8>, bool), DeliveryError> {
+        let source = self.read(asset, DOCUMENT_LIMIT, inputs.as_deref_mut())?;
         let scene = self.parse_document(asset, &source)?;
         let mut prefab_inputs = BTreeMap::new();
         let expanded = expand_prefabs(&scene, &self.catalog, |id| {
-            self.read_prefab(id, &mut prefab_inputs)
+            self.read_prefab(id, &mut prefab_inputs, inputs.as_deref_mut())
         })?;
         let version = self.document_cache_version("nara.scene.nscn.v1", prefab_inputs);
         self.cached(asset, source, &version, NpakEntryKind::Scene, |_| {
@@ -711,12 +807,16 @@ impl Cooker {
         })
     }
 
-    fn cook_prefab(&self, asset: Source<'_>) -> Result<(Vec<u8>, bool), DeliveryError> {
-        let source = self.read(asset, DOCUMENT_LIMIT)?;
+    fn cook_prefab(
+        &self,
+        asset: Source<'_>,
+        mut inputs: Option<&mut CookInputs>,
+    ) -> Result<(Vec<u8>, bool), DeliveryError> {
+        let source = self.read(asset, DOCUMENT_LIMIT, inputs.as_deref_mut())?;
         let prefab = self.parse_document(asset, &source)?;
         let mut prefab_inputs = BTreeMap::new();
         let prepared = PrefabCook::prepare(asset.id, &prefab, &self.catalog, |id| {
-            self.read_prefab(id, &mut prefab_inputs)
+            self.read_prefab(id, &mut prefab_inputs, inputs.as_deref_mut())
         })
         .map_err(|error| asset.cook_error(error))?;
         let version = self.document_cache_version("nara.prefab.nprf.v1.2", prefab_inputs);
@@ -732,9 +832,10 @@ impl Cooker {
         &self,
         id: AssetId,
         inputs: &mut BTreeMap<AssetId, blake3::Hash>,
+        cook_inputs: Option<&mut CookInputs>,
     ) -> Result<SceneDocument, DeliveryError> {
         let prefab = self.require_importer(id, PREFAB_IMPORTER)?;
-        let source = self.read(prefab, DOCUMENT_LIMIT)?;
+        let source = self.read(prefab, DOCUMENT_LIMIT, cook_inputs)?;
         let mut fingerprint = blake3::Hasher::new();
         fingerprint.update(blake3::hash(&source).as_bytes());
         fingerprint.update(blake3::hash(prefab.meta.as_ron().as_bytes()).as_bytes());
@@ -800,7 +901,12 @@ impl Cooker {
         Ok(source)
     }
 
-    fn read(&self, source: Source<'_>, limit: usize) -> Result<Vec<u8>, DeliveryError> {
+    fn read(
+        &self,
+        source: Source<'_>,
+        limit: usize,
+        cook_inputs: Option<&mut CookInputs>,
+    ) -> Result<Vec<u8>, DeliveryError> {
         let read = || -> io::Result<Vec<u8>> {
             let file = ProjectAssetSource::new(&self.source, &self.database)
                 .open_verified_asset(source.id)?;
@@ -815,7 +921,16 @@ impl Cooker {
             }
             Ok(bytes)
         };
-        read().map_err(|error| source.error(error))
+        let bytes = read().map_err(|error| source.error(error))?;
+        // A lighting bake reads geometry and image products. Its own generated scene can be
+        // replaced between bakes without invalidating the inputs to those products.
+        if let Some(cook_inputs) = cook_inputs
+            && source.meta.importer() != BAKED_SCENE_IMPORTER
+        {
+            let sidecar = source.meta.as_ron();
+            cook_inputs.record_source(source.record.path(), source.id, sidecar, &bytes);
+        }
+        Ok(bytes)
     }
 
     fn parse_document(
@@ -881,6 +996,8 @@ fn link_registry(asset: Source<'_>) -> Result<CookedRegistry, DeliveryError> {
         .register_builtins()
         .and_then(|registry| registry.register::<AudioClipSource>())
         .and_then(|registry| registry.register::<AudioStreamPlayer>())
+        .and_then(|registry| registry.register::<LightmapAtlas3d>())
+        .and_then(|registry| registry.register::<IrradianceProbe3d>())
         .and_then(|registry| registry.register::<LodGroup3d>())
         .and_then(|registry| registry.register::<Mesh2dSource>())
         .and_then(|registry| registry.register::<MultiMesh2d>())
@@ -935,12 +1052,22 @@ fn record_component_links(
             .get::<StandardMaterialSource>()
             .map(|source| source.material);
         if let Some(mesh) = row.get::<Mesh3dSource>() {
-            links.pso.draws.insert((mesh.mesh, material));
+            links.record_draw(owner, mesh.mesh, material);
         }
-        if let Some(model) = row.get::<ModelScene3dSource>()
-            && let Some(material) = model.material
-        {
-            links.pso.model_overrides.insert((model.model, material));
+        if let Some(model) = row.get::<ModelScene3dSource>() {
+            if let Some(material) = model.material {
+                links
+                    .model_material_overrides
+                    .entry((model.model, material))
+                    .or_insert(owner);
+            }
+            if model.uses_convex_hull_set() {
+                links
+                    .model_colliders
+                    .entry(model.model)
+                    .or_default()
+                    .insert(owner);
+            }
         }
         if let Some(sprite) = row.get::<SpriteSource>() {
             if let Some(image) = sprite.image {
@@ -971,10 +1098,7 @@ fn record_component_links(
         }
         if let Some(lod) = row.get::<LodGroup3d>() {
             for level in &lod.levels {
-                links
-                    .pso
-                    .draws
-                    .insert((level.mesh, level.material.or(material)));
+                links.record_draw(owner, level.mesh, level.material.or(material));
                 links
                     .product_kinds
                     .push((owner, level.mesh, NpakEntryKind::Mesh, true));

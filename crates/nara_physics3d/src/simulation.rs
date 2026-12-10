@@ -10,7 +10,7 @@ use bevy_ecs::{
     world::EntityWorldMut,
 };
 use nara_app::{FixedTime, SpatialDiscontinuity};
-use nara_core::{Mat3, Vec3};
+use nara_core::{Mat3, Quat, Vec3};
 use nara_physics::{PhysicsInterpolation, PhysicsInterpolationSettings};
 use nara_scene::{
     components::MeshCollider3d,
@@ -534,8 +534,40 @@ pub(super) struct BodyInput {
     teleport: Has<Teleport3d>,
 }
 
-type SpatialAncestors<'w, 's> =
+pub(super) type SpatialAncestors<'w, 's> =
     Query<'w, 's, (Option<&'static Transform3d>, Option<&'static ChildOf>), Allow<Disabled>>;
+
+pub(super) fn composed_rotation(
+    entity: Entity,
+    local: Quat,
+    parent: Option<&ChildOf>,
+    ancestors: &SpatialAncestors,
+    visited: &mut EntityHashSet,
+) -> Result<Quat, PhysicsError> {
+    if !local.is_finite() {
+        return Err(PhysicsError::InvalidPose);
+    }
+    let mut rotation = normalize_rotation(local);
+    visited.clear();
+    visited.insert(entity);
+    let mut ancestor = parent.map(ChildOf::parent);
+    while let Some(entity) = ancestor {
+        if !visited.insert(entity) {
+            return Err(PhysicsError::InvalidPose);
+        }
+        let (transform, parent) = ancestors
+            .get(entity)
+            .map_err(|_| PhysicsError::InvalidPose)?;
+        if let Some(transform) = transform {
+            if !transform.rotation.is_finite() {
+                return Err(PhysicsError::InvalidPose);
+            }
+            rotation = transform.orientation() * rotation;
+        }
+        ancestor = parent.map(ChildOf::parent);
+    }
+    Ok(rotation)
+}
 
 impl BodyInputItem<'_, '_> {
     fn authored_pose(
@@ -543,33 +575,23 @@ impl BodyInputItem<'_, '_> {
         ancestors: &SpatialAncestors,
         visited: &mut EntityHashSet,
     ) -> Result<PhysicsPose3d, PhysicsError> {
-        let mut rotation = self.local.rotation;
         let Some(parent) = self.parent else {
-            return Ok(PhysicsPose3d::new(self.local.translation, rotation));
+            return Ok(PhysicsPose3d::new(
+                self.local.translation,
+                self.local.rotation,
+            ));
         };
-        if !self.local.translation.is_finite() || !rotation.is_finite() {
+        if !self.local.translation.is_finite() {
             return Err(PhysicsError::InvalidPose);
         }
-        rotation = normalize_rotation(rotation);
         // Compose authored orientations so scale, shear, and collapsed visual axes are irrelevant.
-        visited.clear();
-        visited.insert(self.entity);
-        let mut ancestor = Some(parent.parent());
-        while let Some(entity) = ancestor {
-            if !visited.insert(entity) {
-                return Err(PhysicsError::InvalidPose);
-            }
-            let (transform, parent) = ancestors
-                .get(entity)
-                .map_err(|_| PhysicsError::InvalidPose)?;
-            if let Some(transform) = transform {
-                if !transform.rotation.is_finite() {
-                    return Err(PhysicsError::InvalidPose);
-                }
-                rotation = transform.orientation() * rotation;
-            }
-            ancestor = parent.map(ChildOf::parent);
-        }
+        let rotation = composed_rotation(
+            self.entity,
+            self.local.rotation,
+            Some(parent),
+            ancestors,
+            visited,
+        )?;
         Ok(PhysicsPose3d::new(self.global.translation(), rotation))
     }
 }

@@ -2,7 +2,7 @@ use crate::{AssetProductRef, NpakEntryKind, model::Material3dAssetError};
 
 use super::*;
 
-const EXTENDED_FACTORS: usize = 6 + 11 * size_of::<f32>();
+const EXTENDED_FACTORS: usize = 10 + 11 * size_of::<f32>();
 const TIER2_FACTORS: usize = EXTENDED_FACTORS + 7 * size_of::<f32>();
 const VERTEX_COLOR_FLAG: usize = TIER2_FACTORS + 15 * size_of::<f32>();
 const ALPHA_TAG: usize = VERTEX_COLOR_FLAG + 1;
@@ -85,7 +85,7 @@ fn nmat_preserves_tier2_factors_and_all_fifteen_texture_slots() {
     };
     let asset = Material3dAsset::new(descriptor.clone()).unwrap();
     let bytes = asset.encode_cooked().unwrap();
-    assert_eq!(&bytes[..6], b"NMAT\x01\x00");
+    assert_eq!(&bytes[..10], b"NMAT\x01\x00T2\xc0\x7f");
     let extended = [0.75, 0.25, -0.5, 0.125, 0.375, 0.875, 0.625];
     assert!(
         bytes[EXTENDED_FACTORS..TIER2_FACTORS]
@@ -191,6 +191,28 @@ fn nmat_rejects_unsupported_versions_bad_magic_truncation_and_trailing_data() {
 }
 
 #[test]
+fn nmat_v1_requests_a_recook_for_pre_tier2_materials() {
+    // Pre-Tier-2 default material: 18 factors, three tags, and ten absent texture slots.
+    let mut fixture = b"NMAT\x01\x00".to_vec();
+    fixture.extend(
+        [
+            1.0_f32, 1.0, 1.0, 1.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0,
+            0.0, 0.0,
+        ]
+        .into_iter()
+        .flat_map(f32::to_le_bytes),
+    );
+    fixture.extend([0; 13]);
+    assert_eq!(fixture.len(), 91);
+    let error = Material3dAsset::from_cooked(&fixture).unwrap_err();
+    assert!(matches!(
+        error,
+        CookedModelAssetError::IncompatibleMaterialLayout
+    ));
+    assert!(error.to_string().contains("recook"), "{error}");
+}
+
+#[test]
 fn nmat_rejects_malformed_extension_data() {
     let bytes = Material3dAsset::new(Material3dDescriptor {
         sheen_roughness_texture: Some(texture(10)),
@@ -256,7 +278,8 @@ fn nmat_rejects_each_invalid_tier2_factor() {
         (0, 1.01, "transmission factor"),
         (0, f32::NAN, "transmission factor"),
         (1, 0.99, "index of refraction"),
-        (1, 3.01, "index of refraction"),
+        (1, -0.01, "index of refraction"),
+        (1, f32::INFINITY, "index of refraction"),
         (2, -0.01, "thickness factor"),
         (2, f32::INFINITY, "thickness factor"),
         (3, 0.0, "attenuation distance"),
@@ -352,24 +375,24 @@ fn tier2_descriptor_checks_each_added_texture_and_allows_boundary_values() {
             .iter()
             .all(|(_, slot)| slot.is_none())
     );
-    for ior in [1.0, 3.0] {
-        assert!(
-            Material3dAsset::new(Material3dDescriptor {
-                transmission_factor: 1.0,
-                ior,
-                thickness_factor: 0.0,
-                attenuation_distance: f32::MIN_POSITIVE,
-                attenuation_color: Vec3::new(1.0, 0.0, 0.5),
-                subsurface_factor: 1.0,
-                subsurface_color: Vec3::new(0.0, 1.0, 0.5),
-                subsurface_radius: 0.0,
-                anisotropy_strength: 1.0,
-                anisotropy_rotation: -10.0,
-                height_scale: 0.0,
-                use_vertex_colors: true,
-                ..Default::default()
-            })
-            .is_ok()
-        );
+    for ior in [0.0, 1.0, 3.25] {
+        let material = Material3dAsset::new(Material3dDescriptor {
+            transmission_factor: 1.0,
+            ior,
+            thickness_factor: 0.0,
+            attenuation_distance: f32::MIN_POSITIVE,
+            attenuation_color: Vec3::new(1.0, 0.0, 0.5),
+            subsurface_factor: 1.0,
+            subsurface_color: Vec3::new(0.0, 1.0, 0.5),
+            subsurface_radius: 0.0,
+            anisotropy_strength: 1.0,
+            anisotropy_rotation: -10.0,
+            height_scale: 0.0,
+            use_vertex_colors: true,
+            ..Default::default()
+        })
+        .unwrap();
+        let decoded = Material3dAsset::from_cooked(&material.encode_cooked().unwrap()).unwrap();
+        assert_eq!(decoded.descriptor().ior, ior);
     }
 }

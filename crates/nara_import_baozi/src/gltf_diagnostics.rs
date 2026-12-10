@@ -1,5 +1,7 @@
 //! Reads narrow glTF JSON projections alongside Baozi's typed importer.
 
+use std::{borrow::Cow, str::Chars};
+
 use baozi::Scene;
 
 use crate::{GeometryRepairKind, ModelImportWarning};
@@ -48,21 +50,45 @@ pub(super) fn record_ignored_tangents(
 }
 
 pub(super) fn gltf_json(bytes: &[u8]) -> Option<&[u8]> {
-    if bytes.starts_with(b"glTF") {
-        if bytes.get(4..8)? != 2_u32.to_le_bytes()
-            || u32::from_le_bytes(bytes.get(8..12)?.try_into().ok()?) as usize != bytes.len()
-            || bytes.get(16..20)? != b"JSON"
-        {
-            return None;
-        }
-        let length = u32::from_le_bytes(bytes.get(12..16)?.try_into().ok()?) as usize;
-        if !length.is_multiple_of(4) {
-            return None;
-        }
-        bytes.get(20..)?.get(..length)
-    } else {
-        Some(bytes)
+    gltf_parts(bytes).map(|(json, _)| json)
+}
+
+pub(super) fn gltf_parts(bytes: &[u8]) -> Option<(&[u8], Option<&[u8]>)> {
+    if !bytes.starts_with(b"glTF") {
+        return Some((bytes, None));
     }
+    if bytes.get(4..8)? != 2_u32.to_le_bytes()
+        || u32::from_le_bytes(bytes.get(8..12)?.try_into().ok()?) as usize != bytes.len()
+    {
+        return None;
+    }
+    let mut chunks = bytes.get(12..)?;
+    let (tag, json) = glb_chunk(&mut chunks)?;
+    if tag != b"JSON" || json.is_empty() {
+        return None;
+    }
+    let mut bin = None;
+    let mut second_chunk = true;
+    while !chunks.is_empty() {
+        match glb_chunk(&mut chunks)? {
+            (b"BIN\0", data) if second_chunk => bin = Some(data),
+            (b"BIN\0" | b"JSON", _) => return None,
+            _ => {}
+        }
+        second_chunk = false;
+    }
+    Some((json, bin))
+}
+
+fn glb_chunk<'a>(bytes: &mut &'a [u8]) -> Option<(&'a [u8; 4], &'a [u8])> {
+    let len = u32::from_le_bytes(bytes.get(..4)?.try_into().ok()?) as usize;
+    if !len.is_multiple_of(4) {
+        return None;
+    }
+    let tag = bytes.get(4..8)?.try_into().ok()?;
+    let (data, remaining) = bytes.get(8..)?.split_at_checked(len)?;
+    *bytes = remaining;
+    Some((tag, data))
 }
 
 #[derive(Clone, Copy)]
@@ -74,17 +100,81 @@ impl<'a> Json<'a> {
     }
 
     pub(super) fn member(self, name: &[u8]) -> Option<Self> {
-        let mut input = self.0.trim_ascii_start().strip_prefix(b"{")?;
-        loop {
+        self.members()
+            .find_map(|(key, value)| key_matches(key, name).then_some(value))
+    }
+
+    pub(super) fn members(self) -> impl Iterator<Item = (&'a [u8], Self)> {
+        let mut input = self
+            .0
+            .trim_ascii_start()
+            .strip_prefix(b"{")
+            .unwrap_or_default();
+        std::iter::from_fn(move || {
             input = input.trim_ascii_start();
             let key = string(&mut input)?;
             input = input.trim_ascii_start().strip_prefix(b":")?;
             let value = value(&mut input)?;
-            if key_matches(key, name) {
-                return Some(value);
-            }
-            input = input.trim_ascii_start().strip_prefix(b",")?;
+            input = input
+                .trim_ascii_start()
+                .strip_prefix(b",")
+                .unwrap_or_default();
+            Some((key, value))
+        })
+    }
+
+    pub(super) fn index(self) -> Option<usize> {
+        let token = std::str::from_utf8(self.0).ok()?;
+        let unsigned = token.strip_prefix('-').unwrap_or(token);
+        let (significand, exponent) = unsigned.split_once(['e', 'E']).unwrap_or((unsigned, "0"));
+        let (whole, fraction) = significand.split_once('.').unwrap_or((significand, ""));
+        let digits = whole.bytes().chain(fraction.bytes());
+        if whole.is_empty() || !digits.clone().all(|digit| digit.is_ascii_digit()) {
+            return None;
         }
+        let Some(trailing_zeros) = digits.clone().rev().position(|digit| digit != b'0') else {
+            return Some(0);
+        };
+        if token.starts_with('-') {
+            return None;
+        }
+        let significant_len = whole.len() + fraction.len() - trailing_zeros;
+        let decimal_point = whole.len().checked_add_signed(exponent.parse().ok()?)?;
+        let appended_zeros = decimal_point.checked_sub(significant_len)?;
+        digits
+            .take(significant_len)
+            .chain(std::iter::repeat_n(b'0', appended_zeros))
+            .try_fold(0_usize, |sum, digit| {
+                sum.checked_mul(10)?.checked_add(usize::from(digit - b'0'))
+            })
+    }
+
+    pub(super) fn string_value(self) -> Option<Cow<'a, str>> {
+        let mut input = self.0;
+        let text = std::str::from_utf8(string(&mut input)?).ok()?;
+        if !text.contains('\\') {
+            return Some(Cow::Borrowed(text));
+        }
+        let mut decoded = String::new();
+        let mut chars = text.chars();
+        while let Some(character) = chars.next() {
+            let character = if character == '\\' {
+                match chars.next()? {
+                    'b' => '\u{0008}',
+                    'f' => '\u{000c}',
+                    'n' => '\n',
+                    'r' => '\r',
+                    't' => '\t',
+                    'u' => unicode_escape(&mut chars)?,
+                    character @ ('"' | '\\' | '/') => character,
+                    _ => return None,
+                }
+            } else {
+                character
+            };
+            decoded.push(character);
+        }
+        Some(Cow::Owned(decoded))
     }
 
     pub(super) fn elements(self) -> impl Iterator<Item = Self> {
@@ -100,10 +190,31 @@ impl<'a> Json<'a> {
         })
     }
 
+    pub(super) fn is_string_in_array(self, name: &[u8]) -> bool {
+        self.elements().any(|element| element.is_string(name))
+    }
+
     pub(super) fn is_string(self, name: &[u8]) -> bool {
         let mut input = self.0;
         string(&mut input).is_some_and(|key| key_matches(key, name))
     }
+}
+
+fn unicode_escape(chars: &mut Chars<'_>) -> Option<char> {
+    fn code_unit(chars: &mut Chars<'_>) -> Option<u16> {
+        (0..4).try_fold(0_u16, |code, _| {
+            Some(code * 16 + chars.next()?.to_digit(16)? as u16)
+        })
+    }
+
+    let first = code_unit(chars)?;
+    if !(0xd800..=0xdbff).contains(&first) {
+        return char::from_u32(u32::from(first));
+    }
+    if chars.next()? != '\\' || chars.next()? != 'u' {
+        return None;
+    }
+    char::decode_utf16([first, code_unit(chars)?]).next()?.ok()
 }
 
 fn string<'a>(input: &mut &'a [u8]) -> Option<&'a [u8]> {

@@ -89,6 +89,9 @@ fn stl_default_preserves_object_and_facet_colors() {
     let reference = ImportContext::new(&meta, "pc")
         .named_subproduct("material:stl:default")
         .unwrap();
+    let colored_reference = ImportContext::new(&meta, "pc")
+        .named_subproduct(&format!("material:vertex-colors:{reference}"))
+        .unwrap();
 
     for attributes in [&[0_u16][..], &[0, 0x801f][..]] {
         let mut bytes = vec![0; 80];
@@ -102,8 +105,14 @@ fn stl_default_preserves_object_and_facet_colors() {
             bytes.extend(attribute.to_le_bytes());
         }
         let (bundle, primitive) = import_single_primitive("colored.stl", &bytes);
-        assert_eq!(primitive.material, Some(reference));
-        let product = bundle.get(reference).unwrap();
+        let facet_colors = attributes.len() > 1;
+        let expected = if facet_colors {
+            colored_reference
+        } else {
+            reference
+        };
+        assert_eq!(primitive.material, Some(expected));
+        let product = bundle.get(expected).unwrap();
         assert_eq!(product.kind, NpakEntryKind::Material3d);
         let material = Material3dAsset::from_cooked(&product.bytes).unwrap();
         let mesh = MeshAsset::from_cooked(&bundle.get(primitive.mesh).unwrap().bytes).unwrap();
@@ -122,6 +131,7 @@ fn stl_default_preserves_object_and_facet_colors() {
             &Material3dDescriptor {
                 base_color,
                 alpha_mode: MaterialAlphaMode::Blend,
+                use_vertex_colors: facet_colors,
                 ..Default::default()
             }
         );
@@ -129,15 +139,16 @@ fn stl_default_preserves_object_and_facet_colors() {
 }
 
 #[test]
-fn ply_uses_the_runtime_default_with_vertex_colors() {
+fn ply_assigns_a_material_with_vertex_colors() {
     let ply = b"ply\nformat ascii 1.0\nelement vertex 3\n\
         property float x\nproperty float y\nproperty float z\n\
         property uchar red\nproperty uchar green\nproperty uchar blue\n\
         element face 1\nproperty list uchar int vertex_indices\nend_header\n\
         0 0 0 255 0 255\n1 0 0 255 0 255\n0 1 0 255 0 255\n3 0 1 2\n";
     let (bundle, primitive) = import_single_primitive("colored.ply", ply);
-    assert_eq!(primitive.material, None);
-    assert_eq!(bundle.subproducts().len(), 1);
+    let product = bundle.get(primitive.material.unwrap()).unwrap();
+    let material = Material3dAsset::from_cooked(&product.bytes).unwrap();
+    assert!(material.descriptor().use_vertex_colors);
     let mesh = MeshAsset::from_cooked(&bundle.get(primitive.mesh).unwrap().bytes).unwrap();
     assert_eq!(
         mesh.attributes().colors.as_deref().unwrap(),

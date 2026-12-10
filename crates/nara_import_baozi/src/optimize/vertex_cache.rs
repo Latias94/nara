@@ -1,8 +1,11 @@
 use std::collections::{HashMap, VecDeque};
 
+use nara_asset::convex_hull::ConvexHullError;
 use nara_asset::model::{
-    Indices, MeshAsset, MeshAssetError, MeshAttributes, MeshMorphTarget, MeshTopology, MorphDelta3d,
+    Indices, MeshAsset, MeshAssetError, MeshAttributes, MeshMorphTarget, MeshTopology,
+    MorphDelta3d, SubMeshRange,
 };
+use nara_core::Vec3;
 
 const CACHE_SIZE: usize = 32;
 
@@ -14,8 +17,16 @@ pub enum GeometryOptimizationError {
     InvalidSettings(&'static str),
     #[error("invalid convex hull geometry or collision payload")]
     InvalidHull,
+    #[error("mesh has no nondegenerate drawable triangles")]
+    NoDrawableTriangles,
     #[error(transparent)]
     Mesh(#[from] MeshAssetError),
+}
+
+impl From<ConvexHullError> for GeometryOptimizationError {
+    fn from(_: ConvexHullError) -> Self {
+        Self::InvalidHull
+    }
 }
 
 /// Returns the number of simulated post-transform misses per triangle.
@@ -43,10 +54,22 @@ pub fn average_cache_miss_ratio(indices: &[u32], cache_size: usize) -> f32 {
 pub fn optimize_mesh_vertex_cache(
     mesh: &MeshAsset,
 ) -> Result<MeshAsset, GeometryOptimizationError> {
+    optimize_mesh_vertex_cache_with_reorder(mesh, true)
+}
+
+/// Compacts vertex fetches and optionally optimizes the post-transform cache. Blended or
+/// material-overridden primitives can preserve their authored triangle order exactly.
+pub fn optimize_mesh_vertex_cache_with_reorder(
+    mesh: &MeshAsset,
+    allow_triangle_reorder: bool,
+) -> Result<MeshAsset, GeometryOptimizationError> {
     if mesh.topology() != MeshTopology::TriangleList {
         return Err(GeometryOptimizationError::UnsupportedTopology);
     }
     let source: Vec<u32> = mesh.indices().iter().collect();
+    if !allow_triangle_reorder {
+        return compact_mesh(mesh, source);
+    }
     let mut reordered = source.clone();
     let mut cursor = 0;
     for range in mesh.submeshes() {
@@ -66,11 +89,31 @@ pub fn optimize_mesh_vertex_cache(
     compact_mesh(mesh, reordered)
 }
 
-pub(super) fn compact_mesh(
+fn compact_mesh(
     mesh: &MeshAsset,
     reordered: Vec<u32>,
 ) -> Result<MeshAsset, GeometryOptimizationError> {
-    let mut remap = vec![u32::MAX; mesh.positions().len()];
+    compact_streams(
+        mesh.positions(),
+        mesh.attributes(),
+        mesh.morph_targets(),
+        mesh.default_morph_weights(),
+        mesh.topology(),
+        mesh.submeshes().to_vec(),
+        reordered,
+    )
+}
+
+pub(super) fn compact_streams(
+    source_positions: &[Vec3],
+    source_attributes: &MeshAttributes,
+    source_targets: &[MeshMorphTarget],
+    default_weights: &[f32],
+    topology: MeshTopology,
+    submeshes: Vec<SubMeshRange>,
+    reordered: Vec<u32>,
+) -> Result<MeshAsset, GeometryOptimizationError> {
+    let mut remap = vec![u32::MAX; source_positions.len()];
     let mut vertex_order = Vec::new();
     let mut output_indices = Vec::with_capacity(reordered.len());
     for old in reordered {
@@ -88,9 +131,8 @@ pub(super) fn compact_mesh(
 
     let positions = vertex_order
         .iter()
-        .map(|&index| mesh.positions()[index])
+        .map(|&index| source_positions[index])
         .collect();
-    let source_attributes = mesh.attributes();
     let attributes = MeshAttributes {
         normals: remap_stream(&source_attributes.normals, &vertex_order),
         tangents: remap_stream(&source_attributes.tangents, &vertex_order),
@@ -99,8 +141,7 @@ pub(super) fn compact_mesh(
         colors: remap_stream(&source_attributes.colors, &vertex_order),
         skin: remap_stream(&source_attributes.skin, &vertex_order),
     };
-    let targets: Vec<_> = mesh
-        .morph_targets()
+    let targets: Vec<_> = source_targets
         .iter()
         .map(|target| MeshMorphTarget {
             positions: remap_morph(&target.positions, &remap, &vertex_order),
@@ -108,23 +149,20 @@ pub(super) fn compact_mesh(
             tangents: remap_morph(&target.tangents, &remap, &vertex_order),
         })
         .collect();
-    let indices = match mesh.indices() {
-        Indices::U16(_) => Indices::U16(
+    let indices = if vertex_order.len() <= usize::from(u16::MAX) + 1 {
+        Indices::U16(
             output_indices
                 .into_iter()
                 .map(|index| index as u16)
                 .collect(),
-        ),
-        _ => Indices::U32(output_indices),
+        )
+    } else {
+        Indices::U32(output_indices)
     };
-    Ok(MeshAsset::from_streams(
-        positions,
-        indices,
-        attributes,
-        mesh.topology(),
-        mesh.submeshes().to_vec(),
-    )?
-    .with_morph_targets(targets, mesh.default_morph_weights().to_vec())?)
+    Ok(
+        MeshAsset::from_streams(positions, indices, attributes, topology, submeshes)?
+            .with_morph_targets(targets, default_weights.to_vec())?,
+    )
 }
 
 fn remap_stream<T: Copy>(source: &Option<Vec<T>>, vertex_order: &[usize]) -> Option<Vec<T>> {

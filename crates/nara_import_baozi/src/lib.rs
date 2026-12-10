@@ -39,7 +39,7 @@ impl AssetImporter for BaoziImporter {
     }
 
     fn version(&self) -> &str {
-        "nara.baozi.v4"
+        "nara.baozi.v5"
     }
 
     fn extensions(&self) -> &[&str] {
@@ -64,12 +64,17 @@ impl AssetImporter for BaoziImporter {
 
 /// Imports model bytes and reports recoverable issues alongside the cooked products.
 /// Warnings are available for the current import only.
+///
+/// The glTF vendor extension `NARA_materials_subsurface` is supported on materials with
+/// `subsurfaceFactor` in `[0, 1]` (default zero), linear RGB `subsurfaceColorFactor` in
+/// `[0, 1]` (default white), a nonnegative `subsurfaceRadius` (default zero), and optional
+/// `subsurfaceTexture` textureInfo. Its red channel is a linear mask of the factor.
 pub fn import_with_report(
     bytes: &[u8],
     ctx: &ImportContext<'_>,
 ) -> Result<ModelImportReport, ImportError> {
     let settings = BaoziImportSettings::read(ctx)?;
-    let report = io::read(bytes, ctx)?;
+    let report = io::read_with_settings(bytes, ctx, &settings)?;
     let format = report.format.id;
     let mut warnings = report
         .diagnostics
@@ -80,7 +85,8 @@ pub fn import_with_report(
     if format == "gltf" {
         gltf_diagnostics::record_ignored_tangents(bytes, &report.scene, &mut warnings);
     }
-    let scene = geometry::prepare(report.scene, format, &mut warnings)?;
+    let mut scene = geometry::prepare(report.scene, format, &mut warnings)?;
+    appearance::prepare_vertex_color_materials(&mut scene, format);
     let mut products = Vec::new();
     let appearance::EncodedAppearance {
         materials,

@@ -7,7 +7,7 @@ use baozi::{
         ConvertSpace, GenerateNormals, NormalMode, OptimizeMeshes, PassContext, PostProcessPass,
         Triangulate,
     },
-    scene::{Material, MeshId, MorphMode, NodeId, TopologyKind},
+    scene::{AlphaMode, Material, MeshId, MorphMode, NodeId, TopologyKind},
 };
 use nara_asset::{
     AssetProductRef, ImportContext, ImportError, ImportedProduct, NpakEntryKind,
@@ -23,8 +23,9 @@ use super::{
     name_counts,
 };
 use crate::optimize::{
-    convex_collision_kind, convex_collision_product, encode_convex_hulls, lod_mesh_product,
-    optimize_mesh_vertex_cache, simplify_mesh_qem, vhacd_decompose_mesh,
+    ConvexHullSetAsset, GeometryOptimizationError, convex_collision_kind, convex_collision_product,
+    lod_mesh_product, mesh_triangles, optimize_mesh_vertex_cache_with_reorder, simplify_mesh_qem,
+    vhacd_decompose_triangles,
 };
 
 mod attachment;
@@ -229,6 +230,7 @@ pub(super) fn encode(
     }
 
     let mut meshes = HashMap::new();
+    let mut collision_payloads = HashMap::<MeshId, Option<Vec<u8>>>::new();
     let mut extra_placements = HashMap::new();
     let mut instance_nodes = Vec::with_capacity(scene.mesh_instances.len());
     for instance in &scene.mesh_instances {
@@ -261,6 +263,9 @@ pub(super) fn encode(
                     .filter(|name| mesh_names.get(name) == Some(&1));
                 let variant = if skeleton.is_some() { ":skinned" } else { "" };
                 let mut primitives = Vec::with_capacity(mesh.primitives.len());
+                let collect_collision = settings.geometry.vhacd.is_some()
+                    && !collision_payloads.contains_key(&instance.mesh);
+                let mut collision_triangles = Vec::new();
                 for (index, primitive) in mesh.primitives.iter().enumerate() {
                     let asset =
                         mesh::convert(primitive, &mesh.default_morph_weights, skeleton, format)
@@ -291,7 +296,24 @@ pub(super) fn encode(
                     } else {
                         None
                     };
-                    mesh_products(reference, asset, &settings.geometry, &mut staged)?;
+                    if collect_collision && asset.topology() == MeshTopology::TriangleList {
+                        collision_triangles.extend(mesh_triangles(&asset));
+                    }
+                    let allow_triangle_reorder = material
+                        .is_some_and(|reference| reference.source_id() == ctx.source_id())
+                        && primitive.material.is_some_and(|id| {
+                            matches!(
+                                scene[id].alpha_mode,
+                                AlphaMode::Opaque | AlphaMode::Mask { .. }
+                            )
+                        });
+                    mesh_products(
+                        reference,
+                        asset,
+                        &settings.geometry,
+                        allow_triangle_reorder,
+                        &mut staged,
+                    )?;
                     primitives.push(ModelPrimitive {
                         mesh: reference,
                         material,
@@ -301,6 +323,34 @@ pub(super) fn encode(
                     return Err(invalid(format!(
                         "mesh {mesh_index} has no drawable primitives"
                     )));
+                }
+                if let Some(spec) = settings.geometry.vhacd {
+                    // Material primitives share one local-space collision volume and hull budget.
+                    // Skinning variants change vertex streams, not the authored base triangles.
+                    let bytes = match collision_payloads.entry(instance.mesh) {
+                        Entry::Occupied(entry) => entry.into_mut(),
+                        Entry::Vacant(entry) => {
+                            let hulls = vhacd_decompose_triangles(collision_triangles, spec)
+                                .map_err(ImportError::adapter)?;
+                            let bytes = if hulls.is_empty() {
+                                None
+                            } else {
+                                let set = ConvexHullSetAsset::new(hulls)
+                                    .map_err(GeometryOptimizationError::from)
+                                    .map_err(ImportError::adapter)?;
+                                Some(set.encode_cooked())
+                            };
+                            entry.insert(bytes)
+                        }
+                    };
+                    if let Some(bytes) = bytes {
+                        staged.push(ImportedProduct::new(
+                            convex_collision_product(primitives[0].mesh),
+                            convex_collision_kind(),
+                            bytes.clone(),
+                            Vec::new(),
+                        ));
+                    }
                 }
                 entry.insert(primitives)
             }
@@ -351,43 +401,55 @@ fn mesh_products(
     reference: AssetProductRef,
     mesh: MeshAsset,
     settings: &GeometryOptimizationSettings,
+    allow_triangle_reorder: bool,
     products: &mut Vec<ImportedProduct>,
 ) -> Result<(), ImportError> {
     let triangles = mesh.topology() == MeshTopology::TriangleList;
-    let mut emit_mesh = |reference, mesh: MeshAsset| {
+    let encode_mesh = |mesh: MeshAsset| {
         let mesh = if settings.vertex_cache && triangles {
-            optimize_mesh_vertex_cache(&mesh).map_err(ImportError::adapter)?
+            optimize_mesh_vertex_cache_with_reorder(&mesh, allow_triangle_reorder)
+                .map_err(ImportError::adapter)?
         } else {
             mesh
         };
-        products.push(ImportedProduct::new(
-            reference,
-            NpakEntryKind::Mesh,
-            mesh.encode_cooked().map_err(ImportError::adapter)?,
-            Vec::new(),
-        ));
-        Ok::<_, ImportError>(())
-    };
-    let collision = if triangles && let Some(spec) = settings.vhacd {
-        Some(vhacd_decompose_mesh(&mesh, spec).map_err(ImportError::adapter)?)
-    } else {
-        None
+        mesh.encode_cooked().map_err(ImportError::adapter)
     };
     if triangles {
+        let mut lods = HashMap::<_, usize>::new();
         for (level, &spec) in settings.auto_lod.iter().enumerate() {
-            let simplified = simplify_mesh_qem(&mesh, spec).map_err(ImportError::adapter)?;
-            emit_mesh(lod_mesh_product(reference, level), simplified)?;
+            // Reuse the simplification and encoding for equal specifications, while retaining
+            // every ordinal product key for authored LOD references.
+            let key = (
+                spec.target_triangle_ratio.to_bits(),
+                if spec.max_quadric_error == 0.0 {
+                    0
+                } else {
+                    spec.max_quadric_error.to_bits()
+                },
+            );
+            let bytes = match lods.entry(key) {
+                Entry::Occupied(entry) => products[*entry.get()].bytes.clone(),
+                Entry::Vacant(entry) => {
+                    let simplified =
+                        simplify_mesh_qem(&mesh, spec).map_err(ImportError::adapter)?;
+                    entry.insert(products.len());
+                    encode_mesh(simplified)?
+                }
+            };
+            products.push(ImportedProduct::new(
+                lod_mesh_product(reference, level),
+                NpakEntryKind::Mesh,
+                bytes,
+                Vec::new(),
+            ));
         }
     }
-    emit_mesh(reference, mesh)?;
-    if let Some(hulls) = collision.filter(|hulls| !hulls.is_empty()) {
-        products.push(ImportedProduct::new(
-            convex_collision_product(reference),
-            convex_collision_kind(),
-            encode_convex_hulls(&hulls),
-            Vec::new(),
-        ));
-    }
+    products.push(ImportedProduct::new(
+        reference,
+        NpakEntryKind::Mesh,
+        encode_mesh(mesh)?,
+        Vec::new(),
+    ));
     Ok(())
 }
 

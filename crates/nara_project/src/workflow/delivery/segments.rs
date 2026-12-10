@@ -17,7 +17,10 @@ use nara_core::AssetId;
 
 use super::{
     DeliveryError, GAME_ARCHIVE, PSO_MANIFEST, PSO_MANIFEST_COOKED, SegmentedDeliveryReport,
-    assets::Pack, check_export_stop, check_stop, write_archive,
+    assets::Pack,
+    check_export_stop, check_stop,
+    freshness::{ARCHIVE_RECEIPT, CookReceipt},
+    write_archive,
 };
 
 struct Grouping<'a> {
@@ -156,6 +159,7 @@ pub(super) fn cook(
     scenes: &[AssetId],
     declared: &[AssetId],
     project: &Path,
+    receipt: CookReceipt,
     stop: &mut impl FnMut() -> bool,
 ) -> Result<(PublishedPacks, u64), DeliveryError> {
     let project = SourceDirectory::open_root(project)?;
@@ -166,25 +170,40 @@ pub(super) fn cook(
     recover(&state)?;
     let mut archive = state.stage_file(false)?;
     let bytes = write_archive(pack, archive.file())?;
+    archive.file().rewind()?;
+    let archive_hash = hash(archive.file())?;
+    let receipt = receipt.stage(&state, bytes, archive_hash)?;
     let packs = publish_packs(pack, scenes, declared, &directory, false, stop)?;
     let manifest = packs.stage_manifest(&state, false)?;
     let [pso_json, pso_cooked] = stage_pso(&state, pack, false)?;
     check_stop(stop)?;
     project.sync_entries()?;
-    commit(&state, [archive, pso_json, pso_cooked, manifest])?;
+    commit(
+        &state,
+        [archive, pso_json, pso_cooked, manifest, receipt],
+        archive_hash,
+    )?;
     Ok((packs, bytes))
 }
 
 const COOK_LOCK: &str = "cook.lock";
 const PENDING_COOK: &str = "cook-pending";
-const JOURNAL_MAGIC: &[u8; 4] = b"NCP2";
-const ROLLBACK_FILES: [(&str, &str); 4] = [
+const JOURNAL_MAGIC: &[u8; 4] = b"NCP3";
+const NCP2_FILES: [(&str, &str); 4] = [
     (GAME_ARCHIVE, "cook-rollback.npak"),
     (PSO_MANIFEST, "cook-rollback.pso.json"),
     (PSO_MANIFEST_COOKED, "cook-rollback.npso"),
     (ASSET_BUILD_MANIFEST, "cook-rollback.assets.manifest"),
 ];
+const ROLLBACK_FILES: [(&str, &str); 5] = [
+    NCP2_FILES[0],
+    NCP2_FILES[1],
+    NCP2_FILES[2],
+    NCP2_FILES[3],
+    (ARCHIVE_RECEIPT, "cook-rollback.receipt.json"),
+];
 const JOURNAL_BYTES: u64 = 4 + ROLLBACK_FILES.len() as u64 * (32 + 33);
+const NCP2_JOURNAL_BYTES: u64 = 4 + NCP2_FILES.len() as u64 * (32 + 33);
 const NCP1_JOURNAL_BYTES: u64 = 4 + 3 * (32 + 33);
 const ARCHIVE_JOURNAL_BYTES: u64 = 32 + 33;
 
@@ -207,9 +226,10 @@ pub fn with_cook_snapshot<T>(
 fn commit(
     state: &SourceDirectory,
     mut staged: [StagedSourceFile<'_>; ROLLBACK_FILES.len()],
+    archive_hash: blake3::Hash,
 ) -> io::Result<()> {
-    let mut next = [blake3::Hash::from_bytes([0; 32]); ROLLBACK_FILES.len()];
-    for (file, digest) in staged.iter_mut().zip(&mut next) {
+    let mut next = [archive_hash; ROLLBACK_FILES.len()];
+    for (file, digest) in staged.iter_mut().zip(&mut next).skip(1) {
         file.file().rewind()?;
         *digest = hash(file.file())?;
     }
@@ -229,7 +249,7 @@ fn commit(
         .zip(ROLLBACK_FILES)
         .try_for_each(|(mut file, (name, _))| file.publish(name, true))
         .and_then(|()| {
-            if publication_matches(state, next)? {
+            if publication_matches(state, ROLLBACK_FILES, next)? {
                 Ok(())
             } else {
                 Err(io::Error::other(
@@ -238,7 +258,7 @@ fn commit(
             }
         });
     if let Err(error) = result {
-        rollback(state, previous)
+        rollback(state, ROLLBACK_FILES, previous)
             .and_then(|()| finish_commit(state, journal))
             .map_err(|rollback| {
                 io::Error::other(format!(
@@ -291,18 +311,10 @@ fn recover(state: &SourceDirectory) -> io::Result<()> {
     let len = file.metadata()?.len();
     match len {
         JOURNAL_BYTES => {
-            read_magic(file, JOURNAL_MAGIC)?;
-            let mut next = [blake3::Hash::from_bytes([0; 32]); ROLLBACK_FILES.len()];
-            for digest in &mut next {
-                *digest = read_digest(file)?;
-            }
-            let mut previous = [None; ROLLBACK_FILES.len()];
-            for old in &mut previous {
-                *old = read_previous(file)?;
-            }
-            if !publication_matches(state, next)? {
-                rollback(state, previous)?;
-            }
+            recover_digests(state, file, JOURNAL_MAGIC, ROLLBACK_FILES)?;
+        }
+        NCP2_JOURNAL_BYTES => {
+            recover_digests(state, file, b"NCP2", NCP2_FILES)?;
         }
         ARCHIVE_JOURNAL_BYTES => {
             // Before NCP1, the manifest was the final publication marker and only the
@@ -341,6 +353,27 @@ fn recover(state: &SourceDirectory) -> io::Result<()> {
     finish_commit(state, journal)
 }
 
+fn recover_digests<const N: usize>(
+    state: &SourceDirectory,
+    file: &mut File,
+    magic: &[u8; 4],
+    files: [(&str, &str); N],
+) -> io::Result<()> {
+    read_magic(file, magic)?;
+    let mut next = [blake3::Hash::from_bytes([0; 32]); N];
+    for digest in &mut next {
+        *digest = read_digest(file)?;
+    }
+    let mut previous = [None; N];
+    for old in &mut previous {
+        *old = read_previous(file)?;
+    }
+    if !publication_matches(state, files, next)? {
+        rollback(state, files, previous)?;
+    }
+    Ok(())
+}
+
 fn read_magic(file: &mut File, expected: &[u8; 4]) -> io::Result<()> {
     let mut magic = [0; 4];
     file.read_exact(&mut magic)?;
@@ -373,11 +406,12 @@ fn manifest_has_build(state: &SourceDirectory, build: blake3::Hash) -> io::Resul
     }
 }
 
-fn publication_matches(
+fn publication_matches<const N: usize>(
     state: &SourceDirectory,
-    next: [blake3::Hash; ROLLBACK_FILES.len()],
+    files: [(&str, &str); N],
+    next: [blake3::Hash; N],
 ) -> io::Result<bool> {
-    for ((name, _), digest) in ROLLBACK_FILES.into_iter().zip(next) {
+    for ((name, _), digest) in files.into_iter().zip(next) {
         if !matches_digest(state, name, digest)? {
             return Ok(false);
         }
@@ -402,11 +436,12 @@ fn matches_digest(state: &SourceDirectory, name: &str, expected: blake3::Hash) -
     Ok(hash(&mut file)? == expected)
 }
 
-fn rollback(
+fn rollback<const N: usize>(
     state: &SourceDirectory,
-    previous: [Option<blake3::Hash>; ROLLBACK_FILES.len()],
+    files: [(&str, &str); N],
+    previous: [Option<blake3::Hash>; N],
 ) -> io::Result<()> {
-    for ((name, backup), digest) in ROLLBACK_FILES.into_iter().zip(previous) {
+    for ((name, backup), digest) in files.into_iter().zip(previous) {
         restore_file(state, name, backup, digest)?;
     }
     Ok(())

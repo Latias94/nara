@@ -20,7 +20,8 @@ pub(super) const MASK_IMAGE_PROFILE_PREFIX: &str = "srgb-mask-";
 pub struct BaoziImportSettings {
     /// Material3d targets keyed by `material:name:<unique glTF name>`,
     /// `material:gltf:<source ordinal>`, `material:gltf:default`, `material:obj:<name>`,
-    /// or `material:stl:default`. Replacing a material removes its embedded product.
+    /// `material:stl:default`, or the generated default slots `material:obj-default:default`
+    /// and `material:ply:default`. Replacing a material removes its embedded products.
     #[serde(deserialize_with = "material_overrides")]
     pub material_overrides: BTreeMap<String, AssetProductRef>,
     /// Image targets keyed by `image:<profile>:<identity>` for bindings of retained materials.
@@ -126,7 +127,7 @@ fn material_overrides<'de, D: Deserializer<'de>>(
         match identity.split_once(':') {
             Some(("name" | "obj", name)) => is_slot_label(name),
             Some(("gltf", index)) => index == "default" || is_ordinal(index),
-            Some(("stl", "default")) => true,
+            Some(("stl" | "ply" | "obj-default", "default")) => true,
             _ => false,
         }
     })

@@ -1,19 +1,47 @@
-use std::f32::consts::{PI, TAU};
+use std::{
+    f32::consts::{PI, TAU},
+    sync::Arc,
+};
 
-use nara_core::{Vec2, Vec3};
-use nara_render_data::IrradianceSh3d;
+use nara_asset::{
+    image::{ImageAsset, SamplerDescriptor},
+    model::{MaterialAlphaMode, TextureUvSet, UvTransform2d},
+};
+use nara_core::{Vec2, Vec3, Vec4};
+use nara_render_data::{IrradianceSh3d, RenderLayers};
 
-use super::BakeError;
+use super::{BakeError, environment::Environment, texture::sample};
 
 const MAX_RADIANCE: f32 = 65_504.0;
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub(super) struct Triangle {
     pub(super) positions: [Vec3; 3],
     pub(super) normals: [Vec3; 3],
     pub(super) normal: Vec3,
-    pub(super) albedo: [Vec3; 3],
+    pub(super) albedo: Vec3,
     pub(super) emissive: Vec3,
+    pub(super) alpha_mode: MaterialAlphaMode,
+    pub(super) double_sided: bool,
+    pub(super) layers: RenderLayers,
+    pub(super) casts_shadows: bool,
+    pub(super) receives_shadows: bool,
+    pub(super) use_vertex_colors: bool,
+    pub(super) colors: [Vec3; 3],
+    pub(super) color_alpha: [f32; 3],
+    pub(super) base_alpha: f32,
+    pub(super) uv0: Option<[Vec2; 3]>,
+    pub(super) uv1: Option<[Vec2; 3]>,
+    pub(super) base_texture: Option<TextureSample>,
+    pub(super) emissive_texture: Option<TextureSample>,
+}
+
+#[derive(Clone)]
+pub(super) struct TextureSample {
+    pub(super) image: Arc<ImageAsset>,
+    pub(super) sampler: SamplerDescriptor,
+    pub(super) uv_set: TextureUvSet,
+    pub(super) transform: UvTransform2d,
 }
 
 impl Triangle {
@@ -27,13 +55,13 @@ impl Triangle {
             .unwrap_or(self.normal)
     }
 
-    fn hit(&self, ray: Ray) -> Option<(f32, Vec2)> {
+    fn hit(&self, ray: Ray) -> Option<(f32, Vec2, bool)> {
         let [a, b, c] = self.positions;
         let ab = b - a;
         let ac = c - a;
         let cross = ray.direction.cross(ac);
         let det = ab.dot(cross);
-        if det == 0.0 {
+        if det == 0.0 || (det < 0.0 && !self.double_sided) {
             return None;
         }
         let offset = ray.origin - a;
@@ -42,7 +70,70 @@ impl Triangle {
         let v = ray.direction.dot(cross) / det;
         let distance = ac.dot(cross) / det;
         (u >= 0.0 && v >= 0.0 && u + v <= 1.0 && distance > 0.0 && distance < ray.limit)
-            .then_some((distance, Vec2::new(u, v)))
+            .then_some((distance, Vec2::new(u, v), det > 0.0))
+    }
+
+    fn uv_at(&self, set: TextureUvSet, bary: Vec2) -> Option<Vec2> {
+        let values = match set {
+            TextureUvSet::Uv0 => self.uv0,
+            TextureUvSet::Uv1 => self.uv1,
+        }?;
+        Some(Self::interpolate_uv(values, bary))
+    }
+
+    fn texture_at(&self, texture: &TextureSample, bary: Vec2) -> Vec4 {
+        self.uv_at(texture.uv_set, bary)
+            .map(|uv| sample(&texture.image, texture.transform.apply(uv), texture.sampler))
+            .unwrap_or(Vec4::ONE)
+    }
+
+    fn opacity_at(&self, bary: Vec2) -> f32 {
+        let vertex_alpha = if self.use_vertex_colors {
+            Self::interpolate_scalar(self.color_alpha, bary)
+        } else {
+            1.0
+        };
+        let texture_alpha = self
+            .base_texture
+            .as_ref()
+            .map_or(1.0, |texture| self.texture_at(texture, bary).w);
+        self.base_alpha * vertex_alpha * texture_alpha
+    }
+
+    fn ray_is_blocked(&self, bary: Vec2) -> bool {
+        match self.alpha_mode {
+            MaterialAlphaMode::Blend => false,
+            MaterialAlphaMode::Mask { cutoff } => self.opacity_at(bary) >= cutoff,
+            MaterialAlphaMode::Opaque => true,
+        }
+    }
+
+    fn albedo_at(&self, bary: Vec2) -> Vec3 {
+        let vertex = if self.use_vertex_colors {
+            Self::interpolate(self.colors, bary)
+        } else {
+            Vec3::ONE
+        };
+        let texture = self.base_texture.as_ref().map_or(Vec3::ONE, |texture| {
+            self.texture_at(texture, bary).truncate()
+        });
+        self.albedo * vertex * texture
+    }
+
+    fn emission_at(&self, bary: Vec2) -> Vec3 {
+        self.emissive_texture
+            .as_ref()
+            .map_or(self.emissive, |texture| {
+                self.emissive * self.texture_at(texture, bary).truncate()
+            })
+    }
+
+    fn interpolate_uv(values: [Vec2; 3], bary: Vec2) -> Vec2 {
+        values[0] * (1.0 - bary.x - bary.y) + values[1] * bary.x + values[2] * bary.y
+    }
+
+    fn interpolate_scalar(values: [f32; 3], bary: Vec2) -> f32 {
+        values[0] * (1.0 - bary.x - bary.y) + values[1] * bary.x + values[2] * bary.y
     }
 
     fn bounds(&self) -> Bounds {
@@ -140,7 +231,13 @@ impl Node {
         Some(Self { bounds, content })
     }
 
-    fn hit(&self, tracer: &Tracer, ray: &mut Ray, shadow: bool) -> Option<(usize, Vec2)> {
+    fn hit(
+        &self,
+        tracer: &Tracer,
+        ray: &mut Ray,
+        shadow: bool,
+        layers: RenderLayers,
+    ) -> Option<(usize, Vec2, bool)> {
         if !self.bounds.intersects(*ray) {
             return None;
         }
@@ -148,22 +245,28 @@ impl Node {
             NodeContent::Leaf(range) => {
                 let mut best = None;
                 for &index in &tracer.order[range.clone()] {
-                    if let Some((distance, bary)) = tracer.triangles[index].hit(*ray) {
+                    let triangle = &tracer.triangles[index];
+                    if !layers.intersects(triangle.layers) || shadow && !triangle.casts_shadows {
+                        continue;
+                    }
+                    if let Some((distance, bary, front_face)) = triangle.hit(*ray)
+                        && triangle.ray_is_blocked(bary)
+                    {
                         if shadow {
-                            return Some((index, bary));
+                            return Some((index, bary, front_face));
                         }
                         ray.limit = distance;
-                        best = Some((index, bary));
+                        best = Some((index, bary, front_face));
                     }
                 }
                 best
             }
             NodeContent::Branch(children) => {
-                let left = children[0].hit(tracer, ray, shadow);
+                let left = children[0].hit(tracer, ray, shadow, layers);
                 if shadow && left.is_some() {
                     return left;
                 }
-                children[1].hit(tracer, ray, shadow).or(left)
+                children[1].hit(tracer, ray, shadow, layers).or(left)
             }
         }
     }
@@ -172,6 +275,8 @@ impl Node {
 pub(super) struct Light {
     rgb: Vec3,
     kind: LightKind,
+    layers: RenderLayers,
+    shadows_enabled: bool,
 }
 enum LightKind {
     Directional(Vec3),
@@ -183,10 +288,17 @@ enum LightKind {
 }
 
 impl Light {
-    pub(super) fn directional(forward: Vec3, rgb: Vec3) -> Self {
+    pub(super) fn directional(
+        forward: Vec3,
+        rgb: Vec3,
+        layers: RenderLayers,
+        shadows_enabled: bool,
+    ) -> Self {
         Self {
             rgb,
             kind: LightKind::Directional(-forward),
+            layers,
+            shadows_enabled,
         }
     }
 
@@ -195,6 +307,8 @@ impl Light {
         range: f32,
         rgb: Vec3,
         cone: Option<(Vec3, f32, f32)>,
+        layers: RenderLayers,
+        shadows_enabled: bool,
     ) -> Self {
         let cone = cone.map(|(forward, inner, outer)| (forward, inner.cos(), outer.cos()));
         Self {
@@ -204,6 +318,8 @@ impl Light {
                 range,
                 cone,
             },
+            layers,
+            shadows_enabled,
         }
     }
 
@@ -223,47 +339,30 @@ impl Light {
                 if distance >= range {
                     return None;
                 }
-                let fade = (1.0 - (distance / range).powi(4)).powi(2);
+                let fade = (1.0 - (distance / range).powi(4)).max(0.0).powi(2);
                 let cone = cone.map_or(1.0, |(forward, inner, outer)| {
                     let cosine = -direction.dot(forward);
-                    let weight = ((cosine - outer) / (inner - outer).max(1e-6)).clamp(0.0, 1.0);
-                    weight * weight * (3.0 - 2.0 * weight)
+                    ((cosine - outer) / (inner - outer).max(0.00001))
+                        .clamp(0.0, 1.0)
+                        .powi(2)
                 });
                 (cone > 0.0).then_some((
                     direction,
                     distance,
-                    limit(self.rgb * (fade * cone / delta.length_squared().max(1e-6))),
+                    limit(self.rgb * (fade * cone / delta.length_squared().max(0.01))),
                 ))
             }
         }
     }
 }
 
-#[derive(Default)]
-pub(super) struct Environment {
-    pub(super) ambient: Vec3,
-    pub(super) sky: [Vec3; 3],
-}
-
-impl Environment {
-    fn sample(&self, direction: Vec3) -> Vec3 {
-        let [ground, horizon, zenith] = self.sky;
-        limit(
-            self.ambient
-                + horizon.lerp(
-                    if direction.y >= 0.0 { zenith } else { ground },
-                    direction.y.abs(),
-                ),
-        )
-    }
-}
-
 pub(super) struct Tracer {
     pub(super) triangles: Vec<Triangle>,
     lights: Vec<Light>,
-    environment: Environment,
+    ambient: Vec<(RenderLayers, Vec3)>,
     samples: u32,
     bounces: u32,
+    include_direct: bool,
     order: Vec<usize>,
     bvh: Option<Node>,
 }
@@ -272,39 +371,75 @@ impl Tracer {
     pub(super) fn new(
         triangles: Vec<Triangle>,
         lights: Vec<Light>,
-        environment: Environment,
+        ambient: Vec<(RenderLayers, Vec3)>,
         samples: u32,
         bounces: u32,
+        include_direct: bool,
     ) -> Self {
         let mut order: Vec<_> = (0..triangles.len()).collect();
         let bvh = Node::build(&triangles, &mut order, 0);
         Self {
             triangles,
             lights,
-            environment,
+            ambient,
             samples,
             bounces,
+            include_direct,
             order,
             bvh,
         }
     }
 
-    fn direct(&self, origin: Vec3, normal: Vec3, geometric: Vec3) -> Vec3 {
+    fn direct(
+        &self,
+        origin: Vec3,
+        normal: Vec3,
+        geometric: Vec3,
+        layers: RenderLayers,
+        receives_shadows: bool,
+    ) -> Vec3 {
         let start = offset(origin, geometric);
         self.lights
             .iter()
             .filter_map(|light| {
-                let (direction, distance, radiance) = light.direction_at(start)?;
+                if !layers.intersects(light.layers) {
+                    return None;
+                }
+                let (direction, distance, radiance) = light.direction_at(origin)?;
                 let cosine = normal.dot(direction);
                 (cosine > 0.0
                     && geometric.dot(direction) > 0.0
-                    && self.visible(start, direction, distance))
+                    && self.visible(
+                        start,
+                        direction,
+                        distance,
+                        layers,
+                        receives_shadows && light.shadows_enabled,
+                    ))
                 .then_some(radiance * (cosine / PI))
             })
             .sum()
     }
 
-    fn visible(&self, origin: Vec3, direction: Vec3, limit: f32) -> bool {
+    fn ambient(&self, layers: RenderLayers) -> Vec3 {
+        self.ambient
+            .iter()
+            .filter(|(mask, _)| layers.intersects(*mask))
+            .map(|(_, rgb)| *rgb)
+            .sum()
+    }
+
+    fn visible(
+        &self,
+        origin: Vec3,
+        direction: Vec3,
+        limit: f32,
+        layers: RenderLayers,
+        shadows: bool,
+    ) -> bool {
+        if !shadows {
+            return true;
+        }
         self.bvh.as_ref().is_none_or(|node| {
             node.hit(
                 self,
@@ -314,12 +449,20 @@ impl Tracer {
                     limit,
                 },
                 true,
+                layers,
             )
             .is_none()
         })
     }
 
-    fn incoming(&self, origin: Vec3, direction: Vec3, rng: &mut Sampler) -> Vec3 {
+    fn incoming(
+        &self,
+        origin: Vec3,
+        direction: Vec3,
+        rng: &mut Sampler,
+        layers: RenderLayers,
+        environment: &Environment,
+    ) -> Vec3 {
         let mut ray = Ray {
             origin,
             direction,
@@ -328,29 +471,28 @@ impl Tracer {
         let mut result = Vec3::ZERO;
         let mut weight = Vec3::ONE;
         for depth in 0..=self.bounces {
-            let Some((index, bary)) = self
+            let Some((index, bary, front_face)) = self
                 .bvh
                 .as_ref()
-                .and_then(|tree| tree.hit(self, &mut ray, false))
+                .and_then(|tree| tree.hit(self, &mut ray, false, layers))
             else {
-                result += weight * self.environment.sample(ray.direction);
+                result += weight * environment.sample(ray.direction);
                 break;
             };
-            let triangle = self.triangles[index];
-            result += weight * limit(triangle.emissive);
+            let triangle = &self.triangles[index];
+            if front_face || triangle.double_sided {
+                result += weight * limit(triangle.emission_at(bary));
+            }
             if depth == self.bounces {
                 break;
             }
             let point = ray.origin + ray.direction * ray.limit;
-            let sign = if triangle.normal.dot(ray.direction) < 0.0 {
-                1.0
-            } else {
-                -1.0
-            };
+            let sign = if front_face { 1.0 } else { -1.0 };
             let geometric = triangle.normal * sign;
             let normal = triangle.normal_at(bary) * sign;
-            weight *= Triangle::interpolate(triangle.albedo, bary);
-            result += weight * self.direct(point, normal, geometric);
+            weight *= triangle.albedo_at(bary);
+            result +=
+                weight * self.direct(point, normal, geometric, layers, triangle.receives_shadows);
             if weight.max_element() == 0.0 {
                 break;
             }
@@ -379,10 +521,12 @@ impl Tracer {
         index: usize,
         bary: Vec2,
         seed: u64,
+        environment: &Environment,
         stop: &impl Fn() -> bool,
     ) -> Result<Vec3, BakeError> {
-        let triangle = self.triangles[index];
-        let point = Triangle::interpolate(triangle.positions, bary);
+        let triangle = &self.triangles[index];
+        let [a, b, c] = triangle.positions.map(Vec3::as_dvec3);
+        let point = (a + (b - a) * f64::from(bary.x) + (c - a) * f64::from(bary.y)).as_vec3();
         let normal = triangle.normal_at(bary);
         let start = offset(point, triangle.normal);
         let mut incoming = Vec3::ZERO;
@@ -393,11 +537,23 @@ impl Tracer {
             let mut sampler = Sampler::new(seed, sample);
             let direction = hemisphere(normal, sampler.stratified(sample, self.samples));
             if direction.dot(triangle.normal) > 0.0 {
-                incoming += self.incoming(start, direction, &mut sampler);
+                incoming +=
+                    self.incoming(start, direction, &mut sampler, triangle.layers, environment);
             }
         }
         Ok(limit(
-            self.direct(point, normal, triangle.normal) + incoming / self.samples as f32,
+            (if self.include_direct {
+                self.ambient(triangle.layers)
+                    + self.direct(
+                        point,
+                        normal,
+                        triangle.normal,
+                        triangle.layers,
+                        triangle.receives_shadows,
+                    )
+            } else {
+                Vec3::ZERO
+            }) + incoming / self.samples as f32,
         ))
     }
 
@@ -405,14 +561,27 @@ impl Tracer {
         &self,
         position: Vec3,
         seed: u64,
+        layers: RenderLayers,
+        environment: &Environment,
         stop: &impl Fn() -> bool,
     ) -> Result<IrradianceSh3d, BakeError> {
         let mut bands = [Vec3::ZERO; 9];
-        for light in &self.lights {
-            if let Some((direction, distance, rgb)) = light.direction_at(position)
-                && self.visible(position, direction, distance)
+        if self.include_direct {
+            let [r, g, b] = self.ambient(layers).to_array();
+            add_sh(
+                &mut bands,
+                IrradianceSh3d::from_constant(nara_core::Color::rgb(r, g, b)),
+            );
+            for light in self
+                .lights
+                .iter()
+                .filter(|light| layers.intersects(light.layers))
             {
-                add_sh(&mut bands, IrradianceSh3d::from_directional(direction, rgb));
+                if let Some((direction, distance, rgb)) = light.direction_at(position)
+                    && self.visible(position, direction, distance, layers, light.shadows_enabled)
+                {
+                    project_radiance(&mut bands, direction, rgb);
+                }
             }
         }
         for sample in 0..self.samples {
@@ -425,15 +594,22 @@ impl Tracer {
             let (sin, cos) = (TAU * uv.y).sin_cos();
             let r = (1.0 - y * y).max(0.0).sqrt();
             let direction = Vec3::new(r * cos, y, r * sin);
-            // Weight the uniform sphere sample and cancel the directional constructor's 1/PI.
-            let rgb = self.incoming(position, direction, &mut sampler)
-                * (4.0 * PI * PI / self.samples as f32);
-            add_sh(&mut bands, IrradianceSh3d::from_directional(direction, rgb));
+            let rgb = self.incoming(position, direction, &mut sampler, layers, environment)
+                * (4.0 * PI / self.samples as f32);
+            project_radiance(&mut bands, direction, rgb);
         }
         Ok(IrradianceSh3d::from_coefficients(
             bands.map(|band| band.to_array()),
         ))
     }
+}
+
+fn project_radiance(sum: &mut [Vec3; 9], direction: Vec3, integrated: Vec3) {
+    // The directional constructor applies another 1/PI after the cosine band weights.
+    add_sh(
+        sum,
+        IrradianceSh3d::from_directional(direction, integrated * PI),
+    );
 }
 
 fn add_sh(sum: &mut [Vec3; 9], sh: IrradianceSh3d) {
@@ -446,7 +622,33 @@ fn limit(color: Vec3) -> Vec3 {
     color.clamp(Vec3::ZERO, Vec3::splat(MAX_RADIANCE))
 }
 fn offset(point: Vec3, normal: Vec3) -> Vec3 {
-    point + normal * (1e-5 + point.abs().max_element() * 2e-7)
+    Vec3::new(
+        bias_coordinate(point.x, normal.x),
+        bias_coordinate(point.y, normal.y),
+        bias_coordinate(point.z, normal.z),
+    )
+}
+
+fn bias_coordinate(position: f32, normal: f32) -> f32 {
+    if normal == 0.0 {
+        return position;
+    }
+    // Near zero, a few ULPs of the coordinate will not clear intersection roundoff.
+    if position.abs() < 1.0 / 32.0 {
+        return position + normal * (4.0 * f32::EPSILON);
+    }
+    let steps = (normal.abs() * 4.0).ceil() as u32;
+    let bits = position.to_bits();
+    let shifted = if position.is_sign_negative() == normal.is_sign_negative() {
+        f32::from_bits(bits + steps)
+    } else {
+        f32::from_bits(bits - steps)
+    };
+    if shifted.is_finite() {
+        shifted
+    } else {
+        position
+    }
 }
 
 fn hemisphere(normal: Vec3, sample: Vec2) -> Vec3 {
@@ -501,3 +703,7 @@ fn mix(mut x: u64) -> u64 {
     x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
     x ^ (x >> 31)
 }
+
+#[cfg(test)]
+#[path = "../../../../tests/unit/bake_lighting/trace.rs"]
+mod tests;

@@ -1,10 +1,14 @@
 //! Voxelized hierarchical approximate convex decomposition for cooked collision meshes.
 
-use super::GeometryOptimizationError;
-use super::convex::{ConvexHull3d, Hull};
 use nara_asset::{
     import_settings_serde as serde,
     model::{MeshAsset, MeshTopology},
+};
+use nara_core::Vec3;
+
+use super::{
+    ConvexHull3d, GeometryOptimizationError,
+    convex::{BOX_INDICES, Hull, box_corners},
 };
 
 mod voxels;
@@ -48,23 +52,44 @@ impl VhacdSettings {
 }
 
 /// Decomposes a mesh into bounding convex collision pieces at the specified voxel resolution.
-/// Closed meshes fill their enclosed voxels. Open meshes use the rasterized shell, which gives
-/// planar surfaces a one-voxel collision thickness. Degenerate faces contribute no occupancy.
+/// Closed components fill their enclosed voxels using crossing parity. Open components use the
+/// rasterized shell, which gives planar surfaces a one-voxel collision thickness. Degenerate
+/// faces and undrawn index ranges contribute no occupancy.
 /// Cut candidates are ranked by bounding-box volume and compared using their actual hull volumes.
 /// Both the hierarchy and the hull vertex budget are deterministic.
 pub fn vhacd_decompose_mesh(
     mesh: &MeshAsset,
     settings: VhacdSettings,
 ) -> Result<Vec<ConvexHull3d>, GeometryOptimizationError> {
-    let settings = settings.validate()?;
     if mesh.topology() != MeshTopology::TriangleList {
         return Err(GeometryOptimizationError::UnsupportedTopology);
     }
-    let Some(grid) = Grid::rasterize(mesh, settings.resolution) else {
+    vhacd_decompose_triangles(mesh_triangles(mesh).collect(), settings)
+}
+
+pub(crate) fn mesh_triangles(mesh: &MeshAsset) -> impl Iterator<Item = [Vec3; 3]> + '_ {
+    mesh.draw_triangles()
+        .map(|face| face.map(|index| mesh.positions()[index as usize]))
+}
+
+/// The triangles of every material primitive in a logical mesh share one decomposition.
+pub(crate) fn vhacd_decompose_triangles(
+    mut triangles: Vec<[Vec3; 3]>,
+    settings: VhacdSettings,
+) -> Result<Vec<ConvexHull3d>, GeometryOptimizationError> {
+    let settings = settings.validate()?;
+    triangles.retain(|face| {
+        let [a, b, c] = face.map(Vec3::as_dvec3);
+        (b - a).cross(c - a).length_squared() > 0.0
+    });
+    let Some(grid) = Grid::rasterize(&triangles, settings.resolution) else {
         return Ok(Vec::new());
     };
-    let mut parts = vec![Part::new(grid.cells()).ok_or(GeometryOptimizationError::InvalidHull)?];
-    let threshold = parts[0].hull.volume * settings.concavity;
+    let mut parts = vec![
+        Part::new(grid.cells(), settings.max_vertices_per_hull)
+            .ok_or(GeometryOptimizationError::InvalidHull)?,
+    ];
+    let threshold = parts[0].unreduced_volume * settings.concavity;
     while parts.len() < settings.max_convex_hulls {
         let Some((index, part)) = parts
             .iter()
@@ -78,7 +103,7 @@ pub fn vhacd_decompose_mesh(
         else {
             break;
         };
-        if let Some((left, right)) = part.split(threshold) {
+        if let Some((left, right)) = part.split(threshold, settings.max_vertices_per_hull) {
             parts[index] = left;
             parts.push(right);
         } else {
@@ -88,13 +113,21 @@ pub fn vhacd_decompose_mesh(
     parts
         .into_iter()
         .map(|part| {
-            let hull = part.hull.limit_vertices(settings.max_vertices_per_hull);
-            let vertices = hull
+            let hull = part.hull;
+            let vertices: Vec<_> = hull
                 .vertices
-                .into_iter()
-                .map(|point| grid.world(point))
+                .iter()
+                .map(|&point| grid.world(point))
                 .collect();
-            ConvexHull3d::new(vertices, hull.indices)
+            if let Ok(encoded) = ConvexHull3d::new(vertices, hull.indices) {
+                return Ok(encoded);
+            }
+            // At large local coordinates, a voxel can be narrower than one f32 ULP.
+            // Rounding can collapse vertices or faces. An outward-rounded box preserves
+            // the part's coverage and gives the cooker a representable closed hull.
+            let bounds = grid.world_bounds(&hull.vertices);
+            ConvexHull3d::new(box_corners(&bounds).to_vec(), BOX_INDICES.to_vec())
+                .map_err(GeometryOptimizationError::from)
         })
         .collect()
 }
@@ -102,15 +135,18 @@ pub fn vhacd_decompose_mesh(
 struct Part {
     cells: Vec<Cell>,
     hull: Hull,
+    unreduced_volume: f32,
     splittable: bool,
 }
 
 impl Part {
-    fn new(cells: Vec<Cell>) -> Option<Self> {
+    fn new(cells: Vec<Cell>, vertex_limit: usize) -> Option<Self> {
         let hull = Hull::build(&hull_points(&cells), usize::MAX)?;
+        let unreduced_volume = hull.volume;
         Some(Self {
             cells,
-            hull,
+            hull: hull.limit_vertices(vertex_limit),
+            unreduced_volume,
             splittable: true,
         })
     }
@@ -119,7 +155,7 @@ impl Part {
         (self.hull.volume - self.cells.len() as f32).max(0.0)
     }
 
-    fn split(&self, threshold: f32) -> Option<(Self, Self)> {
+    fn split(&self, threshold: f32, vertex_limit: usize) -> Option<(Self, Self)> {
         let mut best = None;
         // Planes through empty space and reentrant corners reduce the boxes' total volume.
         // Always evaluate a midpoint as well so curved or diagonal parts can still split.
@@ -130,7 +166,10 @@ impl Part {
                     .iter()
                     .copied()
                     .partition(|cell| cell[axis] <= at);
-                let (Some(left), Some(right)) = (Self::new(left), Self::new(right)) else {
+                let (Some(left), Some(right)) = (
+                    Self::new(left, vertex_limit),
+                    Self::new(right, vertex_limit),
+                ) else {
                     continue;
                 };
                 let volume = left.hull.volume + right.hull.volume;

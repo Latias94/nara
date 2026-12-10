@@ -7,56 +7,67 @@ use std::{
 use nara_asset::{
     AssetProductRef, NpakEntryKind,
     cooked::NpakArchive,
+    image::ImageAsset,
     model::{
-        Material3dAsset, Material3dDescriptor, MeshAsset, MeshTopology, ModelAsset, ModelLightKind,
+        Material3dAsset, Material3dDescriptor, MaterialAlphaMode, MaterialTexture, MeshAsset,
+        MeshTopology, ShadingModel3d,
     },
 };
 #[cfg(feature = "baozi-importer")]
 use nara_asset::{ImportedBundle, MODEL_IMPORTER};
 #[cfg(feature = "baozi-importer")]
 use nara_core::AssetId;
-use nara_core::{Affine3A, Color, EntityUuid, Vec2, Vec3};
-use nara_render_data::{IrradianceProbe3d, Lightmap3dSource, LightmapUvSet, ProceduralSky};
+use nara_core::{Affine3A, EntityUuid, Vec2, Vec3, Vec4};
+use nara_render_data::{
+    BoneSocket, IrradianceProbe3d, Lightmap3dSource, LightmapUvSet, LodGroup3d, NotShadowCaster,
+    NotShadowReceiver, RenderLayers,
+};
 use nara_scene::{
     authoring::SceneDocument,
     components::{
-        AmbientLight, DirectionalLight, Mesh3dSource, ModelScene3dSource, PointLight,
+        AmbientLight, AnimationSource, DirectionalLight, Mesh3dSource, PointLight,
         RigidBody3dSource, SpotLight, StandardMaterialSource,
     },
-    spatial::Transform3d,
+    spatial::{MorphWeights3d, Transform3d, Visibility},
 };
 
 use super::{
     BakeError, Inspection,
     atlas::UvTriangle,
+    environment::Views,
     invalid,
-    trace::{Environment, Light, Triangle},
+    texture::rgb,
+    trace::{Light, TextureSample, Triangle},
 };
 
 pub(super) struct Products<'a> {
     pub(super) index: &'a Inspection,
-    archive_path: PathBuf,
+    project: PathBuf,
+    asset_root: PathBuf,
     archive: Option<NpakArchive>,
     #[cfg(feature = "baozi-importer")]
     bundles: BTreeMap<AssetId, ImportedBundle>,
     meshes: BTreeMap<AssetProductRef, Arc<MeshAsset>>,
     materials: BTreeMap<AssetProductRef, Arc<Material3dAsset>>,
+    images: BTreeMap<AssetProductRef, Arc<ImageAsset>>,
 }
 
 impl<'a> Products<'a> {
     pub(super) fn new(index: &'a Inspection, project: &Path) -> Self {
         Self {
             index,
-            archive_path: project.join(".nara/game.npak"),
+            project: project.to_path_buf(),
+            asset_root: project.join(index.asset_root.as_str()),
             archive: None,
             #[cfg(feature = "baozi-importer")]
             bundles: BTreeMap::new(),
             meshes: BTreeMap::new(),
             materials: BTreeMap::new(),
+            images: BTreeMap::new(),
         }
     }
 
-    fn product<T>(
+    pub(super) fn product<T>(
         &mut self,
         reference: AssetProductRef,
         kind: NpakEntryKind,
@@ -96,12 +107,10 @@ impl<'a> Products<'a> {
             }
         }
         if self.archive.is_none() {
-            if !self.archive_path.try_exists().map_err(invalid)? {
-                return Err(invalid(format!(
-                    "{kind} product {reference} requires a cooked .nara/game.npak or source import with baozi-importer"
-                )));
-            }
-            self.archive = Some(NpakArchive::open(&self.archive_path).map_err(invalid)?);
+            let archive =
+                crate::workflow::delivery::verify_bake_archive(&self.project, &self.asset_root)
+                    .map_err(BakeError::Archive)?;
+            self.archive = Some(archive);
         }
         let bytes = self
             .archive
@@ -112,7 +121,7 @@ impl<'a> Products<'a> {
         decode(&bytes)
     }
 
-    fn mesh(&mut self, reference: AssetProductRef) -> Result<Arc<MeshAsset>, BakeError> {
+    pub(super) fn mesh(&mut self, reference: AssetProductRef) -> Result<Arc<MeshAsset>, BakeError> {
         if let Some(mesh) = self.meshes.get(&reference) {
             return Ok(Arc::clone(mesh));
         }
@@ -135,48 +144,96 @@ impl<'a> Products<'a> {
         self.materials.insert(reference, Arc::clone(&material));
         Ok(material)
     }
+
+    pub(super) fn image(
+        &mut self,
+        reference: AssetProductRef,
+    ) -> Result<Arc<ImageAsset>, BakeError> {
+        if let Some(image) = self.images.get(&reference) {
+            return Ok(Arc::clone(image));
+        }
+        let image = self.product(reference, NpakEntryKind::Image, |bytes| {
+            ImageAsset::from_cooked(bytes)
+                .map_err(invalid)?
+                .decode_base_rgba8()
+                .map(Arc::new)
+                .map_err(invalid)
+        })?;
+        self.images.insert(reference, Arc::clone(&image));
+        Ok(image)
+    }
 }
 
 pub(super) type Page = (EntityUuid, u32);
+
+pub(super) struct Probe {
+    pub(super) row: usize,
+    pub(super) position: Vec3,
+    pub(super) layers: RenderLayers,
+    pub(super) component: IrradianceProbe3d,
+}
 
 #[derive(Default)]
 pub(super) struct LightingInput {
     pub(super) triangles: Vec<Triangle>,
     pub(super) lights: Vec<Light>,
-    pub(super) environment: Environment,
     pub(super) pages: BTreeMap<Page, Vec<UvTriangle>>,
     pub(super) bindings: BTreeMap<Page, Vec<(usize, Lightmap3dSource)>>,
-    pub(super) probes: Vec<(usize, Vec3, IrradianceProbe3d)>,
+    pub(super) probes: Vec<Probe>,
+    pub(super) views: Views,
+    pub(super) ambient: Vec<(RenderLayers, Vec3)>,
+    pub(super) light_rows: Vec<(usize, RenderLayers)>,
 }
 
 impl LightingInput {
     pub(super) fn gather(
         document: &SceneDocument,
+        frames: &Frames,
         products: &mut Products<'_>,
         stop: &impl Fn() -> bool,
     ) -> Result<Self, BakeError> {
-        let frames = frames(document)?;
         let mut input = Self::default();
         let material_default = Material3dDescriptor::default();
-        let mut sky = None;
-        for (&id, &(index, frame, moving)) in &frames {
+        for frame in frames.values() {
             if stop() {
                 return Err(BakeError::Interrupted);
             }
-            let row = &document.entities[index];
-            let position = frame.translation.into();
-            let forward = frame.transform_vector3(-Vec3::Z).normalize_or_zero();
-            if let Some(probe) = row.typed::<IrradianceProbe3d>()? {
-                input.probes.push((index, position, probe));
+            if !frame.visible || frame.layers.is_empty() {
+                continue;
             }
-            if let Some(ambient) = row.typed::<AmbientLight>()? {
-                input.environment.ambient += rgb(ambient.color) * ambient.intensity;
+            let row = &document.entities[frame.row];
+            input.views.add(row, frame.layers)?;
+            if frame.moving {
+                continue;
             }
-            sky = sky.or(row.typed::<ProceduralSky>()?);
-            if let Some(light) = row.typed::<DirectionalLight>()? {
+            let position = frame.world.translation.into();
+            let forward = frame.world.transform_vector3(-Vec3::Z).normalize_or_zero();
+            if let Some(probe) = row
+                .typed::<IrradianceProbe3d>()?
+                .filter(|probe| probe.enabled)
+            {
+                input.probes.push(Probe {
+                    row: frame.row,
+                    position,
+                    layers: frame.layers,
+                    component: probe,
+                });
+            }
+            let counts = (input.ambient.len(), input.lights.len());
+            if let Some(light) = row.typed::<AmbientLight>()? {
+                input
+                    .ambient
+                    .push((frame.layers, rgb(light.color) * light.intensity));
+            }
+            if let Some(light) = row
+                .typed::<DirectionalLight>()?
+                .filter(|_| forward != Vec3::ZERO)
+            {
                 input.lights.push(Light::directional(
                     forward,
                     rgb(light.color) * light.intensity,
+                    frame.layers,
+                    light.shadows_enabled,
                 ));
             }
             if let Some(light) = row.typed::<PointLight>()? {
@@ -185,21 +242,23 @@ impl LightingInput {
                     light.range,
                     rgb(light.color) * light.intensity,
                     None,
+                    frame.layers,
+                    light.shadows_enabled,
                 ));
             }
-            if let Some(light) = row.typed::<SpotLight>()? {
+            if let Some(light) = row.typed::<SpotLight>()?.filter(|_| forward != Vec3::ZERO) {
                 input.lights.push(Light::local(
                     position,
                     light.range,
                     rgb(light.color) * light.intensity,
                     Some((forward, light.inner_angle, light.outer_angle)),
+                    frame.layers,
+                    light.shadows_enabled,
                 ));
             }
-            if moving {
-                continue;
+            if counts != (input.ambient.len(), input.lights.len()) {
+                input.light_rows.push((frame.row, frame.layers));
             }
-            let source = row.typed::<Lightmap3dSource>()?;
-            let binding = (index, id, source);
             if let Some(mesh) = row.typed::<Mesh3dSource>()? {
                 let mesh = products.mesh(mesh.mesh)?;
                 let material = row
@@ -209,59 +268,8 @@ impl LightingInput {
                 let material = material
                     .as_deref()
                     .map_or(&material_default, Material3dAsset::descriptor);
-                input.mesh(&mesh, material, frame, binding)?;
+                input.mesh(&mesh, material, frame, row, products)?;
             }
-            if let Some(source) = row.typed::<ModelScene3dSource>()? {
-                let model = products.product(source.model, NpakEntryKind::Model, |bytes| {
-                    ModelAsset::from_cooked(bytes).map_err(invalid)
-                })?;
-                let mut frames = vec![None; model.nodes().len()];
-                for (i, node) in model.nodes().iter().enumerate() {
-                    let frame = model_frame(&model, &mut frames, i, frame);
-                    if let Some(light) = &node.light {
-                        let forward = frame
-                            .transform_vector3(light.local_axes.forward)
-                            .normalize_or_zero();
-                        let position = frame.translation.into();
-                        let rgb = light.color * light.intensity;
-                        let light = match light.kind {
-                            ModelLightKind::Directional => Light::directional(forward, rgb),
-                            ModelLightKind::Point { range } => {
-                                Light::local(position, range.unwrap_or(f32::INFINITY), rgb, None)
-                            }
-                            ModelLightKind::Spot {
-                                range,
-                                inner_angle,
-                                outer_angle,
-                            } => Light::local(
-                                position,
-                                range.unwrap_or(f32::INFINITY),
-                                rgb,
-                                Some((forward, inner_angle, outer_angle)),
-                            ),
-                        };
-                        input.lights.push(light);
-                    }
-                    if node.skin.is_some() {
-                        continue;
-                    }
-                    for primitive in &node.primitives {
-                        let mesh = products.mesh(primitive.mesh)?;
-                        let material = source
-                            .material
-                            .or(primitive.material)
-                            .map(|reference| products.material(reference))
-                            .transpose()?;
-                        let material = material
-                            .as_deref()
-                            .map_or(&material_default, Material3dAsset::descriptor);
-                        input.mesh(&mesh, material, frame, binding)?;
-                    }
-                }
-            }
-        }
-        if let Some(sky) = sky {
-            input.environment.sky = [rgb(sky.ground), rgb(sky.horizon), rgb(sky.zenith)];
         }
         Ok(input)
     }
@@ -270,30 +278,26 @@ impl LightingInput {
         &mut self,
         mesh: &MeshAsset,
         material: &Material3dDescriptor,
-        frame: Affine3A,
-        (row, id, source): (usize, EntityUuid, Option<Lightmap3dSource>),
+        frame: &Frame,
+        row: &nara_scene::authoring::SceneEntity,
+        products: &mut Products<'_>,
     ) -> Result<(), BakeError> {
         let attrs = mesh.attributes();
-        if mesh.topology() != MeshTopology::TriangleList
-            || attrs.skin.is_some()
-            || !mesh.morph_targets().is_empty()
-        {
+        if !static_triangles(mesh) || material.alpha_mode == MaterialAlphaMode::Blend {
             return Ok(());
         }
-        let binding = source.or_else(|| {
-            attrs
-                .tex_coords_1
-                .as_ref()
-                .map(|_| Lightmap3dSource::default())
-        });
+        let id = row.id;
+        let binding = row
+            .typed::<Lightmap3dSource>()?
+            .filter(|_| material.shading_model == ShadingModel3d::Pbr);
+        let binding = if row.typed::<LodGroup3d>()?.is_some() {
+            None
+        } else {
+            binding
+        };
         let uvs = binding
             .map(|source| {
-                match source.uv_set {
-                    LightmapUvSet::Uv0 => &attrs.tex_coords_0,
-                    LightmapUvSet::Uv1 => &attrs.tex_coords_1,
-                }
-                .as_deref()
-                .ok_or_else(|| {
+                receiver_uvs(mesh, source).ok_or_else(|| {
                     invalid(format!(
                         "lightmap receiver {id} has no {:?} UVs",
                         source.uv_set
@@ -301,17 +305,27 @@ impl LightingInput {
                 })
             })
             .transpose()?;
-        let normal_matrix = frame.matrix3.inverse().transpose();
-        let mirror = frame.matrix3.determinant() < 0.0;
+        let normal_matrix = frame.world.matrix3.inverse().transpose();
+        let mirror = frame.world.matrix3.determinant() < 0.0;
         let diffuse = rgb(material.base_color).clamp(Vec3::ZERO, Vec3::ONE)
             * ((1.0 - material.metallic) * (1.0 - material.transmission_factor));
         let mut projected = Vec::new();
         let mut edges = HashMap::<[u32; 2], usize>::new();
         let mut charts = Vec::new();
-        let mut indices = mesh.indices().iter();
-        while let (Some(a), Some(b), Some(c)) = (indices.next(), indices.next(), indices.next()) {
+        let casts_shadows = row.typed::<NotShadowCaster>()?.is_none();
+        let receives_shadows = row.typed::<NotShadowReceiver>()?.is_none();
+        let base_texture = material
+            .base_color_texture
+            .map(|texture| load_texture(products, texture))
+            .transpose()?;
+        let emissive_texture = material
+            .emissive_texture
+            .map(|texture| load_texture(products, texture))
+            .transpose()?;
+        for [a, b, c] in mesh.draw_triangles() {
             let vertices = if mirror { [a, c, b] } else { [a, b, c] };
-            let positions = vertices.map(|i| frame.transform_point3(mesh.positions()[i as usize]));
+            let positions =
+                vertices.map(|i| frame.world.transform_point3(mesh.positions()[i as usize]));
             if !positions.iter().all(|point| point.is_finite()) {
                 return Err(invalid(format!("invalid world position on {id}")));
             }
@@ -329,23 +343,38 @@ impl LightingInput {
                         .unwrap_or(normal)
                 })
             });
-            let albedo = vertices.map(|i| {
-                if material.use_vertex_colors {
-                    diffuse
-                        * attrs.colors.as_ref().map_or(Vec3::ONE, |values| {
-                            values[i as usize].truncate().clamp(Vec3::ZERO, Vec3::ONE)
-                        })
-                } else {
-                    diffuse
-                }
+            let colors = vertices.map(|i| {
+                attrs
+                    .colors
+                    .as_ref()
+                    .map_or(Vec4::ONE, |colors| colors[i as usize])
             });
             let triangle = self.triangles.len();
             self.triangles.push(Triangle {
                 positions,
                 normals,
                 normal,
-                albedo,
+                albedo: diffuse,
                 emissive: material.emissive,
+                alpha_mode: material.alpha_mode,
+                double_sided: material.double_sided,
+                layers: frame.layers,
+                casts_shadows,
+                receives_shadows,
+                use_vertex_colors: material.use_vertex_colors,
+                colors: colors.map(|color| color.truncate()),
+                color_alpha: colors.map(|color| color.w),
+                base_alpha: material.base_color.a,
+                uv0: attrs
+                    .tex_coords_0
+                    .as_ref()
+                    .map(|uvs| vertices.map(|i| uvs[i as usize])),
+                uv1: attrs
+                    .tex_coords_1
+                    .as_ref()
+                    .map(|uvs| vertices.map(|i| uvs[i as usize])),
+                base_texture: base_texture.clone(),
+                emissive_texture: emissive_texture.clone(),
             });
             if let Some((uvs, binding)) = uvs.zip(binding) {
                 let uv = vertices.map(|i| uvs[i as usize]);
@@ -387,12 +416,35 @@ impl LightingInput {
             }
             target.extend(projected);
             let entries = self.bindings.entry(key).or_default();
-            if entries.last().is_none_or(|(bound, _)| *bound != row) {
-                entries.push((row, binding));
-            }
+            entries.push((frame.row, binding));
         }
         Ok(())
     }
+}
+
+pub(super) fn static_triangles(mesh: &MeshAsset) -> bool {
+    mesh.topology() == MeshTopology::TriangleList
+        && mesh.attributes().skin.is_none()
+        && mesh.morph_targets().is_empty()
+}
+
+pub(super) fn receiver_uvs(mesh: &MeshAsset, source: Lightmap3dSource) -> Option<&[Vec2]> {
+    match source.uv_set {
+        LightmapUvSet::Uv0 => mesh.attributes().tex_coords_0.as_deref(),
+        LightmapUvSet::Uv1 => mesh.attributes().tex_coords_1.as_deref(),
+    }
+}
+
+fn load_texture(
+    products: &mut Products<'_>,
+    texture: MaterialTexture,
+) -> Result<TextureSample, BakeError> {
+    Ok(TextureSample {
+        image: products.image(texture.image)?,
+        sampler: texture.sampler,
+        uv_set: texture.uv_set,
+        transform: texture.uv_transform,
+    })
 }
 
 fn root(charts: &mut [usize], mut i: usize) -> usize {
@@ -403,23 +455,37 @@ fn root(charts: &mut [usize], mut i: usize) -> usize {
     i
 }
 
-type Frames = BTreeMap<EntityUuid, (usize, Affine3A, bool)>;
+#[derive(Clone, Copy)]
+pub(super) struct Frame {
+    pub(super) row: usize,
+    pub(super) world: Affine3A,
+    pub(super) moving: bool,
+    pub(super) visible: bool,
+    pub(super) layers: RenderLayers,
+}
 
-fn frames(document: &SceneDocument) -> Result<Frames, BakeError> {
+pub(super) type Frames = BTreeMap<EntityUuid, Frame>;
+
+pub(super) fn frames(document: &SceneDocument) -> Result<Frames, BakeError> {
     let rows: BTreeMap<_, _> = document
         .entities
         .iter()
         .enumerate()
         .map(|(index, row)| (row.id, index))
         .collect();
-    let mut resolved = BTreeMap::new();
+    if rows.len() != document.entities.len() {
+        return Err(invalid("duplicate entity UUID in lighting bake"));
+    }
+    let mut resolved = Frames::new();
     for &id in rows.keys() {
-        let (mut next, mut frame, mut moving) = (Some(id), Affine3A::IDENTITY, false);
+        let (mut next, mut frame, mut moving, mut visible) =
+            (Some(id), Affine3A::IDENTITY, false, true);
         let (mut path, mut visited) = (Vec::new(), BTreeSet::new());
         while let Some(id) = next {
-            if let Some(&(_, known, dynamic)) = resolved.get(&id) {
-                frame = known;
-                moving = dynamic;
+            if let Some(known) = resolved.get(&id) {
+                frame = known.world;
+                moving = known.moving;
+                visible = known.visible;
                 break;
             }
             if !visited.insert(id) {
@@ -441,36 +507,26 @@ fn frames(document: &SceneDocument) -> Result<Frames, BakeError> {
             }
             moving |= row
                 .typed::<RigidBody3dSource>()?
-                .is_some_and(|body| body.mode != "static");
-            resolved.insert(row.id, (index, frame, moving));
+                .is_some_and(|body| body.mode != "static")
+                || row.typed::<AnimationSource>()?.is_some()
+                || row.typed::<BoneSocket>()?.is_some()
+                || row.typed::<MorphWeights3d>()?.is_some();
+            visible = match row.typed::<Visibility>()?.unwrap_or_default() {
+                Visibility::Inherited => visible,
+                Visibility::Visible => true,
+                Visibility::Hidden => false,
+            };
+            resolved.insert(
+                row.id,
+                Frame {
+                    row: index,
+                    world: frame,
+                    moving,
+                    visible,
+                    layers: row.typed()?.unwrap_or_default(),
+                },
+            );
         }
     }
     Ok(resolved)
-}
-
-fn model_frame(
-    model: &ModelAsset,
-    frames: &mut [Option<Affine3A>],
-    index: usize,
-    root: Affine3A,
-) -> Affine3A {
-    let (mut next, mut frame) = (Some(index), root);
-    let mut path = Vec::new();
-    while let Some(i) = next {
-        if let Some(known) = frames[i] {
-            frame = known;
-            break;
-        }
-        path.push(i);
-        next = model.nodes()[i].parent.map(|parent| parent as usize);
-    }
-    for i in path.into_iter().rev() {
-        frame *= model.nodes()[i].local_transform;
-        frames[i] = Some(frame);
-    }
-    frame
-}
-
-fn rgb(color: Color) -> Vec3 {
-    Vec3::new(color.r, color.g, color.b)
 }

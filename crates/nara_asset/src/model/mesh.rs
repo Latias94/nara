@@ -286,6 +286,33 @@ impl MeshAsset {
         &self.submeshes
     }
 
+    /// Index ranges submitted for drawing, in order. An empty submesh table draws all indices.
+    pub fn draw_index_ranges(&self) -> impl Iterator<Item = std::ops::Range<usize>> + '_ {
+        self.submeshes
+            .is_empty()
+            .then_some(0..self.indices.len())
+            .into_iter()
+            .chain(self.submeshes.iter().map(|range| {
+                let start = range.first_index as usize;
+                start..start + range.index_count as usize
+            }))
+    }
+
+    /// Vertex indices of drawn triangles. Line and point meshes yield no triangles.
+    pub fn draw_triangles(&self) -> impl Iterator<Item = [u32; 3]> + '_ {
+        let index = |i| match &self.indices {
+            Indices::U16(indices) => u32::from(indices[i]),
+            Indices::U32(indices) => indices[i],
+        };
+        self.draw_index_ranges()
+            .filter(|_| self.topology == MeshTopology::TriangleList)
+            .flat_map(move |range| {
+                range
+                    .step_by(3)
+                    .map(move |i| [index(i), index(i + 1), index(i + 2)])
+            })
+    }
+
     #[must_use]
     pub const fn attributes(&self) -> &MeshAttributes {
         &self.attributes

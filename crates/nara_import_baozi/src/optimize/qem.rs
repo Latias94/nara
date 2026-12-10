@@ -1,16 +1,19 @@
 use std::{
     cmp::Ordering,
     collections::{BTreeMap, BTreeSet, BinaryHeap},
+    ops::Range,
 };
 
 use nara_asset::import_settings_serde as serde;
-use nara_asset::model::{
-    Indices, MeshAsset, MeshAttributes, MeshMorphTarget, MeshTopology, MorphDelta3d, SubMeshRange,
-    VertexSkin,
-};
-use nara_core::{Vec2, Vec3, Vec4};
+use nara_asset::model::{MeshAsset, MeshAttributes, MeshTopology, SubMeshRange, VertexSkin};
+use nara_core::{Vec2, Vec3};
 
-use super::{GeometryOptimizationError, vertex_cache::compact_mesh};
+use super::{GeometryOptimizationError, vertex_cache::compact_streams};
+
+mod morphs;
+mod weld;
+
+use morphs::OwnedMorphs;
 
 #[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(crate = "serde", default, deny_unknown_fields)]
@@ -48,9 +51,9 @@ impl Default for AutoLodSpec {
 struct Quadric([f64; 10]);
 
 impl Quadric {
-    fn add_plane(&mut self, normal: Vec3, distance: f32) {
+    fn add_plane(&mut self, normal: Vec3, point: Vec3) {
         let [x, y, z] = normal.to_array().map(f64::from);
-        let d = f64::from(distance);
+        let d = -normal.as_dvec3().dot(point.as_dvec3());
         let plane = [x, y, z, d];
         let slots = [
             (0, 0),
@@ -105,10 +108,11 @@ impl Quadric {
             [self.0[2], self.0[5], self.0[7]],
         ];
         let b = [-self.0[3], -self.0[6], -self.0[8]];
-        let midpoint = first.midpoint(second);
+        let midpoint = first.as_dvec3().midpoint(second.as_dvec3()).as_vec3();
         let solved = solve3(a, b).map(Vec3::from_array).filter(|point| {
             point.is_finite()
-                && point.distance_squared(midpoint) <= 4.0 * first.distance_squared(second)
+                && point.as_dvec3().distance_squared(midpoint.as_dvec3())
+                    <= 4.0 * first.as_dvec3().distance_squared(second.as_dvec3())
         });
         let candidates = [Some(midpoint), Some(first), Some(second), solved];
         candidates
@@ -121,7 +125,8 @@ impl Quadric {
 }
 
 /// Simplifies triangle meshes with accumulated Garland-Heckbert plane quadrics.
-/// Open edges, non-manifold edges, and vertices shared by material ranges stay fixed.
+/// Exact corner duplicates are welded and degenerate faces removed before simplification.
+/// Open or non-manifold vertices and vertices shared by material ranges stay fixed.
 /// The error limit is measured in squared mesh units. A constrained mesh can stop early.
 pub fn simplify_mesh_qem(
     mesh: &MeshAsset,
@@ -131,60 +136,84 @@ pub fn simplify_mesh_qem(
     if mesh.topology() != MeshTopology::TriangleList {
         return Err(GeometryOptimizationError::UnsupportedTopology);
     }
-    let ranges = segments(mesh.indices().len(), mesh.submeshes());
-    let source: Vec<u32> = mesh.indices().iter().collect();
-    let mut faces: Vec<_> = source
-        .as_chunks::<3>()
-        .0
-        .iter()
-        .map(|face| Some(face.map(|index| index as usize)))
-        .collect();
-    let mut groups = vec![0; faces.len()];
-    let mut remaining = Vec::with_capacity(ranges.len());
-    for (group, &(start, end, _)) in ranges.iter().enumerate() {
-        groups[start / 3..end / 3].fill(group);
-        remaining.push((end - start) / 3);
+    let mut source: Vec<u32> = mesh.indices().iter().collect();
+    weld::weld_indices(mesh, &mut source);
+    let mut faces = Vec::new();
+    let mut groups = Vec::new();
+    let mut ranges = Vec::new();
+    for (group, range) in mesh.draw_index_ranges().enumerate() {
+        let start = faces.len();
+        for face in source[range].as_chunks::<3>().0 {
+            let face = face.map(|index| index as usize);
+            if face_normal(face.map(|i| mesh.positions()[i])) != Vec3::ZERO {
+                faces.push(Some(face));
+                groups.push(group);
+            }
+        }
+        ranges.push(start..faces.len());
+    }
+    if faces.is_empty() {
+        return Err(GeometryOptimizationError::NoDrawableTriangles);
     }
     let desired = (faces.len() as f64 * f64::from(spec.target_triangle_ratio))
         .round()
         .max(1.0) as usize;
     if desired >= faces.len() {
-        return Ok(mesh.clone());
+        let (indices, submeshes) = collect_indices(&faces, &ranges, !mesh.submeshes().is_empty());
+        return compact_streams(
+            mesh.positions(),
+            mesh.attributes(),
+            mesh.morph_targets(),
+            mesh.default_morph_weights(),
+            mesh.topology(),
+            submeshes,
+            indices,
+        );
     }
     let mut positions = mesh.positions().to_vec();
-    let mut attrs = OwnedAttributes::from_attributes(mesh.attributes());
-    let mut morphs = OwnedMorphs::from_targets(mesh.morph_targets(), positions.len());
+    let mut attrs = mesh.attributes().clone();
+    let mut morphs = OwnedMorphs::from_targets(mesh.morph_targets());
+    let mut remaining: Vec<_> = ranges.iter().map(Range::len).collect();
     let mut vertices: Vec<Vertex> = (0..positions.len()).map(|_| Vertex::default()).collect();
-    let mut edge_counts = BTreeMap::new();
-    for (index, face) in faces.iter().flatten().enumerate() {
+    let mut edge_counts = BTreeMap::<_, (usize, i32)>::new();
+    for (index, face) in faces.iter().enumerate() {
+        let Some(face) = face else { continue };
         let [a, b, c] = face.map(|i| positions[i]);
         let normal = face_normal([a, b, c]);
         for &i in face {
             vertices[i].faces.insert(index);
-            vertices[i].quadric.add_plane(normal, -normal.dot(a));
+            vertices[i].quadric.add_plane(normal, a);
         }
-        for (i, j) in face_edges(*face) {
-            *edge_counts.entry((i, j)).or_insert(0) += 1;
+        let [a, b, c] = *face;
+        for (i, j) in [(a, b), (b, c), (c, a)] {
+            let (count, winding) = edge_counts.entry(ordered_edge(i, j)).or_default();
+            *count += 1;
+            *winding += if i < j { 1 } else { -1 };
         }
     }
-    for (&(a, b), &count) in &edge_counts {
-        if count != 2 {
+    for (&(a, b), &edge) in &edge_counts {
+        if edge != (2, 0) {
             vertices[a].locked = true;
             vertices[b].locked = true;
         }
     }
-    for vertex in &mut vertices {
+    for (id, vertex) in vertices.iter_mut().enumerate() {
         if let Some(&first) = vertex.faces.first() {
             vertex.locked |= vertex
                 .faces
                 .iter()
                 .any(|&face| groups[face] != groups[first]);
+            vertex.locked = vertex.locked || !single_vertex_fan(id, vertex, &faces);
         }
     }
     let mut heap = BinaryHeap::new();
     for &(a, b) in edge_counts.keys() {
         enqueue(&vertices, &positions, &mut heap, a, b);
     }
+    // Candidates with unchanged quadric scores may become eligible when an adjacent face
+    // changes. Retain their scores instead of solving the same systems after each collapse.
+    let mut rejected = BTreeMap::new();
+    drop(edge_counts);
     let mut count = faces.len();
     while count > desired {
         let Some(candidate) = heap.pop() else {
@@ -205,6 +234,7 @@ pub fn simplify_mesh_qem(
             .copied()
             .collect();
         if shared.len() != 2 || remaining[groups[shared[0]]] <= 2 {
+            rejected.insert((a, b), candidate);
             continue;
         }
         let opposite: BTreeSet<_> = shared
@@ -213,6 +243,7 @@ pub fn simplify_mesh_qem(
             .filter(|&vertex| vertex != a && vertex != b)
             .collect();
         if opposite.len() != 2 || !adjacent_a.intersection(&adjacent_b).copied().eq(opposite) {
+            rejected.insert((a, b), candidate);
             continue;
         }
         let affected: Vec<_> = vertices[a]
@@ -220,13 +251,30 @@ pub fn simplify_mesh_qem(
             .union(&vertices[b].faces)
             .copied()
             .collect();
-        if !collapse_preserves_faces(&faces, &positions, &affected, [a, b], candidate.position) {
+        let t = collapse_factor(positions[a], positions[b], candidate.position);
+        if !collapse_preserves_faces(
+            &faces,
+            &positions,
+            &attrs,
+            &affected,
+            [a, b],
+            candidate.position,
+            t,
+        ) {
+            rejected.insert((a, b), candidate);
             continue;
         }
-        let t = collapse_factor(positions[a], positions[b], candidate.position);
+        let skin = attrs
+            .skin
+            .as_ref()
+            .map(|values| blend_skin(values[a], values[b], t));
+        if skin.is_some_and(|influences| influences.is_none()) {
+            rejected.insert((a, b), candidate);
+            continue;
+        }
         positions[a] = candidate.position;
         vertices[a].quadric = vertices[a].quadric.combined(vertices[b].quadric);
-        attrs.interpolate(a, b, t);
+        interpolate_attributes(&mut attrs, a, b, t, skin.flatten());
         morphs.interpolate(a, b, t);
         for index in affected {
             let Some(face) = faces[index] else {
@@ -245,54 +293,39 @@ pub fn simplify_mesh_qem(
             }
         }
         vertices[b].faces.clear();
-        let touched: BTreeSet<_> = adjacent_a
-            .union(&adjacent_b)
-            .copied()
-            .chain([a, b])
-            .collect();
-        let mut reconsider = BTreeSet::new();
-        for i in touched {
-            vertices[i].revision += 1;
-            reconsider.extend(
-                neighbors(&vertices[i], &faces, i)
-                    .into_iter()
-                    .map(|j| ordered_edge(i, j)),
-            );
+        vertices[a].revision += 1;
+        vertices[b].revision += 1;
+        for i in adjacent_a.union(&adjacent_b).copied() {
+            if i == a || i == b {
+                continue;
+            }
+            rejected.remove(&ordered_edge(a, i));
+            rejected.remove(&ordered_edge(b, i));
+            for j in neighbors(&vertices[i], &faces, i) {
+                if j != a
+                    && let Some(candidate) = rejected.remove(&ordered_edge(i, j))
+                {
+                    heap.push(candidate);
+                }
+            }
         }
-        for (a, b) in reconsider {
-            enqueue(&vertices, &positions, &mut heap, a, b);
-        }
-    }
-    if count == source.len() / 3 {
-        return Ok(mesh.clone());
-    }
-    let mut output = Vec::with_capacity(count * 3);
-    let mut submeshes = Vec::new();
-    for (start, end, is_submesh) in ranges {
-        let first_index = output.len() as u32;
-        output.extend(
-            faces[start / 3..end / 3]
-                .iter()
-                .flatten()
-                .flatten()
-                .map(|&i| i as u32),
-        );
-        if is_submesh {
-            submeshes.push(SubMeshRange {
-                first_index,
-                index_count: output.len() as u32 - first_index,
-            });
+        // Only the surviving vertex has a changed quadric and position. Other queued
+        // edges retain their original scores, with topology checked when popped.
+        for neighbor in neighbors(&vertices[a], &faces, a) {
+            let (first, second) = ordered_edge(a, neighbor);
+            enqueue(&vertices, &positions, &mut heap, first, second);
         }
     }
-    let simplified = MeshAsset::from_streams(
-        positions,
-        Indices::U32(output.clone()),
-        attrs.into_attributes(),
+    let (indices, submeshes) = collect_indices(&faces, &ranges, !mesh.submeshes().is_empty());
+    compact_streams(
+        &positions,
+        &attrs,
+        &morphs.into_targets(),
+        mesh.default_morph_weights(),
         MeshTopology::TriangleList,
         submeshes,
-    )?
-    .with_morph_targets(morphs.into_targets(), mesh.default_morph_weights().to_vec())?;
-    compact_mesh(&simplified, output)
+        indices,
+    )
 }
 
 #[derive(Default)]
@@ -366,8 +399,38 @@ fn neighbors(vertex: &Vertex, faces: &[Option<[usize; 3]>], id: usize) -> BTreeS
         .collect()
 }
 
-fn face_edges([a, b, c]: [usize; 3]) -> [(usize, usize); 3] {
-    [ordered_edge(a, b), ordered_edge(b, c), ordered_edge(c, a)]
+fn single_vertex_fan(id: usize, vertex: &Vertex, faces: &[Option<[usize; 3]>]) -> bool {
+    // Each consistently directed incident face contributes one link in the vertex's ring.
+    // Two separate rings meeting only at this vertex are non-manifold even when every edge
+    // has exactly two incident faces.
+    let mut links = BTreeMap::new();
+    for &index in &vertex.faces {
+        let Some(face) = faces[index] else {
+            return false;
+        };
+        let Some(corner) = face.iter().position(|&vertex| vertex == id) else {
+            return false;
+        };
+        let from = face[(corner + 1) % 3];
+        let to = face[(corner + 2) % 3];
+        if links.insert(from, to).is_some() {
+            return false;
+        }
+    }
+    let Some((&start, _)) = links.first_key_value() else {
+        return false;
+    };
+    let mut current = start;
+    for visited in 1..=links.len() {
+        let Some(&next) = links.get(&current) else {
+            return false;
+        };
+        if next == start {
+            return visited == links.len();
+        }
+        current = next;
+    }
+    false
 }
 
 fn face_normal([a, b, c]: [Vec3; 3]) -> Vec3 {
@@ -378,9 +441,11 @@ fn face_normal([a, b, c]: [Vec3; 3]) -> Vec3 {
 fn collapse_preserves_faces(
     faces: &[Option<[usize; 3]>],
     positions: &[Vec3],
+    attributes: &MeshAttributes,
     affected: &[usize],
     [keep, remove]: [usize; 2],
     point: Vec3,
+    t: f64,
 ) -> bool {
     let mut distinct = BTreeSet::new();
     for &index in affected {
@@ -403,29 +468,60 @@ fn collapse_preserves_faces(
         if before.dot(after) <= 0.05 || !distinct.insert(key) {
             return false;
         }
+        for values in [&attributes.tex_coords_0, &attributes.tex_coords_1]
+            .into_iter()
+            .flatten()
+        {
+            let before = uv_area(face.map(|vertex| values[vertex]));
+            let merged = lerp_uv(values[keep], values[remove], t);
+            let after = uv_area(face.map(|vertex| {
+                if vertex == keep || vertex == remove {
+                    merged
+                } else {
+                    values[vertex]
+                }
+            }));
+            if before != 0.0 && before * after <= 0.0 {
+                return false;
+            }
+        }
     }
     true
 }
 
-fn segments(index_count: usize, ranges: &[SubMeshRange]) -> Vec<(usize, usize, bool)> {
-    if ranges.is_empty() {
-        return vec![(0, index_count, false)];
-    }
-    let mut result = Vec::new();
-    let mut cursor = 0;
+fn uv_area([a, b, c]: [Vec2; 3]) -> f64 {
+    (b.as_dvec2() - a.as_dvec2()).perp_dot(c.as_dvec2() - a.as_dvec2())
+}
+
+fn lerp_uv(first: Vec2, second: Vec2, t: f64) -> Vec2 {
+    first.as_dvec2().lerp(second.as_dvec2(), t).as_vec2()
+}
+
+fn collect_indices(
+    faces: &[Option<[usize; 3]>],
+    ranges: &[Range<usize>],
+    has_submeshes: bool,
+) -> (Vec<u32>, Vec<SubMeshRange>) {
+    let mut indices = Vec::new();
+    let mut submeshes = Vec::new();
     for range in ranges {
-        let start = range.first_index as usize;
-        let end = start + range.index_count as usize;
-        if cursor < start {
-            result.push((cursor, start, false));
+        let first_index = indices.len() as u32;
+        indices.extend(
+            faces[range.clone()]
+                .iter()
+                .flatten()
+                .flatten()
+                .map(|&i| i as u32),
+        );
+        let index_count = indices.len() as u32 - first_index;
+        if has_submeshes && index_count != 0 {
+            submeshes.push(SubMeshRange {
+                first_index,
+                index_count,
+            });
         }
-        result.push((start, end, true));
-        cursor = end;
     }
-    if cursor < index_count {
-        result.push((cursor, index_count, false));
-    }
-    result
+    (indices, submeshes)
 }
 
 fn ordered_edge(first: usize, second: usize) -> (usize, usize) {
@@ -466,161 +562,109 @@ fn solve3(matrix: [[f64; 3]; 3], vector: [f64; 3]) -> Option<[f32; 3]> {
         .then_some(result.map(|value| value as f32))
 }
 
-fn collapse_factor(first: Vec3, second: Vec3, point: Vec3) -> f32 {
-    let edge = second - first;
+fn collapse_factor(first: Vec3, second: Vec3, point: Vec3) -> f64 {
+    let first = first.as_dvec3();
+    let edge = second.as_dvec3() - first;
     let denominator = edge.length_squared();
-    if denominator <= f32::EPSILON {
+    if denominator == 0.0 {
         0.5
     } else {
-        ((point - first).dot(edge) / denominator).clamp(0.0, 1.0)
+        ((point.as_dvec3() - first).dot(edge) / denominator).clamp(0.0, 1.0)
     }
 }
 
-struct OwnedAttributes {
-    normals: Option<Vec<Vec3>>,
-    tangents: Option<Vec<Vec4>>,
-    tex_coords_0: Option<Vec<Vec2>>,
-    tex_coords_1: Option<Vec<Vec2>>,
-    colors: Option<Vec<Vec4>>,
-    skin: Option<Vec<VertexSkin>>,
+fn interpolate_attributes(
+    attributes: &mut MeshAttributes,
+    first: usize,
+    second: usize,
+    t: f64,
+    skin: Option<VertexSkin>,
+) {
+    if let Some(values) = &mut attributes.normals {
+        values[first] = values[first]
+            .as_dvec3()
+            .lerp(values[second].as_dvec3(), t)
+            .try_normalize()
+            .map_or(values[first], |normal| normal.as_vec3());
+    }
+    if let Some(values) = &mut attributes.tangents {
+        let tangent = values[first]
+            .truncate()
+            .as_dvec3()
+            .lerp(values[second].truncate().as_dvec3(), t)
+            .as_vec3();
+        let nearest = if t < 0.5 {
+            values[first]
+        } else {
+            values[second]
+        };
+        let tangent = if let Some(normals) = &attributes.normals {
+            let normal = normals[first];
+            orthogonal_tangent(tangent, normal)
+                .or_else(|| orthogonal_tangent(nearest.truncate(), normal))
+                .unwrap_or_else(|| normal.any_orthonormal_vector())
+        } else {
+            tangent.try_normalize().unwrap_or(nearest.truncate())
+        };
+        values[first] = tangent.extend(nearest.w);
+    }
+    interpolate_stream(&mut attributes.tex_coords_0, first, second, t, lerp_uv);
+    interpolate_stream(&mut attributes.tex_coords_1, first, second, t, lerp_uv);
+    interpolate_stream(&mut attributes.colors, first, second, t, |a, b, t| {
+        a.as_dvec4().lerp(b.as_dvec4(), t).as_vec4()
+    });
+    if let (Some(values), Some(skin)) = (&mut attributes.skin, skin) {
+        values[first] = skin;
+    }
 }
 
-impl OwnedAttributes {
-    fn from_attributes(attributes: &MeshAttributes) -> Self {
-        Self {
-            normals: attributes.normals.clone(),
-            tangents: attributes.tangents.clone(),
-            tex_coords_0: attributes.tex_coords_0.clone(),
-            tex_coords_1: attributes.tex_coords_1.clone(),
-            colors: attributes.colors.clone(),
-            skin: attributes.skin.clone(),
-        }
-    }
-
-    fn interpolate(&mut self, first: usize, second: usize, t: f32) {
-        if let Some(values) = &mut self.normals {
-            values[first] = values[first]
-                .lerp(values[second], t)
-                .try_normalize()
-                .unwrap_or(values[first]);
-        }
-        if let Some(values) = &mut self.tangents {
-            let mut tangent = values[first].truncate().lerp(values[second].truncate(), t);
-            if let Some(normals) = &self.normals {
-                tangent -= normals[first] * tangent.dot(normals[first]);
-            }
-            let nearest = if t < 0.5 {
-                values[first]
-            } else {
-                values[second]
-            };
-            values[first] = tangent
-                .try_normalize()
-                .unwrap_or(nearest.truncate())
-                .extend(nearest.w);
-        }
-        interpolate_stream(&mut self.tex_coords_0, first, second, t, |a, b, t| {
-            a.lerp(b, t)
-        });
-        interpolate_stream(&mut self.tex_coords_1, first, second, t, |a, b, t| {
-            a.lerp(b, t)
-        });
-        interpolate_stream(&mut self.colors, first, second, t, |a, b, t| a.lerp(b, t));
-        if let Some(values) = &mut self.skin {
-            values[first] = blend_skin(values[first], values[second], t);
-        }
-    }
-
-    fn into_attributes(self) -> MeshAttributes {
-        MeshAttributes {
-            normals: self.normals,
-            tangents: self.tangents,
-            tex_coords_0: self.tex_coords_0,
-            tex_coords_1: self.tex_coords_1,
-            colors: self.colors,
-            skin: self.skin,
-        }
-    }
+fn orthogonal_tangent(tangent: Vec3, normal: Vec3) -> Option<Vec3> {
+    let tangent = tangent.as_dvec3();
+    let normal = normal.as_dvec3().normalize();
+    let projected = tangent - normal * tangent.dot(normal);
+    (projected.length_squared() > 1e-12).then(|| projected.normalize().as_vec3())
 }
 
 fn interpolate_stream<T: Copy>(
     stream: &mut Option<Vec<T>>,
     first: usize,
     second: usize,
-    t: f32,
-    interpolate: impl FnOnce(T, T, f32) -> T,
+    t: f64,
+    interpolate: impl FnOnce(T, T, f64) -> T,
 ) {
     if let Some(values) = stream {
         values[first] = interpolate(values[first], values[second], t);
     }
 }
 
-fn blend_skin(first: VertexSkin, second: VertexSkin, t: f32) -> VertexSkin {
-    let mut weights = BTreeMap::<u16, f32>::new();
+fn blend_skin(first: VertexSkin, second: VertexSkin, t: f64) -> Option<VertexSkin> {
+    const MAX_DISCARDED_WEIGHT: f64 = 0.01;
+    let mut weights = BTreeMap::<u16, f64>::new();
     for (joint, weight) in first.joints.into_iter().zip(first.weights) {
-        *weights.entry(joint).or_default() += weight * (1.0 - t);
+        if weight > 0.0 {
+            *weights.entry(joint).or_default() += f64::from(weight) * (1.0 - t);
+        }
     }
     for (joint, weight) in second.joints.into_iter().zip(second.weights) {
-        *weights.entry(joint).or_default() += weight * t;
+        if weight > 0.0 {
+            *weights.entry(joint).or_default() += f64::from(weight) * t;
+        }
     }
     let mut influences: Vec<_> = weights.into_iter().collect();
     influences.sort_by(|first, second| second.1.total_cmp(&first.1).then(first.0.cmp(&second.0)));
+    let total = influences.iter().map(|(_, weight)| weight).sum::<f64>();
     influences.truncate(4);
-    let sum = influences.iter().map(|(_, weight)| weight).sum::<f32>();
+    let sum = influences.iter().map(|(_, weight)| weight).sum::<f64>();
+    if sum <= 0.0 || total - sum > MAX_DISCARDED_WEIGHT * total {
+        return None;
+    }
     let mut result = VertexSkin {
         joints: [0; 4],
         weights: [0.0; 4],
     };
     for (index, (joint, weight)) in influences.into_iter().enumerate() {
         result.joints[index] = joint;
-        result.weights[index] = if sum > 0.0 { weight / sum } else { 0.0 };
+        result.weights[index] = (weight / sum) as f32;
     }
-    result
-}
-
-struct OwnedMorphs(Vec<MeshMorphTarget>);
-
-impl OwnedMorphs {
-    fn from_targets(targets: &[MeshMorphTarget], vertices: usize) -> Self {
-        let expand = |source: &Option<MorphDelta3d>| {
-            source.as_ref().map(|delta| match delta {
-                MorphDelta3d::Dense(values) => values.clone(),
-                MorphDelta3d::Sparse { indices, values } => {
-                    let mut dense = vec![Vec3::ZERO; vertices];
-                    for (&index, &value) in indices.iter().zip(values) {
-                        dense[index as usize] = value;
-                    }
-                    dense
-                }
-            })
-        };
-        Self(
-            targets
-                .iter()
-                .map(|target| MeshMorphTarget {
-                    positions: expand(&target.positions).map(MorphDelta3d::Dense),
-                    normals: expand(&target.normals).map(MorphDelta3d::Dense),
-                    tangents: expand(&target.tangents).map(MorphDelta3d::Dense),
-                })
-                .collect(),
-        )
-    }
-
-    fn interpolate(&mut self, first: usize, second: usize, t: f32) {
-        for target in &mut self.0 {
-            for stream in [
-                &mut target.positions,
-                &mut target.normals,
-                &mut target.tangents,
-            ] {
-                if let Some(MorphDelta3d::Dense(values)) = stream {
-                    values[first] = values[first].lerp(values[second], t);
-                }
-            }
-        }
-    }
-
-    fn into_targets(self) -> Vec<MeshMorphTarget> {
-        self.0
-    }
+    Some(result)
 }

@@ -36,6 +36,14 @@ impl DependencyManifest {
         &self.files
     }
 
+    pub fn stem_resolutions(
+        &self,
+    ) -> impl Iterator<Item = (&AssetSourcePath, &[String], &AssetSourcePath)> {
+        self.stem_resolutions
+            .iter()
+            .map(|(probe, resolved)| (&probe.stem, probe.extensions.as_slice(), resolved))
+    }
+
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.files.is_empty() && self.stem_resolutions.is_empty()

@@ -61,7 +61,8 @@ pub struct Collider3dSource {
         "trimesh",
         "heightfield",
         "mesh_bounds",
-        "mesh_trimesh"
+        "mesh_trimesh",
+        "convex_hull_set"
     ))]
     pub shape: String,
     pub half_extents: Vec3,
@@ -79,6 +80,7 @@ pub struct Collider3dSource {
     pub heightfield_columns: u32,
     /// Samples in row-major order and increasing local +Z row order.
     pub heights: PackedF32,
+    /// A mesh product for the mesh modes, or an NCVX product for `convex_hull_set`.
     pub mesh: Option<AssetProductRef>,
 }
 
@@ -108,6 +110,11 @@ impl Collider3dSource {
             "mesh_trimesh" => Some(MeshColliderMode::TriMesh),
             _ => None,
         }
+    }
+
+    #[must_use]
+    pub fn convex_hull_product(&self) -> Option<AssetProductRef> {
+        self.mesh.filter(|_| self.shape == "convex_hull_set")
     }
 
     pub fn validate(&self) -> Result<(), ComponentCodecError> {
@@ -148,10 +155,13 @@ impl Collider3dSource {
                         .iter()
                         .all(|height| (height * self.heightfield_scale.y).is_finite())
             }
-            "mesh_bounds" | "mesh_trimesh" => self.mesh.is_some(),
+            "mesh_bounds" | "mesh_trimesh" | "convex_hull_set" => self.mesh.is_some(),
             _ => false,
         };
-        if valid && self.mesh.is_some() == self.mesh_mode().is_some() {
+        if valid
+            && self.mesh.is_some()
+                == (self.mesh_mode().is_some() || self.shape == "convex_hull_set")
+        {
             Ok(())
         } else {
             Err(ComponentCodecError::invalid_field(

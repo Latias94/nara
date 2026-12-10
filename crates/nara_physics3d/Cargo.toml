@@ -9,7 +9,7 @@ description = "Fixed-step 3D physics and spatial queries for Nara games."
 [dependencies]
 bevy_ecs.workspace = true
 nara_app.workspace = true
-nara_asset = { workspace = true, features = ["runtime"] }
+nara_asset = { workspace = true, features = ["runtime", "cooked"] }
 nara_core.workspace = true
 nara_physics.workspace = true
 nara_reflect.workspace = true

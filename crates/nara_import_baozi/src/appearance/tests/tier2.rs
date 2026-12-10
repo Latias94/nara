@@ -72,13 +72,15 @@ fn glb_maps_tier2_materials_and_color_0_with_per_primitive_variants() {
 }
 
 #[test]
-fn glb_rejects_ior_above_nmat_range() {
+fn glb_round_trips_zero_and_high_ior() {
     let meta = meta();
     let context = ImportContext::new(&meta, "test");
-    let error = BaoziImporter
-        .import(&glb(3.25, false), &context)
-        .unwrap_err();
-    assert!(error.to_string().contains("index of refraction"), "{error}");
+    for ior in [0.0, 3.25] {
+        let bundle = BaoziImporter.import(&glb(ior, false), &context).unwrap();
+        let reference = context.named_subproduct("material:name:Glass").unwrap();
+        let material = Material3dAsset::from_cooked(&bundle.get(reference).unwrap().bytes).unwrap();
+        assert_eq!(material.descriptor().ior, ior);
+    }
 }
 
 fn glb(ior: f32, required: bool) -> Vec<u8> {

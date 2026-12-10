@@ -600,6 +600,25 @@ impl ImageAsset {
         )
     }
 
+    /// Expands block-compressed base texels to RGBA8 for CPU sampling, retaining their color space.
+    /// Already uncompressed images retain their original allocation.
+    #[cfg(feature = "mip-bake")]
+    pub fn decode_base_rgba8(self) -> Result<Self, ImageAssetCreateError> {
+        if self.format == ImageFormat::Rgba8 {
+            return Ok(self);
+        }
+        self.validate_bake_extent()?;
+        let data = mipmap::decode_blocks(self.extent, self.pixels(), self.format);
+        Self::with_mips_and_flags(
+            self.extent,
+            ImageFormat::Rgba8,
+            self.color_space,
+            self.flags,
+            1,
+            data,
+        )
+    }
+
     #[cfg(any(feature = "image-import", feature = "mip-bake"))]
     fn validate_bake_extent(&self) -> Result<(), ImageAssetCreateError> {
         if self.extent.width > MAX_IMPORT_DIMENSION

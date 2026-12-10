@@ -1,6 +1,6 @@
 use std::{collections::BTreeSet, ffi::OsString, path::PathBuf};
 
-use super::{BakeLightingOptions, Command, path_arg, require_end, text_arg, unknown_option};
+use super::{BakeLightingOptions, Command, require_end, text_arg, unknown_option, value_path};
 
 pub(super) fn parse(mut args: impl Iterator<Item = OsString>) -> Result<Command, String> {
     let mut project = PathBuf::from(".");
@@ -16,12 +16,15 @@ pub(super) fn parse(mut args: impl Iterator<Item = OsString>) -> Result<Command,
                 require_end(args)?;
                 return Ok(Command::Help);
             }
-            Some("--project") => project = path_arg(&mut args, "--project")?,
+            Some("--project") => project = value_path(&mut args, "--project")?,
             Some("--scene") => options.scene = Some(text_arg(&mut args, "--scene")?),
             Some("--samples") => options.samples = number(&mut args, "--samples")?,
             Some("--bounces") => options.bounces = number(&mut args, "--bounces")?,
             Some("--atlas-size") => options.atlas_size = number(&mut args, "--atlas-size")?,
-            Some("--output-dir") => options.output_dir = Some(path_arg(&mut args, "--output-dir")?),
+            Some("--output-dir") => {
+                options.output_dir = Some(value_path(&mut args, "--output-dir")?)
+            }
+            Some("--include-direct") => options.include_direct = true,
             Some("--dry-run") => options.dry_run = true,
             Some("--json") => json = true,
             _ => return Err(unknown_option(&arg)),

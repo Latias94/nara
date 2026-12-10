@@ -126,9 +126,9 @@ impl Plugin for Physics3dPlugin {
                 CoreStage::FixedUpdate,
                 (
                     authored::hydrate_bodies,
-                    authored::hydrate_colliders,
                     motor::drive_characters,
                     propagate_physics_spatial,
+                    authored::hydrate_colliders,
                     simulation::collect_body_edits,
                     simulation::step_physics,
                     simulation::write_back_dynamic_state,
@@ -140,10 +140,12 @@ impl Plugin for Physics3dPlugin {
         let world = app.world_mut()?;
         register_spatial_3d(world);
         simulation::register_structural_edits(world);
+        authored::register_asset_loaders(app)?;
         register_schemas(app)
     }
 
     fn finish(&self, app: &mut App) -> Result<(), PluginError> {
+        authored::register_asset_loaders(app)?;
         register_schemas(app)
     }
 }
