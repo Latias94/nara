@@ -8,11 +8,11 @@ use std::{
 
 use nara_asset::{AssetProductRef, SCENE_IMPORTER, cooked::MAX_NPAK_ENTRY_BYTES};
 use nara_core::{AssetId, EntityUuid};
-use nara_reflect::{ComponentSchemaCatalog, Schema};
-use nara_render_data::{LightmapAtlas3d, RenderLayers};
+use nara_reflect::{ComponentSchemaCatalog, ComponentTypeId, Schema};
+use nara_render_data::{LightCookie3d, LightmapAtlas3d, RenderLayers};
 use nara_scene::{
     authoring::{SceneEntity, prefab::expand_prefabs},
-    components::{AmbientLight, DirectionalLight, PointLight, SpotLight},
+    components::{DirectionalLight, PointLight, SpotLight},
     cook::cook_flattened_scene,
 };
 use serde::Serialize;
@@ -26,6 +26,7 @@ use crate::workflow::{delivery::DeliveryError, diagnostics::DIAGNOSTICS_SCHEMA_V
 mod atlas;
 mod environment;
 mod input;
+mod light;
 mod model;
 mod output;
 mod texture;
@@ -403,14 +404,24 @@ fn bake_scene(
     }
     let mut stripped = BTreeSet::new();
     if report.include_direct {
-        for (row, layers) in light_rows {
+        for (row, layers, component) in light_rows {
             if layers.intersects(baked_layers) {
                 let entity = &mut document.entities[row];
-                remove::<AmbientLight>(entity);
-                remove::<DirectionalLight>(entity);
-                remove::<PointLight>(entity);
-                remove::<SpotLight>(entity);
+                entity.components.remove(&ComponentTypeId::new(component));
                 stripped.insert(row);
+            }
+        }
+        for &row in &stripped {
+            let entity = &mut document.entities[row];
+            if ![
+                DirectionalLight::COMPONENT_ID,
+                PointLight::COMPONENT_ID,
+                SpotLight::COMPONENT_ID,
+            ]
+            .into_iter()
+            .any(|id| entity.components.contains_key(&ComponentTypeId::new(id)))
+            {
+                remove::<LightCookie3d>(entity);
             }
         }
     }

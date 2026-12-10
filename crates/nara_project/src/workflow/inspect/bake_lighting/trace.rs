@@ -10,9 +10,12 @@ use nara_asset::{
 use nara_core::{Vec2, Vec3, Vec4};
 use nara_render_data::{IrradianceSh3d, RenderLayers};
 
-use super::{BakeError, environment::Environment, texture::sample};
-
-const MAX_RADIANCE: f32 = 65_504.0;
+use super::{
+    BakeError,
+    environment::Environment,
+    light::{Light, limit},
+    texture::sample,
+};
 
 #[derive(Clone)]
 pub(super) struct Triangle {
@@ -272,90 +275,6 @@ impl Node {
     }
 }
 
-pub(super) struct Light {
-    rgb: Vec3,
-    kind: LightKind,
-    layers: RenderLayers,
-    shadows_enabled: bool,
-}
-enum LightKind {
-    Directional(Vec3),
-    Local {
-        position: Vec3,
-        range: f32,
-        cone: Option<(Vec3, f32, f32)>,
-    },
-}
-
-impl Light {
-    pub(super) fn directional(
-        forward: Vec3,
-        rgb: Vec3,
-        layers: RenderLayers,
-        shadows_enabled: bool,
-    ) -> Self {
-        Self {
-            rgb,
-            kind: LightKind::Directional(-forward),
-            layers,
-            shadows_enabled,
-        }
-    }
-
-    pub(super) fn local(
-        position: Vec3,
-        range: f32,
-        rgb: Vec3,
-        cone: Option<(Vec3, f32, f32)>,
-        layers: RenderLayers,
-        shadows_enabled: bool,
-    ) -> Self {
-        let cone = cone.map(|(forward, inner, outer)| (forward, inner.cos(), outer.cos()));
-        Self {
-            rgb,
-            kind: LightKind::Local {
-                position,
-                range,
-                cone,
-            },
-            layers,
-            shadows_enabled,
-        }
-    }
-
-    fn direction_at(&self, origin: Vec3) -> Option<(Vec3, f32, Vec3)> {
-        match self.kind {
-            LightKind::Directional(direction) => {
-                (direction != Vec3::ZERO).then_some((direction, f32::INFINITY, limit(self.rgb)))
-            }
-            LightKind::Local {
-                position,
-                range,
-                cone,
-            } => {
-                let delta = position - origin;
-                let direction = delta.try_normalize()?;
-                let distance = delta.length();
-                if distance >= range {
-                    return None;
-                }
-                let fade = (1.0 - (distance / range).powi(4)).max(0.0).powi(2);
-                let cone = cone.map_or(1.0, |(forward, inner, outer)| {
-                    let cosine = -direction.dot(forward);
-                    ((cosine - outer) / (inner - outer).max(0.00001))
-                        .clamp(0.0, 1.0)
-                        .powi(2)
-                });
-                (cone > 0.0).then_some((
-                    direction,
-                    distance,
-                    limit(self.rgb * (fade * cone / delta.length_squared().max(0.01))),
-                ))
-            }
-        }
-    }
-}
-
 pub(super) struct Tracer {
     pub(super) triangles: Vec<Triangle>,
     lights: Vec<Light>,
@@ -401,22 +320,20 @@ impl Tracer {
         let start = offset(origin, geometric);
         self.lights
             .iter()
-            .filter_map(|light| {
-                if !layers.intersects(light.layers) {
-                    return None;
-                }
-                let (direction, distance, radiance) = light.direction_at(origin)?;
-                let cosine = normal.dot(direction);
+            .filter(|light| layers.intersects(light.layers))
+            .flat_map(|light| light.samples_at(origin).map(move |sample| (light, sample)))
+            .filter_map(|(light, sample)| {
+                let cosine = normal.dot(sample.direction);
                 (cosine > 0.0
-                    && geometric.dot(direction) > 0.0
+                    && geometric.dot(sample.direction) > 0.0
                     && self.visible(
                         start,
-                        direction,
-                        distance,
+                        sample.direction,
+                        sample.distance,
                         layers,
                         receives_shadows && light.shadows_enabled,
                     ))
-                .then_some(radiance * (cosine / PI))
+                .then_some(sample.radiance * (cosine / PI))
             })
             .sum()
     }
@@ -577,10 +494,16 @@ impl Tracer {
                 .iter()
                 .filter(|light| layers.intersects(light.layers))
             {
-                if let Some((direction, distance, rgb)) = light.direction_at(position)
-                    && self.visible(position, direction, distance, layers, light.shadows_enabled)
-                {
-                    project_radiance(&mut bands, direction, rgb);
+                for sample in light.samples_at(position) {
+                    if self.visible(
+                        position,
+                        sample.direction,
+                        sample.distance,
+                        layers,
+                        light.shadows_enabled,
+                    ) {
+                        project_radiance(&mut bands, sample.direction, sample.radiance);
+                    }
                 }
             }
         }
@@ -618,9 +541,6 @@ fn add_sh(sum: &mut [Vec3; 9], sh: IrradianceSh3d) {
     }
 }
 
-fn limit(color: Vec3) -> Vec3 {
-    color.clamp(Vec3::ZERO, Vec3::splat(MAX_RADIANCE))
-}
 fn offset(point: Vec3, normal: Vec3) -> Vec3 {
     Vec3::new(
         bias_coordinate(point.x, normal.x),

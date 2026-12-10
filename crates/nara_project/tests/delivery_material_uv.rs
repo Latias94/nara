@@ -20,7 +20,10 @@ use nara_project::workflow::{
     delivery::{DeliveryError, DeliveryReport, cook_project_with_importers, default_importers},
 };
 use nara_reflect::{ComponentSchemaCatalog, Schema};
-use nara_render_data::{IrradianceProbe3d, LightmapAtlas3d, LodGroup3d, LodLevel3d};
+use nara_render_core::material::{PsoManifest, PsoPassMask};
+use nara_render_data::{
+    IrradianceProbe3d, LightCookie3d, LightmapAtlas3d, LodGroup3d, LodLevel3d, MultiMesh3d,
+};
 use nara_scene::{
     authoring::{SceneDocument, SceneEntity},
     components::{Collider3dSource, Mesh3dSource, ModelScene3dSource, StandardMaterialSource},
@@ -112,6 +115,14 @@ fn scene_draws_validate_direct_lod_and_model_override_uv_sets() {
 
     check(draw(without_uv, textured), true);
     check(draw(with_uv, textured), false);
+    for (mesh, needs_uv1) in [(without_uv, true), (with_uv, false)] {
+        let mut row = row();
+        let mut multi = MultiMesh3d::default();
+        multi.mesh_source = Some(mesh);
+        multi.material_source = Some(textured);
+        row.set(&multi).unwrap();
+        check(row, needs_uv1);
+    }
     for (base, level, needs_uv1) in [
         (textured, None, true),
         (plain, Some(textured), true),
@@ -138,6 +149,93 @@ fn scene_draws_validate_direct_lod_and_model_override_uv_sets() {
         .unwrap();
         check(row, needs_uv1);
     }
+}
+
+#[test]
+fn delivery_checks_multimesh_and_light_cookie_product_kinds() {
+    let project = project();
+    let root = project.path();
+    let mut importers = default_importers().unwrap();
+    let wrong = primary(GEOMETRY);
+    add_bundle(
+        root,
+        &mut importers,
+        "wrong",
+        "1",
+        ImportedBundle::primary_only(wrong.source_id(), NpakEntryKind::Raw, vec![0], vec![]),
+    );
+    for expected in [
+        NpakEntryKind::Mesh,
+        NpakEntryKind::Material3d,
+        NpakEntryKind::Image,
+    ] {
+        let mut row = row();
+        let mut multi = MultiMesh3d::default();
+        match expected {
+            NpakEntryKind::Mesh => multi.mesh_source = Some(wrong),
+            NpakEntryKind::Material3d => multi.material_source = Some(wrong),
+            NpakEntryKind::Image => row.set(&LightCookie3d::from_asset(wrong)).unwrap(),
+            _ => unreachable!(),
+        }
+        row.set(&multi).unwrap();
+        write_scene(root, row);
+        let error = cook(root, importers.clone()).unwrap_err();
+        assert!(
+            matches!(error, DeliveryError::WrongProductKind {
+            owner, reference, expected: required, actual: NpakEntryKind::Raw,
+        } if owner == primary(SCENE) && reference == wrong && required == expected),
+            "{error}"
+        );
+    }
+}
+
+#[test]
+fn delivery_generates_distinct_stock_transmission_pso() {
+    let project = project();
+    let root = project.path();
+    let mut importers = default_importers().unwrap();
+    let mesh = primary(GEOMETRY);
+    let glass = named(mesh, "glass");
+    let opaque = named(mesh, "opaque");
+    add_bundle(
+        root,
+        &mut importers,
+        "mesh",
+        "1",
+        ImportedBundle::new(
+            mesh_product(mesh, false),
+            vec![
+                material_product(
+                    glass,
+                    Material3dDescriptor {
+                        transmission_factor: 0.75,
+                        ..Default::default()
+                    },
+                ),
+                material_product(opaque, Material3dDescriptor::default()),
+            ],
+        )
+        .unwrap(),
+    );
+    let mut row = row();
+    row.set(&Mesh3dSource { mesh }).unwrap();
+    row.set(&StandardMaterialSource { material: glass })
+        .unwrap();
+    let mut multi = MultiMesh3d::default();
+    multi.mesh_source = Some(mesh);
+    multi.material_source = Some(opaque);
+    row.set(&multi).unwrap();
+    write_scene(root, row);
+    let report = cook(root, importers).unwrap();
+    let manifest =
+        PsoManifest::from_cooked(&fs::read(report.pso_manifest_cooked).unwrap()).unwrap();
+    let [opaque, glass] = manifest.entries() else {
+        panic!("expected two stock PSOs: {:?}", manifest.entries());
+    };
+    assert_eq!((opaque.custom_shader, glass.custom_shader), (None, None));
+    assert!(!opaque.uses_scene_color && glass.uses_scene_color);
+    assert!(opaque.passes.contains(PsoPassMask::DEPTH));
+    assert!(!glass.passes.contains(PsoPassMask::DEPTH));
 }
 
 #[test]

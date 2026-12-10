@@ -4,10 +4,276 @@ use nara_asset::{
         Indices, MaterialAlphaMode, MaterialTexture, MeshTopology, SubMeshRange, TextureUvSet,
     },
 };
-use nara_render_data::{NotShadowCaster, NotShadowReceiver, RenderLayers};
+use nara_core::Affine3A;
+use nara_reflect::{ComponentTypeId, Schema};
+use nara_render_data::{
+    AreaLight3d, LightCookie3d, MultiMesh3d, MultiMesh3dInstance, MultiMesh3dInstances,
+    NotShadowCaster, NotShadowReceiver, RenderLayers,
+};
 use nara_scene::{components::RigidBody3dSource, spatial::Visibility};
 
 use super::*;
+
+#[test]
+fn static_light_cookies_filter_lightmaps_and_probes() {
+    let project = tempfile::tempdir().unwrap();
+    let root = project.path();
+    fixture(root);
+    let scene_path = root.join("assets/box.scene.ron");
+    write_product(root, "image", 21, &image([0, 0, 0, 255]));
+    for kind in 6..=8 {
+        for intensity in [0.0, 1.0] {
+            edit_scene(&scene_path, |scene| {
+                scene
+                    .entities
+                    .retain(|row| [1, 6, 7, 8, 11].map(entity).contains(&row.id));
+                for row in scene
+                    .entities
+                    .iter_mut()
+                    .filter(|row| [6, 7, 8].map(entity).contains(&row.id))
+                {
+                    row.set(&if row.id == entity(kind) {
+                        Visibility::Visible
+                    } else {
+                        Visibility::Hidden
+                    })
+                    .unwrap();
+                    row.set(&Transform3d::looking_at(Vec3::Y * 2.0, Vec3::ZERO, Vec3::Z).unwrap())
+                        .unwrap();
+                    row.set(&LightCookie3d {
+                        intensity,
+                        ..LightCookie3d::from_asset(primary(21))
+                    })
+                    .unwrap();
+                }
+                let probe = scene
+                    .entities
+                    .iter_mut()
+                    .find(|row| row.id == entity(11))
+                    .unwrap();
+                probe.parent = None;
+                probe
+                    .set(&Transform3d::from_translation(Vec3::Y * 0.5))
+                    .unwrap();
+            });
+            cook(root);
+            let output = bake_direct(root);
+            let (atlas, probe) = decode(&output);
+            let pixel = atlas_pixel(&atlas, 32, 32);
+            if intensity == 0.0 {
+                assert!(pixel.min_element() > 0.0, "light {kind}: {pixel:?}");
+                assert!(probe.sh.coefficients()[0][0] > 0.0, "light {kind}");
+            } else {
+                assert!(
+                    atlas
+                        .half_pixels(0)
+                        .iter()
+                        .all(|pixel| pixel[..3] == [0; 3]),
+                    "light {kind}: {pixel:?}"
+                );
+                assert_eq!(probe.sh.coefficients(), &[[0.0; 3]; 9], "light {kind}");
+            }
+        }
+    }
+
+    card(root, 8.0, 1.0, false, false);
+    material(root, 13, Material3dDescriptor::default());
+    edit_scene(&scene_path, |scene| {
+        let mut card = SceneEntity::new(entity(3), "Bounce card");
+        card.set(&Mesh3dSource { mesh: primary(3) }).unwrap();
+        card.set(&StandardMaterialSource {
+            material: primary(13),
+        })
+        .unwrap();
+        scene.entities.push(card);
+        let sun = scene
+            .entities
+            .iter_mut()
+            .find(|row| row.id == entity(6))
+            .unwrap();
+        sun.set(&Visibility::Visible).unwrap();
+        sun.set(&Transform3d::looking_at(-Vec3::Y, Vec3::ZERO, Vec3::Z).unwrap())
+            .unwrap();
+        sun.set(&DirectionalLight {
+            intensity: std::f32::consts::PI,
+            shadows_enabled: false,
+            ..Default::default()
+        })
+        .unwrap();
+        let point = scene
+            .entities
+            .iter_mut()
+            .find(|row| row.id == entity(8))
+            .unwrap();
+        point.set(&Visibility::Hidden).unwrap();
+    });
+    cook(root);
+    assert_eq!(
+        atlas_pixel(&baked_atlas(root, 1, false), 32, 32),
+        Vec3::ZERO
+    );
+    edit_scene(&scene_path, |scene| {
+        let sun = scene
+            .entities
+            .iter_mut()
+            .find(|row| row.id == entity(6))
+            .unwrap();
+        sun.set(&LightCookie3d {
+            intensity: 0.0,
+            ..LightCookie3d::from_asset(primary(21))
+        })
+        .unwrap();
+    });
+    cook(root);
+    assert!(atlas_pixel(&baked_atlas(root, 1, false), 32, 32).min_element() > 0.5);
+}
+
+#[test]
+fn multimesh_walls_cast_shadows_only_for_visible_instances() {
+    let project = tempfile::tempdir().unwrap();
+    let root = project.path();
+    fixture(root);
+    direct_fixture(root);
+    card(root, 0.43, 0.0, false, false);
+    for (visible_count, cast_shadows, blocked) in
+        [(1, true, false), (2, false, false), (2, true, true)]
+    {
+        edit_scene(&root.join("assets/box.scene.ron"), |scene| {
+            let wall = scene
+                .entities
+                .iter_mut()
+                .find(|row| row.id == entity(3))
+                .unwrap();
+            wall.components
+                .remove(&ComponentTypeId::new(Mesh3dSource::COMPONENT_ID));
+            wall.set(&Transform3d::from_translation(Vec3::new(2.0, 1.0, 0.0)))
+                .unwrap();
+            let mut multi = MultiMesh3d::default();
+            multi.mesh_source = Some(primary(3));
+            multi.material_source = Some(primary(13));
+            multi.cast_shadows = cast_shadows;
+            multi.visible_count = Some(visible_count);
+            multi.instances = MultiMesh3dInstances::new(vec![
+                MultiMesh3dInstance::default(),
+                MultiMesh3dInstance {
+                    transform: Affine3A::from_translation(-Vec3::X * 2.0),
+                    ..Default::default()
+                },
+            ])
+            .unwrap();
+            wall.set(&multi).unwrap();
+        });
+        cook(root);
+        let atlas = baked_atlas(root, 0, true);
+        let center = atlas_pixel(&atlas, 32, 32);
+        assert!(atlas_pixel(&atlas, 42, 32).min_element() > 0.3);
+        if blocked {
+            assert_eq!(center, Vec3::ZERO);
+        } else {
+            assert!(center.min_element() > 0.3);
+        }
+    }
+}
+
+#[test]
+fn rectangular_lights_bake_direct_and_bounced_light_into_atlases_and_sh() {
+    let project = tempfile::tempdir().unwrap();
+    let root = project.path();
+    fixture(root);
+    card(root, 8.0, 1.0, false, false);
+    material(root, 13, Material3dDescriptor::default());
+    let path = root.join("assets/box.scene.ron");
+    edit_scene(&path, |scene| {
+        scene
+            .entities
+            .retain(|row| [1, 3, 6, 11].map(entity).contains(&row.id));
+        let area = scene
+            .entities
+            .iter_mut()
+            .find(|row| row.id == entity(6))
+            .unwrap();
+        area.components
+            .remove(&ComponentTypeId::new(DirectionalLight::COMPONENT_ID));
+        area.set(&Transform3d::looking_at(Vec3::Y * 0.25, Vec3::Y, Vec3::Z).unwrap())
+            .unwrap();
+        area.set(&AreaLight3d {
+            intensity: 16.0,
+            width: 2.0,
+            height: 2.0,
+            ..Default::default()
+        })
+        .unwrap();
+        let probe = scene
+            .entities
+            .iter_mut()
+            .find(|row| row.id == entity(11))
+            .unwrap();
+        probe.parent = None;
+        probe
+            .set(&Transform3d::from_translation(Vec3::Y * 0.5))
+            .unwrap();
+    });
+    cook(root);
+    let output = |flags: &[&str]| {
+        let mut args = vec!["--atlas-size", "64", "--samples", "32"];
+        args.extend_from_slice(flags);
+        read_output(root, &json(run(root, &args)))
+    };
+    let (unlit, sh) = decode(&output(&["--bounces", "0"]));
+    assert_eq!(atlas_pixel(&unlit, 32, 32), Vec3::ZERO);
+    assert_eq!(sh.sh.coefficients(), &[[0.0; 3]; 9]);
+    let indirect = output(&["--bounces", "1"]);
+    let (atlas, probe) = decode(&indirect);
+    assert!(atlas_pixel(&atlas, 32, 32).min_element() > 0.05);
+    assert!(probe.sh.coefficients()[0][0] > 0.05);
+
+    edit_scene(&path, |scene| {
+        let area = scene
+            .entities
+            .iter_mut()
+            .find(|row| row.id == entity(6))
+            .unwrap();
+        let mut light = area.typed::<AreaLight3d>().unwrap().unwrap();
+        light.two_sided = true;
+        area.set(&light).unwrap();
+    });
+    cook(root);
+    let direct = bake_direct(root);
+    let (atlas, probe) = decode(&direct);
+    assert!(atlas_pixel(&atlas, 32, 32).min_element() > 0.05);
+    assert!(probe.sh.coefficients()[0][0] > 0.05);
+    let registry = registry();
+    let has_light = |bytes: &[u8]| {
+        CookedScene::parse(bytes)
+            .unwrap()
+            .prepare(&registry)
+            .unwrap()
+            .row(entity(6))
+            .unwrap()
+            .get::<AreaLight3d>()
+            .is_some()
+    };
+    assert!(has_light(&indirect));
+    assert!(!has_light(&direct));
+}
+
+fn bake_direct(root: &Path) -> Vec<u8> {
+    read_output(
+        root,
+        &json(run(
+            root,
+            &[
+                "--atlas-size",
+                "64",
+                "--samples",
+                "16",
+                "--bounces",
+                "0",
+                "--include-direct",
+            ],
+        )),
+    )
+}
 
 #[test]
 fn alpha_cutout_shadows_sample_the_material_uvs() {
