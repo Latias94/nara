@@ -111,7 +111,16 @@ pub async fn nara_segmented_start() -> Result<(), wasm_bindgen::JsValue> {
         })?
         .add_systems(Update, animate)?;
         app.add_systems(Update, walk)?;
-        crate::canvas::start(app).await?;
+        crate::canvas::start(
+            app,
+            crate::canvas::Playback {
+                title: "Coastal WebGPU Qualification",
+                paired_frames: &[CAMERA_CUT_FRAME - 1, 49],
+                grade_pass: Some(AMBER_PASS),
+                observe_frame: None,
+            },
+        )
+        .await?;
         Ok::<(), Box<dyn std::error::Error>>(())
     }
     .await

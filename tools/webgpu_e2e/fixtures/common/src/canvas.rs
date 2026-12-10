@@ -3,22 +3,23 @@ use std::error::Error;
 use nara::{
     asset::web::{wasm_bindgen, wasm_bindgen_futures},
     prelude::*,
-    render_core::{ExtractedViews, RenderFrameBuilder},
+    render_core::{ExtractedViews, RenderFrameBuilder, RenderFrameTarget, graph::PassId},
     render_wgpu::{
-        GpuContext, GpuDeviceRequirements, GpuSubmission, GpuWorkStatus, RenderTargetView,
-        Renderer, wgpu,
+        GpuContext, GpuDeviceRequirements, GpuSubmission, GpuWorkStatus, RenderReport,
+        RenderTargetView, Renderer, wgpu,
     },
     window::PrimaryWindowId,
 };
 use wasm_bindgen::JsCast;
 
-use super::web::{AMBER_PASS, CAMERA_CUT_FRAME};
-
 #[wasm_bindgen::prelude::wasm_bindgen(inline_js = r#"
 export function next_animation_frame() {
     return new Promise(resolve => requestAnimationFrame(resolve));
 }
-export function frame_requested(frame) { return frame <= (globalThis.__nara_e2e?.lastFrame ?? Infinity); }
+export function frame_requested(frame) {
+    const api = globalThis.__nara_e2e;
+    return frame <= (api?.lastFrame ?? Infinity) && !api?.state.gpu.readbackPending;
+}
 export function simulation_frozen() { return globalThis.__nara_e2e?.freeze ?? false; }
 export function begin_frame(frame, pending) { globalThis.__nara_e2e?.beginFrame(frame, pending); }
 export function report_presented(frame, tick, virtual_frame, stamp, serial, graded) {
@@ -48,7 +49,16 @@ extern "C" {
     fn notify_error(message: &str);
 }
 
-pub(super) async fn start(mut app: App) -> Result<(), Box<dyn Error>> {
+type FrameObserver = fn(&World, &RenderReport, RenderFrameTarget) -> Result<(), Box<dyn Error>>;
+
+pub(super) struct Playback {
+    pub title: &'static str,
+    pub paired_frames: &'static [u32],
+    pub grade_pass: Option<PassId>,
+    pub observe_frame: Option<FrameObserver>,
+}
+
+pub(super) async fn start(mut app: App, playback: Playback) -> Result<(), Box<dyn Error>> {
     let browser = web_sys::window().ok_or("missing browser window")?;
     let canvas = browser
         .document()
@@ -79,7 +89,7 @@ pub(super) async fn start(mut app: App) -> Result<(), Box<dyn Error>> {
     surface.configure(gpu.device(), &config);
 
     let window = Window::new(
-        "Coastal WebGPU Qualification",
+        playback.title,
         WindowResolution::new(width, height).with_scale_factor(scale),
     );
     app.insert_resource(PrimaryWindowId(window.id))?;
@@ -94,6 +104,7 @@ pub(super) async fn start(mut app: App) -> Result<(), Box<dyn Error>> {
         window,
         format,
         extent,
+        playback,
     };
     wasm_bindgen_futures::spawn_local(async move {
         if let Err(error) = host.run().await {
@@ -110,20 +121,23 @@ struct CanvasHost {
     window: Window,
     format: wgpu::TextureFormat,
     extent: Extent2d,
+    playback: Playback,
 }
 
 impl CanvasHost {
     async fn run(mut self) -> Result<(), Box<dyn Error>> {
-        const IN_FLIGHT_LIMIT: usize = 2;
-        let mut pending: Vec<(u32, GpuSubmission)> = Vec::with_capacity(IN_FLIGHT_LIMIT);
+        let in_flight_limit = if self.playback.paired_frames.is_empty() {
+            1
+        } else {
+            2
+        };
+        let mut pending: Vec<(u32, GpuSubmission)> = Vec::with_capacity(in_flight_limit);
         let mut frame = 0;
         loop {
             next_animation_frame()
                 .await
                 .map_err(|error| format!("requestAnimationFrame: {error:?}"))?;
-            // Submit a pair within one animation callback at the cut and again in steady state.
-            // Each frame drives extraction and uses the renderer's ordinary asynchronous completion.
-            let count = if frame == CAMERA_CUT_FRAME - 1 || frame == 49 {
+            let count = if self.playback.paired_frames.contains(&frame) {
                 2
             } else {
                 1
@@ -144,7 +158,7 @@ impl CanvasHost {
             }
             pending.retain(|(_, ticket)| ticket.status() == GpuWorkStatus::Pending);
             gpu_result?;
-            if pending.len() + count > IN_FLIGHT_LIMIT || !frame_requested(frame + count as u32 - 1)
+            if pending.len() + count > in_flight_limit || !frame_requested(frame + count as u32 - 1)
             {
                 continue;
             }
@@ -160,7 +174,6 @@ impl CanvasHost {
     }
 
     fn render(&mut self, frame: u32) -> Result<GpuSubmission, Box<dyn Error>> {
-        // Reuse the exact extraction and simulation clocks for the grade comparison.
         if !simulation_frozen() {
             self.runtime.drive(FixedTime::DEFAULT_TIMESTEP)?;
         }
@@ -216,13 +229,18 @@ impl CanvasHost {
         if let Some(fault) = presented.post_operation_fault {
             return Err(AppRunError::managed_runtime_fault(&fault).into());
         }
+        if let Some(observe_frame) = self.playback.observe_frame {
+            observe_frame(self.runtime.world(), &output.report, target)?;
+        }
         report_presented(
             frame,
             tick,
             virtual_frame,
             stamp.get(),
             output.report.ticket.ticket().serial,
-            output.report.pass_ids(target).contains(&AMBER_PASS),
+            self.playback
+                .grade_pass
+                .is_some_and(|grade| output.report.pass_ids(target).contains(&grade)),
         );
         Ok(output.report.ticket)
     }

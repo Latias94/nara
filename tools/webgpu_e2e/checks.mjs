@@ -4,6 +4,12 @@ export const BASELINE_FRAME = 64;
 export const GRADED_FRAME = 65;
 export const LIGHT_STEP_FRAME = 66;
 export const EXPOSURE_END_FRAME = 100;
+export const WAVE11_BEFORE_FRAME = 47;
+export const WAVE11_REBASE_FRAME = 48;
+export const WAVE11_NEUTRAL_FRAME = 72;
+export const WAVE11_FINAL_FRAME = 96;
+export const WAVE11_REPORT_VERSION = 1;
+const WAVE11_STEADY_START = 32;
 const CUT_FRAME = 30;
 
 export function launchOverrides(env) {
@@ -17,7 +23,7 @@ export function launchOverrides(env) {
 }
 
 export function isExternalRequest(url, origin) {
-  if (!/^https?:/i.test(url)) return false;
+  if (!/^(https?|wss?):/i.test(url)) return false;
   try { return new URL(url).origin !== origin; }
   catch { return true; }
 }
@@ -39,8 +45,22 @@ export function adapterEvidence(adapter, expected) {
 }
 
 export function frameComplete(record) {
+  return verifiedPresentation(record) && record.exposure && record.particleOutput;
+}
+
+function verifiedPresentation(record) {
   return record?.proofVerified === true && record.engine?.status === "complete" &&
-    record.engine.serial === record.presentation?.serial && record.exposure && record.particleOutput;
+    record.engine.serial === record.presentation?.serial;
+}
+
+export function wave11FrameComplete(record) {
+  return Boolean(verifiedPresentation(record) && record.wave11?.scene && record.wave11.view && record.wave11.particleOutput);
+}
+
+export function verifyDefaultSandbox(overrides, commandLine = "") {
+  assert.deepEqual(overrides, launchOverrides({}), "Wave 11 requires default browser sandbox and WebGPU policy");
+  assert.doesNotMatch(commandLine, /(?:^|\s)--(?:no-sandbox|disable-gpu-sandbox|ignore-gpu-blocklist|enable-unsafe-webgpu)(?=\s|=|$)/i,
+    "Browser command line contains a prohibited sandbox or WebGPU override");
 }
 
 function sameMatrix(a, b) {
@@ -161,4 +181,144 @@ export function measureExposure(frames) {
     adaptationDeltaEv: night.exposure[side].ev - step.exposure[side].ev,
   }));
   return { samples: points.map((index) => ({ frame: index, ...frames[index].light })), views };
+}
+
+const WAVE11_PASSES = ["3d.velocity", "nara.3d.ssr", "nara.3d.taa", "3d.csm",
+  "3d.opaque_composite", "3d.scene_color_mips", "nara.2d.sprites"];
+const WAVE11_DRAWS = ["motionVectors", "fs_ssr", "fs_taa", "fs_sharpen", "csm",
+  "froxelLighting", "froxelComposite", "transmission", "skin2d"];
+const WAVE11_DISPATCHES = { "nara_gpu_particles_2d:cs_advance": 8,
+  "nara_gpu_particles_2d:cs_plan": 1, "nara_gpu_particles_2d:cs_compact": 8 };
+const WAVE11_LIMITS = { maxSampledTexturesPerShaderStage: 16, maxSamplersPerShaderStage: 16,
+  maxStorageBuffersPerShaderStage: 8, maxBindGroups: 4 };
+
+function halton(index, base) {
+  let value = 0, weight = 1;
+  for (let digit = index; digit > 0; digit = Math.floor(digit / base)) {
+    weight /= base;
+    value += (digit % base) * weight;
+  }
+  return value - 0.5;
+}
+
+const finite = (values, length) => values?.length === length && values.every(Number.isFinite);
+const near = (a, b, epsilon = 1e-5) => a?.length === b.length &&
+  a.every((value, index) => Math.abs(value - b[index]) <= epsilon);
+
+export function verifyWave11(gpu) {
+  const { frames, submitted, completed, engineCompleted, engineFailed } = gpu;
+  const total = WAVE11_FINAL_FRAME + 1;
+  assert.deepEqual([frames.length, submitted, completed, engineCompleted, engineFailed], [total, total, total, total, 0],
+    "Expected a completed GPU proof and engine ticket for every Wave 11 submission");
+  const limits = Object.fromEntries(Object.keys(WAVE11_LIMITS).map((name) => [name, gpu.deviceLimits?.[name]]));
+  assert.deepEqual(limits, WAVE11_LIMITS, "Nara canvas GPUDevice is not using the WebGPU core binding budget");
+  assert.equal(new Set(frames.map(({ raf }) => raf)).size, total, "Expected a separate live RAF tick for each frame");
+  const totals = Object.fromEntries(WAVE11_DRAWS.map((name) => [name, 0]));
+  const live = [], instanced = [];
+  let maxClusterWords = 0, localFogBytes = 0;
+  for (const [index, record] of frames.entries()) {
+    assert.equal(record.frame, index);
+    assert.ok(verifiedPresentation(record) && record.wave11?.scene && record.wave11.view, `Missing Wave 11 frame ${index}`);
+    const { presentation } = record;
+    const { scene, view, allocations } = record.wave11;
+    const last = frames[index - 1];
+    const generation = Number(index >= WAVE11_REBASE_FRAME);
+    assert.equal(scene.origin.generation, generation, `Unexpected origin generation on frame ${index}`);
+    assert.deepEqual(scene.origin.offset, [generation * 10_000, 0, 0], `Wrong world offset on frame ${index}`);
+    assert.deepEqual(scene.origin.delta, scene.origin.offset, `Wrong rebase delta on frame ${index}`);
+    assert.equal(view.index, index, `Temporal index on frame ${index}`);
+    assert.equal(view.reset, index === 0, `Unexpected camera history reset on frame ${index}`);
+    assert.ok(view.csm && finite(view.eye, 3) && finite(view.prevEye, 3) &&
+      finite(view.clip, 16) && finite(view.prevClip, 16), `Missing camera or CSM inputs on frame ${index}`);
+    assert.ok(near(view.jitter, [halton(index % 8 + 1, 2), halton(index % 8 + 1, 3)]),
+      `Wrong Halton jitter on frame ${index}`);
+    assert.ok(near(view.prevJitter, last?.wave11.view.jitter ?? view.jitter),
+      `Jitter history did not follow preceding frame ${index}`);
+    if (last) {
+      assert.equal(presentation.tick, last.presentation.tick + 1, `Skipped fixed tick on frame ${index}`);
+      assert.equal(presentation.virtualFrame, last.presentation.virtualFrame + 1, `Skipped virtual frame ${index}`);
+      assert.notEqual(presentation.stamp, last.presentation.stamp, `Reused presentation stamp on frame ${index}`);
+      assert.notEqual(presentation.serial, last.presentation.serial, `Reused GPU submission on frame ${index}`);
+    }
+    assert.equal(allocations.submissionProofBuffers, index + 1, `Wrong proof buffer count on frame ${index}`);
+    if (index < WAVE11_STEADY_START) continue;
+    assert.ok(wave11FrameComplete(record), `Missing 2D particle output on frame ${index}`);
+    assert.equal(scene.views, 2, "Expected the 3D gallery and a dedicated 2D camera viewport");
+    assert.ok(WAVE11_PASSES.every((id) => scene.passes.includes(id)), `Missing graph pass on frame ${index}: ${scene.passes}`);
+    assert.ok(scene.passes.indexOf("nara.3d.ssr") < scene.passes.indexOf("nara.3d.taa"), "SSR did not precede TAA");
+    assert.deepEqual(scene.engineAllocations, { buffers: 0, textures: 0 }, `Nara allocated GPU resources on frame ${index}`);
+    assert.equal(allocations.buffers, last.wave11.allocations.buffers, `WebGPU allocated buffers on frame ${index}`);
+    assert.equal(allocations.textures, last.wave11.allocations.textures, `WebGPU allocated textures on frame ${index}`);
+    assert.equal(allocations.readbackBuffers, 1, `The harness did not reuse the same diagnostic buffer on frame ${index}`);
+    const { draws, taa, lighting, particleOutput, skinJoints, instancedDraws, csmLayers } = record.wave11;
+    for (const name of WAVE11_DRAWS) {
+      assert.ok(draws[name] > 0, `No ${name} GPU draw on frame ${index}`);
+      totals[name] += draws[name];
+    }
+    assert.equal(csmLayers, 3, `Expected three encoded directional shadow cascades on frame ${index}`);
+    assert.ok(taa && taa.previous === last.wave11.taa?.current && taa.previous !== taa.current && taa.previous !== taa.input,
+      `TAA did not read the preceding history texture on frame ${index}`);
+    const directional = lighting?.records.find(({ kind }) => kind === 0);
+    const point = lighting?.records.find(({ kind }) => kind === 1);
+    const area = lighting?.records.find(({ kind }) => kind === 3);
+    const lit = (light) => finite(light?.radiance, 3) && light.radiance.some((channel) => channel > 0);
+    assert.ok(lighting?.shadow && lighting.cookieAtlas && lighting.clusteredKinds.includes(1) &&
+      lighting.clusteredKinds.includes(3) && lit(directional) && directional.cookieLayer > 0 &&
+      directional.cookieIntensity > 0 && directional.cookieExtent.every((size) => size >= 16) &&
+      lit(point) && point.shadowTile > 0 && lit(area), `Missing clustered, shadowed or cookie lighting on frame ${index}`);
+    maxClusterWords = Math.max(maxClusterWords, lighting.clusterWords);
+    assert.ok(record.wave11.localFogBytes > 0, `No local fog volume uploaded on frame ${index}`);
+    localFogBytes = Math.max(localFogBytes, record.wave11.localFogBytes);
+    assert.deepEqual(record.dispatchZ["froxel injection"], [[16, 12, 12]], `Missing froxel grid on frame ${index}`);
+    assert.deepEqual(record.dispatchZ["froxel integration"], [[8, 6, 1]], `Missing froxel integration on frame ${index}`);
+    const pillars = instancedDraws.find(({ indices }) => indices === 72);
+    assert.ok(pillars?.instances >= 12 && pillars.instances <= 24, `No MultiMesh3d pillar batch on frame ${index}`);
+    instanced.push(pillars.instances);
+    assert.equal(skinJoints, 2, `Missing two-joint GPU skin palette on frame ${index}`);
+    for (const [entry, width] of Object.entries(WAVE11_DISPATCHES)) {
+      assert.ok(record.dispatchZ[entry]?.length && record.dispatchZ[entry].every(
+        ([x, y, z]) => x === width && y === 1 && z === 1), `Wrong ${entry} dispatch on frame ${index}`);
+    }
+    assert.ok((record.indirect.nara_sprite_tile ?? 0) > 0 && particleOutput.vertices === 6 &&
+      particleOutput.live > 0 && particleOutput.live <= 512, `Invalid live GPU particle args on frame ${index}`);
+    live.push(particleOutput.live);
+  }
+  const before = frames[WAVE11_BEFORE_FRAME], after = frames[WAVE11_REBASE_FRAME];
+  assert.notDeepEqual(frames[8].wave11.scene.spinner, frames[24].wave11.scene.spinner, "The velocity scene never moved");
+  assert.deepEqual(after.wave11.scene.spinner, before.wave11.scene.spinner, "A moving prop invalidated the rebase comparison");
+  assert.ok(near(after.wave11.view.eye, before.wave11.view.eye.map((value, axis) => value - after.wave11.scene.origin.delta[axis])) &&
+    near(after.wave11.view.prevEye, after.wave11.view.eye) && sameMatrix(after.wave11.view.prevClip, before.wave11.view.clip),
+  "Rebase changed the absolute camera pose or dropped the previous jittered camera matrix");
+  const neutral = frames[WAVE11_NEUTRAL_FRAME].wave11, final = frames[WAVE11_FINAL_FRAME].wave11;
+  assert.ok(Math.abs(neutral.scene.ior - 1) < 1e-5 && Math.abs(final.scene.ior - 1.55) < 1e-5,
+    "Refraction control did not change the crystal IOR");
+  assert.ok(near(neutral.view.eye, final.view.eye) && sameMatrix(neutral.view.clip, final.view.clip) &&
+    near(neutral.scene.spinner, final.scene.spinner), "The camera or set moved during the refraction control");
+  assert.deepEqual(gpu.allocations, frames.at(-1).wave11.allocations, "WebGPU allocated resources after the final frame");
+  const warmup = frames[WAVE11_STEADY_START - 1].wave11.allocations;
+  const renderBuffers = gpu.allocations.buffers - warmup.buffers;
+  const submissionProofBuffers = gpu.allocations.submissionProofBuffers - warmup.submissionProofBuffers;
+  const readbackBuffers = gpu.allocations.readbackBuffers - warmup.readbackBuffers;
+  return {
+    schemaVersion: WAVE11_REPORT_VERSION, frames: total, steadyFrames: live.length, limits, draws: totals,
+    csmLayers: frames.at(-1).wave11.csmLayers, maxClusterWords, localFogBytes,
+    allocations: { renderBuffers, textures: gpu.allocations.textures - warmup.textures,
+      submissionProofBuffers, readbackBuffers, totalBuffers: renderBuffers + submissionProofBuffers + readbackBuffers },
+    particles2d: { minLive: Math.min(...live), maxLive: Math.max(...live) },
+    multiMesh: { minInstances: Math.min(...instanced), maxInstances: Math.max(...instanced) },
+    rebase: { beforeFrame: before.frame, afterFrame: after.frame, meters: Math.hypot(...after.wave11.scene.origin.delta),
+      historyReset: after.wave11.view.reset, before: before.presentation, after: after.presentation },
+  };
+}
+
+export function verifyWave11Pixels({ rebase, fullCanvasRebase, refraction, outsideCrystal, ribbonMotion, ribbonPixels, particlePixels }) {
+  assert.ok(rebase.meanAbsoluteRgb <= 1 && rebase.meanAbsoluteLuma <= 1 &&
+    Math.abs(rebase.signedLuma) <= 0.35 && rebase.outlierRatio <= 0.015,
+  `10 km rebase visibly changed the 3D viewport: ${JSON.stringify(rebase)}`);
+  assert.ok(fullCanvasRebase.meanAbsoluteRgb <= 1.25 && fullCanvasRebase.meanAbsoluteLuma <= 1.25,
+    `10 km rebase visibly changed the canvas: ${JSON.stringify(fullCanvasRebase)}`);
+  assert.ok(refraction.meanAbsoluteRgb >= 2 && refraction.warmCoolSwapRatio >= 0.01 && outsideCrystal.meanAbsoluteRgb <= 1,
+    `The crystal did not shift the background bars: ${JSON.stringify({ refraction, outsideCrystal })}`);
+  assert.ok(ribbonMotion.meanAbsoluteRgb >= 2 && ribbonPixels >= 900 && particlePixels >= 300,
+    `Missing visible live 2D skinning or particles: ${JSON.stringify({ ribbonMotion, ribbonPixels, particlePixels })}`);
 }

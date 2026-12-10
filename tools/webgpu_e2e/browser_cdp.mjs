@@ -10,10 +10,12 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { parseArgs } from "node:util";
 import {
   BASELINE_FRAME, EXPOSURE_END_FRAME, GRADED_FRAME, adapterEvidence, frameComplete, isExternalRequest,
-  launchOverrides, measureExposure, redactDiagnostics, verifyCameraHistory, verifyCloudHistory, verifySteadyEffects,
+  launchOverrides, measureExposure, redactDiagnostics, verifyCameraHistory, verifyCloudHistory, verifyDefaultSandbox,
+  verifySteadyEffects, verifyWave11, verifyWave11Pixels, wave11FrameComplete,
+  WAVE11_BEFORE_FRAME, WAVE11_REBASE_FRAME, WAVE11_NEUTRAL_FRAME, WAVE11_FINAL_FRAME, WAVE11_REPORT_VERSION,
 } from "./checks.mjs";
 import { installTelemetry } from "./telemetry.mjs";
-import { compare, decodePng, firstGamePixels, richness } from "./pixels.mjs";
+import { compare, countPixels, decodePng, firstGamePixels, richness } from "./pixels.mjs";
 
 const MIME = {
   ".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8",
@@ -212,7 +214,9 @@ function launch(executable, profile, overrides, stderrFile) {
         }
         try {
           return (await readFile(path.join(profile, "DevToolsActivePort"), "utf8")).split(/\r?\n/)[0];
-        } catch (error) { if (error.code !== "ENOENT") throw error; }
+        } catch (error) {
+          if (error.code !== "ENOENT" && error.code !== "EBUSY") throw error;
+        }
       }, (value) => /^\d+$/.test(value), "browser DevTools", 15);
       return `http://127.0.0.1:${port}`;
     },
@@ -233,7 +237,9 @@ function launch(executable, profile, overrides, stderrFile) {
           const killer = spawn("taskkill.exe", ["/PID", String(child.pid), "/T", "/F"], { windowsHide: true, stdio: "ignore" });
           try {
             const [code, signal] = await deadline(once(killer, "close"), 5000, "taskkill");
-            if (code !== 0) throw new Error(`taskkill exited with ${code ?? signal}`);
+            if (code !== 0 && !(code === 128 && await exitedWithinGracePeriod())) {
+              throw new Error(`taskkill exited with ${code ?? signal}`);
+            }
           } catch (error) {
             killError = error;
             killer.kill();
@@ -272,10 +278,12 @@ async function json(url) {
 
 function handleEvent(report, origin, { method, params }) {
   const { errors, networkRequestUrls, externalRequests } = report;
-  if (method === "Network.requestWillBeSent") {
-    const { url } = params.request;
+  if (method === "Network.requestWillBeSent" || method === "Network.webSocketCreated") {
+    const url = params.request?.url ?? params.url;
     networkRequestUrls.push(url);
     if (isExternalRequest(url, origin)) externalRequests.push(url);
+  } else if (method === "Network.loadingFailed") {
+    errors.push({ source: "network", type: params.type, message: params.errorText });
   } else if (method === "Runtime.consoleAPICalled" && ["error", "assert"].includes(params.type)) {
     errors.push({ source: "console", type: params.type,
       message: params.args.map((arg) => arg.description ?? arg.value ?? arg.type).join(" ") });
@@ -304,9 +312,50 @@ function assertFirstGame(metrics) {
 const BOOT_TRACE = ["beforeInit:start", "companion_wasm:42:1312903745", "beforeInit:done",
   "nara_segmented_start:enter", "nara_segmented_start:done", "afterInit"];
 
+async function qualifyWave11({ evaluate, sample, wait, screenshot }, filename, report) {
+  const capture = async (frame, output) => {
+    await wait(({ gpu }) => gpu.lastPresented === frame && wave11FrameComplete(gpu.frames[frame]),
+      `presented and engine-verified Wave 11 frame ${frame}`);
+    const image = await screenshot(output);
+    assert.equal((await sample()).gpu.lastPresented, frame, "Canvas advanced during the screenshot");
+    return image;
+  };
+  const file = (suffix) => filename.replace(/\.png$/i, `${suffix}.png`);
+  const before = await capture(WAVE11_BEFORE_FRAME, file("_before"));
+  await evaluate(`Object.assign(globalThis.__nara_e2e, {rebase: true, lastFrame: ${WAVE11_REBASE_FRAME}}); void 0`);
+  const after = await capture(WAVE11_REBASE_FRAME, file("_after"));
+  await evaluate(`Object.assign(globalThis.__nara_e2e, {neutralIor: true, lastFrame: ${WAVE11_NEUTRAL_FRAME}}); void 0`);
+  const neutral = await capture(WAVE11_NEUTRAL_FRAME, file("_ior1"));
+  await evaluate(`Object.assign(globalThis.__nara_e2e, {neutralIor: false, lastFrame: ${WAVE11_FINAL_FRAME}}); void 0`);
+  const final = await capture(WAVE11_FINAL_FRAME, filename);
+
+  const gallery = WIDTH * 3 / 4;
+  const pixelChecks = {
+    rebase: compare(after, before, 0, 0, gallery),
+    fullCanvasRebase: compare(after, before, 0, 0, WIDTH),
+    refraction: compare(final, neutral, 384, 384, 192, 176, 292),
+    outsideCrystal: compare(final, neutral, 0, 0, 240),
+    ribbonMotion: compare(final, after, gallery + 30, gallery + 30, 260, 52, 260),
+    ribbonPixels: countPixels(final, gallery, 40, WIDTH, 330,
+      (red, green, blue) => red >= 170 && red > green + 28 && red > blue + 60),
+    particlePixels: countPixels(final, gallery + 52, 385, WIDTH - 52, 630,
+      (red, green, blue) => blue >= 125 && (blue > red + 35 || green > red + 40)),
+  };
+  Object.assign(report.wave11, { pixelChecks, screenshots: {
+    before: path.basename(file("_before")), after: path.basename(file("_after")),
+    neutralIor: path.basename(file("_ior1")), final: path.basename(filename),
+  } });
+  report.pixels = { gallery: richness(final, 0, gallery), panel: richness(final, gallery) };
+  Object.assign(report.wave11, verifyWave11((await sample()).gpu));
+  assertRich(report.pixels.gallery, 1000, 50, "Wave 11 gallery");
+  assertRich(report.pixels.panel, 128, 15, "Wave 11 panel");
+  verifyWave11Pixels(pixelChecks);
+}
+
 async function qualify(page, args, report) {
   const call = page.call;
   const wave = args.scenario === "waves_10b_10e";
+  const wave11 = args.scenario === "wave11";
   const evaluate = async (expression) => {
     const result = await call("Runtime.evaluate", { expression, returnByValue: true });
     if (result.exceptionDetails) throw new Error(result.exceptionDetails.exception?.description ?? result.exceptionDetails.text);
@@ -331,7 +380,7 @@ async function qualify(page, args, report) {
     return image;
   };
   const beforeFile = args.screenshot.replace(/\.png$/i, "_before.png");
-  const initial = await wait((state) => state.ready && (wave ? state.gpu.engineCompleted >= 10 : state.gpu.completed >= 6),
+  const initial = await wait((state) => state.ready && (wave || wave11 ? state.gpu.engineCompleted >= 10 : state.gpu.completed >= 6),
     "Nara ready and verified canvas frames");
   assert.deepEqual(initial.gpu.surface, [WIDTH, HEIGHT], "Unexpected WebGPU surface extent");
   assert.equal(await evaluate("crossOriginIsolated"), false);
@@ -388,6 +437,8 @@ async function qualify(page, args, report) {
     assert.ok(report.requests.some((request) => request.path === "/wasm/companion.wasm" && request.status === 200));
     assert.ok(report.requests.some((request) => request.path.endsWith(".npak") && request.status === 206),
       "Expected a boot pack loaded through HTTP Range");
+  } else if (wave11) {
+    await qualifyWave11({ evaluate, sample, wait, screenshot }, args.screenshot, report);
   } else {
     const capture = async (frame, graded, filename) => {
       const { gpu } = await wait(({ gpu }) => gpu.lastPresented === frame && gpu.engineCompleted >= frame + 1 &&
@@ -450,9 +501,10 @@ async function qualify(page, args, report) {
 }
 
 async function run(args) {
-  const waves = args.scenario === "waves_10b_10e";
+  const wave11 = args.scenario === "wave11";
   const report = { scenario: args.scenario, launchOverrides: launchOverrides(process.env),
     errors: [], requests: [], networkRequestUrls: [], externalRequests: [] };
+  if (wave11) report.wave11 = { schemaVersion: WAVE11_REPORT_VERSION };
   const reportFile = path.resolve(args.report ?? args.screenshot.replace(/\.png$/i, ".json"));
   let scratch, profile, server, child, browser, page, failure;
   const cleanupErrors = [];
@@ -461,6 +513,7 @@ async function run(args) {
     catch (error) { cleanupErrors.push(`${step}: ${error.message}`); }
   };
   try {
+    if (wave11) verifyDefaultSandbox(report.launchOverrides);
     await mkdir(path.dirname(path.resolve(args.screenshot)), { recursive: true });
     const executable = await findBrowser(args.browser);
     if (args["scratch-dir"]) await mkdir(args["scratch-dir"], { recursive: true });
@@ -474,9 +527,13 @@ async function run(args) {
     const version = await json(`${cdpUrl}/json/version`);
     report.browser = version.Browser;
     browser = await connect(version.webSocketDebuggerUrl);
-    const { gpu } = await browser.call("SystemInfo.getInfo");
+    const { gpu, commandLine } = await browser.call("SystemInfo.getInfo");
     report.browserGpu = gpu.devices;
     report.compositorRenderer = gpu.auxAttributes?.glRenderer;
+    if (wave11) {
+      verifyDefaultSandbox(report.launchOverrides, commandLine);
+      report.webGpuFeatureStatus = gpu.featureStatus?.webgpu;
+    }
     const tabs = await json(`${cdpUrl}/json/list`);
     page = await connect(tabs.find(({ type }) => type === "page").webSocketDebuggerUrl,
       (event) => handleEvent(report, origin, event));
@@ -485,7 +542,7 @@ async function run(args) {
       width: WIDTH, height: HEIGHT, deviceScaleFactor: 1, mobile: false,
     });
     await page.call("Page.addScriptToEvaluateOnNewDocument", {
-      source: `(${installTelemetry.toString()})(${waves}, ${BASELINE_FRAME});`,
+      source: `(${installTelemetry.toString()})(${JSON.stringify(args.scenario)}, ${wave11 ? WAVE11_BEFORE_FRAME : BASELINE_FRAME});`,
     });
     const navigation = await page.call("Page.navigate", { url: `${origin}/index.html` });
     if (navigation.errorText) throw new Error(navigation.errorText);
@@ -503,13 +560,23 @@ async function run(args) {
       if (profile) await cleanup("Remove browser profile", async () => {
         const resolved = await realpath(profile);
         if (path.dirname(resolved) !== scratch) throw new Error("Browser profile escaped scratch directory");
-        await deadline(rm(resolved, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }),
-          5000, "browser profile removal");
+        const removeEnd = performance.now() + 15_000;
+        while (true) {
+          try {
+            await deadline(rm(resolved, { recursive: true, force: true }), 5000, "browser profile removal");
+            return;
+          } catch (error) {
+            const transient = ["EBUSY", "EPERM", "ENOTEMPTY", "EACCES"].includes(error.code);
+            if (!transient || performance.now() >= removeEnd) throw error;
+            await sleep(250);
+          }
+        }
       });
     } finally {
       report.networkRequests = report.networkRequestUrls.length;
       if (report.externalRequests.length) failure ??= new Error("Browser requested URLs outside the fixture origin");
       if (report.errors.length) failure ??= new Error(report.errors[0].message);
+      if (report.state?.errors.length) failure ??= new Error(report.state.errors[0].message);
       if (cleanupErrors.length) {
         report.cleanupErrors = cleanupErrors;
         failure ??= new Error(cleanupErrors.join("\n"));
@@ -528,14 +595,14 @@ async function run(args) {
     adapterModelVerified: report.adapterModelVerified, compositorRenderer: report.compositorRenderer,
     raf: state.raf, submitted: state.gpu.submitted, completed: state.gpu.completed, engineCompleted: state.gpu.engineCompleted,
     peakInFlight: state.gpu.peakInFlight, networkRequests: report.networkRequests,
-    pixels, split, bootTrace, history, cloudHistory, particles, exposure, errors: 0 }));
+    pixels, split, bootTrace, history, cloudHistory, particles, exposure, wave11: report.wave11, errors: 0 }));
 }
 
 try {
   const { values } = parseArgs({ options: Object.fromEntries(
     ["dir", "scenario", "screenshot", "report", "scratch-dir", "browser"].map((name) => [name, { type: "string" }])) });
   if (!values.dir || !values.screenshot?.toLowerCase().endsWith(".png") ||
-      !["first_game", "multi_wasm", "waves_10b_10e"].includes(values.scenario)) {
+      !["first_game", "multi_wasm", "waves_10b_10e", "wave11"].includes(values.scenario)) {
     throw new Error("Usage: node browser_cdp.mjs --dir EXPORT --scenario SCENARIO --screenshot IMAGE.png [--report REPORT.json] [--browser BROWSER] [--scratch-dir DIR]");
   }
   await run(values);

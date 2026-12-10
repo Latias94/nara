@@ -10,7 +10,7 @@ an executable.
 python tools/webgpu_e2e/qualify.py --scenarios all --artifacts-dir ../webgpu-artifacts --scratch-dir ../webgpu-scratch
 ```
 
-Select `first_game`, `multi_wasm`, or `waves_10b_10e` individually or as a
+Select `first_game`, `multi_wasm`, `waves_10b_10e`, or `wave11` individually or as a
 comma-separated list. The CLI build honors `CARGO_TARGET_DIR`. The fixture
 exports share a target directory in scratch, overridable with
 `NARA_WEBGPU_E2E_TARGET_DIR`. `--keep-scratch` retains generated projects,
@@ -21,18 +21,21 @@ with the selected browser's executable stem, `auto` for browser discovery, or an
 explicit `--run-label` such as `edge` or `chrome`. A unique suffix keeps repeated
 and concurrent runs separate. Each directory holds that run's scenario PNGs and
 JSON reports, including reports for browser failures. The 2D input and 3D grade
-comparisons also write `_before.png` images.
+comparisons also write `_before.png` images. Wave 11 writes `_before.png`,
+`_after.png`, and `_ior1.png` alongside its final PNG.
 
 ## Browser policy and reports
 
 The runner uses `nara export --target web --trusted`. Node serves each export over
 plain HTTP on an ephemeral IPv4 loopback port. The page runs without cross-origin
-isolation. CDP records request URLs and fails any HTTP or HTTPS request outside
-the fixture's origin. The JSON report includes `networkRequests` and `externalRequests`.
+isolation. CDP records request URLs and fails HTTP(S) requests outside the fixture's
+origin, WebSocket connections, and failed page loads. The JSON report includes
+`networkRequests` and `externalRequests`.
 
 The browser starts with standard headless flags and its default sandbox and WebGPU
 policy. Use the following opt-ins for diagnostics. The report's `launchOverrides`
-object records each effective setting.
+object records each effective setting. `wave11` rejects all overrides. Its passing
+report has `browserSandbox: true` and the other three settings `false`.
 
 | Set to `1` | Effective launch override |
 | --- | --- |
@@ -73,6 +76,29 @@ raw stderr log are created in the scratch directory used by the run.
   baseline. After the screenshots, the lighting steps from 16.1 to 22.0 solar
   hours at frame 66. The report gives each view's measured EV and exposure gain
   at frames 64, 66, and 100, including the EV change after the step.
+- `wave11` renders a 3D prism gallery next to a live 2D particle and skinning panel.
+  Both use the same hardware device with a `16` sampled texture / `16` sampler /
+  `8` storage buffer per-stage limit and `4` bind groups. The harness checks actual
+  velocity, SSR, TAA, CSM, transmission and skinned draws, the eight-sample Halton
+  sequence, and consecutive TAA history texture bindings. It also checks the local
+  fog upload, froxel inject/light/integrate/composite sequence, cookie atlas entry,
+  and clustered point and area light indices. The fixture selects direct 3D draws
+  so the MultiMesh3d indexed instance count is visible without involving indirect
+  3D culling. The harness enables copy-source usage on the 2D indirect buffer and
+  reads the same args that the 2D draw consumed in that GPU submission.
+- Wave 11 frames 47 and 48 straddle the exact 10,000 m rebase. Both PNGs come from
+  presented, engine-verified submissions. The check requires the same absolute camera
+  pose, preserved jitter and TAA history, no camera cut, and at most one mean absolute
+  RGB and luma level of change in the 3D viewport. The 2D panel continues to animate.
+  Frame 72 uses an IOR of 1.0. The final frame uses 1.55 with the same 3D pose and
+  jitter sample. The crystal must visibly move the warm and cool background bars,
+  while the guard region outside it remains unchanged within tolerance.
+- The versioned `wave11` report section summarizes the binding budget, GPU draw
+  counts, particle and instance ranges, rebase and pixel statistics. The 65 steady
+  frames must allocate no new render buffers or textures according to both Nara's
+  counters and browser `GPUDevice` calls. `totalBuffers` still includes the mandatory
+  4-byte engine submission-proof buffer created on each frame. The harness allocates
+  a single particle readback buffer during warmup and reuses it after that.
 
 Re-run a retained export directly with the same checks.
 
