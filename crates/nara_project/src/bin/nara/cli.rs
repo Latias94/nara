@@ -84,8 +84,10 @@ const DELIVERY_HELP: &str = "
 Delivery:
   nara cook <project> [--trusted] [--json]
   nara bake-lighting [--project <dir>] [--scene <path|uuid>] [--samples <u32>] [--bounces <u32>]
-    [--atlas-size <u32>] [--output-dir <dir>] [--dry-run] [--json]
+    [--atlas-size <u32>] [--output-dir <dir>] [--include-direct] [--dry-run] [--json]
     Bakes HDR scenes to <assets>/baked-lighting by default. Relative paths use the project directory.
+    --include-direct transfers static punctual and ambient lighting to the bake and removes
+    those lights from the baked scene copy.
   nara shot <project> --out <image.png> [--scene <path|uuid>] [--archive <path.npak> | --cook [--trusted]] [--helper <path>] [--timeout-secs <seconds>] [--json]
     Capture options: --width, --height, --steps, --frames, --fixed-dt-ms, --camera-3d,
     --camera-2d, --camera <uuid|name|2d:override|3d:override> (repeatable),

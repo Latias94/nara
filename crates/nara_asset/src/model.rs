@@ -164,6 +164,16 @@ pub struct ModelNode {
     pub light: Option<ModelLight>,
 }
 
+impl ModelNode {
+    /// Product for this node's logical mesh when it was imported with convex decomposition.
+    #[must_use]
+    pub fn convex_hull_product(&self) -> Option<AssetProductRef> {
+        self.primitives
+            .first()
+            .map(|first| crate::convex_hull::convex_collision_product(first.mesh))
+    }
+}
+
 /// An ordered forest of model nodes and the logical products they instantiate.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ModelAsset {

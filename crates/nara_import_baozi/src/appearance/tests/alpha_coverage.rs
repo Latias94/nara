@@ -306,10 +306,6 @@ fn indexed_primitives_share_material_variants_by_quantized_effective_vertex_alph
         .map(|primitive| primitive.material.unwrap())
         .collect();
     assert_eq!(refs.len(), 4);
-    assert_eq!(
-        refs[0],
-        ctx.named_subproduct("material:name:Leaves").unwrap()
-    );
     assert_eq!(report.material_slots["material:name:Leaves"], refs[0]);
     assert_eq!(refs[1], refs[2]);
     assert_ne!(refs[0], refs[1]);
@@ -325,6 +321,7 @@ fn indexed_primitives_share_material_variants_by_quantized_effective_vertex_alph
         let image = report.texture_slots[slot];
         assert_eq!(product.dependencies, [image]);
         let material = Material3dAsset::from_cooked(&product.bytes).unwrap();
+        assert!(material.descriptor().use_vertex_colors);
         assert_eq!(
             material.descriptor().base_color_texture.unwrap().image,
             image

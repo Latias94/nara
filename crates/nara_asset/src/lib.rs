@@ -2,6 +2,7 @@
 
 mod assets;
 mod classification;
+pub mod convex_hull;
 #[cfg(any(feature = "cook", feature = "heightfield-import"))]
 pub mod cook;
 #[cfg(feature = "cooked")]

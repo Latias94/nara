@@ -634,7 +634,7 @@ impl ImporterRegistry {
     }
 
     #[cfg(all(any(unix, windows), any(feature = "cook", feature = "runtime")))]
-    pub(crate) fn import_with_dependencies(
+    pub fn import_with_dependencies(
         &self,
         bytes: &[u8],
         ctx: &ImportContext<'_>,

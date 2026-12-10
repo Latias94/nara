@@ -1,10 +1,10 @@
 use std::collections::BTreeMap;
 
-use nara_asset::model::ModelAsset;
-use nara_core::{Affine3A, EntityUuid, Quat};
+use nara_asset::model::{MeshTopology, ModelAsset};
+use nara_core::{Affine3A, EntityUuid, Mat3, Quat};
 use nara_physics3d::{
-    Collider3d, GravityScale3d, PhysicsPose3d,
-    stateless::{mesh_collider, rapier::prelude::Collider, shape_collider},
+    Collider3d, CompoundCollider3d, GravityScale3d, PhysicsPose3d,
+    stateless::{compound_collider, mesh_collider, rapier::prelude::Collider, shape_collider},
 };
 use nara_reflect::Schema;
 use nara_scene::{
@@ -38,6 +38,13 @@ impl World3d {
             affine,
             rotation: self.rotation * local.orientation(),
         })
+    }
+
+    fn residual(self) -> Affine3A {
+        Affine3A::from_mat3(
+            Mat3::from_quat(self.rotation.normalize().conjugate())
+                * Mat3::from(self.affine.matrix3),
+        )
     }
 }
 
@@ -103,16 +110,22 @@ pub(in super::super) fn gather_3d(
     );
     for row in &scene.document().entities {
         let frame = frames.get(&row.id).copied().flatten();
-        if has::<ModelScene3dSource>(row) {
-            let colliders = typed::<ModelScene3dSource>(row).and_then(|model| {
-                model.map_or_else(
-                    || Ok(Vec::new()),
-                    |model| model_colliders(meshes, &model, frame),
-                )
-            });
-            result.generated(scene, diagnostics, row.id, colliders);
+        let mut compound_model = None;
+        match typed::<ModelScene3dSource>(row) {
+            Ok(Some(model)) if model.uses_convex_hull_set() => compound_model = Some(model),
+            Ok(Some(model)) => result.generated(
+                scene,
+                diagnostics,
+                row.id,
+                model_colliders(meshes, &model, frame),
+            ),
+            Ok(None) => {}
+            Err(problem) => result.generated(scene, diagnostics, row.id, Err(problem)),
         }
-        if !(has::<Collider3dSource>(row) || has::<RigidBody3dSource>(row)) {
+        if !(has::<Collider3dSource>(row)
+            || has::<RigidBody3dSource>(row)
+            || compound_model.is_some())
+        {
             continue;
         }
         match typed::<Sensor3d>(row) {
@@ -137,6 +150,13 @@ pub(in super::super) fn gather_3d(
                 row.id,
                 motion,
                 build_collider(meshes, &source, frame, motion),
+            ),
+            Ok(None) if let Some(source) = compound_model => result.record(
+                scene,
+                diagnostics,
+                row.id,
+                motion,
+                model_compound(meshes, &source, frame),
             ),
             Ok(None) if matches!(motion, Motion::Static) => {}
             Ok(None) => result.problem(
@@ -188,6 +208,16 @@ fn build_collider(
     let frame = frame.ok_or_else(|| {
         GeometryProblem::invalid::<Transform3d>("Cannot resolve the collider's world pose.")
     })?;
+    let pose = PhysicsPose3d::new(frame.affine.translation.into(), frame.rotation);
+    if let Some(reference) = source.convex_hull_product() {
+        let set = meshes
+            .hull_set(reference)
+            .map_err(GeometryProblem::mesh_source::<Collider3dSource>)?;
+        let shape = CompoundCollider3d::from_hull_sets([(set.as_ref(), frame.residual())])
+            .map_err(GeometryProblem::invalid::<Collider3dSource>)?;
+        return compound_collider(&shape, pose)
+            .map_err(GeometryProblem::invalid::<Collider3dSource>);
+    }
     if let Some((mode, reference)) = source.mesh_mode().zip(source.mesh) {
         if matches!(motion, Motion::Dynamic { .. }) {
             return Err(GeometryProblem::invalid::<Collider3dSource>(
@@ -203,7 +233,6 @@ fn build_collider(
     let shape = Collider3d::from_source(source).ok_or_else(|| {
         GeometryProblem::invalid::<Collider3dSource>("Cannot build the authored local shape.")
     })?;
-    let pose = PhysicsPose3d::new(frame.affine.translation.into(), frame.rotation);
     let collider =
         shape_collider(&shape, pose).map_err(GeometryProblem::invalid::<Collider3dSource>)?;
     if matches!(motion, Motion::Dynamic { .. }) && !collider.shape().is_convex() {
@@ -212,6 +241,54 @@ fn build_collider(
         ));
     }
     Ok(collider)
+}
+
+fn model_compound(
+    meshes: &mut MeshSources<'_>,
+    source: &ModelScene3dSource,
+    frame: Option<World3d>,
+) -> Result<Collider, GeometryProblem> {
+    let frame = frame.ok_or_else(|| {
+        GeometryProblem::invalid::<ModelScene3dSource>(
+            "Cannot resolve the model collision transforms.",
+        )
+    })?;
+    let model = meshes
+        .model(source.model)
+        .map_err(GeometryProblem::mesh_source::<ModelScene3dSource>)?;
+    let pose = PhysicsPose3d::new(frame.affine.translation.into(), frame.rotation);
+    let frames = model_frames(
+        &model,
+        World3d {
+            affine: frame.residual(),
+            ..World3d::IDENTITY
+        },
+    )
+    .ok_or_else(|| {
+        GeometryProblem::invalid::<ModelScene3dSource>(
+            "Cannot resolve the model collision transforms.",
+        )
+    })?;
+    let mut parts = Vec::new();
+    for (node, frame) in model.nodes().iter().zip(frames) {
+        let Some(reference) = node.convex_hull_product() else {
+            continue;
+        };
+        match meshes.hull_set(reference) {
+            Ok(set) => parts.push((set, frame.affine)),
+            Err(_)
+                if node.primitives.iter().all(|primitive| {
+                    meshes
+                        .mesh(primitive.mesh)
+                        .is_ok_and(|mesh| mesh.topology() != MeshTopology::TriangleList)
+                }) => {}
+            Err(error) => return Err(GeometryProblem::mesh_source::<ModelScene3dSource>(error)),
+        }
+    }
+    let shape =
+        CompoundCollider3d::from_hull_sets(parts.iter().map(|(set, frame)| (set.as_ref(), *frame)))
+            .map_err(GeometryProblem::invalid::<ModelScene3dSource>)?;
+    compound_collider(&shape, pose).map_err(GeometryProblem::invalid::<ModelScene3dSource>)
 }
 
 fn model_colliders(

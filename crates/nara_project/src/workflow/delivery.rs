@@ -1,10 +1,12 @@
 //! Incremental, source-independent game delivery for the host and web.
 
 mod assets;
+mod freshness;
 mod publish;
 mod segments;
 mod static_files;
 #[cfg(test)]
+#[path = "../../tests/unit/delivery/mod.rs"]
 mod tests;
 mod web;
 
@@ -20,7 +22,7 @@ use std::{
 
 use nara_asset::{
     AssetProductRef, AssetScanError, AssetScanMode, ImportError, ImporterRegistry,
-    cooked::{ASSET_BUILD_MANIFEST, AssetBuildManifestError, NpakError},
+    cooked::{ASSET_BUILD_MANIFEST, AssetBuildManifestError, NpakArchive, NpakError},
 };
 use nara_core::AssetId;
 use nara_reflect::{ComponentCodecError, ComponentRegistryError, ComponentSchemaCatalog};
@@ -29,6 +31,7 @@ use nara_scene::authoring::prefab::PrefabError;
 use thiserror::Error;
 
 use self::assets::Cooker;
+use self::freshness::CookInputs;
 use super::{
     CargoPackage, ProjectCheckError, SCHEMA_BINARY, SchemaCacheError, read_project_manifest,
     read_schema_cache,
@@ -51,6 +54,18 @@ pub(crate) fn open_project_archive(project: &Path) -> std::io::Result<std::fs::F
     nara_asset::source::SourceDirectory::open_root(project)?
         .open_dir(PROJECT_STATE)?
         .open_file(GAME_ARCHIVE)
+}
+
+/// Verifies the Cook receipt and returns the same open archive for product reads.
+pub(crate) fn verify_bake_archive(
+    project: &Path,
+    asset_root: &Path,
+) -> Result<NpakArchive, DeliveryError> {
+    let file = with_cook_snapshot(project, |state| {
+        freshness::verify(project, asset_root, state)
+    })
+    .map_err(DeliveryError::RecookRequired)?;
+    NpakArchive::from_file(file).map_err(DeliveryError::Archive)
 }
 
 #[derive(Clone, Copy)]
@@ -274,6 +289,10 @@ pub enum DeliveryError {
     Prefab(Box<PrefabError>),
     #[error(transparent)]
     Archive(#[from] NpakError),
+    #[error(
+        "recook required for .nara/game.npak ({0}). Run `nara cook` with the project's importers"
+    )]
+    RecookRequired(#[source] io::Error),
     #[error(transparent)]
     Import(#[from] ImportError),
     #[error(transparent)]
@@ -402,11 +421,23 @@ fn cook_with_policy(
         &mut stop,
         &mut emit,
     )?;
-    let pack = cooker.build_pack(&profile.scenes, &profile.assets, &mut stop)?;
+    let mut inputs = CookInputs::default();
+    let pack = cooker.build_pack_with_inputs(
+        &profile.scenes,
+        &profile.assets,
+        Some(&mut inputs),
+        &mut stop,
+    )?;
     let state = project.join(PROJECT_STATE);
     let archive = project_archive(&project);
-    let (packs, bytes) =
-        segments::cook(&pack, &profile.scenes, &profile.assets, &project, &mut stop)?;
+    let (packs, bytes) = segments::cook(
+        &pack,
+        &profile.scenes,
+        &profile.assets,
+        &project,
+        freshness::CookReceipt::new(&manifest.paths.assets, inputs)?,
+        &mut stop,
+    )?;
     let mut report = cooker.report(archive, None, bytes, pack.len());
     report.segmented = Some(packs.report(&state));
     Ok(report)

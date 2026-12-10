@@ -1,4 +1,4 @@
-use std::fmt;
+use std::{fmt, sync::OnceLock};
 
 use baozi::{
     AssetIo, AssetPath, ImportLimits, ImportMode, ImportReport, Importer, IoError, SharedBytes,
@@ -11,26 +11,43 @@ use baozi::{
 };
 use nara_asset::{AssetSourcePath, ImportContext, ImportDependencyIo, ImportError};
 
-pub(super) fn read(bytes: &[u8], ctx: &ImportContext<'_>) -> Result<ImportReport, ImportError> {
-    let (bytes, displacements) = super::gltf_displacement::project(bytes)?;
+use super::{BaoziImportSettings, gltf_displacement};
+
+pub(super) fn read_with_settings(
+    bytes: &[u8],
+    ctx: &ImportContext<'_>,
+    settings: &BaoziImportSettings,
+) -> Result<ImportReport, ImportError> {
+    let source_limit = ImportDependencyIo::MAX_FILE_BYTES;
+    if bytes.len() > source_limit {
+        return Err(ImportError::SourceTooLarge {
+            actual: bytes.len(),
+            limit: source_limit,
+        });
+    }
     let dependencies = ctx.dependency_io();
+    let path = dependencies.as_ref().map_or_else(
+        || ctx.source_path().map_or("model", AssetSourcePath::as_str),
+        ImportDependencyIo::entry_path,
+    );
+    let entry = AssetPath::new(path).map_err(ImportError::adapter)?;
+    let mut projection = gltf_displacement::project(bytes, settings)
+        .map_err(|error| read_error(error.with_asset_path(entry.clone())))?;
+    let json = projection.json.take();
+    let input_limit = json
+        .as_ref()
+        .map_or(source_limit, |json| source_limit.max(json.len()));
     let importer = Importer::default()
         .with_mode(ImportMode::Strict)
         .with_limits(
             ImportLimits::default()
-                .with_max_file_bytes(ImportDependencyIo::MAX_FILE_BYTES as u64)
+                .with_max_file_bytes(input_limit as u64)
                 .with_max_depth(1_024),
         )
-        .with_option(
+        .with_option(gltf_displacement::register(
             GltfOptions::default()
-                .with_tangents_without_normals(GltfTangentsWithoutNormals::Ignore)
-                .with_extension(super::gltf_displacement::Extension(
-                    "KHR_materials_displacement",
-                ))
-                .with_extension(super::gltf_displacement::Extension(
-                    "EXT_materials_displacement",
-                )),
-        )
+                .with_tangents_without_normals(GltfTangentsWithoutNormals::Ignore),
+        ))
         .with_option(
             ObjMaterialOptions::default()
                 .with_diffuse_only_textures(true)
@@ -44,11 +61,23 @@ pub(super) fn read(bytes: &[u8], ctx: &ImportContext<'_>) -> Result<ImportReport
                 .with_allow_unknown_elements(true)
                 .with_allow_unknown_list_properties(true),
         );
-    let mut report = if let Some(dependencies) = dependencies {
-        let entry = AssetPath::new(dependencies.entry_path()).map_err(ImportError::adapter)?;
+    let mut report = if dependencies.is_some() || projection.bin.is_some() {
+        let bin = projection
+            .bin
+            .take()
+            .map(|(uri, source)| {
+                let path = AssetPath::new(uri).map_err(ImportError::adapter)?;
+                Ok::<_, ImportError>(EmbeddedBin {
+                    path,
+                    source,
+                    snapshot: OnceLock::new(),
+                })
+            })
+            .transpose()?;
         let authority = ProjectIo {
             entry: entry.clone(),
-            primary: bytes.as_ref().into(),
+            primary: json.map_or_else(|| bytes.into(), SharedBytes::from),
+            bin,
             dependencies,
         };
         let report = importer
@@ -59,16 +88,24 @@ pub(super) fn read(bytes: &[u8], ctx: &ImportContext<'_>) -> Result<ImportReport
             .chain(report.failed_assets())
             .next()
             .is_some()
+            && let Some(dependencies) = &authority.dependencies
         {
-            authority.dependencies.invalidate_observations();
+            dependencies.invalidate_observations();
         }
         report
+    } else if let Some(json) = json {
+        importer
+            .read_shared_bytes(entry.as_str(), json.into())
+            .map_err(read_error)?
     } else {
-        let path = ctx.source_path().map_or("model", AssetSourcePath::as_str);
-        importer.read_bytes(path, &bytes).map_err(read_error)?
+        importer
+            .read_bytes(entry.as_str(), bytes)
+            .map_err(read_error)?
     };
     if report.format.id == "gltf" {
-        super::gltf_displacement::restore(&mut report.scene, &displacements)?;
+        projection
+            .restore(&mut report.scene)
+            .map_err(|error| read_error(error.with_asset_path(entry)))?;
     }
     Ok(report)
 }
@@ -92,23 +129,49 @@ impl fmt::Display for BaoziReadError {
     }
 }
 
-struct ProjectIo {
-    entry: AssetPath,
-    primary: SharedBytes,
-    dependencies: ImportDependencyIo,
+struct EmbeddedBin<'a> {
+    path: AssetPath,
+    source: &'a [u8],
+    snapshot: OnceLock<SharedBytes>,
 }
 
-impl AssetIo for ProjectIo {
+struct ProjectIo<'a> {
+    entry: AssetPath,
+    primary: SharedBytes,
+    bin: Option<EmbeddedBin<'a>>,
+    dependencies: Option<ImportDependencyIo>,
+}
+
+impl AssetIo for ProjectIo<'_> {
     fn open(&self, path: &AssetPath) -> Result<AssetHandle, IoError> {
         if path == &self.entry {
             return Ok(AssetHandle::Bytes(self.primary.clone()));
+        }
+        if let Some(bin) = self.bin.as_ref().filter(|bin| path == &bin.path) {
+            // Baozi requires owned bytes when a buffer is opened. Snapshot it once on
+            // demand, independently of the small JSON rewrite.
+            let bytes = bin.snapshot.get_or_init(|| bin.source.into());
+            return Ok(AssetHandle::Bytes(bytes.clone()));
         }
         // Baozi can reuse these immutable bytes across reads. Nara fingerprints the same
         // complete payload before handing it off, including data the decoder never visits.
         let bytes = self
             .dependencies
+            .as_ref()
+            .ok_or(IoError::NoBackend)?
             .read_path(path.as_str(), ImportDependencyIo::MAX_FILE_BYTES)?;
         Ok(AssetHandle::Bytes(bytes.into()))
+    }
+
+    fn resolve(&self, origin: &AssetPath, reference: &str) -> Result<AssetPath, IoError> {
+        let resolved = origin.resolve_from_file(reference)?;
+        if let Some(bin) = &self.bin
+            && resolved == bin.path
+            && (origin != &self.entry || reference != bin.path.as_str())
+        {
+            return Err(IoError::ExternalDenied);
+        }
+        Ok(resolved)
     }
 }
 
@@ -125,6 +188,10 @@ mod tests {
             "importer: \"nara.baozi\", settings: ())",
         ))
         .unwrap()
+    }
+
+    fn read(bytes: &[u8], ctx: &ImportContext<'_>) -> Result<ImportReport, ImportError> {
+        read_with_settings(bytes, ctx, &BaoziImportSettings::default())
     }
 
     #[test]

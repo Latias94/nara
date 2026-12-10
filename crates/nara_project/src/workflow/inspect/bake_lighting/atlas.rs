@@ -1,8 +1,10 @@
-use nara_asset::image::ImageExtent;
-use nara_core::{Vec2, Vec3};
-use nara_render_data::LightmapAtlas3d;
+use std::collections::{BTreeSet, HashMap};
 
-use super::{BakeError, invalid, trace::Tracer};
+use nara_asset::{cooked::MAX_NPAK_ENTRY_BYTES, image::ImageExtent};
+use nara_core::{Vec2, Vec3};
+use nara_render_data::{LightmapAtlas3d, RenderLayers};
+
+use super::{BakeError, environment::Environment, invalid, trace::Tracer};
 
 pub(super) struct UvTriangle {
     pub(super) triangle: usize,
@@ -21,9 +23,23 @@ pub(super) struct AtlasBake {
     pub(super) atlas: Option<LightmapAtlas3d>,
 }
 
+pub(super) fn check_budget(size: u32, pages: usize) -> Result<(), BakeError> {
+    let bytes_per_page = (size as usize).pow(2) * size_of::<[u16; 4]>();
+    if pages
+        .checked_mul(bytes_per_page)
+        .is_none_or(|bytes| bytes >= MAX_NPAK_ENTRY_BYTES)
+    {
+        return Err(invalid(format!(
+            "{pages} lightmap atlas pages at {size}×{size} exceed the Cook entry byte budget; use a smaller atlas"
+        )));
+    }
+    Ok(())
+}
+
 pub(super) fn bake(
     tracer: &Tracer,
     faces: &[UvTriangle],
+    environments: &HashMap<RenderLayers, Environment>,
     size: u32,
     dry_run: bool,
     stop: &impl Fn() -> bool,
@@ -31,9 +47,6 @@ pub(super) fn bake(
     let width = size as usize;
     let texels = rasterize(faces, width, stop)?;
     let covered = texels.iter().filter(|texel| texel.is_some()).count();
-    if covered == 0 {
-        return Err(invalid("no lightmap UV triangles cover texel centers"));
-    }
     if dry_run {
         return Ok(AtlasBake {
             covered,
@@ -43,12 +56,14 @@ pub(super) fn bake(
     let mut radiance = vec![Vec3::ZERO; texels.len()];
     for (index, texel) in texels.iter().enumerate() {
         if let Some(texel) = texel {
+            let triangle = faces[texel.face].triangle;
+            let environment = &environments[&tracer.triangles[triangle].layers];
             radiance[index] =
-                tracer.irradiance(faces[texel.face].triangle, texel.bary, index as u64, stop)?;
+                tracer.irradiance(triangle, texel.bary, index as u64, environment, stop)?;
         }
     }
     let pixels = denoise(tracer, faces, width, &texels, &radiance, stop)?;
-    let pixels = dilate(width, &texels, pixels, stop)?;
+    let pixels = dilate(faces, width, &texels, pixels, stop)?;
     let atlas = LightmapAtlas3d::from_hdr_pixels(ImageExtent::new(size, size), vec![pixels])
         .map_err(invalid)?;
     Ok(AtlasBake {
@@ -63,6 +78,7 @@ fn rasterize(
     stop: &impl Fn() -> bool,
 ) -> Result<Vec<Option<Texel>>, BakeError> {
     let mut texels = vec![None; size * size];
+    let mut uncovered: BTreeSet<_> = faces.iter().map(|face| face.chart).collect();
     for (face, triangle) in faces.iter().enumerate() {
         if stop() {
             return Err(BakeError::Interrupted);
@@ -76,6 +92,7 @@ fn rasterize(
         let max = (a.max(b).max(c) - Vec2::splat(0.5))
             .floor()
             .min(Vec2::splat((size - 1) as f32));
+        let mut covered = false;
         for y in min.y as usize..=max.y as usize {
             for x in min.x as usize..=max.x as usize {
                 let p = Vec2::new(x as f32 + 0.5, y as f32 + 0.5);
@@ -101,9 +118,18 @@ fn rasterize(
                         face,
                         bary: Vec2::new(w[1], w[2]) / area,
                     });
+                    covered = true;
                 }
             }
         }
+        if covered {
+            uncovered.remove(&triangle.chart);
+        }
+    }
+    if let Some(chart) = uncovered.first() {
+        return Err(invalid(format!(
+            "lightmap UV chart {chart} covers no texel centers; enlarge the chart or atlas"
+        )));
     }
     Ok(texels)
 }
@@ -155,25 +181,47 @@ fn denoise(
 }
 
 fn dilate(
+    faces: &[UvTriangle],
     size: usize,
     texels: &[Option<Texel>],
     mut pixels: Vec<[f32; 4]>,
     stop: &impl Fn() -> bool,
 ) -> Result<Vec<[f32; 4]>, BakeError> {
-    let mut filled = texels.iter().map(Option::is_some).collect::<Vec<_>>();
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Gutter {
+        Chart(usize),
+        Boundary,
+    }
+    let mut labels = texels
+        .iter()
+        .map(|texel| texel.map(|texel| Gutter::Chart(faces[texel.face].chart)))
+        .collect::<Vec<_>>();
     let mut additions = Vec::new();
     for _ in 0..4 {
-        for (index, present) in filled.iter().enumerate() {
+        for (index, label) in labels.iter().enumerate() {
             if index.is_multiple_of(size) && stop() {
                 return Err(BakeError::Interrupted);
             }
-            if !present && let Some(neighbor) = neighbors(index, size).find(|&i| filled[i]) {
-                additions.push((index, neighbor));
+            if label.is_some() {
+                continue;
+            }
+            let mut adjacent =
+                neighbors(index, size).filter_map(|i| labels[i].map(|label| (i, label)));
+            if let Some((neighbor, first)) = adjacent.next() {
+                // Equal-distance chart fronts leave an empty seam between their gutters.
+                let label = if adjacent.all(|(_, label)| label == first) {
+                    first
+                } else {
+                    Gutter::Boundary
+                };
+                additions.push((index, neighbor, label));
             }
         }
-        for (index, neighbor) in additions.drain(..) {
-            pixels[index] = pixels[neighbor];
-            filled[index] = true;
+        for (index, neighbor, label) in additions.drain(..) {
+            if let Gutter::Chart(_) = label {
+                pixels[index] = pixels[neighbor];
+            }
+            labels[index] = Some(label);
         }
     }
     Ok(pixels)
@@ -188,3 +236,7 @@ fn neighbors(index: usize, size: usize) -> impl Iterator<Item = usize> {
         })
         .filter(move |&other| other != index)
 }
+
+#[cfg(test)]
+#[path = "../../../../tests/unit/bake_lighting/atlas.rs"]
+mod tests;

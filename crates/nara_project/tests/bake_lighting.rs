@@ -8,7 +8,8 @@ use std::{
 
 use nara_asset::{
     AssetMeta, AssetProductRef, BAKED_SCENE_IMPORTER, ImportedBundle, NpakEntryKind,
-    cooked::{NpakArchive, NpakCompression, NpakInput, encode_npak},
+    cooked::NpakArchive,
+    image::{ImageAsset, ImageColorSpace, ImageExtent, ImageFormat},
     model::{Material3dAsset, Material3dDescriptor, MeshAsset, MeshAttributes},
 };
 use nara_core::{AssetId, Color, EntityUuid, Vec2, Vec3};
@@ -20,12 +21,18 @@ use nara_render_data::{IrradianceProbe3d, Lightmap3dSource, LightmapAtlas3d, Lig
 use nara_scene::{
     authoring::{SceneDocument, SceneEntity, builtin_component_schemas},
     components::{
-        AmbientLight, DirectionalLight, Mesh3dSource, PointLight, SpotLight, StandardMaterialSource,
+        AmbientLight, Camera3dSource, DirectionalLight, EnvironmentMapSource, Mesh3dSource,
+        PointLight, SpotLight, StandardMaterialSource,
     },
     cooked::{CookedRegistry, CookedScene},
     spatial::Transform3d,
 };
 use serde_json::Value;
+
+#[path = "bake_lighting/transport.rs"]
+mod transport;
+#[path = "bake_lighting/workflow.rs"]
+mod workflow;
 
 const SCENE: &str = "0193a100-1111-7000-8000-000000000251";
 
@@ -51,6 +58,7 @@ fn cornell_box_bakes_deterministic_hdr_atlas_and_directional_sh() {
         "64",
         "--bounces",
         "2",
+        "--include-direct",
         "--atlas-size",
         "64",
         "--output-dir",
@@ -76,6 +84,10 @@ fn cornell_box_bakes_deterministic_hdr_atlas_and_directional_sh() {
     .unwrap();
     assert_eq!(meta.importer(), BAKED_SCENE_IMPORTER);
     assert_eq!(scene["baked_asset_id"], meta.id().to_string());
+    assert!(
+        meta.as_ron()
+            .contains(&format!(r#"authored_scene: "{SCENE}""#))
+    );
     let (atlas, probe) = decode(&bytes);
     assert_eq!(atlas.extent().width, 64);
     assert_eq!(atlas.layer_count(), 1);
@@ -112,6 +124,7 @@ fn cornell_box_bakes_deterministic_hdr_atlas_and_directional_sh() {
             "64",
             "--bounces",
             "0",
+            "--include-direct",
             "--atlas-size",
             "64",
             "--output-dir",
@@ -142,6 +155,11 @@ fn cornell_box_bakes_deterministic_hdr_atlas_and_directional_sh() {
     );
     let baked_id = scene["baked_asset_id"].as_str().unwrap();
     assert_delivered(root, baked_id, &bytes);
+    let rebaked = json(run(root, &["--samples", "8", "--atlas-size", "64"]));
+    assert_eq!(rebaked["scenes"][0]["asset_id"], SCENE);
+    assert_eq!(rebaked["scenes"][0]["output"], scene["output"]);
+    let repeated = json(run(root, &["--samples", "8", "--atlas-size", "64"]));
+    assert_eq!(rebaked["scenes"], repeated["scenes"]);
 }
 
 #[test]
@@ -155,17 +173,17 @@ fn constant_environment_has_matching_probe_and_atlas_energy() {
         scene
             .entities
             .retain(|row| [1, 9, 10, 11].map(entity).contains(&row.id));
-        let ambient = scene
-            .entities
-            .iter_mut()
-            .find(|row| row.id == entity(9))
-            .unwrap();
-        ambient
-            .set(&AmbientLight {
-                color: Color::rgb(0.25, 0.5, 1.0),
-                intensity: 0.5,
+        let mut camera = SceneEntity::new(entity(12), "IBL camera");
+        camera
+            .set(&Camera3dSource {
+                enabled: true,
+                ..Default::default()
             })
             .unwrap();
+        camera
+            .set(&EnvironmentMapSource { image: primary(21) })
+            .unwrap();
+        scene.entities.push(camera);
         let probe = scene
             .entities
             .iter_mut()
@@ -175,6 +193,8 @@ fn constant_environment_has_matching_probe_and_atlas_energy() {
             .set(&Transform3d::from_translation(Vec3::new(1.55, 0.65, 0.0)))
             .unwrap();
     });
+    write_product(root, "image", 21, &image([32, 64, 128, 255]));
+    cook(root);
     let report = json(run(
         root,
         &[
@@ -193,10 +213,10 @@ fn constant_environment_has_matching_probe_and_atlas_energy() {
         ],
     ));
     let path = Path::new(report["scenes"][0]["output"].as_str().unwrap());
-    assert_eq!(path.parent().unwrap(), output.path());
+    assert!(path.starts_with(output.path().canonicalize().unwrap()));
     let (atlas, probe) = decode(&fs::read(path).unwrap());
     let pixel = atlas.half_pixels(0)[32 * 64 + 32];
-    let expected = Vec3::new(0.125, 0.25, 0.5);
+    let expected = Vec3::new(32.0, 64.0, 128.0) / 255.0;
     let color = Vec3::from_array(std::array::from_fn(|lane| half(pixel[lane])));
     assert!(color.abs_diff_eq(expected, 0.001), "atlas {color:?}");
     // The open floor occludes incident light in the lower hemisphere. The configured probe
@@ -219,6 +239,7 @@ fn emissive_panel_bakes_a_penumbra_between_shadow_and_open_floor() {
             .entities
             .retain(|row| [1, 3, 4].map(entity).contains(&row.id));
     });
+    cook(root);
     let report = json(run(
         root,
         &["--samples", "320", "--bounces", "0", "--atlas-size", "64"],
@@ -242,35 +263,6 @@ fn emissive_panel_bakes_a_penumbra_between_shadow_and_open_floor() {
 }
 
 fn assert_delivered(root: &Path, baked: &str, expected: &[u8]) {
-    let archive = NpakArchive::open(root.join(".nara/game.npak")).unwrap();
-    let mut importers = default_importers().unwrap();
-    for (label, kind, ids) in [
-        ("mesh", NpakEntryKind::Mesh, 1..=5),
-        ("material", NpakEntryKind::Material3d, 11..=15),
-    ] {
-        let importer = format!("fixture.{label}");
-        importers
-            .register_path_independent_adapter(&importer, "1", move |bytes, ctx| {
-                Ok(ImportedBundle::primary_only(
-                    ctx.source_id(),
-                    kind,
-                    bytes.to_vec(),
-                    Vec::new(),
-                ))
-            })
-            .unwrap();
-        for id in ids {
-            let path = root.join(format!("assets/{label}-{id}.fixture"));
-            fs::write(&path, archive.read_product_kind(primary(id), kind).unwrap()).unwrap();
-            let asset = asset(id);
-            fs::write(
-                path.with_extension("fixture.meta"),
-                format!(r#"AssetMeta(id: "{asset}", importer: "{importer}", settings: ())"#),
-            )
-            .unwrap();
-        }
-    }
-    drop(archive);
     fs::write(
         root.join("nara.toml"),
         format!(
@@ -278,10 +270,8 @@ fn assert_delivered(root: &Path, baked: &str, expected: &[u8]) {
         ),
     )
     .unwrap();
-    let archive =
-        cook_project_with_importers(root, ProjectTrust::Untrusted, importers, || false, |_| {})
-            .unwrap();
-    let archive = NpakArchive::open(archive.archive).unwrap();
+    cook(root);
+    let archive = NpakArchive::open(root.join(".nara/game.npak")).unwrap();
     let baked = archive
         .read_product_kind(
             AssetProductRef::primary(baked.parse().unwrap()),
@@ -303,15 +293,17 @@ fn edit_scene(path: &Path, edit: impl FnOnce(&mut SceneDocument)) {
 #[test]
 fn bake_cli_errors_use_the_workflow_json_envelope() {
     let project = tempfile::tempdir().unwrap();
-    let invalid = run(project.path(), &["--samples", "0"]);
-    assert_eq!(invalid.status.code(), Some(2));
-    let report: Value = serde_json::from_slice(&invalid.stdout).unwrap();
-    assert_eq!(report["schema_version"], 1);
-    assert_eq!(report["ok"], false);
-    assert_eq!(
-        report["diagnostics"][0]["code"],
-        "nara.cli.invalid_arguments"
-    );
+    for args in [["--samples", "0"], ["--output-dir", "--dry-run"]] {
+        let invalid = run(project.path(), &args);
+        assert_eq!(invalid.status.code(), Some(2));
+        let report: Value = serde_json::from_slice(&invalid.stdout).unwrap();
+        assert_eq!(report["schema_version"], 1);
+        assert_eq!(report["ok"], false);
+        assert_eq!(
+            report["diagnostics"][0]["code"],
+            "nara.cli.invalid_arguments"
+        );
+    }
     let missing = run(project.path(), &[]);
     assert!(!missing.status.success());
     let report: Value = serde_json::from_slice(&missing.stdout).unwrap();
@@ -351,15 +343,7 @@ fn decode(bytes: &[u8]) -> (LightmapAtlas3d, IrradianceProbe3d) {
 
 fn decode_components(bytes: &[u8]) -> (LightmapAtlas3d, Option<IrradianceProbe3d>) {
     let scene = CookedScene::parse(bytes).unwrap();
-    let mut registry = CookedRegistry::new();
-    registry.register_builtins().unwrap();
-    registry
-        .register::<LightmapAtlas3d>()
-        .unwrap()
-        .register::<Lightmap3dSource>()
-        .unwrap()
-        .register::<IrradianceProbe3d>()
-        .unwrap();
+    let registry = registry();
     let prepared = scene.prepare(&registry).unwrap();
     let lightmap = prepared
         .row(entity(1))
@@ -376,6 +360,36 @@ fn decode_components(bytes: &[u8]) -> (LightmapAtlas3d, Option<IrradianceProbe3d
         .and_then(|row| row.get::<IrradianceProbe3d>())
         .cloned();
     (atlas.clone(), probe)
+}
+
+fn registry() -> CookedRegistry {
+    let mut registry = CookedRegistry::new();
+    registry.register_builtins().unwrap();
+    registry
+        .register::<LightmapAtlas3d>()
+        .unwrap()
+        .register::<Lightmap3dSource>()
+        .unwrap()
+        .register::<IrradianceProbe3d>()
+        .unwrap()
+        .register::<nara_render_data::AtmosphericSky3d>()
+        .unwrap()
+        .register::<nara_render_data::NotShadowCaster>()
+        .unwrap()
+        .register::<nara_render_data::NotShadowReceiver>()
+        .unwrap()
+        .register::<nara_render_data::RenderLayers>()
+        .unwrap();
+    registry
+}
+
+fn read_output(root: &Path, report: &Value) -> Vec<u8> {
+    fs::read(root.join(report["scenes"][0]["output"].as_str().unwrap())).unwrap()
+}
+
+fn atlas_pixel(atlas: &LightmapAtlas3d, x: usize, y: usize) -> Vec3 {
+    let pixel = atlas.half_pixels(0)[y * atlas.extent().width as usize + x];
+    Vec3::from_array(std::array::from_fn(|c| half(pixel[c])))
 }
 
 fn half(word: u16) -> f32 {
@@ -432,7 +446,6 @@ fn fixture(root: &Path) {
         Vec3::new(2.0, 3.0, -2.0),
         Vec3::new(-2.0, 3.0, -2.0),
     ];
-    let mut payloads = Vec::new();
     for (i, (vertices, color, emissive)) in [
         (floor, Color::WHITE, Vec3::ZERO),
         (wall, Color::rgb(0.92, 0.025, 0.02), Vec3::ZERO),
@@ -449,6 +462,7 @@ fn fixture(root: &Path) {
             vertices.to_vec(),
             vec![0u32, 1, 2, 0, 2, 3],
             MeshAttributes {
+                tex_coords_0: Some(vec![Vec2::ZERO, Vec2::X, Vec2::ONE, Vec2::Y]),
                 tex_coords_1: (i == 0).then(|| vec![Vec2::ZERO, Vec2::X, Vec2::ONE, Vec2::Y]),
                 ..Default::default()
             },
@@ -460,16 +474,13 @@ fn fixture(root: &Path) {
             ..Default::default()
         })
         .unwrap();
-        payloads.push((
-            asset(mesh_key),
-            NpakEntryKind::Mesh,
-            mesh.encode_cooked().unwrap(),
-        ));
-        payloads.push((
-            asset(material_key),
-            NpakEntryKind::Material3d,
-            material.encode_cooked().unwrap(),
-        ));
+        write_product(root, "mesh", mesh_key, &mesh.encode_cooked().unwrap());
+        write_product(
+            root,
+            "material",
+            material_key,
+            &material.encode_cooked().unwrap(),
+        );
         let mut row = SceneEntity::new(entity(mesh_key), format!("Mesh {i}"));
         row.set(&Transform3d::default()).unwrap();
         row.set(&Mesh3dSource {
@@ -554,11 +565,57 @@ fn fixture(root: &Path) {
         scene.to_ron_with(&schemas).unwrap(),
     )
     .unwrap();
-    let entries: Vec<_> = payloads
-        .iter()
-        .map(|(id, kind, bytes)| NpakInput::new(*id, *kind, bytes, NpakCompression::None))
-        .collect();
-    fs::write(root.join(".nara/game.npak"), encode_npak(&entries).unwrap()).unwrap();
+    cook(root);
+}
+
+fn write_product(root: &Path, label: &str, id: u8, bytes: &[u8]) {
+    let asset = asset(id);
+    let path = root.join(format!("assets/{label}-{id}.fixture"));
+    fs::write(&path, bytes).unwrap();
+    fs::write(
+        path.with_extension("fixture.meta"),
+        format!(r#"AssetMeta(id: "{asset}", importer: "fixture.{label}", settings: ())"#),
+    )
+    .unwrap();
+}
+
+fn cook(root: &Path) {
+    let mut importers = default_importers().unwrap();
+    for (label, kind) in [
+        ("mesh", NpakEntryKind::Mesh),
+        ("material", NpakEntryKind::Material3d),
+        ("image", NpakEntryKind::Image),
+        ("model", NpakEntryKind::Model),
+    ] {
+        importers
+            .register_path_independent_adapter(
+                format!("fixture.{label}"),
+                "1",
+                move |bytes, ctx| {
+                    Ok(ImportedBundle::primary_only(
+                        ctx.source_id(),
+                        kind,
+                        bytes.to_vec(),
+                        Vec::new(),
+                    ))
+                },
+            )
+            .unwrap();
+    }
+    cook_project_with_importers(root, ProjectTrust::Untrusted, importers, || false, |_| {})
+        .unwrap();
+}
+
+fn image(pixel: [u8; 4]) -> Vec<u8> {
+    ImageAsset::new(
+        ImageExtent::new(2, 1),
+        ImageFormat::Rgba8,
+        ImageColorSpace::Linear,
+        pixel.repeat(2),
+    )
+    .unwrap()
+    .encode_cooked()
+    .unwrap()
 }
 
 fn horizontal(half: f32, y: f32, up: bool) -> [Vec3; 4] {

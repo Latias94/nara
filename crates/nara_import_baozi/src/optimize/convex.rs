@@ -1,42 +1,13 @@
 use std::collections::BTreeMap;
 
-use nara_core::{Aabb3d, Vec3};
-
-use super::GeometryOptimizationError;
+use nara_core::Vec3;
 
 const EPSILON: f32 = 1e-5;
 
-/// A closed, outward-wound convex triangle mesh in local mesh space.
-#[derive(Debug, Clone, PartialEq)]
-pub struct ConvexHull3d {
-    pub vertices: Vec<Vec3>,
-    pub indices: Vec<u32>,
-    pub bounds: Aabb3d,
-    pub volume: f32,
-}
-
-impl ConvexHull3d {
-    pub(super) fn new(
-        vertices: Vec<Vec3>,
-        indices: Vec<u32>,
-    ) -> Result<Self, GeometryOptimizationError> {
-        let bounds = point_bounds(&vertices).ok_or(GeometryOptimizationError::InvalidHull)?;
-        let volume =
-            convex_volume(&vertices, &indices).ok_or(GeometryOptimizationError::InvalidHull)?;
-        Ok(Self {
-            vertices,
-            indices,
-            bounds,
-            volume,
-        })
-    }
-
-    /// Checks that the triangles form a closed convex hull with outward winding.
-    #[must_use]
-    pub fn is_convex(&self) -> bool {
-        convex_volume(&self.vertices, &self.indices).is_some()
-    }
-}
+pub(super) const BOX_INDICES: [u32; 36] = [
+    0, 3, 1, 0, 2, 3, 4, 5, 7, 4, 7, 6, 0, 1, 5, 0, 5, 4, 2, 6, 7, 2, 7, 3, 0, 4, 6, 0, 6, 2, 1, 3,
+    7, 1, 7, 5,
+];
 
 pub(super) struct Hull {
     pub(super) vertices: Vec<Vec3>,
@@ -158,10 +129,7 @@ impl Hull {
         // Eight corners bound the part even at the smallest supported vertex budget.
         Self {
             vertices: corners.to_vec(),
-            indices: vec![
-                0, 3, 1, 0, 2, 3, 4, 5, 7, 4, 7, 6, 0, 1, 5, 0, 5, 4, 2, 6, 7, 2, 7, 3, 0, 4, 6, 0,
-                6, 2, 1, 3, 7, 1, 7, 5,
-            ],
+            indices: BOX_INDICES.to_vec(),
             volume: box_volume,
             center: corners[0].midpoint(corners[7]),
         }
@@ -237,7 +205,7 @@ fn tetrahedron(points: &[Vec3]) -> Option<[usize; 4]> {
     Some([0, b, c, d])
 }
 
-fn box_corners(points: &[Vec3]) -> [Vec3; 8] {
+pub(super) fn box_corners(points: &[Vec3]) -> [Vec3; 8] {
     let (min, max) = points.iter().fold(
         (Vec3::splat(f32::INFINITY), Vec3::splat(f32::NEG_INFINITY)),
         |(min, max), &point| (min.min(point), max.max(point)),
@@ -249,52 +217,4 @@ fn box_corners(points: &[Vec3]) -> [Vec3; 8] {
             if i & 4 == 0 { min.z } else { max.z },
         )
     })
-}
-
-fn point_bounds(vertices: &[Vec3]) -> Option<Aabb3d> {
-    if vertices.is_empty() || vertices.iter().any(|point| !point.is_finite()) {
-        return None;
-    }
-    let corners = box_corners(vertices);
-    Aabb3d::new(corners[0], corners[7])
-}
-
-fn convex_volume(vertices: &[Vec3], indices: &[u32]) -> Option<f32> {
-    let bounds = point_bounds(vertices)?;
-    if vertices.len() < 4 || indices.len() != (vertices.len() - 2) * 6 {
-        return None;
-    }
-    let origin = bounds.min().as_dvec3();
-    let extent = (bounds.max().as_dvec3() - origin).max_element();
-    let points: Vec<_> = vertices
-        .iter()
-        .map(|p| (p.as_dvec3() - origin) / extent)
-        .collect();
-    let mut edges = BTreeMap::new();
-    let mut volume = 0.0;
-    for &[a, b, c] in indices.as_chunks::<3>().0 {
-        let (&pa, &pb, &pc) = (
-            points.get(a as usize)?,
-            points.get(b as usize)?,
-            points.get(c as usize)?,
-        );
-        let normal = (pb - pa).cross(pc - pa).try_normalize()?;
-        if points
-            .iter()
-            .any(|&p| normal.dot(p - pa) > f64::from(EPSILON))
-        {
-            return None;
-        }
-        for (start, end) in [(a, b), (b, c), (c, a)] {
-            let (count, winding) = edges
-                .entry((start.min(end), start.max(end)))
-                .or_insert((0, 0));
-            *count += 1;
-            *winding += if start < end { 1 } else { -1 };
-        }
-        volume += pa.dot(pb.cross(pc));
-    }
-    let volume = (volume * extent.powi(3) / 6.0) as f32;
-    (volume.is_finite() && volume > 0.0 && edges.values().all(|&edge| edge == (2, 0)))
-        .then_some(volume)
 }

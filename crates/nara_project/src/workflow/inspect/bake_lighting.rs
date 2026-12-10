@@ -1,19 +1,18 @@
 //! Headless diffuse lighting bake for authored scenes.
 
 use std::{
-    fs,
+    collections::{BTreeSet, HashMap},
     path::{Path, PathBuf},
     time::Instant,
 };
 
-use nara_asset::{
-    AssetProductRef, BAKED_SCENE_IMPORTER, SCENE_IMPORTER, cooked::MAX_NPAK_ENTRY_BYTES,
-};
-use nara_core::{AssetId, EntityUuid, vfs::write_atomic};
-use nara_reflect::ComponentSchemaCatalog;
-use nara_render_data::{IrradianceProbe3d, LightmapAtlas3d};
+use nara_asset::{AssetProductRef, SCENE_IMPORTER, cooked::MAX_NPAK_ENTRY_BYTES};
+use nara_core::{AssetId, EntityUuid};
+use nara_reflect::{ComponentSchemaCatalog, Schema};
+use nara_render_data::{LightmapAtlas3d, RenderLayers};
 use nara_scene::{
     authoring::{SceneEntity, prefab::expand_prefabs},
+    components::{AmbientLight, DirectionalLight, PointLight, SpotLight},
     cook::cook_flattened_scene,
 };
 use serde::Serialize;
@@ -22,11 +21,17 @@ use super::{
     Diagnostic, IndexedAsset, InspectError, Inspection, diagnostics_ok, read_project_manifest,
     scene,
 };
-use crate::workflow::diagnostics::DIAGNOSTICS_SCHEMA_VERSION;
+use crate::workflow::{delivery::DeliveryError, diagnostics::DIAGNOSTICS_SCHEMA_VERSION};
 
 mod atlas;
+mod environment;
 mod input;
+mod model;
+mod output;
+mod texture;
 mod trace;
+
+pub use environment::UnbakedEnvironment;
 
 #[derive(Clone, Debug)]
 pub struct BakeLightingOptions {
@@ -35,6 +40,8 @@ pub struct BakeLightingOptions {
     pub bounces: u32,
     pub atlas_size: u32,
     pub output_dir: Option<PathBuf>,
+    /// Bake direct diffuse lighting and remove the corresponding live lights in the scene copy.
+    pub include_direct: bool,
     pub dry_run: bool,
 }
 
@@ -43,9 +50,10 @@ impl Default for BakeLightingOptions {
         Self {
             scene: None,
             samples: 32,
-            bounces: 1,
+            bounces: 2,
             atlas_size: 256,
             output_dir: None,
+            include_direct: false,
             dry_run: false,
         }
     }
@@ -57,6 +65,7 @@ pub struct BakeLightingReport {
     pub ok: bool,
     pub interrupted: bool,
     pub dry_run: bool,
+    pub include_direct: bool,
     pub samples: u32,
     pub bounces: u32,
     pub atlas_size: u32,
@@ -75,6 +84,7 @@ pub struct BakedLightingScene {
     pub probe_count: usize,
     pub atlas_texel_coverage: usize,
     pub atlas_pages: usize,
+    pub unbaked_environments: Vec<UnbakedEnvironment>,
     pub output: PathBuf,
     pub meta: PathBuf,
     pub content_hash: Option<String>,
@@ -88,6 +98,8 @@ enum BakeError {
     Invalid(String),
     #[error(transparent)]
     Inspect(#[from] InspectError),
+    #[error(transparent)]
+    Archive(DeliveryError),
     #[error(transparent)]
     Component(#[from] nara_scene::authoring::SceneComponentError),
 }
@@ -110,6 +122,7 @@ pub fn bake_project_lighting(
         ok: false,
         interrupted: false,
         dry_run: options.dry_run,
+        include_direct: options.include_direct,
         samples: options.samples,
         bounces: options.bounces,
         atlas_size: options.atlas_size.clamp(64, 2048).next_power_of_two(),
@@ -136,6 +149,8 @@ pub fn bake_project_lighting(
             error.to_string(),
         )),
     }
+    report.diagnostics.sort_unstable();
+    report.diagnostics.dedup();
     report.ok = diagnostics_ok(&report.diagnostics);
     report.elapsed_ms = started.elapsed().as_millis();
     report
@@ -153,7 +168,14 @@ fn bake(
     let project = project.canonicalize().map_err(invalid)?;
     let manifest = read_project_manifest(&project)
         .map_err(|error| InspectError::from(Diagnostic::from(&error)))?;
+    // Keep the UUID check and publication in the same project-wide bake transaction.
+    let _lock = (!options.dry_run)
+        .then(|| output::lock(&project))
+        .transpose()?;
     let index = Inspection::scan(&project, &manifest)?;
+    if options.scene.is_none() {
+        report.diagnostics.extend(index.diagnostics());
+    }
     let assets = if let Some(selector) = &options.scene {
         let path = Path::new(selector);
         let selector = if path.is_absolute() {
@@ -194,62 +216,73 @@ fn bake(
         |dir| project.join(dir),
     );
     let mut products = input::Products::new(&index, &project);
-    let mut assets = assets;
-    assets.sort_unstable_by_key(|asset| asset.id);
-    assets.dedup_by_key(|asset| asset.id);
+    let mut authored = Vec::with_capacity(assets.len());
     for asset in assets {
+        match output::authored_scene(&index, asset) {
+            Ok(asset) => authored.push(asset),
+            Err(error) => report.diagnostics.push(asset.locate(scene_error(error))),
+        }
+    }
+    authored.sort_unstable_by_key(|asset| asset.id);
+    authored.dedup_by_key(|asset| asset.id);
+    for asset in authored {
         if stop() {
             return Err(BakeError::Interrupted);
         }
-        let (scene, bytes) = match bake_scene(asset, &catalog, &mut products, report, stop) {
+        let result = (|| {
+            let baked_id = output::baked_id(asset.id)?;
+            let output = output::destination(
+                &index,
+                &project,
+                &directory,
+                asset.id,
+                baked_id,
+                options.output_dir.is_none(),
+            )?;
+            let meta = output.with_extension("nscn.meta");
+            let (scene, bytes) = bake_scene(asset, &catalog, &mut products, report, stop)?;
+            let content_hash = if let Some(bytes) = bytes {
+                if stop() {
+                    return Err(BakeError::Interrupted);
+                }
+                output::publish(&output, &meta, asset.id, baked_id, &bytes)?;
+                Some(blake3::hash(&bytes).to_hex().to_string())
+            } else {
+                None
+            };
+            Ok(BakedLightingScene {
+                scene: asset.path().into(),
+                asset_id: asset.id,
+                baked_asset_id: baked_id,
+                output: output.strip_prefix(&project).unwrap_or(&output).into(),
+                meta: meta.strip_prefix(&project).unwrap_or(&meta).into(),
+                probe_count: scene.probe_count,
+                atlas_texel_coverage: scene.atlas_texel_coverage,
+                atlas_pages: scene.atlas_pages,
+                unbaked_environments: scene.unbaked_environments,
+                content_hash,
+            })
+        })();
+        let scene = match result {
             Ok(scene) => scene,
             Err(BakeError::Interrupted) => return Err(BakeError::Interrupted),
             Err(error) => {
-                report.diagnostics.push(asset.locate(Diagnostic::error(
-                    "nara.bake_lighting.scene",
-                    "lighting",
-                    error.to_string(),
-                )));
+                report.diagnostics.push(asset.locate(scene_error(error)));
                 continue;
             }
         };
-        let baked_asset_id = AssetId::try_from_uuid(
-            AssetProductRef::named(asset.id, "nara.bake-lighting.scene")
-                .and_then(|reference| reference.product().as_subproduct())
-                .ok_or_else(|| invalid("missing baked scene identity"))?,
-        )
-        .map_err(invalid)?;
-        let output = directory.join(format!("{baked_asset_id}.nscn"));
-        let meta = output.with_extension("nscn.meta");
-        let content_hash = if let Some(bytes) = bytes {
-            if stop() {
-                return Err(BakeError::Interrupted);
-            }
-            fs::create_dir_all(&directory).map_err(invalid)?;
-            let sidecar = format!(
-                "AssetMeta(id: \"{baked_asset_id}\", importer: \"{BAKED_SCENE_IMPORTER}\", settings: ())\n"
-            );
-            write_atomic(&output, &bytes).map_err(invalid)?;
-            write_atomic(&meta, sidecar.as_bytes()).map_err(invalid)?;
-            Some(blake3::hash(&bytes).to_hex().to_string())
-        } else {
-            None
-        };
         report.probe_count += scene.probe_count;
         report.atlas_texel_coverage += scene.atlas_texel_coverage;
-        report.scenes.push(BakedLightingScene {
-            scene: asset.path().into(),
-            asset_id: asset.id,
-            baked_asset_id,
-            output: output.strip_prefix(&project).unwrap_or(&output).into(),
-            meta: meta.strip_prefix(&project).unwrap_or(&meta).into(),
-            probe_count: scene.probe_count,
-            atlas_texel_coverage: scene.atlas_texel_coverage,
-            atlas_pages: scene.atlas_pages,
-            content_hash,
-        });
+        report.scenes.push(scene);
     }
     Ok(())
+}
+
+fn scene_error(error: BakeError) -> Diagnostic {
+    if let BakeError::Archive(error) = error {
+        return Diagnostic::from(&error);
+    }
+    Diagnostic::error("nara.bake_lighting.scene", "lighting", error.to_string())
 }
 
 #[derive(Default)]
@@ -257,6 +290,7 @@ struct SceneBake {
     probe_count: usize,
     atlas_texel_coverage: usize,
     atlas_pages: usize,
+    unbaked_environments: Vec<UnbakedEnvironment>,
 }
 
 fn bake_scene(
@@ -266,57 +300,121 @@ fn bake_scene(
     report: &BakeLightingReport,
     stop: &impl Fn() -> bool,
 ) -> Result<(SceneBake, Option<Vec<u8>>), BakeError> {
-    if asset.meta.importer() != SCENE_IMPORTER {
-        return Err(invalid("expected an authored scene"));
-    }
     let document = scene::read_scene_document(products.index, asset, catalog)?;
     let mut document = expand_prefabs(&document, catalog, |id| {
         scene::load_prefab(products.index, id, catalog.components())
     })
     .map_err(invalid)?
     .document;
+    let frames = input::frames(&document)?;
+    let expansions = model::expand(&mut document, &frames, products, stop)?;
+    let frames = input::frames(&document)?;
     let input::LightingInput {
         triangles,
         lights,
-        environment,
         pages,
-        mut bindings,
+        bindings,
         probes,
-    } = input::LightingInput::gather(&document, products, stop)?;
-    let tracer = trace::Tracer::new(
-        triangles,
-        lights,
-        environment,
-        report.samples,
-        report.bounces,
-    );
+        views,
+        ambient,
+        light_rows,
+    } = input::LightingInput::gather(&document, &frames, products, stop)?;
+    atlas::check_budget(report.atlas_size, pages.len())?;
     let mut summary = SceneBake {
-        probe_count: probes.len(),
         atlas_pages: pages.len(),
         ..Default::default()
     };
+    let mut environments = HashMap::new();
+    let receiver_layers = bindings
+        .values()
+        .flatten()
+        .map(|&(row, _)| frames[&document.entities[row].id].layers);
+    let mut baked_layers = RenderLayers::NONE;
+    for layers in receiver_layers
+        .clone()
+        .chain(probes.iter().map(|probe| probe.layers))
+    {
+        if let std::collections::hash_map::Entry::Vacant(entry) = environments.entry(layers) {
+            entry.insert(views.resolve(layers, products, &mut summary.unbaked_environments)?);
+        }
+    }
+    let (probes, unbaked_probes): (Vec<_>, Vec<_>) = probes
+        .into_iter()
+        .partition(|probe| environments[&probe.layers].replaces_diffuse_ibl());
+    for layers in receiver_layers.chain(probes.iter().map(|probe| probe.layers)) {
+        baked_layers = baked_layers.union(layers);
+    }
+    summary.probe_count = probes.len();
+    let tracer = trace::Tracer::new(
+        triangles,
+        lights,
+        ambient,
+        report.samples,
+        report.bounces,
+        report.include_direct,
+    );
+    let mut bound = BTreeSet::new();
     for (key, faces) in pages {
-        let baked = atlas::bake(&tracer, &faces, report.atlas_size, report.dry_run, stop)?;
+        let baked = atlas::bake(
+            &tracer,
+            &faces,
+            &environments,
+            report.atlas_size,
+            report.dry_run,
+            stop,
+        )?;
         summary.atlas_texel_coverage += baked.covered;
         if let Some(atlas) = baked.atlas {
             let atlas_id = insert_atlas(&mut document.entities, asset.id, key, &atlas)?;
-            for (row, mut source) in bindings.remove(&key).into_iter().flatten() {
+            for &(row, mut source) in &bindings[&key] {
+                let layers = frames[&document.entities[row].id].layers;
                 source.atlas = Some(atlas_id);
                 source.layer = 0;
+                source.replaces_diffuse_ibl = environments[&layers].replaces_diffuse_ibl();
                 document.entities[row].set(&source)?;
+                bound.insert(row);
             }
         }
     }
     if report.dry_run {
         return Ok((summary, None));
     }
-    for (row, position, mut probe) in probes {
+    for input::Probe {
+        row, mut component, ..
+    } in unbaked_probes
+    {
+        // A probe replaces the runtime environment within its bounds. Leave the
+        // runtime environment active when its irradiance could not be baked.
+        component.enabled = false;
+        document.entities[row].set(&component)?;
+    }
+    for input::Probe {
+        row,
+        position,
+        layers,
+        mut component,
+    } in probes
+    {
         if stop() {
             return Err(BakeError::Interrupted);
         }
-        probe.sh = tracer.probe(position, row as u64, stop)?;
-        document.entities[row].set::<IrradianceProbe3d>(&probe)?;
+        component.sh = tracer.probe(position, row as u64, layers, &environments[&layers], stop)?;
+        document.entities[row].set(&component)?;
     }
+    let mut stripped = BTreeSet::new();
+    if report.include_direct {
+        for (row, layers) in light_rows {
+            if layers.intersects(baked_layers) {
+                let entity = &mut document.entities[row];
+                remove::<AmbientLight>(entity);
+                remove::<DirectionalLight>(entity);
+                remove::<PointLight>(entity);
+                remove::<SpotLight>(entity);
+                stripped.insert(row);
+            }
+        }
+    }
+    model::finish(&mut document, expansions, &bound, &stripped);
     let cooked = cook_flattened_scene(&document, catalog).map_err(invalid)?;
     if cooked.bytes.len() > MAX_NPAK_ENTRY_BYTES {
         return Err(invalid(
@@ -333,10 +431,7 @@ fn insert_atlas(
     atlas: &LightmapAtlas3d,
 ) -> Result<EntityUuid, BakeError> {
     let name = format!("nara.bake-lighting.atlas:{owner}:{layer}");
-    let id = AssetProductRef::named(scene, &name)
-        .and_then(|reference| reference.product().as_subproduct())
-        .ok_or_else(|| invalid("missing lightmap atlas identity"))?;
-    let id = EntityUuid::try_from_uuid(id).map_err(invalid)?;
+    let id = generated_id(scene, &name)?;
     if entities.iter().any(|row| row.id == id) {
         return Err(invalid("generated atlas identity already exists"));
     }
@@ -344,4 +439,17 @@ fn insert_atlas(
     row.set(atlas)?;
     entities.push(row);
     Ok(id)
+}
+
+fn generated_id(owner: AssetId, name: &str) -> Result<EntityUuid, BakeError> {
+    let uuid = AssetProductRef::named(owner, name)
+        .and_then(|reference| reference.product().as_subproduct())
+        .ok_or_else(|| invalid("missing generated bake identity"))?;
+    EntityUuid::try_from_uuid(uuid).map_err(invalid)
+}
+
+fn remove<T: Schema>(entity: &mut SceneEntity) {
+    entity
+        .components
+        .retain(|id, _| id.as_str() != T::COMPONENT_ID);
 }

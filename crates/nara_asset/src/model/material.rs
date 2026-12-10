@@ -275,7 +275,10 @@ impl Material3dAsset {
                 "transmission factor",
                 in_unit_interval(descriptor.transmission_factor),
             ),
-            ("index of refraction", (1.0..=3.0).contains(&descriptor.ior)),
+            (
+                "index of refraction",
+                descriptor.ior == 0.0 || descriptor.ior.is_finite() && descriptor.ior >= 1.0,
+            ),
             (
                 "thickness factor",
                 descriptor.thickness_factor.is_finite() && descriptor.thickness_factor >= 0.0,

@@ -42,6 +42,7 @@ impl From<&DeliveryError> for Diagnostic {
             Delivery::WrongProductKind { .. } => ("wrong_product_kind", "cook"),
             Delivery::Asset { .. } => ("cook_asset", "cook"),
             Delivery::Archive(_) => ("archive", "cook"),
+            Delivery::RecookRequired(_) => ("recook_required", "cook"),
             Delivery::AssetBuildManifest(_) => ("asset_build_manifest", "cook"),
             Delivery::PsoManifest(_) => ("pso_manifest", "cook"),
             Delivery::Io(_) => ("io", "cook"),

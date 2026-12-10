@@ -15,7 +15,7 @@ use rapier3d::{
 use thiserror::Error;
 
 use crate::{
-    Collider3d, PhysicsError, PhysicsPose3d,
+    Collider3d, CompoundCollider3d, PhysicsError, PhysicsPose3d,
     collider::{collider_from_mesh, validate_shape_pose},
 };
 
@@ -52,6 +52,14 @@ pub enum CollisionError {
 /// the hierarchy separately from the affine map used for the world translation.
 pub fn shape_collider(shape: &Collider3d, pose: PhysicsPose3d) -> Result<Collider, CollisionError> {
     build_collider(shape.native_shape()?, pose.native()?)
+}
+
+/// Places cooked or code-first convex parts at a rigid world pose for stateless queries.
+pub fn compound_collider(
+    shape: &CompoundCollider3d,
+    pose: PhysicsPose3d,
+) -> Result<Collider, CollisionError> {
+    build_collider(shape.shape.clone(), pose.native()?)
 }
 
 /// Builds a standalone bounds or triangle collider from an already resolved rest-pose mesh.

@@ -1,4 +1,3 @@
-mod collision;
 mod convex;
 mod qem;
 mod vertex_cache;
@@ -7,8 +6,15 @@ mod vhacd;
 pub use qem::{AutoLodSpec, simplify_mesh_qem};
 pub use vertex_cache::{
     GeometryOptimizationError, average_cache_miss_ratio, optimize_mesh_vertex_cache,
+    optimize_mesh_vertex_cache_with_reorder,
 };
 pub use vhacd::{VhacdSettings, vhacd_decompose_mesh};
+pub(crate) use vhacd::{mesh_triangles, vhacd_decompose_triangles};
+
+pub use nara_asset::convex_hull::{
+    ConvexHull3d, ConvexHullSetAsset, convex_collision_kind, convex_collision_product,
+    decode_convex_hulls,
+};
 
 use nara_asset::AssetProductRef;
 
@@ -21,6 +27,3 @@ pub fn lod_mesh_product(mesh: AssetProductRef, level: usize) -> AssetProductRef 
 
 #[cfg(test)]
 mod tests;
-pub(crate) use collision::encode_convex_hulls;
-pub use collision::{convex_collision_kind, convex_collision_product, decode_convex_hulls};
-pub use convex::ConvexHull3d;

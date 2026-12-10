@@ -8,14 +8,21 @@ use crate::{
 use super::{CookedModelAssetError, Material3dAsset, MeshAsset, ModelAsset, SkeletonAsset};
 
 /// Registers the four cooked 3D product loaders with an app that has `AssetPlugin`.
+/// A complete loader set can be shared by renderer and physics plugins. A partial
+/// set is left intact and returned as a configuration error.
 pub fn register_model_asset_loaders(app: &mut App) -> Result<&mut App, PluginError> {
     if let Some(server) = app.world_mut()?.get_resource::<AssetServer>() {
         let registry = server.loader_registry();
-        if registry.contains::<MeshAsset>()
-            || registry.contains::<SkeletonAsset>()
-            || registry.contains::<Material3dAsset>()
-            || registry.contains::<ModelAsset>()
-        {
+        let loaders = [
+            registry.contains::<MeshAsset>(),
+            registry.contains::<SkeletonAsset>(),
+            registry.contains::<Material3dAsset>(),
+            registry.contains::<ModelAsset>(),
+        ];
+        if loaders.iter().all(|&registered| registered) {
+            return Ok(app);
+        }
+        if loaders.contains(&true) {
             return Err(PluginError::SetupFailed {
                 plugin: ASSET_PLUGIN_ID,
                 message: "a 3D asset loader is already registered".into(),
