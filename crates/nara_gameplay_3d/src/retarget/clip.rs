@@ -7,12 +7,13 @@ use std::{
 use nara_asset::model::SkeletonAsset;
 use nara_core::{EntityUuid, Quat};
 use nara_reflect::{ComponentFieldPath, ComponentFieldPathSegment, Schema};
+use nara_render_data::retarget3d::skeleton_bind_pose;
 use nara_scene::{
     animation::{KeyframeValue, PropertyAnimationClip},
     spatial::Transform3d,
 };
 
-use super::{AnimationRetargetError, rest_locals};
+use super::AnimationRetargetError;
 
 /// Binds rotation and translation tracks from an NPAN property clip to a skeleton palette.
 /// Tracks are absolute poses in the skeleton's parent-joint space. For a model clip whose
@@ -33,7 +34,7 @@ impl SkeletalAnimationClip {
         skeleton: Arc<SkeletonAsset>,
         targets: &BTreeMap<Option<EntityUuid>, usize>,
     ) -> Result<Self, AnimationRetargetError> {
-        let rest = rest_locals(&skeleton, "clip source")?;
+        let rest = skeleton_bind_pose(&skeleton, "clip source")?;
         let mut bound_joints = BTreeSet::new();
         for &joint in targets.values() {
             if joint >= rest.len() {

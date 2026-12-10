@@ -18,6 +18,7 @@ use std::{
 };
 
 use nara::{
+    MinimalPlugins,
     asset::{
         AssetProductRef, NpakEntryKind, RuntimeAssetMode,
         cooked::NpakArchive,
@@ -25,6 +26,7 @@ use nara::{
         source::{MemoryAssetSource, asset_id_path},
     },
     audio::PlaybackState,
+    gameplay3d::{RetargetRootMotion, RetargetTwist},
     prelude::*,
     reflect::{
         BitmaskPatch, ComponentCapability, ComponentFieldPath, ComponentSchema,
@@ -161,6 +163,7 @@ fn every_builtin_has_a_unique_catalog_entry_and_matching_postcard_default() {
             assert_eq!(ids, BTreeSet::from([
                 $(<$component>::COMPONENT_ID,)+
                 Mesh2dSource::COMPONENT_ID,
+                SpringCollider3d::COMPONENT_ID,
                 VehicleWheelState3d::COMPONENT_ID,
             ]));
         }};
@@ -223,6 +226,10 @@ fn every_builtin_has_a_unique_catalog_entry_and_matching_postcard_default() {
         TwoBoneIk3d,
         LookAtIk3d,
         BoneSocket,
+        FabrikIk3d,
+        SpringBone3d,
+        AnimationRetargetMap,
+        AudioOcclusionProbe3d,
         Lightmap3dSource,
         LightmapAtlas3d,
         IrradianceProbe3d,
@@ -257,7 +264,17 @@ fn every_builtin_has_a_unique_catalog_entry_and_matching_postcard_default() {
         VehicleInput3d,
         Tags,
     );
-    assert_eq!(ids.len(), 92);
+    assert_eq!(ids.len(), 97);
+
+    let collider = check_schema::<SpringCollider3d>(&catalog, runtime);
+    assert!(collider.authoring_initial_value().is_none());
+    check_postcard(
+        &collider,
+        SpringCollider3d::Sphere {
+            offset: Vec3::X,
+            radius: 0.5,
+        },
+    );
 
     let mesh = check_schema::<Mesh2dSource>(&catalog, runtime);
     assert!(mesh.authoring_initial_value().is_none());
@@ -542,6 +559,79 @@ fn vehicle_and_audio_occlusion_settings_round_trip_through_cook() {
         world.get::<VehicleWheelState3d>(wheel),
         Some(&VehicleWheelState3d::default())
     );
+}
+
+#[test]
+fn authored_gameplay_schemas_round_trip_through_cook() {
+    let temp = tempfile::tempdir().unwrap();
+    let assets = project(temp.path());
+    let mut document = SceneDocument::new(SCENE.parse().unwrap());
+    let mut rig = SceneEntity::new(LEFT.parse().unwrap(), "Rig");
+    let mut tip = SceneEntity::new(RIGHT.parse().unwrap(), "Tip");
+    tip.parent = Some(rig.id);
+    let fabrik = FabrikIk3d {
+        joints: vec![rig.id.into(), tip.id.into()],
+        target_entity: Some(tip.id.into()),
+        pole: Some(IkPole3d::WorldPosition(Vec3::Y)),
+        swing_limits: vec![Some(0.5)],
+        ..Default::default()
+    };
+    let spring = SpringBone3d {
+        joints: fabrik.joints.clone(),
+        colliders: vec![tip.id.into()],
+        stiffness: 20.0,
+        ..Default::default()
+    };
+    let collider = SpringCollider3d::Capsule {
+        start: Vec3::ZERO,
+        end: Vec3::Y,
+        radius: 0.25,
+    };
+    let retarget = AnimationRetargetMap {
+        rules: vec![
+            BoneRetargetRule::humanoid(HumanoidBone::Hips, "pelvis", "hips").with_twist(
+                RetargetTwist {
+                    axis: Vec3::Y,
+                    weight: 0.25,
+                },
+            ),
+        ],
+        mask: Some(vec!["hips".into()]),
+        root_motion: RetargetRootMotion::Joint {
+            target: "hips".into(),
+            source_hip_height: Some(1.75),
+            target_hip_height: None,
+        },
+    };
+    let probe = AudioOcclusionProbe3d {
+        spread_radius: 0.25,
+        collision_mask: nara::physics3d::CollisionLayerMask(0x8000_0001),
+        ignore_listener_body: false,
+        ..Default::default()
+    };
+    rig.set(&fabrik).unwrap();
+    rig.set(&spring).unwrap();
+    rig.set(&retarget).unwrap();
+    tip.set(&collider).unwrap();
+    tip.set(&probe).unwrap();
+    document.entities.extend([rig, tip]);
+    let registry = registry();
+    let ron = document
+        .to_ron_with(registry.catalog().components())
+        .unwrap();
+    fs::write(assets.join("example.scene.ron"), ron).unwrap();
+
+    let mut app = App::new();
+    app.add_plugins(MinimalPlugins).unwrap();
+    let instance = spawn_scene(&mut app, cooked_source(temp.path()));
+    let rig = entity(&app, instance, LEFT);
+    let tip = entity(&app, instance, RIGHT);
+    let world = app.world();
+    assert_eq!(world.get::<FabrikIk3d>(rig), Some(&fabrik));
+    assert_eq!(world.get::<SpringBone3d>(rig), Some(&spring));
+    assert_eq!(world.get::<SpringCollider3d>(tip), Some(&collider));
+    assert_eq!(world.get::<AnimationRetargetMap>(rig), Some(&retarget));
+    assert_eq!(world.get::<AudioOcclusionProbe3d>(tip), Some(&probe));
 }
 
 #[test]

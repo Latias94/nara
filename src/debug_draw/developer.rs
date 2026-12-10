@@ -11,6 +11,7 @@ use nara_ecs::Entity;
 #[cfg(feature = "nav-3d")]
 use nara_nav::{
     NavAgent3d, NavMeshQuery, NavObstacle3d, NavObstacleShape3d, NavTileObstacle, OffMeshLink3d,
+    TiledNavMesh3d,
 };
 #[cfg(feature = "nav-3d")]
 use nara_scene::spatial::GlobalTransform3d;
@@ -73,10 +74,7 @@ fn navigation(draw: &mut super::DebugDraw3d, world: &World) {
             }
         }
     }
-    if let Some(mesh) = world
-        .get_resource::<NavMeshQuery>()
-        .and_then(NavMeshQuery::mesh)
-    {
+    let mut draw_edges = |mesh: &nara_nav::NavMeshAsset| {
         for ([a, b], portal) in mesh.edges() {
             let color = if portal {
                 Color::rgb(0.08, 0.56, 0.54)
@@ -85,6 +83,17 @@ fn navigation(draw: &mut super::DebugDraw3d, world: &World) {
             };
             draw.line(a + LIFT, b + LIFT, color);
         }
+    };
+    let tiled = world.get_resource::<TiledNavMesh3d>();
+    if let Some(tiled) = tiled.filter(|tiled| tiled.tile_count() != 0) {
+        for (_, tile) in tiled.tiles() {
+            draw_edges(tile.mesh());
+        }
+    } else if let Some(mesh) = world
+        .get_resource::<NavMeshQuery>()
+        .and_then(NavMeshQuery::mesh)
+    {
+        draw_edges(mesh);
     }
     if let Some(mut obstacles) = world.try_query::<(Entity, &GlobalTransform3d, &NavObstacle3d)>() {
         for (entity, pose, obstacle) in obstacles.iter(world) {

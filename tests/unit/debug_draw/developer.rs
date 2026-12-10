@@ -2,10 +2,77 @@ use std::time::Duration;
 
 use nara_app::RuntimeTimeSettings;
 use nara_core::{Affine3A, Quat};
+use nara_nav::{NavMeshAsset, NavMeshTile3d, NavTileCoord, TiledNavMesh3d};
 use nara_scene::spatial::Transform3d;
 
 use super::super::DebugDraw3d;
 use super::*;
+
+#[test]
+fn navigation_layer_draws_resident_tiles_and_falls_back_to_standalone() {
+    use std::sync::Arc;
+
+    let square = |origin| {
+        NavMeshAsset::new(
+            [Vec3::ZERO, Vec3::X, Vec3::X + Vec3::Z, Vec3::Z]
+                .map(|corner| origin + corner)
+                .to_vec(),
+            vec![[0, 1, 2], [0, 2, 3]],
+        )
+        .unwrap()
+    };
+    let mut app = App::new();
+    app.add_plugins(crate::DefaultPlugins::headless()).unwrap();
+    let world = app.world_mut().unwrap();
+    world.resource_mut::<DebugDrawLayers>().navigation = true;
+    world.insert_resource(NavMeshQuery::new(Arc::new(square(Vec3::Y))).unwrap());
+    let extract = |app: &mut App| {
+        app.update_with_delta(Duration::ZERO).unwrap();
+        app.world()
+            .resource::<DeveloperDebugGeometry>()
+            .three_d
+            .lines()
+            .to_vec()
+    };
+    let standalone = extract(&mut app);
+    assert_eq!(standalone.len(), 5);
+    app.world_mut().unwrap().init_resource::<TiledNavMesh3d>();
+    assert_eq!(extract(&mut app), standalone);
+
+    let origins = [Vec3::new(2.0, 0.0, 2.0), Vec3::new(18.0, 0.0, 2.0)];
+    let mut tiled = app.world_mut().unwrap().resource_mut::<TiledNavMesh3d>();
+    for (x, origin) in (0..).zip(origins) {
+        tiled
+            .insert_tile(NavTileCoord::new(x, 0), NavMeshTile3d::new(square(origin)))
+            .unwrap();
+    }
+    let lines = extract(&mut app);
+    assert_eq!(lines.len(), 10);
+    for origin in origins {
+        let start = origin + Vec3::new(0.0, 0.025, 0.0);
+        let points = [
+            start,
+            start + Vec3::X,
+            start + Vec3::X + Vec3::Z,
+            start + Vec3::Z,
+        ];
+        let boundary = [0.22, 0.96, 0.61, 1.0];
+        let portal = [0.08, 0.56, 0.54, 1.0];
+        for (from, to, color) in [
+            (0, 1, boundary),
+            (1, 2, boundary),
+            (2, 3, boundary),
+            (3, 0, boundary),
+            (0, 2, portal),
+        ] {
+            assert!(lines.iter().any(|line| {
+                line.color == color
+                    && (line.points == [points[from], points[to]]
+                        || line.points == [points[to], points[from]])
+            }));
+        }
+    }
+}
 
 #[test]
 fn navigation_lines_show_centered_cylinder_and_link_anchors() {

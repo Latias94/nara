@@ -10,52 +10,21 @@ use nara_audio::{
 };
 use nara_core::Vec3;
 use nara_ecs::{
-    Component, Entity, Has, IntoScheduleConfigs, Query, Res, SystemParam, With,
+    Entity, Has, IntoScheduleConfigs, Query, Res, SystemParam, With,
     bevy_ecs::{entity_disabling::Disabled, query::Allow},
 };
 use nara_physics3d::{
     CharacterController3d, CharacterMotor3d, CollisionGroups3d, CollisionLayerMask,
     PHYSICS_3D_PLUGIN_ID, PhysicsBodyOwner3d, PhysicsQueryFilter3d, PhysicsWorld3d,
 };
-use nara_reflect::Schema;
 use nara_scene::spatial::{ChildOf, GlobalTransform3d, SPATIAL_3D_PLUGIN_ID, SpatialSet};
 
 use crate::ragdoll::{Ragdoll3d, RagdollBodies3d};
 
+pub use nara_render_data::AudioOcclusionProbe3d;
+
 pub const AUDIO_OCCLUSION_3D_PLUGIN_ID: PluginId =
     PluginId::new("nara.gameplay.audio-occlusion-3d");
-
-/// Optional per-emitter settings for [`AudioOcclusion3dPlugin`].
-#[derive(Component, Clone, Copy, Debug, PartialEq, Schema)]
-#[schema(
-    id = "nara.AudioOcclusionProbe3d",
-    version = 1,
-    group = "Audio",
-    default,
-    authoring_initial
-)]
-pub struct AudioOcclusionProbe3d {
-    /// Radius of a cross of four offset rays in the plane perpendicular to the listener–source
-    /// line, in scene units. Zero casts only the center ray.
-    #[schema(range(min_inclusive = 0.0))]
-    pub spread_radius: f32,
-    pub collision_mask: CollisionLayerMask,
-    /// Exclude the emitter's nearest ancestor body (including itself) and owned ragdoll proxies.
-    pub ignore_source_body: bool,
-    /// Exclude the listener's nearest ancestor body (including itself) and owned ragdoll proxies.
-    pub ignore_listener_body: bool,
-}
-
-impl Default for AudioOcclusionProbe3d {
-    fn default() -> Self {
-        Self {
-            spread_radius: 0.0,
-            collision_mask: CollisionLayerMask::ALL,
-            ignore_source_body: true,
-            ignore_listener_body: true,
-        }
-    }
-}
 
 /// Supplies occlusion factors for spatial audio emitters after physics and spatial propagation.
 /// Gameplay emitters use fixed time. Realtime emitters use frame time and the latest committed

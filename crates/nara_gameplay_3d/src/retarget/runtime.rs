@@ -10,7 +10,7 @@ use nara_ecs::{
     Resource, SystemSet, World,
     bevy_ecs::{self, change_detection::Tick, entity::EntityHashMap, message::Message},
 };
-use nara_render_data::{MeshSkin3d, ModelInstance3d, PoseEntity3d};
+use nara_render_data::{MeshSkin3d, ModelInstance3d, PoseEntity3d, retarget3d::RetargetFrame};
 use nara_scene::{
     animation::{
         AnimationClock, AnimationPlayer, AnimationSet, Tween3d, graph::AnimationGraphPlayer,
@@ -21,8 +21,7 @@ use nara_scene::{
 use crate::pose::PosePostProcessSet;
 
 use super::{
-    AnimationRetargetError, AnimationRetargetMap, BindFrame, BoundAnimationRetargetMap, JointAxes,
-    SkeletalAnimationClip,
+    AnimationRetargetError, AnimationRetargetMap, BoundAnimationRetargetMap, SkeletalAnimationClip,
 };
 
 /// The input pose for a retarget driver.
@@ -216,10 +215,10 @@ fn apply_jobs(
             frame.ready.push(owner);
         }
         // All bound drivers claim their writes across both clocks. Only this pass samples poses.
-        for rule in &binding.rules {
+        for bone in binding.bones() {
             frame
                 .writers
-                .entry(input.target.skin.joints()[rule.target])
+                .entry(input.target.skin.joints()[bone.target_joint()])
                 .and_modify(|unique| *unique = false)
                 .or_insert(true);
         }
@@ -358,8 +357,8 @@ impl<'a> JobInput<'a> {
         {
             return clock;
         }
-        let mut clocks = binding.rules.iter().filter_map(|rule| {
-            let joint = rig.skin.joints()[rule.source];
+        let mut clocks = binding.bones().iter().filter_map(|bone| {
+            let joint = rig.skin.joints()[bone.source_joint()];
             player_clock(world, joint)
                 .or_else(|| world.get::<Tween3d>(joint).map(|tween| tween.clock))
         });
@@ -380,34 +379,15 @@ impl<'a> JobInput<'a> {
     ) -> Option<()> {
         job.reads.clear();
         job.writes.clear();
-        for &rule in &binding.rules {
-            let (animated, source_relay) =
-                self.source.sample(world, rule.source, &mut job.reads)?;
-            let sample = rule.sample(animated, source_relay).ok()?;
-            let entity = self.target.skin.joints()[rule.target];
+        for bone in binding.bones() {
+            let (animated, source_frame) =
+                self.source
+                    .sample(world, bone.source_joint(), &mut job.reads)?;
+            let target = bone.target_joint();
+            let entity = self.target.skin.joints()[target];
             let base = *world.get::<Transform3d>(entity)?;
-            let relay = self
-                .target
-                .relay_frame(world, rule.target, &mut job.reads)?;
-            let rotation = relay
-                .axes
-                .inverse()
-                .compose(sample.axes)
-                .rotation_for_scale(base.scale);
-            let mut local = base.with_rotation(rotation);
-            if let Some(translation) = sample.translation {
-                let relay = relay.affine.as_daffine3();
-                if relay.matrix3.determinant() == 0.0 {
-                    return None;
-                }
-                local.translation = relay
-                    .inverse()
-                    .transform_point3(translation.as_dvec3())
-                    .as_vec3();
-            }
-            if !local.affine().is_finite() {
-                return None;
-            }
+            let target_frame = self.target.relay_frame(world, target, &mut job.reads)?;
+            let local = bone.retarget_local(animated, source_frame, base, target_frame)?;
             job.writes.push((entity, local));
         }
         Some(())
@@ -443,7 +423,7 @@ impl SourcePose<'_> {
         world: &World,
         index: usize,
         reads: &mut Vec<Entity>,
-    ) -> Option<(Transform3d, BindFrame)> {
+    ) -> Option<(Transform3d, RetargetFrame)> {
         match self {
             Self::Live(_, rig) => {
                 let entity = rig.skin.joints()[index];
@@ -452,7 +432,9 @@ impl SourcePose<'_> {
                 let relay = rig.relay_frame(world, index, reads)?;
                 Some((local, relay))
             }
-            Self::Clip(clip, time) => Some((clip.sample_joint(index, *time)?, BindFrame::IDENTITY)),
+            Self::Clip(clip, time) => {
+                Some((clip.sample_joint(index, *time)?, RetargetFrame::IDENTITY))
+            }
         }
     }
 }
@@ -492,13 +474,13 @@ impl<'a> Rig<'a> {
         world: &World,
         index: usize,
         reads: &mut Vec<Entity>,
-    ) -> Option<BindFrame> {
+    ) -> Option<RetargetFrame> {
         let binding = &self.skin.skeleton().joints()[index];
         let parent = binding
             .parent
             .map(|parent| self.skin.joints()[parent as usize])
             .or(self.model_root);
-        let mut frame = BindFrame::IDENTITY;
+        let mut frame = RetargetFrame::IDENTITY;
         let Some(parent) = parent else {
             return Some(frame);
         };
@@ -511,14 +493,7 @@ impl<'a> Rig<'a> {
             }
             reads.push(cursor);
             if let Some(local) = world.get::<Transform3d>(cursor) {
-                frame = BindFrame {
-                    affine: local.affine(),
-                    axes: JointAxes::from_local(*local),
-                }
-                .compose(frame);
-                if !frame.affine.is_finite() || !local.rotation.is_finite() {
-                    return None;
-                }
+                frame = frame.with_parent(*local)?;
             }
             cursor = world.get::<ChildOf>(cursor)?.parent();
         }

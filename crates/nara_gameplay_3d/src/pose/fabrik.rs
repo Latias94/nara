@@ -1,9 +1,8 @@
 use std::f32::consts::PI;
 
 use nara_core::{Affine3A, Quat, Vec3};
-use nara_ecs::{Component, Entity, World, bevy_ecs::error::BevyError};
-use nara_reflect::Schema;
-use nara_render_data::PoseEntity3d;
+use nara_ecs::{Entity, World, bevy_ecs::error::BevyError};
+use nara_render_data::FabrikIk3d;
 use nara_scene::spatial::{ChildOf, GlobalTransform3d};
 
 use super::{
@@ -14,64 +13,6 @@ use super::{
 };
 
 const MAX_ITERATIONS: u32 = 128;
-
-/// Rotates a chain of joints toward a target using FABRIK. The final joint is the endpoint.
-/// Fixed hierarchy relays and authored translations and scales are preserved.
-#[derive(Component, Clone, Debug, PartialEq, Schema)]
-#[schema(
-    id = "nara.FabrikIk3d",
-    version = 1,
-    group = "Gameplay",
-    default,
-    authoring_initial
-)]
-pub struct FabrikIk3d {
-    /// Ordered joints, from the root through the tip.
-    pub joints: Vec<PoseEntity3d>,
-    /// World-space target when `target_entity` is absent.
-    pub target: Vec3,
-    pub target_entity: Option<PoseEntity3d>,
-    /// Point relative to `target_entity`.
-    pub target_offset: Vec3,
-    pub pole: Option<IkPole3d>,
-    /// Local swing limits in radians relative to the incoming pose, one per rotating joint.
-    /// Missing entries and `None` leave swing unrestricted.
-    pub swing_limits: Vec<Option<f32>>,
-    pub weight: f32,
-    /// Iteration budget, capped at 128 per solve.
-    pub max_iterations: u32,
-    /// Reach tolerance in the root joint's parent coordinates.
-    pub epsilon: f32,
-    pub enabled: bool,
-}
-
-impl FabrikIk3d {
-    #[must_use]
-    pub fn new(joints: impl IntoIterator<Item = Entity>, target: Vec3) -> Self {
-        Self {
-            joints: joints.into_iter().map(Into::into).collect(),
-            target,
-            ..Self::default()
-        }
-    }
-}
-
-impl Default for FabrikIk3d {
-    fn default() -> Self {
-        Self {
-            joints: Vec::new(),
-            target: Vec3::ZERO,
-            target_entity: None,
-            target_offset: Vec3::ZERO,
-            pole: None,
-            swing_limits: Vec::new(),
-            weight: 1.0,
-            max_iterations: 64,
-            epsilon: 1e-5,
-            enabled: true,
-        }
-    }
-}
 
 pub(super) struct ResolvedFabrik {
     pub joints: Vec<Entity>,

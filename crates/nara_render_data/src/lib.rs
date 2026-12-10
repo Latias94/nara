@@ -1,4 +1,4 @@
-//! Headless, GPU- and window-free rendering authoring components and schema registrars.
+//! Headless, GPU- and window-free rendering and gameplay authoring components.
 //!
 //! `nara_render_data` sits strictly above `nara_core`, `nara_ecs`, `nara_asset`, `nara_reflect`,
 //! and `nara_scene` (one-way `nara_render_data -> nara_scene`) and strictly free of `wgpu`,
@@ -8,6 +8,7 @@
 
 pub mod animation;
 pub mod atmosphere3d;
+mod audio_occlusion3d;
 mod auto_exposure3d;
 mod camera_blend;
 mod canvas_group_2d;
@@ -31,6 +32,7 @@ mod pose3d;
 mod post_process3d;
 mod projection3d;
 mod reflection_capture3d;
+pub mod retarget3d;
 mod skin3d;
 mod sprite;
 pub mod virtual_camera3d;
@@ -40,6 +42,7 @@ pub mod world3d;
 mod world_ui;
 
 pub use atmosphere3d::{AtmosphericSky3d, DayNightClock, DayNightCycle3d, DayNightSample};
+pub use audio_occlusion3d::AudioOcclusionProbe3d;
 pub use auto_exposure3d::AutoExposure3d;
 pub use camera_blend::CameraBlendState;
 pub use canvas_group_2d::{CanvasBlendMode2d, CanvasGroup2d, ClipMask2d};
@@ -62,11 +65,17 @@ pub use multi_mesh_2d::{
 pub use multi_mesh_3d::{
     MultiMesh3d, MultiMesh3dInstance, MultiMesh3dInstances, MultiMesh3dInstancesError,
 };
-pub use pose3d::{BoneSocket, BoneSocketTarget, IkPole3d, LookAtIk3d, PoseEntity3d, TwoBoneIk3d};
+pub use pose3d::{
+    BoneSocket, BoneSocketTarget, FabrikIk3d, IkPole3d, LookAtIk3d, PoseEntity3d, SpringBone3d,
+    SpringCollider3d, TwoBoneIk3d,
+};
 pub use post_process3d::{DepthOfFieldSettings, MotionBlurSettings, SsrSettings, TaaSettings};
 pub use projection3d::Projection3d;
 pub use reflection_capture3d::{
     ReflectionCapture3d, ReflectionCaptureError, ReflectionCaptureMode,
+};
+pub use retarget3d::{
+    AnimationRetargetMap, BoneRetargetRule, HumanoidBone, RetargetRootMotion, RetargetTwist,
 };
 pub use skin3d::{MeshSkin3d, MeshSkinError};
 pub use volumetric_fog3d::{
@@ -168,6 +177,11 @@ macro_rules! render_components {
             TwoBoneIk3d,
             LookAtIk3d,
             BoneSocket,
+            FabrikIk3d,
+            SpringBone3d,
+            SpringCollider3d,
+            AnimationRetargetMap,
+            AudioOcclusionProbe3d,
             Lightmap3dSource,
             LightmapAtlas3d,
             IrradianceProbe3d,
@@ -175,7 +189,7 @@ macro_rules! render_components {
     };
 }
 
-/// Returns the complete built-in rendering authoring catalog.
+/// Returns the shared built-in schema catalog for rendering and authored gameplay data.
 pub fn builtin_render_data_schemas()
 -> Result<Vec<nara_reflect::ComponentSchema>, nara_reflect::ComponentCodecError> {
     use nara_reflect::Schema as _;
@@ -203,7 +217,7 @@ pub fn register_render_data_schemas(
 #[cfg(feature = "runtime")]
 pub const RENDER_DATA_PLUGIN_ID: nara_app::PluginId = nara_app::PluginId::new("nara.render.data");
 
-/// Registers built-in rendering authoring schemas with any installed reflection or scene registry.
+/// Registers the shared built-in schemas with any installed reflection or scene registry.
 #[cfg(feature = "runtime")]
 #[derive(Clone, Copy, Debug, Default)]
 pub struct RenderDataPlugin;

@@ -25,7 +25,7 @@ pub use geometry::{Aabb3d, BoundingSphere, Ray3d};
 pub use glam::camera;
 pub use glam::{Affine2, Affine3A, IVec2, IVec3, Mat3, Mat4, Quat, UVec2, UVec3, Vec2, Vec3, Vec4};
 pub use identity::{AssetId, DocumentId, EntityUuid, UuidIdError};
-pub use layers::RenderLayerMask;
+pub use layers::{CollisionLayerMask, RenderLayerMask};
 pub use limits::{ByteLimit, DepthLimit, ItemLimit, TimeLimit};
 pub use rng::DeterministicRng;
 pub use source::{SourceUniverseId, SourceUniverseIdError};

@@ -1,16 +1,15 @@
 use std::{
     collections::BTreeSet,
-    f32::consts::{FRAC_PI_2, PI, TAU},
+    f32::consts::{PI, TAU},
 };
 
 use nara_app::{SpatialDiscontinuity, VirtualTime};
 use nara_core::{Affine3A, Mat3, Quat, Vec2, Vec3};
 use nara_ecs::{
-    Component, Entity, Local, World,
+    Entity, Local, World,
     bevy_ecs::{entity::EntityHashMap, lifecycle::RemovedComponentReader, query::QueryState},
 };
-use nara_reflect::Schema;
-use nara_render_data::{PoseEntity3d, WorldWind3d, WorldWindState3d};
+use nara_render_data::{SpringBone3d, SpringCollider3d, WorldWind3d, WorldWindState3d};
 use nara_scene::spatial::{ChildOf, GlobalTransform3d, Transform3d};
 
 use super::{
@@ -19,75 +18,6 @@ use super::{
     hierarchy_into, math, set_rotation,
     socket::{self, SocketPoses},
 };
-
-/// World-space Verlet secondary motion layered over the post-IK pose.
-#[derive(Component, Clone, Debug, PartialEq, Schema)]
-#[schema(
-    id = "nara.SpringBone3d",
-    version = 1,
-    group = "Gameplay",
-    default,
-    authoring_initial
-)]
-pub struct SpringBone3d {
-    /// Ordered joints from root through the endpoint. The endpoint is not rotated.
-    pub joints: Vec<PoseEntity3d>,
-    /// Collision partners. An empty list uses every active spring collider.
-    pub colliders: Vec<PoseEntity3d>,
-    /// Return-to-pose stiffness, in inverse seconds squared.
-    pub stiffness: f32,
-    /// Velocity damping rate, in inverse seconds.
-    pub drag: f32,
-    pub gravity: Vec3,
-    /// Collision radius of each simulated link endpoint, in world units.
-    pub radius: f32,
-    /// Converts sampled wind speed to world-space acceleration.
-    pub wind_sensitivity: f32,
-    /// Maximum local swing away from the incoming animation and IK pose, in radians.
-    pub max_angle: f32,
-    /// Reset the simulation after the animated root or an endpoint jumps this many world units.
-    pub teleport_distance: f32,
-    pub enabled: bool,
-}
-
-impl SpringBone3d {
-    #[must_use]
-    pub fn new(joints: impl IntoIterator<Item = Entity>) -> Self {
-        Self {
-            joints: joints.into_iter().map(Into::into).collect(),
-            ..Self::default()
-        }
-    }
-}
-
-impl Default for SpringBone3d {
-    fn default() -> Self {
-        Self {
-            joints: Vec::new(),
-            colliders: Vec::new(),
-            stiffness: 45.0,
-            drag: 8.0,
-            gravity: Vec3::new(0.0, -9.81, 0.0),
-            radius: 0.02,
-            wind_sensitivity: 0.0,
-            max_angle: FRAC_PI_2,
-            teleport_distance: 2.0,
-            enabled: true,
-        }
-    }
-}
-
-/// A solid shape in the collider entity's local space. Parent scale and shear expand the
-/// radius conservatively. Colliders are sampled from the animated pose before springs run.
-#[derive(Component, Clone, Copy, Debug, PartialEq, Schema)]
-#[schema(id = "nara.SpringCollider3d", version = 1, group = "Gameplay")]
-#[require(Transform3d)]
-pub enum SpringCollider3d {
-    #[schema(discriminant = 0)]
-    Sphere { offset: Vec3, radius: f32 },
-    #[schema(discriminant = 1)]
-    Capsule { start: Vec3, end: Vec3, radius: f32 },
-}
 
 #[derive(Clone, Copy)]
 struct Collider {

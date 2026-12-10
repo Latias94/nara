@@ -254,6 +254,64 @@ impl Default for TwoBoneIk3d {
     }
 }
 
+/// Rotates a chain of joints toward a target using FABRIK. The final joint is the endpoint.
+/// Fixed hierarchy relays and authored translations and scales are preserved.
+#[derive(Component, Clone, Debug, PartialEq, Schema)]
+#[schema(
+    id = "nara.FabrikIk3d",
+    version = 1,
+    group = "Gameplay",
+    default,
+    authoring_initial
+)]
+pub struct FabrikIk3d {
+    /// Ordered joints, from the root through the tip.
+    pub joints: Vec<PoseEntity3d>,
+    /// World-space target when `target_entity` is absent.
+    pub target: Vec3,
+    pub target_entity: Option<PoseEntity3d>,
+    /// Point relative to `target_entity`.
+    pub target_offset: Vec3,
+    pub pole: Option<IkPole3d>,
+    /// Local swing limits in radians relative to the incoming pose, one per rotating joint.
+    /// Missing entries and `None` leave swing unrestricted.
+    pub swing_limits: Vec<Option<f32>>,
+    pub weight: f32,
+    /// Iteration budget, capped at 128 per solve.
+    pub max_iterations: u32,
+    /// Reach tolerance in the root joint's parent coordinates.
+    pub epsilon: f32,
+    pub enabled: bool,
+}
+
+impl FabrikIk3d {
+    #[must_use]
+    pub fn new(joints: impl IntoIterator<Item = Entity>, target: Vec3) -> Self {
+        Self {
+            joints: joints.into_iter().map(Into::into).collect(),
+            target,
+            ..Self::default()
+        }
+    }
+}
+
+impl Default for FabrikIk3d {
+    fn default() -> Self {
+        Self {
+            joints: Vec::new(),
+            target: Vec3::ZERO,
+            target_entity: None,
+            target_offset: Vec3::ZERO,
+            pole: None,
+            swing_limits: Vec::new(),
+            weight: 1.0,
+            max_iterations: 64,
+            epsilon: 1e-5,
+            enabled: true,
+        }
+    }
+}
+
 /// A look-at constraint on the entity's own bone. The first unprocessed local orientation is
 /// its reference pose, captured before animation when possible. It stays fixed until the
 /// component is removed or the bone is reparented. Yaw and pitch are relative to that pose.
@@ -360,4 +418,73 @@ impl Default for BoneSocket {
     fn default() -> Self {
         Self::new(BoneSocketTarget::Entity(PoseEntity3d::default()))
     }
+}
+
+/// World-space Verlet secondary motion layered over the post-IK pose.
+#[derive(Component, Clone, Debug, PartialEq, Schema)]
+#[schema(
+    id = "nara.SpringBone3d",
+    version = 1,
+    group = "Gameplay",
+    default,
+    authoring_initial
+)]
+pub struct SpringBone3d {
+    /// Ordered joints from root through the endpoint. The endpoint is not rotated.
+    pub joints: Vec<PoseEntity3d>,
+    /// Collision partners. An empty list uses every active spring collider.
+    pub colliders: Vec<PoseEntity3d>,
+    /// Return-to-pose stiffness, in inverse seconds squared.
+    pub stiffness: f32,
+    /// Velocity damping rate, in inverse seconds.
+    pub drag: f32,
+    pub gravity: Vec3,
+    /// Collision radius of each simulated link endpoint, in world units.
+    pub radius: f32,
+    /// Converts sampled wind speed to world-space acceleration.
+    pub wind_sensitivity: f32,
+    /// Maximum local swing away from the incoming animation and IK pose, in radians.
+    pub max_angle: f32,
+    /// Reset the simulation after the animated root or an endpoint jumps this many world units.
+    pub teleport_distance: f32,
+    pub enabled: bool,
+}
+
+impl SpringBone3d {
+    #[must_use]
+    pub fn new(joints: impl IntoIterator<Item = Entity>) -> Self {
+        Self {
+            joints: joints.into_iter().map(Into::into).collect(),
+            ..Self::default()
+        }
+    }
+}
+
+impl Default for SpringBone3d {
+    fn default() -> Self {
+        Self {
+            joints: Vec::new(),
+            colliders: Vec::new(),
+            stiffness: 45.0,
+            drag: 8.0,
+            gravity: Vec3::new(0.0, -9.81, 0.0),
+            radius: 0.02,
+            wind_sensitivity: 0.0,
+            max_angle: FRAC_PI_2,
+            teleport_distance: 2.0,
+            enabled: true,
+        }
+    }
+}
+
+/// A solid shape in the collider entity's local space. Parent scale and shear expand the
+/// radius conservatively. Colliders are sampled from the animated pose before springs run.
+#[derive(Component, Clone, Copy, Debug, PartialEq, Schema)]
+#[schema(id = "nara.SpringCollider3d", version = 1, group = "Gameplay")]
+#[require(Transform3d)]
+pub enum SpringCollider3d {
+    #[schema(discriminant = 0)]
+    Sphere { offset: Vec3, radius: f32 },
+    #[schema(discriminant = 1)]
+    Capsule { start: Vec3, end: Vec3, radius: f32 },
 }

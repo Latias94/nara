@@ -13,6 +13,7 @@ use nara::{
     },
     core::AssetId,
     ecs::World,
+    physics3d::builtin_physics3d_schemas,
     reflect::{ComponentSchemaCatalog, Schema},
     render_data::builtin_render_data_schemas,
     render_wgpu::desktop::{DesktopPresentation, DesktopPresentationDriver},
@@ -103,6 +104,7 @@ fn mount_snapshot(project: &Path, snapshot: &Path) -> Result<RuntimeAssetSource,
         .into());
     }
     let mut schemas = builtin_render_data_schemas()?;
+    schemas.extend(builtin_physics3d_schemas()?);
     schemas.push(Turntable::type_schema()?);
     let schemas = ComponentSchemaCatalog::from_components(schemas)?;
     let document = SceneDocument::read_with(snapshot, schemas.components())?;
@@ -134,8 +136,10 @@ fn mount_snapshot(project: &Path, snapshot: &Path) -> Result<RuntimeAssetSource,
 mod tests {
     use std::fs;
 
-    use nara::asset::{
-        AssetServer, Assets, HEIGHTFIELD_IMPORTER, Heightfield3dAsset, RuntimeAssetMode,
+    use nara::{
+        asset::{AssetServer, Assets, HEIGHTFIELD_IMPORTER, Heightfield3dAsset, RuntimeAssetMode},
+        physics3d::PhysicsMaterial3d,
+        render_data::AudioOcclusionProbe3d,
     };
 
     use super::*;
@@ -210,7 +214,11 @@ mod tests {
                 &format!(
                     r#"entities: [(
                         id: "0193f990-1111-7000-8000-000000000002", name: "Hill",
-                        components: {{"nara.Terrain3dSource": (heightfield: "{id}")}},
+                        components: {{
+                            "nara.Terrain3dSource": (heightfield: "{id}"),
+                            "nara.PhysicsMaterial3d": (friction: 0.875),
+                            "nara.AudioOcclusionProbe3d": (spread_radius: 0.25),
+                        }},
                     ),"#
                 ),
                 1,
@@ -229,6 +237,12 @@ mod tests {
             .ok_or("heightfield dependency was not published")?;
         assert_eq!((heightfield.rows(), heightfield.columns()), (2, 2));
         assert_eq!(heightfield.sample_height(0.0, 0.0), Some(3.0));
+        let (material, probe) = world
+            .try_query::<(&PhysicsMaterial3d, &AudioOcclusionProbe3d)>()
+            .ok_or("snapshot components were not registered")?
+            .single(world)?;
+        assert_eq!(material.friction, 0.875);
+        assert_eq!(probe.spread_radius, 0.25);
         Ok(())
     }
 }

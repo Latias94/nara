@@ -26,10 +26,9 @@ use nara_scene::spatial::{
     ChildOf, GlobalTransform3d, SPATIAL_3D_PLUGIN_ID, SpatialSet, Transform3d, propagate_spatial_3d,
 };
 
-pub use fabrik::FabrikIk3d;
 pub use look_at::LookAtIk3d;
+pub use nara_render_data::{FabrikIk3d, SpringBone3d, SpringCollider3d};
 pub use socket::{BoneSocket, BoneSocketTarget};
-pub use spring::{SpringBone3d, SpringCollider3d};
 pub use two_bone::{IkPole3d, TwoBoneIk3d};
 
 /// Presentation pose stages in `CoreStage::PostUpdate`, before render extraction.

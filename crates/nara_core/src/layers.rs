@@ -1,4 +1,4 @@
-//! Pure 64-bit render layer bitmask independent from ECS and reflection.
+//! Render and collision layer masks independent from ECS and reflection.
 
 /// Value-level 64-bit bitmask controlling which cameras, lights, and passes match an entity.
 ///
@@ -116,6 +116,14 @@ impl RenderLayerMask {
             Some(index)
         })
     }
+}
+
+/// The 32 collision layers supported by both physics backends.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CollisionLayerMask(pub u32);
+
+impl CollisionLayerMask {
+    pub const ALL: Self = Self(u32::MAX);
 }
 
 #[cfg(test)]
