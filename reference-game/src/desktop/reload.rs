@@ -814,7 +814,10 @@ mod tests {
                 .read_content(reload.active)
                 .err()
                 .ok_or("opened the locked WESL module")?;
-            assert!(error.to_string().contains("tuning.wesl"), "{error}");
+            assert!(
+                error.to_string().contains("package::shaders::tuning"),
+                "{error}"
+            );
             assert!(is_transient_reload_error(error.as_ref()), "{error}");
             drive_reload_until(&mut reload, app.world_mut()?, |reload, _| {
                 reload.retry.is_some()

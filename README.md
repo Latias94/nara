@@ -76,7 +76,7 @@ cargo run --release --locked --example toon_shrine --features "desktop-winit,ren
   tiled 2D lighting with JFA SDF soft shadows, particles, and trails. The 3D renderer includes
   metallic-roughness PBR, clustered forward local lighting, dynamic 24h atmospheric sky + HDR IBL,
   compute histogram `AutoExposure3d`, cascaded and local atlas shadows, GTAO, 4× MSAA, GPU-driven
-  Hi-Z culling, skinning, custom ABI v2 `Material3d` (with `vertex_displace`), GPU compute
+  Hi-Z culling, skinning, custom `Material3d` hooks (with `vertex_displace`), GPU compute
   particles, multiscale bloom, ACES/AgX tone mapping, trails, textured decals, and level-of-detail
   groups. `nara_world_3d` adds camera-centered clipmap terrain, GPU-instanced wind/trampling grass,
   procedural PBR trees with `.glb` export, 3-cascade JONSWAP IFFT infinite ocean + buoyancy,

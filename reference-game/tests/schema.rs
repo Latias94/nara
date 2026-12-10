@@ -16,7 +16,7 @@ fn schema_binary_exports_the_round_rules_and_roles() -> Result<(), Box<dyn Error
         .iter()
         .find(|component| component.id().as_str() == "night-relay.RunRules")
         .ok_or("the game schema is missing Run Rules")?;
-    assert_eq!(rules.version().get(), 2);
+    assert_eq!(rules.version().get(), 1);
     assert!(rules.has_capability(ComponentCapability::Edit));
     let fields: BTreeSet<_> = rules
         .fields()

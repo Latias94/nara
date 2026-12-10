@@ -16,7 +16,7 @@ lifecycle across desktop and browser targets.
 - `nara_reflect::Schema` (`#[derive(Schema)]`) and unsealed non-ECS `SchemaValue`
   (`#[derive(SchemaValue)]`) supply type and field metadata, defaults, dynamic access, and typed
   RON and binary codecs. `ComponentValueShape` supports first-class `Enum` (explicit `u16` wire
-  discriminants), `Set` (`SetPatch`), and `Bitmask` (`BitmaskPatch`). `postcard_schema_hash()` v2
+  discriminants), `Set` (`SetPatch`), and `Bitmask` (`BitmaskPatch`). `postcard_schema_hash()`
   (`nara.postcard-schema.v1`) hashes wire layout, defaults, and validation constraints. Read aliases,
   presentation metadata, and edit permissions are excluded. Native and dynamic Postcard encoders
   and typed decoders reserve collection elements against one 65,536-element budget per payload.
@@ -55,10 +55,10 @@ virtual names. Entries support independent raw (0), LZ4 (1), or Zstd (2) reads, 
 entries and 256 MiB per decoded entry. Stored LZ4 blocks are capped at 15 MiB.
 
 `NpakEntryKind::Custom(u64)` reserves bit 63 for extensions. Derive the tag from the first eight
-BLAKE3 bytes of a portable dot-separated name, read little-endian, with bit 63 set. Built-ins keep
-tags `1..=27`, and decoders reject `0` and `28..(1 << 63)`. Tags `20..=27` reserve `NPRF`, `NAGR`,
-`Material3dShader`, `NLOC`, `NTBL`, `NTML`, `NMS2`, and `NAMX` respectively; Cook rejects reserved
-kinds until their delivery validators land. `ProductCompression` carries the feature-independent
+BLAKE3 bytes of a portable dot-separated name, read little-endian, with bit 63 set. Built-in tags
+`1..=28` have active delivery validators, and decoders reject `0` and `29..(1 << 63)`. Tags
+`20..=28` identify `NPRF`, `NAGR`, `Material3dShader`, `NLOC`, `NTBL`, `NTML`, `NMS2`, `NAMX`,
+and the `NTER` heightfield, respectively. `ProductCompression` carries the feature-independent
 import hint `Auto` (0), `None` (1), `Lz4` (2), or `Zstd` (3) through `NIC1` and Cook. Archive rows
 store the codec actually used.
 
@@ -94,23 +94,22 @@ store the codec actually used.
 
 ### Player saves
 
-`nara_save` owns `NSAV` v2 independently of scene and asset codecs. `nara_scene::save` re-exports
-its API. `SaveStore` validates
-a 64-byte header with the schema version and hash, zero format flags, payload length, and BLAKE3
-digest (Postcard payloads capped at 16 MiB). The game defines its save Schema, optional `migrate`
-hook for older versions, and commits explicitly at gameplay checkpoints rather than browser exit
-events (`unload` / `pagehide`).
+`nara_save` owns `NSAV` v1 independently of scene and asset codecs. `nara_scene::save` re-exports
+its API. `SaveStore` validates a 64-byte header with the schema version and hash, zero format
+flags, payload length, and BLAKE3 digest (Postcard payloads capped at 16 MiB). The game defines
+its save Schema and an optional `migrate` hook for older versions. It commits explicitly at
+gameplay checkpoints rather than browser exit events (`unload` / `pagehide`).
 
 `SaveBackend` exposes explicit-commit async `load_slot` and `commit(key, expected_revision,
 operation_id, mutation)` returning typed receipts (`Conflict`, `Aborted`, quota, permission,
 `Indeterminate`). Native storage atomically replaces a primary/backup container in
 `{hash}.slot.nsav` under the `{hash}.slot.lock` cross-process lock. The hash comes from the slot
-key. Slot keys forbid dots, so `<slot>.nsav` and `<slot>.nsav.bak` remain distinct explicit import
-sources. Headless tests use `MemorySaveBackend`. Browsers use IndexedDB
+key, a portable name using only ASCII letters, digits, `_`, and `-`. Headless tests use
+`MemorySaveBackend`. Browsers use `IndexedDbSaveBackend`
 (`Uint8Array`, stable project-UUID keyspace preventing shared-origin collisions, single short
 `readwrite` transaction with CAS `(incarnation, revision)` and `durability: "strict"` confirmed
 strictly on `oncomplete`, plus explicit capability reporting and NSAV export/import for ephemeral
-WebKit iframes). Legacy `localStorage` hex remains a one-time explicit import source.
+WebKit iframes).
 
 ## Consequences & Trade-offs
 

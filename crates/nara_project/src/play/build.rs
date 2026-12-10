@@ -181,6 +181,7 @@ pub fn build_interruptible(
 
 pub(crate) struct BuildArtifact {
     pub(crate) executable: PathBuf,
+    #[cfg(feature = "delivery")]
     pub(crate) opt_level: Option<String>,
 }
 
@@ -258,6 +259,7 @@ pub(crate) fn build_interruptible_in_profile(
     if interrupted {
         return Err(BuildError::Interrupted);
     }
+    #[cfg(feature = "delivery")]
     let opt_level = messages.opt_level.take();
     let executable = messages.finish(status)?;
     if let Some(artifacts) = artifact_directory
@@ -267,6 +269,7 @@ pub(crate) fn build_interruptible_in_profile(
     }
     Ok(BuildArtifact {
         executable,
+        #[cfg(feature = "delivery")]
         opt_level,
     })
 }
@@ -324,6 +327,7 @@ enum CargoMessage {
         manifest_path: PathBuf,
         target: CargoTarget,
         executable: Option<PathBuf>,
+        #[cfg(feature = "delivery")]
         profile: Option<CargoArtifactProfile>,
     },
     CompilerMessage {
@@ -343,6 +347,7 @@ struct CargoTarget {
     kind: Vec<String>,
 }
 
+#[cfg(feature = "delivery")]
 #[derive(Deserialize)]
 struct CargoArtifactProfile {
     opt_level: String,
@@ -352,6 +357,7 @@ struct BuildMessages<'selection> {
     manifest: &'selection Path,
     binary: &'selection str,
     executable: Option<PathBuf>,
+    #[cfg(feature = "delivery")]
     opt_level: Option<String>,
     ambiguous: bool,
     successful: bool,
@@ -363,6 +369,7 @@ impl<'selection> BuildMessages<'selection> {
             manifest,
             binary,
             executable: None,
+            #[cfg(feature = "delivery")]
             opt_level: None,
             ambiguous: false,
             successful: false,
@@ -379,6 +386,7 @@ impl<'selection> BuildMessages<'selection> {
                 manifest_path,
                 target,
                 executable: Some(executable),
+                #[cfg(feature = "delivery")]
                 profile,
             }) if target.name == self.binary
                 && target.kind.iter().any(|kind| kind == "bin")
@@ -388,7 +396,10 @@ impl<'selection> BuildMessages<'selection> {
                     self.ambiguous |= *previous != executable;
                 } else {
                     self.executable = Some(executable);
-                    self.opt_level = profile.map(|profile| profile.opt_level);
+                    #[cfg(feature = "delivery")]
+                    {
+                        self.opt_level = profile.map(|profile| profile.opt_level);
+                    }
                 }
             }
             Ok(CargoMessage::CompilerMessage {

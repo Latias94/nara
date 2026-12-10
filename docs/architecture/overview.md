@@ -33,7 +33,7 @@ preserves earlier results.
 | Layer | Owners |
 | --- | --- |
 | Core | `nara_core` owns math, linear color, `RenderLayerMask`, `DeterministicRng`, durable IDs, VFS, shared `editor_ipc` DTOs, and diagnostics. `nara_ecs` and `nara_ecs_derive` expose Bevy ECS. `nara_app` owns plugins, schedules, states, fixed steps, and tasks. |
-| Data and scenes | `nara_reflect` and `nara_reflect_derive` own `Schema`, non-ECS `SchemaValue`, `Enum`/`Set`/`Bitmask` shapes, and wire-only Postcard v2 hashes. `nara_asset` owns typed assets, canonical suffix classification, loading, import contracts, and reload. `nara_scene_data` owns transforms, scene and prefab authoring, and built-in component schemas. `nara_scene` owns cooked scene and prefab loading, animation, and timelines. `nara_content` owns localization and typed game tables. `nara_save` owns `NSAV` v2 saves. `nara_render_data` owns GPU- and window-free rendering authoring components and schema registration shared by renderers and headless Cook. |
+| Data and scenes | `nara_reflect` and `nara_reflect_derive` own `Schema`, non-ECS `SchemaValue`, `Enum`/`Set`/`Bitmask` shapes, and wire-only Postcard v1 hashes. `nara_asset` owns typed assets, canonical suffix classification, loading, import contracts, and reload. `nara_scene_data` owns transforms, scene and prefab authoring, and built-in component schemas. `nara_scene` owns cooked scene and prefab loading, animation, and timelines. `nara_content` owns localization and typed game tables. `nara_save` owns `NSAV` v1 saves. `nara_render_data` owns GPU- and window-free rendering authoring components and schema registration shared by renderers and headless Cook. |
 | Simulation and I/O | `nara_input` owns actions and replay. `nara_physics2d` and `nara_physics3d` integrate Rapier and share contacts through `nara_physics`. `nara_nav` owns 3D pathfinding and steering. `nara_audio` owns playback, spatial audio, streams, and buses. `nara_window` owns Winit. |
 | Rendering and UI | `nara_render_core` owns the device, graphs, caches, captured frames, HDR, and leases. `nara_render_2d` and `nara_render_3d` own their cameras, materials, and draw passes. `nara_gameplay_3d` sits above `nara_render_3d` with zero direct `wgpu` calls to own camera rigs, picking (direct presented-view queries require `RayPick3dPlugin` or registering `PresentedMeshes3d` before first submission), and procedural poses with optional input and physics integration. `nara_material_derive` supplies typed material layouts. `nara_ui` connects retained Fret UI to ECS, assets, input, and render targets. |
 | Game facade | Root `nara` exposes `DefaultPlugins` and `prelude`. The boundary check measures `src/` against a 1,500-line target. |
@@ -54,10 +54,9 @@ passes. Cargo `links` metadata publishes the core and 3D shader roots to downstr
 Cook reads authoring files and product dependencies through the canonical `nara_asset` suffix
 table, reuses verified import bundles from the project-local `NIC1` cache
 (`nara.import-cache.codec.v1` / `nara.cooked-products.v1`), and writes cooked payloads into NPAK
-v1 (`NpakEntryKind 1..=27` are allocated built-in tags; `1..=19` ship today while `20..=27` stay
-reserved pending their Wave 1–9 delivery validators). The cooked UI document (`NUID`) and cooked
-UI atlas (`NUIA`) carry typed resource links. The runtime loads the same cooked product interfaces
-from archives and from development mounts.
+v1. All built-in `NpakEntryKind` tags `1..=28` ship with active delivery validators. The cooked UI
+document (`NUID`) and cooked UI atlas (`NUIA`) carry typed resource links. The runtime loads the
+same cooked product interfaces from archives and from development mounts.
 
 ## Accepted Decisions
 

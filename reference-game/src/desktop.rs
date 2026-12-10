@@ -19,7 +19,7 @@ use nara::{
 #[cfg(not(target_arch = "wasm32"))]
 use nara::{
     render_wgpu::desktop::{DesktopPresentation, DesktopPresentedFrame},
-    save::{SaveBackend, SaveError, SaveOperationId, SaveSlotKey, SaveStore},
+    save::{SaveError, SaveStore},
     ui::{Ui, UiPresentation},
     window::WindowId,
 };
@@ -129,7 +129,7 @@ fn run_smoke(probe: probe::Smoke) -> Result<(), Box<dyn Error>> {
 #[cfg(not(target_arch = "wasm32"))]
 fn persistent_title_app() -> Result<App, Box<dyn Error>> {
     let open = |slot| {
-        open_save_store(slot)
+        SaveStore::for_app("night-relay")
             .map_err(|error| {
                 eprintln!("Night Relay could not open its {slot} save: {error}");
             })
@@ -144,24 +144,6 @@ fn persistent_title_app() -> Result<App, Box<dyn Error>> {
         })
     });
     title_app(campaign, settings)
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-fn open_save_store(slot: &str) -> Result<GameSaveStore, SaveError> {
-    let store = SaveStore::for_app("night-relay")?;
-    let backend = store.backend();
-    let key = SaveSlotKey::new(slot)?;
-    match nara::tasks::block_on(backend.load_slot(&key)) {
-        Ok(Some(_)) => {}
-        Ok(None) | Err(SaveError::LegacyImportRequired(_)) => {
-            match backend.import_legacy(&key, SaveOperationId::generate()?) {
-                Ok(_) | Err(SaveError::Conflict { .. }) => {}
-                Err(error) => return Err(error),
-            }
-        }
-        Err(error) => return Err(error),
-    }
-    Ok(store)
 }
 
 fn title_app(

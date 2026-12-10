@@ -97,7 +97,6 @@ Scene(
         (
             id: "4f99b201-2a5e-4872-8d3d-000000000009",
             name: "Round rules",
-            component_versions: {"night-relay.RunRules": 2},
             components: {
                 "nara.AudioClipSource": (clip: "@arrival", bus: "arrival", autoplay: true),
                 "night-relay.RunRules": (),

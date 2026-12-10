@@ -191,7 +191,7 @@ fn cook_imports_3d_wgsl_and_wesl_and_invalidates_settings_and_helpers() {
     let importers = default_importers().unwrap();
     let version = importers.get(SHADER_3D_IMPORTER).unwrap().version();
     let prefix = format!(
-        "nara.material3d.nm3s.v1.abi3.uniformity1.{}.",
+        "nara.material3d.nm3s.v1.abi1.uniformity1.{}.",
         wesl_library_fingerprint()
     );
     assert_eq!(version.strip_prefix(prefix.as_str()).unwrap().len(), 64);
@@ -219,12 +219,10 @@ fn cook_imports_3d_wgsl_and_wesl_and_invalidates_settings_and_helpers() {
         let bytes = archive
             .read_kind(id, NpakEntryKind::Material3dShader)
             .unwrap();
-        assert_eq!(&bytes[..12], b"NM3S\x01\0\0\0\x03\0\0\0");
-        for stale in [1u8, 2u8] {
-            let mut stale_bytes = bytes.clone();
-            stale_bytes[8] = stale;
-            assert!(Material3dShaderAsset::from_cooked(&stale_bytes).is_err());
-        }
+        assert_eq!(&bytes[..12], b"NM3S\x01\0\0\0\x01\0\0\0");
+        let mut unsupported_abi = bytes.clone();
+        unsupported_abi[8] = 2;
+        assert!(Material3dShaderAsset::from_cooked(&unsupported_abi).is_err());
         Material3dShaderAsset::from_cooked(&bytes).unwrap()
     };
     assert_eq!(
@@ -786,7 +784,7 @@ fn cook_lowers_wesl_and_revalidates_companion_contents_and_sidecars() {
     );
     assert_eq!(
         registry.get(WESL_SHADER_IMPORTER).unwrap().version(),
-        format!("nara.wesl.wgsl.v2.{}", wesl_library_fingerprint())
+        format!("nara.wesl.wgsl.v1.{}", wesl_library_fingerprint())
     );
     assert_eq!(
         registry

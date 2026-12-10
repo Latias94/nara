@@ -822,7 +822,7 @@ impl Cooker {
             self.read_prefab(id, &mut prefab_inputs, inputs.as_deref_mut())
         })
         .map_err(|error| asset.cook_error(error))?;
-        let version = self.document_cache_version("nara.prefab.nprf.v1.2", prefab_inputs);
+        let version = self.document_cache_version("nara.prefab.nprf.v1", prefab_inputs);
         self.cached(asset, source, &version, NpakEntryKind::Prefab, |_| {
             prepared
                 .encode()

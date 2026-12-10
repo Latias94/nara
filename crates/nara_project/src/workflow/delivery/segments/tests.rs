@@ -323,9 +323,8 @@ fn pending_cook_restores_the_manifest_after_interrupted_rollback() {
         .unwrap();
     receipt.file().rewind().unwrap();
     let [json, binary] = replacement.pso_files();
-    let mut journal = state.stage_file(false).unwrap();
-    write_journal(
-        journal.file(),
+    publish_pending_journal(
+        &state,
         [
             archive_hash,
             blake3::hash(json.1),
@@ -334,9 +333,7 @@ fn pending_cook_restores_the_manifest_after_interrupted_rollback() {
             hash(receipt.file()).unwrap(),
         ],
         previous,
-    )
-    .unwrap();
-    journal.publish(PENDING_COOK, false).unwrap();
+    );
     archive.publish(GAME_ARCHIVE, true).unwrap();
     for (name, bytes) in [json, binary, (ASSET_BUILD_MANIFEST, &manifest)] {
         stage_bytes(&state, bytes, false)
@@ -360,106 +357,80 @@ fn pending_cook_restores_the_manifest_after_interrupted_rollback() {
     assert!(!state_path.join(PENDING_COOK).exists());
 }
 
-#[test]
-fn cook_recovers_the_65_byte_record_on_both_sides_of_publication() {
-    for published in [false, true] {
-        let project = tempfile::tempdir().unwrap();
-        let root = project.path();
-        let old = two_scene_pack(b"old");
-        let next = two_scene_pack(b"next");
-        cook(&old, &scene_ids(), &[], root, &mut || false).unwrap();
-        let state_path = root.join(".nara");
-        let state = SourceDirectory::open_root(&state_path).unwrap();
-        let lock = state.lock_file(COOK_LOCK).unwrap();
-        lock.lock().unwrap();
-        let packs = publish_packs(
-            &next,
-            &scene_ids(),
-            &[],
-            &state.open_dir("packs").unwrap(),
-            false,
-            &mut || false,
-        )
-        .unwrap();
-        let (name, backup) = ROLLBACK_FILES[0];
-        let previous = backup_file(&state, name, backup).unwrap().unwrap();
-        let mut record = Vec::new();
-        record.extend_from_slice(packs.manifest.build_id().as_bytes());
-        record.push(1);
-        record.extend_from_slice(previous.as_bytes());
-        assert_eq!(record.len(), 65);
-        stage_bytes(&state, &record, false)
-            .unwrap()
-            .publish(PENDING_COOK, false)
-            .unwrap();
-        let mut archive = state.stage_file(false).unwrap();
-        write_archive(&next, archive.file()).unwrap();
-        archive.publish(GAME_ARCHIVE, true).unwrap();
-        if published {
-            packs
-                .stage_manifest(&state, false)
-                .unwrap()
-                .publish(ASSET_BUILD_MANIFEST, true)
-                .unwrap();
-        }
-        recover(&state).unwrap();
-        let archive = NpakArchive::open(state_path.join(GAME_ARCHIVE)).unwrap();
-        assert_eq!(
-            archive.read(key(1).source_id()).unwrap(),
-            if published {
-                b"next".as_slice()
-            } else {
-                b"old"
-            }
-        );
-        assert!(!state_path.join(backup).exists());
-        assert!(!state_path.join(PENDING_COOK).exists());
-        drop(lock);
-        cook(&next, &scene_ids(), &[], root, &mut || false).unwrap();
-        assert_pso_files(&state_path, &next);
-    }
+fn publish_pending_journal(
+    state: &SourceDirectory,
+    next: [blake3::Hash; ROLLBACK_FILES.len()],
+    previous: [Option<blake3::Hash>; ROLLBACK_FILES.len()],
+) {
+    let mut journal = state.stage_file(false).unwrap();
+    write_journal(journal.file(), next, previous).unwrap();
+    journal.publish(PENDING_COOK, false).unwrap();
 }
 
 #[test]
-fn ncp1_recovery_rolls_back_a_partial_pso_publication_with_the_same_build_id() {
-    let project = tempfile::tempdir().unwrap();
-    let root = project.path();
-    let pack = two_scene_pack(b"unchanged build");
-    let (packs, _) = cook(&pack, &scene_ids(), &[], root, &mut || false).unwrap();
-    let state_path = root.join(".nara");
-    let state = SourceDirectory::open_root(&state_path).unwrap();
-    let lock = state.lock_file(COOK_LOCK).unwrap();
-    lock.lock().unwrap();
+fn pending_cook_keeps_the_fully_published_generation() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path();
+    let state = SourceDirectory::open_root(path).unwrap();
+    let next = ROLLBACK_FILES.map(|(name, backup)| {
+        fs::write(path.join(backup), b"previous generation").unwrap();
+        fs::write(path.join(name), name.as_bytes()).unwrap();
+        blake3::hash(name.as_bytes())
+    });
+    let previous = [Some(blake3::hash(b"previous generation")); ROLLBACK_FILES.len()];
+    publish_pending_journal(&state, next, previous);
 
-    let next = two_scene_pack(b"different PSO");
-    let mut record = b"NCP1".to_vec();
-    record.extend_from_slice(packs.manifest.build_id().as_bytes());
-    for (_, bytes) in next.pso_files() {
-        record.extend_from_slice(blake3::hash(bytes).as_bytes());
-    }
-    for (name, backup) in ROLLBACK_FILES.into_iter().take(3) {
-        let digest = backup_file(&state, name, backup).unwrap().unwrap();
-        record.push(1);
-        record.extend_from_slice(digest.as_bytes());
-    }
-    assert_eq!(record.len() as u64, NCP1_JOURNAL_BYTES);
-    stage_bytes(&state, &record, false)
-        .unwrap()
-        .publish(PENDING_COOK, false)
-        .unwrap();
-    let [(name, bytes), _] = next.pso_files();
-    stage_bytes(&state, bytes, false)
-        .unwrap()
-        .publish(name, true)
-        .unwrap();
-
+    let record = fs::read(path.join(PENDING_COOK)).unwrap();
+    assert_eq!(&record[..4], b"NCP1");
+    assert_eq!(record.len(), 329);
     recover(&state).unwrap();
-    assert_pso_files(&state_path, &pack);
+    for (name, backup) in ROLLBACK_FILES {
+        assert_eq!(fs::read(path.join(name)).unwrap(), name.as_bytes());
+        assert!(!path.join(backup).exists());
+    }
+    assert!(!path.join(PENDING_COOK).exists());
+}
+
+#[test]
+fn pending_cook_rejects_a_missing_backup_for_an_unrestored_file() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path();
+    let state = SourceDirectory::open_root(path).unwrap();
+    let receipt = path.join(ARCHIVE_RECEIPT);
+    fs::write(&receipt, b"unexpected receipt").unwrap();
+    let next = [blake3::hash(b"new generation"); ROLLBACK_FILES.len()];
+    let previous = ROLLBACK_FILES
+        .map(|(name, _)| (name == ARCHIVE_RECEIPT).then(|| blake3::hash(b"previous receipt")));
+    publish_pending_journal(&state, next, previous);
+
+    let error = recover(&state).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::InvalidData);
     assert_eq!(
-        fs::read(state_path.join(ASSET_BUILD_MANIFEST)).unwrap(),
-        packs.manifest.encode()
+        error.to_string(),
+        format!("missing Cook rollback file for {ARCHIVE_RECEIPT}")
     );
-    assert!(!state_path.join(PENDING_COOK).exists());
+    assert_eq!(fs::read(receipt).unwrap(), b"unexpected receipt");
+    assert!(path.join(PENDING_COOK).exists());
+}
+
+#[test]
+fn pending_cook_rejects_wrong_magic_and_truncated_journals() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join(PENDING_COOK);
+    let state = SourceDirectory::open_root(directory.path()).unwrap();
+    let mut wrong_magic = [0; JOURNAL_BYTES as usize];
+    wrong_magic[..4].copy_from_slice(b"BAD!");
+    let mut truncated = [0; JOURNAL_BYTES as usize - 1];
+    truncated[..4].copy_from_slice(b"NCP1");
+
+    for record in [wrong_magic.as_slice(), truncated.as_slice()] {
+        fs::write(&path, record).unwrap();
+        assert_eq!(
+            recover(&state).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        assert_eq!(fs::read(&path).unwrap(), record);
+    }
 }
 
 #[test]

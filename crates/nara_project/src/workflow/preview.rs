@@ -38,12 +38,12 @@ pub fn project_preview_importers(
         (
             SCENE_IMPORTER,
             NpakEntryKind::Scene,
-            "nara.scene.preview.nscn.v1.2",
+            "nara.scene.preview.nscn.v1",
         ),
         (
             PREFAB_IMPORTER,
             NpakEntryKind::Prefab,
-            "nara.prefab.preview.nprf.v1.2",
+            "nara.prefab.preview.nprf.v1",
         ),
     ] {
         importers.register(PreviewDocumentImporter {

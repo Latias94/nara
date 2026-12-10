@@ -2547,7 +2547,7 @@ template Hud {
 }
 
 #[test]
-fn wave6_loc_table_audiomix_and_nimg_v2_cook_and_pack_end_to_end() {
+fn wave6_loc_table_audiomix_and_nimg_v1_cook_and_pack_end_to_end() {
     use nara_app::App;
     use nara_asset::{
         AssetAppExt, AssetPlugin, AssetStates, Assets, RuntimeAssetSource, load_asset_sync,
@@ -2917,7 +2917,7 @@ fn wave7_tileset_rules_mesh2d_nav2d_and_timeline_cook_and_pack_end_to_end() {
     let mesh_bytes = archive
         .read_kind(MESH2D_ID.parse().unwrap(), NpakEntryKind::Mesh2d)
         .unwrap();
-    assert_eq!(&mesh_bytes[..6], b"NMS2\x01\x00");
+    assert_eq!(&mesh_bytes[..8], b"NMS2\x01\x00\x00\x00");
 
     let tileset_bytes = archive
         .read_kind(TILESET_ID.parse().unwrap(), NpakEntryKind::TileSet)

@@ -40,11 +40,13 @@ impl SourceProject {
         let schemas = component_registry(app.world())
             .ok_or("could not read the Night Relay Schema catalog")?
             .clone();
-        let catalog = ComponentSchemaCatalog::from_components(
-            builtin_component_schemas()?
-                .into_iter()
-                .chain(schemas.components().iter().cloned()),
-        )?;
+        let builtin = builtin_component_schemas()?;
+        let runtime_only = schemas
+            .components()
+            .iter()
+            .filter(|schema| !builtin.iter().any(|entry| entry.id() == schema.id()));
+        let catalog =
+            ComponentSchemaCatalog::from_components(builtin.iter().chain(runtime_only).cloned())?;
         Ok(Self { schemas, catalog })
     }
 
