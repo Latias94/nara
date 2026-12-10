@@ -2,6 +2,7 @@ import package::core::math::{PI, unit};
 import package::pbr::bindings::{Light, LocalShadowTile, SPOT, ViewData};
 import package::pbr::brdf::{direct_brdf, fresnel};
 import package::pbr::cluster_grid::cluster_cell;
+import package::pbr::cookie_projection::cookie_modulation;
 import package::pbr::fragment::toward_light_relative;
 import package::pbr::irradiance::{IRRADIANCE_TERMS, irradiance_basis};
 import package::pbr::reflections::{ProbeData, ReflectionProbeData, box_project};
@@ -59,6 +60,7 @@ struct Water {
 @group(2) @binding(10) var specular_cube: texture_cube_array<f32>;
 @group(2) @binding(12) var ibl_sampler: sampler;
 @group(2) @binding(13) var<storage, read> cluster_words: array<u32>;
+@group(2) @binding(15) var lightmap_array: texture_2d_array<f32>;
 @group(2) @binding(16) var<storage, read> probes: ProbeData;
 
 struct WaterVertex {
@@ -130,6 +132,7 @@ fn water_direct_lighting(input: WaterVertex, n: vec3f, v: vec3f, up: vec3f, faci
     let relative = input.world - pbr_view.camera_world_origin.xyz;
     let dx = dpdx(relative);
     let dy = dpdy(relative);
+    let footprint = mat3x3f(dx, dy, vec3f(0.0));
     let rotation = shadow_rotation(pixel);
     let caster = world_visibility(surface.view, input.world, up * facing, pixel);
     let directional_count = pbr_view.counts.w;
@@ -166,7 +169,8 @@ fn water_direct_lighting(input: WaterVertex, n: vec3f, v: vec3f, up: vec3f, faci
                 visibility *= water_local_visibility(light, relative, up * facing, l, rotation, dx, dy);
             }
         }
-        let incoming = light.radiance * visibility;
+        let cookie = cookie_modulation(light, relative, footprint, lightmap_array, ibl_sampler);
+        let incoming = light.radiance * cookie * visibility;
         result.specular += direct_brdf(vec3f(0.0), f0, 1.0, surface.optical.z, n, v, l) * incoming;
         result.diffuse += incoming * (max(dot(n, l), 0.0) / PI);
         if directional {
@@ -537,12 +541,12 @@ fn water_reflection(ray: vec3f, roughness: f32, pixel: vec2f, world: vec3f) -> v
     for (var i = first; i < end && remaining > 0.0; i += 1u) {
         let base = cluster_words[i] * 5u;
         let probe = ReflectionProbeData(
-            mat3x3f(bitcast<vec3f>(probes.words[base].xyz),
-                bitcast<vec3f>(probes.words[base + 1u].xyz), bitcast<vec3f>(probes.words[base + 2u].xyz)),
+            mat3x4f(bitcast<vec4f>(probes.words[base]),
+                bitcast<vec4f>(probes.words[base + 1u]), bitcast<vec4f>(probes.words[base + 2u])),
             bitcast<vec4f>(probes.words[base + 3u]), probes.words[base + 4u],
         );
         let origin_offset = world - probe.center_blend.xyz;
-        let local = probe.world_to_box * origin_offset;
+        let local = (probe.world_to_box * origin_offset).xyz;
         let edge = 1.0 - max(abs(local.x), max(abs(local.y), abs(local.z)));
         if edge <= 0.0 {
             continue;
@@ -594,6 +598,9 @@ fn shallow_caustics(bottom: vec3f, up: vec3f, normal: vec4f, column: f32, pixel:
     let elevation = max(dot(up, sun), 0.0);
     let light_ray = refract(-sun, up, 0.75);
     let surface_point = bottom - light_ray * (column / max(-dot(light_ray, up), 0.25));
+    let relative = surface_point - pbr_view.camera_world_origin.xyz;
+    let footprint = mat3x3f(dpdx(relative), dpdy(relative), vec3f(0.0));
+    let cookie = cookie_modulation(lights[0], relative, footprint, lightmap_array, ibl_sampler);
     var visibility = world_cloud_visibility(surface.view, surface_point, sun);
     // The dominant sun is the first directional light. CSM uses a one-based caster index.
     if pbr_view.counts.z == 1u {
@@ -609,7 +616,7 @@ fn shallow_caustics(bottom: vec3f, up: vec3f, normal: vec4f, column: f32, pixel:
     let ridge = 1.0 - smoothstep(0.035, 0.5, abs((a + b + c) / 3.0));
     let shallows = (1.0 - smoothstep(0.3, 4.0, column)) * smoothstep(0.0, 0.10, column);
     let focus = ridge * ridge * (0.6 + 0.4 * clamp(normal.w, 0.0, 1.0));
-    return surface.view.sun_radiance.rgb * vec3f(0.56, 0.95, 0.87) *
+    return surface.view.sun_radiance.rgb * cookie * vec3f(0.56, 0.95, 0.87) *
         (surface.wave.z * elevation * shallows * focus * visibility);
 }
 

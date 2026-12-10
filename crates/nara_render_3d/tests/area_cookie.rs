@@ -12,8 +12,9 @@ use nara_asset::{
 use nara_core::{Color, Mat4, Quat, Vec2, Vec3};
 use nara_ecs::{Entity, Schedule, World};
 use nara_render_3d::{
-    AreaLight3d, Camera3d, DirectionalLight, Gpu3dPass, LightCookie3d, Lightmap3d, LightmapAtlas3d,
-    Mesh3d, MsaaSamples, PointLight, Projection3d, RenderLayers, SpotLight, StandardMaterial,
+    AreaLight3d, Camera3d, DirectionalLight, EnvironmentMap, Gpu3dPass, LightCookie3d, Lightmap3d,
+    LightmapAtlas3d, Mesh3d, MsaaSamples, PointLight, Projection3d, ReflectionCapture3d,
+    ReflectionCaptureMode, ReflectionProbe3d, RenderLayers, SpotLight, StandardMaterial, geometry,
 };
 use nara_render_core::{
     Extent2d, ExtractedView, ExtractedViews, RenderFrameSourceGeneration, RenderImage2d,
@@ -213,6 +214,111 @@ fn assert_checker(pixels: &[[u8; 4]], top_left: usize, baked: bool) {
 
 #[test]
 #[ignore = "requires a native Vulkan adapter"]
+fn visible_camera_lightmap_keeps_priority_over_idle_and_scheduled_probe_pages() {
+    let mut fixture = Fixture::new(14);
+    let probe_layer = RenderLayers::layer(5);
+    let giant_image = ImageAsset::new(
+        ImageExtent::new(4096, 4096),
+        ImageFormat::Rgba8,
+        ImageColorSpace::Linear,
+        vec![0; 4096 * 4096 * 4],
+    )
+    .unwrap();
+    let giant =
+        Arc::new(LightmapAtlas3d::from_images(vec![giant_image.clone(), giant_image]).unwrap());
+    for layer in [0, 1] {
+        fixture.world.spawn((
+            Mesh3d(geometry::quad(Vec2::ONE).unwrap()),
+            material(Color::WHITE, 0.0, 1.0),
+            Lightmap3d::new(Arc::clone(&giant), layer),
+            probe_layer,
+            transform(Vec3::new(layer as f32 - 0.5, 0.0, -2.0), Quat::IDENTITY),
+            InheritedVisibility::VISIBLE,
+        ));
+    }
+    let small =
+        LightmapAtlas3d::from_hdr_pixels(ImageExtent::new(1, 1), vec![vec![[0.0, 0.6, 0.0, 1.0]]])
+            .unwrap();
+    fixture
+        .world
+        .entity_mut(fixture.receiver)
+        .insert(Lightmap3d::new(Arc::new(small), 0));
+    let sky = EnvironmentMap::cubemap(1, std::array::from_fn(|_| vec![[0.0; 3]])).unwrap();
+    let mut capture = ReflectionCapture3d::new(ReflectionCaptureMode::OnDemand);
+    capture.capture_layers = probe_layer;
+    capture.resolution = 16;
+    let probe = fixture
+        .world
+        .spawn((
+            ReflectionProbe3d::new(sky, Vec3::splat(3.0)),
+            capture,
+            GlobalTransform3d::IDENTITY,
+        ))
+        .id();
+    let (idle, report) = fixture.render("lightmap-idle-probe");
+    let idle = pixel(&idle, 0.0, 0.0);
+    assert!(idle[1] > 120 && idle[0] < 15, "{idle:?}");
+    assert!(
+        !report
+            .pass_ids(nara_render_core::RenderFrameTarget::Image(fixture.image))
+            .contains(&nara_render_core::graph::PassId("3d.probe_capture"))
+    );
+
+    fixture
+        .world
+        .get_mut::<ReflectionCapture3d>(probe)
+        .unwrap()
+        .refresh();
+    let (active, report) = fixture.render("lightmap-active-probe");
+    assert_eq!(pixel(&active, 0.0, 0.0), idle);
+    assert!(
+        report.work.issued_texture_write_calls >= 2,
+        "{:?}",
+        report.work
+    );
+}
+
+#[test]
+#[ignore = "requires a native Vulkan adapter"]
+fn inactive_and_offscreen_lights_do_not_reserve_cookie_regions() {
+    let mut fixture = Fixture::new(14);
+    for (intensity, x) in [(0.0, 0.0), (5.0, 100.0), (5.0, -100.0)] {
+        let image = ImageAsset::new(
+            ImageExtent::new(4096, 4096),
+            ImageFormat::Rgba8,
+            ImageColorSpace::Linear,
+            vec![x as u8; 4096 * 4096 * 4],
+        )
+        .unwrap();
+        fixture.world.spawn((
+            PointLight {
+                intensity,
+                range: 5.0,
+                ..Default::default()
+            },
+            LightCookie3d::from_image(image),
+            transform(Vec3::new(x, 0.0, 2.0), Quat::IDENTITY),
+        ));
+    }
+    let light = fixture
+        .world
+        .spawn((DirectionalLight::default(), GlobalTransform3d::IDENTITY))
+        .id();
+    let (white, _) = fixture.render("");
+    assert!(pixel(&white, 0.0, 0.0)[0] > 100);
+    fixture
+        .world
+        .entity_mut(light)
+        .insert(LightCookie3d::from_image(image_rgba(
+            ImageExtent::new(1, 1),
+            &[BLACK],
+        )));
+    let (black, _) = fixture.render("cookie-admitted-active-light");
+    assert_eq!(pixel(&black, 0.0, 0.0), BLACK);
+}
+
+#[test]
+#[ignore = "requires a native Vulkan adapter"]
 fn vulkan_projects_cookies_and_reuses_the_shared_lightmap_array() {
     let mut fixture = Fixture::new(16);
     let extent = ImageExtent::new(2, 2);
@@ -279,7 +385,7 @@ fn vulkan_projects_cookies_and_reuses_the_shared_lightmap_array() {
     assert_eq!(reload.work.created_texture_calls, 0);
     assert_eq!(
         reload.work.issued_texture_write_calls,
-        steady.work.issued_texture_write_calls + 1
+        steady.work.issued_texture_write_calls + 2
     );
     let (_, reused) = fixture.render("");
     assert_eq!(
@@ -351,6 +457,59 @@ fn vulkan_projects_cookies_and_reuses_the_shared_lightmap_array() {
     }
 }
 
+#[test]
+#[ignore = "requires a native Vulkan adapter"]
+fn minified_repeat_cookie_keeps_linear_average_across_phase_and_atlas_neighbors() {
+    let mut fixture = Fixture::new(14);
+    let extent = ImageExtent::new(32, 32);
+    let checker: Vec<_> = (0..extent.pixel_count())
+        .map(|i| {
+            if (i + i / u64::from(extent.width)) % 2 == 0 {
+                BLACK
+            } else {
+                [255; 4]
+            }
+        })
+        .collect();
+    let light = fixture
+        .world
+        .spawn((
+            DirectionalLight::default(),
+            LightCookie3d {
+                directional_tile_size: Vec2::splat(VIEW_HEIGHT / SIDE as f32),
+                ..LightCookie3d::from_image(image_rgba(extent, &checker))
+            },
+            GlobalTransform3d::IDENTITY,
+        ))
+        .id();
+    fixture.world.spawn((
+        PointLight {
+            intensity: 5.0,
+            range: 0.5,
+            ..Default::default()
+        },
+        LightCookie3d::from_image(image_rgba(extent, &vec![GREEN; 1024])),
+        transform(Vec3::new(1.6, 0.0, 0.25), Quat::IDENTITY),
+    ));
+    let (first, _) = fixture.render("cookie-minified-before");
+    fixture
+        .world
+        .get_mut::<LightCookie3d>(light)
+        .unwrap()
+        .uv_offset
+        .x += 1.0 / 32.0;
+    let (second, _) = fixture.render("cookie-minified-after");
+    for (x, y) in [(-0.4, 0.2), (0.0, 0.0), (0.4, -0.2)] {
+        let a = pixel(&first, x, y);
+        let b = pixel(&second, x, y);
+        assert!(
+            (100..=210).contains(&a[0]) && a[0] == a[1] && a[1] == a[2],
+            "{a:?}"
+        );
+        assert_eq!(a, b);
+    }
+}
+
 #[cfg(feature = "shader-wesl")]
 #[test]
 #[ignore = "requires a native Vulkan adapter"]
@@ -387,6 +546,92 @@ fn vulkan_lean_pbr_samples_cookies_at_thirteen_texture_slots() {
     ));
     let (pixels, _) = fixture.render("cookie-lean");
     assert_checker(&pixels, 0, false);
+}
+
+#[test]
+#[ignore = "requires a native Vulkan adapter"]
+fn large_area_light_illuminates_the_in_range_portion_in_the_near_field() {
+    let mut fixture = Fixture::new(14);
+    fixture.world.spawn((
+        AreaLight3d {
+            width: 4.0,
+            height: 4.0,
+            intensity: 4.0,
+            range: 1.0,
+            ..Default::default()
+        },
+        GlobalTransform3d::from_transform(Transform3d::from_xyz(0.0, 0.0, 0.1)),
+    ));
+    let (lit, _) = fixture.render("area-near-field");
+    let center = pixel(&lit, 0.0, 0.0);
+    assert!(center[0] > 30, "{center:?}");
+}
+
+#[test]
+#[ignore = "requires a native Vulkan adapter"]
+fn clearcoat_area_highlight_survives_an_out_of_range_base_lobe() {
+    let mut fixture = Fixture::new(14);
+    fixture.world.spawn((
+        AreaLight3d {
+            width: 8.0,
+            height: 2.0,
+            range: 1.5,
+            intensity: 3.0,
+            ..Default::default()
+        },
+        GlobalTransform3d::from_transform(Transform3d::from_xyz(0.0, 0.0, 1.0)),
+    ));
+    let image = AssetProductRef::from_bytes([0x45; 32]).unwrap();
+    let handle = fixture
+        .world
+        .get_resource_or_init::<AssetServer>()
+        .reserve_product::<ImageAsset>(image)
+        .unwrap();
+    fixture
+        .world
+        .get_resource_or_init::<Assets<ImageAsset>>()
+        .insert(
+            handle,
+            ImageAsset::new(
+                ImageExtent::new(1, 1),
+                ImageFormat::Rgba8,
+                ImageColorSpace::Linear,
+                vec![191, 128, 238, 255],
+            )
+            .unwrap(),
+        );
+    let base = Material3dDescriptor {
+        base_color: Color::BLACK,
+        metallic: 1.0,
+        roughness: 0.18,
+        normal_texture: Some(nara_asset::model::MaterialTexture {
+            image,
+            sampler: nara_asset::image::SamplerDescriptor::NEAREST_CLAMP,
+            uv_set: nara_asset::model::TextureUvSet::Uv0,
+            uv_transform: nara_asset::model::UvTransform2d::IDENTITY,
+        }),
+        clearcoat_roughness: 0.2,
+        ..Default::default()
+    };
+    let [bare, coated] = [0.0, 1.0].map(|clearcoat_factor| {
+        fixture
+            .world
+            .entity_mut(fixture.receiver)
+            .insert(StandardMaterial(Arc::new(
+                Material3dAsset::new(Material3dDescriptor {
+                    clearcoat_factor,
+                    ..base.clone()
+                })
+                .unwrap(),
+            )));
+        let (pixels, _) = fixture.render(if clearcoat_factor == 0.0 {
+            ""
+        } else {
+            "area-clearcoat"
+        });
+        pixel(&pixels, 0.0, 0.0)
+    });
+    assert!(bare[0] < 5 && coated[0] > 35, "{bare:?} -> {coated:?}");
 }
 
 #[test]

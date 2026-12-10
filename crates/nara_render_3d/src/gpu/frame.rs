@@ -2,7 +2,7 @@ use std::{collections::HashMap, mem::size_of, num::NonZeroU64, ops::Range, sync:
 
 use bytemuck::{Pod, Zeroable};
 use nara_asset::image::{AddressMode, SamplerDescriptor};
-use nara_core::{Aabb3d, Affine3A, Mat4, Vec3};
+use nara_core::{Aabb3d, Affine3A, Mat4, Vec3, Vec4};
 use nara_ecs::bevy_ecs::world::WorldId;
 use nara_render_core::{
     RenderViewId,
@@ -247,7 +247,7 @@ struct LightBindings {
     atlas: Option<(AtlasLayout, Range<usize>)>,
 }
 
-pub(super) const SHADOW_UNIFORM_SIZE: u64 = size_of::<[[f32; 4]; 5]>() as u64;
+pub(super) const SHADOW_UNIFORM_SIZE: u64 = size_of::<[[f32; 4]; 6]>() as u64;
 
 pub(super) struct ShadowCamera {
     pub(super) frustum: Frustum,
@@ -261,6 +261,7 @@ impl ShadowCamera {
         bytes: &mut Vec<u8>,
         projection: ShadowProjection,
         origin: Vec3,
+        light_source: Vec4,
         alignment: usize,
         invalid_frustum: &'static str,
     ) -> Result<Self, WgpuRenderError> {
@@ -268,7 +269,14 @@ impl ShadowCamera {
         let frustum = Frustum::from_clip_matrix(relative)
             .ok_or(WgpuRenderError::InvalidTarget(invalid_frustum))?;
         let [x, y, z, w] = relative.to_cols_array_2d();
-        let uniform = [x, y, z, w, origin.extend(0.0).to_array()];
+        let uniform = [
+            x,
+            y,
+            z,
+            w,
+            origin.extend(0.0).to_array(),
+            light_source.to_array(),
+        ];
         let binding = append(bytes, bytemuck::bytes_of(&uniform), alignment)?;
         let offset = u32::try_from(binding.offset)
             .map_err(|_| WgpuRenderError::Capacity("3D shadow camera offset"))?;
@@ -311,7 +319,7 @@ impl FrameData {
         let limits = context.device.limits();
         let uniform_alignment = limits.min_uniform_buffer_offset_alignment as usize;
         let storage_alignment = limits.min_storage_buffer_offset_alignment as usize;
-        let environments = scene.environments(context.device);
+        let environments = scene.environments(context.device, Some(ibl));
         let empty_clusters = append(bytes, bytemuck::bytes_of(&0u32), storage_alignment)?;
         let empty_tiles = append_storage(bytes, bytemuck::bytes_of(&TileData::zeroed()), &limits)?;
         let max_dimension = limits.max_texture_dimension_2d;
@@ -446,6 +454,7 @@ impl FrameData {
                         bytes,
                         matrix,
                         origin,
+                        cascades.toward_light().extend(0.0),
                         uniform_alignment,
                         "3D shadow cascade requires a valid light frustum",
                     )?);
@@ -570,6 +579,19 @@ impl FrameData {
             .ok_or(WgpuRenderError::InvalidTarget(
                 "3D shadow pass requires light camera bindings",
             ))
+    }
+
+    pub(super) fn feature_light_cookies<'a>(
+        &'a self,
+        id: RenderViewId,
+        atlas: &'a wgpu::TextureView,
+    ) -> Result<crate::RenderFeature3dLightCookies<'a>, WgpuRenderError> {
+        let view = self.view_bindings(id)?;
+        Ok(crate::RenderFeature3dLightCookies {
+            atlas,
+            view: view.main.buffer(&self.buffer),
+            lights: view.lighting.data.buffer(&self.buffer),
+        })
     }
 
     pub(super) fn view(
@@ -792,10 +814,12 @@ fn append_lighting(
     let mut tiles = [TileData::zeroed(); MAX_TILES as usize];
     for (index, &matrix) in plan.matrices.iter().enumerate() {
         tiles[index] = TileData::new(matrix.relative_to(origin), plan.layout.tile(index as u32));
+        let light_position = (matrix.origin.as_dvec3() - origin.as_dvec3()).as_vec3();
         shadow_views.push(ShadowCamera::append(
             bytes,
             matrix,
             origin,
+            light_position.extend(1.0),
             limits.min_uniform_buffer_offset_alignment as usize,
             "3D local shadow requires a valid light frustum",
         )?);
@@ -836,11 +860,15 @@ impl Binding {
     pub(super) fn entry(self, binding: u32, buffer: &wgpu::Buffer) -> wgpu::BindGroupEntry<'_> {
         wgpu::BindGroupEntry {
             binding,
-            resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                buffer,
-                offset: self.offset,
-                size: Some(self.size),
-            }),
+            resource: wgpu::BindingResource::Buffer(self.buffer(buffer)),
+        }
+    }
+
+    fn buffer(self, buffer: &wgpu::Buffer) -> wgpu::BufferBinding<'_> {
+        wgpu::BufferBinding {
+            buffer,
+            offset: self.offset,
+            size: Some(self.size),
         }
     }
 }

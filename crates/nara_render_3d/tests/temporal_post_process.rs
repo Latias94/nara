@@ -4,7 +4,7 @@ use nara_app::{App, FixedTime};
 use nara_asset::{
     AssetPlugin, AssetProductRef, AssetServer, Assets,
     image::{ImageAsset, ImageColorSpace, ImageExtent, ImageFormat, SamplerDescriptor},
-    model::{MaterialTexture, TextureUvSet, UvTransform2d},
+    model::{Material3dAsset, Material3dDescriptor, MaterialTexture, TextureUvSet, UvTransform2d},
 };
 use nara_core::{Color, Quat, Vec2, Vec3};
 use nara_ecs::World;
@@ -684,6 +684,58 @@ fn ssr_uses_the_metal_tint_and_normal_map() {
     assert!(
         redirected_pixels > reflected_pixels.len() * 3 / 4,
         "the normal map should redirect the reflection"
+    );
+}
+
+#[test]
+#[ignore = "requires a native Vulkan adapter"]
+fn ssr_uses_the_anisotropic_reflection_axes() {
+    let mut builder = fixture();
+    let target = builder.primary_image();
+    let world = builder.app_mut().world_mut().unwrap();
+    world.spawn((
+        camera(target, PERSPECTIVE),
+        ssr_camera_pose(),
+        ssr_settings(),
+    ));
+    let floor = world
+        .spawn((floor_mesh(), Transform3d::from_xyz(0.0, 0.0, -5.0)))
+        .id();
+    world.spawn(cuboid(
+        Vec3::new(1.25, 1.45, 0.65),
+        Vec3::new(0.0, 0.99, -4.7),
+        StandardMaterial::unlit(Color::WHITE).emissive(Vec3::splat(3.0)),
+    ));
+    let mut runner = builder.start().unwrap();
+    let [horizontal, vertical] =
+        [("x", 0.0), ("z", std::f32::consts::FRAC_PI_2)].map(|(axis, anisotropy_rotation)| {
+            change(&mut runner, |world| {
+                world
+                    .entity_mut(floor)
+                    .insert(StandardMaterial(std::sync::Arc::new(
+                        Material3dAsset::new(Material3dDescriptor {
+                            base_color: Color::WHITE,
+                            metallic: 1.0,
+                            roughness: 0.12,
+                            anisotropy_strength: 0.64,
+                            anisotropy_rotation,
+                            ..Default::default()
+                        })
+                        .unwrap(),
+                    )));
+            });
+            let output = frame(&mut runner);
+            let pixels = Pixels::read(&runner, &output, target);
+            pixels.capture(&format!("ssr-anisotropic-{axis}"));
+            pixels
+        });
+    let difference = (84..137)
+        .flat_map(|y| (48..144).map(move |x| (x, y)))
+        .filter(|&(x, y)| horizontal.at(x, y)[0].abs_diff(vertical.at(x, y)[0]) > 32)
+        .count();
+    assert!(
+        difference > 80,
+        "{difference} floor pixels changed when the axes rotated"
     );
 }
 

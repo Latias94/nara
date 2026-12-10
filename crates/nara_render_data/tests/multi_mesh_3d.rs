@@ -37,12 +37,35 @@ fn instance_edits_validate_atomically_and_keep_the_changed_range() {
 }
 
 #[test]
+fn signed_zero_custom_edits_change_the_revision_and_preserve_bits() {
+    let record = MultiMesh3dInstance::default();
+    let mut instances = MultiMesh3dInstances::new(vec![record; 2]).unwrap();
+    let original = instances.clone();
+    let updated = MultiMesh3dInstance {
+        custom: Vec4::new(-0.0, 0.0, 0.0, -0.0),
+        ..record
+    };
+    instances.set_range(1, &[updated]).unwrap();
+    assert_ne!(instances, original);
+    assert_eq!(instances.dirty_range_since(original.revision()), 1..2);
+    assert_eq!(instances.as_slice(), &[record, updated]);
+    assert_eq!(
+        instances.as_slice()[1].custom.to_array().map(f32::to_bits),
+        [0x8000_0000, 0, 0, 0x8000_0000]
+    );
+
+    let revision = instances.revision();
+    instances.set_range(1, &[updated]).unwrap();
+    assert_eq!(instances.revision(), revision);
+}
+
+#[test]
 fn schema_preserves_bounds_tints_and_layer_masks() {
     let mut multi = MultiMesh3d::default();
     let instance = MultiMesh3dInstance {
         transform: Affine3A::from_translation(Vec3::X * 2.0),
         color: Vec4::new(0.8, 0.55, 0.2, 1.0),
-        custom: Vec4::Y,
+        custom: Vec4::new(-0.0, 1.0, 0.0, -0.5),
         bounds: Aabb3d::new(-Vec3::ONE, Vec3::ONE),
     };
     multi.instances = MultiMesh3dInstances::new(vec![instance; 2]).unwrap();

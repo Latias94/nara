@@ -300,6 +300,10 @@ impl RenderFeature3d for FoliageFeature3d {
         true
     }
 
+    fn needs_directional_light_cookies(&self) -> bool {
+        true
+    }
+
     fn shadow_caster_bounds(&self, view: &ExtractedView, visit: &mut dyn FnMut(Aabb3d)) {
         let Some(&mask) = self.views.get(&view.id) else {
             return;

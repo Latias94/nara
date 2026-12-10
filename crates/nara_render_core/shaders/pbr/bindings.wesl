@@ -137,6 +137,8 @@ const USE_VERTEX_COLORS: u32 = 4u;
 struct ShadowView {
     relative_to_clip: mat4x4<f32>,
     world_origin: vec4<f32>,
+    // Direction toward a distant light (w = 0) or a position relative to world_origin (w = 1).
+    light_source: vec4f,
 };
 
 @group(0) @binding(6) var<uniform> shadow_camera: ShadowView;

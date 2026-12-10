@@ -19,6 +19,7 @@ use crate::{CameraShading3d, Material3d, RenderFeature3d};
 
 use super::{
     gpu_driven::CullLimits,
+    instances::Draw,
     local_shadows::LocalShadows,
     material::Alpha,
     mesh::index_ranges,
@@ -33,6 +34,7 @@ use super::{
 pub(super) enum DrawLayer {
     Opaque,
     SceneColorOpaque,
+    TransmissionOpaque,
     Transparent,
 }
 
@@ -42,6 +44,22 @@ impl DrawLayer {
             Alpha::Blend => Self::Transparent,
             _ if scene_color && !wireframe => Self::SceneColorOpaque,
             _ => Self::Opaque,
+        }
+    }
+
+    fn for_view(alpha: Alpha, draw: &Draw, shading: CameraShading3d) -> Self {
+        let layer = Self::new(
+            alpha,
+            draw.route.scene_color,
+            shading == CameraShading3d::Wireframe,
+        );
+        if layer == Self::SceneColorOpaque
+            && draw.route.stock_transmission
+            && shading == CameraShading3d::Lit
+        {
+            Self::TransmissionOpaque
+        } else {
+            layer
         }
     }
 }
@@ -131,6 +149,7 @@ impl ViewDraws {
                     batches: Vec::new(),
                     outlines: Vec::new(),
                     scene_color_opaque: 0,
+                    transmission_opaque: 0,
                     transparent: 0,
                     indirect_arguments: 0,
                     uses_scene_color: false,
@@ -167,7 +186,7 @@ impl ViewDraws {
                     layers,
                     culling.as_mut(),
                 ),
-                shading == CameraShading3d::Wireframe,
+                shading,
                 &mut self.instances,
                 &mut batches.batches,
             )?;
@@ -189,9 +208,9 @@ impl ViewDraws {
             batches.has_visible_pbr = false;
             for &(index, _, _, _, in_frustum) in &self.scratch.visible {
                 let route = scene.instances.draws[index].route;
-                batches.uses_scene_color |= route.scene_color;
-                batches.stock_transmission |=
-                    route.stock_transmission && shading == CameraShading3d::Lit;
+                let transmission = route.stock_transmission && shading == CameraShading3d::Lit;
+                batches.uses_scene_color |= route.scene_color && !transmission;
+                batches.stock_transmission |= transmission;
                 batches.has_unlit |= route.unlit;
                 batches.has_pbr |= route.pbr;
                 batches.has_visible_pbr |= route.pbr && in_frustum;
@@ -283,7 +302,6 @@ impl ViewDraws {
             }) {
                 continue;
             }
-            let wireframe = view.shading == CameraShading3d::Wireframe;
             self.scratch.visible.clear();
             self.scratch
                 .visible
@@ -296,7 +314,7 @@ impl ViewDraws {
                     let index = index as usize;
                     let draw = &scene.instances.draws[index];
                     let material = scene.instances.materials.get(draw.material);
-                    let layer = DrawLayer::new(material.alpha, draw.route.scene_color, wireframe);
+                    let layer = DrawLayer::for_view(material.alpha, draw, view.shading);
                     (
                         index,
                         layer,
@@ -348,9 +366,9 @@ impl ViewDraws {
     }
 
     pub(super) fn uses_scene_color(&self) -> bool {
-        self.views
-            .values()
-            .any(|&slot| self.batches[slot].uses_scene_color)
+        self.views.values().any(|&slot| {
+            self.batches[slot].uses_scene_color || self.batches[slot].stock_transmission
+        })
     }
 
     /// Views can reuse the atlas when both their casters and admitted lights match.
@@ -389,6 +407,7 @@ pub(super) struct ViewBatches {
     batches: Vec<DrawBatch>,
     pub(super) outlines: Vec<DrawBatch>,
     scene_color_opaque: usize,
+    transmission_opaque: usize,
     transparent: usize,
     pub(super) indirect_arguments: u32,
     cascades: OnceCell<Option<Cascades>>,
@@ -404,6 +423,9 @@ impl ViewBatches {
         self.scene_color_opaque = self
             .batches
             .partition_point(|batch| batch.layer == DrawLayer::Opaque);
+        self.transmission_opaque = self
+            .batches
+            .partition_point(|batch| batch.layer < DrawLayer::TransmissionOpaque);
         self.transparent = self
             .batches
             .partition_point(|batch| batch.layer != DrawLayer::Transparent);
@@ -469,7 +491,11 @@ impl ViewBatches {
     }
 
     pub(super) fn scene_color_opaque(&self) -> &[DrawBatch] {
-        &self.batches[self.scene_color_opaque..self.transparent]
+        &self.batches[self.scene_color_opaque..self.transmission_opaque]
+    }
+
+    pub(super) fn transmission_writes_depth(&self) -> bool {
+        self.transmission_opaque < self.transparent
     }
 
     pub(super) fn all_opaque(&self) -> &[DrawBatch] {
@@ -481,7 +507,7 @@ impl ViewBatches {
     }
 
     pub(super) fn transparent(&self) -> &[DrawBatch] {
-        &self.batches[self.transparent..]
+        &self.batches[self.transmission_opaque..]
     }
 
     pub(super) fn cascades(&self, scene: &Scene, resolution: u32) -> Option<&Cascades> {
@@ -534,6 +560,7 @@ impl ViewBatches {
     }
 }
 
+#[derive(Clone)]
 pub(super) struct DrawBatch {
     pub(super) draw: usize,
     pub(super) instances: Range<u32>,
@@ -595,7 +622,7 @@ struct BatchKey {
 }
 
 #[derive(Default)]
-struct BatchScratch {
+pub(super) struct BatchScratch {
     visible: Vec<(usize, DrawLayer, f32, bool, bool)>,
     groups: HashMap<BatchKey, usize>,
     members: Vec<(usize, u32)>,
@@ -603,6 +630,30 @@ struct BatchScratch {
 }
 
 impl BatchScratch {
+    pub(super) fn append_probe(
+        &mut self,
+        scene: &Scene,
+        visible: impl Iterator<Item = (usize, f32)>,
+        select: impl Fn(Entity, &Material3d) -> FrameMaterial,
+        draw_indices: &mut Vec<u32>,
+        batches: &mut Vec<DrawBatch>,
+    ) -> Result<(), &'static str> {
+        self.visible.clear();
+        self.visible.extend(visible.map(|(index, depth)| {
+            let draw = &scene.instances.draws[index];
+            let material = scene.instances.materials.get(draw.material);
+            (
+                index,
+                DrawLayer::new(material.alpha, false, false),
+                depth,
+                false,
+                true,
+            )
+        }));
+        let start = u32::try_from(draw_indices.len()).map_err(|_| "3D probe draw instances")?;
+        self.append_visible(scene, select, start, draw_indices, batches)
+    }
+
     fn append_view(
         &mut self,
         scene: &Scene,
@@ -614,7 +665,7 @@ impl BatchScratch {
             RenderLayers,
             Option<&mut CullAdmission<'_>>,
         ),
-        wireframe: bool,
+        shading: CameraShading3d,
         draw_indices: &mut Vec<u32>,
         batches: &mut Vec<DrawBatch>,
     ) -> Result<(bool, bool), &'static str> {
@@ -635,13 +686,13 @@ impl BatchScratch {
                 continue;
             }
             let material = scene.instances.materials.get(draw.material);
-            let layer = DrawLayer::new(material.alpha, draw.route.scene_color, wireframe);
+            let layer = DrawLayer::for_view(material.alpha, draw, shading);
             let mesh = &draw.mesh.0;
             let multi = draw
                 .multi
                 .map(|_| (draw.entity, draw.double_sided, draw.reflected));
             let already_admitted = multi.is_some_and(|key| self.admitted_multis.contains(&key));
-            let indirect = !wireframe
+            let indirect = shading != CameraShading3d::Wireframe
                 && instances != 0
                 && layer == DrawLayer::Opaque
                 && material.custom.is_none()
@@ -713,7 +764,7 @@ impl BatchScratch {
                     .cmp(&second_layer)
                     .then_with(|| second_visible.cmp(&first_visible))
                     .then_with(|| {
-                        if first_layer == DrawLayer::Transparent {
+                        if first_layer >= DrawLayer::TransmissionOpaque {
                             second_distance.total_cmp(&first_distance)
                         } else {
                             first_distance.total_cmp(&second_distance)
@@ -730,7 +781,7 @@ impl BatchScratch {
             self.visible.iter().map(|&(index, layer, _, indirect, _)| {
                 let draw = &scene.instances.draws[index];
                 let material = scene.instances.materials.get(draw.material);
-                let key = (layer != DrawLayer::Transparent
+                let key = (layer < DrawLayer::TransmissionOpaque
                     && draw.mesh.0.attributes().skin.is_none())
                 .then(|| BatchKey {
                     mesh: Arc::as_ptr(&draw.mesh.0) as usize,

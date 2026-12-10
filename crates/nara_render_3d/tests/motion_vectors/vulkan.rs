@@ -31,6 +31,9 @@ use nara_render_core::{
 };
 use nara_scene::spatial::{MorphWeights3d, Spatial3dPlugin, SpatialPlugin, Transform3d};
 
+#[path = "multi_skin.rs"]
+mod multi_skin;
+
 const EXTENT: Extent2d = Extent2d {
     width: 128,
     height: 96,

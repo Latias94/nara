@@ -1,7 +1,8 @@
 import package::core::math::unit;
 import package::pbr::brdf::direct_brdf;
+import package::world3d::light_cookies::{world_cookie_view, world_directional_radiance};
 import package::world3d::lighting::{
-    WorldView, sky_radiance, to_eye, unshadowed_sun, world_ao, world_cloud_visibility, world_fog,
+    WorldView, sky_radiance, to_eye, world_ao, world_cloud_visibility, world_fog,
     world_visibility,
 };
 
@@ -262,9 +263,13 @@ fn sample_layer(
     }
     let n = unit(geometric_normal + normal_offset, geometric_normal);
     let f0 = mix(vec3f(0.04), base, metal);
+    let world_axes = mat3x3f(surface.world_from_local[0].xyz, surface.world_from_local[1].xyz,
+        surface.world_from_local[2].xyz);
+    let relative = world_axes * position + (surface.world_from_local[3].xyz - world_cookie_view.camera_world_origin.xyz);
+    let radiance = world_directional_radiance(surface.view, relative, world_axes * dx, world_axes * dy);
     let direct = direct_brdf(base, f0, metal, roughness, n, v, surface.view.sun_direction.xyz)
-        * (unshadowed_sun(surface.view) * world_cloud_visibility(surface.view, input.world, surface.view.sun_direction.xyz))
-        + direct_brdf(base, f0, metal, roughness, n, v, surface.view.caster_direction.xyz) * surface.view.caster_radiance.rgb * world_visibility(surface.view, input.world, geometric_normal, input.position.xy);
+        * (radiance.sun * world_cloud_visibility(surface.view, input.world, surface.view.sun_direction.xyz))
+        + direct_brdf(base, f0, metal, roughness, n, v, surface.view.caster_direction.xyz) * radiance.caster * world_visibility(surface.view, input.world, geometric_normal, input.position.xy);
     let indirect = base * (1.0 - metal) * (surface.view.ambient.rgb + sky_radiance(surface.view, n) * 0.35);
     return vec4f(world_fog(surface.view, direct + indirect * occlusion * world_ao(input.position.xy), input.world), 1.0);
 }

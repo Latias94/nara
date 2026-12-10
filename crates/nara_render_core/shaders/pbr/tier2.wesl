@@ -2,6 +2,7 @@ import package::core::math::{PI, unit};
 import package::pbr::bindings::SurfaceData;
 import package::pbr::brdf::{BrdfTerms, brdf_terms, fresnel};
 import package::pbr::fragment::{MaterialGradients, material_coordinates, sample_scalar_map, tangent_frame};
+import package::pbr::ibl::{EnvironmentSpecular, brdf_lookup, environment_radiance};
 import package::pbr::vertex::Varyings;
 
 struct AnisotropicLobe {
@@ -41,6 +42,41 @@ fn anisotropic_lobe(input: Varyings, stock: SurfaceData, g: MaterialGradients, f
     return lobe;
 }
 
+struct AnisotropicReflection {
+    normal: vec3f,
+    spread: vec3f,
+    roughness: f32,
+};
+
+fn anisotropic_reflection(n: vec3f, v: vec3f, rough: f32, lobe: AnisotropicLobe) -> AnisotropicReflection {
+    if !lobe.enabled {
+        return AnisotropicReflection(n, vec3f(0.0), rough);
+    }
+    let width = sqrt(max(lobe.alpha.x * lobe.alpha.x - lobe.alpha.y * lobe.alpha.y, 0.0));
+    let narrow = lobe.frame[1];
+    let bent = unit(v - narrow * dot(narrow, v), n);
+    let normal = unit(mix(n, bent, width * 0.5), n);
+    let wide = lobe.frame[0];
+    let spread = unit(wide - normal * dot(wide, normal), wide) * width;
+    return AnisotropicReflection(normal, spread, sqrt(sqrt(lobe.alpha.x * lobe.alpha.y)));
+}
+
+fn tier2_specular_environment(reflection: AnisotropicReflection, n: vec3f, v: vec3f, rough: f32,
+    f0: vec3f, pixel: vec2f, world: vec3f,
+) -> EnvironmentSpecular {
+    // The cubemap mips supply the narrow-axis filter. Offset two taps along the wide axis.
+    let normal = reflection.normal;
+    let spread = reflection.spread;
+    var radiance = environment_radiance(normal, v, rough, pixel, world);
+    if any(spread != vec3f(0.0)) {
+        let left = environment_radiance(unit(normal - spread, normal), v, rough, pixel, world);
+        let right = environment_radiance(unit(normal + spread, normal), v, rough, pixel, world);
+        radiance = radiance * 0.5 + (left + right) * 0.25;
+    }
+    let brdf = brdf_lookup(dot(n, v), reflection.roughness).xy;
+    return EnvironmentSpecular(radiance, f0 * brdf.x + brdf.y);
+}
+
 struct SubsurfaceLobe {
     tint: vec3f,
     amount: f32,
@@ -66,7 +102,8 @@ fn direct_tier2(base: vec3f, f0: vec3f, metal: f32, rough: f32, n: vec3f, v: vec
     }
     let n_dot_l = dot(n, l);
     let no_l = max(0.0, n_dot_l);
-    let no_v = max(0.0001, dot(n, v));
+    let n_dot_v = dot(n, v);
+    let no_v = max(0.0001, n_dot_v);
     let h = unit(v + l, n);
     let f = fresnel(f0, clamp(dot(v, h), 0.0, 1.0));
     let diffuse = base * ((1.0 - metal) * (1.0 - transmitted) / PI);
@@ -77,10 +114,10 @@ fn direct_tier2(base: vec3f, f0: vec3f, metal: f32, rough: f32, n: vec3f, v: vec
         * (vec3f(1.0) - fresnel(f0, clamp(no_v, 0.0, 1.0)));
     let diffuse_light = diffuse * mix((vec3f(1.0) - f) * no_l,
         through * subsurface.tint * (wrapped + backlit), subsurface.amount);
-    if no_l == 0.0 {
+    let no_h = dot(n, h);
+    if !(no_l > 0.0 && n_dot_v > 0.0 && no_h > 0.0) {
         return BrdfTerms(diffuse_light, vec3f(0.0));
     }
-    let no_h = max(0.0, dot(n, h));
     let a2 = pow(rough, 4.0);
     let d = (no_h * a2 - no_h) * no_h + 1.0;
     var distribution = a2 / (PI * d * d);
@@ -90,7 +127,7 @@ fn direct_tier2(base: vec3f, f0: vec3f, metal: f32, rough: f32, n: vec3f, v: vec
         let basis = transpose(anisotropy.frame);
         let alpha = anisotropy.alpha;
         let stretched_h = vec3f((basis * h).xy / alpha, no_h);
-        let e = dot(stretched_h, stretched_h);
+        let e = max(dot(stretched_h, stretched_h), 0.0001);
         distribution = 1.0 / (PI * alpha.x * alpha.y * e * e);
         smith_v = length(vec3f((basis * v).xy * alpha, no_v));
         smith_l = length(vec3f((basis * l).xy * alpha, no_l));

@@ -74,6 +74,7 @@ pub struct PsoManifestEntry {
     #[cfg_attr(feature = "authoring", serde(with = "json::topology_wire"))]
     pub topology: MeshTopology,
     pub double_sided: bool,
+    /// Scene-color usage for a custom shader, or transmission for stock Full PBR.
     pub uses_scene_color: bool,
     #[cfg_attr(
         feature = "authoring",

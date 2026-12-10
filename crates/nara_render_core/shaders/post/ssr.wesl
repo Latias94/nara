@@ -1,5 +1,6 @@
 import package::post::camera_inputs::{aux_at, camera, clamp_pixel, depth_at, interleaved_gradient_noise,
     linear_depth, scene_at, scene_sample, scratch, specular_environment_buffer};
+import package::post::reflection_basis::nara_surface_reflection_basis;
 
 fn viewport_uv(ndc: vec2f) -> vec2f {
     return ndc * vec2f(0.5, -0.5) + 0.5;
@@ -43,6 +44,27 @@ fn reflect_scene(pixel: vec2f) -> vec4f {
     let origin = pos.xyz / pos.w;
     let normal = normalize(surface.xyz);
     let incident = select(vec3f(0.0, 0.0, -1.0), normalize(origin), camera.projection[2].w != 0.0);
+    let environment = textureLoad(specular_environment_buffer, texel, 0);
+    let width = length(surface.xyz) - 1.0;
+    var reflection = trace_reflection(pixel, origin, incident, normal);
+    if width > 0.001 {
+        let angle = environment.a;
+        let spread = nara_surface_reflection_basis(normal) * vec2f(cos(angle), sin(angle)) * width;
+        let left = trace_reflection(pixel, origin, incident, normalize(normal - spread));
+        let right = trace_reflection(pixel, origin, incident, normalize(normal + spread));
+        reflection = 0.5 * reflection + 0.25 * (left + right);
+    }
+    let gloss = 1.0 - smoothstep(0.0, cutoff, surface.w);
+    let no_v = clamp(dot(-incident, normal), 0.0, 1.0);
+    let fresnel = material.rgb + (1.0 - material.rgb) * pow(1.0 - no_v, 5.0);
+    let intensity = camera.extra.x;
+    let weight = gloss * min(intensity, 1.0);
+    let reflected = reflection.rgb * fresnel * (material.a * max(intensity, 1.0));
+    let color = scene.rgb + (reflected - environment.rgb * reflection.a) * (weight * scene.a);
+    return vec4f(clamp(color, vec3f(0.0), vec3f(65504.0)), scene.a);
+}
+
+fn trace_reflection(pixel: vec2f, origin: vec3f, incident: vec3f, normal: vec3f) -> vec4f {
     let direction = reflect(incident, normal);
     let thickness = camera.parameters.y;
     let start = origin + normal * min(thickness * 0.15, 0.025);
@@ -55,7 +77,7 @@ fn reflect_scene(pixel: vec2f) -> vec4f {
         travel = min(travel, (-far - start.z) / direction.z);
     }
     if travel <= 0.0 {
-        return scene;
+        return vec4f(0.0);
     }
 
     let end = start + direction * travel;
@@ -67,7 +89,7 @@ fn reflect_scene(pixel: vec2f) -> vec4f {
     let raster_delta = (ray.uv_end - ray.uv_start) * camera.viewport.zw;
     let pixel_length = max(abs(raster_delta.x), abs(raster_delta.y));
     if pixel_length <= 2.0 {
-        return scene;
+        return vec4f(0.0);
     }
     // Shorten the screen-space interval to the view before choosing a stride.
     let uv_delta = ray.uv_end - ray.uv_start;
@@ -77,7 +99,7 @@ fn reflect_scene(pixel: vec2f) -> vec4f {
     let start_t = 1.5 / pixel_length;
     let count = min(u32(camera.parameters.x), u32(ceil(max(0.0, limit - start_t) * pixel_length)));
     if count == 0u {
-        return scene;
+        return vec4f(0.0);
     }
 
     let stride = (limit - start_t) / f32(count);
@@ -103,20 +125,13 @@ fn reflect_scene(pixel: vec2f) -> vec4f {
                 let hit_uv = mix(ray.uv_start, ray.uv_end, hi);
                 let edges = min(hit_uv, 1.0 - hit_uv);
                 let edge_fade = smoothstep(0.0, 0.08, min(edges.x, edges.y));
-                let gloss = 1.0 - smoothstep(0.0, cutoff, surface.w);
-                let no_v = clamp(dot(-incident, normal), 0.0, 1.0);
-                let fresnel = material.rgb + (1.0 - material.rgb) * pow(1.0 - no_v, 5.0);
                 let confidence = 1.0 - smoothstep(0.65 * thickness, thickness, separation);
-                let intensity = camera.extra.x;
-                let weight = edge_fade * gloss * confidence * min(intensity, 1.0);
-                let environment = textureLoad(specular_environment_buffer, texel, 0).rgb;
-                let reflected = scene_sample(raster_pixel(hit_uv)).rgb * fresnel * (material.a * max(intensity, 1.0));
-                let color = scene.rgb + (reflected - environment) * (weight * scene.a);
-                return vec4f(clamp(color, vec3f(0.0), vec3f(65504.0)), scene.a);
+                let weight = edge_fade * confidence;
+                return vec4f(scene_sample(raster_pixel(hit_uv)).rgb * weight, weight);
             }
         }
         before = after;
         previous_gap = after_gap;
     }
-    return scene;
+    return vec4f(0.0);
 }

@@ -179,11 +179,11 @@ fn shelf_packing_reserves_baked_layers_and_skips_oversized_images() {
     let limits = CookieAtlasLimits {
         max_dimension: 4,
         max_layers: 2,
-        max_texels: 16,
+        max_texels: 24,
     };
     let mut layout = CookieAtlasLayout::default();
     layout.pack(images.into_iter(), extent, 1, limits);
-    assert_eq!(layout.extent, ImageExtent::new(4, 2));
+    assert_eq!(layout.extent, ImageExtent::new(4, 3));
     assert_eq!(layout.layers, 1);
     assert_eq!(
         layout.regions,
@@ -204,10 +204,39 @@ fn shelf_packing_reserves_baked_layers_and_skips_oversized_images() {
             ),
         ]
     );
+    assert_eq!(layout.regions[0].1.mip_rect(1), Some([0, 2, 1, 1]));
+    assert_eq!(layout.regions[1].1.mip_rect(1), Some([2, 2, 1, 1]));
+    assert_eq!(layout.regions[0].1.mip_rect(2), None);
     layout.pack(images.into_iter(), extent, 2, limits);
     assert_eq!(layout.extent, extent);
     assert_eq!(layout.layers, 0);
     assert!(layout.regions.is_empty());
+}
+
+#[test]
+fn cookie_mips_average_linear_rgb_and_include_odd_edges() {
+    let source = ImageAsset::new(
+        ImageExtent::new(5, 3),
+        ImageFormat::Rgba8,
+        ImageColorSpace::Srgb,
+        (0..15)
+            .flat_map(|i| [if i % 5 == 4 { 255 } else { 0 }, 255, 0, 0])
+            .collect(),
+    )
+    .unwrap();
+    let mut mips = Vec::new();
+    CookiePixels::new(&source)
+        .unwrap()
+        .visit_mips(|level, pixels| {
+            assert_eq!(mips.len(), level as usize);
+            mips.push(pixels.collect::<Vec<_>>());
+        });
+    assert_eq!(mips.iter().map(Vec::len).collect::<Vec<_>>(), [15, 2, 1]);
+    assert_eq!(
+        mips[1],
+        [[0, 0x3c00, 0, 0x3c00], [0x3666, 0x3c00, 0, 0x3c00]]
+    );
+    assert_eq!(mips[2], [[0x3266, 0x3c00, 0, 0x3c00]]);
 }
 
 #[test]

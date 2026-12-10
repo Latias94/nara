@@ -173,24 +173,37 @@ impl MaterialImages {
         render_image: Option<Handle<RenderImage2d>>,
     ) -> Self {
         let maps = material.texture_slots();
-        let slots = std::array::from_fn(|index| match maps[index].1.copied() {
-            Some(MaterialTexture {
-                image,
-                sampler,
-                uv_set,
-                uv_transform,
-            }) => SampledSlot {
-                image: if index == 0 && render_image.is_some() {
-                    None
-                } else {
-                    resolve_image_product(world, image).cloned()
+        let active = |index| match index {
+            5..=7 => material.clearcoat_factor > 0.0,
+            8 | 9 => material.sheen_color.max_element() > 0.0,
+            10 => uses_stock_transmission(material),
+            11 => uses_stock_transmission(material) && material.thickness_factor > 0.0,
+            12 => material.subsurface_factor > 0.0 && material.subsurface_radius > 0.0,
+            13 => material.anisotropy_strength > 0.0,
+            14 => material.height_scale > 0.0,
+            _ => true,
+        };
+        let slots =
+            std::array::from_fn(
+                |index| match maps[index].1.copied().filter(|_| active(index)) {
+                    Some(MaterialTexture {
+                        image,
+                        sampler,
+                        uv_set,
+                        uv_transform,
+                    }) => SampledSlot {
+                        image: if index == 0 && render_image.is_some() {
+                            None
+                        } else {
+                            resolve_image_product(world, image).cloned()
+                        },
+                        sampler,
+                        uv1: uv_set == TextureUvSet::Uv1,
+                        transform: uv_transform,
+                    },
+                    None => SampledSlot::default(),
                 },
-                sampler,
-                uv1: uv_set == TextureUvSet::Uv1,
-                transform: uv_transform,
-            },
-            None => SampledSlot::default(),
-        });
+            );
         Self {
             slots,
             render_image,
@@ -255,11 +268,7 @@ impl MaterialImages {
             flags,
             transmission: [
                 material.transmission_factor,
-                if material.ior == 0.0 {
-                    1.5
-                } else {
-                    material.ior
-                },
+                material.ior,
                 material.thickness_factor,
                 material.attenuation_distance.recip(),
             ],
@@ -295,6 +304,10 @@ impl MaterialImages {
             }),
         }
     }
+}
+
+pub(super) fn uses_stock_transmission(material: &Material3dDescriptor) -> bool {
+    material.shading_model == ShadingModel3d::Pbr && material.transmission_factor > 0.0
 }
 
 pub(super) struct ImageBindings {

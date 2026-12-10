@@ -35,6 +35,14 @@ impl RenderFeature3d for TerrainProbe {
         self.0.lock().unwrap().terrain.is_active_for_view(view)
     }
 
+    fn needs_directional_light_cookies(&self) -> bool {
+        self.0
+            .lock()
+            .unwrap()
+            .terrain
+            .needs_directional_light_cookies()
+    }
+
     fn extract(&mut self, world: &World, frame: &RenderFramePacket) {
         self.0.lock().unwrap().terrain.extract(world, frame);
     }

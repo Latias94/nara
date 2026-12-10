@@ -52,7 +52,8 @@ impl Pipelines {
             return report;
         }
         for entry in manifest.entries() {
-            let passes = expand(entry, target, indirect);
+            let transmission = entry.custom_shader.is_none() && entry.uses_scene_color;
+            let passes = expand(entry, target, indirect, transmission);
             let fallback = MaterialPipelineKey {
                 tier: entry.tier,
                 custom: None,
@@ -87,14 +88,23 @@ impl Pipelines {
                 group
                     .passes
                     .extend(passes.into_iter().filter(|pass| pass.uses_hooks(shader)));
-            } else if entry.uses_scene_color
-                || entry
-                    .shader_digest
-                    .is_some_and(|digest| digest != stock_shader_digest(entry.tier))
-            {
-                report.failed += passes.len();
             } else {
-                groups.entry(fallback).or_default().passes.extend(passes);
+                let digest = stock_shader_digest(entry.tier);
+                if (transmission && entry.tier != super::MaterialLayoutTier::FullPbr)
+                    || entry
+                        .shader_digest
+                        .is_some_and(|candidate| candidate != digest)
+                {
+                    report.failed += passes.len();
+                    continue;
+                }
+                for pass in passes {
+                    let key = MaterialPipelineKey {
+                        transmission: transmission && matches!(pass, PassPipeline::Mesh(..)),
+                        ..fallback.clone()
+                    };
+                    groups.entry(key).or_default().passes.insert(pass);
+                }
             }
         }
         let mut depth = 0;
@@ -150,6 +160,7 @@ fn expand(
     entry: &PsoManifestEntry,
     target: &PsoPrewarmTarget,
     indirect: bool,
+    transmission: bool,
 ) -> HashSet<PassPipeline> {
     let mesh = MeshPipeline {
         topology: MeshPipeline::topology(entry.topology),
@@ -172,12 +183,18 @@ fn expand(
                 ..mesh
             };
             let layer = DrawLayer::new(mesh.alpha, entry.uses_scene_color, false);
+            if entry.passes.contains(PsoPassMask::SHADOW) {
+                let alpha = crate::gpu::shadows::coverage_alpha(mesh.alpha, transmission);
+                variants.insert(PassPipeline::new(
+                    DrawPass::Shadow,
+                    MeshPipeline { alpha, ..mesh },
+                    false,
+                    layer,
+                ));
+            }
             let mut add = |pass, occluded| {
                 variants.insert(PassPipeline::new(pass, mesh, occluded, layer));
             };
-            if entry.passes.contains(PsoPassMask::SHADOW) {
-                add(DrawPass::Shadow, false);
-            }
             let wireframe = entry.passes.contains(PsoPassMask::WIREFRAME);
             for &samples in &target.sample_counts {
                 if entry.passes.contains(PsoPassMask::DEPTH) {

@@ -1,6 +1,7 @@
 import package::core::math::{PI, unit};
+import package::world3d::light_cookies::{world_cookie_view, world_directional_radiance};
 import package::world3d::lighting::{
-    WorldView, sky_radiance, to_eye, unshadowed_sun, world_ao, world_cloud_visibility, world_fog,
+    WorldView, sky_radiance, to_eye, world_ao, world_cloud_visibility, world_fog,
     world_visibility,
 };
 
@@ -57,7 +58,7 @@ struct Interactor {
 
 struct BladeVertex {
     @invariant @builtin(position) position: vec4f,
-    @location(0) world: vec3f,
+    @location(0) point_from_eye: vec3f,
     @location(1) normal: vec3f,
     @location(2) @interpolate(flat) terrain_normal: vec3f,
     @location(3) height_fraction: f32,
@@ -162,7 +163,7 @@ fn trample(blade: Blade, up: vec3f) -> vec4f {
         let delta = lateral * grass.phases.zw * (select(-side, side, half_width >= 0.0) * widening * clip.w);
         clip = vec4f(clip.xy + delta, clip.zw);
     }
-    return BladeVertex(clip, point + grass.camera_spacing.xyz, normal, blade.terrain_normal,
+    return BladeVertex(clip, point, normal, blade.terrain_normal,
         t, blade.tint, select(side, 0.0, t == 1.0), across);
 }
 
@@ -183,20 +184,23 @@ fn blade_light(base: vec3f, n: vec3f, facing: vec3f, terrain_normal: vec3f, v: v
 
 @fragment fn fs_main(input: BladeVertex) -> @location(0) vec4f {
     let t = input.height_fraction;
-    let v = to_eye(grass.view, input.world);
+    let world = input.point_from_eye + grass.camera_spacing.xyz;
+    let relative = input.point_from_eye + (grass.camera_spacing.xyz - world_cookie_view.camera_world_origin.xyz);
+    let radiance = world_directional_radiance(grass.view, relative, dpdx(input.point_from_eye), dpdy(input.point_from_eye));
+    let v = to_eye(grass.view, world);
     let plane_normal = unit(input.normal, input.terrain_normal);
     let facing = select(-plane_normal, plane_normal, dot(plane_normal, v) >= 0.0);
     let rounded = normalize(facing + input.across * (input.blade_side * 0.38));
     let n = normalize(mix(rounded, input.terrain_normal, 0.36));
-    let visibility = world_visibility(grass.view, input.world, n, input.position.xy);
+    let visibility = world_visibility(grass.view, world, n, input.position.xy);
     let dry = smoothstep(0.43, 0.88, input.tint) * 0.75;
     let tip = mix(grass.colors[1].rgb, grass.colors[2].rgb, dry);
     let base = mix(grass.colors[0].rgb, tip, smoothstep(0.0, 0.92, t));
     let ambient_occlusion = mix(0.43, 1.0, smoothstep(0.0, 0.72, t));
     let direct = blade_light(base, n, facing, input.terrain_normal, v, t, grass.view.sun_direction.xyz)
-        * (unshadowed_sun(grass.view) * world_cloud_visibility(grass.view, input.world, grass.view.sun_direction.xyz))
-        + blade_light(base, n, facing, input.terrain_normal, v, t, grass.view.caster_direction.xyz) * grass.view.caster_radiance.rgb * visibility;
+        * (radiance.sun * world_cloud_visibility(grass.view, world, grass.view.sun_direction.xyz))
+        + blade_light(base, n, facing, input.terrain_normal, v, t, grass.view.caster_direction.xyz) * radiance.caster * visibility;
     let hemisphere = sky_radiance(grass.view, n) * (0.22 + 0.23 * max(n.y, 0.0));
     let indirect = base * (grass.view.ambient.rgb + hemisphere) * ambient_occlusion;
-    return vec4f(world_fog(grass.view, direct + indirect * world_ao(input.position.xy), input.world), 1.0);
+    return vec4f(world_fog(grass.view, direct + indirect * world_ao(input.position.xy), world), 1.0);
 }

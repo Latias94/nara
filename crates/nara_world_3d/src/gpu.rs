@@ -15,8 +15,9 @@ use nara_ecs::{
     bevy_ecs::{query::QueryState, world::WorldId},
 };
 use nara_render_3d::{
-    CLOUD_SHADOW_LABEL, CloudShadowProjection, RenderFeature3dCascades, RenderFeature3dPrepare,
-    RenderFeature3dShadowCasterView, RenderFeature3dView,
+    CLOUD_SHADOW_LABEL, CloudShadowProjection, RenderFeature3dCascades,
+    RenderFeature3dLightCookies, RenderFeature3dPrepare, RenderFeature3dShadowCasterView,
+    RenderFeature3dView,
 };
 use nara_render_core::{
     Extent2d, ExtractedView, RenderFramePacket, ViewDimension,
@@ -273,7 +274,34 @@ struct WorldLightingEntry {
     cloud_shadow: wgpu::TextureView,
     csm_token: Option<Weak<()>>,
     cloud_token: Option<Weak<()>>,
+    cookies: Option<CookieBindingKey>,
     group: wgpu::BindGroup,
+}
+
+#[derive(PartialEq, Eq)]
+struct CookieBindingKey {
+    atlas: wgpu::TextureView,
+    view: BufferBindingKey,
+    lights: BufferBindingKey,
+}
+
+#[derive(PartialEq, Eq)]
+struct BufferBindingKey(wgpu::Buffer, u64, Option<wgpu::BufferSize>);
+
+impl From<&wgpu::BufferBinding<'_>> for BufferBindingKey {
+    fn from(binding: &wgpu::BufferBinding<'_>) -> Self {
+        Self(binding.buffer.clone(), binding.offset, binding.size)
+    }
+}
+
+impl From<&RenderFeature3dLightCookies<'_>> for CookieBindingKey {
+    fn from(cookies: &RenderFeature3dLightCookies<'_>) -> Self {
+        Self {
+            atlas: cookies.atlas.clone(),
+            view: (&cookies.view).into(),
+            lights: (&cookies.lights).into(),
+        }
+    }
 }
 
 fn weak_matches(cached: Option<&Weak<()>>, current: Option<&Weak<()>>) -> bool {
@@ -290,35 +318,63 @@ pub(crate) struct WorldLighting {
     linear_clamp: wgpu::Sampler,
     fallback: wgpu::TextureView,
     bindings: VecDeque<WorldLightingEntry>,
+    directional_cookies: bool,
 }
 
 impl WorldLighting {
     pub(crate) fn new(device: &wgpu::Device) -> Self {
+        Self::create(device, false)
+    }
+
+    pub(crate) fn with_directional_cookies(device: &wgpu::Device) -> Self {
+        Self::create(device, true)
+    }
+
+    fn create(device: &wgpu::Device, directional_cookies: bool) -> Self {
         let fragment = wgpu::ShaderStages::FRAGMENT;
-        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("nara_world_lighting"),
-            entries: &[
+        let mut entries = vec![
+            texture_layout(
+                0,
+                fragment,
+                wgpu::TextureSampleType::Depth,
+                wgpu::TextureViewDimension::D2Array,
+            ),
+            sampler_layout(1, fragment, wgpu::SamplerBindingType::Comparison),
+            texture_layout(
+                2,
+                fragment,
+                wgpu::TextureSampleType::Float { filterable: false },
+                wgpu::TextureViewDimension::D2,
+            ),
+            texture_layout(
+                3,
+                fragment,
+                wgpu::TextureSampleType::Float { filterable: true },
+                wgpu::TextureViewDimension::D2,
+            ),
+            sampler_layout(4, fragment, wgpu::SamplerBindingType::Filtering),
+        ];
+        if directional_cookies {
+            entries.extend([
                 texture_layout(
-                    0,
-                    fragment,
-                    wgpu::TextureSampleType::Depth,
-                    wgpu::TextureViewDimension::D2Array,
-                ),
-                sampler_layout(1, fragment, wgpu::SamplerBindingType::Comparison),
-                texture_layout(
-                    2,
-                    fragment,
-                    wgpu::TextureSampleType::Float { filterable: false },
-                    wgpu::TextureViewDimension::D2,
-                ),
-                texture_layout(
-                    3,
+                    5,
                     fragment,
                     wgpu::TextureSampleType::Float { filterable: true },
-                    wgpu::TextureViewDimension::D2,
+                    wgpu::TextureViewDimension::D2Array,
                 ),
-                sampler_layout(4, fragment, wgpu::SamplerBindingType::Filtering),
-            ],
+                wgpu::BindGroupLayoutEntry {
+                    visibility: fragment,
+                    ..buffer_layout(6, wgpu::BufferBindingType::Uniform)
+                },
+                wgpu::BindGroupLayoutEntry {
+                    visibility: fragment,
+                    ..buffer_layout(7, wgpu::BufferBindingType::Storage { read_only: true })
+                },
+            ]);
+        }
+        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("nara_world_lighting"),
+            entries: &entries,
         });
         let comparison = device.create_sampler(&wgpu::SamplerDescriptor {
             compare: Some(wgpu::CompareFunction::GreaterEqual),
@@ -354,6 +410,7 @@ impl WorldLighting {
             linear_clamp,
             fallback,
             bindings: VecDeque::new(),
+            directional_cookies,
         }
     }
 
@@ -362,6 +419,18 @@ impl WorldLighting {
         gpu: &mut RenderFeature3dPrepare<'_, '_>,
         view: &RenderFeature3dView<'_>,
     ) -> Result<wgpu::BindGroup, WgpuRenderError> {
+        let cookies = if self.directional_cookies {
+            Some(
+                view.light_cookies
+                    .as_ref()
+                    .ok_or(WgpuRenderError::InvalidTarget(
+                        "3D surface requires directional light cookie bindings",
+                    ))?,
+            )
+        } else {
+            None
+        };
+        let cookie_key = cookies.map(CookieBindingKey::from);
         self.bindings.retain(|entry| {
             entry
                 .csm_token
@@ -390,6 +459,7 @@ impl WorldLighting {
                 entry.shadow == *shadow
                     && entry.ao == ao
                     && entry.cloud_shadow == cloud_shadow
+                    && entry.cookies == cookie_key
                     && weak_matches(
                         entry.csm_token.as_ref(),
                         view.shadow_cascades_residency.as_ref(),
@@ -398,16 +468,30 @@ impl WorldLighting {
             })
             .and_then(|index| self.bindings.remove(index))
             .unwrap_or_else(|| {
+                let mut entries = vec![
+                    texture_entry(0, shadow),
+                    sampler_entry(1, &self.comparison),
+                    texture_entry(2, &ao),
+                    texture_entry(3, &cloud_shadow),
+                    sampler_entry(4, &self.linear_clamp),
+                ];
+                if let Some(cookies) = cookies {
+                    entries.extend([
+                        texture_entry(5, cookies.atlas),
+                        wgpu::BindGroupEntry {
+                            binding: 6,
+                            resource: wgpu::BindingResource::Buffer(cookies.view.clone()),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 7,
+                            resource: wgpu::BindingResource::Buffer(cookies.lights.clone()),
+                        },
+                    ]);
+                }
                 let group = gpu.device().create_bind_group(&wgpu::BindGroupDescriptor {
                     label: Some("nara_world_lighting"),
                     layout: &self.layout,
-                    entries: &[
-                        texture_entry(0, shadow),
-                        sampler_entry(1, &self.comparison),
-                        texture_entry(2, &ao),
-                        texture_entry(3, &cloud_shadow),
-                        sampler_entry(4, &self.linear_clamp),
-                    ],
+                    entries: &entries,
                 });
                 WorldLightingEntry {
                     shadow: shadow.clone(),
@@ -415,6 +499,7 @@ impl WorldLighting {
                     cloud_shadow,
                     csm_token: view.shadow_cascades_residency.clone(),
                     cloud_token,
+                    cookies: cookie_key,
                     group,
                 }
             });

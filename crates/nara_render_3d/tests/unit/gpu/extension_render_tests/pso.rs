@@ -76,6 +76,61 @@ fn targets() -> PsoPrewarmTarget {
     }
 }
 
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+fn stock_scene_color_manifest_prewarms_the_first_transmissive_draw() {
+    let gpu = request_gpu();
+    let manifest = PsoManifest::new([PsoManifestEntry {
+        uses_scene_color: true,
+        shader_digest: Some(nara_render_core::material::stock_shader_digest(
+            MaterialLayoutTier::FullPbr,
+        )),
+        ..stock()
+    }])
+    .unwrap();
+    let mut pass = Gpu3dPass::default();
+    let report = pass
+        .prewarm_pso_manifest(&gpu, &manifest, &targets(), |_| None)
+        .unwrap();
+    assert!(report.compiled > 0);
+    assert_eq!((report.failed, report.skipped), (0, 0));
+    let warmed = pass.gpu.as_ref().unwrap().pipelines.creations.get();
+    let mut renderer = renderer(&gpu, pass);
+    let image = image_target(32, 32).with_post_process_mode(PostProcessMode::Disabled);
+    let mut world = World::new();
+    let camera = world.spawn(Camera3d::default()).id();
+    spawn_quad(
+        &mut world,
+        Vec2::ONE,
+        Vec3::NEG_Z * 3.0,
+        StandardMaterial(Arc::new(
+            Material3dAsset::new(Material3dDescriptor {
+                transmission_factor: 1.0,
+                ..Default::default()
+            })
+            .unwrap(),
+        )),
+    );
+    propagate_scene(&mut world);
+    for samples in SAMPLE_MODES {
+        world.get_mut::<Camera3d>(camera).unwrap().msaa = samples;
+        let packet = single_target(image, [full_view(image, camera, Mat4::IDENTITY)]);
+        renderer
+            .render_to_image(&world, &RenderInput::capture(&world, packet))
+            .unwrap();
+        let pass = renderer
+            .passes_mut()
+            .view_pass_mut::<Gpu3dPass>(ViewDimension::ThreeD)
+            .unwrap();
+        assert_eq!(
+            pass.gpu.as_ref().unwrap().pipelines.creations.get(),
+            warmed,
+            "cold transmission compile for {samples:?}"
+        );
+        renderer.check_errors().unwrap();
+    }
+}
+
 fn custom_inventory() -> (PsoManifest, Material3dShaderAsset) {
     let shader = Material3dShaderAsset::from_compiled(
         compile_material_3d(

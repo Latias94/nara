@@ -1,3 +1,5 @@
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use nara_ecs::Component;
 use nara_reflect::{ComponentCodecError, Schema, SchemaValue};
 
@@ -64,7 +66,8 @@ impl ReflectionCapture3d {
 
     /// Request a fresh capture in either dynamic mode, restarting any partial cube.
     pub fn refresh(&mut self) {
-        self.refresh_revision = self.refresh_revision.wrapping_add(1).max(1);
+        static NEXT_REFRESH: AtomicU64 = AtomicU64::new(1);
+        self.refresh_revision = NEXT_REFRESH.fetch_add(1, Ordering::Relaxed);
     }
 
     #[must_use]

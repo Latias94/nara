@@ -533,7 +533,7 @@ impl FoliageGpu {
             min_filter: wgpu::FilterMode::Linear,
             ..Default::default()
         });
-        let lighting = crate::gpu::WorldLighting::new(device);
+        let lighting = crate::gpu::WorldLighting::with_directional_cookies(device);
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("nara_foliage3d_draw"),
             bind_group_layouts: &[

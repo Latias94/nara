@@ -1,12 +1,15 @@
 import package::core::math::PI;
 import package::pbr::bindings::{DIRECTIONAL, lights, view};
 import package::pbr::clusters::{cluster_lights, clustered_light_index};
+import package::pbr::cookie_projection::cookie_modulation;
 import package::pbr::fragment::{MaterialGradients, toward_light_relative};
+import package::pbr::gi::lightmap_array;
+import package::pbr::reflections::ibl_sampler;
 import package::pbr::shadows::{directional_shadow, local_shadow};
 import package::pbr::view_lighting::{cloud_shadow_visibility, hemisphere_radiance, shadow_rotation};
 import package::post::fullscreen::fullscreen_position;
 import package::world3d::froxel_grid::{
-    FogParameters, HALF_FLOAT_MAX, fog_ray, froxel_from_atlas, froxel_position, froxel_uv,
+    FogParameters, HALF_FLOAT_MAX, fog_ray, froxel_from_atlas, froxel_position, froxel_uv, slice_depth,
 };
 
 @group(1) @binding(0) var<uniform> fog: FogParameters;
@@ -37,6 +40,13 @@ fn henyey_greenstein(cosine: f32, g: f32) -> f32 {
     let uv = froxel_uv(fog, cell.xy);
     let ray = fog_ray(fog, uv);
     let relative = froxel_position(fog, ray, cell.z);
+    // Offsets within the 3D fog grid avoid derivatives across packed slice boundaries.
+    let step = 1.0 / vec2f(fog.grid.xy);
+    let next_x = fog_ray(fog, uv + vec2f(step.x, 0.0));
+    let next_y = fog_ray(fog, uv + vec2f(0.0, step.y));
+    let span = slice_depth(fog, f32(cell.z + 1u)) - slice_depth(fog, f32(cell.z));
+    let footprint = mat3x3f(froxel_position(fog, next_x, cell.z) - relative,
+        froxel_position(fog, next_y, cell.z) - relative, ray.per_metre * span);
     let direction = normalize(ray.per_metre);
     let world = relative + fog.origin_exposure.xyz;
     let pixel = fog.viewport.xy + uv * fog.viewport.zw;
@@ -67,7 +77,8 @@ fn henyey_greenstein(cosine: f32, g: f32) -> f32 {
             visibility *= cloud;
         }
         let phase = henyey_greenstein(dot(incident.xyz, direction), emission_phase.w);
-        incoming += light.radiance * (incident.w * visibility * phase);
+        let cookie = cookie_modulation(light, relative, footprint, lightmap_array, ibl_sampler);
+        incoming += light.radiance * cookie * (incident.w * visibility * phase);
     }
 
     let radiance = medium_sample.rgb * incoming + emission_phase.rgb;

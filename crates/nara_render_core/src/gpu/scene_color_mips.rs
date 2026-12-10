@@ -3,8 +3,8 @@ use std::{collections::HashMap, sync::Weak};
 use crate::{Extent2d, ViewportRect, shader::builtin::SCENE_COLOR_MIPS};
 
 use super::{
-    GraphPass, PooledTextureDescriptor, RenderPassContext, WgpuRenderError, begin_color_pass,
-    post_process::pipeline::create_fullscreen_pipeline,
+    GraphPass, GraphTexture, PooledTextureDescriptor, RenderPassContext, WgpuRenderError,
+    begin_color_pass, post_process::pipeline::create_fullscreen_pipeline,
 };
 
 /// Builds a linear HDR mip chain for an individual view of a resolved scene-color attachment.
@@ -20,6 +20,12 @@ struct MipChain {
 }
 
 impl SceneColorMips {
+    /// Releases bind groups and views whose pooled allocations have retired.
+    pub fn prune(&mut self) {
+        self.chains
+            .retain(|_, chain| chain.residency.strong_count() > 0);
+    }
+
     #[must_use]
     pub fn descriptor(
         viewport: ViewportRect,
@@ -44,13 +50,26 @@ impl SceneColorMips {
         graph: GraphPass<'_>,
         viewport: ViewportRect,
     ) -> Result<(), WgpuRenderError> {
-        let source = graph
-            .read(0)?
-            .texture
-            .ok_or(WgpuRenderError::InvalidTarget(
-                "scene color mip source needs a native texture",
-            ))?;
-        let destination = graph.write(0)?;
+        self.prune();
+        self.record_from(
+            context,
+            graph.read(0)?,
+            (graph.write(0)?, graph.write_residency(0)),
+            viewport,
+        )
+    }
+
+    /// Builds the chain from a resolved attachment and scratch declared by the caller's pass.
+    pub fn record_from(
+        &mut self,
+        context: &mut RenderPassContext<'_>,
+        source: GraphTexture<'_>,
+        (destination, residency): (GraphTexture<'_>, Option<Weak<()>>),
+        viewport: ViewportRect,
+    ) -> Result<(), WgpuRenderError> {
+        let source = source.texture.ok_or(WgpuRenderError::InvalidTarget(
+            "scene color mip source needs a native texture",
+        ))?;
         let texture = destination.texture.ok_or(WgpuRenderError::InvalidTarget(
             "scene color mip chain needs a native texture",
         ))?;
@@ -67,8 +86,6 @@ impl SceneColorMips {
             texture.as_image_copy(),
             texture.size(),
         );
-        self.chains
-            .retain(|_, chain| chain.residency.strong_count() > 0);
         if texture.mip_level_count() == 1 {
             return Ok(());
         }
@@ -93,7 +110,7 @@ impl SceneColorMips {
                 context.device,
                 texture,
                 pipeline,
-                graph.write_residency(0).unwrap_or_default(),
+                residency.unwrap_or_default(),
             )
         });
         for (view, group) in &chain.levels {

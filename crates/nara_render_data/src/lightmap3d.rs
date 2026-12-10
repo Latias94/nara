@@ -357,7 +357,7 @@ fn srgb_channel(value: f32) -> f32 {
 }
 
 // Convert a validated nonnegative f32 to IEEE 754 binary16 with round-to-nearest-even.
-fn positive_half(value: f32) -> u16 {
+pub(crate) fn positive_half(value: f32) -> u16 {
     const F32_HALF_MIN_NORMAL: u32 = 113 << 23;
     let bits = value.to_bits() & 0x7fff_ffff;
     if bits < F32_HALF_MIN_NORMAL {
