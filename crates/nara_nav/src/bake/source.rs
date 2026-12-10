@@ -59,7 +59,7 @@ impl AssetImporter for NavImporter {
     }
 
     fn version(&self) -> &str {
-        "nara.nav-mesh.nnav.v1.xy-xyz"
+        "nara.nav-mesh.nnav.v1"
     }
 
     fn extensions(&self) -> &[&str] {

@@ -11,7 +11,7 @@ use nara_asset::{
     cooked::{NpakArchive, NpakCompression, NpakEntryKind, NpakInput, encode_npak},
 };
 use nara_core::{AssetId, IVec3, Vec3};
-use nara_reflect::{ComponentRegistryPlugin, ComponentSchemaCatalog};
+use nara_reflect::{ComponentRegistryPlugin, ComponentSchemaCatalog, ComponentTypeId};
 use nara_scene::{
     FloatingOrigin3d, SceneInstanceId, SceneLoadProgress, SceneLoadState, SceneManager,
     SceneMember, ScenePlugin, SceneTransition, SceneTransitionKind, SceneTransitionRequest,
@@ -55,6 +55,8 @@ fn partition_schema_cooks_cell_and_volume_scenes_as_deferred_dependencies() {
         ..Default::default()
     };
     setup.set(&grid).unwrap();
+    let grid_type = ComponentTypeId::new("nara.WorldPartitionGrid");
+    assert_eq!(setup.components[&grid_type].version().get(), 1);
     let mut document = SceneDocument::new(id(4).parse().unwrap());
     document.entities.push(setup);
     let output = cook_flattened_scene(&document, &catalog()).unwrap();

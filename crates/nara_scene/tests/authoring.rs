@@ -67,7 +67,7 @@ fn parses_named_or_unnamed_documents_with_forward_parent_links() {
 }
 
 #[test]
-fn rejects_legacy_documents_invalid_identity_and_duplicate_keys() {
+fn rejects_missing_versions_invalid_identities_and_duplicate_keys() {
     let nil = "00000000-0000-0000-0000-000000000000";
     for source in [
         format!(r#"(id: "{DOCUMENT}")"#),
@@ -542,22 +542,22 @@ fn packed_arrays_are_plain_numeric_values_with_typed_widths() {
 }
 
 #[test]
-fn compact_10000_cells_are_at_least_ten_times_smaller_than_v0_typed_pretty_json() {
+fn compact_10000_cells_are_at_least_ten_times_smaller_than_typed_pretty_json() {
     #[derive(serde::Serialize)]
-    struct V0Cell {
+    struct TypedJsonCell {
         r#type: &'static str,
         value: u16,
     }
 
     let cells: Vec<u16> = (0..10_000).map(|index| (index % 32) as u16).collect();
-    let legacy_cells: Vec<_> = cells
+    let typed_cells: Vec<_> = cells
         .iter()
-        .map(|&value| V0Cell {
+        .map(|&value| TypedJsonCell {
             r#type: "u32",
             value,
         })
         .collect();
-    let legacy = serde_json::to_vec_pretty(&legacy_cells).unwrap();
+    let typed_json = serde_json::to_vec_pretty(&typed_cells).unwrap();
     let mut entity = SceneEntity::new(entity_id(ROOT), "Tilemap");
     entity
         .set(&Tiles {
@@ -570,12 +570,12 @@ fn compact_10000_cells_are_at_least_ten_times_smaller_than_v0_typed_pretty_json(
     let schemas = [Tiles::type_schema().unwrap()];
     let saved = document.to_ron_with(&schemas).unwrap();
     eprintln!(
-        "10,000 representative cells (0..31 repeating): {} bytes v0-style pretty JSON cell array, {} bytes complete compact scene RON ({:.2}x)",
-        legacy.len(),
+        "10,000 representative cells (0..31 repeating): {} bytes typed pretty JSON cell array, {} bytes complete compact scene RON ({:.2}x)",
+        typed_json.len(),
         saved.len(),
-        legacy.len() as f64 / saved.len() as f64,
+        typed_json.len() as f64 / saved.len() as f64,
     );
-    assert!(legacy.len() >= saved.len() * 10);
+    assert!(typed_json.len() >= saved.len() * 10);
     let loaded = SceneDocument::parse_with(&saved, &schemas).unwrap();
     assert_eq!(
         loaded.entities[0]

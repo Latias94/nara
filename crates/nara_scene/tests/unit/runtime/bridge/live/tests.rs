@@ -310,7 +310,7 @@ fn sequential_prefix_lookup_replay_eviction_and_restart() {
 }
 
 #[test]
-fn reopening_live_does_not_replace_the_legacy_session_or_limits() {
+fn reopening_live_does_not_replace_the_batch_session_or_limits() {
     use crate::runtime::bridge::{
         RUNTIME_BRIDGE_PROTOCOL_VERSION, RuntimeBatchRequest, RuntimeBatchResponse,
         execute_runtime_batch, execute_runtime_batch_json,

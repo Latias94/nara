@@ -241,13 +241,19 @@ fn expand<E: Display>(
     mut load: impl FnMut(AssetId) -> Result<SceneDocument, E>,
     mode: expansion::Mode,
 ) -> Result<ExpandedScene, PrefabError> {
-    expansion::expand(source, schemas, mode, false, |asset| {
-        load(asset).map_err(|error| PrefabError::Load {
-            asset,
-            message: error.to_string(),
-        })
-    })
-    .map(|(expanded, _)| expanded)
+    expansion::expand(
+        source,
+        schemas,
+        mode,
+        #[cfg(feature = "cook")]
+        None,
+        |asset| {
+            load(asset).map_err(|error| PrefabError::Load {
+                asset,
+                message: error.to_string(),
+            })
+        },
+    )
 }
 
 #[cfg(feature = "cook")]
@@ -262,8 +268,13 @@ pub fn expand_template<E: Display>(
     let mut mount = SceneEntity::new(root, "");
     mount.prefab = Some(super::PrefabInstance::new(prefab));
     scene.entities.push(mount);
-    let (expanded, bindings) =
-        expansion::expand(&scene, schemas, expansion::Mode::Strict, true, |asset| {
+    let mut bindings = TemplateMountBindings::default();
+    let expanded = expansion::expand(
+        &scene,
+        schemas,
+        expansion::Mode::Strict,
+        Some(&mut bindings),
+        |asset| {
             if asset == prefab {
                 Ok(source.clone())
             } else {
@@ -272,8 +283,9 @@ pub fn expand_template<E: Display>(
                     message: error.to_string(),
                 })
             }
-        })?;
-    Ok((root, expanded, bindings.unwrap_or_default()))
+        },
+    )?;
+    Ok((root, expanded, bindings))
 }
 
 #[derive(Debug, Error)]
@@ -292,6 +304,7 @@ pub enum PrefabError {
     DepthLimit { asset: AssetId, limit: usize },
     #[error("prefab expansion exceeds the entity limit of {limit}")]
     EntityLimit { limit: usize },
+    #[cfg(feature = "cook")]
     #[error("prefab expansion exceeds the mount binding path budget of {limit} bytes")]
     BindingPathByteLimit { limit: usize },
     #[error("prefab expansion produced duplicate entity UUID {entity}")]

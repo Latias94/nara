@@ -334,6 +334,7 @@ pub(super) fn nested_shape<'a>(
     shape_at_path(shape, tail, false)
 }
 
+#[cfg(feature = "cook")]
 pub(super) fn is_entity_set(schema: &ComponentSchema, path: &[ComponentFieldPathSegment]) -> bool {
     let Some(ValueShape::Declared(shape)) = schema.fields().iter().find_map(|field| {
         let tail = path.strip_prefix(field.path().segments())?;

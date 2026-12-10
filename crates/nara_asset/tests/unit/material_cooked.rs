@@ -2,13 +2,15 @@ use crate::{AssetProductRef, NpakEntryKind, model::Material3dAssetError};
 
 use super::*;
 
-const EXTENDED_FACTORS: usize = 10 + 11 * size_of::<f32>();
-const TIER2_FACTORS: usize = EXTENDED_FACTORS + 7 * size_of::<f32>();
-const VERTEX_COLOR_FLAG: usize = TIER2_FACTORS + 15 * size_of::<f32>();
+const HEADER_BYTES: usize = 6;
+const CLEARCOAT_FACTORS: usize = HEADER_BYTES + 11 * size_of::<f32>();
+const TRANSMISSION_FACTORS: usize = CLEARCOAT_FACTORS + 7 * size_of::<f32>();
+const VERTEX_COLOR_FLAG: usize = TRANSMISSION_FACTORS + 15 * size_of::<f32>();
 const ALPHA_TAG: usize = VERTEX_COLOR_FLAG + 1;
 const OPAQUE_SHADING_TAG: usize = ALPHA_TAG + 2;
 const OPAQUE_TEXTURES: usize = OPAQUE_SHADING_TAG + 1;
-const TEXTURE_PREFIX: usize = 1 + 32 + 7;
+const TEXTURE_SAMPLER: usize = 1 + 32 + 1;
+const TEXTURE_PREFIX: usize = TEXTURE_SAMPLER + 6;
 
 fn texture(slot: u8) -> MaterialTexture {
     let mut product = [0; 32];
@@ -39,7 +41,7 @@ fn texture(slot: u8) -> MaterialTexture {
 }
 
 #[test]
-fn nmat_preserves_tier2_factors_and_all_fifteen_texture_slots() {
+fn nmat_v1_preserves_factors_and_all_fifteen_texture_slots() {
     let descriptor = Material3dDescriptor {
         shading_model: ShadingModel3d::Pbr,
         base_color: Color::rgba(0.25, 0.5, 0.75, 0.875),
@@ -85,13 +87,24 @@ fn nmat_preserves_tier2_factors_and_all_fifteen_texture_slots() {
     };
     let asset = Material3dAsset::new(descriptor.clone()).unwrap();
     let bytes = asset.encode_cooked().unwrap();
-    assert_eq!(&bytes[..10], b"NMAT\x01\x00T2\xc0\x7f");
-    let extended = [0.75, 0.25, -0.5, 0.125, 0.375, 0.875, 0.625];
+    assert_eq!(&bytes[..HEADER_BYTES], b"NMAT\x01\x00");
+    let base = [
+        0.25, 0.5, 0.75, 0.875, 0.375, 0.625, 2.0, 0.125, 0.5, 1.25, 0.5,
+    ];
+    let clearcoat_and_sheen = [0.75, 0.25, -0.5, 0.125, 0.375, 0.875, 0.625];
     assert!(
-        bytes[EXTENDED_FACTORS..TIER2_FACTORS]
+        bytes[HEADER_BYTES..TRANSMISSION_FACTORS]
             .iter()
             .copied()
-            .eq(extended.into_iter().flat_map(f32::to_le_bytes))
+            .eq(base
+                .into_iter()
+                .chain(clearcoat_and_sheen)
+                .flat_map(f32::to_le_bytes))
+    );
+    assert_eq!(bytes[ALPHA_TAG], 1);
+    assert_eq!(
+        &bytes[ALPHA_TAG + 1..][..size_of::<f32>()],
+        &0.25_f32.to_le_bytes()
     );
     let mask_textures = OPAQUE_TEXTURES + size_of::<f32>();
     let texture_bytes = TEXTURE_PREFIX + 5 * size_of::<f32>();
@@ -170,7 +183,7 @@ fn nmat_rejects_unsupported_versions_bad_magic_truncation_and_trailing_data() {
     }
     let mut invalid = bytes.clone();
     for version in [0_u16, 2, 3, 4, u16::MAX] {
-        invalid[4..6].copy_from_slice(&version.to_le_bytes());
+        invalid[4..HEADER_BYTES].copy_from_slice(&version.to_le_bytes());
         assert!(matches!(
             Material3dAsset::from_cooked(&invalid),
             Err(CookedModelAssetError::UnsupportedVersion(found)) if found == version
@@ -191,25 +204,48 @@ fn nmat_rejects_unsupported_versions_bad_magic_truncation_and_trailing_data() {
 }
 
 #[test]
-fn nmat_v1_requests_a_recook_for_pre_tier2_materials() {
-    // Pre-Tier-2 default material: 18 factors, three tags, and ten absent texture slots.
-    let mut fixture = b"NMAT\x01\x00".to_vec();
-    fixture.extend(
-        [
-            1.0_f32, 1.0, 1.0, 1.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0,
-            0.0, 0.0,
-        ]
-        .into_iter()
-        .flat_map(f32::to_le_bytes),
-    );
-    fixture.extend([0; 13]);
-    assert_eq!(fixture.len(), 91);
-    let error = Material3dAsset::from_cooked(&fixture).unwrap_err();
-    assert!(matches!(
-        error,
-        CookedModelAssetError::IncompatibleMaterialLayout
-    ));
-    assert!(error.to_string().contains("recook"), "{error}");
+fn nmat_rejects_invalid_alpha_sampler_tags_and_nonfinite_base_values() {
+    let bytes = Material3dAsset::new(Material3dDescriptor {
+        alpha_mode: MaterialAlphaMode::Mask { cutoff: 0.5 },
+        base_color_texture: Some(texture(1)),
+        ..Default::default()
+    })
+    .unwrap()
+    .encode_cooked()
+    .unwrap();
+    let sampler = OPAQUE_TEXTURES + size_of::<f32>() + TEXTURE_SAMPLER;
+    for (offset, tag, reason) in [
+        (ALPHA_TAG, 3, "unknown alpha mode"),
+        (sampler, 2, "unknown sampler filter"),
+        (sampler + 1, 2, "unknown sampler filter"),
+        (sampler + 2, 3, "unknown mipmap filter"),
+        (sampler + 3, 3, "unknown sampler address mode"),
+        (sampler + 4, 3, "unknown sampler address mode"),
+        (sampler + 5, 0, "invalid sampler anisotropy clamp"),
+        (sampler + 5, 17, "invalid sampler anisotropy clamp"),
+    ] {
+        let mut invalid = bytes.clone();
+        invalid[offset] = tag;
+        assert!(
+            matches!(Material3dAsset::from_cooked(&invalid), Err(InvalidCooked(found)) if found == reason),
+            "expected {reason} at byte {offset}"
+        );
+    }
+    for (offset, factor) in [
+        (HEADER_BYTES, "base color"),
+        (ALPHA_TAG + 1, "alpha cutoff"),
+    ] {
+        for value in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let mut invalid = bytes.clone();
+            invalid[offset..][..size_of::<f32>()].copy_from_slice(&value.to_le_bytes());
+            assert!(
+                matches!(Material3dAsset::from_cooked(&invalid),
+                Err(CookedModelAssetError::Material(Material3dAssetError::InvalidFactor(found)))
+                    if found == factor),
+                "expected {factor} to reject {value}"
+            );
+        }
+    }
 }
 
 #[test]
@@ -245,7 +281,7 @@ fn nmat_rejects_malformed_extension_data() {
         (6, f32::NEG_INFINITY, "sheen roughness"),
     ] {
         let mut invalid = bytes.clone();
-        let offset = EXTENDED_FACTORS + index * size_of::<f32>();
+        let offset = CLEARCOAT_FACTORS + index * size_of::<f32>();
         invalid[offset..][..4].copy_from_slice(&value.to_le_bytes());
         assert!(matches!(
             Material3dAsset::from_cooked(&invalid),
@@ -271,7 +307,7 @@ fn nmat_rejects_malformed_extension_data() {
 }
 
 #[test]
-fn nmat_rejects_each_invalid_tier2_factor() {
+fn nmat_rejects_invalid_transmission_volume_subsurface_anisotropy_and_height() {
     let bytes = Material3dAsset::default().encode_cooked().unwrap();
     for (index, value, field) in [
         (0, -0.01_f32, "transmission factor"),
@@ -301,7 +337,7 @@ fn nmat_rejects_each_invalid_tier2_factor() {
         (14, f32::INFINITY, "height scale"),
     ] {
         let mut invalid = bytes.clone();
-        let start = TIER2_FACTORS + index * size_of::<f32>();
+        let start = TRANSMISSION_FACTORS + index * size_of::<f32>();
         invalid[start..][..4].copy_from_slice(&value.to_le_bytes());
         assert!(
             matches!(Material3dAsset::from_cooked(&invalid),
@@ -313,7 +349,7 @@ fn nmat_rejects_each_invalid_tier2_factor() {
 }
 
 #[test]
-fn tier2_descriptor_checks_each_added_texture_and_allows_boundary_values() {
+fn layered_material_validates_texture_transforms_and_accepts_factor_boundaries() {
     let mut bad = texture(15);
     bad.uv_transform.rotation = f32::NAN;
     for (slot, descriptor) in [

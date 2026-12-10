@@ -1,4 +1,4 @@
-//! Stamped inspection and reliable writes. The legacy independent-commit batch is unchanged.
+//! Stamped inspection and reliable writes for live bridge sessions.
 
 use std::{collections::VecDeque, io};
 
@@ -384,7 +384,7 @@ struct LiveSession {
 }
 
 impl RuntimeBridgeSession {
-    /// Opens a reliable session with a host-issued epoch, independent of the legacy session ID.
+    /// Opens a reliable session with a host-issued epoch, independent of the batch session ID.
     pub fn open_live(
         world: &mut World,
         epoch: u64,
