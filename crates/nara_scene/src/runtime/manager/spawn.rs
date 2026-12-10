@@ -190,7 +190,8 @@ fn activate_sync(
     root_pin: AssetLease,
 ) -> Result<SceneSpawnOutcome, SceneError> {
     let scene = CookedScene::parse(asset.bytes())?;
-    let prepared = prepare_scene(world, scene_id, &scene, options, None)?;
+    let mut prepared = prepare_scene(world, scene_id, &scene, options, None)?;
+    kind.rebase_prepared(world, &mut prepared, false);
     let root = AssetProductRef::primary(scene_id);
     let include_published_root =
         is_published_snapshot(world, root, asset.bytes(), SceneAsset::bytes);

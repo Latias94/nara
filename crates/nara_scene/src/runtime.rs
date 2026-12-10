@@ -3,7 +3,10 @@ mod manager;
 mod prefab_asset;
 mod tilemap;
 
-use std::sync::Arc;
+use std::{
+    collections::{BTreeMap, BTreeSet, btree_map::Entry},
+    sync::{Arc, OnceLock, RwLock},
+};
 
 use bevy_ecs::{
     prelude::{Component, Messages, ResMut, Resource, World},
@@ -29,6 +32,7 @@ use crate::{
 };
 
 use crate::cooked::UnknownComponentPolicy;
+pub(crate) use manager::SceneRetryStamp;
 pub use manager::{
     LiveEntityAddress, PrefabCommandsExt, PrefabInstantiateOptions, PrefabMember, PrefabOrigin,
     PrefabParentUnloadPolicy, PrefabReady, PrefabSpawnOutcome, SceneError, SceneEvent,
@@ -53,8 +57,15 @@ pub struct SceneAsset {
 
 impl SceneAsset {
     pub fn from_cooked(bytes: impl Into<Arc<[u8]>>) -> Result<Self, CookedSceneError> {
-        let bytes = bytes.into();
+        Self::read_cooked(bytes.into(), |_| Ok(()))
+    }
+
+    fn read_cooked<E: From<CookedSceneError>>(
+        bytes: Arc<[u8]>,
+        inspect: impl FnOnce(&CookedScene<'_>) -> Result<(), E>,
+    ) -> Result<Self, E> {
         let cooked = CookedScene::parse(&bytes)?;
+        inspect(&cooked)?;
         let dependencies = Arc::from(cooked.asset_dependencies());
         let deferred_dependencies = Arc::from(cooked.deferred_asset_dependencies());
         Ok(Self {
@@ -83,8 +94,14 @@ impl SceneAsset {
 /// Reads an NSCN or compiles an authored scene and its prefabs with the running game's Schema.
 #[derive(Clone, Default)]
 pub struct SceneAssetLoader {
+    codecs: Arc<RwLock<SceneCodecs>>,
+}
+
+#[derive(Default)]
+struct SceneCodecs {
+    native: Option<Arc<CookedRegistry>>,
     #[cfg(feature = "cook")]
-    schemas: Arc<std::sync::RwLock<Arc<nara_reflect::ComponentSchemaCatalog>>>,
+    authoring: Arc<nara_reflect::ComponentSchemaCatalog>,
 }
 
 impl AssetLoader for SceneAssetLoader {
@@ -100,35 +117,101 @@ impl AssetLoader for SceneAssetLoader {
         bytes: &[u8],
         context: &mut AssetLoadContext<'_>,
     ) -> Result<SceneAsset, SceneAssetError> {
-        let asset = match context.mode() {
-            RuntimeAssetMode::Cooked => SceneAsset::from_cooked(bytes)?,
+        let (bytes, embedded_prefabs) = match context.mode() {
+            RuntimeAssetMode::Cooked => (Arc::from(bytes), BTreeSet::new()),
             #[cfg(feature = "cook")]
-            RuntimeAssetMode::Source => self.cook(bytes, context)?,
+            RuntimeAssetMode::Source => {
+                let (cooked, prefabs) = self.with_source_documents(
+                    bytes,
+                    context,
+                    nara_asset::SCENE_IMPORTER,
+                    |_, scene, schemas, load| crate::cook::cook_scene(scene, schemas, load),
+                )?;
+                (cooked.bytes.into(), prefabs)
+            }
             #[cfg(not(feature = "cook"))]
             RuntimeAssetMode::Source => return Err(SceneAssetError::SourceDisabled),
         };
-        record_scene_dependencies(
-            context,
-            asset.asset_dependencies(),
-            asset.deferred_asset_dependencies(),
-        );
-        Ok(asset)
+        SceneAsset::read_cooked(bytes, |scene| {
+            let registry = self.native_registry()?;
+            let prepared = scene.prepare_with_policy(&registry, UnknownComponentPolicy::Skip)?;
+            record_scene_dependencies(
+                context,
+                &prepared,
+                NpakEntryKind::Scene,
+                &embedded_prefabs,
+                scene.asset_dependencies(),
+                scene.deferred_asset_dependencies(),
+            )
+        })
+    }
+}
+
+impl SceneAssetLoader {
+    fn native_registry(&self) -> Result<Arc<CookedRegistry>, SceneAssetError> {
+        if let Some(native) = &self
+            .codecs
+            .read()
+            .map_err(|_| SceneAssetError::SchemaUnavailable)?
+            .native
+        {
+            return Ok(Arc::clone(native));
+        }
+        static BUILTINS: OnceLock<Arc<CookedRegistry>> = OnceLock::new();
+        if let Some(native) = BUILTINS.get() {
+            return Ok(Arc::clone(native));
+        }
+        let mut registry = CookedRegistry::new();
+        registry.register_builtins()?;
+        Ok(Arc::clone(BUILTINS.get_or_init(|| Arc::new(registry))))
     }
 }
 
 fn record_scene_dependencies(
     context: &mut AssetLoadContext<'_>,
+    prepared: &PreparedScene<'_>,
+    owner_kind: NpakEntryKind,
+    embedded_prefabs: &BTreeSet<AssetProductRef>,
     required: &[AssetProductRef],
     deferred: &[AssetProductRef],
-) {
+) -> Result<(), SceneAssetError> {
+    let mut kinds = BTreeMap::new();
+    validate_reference_kinds(context.id(), prepared, |reference, expected| {
+        if reference == context.reference() {
+            return Ok(owner_kind);
+        }
+        if embedded_prefabs.contains(&reference) && expected != NpakEntryKind::Prefab {
+            return Ok(NpakEntryKind::Prefab);
+        }
+        match kinds.entry(reference) {
+            Entry::Vacant(entry) => {
+                entry.insert(expected);
+            }
+            Entry::Occupied(entry) if *entry.get() != expected => {
+                return Err(SceneError::ConflictingDependencyKinds {
+                    reference,
+                    first: *entry.get(),
+                    second: expected,
+                });
+            }
+            Entry::Occupied(_) => {}
+        }
+        Ok(expected)
+    })
+    .map_err(Box::new)?;
     for (references, kind) in [
         (required, AssetDependencyKind::Hard),
         (deferred, AssetDependencyKind::Weak),
     ] {
         for &reference in references {
-            context.record_dependency(AssetDependencyEdge::new(reference, None, kind));
+            context.record_dependency(AssetDependencyEdge::new(
+                reference,
+                kinds.get(&reference).copied(),
+                kind,
+            ));
         }
     }
+    Ok(())
 }
 
 #[cfg(feature = "cook")]
@@ -137,20 +220,6 @@ type ReadPrefabSource<'a> =
 
 #[cfg(feature = "cook")]
 impl SceneAssetLoader {
-    fn cook(
-        &self,
-        bytes: &[u8],
-        context: &mut AssetLoadContext<'_>,
-    ) -> Result<SceneAsset, SceneAssetError> {
-        let cooked = self.with_source_documents(
-            bytes,
-            context,
-            nara_asset::SCENE_IMPORTER,
-            |_, scene, schemas, load| crate::cook::cook_scene(scene, schemas, load),
-        )?;
-        Ok(SceneAsset::from_cooked(cooked.bytes)?)
-    }
-
     fn with_source_documents<T>(
         &self,
         bytes: &[u8],
@@ -162,7 +231,7 @@ impl SceneAssetLoader {
             &nara_reflect::ComponentSchemaCatalog,
             &mut ReadPrefabSource<'_>,
         ) -> Result<T, crate::cook::CookSceneError>,
-    ) -> Result<T, SceneAssetError> {
+    ) -> Result<(T, BTreeSet<AssetProductRef>), SceneAssetError> {
         use crate::authoring::SceneDocument;
 
         fn parse(
@@ -179,9 +248,10 @@ impl SceneAssetLoader {
         }
 
         let schemas = self
-            .schemas
+            .codecs
             .read()
             .map_err(|_| SceneAssetError::SchemaUnavailable)?
+            .authoring
             .clone();
         if context
             .meta()
@@ -194,6 +264,7 @@ impl SceneAssetLoader {
         }
         let scene = parse(bytes, &schemas)?;
         let mut prefab_read_error = None;
+        let mut embedded_prefabs = BTreeSet::new();
         let cooked = compile(context.id(), &scene, &schemas, &mut |id| {
             if context
                 .meta_for(id)
@@ -211,12 +282,13 @@ impl SceneAssetLoader {
                 prefab_read_error = Some(error);
                 message
             })?;
+            embedded_prefabs.insert(AssetProductRef::primary(id));
             parse(&bytes, &schemas).map_err(|error| error.to_string())
         });
         if let Some(error) = prefab_read_error {
             return Err(error.into());
         }
-        Ok(cooked?)
+        Ok((cooked?, embedded_prefabs))
     }
 }
 
@@ -227,9 +299,10 @@ pub enum SceneAssetError {
     #[cfg(not(feature = "cook"))]
     #[error("source scene or prefab loading requires the 'cook' feature")]
     SourceDisabled,
-    #[cfg(feature = "cook")]
     #[error("the scene Schema catalog is unavailable")]
     SchemaUnavailable,
+    #[error(transparent)]
+    Dependencies(#[from] Box<SceneError>),
     #[cfg(feature = "cook")]
     #[error("authored scene or prefab exceeds 64 MiB")]
     SourceTooLarge,
@@ -253,8 +326,7 @@ pub enum SceneAssetError {
 /// Native component codecs used by `SceneManager`.
 #[derive(Resource)]
 pub struct SceneRegistry {
-    native: CookedRegistry,
-    #[cfg(feature = "cook")]
+    native: Arc<CookedRegistry>,
     loader: SceneAssetLoader,
 }
 
@@ -329,13 +401,33 @@ fn validate_asset_references(
     scene_id: AssetId,
     prepared: &PreparedScene<'_>,
 ) -> Result<(), SceneError> {
+    validate_reference_kinds(scene_id, prepared, |reference, _| {
+        let actual = source
+            .ok_or(AssetError::MissingRuntimeSource)?
+            .backend()
+            .product_kind(reference)?;
+        actual.ok_or_else(|| {
+            if reference.is_primary() {
+                AssetError::UnknownRuntimeKind(reference.source_id()).into()
+            } else {
+                AssetError::UnknownRuntimeProductKind(reference).into()
+            }
+        })
+    })
+}
+
+fn validate_reference_kinds(
+    scene_id: AssetId,
+    prepared: &PreparedScene<'_>,
+    mut actual_kind: impl FnMut(AssetProductRef, NpakEntryKind) -> Result<NpakEntryKind, SceneError>,
+) -> Result<(), SceneError> {
     for (entity, sprite) in prepared.sprite_sources() {
         for (field, id, expected) in [
             ("image", sprite.image, NpakEntryKind::Image),
             ("material", sprite.material, NpakEntryKind::Material),
         ] {
             let Some(id) = id else { continue };
-            let actual = dependency_kind(source, id)?;
+            let actual = actual_kind(AssetProductRef::primary(id), expected)?;
             if actual != expected {
                 return Err(SceneError::SpriteAssetKindMismatch {
                     scene_id,
@@ -348,11 +440,7 @@ fn validate_asset_references(
             }
         }
         if let Some(reference) = sprite.normal_map {
-            let actual = source
-                .ok_or(AssetError::MissingRuntimeSource)?
-                .backend()
-                .product_kind(reference)?
-                .ok_or(AssetError::UnknownRuntimeProductKind(reference))?;
+            let actual = actual_kind(reference, NpakEntryKind::Image)?;
             if actual != NpakEntryKind::Image {
                 return Err(SceneError::SpriteAssetKindMismatch {
                     scene_id,
@@ -367,7 +455,7 @@ fn validate_asset_references(
     }
     for clip in prepared.audio_clips() {
         let (entity, id) = clip?;
-        let actual = dependency_kind(source, id)?;
+        let actual = actual_kind(AssetProductRef::primary(id), NpakEntryKind::Audio)?;
         if actual != NpakEntryKind::Audio {
             return Err(SceneError::AudioClipAssetKindMismatch {
                 scene_id,
@@ -383,7 +471,10 @@ fn validate_asset_references(
             entity,
             source,
         })?;
-        let actual = dependency_kind(source, map.tileset)?;
+        let actual = actual_kind(
+            AssetProductRef::primary(map.tileset),
+            NpakEntryKind::TileSet,
+        )?;
         if actual != NpakEntryKind::TileSet {
             return Err(SceneError::TileSetAssetKindMismatch {
                 scene_id,
@@ -414,7 +505,7 @@ fn validate_asset_references(
             )
         });
     for (entity, component, id, expected) in property.chain(sprite) {
-        let actual = dependency_kind(source, id)?;
+        let actual = actual_kind(AssetProductRef::primary(id), expected)?;
         if actual != expected {
             return Err(SceneError::AnimationAssetKindMismatch {
                 scene_id,
@@ -428,11 +519,7 @@ fn validate_asset_references(
     }
     for row in prepared.rows() {
         for (field, reference, expected) in row.asset_links_3d() {
-            let actual = source
-                .ok_or(AssetError::MissingRuntimeSource)?
-                .backend()
-                .product_kind(reference)?
-                .ok_or(AssetError::UnknownRuntimeProductKind(reference))?;
+            let actual = actual_kind(reference, expected)?;
             if actual != expected {
                 return Err(SceneError::Scene3dAssetKindMismatch {
                     scene_id,
@@ -446,17 +533,6 @@ fn validate_asset_references(
         }
     }
     Ok(())
-}
-
-fn dependency_kind(
-    source: Option<&RuntimeAssetSource>,
-    id: AssetId,
-) -> Result<NpakEntryKind, SceneError> {
-    source
-        .ok_or(AssetError::MissingRuntimeSource)?
-        .backend()
-        .product_kind(AssetProductRef::primary(id))?
-        .ok_or_else(|| AssetError::UnknownRuntimeKind(id).into())
 }
 
 type SceneDependencyValidator =
@@ -499,12 +575,11 @@ impl RegisterSceneComponent for App {
         if registry.native.contains::<T>() {
             return Ok(self);
         }
-        let mut native = registry.native.clone();
+        let mut native = (*registry.native).clone();
         native.register::<T>()?;
-        #[cfg(feature = "cook")]
-        let shared = registry.loader.schemas.clone();
-        #[cfg(feature = "cook")]
-        let mut schemas = shared
+        let native = Arc::new(native);
+        let shared = Arc::clone(&registry.loader.codecs);
+        let mut codecs = shared
             .write()
             .map_err(|_| SceneAssetError::SchemaUnavailable)?;
         let matching_schema =
@@ -523,12 +598,13 @@ impl RegisterSceneComponent for App {
         }
         #[cfg(feature = "cook")]
         {
-            *schemas = Arc::new(
+            codecs.authoring = Arc::new(
                 nara_reflect::component_registry(self.world())
                     .ok_or(nara_reflect::SchemaRegistrationError::MissingRegistry)?
                     .clone(),
             );
         }
+        codecs.native = Some(Arc::clone(&native));
         self.world_mut()?.resource_mut::<SceneRegistry>().native = native;
         Ok(self)
     }
@@ -560,7 +636,14 @@ impl Plugin for ScenePlugin {
                 plugin: SCENE_PLUGIN_ID,
                 message: error.to_string(),
             })?;
-        let loader = SceneAssetLoader::default();
+        let native = Arc::new(native);
+        let loader = SceneAssetLoader {
+            codecs: Arc::new(RwLock::new(SceneCodecs {
+                native: Some(Arc::clone(&native)),
+                #[cfg(feature = "cook")]
+                authoring: Arc::default(),
+            })),
+        };
         app.ensure_schema::<crate::Tags>()
             .and_then(|app| app.ensure_schema::<crate::Spline2d>())
             .and_then(|app| app.ensure_schema::<crate::Spline3d>())
@@ -579,15 +662,10 @@ impl Plugin for ScenePlugin {
             })?;
         app.register_asset_loader(loader.clone())?
             .register_asset_loader(PrefabAssetLoader {
-                #[cfg(feature = "cook")]
                 source: loader.clone(),
             })?
             .register_asset_loader(nara_asset::tilemap::TileSetLoader)?
-            .insert_resource(SceneRegistry {
-                native,
-                #[cfg(feature = "cook")]
-                loader,
-            })?
+            .insert_resource(SceneRegistry { native, loader })?
             .init_resource::<SceneManager>()?;
         let transitions = app
             .world()

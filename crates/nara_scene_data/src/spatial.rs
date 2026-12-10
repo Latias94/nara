@@ -15,8 +15,8 @@ pub use bevy_ecs::hierarchy::{ChildOf, Children};
 pub use frustum::{Frustum, ViewVisibility};
 pub use large_world::{
     FloatingOrigin3d, FloatingOriginSettings3d, StreamingSource3d, StreamingVolume3d,
-    StreamingVolumeShape3d, WorldOriginOffset3d, WorldPartitionCell, WorldPartitionCellSource,
-    WorldPartitionGrid, WorldPartitionGridSource,
+    StreamingVolumeShape3d, WorldOriginOffset3d, WorldPartitionBounds3d, WorldPartitionCell,
+    WorldPartitionCellSource, WorldPartitionGrid, WorldPartitionGridSource,
 };
 pub use morph_weights3d::MorphWeights3d;
 pub use nara_core::{Aabb3d, BoundingSphere};
@@ -25,8 +25,8 @@ pub use plugin::{
     SpatialSet,
 };
 pub use propagation::{
-    SpatialPropagation, SpatialPropagation3d, propagate_spatial, propagate_spatial_3d,
-    register_spatial, register_spatial_3d,
+    SpatialPropagation, SpatialPropagation3d, has_valid_spatial_ancestry_3d, propagate_spatial,
+    propagate_spatial_3d, register_spatial, register_spatial_3d,
 };
 pub use transform3d::{GlobalTransform3d, Transform3d};
 

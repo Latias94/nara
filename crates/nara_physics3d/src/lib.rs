@@ -24,7 +24,10 @@ mod simulation;
 pub mod stateless;
 pub mod vehicle;
 
-use bevy_ecs::prelude::{Component, Entity, IntoScheduleConfigs, SystemSet};
+use bevy_ecs::{
+    prelude::{Component, Entity, IntoScheduleConfigs, SystemSet},
+    system::{ParamBuilder, SystemParamBuilder},
+};
 use nara_app::{
     App, CoreStage, FixedUpdateSet, Plugin, PluginCategory, PluginDeclaration, PluginError,
     PluginId,
@@ -143,9 +146,25 @@ impl Plugin for Physics3dPlugin {
                         .in_set(Physics3dSet::DriveCharacters),
                     (
                         propagate_physics_spatial,
-                        authored::hydrate_colliders,
+                        (
+                            ParamBuilder,
+                            ParamBuilder,
+                            ParamBuilder,
+                            simulation::spatial_ancestors(),
+                            ParamBuilder,
+                        )
+                            .build_system(authored::hydrate_colliders),
                         simulation::collect_body_edits,
-                        simulation::step_physics,
+                        (
+                            ParamBuilder,
+                            ParamBuilder,
+                            simulation::spatial_ancestors(),
+                            ParamBuilder,
+                            ParamBuilder,
+                            ParamBuilder,
+                            ParamBuilder,
+                        )
+                            .build_system(simulation::step_physics),
                         simulation::write_back_dynamic_state,
                         vehicle::write_wheel_visuals,
                         propagate_physics_spatial,

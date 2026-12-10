@@ -1,36 +1,73 @@
-use bevy_ecs::{
-    entity_disabling::Disabled,
-    prelude::{Query, Res, ResMut},
-    query::Allow,
-};
-use nara_scene::{SpatialRoots3d, WorldOriginRebaseEvent};
+use bevy_ecs::prelude::{Local, Query, Res, ResMut};
+use nara_scene::{SpatialRoots3d, WorldOriginRebaseEvent, WorldOriginRebasePoses3d};
 use rapier3d::prelude::{
-    ActiveHooks, ImpulseJointSet, PairFilterContext, PhysicsHooks, PhysicsWorld, SolverFlags,
+    ActiveHooks, EventHandler, ImpulseJointSet, PairFilterContext, PhysicsHooks, PhysicsWorld,
+    SolverFlags,
 };
 
-use crate::{ExternalForceAtPoint3d, ExternalImpulseAtPoint3d, VehicleWheelState3d, native_vector};
+use crate::{
+    ExternalForceAtPoint3d, ExternalImpulseAtPoint3d, VehicleWheelState3d, native_vector,
+    scene_vector,
+};
 
-use super::PhysicsWorld3d;
+use super::{ContactMessages, PhysicsWorld3d, RapierEvents};
 
 pub(crate) fn rebase_physics(
     event: Res<WorldOriginRebaseEvent>,
+    rebased: Res<WorldOriginRebasePoses3d>,
     mut physics: ResMut<PhysicsWorld3d>,
     mut roots: SpatialRoots3d,
-    mut wheels: Query<&mut VehicleWheelState3d, Allow<Disabled>>,
-    mut forces: Query<&mut ExternalForceAtPoint3d, Allow<Disabled>>,
-    mut impulses: Query<&mut ExternalImpulseAtPoint3d, Allow<Disabled>>,
+    (mut wheels, mut forces, mut impulses): (
+        Query<&mut VehicleWheelState3d>,
+        Query<&mut ExternalForceAtPoint3d>,
+        Query<&mut ExternalImpulseAtPoint3d>,
+    ),
+    mut events: Local<RapierEvents>,
+    mut messages: ContactMessages<'_>,
 ) {
     let delta = -event.delta;
     let native_delta = native_vector(delta);
+    let exact_delta = delta.to_array().map(f64::from);
     let physics = &mut *physics;
-    for (entity, entry) in &mut physics.bodies {
-        if roots.contains(*entity) {
+    for (&entity, entry) in &mut physics.bodies {
+        if roots.contains(entity) {
             entry.pose.translate(delta);
+        }
+        let body = &mut physics.native.bodies[entry.handle];
+        let authored = entry.parented_position.as_mut().map(|position| {
+            let previous = position.rounded();
+            let rounding = rebased.root_translation_rounding(position.root, event.delta);
+            for ((axis, shift), rounding) in position
+                .translation
+                .iter_mut()
+                .zip(exact_delta)
+                .zip(rounding.to_array())
+            {
+                *axis += shift + f64::from(rounding);
+            }
+            let current = position.rounded();
+            (previous.as_dvec3(), current.as_dvec3())
+        });
+        let translate = |position| {
+            authored.map_or(position + native_delta, |(previous, current)| {
+                native_vector((scene_vector(position).as_dvec3() - previous + current).as_vec3())
+            })
+        };
+        let mut pose = *body.position();
+        let mut next = *body.next_position();
+        pose.translation = translate(pose.translation);
+        next.translation = translate(next.translation);
+        body.set_position(pose, false);
+        if body.is_kinematic() && next != pose {
+            let activation = *body.activation();
+            body.set_next_kinematic_position(next);
+            *body.activation_mut() = activation;
         }
     }
     for pair in physics.active_contacts.values_mut() {
         pair.point += delta;
     }
+    messages.rebase_points(delta);
     for mut wheel in &mut wheels {
         if let Some(contact) = &mut wheel.contact {
             contact.point += delta;
@@ -42,18 +79,6 @@ pub(crate) fn rebase_physics(
     for mut impulse in &mut impulses {
         impulse.point += delta;
     }
-    for (_, body) in physics.native.bodies.iter_mut() {
-        let mut pose = *body.position();
-        let mut next = *body.next_position();
-        pose.translation += native_delta;
-        next.translation += native_delta;
-        body.set_position(pose, false);
-        if body.is_kinematic() && next != pose {
-            let activation = *body.activation();
-            body.set_next_kinematic_position(next);
-            *body.activation_mut() = activation;
-        }
-    }
     for (_, collider) in physics.native.colliders.iter_mut() {
         if collider.parent().is_none() {
             let mut pose = *collider.position();
@@ -61,15 +86,16 @@ pub(crate) fn rebase_physics(
             collider.set_position(pose);
         }
     }
-    refresh_rebased_contacts(&mut physics.native);
+    refresh_rebased_contacts(&mut physics.native, events.handler());
+    events.publish(physics, &mut messages);
 }
 
-fn refresh_rebased_contacts(native: &mut PhysicsWorld) {
-    // Consume the uniform pose edits through the collision-only pipeline. An ordinary solver
+fn refresh_rebased_contacts(native: &mut PhysicsWorld, events: &dyn EventHandler) {
+    // Consume the rebased pose edits through the collision-only pipeline. An ordinary solver
     // step interprets edits to fixed joint anchors and resting colliders as moving supports.
     // The collision-only pipeline omits joints, so supply their contact filter for this pass.
     if native.impulse_joints.is_empty() {
-        native.detect_collisions(&(), &());
+        native.detect_collisions(&(), events);
         return;
     }
     let flags: Vec<_> = native
@@ -89,7 +115,7 @@ fn refresh_rebased_contacts(native: &mut PhysicsWorld) {
         &mut native.bodies,
         &mut native.colliders,
         &JointContactFilter(&native.impulse_joints),
-        &(),
+        events,
     );
     for (id, flags) in flags {
         native.colliders[id].set_active_hooks(flags);

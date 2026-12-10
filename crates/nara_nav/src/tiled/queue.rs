@@ -1,9 +1,9 @@
 use std::collections::{BTreeSet, HashMap};
 
-use glam::DVec2;
+use glam::{DVec2, DVec3, Vec3Swizzles};
 use rstar::{RTree, primitives::GeomWithData};
 
-use super::{NavTileBounds, NavTileConfig, NavTileCoord};
+use super::{NavTileBounds, NavTileConfig, NavTileCoord, grid::SourceBounds};
 
 /// Pending and running rebuilds for one mesh. A pending tile keeps its place across edits
 /// and stores one rectangle enclosing the footprints that changed in that tile.
@@ -15,6 +15,7 @@ pub struct DirtyNavTiles {
     fifo: BTreeSet<(u64, u64, NavTileCoord)>,
     delayed: BTreeSet<(u64, NavTileCoord)>,
     frame: u64,
+    source_to_local: DVec3,
 }
 
 type ReadyTile = GeomWithData<[f64; 2], (u64, NavTileCoord)>;
@@ -23,7 +24,9 @@ type ReadyTile = GeomWithData<[f64; 2], (u64, NavTileCoord)>;
 pub(super) struct PendingTile {
     pub(super) epoch: u64,
     pub(super) generation: u64,
-    footprint: Option<NavTileBounds>,
+    pub(super) local_to_source: DVec3,
+    footprint: Option<SourceBounds>,
+    local_footprint: Option<NavTileBounds>,
     sequence: u64,
     enqueued_at: u64,
     ready_at: u64,
@@ -31,22 +34,19 @@ pub(super) struct PendingTile {
 }
 
 impl PendingTile {
-    pub(super) fn translate_origin(&mut self, delta: DVec2) {
-        self.footprint = self.footprint.map(|bounds| bounds.translated(delta));
+    fn present_footprint(&mut self, source_to_local: DVec3) {
+        self.local_footprint = self
+            .footprint
+            .map(|bounds| bounds.local(source_to_local.xz()));
     }
 }
 
 impl DirtyNavTiles {
-    pub(super) fn translate_origin(&mut self, delta: DVec2, config: NavTileConfig) {
+    pub(super) fn set_source_to_local(&mut self, translation: DVec3) {
+        self.source_to_local = translation;
         for pending in self.pending.values_mut() {
-            pending.translate_origin(delta);
+            pending.present_footprint(translation);
         }
-        self.priority = RTree::bulk_load(
-            self.fifo
-                .iter()
-                .filter_map(|&(_, _, coord)| Self::indexed(config, coord, self.pending[&coord]))
-                .collect(),
-        );
     }
 
     #[must_use]
@@ -61,7 +61,7 @@ impl DirtyNavTiles {
     pub fn footprint(&self, coord: NavTileCoord) -> &[NavTileBounds] {
         self.pending
             .get(&coord)
-            .map_or(&[], |entry| entry.footprint.as_slice())
+            .map_or(&[], |entry| entry.local_footprint.as_slice())
     }
 
     #[must_use]
@@ -88,27 +88,29 @@ impl DirtyNavTiles {
         config: NavTileConfig,
         epoch: u64,
         generation: u64,
-        footprint: Option<NavTileBounds>,
+        footprint: Option<SourceBounds>,
     ) {
         if let Some(entry) = self.pending.get_mut(&coord) {
             entry.generation = generation;
+            entry.local_to_source = -self.source_to_local;
             if let Some(rect) = footprint {
-                entry.footprint = Some(entry.footprint.map_or(rect, |old| NavTileBounds {
-                    min: old.min.min(rect.min),
-                    max: old.max.max(rect.max),
-                }));
+                entry.footprint = Some(entry.footprint.map_or(rect, |old| old.union(rect)));
+                entry.present_footprint(self.source_to_local);
             }
             return;
         }
-        let entry = PendingTile {
+        let mut entry = PendingTile {
             epoch,
             generation,
+            local_to_source: -self.source_to_local,
             footprint,
+            local_footprint: None,
             sequence: generation,
             enqueued_at: self.frame,
             ready_at: self.frame,
             retries: 0,
         };
+        entry.present_footprint(self.source_to_local);
         self.pending.insert(coord, entry);
         if !self.running.contains_key(&coord) {
             self.ready(coord, config, entry);
@@ -185,6 +187,7 @@ impl DirtyNavTiles {
         } else if retry {
             entry.ready_at = self.frame + (1 << entry.retries.min(6));
             entry.retries = entry.retries.saturating_add(1);
+            entry.present_footprint(self.source_to_local);
             self.pending.insert(coord, entry);
             self.delayed.insert((entry.ready_at, coord));
         }

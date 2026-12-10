@@ -167,6 +167,7 @@ impl SceneDependencies {
                 .required
                 .get_mut(&reference)
                 .expect("tracked dependency");
+            requirement.validate_snapshot(world, scene_id, reference)?;
             if !requirement.advance(
                 world,
                 reference,
@@ -200,7 +201,6 @@ impl SceneDependencies {
 
     pub(super) fn validate_ready(&self, world: &World) -> Result<(), SceneError> {
         let scene_id = self.root.source_id();
-        let graph = world.resource::<AssetServer>().dependency_graph();
         for (&reference, requirement) in &self.required {
             validate_kind(world, reference, requirement.expected)?;
             if requirement.skipped.is_some() {
@@ -222,26 +222,15 @@ impl SceneDependencies {
                     reference,
                 });
             }
-            let current = graph
-                .dependencies_of(reference)
-                .iter()
-                .filter(|edge| edge.kind.is_required());
-            let slot_changed = requirement.handle.is_some_and(|handle| {
-                runtime_asset_slot_revision(world, handle) != requirement.slot_revision
-            });
-            if slot_changed
-                || !requirement
-                    .expanded
-                    .as_ref()
-                    .is_some_and(|edges| edges.iter().eq(current))
-            {
-                return Err(SceneError::DependencyChanged {
-                    scene_id,
-                    reference,
-                });
-            }
+            requirement.validate_snapshot(world, scene_id, reference)?;
         }
         Ok(())
+    }
+
+    pub(super) fn handles(&self) -> impl Iterator<Item = AssetHandleId> + '_ {
+        self.required
+            .values()
+            .filter_map(|requirement| requirement.handle)
     }
 
     pub(super) fn take_lease(&mut self, world: &World) -> SceneLease {
@@ -295,6 +284,36 @@ impl SceneLease {
 }
 
 impl Requirement {
+    fn validate_snapshot(
+        &self,
+        world: &World,
+        scene_id: AssetId,
+        reference: AssetProductRef,
+    ) -> Result<(), SceneError> {
+        let Some(edges) = &self.expanded else {
+            return Ok(());
+        };
+        let slot_changed =
+            self.handle
+                .zip(self.slot_revision.as_ref())
+                .is_some_and(|(handle, slot)| {
+                    runtime_asset_slot_revision(world, handle).as_ref() != Some(slot)
+                });
+        let graph = world.resource::<AssetServer>().dependency_graph();
+        let current = graph
+            .dependencies_of(reference)
+            .iter()
+            .filter(|edge| edge.kind.is_required());
+        if slot_changed || !edges.iter().eq(current) {
+            Err(SceneError::DependencyChanged {
+                scene_id,
+                reference,
+            })
+        } else {
+            Ok(())
+        }
+    }
+
     fn advance(
         &mut self,
         world: &mut World,

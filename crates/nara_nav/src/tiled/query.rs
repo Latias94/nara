@@ -81,23 +81,7 @@ pub(crate) struct SurfaceStep {
     pub(crate) max_snap_distance: f32,
 }
 
-impl CorridorCursor {
-    pub(crate) fn translate_origin(&mut self, delta: Vec3) {
-        if let Some(crossing) = &mut self.crossing {
-            *crossing += delta.as_dvec3().xz();
-        }
-    }
-}
-
 impl TiledCorridor {
-    pub(crate) fn translate_origin(&mut self, delta: DVec3) {
-        for portal in &mut self.portals {
-            for point in portal.outgoing.iter_mut().chain(&mut portal.incoming) {
-                *point += delta;
-            }
-        }
-    }
-
     pub(crate) fn at_goal(&self, cursor: CorridorCursor) -> bool {
         cursor.face + 1 == self.faces.len() && cursor.crossing.is_none()
     }
@@ -141,8 +125,13 @@ impl TiledNavMesh3d {
         max_distance: f32,
         filter: &NavQueryFilter,
     ) -> Option<Vec3> {
-        self.project(point, max_distance, filter, true)
-            .map(|point| point.position.as_vec3())
+        self.project(
+            point.as_dvec3() - self.source_to_local,
+            max_distance,
+            filter,
+            true,
+        )
+        .map(|point| self.local_point(point.position))
     }
 
     /// Searches the stitched portals and pulls a height-aware path through the corridor.
@@ -170,6 +159,8 @@ impl TiledNavMesh3d {
         filter: &NavQueryFilter,
         mut watch: Option<&mut SearchWatch>,
     ) -> Option<NavPath3d> {
+        let start = start.as_dvec3() - self.source_to_local;
+        let goal = goal.as_dvec3() - self.source_to_local;
         if let Some(watch) = &mut watch {
             watch.endpoints =
                 [start, goal].map(|point| self.projection_range(point, max_snap_distance));
@@ -301,12 +292,17 @@ impl TiledNavMesh3d {
         let Some(origin) = self.vertical_projection(start.as_dvec3(), filter) else {
             return TiledNavRaycastOutcome::NoSurface;
         };
-        let result = self.trace(origin, end.as_dvec3().xz(), filter, None);
+        let result = self.trace(
+            origin,
+            (end.as_dvec3() - self.source_to_local).xz(),
+            filter,
+            None,
+        );
         if result.fraction == 1.0 {
             TiledNavRaycastOutcome::Clear
         } else {
             TiledNavRaycastOutcome::Hit(TiledNavRaycastHit {
-                point: result.hit.position.as_vec3(),
+                point: self.local_point(result.hit.position),
                 t: result.fraction as f32,
                 tile: result.hit.face.tile,
                 triangle: result.hit.face.triangle,
@@ -339,7 +335,7 @@ impl TiledNavMesh3d {
         step: SurfaceStep,
     ) -> Option<(Vec3, CorridorCursor)> {
         let corridor = path.tiled_corridor()?;
-        let start = start.as_dvec3();
+        let start = start.as_dvec3() - self.source_to_local;
         let mut position = start;
         let mut budget = step.distance;
         let maximum_snap = f64::from(step.max_snap_distance);
@@ -347,7 +343,10 @@ impl TiledNavMesh3d {
             maximum_snap.is_finite()
                 && maximum_snap >= 0.0
                 && (position.distance(anchor) <= maximum_snap
-                    || (position - anchor).abs().cmple(rounding_3d(position)).all())
+                    || (position - anchor)
+                        .abs()
+                        .cmple(rounding_3d(position + self.source_to_local))
+                        .all())
         };
         if let Some(crossing) = cursor.crossing {
             let portal = corridor.portals[cursor.face];
@@ -363,34 +362,35 @@ impl TiledNavMesh3d {
             if !advance(&mut position, anchor, &mut budget)
                 || !advance(&mut position, incoming, &mut budget)
             {
-                return Some((position.as_vec3(), cursor));
+                return Some((self.local_point(position), cursor));
             }
             cursor.face += 1;
             cursor.crossing = None;
-            return Some((position.as_vec3(), cursor));
+            return Some((self.local_point(position), cursor));
         }
 
         let triangle = self.triangle(corridor.faces[cursor.face].0);
+        let rounding = rounding_3d(position + self.source_to_local);
         let anchor = triangle
-            .vertical_point(position.xz())
+            .vertical_point(position.xz(), rounding.xz())
             .unwrap_or_else(|| triangle.closest(position));
         let rounded = (position - anchor)
             .abs()
-            .cmple(rounding_3d(position).with_y(triangle.height_rounding(position)))
+            .cmple(rounding.with_y(triangle.height_rounding(rounding)))
             .all();
         if !rounded && !snap(position, anchor) {
             return None;
         }
         if !rounded {
             advance(&mut position, anchor, &mut budget);
-            return Some((position.as_vec3(), cursor));
+            return Some((self.local_point(position), cursor));
         }
         if !advance(&mut position, anchor, &mut budget) {
-            return Some((position.as_vec3(), cursor));
+            return Some((self.local_point(position), cursor));
         }
 
         let origin = position.xz();
-        let end = step.end;
+        let end = step.end - self.source_to_local.xz();
         let direction = end - origin;
         let tolerance = trace_tolerance(origin, end);
         let fraction_tolerance = tolerance / direction.length().max(tolerance);
@@ -423,9 +423,9 @@ impl TiledNavMesh3d {
                 break;
             }
             if outgoing != incoming {
-                if (step.target - outgoing)
+                if (step.target - (outgoing + self.source_to_local))
                     .abs()
-                    .cmple(rounding_3d(outgoing))
+                    .cmple(rounding_3d(outgoing + self.source_to_local))
                     .all()
                 {
                     break;
@@ -438,7 +438,11 @@ impl TiledNavMesh3d {
             cursor.face += 1;
             entry = fraction;
         }
-        Some((position.as_vec3(), cursor))
+        Some((self.local_point(position), cursor))
+    }
+
+    fn local_point(&self, point: DVec3) -> Vec3 {
+        (point + self.source_to_local).as_vec3()
     }
 
     fn triangle(&self, face: FaceId) -> SurfaceTriangle {
@@ -447,14 +451,13 @@ impl TiledNavMesh3d {
 
     fn project(
         &self,
-        point: Vec3,
+        point: DVec3,
         distance: f32,
         filter: &NavQueryFilter,
         allowed_only: bool,
     ) -> Option<Projection> {
-        let world = point.as_dvec3();
         let range = self.projection_range(point, distance)?;
-        self.best_projection(world, range, filter, |coord| {
+        self.best_projection(point, range, filter, |coord| {
             let tile = self.tile(coord)?;
             tile.mesh.surface_index().project(point, distance, |id| {
                 let allowed = self.walkable(
@@ -469,24 +472,23 @@ impl TiledNavMesh3d {
         })
     }
 
-    fn projection_range(&self, point: Vec3, distance: f32) -> Option<TileRange> {
+    fn projection_range(&self, point: DVec3, distance: f32) -> Option<TileRange> {
         if !point.is_finite() || !distance.is_finite() || distance < 0.0 {
             return None;
         }
-        let xz = point.as_dvec3().xz();
+        let xz = point.xz();
         let radius = DVec2::splat(f64::from(distance));
-        self.config.overlapping(xz - radius, xz + radius)
+        self.source_config.overlapping(xz - radius, xz + radius)
     }
 
     fn goal_faces(
         &self,
-        goal: Vec3,
+        point: DVec3,
         distance: f32,
         filter: &NavQueryFilter,
     ) -> Option<Vec<Projection>> {
-        let point = goal.as_dvec3();
-        let range = self.projection_range(goal, distance)?;
-        let primary = self.project(goal, distance, filter, false)?;
+        let range = self.projection_range(point, distance)?;
+        let primary = self.project(point, distance, filter, false)?;
         if !self.walkable(primary.face, filter) {
             return None;
         }
@@ -517,16 +519,21 @@ impl TiledNavMesh3d {
         Some(goals)
     }
 
-    fn vertical_projection(&self, point: DVec3, filter: &NavQueryFilter) -> Option<Projection> {
-        let tolerance = horizontal_rounding(point.xz());
+    fn vertical_projection(
+        &self,
+        local_point: DVec3,
+        filter: &NavQueryFilter,
+    ) -> Option<Projection> {
+        let tolerance = horizontal_rounding(local_point.xz());
+        let point = local_point - self.source_to_local;
         let range = self
-            .config
+            .source_config
             .overlapping(point.xz() - tolerance, point.xz() + tolerance)?;
         self.best_projection(point, range, filter, |coord| {
             self.tile(coord)?
                 .mesh
                 .surface_index()
-                .vertical_projection(point, |id| {
+                .vertical_projection(point, tolerance, |id| {
                     self.walkable(
                         FaceId {
                             tile: coord,
@@ -639,6 +646,7 @@ impl TiledNavMesh3d {
         let points = funnel::pull(&portals, start.position, goal.position);
         NavPath3d::tiled(
             points,
+            self.source_to_local,
             Arc::clone(&self.identity),
             stamps,
             TiledCorridor { faces, portals },

@@ -3,9 +3,13 @@ use std::{
     collections::{BTreeMap, BTreeSet},
 };
 
-use bevy_ecs::prelude::{Entity, Messages, Query};
+use bevy_ecs::{
+    prelude::{Entity, Messages, Query, Res},
+    system::SystemParam,
+};
 use nara_core::Vec3;
 use nara_physics::{AreaOverlaps, AreaProperty, submerged_fraction};
+use nara_scene::WorldOriginOffset3d;
 use rapier3d::{
     math::Pose,
     parry::query::intersection_test,
@@ -22,7 +26,19 @@ use crate::{
     PhysicsArea3d, PhysicsAreaEvent3d, PhysicsError, PointGravity3d, native_vector, scene_vector,
 };
 
-pub(super) type AreaInputs<'w, 's> = Query<'w, 's, (Entity, &'static PhysicsArea3d)>;
+#[derive(SystemParam)]
+pub(crate) struct AreaInputs<'w, 's> {
+    areas: Query<'w, 's, (Entity, &'static PhysicsArea3d)>,
+    origin: Option<Res<'w, WorldOriginOffset3d>>,
+}
+
+impl AreaInputs<'_, '_> {
+    pub(super) fn origin_y(&self) -> f64 {
+        self.origin
+            .as_deref()
+            .map_or(0.0, |origin| origin.accumulated_offset[1])
+    }
+}
 
 #[derive(Default)]
 pub(super) struct AreaState {
@@ -45,7 +61,7 @@ impl PhysicsWorld3d {
     pub(super) fn active_areas<'a>(&mut self, inputs: &'a AreaInputs) -> Vec<ActiveArea<'a>> {
         self.areas.errors.clear();
         let mut areas = Vec::new();
-        for (entity, settings) in inputs.iter() {
+        for (entity, settings) in &inputs.areas {
             if !settings.is_valid() {
                 self.areas
                     .errors
@@ -79,6 +95,7 @@ impl PhysicsWorld3d {
     pub(super) fn apply_areas(
         &mut self,
         active: &[ActiveArea<'_>],
+        origin_y: f64,
         messages: &mut Messages<PhysicsAreaEvent3d>,
     ) {
         if active.is_empty() {
@@ -93,9 +110,15 @@ impl PhysicsWorld3d {
             let collider = &self.native.colliders[collider];
             let body = &self.native.bodies[entry.handle];
             let authored = BodyForces::read(body);
-            let Some(effect) =
-                resolve_effects(&self.native, body, collider, bounds, &areas, authored)
-            else {
+            let Some(effect) = resolve_effects(
+                &self.native,
+                body,
+                collider,
+                bounds,
+                &areas,
+                authored,
+                origin_y,
+            ) else {
                 self.areas
                     .errors
                     .insert(entity, PhysicsError::InvalidAreaEffect);
@@ -267,6 +290,7 @@ fn resolve_effects(
     body_bounds: Aabb,
     areas: &[&ActiveArea<'_>],
     authored: BodyForces,
+    origin_y: f64,
 ) -> Option<BodyForces> {
     let mut gravity = AreaProperty::default();
     let mut linear = AreaProperty::default();
@@ -304,13 +328,16 @@ fn resolve_effects(
         }
         wind += settings.wind_acceleration.as_dvec3();
         if let Some(fluid) = settings.buoyancy {
-            let surface = fluid.surface_y.unwrap_or_else(|| {
-                collider
-                    .shape()
-                    .compute_aabb(&collider_pose(&native.bodies, collider))
-                    .maxs
-                    .y
-            });
+            let surface = fluid.surface_y.map_or_else(
+                || {
+                    collider
+                        .shape()
+                        .compute_aabb(&collider_pose(&native.bodies, collider))
+                        .maxs
+                        .y
+                },
+                |absolute_y| (f64::from(absolute_y) - origin_y) as f32,
+            );
             let fraction = submerged_fraction(body_bounds.mins.y, body_bounds.maxs.y, surface);
             submerged_density += f64::from(fluid.fluid_density) * fraction;
             linear_drag += f64::from(fluid.linear_drag) * fraction;

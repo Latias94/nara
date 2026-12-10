@@ -15,19 +15,19 @@ use bevy_ecs::{
 };
 use nara_app::{App, CoreStage};
 use nara_asset::{
-    AssetAppExt, AssetEvents, AssetLoadContext, AssetLoadSet, AssetLoader, AssetPlugin,
-    AssetProductRef, AssetRef, AssetServer, AssetStates, Assets, ImportedProductId,
-    RuntimeAssetMode, RuntimeAssetSource,
+    AssetAppExt, AssetDependencyEdge, AssetDependencyKind, AssetEventKind, AssetEvents,
+    AssetLoadContext, AssetLoadSet, AssetLoader, AssetPlugin, AssetProductRef, AssetRef,
+    AssetServer, AssetStates, Assets, ImportedProductId, RuntimeAssetMode, RuntimeAssetSource,
     cooked::{NpakArchive, NpakCompression, NpakEntryKind, NpakInput, encode_npak},
-    load_asset_sync,
+    load_asset_sync, reload_asset_product_sync,
     source::{MemoryAssetSource, asset_id_path, asset_product_path},
 };
 use nara_core::AssetId;
 use nara_reflect::{ComponentRegistryPlugin, ComponentSchemaCatalog, Schema};
 use nara_scene::{
-    LiveEntityAddress, Name, RegisterSceneComponent, SceneAsset, SceneError, SceneEvent,
-    SceneInstanceId, SceneLoadProgress, SceneLoadState, SceneManager, SceneMember, ScenePlugin,
-    ScenePreloadId, SceneRegistry, SceneSpawnOptions, SceneUpdateSet,
+    LiveEntityAddress, Name, PrefabAsset, RegisterSceneComponent, SceneAsset, SceneError,
+    SceneEvent, SceneInstanceId, SceneLoadProgress, SceneLoadState, SceneManager, SceneMember,
+    ScenePlugin, ScenePreloadId, SceneRegistry, SceneSpawnOptions, SceneUpdateSet,
     authoring::{SceneDocument, SceneEntity, SpriteSource},
     cook::{cook_flattened_scene, cook_scene},
     cooked::{CookedSceneError, UnknownComponentPolicy},
@@ -463,6 +463,93 @@ fn scene_revision_changes_and_dependency_evictions_stale_ready_preloads() {
 }
 
 #[test]
+fn expanded_dependency_changes_stale_an_unfinished_preload() {
+    let scene = SECOND.parse().unwrap();
+    let scene_ref = AssetProductRef::primary(scene);
+    let image = IMAGE.parse().unwrap();
+    let image_ref = AssetProductRef::primary(image);
+    let old_leaf =
+        AssetProductRef::primary("0193f100-2222-7000-8000-000000000016".parse().unwrap());
+    let new_leaf =
+        AssetProductRef::primary("0193f100-2222-7000-8000-000000000017".parse().unwrap());
+    let set_leaf = |world: &mut World, leaf| {
+        world.resource_mut::<AssetServer>().set_dependencies(
+            image_ref,
+            [AssetDependencyEdge::new(
+                leaf,
+                Some(NpakEntryKind::Image),
+                AssetDependencyKind::Hard,
+            )],
+        );
+    };
+    let cooked = cook_flattened_scene(&document(2, Some(image)), &schemas()).unwrap();
+    for replace_slot in [false, true] {
+        let mut files = MemoryAssetSource::new();
+        files
+            .insert(&asset_product_path(scene_ref), cooked.bytes.as_slice())
+            .unwrap();
+        for reference in [image_ref, old_leaf, new_leaf] {
+            files
+                .insert(&asset_product_path(reference), b"pixel")
+                .unwrap();
+        }
+        let mut app = app(RuntimeAssetSource::from_memory_products(
+            RuntimeAssetMode::Cooked,
+            files,
+            [
+                (scene_ref, NpakEntryKind::Scene),
+                (image_ref, NpakEntryKind::Image),
+                (old_leaf, NpakEntryKind::Image),
+                (new_leaf, NpakEntryKind::Image),
+            ],
+        ));
+        let world = app.world_mut().unwrap();
+        load_asset_sync::<SceneAsset>(world, scene).unwrap();
+        let handle = load_asset_sync::<Vec<u8>>(world, image).unwrap();
+        set_leaf(world, old_leaf);
+        let stale = world.resource_mut::<SceneManager>().preload_scene(scene);
+        app.update_with_delta(Duration::ZERO).unwrap();
+        assert_eq!(
+            app.world()
+                .resource::<SceneManager>()
+                .preload_progress(stale),
+            Some(&SceneLoadProgress::LoadingDependencies {
+                loaded: 1,
+                total: 2
+            })
+        );
+
+        let world = app.world_mut().unwrap();
+        if replace_slot {
+            world
+                .resource_mut::<Assets<Vec<u8>>>()
+                .insert(handle, b"edited".to_vec());
+        } else {
+            set_leaf(world, new_leaf);
+        }
+        assert_eq!(settle_preload(&mut app, stale), SceneLoadProgress::Stale);
+
+        let world = app.world_mut().unwrap();
+        set_leaf(world, new_leaf);
+        let fresh = world.resource_mut::<SceneManager>().preload_scene(scene);
+        assert_eq!(settle_preload(&mut app, fresh), SceneLoadProgress::Ready);
+        let instance = app
+            .world_mut()
+            .unwrap()
+            .resource_mut::<SceneManager>()
+            .add_preloaded_scene(fresh)
+            .unwrap();
+        assert_eq!(settle(&mut app, instance), SceneLoadState::Ready);
+        let lease = app
+            .world()
+            .resource::<SceneManager>()
+            .asset_lease(instance)
+            .unwrap();
+        assert_eq!(lease.products(), [scene_ref, image_ref, new_leaf]);
+    }
+}
+
+#[test]
 fn switch_commits_after_preload_and_keeps_original_roots_and_independent_scenes() {
     let mut app = app(pack(true));
     let original = switch_scene_sync(app.world_mut().unwrap(), FIRST.parse().unwrap()).unwrap();
@@ -818,6 +905,179 @@ fn wrong_sprite_asset_kind_keeps_the_main_instance() {
         assert_eq!(world.resource::<SceneManager>().main_instance(), Some(main));
         assert_eq!(world.get::<Sector>(root), Some(&Sector { number: 1 }));
     }
+}
+
+fn sprite_document(kind: &str, image: Option<&str>) -> String {
+    let image = image.map_or_else(String::new, |image| format!(r#"image: "{image}""#));
+    format!(
+        r#"{kind}(version: 1, id: "{FIRST}", entities: [
+        (id: "4f99b200-2a5e-4872-8d3d-000000000001", name: "Sprite", components: {{
+            "nara.SpriteSource": (size: (16.0, 16.0), {image})
+        }})
+    ])"#
+    )
+}
+
+#[test]
+fn reload_rejects_a_typed_link_to_the_candidate_itself_and_keeps_the_usable_version() {
+    fn check<T: nara_asset::Asset + Clone>(
+        kind: NpakEntryKind,
+        document_kind: &str,
+        bytes: fn(&T) -> &[u8],
+    ) {
+        let id = FIRST.parse().unwrap();
+        let image = IMAGE.parse().unwrap();
+        let reference = AssetProductRef::primary(id);
+        let source = |sprite| {
+            let mut files = MemoryAssetSource::new();
+            files
+                .insert(
+                    &asset_id_path(id),
+                    sprite_document(document_kind, sprite).into_bytes(),
+                )
+                .unwrap();
+            files.insert(&asset_id_path(image), b"pixel").unwrap();
+            RuntimeAssetSource::from_memory_with_kinds(
+                RuntimeAssetMode::Source,
+                files,
+                [(id, kind), (image, NpakEntryKind::Image)],
+            )
+        };
+        let mut app = app(source(None));
+        let world = app.world_mut().unwrap();
+        let handle = load_asset_sync::<T>(world, id).unwrap();
+        let published = world.resource::<Assets<T>>().get(handle).unwrap().clone();
+        let version = world
+            .resource::<AssetStates>()
+            .version(handle.id())
+            .unwrap();
+
+        app.set_asset_source(source(Some(FIRST))).unwrap();
+        let world = app.world_mut().unwrap();
+        let error = reload_asset_product_sync::<T>(world, reference).unwrap_err();
+        assert!(error.to_string().contains("SpriteSource.image"));
+        let state = world.resource::<AssetStates>().state(handle.id()).unwrap();
+        assert_eq!(state.usable_version(), Some(version));
+        assert_eq!(
+            bytes(world.resource::<Assets<T>>().get(handle).unwrap()),
+            bytes(&published)
+        );
+        assert!(world.resource::<AssetEvents>().iter().any(|event| {
+            event.id() == handle.id()
+                && event.kind() == AssetEventKind::ReloadFailed
+                && event.version() == version
+        }));
+
+        app.set_asset_source(source(Some(IMAGE))).unwrap();
+        let world = app.world_mut().unwrap();
+        assert_eq!(
+            reload_asset_product_sync::<T>(world, reference).unwrap(),
+            handle
+        );
+        assert!(
+            world
+                .resource::<AssetStates>()
+                .version(handle.id())
+                .unwrap()
+                > version
+        );
+        assert_ne!(
+            bytes(world.resource::<Assets<T>>().get(handle).unwrap()),
+            bytes(&published)
+        );
+        assert_eq!(
+            world
+                .resource::<AssetServer>()
+                .dependency_graph()
+                .dependencies_of(reference),
+            [AssetDependencyEdge::new(
+                AssetProductRef::primary(image),
+                Some(NpakEntryKind::Image),
+                AssetDependencyKind::Hard,
+            )]
+        );
+    }
+
+    check(NpakEntryKind::Scene, "Scene", SceneAsset::bytes);
+    check(NpakEntryKind::Prefab, "Prefab", PrefabAsset::bytes);
+}
+
+#[cfg(any(unix, windows))]
+#[test]
+fn project_candidates_type_existing_links_before_publication() {
+    use std::fs;
+
+    use nara_asset::{
+        IMAGE_IMPORTER, PREFAB_IMPORTER, PROPERTY_ANIMATION_IMPORTER, SCENE_IMPORTER,
+        prepare_asset_product,
+    };
+    use nara_scene::{PrefabAssetLoader, SceneAssetLoader};
+
+    fn check<L: AssetLoader>(name: &str, importer: &str, kind: &str, loader: L) {
+        let directory = tempfile::tempdir().unwrap();
+        let assets = directory.path().join("assets");
+        fs::create_dir(&assets).unwrap();
+        let write = |name: &str, id, importer, text: &str| {
+            fs::write(assets.join(name), text).unwrap();
+            fs::write(
+                assets.join(format!("{name}.meta")),
+                format!(r#"(id: "{id}", importer: "{importer}", settings: ())"#),
+            )
+            .unwrap();
+        };
+        write("correct.png", IMAGE, IMAGE_IMPORTER, "pixel");
+        write(
+            "wrong.anim.ron",
+            MISSING,
+            PROPERTY_ANIMATION_IMPORTER,
+            "clip",
+        );
+        write(name, FIRST, importer, &sprite_document(kind, Some(IMAGE)));
+        let source = RuntimeAssetSource::from_project_dir(directory.path(), "assets").unwrap();
+        let reference = AssetProductRef::primary(FIRST.parse().unwrap());
+        let prepare = || prepare_asset_product(&source, reference, &loader);
+        assert_eq!(
+            prepare().unwrap().dependency_edges(),
+            [AssetDependencyEdge::new(
+                AssetProductRef::primary(IMAGE.parse().unwrap()),
+                Some(NpakEntryKind::Image),
+                AssetDependencyKind::Hard,
+            )]
+        );
+
+        fs::write(assets.join(name), sprite_document(kind, Some(MISSING))).unwrap();
+        let wrong = AssetProductRef::primary(MISSING.parse().unwrap());
+        assert_eq!(
+            source.backend().product_kind(wrong).unwrap(),
+            Some(NpakEntryKind::PropertyAnimation)
+        );
+        let result = prepare().and_then(|candidate| {
+            for edge in candidate.dependency_edges() {
+                source
+                    .backend()
+                    .probe_resident(edge.target, edge.expected_kind)?;
+            }
+            Ok(())
+        });
+        let error = result.unwrap_err().to_string();
+        assert!(
+            error.contains(MISSING) && error.contains("Image"),
+            "{error}"
+        );
+    }
+
+    check(
+        "entry.scene.ron",
+        SCENE_IMPORTER,
+        "Scene",
+        SceneAssetLoader::default(),
+    );
+    check(
+        "entry.prefab.ron",
+        PREFAB_IMPORTER,
+        "Prefab",
+        PrefabAssetLoader::default(),
+    );
 }
 
 #[test]

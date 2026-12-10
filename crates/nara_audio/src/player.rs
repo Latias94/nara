@@ -3,6 +3,7 @@ use std::time::Duration;
 use bevy_ecs::{
     lifecycle::HookContext,
     prelude::{Changed, Component, Entity, EntityEvent, Query, Res, ResMut, With, World},
+    schedule::{IntoScheduleConfigs, Schedules},
     system::{Commands, Local, SystemParam},
     world::DeferredWorld,
 };
@@ -10,9 +11,12 @@ use kira::{
     Panning, PlaybackRate, Tween,
     sound::{PlaybackState as KiraPlaybackState, static_sound::StaticSoundHandle},
 };
-use nara_app::{FixedTime, RealTime};
+use nara_app::{FixedTime, RealTime, RuntimeFrameStatus, RuntimeTimeSettings};
 use nara_asset::{AssetStates, Assets, Handle, LoadState};
-use nara_scene::spatial::{GlobalTransform2d, GlobalTransform3d, InheritedVisibility};
+use nara_scene::{
+    WorldOriginRebase, WorldOriginRebaseSet,
+    spatial::{GlobalTransform2d, GlobalTransform3d, InheritedVisibility},
+};
 
 use crate::{
     AudioAttenuation, AudioBusId, AudioClip, AudioClockMode, AudioCone3d, AudioDopplerSettings,
@@ -25,7 +29,8 @@ use crate::{
     select_audio_listener_3d,
     spatial::{
         ListenerPose2d, ListenerPose3d, OcclusionLowPass, ResolvedReverbZone, SpatialMix,
-        origin::DopplerHistory, resolve_reverb_zones, reverb_sends, world_position,
+        origin::{DopplerHistory, rebase_doppler},
+        resolve_reverb_zones, reverb_sends, world_position,
     },
 };
 
@@ -531,11 +536,18 @@ pub struct AudioFinished {
     pub clip: Handle<AudioClip>,
 }
 
-/// Installs audio resources during world setup. An existing clip store is retained.
+/// Installs audio resources and the Doppler origin-rebase handler during world setup.
+/// An existing clip store is retained.
 pub fn setup_audio(world: &mut World, mixer: AudioMixer) {
     world.init_resource::<Assets<AudioClip>>();
     world.init_resource::<AudioDopplerSettings>();
-    world.init_resource::<DopplerHistory>();
+    if !world.contains_resource::<DopplerHistory>() {
+        world.init_resource::<DopplerHistory>();
+        world.get_resource_or_init::<Schedules>().add_systems(
+            WorldOriginRebase,
+            rebase_doppler.in_set(WorldOriginRebaseSet),
+        );
+    }
     world.insert_resource(mixer);
 }
 
@@ -585,14 +597,45 @@ pub struct AudioPlayerUpdate<'w, 's> {
     resolved_zones: Local<'s, Vec<ResolvedReverbZone>>,
     doppler: Res<'w, AudioDopplerSettings>,
     position_history: ResMut<'w, DopplerHistory>,
+    fixed_time: Option<Res<'w, FixedTime>>,
+    real_time: Option<Res<'w, RealTime>>,
+    time_settings: Option<Res<'w, RuntimeTimeSettings>>,
+    frame_status: Option<Res<'w, RuntimeFrameStatus>>,
     players: Query<'w, 's, PlayerQuery>,
 }
 
 impl AudioPlayerUpdate<'_, '_> {
-    fn run(&mut self, clock: Option<AudioClockMode>, seconds: f32) {
-        let mut samples = clock
-            .filter(|_| seconds > 0.0)
-            .map(|clock| self.position_history.for_clock(clock));
+    fn gameplay_elapsed(&mut self) -> Option<Duration> {
+        let time = self.fixed_time.as_ref()?;
+        let paused_frame = self.frame_status.as_ref().filter(|status| {
+            status.simulation_paused
+                || (!status.real_delta.is_zero() && status.virtual_delta.is_zero())
+        });
+        let paused = time.delta().is_zero()
+            && (self
+                .time_settings
+                .as_ref()
+                .is_some_and(|settings| settings.paused() || settings.time_scale() == 0.0)
+                || paused_frame.is_some_and(|status| {
+                    self.real_time
+                        .as_ref()
+                        .is_none_or(|real| status.frame == real.frame)
+                }));
+        let first_tick_after_pause = paused_frame
+            .is_some_and(|status| time.tick().checked_sub(status.fixed_tick) == Some(1));
+        if paused || first_tick_after_pause {
+            self.position_history
+                .for_clock(AudioClockMode::Gameplay)
+                .clear();
+        }
+        (!paused).then_some(time.elapsed())
+    }
+
+    fn run(&mut self, clock: Option<AudioClockMode>) {
+        use AudioClockMode::{Gameplay, Realtime};
+
+        let gameplay_elapsed = self.gameplay_elapsed();
+        let realtime_elapsed = self.real_time.as_ref().map(|time| time.elapsed);
         let listener = self
             .listeners
             .iter()
@@ -608,11 +651,23 @@ impl AudioPlayerUpdate<'_, '_> {
         )
         .and_then(|(entity, global)| {
             let (_, _, velocity) = self.listeners_3d.get(entity).ok()?;
-            let estimated = samples
-                .as_mut()
-                .and_then(|history| history.sample(entity, global.translation(), seconds));
-            ListenerPose3d::from_global(global, velocity.or(estimated.as_ref()))
+            Some((entity, global, velocity))
         });
+        let [gameplay_listener, realtime_listener] =
+            [(Gameplay, gameplay_elapsed), (Realtime, realtime_elapsed)].map(|(mode, elapsed)| {
+                if clock.is_some_and(|clock| clock != mode) {
+                    return None;
+                }
+                let (entity, global, velocity) = listener_3d?;
+                let estimated = elapsed.and_then(|elapsed| {
+                    self.position_history.for_clock(mode).sample(
+                        entity,
+                        global.translation(),
+                        elapsed,
+                    )
+                });
+                ListenerPose3d::from_global(global, velocity.or(estimated.as_ref()))
+            });
         let zones_active = self.mixer.has_reverb_sends();
         let mut zones_resolved = false;
 
@@ -635,13 +690,19 @@ impl AudioPlayerUpdate<'_, '_> {
             if clock.is_some_and(|mode| player.clock_mode != mode) {
                 continue;
             }
+            let (listener_3d, elapsed) = match player.clock_mode {
+                Gameplay => (gameplay_listener, gameplay_elapsed),
+                Realtime => (realtime_listener, realtime_elapsed),
+            };
             let estimated = spatial_3d
                 .filter(|spatial| spatial.doppler_factor > 0.0)
                 .and(global_3d)
                 .and_then(|pose| {
-                    samples
-                        .as_mut()?
-                        .sample(entity, pose.translation(), seconds)
+                    self.position_history.for_clock(player.clock_mode).sample(
+                        entity,
+                        pose.translation(),
+                        elapsed?,
+                    )
                 });
             let velocity = velocity.or(estimated.as_ref());
             let settings = |mixer: &AudioMixer| {
@@ -706,16 +767,20 @@ impl AudioPlayerUpdate<'_, '_> {
                 }
             }
         }
-        if let Some(samples) = samples {
-            samples.commit();
+        for mode in [Gameplay, Realtime] {
+            if clock.is_none_or(|clock| clock == mode) {
+                self.position_history.for_clock(mode).commit();
+            }
         }
     }
 }
 
 /// Submits commands and observes natural completion for all players when scheduled directly.
-/// Run after scene propagation and any mock audio clock advance.
+/// Run after scene propagation and any host-owned mock audio clock advance. When present,
+/// [`FixedTime`] and [`RealTime`] supply the Doppler sample times for gameplay and realtime
+/// players, respectively. Without those clocks, spatial audio still uses explicit velocities.
 pub fn update_audio_players(mut players: AudioPlayerUpdate) {
-    players.run(None, 0.0);
+    players.run(None);
 }
 
 pub(super) fn sync_player_clocks(
@@ -728,12 +793,12 @@ pub(super) fn sync_player_clocks(
     }
 }
 
-pub(super) fn update_gameplay_players(time: Res<FixedTime>, mut players: AudioPlayerUpdate) {
-    players.run(Some(AudioClockMode::Gameplay), time.delta().as_secs_f32());
+pub(super) fn update_gameplay_players(mut players: AudioPlayerUpdate) {
+    players.run(Some(AudioClockMode::Gameplay));
 }
 
-pub(super) fn update_realtime_players(time: Res<RealTime>, mut players: AudioPlayerUpdate) {
-    players.run(Some(AudioClockMode::Realtime), time.delta.as_secs_f32());
+pub(super) fn update_realtime_players(mut players: AudioPlayerUpdate) {
+    players.run(Some(AudioClockMode::Realtime));
 }
 
 #[cfg(test)]

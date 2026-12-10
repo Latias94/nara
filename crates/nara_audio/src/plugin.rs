@@ -7,7 +7,7 @@ use nara_app::{
     PluginError, PluginId, RealTime, RuntimeTimeSettings, VirtualTime,
 };
 use nara_asset::{ASSET_PLUGIN_ID, AssetAppExt, AssetLoader, AssetServer, RuntimeAssetSource};
-use nara_scene::{WorldOriginRebase, WorldOriginRebaseSet, spatial::SpatialSet};
+use nara_scene::{WorldOriginRebaseSet, spatial::SpatialSet};
 
 use crate::{
     AudioClipLoader, AudioClockMode, AudioMixLoader, AudioMixer, AudioOcclusion, AudioOcclusion3d,
@@ -15,7 +15,6 @@ use crate::{
     player::{sync_player_clocks, update_gameplay_players, update_realtime_players},
     setup_audio,
     source::{hydrate_audio_sources, restart_recovered_audio_sources},
-    spatial::origin::rebase_doppler,
     stream::update_stream_players,
 };
 
@@ -92,10 +91,6 @@ impl Plugin for AudioPlugin {
             register_clip_source(app)?;
         }
         app.add_systems(CoreStage::First, (sync_gameplay_pause, sync_player_clocks))?;
-        app.add_systems(
-            WorldOriginRebase,
-            rebase_doppler.in_set(WorldOriginRebaseSet),
-        )?;
         app.add_systems(
             CoreStage::FixedUpdate,
             (

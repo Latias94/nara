@@ -4,11 +4,12 @@ use glam::{DVec3, Vec3Swizzles};
 use nara_app::{FixedTime, RealTime};
 use nara_core::Vec3;
 use nara_ecs::{DetectChangesMut, Entity, ParamSet, Query, Res, ResMut, Resource, With};
-use nara_scene::spatial::Transform3d;
+use nara_scene::{WorldOriginRebasePoses3d, spatial::Transform3d};
 use rstar::{AABB, RTree};
 
 use crate::{
     NavAreaMask, NavMeshQuery, NavTileObstacle, TiledNavMesh3d,
+    origin::ObstacleOrigins,
     query::Carve,
     tiled::{
         query::{CorridorCursor, SurfaceStep},
@@ -60,16 +61,16 @@ pub(crate) struct SteeringScratch {
 }
 
 impl SteeringScratch {
-    pub(crate) fn translate_origin(&mut self, delta: Vec3) {
-        for previous in self.previous.values_mut() {
-            *previous += delta;
+    pub(crate) fn translate_origin(&mut self, poses: &WorldOriginRebasePoses3d, delta: Vec3) {
+        for (&entity, previous) in &mut self.previous {
+            *previous = poses.translate_position(entity, *previous, delta);
         }
         self.poses.clear();
     }
 }
 
 pub(crate) fn update(
-    (time, real): (Res<FixedTime>, Res<RealTime>),
+    (time, real, origins): (Res<FixedTime>, Res<RealTime>, Res<ObstacleOrigins>),
     mut nav: ResMut<NavMeshQuery>,
     tiled: Option<Res<TiledNavMesh3d>>,
     mut transforms: TransformAccess<'_, '_>,
@@ -101,6 +102,7 @@ pub(crate) fn update(
         let poses = transforms.p0();
         cache.clear();
         let mut carves = Vec::new();
+        let source_to_local = nav.source_to_local();
         for (entity, obstacle) in &obstacles {
             if !obstacle.enabled {
                 continue;
@@ -144,7 +146,7 @@ pub(crate) fn update(
                 carves.push((
                     entity,
                     Carve {
-                        base: position,
+                        base: origins.source_position(pose, source_to_local),
                         radius: obstacle.radius,
                         height: obstacle.height,
                     },

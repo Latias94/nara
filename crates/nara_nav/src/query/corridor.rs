@@ -2,7 +2,7 @@ use std::collections::HashMap;
 
 use glam::DVec3;
 
-use crate::asset::LinkBudget;
+use crate::asset::{LinkBudget, LinkKey};
 
 use super::{
     ArrivalId, DirectedLink, NavMeshAsset, NavQueryError, NavQueryFilter, OffMeshLink3d,
@@ -14,26 +14,38 @@ pub(super) struct OffMeshLinks {
     outgoing: HashMap<u32, Vec<DirectedLink>>,
     entries: HashMap<OffMeshLinkId, ResolvedLink>,
     budget: LinkBudget<3>,
+    presented_keys: HashMap<LinkKey<3>, usize>,
 }
 
 fn midpoint(asset: &NavMeshAsset, id: usize) -> DVec3 {
     let [a, b] = asset
         .edge(id)
-        .map(|vertex| asset.vertices()[vertex as usize].as_dvec3());
+        .map(|vertex| asset.source_vertices()[vertex as usize]);
     (a + b) * 0.5
 }
 
 impl OffMeshLinks {
-    pub(super) fn translate_origin(&mut self, delta: DVec3) {
-        for link in self.entries.values_mut() {
-            link.translate_origin(delta);
+    pub(super) fn set_presentation_basis(&mut self, source_to_local: DVec3) {
+        self.presented_keys.clear();
+        for link in self.entries.values() {
+            let key = declaration_key(link.local_declaration(source_to_local));
+            *self.presented_keys.entry(key).or_default() += 1;
         }
-        self.budget.translate_origin(delta);
     }
 
-    pub(super) fn add_link(&mut self, link: ResolvedLink) -> Result<OffMeshLinkId, NavQueryError> {
+    pub(super) fn contains_declaration(&self, link: OffMeshLink3d) -> bool {
+        self.presented_keys.contains_key(&declaration_key(link))
+    }
+
+    pub(super) fn add_link(
+        &mut self,
+        link: ResolvedLink,
+        source_to_local: DVec3,
+    ) -> Result<OffMeshLinkId, NavQueryError> {
         let id = OffMeshLinkId::allocate()?;
         self.budget.insert(link.key(), link.incident_faces())?;
+        let key = declaration_key(link.local_declaration(source_to_local));
+        *self.presented_keys.entry(key).or_default() += 1;
         self.entries.insert(id, link);
         self.outgoing
             .entry(link.start.triangle)
@@ -48,11 +60,20 @@ impl OffMeshLinks {
         Ok(id)
     }
 
-    pub(super) fn remove_link(&mut self, id: OffMeshLinkId) -> bool {
+    pub(super) fn remove_link(&mut self, id: OffMeshLinkId, source_to_local: DVec3) -> bool {
         let Some(link) = self.entries.remove(&id) else {
             return false;
         };
         self.budget.remove(link.key(), link.incident_faces());
+        let key = declaration_key(link.local_declaration(source_to_local));
+        if let std::collections::hash_map::Entry::Occupied(mut count) =
+            self.presented_keys.entry(key)
+        {
+            *count.get_mut() -= 1;
+            if *count.get() == 0 {
+                count.remove();
+            }
+        }
         for triangle in link.incident_faces() {
             if let Some(links) = self.outgoing.get_mut(&triangle) {
                 links.retain(|key| key.id != id);
@@ -73,6 +94,7 @@ impl OffMeshLinks {
             declaration,
             start,
             end,
+            ..
         } = self.entries[&key.id];
         let link = declaration.link;
         if key.reverse {
@@ -85,6 +107,16 @@ impl OffMeshLinks {
     pub(super) fn links_from(&self, triangle: u32) -> impl Iterator<Item = DirectedLink> + '_ {
         self.outgoing.get(&triangle).into_iter().flatten().copied()
     }
+}
+
+fn declaration_key(link: OffMeshLink3d) -> LinkKey<3> {
+    LinkKey::new(
+        [link.start, link.end].map(|point| (0, point.as_dvec3().to_array())),
+        link.bidirectional,
+        link.cost_multiplier,
+        link.area,
+        link.tag,
+    )
 }
 
 pub(super) struct Corridor {

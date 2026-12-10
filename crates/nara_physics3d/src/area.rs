@@ -41,7 +41,8 @@ impl PointGravity3d {
 pub struct Buoyancy3d {
     /// Mass per unit volume. Density `1.0` matches a default-density body.
     pub fluid_density: f32,
-    /// World-space fluid height. `None` uses the area collider's world AABB maximum Y.
+    /// Absolute fluid height, independent of floating-origin rebases.
+    /// `None` uses the area collider's world AABB maximum Y.
     pub surface_y: Option<f32>,
     /// Extra linear damping at full submersion, in inverse seconds.
     pub linear_drag: f32,

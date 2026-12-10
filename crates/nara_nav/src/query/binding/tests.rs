@@ -8,11 +8,14 @@ use nara_asset::{
 };
 use nara_core::Vec3;
 use nara_ecs::Mut;
-use nara_scene::spatial::Transform3d;
+use nara_scene::{
+    FloatingOrigin3d,
+    spatial::{Spatial3dPlugin, Transform3d},
+};
 
 use super::*;
 use crate::{
-    Nav3dPlugin, NavAgent3d, NavAreaId, OffMeshLink3d,
+    Nav3dPlugin, NavAgent3d, NavAreaId, NavQueryError, OffMeshLink3d,
     query::{Carve, DEFAULT_AREA_COSTS, LinkDeclaration},
 };
 
@@ -176,7 +179,7 @@ fn reinserted_slot_reapplies_carves_and_preserves_filter_overrides() {
     let old_path = query.find_path(TAKEOFF, GOAL, 0.0).unwrap();
     let old_revision = query.asset_binding().unwrap().1.clone();
     assert!(query.set_carves(vec![Carve {
-        base: LANDING,
+        base: LANDING.as_dvec3(),
         radius: 0.2,
         height: 1.0
     }]));
@@ -203,4 +206,84 @@ fn reinserted_slot_reapplies_carves_and_preserves_filter_overrides() {
     assert!(!query.is_path_current(&old_path));
     assert_eq!(query.filter(), &filter);
     assert!(query.find_path(TAKEOFF, GOAL, 0.0).is_none());
+}
+
+#[test]
+fn binding_a_new_query_and_reloading_at_an_existing_offset_are_idempotent() {
+    let product = product();
+    let (mut app, _) = bound_app(product, &islands(10));
+    app.add_plugin(Spatial3dPlugin).unwrap();
+    let shift = Vec3::new(50_000.0, 6.0, 0.0);
+    app.world_mut()
+        .unwrap()
+        .spawn((FloatingOrigin3d, Transform3d::from_translation(shift)));
+    app.update_with_delta(Duration::ZERO).unwrap();
+
+    let world = app.world_mut().unwrap();
+    world.insert_resource(NavMeshQuery::default());
+    world.resource_scope(|world, mut query: Mut<NavMeshQuery>| {
+        let server = world.resource::<AssetServer>();
+        let assets = world.resource::<Assets<NavMeshAsset>>();
+        assert!(query.refresh_from_assets(product, server, assets).unwrap());
+    });
+    app.update_with_delta(Duration::ZERO).unwrap();
+    let query = app.world().resource::<NavMeshQuery>();
+    let path = query.find_path(TAKEOFF - shift, GOAL - shift, 0.0).unwrap();
+    assert_eq!(path.links()[0].tag, 10);
+
+    app.set_asset_source(source(product, &islands(20).encode_cooked()))
+        .unwrap();
+    reload_asset_product_sync::<NavMeshAsset>(app.world_mut().unwrap(), product).unwrap();
+    app.step_fixed(Duration::from_millis(16)).unwrap();
+    app.update_with_delta(Duration::ZERO).unwrap();
+    let query = app.world().resource::<NavMeshQuery>();
+    let updated = query.find_path(TAKEOFF - shift, GOAL - shift, 0.0).unwrap();
+    assert_eq!(updated.points().last(), Some(&(GOAL - shift)));
+    assert_eq!(updated.links()[0].tag, 20);
+    assert!(!query.is_path_current(&path));
+}
+
+#[test]
+fn a_published_link_declaration_round_trips_as_a_duplicate_after_rebasing() {
+    let mesh = islands(10);
+    let link = OffMeshLink3d {
+        start: TAKEOFF + Vec3::X * 0.002,
+        end: LANDING + Vec3::X * 0.002,
+        bidirectional: true,
+        ..mesh.off_mesh_links().next().unwrap()
+    };
+    let mesh = mesh
+        .with_navigation(
+            vec![NavAreaId(0); 4],
+            DEFAULT_AREA_COSTS,
+            vec![LinkDeclaration {
+                link,
+                max_snap_distance: 0.01,
+            }],
+        )
+        .unwrap();
+    let mut query = NavMeshQuery::new(Arc::new(mesh)).unwrap();
+    query.set_source_to_local(glam::DVec3::new(-50_000.0, 0.0, 0.0));
+    let published = query.mesh().unwrap().off_mesh_links().next().unwrap();
+    assert_ne!(published.start.x + 50_000.0, link.start.x);
+    assert_eq!(
+        query.add_off_mesh_link(published, 0.01),
+        Err(NavQueryError::DuplicateLink)
+    );
+    let reversed = OffMeshLink3d {
+        start: published.end,
+        end: published.start,
+        ..published
+    };
+    assert_eq!(
+        query.add_off_mesh_link(reversed, 0.01),
+        Err(NavQueryError::DuplicateLink)
+    );
+    let different_tag = OffMeshLink3d {
+        tag: 11,
+        ..published
+    };
+    let added = query.add_off_mesh_link(different_tag, 0.01).unwrap();
+    assert!(query.remove_off_mesh_link(added));
+    assert!(query.add_off_mesh_link(different_tag, 0.01).is_ok());
 }

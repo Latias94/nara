@@ -1,5 +1,5 @@
 use glam::{DMat3, DVec2, DVec3, Vec3Swizzles};
-use nara_core::Vec3;
+use nara_core::{Affine3A, Vec3};
 
 use super::{NavObstacleShape3d, NavTileObstacle};
 
@@ -14,15 +14,29 @@ pub(crate) struct WorldShape {
 impl WorldShape {
     pub(crate) fn new(obstacle: NavTileObstacle) -> Self {
         let affine = obstacle.world_transform;
+        Self::from_pose(
+            affine,
+            Vec3::from(affine.translation).as_dvec3(),
+            obstacle.shape,
+            obstacle.padding,
+        )
+    }
+
+    pub(super) fn from_pose(
+        affine: Affine3A,
+        center: DVec3,
+        shape: NavObstacleShape3d,
+        padding: f32,
+    ) -> Self {
         Self {
             basis: DMat3::from_cols(
                 Vec3::from(affine.matrix3.x_axis).as_dvec3(),
                 Vec3::from(affine.matrix3.y_axis).as_dvec3(),
                 Vec3::from(affine.matrix3.z_axis).as_dvec3(),
             ),
-            center: Vec3::from(affine.translation).as_dvec3(),
-            shape: obstacle.shape,
-            padding: f64::from(obstacle.padding),
+            center,
+            shape,
+            padding: f64::from(padding),
         }
     }
 

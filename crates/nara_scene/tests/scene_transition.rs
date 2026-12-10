@@ -726,7 +726,11 @@ fn a_loaded_prefab_indexes_hard_and_weak_edges_and_leases_only_required_products
     assert_eq!(
         graph.dependencies_of(product(PREFAB)),
         [
-            AssetDependencyEdge::new(product(SHARED), None, AssetDependencyKind::Hard),
+            AssetDependencyEdge::new(
+                product(SHARED),
+                Some(NpakEntryKind::Image),
+                AssetDependencyKind::Hard,
+            ),
             AssetDependencyEdge::new(product(OPTIONAL), None, AssetDependencyKind::Weak),
         ]
     );

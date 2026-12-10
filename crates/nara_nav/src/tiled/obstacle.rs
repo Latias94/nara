@@ -10,7 +10,7 @@ use rstar::{
 
 use crate::NavObstacle3d;
 
-use super::{NavMeshTile3d, NavTileBounds, NavTileConfig, TiledNavMesh3d, shape::WorldShape};
+use super::{NavMeshTile3d, NavTileConfig, TiledNavMesh3d, grid::SourceBounds, shape::WorldShape};
 
 /// A centered local-space shape transformed by the entity's full world affine.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -64,100 +64,120 @@ pub struct NavTileObstacle {
 }
 
 impl NavTileObstacle {
-    pub(super) fn translate_origin(&mut self, delta: DVec3) {
-        let center = (Vec3::from(self.world_transform.translation).as_dvec3() + delta).as_vec3();
-        self.world_transform.translation = center.into();
-        if let Some(extent) = self.shape.world_extent(self.world_transform) {
-            let extent = extent + Vec3::splat(self.padding);
-            self.min = center - extent;
-            self.max = center + extent;
-        }
-    }
-
     /// Captures an enabled, finite obstacle with a nondegenerate world transform.
     #[must_use]
     pub fn new(entity: Entity, obstacle: NavObstacle3d, world_transform: Affine3A) -> Option<Self> {
-        let determinant = world_transform.matrix3.determinant();
+        let center = Vec3::from(world_transform.translation).as_dvec3();
+        SourceObstacle::new(entity, obstacle, world_transform, center)?.snapshot()
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct SourceObstacle {
+    pub(super) entity: Entity,
+    obstacle: NavObstacle3d,
+    affine: Affine3A,
+    center: DVec3,
+    extent: DVec3,
+}
+
+impl SourceObstacle {
+    pub(super) fn new(
+        entity: Entity,
+        mut obstacle: NavObstacle3d,
+        affine: Affine3A,
+        center: DVec3,
+    ) -> Option<Self> {
+        let determinant = affine.matrix3.determinant();
         if !obstacle.enabled
-            || !world_transform.is_finite()
+            || !affine.is_finite()
+            || !center.is_finite()
             || !determinant.is_finite()
             || determinant == 0.0
             || !obstacle.padding.is_finite()
         {
             return None;
         }
-        let padding = obstacle.padding.max(0.0);
-        let extent = obstacle.shape.world_extent(world_transform)? + Vec3::splat(padding);
-        let center = Vec3::from(world_transform.translation);
-        let (min, max) = (center - extent, center + extent);
-        (min.is_finite() && max.is_finite()).then_some(Self {
+        obstacle.padding = obstacle.padding.max(0.0);
+        let extent = obstacle.shape.world_extent(affine)? + Vec3::splat(obstacle.padding);
+        extent.is_finite().then_some(Self {
             entity,
+            obstacle,
+            affine,
+            center,
+            extent: extent.as_dvec3(),
+        })
+    }
+
+    pub(super) fn snapshot(self) -> Option<NavTileObstacle> {
+        let (min, max) = (
+            (self.center - self.extent).as_vec3(),
+            (self.center + self.extent).as_vec3(),
+        );
+        let world_transform = Affine3A {
+            translation: self.center.as_vec3().into(),
+            ..self.affine
+        };
+        let obstacle = self.obstacle;
+        (min.is_finite() && max.is_finite()).then_some(NavTileObstacle {
+            entity: self.entity,
             shape: obstacle.shape,
             world_transform,
-            padding,
+            padding: obstacle.padding,
             carve: obstacle.carve,
             min,
             max,
         })
     }
 
-    pub(super) fn xz_bounds(self) -> NavTileBounds {
-        NavTileBounds {
-            min: self.min.xz(),
-            max: self.max.xz(),
+    pub(super) fn bounds(self) -> SourceBounds {
+        SourceBounds {
+            min: (self.center - self.extent).xz(),
+            max: (self.center + self.extent).xz(),
         }
     }
 
     fn same_shape_and_pose(self, other: Self, epsilon: f32) -> bool {
-        if self.shape != other.shape || self.padding != other.padding {
+        if self.obstacle.shape != other.obstacle.shape
+            || self.obstacle.padding != other.obstacle.padding
+        {
             return false;
         }
         let delta = Affine3A {
-            matrix3: self.world_transform.matrix3 - other.world_transform.matrix3,
-            translation: self.world_transform.translation - other.world_transform.translation,
+            matrix3: self.affine.matrix3 - other.affine.matrix3,
+            ..Affine3A::IDENTITY
         };
-        self.shape.world_extent(delta).is_some_and(|extent| {
-            (extent + Vec3::from(delta.translation).abs())
-                .as_dvec3()
-                .length()
-                <= f64::from(epsilon)
-        })
+        self.obstacle
+            .shape
+            .world_extent(delta)
+            .is_some_and(|extent| {
+                (extent.as_dvec3() + (self.center - other.center).abs()).length()
+                    <= f64::from(epsilon)
+            })
     }
 }
 
 #[derive(Debug, Default)]
 pub(super) struct ObstacleTracking {
-    active: BTreeMap<Entity, (NavTileObstacle, u64)>,
+    active: BTreeMap<Entity, (SourceObstacle, u64)>,
     index: RTree<GeomWithData<Rectangle<[f64; 2]>, Entity>>,
     revision: u64,
 }
 
 impl ObstacleTracking {
-    pub(super) fn translate_origin(&mut self, delta: DVec3) {
-        for (obstacle, _) in self.active.values_mut() {
-            obstacle.translate_origin(delta);
-        }
-        self.index = RTree::bulk_load(
-            self.active
-                .values()
-                .map(|&(obstacle, _)| indexed(obstacle))
-                .collect(),
-        );
-    }
-
     fn update(
         &mut self,
         config: NavTileConfig,
         epsilon: f32,
-        obstacles: impl Iterator<Item = NavTileObstacle>,
-    ) -> Vec<NavTileBounds> {
+        obstacles: impl Iterator<Item = SourceObstacle>,
+    ) -> Vec<SourceBounds> {
         let mut changes = Vec::new();
         let revision = self.revision + 1;
         let mut previous = std::mem::take(&mut self.active);
-        for current in obstacles.filter(|obstacle| obstacle.carve) {
-            let rect = current.xz_bounds();
+        for current in obstacles.filter(|obstacle| obstacle.obstacle.carve) {
+            let rect = current.bounds();
             if let Some((old, old_revision)) = previous.remove(&current.entity) {
-                let old_rect = old.xz_bounds();
+                let old_rect = old.bounds();
                 if old.same_shape_and_pose(current, epsilon)
                     && overlap(config, old_rect) == overlap(config, rect)
                 {
@@ -173,7 +193,7 @@ impl ObstacleTracking {
         }
         for (obstacle, _) in previous.into_values() {
             self.index.remove(&indexed(obstacle));
-            changes.push(obstacle.xz_bounds());
+            changes.push(obstacle.bounds());
         }
         if !changes.is_empty() {
             self.revision = revision;
@@ -187,16 +207,16 @@ impl ObstacleTracking {
 
     pub(super) fn intersecting(
         &self,
-        bounds: NavTileBounds,
-    ) -> impl Iterator<Item = NavTileObstacle> + '_ {
+        bounds: SourceBounds,
+    ) -> impl Iterator<Item = SourceObstacle> + '_ {
         self.intersecting_since(bounds, 0)
     }
 
     fn intersecting_since(
         &self,
-        bounds: NavTileBounds,
+        bounds: SourceBounds,
         revision: u64,
-    ) -> impl Iterator<Item = NavTileObstacle> + '_ {
+    ) -> impl Iterator<Item = SourceObstacle> + '_ {
         self.index
             .locate_in_envelope_intersecting(rectangle(bounds).envelope())
             .filter_map(move |entry| {
@@ -210,29 +230,32 @@ impl TiledNavMesh3d {
     pub(super) fn track_obstacles(
         &mut self,
         epsilon: f32,
-        obstacles: impl Iterator<Item = NavTileObstacle>,
+        obstacles: impl Iterator<Item = SourceObstacle>,
     ) {
         let mut touched = BTreeMap::new();
-        for rect in self.obstacles.update(self.config, epsilon, obstacles) {
-            let Some(range) = overlap(self.config, rect) else {
+        for rect in self
+            .obstacles
+            .update(self.source_config, epsilon, obstacles)
+        {
+            let Some(range) = overlap(self.source_config, rect) else {
                 continue;
             };
             for &[x, z] in self.coverage.locate_in_envelope(range.envelope()) {
                 let coord = super::NavTileCoord::new(x as i32, z as i32);
                 touched
                     .entry(coord)
-                    .and_modify(|old: &mut NavTileBounds| {
-                        old.min = old.min.min(rect.min);
-                        old.max = old.max.max(rect.max);
-                    })
+                    .and_modify(|old: &mut SourceBounds| *old = old.union(rect))
                     .or_insert(rect);
             }
         }
         for (coord, rect) in touched {
             let _ = self.queue_tile(coord, Some(rect));
-            if let Some((bounds, tile)) = self.config.tile_bounds(coord).zip(self.tiles.get(&coord))
+            if let Some((bounds, tile)) = self
+                .source_config
+                .tile_bounds(coord)
+                .zip(self.tiles.get(&coord))
             {
-                let covered = self.obstacle_cover(bounds, tile);
+                let covered = self.obstacle_cover(bounds.into(), tile);
                 if covered != tile.blocked {
                     self.tiles.get_mut(&coord).unwrap().blocked = covered;
                     self.record_surface_change(coord);
@@ -244,7 +267,7 @@ impl TiledNavMesh3d {
     /// Mask faces touched by newer obstacle poses until a bake of those poses publishes.
     pub(super) fn obstacle_cover(
         &self,
-        bounds: NavTileBounds,
+        bounds: SourceBounds,
         tile: &NavMeshTile3d,
     ) -> HashSet<u32> {
         let height = self
@@ -257,9 +280,14 @@ impl TiledNavMesh3d {
             .obstacles
             .intersecting_since(bounds, tile.obstacle_revision)
         {
-            let shape = WorldShape::new(obstacle);
-            let min = obstacle.min.as_dvec3() - DVec3::Y * height;
-            let max = obstacle.max.as_dvec3();
+            let shape = WorldShape::from_pose(
+                obstacle.affine,
+                obstacle.center,
+                obstacle.obstacle.shape,
+                obstacle.obstacle.padding,
+            );
+            let min = obstacle.center - obstacle.extent - DVec3::Y * height;
+            let max = obstacle.center + obstacle.extent;
             for (face, points) in tile.mesh.surface_index().overlapping_faces(min, max) {
                 if !blocked.contains(&face) && shape.intersects_clearance(points, height) {
                     blocked.insert(face);
@@ -270,21 +298,15 @@ impl TiledNavMesh3d {
     }
 }
 
-fn rectangle(bounds: NavTileBounds) -> Rectangle<[f64; 2]> {
-    Rectangle::from_corners(
-        bounds.min.as_dvec2().to_array(),
-        bounds.max.as_dvec2().to_array(),
-    )
+fn rectangle(bounds: SourceBounds) -> Rectangle<[f64; 2]> {
+    Rectangle::from_corners(bounds.min.to_array(), bounds.max.to_array())
 }
 
-fn indexed(obstacle: NavTileObstacle) -> GeomWithData<Rectangle<[f64; 2]>, Entity> {
-    GeomWithData::new(rectangle(obstacle.xz_bounds()), obstacle.entity)
+fn indexed(obstacle: SourceObstacle) -> GeomWithData<Rectangle<[f64; 2]>, Entity> {
+    GeomWithData::new(rectangle(obstacle.bounds()), obstacle.entity)
 }
 
-fn overlap(config: NavTileConfig, bounds: NavTileBounds) -> Option<super::grid::TileRange> {
+fn overlap(config: NavTileConfig, bounds: SourceBounds) -> Option<super::grid::TileRange> {
     let border = DVec2::splat(f64::from(config.tile_border));
-    config.overlapping(
-        bounds.min.as_dvec2() - border,
-        bounds.max.as_dvec2() + border,
-    )
+    config.overlapping(bounds.min - border, bounds.max + border)
 }

@@ -1,13 +1,16 @@
 use bevy_ecs::{
-    change_detection::{ContiguousRef, DetectChanges, DetectChangesMut, Ref, Tick},
+    change_detection::{ContiguousRef, DetectChanges, DetectChangesMut, Mut, Ref, Tick},
     component::{Component, Mutable},
     entity::{Entity, EntityHashMap, EntityHashSet},
-    entity_disabling::Disabled,
+    entity_disabling::{DefaultQueryFilters, Disabled},
     lifecycle::{RemovedComponentReader, RemovedComponents},
     query::{Allow, Has, Or, QueryData, With},
     resource::Resource,
-    system::{Local, Query, ResMut, SystemChangeTick, SystemParam},
-    world::World,
+    system::{
+        Local, Query, ResMut, SystemAccess, SystemChangeTick, SystemMeta, SystemParam,
+        SystemParamValidationError,
+    },
+    world::{DeferredWorld, World, unsafe_world_cell::UnsafeWorldCell},
 };
 
 use super::{
@@ -34,10 +37,62 @@ pub fn register_spatial_3d(world: &mut World) {
     world.init_resource::<DirtySpatial<Transform3d>>();
 }
 
+/// Whether the last propagation found a usable parent chain for this live entity.
+#[must_use]
+pub fn has_valid_spatial_ancestry_3d(world: &World, entity: Entity) -> bool {
+    world.get_entity(entity).is_ok()
+        && world
+            .get_resource::<DirtySpatial<Transform3d>>()
+            .is_some_and(|state| state.last_pass.is_some() && !state.invalid.contains(&entity))
+}
+
 /// System parameter for [`propagate_spatial_3d`].
 #[derive(SystemParam)]
 pub struct SpatialPropagation3d<'w, 's> {
-    dimension: DimensionPropagation<'w, 's, Transform3d>,
+    dimension: AllSpatialNodes<DimensionPropagation<'w, 's, Transform3d>>,
+}
+
+struct AllSpatialNodes<P>(P);
+
+// SAFETY: State, access registration and fetch all use the same inner parameter.
+unsafe impl<P: SystemParam> SystemParam for AllSpatialNodes<P> {
+    type State = P::State;
+    type Item<'w, 's> = AllSpatialNodes<P::Item<'w, 's>>;
+
+    fn init_state(world: &mut World) -> Self::State {
+        if world.contains_resource::<DefaultQueryFilters>() {
+            world.resource_scope(|world, _: Mut<DefaultQueryFilters>| P::init_state(world))
+        } else {
+            P::init_state(world)
+        }
+    }
+
+    fn init_access(
+        state: &Self::State,
+        meta: &mut SystemMeta,
+        access: &mut SystemAccess,
+        world: &mut World,
+    ) {
+        P::init_access(state, meta, access, world);
+    }
+
+    fn apply(state: &mut Self::State, meta: &SystemMeta, world: &mut World) {
+        P::apply(state, meta, world);
+    }
+
+    fn queue(state: &mut Self::State, meta: &SystemMeta, world: DeferredWorld) {
+        P::queue(state, meta, world);
+    }
+
+    unsafe fn get_param<'w, 's>(
+        state: &'s mut Self::State,
+        meta: &SystemMeta,
+        world: UnsafeWorldCell<'w>,
+        tick: Tick,
+    ) -> Result<Self::Item<'w, 's>, SystemParamValidationError> {
+        // SAFETY: The caller supplies the world and access registered by P.
+        unsafe { P::get_param(state, meta, world, tick) }.map(AllSpatialNodes)
+    }
 }
 
 trait LocalTransform: Component + Copy + Default {
@@ -90,7 +145,7 @@ pub fn propagate_spatial(spatial: SpatialPropagation) {
 
 /// Updates 3D transforms and visibility for changed branches of the native Bevy hierarchy.
 pub fn propagate_spatial_3d(spatial: SpatialPropagation3d) {
-    propagate_dimension(spatial.dimension);
+    propagate_dimension(spatial.dimension.0);
 }
 
 fn propagate_dimension<T: LocalTransform>(mut spatial: DimensionPropagation<T>) {
@@ -107,6 +162,7 @@ fn propagate_dimension<T: LocalTransform>(mut spatial: DimensionPropagation<T>) 
         dirty,
     ) | queue_removed(&spatial.removed_parents, &mut state.removed_parents, dirty);
     if missed {
+        state.invalid.clear();
         dirty.extend(spatial.outputs.iter());
     }
     let since = state.last_pass.replace(now);
@@ -120,7 +176,19 @@ fn propagate_dimension<T: LocalTransform>(mut spatial: DimensionPropagation<T>) 
     spatial.work.find_branches(dirty, &spatial.nodes);
     dirty.clear();
 
+    while let Some(entity) = spatial.work.invalid.pop() {
+        if let Ok(node) = spatial.nodes.get(entity) {
+            if state.invalid.insert(entity)
+                && let Some(children) = node.children
+            {
+                spatial.work.invalid.extend(children.iter().copied());
+            }
+        } else {
+            state.invalid.remove(&entity);
+        }
+    }
     while let Some((entity, parent)) = spatial.work.branches.pop() {
+        state.invalid.remove(&entity);
         let Ok(node) = spatial.nodes.get(entity) else {
             continue;
         };
@@ -145,6 +213,7 @@ fn propagate_dimension<T: LocalTransform>(mut spatial: DimensionPropagation<T>) 
 #[derive(Resource, Default)]
 struct DirtySpatial<T: Component> {
     entities: EntityHashSet,
+    invalid: EntityHashSet,
     last_pass: Option<Tick>,
     removed_transforms: RemovedComponentReader<T>,
     removed_visibility: RemovedComponentReader<Visibility>,
@@ -250,6 +319,7 @@ struct PropagationWork<T: LocalTransform> {
     ancestors: EntityHashMap<AncestorState<T::Global>>,
     path: Vec<(Entity, Option<T>, Option<Visibility>)>,
     branches: Vec<(Entity, SpatialValue<T::Global>)>,
+    invalid: Vec<Entity>,
 }
 
 impl<T: LocalTransform> PropagationWork<T> {
@@ -271,6 +341,7 @@ impl<T: LocalTransform> PropagationWork<T> {
                     };
                 }
                 let Ok(node) = nodes.get(ancestor) else {
+                    self.invalid.push(ancestor);
                     break AncestorState::Clean(SpatialValue::default());
                 };
                 self.ancestors.insert(ancestor, AncestorState::Visiting);
@@ -291,6 +362,9 @@ impl<T: LocalTransform> PropagationWork<T> {
                     };
                 }
                 self.ancestors.insert(ancestor, state);
+            }
+            if matches!(state, AncestorState::Cyclic) {
+                self.invalid.push(entity);
             }
         }
         self.ancestors.clear();

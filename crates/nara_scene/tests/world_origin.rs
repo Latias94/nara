@@ -1,10 +1,12 @@
 use std::time::Duration;
 
-use bevy_ecs::prelude::Messages;
+use bevy_ecs::prelude::{Component, Messages, Query, Res};
+use bevy_ecs::schedule::IntoScheduleConfigs;
 use nara_app::App;
 use nara_core::Vec3;
 use nara_scene::{
-    FloatingOrigin3d, FloatingOriginSettings3d, WorldOriginOffset3d, WorldOriginRebaseEvent,
+    FloatingOrigin3d, FloatingOriginSettings3d, WorldOriginOffset3d, WorldOriginRebase,
+    WorldOriginRebaseEvent, WorldOriginRebaseSet,
     spatial::{ChildOf, GlobalTransform3d, Spatial3dPlugin, Transform3d},
 };
 
@@ -97,4 +99,219 @@ fn repeated_rebases_propagate_roots_and_keep_absolute_child_positions() {
             .accumulated_offset,
         [50_000.0, 0.0, 0.0]
     );
+}
+
+#[test]
+fn a_stale_anchor_below_a_cycle_yields_to_the_next_valid_anchor() {
+    let mut app = App::new();
+    app.add_plugin(Spatial3dPlugin).unwrap();
+    let world = app.world_mut().unwrap();
+    world.resource_mut::<FloatingOriginSettings3d>().enabled = false;
+    let mut anchors = [
+        world.spawn(FloatingOrigin3d).id(),
+        world.spawn(FloatingOrigin3d).id(),
+    ];
+    anchors.sort_by_key(|entity| entity.to_bits());
+    let [invalid, valid] = anchors;
+    let parent = world.spawn(Transform3d::from_xyz(4000.0, 0.0, 0.0)).id();
+    let middle = world.spawn(ChildOf(parent)).id();
+    world.entity_mut(invalid).insert(ChildOf(middle));
+    world
+        .entity_mut(valid)
+        .insert(Transform3d::from_xyz(8000.0, 0.0, 0.0));
+    app.update_with_delta(Duration::ZERO).unwrap();
+    assert_eq!(
+        app.world()
+            .get::<GlobalTransform3d>(invalid)
+            .unwrap()
+            .translation()
+            .x,
+        4000.0
+    );
+
+    let world = app.world_mut().unwrap();
+    world.entity_mut(parent).insert(ChildOf(middle));
+    world.resource_mut::<FloatingOriginSettings3d>().enabled = true;
+    app.update_with_delta(Duration::ZERO).unwrap();
+    app.step_fixed(Duration::from_millis(10)).unwrap();
+    let origin = app.world().resource::<WorldOriginOffset3d>();
+    assert_eq!(origin.accumulated_offset, [8000.0, 0.0, 0.0]);
+    assert_eq!(origin.generation, 1);
+    assert_eq!(
+        app.world()
+            .get::<GlobalTransform3d>(valid)
+            .unwrap()
+            .translation(),
+        Vec3::ZERO
+    );
+
+    app.world_mut()
+        .unwrap()
+        .entity_mut(parent)
+        .remove::<ChildOf>();
+    app.update_with_delta(Duration::ZERO).unwrap();
+    let origin = app.world().resource::<WorldOriginOffset3d>();
+    assert_eq!(origin.generation, 2);
+    assert_eq!(origin.last_delta.x, 4000.0);
+}
+
+#[derive(Component)]
+struct HiddenRoot;
+
+#[derive(Component)]
+#[component(storage = "SparseSet")]
+struct HiddenBranch;
+
+#[derive(Component)]
+struct RetainedEffectPoint(Vec3);
+
+#[test]
+fn rebase_updates_disabled_hierarchy_and_handlers_without_enabling_normal_queries() {
+    let mut app = App::new();
+    app.add_plugin(Spatial3dPlugin).unwrap();
+    let world = app.world_mut().unwrap();
+    world.register_disabling_component::<HiddenRoot>();
+    world.register_disabling_component::<HiddenBranch>();
+    let root = world
+        .spawn((HiddenRoot, Transform3d::from_xyz(50_000.0, 0.0, 0.0)))
+        .id();
+    let middle = world.spawn((ChildOf(root), HiddenBranch)).id();
+    let child = world
+        .spawn((
+            ChildOf(middle),
+            HiddenBranch,
+            Transform3d::from_xyz(0.0018, 3.0, 0.0),
+            RetainedEffectPoint(Vec3::new(50_002.0, 3.0, 0.0)),
+        ))
+        .id();
+    world.spawn((FloatingOrigin3d, Transform3d::from_xyz(50_000.0, 0.0, 0.0)));
+    app.add_systems(
+        WorldOriginRebase,
+        (|event: Res<WorldOriginRebaseEvent>, mut points: Query<&mut RetainedEffectPoint>| {
+            for mut point in &mut points {
+                point.0 -= event.delta;
+            }
+        })
+        .run_if(|points: Query<&RetainedEffectPoint>| !points.is_empty())
+        .in_set(WorldOriginRebaseSet),
+    )
+    .unwrap();
+    app.update_with_delta(Duration::ZERO).unwrap();
+    let world = app.world_mut().unwrap();
+    assert_eq!(
+        world.get::<Transform3d>(root).unwrap().translation,
+        Vec3::ZERO
+    );
+    assert_eq!(
+        world.get::<Transform3d>(child).unwrap().translation,
+        Vec3::new(0.0018, 3.0, 0.0)
+    );
+    assert_eq!(
+        world.get::<GlobalTransform3d>(child).unwrap().translation(),
+        Vec3::new(0.0018, 3.0, 0.0)
+    );
+    assert_eq!(
+        world.get::<RetainedEffectPoint>(child).unwrap().0,
+        Vec3::new(2.0, 3.0, 0.0)
+    );
+    let mut ordinary = world.query::<&RetainedEffectPoint>();
+    assert_eq!(ordinary.iter(world).count(), 0);
+    world.entity_mut(child).remove::<HiddenBranch>();
+    assert_eq!(ordinary.iter(world).count(), 1);
+}
+
+#[cfg(feature = "runtime")]
+#[test]
+fn a_propagation_only_plugin_does_not_satisfy_world_partition() {
+    use nara_app::{AddPluginsError, Plugin, PluginPlanError};
+    use nara_asset::AssetPlugin;
+    use nara_reflect::ComponentRegistryPlugin;
+    use nara_scene::{ScenePlugin, WorldPartitionPlugin, spatial::SPATIAL_3D_PLUGIN_ID};
+    use nara_scene_data::spatial::Spatial3dPlugin as PropagationPlugin;
+
+    let mut app = App::new();
+    app.add_plugins((
+        AssetPlugin,
+        ComponentRegistryPlugin,
+        ScenePlugin,
+        PropagationPlugin,
+    ))
+    .unwrap();
+    let result = app.add_plugin(WorldPartitionPlugin);
+    assert!(matches!(
+        result,
+        Err(AddPluginsError::Plan(PluginPlanError::MissingPlugin { plugin, required }))
+            if plugin == WorldPartitionPlugin::declaration().id && required == SPATIAL_3D_PLUGIN_ID
+    ));
+    assert_eq!(Spatial3dPlugin::declaration().id, SPATIAL_3D_PLUGIN_ID);
+    app.add_plugins((Spatial3dPlugin, WorldPartitionPlugin))
+        .unwrap();
+    app.update_with_delta(Duration::ZERO).unwrap();
+    assert!(app.has_plugin(PropagationPlugin::declaration().id));
+    assert!(app.has_plugin(SPATIAL_3D_PLUGIN_ID));
+}
+
+#[cfg(feature = "runtime")]
+#[test]
+fn root_translation_tracks_keep_their_basis_while_delayed_and_queued() {
+    use nara_reflect::{ComponentFieldPath, Schema};
+    use nara_scene::animation::{
+        Easing, KeyframeValue, Tween3d, TweenPlugin, TweenSequence, Tweens,
+    };
+
+    let half = Duration::from_millis(20);
+    let duration = 2 * half;
+    let mut app = App::new();
+    app.add_plugins((Spatial3dPlugin, TweenPlugin)).unwrap();
+    let world = app.world_mut().unwrap();
+    let anchor = world.spawn(FloatingOrigin3d).id();
+    let tween = |from, to| {
+        Tween3d::new(duration, Easing::Linear).with_translation(Vec3::X * from, Vec3::X * to)
+    };
+    let moving = world
+        .spawn((
+            Transform3d::from_xyz(50000.0, 0.0, 0.0),
+            tween(50000.0, 50004.0),
+        ))
+        .id();
+    let queue = TweenSequence::new()
+        .then_3d(Tween3d::new(duration, Easing::Linear).with_scale(Vec3::ONE, Vec3::splat(2.0)))
+        .then_3d(tween(50000.0, 50008.0));
+    let queued = world
+        .spawn((Transform3d::from_xyz(50000.0, 0.0, 0.0), queue))
+        .id();
+    let child = world
+        .spawn((ChildOf(moving), Transform3d::IDENTITY, tween(0.0, 4.0)))
+        .id();
+    let delayed = world
+        .spawn((
+            Transform3d::from_xyz(50000.0, 0.0, 0.0),
+            Tweens::new().with_3d(
+                Tween3d::new(duration, Easing::Linear)
+                    .with_delay(duration)
+                    .with_field_path(
+                        Transform3d::COMPONENT_ID,
+                        ComponentFieldPath::from_fields(["translation", "x"]),
+                        KeyframeValue::F32(50000.0),
+                        KeyframeValue::F32(50016.0),
+                    ),
+            ),
+        ))
+        .id();
+    app.step_fixed(half).unwrap();
+    app.world_mut()
+        .unwrap()
+        .get_mut::<Transform3d>(anchor)
+        .unwrap()
+        .translation
+        .x = 50000.0;
+    app.update_with_delta(Duration::ZERO).unwrap();
+    app.step_fixed(half).unwrap();
+    app.step_fixed(half).unwrap();
+    let world = app.world();
+    let x = |entity| world.get::<Transform3d>(entity).unwrap().translation.x;
+    assert_eq!(x(moving), 4.0);
+    assert_eq!(x(child), 4.0);
+    assert_eq!(x(queued), 4.0);
+    assert_eq!(x(delayed), 8.0);
 }

@@ -35,18 +35,42 @@ pub struct NavTileBounds {
 }
 
 impl NavTileBounds {
-    pub(super) fn translated(self, delta: DVec2) -> Self {
-        Self {
-            min: (self.min.as_dvec2() + delta).as_vec2(),
-            max: (self.max.as_dvec2() + delta).as_vec2(),
-        }
-    }
-
     #[must_use]
     pub fn expanded(self, margin: f32) -> Self {
         Self {
             min: self.min - Vec2::splat(margin),
             max: self.max + Vec2::splat(margin),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct SourceBounds {
+    pub(super) min: DVec2,
+    pub(super) max: DVec2,
+}
+
+impl SourceBounds {
+    pub(super) fn union(self, other: Self) -> Self {
+        Self {
+            min: self.min.min(other.min),
+            max: self.max.max(other.max),
+        }
+    }
+
+    pub(super) fn local(self, translation: DVec2) -> NavTileBounds {
+        NavTileBounds {
+            min: (self.min + translation).as_vec2(),
+            max: (self.max + translation).as_vec2(),
+        }
+    }
+}
+
+impl From<NavTileBounds> for SourceBounds {
+    fn from(bounds: NavTileBounds) -> Self {
+        Self {
+            min: bounds.min.as_dvec2(),
+            max: bounds.max.as_dvec2(),
         }
     }
 }
@@ -94,6 +118,13 @@ pub enum NavTileError {
 }
 
 impl NavTileConfig {
+    pub(super) fn translated(self, translation: DVec2) -> Self {
+        Self {
+            origin: (self.origin.as_dvec2() + translation).as_vec2(),
+            ..self
+        }
+    }
+
     pub(super) fn validate(self) -> Result<(), NavTileError> {
         if self.tile_size.is_finite()
             && self.tile_size > 0.0
@@ -438,7 +469,7 @@ impl SourceFace {
         Self {
             index,
             indices,
-            points: indices.map(|vertex| mesh.vertices()[vertex as usize].as_dvec3()),
+            points: indices.map(|vertex| mesh.source_vertices()[vertex as usize]),
             neighbors: *mesh.portals(index as u32),
         }
     }

@@ -261,6 +261,9 @@ pub(super) trait ReadyColumn: Any {
     fn insert(self: Box<Self>, world: &mut World, spawned: &[Entity]);
 
     #[cfg(feature = "runtime")]
+    fn register_component(&self, world: &mut World) -> bevy_ecs::component::ComponentId;
+
+    #[cfg(feature = "runtime")]
     fn visit_components(&self, visit: &mut dyn FnMut(usize, std::any::TypeId));
 
     #[cfg(feature = "runtime")]
@@ -309,6 +312,11 @@ impl<T: Schema> ReadyColumn for TypedColumn<T> {
                 .into_iter()
                 .map(|(index, component)| (spawned[index], component)),
         );
+    }
+
+    #[cfg(feature = "runtime")]
+    fn register_component(&self, world: &mut World) -> bevy_ecs::component::ComponentId {
+        world.register_component::<T>()
     }
 
     #[cfg(feature = "runtime")]

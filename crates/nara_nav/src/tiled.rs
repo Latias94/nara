@@ -8,6 +8,7 @@ use std::{
 
 use glam::{DVec3, Vec3Swizzles};
 use nara_ecs::Resource;
+use nara_scene::WorldOriginOffset3d;
 use rstar::RTree;
 
 use crate::{NavMeshAsset, NavPath3d, NavQueryFilter};
@@ -30,6 +31,8 @@ pub use query::{TiledNavRaycastHit, TiledNavRaycastOutcome};
 pub use queue::DirtyNavTiles;
 pub use seam::{NavMeshTile3d, NavTilePortalEdge};
 
+use self::{grid::SourceBounds, queue::PendingTile};
+
 /// An installed tile revision captured by a path corridor.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct NavTileRevision {
@@ -37,11 +40,12 @@ pub struct NavTileRevision {
     pub generation: u64,
 }
 
-/// A sparse XZ grid of walkable 3D surfaces. Tiles contain world-space vertices. Replacing one
-/// tile updates its surface index and the seams it shares with its four cardinal neighbors.
+/// A sparse XZ grid of walkable 3D surfaces. Published geometry and its indices stay in the
+/// source basis. Queries and public mesh views use the current local basis.
 #[derive(Debug, Resource)]
+#[component(on_insert = crate::origin::sync_inserted_grid)]
 pub struct TiledNavMesh3d {
-    config: NavTileConfig,
+    source_config: NavTileConfig,
     source_to_local: DVec3,
     tiles: HashMap<NavTileCoord, NavMeshTile3d>,
     slots: HashMap<NavTileCoord, TileSlot>,
@@ -79,14 +83,23 @@ impl Default for TiledNavMesh3d {
 }
 
 impl TiledNavMesh3d {
-    pub(crate) fn translate_origin(&mut self, delta: DVec3) {
-        self.source_to_local += delta;
-        self.config.origin = (self.config.origin.as_dvec2() + delta.xz()).as_vec2();
-        for tile in self.tiles.values_mut() {
-            tile.translate_origin(delta);
+    /// Matches this grid to the active world origin without rebaking or restitching.
+    /// A world with an origin resource automatically synchronizes inserted grids. Use this
+    /// explicitly when querying a standalone value in a rebased coordinate system.
+    pub fn sync_world_origin(&mut self, origin: &WorldOriginOffset3d) {
+        self.set_source_to_local(-DVec3::from_array(origin.accumulated_offset));
+    }
+
+    pub(crate) fn set_source_to_local(&mut self, translation: DVec3) -> bool {
+        if self.source_to_local == translation {
+            return false;
         }
-        self.obstacles.translate_origin(delta);
-        self.dirty.translate_origin(delta.xz(), self.config);
+        self.source_to_local = translation;
+        for tile in self.tiles.values_mut() {
+            tile.set_source_to_local(translation);
+        }
+        self.dirty.set_source_to_local(translation);
+        true
     }
 
     pub fn new(config: NavTileConfig) -> Result<Self, NavTileError> {
@@ -96,7 +109,7 @@ impl TiledNavMesh3d {
 
     fn empty(config: NavTileConfig) -> Self {
         Self {
-            config,
+            source_config: config,
             source_to_local: DVec3::ZERO,
             tiles: HashMap::new(),
             slots: HashMap::new(),
@@ -113,7 +126,7 @@ impl TiledNavMesh3d {
         }
     }
 
-    /// Splits the walkable triangles of a cooked mesh, preserving their areas and costs.
+    /// Splits the walkable triangles of a cooked mesh in source coordinates.
     /// Authored off-mesh links belong to the standalone [`crate::NavMeshQuery`].
     pub fn from_mesh(config: NavTileConfig, mesh: &NavMeshAsset) -> Result<Self, NavTileError> {
         let mut grid = Self::new(config)?;
@@ -123,9 +136,10 @@ impl TiledNavMesh3d {
         Ok(grid)
     }
 
+    /// The grid configuration expressed in the current local basis.
     #[must_use]
     pub fn config(&self) -> NavTileConfig {
-        self.config
+        self.source_config.translated(self.source_to_local.xz())
     }
 
     #[must_use]
@@ -149,7 +163,7 @@ impl TiledNavMesh3d {
         self.tile(coord).map(NavMeshTile3d::generation)
     }
 
-    /// Inserts or replaces a tile whose vertices fit the tile's world bounds. Boundary edges
+    /// Inserts or replaces a tile whose local vertices fit the tile's local bounds. Boundary edges
     /// within the configured edge tolerance are aligned to the seam before matching.
     pub fn insert_tile(
         &mut self,
@@ -157,8 +171,8 @@ impl TiledNavMesh3d {
         tile: NavMeshTile3d,
     ) -> Result<Option<NavMeshTile3d>, NavTileError> {
         let epoch = next_version(coord)?;
-        let previous = self.publish(coord, Some(tile), epoch, 0)?;
-        self.dirty.cancel(coord, self.config);
+        let previous = self.publish(coord, Some(tile), -self.source_to_local, epoch, 0)?;
+        self.dirty.cancel(coord, self.source_config);
         self.set_slot(
             coord,
             TileSlot {
@@ -174,9 +188,9 @@ impl TiledNavMesh3d {
 
     /// Removes a published tile and its connections to its neighbors.
     pub fn remove_tile(&mut self, coord: NavTileCoord) -> Option<NavMeshTile3d> {
-        self.dirty.cancel(coord, self.config);
+        self.dirty.cancel(coord, self.source_config);
         self.remove_slot(coord);
-        self.publish(coord, None, 0, 0).ok().flatten()
+        self.publish(coord, None, DVec3::ZERO, 0, 0).ok().flatten()
     }
 
     /// Binds a baker to this scene. A replacement grid carries its own source.
@@ -192,33 +206,42 @@ impl TiledNavMesh3d {
     }
 
     /// Requests a bake and returns a generation newer than the current publication.
-    /// An explicit request can bake a coordinate whose base tile has yet to be loaded.
+    /// An explicit request can bake a coordinate whose base tile has yet to be loaded. The
+    /// generation captures the current local basis for a call to [`Self::publish_dirty_tile`].
     pub fn mark_dirty(&mut self, coord: NavTileCoord) -> Result<u64, NavTileError> {
-        if self.config.tile_bounds(coord).is_none() {
+        if self.source_config.tile_bounds(coord).is_none() {
             return Err(NavTileError::InvalidBounds(coord));
         }
         self.queue_tile(coord, None)
     }
 
-    /// Publishes a streamed rebuild for a pending generation using the active obstacle state
-    /// for that ticket. A stale completion returns false.
+    /// Publishes a streamed rebuild for a pending generation. Tile vertices use the local
+    /// basis at which the ticket was issued, even if the origin has since changed.
+    /// A stale completion returns false without changing the tile.
     pub fn publish_dirty_tile(
         &mut self,
         coord: NavTileCoord,
         generation: u64,
         tile: Option<NavMeshTile3d>,
     ) -> Result<bool, NavTileError> {
-        if !self.dirty.pending(coord).is_some_and(|entry| {
-            entry.generation == generation
-                && self
-                    .slots
-                    .get(&coord)
-                    .is_some_and(|slot| slot.epoch == entry.epoch)
-        }) {
+        let Some(entry) = self
+            .dirty
+            .pending(coord)
+            .filter(|entry| entry.generation == generation)
+        else {
+            return Ok(false);
+        };
+        if !self.accepts_rebuild(coord, entry) {
             return Ok(false);
         }
-        self.publish(coord, tile, generation, self.obstacles.revision())?;
-        self.dirty.cancel(coord, self.config);
+        self.publish(
+            coord,
+            tile,
+            entry.local_to_source,
+            generation,
+            self.obstacles.revision(),
+        )?;
+        self.dirty.cancel(coord, self.source_config);
         self.finish_slot(coord, true);
         Ok(true)
     }
@@ -279,7 +302,7 @@ impl TiledNavMesh3d {
     fn queue_tile(
         &mut self,
         coord: NavTileCoord,
-        footprint: Option<NavTileBounds>,
+        footprint: Option<SourceBounds>,
     ) -> Result<u64, NavTileError> {
         let generation = next_version(coord)?;
         let epoch = if let Some(slot) = self.slots.get(&coord) {
@@ -295,8 +318,23 @@ impl TiledNavMesh3d {
             generation
         };
         self.dirty
-            .mark(coord, self.config, epoch, generation, footprint);
+            .mark(coord, self.source_config, epoch, generation, footprint);
         Ok(generation)
+    }
+
+    fn slot_matches(&self, coord: NavTileCoord, entry: PendingTile) -> bool {
+        self.slots
+            .get(&coord)
+            .is_some_and(|slot| slot.epoch == entry.epoch)
+    }
+
+    fn accepts_rebuild(&self, coord: NavTileCoord, entry: PendingTile) -> bool {
+        self.slot_matches(coord, entry)
+            && (self.dirty.is_running(coord, entry.generation)
+                || self
+                    .dirty
+                    .pending(coord)
+                    .is_some_and(|pending| pending.generation == entry.generation))
     }
 
     fn set_slot(&mut self, coord: NavTileCoord, slot: TileSlot) {
@@ -330,36 +368,45 @@ impl TiledNavMesh3d {
         }
     }
 
-    fn obstacle_footprint(&self, coord: NavTileCoord) -> Option<NavTileBounds> {
+    fn obstacle_footprint(&self, coord: NavTileCoord) -> Option<SourceBounds> {
         let bounds = self
-            .config
+            .source_config
             .tile_bounds(coord)?
-            .expanded(self.config.tile_border);
+            .expanded(self.source_config.tile_border);
         self.obstacles
-            .intersecting(bounds)
-            .map(|obstacle| obstacle.xz_bounds())
-            .reduce(|a, b| NavTileBounds {
-                min: a.min.min(b.min),
-                max: a.max.max(b.max),
-            })
+            .intersecting(bounds.into())
+            .map(|obstacle| obstacle.bounds())
+            .reduce(SourceBounds::union)
     }
 
     fn publish(
         &mut self,
         coord: NavTileCoord,
         mut tile: Option<NavMeshTile3d>,
+        input_to_source: DVec3,
         generation: u64,
         obstacle_revision: u64,
     ) -> Result<Option<NavMeshTile3d>, NavTileError> {
         let bounds = self
-            .config
+            .source_config
             .tile_bounds(coord)
             .ok_or(NavTileError::InvalidBounds(coord))?;
         if let Some(tile) = &mut tile {
-            tile.prepare(coord, bounds, self.config.portal_edge_tolerance)?;
+            let input_bounds = self
+                .source_config
+                .translated(-input_to_source.xz())
+                .tile_bounds(coord);
+            tile.prepare(
+                coord,
+                bounds,
+                input_bounds,
+                self.source_config.portal_edge_tolerance,
+                input_to_source,
+            )?;
+            tile.set_source_to_local(self.source_to_local);
             tile.generation = generation;
             tile.obstacle_revision = obstacle_revision;
-            tile.blocked = self.obstacle_cover(bounds, tile);
+            tile.blocked = self.obstacle_cover(bounds.into(), tile);
             self.adjust_costs(tile, true);
         }
         let previous = match tile {

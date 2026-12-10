@@ -1,12 +1,10 @@
-use std::sync::Arc;
+use std::{collections::BTreeSet, sync::Arc};
 
 use nara_asset::{AssetLoadContext, AssetLoader, AssetProductRef, NpakEntryKind, RuntimeAssetMode};
 
-use crate::cooked::{CookedPrefab, CookedSceneError};
+use crate::cooked::{CookedPrefab, CookedSceneError, UnknownComponentPolicy};
 
-#[cfg(feature = "cook")]
-use super::SceneAssetLoader;
-use super::{SceneAssetError, record_scene_dependencies};
+use super::{SceneAssetError, SceneAssetLoader, record_scene_dependencies};
 
 /// Validated NPRF bytes and their immediate and deferred product dependencies.
 #[derive(Clone, Debug)]
@@ -18,8 +16,15 @@ pub struct PrefabAsset {
 
 impl PrefabAsset {
     pub fn from_cooked(bytes: impl Into<Arc<[u8]>>) -> Result<Self, CookedSceneError> {
-        let bytes = bytes.into();
+        Self::read_cooked(bytes.into(), |_| Ok(()))
+    }
+
+    fn read_cooked<E: From<CookedSceneError>>(
+        bytes: Arc<[u8]>,
+        inspect: impl FnOnce(&CookedPrefab<'_>) -> Result<(), E>,
+    ) -> Result<Self, E> {
         let cooked = CookedPrefab::parse(&bytes)?;
+        inspect(&cooked)?;
         let dependencies = Arc::from(cooked.asset_dependencies());
         let deferred_dependencies = Arc::from(cooked.deferred_asset_dependencies());
         Ok(Self {
@@ -48,7 +53,6 @@ impl PrefabAsset {
 /// Reads cooked NPRF or cooks authored prefabs using the live scene schema catalog.
 #[derive(Clone, Default)]
 pub struct PrefabAssetLoader {
-    #[cfg(feature = "cook")]
     pub(super) source: SceneAssetLoader,
 }
 
@@ -65,26 +69,32 @@ impl AssetLoader for PrefabAssetLoader {
         bytes: &[u8],
         context: &mut AssetLoadContext<'_>,
     ) -> Result<PrefabAsset, SceneAssetError> {
-        let asset = match context.mode() {
-            RuntimeAssetMode::Cooked => PrefabAsset::from_cooked(bytes)?,
+        let (bytes, embedded_prefabs) = match context.mode() {
+            RuntimeAssetMode::Cooked => (Arc::from(bytes), BTreeSet::new()),
             #[cfg(feature = "cook")]
             RuntimeAssetMode::Source => {
-                let cooked = self.source.with_source_documents(
+                let (cooked, prefabs) = self.source.with_source_documents(
                     bytes,
                     context,
                     nara_asset::PREFAB_IMPORTER,
                     |id, prefab, schemas, load| crate::cook::cook_prefab(id, prefab, schemas, load),
                 )?;
-                PrefabAsset::from_cooked(cooked.bytes)?
+                (cooked.bytes.into(), prefabs)
             }
             #[cfg(not(feature = "cook"))]
             RuntimeAssetMode::Source => return Err(SceneAssetError::SourceDisabled),
         };
-        record_scene_dependencies(
-            context,
-            asset.asset_dependencies(),
-            asset.deferred_asset_dependencies(),
-        );
-        Ok(asset)
+        PrefabAsset::read_cooked(bytes, |prefab| {
+            let registry = self.source.native_registry()?;
+            let prepared = prefab.prepare_template(&registry, UnknownComponentPolicy::Skip)?;
+            record_scene_dependencies(
+                context,
+                &prepared,
+                NpakEntryKind::Prefab,
+                &embedded_prefabs,
+                prefab.asset_dependencies(),
+                prefab.deferred_asset_dependencies(),
+            )
+        })
     }
 }

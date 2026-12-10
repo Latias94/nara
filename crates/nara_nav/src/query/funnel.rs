@@ -1,7 +1,6 @@
 use std::collections::VecDeque;
 
 use glam::{DVec2, DVec3, Vec3Swizzles};
-use nara_core::Vec3;
 
 #[derive(Clone, Copy)]
 struct Corner {
@@ -30,7 +29,7 @@ fn turn(origin: Corner, side: Corner, candidate: DVec3) -> f64 {
         .perp_dot((candidate - origin.position).xz())
 }
 
-pub(crate) fn pull(corridor: &[PortalEdge], start: DVec3, goal: DVec3) -> Vec<Vec3> {
+pub(crate) fn pull(corridor: &[PortalEdge], start: DVec3, goal: DVec3) -> Vec<DVec3> {
     // Projection onto a crease can select either incident triangle. A portal already
     // occupied by an endpoint places no constraint on the next tangent. Test in XYZ
     // so a coincident edge on another floor still participates in the funnel.
@@ -86,20 +85,20 @@ pub(crate) fn pull(corridor: &[PortalEdge], start: DVec3, goal: DVec3) -> Vec<Ve
     };
     extend_hull(&mut left, &mut right, &mut apex, &mut corners, end, 1.0);
     corners.extend(left);
-    let mut points = vec![start.as_vec3()];
+    let mut points = vec![start];
     let mut samples = Vec::new();
     for segment in corners.windows(2) {
         append_segment(&mut points, &mut samples, &portals, segment[0], segment[1]);
     }
-    points.push(goal.as_vec3());
+    points.push(goal);
     points.dedup();
     let mut count = 0;
     for index in 0..points.len() {
         let next = points[index];
         while count >= 2 {
-            let before = points[count - 2].as_dvec3();
-            let current = points[count - 1].as_dvec3();
-            let after = next.as_dvec3();
+            let before = points[count - 2];
+            let current = points[count - 1];
+            let after = next;
             let span = after - before;
             let scale = before
                 .abs()
@@ -154,18 +153,18 @@ fn extend_hull(
     }
 }
 
-fn append_midpoints(points: &mut Vec<Vec3>, portals: &[PortalEdge], end: DVec3) {
+fn append_midpoints(points: &mut Vec<DVec3>, portals: &[PortalEdge], end: DVec3) {
     for portal in portals {
-        points.push(portal.outgoing[0].midpoint(portal.outgoing[1]).as_vec3());
-        points.push(portal.incoming[0].midpoint(portal.incoming[1]).as_vec3());
+        points.push(portal.outgoing[0].midpoint(portal.outgoing[1]));
+        points.push(portal.incoming[0].midpoint(portal.incoming[1]));
     }
-    points.push(end.as_vec3());
+    points.push(end);
 }
 
 /// Lift the pulled segment onto its own triangles. A crossing is determined by its position
 /// along that specific shared XYZ edge, including when a different floor covers the same XZ.
 fn append_segment(
-    points: &mut Vec<Vec3>,
+    points: &mut Vec<DVec3>,
     samples: &mut Vec<DVec3>,
     portals: &[PortalEdge],
     from: Corner,
@@ -190,7 +189,7 @@ fn append_segment(
         else {
             // A folded projection or a rounded boundary endpoint has no ordered XZ chord.
             append_midpoints(points, crossed, to.position);
-            points.push(entry(to).as_vec3());
+            points.push(entry(to));
             return;
         };
         samples.push(left.lerp(right, edge_t));
@@ -217,12 +216,12 @@ fn append_segment(
             && (incoming.cross(outgoing).length() > pos_eps * (pair[1] - anchor).length()
                 || incoming.dot(outgoing) < 0.0)
         {
-            points.push(pair[0].as_vec3());
+            points.push(pair[0]);
             anchor = pair[0];
         }
     }
-    points.push(to.position.as_vec3());
-    points.push(entry(to).as_vec3());
+    points.push(to.position);
+    points.push(entry(to));
 }
 
 const REL_EPS: f64 = 64.0 * f64::EPSILON;

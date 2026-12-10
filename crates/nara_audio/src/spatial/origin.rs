@@ -1,9 +1,11 @@
+use std::time::Duration;
+
 use bevy_ecs::{
     entity::EntityHashMap,
     prelude::{Entity, Res, ResMut, Resource},
 };
 use nara_core::Vec3;
-use nara_scene::WorldOriginRebaseEvent;
+use nara_scene::{WorldOriginRebaseEvent, WorldOriginRebasePoses3d};
 
 use crate::{AudioClockMode, AudioVelocity3d};
 
@@ -24,23 +26,35 @@ impl DopplerHistory {
 
 #[derive(Default)]
 pub(crate) struct PoseSamples {
-    previous: EntityHashMap<Vec3>,
-    current: EntityHashMap<Vec3>,
+    previous: EntityHashMap<PoseSample>,
+    current: EntityHashMap<PoseSample>,
+}
+
+struct PoseSample {
+    position: Vec3,
+    elapsed: Duration,
 }
 
 impl PoseSamples {
     pub(crate) fn sample(
         &mut self,
         entity: Entity,
-        current: Vec3,
-        seconds: f32,
+        position: Vec3,
+        elapsed: Duration,
     ) -> Option<AudioVelocity3d> {
-        if seconds <= 0.0 || !current.is_finite() {
+        if !position.is_finite() {
             return None;
         }
-        self.current.insert(entity, current);
+        self.current
+            .insert(entity, PoseSample { position, elapsed });
         let previous = self.previous.get(&entity)?;
-        let velocity = (current - *previous) / seconds;
+        let interval = elapsed.checked_sub(previous.elapsed)?;
+        if interval.is_zero() {
+            return None;
+        }
+        let velocity = ((position.as_dvec3() - previous.position.as_dvec3())
+            / interval.as_secs_f64())
+        .as_vec3();
         velocity.is_finite().then_some(AudioVelocity3d(velocity))
     }
 
@@ -48,16 +62,25 @@ impl PoseSamples {
         std::mem::swap(&mut self.previous, &mut self.current);
         self.current.clear();
     }
+
+    pub(crate) fn clear(&mut self) {
+        self.previous.clear();
+        self.current.clear();
+    }
 }
 
 pub(crate) fn rebase_doppler(
     event: Res<WorldOriginRebaseEvent>,
+    poses: Option<Res<WorldOriginRebasePoses3d>>,
     mut history: ResMut<DopplerHistory>,
 ) {
     let history = &mut *history;
     for samples in [&mut history.gameplay, &mut history.realtime] {
-        for position in samples.previous.values_mut() {
-            *position -= event.delta;
+        for (&entity, sample) in &mut samples.previous {
+            sample.position = poses.as_ref().map_or_else(
+                || sample.position - event.delta,
+                |poses| poses.translate_position(entity, sample.position, -event.delta),
+            );
         }
     }
 }

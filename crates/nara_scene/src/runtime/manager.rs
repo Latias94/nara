@@ -42,6 +42,7 @@ pub use prefab::{
     PrefabParentUnloadPolicy, PrefabReady, PrefabSpawnOutcome, instantiate_prefab_asset_sync,
     instantiate_prefab_sync,
 };
+pub(crate) use preload::SceneRetryStamp;
 use preload::{Preload, PreloadStamp, Progress};
 pub use spawn::{
     instantiate_scene_asset_sync, instantiate_scene_sync, switch_scene_asset_sync,
@@ -117,7 +118,7 @@ pub enum SceneLoadProgress {
     },
     /// The scene and its dependencies are resident. Activation still validates native components.
     Ready,
-    /// The asset mount or scene revision changed, or a ready dependency lost residency.
+    /// The asset mount, scene, or a prepared dependency changed.
     Stale,
     Failed(String),
 }
@@ -283,6 +284,7 @@ struct Instance {
     entities: BTreeMap<EntityUuid, Entity>,
     prefab_targets: Option<(Arc<AnimationTargetBindings>, EntityHashMap<EntityUuid>)>,
     lease: Option<SceneLease>,
+    failed_inputs: Option<SceneRetryStamp>,
 }
 
 #[derive(Default)]
@@ -367,6 +369,7 @@ impl SceneManager {
                 entities: BTreeMap::new(),
                 prefab_targets: None,
                 lease: None,
+                failed_inputs: None,
             },
         );
         instance
@@ -473,6 +476,14 @@ impl SceneManager {
     #[must_use]
     pub fn state(&self, instance: SceneInstanceId) -> Option<&SceneLoadState> {
         self.instances.get(&instance).map(|entry| &entry.state)
+    }
+
+    pub(crate) fn take_failed_activation_inputs(
+        &mut self,
+        instance: SceneInstanceId,
+    ) -> Option<SceneRetryStamp> {
+        self.despawn_scene(instance);
+        self.instances.get_mut(&instance)?.failed_inputs.take()
     }
 
     /// Returns the residency pins held by a committed scene or prefab instance.
@@ -657,12 +668,12 @@ pub(super) fn update_scenes(world: &mut World) {
                     ActivationKind::Additive
                 };
                 if let Err(error) =
-                    instantiate_pending(world, Some(instance), scene_id, &asset, request, kind)
+                    instantiate_pending(world, Some(instance), scene_id, &asset, &mut request, kind)
                 {
-                    fail(world, instance, scene_id, &error);
+                    fail(world, instance, scene_id, &request, &error);
                 }
             }
-            Err(error) => fail(world, instance, scene_id, &error),
+            Err(error) => fail(world, instance, scene_id, &request, &error),
         }
     }
     transition::advance(world);
@@ -673,7 +684,7 @@ fn instantiate_pending(
     instance: Option<SceneInstanceId>,
     scene_id: AssetId,
     asset: &SceneAsset,
-    mut request: PendingScene,
+    request: &mut PendingScene,
     kind: ActivationKind,
 ) -> Result<SceneInstanceId, SceneError> {
     let scene = CookedScene::parse(asset.bytes())?;
@@ -684,17 +695,7 @@ fn instantiate_pending(
         request.options,
         request.preload_source.as_ref(),
     )?;
-    if request.authored_world_space
-        && let Some(origin) = world.get_resource::<crate::WorldOriginOffset3d>()
-        && origin.accumulated_offset != [0.0; 3]
-    {
-        prepared.map_root_components::<crate::spatial::Transform3d>(|transform| {
-            let mut transform = transform.unwrap_or_default();
-            transform.translation =
-                origin.world_f64_to_local(transform.translation.to_array().map(f64::from));
-            transform
-        });
-    }
+    kind.rebase_prepared(world, &mut prepared, request.authored_world_space);
     let (_, dependencies) = request
         .prepared
         .as_mut()
@@ -743,6 +744,20 @@ enum ActivationKind {
 impl ActivationKind {
     fn replaces_main(self) -> bool {
         self != Self::Additive
+    }
+
+    fn rebase_prepared(self, world: &mut World, scene: &mut PreparedScene<'_>, absolute: bool) {
+        if let Some(&origin) = world.get_resource::<crate::WorldOriginOffset3d>()
+            && origin.accumulated_offset != [0.0; 3]
+            && (absolute
+                || self.replaces_main()
+                    && scene
+                        .component_rows::<crate::WorldPartitionGridSource>()
+                        .next()
+                        .is_some())
+        {
+            scene.rebase_3d_roots(world, origin);
+        }
     }
 }
 
@@ -908,14 +923,24 @@ fn commit_instance(
     Ok(())
 }
 
-fn fail(world: &mut World, instance: SceneInstanceId, scene_id: AssetId, error: &SceneError) {
+fn fail(
+    world: &mut World,
+    instance: SceneInstanceId,
+    scene_id: AssetId,
+    request: &PendingScene,
+    error: &SceneError,
+) {
     let message = error.to_string();
+    let failed_inputs = request
+        .authored_world_space
+        .then(|| request.retry_stamp(world));
     let mut manager = world.resource_mut::<SceneManager>();
     manager.pending.remove(&instance);
     let Some(entry) = manager.instances.get_mut(&instance) else {
         return;
     };
     entry.state = SceneLoadState::Failed(message.clone());
+    entry.failed_inputs = failed_inputs;
     if manager.switching == Some(instance) {
         manager.switching = None;
     }
