@@ -30,8 +30,26 @@ export function isExternalRequest(url, origin) {
 
 export function redactDiagnostics(text) {
   return text
-    .replace(/(wss?:\/\/127\.0\.0\.1:)\d+(?=\/|\b)/gi, "$1<redacted>")
+    .replace(/(wss?:\/\/(?:127\.0\.0\.1|localhost|\[::1\]):)\d+(?=\/|\b)/gi, "$1<redacted>")
     .replace(/(?<![\w])(?:file:\/\/\/?)?(?:[A-Za-z]:[\\/]|\/(?:Users|home)\/)[^\r\n"'<>()[\]]*/g, "<redacted-path>");
+}
+
+export function sanitizeReport(value) {
+  if (typeof value === "string") return redactDiagnostics(value);
+  if (Array.isArray(value)) return value.map(sanitizeReport);
+  if (value === null || typeof value !== "object") return value;
+  const entries = new Map();
+  for (const [key, item] of Object.entries(value)) {
+    const redacted = redactDiagnostics(key);
+    let label = redacted;
+    for (let suffix = 2; entries.has(label); suffix += 1) label = `${redacted} (${suffix})`;
+    entries.set(label, sanitizeReport(item));
+  }
+  return Object.fromEntries(entries);
+}
+
+export function isTransientProfileRemovalError(code) {
+  return ["EBUSY", "EPERM", "ENOTEMPTY", "EACCES", "EMFILE", "ENFILE"].includes(code);
 }
 
 export function adapterEvidence(adapter, expected) {
@@ -57,9 +75,12 @@ export function wave11FrameComplete(record) {
   return Boolean(verifiedPresentation(record) && record.wave11?.scene && record.wave11.view && record.wave11.particleOutput);
 }
 
-export function verifyDefaultSandbox(overrides, commandLine = "") {
+export function verifyDefaultSandbox(overrides, commandLine) {
   assert.deepEqual(overrides, launchOverrides({}), "Wave 11 requires default browser sandbox and WebGPU policy");
-  assert.doesNotMatch(commandLine, /(?:^|\s)--(?:no-sandbox|disable-gpu-sandbox|ignore-gpu-blocklist|enable-unsafe-webgpu)(?=\s|=|$)/i,
+  if (arguments.length === 1) return;
+  assert.ok(typeof commandLine === "string" && commandLine.trim(), "Missing browser command line");
+  const prohibited = /(?:^|[\s"'])--(?:(?:no-sandbox|disable-gpu-sandbox|disable-seccomp-filter-sandbox|disable-gpu-compositing|ignore-gpu-blocklist|enable-unsafe-webgpu)(?=[\s"'=]|$)|use-(?:gl|angle)=["']?swiftshader(?=[\s"']|$))/i;
+  assert.doesNotMatch(commandLine, prohibited,
     "Browser command line contains a prohibited sandbox or WebGPU override");
 }
 
@@ -189,6 +210,7 @@ const WAVE11_DRAWS = ["motionVectors", "fs_ssr", "fs_taa", "fs_sharpen", "csm",
   "froxelLighting", "froxelComposite", "transmission", "skin2d"];
 const WAVE11_DISPATCHES = { "nara_gpu_particles_2d:cs_advance": 8,
   "nara_gpu_particles_2d:cs_plan": 1, "nara_gpu_particles_2d:cs_compact": 8 };
+const WAVE11_FROXEL_STAGES = ["froxel injection", "froxel lighting", "froxel integration", "froxel composite"];
 const WAVE11_LIMITS = { maxSampledTexturesPerShaderStage: 16, maxSamplersPerShaderStage: 16,
   maxStorageBuffersPerShaderStage: 8, maxBindGroups: 4 };
 
@@ -204,6 +226,10 @@ function halton(index, base) {
 const finite = (values, length) => values?.length === length && values.every(Number.isFinite);
 const near = (a, b, epsilon = 1e-5) => a?.length === b.length &&
   a.every((value, index) => Math.abs(value - b[index]) <= epsilon);
+
+export function verifyWave11Allocations(gpu) {
+  assert.deepEqual(gpu.allocations, gpu.frames.at(-1).wave11.allocations, "WebGPU allocated resources after the final frame");
+}
 
 export function verifyWave11(gpu) {
   const { frames, submitted, completed, engineCompleted, engineFailed } = gpu;
@@ -255,8 +281,9 @@ export function verifyWave11(gpu) {
       assert.ok(draws[name] > 0, `No ${name} GPU draw on frame ${index}`);
       totals[name] += draws[name];
     }
-    assert.equal(csmLayers, 3, `Expected three encoded directional shadow cascades on frame ${index}`);
-    assert.ok(taa && taa.previous === last.wave11.taa?.current && taa.previous !== taa.current && taa.previous !== taa.input,
+    assert.equal(csmLayers, 3, `Expected three distinct directional shadow cascades on frame ${index}`);
+    assert.ok(taa?.input && taa.previous && taa.current && taa.previous === last.wave11.taa?.current &&
+      taa.previous !== taa.current && taa.previous !== taa.input,
       `TAA did not read the preceding history texture on frame ${index}`);
     const directional = lighting?.records.find(({ kind }) => kind === 0);
     const point = lighting?.records.find(({ kind }) => kind === 1);
@@ -271,6 +298,7 @@ export function verifyWave11(gpu) {
     localFogBytes = Math.max(localFogBytes, record.wave11.localFogBytes);
     assert.deepEqual(record.dispatchZ["froxel injection"], [[16, 12, 12]], `Missing froxel grid on frame ${index}`);
     assert.deepEqual(record.dispatchZ["froxel integration"], [[8, 6, 1]], `Missing froxel integration on frame ${index}`);
+    assert.deepEqual(record.wave11.froxelStages, WAVE11_FROXEL_STAGES, `Froxel stages out of order on frame ${index}`);
     const pillars = instancedDraws.find(({ indices }) => indices === 72);
     assert.ok(pillars?.instances >= 12 && pillars.instances <= 24, `No MultiMesh3d pillar batch on frame ${index}`);
     instanced.push(pillars.instances);
@@ -294,7 +322,7 @@ export function verifyWave11(gpu) {
     "Refraction control did not change the crystal IOR");
   assert.ok(near(neutral.view.eye, final.view.eye) && sameMatrix(neutral.view.clip, final.view.clip) &&
     near(neutral.scene.spinner, final.scene.spinner), "The camera or set moved during the refraction control");
-  assert.deepEqual(gpu.allocations, frames.at(-1).wave11.allocations, "WebGPU allocated resources after the final frame");
+  verifyWave11Allocations(gpu);
   const warmup = frames[WAVE11_STEADY_START - 1].wave11.allocations;
   const renderBuffers = gpu.allocations.buffers - warmup.buffers;
   const submissionProofBuffers = gpu.allocations.submissionProofBuffers - warmup.submissionProofBuffers;
@@ -311,14 +339,21 @@ export function verifyWave11(gpu) {
   };
 }
 
-export function verifyWave11Pixels({ rebase, fullCanvasRebase, refraction, outsideCrystal, ribbonMotion, ribbonPixels, particlePixels }) {
+export function verifyWave11Pixels({ rebase, fullCanvasRebase, refraction, outsideCrystal,
+  ribbonMotion, ribbonPixels, particleMotion, particlePixels }) {
   assert.ok(rebase.meanAbsoluteRgb <= 1 && rebase.meanAbsoluteLuma <= 1 &&
     Math.abs(rebase.signedLuma) <= 0.35 && rebase.outlierRatio <= 0.015,
   `10 km rebase visibly changed the 3D viewport: ${JSON.stringify(rebase)}`);
   assert.ok(fullCanvasRebase.meanAbsoluteRgb <= 1.25 && fullCanvasRebase.meanAbsoluteLuma <= 1.25,
     `10 km rebase visibly changed the canvas: ${JSON.stringify(fullCanvasRebase)}`);
-  assert.ok(refraction.meanAbsoluteRgb >= 2 && refraction.warmCoolSwapRatio >= 0.01 && outsideCrystal.meanAbsoluteRgb <= 1,
+  const { neutral, final, shiftPixels, zeroLagCorrelation, shiftedCorrelation, footprintDelta } = refraction;
+  const bothStripes = (coverage) => coverage?.warm >= 0.02 && coverage?.cool >= 0.02;
+  assert.ok(refraction.meanAbsoluteRgb >= 2 && refraction.warmCoolSwapRatio >= 0.01 && outsideCrystal.meanAbsoluteRgb <= 1 &&
+    bothStripes(neutral) && bothStripes(final) && footprintDelta >= 0.02 &&
+    Math.abs(shiftPixels) >= 2 && shiftedCorrelation >= 0.45 && shiftedCorrelation - zeroLagCorrelation >= 0.12,
     `The crystal did not shift the background bars: ${JSON.stringify({ refraction, outsideCrystal })}`);
-  assert.ok(ribbonMotion.meanAbsoluteRgb >= 2 && ribbonPixels >= 900 && particlePixels >= 300,
-    `Missing visible live 2D skinning or particles: ${JSON.stringify({ ribbonMotion, ribbonPixels, particlePixels })}`);
+  assert.ok(ribbonMotion.meanAbsoluteRgb >= 2 && ribbonPixels >= 900,
+    `Missing visible live 2D skinning: ${JSON.stringify({ ribbonMotion, ribbonPixels })}`);
+  assert.ok(particlePixels >= 300 && particleMotion?.meanAbsoluteRgb >= 1 && particleMotion.outlierRatio >= 0.01,
+    `Missing visible 2D particle motion: ${JSON.stringify({ particleMotion, particlePixels })}`);
 }

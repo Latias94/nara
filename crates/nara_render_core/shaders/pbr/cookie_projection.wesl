@@ -70,6 +70,23 @@ fn cookie_sample_mip(atlas: texture_2d_array<f32>, linear_sampler: sampler, laye
     return textureSampleLevel(atlas, linear_sampler, texel * inverse_atlas_size, i32(layer - 1u), 0.0).rgb;
 }
 
+fn cookie_sample_lod(atlas: texture_2d_array<f32>, linear_sampler: sampler, layer: u32,
+    rect: vec4u, uv: vec2f, lod: f32) -> vec3f {
+    let inverse_atlas_size = 1.0 / vec2f(textureDimensions(atlas, 0));
+    let level = u32(lod);
+    let blend = fract(lod);
+    let passes = select(1u, 2u, blend > 0.0);
+    var colors: array<vec3f, 2>;
+    for (var mip_pass = 0u; mip_pass < passes; mip_pass += 1u) {
+        colors[mip_pass] = cookie_sample_mip(atlas, linear_sampler, layer,
+            cookie_mip_rect(rect, level + mip_pass), uv, inverse_atlas_size);
+    }
+    if passes == 1u {
+        return colors[0];
+    }
+    return mix(colors[0], colors[1], blend);
+}
+
 // Footprint columns are offsets spanning one pixel in X and Y, plus one depth cell for a volume.
 fn cookie_modulation(light: Light, relative: vec3f, footprint: mat3x3f,
     atlas: texture_2d_array<f32>, linear_sampler: sampler) -> vec3f {
@@ -95,7 +112,6 @@ fn cookie_modulation(light: Light, relative: vec3f, footprint: mat3x3f,
     }
 
     let rect = light.cookie_rect;
-    let inverse_atlas_size = 1.0 / vec2f(textureDimensions(atlas, 0));
     let last_level = firstLeadingBit(max(rect.z, rect.w));
     let texel_scale = light.cookie_uv.xy * vec2f(rect.zw);
     let gradient = transpose(projected.gradient) * footprint;
@@ -107,15 +123,6 @@ fn cookie_modulation(light: Light, relative: vec3f, footprint: mat3x3f,
     if (bitcast<u32>(width) & 0x7f800000u) != 0x7f800000u {
         lod = min(log2(max(width, 1.0)), lod);
     }
-    let level = u32(lod);
-    let blend = fract(lod);
-    let passes = select(1u, 2u, blend > 0.0);
-    var color = vec3f(0.0);
-    for (var mip_pass = 0u; mip_pass < passes; mip_pass += 1u) {
-        let sample_color = cookie_sample_mip(atlas, linear_sampler, light.cookie_layer,
-            cookie_mip_rect(rect, level + mip_pass), uv, inverse_atlas_size);
-        let weight = select(1.0 - blend, blend, mip_pass == 1u);
-        color += sample_color * select(1.0, weight, passes > 1u);
-    }
+    let color = cookie_sample_lod(atlas, linear_sampler, light.cookie_layer, rect, uv, lod);
     return mix(vec3f(1.0), color, intensity);
 }

@@ -18,7 +18,7 @@ export function next_animation_frame() {
 }
 export function frame_requested(frame) {
     const api = globalThis.__nara_e2e;
-    return frame <= (api?.lastFrame ?? Infinity) && !api?.state.gpu.readbackPending;
+    return frame <= (api?.lastFrame ?? Infinity) && !api?.state?.gpu?.readbackPending;
 }
 export function simulation_frozen() { return globalThis.__nara_e2e?.freeze ?? false; }
 export function begin_frame(frame, pending) { globalThis.__nara_e2e?.beginFrame(frame, pending); }

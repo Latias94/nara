@@ -32,15 +32,16 @@ fn scalar_mip(source: ScalarSource, uv: vec2f, level: u32, linear: bool) -> f32 
     let base = vec2i(floor(footprint));
     let weight = select(vec2f(0.0), fract(footprint), linear);
     let taps = select(1u, 4u, linear);
-    var sum = 0.0;
+    var samples = vec4f(0.0);
     for (var k = 0u; k < taps; k += 1u) {
         let ox = i32(k & 1u);
         let oy = i32(k >> 1u);
-        let wx = select(1.0 - weight.x, weight.x, ox != 0);
-        let wy = select(1.0 - weight.y, weight.y, oy != 0);
-        sum += scalar_texel(base + vec2i(ox, oy), size, start, source) * select(1.0, wx * wy, linear);
+        samples[k] = scalar_texel(base + vec2i(ox, oy), size, start, source);
     }
-    return sum;
+    if !linear {
+        return samples.x;
+    }
+    return mix(mix(samples.x, samples.y, weight.x), mix(samples.z, samples.w, weight.x), weight.y);
 }
 
 fn scalar_lod(source: ScalarSource, uv: vec2f, lod: f32) -> f32 {
@@ -59,12 +60,14 @@ fn scalar_lod(source: ScalarSource, uv: vec2f, lod: f32) -> f32 {
         blend = fract(level);
     }
     let passes = select(1u, 2u, blend > 0.0);
-    var sum = 0.0;
+    var mips = vec2f(0.0);
     for (var mip_pass = 0u; mip_pass < passes; mip_pass += 1u) {
-        let weight = select(1.0 - blend, blend, mip_pass == 1u);
-        sum += scalar_mip(source, uv, first + mip_pass, linear) * select(1.0, weight, passes > 1u);
+        mips[mip_pass] = scalar_mip(source, uv, first + mip_pass, linear);
     }
-    return sum;
+    if passes == 1u {
+        return mips.x;
+    }
+    return mix(mips.x, mips.y, blend);
 }
 
 fn sample_layer_scalar(source: ScalarSource, uv: vec2f, gradient_x: vec2f, gradient_y: vec2f) -> f32 {
