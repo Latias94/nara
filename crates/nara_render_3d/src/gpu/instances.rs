@@ -8,7 +8,7 @@ use bytemuck::{Pod, Zeroable};
 use nara_asset::{
     AssetServer, Assets, Handle,
     image::ImageAsset,
-    model::{Material3dAsset, MeshAsset, MeshTopology},
+    model::{Material3dAsset, MeshAsset, MeshTopology, ShadingModel3d},
 };
 use nara_core::{Aabb3d, Affine3A, Mat4, Vec3, Vec4};
 use nara_ecs::{
@@ -19,7 +19,7 @@ use nara_ecs::{
     },
 };
 use nara_render_core::{RenderImage2d, RenderViewId};
-use nara_render_data::{MaterialInstanceData3d, RenderLayers};
+use nara_render_data::{MaterialInstanceData3d, MultiMesh3dInstance, RenderLayers};
 use nara_scene::{
     LiveEntityAddress, SceneManager, SceneMember,
     spatial::{ChildOf, GlobalTransform3d, InheritedVisibility, MorphWeights3d},
@@ -41,6 +41,9 @@ use super::{
     morph::MorphFrame,
     scene::{Matrix, SkinWinding, skin_joint_range, skinned_bounds},
 };
+
+mod multi;
+use multi::{MultiDraw, MultiExtractor};
 
 #[cfg(test)]
 #[path = "../../tests/unit/gpu/instances/tests.rs"]
@@ -79,6 +82,7 @@ pub(super) struct DrawData {
     pub(super) lightmap_uv_rect: [f32; 4],
     pub(super) lightmap_meta: [u32; 4],
     custom: [u32; 4],
+    instance_color: [f32; 4],
 }
 
 impl DrawData {
@@ -93,8 +97,8 @@ impl DrawData {
         f32::from_bits(self.morph[3])
     }
 
-    fn from_transform(transform: &GlobalTransform3d) -> Option<Self> {
-        let model = transform.matrix();
+    fn from_transform(transform: Affine3A) -> Option<Self> {
+        let model = Mat4::from(transform);
         let determinant = model.determinant();
         if !determinant.is_finite() || determinant == 0.0 {
             return None;
@@ -117,7 +121,7 @@ impl DrawData {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
-struct InstanceKey(Entity, Variant);
+struct InstanceKey(Entity, Variant, Option<usize>);
 
 pub(super) struct Draw {
     pub(super) entity: Entity,
@@ -138,23 +142,44 @@ pub(super) struct Draw {
     pub(super) no_decal_receiver: bool,
     pub(super) transform: Affine3A,
     pub(super) lightmap: Option<DrawLightmap>,
+    pub(super) multi: Option<MultiDraw>,
     uncertain_winding: bool,
+}
+
+impl Draw {
+    fn key(&self) -> InstanceKey {
+        InstanceKey(self.entity, self.variant, self.instance_ordinal())
+    }
+
+    pub(super) fn instance_ordinal(&self) -> Option<usize> {
+        self.multi.map(|multi| multi.ordinal)
+    }
 }
 
 #[derive(Clone, Copy, PartialEq)]
 pub(super) struct MaterialRoute {
     pub(super) scene_color: bool,
+    pub(super) stock_transmission: bool,
     pub(super) pbr: bool,
     pub(super) unlit: bool,
     padding: f32,
 }
 
 impl MaterialRoute {
-    fn new(requested: Option<&Material3d>, last_good: Option<Material3dOptions>) -> Self {
-        let requested = requested.map_or_else(Material3dOptions::default, Material3d::options);
+    fn new(material: &MaterialInputs<'_>, last_good: Option<Material3dOptions>) -> Self {
+        let stock_transmission = material.shader.is_none()
+            && material.base.is_some_and(|asset| {
+                let descriptor = asset.descriptor();
+                descriptor.shading_model == ShadingModel3d::Pbr
+                    && descriptor.transmission_factor > 0.0
+            });
+        let requested = material
+            .shader
+            .map_or_else(Material3dOptions::default, Material3d::options);
         let last_good = last_good.unwrap_or(requested);
         Self {
-            scene_color: last_good.uses_scene_color,
+            scene_color: stock_transmission || last_good.uses_scene_color,
+            stock_transmission,
             pbr: requested.tier != MaterialLayoutTier::UnlitCustom
                 || last_good.tier != MaterialLayoutTier::UnlitCustom,
             unlit: requested.tier == MaterialLayoutTier::UnlitCustom
@@ -195,11 +220,12 @@ fn pad_vertex_bounds(bounds: Aabb3d, padding: f32) -> Option<Aabb3d> {
 struct DrawSource<'a> {
     entity: EntityRef<'a>,
     mesh: &'a Arc<MeshAsset>,
-    transform: &'a GlobalTransform3d,
+    transform: Affine3A,
     layers: RenderLayers,
     request: DrawRequest,
     lod_group: bool,
-    override_material: Option<&'a StandardMaterial>,
+    override_material: Option<&'a Arc<Material3dAsset>>,
+    multi: Option<(MultiDraw, &'a MultiMesh3dInstance)>,
 }
 
 #[derive(Default)]
@@ -207,6 +233,7 @@ pub(super) struct InstanceTable {
     stamp: Option<(WorldId, Tick)>,
     synced: bool,
     meshes: CachedQuery<MeshQuery>,
+    multi: MultiExtractor,
     lod_groups: CachedQuery<LodQuery>,
     slots: HashMap<InstanceKey, usize>,
     pub(super) lods: LodFrame,
@@ -219,7 +246,7 @@ pub(super) struct InstanceTable {
     pub(super) last_good: HashMap<Entity, Material3dOptions>,
     pub(super) joints: Vec<Matrix>,
     pub(super) morph: MorphFrame,
-    material_edits: Vec<(usize, Option<StandardMaterial>)>,
+    material_edits: Vec<(usize, Option<Arc<Material3dAsset>>)>,
     deformed_meshes: HashSet<MeshKey>,
     skin_palette: Vec<Mat4>,
     skin_joint_ranges: HashMap<MeshKey, Range<usize>>,
@@ -255,7 +282,7 @@ impl InstanceTable {
     #[cfg(test)]
     fn authored_slot(&self, entity: Entity) -> Option<usize> {
         self.slots
-            .get(&InstanceKey(entity, Variant::Authored))
+            .get(&InstanceKey(entity, Variant::Authored, None))
             .copied()
     }
 
@@ -317,11 +344,12 @@ impl InstanceTable {
                     DrawSource {
                         entity,
                         mesh: &mesh.0,
-                        transform,
+                        transform: transform.affine(),
                         layers: entity.get::<RenderLayers>().copied().unwrap_or_default(),
                         request: DrawRequest::AUTHORED,
                         lod_group: false,
                         override_material: None,
+                        multi: None,
                     },
                 )?;
             }
@@ -346,11 +374,14 @@ impl InstanceTable {
                         DrawSource {
                             entity,
                             mesh,
-                            transform,
+                            transform: transform.affine(),
                             layers,
                             request,
                             lod_group: true,
-                            override_material: selected.and_then(|draw| draw.material.as_ref()),
+                            override_material: selected.and_then(|draw| {
+                                draw.material.as_ref().map(|material| &material.0)
+                            }),
+                            multi: None,
                         },
                     )?;
                 }
@@ -358,6 +389,11 @@ impl InstanceTable {
         }
         lods.finish(views);
         self.lods = lods;
+
+        let mut multi = std::mem::take(&mut self.multi);
+        let result = multi.extract(world, self);
+        self.multi = multi;
+        result?;
 
         for slot in (0..self.draws.len()).rev() {
             if self.order.get(self.draws[slot].order) != Some(&slot) {
@@ -383,24 +419,41 @@ impl InstanceTable {
             request,
             lod_group,
             override_material,
+            multi,
         } = source;
         let teleport_generation = entity
             .get::<nara_app::SpatialDiscontinuity>()
             .map_or(0, nara_app::SpatialDiscontinuity::generation);
         let no_shadow_caster = !request.shadow || entity.contains::<NotShadowCaster>();
-        let no_shadow_receiver = entity.contains::<NotShadowReceiver>();
+        let no_shadow_receiver = entity.contains::<NotShadowReceiver>()
+            || multi.is_some_and(|(draw, _)| !draw.receive_shadows);
         let no_decal_receiver = entity.contains::<NotDecalReceiver>();
-        let custom = entity
-            .get::<MaterialInstanceData3d>()
-            .map_or(Vec4::ZERO, |data| data.0)
+        let custom = multi
+            .map_or_else(
+                || {
+                    entity
+                        .get::<MaterialInstanceData3d>()
+                        .map_or(Vec4::ZERO, |data| data.0)
+                },
+                |(_, instance)| instance.custom,
+            )
             .to_array()
             .map(f32::to_bits);
-        let key = InstanceKey(entity.id(), request.variant);
+        let color = multi
+            .map_or(Vec4::ONE, |(_, instance)| instance.color)
+            .to_array();
+        let multi = multi.map(|(draw, _)| draw);
+        let ordinal = multi.map(|instance| instance.ordinal);
+        let local_bounds = multi.and_then(|instance| instance.local_bounds);
+        let key = InstanceKey(entity.id(), request.variant, ordinal);
         let slot = self.slots.get(&key).copied();
         let previous = slot.map(|slot| &self.draws[slot]);
-        let transform_changed = previous.is_none_or(|draw| draw.transform != transform.affine());
+        let transform_changed = previous.is_none_or(|draw| draw.transform != transform);
         let mesh_changed = previous.is_none_or(|draw| !Arc::ptr_eq(&draw.mesh.0, mesh));
-        let geometry_changed = transform_changed || mesh_changed;
+        let geometry_changed = transform_changed
+            || mesh_changed
+            || previous.and_then(|draw| draw.multi.and_then(|instance| instance.local_bounds))
+                != local_bounds;
         let deformed = mesh.attributes().skin.is_some() || !mesh.default_morph_weights().is_empty();
         let shader = self
             .live_materials
@@ -408,7 +461,7 @@ impl InstanceTable {
         let material = MaterialInputs::get(entity, override_material, shader);
         // Scene capture follows the last admitted scene-color route. Its replacement can
         // change that route only after the current submission has finished recording.
-        let route = MaterialRoute::new(material.shader, self.last_good.get(&entity.id()).copied());
+        let route = MaterialRoute::new(&material, self.last_good.get(&entity.id()).copied());
         let lightmap = if route.pbr && has_lightmaps(world) {
             draw_lightmap(world, entity).filter(|map| {
                 map.uv_rect.is_valid() && map.intensity.is_finite() && map.intensity >= 0.0
@@ -435,6 +488,7 @@ impl InstanceTable {
             draw.no_shadow_caster = no_shadow_caster;
             draw.no_decal_receiver = no_decal_receiver;
             draw.lightmap = lightmap;
+            draw.multi = multi;
             let flags = &mut self.data[slot].flags;
             if (*flags & NO_SHADOW_RECEIVER != 0) != no_shadow_receiver {
                 *flags ^= NO_SHADOW_RECEIVER;
@@ -449,6 +503,10 @@ impl InstanceTable {
                 self.data[slot].custom = custom;
                 self.dirty.insert(slot);
             }
+            if self.data[slot].instance_color != color {
+                self.data[slot].instance_color = color;
+                self.dirty.insert(slot);
+            }
             self.order.push(slot);
             return Ok(());
         }
@@ -461,6 +519,7 @@ impl InstanceTable {
         };
         let Some(mut data) = data else { return Ok(()) };
         data.custom = custom;
+        data.instance_color = color;
         if let Some(previous) = previous_data {
             data.surface_index = previous.surface_index;
             data.lightmap_uv_rect = previous.lightmap_uv_rect;
@@ -468,15 +527,20 @@ impl InstanceTable {
         }
         let mesh = MeshKey(Arc::clone(mesh));
         let (bounds, uncertain_winding) = if deformed {
-            self.deform(world, entity, &mesh, transform.affine(), &mut data)?
+            self.deform(world, entity, &mesh, transform, &mut data)?
         } else {
             data.skin_offset = 0;
             data.skin_count = 0;
             data.morph = [0; 4];
             data.flags &= REFLECTED_TRANSFORM;
-            (mesh.0.bounds().transformed(transform.affine()), false)
+            (
+                local_bounds
+                    .unwrap_or_else(|| mesh.0.bounds())
+                    .transformed(transform),
+                false,
+            )
         };
-        let center = bounds.map_or_else(|| transform.translation(), Aabb3d::center);
+        let center = bounds.map_or_else(|| transform.translation.into(), Aabb3d::center);
         let bounds = bounds.and_then(|bounds| pad_vertex_bounds(bounds, route.padding));
         let (material, double_sided) = if material_changed {
             if let Some(slot) = slot {
@@ -513,8 +577,9 @@ impl InstanceTable {
             layers,
             no_shadow_caster,
             no_decal_receiver,
-            transform: transform.affine(),
+            transform,
             lightmap,
+            multi,
             uncertain_winding,
         };
         let slot = if let Some(slot) = slot {
@@ -580,13 +645,11 @@ impl InstanceTable {
     fn remove(&mut self, slot: usize) {
         let removed = self.draws.swap_remove(slot);
         let removed_data = self.data.swap_remove(slot);
-        self.slots
-            .remove(&InstanceKey(removed.entity, removed.variant));
+        self.slots.remove(&removed.key());
         self.materials.release(removed.material);
         self.dirty.remove(&self.draws.len());
         if let Some(swapped) = self.draws.get(slot) {
-            self.slots
-                .insert(InstanceKey(swapped.entity, swapped.variant), slot);
+            self.slots.insert(swapped.key(), slot);
             self.order[swapped.order] = slot;
             if bytemuck::bytes_of(&removed_data) != bytemuck::bytes_of(&self.data[slot]) {
                 self.dirty.insert(slot);
@@ -756,13 +819,12 @@ struct MaterialInputs<'a> {
 impl<'a> MaterialInputs<'a> {
     fn get(
         entity: EntityRef<'a>,
-        override_material: Option<&'a StandardMaterial>,
+        override_material: Option<&'a Arc<Material3dAsset>>,
         shader: Option<&'a Material3d>,
     ) -> Self {
         Self {
             base: override_material
-                .or_else(|| entity.get::<StandardMaterial>())
-                .map(|material| &material.0),
+                .or_else(|| entity.get::<StandardMaterial>().map(|material| &material.0)),
             image: entity.get::<BaseColorRenderImage>().map(|image| image.0),
             shader,
         }

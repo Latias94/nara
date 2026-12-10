@@ -52,8 +52,14 @@ struct Light {
     inner: f32,
     shadow_base: u32,
     shadow_outer_angle: f32,
-    padding: u32,
+    cookie_layer: u32,
+    // XYZ shadow settings, W cookie intensity.
     shadow_filter: vec4f,
+    // Projection axes, or half-edges and quarter area / cluster radius for a rectangle.
+    projector_right: vec4f,
+    projector_up: vec4f,
+    cookie_rect: vec4u,
+    cookie_uv: vec4f,
 };
 
 struct LocalShadowTile {
@@ -76,6 +82,7 @@ struct DrawData {
     // Array slice, UV selection and flags, intensity bits, reserved.
     lightmap_meta: vec4u,
     custom: vec4<f32>,
+    instance_color: vec4f,
 };
 
 struct UvRows {
@@ -102,12 +109,19 @@ struct SurfaceData {
     sheen: vec4f,
     // UV1 selection, derivative tangents, normal-map encoding, material flags.
     flags: vec4u,
-    uv_transform: array<UvRows, 10>,
-    layer_sources: array<ScalarSource, 3>,
+    // Amount, IOR, local thickness, inverse attenuation distance.
+    transmission: vec4f,
+    attenuation: vec4f,
+    subsurface: vec4f,
+    // Anisotropy strength and rotation, height scale, subsurface radius.
+    anisotropy_height: vec4f,
+    uv_transform: array<UvRows, 15>,
+    layer_sources: array<ScalarSource, 10>,
 };
 
 const MATERIAL_UNLIT: u32 = 1u;
 const BASE_COLOR_PREMULTIPLIED: u32 = 2u;
+const USE_VERTEX_COLORS: u32 = 4u;
 
 @group(0) @binding(0) var<uniform> view: ViewData;
 @if(PBR_LIT)

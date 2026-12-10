@@ -1,0 +1,45 @@
+import package::pbr::bindings::{SurfaceData, draws, view};
+import package::pbr::brdf::fresnel;
+import package::pbr::fragment::{MaterialGradients, material_coordinates, sample_scalar_map};
+import package::pbr::reflections::ibl_sampler;
+import package::pbr::vertex::Varyings;
+
+@group(3) @binding(2) var scene_color_image: texture_2d<f32>;
+
+fn transmission_amount(input: Varyings, stock: SurfaceData, g: MaterialGradients) -> f32 {
+    return clamp(stock.transmission.x * sample_scalar_map(
+        stock.layer_sources[3], material_coordinates(input, stock, g, 10u),
+    ), 0.0, 1.0);
+}
+
+fn transmit_scene(input: Varyings, stock: SurfaceData, g: MaterialGradients, n: vec3f, v: vec3f,
+    roughness: f32, base: vec3f, f0: vec3f,
+) -> vec3f {
+    let eta = 1.0 / stock.transmission.y;
+    let ray = refract(-v, n, eta);
+    let thickness = stock.transmission.z * max(0.0, sample_scalar_map(
+        stock.layer_sources[4], material_coordinates(input, stock, g, 11u),
+    ));
+    let rows = draws[input.draw_index].world_from_local_rows;
+    let world_thickness = thickness * length(mat3x3f(rows[0].xyz, rows[1].xyz, rows[2].xyz) * n);
+    let path = world_thickness / max(-dot(n, ray), 0.001);
+    let exit = view.world_to_clip * vec4f(input.relative + ray * path, 1.0);
+    let inset = view.attachment_inverse_size.xy * 0.5;
+    let bounds = view.scene_color_bounds;
+    var uv = (input.position.xy * view.attachment_inverse_size.xy - bounds.xy + inset)
+        / (bounds.zw - bounds.xy + 2.0 * inset);
+    if exit.w > 0.0 {
+        uv = exit.xy / exit.w * vec2f(0.5, -0.5) + 0.5;
+    }
+    let max_level = f32(textureNumLevels(scene_color_image) - 1u);
+    let lod = roughness * max_level;
+    let background = textureSampleLevel(scene_color_image, ibl_sampler, clamp(uv, vec2f(0.0), vec2f(1.0)), lod).rgb;
+    var attenuation = vec3f(1.0);
+    if path > 0.0 && stock.transmission.w > 0.0 {
+        let optical_depth = min(path * stock.transmission.w, 1e6);
+        attenuation = pow(clamp(stock.attenuation.rgb, vec3f(0.0), vec3f(1.0)), vec3f(optical_depth));
+    }
+    let reflectance = fresnel(f0, clamp(dot(n, v), 0.0, 1.0));
+    // Scene color already includes the view's exposure.
+    return background * base * attenuation * (vec3f(1.0) - reflectance) / max(view.fog.near_center.w, 1e-6);
+}

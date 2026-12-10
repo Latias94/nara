@@ -29,7 +29,7 @@ fn nara_surface_reflectance(input: Varyings, stock: SurfaceData, surface: Surfac
     let n = surface.world_normal;
     let v = unit(select(-view.forward.xyz, -input.relative, view.eye.w != 0.0), n);
     let no_v = clamp(dot(n, v), 0.0, 1.0);
-    let f0 = clamp(mix(vec3f(0.04), surface.base_color.rgb, surface.metallic), vec3f(0.0), vec3f(1.0));
+    let f0 = clamp(material_f0(surface.base_color.rgb, surface.metallic, stock.transmission.y), vec3f(0.0), vec3f(1.0));
     let visibility = surface_visibility(input.position.xy, (draw.flags & USES_SCENE_COLOR) == 0u);
     let weight = surface.ao * specular_occlusion(no_v, visibility, surface.roughness)
         * nara_surface_layer_weight(input, stock, g, front, n, v);
@@ -56,8 +56,9 @@ fn nara_surface_reflectance(input: Varyings, stock: SurfaceData, surface: Surfac
 fn nara_surface_replay(input: Varyings, front: bool, masked: bool, dithered: bool) -> nara_surface_Reflectance {
     let stock = surfaces[draws[input.draw_index].surface_index];
     let gradients = material_gradients(input);
-    let surface = material_surface(input, stock, gradients, front);
-    let reflectance = nara_surface_reflectance(input, stock, surface, gradients, front);
+    let mapped = material_varyings(input, stock, gradients, front);
+    let surface = material_surface(mapped, input.uv, stock, gradients, front);
+    let reflectance = nara_surface_reflectance(mapped, stock, surface, gradients, front);
     if masked {
         clip_alpha(surface);
     }

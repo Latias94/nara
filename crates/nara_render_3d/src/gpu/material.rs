@@ -24,7 +24,21 @@ use nara_render_core::{
 use crate::{MaterialLayoutTier, resolve_image_product};
 
 pub(super) const TEXTURE_SLOTS: usize = 10;
-const LAYER_SCALAR_SLOTS: [usize; 3] = [5, 6, 9];
+const MATERIAL_MAPS: usize = 15;
+// Source slot and RGBA channel for each logical range in the scalar atlas.
+const SCALAR_MAPS: [(usize, u32); 10] = [
+    (5, 0),
+    (6, 1),
+    (9, 3),
+    (10, 0),
+    (11, 1),
+    (12, 0),
+    (13, 0),
+    (13, 1),
+    (13, 2),
+    (14, 0),
+];
+const SCALAR_COUNT: usize = SCALAR_MAPS.len();
 const SCALAR_ATLAS_BINDING: u32 = 10;
 
 pub(super) fn stock_texture_binding(tier: MaterialLayoutTier, binding: u32) -> bool {
@@ -32,7 +46,7 @@ pub(super) fn stock_texture_binding(tier: MaterialLayoutTier, binding: u32) -> b
         && (tier != MaterialLayoutTier::FullPbr || !matches!(binding, 11 | 12 | 13 | 18 | 19))
 }
 
-type ScalarImages = [Option<ImageContentHash>; 3];
+type ScalarImages = [Option<ImageContentHash>; SCALAR_COUNT];
 type TargetEncoder = (RenderTarget, RenderPresentationStamp);
 
 fn target_encoder(frame: &RenderFramePacket) -> TargetEncoder {
@@ -57,11 +71,11 @@ struct ScalarSource {
 }
 
 impl ScalarSource {
-    fn sources(slots: &[SampledSlot; TEXTURE_SLOTS]) -> [Self; 3] {
+    fn sources(slots: &[SampledSlot; MATERIAL_MAPS]) -> [Self; SCALAR_COUNT] {
         let mut first_texel = 0;
-        LAYER_SCALAR_SLOTS.map(|index| {
+        SCALAR_MAPS.map(|(index, _)| {
             let slot = &slots[index];
-            let (width, height, mip_count) = slot.image.as_ref().map_or((1, 1, 1), |image| {
+            let (width, height, mip_count) = slot.image.as_ref().map_or((1, 1, 0), |image| {
                 let extent = image.extent();
                 (extent.width, extent.height, image.mip_level_count())
             });
@@ -100,6 +114,7 @@ impl ScalarSource {
 }
 const MATERIAL_UNLIT: u32 = 1 << 0;
 const BASE_COLOR_PREMULTIPLIED: u32 = 1 << 1;
+const USE_VERTEX_COLORS: u32 = 1 << 2;
 const MAX_MATERIAL_BINDINGS: usize = 1024;
 
 /// Shared by every draw of the material. Texture slot order matches the WESL bind group.
@@ -112,8 +127,12 @@ pub(super) struct SurfaceData {
     coat: [f32; 4],
     sheen: [f32; 4],
     flags: [u32; 4],
-    uv_transform: [[[f32; 4]; 2]; TEXTURE_SLOTS],
-    layer_sources: [ScalarSource; 3],
+    transmission: [f32; 4],
+    attenuation: [f32; 4],
+    subsurface: [f32; 4],
+    anisotropy_height: [f32; 4],
+    uv_transform: [[[f32; 4]; 2]; MATERIAL_MAPS],
+    layer_sources: [ScalarSource; SCALAR_COUNT],
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -135,7 +154,7 @@ impl From<MaterialAlphaMode> for Alpha {
 
 #[derive(Default)]
 pub(super) struct MaterialImages {
-    slots: [SampledSlot; TEXTURE_SLOTS],
+    slots: [SampledSlot; MATERIAL_MAPS],
     pub(super) render_image: Option<Handle<RenderImage2d>>,
 }
 
@@ -153,19 +172,8 @@ impl MaterialImages {
         material: &Material3dDescriptor,
         render_image: Option<Handle<RenderImage2d>>,
     ) -> Self {
-        let slots = [
-            material.base_color_texture,
-            material.metallic_roughness_texture,
-            material.normal_texture,
-            material.occlusion_texture,
-            material.emissive_texture,
-            material.clearcoat_texture,
-            material.clearcoat_roughness_texture,
-            material.clearcoat_normal_texture,
-            material.sheen_color_texture,
-            material.sheen_roughness_texture,
-        ];
-        let slots = std::array::from_fn(|index| match slots[index] {
+        let maps = material.texture_slots();
+        let slots = std::array::from_fn(|index| match maps[index].1.copied() {
             Some(MaterialTexture {
                 image,
                 sampler,
@@ -202,11 +210,11 @@ impl MaterialImages {
             {
                 flags[1] |= bit;
             }
-            if matches!(index, 2 | 7)
+            if matches!(index, 2 | 7 | 13 | 14)
                 && let Some(image) = &slot.image
             {
                 flags[2] |= bit;
-                if image.format() == ImageFormat::Bc5 {
+                if matches!(index, 2 | 7) && image.format() == ImageFormat::Bc5 {
                     flags[2] |= bit << 16;
                 }
             }
@@ -216,6 +224,9 @@ impl MaterialImages {
         }
         if self.render_image.is_some() {
             flags[3] |= BASE_COLOR_PREMULTIPLIED;
+        }
+        if material.use_vertex_colors {
+            flags[3] |= USE_VERTEX_COLORS;
         }
         let cutoff = match material.alpha_mode {
             MaterialAlphaMode::Mask { cutoff } => cutoff,
@@ -242,6 +253,27 @@ impl MaterialImages {
                 .extend(material.sheen_roughness)
                 .to_array(),
             flags,
+            transmission: [
+                material.transmission_factor,
+                if material.ior == 0.0 {
+                    1.5
+                } else {
+                    material.ior
+                },
+                material.thickness_factor,
+                material.attenuation_distance.recip(),
+            ],
+            attenuation: material.attenuation_color.extend(0.0).to_array(),
+            subsurface: material
+                .subsurface_color
+                .extend(material.subsurface_factor)
+                .to_array(),
+            anisotropy_height: [
+                material.anisotropy_strength,
+                material.anisotropy_rotation,
+                material.height_scale,
+                material.subsurface_radius,
+            ],
             layer_sources: ScalarSource::sources(&self.slots),
             uv_transform: std::array::from_fn(|index| {
                 let transform = self.slots[index].transform;
@@ -410,7 +442,12 @@ impl ImageBindings {
             )
         });
         let packed = if tier == MaterialLayoutTier::FullPbr {
-            let hashes = LAYER_SCALAR_SLOTS.map(|slot| slots[slot].0);
+            let hashes = SCALAR_MAPS.map(|(slot, _)| {
+                images.slots[slot]
+                    .image
+                    .as_ref()
+                    .map(ImageAsset::content_hash)
+            });
             let owner = target_encoder(context.frame);
             let entry = if let Some(entry) = self.packed.get_mut(&hashes) {
                 entry
@@ -418,15 +455,18 @@ impl ImageBindings {
                 match self.pending.entry((hashes, owner)) {
                     Entry::Occupied(entry) => entry.into_mut(),
                     Entry::Vacant(entry) => {
-                        for slot in LAYER_SCALAR_SLOTS {
-                            Self::cache_view(
-                                &mut self.views,
-                                context,
-                                slots[slot].0,
-                                images.slots[slot].image.as_ref(),
-                            )?;
+                        for ((slot, _), hash) in SCALAR_MAPS.into_iter().zip(hashes) {
+                            if hash.is_some() {
+                                Self::cache_view(
+                                    &mut self.views,
+                                    context,
+                                    hash,
+                                    images.slots[slot].image.as_ref(),
+                                )?;
+                            }
                         }
-                        let source_views = hashes.map(|hash| &self.views[&hash]);
+                        let source_views =
+                            hashes.map(|hash| hash.and_then(|hash| self.views.get(&Some(hash))));
                         let atlas = self
                             .packer
                             .get_or_insert_with(|| ScalarPacker::new(context.device))
@@ -455,7 +495,7 @@ impl ImageBindings {
         // Touch the shared images used directly by the draw, including on a bind group hit.
         for (index, slot) in images.slots[..slot_count].iter().enumerate() {
             if (index != 0 || frame_view.is_none())
-                && (tier != MaterialLayoutTier::FullPbr || !LAYER_SCALAR_SLOTS.contains(&index))
+                && (tier != MaterialLayoutTier::FullPbr || !matches!(index, 5 | 6 | 9))
             {
                 Self::cache_view(
                     &mut self.views,
@@ -630,8 +670,8 @@ impl ScalarPacker {
     fn pack(
         &self,
         context: &mut RenderPassContext<'_>,
-        views: [&wgpu::TextureView; 3],
-        sources: [ScalarSource; 3],
+        views: [Option<&wgpu::TextureView>; SCALAR_COUNT],
+        sources: [ScalarSource; SCALAR_COUNT],
     ) -> Result<PackedScalars, WgpuRenderError> {
         // Linear texel ranges share pages, even when their sources have opposite aspect ratios.
         let count: u64 = sources
@@ -650,7 +690,7 @@ impl ScalarPacker {
         let pages = count.div_ceil(limit * limit).max(2);
         let page_texels = count.div_ceil(pages);
         let width = page_texels.isqrt().max(1);
-        let height = page_texels.div_ceil(width);
+        let height = page_texels.div_ceil(width).max(1);
         let (width, height) = if height > limit {
             (limit, page_texels.div_ceil(limit))
         } else {
@@ -670,8 +710,16 @@ impl ScalarPacker {
             usage: wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::TEXTURE_BINDING,
             view_formats: &[],
         });
-        let view = texture.create_view(&Default::default());
-        for ((source, image), channel) in sources.into_iter().zip(views).zip([0u32, 1, 3]) {
+        let view = texture.create_view(&wgpu::TextureViewDescriptor {
+            dimension: Some(wgpu::TextureViewDimension::D2Array),
+            ..Default::default()
+        });
+        for ((source, image), channel) in sources
+            .into_iter()
+            .zip(views)
+            .zip(SCALAR_MAPS.map(|(_, channel)| channel))
+        {
+            let Some(image) = image else { continue };
             let mut offset = source.first_texel;
             for (mip, [width, height]) in source.mips().enumerate() {
                 let parameters = context.upload_buffer(

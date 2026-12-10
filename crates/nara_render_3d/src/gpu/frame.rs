@@ -14,9 +14,10 @@ use super::{
     batch::ViewDraws,
     clusters::{ClusterGrid, ClusterLists},
     fog::froxel_lut_entry,
-    ibl::IblBindings,
+    ibl::{IblBindings, IblCache},
     instances::{DrawData, InstanceTable},
     lighting::{LightData, ViewLights},
+    lightmap::LightmapCache,
     local_shadows::{AtlasLayout, LocalShadows, MAX_TILES, TileData},
     material::{ImageBindings, SurfaceData},
     pipeline::Pipelines,
@@ -24,6 +25,9 @@ use super::{
     scene::{Background, Scene},
     shadows::{self, CASCADE_COUNT, ShadowProjection},
 };
+
+#[path = "probe_capture.rs"]
+pub(super) mod probe_capture;
 
 #[derive(Default)]
 pub(super) struct InstanceBuffer {
@@ -287,7 +291,7 @@ impl FrameData {
     pub(super) fn upload(
         context: &mut RenderPassContext<'_>,
         pipelines: &Pipelines,
-        scene: &Scene,
+        (scene, lightmaps, ibl): (&Scene, &LightmapCache, &IblCache),
         view_draws: &ViewDraws,
         cluster_lists: &mut ClusterLists,
         bytes: &mut Vec<u8>,
@@ -354,7 +358,7 @@ impl FrameData {
                 std::collections::hash_map::Entry::Vacant(entry) => entry.insert(append_lighting(
                     bytes,
                     &limits,
-                    (lights, origin),
+                    (lights, origin, lightmaps),
                     local_shadows,
                     empty_tiles,
                     &mut shadow_views,
@@ -406,9 +410,9 @@ impl FrameData {
             ];
             data.camera_world_origin = origin.extend(0.0).to_array();
             data.reflection_view[0] = view_index as u32;
-            let probes = environments.probes(scene);
+            let probes = environments.ready_probes(scene, ibl);
             let has_lights = !local_lights.is_empty();
-            let has_probes = probes.len() != 0;
+            let has_probes = probes.clone().next().is_some();
             let cluster_words = if batches.needs_lighting() && (has_lights || has_probes) {
                 let grid = ClusterGrid::new(camera, view.viewport, jitter);
                 data.cluster = grid.view;
@@ -576,7 +580,7 @@ impl FrameData {
         [shadow_map, local_atlas, froxel_lut]: [&wgpu::TextureView; 3],
         (ibl, ambient_visibility, lightmaps, probes, cloud_shadow): (
             &IblBindings,
-            &wgpu::TextureView,
+            Option<&wgpu::TextureView>,
             &wgpu::TextureView,
             &ProbeBinding,
             Option<&wgpu::TextureView>,
@@ -606,10 +610,6 @@ impl FrameData {
             ibl_sampler,
             view.cluster_words.entry(13, &self.buffer),
             wgpu::BindGroupEntry {
-                binding: 14,
-                resource: wgpu::BindingResource::TextureView(ambient_visibility),
-            },
-            wgpu::BindGroupEntry {
                 binding: 15,
                 resource: wgpu::BindingResource::TextureView(lightmaps),
             },
@@ -620,23 +620,26 @@ impl FrameData {
             froxel_lut_entry(21, froxel_lut),
             view.surface.entry(SURFACE_VIEW_BINDING, &self.buffer),
         ];
-        let full = cloud_shadow.map(|view| wgpu::BindGroupEntry {
-            binding: 17,
-            resource: wgpu::BindingResource::TextureView(view),
-        });
         let mut entries =
             std::array::from_fn::<_, 17, _>(|index| stock[index.min(stock.len() - 1)].clone());
-        if let Some(full) = full {
-            entries[stock.len()] = full;
+        let mut count = stock.len();
+        for (binding, view) in [(14, ambient_visibility), (17, cloud_shadow)] {
+            if let Some(view) = view {
+                entries[count] = wgpu::BindGroupEntry {
+                    binding,
+                    resource: wgpu::BindingResource::TextureView(view),
+                };
+                count += 1;
+            }
         }
         Ok(device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("nara_3d_view"),
-            layout: if cloud_shadow.is_some() {
-                &pipeline.full_view_layout
-            } else {
-                &pipeline.view_layout
+            layout: match (cloud_shadow, ambient_visibility) {
+                (None, _) => &pipeline.view_layout,
+                (Some(_), Some(_)) => &pipeline.full_view_layout,
+                (Some(_), None) => &pipeline.transmission_view_layout,
             },
-            entries: &entries[..stock.len() + usize::from(cloud_shadow.is_some())],
+            entries: &entries[..count],
         }))
     }
 
@@ -761,7 +764,7 @@ impl FrameData {
 fn append_lighting(
     bytes: &mut Vec<u8>,
     limits: &wgpu::Limits,
-    (lights, origin): (&ViewLights, Vec3),
+    (lights, origin, lightmaps): (&ViewLights, Vec3, &LightmapCache),
     plan: Option<&LocalShadows>,
     empty_tiles: Binding,
     shadow_views: &mut Vec<ShadowCamera>,
@@ -770,6 +773,7 @@ fn append_lighting(
     data.try_reserve_exact(lights.data.len())
         .map_err(|_| WgpuRenderError::Capacity("3D light data"))?;
     data.extend(lights.data.iter().map(|light| light.relative_to(origin)));
+    lights.apply_cookies(&mut data, lightmaps);
     let Some(plan) = plan else {
         return Ok(LightBindings {
             data: append_storage(bytes, nonempty(&data, &LightData::zeroed()), limits)?,

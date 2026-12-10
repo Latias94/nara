@@ -14,7 +14,58 @@ use crate::{
     material::{CustomResource, binding_kind_name},
 };
 
-use super::material::ImageBindings;
+use super::{
+    DeviceData,
+    instances::{Draw, Material},
+    material::ImageBindings,
+    pipeline::{DrawPipeline, PassPipeline},
+};
+
+pub(super) type SceneColorViews<'a> =
+    (Option<&'a wgpu::TextureView>, Option<&'a wgpu::TextureView>);
+
+impl DeviceData {
+    pub(super) fn material_pipeline(
+        &mut self,
+        context: &mut RenderPassContext<'_>,
+        kind: PassPipeline,
+        draw: &Draw,
+        material: &Material,
+        (snapshot, mips): SceneColorViews<'_>,
+        frame: u64,
+    ) -> Result<(DrawPipeline, Option<wgpu::BindGroup>), WgpuRenderError> {
+        if draw.route.stock_transmission
+            && matches!(kind, PassPipeline::Mesh(..))
+            && let Some(mips) = mips
+        {
+            let prepared = self.pipelines.transmission(kind, frame)?;
+            let group = prepared.layout.as_ref().map(|layout| {
+                self.custom_bindings.cached_group(
+                    context.device,
+                    layout,
+                    vec![(2, BoundResource::Texture(mips.clone()))],
+                    frame,
+                )
+            });
+            return Ok((prepared, group));
+        }
+        let prepared = self.pipelines.draw(
+            kind,
+            draw.entity,
+            (material.tier(), material.custom.is_some()),
+            frame,
+        )?;
+        let group = self
+            .pipelines
+            .selected_resources(draw.entity)
+            .zip(prepared.layout.as_ref())
+            .map(|(resources, layout)| {
+                self.custom_bindings
+                    .group(context.device, layout, resources, snapshot, frame)
+            });
+        Ok((prepared, group))
+    }
+}
 
 /// Group 3 resource identity shared by shaders with the same layout and contents.
 #[derive(PartialEq, Eq, Hash)]
@@ -182,11 +233,21 @@ impl CustomBindings {
         scene_color: Option<&wgpu::TextureView>,
         frame: u64,
     ) -> wgpu::BindGroup {
-        const CAPACITY: usize = 1024;
         let mut entries = resources.entries.clone();
         if let (Some(slot), Some(view)) = (resources.scene_color_slot, scene_color) {
             entries[slot].1 = BoundResource::Texture(view.clone());
         }
+        self.cached_group(device, layout, entries, frame)
+    }
+
+    fn cached_group(
+        &mut self,
+        device: &wgpu::Device,
+        layout: &wgpu::BindGroupLayout,
+        entries: Vec<(u32, BoundResource)>,
+        frame: u64,
+    ) -> wgpu::BindGroup {
+        const CAPACITY: usize = 1024;
         let key = GroupKey {
             layout: layout.clone(),
             resources: entries,

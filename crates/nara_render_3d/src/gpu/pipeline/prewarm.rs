@@ -57,6 +57,7 @@ impl Pipelines {
                 tier: entry.tier,
                 custom: None,
                 fallback: entry.custom_shader.is_some(),
+                transmission: false,
             };
             if let Some(reference) = entry.custom_shader {
                 // Fallbacks must be resident even when the custom shader is unavailable or

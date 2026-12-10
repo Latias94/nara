@@ -10,8 +10,8 @@ use crate::{
 
 use super::{
     DeviceData, DrawPass, FeatureSlice, FeatureViewBase, ViewRecord, begin_depth_pass_with_load,
-    color_load, ibl::IblBindings, msaa::MsaaPipelines, pipeline::DEPTH_FORMAT, scene::Background,
-    schedule, set_viewport, vfx::VfxDraws,
+    color_load, custom_bindings::SceneColorViews, ibl::IblBindings, msaa::MsaaPipelines,
+    pipeline::DEPTH_FORMAT, scene::Background, schedule, set_viewport, vfx::VfxDraws,
 };
 
 #[cfg(all(test, not(target_family = "wasm")))]
@@ -237,6 +237,7 @@ impl DeviceData {
         let mut sky = None;
         let mut bindings = ColorBindings {
             mesh: None,
+            transmission: None,
             lean: None,
             unlit: None,
         };
@@ -271,22 +272,21 @@ impl DeviceData {
                     fallback = context.white_image()?;
                     &fallback
                 };
-                bindings.mesh = Some(self.mesh_view(
+                let (view, transmission) = self.mesh_view(
                     context,
                     record,
                     graph,
                     &ibl,
                     (&probes, Some(cloud_shadow), &froxel_lut),
-                )?);
+                )?;
+                bindings.mesh = Some(view);
+                bindings.transmission = transmission;
             }
             if mesh_lighting || feature_lighting {
-                bindings.lean = Some(self.mesh_view(
-                    context,
-                    record,
-                    graph,
-                    &ibl,
-                    (&probes, None, &froxel_lut),
-                )?);
+                bindings.lean = Some(
+                    self.mesh_view(context, record, graph, &ibl, (&probes, None, &froxel_lut))?
+                        .0,
+                );
             }
             if let Some(Background::Skybox { image, .. }) = record.background {
                 let pipeline = self.pipelines.sky(
@@ -388,7 +388,7 @@ impl DeviceData {
             Option<&wgpu::TextureView>,
             &wgpu::TextureView,
         ),
-    ) -> Result<wgpu::BindGroup, WgpuRenderError> {
+    ) -> Result<(wgpu::BindGroup, Option<wgpu::BindGroup>), WgpuRenderError> {
         let lit = record.batches.needs_lighting();
         let has_csm = !record.data.cascades(record.view.id).is_empty();
         let has_atlas = lit && record.data.local_atlas(record.view.id).is_some();
@@ -419,13 +419,21 @@ impl DeviceData {
             context.white_image()?
         };
         let lightmaps = self.lightmaps.view(context, lit);
-        record.data.view(
-            context.device,
-            &self.pipelines,
-            record.view.id,
-            [maps[0], maps[1], froxel_lut],
-            (ibl, &ambient_visibility, lightmaps, probes, cloud_shadow),
-        )
+        let view = |ambient_visibility| {
+            record.data.view(
+                context.device,
+                &self.pipelines,
+                record.view.id,
+                [maps[0], maps[1], froxel_lut],
+                (ibl, ambient_visibility, lightmaps, probes, cloud_shadow),
+            )
+        };
+        Ok((
+            view(Some(&ambient_visibility))?,
+            (cloud_shadow.is_some() && record.batches.stock_transmission)
+                .then(|| view(None))
+                .transpose()?,
+        ))
     }
 
     pub(super) fn record_scene_color_opaque(
@@ -446,12 +454,13 @@ impl DeviceData {
             && (!later_after_scene_color_opaque || record.feature_needs_scene_color);
         let mut attachments = ColorAttachments::new(graph, resolves, wgpu::LoadOp::Load, true)?;
         attachments.preserve_color = later_after_scene_color_opaque;
+        let scene_color = scene_color_views(record, graph, true)?;
         self.record_color(
             context,
             record,
             attachments,
             &bindings,
-            ColorLayer::SceneColorOpaque(graph.read(1)?.target.view),
+            ColorLayer::SceneColorOpaque(scene_color),
             None,
         )?;
         self.color_bindings = (record.transparent || record.batches.feature_lighting || record.ssr)
@@ -478,12 +487,7 @@ impl DeviceData {
             wgpu::LoadOp::Load,
             false,
         )?;
-        let scene_color = record
-            .batches
-            .uses_scene_color
-            .then(|| graph.read(1))
-            .transpose()?
-            .map(|resource| resource.target.view);
+        let scene_color = scene_color_views(record, graph, record.batches.uses_scene_color)?;
         self.record_color(
             context,
             record,
@@ -506,11 +510,13 @@ impl DeviceData {
         mut features: Option<(FeatureSlice<'_>, RenderFeature3dView<'_>, GraphPass<'_>)>,
     ) -> Result<(), WgpuRenderError> {
         let (batches, label, scene_color) = match &layer {
-            ColorLayer::Opaque { .. } => (record.batches.opaque(), "nara_3d_opaque_sky", None),
+            ColorLayer::Opaque { .. } => {
+                (record.batches.opaque(), "nara_3d_opaque_sky", (None, None))
+            }
             ColorLayer::SceneColorOpaque(scene_color) => (
                 record.batches.scene_color_opaque(),
                 "nara_3d_scene_color_opaque",
-                Some(*scene_color),
+                *scene_color,
             ),
             ColorLayer::Transparent(_, scene_color) => (
                 record.batches.transparent(),
@@ -524,7 +530,7 @@ impl DeviceData {
         } else {
             DrawPass::Scene(attachments.color.format, record.samples)
         };
-        self.prepare_commands(context, record, batches, draw_pass, scene_color, false)?;
+        self.prepare_color_commands(context, record, batches, draw_pass, scene_color, false)?;
         if let Some((features, view, graph)) = &mut features {
             prepare_features(context, view, features, *graph, None)?;
         }
@@ -562,15 +568,25 @@ impl DeviceData {
                     bound_view = None;
                 }
             }
-            if bound_view != Some(command.view_tier) {
+            let view_key = (command.view_tier, command.transmission);
+            if bound_view != Some(view_key) {
                 let tier = if wireframe {
                     MaterialLayoutTier::FullPbr
                 } else {
                     command.view_tier
                 };
-                let view = bindings.material_view(tier)?;
+                let view = if command.transmission {
+                    bindings
+                        .transmission
+                        .as_ref()
+                        .ok_or(WgpuRenderError::InvalidTarget(
+                            "missing 3D transmissive view bindings",
+                        ))?
+                } else {
+                    bindings.material_view(tier)?
+                };
                 pass.set_bind_group(0, view, &[]);
-                bound_view = Some(command.view_tier);
+                bound_view = Some(view_key);
             }
             draws += command.draw_batch(&mut pass, record, batch, false);
         }
@@ -721,17 +737,35 @@ fn record_features(
     Ok(())
 }
 
+fn scene_color_views<'a>(
+    record: ViewRecord<'_>,
+    graph: GraphPass<'a>,
+    snapshot: bool,
+) -> Result<SceneColorViews<'a>, WgpuRenderError> {
+    let sample = |index, needed: bool| -> Result<_, WgpuRenderError> {
+        Ok(needed
+            .then(|| graph.read(index))
+            .transpose()?
+            .map(|entry| entry.target.view))
+    };
+    Ok((
+        sample(1, snapshot)?,
+        sample(2, record.batches.stock_transmission)?,
+    ))
+}
+
 enum ColorLayer<'a> {
     Opaque {
         viewport_clear: Option<(&'a wgpu::RenderPipeline, &'a wgpu::BindGroup)>,
         sky: Option<(&'a wgpu::RenderPipeline, &'a wgpu::BindGroup)>,
     },
-    SceneColorOpaque(&'a wgpu::TextureView),
-    Transparent(Option<VfxDraws<'a>>, Option<&'a wgpu::TextureView>),
+    SceneColorOpaque(SceneColorViews<'a>),
+    Transparent(Option<VfxDraws<'a>>, SceneColorViews<'a>),
 }
 
 pub(super) struct ColorBindings {
     mesh: Option<wgpu::BindGroup>,
+    transmission: Option<wgpu::BindGroup>,
     pub(super) lean: Option<wgpu::BindGroup>,
     unlit: Option<wgpu::BindGroup>,
 }
@@ -822,12 +856,12 @@ impl<'a> ColorAttachments<'a> {
 }
 
 pub(super) struct ShadowFallback {
-    cascades: wgpu::TextureView,
-    atlas: wgpu::TextureView,
+    pub(super) cascades: wgpu::TextureView,
+    pub(super) atlas: wgpu::TextureView,
 }
 
 impl ShadowFallback {
-    fn new(context: &mut RenderPassContext<'_>) -> Self {
+    pub(super) fn new(context: &mut RenderPassContext<'_>) -> Self {
         let depth = context.create_texture(&wgpu::TextureDescriptor {
             label: Some("nara_3d_shadow_fallback"),
             size: wgpu::Extent3d {

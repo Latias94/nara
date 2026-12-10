@@ -1,3 +1,5 @@
+use std::ops::Range;
+
 use crate::{RenderFeature3dPrepare, RenderFeature3dShadowCasterView};
 use nara_core::Aabb3d;
 use nara_render_core::gpu::{GraphPass, RenderPassContext, WgpuRenderError};
@@ -61,7 +63,9 @@ impl DeviceData {
             pass.set_bind_group(1, &record.data.geometry, &[]);
             for command in &self.shadow_commands {
                 if command.visible_in & (1 << layer) != 0 {
-                    draws += command.draw.draw_one(&mut pass, record.scene);
+                    draws += command
+                        .draw
+                        .draw(&mut pass, record.scene, command.slots.clone());
                 }
             }
             for feature in features
@@ -111,7 +115,9 @@ impl DeviceData {
             pass.set_bind_group(0, camera_group, &[camera.offset]);
             for command in &self.shadow_commands {
                 if command.visible_in & (1 << index) != 0 {
-                    draws += command.draw.draw_one(&mut pass, record.scene);
+                    draws += command
+                        .draw
+                        .draw(&mut pass, record.scene, command.slots.clone());
                 }
             }
         }
@@ -137,12 +143,34 @@ impl DeviceData {
             }
             let visible_in = shadow_mask(cameras, draw.bounds);
             if visible_in != 0 {
+                let slot = u32::try_from(index)
+                    .ok()
+                    .and_then(|slot| slot.checked_add(1).map(|end| slot..end))
+                    .ok_or(WgpuRenderError::Capacity("3D shadow draw commands"))?;
+                if draw.multi.is_some()
+                    && let Some(previous) = self.shadow_commands.last_mut()
+                    && previous.visible_in == visible_in
+                    && previous.slots.end == slot.start
+                {
+                    let first = &record.scene.instances.draws[previous.slots.start as usize];
+                    if first.multi.is_some()
+                        && first.entity == draw.entity
+                        && first.reflected == draw.reflected
+                        && first.double_sided == draw.double_sided
+                    {
+                        previous.slots.end = slot.end;
+                        continue;
+                    }
+                }
                 self.shadow_commands
                     .try_reserve(1)
                     .map_err(|_| WgpuRenderError::Capacity("3D shadow draw commands"))?;
                 let draw = self.command(context, record, index, DrawPass::Shadow, None, false)?;
-                self.shadow_commands
-                    .push(ShadowCommand { draw, visible_in });
+                self.shadow_commands.push(ShadowCommand {
+                    draw,
+                    visible_in,
+                    slots: slot,
+                });
             }
         }
         Ok(())
@@ -152,6 +180,7 @@ impl DeviceData {
 pub(super) struct ShadowCommand {
     draw: DrawCommand,
     visible_in: u64,
+    slots: Range<u32>,
 }
 
 fn shadow_mask(cameras: &[ShadowCamera], bounds: Option<Aabb3d>) -> u64 {

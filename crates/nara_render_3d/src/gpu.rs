@@ -71,7 +71,7 @@ mod vfx;
 
 use batch::{CullAdmission, DrawBatch, DrawLayer, ViewBatches, ViewDraws};
 use clusters::ClusterLists;
-use custom_bindings::CustomBindings;
+use custom_bindings::{CustomBindings, SceneColorViews};
 use decals::{DecalScene, DecalTargets, GpuDecals};
 use frame::{FrameData, GeometryBindings, InstanceBuffer};
 use gpu_driven::{GpuDriven, IndirectView};
@@ -509,6 +509,7 @@ impl Gpu3dPass {
             .or_else(|| world.get_resource::<nara_app::VirtualTime>().copied())
             .map_or(0.0, |time| time.elapsed_seconds() as f32);
         self.capture_draws(world, frame, outlines);
+        self.lightmap_views.capture_unknown_cookies(world);
         if let Some(gpu) = &mut self.gpu {
             gpu.probe_buffer.clear_target();
         }
@@ -759,11 +760,11 @@ impl RenderViewPass for Gpu3dPass {
         has_consumer: &dyn Fn(&'static str) -> bool,
         read: &mut dyn FnMut(Handle<RenderImage2d>),
     ) -> Result<(), WgpuRenderError> {
-        if !self
-            .frame_images
-            .iter(world)
-            .any(|(entity, _)| entity.contains::<Mesh3d>() || entity.contains::<LodGroup3d>())
-        {
+        if !self.frame_images.iter(world).any(|(entity, _)| {
+            entity.contains::<Mesh3d>()
+                || entity.contains::<LodGroup3d>()
+                || entity.contains::<crate::MultiMesh3d>()
+        }) {
             return Ok(());
         }
         let stamp = (world.id(), world.read_change_tick());
@@ -914,6 +915,9 @@ impl RenderViewPass for Gpu3dPass {
             self.driven
                 .record_counts(context.frame, &self.draws, &self.scene);
             self.selected_for_target = true;
+        }
+        if step == schedule::PROBE_CAPTURE {
+            return self.record_probe_capture(context, pass);
         }
         let batches = self.draws.view(view.id)?;
         let settings = self.scene.target.views.get(&view.id);
@@ -1275,6 +1279,12 @@ impl RenderViewPass for Gpu3dPass {
                         self.frame,
                     );
             }
+            schedule::SCENE_COLOR_MIPS => {
+                return gpu
+                    .pipelines
+                    .scene_color_mips
+                    .record(context, pass, view.viewport);
+            }
             schedule::DEPTH_RESOLVE | schedule::DEPTH_RESOLVE_LOAD => {
                 gpu.msaa
                     .get_or_insert_with(|| MsaaPipelines::new(context.device))
@@ -1338,7 +1348,7 @@ impl RenderViewPass for Gpu3dPass {
             self.uploaded = Some(FrameData::upload(
                 context,
                 &gpu.pipelines,
-                &self.scene,
+                (&self.scene, &gpu.lightmaps, &gpu.ibl),
                 &self.draws,
                 &mut self.light_clusters,
                 &mut self.upload_bytes,
@@ -1693,8 +1703,30 @@ impl DeviceData {
         scene_color: Option<&wgpu::TextureView>,
         indirect: bool,
     ) -> Result<DrawCommand, WgpuRenderError> {
-        let scene = record.scene;
-        let frame = record.frame;
+        self.command_for(
+            context,
+            (
+                record.scene,
+                record.pool,
+                record.frame,
+                record.batches.shading == crate::CameraShading3d::Wireframe,
+            ),
+            index,
+            pass,
+            (scene_color, None),
+            indirect,
+        )
+    }
+
+    fn command_for(
+        &mut self,
+        context: &mut RenderPassContext<'_>,
+        (scene, pool, frame, wireframe): (&Scene, Option<&MeshPool>, u64, bool),
+        index: usize,
+        pass: DrawPass,
+        scene_color: SceneColorViews<'_>,
+        indirect: bool,
+    ) -> Result<DrawCommand, WgpuRenderError> {
         let draw = &scene.instances.draws[index];
         let material = scene.instances.materials.get(draw.material);
         let key = MeshPipeline {
@@ -1702,27 +1734,11 @@ impl DeviceData {
             ..MeshPipeline::for_draw(draw, material.alpha)
         };
         let occluded = matches!(pass, DrawPass::Outline(_)) && scene.outline(index) == Some(true);
-        let layer = DrawLayer::new(
-            key.alpha,
-            draw.route.scene_color,
-            record.batches.shading == crate::CameraShading3d::Wireframe,
-        );
+        let layer = DrawLayer::new(key.alpha, draw.route.scene_color, wireframe);
         let kind = PassPipeline::new(pass, key, occluded, layer);
-        let prepared = self.pipelines.draw(
-            kind,
-            draw.entity,
-            (material.tier(), material.custom.is_some()),
-            frame,
-        )?;
+        let (prepared, custom_group) =
+            self.material_pipeline(context, kind, draw, material, scene_color, frame)?;
         let tier = prepared.tier;
-        let custom_group = self
-            .pipelines
-            .selected_resources(draw.entity)
-            .zip(prepared.layout.as_ref())
-            .map(|(resources, layout)| {
-                self.custom_bindings
-                    .group(context.device, layout, resources, scene_color, frame)
-            });
         let textures = (pass.uses_surface(key.alpha) && !matches!(pass, DrawPass::Motion(_, true)))
             .then(|| {
                 self.images.material(
@@ -1738,7 +1754,7 @@ impl DeviceData {
         let pooled = if wireframe_edges {
             None
         } else {
-            record.pool.and_then(|pool| pool.resident(&draw.mesh))
+            pool.and_then(|pool| pool.resident(&draw.mesh))
         };
         let mesh = if let Some(mesh) = pooled {
             CommandMesh::Pooled(mesh)
@@ -1768,6 +1784,7 @@ impl DeviceData {
             textures,
             custom_group,
             view_tier: tier,
+            transmission: prepared.transmission,
             wireframe_edges,
         })
     }
@@ -1781,6 +1798,25 @@ impl DeviceData {
         scene_color: Option<&wgpu::TextureView>,
         recovery: bool,
     ) -> Result<(), WgpuRenderError> {
+        self.prepare_color_commands(
+            context,
+            record,
+            batches,
+            pass,
+            (scene_color, None),
+            recovery,
+        )
+    }
+
+    fn prepare_color_commands(
+        &mut self,
+        context: &mut RenderPassContext<'_>,
+        record: ViewRecord<'_>,
+        batches: &[DrawBatch],
+        pass: DrawPass,
+        scene_color: SceneColorViews<'_>,
+        recovery: bool,
+    ) -> Result<(), WgpuRenderError> {
         self.commands.clear();
         self.commands
             .try_reserve(batches.len())
@@ -1790,7 +1826,19 @@ impl DeviceData {
             .filter(|batch| !recovery || batch.indirect.is_some())
         {
             let indirect = batch.indirect.is_some() && record.indirect.is_some();
-            let command = self.command(context, record, batch.draw, pass, scene_color, indirect)?;
+            let command = self.command_for(
+                context,
+                (
+                    record.scene,
+                    record.pool,
+                    record.frame,
+                    record.batches.shading == crate::CameraShading3d::Wireframe,
+                ),
+                batch.draw,
+                pass,
+                scene_color,
+                indirect,
+            )?;
             self.commands.push(command);
         }
         Ok(())
@@ -1962,6 +2010,7 @@ fn begin_depth_pass_with_load<'a>(
 #[derive(Clone, Copy)]
 enum DrawPass {
     Scene(wgpu::TextureFormat, MsaaSamples),
+    Probe,
     Wireframe(wgpu::TextureFormat, MsaaSamples),
     Depth(MsaaSamples, bool),
     Motion(MsaaSamples, bool),
@@ -1973,7 +2022,7 @@ enum DrawPass {
 impl DrawPass {
     fn uses_surface(self, alpha: Alpha) -> bool {
         match self {
-            Self::Scene(..) | Self::Reflectance(..) => true,
+            Self::Scene(..) | Self::Probe | Self::Reflectance(..) => true,
             Self::Wireframe(..) => false,
             Self::Depth(..) | Self::Motion(..) | Self::Shadow => alpha == Alpha::Mask,
             Self::Outline(..) => alpha != Alpha::Opaque,
@@ -1993,15 +2042,11 @@ struct DrawCommand {
     textures: Option<wgpu::BindGroup>,
     custom_group: Option<wgpu::BindGroup>,
     view_tier: MaterialLayoutTier,
+    transmission: bool,
     wireframe_edges: bool,
 }
 
 impl DrawCommand {
-    fn draw_one(&self, pass: &mut wgpu::RenderPass<'_>, scene: &Scene) -> usize {
-        let index = self.index as u32;
-        self.draw(pass, scene, index..index + 1)
-    }
-
     fn draw(&self, pass: &mut wgpu::RenderPass<'_>, scene: &Scene, instances: Range<u32>) -> usize {
         self.bind_pipeline(pass);
         match &self.mesh {

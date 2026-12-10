@@ -8,9 +8,19 @@ public fn direct_brdf(
     albedo: vec3<f32>, f0: vec3<f32>, metal: f32, roughness: f32,
     n: vec3<f32>, v: vec3<f32>, l: vec3<f32>,
 ) -> vec3<f32> {
+    let terms = brdf_terms(albedo, f0, metal, roughness, n, v, l);
+    return terms.diffuse + terms.specular;
+}
+
+struct BrdfTerms {
+    diffuse: vec3f,
+    specular: vec3f,
+};
+
+fn brdf_terms(albedo: vec3f, f0: vec3f, metal: f32, roughness: f32, n: vec3f, v: vec3f, l: vec3f) -> BrdfTerms {
     let no_l = max(0.0, dot(n, l));
     if no_l == 0.0 {
-        return vec3(0.0);
+        return BrdfTerms(vec3f(0.0), vec3f(0.0));
     }
     let h = unit(v + l, n);
     let no_v = max(0.0001, dot(n, v));
@@ -23,5 +33,10 @@ public fn direct_brdf(
     let ggx_l = no_v * sqrt(no_l * no_l * (1.0 - a2) + a2);
     let visibility = 0.5 / max(ggx_v + ggx_l, 0.0001);
     let diffuse = (vec3(1.0) - f) * albedo * ((1.0 - metal) / PI);
-    return (diffuse + f * (distribution * visibility)) * no_l;
+    return BrdfTerms(diffuse * no_l, f * (distribution * visibility * no_l));
+}
+
+fn material_f0(base: vec3f, metal: f32, ior: f32) -> vec3f {
+    let f = (ior - 1.0) / (ior + 1.0);
+    return mix(vec3f(f * f), base, metal);
 }

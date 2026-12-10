@@ -24,8 +24,13 @@ use crate::{
 };
 
 mod atlas;
+mod capture;
 
 use atlas::{SpecularAtlas, copy_slot, cube_array_view, storage_slot};
+use capture::CaptureProgress;
+pub(super) use capture::CaptureWork;
+
+use super::reflections::CaptureKey;
 
 const CUBE_SIZE: u32 = 256;
 const CUBE_MIPS: u32 = CUBE_SIZE.ilog2() + 1;
@@ -174,6 +179,7 @@ pub(super) enum CacheKey {
     Hdr([u8; 32]),
     Ldr(ImageContentHash),
     Atmospheric((WorldId, Entity)),
+    Capture(CaptureKey),
 }
 
 pub(super) struct IblBindings {
@@ -210,6 +216,7 @@ struct CacheEntry {
     key: CacheKey,
     maps: EnvironmentViews,
     atmosphere: Option<BakedAtmosphere>,
+    capture: Option<CaptureProgress>,
 }
 
 #[derive(Clone, Default)]
@@ -235,6 +242,7 @@ pub(super) struct IblCache {
     staged: VecDeque<StagedTarget>,
     fallback: Option<Fallback>,
     baker: Option<Baker>,
+    captured: Vec<(TargetStamp, CaptureKey)>,
 }
 
 impl IblCache {
@@ -245,6 +253,7 @@ impl IblCache {
 
     pub(super) fn abort_frame(&mut self) {
         self.staged.clear();
+        self.captured.clear();
         self.recorded = Arc::clone(&self.published);
     }
 
@@ -285,6 +294,7 @@ impl IblCache {
         }) && let Some(pending) = self.staged.pop_back()
         {
             self.recorded = pending.before;
+            self.captured.retain(|(owner, _)| *owner != pending.stamp);
         }
     }
 
@@ -388,6 +398,7 @@ impl IblCache {
                 key,
                 maps,
                 atmosphere,
+                capture: None,
             });
         }
         Ok(())
@@ -400,14 +411,23 @@ impl IblCache {
         target_environments: &HashSet<CacheKey>,
     ) -> Result<bool, WgpuRenderError> {
         let key = source.key();
-        if self.recorded.entries.iter().any(|entry| entry.key == key) {
+        self.restore_key(context, &key, target_environments)
+    }
+
+    fn restore_key(
+        &mut self,
+        context: &mut RenderPassContext<'_>,
+        key: &CacheKey,
+        target_environments: &HashSet<CacheKey>,
+    ) -> Result<bool, WgpuRenderError> {
+        if self.recorded.entries.iter().any(|entry| &entry.key == key) {
             return Ok(true);
         }
         let Some(mut entry) = self
             .published
             .entries
             .iter()
-            .find(|entry| entry.key == key)
+            .find(|entry| &entry.key == key)
             .cloned()
         else {
             return Ok(false);
@@ -543,6 +563,7 @@ struct Baker {
     downsample: BakePass,
     diffuse: BakePass,
     prefilter: BakePass,
+    project_capture: Option<BakePass>,
 }
 
 impl Baker {
@@ -556,6 +577,7 @@ impl Baker {
             downsample: pass("downsample_radiance"),
             diffuse: pass("project_diffuse"),
             prefilter: pass("prefilter_specular"),
+            project_capture: None,
         }
     }
 
@@ -614,12 +636,7 @@ impl Baker {
                 );
             }
         }
-        for mip in 1..CUBE_MIPS {
-            let source = cube_view(radiance, mip - 1, Some(1));
-            self.downsample
-                .record_cube(context, radiance, 0, mip, &source, sampler);
-        }
-
+        self.downsample(context, radiance, sampler);
         let source = cube_view(radiance, 0, None);
         self.diffuse.record(
             context,
@@ -635,17 +652,41 @@ impl Baker {
             ],
         );
 
+        self.prefilter(context, radiance, specular, maps.slot, sampler);
+        Ok(())
+    }
+
+    fn downsample(
+        &self,
+        context: &mut RenderPassContext<'_>,
+        radiance: &wgpu::Texture,
+        sampler: &wgpu::Sampler,
+    ) {
+        for mip in 1..CUBE_MIPS {
+            let source = cube_view(radiance, mip - 1, Some(1));
+            self.downsample
+                .record_cube(context, radiance, 0, mip, &source, sampler);
+        }
+    }
+
+    fn prefilter(
+        &self,
+        context: &mut RenderPassContext<'_>,
+        radiance: &wgpu::Texture,
+        specular: &wgpu::Texture,
+        slot: u32,
+        sampler: &wgpu::Sampler,
+    ) {
         context.encoder.copy_texture_to_texture(
             radiance.as_image_copy(),
-            copy_slot(specular, maps.slot, 0),
+            copy_slot(specular, slot, 0),
             square(CUBE_SIZE, CUBE_LAYERS),
         );
+        let source = cube_view(radiance, 0, None);
         for mip in 1..CUBE_MIPS {
             self.prefilter
-                .record_cube(context, specular, maps.slot, mip, &source, sampler);
+                .record_cube(context, specular, slot, mip, &source, sampler);
         }
-
-        Ok(())
     }
 }
 

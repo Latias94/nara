@@ -13,6 +13,7 @@ const IBL_TAU: f32 = 2.0 * PI;
 @group(0) @binding(5) var<storage, read_write> output_brdf: array<vec2u>;
 @group(0) @binding(6) var<storage, read_write> output_irradiance: array<vec4f, IRRADIANCE_TERMS>;
 @if(ATMOSPHERIC_IBL) @group(0) @binding(7) var<uniform> atmosphere: AtmosphereParams;
+@group(0) @binding(8) var capture_faces: texture_2d_array<f32>;
 const BRDF_LUT_SIZE: u32 = 128u;
 
 fn face_uv(texel: vec2<f32>, side: u32) -> vec2<f32> {
@@ -29,6 +30,19 @@ fn cube_direction(face: u32, uv: vec2<f32>) -> vec3<f32> {
         case 4u: { return vec3(uv.x, -uv.y, 1.0); }
         default: { return vec3(-uv.x, -uv.y, -1.0); }
     }
+}
+
+@compute @workgroup_size(8, 8, 1)
+fn project_capture(@builtin(global_invocation_id) id: vec3u) {
+    let side = textureDimensions(output_cube);
+    if any(id.xy >= side) || id.z >= 6u {
+        return;
+    }
+    // The faces were rendered with right-handed cameras to preserve mesh winding.
+    // WebGPU's cube addressing reverses the horizontal axis of each face.
+    let uv = (vec2f(id.xy) + 0.5) / vec2f(side);
+    let sample = textureSampleLevel(capture_faces, input_sampler, vec2f(1.0 - uv.x, uv.y), i32(id.z), 0.0);
+    textureStore(output_cube, id.xy, id.z, sample);
 }
 
 struct CubeAddress {

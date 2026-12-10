@@ -8,7 +8,7 @@ use nara_asset::{
         MeshAsset, MeshTopology, ShadingModel3d, SubMeshRange, TextureUvSet, UvTransform2d,
     },
 };
-use nara_core::{Color, Mat4, Vec2, Vec3};
+use nara_core::{Affine3A, Color, Mat4, Vec2, Vec3, Vec4};
 use nara_ecs::{Entity, Schedule, World};
 use nara_render_core::{
     Extent2d, ExtractedView, ExtractedViews, PostProcessMode, RenderFrameBuilder,
@@ -21,8 +21,8 @@ use nara_scene::spatial::{Transform3d, propagate_spatial_3d, register_spatial_3d
 use wgpu::util::DrawIndexedIndirectArgs;
 
 use crate::{
-    Camera3d, Gpu3dPass, Mesh3d, MsaaSamples, Projection3d, RenderLayers, SpotLight,
-    StandardMaterial, geometry,
+    Camera3d, Gpu3dPass, Mesh3d, MsaaSamples, MultiMesh3d, MultiMesh3dInstance,
+    MultiMesh3dInstances, Projection3d, RenderLayers, SpotLight, StandardMaterial, geometry,
     gpu::readback::{ImageReadback, capture_pixels, wait_for_submission},
 };
 
@@ -39,6 +39,109 @@ const BLUE: [u8; 3] = [0, 0, 255];
 const OCCLUDER: Vec3 = Vec3::new(0.0, 0.0, -1.5);
 const REAR_LEFT: Vec3 = Vec3::new(-0.24, 0.45, -17.0);
 const REAR_RIGHT: Vec3 = Vec3::new(0.16, -0.40, -20.0);
+
+#[test]
+#[ignore = "requires native Vulkan WGPU"]
+fn multi_mesh_compacts_frustum_and_hiz_per_instance_and_uploads_only_dirty_records() {
+    let mut probe = Probe::new();
+    assert_eq!(
+        probe.gpu.adapter().get_info().backend,
+        wgpu::Backend::Vulkan
+    );
+    let image = image_target(161, 129);
+    let readback = ImageReadback::new(&probe.gpu, image.extent());
+    let mut world = World::new();
+    spawn_quad(&mut world, Vec2::new(2.7, 3.2), OCCLUDER, RED);
+    let outside = Vec3::new(80.0, 0.0, -2.0);
+    let cyan = Vec3::new(2.8, 0.6, -4.0);
+    let records = [
+        (REAR_LEFT, Vec4::Y),
+        (REAR_RIGHT, Vec4::Z),
+        (cyan, Vec4::Y + Vec4::Z),
+        (outside, Vec4::ONE),
+    ]
+    .map(|(position, color)| MultiMesh3dInstance {
+        transform: Affine3A::from_translation(position),
+        color: color.with_w(1.0),
+        ..Default::default()
+    });
+    let handle = nara_asset::allocate_anonymous_handle().unwrap();
+    world.get_resource_or_init::<Assets<MeshAsset>>().insert(
+        handle,
+        (*geometry::quad(Vec2::splat(0.45)).unwrap()).clone(),
+    );
+    let entity = world
+        .spawn((
+            MultiMesh3d::new(handle, MultiMesh3dInstances::new(records.to_vec()).unwrap()),
+            unlit([255; 3]),
+        ))
+        .id();
+    let view = spawn_view(&mut world, image);
+    let turned = ExtractedView {
+        mapping: PROJECTION
+            .view_mapping(Mat4::from_rotation_y(0.16), view.viewport)
+            .unwrap()
+            .into(),
+        ..view
+    };
+    propagate_scene(&mut world);
+    world.insert_resource(GpuDrivenConfig::new(GpuDrivenMode::CpuDirect));
+    let cpu = probe.render_pixels(&world, image, turned, &readback);
+    assert_pixel(&cpu, turned, REAR_LEFT, GREEN);
+    assert_pixel(&cpu, turned, REAR_RIGHT, BLUE);
+    assert_pixel(&cpu, turned, cyan, [0, 255, 255]);
+    assert_eq!(probe.stats(turned).cpu_fallback_draws, 2);
+
+    world.insert_resource(GpuDrivenConfig::new(GpuDrivenMode::Indirect));
+    for _ in 0..4 {
+        let output = probe.render(&world, [(image, view)]);
+        probe.finish(output);
+    }
+    probe.assert_warm_indirect(view, 2);
+    probe.assert_cull_counts(view, 2, 0, 2);
+    let indirect = probe.render_pixels(&world, image, turned, &readback);
+    assert_pixel_parity(
+        &cpu,
+        &indirect,
+        "multi-mesh CPU and indirect after disocclusion",
+    );
+    capture_pixels(
+        "multi-mesh-indirect",
+        MsaaSamples::Off,
+        image.extent(),
+        &indirect,
+    );
+    probe.assert_cull_counts(turned, 4, 2, 2);
+
+    world
+        .get_mut::<MultiMesh3d>(entity)
+        .unwrap()
+        .instances
+        .set_range(
+            2,
+            &[MultiMesh3dInstance {
+                color: Vec4::new(1.0, 0.0, 1.0, 1.0),
+                ..records[2]
+            }],
+        )
+        .unwrap();
+    let output = probe.render(&world, [(image, turned)]);
+    assert_eq!(output.report.work.dirty_draw_slots, 1);
+    assert_eq!(
+        output.report.work.draw_data_uploaded_bytes as usize,
+        size_of::<crate::gpu::instances::DrawData>()
+    );
+    let pixels = probe.pixels(&readback, &output, image);
+    assert_pixel(&pixels, turned, cyan, [255, 0, 255]);
+    probe.finish(output);
+    for _ in 0..4 {
+        let output = probe.render(&world, [(image, turned)]);
+        assert_eq!(output.report.work.created_buffer_calls, 0);
+        assert_eq!(output.report.work.created_texture_calls, 0);
+        assert_eq!(output.report.work.draw_data_uploaded_bytes, 0);
+        probe.finish(output);
+    }
+}
 
 #[test]
 #[ignore = "requires a native WGPU adapter"]

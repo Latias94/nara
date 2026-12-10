@@ -12,9 +12,10 @@ use nara_core::{Affine3A, Mat4, Quat, Vec2, Vec3, Vec4};
 use nara_ecs::{Entity, World};
 use nara_render_3d::{
     Camera3d, Gpu3dPass, Material3d, Material3dOptions, MaterialLayoutTier, Mesh3d, MeshSkin3d,
-    MotionVectors3d, MsaaSamples, Projection3d, Render3dPlugin, Render3dShared, RenderFeature3d,
-    RenderFeature3dPrepare, RenderFeature3dStage, RenderFeature3dView, RenderLayers, SkinnedMesh,
-    StandardMaterial, TemporalJitter3d, ViewJitter3d, ViewJitters3d, geometry, halton_2_3,
+    MotionVectors3d, MsaaSamples, MultiMesh3d, MultiMesh3dInstance, MultiMesh3dInstances,
+    Projection3d, Render3dPlugin, Render3dShared, RenderFeature3d, RenderFeature3dPrepare,
+    RenderFeature3dStage, RenderFeature3dView, RenderLayers, SkinnedMesh, StandardMaterial,
+    TemporalJitter3d, ViewJitter3d, ViewJitters3d, geometry, halton_2_3,
 };
 use nara_render_core::{
     Extent2d, ExtractedView, RenderFrameTarget, RenderImage2d, RenderImagePacket,
@@ -426,6 +427,77 @@ fn spawn_mesh(world: &mut World, mesh: Arc<MeshAsset>, position: Vec3) -> Entity
             StandardMaterial::default(),
         ))
         .id()
+}
+
+#[test]
+#[ignore = "requires native Vulkan WGPU"]
+fn multi_mesh_tracks_separate_poses_and_resets_on_count_change_or_teleport() {
+    let mut fixture = Fixture::new();
+    let camera = fixture.camera(MsaaSamples::Off, ORTHO, Transform3d::IDENTITY);
+    let world = fixture.world();
+    world.insert_resource(nara_render_3d::GpuDrivenConfig::new(
+        nara_render_3d::GpuDrivenMode::Indirect,
+    ));
+    let mesh = nara_asset::allocate_anonymous_handle().unwrap();
+    world
+        .get_resource_or_init::<nara_asset::Assets<MeshAsset>>()
+        .insert(mesh, (*geometry::quad(Vec2::splat(0.8)).unwrap()).clone());
+    let positions = [Vec3::new(-1.0, 0.0, -3.0), Vec3::new(1.0, 0.0, -4.0)];
+    let record = |position| MultiMesh3dInstance {
+        transform: Affine3A::from_translation(position),
+        ..Default::default()
+    };
+    let entity = world
+        .spawn(MultiMesh3d::new(
+            mesh,
+            MultiMesh3dInstances::new(positions.map(record).to_vec()).unwrap(),
+        ))
+        .id();
+    let mut harness = fixture.start();
+    harness.frame();
+    harness.readback().assert_all_zero();
+    let moved = [positions[0] + 0.20 * Vec3::X, positions[1] + 0.35 * Vec3::Y];
+    harness.change(|world| {
+        world
+            .get_mut::<MultiMesh3d>(entity)
+            .unwrap()
+            .instances
+            .set_range(0, &moved.map(record))
+            .unwrap()
+    });
+    harness.frame();
+    let view = harness.observe(camera).view;
+    let mapping = view.mapping_3d().unwrap();
+    let at = |pixels: &Pixels, position| {
+        let screen = view.world_to_viewport_3d(position).unwrap();
+        let (motion, depth) = pixels.at(screen.x as u32, screen.y as u32);
+        assert!(depth > 0.0, "instance must write prepass depth");
+        motion
+    };
+    let pixels = harness.readback();
+    for (previous, current) in positions.into_iter().zip(moved) {
+        assert_velocity(
+            at(&pixels, current),
+            projected(mapping, current) - projected(mapping, previous),
+            view.viewport,
+        );
+    }
+    harness.change(|world| {
+        let mut mesh = world.get_mut::<MultiMesh3d>(entity).unwrap();
+        mesh.visible_count = Some(1);
+        mesh.instances
+            .set_range(0, &[record(positions[0])])
+            .unwrap();
+    });
+    harness.frame();
+    assert_eq!(at(&harness.readback(), positions[0]), Vec2::ZERO);
+    harness.change(|world| {
+        let mut mesh = world.get_mut::<MultiMesh3d>(entity).unwrap();
+        mesh.instances.set_range(0, &[record(moved[0])]).unwrap();
+        mesh.reset_motion_history();
+    });
+    harness.frame();
+    assert_eq!(at(&harness.readback(), moved[0]), Vec2::ZERO);
 }
 
 #[derive(Default)]

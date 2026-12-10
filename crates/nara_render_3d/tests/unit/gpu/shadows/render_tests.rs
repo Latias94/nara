@@ -3,7 +3,7 @@ use std::{f32::consts::FRAC_1_SQRT_2, sync::Arc};
 use nara_asset::model::{
     Material3dAsset, Material3dDescriptor, MeshAsset, MeshAttributes, ShadingModel3d,
 };
-use nara_core::{Color, Mat4, Vec2, Vec3, camera::rh::view::look_to_mat4};
+use nara_core::{Affine3A, Color, Mat4, Vec2, Vec3, camera::rh::view::look_to_mat4};
 use nara_ecs::{Schedule, World};
 use nara_render_core::{
     Extent2d, ExtractedView, ExtractedViews, RenderFrameSourceGeneration, RenderImage2d,
@@ -15,8 +15,9 @@ use nara_render_data::RenderLayers;
 use nara_scene::spatial::{Transform3d, propagate_spatial_3d, register_spatial_3d};
 
 use crate::{
-    DirectionalLight, Gpu3dPass, Mesh3d, MsaaSamples, NotShadowCaster, NotShadowReceiver,
-    PointLight, Projection3d, ShadowConfig3d, SpotLight, StandardMaterial, geometry,
+    DirectionalLight, Gpu3dPass, Mesh3d, MsaaSamples, MultiMesh3d, MultiMesh3dInstance,
+    MultiMesh3dInstances, NotShadowCaster, NotShadowReceiver, PointLight, Projection3d,
+    ShadowConfig3d, SpotLight, StandardMaterial, geometry,
     gpu::readback::{capture_pixels, read_image},
 };
 
@@ -50,6 +51,10 @@ fn diagonal_shadow_receiver_stays_lit_with_a_graded_caster_edge() {
         )))
         .id();
     let blocker_mesh = Mesh3d(geometry::cuboid(Vec3::new(0.8, 0.8, 0.2)).unwrap());
+    let handle = nara_asset::allocate_anonymous_handle().unwrap();
+    world
+        .get_resource_or_init::<nara_asset::Assets<MeshAsset>>()
+        .insert(handle, (*blocker_mesh.0).clone());
     let blocker_material = StandardMaterial(Arc::new(
         Material3dAsset::new(Material3dDescriptor {
             shading_model: ShadingModel3d::Unlit,
@@ -173,6 +178,21 @@ fn diagonal_shadow_receiver_stays_lit_with_a_graded_caster_edge() {
         world.entity_mut(blocker).insert(RenderLayers::layer(3));
         let other_layer = render(&mut world, kind, true);
         world.despawn(blocker);
+        let instances = MultiMesh3dInstances::new(vec![MultiMesh3dInstance {
+            transform: Affine3A::from_translation(Vec3::Z * 1.75),
+            ..Default::default()
+        }])
+        .unwrap();
+        let multi = world
+            .spawn((
+                MultiMesh3d::new(handle, instances),
+                blocker_material.clone(),
+            ))
+            .id();
+        let multi_shadowed = render(&mut world, kind, true);
+        world.get_mut::<MultiMesh3d>(multi).unwrap().cast_shadows = false;
+        let multi_unshadowed = render(&mut world, kind, true);
+        world.despawn(multi);
         let mut umbra = 0;
         let mut transition = 0;
         for index in interior.clone() {
@@ -181,8 +201,17 @@ fn diagonal_shadow_receiver_stays_lit_with_a_graded_caster_edge() {
                 continue;
             }
             let actual = u16::from(shadowed[index][0]);
+            assert!(
+                multi_shadowed[index][0].abs_diff(shadowed[index][0]) <= 2,
+                "{kind:?} multi mesh caster at {index}"
+            );
             let reference = u16::from(reference[0]);
-            for unshadowed in [&ignores_shadows, &casts_no_shadow, &other_layer] {
+            for unshadowed in [
+                &ignores_shadows,
+                &casts_no_shadow,
+                &other_layer,
+                &multi_unshadowed,
+            ] {
                 assert!(
                     u16::from(unshadowed[index][0]).abs_diff(reference) <= 2,
                     "{kind:?}: excluded caster or receiver still attenuated pixel {index}"

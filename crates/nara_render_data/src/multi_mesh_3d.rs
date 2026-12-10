@@ -1,0 +1,270 @@
+use std::{
+    ops::Range,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+};
+
+use nara_asset::{
+    AssetProductRef, Handle,
+    model::{Material3dAsset, MeshAsset},
+};
+use nara_core::{Aabb3d, Affine3A, RenderLayerMask, Vec4};
+use nara_ecs::Component;
+use nara_reflect::{
+    ComponentCodecError, ComponentValue, ComponentValueRef, ComponentValueShape, Schema,
+    SchemaValue,
+};
+use nara_scene::spatial::Transform3d;
+
+/// One dense instance in the local space of a [`MultiMesh3d`] entity.
+#[derive(Clone, Copy, Debug, PartialEq, SchemaValue)]
+pub struct MultiMesh3dInstance {
+    #[schema(default = Affine3A::IDENTITY)]
+    pub transform: Affine3A,
+    #[schema(default = Vec4::ONE)]
+    pub color: Vec4,
+    /// Passed to custom material hooks as four float bit patterns.
+    #[schema(default)]
+    pub custom: Vec4,
+    /// Optional conservative mesh-local bounds. The shared mesh bounds are the default.
+    #[schema(default)]
+    pub bounds: Option<Aabb3d>,
+}
+
+impl Default for MultiMesh3dInstance {
+    fn default() -> Self {
+        Self {
+            transform: Affine3A::IDENTITY,
+            color: Vec4::ONE,
+            custom: Vec4::ZERO,
+            bounds: None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum MultiMesh3dInstancesError {
+    #[error("3D mesh instance {0} has an invalid transform, color, or custom data")]
+    InvalidInstance(usize),
+    #[error("3D mesh instance edit is out of range")]
+    OutOfRange,
+    #[error("3D mesh instance revisions are exhausted")]
+    RevisionExhausted,
+}
+
+/// Cloneable, validated instance storage. Contiguous edits retain their range for the renderer.
+#[derive(Clone, Debug, Default)]
+pub struct MultiMesh3dInstances {
+    records: Arc<[MultiMesh3dInstance]>,
+    revision: u64,
+    edit: Option<(u64, Range<usize>)>,
+}
+
+impl PartialEq for MultiMesh3dInstances {
+    fn eq(&self, other: &Self) -> bool {
+        self.revision == other.revision || self.records == other.records
+    }
+}
+
+impl MultiMesh3dInstances {
+    pub fn new(
+        records: impl Into<Arc<[MultiMesh3dInstance]>>,
+    ) -> Result<Self, MultiMesh3dInstancesError> {
+        let records = records.into();
+        validate(&records, 0)?;
+        Ok(Self {
+            records,
+            revision: next_revision()?,
+            edit: None,
+        })
+    }
+
+    #[must_use]
+    pub fn as_slice(&self) -> &[MultiMesh3dInstance] {
+        &self.records
+    }
+
+    #[must_use]
+    pub const fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    /// Replaces a range in place without changing the instance identities or count.
+    pub fn set_range(
+        &mut self,
+        first: usize,
+        records: &[MultiMesh3dInstance],
+    ) -> Result<(), MultiMesh3dInstancesError> {
+        let end = first
+            .checked_add(records.len())
+            .ok_or(MultiMesh3dInstancesError::OutOfRange)?;
+        let range = first..end;
+        let old = self
+            .records
+            .get(range.clone())
+            .ok_or(MultiMesh3dInstancesError::OutOfRange)?;
+        if old != records {
+            validate(records, first)?;
+            let revision = next_revision()?;
+            Arc::make_mut(&mut self.records)[range.clone()].copy_from_slice(records);
+            self.edit = Some((self.revision, range));
+            self.revision = revision;
+        }
+        Ok(())
+    }
+
+    /// Returns the changed range, conservatively including all records after multiple edits.
+    #[must_use]
+    pub fn dirty_range_since(&self, revision: u64) -> Range<usize> {
+        if self.revision == revision {
+            return 0..0;
+        }
+        match &self.edit {
+            Some((previous, range)) if *previous == revision => range.clone(),
+            _ => 0..self.records.len(),
+        }
+    }
+}
+
+fn validate(
+    records: &[MultiMesh3dInstance],
+    first: usize,
+) -> Result<(), MultiMesh3dInstancesError> {
+    for (index, record) in records.iter().enumerate() {
+        let determinant = record.transform.matrix3.determinant();
+        if !record.transform.is_finite()
+            || !determinant.is_finite()
+            || determinant == 0.0
+            || !record.transform.inverse().is_finite()
+            || !record.color.is_finite()
+            || !record.custom.is_finite()
+        {
+            return Err(MultiMesh3dInstancesError::InvalidInstance(first + index));
+        }
+    }
+    Ok(())
+}
+
+fn next_revision() -> Result<u64, MultiMesh3dInstancesError> {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
+        value.checked_add(1)
+    })
+    .map_err(|_| MultiMesh3dInstancesError::RevisionExhausted)
+}
+
+impl SchemaValue for MultiMesh3dInstances {
+    fn value_shape() -> Result<ComponentValueShape, ComponentCodecError> {
+        Vec::<MultiMesh3dInstance>::value_shape()
+    }
+
+    fn encode(&self) -> Result<ComponentValue, ComponentCodecError> {
+        self.records
+            .iter()
+            .map(SchemaValue::encode)
+            .collect::<Result<_, _>>()
+            .map(ComponentValue::List)
+    }
+
+    fn decode(value: ComponentValueRef<'_>, field: &str) -> Result<Self, ComponentCodecError> {
+        Self::new(Vec::<MultiMesh3dInstance>::decode(value, field)?)
+            .map_err(|_| ComponentCodecError::invalid_field(field, "valid 3D mesh instances"))
+    }
+}
+
+nara_reflect::__schema_postcard_methods! {
+    impl nara_reflect::PostcardField for MultiMesh3dInstances {
+        fn write<S: nara_reflect::__macro_support::postcard_serde::Serializer>(&self, serializer: S, depth: usize, budget: &mut nara_reflect::PostcardElementBudget) -> Result<S::Ok, S::Error> {
+            nara_reflect::PostcardField::write(&self.records.to_vec(), serializer, depth, budget)
+        }
+        fn read<'de, D: nara_reflect::__macro_support::postcard_serde::Deserializer<'de>>(deserializer: D, depth: usize, budget: &mut nara_reflect::PostcardElementBudget) -> Result<Self, D::Error> {
+            let records = <Vec<MultiMesh3dInstance> as nara_reflect::PostcardField>::read(deserializer, depth, budget)?;
+            Self::new(records).map_err(nara_reflect::__macro_support::postcard_serde::de::Error::custom)
+        }
+    }
+}
+
+/// Dense instances sharing one mesh and material. Attach a `StandardMaterial` or custom
+/// `Material3d` to the entity to use the renderer's usual material component interface.
+#[derive(Clone, Debug, PartialEq, Component, Schema)]
+#[require(Transform3d)]
+#[schema(
+    id = "nara.MultiMesh3d",
+    version = 1,
+    group = "Rendering",
+    default,
+    authoring_initial
+)]
+pub struct MultiMesh3d {
+    #[schema(skip)]
+    pub mesh: Option<Handle<MeshAsset>>,
+    #[schema(skip)]
+    pub material: Option<Handle<Material3dAsset>>,
+    #[schema(default)]
+    pub mesh_source: Option<AssetProductRef>,
+    #[schema(default)]
+    pub material_source: Option<AssetProductRef>,
+    #[schema(default)]
+    pub instances: MultiMesh3dInstances,
+    /// Limits drawing and shadow casting to a prefix of the dense records.
+    #[schema(default)]
+    pub visible_count: Option<u32>,
+    #[schema(default = true)]
+    pub cast_shadows: bool,
+    #[schema(default = true)]
+    pub receive_shadows: bool,
+    #[schema(default = RenderLayerMask::DEFAULT)]
+    pub layers: RenderLayerMask,
+    #[schema(skip)]
+    motion_revision: u64,
+}
+
+impl MultiMesh3d {
+    #[must_use]
+    pub fn new(mesh: Handle<MeshAsset>, instances: MultiMesh3dInstances) -> Self {
+        Self {
+            mesh: Some(mesh),
+            instances,
+            ..Self::default()
+        }
+    }
+
+    #[must_use]
+    pub fn visible_instances(&self) -> &[MultiMesh3dInstance] {
+        let all = self.instances.as_slice();
+        let count = self
+            .visible_count
+            .map_or(all.len(), |count| (count as usize).min(all.len()));
+        &all[..count]
+    }
+
+    /// Discards previous instance poses after an explicit teleport or reordering.
+    pub fn reset_motion_history(&mut self) {
+        self.motion_revision = self.motion_revision.wrapping_add(1);
+    }
+
+    #[must_use]
+    pub const fn motion_revision(&self) -> u64 {
+        self.motion_revision
+    }
+}
+
+impl Default for MultiMesh3d {
+    fn default() -> Self {
+        Self {
+            mesh: None,
+            material: None,
+            mesh_source: None,
+            material_source: None,
+            instances: MultiMesh3dInstances::default(),
+            visible_count: None,
+            cast_shadows: true,
+            receive_shadows: true,
+            layers: RenderLayerMask::DEFAULT,
+            motion_revision: 0,
+        }
+    }
+}

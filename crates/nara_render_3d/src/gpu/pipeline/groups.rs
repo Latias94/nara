@@ -103,7 +103,13 @@ impl MaterialRequests {
         }
     }
 
-    fn add(&mut self, scene: &Scene, index: usize, pass: DrawPass, wireframe: bool) {
+    pub(in crate::gpu) fn add(
+        &mut self,
+        scene: &Scene,
+        index: usize,
+        pass: DrawPass,
+        wireframe: bool,
+    ) {
         let draw = &scene.instances.draws[index];
         let material = scene.instances.materials.get(draw.material);
         if let Some(custom) = &material.custom {
@@ -211,6 +217,7 @@ impl MaterialPipelineKey {
                 layout: shader.resource_layout().clone(),
             }),
             fallback: false,
+            transmission: false,
         }
     }
 }
@@ -219,6 +226,7 @@ pub(in crate::gpu) struct DrawPipeline {
     pub pipeline: wgpu::RenderPipeline,
     pub layout: Option<wgpu::BindGroupLayout>,
     pub tier: MaterialLayoutTier,
+    pub transmission: bool,
 }
 
 type ResourceResults =
@@ -477,6 +485,7 @@ impl Pipelines {
                     pipeline: pipeline.clone(),
                     layout: layout.clone(),
                     tier,
+                    transmission: false,
                 });
             }
         }
@@ -485,6 +494,22 @@ impl Pipelines {
             pipeline,
             layout,
             tier,
+            transmission: false,
+        })
+    }
+
+    pub(in crate::gpu) fn transmission(
+        &mut self,
+        kind: PassPipeline,
+        frame: u64,
+    ) -> Result<DrawPipeline, WgpuRenderError> {
+        let tier = MaterialLayoutTier::FullPbr;
+        let (pipeline, layout) = self.stock_pipeline(kind, tier, false, true, frame)?;
+        Ok(DrawPipeline {
+            pipeline,
+            layout,
+            tier,
+            transmission: true,
         })
     }
 

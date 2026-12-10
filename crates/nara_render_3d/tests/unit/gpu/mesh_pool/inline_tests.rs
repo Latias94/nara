@@ -54,3 +54,12 @@ fn a_full_page_spills_and_eviction_recovers_the_original_offsets() {
     assert_eq!(reused, a);
     assert_eq!(pages.len(), 2);
 }
+
+#[test]
+fn the_geometry_pool_honors_both_page_and_byte_budgets() {
+    let capacity = PageCapacity::new(&wgpu::Limits::default());
+    let bytes = capacity.bytes();
+    assert_eq!(capacity.page_budget(10, bytes - 1), 0);
+    assert_eq!(capacity.page_budget(10, bytes * 2), 2);
+    assert_eq!(capacity.page_budget(1, bytes * 2), 1);
+}

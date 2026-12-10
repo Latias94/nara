@@ -22,6 +22,9 @@ mod shared_textures;
 #[path = "extension_render_tests/wind.rs"]
 mod wind;
 
+// GPU DrawData, including the per-instance RGBA tint.
+const DRAW_DATA_BYTES: u64 = 192;
+
 #[test]
 #[ignore = "requires a native WGPU adapter"]
 fn shared_depth_and_normals_read_back_across_mixed_sample_views() {
@@ -408,7 +411,7 @@ fn material_rtt_samples_live_pixels_and_rejects_target_feedback() {
         assert_eq!(rendered.report.work.dirty_draw_slots, slots);
         assert_eq!(
             rendered.report.work.draw_data_uploaded_bytes,
-            slots as u64 * 176
+            slots as u64 * DRAW_DATA_BYTES
         );
         if frame >= 2 {
             assert_allocation_free(&rendered.report);

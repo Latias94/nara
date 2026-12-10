@@ -26,7 +26,10 @@ mod render_tests;
 #[path = "../../tests/unit/gpu/gpu_driven/tests.rs"]
 mod tests;
 
-use cull::{ARG_STRIDE, COMMAND_BYTES, CullBuffers, CullPipeline, CullScratch, Params};
+use cull::{
+    ARG_STRIDE, COMMAND_BYTES, CullBuffers, CullPipeline, CullScratch, INSTANCE_STRIDE, Params,
+    WORKGROUP_SIZE,
+};
 use hiz::{HizPipelines, Pyramid};
 
 /// Selects how the main 3D raster submits static opaque and masked geometry.
@@ -77,6 +80,7 @@ pub struct GpuDrivenStats {
 pub(super) struct CullLimits {
     pub(super) pool: PageCapacity,
     pub(super) arguments: usize,
+    pub(super) instances: usize,
 }
 
 const HIZ_USAGE: wgpu::TextureUsages = wgpu::TextureUsages::STORAGE_BINDING
@@ -97,13 +101,17 @@ impl CullLimits {
         let storage = limits
             .max_storage_buffer_binding_size
             .min(limits.max_buffer_size);
-        let workgroups = u64::from(limits.max_compute_workgroups_per_dimension);
+        let workgroups = u64::from(limits.max_compute_workgroups_per_dimension).pow(2);
         let arguments = (storage / COMMAND_BYTES)
-            .min(workgroups.saturating_mul(workgroups))
+            .min(workgroups)
             .min(u64::from(u32::MAX / 4)) as usize;
+        let instances = (storage / INSTANCE_STRIDE)
+            .min(workgroups.saturating_mul(u64::from(WORKGROUP_SIZE)))
+            .min(u64::from(u32::MAX / 2)) as usize;
         (flags.contains(required)
             && format.contains(HIZ_USAGE)
             && arguments > 0
+            && instances > 0
             && limits.max_uniform_buffer_binding_size >= size_of::<Params>() as u64
             && limits.max_buffer_size >= size_of::<Params>() as u64
             && limits.max_bindings_per_bind_group >= 7
@@ -123,6 +131,7 @@ impl CullLimits {
             .then(|| Self {
                 pool: PageCapacity::new(limits),
                 arguments,
+                instances,
             })
     }
 }
