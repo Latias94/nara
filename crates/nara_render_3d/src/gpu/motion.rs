@@ -42,7 +42,7 @@ pub(super) struct MotionFrame {
 
 #[derive(Default)]
 pub(super) struct Snapshot {
-    poses: HashMap<(Entity, MeshKey), Pose>,
+    poses: HashMap<(Entity, MeshKey, Option<usize>), Pose>,
     joints: Vec<Matrix>,
     morph_weights: Vec<u32>,
     wind: (WorldWind3d, f32),
@@ -51,6 +51,7 @@ pub(super) struct Snapshot {
 struct Pose {
     data: DrawData,
     teleport_generation: u64,
+    multi_history: Option<(usize, usize, u64)>,
     material: Option<([u8; 32], Arc<PreparedResourceKey>)>,
     draw_index: u32,
 }
@@ -217,13 +218,14 @@ impl MotionFrame {
             };
             for &index in &draws.instances[range.start as usize..range.end as usize] {
                 let draw = &table.draws[index as usize];
-                let key = (draw.entity, draw.mesh.clone());
+                let key = (draw.entity, draw.mesh.clone(), draw.instance_ordinal());
                 let Some(old) = previous
                     .poses
                     .get(&key)
                     .filter(|pose| {
                         pose.data.morph[2] != 0
                             && pose.teleport_generation == draw.teleport_generation
+                            && pose.multi_history == draw.multi.map(|multi| multi.history)
                     })
                     .map(|pose| pose.data)
                 else {
@@ -271,7 +273,8 @@ impl MotionFrame {
                 .map_err(|_| HISTORY_CAPACITY)?;
             for &index in indices {
                 let draw = &table.draws[index as usize];
-                let key = (draw.entity, draw.mesh.clone());
+                let key = (draw.entity, draw.mesh.clone(), draw.instance_ordinal());
+                let multi_history = draw.multi.map(|multi| multi.history);
                 let mut data = table.data[index as usize].relative_to(inputs.origin);
                 let first = data.skin_offset as usize;
                 let joints = &table.joints[first..first + data.skin_count as usize];
@@ -287,6 +290,7 @@ impl MotionFrame {
                     old.skin_offset = CAMERA_ONLY;
                     if let Some(pose) = previous.and_then(|sample| sample.poses.get(&key)) {
                         if pose.teleport_generation == draw.teleport_generation
+                            && pose.multi_history == multi_history
                             && pose.material == material
                         {
                             old = pose.data;
@@ -318,6 +322,7 @@ impl MotionFrame {
                     Pose {
                         data,
                         teleport_generation: draw.teleport_generation,
+                        multi_history,
                         material,
                         draw_index: index,
                     },

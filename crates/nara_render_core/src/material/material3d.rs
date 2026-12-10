@@ -315,7 +315,8 @@ fn compile(
     };
     let mut hooks = Material3dHooks::default();
     for (declaration, name, offset) in tokens::declarations(authored) {
-        if options.tier.reserved_names().binary_search(&name).is_ok() {
+        // Preserve the stock sampling name across the switch to explicit POM gradients.
+        if name == "textureSample" || options.tier.reserved_names().binary_search(&name).is_ok() {
             return Err(Material3dShaderError::ReservedName {
                 name: name.to_owned(),
                 location: authored_location(offset),

@@ -13,20 +13,24 @@ mod camera_blend;
 mod canvas_group_2d;
 mod components2d;
 mod components3d;
+pub mod geometry;
 pub mod gpu_particles3d;
 mod heightfield_sources;
 mod layers;
 mod lighting2d;
+mod lighting3d;
 mod lightmap3d;
 mod material;
 pub mod mesh2d;
 mod mesh3d;
 mod model_instance;
 mod multi_mesh_2d;
+mod multi_mesh_3d;
 mod particles;
 mod pose3d;
 mod post_process3d;
 mod projection3d;
+mod reflection_capture3d;
 mod skin3d;
 mod sprite;
 pub mod virtual_camera3d;
@@ -55,9 +59,15 @@ pub use model_instance::ModelInstance3d;
 pub use multi_mesh_2d::{
     Aabb2d, MultiMesh2d, MultiMesh2dInstance, MultiMesh2dInstances, MultiMesh2dInstancesError,
 };
+pub use multi_mesh_3d::{
+    MultiMesh3d, MultiMesh3dInstance, MultiMesh3dInstances, MultiMesh3dInstancesError,
+};
 pub use pose3d::{BoneSocket, BoneSocketTarget, IkPole3d, LookAtIk3d, PoseEntity3d, TwoBoneIk3d};
 pub use post_process3d::{DepthOfFieldSettings, MotionBlurSettings, SsrSettings, TaaSettings};
 pub use projection3d::Projection3d;
+pub use reflection_capture3d::{
+    ReflectionCapture3d, ReflectionCaptureError, ReflectionCaptureMode,
+};
 pub use skin3d::{MeshSkin3d, MeshSkinError};
 pub use volumetric_fog3d::{
     FogGridDimensions, FogVolume3d, FogVolumeBlend3d, FogVolumeShape3d, VolumetricFog3d,
@@ -76,6 +86,10 @@ pub use components3d::{
 };
 pub use layers::RenderLayers;
 pub use lighting2d::{LightOccluder2d, Lighting2d, PointLight2d, SpotLight2d, Unlit2d};
+pub use lighting3d::{
+    AreaLight3d, AreaLightRect3d, CookieAtlasLayout, CookieAtlasLimits, CookieAtlasRegion,
+    CookiePixels, LightCookie3d,
+};
 pub use material::{SpriteMaterialCodecError, SpriteMaterialData};
 pub use mesh2d::Mesh2dSource;
 pub use nara_core::RenderLayerMask;
@@ -100,6 +114,10 @@ macro_rules! render_components {
             CanvasGroup2d,
             ClipMask2d,
             MultiMesh2d,
+            MultiMesh3d,
+            AreaLight3d,
+            LightCookie3d,
+            ReflectionCapture3d,
             MaterialInstanceData3d,
             NotShadowCaster,
             NotShadowReceiver,

@@ -61,8 +61,10 @@ pub use nara_render_core::{
     },
 };
 pub use nara_render_data::{
-    CameraShake3d, GtaoSettings, MaterialInstanceData3d, OrbitCamera3d, RenderLayers, SpringArm3d,
-    SpringArmSweep3d,
+    AreaLight3d, CameraShake3d, GtaoSettings, LightCookie3d, MaterialInstanceData3d, MultiMesh3d,
+    MultiMesh3dInstance, MultiMesh3dInstances, MultiMesh3dInstancesError, OrbitCamera3d,
+    ReflectionCapture3d, ReflectionCaptureError, ReflectionCaptureMode, RenderLayers, SpringArm3d,
+    SpringArmSweep3d, builtin_render_data_schemas,
 };
 pub use nara_scene::components::MeshColliderMode;
 pub use post_process::{

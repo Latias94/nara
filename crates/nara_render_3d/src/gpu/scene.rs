@@ -63,7 +63,7 @@ pub(super) struct ViewData {
     pub(super) shadow_inverse_depth_spans: [f32; 4],
     sky_zenith: [f32; 4],
     sky_ground: [f32; 4],
-    fog: ViewFog,
+    pub(super) fog: ViewFog,
     pub(super) cluster: ClusterView,
     // Camera reflection slot index, probe cluster word offset, camera shading mode, reserved.
     pub(super) reflection_view: [u32; 4],
@@ -369,6 +369,10 @@ impl Scene {
     pub(super) fn lighting(&self, layers: RenderLayers) -> &ViewLights {
         static EMPTY: ViewLights = ViewLights::EMPTY;
         self.lights.get(&layers).unwrap_or(&EMPTY)
+    }
+
+    pub(super) fn capture_lighting(&self, layers: RenderLayers) -> ViewLights {
+        self.light_scene.for_layers(layers)
     }
 
     pub(super) fn outline(&self, slot: usize) -> Option<bool> {

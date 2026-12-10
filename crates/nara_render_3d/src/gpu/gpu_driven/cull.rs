@@ -20,7 +20,7 @@ use super::{
 };
 
 pub(super) const ARG_STRIDE: u64 = size_of::<DrawIndexedIndirectArgs>() as u64;
-const WORKGROUP_SIZE: u32 = 64;
+pub(super) const WORKGROUP_SIZE: u32 = 64;
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -140,7 +140,7 @@ impl CullScratch {
     }
 }
 
-const INSTANCE_STRIDE: u64 = size_of::<InstanceBounds>() as u64;
+pub(super) const INSTANCE_STRIDE: u64 = size_of::<InstanceBounds>() as u64;
 // Two indirect command regions followed by the optional native draw count regions.
 pub(super) const COMMAND_BYTES: u64 = 4 * ARG_STRIDE;
 
@@ -447,17 +447,6 @@ impl CullPipeline {
         Ok(())
     }
 }
-
 #[cfg(test)]
-#[test]
-fn alternating_workloads_preserve_both_cull_buffer_high_water_marks() {
-    let fit = |capacity: Capacities, instances, arguments| {
-        capacity.grow(1 << 20, instances, arguments).unwrap()
-    };
-    let many_instances = fit(Capacities::default(), 1024, 10);
-    let both = fit(many_instances, 10, 1024);
-    assert_eq!(both.instances, 1024);
-    assert_eq!(both.arguments, 1024);
-    assert_eq!(fit(both, 1024, 10), both);
-    assert_eq!(fit(both, 10, 1024), both);
-}
+#[path = "../../../tests/unit/gpu/gpu_driven/cull.rs"]
+mod tests;

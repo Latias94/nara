@@ -9,9 +9,10 @@ mod render;
 
 #[test]
 fn ibl_bake_entry_points_match_dispatch_and_binding_layouts() {
-    let expected: [(&str, &[u32]); 6] = [
+    let expected: [(&str, &[u32]); 7] = [
         ("project_hdr", &[0, 1]),
         ("project_ldr", &[0, 2, 4]),
+        ("project_capture", &[0, 4, 8]),
         ("downsample_radiance", &[0, 3, 4]),
         ("project_diffuse", &[3, 4, 6]),
         ("prefilter_specular", &[0, 3, 4]),

@@ -1,0 +1,14 @@
+use super::*;
+
+#[test]
+fn alternating_workloads_preserve_both_cull_buffer_high_water_marks() {
+    let fit = |capacity: Capacities, instances, arguments| {
+        capacity.grow(1 << 20, instances, arguments).unwrap()
+    };
+    let many_instances = fit(Capacities::default(), 1024, 10);
+    let both = fit(many_instances, 10, 1024);
+    assert_eq!(both.instances, 1024);
+    assert_eq!(both.arguments, 1024);
+    assert_eq!(fit(both, 1024, 10), both);
+    assert_eq!(fit(both, 10, 1024), both);
+}

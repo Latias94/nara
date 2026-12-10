@@ -1,6 +1,6 @@
 use nara_render_core::{
     Extent2d, ExtractedView, ViewLoadOp,
-    gpu::{PooledTextureDescriptor, ViewGraph, WgpuRenderError},
+    gpu::{PooledTextureDescriptor, SceneColorMips, ViewGraph, WgpuRenderError},
     graph::{PassId, ResourceId},
 };
 
@@ -56,6 +56,8 @@ pub(super) const MOTION_RESOLVE: u8 = 38;
 pub(super) const REFLECTANCE: u8 = 39;
 pub(super) const SSR_RESOLVE: u8 = 40;
 pub(super) const OPAQUE_COMPOSITE: u8 = 41;
+pub(super) const SCENE_COLOR_MIPS: u8 = 42;
+pub(super) const PROBE_CAPTURE: u8 = 43;
 const COMPOSITE_STAGE: usize = RenderFeature3dStage::OpaqueComposite as usize;
 
 #[derive(Clone, Default)]
@@ -335,6 +337,7 @@ pub(super) fn plan(
         let scratch = graph.transient("3d.ibl_radiance", ibl::radiance_descriptor());
         graph.add_pass(PassId("3d.ibl_bake"), IBL_BAKE, &[], &[scratch]);
     }
+    renderer.plan_probe_capture(graph, view.id, PROBE_CAPTURE)?;
     if batches.is_empty()
         && background.is_none()
         && !needs_vfx
@@ -602,6 +605,20 @@ pub(super) fn plan(
             &[copy],
         );
     }
+    let transmission_mips =
+        scene_color_copy
+            .filter(|_| batches.stock_transmission)
+            .map(|snapshot| {
+                let descriptor = SceneColorMips::descriptor(view.viewport, graph.format());
+                let mips = graph.transient("3d.scene_color_mips", descriptor);
+                graph.add_pass(
+                    PassId("3d.scene_color_mips"),
+                    SCENE_COLOR_MIPS,
+                    &[snapshot],
+                    &[mips],
+                );
+                mips
+            });
     let mut feature_scene_color = scene_color_copy;
     if scene_color_opaque {
         let copy = scene_color_copy.ok_or(WgpuRenderError::InvalidTarget(
@@ -641,6 +658,7 @@ pub(super) fn plan(
         late_reads[2..color_index + 1].copy_from_slice(&reads[1..color_index]);
         late_reads[color_index + 1] = mesh_color;
         let mut inputs = late_reads[..color_index + 2].to_vec();
+        inputs.splice(2..2, transmission_mips);
         inputs.extend_from_slice(&shared);
         graph.add_pass(
             PassId("3d.scene_color_opaque"),
@@ -781,6 +799,9 @@ pub(super) fn plan(
         }
         reads[color_index] = mesh_color;
         let mut inputs = reads[..color_index + 1].to_vec();
+        if transmission_mips.is_some() {
+            inputs.splice(2..2, transmission_mips);
+        }
         inputs.extend_from_slice(&shared);
         graph.add_pass(
             PassId("3d.transparent"),

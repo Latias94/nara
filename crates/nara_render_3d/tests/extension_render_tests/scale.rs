@@ -32,7 +32,7 @@ fn switching_worlds_rebuilds_the_resident_draw_buffer() {
     ] {
         let (output, report) = renderer.render_to_image(world, input).unwrap();
         assert_eq!(report.work.dirty_draw_slots, 1);
-        assert_eq!(report.work.draw_data_uploaded_bytes, 176);
+        assert_eq!(report.work.draw_data_uploaded_bytes, DRAW_DATA_BYTES);
         let pixels = readback.read(&gpu, &output);
         assert_eq!(
             [8, 24].map(|x| raster_pixel(&pixels, image.extent(), x, 16)),
@@ -99,7 +99,7 @@ fn retained_draws_render_and_update_at_sixty_thousand_instances() {
     );
     assert_eq!(
         report.work.draw_data_uploaded_bytes,
-        u64::from(COLUMNS * ROWS) * 176
+        u64::from(COLUMNS * ROWS) * DRAW_DATA_BYTES
     );
     assert_eq!(report.work.dirty_draw_slots, (COLUMNS * ROWS) as usize);
     let baseline = readback.read(&gpu, &output);

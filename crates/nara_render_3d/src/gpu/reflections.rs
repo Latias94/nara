@@ -3,14 +3,15 @@ use std::{collections::HashSet, mem::size_of};
 use bytemuck::{Pod, Zeroable};
 use nara_asset::image::ImageAsset;
 use nara_core::{BoundingSphere, Mat3, Mat4, Vec3};
-use nara_ecs::{Entity, World};
+use nara_ecs::{Entity, EntityRef, World, bevy_ecs::world::WorldId};
 use nara_render_core::{
     MAX_VIEWS_PER_TARGET, RenderFramePacket, RenderViewId,
     gpu::{RenderPassContext, WgpuRenderError},
 };
+use nara_render_data::{ReflectionCapture3d, ReflectionCaptureMode};
 use nara_scene::{
     components::ReflectionProbe3dSource,
-    spatial::{Frustum, GlobalTransform3d, InheritedVisibility},
+    spatial::{Frustum, GlobalTransform3d},
 };
 
 use crate::{EnvironmentMap, ReflectionProbe3d, resolve_image_product};
@@ -18,6 +19,7 @@ use crate::{EnvironmentMap, ReflectionProbe3d, resolve_image_product};
 use super::{
     CachedQuery,
     ibl::{CacheKey, IblCache, IblSource, max_slots},
+    lighting::visible,
     scene::Scene,
 };
 
@@ -53,12 +55,14 @@ impl Environments {
         let capacity_exceeded = keys.len() > maximum;
         let mut probes = Vec::new();
         for (index, probe) in scene.probes.iter().enumerate() {
-            let key = probe.source().key();
+            let key = probe.key();
             if keys.contains(&key) {
                 probes.push(index);
             } else if keys.len() < maximum {
                 keys.insert(key);
-                sources.push(EnvironmentOwner::Probe(index));
+                if probe.source().is_some() {
+                    sources.push(EnvironmentOwner::Probe(index));
+                }
                 probes.push(index);
             }
         }
@@ -74,7 +78,7 @@ impl Environments {
     pub(super) fn sources<'a>(&'a self, scene: &'a Scene) -> impl Iterator<Item = IblSource<'a>> {
         self.sources.iter().filter_map(|owner| match *owner {
             EnvironmentOwner::Camera(id) => scene.camera_environment(id),
-            EnvironmentOwner::Probe(index) => Some(scene.probes[index].source()),
+            EnvironmentOwner::Probe(index) => scene.probes[index].source(),
         })
     }
 
@@ -85,8 +89,27 @@ impl Environments {
     pub(super) fn probes<'a>(
         &'a self,
         scene: &'a Scene,
-    ) -> impl ExactSizeIterator<Item = &'a Probe> {
+    ) -> impl ExactSizeIterator<Item = &'a Probe> + Clone {
         self.probes.iter().map(|&index| &scene.probes[index])
+    }
+
+    pub(super) fn captures<'a>(
+        &'a self,
+        scene: &'a Scene,
+    ) -> impl Iterator<Item = CaptureRequest> + Clone + 'a {
+        self.probes(scene).filter_map(Probe::capture_request)
+    }
+
+    pub(super) fn ready_probes<'a>(
+        &'a self,
+        scene: &'a Scene,
+        ibl: &'a IblCache,
+    ) -> impl Iterator<Item = &'a Probe> + Clone {
+        self.probes(scene).filter(|probe| {
+            probe
+                .capture_request()
+                .is_none_or(|capture| ibl.capture_slot(capture).is_some())
+        })
     }
 }
 
@@ -145,6 +168,24 @@ impl ProbeBuffer {
         self.target = None;
     }
 
+    pub(super) fn empty(&mut self, context: &mut RenderPassContext<'_>) -> ProbeBinding {
+        // WebGPU zero-initializes buffers before their first read.
+        self.empty
+            .get_or_insert_with(|| {
+                let size = size_of::<ProbeBufferLayout>() as u64;
+                ProbeBinding {
+                    buffer: context.create_buffer(&wgpu::BufferDescriptor {
+                        label: Some("nara_3d_empty_probes"),
+                        size,
+                        usage: wgpu::BufferUsages::STORAGE,
+                        mapped_at_creation: false,
+                    }),
+                    size,
+                }
+            })
+            .clone()
+    }
+
     pub(super) fn upload(
         &mut self,
         context: &mut RenderPassContext<'_>,
@@ -159,31 +200,18 @@ impl ProbeBuffer {
             return Ok(binding.clone());
         }
         let environments = scene.environments(context.device);
-        if environments.sources.is_empty() && scene.irradiance_probes.is_empty() {
-            // WebGPU zero-initializes buffers before their first read.
-            return Ok(self
-                .empty
-                .get_or_insert_with(|| {
-                    let size = size_of::<ProbeBufferLayout>() as u64;
-                    ProbeBinding {
-                        buffer: context.create_buffer(&wgpu::BufferDescriptor {
-                            label: Some(LABEL),
-                            size,
-                            usage: wgpu::BufferUsages::STORAGE,
-                            mapped_at_creation: false,
-                        }),
-                        size,
-                    }
-                })
-                .clone());
+        let reflection_count = environments.ready_probes(scene, cache).count();
+        if environments.sources.is_empty()
+            && reflection_count == 0
+            && scene.irradiance_probes.is_empty()
+        {
+            return Ok(self.empty(context));
         }
-        let probes = environments.probes(scene);
         let limits = context.device.limits();
         let limit = limits
             .max_storage_buffer_binding_size
             .min(limits.max_buffer_size) as usize;
-        let reflection_bytes = probes
-            .len()
+        let reflection_bytes = reflection_count
             .checked_mul(REFLECTION_STRIDE)
             .filter(|&size| size <= limit.saturating_sub(HEADER_SIZE))
             .ok_or(WgpuRenderError::Capacity("3D reflection probes"))?;
@@ -204,7 +232,7 @@ impl ProbeBuffer {
             }
         }
         let mut header = ProbeHeader {
-            reflection_count: probes.len() as u32,
+            reflection_count: reflection_count as u32,
             irradiance_offset: (reflection_bytes / WORD_SIZE) as u32,
             irradiance_count: irradiance_count as u32,
             irradiance_views: selected_indices.iter().fold(0, |mask, &index| {
@@ -222,8 +250,22 @@ impl ProbeBuffer {
             .try_reserve_exact(size)
             .map_err(|_| WgpuRenderError::Capacity(LABEL))?;
         self.bytes.extend_from_slice(bytemuck::bytes_of(&header));
-        for probe in probes {
-            let slot = baked_slot(cache, context.frame, probe.source())?;
+        for probe in environments.probes(scene) {
+            let slot = match probe.capture_request() {
+                Some(capture) => {
+                    let Some(slot) = cache.capture_slot(capture) else {
+                        continue;
+                    };
+                    slot
+                }
+                None => baked_slot(
+                    cache,
+                    context.frame,
+                    probe
+                        .source()
+                        .ok_or(WgpuRenderError::InvalidTarget("missing 3D probe source"))?,
+                )?,
+            };
             self.bytes
                 .extend_from_slice(bytemuck::bytes_of(&probe.data(slot)));
         }
@@ -304,20 +346,45 @@ mod tests;
 enum ProbeImage {
     Hdr(EnvironmentMap),
     Ldr(ImageAsset),
+    Capture(CaptureRequest),
+}
+
+pub(super) type CaptureKey = (WorldId, Entity);
+
+#[derive(Clone, Copy, PartialEq)]
+pub(super) struct CaptureRequest {
+    pub(super) key: CaptureKey,
+    pub(super) origin: Vec3,
+    pub(super) settings: ReflectionCapture3d,
+}
+
+impl CaptureRequest {
+    fn new(
+        world: &World,
+        entity: Entity,
+        origin: Vec3,
+        settings: Option<&ReflectionCapture3d>,
+    ) -> Option<Self> {
+        let settings = *settings?;
+        (settings.mode != ReflectionCaptureMode::Static && settings.validate().is_ok()).then_some(
+            Self {
+                key: (world.id(), entity),
+                origin,
+                settings,
+            },
+        )
+    }
 }
 
 type RuntimeProbeQuery = (
-    Entity,
+    EntityRef<'static>,
     &'static GlobalTransform3d,
     &'static ReflectionProbe3d,
-    Option<&'static InheritedVisibility>,
 );
 type CookedProbeQuery = (
-    Entity,
+    EntityRef<'static>,
     &'static GlobalTransform3d,
     &'static ReflectionProbe3dSource,
-    Option<&'static ReflectionProbe3d>,
-    Option<&'static InheritedVisibility>,
 );
 
 #[derive(Default)]
@@ -334,39 +401,61 @@ impl ReflectionExtractor {
         probes: &mut Vec<Probe>,
     ) {
         let mut candidates = Vec::new();
-        for (entity, transform, probe, visibility) in self.runtime.iter(world) {
-            if visibility.is_none_or(|visibility| visibility.get())
-                && let Some(value) = Probe::new(
-                    transform.matrix(),
-                    probe.half_extents,
-                    probe.edge_blend,
-                    || Some(ProbeImage::Hdr(probe.environment.clone())),
-                )
-                && frusta
-                    .clone()
-                    .any(|frustum| frustum.intersects_sphere(value.bounds))
-            {
-                candidates.push((probe.priority, entity, value));
-            }
-        }
-        for (entity, transform, probe, runtime, visibility) in self.cooked.iter(world) {
-            if runtime.is_none()
-                && visibility.is_none_or(|visibility| visibility.get())
+        for (entity, transform, probe) in self.runtime.iter(world) {
+            if visible(&entity)
                 && let Some(value) = Probe::new(
                     transform.matrix(),
                     probe.half_extents,
                     probe.edge_blend,
                     || {
-                        resolve_image_product(world, probe.image)
-                            .cloned()
-                            .map(ProbeImage::Ldr)
+                        Some(
+                            CaptureRequest::new(
+                                world,
+                                entity.id(),
+                                transform.translation(),
+                                entity.get::<ReflectionCapture3d>(),
+                            )
+                            .map_or_else(
+                                || ProbeImage::Hdr(probe.environment.clone()),
+                                ProbeImage::Capture,
+                            ),
+                        )
                     },
                 )
                 && frusta
                     .clone()
                     .any(|frustum| frustum.intersects_sphere(value.bounds))
             {
-                candidates.push((probe.priority, entity, value));
+                candidates.push((probe.priority, entity.id(), value));
+            }
+        }
+        for (entity, transform, probe) in self.cooked.iter(world) {
+            if !entity.contains::<ReflectionProbe3d>()
+                && visible(&entity)
+                && let Some(value) = Probe::new(
+                    transform.matrix(),
+                    probe.half_extents,
+                    probe.edge_blend,
+                    || {
+                        CaptureRequest::new(
+                            world,
+                            entity.id(),
+                            transform.translation(),
+                            entity.get::<ReflectionCapture3d>(),
+                        )
+                        .map(ProbeImage::Capture)
+                        .or_else(|| {
+                            resolve_image_product(world, probe.image)
+                                .cloned()
+                                .map(ProbeImage::Ldr)
+                        })
+                    },
+                )
+                && frusta
+                    .clone()
+                    .any(|frustum| frustum.intersects_sphere(value.bounds))
+            {
+                candidates.push((probe.priority, entity.id(), value));
             }
         }
         candidates.sort_unstable_by(|(a_priority, a_entity, a), (b_priority, b_entity, b)| {
@@ -412,10 +501,26 @@ impl Probe {
         })
     }
 
-    pub(super) fn source(&self) -> IblSource<'_> {
+    fn key(&self) -> CacheKey {
         match &self.image {
-            ProbeImage::Hdr(map) => IblSource::Hdr(map),
-            ProbeImage::Ldr(image) => IblSource::Ldr(image),
+            ProbeImage::Hdr(map) => IblSource::Hdr(map).key(),
+            ProbeImage::Ldr(image) => IblSource::Ldr(image).key(),
+            ProbeImage::Capture(capture) => CacheKey::Capture(capture.key),
+        }
+    }
+
+    fn source(&self) -> Option<IblSource<'_>> {
+        match &self.image {
+            ProbeImage::Hdr(map) => Some(IblSource::Hdr(map)),
+            ProbeImage::Ldr(image) => Some(IblSource::Ldr(image)),
+            ProbeImage::Capture(_) => None,
+        }
+    }
+
+    fn capture_request(&self) -> Option<CaptureRequest> {
+        match self.image {
+            ProbeImage::Capture(capture) => Some(capture),
+            _ => None,
         }
     }
 

@@ -1,14 +1,15 @@
 use std::f32::consts::{FRAC_PI_2, FRAC_PI_4};
 
 use bytemuck::{Pod, Zeroable};
+use nara_asset::image::ImageContentHash;
 use nara_core::{Color, Vec3, Vec4};
 use nara_ecs::{Entity, EntityRef, World};
-use nara_render_data::RenderLayers;
+use nara_render_data::{AreaLight3d, LightCookie3d, RenderLayers};
 use nara_scene::spatial::{GlobalTransform3d, InheritedVisibility};
 
 use crate::{AmbientLight, DirectionalLight, PointLight, ShadowBias3d, ShadowConfig3d, SpotLight};
 
-use super::{CachedQuery, local_shadows::LocalShadowLight};
+use super::{CachedQuery, lightmap::LightmapCache, local_shadows::LocalShadowLight};
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -21,20 +22,36 @@ pub(super) struct LightData {
     // One-based atlas tile index. Point lights use six consecutive tiles.
     pub(super) shadow_base: u32,
     shadow_outer_angle: f32,
-    padding: u32,
-    pub(super) shadow_filter: [f32; 4],
+    cookie_layer: u32,
+    pub(super) shadow_filter: [f32; 4], // XYZ shadow settings, W cookie intensity.
+    projector_right: [f32; 4],
+    projector_up: [f32; 4],
+    cookie_rect: [u32; 4],
+    cookie_uv: [f32; 4],
 }
 
 impl LightData {
     const DIRECTIONAL: u32 = 0;
     const POINT: u32 = 1;
     const SPOT: u32 = 2;
+    const AREA: u32 = 3;
 
     pub(super) fn relative_to(mut self, origin: Vec3) -> Self {
+        let position = Vec4::from_array(self.position_range);
+        let offset = position.truncate().as_dvec3() - origin.as_dvec3();
         if self.kind != Self::DIRECTIONAL {
-            let position = Vec4::from_array(self.position_range);
-            let offset = position.truncate().as_dvec3() - origin.as_dvec3();
             self.position_range = offset.as_vec3().extend(position.w).to_array();
+        } else if self.projector_right[3] > 0.0 {
+            let phase = |axis| {
+                let axis = Vec4::from_array(axis);
+                (-offset.dot(axis.truncate().as_dvec3()) * f64::from(axis.w)).rem_euclid(1.0) as f32
+            };
+            self.position_range = [
+                phase(self.projector_right),
+                phase(self.projector_up),
+                0.0,
+                0.0,
+            ];
         }
         self
     }
@@ -43,6 +60,9 @@ impl LightData {
         let sphere = Vec4::from_array(self.position_range);
         let position = sphere.truncate();
         let range = sphere.w;
+        if self.kind == Self::AREA {
+            return (position, self.projector_up[3]);
+        }
         if self.kind != Self::SPOT {
             return (position, range);
         }
@@ -92,6 +112,7 @@ pub(super) struct SceneLights {
     directional_query: CachedQuery<LightQuery<DirectionalLight>>,
     point_query: CachedQuery<LightQuery<PointLight>>,
     spot_query: CachedQuery<LightQuery<SpotLight>>,
+    area_query: CachedQuery<LightQuery<AreaLight3d>>,
     ambient: Vec<(RenderLayers, Vec3)>,
     directional: Vec<CapturedLight>,
     local: Vec<CapturedLight>,
@@ -102,6 +123,58 @@ struct CapturedLight {
     layers: RenderLayers,
     shadows: bool,
     data: LightData,
+    cookie: Option<ImageContentHash>,
+}
+
+impl CapturedLight {
+    fn with_cookie(
+        mut self,
+        entity: &EntityRef<'_>,
+        transform: &GlobalTransform3d,
+        world: &World,
+    ) -> Self {
+        let Some(cookie) = entity.get::<LightCookie3d>() else {
+            return self;
+        };
+        let Some([right, up, forward]) = LightCookie3d::projector_axes(transform) else {
+            return self;
+        };
+        let Some(image) = cookie.resolve(world) else {
+            return self;
+        };
+        let [scale_x, scale_y] = match self.data.kind {
+            LightData::DIRECTIONAL => {
+                let position = transform.translation();
+                let Some(inverse) = cookie
+                    .directional_tile_inverse()
+                    .filter(|_| position.is_finite())
+                else {
+                    return self;
+                };
+                self.data.position_range = position.extend(0.0).to_array();
+                inverse.to_array()
+            }
+            LightData::SPOT => {
+                let (sine, cosine) = self.data.shadow_outer_angle.sin_cos();
+                [0.5 * cosine.max(0.0) / sine.max(1.0e-6), 0.0]
+            }
+            _ => {
+                self.data.direction_outer = forward.extend(0.0).to_array();
+                [0.0; 2]
+            }
+        };
+        self.cookie = Some(image.content_hash());
+        self.data.projector_right = right.extend(scale_x).to_array();
+        self.data.projector_up = up.extend(scale_y).to_array();
+        self.data.shadow_filter[3] = cookie.intensity;
+        self.data.cookie_uv = [
+            cookie.uv_scale.x,
+            cookie.uv_scale.y,
+            cookie.uv_offset.x,
+            cookie.uv_offset.y,
+        ];
+        self
+    }
 }
 
 type LightQuery<L> = (EntityRef<'static>, &'static L, &'static GlobalTransform3d);
@@ -123,7 +196,7 @@ impl SceneLights {
                 && let Some(radiance) = radiance(light.color, light.intensity)
                 && let Some(direction) = direction(transform)
             {
-                self.directional.push(CapturedLight {
+                let captured = CapturedLight {
                     entity: entity.id(),
                     layers: layers(&entity),
                     shadows: light.shadows_enabled,
@@ -134,7 +207,10 @@ impl SceneLights {
                         shadow_filter: shadow_filter(&entity, config),
                         ..LightData::zeroed()
                     },
-                });
+                    cookie: None,
+                };
+                self.directional
+                    .push(captured.with_cookie(&entity, transform, world));
             }
         }
         self.directional
@@ -146,7 +222,7 @@ impl SceneLights {
                 && valid_range(light.range)
                 && let Some(radiance) = radiance(light.color, light.intensity)
             {
-                self.local.push(CapturedLight {
+                let captured = CapturedLight {
                     entity: entity.id(),
                     layers: layers(&entity),
                     shadows: light.shadows_enabled,
@@ -157,7 +233,10 @@ impl SceneLights {
                         shadow_filter: shadow_filter(&entity, config),
                         ..LightData::zeroed()
                     },
-                });
+                    cookie: None,
+                };
+                self.local
+                    .push(captured.with_cookie(&entity, transform, world));
             }
         }
         for (entity, light, transform) in self.spot_query.iter(world) {
@@ -170,7 +249,7 @@ impl SceneLights {
                 && let Some(radiance) = radiance(light.color, light.intensity)
                 && let Some(direction) = direction(transform)
             {
-                self.local.push(CapturedLight {
+                let captured = CapturedLight {
                     entity: entity.id(),
                     layers: layers(&entity),
                     shadows: light.shadows_enabled,
@@ -184,6 +263,39 @@ impl SceneLights {
                         shadow_filter: shadow_filter(&entity, config),
                         ..LightData::zeroed()
                     },
+                    cookie: None,
+                };
+                self.local
+                    .push(captured.with_cookie(&entity, transform, world));
+            }
+        }
+        for (entity, light, transform) in self.area_query.iter(world) {
+            if light.visible
+                && visible(&entity)
+                && Vec3::new(light.color.r, light.color.g, light.color.b).is_finite()
+                && let Some(radiance) = radiance(light.color, light.intensity)
+                && let Some(rect) = light.world_rect(transform)
+            {
+                self.local.push(CapturedLight {
+                    entity: entity.id(),
+                    layers: entity
+                        .get::<RenderLayers>()
+                        .copied()
+                        .unwrap_or(light.layers),
+                    shadows: false,
+                    data: LightData {
+                        position_range: rect.center.extend(light.range).to_array(),
+                        direction_outer: rect
+                            .normal
+                            .extend(if light.two_sided { 1.0 } else { 0.0 })
+                            .to_array(),
+                        radiance: radiance.min(Vec3::splat(65_504.0)).to_array(),
+                        kind: LightData::AREA,
+                        projector_right: rect.right.extend(rect.quarter_area).to_array(),
+                        projector_up: rect.up.extend(rect.cluster_radius).to_array(),
+                        ..LightData::zeroed()
+                    },
+                    cookie: None,
                 });
             }
         }
@@ -201,7 +313,7 @@ impl SceneLights {
                 if light.shadows {
                     view.sun_shadow.get_or_insert(view.data.len());
                 }
-                view.data.push(light.data);
+                view.push(light);
             }
         }
         view.directional_count = view.data.len();
@@ -211,7 +323,7 @@ impl SceneLights {
                     view.local_shadow_candidates
                         .push((view.data.len(), light.entity));
                 }
-                view.data.push(light.data);
+                view.push(light);
             }
         }
         view
@@ -224,6 +336,7 @@ pub(super) struct ViewLights {
     pub(super) sun_shadow: Option<usize>,
     pub(super) data: Vec<LightData>,
     pub(super) local_shadow_candidates: Vec<(usize, Entity)>,
+    cookies: Vec<(usize, ImageContentHash)>,
 }
 
 impl ViewLights {
@@ -233,7 +346,24 @@ impl ViewLights {
         sun_shadow: None,
         data: Vec::new(),
         local_shadow_candidates: Vec::new(),
+        cookies: Vec::new(),
     };
+
+    fn push(&mut self, light: &CapturedLight) {
+        if let Some(key) = light.cookie {
+            self.cookies.push((self.data.len(), key));
+        }
+        self.data.push(light.data);
+    }
+
+    pub(super) fn apply_cookies(&self, data: &mut [LightData], atlas: &LightmapCache) {
+        for &(index, key) in &self.cookies {
+            if let Some(region) = atlas.cookie_region(key) {
+                data[index].cookie_rect = region.rect;
+                data[index].cookie_layer = region.layer + 1;
+            }
+        }
+    }
 
     pub(super) fn sun_direction(&self) -> Vec3 {
         if self.directional_count == 0 {
@@ -244,13 +374,13 @@ impl ViewLights {
     }
 }
 
-fn visible(entity: &EntityRef<'_>) -> bool {
+pub(super) fn visible(entity: &EntityRef<'_>) -> bool {
     entity
         .get::<InheritedVisibility>()
         .is_none_or(|visibility| visibility.get())
 }
 
-fn layers(entity: &EntityRef<'_>) -> RenderLayers {
+pub(super) fn layers(entity: &EntityRef<'_>) -> RenderLayers {
     entity.get::<RenderLayers>().copied().unwrap_or_default()
 }
 

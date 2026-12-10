@@ -1,4 +1,5 @@
 use nara_asset::model::MeshTopology;
+use nara_core::{Vec2, Vec3};
 
 use super::*;
 

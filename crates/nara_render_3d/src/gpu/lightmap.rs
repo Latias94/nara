@@ -1,14 +1,28 @@
 use std::collections::{HashMap, hash_map::Entry};
 
+use nara_asset::image::{ImageAsset, ImageContentHash, ImageExtent};
 use nara_core::Vec2;
-use nara_ecs::World;
+use nara_ecs::{EntityRef, World};
 use nara_render_core::{RenderFramePacket, gpu::RenderPassContext};
-use nara_render_data::RenderLayers;
-use nara_scene::spatial::Frustum;
+use nara_render_data::{
+    CookieAtlasLayout, CookieAtlasLimits, CookieAtlasRegion, CookiePixels, ReflectionCapture3d,
+    ReflectionCaptureMode, RenderLayers,
+};
+use nara_scene::{
+    components::ReflectionProbe3dSource,
+    spatial::{Frustum, GlobalTransform3d},
+};
 
-use crate::{Camera3d, CameraShading3d, LightmapAtlas3d, LightmapUvSet};
+use crate::{
+    Camera3d, CameraShading3d, DirectionalLight, LightCookie3d, LightmapAtlas3d, LightmapUvSet,
+    PointLight, ReflectionProbe3d, SpotLight,
+};
 
-use super::instances::{Draw, InstanceTable, has_lightmaps};
+use super::{
+    CachedQuery,
+    instances::{Draw, InstanceTable, has_lightmaps},
+    lighting::{layers, visible},
+};
 
 // Match pbr/gi.wesl. The fourth lane of lightmap_meta is reserved.
 const HAS_LIGHTMAP: u32 = 1;
@@ -26,45 +40,117 @@ const SHRINK_HYSTERESIS_FRAMES: u32 = 60;
 pub(super) struct LightmapViews {
     known: bool,
     cameras: Vec<(RenderLayers, Frustum)>,
+    capture_layers: RenderLayers,
+    cookie_query: CachedQuery<(
+        EntityRef<'static>,
+        &'static LightCookie3d,
+        &'static GlobalTransform3d,
+    )>,
+    capture_query: CachedQuery<(
+        EntityRef<'static>,
+        &'static ReflectionCapture3d,
+        &'static GlobalTransform3d,
+    )>,
+    cookie_images: HashMap<ImageContentHash, (u64, ImageAsset)>,
+    cookie_order: Vec<ImageContentHash>,
 }
 
 impl LightmapViews {
     pub(super) fn capture(&mut self, world: &World, frames: &[&RenderFramePacket]) {
         self.known = true;
         self.cameras.clear();
-        if !has_lightmaps(world) {
+        self.capture_layers = RenderLayers::NONE;
+        let maps = has_lightmaps(world);
+        let mut has_3d = false;
+        let mut lit_layers = RenderLayers::NONE;
+        for view in frames.iter().flat_map(|frame| frame.views()) {
+            let Some(mapping) = view.mapping_3d() else {
+                continue;
+            };
+            has_3d = true;
+            if world
+                .get::<Camera3d>(view.camera_entity)
+                .is_some_and(|camera| camera.shading != CameraShading3d::Lit)
+            {
+                continue;
+            }
+            let layers = world
+                .get::<RenderLayers>(view.camera_entity)
+                .copied()
+                .unwrap_or_default();
+            lit_layers = lit_layers.union(layers);
+            if maps && let Some(frustum) = Frustum::from_clip_matrix(mapping.world_to_clip_matrix())
+            {
+                self.cameras.push((layers, frustum));
+            }
+        }
+        // Probe faces share this submission's array and may illuminate independent layers.
+        if has_3d {
+            for (entity, capture, transform) in self.capture_query.iter(world) {
+                if capture.mode != ReflectionCaptureMode::Static
+                    && capture.validate().is_ok()
+                    && visible(&entity)
+                    && transform.translation().is_finite()
+                    && (entity.contains::<ReflectionProbe3d>()
+                        || entity.contains::<ReflectionProbe3dSource>())
+                {
+                    self.capture_layers = self.capture_layers.union(capture.capture_layers);
+                }
+            }
+        }
+        self.capture_cookies(world, lit_layers.union(self.capture_layers));
+    }
+
+    pub(super) fn capture_unknown_cookies(&mut self, world: &World) {
+        if !self.known {
+            self.capture_cookies(world, RenderLayers::ALL);
+        }
+    }
+
+    fn capture_cookies(&mut self, world: &World, lit_layers: RenderLayers) {
+        self.cookie_images.clear();
+        self.cookie_order.clear();
+        if lit_layers == RenderLayers::NONE {
             return;
         }
-        self.cameras.extend(
-            frames
-                .iter()
-                .flat_map(|frame| frame.views())
-                .filter_map(|view| {
-                    if world
-                        .get::<Camera3d>(view.camera_entity)
-                        .is_some_and(|camera| camera.shading != CameraShading3d::Lit)
-                    {
-                        return None;
-                    }
-                    let frustum =
-                        Frustum::from_clip_matrix(view.mapping_3d()?.world_to_clip_matrix())?;
-                    let layers = world
-                        .get::<RenderLayers>(view.camera_entity)
-                        .copied()
-                        .unwrap_or_default();
-                    Some((layers, frustum))
-                }),
-        );
+        for (entity, cookie, transform) in self.cookie_query.iter(world) {
+            if !visible(&entity) || !lit_layers.intersects(layers(&entity)) {
+                continue;
+            }
+            let projector = entity.contains::<PointLight>()
+                || entity.contains::<SpotLight>()
+                || (entity.contains::<DirectionalLight>()
+                    && cookie.directional_tile_inverse().is_some());
+            if projector
+                && transform.translation().is_finite()
+                && LightCookie3d::projector_axes(transform).is_some()
+                && let Some(image) = cookie.resolve(world)
+            {
+                let id = entity.id().to_bits();
+                let (first, _) = self
+                    .cookie_images
+                    .entry(image.content_hash())
+                    .or_insert_with(|| (id, image.clone()));
+                *first = (*first).min(id);
+            }
+        }
+        self.cookie_order.extend(self.cookie_images.keys().copied());
+        self.cookie_order
+            .sort_unstable_by_key(|hash| self.cookie_images[hash].0);
     }
 
     pub(super) fn clear(&mut self) {
         self.known = false;
         self.cameras.clear();
+        self.capture_layers = RenderLayers::NONE;
+        self.cookie_images.clear();
+        self.cookie_order.clear();
     }
 
     fn sees(&self, draw: &Draw) -> bool {
         // Hosts that call prepare directly still share one atlas for their submission.
         !self.known
+            || self.capture_layers.intersects(draw.layers)
             || self.cameras.iter().any(|&(layers, frustum)| {
                 layers.intersects(draw.layers)
                     && draw
@@ -87,6 +173,40 @@ struct LightmapArray {
 }
 
 #[derive(Default)]
+struct CookieCache {
+    layout: CookieAtlasLayout,
+    regions: HashMap<ImageContentHash, CookieAtlasRegion>,
+    previous: HashMap<ImageContentHash, CookieAtlasRegion>,
+    pixels: Vec<[u16; 4]>,
+}
+
+impl CookieCache {
+    fn upload(
+        &mut self,
+        context: &mut RenderPassContext<'_>,
+        texture: &wgpu::Texture,
+        views: &LightmapViews,
+        first_layer: u32,
+        replaced: bool,
+    ) {
+        std::mem::swap(&mut self.regions, &mut self.previous);
+        self.regions.clear();
+        for &(key, mut region) in &self.layout.regions {
+            region.layer += first_layer;
+            if replaced || self.previous.get(&key) != Some(&region) {
+                let image = &views.cookie_images[&key].1;
+                if let Some(source) = CookiePixels::new(image) {
+                    upload_cookie(context, texture, region, &source, &mut self.pixels);
+                } else {
+                    continue;
+                }
+            }
+            self.regions.insert(key, region);
+        }
+    }
+}
+
+#[derive(Default)]
 pub(super) struct LightmapCache {
     prepared: bool,
     resident: Option<LightmapArray>,
@@ -94,6 +214,7 @@ pub(super) struct LightmapCache {
     page_draws: HashMap<Page, usize>,
     ordered: Vec<Page>,
     layers: HashMap<Page, u32>,
+    cookies: CookieCache,
     idle_frames: u32,
     underused_frames: u32,
 }
@@ -162,11 +283,31 @@ impl LightmapCache {
             true
         });
 
+        let images = views
+            .cookie_order
+            .iter()
+            .map(|&key| (key, views.cookie_images[&key].1.extent()));
+        self.cookies.layout.pack(
+            images,
+            ImageExtent::new(size.width, size.height),
+            size.depth_or_array_layers,
+            CookieAtlasLimits {
+                max_dimension: limits.max_texture_dimension_2d,
+                max_layers: limits.max_texture_array_layers,
+                max_texels: MAX_LIGHTMAP_ARRAY_BYTES / BYTES_PER_TEXEL,
+            },
+        );
+        size = array_size(
+            self.cookies.layout.extent.width,
+            self.cookies.layout.extent.height,
+            size.depth_or_array_layers + self.cookies.layout.layers,
+        );
         if size.depth_or_array_layers == 0 {
             self.underused_frames = 0;
             self.idle_frames = self.idle_frames.saturating_add(1);
             if self.idle_frames >= IDLE_EVICT_FRAMES {
                 self.resident = None;
+                self.cookies.regions.clear();
             }
         } else {
             self.idle_frames = 0;
@@ -216,7 +357,11 @@ impl LightmapCache {
                 });
             }
             let array = self.resident.as_mut().expect("resident lightmap array");
-            for (layer, slot) in array.pages.iter_mut().enumerate() {
+            let first_cookie_layer =
+                array.texture.depth_or_array_layers() - self.cookies.layout.layers;
+            let (pages, cookie_slots) = array.pages.split_at_mut(first_cookie_layer as usize);
+            cookie_slots.fill(None);
+            for (layer, slot) in pages.iter_mut().enumerate() {
                 if let Some(page) = *slot
                     && self.page_draws.contains_key(&page)
                 {
@@ -225,8 +370,7 @@ impl LightmapCache {
                     *slot = None;
                 }
             }
-            let mut free = array
-                .pages
+            let mut free = pages
                 .iter_mut()
                 .enumerate()
                 .filter(|(_, page)| page.is_none());
@@ -244,6 +388,8 @@ impl LightmapCache {
                     upload_page(context, &array.texture, atlas, page.layer, slice);
                 }
             }
+            self.cookies
+                .upload(context, &array.texture, views, first_cookie_layer, replace);
         }
         let array_size = self
             .resident
@@ -282,13 +428,20 @@ impl LightmapCache {
         }
     }
 
+    pub(super) fn cookie_region(&self, key: ImageContentHash) -> Option<CookieAtlasRegion> {
+        if self.cookies.layout.layers == 0 {
+            return None;
+        }
+        self.cookies.regions.get(&key).copied()
+    }
+
     pub(super) fn view(
         &mut self,
         context: &mut RenderPassContext<'_>,
         lit: bool,
     ) -> &wgpu::TextureView {
         if lit
-            && !self.layers.is_empty()
+            && (!self.layers.is_empty() || self.cookies.layout.layers != 0)
             && let Some(array) = &self.resident
         {
             return &array.view;
@@ -296,6 +449,39 @@ impl LightmapCache {
         // WebGPU initializes this texture to black on its first read.
         self.fallback
             .get_or_insert_with(|| create_array(context, array_size(1, 1, 1)).1)
+    }
+}
+
+fn upload_cookie(
+    context: &mut RenderPassContext<'_>,
+    texture: &wgpu::Texture,
+    region: CookieAtlasRegion,
+    source: &CookiePixels<'_>,
+    scratch: &mut Vec<[u16; 4]>,
+) {
+    let [x, y, width, height] = region.rect;
+    let rows_per_upload = (128 * 1024 / width).max(1);
+    for row in (0..height).step_by(rows_per_upload as usize) {
+        let rows = (height - row).min(rows_per_upload);
+        scratch.clear();
+        scratch.extend(source.rows(row..row + rows));
+        context.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture,
+                origin: wgpu::Origin3d {
+                    x,
+                    y: y + row,
+                    z: region.layer,
+                },
+                ..texture.as_image_copy()
+            },
+            bytemuck::cast_slice(scratch),
+            wgpu::TexelCopyBufferLayout {
+                bytes_per_row: Some(width * BYTES_PER_TEXEL as u32),
+                ..Default::default()
+            },
+            array_size(width, rows, 1),
+        );
     }
 }
 

@@ -855,6 +855,13 @@ impl<'a> GraphPass<'a> {
         Some(self.bindings.slots.get(slot)?.weak_residency())
     }
 
+    /// Tracks the backing allocation of a pooled write across graph submissions.
+    pub fn write_residency(self, index: usize) -> Option<std::sync::Weak<()>> {
+        let id = *self.writes.get(index)?;
+        let slot = self.bindings.plan.graph.slot(id)?;
+        Some(self.bindings.slots.get(slot)?.weak_residency())
+    }
+
     pub fn read(self, index: usize) -> Result<GraphTexture<'a>, WgpuRenderError> {
         self.reads
             .get(index)

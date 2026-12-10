@@ -4,7 +4,7 @@ use naga::{AddressSpace, Binding, BuiltIn, ImageClass, TypeInner};
 
 use super::*;
 use crate::material::{MaterialParameterKind, MaterialUniformField, shader::validate_wgsl};
-use crate::shader::builtin::{PBR, PBR_FALLBACK_LEAN, PBR_FALLBACK_UNLIT};
+use crate::shader::builtin::{PBR, PBR_FALLBACK_LEAN, PBR_FALLBACK_UNLIT, PBR_TRANSMISSION};
 
 const VERTEX: &str = "
 fn vertex_displace(input: VertexDisplaceInput) -> VertexDisplacement {
@@ -518,6 +518,7 @@ fn hook_resources_are_reachable_from_the_expected_passes() {
 fn stock_variants_keep_default_limits_shared_coverage_and_invariant_projection() {
     for (source, tier) in [
         (PBR, MaterialLayoutTier::FullPbr),
+        (PBR_TRANSMISSION, MaterialLayoutTier::FullPbr),
         (PBR_FALLBACK_FULL, MaterialLayoutTier::FullPbr),
         (PBR_FALLBACK_LEAN, MaterialLayoutTier::LeanPbr),
         (PBR_FALLBACK_UNLIT, MaterialLayoutTier::UnlitCustom),
@@ -564,13 +565,22 @@ fn stock_variants_keep_default_limits_shared_coverage_and_invariant_projection()
                     | "fs_outline_blend"
                     | "fs_outline_blend_lod"
             ) {
-                assert!(module.global_variables.iter().all(|(handle, global)| {
-                    entry_info[handle].is_empty()
-                        || global
-                            .binding
-                            .as_ref()
-                            .is_none_or(|binding| binding.group != 0)
-                }));
+                let view_bindings: Vec<_> = module
+                    .global_variables
+                    .iter()
+                    .filter(|(handle, _)| !entry_info[*handle].is_empty())
+                    .filter_map(|(_, global)| {
+                        let binding = global.binding.as_ref()?;
+                        (binding.group == 0).then_some((binding.binding, global.space))
+                    })
+                    .collect();
+                // Full PBR needs the camera direction for consistent parallax alpha coverage.
+                let expected: &[_] = if tier == MaterialLayoutTier::FullPbr {
+                    &[(0, AddressSpace::Uniform)]
+                } else {
+                    &[]
+                };
+                assert_eq!(view_bindings, expected, "{name}");
                 assert!(entry.function.body.iter().any(|stmt| matches!(stmt,
                     Statement::Call { function, .. } if module.functions[*function].name.as_deref() == Some("coverage_surface")
                 )), "{name}");

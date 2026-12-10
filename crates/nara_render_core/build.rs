@@ -14,6 +14,7 @@ const SHADERS: &[BuiltinShader] = &[
     BuiltinShader::stock("POST_EFFECTS", "post::effects"),
     BuiltinShader::stock("DEBUG_LINES", "core::debug_lines"),
     BuiltinShader::stock("MSAA_DEPTH", "core::msaa"),
+    BuiltinShader::stock("SCENE_COLOR_MIPS", "post::scene_color_mips"),
 ];
 
 fn main() -> Result<(), Box<dyn Error>> {

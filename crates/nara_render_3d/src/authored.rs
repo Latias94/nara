@@ -13,8 +13,8 @@ use nara_scene::components::{
 };
 
 use crate::{
-    Camera3d, Fog3d, Mesh3d, MsaaSamples, ProceduralSky, Projection3d, Skybox, StandardMaterial,
-    model_scene::share,
+    Camera3d, Fog3d, LightCookie3d, Mesh3d, MsaaSamples, MultiMesh3d, ProceduralSky, Projection3d,
+    Skybox, StandardMaterial, model_scene::share,
 };
 
 mod effects;
@@ -59,6 +59,12 @@ pub(crate) fn hydrate(world: &mut World) {
             .iter(world)
             .map(|source| source.image),
     );
+    environments.extend(
+        world
+            .query::<&LightCookie3d>()
+            .iter(world)
+            .filter_map(|cookie| cookie.image),
+    );
     for image in environments {
         resident_handle::<ImageAsset>(world, image);
     }
@@ -79,6 +85,44 @@ pub(crate) fn hydrate(world: &mut World) {
             StandardMaterial(material)
         },
     );
+    request_multimesh_products(world);
+}
+
+fn request_multimesh_products(world: &mut World) {
+    use nara_asset::model::{Material3dAsset, MeshAsset};
+
+    let products: Vec<_> = world
+        .query::<&MultiMesh3d>()
+        .iter(world)
+        .map(|mesh| {
+            (
+                mesh.mesh,
+                mesh.mesh_source,
+                mesh.material,
+                mesh.material_source,
+            )
+        })
+        .collect();
+    for (mesh, mesh_source, material, material_source) in products {
+        if mesh.is_none()
+            && let Some(source) = mesh_source
+        {
+            resident_handle::<MeshAsset>(world, source);
+        }
+        let material =
+            material.or_else(|| resident_handle::<Material3dAsset>(world, material_source?));
+        if let Some(material) =
+            material.and_then(|handle| world.get_resource::<Assets<Material3dAsset>>()?.get(handle))
+        {
+            let images: Vec<_> = material
+                .dependencies()
+                .map(|(reference, _)| reference)
+                .collect();
+            for image in images {
+                resident_handle::<ImageAsset>(world, image);
+            }
+        }
+    }
 }
 
 fn hydrate_cameras(world: &mut World) {

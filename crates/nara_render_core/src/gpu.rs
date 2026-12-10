@@ -35,6 +35,7 @@ mod pipeline_cache;
 pub mod post_process;
 mod readback;
 mod renderer;
+mod scene_color_mips;
 #[cfg(all(
     feature = "winit",
     any(
@@ -91,6 +92,7 @@ pub use readback::{ReadbackError, encode_rgba8_png};
 #[cfg(not(target_family = "wasm"))]
 pub use readback::{TextureReadback, poll_gpu, readback_rgba8, write_rgba8_png};
 pub use renderer::{RenderFrameOutput, RenderInput, RenderReport, Renderer};
+pub use scene_color_mips::SceneColorMips;
 #[cfg(all(
     feature = "winit",
     any(

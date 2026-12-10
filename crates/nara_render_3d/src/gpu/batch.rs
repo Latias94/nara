@@ -1,4 +1,9 @@
-use std::{cell::OnceCell, collections::HashMap, ops::Range, sync::Arc};
+use std::{
+    cell::OnceCell,
+    collections::{HashMap, HashSet},
+    ops::Range,
+    sync::Arc,
+};
 
 use nara_asset::Handle;
 use nara_ecs::Entity;
@@ -129,6 +134,7 @@ impl ViewDraws {
                     transparent: 0,
                     indirect_arguments: 0,
                     uses_scene_color: false,
+                    stock_transmission: false,
                     has_pbr: false,
                     has_visible_pbr: false,
                     has_unlit: false,
@@ -177,12 +183,15 @@ impl ViewDraws {
             }
             batches.partition_layers(scene);
             batches.uses_scene_color = false;
+            batches.stock_transmission = false;
             batches.has_pbr = false;
             batches.has_unlit = false;
             batches.has_visible_pbr = false;
             for &(index, _, _, _, in_frustum) in &self.scratch.visible {
                 let route = scene.instances.draws[index].route;
                 batches.uses_scene_color |= route.scene_color;
+                batches.stock_transmission |=
+                    route.stock_transmission && shading == CameraShading3d::Lit;
                 batches.has_unlit |= route.unlit;
                 batches.has_pbr |= route.pbr;
                 batches.has_visible_pbr |= route.pbr && in_frustum;
@@ -373,6 +382,7 @@ pub(super) struct ViewBatches {
     pub(super) layers: RenderLayers,
     pub(super) has_decal_exclusions: bool,
     pub(super) uses_scene_color: bool,
+    pub(super) stock_transmission: bool,
     pub(super) has_pbr: bool,
     has_visible_pbr: bool,
     pub(super) has_unlit: bool,
@@ -589,6 +599,7 @@ struct BatchScratch {
     visible: Vec<(usize, DrawLayer, f32, bool, bool)>,
     groups: HashMap<BatchKey, usize>,
     members: Vec<(usize, u32)>,
+    admitted_multis: HashSet<(Entity, bool, bool)>,
 }
 
 impl BatchScratch {
@@ -608,12 +619,13 @@ impl BatchScratch {
         batches: &mut Vec<DrawBatch>,
     ) -> Result<(bool, bool), &'static str> {
         self.visible.clear();
+        self.admitted_multis.clear();
         let mut shadow_casters = false;
         let mut decal_exclusions = false;
         let mut culling = culling;
-        let mut remaining = culling
-            .as_ref()
-            .map_or(0, |admission| admission.limits.arguments);
+        let (mut arguments, mut instances) = culling.as_ref().map_or((0, 0), |admission| {
+            (admission.limits.arguments, admission.limits.instances)
+        });
         for (index, draw) in scene.instances.draws.iter().enumerate() {
             if !layers.intersects(draw.layers) {
                 continue;
@@ -625,15 +637,21 @@ impl BatchScratch {
             let material = scene.instances.materials.get(draw.material);
             let layer = DrawLayer::new(material.alpha, draw.route.scene_color, wireframe);
             let mesh = &draw.mesh.0;
-            let indirect = remaining != 0
-                && !wireframe
+            let multi = draw
+                .multi
+                .map(|_| (draw.entity, draw.double_sided, draw.reflected));
+            let already_admitted = multi.is_some_and(|key| self.admitted_multis.contains(&key));
+            let indirect = !wireframe
+                && instances != 0
                 && layer == DrawLayer::Opaque
                 && material.custom.is_none()
                 // Frame-image reads must be proven visible while planning target dependencies.
                 && material.images.render_image.is_none()
                 && draw.bounds.is_some()
-                && index_ranges(mesh).count() <= remaining;
-            let indirect = if indirect && let Some(admission) = &mut culling {
+                && (already_admitted || index_ranges(mesh).count() <= arguments);
+            let indirect = if already_admitted && indirect {
+                true
+            } else if indirect && let Some(admission) = &mut culling {
                 admission
                     .pool
                     .admit(&draw.mesh, admission.limits.pool, admission.frame)?
@@ -644,7 +662,16 @@ impl BatchScratch {
                 .bounds
                 .is_none_or(|bounds| frustum.intersects_aabb(bounds));
             if indirect {
-                remaining -= index_ranges(mesh).count();
+                instances -= 1;
+                if !already_admitted {
+                    arguments -= index_ranges(mesh).count();
+                    if let Some(multi) = multi {
+                        self.admitted_multis
+                            .try_reserve(1)
+                            .map_err(|_| "3D indirect multi-mesh batches")?;
+                        self.admitted_multis.insert(multi);
+                    }
+                }
             } else if !in_frustum {
                 continue;
             }

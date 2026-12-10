@@ -395,13 +395,3 @@ fn page_buffer(
 #[cfg(test)]
 #[path = "../../tests/unit/gpu/mesh_pool/inline_tests.rs"]
 mod tests;
-
-#[cfg(test)]
-#[test]
-fn the_geometry_pool_honors_both_page_and_byte_budgets() {
-    let capacity = PageCapacity::new(&wgpu::Limits::default());
-    let bytes = capacity.bytes();
-    assert_eq!(capacity.page_budget(10, bytes - 1), 0);
-    assert_eq!(capacity.page_budget(10, bytes * 2), 2);
-    assert_eq!(capacity.page_budget(1, bytes * 2), 1);
-}
