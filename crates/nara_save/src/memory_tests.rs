@@ -25,7 +25,7 @@ type Store = SaveStore<MemorySaveBackend>;
 fn golden_nsav_v1() {
     let unsupported = b"NSAV\x02\0\x01\0\0\0\0\0\x02\0\0\0\xfe\xf8\xf2\x92\xba\xcd\x3d\xfa\xe3\xe8\x18\x1c\x42\x85\x1f\xb5\x7d\x9c\xdb\x72\x67\xde\x83\x13\xff\x0c\x1e\x73\x64\xf0\xb5\xd8\x06\x65\xe7\xf0\x53\x7f\x1f\xa3\x51\x4c\x7e\x04\xe6\x4a\xf8\x70\x87\x02";
     assert!(matches!(
-        wire::SaveFile::parse(unsupported, || panic!("valid v2 envelope")),
+        wire::SaveFile::parse(unsupported, || panic!("valid v1 envelope")),
         Err(SaveError::UnsupportedFormatVersion(2))
     ));
     let golden = b"NSAV\x01\0\x01\0\0\0\0\0\x02\0\0\0\
@@ -599,15 +599,25 @@ fn clearing_storage_invalidates_an_indeterminate_write_from_an_observed_empty_sl
 }
 
 #[test]
-fn slot_names_are_portable_and_leave_room_for_legacy_suffix() {
+fn slot_names_are_portable() {
     for slot in [
-        "", ".", "../slot", r"..\slot", "C:slot", "slot ", "槽", "aux", "COM9", "slot.bak",
+        "",
+        ".",
+        "../slot",
+        r"..\slot",
+        "C:slot",
+        "slot ",
+        "槽",
+        "aux",
+        "COM9",
+        "slot.name",
     ] {
         assert!(matches!(
             SaveSlotKey::new(slot),
             Err(SaveError::InvalidSlot(_))
         ));
     }
+    assert!(SaveSlotKey::new("Profile_01-A").is_ok());
     assert!(SaveSlotKey::new(&"a".repeat(246)).is_ok());
     assert!(SaveSlotKey::new(&"a".repeat(247)).is_err());
 }

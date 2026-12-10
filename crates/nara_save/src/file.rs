@@ -16,16 +16,15 @@ use std::{
 use nara_core::vfs::write_atomic;
 
 use super::{
-    LoadedSaveSlot, MAX_SAVE_BYTES, PreparedSaveCommit, SaveBackend, SaveCapabilities,
-    SaveCommitReceipt, SaveCommitRequest, SaveDurability, SaveError, SaveFuture, SaveLocation,
-    SaveOperationId, SavePersistence, SaveSlotKey, SaveSlotRecord, SaveStore, is_portable_id,
+    LoadedSaveSlot, PreparedSaveCommit, SaveBackend, SaveCapabilities, SaveCommitReceipt,
+    SaveCommitRequest, SaveDurability, SaveError, SaveFuture, SaveLocation, SaveOperationId,
+    SavePersistence, SaveSlotKey, SaveSlotRecord, SaveStore, is_portable_id,
 };
 
 const SLOT_SUFFIX: &str = ".slot.nsav";
 pub(super) const READ_ATTEMPTS: usize = 3;
 
 /// Stores each slot in `{hash}.slot.nsav`, where `hash` is the BLAKE3 hash of the slot key.
-/// Slot keys forbid dots, so a legacy `<slot>.nsav` or `<slot>.nsav.bak` cannot collide.
 /// The separate `{hash}.slot.lock` coordinates writers across processes and remains after deletion.
 /// The directory and its ancestors must stay under the caller's control during access.
 #[derive(Debug, Clone)]
@@ -168,10 +167,6 @@ impl FileSaveBackend {
         }
     }
 
-    fn legacy_path(&self, key: &SaveSlotKey, suffix: &str) -> PathBuf {
-        self.directory.join(format!("{}{suffix}", key.as_str()))
-    }
-
     pub(super) fn path(&self, key: &SaveSlotKey, suffix: &str) -> PathBuf {
         let hash = blake3::hash(key.as_str().as_bytes());
         self.directory.join(format!("{hash}{suffix}"))
@@ -257,25 +252,6 @@ impl FileSaveBackend {
         Ok(file)
     }
 
-    fn read_record(&self, path: &Path) -> Result<Option<SaveSlotRecord>, SaveError> {
-        let Some(bytes) = self.read_bounded(path, SaveSlotRecord::MAX_ENCODED_BYTES)? else {
-            return Ok(None);
-        };
-        SaveSlotRecord::decode(&bytes, SaveLocation::File(path.to_owned())).map(Some)
-    }
-
-    fn require_legacy_import(&self, key: &SaveSlotKey) -> Result<(), SaveError> {
-        for suffix in [".nsav", ".nsav.bak"] {
-            let path = self.legacy_path(key, suffix);
-            match fs::symlink_metadata(&path) {
-                Ok(_) => return Err(SaveError::LegacyImportRequired(SaveLocation::File(path))),
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-                Err(error) => return Err(path_error(&path, error)),
-            }
-        }
-        Ok(())
-    }
-
     fn publish(
         &self,
         directory: &File,
@@ -312,39 +288,6 @@ impl FileSaveBackend {
             .map_err(indeterminate)?;
         Ok(receipt)
     }
-
-    /// Explicitly imports an old `.sav`/`.sav.bak` pair or the former `.nsav`/`.nsav.bak`
-    /// pair. Both source copies remain in place for the caller to archive.
-    pub fn import_legacy(
-        &self,
-        key: &SaveSlotKey,
-        operation_id: SaveOperationId,
-    ) -> Result<Option<SaveCommitReceipt>, SaveError> {
-        let directory = match self.prepare_directory(false) {
-            Err(SaveError::NotFound(_)) => return Ok(None),
-            result => result?,
-        };
-        let _lock = self.lock(key)?;
-        let path = self.path(key, SLOT_SUFFIX);
-        if let Some(record) = self.read_record(&path)? {
-            return Err(SaveError::Conflict {
-                current_revision: Some(record.revision()),
-            });
-        }
-        let read_legacy =
-            |suffix| self.read_bounded(&self.legacy_path(key, suffix), MAX_SAVE_BYTES);
-        let nsav_primary = read_legacy(".nsav");
-        let nsav_backup = read_legacy(".nsav.bak");
-        let (primary, backup) =
-            if !matches!(nsav_primary, Ok(None)) || !matches!(nsav_backup, Ok(None)) {
-                (nsav_primary, nsav_backup)
-            } else {
-                (read_legacy(".sav"), read_legacy(".sav.bak"))
-            };
-        SaveCommitRequest::from_legacy(key.clone(), operation_id, primary, backup)?
-            .map(|request| self.publish(&directory, &path, None, request.prepare()?))
-            .transpose()
-    }
 }
 
 impl SaveBackend for FileSaveBackend {
@@ -366,14 +309,10 @@ impl SaveBackend for FileSaveBackend {
     ) -> SaveFuture<'a, Result<Option<LoadedSaveSlot>, SaveError>> {
         Box::pin(async move {
             let backend = self.clone();
-            let key = key.clone();
-            let path = self.path(&key, SLOT_SUFFIX);
+            let path = self.path(key, SLOT_SUFFIX);
             nara_app::tasks::io_pool()
                 .spawn(async move {
                     let record = backend.read_existing(&path)?;
-                    if record.is_none() {
-                        backend.require_legacy_import(&key)?;
-                    }
                     Ok(record.map(|record| {
                         record.into_loaded(backend.capabilities(), SaveLocation::File(path))
                     }))
@@ -443,13 +382,10 @@ impl FileSaveBackend {
         let _lock = self.lock(request.key())?;
         let path = self.path(request.key(), SLOT_SUFFIX);
         let record = self.read_record(&path)?;
-        if record.is_none() {
-            self.require_legacy_import(request.key())?;
-        }
         self.publish(&directory, &path, record, request)
     }
 
-    fn read_bounded(&self, path: &Path, max: usize) -> Result<Option<Vec<u8>>, SaveError> {
+    fn read_record(&self, path: &Path) -> Result<Option<SaveSlotRecord>, SaveError> {
         for _ in 0..READ_ATTEMPTS {
             check_file_entry(path)?;
             let file = match safe_options(false).read(true).open(path) {
@@ -462,7 +398,9 @@ impl FileSaveBackend {
                 pause.pause_at(path);
             }
             if let Some(metadata) = opened_if_current(path, &file, false)? {
-                return read_regular_file(path, file, &metadata, max).map(Some);
+                let bytes = read_regular_file(path, file, &metadata)?;
+                return SaveSlotRecord::decode(&bytes, SaveLocation::File(path.to_owned()))
+                    .map(Some);
             }
         }
         Err(path_error(
@@ -493,28 +431,17 @@ fn parent_directory(path: &Path) -> &Path {
         .unwrap_or_else(|| Path::new("."))
 }
 
-fn read_regular_file(
-    path: &Path,
-    mut file: File,
-    metadata: &Metadata,
-    max: usize,
-) -> Result<Vec<u8>, SaveError> {
+fn read_regular_file(path: &Path, file: File, metadata: &Metadata) -> Result<Vec<u8>, SaveError> {
     let corrupt = |reason| SaveError::Corrupt {
         path: SaveLocation::File(path.to_owned()),
         reason,
     };
-    if metadata.len() > max as u64 {
-        if max == MAX_SAVE_BYTES {
-            let mut prefix = [0; super::wire::VERSION_PREFIX_BYTES];
-            file.read_exact(&mut prefix)
-                .map_err(|error| path_error(path, error))?;
-            super::wire::check_version(&prefix)
-                .map_err(|error| error.at(|| SaveLocation::File(path.to_owned())))?;
-        }
+    let max = SaveSlotRecord::MAX_ENCODED_BYTES as u64;
+    if metadata.len() > max {
         return Err(corrupt("file size exceeds the save limit"));
     }
     let mut bytes = Vec::with_capacity(metadata.len() as usize);
-    file.take(max as u64 + 1)
+    file.take(max + 1)
         .read_to_end(&mut bytes)
         .map_err(|error| path_error(path, error))?;
     if bytes.len() as u64 != metadata.len() {

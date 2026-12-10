@@ -104,13 +104,13 @@ impl AudioPlayer {
     ) -> Result<VoiceSettings, AudioError> {
         validate_volume(self.volume)?;
         validate_pitch(self.pitch)?;
-        let (occlusion_gain, legacy_filter) = occlusion.mix();
+        let (occlusion_gain, manual_filter) = occlusion.mix();
         let (spatial_occlusion_gain, occlusion) =
-            occlusion_3d.map_or((1.0, legacy_filter), |occlusion| {
+            occlusion_3d.map_or((1.0, manual_filter), |occlusion| {
                 let (gain, filter) = occlusion.mix();
-                let low_pass = match legacy_filter {
-                    Some(legacy) if !filter.enabled || legacy.cutoff_hz <= filter.cutoff_hz => {
-                        legacy
+                let low_pass = match manual_filter {
+                    Some(manual) if !filter.enabled || manual.cutoff_hz <= filter.cutoff_hz => {
+                        manual
                     }
                     _ => filter,
                 };
