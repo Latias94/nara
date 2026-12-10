@@ -223,6 +223,52 @@ fn spring_sweeps_from_the_damped_pivot_not_the_unsmoothed_target() {
 }
 
 #[test]
+fn spring_sweeps_from_the_rebased_pivot_and_preserves_extension_damping() {
+    let mut app = app();
+    app.add_plugin(Physics3dPlugin).unwrap();
+    let shift = Vec3::X * 4096.0;
+    let world = app.world_mut().unwrap();
+    let player = world.spawn(Transform3d::from_translation(shift)).id();
+    let wall = world
+        .spawn((
+            Transform3d::from_translation(shift + Vec3::Z * 5.0),
+            Collider3d::Cuboid {
+                half_extents: Vec3::new(0.5, 3.0, 0.25),
+            },
+        ))
+        .id();
+    let mut arm = SpringArm3d::new(Vec3::Z * 8.0);
+    arm.follow_damping = 1.0;
+    arm.extension_damping = 2.0;
+    arm.collision = Some(SpringArmSweep3d::default());
+    let camera = world
+        .spawn((Camera3d::default(), arm, CameraTarget3d(player)))
+        .id();
+    app.step_fixed(STEP).unwrap();
+    assert_vec(camera_at(&app, camera).translation, shift + Vec3::Z * 4.45);
+
+    let world = app.world_mut().unwrap();
+    world.spawn((FloatingOrigin3d, Transform3d::from_translation(shift)));
+    world.get_mut::<Transform3d>(player).unwrap().translation.x += 6.0;
+    app.step_fixed(STEP).unwrap();
+    let follow = -(-STEP.as_secs_f32()).exp_m1();
+    let predicted_pivot = 6.0 * follow;
+    assert_vec(
+        camera_at(&app, camera).translation,
+        Vec3::new(predicted_pivot, 0.0, 4.45),
+    );
+
+    app.world_mut().unwrap().despawn(wall);
+    app.step_fixed(STEP).unwrap();
+    let predicted_pivot = predicted_pivot + (6.0 - predicted_pivot) * follow;
+    let predicted_distance = 4.45 + (8.0 - 4.45) * -(-2.0 * STEP.as_secs_f32()).exp_m1();
+    assert_vec(
+        camera_at(&app, camera).translation,
+        Vec3::new(predicted_pivot, 0.0, predicted_distance),
+    );
+}
+
+#[test]
 fn invalid_sweep_keeps_the_last_length_and_recovers_when_repaired() {
     let mut app = app();
     app.add_plugin(Physics3dPlugin).unwrap();

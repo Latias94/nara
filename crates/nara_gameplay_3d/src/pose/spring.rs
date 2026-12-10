@@ -230,8 +230,29 @@ struct ChainWork {
 struct Frame<'a> {
     dt: f32,
     time: f32,
-    wind: Option<WorldWind3d>,
+    wind: Option<SpringWind>,
     colliders: &'a [(Entity, Collider)],
+}
+
+#[derive(Clone, Copy)]
+struct SpringWind {
+    field: WorldWind3d,
+    period: f64,
+}
+
+impl SpringWind {
+    fn new(field: WorldWind3d) -> Self {
+        Self {
+            field,
+            period: f64::from(field.sanitized().noise_scale),
+        }
+    }
+
+    fn sample(self, world_xz: [f64; 2], time: f32) -> Vec2 {
+        // A full tile does not change the sample, even after the sampler advects it in time.
+        let periodic = Vec2::from_array(world_xz.map(|axis| (axis % self.period) as f32));
+        self.field.sample_wind(periodic, time)
+    }
 }
 
 type SpringOwners = QueryState<(Entity, &'static SpringBone3d)>;
@@ -336,11 +357,13 @@ pub(super) fn solve(
         // Subdivide large render steps and bound catch-up after a hitch for this presentation pass.
         dt: time.delta_seconds().min(1.0 / 15.0),
         time: time.elapsed_seconds() as f32,
-        wind: WorldWind3d::select(wind.iter(world)).or_else(|| {
-            world
-                .get_resource::<WorldWindState3d>()
-                .map(|state| state.0)
-        }),
+        wind: WorldWind3d::select(wind.iter(world))
+            .or_else(|| {
+                world
+                    .get_resource::<WorldWindState3d>()
+                    .map(|state| state.0)
+            })
+            .map(SpringWind::new),
         colliders: &work.colliders,
     };
 
@@ -552,9 +575,9 @@ fn simulate(
                 .wind
                 .filter(|_| spring.wind_sensitivity != 0.0)
                 .map_or(Vec2::ZERO, |wind| {
-                    let world_x = (absolute_position[0] + f64::from(anchor.x)) as f32;
-                    let world_z = (absolute_position[2] + f64::from(anchor.z)) as f32;
-                    wind.sample_wind(Vec2::new(world_x, world_z), time)
+                    let world_x = absolute_position[0] + f64::from(anchor.x);
+                    let world_z = absolute_position[2] + f64::from(anchor.z);
+                    wind.sample([world_x, world_z], time)
                 });
             let acceleration = spring.gravity
                 + Vec3::new(wind.x, 0.0, wind.y) * spring.wind_sensitivity

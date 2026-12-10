@@ -4,7 +4,7 @@ use std::{
 };
 
 use glam::{DVec2, DVec3};
-use nara_core::{Mat4, Vec3};
+use nara_core::{Mat4, Vec3, Vec4};
 
 use nara_asset::RuntimeAssetSource;
 
@@ -142,16 +142,48 @@ struct TemporalState {
     reset_generation: u64,
 }
 
-fn projection_changed(prev: &ViewTemporalCamera, current: &ViewTemporalCamera) -> bool {
+fn manual_clip_translation_error(camera: &ViewTemporalCamera) -> Vec4 {
+    let clip = camera.world_to_clip;
+    let position = camera.position.abs();
+    // Bound rounding in the supplied absolute matrix and its translation to camera space.
+    (clip.x_axis.abs() * position.x
+        + clip.y_axis.abs() * position.y
+        + clip.z_axis.abs() * position.z
+        + clip.w_axis.abs())
+        * (4.0 * f32::EPSILON)
+}
+
+fn projection_changed(
+    prev: &ViewTemporalCamera,
+    current: &ViewTemporalCamera,
+    origin_delta: DVec3,
+) -> bool {
     match (prev.projection, current.projection) {
         (Some(a), Some(b)) => !a.abs_diff_eq(b, 1e-5),
         (None, None) => {
             // For manual ViewMapping3d::new callers without an explicit projection matrix,
             // a changed clip matrix at an unchanged camera pose proves a projection jump (e.g. FOV).
-            let same_pose = prev.position.abs_diff_eq(current.position, 1e-5)
+            let previous_position = (prev.position.as_dvec3() - origin_delta).as_vec3();
+            let same_pose = previous_position.abs_diff_eq(current.position, 1e-5)
                 && prev.forward.abs_diff_eq(current.forward, 1e-5)
                 && prev.right.abs_diff_eq(current.right, 1e-5);
-            same_pose && !prev.world_to_clip.abs_diff_eq(current.world_to_clip, 1e-4)
+            if !same_pose {
+                return false;
+            }
+            let a = prev.relative_world_to_clip;
+            let b = current.relative_world_to_clip;
+            if origin_delta == DVec3::ZERO {
+                return !a.abs_diff_eq(b, 1e-4);
+            }
+            // Rebasing changes only the translation column. A manual mapping reconstructed
+            // from an absolute f32 matrix can also have rounding in that column.
+            let tolerance = Vec4::splat(1e-4)
+                + manual_clip_translation_error(prev)
+                + manual_clip_translation_error(current);
+            !a.x_axis.abs_diff_eq(b.x_axis, 1e-4)
+                || !a.y_axis.abs_diff_eq(b.y_axis, 1e-4)
+                || !a.z_axis.abs_diff_eq(b.z_axis, 1e-4)
+                || (a.w_axis - b.w_axis).abs().cmpgt(tolerance).any()
         }
         _ => true,
     }
@@ -159,6 +191,11 @@ fn projection_changed(prev: &ViewTemporalCamera, current: &ViewTemporalCamera) -
 
 impl TemporalSample {
     fn context(&self, previous: Option<&Self>, frame_index: u32) -> ViewTemporalContext {
+        let projection_jump = previous.is_some_and(|prev| {
+            let delta = DVec3::from_array(self.world_origin_offset)
+                - DVec3::from_array(prev.world_origin_offset);
+            projection_changed(&prev.camera, &self.camera, delta)
+        });
         let previous = previous.copied().map(|mut prev| {
             if prev.world_origin_offset != self.world_origin_offset {
                 let delta = DVec3::from_array(self.world_origin_offset)
@@ -173,7 +210,7 @@ impl TemporalSample {
         let history_reset = previous.is_none_or(|prev| {
             prev.camera.extent != self.camera.extent
                 || prev.camera.viewport != self.camera.viewport
-                || projection_changed(&prev.camera, &self.camera)
+                || projection_jump
                 || (self.cut.is_some() && prev.cut != self.cut)
                 || prev.camera.position.distance_squared(self.camera.position) > 32.0_f32.powi(2)
                 || prev.camera.forward.dot(self.camera.forward) < 0.5
@@ -218,7 +255,6 @@ pub struct GpuFrameResources {
     pending_persistent: HashMap<PersistentTextureKey, PersistentTextures>,
     temporal: HashMap<RenderViewId, TemporalState>,
     pending_temporal: HashMap<RenderViewId, TemporalState>,
-    pub(in crate::gpu) world_origin_offset: [f64; 3],
     in_flight_history: VecDeque<(u64, GpuSubmission)>,
     pub(super) view_exposure: HashMap<RenderViewId, wgpu::TextureView>,
 }
@@ -239,7 +275,6 @@ impl GpuFrameResources {
             pending_persistent: HashMap::new(),
             temporal: HashMap::new(),
             pending_temporal: HashMap::new(),
-            world_origin_offset: [0.0; 3],
             in_flight_history: VecDeque::new(),
             view_exposure: HashMap::new(),
         }

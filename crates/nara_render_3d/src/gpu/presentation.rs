@@ -67,10 +67,15 @@ impl MeshPresentation {
             .collect();
         let registration = frame.image_registration().cloned();
         let epoch = frame.presentation_epoch().cloned();
-        TargetMeshes::new(frame.presentation_stamp(), views, move || {
-            epoch.as_ref().is_none_or(|epoch| epoch.is_live())
-                && registration.as_ref().is_none_or(|image| image.is_live())
-        })
+        TargetMeshes::new(
+            frame.presentation_stamp(),
+            frame.world_origin_offset(),
+            views,
+            move || {
+                epoch.as_ref().is_none_or(|epoch| epoch.is_live())
+                    && registration.as_ref().is_none_or(|image| image.is_live())
+            },
+        )
     }
 
     pub(super) fn window_submitted(&mut self, frame: &RenderFramePacket) {

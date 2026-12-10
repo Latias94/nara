@@ -21,10 +21,15 @@ use nara_ecs::{
     Entity, IntoScheduleConfigs, Resource, SystemSet, World,
     bevy_ecs::{entity::EntityHashMap, error::BevyError, lifecycle::RemovedComponentReader},
 };
-use nara_scene::animation::{AnimationHydrationSet, AnimationSet};
 use nara_scene::spatial::{
     ChildOf, GlobalTransform3d, SPATIAL_3D_PLUGIN_ID, SpatialSet, Transform3d, propagate_spatial_3d,
 };
+use nara_scene::{
+    WorldOriginRebase, WorldOriginRebaseEvent, WorldOriginRebaseSet,
+    animation::{AnimationHydrationSet, AnimationSet},
+};
+
+use crate::rebase::rebase_query;
 
 pub use look_at::LookAtIk3d;
 pub use nara_render_data::{FabrikIk3d, SpringBone3d, SpringCollider3d};
@@ -90,6 +95,7 @@ fn install(app: &mut App) -> Result<(), PluginError> {
     // in Update. PostUpdate therefore sees their completed poses before Extract and Render.
     app.init_resource::<PoseState>()?
         .add_systems(CoreStage::PreUpdate, begin_pose_frame)?
+        .add_systems(WorldOriginRebase, rebase_ik.in_set(WorldOriginRebaseSet))?
         .add_systems(
             CoreStage::FixedUpdate,
             begin_pose_frame
@@ -121,6 +127,35 @@ fn install(app: &mut App) -> Result<(), PluginError> {
             ),
         )?;
     Ok(())
+}
+
+fn rebase_ik(world: &mut World) {
+    let delta = world.resource::<WorldOriginRebaseEvent>().delta;
+    let rebase_pole = |pole| match pole {
+        Some(IkPole3d::WorldPosition(position)) => Some(IkPole3d::WorldPosition(position - delta)),
+        _ => None,
+    };
+    for mut settings in rebase_query::<&mut TwoBoneIk3d, ()>(world).iter_mut(world) {
+        if settings.target_entity.is_none() {
+            settings.target -= delta;
+        }
+        if let Some(pole) = rebase_pole(settings.pole) {
+            settings.pole = Some(pole);
+        }
+    }
+    for mut settings in rebase_query::<&mut FabrikIk3d, ()>(world).iter_mut(world) {
+        if settings.target_entity.is_none() {
+            settings.target -= delta;
+        }
+        if let Some(pole) = rebase_pole(settings.pole) {
+            settings.pole = Some(pole);
+        }
+    }
+    for mut settings in rebase_query::<&mut LookAtIk3d, ()>(world).iter_mut(world) {
+        if settings.target_entity.is_none() {
+            settings.target -= delta;
+        }
+    }
 }
 
 #[derive(Resource, Default)]

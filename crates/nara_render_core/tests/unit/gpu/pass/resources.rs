@@ -86,11 +86,83 @@ fn temporal_context_reprojects_and_resets_on_discontinuities() {
         camera: ViewTemporalCamera {
             projection: None,
             world_to_clip: proj_b,
+            relative_world_to_clip: proj_b,
             ..previous.camera
         },
         ..previous
     };
     assert!(manual_fov_jump.context(Some(&manual_prev), 1).history_reset);
+}
+
+#[test]
+fn manual_projection_preserves_history_across_a_rebase_with_rounded_absolute_clip() {
+    let extent = Extent2d::new(64, 64).unwrap();
+    let relative = Mat4::from_rotation_z(0.35) * Mat4::from_scale(Vec3::new(1.5, 1.5, 1.0));
+    let position = Vec3::new(10_001.0, 23_456.0, 0.0);
+    let shift = Vec3::new(40_000.0, 0.0, 0.0);
+    let previous = TemporalSample {
+        source: RenderFrameSourceGeneration::try_acquire().unwrap(),
+        target: RenderTarget::PrimaryWindow,
+        submission_sequence: 1,
+        camera: ViewTemporalCamera {
+            world_to_clip: relative * Mat4::from_translation(-position - shift),
+            relative_world_to_clip: relative,
+            projection: None,
+            position: position + shift,
+            forward: Vec3::NEG_Z,
+            right: Vec3::X,
+            extent,
+            viewport: ViewportRect::from_extent(extent).unwrap(),
+        },
+        world_origin_offset: [0.0; 3],
+        cut: None,
+        time_seconds: 0.0,
+        delta_seconds: 0.0,
+        has_clock: false,
+    };
+    let mut current = TemporalSample {
+        submission_sequence: 2,
+        camera: ViewTemporalCamera {
+            world_to_clip: relative * Mat4::from_translation(-position),
+            position,
+            ..previous.camera
+        },
+        world_origin_offset: shift.as_dvec3().to_array(),
+        ..previous
+    };
+    assert!(
+        !current
+            .camera
+            .world_to_clip
+            .abs_diff_eq(absolute_clip(relative, position), 1e-4)
+    );
+    let temporal = current.context(Some(&previous), 1);
+    assert!(!temporal.history_reset);
+    assert_eq!(temporal.prev_relative_world_to_clip, relative);
+    assert_eq!(temporal.prev_origin, position);
+
+    // Manual mappings can also have cancellation in their reconstructed relative matrices.
+    let mut previous = previous;
+    for camera in [&mut previous.camera, &mut current.camera] {
+        camera.relative_world_to_clip = absolute_clip(camera.world_to_clip, -camera.position);
+    }
+    assert!(
+        !previous
+            .camera
+            .relative_world_to_clip
+            .abs_diff_eq(current.camera.relative_world_to_clip, 1e-4)
+    );
+    assert!(!current.context(Some(&previous), 1).history_reset);
+
+    let mut translated = current;
+    translated.camera.relative_world_to_clip.w_axis.x += 1.0;
+    translated.camera.world_to_clip.w_axis.x += 1.0;
+    assert!(translated.context(Some(&previous), 1).history_reset);
+
+    current.camera.relative_world_to_clip.x_axis *= 1.1;
+    current.camera.world_to_clip =
+        current.camera.relative_world_to_clip * Mat4::from_translation(-position);
+    assert!(current.context(Some(&previous), 1).history_reset);
 }
 
 #[test]

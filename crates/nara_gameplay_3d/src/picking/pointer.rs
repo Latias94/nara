@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 
 use nara_ecs::{Query, Res, ResMut, Resource, bevy_ecs::message::MessageWriter};
+use nara_scene::WorldOriginRebaseEvent;
 
 use super::{
     ButtonTransitionPhase, InputEdgeKind, InputFrame, InputSeatId, InputWindowEvent, MouseButton,
@@ -28,6 +29,21 @@ struct Press {
 }
 
 type Picks<'w> = MessageWriter<'w, PointerPickEvent3d>;
+
+pub(super) fn rebase_pointer_routes(
+    event: Res<WorldOriginRebaseEvent>,
+    mut routes: ResMut<PointerRoutes>,
+) {
+    for track in routes.0.values_mut() {
+        for pick in track
+            .hover
+            .iter_mut()
+            .chain(track.presses.values_mut().map(|press| &mut press.last_hit))
+        {
+            pick.hit.point -= event.delta;
+        }
+    }
+}
 
 pub(super) fn dispatch_scene_picks(
     input: Res<InputFrame>,

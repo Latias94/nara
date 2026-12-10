@@ -387,6 +387,74 @@ fn vulkan_compute_retains_an_image_until_verified_consumer_completion() {
 
 #[test]
 #[ignore = "requires a native Vulkan adapter"]
+fn recreated_compute_particle_buffers_are_reported_once_on_the_owning_device() {
+    use nara_app::profiling::RuntimeBudgetSnapshot;
+    use nara_render_core::RenderFrameBuilder;
+
+    let gpu = vulkan_gpu();
+    let other_gpu = vulkan_gpu();
+    let world = World::new();
+    let mut renderer = Renderer::new(gpu.clone());
+    let mut other_renderer = Renderer::new(other_gpu.clone());
+    let target = RenderImagePacket::new(
+        RenderImage2d::allocate_handle().unwrap(),
+        Extent2d::new(4, 4).unwrap(),
+    )
+    .unwrap();
+    let source = RenderFrameSourceGeneration::try_acquire().unwrap();
+    let views = ExtractedViews::default();
+    let render = |renderer: &mut Renderer, frame| {
+        let mut builder = RenderFrameBuilder::new(source, frame, &views);
+        builder.add_image(target);
+        let frame = builder.build().unwrap();
+        let output = renderer.render_frame(&world, &frame, &[]).unwrap();
+        poll_gpu(
+            renderer.context(),
+            Some(output.report.submission.clone()),
+            GPU_TIMEOUT,
+        )
+        .unwrap();
+        output.report
+    };
+    let warmup = render(&mut renderer, 1);
+    let other_warmup = render(&mut other_renderer, 1);
+    assert_eq!(warmup.work.created_buffer_calls, 0);
+    assert_eq!(other_warmup.work.created_buffer_calls, 0);
+    let foreign_buffer = storage(&other_gpu, 16);
+    let mut particle_buffers = None;
+    for (index, replace) in [true, false, true, false].into_iter().enumerate() {
+        if replace {
+            use wgpu::BufferUsages as Usage;
+            particle_buffers = Some(
+                [
+                    ("particle state", Usage::STORAGE),
+                    ("live indices", Usage::STORAGE),
+                    ("indirect args", Usage::STORAGE | Usage::INDIRECT),
+                    ("particle ranks", Usage::STORAGE),
+                    ("emitter uniform", Usage::UNIFORM),
+                ]
+                .map(|(label, usage)| {
+                    pollster::block_on(ComputeBuffer::new_async(&gpu, label, 16, usage)).unwrap()
+                }),
+            );
+        }
+        assert!(ComputeBuffer::new(&gpu, "invalid", 0, storage_usage()).is_err());
+        let frame = index as u64 + 2;
+        let report = render(&mut renderer, frame);
+        let expected = if replace { 5 } else { 0 };
+        assert_eq!(report.work.created_buffer_calls, expected);
+        let mut budget = RuntimeBudgetSnapshot::from_world(&world, frame, 0.0);
+        renderer.populate_gpu_budget(&mut budget, &report);
+        assert_eq!(budget.gpu_created_buffers, expected);
+    }
+    assert!(particle_buffers.is_some());
+    assert_eq!(render(&mut other_renderer, 2).work.created_buffer_calls, 1);
+    assert_eq!(render(&mut other_renderer, 3).work.created_buffer_calls, 0);
+    drop(foreign_buffer);
+}
+
+#[test]
+#[ignore = "requires a native Vulkan adapter"]
 fn vulkan_compute_checks_texture_aliases_per_subresource() {
     let gpu = vulkan_gpu();
     let texture = gpu.device().create_texture(&wgpu::TextureDescriptor {

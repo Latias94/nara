@@ -187,11 +187,10 @@ impl FoliageUniform {
         let grid_axes = Mat3::from_cols(axes[0], up, axes[1]);
         let (resolution, ring_count, rings) =
             clipmap.map_or((0, 0, [[0.0; 4]; MAX_RINGS]), |clipmap| {
-                let local_eye = surface.local_from_world.transform_point3(camera);
                 (
                     clipmap.resolution,
                     clipmap.rings as u32,
-                    ring_transforms(terrain, local_eye, clipmap.resolution, clipmap.rings),
+                    ring_transforms(terrain, surface.local_eye(camera), clipmap.rings),
                 )
             });
         Some(Self {

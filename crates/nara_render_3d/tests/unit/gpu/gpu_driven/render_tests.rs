@@ -17,7 +17,10 @@ use nara_render_core::{
     build_image_render_frame_packet,
     gpu::{GpuContext, RenderFrameOutput, RenderInput, Renderer, TextureCache, WgpuRenderError},
 };
-use nara_scene::spatial::{Transform3d, propagate_spatial_3d, register_spatial_3d};
+use nara_scene::{
+    WorldOriginOffset3d,
+    spatial::{Transform3d, propagate_spatial_3d, register_spatial_3d},
+};
 use wgpu::util::DrawIndexedIndirectArgs;
 
 use crate::{
@@ -297,6 +300,49 @@ fn gpu_driven_hiz_recovers_disocclusions_and_reuses_gpu_allocations() {
         );
     }
     probe.assert_cull_counts(turned, 3, 0, 0);
+}
+
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+fn gpu_driven_hiz_preserves_first_pass_occlusion_across_origin_rebase() {
+    let mut probe = Probe::new();
+    let image = image_target(161, 129);
+    let readback = ImageReadback::new(&probe.gpu, image.extent());
+    let mut world = World::new();
+    spawn_occlusion_scene(&mut world);
+    world.insert_resource(GpuDrivenConfig::new(GpuDrivenMode::Indirect));
+    let view = spawn_view(&mut world, image);
+    let base = Vec3::X * 10_000.0;
+    let far_view = ExtractedView {
+        mapping: PROJECTION
+            .view_mapping(Mat4::from_translation(base), view.viewport)
+            .unwrap()
+            .into(),
+        ..view
+    };
+    let translate = |world: &mut World, delta: Vec3| {
+        for mut pose in world.query::<&mut Transform3d>().iter_mut(world) {
+            pose.translation += delta;
+        }
+        propagate_scene(world);
+    };
+    translate(&mut world, base);
+    let warmup = probe.render(&world, [(image, far_view)]);
+    probe.finish(warmup);
+    let before = probe.render_pixels(&world, image, far_view, &readback);
+    probe.assert_warm_indirect(far_view, 3);
+    probe.assert_cull_counts(far_view, 1, 0, 2);
+
+    translate(&mut world, -base);
+    world.insert_resource(WorldOriginOffset3d {
+        accumulated_offset: base.as_dvec3().to_array(),
+        generation: 1,
+        last_delta: base,
+    });
+    let after = probe.render_pixels(&world, image, view, &readback);
+    assert_pixel_parity(&before, &after, "same scene after rebasing");
+    probe.assert_warm_indirect(view, 3);
+    probe.assert_cull_counts(view, 1, 0, 2);
 }
 
 #[test]

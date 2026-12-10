@@ -128,6 +128,7 @@ pub struct RenderFramePacket {
     image_input_packets: Arc<[RenderImagePacket]>,
     world_canvas: Option<WorldCanvasFrame>,
     captured_time: Option<CapturedRenderTime>,
+    pub(crate) world_origin_offset: Option<[f64; 3]>,
 }
 
 /// A presentation lease that expires when its submitting GPU epoch is retired.
@@ -163,6 +164,10 @@ impl RenderFramePacket {
             && self.adapted_from_window == other.adapted_from_window
             && self.world_canvas == other.world_canvas
             && self.views == other.views
+            && self
+                .world_origin_offset
+                .zip(other.world_origin_offset)
+                .is_none_or(|(ours, theirs)| ours == theirs)
     }
 
     #[must_use]
@@ -303,6 +308,29 @@ impl RenderFramePacket {
         self.captured_time
     }
 
+    /// Absolute coordinate of the local origin used by the packet's 3D views.
+    #[must_use]
+    pub fn world_origin_offset(&self) -> [f64; 3] {
+        self.world_origin_offset.unwrap_or_default()
+    }
+
+    /// Sets the basis of manually built views whose origin differs from the rendering world.
+    #[must_use]
+    pub fn with_world_origin_offset(mut self, offset: [f64; 3]) -> Self {
+        self.world_origin_offset = Some(offset);
+        self
+    }
+
+    pub(crate) fn resolve_world_origin(&self, _world: &nara_ecs::World) -> [f64; 3] {
+        self.world_origin_offset.unwrap_or_else(|| {
+            #[cfg(feature = "scene-3d")]
+            if let Some(origin) = _world.get_resource::<nara_scene::WorldOriginOffset3d>() {
+                return origin.accumulated_offset;
+            }
+            [0.0; 3]
+        })
+    }
+
     /// Clones this window frame for an image execution target of the same physical extent.
     /// The copy retains the logical target, views, canvas and captured time.
     ///
@@ -366,6 +394,7 @@ pub fn build_window_overlay_frame_packet(
         image_input_packets: Arc::default(),
         world_canvas: None,
         captured_time,
+        world_origin_offset: None,
     })
 }
 
@@ -418,6 +447,7 @@ pub fn build_render_frame_packet_for_source<'a>(
     world_canvas: Option<WorldCanvas>,
 ) -> Result<Option<RenderFramePacket>, RenderFramePacketError> {
     let captured_time = views.captured_time();
+    let world_origin_offset = views.world_origin_offset;
     let image_registration =
         image_target.and_then(|image| views.image_targets().registration(image));
     let views = views.as_slice();
@@ -487,6 +517,7 @@ pub fn build_render_frame_packet_for_source<'a>(
         image_input_packets: Arc::default(),
         world_canvas,
         captured_time,
+        world_origin_offset,
     }))
 }
 

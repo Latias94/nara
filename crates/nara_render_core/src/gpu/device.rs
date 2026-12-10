@@ -39,6 +39,7 @@ struct DeviceBinding {
     instance: wgpu::Instance,
     hub: Arc<GpuCallbackHub>,
     shared: Option<SharedSignals>,
+    compute_buffer_creations: AtomicU64,
 }
 
 /// The device, queue, and error callbacks used by a renderer for its entire lifetime.
@@ -105,6 +106,7 @@ impl GpuContext {
                 device,
                 queue,
                 hub,
+                compute_buffer_creations: AtomicU64::new(0),
                 shared: Some(SharedSignals {
                     source: errors,
                     _loss_observer: loss_observer,
@@ -262,6 +264,7 @@ impl GpuContext {
             queue,
             hub: Arc::new(GpuCallbackHub::new(epoch)),
             shared: None,
+            compute_buffer_creations: AtomicU64::new(0),
         });
         binding.hub.set_wake_hook(wake);
         let hub = Arc::downgrade(&binding.hub.ingress);
@@ -296,6 +299,18 @@ impl GpuContext {
 
     pub fn queue(&self) -> &wgpu::Queue {
         &self.binding.queue
+    }
+
+    pub(super) fn record_compute_buffer_creation(&self) {
+        self.binding
+            .compute_buffer_creations
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(super) fn take_compute_buffer_creations(&self) -> u64 {
+        self.binding
+            .compute_buffer_creations
+            .swap(0, Ordering::Relaxed)
     }
 
     pub fn is_lost(&self) -> bool {

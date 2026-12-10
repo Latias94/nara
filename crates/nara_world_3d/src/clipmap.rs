@@ -1,5 +1,3 @@
-use nara_core::Vec3;
-
 use crate::{Heightfield3dAsset, gpu::grid_cell};
 
 pub(crate) const MAX_RINGS: usize = 11;
@@ -33,16 +31,15 @@ pub(crate) fn effective_ring_count(
 /// Ring 0 always uses a 1x source step; additional coarse rings cover the full footprint.
 pub(crate) fn ring_transforms(
     field: &Heightfield3dAsset,
-    eye: Vec3,
-    _resolution: u32,
+    [eye_x, _, eye_z]: [f64; 3],
     count: usize,
 ) -> [[f32; 4]; MAX_RINGS] {
-    let axis = |cells: u32, position: f32, extent: f32| {
-        let eye = (f64::from(position) / f64::from(extent) + 0.5) * f64::from(cells);
+    let axis = |cells: u32, position: f64, extent: f32| {
+        let eye = (position / f64::from(extent) + 0.5) * f64::from(cells);
         eye.clamp(0.0, f64::from(cells))
     };
-    let x = axis(field.columns() as u32 - 1, eye.x, field.size().x);
-    let z = axis(field.rows() as u32 - 1, eye.z, field.size().y);
+    let x = axis(field.columns() as u32 - 1, eye_x, field.size().x);
+    let z = axis(field.rows() as u32 - 1, eye_z, field.size().y);
     let mut transforms = [[0.0; 4]; MAX_RINGS];
     for (level, transform) in transforms[..count.min(MAX_RINGS)].iter_mut().enumerate() {
         let step = f64::from(1u32 << level);
@@ -105,14 +102,16 @@ impl RingIndices {
 
 #[cfg(test)]
 mod tests {
-    use nara_core::Vec2;
+    use nara_core::{Affine3A, Vec2, Vec3};
+    use nara_ecs::Entity;
 
     use super::*;
+    use crate::gpu::Surface;
 
     #[test]
     fn clipmap_anchors_snap_to_each_grid_and_hold_during_subcell_motion() {
         let field = Heightfield3dAsset::flat(65, 65, Vec2::splat(64.0), 0.0).unwrap();
-        let at = |x, z| ring_transforms(&field, Vec3::new(x, 100.0, z), 32, 4);
+        let at = |x, z| ring_transforms(&field, [x, 100.0, z], 4);
         let start = at(-4.99, 3.01);
         assert_eq!(start, at(-4.01, 3.99));
         assert_eq!(
@@ -134,12 +133,43 @@ mod tests {
     }
 
     #[test]
+    fn scaled_terrain_snaps_to_the_same_rings_on_both_sides_of_a_rebase() {
+        let field = Heightfield3dAsset::flat(129, 129, Vec2::splat(128.0), 0.0).unwrap();
+        let offset = Vec3::X * 50_000.0;
+        let eye = Vec3::new(50_043.2, 100.0, 0.0);
+        let rings = |translation: Vec3, eye| {
+            let mut transform = Affine3A::from_scale(Vec3::new(2.7, 1.0, 1.0));
+            transform.translation = translation.into();
+            let surface = Surface {
+                entity: Entity::PLACEHOLDER,
+                component: (),
+                world_from_local: transform,
+                local_from_world: transform.inverse(),
+            };
+            ring_transforms(&field, surface.local_eye(eye), 5)
+        };
+        let expected = [
+            [79.0, 64.0, 1.0, 1.0],
+            [78.0, 64.0, 2.0, 2.0],
+            [76.0, 64.0, 4.0, 4.0],
+            [72.0, 64.0, 8.0, 8.0],
+            [64.0, 64.0, 16.0, 16.0],
+        ];
+        assert_eq!(rings(offset, eye)[..5], expected);
+        assert_eq!(rings(Vec3::ZERO, eye - offset)[..5], expected);
+        assert_eq!(
+            rings(offset, eye + Vec3::X * 0.01)[4],
+            [80.0, 64.0, 16.0, 16.0]
+        );
+    }
+
+    #[test]
     fn coarsest_ring_covers_rectangular_field_from_both_outside_edges() {
         let field = Heightfield3dAsset::flat(19, 513, Vec2::new(96.0, 12.0), 0.0).unwrap();
         for requested in 1..=MAX_RINGS as u32 {
             let count = effective_ring_count(&field, 16, requested);
             for side in [-1.0, 1.0] {
-                let rings = ring_transforms(&field, Vec3::splat(side * 100_000.0), 16, count);
+                let rings = ring_transforms(&field, [side * 100_000.0; 3], count);
                 assert_eq!([rings[0][2], rings[0][3]], [1.0, 1.0]);
                 let [x, z, dx, dz] = rings[count - 1];
                 assert!(x - 8.0 * dx <= 0.0 && x + 8.0 * dx >= 512.0);
@@ -153,7 +183,7 @@ mod tests {
         let field = Heightfield3dAsset::flat(1025, 1025, Vec2::splat(1024.0), 0.0).unwrap();
         let count = effective_ring_count(&field, 32, 4);
         assert!(count > 4 && count <= MAX_RINGS);
-        let rings = ring_transforms(&field, Vec3::ZERO, 32, count);
+        let rings = ring_transforms(&field, [0.0; 3], count);
         assert_eq!([rings[0][2], rings[0][3]], [1.0, 1.0]);
         let [x, z, dx, dz] = rings[count - 1];
         assert!(x - 16.0 * dx <= 0.0 && x + 16.0 * dx >= 1024.0);

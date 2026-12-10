@@ -1,25 +1,229 @@
-use std::{f32::consts::FRAC_1_SQRT_2, sync::Arc};
+use std::{
+    f32::consts::FRAC_1_SQRT_2,
+    sync::{Arc, Mutex},
+};
 
 use nara_asset::model::{
     Material3dAsset, Material3dDescriptor, MeshAsset, MeshAttributes, ShadingModel3d,
 };
-use nara_core::{Affine3A, Color, Mat4, Vec2, Vec3, camera::rh::view::look_to_mat4};
+use nara_core::{Affine3A, Color, Mat4, Quat, Vec2, Vec3, camera::rh::view::look_to_mat4};
 use nara_ecs::{Schedule, World};
 use nara_render_core::{
-    Extent2d, ExtractedView, ExtractedViews, RenderFrameSourceGeneration, RenderImage2d,
-    RenderImagePacket, RenderTarget, RenderViewId, ViewDimension, ViewLoadOp, ViewportRect,
-    build_image_render_frame_packet,
-    gpu::{GpuContext, RenderInput, Renderer, post_process::HdrSettings},
+    Extent2d, ExtractedView, ExtractedViews, RenderFramePacket, RenderFrameSourceGeneration,
+    RenderImage2d, RenderImagePacket, RenderTarget, RenderViewId, ViewDimension, ViewLoadOp,
+    ViewportRect, build_image_render_frame_packet,
+    gpu::{GpuContext, RenderInput, Renderer, WgpuRenderError, post_process::HdrSettings},
 };
 use nara_render_data::RenderLayers;
-use nara_scene::spatial::{Transform3d, propagate_spatial_3d, register_spatial_3d};
+use nara_scene::{
+    WorldOriginOffset3d,
+    spatial::{Transform3d, propagate_spatial_3d, register_spatial_3d},
+};
 
 use crate::{
     DirectionalLight, Gpu3dPass, Mesh3d, MsaaSamples, MultiMesh3d, MultiMesh3dInstance,
     MultiMesh3dInstances, NotShadowCaster, NotShadowReceiver, PointLight, Projection3d,
-    ShadowConfig3d, SpotLight, StandardMaterial, geometry,
-    gpu::readback::{capture_pixels, read_image},
+    RenderFeature3d, RenderFeature3dPrepare, RenderFeature3dShadowCasterView, RenderFeature3dStage,
+    RenderFeature3dView, ShadowConfig3d, SpotLight, StandardMaterial, geometry,
+    gpu::{
+        lod::LodViews,
+        readback::{capture_pixels, read_image},
+        scene::{Camera, Scene, rebase_projection},
+    },
 };
+
+use super::{CASCADE_COUNT, Cascades};
+
+const CASCADE_RESOLUTION: u32 = 128;
+const CASCADE_PROJECTION: Projection3d = Projection3d::Orthographic {
+    viewport_height: 3.2,
+    near: 0.25,
+    far: 16.0,
+};
+
+fn oblique_cascade_scene() -> (World, RenderImagePacket, ExtractedView) {
+    let mut world = World::new();
+    world.insert_resource(HdrSettings::default());
+    world.insert_resource(ShadowConfig3d {
+        cascade_resolution: CASCADE_RESOLUTION,
+        ..Default::default()
+    });
+    world.spawn((
+        DirectionalLight {
+            shadows_enabled: true,
+            ..Default::default()
+        },
+        Transform3d {
+            rotation: Quat::from_rotation_y(0.51) * Quat::from_rotation_x(-0.63),
+            ..Default::default()
+        },
+    ));
+    let extent = Extent2d::new(32, 32).unwrap();
+    let image = RenderImagePacket::new(RenderImage2d::allocate_handle().unwrap(), extent).unwrap();
+    let viewport = ViewportRect::from_extent(extent).unwrap();
+    let view = ExtractedView::from_camera(
+        RenderViewId::try_acquire().unwrap(),
+        world.spawn_empty().id(),
+        RenderTarget::Image(image.image()),
+        viewport,
+        CASCADE_PROJECTION
+            .view_mapping(Mat4::IDENTITY, viewport)
+            .unwrap(),
+        0,
+        Some(Color::BLACK),
+    );
+    register_spatial_3d(&mut world);
+    let mut spatial = Schedule::default();
+    spatial.add_systems(propagate_spatial_3d);
+    spatial.run(&mut world);
+    (world, image, view)
+}
+
+fn cascade_frame(
+    image: RenderImagePacket,
+    view: ExtractedView,
+    generation: RenderFrameSourceGeneration,
+    frame: u64,
+    eye: Vec3,
+) -> RenderFramePacket {
+    let mut views = ExtractedViews::default();
+    views.push(ExtractedView {
+        mapping: CASCADE_PROJECTION
+            .view_mapping(Mat4::from_translation(eye), view.viewport)
+            .unwrap()
+            .into(),
+        ..view
+    });
+    build_image_render_frame_packet(generation, frame, &views, image)
+        .unwrap()
+        .unwrap()
+}
+
+#[test]
+fn cascade_texel_phase_survives_an_oblique_non_texel_rebase() {
+    let (mut world, image, view) = oblique_cascade_scene();
+    let generation = RenderFrameSourceGeneration::try_acquire().unwrap();
+    let delta = Vec3::new(50_000.375, -202.5, 427.25);
+    let mut origin = WorldOriginOffset3d {
+        accumulated_offset: [8e9, -4e9, 6e9],
+        ..Default::default()
+    };
+    let mut scene = Scene::default();
+    let mut sample = |frame, eye, origin| {
+        world.insert_resource(origin);
+        let packet = cascade_frame(image, view, generation, frame, eye);
+        scene.capture(&world, &packet, false, &LodViews::default());
+        let camera = Camera::new(packet.views()[0].mapping_3d().unwrap()).unwrap();
+        Cascades::new(
+            &scene,
+            camera,
+            RenderLayers::DEFAULT,
+            CASCADE_RESOLUTION,
+            &[],
+        )
+        .unwrap()
+    };
+    let before = sample(1, delta, origin);
+    origin.accumulated_offset = origin.local_to_world_f64(delta);
+    let after = sample(2, Vec3::ZERO, origin);
+    let light_from_world = look_to_mat4(Vec3::ZERO, before.light_direction, Vec3::Y);
+    let light_delta = light_from_world.transform_vector3(delta).truncate();
+    assert!(before.light_direction.abs().min_element() > 0.1);
+    assert_eq!(before.texel_sizes, after.texel_sizes);
+    assert!(before.texel_sizes.iter().any(|texel| {
+        let shift = light_delta / *texel;
+        (shift - shift.round()).abs().max_element() > 0.2
+    }));
+    for (before, after) in before.matrices.into_iter().zip(after.matrices) {
+        assert!(before.relative.abs_diff_eq(after.relative, 1e-6));
+    }
+}
+
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+fn shadow_feature_receives_the_native_relative_cascade_projection() {
+    struct Sample {
+        relative: Mat4,
+        shifted: Mat4,
+        reconstructed: Mat4,
+    }
+
+    struct Caster(Arc<Mutex<Vec<Sample>>>);
+
+    impl RenderFeature3d for Caster {
+        fn casts_shadows(&self) -> bool {
+            true
+        }
+
+        fn prepare_shadow_caster(
+            &mut self,
+            cascade: &RenderFeature3dShadowCasterView<'_>,
+            _: &mut RenderFeature3dPrepare<'_, '_>,
+        ) -> Result<(), WgpuRenderError> {
+            let origin = cascade.camera.raster_origin();
+            let mut samples = self.0.lock().unwrap();
+            assert_eq!(cascade.cascade_index, samples.len());
+            samples.push(Sample {
+                relative: cascade.clip_from_origin(origin),
+                shifted: cascade.clip_from_origin(origin + Vec3::new(2.0, -0.25, 0.5)),
+                reconstructed: rebase_projection(cascade.clip_from_origin(Vec3::ZERO), origin),
+            });
+            Ok(())
+        }
+
+        fn record(
+            &mut self,
+            _: &RenderFeature3dView<'_>,
+            _: &mut wgpu::RenderPass<'_>,
+        ) -> Result<(), WgpuRenderError> {
+            Ok(())
+        }
+    }
+
+    let (mut world, image, view) = oblique_cascade_scene();
+    let gpu = GpuContext::request(
+        wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env()),
+        None,
+    )
+    .unwrap();
+    let mut renderer = Renderer::new(gpu);
+    let samples = Arc::new(Mutex::new(Vec::new()));
+    let mut pass = Gpu3dPass::default();
+    pass.register_feature(
+        RenderFeature3dStage::AfterOpaque,
+        Caster(Arc::clone(&samples)),
+    );
+    renderer
+        .passes_mut()
+        .register_view_pass(ViewDimension::ThreeD, pass)
+        .unwrap();
+    let generation = RenderFrameSourceGeneration::try_acquire().unwrap();
+    let mut render = |world: &World, frame, eye| {
+        let packet = cascade_frame(image, view, generation, frame, eye);
+        let input = RenderInput::capture(world, packet);
+        renderer.render_to_image(world, &input).unwrap();
+        let samples = std::mem::take(&mut *samples.lock().unwrap());
+        assert_eq!(samples.len(), CASCADE_COUNT);
+        samples
+    };
+    let eye = Vec3::X * 16_777_216.0;
+    let far = render(&world, 1, eye);
+    world.insert_resource(WorldOriginOffset3d {
+        accumulated_offset: eye.as_dvec3().to_array(),
+        generation: 1,
+        last_delta: eye,
+    });
+    let near = render(&world, 2, Vec3::ZERO);
+    assert!(
+        far.iter()
+            .any(|sample| !sample.relative.abs_diff_eq(sample.reconstructed, 1e-3))
+    );
+    for (far, near) in far.into_iter().zip(near) {
+        assert!(far.relative.abs_diff_eq(near.relative, 1e-6));
+        assert!(far.shifted.abs_diff_eq(near.shifted, 1e-6));
+    }
+    renderer.check_errors().unwrap();
+}
 
 #[test]
 #[ignore = "requires a native WGPU adapter"]

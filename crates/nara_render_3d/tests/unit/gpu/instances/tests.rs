@@ -427,6 +427,65 @@ fn multi_mesh_shares_deformation_and_encloses_authored_and_deformed_bounds() {
 }
 
 #[test]
+fn multi_mesh_uploads_changes_to_the_sub_ulp_translation() {
+    use crate::{MultiMesh3d, MultiMesh3dInstance, MultiMesh3dInstances};
+
+    let mut world = World::new();
+    let handle = nara_asset::allocate_anonymous_handle().unwrap();
+    let mesh = MeshAsset::new(
+        vec![Vec3::ZERO, Vec3::Y, Vec3::Z],
+        vec![0, 1, 2],
+        MeshAttributes::default(),
+    )
+    .unwrap();
+    world
+        .get_resource_or_init::<Assets<MeshAsset>>()
+        .insert(handle, mesh);
+    let record = |local| MultiMesh3dInstance {
+        transform: Affine3A::from_translation(local),
+        ..Default::default()
+    };
+    let base = Vec3::X * 67_108_864.0;
+    let local = Vec3::new(0.25, 0.0, -4.0);
+    let host = Transform3d {
+        translation: base,
+        scale: Vec3::new(2.0, 1.0, 1.0),
+        ..Default::default()
+    };
+    let owner = world
+        .spawn((
+            MultiMesh3d::new(
+                handle,
+                MultiMesh3dInstances::new(vec![record(local)]).unwrap(),
+            ),
+            host,
+        ))
+        .id();
+    propagate(&mut world);
+    let mut table = InstanceTable::default();
+    let relative = |data: DrawData| {
+        (Vec3::from_array(data.world_from_local_rows.map(|row| row[3])) - base)
+            + data.translation_low()
+    };
+    assert_eq!(refresh(&mut table, &world), [0]);
+    assert_eq!(relative(table.data[0]), Vec3::new(0.5, 0.0, -4.0));
+    let bounds = table.draws[0].bounds.unwrap();
+    assert!(bounds.min().x <= base.x && bounds.max().x > base.x);
+    let rounded = table.draws[0].transform;
+    assert!(refresh(&mut table, &world).is_empty());
+
+    world
+        .get_mut::<MultiMesh3d>(owner)
+        .unwrap()
+        .instances
+        .set_range(0, &[record(local + 0.125 * Vec3::X)])
+        .unwrap();
+    assert_eq!(refresh(&mut table, &world), [0]);
+    assert_eq!(table.draws[0].transform, rounded);
+    assert_eq!(relative(table.data[0]), Vec3::new(0.75, 0.0, -4.0));
+}
+
+#[test]
 fn vertex_padding_expands_the_world_aabb_and_does_not_accumulate() {
     use crate::Material3dOptions;
 

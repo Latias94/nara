@@ -2,7 +2,7 @@ use std::mem::size_of;
 
 use bytemuck::{Pod, Zeroable};
 use nara_core::{Aabb3d, Affine3A, Vec2, Vec3};
-use nara_render_core::{ExtractedView, gpu::WgpuRenderError};
+use nara_render_core::{ExtractedView, ViewMapping3d, gpu::WgpuRenderError};
 use nara_render_data::RenderLayers;
 use nara_scene::spatial::Frustum;
 
@@ -16,8 +16,8 @@ use super::super::{
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 pub(super) struct ViewUniform {
-    world_to_clip: [[f32; 4]; 4],
-    clip_to_world: [[f32; 4]; 4],
+    relative_to_clip: [[f32; 4]; 4],
+    clip_to_relative: [[f32; 4]; 4],
     viewport: [f32; 4],
     depth_axis: [f32; 4],
     fog_camera: FogCamera,
@@ -50,11 +50,14 @@ impl Instance {
     fn strip(
         start: Side,
         end: Side,
+        vertical: Vec3,
         softness: f32,
         uv_rect: [f32; 4],
     ) -> (Self, Option<Aabb3d>, Vec3) {
-        let min = (start.center - start.axis.abs()).min(end.center - end.axis.abs());
-        let max = (start.center + start.axis.abs()).max(end.center + end.axis.abs());
+        let min =
+            (start.center - start.axis.abs()).min(end.center - end.axis.abs()) - vertical.abs();
+        let max =
+            (start.center + start.axis.abs()).max(end.center + end.axis.abs()) + vertical.abs();
         (
             Self {
                 start_softness: start.center.extend(softness).to_array(),
@@ -64,7 +67,7 @@ impl Instance {
                 start_color: start.color,
                 end_color: end.color,
                 uv_rect,
-                orientation: [0.0; 4],
+                orientation: vertical.extend(0.0).to_array(),
             },
             Aabb3d::new(min, max).filter(|_| start.axis.is_finite() && end.axis.is_finite()),
             start.center * 0.5 + end.center * 0.5,
@@ -103,12 +106,30 @@ impl ViewInstances {
         self.items.clear();
         let mapping = view.mapping_3d().ok_or(INVALID)?;
         let camera = Camera::new(mapping).ok_or(INVALID)?;
-        let from_world = jitter.raster_clip(mapping.world_to_clip_matrix());
-        let to_world = jitter.raster_clip_inverse(mapping.clip_to_world_matrix());
-        let frustum = Frustum::from_clip_matrix(from_world).ok_or(INVALID)?;
-        let right = to_world.x_axis.truncate().try_normalize().ok_or(INVALID)?;
-        let up = to_world.y_axis.truncate().try_normalize().ok_or(INVALID)?;
-        let facing = Facing { camera, right, up };
+        let origin = camera.relative_origin(None);
+        let sort_near = camera.near_center - origin;
+        let relative = ViewMapping3d::new(camera.relative_clip(origin)).ok_or(INVALID)?;
+        let camera = Camera::new(relative).ok_or(INVALID)?;
+        let relative_to_clip = jitter.raster_clip(relative.world_to_clip_matrix());
+        let clip_to_relative = jitter.raster_clip_inverse(relative.clip_to_world_matrix());
+        let frustum = Frustum::from_clip_matrix(relative_to_clip).ok_or(INVALID)?;
+        let right = clip_to_relative
+            .x_axis
+            .truncate()
+            .try_normalize()
+            .ok_or(INVALID)?;
+        let up = clip_to_relative
+            .y_axis
+            .truncate()
+            .try_normalize()
+            .ok_or(INVALID)?;
+        let facing = Facing {
+            camera,
+            origin,
+            sort_near,
+            right,
+            up,
+        };
         self.items
             .try_reserve(scene.items.len())
             .map_err(|_| WgpuRenderError::Capacity("3D VFX view instances"))?;
@@ -127,8 +148,8 @@ impl ViewInstances {
         });
         let viewport = view.viewport;
         Ok(ViewUniform {
-            world_to_clip: from_world.to_cols_array_2d(),
-            clip_to_world: to_world.to_cols_array_2d(),
+            relative_to_clip: relative_to_clip.to_cols_array_2d(),
+            clip_to_relative: clip_to_relative.to_cols_array_2d(),
             viewport: [
                 viewport.physical_x as f32,
                 viewport.physical_y as f32,
@@ -136,13 +157,15 @@ impl ViewInstances {
                 viewport.physical_height as f32,
             ],
             depth_axis: camera.depth_axis.extend(0.0).to_array(),
-            fog_camera: FogCamera::new(camera, fog),
+            fog_camera: FogCamera::new(camera, fog.relative_to(origin)),
         })
     }
 }
 
 struct Facing {
     camera: Camera,
+    origin: Vec3,
+    sort_near: Vec3,
     right: Vec3,
     up: Vec3,
 }
@@ -163,20 +186,22 @@ impl Facing {
                 color,
                 facing,
             } => {
-                let (side, vertical) = self.quad_axes(*center, *size, facing);
+                let center = self.relative_center(*center);
+                let (side, vertical) = self.quad_axes(center, *size, facing);
                 Instance::strip(
                     Side {
-                        center: *center - vertical,
+                        center,
                         axis: side,
                         color: *color,
                         v: 1.0,
                     },
                     Side {
-                        center: *center + vertical,
+                        center,
                         axis: side,
                         color: *color,
                         v: 0.0,
                     },
+                    vertical,
                     soft,
                     item.uv_rect,
                 )
@@ -188,12 +213,13 @@ impl Facing {
                 color,
             } => {
                 let mesh = scene.styles[item.style].mesh.as_ref()?;
+                let center = self.relative_center(*center);
                 let transform = Affine3A::from_scale_rotation_translation(
                     Vec3::splat(*scale),
                     *orientation,
-                    *center,
+                    center,
                 );
-                let world_bounds = mesh.bounds().transformed(transform)?;
+                let relative_bounds = mesh.bounds().transformed(transform)?;
                 (
                     Instance {
                         start_softness: center.extend(soft).to_array(),
@@ -203,18 +229,20 @@ impl Facing {
                         orientation: orientation.to_array(),
                         ..Instance::zeroed()
                     },
-                    Some(world_bounds),
-                    world_bounds.center(),
+                    Some(relative_bounds),
+                    relative_bounds.center(),
                 )
             }
             VfxGeometry::Ribbon { start, end } => Instance::strip(
                 self.ribbon_side(*start),
                 self.ribbon_side(*end),
+                Vec3::ZERO,
                 soft,
                 item.uv_rect,
             ),
         };
-        let depth = self.camera.distance(center);
+        // Transparent meshes use the extracted near center as their depth origin.
+        let depth = (center - self.sort_near).dot(self.camera.depth_axis);
         if !depth.is_finite() || !frustum.intersects_aabb(bounds?) {
             return None;
         }
@@ -224,6 +252,12 @@ impl Facing {
             depth,
             original_index,
         })
+    }
+
+    fn relative_center(&self, center: [f64; 3]) -> Vec3 {
+        Vec3::from_array(std::array::from_fn(|axis| {
+            (center[axis] - f64::from(self.origin[axis])) as f32
+        }))
     }
 
     fn quad_axes(&self, center: Vec3, size: Vec2, facing: &QuadFacing) -> (Vec3, Vec3) {
@@ -258,14 +292,15 @@ impl Facing {
     }
 
     fn ribbon_side(&self, point: RibbonPoint) -> Side {
+        let center = (point.center.as_dvec3() - self.origin.as_dvec3()).as_vec3();
         let side = point
             .tangent
-            .cross(self.toward_eye(point.center))
+            .cross(self.toward_eye(center))
             .try_normalize()
             .or_else(|| point.tangent.cross(self.up).try_normalize())
             .unwrap_or(self.right);
         Side {
-            center: point.center,
+            center,
             axis: side * point.half_width,
             v: point.v,
             color: point.color,

@@ -50,7 +50,7 @@ mod native {
         model::{Material3dAsset, Material3dDescriptor, ShadingModel3d},
     };
     use nara_core::{Color, Quat};
-    use nara_ecs::{Entity, World};
+    use nara_ecs::{ChildOf, Entity, World};
     use nara_render_3d::{
         Camera3d, CameraCut3d, DirectionalLight, Fog3d, FogMode3d, Gpu3dPass,
         GpuParticleSpawnShape3d, Mesh3d, MsaaSamples, Projection3d, Render3dPlugin,
@@ -67,7 +67,10 @@ mod native {
             readback_rgba8, write_rgba8_png,
         },
     };
-    use nara_scene::spatial::{GlobalTransform3d, Spatial3dPlugin, SpatialPlugin, Transform3d};
+    use nara_scene::{
+        FloatingOrigin3d, FloatingOriginSettings3d, WorldOriginOffset3d,
+        spatial::{GlobalTransform3d, Spatial3dPlugin, SpatialPlugin, Transform3d},
+    };
     use nara_world_3d::{
         InteractorShape3d, WaterFeature3d, World3dPlugin, WorldInteractor3d, WorldInteractorState3d,
     };
@@ -446,6 +449,123 @@ mod native {
         ))
         .unwrap();
         app
+    }
+
+    #[test]
+    #[ignore = "requires a native Vulkan adapter"]
+    fn parented_water_reprojects_wake_foam_on_rebase_and_rejects_real_parent_motion() {
+        let mut test = Harness::new();
+        let mut app = app();
+        let world = app.world_mut().unwrap();
+        world.resource_mut::<FloatingOriginSettings3d>().enabled = false;
+        let base = Vec3::X * 50_000.0;
+        let anchor = world
+            .spawn((FloatingOrigin3d, Transform3d::from_translation(base)))
+            .id();
+        let parent = world.spawn(Transform3d::from_translation(base)).id();
+        let node = world.spawn(ChildOf(parent)).id();
+        let camera = world.spawn(Camera3d::default()).id();
+        let water = world
+            .spawn((
+                Water3d {
+                    infinite_ocean: true,
+                    wave_amplitude: 0.0,
+                    use_world_wind: false,
+                    ..Default::default()
+                },
+                Transform3d::from_xyz(0.126, 0.0, 0.0),
+                ChildOf(node),
+            ))
+            .id();
+        let boat = world
+            .spawn((
+                WorldInteractor3d {
+                    shape: InteractorShape3d::Capsule {
+                        half_height: 0.85,
+                        radius: 0.60,
+                        axis: Vec3::Z,
+                    },
+                    wake_strength: 1.4,
+                    velocity_override: Some(Vec3::NEG_Z * 8.0),
+                    ..Default::default()
+                },
+                Transform3d::from_translation(base + Vec3::new(0.0, 0.1, -6.0)),
+            ))
+            .id();
+        let mut shot = Shot::new(base + Vec3::new(3.0, 8.0, 15.0), base + Vec3::NEG_Z * 3.0);
+        let sample = |test: &mut Harness, world: &mut World, shot, seconds| {
+            test.measure(water);
+            test.draw(world, camera, shot, seconds);
+            test.take_capture()
+                .foam
+                .unwrap()
+                .read(&test.gpu)
+                .pop()
+                .unwrap()
+        };
+        let step = Duration::from_millis(100);
+        app.update_with_delta(step).unwrap();
+        let world = app.world_mut().unwrap();
+        let before_center = world.get::<GlobalTransform3d>(water).unwrap().translation();
+        test.draw(world, camera, shot, 0.0);
+        let before = sample(&mut test, world, shot, 0.35);
+        assert!(before.iter().filter(|texel| texel[1] > 0.1).count() > 32);
+
+        world.get_mut::<WorldInteractor3d>(boat).unwrap().enabled = false;
+        world.resource_mut::<FloatingOriginSettings3d>().enabled = true;
+        app.step_fixed(step).unwrap();
+        let second_delta = Vec3::NEG_X * 4096.0;
+        app.world_mut()
+            .unwrap()
+            .get_mut::<Transform3d>(anchor)
+            .unwrap()
+            .translation = second_delta;
+        app.update_with_delta(step).unwrap();
+        let world = app.world_mut().unwrap();
+        let origin = *world.resource::<WorldOriginOffset3d>();
+        assert_eq!(origin.generation, 2);
+        let shift = base + second_delta;
+        assert_eq!(origin.accumulated_offset, shift.as_dvec3().to_array());
+        let after_center = world.get::<GlobalTransform3d>(water).unwrap().translation();
+        assert_ne!(
+            origin.local_to_world_f64(after_center),
+            before_center.as_dvec3().to_array()
+        );
+        shot.eye -= shift;
+        shot.target -= shift;
+        let after = sample(&mut test, world, shot, 0.35);
+        assert!(
+            before
+                .iter()
+                .zip(&after)
+                .all(|(a, b)| (a[1] - b[1]).abs() < 0.002)
+        );
+
+        // A two-metre camera pan advances the 128 m footprint by four texels.
+        shot.eye.x += 2.0;
+        shot.target.x += 2.0;
+        let panned = sample(&mut test, world, shot, 0.35);
+        for (old, new) in after.chunks_exact(256).zip(panned.chunks_exact(256)) {
+            assert!(
+                old[4..]
+                    .iter()
+                    .zip(new)
+                    .all(|(a, b)| (a[1] - b[1]).abs() < 0.002)
+            );
+            assert!(new[252..].iter().all(|texel| texel[1] == 0.0));
+        }
+
+        // An edit on the same frame as another rebase still invalidates history.
+        let delta = Vec3::X * 4096.0;
+        world.get_mut::<Transform3d>(anchor).unwrap().translation = delta;
+        world.get_mut::<Transform3d>(parent).unwrap().translation.x += 0.5;
+        app.update_with_delta(step).unwrap();
+        let world = app.world_mut().unwrap();
+        assert_eq!(world.resource::<WorldOriginOffset3d>().last_delta, delta);
+        shot.eye -= delta;
+        shot.target -= delta;
+        let moved = sample(&mut test, world, shot, 0.35);
+        assert!(moved.iter().all(|texel| texel[1] == 0.0));
     }
 
     #[test]

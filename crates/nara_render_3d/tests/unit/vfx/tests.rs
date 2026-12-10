@@ -18,6 +18,12 @@ fn emitter() -> ParticleEmitter3d {
     })
 }
 
+fn relative_position(position: [f64; 3], origin: Vec3) -> Vec3 {
+    Vec3::from_array(std::array::from_fn(|axis| {
+        (position[axis] - f64::from(origin[axis])) as f32
+    }))
+}
+
 #[test]
 fn bursts_limit_live_particles_and_retire_expired_state() {
     let mut emitter = emitter();
@@ -41,15 +47,15 @@ fn pause_freezes_simulation_and_clear_discards_pending_emission() {
     let moved = Affine3A::from_translation(10.0 * Vec3::X);
     emitter.advance(moved, 3.0);
     assert_eq!(emitter.particle_count(), 1);
-    assert_eq!(emitter.particles()[0].position, Vec3::ZERO);
+    assert_eq!(emitter.particles()[0].position, [0.0; 3]);
     assert_eq!(emitter.particles()[0].normalized_age(), 0.0);
 
     emitter.resume();
     assert!(!emitter.is_paused());
     emitter.advance(moved, 0.25);
     assert_eq!(emitter.particle_count(), 3);
-    assert_eq!(emitter.particles()[0].position, 0.25 * Vec3::X);
-    assert_eq!(emitter.particles()[1].position, 10.0 * Vec3::X);
+    assert_eq!(emitter.particles()[0].position, [0.25, 0.0, 0.0]);
+    assert_eq!(emitter.particles()[1].position, [10.0, 0.0, 0.0]);
 
     emitter.settings.rate = 4.0;
     emitter.advance(moved, 0.125);
@@ -75,7 +81,12 @@ fn emission_shapes_sample_deterministic_positions_and_cone_directions() {
         emitter
             .particles()
             .iter()
-            .map(|particle| (particle.position, particle.velocity))
+            .map(|particle| {
+                (
+                    relative_position(particle.position, Vec3::ZERO),
+                    particle.velocity,
+                )
+            })
             .collect::<Vec<_>>()
     };
     assert!(
@@ -123,10 +134,96 @@ fn continuous_births_follow_emitter_path_and_keep_fractional_credit() {
     let [older, newer] = emitter.particles() else {
         panic!("expected both continuous births");
     };
-    assert!(older.position.abs_diff_eq(Vec3::X, 1e-6));
-    assert_eq!(newer.position, Vec3::X * 3.0);
+    assert!((older.position[0] - 1.0).abs() < 1e-6);
+    assert_eq!(newer.position, [3.0, 0.0, 0.0]);
     assert_eq!(older.normalized_age(), 0.125);
     assert_eq!(newer.normalized_age(), 0.0);
+}
+
+#[test]
+fn world_particles_keep_small_birth_offsets_and_motion_after_a_far_rebase() {
+    let simulate = |base: Vec3| {
+        let mut emitter = emitter();
+        emitter.emission_shape = EmissionShape3d::Box {
+            half_extents: Vec3::splat(0.0625),
+        };
+        emitter.settings.rate = 4.0;
+        emitter.settings.velocity = Vec3::X * 0.0625;
+        let moved = Affine3A::from_translation(base + Vec3::X);
+        emitter.advance(Affine3A::from_translation(base), 0.125);
+        emitter.advance(moved, 0.375);
+        assert_eq!(emitter.live_count(), 2);
+        emitter.settings.rate = 0.0;
+        for _ in 0..8 {
+            emitter.advance(moved, 0.125);
+        }
+        emitter.translate_origin(-base);
+        emitter
+    };
+
+    let near = simulate(Vec3::ZERO);
+    let far = simulate(Vec3::X * 4_194_304.0);
+    for (near, far) in near.particles().iter().zip(far.particles()) {
+        assert!((near.position[0] - far.position[0]).abs() < 1e-7);
+        assert_eq!(near.position[1], far.position[1]);
+        assert_eq!(near.position[2], far.position[2]);
+        assert_eq!(near.normalized_age(), far.normalized_age());
+    }
+}
+
+#[test]
+fn origin_barrier_shifts_world_particles_and_trails_under_custom_disablers() {
+    use nara_ecs::bevy_ecs::entity_disabling::Disabled;
+
+    #[derive(Component)]
+    struct CustomDisabled;
+
+    let mut app = App::new();
+    install(&mut app).unwrap();
+    let world = app.world_mut().unwrap();
+    world.register_disabling_component::<CustomDisabled>();
+    let delta = Vec3::X * 16_384.0;
+    let start = delta + Vec3::X * 3.0;
+    let mut effects = Vec::new();
+    for with_builtin_disabler in [false, true] {
+        let mut emitter = emitter();
+        emitter.burst(1);
+        emitter.advance(Affine3A::from_translation(start), 0.0);
+        emitter.local_space = true;
+        emitter.burst(1);
+        emitter.advance(Affine3A::from_translation(start), 0.0);
+        let mut trail = Trail3d::default();
+        trail.advance(start, 0.0);
+        trail.advance(start + Vec3::X, 0.0);
+        let mut effect = world.spawn((emitter, trail, CustomDisabled));
+        if with_builtin_disabler {
+            effect.insert(Disabled);
+        }
+        effects.push(effect.id());
+    }
+    world.insert_resource(WorldOriginRebaseEvent {
+        delta,
+        accumulated_offset: [16_384.0, 0.0, 0.0],
+        generation: 1,
+    });
+    world.run_schedule(WorldOriginRebase);
+
+    for entity in effects {
+        let mut emitter = world.get_mut::<ParticleEmitter3d>(entity).unwrap();
+        let [world_particle, local_particle] = emitter.particles() else {
+            panic!("expected one particle in each simulation space");
+        };
+        assert_eq!(world_particle.position[0], 3.0);
+        assert_eq!(local_particle.position[0], 0.0);
+        emitter.local_space = false;
+        emitter.settings.rate = 4.0;
+        emitter.advance(Affine3A::from_translation(Vec3::X * 3.0), 0.375);
+        assert_eq!(emitter.particles()[2].position[0], 3.125);
+
+        let trail = world.get::<Trail3d>(entity).unwrap();
+        assert_eq!(trail.points()[0].position.x, 3.0);
+        assert_eq!(trail.points()[1].position.x, 4.0);
+    }
 }
 
 #[test]
@@ -142,7 +239,7 @@ fn world_gravity_and_drag_integrate_across_frame_sizes() {
             emitter.advance(Affine3A::IDENTITY, 1.0 / f64::from(steps));
         }
         (
-            emitter.particles()[0].position,
+            relative_position(emitter.particles()[0].position, Vec3::ZERO),
             emitter.particles()[0].velocity,
         )
     };
@@ -238,14 +335,15 @@ fn app_updates_matching_transforms_once_and_capture_preserves_visibility() {
         scene.capture(app.world(), RenderLayers::DEFAULT);
         assert_eq!(scene.items.len(), 1);
         assert!(
-            matches!(&scene.items[0].geometry, VfxGeometry::Quad { center, .. } if *center == start)
+            matches!(&scene.items[0].geometry, VfxGeometry::Quad { center, .. }
+                if *center == start.as_dvec3().to_array())
         );
     }
     app.update_with_delta(Duration::from_millis(100)).unwrap();
     scene.capture(app.world(), RenderLayers::DEFAULT);
     assert!(
         matches!(&scene.items[0].geometry, VfxGeometry::Quad { center, .. }
-        if center.abs_diff_eq(start + 0.1 * Vec3::X, 1e-5))
+        if relative_position(*center, start).abs_diff_eq(0.1 * Vec3::X, 1e-5))
     );
     app.world_mut()
         .unwrap()
@@ -270,13 +368,15 @@ fn local_particles_follow_the_emitter_and_world_particles_keep_their_birth_pose(
         .unwrap(),
     ));
     emitter.burst(1);
+    let base = Vec3::splat(4_194_304.0);
     let initial = Vec3::new(2.0, 1.0, -3.0);
     let entity = app
         .world_mut()
         .unwrap()
         .spawn((
             emitter,
-            Transform3d::from_translation(initial).with_rotation(Quat::from_rotation_z(FRAC_PI_2)),
+            Transform3d::from_translation(base + initial)
+                .with_rotation(Quat::from_rotation_z(FRAC_PI_2)),
         ))
         .id();
     app.update_with_delta(Duration::ZERO).unwrap();
@@ -291,7 +391,7 @@ fn local_particles_follow_the_emitter_and_world_particles_keep_their_birth_pose(
     *app.world_mut()
         .unwrap()
         .get_mut::<Transform3d>(entity)
-        .unwrap() = Transform3d::from_translation(moved)
+        .unwrap() = Transform3d::from_translation(base + moved)
         .with_rotation(Quat::from_rotation_y(FRAC_PI_2))
         .with_scale(Vec3::splat(2.0));
     app.update_with_delta(Duration::from_millis(100)).unwrap();
@@ -306,7 +406,7 @@ fn local_particles_follow_the_emitter_and_world_particles_keep_their_birth_pose(
         assert!(matches!(
             &item.geometry,
             VfxGeometry::Mesh { center, orientation, .. }
-                if center.abs_diff_eq(position, 1e-5)
+                if relative_position(*center, base).abs_diff_eq(position, 1e-5)
                     && (*orientation * Vec3::X).abs_diff_eq(axis, 1e-5)
         ));
     }
@@ -424,7 +524,7 @@ fn world_vfx_samples_the_post_ik_socket_hierarchy_in_the_same_frame() {
             .last()
             .unwrap()
             .position;
-        assert!(particle.abs_diff_eq(expected, 1e-5));
+        assert!(relative_position(particle, Vec3::ZERO).abs_diff_eq(expected, 1e-5));
         let point = world
             .get::<Trail3d>(effect)
             .unwrap()

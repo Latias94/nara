@@ -60,7 +60,10 @@ fn nara_motion_previous(base: Vertex, vertex_index: u32, current: Varyings, draw
     let local = pose * vec4f(vertex.position, 1.0);
     let rows = draw.world_from_local_rows;
     let model = transpose(mat4x4f(rows[0], rows[1], rows[2], vec4f(0.0, 0.0, 0.0, 1.0)));
-    let relative = (model * vec4f(local.xyz, 0.0)).xyz + model[3].xyz;
+    let material_origin = nara_motion_view.previous_material_origin.xyz;
+    let translation_low = vec3f(draw.local_from_world_rows[0].w, draw.local_from_world_rows[1].w, draw.local_from_world_rows[2].w);
+    let translation = (model[3].xyz - material_origin) + translation_low;
+    let relative = (model * vec4f(local.xyz, 0.0)).xyz + translation;
     let a = cross(pose[1].xyz, pose[2].xyz);
     let b = cross(pose[2].xyz, pose[0].xyz);
     let c = cross(pose[0].xyz, pose[1].xyz);
@@ -72,7 +75,7 @@ fn nara_motion_previous(base: Vertex, vertex_index: u32, current: Varyings, draw
     let wind_motion = nara_motion_view.previous_wind_motion;
     let displaced = vertex_displace(VertexDisplaceInput(
         local.xyz, unit(normal, vec3f(0.0)), vec4f(unit(local_tangent, vec3f(0.0)), vertex.tangent.w * skin_sign),
-        relative + nara_motion_view.previous_origin.xyz,
+        relative + material_origin,
         unit((draw.local_from_world_rows * normal).xyz, vec3f(0.0)),
         vec4f(unit(tangent, vec3f(0.0)), vertex.tangent.w * model_sign * skin_sign),
         vertex.uv0, vertex.uv1, vertex.color, vertex_index, draw.morph.w,

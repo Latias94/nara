@@ -23,6 +23,7 @@ use nara_physics3d::{
 };
 use nara_render_data::MeshSkin3d;
 use nara_scene::{
+    FloatingOrigin3d, FloatingOriginSettings3d, WorldOriginOffset3d,
     animation::{AnimationClock, Easing, Tween3d, TweenPlugin},
     spatial::{ChildOf, GlobalTransform3d, Spatial3dPlugin, Transform3d},
 };
@@ -145,6 +146,73 @@ fn kinematic_handoff_keeps_world_linear_and_angular_velocity() {
     let advanced_center = physical.translation + physical.rotation * offset;
     assert_vec(advanced_center, center + expected_linear * dt);
     assert_vec(global(world, bone).translation(), physical.translation);
+}
+
+#[test]
+fn handoff_across_rebase_distinguishes_a_stationary_child_from_subpixel_motion() {
+    let dt = STEP.as_secs_f32();
+    for movement in [0.0, 0.0007] {
+        let mut app = app(Vec3::ZERO);
+        let world = app.world_mut().unwrap();
+        world.resource_mut::<FloatingOriginSettings3d>().enabled = false;
+        let parent = world
+            .spawn((
+                Ragdoll3d::default(),
+                FloatingOrigin3d,
+                Transform3d::from_xyz(50_000.0, 0.0, 0.0),
+            ))
+            .id();
+        let bone = world
+            .spawn((
+                PhysicalBone3d::new(parent, BALL),
+                Transform3d::from_xyz(-0.125, 0.0, 0.0),
+                ChildOf(parent),
+            ))
+            .id();
+        fixed(&mut app);
+        let local_x = 0.0018;
+        let world = app.world_mut().unwrap();
+        let mut transform = world.get_mut::<Transform3d>(bone).unwrap();
+        transform.translation.x = local_x;
+        transform.rotation = Quat::from_rotation_y(0.0625);
+        fixed(&mut app);
+        let body = proxy(app.world(), bone);
+        assert_eq!(global(app.world(), bone).translation().x, 50_000.0);
+
+        app.world_mut()
+            .unwrap()
+            .resource_mut::<FloatingOriginSettings3d>()
+            .enabled = true;
+        app.update_with_delta(Duration::ZERO).unwrap();
+        assert_eq!(
+            app.world().resource::<WorldOriginOffset3d>().last_delta,
+            Vec3::X * 50_000.0,
+        );
+        assert_eq!(global(app.world(), bone).translation().x, local_x);
+        let world = app.world_mut().unwrap();
+        world.get_mut::<Transform3d>(bone).unwrap().translation.x += movement;
+        world.get_mut::<Ragdoll3d>(parent).unwrap().mode = RagdollMode::Physical;
+        fixed(&mut app);
+
+        let expected = if movement == 0.0 {
+            Velocity3d {
+                linear: Vec3::X * ((local_x + 0.125) / dt),
+                angular: Vec3::Y * (0.0625 / dt),
+            }
+        } else {
+            Velocity3d {
+                linear: Vec3::X * (movement / dt),
+                angular: Vec3::ZERO,
+            }
+        };
+        let velocity = app.world().get::<Velocity3d>(body).unwrap();
+        assert_vec(velocity.linear, expected.linear);
+        assert_vec(velocity.angular, expected.angular);
+        assert_vec(
+            physics(app.world()).body_pose(body).unwrap().translation,
+            Vec3::X * local_x + expected.linear * dt,
+        );
+    }
 }
 
 #[test]

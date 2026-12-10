@@ -24,6 +24,8 @@ use super::{super::CachedQuery, blend_state};
 
 const LABEL: &str = "nara_gpu_particles_3d";
 const WORKGROUP_SIZE: u32 = 64;
+const PARTICLE_STRIDE: u64 = 80;
+const INDIRECT_BYTES: u64 = 40;
 
 type EmitterQuery = (
     EntityRef<'static>,
@@ -443,9 +445,13 @@ impl EmitterGpu {
             capacity,
             views: HashMap::new(),
             storage: Storage {
-                particles: buffer(context, slots * 32, storage),
+                particles: buffer(context, slots * PARTICLE_STRIDE, storage),
                 alive: buffer(context, slots * 4, storage),
-                indirect: buffer(context, 96, storage | wgpu::BufferUsages::INDIRECT),
+                indirect: buffer(
+                    context,
+                    INDIRECT_BYTES,
+                    storage | wgpu::BufferUsages::INDIRECT,
+                ),
                 ranks: buffer(context, (slots + groups) * 4, storage),
             },
         }
@@ -561,10 +567,10 @@ struct Params {
     counts: [u32; 4],
     control: [u32; 4],
     froxel_range: [f32; 4],
-    camera_origin: [f32; 4],
     depth_axis: [f32; 4],
-    origin_high: [f32; 4],
-    origin_low: [f32; 4],
+    camera_high: [f32; 4],
+    camera_low: [f32; 4],
+    emitter_low: [f32; 4],
     wind_phase: [f32; 4],
 }
 
@@ -599,16 +605,25 @@ impl Params {
                 )
             }
         };
-        let [x, y, z] = view.temporal.world_origin_offset;
-        let origin = [x, y, z, 0.0];
-        let origin_high = origin.map(|axis| axis as f32);
-        let origin_low = std::array::from_fn(|i| (origin[i] - f64::from(origin_high[i])) as f32);
-        let wind_phase = [z, x, y, 0.0]
+        let emitter_position = view
+            .temporal
+            .world_position_f64(emitter.transform.translation())
+            .to_array();
+        let [emitter_high, emitter_low] = split_position(emitter_position);
+        let [camera_high, camera_low] = split_position(
+            view.temporal
+                .world_position_f64(view.raster_origin())
+                .to_array(),
+        );
+        let mut emitter_matrix = Mat4::from(emitter.transform.affine()).to_cols_array_2d();
+        emitter_matrix[3] = emitter_high;
+        let [world_x, world_y, world_z] = emitter_position;
+        let wind_phase = [world_z, world_x, world_y, 0.0]
             .map(|axis| (axis * f64::from(0.61_f32)).rem_euclid(std::f64::consts::TAU) as f32);
         Self {
             view_proj: clip.to_cols_array_2d(),
             inv_view_proj: inverse.to_cols_array_2d(),
-            emitter: Mat4::from(emitter.transform.affine()).to_cols_array_2d(),
+            emitter: emitter_matrix,
             rotation: emitter.transform.rotation().to_array(),
             right: right.extend(0.0).to_array(),
             up: up.extend(0.0).to_array(),
@@ -660,9 +675,9 @@ impl Params {
                 u32::from(settings.blend == VfxBlendMode::Additive),
             ],
             froxel_range: view.froxel_range,
-            camera_origin: view.raster_origin().extend(0.0).to_array(),
-            origin_high,
-            origin_low,
+            camera_high,
+            camera_low,
+            emitter_low,
             wind_phase,
             depth_axis: (view.raster_relative_world_to_clip.row(3)
                 - view.raster_relative_world_to_clip.row(2))
@@ -672,6 +687,13 @@ impl Params {
             .to_array(),
         }
     }
+}
+
+fn split_position([world_x, world_y, world_z]: [f64; 3]) -> [[f32; 4]; 2] {
+    let position = [world_x, world_y, world_z, 0.0];
+    let high = position.map(|axis| axis as f32);
+    let low = std::array::from_fn(|axis| (position[axis] - f64::from(high[axis])) as f32);
+    [high, low]
 }
 
 fn sane_vec(value: Vec3) -> Vec3 {

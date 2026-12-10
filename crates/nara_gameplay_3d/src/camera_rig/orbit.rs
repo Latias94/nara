@@ -38,6 +38,16 @@ impl OrbitCameraState3d {
         self.current = None;
     }
 
+    pub(super) fn rebase(&mut self, delta: Vec3) {
+        if let Some(authored) = &mut self.authored {
+            authored.focus -= delta;
+        }
+        self.desired.focus -= delta;
+        if let Some(current) = &mut self.current {
+            current.focus -= delta;
+        }
+    }
+
     pub(super) fn controls(
         &mut self,
         window: Option<InputWindowId>,

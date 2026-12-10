@@ -541,6 +541,7 @@ pub struct ExtractedViews {
     world_canvas: Option<WorldCanvas>,
     image_targets: RenderImageTargets,
     captured_time: Option<CapturedRenderTime>,
+    pub(crate) world_origin_offset: Option<[f64; 3]>,
 }
 
 impl ExtractedViews {
@@ -549,14 +550,16 @@ impl ExtractedViews {
         self.world_canvas = None;
         self.image_targets = RenderImageTargets::default();
         self.captured_time = None;
+        self.world_origin_offset = None;
     }
     /// Appends a manually supplied view. The caller owns consistency with the explicit frame
     /// builder configuration and retains its identity with the View owner across captures;
     /// ordinary extraction publishes its configuration atomically instead. Appending a manual
-    /// view invalidates the captured time sample for the entire collection.
+    /// view invalidates the captured time and origin samples for the entire collection.
     pub fn push(&mut self, view: ExtractedView) {
         self.views.push(view);
         self.captured_time = None;
+        self.world_origin_offset = None;
     }
     pub fn replace(
         &mut self,
@@ -569,6 +572,7 @@ impl ExtractedViews {
         self.world_canvas = world_canvas;
         self.image_targets.clone_from(image_targets);
         self.captured_time = Some(captured_time);
+        self.world_origin_offset = None;
     }
     /// The original Extract sample, unavailable for cleared or manually supplied views.
     #[must_use]

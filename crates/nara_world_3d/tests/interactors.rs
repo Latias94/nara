@@ -6,7 +6,10 @@ use nara_core::Vec3;
 use nara_ecs::{Entity, IntoScheduleConfigs, Query, Res, ResMut, Resource};
 use nara_render_3d::{Projection3d, Render3dPlugin};
 use nara_render_core::{ExtractedView, RenderTarget, RenderViewId, ViewLoadOp, ViewportRect};
-use nara_scene::spatial::{GlobalTransform3d, Spatial3dPlugin, SpatialSet, Transform3d};
+use nara_scene::{
+    FloatingOrigin3d, FloatingOriginSettings3d, WorldOriginOffset3d, WorldOriginRebaseSet,
+    spatial::{GlobalTransform3d, Spatial3dPlugin, SpatialSet, Transform3d},
+};
 use nara_world_3d::{
     GpuWorldInteractor3d, MAX_WORLD_INTERACTORS, World3dPlugin, WorldInteractor3d,
     WorldInteractorState3d,
@@ -18,10 +21,13 @@ struct PreviewState(WorldInteractorState3d);
 
 fn sample_preview(
     time: Res<VirtualTime>,
+    origin: Res<WorldOriginOffset3d>,
     interactors: Query<(Entity, &WorldInteractor3d, &GlobalTransform3d)>,
     mut preview: ResMut<PreviewState>,
 ) {
-    preview.0.extract(time.delta_seconds(), interactors.iter());
+    preview
+        .0
+        .extract(time.delta_seconds(), *origin, interactors.iter());
 }
 
 fn orthographic_view(
@@ -406,8 +412,6 @@ fn preview_sampling_leaves_teleport_reset_for_world_extraction() {
 
 #[test]
 fn interactor_velocity_preserves_real_movement_on_a_rebase_frame() {
-    use nara_scene::{FloatingOrigin3d, FloatingOriginSettings3d, WorldOriginOffset3d};
-
     let mut app = App::new();
     app.add_plugins((AssetPlugin, Spatial3dPlugin, Render3dPlugin, World3dPlugin))
         .unwrap();
@@ -448,4 +452,170 @@ fn interactor_velocity_preserves_real_movement_on_a_rebase_frame() {
     assert_eq!(&row(still).velocity_strength[..3], &[0.0; 3]);
     assert_eq!(&row(moving).position_radius[..3], &[1.5, 1.0, 0.0]);
     assert_eq!(&row(moving).velocity_strength[..3], &[4.0, 0.0, 0.0]);
+}
+
+#[test]
+fn fixed_origin_barrier_refreshes_interactor_rows_and_preserves_the_next_velocity_sample() {
+    #[derive(Default, Resource)]
+    struct FixedSamples(Vec<GpuWorldInteractor3d>);
+    #[derive(nara_ecs::Component)]
+    struct PausedInteractor;
+
+    let mut app = App::new();
+    app.add_plugins((AssetPlugin, Spatial3dPlugin, Render3dPlugin, World3dPlugin))
+        .unwrap();
+    app.init_resource::<FixedSamples>()
+        .unwrap()
+        .add_systems(
+            CoreStage::FixedUpdate,
+            (|state: Res<WorldInteractorState3d>, mut observed: ResMut<FixedSamples>| {
+                observed.0.clear();
+                observed.0.extend_from_slice(state.rows());
+            })
+            .after(WorldOriginRebaseSet),
+        )
+        .unwrap();
+    let world = app.world_mut().unwrap();
+    world.resource_mut::<FloatingOriginSettings3d>().enabled = false;
+    world.register_disabling_component::<PausedInteractor>();
+    let base = Vec3::new(48_000.0, 14_000.0, 0.0);
+    let anchor = world
+        .spawn((FloatingOrigin3d, Transform3d::from_translation(base)))
+        .id();
+    let actor = world
+        .spawn((
+            WorldInteractor3d::default(),
+            Transform3d::from_translation(base + Vec3::Y),
+        ))
+        .id();
+    let paused = world
+        .spawn((
+            WorldInteractor3d::default(),
+            Transform3d::from_translation(base),
+        ))
+        .id();
+    let dt = Duration::from_millis(125);
+    app.update_with_delta(dt).unwrap();
+    app.world_mut()
+        .unwrap()
+        .get_mut::<Transform3d>(actor)
+        .unwrap()
+        .translation
+        .x += 0.5;
+    app.update_with_delta(dt).unwrap();
+
+    let world = app.world_mut().unwrap();
+    world.get_mut::<Transform3d>(actor).unwrap().translation.x += 0.25;
+    world.get_mut::<WorldInteractor3d>(actor).unwrap().shape =
+        nara_world_3d::InteractorShape3d::Sphere { radius: 3.0 };
+    world.entity_mut(paused).insert(PausedInteractor);
+    world.resource_mut::<FloatingOriginSettings3d>().enabled = true;
+    app.step_fixed(dt).unwrap();
+    let world = app.world();
+    assert_eq!(world.resource::<WorldOriginOffset3d>().last_delta, base);
+    let observed = &world.resource::<FixedSamples>().0;
+    assert_eq!(observed.len(), 2);
+    let moved = observed
+        .iter()
+        .find(|row| row.position_radius[1] == 1.0)
+        .unwrap();
+    assert_eq!(moved.position_radius, [0.5, 1.0, 0.0, 0.5]);
+    assert_eq!(&moved.velocity_strength[..3], &[4.0, 0.0, 0.0]);
+    assert!(
+        observed
+            .iter()
+            .any(|row| row.position_radius == [0.0, 0.0, 0.0, 0.5])
+    );
+
+    let second_delta = Vec3::NEG_X * 2048.0;
+    app.world_mut()
+        .unwrap()
+        .get_mut::<Transform3d>(anchor)
+        .unwrap()
+        .translation = second_delta;
+    app.step_fixed(dt).unwrap();
+    let world = app.world();
+    assert_eq!(
+        world.resource::<WorldOriginOffset3d>().last_delta,
+        second_delta
+    );
+    let observed = &world.resource::<FixedSamples>().0;
+    assert_eq!(observed.len(), 2);
+    assert!(
+        observed
+            .iter()
+            .any(|row| row.position_radius == [2048.0, 0.0, 0.0, 0.5])
+    );
+    let moved = observed
+        .iter()
+        .find(|row| row.position_radius[1] == 1.0)
+        .unwrap();
+    assert_eq!(moved.position_radius, [2048.5, 1.0, 0.0, 0.5]);
+    assert_eq!(&moved.velocity_strength[..3], &[4.0, 0.0, 0.0]);
+
+    app.update_with_delta(dt).unwrap();
+    let rows = app.world().resource::<WorldInteractorState3d>().rows();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].position_radius, [2048.75, 1.0, 0.0, 3.0]);
+    assert_eq!(&rows[0].velocity_strength[..3], &[2.0, 0.0, 0.0]);
+}
+
+#[test]
+fn standalone_interactor_extract_uses_the_supplied_origin_and_preserves_velocity_controls() {
+    let mut world = nara_ecs::World::new();
+    let [still, moving, teleported, overridden] = [(); 4].map(|()| world.spawn_empty().id());
+    let mut preview = WorldInteractorState3d::default();
+    let base = Vec3::new(48_000.0, 14_000.0, 0.0);
+    let initial = GlobalTransform3d::from_transform(Transform3d::from_translation(base));
+    let interactor = WorldInteractor3d::default();
+    preview.extract(
+        0.125,
+        WorldOriginOffset3d::default(),
+        [still, moving, teleported, overridden]
+            .into_iter()
+            .map(|entity| (entity, &interactor, &initial)),
+    );
+    let origin = WorldOriginOffset3d {
+        accumulated_offset: base.as_dvec3().to_array(),
+        generation: 1,
+        last_delta: base,
+    };
+    let moved = GlobalTransform3d::from_transform(Transform3d::from_xyz(0.0, -0.25, 0.5));
+    let reset = WorldInteractor3d {
+        reset_velocity: true,
+        ..interactor
+    };
+    let explicit = WorldInteractor3d {
+        velocity_override: Some(Vec3::X * 3.0),
+        ..reset
+    };
+    preview.extract(
+        0.125,
+        origin,
+        [
+            (still, &interactor, &GlobalTransform3d::IDENTITY),
+            (moving, &interactor, &moved),
+            (teleported, &reset, &moved),
+            (overridden, &explicit, &moved),
+        ]
+        .into_iter(),
+    );
+    assert_eq!(preview.rows().len(), 4);
+    for (row, velocity) in
+        preview
+            .rows()
+            .iter()
+            .zip([[0.0; 3], [0.0, -2.0, 4.0], [0.0; 3], [3.0, 0.0, 0.0]])
+    {
+        assert_eq!(row.velocity_strength[..3], velocity);
+    }
+
+    preview.extract(
+        0.125,
+        origin,
+        [(teleported, &interactor, &moved)].into_iter(),
+    );
+    let (entity, row) = preview.samples().next().unwrap();
+    assert_eq!(entity, teleported);
+    assert_eq!(&row.velocity_strength[..3], &[0.0; 3]);
 }

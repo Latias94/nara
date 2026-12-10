@@ -25,12 +25,13 @@ fn mesh_varyings(base: Vertex, vertex_index: u32, draw_index: u32, projection: m
     let rows = draw.world_from_local_rows;
     let world_from_local = transpose(mat4x4f(rows[0], rows[1], rows[2], vec4f(0.0, 0.0, 0.0, 1.0)));
     // Rebase the translation before adding local vertices, preserving small triangles at large origins.
-    let translation = world_from_local[3].xyz - origin;
+    let translation_low = vec3f(draw.local_from_world_rows[0].w, draw.local_from_world_rows[1].w, draw.local_from_world_rows[2].w);
+    let translation = (world_from_local[3].xyz - origin) + translation_low;
     let world_offset = (world_from_local * vec4(local.xyz, 0.0)).xyz;
     let relative = world_offset + translation;
     // Use the camera basis for the hook inputs in every pass, even if the shadow
     // projection uses a different origin.
-    let camera_relative = world_offset + (world_from_local[3].xyz - view.camera_world_origin.xyz);
+    let camera_relative = world_offset + ((world_from_local[3].xyz - view.camera_world_origin.xyz) + translation_low);
     let world = camera_relative + view.camera_world_origin.xyz;
     let tangent = (world_from_local * pose * vec4(vertex.tangent.xyz, 0.0)).xyz;
     // Cofactors follow the deformed triangle winding. Compensate for the pipeline's

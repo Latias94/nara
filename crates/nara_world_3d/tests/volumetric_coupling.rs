@@ -156,21 +156,25 @@ impl Frame {
     }
 }
 
-fn sun(world: &mut World, toward_light: Vec3) {
+fn sun(world: &mut World, toward_light: Vec3) -> Entity {
     let pose = Transform3d::looking_at(toward_light, Vec3::ZERO, Vec3::Z).unwrap();
-    world.spawn((
-        DirectionalLight {
-            color: Color::WHITE,
-            intensity: 4.0,
-            shadows_enabled: true,
-        },
-        GlobalTransform3d::from_transform(pose),
-    ));
+    let light = world
+        .spawn((
+            DirectionalLight {
+                color: Color::WHITE,
+                intensity: 4.0,
+                shadows_enabled: true,
+            },
+            pose,
+            GlobalTransform3d::from_transform(pose),
+        ))
+        .id();
     world.insert_resource(ShadowConfig3d {
         cascade_resolution: 256,
         shadow_distance: 70.0,
         ..Default::default()
     });
+    light
 }
 
 fn cuboid(world: &mut World, center: Vec3, size: Vec3) {
@@ -391,8 +395,12 @@ fn world_features_preserve_surface_and_volume_history_at_fifty_kilometres() {
         turbulence: 0.65,
         ..Default::default()
     }));
-    let day = AtmosphericSky3d::noon();
-    sun(world, day.sun_direction);
+    let toward_sun = Vec3::new(0.36, 0.9, -0.34).normalize();
+    let day = AtmosphericSky3d {
+        sun_direction: toward_sun,
+        ..AtmosphericSky3d::noon()
+    };
+    let light = sun(world, toward_sun);
     let poses = [
         Transform3d::looking_to(
             base + Vec3::new(0.0, 4.0, 16.0),
@@ -443,15 +451,19 @@ fn world_features_preserve_surface_and_volume_history_at_fifty_kilometres() {
         },
         Transform3d::from_translation(base),
     ));
-    world.spawn(VolumetricClouds3d {
-        base_altitude: base.y + 200.0,
-        layer_thickness: 120.0,
-        coverage: 0.86,
-        shadow_extent: 512.0,
-        cloud_scale: 1.0 / 640.0,
-        weather_scale: 1.0 / 1800.0,
-        ..Default::default()
-    });
+    let clouds = world
+        .spawn(VolumetricClouds3d {
+            base_altitude: base.y + 200.0,
+            layer_thickness: 120.0,
+            coverage: 0.95,
+            density: 0.09,
+            shadow_strength: 1.0,
+            shadow_extent: 512.0,
+            cloud_scale: 1.0 / 640.0,
+            weather_scale: 1.0 / 1800.0,
+            ..Default::default()
+        })
+        .id();
     world.spawn(VolumetricFog3d {
         base_height: base.y + 2.0,
         max_distance: 100.0,
@@ -459,6 +471,16 @@ fn world_features_preserve_surface_and_volume_history_at_fifty_kilometres() {
         ..Default::default()
     });
     app.update_with_delta(Duration::ZERO).unwrap();
+    let verify_sun = |world: &World| {
+        let direction = world
+            .get::<GlobalTransform3d>(light)
+            .unwrap()
+            .affine()
+            .transform_vector3(Vec3::NEG_Z)
+            .normalize();
+        assert!(direction.abs_diff_eq(-toward_sun, 1e-5), "{direction:?}");
+    };
+    verify_sun(app.world());
 
     let generation = RenderFrameSourceGeneration::try_acquire().unwrap();
     for index in 0..5 {
@@ -479,6 +501,7 @@ fn world_features_preserve_surface_and_volume_history_at_fifty_kilometres() {
     let offset = world.resource::<WorldOriginOffset3d>();
     assert_eq!(offset.last_delta, base);
     assert_eq!(offset.generation, 1);
+    verify_sun(world);
     render.set_poses(cameras.map(|camera| *world.get::<Transform3d>(camera).unwrap()));
     let (after, work) = render.draw_at(world, generation, 5);
     let deltas = [0, 1].map(|view| mean_rgb_delta(&control, view, &after, view, 0..HEIGHT));
@@ -493,6 +516,31 @@ fn world_features_preserve_surface_and_volume_history_at_fifty_kilometres() {
     ] {
         frame.capture(&format!("origin-50km-{capture}"));
     }
+    app.world_mut()
+        .unwrap()
+        .get_mut::<VolumetricClouds3d>(clouds)
+        .unwrap()
+        .shadow_strength = 0.0;
+    let generation = RenderFrameSourceGeneration::try_acquire().unwrap();
+    for index in 0..5 {
+        render.draw_at(app.world(), generation, index);
+    }
+    let (unshadowed, _) = render.draw_at(app.world(), generation, 5);
+    unshadowed.capture("origin-50km-no-cloud-shadow");
+    let brightened = after
+        .pixels(1, 60..HEIGHT)
+        .zip(unshadowed.pixels(1, 60..HEIGHT))
+        .filter(|(shadowed, lit)| {
+            (0..3)
+                .map(|i| i16::from(lit[i]) - i16::from(shadowed[i]))
+                .sum::<i16>()
+                > 6
+        })
+        .count();
+    assert!(
+        brightened > 32,
+        "surface pixels darkened by clouds: {brightened}"
+    );
     assert_eq!(
         work.created_buffer_calls, control_work.created_buffer_calls,
         "{work:?} vs {control_work:?}"

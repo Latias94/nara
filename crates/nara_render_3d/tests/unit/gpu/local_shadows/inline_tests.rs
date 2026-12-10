@@ -40,7 +40,7 @@ fn point_faces_have_finite_reverse_depth_and_room_for_filtering_at_seams() {
     let faces: Vec<_> = light.projections(TILE_SIDE, 3.0).unwrap().collect();
     assert_eq!(faces.len(), POINT_DIRECTIONS.len());
     for (projection, direction) in faces.into_iter().zip(POINT_DIRECTIONS) {
-        let matrix = projection.world_to_clip();
+        let matrix = projection.relative_to(Vec3::ZERO);
         let project = |delta: Vec3| {
             let clip = matrix * (light.position + delta).extend(1.0);
             clip.truncate() / clip.w
@@ -70,7 +70,7 @@ fn spot_projection_follows_the_axis_and_rejects_degenerate_cones() {
         spot: Some((axis, FRAC_PI_4 * 0.5)),
     };
     let mut projections = light.projections(TILE_SIDE, 3.0).unwrap();
-    let clip = projections.next().unwrap().world_to_clip() * axis.extend(1.0);
+    let clip = projections.next().unwrap().relative_to(Vec3::ZERO) * axis.extend(1.0);
     assert!(clip.truncate().truncate().length() < 1e-6);
     assert!(clip.z > 0.0 && clip.z < clip.w);
     assert!(projections.next().is_none());
@@ -97,7 +97,7 @@ fn wide_spot_cones_reserve_three_texels_at_the_outer_edge() {
             .unwrap()
             .next()
             .unwrap()
-            .world_to_clip();
+            .relative_to(Vec3::ZERO);
         let cone_edge = Vec3::new(half_angle.tan(), 0.0, -1.0);
         let clip = matrix * cone_edge.extend(1.0);
         let margin = (1.0 - clip.x / clip.w) * TILE_SIDE as f32 * 0.5;

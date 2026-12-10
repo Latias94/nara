@@ -10,6 +10,7 @@ use nara_render_core::{
 };
 use nara_render_data::{ReflectionCapture3d, ReflectionCaptureMode};
 use nara_scene::{
+    WorldOriginOffset3d,
     components::ReflectionProbe3dSource,
     spatial::{Frustum, GlobalTransform3d},
 };
@@ -259,12 +260,14 @@ impl ProbeBuffer {
         for probe in environments.probes(scene) {
             let data = match probe.capture_request() {
                 Some(capture) => {
-                    let Some((slot, origin)) = cache.capture_slot(capture.key) else {
+                    let Some((slot, captured_origin)) = cache.capture_slot(capture.key) else {
                         continue;
                     };
                     let mut data = probe.data(slot);
-                    let offset = origin - capture.origin;
-                    for (column, delta) in data.world_to_box.iter_mut().zip(offset.to_array()) {
+                    let offset: [f32; 3] = std::array::from_fn(|axis| {
+                        (captured_origin[axis] - capture.absolute_origin[axis]) as f32
+                    });
+                    for (column, delta) in data.world_to_box.iter_mut().zip(offset) {
                         column[3] = delta;
                     }
                     data
@@ -364,7 +367,7 @@ pub(super) type CaptureKey = (WorldId, Entity);
 #[derive(Clone, Copy, PartialEq)]
 pub(super) struct CaptureRequest {
     pub(super) key: CaptureKey,
-    pub(super) origin: Vec3,
+    pub(super) absolute_origin: [f64; 3],
     pub(super) settings: ReflectionCapture3d,
 }
 
@@ -376,13 +379,17 @@ impl CaptureRequest {
         settings: Option<&ReflectionCapture3d>,
     ) -> Option<Self> {
         let settings = *settings?;
-        (settings.mode != ReflectionCaptureMode::Static && settings.validate().is_ok()).then_some(
+        (settings.mode != ReflectionCaptureMode::Static && settings.validate().is_ok()).then(|| {
             Self {
                 key: (world.id(), entity),
-                origin,
+                absolute_origin: world
+                    .get_resource::<WorldOriginOffset3d>()
+                    .copied()
+                    .unwrap_or_default()
+                    .local_to_world_f64(origin),
                 settings,
-            },
-        )
+            }
+        })
     }
 }
 

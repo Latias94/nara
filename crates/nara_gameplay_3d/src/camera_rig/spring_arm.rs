@@ -34,6 +34,12 @@ impl SpringArmState3d {
         self.0 = None;
     }
 
+    pub(super) fn rebase(&mut self, delta: Vec3) {
+        if let Some(state) = &mut self.0 {
+            state.pivot -= delta;
+        }
+    }
+
     pub(super) fn advance(
         &mut self,
         settings: &SpringArm3d,

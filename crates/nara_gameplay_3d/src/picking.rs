@@ -18,10 +18,12 @@ use nara_physics3d::{PhysicsQueryFilter3d, PhysicsWorld3d};
 use nara_render_core::{
     PresentedRay3d, RenderPresentationStamp, RenderViewId, WorldPointer,
     runtime_integration::{PresentedDepthPanels, WorldPointerHits3d},
+    scene3d::PresentedMeshDraw,
 };
 use nara_render_data::RenderLayers;
 #[cfg(feature = "physics")]
 use nara_scene::spatial::InheritedVisibility;
+use nara_scene::{WorldOriginOffset3d, WorldOriginRebase, WorldOriginRebaseSet};
 use nara_window::{Window, WindowId};
 
 mod mesh;
@@ -31,7 +33,7 @@ pub use mesh::Pickable3d;
 pub use nara_render_core::WorldRayHit3d as RayPickHit3d;
 
 use mesh::MeshPicker;
-use pointer::{PointerRoutes, dispatch_scene_picks};
+use pointer::{PointerRoutes, dispatch_scene_picks, rebase_pointer_routes};
 
 /// Opts a camera into scene picking. It acts only while this camera's view is presented.
 /// Depth-tested world panels independently query visible solid colliders and opaque bind-pose
@@ -65,6 +67,8 @@ impl Default for RayPick3d {
 #[derive(SystemParam)]
 pub struct RayPickQuery3d<'w, 's> {
     meshes: MeshPicker<'w, 's>,
+    pointer: WorldPointer<'w, 's>,
+    origin: Option<Res<'w, WorldOriginOffset3d>>,
     #[cfg(feature = "physics")]
     physics: Option<Res<'w, PhysicsWorld3d>>,
     #[cfg(feature = "physics")]
@@ -87,6 +91,7 @@ impl RayPickQuery3d<'_, '_> {
     }
 
     /// Finds the closest hit through this exact presented view, including submitted RTT images.
+    /// Hit points use the current local world origin, even when the presented ray uses an older one.
     ///
     /// Submitted views require [`nara_render_core::scene3d::PresentedMeshes3d`] to be initialized before the
     /// first render submission (automatically registered by [`RayPick3dPlugin`] and
@@ -103,9 +108,31 @@ impl RayPickQuery3d<'_, '_> {
         {
             options.max_distance = far;
         }
-        self.meshes.with_presented_draws(ray, |draws| {
-            self.cast_with_layers(ray.ray, options, Some(layers), Some((ray, draws)))
+        self.with_presented_view(ray, |current_ray, draws| {
+            self.cast_with_layers(current_ray, options, Some(layers), Some((ray, draws)))
         })?
+    }
+
+    fn with_presented_view<T>(
+        &self,
+        ray: PresentedRay3d,
+        query: impl FnOnce(Ray3d, Option<&[PresentedMeshDraw]>) -> T,
+    ) -> Option<T> {
+        let current = self
+            .origin
+            .as_ref()
+            .map_or([0.0; 3], |origin| origin.accumulated_offset);
+        if ray.presentation.submission_id.is_some() {
+            self.meshes.with_presented_draws(ray, |draws, presented| {
+                Some(query(
+                    ray.ray_in_world_origin(presented, current)?,
+                    Some(draws),
+                ))
+            })?
+        } else {
+            let presented = self.pointer.world_origin_offset(ray)?;
+            Some(query(ray.ray_in_world_origin(presented, current)?, None))
+        }
     }
 
     fn cast_with_layers(
@@ -113,10 +140,7 @@ impl RayPickQuery3d<'_, '_> {
         ray: Ray3d,
         options: RayPick3d,
         layers: Option<RenderLayers>,
-        presented: Option<(
-            PresentedRay3d,
-            Option<&[nara_render_core::scene3d::PresentedMeshDraw]>,
-        )>,
+        presented: Option<(PresentedRay3d, Option<&[PresentedMeshDraw]>)>,
     ) -> Option<RayPickHit3d> {
         if !options.max_distance.is_finite() || options.max_distance < 0.0 {
             return None;
@@ -155,18 +179,23 @@ impl RayPickQuery3d<'_, '_> {
     #[must_use]
     pub fn occluder_distance(&self, ray: PresentedRay3d, layers: RenderLayers) -> Option<f32> {
         let far = ray.far_distance.unwrap_or(f32::MAX);
-        self.meshes.with_presented_draws(ray, |draws| {
+        self.with_presented_view(ray, |current_ray, draws| {
             #[cfg(feature = "physics")]
             {
-                let solid = self.collider_occluder_distance(ray.ray, far, layers);
+                let solid = self.collider_occluder_distance(current_ray, far, layers);
                 self.meshes
-                    .occluder_distance(ray.ray, solid.unwrap_or(far), layers, Some((ray, draws)))
+                    .occluder_distance(
+                        current_ray,
+                        solid.unwrap_or(far),
+                        layers,
+                        Some((ray, draws)),
+                    )
                     .or(solid)
             }
             #[cfg(not(feature = "physics"))]
             {
                 self.meshes
-                    .occluder_distance(ray.ray, far, layers, Some((ray, draws)))
+                    .occluder_distance(current_ray, far, layers, Some((ray, draws)))
             }
         })?
     }
@@ -302,6 +331,10 @@ impl Plugin for RayPick3dPlugin {
             .init_resource::<StaleWindows>()?
             .init_resource::<PointerRoutes>()?
             .add_message::<PointerPickEvent3d>()?
+            .add_systems(
+                WorldOriginRebase,
+                rebase_pointer_routes.in_set(WorldOriginRebaseSet),
+            )?
             .add_systems(
                 First,
                 (

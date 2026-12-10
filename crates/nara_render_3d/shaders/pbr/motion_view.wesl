@@ -3,7 +3,7 @@ struct nara_motion_view_data {
     previous_clip: mat4x4f,
     sky_from_clip: mat4x4f,
     surface_from_clip: mat4x4f,
-    previous_origin: vec4f,
+    previous_material_origin: vec4f,
     previous_wind: vec4f,
     previous_wind_motion: vec4f,
     previous_wind_uv: vec4f,

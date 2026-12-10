@@ -1,6 +1,5 @@
 use std::ops::Range;
 
-use nara_core::Vec3;
 use nara_render_data::ReflectionCaptureMode;
 
 use super::{
@@ -21,7 +20,7 @@ pub(super) struct CaptureProgress {
 
 #[derive(Clone)]
 struct CompletedCapture {
-    origin: Vec3,
+    absolute_origin: [f64; 3],
     cube: SpecularAtlas,
 }
 
@@ -90,14 +89,14 @@ impl IblCache {
             .is_some_and(|state| state.completed.is_some())
     }
 
-    pub(in crate::gpu) fn capture_slot(&self, key: CaptureKey) -> Option<(u32, Vec3)> {
+    pub(in crate::gpu) fn capture_slot(&self, key: CaptureKey) -> Option<(u32, [f64; 3])> {
         let capture = self.recorded.captures.get(&key)?.completed.as_ref()?;
         let entry = self
             .recorded
             .entries
             .iter()
             .find(|entry| entry.key == CacheKey::Capture(key))?;
-        Some((entry.maps.slot, capture.origin))
+        Some((entry.maps.slot, capture.absolute_origin))
     }
 
     pub(in crate::gpu) fn plan_capture(
@@ -253,7 +252,7 @@ impl IblCache {
             .get_mut(&key)
             .expect("recorded capture")
             .completed = Some(CompletedCapture {
-            origin: work.request.origin,
+            absolute_origin: work.request.absolute_origin,
             cube,
         });
         Ok(())

@@ -306,6 +306,7 @@ impl<'a> RenderFrameBuilder<'a> {
                 image_input_packets: Arc::default(),
                 world_canvas,
                 captured_time: self.views.captured_time(),
+                world_origin_offset: self.views.world_origin_offset,
             }));
         }
         let dependencies = self.dependencies.into_iter().map(|mut dependency| {

@@ -14,7 +14,7 @@ pub use shake::CameraShake3dState;
 #[cfg(feature = "physics")]
 pub use spring_arm::SpringArmCollision3d;
 pub use spring_arm::SpringArmState3d;
-use virtual_camera::advance_brains;
+use virtual_camera::{CameraBlendTiming3d, advance_brains, discard_brain_timing, rebase_brain};
 pub use virtual_camera::{CameraBrain3d, VirtualCamera3d};
 
 use std::f32::consts::FRAC_PI_2;
@@ -26,19 +26,23 @@ use nara_app::{
 use nara_core::{Quat, Vec3};
 use nara_ecs::{
     ChildOf, Commands, Component, DetectChangesMut, Entity, Has, IntoScheduleConfigs, Or, Query,
-    Res, ResMut, SystemParam, With, Without,
+    Res, ResMut, SystemParam, With, Without, World,
     bevy_ecs::{self, query::QueryData, schedule::common_conditions::any_match_filter},
 };
 use nara_input::{INPUT_PLUGIN_ID, InputFrame, InputWindowId};
 use nara_scene::spatial::{
     GlobalTransform3d, InheritedVisibility, Transform3d, propagate_spatial_3d,
 };
-use nara_scene::{SceneManager, SceneMember};
+use nara_scene::{
+    SceneManager, SceneMember, WorldOriginRebase, WorldOriginRebaseEvent, WorldOriginRebaseSet,
+};
 use nara_window::{CursorGrabMode, CursorOptions, PrimaryWindowId, Window, WindowId};
 
 use nara_render_core::scene3d::{
     Camera3d, Camera3dExtractSet, CameraShotOverride3d, CameraShotOverrides3d,
 };
+
+use crate::rebase::rebase_query;
 
 /// Installs the stock camera controller systems. Add a single rig alongside [`Camera3d`] on
 /// a scene root. Follow targets may be anywhere in the 3D scene hierarchy.
@@ -67,17 +71,22 @@ impl Plugin for CameraRig3dPlugin {
     fn build(&self, app: &mut App) -> Result<(), PluginError> {
         nara_render_core::scene3d::install_camera3d_extraction(app)?;
         app.register_required_components::<CameraBrain3d, Camera3d>(CAMERA_RIG_3D_PLUGIN_ID)?;
+        app.register_required_components::<CameraBrain3d, CameraBlendTiming3d>(
+            CAMERA_RIG_3D_PLUGIN_ID,
+        )?;
+        app.add_observer(discard_brain_timing)?;
         app.register_required_components::<OrbitCamera3d, OrbitCameraState3d>(
             CAMERA_RIG_3D_PLUGIN_ID,
         )?;
         app.register_required_components::<SpringArm3d, SpringArmState3d>(CAMERA_RIG_3D_PLUGIN_ID)?;
         shake::install(app)?;
-        app.add_systems(
-            CoreStage::Extract,
-            (advance_brains, prepare_overrides)
-                .chain()
-                .in_set(Camera3dExtractSet::PrepareOverrides),
-        )?;
+        app.add_systems(WorldOriginRebase, rebase_rigs.in_set(WorldOriginRebaseSet))?
+            .add_systems(
+                CoreStage::Extract,
+                (advance_brains, prepare_overrides)
+                    .chain()
+                    .in_set(Camera3dExtractSet::PrepareOverrides),
+            )?;
         app.add_systems(
             CoreStage::Extract,
             (
@@ -97,6 +106,29 @@ impl Plugin for CameraRig3dPlugin {
                 .run_if(any_match_filter::<HasRig>),
         )?;
         Ok(())
+    }
+}
+
+fn rebase_rigs(world: &mut World) {
+    let delta = world.resource::<WorldOriginRebaseEvent>().delta;
+    for mut spring in rebase_query::<&mut SpringArmState3d, ()>(world).iter_mut(world) {
+        spring.rebase(delta);
+    }
+    let mut orbits = rebase_query::<
+        (&mut OrbitCamera3d, Option<&mut OrbitCameraState3d>),
+        Without<CameraTarget3d>,
+    >(world);
+    for (mut settings, state) in orbits.iter_mut(world) {
+        if settings.target.is_none() {
+            settings.focus -= delta;
+            if let Some(mut state) = state {
+                state.rebase(delta);
+            }
+        }
+    }
+    let mut brains = rebase_query::<(&mut CameraBrain3d, &mut CameraBlendTiming3d), ()>(world);
+    for (mut brain, mut timing) in brains.iter_mut(world) {
+        rebase_brain(&mut brain, &mut timing, delta);
     }
 }
 

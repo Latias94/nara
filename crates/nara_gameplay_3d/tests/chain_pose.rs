@@ -8,7 +8,10 @@ use nara_gameplay_3d::pose::{
     SpringBone3d, SpringCollider3d,
 };
 use nara_render_data::WorldWind3d;
-use nara_scene::spatial::{ChildOf, GlobalTransform3d, Spatial3dPlugin, Transform3d};
+use nara_scene::{
+    FloatingOrigin3d, WorldOriginOffset3d,
+    spatial::{ChildOf, GlobalTransform3d, Spatial3dPlugin, Transform3d},
+};
 
 fn app() -> App {
     let mut app = App::new();
@@ -202,6 +205,36 @@ fn fabrik_pole_and_weight_use_the_unprocessed_pose_each_frame() {
 }
 
 #[test]
+fn fabrik_world_pole_keeps_its_bend_with_an_entity_relative_target_across_rebase() {
+    let mut app = app();
+    let shift = Vec3::new(4096.0, 0.0, -2048.0);
+    let joints = chain(&mut app, Transform3d::from_translation(shift), 4);
+    let world = app.world_mut().unwrap();
+    let target_entity = world
+        .spawn(Transform3d::from_translation(shift + Vec3::X))
+        .id();
+    let mut solver = FabrikIk3d::new(joints.iter().copied(), Vec3::ZERO);
+    solver.target_entity = Some(target_entity.into());
+    solver.target_offset = Vec3::X * 1.25;
+    solver.pole = Some(IkPole3d::WorldPosition(shift + Vec3::Z * 4.0));
+    world.spawn(solver);
+    tick(&mut app);
+    let before = orientation(&app, joints[0]);
+    assert!((before * Vec3::X).z > 0.1);
+
+    app.world_mut()
+        .unwrap()
+        .spawn((FloatingOrigin3d, Transform3d::from_translation(shift)));
+    tick(&mut app);
+    assert_eq!(
+        app.world().resource::<WorldOriginOffset3d>().last_delta,
+        shift
+    );
+    assert!(position(&app, joints[3]).distance(Vec3::X * 2.25) < 1e-3);
+    assert!(orientation(&app, joints[0]).dot(before).abs() > 1.0 - 1e-6);
+}
+
+#[test]
 fn fabrik_steers_a_bend_at_an_already_reached_target_and_handles_a_collinear_pole() {
     let mut app = app();
     let joints = chain(&mut app, Transform3d::IDENTITY, 4);
@@ -354,6 +387,48 @@ fn springs_droop_in_gravity_deflect_with_world_wind_and_replay_bit_exactly() {
     assert!(normal_tip.y < -0.25, "{normal_tip:?}");
     assert!(normal_tip.z.abs() < 1e-6);
     assert!(windy_tip.z > 0.25, "{windy_tip:?}");
+}
+
+#[test]
+fn nearby_springs_keep_distinct_periodic_wind_phases_at_large_absolute_coordinates() {
+    let sample = |offset| {
+        let mut app = app();
+        app.world_mut()
+            .unwrap()
+            .resource_mut::<WorldOriginOffset3d>()
+            .accumulated_offset = offset;
+        let tips = [1.0, 5.0].map(|x| {
+            let joints = chain(&mut app, Transform3d::from_xyz(x, 0.0, 0.5), 2);
+            app.world_mut().unwrap().spawn(SpringBone3d {
+                gravity: Vec3::ZERO,
+                wind_sensitivity: 2.0,
+                ..SpringBone3d::new(joints.iter().copied())
+            });
+            joints[1]
+        });
+        app.world_mut().unwrap().spawn(WorldWind3d {
+            direction: Vec2::Y,
+            speed: 6.0,
+            gust_strength: 1.0,
+            gust_frequency: 0.0,
+            noise_scale: 32.0,
+            turbulence: 0.3,
+        });
+        for _ in 0..20 {
+            tick(&mut app);
+        }
+        tips.map(|tip| position(&app, tip).z)
+    };
+    let near = sample([0.0; 3]);
+    let far = sample([1_000_000_000.0, 0.0, -1_000_000_000.0]);
+    assert!((near[0] - near[1]).abs() > 0.01, "{near:?}");
+    assert!((far[0] - far[1]).abs() > 0.01, "{far:?}");
+    assert!(
+        far.iter()
+            .zip(near)
+            .all(|(&far, near)| (far - near).abs() < 1e-5),
+        "{far:?} vs {near:?}"
+    );
 }
 
 #[test]
