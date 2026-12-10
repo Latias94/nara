@@ -36,7 +36,6 @@ web-sys = { version = "0.3", optional = true, features = [
     "IdbTransactionMode",
     "MessageEvent",
     "Navigator",
-    "Storage",
     "StorageManager",
     "Window",
     "console",

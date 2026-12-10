@@ -151,23 +151,6 @@ impl ResilientWebSaveBackend {
         self.selected
             .new_operation_id(IndexedDbSaveBackend::new_operation_id)
     }
-
-    /// Explicitly imports the old localStorage save, using the same commit and change hint
-    /// as any other IndexedDB write. A memory session leaves that import available for later.
-    pub async fn import_legacy_local_storage(
-        &self,
-        namespace: &str,
-        key: &SaveSlotKey,
-        operation_id: SaveOperationId,
-    ) -> Result<Option<SaveCommitReceipt>, SaveError> {
-        let LockedBackend::IndexedDb(backend) = &*self.selected else {
-            return Ok(None);
-        };
-        match backend.legacy_import_request(namespace, key, operation_id)? {
-            Some(request) => self.commit(request).await.map(Some),
-            None => Ok(None),
-        }
-    }
 }
 
 impl SaveBackend for ResilientWebSaveBackend {

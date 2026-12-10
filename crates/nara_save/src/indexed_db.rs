@@ -16,9 +16,9 @@ use web_sys::{
 };
 
 use super::{
-    LoadedSaveSlot, MAX_SAVE_BYTES, SaveBackend, SaveCapabilities, SaveCommitReceipt,
-    SaveCommitRequest, SaveDurability, SaveError, SaveFuture, SaveLocation, SaveOperationId,
-    SavePersistence, SaveSlotKey, SaveSlotRecord,
+    LoadedSaveSlot, SaveBackend, SaveCapabilities, SaveCommitReceipt, SaveCommitRequest,
+    SaveDurability, SaveError, SaveFuture, SaveLocation, SaveOperationId, SavePersistence,
+    SaveSlotKey, SaveSlotRecord,
 };
 
 #[cfg(test)]
@@ -63,53 +63,6 @@ impl IndexedDbSaveBackend {
     pub fn new_operation_id(&self) -> Result<SaveOperationId, SaveError> {
         let location = self.location();
         random_bytes(&location).map(|bytes| SaveOperationId(u128::from_le_bytes(bytes)))
-    }
-
-    /// Explicitly imports the legacy `nara:<namespace>:<slot>.nsav` hex copies. The legacy
-    /// entries remain available. An existing IndexedDB revision, including a tombstone, conflicts.
-    pub async fn import_legacy_local_storage(
-        &self,
-        namespace: &str,
-        key: &SaveSlotKey,
-        operation_id: SaveOperationId,
-    ) -> Result<Option<SaveCommitReceipt>, SaveError> {
-        match self.legacy_import_request(namespace, key, operation_id)? {
-            Some(request) => self.commit(request).await.map(Some),
-            None => Ok(None),
-        }
-    }
-
-    pub(super) fn legacy_import_request(
-        &self,
-        namespace: &str,
-        key: &SaveSlotKey,
-        operation_id: SaveOperationId,
-    ) -> Result<Option<SaveCommitRequest>, SaveError> {
-        let location = self.location();
-        let storage = web_sys::window()
-            .ok_or(SaveError::PermissionDenied)?
-            .local_storage()
-            .map_err(|error| js_error(&location, error))?
-            .ok_or(SaveError::PermissionDenied)?;
-        let read = |suffix| {
-            let key = format!("nara:{namespace}:{}{suffix}", key.as_str());
-            let location = SaveLocation::Slot(key.clone());
-            storage
-                .get_item(&key)
-                .map_err(|error| js_error(&location, error))?
-                .map(|value| {
-                    if let Some(prefix) = value.get(..super::wire::VERSION_PREFIX_BYTES * 2)
-                        && let Some(prefix) = decode_hex(prefix)
-                    {
-                        super::wire::check_version(&prefix)
-                            .map_err(|error| error.at(|| location.clone()))?;
-                    }
-                    decode_hex(&value)
-                        .ok_or_else(|| corrupt(&location, "invalid or oversized legacy NSAV hex"))
-                })
-                .transpose()
-        };
-        SaveCommitRequest::from_legacy(key.clone(), operation_id, read(".nsav"), read(".nsav.bak"))
     }
 
     pub(super) async fn probe(mut self) -> Result<Self, SaveError> {
@@ -859,18 +812,4 @@ fn js_error(location: &SaveLocation, error: JsValue) -> SaveError {
             message: exception.map_or_else(|| format!("{error:?}"), DomException::message),
         },
     }
-}
-
-fn decode_hex(value: &str) -> Option<Vec<u8>> {
-    let (pairs, remainder) = value.as_bytes().as_chunks::<2>();
-    if !remainder.is_empty() || pairs.len() > MAX_SAVE_BYTES {
-        return None;
-    }
-    pairs
-        .iter()
-        .map(|pair| {
-            let [high, low] = pair.map(|digit| char::from(digit).to_digit(16));
-            Some(((high? << 4) | low?) as u8)
-        })
-        .collect()
 }

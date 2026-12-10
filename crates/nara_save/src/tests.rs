@@ -92,7 +92,7 @@ fn damaged_primary_preserves_the_last_usable_backup() {
         block_on(reopened.inspect_operation_async(&key, receipt.operation_id)).unwrap(),
         Some(receipt)
     );
-    assert!(!directory.join("slot.nsav.bak").exists());
+    assert_eq!(fs::read_dir(&directory).unwrap().count(), 2);
 }
 
 #[test]
@@ -436,7 +436,7 @@ fn rejects_header_damage_before_migration_and_never_resets_metadata() {
 }
 
 #[test]
-fn unknown_wire_version_blocks_backup_load_export_and_legacy_import() {
+fn unknown_wire_version_blocks_backup_load_migration_and_export() {
     let temp = tempfile::tempdir().unwrap();
     let store = Store::in_dir(temp.path());
     let key = SaveSlotKey::new("slot").unwrap();
@@ -462,19 +462,6 @@ fn unknown_wire_version_blocks_backup_load_export_and_legacy_import() {
         block_on(store.export_async(&key)),
         Err(SaveError::UnsupportedFormatVersion(9))
     ));
-
-    let legacy = SaveSlotKey::new("legacy").unwrap();
-    fs::write(temp.path().join("legacy.nsav"), b"NSAV\x09\0").unwrap();
-    fs::write(
-        temp.path().join("legacy.nsav.bak"),
-        Store::encode_snapshot(&value).unwrap(),
-    )
-    .unwrap();
-    assert!(matches!(
-        store.backend().import_legacy(&legacy, SaveOperationId(3)),
-        Err(SaveError::UnsupportedFormatVersion(9))
-    ));
-    assert!(!slot_path(&store, "legacy", ".slot.nsav").exists());
 }
 
 #[test]
@@ -505,86 +492,6 @@ fn caps_snapshot_size_before_touching_storage_and_bounds_container_reads() {
         store.load::<Blob>("slot"),
         Err(SaveError::Corrupt { .. })
     ));
-}
-
-#[test]
-fn legacy_pair_import_is_explicit_and_preserves_originals_on_failure() {
-    let temp = tempfile::tempdir().unwrap();
-    let store = Store::in_dir(temp.path());
-    let key = SaveSlotKey::new("slot").unwrap();
-    let path = slot_path(&store, "slot", ".slot.nsav");
-    let primary = Store::encode_snapshot(&Progress { checkpoint: 2 }).unwrap();
-    let backup = Store::encode_snapshot(&Progress { checkpoint: 1 }).unwrap();
-    let legacy_primary = temp.path().join("slot.sav");
-    let legacy_backup = temp.path().join("slot.sav.bak");
-    fs::write(&legacy_primary, &primary).unwrap();
-    fs::write(&legacy_backup, &backup).unwrap();
-    assert!(matches!(
-        store.load::<Progress>("slot"),
-        Err(SaveError::NotFound(_))
-    ));
-
-    fs::create_dir(&path).unwrap();
-    let operation = SaveOperationId(1);
-    assert!(
-        matches!(store.backend().import_legacy(&key, operation), Err(SaveError::UnsafePath(entry)) if entry == path)
-    );
-    assert_eq!(fs::read(&legacy_primary).unwrap(), primary);
-    assert_eq!(fs::read(&legacy_backup).unwrap(), backup);
-    fs::remove_dir(&path).unwrap();
-
-    let receipt = store
-        .backend()
-        .import_legacy(&key, operation)
-        .unwrap()
-        .unwrap();
-    let loaded = block_on(store.backend().load_slot(&key)).unwrap().unwrap();
-    assert_eq!(loaded.primary(), Some(primary.as_slice()));
-    assert_eq!(loaded.backup(), Some(backup.as_slice()));
-    assert_eq!(
-        block_on(store.inspect_operation_async(&key, operation)).unwrap(),
-        Some(receipt)
-    );
-    assert!(
-        matches!(store.backend().import_legacy(&key, SaveOperationId(2)), Err(SaveError::Conflict { current_revision: Some(current) }) if current == receipt.revision)
-    );
-    assert_eq!(fs::read(legacy_primary).unwrap(), primary);
-    assert_eq!(fs::read(legacy_backup).unwrap(), backup);
-}
-
-#[test]
-fn corrupt_magic_or_truncated_legacy_primary_recovers_without_overwriting_sources() {
-    for damaged in [b"BAD!".as_slice(), b"NSAV".as_slice()] {
-        let temp = tempfile::tempdir().unwrap();
-        let store = Store::in_dir(temp.path());
-        let key = SaveSlotKey::new("slot").unwrap();
-        let primary_path = temp.path().join("slot.nsav");
-        let backup_path = temp.path().join("slot.nsav.bak");
-        fs::write(&primary_path, damaged).unwrap();
-        assert!(matches!(
-            store.load::<Progress>("slot"),
-            Err(SaveError::LegacyImportRequired(_))
-        ));
-        assert!(matches!(
-            store.save("slot", &Progress { checkpoint: 3 }),
-            Err(SaveError::LegacyImportRequired(_))
-        ));
-        assert!(matches!(
-            store.backend().import_legacy(&key, SaveOperationId(1)),
-            Err(SaveError::Corrupt { .. })
-        ));
-        assert_eq!(fs::read(&primary_path).unwrap(), damaged);
-        let backup = Store::encode_snapshot(&Progress { checkpoint: 1 }).unwrap();
-        fs::write(&backup_path, &backup).unwrap();
-        store
-            .backend()
-            .import_legacy(&key, SaveOperationId(2))
-            .unwrap()
-            .unwrap();
-        assert_eq!(fs::read(backup_path).unwrap(), backup);
-        assert_eq!(fs::read(primary_path).unwrap(), damaged);
-        assert_eq!(store.load::<Progress>("slot").unwrap().checkpoint, 1);
-    }
 }
 
 #[test]
@@ -714,7 +621,7 @@ fn concurrent_creator_flushes_visible_ancestors_before_strict_acknowledgement() 
 
 #[cfg(unix)]
 #[test]
-fn lost_strict_import_receipt_requires_successful_sync_under_slot_lock() {
+fn lost_strict_receipt_requires_successful_sync_under_slot_lock() {
     use std::sync::{Arc, atomic::AtomicUsize};
 
     let temp = tempfile::tempdir().unwrap();
@@ -724,15 +631,11 @@ fn lost_strict_import_receipt_requires_successful_sync_under_slot_lock() {
         remaining: Arc::new(AtomicUsize::new(2)),
     });
     let store = SaveStore::with_backend(backend);
-    let primary = temp.path().join("slot.nsav");
-    let backup = temp.path().join("slot.nsav.bak");
-    let bytes = Store::encode_snapshot(&Progress { checkpoint: 1 }).unwrap();
-    fs::write(&primary, b"NSAV").unwrap();
-    fs::write(&backup, &bytes).unwrap();
     let key = SaveSlotKey::new("slot").unwrap();
     let operation = SaveOperationId(42);
+    let snapshot = Progress { checkpoint: 1 };
     assert!(
-        matches!(store.backend().import_legacy(&key, operation), Err(SaveError::Indeterminate { operation_id }) if operation_id == operation)
+        matches!(block_on(store.commit_async(&key, None, operation, &snapshot)), Err(SaveError::Indeterminate { operation_id }) if operation_id == operation)
     );
     assert!(
         matches!(block_on(store.recover_commit_async(&key, None, operation)), Err(SaveError::Indeterminate { operation_id }) if operation_id == operation)
@@ -741,8 +644,9 @@ fn lost_strict_import_receipt_requires_successful_sync_under_slot_lock() {
     assert_eq!(receipt.operation_id, operation);
     assert_eq!(receipt.durability, SaveDurability::Strict);
     assert_eq!(receipt.revision.revision, 1);
-    assert_eq!(fs::read(primary).unwrap(), b"NSAV");
-    assert_eq!(fs::read(backup).unwrap(), bytes);
+    let loaded = block_on(store.load_async::<Progress>(&key)).unwrap();
+    assert_eq!(loaded.revision, Some(receipt.revision));
+    assert_eq!(loaded.value, Some(snapshot));
 }
 
 #[cfg(unix)]
@@ -1156,31 +1060,6 @@ fn ancestor_sync_does_not_open_directories_above_storage_root() {
         .unwrap();
     assert_eq!(receipt.durability, SaveDurability::Strict);
     assert_eq!(calls.load(Ordering::Relaxed), 1);
-}
-
-#[test]
-fn oversized_future_legacy_primary_does_not_roll_back_to_backup() {
-    let temp = tempfile::tempdir().unwrap();
-    let primary = temp.path().join("slot.nsav");
-    fs::write(&primary, b"NSAV\x09\0").unwrap();
-    fs::OpenOptions::new()
-        .write(true)
-        .open(primary)
-        .unwrap()
-        .set_len(MAX_SAVE_BYTES as u64 + 1)
-        .unwrap();
-    fs::write(
-        temp.path().join("slot.nsav.bak"),
-        Store::encode_snapshot(&Progress { checkpoint: 1 }).unwrap(),
-    )
-    .unwrap();
-    let store = Store::in_dir(temp.path());
-    assert!(matches!(
-        store
-            .backend()
-            .import_legacy(&SaveSlotKey::new("slot").unwrap(), SaveOperationId(12)),
-        Err(SaveError::UnsupportedFormatVersion(9))
-    ));
 }
 
 #[test]

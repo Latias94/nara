@@ -134,7 +134,8 @@ pub struct SaveCommitRequest {
     pub expected_revision: Option<SaveRevision>,
     pub operation_id: SaveOperationId,
     pub mutation: SaveMutation,
-    initial_backup: Option<Vec<u8>>,
+    /// The verified source snapshot to keep as the backup after a typed schema migration.
+    migration_evidence: Option<record::MigrationEvidence>,
     validate_previous: Option<fn(&wire::SaveFile<'_>) -> bool>,
 }
 
@@ -204,8 +205,6 @@ pub enum SaveError {
     UserDataDirectoryUnavailable,
     #[error("save at {0} does not exist")]
     NotFound(SaveLocation),
-    #[error("legacy save at {0} requires explicit import")]
-    LegacyImportRequired(SaveLocation),
     #[error("save revision conflict (current: {current_revision:?})")]
     Conflict {
         current_revision: Option<SaveRevision>,
