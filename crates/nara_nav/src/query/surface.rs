@@ -5,7 +5,9 @@ use glam::{DVec2, DVec3, Vec3Swizzles};
 use nara_core::Vec3;
 use rstar::AABB;
 
-use super::{NavMeshQuery, NavQueryFilter, Projection, SurfaceQuery, SurfaceTriangle};
+use super::{
+    NavMeshQuery, NavQueryFilter, Projection, SurfaceIndex, SurfaceQuery, SurfaceTriangle,
+};
 
 /// The first boundary of a connected walkable surface along an XZ segment.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -229,6 +231,18 @@ impl SurfaceQuery {
         point: DVec3,
         filter: &NavQueryFilter,
     ) -> Option<Projection> {
+        self.asset
+            .surface_index()
+            .vertical_projection(point, |id| self.walkable(id, filter))
+    }
+}
+
+impl SurfaceIndex {
+    pub(crate) fn vertical_projection(
+        &self,
+        point: DVec3,
+        walkable: impl Fn(u32) -> bool,
+    ) -> Option<Projection> {
         if !point.is_finite() {
             return None;
         }
@@ -239,12 +253,7 @@ impl SurfaceQuery {
             [point.x + tolerance, f64::MAX, point.z + tolerance],
         );
         let mut best = None;
-        for face in self
-            .asset
-            .surface_index()
-            .0
-            .locate_in_envelope_intersecting(envelope)
-        {
+        for face in self.0.locate_in_envelope_intersecting(envelope) {
             let xz = point.xz();
             if face
                 .sides()
@@ -256,7 +265,7 @@ impl SurfaceQuery {
             let surface = face.surface_point(xz);
             let rank = (
                 surface.distance_squared(point),
-                !self.walkable(face.index, filter),
+                !walkable(face.index),
                 face.index,
             );
             if best.as_ref().is_none_or(|(current, _)| rank < *current) {
@@ -271,7 +280,9 @@ impl SurfaceQuery {
         }
         best.map(|(_, projection)| projection)
     }
+}
 
+impl SurfaceQuery {
     fn trace(&self, start: Projection, end: DVec2, filter: &NavQueryFilter) -> (f64, Projection) {
         let origin = start.position.xz();
         let tolerance = 64.0 * f64::EPSILON * origin.abs().max(end.abs()).max_element().max(1.0);
@@ -322,12 +333,12 @@ impl SurfaceQuery {
 }
 
 impl SurfaceTriangle {
-    fn sides(&self) -> [(DVec2, DVec2); 3] {
+    pub(crate) fn sides(&self) -> [(DVec2, DVec2); 3] {
         let [a, b, c] = self.xz();
         [(a, b - a), (b, c - b), (c, a - c)]
     }
 
-    fn surface_point(&self, xz: DVec2) -> DVec3 {
+    pub(crate) fn surface_point(&self, xz: DVec2) -> DVec3 {
         let [a, b, c] = self.points;
         let [ab, ac] = [(b - a).xz(), (c - a).xz()];
         let offset = xz - a.xz();
@@ -360,7 +371,7 @@ impl SurfaceTriangle {
     }
 }
 
-fn signed_distance(start: DVec2, edge: DVec2, point: DVec2) -> f64 {
+pub(crate) fn signed_distance(start: DVec2, edge: DVec2, point: DVec2) -> f64 {
     edge.perp_dot(point - start) / edge.length()
 }
 

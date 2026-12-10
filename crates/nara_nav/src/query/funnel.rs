@@ -3,12 +3,25 @@ use std::collections::VecDeque;
 use glam::{DVec2, DVec3, Vec3Swizzles};
 use nara_core::Vec3;
 
-use super::NavMeshAsset;
-
 #[derive(Clone, Copy)]
 struct Corner {
     position: DVec3,
     portal: usize,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct PortalEdge {
+    pub(crate) outgoing: [DVec3; 2],
+    pub(crate) incoming: [DVec3; 2],
+}
+
+impl PortalEdge {
+    pub(crate) fn shared(points: [DVec3; 2]) -> Self {
+        Self {
+            outgoing: points,
+            incoming: points,
+        }
+    }
 }
 
 fn turn(origin: Corner, side: Corner, candidate: DVec3) -> f64 {
@@ -17,17 +30,47 @@ fn turn(origin: Corner, side: Corner, candidate: DVec3) -> f64 {
         .perp_dot((candidate - origin.position).xz())
 }
 
-pub(super) fn pull(
-    asset: &NavMeshAsset,
-    corridor: &[[u32; 2]],
-    start: DVec3,
-    goal: DVec3,
-) -> Vec<Vec3> {
+pub(crate) fn pull(corridor: &[PortalEdge], start: DVec3, goal: DVec3) -> Vec<Vec3> {
+    let mut points = vec![start.as_vec3()];
+    let mut first = 0;
+    let mut from = start;
+    for (index, portal) in corridor.iter().enumerate() {
+        if portal
+            .outgoing
+            .into_iter()
+            .zip(portal.incoming)
+            .all(|(from, to)| {
+                let scale = from.abs().max(to.abs()).max_element().max(1.0);
+                from.distance(to) <= REL_EPS * scale
+            })
+        {
+            continue;
+        }
+        let outgoing = portal.outgoing[0].midpoint(portal.outgoing[1]);
+        let incoming = portal.incoming[0].midpoint(portal.incoming[1]);
+        points.extend(
+            pull_chunk(&corridor[first..index], from, outgoing)
+                .into_iter()
+                .skip(1),
+        );
+        points.push(incoming.as_vec3());
+        first = index + 1;
+        from = incoming;
+    }
+    points.extend(
+        pull_chunk(&corridor[first..], from, goal)
+            .into_iter()
+            .skip(1),
+    );
+    points.dedup();
+    points
+}
+
+fn pull_chunk(corridor: &[PortalEdge], start: DVec3, goal: DVec3) -> Vec<Vec3> {
     // Projection onto a crease can select either incident triangle. A portal already
     // occupied by an endpoint places no constraint on the next tangent. Test in XYZ
     // so a coincident edge on another floor still participates in the funnel.
-    let on_edge = |point: DVec3, ids: [u32; 2]| {
-        let [a, b] = ids.map(|id| asset.vertices()[id as usize].as_dvec3());
+    let on_edge = |point: DVec3, [a, b]: [DVec3; 2]| {
         let edge = b - a;
         let t = (point - a).dot(edge) / edge.length_squared();
         let eps = REL_EPS * a.abs().max(b.abs()).max(point.abs()).max_element().max(1.0);
@@ -35,23 +78,19 @@ pub(super) fn pull(
     };
     let first = corridor
         .iter()
-        .take_while(|&&ids| on_edge(start, ids))
+        .take_while(|edge| on_edge(start, edge.outgoing))
         .count();
     let corridor = &corridor[first..];
     let last = corridor
         .iter()
         .rev()
-        .take_while(|&&ids| on_edge(goal, ids))
+        .take_while(|edge| on_edge(goal, edge.outgoing))
         .count();
     let corridor = &corridor[..corridor.len() - last];
     let mut portals = Vec::with_capacity(corridor.len() + 2);
-    portals.push([start; 2]);
-    portals.extend(
-        corridor
-            .iter()
-            .map(|pair| pair.map(|id| asset.vertices()[id as usize].as_dvec3())),
-    );
-    portals.push([goal; 2]);
+    portals.push(PortalEdge::shared([start; 2]));
+    portals.extend_from_slice(corridor);
+    portals.push(PortalEdge::shared([goal; 2]));
 
     let mut apex = Corner {
         position: start,
@@ -59,15 +98,15 @@ pub(super) fn pull(
     };
     let mut corners = vec![apex];
     let (mut left, mut right) = (VecDeque::new(), VecDeque::new());
-    for (index, ids) in corridor.iter().enumerate() {
-        for (side, &vertex) in ids.iter().enumerate() {
+    for (index, edge) in corridor.iter().enumerate() {
+        for (side, &position) in edge.outgoing.iter().enumerate() {
             // Successive portals of a triangle share one vertex. Only the new vertex
             // extends a hull. Keep the first portal index of each continuous corner.
-            if index != 0 && corridor[index - 1][side] == vertex {
+            if index != 0 && corridor[index - 1].outgoing[side] == position {
                 continue;
             }
             let next = Corner {
-                position: portals[index + 1][side],
+                position,
                 portal: index + 1,
             };
             if side == 0 {
@@ -90,6 +129,31 @@ pub(super) fn pull(
     }
     points.push(goal.as_vec3());
     points.dedup();
+    let mut count = 0;
+    for index in 0..points.len() {
+        let next = points[index];
+        while count >= 2 {
+            let before = points[count - 2].as_dvec3();
+            let current = points[count - 1].as_dvec3();
+            let after = next.as_dvec3();
+            let span = after - before;
+            let scale = before
+                .abs()
+                .max(current.abs())
+                .max(after.abs())
+                .max_element();
+            let on_segment = (current - before).cross(span).length()
+                <= REL_EPS * scale.max(1.0) * span.length()
+                && (current - before).dot(current - after) <= 0.0;
+            if !on_segment {
+                break;
+            }
+            count -= 1;
+        }
+        points[count] = next;
+        count += 1;
+    }
+    points.truncate(count);
     points
 }
 
@@ -126,8 +190,10 @@ fn extend_hull(
     }
 }
 
-fn append_midpoints(points: &mut Vec<Vec3>, portals: &[[DVec3; 2]], end: DVec3) {
-    points.extend(portals.iter().map(|[a, b]| ((a + b) * 0.5).as_vec3()));
+fn append_midpoints(points: &mut Vec<Vec3>, portals: &[PortalEdge], end: DVec3) {
+    for portal in portals {
+        points.push(portal.outgoing[0].midpoint(portal.outgoing[1]).as_vec3());
+    }
     points.push(end.as_vec3());
 }
 
@@ -136,7 +202,7 @@ fn append_midpoints(points: &mut Vec<Vec3>, portals: &[[DVec3; 2]], end: DVec3) 
 fn append_segment(
     points: &mut Vec<Vec3>,
     samples: &mut Vec<DVec3>,
-    portals: &[[DVec3; 2]],
+    portals: &[PortalEdge],
     from: Corner,
     to: Corner,
 ) {
@@ -146,7 +212,8 @@ fn append_segment(
     samples.clear();
     samples.push(from.position);
     let mut progress = 0.0;
-    for &[left, right] in crossed {
+    for &portal in crossed {
+        let [left, right] = portal.outgoing;
         let Some((along, edge_t)) = crossing(origin, direction, left.xz(), right.xz(), progress)
         else {
             // A folded projection or a rounded boundary endpoint has no ordered XZ chord.
@@ -186,7 +253,7 @@ const REL_EPS: f64 = 64.0 * f64::EPSILON;
 
 /// Parameters on the ray segment and the portal. For travel along an edge, use the first
 /// crossing that preserves corridor order. The tolerance is dimensionless in both parameters.
-fn crossing(
+pub(crate) fn crossing(
     origin: DVec2,
     direction: DVec2,
     left: DVec2,

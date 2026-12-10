@@ -8,7 +8,7 @@ use crate::{NavAreaMask, NavPath3d};
 pub(crate) mod orca;
 mod planner;
 pub(crate) use planner::nonnegative;
-mod pose;
+pub(crate) mod pose;
 mod simulation;
 pub(crate) use simulation::update;
 
@@ -16,15 +16,20 @@ pub(crate) use simulation::update;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, SystemSet)]
 pub struct NavUpdateSet;
 
-/// A vertical cylinder rising from the obstacle's world-space `Transform3d` origin.
-/// Dimensions use scene units. Moving obstacles contribute their measured motion to avoidance.
+/// An obstacle participating in avoidance and, when `carve` is set, mesh updates.
 #[derive(Clone, Copy, Debug, PartialEq, Component)]
 pub struct NavObstacle3d {
+    /// Base-anchored cylinder radius used by standalone mesh navigation.
     pub radius: f32,
+    /// Base-anchored cylinder height used by standalone mesh navigation.
     pub height: f32,
-    /// Blocks whole triangles intersected by the cylinder. Smaller triangles give finer carves.
+    /// Enables carving. A tiled baker receives the shape and its world transform.
     pub carve: bool,
     pub enabled: bool,
+    /// Centered, local-space shape used by tiled navigation.
+    pub shape: crate::NavObstacleShape3d,
+    /// Additional world-space expansion around the shape when tracking dirty tiles.
+    pub padding: f32,
 }
 
 impl Default for NavObstacle3d {
@@ -34,6 +39,8 @@ impl Default for NavObstacle3d {
             height: 1.75,
             carve: false,
             enabled: true,
+            shape: crate::NavObstacleShape3d::default(),
+            padding: 0.0,
         }
     }
 }
@@ -80,6 +87,7 @@ pub struct NavAgent3d {
     target: Option<Vec3>,
     plan: Option<PlanStamp>,
     partial: bool,
+    unreachable: bool,
     traversing_link: bool,
     velocity: Vec3,
     desired_velocity: Vec3,
@@ -88,7 +96,8 @@ pub struct NavAgent3d {
 #[derive(Debug)]
 struct PlanStamp {
     revision: Arc<()>,
-    carve_revision: Arc<()>,
+    surface_revision: Arc<()>,
+    tiled: bool,
     has_mesh: bool,
     area_mask: NavAreaMask,
     max_snap_distance: f32,
@@ -117,6 +126,7 @@ impl Default for NavAgent3d {
             target: None,
             plan: None,
             partial: false,
+            unreachable: false,
             traversing_link: false,
             velocity: Vec3::ZERO,
             desired_velocity: Vec3::ZERO,
@@ -191,6 +201,17 @@ impl NavAgent3d {
         self.partial
     }
 
+    /// Whether the last tiled plan found the target unreachable on the published mesh.
+    #[must_use]
+    pub fn is_unreachable(&self) -> bool {
+        self.unreachable
+    }
+
+    #[must_use]
+    pub fn tile_corridor(&self) -> &[crate::NavTileRevision] {
+        self.path.as_ref().map_or(&[], NavPath3d::tile_corridor)
+    }
+
     /// Distance along the remaining waypoints from a world-space position.
     #[must_use]
     pub fn remaining_distance(&self, position: Vec3) -> f32 {
@@ -213,6 +234,7 @@ impl NavAgent3d {
         self.path = None;
         self.next = 0;
         self.partial = false;
+        self.unreachable = false;
         self.traversing_link = false;
     }
 

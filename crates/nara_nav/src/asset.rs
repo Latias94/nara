@@ -172,6 +172,15 @@ impl NavMeshAsset {
         Ok(self)
     }
 
+    /// Assigns per-triangle areas and their cooked traversal costs without off-mesh links.
+    pub fn with_areas(
+        self,
+        triangle_areas: Vec<NavAreaId>,
+        area_costs: [f32; AREA_COUNT],
+    ) -> Result<Self, NavMeshError> {
+        self.with_navigation(triangle_areas, area_costs, Vec::new())
+    }
+
     #[must_use]
     pub fn vertices(&self) -> &[Vec3] {
         &self.vertices

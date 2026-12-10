@@ -8,7 +8,7 @@ description = "Cooked three-dimensional navigation meshes and steering for Nara.
 
 [dependencies]
 glam.workspace = true
-nara_app.workspace = true
+nara_app = { workspace = true, features = ["tasks"] }
 nara_asset = { workspace = true, features = ["runtime"] }
 nara_core.workspace = true
 nara_ecs.workspace = true

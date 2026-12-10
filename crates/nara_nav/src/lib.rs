@@ -4,6 +4,7 @@
 //! product with [`NavMeshQuery::refresh_from_assets`] to follow asset reloads. Use
 //! [`NavAgent3d::autonomous`] to drive a transform, or control a waypoint cursor manually
 //! with [`NavAgent3d::set_path`] and [`NavAgent3d::advance`].
+//! Install [`TiledNavMesh3dPlugin`] to steer on a tiled surface with streamed tile updates.
 
 mod asset;
 #[cfg(feature = "nav-bake")]
@@ -12,11 +13,14 @@ mod query;
 mod query2d;
 mod steering;
 mod steering2d;
+mod tiled;
 
 pub use asset::{
     NavMesh2dAsset, NavMeshAsset, NavMeshDimension, NavMeshError, OffMeshLink2d,
     validate_cooked_nav_mesh,
 };
+#[cfg(feature = "nav-bake")]
+pub use bake::RerecastTileBaker;
 pub use query::{
     NavAreaId, NavAreaMask, NavMeshQuery, NavPath3d, NavPathLink, NavPathResult, NavQueryError,
     NavQueryFilter, NavRaycastHit, NavRaycastOutcome, NavReachability, OffMeshLink3d,
@@ -27,6 +31,12 @@ pub use query2d::{
 };
 pub use steering::{NavAgent3d, NavObstacle3d, NavUpdateSet};
 pub use steering2d::{Nav2dUpdateSet, NavAgent2d, NavObstacle2d};
+pub use tiled::{
+    DirtyNavTiles, NavMeshTile3d, NavObstacleShape3d, NavTileBakeError, NavTileBakeFocus,
+    NavTileBakeRequest, NavTileBaker, NavTileBounds, NavTileConfig, NavTileCoord, NavTileError,
+    NavTileObstacle, NavTilePortalEdge, NavTileRevision, TiledNavMesh3d, TiledNavMesh3dPlugin,
+    TiledNavMeshStats, TiledNavRaycastHit, TiledNavRaycastOutcome,
+};
 
 use nara_app::{
     App, CoreStage, FixedUpdateSet, Plugin, PluginCategory, PluginDeclaration, PluginError,
@@ -50,24 +60,38 @@ impl Plugin for Nav3dPlugin {
     }
 
     fn build(&self, app: &mut App) -> Result<(), PluginError> {
+        app.register_required_components::<NavObstacle3d, nara_scene::spatial::Transform3d>(
+            Nav3dPlugin::declaration().id,
+        )?;
         app.register_asset_loader(NavMeshLoader)?
             .init_resource::<NavMeshQuery>()?
-            .configure_sets(
-                CoreStage::FixedUpdate,
-                NavUpdateSet.in_set(FixedUpdateSet::Simulate),
-            )?
             .add_systems(
                 CoreStage::TaskUpdate,
                 query::refresh_bound_mesh.after(AssetLoadSet::Publish),
             )?
             .add_systems(
                 CoreStage::FixedUpdate,
-                (query::refresh_bound_mesh, steering::update)
-                    .chain()
+                query::refresh_bound_mesh
+                    .before(steering::update)
                     .in_set(NavUpdateSet),
             )?;
+        if !app.has_plugin(TiledNavMesh3dPlugin::declaration().id) {
+            install_steering(app)?;
+        }
         Ok(())
     }
+}
+
+fn install_steering(app: &mut App) -> Result<(), PluginError> {
+    app.configure_sets(
+        CoreStage::FixedUpdate,
+        NavUpdateSet.in_set(FixedUpdateSet::Simulate),
+    )?
+    .add_systems(
+        CoreStage::FixedUpdate,
+        steering::update.in_set(NavUpdateSet),
+    )?;
+    Ok(())
 }
 
 struct NavMeshLoader;

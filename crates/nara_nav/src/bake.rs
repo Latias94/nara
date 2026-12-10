@@ -2,11 +2,13 @@
 
 mod scene;
 mod source;
+mod tiled;
 mod two_d;
 
 pub use source::{
     MAX_NAV_RECIPE_SOURCE_BYTES, bake_recipe_with_scene_overrides, register_nav_importers,
 };
+pub use tiled::RerecastTileBaker;
 
 pub use two_d::{
     NavAreaPolygon2d, NavBake2dContour, NavBake2dError, NavBake2dInput, NavBake2dSettings,
@@ -119,6 +121,8 @@ pub enum NavBakeError {
     TooLarge,
     #[error("navigation baking found no walkable triangles")]
     Empty,
+    #[error("navigation tiles need a Recast bake border of at least {minimum} world units")]
+    TileBorder { minimum: f32 },
     #[error("navigation region {0} needs finite, increasing XYZ bounds")]
     InvalidRegionBounds(usize),
     #[error("navigation region {index} has area {area}, outside 0..64")]
@@ -292,33 +296,7 @@ impl NavBakeGeometry {
         self.bake_with_navigation(settings, &[], DEFAULT_AREA_COSTS, Vec::new())
     }
 
-    fn bake_with_navigation(
-        self,
-        settings: NavBakeSettings,
-        regions: &[NavRegion],
-        area_costs: [f32; AREA_COUNT],
-        links: Vec<LinkDeclaration>,
-    ) -> Result<NavMeshAsset, NavBakeError> {
-        let volumes = regions
-            .iter()
-            .enumerate()
-            .map(|(index, region)| region.volume(index))
-            .collect::<Result<Vec<_>, _>>()?;
-        let polygons = self.build_polygons(settings, &volumes)?;
-        let scale = Vec3::new(polygons.cell_size, polygons.cell_height, polygons.cell_size);
-        let origin = Vec3::from_array(polygons.aabb.min.to_array());
-        let vertices = polygons
-            .vertices
-            .iter()
-            .map(|vertex| origin + Vec3::from_array(vertex.as_vec3().to_array()) * scale)
-            .collect();
-        // Recast triangulates the contours with three vertices per polygon. Shared indices
-        // already describe both sides of every portal, including edges between regions.
-        let (faces, _) = polygons.polygons.as_chunks::<3>();
-        bake_faces(vertices, faces, &polygons.areas, area_costs, links)
-    }
-
-    fn build_polygons(
+    pub(super) fn build_polygons(
         self,
         settings: NavBakeSettings,
         regions: &[ConvexVolume],
@@ -341,36 +319,80 @@ impl NavBakeGeometry {
         };
         let config = settings.config(mesh.compute_aabb().ok_or(NavBakeError::Empty)?)?;
         mesh.mark_walkable_triangles(config.walkable_slope_angle);
-        let mut heightfield = HeightfieldBuilder {
-            aabb: config.aabb,
-            cell_size: config.cell_size,
-            cell_height: config.cell_height,
-        }
-        .build()
-        .map_err(recast("heightfield"))?;
-        heightfield
-            .populate_from_trimesh(mesh, config.walkable_height, config.walkable_climb)
-            .map_err(recast("rasterization"))?;
-        let mut compact = heightfield
-            .into_compact(config.walkable_height, config.walkable_climb)
-            .map_err(recast("heightfield compaction"))?;
-        compact.erode_walkable_area(config.walkable_radius);
-        for region in regions {
-            compact.mark_convex_poly_area(region);
-        }
-        compact.build_distance_field();
-        compact
-            .build_regions(0, config.min_region_area, config.merge_region_area)
-            .map_err(recast("regions"))?;
-        compact
-            .build_contours(
-                config.max_simplification_error,
-                config.max_edge_len,
-                config.contour_flags,
-            )
-            .into_polygon_mesh(config.max_vertices_per_polygon)
-            .map_err(recast("polygons"))
+        build_polygons(mesh, config, regions, |_| {})
     }
+
+    fn bake_with_navigation(
+        self,
+        settings: NavBakeSettings,
+        regions: &[NavRegion],
+        area_costs: [f32; AREA_COUNT],
+        links: Vec<LinkDeclaration>,
+    ) -> Result<NavMeshAsset, NavBakeError> {
+        let volumes = regions
+            .iter()
+            .enumerate()
+            .map(|(index, region)| region.volume(index))
+            .collect::<Result<Vec<_>, _>>()?;
+        let polygons = self.build_polygons(settings, &volumes)?;
+        polygon_asset(polygons, area_costs, links)
+    }
+}
+
+fn polygon_asset(
+    polygons: PolygonNavmesh,
+    area_costs: [f32; AREA_COUNT],
+    links: Vec<LinkDeclaration>,
+) -> Result<NavMeshAsset, NavBakeError> {
+    let scale = Vec3::new(polygons.cell_size, polygons.cell_height, polygons.cell_size);
+    let origin = Vec3::from_array(polygons.aabb.min.to_array());
+    let vertices = polygons
+        .vertices
+        .iter()
+        .map(|vertex| origin + Vec3::from_array(vertex.as_vec3().to_array()) * scale)
+        .collect();
+    // Recast triangulates the contours with three vertices per polygon. Shared indices
+    // already describe both sides of every portal, including edges between regions.
+    let (faces, _) = polygons.polygons.as_chunks::<3>();
+    bake_faces(vertices, faces, &polygons.areas, area_costs, links)
+}
+
+fn build_polygons(
+    mesh: TriMesh,
+    config: Config,
+    regions: &[ConvexVolume],
+    carve: impl FnOnce(&mut rerecast::CompactHeightfield),
+) -> Result<PolygonNavmesh, NavBakeError> {
+    let mut heightfield = HeightfieldBuilder {
+        aabb: config.aabb,
+        cell_size: config.cell_size,
+        cell_height: config.cell_height,
+    }
+    .build()
+    .map_err(recast("heightfield"))?;
+    heightfield
+        .populate_from_trimesh(mesh, config.walkable_height, config.walkable_climb)
+        .map_err(recast("rasterization"))?;
+    let mut compact = heightfield
+        .into_compact(config.walkable_height, config.walkable_climb)
+        .map_err(recast("heightfield compaction"))?;
+    carve(&mut compact);
+    compact.erode_walkable_area(config.walkable_radius);
+    for region in regions {
+        compact.mark_convex_poly_area(region);
+    }
+    compact.build_distance_field();
+    compact
+        .build_regions(0, config.min_region_area, config.merge_region_area)
+        .map_err(recast("regions"))?;
+    compact
+        .build_contours(
+            config.max_simplification_error,
+            config.max_edge_len,
+            config.contour_flags,
+        )
+        .into_polygon_mesh(config.max_vertices_per_polygon)
+        .map_err(recast("polygons"))
 }
 
 /// Bakes a standalone heightfield into an NNAV-ready walkable surface.
