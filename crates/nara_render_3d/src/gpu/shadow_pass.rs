@@ -26,7 +26,7 @@ impl DeviceData {
         for (layer, camera) in cameras.iter().enumerate() {
             #[cfg(feature = "debug-draw")]
             context.record_shadow_frustum(
-                camera.world_to_clip,
+                camera.projection.relative_to(nara_core::Vec3::ZERO),
                 nara_core::Color::rgb(1.0, 0.52, 0.14),
             );
             let depth = texture.create_view(&wgpu::TextureViewDescriptor {
@@ -42,7 +42,7 @@ impl DeviceData {
             let cascade = RenderFeature3dShadowCasterView {
                 camera: feature_view,
                 cascade_index: layer,
-                world_to_clip: camera.world_to_clip,
+                projection: camera.projection,
                 resolution: texture.width(),
             };
             let mut gpu = RenderFeature3dPrepare {
@@ -103,7 +103,7 @@ impl DeviceData {
         #[cfg(feature = "debug-draw")]
         for camera in cameras {
             context.record_shadow_frustum(
-                camera.world_to_clip,
+                camera.projection.relative_to(nara_core::Vec3::ZERO),
                 nara_core::Color::rgb(0.28, 0.75, 1.0),
             );
         }

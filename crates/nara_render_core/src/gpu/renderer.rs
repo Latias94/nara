@@ -37,7 +37,8 @@ pub struct RenderInput {
 
 impl RenderInput {
     /// Captures target-wide settings. Registered passes prepare their own data from the world.
-    pub fn capture(world: &World, packet: RenderFramePacket) -> Self {
+    pub fn capture(world: &World, mut packet: RenderFramePacket) -> Self {
+        packet.world_origin_offset = Some(packet.resolve_world_origin(world));
         let clear = world
             .get_resource::<ClearColor>()
             .copied()
@@ -897,12 +898,6 @@ impl Renderer {
         });
         self.resources
             .set_asset_source(world.get_resource::<RuntimeAssetSource>());
-        #[cfg(feature = "scene-3d")]
-        {
-            self.resources.world_origin_offset = world
-                .get_resource::<nara_scene::WorldOriginOffset3d>()
-                .map_or([0.0; 3], |origin| origin.accumulated_offset);
-        }
         self.resources.begin_frame(context.epoch());
         self.passes.begin_frame();
         self.post_process.begin_frame();
@@ -1068,6 +1063,9 @@ impl Renderer {
                 );
             }
             self.context.check_signal(&mut self.error_cursor)?;
+            work.created_buffer_calls = work
+                .created_buffer_calls
+                .saturating_add(context.take_compute_buffer_creations());
             Ok(RenderReport {
                 ticket,
                 submission,

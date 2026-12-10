@@ -77,6 +77,7 @@ pub type ViewDraws = HashMap<RenderViewId, Vec<PresentedMeshDraw>>;
 
 pub struct TargetMeshes {
     stamp: RenderPresentationStamp,
+    world_origin_offset: [f64; 3],
     views: ViewDraws,
     is_live: Box<dyn Fn() -> bool + Send + Sync>,
 }
@@ -85,11 +86,13 @@ impl TargetMeshes {
     /// Captures view geometry with the producer's nonblocking presentation lease check.
     pub fn new(
         stamp: RenderPresentationStamp,
+        world_origin_offset: [f64; 3],
         views: ViewDraws,
         is_live: impl Fn() -> bool + Send + Sync + 'static,
     ) -> Self {
         Self {
             stamp,
+            world_origin_offset,
             views,
             is_live: Box::new(is_live),
         }
@@ -105,18 +108,21 @@ impl TargetMeshes {
 pub struct PresentedMeshes3d(RwLock<HashMap<RenderTarget, TargetMeshes>>);
 
 impl PresentedMeshes3d {
-    /// Reads the submitted geometry only when the view and presentation stamp are current.
+    /// Reads the submitted geometry and its origin only when the view and stamp are current.
     pub fn with_view<T>(
         &self,
         ray: PresentedRay3d,
-        query: impl FnOnce(&[PresentedMeshDraw]) -> T,
+        query: impl FnOnce(&[PresentedMeshDraw], [f64; 3]) -> T,
     ) -> Option<T> {
         let targets = self.0.read().ok()?;
         let target = targets.get(&ray.target)?;
         if target.stamp != ray.presentation || !target.is_live() {
             return None;
         }
-        Some(query(target.views.get(&ray.view)?))
+        Some(query(
+            target.views.get(&ray.view)?,
+            target.world_origin_offset,
+        ))
     }
 
     pub fn publish(&self, target: RenderTarget, capture: TargetMeshes) {

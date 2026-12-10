@@ -73,19 +73,13 @@ struct Candidate<'a> {
 }
 
 impl MeshPicker<'_, '_> {
-    /// Verifies that a submitted view stamp matches the current presented snapshot and runs
-    /// `query` under a single read lock. Unsubmitted rays skip the snapshot lock and pass `None`.
+    /// Reads the geometry and basis of a matching submitted view under a single lock.
     pub(super) fn with_presented_draws<R>(
         &self,
         ray: PresentedRay3d,
-        query: impl FnOnce(Option<&[PresentedMeshDraw]>) -> R,
+        query: impl FnOnce(&[PresentedMeshDraw], [f64; 3]) -> R,
     ) -> Option<R> {
-        if ray.presentation.submission_id.is_none() {
-            return Some(query(None));
-        }
-        self.presented
-            .as_ref()?
-            .with_view(ray, |draws| query(Some(draws)))
+        self.presented.as_ref()?.with_view(ray, query)
     }
 
     /// Uses an inclusive limit and orders equal reported distances by entity.
@@ -140,10 +134,11 @@ impl MeshPicker<'_, '_> {
                     )?,
                 })
             });
-            return self.closest(ray, max_distance, candidates);
+            return self.closest(ray_info.ray, ray.origin(), max_distance, candidates);
         }
         self.closest(
             ray,
+            ray.origin(),
             max_distance,
             self.authored(layers, depth, presented.is_some())
                 .chain(self.authored_instances(layers, depth)),
@@ -267,6 +262,7 @@ impl MeshPicker<'_, '_> {
     fn closest<'a>(
         &self,
         ray: Ray3d,
+        hit_origin: Vec3,
         max_distance: f32,
         meshes: impl Iterator<Item = Candidate<'a>>,
     ) -> Option<RayPickHit3d> {
@@ -306,6 +302,7 @@ impl MeshPicker<'_, '_> {
                 candidate.surface,
                 candidate.transform,
                 ray,
+                hit_origin,
                 distance,
             ) else {
                 continue;
@@ -329,6 +326,7 @@ fn cast_mesh(
     surface: Surface,
     world_from_local: Affine3A,
     ray: Ray3d,
+    hit_origin: Vec3,
     max_distance: f32,
 ) -> Option<RayPickHit3d> {
     if !world_from_local.is_finite() {
@@ -415,7 +413,7 @@ fn cast_mesh(
     }
     let normal = (normal / max_component).normalize().as_vec3();
     let distance = distance.abs();
-    let point = (world_origin + world_direction * distance).as_vec3();
+    let point = (hit_origin.as_dvec3() + world_direction * distance).as_vec3();
     let distance = distance as f32;
     (distance <= max_distance && point.is_finite()).then_some(RayPickHit3d {
         entity,

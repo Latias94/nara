@@ -81,6 +81,7 @@ fn history_is_isolated_and_matches_the_submitted_camera_and_extent() {
         History {
             key,
             clip: Mat4::IDENTITY,
+            basis: [0.0; 3],
         },
     ));
     let target = || RenderTarget::Image(RenderImage2d::allocate_handle().unwrap());
@@ -91,48 +92,74 @@ fn history_is_isolated_and_matches_the_submitted_camera_and_extent() {
     for target in [first, second] {
         let entry = renderer.views.entry((target, id)).or_default();
         entry.history.pending = pending;
-        assert_eq!(entry.history.previous_clip(key), None);
+        assert_eq!(entry.history.previous_clip(key, [0.0; 3]), None);
         entry.history.publish(stamp);
-        assert_eq!(entry.history.previous_clip(key), Some(Mat4::IDENTITY));
         assert_eq!(
-            entry.history.previous_clip(HistoryKey {
-                extent: Extent2d { width: 8, ..extent },
-                ..key
-            }),
-            None
+            entry.history.previous_clip(key, [0.0; 3]),
+            Some(Mat4::IDENTITY)
+        );
+        let delta = nara_core::Vec3::new(8192.25, -450.0, 22.0);
+        assert_eq!(
+            entry
+                .history
+                .previous_clip(key, delta.as_dvec3().to_array()),
+            Some(Mat4::from_translation(delta))
         );
         assert_eq!(
-            entry.history.previous_clip(HistoryKey {
-                samples: MsaaSamples::X4,
-                ..key
-            }),
-            None
-        );
-        assert_eq!(
-            entry.history.previous_clip(HistoryKey {
-                source: RenderFrameSourceGeneration::try_acquire().unwrap(),
-                ..key
-            }),
-            None
-        );
-        assert_eq!(
-            entry.history.previous_clip(HistoryKey {
-                viewport: ViewportRect {
-                    physical_x: 1,
-                    ..key.viewport
+            entry.history.previous_clip(
+                HistoryKey {
+                    extent: Extent2d { width: 8, ..extent },
+                    ..key
                 },
-                ..key
-            }),
+                [0.0; 3],
+            ),
+            None
+        );
+        assert_eq!(
+            entry.history.previous_clip(
+                HistoryKey {
+                    samples: MsaaSamples::X4,
+                    ..key
+                },
+                [0.0; 3],
+            ),
+            None
+        );
+        assert_eq!(
+            entry.history.previous_clip(
+                HistoryKey {
+                    source: RenderFrameSourceGeneration::try_acquire().unwrap(),
+                    ..key
+                },
+                [0.0; 3],
+            ),
+            None
+        );
+        assert_eq!(
+            entry.history.previous_clip(
+                HistoryKey {
+                    viewport: ViewportRect {
+                        physical_x: 1,
+                        ..key.viewport
+                    },
+                    ..key
+                },
+                [0.0; 3],
+            ),
             None
         );
     }
     renderer.reset_history(first, id);
     assert_eq!(
-        renderer.views[&(first, id)].history.previous_clip(key),
+        renderer.views[&(first, id)]
+            .history
+            .previous_clip(key, [0.0; 3]),
         None
     );
     assert_eq!(
-        renderer.views[&(second, id)].history.previous_clip(key),
+        renderer.views[&(second, id)]
+            .history
+            .previous_clip(key, [0.0; 3]),
         Some(Mat4::IDENTITY)
     );
     let entry = renderer.views.get_mut(&(second, id)).unwrap();
@@ -141,7 +168,7 @@ fn history_is_isolated_and_matches_the_submitted_camera_and_extent() {
         frame_index: 2,
         ..stamp
     });
-    assert_eq!(entry.history.previous_clip(key), None);
+    assert_eq!(entry.history.previous_clip(key, [0.0; 3]), None);
 }
 
 #[test]

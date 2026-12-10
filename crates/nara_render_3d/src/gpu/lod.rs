@@ -28,7 +28,7 @@ use super::{reflections::CaptureRequest, scene::Camera};
 #[derive(Default)]
 pub(super) struct LodViews {
     active: Vec<LodView>,
-    pub(super) probes: Vec<CaptureRequest>,
+    pub(super) probes: Vec<(CaptureRequest, Vec3)>,
     targets: HashSet<RenderTarget>,
     complete: bool,
 }
@@ -384,11 +384,11 @@ impl LodFrame {
                 },
             );
         }
-        for probe in &views.probes {
+        for &(probe, origin) in &views.probes {
             if probe.key.1 == entity.id() || !layers.intersects(probe.settings.capture_layers) {
                 continue;
             }
-            let distance = probe.origin.distance(transform.translation());
+            let distance = origin.distance(transform.translation());
             let selected = match select(&self.bands, distance, None, 0.0) {
                 Selection::Level(index) if self.assets.get(index).is_none_or(Option::is_none) => {
                     Selection::Authored

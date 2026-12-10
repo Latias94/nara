@@ -23,7 +23,7 @@ fn cascade_keeps_the_comparison_margin_after_texel_snapping() {
         &[],
         SHADOW_RESOLUTION,
         3.0,
-        Vec3::ZERO,
+        [0.0; 3],
     )
     .unwrap();
     let margin = corners
@@ -56,7 +56,7 @@ fn cascade_depth_span_changes_without_widening_its_texels() {
         &[],
         SHADOW_RESOLUTION,
         3.0,
-        Vec3::ZERO,
+        [0.0; 3],
     )
     .unwrap();
     let extended = fit_cascade(
@@ -65,7 +65,7 @@ fn cascade_depth_span_changes_without_widening_its_texels() {
         &[high_caster],
         SHADOW_RESOLUTION,
         3.0,
-        Vec3::ZERO,
+        [0.0; 3],
     )
     .unwrap();
     assert_eq!(fit.texel_size, extended.texel_size);

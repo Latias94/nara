@@ -8,13 +8,9 @@ use nara_render_core::{
 };
 use nara_scene::spatial::Frustum;
 
-use crate::ShadowConfig3d;
+use crate::{ShadowConfig3d, render_feature::ShadowProjection};
 
-use super::{
-    lighting::ViewLights,
-    pipeline::DEPTH_FORMAT,
-    shadows::{ShadowProjection, projection_margin},
-};
+use super::{lighting::ViewLights, pipeline::DEPTH_FORMAT, shadows::projection_margin};
 
 const MAX_TILES_PER_AXIS: u32 = 8;
 pub(super) const MAX_TILES: u32 = MAX_TILES_PER_AXIS * MAX_TILES_PER_AXIS;

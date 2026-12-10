@@ -11,8 +11,8 @@ use nara_app::{
 };
 use nara_core::{Affine3A, Quat, Vec3};
 use nara_ecs::{
-    Component, Entity, EntityWorldMut, IntoScheduleConfigs, Local, Mut, QueryState, Res, ResMut,
-    Resource, SystemSet, World,
+    Component, Entity, EntityWorldMut, IntoScheduleConfigs, Local, Mut, QueryState, Resource,
+    SystemSet, World,
     bevy_ecs::{
         entity::{EntityHashMap, EntityHashSet},
         entity_disabling::Disabled,
@@ -25,7 +25,7 @@ use nara_physics3d::{
     PhysicsInterpolation, PhysicsPose3d, PhysicsWorld3d, RigidBody3d, Teleport3d, Velocity3d,
 };
 use nara_scene::{
-    SpatialRoots3d, WorldOriginRebase, WorldOriginRebaseEvent, WorldOriginRebaseSet,
+    WorldOriginRebase, WorldOriginRebaseEvent, WorldOriginRebaseSet,
     animation::{AnimationHydrationSet, AnimationSet},
     spatial::{ChildOf, SpatialSet, Transform3d, propagate_spatial_3d},
 };
@@ -267,21 +267,23 @@ impl Plugin for Ragdoll3dPlugin {
     }
 }
 
-fn rebase_ragdoll(
-    event: Res<WorldOriginRebaseEvent>,
-    mut bodies: ResMut<RagdollBodies3d>,
-    mut roots: SpatialRoots3d,
-) {
-    let delta = event.delta;
-    for (&bone, proxy) in &mut bodies.bones {
-        proxy.animated.translation -= delta;
-        if let Some(saved) = &mut proxy.saved
-            && roots.contains(bone)
-        {
-            saved.base.translation -= delta;
-            saved.output.translation -= delta;
+fn rebase_ragdoll(world: &mut World, mut hierarchy: Local<Hierarchy>) {
+    let delta = world.resource::<WorldOriginRebaseEvent>().delta;
+    world.resource_scope(|world, mut bodies: Mut<RagdollBodies3d>| {
+        for (&bone, proxy) in &mut bodies.bones {
+            proxy.animated.root -= delta;
+            if let Some(saved) = &mut proxy.saved
+                && hierarchy.collect(world, bone).is_some()
+                && hierarchy
+                    .ancestors
+                    .iter()
+                    .all(|&ancestor| world.get::<Transform3d>(ancestor).is_none())
+            {
+                saved.base.translation -= delta;
+                saved.output.translation -= delta;
+            }
         }
-    }
+    });
 }
 
 #[derive(Clone, Copy)]
@@ -290,10 +292,30 @@ struct SavedPose {
     output: Transform3d,
 }
 
+#[derive(Clone, Copy)]
+struct AnimatedPose {
+    // Keep the descendant offset independent of the root's rounded world translation.
+    root: Vec3,
+    offset: Vec3,
+    rotation: Quat,
+}
+
+impl AnimatedPose {
+    fn body_pose(self) -> PhysicsPose3d {
+        PhysicsPose3d::new(self.root + self.offset, self.rotation)
+    }
+
+    fn displacement_from(self, previous: Self) -> Vec3 {
+        ((self.root.as_dvec3() - previous.root.as_dvec3())
+            + (self.offset.as_dvec3() - previous.offset.as_dvec3()))
+        .as_vec3()
+    }
+}
+
 struct BoneProxy {
     entity: Entity,
     owner: Entity,
-    animated: PhysicsPose3d,
+    animated: AnimatedPose,
     discontinuity: u64,
     kinematic_velocity: Option<Velocity3d>,
     auto_joint: Option<(Entity, [PhysicsPose3d; 2])>,
@@ -305,7 +327,7 @@ impl BoneProxy {
         let entity = world
             .spawn((
                 input.kind,
-                pose_transform(input.animated),
+                pose_transform(input.animated.body_pose()),
                 PhysicsBodyOwner3d(input.body_owner),
                 Collider3d::from(input.spec.shape),
                 ColliderOffset3d(input.spec.collider_offset),
@@ -327,10 +349,7 @@ impl BoneProxy {
     }
 
     fn synchronize(&mut self, world: &mut World, input: &BodyInput, dt: f32) {
-        let previous = world
-            .resource::<PhysicsWorld3d>()
-            .body_pose(self.entity)
-            .unwrap_or(self.animated);
+        let previous = self.animated;
         let Ok(mut proxy) = world.get_entity_mut(self.entity) else {
             return;
         };
@@ -338,13 +357,19 @@ impl BoneProxy {
         let snapped = self.discontinuity != input.discontinuity;
         let continuous = self.kinematic_velocity.filter(|_| !snapped);
         let velocity = continuous.map_or_else(Velocity3d::default, |last| {
-            if !kinematic && same_pose(self.animated, input.animated) {
+            let displacement = input.animated.displacement_from(previous);
+            let rotation = input.animated.rotation;
+            if !kinematic
+                && displacement == Vec3::ZERO
+                && (rotation == previous.rotation || rotation == -previous.rotation)
+            {
                 // A mode change between animation samples inherits the last completed motion.
                 last
             } else {
                 pose_velocity(
-                    previous,
-                    input.animated,
+                    displacement,
+                    previous.rotation,
+                    rotation,
                     input.spec.collider_offset.translation,
                     dt,
                 )
@@ -357,7 +382,7 @@ impl BoneProxy {
             } else {
                 input.animated
             };
-            update_component(&mut proxy, pose_transform(start));
+            update_component(&mut proxy, pose_transform(start.body_pose()));
             update_component(&mut proxy, velocity);
             if kinematic && snapped {
                 proxy.insert(Teleport3d);
@@ -396,7 +421,7 @@ impl BoneProxy {
             let inverse_rotation = parent.animated.rotation.conjugate();
             let frames = [
                 PhysicsPose3d::new(
-                    inverse_rotation * (self.animated.translation - parent.animated.translation),
+                    inverse_rotation * self.animated.displacement_from(parent.animated),
                     (inverse_rotation * self.animated.rotation).normalize(),
                 ),
                 PhysicsPose3d::IDENTITY,
@@ -427,21 +452,16 @@ fn pose_transform(pose: PhysicsPose3d) -> Transform3d {
     Transform3d::from_translation(pose.translation).with_rotation(pose.rotation)
 }
 
-fn same_pose(a: PhysicsPose3d, b: PhysicsPose3d) -> bool {
-    a.translation == b.translation && (a.rotation == b.rotation || a.rotation == -b.rotation)
-}
-
 fn pose_velocity(
-    previous: PhysicsPose3d,
-    current: PhysicsPose3d,
+    translation: Vec3,
+    previous: Quat,
+    current: Quat,
     center: Vec3,
     dt: f32,
 ) -> Velocity3d {
     // Rapier integrates linear velocity at the collider's center of mass.
-    let linear = ((current.translation - previous.translation)
-        + (current.rotation * center - previous.rotation * center))
-        / dt;
-    let delta = (current.rotation * previous.rotation.conjugate()).normalize();
+    let linear = (translation + (current * center - previous * center)) / dt;
+    let delta = (current * previous.conjugate()).normalize();
     let shortest = if delta.w < 0.0 { -delta } else { delta };
     let angular = shortest.to_scaled_axis() / dt;
     if linear.is_finite() && angular.is_finite() {
@@ -454,7 +474,7 @@ fn pose_velocity(
 struct BodyInput {
     bone: Entity,
     spec: PhysicalBone3d,
-    animated: PhysicsPose3d,
+    animated: AnimatedPose,
     body_owner: Entity,
     discontinuity: u64,
     kind: RigidBody3d,
@@ -463,7 +483,7 @@ struct BodyInput {
 
 struct JointParent {
     entity: Entity,
-    animated: PhysicsPose3d,
+    animated: AnimatedPose,
     spec: PhysicalBoneJoint3d,
 }
 
@@ -751,6 +771,7 @@ impl Hierarchy {
 
     fn frame(&self, local: impl Fn(usize, Entity) -> Option<Transform3d>) -> Option<ParentFrame> {
         let mut affine = Affine3A::IDENTITY;
+        let mut root = None;
         let mut rotation = Quat::IDENTITY;
         for transform in self
             .ancestors
@@ -763,29 +784,42 @@ impl Hierarchy {
             if !transform.rotation.is_finite() {
                 return None;
             }
-            affine *= transform.affine();
+            let mut local = transform.affine();
+            if root.is_none() {
+                root = Some(transform.translation);
+                local.translation = Default::default();
+            }
+            affine *= local;
             rotation = (rotation * transform.orientation()).normalize();
         }
-        affine
-            .is_finite()
-            .then_some(ParentFrame { affine, rotation })
+        (affine.is_finite() && root.is_none_or(Vec3::is_finite)).then_some(ParentFrame {
+            affine,
+            root,
+            rotation,
+        })
     }
 }
 
 struct ParentFrame {
     affine: Affine3A,
+    root: Option<Vec3>,
     rotation: Quat,
 }
 
+#[cfg(test)]
+#[path = "../tests/unit/ragdoll_rebase.rs"]
+mod rebase_tests;
+
 impl ParentFrame {
-    fn world_pose(&self, local: Transform3d) -> Option<PhysicsPose3d> {
-        let translation = self.affine.transform_point3(local.translation);
-        (translation.is_finite() && local.rotation.is_finite() && local.scale.is_finite()).then(
-            || {
-                PhysicsPose3d::new(
-                    translation,
-                    (self.rotation * local.orientation()).normalize(),
-                )
+    fn world_pose(&self, local: Transform3d) -> Option<AnimatedPose> {
+        let (root, offset) = self.root.map_or((local.translation, Vec3::ZERO), |root| {
+            (root, self.affine.transform_point3(local.translation))
+        });
+        ((root + offset).is_finite() && local.rotation.is_finite() && local.scale.is_finite()).then(
+            || AnimatedPose {
+                root,
+                offset,
+                rotation: (self.rotation * local.orientation()).normalize(),
             },
         )
     }
@@ -798,7 +832,9 @@ impl ParentFrame {
         let local = Transform3d {
             translation: affine
                 .inverse()
-                .transform_point3(physical.translation.as_dvec3())
+                .transform_point3(
+                    physical.translation.as_dvec3() - self.root.unwrap_or_default().as_dvec3(),
+                )
                 .as_vec3(),
             // Match the physics pose convention. Scaled ancestors affect points, while the rigid
             // orientation composes the authored rotations even when the global affine is sheared.

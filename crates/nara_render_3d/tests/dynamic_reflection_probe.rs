@@ -33,7 +33,10 @@ use nara_render_core::{
     },
     graph::PassId,
 };
-use nara_scene::spatial::{Spatial3dPlugin, SpatialPlugin, Transform3d};
+use nara_scene::{
+    FloatingOrigin3d, FloatingOriginSettings3d, WorldOriginOffset3d,
+    spatial::{Spatial3dPlugin, SpatialPlugin, Transform3d},
+};
 
 const EXTENT: Extent2d = Extent2d {
     width: 96,
@@ -85,7 +88,7 @@ fn capture(name: &str, rgba: &[u8]) {
 
 #[test]
 #[ignore = "requires a native Vulkan adapter"]
-fn dynamic_probe_publishes_six_faces_per_cube_across_targets_without_steady_allocations() {
+fn dynamic_probe_keeps_six_face_and_on_demand_captures_across_rebases() {
     let gpu = OffscreenRunner::request_gpu(Some(wgpu::Backends::VULKAN), None).unwrap();
     assert_eq!(gpu.adapter().get_info().backend, wgpu::Backend::Vulkan);
     let mut app = App::new();
@@ -102,6 +105,11 @@ fn dynamic_probe_publishes_six_faces_per_cube_across_targets_without_steady_allo
     let primary = builder.primary_image();
     let world = builder.app_mut().world_mut().unwrap();
     world.insert_resource(HdrSettings::default());
+    world.resource_mut::<FloatingOriginSettings3d>().enabled = false;
+    let base = Vec3::X * 4096.0;
+    let anchor = world
+        .spawn((FloatingOrigin3d, Transform3d::from_translation(base)))
+        .id();
     let secondary =
         RenderImagePacket::new(RenderImage2d::allocate_handle().unwrap(), EXTENT).unwrap();
     world.resource_mut::<RenderImageTargets>().insert(secondary);
@@ -117,27 +125,27 @@ fn dynamic_probe_publishes_six_faces_per_cube_across_targets_without_steady_allo
                 clear_color: Some(Color::rgba(0.015, 0.025, 0.045, 1.0)),
                 ..Default::default()
             },
-            Transform3d::from_translation(Vec3::Z * 5.0),
+            Transform3d::from_translation(base + Vec3::Z * 5.0),
         ));
     }
     let chrome = StandardMaterial::metal(Color::WHITE, 0.055);
     world.spawn((
         Mesh3d(geometry::quad(Vec2::new(3.8, 0.75)).unwrap()),
-        Transform3d::default(),
+        Transform3d::from_translation(base),
         chrome.clone(),
     ));
     // The sphere center projects to (80.5, 25.5). Two pixels below it, the
     // front normal reflects toward the same emitter as the flat receiver.
     world.spawn((
         Mesh3d(geometry::icosphere(0.55, 3).unwrap()),
-        Transform3d::from_translation(Vec3::new(65.0 / 48.0, 0.9375, 0.35)),
+        Transform3d::from_translation(base + Vec3::new(65.0 / 48.0, 0.9375, 0.35)),
         chrome,
     ));
     let mesh = geometry::cuboid(Vec3::new(0.7, 1.0, 0.35)).unwrap();
     let emitter = world
         .spawn((
             Mesh3d(mesh.clone()),
-            Transform3d::from_translation(Vec3::new(0.95, 0.0, 3.0)),
+            Transform3d::from_translation(base + Vec3::new(0.95, 0.0, 3.0)),
             CAPTURE_LAYER,
             emissive(Vec3::X),
         ))
@@ -145,7 +153,7 @@ fn dynamic_probe_publishes_six_faces_per_cube_across_targets_without_steady_allo
     // This occluder matches the reflected direction but belongs to a different layer.
     world.spawn((
         Mesh3d(mesh),
-        Transform3d::from_translation(Vec3::new(0.55, 0.0, 2.0)),
+        Transform3d::from_translation(base + Vec3::new(0.55, 0.0, 2.0)),
         RenderLayers::layer(6),
         emissive(Vec3::Y),
     ));
@@ -159,7 +167,7 @@ fn dynamic_probe_publishes_six_faces_per_cube_across_targets_without_steady_allo
         .spawn((
             ReflectionProbe3d::new(authored, Vec3::splat(3.0)),
             settings,
-            Transform3d::from_translation(Vec3::Z * 0.75),
+            Transform3d::from_translation(base + Vec3::Z * 0.75),
             CAPTURE_LAYER,
             Mesh3d(geometry::cuboid(Vec3::splat(0.8)).unwrap()),
             emissive(Vec3::Y).double_sided(true),
@@ -168,12 +176,25 @@ fn dynamic_probe_publishes_six_faces_per_cube_across_targets_without_steady_allo
     let mut runner = builder.start().unwrap();
 
     for frame in 1..=12 {
+        if frame == 4 {
+            change(&mut runner, |world| {
+                world.resource_mut::<FloatingOriginSettings3d>().enabled = true;
+            });
+        }
         if frame == 7 {
             change(&mut runner, |world| {
                 *world.get_mut::<StandardMaterial>(emitter).unwrap() = emissive(Vec3::Z)
             });
         }
         let output = runner.step(FixedTime::DEFAULT_TIMESTEP).unwrap();
+        assert_eq!(
+            runner
+                .runtime()
+                .world()
+                .resource::<WorldOriginOffset3d>()
+                .generation,
+            u64::from(frame >= 4)
+        );
         assert!(
             output
                 .report
@@ -219,8 +240,23 @@ fn dynamic_probe_publishes_six_faces_per_cube_across_targets_without_steady_allo
     change(&mut runner, |world| {
         world.get_mut::<ReflectionCapture3d>(probe).unwrap().mode = ReflectionCaptureMode::OnDemand;
         *world.get_mut::<StandardMaterial>(emitter).unwrap() = emissive(Vec3::Y);
+        world.get_mut::<Transform3d>(anchor).unwrap().translation = -base;
     });
     let idle = runner.step(FixedTime::DEFAULT_TIMESTEP).unwrap();
+    assert!(
+        !idle
+            .report
+            .pass_ids(RenderFrameTarget::Image(primary))
+            .contains(&PassId("3d.probe_capture"))
+    );
+    assert_eq!(
+        runner
+            .runtime()
+            .world()
+            .resource::<WorldOriginOffset3d>()
+            .generation,
+        2
+    );
     assert_color(
         pixel(&read(&runner, &idle, primary), MIRROR_HIT, SPHERE_HIT),
         2,

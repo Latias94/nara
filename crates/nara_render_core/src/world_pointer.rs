@@ -136,6 +136,20 @@ impl WorldPointer<'_, '_> {
         frame.ray(view, frame.raster_point_unclipped(logical_position)?)
     }
 
+    /// Absolute world coordinate of the origin in this ray's window presentation.
+    #[must_use]
+    pub fn world_origin_offset(&self, ray: PresentedRay3d) -> Option<[f64; 3]> {
+        let frame = self.presented_in(ray.window)?;
+        (ray.target == RenderTarget::Window(ray.window)
+            && frame.presentation == ray.presentation
+            && frame.pickable_views().any(|view| {
+                view.id == ray.view
+                    && view.camera_entity == ray.camera
+                    && view.mapping_3d().is_some()
+            }))
+        .then_some(frame.world_origin_offset)
+    }
+
     /// Whether the displayed target still contains the given 3D view.
     #[must_use]
     pub fn is_3d_view_presented(&self, window: WindowId, view: RenderViewId) -> bool {
@@ -239,6 +253,19 @@ impl PresentedRay3d {
             view,
             raster_position,
         )
+    }
+
+    /// Expresses the ray in another local world basis using the origin of its presentation.
+    #[must_use]
+    pub fn ray_in_world_origin(self, presented: [f64; 3], current: [f64; 3]) -> Option<Ray3d> {
+        if presented == current {
+            return Some(self.ray);
+        }
+        let origin = self.ray.origin().to_array();
+        let shifted = Vec3::from_array(std::array::from_fn(|axis| {
+            (f64::from(origin[axis]) + (presented[axis] - current[axis])) as f32
+        }));
+        Ray3d::new(shifted, self.ray.direction())
     }
 
     fn project(
@@ -408,6 +435,7 @@ struct PresentedWorldFrame {
     canvas: Option<WorldCanvasFrame>,
     input_mapping: WorldInputMapping2d,
     views: Arc<[ExtractedView]>,
+    world_origin_offset: [f64; 3],
     authority: Option<(BackendWindowHandles, WindowPresentationStamp)>,
 }
 
@@ -554,6 +582,7 @@ fn publish_world_frame(
     let RenderFrameTarget::Window(window) = packet.target() else {
         return;
     };
+    let world_origin_offset = packet.resolve_world_origin(world);
     let mut presented = world.get_resource_or_init::<PresentedWorldFrames>();
     presented.latest = Some(window.id);
     if let Some(input_mapping) = mapping.filter(|_| !packet.views().is_empty()) {
@@ -565,6 +594,7 @@ fn publish_world_frame(
                 canvas: packet.world_canvas(),
                 input_mapping,
                 views: packet.shared_views(),
+                world_origin_offset,
                 authority,
             },
         );

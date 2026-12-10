@@ -10,6 +10,8 @@ use nara_render_core::{
 };
 use nara_scene::spatial::Frustum;
 
+use crate::render_feature::ShadowProjection;
+
 use super::{
     batch::ViewDraws,
     clusters::{ClusterGrid, ClusterLists},
@@ -23,7 +25,7 @@ use super::{
     pipeline::Pipelines,
     reflections::{Probe, ProbeBinding},
     scene::{Background, Scene},
-    shadows::{self, CASCADE_COUNT, ShadowProjection},
+    shadows::{self, CASCADE_COUNT},
 };
 
 #[path = "probe_capture.rs"]
@@ -253,7 +255,7 @@ pub(super) struct ShadowCamera {
     pub(super) frustum: Frustum,
     origin: Vec3,
     pub(super) offset: u32,
-    pub(super) world_to_clip: Mat4,
+    pub(super) projection: ShadowProjection,
 }
 
 impl ShadowCamera {
@@ -284,7 +286,7 @@ impl ShadowCamera {
             frustum,
             origin,
             offset,
-            world_to_clip: projection.world_to_clip(),
+            projection,
         })
     }
 
@@ -476,15 +478,11 @@ impl FrameData {
                 time,
                 params.turbulence,
             ];
-            let phase = (temporal.world_xz_f64(origin)
-                - params.direction.as_dvec2() * (f64::from(params.speed) * f64::from(time)))
-                / f64::from(params.noise_scale);
-            data.wind_uv_origin = [
-                phase.x.rem_euclid(1.0) as f32,
-                phase.y.rem_euclid(1.0) as f32,
-                0.0,
-                0.0,
-            ];
+            data.wind_uv_origin = crate::wind::vertex_wind_phase(
+                temporal.world_position_f64(origin).to_array(),
+                params,
+                time,
+            );
             if let Some(projection) = cloud_projection(view, first_cascade.is_some()) {
                 let projection = projection.with_default_direction(-lights.sun_direction());
                 data.cloud_shadow_bounds = projection.uniform();

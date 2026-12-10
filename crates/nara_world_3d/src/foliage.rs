@@ -469,7 +469,7 @@ impl FoliageFeature3d {
         let selection = self.footprints.select(
             view.view,
             mask,
-            shadow.then_some((view.view_proj, view.camera_position)),
+            shadow.then_some((view.raster_relative_world_to_clip, view.raster_origin())),
             margin,
         );
         for uniform in &mut self.uniforms {

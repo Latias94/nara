@@ -46,6 +46,8 @@ pub(super) struct Snapshot {
     joints: Vec<Matrix>,
     morph_weights: Vec<u32>,
     wind: (WorldWind3d, f32),
+    material_origin: Vec3,
+    material_wind_phase: [f32; 4],
 }
 
 struct Pose {
@@ -90,7 +92,7 @@ pub(super) struct MotionUniform {
     previous_clip: Matrix,
     sky_from_clip: Matrix,
     surface_from_clip: Matrix,
-    previous_origin: [f32; 4],
+    previous_material_origin: [f32; 4],
     previous_wind: [f32; 4],
     previous_wind_motion: [f32; 4],
     previous_wind_uv: [f32; 4],
@@ -140,15 +142,15 @@ impl MotionUniform {
             ),
             |previous| previous.wind,
         );
-        let phase = (temporal.world_xz_f64(temporal.prev_origin)
-            - wind.direction.as_dvec2() * (f64::from(wind.speed) * f64::from(time)))
-            / f64::from(wind.noise_scale);
         Self {
             current_clip: clip.to_cols_array_2d(),
             previous_clip: previous_clip.to_cols_array_2d(),
             sky_from_clip: sky.to_cols_array_2d(),
             surface_from_clip: surface.to_cols_array_2d(),
-            previous_origin: temporal.prev_origin.extend(0.0).to_array(),
+            previous_material_origin: previous
+                .map_or(inputs.origin, |previous| previous.material_origin)
+                .extend(0.0)
+                .to_array(),
             previous_wind: [
                 wind.direction.x,
                 wind.direction.y,
@@ -156,12 +158,7 @@ impl MotionUniform {
                 wind.gust_strength,
             ],
             previous_wind_motion: [wind.gust_frequency, wind.noise_scale, time, wind.turbulence],
-            previous_wind_uv: [
-                phase.x.rem_euclid(1.0) as f32,
-                phase.y.rem_euclid(1.0) as f32,
-                0.0,
-                0.0,
-            ],
+            previous_wind_uv: previous.map_or([0.0; 4], |sample| sample.material_wind_phase),
             previous_clip_to_view_depth: previous_clip_to_view_depth.to_array(),
             jitter: inputs.jitter.current_ndc.extend(0.0).extend(0.0).to_array(),
             first_instance_and_reset: [
@@ -259,6 +256,12 @@ impl MotionFrame {
         next.joints.clear();
         next.morph_weights.clear();
         next.wind = inputs.wind;
+        next.material_origin = inputs.origin;
+        next.material_wind_phase = crate::wind::vertex_wind_phase(
+            inputs.temporal.world_position_f64(inputs.origin).to_array(),
+            inputs.wind.0,
+            inputs.wind.1,
+        );
         let previous = self.history.previous(context.frame, view, inputs.temporal);
         self.previous_poses.clear();
         self.bytes.clear();
@@ -275,7 +278,7 @@ impl MotionFrame {
                 let draw = &table.draws[index as usize];
                 let key = (draw.entity, draw.mesh.clone(), draw.instance_ordinal());
                 let multi_history = draw.multi.map(|multi| multi.history);
-                let mut data = table.data[index as usize].relative_to(inputs.origin);
+                let mut data = table.data[index as usize];
                 let first = data.skin_offset as usize;
                 let joints = &table.joints[first..first + data.skin_count as usize];
                 data.skin_offset =
@@ -286,8 +289,7 @@ impl MotionFrame {
                 next.joints.extend_from_slice(joints);
                 let material = pipelines.motion_material(draw.entity);
                 if !inputs.temporal.history_reset {
-                    // Snapshots store both individual and MultiMesh poses relative to the
-                    // previous camera. Rebasing that camera leaves these poses invariant.
+                    // Replay uses the submitted pose and camera origin in their original basis.
                     let mut old = DrawData::zeroed();
                     old.skin_offset = CAMERA_ONLY;
                     if let Some(pose) = previous.and_then(|sample| sample.poses.get(&key)) {

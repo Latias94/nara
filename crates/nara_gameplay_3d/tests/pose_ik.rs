@@ -7,14 +7,19 @@ use nara_asset::{
 };
 use nara_core::{Affine3A, Mat4, Quat, Vec3};
 use nara_ecs::{
-    Entity, Query, World,
-    bevy_ecs::schedule::{LogLevel, ScheduleBuildSettings},
+    Component, Entity, Query, World,
+    bevy_ecs::{
+        entity_disabling::Disabled,
+        schedule::{LogLevel, ScheduleBuildSettings},
+    },
 };
 use nara_gameplay_3d::{
-    BoneSocket, BoneSocketTarget, IkPole3d, LookAtIk3d, PosePostProcessPlugin, TwoBoneIk3d,
+    BoneSocket, BoneSocketTarget, FabrikIk3d, IkPole3d, LookAtIk3d, PosePostProcessPlugin,
+    TwoBoneIk3d,
 };
 use nara_render_data::MeshSkin3d;
 use nara_scene::{
+    FloatingOrigin3d, WorldOriginOffset3d,
     animation::{AnimationClock, AnimationPlugin, Easing, Tween3d, TweenPlugin},
     spatial::{
         ChildOf, GlobalTransform3d, InheritedVisibility, Spatial3dPlugin, SpatialPlugin,
@@ -102,6 +107,121 @@ fn assert_finite(world: &World, entities: [Entity; 3]) {
         assert!(local(world, entity).matrix().is_finite());
         assert!(global(world, entity).matrix().is_finite());
     }
+}
+
+#[test]
+fn two_bone_and_look_at_keep_their_world_aim_and_bend_across_rebase() {
+    let mut app = app();
+    let shift = Vec3::new(4096.0, 0.0, -2048.0);
+    let world = app.world_mut().unwrap();
+    let [root, mid, tip] = unit_chain(world);
+    world.get_mut::<Transform3d>(root).unwrap().translation = shift;
+    let target = Vec3::new(1.5, 0.0, 0.0);
+    let mut solver = TwoBoneIk3d::new(root, mid, tip, shift + target);
+    solver.pole = Some(IkPole3d::WorldPosition(shift + Vec3::Z * 4.0));
+    world.spawn(solver);
+    let aim = Vec3::new(1.0, 0.5, -2.0);
+    let eye = world
+        .spawn((
+            Transform3d::from_translation(shift),
+            LookAtIk3d::new(shift + aim),
+        ))
+        .id();
+    tick(&mut app);
+    let bend = position(app.world(), mid) - shift;
+    let orientation = local(app.world(), eye).orientation();
+    assert!(bend.z > 0.5);
+    assert_position(orientation * Vec3::NEG_Z, aim.normalize());
+
+    app.world_mut()
+        .unwrap()
+        .spawn((FloatingOrigin3d, Transform3d::from_translation(shift)));
+    tick(&mut app);
+    assert_eq!(
+        app.world().resource::<WorldOriginOffset3d>().last_delta,
+        shift
+    );
+    assert_position(position(app.world(), tip), target);
+    assert_position(position(app.world(), mid), bend);
+    assert_rotation(local(app.world(), eye).orientation(), orientation);
+}
+
+#[test]
+fn disabled_ik_constraints_shift_world_points_and_leave_entity_and_local_inputs_unchanged() {
+    #[derive(Component)]
+    struct SuspendedIk;
+
+    let mut app = app();
+    let shift = Vec3::new(4096.0, 0.0, -2048.0);
+    let point = shift + Vec3::new(1.0, 2.0, 3.0);
+    let pole_point = shift + Vec3::Z * 4.0;
+    let offset = Vec3::new(0.5, 2.0, -1.0);
+    let world = app.world_mut().unwrap();
+    world.register_disabling_component::<SuspendedIk>();
+    let target = world
+        .spawn(Transform3d::from_translation(shift))
+        .id()
+        .into();
+    let world_pole = Some(IkPole3d::WorldPosition(pole_point));
+    let disabled = world
+        .spawn((
+            Disabled,
+            SuspendedIk,
+            TwoBoneIk3d {
+                target: point,
+                pole: world_pole,
+                ..Default::default()
+            },
+            FabrikIk3d {
+                target: point,
+                pole: world_pole,
+                ..Default::default()
+            },
+            LookAtIk3d::new(point),
+        ))
+        .id();
+    let relative_two_bone = TwoBoneIk3d {
+        target_entity: Some(target),
+        target_offset: offset,
+        pole: Some(IkPole3d::LocalHint(Vec3::Y)),
+        ..Default::default()
+    };
+    let relative_fabrik = FabrikIk3d {
+        target_entity: Some(target),
+        target_offset: offset,
+        pole: Some(IkPole3d::Entity(target)),
+        ..Default::default()
+    };
+    let relative_look_at = LookAtIk3d {
+        target_entity: Some(target),
+        target_offset: offset,
+        ..Default::default()
+    };
+    let relative = world
+        .spawn((
+            SuspendedIk,
+            relative_two_bone,
+            relative_fabrik.clone(),
+            relative_look_at,
+        ))
+        .id();
+    world.spawn((FloatingOrigin3d, Transform3d::from_translation(shift)));
+    app.step_fixed(STEP).unwrap();
+    let world = app.world();
+    let two_bone = world.get::<TwoBoneIk3d>(disabled).unwrap();
+    let fabrik = world.get::<FabrikIk3d>(disabled).unwrap();
+    assert_eq!(two_bone.target, point - shift);
+    assert_eq!(fabrik.target, point - shift);
+    assert_eq!(
+        world.get::<LookAtIk3d>(disabled).unwrap().target,
+        point - shift
+    );
+    let expected_pole = Some(IkPole3d::WorldPosition(pole_point - shift));
+    assert_eq!(two_bone.pole, expected_pole);
+    assert_eq!(fabrik.pole, expected_pole);
+    assert_eq!(world.get::<TwoBoneIk3d>(relative), Some(&relative_two_bone));
+    assert_eq!(world.get::<FabrikIk3d>(relative), Some(&relative_fabrik));
+    assert_eq!(world.get::<LookAtIk3d>(relative), Some(&relative_look_at));
 }
 
 #[test]

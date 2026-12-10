@@ -78,6 +78,7 @@ impl ComputeBuffer {
     ) -> Result<Self, WgpuRenderError> {
         Self::validate(size, usage, &gpu.device().limits())?;
         let raw = validated_creation(gpu, || {
+            gpu.record_compute_buffer_creation();
             gpu.device().create_buffer(&wgpu::BufferDescriptor {
                 label: Some(label),
                 size,

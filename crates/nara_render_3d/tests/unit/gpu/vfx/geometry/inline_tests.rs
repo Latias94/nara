@@ -20,6 +20,8 @@ fn rolled_camera_keeps_screen_axes_and_world_up_for_cylindrical_quads() {
     let to_world = mapping.clip_to_world_matrix();
     let facing = Facing {
         camera: Camera::new(mapping).unwrap(),
+        origin: Vec3::ZERO,
+        sort_near: Vec3::ZERO,
         right: to_world.x_axis.truncate().normalize(),
         up: to_world.y_axis.truncate().normalize(),
     };
@@ -46,7 +48,7 @@ fn rolled_camera_keeps_screen_axes_and_world_up_for_cylindrical_quads() {
 fn perspective_view_culls_by_layer_and_frustum_then_sorts_visible_instances() {
     let quad = |z, style| VfxItem {
         geometry: VfxGeometry::Quad {
-            center: Vec3::new(0.0, 0.0, z),
+            center: [0.0, 0.0, z],
             size: Vec2::ONE,
             color: [1.0; 4],
             facing: QuadFacing::Screen,
@@ -106,8 +108,8 @@ fn perspective_view_culls_by_layer_and_frustum_then_sorts_visible_instances() {
 #[test]
 fn fog_camera_matches_the_vfx_view_uniform_in_both_sample_modes() {
     let offsets = [
-        offset_of!(ViewUniform, world_to_clip),
-        offset_of!(ViewUniform, clip_to_world),
+        offset_of!(ViewUniform, relative_to_clip),
+        offset_of!(ViewUniform, clip_to_relative),
         offset_of!(ViewUniform, viewport),
         offset_of!(ViewUniform, depth_axis),
         offset_of!(ViewUniform, fog_camera),

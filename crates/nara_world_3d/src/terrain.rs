@@ -507,8 +507,11 @@ impl TerrainFeature3d {
                 if !mask.intersects(surface.component.render_layers) {
                     return None;
                 }
-                let local_eye = Vec3::from_array(surface.local_eye(view).map(|axis| axis as f32));
-                local_eye.is_finite().then_some((index, surface, local_eye))
+                let local_eye = surface.local_eye(view.raster_origin());
+                local_eye
+                    .iter()
+                    .all(|axis| axis.is_finite())
+                    .then_some((index, surface, local_eye))
             })
             .peekable();
         if surfaces.peek().is_none() {
@@ -561,7 +564,7 @@ impl TerrainFeature3d {
                     end,
                     f32::from(field.splat_weights().is_some()),
                 ],
-                rings: ring_transforms(field, local_eye, resolution, count),
+                rings: ring_transforms(field, local_eye, count),
                 layers: terrain.layers.map(LayerUniform::new),
                 texture_masks,
             };

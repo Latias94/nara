@@ -6,8 +6,11 @@ use std::{
 use crate::shader::builtin::{FFT_OCEAN_3D, WATER_3D};
 use bytemuck::{Pod, Zeroable};
 use nara_asset::Handle;
-use nara_core::{Mat3, Mat4, Vec2, Vec3};
-use nara_ecs::{Component, Entity, Resource, World, bevy_ecs::world::WorldId};
+use nara_core::{Affine3A, Mat3, Mat4, Vec2, Vec3};
+use nara_ecs::{
+    ChildOf, Component, Entity, Resource, World,
+    bevy_ecs::{entity::EntityHashSet, world::WorldId},
+};
 use nara_render_3d::{RenderFeature3d, RenderFeature3dPrepare, RenderFeature3dView};
 use nara_render_core::{
     Extent2d, ExtractedView, RenderFramePacket, RenderFrameSourceGeneration, RenderImage2d,
@@ -15,6 +18,7 @@ use nara_render_core::{
     gpu::{GpuContext, GpuWorkStatus, PooledTextureDescriptor, WgpuImageOutput, WgpuRenderError},
 };
 use nara_render_data::RenderLayers;
+use nara_scene::{WorldOriginOffset3d, spatial::Transform3d};
 
 use crate::gpu::{
     GpuInitialization, PipelineKey, Surface, SurfaceExtraction, ViewUniform, WorldLighting,
@@ -620,7 +624,7 @@ impl WaterGpu {
         {
             for draw in pending.iter_mut() {
                 if let Some((index, tile)) = frame.tiles.iter().enumerate().find(|(_, tile)| {
-                    tile.entity == draw.entity && tile.world_from_local == draw.absolute_transform
+                    tile.entity == draw.entity && tile.pose.matches(draw.foam_pose)
                 }) {
                     draw.foam.previous_region = relative_region(tile.region, draw.anchor);
                     draw.foam.layers[1] = index as u32 + 1;
@@ -652,7 +656,7 @@ impl WaterGpu {
         frame.tiles.clear();
         frame.tiles.extend(pending.iter().map(|draw| FoamTile {
             entity: draw.entity,
-            world_from_local: draw.absolute_transform,
+            pose: draw.foam_pose,
             region: draw.absolute_foam_region,
             is_fft: (draw.foam.layers[2] & 1) != 0,
         }));
@@ -930,9 +934,89 @@ struct FoamTargets {
 
 struct FoamTile {
     entity: Entity,
-    world_from_local: [[f64; 4]; 4],
+    pose: FoamPose,
     region: [f64; 4],
     is_fft: bool,
+}
+
+#[derive(Clone, Copy)]
+struct FoamPose {
+    axes: Mat3,
+    root: Vec3,
+    from_root: [f64; 3],
+    origin: WorldOriginOffset3d,
+}
+
+impl FoamPose {
+    fn matches(self, next: Self) -> bool {
+        if self.axes != next.axes {
+            return false;
+        }
+        let same_center = (0..3).all(|axis| {
+            let root_motion = f64::from(next.root[axis]) - f64::from(self.root[axis]);
+            let origin_motion =
+                next.origin.accumulated_offset[axis] - self.origin.accumulated_offset[axis];
+            root_motion + origin_motion == self.from_root[axis] - next.from_root[axis]
+        });
+        // For a single observed rebase, also recognize the exact f32 subtraction used by
+        // the barrier. A distant root can round even before its descendants are propagated.
+        same_center
+            || (next.origin.generation == self.origin.generation.wrapping_add(1)
+                && next.origin.accumulated_offset
+                    == self.origin.local_to_world_f64(next.origin.last_delta)
+                && next.root == self.root - next.origin.last_delta
+                && next.from_root == self.from_root)
+    }
+}
+
+#[derive(Default)]
+struct FoamPosePath {
+    locals: Vec<Affine3A>,
+    visited: EntityHashSet,
+}
+
+impl FoamPosePath {
+    fn capture(
+        &mut self,
+        world: &World,
+        surface: &Surface<Water3d>,
+        origin: WorldOriginOffset3d,
+    ) -> FoamPose {
+        let mut pose = FoamPose {
+            axes: Mat3::from(surface.world_from_local.matrix3),
+            root: surface.world_from_local.translation.into(),
+            from_root: [0.0; 3],
+            origin,
+        };
+        self.locals.clear();
+        self.visited.clear();
+        let mut cursor = Some(surface.entity);
+        while let Some(entity) = cursor {
+            if !self.visited.insert(entity) {
+                return pose;
+            }
+            if let Some(local) = world.get::<Transform3d>(entity) {
+                self.locals.push(local.affine());
+            }
+            cursor = world.get::<ChildOf>(entity).map(ChildOf::parent);
+        }
+        if let Some(root) = self.locals.pop() {
+            let mut global = root;
+            let mut from_root = Vec3::ZERO.as_dvec3();
+            for &local in self.locals.iter().rev() {
+                from_root += Mat3::from(global.matrix3).as_dmat3()
+                    * Vec3::from(local.translation).as_dvec3();
+                global *= local;
+            }
+            // Matches propagated poses including hierarchy shear. Explicit globals in
+            // offscreen worlds still use their supplied transform.
+            if global == surface.world_from_local {
+                pose.root = root.translation.into();
+                pose.from_root = from_root.to_array();
+            }
+        }
+        pose
+    }
 }
 
 struct FoamFrame {
@@ -1085,7 +1169,7 @@ struct PendingWater {
     foam: FoamUniform,
     anchor: [f64; 2],
     absolute_foam_region: [f64; 4],
-    absolute_transform: [[f64; 4]; 4],
+    foam_pose: FoamPose,
     wakes: WorldInteractorSelection,
     reflection: Option<wgpu::TextureView>,
     spectrum: Option<OceanSpectrumConfig>,
@@ -1131,6 +1215,8 @@ impl WaterUploadLayout {
 #[derive(Default)]
 pub struct WaterFeature3d {
     extraction: SurfaceExtraction<Water3d>,
+    foam_pose_path: FoamPosePath,
+    foam_poses: Vec<FoamPose>,
     reflections: HashMap<Entity, PlanarReflection>,
     elapsed: f64,
     interactors: Vec<WorldInteractorSample>,
@@ -1197,6 +1283,17 @@ impl RenderFeature3d for WaterFeature3d {
 
     fn extract(&mut self, world: &World, frame: &RenderFramePacket) {
         self.extraction.capture(world, frame);
+        let origin = world
+            .get_resource::<WorldOriginOffset3d>()
+            .copied()
+            .unwrap_or_default();
+        self.foam_poses.clear();
+        self.foam_poses.extend(
+            self.extraction
+                .surfaces
+                .iter()
+                .map(|surface| self.foam_pose_path.capture(world, surface, origin)),
+        );
         self.elapsed = water_elapsed(world, frame);
         self.draws.clear();
         self.interactors.clear();
@@ -1257,7 +1354,7 @@ impl RenderFeature3d for WaterFeature3d {
         let height = view.attachment_extent.height as f32;
         let seconds = (f64::from(view.temporal.time_seconds) % 2048.0) as f32;
         let delta = view.temporal.delta_seconds.clamp(0.0, 3_600.0);
-        for surface in &self.extraction.surfaces {
+        for (surface, &foam_pose) in self.extraction.surfaces.iter().zip(&self.foam_poses) {
             let water = surface.component;
             if !mask.intersects(water.render_layers) || !water.has_surface() {
                 continue;
@@ -1306,7 +1403,7 @@ impl RenderFeature3d for WaterFeature3d {
             } * 0.035;
             // The authored water surface is the phase anchor in absolute world space.
             // Keep its eye-relative lattice in f64 until each periodic GPU phase is reduced.
-            let [x, _, z] = surface.local_eye(view);
+            let [x, _, z] = surface.local_eye(view.raster_origin());
             let eye = [x, z].map(|axis| if axis.is_finite() { axis } else { 0.0 });
             let anchor = if grid.clipmap { eye } else { [0.0; 2] };
             let [x, z] = anchor;
@@ -1318,16 +1415,8 @@ impl RenderFeature3d for WaterFeature3d {
             let step = CLIPMAP_DIAMETER / grid.resolution as f32;
             let reach = CLIPMAP_DIAMETER * 0.5 * (1 << (CLIPMAP_RINGS - 1)) as f32;
             let mut anchored = Mat4::from(surface.world_from_local).as_dmat4();
-            let mut absolute_transform = anchored.to_cols_array_2d();
-            let center = Vec3::from(surface.world_from_local.translation);
-            absolute_transform[3] = view
-                .temporal
-                .world_position_f64(center)
-                .extend(1.0)
-                .to_array();
-            let mut anchor_position = center.as_dvec3();
+            let mut anchor_position = Vec3::ZERO.as_dvec3();
             anchor_position.x = x;
-            anchor_position.y = 0.0;
             anchor_position.z = z;
             anchored.w_axis = anchored * anchor_position.extend(1.0);
             let world_from_local = anchored.as_mat4().to_cols_array_2d();
@@ -1470,7 +1559,7 @@ impl RenderFeature3d for WaterFeature3d {
                 foam,
                 anchor,
                 absolute_foam_region,
-                absolute_transform,
+                foam_pose,
                 wakes,
                 reflection: reflection.map(|(view, _)| view.clone()),
                 spectrum,
@@ -1689,7 +1778,49 @@ fn view_normal_matrix(view: &RenderFeature3dView<'_>) -> Mat3 {
 #[cfg(test)]
 mod sampling_tests {
     use super::*;
-    use nara_core::Affine3A;
+    use nara_app::App;
+    use nara_scene::spatial::{GlobalTransform3d, Spatial3dPlugin};
+    use std::time::Duration;
+
+    #[test]
+    fn subpixel_child_edits_invalidate_foam_even_if_the_global_is_unchanged() {
+        let mut app = App::new();
+        app.add_plugin(Spatial3dPlugin).unwrap();
+        let world = app.world_mut().unwrap();
+        let parent = world.spawn(Transform3d::from_xyz(50_000.0, 0.0, 0.0)).id();
+        let node = world.spawn(ChildOf(parent)).id();
+        let water = world
+            .spawn((
+                Water3d::default(),
+                ChildOf(node),
+                Transform3d::from_xyz(0.125, 0.0, 0.0),
+            ))
+            .id();
+        app.update_with_delta(Duration::ZERO).unwrap();
+        let mut path = FoamPosePath::default();
+        let surface = |world: &World| {
+            let world_from_local = world.get::<GlobalTransform3d>(water).unwrap().affine();
+            Surface {
+                entity: water,
+                component: Water3d::default(),
+                world_from_local,
+                local_from_world: world_from_local.inverse(),
+            }
+        };
+        let before = surface(app.world());
+        let previous = path.capture(app.world(), &before, WorldOriginOffset3d::default());
+        app.world_mut()
+            .unwrap()
+            .get_mut::<Transform3d>(water)
+            .unwrap()
+            .translation
+            .x += 0.0005;
+        app.update_with_delta(Duration::ZERO).unwrap();
+        let after = surface(app.world());
+        assert_eq!(before.world_from_local, after.world_from_local);
+        let current = path.capture(app.world(), &after, WorldOriginOffset3d::default());
+        assert!(!previous.matches(current));
+    }
 
     #[test]
     fn sample_recovers_displaced_coordinates_height_normal_and_velocity() {

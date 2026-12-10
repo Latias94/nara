@@ -2,8 +2,8 @@ import package::pbr::fog_profile::{FogCamera, apply_fog_with};
 import package::pbr::vfx_depth::vfx_depth_coverage;
 
 struct VfxView {
-    world_to_clip: mat4x4<f32>,
-    clip_to_world: mat4x4<f32>,
+    relative_to_clip: mat4x4<f32>,
+    clip_to_relative: mat4x4<f32>,
     viewport: vec4<f32>,
     depth_axis: vec4<f32>,
     fog_camera: FogCamera,
@@ -36,13 +36,15 @@ struct VfxFragment {
     @builtin(position) position: vec4<f32>,
     @location(0) uv: vec2<f32>,
     @location(1) color: vec4<f32>,
-    @if(VFX_MSAA) @location(2) @interpolate(perspective, sample) world: vec3<f32>,
-    @if(!VFX_MSAA) @location(2) world: vec3<f32>,
+    @if(VFX_MSAA) @location(2) @interpolate(perspective, sample) relative: vec3<f32>,
+    @if(!VFX_MSAA) @location(2) relative: vec3<f32>,
     @location(3) @interpolate(flat) softness: f32,
 }
 
-fn vfx_vertex(world: vec3<f32>, uv: vec2<f32>, color: vec4<f32>, softness: f32) -> VfxFragment {
-    return VfxFragment(vfx_view.world_to_clip * vec4<f32>(world, 1.0), uv, color, world, softness);
+fn vfx_vertex(center: vec3<f32>, offset: vec3<f32>, uv: vec2<f32>, color: vec4<f32>, softness: f32) -> VfxFragment {
+    let clip = vfx_view.relative_to_clip * vec4<f32>(center, 1.0)
+        + vfx_view.relative_to_clip * vec4<f32>(offset, 0.0);
+    return VfxFragment(clip, uv, color, center + offset, softness);
 }
 
 fn vfx_uv(uv: vec2<f32>, rect: vec4<f32>) -> vec2<f32> {
@@ -61,9 +63,10 @@ fn vfx_uv(uv: vec2<f32>, rect: vec4<f32>) -> vec2<f32> {
     let center = select(instance.start_softness.xyz, instance.end_scale.xyz, last);
     let side = select(instance.start_side_v, instance.end_side_v, last);
     let color = select(instance.start_color, instance.end_color, last);
-    let world = center + (corner.x * 2.0 - 1.0) * side.xyz;
+    let offset = (corner.x * 2.0 - 1.0) * side.xyz
+        + (corner.y * 2.0 - 1.0) * instance.orientation.xyz;
     let uv = vfx_uv(vec2<f32>(corner.x, side.w), instance.uv_rect);
-    return vfx_vertex(world, uv, color, instance.start_softness.w);
+    return vfx_vertex(center, offset, uv, color, instance.start_softness.w);
 }
 
 @vertex fn vs_vfx_mesh(vertex: VfxMeshVertex, instance: VfxInstance) -> VfxFragment {
@@ -71,9 +74,9 @@ fn vfx_uv(uv: vec2<f32>, rect: vec4<f32>) -> vec2<f32> {
     let orientation = instance.orientation;
     let twice_cross = 2.0 * cross(orientation.xyz, offset);
     let rotated = offset + orientation.w * twice_cross + cross(orientation.xyz, twice_cross);
-    let world = instance.start_softness.xyz + rotated;
     let uv = vfx_uv(vertex.uv, instance.uv_rect);
-    return vfx_vertex(world, uv, vertex.color * instance.start_color, instance.start_softness.w);
+    return vfx_vertex(instance.start_softness.xyz, rotated, uv,
+        vertex.color * instance.start_color, instance.start_softness.w);
 }
 
 @fragment fn fs_vfx(fragment: VfxFragment, @if(VFX_MSAA) @builtin(sample_index) sample: u32) -> @location(0) vec4<f32> {
@@ -82,15 +85,17 @@ fn vfx_uv(uv: vec2<f32>, rect: vec4<f32>) -> vec2<f32> {
     @if(VFX_MSAA) let scene_depth = textureLoad(vfx_scene_depth_msaa, pixel, sample);
     @if(!VFX_MSAA) let scene_depth = textureLoad(vfx_scene_depth, pixel, 0);
     let coverage = vfx_depth_coverage(
-        scene_depth, fragment.position.xyz, fragment.world, fragment.softness,
-        vfx_view.viewport, vfx_view.clip_to_world, vfx_view.depth_axis.xyz,
+        scene_depth, fragment.position.xyz, fragment.relative, fragment.softness,
+        vfx_view.viewport, vfx_view.clip_to_relative, vfx_view.depth_axis.xyz,
     );
     let alpha = color.a * coverage;
     if alpha <= 0.0 {
         discard;
     }
     let fog_camera = vfx_view.fog_camera;
-    let shaded = apply_fog_with(color.rgb, fragment.world, fog_camera.settings,
+    var fog = fog_camera.settings;
+    fog.near_center = vec4f(fog_camera.eye.xyz, fog.near_center.w);
+    let shaded = apply_fog_with(color.rgb, fragment.relative, fog,
         fog_camera.eye, fog_camera.forward.xyz);
     return vec4<f32>(shaded * alpha, alpha);
 }

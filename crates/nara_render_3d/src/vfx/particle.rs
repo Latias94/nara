@@ -153,7 +153,7 @@ pub struct ParticleEmitter3d {
     /// from left to right, then top to bottom. A zero dimension uses the full texture.
     pub flipbook: Option<(u32, u32)>,
     particles: Vec<Particle>,
-    previous_origin: Option<Vec3>,
+    previous_origin: Option<[f64; 3]>,
     credit: f64,
     pending: usize,
     sequence: u64,
@@ -219,11 +219,11 @@ impl ParticleEmitter3d {
 
     pub(super) fn translate_origin(&mut self, delta: Vec3) {
         if let Some(position) = &mut self.previous_origin {
-            *position += delta;
+            add_offset(position, delta);
         }
         for particle in &mut self.particles {
             if matches!(particle.space, ParticleSpace::World(_)) {
-                particle.position += delta;
+                add_offset(&mut particle.position, delta);
             }
         }
     }
@@ -232,7 +232,7 @@ impl ParticleEmitter3d {
         if self.paused {
             return;
         }
-        let origin = transform.translation.into();
+        let origin = Vec3::from(transform.translation).as_dvec3().to_array();
         let previous = std::mem::replace(
             &mut self.previous_origin,
             transform.is_finite().then_some(origin),
@@ -275,16 +275,16 @@ impl ParticleEmitter3d {
         let shape = self.emission_shape;
         let seed = settings.seed;
         let sequence = &mut self.sequence;
-        let mut spawn = |position| {
+        let mut spawn = |mut position| {
             let variation = spread.map(|spread| signed_sample(seed, sequence) * spread);
             let velocity = settings.velocity + Vec3::from_array(variation);
             let (offset, velocity) = shape.sample(velocity, seed, sequence);
             let (position, velocity) = match space {
-                ParticleSpace::Local => (offset, velocity),
-                ParticleSpace::World(_) => (
-                    position + transform.transform_vector3(offset),
-                    transform.transform_vector3(velocity),
-                ),
+                ParticleSpace::Local => (offset.as_dvec3().to_array(), velocity),
+                ParticleSpace::World(_) => {
+                    add_offset(&mut position, transform.transform_vector3(offset));
+                    (position, transform.transform_vector3(velocity))
+                }
             };
             Particle {
                 position,
@@ -300,10 +300,9 @@ impl ParticleEmitter3d {
                 continue;
             }
             let position = previous.map_or(origin, |previous| {
-                origin
-                    .as_dvec3()
-                    .lerp(previous.as_dvec3(), age / delta)
-                    .as_vec3()
+                std::array::from_fn(|axis| {
+                    origin[axis] + (previous[axis] - origin[axis]) * (age / delta)
+                })
             });
             let mut particle = spawn(position);
             if particle.advance(age, Motion::new(age, gravity, drag)) {
@@ -312,10 +311,16 @@ impl ParticleEmitter3d {
         }
         for _ in 0..burst {
             let particle = spawn(origin);
-            if particle.position.is_finite() && particle.velocity.is_finite() {
+            if particle.is_finite() {
                 self.particles.push(particle);
             }
         }
+    }
+}
+
+fn add_offset(position: &mut [f64; 3], offset: Vec3) {
+    for (position, offset) in position.iter_mut().zip(offset.to_array()) {
+        *position += f64::from(offset);
     }
 }
 
@@ -327,7 +332,7 @@ enum ParticleSpace {
 
 #[derive(Debug)]
 pub(super) struct Particle {
-    pub(super) position: Vec3,
+    pub(super) position: [f64; 3],
     pub(super) velocity: Vec3,
     space: ParticleSpace,
     age: f64,
@@ -342,19 +347,28 @@ impl Particle {
     pub(super) fn world_pose(
         &self,
         local_frame: Option<(Affine3A, Quat)>,
-    ) -> Option<(Vec3, Vec3, Quat)> {
+    ) -> Option<([f64; 3], Vec3, Quat)> {
         let (center, velocity, orientation) = match self.space {
             ParticleSpace::World(orientation) => (self.position, self.velocity, orientation),
             ParticleSpace::Local => {
                 let (transform, orientation) = local_frame?;
+                let [local_x, local_y, local_z] = self.position;
+                let offset = Vec3::from(transform.matrix3.x_axis).as_dvec3() * local_x
+                    + Vec3::from(transform.matrix3.y_axis).as_dvec3() * local_y
+                    + Vec3::from(transform.matrix3.z_axis).as_dvec3() * local_z;
+                let center = Vec3::from(transform.translation).as_dvec3() + offset;
                 (
-                    transform.transform_point3(self.position),
+                    center.to_array(),
                     transform.transform_vector3(self.velocity),
                     orientation,
                 )
             }
         };
-        (center.is_finite() && velocity.is_finite()).then_some((center, velocity, orientation))
+        (center.into_iter().all(f64::is_finite) && velocity.is_finite()).then_some((
+            center,
+            velocity,
+            orientation,
+        ))
     }
 
     fn advance(&mut self, delta: f64, motion: Motion) -> bool {
@@ -362,17 +376,24 @@ impl Particle {
         if self.age >= self.lifetime {
             return false;
         }
-        self.position += self.velocity * motion.travel + motion.gravity_travel;
+        for (axis, position) in self.position.iter_mut().enumerate() {
+            *position +=
+                f64::from(self.velocity[axis]) * motion.travel + motion.gravity_travel[axis];
+        }
         self.velocity = self.velocity * motion.retention + motion.gravity_velocity;
-        self.position.is_finite() && self.velocity.is_finite()
+        self.is_finite()
+    }
+
+    fn is_finite(&self) -> bool {
+        self.position.into_iter().all(f64::is_finite) && self.velocity.is_finite()
     }
 }
 
 #[derive(Clone, Copy)]
 struct Motion {
-    travel: f32,
+    travel: f64,
     retention: f32,
-    gravity_travel: Vec3,
+    gravity_travel: [f64; 3],
     gravity_velocity: Vec3,
 }
 
@@ -393,9 +414,9 @@ impl Motion {
             (travel, (delta - travel) / drag)
         };
         Self {
-            travel: travel as f32,
+            travel,
             retention: retention as f32,
-            gravity_travel: (gravity.as_dvec3() * acceleration_travel).as_vec3(),
+            gravity_travel: (gravity.as_dvec3() * acceleration_travel).to_array(),
             gravity_velocity: (gravity.as_dvec3() * travel).as_vec3(),
         }
     }

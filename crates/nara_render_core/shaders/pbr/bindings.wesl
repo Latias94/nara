@@ -70,7 +70,7 @@ struct LocalShadowTile {
 struct DrawData {
     // Affine rows, stored as columns, with the implicit final row (0, 0, 0, 1).
     world_from_local_rows: mat3x4f,
-    local_from_world_rows: mat3x4f,
+    local_from_world_rows: mat3x4f, // Normal transform in xyz, translation residual in w.
     skin_offset: u32,
     skin_count: u32,
     surface_index: u32,

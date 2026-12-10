@@ -5,7 +5,7 @@ use std::{f32::consts::PI, time::Duration};
 use nara_app::{App, RuntimeTimeSettings};
 use nara_asset::{AssetPlugin, add_asset};
 use nara_core::{Mat4, Quat, Vec2, Vec3};
-use nara_ecs::Entity;
+use nara_ecs::{Component, Entity};
 use nara_gameplay_3d::camera_rig::{
     CameraBrain3d, CameraRig3dPlugin, CameraShake3d, CameraShake3dState, VirtualCamera3d,
 };
@@ -14,9 +14,9 @@ use nara_render_core::scene3d::Camera3d;
 use nara_render_core::{
     ExtractedViews, RenderImage2d, RenderPlugin, RenderTarget, ViewMapping3d, ViewportRect,
 };
-use nara_render_data::Projection3d;
+use nara_render_data::{Projection3d, virtual_camera3d::CameraShot3d};
 use nara_scene::{
-    Name,
+    FloatingOrigin3d, Name, WorldOriginOffset3d,
     animation::{AnimationPlugin, Easing},
     spatial::{ChildOf, GlobalTransform3d, Spatial3dPlugin, Transform3d, Visibility},
     timeline::{
@@ -268,6 +268,292 @@ fn blend_retargets_from_displayed_pose_and_keeps_valid_reverse_z_lenses() {
     assert_eq!(
         app.world().get::<Camera3d>(camera).unwrap().projection,
         Projection3d::default()
+    );
+}
+
+#[test]
+fn virtual_camera_rebase_keeps_blend_progress_pose_and_lens_when_retargeted() {
+    #[derive(Component)]
+    struct SuspendedCamera;
+
+    let mut app = app();
+    let world = app.world_mut().unwrap();
+    world.register_disabling_component::<SuspendedCamera>();
+    let camera = world
+        .spawn((
+            camera(),
+            CameraBrain3d::default().with_default_blend(0.5, Easing::Linear),
+        ))
+        .id();
+    let start = spawn_shot(&mut app, 0, 4098.0, 0.0, perspective(0.8, 0.25, 20.0));
+    advance(&mut app, 0);
+    spawn_shot(&mut app, 1, 4106.0, 1.0, perspective(1.2, 0.75, 80.0));
+    app.world_mut().unwrap().entity_mut(start).despawn();
+    advance(&mut app, 0);
+    advance(&mut app, 125);
+    assert_eq!(brain(&app, camera).blend_progress(), 0.25);
+    let presented = mapping(&app, camera);
+    let before = brain(&app, camera).current_shot().unwrap();
+
+    let world = app.world_mut().unwrap();
+    world
+        .get_mut::<CameraBrain3d>(camera)
+        .unwrap()
+        .default_blend_easing = Easing::SineIn;
+    world.entity_mut(camera).insert(SuspendedCamera);
+    let anchor = world
+        .spawn((FloatingOrigin3d, Transform3d::from_xyz(2048.0, 0.0, 0.0)))
+        .id();
+    app.step_fixed(Duration::from_millis(16)).unwrap();
+    app.world_mut()
+        .unwrap()
+        .get_mut::<Transform3d>(anchor)
+        .unwrap()
+        .translation
+        .x = 2048.0;
+    app.step_fixed(Duration::from_millis(16)).unwrap();
+    assert_eq!(app.world().resource::<WorldOriginOffset3d>().generation, 2);
+    let disabled = brain(&app, camera);
+    let rebased = disabled.current_shot().unwrap();
+    assert_eq!(disabled.blend_progress(), 0.25);
+    assert_eq!(Vec3::from(rebased.pose.translation), Vec3::X * 4.0);
+    assert_eq!(rebased.pose.matrix3, before.pose.matrix3);
+    assert_eq!(rebased.projection, before.projection);
+    assert_eq!(mapping(&app, camera), presented);
+    app.world_mut()
+        .unwrap()
+        .entity_mut(camera)
+        .remove::<SuspendedCamera>();
+
+    advance(&mut app, 0);
+    assert_eq!(brain(&app, camera).blend_progress(), 0.25);
+    assert_mapping(
+        mapping(&app, camera),
+        Mat4::from_rotation_translation(Quat::from_rotation_y(0.25), Vec3::X * 4.0),
+        perspective(0.9, 0.375, 35.0),
+    );
+    advance(&mut app, 125);
+    assert_eq!(brain(&app, camera).blend_progress(), 0.5);
+    let halfway = mapping(&app, camera);
+    assert_mapping(
+        halfway,
+        Mat4::from_rotation_translation(Quat::from_rotation_y(0.5), Vec3::X * 6.0),
+        perspective(1.0, 0.5, 50.0),
+    );
+
+    let last = spawn_shot(&mut app, 2, 0.0001, 0.5, perspective(1.0, 0.5, 50.0));
+    advance(&mut app, 0);
+    assert_eq!(brain(&app, camera).active(), Some(last));
+    assert_eq!(mapping(&app, camera), halfway);
+    advance(&mut app, 250);
+    advance(&mut app, 250);
+    let finished = brain(&app, camera);
+    assert_eq!(finished.blend_progress(), 1.0);
+    assert_eq!(
+        Vec3::from(finished.current_shot().unwrap().pose.translation),
+        Vec3::X * 0.0001
+    );
+}
+
+#[test]
+fn step_eased_timeline_cut_rebases_at_zero_progress_without_extraction() {
+    let mut app = app();
+    let camera = app
+        .world_mut()
+        .unwrap()
+        .spawn((
+            camera(),
+            CameraBrain3d::default().with_default_blend(1.0, Easing::Step),
+        ))
+        .id();
+    let start_lens = perspective(0.8, 0.25, 20.0);
+    let end_lens = orthographic(6.0, 0.25, 100.0);
+    spawn_shot(&mut app, 1, 4098.0, 0.0, start_lens);
+    let target = spawn_shot(&mut app, 0, 4106.0, 0.0, end_lens);
+    advance(&mut app, 0);
+    app.world_mut()
+        .unwrap()
+        .get_mut::<CameraBrain3d>(camera)
+        .unwrap()
+        .blend_state_mut()
+        .queue_cut(target, 0.5);
+    advance(&mut app, 0);
+    assert_eq!(brain(&app, camera).active(), Some(target));
+    assert_eq!(brain(&app, camera).blend_progress(), 0.0);
+
+    app.world_mut()
+        .unwrap()
+        .get_mut::<CameraBrain3d>(camera)
+        .unwrap()
+        .blend_state_mut()
+        .queue_cut(target, 0.25);
+    let anchor = app
+        .world_mut()
+        .unwrap()
+        .spawn((FloatingOrigin3d, Transform3d::from_xyz(4096.0, 0.0, 0.0)))
+        .id();
+    app.step_fixed(Duration::from_millis(16)).unwrap();
+    let at_cut = brain(&app, camera);
+    assert_eq!(at_cut.active(), Some(target));
+    assert_eq!(at_cut.blend_progress(), 0.0);
+    let shot = at_cut.current_shot().unwrap();
+    assert_eq!(Vec3::from(shot.pose.translation), Vec3::X * 2.0);
+    assert_eq!(shot.projection, start_lens);
+
+    advance(&mut app, 0);
+    advance(&mut app, 125);
+    assert_eq!(brain(&app, camera).blend_progress(), 0.5);
+    assert_mapping(
+        mapping(&app, camera),
+        Mat4::from_translation(Vec3::X * 2.0),
+        start_lens,
+    );
+    advance(&mut app, 125);
+    assert_mapping(
+        mapping(&app, camera),
+        Mat4::from_translation(Vec3::X * 10.0),
+        end_lens,
+    );
+    let world = app.world_mut().unwrap();
+    world.get_mut::<Camera3d>(camera).unwrap().enabled = false;
+    world.get_mut::<Transform3d>(anchor).unwrap().translation.x = -2048.0;
+    app.step_fixed(Duration::from_millis(16)).unwrap();
+    let inactive = brain(&app, camera);
+    assert_eq!(inactive.active(), Some(target));
+    assert_eq!(inactive.blend_progress(), 1.0);
+    let shot = inactive.current_shot().unwrap();
+    assert_eq!(Vec3::from(shot.pose.translation), Vec3::X * 2058.0);
+    assert_eq!(shot.projection, end_lens);
+}
+
+#[test]
+fn replacing_or_manually_advancing_a_disabled_brain_invalidates_its_blend_timing() {
+    #[derive(Component)]
+    struct SuspendedCamera;
+
+    let mut app = app();
+    let world = app.world_mut().unwrap();
+    world.register_disabling_component::<SuspendedCamera>();
+    let [replaced, edited] = std::array::from_fn(|_| {
+        world
+            .spawn((
+                camera(),
+                CameraBrain3d::default().with_default_blend(0.5, Easing::Step),
+            ))
+            .id()
+    });
+    let lens = perspective(0.8, 0.25, 20.0);
+    let start = spawn_shot(&mut app, 0, 4098.0, 0.0, lens);
+    advance(&mut app, 0);
+    let target = spawn_shot(&mut app, 1, 4106.0, 0.0, orthographic(6.0, 0.25, 100.0));
+    advance(&mut app, 0);
+    advance(&mut app, 125);
+    let old = brain(&app, replaced);
+    let shot = old.current_shot().unwrap();
+    assert_eq!(old.active(), Some(target));
+    assert_eq!(old.blend_progress(), 0.25);
+
+    let mut replacement = CameraBrain3d::default();
+    let state = replacement.blend_state_mut();
+    state.retarget(Some(target), shot, 2.0, Easing::Step, true);
+    state.advance(0.5, shot, CameraShot3d::mix);
+    state.queue_cut(start, 0.5);
+    assert_eq!(replacement.blend_progress(), old.blend_progress());
+
+    let world = app.world_mut().unwrap();
+    world
+        .entity_mut(replaced)
+        .insert((replacement, SuspendedCamera));
+    world.get_mut::<Camera3d>(edited).unwrap().enabled = false;
+    let mut manual = world.get_mut::<CameraBrain3d>(edited).unwrap();
+    manual
+        .blend_state_mut()
+        .advance(0.125, shot, CameraShot3d::mix);
+    assert_eq!(manual.blend_progress(), 0.5);
+    advance(&mut app, 125);
+    assert_eq!(brain(&app, replaced).blend_progress(), 0.25);
+    assert_eq!(brain(&app, edited).blend_progress(), 0.5);
+
+    app.world_mut()
+        .unwrap()
+        .spawn((FloatingOrigin3d, Transform3d::from_xyz(4096.0, 0.0, 0.0)));
+    app.step_fixed(Duration::from_millis(16)).unwrap();
+    for camera in [replaced, edited] {
+        let rebased = brain(&app, camera);
+        assert_eq!(rebased.active(), Some(target));
+        assert_eq!(rebased.blend_progress(), 1.0);
+        let shot = rebased.current_shot().unwrap();
+        assert_eq!(Vec3::from(shot.pose.translation), Vec3::X * 2.0);
+        assert_eq!(shot.projection, lens);
+    }
+
+    app.world_mut()
+        .unwrap()
+        .entity_mut(replaced)
+        .remove::<SuspendedCamera>();
+    advance(&mut app, 0);
+    assert_eq!(brain(&app, replaced).active(), Some(start));
+    assert_eq!(brain(&app, replaced).blend_progress(), 0.0);
+    assert_eq!(
+        brain(&app, replaced).current_shot().unwrap().projection,
+        lens
+    );
+}
+
+#[test]
+fn paused_blend_keeps_its_lens_until_exact_elapsed_time_after_rebase() {
+    let mut app = app();
+    let camera = app
+        .world_mut()
+        .unwrap()
+        .spawn((
+            camera(),
+            CameraBrain3d::default().with_default_blend(0.5, Easing::Linear),
+        ))
+        .id();
+    let start_lens = perspective(0.8, 0.25, 20.0);
+    let end_lens = orthographic(6.0, 0.25, 100.0);
+    spawn_shot(&mut app, 0, 4098.0, 0.0, start_lens);
+    advance(&mut app, 0);
+    spawn_shot(&mut app, 1, 4106.0, 0.0, end_lens);
+    advance(&mut app, 0);
+    advance(&mut app, 250);
+    app.update_with_delta(Duration::from_nanos(249_999_999))
+        .unwrap();
+    // The public f32 progress has rounded to one, but the f64 clock is still in the blend.
+    assert_eq!(brain(&app, camera).blend_progress(), 1.0);
+    assert_eq!(
+        brain(&app, camera).current_shot().unwrap().projection,
+        start_lens
+    );
+    let world = app.world_mut().unwrap();
+    world
+        .resource_mut::<RuntimeTimeSettings>()
+        .set_time_scale(0.0)
+        .unwrap();
+    world.spawn((FloatingOrigin3d, Transform3d::from_xyz(4096.0, 0.0, 0.0)));
+
+    app.step_fixed(Duration::from_millis(16)).unwrap();
+    let shot = brain(&app, camera).current_shot().unwrap();
+    assert_eq!(Vec3::from(shot.pose.translation), Vec3::X * 10.0);
+    assert_eq!(shot.projection, start_lens);
+    advance(&mut app, 125);
+    assert_mapping(
+        mapping(&app, camera),
+        Mat4::from_translation(Vec3::X * 10.0),
+        start_lens,
+    );
+
+    app.world_mut()
+        .unwrap()
+        .resource_mut::<RuntimeTimeSettings>()
+        .set_time_scale(1.0)
+        .unwrap();
+    app.update_with_delta(Duration::from_nanos(2)).unwrap();
+    assert_mapping(
+        mapping(&app, camera),
+        Mat4::from_translation(Vec3::X * 10.0),
+        end_lens,
     );
 }
 

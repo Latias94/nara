@@ -4,7 +4,7 @@ use nara_asset::{
     Asset, AssetProductRef, AssetServer, AssetSlotRevision, Assets, Handle,
     model::{Material3dAsset, MeshAsset},
 };
-use nara_core::{Aabb3d, Affine3A};
+use nara_core::{Aabb3d, Affine3A, Mat4, Vec3};
 use nara_render_data::MultiMesh3d;
 
 use super::{
@@ -26,6 +26,7 @@ pub(super) struct MultiSource<'a> {
     pub(super) draw: MultiDraw,
     pub(super) record: &'a MultiMesh3dInstance,
     pub(super) deformation: Option<&'a Deformation>,
+    pub(super) translation_low: Vec3,
 }
 
 type Query = (
@@ -96,12 +97,32 @@ impl MultiExtractor {
                 records.len(),
                 multi.motion_revision(),
             );
+            let host = Mat4::from(world_from_host).as_dmat4();
+            let host_origin = host.w_axis.truncate();
             for (ordinal, record) in records.iter().enumerate() {
                 let key = InstanceKey(entity.id(), Variant::Authored, Some(ordinal));
                 let cached = table.slots.get(&key).filter(|_| !dirty.contains(&ordinal));
-                let transform = cached.map_or_else(
-                    || world_from_host * record.transform,
-                    |&slot| table.draws[slot].transform,
+                let (transform, translation_low) = cached.map_or_else(
+                    || {
+                        let offset =
+                            host.transform_vector3(record.transform.translation.as_dvec3());
+                        // Keep the rounding residual until projection subtracts its origin.
+                        let high = (host_origin + offset).as_vec3();
+                        let low = ((host_origin - high.as_dvec3()) + offset).as_vec3();
+                        (
+                            Affine3A {
+                                matrix3: world_from_host.matrix3 * record.transform.matrix3,
+                                translation: high.into(),
+                            },
+                            low,
+                        )
+                    },
+                    |&slot| {
+                        (
+                            table.draws[slot].transform,
+                            table.data[slot].translation_low(),
+                        )
+                    },
                 );
                 table.extract_draw(
                     world,
@@ -125,6 +146,7 @@ impl MultiExtractor {
                             },
                             record,
                             deformation: deformation.as_ref(),
+                            translation_low,
                         }),
                     },
                 )?;

@@ -4,12 +4,12 @@ use std::{
 };
 
 use nara_asset::model::MeshTopology;
-use nara_core::{Color, Vec2, Vec3};
+use nara_core::{Aabb3d, Color, Mat4, Vec2, Vec3};
 use nara_ecs::World;
 use nara_render_3d::{
-    AmbientLight, Camera3d, Gpu3dPass, MaterialLayoutTier, MsaaSamples, Projection3d,
-    PsoPrewarmTarget, RenderFeature3d, RenderFeature3dPrepare, RenderFeature3dStage,
-    RenderFeature3dView,
+    AmbientLight, Camera3d, DirectionalLight, Gpu3dPass, MaterialLayoutTier, MsaaSamples,
+    Projection3d, PsoPrewarmTarget, RenderFeature3d, RenderFeature3dPrepare,
+    RenderFeature3dShadowCasterView, RenderFeature3dStage, RenderFeature3dView, ShadowConfig3d,
 };
 use nara_render_core::{
     Extent2d, ExtractedView, ExtractedViews, RenderFramePacket, RenderFrameSourceGeneration,
@@ -20,12 +20,13 @@ use nara_render_core::{
 };
 use nara_scene::spatial::{GlobalTransform3d, Transform3d};
 
-use super::{Heightfield3dAsset, Terrain3d, TerrainFeature3d};
+use super::{Heightfield3dAsset, Terrain3d, TerrainFeature3d, TerrainUniform};
 
 #[derive(Default)]
 struct ObservedTerrain {
     terrain: TerrainFeature3d,
     cache_cleared_after_extract: bool,
+    cascade_round_trip_errors: Vec<f32>,
 }
 
 struct TerrainProbe(Arc<Mutex<ObservedTerrain>>);
@@ -45,6 +46,58 @@ impl RenderFeature3d for TerrainProbe {
 
     fn extract(&mut self, world: &World, frame: &RenderFramePacket) {
         self.0.lock().unwrap().terrain.extract(world, frame);
+    }
+
+    fn casts_shadows(&self) -> bool {
+        true
+    }
+
+    fn needs_shadow_cascades(&self) -> bool {
+        true
+    }
+
+    fn shadow_caster_bounds(&self, view: &ExtractedView, visit: &mut dyn FnMut(Aabb3d)) {
+        self.0
+            .lock()
+            .unwrap()
+            .terrain
+            .shadow_caster_bounds(view, visit);
+    }
+
+    fn prepare_shadow_caster(
+        &mut self,
+        cascade: &RenderFeature3dShadowCasterView<'_>,
+        gpu: &mut RenderFeature3dPrepare<'_, '_>,
+    ) -> Result<(), WgpuRenderError> {
+        let mut observed = self.0.lock().unwrap();
+        observed.terrain.prepare_shadow_caster(cascade, gpu)?;
+        let uniform: TerrainUniform =
+            bytemuck::pod_read_unaligned(&observed.terrain.bytes[..size_of::<TerrainUniform>()]);
+        let origin = cascade.camera.raster_origin();
+        let mut relative = Mat4::from_cols_array_2d(&uniform.world_from_local);
+        relative.w_axis -= origin.extend(0.0);
+        let expected = cascade.clip_from_origin(origin) * relative;
+        assert_eq!(uniform.clip_from_local, expected.to_cols_array_2d());
+
+        let mut round_trip = cascade.clip_from_origin(Vec3::ZERO);
+        round_trip.w_axis = (round_trip.as_dmat4() * origin.as_dvec3().extend(1.0)).as_vec4();
+        let error = ((round_trip * relative).w_axis - expected.w_axis)
+            .abs()
+            .max_element();
+        observed.cascade_round_trip_errors.push(error);
+        Ok(())
+    }
+
+    fn record_shadow_caster(
+        &mut self,
+        cascade: &RenderFeature3dShadowCasterView<'_>,
+        pass: &mut wgpu::RenderPass<'_>,
+    ) -> Result<(), WgpuRenderError> {
+        self.0
+            .lock()
+            .unwrap()
+            .terrain
+            .record_shadow_caster(cascade, pass)
     }
 
     fn prepare(
@@ -68,6 +121,96 @@ impl RenderFeature3d for TerrainProbe {
         observed.cache_cleared_after_extract = !observed.terrain.textures.is_empty();
         observed.terrain.clear_caches();
     }
+}
+
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+fn distant_terrain_uploads_the_native_camera_relative_cascade_projection() {
+    let gpu = GpuContext::request(
+        wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env()),
+        None,
+    )
+    .unwrap();
+    let observed = Arc::new(Mutex::new(ObservedTerrain::default()));
+    let mut pass = Gpu3dPass::default();
+    pass.register_feature(
+        RenderFeature3dStage::AfterOpaque,
+        TerrainProbe(Arc::clone(&observed)),
+    );
+    let mut renderer = Renderer::new(gpu);
+    renderer
+        .passes_mut()
+        .register_view_pass(ViewDimension::ThreeD, pass)
+        .unwrap();
+    let mut world = World::new();
+    world.insert_resource(ShadowConfig3d {
+        cascade_resolution: 256,
+        shadow_distance: 40.0,
+        ..Default::default()
+    });
+    let sun = Transform3d::looking_at(Vec3::new(-8.0, 11.0, 3.0), Vec3::ZERO, Vec3::Y).unwrap();
+    world.spawn((
+        DirectionalLight {
+            color: Color::WHITE,
+            intensity: 4.0,
+            shadows_enabled: true,
+        },
+        sun,
+        GlobalTransform3d::from_transform(sun),
+    ));
+    let base = Vec3::new(8_388_608.0, 0.0, 4_194_304.0);
+    let terrain = Transform3d::from_translation(base);
+    let field = Heightfield3dAsset::flat(17, 17, Vec2::splat(8.0), 1.0).unwrap();
+    world.spawn((
+        Terrain3d::new(field),
+        terrain,
+        GlobalTransform3d::from_transform(terrain),
+    ));
+    let eye = Transform3d::looking_at(base + Vec3::new(0.0, 10.0, 9.0), base, Vec3::Y).unwrap();
+    let camera = world.spawn(Camera3d::default()).id();
+    let extent = Extent2d::new(32, 32).unwrap();
+    let viewport = ViewportRect::from_extent(extent).unwrap();
+    let image = RenderImagePacket::new(RenderImage2d::allocate_handle().unwrap(), extent).unwrap();
+    let mut views = ExtractedViews::default();
+    views.push(ExtractedView {
+        id: RenderViewId::try_acquire().unwrap(),
+        camera_entity: camera,
+        target: RenderTarget::Image(image.image()),
+        order: 0,
+        viewport,
+        mapping: Projection3d::Orthographic {
+            viewport_height: 14.0,
+            near: 0.1,
+            far: 40.0,
+        }
+        .view_mapping(eye.affine().into(), viewport)
+        .unwrap()
+        .into(),
+        load: ViewLoadOp::Clear(Color::BLACK),
+    });
+    let packet = build_image_render_frame_packet(
+        RenderFrameSourceGeneration::try_acquire().unwrap(),
+        0,
+        &views,
+        image,
+    )
+    .unwrap()
+    .unwrap();
+    renderer
+        .render_to_image(&world, &RenderInput::capture(&world, packet))
+        .unwrap();
+    renderer.poll_gpu().unwrap();
+    renderer.check_errors().unwrap();
+    let observed = observed.lock().unwrap();
+    assert_eq!(observed.cascade_round_trip_errors.len(), 3);
+    assert!(
+        observed
+            .cascade_round_trip_errors
+            .iter()
+            .any(|error| *error > 0.002),
+        "{:?}",
+        observed.cascade_round_trip_errors
+    );
 }
 
 #[test]

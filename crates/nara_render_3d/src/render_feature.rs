@@ -202,8 +202,36 @@ pub struct RenderFeature3dCascades<'a> {
 pub struct RenderFeature3dShadowCasterView<'a> {
     pub camera: RenderFeature3dView<'a>,
     pub cascade_index: usize,
-    pub world_to_clip: Mat4,
+    pub(crate) projection: ShadowProjection,
     pub resolution: u32,
+}
+
+impl RenderFeature3dShadowCasterView<'_> {
+    /// Cascade projection for positions expressed relative to `origin` in the local world.
+    #[must_use]
+    pub fn clip_from_origin(&self, origin: Vec3) -> Mat4 {
+        self.projection.relative_to(origin)
+    }
+}
+
+/// A shadow projection anchored before its translation can lose precision in f32.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ShadowProjection {
+    pub(crate) origin: Vec3,
+    pub(crate) relative: Mat4,
+}
+
+impl ShadowProjection {
+    pub(crate) fn relative_to(self, origin: Vec3) -> Mat4 {
+        let delta = origin.as_dvec3() - self.origin.as_dvec3();
+        let translation = self.relative.as_dmat4() * delta.extend(1.0);
+        Mat4::from_cols(
+            self.relative.x_axis,
+            self.relative.y_axis,
+            self.relative.z_axis,
+            translation.as_vec4(),
+        )
+    }
 }
 
 /// Camera and attachment information shared by a feature's preparation and recording.

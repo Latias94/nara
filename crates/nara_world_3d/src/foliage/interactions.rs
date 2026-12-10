@@ -43,7 +43,7 @@ impl FootprintTrail {
         let mut selection = WorldInteractorSelection::default();
         let view = shadow_projection.map_or_else(
             || InteractorView::new(view, None),
-            |(clip, eye)| InteractorView::for_shadow(clip, eye),
+            |(clip, origin)| InteractorView::for_shadow(clip, origin),
         );
         if let Some(view) = view {
             let (active, history) = self.samples.split_at(self.active_count);
@@ -203,7 +203,7 @@ mod tests {
         };
         world.resource_scope(|world, mut state: Mut<WorldInteractorState3d>| {
             let mut query = world.query::<(Entity, &WorldInteractor3d, &GlobalTransform3d)>();
-            state.extract(time.delta_seconds(), query.iter(world));
+            state.extract(time.delta_seconds(), Default::default(), query.iter(world));
         });
         trail.extract(world, time);
     }
@@ -242,15 +242,17 @@ mod tests {
         let mut world = World::new();
         let mut trail = FootprintTrail::default();
         let mask = RenderLayers::DEFAULT;
-        let contact = Vec3::new(4.0, 0.0, 0.5);
+        let origin = Vec3::X * 2_097_152.0;
+        let contact = origin + Vec3::new(4.0, 0.0, 0.5);
         spawn_contact(&mut world, contact, mask);
         spawn_contact(&mut world, contact, RenderLayers::layer(1));
+        spawn_contact(&mut world, origin - Vec3::X * 4.0, mask);
         sample(&mut world, &mut trail, 100, 100);
 
         let camera = view(Mat4::IDENTITY);
         assert!(trail.select(&camera, mask, None, 0.0).rows().is_empty());
         let cascade = Mat4::from_translation(Vec3::new(-4.0, 0.0, 0.0));
-        let selection = trail.select(&camera, mask, Some((cascade, Vec3::ZERO)), 0.0);
+        let selection = trail.select(&camera, mask, Some((cascade, origin)), 0.0);
         assert_eq!(selection.rows().len(), 1);
         assert_eq!(
             &selection.rows()[0].position_radius[..3],

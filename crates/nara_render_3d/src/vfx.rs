@@ -4,8 +4,11 @@ use nara_app::{App, CoreStage, PluginError, VirtualTime};
 use nara_asset::AssetProductRef;
 use nara_core::{Color, Vec2};
 use nara_ecs::{
-    Component, IntoScheduleConfigs, Query, Res,
-    bevy_ecs::{entity_disabling::Disabled, query::Allow},
+    Component, IntoScheduleConfigs, Query, Res, World,
+    bevy_ecs::{
+        entity_disabling::DefaultQueryFilters,
+        query::{AnyOf, FilteredAccess, QueryBuilder},
+    },
 };
 use nara_scene::{
     WorldOriginRebase, WorldOriginRebaseEvent, WorldOriginRebaseSet,
@@ -97,16 +100,24 @@ pub(crate) fn install(app: &mut App) -> Result<(), PluginError> {
     Ok(())
 }
 
-fn rebase_vfx(
-    event: Res<WorldOriginRebaseEvent>,
-    mut emitters: Query<&mut ParticleEmitter3d, Allow<Disabled>>,
-    mut trails: Query<&mut Trail3d, Allow<Disabled>>,
-) {
-    for mut emitter in &mut emitters {
-        emitter.translate_origin(-event.delta);
+fn rebase_vfx(world: &mut World) {
+    let delta = -world.resource::<WorldOriginRebaseEvent>().delta;
+    // Sleeping effects still need to cross the origin barrier with the rest of the world.
+    let mut access = FilteredAccess::default();
+    if let Some(filters) = world.get_resource::<DefaultQueryFilters>() {
+        for component in filters.disabling_ids() {
+            access.access_mut().add_archetypal(component);
+        }
     }
-    for mut trail in &mut trails {
-        trail.translate_origin(-event.delta);
+    let mut query = QueryBuilder::<AnyOf<(&mut ParticleEmitter3d, &mut Trail3d)>>::new(world);
+    query.extend_access(access);
+    for (emitter, trail) in query.build().iter_mut(world) {
+        if let Some(mut emitter) = emitter {
+            emitter.translate_origin(delta);
+        }
+        if let Some(mut trail) = trail {
+            trail.translate_origin(delta);
+        }
     }
 }
 

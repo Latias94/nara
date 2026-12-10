@@ -9,6 +9,7 @@ pub mod picking;
 pub mod pose;
 #[cfg(feature = "physics")]
 pub mod ragdoll;
+mod rebase;
 pub mod retarget;
 #[cfg(all(feature = "physics", feature = "audio"))]
 pub use audio_occlusion::{

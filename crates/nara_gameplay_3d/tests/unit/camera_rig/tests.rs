@@ -3,7 +3,9 @@ use std::time::Duration;
 use nara_app::{App, CoreStage, FrameIntent, RuntimeTimeSettings};
 use nara_asset::AssetPlugin;
 use nara_core::{Quat, Vec2, Vec3};
-use nara_ecs::{Entity, IntoScheduleConfigs, Query, ResMut};
+use nara_ecs::{
+    Component, Entity, IntoScheduleConfigs, Query, ResMut, bevy_ecs::entity_disabling::Disabled,
+};
 use nara_input::{
     ButtonTransitionPhase::{Pressed, Released},
     InputEdge, InputEdgeKind, InputFrame, InputPlugin, InputPointerId, InputSeatId, InputSet,
@@ -11,6 +13,7 @@ use nara_input::{
 };
 use nara_render_core::RenderTarget;
 use nara_scene::spatial::{ChildOf, GlobalTransform3d, Spatial3dPlugin, Transform3d, Visibility};
+use nara_scene::{FloatingOrigin3d, WorldOriginOffset3d};
 use nara_window::{CursorGrabMode, CursorOptions, PrimaryWindowId, Window, WindowId};
 
 use nara_render_core::scene3d::Camera3d;
@@ -27,6 +30,9 @@ const WINDOW: InputWindowId = InputWindowId::new(11);
 const OTHER_WINDOW: InputWindowId = InputWindowId::new(12);
 const SEAT: InputSeatId = InputSeatId::new(3);
 const STEP: Duration = Duration::from_millis(40);
+
+#[derive(Component)]
+struct SuspendedCamera;
 
 fn app() -> App {
     let mut app = App::new();
@@ -594,6 +600,117 @@ fn spring_follow(partitions: &[Duration]) -> Vec3 {
 #[test]
 fn spring_follow_uses_virtual_delta_and_supports_exact_steps_without_physics() {
     assert_vec(spring_follow(&[STEP * 2]), spring_follow(&[STEP, STEP]));
+}
+
+#[test]
+fn spring_arm_preserves_follow_lag_through_a_rebase_while_disabled() {
+    let mut app = app();
+    let shift = Vec3::new(4096.0, 0.0, -2048.0);
+    let world = app.world_mut().unwrap();
+    world.register_disabling_component::<SuspendedCamera>();
+    let target = world.spawn(Transform3d::from_translation(shift)).id();
+    let mut arm = SpringArm3d::new(Vec3::Z * 5.0);
+    arm.pivot_offset = Vec3::Y;
+    arm.follow_damping = 2.0;
+    let camera = world
+        .spawn((Camera3d::default(), arm, CameraTarget3d(target)))
+        .id();
+    app.step_fixed(STEP).unwrap();
+    assert_vec(
+        camera_at(&app, camera).translation,
+        shift + Vec3::new(0.0, 1.0, 5.0),
+    );
+
+    let world = app.world_mut().unwrap();
+    world.entity_mut(camera).insert((SuspendedCamera, Disabled));
+    world.spawn((FloatingOrigin3d, Transform3d::from_translation(shift)));
+    world.get_mut::<Transform3d>(target).unwrap().translation += Vec3::X * 8.0;
+    app.step_fixed(STEP).unwrap();
+    assert_eq!(
+        app.world().resource::<WorldOriginOffset3d>().last_delta,
+        shift
+    );
+
+    app.world_mut()
+        .unwrap()
+        .entity_mut(camera)
+        .remove::<(SuspendedCamera, Disabled)>();
+    app.step_fixed(STEP).unwrap();
+    let expected_x = 8.0 * -(-2.0 * STEP.as_secs_f32()).exp_m1();
+    assert_vec(
+        camera_at(&app, camera).translation,
+        Vec3::new(expected_x, 1.0, 5.0),
+    );
+    assert_eq!(app.world().get::<SpringArm3d>(camera), Some(&arm));
+}
+
+#[test]
+fn targetless_orbit_keeps_its_pending_pan_but_targeted_focus_stays_local() {
+    let mut app = app();
+    let shift = Vec3::Z * 4096.0;
+    let world = app.world_mut().unwrap();
+    world.register_disabling_component::<SuspendedCamera>();
+    let settings = OrbitCamera3d {
+        focus: shift + Vec3::Y * 3.0,
+        distance: 10.0,
+        pan_damping: 2.0,
+        pan_sensitivity: 0.01,
+        ..OrbitCamera3d::default()
+    };
+    let camera = world.spawn((Camera3d::default(), settings)).id();
+    let target = world.spawn(Transform3d::from_translation(shift)).id();
+    let targeted = world
+        .spawn((
+            Camera3d::default(),
+            OrbitCamera3d {
+                focus: Vec3::Y * 2.0,
+                input_seat: None,
+                ..settings
+            },
+            CameraTarget3d(target),
+        ))
+        .id();
+    app.update_with_delta(STEP).unwrap();
+    send(
+        &mut app,
+        WINDOW,
+        InputSeatId::PRIMARY,
+        [
+            button(MouseButton::Middle, Pressed, Vec2::ZERO),
+            cursor(-Vec2::X * 5.0),
+            button(MouseButton::Middle, Released, -Vec2::X * 5.0),
+        ],
+    );
+    app.update_with_delta(STEP).unwrap();
+    let before = camera_at(&app, camera);
+    let weight = -(-2.0 * STEP.as_secs_f32()).exp_m1();
+    assert_vec(before.translation, Vec3::new(0.5 * weight, 3.0, 4106.0));
+
+    let world = app.world_mut().unwrap();
+    world.entity_mut(camera).insert(SuspendedCamera);
+    world.spawn((FloatingOrigin3d, Transform3d::from_translation(shift)));
+    app.step_fixed(STEP).unwrap();
+    app.world_mut()
+        .unwrap()
+        .entity_mut(camera)
+        .remove::<SuspendedCamera>();
+    app.update_with_delta(STEP).unwrap();
+    let after = camera_at(&app, camera);
+    let expected_x = before.translation.x + (0.5 - before.translation.x) * weight;
+    assert_vec(after.translation, Vec3::new(expected_x, 3.0, 10.0));
+    assert_eq!(after.rotation, before.rotation);
+    assert_eq!(
+        app.world().get::<OrbitCamera3d>(camera).unwrap().focus,
+        Vec3::Y * 3.0
+    );
+    assert_eq!(
+        app.world().get::<OrbitCamera3d>(targeted).unwrap().focus,
+        Vec3::Y * 2.0
+    );
+    assert_vec(
+        camera_at(&app, targeted).translation,
+        Vec3::new(0.0, 2.0, 10.0),
+    );
 }
 
 fn fly_damped_run(partitions: &[Duration]) -> Vec3 {

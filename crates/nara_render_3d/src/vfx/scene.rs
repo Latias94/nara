@@ -35,13 +35,13 @@ pub(crate) struct VfxItem {
 
 pub(crate) enum VfxGeometry {
     Quad {
-        center: Vec3,
+        center: [f64; 3],
         size: Vec2,
         color: [f32; 4],
         facing: QuadFacing,
     },
     Mesh {
-        center: Vec3,
+        center: [f64; 3],
         orientation: Quat,
         scale: f32,
         color: [f32; 4],
@@ -134,7 +134,7 @@ impl VfxScene {
             };
             self.items.push(VfxItem {
                 geometry: VfxGeometry::Quad {
-                    center,
+                    center: center.as_dvec3().to_array(),
                     size,
                     color,
                     facing,

@@ -4,7 +4,7 @@ use nara_render_core::{Extent2d, ViewMapping3d, gpu::PooledTextureDescriptor};
 use nara_render_data::RenderLayers;
 use nara_scene::spatial::Frustum;
 
-use crate::{RenderFeature3dCascades, ShadowConfig3d};
+use crate::{RenderFeature3dCascades, ShadowConfig3d, render_feature::ShadowProjection};
 
 use super::{
     instances::Draw,
@@ -19,30 +19,6 @@ mod render_tests;
 
 pub(super) const CASCADE_COUNT: usize = 3;
 const NORMAL_OFFSET_TEXELS: f32 = 0.6;
-
-/// A shadow projection anchored before its translation can lose precision in f32.
-#[derive(Clone, Copy)]
-pub(super) struct ShadowProjection {
-    pub(super) origin: Vec3,
-    pub(super) relative: Mat4,
-}
-
-impl ShadowProjection {
-    pub(super) fn relative_to(self, origin: Vec3) -> Mat4 {
-        let delta = origin.as_dvec3() - self.origin.as_dvec3();
-        let translation = self.relative.as_dmat4() * delta.extend(1.0);
-        Mat4::from_cols(
-            self.relative.x_axis,
-            self.relative.y_axis,
-            self.relative.z_axis,
-            translation.as_vec4(),
-        )
-    }
-
-    pub(super) fn world_to_clip(self) -> Mat4 {
-        self.relative_to(Vec3::ZERO)
-    }
-}
 
 pub(super) struct Cascades {
     pub(super) matrices: [ShadowProjection; CASCADE_COUNT],
@@ -80,6 +56,7 @@ impl Cascades {
         let light_from_world = look_to_mat4(Vec3::ZERO, light_direction, up);
         let light_transform = Affine3A::from_mat4(light_from_world);
         let origin = camera.relative_origin(None);
+        let absolute_origin = scene.world_origin.local_to_world_f64(origin);
         let mapping = ViewMapping3d::new(camera.relative_clip(origin))?;
         let near_center_relative = mapping.ray(Vec2::ZERO)?.origin();
         let relative_to_light = |bounds: Aabb3d| {
@@ -171,7 +148,7 @@ impl Cascades {
                 &caster_bounds,
                 resolution,
                 margin,
-                origin,
+                absolute_origin,
             )?;
             matrix.relative = fit.matrix;
             texel_sizes[index] = fit.texel_size;
@@ -221,7 +198,7 @@ impl Cascades {
     ) -> RenderFeature3dCascades<'a> {
         RenderFeature3dCascades {
             shadow_map,
-            matrices: self.matrices.map(ShadowProjection::world_to_clip),
+            matrices: self.matrices.map(|matrix| matrix.relative_to(Vec3::ZERO)),
             light_direction: self.light_direction,
             light_radiance: self.light_radiance,
             is_dominant: self.light == 0,
@@ -295,7 +272,7 @@ fn fit_cascade(
     caster_bounds: &[Aabb3d],
     resolution: u32,
     margin: f32,
-    origin: Vec3,
+    absolute_origin: [f64; 3],
 ) -> Option<CascadeFit> {
     let center: Vec3 = corners.iter().map(|&corner| corner * 0.125).sum();
     let radius = corners
@@ -311,14 +288,17 @@ fn fit_cascade(
     let texel = 2.0 * radius / resolution as f32;
     let center = light_from_world.transform_point3(center);
     // Keep the grid anchored in world space even as the camera-relative origin moves.
+    let [x, y, z] = absolute_origin;
+    let absolute_origin = Vec3::ZERO.as_dvec3().with_x(x).with_y(y).with_z(z);
     let grid_origin = light_from_world
         .as_dmat4()
-        .transform_vector3(origin.as_dvec3())
+        .transform_vector3(absolute_origin)
         .truncate();
     let texel64 = f64::from(texel);
-    let center_xy = (((center.truncate().as_dvec2() + grid_origin) / texel64).round() * texel64
-        - grid_origin)
-        .as_vec2();
+    let center_xy = center.truncate();
+    let phase =
+        (center_xy.as_dvec2() + grid_origin.rem_euclid(Vec2::splat(texel).as_dvec2())) / texel64;
+    let center_xy = center_xy + ((phase.round() - phase) * texel64).as_vec2();
     let min_xy = center_xy - Vec2::splat(radius);
     let max_xy = center_xy + Vec2::splat(radius);
 

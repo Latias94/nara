@@ -31,10 +31,15 @@ fn mesh_snapshots_reject_stale_stamps_and_retired_producer_leases() {
     let weak = Arc::downgrade(&lease);
     snapshots.publish(
         target,
-        TargetMeshes::new(stamp, HashMap::from([(view, Vec::new())]), move || {
-            weak.upgrade()
-                .is_some_and(|lease| lease.load(Ordering::Acquire))
-        }),
+        TargetMeshes::new(
+            stamp,
+            [120.0, -5.0, 38.0],
+            HashMap::from([(view, Vec::new())]),
+            move || {
+                weak.upgrade()
+                    .is_some_and(|lease| lease.load(Ordering::Acquire))
+            },
+        ),
     );
     let ray = PresentedRay3d {
         window: WindowId::PRIMARY,
@@ -47,7 +52,10 @@ fn mesh_snapshots_reject_stale_stamps_and_retired_producer_leases() {
         raster_position: Vec2::ZERO,
         far_distance: None,
     };
-    assert_eq!(snapshots.with_view(ray, |draws| draws.len()), Some(0));
+    assert_eq!(
+        snapshots.with_view(ray, |draws, origin| (draws.len(), origin)),
+        Some((0, [120.0, -5.0, 38.0]))
+    );
     let stale = PresentedRay3d {
         presentation: RenderPresentationStamp {
             frame_index: 2,
@@ -55,7 +63,7 @@ fn mesh_snapshots_reject_stale_stamps_and_retired_producer_leases() {
         },
         ..ray
     };
-    assert_eq!(snapshots.with_view(stale, |draws| draws.len()), None);
+    assert_eq!(snapshots.with_view(stale, |draws, _| draws.len()), None);
     lease.store(false, Ordering::Release);
-    assert_eq!(snapshots.with_view(ray, |draws| draws.len()), None);
+    assert_eq!(snapshots.with_view(ray, |draws, _| draws.len()), None);
 }

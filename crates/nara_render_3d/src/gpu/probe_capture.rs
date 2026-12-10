@@ -8,7 +8,7 @@ use nara_render_core::{
     gpu::{GraphPass, RenderPassContext, ViewGraph, WgpuRenderError},
     graph::PassId,
 };
-use nara_scene::spatial::Frustum;
+use nara_scene::{WorldOriginOffset3d, spatial::Frustum};
 
 use crate::{MaterialLayoutTier, Projection3d, WorldWind3dView, wind::WindNoise};
 
@@ -56,10 +56,15 @@ impl Gpu3dPass {
             .reflection_extractor
             .capture(world, frusta.iter(), &mut probes);
         let ibl = self.gpu.as_ref().map(|gpu| &gpu.ibl);
+        let basis = world
+            .get_resource::<WorldOriginOffset3d>()
+            .copied()
+            .unwrap_or_default();
         self.lod_views
             .probes
             .extend(probes.iter().filter_map(|probe| {
-                IblCache::plan_capture(ibl, probe.capture_request()?).map(|(request, _)| request)
+                let (request, _) = IblCache::plan_capture(ibl, probe.capture_request()?)?;
+                Some((request, basis.world_f64_to_local(request.absolute_origin)))
             }));
     }
 
@@ -116,13 +121,17 @@ impl Gpu3dPass {
                 continue;
             };
             scheduled = true;
+            let origin = self
+                .scene
+                .world_origin
+                .world_f64_to_local(request.absolute_origin);
             let faces = faces
-                .map(|index| face_camera(request, index))
+                .map(|index| face_camera(request, origin, index))
                 .collect::<Result<Vec<_>, _>>()?;
             let lights = self.scene.capture_lighting(request.settings.capture_layers);
             lightmaps.add_cookies(
                 lights.visible_cookies(|center, radius| {
-                    let relative = center - request.origin;
+                    let relative = center - origin;
                     BoundingSphere::new(relative, radius).is_none_or(|sphere| {
                         faces
                             .iter()
@@ -135,7 +144,7 @@ impl Gpu3dPass {
                 if captures_draw(&self.scene, index, request)
                     && faces
                         .iter()
-                        .any(|(_, frustum)| face_sees(&self.scene, index, request.origin, frustum))
+                        .any(|(_, frustum)| face_sees(&self.scene, index, origin, frustum))
                 {
                     if self.scene.instances.draws[index].lightmap.is_some() {
                         lightmaps.add_draw(index, false);
@@ -251,6 +260,9 @@ impl DeviceData {
         work: &CaptureWork,
     ) -> Result<(), WgpuRenderError> {
         let request = work.request;
+        let origin = scene
+            .world_origin
+            .world_f64_to_local(request.absolute_origin);
         let limits = context.device.limits();
         let lights = scene.capture_lighting(request.settings.capture_layers);
         bytes.clear();
@@ -258,7 +270,7 @@ impl DeviceData {
         let lighting = append_lighting(
             bytes,
             &limits,
-            (&lights, request.origin, &self.lightmaps),
+            (&lights, origin, &self.lightmaps),
             None,
             tiles,
             &mut Vec::new(),
@@ -274,7 +286,7 @@ impl DeviceData {
             .filter(|&index| captures_draw(scene, index, request))
             .collect();
         for index in work.faces.clone() {
-            let (camera, frustum) = face_camera(request, index)?;
+            let (camera, frustum) = face_camera(request, origin, index)?;
             let direction = FACE_AXES[index as usize].0;
             let mut batches = Vec::new();
             scratch
@@ -283,12 +295,11 @@ impl DeviceData {
                     candidates
                         .iter()
                         .copied()
-                        .filter(|&draw| face_sees(scene, draw, request.origin, &frustum))
+                        .filter(|&draw| face_sees(scene, draw, origin, &frustum))
                         .map(|draw| {
                             (
                                 draw,
-                                (scene.instances.draws[draw].center - request.origin)
-                                    .dot(direction),
+                                (scene.instances.draws[draw].center - origin).dot(direction),
                             )
                         }),
                     |entity, material| self.pipelines.frame_material(entity, material),
@@ -302,11 +313,7 @@ impl DeviceData {
                 &limits,
                 (&lights, &lighting, wind),
                 request,
-                (
-                    camera,
-                    direction,
-                    scene.world_origin.local_to_world_f64(request.origin),
-                ),
+                (camera, direction, origin),
             )?;
             faces.push(CaptureFace {
                 index,
@@ -437,11 +444,15 @@ fn face_viewport(request: CaptureRequest) -> Result<(Extent2d, ViewportRect), Wg
     Ok((extent, viewport))
 }
 
-fn face_camera(request: CaptureRequest, index: u32) -> Result<(Camera, Frustum), WgpuRenderError> {
+fn face_camera(
+    request: CaptureRequest,
+    origin: Vec3,
+    index: u32,
+) -> Result<(Camera, Frustum), WgpuRenderError> {
     let (_, viewport) = face_viewport(request)?;
     let (direction, up) = FACE_AXES[index as usize];
     let transform =
-        Mat4::from_translation(request.origin) * look_to_mat4(Vec3::ZERO, direction, up).inverse();
+        Mat4::from_translation(origin) * look_to_mat4(Vec3::ZERO, direction, up).inverse();
     let projection = Projection3d::Perspective {
         fov_y: FRAC_PI_2,
         near: request.settings.near,
@@ -451,7 +462,7 @@ fn face_camera(request: CaptureRequest, index: u32) -> Result<(Camera, Frustum),
         .view_mapping(transform, viewport)
         .and_then(Camera::new)
         .ok_or(CAPTURE_CAMERA)?;
-    let clip = camera.relative_clip(request.origin);
+    let clip = camera.relative_clip(origin);
     let frustum = Frustum::from_clip_matrix(clip).ok_or(CAPTURE_CAMERA)?;
     Ok((camera, frustum))
 }
@@ -462,17 +473,17 @@ fn capture_face(
     limits: &wgpu::Limits,
     (lights, lighting, wind): (&ViewLights, &super::LightBindings, &WorldWind3dView<'_>),
     request: CaptureRequest,
-    (camera, direction, [x, _, z]): (Camera, Vec3, [f64; 3]),
+    (camera, direction, origin): (Camera, Vec3, Vec3),
 ) -> Result<ViewBindings, WgpuRenderError> {
     let (extent, viewport) = face_viewport(request)?;
     let side = request.settings.resolution;
-    let clip = camera.relative_clip(request.origin);
+    let clip = camera.relative_clip(origin);
     let mut data = ViewData::zeroed();
     data.world_to_clip = clip.to_cols_array_2d();
     data.clip_to_world = clip.inverse().to_cols_array_2d();
     data.prev_world_to_clip = data.world_to_clip;
-    data.camera_world_origin = request.origin.extend(0.0).to_array();
-    data.eye = request.origin.extend(1.0).to_array();
+    data.camera_world_origin = origin.extend(0.0).to_array();
+    data.eye = origin.extend(1.0).to_array();
     data.forward = direction.extend(0.0).to_array();
     data.ambient = lights.ambient.extend(0.0).to_array();
     data.fog = super::super::fog::ViewFog::default();
@@ -496,14 +507,7 @@ fn capture_face(
         time,
         params.turbulence,
     ];
-    let advection = params.direction.as_dvec2() * (f64::from(params.speed) * f64::from(time));
-    let scale = f64::from(params.noise_scale);
-    data.wind_uv_origin = [
-        ((x - advection.x) / scale).rem_euclid(1.0) as f32,
-        ((z - advection.y) / scale).rem_euclid(1.0) as f32,
-        0.0,
-        0.0,
-    ];
+    data.wind_uv_origin = crate::wind::vertex_wind_phase(request.absolute_origin, params, time);
     let local = &lights.data[lights.directional_count..];
     let grid = ClusterGrid::new(camera, viewport, Default::default());
     data.cluster = grid.view;

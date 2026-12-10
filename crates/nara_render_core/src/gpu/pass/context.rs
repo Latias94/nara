@@ -251,7 +251,7 @@ impl<'a> RenderPassContext<'a> {
                 target: self.frame.temporal_target(),
                 submission_sequence: self.resources.next_submission_sequence(),
                 camera,
-                world_origin_offset: self.resources.world_origin_offset,
+                world_origin_offset: self.frame.world_origin_offset(),
                 cut,
                 time_seconds: clock.map_or(0.0, |time| time.elapsed_seconds() as f32),
                 delta_seconds: clock.map_or(0.0, |time| time.delta_seconds().max(0.0)),

@@ -2,6 +2,18 @@ use nara_render_core::gpu::{GpuEpoch, RenderPassContext};
 use nara_render_data::wind3d::{SIZE, texel};
 pub use nara_render_data::{WorldWind3d, WorldWindState3d};
 use std::sync::{Arc, Weak};
+
+pub(crate) fn vertex_wind_phase([x, _, z]: [f64; 3], params: WorldWind3d, time: f32) -> [f32; 4] {
+    let advection = params.direction.as_dvec2() * (f64::from(params.speed) * f64::from(time));
+    let scale = f64::from(params.noise_scale);
+    [
+        ((x - advection.x) / scale).rem_euclid(1.0) as f32,
+        ((z - advection.y) / scale).rem_euclid(1.0) as f32,
+        0.0,
+        0.0,
+    ]
+}
+
 /// Borrowed global wind field and the residency token for its sampled texture.
 #[derive(Clone, Debug)]
 pub struct WorldWind3dView<'a> {

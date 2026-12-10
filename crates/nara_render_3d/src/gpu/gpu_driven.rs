@@ -1,6 +1,6 @@
 use std::{collections::HashMap, mem::size_of, sync::Weak};
 
-use nara_core::Mat4;
+use nara_core::{Mat4, Vec4};
 use nara_ecs::{Entity, Resource};
 use nara_render_core::{
     Extent2d, ExtractedView, RenderFramePacket, RenderFrameSourceGeneration,
@@ -158,6 +158,7 @@ struct HistoryKey {
 struct History {
     key: HistoryKey,
     clip: Mat4,
+    basis: [f64; 3],
 }
 
 #[derive(Default)]
@@ -167,10 +168,18 @@ struct TemporalHistory {
 }
 
 impl TemporalHistory {
-    fn previous_clip(&self, key: HistoryKey) -> Option<Mat4> {
+    fn previous_clip(&self, key: HistoryKey, basis: [f64; 3]) -> Option<Mat4> {
         self.previous
             .filter(|history| history.key == key)
-            .map(|history| history.clip)
+            .map(|history| {
+                let mut clip = history.clip;
+                if basis != history.basis {
+                    let [x, y, z] = std::array::from_fn(|axis| basis[axis] - history.basis[axis]);
+                    let delta = Vec4::W.as_dvec4().with_x(x).with_y(y).with_z(z);
+                    clip.w_axis = (clip.as_dmat4() * delta).as_vec4();
+                }
+                clip
+            })
     }
 
     fn publish(&mut self, stamp: RenderPresentationStamp) {
@@ -386,6 +395,7 @@ impl GpuDriven {
             .or_default();
         let extent = key.viewport.extent();
         let metadata = context.view_3d_metadata(view.id).copied();
+        let basis = context.frame.world_origin_offset();
         let clip = metadata.map_or_else(
             || batches.camera.mapping.world_to_clip_matrix(),
             |metadata| metadata.view_proj,
@@ -400,7 +410,7 @@ impl GpuDriven {
         }
         let previous_clip = metadata
             .filter(|metadata| metadata.temporal.history_reset)
-            .map_or_else(|| entry.history.previous_clip(key), |_| None);
+            .map_or_else(|| entry.history.previous_clip(key, basis), |_| None);
         let pyramid = entry.pyramid.as_ref().ok_or(missing_cull_data())?;
         self.scratch
             .fill(context, (batches, scene, slots), (&mut self.pool, vertices))?;
@@ -423,7 +433,7 @@ impl GpuDriven {
         cull.dispatch(context, buffers, (instance_count, argument_count), false)?;
         entry.instance_count = instance_count;
         entry.argument_count = argument_count;
-        entry.history.pending = Some((stamp, History { key, clip }));
+        entry.history.pending = Some((stamp, History { key, clip, basis }));
         if let Some((_, stats)) = &mut entry.recorded {
             stats.hiz_pass1_active = previous_clip.is_some();
         }

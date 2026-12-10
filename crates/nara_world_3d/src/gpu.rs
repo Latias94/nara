@@ -36,8 +36,8 @@ pub(crate) struct Surface<T> {
 }
 
 impl<T> Surface<T> {
-    pub(crate) fn local_eye(&self, view: &RenderFeature3dView<'_>) -> [f64; 3] {
-        let eye = view.raster_origin().as_dvec3();
+    pub(crate) fn local_eye(&self, eye: Vec3) -> [f64; 3] {
+        let eye = eye.as_dvec3();
         let center = Vec3::from(self.world_from_local.translation).as_dvec3();
         (Mat3::from(self.local_from_world.matrix3).as_dmat3() * (eye - center)).to_array()
     }
@@ -270,10 +270,7 @@ pub(crate) fn shadow_view<'a>(
     cascade: &RenderFeature3dShadowCasterView<'a>,
 ) -> RenderFeature3dView<'a> {
     let mut view = cascade.camera.clone();
-    view.view_proj = cascade.world_to_clip;
-    let mut clip = cascade.world_to_clip;
-    clip.w_axis = (clip.as_dmat4() * view.raster_origin().as_dvec3().extend(1.0)).as_vec4();
-    view.raster_relative_world_to_clip = clip;
+    view.raster_relative_world_to_clip = cascade.clip_from_origin(view.raster_origin());
     view.viewport.physical_width = cascade.resolution;
     view.viewport.physical_height = cascade.resolution;
     view

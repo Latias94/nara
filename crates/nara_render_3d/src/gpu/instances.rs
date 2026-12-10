@@ -72,7 +72,7 @@ type LodQuery = (
 pub(super) struct DrawData {
     // Position transform stores three rows with the last row implicitly (0, 0, 0, 1).
     world_from_local_rows: [[f32; 4]; 3],
-    // Inverse-transpose used for normals. It omits the inverse's translation.
+    // Inverse-transpose columns in xyz and the position translation residual in w.
     local_from_world_rows: [[f32; 4]; 3],
     pub(super) skin_offset: u32,
     pub(super) skin_count: u32,
@@ -87,24 +87,24 @@ pub(super) struct DrawData {
 }
 
 impl DrawData {
-    pub(super) fn relative_to(mut self, origin: Vec3) -> Self {
-        for (row, component) in self.world_from_local_rows.iter_mut().zip(origin.to_array()) {
-            row[3] -= component;
-        }
-        self
+    fn translation_low(&self) -> Vec3 {
+        Vec3::from_array(self.local_from_world_rows.map(|column| column[3]))
     }
 
     pub(super) fn lod_fade(self) -> f32 {
         f32::from_bits(self.morph[3])
     }
 
-    fn from_transform(transform: Affine3A) -> Option<Self> {
+    fn from_transform(transform: Affine3A, translation_low: Vec3) -> Option<Self> {
         let model = Mat4::from(transform);
         let determinant = model.determinant();
-        if !determinant.is_finite() || determinant == 0.0 {
+        if !transform.translation.is_finite() || !determinant.is_finite() || determinant == 0.0 {
             return None;
         }
-        let normal = model.inverse().transpose();
+        let mut normal = model.inverse().transpose();
+        normal.x_axis.w = translation_low.x;
+        normal.y_axis.w = translation_low.y;
+        normal.z_axis.w = translation_low.z;
         normal.is_finite().then(|| Self {
             world_from_local_rows: *model
                 .transpose()
@@ -460,13 +460,15 @@ impl InstanceTable {
         let shared_deformation = multi.and_then(|source| source.deformation);
         let deformed =
             multi.map_or_else(|| has_deformation(mesh), |_| shared_deformation.is_some());
+        let translation_low = multi.map_or(Vec3::ZERO, |source| source.translation_low);
         let multi = multi.map(|source| source.draw);
         let ordinal = multi.map(|instance| instance.ordinal);
         let local_bounds = multi.and_then(|instance| instance.local_bounds);
         let key = InstanceKey(entity.id(), request.variant, ordinal);
         let slot = self.slots.get(&key).copied();
         let previous = slot.map(|slot| &self.draws[slot]);
-        let transform_changed = previous.is_none_or(|draw| draw.transform != transform);
+        let transform_changed = previous.is_none_or(|draw| draw.transform != transform)
+            || slot.is_some_and(|slot| self.data[slot].translation_low() != translation_low);
         let mesh_changed = previous.is_none_or(|draw| !Arc::ptr_eq(&draw.mesh.0, mesh));
         let geometry_changed = transform_changed
             || mesh_changed
@@ -530,7 +532,7 @@ impl InstanceTable {
 
         let previous_data = slot.map(|slot| self.data[slot]);
         let data = if transform_changed {
-            DrawData::from_transform(transform)
+            DrawData::from_transform(transform, translation_low)
         } else {
             previous_data
         };
@@ -576,7 +578,14 @@ impl InstanceTable {
             data.flags &= REFLECTED_TRANSFORM;
             (Some(local_bounds.unwrap_or_else(|| mesh.0.bounds())), false)
         };
-        let bounds = local_bounds.and_then(|bounds| bounds.transformed(transform));
+        let bounds = local_bounds.and_then(|bounds| {
+            let bounds = bounds.transformed(transform)?;
+            if translation_low == Vec3::ZERO {
+                Some(bounds)
+            } else {
+                bounds.transformed(Affine3A::from_translation(translation_low))
+            }
+        });
         let center = bounds.map_or_else(|| transform.translation.into(), Aabb3d::center);
         let bounds = bounds.and_then(|bounds| pad_vertex_bounds(bounds, route.padding));
         let (material, double_sided) = if material_changed {
