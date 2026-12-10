@@ -5,12 +5,12 @@ use nara_core::Vec3;
 use nara_ecs::Resource;
 use rstar::{AABB, PointDistance, RTree, RTreeObject};
 
-use crate::{NavMeshAsset, NavMeshError, asset::LinkKey};
+use crate::{NavMeshAsset, NavMeshError, asset::LinkKey, tiled::NavTileRevision};
 
 mod binding;
 mod corridor;
 mod filter;
-mod funnel;
+pub(crate) mod funnel;
 mod search;
 mod surface;
 
@@ -22,7 +22,7 @@ pub use filter::{
     NavAreaId, NavAreaMask, NavQueryError, NavQueryFilter, OffMeshLink3d, OffMeshLinkId,
 };
 pub(crate) use search::{ArrivalId, DirectedLink, SearchQueue};
-pub(crate) use surface::Carve;
+pub(crate) use surface::{Carve, signed_distance};
 pub use surface::{NavRaycastHit, NavRaycastOutcome};
 
 /// Terrain-height waypoints and any off-mesh crossings between them.
@@ -32,6 +32,7 @@ pub struct NavPath3d {
     links: Vec<NavPathLink>,
     triangles: Vec<u32>,
     surface_generation: Arc<()>,
+    tile_corridor: Vec<NavTileRevision>,
 }
 
 impl NavPath3d {
@@ -44,6 +45,30 @@ impl NavPath3d {
     #[must_use]
     pub fn links(&self) -> &[NavPathLink] {
         &self.links
+    }
+
+    /// Published revisions of the distinct tiles along the corridor, in first-visit order.
+    #[must_use]
+    pub fn tile_corridor(&self) -> &[NavTileRevision] {
+        &self.tile_corridor
+    }
+
+    pub(crate) fn tiled(
+        points: Vec<Vec3>,
+        identity: Arc<()>,
+        corridor: Vec<NavTileRevision>,
+    ) -> Self {
+        Self {
+            points,
+            links: Vec::new(),
+            triangles: Vec::new(),
+            surface_generation: identity,
+            tile_corridor: corridor,
+        }
+    }
+
+    pub(crate) fn belongs_to(&self, identity: &Arc<()>) -> bool {
+        Arc::ptr_eq(&self.surface_generation, identity)
     }
 }
 
@@ -340,9 +365,9 @@ impl NavMeshQuery {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-struct Projection {
-    position: DVec3,
-    triangle: u32,
+pub(crate) struct Projection {
+    pub(crate) position: DVec3,
+    pub(crate) triangle: u32,
 }
 
 impl SurfaceQuery {
@@ -362,7 +387,7 @@ impl SurfaceQuery {
     }
 
     fn owns_path(&self, path: &NavPath3d) -> bool {
-        Arc::ptr_eq(&self.generation, &path.surface_generation)
+        path.belongs_to(&self.generation)
     }
 
     fn walkable(&self, index: u32, filter: &NavQueryFilter) -> bool {
@@ -382,13 +407,17 @@ impl SurfaceQuery {
         for arrival in corridor.arrivals {
             match arrival {
                 ArrivalId::Portal(edge) => {
-                    portals.push(self.asset.edge(edge));
+                    let points = self
+                        .asset
+                        .edge(edge)
+                        .map(|id| self.asset.vertices()[id as usize].as_dvec3());
+                    portals.push(funnel::PortalEdge::shared(points));
                     triangles.push((edge / 3) as u32);
                 }
                 ArrivalId::Link(key) => {
                     let (link, from, to) = self.links.traverse(key);
                     points.extend(
-                        funnel::pull(&self.asset, &portals, section_start, from.position)
+                        funnel::pull(&portals, section_start, from.position)
                             .into_iter()
                             .skip(1),
                     );
@@ -406,7 +435,7 @@ impl SurfaceQuery {
             }
         }
         points.extend(
-            funnel::pull(&self.asset, &portals, section_start, corridor.end)
+            funnel::pull(&portals, section_start, corridor.end)
                 .into_iter()
                 .skip(1),
         );
@@ -416,6 +445,7 @@ impl SurfaceQuery {
                 links,
                 triangles,
                 surface_generation: Arc::clone(&self.generation),
+                tile_corridor: Vec::new(),
             },
             is_partial: corridor.is_partial,
         }
@@ -482,7 +512,7 @@ impl SurfaceIndex {
     }
 
     // A preference returns None to skip a face, or a rank for equal-distance projections.
-    fn project(
+    pub(crate) fn project(
         &self,
         point: Vec3,
         max_distance: f32,
@@ -517,13 +547,13 @@ impl SurfaceIndex {
 }
 
 #[derive(Debug)]
-struct SurfaceTriangle {
+pub(crate) struct SurfaceTriangle {
     index: u32,
     points: [DVec3; 3],
 }
 
 impl SurfaceTriangle {
-    fn new(asset: &NavMeshAsset, index: u32) -> Self {
+    pub(crate) fn new(asset: &NavMeshAsset, index: u32) -> Self {
         Self {
             index,
             points: asset.triangles()[index as usize]
@@ -531,7 +561,7 @@ impl SurfaceTriangle {
         }
     }
 
-    fn closest(&self, point: DVec3) -> DVec3 {
+    pub(crate) fn closest(&self, point: DVec3) -> DVec3 {
         let [a, b, c] = self.points;
         let ab = b - a;
         let ac = c - a;

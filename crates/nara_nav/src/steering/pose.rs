@@ -7,12 +7,12 @@ use nara_ecs::{
 };
 use nara_scene::spatial::Transform3d;
 
-pub(super) type PoseQuery<'w, 's> =
+pub(crate) type PoseQuery<'w, 's> =
     Query<'w, 's, (Option<&'static Transform3d>, Option<&'static ChildOf>), Allow<Disabled>>;
 
 #[derive(Clone, Copy)]
-pub(super) struct WorldPose {
-    pub(super) affine: Affine3A,
+pub(crate) struct WorldPose {
+    pub(crate) affine: Affine3A,
     pub(super) depth: usize,
 }
 
@@ -28,20 +28,20 @@ impl Default for WorldPose {
 /// Resolve live local poses, including ancestors without a 3D transform. Navigation can run
 /// with only the asset and navigation plugins and can see local writes from fixed preparation.
 #[derive(Default)]
-pub(super) struct PoseCache {
+pub(crate) struct PoseCache {
     known: HashMap<Entity, Option<WorldPose>>,
     chain: Vec<(Entity, Option<Transform3d>)>,
     visiting: HashSet<Entity>,
 }
 
 impl PoseCache {
-    pub(super) fn clear(&mut self) {
+    pub(crate) fn clear(&mut self) {
         self.known.clear();
         self.chain.clear();
         self.visiting.clear();
     }
 
-    pub(super) fn resolve(
+    pub(crate) fn resolve(
         &mut self,
         entity: Entity,
         poses: &PoseQuery<'_, '_>,

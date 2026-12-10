@@ -7,7 +7,9 @@ use nara_ecs::{DetectChangesMut, Entity, Local, ParamSet, Query, Res, ResMut, Wi
 use nara_scene::spatial::Transform3d;
 use rstar::RTree;
 
-use crate::{NavAreaMask, NavMeshQuery, NavQueryFilter, query::Carve};
+use crate::{
+    NavAreaMask, NavMeshQuery, NavQueryFilter, NavTileObstacle, TiledNavMesh3d, query::Carve,
+};
 
 use super::{
     NavAgent3d, NavObstacle3d,
@@ -53,6 +55,7 @@ pub(crate) struct SteeringScratch {
 pub(crate) fn update(
     time: Res<FixedTime>,
     mut nav: ResMut<NavMeshQuery>,
+    tiled: Option<Res<TiledNavMesh3d>>,
     mut transforms: TransformAccess<'_, '_>,
     mut agents: Query<(Entity, &mut NavAgent3d), With<Transform3d>>,
     obstacles: Query<(Entity, &NavObstacle3d), With<Transform3d>>,
@@ -70,22 +73,45 @@ pub(crate) fn update(
     current.clear();
     let mut crowd = Vec::new();
     let mut moving = Vec::new();
-    let mut filter = nav.filter().clone();
+    let tiled = tiled.as_deref();
+    let mut filter = tiled
+        .map_or_else(|| nav.filter(), TiledNavMesh3d::filter)
+        .clone();
     let default_mask = filter.area_mask.0;
     {
         let poses = transforms.p0();
         cache.clear();
         let mut carves = Vec::new();
         for (entity, obstacle) in &obstacles {
-            let radius = nonnegative(obstacle.radius);
-            let height = nonnegative(obstacle.height);
-            if !obstacle.enabled || radius == 0.0 || height == 0.0 {
+            if !obstacle.enabled {
                 continue;
             }
             let Some(pose) = cache.resolve(entity, &poses) else {
                 continue;
             };
             let position = Vec3::from(pose.affine.translation);
+            if tiled.is_some() {
+                if let Some(shape) = NavTileObstacle::new(entity, *obstacle, pose.affine) {
+                    let center = shape.min.as_dvec3().midpoint(shape.max.as_dvec3());
+                    let radius = (shape.max.as_dvec3() - center).xz().max_element();
+                    let center = center.as_vec3();
+                    current.insert(entity, center);
+                    crowd.push(Body {
+                        entity,
+                        position: center.as_dvec3().xz(),
+                        velocity: measured_velocity(previous, entity, center, dt).xz(),
+                        radius,
+                        height_span: Some([f64::from(shape.min.y), f64::from(shape.max.y)]),
+                        intent: None,
+                    });
+                }
+                continue;
+            }
+            let radius = nonnegative(obstacle.radius);
+            let height = nonnegative(obstacle.height);
+            if radius == 0.0 || height == 0.0 {
+                continue;
+            }
             current.insert(entity, position);
             let velocity = measured_velocity(previous, entity, position, dt);
             crowd.push(Body {
@@ -134,7 +160,7 @@ pub(crate) fn update(
                         .and_then(|parent| pose::inverse(parent.affine))
                         .is_some());
             let steering = if can_move {
-                agent.prepare(&nav, &filter, position, dt)
+                agent.prepare(&nav, tiled, &filter, position, dt)
             } else {
                 None
             };
@@ -188,7 +214,13 @@ pub(crate) fn update(
         };
         filter.area_mask = NavAreaMask(default_mask & agent.area_mask.0);
         let speed = nonnegative(agent.speed);
-        let destination = destination(&frame, speed, dt, &crowd, &nav, &filter);
+        let destination = destination(&frame, speed, dt, &crowd, &filter, |end, filter| {
+            if let Some(tiled) = tiled {
+                tiled.constrain_step(frame.position, end, filter)
+            } else {
+                nav.constrain_step(frame.position, end, filter)
+            }
+        });
         let velocity = ((destination.as_dvec3() - frame.position.as_dvec3()) / dt).as_vec3();
         agent.desired_velocity = frame.steering.desired.as_vec3();
         agent.velocity = if velocity.is_finite() {
@@ -253,8 +285,8 @@ fn destination(
     speed: f64,
     dt: f64,
     crowd: &RTree<Body>,
-    nav: &NavMeshQuery,
     filter: &NavQueryFilter,
+    constrain_step: impl FnOnce(glam::DVec2, &NavQueryFilter) -> Option<Vec3>,
 ) -> Vec3 {
     let start = frame.position.as_dvec3();
     let steering = frame.steering;
@@ -270,11 +302,8 @@ fn destination(
     let end = start.xz() + step;
     if steering.travel == Travel::Approach {
         DVec3::new(end.x, start.y + steering.preferred.y * dt, end.y).as_vec3()
-    } else if step.length_squared() == 0.0 {
-        frame.position
     } else {
-        nav.constrain_step(frame.position, end, filter)
-            .unwrap_or(frame.position)
+        constrain_step(end, filter).unwrap_or(frame.position)
     }
 }
 
