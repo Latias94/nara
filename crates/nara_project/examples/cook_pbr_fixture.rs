@@ -64,7 +64,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     )?;
 
     let mut importers = default_importers()?;
-    importers.register_limited_path_independent_adapter(IMPORTER, "3", 4096, import_quad)?;
+    importers.register_limited_path_independent_adapter(IMPORTER, "1", 4096, import_quad)?;
     if export {
         pbr_fixture_manifest::write(project.path(), &["render-2d", "scene-cooked"])?;
         let report = export_project_for_target_with_importers(

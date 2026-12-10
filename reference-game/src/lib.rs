@@ -33,7 +33,7 @@ fn development_root() -> Result<std::path::PathBuf, Box<dyn std::error::Error>> 
 }
 
 #[derive(Clone, Copy, Debug, Component, Schema)]
-#[schema(id = "night-relay.RunRules", version = 2, default, alias = "Run Rules")]
+#[schema(id = "night-relay.RunRules", version = 1, default, alias = "Run Rules")]
 pub struct RunRules {
     #[schema(alias = "Time limit (seconds)", range = 1..=180)]
     pub time_limit_seconds: u32,

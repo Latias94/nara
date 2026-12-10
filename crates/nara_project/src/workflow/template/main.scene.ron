@@ -9,7 +9,6 @@ Scene(
             id: "{entity}",
             name: "Spinning sprite",
             prefab: "@sprite",
-            component_versions: {{"game.Spin": 2}},
             components: {{
                 "game.Spin": (radians_per_second: 0.8),
             }},

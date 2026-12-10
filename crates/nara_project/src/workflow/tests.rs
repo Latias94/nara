@@ -159,6 +159,7 @@ fn starters_generate_fresh_ids_and_resolve_their_own_assets() {
 
         #[cfg(feature = "delivery")]
         {
+            use nara_reflect::{ComponentSchemaVersion, ComponentTypeId};
             use nara_scene::authoring::{SceneDocument, SpriteSource};
 
             let scene = SceneDocument::read(project.join("assets/main.scene.ron")).unwrap();
@@ -171,6 +172,10 @@ fn starters_generate_fresh_ids_and_resolve_their_own_assets() {
                 }
             }
             assert_eq!(scene.assets["sprite"].id, asset_ids[1]);
+            assert_eq!(
+                scene.entities[0].components[&ComponentTypeId::new("game.Spin")].version(),
+                ComponentSchemaVersion::ONE
+            );
             assert_eq!(
                 scene.entities[0].prefab.as_ref().unwrap().asset,
                 asset_ids[1]

@@ -280,31 +280,7 @@ impl WebSaveStore {
             .map_err(|_| SaveError::InvalidAppId(PROJECT_ID.into()))?;
         let backend = ResilientWebSaveBackend::open(project, role).await?;
         let key = SaveSlotKey::new(slot)?;
-        let mut initial = backend.load_slot(&key).await?;
-        if backend.fallback_reason().is_none()
-            && initial.as_ref().is_some_and(LoadedSaveSlot::is_empty)
-        {
-            let operation_id = backend.new_operation_id()?;
-            match backend
-                .import_legacy_local_storage("night-relay", &key, operation_id)
-                .await
-            {
-                Ok(None) => {}
-                Ok(Some(_)) | Err(SaveError::Conflict { .. }) => {
-                    initial = backend.load_slot(&key).await?;
-                }
-                Err(error @ SaveError::Indeterminate { .. }) => {
-                    backend
-                        .inspect_operation(&key, operation_id)
-                        .await?
-                        .ok_or(error)?;
-                    initial = backend.load_slot(&key).await?;
-                }
-                Err(error) => {
-                    eprintln!("Night Relay could not import its legacy {slot} save: {error}")
-                }
-            }
-        }
+        let initial = backend.load_slot(&key).await?;
         let revision = initial.as_ref().map(|slot| slot.revision);
         Ok(Self {
             backend,
