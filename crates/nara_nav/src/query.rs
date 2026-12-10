@@ -5,7 +5,11 @@ use nara_core::Vec3;
 use nara_ecs::Resource;
 use rstar::{AABB, PointDistance, RTree, RTreeObject};
 
-use crate::{NavMeshAsset, NavMeshError, asset::LinkKey, tiled::NavTileRevision};
+use crate::{
+    NavMeshAsset, NavMeshError,
+    asset::LinkKey,
+    tiled::{NavTileRevision, query::TiledCorridor},
+};
 
 mod binding;
 mod corridor;
@@ -22,7 +26,7 @@ pub use filter::{
     NavAreaId, NavAreaMask, NavQueryError, NavQueryFilter, OffMeshLink3d, OffMeshLinkId,
 };
 pub(crate) use search::{ArrivalId, DirectedLink, SearchQueue};
-pub(crate) use surface::{Carve, signed_distance};
+pub(crate) use surface::{Carve, horizontal_rounding, signed_distance};
 pub use surface::{NavRaycastHit, NavRaycastOutcome};
 
 /// Terrain-height waypoints and any off-mesh crossings between them.
@@ -33,6 +37,7 @@ pub struct NavPath3d {
     triangles: Vec<u32>,
     surface_generation: Arc<()>,
     tile_corridor: Vec<NavTileRevision>,
+    tiled: Option<TiledCorridor>,
 }
 
 impl NavPath3d {
@@ -57,6 +62,7 @@ impl NavPath3d {
         points: Vec<Vec3>,
         identity: Arc<()>,
         corridor: Vec<NavTileRevision>,
+        tiled: TiledCorridor,
     ) -> Self {
         Self {
             points,
@@ -64,11 +70,16 @@ impl NavPath3d {
             triangles: Vec::new(),
             surface_generation: identity,
             tile_corridor: corridor,
+            tiled: Some(tiled),
         }
     }
 
     pub(crate) fn belongs_to(&self, identity: &Arc<()>) -> bool {
         Arc::ptr_eq(&self.surface_generation, identity)
+    }
+
+    pub(crate) fn tiled_corridor(&self) -> Option<&TiledCorridor> {
+        self.tiled.as_ref()
     }
 }
 
@@ -446,6 +457,7 @@ impl SurfaceQuery {
                 triangles,
                 surface_generation: Arc::clone(&self.generation),
                 tile_corridor: Vec::new(),
+                tiled: None,
             },
             is_partial: corridor.is_partial,
         }
@@ -543,6 +555,35 @@ impl SurfaceIndex {
             position: surface.closest(point),
             triangle: surface.index,
         })
+    }
+
+    pub(crate) fn nearest_projections(
+        &self,
+        point: DVec3,
+        distance: f64,
+    ) -> impl Iterator<Item = (f64, Projection)> + '_ {
+        self.0
+            .nearest_neighbor_iter_with_distance_2(point.to_array())
+            .take_while(move |(_, squared)| *squared <= distance * distance)
+            .map(move |(face, squared)| {
+                (
+                    squared,
+                    Projection {
+                        position: face.closest(point),
+                        triangle: face.index,
+                    },
+                )
+            })
+    }
+
+    pub(crate) fn overlapping_faces(
+        &self,
+        min: DVec3,
+        max: DVec3,
+    ) -> impl Iterator<Item = (u32, [DVec3; 3])> + '_ {
+        self.0
+            .locate_in_envelope_intersecting(AABB::from_corners(min.to_array(), max.to_array()))
+            .map(|face| (face.index, face.points))
     }
 }
 

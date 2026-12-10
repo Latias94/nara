@@ -247,22 +247,16 @@ impl SurfaceIndex {
             return None;
         }
         // Poses and waypoints round to f32 when published. Admit that rounding at an edge.
-        let tolerance = f64::from(f32::EPSILON) * point.xz().abs().max_element().max(1.0);
+        let tolerance = horizontal_rounding(point.xz());
         let envelope = AABB::from_corners(
-            [point.x - tolerance, f64::MIN, point.z - tolerance],
-            [point.x + tolerance, f64::MAX, point.z + tolerance],
+            [point.x - tolerance.x, f64::MIN, point.z - tolerance.y],
+            [point.x + tolerance.x, f64::MAX, point.z + tolerance.y],
         );
         let mut best = None;
         for face in self.0.locate_in_envelope_intersecting(envelope) {
-            let xz = point.xz();
-            if face
-                .sides()
-                .into_iter()
-                .any(|(a, edge)| signed_distance(a, edge, xz) < -tolerance)
-            {
+            let Some(surface) = face.vertical_point(point.xz()) else {
                 continue;
-            }
-            let surface = face.surface_point(xz);
+            };
             let rank = (
                 surface.distance_squared(point),
                 !walkable(face.index),
@@ -333,6 +327,27 @@ impl SurfaceQuery {
 }
 
 impl SurfaceTriangle {
+    pub(crate) fn height_rounding(&self, point: DVec3) -> f64 {
+        let [a, b, c] = self.points;
+        let normal = (b - a).cross(c - a);
+        let horizontal = horizontal_rounding(point.xz());
+        normal.xz().abs().dot(horizontal) / normal.y.abs()
+            + point.y.abs().max(1.0) * f64::from(f32::EPSILON)
+    }
+
+    pub(crate) fn vertical_point(&self, xz: DVec2) -> Option<DVec3> {
+        let tolerance = horizontal_rounding(xz);
+        if self
+            .sides()
+            .into_iter()
+            .any(|(start, edge)| edge.perp_dot(xz - start) < -edge.perp().abs().dot(tolerance))
+        {
+            return None;
+        }
+        let surface = self.surface_point(xz);
+        ((surface.xz() - xz).abs().cmple(tolerance).all()).then_some(surface)
+    }
+
     pub(crate) fn sides(&self) -> [(DVec2, DVec2); 3] {
         let [a, b, c] = self.xz();
         [(a, b - a), (b, c - b), (c, a - c)]
@@ -369,6 +384,19 @@ impl SurfaceTriangle {
         let clipped = clip_height(&bottom, top, false);
         intersects_circle(&clipped, base.xz(), radius_squared)
     }
+}
+
+pub(crate) fn horizontal_rounding(point: DVec2) -> DVec2 {
+    DVec2::from_array(point.to_array().map(|coordinate| {
+        let rounded = coordinate.abs() as f32;
+        let next = rounded.next_up();
+        let spacing = if next.is_finite() {
+            next - rounded
+        } else {
+            rounded - rounded.next_down()
+        };
+        f64::from(spacing) * 0.5 + 64.0 * f64::EPSILON * coordinate.abs().max(1.0)
+    }))
 }
 
 pub(crate) fn signed_distance(start: DVec2, edge: DVec2, point: DVec2) -> f64 {

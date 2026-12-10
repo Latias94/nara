@@ -176,7 +176,7 @@ fn a_thin_tall_agent_can_cross_every_region_portal_on_a_sloped_ramp() {
         agent_height: 1.75,
         ..Default::default()
     };
-    let source = geometry.clone().build_polygons(settings, &[]).unwrap();
+    let source = geometry.clone().build_polygons(settings).unwrap();
     let mesh = geometry.bake(settings).unwrap();
     assert_eq!(mesh.triangles().len(), source.polygon_count());
     let mut portals = 0;
@@ -220,7 +220,7 @@ fn voxel_bounds_distinguish_empty_grids_from_elevation_overflow() {
     };
     for extent in [Vec3::new(0.01, 1.0, 1.0), Vec3::new(1.0, 1.0, 0.01)] {
         assert!(matches!(
-            settings.config(Aabb3d::new([0.0; 3], extent.to_array())),
+            settings.config(Aabb3d::new([0.0; 3], extent.to_array()), false),
             Err(NavBakeError::Empty)
         ));
     }
@@ -231,9 +231,9 @@ fn voxel_bounds_distinguish_empty_grids_from_elevation_overflow() {
         min: [0.0; 3].into(),
         max: [1.0, y, 1.0].into(),
     };
-    assert!(settings.config(bounds(top)).is_ok());
+    assert!(settings.config(bounds(top), false).is_ok());
     assert!(matches!(
-        settings.config(bounds(top + cell_height)),
+        settings.config(bounds(top + cell_height), false),
         Err(NavBakeError::TooLarge)
     ));
 }
@@ -247,14 +247,14 @@ fn clearance_requires_three_voxels_and_a_step_below_agent_height() {
         max_step_height: 0.0,
         ..Default::default()
     };
-    assert_eq!(settings.config(bounds).unwrap().walkable_height, 3);
+    assert_eq!(settings.config(bounds, false).unwrap().walkable_height, 3);
     let thin_agent = NavBakeSettings {
         agent_radius: 0.02,
         agent_height: 1.75,
         max_step_height: 1.7,
         ..settings
     };
-    let config = thin_agent.config(bounds).unwrap();
+    let config = thin_agent.config(bounds, false).unwrap();
     assert!(u32::from(config.walkable_height) + u32::from(config.walkable_climb) <= 255);
     for invalid in [
         NavBakeSettings {
@@ -267,7 +267,7 @@ fn clearance_requires_three_voxels_and_a_step_below_agent_height() {
         },
     ] {
         assert!(matches!(
-            invalid.config(bounds),
+            invalid.config(bounds, false),
             Err(NavBakeError::InvalidSettings)
         ));
     }

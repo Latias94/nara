@@ -2,7 +2,6 @@ use std::{
     sync::{
         Arc, Mutex,
         atomic::{AtomicUsize, Ordering},
-        mpsc,
     },
     time::Duration,
 };
@@ -15,7 +14,7 @@ use nara_ecs::Entity;
 #[cfg(feature = "nav-bake")]
 use nara_nav::RerecastTileBaker;
 use nara_nav::{
-    DirtyNavTiles, NavAgent3d, NavAreaMask, NavMeshAsset, NavMeshTile3d, NavObstacle3d,
+    NavAgent3d, NavAreaId, NavAreaMask, NavMeshAsset, NavMeshQuery, NavMeshTile3d, NavObstacle3d,
     NavObstacleShape3d, NavQueryFilter, NavTileBakeError, NavTileBakeRequest, NavTileBaker,
     NavTileBounds, NavTileConfig, NavTileCoord, TiledNavMesh3d, TiledNavMesh3dPlugin,
     TiledNavMeshStats, TiledNavRaycastOutcome,
@@ -54,6 +53,10 @@ fn config() -> NavTileConfig {
         origin: Vec2::splat(-4.0),
         ..Default::default()
     }
+}
+
+fn grid(app: &App) -> &TiledNavMesh3d {
+    app.world().resource::<TiledNavMesh3d>()
 }
 
 #[test]
@@ -218,129 +221,6 @@ fn weighted_area_costs_choose_the_shortest_smooth_cross_tile_corridor() {
     assert_eq!(direct.points(), &[start, goal]);
 }
 
-struct SlowFirstBake {
-    started: mpsc::Sender<u64>,
-    completed: mpsc::Sender<u64>,
-    release_first: Mutex<mpsc::Receiver<()>>,
-    active: Arc<AtomicUsize>,
-    maximum_active: Arc<AtomicUsize>,
-}
-
-impl NavTileBaker for SlowFirstBake {
-    fn bake(
-        &self,
-        _coord: NavTileCoord,
-        request: NavTileBakeRequest,
-    ) -> Result<Option<NavMeshTile3d>, NavTileBakeError> {
-        let active = self.active.fetch_add(1, Ordering::SeqCst) + 1;
-        self.maximum_active.fetch_max(active, Ordering::SeqCst);
-        self.started.send(request.generation).unwrap();
-        if request.generation == 1 {
-            self.release_first
-                .lock()
-                .unwrap()
-                .recv_timeout(Duration::from_secs(5))
-                .map_err(|error| NavTileBakeError::Failed(error.to_string()))?;
-            self.active.fetch_sub(1, Ordering::SeqCst);
-            self.completed.send(request.generation).unwrap();
-            Ok(None)
-        } else {
-            let result = Some(NavMeshTile3d::new(rectangle(
-                point(-4.0, -4.0),
-                point(0.0, 0.0),
-            )));
-            self.active.fetch_sub(1, Ordering::SeqCst);
-            self.completed.send(request.generation).unwrap();
-            Ok(result)
-        }
-    }
-}
-
-#[test]
-fn a_bounded_io_bake_discards_stale_results_after_a_newer_generation_starts() {
-    let coord = NavTileCoord::new(0, 0);
-    let mut app = App::new();
-    app.insert_resource(TiledNavMesh3d::new(config()).unwrap())
-        .unwrap();
-    let (started_tx, started_rx) = mpsc::channel();
-    let (completed_tx, completed_rx) = mpsc::channel();
-    let (release_tx, release_rx) = mpsc::channel();
-    let active = Arc::new(AtomicUsize::new(0));
-    let maximum_active = Arc::new(AtomicUsize::new(0));
-    app.add_plugin(
-        TiledNavMesh3dPlugin::default()
-            .with_baker(SlowFirstBake {
-                started: started_tx,
-                completed: completed_tx,
-                release_first: Mutex::new(release_rx),
-                active: Arc::clone(&active),
-                maximum_active: Arc::clone(&maximum_active),
-            })
-            .with_limits(2, 2),
-    )
-    .unwrap();
-    app.world_mut()
-        .unwrap()
-        .resource_mut::<DirtyNavTiles>()
-        .mark_dirty(coord);
-    frame(&mut app);
-    assert_eq!(started_rx.recv_timeout(Duration::from_secs(3)).unwrap(), 1);
-    app.world_mut()
-        .unwrap()
-        .resource_mut::<DirtyNavTiles>()
-        .mark_dirty(coord);
-    frame(&mut app);
-    assert_eq!(started_rx.recv_timeout(Duration::from_secs(3)).unwrap(), 2);
-    assert_eq!(maximum_active.load(Ordering::SeqCst), 2);
-    assert_eq!(
-        completed_rx.recv_timeout(Duration::from_secs(3)).unwrap(),
-        2
-    );
-    wait_for(&mut app, Duration::from_secs(3), |app| {
-        app.world().resource::<TiledNavMeshStats>().completed_swaps == 1
-    });
-    assert_eq!(
-        app.world().resource::<TiledNavMeshStats>().completed_swaps,
-        1
-    );
-    assert_eq!(
-        app.world()
-            .resource::<DirtyNavTiles>()
-            .desired_generation(coord),
-        Some(2)
-    );
-    assert_eq!(
-        app.world()
-            .resource::<TiledNavMesh3d>()
-            .tile_generation(coord),
-        Some(2)
-    );
-    release_tx.send(()).unwrap();
-    assert_eq!(
-        completed_rx.recv_timeout(Duration::from_secs(3)).unwrap(),
-        1
-    );
-    wait_for(&mut app, Duration::from_secs(3), |app| {
-        app.world()
-            .resource::<TiledNavMeshStats>()
-            .discarded_stale_bakes
-            == 1
-    });
-    let stats = app.world().resource::<TiledNavMeshStats>();
-    assert_eq!(stats.completed_swaps, 1);
-    assert_eq!(stats.discarded_stale_bakes, 1);
-    assert_eq!(stats.in_flight_bakes, 0);
-    assert_eq!(stats.active_tiles, 1);
-    assert_eq!(active.load(Ordering::SeqCst), 0);
-    assert_eq!(maximum_active.load(Ordering::SeqCst), 2);
-    assert_eq!(
-        app.world()
-            .resource::<TiledNavMesh3d>()
-            .tile_generation(coord),
-        Some(2)
-    );
-}
-
 #[derive(Clone)]
 struct OrderedBake(Arc<Mutex<Vec<NavTileCoord>>>);
 
@@ -373,10 +253,10 @@ fn deterministic_dispatch_respects_focus_fifo_and_per_frame_limit() {
     .unwrap();
     {
         let world = app.world_mut().unwrap();
-        let mut dirty = world.resource_mut::<DirtyNavTiles>();
-        dirty.mark_dirty(left);
-        dirty.mark_dirty(right);
-        dirty.mark_dirty(middle);
+        let mut grid = world.resource_mut::<TiledNavMesh3d>();
+        grid.mark_dirty(left).unwrap();
+        grid.mark_dirty(right).unwrap();
+        grid.mark_dirty(middle).unwrap();
     }
     app.world_mut()
         .unwrap()
@@ -407,10 +287,9 @@ impl NavTileBaker for FailOnceBake {
         _coord: NavTileCoord,
         request: NavTileBakeRequest,
     ) -> Result<Option<NavMeshTile3d>, NavTileBakeError> {
-        assert_eq!(request.generation, 2);
         assert_eq!(request.obstacles.len(), 1);
         if self.0.fetch_add(1, Ordering::Relaxed) == 0 {
-            return Err(NavTileBakeError::Failed("temporary bake failure".into()));
+            return Err(NavTileBakeError::Retryable("temporary bake failure".into()));
         }
         let NavTileBounds { min, max } = request.bounds;
         Ok(Some(NavMeshTile3d::new(rectangle(
@@ -427,6 +306,7 @@ fn a_failed_bake_keeps_the_published_tile_and_requeues_its_footprint_for_the_nex
     let mut app = App::new();
     app.insert_resource(TiledNavMesh3d::from_mesh(config(), &original).unwrap())
         .unwrap();
+    let original_version = grid(&app).tile_generation(coord).unwrap();
     app.add_plugin(
         TiledNavMesh3dPlugin::default()
             .with_baker(FailOnceBake::default())
@@ -441,13 +321,15 @@ fn a_failed_bake_keeps_the_published_tile_and_requeues_its_footprint_for_the_nex
                 half_extents: Vec3::splat(0.5),
             },
             padding: 0.25,
+            carve: true,
             ..Default::default()
         },
     ));
 
     frame(&mut app);
-    let dirty = app.world().resource::<DirtyNavTiles>();
-    assert_eq!(dirty.desired_generation(coord), Some(2));
+    let dirty = grid(&app).dirty_tiles();
+    let ticket = dirty.desired_generation(coord).unwrap();
+    assert!(ticket > original_version);
     assert_eq!(
         dirty.footprint(coord),
         &[NavTileBounds {
@@ -461,18 +343,18 @@ fn a_failed_bake_keeps_the_published_tile_and_requeues_its_footprint_for_the_nex
     assert_eq!(stats.failed_bakes, 1);
     assert!(matches!(
         &stats.last_failure,
-        Some((tile, 2, NavTileBakeError::Failed(_))) if *tile == coord
+        Some((tile, generation, NavTileBakeError::Retryable(_))) if *tile == coord && *generation == ticket
     ));
     assert_eq!(
         app.world()
             .resource::<TiledNavMesh3d>()
             .tile_generation(coord),
-        Some(1)
+        Some(original_version)
     );
 
     frame(&mut app);
-    let dirty = app.world().resource::<DirtyNavTiles>();
-    assert_eq!(dirty.desired_generation(coord), Some(2));
+    let dirty = grid(&app).dirty_tiles();
+    assert_eq!(dirty.desired_generation(coord), None);
     assert!(dirty.footprint(coord).is_empty());
     let stats = app.world().resource::<TiledNavMeshStats>();
     assert_eq!(stats.dirty_queue_len, 0);
@@ -483,35 +365,39 @@ fn a_failed_bake_keeps_the_published_tile_and_requeues_its_footprint_for_the_nex
         app.world()
             .resource::<TiledNavMesh3d>()
             .tile_generation(coord),
-        Some(2)
+        Some(ticket)
     );
 }
 
 #[test]
 fn obstacle_without_an_authored_transform_gets_tracked_at_its_required_default_pose() {
     let mut app = App::new();
-    app.insert_resource(TiledNavMesh3d::new(config()).unwrap())
-        .unwrap();
+    app.insert_resource(
+        TiledNavMesh3d::from_mesh(config(), &rectangle(point(-4.0, -4.0), point(4.0, 4.0)))
+            .unwrap(),
+    )
+    .unwrap();
     app.add_plugin(TiledNavMesh3dPlugin::default()).unwrap();
     let entity = app
         .world_mut()
         .unwrap()
-        .spawn(NavObstacle3d::default())
+        .spawn(NavObstacle3d {
+            carve: true,
+            ..Default::default()
+        })
         .id();
     assert!(app.world().get::<Transform3d>(entity).is_some());
     step(&mut app);
-    assert_eq!(app.world().resource::<DirtyNavTiles>().queued(), 4);
+    assert_eq!(grid(&app).dirty_tiles().queued(), 4);
     for coord in [
         NavTileCoord::new(0, 0),
         NavTileCoord::new(0, 1),
         NavTileCoord::new(1, 0),
         NavTileCoord::new(1, 1),
     ] {
-        assert_eq!(
-            app.world()
-                .resource::<DirtyNavTiles>()
-                .desired_generation(coord),
-            Some(1)
+        assert!(
+            grid(&app).dirty_tiles().desired_generation(coord).unwrap()
+                > grid(&app).tile_generation(coord).unwrap()
         );
     }
 }
@@ -580,8 +466,11 @@ fn an_agent_crosses_an_offset_height_seam_without_stalling_on_vertical_waypoints
 #[test]
 fn moving_rotating_scaling_and_removing_an_obstacle_marks_only_its_two_footprints() {
     let mut app = App::new();
-    app.insert_resource(TiledNavMesh3d::new(config()).unwrap())
-        .unwrap();
+    app.insert_resource(
+        TiledNavMesh3d::from_mesh(config(), &rectangle(point(-4.0, -4.0), point(8.0, 8.0)))
+            .unwrap(),
+    )
+    .unwrap();
     app.add_plugin(TiledNavMesh3dPlugin::default()).unwrap();
     let parent = app
         .world_mut()
@@ -608,17 +497,21 @@ fn moving_rotating_scaling_and_removing_an_obstacle_marks_only_its_two_footprint
     let b = NavTileCoord::new(2, 2);
     let bridge = NavTileCoord::new(1, 1);
     step(&mut app);
-    assert_dirty(&app, &[(a, 1)], &[b, bridge]);
-    let footprint = app.world().resource::<DirtyNavTiles>().footprint(a);
+    assert_dirty(&app, &[a], &[b, bridge]);
+    let first = grid(&app).dirty_tiles().desired_generation(a);
+    let footprint = grid(&app).dirty_tiles().footprint(a);
     let bounds = footprint[0];
     assert!(bounds.min.abs_diff_eq(Vec2::new(-2.5, -3.3), 1.0e-6));
     assert!(bounds.max.abs_diff_eq(Vec2::new(-1.5, -0.7), 1.0e-6));
     set_pose(&mut app, parent, Transform3d::from_xyz(-1.9995, 0.0, -2.0));
     step(&mut app);
-    assert_dirty(&app, &[(a, 1)], &[b, bridge]);
+    assert_dirty(&app, &[a], &[b, bridge]);
+    assert_eq!(grid(&app).dirty_tiles().desired_generation(a), first);
     set_pose(&mut app, parent, Transform3d::from_xyz(6.0, 0.0, 6.0));
     step(&mut app);
-    assert_dirty(&app, &[(a, 2), (b, 1)], &[bridge]);
+    assert_dirty(&app, &[a, b], &[bridge]);
+    assert!(grid(&app).dirty_tiles().desired_generation(a) > first);
+    let mut last = grid(&app).dirty_tiles().desired_generation(b);
     set_pose(
         &mut app,
         parent,
@@ -627,31 +520,36 @@ fn moving_rotating_scaling_and_removing_an_obstacle_marks_only_its_two_footprint
             .with_scale(Vec3::new(0.5, 1.0, 1.25)),
     );
     step(&mut app);
-    assert_dirty(&app, &[(a, 2), (b, 2)], &[bridge]);
+    assert!(grid(&app).dirty_tiles().desired_generation(b) > last);
+    last = grid(&app).dirty_tiles().desired_generation(b);
     app.world_mut()
         .unwrap()
         .get_mut::<NavObstacle3d>(obstacle)
         .unwrap()
         .shape = NavObstacleShape3d::Sphere { radius: 0.6 };
     step(&mut app);
-    assert_dirty(&app, &[(a, 2), (b, 3)], &[bridge]);
+    assert!(grid(&app).dirty_tiles().desired_generation(b) > last);
+    last = grid(&app).dirty_tiles().desired_generation(b);
     app.world_mut()
         .unwrap()
         .get_mut::<NavObstacle3d>(obstacle)
         .unwrap()
         .enabled = false;
     step(&mut app);
-    assert_dirty(&app, &[(a, 2), (b, 4)], &[bridge]);
+    assert!(grid(&app).dirty_tiles().desired_generation(b) > last);
+    last = grid(&app).dirty_tiles().desired_generation(b);
     app.world_mut()
         .unwrap()
         .get_mut::<NavObstacle3d>(obstacle)
         .unwrap()
         .enabled = true;
     step(&mut app);
-    assert_dirty(&app, &[(a, 2), (b, 5)], &[bridge]);
+    assert!(grid(&app).dirty_tiles().desired_generation(b) > last);
+    last = grid(&app).dirty_tiles().desired_generation(b);
     app.world_mut().unwrap().despawn(obstacle);
     step(&mut app);
-    assert_dirty(&app, &[(a, 2), (b, 6)], &[bridge]);
+    assert_dirty(&app, &[a, b], &[bridge]);
+    assert!(grid(&app).dirty_tiles().desired_generation(b) > last);
 }
 
 #[test]
@@ -703,6 +601,7 @@ fn frame(app: &mut App) {
     app.update_with_delta(Duration::from_millis(1)).unwrap();
 }
 
+#[cfg(feature = "nav-bake")]
 fn wait_for(app: &mut App, timeout: Duration, mut complete: impl FnMut(&App) -> bool) {
     let deadline = std::time::Instant::now() + timeout;
     while std::time::Instant::now() < deadline {
@@ -786,12 +685,8 @@ fn rerecast_obstacle_rebakes_only_overlapping_tiles_and_agents_replan_around_it(
         .collect();
     let mut app = App::new();
     app.insert_resource(grid).unwrap();
-    app.add_plugin(
-        TiledNavMesh3dPlugin::default()
-            .with_baker(baker)
-            .with_limits(2, 2),
-    )
-    .unwrap();
+    app.add_plugin(TiledNavMesh3dPlugin::default().with_limits(2, 2))
+        .unwrap();
     let start = point(-3.0, 2.0);
     let goal = point(7.0, 2.0);
     let agent = app
@@ -831,9 +726,16 @@ fn rerecast_obstacle_rebakes_only_overlapping_tiles_and_agents_replan_around_it(
         .id();
     frame(&mut app);
     {
-        let dirty = app.world().resource::<DirtyNavTiles>();
+        let dirty = app.world().resource::<TiledNavMesh3d>().dirty_tiles();
         for coord in [NavTileCoord::new(1, 0), NavTileCoord::new(1, 1)] {
-            assert_eq!(dirty.desired_generation(coord), Some(2), "{coord:?}");
+            assert!(
+                dirty.desired_generation(coord)
+                    > app
+                        .world()
+                        .resource::<TiledNavMesh3d>()
+                        .tile_generation(coord),
+                "{coord:?}"
+            );
         }
         for coord in [
             NavTileCoord::new(0, 0),
@@ -899,20 +801,22 @@ fn rerecast_obstacle_rebakes_only_overlapping_tiles_and_agents_replan_around_it(
         step(&mut app);
     }
     let final_position = app.world().get::<Transform3d>(agent).unwrap().translation;
+    let state = app.world().get::<NavAgent3d>(agent).unwrap();
     assert!(
         final_position.xz().distance(goal.xz()) < 0.25,
-        "agent stopped at {final_position:?}"
+        "agent stopped at {final_position:?}, remaining {:?}, velocity {:?}",
+        state.remaining(),
+        state.velocity(),
     );
-    assert!(app.world().get::<NavAgent3d>(agent).unwrap().is_finished());
+    assert!(state.is_finished());
 }
 
-fn assert_dirty(app: &App, changed: &[(NavTileCoord, u64)], untouched: &[NavTileCoord]) {
-    let dirty = app.world().resource::<DirtyNavTiles>();
+fn assert_dirty(app: &App, changed: &[NavTileCoord], untouched: &[NavTileCoord]) {
+    let dirty = grid(app).dirty_tiles();
     assert_eq!(dirty.queued(), changed.len());
-    for &(coord, generation) in changed {
-        assert_eq!(
-            dirty.desired_generation(coord),
-            Some(generation),
+    for &coord in changed {
+        assert!(
+            dirty.desired_generation(coord) > grid(app).tile_generation(coord),
             "{coord:?}"
         );
         assert!(!dirty.footprint(coord).is_empty());
@@ -920,4 +824,466 @@ fn assert_dirty(app: &App, changed: &[(NavTileCoord, u64)], untouched: &[NavTile
     for &coord in untouched {
         assert_eq!(dirty.desired_generation(coord), None, "{coord:?}");
     }
+}
+
+#[test]
+fn splitting_preserves_coincident_but_unlinked_source_edges() {
+    for seam in [4.0, 16.0] {
+        let mesh = NavMeshAsset::new(
+            vec![
+                point(seam - 2.0, 1.0),
+                point(seam, 0.0),
+                point(seam, 3.0),
+                point(seam + 2.0, 1.0),
+                point(seam, 3.0),
+                point(seam, 0.0),
+            ],
+            vec![[0, 1, 2], [3, 4, 5]],
+        )
+        .unwrap();
+        let tiled = TiledNavMesh3d::from_mesh(Default::default(), &mesh).unwrap();
+        let (start, goal) = (point(seam - 1.0, 1.0), point(seam + 1.0, 1.0));
+        assert!(tiled.find_path(start, goal, 0.0).is_none());
+        assert!(matches!(
+            tiled.raycast(start, goal),
+            TiledNavRaycastOutcome::Hit(_)
+        ));
+    }
+}
+
+#[test]
+fn clipping_keeps_a_thin_walkable_sliver_beyond_the_seam() {
+    let mesh = NavMeshAsset::new(
+        vec![point(14.0, 1.0), point(16.0005, 2.0), point(14.0, 3.0)],
+        vec![[0, 1, 2]],
+    )
+    .unwrap();
+    let grid = TiledNavMesh3d::from_mesh(Default::default(), &mesh).unwrap();
+    let goal = point(16.00025, 2.0);
+    assert_eq!(grid.tile_count(), 2);
+    assert!(grid.find_path(point(15.0, 2.0), goal, 0.0).is_some());
+}
+
+#[test]
+fn a_long_raised_seam_is_crossed_at_the_pulled_route_position() {
+    let mut grid = TiledNavMesh3d::default();
+    grid.insert_tile(
+        NavTileCoord::new(0, 0),
+        NavMeshTile3d::new(rectangle(point(0.0, 0.0), point(16.0, 16.0))),
+    )
+    .unwrap();
+    grid.insert_tile(
+        NavTileCoord::new(1, 0),
+        NavMeshTile3d::new(flat_rectangle(
+            0.125,
+            Vec2::new(16.0, 0.0),
+            Vec2::new(32.0, 16.0),
+        )),
+    )
+    .unwrap();
+    let start = point(15.0, 1.0);
+    let goal = Vec3::new(17.0, 0.125, 1.0);
+    let path = grid.find_path(start, goal, 0.0).unwrap();
+    assert_eq!(
+        path.points(),
+        &[start, point(16.0, 1.0), Vec3::new(16.0, 0.125, 1.0), goal]
+    );
+}
+
+#[test]
+fn a_goal_on_a_shared_vertex_accepts_either_incident_region() {
+    let shared = point(4.0, 4.0);
+    let mesh = NavMeshAsset::new(
+        vec![
+            shared,
+            point(2.0, 4.0),
+            point(4.0, 2.0),
+            point(6.0, 4.0),
+            point(4.0, 6.0),
+        ],
+        vec![[0, 1, 2], [0, 3, 4]],
+    )
+    .unwrap();
+    let grid = TiledNavMesh3d::from_mesh(Default::default(), &mesh).unwrap();
+    let (a, b) = (point(3.5, 3.5), point(4.5, 4.5));
+    for start in [a, b] {
+        assert_eq!(
+            grid.find_path(start, shared, 0.0).unwrap().points(),
+            &[start, shared]
+        );
+    }
+    assert!(grid.find_path(a, b, 0.0).is_none());
+}
+
+#[test]
+fn raycast_at_large_x_rejects_off_surface_z_for_both_queries() {
+    let mesh = rectangle(point(10_000_000.0, 4.0), point(10_000_008.0, 12.0));
+    let grid = TiledNavMesh3d::from_mesh(Default::default(), &mesh).unwrap();
+    let standalone = nara_nav::NavMeshQuery::new(Arc::new(mesh)).unwrap();
+    let end = point(10_000_006.0, 5.0);
+    for start in [point(10_000_002.0, 3.5), point(9_999_999.0, 6.0)] {
+        assert_eq!(grid.raycast(start, end), TiledNavRaycastOutcome::NoSurface);
+        assert_eq!(
+            standalone.raycast_outcome(start, end),
+            nara_nav::NavRaycastOutcome::NoSurface
+        );
+    }
+}
+
+#[test]
+fn tiled_agent_follows_the_planned_raised_branch_to_the_goal_surface() {
+    let mut grid = TiledNavMesh3d::default();
+    grid.insert_tile(
+        NavTileCoord::new(0, 0),
+        NavMeshTile3d::new(rectangle(point(0.0, 0.0), point(16.0, 16.0))),
+    )
+    .unwrap();
+    let east = NavMeshAsset::new(
+        vec![
+            point(16.0, 0.0),
+            point(32.0, 0.0),
+            point(32.0, 16.0),
+            point(16.0, 16.0),
+            Vec3::new(16.0, 0.125, 0.0),
+            Vec3::new(32.0, 4.125, 0.0),
+            Vec3::new(32.0, 4.125, 16.0),
+            Vec3::new(16.0, 0.125, 16.0),
+        ],
+        vec![[0, 1, 2], [0, 2, 3], [4, 5, 6], [4, 6, 7]],
+    )
+    .unwrap();
+    grid.insert_tile(NavTileCoord::new(1, 0), NavMeshTile3d::new(east))
+        .unwrap();
+    let start = point(15.0, 8.0);
+    let goal = Vec3::new(20.0, 1.125, 8.0);
+    let route = grid.find_path(start, goal, 0.0).unwrap();
+    assert_eq!(route.points().first(), Some(&start));
+    let mut app = App::new();
+    app.insert_resource(grid).unwrap();
+    app.add_plugin(TiledNavMesh3dPlugin::default()).unwrap();
+    let agent = app
+        .world_mut()
+        .unwrap()
+        .spawn((
+            Transform3d::from_translation(start),
+            NavAgent3d::autonomous(goal),
+        ))
+        .id();
+    for _ in 0..500 {
+        step(&mut app);
+        if app.world().get::<NavAgent3d>(agent).unwrap().is_finished() {
+            break;
+        }
+    }
+    let position = app.world().get::<Transform3d>(agent).unwrap().translation;
+    let state = app.world().get::<NavAgent3d>(agent).unwrap();
+    assert!(
+        state.is_finished(),
+        "agent at {position:?}, remaining {:?}, velocity {:?}",
+        state.remaining(),
+        state.velocity()
+    );
+    assert!(
+        position.distance(goal) < 0.001,
+        "agent finished at {position:?}"
+    );
+}
+
+#[test]
+fn splitting_a_thin_diagonal_only_populates_tiles_along_the_triangle() {
+    let mesh = NavMeshAsset::new(
+        vec![
+            point(1.0, 1.0),
+            point(10_003.0, 10_002.5),
+            point(10_003.0, 10_003.5),
+        ],
+        vec![[0, 1, 2]],
+    )
+    .unwrap();
+    let grid = TiledNavMesh3d::from_mesh(NavTileConfig::default(), &mesh).unwrap();
+    assert!((626..=1_876).contains(&grid.tile_count()));
+    assert_eq!(grid.tiles().count(), grid.tile_count());
+    assert!(
+        grid.tiles()
+            .all(|(coord, tile)| coord.x.abs_diff(coord.z) <= 1
+                && !tile.mesh().triangles().is_empty())
+    );
+    assert!(
+        grid.find_path(point(2.0, 2.0), point(10_002.0, 10_002.0), 0.0)
+            .is_some()
+    );
+}
+
+fn tiled_agent_app(nav: TiledNavMesh3d, start: Vec3, agent: NavAgent3d) -> (App, Entity) {
+    let mut app = App::new();
+    app.insert_resource(nav).unwrap();
+    app.add_plugin(TiledNavMesh3dPlugin::default()).unwrap();
+    let entity = app
+        .world_mut()
+        .unwrap()
+        .spawn((Transform3d::from_translation(start), agent))
+        .id();
+    (app, entity)
+}
+
+#[test]
+fn unloading_a_passed_tile_keeps_the_remaining_corridor_without_replanning() {
+    let nav =
+        TiledNavMesh3d::from_mesh(config(), &rectangle(point(-4.0, 0.0), point(8.0, 4.0))).unwrap();
+    let start = point(-3.0, 2.0);
+    let goal = point(7.0, 2.0);
+    let (mut app, agent) = tiled_agent_app(
+        nav,
+        start,
+        NavAgent3d::autonomous(goal).with_auto_repath(false),
+    );
+    for _ in 0..150 {
+        step(&mut app);
+        if app.world().get::<Transform3d>(agent).unwrap().translation.x > 1.0 {
+            break;
+        }
+    }
+    assert!(app.world().get::<Transform3d>(agent).unwrap().translation.x > 1.0);
+    let passed = NavTileCoord::new(0, 1);
+    assert_eq!(
+        app.world()
+            .get::<NavAgent3d>(agent)
+            .unwrap()
+            .tile_corridor()[0]
+            .coord,
+        passed
+    );
+    app.world_mut()
+        .unwrap()
+        .resource_mut::<TiledNavMesh3d>()
+        .remove_tile(passed)
+        .unwrap();
+    step(&mut app);
+    assert!(app.world().get::<NavAgent3d>(agent).unwrap().has_path());
+    for _ in 0..150 {
+        step(&mut app);
+        if app.world().get::<NavAgent3d>(agent).unwrap().is_finished() {
+            break;
+        }
+    }
+    assert!(app.world().get::<NavAgent3d>(agent).unwrap().is_finished());
+    assert!(
+        app.world()
+            .get::<Transform3d>(agent)
+            .unwrap()
+            .translation
+            .distance(goal)
+            < 0.001
+    );
+}
+
+#[test]
+fn changing_the_filter_invalidates_an_existing_route_even_with_replanning_disabled() {
+    let mut nav = TiledNavMesh3d::default();
+    let west = rectangle(point(0.0, 0.0), point(16.0, 16.0));
+    let east = rectangle(point(16.0, 0.0), point(32.0, 16.0))
+        .with_areas(vec![NavAreaId(1); 2], [1.0; 64])
+        .unwrap();
+    nav.insert_tile(NavTileCoord::new(0, 0), NavMeshTile3d::new(west))
+        .unwrap();
+    nav.insert_tile(NavTileCoord::new(1, 0), NavMeshTile3d::new(east))
+        .unwrap();
+    let (mut app, agent) = tiled_agent_app(
+        nav,
+        point(12.0, 8.0),
+        NavAgent3d::autonomous(point(20.0, 8.0)).with_auto_repath(false),
+    );
+    step(&mut app);
+    assert!(app.world().get::<NavAgent3d>(agent).unwrap().has_path());
+    let mut filter = NavQueryFilter::default();
+    filter.area_mask = NavAreaMask::from_area(NavAreaId(0));
+    app.world_mut()
+        .unwrap()
+        .resource_mut::<TiledNavMesh3d>()
+        .set_filter(filter);
+    step(&mut app);
+    let stopped = app.world().get::<NavAgent3d>(agent).unwrap();
+    assert!(!stopped.has_path());
+    assert!(!stopped.is_unreachable());
+    assert!(!stopped.is_finished());
+    assert_eq!(stopped.velocity(), Vec3::ZERO);
+}
+
+#[test]
+fn the_initial_vertical_approach_reaches_the_surface_before_arrival() {
+    let nav =
+        TiledNavMesh3d::from_mesh(config(), &rectangle(point(0.0, 0.0), point(4.0, 4.0))).unwrap();
+    let goal = point(2.0, 2.0);
+    let start = goal + Vec3::Y * 0.4;
+    let (mut app, agent) =
+        tiled_agent_app(nav, start, NavAgent3d::autonomous(goal).with_speed(1.0));
+    step(&mut app);
+    let position = app.world().get::<Transform3d>(agent).unwrap().translation;
+    assert!(position.y > 0.0 && position.y < start.y);
+    assert!(app.world().get::<NavAgent3d>(agent).unwrap().has_path());
+    for _ in 0..100 {
+        step(&mut app);
+        if app.world().get::<NavAgent3d>(agent).unwrap().is_finished() {
+            break;
+        }
+    }
+    assert!(app.world().get::<NavAgent3d>(agent).unwrap().is_finished());
+    assert!(
+        app.world()
+            .get::<Transform3d>(agent)
+            .unwrap()
+            .translation
+            .distance(goal)
+            < 0.001
+    );
+}
+
+#[test]
+fn a_45_degree_ramp_keeps_the_world_speed_budget() {
+    let ramp = NavMeshAsset::new(
+        vec![
+            Vec3::ZERO,
+            Vec3::new(16.0, 16.0, 0.0),
+            Vec3::new(16.0, 16.0, 4.0),
+            Vec3::Z * 4.0,
+        ],
+        vec![[0, 1, 2], [0, 2, 3]],
+    )
+    .unwrap();
+    let nav = TiledNavMesh3d::from_mesh(Default::default(), &ramp).unwrap();
+    let mut position = Vec3::new(2.0, 2.0, 2.0);
+    let goal = Vec3::new(14.0, 14.0, 2.0);
+    let speed = 2.0;
+    let (mut app, agent) = tiled_agent_app(
+        nav,
+        position,
+        NavAgent3d::autonomous(goal)
+            .with_speed(speed)
+            .with_acceleration(100.0)
+            .with_stopping_distance(0.0),
+    );
+    for _ in 0..60 {
+        step(&mut app);
+        let next = app.world().get::<Transform3d>(agent).unwrap().translation;
+        assert!(
+            (next.distance(position) - speed * 0.025).abs() < 0.0001,
+            "{position:?} -> {next:?}"
+        );
+        assert!((next.x - next.y).abs() < 0.0001);
+        position = next;
+    }
+}
+
+#[test]
+fn external_vertical_displacement_limits_rebinding_to_the_old_floor() {
+    let nav =
+        TiledNavMesh3d::from_mesh(config(), &rectangle(point(0.0, 0.0), point(8.0, 4.0))).unwrap();
+    let start = point(2.0, 2.0);
+    let goal = point(6.0, 2.0);
+    let (mut app, agent) = tiled_agent_app(
+        nav,
+        start,
+        NavAgent3d::autonomous(goal)
+            .with_auto_repath(false)
+            .with_max_snap_distance(0.5),
+    );
+    step(&mut app);
+    assert!(app.world().get::<NavAgent3d>(agent).unwrap().has_path());
+    let raised = app
+        .world()
+        .get::<Transform3d>(agent)
+        .unwrap()
+        .translation
+        .with_y(0.2);
+    set_pose(&mut app, agent, Transform3d::from_translation(raised));
+    step(&mut app);
+    let landed_toward = app.world().get::<Transform3d>(agent).unwrap().translation;
+    assert!(landed_toward.y < raised.y && landed_toward.y > 0.0);
+    let displaced = landed_toward.with_y(3.0);
+    set_pose(&mut app, agent, Transform3d::from_translation(displaced));
+    step(&mut app);
+    let state = app.world().get::<NavAgent3d>(agent).unwrap();
+    assert!(!state.has_path());
+    assert!(!state.is_finished());
+    assert_eq!(state.velocity(), Vec3::ZERO);
+    assert_eq!(
+        app.world().get::<Transform3d>(agent).unwrap().translation,
+        displaced
+    );
+}
+
+#[test]
+fn standalone_carves_remain_active_alongside_tiled_steering() {
+    let source = rectangle(point(0.0, 0.0), point(4.0, 4.0));
+    let nav = TiledNavMesh3d::from_mesh(config(), &source).unwrap();
+    let query = NavMeshQuery::new(Arc::new(source)).unwrap();
+    let (start, goal) = (point(1.0, 1.0), point(3.0, 3.0));
+    assert!(query.find_path(start, goal, 0.0).is_some());
+    let mut app = App::new();
+    app.insert_resource(query).unwrap();
+    app.insert_resource(nav).unwrap();
+    app.add_plugin(TiledNavMesh3dPlugin::default()).unwrap();
+    let door = app
+        .world_mut()
+        .unwrap()
+        .spawn((
+            Transform3d::from_translation(point(2.0, 2.0)),
+            NavObstacle3d {
+                carve: true,
+                ..Default::default()
+            },
+        ))
+        .id();
+    step(&mut app);
+    assert!(
+        app.world()
+            .resource::<NavMeshQuery>()
+            .find_path(start, goal, 0.0)
+            .is_none()
+    );
+    app.world_mut().unwrap().despawn(door);
+    step(&mut app);
+    assert!(
+        app.world()
+            .resource::<NavMeshQuery>()
+            .find_path(start, goal, 0.0)
+            .is_some()
+    );
+}
+
+#[test]
+fn tiled_steering_can_pass_a_noncarving_obstacle_centered_on_the_route() {
+    let nav = TiledNavMesh3d::from_mesh(
+        NavTileConfig::default(),
+        &rectangle(point(0.0, 0.0), point(16.0, 16.0)),
+    )
+    .unwrap();
+    let start = point(2.0, 8.0);
+    let goal = point(14.0, 8.0);
+    let (mut app, agent) = tiled_agent_app(nav, start, NavAgent3d::autonomous(goal));
+    app.world_mut().unwrap().spawn((
+        Transform3d::from_xyz(8.0, 0.5, 8.0),
+        NavObstacle3d {
+            shape: NavObstacleShape3d::Box {
+                half_extents: Vec3::new(0.25, 0.5, 0.75),
+            },
+            ..Default::default()
+        },
+    ));
+    for _ in 0..500 {
+        step(&mut app);
+        let feet = app.world().get::<Transform3d>(agent).unwrap().translation;
+        let clearance = ((feet.x - 8.0).abs() - 0.25)
+            .max(0.0)
+            .hypot(((feet.z - 8.0).abs() - 0.75).max(0.0));
+        assert!(clearance > 0.28, "agent overlapped the box at {feet:?}");
+        if app.world().get::<NavAgent3d>(agent).unwrap().is_finished() {
+            break;
+        }
+    }
+    let position = app.world().get::<Transform3d>(agent).unwrap().translation;
+    assert!(
+        position.distance(goal) < 0.001,
+        "agent stopped at {position:?}"
+    );
 }

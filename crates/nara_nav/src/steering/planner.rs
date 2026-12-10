@@ -1,13 +1,38 @@
 use std::sync::Arc;
 
-use glam::{DVec3, Vec3Swizzles};
+use glam::DVec3;
 use nara_core::Vec3;
 
 use crate::{NavMeshQuery, NavQueryFilter, TiledNavMesh3d};
 
-use super::{NavAgent3d, PlanStamp};
+use crate::tiled::query::{CorridorCursor, SearchWatch};
+
+use super::{NavAgent3d, PlanStamp, StandalonePlan, TiledPlan};
 
 const WAYPOINT_TOLERANCE: f64 = 0.0001;
+
+#[derive(Default)]
+pub(super) struct RepathBudget {
+    frame: Option<u64>,
+    remaining: usize,
+}
+
+impl RepathBudget {
+    pub(super) fn begin_frame(&mut self, frame: u64) {
+        if self.frame != Some(frame) {
+            self.frame = Some(frame);
+            self.remaining = 32;
+        }
+    }
+
+    fn take(&mut self) -> bool {
+        let Some(remaining) = self.remaining.checked_sub(1) else {
+            return false;
+        };
+        self.remaining = remaining;
+        true
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Travel {
@@ -32,10 +57,16 @@ impl NavAgent3d {
         filter: &NavQueryFilter,
         position: Vec3,
         dt: f64,
+        budget: &mut RepathBudget,
     ) -> Option<Steering> {
         let target = self.target?;
         if let Some(tiled) = tiled {
-            self.update_tiled_plan(tiled, filter, position, target);
+            if let Some((expected, cursor)) = self.external_step.take()
+                && waypoint_reached(expected, position)
+            {
+                self.corridor = cursor;
+            }
+            self.update_tiled_plan(tiled, filter, position, target, budget);
         } else {
             self.update_plan(nav, filter, position, target);
         }
@@ -57,17 +88,17 @@ impl NavAgent3d {
         } else {
             Travel::Surface
         };
-        let offset = if tiled.is_some() && travel == Travel::Surface {
-            DVec3::new(
-                target.x - f64::from(position.x),
-                0.0,
-                target.z - f64::from(position.z),
-            )
-        } else {
-            target - position.as_dvec3()
-        };
+        let offset = target - position.as_dvec3();
         let distance = offset.length();
-        let heading = offset / distance;
+        if tiled.is_some()
+            && travel == Travel::Approach
+            && distance > f64::from(self.max_snap_distance).max(WAYPOINT_TOLERANCE)
+            && !waypoint_reached(target.as_vec3(), position)
+        {
+            self.invalidate_tiled_route();
+            return None;
+        }
+        let heading = offset.normalize_or_zero();
         let remaining = self.route_distance(position);
         let stopping = nonnegative(self.stopping_distance);
         let acceleration = nonnegative(self.acceleration);
@@ -96,23 +127,29 @@ impl NavAgent3d {
         })
     }
 
-    pub(super) fn commit_travel(&mut self, travel: Travel, from: Vec3, to: Vec3) {
+    pub(super) fn commit_travel(
+        &mut self,
+        travel: Travel,
+        from: Vec3,
+        to: Vec3,
+        corridor: Option<CorridorCursor>,
+    ) {
+        if let Some(cursor) = corridor {
+            self.corridor = cursor;
+        }
         self.traversing_link = travel == Travel::Link && (self.traversing_link || from != to);
         self.consume_waypoints(to);
     }
 
     fn consume_waypoints(&mut self, position: Vec3) {
         while self.remaining().first().is_some_and(|point| {
-            let distance = if self
-                .path
-                .as_ref()
-                .is_some_and(|path| !path.tile_corridor().is_empty())
-            {
-                f64::from(point.xz().distance_squared(position.xz()))
-            } else {
-                point.as_dvec3().distance_squared(position.as_dvec3())
-            };
-            distance <= WAYPOINT_TOLERANCE.powi(2)
+            waypoint_reached(*point, position)
+                && (self.remaining().len() > 1
+                    || self
+                        .path
+                        .as_ref()
+                        .and_then(|path| path.tiled_corridor())
+                        .is_none_or(|corridor| corridor.at_goal(self.corridor)))
         }) {
             self.next += 1;
             self.traversing_link = false;
@@ -134,14 +171,13 @@ impl NavAgent3d {
         {
             return;
         }
-        let revised = self
-            .plan
-            .as_ref()
-            .is_none_or(|plan| !Arc::ptr_eq(&plan.revision, nav.revision()));
-        let carve_changed = self
-            .plan
-            .as_ref()
-            .is_none_or(|plan| !Arc::ptr_eq(&plan.surface_revision, nav.carve_revision()));
+        let plan = match &self.plan {
+            Some(PlanStamp::Standalone(plan)) => Some(plan),
+            _ => None,
+        };
+        let revised = plan.is_none_or(|plan| !Arc::ptr_eq(&plan.revision, nav.revision()));
+        let carve_changed =
+            plan.is_none_or(|plan| !Arc::ptr_eq(&plan.surface_revision, nav.carve_revision()));
         let changed = revised || carve_changed;
         let invalid = changed
             && self
@@ -149,9 +185,8 @@ impl NavAgent3d {
                 .as_ref()
                 .is_some_and(|path| !nav.route_is_open(path, self.next, position, filter));
         let has_mesh = nav.mesh().is_some();
-        let replan = self.plan.as_ref().is_none_or(|plan| {
-            plan.tiled
-                || plan.area_mask != self.area_mask
+        let replan = plan.is_none_or(|plan| {
+            plan.area_mask != self.area_mask
                 || plan.max_snap_distance.to_bits() != self.max_snap_distance.to_bits()
                 || (self.auto_repath
                     && (!plan.auto_repath
@@ -172,16 +207,15 @@ impl NavAgent3d {
             self.reset_route();
         }
         if replan || changed {
-            self.plan = Some(PlanStamp {
+            self.plan = Some(PlanStamp::Standalone(StandalonePlan {
                 revision: Arc::clone(nav.revision()),
                 surface_revision: Arc::clone(nav.carve_revision()),
-                tiled: false,
                 has_mesh,
                 area_mask: self.area_mask,
                 max_snap_distance: self.max_snap_distance,
                 auto_repath: self.auto_repath,
-            });
-        } else if let Some(stamp) = self.plan.as_mut() {
+            }));
+        } else if let Some(PlanStamp::Standalone(stamp)) = self.plan.as_mut() {
             stamp.auto_repath = self.auto_repath;
         }
     }
@@ -192,46 +226,79 @@ impl NavAgent3d {
         filter: &NavQueryFilter,
         position: Vec3,
         goal: Vec3,
+        budget: &mut RepathBudget,
     ) {
-        let has_mesh = nav.tile_count() != 0;
-        let invalid = self
-            .path
-            .as_ref()
-            .is_some_and(|path| !nav.is_path_current(path));
-        let replan = self.plan.as_ref().is_none_or(|plan| {
-            !plan.tiled
-                || plan.area_mask != self.area_mask
-                || plan.max_snap_distance.to_bits() != self.max_snap_distance.to_bits()
-                || (!plan.has_mesh && has_mesh)
-                || (self.auto_repath
-                    && (!plan.auto_repath
-                        || invalid
-                        || !Arc::ptr_eq(&plan.revision, nav.filter_revision())
-                        || (self.path.is_none()
-                            && !Arc::ptr_eq(&plan.surface_revision, nav.surface_revision()))))
-        });
-        if replan {
+        let mut plan = if let Some(PlanStamp::Tiled(plan)) = self.plan.take() {
+            plan
+        } else {
             self.reset_route();
-            self.path = nav.find_path_with_filter(position, goal, self.max_snap_distance, filter);
-            self.unreachable = has_mesh && self.path.is_none();
-        } else if invalid {
-            self.reset_route();
-            self.unreachable = has_mesh;
-        }
-        if replan || invalid {
-            self.plan = Some(PlanStamp {
-                revision: Arc::clone(nav.filter_revision()),
-                surface_revision: Arc::clone(nav.surface_revision()),
-                tiled: true,
-                has_mesh,
+            TiledPlan {
+                identity: Arc::clone(nav.identity()),
+                filter_revision: Arc::clone(nav.filter_revision()),
+                surface_revision: nav.surface_revision(),
                 area_mask: self.area_mask,
                 max_snap_distance: self.max_snap_distance,
                 auto_repath: self.auto_repath,
-            });
-        } else if let Some(stamp) = self.plan.as_mut() {
-            stamp.auto_repath = self.auto_repath;
+                watch: SearchWatch::default(),
+                needs_search: true,
+            }
+        };
+        let scene_changed = !Arc::ptr_eq(&plan.identity, nav.identity());
+        let filter_changed = !Arc::ptr_eq(&plan.filter_revision, nav.filter_revision())
+            || plan.area_mask != self.area_mask;
+        let snap_changed = plan.max_snap_distance.to_bits() != self.max_snap_distance.to_bits();
+        let changed =
+            scene_changed || filter_changed || plan.surface_revision != nav.surface_revision();
+        let invalid = changed
+            && self
+                .path
+                .as_ref()
+                .is_some_and(|path| !nav.remaining_is_open(path, self.corridor, filter));
+        if invalid || scene_changed {
+            self.reset_route();
+        }
+        if self.auto_repath {
+            plan.needs_search |= invalid
+                || scene_changed
+                || filter_changed
+                || snap_changed
+                || (!plan.auto_repath && self.path.is_none())
+                || (self.path.is_none()
+                    && nav
+                        .changed_since(plan.surface_revision, |coord| plan.watch.observes(coord)));
+        }
+        if plan.needs_search && budget.take() {
+            self.reset_route();
+            plan.watch = SearchWatch::default();
+            self.path = nav.find_path_observed(
+                position,
+                goal,
+                self.max_snap_distance,
+                filter,
+                Some(&mut plan.watch),
+            );
+            self.unreachable = nav.tile_count() != 0 && self.path.is_none();
+            plan.needs_search = false;
+        }
+        plan.identity = Arc::clone(nav.identity());
+        plan.filter_revision = Arc::clone(nav.filter_revision());
+        plan.surface_revision = nav.surface_revision();
+        plan.area_mask = self.area_mask;
+        plan.max_snap_distance = self.max_snap_distance;
+        plan.auto_repath = self.auto_repath;
+        self.plan = Some(PlanStamp::Tiled(plan));
+    }
+
+    pub(super) fn invalidate_tiled_route(&mut self) {
+        self.reset_route();
+        if let Some(PlanStamp::Tiled(plan)) = &mut self.plan {
+            plan.needs_search = self.auto_repath;
         }
     }
+}
+
+fn waypoint_reached(waypoint: Vec3, position: Vec3) -> bool {
+    waypoint.as_dvec3().distance_squared(position.as_dvec3()) <= WAYPOINT_TOLERANCE.powi(2)
 }
 
 pub(crate) fn nonnegative(value: f32) -> f64 {
@@ -239,5 +306,59 @@ pub(crate) fn nonnegative(value: f32) -> f64 {
         f64::from(value)
     } else {
         0.0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use nara_core::Vec2;
+
+    use super::*;
+    use crate::{NavMeshAsset, NavMeshTile3d, NavTileCoord};
+
+    fn insert_flat_tile(nav: &mut TiledNavMesh3d, coord: NavTileCoord) {
+        let bounds = nav.config().tile_bounds(coord).unwrap();
+        let mesh = NavMeshAsset::new(
+            [
+                bounds.min,
+                Vec2::new(bounds.max.x, bounds.min.y),
+                bounds.max,
+                Vec2::new(bounds.min.x, bounds.max.y),
+            ]
+            .map(|point| Vec3::new(point.x, 0.0, point.y))
+            .to_vec(),
+            vec![[0, 1, 2], [0, 2, 3]],
+        )
+        .unwrap();
+        nav.insert_tile(coord, NavMeshTile3d::new(mesh)).unwrap();
+    }
+
+    #[test]
+    fn unreachable_agents_spend_search_budget_only_when_relevant_tiles_change() {
+        let mut nav = TiledNavMesh3d::default();
+        insert_flat_tile(&mut nav, NavTileCoord::new(0, 0));
+        insert_flat_tile(&mut nav, NavTileCoord::new(2, 0));
+        let start = Vec3::new(5.0, 0.0, 8.0);
+        let goal = Vec3::new(35.0, 0.0, 8.0);
+        let mut agent = NavAgent3d::autonomous(goal);
+        let filter = NavQueryFilter::default();
+        let mut budget = RepathBudget::default();
+        budget.begin_frame(1);
+        let capacity = budget.remaining;
+        agent.update_tiled_plan(&nav, &filter, start, goal, &mut budget);
+        assert!(agent.is_unreachable());
+        assert_eq!(budget.remaining, capacity - 1);
+
+        for frame in 2..=5 {
+            budget.begin_frame(frame);
+            insert_flat_tile(&mut nav, NavTileCoord::new(200, frame as i32));
+            agent.update_tiled_plan(&nav, &filter, start, goal, &mut budget);
+            assert!(agent.is_unreachable());
+            assert_eq!(budget.remaining, capacity);
+        }
+        insert_flat_tile(&mut nav, NavTileCoord::new(1, 0));
+        agent.update_tiled_plan(&nav, &filter, start, goal, &mut budget);
+        assert!(agent.has_path());
+        assert_eq!(budget.remaining, capacity - 1);
     }
 }

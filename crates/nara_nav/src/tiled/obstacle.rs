@@ -1,12 +1,16 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
-use glam::{DVec2, Vec3Swizzles};
+use glam::{DVec2, DVec3, Vec3Swizzles};
 use nara_core::{Affine3A, Vec3};
-use nara_ecs::{Entity, Resource};
+use nara_ecs::Entity;
+use rstar::{
+    RTree, RTreeObject,
+    primitives::{GeomWithData, Rectangle},
+};
 
 use crate::NavObstacle3d;
 
-use super::{NavTileBounds, NavTileCoord, TiledNavMesh3d};
+use super::{NavMeshTile3d, NavTileBounds, NavTileConfig, TiledNavMesh3d, shape::WorldShape};
 
 /// A centered local-space shape transformed by the entity's full world affine.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -43,7 +47,7 @@ impl NavObstacleShape3d {
         let extent = Vec3::from_array(std::array::from_fn(|axis| {
             support(affine.matrix3.row(axis).into())
         }));
-        (extent.is_finite() && extent.cmpgt(Vec3::ZERO).all()).then_some(extent)
+        extent.is_finite().then_some(extent)
     }
 }
 
@@ -87,7 +91,7 @@ impl NavTileObstacle {
         })
     }
 
-    fn xz_bounds(self) -> NavTileBounds {
+    pub(super) fn xz_bounds(self) -> NavTileBounds {
         NavTileBounds {
             min: self.min.xz(),
             max: self.max.xz(),
@@ -95,182 +99,170 @@ impl NavTileObstacle {
     }
 
     fn same_shape_and_pose(self, other: Self, epsilon: f32) -> bool {
-        self.shape == other.shape
-            && self.carve == other.carve
-            && self.padding == other.padding
-            && self
-                .world_transform
-                .abs_diff_eq(other.world_transform, epsilon)
-    }
-}
-
-/// Desired generations and the footprints of pending tile bakes. A pending tile keeps its FIFO
-/// position across repeated edits. Prior and new obstacle rectangles are recorded independently.
-#[derive(Debug, Default, Resource)]
-pub struct DirtyNavTiles {
-    desired: BTreeMap<NavTileCoord, u64>,
-    pub(super) pending: BTreeMap<NavTileCoord, PendingTile>,
-    next_sequence: u64,
-}
-
-#[derive(Debug)]
-pub(super) struct PendingTile {
-    pub(super) sequence: u64,
-    footprints: Vec<NavTileBounds>,
-}
-
-impl DirtyNavTiles {
-    /// Requests a tile bake or supersedes one already pending or running.
-    pub fn mark_dirty(&mut self, coord: NavTileCoord) -> u64 {
-        self.mark(coord, 0, &[])
-    }
-
-    #[must_use]
-    pub fn desired_generation(&self, coord: NavTileCoord) -> Option<u64> {
-        self.desired.get(&coord).copied()
-    }
-
-    #[must_use]
-    pub fn footprint(&self, coord: NavTileCoord) -> &[NavTileBounds] {
-        self.pending
-            .get(&coord)
-            .map_or(&[], |entry| &entry.footprints)
-    }
-
-    #[must_use]
-    pub fn queued(&self) -> usize {
-        self.pending.len()
-    }
-
-    pub(super) fn next_sequence(&self) -> u64 {
-        self.next_sequence
-    }
-
-    pub(super) fn dispatch(
-        &mut self,
-        coord: NavTileCoord,
-        published: u64,
-    ) -> (u64, Vec<NavTileBounds>) {
-        let footprints = self
-            .pending
-            .remove(&coord)
-            .map_or_else(Vec::new, |entry| entry.footprints);
-        let desired = self.desired.entry(coord).or_default();
-        *desired = (*desired).max(published.saturating_add(1));
-        (*desired, footprints)
-    }
-
-    pub(super) fn retry(
-        &mut self,
-        coord: NavTileCoord,
-        generation: u64,
-        footprints: Vec<NavTileBounds>,
-    ) {
-        if self.desired_generation(coord) != Some(generation) || self.pending.contains_key(&coord) {
-            return;
+        if self.shape != other.shape || self.padding != other.padding {
+            return false;
         }
-        let sequence = self.next_sequence;
-        self.next_sequence = sequence.saturating_add(1);
-        self.pending.insert(
-            coord,
-            PendingTile {
-                sequence,
-                footprints,
-            },
-        );
-    }
-
-    fn mark(&mut self, coord: NavTileCoord, published: u64, footprints: &[NavTileBounds]) -> u64 {
-        let desired = self.desired.entry(coord).or_default();
-        *desired = (*desired).max(published).saturating_add(1);
-        let pending = self.pending.entry(coord).or_insert_with(|| {
-            let sequence = self.next_sequence;
-            self.next_sequence = sequence.saturating_add(1);
-            PendingTile {
-                sequence,
-                footprints: Vec::new(),
-            }
-        });
-        for &rect in footprints {
-            if !pending.footprints.contains(&rect) {
-                pending.footprints.push(rect);
-            }
-        }
-        *desired
+        let delta = Affine3A {
+            matrix3: self.world_transform.matrix3 - other.world_transform.matrix3,
+            translation: self.world_transform.translation - other.world_transform.translation,
+        };
+        self.shape.world_extent(delta).is_some_and(|extent| {
+            (extent + Vec3::from(delta.translation).abs())
+                .as_dvec3()
+                .length()
+                <= f64::from(epsilon)
+        })
     }
 }
 
-#[derive(Default)]
+#[derive(Debug, Default)]
 pub(super) struct ObstacleTracking {
-    pub(super) active: BTreeMap<Entity, NavTileObstacle>,
-    previous: BTreeMap<Entity, NavTileObstacle>,
+    active: BTreeMap<Entity, (NavTileObstacle, u64)>,
+    index: RTree<GeomWithData<Rectangle<[f64; 2]>, Entity>>,
+    revision: u64,
 }
 
 impl ObstacleTracking {
-    pub(super) fn update(
+    fn update(
         &mut self,
-        grid: &TiledNavMesh3d,
-        dirty: &mut DirtyNavTiles,
+        config: NavTileConfig,
+        epsilon: f32,
+        obstacles: impl Iterator<Item = NavTileObstacle>,
+    ) -> Vec<NavTileBounds> {
+        let mut changes = Vec::new();
+        let revision = self.revision + 1;
+        let mut previous = std::mem::take(&mut self.active);
+        for current in obstacles.filter(|obstacle| obstacle.carve) {
+            let rect = current.xz_bounds();
+            if let Some((old, old_revision)) = previous.remove(&current.entity) {
+                let old_rect = old.xz_bounds();
+                if old.same_shape_and_pose(current, epsilon)
+                    && overlap(config, old_rect) == overlap(config, rect)
+                {
+                    self.active.insert(current.entity, (old, old_revision));
+                    continue;
+                }
+                self.index.remove(&indexed(old));
+                changes.push(old_rect);
+            }
+            self.index.insert(indexed(current));
+            changes.push(rect);
+            self.active.insert(current.entity, (current, revision));
+        }
+        for (obstacle, _) in previous.into_values() {
+            self.index.remove(&indexed(obstacle));
+            changes.push(obstacle.xz_bounds());
+        }
+        if !changes.is_empty() {
+            self.revision = revision;
+        }
+        changes
+    }
+
+    pub(super) fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    pub(super) fn intersecting(
+        &self,
+        bounds: NavTileBounds,
+    ) -> impl Iterator<Item = NavTileObstacle> + '_ {
+        self.intersecting_since(bounds, 0)
+    }
+
+    fn intersecting_since(
+        &self,
+        bounds: NavTileBounds,
+        revision: u64,
+    ) -> impl Iterator<Item = NavTileObstacle> + '_ {
+        self.index
+            .locate_in_envelope_intersecting(rectangle(bounds).envelope())
+            .filter_map(move |entry| {
+                let (obstacle, updated) = self.active[&entry.data];
+                (updated > revision).then_some(obstacle)
+            })
+    }
+}
+
+impl TiledNavMesh3d {
+    pub(super) fn track_obstacles(
+        &mut self,
         epsilon: f32,
         obstacles: impl Iterator<Item = NavTileObstacle>,
     ) {
-        std::mem::swap(&mut self.active, &mut self.previous);
-        self.active
-            .extend(obstacles.map(|obstacle| (obstacle.entity, obstacle)));
-        for (&entity, current) in &mut self.active {
-            let previous = self.previous.remove(&entity);
-            if let Some(previous) = previous
-                && previous.same_shape_and_pose(*current, epsilon)
-                && overlap(grid, previous.xz_bounds()) == overlap(grid, current.xz_bounds())
-            {
-                // Compare against the last accepted pose so small movements can accumulate.
-                *current = previous;
-            } else {
-                mark_union(grid, dirty, previous, Some(*current));
+        let mut touched = BTreeMap::new();
+        for rect in self.obstacles.update(self.config, epsilon, obstacles) {
+            let Some(range) = overlap(self.config, rect) else {
+                continue;
+            };
+            for &[x, z] in self.coverage.locate_in_envelope(range.envelope()) {
+                let coord = super::NavTileCoord::new(x as i32, z as i32);
+                touched
+                    .entry(coord)
+                    .and_modify(|old: &mut NavTileBounds| {
+                        old.min = old.min.min(rect.min);
+                        old.max = old.max.max(rect.max);
+                    })
+                    .or_insert(rect);
             }
         }
-        for (_, previous) in std::mem::take(&mut self.previous) {
-            mark_union(grid, dirty, Some(previous), None);
+        for (coord, rect) in touched {
+            let _ = self.queue_tile(coord, Some(rect));
+            if let Some((bounds, tile)) = self.config.tile_bounds(coord).zip(self.tiles.get(&coord))
+            {
+                let covered = self.obstacle_cover(bounds, tile);
+                if covered != tile.blocked {
+                    self.tiles.get_mut(&coord).unwrap().blocked = covered;
+                    self.record_surface_change(coord);
+                }
+            }
         }
+    }
+
+    /// Mask faces touched by newer obstacle poses until a bake of those poses publishes.
+    pub(super) fn obstacle_cover(
+        &self,
+        bounds: NavTileBounds,
+        tile: &NavMeshTile3d,
+    ) -> HashSet<u32> {
+        let height = self
+            .baker
+            .as_ref()
+            .map_or(0.0, |source| source.0.obstacle_clearance_height());
+        let height = f64::from(height.max(0.0));
+        let mut blocked = HashSet::new();
+        for obstacle in self
+            .obstacles
+            .intersecting_since(bounds, tile.obstacle_revision)
+        {
+            let shape = WorldShape::new(obstacle);
+            let min = obstacle.min.as_dvec3() - DVec3::Y * height;
+            let max = obstacle.max.as_dvec3();
+            for (face, points) in tile.mesh.surface_index().overlapping_faces(min, max) {
+                if !blocked.contains(&face) && shape.intersects_clearance(points, height) {
+                    blocked.insert(face);
+                }
+            }
+        }
+        blocked
     }
 }
 
-fn overlap(grid: &TiledNavMesh3d, bounds: NavTileBounds) -> Option<super::grid::TileRange> {
-    let border = DVec2::splat(f64::from(grid.config.tile_border));
-    grid.config.overlapping(
-        bounds.min.as_dvec2() - border,
-        bounds.max.as_dvec2() + border,
+fn rectangle(bounds: NavTileBounds) -> Rectangle<[f64; 2]> {
+    Rectangle::from_corners(
+        bounds.min.as_dvec2().to_array(),
+        bounds.max.as_dvec2().to_array(),
     )
 }
 
-fn mark_union(
-    grid: &TiledNavMesh3d,
-    dirty: &mut DirtyNavTiles,
-    previous: Option<NavTileObstacle>,
-    current: Option<NavTileObstacle>,
-) {
-    let previous = previous
-        .map(NavTileObstacle::xz_bounds)
-        .and_then(|rect| Some((rect, overlap(grid, rect)?)));
-    let current = current
-        .map(NavTileObstacle::xz_bounds)
-        .and_then(|rect| Some((rect, overlap(grid, rect)?)));
-    if let Some((rect, range)) = previous {
-        for coord in range
-            .iter()
-            .filter(|&coord| current.is_none_or(|(_, next)| !next.contains(coord)))
-        {
-            dirty.mark(coord, grid.revision_at(coord), &[rect]);
-        }
-    }
-    if let Some((rect, range)) = current {
-        for coord in range.iter() {
-            let published = grid.revision_at(coord);
-            if let Some((old_rect, _)) = previous.filter(|(_, old)| old.contains(coord)) {
-                dirty.mark(coord, published, &[old_rect, rect]);
-            } else {
-                dirty.mark(coord, published, &[rect]);
-            }
-        }
-    }
+fn indexed(obstacle: NavTileObstacle) -> GeomWithData<Rectangle<[f64; 2]>, Entity> {
+    GeomWithData::new(rectangle(obstacle.xz_bounds()), obstacle.entity)
+}
+
+fn overlap(config: NavTileConfig, bounds: NavTileBounds) -> Option<super::grid::TileRange> {
+    let border = DVec2::splat(f64::from(config.tile_border));
+    config.overlapping(
+        bounds.min.as_dvec2() - border,
+        bounds.max.as_dvec2() + border,
+    )
 }
