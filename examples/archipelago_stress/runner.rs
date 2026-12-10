@@ -73,7 +73,7 @@ pub fn run_verify(out_dir: Option<&Path>) -> DemoResult {
         1.5,
         0.035,
     )?;
-    verify_origin_rebase(&gpu, extent, out_dir)?;
+    verify_origin_rebase(&gpu, extent, &captures[1], out_dir)?;
     verify_difference(
         "Noon FFT vs starry night",
         &captures[1],
@@ -465,7 +465,7 @@ fn verify_live_transitions(
     Ok(())
 }
 
-fn verify_image(label: &str, rgba: &[u8]) -> DemoResult {
+pub fn verify_image(label: &str, rgba: &[u8]) -> DemoResult {
     let (pixels, []) = rgba.as_chunks::<4>() else {
         return Err(format!("{label}: incomplete RGBA8 readback").into());
     };

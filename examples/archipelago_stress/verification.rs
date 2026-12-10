@@ -16,15 +16,23 @@ use nara::{
 
 use crate::{
     DemoResult,
-    runner::{GPU_TIMEOUT, VERIFY_FRAMES, WARMUP_FRAMES, offscreen_scene, save_capture},
+    runner::{
+        GPU_TIMEOUT, VERIFY_FRAMES, WARMUP_FRAMES, offscreen_scene, save_capture, verify_image,
+    },
     scene::{self, Ocean, Preset, REBASE_METRES, SceneHandles},
     trace::PerfettoProbe,
 };
 
-const JITTER_SAMPLES: usize = scene::TAA_SAMPLES as usize;
+const JITTER_FRAMES: usize = scene::TAA_SAMPLES as usize + 1;
 const LAND_DETAIL: [usize; 4] = [270, 275, 840, 485];
+const REBASE_TERRAIN: [usize; 4] = [105, 323, 560, 467];
+const REBASE_OCEAN: [usize; 4] = [340, 565, 1060, 710];
+const MAX_FOREGROUND_MAE: f64 = 15.0;
 const MAX_REBASE_CHANNEL_MAE: f64 = 0.10;
 const MAX_REBASE_OUTLIERS: f64 = 0.001;
+const MOTION_FRAMES: u32 = 5;
+const MAX_MOTION_POSITION_ERROR: f64 = 0.020;
+const MAX_MOTION_VELOCITY_ERROR: f64 = 0.030;
 
 // OffscreenRunner's one-shot readback allocates a staging buffer per capture. The multi-frame
 // measurements reuse one buffer created before any samples, including across the origin shift.
@@ -127,9 +135,10 @@ impl JitterCycle {
     ) -> DemoResult<Self> {
         runner.step_frames(16, Duration::ZERO)?;
         let target = RenderFrameTarget::Image(image);
-        let mut frames = Vec::with_capacity(JITTER_SAMPLES);
-        let mut samples = Vec::with_capacity(JITTER_SAMPLES);
-        for _ in 0..JITTER_SAMPLES {
+        let mut frames = Vec::with_capacity(JITTER_FRAMES);
+        let mut samples = Vec::with_capacity(JITTER_FRAMES);
+        let mut previous_phase = None;
+        for index in 0..JITTER_FRAMES {
             let output = runner.step(Duration::ZERO)?;
             check_temporal_graph(&output.report, target)?;
             let view = output
@@ -142,12 +151,26 @@ impl JitterCycle {
                 .world()
                 .resource::<ViewJitters3d>()
                 .get(view.id)
-                .ok_or("no submitted subpixel jitter")?
-                .current_pixels;
-            if samples.contains(&jitter) || !jitter.is_finite() {
-                return Err(format!("invalid or repeated Halton sample: {jitter}").into());
+                .ok_or("no submitted subpixel jitter")?;
+            let sample = jitter.current_pixels;
+            let phase = jitter.sample_index;
+            let expected_sample = if index == JITTER_FRAMES - 1 {
+                samples.first() == Some(&sample)
+            } else {
+                !samples.contains(&sample)
+            };
+            if !sample.is_finite()
+                || !expected_sample
+                || phase >= scene::TAA_SAMPLES
+                || previous_phase
+                    .is_some_and(|previous| phase != (previous + 1) % scene::TAA_SAMPLES)
+            {
+                return Err(
+                    format!("invalid Halton sample {index}: phase {phase}, {sample}").into(),
+                );
             }
-            samples.push(jitter);
+            previous_phase = Some(phase);
+            samples.push(sample);
             frames.push(readback.read(runner, &output)?);
         }
         Ok(Self { frames, samples })
@@ -173,6 +196,7 @@ pub fn verify_temporal_shimmer(
     let readback = FrameReadback::new(runner.renderer().context(), extent);
     set_history_weight(runner, scene.camera, 0.0)?;
     let raw = JitterCycle::capture(runner, image, &readback)?;
+    runner.step_frames(u64::from(scene::TAA_SAMPLES - 1), Duration::ZERO)?;
     set_history_weight(runner, scene.camera, scene::TAA.blend_factor)?;
     let resolved = JitterCycle::capture(runner, image, &readback)?;
     if raw.samples != resolved.samples {
@@ -180,13 +204,13 @@ pub fn verify_temporal_shimmer(
     }
     let raw_shimmer = raw.shimmer(extent);
     let resolved_shimmer = resolved.shimmer(extent);
-    let raw_image = &raw.frames[JITTER_SAMPLES - 1];
-    let resolved_image = &resolved.frames[JITTER_SAMPLES - 1];
+    let raw_image = &raw.frames[JITTER_FRAMES - 2];
+    let resolved_image = &resolved.frames[JITTER_FRAMES - 2];
     let retained_edges =
         horizontal_edges(resolved_image, extent) / horizontal_edges(raw_image, extent);
     let reduction = 1.0 - resolved_shimmer / raw_shimmer;
     println!(
-        "TAA ({JITTER_SAMPLES} matched Halton samples, frozen simulation): shoreline RGB shimmer {raw_shimmer:.4} -> {resolved_shimmer:.4}/255 ({:.2}% reduction), {:.2}% edge energy retained",
+        "TAA ({JITTER_FRAMES} matched frames including Halton wrap, frozen simulation): shoreline RGB shimmer {raw_shimmer:.4} -> {resolved_shimmer:.4}/255 ({:.2}% reduction), {:.2}% edge energy retained",
         reduction * 100.0,
         retained_edges * 100.0,
     );
@@ -276,19 +300,20 @@ fn distant_scene(
             observe_rebase.in_set(WorldOriginRebaseSet),
         )?;
     scene::place_far_from_origin(builder.app_mut().world_mut()?);
-    let mut runner = builder.start()?;
-    runner.step_frames(WARMUP_FRAMES, FixedTime::DEFAULT_TIMESTEP)?;
-    Ok((runner, scene, image))
+    Ok((builder.start()?, scene, image))
 }
 
 pub fn verify_origin_rebase(
     gpu: &GpuContext,
     extent: Extent2d,
+    near_origin: &[u8],
     out_dir: Option<&Path>,
 ) -> DemoResult {
+    verify_rebase_motion(gpu, extent)?;
     println!("\n50 km live rebase | {VERIFY_FRAMES} matched steady frames and GPU trace");
     let readback = FrameReadback::new(gpu, extent);
     let (mut control, _, _) = distant_scene(gpu, extent, true)?;
+    control.step_frames(WARMUP_FRAMES, FixedTime::DEFAULT_TIMESTEP)?;
     let control_frames = (0..VERIFY_FRAMES)
         .map(|_| -> DemoResult<Vec<u8>> {
             let output = control.step(Duration::ZERO)?;
@@ -298,6 +323,7 @@ pub fn verify_origin_rebase(
     control.finish()?;
 
     let (mut runner, scene, image) = distant_scene(gpu, extent, true)?;
+    runner.step_frames(WARMUP_FRAMES, FixedTime::DEFAULT_TIMESTEP)?;
     let target = RenderFrameTarget::Image(image);
     let mut trace = PerfettoProbe::new();
     let rebase_sample = (VERIFY_FRAMES / 2) as usize;
@@ -308,16 +334,13 @@ pub fn verify_origin_rebase(
             [0, 0, extent.width as usize, extent.height as usize],
         ),
         RebaseRegion::new("sky", [80, 22, 1180, 226]),
-        RebaseRegion::new("terrain", [105, 323, 560, 467]),
-        RebaseRegion::new("ocean", [340, 565, 1060, 710]),
+        RebaseRegion::new("terrain", REBASE_TERRAIN),
+        RebaseRegion::new("ocean", REBASE_OCEAN),
     ];
     for (index, expected) in control_frames.iter().enumerate() {
         let before = if index == rebase_sample {
             let positions = absolute_poses(runner.runtime().world(), &scene)?;
-            edit_scene(&mut runner, |world| {
-                world.resource_mut::<FloatingOriginSettings3d>().enabled = true;
-                Ok(())
-            })?;
+            enable_rebase(&mut runner)?;
             Some(positions)
         } else {
             None
@@ -327,6 +350,15 @@ pub fn verify_origin_rebase(
         trace.record(&runner, &output.report, start_us, before.is_some())?;
         check_temporal_graph(&output.report, target)?;
         let pixels = readback.read(&runner, &output)?;
+        if before.is_some() {
+            verify_rebase_image(
+                "archipelago_rebase_before.png",
+                &previous,
+                near_origin,
+                extent,
+            )?;
+            verify_rebase_image("archipelago_rebase_after.png", &pixels, near_origin, extent)?;
+        }
         for region in &mut regions {
             region.push(pixel_delta(expected, &pixels, extent, region.bounds));
         }
@@ -370,29 +402,56 @@ pub fn verify_origin_rebase(
     trace.finish(out_dir)
 }
 
+fn verify_rebase_image(
+    label: &str,
+    pixels: &[u8],
+    near_origin: &[u8],
+    extent: Extent2d,
+) -> DemoResult {
+    verify_image(label, pixels)?;
+    let terrain = pixel_delta(near_origin, pixels, extent, REBASE_TERRAIN).rgb_mean();
+    let ocean = pixel_delta(near_origin, pixels, extent, REBASE_OCEAN).rgb_mean();
+    println!("{label}: near-origin RGB MAE terrain {terrain:.4}/255, ocean {ocean:.4}/255");
+    if terrain > MAX_FOREGROUND_MAE || ocean > MAX_FOREGROUND_MAE {
+        return Err(format!("{label}: missing or changed island/ocean foreground").into());
+    }
+    Ok(())
+}
+
+fn enable_rebase(runner: &mut OffscreenRunner) -> DemoResult {
+    edit_scene(runner, |world| {
+        world.resource_mut::<FloatingOriginSettings3d>().enabled = true;
+        Ok(())
+    })
+}
+
+fn absolute_position(world: &World, entity: Entity) -> DemoResult<[f64; 3]> {
+    let global = world
+        .get::<GlobalTransform3d>(entity)
+        .ok_or("missing rebase subject pose")?;
+    Ok(world
+        .resource::<WorldOriginOffset3d>()
+        .local_to_world_f64(global.translation()))
+}
+
 fn absolute_poses(world: &World, scene: &SceneHandles) -> DemoResult<[[f64; 3]; 4]> {
-    let origin = world.resource::<WorldOriginOffset3d>();
     let mut positions = [[0.0; 3]; 4];
     for (entity, position) in [scene.camera, scene.terrain, scene.water, scene.rocks]
         .into_iter()
         .zip(&mut positions)
     {
-        let global = world
-            .get::<GlobalTransform3d>(entity)
-            .ok_or("missing rebase subject pose")?;
-        *position = origin.local_to_world_f64(global.translation());
+        *position = absolute_position(world, entity)?;
     }
     Ok(positions)
 }
 
-fn verify_pose_parity(world: &World, scene: &SceneHandles, before: [[f64; 3]; 4]) -> DemoResult {
+fn verify_rebase_event(world: &World) -> DemoResult {
     let offset = world.resource::<WorldOriginOffset3d>();
     let expected = Vec3::X * REBASE_METRES;
-    let event = world
-        .resource::<RebaseWitness>()
-        .event
-        .ok_or("rebase schedule was not invoked")?;
-    if offset.generation != 1
+    let witness = world.resource::<RebaseWitness>();
+    let event = witness.event.ok_or("rebase schedule was not invoked")?;
+    if witness.count != 1
+        || offset.generation != 1
         || offset.last_delta != expected
         || offset.accumulated_offset != expected.as_dvec3().to_array()
         || event.delta != expected
@@ -401,29 +460,115 @@ fn verify_pose_parity(world: &World, scene: &SceneHandles, before: [[f64; 3]; 4]
     {
         return Err(format!("expected a 50,000 m rebase; got {event:?}, {offset:?}").into());
     }
-    let after = absolute_poses(world, scene)?;
-    let error = before
+    Ok(())
+}
+
+fn finite_distance(label: &str, before: [f64; 3], after: [f64; 3]) -> DemoResult<f64> {
+    if !before.into_iter().chain(after).all(f64::is_finite) {
+        return Err(format!("{label}: non-finite coordinates: {before:?} -> {after:?}").into());
+    }
+    let delta = std::array::from_fn::<_, 3, _>(|axis| after[axis] - before[axis]);
+    let distance = delta
         .into_iter()
-        .zip(after)
-        .map(|(before, after)| {
-            before
-                .into_iter()
-                .zip(after)
-                .map(|(before, after)| (before - after).powi(2))
-                .sum::<f64>()
-                .sqrt()
-        })
-        .fold(0.0, f64::max);
+        .map(|axis| axis * axis)
+        .sum::<f64>()
+        .sqrt();
+    if !delta.into_iter().all(f64::is_finite) || !distance.is_finite() {
+        return Err(format!("{label}: non-finite delta: {delta:?}").into());
+    }
+    Ok(distance)
+}
+
+fn verify_pose_parity(world: &World, scene: &SceneHandles, before: [[f64; 3]; 4]) -> DemoResult {
+    verify_rebase_event(world)?;
+    let after = absolute_poses(world, scene)?;
+    let mut error = 0.0_f64;
+    for (before, after) in before.into_iter().zip(after) {
+        error = error.max(finite_distance("stationary rebase subject", before, after)?);
+    }
     if error > 0.004 {
         return Err(
             format!("absolute camera/terrain/ocean/basalt poses jumped {error:.6} m").into(),
         );
     }
     println!(
-        "WorldOriginRebase: {} m, generation {}, absolute pose error {error:.6} m",
-        expected.length(),
-        offset.generation
+        "WorldOriginRebase: {REBASE_METRES} m, generation 1, absolute pose error {error:.6} m"
     );
+    Ok(())
+}
+
+fn linear_velocity(world: &World, entity: Entity) -> DemoResult<[f64; 3]> {
+    Ok(world
+        .get::<Velocity3d>(entity)
+        .ok_or("missing sailboat linear velocity")?
+        .linear
+        .as_dvec3()
+        .to_array())
+}
+
+fn verify_rebase_motion(gpu: &GpuContext, extent: Extent2d) -> DemoResult {
+    let (mut control, control_scene, _) = distant_scene(gpu, extent, false)?;
+    let (mut rebased, rebased_scene, _) = distant_scene(gpu, extent, false)?;
+    let timestep = FixedTime::DEFAULT_TIMESTEP;
+    for _ in 0..WARMUP_FRAMES {
+        control.runtime_mut().drive(timestep)?;
+        rebased.runtime_mut().drive(timestep)?;
+    }
+    let world = control.runtime().world();
+    let start = absolute_position(world, control_scene.sailboat)?;
+    let mut previous = start;
+    let start_time = world.resource::<FixedTime>().elapsed();
+    enable_rebase(&mut rebased)?;
+
+    let (mut peak_position, mut peak_velocity) = (0.0_f64, 0.0_f64);
+    for step in 1..=MOTION_FRAMES {
+        control.runtime_mut().drive(timestep)?;
+        rebased.runtime_mut().drive(timestep)?;
+        let control_world = control.runtime().world();
+        let rebased_world = rebased.runtime().world();
+        let expected_time = start_time + timestep * step;
+        if [control_world, rebased_world]
+            .into_iter()
+            .any(|world| world.resource::<FixedTime>().elapsed() != expected_time)
+            || control_world.resource::<RebaseWitness>().count != 0
+        {
+            return Err(format!("motion step {step}: controls did not advance in lockstep").into());
+        }
+        verify_rebase_event(rebased_world)?;
+        let position = absolute_position(control_world, control_scene.sailboat)?;
+        let travel = finite_distance("sailboat control travel", previous, position)?;
+        if travel < 0.010 {
+            return Err(
+                format!("motion step {step}: control sailboat moved only {travel:.6} m").into(),
+            );
+        }
+        previous = position;
+        let position_error = finite_distance(
+            "sailboat world position",
+            position,
+            absolute_position(rebased_world, rebased_scene.sailboat)?,
+        )?;
+        let velocity_error = finite_distance(
+            "sailboat linear velocity",
+            linear_velocity(control_world, control_scene.sailboat)?,
+            linear_velocity(rebased_world, rebased_scene.sailboat)?,
+        )?;
+        if position_error > MAX_MOTION_POSITION_ERROR || velocity_error > MAX_MOTION_VELOCITY_ERROR
+        {
+            return Err(format!(
+                "motion step {step}: sailboat position error {position_error:.6} m, velocity error {velocity_error:.6} m/s"
+            )
+            .into());
+        }
+        peak_position = peak_position.max(position_error);
+        peak_velocity = peak_velocity.max(velocity_error);
+    }
+    let displacement = finite_distance("sailboat control displacement", start, previous)?;
+    println!(
+        "50 km sailboat motion: {MOTION_FRAMES} fixed steps (rebase + follow-up), control displacement {displacement:.6} m, peak position error {peak_position:.6} m, peak velocity error {peak_velocity:.6} m/s"
+    );
+    control.finish()?;
+    rebased.finish()?;
     Ok(())
 }
 
