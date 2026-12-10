@@ -163,6 +163,7 @@ mod runtime {
                 bytes: vec![u8::from(self.reject)],
                 mode: self.mode(),
                 dependencies: vec![self.imported],
+                dependency_edges: Vec::new(),
             })
         }
     }

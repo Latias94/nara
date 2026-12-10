@@ -5,9 +5,10 @@ use std::{
 };
 
 use nara_asset::{
-    AssetMeta, AssetPathScope, AssetProductRef, AssetRecord, AssetSourcePath, BAKED_SCENE_IMPORTER,
-    ImportContext, ImportedBundle, ImportedProduct, ImporterRegistry, PREFAB_IMPORTER,
-    ProductCompression, ProjectAssetDatabase, RAW_IMPORTER, SCENE_IMPORTER, SHADER_LIB_IMPORTER,
+    AssetMeta, AssetPathScope, AssetProductRef, AssetRecord, AssetReferenceDemand, AssetSourcePath,
+    BAKED_SCENE_IMPORTER, ImportContext, ImportedBundle, ImportedProduct, ImporterRegistry,
+    PREFAB_IMPORTER, ProductCompression, ProjectAssetDatabase, RAW_IMPORTER, SCENE_IMPORTER,
+    SHADER_LIB_IMPORTER,
     convex_hull::{ConvexHullSetAsset, convex_collision_kind},
     cook::{ImportCache, ImportCacheError, ImportCacheGcPolicy, ImportCacheKey},
     cooked::{
@@ -50,6 +51,7 @@ use nara_scene::{
 
 use super::freshness::CookInputs;
 use super::{CookPolicy, DeliveryError, DeliveryReport, ExportTarget, check_stop};
+use crate::workflow::preview::document_links;
 use crate::workflow::schema::scene_schemas;
 
 pub(super) use nara_asset::cook::host_import_target as host_platform;
@@ -992,10 +994,9 @@ impl Cooker {
 }
 
 fn link_registry(asset: Source<'_>) -> Result<CookedRegistry, DeliveryError> {
-    let mut registry = CookedRegistry::new();
+    let mut registry = document_links::registry().map_err(|error| asset.error(error))?;
     registry
-        .register_builtins()
-        .and_then(|registry| registry.register::<AudioClipSource>())
+        .register::<AudioClipSource>()
         .and_then(|registry| registry.register::<AudioStreamPlayer>())
         .and_then(|registry| registry.register::<LightmapAtlas3d>())
         .and_then(|registry| registry.register::<IrradianceProbe3d>())
@@ -1022,6 +1023,18 @@ fn record_component_links(
         for (_, reference, expected) in row.asset_links_3d() {
             links.product_kinds.push((owner, reference, expected, true));
         }
+        links
+            .product_kinds
+            .extend(
+                document_links::component_links(&row).map(|(reference, kind, demand)| {
+                    (
+                        owner,
+                        reference,
+                        kind,
+                        demand == AssetReferenceDemand::Immediate,
+                    )
+                }),
+            );
         let terrain = row.get::<Terrain3dSource>();
         for heightfield in [
             terrain.and_then(|source| source.heightfield),

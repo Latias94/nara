@@ -10,8 +10,8 @@ use std::{
 use nara_core::{AssetId, vfs::AssetSource};
 
 use crate::{
-    AssetMeta, AssetProductIdentityError, AssetProductRef, AssetSourcePath, NpakEntryKind,
-    ProductCompression, SuffixClassification, classification::dot_suffixes,
+    AssetDependencyEdge, AssetMeta, AssetProductIdentityError, AssetProductRef, AssetSourcePath,
+    NpakEntryKind, ProductCompression, SuffixClassification, classification::dot_suffixes,
     classify_authoring_suffix,
 };
 
@@ -88,6 +88,16 @@ pub trait AssetImporter: Send + Sync + 'static {
     /// Produces the source's complete bundle. Use [`ImporterRegistry::import`] to enforce
     /// the target's cache contract and this importer's source limit.
     fn import(&self, bytes: &[u8], ctx: &ImportContext<'_>) -> Result<ImportedBundle, ImportError>;
+
+    /// Derives typed runtime links from a cooked product, including deferred references.
+    /// Project mounts inspect both freshly imported and cached products. This method only
+    /// inspects the product and must not read other project files.
+    fn product_dependency_edges(
+        &self,
+        _product: &ImportedProduct,
+    ) -> Result<Vec<AssetDependencyEdge>, ImportError> {
+        Ok(Vec::new())
+    }
 }
 
 /// The sidecar, target, and optional UUID-addressed source available to an importer.

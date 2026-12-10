@@ -14,19 +14,27 @@ use std::{
 use nara_app::App;
 use nara_asset::{
     ANIMATION_GRAPH_IMPORTER, Asset, AssetAppExt, AssetEventKind, AssetEvents, AssetLoader,
-    AssetPlugin, AssetProductRef, AssetReloaded, AssetSourcePath, AssetStates, AssetVersion,
-    Assets, Handle, IMAGE_IMPORTER, LoadState, PREFAB_IMPORTER, PROPERTY_ANIMATION_IMPORTER,
-    RuntimeAssetMode, RuntimeAssetSource, SCENE_IMPORTER, SuffixClassification,
-    classify_authoring_suffix, load_asset_sync, watch::ProjectImportWatchPlugin,
+    AssetPlugin, AssetProductRef, AssetReloaded, AssetServer, AssetSourcePath, AssetStates,
+    AssetVersion, Assets, Handle, IMAGE_IMPORTER, LoadState, PREFAB_IMPORTER,
+    PROPERTY_ANIMATION_IMPORTER, RuntimeAssetMode, RuntimeAssetSource, SCENE_IMPORTER,
+    SuffixClassification, classify_authoring_suffix, load_asset_sync,
+    watch::ProjectImportWatchPlugin,
 };
 use nara_audio::AudioMixLoader;
-use nara_core::AssetId;
+use nara_core::{AssetId, Vec3};
 use nara_ecs::{Res, ResMut, Resource, bevy_ecs::prelude::On};
 use nara_project::workflow::project_preview_importers;
 use nara_scene::{
     PrefabAsset, PrefabAssetLoader, SceneAsset, SceneAssetLoader,
-    animation::graph::{AnimationGraph, AnimationGraphAssetLoader},
+    animation::{
+        AnimationPlugin, PropertyAnimationClip, PropertyAnimationLoader,
+        graph::{
+            AnimParam, AnimationGraph, AnimationGraphAssetLoader, AnimationGraphPlayer,
+            RootMotion3d,
+        },
+    },
     loc::LocalizationCatalogLoader,
+    spatial::{Transform2d, Transform3d},
     table::DataTableAssetLoader,
     timeline::TimelineLoader,
 };
@@ -35,6 +43,7 @@ const ENTRY: &str = "0193a100-1111-7000-8000-000000000001";
 const DEPENDENCY: &str = "0193a100-1111-7000-8000-000000000002";
 const BRANCH: &str = "0193a100-1111-7000-8000-000000000003";
 const ENTITY: &str = "0193a100-1111-7000-8000-000000000101";
+const DORMANT: &str = "0193a100-1111-7000-8000-000000000004";
 const CHILD: &str = "0193a100-1111-7000-8000-000000000102";
 const CLIP: &str = include_str!("../../../reference-game/assets/cell-breathe.anim.ron");
 
@@ -70,10 +79,21 @@ impl Project {
             "test",
         )
         .unwrap();
+        Self::app_with_source(source)
+    }
+
+    fn raw_app(&self) -> App {
+        Self::app_with_source(
+            RuntimeAssetSource::from_project_dir(self.0.path(), "assets").unwrap(),
+        )
+    }
+
+    fn app_with_source(source: RuntimeAssetSource) -> App {
         let mut app = App::new();
         app.add_plugin(AssetPlugin).unwrap();
         app.set_asset_source(source).unwrap();
         app.add_plugin(ProjectImportWatchPlugin).unwrap();
+        app.register_asset_loader(PropertyAnimationLoader).unwrap();
         app.init_resource::<Reloads>().unwrap();
         app.world_mut().unwrap().add_observer(
             |reload: On<AssetReloaded>, states: Res<AssetStates>, mut reloads: ResMut<Reloads>| {
@@ -467,6 +487,7 @@ fn missing_and_invalid_graph_clips_preserve_the_graph_until_the_link_recovers() 
     app.register_asset_loader(AnimationGraphAssetLoader)
         .unwrap();
     let handle = load::<AnimationGraph>(&mut app, ENTRY);
+    let clip_handle = load::<PropertyAnimationClip>(&mut app, DEPENDENCY);
 
     fs::write(&graph_path, graph("missing", BRANCH)).unwrap();
     until(&mut app, |app| failed(app, handle));
@@ -482,8 +503,252 @@ fn missing_and_invalid_graph_clips_preserve_the_graph_until_the_link_recovers() 
     assert_eq!(resident(&app, handle).parameters()[0].name, "bravo");
 
     atomic_save(&clip, CLIP.replace("1.22", "1.5"));
-    until(&mut app, |app| version(app, handle) > 2);
-    assert_published(&app, handle, 3);
+    until(&mut app, |app| {
+        app.world()
+            .resource::<AssetStates>()
+            .state(handle.id())
+            .unwrap()
+            .load_state()
+            == &LoadState::Loaded
+            && version(app, clip_handle) > 1
+    });
+    assert_published(&app, clip_handle, 2);
+    assert_eq!(version(&app, handle), 2);
+}
+
+#[test]
+fn raw_graph_keeps_the_prior_clip_and_recovers_a_first_failed_clip_on_one_save() {
+    let project = Project::new();
+    project.asset(
+        "walk.anim.ron",
+        DEPENDENCY,
+        PROPERTY_ANIMATION_IMPORTER,
+        CLIP,
+    );
+    let invalid_clip = project.asset("run.anim.ron", BRANCH, PROPERTY_ANIMATION_IMPORTER, "(");
+    let graph_path = project.asset(
+        "actor.animgraph.ron",
+        ENTRY,
+        ANIMATION_GRAPH_IMPORTER,
+        &graph("alpha", DEPENDENCY),
+    );
+    let mut app = project.raw_app();
+    app.add_plugin(AnimationPlugin).unwrap();
+    let original = load::<PropertyAnimationClip>(&mut app, DEPENDENCY);
+    let handle = load::<AnimationGraph>(&mut app, ENTRY);
+    let player = app
+        .world_mut()
+        .unwrap()
+        .spawn((Transform2d::IDENTITY, AnimationGraphPlayer::new(handle)))
+        .id();
+    app.step_fixed(Duration::from_millis(100)).unwrap();
+    assert!(
+        app.world()
+            .get::<AnimationGraphPlayer>(player)
+            .unwrap()
+            .error()
+            .is_none()
+    );
+
+    let branch = BRANCH.parse::<AssetId>().unwrap();
+    assert!(load_asset_sync::<PropertyAnimationClip>(app.world_mut().unwrap(), branch).is_err());
+    let failed_clip = app
+        .world()
+        .resource::<AssetServer>()
+        .get_product_handle::<PropertyAnimationClip>(AssetProductRef::primary(branch))
+        .unwrap();
+    assert!(matches!(
+        app.world()
+            .resource::<AssetStates>()
+            .state(failed_clip.id())
+            .unwrap()
+            .load_state(),
+        LoadState::Failed { .. }
+    ));
+    assert!(
+        app.world()
+            .resource::<Assets<PropertyAnimationClip>>()
+            .get(failed_clip)
+            .is_none()
+    );
+
+    atomic_save(&graph_path, graph("bravo", BRANCH));
+    until(&mut app, |app| failed(app, handle));
+    assert_eq!(version(&app, handle), 1);
+    assert_eq!(
+        resident(&app, handle).clip_dependencies(),
+        &[AssetProductRef::primary(DEPENDENCY.parse().unwrap())]
+    );
+    app.step_fixed(Duration::from_millis(100)).unwrap();
+    assert_eq!(version(&app, original), 1);
+    assert!(
+        app.world()
+            .get::<AnimationGraphPlayer>(player)
+            .unwrap()
+            .error()
+            .is_some()
+    );
+
+    atomic_save(&invalid_clip, CLIP.replace("1.22", "1.5"));
+    until(&mut app, |app| {
+        version(app, handle) == 2
+            && app
+                .world()
+                .resource::<AssetStates>()
+                .state(failed_clip.id())
+                .unwrap()
+                .load_state()
+                == &LoadState::Loaded
+    });
+    assert_eq!(version(&app, failed_clip), 1);
+    assert_eq!(
+        resident(&app, handle).clip_dependencies(),
+        &[AssetProductRef::primary(branch)]
+    );
+    app.step_fixed(Duration::from_millis(100)).unwrap();
+    assert!(
+        app.world()
+            .get::<AnimationGraphPlayer>(player)
+            .unwrap()
+            .error()
+            .is_none()
+    );
+    assert_published(&app, handle, 2);
+}
+
+fn motion_clip(distance: f32) -> String {
+    format!(
+        r#"(duration_ns: 1000000000, mode: Loop, tracks: [
+      (component: "nara.Transform3d", path: "translation", keyframes: [
+        (time_ns: 0, value: Vec3((0.0, 0.0, 0.0))),
+        (time_ns: 1000000000, value: Vec3(({distance:?}, 0.0, 0.0))),
+      ]),
+    ])"#
+    )
+}
+
+fn transition_graph() -> String {
+    format!(
+        r#"AnimationGraph(parameters: [(name: "go", default: Bool(false))],
+      root: StateMachine((initial: 0, states: [
+        (name: "first", node: Clip((clip: Asset("{DEPENDENCY}")))),
+        (name: "second", node: Clip((clip: Asset("{BRANCH}")))),
+        (name: "dormant", node: Clip((clip: Asset("{DORMANT}")))),
+      ], transitions: [(from: State(0), to: 1, conditions: [Bool(parameter: "go", value: true)], crossfade_ns: 500000000)])))"#
+    )
+}
+
+#[test]
+fn editing_a_dormant_clip_preserves_a_live_crossfade_clock_and_root_motion() {
+    let setup = || {
+        let project = Project::new();
+        project.asset(
+            "first.anim.ron",
+            DEPENDENCY,
+            PROPERTY_ANIMATION_IMPORTER,
+            &motion_clip(1.0),
+        );
+        project.asset(
+            "second.anim.ron",
+            BRANCH,
+            PROPERTY_ANIMATION_IMPORTER,
+            &motion_clip(3.0),
+        );
+        let dormant_path = project.asset(
+            "dormant.anim.ron",
+            DORMANT,
+            PROPERTY_ANIMATION_IMPORTER,
+            &motion_clip(2.0),
+        );
+        project.asset(
+            "actor.animgraph.ron",
+            ENTRY,
+            ANIMATION_GRAPH_IMPORTER,
+            &transition_graph(),
+        );
+        let mut app = project.app();
+        app.add_plugin(AnimationPlugin).unwrap();
+        load::<PropertyAnimationClip>(&mut app, DEPENDENCY);
+        load::<PropertyAnimationClip>(&mut app, BRANCH);
+        let clip = load::<PropertyAnimationClip>(&mut app, DORMANT);
+        let graph = load::<AnimationGraph>(&mut app, ENTRY);
+        let entity = app
+            .world_mut()
+            .unwrap()
+            .spawn((
+                Transform3d::IDENTITY,
+                AnimationGraphPlayer::new(graph),
+                RootMotion3d::default(),
+            ))
+            .id();
+        app.step_fixed(Duration::from_millis(100)).unwrap();
+        app.world_mut()
+            .unwrap()
+            .get_mut::<AnimationGraphPlayer>(entity)
+            .unwrap()
+            .set_parameter("go", AnimParam::Bool(true))
+            .unwrap();
+        app.step_fixed(Duration::from_millis(150)).unwrap();
+        let player = app.world().get::<AnimationGraphPlayer>(entity).unwrap();
+        assert_eq!(player.current_state(), Some("second"));
+        assert_eq!(player.state_elapsed(), Some(Duration::from_millis(150)));
+        assert!(player.error().is_none());
+        (project, app, graph, clip, entity, dormant_path)
+    };
+    let (_project, mut app, graph, clip, entity, dormant_path) = setup();
+    let (_control, mut control, _, _, control_entity, _) = setup();
+    let slot = app
+        .world()
+        .resource::<Assets<AnimationGraph>>()
+        .slot_revision(graph);
+    atomic_save(&dormant_path, motion_clip(9.0));
+    until(&mut app, |app| version(app, clip) == 2);
+    assert_eq!(version(&app, graph), 1);
+    assert_eq!(
+        app.world()
+            .resource::<Assets<AnimationGraph>>()
+            .slot_revision(graph),
+        slot
+    );
+    for _ in 0..4 {
+        app.step_fixed(Duration::from_millis(100)).unwrap();
+        control.step_fixed(Duration::from_millis(100)).unwrap();
+        let player = app.world().get::<AnimationGraphPlayer>(entity).unwrap();
+        let expected = control
+            .world()
+            .get::<AnimationGraphPlayer>(control_entity)
+            .unwrap();
+        assert!(player.error().is_none());
+        assert_eq!(player.current_state(), expected.current_state());
+        assert_eq!(player.state_elapsed(), expected.state_elapsed());
+        let delta = app.world().get::<RootMotion3d>(entity).unwrap().delta();
+        let expected_delta = control
+            .world()
+            .get::<RootMotion3d>(control_entity)
+            .unwrap()
+            .delta();
+        assert!(
+            delta
+                .translation
+                .abs_diff_eq(expected_delta.translation, 1e-5)
+        );
+        assert!(delta.translation.x > 0.0 && delta.translation.x <= 0.3 + 1e-5);
+        assert!(delta.rotation.abs_diff_eq(expected_delta.rotation, 1e-5));
+        assert!(
+            app.world()
+                .get::<Transform3d>(entity)
+                .unwrap()
+                .translation
+                .abs_diff_eq(Vec3::ZERO, 1e-5)
+        );
+    }
+    assert_eq!(
+        app.world()
+            .get::<AnimationGraphPlayer>(entity)
+            .unwrap()
+            .state_elapsed(),
+        Some(Duration::from_millis(550))
+    );
 }
 
 #[test]

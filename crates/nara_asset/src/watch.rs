@@ -24,12 +24,10 @@ use crate::{AssetEvents, AssetServer, AssetStates, Assets, LoadState};
 
 #[cfg(feature = "authoring")]
 mod project_imports;
-#[cfg(all(feature = "authoring", feature = "tasks", not(target_arch = "wasm32")))]
-pub(crate) use project_imports::project_import_catalogue_pending;
-#[cfg(feature = "authoring")]
-pub(crate) use project_imports::project_import_mount_changed;
 #[cfg(feature = "authoring")]
 pub use project_imports::{PROJECT_IMPORT_WATCH_PLUGIN_ID, ProjectImportWatchPlugin};
+#[cfg(feature = "authoring")]
+pub(crate) use project_imports::{project_import_mount_changed, project_inputs_pending};
 
 const QUIET_INTERVAL: Duration = Duration::from_millis(20);
 const MAX_BATCH_INTERVAL: Duration = Duration::from_millis(100);
@@ -205,19 +203,31 @@ enum ChangeKind {
 
 impl PendingChange {
     fn record(&mut self, now: Instant, change: impl Into<AssetChange>) {
-        let change = change.into();
-        let batch = self.batch.get_or_insert_with(|| ChangeBatch {
-            started: now,
-            deadline: now,
-            change: change.kind.into(),
-        });
-        batch.deadline = (now + QUIET_INTERVAL).min(batch.started + MAX_BATCH_INTERVAL);
-        batch.change.kind = batch.change.kind.max(change.kind);
-        if batch.change.kind != ChangeKind::Remount {
-            batch.change.paths.extend(change.paths);
-            if batch.change.paths.len() > 4096 {
-                batch.change = ChangeKind::Remount.into();
+        let mut change = change.into();
+        if change.kind == ChangeKind::Remount {
+            change.paths.clear();
+        }
+        let batch = match &mut self.batch {
+            Some(batch) => {
+                batch.change.kind = batch.change.kind.max(change.kind);
+                // An empty path set requests a full scan. Once requested, a full scan
+                // supersedes every partial path list in this batch.
+                if batch.change.paths.is_empty() || change.paths.is_empty() {
+                    batch.change.paths.clear();
+                } else {
+                    batch.change.paths.extend(change.paths);
+                }
+                batch
             }
+            None => self.batch.insert(ChangeBatch {
+                started: now,
+                deadline: now,
+                change,
+            }),
+        };
+        batch.deadline = (now + QUIET_INTERVAL).min(batch.started + MAX_BATCH_INTERVAL);
+        if batch.change.paths.len() > 4096 {
+            batch.change = ChangeKind::Remount.into();
         }
     }
 

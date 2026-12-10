@@ -14,7 +14,14 @@ name = "game_components"
 
 [features]
 default = ["source", "schema"]
-source = ["nara/scene-cook", "nara/asset-image-import"]
+source = [
+    "nara/scene-cook",
+    "nara/asset-image-import",
+    "nara/asset-cook",
+    "nara/asset-watch",
+    "nara/audio",
+    "dep:nara_project",
+]
 schema = ["nara/serde"]
 desktop = [
     "nara/asset-cooked",
@@ -27,6 +34,9 @@ desktop = [
 
 [dependencies]
 nara = {{ path = {checkout}, default-features = false, features = ["runtime-core"] }}
+
+[target.'cfg(any(target_os = "linux", target_os = "macos", windows))'.dependencies]
+nara_project = {{ path = {project_path}, default-features = false, features = ["delivery"], optional = true }}
 
 [[bin]]
 name = {game_binary}

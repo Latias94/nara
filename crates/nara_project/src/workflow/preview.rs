@@ -1,8 +1,8 @@
 use std::sync::Arc;
 
 use nara_asset::{
-    ImportContext, ImportError, ImportedBundle, ImporterRegistry, NpakEntryKind, PREFAB_IMPORTER,
-    SCENE_IMPORTER,
+    AssetDependencyEdge, AssetImporter, ImportContext, ImportError, ImportedBundle,
+    ImportedProduct, ImporterRegistry, NpakEntryKind, PREFAB_IMPORTER, SCENE_IMPORTER,
 };
 use nara_core::AssetId;
 use nara_reflect::ComponentSchemaCatalog;
@@ -10,6 +10,9 @@ use nara_scene::{
     authoring::SceneDocument,
     cook::{cook_prefab, cook_scene},
 };
+
+#[path = "delivery/document_links.rs"]
+pub(super) mod document_links;
 
 const DOCUMENT_LIMIT: usize = 64 * 1024 * 1024;
 
@@ -20,6 +23,9 @@ const DOCUMENT_LIMIT: usize = 64 * 1024 * 1024;
 /// variant) and add `ProjectImportWatchPlugin` after `AssetPlugin`. The app's normal asset
 /// loaders receive cooked products for scenes, prefabs, animation graphs, timelines, audio
 /// mixes, localization catalogs, and data tables.
+///
+/// Scene and prefab bundles list immediate product dependencies. Deferred links remain in the
+/// cooked document, and nested prefab source reads feed the import cache and watcher.
 pub fn project_preview_importers(
     project_schemas: &ComponentSchemaCatalog,
 ) -> Result<ImporterRegistry, ImportError> {
@@ -32,49 +38,81 @@ pub fn project_preview_importers(
         (
             SCENE_IMPORTER,
             NpakEntryKind::Scene,
-            "nara.scene.preview.nscn.v1",
+            "nara.scene.preview.nscn.v1.2",
         ),
         (
             PREFAB_IMPORTER,
             NpakEntryKind::Prefab,
-            "nara.prefab.preview.nprf.v1",
+            "nara.prefab.preview.nprf.v1.2",
         ),
     ] {
-        let version = format!("{version}.{fingerprint}");
-        let schemas = Arc::clone(&schemas);
-        importers.register_limited_adapter(
+        importers.register(PreviewDocumentImporter {
             importer,
-            version,
-            DOCUMENT_LIMIT,
-            move |bytes, context| {
-                let document = parse_document(bytes, &schemas)?;
-                let mut prefab_error = None;
-                let load_prefab = |id| {
-                    read_prefab(context, &schemas, id).map_err(|error| {
-                        let message = error.to_string();
-                        prefab_error = Some(error);
-                        message
-                    })
-                };
-                let cooked = if kind == NpakEntryKind::Scene {
-                    cook_scene(&document, &schemas, load_prefab).map(|output| output.bytes)
-                } else {
-                    cook_prefab(context.source_id(), &document, &schemas, load_prefab)
-                        .map(|output| output.bytes)
-                };
-                let bytes = cooked
-                    .map_err(|error| prefab_error.unwrap_or_else(|| ImportError::adapter(error)))?;
-                // The cooked document carries immediate and deferred runtime dependencies.
-                Ok(ImportedBundle::primary_only(
-                    context.source_id(),
-                    kind,
-                    bytes,
-                    Vec::new(),
-                ))
-            },
-        )?;
+            kind,
+            version: format!("{version}.{fingerprint}"),
+            schemas: Arc::clone(&schemas),
+        })?;
     }
     Ok(importers)
+}
+
+struct PreviewDocumentImporter {
+    importer: &'static str,
+    kind: NpakEntryKind,
+    version: String,
+    schemas: Arc<ComponentSchemaCatalog>,
+}
+
+impl AssetImporter for PreviewDocumentImporter {
+    fn id(&self) -> &str {
+        self.importer
+    }
+
+    fn version(&self) -> &str {
+        &self.version
+    }
+
+    fn source_limit(&self) -> usize {
+        DOCUMENT_LIMIT
+    }
+
+    fn import(
+        &self,
+        bytes: &[u8],
+        context: &ImportContext<'_>,
+    ) -> Result<ImportedBundle, ImportError> {
+        let document = parse_document(bytes, &self.schemas)?;
+        let mut prefab_error = None;
+        let load_prefab = |id| {
+            read_prefab(context, &self.schemas, id).map_err(|error| {
+                let message = error.to_string();
+                prefab_error = Some(error);
+                message
+            })
+        };
+        let cooked = if self.kind == NpakEntryKind::Scene {
+            cook_scene(&document, &self.schemas, load_prefab)
+                .map(|output| (output.bytes, output.asset_dependencies))
+        } else {
+            cook_prefab(context.source_id(), &document, &self.schemas, load_prefab)
+                .map(|output| (output.bytes, output.asset_dependencies))
+        };
+        let (bytes, dependencies) =
+            cooked.map_err(|error| prefab_error.unwrap_or_else(|| ImportError::adapter(error)))?;
+        Ok(ImportedBundle::primary_only(
+            context.source_id(),
+            self.kind,
+            bytes,
+            dependencies,
+        ))
+    }
+
+    fn product_dependency_edges(
+        &self,
+        product: &ImportedProduct,
+    ) -> Result<Vec<AssetDependencyEdge>, ImportError> {
+        document_links::dependency_edges(product.kind, &product.bytes).map_err(ImportError::adapter)
+    }
 }
 
 fn parse_document(

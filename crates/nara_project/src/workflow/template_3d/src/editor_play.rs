@@ -6,11 +6,7 @@ use std::{
 
 use game_components::Turntable;
 use nara::{
-    asset::{
-        AssetProductRef, ImporterRegistry, NpakEntryKind, PREFAB_IMPORTER, RuntimeAssetSource,
-        SCENE_IMPORTER, cook::register_png_importer, heightfield::register_heightfield_importer,
-        register_raw_importer,
-    },
+    asset::{AssetProductRef, NpakEntryKind, PREFAB_IMPORTER, RuntimeAssetSource, SCENE_IMPORTER},
     core::AssetId,
     ecs::World,
     physics3d::builtin_physics3d_schemas,
@@ -21,7 +17,7 @@ use nara::{
     winit::supervised::{SupervisedPlayHooks, run_supervised_play},
 };
 
-use super::{ENTRY_SCENE, build_app};
+use super::{ENTRY_SCENE, build_app, mount_project};
 
 pub(super) fn snapshot_argument(
     mut arguments: impl Iterator<Item = OsString>,
@@ -83,16 +79,8 @@ fn project_root(snapshot: &Path) -> Result<PathBuf, Box<dyn Error>> {
 
 fn mount_snapshot(project: &Path, snapshot: &Path) -> Result<RuntimeAssetSource, Box<dyn Error>> {
     let entry: AssetId = ENTRY_SCENE.parse()?;
-    let mut importers = ImporterRegistry::new();
-    register_png_importer(&mut importers)?;
-    register_heightfield_importer(&mut importers)?;
-    nara::render_core::shader::register_post_process_wesl_importer(&mut importers)?;
-    nara::render_core::shader::register_material_3d_wesl_importer(&mut importers)?;
-    register_raw_importer(&mut importers)?;
-    let source = RuntimeAssetSource::from_project_dir_with_importers_and_cache(
-        project, "assets", importers,
-    )?;
-    if source
+    let authored = RuntimeAssetSource::from_project_dir(project, "assets")?;
+    if authored
         .backend()
         .meta(entry)
         .is_none_or(|meta| meta.importer() != SCENE_IMPORTER)
@@ -105,11 +93,12 @@ fn mount_snapshot(project: &Path, snapshot: &Path) -> Result<RuntimeAssetSource,
     }
     let mut schemas = builtin_render_data_schemas()?;
     schemas.extend(builtin_physics3d_schemas()?);
+    schemas.extend(nara::audio::builtin_audio_schemas()?);
     schemas.push(Turntable::type_schema()?);
     let schemas = ComponentSchemaCatalog::from_components(schemas)?;
     let document = SceneDocument::read_with(snapshot, schemas.components())?;
     let cooked = cook_scene(&document, &schemas, |id| -> Result<_, Box<dyn Error>> {
-        let backend = source.backend();
+        let backend = authored.backend();
         if backend
             .meta(id)
             .is_none_or(|meta| meta.importer() != PREFAB_IMPORTER)
@@ -122,7 +111,7 @@ fn mount_snapshot(project: &Path, snapshot: &Path) -> Result<RuntimeAssetSource,
             schemas.components(),
         )?)
     })?;
-    Ok(source.with_product_overrides(
+    Ok(mount_project(project)?.with_product_overrides(
         [(
             AssetProductRef::primary(entry),
             NpakEntryKind::Scene,

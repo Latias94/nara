@@ -1,11 +1,11 @@
 //! Runtime budget verification over captured data or a trusted project probe.
 
 mod evidence;
+mod files;
 
 use std::{
     ffi::OsString,
-    fmt, fs,
-    io::{self, Read as _},
+    fmt, io,
     path::{self, Path, PathBuf},
     process::ExitStatus,
     time::Duration,
@@ -20,8 +20,9 @@ use crate::{
     workflow::{ProjectCheckError, read_project_manifest},
 };
 
-use evidence::BudgetEvidence;
 pub use evidence::BudgetSnapshot;
+use evidence::{BudgetEvidence, JsonObject};
+use files::{TraceDestination, read_limited};
 
 use super::{Diagnostic, OutputLine, VerifyOptions, VerifyReport};
 
@@ -36,10 +37,12 @@ pub struct BudgetOptions {
     /// A JSON object or a RON struct with the same field names as `[verify.budget]`.
     pub config_file: Option<PathBuf>,
     /// A JSON [`BudgetSnapshot`], snapshot series, or Chrome Trace with budget samples.
+    /// Accepts at most 64 MiB, 100,000 snapshots, and 200,001 trace events.
     /// When omitted, `VerifyOptions::helper` supplies the report via stdout and must be trusted.
     /// The helper runs in the project directory with `--budget --json` and optional `--scene`.
     pub report_file: Option<PathBuf>,
     /// Destination for the capture with a budget summary counter appended.
+    /// The annotated trace must fit the same byte and event limits as an input report.
     pub trace_out: Option<PathBuf>,
 }
 
@@ -139,9 +142,39 @@ impl BudgetError {
     }
 }
 
+pub(super) fn prepare_trace(
+    project: &Path,
+    options: &VerifyOptions,
+    replay_log: Option<&Path>,
+) -> io::Result<Option<TraceDestination>> {
+    let Some(budget) = &options.budget else {
+        return Ok(None);
+    };
+    let manifest = project.join("nara.toml");
+    budget
+        .trace_out
+        .as_deref()
+        .map(|path| {
+            TraceDestination::open(
+                path,
+                [
+                    Some(manifest.as_path()),
+                    budget.config_file.as_deref(),
+                    budget.report_file.as_deref(),
+                    options.helper.as_deref(),
+                    replay_log,
+                ]
+                .into_iter()
+                .flatten(),
+            )
+        })
+        .transpose()
+}
+
 pub(super) fn run(
     project: &Path,
     options: &VerifyOptions,
+    trace: io::Result<Option<TraceDestination>>,
     report: &mut VerifyReport,
     stop: &mut impl FnMut() -> bool,
     output: &mut impl FnMut(OutputLine),
@@ -152,7 +185,9 @@ pub(super) fn run(
     let defaults = match read_project_manifest(project) {
         Ok(manifest) => manifest.verify.and_then(|verify| verify.budget),
         Err(ProjectCheckError::Read { source, .. })
-            if budget.report_file.is_some() && source.kind() == io::ErrorKind::NotFound =>
+            if budget.report_file.is_some()
+                && source.kind() == io::ErrorKind::NotFound
+                && project.is_dir() =>
         {
             None
         }
@@ -168,26 +203,28 @@ pub(super) fn run(
             return;
         }
     };
-    if let Some(path) = &budget.trace_out
-        && let Err(error) = validate_trace_destination(project, options, budget, path)
-    {
-        report.tool_failure(BudgetError::TraceWrite(error).diagnostic(Some(path)));
-        return;
-    }
-    let source_path = budget.report_file.as_deref().or(options.helper.as_deref());
-    let evidence = match load_evidence(project, budget, options, stop, output) {
+    let trace = match trace {
+        Ok(trace) => trace,
+        Err(error) => {
+            report.tool_failure(
+                BudgetError::TraceWrite(error).diagnostic(budget.trace_out.as_deref()),
+            );
+            return;
+        }
+    };
+    let mut evidence = match load_evidence(project, budget, options, stop, output) {
         Ok(evidence) => evidence,
         Err(error) => {
             let path = if matches!(error, BudgetError::Interrupted) {
                 None
             } else {
-                source_path
+                budget.report_file.as_deref().or(options.helper.as_deref())
             };
             report.tool_failure(error.diagnostic(path));
             return;
         }
     };
-    let result = evaluate(&evidence, &limits);
+    let result = evaluate(&mut evidence, &limits);
     for check in result.checks.iter().filter(|check| !check.ok) {
         let mut diagnostic = match check.observed {
             Some(observed) => Diagnostic::error(
@@ -211,11 +248,14 @@ pub(super) fn run(
         report.tool_error |= check.observed.is_none();
         report.diagnostics.push(diagnostic);
     }
-    if let Some(path) = &budget.trace_out
-        && !stop()
-        && let Err(error) = evidence.write_trace(path, &result)
+    if let Some(trace) = trace
+        && let Err(error) = trace.write(|file| evidence.write_trace(file, &result), stop)
     {
-        report.tool_failure(BudgetError::TraceWrite(error).diagnostic(Some(path)));
+        let path = budget
+            .trace_out
+            .as_deref()
+            .filter(|_| !matches!(error, BudgetError::Interrupted));
+        report.tool_failure(error.diagnostic(path));
     }
     report.budget = Some(result);
 }
@@ -270,74 +310,12 @@ fn read_limits(path: &Path) -> Result<BudgetLimits, BudgetError> {
                 .map_err(|error| invalid(error.to_string()))
         }
         Some(extension) if extension.eq_ignore_ascii_case("json") => {
-            serde_json::from_slice(&source).map_err(|error| invalid(error.to_string()))
+            serde_json::from_slice::<JsonObject<_>>(&source)
+                .map(|object| object.0)
+                .map_err(|error| invalid(error.to_string()))
         }
         _ => Err(invalid("expected a .ron or .json budget file".into())),
     }
-}
-
-fn read_limited(path: &Path, limit: usize) -> io::Result<Vec<u8>> {
-    let mut bytes = Vec::new();
-    fs::File::open(path)?
-        .take(limit as u64 + 1)
-        .read_to_end(&mut bytes)?;
-    if bytes.len() > limit {
-        return Err(io::Error::new(
-            io::ErrorKind::FileTooLarge,
-            format!("file exceeds {limit} bytes"),
-        ));
-    }
-    Ok(bytes)
-}
-
-fn validate_trace_destination(
-    project: &Path,
-    options: &VerifyOptions,
-    budget: &BudgetOptions,
-    destination: &Path,
-) -> io::Result<()> {
-    fn resolved(path: &Path) -> io::Result<PathBuf> {
-        match path.canonicalize() {
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                let path = path::absolute(path)?;
-                let (Some(parent), Some(file)) = (path.parent(), path.file_name()) else {
-                    return Err(error);
-                };
-                Ok(parent.canonicalize()?.join(file))
-            }
-            result => result,
-        }
-    }
-
-    let manifest = project.join("nara.toml");
-    let destination = resolved(destination)?;
-    for input in [
-        Some(manifest.as_path()),
-        budget.config_file.as_deref(),
-        budget.report_file.as_deref(),
-        options.helper.as_deref(),
-        options.replay_log.as_deref(),
-    ]
-    .into_iter()
-    .flatten()
-    {
-        if let Ok(input_path) = resolved(input)
-            && (destination == input_path
-                || (cfg!(windows)
-                    && destination
-                        .as_os_str()
-                        .eq_ignore_ascii_case(input_path.as_os_str())))
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!(
-                    "trace output would replace verification input {}",
-                    input.display()
-                ),
-            ));
-        }
-    }
-    Ok(())
 }
 
 fn load_evidence(
@@ -352,7 +330,7 @@ fn load_evidence(
     } else {
         run_probe(project, options, stop, output)?
     };
-    BudgetEvidence::parse(&bytes)
+    BudgetEvidence::parse(bytes)
 }
 
 fn run_probe(
@@ -375,20 +353,16 @@ fn run_probe(
         arguments.extend(["--scene".into(), scene.into()]);
     }
 
-    let mut interrupted = false;
     let capture = capture_stdout_with_timeout(
         &project,
         &helper,
         &arguments,
         MAX_REPORT_BYTES,
         PROBE_TIMEOUT,
-        || {
-            interrupted |= stop();
-            interrupted
-        },
+        &mut *stop,
         output,
     );
-    if interrupted {
+    if stop() {
         return Err(BudgetError::Interrupted);
     }
     let (status, bytes) = capture.map_err(|error| {
@@ -404,9 +378,10 @@ fn run_probe(
     Ok(bytes)
 }
 
-fn evaluate(evidence: &BudgetEvidence, limits: &BudgetLimits) -> BudgetReport {
+fn evaluate(evidence: &mut BudgetEvidence, limits: &BudgetLimits) -> BudgetReport {
     let mut checks = Vec::with_capacity(5);
-    let mut frame_times = evidence.frame_times();
+    let samples = &mut evidence.samples;
+    let frame_times = &mut samples.frame_times;
     let frame_sample_count = frame_times.len();
     frame_times.sort_unstable_by(f64::total_cmp);
     let p95 = if frame_sample_count == 0 {
@@ -415,37 +390,30 @@ fn evaluate(evidence: &BudgetEvidence, limits: &BudgetLimits) -> BudgetReport {
         // ceil(0.95 * n) == n - floor(n / 20).
         Some(frame_times[frame_sample_count - frame_sample_count / 20 - 1])
     };
-    let vram_mb = evidence
-        .peak(|snapshot| snapshot.vram_bytes)
-        .map(|bytes| bytes as f64 / 1_048_576.0);
-    let allocs = evidence.peak(|snapshot| {
-        snapshot
-            .gpu_created_buffers?
-            .checked_add(snapshot.gpu_created_textures?)
-    });
+    let vram_mb = samples.vram_bytes.map(|bytes| bytes as f64 / 1_048_576.0);
     add_check(&mut checks, "vram_mb", vram_mb, limits.max_vram_mb);
     add_check(
         &mut checks,
         "steady_gpu_allocs",
-        allocs,
+        samples.gpu_allocs,
         limits.max_steady_gpu_allocs,
     );
     add_check(&mut checks, "frame_p95_ms", p95, limits.max_frame_p95_ms);
     add_check(
         &mut checks,
         "entities",
-        evidence.peak(|snapshot| snapshot.entity_count),
+        samples.entities,
         limits.max_entities,
     );
     add_check(
         &mut checks,
         "resident_assets",
-        evidence.peak(|snapshot| snapshot.resident_asset_count),
+        samples.resident_assets,
         limits.max_resident_assets,
     );
     BudgetReport {
         ok: checks.iter().all(|check| check.ok),
-        snapshot_count: evidence.snapshots.len(),
+        snapshot_count: samples.count,
         frame_sample_count,
         checks,
     }

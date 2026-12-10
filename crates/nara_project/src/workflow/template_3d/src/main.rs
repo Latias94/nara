@@ -57,7 +57,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     let (source, manifest) = {
         let project = std::env::current_dir()?;
         (
-            RuntimeAssetSource::from_project_dir(&project, "assets")?,
+            mount_project(&project)?,
             nara::render3d::read_pso_manifest(&project.join(".nara"))?,
         )
     };
@@ -69,6 +69,40 @@ fn main() -> Result<(), Box<dyn Error>> {
     };
     build_app(source, manifest)?.run()?;
     Ok(())
+}
+
+#[cfg(all(feature = "source", any(unix, windows)))]
+fn mount_project(project: &std::path::Path) -> Result<RuntimeAssetSource, Box<dyn Error>> {
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    let importers = {
+        use nara::reflect::{ComponentSchemaCatalog, Schema};
+
+        let schemas = ComponentSchemaCatalog::from_components([Turntable::type_schema()?])?;
+        nara_project::workflow::project_preview_importers(&schemas)?
+    };
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+    let importers = {
+        use nara::asset::{
+            ImporterRegistry, cook::register_png_importer,
+            heightfield::register_heightfield_importer, register_raw_importer,
+        };
+
+        let mut importers = ImporterRegistry::new();
+        register_png_importer(&mut importers)?;
+        register_heightfield_importer(&mut importers)?;
+        #[cfg(feature = "editor-play")]
+        {
+            nara::render_core::shader::register_post_process_wesl_importer(&mut importers)?;
+            nara::render_core::shader::register_material_3d_wesl_importer(&mut importers)?;
+        }
+        register_raw_importer(&mut importers)?;
+        importers
+    };
+    Ok(
+        RuntimeAssetSource::from_project_dir_with_importers_and_cache(
+            project, "assets", importers,
+        )?,
+    )
 }
 
 fn build_app(
@@ -85,8 +119,10 @@ fn build_app(
     {
         app.register_asset_loader(Heightfield3dLoader)?;
     }
+    app.set_asset_source(source.clone())?;
+    #[cfg(all(feature = "source", any(unix, windows)))]
+    app.add_plugin(nara::asset_watch::ProjectImportWatchPlugin)?;
     configure_pso_prewarm(app.world_mut()?, manifest, &source)?;
-    app.set_asset_source(source)?;
     app.register_scene_component::<Turntable>()?;
 
     let world = app.world_mut()?;

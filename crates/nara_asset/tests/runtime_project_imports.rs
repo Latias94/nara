@@ -218,3 +218,6 @@ fn native_atomic_saves_publish_one_revision_per_distinct_raw_payload() {
             .any(|event| event.id() == handle.id() && event.kind() == AssetEventKind::ReloadFailed)
     );
 }
+
+#[path = "support/project_reload_regressions.rs"]
+mod project_reload_regressions;

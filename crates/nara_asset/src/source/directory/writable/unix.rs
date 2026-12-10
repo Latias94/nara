@@ -1,17 +1,17 @@
-use std::{
-    fs::File,
-    io,
-    os::unix::fs::MetadataExt as _,
-    time::{Duration, SystemTime},
-};
+use std::{fs::File, io, os::unix::fs::MetadataExt as _};
 
 use rustix::fs::{
     AtFlags, FileType, Mode, OFlags, Stat, fstat, linkat, mkdirat, openat, renameat, statat,
     unlinkat,
 };
 
+#[cfg(feature = "cook")]
+use std::time::{Duration, SystemTime};
+
 use super::{READ_FLAGS, open_dir, open_error};
-use crate::source::directory::{CacheEntry, CacheFileAccess, link_error};
+#[cfg(feature = "cook")]
+use crate::source::directory::CacheEntry;
+use crate::source::directory::{CacheFileAccess, link_error};
 
 pub(in crate::source::directory) fn create_dir(parent: &File, name: &str) -> io::Result<File> {
     match mkdirat(parent, name, Mode::RWXU) {
@@ -26,7 +26,9 @@ pub(in crate::source::directory) fn cache_file(
     access: CacheFileAccess,
 ) -> io::Result<File> {
     let flags = match access {
-        CacheFileAccess::Read | CacheFileAccess::Touch => OFlags::RDONLY,
+        CacheFileAccess::Read => OFlags::RDONLY,
+        #[cfg(feature = "cook")]
+        CacheFileAccess::Touch => OFlags::RDONLY,
         CacheFileAccess::Lock => OFlags::RDWR | OFlags::CREATE,
         CacheFileAccess::Stage | CacheFileAccess::PublicStage => {
             OFlags::RDWR | OFlags::CREATE | OFlags::EXCL
@@ -59,6 +61,7 @@ fn regular_entry(parent: &File, name: &str) -> io::Result<Stat> {
     Ok(stat)
 }
 
+#[cfg(feature = "cook")]
 #[allow(
     clippy::unnecessary_cast,
     reason = "stat time fields vary by Unix target"
@@ -74,6 +77,7 @@ pub(in crate::source::directory) fn cache_entry(
     })
 }
 
+#[cfg(feature = "cook")]
 fn modified_time(seconds: i64, nanos: u32) -> io::Result<SystemTime> {
     let epoch = SystemTime::UNIX_EPOCH;
     let seconds = if seconds < 0 {
@@ -86,6 +90,7 @@ fn modified_time(seconds: i64, nanos: u32) -> io::Result<SystemTime> {
         .ok_or_else(|| io::ErrorKind::InvalidData.into())
 }
 
+#[cfg(feature = "cook")]
 pub(in crate::source::directory) fn remove_cache_entry(
     parent: &File,
     name: &str,

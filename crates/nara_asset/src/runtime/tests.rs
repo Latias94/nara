@@ -846,7 +846,7 @@ fn watcher_epoch_discards_stale_workers_for_async_publication_and_sync_join() {
         worker_started.recv_timeout(Duration::from_secs(5)).unwrap();
 
         fs::write(&entry, b"v2").unwrap();
-        invalidate_pending_project_imports(app.world_mut().unwrap());
+        source.advance_project_inputs(None);
         release_worker.send(()).unwrap();
 
         if sync {
@@ -1002,7 +1002,11 @@ fn watcher_prepares_on_io_workers_and_discards_superseded_outcomes() {
             )
             .unwrap();
             let deadline = Instant::now() + Duration::from_secs(5);
-            while !crate::watch::project_import_catalogue_pending(app.world()) {
+            while !crate::watch::project_inputs_pending(
+                app.world(),
+                &source,
+                |input| matches!(input, crate::source::ProjectInput::Source(id) if *id == ENTRY.parse().unwrap()),
+            ) {
                 app.update_with_delta(Duration::ZERO).unwrap();
                 assert!(
                     Instant::now() < deadline,

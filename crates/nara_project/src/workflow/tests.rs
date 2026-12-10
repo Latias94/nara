@@ -216,7 +216,16 @@ fn starter_3d_uses_the_checkout_winit_patch_and_a_code_first_manifest() {
             .collect::<Vec<_>>()
     };
     assert_eq!(features("default"), ["source", "schema"]);
-    assert_eq!(features("source"), ["nara/scene-cook"]);
+    assert_eq!(
+        features("source"),
+        [
+            "nara/scene-cook",
+            "nara/asset-cook",
+            "nara/asset-watch",
+            "nara/audio",
+            "dep:nara_project"
+        ]
+    );
     assert_eq!(
         features("editor-play"),
         [

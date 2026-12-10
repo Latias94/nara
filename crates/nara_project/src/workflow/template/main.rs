@@ -29,9 +29,23 @@ pub async fn nara_segmented_start() -> Result<(), wasm_bindgen::JsValue> {
 
 #[cfg(not(target_arch = "wasm32"))]
 fn main() -> Result<(), Box<dyn Error>> {
-    #[cfg(all(not(target_arch = "wasm32"), feature = "source"))]
-    let source = RuntimeAssetSource::from_project_dir(std::env::current_dir()?, "assets")?;
-    #[cfg(all(not(target_arch = "wasm32"), not(feature = "source")))]
+    #[cfg(feature = "source")]
+    let source = {
+        let project = std::env::current_dir()?;
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+        {
+            use nara::reflect::{ComponentSchemaCatalog, Schema};
+
+            let schemas = ComponentSchemaCatalog::from_components([Spin::type_schema()?])?;
+            let importers = nara_project::workflow::project_preview_importers(&schemas)?;
+            RuntimeAssetSource::from_project_dir_with_importers_and_cache(
+                &project, "assets", importers,
+            )?
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+        RuntimeAssetSource::from_project_dir(&project, "assets")?
+    };
+    #[cfg(not(feature = "source"))]
     let source = {
         let path = std::env::current_exe()?.with_file_name("game.npak");
         RuntimeAssetSource::from_npak(&path)
@@ -46,6 +60,8 @@ fn build_app(source: RuntimeAssetSource) -> Result<App, Box<dyn Error>> {
     let mut app = App::new();
     app.add_plugins(DefaultPlugins::new(env!("CARGO_PKG_NAME")).with_process_owned_gamepad(true))?;
     app.set_asset_source(source)?;
+    #[cfg(all(feature = "source", any(unix, windows)))]
+    app.add_plugin(nara::asset_watch::ProjectImportWatchPlugin)?;
     app.register_scene_component::<Spin>()?;
     app.world_mut()?.spawn((
         Camera2d {

@@ -473,6 +473,7 @@ mod tests {
             schema_binary = "\"nara_schema\"",
             desktop_feature = "\"desktop\"",
             checkout = "\"../nara\"",
+            project_path = "\"../nara/crates/nara_project\"",
             winit_path = "\"../nara/vendor/winit\"",
         );
         let manifest =

@@ -29,6 +29,30 @@ fn a_burst_settles_after_its_last_event_and_leaves_the_next_batch_pending() {
 }
 
 #[test]
+fn a_full_scan_supersedes_paths_regardless_of_event_order() {
+    let start = Instant::now();
+    for full_scan in [ChangeKind::Catalogue, ChangeKind::Remount] {
+        for full_first in [false, true] {
+            let mut changes = PendingChange::default();
+            let content = AssetChange {
+                kind: ChangeKind::Content,
+                paths: BTreeSet::from([PathBuf::from("asset.ron")]),
+            };
+            if full_first {
+                changes.record(start, full_scan);
+                changes.record(start, content);
+            } else {
+                changes.record(start, content);
+                changes.record(start, full_scan);
+            }
+            let change = changes.take(start + QUIET_INTERVAL).unwrap();
+            assert_eq!(change.kind, full_scan);
+            assert!(change.paths.is_empty());
+        }
+    }
+}
+
+#[test]
 fn a_continuous_burst_cannot_postpone_a_batch_indefinitely() {
     let start = Instant::now();
     let step = QUIET_INTERVAL / 2;

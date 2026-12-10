@@ -1,3 +1,5 @@
+#[cfg(all(feature = "authoring", feature = "hot-reload", any(unix, windows)))]
+use crate::AssetSourcePath;
 #[cfg(all(feature = "authoring", any(unix, windows)))]
 use std::sync::{PoisonError, RwLock};
 use std::{collections::BTreeMap, fmt, sync::Arc};
@@ -11,8 +13,8 @@ use nara_core::{
 use nara_ecs::Resource;
 
 use crate::{
-    AssetError, AssetLeaseRegistry, AssetLoadError, AssetPath, AssetProductRef, ImportedProductId,
-    NpakEntryKind,
+    AssetDependencyEdge, AssetError, AssetLeaseRegistry, AssetLoadError, AssetPath,
+    AssetProductRef, ImportedProductId, NpakEntryKind,
 };
 
 mod overlay;
@@ -40,6 +42,7 @@ pub struct RuntimeAssetPayload {
     pub bytes: Vec<u8>,
     pub mode: RuntimeAssetMode,
     pub dependencies: Vec<AssetProductRef>,
+    pub dependency_edges: Vec<AssetDependencyEdge>,
 }
 
 impl RuntimeAssetPayload {
@@ -48,6 +51,7 @@ impl RuntimeAssetPayload {
             bytes,
             mode,
             dependencies: Vec::new(),
+            dependency_edges: Vec::new(),
         }
     }
 }
@@ -379,7 +383,13 @@ impl RuntimeAssetSource {
         )?;
         let project = ProjectBackend {
             directory,
-            database: RwLock::new(database),
+            catalogue: RwLock::new(ProjectCatalogue {
+                database,
+                #[cfg(feature = "hot-reload")]
+                conflicts: Default::default(),
+                #[cfg(feature = "hot-reload")]
+                revisions: Default::default(),
+            }),
             scope: AssetPathScope::under(asset_root),
             imports,
         };
@@ -437,21 +447,14 @@ impl RuntimeAssetSource {
             .collect()
     }
 
-    pub(crate) fn project_sources_at(
+    pub(crate) fn project_inputs_at(
         &self,
-        paths: &BTreeSet<crate::AssetSourcePath>,
-    ) -> BTreeSet<AssetId> {
+        paths: &BTreeSet<AssetSourcePath>,
+    ) -> BTreeSet<ProjectInput> {
         let Some(project) = &self.import_project else {
             return BTreeSet::new();
         };
-        let database = project.database();
-        paths
-            .iter()
-            .filter_map(|path| {
-                let record = database.record_for_path_ignoring_case(path)?;
-                AssetId::try_from(record.stable_id()).ok()
-            })
-            .collect()
+        inputs_at(&project.database(), paths)
     }
 
     pub(crate) fn read_project_catalogue(
@@ -461,12 +464,21 @@ impl RuntimeAssetSource {
         let Some(project) = &self.import_project else {
             return Ok(None);
         };
+        let (previous, conflicts) = {
+            let catalogue = project
+                .catalogue
+                .read()
+                .unwrap_or_else(PoisonError::into_inner);
+            (catalogue.database.clone(), Arc::clone(&catalogue.conflicts))
+        };
         if let Some(paths) = paths
-            && let Some(database) = project.update_known_sources(paths)
+            && let Some(database) =
+                project.update_known_sources(previous.clone(), &conflicts, paths)
         {
             return Ok(Some(ProjectCatalogueUpdate {
                 database,
-                changed: Some(self.project_sources_at(paths)),
+                conflicts,
+                changed: Some(inputs_at(&previous, paths)),
             }));
         }
         project
@@ -477,23 +489,108 @@ impl RuntimeAssetSource {
                     &project.directory,
                     std::slice::from_ref(root),
                 )
-                .map(|report| ProjectCatalogueUpdate {
-                    database: report.database,
-                    changed: None,
+                .map(|report| {
+                    use crate::{AssetDatabaseError, AssetScanError};
+                    let conflicts = report
+                        .errors
+                        .into_iter()
+                        .filter_map(|error| match error {
+                            AssetScanError::Database(
+                                AssetDatabaseError::DuplicateStableId {
+                                    existing_path,
+                                    new_path,
+                                    ..
+                                }
+                                | AssetDatabaseError::CaseInsensitivePathCollision {
+                                    existing_path,
+                                    new_path,
+                                },
+                            ) => Some([existing_path, new_path]),
+                            _ => None,
+                        })
+                        .flatten()
+                        .collect();
+                    let changed = paths.map(|paths| {
+                        let mut changed = inputs_at(&previous, paths);
+                        changed.extend(inputs_at(&report.database, paths));
+                        for (old, new) in
+                            [(&previous, &report.database), (&report.database, &previous)]
+                        {
+                            for record in old.records().filter(|record| {
+                                new.record_for_stable_id(record.stable_id()) != Some(*record)
+                            }) {
+                                changed.insert(ProjectInput::Path(record.path().clone()));
+                                if let Ok(id) = AssetId::try_from(record.stable_id()) {
+                                    changed.insert(ProjectInput::Source(id));
+                                }
+                            }
+                        }
+                        changed
+                    });
+                    ProjectCatalogueUpdate {
+                        database: report.database,
+                        conflicts: Arc::new(conflicts),
+                        changed,
+                    }
                 })
             })
             .transpose()
     }
 
-    pub(crate) fn publish_project_catalogue(&self, database: crate::ProjectAssetDatabase) {
+    pub(crate) fn publish_project_catalogue(&self, update: ProjectCatalogueUpdate) {
         if let Some(project) = &self.import_project {
-            *project
-                .database
+            let mut catalogue = project
+                .catalogue
                 .write()
-                .unwrap_or_else(PoisonError::into_inner) = database;
+                .unwrap_or_else(PoisonError::into_inner);
+            catalogue.database = update.database;
+            catalogue.conflicts = update.conflicts;
+            catalogue.revisions.advance(update.changed.as_ref());
         }
     }
 
+    pub(crate) fn advance_project_inputs(&self, changed: Option<&BTreeSet<ProjectInput>>) {
+        if let Some(project) = &self.import_project {
+            project
+                .catalogue
+                .write()
+                .unwrap_or_else(PoisonError::into_inner)
+                .revisions
+                .advance(changed);
+        }
+    }
+
+    pub(crate) fn project_snapshot(&self) -> Option<(crate::ProjectAssetDatabase, u64)> {
+        let catalogue = self
+            .import_project
+            .as_ref()?
+            .catalogue
+            .read()
+            .unwrap_or_else(PoisonError::into_inner);
+        Some((catalogue.database.clone(), catalogue.revisions.current))
+    }
+
+    pub(crate) fn project_inputs_changed(
+        &self,
+        stamp: u64,
+        observed: impl Fn(&ProjectInput) -> bool,
+    ) -> bool {
+        self.import_project.as_ref().is_some_and(|project| {
+            let catalogue = project
+                .catalogue
+                .read()
+                .unwrap_or_else(PoisonError::into_inner);
+            let revisions = &catalogue.revisions;
+            stamp < revisions.full
+                || (stamp != revisions.current
+                    && revisions
+                        .changed
+                        .iter()
+                        .any(|(input, &revision)| stamp < revision && observed(input)))
+        })
+    }
+
+    #[cfg(test)]
     pub(crate) fn project_import(
         &self,
         reference: AssetProductRef,
@@ -503,12 +600,99 @@ impl RuntimeAssetSource {
             None => Ok(None),
         }
     }
+
+    pub(crate) fn project_read(
+        &self,
+        reference: AssetProductRef,
+        database: &crate::ProjectAssetDatabase,
+    ) -> Result<Option<Arc<crate::runtime::ProjectImport>>, AssetLoadError> {
+        self.import_project
+            .as_ref()
+            .expect("project snapshot requires a project mount")
+            .imported(reference, database)
+    }
+
+    pub(crate) fn read_project_raw(
+        &self,
+        reference: AssetProductRef,
+        expected: Option<NpakEntryKind>,
+        database: &crate::ProjectAssetDatabase,
+    ) -> Result<(RuntimeAssetPayload, crate::AssetMeta), AssetLoadError> {
+        self.import_project
+            .as_ref()
+            .expect("project snapshot requires a project mount")
+            .read_raw(reference, expected, database)
+    }
+
+    pub(crate) fn probe_project_raw(
+        &self,
+        reference: AssetProductRef,
+        expected: Option<NpakEntryKind>,
+        database: &crate::ProjectAssetDatabase,
+    ) -> Result<(), AssetLoadError> {
+        self.import_project
+            .as_ref()
+            .expect("project snapshot requires a project mount")
+            .open_raw(reference, expected, database)
+            .map(drop)
+    }
 }
 
 #[cfg(all(feature = "authoring", feature = "hot-reload", any(unix, windows)))]
 pub(crate) struct ProjectCatalogueUpdate {
-    pub(crate) database: crate::ProjectAssetDatabase,
-    pub(crate) changed: Option<BTreeSet<AssetId>>,
+    database: crate::ProjectAssetDatabase,
+    conflicts: Arc<BTreeSet<crate::AssetSourcePath>>,
+    pub(crate) changed: Option<BTreeSet<ProjectInput>>,
+}
+
+#[cfg(all(feature = "authoring", feature = "hot-reload", any(unix, windows)))]
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum ProjectInput {
+    Source(AssetId),
+    Path(AssetSourcePath),
+}
+
+#[cfg(all(feature = "authoring", feature = "hot-reload", any(unix, windows)))]
+fn inputs_at(
+    database: &crate::ProjectAssetDatabase,
+    paths: &BTreeSet<AssetSourcePath>,
+) -> BTreeSet<ProjectInput> {
+    let mut inputs: BTreeSet<_> = paths.iter().cloned().map(ProjectInput::Path).collect();
+    for path in paths {
+        inputs.extend(
+            database
+                .record_for_path_ignoring_case(path)
+                .into_iter()
+                .chain(database.records_with_prefix(&format!("{path}/")))
+                .filter_map(|record| AssetId::try_from(record.stable_id()).ok())
+                .map(ProjectInput::Source),
+        );
+    }
+    inputs
+}
+
+#[cfg(all(feature = "authoring", feature = "hot-reload", any(unix, windows)))]
+#[derive(Default)]
+struct ProjectRevisions {
+    current: u64,
+    full: u64,
+    changed: BTreeMap<ProjectInput, u64>,
+}
+
+#[cfg(all(feature = "authoring", feature = "hot-reload", any(unix, windows)))]
+impl ProjectRevisions {
+    fn advance(&mut self, changed: Option<&BTreeSet<ProjectInput>>) {
+        self.current += 1;
+        if let Some(changed) = changed {
+            self.changed
+                .extend(changed.iter().cloned().map(|input| (input, self.current)));
+            if self.changed.len() <= 8192 {
+                return;
+            }
+        }
+        self.changed.clear();
+        self.full = self.current;
+    }
 }
 
 impl fmt::Debug for RuntimeAssetSource {
@@ -746,9 +930,18 @@ fn validate_product_kind(
 #[cfg(all(feature = "authoring", any(unix, windows)))]
 struct ProjectBackend {
     directory: nara_core::vfs::DirAssetSource,
-    database: RwLock<crate::ProjectAssetDatabase>,
+    catalogue: RwLock<ProjectCatalogue>,
     scope: crate::AssetPathScope,
     imports: Option<project_imports::ProjectImports>,
+}
+
+#[cfg(all(feature = "authoring", any(unix, windows)))]
+struct ProjectCatalogue {
+    database: crate::ProjectAssetDatabase,
+    #[cfg(feature = "hot-reload")]
+    conflicts: Arc<BTreeSet<crate::AssetSourcePath>>,
+    #[cfg(feature = "hot-reload")]
+    revisions: ProjectRevisions,
 }
 
 #[cfg(all(feature = "authoring", any(unix, windows)))]
@@ -782,28 +975,8 @@ impl RuntimeAssetBackend for ProjectBackend {
         if let Some(import) = self.imported(reference, &database)? {
             return import.read_product(reference, expected);
         }
-        let id = reference.source_id();
-        if !reference.is_primary() || database.record_for_stable_id(id.into()).is_none() {
-            return Err(AssetLoadError::NotFound { reference });
-        }
-        let actual = Self::source_kind(&database, id);
-        if let Some(expected) = expected {
-            Self::validate_primary_kind(&database, id, expected, actual)
-                .map_err(read_kind_error)?;
-        }
-        let limit = match (expected, actual) {
-            (Some(NpakEntryKind::TileSet), _) => crate::tilemap::MAX_TILESET_SOURCE_BYTES,
-            (Some(NpakEntryKind::AnimationGraph), _)
-            | (None, Some(NpakEntryKind::AnimationGraph)) => {
-                crate::MAX_ANIMATION_GRAPH_SOURCE_BYTES
-            }
-            (Some(NpakEntryKind::SpriteAnimation | NpakEntryKind::PropertyAnimation), _) => {
-                8 * 1024 * 1024
-            }
-            _ => crate::importer::DEFAULT_SOURCE_LIMIT,
-        };
-        let bytes = self.read_source(&database, id, limit as u64)?;
-        Ok(RuntimeAssetPayload::new(bytes, self.mode()))
+        self.read_raw(reference, expected, &database)
+            .map(|(payload, _)| payload)
     }
 
     fn probe_resident(
@@ -823,17 +996,7 @@ impl RuntimeAssetBackend for ProjectBackend {
         if uses_importer && (!reference.is_primary() || expected.is_some()) {
             return self.read_resident(reference, expected).map(drop);
         }
-        if !reference.is_primary() {
-            return Err(AssetLoadError::NotFound { reference });
-        }
-        if let Some(expected) = expected {
-            Self::validate_primary_kind(&database, id, expected, Self::source_kind(&database, id))
-                .map_err(read_kind_error)?;
-        }
-        super::ProjectAssetSource::new(&self.directory, &database)
-            .open_asset(id)
-            .map(drop)
-            .map_err(|source| AssetLoadError::Read { id, source })
+        self.open_raw(reference, expected, &database).map(drop)
     }
 
     fn resolve_path(&self, path: &AssetPath) -> Option<AssetId> {
@@ -886,12 +1049,75 @@ impl RuntimeAssetBackend for ProjectBackend {
 }
 
 #[cfg(all(feature = "authoring", any(unix, windows)))]
-impl crate::runtime::ProjectImport {
-    pub(crate) fn read_product(
+impl ProjectBackend {
+    fn read_raw(
         &self,
         reference: AssetProductRef,
         expected: Option<NpakEntryKind>,
-    ) -> Result<RuntimeAssetPayload, AssetLoadError> {
+        database: &crate::ProjectAssetDatabase,
+    ) -> Result<(RuntimeAssetPayload, crate::AssetMeta), AssetLoadError> {
+        let id = reference.source_id();
+        let (file, meta) = self.open_raw(reference, expected, database)?;
+        let actual = crate::builtin_importer_primary_kind(meta.importer());
+        let limit = match (expected, actual) {
+            (Some(NpakEntryKind::TileSet), _) => crate::tilemap::MAX_TILESET_SOURCE_BYTES,
+            (Some(NpakEntryKind::AnimationGraph), _)
+            | (None, Some(NpakEntryKind::AnimationGraph)) => {
+                crate::MAX_ANIMATION_GRAPH_SOURCE_BYTES
+            }
+            (Some(NpakEntryKind::SpriteAnimation | NpakEntryKind::PropertyAnimation), _)
+            | (_, Some(NpakEntryKind::SpriteAnimation | NpakEntryKind::PropertyAnimation)) => {
+                8 * 1024 * 1024
+            }
+            _ => crate::importer::DEFAULT_SOURCE_LIMIT,
+        };
+        let bytes = super::read_bounded(file, limit as u64)
+            .map_err(|source| AssetLoadError::Read { id, source })?;
+        Ok((RuntimeAssetPayload::new(bytes, self.mode()), meta))
+    }
+
+    fn open_raw(
+        &self,
+        reference: AssetProductRef,
+        expected: Option<NpakEntryKind>,
+        database: &crate::ProjectAssetDatabase,
+    ) -> Result<(std::fs::File, crate::AssetMeta), AssetLoadError> {
+        let id = reference.source_id();
+        let record = database
+            .record_for_stable_id(id.into())
+            .filter(|_| reference.is_primary())
+            .ok_or(AssetLoadError::NotFound { reference })?;
+        let (file, meta) = super::open_indexed_source(&self.directory, record)
+            .map_err(|source| AssetLoadError::Read { id, source })?;
+        if record.meta() != Some(&meta) {
+            return Err(AssetLoadError::Read {
+                id,
+                source: std::io::Error::new(
+                    std::io::ErrorKind::WouldBlock,
+                    "asset sidecar changed since scanning",
+                ),
+            });
+        }
+        if let Some(expected) = expected {
+            Self::validate_primary_kind(
+                database,
+                id,
+                expected,
+                crate::builtin_importer_primary_kind(meta.importer()),
+            )
+            .map_err(read_kind_error)?;
+        }
+        Ok((file, meta))
+    }
+}
+
+#[cfg(all(feature = "authoring", any(unix, windows)))]
+impl crate::runtime::ProjectImport {
+    pub(crate) fn product(
+        &self,
+        reference: AssetProductRef,
+        expected: Option<NpakEntryKind>,
+    ) -> Result<&crate::ImportedProduct, AssetLoadError> {
         let product = self
             .bundle
             .get(reference)
@@ -904,10 +1130,24 @@ impl crate::runtime::ProjectImport {
                 validate_product_kind(reference, expected, Some(product.kind))?;
             }
         }
+        Ok(product)
+    }
+
+    pub(crate) fn read_product(
+        &self,
+        reference: AssetProductRef,
+        expected: Option<NpakEntryKind>,
+    ) -> Result<RuntimeAssetPayload, AssetLoadError> {
+        let product = self.product(reference, expected)?;
         Ok(RuntimeAssetPayload {
             bytes: product.bytes.clone(),
             mode: RuntimeAssetMode::Cooked,
             dependencies: product.dependencies.clone(),
+            dependency_edges: self
+                .dependency_edges
+                .get(&reference)
+                .cloned()
+                .unwrap_or_default(),
         })
     }
 
@@ -932,9 +1172,10 @@ impl crate::runtime::ProjectImport {
 impl ProjectBackend {
     /// Holds a consistent catalogue snapshot without locking during I/O.
     fn database(&self) -> crate::ProjectAssetDatabase {
-        self.database
+        self.catalogue
             .read()
             .unwrap_or_else(PoisonError::into_inner)
+            .database
             .clone()
     }
 

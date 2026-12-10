@@ -5,6 +5,7 @@
 
 use std::{
     fs,
+    io::{Read as _, Write as _},
     path::Path,
     process::{Command, Output},
 };
@@ -35,13 +36,16 @@ fn fixture(limits: &str) -> tempfile::TempDir {
 }
 
 fn invoke(root: &Path, args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_nara"))
+    verify_command(root, ".").args(args).output().unwrap()
+}
+
+fn verify_command(root: &Path, project: &str) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_nara"));
+    command
         .current_dir(root)
         .env("CARGO", root.join("no-cargo"))
-        .args(["verify", ".", "--json"])
-        .args(args)
-        .output()
-        .unwrap()
+        .args(["verify", project, "--json"]);
+    command
 }
 
 fn payload(output: &Output, exit: i32) -> Value {
@@ -82,6 +86,7 @@ fn trace(root: &Path, name: &str) -> Value {
 #[test]
 fn cli_checks_inclusive_project_limits_and_exports_replayable_trace() {
     let root = fixture(LIMITS);
+    fs::write(root.path().join("budget.trace.json"), "previous capture").unwrap();
     let report = verify(
         root.path(),
         &[
@@ -330,6 +335,169 @@ fn cli_rejects_malformed_config_snapshot_and_trace_with_typed_diagnostics() {
 }
 
 #[test]
+fn cli_requires_named_budget_fields_and_one_evidence_envelope() {
+    let root = fixture("[verify.budget]\nmax_entities = 25\n");
+    let root = root.path();
+    for config in [
+        "[null,null,null,25,null]",
+        r#"{"max_entities":999,"max_entities":25}"#,
+    ] {
+        fs::write(root.join("limits.json"), config).unwrap();
+        let report = verify(
+            root,
+            &[
+                "--budget",
+                "--budget-report",
+                "snapshot.json",
+                "--budget-file",
+                "limits.json",
+            ],
+            1,
+        );
+        assert_eq!(
+            report["diagnostics"][0]["code"],
+            "nara.verify.budget_config_invalid"
+        );
+    }
+
+    for (source, code, duplicate) in [
+        (
+            r#"{"snapshots":[[null,null,null,null,25]]}"#,
+            "nara.verify.budget_report_invalid",
+            false,
+        ),
+        (
+            r#"{"snapshots":[{"entity_count":999,"entity_count":25}]}"#,
+            "nara.verify.budget_report_invalid",
+            true,
+        ),
+        (
+            r#"{"traceEvents":[{"args":{"entity_count":999,"entity_count":25},"name":"nara.runtime_budget","cat":"budget","ph":"C","ts":0,"pid":1,"tid":1}]}"#,
+            "nara.verify.budget_trace_invalid",
+            true,
+        ),
+        (
+            r#"{"snapshots":[{"entity_count":999}],"traceEvents":[{"args":{"entity_count":25},"name":"nara.runtime_budget","cat":"budget","ph":"C","ts":0,"pid":1,"tid":1}]}"#,
+            "nara.verify.budget_report_invalid",
+            false,
+        ),
+    ] {
+        fs::write(root.join("strict.json"), source).unwrap();
+        let report = verify(
+            root,
+            &[
+                "--budget",
+                "--budget-report",
+                "strict.json",
+                "--trace-out",
+                "unused.trace.json",
+            ],
+            1,
+        );
+        assert_eq!(report["diagnostics"][0]["code"], code);
+        if duplicate {
+            let message = report["diagnostics"][0]["message"].as_str().unwrap();
+            assert!(
+                message.contains("duplicate field `entity_count`"),
+                "{message}"
+            );
+            assert!(
+                message.contains("line") && message.contains("column"),
+                "{message}"
+            );
+        }
+        assert!(!root.join("unused.trace.json").exists());
+    }
+}
+
+#[test]
+fn cli_bounds_sparse_snapshots_and_non_sample_trace_events() {
+    let root = fixture("[verify.budget]\nmax_entities = 25\n");
+    let root = root.path();
+    for (prefix, sample, count, code) in [
+        (
+            r#"{"snapshots":["#,
+            r#"{"entity_count":25},"#,
+            100_000,
+            "nara.verify.budget_report_invalid",
+        ),
+        (
+            r#"{"traceEvents":[{"name":"nara.runtime_budget","cat":"budget","ph":"C","ts":0,"pid":1,"tid":1,"args":{"entity_count":25}},"#,
+            r#"{"name":"other","cat":"other","ph":"C","ts":0,"pid":1,"tid":1,"args":{}},"#,
+            200_000,
+            "nara.verify.budget_trace_invalid",
+        ),
+    ] {
+        let source = format!(
+            "{prefix}{}{}]}}",
+            sample.repeat(count),
+            sample.trim_end_matches(',')
+        );
+        fs::write(root.join("too-many.json"), source).unwrap();
+        let report = verify(root, &["--budget", "--budget-report", "too-many.json"], 1);
+        assert_eq!(report["diagnostics"][0]["code"], code);
+        assert!(
+            report["diagnostics"][0]["message"]
+                .as_str()
+                .unwrap()
+                .contains("too many")
+        );
+        assert!(report.get("budget").is_none());
+    }
+}
+
+#[test]
+fn cli_never_replaces_a_trace_with_evidence_it_cannot_read_back() {
+    const LIMIT: usize = 64 * 1024 * 1024;
+    let root = fixture("[verify.budget]\nmax_entities = 25\n");
+    let root = root.path();
+    let prefix = br#"{"traceEvents":[{"args":{"entity_count":25},"name":"nara.runtime_budget","cat":"budget","ph":"C","ts":0,"pid":1,"tid":1}],"padding":""#;
+    let mut file = fs::File::create(root.join("at-limit.json")).unwrap();
+    file.write_all(prefix).unwrap();
+    std::io::copy(
+        &mut std::io::repeat(b'x').take((LIMIT - prefix.len() - 2) as u64),
+        &mut file,
+    )
+    .unwrap();
+    file.write_all(b"\"}").unwrap();
+    drop(file);
+    fs::write(root.join("capture.json"), "previous capture").unwrap();
+    verify(root, &["--budget", "--budget-report", "at-limit.json"], 0);
+    let report = verify(
+        root,
+        &[
+            "--budget",
+            "--budget-report",
+            "at-limit.json",
+            "--trace-out",
+            "capture.json",
+        ],
+        1,
+    );
+    assert_eq!(
+        report["diagnostics"][0]["code"],
+        "nara.verify.budget_trace_write"
+    );
+    assert!(
+        report["diagnostics"][0]["message"]
+            .as_str()
+            .unwrap()
+            .contains("67108864")
+    );
+    assert_eq!(
+        fs::read_to_string(root.join("capture.json")).unwrap(),
+        "previous capture"
+    );
+    assert!(!fs::read_dir(root).unwrap().any(|entry| {
+        entry
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .starts_with(".stage-")
+    }));
+}
+
+#[test]
 fn cli_preserves_wave_11a_trace_events_and_uses_only_full_cpu_frames_for_p95() {
     use nara_app::profiling::{
         ChromeTraceRecorder, GpuTraceSpan, RuntimeBudgetSnapshot, TraceValue,
@@ -402,17 +570,109 @@ fn cli_preserves_wave_11a_trace_events_and_uses_only_full_cpu_frames_for_p95() {
 fn cli_accepts_offline_report_without_a_project_manifest() {
     let root = tempfile::tempdir().unwrap();
     fs::write(root.path().join("captured.json"), SNAPSHOT).unwrap();
-    verify(
-        root.path(),
-        &[
-            "--budget",
-            "--budget-report",
-            "captured.json",
-            "--max-resident-assets",
-            "7",
-        ],
-        0,
-    );
+    let args = [
+        "--budget",
+        "--budget-report",
+        "captured.json",
+        "--max-resident-assets",
+        "7",
+    ];
+    verify(root.path(), &args, 0);
+    let output = verify_command(root.path(), "no-such-project")
+        .args(args)
+        .output()
+        .unwrap();
+    let report = payload(&output, 1);
+    assert_eq!(report["diagnostics"][0]["code"], "nara.manifest.read");
+    assert!(report.get("budget").is_none());
+}
+
+#[cfg(unix)]
+#[test]
+fn cli_rejects_budget_fifos_without_waiting_for_a_writer() {
+    use std::{
+        ffi::CString,
+        os::unix::ffi::OsStrExt as _,
+        process::Stdio,
+        thread,
+        time::{Duration, Instant},
+    };
+
+    let root = fixture(LIMITS);
+    let fifo = CString::new(root.path().join("input.json").as_os_str().as_bytes()).unwrap();
+    assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+    for (args, code) in [
+        (
+            [
+                "--budget-report",
+                "input.json",
+                "--budget-file",
+                "unused.json",
+            ],
+            "nara.verify.budget_report_read",
+        ),
+        (
+            [
+                "--budget-report",
+                "snapshot.json",
+                "--budget-file",
+                "input.json",
+            ],
+            "nara.verify.budget_config_read",
+        ),
+    ] {
+        fs::write(root.path().join("unused.json"), "{}").unwrap();
+        let mut child = verify_command(root.path(), ".")
+            .arg("--budget")
+            .args(args)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while child.try_wait().unwrap().is_none() {
+            if Instant::now() >= deadline {
+                child.kill().unwrap();
+                child.wait().unwrap();
+                panic!("verify blocked on a FIFO");
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        let report = payload(&child.wait_with_output().unwrap(), 1);
+        assert_eq!(report["diagnostics"][0]["code"], code);
+    }
+}
+
+#[test]
+fn cli_rejects_non_regular_budget_inputs() {
+    let root = fixture(LIMITS);
+    fs::create_dir(root.path().join("directory.json")).unwrap();
+    let inputs = [
+        "directory.json",
+        #[cfg(windows)]
+        r"\\.\NUL",
+    ];
+    for input in inputs {
+        for (args, code) in [
+            (
+                &["--budget", "--budget-report", input][..],
+                "nara.verify.budget_report_read",
+            ),
+            (
+                &[
+                    "--budget",
+                    "--budget-report",
+                    "snapshot.json",
+                    "--budget-file",
+                    input,
+                ][..],
+                "nara.verify.budget_config_read",
+            ),
+        ] {
+            let report = verify(root.path(), args, 1);
+            assert_eq!(report["diagnostics"][0]["code"], code);
+        }
+    }
 }
 
 #[test]
@@ -447,6 +707,169 @@ fn cli_rejects_trace_destinations_that_name_verification_inputs() {
         assert_eq!(report["diagnostics"][0]["path"], destination);
         assert_eq!(fs::read_to_string(root.join(input)).unwrap(), contents);
     }
+}
+
+#[test]
+fn cli_protects_the_default_and_explicit_gameplay_logs() {
+    let root = fixture(LIMITS);
+    let root = root.path();
+    let default = br#"{"ticks":[],"metadata":{"seed":1}}"#;
+    let explicit = br#"{"ticks":[],"metadata":{"seed":2}}"#;
+    fs::write(root.join("replay.json"), default).unwrap();
+    fs::write(root.join("other.json"), explicit).unwrap();
+    fs::hard_link(root.join("replay.json"), root.join("linked.json")).unwrap();
+    for (target, replay_args, original, seed) in [
+        ("./replay.json", &[][..], default, 1),
+        ("linked.json", &[][..], default, 1),
+        ("./other.json", &["--log", "other.json"][..], explicit, 2),
+    ] {
+        let report = payload(
+            &verify_command(root, ".")
+                .args([
+                    "--suite",
+                    "gameplay",
+                    "--trusted",
+                    "--budget",
+                    "--budget-report",
+                    "snapshot.json",
+                    "--trace-out",
+                    target,
+                ])
+                .args(replay_args)
+                .output()
+                .unwrap(),
+            1,
+        );
+        assert!(
+            report["diagnostics"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|entry| {
+                    entry["code"] == "nara.verify.budget_trace_write" && entry["path"] == target
+                })
+        );
+        assert_eq!(report["gameplay"]["expected_metadata"]["seed"], seed);
+        assert_eq!(fs::read(root.join(target)).unwrap().as_slice(), original);
+    }
+}
+
+#[test]
+fn workflow_keeps_one_shot_cancellation_through_the_trace_commit() {
+    let root = fixture(LIMITS);
+    let root = root.path();
+    let trace = root.join("capture.json");
+    let options = VerifyOptions {
+        suite: VerifySuite::Budget,
+        budget: Some(BudgetOptions {
+            report_file: Some(root.join("snapshot.json")),
+            trace_out: Some(trace.clone()),
+            ..BudgetOptions::default()
+        }),
+        ..VerifyOptions::default()
+    };
+    for pulse in 2..=4 {
+        fs::write(&trace, "previous capture").unwrap();
+        let mut polls = 0;
+        let report = verify_project(
+            root,
+            &options,
+            || {
+                polls += 1;
+                polls == pulse
+            },
+            |_| {},
+            |_| {},
+        );
+        assert_eq!(report.exit_code(), 1, "pulse at poll {pulse}");
+        assert_eq!(report.diagnostics[0].code, "nara.verify.interrupted");
+        assert_eq!(fs::read_to_string(&trace).unwrap(), "previous capture");
+    }
+}
+
+#[test]
+fn workflow_does_not_redirect_trace_after_the_output_parent_is_replaced() {
+    let root = fixture(LIMITS);
+    let root = root.path();
+    let parent = root.join("output");
+    let original_parent = root.join("original");
+    let replacement = root.join("replacement");
+    fs::create_dir(&parent).unwrap();
+    fs::create_dir(&replacement).unwrap();
+    fs::write(replacement.join("trace.json"), SNAPSHOT).unwrap();
+    let options = VerifyOptions {
+        suite: VerifySuite::Budget,
+        budget: Some(BudgetOptions {
+            report_file: Some(replacement.join("trace.json")),
+            trace_out: Some(parent.join("trace.json")),
+            ..BudgetOptions::default()
+        }),
+        ..VerifyOptions::default()
+    };
+    let mut polls = 0;
+    let report = verify_project(
+        root,
+        &options,
+        || {
+            polls += 1;
+            if polls == 3 {
+                fs::rename(&parent, &original_parent).unwrap();
+                fs::create_dir(&parent).unwrap();
+                fs::hard_link(replacement.join("trace.json"), parent.join("trace.json")).unwrap();
+            }
+            false
+        },
+        |_| {},
+        |_| {},
+    );
+    assert_eq!(report.exit_code(), 1);
+    assert_eq!(report.diagnostics[0].code, "nara.verify.budget_trace_write");
+    assert_eq!(
+        fs::read_to_string(parent.join("trace.json")).unwrap(),
+        SNAPSHOT
+    );
+    assert_eq!(fs::read_dir(original_parent).unwrap().count(), 0);
+}
+
+#[test]
+fn workflow_rechecks_the_protected_file_identity_before_replacing_a_trace() {
+    let root = fixture(LIMITS);
+    let root = root.path();
+    let existing = root.join("trace.json");
+    let input = root.join("snapshot.json");
+    fs::write(&existing, "previous capture").unwrap();
+    let options = VerifyOptions {
+        suite: VerifySuite::Budget,
+        budget: Some(BudgetOptions {
+            report_file: Some(input.clone()),
+            trace_out: Some(existing.clone()),
+            ..BudgetOptions::default()
+        }),
+        ..VerifyOptions::default()
+    };
+    let mut polls = 0;
+    let report = verify_project(
+        root,
+        &options,
+        || {
+            polls += 1;
+            if polls == 4 {
+                fs::rename(&input, root.join("original-input.json")).unwrap();
+                fs::hard_link(&existing, &input).unwrap();
+            }
+            false
+        },
+        |_| {},
+        |_| {},
+    );
+    assert_eq!(report.exit_code(), 1);
+    assert_eq!(report.diagnostics[0].code, "nara.verify.budget_trace_write");
+    assert_eq!(fs::read_to_string(&existing).unwrap(), "previous capture");
+    assert_eq!(fs::read_to_string(&input).unwrap(), "previous capture");
+    assert_eq!(
+        fs::read_to_string(root.join("original-input.json")).unwrap(),
+        SNAPSHOT
+    );
 }
 
 #[test]
@@ -623,4 +1046,96 @@ fn cli_runs_only_trusted_budget_probes_and_requires_a_successful_capture() {
         "nara.verify.budget_helper_failed"
     );
     assert!(report.get("budget").is_none());
+}
+
+#[cfg(feature = "delivery")]
+#[test]
+fn cli_runs_perf_capture_and_live_budget_with_the_same_helper() {
+    const SCENE: &str = "0193f300-657f-7000-8000-000000000101";
+    let root = fixture("[verify.budget]\nmax_entities = 25\n");
+    let root = root.path();
+    fs::write(
+        root.join("Cargo.toml"),
+        "[package]\nname = 'verify-fixture'\nversion = '0.1.0'\n[workspace]\n",
+    )
+    .unwrap();
+    fs::create_dir(root.join("assets")).unwrap();
+    fs::write(
+        root.join("assets/chosen.scene.ron"),
+        format!(r#"Scene(version: 1, id: "{SCENE}", entities: [])"#),
+    )
+    .unwrap();
+    fs::write(
+        root.join("assets/chosen.scene.ron.meta"),
+        format!(r#"AssetMeta(id: "{SCENE}", importer: "nara.scene", settings: ())"#),
+    )
+    .unwrap();
+    let mut view = json!({
+        "out":"__capture_out__", "image_blake3":"1".repeat(64),
+        "camera":{"source":"authored","order":0,"viewport":{"x":0,"y":0,"width":320,"height":180},
+            "dimension":"2d","center":[0,0],"zoom":1,"viewport_height":180,
+            "world_from_camera":[1,0,0,1,0,0],"world_to_clip":[1,0,0,0,1,0,0,0,1]},
+        "pixel_summary":{"non_black_pixels":0,"non_transparent_pixels":0}
+    });
+    let mut capture = view.clone();
+    view["index"] = json!(1);
+    view["draw_calls"] = json!(4);
+    capture.as_object_mut().unwrap().extend(
+        json!({
+            "ok":true, "schema_version":1, "diagnostics":[],
+            "scene_id":SCENE,"scene_path":"chosen.scene.ron","archive_blake3":"0".repeat(64),
+            "width":320,"height":180,"steps":1,"frames":3,"fixed_dt_ns":16666667,
+            "color_conversion":"srgb-straight","default_light_applied":false,
+            "adapter":{"name":"Fixture","backend":"vulkan","device_type":"integrated_gpu",
+                "vendor_id":0,"device_id":0,"driver":"","driver_info":""},
+            "skipped_components":[],"views":[view],
+            "frame_metrics":(0..3).map(|index| json!({
+                "frame_index":index,"draw_calls":4,"view_draw_calls":[4],"world_instances":4,
+                "graph_passes":1,"render_ns":200,
+            })).collect::<Vec<_>>(),
+        })
+        .as_object()
+        .unwrap()
+        .clone(),
+    );
+    fs::write(root.join("capture-report.json"), capture.to_string()).unwrap();
+
+    let helper = format!("verify-probe{}", std::env::consts::EXE_SUFFIX);
+    let source = root.join("verify_probe.rs");
+    fs::write(&source, include_str!("fixtures/verify_probe.rs")).unwrap();
+    let compiler = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+    let compiled = Command::new(compiler)
+        .env("SHOT_TEST_VERSION", env!("CARGO_PKG_VERSION"))
+        .args(["--edition=2024", "-o"])
+        .arg(root.join(&helper))
+        .arg(source)
+        .output()
+        .unwrap();
+    assert!(
+        compiled.status.success(),
+        "{}",
+        String::from_utf8_lossy(&compiled.stderr)
+    );
+
+    let report = verify(
+        root,
+        &[
+            "--suite",
+            "perf",
+            "--budget",
+            "--helper",
+            &helper,
+            "--trusted",
+            "--max-draw-calls",
+            "4",
+            "--max-frame-ns",
+            "200",
+        ],
+        0,
+    );
+    assert_eq!(report["perf"]["max_draw_calls"], 4);
+    assert_eq!(report["perf"]["max_frame_ns"], 200);
+    assert_eq!(report["budget"]["checks"][0]["observed"], 11);
+    assert!(root.join("perf-probe-ran").exists());
+    assert!(root.join("live-budget-probe-ran").exists());
 }
