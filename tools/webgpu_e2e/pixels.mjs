@@ -65,11 +65,11 @@ export function richness(image, left = 0, right = image.width) {
   return { uniqueRgb: colors.size, lumaVariance: rounded(squares / pixels - (sum / pixels) ** 2) };
 }
 
-export function compare(a, b, aStart, bStart, width) {
+export function compare(a, b, aStart, bStart, width, top = 0, height = a.height) {
   assert.equal(a.height, b.height);
   const channels = [0, 0, 0];
-  let absolute = 0, warmer = 0;
-  for (let y = 0; y < a.height; y += 1) {
+  let absolute = 0, absoluteLuma = 0, signedLuma = 0, outliers = 0, warmer = 0, swaps = 0;
+  for (let y = top; y < top + height; y += 1) {
     for (let x = 0; x < width; x += 1) {
       const i = rgbOffset(a, x + aStart, y), j = rgbOffset(b, x + bStart, y);
       const r = a.data[i] - b.data[j], g = a.data[i + 1] - b.data[j + 1], blue = a.data[i + 2] - b.data[j + 2];
@@ -77,13 +77,32 @@ export function compare(a, b, aStart, bStart, width) {
       channels[1] += g;
       channels[2] += blue;
       absolute += Math.abs(r) + Math.abs(g) + Math.abs(blue);
+      const luma = 0.2126 * r + 0.7152 * g + 0.0722 * blue;
+      absoluteLuma += Math.abs(luma);
+      signedLuma += luma;
+      if (Math.max(Math.abs(r), Math.abs(g), Math.abs(blue)) > 12) outliers += 1;
       if (r - blue > 8) warmer += 1;
+      const warmA = a.data[i] - a.data[i + 2], warmB = b.data[j] - b.data[j + 2];
+      if (Math.abs(warmA) > 24 && Math.abs(warmB) > 24 && warmA * warmB < 0) swaps += 1;
     }
   }
-  const pixels = width * a.height;
+  const pixels = width * height;
   return { meanAbsoluteRgb: rounded(absolute / (3 * pixels)),
     signedRgb: channels.map((value) => rounded(value / pixels)),
-    warmerPixelRatio: rounded(warmer / pixels) };
+    warmerPixelRatio: rounded(warmer / pixels), meanAbsoluteLuma: rounded(absoluteLuma / pixels),
+    signedLuma: rounded(signedLuma / pixels), outlierRatio: rounded(outliers / pixels),
+    warmCoolSwapRatio: rounded(swaps / pixels) };
+}
+
+export function countPixels(image, left, top, right, bottom, matches) {
+  let count = 0;
+  for (let y = top; y < bottom; y += 1) {
+    for (let x = left; x < right; x += 1) {
+      const offset = rgbOffset(image, x, y);
+      if (matches(image.data[offset], image.data[offset + 1], image.data[offset + 2])) count += 1;
+    }
+  }
+  return count;
 }
 
 export function firstGamePixels(image) {

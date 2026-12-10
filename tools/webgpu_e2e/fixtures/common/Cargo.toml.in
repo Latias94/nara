@@ -13,7 +13,7 @@ path = "src/main.rs"
 resolver = "3"
 
 [dependencies]
-nara = { path = @NARA@, default-features = false, features = ["@PROFILE@", "asset-cooked"] }
+nara = { path = @NARA@, default-features = false, features = [@PROFILE_FEATURES@, "asset-cooked"] }
 
 [patch.crates-io]
 winit = { path = @WINIT@ }

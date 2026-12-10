@@ -17,7 +17,7 @@ REPO = HERE.parents[1]
 FIXTURES = HERE / "fixtures"
 TOOLCHAIN = "1.97.1"
 CARGO = ["cargo", f"+{TOOLCHAIN}"]
-SCENARIOS = ("first_game", "multi_wasm", "waves_10b_10e")
+SCENARIOS = ("first_game", "multi_wasm", "waves_10b_10e", "wave11")
 
 
 def run(command, cwd, env):
@@ -36,11 +36,14 @@ def companion_wasm() -> bytes:
 
 
 def generate_project(project: Path, scenario: str):
-    is_3d = scenario == "waves_10b_10e"
+    is_3d = scenario in ("waves_10b_10e", "wave11")
     shutil.copytree(FIXTURES / "common", project)
-    shutil.copytree(FIXTURES / ("waves_10b_10e" if is_3d else "first_game"),
+    shutil.copytree(FIXTURES / (scenario if is_3d else "first_game"),
                     project, dirs_exist_ok=True)
     manifest = project / "Cargo.toml.in"
+    profiles = ["full-3d" if is_3d else "full-2d"]
+    if scenario == "wave11":
+        profiles.append("render-2d")
     browser_dependencies = ""
     if is_3d:
         browser_dependencies = (
@@ -53,7 +56,7 @@ def generate_project(project: Path, scenario: str):
         .replace("@PACKAGE@", f"nara-webgpu-{scenario.replace('_', '-')}")
         .replace("@NARA@", json.dumps(REPO.as_posix(), ensure_ascii=False))
         .replace("@WINIT@", json.dumps((REPO / "vendor/winit").as_posix(), ensure_ascii=False))
-        .replace("@PROFILE@", "full-3d" if is_3d else "full-2d")
+        .replace("@PROFILE_FEATURES@", ", ".join(map(json.dumps, profiles)))
         + browser_dependencies,
         encoding="utf-8",
     )
