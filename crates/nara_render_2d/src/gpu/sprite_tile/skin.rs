@@ -15,7 +15,6 @@ pub(super) struct SkinnedVertex {
     vertex: Vertex,
     joints: [u16; 4],
     weights: [f32; 4],
-    basis: [f32; 4],
 }
 
 pub(super) const VERTEX_BUFFERS: [Option<wgpu::VertexBufferLayout<'static>>; 2] = [
@@ -24,7 +23,7 @@ pub(super) const VERTEX_BUFFERS: [Option<wgpu::VertexBufferLayout<'static>>; 2] 
         step_mode: wgpu::VertexStepMode::Vertex,
         attributes: &wgpu::vertex_attr_array![
             0 => Float32x2, 1 => Float32x2, 2 => Float32x4,
-            7 => Uint16x4, 8 => Float32x4, 9 => Float32x4
+            7 => Uint16x4, 8 => Float32x4
         ],
     }),
     Some(wgpu::VertexBufferLayout {
@@ -39,47 +38,14 @@ pub(super) const VERTEX_BUFFERS: [Option<wgpu::VertexBufferLayout<'static>>; 2] 
 
 impl SkinnedVertex {
     pub(super) fn pack(mesh: &Mesh2dAsset, weights: &[SkinWeight2d]) -> Vec<Self> {
-        let vertices = mesh.vertices();
-        let mut basis = vec![[nara_core::Vec2::ZERO.as_dvec2(); 2]; vertices.len()];
-        for triangle in mesh.indices().as_chunks::<3>().0 {
-            let [a, b, c] = triangle.map(|i| vertices[i as usize]);
-            let p = b.position.as_dvec2() - a.position.as_dvec2();
-            let q = c.position.as_dvec2() - a.position.as_dvec2();
-            let uv_p = b.uv.as_dvec2() - a.uv.as_dvec2();
-            let uv_q = c.uv.as_dvec2() - a.uv.as_dvec2();
-            let determinant = uv_p.perp_dot(uv_q);
-            if determinant == 0.0 {
-                continue;
-            }
-            let sign = determinant.signum();
-            let tangent = (sign * (p * uv_q.y - q * uv_p.y)).normalize_or_zero();
-            // UV V increases down; tangent-space normal Y points up.
-            let bitangent = (sign * (p * uv_q.x - q * uv_p.x)).normalize_or_zero();
-            for &index in triangle {
-                let sum = &mut basis[index as usize];
-                sum[0] += tangent;
-                sum[1] += bitangent;
-            }
-        }
-        vertices
+        mesh.vertices()
             .iter()
             .copied()
             .zip(weights)
-            .zip(basis)
-            .map(|((vertex, skin), [tangent, bitangent])| {
-                let tangent = tangent.normalize_or(nara_core::Vec2::X.as_dvec2());
-                let bitangent = bitangent.normalize_or(nara_core::Vec2::Y.as_dvec2());
-                Self {
-                    vertex: vertex.into(),
-                    joints: skin.joints,
-                    weights: skin.weights,
-                    basis: [
-                        tangent.x as f32,
-                        tangent.y as f32,
-                        bitangent.x as f32,
-                        bitangent.y as f32,
-                    ],
-                }
+            .map(|(vertex, skin)| Self {
+                vertex: vertex.into(),
+                joints: skin.joints,
+                weights: skin.weights,
             })
             .collect()
     }

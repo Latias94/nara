@@ -97,13 +97,13 @@ impl Mesh2dAsset {
             vertex_count,
         )?;
         let skin = if skinned {
-            let joint_count = validate_weights(weights.iter().map(decode_weight))?;
+            let joints = validate_weights(weights.iter().map(decode_weight))?;
             let mut decoded_weights = Vec::new();
             decoded_weights.try_reserve_exact(vertex_count)?;
             decoded_weights.extend(weights.iter().map(decode_weight));
             Some(SkinWeights {
                 vertices: decoded_weights,
-                joint_count,
+                joints,
             })
         } else {
             None

@@ -124,11 +124,13 @@ fn weighted_nms2_round_trips_and_validates_before_allocating() {
     };
     let weighted = construct(weights.clone()).unwrap();
     assert_eq!(weighted.required_joint_count(), 5);
+    assert_eq!(weighted.required_joints(), &[0, 2, 4]);
     let v2 = weighted.encode_cooked().unwrap();
     assert_eq!(&v2[..6], b"NMS2\x02\0");
     assert_eq!(&v2[6..v1.len()], &v1[6..]);
     let decoded = Mesh2dAsset::from_cooked(&v2).unwrap();
     assert_eq!(decoded.skin_weights(), Some(weights.as_slice()));
+    assert_eq!(decoded.required_joints(), &[0, 2, 4]);
     assert_eq!(decoded.encode_cooked().unwrap(), v2);
     assert_eq!(Mesh2dAsset::from_cooked(&v1).unwrap().skin_weights(), None);
     assert!(matches!(

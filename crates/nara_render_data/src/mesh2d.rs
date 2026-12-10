@@ -63,7 +63,7 @@ struct Geometry {
 #[derive(Debug, PartialEq)]
 struct SkinWeights {
     vertices: Vec<SkinWeight2d>,
-    joint_count: usize,
+    joints: Vec<u16>,
 }
 
 impl Mesh2dAsset {
@@ -100,10 +100,10 @@ impl Mesh2dAsset {
                         weights: weights.len(),
                     });
                 }
-                let joint_count = validate_weights(weights.iter().copied())?;
+                let joints = validate_weights(weights.iter().copied())?;
                 Ok(SkinWeights {
                     vertices: weights,
-                    joint_count,
+                    joints,
                 })
             })
             .transpose()?;
@@ -143,7 +143,18 @@ impl Mesh2dAsset {
     /// One past the largest joint index with nonzero weight. Unskinned meshes return zero.
     #[must_use]
     pub fn required_joint_count(&self) -> usize {
-        self.0.skin.as_ref().map_or(0, |skin| skin.joint_count)
+        self.required_joints()
+            .last()
+            .map_or(0, |&index| usize::from(index) + 1)
+    }
+
+    /// Sorted joint indices referenced by positive weights. Palette holes are not required.
+    #[must_use]
+    pub fn required_joints(&self) -> &[u16] {
+        self.0
+            .skin
+            .as_ref()
+            .map_or(&[], |skin| skin.joints.as_slice())
     }
 
     #[must_use]
@@ -213,8 +224,11 @@ pub enum Mesh2dError {
     SourceDisabled,
 }
 
-fn validate_weights(weights: impl IntoIterator<Item = SkinWeight2d>) -> Result<usize, Mesh2dError> {
-    let mut joint_count = 0;
+fn validate_weights(
+    weights: impl IntoIterator<Item = SkinWeight2d>,
+) -> Result<Vec<u16>, Mesh2dError> {
+    const WORD_BITS: usize = u64::BITS as usize;
+    let mut used = [0_u64; (u16::MAX as usize + 1) / WORD_BITS];
     for (vertex, skin) in weights.into_iter().enumerate() {
         let sum: f32 = skin.weights.iter().sum();
         if !sum.is_finite()
@@ -225,11 +239,20 @@ fn validate_weights(weights: impl IntoIterator<Item = SkinWeight2d>) -> Result<u
         }
         for (joint, weight) in skin.joints.into_iter().zip(skin.weights) {
             if weight > 0.0 {
-                joint_count = joint_count.max(usize::from(joint) + 1);
+                let index = usize::from(joint);
+                used[index / WORD_BITS] |= 1 << (index % WORD_BITS);
             }
         }
     }
-    Ok(joint_count)
+    let mut joints = Vec::new();
+    joints.try_reserve_exact(used.iter().map(|word| word.count_ones() as usize).sum())?;
+    for (index, mut word) in used.into_iter().enumerate() {
+        while word != 0 {
+            joints.push((index * WORD_BITS + word.trailing_zeros() as usize) as u16);
+            word &= word - 1;
+        }
+    }
+    Ok(joints)
 }
 
 fn validate_counts(vertex_count: usize, index_count: usize) -> Result<(), Mesh2dError> {

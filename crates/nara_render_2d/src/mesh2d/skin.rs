@@ -1,7 +1,10 @@
 use std::sync::Arc;
 
 use nara_core::Affine2;
-use nara_ecs::{Entity, World};
+use nara_ecs::{
+    Entity, World,
+    bevy_ecs::{entity_disabling::Disabled, query::Allow, world::EntityRef},
+};
 use nara_scene::{SceneManager, SceneMember, spatial::GlobalTransform2d};
 
 use super::{Bone2d, Mesh2dAsset, MeshSkin2d, Skeleton2d, SkeletonEntity2d};
@@ -16,22 +19,25 @@ type RigComponents<'a> = (
     Option<&'a SceneMember>,
 );
 
+type RigFilter = Allow<Disabled>;
+
 pub(crate) fn world_palette(
     world: &World,
-    owner: Entity,
-    host: Affine2,
-    mesh: &Mesh2dAsset,
-) -> Option<SkinPalette> {
-    palette(owner, host, mesh, world.get_resource(), |entity| {
-        let entity = world.get_entity(entity).ok()?;
-        Some((
-            entity.get(),
-            entity.get(),
-            entity.get(),
-            entity.get(),
-            entity.get(),
-        ))
-    })
+) -> impl Fn(Entity, Affine2, &Mesh2dAsset) -> Option<SkinPalette> + '_ {
+    let entities = world.try_query_filtered::<EntityRef, RigFilter>();
+    let scenes = world.get_resource();
+    move |owner, host, mesh| {
+        palette(owner, host, mesh, scenes, |entity| {
+            let entity = entities.as_ref()?.get_manual(world, entity).ok()?;
+            Some((
+                entity.get(),
+                entity.get(),
+                entity.get(),
+                entity.get(),
+                entity.get(),
+            ))
+        })
+    }
 }
 
 #[cfg(any(
@@ -40,12 +46,7 @@ pub(crate) fn world_palette(
 ))]
 #[derive(nara_ecs::SystemParam)]
 pub(crate) struct SkinScene<'w, 's> {
-    entities: nara_ecs::Query<
-        'w,
-        's,
-        RigComponents<'static>,
-        nara_ecs::bevy_ecs::query::Allow<nara_ecs::bevy_ecs::entity_disabling::Disabled>,
-    >,
+    entities: nara_ecs::Query<'w, 's, RigComponents<'static>, RigFilter>,
     scenes: Option<nara_ecs::Res<'w, SceneManager>>,
 }
 
@@ -94,14 +95,17 @@ fn palette<'w>(
         return None;
     }
     let mesh_from_world = host.inverse();
-    joints
-        .iter()
-        .map(|&reference| {
-            let (_, _, bone, pose, _) = resolve(reference, root.4)?;
-            let pose = pose?.affine().as_daffine2();
-            let inverse_bind = bone?.inverse_bind().as_daffine2();
-            let transform = (mesh_from_world * pose * inverse_bind).as_affine2();
-            transform.is_finite().then_some(transform)
-        })
-        .collect()
+    let mut palette = vec![Affine2::IDENTITY; joint_count];
+    for &joint in mesh.required_joints() {
+        let index = usize::from(joint);
+        let (_, _, bone, pose, _) = resolve(joints[index], root.4)?;
+        let pose = pose?.affine().as_daffine2();
+        let inverse_bind = bone?.inverse_bind().as_daffine2();
+        let transform = (mesh_from_world * pose * inverse_bind).as_affine2();
+        if !transform.is_finite() {
+            return None;
+        }
+        palette[index] = transform;
+    }
+    Some(palette.into())
 }

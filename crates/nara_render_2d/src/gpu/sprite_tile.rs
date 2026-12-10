@@ -37,7 +37,7 @@ use meshes::{GeometryQueue, Indices, MeshBuffers2d};
 use multi_mesh::MultiMeshBuffers;
 pub use particles::GpuParticleEmitterState2d;
 pub(crate) use particles::install as install_gpu_particles;
-use particles::{PreparedParticles, SimulationFrame};
+use particles::{ParticleDevice, SimulationFrame};
 use pipeline::{DrawPipelineKey, DrawPipelines, Pipelines, Projection, UniformBindings};
 use promotion::{BoundMaterial, DrawOwners, LastGoodMaterials};
 pub use promotion::{MaterialDrawDiagnostic2d, MaterialDrawDiagnostics2d, MaterialDrawStage2d};
@@ -72,6 +72,7 @@ pub struct SpriteTilePass {
     frame: u64,
     sprites: SpriteBatches,
     auxiliary: GeometryQueue,
+    particle_device: ParticleDevice,
     particle_simulation: SimulationFrame,
     particle_time: VirtualTime,
     particle_error: Option<WgpuRenderError>,
@@ -434,15 +435,13 @@ impl RenderViewPass for SpriteTilePass {
         if let Some(native) = self.native.get_mut() {
             native.materials.retain(world, frames, complete, self.frame);
             native.tiles.prune_hidden(world);
-            PreparedParticles::request_device(world, &native.gpu);
+            self.particle_device.attach(world, &native.gpu);
         }
     }
 
     fn finish_frame_extraction(&mut self, submitted: bool) {
         self.particle_simulation.finish(submitted);
         if !self.auxiliary.particles.is_empty() {
-            // Extraction owns emitter residency. Release recording references even if this
-            // renderer does not receive another view after an emitter is removed.
             self.clear_prepared();
             self.auxiliary.particles.clear();
         }
@@ -452,6 +451,10 @@ impl RenderViewPass for SpriteTilePass {
         if !submitted {
             self.particle_simulation.discard_target(frame);
         }
+    }
+
+    fn on_removed(&mut self) {
+        self.clear_caches();
     }
 
     fn begin_frame(&mut self) {
@@ -493,24 +496,26 @@ impl RenderViewPass for SpriteTilePass {
             batches.for_packet(world, frame)
         });
         self.canvas.capture(world, frame, &self.sprites);
-        let particles = self
-            .native
-            .get_mut()
-            .as_ref()
-            .and_then(|native| PreparedParticles::for_device(world, native.gpu.epoch()));
         self.particle_time = frame
             .captured_time()
             .map(|captured| captured.virtual_time())
             .or_else(|| world.get_resource::<VirtualTime>().copied())
             .unwrap_or_default();
-        self.particle_error = particles.and_then(|particles| particles.error.clone());
-        self.auxiliary.capture(
-            world,
-            frame,
-            &self.sprites,
-            &mut self.canvas,
-            particles.map_or(&[], |particles| particles.emitters.as_slice()),
-        );
+        {
+            let particles = self.particle_device.prepared();
+            self.particle_error = particles
+                .as_ref()
+                .and_then(|particles| particles.error.clone());
+            self.auxiliary.capture(
+                world,
+                frame,
+                &self.sprites,
+                &mut self.canvas,
+                particles
+                    .as_ref()
+                    .map_or(&[], |particles| particles.emitters.as_slice()),
+            );
+        }
         self.custom_batches.clear();
         self.custom_batches
             .resize_with(frame.views().len(), Vec::new);
@@ -957,6 +962,8 @@ impl RenderViewPass for SpriteTilePass {
 
     fn clear_caches(&mut self) {
         self.particle_simulation.finish(false);
+        self.particle_device = ParticleDevice::default();
+        self.particle_error = None;
         self.clear_capture();
         self.pick_epoch = None;
         self.planned_lighting.clear();

@@ -182,7 +182,7 @@ pub(super) struct Pipelines {
     trail_vertex: Option<wgpu::ShaderModule>,
     mesh_vertex: Option<wgpu::ShaderModule>,
     skin_vertex: [Option<wgpu::ShaderModule>; 2],
-    particle_vertex: Option<wgpu::ShaderModule>,
+    particle_shader: Option<wgpu::ShaderModule>,
     multi_mesh_vertex: [Option<wgpu::ShaderModule>; 2],
     stock_shader: Option<wgpu::ShaderModule>,
     normal_shader: Option<wgpu::ShaderModule>,
@@ -344,7 +344,11 @@ impl Pipelines {
         frame: u64,
     ) -> Result<DrawPipelines, WgpuRenderError> {
         let (color, coverage) = draw.targets();
-        let shader = if draw.normal_mapped {
+        let shader = if draw.projection == Projection::Particles {
+            self.particle_shader.get_or_insert_with(|| {
+                create_shader(device, "nara_gpu_particles_2d_draw", GPU_PARTICLES_2D)
+            })
+        } else if draw.normal_mapped {
             if draw.projection == Projection::SkinnedMesh {
                 self.skin_normal_shader.get_or_insert_with(|| {
                     create_shader(device, "nara_skin_2d_normal", SPRITE_QUAD_SKIN_NORMAL)
@@ -465,7 +469,7 @@ impl Pipelines {
         };
         // Each native scene selects one tile vertex module for its device.
         let vertex = match projection {
-            Projection::Clip => None,
+            Projection::Clip | Projection::Particles => None,
             Projection::Trail => Some(&*self.trail_vertex.get_or_insert_with(|| {
                 create_shader(device, "nara_trail_vertex", TRAIL_VERTEX_2D)
             })),
@@ -482,9 +486,6 @@ impl Pipelines {
                     create_shader(device, "nara_skin_2d_vertex", source)
                 }),
             ),
-            Projection::Particles => Some(&*self.particle_vertex.get_or_insert_with(|| {
-                create_shader(device, "nara_gpu_particles_2d_vertex", GPU_PARTICLES_2D)
-            })),
             Projection::MultiMesh => Some(
                 &*self.multi_mesh_vertex[usize::from(draw.normal_mapped)].get_or_insert_with(
                     || {

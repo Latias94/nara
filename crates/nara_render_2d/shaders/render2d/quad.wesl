@@ -1,6 +1,8 @@
 import package::render2d::vertex_output::VertexOutput;
 @if(NORMAL_LIGHTING || FORWARD_LIGHTING) import package::render2d::illumination::nara_2d_illumination;
 @if(NORMAL_LIGHTING) import package::core::color::linear_to_srgb;
+@if(NORMAL_LIGHTING) import package::render2d::atlas::atlas_texel_centers;
+@if(NORMAL_LIGHTING && SKINNED) import package::render2d::normal_basis::{axis_scale, tangent_frame};
 
 @group(0) @binding(0)
 var sprite_texture: texture_2d<f32>;
@@ -42,7 +44,7 @@ struct NaraView {
 @group(2) @binding(0)
 var<uniform> nara_view: NaraView;
 
-@vertex
+@if(!SKINNED) @vertex
 fn vs_main(
     @builtin(vertex_index) vertex_index: u32,
     @location(0) center: vec2<f32>,
@@ -103,15 +105,13 @@ fn nara_sample_normal(input: VertexOutput) -> vec3<f32> {
     let extent = vec2<f32>(textureDimensions(nara_normal_map));
     // Keep only base texel centers inside the frame. For a sub-texel region (including a
     // 1x1 fallback view of a larger atlas), use the texel nearest the region's midpoint.
-    let midpoint = clamp(floor((bounds.xy + bounds.zw) * 0.5 * extent), vec2(0.0), extent - 1.0);
-    let first = max(min(ceil(bounds.xy * extent - 0.5), midpoint), vec2(0.0));
-    let last = min(max(floor(bounds.zw * extent - 0.5), midpoint), extent - 1.0);
-    let position = clamp(input.uv * extent - 0.5, first, last);
+    let centers = atlas_texel_centers(bounds, extent);
+    let position = clamp(input.uv * extent - 0.5, centers.xy, centers.zw);
     if input.normal_encoding == 2u {
         // Decode each texel before filtering so the sampler's sRGB conversion cannot bias
         // interpolation. Clamp the upper tap too, including when the weight is zero.
         let low = vec2<i32>(floor(position));
-        let high = min(low + vec2(1), vec2<i32>(last));
+        let high = min(low + vec2(1), vec2<i32>(centers.zw));
         let weight = fract(position);
         let top = mix(nara_load_srgb_normal(low), nara_load_srgb_normal(vec2(high.x, low.y)), weight.x);
         let bottom = mix(nara_load_srgb_normal(vec2(low.x, high.y)), nara_load_srgb_normal(high), weight.x);
@@ -120,6 +120,35 @@ fn nara_sample_normal(input: VertexOutput) -> vec3<f32> {
     // Atlas mip levels may already contain texels blended across frame boundaries.
     let encoded = textureSampleLevel(nara_normal_map, sprite_sampler, (position + 0.5) / extent, 0.0).rgb;
     return encoded * 2.0 - 1.0;
+}
+
+@if(NORMAL_LIGHTING && SKINNED)
+fn nara_deformed_normal_basis(input: VertexOutput) -> vec3f {
+    let dp_x = dpdx(input.tangent_position);
+    let dp_y = dpdy(input.tangent_position);
+    let uv_x = dpdx(input.uv);
+    let uv_y = dpdy(input.uv);
+    let du = vec2f(uv_x.x, uv_y.x);
+    let dv = vec2f(uv_x.y, uv_y.y);
+    let du_scale = axis_scale(du);
+    let dv_scale = axis_scale(dv);
+    let fallback = tangent_frame(
+        input.normal_basis.xy,
+        vec2f(-input.normal_basis.y, input.normal_basis.x) * input.normal_basis.z,
+        vec3f(1.0, 0.0, 1.0),
+    );
+    if du_scale > 0.0 && dv_scale > 0.0 {
+        let scaled_u = du / du_scale;
+        let scaled_v = dv / dv_scale;
+        let determinant = scaled_u.x * scaled_v.y - scaled_u.y * scaled_v.x;
+        if abs(determinant) > 1e-5 {
+            let orientation = sign(determinant);
+            let tangent = orientation * (dp_x * scaled_v.y - dp_y * scaled_v.x);
+            let bitangent = orientation * (dp_x * scaled_u.y - dp_y * scaled_u.x);
+            return tangent_frame(tangent, bitangent, fallback);
+        }
+    }
+    return fallback;
 }
 
 @if(NORMAL_LIGHTING)
@@ -137,15 +166,10 @@ fn nara_normal_lit_color(input: VertexOutput, opaque: bool) -> vec4<f32> {
     if magnitude > 0.0 {
         tangent_normal = normalize(scaled / magnitude);
     }
-    var tangent = input.normal_basis.xy;
-    var handedness = input.normal_basis.z;
-    @if(SKINNED) {
-        let length_squared = dot(tangent, tangent);
-        tangent = select(vec2(1.0, 0.0), tangent * inverseSqrt(max(length_squared, 1e-12)), length_squared > 1e-12);
-        handedness = select(1.0, -1.0, handedness < 0.0);
-    }
-    let bitangent = vec2(-tangent.y, tangent.x) * handedness;
-    let world_normal = vec3(tangent * tangent_normal.x + bitangent * tangent_normal.y, tangent_normal.z);
+    var basis = input.normal_basis.xyz;
+    @if(SKINNED) { basis = nara_deformed_normal_basis(input); }
+    let bitangent = vec2(-basis.y, basis.x) * basis.z;
+    let world_normal = vec3(basis.xy * tangent_normal.x + bitangent * tangent_normal.y, tangent_normal.z);
     let color = nara_normal_material_color(input);
     let lit = color.rgb * nara_2d_illumination(input.position.xy, world_normal);
     return vec4(clamp(lit, vec3(-65504.0), vec3(65504.0)), select(color.a, 1.0, opaque));
