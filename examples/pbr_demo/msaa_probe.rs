@@ -176,7 +176,12 @@ pub(super) fn verify(mut app: App) -> Result<(), Box<dyn Error>> {
     let output = runner.step(delta)?;
     let recolored = read_pixels(&runner, output, extent)?;
     let (left_red, right_green) = (recolored[left_index], recolored[right_index]);
-    if left_red[0] < 200 || left_red[1] > 32 || right_green[1] < 200 || right_green != right_before
+    // Default 3D AgX tone mapping maps pure linear red `(1, 0, 0)` to ~`[220, 56, 56]`.
+    if left_red[0] < 200
+        || left_red[1] > 80
+        || left_red[0].saturating_sub(left_red[1].max(left_red[2])) < 140
+        || right_green[1] < 200
+        || right_green != right_before
     {
         return Err(format!(
             "typed material update affected the wrong instance: {left_red:?}, {right_green:?}"

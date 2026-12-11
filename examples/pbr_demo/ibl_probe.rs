@@ -82,10 +82,12 @@ pub(super) fn verify(mut app: App) -> Result<(), Box<dyn Error>> {
     let panorama_pixels = read_pixels(&runner, output, extent)?;
     let panorama_matte = spot(&panorama_pixels, 42, 48);
     let panorama_polished = spot(&panorama_pixels, 80, 48);
-    if [panorama_matte, panorama_polished]
-        .iter()
-        .any(|pixel| pixel[2] < 220 || pixel[2].saturating_sub(pixel[0]) < 100)
-    {
+    // Default 3D AgX rolls off 3.0 HDR radiance `[0.03, 0.65, 3.0]` to ~`[142, 192, 239]`.
+    if [panorama_matte, panorama_polished].iter().any(|pixel| {
+        pixel[2] < 220
+            || pixel[2].saturating_sub(pixel[0]) < 85
+            || !(pixel[0] < pixel[1] && pixel[1] < pixel[2])
+    }) {
         return Err(format!("unexpected HDR panorama IBL: diffuse {panorama_matte:?}, polished {panorama_polished:?}").into());
     }
 
