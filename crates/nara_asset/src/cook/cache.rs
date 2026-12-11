@@ -1,6 +1,13 @@
 //! Project-local NIC1 import bundles and their verified dependency manifests.
 
-use std::{fs::File, io, path::Path, sync::Arc, time::Duration};
+use std::{
+    fs::{File, TryLockError},
+    io,
+    path::Path,
+    sync::Arc,
+    thread,
+    time::Duration,
+};
 
 use nara_core::vfs::DirAssetSource;
 
@@ -100,6 +107,68 @@ fn hash_field(hash: &mut blake3::Hasher, bytes: &[u8]) {
     hash.update(bytes);
 }
 
+/// Limits for decoded import products, with a cancellation callback for cache I/O.
+pub struct ImportCacheOptions<'a> {
+    pub max_bytes: usize,
+    pub max_entries: usize,
+    pub stop: &'a mut dyn FnMut() -> bool,
+}
+
+impl<'a> ImportCacheOptions<'a> {
+    fn unbounded(stop: &'a mut dyn FnMut() -> bool) -> Self {
+        Self {
+            max_bytes: usize::MAX,
+            max_entries: usize::MAX,
+            stop,
+        }
+    }
+
+    fn check_stop(&mut self) -> io::Result<()> {
+        if (self.stop)() {
+            Err(io::ErrorKind::Interrupted.into())
+        } else {
+            Ok(())
+        }
+    }
+
+    fn check_bundle(&mut self, bundle: &ImportedBundle) -> io::Result<()> {
+        self.check_stop()?;
+        check_entry_budget(bundle.subproducts().len() + 1, self.max_entries)?;
+        let mut remaining = self.max_bytes;
+        for product in bundle.products() {
+            reserve_payload(&mut remaining, product.bytes.len())?;
+        }
+        Ok(())
+    }
+}
+
+fn check_entry_budget(count: usize, limit: usize) -> io::Result<()> {
+    if count > limit {
+        return Err(io::Error::new(
+            io::ErrorKind::FileTooLarge,
+            "cooked pack entry budget exceeded",
+        ));
+    }
+    Ok(())
+}
+
+fn reserve_payload(remaining: &mut usize, len: usize) -> io::Result<()> {
+    *remaining = remaining.checked_sub(len).ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::FileTooLarge,
+            "cooked pack payload byte budget exceeded",
+        )
+    })?;
+    Ok(())
+}
+
+fn is_terminal(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::Interrupted | io::ErrorKind::FileTooLarge
+    )
+}
+
 /// An import cache rooted at a trusted project directory handle. Cache directories and entries
 /// reject links. Explicit keys keep the first valid result, while contextual keys can be
 /// refreshed when dependencies change.
@@ -139,7 +208,10 @@ impl ImportCache {
 
     /// Reads a verified explicit-key bundle. A missing entry returns `None`.
     pub fn read_bundle(&self, key: ImportCacheKey) -> io::Result<Option<ImportedBundle>> {
-        self.lookup(|directory| self.read_explicit(directory, key))
+        self.lookup(
+            &mut ImportCacheOptions::unbounded(&mut || false),
+            |directory, options| self.read_explicit(directory, key, options),
+        )
     }
 
     /// Produces and atomically stores a bundle on a missing or corrupt entry. A valid concurrent
@@ -149,14 +221,34 @@ impl ImportCache {
         key: ImportCacheKey,
         produce: impl FnOnce() -> Result<ImportedBundle, E>,
     ) -> Result<ImportedBundle, ImportCacheError<E>> {
-        match self.read_bundle(key) {
+        self.get_or_insert_bundle_bounded(
+            key,
+            produce,
+            &mut ImportCacheOptions::unbounded(&mut || false),
+        )
+    }
+
+    /// Like [`Self::get_or_insert_bundle_with`], with product budgets and cancellable cache access.
+    pub fn get_or_insert_bundle_bounded<E>(
+        &self,
+        key: ImportCacheKey,
+        produce: impl FnOnce() -> Result<ImportedBundle, E>,
+        options: &mut ImportCacheOptions<'_>,
+    ) -> Result<ImportedBundle, ImportCacheError<E>> {
+        match self.lookup(options, |directory, options| {
+            self.read_explicit(directory, key, options)
+        }) {
             Ok(Some(bundle)) => return Ok(bundle),
             Ok(None) => {}
-            Err(error) if error.kind() == io::ErrorKind::InvalidData || self.best_effort => {}
+            Err(error) if self.can_reimport(&error) => {}
             Err(error) => return Err(error.into()),
         }
+        options.check_stop()?;
         let bundle = produce().map_err(ImportCacheError::Produce)?;
-        let winner = self.publish_with_recovery(|| self.publish_explicit(key, &bundle))?;
+        options.check_bundle(&bundle)?;
+        let winner = self.publish_with_recovery(options, |options| {
+            self.publish_explicit(key, &bundle, options)
+        })?;
         Ok(winner.flatten().unwrap_or(bundle))
     }
 
@@ -180,7 +272,24 @@ impl ImportCache {
         context: &ImportContext<'_>,
     ) -> Result<(ImportedBundle, Option<DependencyManifest>, bool), ImportCacheError<ImportError>>
     {
-        self.get_or_import_bundle_observed(registry, bytes, context, || {})
+        self.get_or_import_bundle_bounded(
+            registry,
+            bytes,
+            context,
+            &mut ImportCacheOptions::unbounded(&mut || false),
+        )
+    }
+
+    /// Reuses verified products within the remaining budgets or imports a fresh bundle.
+    pub fn get_or_import_bundle_bounded(
+        &self,
+        registry: &ImporterRegistry,
+        bytes: &[u8],
+        context: &ImportContext<'_>,
+        options: &mut ImportCacheOptions<'_>,
+    ) -> Result<(ImportedBundle, Option<DependencyManifest>, bool), ImportCacheError<ImportError>>
+    {
+        self.get_or_import_bundle_observed_with_options(registry, bytes, context, || {}, options)
     }
 
     pub(crate) fn get_or_import_bundle_observed(
@@ -191,6 +300,25 @@ impl ImportCache {
         after_publish: impl FnOnce(),
     ) -> Result<(ImportedBundle, Option<DependencyManifest>, bool), ImportCacheError<ImportError>>
     {
+        self.get_or_import_bundle_observed_with_options(
+            registry,
+            bytes,
+            context,
+            after_publish,
+            &mut ImportCacheOptions::unbounded(&mut || false),
+        )
+    }
+
+    fn get_or_import_bundle_observed_with_options(
+        &self,
+        registry: &ImporterRegistry,
+        bytes: &[u8],
+        context: &ImportContext<'_>,
+        after_publish: impl FnOnce(),
+        options: &mut ImportCacheOptions<'_>,
+    ) -> Result<(ImportedBundle, Option<DependencyManifest>, bool), ImportCacheError<ImportError>>
+    {
+        options.check_stop()?;
         let importer = registry
             .resolve_for_input(context.meta(), bytes.len())
             .map_err(ImportCacheError::Produce)?;
@@ -198,6 +326,7 @@ impl ImportCache {
             let bundle = registry
                 .import(bytes, context)
                 .map_err(ImportCacheError::Produce)?;
+            options.check_bundle(&bundle)?;
             return Ok((bundle, None, false));
         }
         let key = ImportCacheKey::for_import(
@@ -209,27 +338,30 @@ impl ImportCache {
                 .map_err(ImportCacheError::Produce)?,
             context,
         );
-        match self.lookup(|directory| {
+        match self.lookup(options, |directory, options| {
             read_cached(
                 directory,
                 key,
                 self.min_touch_interval,
                 Some(context.source_id()),
+                options,
                 |dependencies| Ok(context.dependencies_match(dependencies)),
             )
         }) {
             Ok(Some((bundle, dependencies))) => return Ok((bundle, Some(dependencies), true)),
             Ok(None) => {}
-            Err(error) if error.kind() == io::ErrorKind::InvalidData || self.best_effort => {}
+            Err(error) if self.can_reimport(&error) => {}
             Err(error) => return Err(error.into()),
         }
+        options.check_stop()?;
         let (bundle, dependencies) = registry
             .import_with_dependencies(bytes, context)
             .map_err(ImportCacheError::Produce)?;
+        options.check_bundle(&bundle)?;
         if let Some(dependencies) = &dependencies {
-            let published = self.publish_with_recovery(|| {
+            let published = self.publish_with_recovery(options, |options| {
                 let directory = self.directory(true)?;
-                let _lock = shared_lock(&directory)?;
+                let _lock = shared_lock(&directory, options)?;
                 Staging::write(&directory, key, dependencies, &bundle)?
                     .publish(&key.filename(), true)
             })?;
@@ -244,12 +376,14 @@ impl ImportCache {
         &self,
         directory: &SourceDirectory,
         key: ImportCacheKey,
+        options: &mut ImportCacheOptions<'_>,
     ) -> io::Result<Option<ImportedBundle>> {
         read_cached(
             directory,
             key,
             self.min_touch_interval,
             None,
+            options,
             |dependencies| {
                 if !dependencies.is_empty() {
                     return Err(io::Error::new(
@@ -265,36 +399,38 @@ impl ImportCache {
 
     fn lookup<T>(
         &self,
-        read: impl FnOnce(&SourceDirectory) -> io::Result<Option<T>>,
+        options: &mut ImportCacheOptions<'_>,
+        read: impl FnOnce(&SourceDirectory, &mut ImportCacheOptions<'_>) -> io::Result<Option<T>>,
     ) -> io::Result<Option<T>> {
         let Some(directory) = missing_as_none(self.directory(false))? else {
             return Ok(None);
         };
-        let _lock = shared_lock(&directory)?;
-        read(&directory)
+        let _lock = shared_lock(&directory, options)?;
+        read(&directory, options)
     }
 
     fn publish_explicit(
         &self,
         key: ImportCacheKey,
         bundle: &ImportedBundle,
+        options: &mut ImportCacheOptions<'_>,
     ) -> io::Result<Option<ImportedBundle>> {
         let directory = self.directory(true)?;
-        let lock = shared_lock(&directory)?;
+        let lock = shared_lock(&directory, options)?;
         let mut staging = Staging::write(&directory, key, &DependencyManifest::default(), bundle)?;
         let name = key.filename();
         if staging.publish_if_absent(&name)? {
             return Ok(None);
         }
-        match self.read_explicit(&directory, key) {
+        match self.read_explicit(&directory, key, options) {
             Ok(Some(winner)) => Ok(Some(winner)),
-            Ok(None) => Ok(self.republish_explicit(&directory, key, &mut staging)),
+            Ok(None) => self.republish_explicit(&directory, key, &mut staging, options),
             Err(error) if error.kind() == io::ErrorKind::InvalidData => {
                 lock.unlock()?;
-                lock.lock()?;
-                match self.read_explicit(&directory, key) {
+                lock_with_stop(|| lock.try_lock(), options)?;
+                match self.read_explicit(&directory, key, options) {
                     Ok(Some(winner)) => Ok(Some(winner)),
-                    Ok(None) => Ok(self.republish_explicit(&directory, key, &mut staging)),
+                    Ok(None) => self.republish_explicit(&directory, key, &mut staging, options),
                     Err(error) if error.kind() == io::ErrorKind::InvalidData => {
                         staging.publish(&name, true)?;
                         Ok(None)
@@ -311,19 +447,29 @@ impl ImportCache {
         directory: &SourceDirectory,
         key: ImportCacheKey,
         staging: &mut Staging<'_>,
-    ) -> Option<ImportedBundle> {
+        options: &mut ImportCacheOptions<'_>,
+    ) -> io::Result<Option<ImportedBundle>> {
         match staging.publish_if_absent(&key.filename()) {
-            Ok(false) => self.read_explicit(directory, key).ok().flatten(),
-            _ => None,
+            Ok(false) => match self.read_explicit(directory, key, options) {
+                Err(error) if !is_terminal(&error) => Ok(None),
+                result => result,
+            },
+            _ => Ok(None),
         }
+    }
+
+    fn can_reimport(&self, error: &io::Error) -> bool {
+        !is_terminal(error) && (error.kind() == io::ErrorKind::InvalidData || self.best_effort)
     }
 
     fn publish_with_recovery<T>(
         &self,
-        mut publish: impl FnMut() -> io::Result<T>,
+        options: &mut ImportCacheOptions<'_>,
+        mut publish: impl FnMut(&mut ImportCacheOptions<'_>) -> io::Result<T>,
     ) -> io::Result<Option<T>> {
-        let result = match publish() {
-            Err(error) if error.kind() != io::ErrorKind::InvalidData => {
+        let result = match publish(options) {
+            Err(error) if !is_terminal(&error) && error.kind() != io::ErrorKind::InvalidData => {
+                options.check_stop()?;
                 let mut policy = ImportCacheGcPolicy::default();
                 if matches!(
                     error.kind(),
@@ -332,13 +478,13 @@ impl ImportCache {
                     policy.max_bytes = 0;
                 }
                 let _ = self.prune(policy);
-                publish()
+                publish(options)
             }
             result => result,
         };
         match result {
             Ok(published) => Ok(Some(published)),
-            Err(_) if self.best_effort => Ok(None),
+            Err(error) if !is_terminal(&error) && self.best_effort => Ok(None),
             Err(error) => Err(error),
         }
     }
@@ -360,10 +506,27 @@ impl ImportCache {
     }
 }
 
-fn shared_lock(directory: &SourceDirectory) -> io::Result<File> {
+fn shared_lock(
+    directory: &SourceDirectory,
+    options: &mut ImportCacheOptions<'_>,
+) -> io::Result<File> {
     let lock = coordination_file(directory)?;
-    lock.lock_shared()?;
+    lock_with_stop(|| lock.try_lock_shared(), options)?;
     Ok(lock)
+}
+
+fn lock_with_stop(
+    mut try_lock: impl FnMut() -> Result<(), TryLockError>,
+    options: &mut ImportCacheOptions<'_>,
+) -> io::Result<()> {
+    loop {
+        options.check_stop()?;
+        match try_lock() {
+            Ok(()) => return Ok(()),
+            Err(TryLockError::Error(error)) => return Err(error),
+            Err(TryLockError::WouldBlock) => thread::sleep(Duration::from_millis(10)),
+        }
+    }
 }
 
 fn coordination_file(directory: &SourceDirectory) -> io::Result<File> {

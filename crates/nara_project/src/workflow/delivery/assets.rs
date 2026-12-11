@@ -11,7 +11,9 @@ use nara_asset::{
     PREFAB_IMPORTER, ProductCompression, ProjectAssetDatabase, RAW_IMPORTER, SCENE_IMPORTER,
     SHADER_LIB_IMPORTER,
     convex_hull::{ConvexHullSetAsset, convex_collision_kind},
-    cook::{ImportCache, ImportCacheError, ImportCacheGcPolicy, ImportCacheKey},
+    cook::{
+        ImportCache, ImportCacheError, ImportCacheGcPolicy, ImportCacheKey, ImportCacheOptions,
+    },
     cooked::{
         MAX_NPAK_ENTRIES, MAX_NPAK_LZ4_BYTES, NpakCompression, NpakEntryKind, NpakError, NpakInput,
         write_npak,
@@ -267,10 +269,21 @@ impl Cooker {
                     }
                     error => error,
                 })?;
-                let (bundle, hit) = self.cook_asset(source, inputs.as_deref_mut())?;
+                let (bundle, hit) = self.cook_asset(
+                    source,
+                    inputs.as_deref_mut(),
+                    &mut ImportCacheOptions {
+                        max_bytes: budget.bytes,
+                        max_entries: budget.entries,
+                        stop,
+                    },
+                )?;
+                check_stop(stop)?;
+                for product in bundle.products() {
+                    budget.reserve(source, product)?;
+                }
                 for product in bundle.into_products() {
                     check_stop(stop)?;
-                    budget.reserve(source, &product)?;
                     let product_ref = product.reference;
                     let payload = self.pack_product(source, product, &mut links)?;
                     for dependency in payload.all_dependencies() {
@@ -525,18 +538,19 @@ impl Cooker {
         &self,
         asset: Source<'_>,
         mut inputs: Option<&mut CookInputs>,
+        options: &mut ImportCacheOptions<'_>,
     ) -> Result<(ImportedBundle, bool), DeliveryError> {
         let importer = asset.meta.importer();
         // Scene documents need the project Schema catalog and prefab graph before wire encoding.
         if importer == SCENE_IMPORTER {
-            let (bytes, hit) = self.cook_scene(asset, inputs.as_deref_mut())?;
+            let (bytes, hit) = self.cook_scene(asset, inputs.as_deref_mut(), options)?;
             return Ok((
                 ImportedBundle::primary_only(asset.id, NpakEntryKind::Scene, bytes, Vec::new()),
                 hit,
             ));
         }
         if importer == PREFAB_IMPORTER {
-            let (bytes, hit) = self.cook_prefab(asset, inputs.as_deref_mut())?;
+            let (bytes, hit) = self.cook_prefab(asset, inputs.as_deref_mut(), options)?;
             return Ok((
                 ImportedBundle::primary_only(asset.id, NpakEntryKind::Prefab, bytes, Vec::new()),
                 hit,
@@ -563,8 +577,13 @@ impl Cooker {
         };
         let (bundle, dependencies, hit) = match &self.cache {
             Some(cache) => cache
-                .get_or_import_bundle_with_dependencies(&self.importers, &bytes, &context)
-                .map_err(|error| asset.error(error))?,
+                .get_or_import_bundle_bounded(&self.importers, &bytes, &context, options)
+                .map_err(|error| match error {
+                    ImportCacheError::Io(error) if error.kind() == io::ErrorKind::Interrupted => {
+                        DeliveryError::Interrupted
+                    }
+                    error => asset.error(error),
+                })?,
             None => self
                 .importers
                 .import_with_dependencies(&bytes, &context)
@@ -846,6 +865,7 @@ impl Cooker {
         &self,
         asset: Source<'_>,
         mut inputs: Option<&mut CookInputs>,
+        options: &mut ImportCacheOptions<'_>,
     ) -> Result<(Vec<u8>, bool), DeliveryError> {
         let source = self.read(asset, DOCUMENT_LIMIT, inputs.as_deref_mut())?;
         let scene = self.parse_document(asset, &source)?;
@@ -854,17 +874,25 @@ impl Cooker {
             self.read_prefab(id, &mut prefab_inputs, inputs.as_deref_mut())
         })?;
         let version = self.document_cache_version("nara.scene.nscn.v1", prefab_inputs);
-        self.cached(asset, source, &version, NpakEntryKind::Scene, |_| {
-            cook_flattened_scene(&expanded.document, &self.catalog)
-                .map(|scene| scene.bytes)
-                .map_err(|error| asset.cook_error(error))
-        })
+        self.cached(
+            asset,
+            &source,
+            &version,
+            NpakEntryKind::Scene,
+            options,
+            || {
+                cook_flattened_scene(&expanded.document, &self.catalog)
+                    .map(|scene| scene.bytes)
+                    .map_err(|error| asset.cook_error(error))
+            },
+        )
     }
 
     fn cook_prefab(
         &self,
         asset: Source<'_>,
         mut inputs: Option<&mut CookInputs>,
+        options: &mut ImportCacheOptions<'_>,
     ) -> Result<(Vec<u8>, bool), DeliveryError> {
         let source = self.read(asset, DOCUMENT_LIMIT, inputs.as_deref_mut())?;
         let prefab = self.parse_document(asset, &source)?;
@@ -874,12 +902,19 @@ impl Cooker {
         })
         .map_err(|error| asset.cook_error(error))?;
         let version = self.document_cache_version("nara.prefab.nprf.v1", prefab_inputs);
-        self.cached(asset, source, &version, NpakEntryKind::Prefab, |_| {
-            prepared
-                .encode()
-                .map(|prefab| prefab.bytes)
-                .map_err(|error| asset.cook_error(error))
-        })
+        self.cached(
+            asset,
+            &source,
+            &version,
+            NpakEntryKind::Prefab,
+            options,
+            || {
+                prepared
+                    .encode()
+                    .map(|prefab| prefab.bytes)
+                    .map_err(|error| asset.cook_error(error))
+            },
+        )
     }
 
     fn read_prefab(
@@ -999,13 +1034,14 @@ impl Cooker {
     fn cached(
         &self,
         asset: Source<'_>,
-        source: Vec<u8>,
+        source: &[u8],
         version: &str,
         kind: NpakEntryKind,
-        produce: impl FnOnce(Vec<u8>) -> Result<Vec<u8>, DeliveryError>,
+        options: &mut ImportCacheOptions<'_>,
+        produce: impl FnOnce() -> Result<Vec<u8>, DeliveryError>,
     ) -> Result<(Vec<u8>, bool), DeliveryError> {
         let key = ImportCacheKey::new(
-            &source,
+            source,
             asset.meta.as_ron().as_bytes(),
             version,
             &self.platform,
@@ -1013,7 +1049,7 @@ impl Cooker {
         let mut miss = false;
         let produce = || {
             miss = true;
-            let bytes = produce(source)?;
+            let bytes = produce()?;
             ImportedBundle::new(
                 ImportedProduct::new(AssetProductRef::primary(asset.id), kind, bytes, Vec::new()),
                 Vec::new(),
@@ -1022,8 +1058,11 @@ impl Cooker {
         };
         let bundle = match &self.cache {
             Some(cache) => cache
-                .get_or_insert_bundle_with(key, produce)
+                .get_or_insert_bundle_bounded(key, produce, options)
                 .map_err(|error| match error {
+                    ImportCacheError::Io(error) if error.kind() == io::ErrorKind::Interrupted => {
+                        DeliveryError::Interrupted
+                    }
                     ImportCacheError::Io(error) => asset.error(error),
                     ImportCacheError::Produce(error) => error,
                 })?,

@@ -361,7 +361,6 @@ pub struct App {
     validators: Vec<(PluginId, Arc<RuntimeValidator>)>,
     observers: Vec<Observer>,
     final_deferred: HashMap<InternedScheduleLabel, bool>,
-    all_entities_schedules: HashSet<InternedScheduleLabel>,
     reporter: RuntimeFaultReporter,
     generation: Option<RuntimeGeneration>,
     configuration_error: Option<PluginError>,
@@ -372,7 +371,26 @@ pub struct App {
     world: World,
 }
 
-fn initialize_all_entities(world: &mut World, schedule: &mut Schedule) {
+#[derive(Default, Resource)]
+struct IncludeDisabledSchedules(HashSet<InternedScheduleLabel>);
+
+/// Runs a world schedule with the disabled-entity policy registered by [`App`].
+/// Like [`World::run_schedule`], this panics if the schedule is missing or invalid.
+pub fn run_schedule_respecting_disabled_policy(world: &mut World, label: impl ScheduleLabel) {
+    world.schedule_scope(label, |world, schedule| {
+        initialize_disabled_queries(world, schedule);
+        schedule.run(world);
+    });
+}
+
+fn initialize_disabled_queries(world: &mut World, schedule: &mut Schedule) {
+    if !schedule.is_changed()
+        || !world
+            .get_resource::<IncludeDisabledSchedules>()
+            .is_some_and(|policy| policy.0.contains(&schedule.label()))
+    {
+        return;
+    }
     // Scope only system and condition initialization. ScheduleBuilt observers and graph
     // construction run with the world's regular filters restored.
     if world.contains_resource::<DefaultQueryFilters>() {
@@ -441,7 +459,6 @@ impl App {
             validators: Vec::new(),
             observers: Vec::new(),
             final_deferred: HashMap::new(),
-            all_entities_schedules: HashSet::new(),
             reporter,
             generation: None,
             configuration_error: None,
@@ -645,7 +662,10 @@ impl App {
     ) -> Result<&mut Self, PluginError> {
         self.check_configuration()?;
         let label = schedule.intern();
-        self.all_entities_schedules.insert(label);
+        self.world
+            .get_resource_or_init::<IncludeDisabledSchedules>()
+            .0
+            .insert(label);
         self.schedules_mut().entry(label);
         Ok(self)
     }
@@ -893,9 +913,7 @@ impl App {
                         schedule.set_apply_final_deferred(apply);
                     }
                 }
-                if self.all_entities_schedules.contains(&label) {
-                    initialize_all_entities(world, schedule);
-                }
+                initialize_disabled_queries(world, schedule);
                 let result =
                     schedule
                         .initialize(world)
@@ -1002,9 +1020,7 @@ impl App {
         let generation = self.generation;
         let result = self.world.try_schedule_scope(label, |world, schedule| {
             let _permit = lifecycle.map(execution::ScheduleExecution::enter_lifecycle);
-            if schedule.is_changed() && self.all_entities_schedules.contains(&label) {
-                initialize_all_entities(world, schedule);
-            }
+            initialize_disabled_queries(world, schedule);
             let initialized = schedule.initialize(world).map_err(|error| {
                 RuntimeFault::app(
                     PluginError::from(ScheduleGraphError::BuildFailed {

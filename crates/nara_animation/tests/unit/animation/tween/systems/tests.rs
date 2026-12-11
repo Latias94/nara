@@ -6,6 +6,34 @@ use crate::{Easing, TweenPlugin};
 use nara_scene::spatial::{Transform2d, Transform3d};
 
 #[test]
+fn short_updates_do_not_scan_the_steps_of_a_looping_sequence() {
+    let mut app = App::new();
+    app.add_plugin(TweenPlugin).unwrap();
+    let sequence = (0..4096).fold(
+        TweenSequence::new().with_repeat(TweenRepeat::Loop(None)),
+        |sequence, _| {
+            sequence.then_2d(
+                Tween2d::new(Duration::from_secs(1), Easing::Linear)
+                    .with_translation(Vec2::ZERO, Vec2::X),
+            )
+        },
+    );
+    let entity = app
+        .world_mut()
+        .unwrap()
+        .spawn((Transform2d::IDENTITY, sequence))
+        .id();
+    PERIOD_DETECTIONS.with(|count| count.set(0));
+    for _ in 0..4 {
+        app.step_fixed(Duration::from_millis(1)).unwrap();
+        assert_eq!(PERIOD_DETECTIONS.with(std::cell::Cell::get), 0);
+    }
+    let sequence = app.world().get::<TweenSequence>(entity).unwrap();
+    assert_eq!(sequence.current_step(), 0);
+    assert_eq!(sequence.steps[0].elapsed, Duration::from_millis(4));
+}
+
+#[test]
 fn nanosecond_sequences_reduce_cycles_and_finish_at_the_correct_endpoint() {
     let mut app = App::new();
     app.add_plugin(TweenPlugin).unwrap();

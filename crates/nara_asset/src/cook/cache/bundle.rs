@@ -11,7 +11,9 @@ use crate::{
     importer::{ImportedBundle, ImportedProduct},
 };
 
-use super::{PayloadReader, read_array, read_bytes};
+use super::{
+    ImportCacheOptions, PayloadReader, check_entry_budget, read_array, read_bytes, reserve_payload,
+};
 
 pub(super) const MAX_BUNDLE_BYTES: u64 = 4 * MAX_NPAK_ENTRY_BYTES as u64;
 const REFERENCE_BYTES: u64 = 32;
@@ -66,7 +68,10 @@ pub(super) fn write(output: &mut dyn Write, bundle: &ImportedBundle) -> io::Resu
     Ok(())
 }
 
-pub(super) fn read(input: &mut PayloadReader) -> io::Result<ImportedBundle> {
+pub(super) fn read(
+    input: &mut PayloadReader,
+    options: &mut ImportCacheOptions<'_>,
+) -> io::Result<ImportedBundle> {
     if input.remaining() > MAX_BUNDLE_BYTES {
         return Err(invalid("import bundle is too large"));
     }
@@ -76,19 +81,23 @@ pub(super) fn read(input: &mut PayloadReader) -> io::Result<ImportedBundle> {
     {
         return Err(invalid("invalid import bundle product count"));
     }
-    let primary = read_product(input)?;
+    check_entry_budget(count, options.max_entries)?;
+    let mut remaining = options.max_bytes;
+    options.check_stop()?;
+    let primary = read_product(input, &mut remaining)?;
     let mut subproducts = Vec::new();
     subproducts
         .try_reserve_exact(count - 1)
         .map_err(io::Error::other)?;
     for _ in 1..count {
-        subproducts.push(read_product(input)?);
+        options.check_stop()?;
+        subproducts.push(read_product(input, &mut remaining)?);
     }
     ImportedBundle::new(primary, subproducts)
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
 }
 
-fn read_product(input: &mut PayloadReader) -> io::Result<ImportedProduct> {
+fn read_product(input: &mut PayloadReader, remaining: &mut usize) -> io::Result<ImportedProduct> {
     let reference = read_reference(input)?;
     let kind = kind_from_tag(u64::from_le_bytes(read_array(input)?))?;
     let dependency_count = u32::from_le_bytes(read_array(input)?);
@@ -105,6 +114,7 @@ fn read_product(input: &mut PayloadReader) -> io::Result<ImportedProduct> {
     {
         return Err(invalid("invalid import product length"));
     }
+    reserve_payload(remaining, byte_count as usize)?;
     let mut dependencies = Vec::new();
     dependencies
         .try_reserve_exact(dependency_count as usize)

@@ -1,6 +1,6 @@
 use std::{
     fs::{File, Metadata, TryLockError},
-    io::{self, BufWriter, Read, Seek, Write},
+    io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write},
     time::{Duration, SystemTime},
 };
 
@@ -15,7 +15,10 @@ use crate::{
     },
 };
 
-use super::{ImportCacheKey, STAGING_PREFIX, bundle, manifest, missing_as_none};
+use super::{
+    ImportCacheKey, ImportCacheOptions, STAGING_PREFIX, bundle, lock_with_stop, manifest,
+    missing_as_none,
+};
 
 const MAGIC: &[u8; 4] = b"NIC1";
 const HEADER_BYTES: usize = MAGIC.len() + blake3::OUT_LEN;
@@ -112,6 +115,7 @@ pub(super) fn read_cached(
     key: ImportCacheKey,
     min_touch_interval: Duration,
     expected_source: Option<AssetId>,
+    options: &mut ImportCacheOptions<'_>,
     accept_manifest: impl FnOnce(&DependencyManifest) -> io::Result<bool>,
 ) -> io::Result<Option<(ImportedBundle, DependencyManifest)>> {
     let name = key.filename();
@@ -119,7 +123,7 @@ pub(super) fn read_cached(
     else {
         return Ok(None);
     };
-    file.lock_shared()?;
+    lock_with_stop(|| file.try_lock_shared(), options)?;
     let invalid = |reason: &str| {
         io::Error::new(
             io::ErrorKind::InvalidData,
@@ -144,18 +148,31 @@ pub(super) fn read_cached(
     if magic != MAGIC {
         return Err(invalid("unknown format"));
     }
-    let mut payload = Vec::new();
-    payload
-        .try_reserve_exact(len as usize)
-        .map_err(io::Error::other)?;
-    (&mut file).take(len).read_to_end(&mut payload)?;
-    if payload.len() as u64 != len || file.read(&mut [0])? != 0 {
+    // Verify the complete payload before consulting dependencies, using fixed-size scratch.
+    let mut hash = key.checksum();
+    let mut scratch = [0; 64 * 1024];
+    let mut remaining = len;
+    while remaining != 0 {
+        options.check_stop()?;
+        let count = file.read(&mut scratch[..remaining.min(64 * 1024) as usize])?;
+        if count == 0 {
+            return Err(invalid("payload length changed"));
+        }
+        hash.update(&scratch[..count]);
+        remaining -= count as u64;
+    }
+    if file.read(&mut [0])? != 0 {
         return Err(invalid("payload length changed"));
     }
-    if checksum != key.checksum().update(&payload).finalize().as_bytes() {
+    if checksum != hash.finalize().as_bytes() {
         return Err(invalid("checksum mismatch"));
     }
-    let mut input = PayloadReader::new(&payload);
+    file.seek(SeekFrom::Start(HEADER_BYTES as u64))?;
+    let mut decoded = Checksummed {
+        inner: BufReader::new(&mut file),
+        hash: key.checksum(),
+    };
+    let mut input = PayloadReader::new(&mut decoded, len);
     let decode_error = |error: io::Error| match error.kind() {
         io::ErrorKind::InvalidData | io::ErrorKind::UnexpectedEof => invalid(&error.to_string()),
         _ => error,
@@ -164,9 +181,12 @@ pub(super) fn read_cached(
     if !accept_manifest(&dependencies)? {
         return Ok(None);
     }
-    let bundle = bundle::read(&mut input).map_err(decode_error)?;
+    let bundle = bundle::read(&mut input, options).map_err(decode_error)?;
     if input.remaining() != 0 {
         return Err(invalid("trailing payload bytes"));
+    }
+    if checksum != decoded.hash.finalize().as_bytes() || decoded.read(&mut [0])? != 0 {
+        return Err(invalid("payload changed during decode"));
     }
     if expected_source.is_some_and(|id| id != bundle.source_id()) {
         return Ok(None);
@@ -203,42 +223,57 @@ fn needs_touch(metadata: &Metadata, now: SystemTime, min_interval: Duration) -> 
     })
 }
 
-pub(super) struct PayloadReader<'a>(&'a [u8]);
+pub(super) struct PayloadReader<'a> {
+    inner: &'a mut dyn Read,
+    remaining: u64,
+}
 
 impl<'a> PayloadReader<'a> {
-    pub(super) fn new(bytes: &'a [u8]) -> Self {
-        Self(bytes)
+    pub(super) fn new(inner: &'a mut dyn Read, remaining: u64) -> Self {
+        Self { inner, remaining }
     }
 
     pub(super) fn remaining(&self) -> u64 {
-        self.0.len() as u64
+        self.remaining
+    }
+
+    fn read_exact(&mut self, bytes: &mut [u8]) -> io::Result<()> {
+        self.remaining = self
+            .remaining
+            .checked_sub(bytes.len() as u64)
+            .ok_or(io::ErrorKind::UnexpectedEof)?;
+        self.inner.read_exact(bytes)
     }
 }
 
 pub(super) fn read_array<const N: usize>(input: &mut PayloadReader<'_>) -> io::Result<[u8; N]> {
-    let (field, rest) = input
-        .0
-        .split_first_chunk()
-        .ok_or(io::ErrorKind::UnexpectedEof)?;
-    input.0 = rest;
-    Ok(*field)
+    let mut bytes = [0; N];
+    input.read_exact(&mut bytes)?;
+    Ok(bytes)
 }
 
 pub(super) fn read_bytes(input: &mut PayloadReader<'_>, len: usize) -> io::Result<Vec<u8>> {
-    let (field, rest) = input
-        .0
-        .split_at_checked(len)
-        .ok_or(io::ErrorKind::UnexpectedEof)?;
-    input.0 = rest;
+    if len as u64 > input.remaining() {
+        return Err(io::ErrorKind::UnexpectedEof.into());
+    }
     let mut bytes = Vec::new();
     bytes.try_reserve_exact(len).map_err(io::Error::other)?;
-    bytes.extend_from_slice(field);
+    bytes.resize(len, 0);
+    input.read_exact(&mut bytes)?;
     Ok(bytes)
 }
 
 struct Checksummed<T> {
     inner: T,
     hash: blake3::Hasher,
+}
+
+impl<T: Read> Read for Checksummed<T> {
+    fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
+        let count = self.inner.read(bytes)?;
+        self.hash.update(&bytes[..count]);
+        Ok(count)
+    }
 }
 
 impl<T: Write> Write for Checksummed<T> {

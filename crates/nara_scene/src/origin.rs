@@ -7,7 +7,7 @@ use bevy_ecs::{
 };
 use nara_app::{
     App, CoreStage, FixedUpdateSet, Plugin, PluginCategory, PluginDeclaration, PluginError,
-    PluginId,
+    PluginId, run_schedule_respecting_disabled_policy,
 };
 use nara_core::Vec3;
 
@@ -169,7 +169,7 @@ fn rebase_origin(world: &mut World, anchors: &mut Anchors) {
         generation: offset.generation,
     };
     world.insert_resource(event);
-    world.run_schedule(WorldOriginRebase);
+    run_schedule_respecting_disabled_policy(world, WorldOriginRebase);
     world.remove_resource::<WorldOriginRebaseEvent>();
     world.write_message(event);
 }

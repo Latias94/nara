@@ -42,7 +42,9 @@ fn cache_key_versions_invalidate_existing_nic1_bundles() {
             hash_field(&mut hash, field);
         }
         let previous_key = ImportCacheKey(hash.finalize());
-        cache.publish_explicit(previous_key, &previous).unwrap();
+        cache
+            .get_or_insert_bundle_with(previous_key, || Ok::<_, io::Error>(previous.clone()))
+            .unwrap();
         assert_eq!(
             cache.read_bundle(previous_key).unwrap().as_ref(),
             Some(&previous)
@@ -73,14 +75,19 @@ fn nic1_stem_resolutions_round_trip_and_require_a_fingerprinted_match() {
     );
     let mut bytes = Vec::new();
     manifest::write(&mut bytes, &manifest).unwrap();
-    let mut input = PayloadReader::new(&bytes);
+    let mut encoded = bytes.as_slice();
+    let mut input = PayloadReader::new(&mut encoded, bytes.len() as u64);
     assert_eq!(manifest::read(&mut input).unwrap(), manifest);
     assert_eq!(input.remaining(), 0);
 
     manifest.files.clear();
     bytes.clear();
     manifest::write(&mut bytes, &manifest).unwrap();
-    let error = manifest::read(&mut PayloadReader::new(&bytes)).unwrap_err();
+    let error = manifest::read(&mut PayloadReader::new(
+        &mut bytes.as_slice(),
+        bytes.len() as u64,
+    ))
+    .unwrap_err();
     assert_eq!(error.kind(), io::ErrorKind::InvalidData);
     assert!(
         error
@@ -102,7 +109,9 @@ fn cache_io_stays_on_the_open_directory_after_its_path_is_replaced() {
     let key = key();
     let name = key.filename();
     fs::write(path.join(&name), b"replacement directory").unwrap();
-    let lock = shared_lock(&directory).unwrap();
+    let mut stop = || false;
+    let mut options = ImportCacheOptions::unbounded(&mut stop);
+    let lock = shared_lock(&directory, &mut options).unwrap();
     let expected = bundle(b"verified directory");
     let stage = Staging::write(&directory, key, &DependencyManifest::default(), &expected).unwrap();
     assert!(fs::read_dir(&opened).unwrap().any(|entry| {
@@ -124,7 +133,7 @@ fn cache_io_stays_on_the_open_directory_after_its_path_is_replaced() {
         .publish(&name, true)
         .unwrap();
     assert_eq!(
-        cache.read_explicit(&directory, key).unwrap(),
+        cache.read_explicit(&directory, key, &mut options).unwrap(),
         Some(expected)
     );
     drop(lock);
@@ -166,11 +175,13 @@ fn corrupt_checksum_is_rejected_before_visiting_dependencies_or_decoding() {
     .unwrap();
     let path = project.path().join(".nara/cache").join(name);
     let valid = fs::read(&path).unwrap();
+    let mut stop = || false;
+    let mut options = ImportCacheOptions::unbounded(&mut stop);
     for offset in [4, 4 + blake3::OUT_LEN] {
         let mut damaged = valid.clone();
         damaged[offset] ^= 1;
         fs::write(&path, damaged).unwrap();
-        let error = read_cached(&directory, key, Duration::ZERO, None, |_| {
+        let error = read_cached(&directory, key, Duration::ZERO, None, &mut options, |_| {
             panic!("corrupt payloads must not visit dependencies")
         })
         .unwrap_err();
@@ -200,9 +211,16 @@ fn an_explicit_producer_can_republish_if_the_winner_disappears() {
             .remove_cache_entry(&name, directory.cache_entry(&name).unwrap(), false)
             .unwrap()
     );
-    assert_eq!(cache.read_explicit(&directory, key).unwrap(), None);
+    let mut stop = || false;
+    let mut options = ImportCacheOptions::unbounded(&mut stop);
     assert_eq!(
-        cache.republish_explicit(&directory, key, &mut staging),
+        cache.read_explicit(&directory, key, &mut options).unwrap(),
+        None
+    );
+    assert_eq!(
+        cache
+            .republish_explicit(&directory, key, &mut staging, &mut options)
+            .unwrap(),
         None
     );
     assert_eq!(cache.read_bundle(key).unwrap(), Some(local));
@@ -216,7 +234,7 @@ fn full_cache_storage_sweeps_then_retries_once() {
     fs::write(&path, b"evictable").unwrap();
     let mut attempts = 0;
     let result = cache
-        .publish_with_recovery(|| {
+        .publish_with_recovery(&mut ImportCacheOptions::unbounded(&mut || false), |_| {
             assert_eq!(path.exists(), attempts == 0);
             attempts += 1;
             Err::<(), _>(io::ErrorKind::StorageFull.into())
@@ -224,4 +242,92 @@ fn full_cache_storage_sweeps_then_retries_once() {
         .unwrap();
     assert_eq!(attempts, 2);
     assert_eq!(result, None);
+}
+
+#[test]
+fn cache_lock_contention_polls_cancellation() {
+    use std::{sync::mpsc, time::Instant};
+
+    let project = tempfile::tempdir().unwrap();
+    let cache = ImportCache::new(project.path()).unwrap().best_effort();
+    let directory = cache.directory(false).unwrap();
+    let lock = coordination_file(&directory).unwrap();
+    lock.lock().unwrap();
+    let (send, receive) = mpsc::channel();
+    thread::scope(|scope| {
+        scope.spawn(move || {
+            let started = Instant::now();
+            let mut polls = 0;
+            let mut stop = || {
+                polls += 1;
+                polls >= 2 && started.elapsed() >= Duration::from_millis(30)
+            };
+            let mut options = ImportCacheOptions::unbounded(&mut stop);
+            let result = cache.get_or_insert_bundle_bounded::<io::Error>(
+                key(),
+                || panic!("a cancelled lookup must not call the producer"),
+                &mut options,
+            );
+            let _ = send.send((result, polls));
+        });
+        let result = receive.recv_timeout(Duration::from_secs(3));
+        drop(lock);
+        let (result, polls) = result.expect("cache lookup must stop while the lock is held");
+        assert!(polls >= 2);
+        assert!(
+            matches!(result, Err(ImportCacheError::Io(error)) if error.kind() == io::ErrorKind::Interrupted)
+        );
+    });
+}
+
+#[test]
+fn bounded_decode_rejects_a_product_before_reading_its_payload() {
+    let mut encoded = Vec::new();
+    bundle::write(&mut encoded, &bundle(&[42; 4096])).unwrap();
+    let product_header_end = encoded.len() - 4096;
+    for (max_bytes, max_entries, expected) in
+        [(4095, 1, "payload byte budget"), (4096, 0, "entry budget")]
+    {
+        let mut options = ImportCacheOptions {
+            max_bytes,
+            max_entries,
+            stop: &mut || false,
+        };
+        let mut header = &encoded[..product_header_end];
+        let mut input = PayloadReader::new(&mut header, encoded.len() as u64);
+        let error = bundle::read(&mut input, &mut options).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::FileTooLarge);
+        assert!(error.to_string().contains(expected), "{error}");
+    }
+}
+
+#[test]
+fn best_effort_cache_keeps_budget_errors_from_cached_and_fresh_bundles() {
+    let project = tempfile::tempdir().unwrap();
+    let cache = ImportCache::new(project.path()).unwrap().best_effort();
+    let mut options = ImportCacheOptions {
+        max_bytes: 3,
+        max_entries: 1,
+        stop: &mut || false,
+    };
+    let produce = || Ok::<_, io::Error>(bundle(b"data"));
+    let error = cache
+        .get_or_insert_bundle_bounded(key(), produce, &mut options)
+        .unwrap_err();
+    assert!(
+        matches!(error, ImportCacheError::Io(error) if error.kind() == io::ErrorKind::FileTooLarge)
+    );
+    assert_eq!(cache.read_bundle(key()).unwrap(), None);
+
+    cache.get_or_insert_bundle_with(key(), produce).unwrap();
+    let error = cache
+        .get_or_insert_bundle_bounded::<io::Error>(
+            key(),
+            || panic!("must not reimport"),
+            &mut options,
+        )
+        .unwrap_err();
+    assert!(
+        matches!(error, ImportCacheError::Io(error) if error.kind() == io::ErrorKind::FileTooLarge)
+    );
 }

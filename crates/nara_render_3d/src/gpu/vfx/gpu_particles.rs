@@ -49,6 +49,7 @@ pub(crate) struct GpuParticles {
     emitters: Vec<Emitter>,
     layers: HashMap<RenderViewId, RenderLayers>,
     drivers: Vec<ParticleDriver>,
+    target_order: usize,
     time: VirtualTime,
     capture: u64,
     gpu: Option<DeviceParticles>,
@@ -64,7 +65,7 @@ struct Emitter {
 }
 
 struct ParticleDriver {
-    priority: (u8, i32, RenderViewId),
+    priority: (usize, u8, i32, RenderViewId),
     layers: RenderLayers,
 }
 
@@ -73,12 +74,13 @@ fn driver_for(drivers: &[ParticleDriver], layers: RenderLayers) -> Option<Render
         .iter()
         .filter(|view| view.layers.intersects(layers))
         .min_by_key(|view| view.priority)
-        .map(|view| view.priority.2)
+        .map(|view| view.priority.3)
 }
 
 impl RenderFeature3d for GpuParticles {
     fn begin_frame_extraction(&mut self, _: &World, _: &[&RenderFramePacket], _: bool) {
         self.drivers.clear();
+        self.target_order = 0;
     }
 
     fn finish_frame_extraction(&mut self, _: bool) {
@@ -86,6 +88,9 @@ impl RenderFeature3d for GpuParticles {
     }
 
     fn plan_target(&mut self, world: &World, frame: &RenderFramePacket) {
+        // Planning follows target execution order, so the first consumer must simulate.
+        let target_order = self.target_order;
+        self.target_order += 1;
         let primary = world
             .get_resource::<PrimaryWindowId>()
             .map_or(WindowId::PRIMARY, |primary| primary.0);
@@ -102,7 +107,7 @@ impl RenderFeature3d for GpuParticles {
                         RenderTarget::Image(_) => 2,
                     };
                     ParticleDriver {
-                        priority: (target_priority, view.order, view.id),
+                        priority: (target_order, target_priority, view.order, view.id),
                         layers: camera_layers(world, view),
                     }
                 }),

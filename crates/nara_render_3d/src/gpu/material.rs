@@ -177,6 +177,7 @@ impl MaterialImages {
         world: &World,
         material: &Material3dDescriptor,
         render_image: Option<Handle<RenderImage2d>>,
+        preserve_all_slots: bool,
     ) -> Self {
         let maps = material.texture_slots();
         let active = |index| match index {
@@ -189,27 +190,30 @@ impl MaterialImages {
             14 => material.height_scale > 0.0,
             _ => true,
         };
-        let slots =
-            std::array::from_fn(
-                |index| match maps[index].1.copied().filter(|_| active(index)) {
-                    Some(MaterialTexture {
-                        image,
-                        sampler,
-                        uv_set,
-                        uv_transform,
-                    }) => SampledSlot {
-                        image: if index == 0 && render_image.is_some() {
-                            None
-                        } else {
-                            resolve_image_product(world, image).cloned()
-                        },
-                        sampler,
-                        uv1: uv_set == TextureUvSet::Uv1,
-                        transform: uv_transform,
+        let slots = std::array::from_fn(|index| {
+            match maps[index]
+                .1
+                .copied()
+                .filter(|_| preserve_all_slots || active(index))
+            {
+                Some(MaterialTexture {
+                    image,
+                    sampler,
+                    uv_set,
+                    uv_transform,
+                }) => SampledSlot {
+                    image: if index == 0 && render_image.is_some() {
+                        None
+                    } else {
+                        resolve_image_product(world, image).cloned()
                     },
-                    None => SampledSlot::default(),
+                    sampler,
+                    uv1: uv_set == TextureUvSet::Uv1,
+                    transform: uv_transform,
                 },
-            );
+                None => SampledSlot::default(),
+            }
+        });
         Self {
             slots,
             render_image,

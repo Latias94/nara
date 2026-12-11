@@ -270,6 +270,38 @@ fn rebase_updates_disabled_hierarchy_and_handlers_without_enabling_normal_querie
     assert_eq!(ordinary.iter(world).count(), 1);
 }
 
+#[test]
+fn rebase_initializes_handlers_added_to_the_world_after_startup() {
+    let mut app = App::new();
+    app.add_plugin(Spatial3dPlugin).unwrap();
+    app.update_with_delta(Duration::ZERO).unwrap();
+
+    let world = app.world_mut().unwrap();
+    world.register_disabling_component::<HiddenRoot>();
+    let delta = Vec3::new(50_000.0, 0.0, 0.0);
+    let entity = world
+        .spawn((HiddenRoot, RetainedEffectPoint(delta + Vec3::Y)))
+        .id();
+    world.spawn((FloatingOrigin3d, Transform3d::from_translation(delta)));
+    world
+        .resource_mut::<bevy_ecs::schedule::Schedules>()
+        .add_systems(
+            WorldOriginRebase,
+            (|event: Res<WorldOriginRebaseEvent>, mut points: Query<&mut RetainedEffectPoint>| {
+                for mut point in &mut points {
+                    point.0 -= event.delta;
+                }
+            })
+            .in_set(WorldOriginRebaseSet),
+        );
+
+    app.update_with_delta(Duration::ZERO).unwrap();
+    assert_eq!(
+        app.world().get::<RetainedEffectPoint>(entity).unwrap().0,
+        Vec3::Y
+    );
+}
+
 #[cfg(feature = "runtime")]
 #[test]
 fn a_propagation_only_plugin_does_not_satisfy_world_partition() {

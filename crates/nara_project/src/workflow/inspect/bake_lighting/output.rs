@@ -10,6 +10,8 @@ use serde::Deserialize;
 
 use super::{BakeError, IndexedAsset, Inspection, generated_id, invalid};
 
+const MAX_SIDECAR_BYTES: u64 = 1024 * 1024;
+
 #[derive(Deserialize)]
 struct BakedSceneSettings {
     authored_scene: AssetId,
@@ -168,7 +170,7 @@ impl Destination {
         );
         if let Some((directory, missing)) = self.confined {
             let directory = missing.iter().try_fold(directory, |directory, part| {
-                directory.ensure_dir(part).map_err(invalid)
+                directory.ensure_authored_dir(part).map_err(invalid)
             })?;
             return publish_confined(
                 &directory,
@@ -203,11 +205,17 @@ fn check_confined_pair(
     match (open(name)?, open(&format!("{name}.meta"))?) {
         (None, None) => Ok(None),
         (Some(_), Some(file)) => {
-            let mut sidecar = String::new();
-            file.take(1024 * 1024)
-                .read_to_string(&mut sidecar)
+            let mut sidecar = Vec::new();
+            file.take(MAX_SIDECAR_BYTES + 1)
+                .read_to_end(&mut sidecar)
                 .map_err(invalid)?;
-            let meta = AssetMeta::from_ron(&sidecar).map_err(invalid)?;
+            if sidecar.len() as u64 > MAX_SIDECAR_BYTES {
+                return Err(invalid(format!(
+                    "baked scene sidecar {name}.meta exceeds the {MAX_SIDECAR_BYTES}-byte limit"
+                )));
+            }
+            let sidecar = std::str::from_utf8(&sidecar).map_err(invalid)?;
+            let meta = AssetMeta::from_ron(sidecar).map_err(invalid)?;
             check_meta(&meta, authored, baked)?;
             Ok(Some(meta))
         }
@@ -362,4 +370,54 @@ fn canonical_or_pending(path: &Path) -> Result<PathBuf, BakeError> {
         "cannot resolve bake directory {}",
         path.display()
     )))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn confined_bake_reports_oversized_sidecar_before_parsing() {
+        let root = tempfile::tempdir().unwrap();
+        let directory = SourceDirectory::open_root(root.path()).unwrap();
+        let authored: AssetId = "0193a100-1111-7000-8000-000000000001".parse().unwrap();
+        let baked = baked_id(authored).unwrap();
+        fs::write(root.path().join("scene.nscn"), b"scene").unwrap();
+        fs::write(
+            root.path().join("scene.nscn.meta"),
+            vec![b' '; MAX_SIDECAR_BYTES as usize + 1],
+        )
+        .unwrap();
+        let error = check_confined_pair(&directory, "scene.nscn", authored, baked).unwrap_err();
+        assert!(
+            error.to_string().contains("exceeds the 1048576-byte limit"),
+            "{error}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn confined_bake_creates_directories_with_authored_permissions() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let root = tempfile::tempdir().unwrap();
+        let directory = SourceDirectory::open_root(root.path()).unwrap();
+        let authored: AssetId = "0193a100-1111-7000-8000-000000000001".parse().unwrap();
+        let baked = baked_id(authored).unwrap();
+        let reference = root.path().join("ordinary");
+        fs::create_dir(&reference).unwrap();
+        directory.ensure_dir(".nara").unwrap();
+        let bundle = root.path().join("baked-lighting").join(baked.to_string());
+        let path = bundle.join(format!("{baked}.nscn"));
+        Destination {
+            path: path.clone(),
+            confined: Some((directory, vec!["baked-lighting".into(), baked.to_string()])),
+        }
+        .publish(&path.with_extension("nscn.meta"), authored, baked, b"scene")
+        .unwrap();
+        let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&bundle), mode(&reference));
+        assert_eq!(mode(&root.path().join("baked-lighting")), mode(&reference));
+        assert_eq!(mode(&root.path().join(".nara")), mode(&reference) & 0o700);
+    }
 }

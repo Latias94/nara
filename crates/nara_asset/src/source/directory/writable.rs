@@ -24,10 +24,20 @@ pub(crate) struct CacheEntry {
 impl SourceDirectory {
     /// Opens or creates a private direct child, rejecting symbolic links and reparse points.
     pub fn ensure_dir(&self, name: &str) -> io::Result<Self> {
+        self.ensure_child_dir(name, false)
+    }
+
+    /// Opens or creates a direct child with ordinary directory permissions, subject to umask
+    /// on Unix. Symbolic links and reparse points are rejected.
+    pub fn ensure_authored_dir(&self, name: &str) -> io::Result<Self> {
+        self.ensure_child_dir(name, true)
+    }
+
+    fn ensure_child_dir(&self, name: &str, authored: bool) -> io::Result<Self> {
         check_name(name)?;
         let handle = match native::open_dir(&self.handle, name, true) {
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                native::create_dir(&self.handle, name)?
+                native::create_dir(&self.handle, name, authored)?
             }
             result => result?,
         };

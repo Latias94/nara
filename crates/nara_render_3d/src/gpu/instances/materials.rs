@@ -179,7 +179,8 @@ impl MaterialTable {
         }
         let source = inputs.base.cloned();
         let descriptor = source.as_deref().unwrap_or(&self.default).descriptor();
-        let images = MaterialImages::capture(world, descriptor, inputs.image);
+        let images =
+            MaterialImages::capture(world, descriptor, inputs.image, inputs.shader.is_some());
         let surface = images.surface_data(descriptor);
         let material = Some(Material {
             alpha: descriptor.alpha_mode.into(),
@@ -257,8 +258,12 @@ impl MaterialTable {
             let Some(material) = entry else { continue };
             let asset = material.source.as_deref().unwrap_or(&self.default);
             if asset.dependencies().next().is_some() {
-                material.images =
-                    MaterialImages::capture(world, asset.descriptor(), material.key.image);
+                material.images = MaterialImages::capture(
+                    world,
+                    asset.descriptor(),
+                    material.key.image,
+                    material.custom.is_some(),
+                );
                 *surface = material.images.surface_data(asset.descriptor());
             }
         }

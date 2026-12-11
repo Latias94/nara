@@ -31,7 +31,11 @@ use super::{SHARING, directory_access, open_child_with, status_error};
 use crate::source::directory::CacheEntry;
 use crate::source::directory::CacheFileAccess;
 
-pub(in crate::source::directory) fn create_dir(parent: &File, name: &str) -> io::Result<File> {
+pub(in crate::source::directory) fn create_dir(
+    parent: &File,
+    name: &str,
+    _authored: bool,
+) -> io::Result<File> {
     open_child_with(
         parent,
         name,

@@ -24,62 +24,82 @@ use crate::{
 };
 
 #[test]
-fn particle_driver_uses_priority_and_layers_independently_of_plan_order() {
+fn particle_driver_prefers_the_image_that_the_primary_window_samples() {
+    use nara_window::{Window, WindowResolution};
+
     let mut world = World::new();
-    let main = world.spawn(RenderLayers::DEFAULT).id();
-    let auxiliary = world.spawn(RenderLayers::DEFAULT.with(2)).id();
+    let main = world.spawn(RenderLayers::DEFAULT.with(2)).id();
+    let image_camera = world.spawn(RenderLayers::DEFAULT).id();
     let extent = Extent2d::new(64, 64).unwrap();
     let viewport = ViewportRect::from_extent(extent).unwrap();
     let mapping = Projection3d::default()
         .view_mapping(Mat4::IDENTITY, viewport)
         .unwrap()
         .into();
-    let generation = RenderFrameSourceGeneration::try_acquire().unwrap();
-    let packet = |camera_entity, order, id| {
-        let image =
-            RenderImagePacket::new(RenderImage2d::allocate_handle().unwrap(), extent).unwrap();
-        let mut views = ExtractedViews::default();
+    let image = RenderImagePacket::new(RenderImage2d::allocate_handle().unwrap(), extent).unwrap();
+    let preferred = RenderViewId::try_acquire().unwrap();
+    let tied = RenderViewId::try_acquire().unwrap();
+    let window_view = RenderViewId::try_acquire().unwrap();
+    let mut views = ExtractedViews::default();
+    for (id, camera_entity, target, order) in [
+        (window_view, main, RenderTarget::PrimaryWindow, -100),
+        (tied, image_camera, RenderTarget::Image(image.image()), 0),
+        (
+            preferred,
+            image_camera,
+            RenderTarget::Image(image.image()),
+            0,
+        ),
+        (
+            RenderViewId::try_acquire().unwrap(),
+            image_camera,
+            RenderTarget::Image(image.image()),
+            1,
+        ),
+    ] {
         views.push(ExtractedView {
             id,
             camera_entity,
-            target: RenderTarget::Image(image.image()),
+            target,
             viewport,
             mapping,
             order,
             load: ViewLoadOp::Clear(Color::BLACK),
         });
-        build_image_render_frame_packet(generation, 0, &views, image)
-            .unwrap()
-            .unwrap()
-    };
-    let auxiliary_id = RenderViewId::try_acquire().unwrap();
-    let main_id = RenderViewId::try_acquire().unwrap();
-    let tied_id = RenderViewId::try_acquire().unwrap();
-    let auxiliary = packet(auxiliary, 1, auxiliary_id);
-    let main = packet(main, 0, main_id);
-    let tied = packet(main.views()[0].camera_entity, 0, tied_id);
-    let mut particles = GpuParticles::default();
-    for plans in [[&auxiliary, &tied, &main], [&main, &auxiliary, &tied]] {
-        particles.begin_frame_extraction(&world, &plans, true);
-        for plan in plans {
-            particles.plan_target(&world, plan);
-        }
-        assert_eq!(
-            driver_for(&particles.drivers, RenderLayers::DEFAULT),
-            Some(main_id)
-        );
-        assert_eq!(
-            driver_for(&particles.drivers, RenderLayers::layer(2)),
-            Some(auxiliary_id)
-        );
-        assert_eq!(driver_for(&particles.drivers, RenderLayers::layer(3)), None);
     }
-    particles.begin_frame_extraction(&world, &[&main, &auxiliary], true);
-    particles.plan_target(&world, &auxiliary);
+    let generation = RenderFrameSourceGeneration::try_acquire().unwrap();
+    let mut builder = RenderFrameBuilder::new(generation, 0, &views);
+    builder.primary_window(Some(WindowId::PRIMARY));
+    builder.add_window(
+        &Window::new("Primary", WindowResolution::new(64, 64)),
+        false,
+    );
+    builder.add_image(image);
+    builder.add_dependency(RenderTargetDependency {
+        producer: image.image(),
+        consumer: RenderTarget::PrimaryWindow,
+    });
+    let frame = builder.build().unwrap();
+    let plans: Vec<_> = frame.packets().iter().collect();
+    assert_eq!(
+        plans[0].views()[0].target,
+        RenderTarget::Image(image.image())
+    );
+
+    let mut particles = GpuParticles::default();
+    particles.begin_frame_extraction(&world, &plans, true);
+    for plan in plans {
+        particles.plan_target(&world, plan);
+    }
     assert_eq!(
         driver_for(&particles.drivers, RenderLayers::DEFAULT),
-        Some(auxiliary_id)
+        Some(preferred)
     );
+    assert_eq!(
+        driver_for(&particles.drivers, RenderLayers::layer(2)),
+        Some(window_view)
+    );
+    assert_eq!(driver_for(&particles.drivers, RenderLayers::layer(3)), None);
 }
 
 #[test]
@@ -287,8 +307,8 @@ fn gpu_particles_draw_and_bounce_with_off_and_x4_msaa() {
             builder.add_image(auxiliary_image);
             builder.add_image(image);
             builder.add_dependency(RenderTargetDependency {
-                producer: auxiliary_image.image(),
-                consumer: main_view.target,
+                producer: image.image(),
+                consumer: RenderTarget::Image(auxiliary_image.image()),
             });
             let output = renderer
                 .render_frame(app.world(), &builder.build().unwrap(), &[])

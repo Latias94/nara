@@ -13,8 +13,17 @@ use super::{READ_FLAGS, open_dir, open_error};
 use crate::source::directory::CacheEntry;
 use crate::source::directory::{CacheFileAccess, link_error};
 
-pub(in crate::source::directory) fn create_dir(parent: &File, name: &str) -> io::Result<File> {
-    match mkdirat(parent, name, Mode::RWXU) {
+pub(in crate::source::directory) fn create_dir(
+    parent: &File,
+    name: &str,
+    authored: bool,
+) -> io::Result<File> {
+    let mode = if authored {
+        Mode::RWXU | Mode::RWXG | Mode::RWXO
+    } else {
+        Mode::RWXU
+    };
+    match mkdirat(parent, name, mode) {
         Ok(()) | Err(rustix::io::Errno::EXIST) => open_dir(parent, name, true),
         Err(error) => Err(open_error(error)),
     }

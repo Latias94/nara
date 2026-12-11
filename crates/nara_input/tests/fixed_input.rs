@@ -125,6 +125,51 @@ fn send(app: &mut App, samples: impl IntoIterator<Item = InputEdgeKind>) {
     }
 }
 
+#[test]
+fn fixed_axis_replays_mouse_motion_before_the_later_gamepad_sample() {
+    let mut app = fixture();
+    send(
+        &mut app,
+        [
+            InputEdgeKind::MouseMotion {
+                pointer: POINTER,
+                delta: Vec2::new(0.25, 0.0),
+            },
+            InputEdgeKind::Gamepad {
+                gamepad: 1,
+                kind: GamepadInputKind::Axis {
+                    axis: GamepadAxis::LeftStickX,
+                    value: AxisValue::new(1.0).unwrap(),
+                },
+            },
+        ],
+    );
+    app.update_with_delta(STEP).unwrap();
+    let tick = &app.world().resource::<Seen>().0[0];
+    let edges: Vec<_> = tick
+        .edges
+        .iter()
+        .filter(|edge| edge.action.as_str() == "steer")
+        .map(|edge| (edge.binding, edge.phase, edge.value))
+        .collect();
+    assert_eq!(
+        edges,
+        [
+            (
+                Some(InputBinding::MouseMotionAxis(MouseAxis::X)),
+                ActionPhase::Started,
+                nara_input::ActionValue::Axis(AxisValue::new(0.25).unwrap())
+            ),
+            (
+                Some(InputBinding::GamepadAxis(GamepadAxis::LeftStickX.code())),
+                ActionPhase::Changed,
+                nara_input::ActionValue::Axis(AxisValue::new(1.0).unwrap())
+            ),
+        ]
+    );
+    assert_eq!(tick.steer, 1.0);
+}
+
 fn drive(app: &mut App, catch_up: bool) {
     let axis = |value| InputEdgeKind::Gamepad {
         gamepad: 1,

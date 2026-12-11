@@ -67,6 +67,13 @@ struct PendingFixedInput {
 #[derive(Debug)]
 enum PendingEvent {
     Edge(ActionEdge),
+    Continuous {
+        key: ActionKey,
+        kind: ActionValueKind,
+        before: ActionTotals,
+        after: ActionTotals,
+        binding: Option<InputBinding>,
+    },
     Relative {
         key: ActionKey,
         control: Control,
@@ -94,12 +101,19 @@ impl PendingFixedInput {
     fn record(
         &mut self,
         key: &ActionKey,
-        before: ActionValue,
-        value: ActionValue,
+        kind: ActionValueKind,
+        before: ActionTotals,
+        after: ActionTotals,
         binding: Option<InputBinding>,
     ) {
-        if let Some(edge) = action_edge(key, before, value, binding) {
-            self.push(PendingEvent::Edge(edge));
+        if before.sum != after.sum || before.active != after.active {
+            self.push(PendingEvent::Continuous {
+                key: key.clone(),
+                kind,
+                before,
+                after,
+                binding,
+            });
         }
     }
 
@@ -238,11 +252,41 @@ impl ActionState {
                 (held.value.kind(), totals, scripted && held.visible),
             );
         }
+        // Restore the continuous sums from before the first event for each action.
+        // Keep hold progress from the end of the tick.
+        for event in events.iter().rev() {
+            if let PendingEvent::Continuous {
+                key, kind, before, ..
+            } = event
+            {
+                let (kind_at_start, totals, _) = actions
+                    .entry(key.clone())
+                    .or_insert_with(|| (*kind, ActionTotals::default(), false));
+                *kind_at_start = *kind;
+                totals.sum = before.sum;
+                totals.active = before.active;
+            }
+        }
         let mut relative = RelativeTotals::default();
         for event in &events {
             let (key, value, binding) = match event {
                 PendingEvent::Edge(edge) => {
                     edges.push(edge.clone());
+                    continue;
+                }
+                PendingEvent::Continuous {
+                    key,
+                    kind,
+                    before,
+                    after,
+                    binding,
+                } => {
+                    let (current_kind, totals, _) =
+                        actions.get_mut(key).expect("continuous baseline");
+                    let previous = totals.value(*current_kind);
+                    *current_kind = *kind;
+                    totals.replace_totals(*before, *after);
+                    record(&mut edges, key, previous, totals.value(*kind), *binding);
                     continue;
                 }
                 PendingEvent::Relative {
@@ -588,7 +632,7 @@ struct HeldAction {
     context: Weak<()>,
     contributions: BTreeMap<Control, Contribution>,
     #[cfg(feature = "replay")]
-    continuous_value: ActionValue,
+    continuous: ActionTotals,
 }
 
 impl HeldAction {
@@ -601,7 +645,7 @@ impl HeldAction {
             context,
             contributions: BTreeMap::new(),
             #[cfg(feature = "replay")]
-            continuous_value: value,
+            continuous: ActionTotals::default(),
         }
     }
 
@@ -626,11 +670,11 @@ impl HeldAction {
 
         #[cfg(feature = "replay")]
         {
-            let continuous = self.continuous_totals().value(kind);
+            let continuous = self.continuous_totals();
             if let Some(pending) = &mut edges.pending {
-                pending.record(key, self.continuous_value, continuous, binding);
+                pending.record(key, kind, self.continuous, continuous, binding);
             }
-            self.continuous_value = continuous;
+            self.continuous = continuous;
         }
     }
 
@@ -646,7 +690,7 @@ impl HeldAction {
     }
 }
 
-#[derive(Default)]
+#[derive(Debug, Default, Clone, Copy)]
 struct ActionTotals {
     sum: [f64; 2],
     active: usize,
@@ -669,6 +713,14 @@ impl ActionTotals {
         let next = Self::axes(next).to_array();
         for (sum, (prior, next)) in self.sum.iter_mut().zip(prior.into_iter().zip(next)) {
             *sum += f64::from(next) - f64::from(prior);
+        }
+    }
+
+    #[cfg(feature = "replay")]
+    fn replace_totals(&mut self, prior: Self, next: Self) {
+        self.active = self.active - prior.active + next.active;
+        for (sum, (prior, next)) in self.sum.iter_mut().zip(prior.sum.into_iter().zip(next.sum)) {
+            *sum += next - prior;
         }
     }
 
@@ -940,7 +992,13 @@ impl ActionState {
                 record(&mut self.edges.frame, key, held.value, neutral, None);
                 #[cfg(feature = "replay")]
                 if let Some(pending) = &mut self.edges.pending {
-                    pending.record(key, held.continuous_value, neutral, None);
+                    pending.record(
+                        key,
+                        neutral.kind(),
+                        held.continuous,
+                        ActionTotals::default(),
+                        None,
+                    );
                 }
                 return false;
             };

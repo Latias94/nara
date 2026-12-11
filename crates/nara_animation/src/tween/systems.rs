@@ -205,6 +205,8 @@ struct SequencePeriod {
 
 impl SequencePeriod {
     fn detect(world: &World, seq: &TweenSequence) -> Option<Self> {
+        #[cfg(test)]
+        PERIOD_DETECTIONS.with(|count| count.set(count.get() + 1));
         let passes = match seq.repeat {
             TweenRepeat::Once
             | TweenRepeat::Loop(Some(0 | 1))
@@ -290,7 +292,7 @@ pub(super) fn advance_tween_sequences(
             continue;
         }
         let mut remaining = delta.saturating_add(seq.pending_delta);
-        let period = SequencePeriod::detect(world, seq);
+        let mut period = None;
         let first = if seq.reverse {
             seq.steps.len().saturating_sub(1)
         } else {
@@ -397,6 +399,17 @@ pub(super) fn advance_tween_sequences(
                 )
             };
             let applied = tracks.apply(world, entity, progress);
+            if matches!(applied, Ok(true))
+                && step_finished
+                && remaining > consumed
+                && period.is_none()
+            {
+                period = Some(
+                    world
+                        .get::<TweenSequence>(entity)
+                        .and_then(|seq| SequencePeriod::detect(world, seq)),
+                );
+            }
             let Some(mut seq) = world.get_mut::<TweenSequence>(entity) else {
                 break;
             };
@@ -452,7 +465,7 @@ pub(super) fn advance_tween_sequences(
                     seq.current = if seq.reverse { seq.steps.len() - 1 } else { 0 };
                     let current = seq.current;
                     seq.steps[current].restart();
-                    if let Some(period) = &period {
+                    if let Some(Some(period)) = &period {
                         let passes = sampled_passes.map_or(0, |passes| passes + 1);
                         if passes == period.passes {
                             period.skip(&mut seq, &mut remaining);
@@ -474,6 +487,11 @@ pub(super) fn advance_tween_sequences(
             }
         }
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    static PERIOD_DETECTIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[cfg(test)]
