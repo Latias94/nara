@@ -7,7 +7,9 @@ use nara_ecs::{
 use nara_ecs::{Component, Entity};
 #[cfg(feature = "physics")]
 use nara_physics3d::{Collider3d, PhysicsPose3d, PhysicsQueryFilter3d, PhysicsWorld3d};
-use nara_render_data::{SpringArm3d, SpringArmSweep3d};
+use nara_render_data::SpringArm3d;
+#[cfg(feature = "physics")]
+use nara_render_data::SpringArmSweep3d;
 use nara_scene::spatial::Transform3d;
 
 use super::{damping_weight, view_rotation};

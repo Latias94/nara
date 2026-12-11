@@ -55,10 +55,20 @@ pub fn bind(
             if !used.insert(entity) {
                 return Err("the same authored camera was selected more than once".into());
             }
-            if dimension == ViewDimension::TwoD
-                && let Some(mut source) = world.get_mut::<Camera2dSource>(entity)
-            {
-                source.active = true;
+            if dimension == ViewDimension::TwoD {
+                if let Some(mut source) = world.get_mut::<Camera2dSource>(entity) {
+                    source.active = true;
+                }
+                if let Some(mut camera) = world.get_mut::<Camera2d>(entity) {
+                    camera.enabled = true;
+                }
+            } else {
+                if let Some(mut source) = world.get_mut::<Camera3dSource>(entity) {
+                    source.enabled = true;
+                }
+                if let Some(mut camera) = world.get_mut::<Camera3d>(entity) {
+                    camera.enabled = true;
+                }
             }
             Some((entity, dimension))
         } else {

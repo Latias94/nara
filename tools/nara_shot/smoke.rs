@@ -221,9 +221,11 @@ fn captures_authored_lightmaps_on_meshes_and_model_ancestors() {
             && direct[3] == 255,
         "{direct:?}"
     );
+    // Default 3D AgX tone mapping desaturates bright linear blue `(0, 0, 1.5)` to ~`[97, 97, 226]`.
     assert!(
         inherited[2] >= 200
-            && inherited[2].saturating_sub(inherited[0].max(inherited[1])) >= 150
+            && inherited[2].saturating_sub(inherited[0].max(inherited[1])) >= 120
+            && inherited[2] >= inherited[0].max(inherited[1]).saturating_mul(2)
             && inherited[3] == 255,
         "{inherited:?}"
     );

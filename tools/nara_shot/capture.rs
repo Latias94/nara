@@ -756,12 +756,12 @@ mod tests {
         let expected_eye = Vec3::new(3.0, 2.0, -1.0);
         let socket_pose = world.get::<GlobalTransform3d>(shot).unwrap();
         assert!(socket_pose.translation().abs_diff_eq(expected_eye, 1e-5));
-        assert_eq!(
+        assert!(
             world
                 .get::<GlobalTransform3d>(physical_camera)
                 .unwrap()
-                .translation(),
-            physical_eye
+                .translation()
+                .abs_diff_eq(expected_eye, 1e-5)
         );
         let view = world
             .resource::<ExtractedViews>()
