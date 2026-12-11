@@ -1,0 +1,312 @@
+use std::borrow::Cow;
+
+use nara_asset::image::AddressMode;
+
+use crate::shader::builtin::{IBL_ATMOSPHERIC_PROJECT, IBL_BAKE};
+
+use super::{
+    atlas::{copy_slot, storage_slot},
+    *,
+};
+
+pub(super) struct Baker {
+    project_hdr: BakePass,
+    project_ldr: BakePass,
+    project_atmospheric: Option<BakePass>,
+    downsample: BakePass,
+    diffuse: BakePass,
+    prefilter: BakePass,
+    pub(super) project_capture: Option<BakePass>,
+}
+
+impl Baker {
+    pub(super) fn new(device: &wgpu::Device) -> Self {
+        let shader = bake_shader(device);
+        let pass = |name| BakePass::new(device, &shader, name);
+        Self {
+            project_hdr: pass("project_hdr"),
+            project_ldr: pass("project_ldr"),
+            project_atmospheric: None,
+            downsample: pass("downsample_radiance"),
+            diffuse: pass("project_diffuse"),
+            prefilter: pass("prefilter_specular"),
+            project_capture: None,
+        }
+    }
+
+    pub(super) fn bake(
+        &mut self,
+        context: &mut RenderPassContext<'_>,
+        source: IblSource<'_>,
+        sampler: &wgpu::Sampler,
+        radiance: &wgpu::Texture,
+        (specular, maps): (&wgpu::Texture, &EnvironmentViews),
+    ) -> Result<(), WgpuRenderError> {
+        let base = storage_view(radiance, wgpu::TextureViewDimension::D2Array, 0);
+        match source {
+            IblSource::Hdr(map) => {
+                let hdr = upload_hdr(context, map)?;
+                self.project_hdr.record(
+                    context,
+                    square(CUBE_SIZE, CUBE_LAYERS),
+                    &[texture_entry(0, &base), texture_entry(1, &hdr)],
+                );
+            }
+            IblSource::Ldr(image) => {
+                let ldr = context.sampled_image(image)?;
+                let wrap = context.image_sampler(SamplerDescriptor {
+                    address_mode_u: AddressMode::Repeat,
+                    ..SamplerDescriptor::LINEAR_CLAMP
+                });
+                self.project_ldr.record(
+                    context,
+                    square(CUBE_SIZE, CUBE_LAYERS),
+                    &[
+                        texture_entry(0, &base),
+                        texture_entry(2, &ldr),
+                        sampler_entry(4, &wrap),
+                    ],
+                );
+            }
+            IblSource::Atmospheric(sky) => {
+                let uniform = context.upload_buffer(
+                    "nara_ibl_atmosphere",
+                    wgpu::BufferUsages::UNIFORM,
+                    bytemuck::bytes_of(&sky.params),
+                )?;
+                let project = self.project_atmospheric.get_or_insert_with(|| {
+                    let device = context.device;
+                    let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                        label: Some("nara_ibl_atmospheric_project"),
+                        source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(IBL_ATMOSPHERIC_PROJECT)),
+                    });
+                    BakePass::new(device, &shader, "project_atmospheric_sky")
+                });
+                project.record(
+                    context,
+                    square(CUBE_SIZE, CUBE_LAYERS),
+                    &[texture_entry(0, &base), buffer_entry(7, &uniform)],
+                );
+            }
+        }
+        self.downsample(context, radiance, sampler);
+        let source = cube_view(radiance, 0, None);
+        self.diffuse.record(
+            context,
+            wgpu::Extent3d {
+                width: 8,
+                height: IRRADIANCE_TERMS.div_ceil(8),
+                depth_or_array_layers: 1,
+            },
+            &[
+                texture_entry(3, &source),
+                sampler_entry(4, sampler),
+                buffer_entry(6, &maps.irradiance),
+            ],
+        );
+
+        self.prefilter(context, radiance, specular, maps.slot, sampler);
+        Ok(())
+    }
+
+    pub(super) fn downsample(
+        &self,
+        context: &mut RenderPassContext<'_>,
+        radiance: &wgpu::Texture,
+        sampler: &wgpu::Sampler,
+    ) {
+        for mip in 1..CUBE_MIPS {
+            let source = cube_view(radiance, mip - 1, Some(1));
+            self.downsample
+                .record_cube(context, radiance, 0, mip, &source, sampler);
+        }
+    }
+
+    pub(super) fn prefilter(
+        &self,
+        context: &mut RenderPassContext<'_>,
+        radiance: &wgpu::Texture,
+        specular: &wgpu::Texture,
+        slot: u32,
+        sampler: &wgpu::Sampler,
+    ) {
+        context.encoder.copy_texture_to_texture(
+            radiance.as_image_copy(),
+            copy_slot(specular, slot, 0),
+            square(CUBE_SIZE, CUBE_LAYERS),
+        );
+        let source = cube_view(radiance, 0, None);
+        for mip in 1..CUBE_MIPS {
+            self.prefilter
+                .record_cube(context, specular, slot, mip, &source, sampler);
+        }
+    }
+}
+
+pub(super) fn bake_shader(device: &wgpu::Device) -> wgpu::ShaderModule {
+    device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("nara_ibl_bake"),
+        source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(IBL_BAKE)),
+    })
+}
+
+pub(super) fn bake_lut(context: &mut RenderPassContext<'_>) -> wgpu::Buffer {
+    let buffer = context.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("nara_ibl_brdf_lut"),
+        size: LUT_BYTES,
+        usage: wgpu::BufferUsages::STORAGE,
+        mapped_at_creation: false,
+    });
+    let shader = bake_shader(context.device);
+    BakePass::new(context.device, &shader, "integrate_brdf").record(
+        context,
+        square(LUT_SIZE, 1),
+        &[buffer_entry(5, &buffer)],
+    );
+    buffer
+}
+
+pub(super) struct BakePass {
+    pub(super) pipeline: wgpu::ComputePipeline,
+    pub(super) layout: wgpu::BindGroupLayout,
+    label: &'static str,
+}
+
+impl BakePass {
+    pub(super) fn new(
+        device: &wgpu::Device,
+        shader: &wgpu::ShaderModule,
+        label: &'static str,
+    ) -> Self {
+        let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some(label),
+            layout: None,
+            module: shader,
+            entry_point: Some(label),
+            compilation_options: Default::default(),
+            cache: None,
+        });
+        let layout = pipeline.get_bind_group_layout(0);
+        Self {
+            pipeline,
+            layout,
+            label,
+        }
+    }
+
+    fn record_cube(
+        &self,
+        context: &mut RenderPassContext<'_>,
+        target: &wgpu::Texture,
+        slot: u32,
+        mip: u32,
+        radiance: &wgpu::TextureView,
+        sampler: &wgpu::Sampler,
+    ) {
+        let output = storage_slot(target, slot, mip);
+        self.record(
+            context,
+            square(target.width() >> mip, CUBE_LAYERS),
+            &[
+                texture_entry(0, &output),
+                texture_entry(3, radiance),
+                sampler_entry(4, sampler),
+            ],
+        );
+    }
+
+    pub(super) fn record(
+        &self,
+        context: &mut RenderPassContext<'_>,
+        size: wgpu::Extent3d,
+        entries: &[wgpu::BindGroupEntry<'_>],
+    ) {
+        let bindings = context
+            .device
+            .create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some(self.label),
+                layout: &self.layout,
+                entries,
+            });
+        let mut pass = context
+            .encoder
+            .begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some(self.label),
+                ..Default::default()
+            });
+        pass.set_pipeline(&self.pipeline);
+        pass.set_bind_group(0, &bindings, &[]);
+        pass.dispatch_workgroups(
+            size.width.div_ceil(8),
+            size.height.div_ceil(8),
+            size.depth_or_array_layers,
+        );
+    }
+}
+
+fn upload_hdr(
+    context: &mut RenderPassContext<'_>,
+    map: &EnvironmentMap,
+) -> Result<wgpu::TextureView, WgpuRenderError> {
+    let extent = map.extent();
+    let layers = map.layers();
+    let limits = context.device.limits();
+    if extent.width.max(extent.height) > limits.max_texture_dimension_2d
+        || layers.len() as u32 > limits.max_texture_array_layers
+    {
+        return Err(WgpuRenderError::Capacity("HDR environment extent"));
+    }
+    let texture = context.create_texture(&wgpu::TextureDescriptor {
+        label: Some("nara_ibl_hdr_source"),
+        size: wgpu::Extent3d {
+            width: extent.width,
+            height: extent.height,
+            depth_or_array_layers: layers.len() as u32,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba32Float,
+        usage: SAMPLED | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    // Pack whole rows in bounded chunks so a large panorama needs no full-size RGBA CPU copy.
+    let width = extent.width as usize;
+    let rows_per_upload = (65_536 / width).min(extent.height as usize).max(1);
+    let chunk_size = width * rows_per_upload;
+    let mut rgba = Vec::with_capacity(chunk_size);
+    for (layer, pixels) in layers.iter().enumerate() {
+        for (chunk, pixels) in pixels.chunks(chunk_size).enumerate() {
+            rgba.clear();
+            rgba.extend(pixels.iter().map(|&[r, g, b]| [r, g, b, 1.0]));
+            let rows = (pixels.len() / width) as u32;
+            context.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &texture,
+                    origin: wgpu::Origin3d {
+                        x: 0,
+                        y: (chunk * rows_per_upload) as u32,
+                        z: layer as u32,
+                    },
+                    ..texture.as_image_copy()
+                },
+                bytemuck::cast_slice(&rgba),
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(extent.width * 16),
+                    rows_per_image: Some(rows),
+                },
+                wgpu::Extent3d {
+                    width: extent.width,
+                    height: rows,
+                    depth_or_array_layers: 1,
+                },
+            );
+        }
+    }
+    Ok(texture.create_view(&wgpu::TextureViewDescriptor {
+        dimension: Some(wgpu::TextureViewDimension::D2Array),
+        usage: Some(SAMPLED),
+        ..Default::default()
+    }))
+}

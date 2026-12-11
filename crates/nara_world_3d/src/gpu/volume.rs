@@ -1,0 +1,582 @@
+use std::{
+    collections::{HashMap, VecDeque},
+    sync::Weak,
+};
+
+use bytemuck::{Pod, Zeroable};
+use nara_core::{Mat4, Vec2, Vec3};
+use nara_ecs::World;
+use nara_render_3d::{RenderFeature3dPrepare, RenderFeature3dView};
+use nara_render_core::{
+    Extent2d, ExtractedView, RenderFramePacket, ViewDimension,
+    gpu::{PooledTextureDescriptor, WgpuRenderError},
+};
+use nara_render_data::{AtmosphericSky3d, DayNightSample, atmosphere3d::AtmosphereParams};
+
+use super::{
+    pipeline::{SurfacePipeline, compute_pipeline},
+    resources::{
+        buffer_layout, copy_uniform, sampler_entry, storage_image_layout, texture_entry,
+        texture_layout, uniform_buffer, uniform_entry,
+    },
+};
+
+#[derive(Default)]
+pub(crate) struct VolumeAtmospheres(HashMap<nara_render_core::RenderViewId, DayNightSample>);
+
+impl VolumeAtmospheres {
+    pub(crate) fn capture(&mut self, world: &World, frame: &RenderFramePacket, enabled: bool) {
+        self.0.clear();
+        if enabled {
+            self.0.extend(
+                frame
+                    .views()
+                    .iter()
+                    .filter(|view| view.dimension() == ViewDimension::ThreeD)
+                    .filter_map(|view| {
+                        let sky = world.get::<AtmosphericSky3d>(view.camera_entity)?;
+                        Some((view.id, AtmosphereParams::from(sky).day_night_sample(1.0)))
+                    }),
+            );
+        }
+    }
+
+    pub(crate) fn get(&self, view: &RenderFeature3dView<'_>) -> Option<&DayNightSample> {
+        self.0.get(&view.view.id)
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+pub(crate) struct VolumeView {
+    clip_to_relative: [[f32; 4]; 4],
+    relative_to_prev_clip: [[f32; 4]; 4],
+    viewport: [f32; 4],
+    scene_bounds: [f32; 4],
+    image_size: [u32; 4],
+    eye: [f32; 4],
+    forward: [f32; 4],
+    fog: [[f32; 4]; 5],
+    origin: [f32; 4],
+    depth_axis: [f32; 4],
+    reprojection: [f32; 4],
+    temporal: [u32; 4],
+}
+
+pub(crate) fn rebase_previous_raster_clip(
+    previous_relative: Mat4,
+    current_origin: Vec3,
+    previous_origin: Vec3,
+) -> Mat4 {
+    // Move the previous projection into the current relative space without forming an
+    // absolute world-space matrix or rounding the origin delta before projection.
+    let delta = current_origin.as_dvec3() - previous_origin.as_dvec3();
+    let translation = previous_relative.as_dmat4() * delta.extend(1.0);
+    Mat4::from_cols(
+        previous_relative.x_axis,
+        previous_relative.y_axis,
+        previous_relative.z_axis,
+        translation.as_vec4(),
+    )
+}
+
+impl VolumeView {
+    pub(crate) fn origin(view: &RenderFeature3dView<'_>) -> Vec3 {
+        view.raster_origin()
+    }
+
+    pub(crate) fn new(
+        view: &RenderFeature3dView<'_>,
+        extent: Extent2d,
+        distance_cap: f32,
+        temporal_blend: f32,
+    ) -> Self {
+        let vp = view.viewport;
+        let temporal = view.temporal;
+        let origin = Self::origin(view);
+        let relative_to_clip = view.raster_relative_world_to_clip;
+        let relative_to_prev_clip = rebase_previous_raster_clip(
+            view.prev_raster_relative_world_to_clip,
+            origin,
+            temporal.prev_origin,
+        );
+        let near_normal = |clip: Mat4| (clip.row(3) - clip.row(2)).truncate();
+        Self {
+            clip_to_relative: relative_to_clip.inverse().to_cols_array_2d(),
+            relative_to_prev_clip: relative_to_prev_clip.to_cols_array_2d(),
+            viewport: [
+                vp.physical_x as f32,
+                vp.physical_y as f32,
+                vp.physical_width as f32,
+                vp.physical_height as f32,
+            ],
+            scene_bounds: view.scene_color_bounds.to_array(),
+            image_size: [extent.width, extent.height, 0, 0],
+            eye: view.eye.to_array(),
+            forward: view.forward.extend(0.0).to_array(),
+            fog: view.fog_uniform,
+            origin: origin.extend(0.0).to_array(),
+            depth_axis: near_normal(relative_to_clip)
+                .normalize_or_zero()
+                .extend(0.0)
+                .to_array(),
+            reprojection: [
+                distance_cap,
+                temporal_blend,
+                near_normal(relative_to_prev_clip).length().recip(),
+                0.0,
+            ],
+            temporal: [temporal.frame_index, 0, 0, 0],
+        }
+    }
+
+    pub(crate) fn with_history(mut self, valid: bool) -> Self {
+        self.temporal[1] = valid.into();
+        self
+    }
+
+    /// Phase at the camera origin in a periodic density field under horizontal world wind.
+    pub(crate) fn advected_phase(
+        view: &RenderFeature3dView<'_>,
+        local_wind: Vec2,
+        local_elapsed: f64,
+        frequency: f64,
+        period: f64,
+    ) -> Vec2 {
+        let wind = view.wind.params;
+        let offset = view.temporal.world_xz_f64(Self::origin(view))
+            - local_wind.as_dvec2() * local_elapsed
+            - wind.direction.as_dvec2()
+                * (f64::from(wind.speed) * f64::from(view.wind.time_seconds));
+        let phase = offset * frequency;
+        Vec2::new(
+            phase.x.rem_euclid(period) as f32,
+            phase.y.rem_euclid(period) as f32,
+        )
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+pub(crate) struct VolumeWind {
+    tile: [f32; 4],
+    flow: [f32; 4],
+}
+
+impl VolumeWind {
+    pub(crate) fn new(view: &RenderFeature3dView<'_>) -> Self {
+        let wind = view.wind.params;
+        let time = f64::from(view.wind.time_seconds);
+        let tile_size = f64::from(wind.noise_scale);
+        let uv = VolumeView::advected_phase(view, Vec2::ZERO, 0.0, tile_size.recip(), 1.0);
+        let phase =
+            (time * f64::from(wind.gust_frequency)).rem_euclid(1.0) as f32 * std::f32::consts::TAU;
+        // The mean flow already advances the density phase. Bound the local backtrace to a
+        // fraction of the wind tile so the gust and curl warp stays stable over long runtimes.
+        let distance = (f64::from(wind.speed) * time).clamp(0.0, tile_size * 0.25) as f32;
+        Self {
+            tile: [
+                uv.x,
+                uv.y,
+                wind.noise_scale.recip(),
+                wind.gust_strength * phase.cos(),
+            ],
+            flow: [
+                wind.direction.x,
+                wind.direction.y,
+                distance,
+                wind.turbulence,
+            ],
+        }
+    }
+}
+
+pub(crate) fn volume_extent(view: &ExtractedView, scale: f32) -> Extent2d {
+    Extent2d {
+        width: (view.viewport.physical_width as f32 * scale)
+            .ceil()
+            .max(1.0) as u32,
+        height: (view.viewport.physical_height as f32 * scale)
+            .ceil()
+            .max(1.0) as u32,
+    }
+}
+
+pub(crate) fn volume_texture(view: &ExtractedView, scale: f32) -> PooledTextureDescriptor {
+    volume_descriptor(volume_extent(view, scale))
+}
+
+fn volume_descriptor(extent: Extent2d) -> PooledTextureDescriptor {
+    PooledTextureDescriptor {
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::STORAGE_BINDING,
+        ..PooledTextureDescriptor::target(extent, wgpu::TextureFormat::Rgba16Float)
+    }
+}
+
+pub(crate) struct VolumeInputs<'a> {
+    pub(crate) extent: Extent2d,
+    pub(crate) depth: &'a wgpu::TextureView,
+    pub(crate) source: &'a wgpu::TextureView,
+    pub(crate) sampler: &'a wgpu::Sampler,
+    pub(crate) weather: Option<&'a wgpu::TextureView>,
+    /// A repeat sampler for passes whose source sampler is a comparison sampler.
+    pub(crate) wind_sampler: Option<&'a wgpu::Sampler>,
+}
+
+struct VolumeBindings {
+    textures: [wgpu::TextureView; 8],
+    residency: [Option<Weak<()>>; 8],
+    raymarch: wgpu::BindGroup,
+    resolve: Option<wgpu::BindGroup>,
+    composite: wgpu::BindGroup,
+}
+
+pub(crate) struct VolumePass {
+    label: &'static str,
+    history_slot: &'static str,
+    geometry_slot: &'static str,
+    raymarch_layout: wgpu::BindGroupLayout,
+    resolve_layout: wgpu::BindGroupLayout,
+    raymarch: wgpu::ComputePipeline,
+    resolve: wgpu::ComputePipeline,
+    composite: SurfacePipeline,
+    uniform: wgpu::Buffer,
+    dummy_geometry: wgpu::TextureView,
+    bindings: VecDeque<VolumeBindings>,
+    draw: Option<wgpu::RenderPipeline>,
+}
+
+impl VolumePass {
+    pub(crate) fn new<T: Pod>(
+        gpu: &mut RenderFeature3dPrepare<'_, '_>,
+        label: &'static str,
+        shader: wgpu::ShaderModule,
+        blend: wgpu::BlendState,
+        slots: [&'static str; 2],
+        raymarch_inputs: &[wgpu::BindGroupLayoutEntry],
+    ) -> Self {
+        let device = gpu.device();
+        let compute = wgpu::ShaderStages::COMPUTE;
+        let fragment = wgpu::ShaderStages::FRAGMENT;
+        let depth = |stage| {
+            texture_layout(
+                1,
+                stage,
+                wgpu::TextureSampleType::Depth,
+                wgpu::TextureViewDimension::D2,
+            )
+        };
+        let sampled = |binding, stage| {
+            texture_layout(
+                binding,
+                stage,
+                wgpu::TextureSampleType::Float { filterable: false },
+                wgpu::TextureViewDimension::D2,
+            )
+        };
+        let uniform = |visibility| wgpu::BindGroupLayoutEntry {
+            visibility,
+            ..buffer_layout(0, wgpu::BufferBindingType::Uniform)
+        };
+        let pipeline = |entry, entries| {
+            let bindings = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some(entry),
+                entries,
+            });
+            let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some(entry),
+                bind_group_layouts: &[Some(&bindings)],
+                immediate_size: 0,
+            });
+            (
+                compute_pipeline(device, &shader, Some(&layout), entry),
+                bindings,
+            )
+        };
+        let mut raymarch_entries = vec![
+            uniform(compute),
+            depth(compute),
+            storage_image_layout(3),
+            storage_image_layout(6),
+            texture_layout(
+                12,
+                compute,
+                wgpu::TextureSampleType::Float { filterable: true },
+                wgpu::TextureViewDimension::D2,
+            ),
+        ];
+        raymarch_entries.extend_from_slice(raymarch_inputs);
+        let (raymarch, raymarch_layout) = pipeline("raymarch", &raymarch_entries);
+        let (resolve, resolve_layout) = pipeline(
+            "resolve_history",
+            &[
+                uniform(compute),
+                depth(compute),
+                sampled(2, compute),
+                storage_image_layout(3),
+                sampled(7, compute),
+                sampled(8, compute),
+                sampled(9, compute),
+            ],
+        );
+        let dummy_geometry = gpu
+            .create_texture(&wgpu::TextureDescriptor {
+                label: Some("nara_volume_fallback_geometry"),
+                size: wgpu::Extent3d {
+                    width: 1,
+                    height: 1,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba16Float,
+                usage: wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            })
+            .create_view(&Default::default());
+        Self {
+            label,
+            history_slot: slots[0],
+            geometry_slot: slots[1],
+            raymarch_layout,
+            resolve_layout,
+            raymarch,
+            resolve,
+            composite: SurfacePipeline::with_blend(
+                device,
+                label,
+                shader,
+                &[uniform(fragment), depth(fragment), sampled(2, fragment)],
+                Some(blend),
+                None,
+            ),
+            uniform: uniform_buffer::<T>(gpu, label),
+            dummy_geometry,
+            bindings: VecDeque::new(),
+            draw: None,
+        }
+    }
+
+    pub(crate) fn uniform(&self) -> &wgpu::Buffer {
+        &self.uniform
+    }
+
+    pub(crate) fn clear_draw(&mut self) {
+        self.draw = None;
+    }
+
+    pub(crate) fn prune_bindings(&mut self, enabled: bool) {
+        self.clear_draw();
+        self.bindings.retain(|entry| {
+            enabled
+                && entry
+                    .residency
+                    .iter()
+                    .flatten()
+                    .all(|token| token.strong_count() != 0)
+        });
+    }
+
+    pub(crate) fn prepare<T: Pod>(
+        &mut self,
+        view: &RenderFeature3dView<'_>,
+        gpu: &mut RenderFeature3dPrepare<'_, '_>,
+        input: VolumeInputs<'_>,
+        uniform: impl FnOnce(bool) -> T,
+    ) -> Result<(), WgpuRenderError> {
+        let device = gpu.device();
+        let raw = gpu.scratch_texture().ok_or(WgpuRenderError::InvalidTarget(
+            "volume requires graph scratch",
+        ))?;
+        let raw_residency = gpu.scratch_residency();
+        let descriptor = volume_descriptor(input.extent);
+        let mut acquire = |slot| match gpu.acquire_persistent_texture(
+            view.view.id,
+            slot,
+            descriptor,
+            view.temporal.history_reset,
+        ) {
+            Ok(pair) => Ok(Some((
+                pair.current.clone(),
+                pair.prev.cloned(),
+                pair.current_residency,
+                pair.prev_residency,
+                pair.history_valid,
+            ))),
+            Err(WgpuRenderError::TargetsBusy) => Ok(None),
+            Err(error) => Err(error),
+        };
+        let color_pair = acquire(self.history_slot)?;
+        let geometry_pair = if color_pair.is_some() {
+            acquire(self.geometry_slot)?
+        } else {
+            None
+        };
+        let temporal_active = color_pair.is_some() && geometry_pair.is_some();
+        let (
+            current,
+            previous,
+            current_token,
+            previous_token,
+            geometry,
+            prev_geometry,
+            geometry_token,
+            prev_geometry_token,
+            history_valid,
+        ) = match (color_pair, geometry_pair) {
+            (
+                Some((current, previous, current_token, previous_token, color_valid)),
+                Some((geometry, prev_geometry, geometry_token, prev_geometry_token, geo_valid)),
+            ) => (
+                current,
+                previous,
+                Some(current_token),
+                previous_token,
+                geometry,
+                prev_geometry,
+                Some(geometry_token),
+                prev_geometry_token,
+                color_valid && geo_valid && !view.temporal.history_reset,
+            ),
+            _ => (
+                raw.clone(),
+                None,
+                raw_residency.clone(),
+                None,
+                self.dummy_geometry.clone(),
+                None,
+                None,
+                None,
+                false,
+            ),
+        };
+        let textures = [
+            input.depth,
+            input.source,
+            raw,
+            &current,
+            previous.as_ref().unwrap_or(raw),
+            &geometry,
+            prev_geometry.as_ref().unwrap_or(&geometry),
+            view.wind.noise,
+        ];
+        let residency = [
+            view.opaque_depth_residency.clone(),
+            view.shadow_cascades_residency.clone(),
+            raw_residency,
+            current_token,
+            previous_token,
+            geometry_token,
+            prev_geometry_token,
+            Some(view.wind.noise_residency.clone()),
+        ];
+        self.prune_bindings(true);
+        let bindings = self
+            .bindings
+            .iter()
+            .position(|entry| {
+                entry.textures.iter().eq(textures)
+                    && entry
+                        .residency
+                        .iter()
+                        .zip(&residency)
+                        .all(|(a, b)| match (a, b) {
+                            (Some(a), Some(b)) => a.ptr_eq(b),
+                            (None, None) => true,
+                            _ => false,
+                        })
+            })
+            .and_then(|index| self.bindings.remove(index))
+            .unwrap_or_else(|| {
+                let group = |layout: &wgpu::BindGroupLayout,
+                             entries: &[wgpu::BindGroupEntry<'_>]| {
+                    device.create_bind_group(&wgpu::BindGroupDescriptor {
+                        label: Some(self.label),
+                        layout,
+                        entries,
+                    })
+                };
+                let mut raymarch = vec![
+                    uniform_entry::<T>(&self.uniform, 0),
+                    texture_entry(1, input.depth),
+                    texture_entry(3, raw),
+                    texture_entry(4, input.source),
+                    sampler_entry(5, input.sampler),
+                    texture_entry(6, &geometry),
+                    texture_entry(12, view.wind.noise),
+                ];
+                if let Some(weather) = input.weather {
+                    raymarch.push(texture_entry(11, weather));
+                }
+                if let Some(sampler) = input.wind_sampler {
+                    raymarch.push(sampler_entry(13, sampler));
+                }
+                VolumeBindings {
+                    textures: textures.map(Clone::clone),
+                    residency,
+                    raymarch: group(&self.raymarch_layout, &raymarch),
+                    resolve: if temporal_active {
+                        Some(group(
+                            &self.resolve_layout,
+                            &[
+                                uniform_entry::<T>(&self.uniform, 0),
+                                texture_entry(1, input.depth),
+                                texture_entry(2, raw),
+                                texture_entry(3, &current),
+                                texture_entry(7, &geometry),
+                                texture_entry(8, textures[4]),
+                                texture_entry(9, textures[6]),
+                            ],
+                        ))
+                    } else {
+                        None
+                    },
+                    composite: group(
+                        &self.composite.bindings,
+                        &[
+                            uniform_entry::<T>(&self.uniform, 0),
+                            texture_entry(1, input.depth),
+                            texture_entry(2, &current),
+                        ],
+                    ),
+                }
+            });
+        copy_uniform(gpu, self.label, &self.uniform, &uniform(history_valid))?;
+        let dispatch = |gpu: &mut RenderFeature3dPrepare<'_, '_>,
+                        pipeline: &wgpu::ComputePipeline,
+                        group: &wgpu::BindGroup| {
+            let mut pass = gpu.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some(self.label),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(pipeline);
+            pass.set_bind_group(0, group, &[]);
+            pass.dispatch_workgroups(
+                input.extent.width.div_ceil(8),
+                input.extent.height.div_ceil(8),
+                1,
+            );
+        };
+        dispatch(gpu, &self.raymarch, &bindings.raymarch);
+        if let Some(resolve_group) = &bindings.resolve {
+            dispatch(gpu, &self.resolve, resolve_group);
+        }
+        const MAX_BINDINGS: usize = 64;
+        if self.bindings.len() == MAX_BINDINGS {
+            self.bindings.pop_front();
+        }
+        self.bindings.push_back(bindings);
+        self.draw = Some(self.composite.pipeline(device, self.label, view.into()));
+        gpu.record_draw_calls(1);
+        Ok(())
+    }
+
+    pub(crate) fn record(&self, pass: &mut wgpu::RenderPass<'_>) {
+        if let (Some(pipeline), Some(bindings)) = (&self.draw, self.bindings.back()) {
+            pass.set_pipeline(pipeline);
+            pass.set_bind_group(0, &bindings.composite, &[]);
+            pass.draw(0..3, 0..1);
+        }
+    }
+}

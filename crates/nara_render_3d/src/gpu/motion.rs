@@ -18,7 +18,8 @@ use nara_render_core::{
 use crate::{CameraShading3d, MsaaSamples, ViewJitter3d, ViewTemporalContext, WorldWind3d};
 
 use super::{
-    DeviceData, DrawBatch, DrawPass, MeshKey, ViewDraws, ViewRecord,
+    DeviceData, DrawPass, MeshKey, ViewDraws, ViewRecord,
+    batch::DrawBatch,
     custom_bindings::PreparedResourceKey,
     frame::{Binding, append, append_storage, nonempty},
     instances::{DrawData, InstanceTable},

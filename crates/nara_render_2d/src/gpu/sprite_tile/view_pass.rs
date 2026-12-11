@@ -1,0 +1,710 @@
+use std::sync::Arc;
+
+use nara_app::VirtualTime;
+use nara_asset::Handle;
+use nara_ecs::World;
+use nara_render_core::{
+    Color, Extent2d, ExtractedView, RenderFramePacket, RenderImage2d, RenderPresentationStamp,
+    RenderTarget, ViewLoadOp,
+    gpu::{
+        GpuContext, GraphPass, PooledTextureDescriptor, RenderPassContext, RenderPresentationHook,
+        RenderViewPass, ViewGraph, WgpuRenderError,
+    },
+    graph::PassId,
+};
+use nara_window::WindowId;
+
+use crate::{
+    lighting::LightingSources,
+    material::AlphaMode2d,
+    sprite_render::{
+        batching::SpriteBatches,
+        presentation::{PresentedPick2d, PresentedSpritePicks2d, PresentedTarget2d},
+    },
+};
+
+use super::super::lighting::{LightingLayers, SOURCE_FORMAT, ShadowGrid, ShadowViews};
+use super::{
+    Draw, DrawOwners, DrawPosition, DrawSource, GeometryQueue, MaterialDrawDiagnostics2d,
+    NativeScene, ParticleDevice, SpriteTilePass, ViewLighting,
+    canvas::{CanvasComposite, MAX_CANVAS_GROUP_DEPTH, STENCIL_FORMAT},
+    draw::{RasterClip, draw_list},
+    pick_key,
+};
+
+const SPRITES: u8 = 0;
+const SPRITE_LAYER: u8 = 1;
+const LIGHTING: u8 = 2;
+const UNLIT_LAYER: u8 = 3;
+const CLEAR_VIEWPORT: u8 = 4;
+const CANVAS: u8 = 5;
+
+impl RenderViewPass for SpriteTilePass {
+    fn prepare_device(&mut self, gpu: &GpuContext) {
+        NativeScene::get(self.native.get_mut(), gpu, self.frame);
+    }
+
+    fn begin_frame_extraction(
+        &mut self,
+        world: &World,
+        frames: &[&RenderFramePacket],
+        complete: bool,
+    ) {
+        self.planning = true;
+        self.planned_lighting.clear();
+        if let Some(native) = self.native.get_mut() {
+            native.materials.retain(world, frames, complete, self.frame);
+            native.tiles.prune_hidden(world);
+            self.particle_device.attach(world, &native.gpu);
+        }
+    }
+
+    fn finish_frame_extraction(&mut self, submitted: bool) {
+        self.particle_simulation.finish(submitted);
+        if !self.auxiliary.particles.is_empty() {
+            self.clear_prepared();
+            self.auxiliary.particles.clear();
+        }
+    }
+
+    fn finish_unpresented_target(&mut self, frame: &RenderFramePacket, submitted: bool) {
+        if !submitted {
+            self.particle_simulation.discard_target(frame);
+        }
+    }
+
+    fn on_removed(&mut self) {
+        self.clear_caches();
+    }
+
+    fn begin_frame(&mut self) {
+        self.planning = false;
+        self.frame = self.frame.saturating_add(1);
+        self.lighting.begin_frame();
+        self.clear_capture();
+        if let Some(native) = self.native.get_mut() {
+            native.frame = self.frame;
+            native.pipelines.prune(self.frame);
+            native.tiles.prune(self.frame);
+            native.meshes.prune(self.frame);
+            native.palettes.prune(self.frame);
+            native.multi_meshes.prune(self.frame);
+            native.multi_mesh_uniforms.prune(self.frame);
+            native.textures.prune(self.frame);
+            native.uniforms.prune(self.frame);
+            if let Some(canvas) = &mut native.canvas {
+                canvas.prune(self.frame);
+            }
+        }
+    }
+
+    fn abort_frame(&mut self) {
+        self.particle_simulation.finish(false);
+        self.clear_capture();
+        self.planned_lighting.clear();
+        self.lighting.abort_frame();
+    }
+
+    fn prepare(&mut self, world: &World, frame: &RenderFramePacket) {
+        self.diagnostics = world
+            .get_resource::<MaterialDrawDiagnostics2d>()
+            .cloned()
+            .unwrap_or_default();
+        self.capture_picks = world.contains_resource::<PresentedSpritePicks2d>();
+        let batches = world.get_resource::<SpriteBatches>();
+        self.sprites = batches.map_or_else(SpriteBatches::default, |batches| {
+            batches.for_packet(world, frame)
+        });
+        self.canvas.capture(world, frame, &self.sprites);
+        self.particle_time = frame
+            .captured_time()
+            .map(|captured| captured.virtual_time())
+            .or_else(|| world.get_resource::<VirtualTime>().copied())
+            .unwrap_or_default();
+        {
+            let particles = self.particle_device.prepared();
+            self.particle_error = particles
+                .as_ref()
+                .and_then(|particles| particles.error.clone());
+            self.auxiliary.capture(
+                world,
+                frame,
+                &self.sprites,
+                &mut self.canvas,
+                particles
+                    .as_ref()
+                    .map_or(&[], |particles| particles.emitters.as_slice()),
+            );
+        }
+        self.custom_batches.clear();
+        self.custom_batches
+            .resize_with(frame.views().len(), Vec::new);
+        let stamp = frame.presentation_stamp();
+        let key = (frame.target().logical_id(), stamp.extracted());
+        let frozen = (!self.planning)
+            .then(|| self.planned_lighting.remove(&key))
+            .flatten();
+        let capture_lighting = frozen.is_none();
+        self.view_lighting =
+            frozen.unwrap_or_else(|| vec![ViewLighting::default(); frame.views().len()]);
+        for (index, lighting) in self.view_lighting.iter_mut().enumerate() {
+            let canvas = self.canvas.get(index);
+            lighting.canvas = canvas.is_some();
+            lighting.stencil = canvas.is_some_and(|canvas| canvas.stencil);
+        }
+        for (index, batch) in self.sprites.as_slice().iter().enumerate() {
+            if let Some(view) = frame.local_view_index(batch.view_index)
+                && self
+                    .canvas
+                    .sprite_runs(
+                        view,
+                        &self.sprites,
+                        DrawPosition(index, 0),
+                        batch.instances.len(),
+                    )
+                    .next()
+                    .is_some()
+            {
+                if capture_lighting {
+                    let lighting = &mut self.view_lighting[view];
+                    lighting.has_lit |= !batch.unlit;
+                    lighting.has_unlit |= batch.unlit;
+                    lighting.has_normal_maps |= batch.normal_candidate();
+                    lighting.has_additive |= batch.material.alpha_mode == AlphaMode2d::Additive;
+                }
+                if batch.material_extension.is_some() {
+                    self.custom_batches[view].push(index);
+                }
+            }
+        }
+        if capture_lighting {
+            for (index, lighting) in self.view_lighting.iter_mut().enumerate() {
+                for mesh in self.auxiliary.for_view(index) {
+                    lighting.has_lit |= !mesh.unlit;
+                    lighting.has_unlit |= mesh.unlit;
+                    lighting.has_additive |= mesh.alpha_mode == AlphaMode2d::Additive;
+                    lighting.has_normal_maps |= mesh.normal_candidate;
+                }
+            }
+        }
+        if (self.planning || stamp.submission_id.is_some())
+            && self
+                .custom_batches
+                .iter()
+                .any(|batches| !batches.is_empty())
+        {
+            self.draw_owners = DrawOwners::capture(&self.sprites, frame);
+        }
+        if capture_lighting && self.view_lighting.iter().any(|lighting| lighting.has_lit) {
+            let sources = LightingSources::capture(world);
+            for (view, lighting) in frame.views().iter().zip(&mut self.view_lighting) {
+                if lighting.has_lit {
+                    lighting.snapshot = sources.for_view(world, view);
+                }
+            }
+        }
+        self.shadow_extent = frame
+            .views()
+            .iter()
+            .zip(&self.view_lighting)
+            .filter_map(|(view, lighting)| lighting.shadow_grid(view).map(|grid| grid.extent))
+            .reduce(|a, b| Extent2d {
+                width: a.width.max(b.width),
+                height: a.height.max(b.height),
+            });
+        if self.planning {
+            self.planned_lighting
+                .insert(key, self.view_lighting.clone());
+        }
+        self.clear_prepared();
+    }
+
+    fn needs_hdr(&self) -> bool {
+        self.view_lighting
+            .iter()
+            .any(|lighting| lighting.snapshot.is_some())
+    }
+
+    fn requires_linear_scene(&self) -> bool {
+        self.needs_hdr() || self.canvas.has_groups()
+    }
+
+    fn plan(&self, graph: &mut ViewGraph<'_>, view: &ExtractedView) -> Result<(), WgpuRenderError> {
+        if let Some(error) = &self.particle_error {
+            return Err(error.clone());
+        }
+        let previous = graph.scene_color();
+        let seed_prior = matches!(view.load, ViewLoadOp::Load)
+            || (matches!(view.load, ViewLoadOp::ClearViewport(_)) && graph.view_index() > 0);
+        let (load, base_color) = if matches!(view.load, ViewLoadOp::ClearViewport(_)) {
+            let cleared = graph.next_version(previous);
+            let reads = seed_prior.then_some(previous);
+            graph.add_pass(
+                PassId("nara.2d.clear_viewport"),
+                CLEAR_VIEWPORT,
+                reads.as_slice(),
+                &[cleared],
+            );
+            (true, cleared)
+        } else {
+            (matches!(view.load, ViewLoadOp::Load), previous)
+        };
+        let color = graph.next_version(base_color);
+        let lighting = &self.view_lighting[graph.view_index()];
+        self.stage_custom_pipelines(graph, view, lighting);
+        let mut shadows = Vec::new();
+        if lighting.shadow_grid(view).is_some()
+            && let Some(extent) = self.shadow_extent
+        {
+            let names = ["2d.shadow_distance", "2d.shadow_seed_a", "2d.shadow_seed_b"];
+            for (name, descriptor) in names.into_iter().zip(ShadowGrid::descriptors(extent)) {
+                let (resource, first) = graph.shared_transient(name, descriptor)?;
+                shadows.push(if first {
+                    resource
+                } else {
+                    graph.next_version(resource)
+                });
+            }
+        }
+        if let Some(canvas) = self.canvas.get(graph.view_index()) {
+            if canvas.depth > MAX_CANVAS_GROUP_DEPTH {
+                return Err(WgpuRenderError::Capacity(
+                    "2D canvas subtree exceeds the offscreen depth limit",
+                ));
+            }
+            let descriptor = PooledTextureDescriptor {
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                    | wgpu::TextureUsages::TEXTURE_BINDING,
+                ..PooledTextureDescriptor::target(graph.extent(), graph.format())
+            };
+            let mut writes = vec![color];
+            writes
+                .extend((0..canvas.depth).map(|_| graph.transient("2d.canvas_group", descriptor)));
+            if canvas.stencil {
+                let stencil = PooledTextureDescriptor {
+                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+                    ..PooledTextureDescriptor::target(graph.extent(), STENCIL_FORMAT)
+                };
+                writes.push(graph.transient("2d.clip_stencil", stencil));
+            }
+            writes.extend(shadows);
+            let prior = load.then_some(base_color);
+            graph.add_pass(PassId("nara.2d.canvas"), CANVAS, prior.as_slice(), &writes);
+        } else if lighting.snapshot.is_some() {
+            let descriptor = PooledTextureDescriptor {
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                    | wgpu::TextureUsages::TEXTURE_BINDING,
+                ..PooledTextureDescriptor::target(graph.extent(), SOURCE_FORMAT)
+            };
+            let layer = graph.transient("2d.light_layer", descriptor);
+            let mut sprite_writes = vec![layer];
+            let mut writes = vec![color];
+            // With normal maps the first sprite step builds the lighting field, and the
+            // pre-lit color replay and final composite both consume the same distance texture.
+            let shadow_read = if lighting.has_normal_maps {
+                sprite_writes.extend_from_slice(&shadows);
+                &shadows[..shadows.len().min(1)]
+            } else {
+                writes.extend_from_slice(&shadows);
+                &[]
+            };
+            graph.add_pass(PassId("nara.2d.sprites"), SPRITE_LAYER, &[], &sprite_writes);
+            let mut reads = vec![layer];
+            if lighting.is_mixed() {
+                let unlit = graph.transient("2d.unlit_layer", descriptor);
+                graph.add_pass(PassId("nara.2d.unlit"), UNLIT_LAYER, shadow_read, &[unlit]);
+                reads.push(unlit);
+            }
+            if load {
+                reads.push(base_color);
+            }
+            reads.extend_from_slice(shadow_read);
+            graph.add_pass(PassId("nara.2d.lighting"), LIGHTING, &reads, &writes);
+        } else {
+            let prior = load.then_some(base_color);
+            graph.add_pass(
+                PassId("nara.2d.sprites"),
+                SPRITES,
+                prior.as_slice(),
+                &[color],
+            );
+        }
+        graph.set_scene_color(color);
+        Ok(())
+    }
+
+    fn record(
+        &mut self,
+        ctx: &mut RenderPassContext<'_>,
+        view: &ExtractedView,
+        step: u8,
+        pass: GraphPass<'_>,
+    ) -> Result<(), WgpuRenderError> {
+        if ctx.target.view.texture().sample_count() != 1 {
+            return Err(WgpuRenderError::InvalidTarget(
+                "2D views require a single-sampled scene attachment",
+            ));
+        }
+        let index = ctx
+            .frame
+            .views()
+            .iter()
+            .position(|candidate| candidate.id == view.id)
+            .ok_or(WgpuRenderError::InvalidTarget(
+                "2D view does not belong to this frame",
+            ))?;
+        if step == CLEAR_VIEWPORT {
+            let ViewLoadOp::ClearViewport(clear_color) = view.load else {
+                return Err(WgpuRenderError::InvalidTarget(
+                    "2D viewport clear requires ViewLoadOp::ClearViewport",
+                ));
+            };
+            let viewport = view.viewport;
+            if viewport.extent().is_empty()
+                || u64::from(viewport.physical_x) + u64::from(viewport.physical_width)
+                    > u64::from(ctx.target.extent.width)
+                || u64::from(viewport.physical_y) + u64::from(viewport.physical_height)
+                    > u64::from(ctx.target.extent.height)
+            {
+                return Err(WgpuRenderError::InvalidTarget(
+                    "scene viewport is outside its attachment",
+                ));
+            }
+            let target = pass.write(0)?.target;
+            let preserve_outside = index > 0;
+            let mut scene = self.native.borrow_mut();
+            let native = NativeScene::get(&mut scene, ctx.gpu_context(), self.frame);
+            return native.clear_viewport_color(
+                ctx,
+                target,
+                viewport,
+                clear_color,
+                preserve_outside,
+            );
+        }
+        if step == LIGHTING {
+            let lighting = &self.view_lighting[index];
+            let snapshot = lighting
+                .snapshot
+                .as_ref()
+                .ok_or(WgpuRenderError::InvalidTarget(
+                    "2D lighting was not captured",
+                ))?;
+            let unlit = lighting
+                .is_mixed()
+                .then(|| pass.read(1).map(|read| read.target))
+                .transpose()?;
+            let mut layers = LightingLayers {
+                lit: pass.read(0)?.target,
+                unlit,
+                separate_alpha: lighting.has_additive,
+                shadow: None,
+            };
+            if lighting.has_normal_maps {
+                let prepared = self.prepared[index].lighting.as_ref().ok_or(
+                    WgpuRenderError::InvalidTarget("2D normal lighting was not prepared"),
+                )?;
+                return self
+                    .lighting
+                    .composite_prepared(ctx, view, &layers, prepared);
+            }
+            layers.shadow = shadow_views(lighting, view, pass, 1)?;
+            return self.lighting.execute_layers(ctx, view, layers, snapshot);
+        }
+        let unlit_layer = match step {
+            SPRITES | CANVAS => None,
+            SPRITE_LAYER => Some(false),
+            UNLIT_LAYER => Some(true),
+            _ => {
+                return Err(WgpuRenderError::InvalidTarget(
+                    "unknown 2D render graph step",
+                ));
+            }
+        };
+        let viewport = view.viewport;
+        if viewport.extent().is_empty()
+            || u64::from(viewport.physical_x) + u64::from(viewport.physical_width)
+                > u64::from(ctx.target.extent.width)
+            || u64::from(viewport.physical_y) + u64::from(viewport.physical_height)
+                > u64::from(ctx.target.extent.height)
+        {
+            return Err(WgpuRenderError::InvalidTarget(
+                "scene viewport is outside its attachment",
+            ));
+        }
+        if !self.prepared_ready {
+            // Custom pipeline creation already ran during planning. Choose completed candidates
+            // and assemble each draw's bindings before opening the first sprite render pass.
+            self.prepare_draws(ctx)?;
+            self.prepared_ready = true;
+        }
+        let canvas = self.canvas.get(index).filter(|_| step == CANVAS);
+        if (step == SPRITE_LAYER && self.view_lighting[index].has_normal_maps)
+            || (step == CANVAS && self.view_lighting[index].forward())
+        {
+            let lighting = &self.view_lighting[index];
+            let snapshot = lighting
+                .snapshot
+                .as_ref()
+                .ok_or(WgpuRenderError::InvalidTarget(
+                    "2D normal lighting was not captured",
+                ))?;
+            let prepared = self.lighting.prepare_view(
+                ctx,
+                view,
+                snapshot,
+                shadow_views(
+                    lighting,
+                    view,
+                    pass,
+                    1 + canvas.map_or(0, |canvas| canvas.depth + usize::from(canvas.stencil)),
+                )?,
+            )?;
+            let view_draws = &mut self.prepared[index];
+            if let Some(native) = self.native.get_mut().as_ref()
+                && let Some(layout) = native.pipelines.normal_layout.as_ref()
+            {
+                let flat = native
+                    .textures
+                    .flat_normal(nara_render_core::image::ImageColorSpace::Linear);
+                for draw in &mut view_draws.draws {
+                    if let Some(map) = &draw.normal_map {
+                        draw.normal_binding = Some(
+                            self.lighting
+                                .bind_normal(ctx, &prepared, layout, map, flat)?,
+                        );
+                    }
+                }
+            }
+            view_draws.lighting = Some(prepared);
+        }
+        let view_draws = self
+            .prepared
+            .get_mut(index)
+            .ok_or(WgpuRenderError::InvalidTarget("2D view was not prepared"))?;
+        let view = if unlit_layer.is_some() {
+            ExtractedView {
+                load: ViewLoadOp::Clear(Color::TRANSPARENT),
+                ..*view
+            }
+        } else {
+            *view
+        };
+        if let Some(canvas) = canvas {
+            self.canvas.build_commands(
+                index,
+                &view,
+                &self.sprites,
+                self.auxiliary.for_view(index),
+                view_draws,
+            );
+            let native = NativeScene::get(self.native.get_mut(), ctx.gpu_context(), self.frame);
+            native
+                .canvas
+                .get_or_insert_with(|| CanvasComposite::new(ctx.device, self.frame))
+                .record(ctx, pass, &view, canvas, view_draws)?;
+        } else {
+            let clip = RasterClip {
+                scissor: view.viewport.into(),
+                stencil: None,
+            };
+            draw_list(
+                ctx.encoder,
+                pass.write(0)?.target,
+                &view,
+                view_draws,
+                &view_draws.draws,
+                unlit_layer,
+                clip,
+            );
+            ctx.record_draw_calls(view_draws.draws.len());
+            ctx.record_world_instances(
+                view_draws
+                    .draws
+                    .iter()
+                    .map(|draw| draw.instances.len())
+                    .sum(),
+            );
+        }
+        if self.capture_picks && step != UNLIT_LAYER {
+            if self
+                .pick_epoch
+                .as_ref()
+                .is_none_or(|(epoch, _)| *epoch != ctx.epoch)
+            {
+                let gpu = ctx.gpu_context().clone();
+                self.pick_epoch = Some((ctx.epoch, Arc::new(move || !gpu.is_lost())));
+            }
+            let (_, live) = self
+                .pick_epoch
+                .as_ref()
+                .expect("recording has a pick epoch");
+            let target = self
+                .recorded_picks
+                .entry(pick_key(ctx.frame))
+                .or_insert_with(|| {
+                    let mut target = PresentedTarget2d::capture(ctx.frame);
+                    target.set_producer_live(Arc::downgrade(live));
+                    target
+                });
+            if let Some(picks) = target.pick_list(view.id, self.auxiliary.layers(index)) {
+                let append = |draws: &[Draw], picks: &mut Vec<PresentedPick2d>| {
+                    capture_draw_picks(draws, &self.sprites, &self.auxiliary, index, picks);
+                };
+                if let Some(canvas) = canvas {
+                    view_draws
+                        .canvas_commands
+                        .visit_draws(0, &mut |clip, draws| {
+                            let start = picks.geometry.len();
+                            append(draws, &mut picks.geometry);
+                            if start != picks.geometry.len() {
+                                picks.clipped_runs.push((start..picks.geometry.len(), clip));
+                            }
+                        });
+                    if picks
+                        .clipped_runs
+                        .iter()
+                        .any(|(_, clip)| clip.mask.is_some())
+                    {
+                        picks.masks.extend_from_slice(&canvas.masks);
+                    }
+                } else {
+                    append(&view_draws.draws, &mut picks.geometry);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn presentation_hook(&mut self) -> Option<&mut dyn RenderPresentationHook> {
+        Some(self)
+    }
+
+    fn clear_caches(&mut self) {
+        self.particle_simulation.finish(false);
+        self.particle_device = ParticleDevice::default();
+        self.particle_error = None;
+        self.clear_capture();
+        self.pick_epoch = None;
+        self.planned_lighting.clear();
+        self.pending_picks.clear();
+        *self.native.get_mut() = None;
+        self.lighting.clear_caches();
+    }
+}
+
+impl SpriteTilePass {
+    fn publish_picks(world: &World, frame: &RenderFramePacket, capture: Option<PresentedTarget2d>) {
+        if let Some(presented) = world.get_resource::<PresentedSpritePicks2d>() {
+            presented.publish(frame, capture);
+        }
+    }
+}
+
+impl RenderPresentationHook for SpriteTilePass {
+    fn on_window_submitted(&mut self, _world: &World, frame: &RenderFramePacket) {
+        let key = pick_key(frame);
+        self.lighting.finish_target(key.0);
+        if let Some(picks) = self.recorded_picks.remove(&key) {
+            self.pending_picks.insert(key, picks);
+        }
+    }
+
+    fn on_window_discarded(&mut self, window: WindowId, stamp: RenderPresentationStamp) {
+        self.pending_picks
+            .remove(&(RenderTarget::Window(window), stamp));
+    }
+
+    fn on_presented(
+        &mut self,
+        world: &mut World,
+        frame: &RenderFramePacket,
+    ) -> Result<(), WgpuRenderError> {
+        let picks = self.pending_picks.remove(&pick_key(frame));
+        Self::publish_picks(world, frame, picks);
+        Ok(())
+    }
+
+    fn on_image_submitted(&mut self, world: &World, frame: &RenderFramePacket) {
+        let key = pick_key(frame);
+        self.lighting.finish_target(key.0);
+        let picks = self.recorded_picks.remove(&key);
+        Self::publish_picks(world, frame, picks);
+    }
+
+    fn on_image_invalidated(
+        &mut self,
+        world: &World,
+        image: Handle<RenderImage2d>,
+        stamp: Option<RenderPresentationStamp>,
+    ) {
+        let target = RenderTarget::Image(image);
+        self.lighting.retire_target(target);
+        if let Some(presented) = world.get_resource::<PresentedSpritePicks2d>() {
+            presented.invalidate(target, stamp);
+        }
+    }
+
+    fn on_surface_invalidated(&mut self, world: &mut World, window: WindowId) {
+        let target = RenderTarget::Window(window);
+        self.lighting.retire_target(target);
+        self.pending_picks
+            .retain(|(pending, _), _| *pending != target);
+        if let Some(presented) = world.get_resource::<PresentedSpritePicks2d>() {
+            presented.invalidate(target, None);
+        }
+    }
+
+    fn on_surface_detached(&mut self, world: &mut World) {
+        self.clear_capture();
+        self.pending_picks.clear();
+        if let Some(presented) = world.get_resource::<PresentedSpritePicks2d>() {
+            presented.clear();
+        }
+    }
+}
+
+fn shadow_views(
+    lighting: &ViewLighting,
+    view: &ExtractedView,
+    pass: GraphPass<'_>,
+    start: usize,
+) -> Result<Option<ShadowViews>, WgpuRenderError> {
+    if lighting.shadow_grid(view).is_none() {
+        return Ok(None);
+    }
+    Ok(Some(ShadowViews {
+        distance: pass.write(start)?.target.view.clone(),
+        seeds: [
+            pass.write(start + 1)?.target.view.clone(),
+            pass.write(start + 2)?.target.view.clone(),
+        ],
+    }))
+}
+
+fn capture_draw_picks(
+    draws: &[Draw],
+    sprites: &SpriteBatches,
+    meshes: &GeometryQueue,
+    view: usize,
+    picks: &mut Vec<PresentedPick2d>,
+) {
+    let mut quads = sprites.picks.as_ref();
+    for draw in draws {
+        match draw.source {
+            DrawSource::Sprite(start) => {
+                let end = DrawPosition(start.0, start.1 + draw.instances.len());
+                quads = &quads[quads.partition_point(|quad| quad.position < start)..];
+                let (visible, rest) =
+                    quads.split_at(quads.partition_point(|quad| quad.position < end));
+                picks.extend(visible.iter().cloned().map(PresentedPick2d::Quad));
+                quads = rest;
+            }
+            DrawSource::Aux(index) => {
+                if let Some(mesh) = meshes.pick(view, index) {
+                    picks.push(PresentedPick2d::Mesh(mesh));
+                }
+            }
+        }
+    }
+}

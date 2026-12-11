@@ -1,0 +1,371 @@
+use std::{collections::VecDeque, sync::Weak};
+
+use bytemuck::{Pod, Zeroable};
+use nara_core::{Color, Vec3};
+use nara_render_3d::{
+    CLOUD_SHADOW_LABEL, CloudShadowProjection, RenderFeature3dCascades,
+    RenderFeature3dLightCookies, RenderFeature3dPrepare, RenderFeature3dShadowCasterView,
+    RenderFeature3dView,
+};
+use nara_render_core::gpu::WgpuRenderError;
+
+use super::{
+    finite,
+    resources::{buffer_layout, sampler_entry, sampler_layout, texture_entry, texture_layout},
+};
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+pub(crate) struct ViewUniform {
+    view_proj: [[f32; 4]; 4],
+    eye: [f32; 4],
+    forward: [f32; 4],
+    sun_direction: [f32; 4],
+    sun_radiance: [f32; 4],
+    ambient: [f32; 4],
+    sky_horizon: [f32; 4],
+    sky_zenith: [f32; 4],
+    fog: [[f32; 4]; 5],
+    csm: CascadeUniform,
+    caster_direction: [f32; 4],
+    caster_radiance: [f32; 4],
+    cloud_shadow_bounds: [f32; 4],
+    cloud_shadow_direction: [f32; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+pub(crate) struct CascadeUniform {
+    matrices: [[[f32; 4]; 4]; 3],
+    splits: [f32; 4],
+    texel_sizes: [f32; 4],
+    inverse_depth_spans: [f32; 4],
+    depth_axis: [f32; 4],
+    filter: [f32; 4],
+}
+
+impl From<RenderFeature3dCascades<'_>> for CascadeUniform {
+    fn from(csm: RenderFeature3dCascades<'_>) -> Self {
+        Self {
+            matrices: csm.matrices.map(|matrix| matrix.to_cols_array_2d()),
+            splits: csm.splits.to_array(),
+            texel_sizes: Vec3::from_array(csm.texel_sizes).extend(0.0).to_array(),
+            inverse_depth_spans: Vec3::from_array(csm.inverse_depth_spans)
+                .extend(0.0)
+                .to_array(),
+            depth_axis: csm.depth_axis.to_array(),
+            filter: csm.filter.extend(0.0).to_array(),
+        }
+    }
+}
+
+impl ViewUniform {
+    pub(crate) fn new(view: &RenderFeature3dView<'_>) -> Self {
+        let lighting = view.lighting;
+        let (csm, caster_direction, caster_radiance) = view.shadow_cascades.map_or(
+            (
+                CascadeUniform::zeroed(),
+                (-lighting.sun_direction).extend(0.0).to_array(),
+                [0.0; 4],
+            ),
+            |csm| {
+                (
+                    csm.into(),
+                    (-csm.light_direction)
+                        .extend(if csm.is_dominant { 2.0 } else { 1.0 })
+                        .to_array(),
+                    csm.light_radiance.extend(0.0).to_array(),
+                )
+            },
+        );
+        Self {
+            view_proj: view.view_proj.to_cols_array_2d(),
+            eye: view.eye.to_array(),
+            forward: view.forward.extend(0.0).to_array(),
+            sun_direction: (-lighting.sun_direction).extend(0.0).to_array(),
+            sun_radiance: lighting.sun_radiance.extend(0.0).to_array(),
+            ambient: lighting.ambient_color.extend(0.0).to_array(),
+            sky_horizon: lighting.sky_horizon.extend(0.0).to_array(),
+            sky_zenith: lighting.sky_zenith.extend(0.0).to_array(),
+            fog: view.fog_uniform,
+            csm,
+            caster_direction,
+            caster_radiance,
+            cloud_shadow_bounds: view
+                .cloud_shadow
+                .map_or([0.0; 4], CloudShadowProjection::uniform),
+            // PBR light data stores light travel, while WorldView stores directions toward lights.
+            cloud_shadow_direction: view.cloud_shadow.map_or([0.0; 4], |projection| {
+                (-projection.light_direction).extend(0.0).to_array()
+            }),
+        }
+    }
+}
+
+pub(crate) fn shadow_view<'a>(
+    cascade: &RenderFeature3dShadowCasterView<'a>,
+) -> RenderFeature3dView<'a> {
+    let mut view = cascade.camera.clone();
+    view.raster_relative_world_to_clip = cascade.clip_from_origin(view.raster_origin());
+    view.viewport.physical_width = cascade.resolution;
+    view.viewport.physical_height = cascade.resolution;
+    view
+}
+
+struct WorldLightingEntry {
+    shadow: wgpu::TextureView,
+    ao: wgpu::TextureView,
+    cloud_shadow: wgpu::TextureView,
+    csm_token: Option<Weak<()>>,
+    cloud_token: Option<Weak<()>>,
+    cookies: Option<CookieBindingKey>,
+    group: wgpu::BindGroup,
+}
+
+#[derive(PartialEq, Eq)]
+struct CookieBindingKey {
+    atlas: wgpu::TextureView,
+    view: BufferBindingKey,
+    lights: BufferBindingKey,
+}
+
+#[derive(PartialEq, Eq)]
+struct BufferBindingKey(wgpu::Buffer, u64, Option<wgpu::BufferSize>);
+
+impl From<&wgpu::BufferBinding<'_>> for BufferBindingKey {
+    fn from(binding: &wgpu::BufferBinding<'_>) -> Self {
+        Self(binding.buffer.clone(), binding.offset, binding.size)
+    }
+}
+
+impl From<&RenderFeature3dLightCookies<'_>> for CookieBindingKey {
+    fn from(cookies: &RenderFeature3dLightCookies<'_>) -> Self {
+        Self {
+            atlas: cookies.atlas.clone(),
+            view: (&cookies.view).into(),
+            lights: (&cookies.lights).into(),
+        }
+    }
+}
+
+fn weak_matches(cached: Option<&Weak<()>>, current: Option<&Weak<()>>) -> bool {
+    match (cached, current) {
+        (None, None) => true,
+        (Some(a), Some(b)) => a.strong_count() > 0 && Weak::ptr_eq(a, b),
+        _ => false,
+    }
+}
+
+pub(crate) struct WorldLighting {
+    pub(crate) layout: wgpu::BindGroupLayout,
+    comparison: wgpu::Sampler,
+    linear_clamp: wgpu::Sampler,
+    fallback: wgpu::TextureView,
+    bindings: VecDeque<WorldLightingEntry>,
+    directional_cookies: bool,
+}
+
+impl WorldLighting {
+    pub(crate) fn new(device: &wgpu::Device) -> Self {
+        Self::create(device, false)
+    }
+
+    pub(crate) fn with_directional_cookies(device: &wgpu::Device) -> Self {
+        Self::create(device, true)
+    }
+
+    fn create(device: &wgpu::Device, directional_cookies: bool) -> Self {
+        let fragment = wgpu::ShaderStages::FRAGMENT;
+        let mut entries = vec![
+            texture_layout(
+                0,
+                fragment,
+                wgpu::TextureSampleType::Depth,
+                wgpu::TextureViewDimension::D2Array,
+            ),
+            sampler_layout(1, fragment, wgpu::SamplerBindingType::Comparison),
+            texture_layout(
+                2,
+                fragment,
+                wgpu::TextureSampleType::Float { filterable: false },
+                wgpu::TextureViewDimension::D2,
+            ),
+            texture_layout(
+                3,
+                fragment,
+                wgpu::TextureSampleType::Float { filterable: true },
+                wgpu::TextureViewDimension::D2,
+            ),
+            sampler_layout(4, fragment, wgpu::SamplerBindingType::Filtering),
+        ];
+        if directional_cookies {
+            entries.extend([
+                texture_layout(
+                    5,
+                    fragment,
+                    wgpu::TextureSampleType::Float { filterable: true },
+                    wgpu::TextureViewDimension::D2Array,
+                ),
+                wgpu::BindGroupLayoutEntry {
+                    visibility: fragment,
+                    ..buffer_layout(6, wgpu::BufferBindingType::Uniform)
+                },
+                wgpu::BindGroupLayoutEntry {
+                    visibility: fragment,
+                    ..buffer_layout(7, wgpu::BufferBindingType::Storage { read_only: true })
+                },
+            ]);
+        }
+        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("nara_world_lighting"),
+            entries: &entries,
+        });
+        let comparison = device.create_sampler(&wgpu::SamplerDescriptor {
+            compare: Some(wgpu::CompareFunction::GreaterEqual),
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
+        });
+        let linear_clamp = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("nara_world_cloud_shadow_sampler"),
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
+        });
+        let fallback = device
+            .create_texture(&wgpu::TextureDescriptor {
+                label: Some("nara_world_empty_cascades"),
+                size: wgpu::Extent3d {
+                    width: 1,
+                    height: 1,
+                    depth_or_array_layers: 3,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Depth32Float,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            })
+            .create_view(&Default::default());
+        Self {
+            layout,
+            comparison,
+            linear_clamp,
+            fallback,
+            bindings: VecDeque::new(),
+            directional_cookies,
+        }
+    }
+
+    pub(crate) fn prepare(
+        &mut self,
+        gpu: &mut RenderFeature3dPrepare<'_, '_>,
+        view: &RenderFeature3dView<'_>,
+    ) -> Result<wgpu::BindGroup, WgpuRenderError> {
+        let cookies = if self.directional_cookies {
+            Some(
+                view.light_cookies
+                    .as_ref()
+                    .ok_or(WgpuRenderError::InvalidTarget(
+                        "3D surface requires directional light cookie bindings",
+                    ))?,
+            )
+        } else {
+            None
+        };
+        let cookie_key = cookies.map(CookieBindingKey::from);
+        self.bindings.retain(|entry| {
+            entry
+                .csm_token
+                .as_ref()
+                .is_none_or(|token| token.strong_count() != 0)
+                && entry
+                    .cloud_token
+                    .as_ref()
+                    .is_none_or(|token| token.strong_count() != 0)
+        });
+        let shadow = view
+            .shadow_cascades
+            .map_or(&self.fallback, |csm| csm.shadow_map);
+        let ao = match view.ambient_visibility {
+            Some(ao) => ao.clone(),
+            None => gpu.white_image()?,
+        };
+        let (cloud_shadow, cloud_token) = match view.shared_texture(CLOUD_SHADOW_LABEL) {
+            Some((tex, token)) => (tex.clone(), Some(token)),
+            None => (gpu.white_image()?, None),
+        };
+        let entry = self
+            .bindings
+            .iter()
+            .position(|entry| {
+                entry.shadow == *shadow
+                    && entry.ao == ao
+                    && entry.cloud_shadow == cloud_shadow
+                    && entry.cookies == cookie_key
+                    && weak_matches(
+                        entry.csm_token.as_ref(),
+                        view.shadow_cascades_residency.as_ref(),
+                    )
+                    && weak_matches(entry.cloud_token.as_ref(), cloud_token.as_ref())
+            })
+            .and_then(|index| self.bindings.remove(index))
+            .unwrap_or_else(|| {
+                let mut entries = vec![
+                    texture_entry(0, shadow),
+                    sampler_entry(1, &self.comparison),
+                    texture_entry(2, &ao),
+                    texture_entry(3, &cloud_shadow),
+                    sampler_entry(4, &self.linear_clamp),
+                ];
+                if let Some(cookies) = cookies {
+                    entries.extend([
+                        texture_entry(5, cookies.atlas),
+                        wgpu::BindGroupEntry {
+                            binding: 6,
+                            resource: wgpu::BindingResource::Buffer(cookies.view.clone()),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 7,
+                            resource: wgpu::BindingResource::Buffer(cookies.lights.clone()),
+                        },
+                    ]);
+                }
+                let group = gpu.device().create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("nara_world_lighting"),
+                    layout: &self.layout,
+                    entries: &entries,
+                });
+                WorldLightingEntry {
+                    shadow: shadow.clone(),
+                    ao,
+                    cloud_shadow,
+                    csm_token: view.shadow_cascades_residency.clone(),
+                    cloud_token,
+                    cookies: cookie_key,
+                    group,
+                }
+            });
+        let group = entry.group.clone();
+        if self.bindings.len() == 16 {
+            self.bindings.pop_front();
+        }
+        self.bindings.push_back(entry);
+        Ok(group)
+    }
+}
+
+pub(crate) fn rgb(color: Color) -> Vec3 {
+    Vec3::new(color.r, color.g, color.b).map(|value| finite(value, 0.0).clamp(0.0, 65_504.0))
+}
+
+/// Bound celestial radiance by the peak of the scene light while preserving its chromaticity.
+pub(crate) fn bounded_celestial_radiance(celestial: Vec3, direct: Vec3) -> Vec3 {
+    let peak = celestial.max_element();
+    if peak > 0.0 {
+        celestial * (direct.max_element().clamp(0.0, peak) / peak)
+    } else {
+        Vec3::ZERO
+    }
+}

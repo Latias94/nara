@@ -1,0 +1,124 @@
+use std::time::Duration;
+
+use nara_app::App;
+use nara_core::{Affine3A, Vec2, Vec3};
+use nara_ecs::{ChildOf, World};
+use nara_render_data::world3d::Gerstner;
+use nara_scene::{
+    WorldOriginOffset3d,
+    spatial::{GlobalTransform3d, Spatial3dPlugin, Transform3d},
+};
+
+use crate::gpu::Surface;
+
+use super::{Water3d, foam::FoamPosePath, water_elapsed_from_time};
+
+#[test]
+fn subpixel_child_edits_invalidate_foam_even_if_the_global_is_unchanged() {
+    let mut app = App::new();
+    app.add_plugin(Spatial3dPlugin).unwrap();
+    let world = app.world_mut().unwrap();
+    let parent = world.spawn(Transform3d::from_xyz(50_000.0, 0.0, 0.0)).id();
+    let node = world.spawn(ChildOf(parent)).id();
+    let water = world
+        .spawn((
+            Water3d::default(),
+            ChildOf(node),
+            Transform3d::from_xyz(0.125, 0.0, 0.0),
+        ))
+        .id();
+    app.update_with_delta(Duration::ZERO).unwrap();
+    let mut path = FoamPosePath::default();
+    let surface = |world: &World| {
+        let world_from_local = world.get::<GlobalTransform3d>(water).unwrap().affine();
+        Surface {
+            entity: water,
+            component: Water3d::default(),
+            world_from_local,
+            local_from_world: world_from_local.inverse(),
+        }
+    };
+    let before = surface(app.world());
+    let previous = path.capture(app.world(), &before, WorldOriginOffset3d::default());
+    app.world_mut()
+        .unwrap()
+        .get_mut::<Transform3d>(water)
+        .unwrap()
+        .translation
+        .x += 0.0005;
+    app.update_with_delta(Duration::ZERO).unwrap();
+    let after = surface(app.world());
+    assert_eq!(before.world_from_local, after.world_from_local);
+    let current = path.capture(app.world(), &after, WorldOriginOffset3d::default());
+    assert!(!previous.matches(current));
+}
+
+#[test]
+fn sample_recovers_displaced_coordinates_height_normal_and_velocity() {
+    let water = Water3d {
+        wave_amplitude: 0.3,
+        ..Default::default()
+    };
+    let t = 0.75;
+    let xz = Vec2::new(1.3, -0.75);
+    let waves = Gerstner::new(&water, t);
+    let (point, dx, dz, _) = waves.evaluate(xz);
+    let transform = Affine3A::from_translation(Vec3::new(4.0, 3.0, -2.0));
+    let world = transform.transform_point3(point);
+    let sample = water
+        .sample_transformed_surface(transform, Vec2::new(world.x, world.z), t)
+        .unwrap();
+    assert!((sample.height - world.y).abs() < 1e-5);
+    assert!(sample.normal.abs_diff_eq(dz.cross(dx).normalize(), 1e-5));
+    let before = Gerstner::new(&water, t - 0.001).evaluate(xz).0;
+    let after = Gerstner::new(&water, t + 0.001).evaluate(xz).0;
+    assert!(sample.velocity.abs_diff_eq((after - before) / 0.002, 1e-4));
+}
+
+#[test]
+fn sample_rejects_singular_flattened_transform_and_keeps_extreme_time_finite() {
+    let water = Water3d {
+        wave_amplitude: 0.3,
+        ..Default::default()
+    };
+    let flattened = Affine3A::from_scale(Vec3::new(1.0, 0.0, 1.0));
+    assert!(
+        water
+            .sample_transformed_surface(flattened, Vec2::ZERO, 1.0)
+            .is_none()
+    );
+    let extreme = water.sample_surface(Vec2::new(2.0, -1.0), f32::MAX);
+    assert!(extreme.height.is_finite());
+    assert!(extreme.normal.is_finite());
+    assert!(extreme.velocity.is_finite());
+}
+
+#[test]
+fn water_clock_tracks_fixed_time_across_discard_excess_hitches() {
+    use std::time::Duration;
+    let mut app = nara_app::App::new();
+    // Default DiscardExcess drops backlog beyond max_steps_per_frame during a 250ms hitch.
+    app.update_with_delta(Duration::from_millis(250)).unwrap();
+    let world = app.world();
+    let real = *world.resource::<nara_app::RealTime>();
+    let fixed = *world.resource::<nara_app::FixedTime>();
+    let render = *world.resource::<nara_app::RenderTime>();
+    let virtual_time = *world.resource::<nara_app::VirtualTime>();
+    let settings = *world.resource::<nara_app::RuntimeTimeSettings>();
+    assert!(
+        virtual_time.elapsed > fixed.elapsed() + Duration::from_millis(100),
+        "expected DiscardExcess hitch gap between virtual and fixed clocks"
+    );
+    let expected = fixed.elapsed().as_secs_f64() + render.remainder().as_secs_f64();
+    let captured = nara_render_core::CapturedRenderTime::new(real, virtual_time, render, settings);
+    let actual_captured = water_elapsed_from_time(world, Some(captured));
+    let actual_world = water_elapsed_from_time(world, None);
+    assert!(
+        (actual_captured - expected).abs() < 1e-9,
+        "{actual_captured} vs {expected}"
+    );
+    assert!(
+        (actual_world - expected).abs() < 1e-9,
+        "{actual_world} vs {expected}"
+    );
+}
