@@ -1471,11 +1471,13 @@ mod gpu {
         world
             .resource_mut::<Assets<Heightfield3dAsset>>()
             .insert(handle, field(1.0));
-        world.spawn(Terrain3dSource {
-            heightfield: Some(product),
-            ring_grid_resolution: 16,
-            ..Default::default()
-        });
+        let terrain = world
+            .spawn(Terrain3dSource {
+                heightfield: Some(product),
+                ring_grid_resolution: 16,
+                ..Default::default()
+            })
+            .id();
         let foliage = [0, 1].map(|seed| {
             world
                 .spawn(FoliageField3dSource {
@@ -1487,6 +1489,13 @@ mod gpu {
                 .id()
         });
         app.update().unwrap();
+        for entity in foliage {
+            app.world_mut()
+                .unwrap()
+                .get_mut::<FoliageField3d>(entity)
+                .unwrap()
+                .terrain = Some(terrain);
+        }
 
         let mut capture = Capture::new(64, 64);
         let image = capture.image();
@@ -1513,6 +1522,13 @@ mod gpu {
         source.seed = 42;
         source.tip_color = Color::rgb(0.15, 0.42, 0.07);
         app.update().unwrap();
+        assert_eq!(
+            app.world()
+                .get::<FoliageField3d>(foliage[0])
+                .unwrap()
+                .terrain,
+            Some(terrain)
+        );
         let (_, appearance) = capture.draw(app.world(), &[image], &[view]);
         assert_eq!(
             appearance.work.created_buffer_calls, 0,
@@ -1525,6 +1541,12 @@ mod gpu {
             .resource_mut::<Assets<Heightfield3dAsset>>()
             .insert(handle, field(1.2));
         app.update().unwrap();
+        for entity in foliage {
+            assert_eq!(
+                app.world().get::<FoliageField3d>(entity).unwrap().terrain,
+                Some(terrain)
+            );
+        }
         let (frames, replacement) = capture.draw(app.world(), &[image], &[view]);
         assert!(
             frames[0].iter().copied().any(green),
@@ -1534,6 +1556,21 @@ mod gpu {
             replacement.work.created_buffer_calls, 1,
             "{:?}",
             replacement.work
+        );
+
+        app.world_mut()
+            .unwrap()
+            .get_mut::<Transform3d>(terrain)
+            .unwrap()
+            .scale
+            .x = 0.0;
+        app.update().unwrap();
+        let (fallback, _) = capture.draw(app.world(), &[image], &[view]);
+        assert!(fallback[0].iter().copied().any(green));
+        save_capture(
+            "foliage-invalid-terrain-fallback",
+            capture.extent,
+            &fallback[0],
         );
     }
 

@@ -72,7 +72,7 @@ type Cycles<'w, 's> = Query<
         Entity,
         &'static DayNightCycle3d,
         Option<&'static Camera3d>,
-        Option<&'static InheritedVisibility>,
+        &'static InheritedVisibility,
         Option<&'static mut AtmosphericSky3d>,
         Option<&'static mut Fog3d>,
         Option<&'static EnvironmentSettings3d>,
@@ -133,7 +133,7 @@ pub(crate) fn update_day_night(
         }
         let key = (camera.is_some(), entity.index());
         if camera.is_none_or(|camera| camera.enabled)
-            && visibility.is_none_or(|visibility| visibility.get())
+            && visibility.get()
             && scene_cycle.is_none_or(|(previous, ..)| key < previous)
         {
             scene_cycle = Some((key, entity, snapshot, sample, cycle.drive_ambient));

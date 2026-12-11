@@ -58,7 +58,7 @@ impl Gpu3dPass {
             inv_view_proj: jitter.raster_clip_inverse(camera.mapping.clip_to_world_matrix()),
             projection: jitter.raster_clip(camera.post_projection(settings)),
             jitter_pixels: jitter.current_pixels,
-            camera_position: camera.position(settings),
+            camera_position: camera.relative_origin(settings),
             viewport,
             attachment_extent,
             scene_color_bounds: nara_core::Vec4::new(min.x, min.y, max.x, max.y),
@@ -162,14 +162,15 @@ impl Gpu3dPass {
             self.selected_for_target = true;
         }
         if step == schedule::PROBE_CAPTURE {
-            return self.record_probe_capture(context, pass);
+            return self.record_probe_capture(context, pass, temporal.time_seconds);
         }
         let batches = self.draws.view(view.id)?;
         let settings = self.scene.target.views.get(&view.id);
         let samples = settings.map_or(MsaaSamples::Off, |view| view.samples);
         let transparent =
             !batches.transparent().is_empty() || self.vfx_scene.has_layers(batches.layers);
-        let csm_consumer = self.publish_csm || feature_csm_requested(self.feature_stages(), view);
+        let csm_consumer =
+            self.csm_views.contains(&view.id) || feature_csm_requested(self.feature_stages(), view);
         let active_cascades = batches.cascades_for(
             &self.scene,
             shadows::resolution(self.scene.shadow_config, context.device),
@@ -207,7 +208,7 @@ impl Gpu3dPass {
                 settings,
                 jitter,
                 temporal,
-                (self.wind, self.wind_time),
+                (self.wind, temporal.time_seconds),
             );
             let gpu = self.gpu.as_mut().expect("3D device data initialized");
             return gpu.record_motion_background(
@@ -289,7 +290,7 @@ impl Gpu3dPass {
             );
         let shared_textures = shared_plan.textures(pass, scratch_count)?;
         let feature_base = FeatureViewBase {
-            wind: (self.wind, self.wind_time, wind_noise),
+            wind: (self.wind, temporal.time_seconds, wind_noise),
             cloud_shadow,
             shared: &shared_textures,
             froxel_range: shared_plan.fog_range,
@@ -540,9 +541,9 @@ impl Gpu3dPass {
                 (
                     instances,
                     &mut gpu.geometry,
-                    wind_noise.view(self.wind, self.wind_time),
+                    wind_noise.view(self.wind, temporal.time_seconds),
                     |view: &ExtractedView| {
-                        self.publish_csm
+                        self.csm_views.contains(&view.id)
                             || feature_csm_requested(
                                 self.features.each_ref().map(Vec::as_slice),
                                 view,
@@ -604,7 +605,9 @@ impl Gpu3dPass {
             after_opaque_needs_cascades: opaque.cascades,
             after_opaque: opaque.active,
             gtao: schedule::needs_gtao(batches, settings, feature_depth),
-            surface_replay: (self.publish_normal || settings.is_some_and(|settings| settings.ssr))
+            surface_replay: ((self.normal_views.contains(&view.id)
+                && batches.shading != crate::CameraShading3d::Wireframe)
+                || settings.is_some_and(|settings| settings.ssr))
                 && !batches.all_opaque().is_empty(),
             seed_prior,
             frame: self.frame,
@@ -623,7 +626,7 @@ impl Gpu3dPass {
                     settings,
                     jitter,
                     temporal,
-                    (self.wind, self.wind_time),
+                    (self.wind, temporal.time_seconds),
                 );
                 gpu.record_motion(
                     context,

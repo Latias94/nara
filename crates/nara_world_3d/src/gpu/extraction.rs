@@ -18,6 +18,20 @@ pub(crate) struct Surface<T> {
 }
 
 impl<T> Surface<T> {
+    pub(crate) fn new(entity: Entity, component: T, world_from_local: Affine3A) -> Option<Self> {
+        let determinant = world_from_local.matrix3.determinant();
+        if !world_from_local.is_finite() || !determinant.is_finite() || determinant == 0.0 {
+            return None;
+        }
+        let local_from_world = world_from_local.inverse();
+        local_from_world.is_finite().then_some(Self {
+            entity,
+            component,
+            world_from_local,
+            local_from_world,
+        })
+    }
+
     pub(crate) fn local_eye(&self, eye: Vec3) -> [f64; 3] {
         let eye = eye.as_dvec3();
         let center = Vec3::from(self.world_from_local.translation).as_dvec3();
@@ -77,22 +91,10 @@ impl<T: Component + Clone> SurfaceExtraction<T> {
         if let Some((_, query)) = &self.query {
             self.surfaces.extend(query.iter_manual(world).filter_map(
                 |(entity, component, transform, visibility)| {
-                    let world_from_local = transform.affine();
-                    let determinant = world_from_local.matrix3.determinant();
-                    if !visibility.get()
-                        || !world_from_local.is_finite()
-                        || !determinant.is_finite()
-                        || determinant == 0.0
-                    {
-                        return None;
-                    }
-                    let local_from_world = world_from_local.inverse();
-                    local_from_world.is_finite().then(|| Surface {
-                        entity,
-                        component: component.clone(),
-                        world_from_local,
-                        local_from_world,
-                    })
+                    visibility
+                        .get()
+                        .then(|| Surface::new(entity, component.clone(), transform.affine()))
+                        .flatten()
                 },
             ));
         }

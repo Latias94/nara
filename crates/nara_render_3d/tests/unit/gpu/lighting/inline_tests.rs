@@ -7,8 +7,7 @@ use super::*;
 use crate::gpu::local_shadows::{LocalShadows, MAX_TILES, POINT_FACE_COUNT};
 
 #[test]
-fn incompatible_cookie_records_one_warning_per_live_entity_without_filtering_the_light() {
-    let mut world = World::new();
+fn incompatible_cookie_records_one_warning_per_live_entity_in_each_world() {
     let image = ImageAsset::new(
         ImageExtent::new(4, 4),
         ImageFormat::Bc7,
@@ -16,22 +15,30 @@ fn incompatible_cookie_records_one_warning_per_live_entity_without_filtering_the
         vec![0; 16],
     )
     .unwrap();
-    let entity = world
-        .spawn((
-            DirectionalLight::default(),
-            LightCookie3d::from_image(image),
-        ))
-        .id();
+    let [(mut a, light_a), (mut b, light_b)] = [(); 2].map(|()| {
+        let mut world = World::new();
+        let light = world
+            .spawn((
+                DirectionalLight::default(),
+                LightCookie3d::from_image(image.clone()),
+            ))
+            .id();
+        (world, light)
+    });
     let mut lights = SceneLights::default();
-    for _ in 0..2 {
-        lights.capture(&world, ShadowConfig3d::default());
+    for world in [&a, &b, &a, &b] {
+        lights.capture(world, ShadowConfig3d::default());
         assert_eq!(lights.directional.len(), 1);
         assert!(lights.directional[0].cookie.is_none());
-        assert!(lights.cookie_warnings.entities.contains(&entity));
-        assert_eq!(lights.cookie_warnings.entities.len(), 1);
     }
-    world.despawn(entity);
-    lights.capture(&world, ShadowConfig3d::default());
+    assert_eq!(lights.cookie_warnings.entities[&a.id()].len(), 1);
+    assert_eq!(lights.cookie_warnings.entities[&b.id()].len(), 1);
+    a.despawn(light_a);
+    lights.capture(&a, ShadowConfig3d::default());
+    assert!(!lights.cookie_warnings.entities.contains_key(&a.id()));
+    assert!(lights.cookie_warnings.entities[&b.id()].contains(&light_b));
+    b.despawn(light_b);
+    lights.capture(&b, ShadowConfig3d::default());
     assert!(lights.cookie_warnings.entities.is_empty());
 }
 

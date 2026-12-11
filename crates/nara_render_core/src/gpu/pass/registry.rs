@@ -267,10 +267,16 @@ impl RenderPassRegistry {
         &mut self,
         world: &World,
         frame: &RenderFramePacket,
-        shared_consumers: &[&'static str],
+        shared_consumers: &[Vec<&'static str>],
     ) -> bool {
         let mut needs_hdr = false;
-        let has_consumer = |label| shared_consumers.contains(&label);
+        let has_consumer = |view, label| {
+            frame
+                .views()
+                .iter()
+                .zip(shared_consumers)
+                .any(|(candidate, labels)| candidate.id == view && labels.contains(&label))
+        };
         let inherits_effects = frame.post_process_mode() == crate::PostProcessMode::Inherit;
         for (dimension, pass) in &mut self.views {
             if frame
@@ -278,7 +284,7 @@ impl RenderPassRegistry {
                 .iter()
                 .any(|view| view.dimension() == *dimension)
             {
-                pass.prepare_with_shared_transients(world, frame, &has_consumer);
+                pass.prepare_with_view_transients(world, frame, &has_consumer);
                 needs_hdr |= pass.requires_linear_scene() || inherits_effects && pass.needs_hdr();
             }
         }

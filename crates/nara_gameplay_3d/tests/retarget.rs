@@ -931,6 +931,102 @@ fn models_retarget_distinct_palettes_with_a_shared_joint_and_collapsed_parent() 
 }
 
 #[test]
+fn multi_skin_retarget_retries_repaired_hierarchies_and_preserves_local_rest_precision() {
+    let mut app = App::new();
+    app.add_plugins((Spatial3dPlugin, AnimationRetargetPlugin))
+        .unwrap();
+    let world = app.world_mut().unwrap();
+    let model = world.spawn(Transform3d::IDENTITY).id();
+    let distant = Transform3d::from_xyz(33_554_432.0, 0.0, 0.0);
+    let local = Transform3d::from_xyz(1.0, 0.0, 0.0);
+    let grandparent = world.spawn((distant, ChildOf(model))).id();
+    let parent = world.spawn((local, ChildOf(grandparent))).id();
+    let source = world.spawn(local).id();
+    let skins = [
+        ("root-motion", source, Transform3d::from_xyz(2.0, 0.0, 0.0)),
+        ("parent", parent, local),
+    ]
+    .map(|(name, leaf, bind)| {
+        world
+            .spawn((
+                MeshSkin3d::new(
+                    skeleton(vec![
+                        joint("grandparent", None, distant),
+                        joint(name, Some(0), bind),
+                    ]),
+                    vec![grandparent, leaf],
+                )
+                .unwrap(),
+                ChildOf(model),
+            ))
+            .id()
+    });
+    world.entity_mut(model).insert(ModelInstance3d::new(
+        vec![grandparent],
+        vec![grandparent, parent, source],
+        skins.into(),
+        BTreeMap::new(),
+        model,
+    ));
+    let (target, target_joint) = spawn_skin(world, "root-motion", Transform3d::IDENTITY);
+    world.entity_mut(target).insert((
+        AnimationRetargetMap {
+            rules: vec![BoneRetargetRule::named("root-motion", "root-motion")],
+            root_motion: RetargetRootMotion::Joint {
+                target: "root-motion".into(),
+                source_hip_height: Some(1.0),
+                target_hip_height: Some(1.0),
+            },
+            ..Default::default()
+        },
+        AnimationRetarget3d::new(model),
+    ));
+    let target_x = |app: &App| {
+        app.world()
+            .get::<Transform3d>(target_joint)
+            .unwrap()
+            .translation
+            .x
+    };
+    app.update_with_delta(STEP).unwrap();
+    assert_eq!(target_x(&app), 0.0);
+
+    app.world_mut()
+        .unwrap()
+        .entity_mut(source)
+        .insert(ChildOf(parent));
+    app.update_with_delta(STEP).unwrap();
+    assert_eq!(
+        target_x(&app),
+        0.0,
+        "a stationary joint must not emit root motion"
+    );
+    app.world_mut()
+        .unwrap()
+        .get_mut::<Transform3d>(source)
+        .unwrap()
+        .translation
+        .x = 1.5;
+    app.update_with_delta(STEP).unwrap();
+    assert_eq!(
+        target_x(&app),
+        0.5,
+        "repair must activate the same skin bindings"
+    );
+
+    app.world_mut()
+        .unwrap()
+        .entity_mut(source)
+        .insert(ChildOf(grandparent));
+    app.update_with_delta(STEP).unwrap();
+    assert_eq!(
+        target_x(&app),
+        -0.5,
+        "the cached rig must follow a changed parent"
+    );
+}
+
+#[test]
 fn playing_clip_advances_and_loops_on_the_selected_clock() {
     for clock in [AnimationClock::Fixed, AnimationClock::Virtual] {
         let mut app = App::new();

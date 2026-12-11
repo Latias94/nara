@@ -279,6 +279,8 @@ fn standalone_cycle_supplies_the_sky_and_lights_with_per_camera_overrides() {
         paused: true,
         ..cycle
     };
+    let hidden = world.spawn(Visibility::Hidden).id();
+    world.spawn((camera_cycle, ChildOf(hidden)));
     let overridden = world.spawn((Camera3d::default(), camera_cycle)).id();
     let camera = world.spawn(Camera3d::default()).id();
     let authored = world.spawn((Camera3d::default(), Skybox::default())).id();

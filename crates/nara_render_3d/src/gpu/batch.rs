@@ -229,7 +229,7 @@ impl ViewDraws {
         scene: &Scene,
         views: &[ExtractedView],
         stages: [&[Box<dyn RenderFeature3d>]; 4],
-        (resolution, publish_csm): (u32, bool),
+        (resolution, publish_csm): (u32, impl Fn(&ExtractedView) -> bool),
     ) -> bool {
         let mut active = false;
         self.shared_atlas.take();
@@ -253,7 +253,7 @@ impl ViewDraws {
                     batches.feature_caster_bounds.push(bounds)
                 });
             }
-            let csm_consumer = publish_csm || super::feature_csm_requested(stages, view);
+            let csm_consumer = publish_csm(view) || super::feature_csm_requested(stages, view);
             let has_csm = batches
                 .cascades_for(scene, resolution, csm_consumer)
                 .is_some();
@@ -552,7 +552,7 @@ impl ViewBatches {
             .get_or_init(|| {
                 LocalShadows::new(
                     scene.lighting(self.layers),
-                    self.camera.position(scene.views.get(&id)),
+                    self.camera.relative_origin(scene.views.get(&id)),
                     scene.shadow_config,
                     max_dimension,
                 )

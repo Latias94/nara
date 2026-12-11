@@ -19,8 +19,8 @@ use nara_ecs::{Entity, Schedule, World};
 use nara_render_core::{
     Extent2d, ExtractedView, ExtractedViews, PostProcessMode, RenderFrameBuilder,
     RenderFramePacket, RenderFrameSourceGeneration, RenderFrameTarget, RenderImage2d,
-    RenderImagePacket, RenderTarget, RenderViewId, ViewDimension, ViewLoadOp, ViewportRect,
-    WorldCanvas, build_image_render_frame_packet,
+    RenderImagePacket, RenderTarget, RenderViewId, ViewDimension, ViewLoadOp, ViewMapping2d,
+    ViewportRect, WorldCanvas, build_image_render_frame_packet,
     frame::build_render_frame_packet_for_source,
     gpu::{
         GpuContext, PostProcessStage, RenderInput, RenderReport, Renderer, SelectionOutline,
@@ -475,35 +475,55 @@ fn stock_outline_only_allocates_and_draws_for_visible_selections() {
 
 #[test]
 #[ignore = "requires a native WGPU adapter"]
-fn stock_renderer_applies_agx_and_respects_explicit_linear_radiance() {
+fn stock_and_direct_renderers_default_to_agx_only_on_3d_targets() {
     let gpu = request_gpu();
-    let [agx, linear] = [None, Some(HdrSettings::linear())].map(|settings| {
-        let mut app = stock_app(settings);
-        let world = app.world_mut().unwrap();
-        assert_eq!(
-            *world.resource::<HdrSettings>(),
-            settings.unwrap_or(HdrSettings::agx())
-        );
-        let mesh = quad(
+    let mut app = stock_app(None);
+    let world = app.world_mut().unwrap();
+    assert!(!world.contains_resource::<HdrSettings>());
+    world.spawn((
+        quad(
             Vec3::new(-1.0, -1.0, 0.0),
             Vec3::new(1.0, 1.0, 0.0),
             MeshAttributes::default(),
-        );
-        world.spawn((
-            mesh,
-            StandardMaterial::from_color(Color::BLACK).emissive(Vec3::new(4.0, 2.0, 1.0)),
-        ));
-        let camera = world.spawn(Camera3d::default()).id();
-        propagate_scene(world);
-        let mut renderer = Renderer::new(gpu.clone());
-        renderer.adopt_passes(world).unwrap();
-        let packet = single_view_frame(image_target(Extent2d::new(32, 32).unwrap()), camera);
-        let (pixels, _) = render_image(&mut renderer, world, &packet);
-        pixels[16 * 32 + 16]
-    });
-    assert_eq!(linear, [255; 4]);
+        ),
+        StandardMaterial::from_color(Color::BLACK).emissive(Vec3::new(4.0, 2.0, 1.0)),
+    ));
+    let camera = world.spawn(Camera3d::default()).id();
+    propagate_scene(world);
+    let extent = Extent2d::new(32, 32).unwrap();
+    let three_d = single_view_frame(image_target(extent), camera);
+    let image = image_target(extent);
+    let viewport = ViewportRect::from_extent(extent).unwrap();
+    let two_d = image_frame(
+        image,
+        [ExtractedView {
+            id: RenderViewId::try_acquire().unwrap(),
+            camera_entity: Entity::PLACEHOLDER,
+            target: RenderTarget::Image(image.image()),
+            order: 0,
+            viewport,
+            mapping: ViewMapping2d::orthographic(nara_core::Mat3::IDENTITY, 2.0, viewport)
+                .unwrap()
+                .into(),
+            load: ViewLoadOp::Clear(Color::WHITE),
+        }],
+    );
+    let mut stock = Renderer::new(gpu.clone());
+    stock.adopt_passes(world).unwrap();
+    let mut direct = selection_renderer(&gpu, false);
+    let pixel = |renderer: &mut Renderer, world: &World, packet| {
+        render_image(renderer, world, packet).0[16 * 32 + 16]
+    };
+    let agx = pixel(&mut stock, world, &three_d);
     assert_eq!(agx[3], 255);
     assert!(agx[0] > agx[1] && agx[1] > agx[2], "AgX: {agx:?}");
+    assert_eq!(pixel(&mut direct, world, &three_d), agx);
+    assert_eq!(pixel(&mut stock, world, &two_d), [255; 4]);
+
+    world.insert_resource(HdrSettings::agx());
+    assert_ne!(pixel(&mut stock, world, &two_d), [255; 4]);
+    world.insert_resource(HdrSettings::linear());
+    assert_eq!(pixel(&mut stock, world, &three_d), [255; 4]);
 }
 
 fn stock_app(hdr: Option<HdrSettings>) -> App {
@@ -534,25 +554,32 @@ fn opaque_picture_in_picture_erases_covered_masks_without_a_border_halo() {
     let target = RenderTarget::Image(image.image());
     let main = world.spawn(Camera3d::default()).id();
     let inset = world.spawn(Camera3d::default()).id();
-    let packet = image_frame(
-        image,
-        [
-            orthographic_view(
-                main,
-                target,
-                ViewportRect::from_extent(image.extent()).unwrap(),
-                0,
-                0.0,
-            ),
-            orthographic_view(
-                inset,
-                target,
-                ViewportRect::new(32, 12, 24, 24).unwrap(),
-                1,
-                8.0,
-            ),
-        ],
-    );
+    let packet = |inset_load| {
+        image_frame(
+            image,
+            [
+                orthographic_view(
+                    main,
+                    target,
+                    ViewportRect::from_extent(image.extent()).unwrap(),
+                    0,
+                    0.0,
+                ),
+                ExtractedView {
+                    load: inset_load,
+                    ..orthographic_view(
+                        inset,
+                        target,
+                        ViewportRect::new(32, 12, 24, 24).unwrap(),
+                        1,
+                        8.0,
+                    )
+                },
+            ],
+        )
+    };
+    let cleared = packet(ViewLoadOp::ClearViewport(Color::rgb(0.0, 0.0, 1.0)));
+    let packet = packet(ViewLoadOp::Load);
 
     for samples in SAMPLE_MODES {
         for camera in [main, inset] {
@@ -561,6 +588,16 @@ fn opaque_picture_in_picture_erases_covered_masks_without_a_border_halo() {
         let (uncovered, _) = render_image(&mut renderer, &world, &packet);
         // This edge of the main view will fall inside the inset after adding its skybox.
         assert!(uncovered[32 * 64 + 48][0] > 230, "{samples:?}");
+
+        let (clear_pixels, _) = render_image(&mut renderer, &world, &cleared);
+        assert_eq!(clear_pixels[32 * 64 + 48], [0, 0, 255, 255], "{samples:?}");
+        assert!(clear_pixels[24 * 64 + 16][0] > 230, "{samples:?}");
+        common::capture_pixels(
+            "outline-cleared-pip",
+            samples,
+            image.extent(),
+            &clear_pixels,
+        );
 
         world.entity_mut(inset).insert(Skybox {
             color: Color::rgb(0.0, 0.0, 1.0),

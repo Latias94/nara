@@ -317,6 +317,7 @@ fn scoped_post_process_isolates_raw_clears_on_split_screen_and_canvas() {
                 selected.iter().map(|view| view.id).collect::<Vec<_>>()
             );
 
+            let green = if selected.contains(&right) { 153 } else { 64 };
             let mut expected = baseline.clone();
             for view in selected {
                 let rect = view.viewport;
@@ -333,7 +334,7 @@ fn scoped_post_process_isolates_raw_clears_on_split_screen_and_canvas() {
                             } else {
                                 0
                             };
-                            [255, 153, blue, 255]
+                            [255, green, blue, 255]
                         };
                         for row in physical_y..physical_y + scale {
                             let start = (row * extent.width + physical_x) as usize;

@@ -40,7 +40,7 @@ pub(super) struct FrameDeclaration {
     scene: ResourceId,
     output: ResourceId,
     shared_transients: Vec<SharedTransient>,
-    shared_consumers: Vec<&'static str>,
+    shared_consumers: Vec<Vec<&'static str>>,
 }
 
 pub(super) struct FramePlan {
@@ -63,12 +63,20 @@ impl FrameDeclaration {
         let canvas = packet.world_canvas();
         let extent = canvas.map_or(target_extent, |canvas| canvas.extent());
         let candidates = plan_effects(world, packet, extent, gpu, passes);
-        let mut shared_consumers: Vec<_> = candidates
-            .iter()
-            .flat_map(|effect| effect.labels.iter().copied())
+        let shared_consumers: Vec<Vec<_>> = (0..packet.views().len())
+            .map(|view| {
+                let mut labels: Vec<_> = candidates
+                    .iter()
+                    .filter(|effect| {
+                        effect.views.contains(&None) || effect.views.contains(&Some(view))
+                    })
+                    .flat_map(|effect| effect.labels.iter().copied())
+                    .collect();
+                labels.sort_unstable();
+                labels.dedup();
+                labels
+            })
             .collect();
-        shared_consumers.sort_unstable();
-        shared_consumers.dedup();
         let needs_hdr = passes.prepare_views(world, packet, &shared_consumers);
         let mut hdr = frame.hdr().or_else(|| {
             (needs_hdr && packet.post_process_mode() == PostProcessMode::Inherit)
@@ -95,9 +103,9 @@ impl FrameDeclaration {
                 || candidates.iter().any(|effect| {
                     effect.stage != PostProcessStage::AfterView
                         && effect
-                            .labels
-                            .iter()
-                            .all(|label| shared_resource(&views.shared_transients, label).is_some())
+                            .supported_views(&views.shared_transients)
+                            .next()
+                            .is_some()
                 })
         };
         if hdr.is_none() && has_effect(&views) {
@@ -183,7 +191,7 @@ impl FrameDeclaration {
         ))
     }
 
-    pub fn shared_consumers(&self) -> &[&'static str] {
+    pub fn shared_consumers(&self) -> &[Vec<&'static str>] {
         &self.shared_consumers
     }
 
@@ -222,7 +230,7 @@ fn declare_views(
     target_format: wgpu::TextureFormat,
     linear: bool,
     passes: &RenderPassRegistry,
-    (effects, shared_consumers): (&[EffectCandidate], &[&'static str]),
+    (effects, shared_consumers): (&[EffectCandidate], &[Vec<&'static str>]),
 ) -> Result<DeclaredViews, WgpuRenderError> {
     let canvas = packet.world_canvas();
     let extent = canvas.map_or(packet.target().extent(), |canvas| canvas.extent());
@@ -261,7 +269,7 @@ fn declare_views(
         let mut view_graph = ViewGraph {
             graph: &mut graph,
             shared_transients: &mut shared_transients,
-            shared_consumers,
+            shared_consumers: &shared_consumers[index],
             device,
             extent,
             format: scene_format,
@@ -301,12 +309,7 @@ fn declare_views(
             let Some(reads) = effect
                 .labels
                 .iter()
-                .map(|label| {
-                    shared_transients.iter().find_map(|entry| {
-                        (entry.label == *label && entry.writers.last() == Some(&index))
-                            .then_some(entry.resource)
-                    })
-                })
+                .map(|label| shared_resource(&shared_transients, label, Some(index)))
                 .collect::<Option<Vec<_>>>()
             else {
                 continue;
@@ -358,16 +361,31 @@ struct EffectCandidate {
 }
 
 impl EffectCandidate {
+    fn supported_views<'a>(
+        &'a self,
+        shared: &'a [SharedTransient],
+    ) -> impl Iterator<Item = Option<usize>> + 'a {
+        self.views.iter().copied().filter(|&view| {
+            self.labels
+                .iter()
+                .all(|label| shared_resource(shared, label, view).is_some())
+        })
+    }
+
     fn resolve(
         &self,
         shared: &[SharedTransient],
     ) -> Option<Result<PlannedEffect, WgpuRenderError>> {
+        let views: Vec<_> = self.supported_views(shared).collect();
+        if views.is_empty() {
+            return None;
+        }
         let view_reads = self
             .labels
             .iter()
-            .map(|label| shared_resource(shared, label))
+            .map(|label| shared_resource(shared, label, None))
             .collect::<Option<Vec<_>>>()?;
-        Some(self.resolve_with_reads(self.views.clone(), view_reads))
+        Some(self.resolve_with_reads(views, view_reads))
     }
 
     fn resolve_with_reads(
@@ -386,9 +404,18 @@ impl EffectCandidate {
     }
 }
 
-fn shared_resource(shared: &[SharedTransient], label: &str) -> Option<ResourceId> {
+fn shared_resource(
+    shared: &[SharedTransient],
+    label: &str,
+    view: Option<usize>,
+) -> Option<ResourceId> {
     shared.iter().find_map(|entry| {
-        (entry.label == label && !entry.writers.is_empty()).then_some(entry.resource)
+        (entry.label == label
+            && view.map_or_else(
+                || !entry.writers.is_empty(),
+                |view| entry.writers.contains(&view),
+            ))
+        .then_some(entry.resource)
     })
 }
 

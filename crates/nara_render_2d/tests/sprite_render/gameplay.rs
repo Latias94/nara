@@ -255,13 +255,14 @@ fn picking_uses_anchored_transformed_quads_layers_and_painter_order() {
     let broad = world
         .spawn((quad.clone().with_layer(3), Pickable2d, layer1))
         .id();
-    let mut anchored = Sprite::from_color(Vec2::new(4.0, 2.0), Color::WHITE).with_layer(1);
+    // The higher painter layer wins the overlap even at a lower world Z.
+    let mut anchored = Sprite::from_color(Vec2::new(4.0, 2.0), Color::WHITE).with_layer(4);
     anchored.anchor = SpriteAnchor {
         normalized: Vec2::new(0.5, -0.5),
     };
     let transform = Transform2d::from_xy(1.0, 1.0)
         .with_rotation(FRAC_PI_2)
-        .with_z(2.5);
+        .with_z(-2.5);
     let top = world.spawn((anchored, transform, Pickable2d, layer1)).id();
     world.spawn((
         quad.with_layer(999),

@@ -306,6 +306,8 @@ impl<'a> RenderFrameBuilder<'a> {
                 image_input_packets: Arc::default(),
                 world_canvas,
                 captured_time: self.views.captured_time(),
+                #[cfg(feature = "wgpu")]
+                fallback_virtual_time: None,
                 world_origin_offset: self.views.world_origin_offset,
             }));
         }

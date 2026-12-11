@@ -113,7 +113,11 @@ fn nara_surface_replay_normal(input: Varyings, front: bool, masked: bool, dither
     let mapped = material_varyings(input, stock, gradients, front);
     let surface = material_surface(mapped, input.uv, stock, gradients, front);
     nara_surface_clip(input, surface, masked, dithered);
-    return vec4f(normalize(nara_surface_view.world_to_view_normal * surface.world_normal), 1.0);
+    let geometric = geometric_normal(gradients);
+    let toward_camera = unit(select(-view.forward.xyz, -input.relative, view.eye.w != 0.0), geometric);
+    let normal = unit(surface.world_normal, geometric);
+    let facing = faceForward(normal, -toward_camera, normal);
+    return vec4f(normalize(nara_surface_view.world_to_view_normal * facing), 1.0);
 }
 
 @fragment

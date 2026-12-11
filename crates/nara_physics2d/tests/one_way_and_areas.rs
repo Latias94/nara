@@ -1430,6 +1430,10 @@ fn live_tile_grid_merges_cells_and_reclaims_generated_colliders_on_edit() {
 }
 
 #[cfg(feature = "scene-runtime")]
+#[derive(bevy_ecs::prelude::Component)]
+struct SuspendedTilemap;
+
+#[cfg(feature = "scene-runtime")]
 fn tilemap_app() -> (App, Entity) {
     use nara_asset::{
         AssetAppExt, AssetPlugin, NpakEntryKind, RuntimeAssetMode, RuntimeAssetSource,
@@ -1480,6 +1484,7 @@ fn tilemap_app() -> (App, Entity) {
     ))
     .unwrap();
     let world = app.world_mut().unwrap();
+    world.register_disabling_component::<SuspendedTilemap>();
     load_asset_sync::<TileSetAsset>(world, tileset).unwrap();
     let map = world
         .spawn(TilemapSource {
@@ -1528,6 +1533,62 @@ fn hydrated_one_way_tiles_enable_solver_contacts_and_keep_their_collision_layer(
     assert!(position(&app, solid).y < 0.0);
     step(&mut app, 110);
     near(position(&app, jumper).y, 0.5, 0.008);
+}
+
+#[cfg(feature = "scene-runtime")]
+#[test]
+fn disabled_live_grid_retires_previously_cooked_colliders() {
+    use bevy_ecs::entity_disabling::Disabled;
+    use nara_physics2d::{TileCollision2d, TilemapColliderGrid2d, TilemapColliders2d};
+
+    for custom in [false, true] {
+        let (mut app, map) = tilemap_app();
+        let original = app
+            .world()
+            .get::<TilemapColliders2d>(map)
+            .unwrap()
+            .entities()
+            .to_vec();
+        let mut map_entity = app.world_mut().unwrap().entity_mut(map);
+        map_entity.insert(TilemapColliderGrid2d::new(
+            Vec2::ONE,
+            [(0, 0, TileCollision2d::SOLID)],
+        ));
+        if custom {
+            map_entity.insert(SuspendedTilemap);
+        } else {
+            map_entity.insert(Disabled);
+        }
+        step(&mut app, 1);
+        let world = app.world();
+        assert!(world.get::<TilemapColliders2d>(map).is_none());
+        assert!(
+            original
+                .iter()
+                .all(|&entity| world.get_entity(entity).is_err())
+        );
+        assert_eq!(
+            world
+                .resource::<PhysicsWorld2d>()
+                .compound_colliders()
+                .count(),
+            0
+        );
+
+        app.world_mut()
+            .unwrap()
+            .entity_mut(map)
+            .remove::<(Disabled, SuspendedTilemap)>();
+        step(&mut app, 1);
+        assert_eq!(
+            app.world()
+                .get::<TilemapColliders2d>(map)
+                .unwrap()
+                .entities()
+                .len(),
+            1
+        );
+    }
 }
 
 #[cfg(feature = "scene-runtime")]

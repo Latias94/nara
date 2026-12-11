@@ -103,7 +103,6 @@ fn repeated_scene_switches_release_unused_native_textures() {
     app.add_plugins(DefaultPlugins::headless()).unwrap();
     app.add_plugins((
         RenderPlugin::default(),
-        Camera2dPlugin,
         ImagePreparePlugin,
         SpriteRenderPlugin,
     ))

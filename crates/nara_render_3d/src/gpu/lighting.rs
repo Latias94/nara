@@ -1,4 +1,7 @@
-use std::f32::consts::{FRAC_PI_2, FRAC_PI_4};
+use std::{
+    collections::{HashMap, hash_map::Entry},
+    f32::consts::{FRAC_PI_2, FRAC_PI_4},
+};
 
 use bytemuck::{Pod, Zeroable};
 use nara_app::diagnostics::emit_diagnostic_to_tracing;
@@ -128,18 +131,19 @@ pub(super) struct SceneLights {
 
 #[derive(Default)]
 pub(super) struct CookieWarnings {
-    world: Option<WorldId>,
-    entities: EntityHashSet,
+    entities: HashMap<WorldId, EntityHashSet>,
 }
 
 impl CookieWarnings {
     fn capture(&mut self, world: &World) {
-        if self.world != Some(world.id()) {
-            self.world = Some(world.id());
-            self.entities.clear();
+        if let Entry::Occupied(mut entries) = self.entities.entry(world.id()) {
+            entries
+                .get_mut()
+                .retain(|&entity| world.get_entity(entity).is_ok());
+            if entries.get().is_empty() {
+                entries.remove();
+            }
         }
-        self.entities
-            .retain(|&entity| world.get_entity(entity).is_ok());
     }
 
     fn resolve<'a>(
@@ -155,7 +159,7 @@ impl CookieWarnings {
             return None;
         }
         // Report incompatible inputs at each step of the image fallback chain.
-        let mut supported = |image: &&ImageAsset| self.accepts(entity, image);
+        let mut supported = |image: &&ImageAsset| self.accepts(world.id(), entity, image);
         cookie
             .texture
             .as_ref()
@@ -169,11 +173,11 @@ impl CookieWarnings {
             .or_else(|| resolve_image_product(world, cookie.image?).filter(supported))
     }
 
-    fn accepts(&mut self, entity: Entity, image: &ImageAsset) -> bool {
+    fn accepts(&mut self, world: WorldId, entity: Entity, image: &ImageAsset) -> bool {
         if image.format() == ImageFormat::Rgba8 && !image.flags().contains(ImageFlags::NORMAL_MAP) {
             return true;
         }
-        if self.entities.insert(entity) {
+        if self.entities.entry(world).or_default().insert(entity) {
             emit_diagnostic_to_tracing(&Diagnostic {
                 severity: DiagnosticSeverity::Warning,
                 code: Some("render3d.light_cookie.image_format".into()),

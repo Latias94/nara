@@ -75,8 +75,8 @@ pub mod prelude {
     #[cfg(feature = "tiles")]
     pub use crate::tilemap::{
         TileAtlasLayout, TileAutotileRule, TileCell, TileCoord, TileDefinition, TileIndex,
-        TileLayer, TileNeighborMatch, TileRotation, TileSet, TileSetAsset, TileTerrain,
-        TileTerrainId, Tilemap,
+        TileLayer, TileNeighborMatch, TileRotation, TileRuleCandidate, TileRuleNeighbors, TileSet,
+        TileSetAsset, TileTerrain, TileTerrainId, Tilemap,
     };
     pub use crate::{
         Bone2d, CanvasBlendMode2d, CanvasGroup2d, ClipMask2d, GpuParticleEmitter2d,

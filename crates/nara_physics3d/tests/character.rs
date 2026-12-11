@@ -318,6 +318,51 @@ fn motor_derives_its_shape_and_lands_with_gravity_and_a_collider_offset() {
 }
 
 #[test]
+fn motor_keeps_tangential_gravity_along_floors_and_ceilings() {
+    for direction in [-1.0, 1.0] {
+        let mut app = app();
+        let world = app.world_mut().unwrap();
+        world
+            .resource_mut::<PhysicsWorld3d>()
+            .set_gravity(Vec3::new(3.0, direction * 9.81, 0.0))
+            .unwrap();
+        let surface = world
+            .spawn((
+                cuboid(4.0, 0.5, 4.0),
+                Transform3d::from_xyz(0.0, 0.5 * direction, 0.0),
+            ))
+            .id();
+        let actor = world
+            .spawn((
+                BALL,
+                CharacterMotor3d::default().with_gravity_scale(1.0),
+                Transform3d::from_xyz(0.0, -0.6 * direction, 0.0),
+            ))
+            .id();
+        for _ in 0..40 {
+            app.step_fixed(STEP).unwrap();
+        }
+        let world = app.world();
+        let movement = world
+            .get::<CharacterState3d>(actor)
+            .unwrap()
+            .movement
+            .unwrap()
+            .unwrap();
+        if direction < 0.0 {
+            assert_eq!(movement.ground_entity, Some(surface));
+        } else {
+            assert!(movement.hit_ceiling);
+        }
+        let position = world.get::<Transform3d>(actor).unwrap().translation;
+        assert!(
+            position.x > 0.5,
+            "tangential gravity stopped at {position:?}"
+        );
+    }
+}
+
+#[test]
 fn jumps_use_coyote_and_buffer_windows_once() {
     let step = Duration::from_millis(10);
     let mut timers = CharacterJumpTimers3d::new(step * 3, step * 3);

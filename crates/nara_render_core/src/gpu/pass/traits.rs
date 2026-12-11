@@ -5,7 +5,7 @@ use nara_ecs::World;
 use nara_window::WindowId;
 
 use crate::{
-    Extent2d, ExtractedView, RenderFramePacket, RenderImage2d,
+    Extent2d, ExtractedView, RenderFramePacket, RenderImage2d, RenderViewId,
     gpu::{GpuContext, GraphPass, PooledTextureDescriptor, ViewGraph, WgpuRenderError},
 };
 
@@ -86,8 +86,8 @@ pub trait RenderViewPass: Any {
     /// after `begin_frame` before recording the destination.
     fn prepare(&mut self, _world: &World, _frame: &RenderFramePacket) {}
 
-    /// Captures a destination with access to declared post-process reads. The default forwards
-    /// to `prepare`. Use the lookup to avoid capturing data for unrequested shared attachments.
+    /// Captures a destination with access to post-process reads across its views.
+    /// The default forwards to `prepare`.
     fn prepare_with_shared_transients(
         &mut self,
         world: &World,
@@ -95,6 +95,22 @@ pub trait RenderViewPass: Any {
         _has_consumer: &dyn Fn(&'static str) -> bool,
     ) {
         self.prepare(world, frame);
+    }
+
+    /// Captures a destination with the post-process read requests for each view.
+    /// The default supplies their union to `prepare_with_shared_transients`.
+    fn prepare_with_view_transients(
+        &mut self,
+        world: &World,
+        frame: &RenderFramePacket,
+        has_consumer: &dyn Fn(RenderViewId, &'static str) -> bool,
+    ) {
+        self.prepare_with_shared_transients(world, frame, &|label| {
+            frame
+                .views()
+                .iter()
+                .any(|view| has_consumer(view.id, label))
+        });
     }
 
     /// Declares same-submission image reads inferred from this destination's draw data.

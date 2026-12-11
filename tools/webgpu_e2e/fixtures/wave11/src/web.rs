@@ -59,7 +59,6 @@ pub async fn nara_segmented_start() -> Result<(), wasm_bindgen::JsValue> {
     async {
         let mut app = crate::boot::app(DefaultPlugins::headless()).await?;
         app.add_plugins(RenderPlugin::default())?
-            .add_plugins(Camera2dPlugin)?
             .add_plugins(ImagePreparePlugin)?
             .add_plugins(SpriteRenderPlugin)?;
         let manifest = nara::render_wgpu::desktop::load_web_pso_manifest()

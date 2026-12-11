@@ -74,16 +74,16 @@ fn extract(
             }
             let z = mesh.painter_order(global)?.z;
             let affine = global.affine();
-            if !affine.is_finite() {
-                return None;
-            }
             let geometry = meshes.get(mesh.mesh)?.clone();
-            let image = images.image(mesh.texture, None)?;
             let palette = geometry
                 .skin_weights()
                 .map(|_| skin_scene.palette(entity, affine, &geometry))
                 .transpose();
             let palette = warnings.palette_for_draw(entity, palette, emit_diagnostic_to_tracing)?;
+            if !affine.is_finite() {
+                return None;
+            }
+            let image = images.image(mesh.texture, None)?;
             let (normal, normal_scale) = skin.filter(|_| palette.is_some() && !unlit).map_or(
                 (NormalMapState::Absent, 1.0),
                 |skin| {
@@ -170,37 +170,48 @@ mod tests {
         let mut params = SystemState::<SkinScene>::new(&mut world);
         let mut emitted = Vec::new();
         let mut warnings = SkinWarnings::default();
-        let mut draw = |world: &mut World| {
+        let mut draw = |world: &mut World, affine| {
             let skin = params.get(world).unwrap();
-            let palette = skin.palette(entity, Affine2::IDENTITY, &mesh).map(Some);
+            let palette = skin.palette(entity, affine, &mesh).map(Some);
             warnings.palette_for_draw(entity, palette, |diagnostic| {
                 emitted.push(diagnostic.clone())
             })
         };
 
-        assert!(draw(&mut world).is_none());
-        assert!(draw(&mut world).is_none());
+        let invalid = Affine2::from_translation(Vec2::new(f32::INFINITY, 0.0));
+        assert!(draw(&mut world, invalid).is_none());
+        assert!(draw(&mut world, invalid).is_none());
+        assert!(draw(&mut world, Affine2::IDENTITY).is_none());
+        assert!(draw(&mut world, Affine2::IDENTITY).is_none());
         world.entity_mut(entity).insert(Skeleton2d {
             joints: vec![bone.into()],
         });
-        assert!(draw(&mut world).is_none());
-        assert!(draw(&mut world).is_none());
+        assert!(draw(&mut world, Affine2::IDENTITY).is_none());
+        assert!(draw(&mut world, Affine2::IDENTITY).is_none());
         world.entity_mut(bone).insert(Bone2d::default());
         assert_eq!(
-            draw(&mut world).unwrap().unwrap().as_ref(),
+            draw(&mut world, Affine2::IDENTITY)
+                .unwrap()
+                .unwrap()
+                .as_ref(),
             [Affine2::IDENTITY]
         );
         world.entity_mut(bone).remove::<Bone2d>();
-        assert!(draw(&mut world).is_none());
+        assert!(draw(&mut world, Affine2::IDENTITY).is_none());
 
-        assert_eq!(emitted.len(), 3);
+        assert_eq!(emitted.len(), 4);
         assert!(
             emitted
                 .iter()
                 .all(|diagnostic| diagnostic.severity == DiagnosticSeverity::Warning)
         );
-        assert!(emitted[0].message.contains("Skeleton2d"));
-        assert!(emitted[1].message.contains("Bone2d"));
-        assert_eq!(emitted[1], emitted[2]);
+        assert!(
+            emitted[0]
+                .message
+                .contains(&SkinError::InvalidMeshTransform.to_string())
+        );
+        assert!(emitted[1].message.contains("Skeleton2d"));
+        assert!(emitted[2].message.contains("Bone2d"));
+        assert_eq!(emitted[2], emitted[3]);
     }
 }

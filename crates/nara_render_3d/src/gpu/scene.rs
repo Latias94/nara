@@ -366,11 +366,12 @@ impl Scene {
             let outlined = self
                 .outlined
                 .get_or_insert_with(|| capture_outlines(world, self.outline_markers.iter(world)));
-            self.target.has_outlines = self
-                .instances
-                .draws
-                .iter()
-                .any(|draw| outlined.contains_key(&draw.entity));
+            self.target.has_outlines = !outlined.is_empty()
+                && self
+                    .instances
+                    .draws
+                    .iter()
+                    .any(|draw| outlined.contains_key(&draw.entity));
         }
         self.target.shadow_config = world
             .get_resource::<ShadowConfig3d>()
@@ -783,21 +784,15 @@ impl Camera {
     /// Always prefers the exact captured `ViewMapping3d::camera_world_position` (including shot
     /// overrides and local offsets) so `relative_clip` matches the origin-free projection.
     pub(super) fn relative_origin(self, settings: Option<&ViewSettings>) -> Vec3 {
-        self.mapping
-            .camera_world_position()
-            .unwrap_or_else(|| self.position(settings))
-    }
-
-    pub(super) fn position(self, settings: Option<&ViewSettings>) -> Vec3 {
-        if self.eye.w != 0.0 {
-            self.mapping
-                .camera_world_position()
-                .unwrap_or_else(|| self.eye.truncate())
-        } else {
-            settings
-                .and_then(|settings| settings.camera_position)
-                .unwrap_or(self.near_center)
-        }
+        self.mapping.camera_world_position().unwrap_or_else(|| {
+            if self.eye.w != 0.0 {
+                self.eye.truncate()
+            } else {
+                settings
+                    .and_then(|settings| settings.camera_position)
+                    .unwrap_or(self.near_center)
+            }
+        })
     }
 }
 

@@ -19,7 +19,6 @@ pub(super) fn verify(mut app: App) -> Result<(), Box<dyn Error>> {
     app.add_plugins((DefaultPlugins::headless(), RenderPlugin::default()))?;
     #[cfg(feature = "render-2d")]
     app.add_plugins((
-        Camera2dPlugin,
         nara::render_core::image::ImagePreparePlugin,
         nara::render2d::sprite_render::SpriteRenderPlugin,
     ))?;

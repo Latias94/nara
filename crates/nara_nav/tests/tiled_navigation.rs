@@ -9,14 +9,15 @@ use std::{
 #[cfg(feature = "nav-bake")]
 use glam::Vec3Swizzles;
 use nara_app::App;
+use nara_asset::AssetPlugin;
 use nara_core::{Quat, Vec2, Vec3};
 use nara_ecs::Entity;
 #[cfg(feature = "nav-bake")]
 use nara_nav::RerecastTileBaker;
 use nara_nav::{
-    NavAgent3d, NavAreaId, NavAreaMask, NavMeshAsset, NavMeshQuery, NavMeshTile3d, NavObstacle3d,
-    NavObstacleShape3d, NavQueryFilter, NavTileBakeError, NavTileBakeRequest, NavTileBaker,
-    NavTileBounds, NavTileConfig, NavTileCoord, TiledNavMesh3d, TiledNavMesh3dPlugin,
+    Nav3dPlugin, NavAgent3d, NavAreaId, NavAreaMask, NavMeshAsset, NavMeshQuery, NavMeshTile3d,
+    NavObstacle3d, NavObstacleShape3d, NavQueryFilter, NavTileBakeError, NavTileBakeRequest,
+    NavTileBaker, NavTileBounds, NavTileConfig, NavTileCoord, TiledNavMesh3d, TiledNavMesh3dPlugin,
     TiledNavMeshStats, TiledNavRaycastOutcome,
 };
 use nara_scene::spatial::{ChildOf, Transform3d};
@@ -1024,6 +1025,51 @@ fn tiled_agent_app(nav: TiledNavMesh3d, start: Vec3, agent: NavAgent3d) -> (App,
         .spawn((Transform3d::from_translation(start), agent))
         .id();
     (app, entity)
+}
+
+#[test]
+fn default_tiled_plugin_uses_single_mesh_until_tiles_are_available() {
+    let mesh = rectangle(point(0.0, 0.0), point(8.0, 4.0));
+    let tiled = TiledNavMesh3d::from_mesh(config(), &mesh).unwrap();
+    let start = point(1.0, 2.0);
+    let first_goal = point(3.0, 2.0);
+    let mut app = App::new();
+    app.add_plugins((AssetPlugin, Nav3dPlugin, TiledNavMesh3dPlugin::default()))
+        .unwrap();
+    app.insert_resource(NavMeshQuery::new(Arc::new(mesh)).unwrap())
+        .unwrap();
+    let agent = app
+        .world_mut()
+        .unwrap()
+        .spawn((
+            Transform3d::from_translation(start),
+            NavAgent3d::autonomous(first_goal),
+        ))
+        .id();
+    assert_eq!(grid(&app).tile_count(), 0);
+    for _ in 0..150 {
+        step(&mut app);
+    }
+    let position = app.world().get::<Transform3d>(agent).unwrap().translation;
+    let state = app.world().get::<NavAgent3d>(agent).unwrap();
+    assert!(state.is_finished() && state.tile_corridor().is_empty());
+    assert!(position.distance(first_goal) < 0.001, "{position:?}");
+
+    app.insert_resource(tiled).unwrap();
+    let goal = point(7.0, 2.0);
+    app.world_mut()
+        .unwrap()
+        .get_mut::<NavAgent3d>(agent)
+        .unwrap()
+        .set_target(goal);
+    step(&mut app);
+    let state = app.world().get::<NavAgent3d>(agent).unwrap();
+    assert!(state.has_path() && !state.tile_corridor().is_empty());
+    for _ in 0..150 {
+        step(&mut app);
+    }
+    let position = app.world().get::<Transform3d>(agent).unwrap().translation;
+    assert!(position.distance(goal) < 0.001, "{position:?}");
 }
 
 #[test]

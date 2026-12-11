@@ -276,7 +276,9 @@ impl Plugin for Ragdoll3dPlugin {
                 CoreStage::PostUpdate,
                 apply_pose
                     .in_set(Ragdoll3dSet::ApplyPose)
-                    .after(SpatialSet::PostUpdate)
+                    .in_set(SpatialSet::PostUpdate)
+                    .after(nara_scene::spatial::Spatial3dPass(SpatialSet::PostUpdate))
+                    .before(WorldOriginRebaseSet)
                     .after(PosePostProcessSet::Prepare)
                     .before(PosePostProcessSet::SolveIk),
             )?;

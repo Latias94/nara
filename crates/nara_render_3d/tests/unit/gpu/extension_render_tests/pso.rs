@@ -164,7 +164,12 @@ fn cook_state_requires_a_lock_before_reading_an_archive_but_exports_do_not() {
         fs::write(directory.join("game.npak"), &pack).unwrap();
         fs::write(directory.join(PSO_MANIFEST_COOKED), &cooked).unwrap();
     }
-    let read = |directory: &Path| crate::open_archive_with_pso(&directory.join("game.npak"));
+    let read = |directory: &Path| {
+        nara_scene::cooked::boot::open_scene_archive_with(
+            &directory.join("game.npak"),
+            crate::read_pso_manifest,
+        )
+    };
     assert_eq!(read(temp.path()).unwrap().1, Some(manifest.clone()));
     assert!(matches!(read(&state), Err(error) if error.kind() == std::io::ErrorKind::NotFound));
     fs::write(state.join("cook.lock"), []).unwrap();

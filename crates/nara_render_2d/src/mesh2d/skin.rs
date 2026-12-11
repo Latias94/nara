@@ -91,6 +91,10 @@ fn palette<'w>(
     scenes: Option<&SceneManager>,
     entity: impl Fn(Entity) -> Option<RigComponents<'w>>,
 ) -> Result<SkinPalette, SkinError> {
+    let host = host.as_daffine2();
+    if !host.is_finite() || host.matrix2.determinant() == 0.0 {
+        return Err(SkinError::InvalidMeshTransform);
+    }
     let resolve = |reference: SkeletonEntity2d, member: Option<&SceneMember>| {
         if let Some(live) = reference.live {
             return entity(live);
@@ -107,10 +111,6 @@ fn palette<'w>(
     };
     let rig = root.1.ok_or(SkinError::MissingSkeleton)?;
     let joint_count = mesh.required_joint_count();
-    let host = host.as_daffine2();
-    if !host.is_finite() || host.matrix2.determinant() == 0.0 {
-        return Err(SkinError::InvalidMeshTransform);
-    }
     let mesh_from_world = host.inverse();
     let mut palette = vec![Affine2::IDENTITY; joint_count];
     for &joint in mesh.required_joints() {

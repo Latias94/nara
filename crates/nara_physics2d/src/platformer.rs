@@ -27,7 +27,7 @@ use crate::{
 
 // Match the controller's minimum upward component for supporting normals.
 const GROUND_DOT: f32 = 1.0e-3;
-// Rapier predicts solid support up to this far beyond the controller's offset.
+// Rapier predicts solid support up to this many meters beyond the controller's offset.
 const GROUND_PREDICTION: f32 = 0.05;
 const ONE_WAY_EPSILON: f32 = 1.0e-5;
 const NORMAL_NUDGE: f32 = 1.0e-4;
@@ -324,6 +324,7 @@ impl PhysicsWorld2d {
         run(PlatformerSweep {
             shape,
             config,
+            length_unit: self.pixels_per_meter(),
             solids,
             one_way,
             surfaces: &self.one_way,
@@ -335,6 +336,7 @@ impl PhysicsWorld2d {
 struct PlatformerSweep<'a> {
     shape: &'a SharedShape,
     config: PlatformerConfig,
+    length_unit: f32,
     surfaces: &'a OneWayState,
     entity: Option<bevy_ecs::entity::Entity>,
     solids: QueryPipeline<'a>,
@@ -412,7 +414,10 @@ impl<'a> PlatformerSweep<'a> {
     ) -> Result<PlatformerMovement, PhysicsError> {
         let up = native_vector(self.config.up);
         let margin = self.config.margin;
-        let probe = cast_options(margin + NORMAL_NUDGE, GROUND_PREDICTION);
+        let probe = cast_options(
+            margin + NORMAL_NUDGE * self.length_unit,
+            GROUND_PREDICTION * self.length_unit,
+        );
         let starting_ground = self.ground_hit(&pose, probe, None);
         let mut result = PlatformerMovement::default();
         let (mut translation, landed) = self.sweep_movement(pose, desired, &mut result, path);
@@ -421,7 +426,7 @@ impl<'a> PlatformerSweep<'a> {
         let taking_off = !landed && desired_up > 0.0 && moved_up > 0.0;
         let mut ground = None;
         if desired_up <= 0.0
-            && moved_up <= NORMAL_NUDGE + SWEEP_MIN_STEP
+            && moved_up <= (NORMAL_NUDGE + SWEEP_MIN_STEP) * self.length_unit
             && let Some(snap) = self.config.snap_to_ground
             && starting_ground.is_some()
             && let Some(hit) = self.ground_hit(
@@ -485,6 +490,7 @@ impl<'a> PlatformerSweep<'a> {
         Self {
             shape: self.shape,
             config: self.config,
+            length_unit: self.length_unit,
             surfaces: self.surfaces,
             entity: self.entity,
             solids: exclude(self.solids),
@@ -532,7 +538,9 @@ impl<'a> PlatformerSweep<'a> {
                     .sweep_solids(landing_pose, climb, result, path)
                     .translation();
                 let mut translation = translation + climbed;
-                if fraction < 1.0 && climbed.dot(outward) + ONE_WAY_EPSILON >= rise_to_top {
+                if fraction < 1.0
+                    && climbed.dot(outward) + ONE_WAY_EPSILON * self.length_unit >= rise_to_top
+                {
                     let top_pose = Pose::from_translation(translation) * pose;
                     let across = lateral - climb.reject_from_normalized(outward);
                     translation += self
@@ -561,7 +569,7 @@ impl<'a> PlatformerSweep<'a> {
 
         for _ in 0..MAX_SWEEP_ITERS {
             let dist = remaining.length();
-            if dist <= SWEEP_MIN_STEP {
+            if dist <= SWEEP_MIN_STEP * self.length_unit {
                 break;
             }
             let dir = remaining / dist;
@@ -613,8 +621,15 @@ impl<'a> PlatformerSweep<'a> {
                 continue;
             }
 
-            remaining =
-                slide_along_surface(desired, remaining, normal, up, is_wall, is_nonslip_slope);
+            remaining = slide_along_surface(
+                desired,
+                remaining,
+                normal,
+                up,
+                is_wall,
+                is_nonslip_slope,
+                self.length_unit,
+            );
         }
 
         if let Some(landing) =
@@ -653,16 +668,17 @@ impl<'a> PlatformerSweep<'a> {
                 (collider_pose, collider.shape())
             };
         let margin = self.config.margin;
+        let contact_tolerance = 1.0e-3 * self.length_unit;
         let Ok(Some(found)) = contact(
             &part_pose,
             part_shape,
             hit_pose,
             self.shape.as_ref(),
-            margin + 2.0e-3,
+            margin + 2.0 * contact_tolerance,
         ) else {
             return base;
         };
-        if found.dist > margin + 1.0e-3 {
+        if found.dist > margin + contact_tolerance {
             return base;
         }
         // `parry2d::query::contact` already returns `normal1` in world space.
@@ -725,7 +741,7 @@ impl<'a> PlatformerSweep<'a> {
             return false;
         };
         let step_height = max_height - hit.time_of_impact;
-        if step_height <= SWEEP_MIN_STEP {
+        if step_height <= SWEEP_MIN_STEP * self.length_unit {
             return false;
         }
         let hit_normal = hit.normal;
@@ -743,7 +759,7 @@ impl<'a> PlatformerSweep<'a> {
         let nudge_distance = horizontal_nudge.length();
         if let Some(mut one_way) = self.one_way {
             one_way.filter.flags |= queries.filter.flags & QueryFilterFlags::EXCLUDE_DYNAMIC;
-            if nudge_distance > SWEEP_MIN_STEP
+            if nudge_distance > SWEEP_MIN_STEP * self.length_unit
                 && self
                     .cast_support(
                         &one_way,
@@ -867,7 +883,7 @@ impl<'a> PlatformerSweep<'a> {
         let up = native_vector(self.config.up);
         let motion_epsilon = direction.length() * ONE_WAY_EPSILON;
         let margin = self.config.margin;
-        let epsilon = margin.min(ONE_WAY_EPSILON);
+        let epsilon = margin.min(ONE_WAY_EPSILON * self.length_unit);
         let end = Pose::from_translation(direction * options.max_time_of_impact) * *pose;
         let bounds = shape
             .compute_aabb(pose)
@@ -993,14 +1009,15 @@ fn slide_along_surface(
     up: Vector,
     is_wall: bool,
     is_nonslip_slope: bool,
+    length_unit: f32,
 ) -> Vector {
     let slide = project_tangent(remaining, normal);
     let horiz_input = desired - up * desired.dot(up);
     let horiz_slide = project_tangent(horiz_input, normal);
-    let eps = SLOPE_EPSILON * remaining.length().max(1.0);
-    let horiz_eps = SLOPE_EPSILON * horiz_input.length().max(1.0);
+    let eps = SLOPE_EPSILON * remaining.length().max(length_unit);
+    let horiz_eps = SLOPE_EPSILON * horiz_input.length().max(length_unit);
     let climbing = slide.dot(up) > eps;
-    let climbing_intent = desired.dot(up) > SLOPE_EPSILON;
+    let climbing_intent = desired.dot(up) > SLOPE_EPSILON * length_unit;
     let slipping = slide.dot(up) < -eps;
     let slipping_intent = horiz_slide.dot(up) < -horiz_eps;
 
@@ -1011,7 +1028,7 @@ fn slide_along_surface(
     } else {
         slide
     };
-    allowed + normal * NORMAL_NUDGE
+    allowed + normal * (NORMAL_NUDGE * length_unit)
 }
 
 fn cast_options(margin: f32, distance: f32) -> ShapeCastOptions {

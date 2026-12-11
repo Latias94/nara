@@ -94,7 +94,7 @@ pub(crate) fn update(
     let mut crowd = Vec::new();
     let mut moving = Vec::new();
     let mut shapes = Vec::new();
-    let tiled = tiled.as_deref();
+    let tiled = tiled.as_deref().filter(|grid| grid.tile_count() != 0);
     let mut filter = tiled
         .map_or_else(|| nav.filter(), TiledNavMesh3d::filter)
         .clone();

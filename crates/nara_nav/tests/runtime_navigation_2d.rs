@@ -482,3 +482,41 @@ fn auto_move_follows_an_explicit_path_like_a_target() {
             .is_finished()
     );
 }
+
+#[test]
+fn explicit_auto_paths_reject_stale_queries_and_distant_entry_points() {
+    let mut app = App::new();
+    app.add_plugins((AssetPlugin, Nav2dPlugin)).unwrap();
+    let world = app.world_mut().unwrap();
+    let nav = query(grid(4, 4, |_, _| true));
+    let start = Vec2::splat(0.5);
+    let goal = Vec2::new(3.5, 0.5);
+    let find = |nav: &NavMesh2dQuery| {
+        nav.find_path(start, goal, &NavQueryFilter::default())
+            .unwrap()
+    };
+    let current = find(&nav);
+    let stale = find(&query(grid(4, 4, |_, _| true)));
+    world.insert_resource(nav);
+    let distant = Vec2::new(0.5, 3.5);
+    let spawn = |world: &mut nara_ecs::World, path, origin| {
+        let mut agent = NavAgent2d::default()
+            .with_auto_move(true)
+            .with_max_snap_distance(0.25);
+        agent.set_path(path);
+        world
+            .spawn((agent, Transform2d::from_translation(origin)))
+            .id()
+    };
+    let stale_agent = spawn(world, stale, start);
+    let distant_agent = spawn(world, current, distant);
+    app.step_fixed(Duration::from_millis(16)).unwrap();
+    assert_eq!(position(&app, stale_agent), start);
+    assert_eq!(position(&app, distant_agent), distant);
+    let mut agent = app
+        .world_mut()
+        .unwrap()
+        .get_mut::<NavAgent2d>(stale_agent)
+        .unwrap();
+    assert!(agent.advance(start, 0.1).x > start.x);
+}

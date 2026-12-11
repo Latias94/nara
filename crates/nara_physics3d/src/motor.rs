@@ -183,10 +183,11 @@ fn sweep_motor(
         },
         include,
     )?;
-    let gravity_velocity = if movement.grounded || movement.hit_ceiling {
-        Vec3::ZERO
-    } else {
-        gravity_velocity
-    };
+    let gravity_velocity = [movement.ground_normal, movement.ceiling_normal]
+        .into_iter()
+        .flatten()
+        .fold(gravity_velocity, |velocity, normal| {
+            velocity - normal * velocity.dot(normal).min(0.0)
+        });
     Ok((movement, gravity_velocity))
 }

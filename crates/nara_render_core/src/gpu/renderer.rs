@@ -23,7 +23,7 @@ use super::{
     WgpuImageOutput, WgpuNativeWorkStats, WgpuRenderError,
     canvas::CanvasPipelines,
     frame_graph::{FrameDeclaration, FrameNode, FramePlan, GraphBindings},
-    post_process::{BloomMode, HdrSettings, SceneComposite, ToneMapping},
+    post_process::{HdrSettings, SceneComposite},
 };
 
 /// Immutable view packet and target-wide rendering settings for one destination.
@@ -39,6 +39,9 @@ impl RenderInput {
     /// Captures target-wide settings. Registered passes prepare their own data from the world.
     pub fn capture(world: &World, mut packet: RenderFramePacket) -> Self {
         packet.world_origin_offset = Some(packet.resolve_world_origin(world));
+        if packet.virtual_time().is_none() {
+            packet.fallback_virtual_time = world.get_resource::<nara_app::VirtualTime>().copied();
+        }
         let clear = world
             .get_resource::<ClearColor>()
             .copied()
@@ -65,10 +68,7 @@ impl RenderInput {
             .copied()
             .unwrap_or_else(|| {
                 if has_3d {
-                    HdrSettings {
-                        tone_mapping: ToneMapping::Aces,
-                        bloom: BloomMode::MipChain,
-                    }
+                    HdrSettings::agx()
                 } else {
                     HdrSettings::default()
                 }

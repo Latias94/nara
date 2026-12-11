@@ -16,8 +16,8 @@ use spring_arm::ArmGoal;
 pub use spring_arm::SpringArmCollision3d;
 pub use spring_arm::SpringArmState3d;
 use virtual_camera::{
-    CameraBlendTiming3d, advance_brains, discard_brain_timing, publish_brain_poses, rebase_brain,
-    rebase_brain_poses, restore_brain_poses,
+    CameraBlendTiming3d, advance_camera_frame, discard_brain_timing, publish_brain_poses,
+    rebase_brain, rebase_brain_poses, resample_active_brains, restore_brain_poses,
 };
 pub use virtual_camera::{CameraBrain3d, VirtualCamera3d};
 
@@ -47,7 +47,7 @@ use nara_render_core::scene3d::{
     Camera3d, Camera3dExtractSet, CameraShotOverride3d, CameraShotOverrides3d,
 };
 
-use crate::rebase::rebase_query;
+use crate::{pose::PosePostProcessSet, rebase::rebase_query};
 
 /// Installs the stock camera controller systems. Add a rig alongside [`Camera3d`] on a scene
 /// root. Combine [`OrbitCamera3d`] with [`SpringArm3d`] to damp and sweep the orbit's desired
@@ -99,11 +99,14 @@ impl Plugin for CameraRig3dPlugin {
             CoreStage::PostUpdate,
             (
                 restore_brain_poses.before(Spatial3dPass(SpatialSet::PostUpdate)),
+                (maintain_rig_state, advance_rigs, propagate_rig_poses)
+                    .chain()
+                    .run_if(has_rigs_or_leases)
+                    .after(Spatial3dPass(SpatialSet::PostUpdate))
+                    .before(PosePostProcessSet::Prepare)
+                    .before(WorldOriginRebaseSet),
                 (
-                    (maintain_rig_state, advance_rigs, propagate_rig_poses)
-                        .chain()
-                        .run_if(has_rigs_or_leases),
-                    advance_brains,
+                    advance_camera_frame,
                     (publish_brain_poses, propagate_directed_poses)
                         .chain()
                         .run_if(has_brains),
@@ -111,6 +114,8 @@ impl Plugin for CameraRig3dPlugin {
                 )
                     .chain()
                     .after(Spatial3dPass(SpatialSet::PostUpdate))
+                    .after(propagate_rig_poses)
+                    .after(PosePostProcessSet::SyncSockets)
                     .before(WorldOriginRebaseSet),
             )
                 .in_set(SpatialSet::PostUpdate),
@@ -124,7 +129,11 @@ impl Plugin for CameraRig3dPlugin {
                         .chain()
                         .run_if(exact_step)
                         .run_if(has_rigs_or_leases),
-                    (publish_brain_poses, propagate_directed_poses)
+                    (
+                        resample_active_brains,
+                        publish_brain_poses,
+                        propagate_directed_poses,
+                    )
                         .chain()
                         .run_if(has_brains),
                 )
@@ -146,7 +155,7 @@ impl Plugin for CameraRig3dPlugin {
             CoreStage::Extract,
             (
                 (
-                    advance_brains,
+                    advance_camera_frame,
                     (publish_brain_poses, propagate_directed_poses)
                         .chain()
                         .run_if(has_brains),

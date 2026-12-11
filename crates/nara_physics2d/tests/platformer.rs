@@ -43,6 +43,44 @@ fn move_at(
 }
 
 #[test]
+fn ground_prediction_scales_with_pixels_per_meter() {
+    for scale in [1.0, 100.0] {
+        let mut app = physics_app();
+        let world = app.world_mut().unwrap();
+        world.insert_resource(PhysicsWorld2d::with_pixels_per_meter(scale).unwrap());
+        world.spawn((
+            Collider2d::Box {
+                half_extents: Vec2::new(2.0, 0.5) * scale,
+            },
+            Transform2d::from_xy(0.0, -0.5 * scale),
+        ));
+        app.step_fixed(STEP).unwrap();
+        let character = PlatformerCharacter::new(
+            Collider2d::Circle {
+                radius: 0.25 * scale,
+            },
+            PlatformerConfig {
+                margin: 0.01 * scale,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        for (distance, expected) in [(0.04, true), (0.08, false)] {
+            let result = move_at(
+                &app,
+                &character,
+                Vec2::Y * (0.25 + distance) * scale,
+                Vec2::ZERO,
+            );
+            assert_eq!(
+                result.grounded, expected,
+                "{scale} units per meter at {distance} m"
+            );
+        }
+    }
+}
+
+#[test]
 fn grid_merging_keeps_contiguous_runs_and_preserves_holes() {
     let rows = [b"####..", b"####.#", b"##...#", b"..#..."];
     let mut cells = Vec::new();

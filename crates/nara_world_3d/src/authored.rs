@@ -122,13 +122,17 @@ fn hydrate(
         world,
         &mut heightfields,
         |source: &Terrain3dSource| source.validate().ok().and(source.heightfield),
-        Terrain3d::from_source,
+        |asset, source, _| Terrain3d::from_source(asset, source),
     );
     hydrate_source(
         world,
         &mut heightfields,
         |source: &FoliageField3dSource| source.heightfield,
-        FoliageField3d::from_source,
+        |asset, source, previous: Option<&FoliageField3d>| {
+            let mut field = FoliageField3d::from_source(asset, source);
+            field.terrain = previous.and_then(|field| field.terrain);
+            field
+        },
     );
     heightfields.retain(|_, entry| entry.used);
     images.request_missing(world);
@@ -138,7 +142,7 @@ fn hydrate_source<S: Component, T: Component>(
     world: &mut World,
     heightfields: &mut Heightfields,
     reference: impl Fn(&S) -> Option<AssetProductRef>,
-    construct: impl Fn(Arc<Heightfield3dAsset>, &S) -> T,
+    construct: impl Fn(Arc<Heightfield3dAsset>, &S, Option<&T>) -> T,
 ) {
     let removed: Vec<_> = world
         .query_filtered::<Entity, (With<Hydrated<S, T>>, Without<S>)>()
@@ -175,7 +179,7 @@ fn hydrate_source<S: Component, T: Component>(
             continue;
         }
         if let Some(source) = world.get::<S>(entity) {
-            let value = construct(asset, source);
+            let value = construct(asset, source, world.get::<T>(entity));
             world.entity_mut(entity).insert((
                 value,
                 Hydrated::<S, T> {

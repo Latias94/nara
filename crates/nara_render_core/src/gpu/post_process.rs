@@ -113,8 +113,9 @@ pub trait PostProcessPass: Any {
     }
 
     /// Names required attachments published by views of this target. If a target does not
-    /// produce every attachment, the effect is omitted. `AfterView` reads the selected view's
-    /// versions. Other stages read the latest target-wide versions. Bindings start at read index 1.
+    /// produce every attachment, the effect is omitted. View-scoped effects require a writer
+    /// in each selected view. `AfterView` reads that view's versions. Other stages read the latest
+    /// target-wide versions. Bindings start at read index 1.
     fn required_view_transients(&self) -> &[&'static str] {
         &[]
     }

@@ -131,6 +131,9 @@ pub(super) fn plan(
         && !batches.all_opaque().is_empty();
     let needs_final_depth = keep_depth || publish_depth || publish_normal;
     let prior_scene = graph.scene_color();
+    let replace_outline = (matches!(view.load, ViewLoadOp::ClearViewport(_))
+        || preserves_outside && background.is_some_and(Background::is_opaque))
+        && graph.has_shared_transient_producer(Outline3d::MASK_LABEL);
     let baked = renderer
         .gpu
         .as_ref()
@@ -179,6 +182,9 @@ pub(super) fn plan(
             ViewLoadOp::Load => {
                 graph.add_pass(PassId("3d.view_metadata"), VIEW_METADATA, &[], &[]);
             }
+        }
+        if replace_outline {
+            plan_outline(graph, None, None, false, true)?;
         }
         if needs_final_depth {
             let depth = plan_depth(
@@ -486,21 +492,16 @@ pub(super) fn plan(
         }
     }
     let outlines = |graph: &mut ViewGraph<'_>, raster_depth| {
-        if !graph.has_shared_transient_consumer(Outline3d::MASK_LABEL) {
-            return Ok(());
-        }
-        let has_draws = !batches.outlines.is_empty();
-        let replace = preserves_outside
-            && background.is_some_and(Background::is_opaque)
-            && graph.has_shared_transient_producer(Outline3d::MASK_LABEL);
-        if has_draws || replace {
+        let draw_depth = (graph.has_shared_transient_consumer(Outline3d::MASK_LABEL)
+            && !batches.outlines.is_empty())
+        .then_some(raster_depth);
+        if draw_depth.is_some() || replace_outline {
             plan_outline(
                 graph,
-                raster_depth,
+                draw_depth,
                 scene_color_copy,
                 multisampled,
-                has_draws,
-                replace,
+                replace_outline,
             )
         } else {
             Ok(())

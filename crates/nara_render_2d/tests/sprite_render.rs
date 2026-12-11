@@ -289,10 +289,57 @@ fn world_depth_and_authored_layers_sort_together_before_sibling_order() {
     assert_eq!(
         order,
         [
-            (background, 6, -0.5),
             (foreground, 1, 4.75),
-            (actor, 2, 3.75)
+            (actor, 2, 3.75),
+            (background, 6, -0.5),
         ]
+    );
+}
+
+#[test]
+fn same_layer_sprites_sort_by_world_z_then_sibling_order() {
+    let mut app = sprite_app();
+    let world = app.world_mut().unwrap();
+    world.spawn((
+        Camera2d {
+            viewport: Some(ViewportRect::new(0, 0, 100, 100).unwrap()),
+            ..Camera2d::default()
+        },
+        Transform2d::IDENTITY,
+    ));
+    let mut spawn = |z| {
+        world
+            .spawn((
+                Sprite::from_color(Vec2::ONE, Color::WHITE).with_layer(2),
+                Transform2d {
+                    z,
+                    ..Transform2d::IDENTITY
+                },
+            ))
+            .id()
+    };
+    let later_sibling = spawn(1.0);
+    let earlier_sibling = spawn(1.0);
+    let near = spawn(2.0);
+    world
+        .spawn(Transform2d {
+            z: 4.0,
+            ..Transform2d::IDENTITY
+        })
+        .add_children(&[near, earlier_sibling, later_sibling]);
+    let mut runtime = RuntimeInstance::start(app).unwrap();
+    runtime.drive(Duration::ZERO).unwrap();
+    let order: Vec<_> = runtime
+        .world()
+        .resource::<QueuedSpriteItems>()
+        .as_slice()
+        .iter()
+        .map(|item| (item.entity, item.world_z))
+        .collect();
+    runtime.finish().unwrap();
+    assert_eq!(
+        order,
+        [(earlier_sibling, 5.0), (later_sibling, 5.0), (near, 6.0)]
     );
 }
 

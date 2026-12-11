@@ -51,6 +51,7 @@ fn add_controls(app: &mut App) -> Result<(), Box<dyn std::error::Error>> {
     ];
     app.insert_resource(ActionMaps::new(ActionMap::from_bindings(bindings)?))?;
     app.add_systems(FixedUpdate, move_sprite)?;
+    app.add_systems(Update, reset_sprite)?;
     Ok(())
 }
 
@@ -60,16 +61,22 @@ fn move_sprite(
     mut sprites: Query<&mut Transform2d, With<Spin>>,
 ) {
     for mut transform in &mut sprites {
-        if actions.just_pressed("reset") {
+        transform.translation.x += actions.axis_2d("move").x * 120.0 * time.delta().as_secs_f32();
+    }
+}
+
+fn reset_sprite(actions: Res<ActionState>, mut sprites: Query<&mut Transform2d, With<Spin>>) {
+    if actions.just_pressed("reset") {
+        for mut transform in &mut sprites {
             transform.translation = Vec2::ZERO;
         }
-        transform.translation.x += actions.axis_2d("move").x * 120.0 * time.delta().as_secs_f32();
     }
 }
 ```
 
 Press A and D to translate the sprite and Space to reset its position. `FixedUpdate` runs at the
-simulation timestep. The starter's spin system uses `VirtualTime` in `Update` for frame updates.
+simulation timestep. The reset runs once per input frame in `Update`, where the starter also
+uses `VirtualTime` to spin the sprite.
 Use the Rapier character and collider APIs when adding walls or platforms. [Fixed-step example](../../examples/first_game.rs) ·
 [Platformer example](../../examples/platformer_demo.rs)
 

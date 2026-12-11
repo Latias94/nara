@@ -5,19 +5,39 @@ use crate::{
 };
 
 #[test]
-fn render_input_captures_hdr_setting_presence() {
+fn render_input_defaults_hdr_by_target_and_honors_a_world_override() {
     let extent = Extent2d::new(4, 4).unwrap();
+    let two_d = window_packet(extent, None, Color::BLACK);
     let image = RenderImagePacket::new(RenderImage2d::allocate_handle().unwrap(), extent).unwrap();
-    let packet = window_packet(extent, None, Color::BLACK)
-        .with_image_target(image)
-        .unwrap();
-    let mut world = World::new();
-    assert!(RenderInput::capture(&world, packet.clone()).hdr.is_none());
-    world.insert_resource(HdrSettings {
-        tone_mapping: ToneMapping::Aces,
-        ..Default::default()
+    let mut views = ExtractedViews::default();
+    views.push(crate::ExtractedView {
+        target: RenderTarget::Image(image.image()),
+        mapping: crate::ViewMapping3d::new(nara_core::Mat4::IDENTITY)
+            .unwrap()
+            .into(),
+        ..two_d.views()[0]
     });
-    assert!(RenderInput::capture(&world, packet).hdr.is_some());
+    let three_d = crate::build_image_render_frame_packet(
+        crate::RenderFrameSourceGeneration::try_acquire().unwrap(),
+        1,
+        &views,
+        image,
+    )
+    .unwrap()
+    .unwrap();
+    let mut world = World::new();
+    assert!(RenderInput::capture(&world, two_d.clone()).hdr.is_none());
+    assert_eq!(
+        RenderInput::capture(&world, three_d.clone()).hdr(),
+        Some(HdrSettings::agx())
+    );
+    world.insert_resource(HdrSettings::aces());
+    for packet in [two_d, three_d] {
+        assert_eq!(
+            RenderInput::capture(&world, packet).hdr(),
+            Some(HdrSettings::aces())
+        );
+    }
 }
 
 #[test]

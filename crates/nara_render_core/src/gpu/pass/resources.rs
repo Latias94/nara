@@ -568,9 +568,9 @@ impl GpuFrameResources {
                     state.sample.source == sample.source && state.sample.target == sample.target
                 });
                 // A missing clock sample inherits the last committed time for manual render packets.
-                sample.time_seconds = sample
-                    .time_seconds
-                    .max(previous.map_or(0.0, |state| state.sample.time_seconds));
+                if !sample.has_clock {
+                    sample.time_seconds = previous.map_or(0.0, |state| state.sample.time_seconds);
+                }
                 // Detect skipped slot writes before motion and persistent consumers record.
                 let valid = previous.filter(|state| {
                     state.sample.submission_sequence == self.committed_frames

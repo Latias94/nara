@@ -34,12 +34,12 @@ pub use components::*;
 pub use environment_map::{EnvironmentMap, EnvironmentMapError, EnvironmentSettings3d};
 pub use fog::{Fog3d, FogMode3d};
 pub use gpu::presentation::{PresentedMeshDraw, PresentedMeshes3d};
+#[cfg(any(unix, windows))]
+pub use gpu::read_pso_manifest;
 pub use gpu::{
     Gpu3dPass, GpuDrivenConfig, GpuDrivenMode, GpuDrivenStats, PsoPrewarmReport, PsoPrewarmTarget,
     configure_pso_prewarm,
 };
-#[cfg(any(unix, windows))]
-pub use gpu::{open_archive_with_pso, read_pso_manifest};
 pub use lightmap::*;
 pub use lod::{
     LodGroup3d, LodGroup3dHandles, LodLevel3d, LodLevel3dHandles, LodSettings3d, LodState,
@@ -91,7 +91,7 @@ pub mod prelude {
     pub use crate::{
         AmbientLight, AreaLight3d, AtmosphericSky3d, AutoExposure3d, BaseColorRenderImage,
         CLOUD_SHADOW_LABEL, Camera3d, CameraCut3d, CameraShading3d, CloudShadowProjection,
-        DayNightCycle3d, DayNightMoonLight, DayNightSunLight, DepthOfFieldPass,
+        DayNightCycle3d, DayNightMoonLight, DayNightSample, DayNightSunLight, DepthOfFieldPass,
         DepthOfFieldSettings, DirectionalLight, EnvironmentMap, EnvironmentSettings3d, Fog3d,
         FogMode3d, GtaoSettings, IrradianceProbe3d, IrradianceSh3d, LightCookie3d, Lightmap3d,
         Lightmap3dSource, LightmapAtlas3d, LightmapUvRect, LightmapUvSet, LodGroup3d,
@@ -121,11 +121,11 @@ use nara_ecs::{
 };
 use nara_render_core::{
     ViewDimension,
-    gpu::{PostProcessStage, RenderPassRegistry, SelectionOutline, post_process::HdrSettings},
+    gpu::{PostProcessStage, RenderPassRegistry, SelectionOutline},
     graph::PassId,
     runtime_integration::RenderExtractSet,
 };
-use nara_scene::spatial::propagate_spatial_3d;
+use nara_scene::spatial::{InheritedVisibility, propagate_spatial_3d};
 
 /// Adds camera extraction and the native 3D view pass to the render host.
 #[derive(Debug, Default)]
@@ -160,6 +160,9 @@ impl Plugin for Render3dPlugin {
         nara_render_core::scene3d::install_camera3d_extraction(app)?;
         lod::install(app)?;
         vfx::install(app)?;
+        app.register_required_components::<DayNightCycle3d, InheritedVisibility>(
+            RENDER_3D_PLUGIN_ID,
+        )?;
         app.init_resource::<sky::SceneDayNight3d>()?;
         app.add_systems(CoreStage::Update, sky::advance_day_night)?;
         app.add_systems(
@@ -177,9 +180,6 @@ impl Plugin for Render3dPlugin {
         app.init_resource::<GpuDrivenConfig>()?;
         app.init_resource::<ViewJitters3d>()?;
         let world = app.world_mut()?;
-        if !world.contains_resource::<HdrSettings>() {
-            world.insert_resource(HdrSettings::agx());
-        }
         let jitters = world.resource::<ViewJitters3d>().clone();
         world.init_non_send::<RenderPassRegistry>();
         let mut registry = world.non_send_mut::<RenderPassRegistry>();

@@ -167,6 +167,7 @@ impl Gpu3dPass {
         &mut self,
         context: &mut RenderPassContext<'_>,
         graph: GraphPass<'_>,
+        time_seconds: f32,
     ) -> Result<(), WgpuRenderError> {
         let gpu = self.gpu.as_mut().expect("3D device data initialized");
         let environments = self.scene.environments(context.device, Some(&gpu.ibl));
@@ -194,7 +195,7 @@ impl Gpu3dPass {
             .wind_noise
             .as_ref()
             .expect("3D wind texture initialized")
-            .view(self.wind, self.wind_time);
+            .view(self.wind, time_seconds);
         gpu.lightmaps.prepare(
             context,
             &mut self.scene.instances,

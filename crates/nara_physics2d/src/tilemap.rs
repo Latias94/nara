@@ -1,14 +1,13 @@
 use std::collections::BTreeMap;
 
 #[cfg(feature = "scene-runtime")]
-use bevy_ecs::prelude::{Res, Without};
+use bevy_ecs::prelude::Res;
 use bevy_ecs::{
     change_detection::{DetectChanges, Ref},
-    entity_disabling::Disabled,
+    entity_disabling::{DefaultQueryFilters, Disabled},
     lifecycle::HookContext,
-    prelude::{Commands, Component, Entity, Has, Or, Query, With},
-    query::Allow,
-    world::DeferredWorld,
+    prelude::{Commands, Component, Entity, Local, Or, Query, QueryState, With, Without, World},
+    world::{DeferredWorld, EntityRef},
 };
 #[cfg(feature = "scene-runtime")]
 use nara_asset::{AssetSlotRevision, Assets, Handle, tilemap::TileSetAsset};
@@ -115,25 +114,55 @@ fn discard_tilemap_colliders(mut world: DeferredWorld, context: HookContext) {
     }
 }
 
+type BuiltGrids = QueryState<EntityRef<'static>, With<TilemapColliders2d>>;
+
+pub(super) fn retire_disabled_tilemap_colliders(
+    world: &mut World,
+    mut grids: Local<Option<BuiltGrids>>,
+    mut retired: Local<Vec<Entity>>,
+) {
+    let grids = grids.get_or_insert_with(|| {
+        // Collider ownership survives when the map drops out of normal simulation queries.
+        if world.contains_resource::<DefaultQueryFilters>() {
+            world.resource_scope(
+                |world, _: bevy_ecs::change_detection::Mut<DefaultQueryFilters>| {
+                    world.query_filtered()
+                },
+            )
+        } else {
+            world.query_filtered()
+        }
+    });
+    let filters = world.get_resource::<DefaultQueryFilters>();
+    retired.extend(grids.iter(world).filter_map(|map| {
+        let disabled = map.contains::<Disabled>()
+            || filters.is_some_and(|filters| filters.disabling_ids().any(|id| map.contains_id(id)));
+        disabled.then_some(map.id())
+    }));
+    let mut commands = world.commands();
+    for entity in retired.drain(..) {
+        commands.entity(entity).try_remove::<TilemapColliders2d>();
+    }
+}
+
 type LiveGrids<'w, 's> = Query<
     'w,
     's,
     (
         Entity,
-        Has<Disabled>,
         Option<Ref<'static, TilemapColliderGrid2d>>,
         Option<&'static GlobalTransform2d>,
         Option<&'static TilemapColliders2d>,
     ),
     (
         Or<(With<TilemapColliderGrid2d>, With<TilemapColliders2d>)>,
-        Allow<Disabled>,
+        Without<Disabled>,
     ),
 >;
 
 pub(super) fn hydrate_live_tilemap_colliders(mut commands: Commands, maps: LiveGrids) {
-    for (entity, disabled, grid, global, built) in &maps {
-        let Some(grid) = grid.filter(|_| !disabled) else {
+    for (entity, grid, global, built) in &maps {
+        let Some(grid) = grid else {
             if built.is_some_and(|built| built.source == GridSource::Live) {
                 commands.entity(entity).try_remove::<TilemapColliders2d>();
             }
@@ -159,7 +188,6 @@ type SceneGrids<'w, 's> = Query<
     's,
     (
         Entity,
-        Has<Disabled>,
         Option<Ref<'static, TilemapSource>>,
         Option<&'static TilemapAsset>,
         Option<&'static GlobalTransform2d>,
@@ -168,7 +196,7 @@ type SceneGrids<'w, 's> = Query<
     (
         Or<(With<TilemapSource>, With<TilemapColliders2d>)>,
         Without<TilemapColliderGrid2d>,
-        Allow<Disabled>,
+        Without<Disabled>,
     ),
 >;
 
@@ -178,8 +206,8 @@ pub(super) fn hydrate_scene_tilemap_colliders(
     assets: Res<Assets<TileSetAsset>>,
     mut maps: SceneGrids,
 ) {
-    for (entity, disabled, source, asset, global, mut built) in &mut maps {
-        let Some(source) = source.filter(|_| !disabled) else {
+    for (entity, source, asset, global, mut built) in &mut maps {
+        let Some(source) = source else {
             if built.is_some() {
                 commands.entity(entity).try_remove::<TilemapColliders2d>();
             }

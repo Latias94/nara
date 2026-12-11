@@ -350,6 +350,16 @@ impl NavAgent2d {
             self.refresh_plan(nav, filter, position, target);
         }
         let position = self.precise_position(position);
+        if self.target.is_none() {
+            let path = self.path.as_ref()?;
+            if !nav.is_path_current(path)
+                || self.next == 0
+                    && path.points()[0].as_dvec2().distance(position)
+                        > nonnegative(self.max_snap_distance)
+            {
+                return None;
+            }
+        }
         self.consume_waypoints(position);
         let waypoint = self.remaining().first()?.as_dvec2();
         let offset = waypoint - position;

@@ -41,6 +41,7 @@ impl ModelRigs {
 struct ModelRig {
     inputs: Vec<MeshSkin3d>,
     combined: Option<MeshSkin3d>,
+    parents: EntityHashMap<Option<Entity>>,
 }
 
 impl ModelRig {
@@ -57,11 +58,15 @@ impl ModelRig {
                     && std::ptr::eq(input.joints(), skin.joints())
             })
         }) && live.next().is_none()
+            && self.parents.iter().all(|(&entity, &parent)| {
+                world.get::<ChildOf>(entity).map(ChildOf::parent) == parent
+            })
         {
             return;
         }
         self.inputs.clear();
         self.inputs.extend(skins().cloned());
+        self.parents.clear();
         self.combined = self.inputs.first().and_then(|first| {
             if self.inputs[1..].iter().all(|skin| {
                 first.joints() == skin.joints()
@@ -70,20 +75,49 @@ impl ModelRig {
             }) {
                 Some(first.clone())
             } else {
-                combine_palettes(world, root, &self.inputs)
+                combine_palettes(world, root, &self.inputs, &mut self.parents)
             }
         });
     }
 }
 
-struct RestJoint<'a> {
+struct RestJoint<'a, Matrix> {
     entity: Entity,
     joint: &'a SkeletonJoint,
     authored_parent: Option<Entity>,
-    rest: Mat4,
+    rest: Matrix,
 }
 
-fn combine_palettes(world: &World, root: Entity, skins: &[MeshSkin3d]) -> Option<MeshSkin3d> {
+fn combine_palettes(
+    world: &World,
+    root: Entity,
+    skins: &[MeshSkin3d],
+    parents: &mut EntityHashMap<Option<Entity>>,
+) -> Option<MeshSkin3d> {
+    // Keep the accumulated rest pose in f64 until it has been expressed relative to its
+    // immediate parent in the combined rig.
+    let rest_matrices = |palette: &[SkeletonJoint]| {
+        let mut path = Vec::new();
+        let mut rest = vec![None; palette.len()];
+        for index in 0..palette.len() {
+            let mut cursor = Some(index);
+            let mut pose = loop {
+                let Some(index) = cursor else {
+                    break Mat4::IDENTITY.as_dmat4();
+                };
+                if let Some(pose) = rest[index] {
+                    break pose;
+                }
+                path.push(index);
+                cursor = palette[index].parent.map(|parent| parent as usize);
+            };
+            for index in path.drain(..).rev() {
+                pose *= Mat4::from(palette[index].local_transform).as_dmat4();
+                rest[index] = Some(pose);
+            }
+        }
+        rest.into_iter().flatten()
+    };
     let mut indices = EntityHashMap::default();
     let mut joints = Vec::new();
     for skin in skins {
@@ -114,7 +148,10 @@ fn combine_palettes(world: &World, root: Entity, skins: &[MeshSkin3d]) -> Option
             if !visited.insert(cursor) {
                 return None;
             }
-            cursor = world.get::<ChildOf>(cursor)?.parent();
+            // A missing edge also invalidates this result when the hierarchy is repaired.
+            let parent = world.get::<ChildOf>(cursor).map(ChildOf::parent);
+            parents.insert(cursor, parent);
+            cursor = parent?;
             if cursor == root {
                 break None;
             }
@@ -125,8 +162,8 @@ fn combine_palettes(world: &World, root: Entity, skins: &[MeshSkin3d]) -> Option
         let local_transform = if rest.authored_parent == parent.map(|index| joints[index].entity) {
             rest.joint.local_transform
         } else {
-            let parent_rest = parent.map_or(Mat4::IDENTITY, |index| joints[index].rest);
-            let local = parent_rest.as_dmat4().inverse() * rest.rest.as_dmat4();
+            let parent_rest = parent.map_or(Mat4::IDENTITY.as_dmat4(), |index| joints[index].rest);
+            let local = parent_rest.inverse() * rest.rest;
             Affine3A::from_mat4(local.as_mat4())
         };
         palette.push(SkeletonJoint {
@@ -138,32 +175,6 @@ fn combine_palettes(world: &World, root: Entity, skins: &[MeshSkin3d]) -> Option
     let entities: Vec<_> = joints.into_iter().map(|joint| joint.entity).collect();
     let skeleton = Arc::new(SkeletonAsset::new(palette).ok()?);
     MeshSkin3d::new(skeleton, entities).ok()
-}
-
-fn rest_matrices(palette: &[SkeletonJoint]) -> Vec<Mat4> {
-    let mut path = Vec::new();
-    let mut rest = vec![None; palette.len()];
-    for index in 0..palette.len() {
-        let mut cursor = Some(index);
-        let mut pose = loop {
-            let Some(index) = cursor else {
-                break Mat4::IDENTITY.as_dmat4();
-            };
-            if let Some(pose) = rest[index] {
-                break pose;
-            }
-            path.push(index);
-            cursor = palette[index].parent.map(|parent| parent as usize);
-        };
-        for index in path.drain(..).rev() {
-            pose *= Mat4::from(palette[index].local_transform).as_dmat4();
-            rest[index] = Some(pose);
-        }
-    }
-    rest.into_iter()
-        .flatten()
-        .map(|pose| pose.as_mat4())
-        .collect()
 }
 
 pub(super) struct Rig<'a> {

@@ -1,8 +1,8 @@
 use nara_app::VirtualTime;
 use nara_core::{Affine3A, Vec3, ViewportRect};
 use nara_ecs::{
-    Component, DetectChangesMut, Entity, Query, Res,
-    bevy_ecs::{lifecycle::Discard, observer::On, world::DeferredWorld},
+    Component, DetectChangesMut, Entity, Local, Query, QueryState, Res, SystemResult, With, World,
+    bevy_ecs::{entity::EntityHashMap, lifecycle::Discard, observer::On, world::DeferredWorld},
 };
 use nara_render_core::scene3d::Camera3d;
 use nara_render_data::Projection3d;
@@ -10,8 +10,10 @@ use nara_render_data::camera_effects::CameraCutReader;
 pub use nara_render_data::virtual_camera3d::{CameraBrain3d, CameraShot3d, VirtualCamera3d};
 use nara_scene::{
     Easing, Name, SceneMember, SpatialRoots3d, WorldOriginRebaseEvent,
-    spatial::{ChildOf, GlobalTransform3d, InheritedVisibility, Transform3d},
+    spatial::{GlobalTransform3d, InheritedVisibility, Transform3d},
 };
+
+use crate::pose::hierarchy_into;
 
 type Candidate<'a> = (
     Entity,
@@ -39,14 +41,16 @@ struct PublishedPose {
 impl PublishedPose {
     fn restore(self, local: &mut Transform3d) {
         // Keep authored edits made while the brain controlled the camera.
-        if local.translation == self.shot.translation {
-            local.translation = self.base.translation;
-        }
         if local.rotation == self.shot.rotation {
             local.rotation = self.base.rotation;
         }
-        if local.scale == self.shot.scale {
-            local.scale = self.base.scale;
+        for axis in 0..3 {
+            if local.translation[axis] == self.shot.translation[axis] {
+                local.translation[axis] = self.base.translation[axis];
+            }
+            if local.scale[axis] == self.shot.scale[axis] {
+                local.scale[axis] = self.base.scale[axis];
+            }
         }
     }
 }
@@ -170,6 +174,24 @@ fn priority(&(entity, settings, ..): &Candidate<'_>) -> (std::cmp::Reverse<i32>,
     (std::cmp::Reverse(settings.priority), entity.to_bits())
 }
 
+fn sample_shot((_, settings, global, ..): Candidate<'_>, fallback: Projection3d) -> CameraShot3d {
+    let unit_viewport = ViewportRect {
+        physical_x: 0,
+        physical_y: 0,
+        physical_width: 1,
+        physical_height: 1,
+    };
+    let projection = settings
+        .projection
+        .filter(|projection| {
+            projection
+                .view_mapping(global.matrix(), unit_viewport)
+                .is_some()
+        })
+        .unwrap_or(fallback);
+    CameraShot3d::new(global.affine(), projection)
+}
+
 fn advance_brain(
     brain: &mut CameraBrain3d,
     timing: &mut CameraBlendTiming3d,
@@ -198,22 +220,8 @@ fn advance_brain(
         },
         |(shot, seconds)| (Some(shot), seconds),
     );
-    let (entity, shot) = chosen.map_or((None, fallback), |(entity, settings, global, ..)| {
-        let unit_viewport = ViewportRect {
-            physical_x: 0,
-            physical_y: 0,
-            physical_width: 1,
-            physical_height: 1,
-        };
-        let projection = settings
-            .projection
-            .filter(|projection| {
-                projection
-                    .view_mapping(global.matrix(), unit_viewport)
-                    .is_some()
-            })
-            .unwrap_or(fallback.projection);
-        (Some(entity), CameraShot3d::new(global.affine(), projection))
+    let (entity, shot) = chosen.map_or((None, fallback), |item| {
+        (Some(item.0), sample_shot(item, fallback.projection))
     });
     let (duration, easing) = chosen
         .map(|(_, settings, ..)| settings)
@@ -257,7 +265,13 @@ type BrainCameras<'w, 's> = Query<
     ),
 >;
 
-pub(super) fn advance_brains(
+pub(super) fn advance_camera_frame(world: &mut World) -> SystemResult {
+    // The cached system gives PostUpdate and paused Extract a single cut cursor per world.
+    world.run_system_cached(advance_brains)?;
+    Ok(())
+}
+
+fn advance_brains(
     mut brains: BrainCameras,
     shots: VirtualCameras3d,
     mut cuts: CameraCutReader,
@@ -290,70 +304,120 @@ pub(super) fn advance_brains(
     }
 }
 
-type DirectedCameras<'w, 's> = Query<
-    'w,
-    's,
+pub(super) fn resample_active_brains(mut brains: BrainCameras, shots: VirtualCameras3d) {
+    for (camera, global, visibility, mut brain, mut timing) in &mut brains {
+        if !camera.enabled || !visibility.get() {
+            continue;
+        }
+        let shot = match brain.active() {
+            Some(entity) => {
+                let Ok(item) = shots.get(entity) else {
+                    continue;
+                };
+                if !eligible(item, brain.channel) {
+                    continue;
+                }
+                sample_shot(item, camera.projection)
+            }
+            None if timing.blend.is_some() => CameraShot3d::new(global.affine(), camera.projection),
+            None => continue,
+        };
+        let tracked = timing.blend.as_mut().filter(|blend| blend.matches(&brain));
+        let current = brain
+            .blend_state_mut()
+            .advance(0.0, shot, CameraShot3d::mix);
+        if let Some(blend) = tracked {
+            blend.current = current;
+        }
+    }
+}
+
+type DirectedCameras = QueryState<
     (
-        Option<&'static ChildOf>,
+        Entity,
         &'static Camera3d,
         &'static InheritedVisibility,
         &'static CameraBrain3d,
-        &'static mut CameraBlendTiming3d,
-        &'static mut Transform3d,
+        &'static CameraBlendTiming3d,
     ),
+    With<Transform3d>,
 >;
 
+#[derive(Default)]
+pub(super) struct DirectedPoseWork {
+    shots: EntityHashMap<CameraShot3d>,
+    resolved: EntityHashMap<(Affine3A, bool)>,
+    path: Vec<Entity>,
+}
+
 pub(super) fn publish_brain_poses(
-    mut cameras: DirectedCameras,
-    ancestry: Query<(Option<&ChildOf>, Option<&GlobalTransform3d>)>,
-    mut visited: nara_ecs::Local<nara_ecs::bevy_ecs::entity::EntityHashSet>,
+    world: &mut World,
+    cameras: &mut DirectedCameras,
+    mut work: Local<DirectedPoseWork>,
 ) {
-    for (parent, camera, visibility, brain, mut timing, mut local) in &mut cameras {
-        if !camera.enabled
-            || !visibility.get()
-            || (brain.active().is_none() && timing.blend.is_none())
+    let DirectedPoseWork {
+        shots,
+        resolved,
+        path,
+    } = &mut *work;
+    shots.clear();
+    resolved.clear();
+    for (entity, camera, visibility, brain, timing) in cameras.iter(world) {
+        if camera.enabled
+            && visibility.get()
+            && (brain.active().is_some() || timing.blend.is_some())
+            && let Some(shot) = brain.current_shot()
         {
-            continue;
+            shots.insert(entity, shot);
         }
-        let Some(shot) = brain.current_shot() else {
-            continue;
-        };
-        let mut parent = parent.map(ChildOf::parent);
-        let mut parent_pose = Affine3A::IDENTITY;
-        visited.clear();
-        while let Some(entity) = parent {
-            let Ok((next, global)) = ancestry.get(entity) else {
-                break;
-            };
-            if !visited.insert(entity) {
-                break;
-            }
-            if let Some(global) = global {
-                parent_pose = global.affine();
-                break;
-            }
-            parent = next.map(ChildOf::parent);
-        }
-        let affine = parent_pose.inverse() * shot.pose;
-        if !affine.is_finite() {
-            continue;
-        }
-        // The stored world shot also supports sheared hierarchies. ECS TRS retains its eye
-        // position and a rigid approximation of its orientation when shear is present.
-        let Some(pose) = Transform3d::try_from_affine(affine).or_else(|| {
-            Transform3d::IDENTITY
-                .with_looking_at(
-                    -Vec3::from(affine.matrix3.z_axis),
-                    affine.matrix3.y_axis.into(),
-                )
-                .map(|pose| pose.with_translation(affine.translation.into()))
-        }) else {
-            continue;
-        };
-        timing.pose = Some(PublishedPose {
-            base: *local,
-            shot: pose,
-        });
-        local.set_if_neq(pose);
     }
+    for &entity in shots.keys() {
+        if resolved.contains_key(&entity) || !hierarchy_into(world, entity, path) {
+            continue;
+        }
+        let mut parent_pose = Affine3A::IDENTITY;
+        let mut changed = false;
+        // Resolve each ancestor before converting its children's world shots to local poses.
+        // The hierarchy walk includes disabled and transformless parents, as propagation does.
+        for &node in path.iter().rev() {
+            if let Some(&(pose, branch_changed)) = resolved.get(&node) {
+                (parent_pose, changed) = (pose, branch_changed);
+                continue;
+            }
+            let mut local = world.get::<Transform3d>(node).copied();
+            if let Some(shot) = shots.get(&node)
+                && let Some(base) = local
+                && let Some(pose) = directed_local(parent_pose, shot.pose)
+            {
+                world.get_mut::<CameraBlendTiming3d>(node).unwrap().pose =
+                    Some(PublishedPose { base, shot: pose });
+                changed |= world.get_mut::<Transform3d>(node).unwrap().set_if_neq(pose);
+                local = Some(pose);
+            }
+            parent_pose = if changed {
+                local.map_or(parent_pose, |pose| parent_pose * pose.affine())
+            } else {
+                world
+                    .get::<GlobalTransform3d>(node)
+                    .map_or(parent_pose, GlobalTransform3d::affine)
+            };
+            resolved.insert(node, (parent_pose, changed));
+        }
+    }
+}
+
+fn directed_local(parent: Affine3A, shot: Affine3A) -> Option<Transform3d> {
+    let affine = parent.inverse() * shot;
+    if !affine.is_finite() {
+        return None;
+    }
+    // ECS TRS retains the eye position and a rigid orientation when the local affine shears.
+    Transform3d::try_from_affine(affine).or_else(|| {
+        Transform3d::IDENTITY
+            .with_looking_at(
+                -Vec3::from(affine.matrix3.z_axis),
+                affine.matrix3.y_axis.into(),
+            )
+            .map(|pose| pose.with_translation(affine.translation.into()))
+    })
 }

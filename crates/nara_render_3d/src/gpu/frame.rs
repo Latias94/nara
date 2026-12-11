@@ -369,7 +369,7 @@ impl FrameData {
             } else {
                 None
             };
-            let (params, time) = (wind.params, wind.time_seconds);
+            let (params, time) = (wind.params, temporal.time_seconds);
             data.wind_params = [
                 params.direction.x,
                 params.direction.y,

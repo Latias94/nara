@@ -23,7 +23,8 @@ use nara_ecs::{
     bevy_ecs::{entity::EntityHashMap, error::BevyError, lifecycle::RemovedComponentReader},
 };
 use nara_scene::spatial::{
-    ChildOf, GlobalTransform3d, SPATIAL_3D_PLUGIN_ID, SpatialSet, Transform3d, propagate_spatial_3d,
+    ChildOf, GlobalTransform3d, SPATIAL_3D_PLUGIN_ID, Spatial3dPass, SpatialSet, Transform3d,
+    propagate_spatial_3d,
 };
 use nara_scene::{WorldOriginRebase, WorldOriginRebaseEvent, WorldOriginRebaseSet};
 
@@ -111,7 +112,9 @@ fn install(app: &mut App) -> Result<(), PluginError> {
                 PosePostProcessSet::SyncSockets,
             )
                 .chain()
-                .after(SpatialSet::PostUpdate)
+                .in_set(SpatialSet::PostUpdate)
+                .after(Spatial3dPass(SpatialSet::PostUpdate))
+                .before(WorldOriginRebaseSet)
                 .before(nara_render_data::VfxSimulationSet),
         )?
         .add_systems(
@@ -122,6 +125,9 @@ fn install(app: &mut App) -> Result<(), PluginError> {
                 spring::solve.in_set(PosePostProcessSet::SecondaryMotion),
                 propagate_spatial_3d.in_set(PosePostProcessSet::Propagate),
                 publish_sockets.in_set(PosePostProcessSet::SyncSockets),
+                refresh_rebased_sockets
+                    .in_set(SpatialSet::PostUpdate)
+                    .after(WorldOriginRebaseSet),
             ),
         )?;
     Ok(())
@@ -129,6 +135,8 @@ fn install(app: &mut App) -> Result<(), PluginError> {
 
 fn rebase_ik(world: &mut World) {
     let delta = world.resource::<WorldOriginRebaseEvent>().delta;
+    let mut state = world.resource_mut::<PoseState>();
+    state.sockets_rebased = !state.sockets.is_empty();
     let rebase_pole = |pole| match pole {
         Some(IkPole3d::WorldPosition(position)) => Some(IkPole3d::WorldPosition(position - delta)),
         _ => None,
@@ -165,6 +173,7 @@ struct PoseState {
     operations: Vec<order::PreparedOperation>,
     sockets: Vec<(order::PreparedOperation, bool)>,
     springs_changed: bool,
+    sockets_rebased: bool,
     socket_poses: socket::SocketPoses,
     hidden_sockets: BTreeMap<Entity, socket::HiddenSocket>,
 }
@@ -317,13 +326,31 @@ fn solve_ik(world: &mut World) -> Result<(), BevyError> {
 }
 
 fn publish_sockets(world: &mut World) -> Result<(), BevyError> {
+    sync_sockets(world, false)
+}
+
+fn refresh_rebased_sockets(world: &mut World) -> Result<(), BevyError> {
+    if world.resource::<PoseState>().sockets_rebased {
+        sync_sockets(world, true)?;
+    }
+    Ok(())
+}
+
+fn sync_sockets(world: &mut World, rebased: bool) -> Result<(), BevyError> {
     world.resource_scope(|world, mut state: nara_ecs::Mut<PoseState>| {
-        // The spatial pass between SolveIk and SyncSockets may have refreshed the local TRS
-        // branches. Restore exact early socket affines before resolving late socket consumers.
-        state.socket_poses.publish(world, None)?;
+        state.sockets_rebased = false;
+        if rebased {
+            // The origin barrier recomposes the local TRS hierarchy. Resolve exact socket
+            // affines again in the committed basis before the completed pose is consumed.
+            if state.socket_poses.reset(world) {
+                propagate(world)?;
+            }
+        } else {
+            state.socket_poses.publish(world, None)?;
+        }
         let mut sockets = std::mem::take(&mut state.sockets);
         for (prepared, early) in sockets.drain(..) {
-            if (!early || state.springs_changed)
+            if (rebased || !early || state.springs_changed)
                 && let order::Operation::Socket(joint) = prepared.operation
             {
                 let joint = joint.filter(|_| prepared.ready(&state.socket_poses));
@@ -351,7 +378,7 @@ fn hierarchy_path(world: &World, entity: Entity) -> Option<Vec<Entity>> {
     hierarchy_into(world, entity, &mut path).then_some(path)
 }
 
-fn hierarchy_into(world: &World, entity: Entity, path: &mut Vec<Entity>) -> bool {
+pub(super) fn hierarchy_into(world: &World, entity: Entity, path: &mut Vec<Entity>) -> bool {
     path.clear();
     let parent = |entity| world.get::<ChildOf>(entity).map(ChildOf::parent);
     let mut cursor = Some(entity);

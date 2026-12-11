@@ -7,6 +7,7 @@ use nara_ecs::{
 };
 use nara_render_core::{
     ExtractedView, RenderFramePacket, RenderImage2d, RenderPresentationStamp, RenderTarget,
+    RenderViewId,
     gpu::{
         GpuContext, GraphPass, RenderPassContext, RenderPresentationHook, RenderViewPass,
         ViewGraph, WgpuRenderError,
@@ -155,7 +156,12 @@ impl Gpu3dPass {
         self.draws.prepare(&self.scene, frame, culling);
     }
 
-    fn prepare_target(&mut self, world: &World, frame: &RenderFramePacket, outlines: bool) {
+    fn prepare_target(
+        &mut self,
+        world: &World,
+        frame: &RenderFramePacket,
+        has_consumer: &dyn Fn(RenderViewId, &'static str) -> bool,
+    ) {
         let planning = frame.presentation_stamp().submission_id.is_none();
         if !self.extraction_started && (planning || !self.batch_extracted) {
             let target = frame.target().logical_id();
@@ -182,11 +188,22 @@ impl Gpu3dPass {
         self.wind = crate::WorldWind3d::from_world(world)
             .unwrap_or_default()
             .sanitized();
-        self.wind_time = frame
-            .captured_time()
-            .map(|time| time.virtual_time())
-            .or_else(|| world.get_resource::<nara_app::VirtualTime>().copied())
-            .map_or(0.0, |time| time.elapsed_seconds() as f32);
+        self.csm_views.clear();
+        self.normal_views.clear();
+        let mut outlines = false;
+        for view in frame
+            .views()
+            .iter()
+            .filter(|view| view.mapping_3d().is_some())
+        {
+            if has_consumer(view.id, Render3dShared::CSM_LABEL) {
+                self.csm_views.push(view.id);
+            }
+            if has_consumer(view.id, Render3dShared::NORMAL_LABEL) {
+                self.normal_views.push(view.id);
+            }
+            outlines |= has_consumer(view.id, crate::Outline3d::MASK_LABEL);
+        }
         self.capture_draws(world, frame, outlines);
         if let Some(gpu) = &mut self.gpu {
             gpu.probe_buffer.clear_target();
@@ -210,7 +227,9 @@ impl Gpu3dPass {
                 feature.plan_target(world, frame);
             }
         }
-        self.active_features_for_target = self.capture_features(world, frame, self.publish_csm);
+        self.active_features_for_target = self.capture_features(world, frame, |view| {
+            has_consumer(view.id, Render3dShared::CSM_LABEL)
+        });
         self.scene.capture_probes(world, &self.draws);
         let decal_frusta = frame.views().iter().filter_map(|view| {
             let batches = self.draws.view(view.id).ok()?;
@@ -237,7 +256,7 @@ impl Gpu3dPass {
         &mut self,
         world: &World,
         frame: &RenderFramePacket,
-        publish_csm: bool,
+        publish_csm: impl Fn(&ExtractedView) -> bool,
     ) -> bool {
         self.extract_features(world, frame);
         let resolution = self
@@ -425,13 +444,10 @@ impl RenderViewPass for Gpu3dPass {
     }
 
     fn prepare(&mut self, world: &World, frame: &RenderFramePacket) {
-        self.publish_csm = false;
-        self.publish_normal = false;
-        self.prepare_target(
-            world,
-            frame,
-            frame.post_process_mode() == nara_render_core::PostProcessMode::Inherit,
-        );
+        let outlines = frame.post_process_mode() == nara_render_core::PostProcessMode::Inherit;
+        self.prepare_target(world, frame, &|_, label| {
+            outlines && label == crate::Outline3d::MASK_LABEL
+        });
     }
 
     fn prepare_with_shared_transients(
@@ -440,9 +456,16 @@ impl RenderViewPass for Gpu3dPass {
         frame: &RenderFramePacket,
         has_consumer: &dyn Fn(&'static str) -> bool,
     ) {
-        self.publish_csm = has_consumer(Render3dShared::CSM_LABEL);
-        self.publish_normal = has_consumer(Render3dShared::NORMAL_LABEL);
-        self.prepare_target(world, frame, has_consumer(crate::Outline3d::MASK_LABEL));
+        self.prepare_target(world, frame, &|_, label| has_consumer(label));
+    }
+
+    fn prepare_with_view_transients(
+        &mut self,
+        world: &World,
+        frame: &RenderFramePacket,
+        has_consumer: &dyn Fn(RenderViewId, &'static str) -> bool,
+    ) {
+        self.prepare_target(world, frame, has_consumer);
     }
 
     fn frame_image_reads(
@@ -472,7 +495,7 @@ impl RenderViewPass for Gpu3dPass {
             .any(|feature| feature.needs_scene_lighting())
         {
             // Lighting-only views can also sample masked casters' frame images via shadows.
-            self.capture_features(world, frame, has_consumer(Render3dShared::CSM_LABEL));
+            self.capture_features(world, frame, |_| has_consumer(Render3dShared::CSM_LABEL));
         }
         frame_images::declare(&self.scene, &self.draws, device, read)
     }

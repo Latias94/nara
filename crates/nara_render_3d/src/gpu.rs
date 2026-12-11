@@ -90,7 +90,7 @@ pub use pipeline::{PsoPrewarmReport, PsoPrewarmTarget};
 use pso_delivery::StartupPrewarm;
 pub use pso_delivery::configure_pso_prewarm;
 #[cfg(any(unix, windows))]
-pub use pso_delivery::{open_archive_with_pso, read_pso_manifest};
+pub use pso_delivery::read_pso_manifest;
 use raster::{ColorBindings, ShadowFallback};
 use reflections::ProbeBuffer;
 use scene::{Background, Scene};
@@ -138,7 +138,6 @@ pub(crate) struct VfxQueries {
 pub struct Gpu3dPass {
     frame: u64,
     wind: crate::WorldWind3d,
-    wind_time: f32,
     wind_noise: Option<crate::wind::WindNoise>,
     extraction_started: bool,
     batch_extracted: bool,
@@ -169,8 +168,8 @@ pub struct Gpu3dPass {
     material_requests: RefCell<MaterialRequests>,
     shared_plans: RefCell<HashMap<RenderViewId, schedule::SharedPlan>>,
     selected_for_target: bool,
-    publish_csm: bool,
-    publish_normal: bool,
+    csm_views: Vec<RenderViewId>,
+    normal_views: Vec<RenderViewId>,
     shadow_texture_limit: Option<u32>,
     active_features_for_target: bool,
     features_extracted_for_submission: bool,

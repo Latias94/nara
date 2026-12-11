@@ -128,6 +128,8 @@ pub struct RenderFramePacket {
     image_input_packets: Arc<[RenderImagePacket]>,
     world_canvas: Option<WorldCanvasFrame>,
     captured_time: Option<CapturedRenderTime>,
+    #[cfg(feature = "wgpu")]
+    pub(crate) fallback_virtual_time: Option<nara_app::VirtualTime>,
     pub(crate) world_origin_offset: Option<[f64; 3]>,
 }
 
@@ -308,6 +310,14 @@ impl RenderFramePacket {
         self.captured_time
     }
 
+    /// Original Extract clock, or the render input's World clock for manually supplied views.
+    #[cfg(feature = "wgpu")]
+    pub(crate) fn virtual_time(&self) -> Option<nara_app::VirtualTime> {
+        self.captured_time
+            .map(|time| time.virtual_time())
+            .or(self.fallback_virtual_time)
+    }
+
     /// Absolute coordinate of the local origin used by the packet's 3D views.
     #[must_use]
     pub fn world_origin_offset(&self) -> [f64; 3] {
@@ -395,6 +405,8 @@ pub fn build_window_overlay_frame_packet(
         image_input_packets: Arc::default(),
         world_canvas: None,
         captured_time,
+        #[cfg(feature = "wgpu")]
+        fallback_virtual_time: None,
         world_origin_offset: None,
     })
 }
@@ -518,6 +530,8 @@ pub fn build_render_frame_packet_for_source<'a>(
         image_input_packets: Arc::default(),
         world_canvas,
         captured_time,
+        #[cfg(feature = "wgpu")]
+        fallback_virtual_time: None,
         world_origin_offset,
     }))
 }

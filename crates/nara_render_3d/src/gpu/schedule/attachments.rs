@@ -242,10 +242,9 @@ pub(super) fn plan_attachment(
 
 pub(super) fn plan_outline(
     graph: &mut ViewGraph<'_>,
-    depth: ResourceId,
+    depth: Option<ResourceId>,
     scene_color: Option<ResourceId>,
     multisampled: bool,
-    has_draws: bool,
     replace: bool,
 ) -> Result<(), WgpuRenderError> {
     let extent = graph.extent();
@@ -263,9 +262,9 @@ pub(super) fn plan_outline(
         );
         prior = cleared;
     }
-    if !has_draws {
+    let Some(depth) = depth else {
         return Ok(());
-    }
+    };
     let mask = if first {
         prior
     } else {

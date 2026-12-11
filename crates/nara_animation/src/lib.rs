@@ -48,7 +48,7 @@ pub mod prelude {
         timeline::{
             TimelineActivationEvent, TimelineAudioCueEvent, TimelineBindings,
             TimelineCameraCutEvent, TimelineClock, TimelineFinished, TimelineLoopMode,
-            TimelinePlayer, TimelinePlugin, TimelineSignalEvent,
+            TimelinePlaybackState, TimelinePlayer, TimelinePlugin, TimelineSignalEvent,
         },
     };
     #[cfg(any(feature = "authoring", feature = "cooked"))]

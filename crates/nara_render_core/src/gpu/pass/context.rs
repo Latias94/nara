@@ -243,7 +243,7 @@ impl<'a> RenderPassContext<'a> {
         camera: ViewTemporalCamera,
         cut: Option<u64>,
     ) -> ViewTemporalContext {
-        let clock = self.frame.captured_time().map(|time| time.virtual_time());
+        let clock = self.frame.virtual_time();
         self.resources.prepare_temporal(
             view,
             TemporalSample {

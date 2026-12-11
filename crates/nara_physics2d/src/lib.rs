@@ -186,6 +186,7 @@ impl Plugin for Physics2dPlugin {
                 (
                     motor::drive_characters,
                     propagate_physics_spatial,
+                    tilemap::retire_disabled_tilemap_colliders,
                     tilemap::hydrate_live_tilemap_colliders,
                     #[cfg(feature = "scene-runtime")]
                     tilemap::hydrate_scene_tilemap_colliders.run_if(

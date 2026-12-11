@@ -39,7 +39,8 @@ fn shared_depth_and_normals_read_back_across_mixed_sample_views() {
     world.spawn((
         quad(Vec2::splat(0.85)),
         StandardMaterial::metal(Color::WHITE, 0.08),
-        nara_render_3d::MaterialInstanceData3d(shading_normal.extend(0.0)),
+        // The material returns a normal pointing away from both cameras.
+        nara_render_3d::MaterialInstanceData3d((-shading_normal).extend(0.0)),
         nara_render_3d::Material3d::from_wgsl(
             r"
 fn surface_override(input: SurfaceOverrideInput) -> SurfaceOverrideOutput {

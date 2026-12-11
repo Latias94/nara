@@ -276,31 +276,26 @@ impl RenderFeature3d for FoliageFeature3d {
                         let (terrain, pose, visibility) = query
                             .get_manual(world, field.terrain.unwrap_or(entity))
                             .ok()?;
-                        visibility.get().then_some((terrain, pose))
+                        if !visibility.get() {
+                            return None;
+                        }
+                        let surface = Surface::new(entity, field.clone(), pose.affine())?;
+                        Some((surface, TerrainClipmap::from(terrain)))
                     });
-                    let world_from_local = terrain
-                        .map_or(transform, |(_, terrain_pose)| terrain_pose)
-                        .affine();
-                    let determinant = world_from_local.matrix3.determinant();
-                    if !world_from_local.is_finite()
-                        || !determinant.is_finite()
-                        || determinant == 0.0
-                    {
-                        return None;
-                    }
-                    let local_from_world = world_from_local.inverse();
-                    local_from_world.is_finite().then(|| ExtractedField {
-                        surface: Surface {
-                            entity,
-                            component: field.clone(),
-                            world_from_local,
-                            local_from_world,
-                        },
+                    let (surface, terrain) = match terrain {
+                        Some((surface, terrain)) => (surface, Some(terrain)),
+                        None => (
+                            Surface::new(entity, field.clone(), transform.affine())?,
+                            None,
+                        ),
+                    };
+                    Some(ExtractedField {
+                        surface,
                         layers: world
                             .get::<RenderLayers>(entity)
                             .copied()
                             .unwrap_or_default(),
-                        terrain: terrain.map(|(terrain, _)| TerrainClipmap::from(terrain)),
+                        terrain,
                     })
                 },
             ));

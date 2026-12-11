@@ -154,13 +154,11 @@ mod native {
         fs::File,
         io::{self, Read},
         path::Path,
-        sync::Arc,
     };
 
-    use nara_asset::cooked::NpakArchive;
     use nara_render_core::material::{MAX_PSO_MANIFEST_COOKED_BYTES, PSO_MANIFEST_COOKED};
 
-    use super::{PsoManifest, RuntimeAssetSource};
+    use super::PsoManifest;
 
     /// Loads the optional cooked pipeline inventory beside a native archive.
     pub fn read_pso_manifest(directory: &Path) -> io::Result<Option<PsoManifest>> {
@@ -176,36 +174,7 @@ mod native {
             .map(Some)
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
     }
-
-    /// Opens a game archive and its optional pipeline inventory from one Cook generation.
-    /// Cook state requires its reader lock even on the first publication. Published exports
-    /// without a Cook writer require no lock.
-    pub fn open_archive_with_pso(
-        path: &Path,
-    ) -> io::Result<(RuntimeAssetSource, Option<PsoManifest>)> {
-        let directory = path.parent().unwrap_or_else(|| Path::new(""));
-        let cook_state = directory
-            .file_name()
-            .is_some_and(|name| name.eq_ignore_ascii_case(".nara"));
-        let _lock = match File::open(directory.join("cook.lock")) {
-            Ok(lock) => {
-                lock.lock_shared()?;
-                if directory.join("cook-pending").try_exists()? {
-                    return Err(io::Error::other("an interrupted Cook needs recovery"));
-                }
-                Some(lock)
-            }
-            Err(error) if !cook_state && error.kind() == io::ErrorKind::NotFound => None,
-            Err(error) => return Err(error),
-        };
-        let archive = NpakArchive::open(path).map_err(io::Error::other)?;
-        let manifest = read_pso_manifest(directory)?;
-        Ok((
-            RuntimeAssetSource::from_npak_archive(Arc::new(archive)),
-            manifest,
-        ))
-    }
 }
 
 #[cfg(any(unix, windows))]
-pub use native::{open_archive_with_pso, read_pso_manifest};
+pub use native::read_pso_manifest;

@@ -357,7 +357,10 @@ fn view_normals_use_inverse_transpose_for_a_scaled_camera() {
 
 #[test]
 #[ignore = "requires a native WGPU adapter"]
-fn custom_post_process_gets_metadata_from_empty_3d_views() {
+fn custom_post_process_uses_the_captured_eye_and_material_clock() {
+    use std::time::Duration;
+
+    use nara_app::VirtualTime;
     use nara_asset::{Assets, allocate_anonymous_handle};
     use nara_render_core::{
         ViewLoadOp, gpu::PostProcessViewScope, prelude::CustomPostProcess,
@@ -370,9 +373,7 @@ fn custom_post_process_gets_metadata_from_empty_3d_views() {
     let mut world = scene_world();
     let background_camera = world.spawn(Camera3d::default()).id();
     let position = Vec3::X * 0.5;
-    let camera = world
-        .spawn((Camera3d::default(), Transform3d::from_translation(position)))
-        .id();
+    let camera = world.spawn(Camera3d::default()).id();
     propagate_scene(&mut world);
     let background = full_view(image, background_camera, Mat4::IDENTITY);
     let view = ExtractedView {
@@ -389,6 +390,7 @@ fn custom_post_process_gets_metadata_from_empty_3d_views() {
                 r"
 @group(0) @binding(0) var source: texture_2d<f32>;
 @group(0) @binding(1) var linear_sampler: sampler;
+@group(0) @binding(4) var normal_image: texture_2d<f32>;
 struct PostProcessView {
     inv_view_proj: mat4x4f,
     projection_params: vec4f,
@@ -399,7 +401,7 @@ struct PostProcessView {
 }
 @group(0) @binding(6) var<uniform> view: PostProcessView;
 @fragment fn fs_main(@builtin(position) position: vec4f) -> @location(0) vec4f {
-    return vec4f(view.camera_position.x, f32(view.viewport_rect.z) / 128.0,
+    return vec4f(view.camera_position.x, view.time_seconds,
         textureLoad(source, vec2i(position.xy), 0).b, 1.0);
 }
 ",
@@ -413,18 +415,122 @@ struct PostProcessView {
             PassId("test.custom_view_uniform"),
             PostProcessStage::AfterView,
             CustomPostProcess::new(handle)
+                .with_normals()
                 .with_view_uniform()
                 .with_view_scope(PostProcessViewScope::Views(vec![view.id])),
         )
         .unwrap();
-    for load in [ViewLoadOp::Clear(Color::BLACK), ViewLoadOp::Load] {
+    for (load, material_time) in [
+        (ViewLoadOp::Clear(Color::BLACK), 0.0),
+        (ViewLoadOp::Load, 0.25),
+    ] {
+        if material_time > 0.0 {
+            world.spawn((
+                quad(Vec2::splat(0.9)),
+                unlit(Color::BLACK, MaterialAlphaMode::Opaque),
+                nara_render_3d::Material3d::from_wgsl(
+                    r"
+fn surface_override(input: SurfaceOverrideInput) -> SurfaceOverrideOutput {
+    let base = vec4f(0.0, 0.0, input.time_seconds, 1.0);
+    return SurfaceOverrideOutput(base, input.world_normal, input.metallic, input.roughness,
+        input.ao, input.emissive, input.alpha_cutoff);
+}",
+                )
+                .unwrap(),
+                Transform3d::from_translation(position + Vec3::NEG_Z * 3.0),
+            ));
+            propagate_scene(&mut world);
+        }
         let packet = single_target(image, [background, ExtractedView { load, ..view }]);
-        let (output, _) = renderer
-            .render_to_image(&world, &RenderInput::capture(&world, packet))
-            .unwrap();
+        assert!(packet.captured_time().is_none());
+        let target = packet.target();
+        world.insert_resource(VirtualTime {
+            elapsed: Duration::from_millis(250),
+            ..Default::default()
+        });
+        let input = RenderInput::capture(&world, packet);
+        world.resource_mut::<VirtualTime>().elapsed = Duration::from_millis(750);
+        let (output, report) = renderer.render_to_image(&world, &input).unwrap();
+        assert_eq!(
+            report
+                .pass_ids(target)
+                .iter()
+                .filter(|&&id| id == PassId(Render3dShared::NORMAL_LABEL))
+                .count(),
+            1
+        );
         let pixels = readback.read(&gpu, &output);
         let pixel = raster_pixel(&pixels, image.extent(), 16, 16);
-        assert_srgb(pixel, Vec3::new(0.5, 0.25, 0.0), 2);
+        assert_srgb(pixel, Vec3::new(0.5, 0.25, material_time), 2);
     }
+    renderer.check_errors().unwrap();
+}
+
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+fn late_velocity_effect_only_runs_for_views_that_publish_motion() {
+    use nara_asset::{Assets, allocate_anonymous_handle};
+    use nara_render_core::{prelude::CustomPostProcess, shader::PostProcessShaderAsset};
+
+    let gpu = request_gpu();
+    let image = image_target(32, 16);
+    let mut world = scene_world();
+    let moving = world
+        .spawn((
+            Camera3d::default(),
+            nara_render_3d::MotionVectors3d::default(),
+        ))
+        .id();
+    let still = world.spawn(Camera3d::default()).id();
+    let views = [(moving, 0), (still, 16)].map(|(camera, x)| {
+        let viewport = ViewportRect::new(x, 0, 16, 16).unwrap();
+        ExtractedView::from_camera(
+            RenderViewId::try_acquire().unwrap(),
+            camera,
+            RenderTarget::Image(image.image()),
+            viewport,
+            ORTHOGRAPHIC.view_mapping(Mat4::IDENTITY, viewport).unwrap(),
+            x as i32,
+            (x == 0).then_some(Color::BLACK),
+        )
+    });
+    let shader = allocate_anonymous_handle().unwrap();
+    world
+        .get_resource_or_init::<Assets<PostProcessShaderAsset>>()
+        .insert(
+            shader,
+            PostProcessShaderAsset::from_wgsl(
+                r"
+@group(0) @binding(0) var source: texture_2d<f32>;
+@group(0) @binding(1) var linear_sampler: sampler;
+@group(0) @binding(5) var velocity: texture_2d<f32>;
+@fragment fn fs_main(@builtin(position) pos: vec4f) -> @location(0) vec4f {
+    let motion = textureLoad(velocity, vec2i(pos.xy), 0).xy;
+    return vec4f(1.0, abs(motion.x), abs(motion.y), 1.0);
+}",
+            )
+            .unwrap(),
+        );
+    let mut renderer = renderer(&gpu, Gpu3dPass::default());
+    renderer
+        .passes_mut()
+        .register_post_process(
+            PassId("test.late_velocity"),
+            PostProcessStage::AfterToneMapping,
+            CustomPostProcess::new(shader)
+                .with_velocity()
+                .with_view_scope(nara_render_core::gpu::PostProcessViewScope::Views(
+                    views.iter().map(|view| view.id).collect(),
+                )),
+        )
+        .unwrap();
+    let input = RenderInput::capture(&world, single_target(image, views));
+    let (output, _) = renderer.render_to_image(&world, &input).unwrap();
+    let pixels = ImageReadback::new(&gpu, image.extent()).read(&gpu, &output);
+    assert_eq!(
+        raster_pixel(&pixels, image.extent(), 8, 8),
+        [255, 0, 0, 255]
+    );
+    assert_eq!(raster_pixel(&pixels, image.extent(), 24, 8), [0, 0, 0, 255]);
     renderer.check_errors().unwrap();
 }

@@ -53,8 +53,8 @@ fn accepts_stock_vertex_or_an_exact_authored_vertex_and_reflects_uniforms() {
 
 #[test]
 fn scene_inputs_require_fixed_fragments_slots_and_view_layout() {
-    let source = include_str!("shaders/post_process_scene.wesl");
-    assert!(PostProcessShaderAsset::from_wgsl(source).is_ok());
+    let source = include_str!("shaders/post_process_scene.wesl").replace("\r\n", "\n");
+    assert!(PostProcessShaderAsset::from_wgsl(source.as_str()).is_ok());
     assert!(
         PostProcessShaderAsset::from_wgsl(format!(
             "{BINDINGS}{FRAGMENT}\n@group(0) @binding(5) var velocity: texture_2d<f32>;"
@@ -80,6 +80,7 @@ fn scene_inputs_require_fixed_fragments_slots_and_view_layout() {
             6,
         ),
     ] {
+        assert_ne!(invalid, source);
         // Use a fragment that leaves the declarations intact to isolate ABI validation.
         let (declarations, _) = invalid.split_once("@fragment").unwrap();
         let error = PostProcessShaderAsset::from_wgsl(format!(

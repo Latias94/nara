@@ -16,6 +16,7 @@ use nara_ecs::{Component, Entity, IntoScheduleConfigs, Query, ResMut, Resource, 
 use nara_gameplay_3d::camera_rig::{
     CameraBrain3d, CameraRig3dPlugin, CameraShake3d, CameraShake3dState, VirtualCamera3d,
 };
+use nara_gameplay_3d::{BoneSocket, BoneSocketTarget, PosePostProcessPlugin};
 use nara_input::InputPlugin;
 use nara_render_core::scene3d::Camera3d;
 use nara_render_core::{
@@ -147,6 +148,102 @@ fn extraction_and_spatial_consumers_share_the_pose_under_a_scaled_parent() {
             .abs_diff_eq(shot.pose.translation.into(), 1e-5)
     );
     assert_mapping(mapping(&app, camera), global.matrix(), shot.projection);
+}
+
+#[test]
+fn directed_children_use_the_published_parent_pose_through_disabled_relays() {
+    use nara_ecs::bevy_ecs::entity_disabling::Disabled;
+
+    let mut app = app();
+    let world = app.world_mut().unwrap();
+    let parent = world.spawn((camera(), CameraBrain3d::new(0))).id();
+    let relay = world.spawn((Disabled, ChildOf(parent))).id();
+    let offset = world
+        .spawn((
+            Disabled,
+            Transform3d::from_xyz(100.0, 0.0, 0.0),
+            ChildOf(relay),
+        ))
+        .id();
+    let child = world
+        .spawn((camera(), CameraBrain3d::new(1), ChildOf(offset)))
+        .id();
+    for (channel, x) in [(0, 10.0), (1, 20.0)] {
+        world.spawn((
+            VirtualCamera3d {
+                channel,
+                ..Default::default()
+            },
+            Transform3d::from_xyz(x, 0.0, 0.0),
+        ));
+    }
+    advance(&mut app, 16);
+    for (camera, x) in [(parent, 10.0), (child, 20.0)] {
+        assert_eq!(
+            mapping(&app, camera).camera_world_position(),
+            Some(Vec3::X * x)
+        );
+    }
+    assert_eq!(
+        app.world().get::<Transform3d>(child).unwrap().translation,
+        Vec3::NEG_X * 90.0
+    );
+}
+
+#[test]
+fn removing_a_brain_restores_each_untouched_axis() {
+    let mut app = app();
+    let base = Transform3d::from_translation(Vec3::new(1.0, 2.0, 3.0)).with_scale(Vec3::splat(2.0));
+    let world = app.world_mut().unwrap();
+    let camera = world.spawn((camera(), CameraBrain3d::default(), base)).id();
+    world.spawn((
+        VirtualCamera3d::default(),
+        Transform3d::from_translation(Vec3::splat(100.0)),
+    ));
+    advance(&mut app, 16);
+    let world = app.world_mut().unwrap();
+    let mut local = world.get_mut::<Transform3d>(camera).unwrap();
+    local.translation.y = 4.0;
+    local.scale.z = 3.0;
+    world.entity_mut(camera).remove::<CameraBrain3d>();
+    assert_eq!(
+        world.get::<Transform3d>(camera),
+        Some(&Transform3d::from_xyz(1.0, 4.0, 3.0).with_scale(Vec3::new(2.0, 2.0, 3.0)))
+    );
+}
+
+#[test]
+fn socket_shot_is_sampled_in_the_same_frame_and_drives_rebasing() {
+    let mut app = app();
+    app.add_plugin(PosePostProcessPlugin).unwrap();
+    let world = app.world_mut().unwrap();
+    let camera = world
+        .spawn((camera(), CameraBrain3d::default(), FloatingOrigin3d))
+        .id();
+    let joint = world.spawn(Transform3d::IDENTITY).id();
+    let socket = world
+        .spawn(BoneSocket::new(BoneSocketTarget::Entity(joint.into())))
+        .id();
+    world.spawn((VirtualCamera3d::default(), ChildOf(socket)));
+    advance(&mut app, 16);
+    app.world_mut()
+        .unwrap()
+        .get_mut::<Transform3d>(joint)
+        .unwrap()
+        .translation
+        .x = 4100.0;
+    advance(&mut app, 16);
+    let origin = app.world().resource::<WorldOriginOffset3d>();
+    assert_eq!(origin.generation, 1);
+    let eye = mapping(&app, camera).camera_world_position().unwrap();
+    assert_eq!(origin.local_to_world_f64(eye), [4100.0, 0.0, 0.0]);
+    assert_eq!(
+        app.world()
+            .get::<GlobalTransform3d>(socket)
+            .unwrap()
+            .translation(),
+        eye
+    );
 }
 
 #[test]
@@ -343,8 +440,17 @@ fn directed_pose_drives_the_origin_anchor_and_fixed_pose_consumers() {
     assert_eq!(mapping(&app, camera).camera_world_position(), Some(eye));
     assert_eq!(brain(&app, camera).blend_progress(), 0.5);
 
+    app.world_mut()
+        .unwrap()
+        .get_mut::<Transform3d>(end)
+        .unwrap()
+        .translation
+        .x += 8.0;
     app.step_fixed(Duration::from_millis(16)).unwrap();
-    assert_eq!(app.world().resource::<FixedCameraPosition>().0, eye);
+    assert_eq!(
+        app.world().resource::<FixedCameraPosition>().0,
+        eye + 4.0 * Vec3::X
+    );
     assert_eq!(brain(&app, camera).blend_progress(), 0.5);
 
     for shot in [start, end] {
@@ -718,6 +824,48 @@ fn live_timeline_cuts_use_named_cameras_bound_entities_and_blend_overrides() {
     assert_eq!(eye(&app), 30.0);
     advance(&mut app, 250);
     assert_eq!(eye(&app), 2.0);
+}
+
+#[test]
+fn pausing_after_a_cut_does_not_reapply_the_consumed_event() {
+    use nara_animation::timeline::TimelineCameraCutEvent;
+
+    let mut app = app();
+    app.add_plugins((AnimationPlugin, TimelinePlugin)).unwrap();
+    let camera = app
+        .world_mut()
+        .unwrap()
+        .spawn((camera(), CameraBrain3d::default()))
+        .id();
+    let lens = Projection3d::default();
+    let preferred = spawn_shot(&mut app, 1, 4.0, 0.0, lens);
+    let cut = spawn_shot(&mut app, 0, 10.0, 0.0, lens);
+    advance(&mut app, 0);
+    let world = app.world_mut().unwrap();
+    let timeline = add_asset(world, TimelineAsset::new(1.0, vec![]).unwrap()).unwrap();
+    world.write_message(TimelineCameraCutEvent {
+        entity: cut,
+        timeline,
+        camera: Some(cut),
+        marker: CameraCutMarker {
+            time_secs: 0.0,
+            camera: TimelineTarget::SelfEntity,
+            blend_secs: 0.0,
+        },
+    });
+    advance(&mut app, 16);
+    assert_eq!(brain(&app, camera).active(), Some(cut));
+    let world = app.world_mut().unwrap();
+    world
+        .get_mut::<CameraBrain3d>(camera)
+        .unwrap()
+        .clear_timeline_override();
+    world
+        .resource_mut::<RuntimeTimeSettings>()
+        .set_time_scale(0.0)
+        .unwrap();
+    advance(&mut app, 16);
+    assert_eq!(brain(&app, camera).active(), Some(preferred));
 }
 
 #[test]
