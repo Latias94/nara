@@ -309,9 +309,9 @@ checksum = "f2032f911046de80f0a198e0901378627c33f59ea0ac00e363d481118bd70a53"
 
 [[package]]
 name = "baozi"
-version = "0.1.1"
+version = "0.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "39dbf046bfc5848db8e20f8a7a12e8dbe069518777c41181a53c3fada566e8cb"
+checksum = "570ea0c221d765deae51f1fd1b8242ff3fe271dd9e189861d5197bd4e13d158e"
 dependencies = [
  "baozi-core",
  "baozi-format-gltf",
@@ -322,18 +322,18 @@ dependencies = [
 
 [[package]]
 name = "baozi-core"
-version = "0.1.1"
+version = "0.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "18de09ee0b1740fa7db0f75991e98342481d2648ca5203351d9268ecdd4a708b"
+checksum = "38912270ab3386269bcfe522813b591681108def9ab3c2cf6acde06a7a5470a8"
 dependencies = [
  "thiserror 2.0.21",
 ]
 
 [[package]]
 name = "baozi-format-gltf"
-version = "0.1.1"
+version = "0.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "98c1c335eda7433d3cc503a256c5d9f53d085b95c918572adee3db20abd3b223"
+checksum = "f7707d16b8e0da1be9fb700a99818dc8c6e429ffbc89e792546c7d01b4265d6e"
 dependencies = [
  "baozi-core",
  "baozi-import",
@@ -344,9 +344,9 @@ dependencies = [
 
 [[package]]
 name = "baozi-format-mesh"
-version = "0.1.1"
+version = "0.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bad8e1eacd2ee548b20b91d2098b484705d855cf3d3b74ce47a97cedb361db2b"
+checksum = "052ebcdd7ddd581b03558ff1ec45655a69a4b7e0e381e75dbdfb4563456fd392"
 dependencies = [
  "baozi-core",
  "baozi-import",
@@ -354,9 +354,9 @@ dependencies = [
 
 [[package]]
 name = "baozi-import"
-version = "0.1.1"
+version = "0.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f24c380515a458353c39559d4749e6a29149d6403e164df03cecfe4eaeb668e1"
+checksum = "4cabf5d95b404838ae6dd6f1c436c68da16b2f01a8b019f5c165ce143c0a82cc"
 dependencies = [
  "baozi-core",
  "base64",
@@ -368,9 +368,9 @@ dependencies = [
 
 [[package]]
 name = "baozi-postprocess"
-version = "0.1.1"
+version = "0.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0abeda99223f4fb1a3d5335884fb9c2b5ceb555be9417005216e716a3cf4d0b1"
+checksum = "fe52e2f4adfbfbb8bb1dd4ef9c3ffacf8ebbd8d04502ea189268fe411d353e64"
 dependencies = [
  "baozi-core",
  "bevy_mikktspace",
@@ -1254,7 +1254,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e35d6e78f4cebb90e51d543db8fe41528851d6deeef6ef21ebd4bfdc1e784776"
 dependencies = [
  "libc",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -2601,7 +2601,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "thiserror 2.0.21",
- "windows-sys 0.61.2",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]
@@ -2640,7 +2640,7 @@ dependencies = [
  "thiserror 2.0.21",
  "uuid",
  "wasm-bindgen",
- "windows-sys 0.61.2",
+ "windows-sys 0.101.0",
  "zstd",
 ]
 
@@ -2911,7 +2911,7 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "toml",
- "windows-sys 0.61.2",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]
@@ -3150,7 +3150,7 @@ dependencies = [
  "thiserror 2.0.21",
  "wasm-bindgen",
  "web-sys",
- "windows-sys 0.61.2",
+ "windows-sys 0.101.0",
  "winit",
 ]
 
@@ -4449,7 +4449,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys 0.12.1",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -4966,7 +4966,7 @@ dependencies = [
  "getrandom",
  "once_cell",
  "rustix 1.1.6",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -5774,7 +5774,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

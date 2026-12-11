@@ -16,12 +16,12 @@ thiserror.workspace = true
 bevy_ecs.workspace = true
 
 [target.'cfg(any(unix, windows))'.dev-dependencies]
-tempfile = "3.27"
+tempfile.workspace = true
 
 [target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
 bevy_ecs = { workspace = true, optional = true }
-send_wrapper = { version = "0.6", optional = true }
-web-sys = { version = "0.3", optional = true, features = [
+send_wrapper = { workspace = true, optional = true }
+web-sys = { workspace = true, optional = true, features = [
     "BroadcastChannel",
     "Crypto",
     "DomException",

@@ -13,7 +13,7 @@ thiserror.workspace = true
 toml.workspace = true
 
 [dev-dependencies]
-tempfile = "3.27"
+tempfile.workspace = true
 
 [target.'cfg(any(target_os = "linux", target_os = "macos", windows))'.dev-dependencies]
 nara_app.workspace = true
@@ -41,11 +41,11 @@ nara_render_data = { workspace = true, optional = true, features = ["authoring"]
 nara_scene = { workspace = true, optional = true, features = ["authoring"] }
 nara_ui = { workspace = true, optional = true, features = ["font", "fret-authoring"] }
 serde_json = { workspace = true, optional = true }
-tempfile = { version = "3.27", optional = true }
+tempfile = { workspace = true, optional = true }
 
 [target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
 libc = { workspace = true, optional = true }
-rustix = { version = "1.1", optional = true, default-features = false, features = ["fs", "std"] }
+rustix = { workspace = true, optional = true, features = ["fs", "std"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { workspace = true, optional = true, features = [

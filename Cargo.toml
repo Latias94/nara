@@ -111,21 +111,29 @@ fret-wgpu = { git = "https://github.com/Latias94/fret", rev = "67a3b7a0eb0f47df4
 glam = { version = "0.34", features = ["serde"] }
 getrandom = { version = "0.4.3", features = ["std"] }
 image = { version = "0.25", default-features = false, features = ["png"] }
+js-sys = "0.3"
 libc = "0.2"
 notify = "=9.0.0"
 naga = { version = "=30.0.2", features = ["wgsl-in"] }
+postcard = { version = "1.2.0", default-features = false }
 raw-window-handle = "0.6"
 ron = "0.12.3"
 rstar = "=0.14.0"
+rustix = { version = "1.1", default-features = false }
+send_wrapper = "0.6"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["float_roundtrip"] }
 spade = "2.15.1"
 swash = "=0.2.10"
+tempfile = "3.27"
 thiserror = "2"
 ttf-parser = { version = "=0.25.1", default-features = false, features = ["std"] }
 toml = "1.2"
 tracing = "0.1"
 uuid = "1.29.3"
+wasm-bindgen = "0.2"
+wasm-bindgen-futures = "0.4"
+web-sys = "0.3.107"
 wesl = "=0.6.0"
 winit = { version = "=0.30.13", path = "vendor/winit" }
 pollster = "1.0"
@@ -137,7 +145,7 @@ quote = "1"
 syn = { version = "2", features = ["full", "visit"] }
 trybuild = "1.0.118"
 wgpu = "=30.0.2"
-windows-sys = "0.61.2"
+windows-sys = "0.101.0"
 
 [patch.crates-io]
 winit = { path = "vendor/winit" }
@@ -177,7 +185,7 @@ raw-window-handle.workspace = true
 [target.'cfg(any(target_os = "linux", target_os = "macos", windows))'.dev-dependencies]
 nara_editor_core.workspace = true
 nara_project = { workspace = true, features = ["delivery"] }
-tempfile = "3.27"
+tempfile.workspace = true
 
 [features]
 default = ["runtime-core", "runtime-input", "runtime-window"]
