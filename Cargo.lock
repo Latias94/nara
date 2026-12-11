@@ -2742,6 +2742,7 @@ dependencies = [
 name = "nara_editor_core"
 version = "0.1.0"
 dependencies = [
+ "libc",
  "nara_asset",
  "nara_core",
  "nara_project",
@@ -2752,6 +2753,7 @@ dependencies = [
  "serde",
  "tempfile",
  "thiserror 2.0.21",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]
@@ -3082,6 +3084,7 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "web-sys",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]

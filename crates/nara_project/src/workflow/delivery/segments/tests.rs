@@ -9,6 +9,29 @@ use nara_render_core::material::{
 use super::*;
 use crate::workflow::delivery::assets::Payload;
 
+#[test]
+fn cook_cancels_while_publication_lock_is_held() {
+    let project = tempfile::tempdir().unwrap();
+    let root = SourceDirectory::open_root(project.path()).unwrap();
+    let state = root.ensure_dir(super::super::PROJECT_STATE).unwrap();
+    let lock = state.lock_file(COOK_LOCK).unwrap();
+    lock.lock().unwrap();
+    let (release, released) = std::sync::mpsc::channel();
+    let waiter = thread::spawn(move || {
+        let _ = released.recv_timeout(Duration::from_secs(2));
+        drop(lock);
+    });
+    let mut polls = 0;
+    let result = cook(&pack([]), &[], &[], project.path(), &mut || {
+        polls += 1;
+        polls == 2
+    });
+    release.send(()).ok();
+    waiter.join().unwrap();
+    assert!(matches!(result, Err(DeliveryError::Interrupted)));
+    assert!(!project.path().join(".nara/packs").exists());
+}
+
 fn key(value: u128) -> AssetProductRef {
     let text = format!("{value:032x}");
     AssetProductRef::primary(text.parse().unwrap())

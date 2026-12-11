@@ -24,6 +24,12 @@ nara_project = { workspace = true, features = ["workflow"] }
 tempfile.workspace = true
 nara_asset = { workspace = true, features = ["authoring"] }
 
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Storage_FileSystem"] }
+
 [dev-dependencies]
 tempfile.workspace = true
 

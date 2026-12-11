@@ -90,6 +90,14 @@ jobs:
           git -C ../open-gpui -c core.longpaths=true checkout --quiet --detach FETCH_HEAD
       - name: Check dependency and source boundaries
         run: python ci/check_boundaries.py
+      - name: Test dependency boundary checks
+        if: runner.os == 'Linux'
+        run: python -m unittest ci.test_check_boundaries
+      - name: Test Web Export bootstrap
+        if: runner.os == 'Linux'
+        run: node --test crates/nara_project/src/workflow/delivery/web/boot.test.mjs
+      - name: Check the standalone shared viewport
+        run: cargo check --locked --manifest-path examples/shared-viewport/Cargo.toml --all-targets
       - name: Resolve a single WGPU package
         run: cargo tree --locked --workspace --all-features --invert wgpu --depth 1
       - name: Run native feature profile smoke tests

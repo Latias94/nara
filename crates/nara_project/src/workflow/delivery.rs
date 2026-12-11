@@ -596,6 +596,10 @@ pub fn export_project_for_target_with_importers(
         }
     };
     check_export_stop(&mut stop)?;
+    #[cfg(unix)]
+    if target == ExportTarget::Web {
+        web::prepare_publication(temporary.path())?;
+    }
     publish::directory(temporary.path(), &output).map_err(|error| {
         if error.kind() == io::ErrorKind::AlreadyExists || fs::symlink_metadata(&output).is_ok() {
             DeliveryError::DestinationExists(output.clone())

@@ -612,21 +612,25 @@ fn opened_if_current(
 }
 
 #[cfg(windows)]
-fn file_identity(file: &File) -> io::Result<(u32, u32, u32)> {
+fn file_identity(file: &File) -> io::Result<(u64, [u8; 16])> {
     use std::os::windows::io::AsRawHandle as _;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_ID_INFO, FileIdInfo, GetFileInformationByHandleEx,
+    };
 
-    #[link(name = "kernel32")]
-    unsafe extern "system" {
-        fn GetFileInformationByHandle(
-            handle: std::os::windows::io::RawHandle,
-            info: *mut u32,
-        ) -> i32;
-    }
-    let mut information = [0; 13];
-    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), information.as_mut_ptr()) } == 0 {
+    let mut info = FILE_ID_INFO::default();
+    let success = unsafe {
+        GetFileInformationByHandleEx(
+            file.as_raw_handle(),
+            FileIdInfo,
+            (&mut info as *mut FILE_ID_INFO).cast(),
+            size_of::<FILE_ID_INFO>() as u32,
+        )
+    };
+    if success == 0 {
         return Err(io::Error::last_os_error());
     }
-    Ok((information[7], information[11], information[12]))
+    Ok((info.VolumeSerialNumber, info.FileId.Identifier))
 }
 
 fn check_file_entry(path: &Path) -> Result<(), SaveError> {

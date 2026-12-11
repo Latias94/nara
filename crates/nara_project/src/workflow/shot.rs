@@ -5,11 +5,13 @@ mod evidence;
 use std::{
     env,
     ffi::{OsStr, OsString},
-    io,
+    fs::File,
+    io::{self, Read as _, Seek as _},
     path::{Path, PathBuf},
     time::Duration,
 };
 
+use nara_asset::cooked::NpakArchive;
 use nara_core::visual_verification::{
     CaptureEvidence, CaptureOutputPlan, CaptureReport, CaptureSettings, CaptureSeverity,
 };
@@ -29,6 +31,8 @@ const SCHEMA_VERSION: u32 = 1;
 const MAX_REPORT_BYTES: usize = 8 * 1024 * 1024;
 const EXPECTED_VERSION: &str = concat!("nara-shot ", env!("CARGO_PKG_VERSION"));
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
+const MAX_SNAPSHOT_BYTES: u64 = 1024 * 1024 * 1024;
+const SNAPSHOT_CHUNK_BYTES: usize = 64 * 1024;
 
 #[derive(Debug)]
 pub enum ArchiveSelection {
@@ -95,7 +99,7 @@ pub fn capture_project(
         if !diagnostics_ok(&diagnostics) {
             return Err(Vec::new());
         }
-        let (archive, mut existing_archive) = match &options.archive {
+        let (archive, existing_archive) = match &options.archive {
             ArchiveSelection::Existing => {
                 let archive = project_archive(project);
                 let file = match open_project_archive(project) {
@@ -115,7 +119,9 @@ pub fn capture_project(
                         ]);
                     }
                 };
-                (archive, Some(file))
+                let len = validate_snapshot_source(&file, MAX_SNAPSHOT_BYTES)
+                    .map_err(|error| vec![invalid_archive(&archive, error)])?;
+                (archive, Some((file, len)))
             }
             ArchiveSelection::Explicit(path) => (path.clone(), None),
             ArchiveSelection::Cook(_) => (project_archive(project), None),
@@ -153,24 +159,21 @@ pub fn capture_project(
                 })
                 .map_err(|error| vec![Diagnostic::from(&error)])?,
             )
-        } else if let Some(mut source) = existing_archive.take() {
-            // Copy the verified handle so helper launch cannot race with path replacement.
+        } else if let Some((mut source, len)) = existing_archive {
             let mut snapshot = tempfile::Builder::new()
                 .prefix("nara-shot-")
                 .suffix(".npak")
                 .tempfile()
-                .map_err(|error| {
-                    vec![
-                        failure("invalid_archive", error.to_string())
-                            .at_path(archive.to_string_lossy()),
-                    ]
-                })?;
-            io::copy(&mut source, snapshot.as_file_mut()).map_err(|error| {
-                vec![
-                    failure("invalid_archive", error.to_string())
-                        .at_path(archive.to_string_lossy()),
-                ]
-            })?;
+                .map_err(|error| vec![invalid_archive(&archive, error)])?;
+            copy_snapshot(&mut source, snapshot.as_file_mut(), len, &mut stop).map_err(
+                |error| {
+                    vec![if error.kind() == io::ErrorKind::Interrupted {
+                        cancelled()
+                    } else {
+                        invalid_archive(&archive, error)
+                    }]
+                },
+            )?;
             Some(snapshot.into_temp_path())
         } else {
             None
@@ -275,6 +278,56 @@ pub fn capture_project(
             }
         }
     }
+}
+
+fn invalid_archive(path: &Path, error: impl std::fmt::Display) -> Diagnostic {
+    failure("invalid_archive", error.to_string()).at_path(path.to_string_lossy())
+}
+
+fn validate_snapshot_source(
+    file: &File,
+    budget: u64,
+) -> Result<u64, nara_asset::cooked::NpakError> {
+    let len = file.metadata()?.len();
+    if len > budget {
+        return Err(io::Error::new(
+            io::ErrorKind::FileTooLarge,
+            format!("capture archive exceeds the {budget}-byte limit"),
+        )
+        .into());
+    }
+    NpakArchive::from_file(file.try_clone()?)?;
+    Ok(len)
+}
+
+fn copy_snapshot(
+    source: &mut File,
+    target: &mut impl io::Write,
+    len: u64,
+    stop: &mut impl FnMut() -> bool,
+) -> io::Result<()> {
+    source.rewind()?;
+    let mut buffer = [0; SNAPSHOT_CHUNK_BYTES];
+    let mut remaining = len;
+    loop {
+        if stop() {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
+        if remaining == 0 {
+            break;
+        }
+        let count = remaining.min(buffer.len() as u64) as usize;
+        source.read_exact(&mut buffer[..count])?;
+        target.write_all(&buffer[..count])?;
+        remaining -= count as u64;
+    }
+    if source.metadata()?.len() != len {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "capture archive length changed during snapshot",
+        ));
+    }
+    Ok(())
 }
 
 fn protect_project_packs(project: &Path, outputs: &CaptureOutputPlan) -> io::Result<()> {
@@ -416,7 +469,66 @@ fn failure(code: &str, message: impl Into<String>) -> Diagnostic {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use nara_asset::cooked::{NpakCompression, NpakEntryKind, NpakError, NpakInput, write_npak};
     use nara_core::visual_verification::{Aov, CaptureViewOutput};
+
+    fn archive(payload: &[u8]) -> File {
+        let mut file = tempfile::tempfile().unwrap();
+        let id = "0193f300-657f-7000-8000-000000000101".parse().unwrap();
+        write_npak(
+            &mut file,
+            &[NpakInput::new(
+                id,
+                NpakEntryKind::Raw,
+                payload,
+                NpakCompression::None,
+            )],
+        )
+        .unwrap();
+        file
+    }
+
+    #[test]
+    fn rejects_invalid_toc_before_copying_archive() {
+        use std::io::{SeekFrom, Write as _};
+
+        let mut source = archive(b"valid payload");
+        let budget = source.metadata().unwrap().len();
+        source.seek(SeekFrom::End(-1)).unwrap();
+        source.write_all(&[0xff]).unwrap();
+        assert!(matches!(
+            validate_snapshot_source(&source, budget),
+            Err(NpakError::InvalidEntry { .. })
+        ));
+    }
+
+    #[test]
+    fn rejects_archive_over_snapshot_budget() {
+        let source = archive(b"payload");
+        let len = source.metadata().unwrap().len();
+        assert_eq!(validate_snapshot_source(&source, len).unwrap(), len);
+        assert!(
+            validate_snapshot_source(&source, len - 1)
+                .unwrap_err()
+                .to_string()
+                .contains("byte limit")
+        );
+    }
+
+    #[test]
+    fn snapshot_copy_can_stop_after_one_chunk() {
+        let mut source = archive(&vec![0; SNAPSHOT_CHUNK_BYTES * 2]);
+        let len = validate_snapshot_source(&source, MAX_SNAPSHOT_BYTES).unwrap();
+        let mut destination = Vec::new();
+        let mut calls = 0;
+        let error = copy_snapshot(&mut source, &mut destination, len, &mut || {
+            calls += 1;
+            calls > 1
+        })
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::Interrupted);
+        assert_eq!(destination.len(), SNAPSHOT_CHUNK_BYTES);
+    }
 
     #[test]
     fn pack_protection_checks_secondary_views_and_aovs() {

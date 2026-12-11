@@ -8,6 +8,63 @@ use nara_scene::components::ModelScene3dSource;
 use super::*;
 
 #[test]
+fn default_bake_rejects_linked_output_components() {
+    #[cfg(unix)]
+    use std::os::unix::fs::symlink as link_dir;
+    #[cfg(windows)]
+    let link_dir = |target: &Path, link: &Path| {
+        let output = Command::new("cmd.exe")
+            .args(["/d", "/c", "mklink", "/J"])
+            .arg(link)
+            .arg(target)
+            .output()?;
+        if output.status.success() {
+            Ok(())
+        } else {
+            Err(std::io::Error::other(
+                String::from_utf8_lossy(&output.stderr).into_owned(),
+            ))
+        }
+    };
+
+    let project = tempfile::tempdir().unwrap();
+    let root = project.path();
+    let outside = tempfile::tempdir().unwrap();
+    fixture(root);
+    cook(root);
+    let output_root = root.join("assets").join("baked-lighting");
+    let dry = json(run(
+        root,
+        &["--dry-run", "--samples", "1", "--atlas-size", "64"],
+    ));
+    let baked_id = dry["scenes"][0]["baked_asset_id"].as_str().unwrap();
+    for link in [&output_root, &output_root.join(baked_id)] {
+        fs::create_dir_all(link.parent().unwrap()).unwrap();
+        link_dir(outside.path(), link).unwrap();
+        let result = run(root, &["--samples", "1", "--atlas-size", "64"]);
+        assert!(
+            !result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stdout)
+        );
+        let report: Value = serde_json::from_slice(&result.stdout).unwrap();
+        assert!(
+            report["diagnostics"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|diagnostic| diagnostic["code"] == "nara.bake_lighting.scene"),
+            "{report}"
+        );
+        assert!(fs::read_dir(outside.path()).unwrap().next().is_none());
+        #[cfg(unix)]
+        fs::remove_file(link).unwrap();
+        #[cfg(windows)]
+        fs::remove_dir(link).unwrap();
+    }
+}
+
+#[test]
 fn direct_and_ambient_are_opt_in_and_probe_matches_the_surface() {
     let project = tempfile::tempdir().unwrap();
     let root = project.path();

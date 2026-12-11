@@ -75,8 +75,8 @@ class Dev3dFeatureTests(unittest.TestCase):
         with Path("Cargo.toml").open("rb") as manifest:
             features = check_boundaries.tomllib.load(manifest)["features"]
         self.assertEqual(features["dev-3d"], [
-            "desktop-winit", "world-3d", "physics-3d", "presentation-ui",
-            "shader-wesl", "gpu-timestamps", "debug-hud",
+            "desktop-winit", "world-3d", "physics-3d", "nav-3d", "audio",
+            "presentation-ui", "shader-wesl", "gpu-timestamps", "debug-hud",
         ])
         check_boundaries.check_shipping_profile_features(features)
 

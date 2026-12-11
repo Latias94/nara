@@ -1,6 +1,6 @@
 use std::{
     fs::{self, File},
-    io,
+    io::{self, Read as _, Write as _},
     path::{Path, PathBuf},
 };
 
@@ -73,17 +73,19 @@ pub(super) fn authored_scene<'a>(
 pub(super) fn destination(
     index: &Inspection,
     project: &Path,
-    directory: &Path,
+    explicit: Option<&Path>,
     authored: AssetId,
     baked: AssetId,
-    reuse: bool,
-) -> Result<PathBuf, BakeError> {
-    let directory = canonical_or_pending(directory)?;
+) -> Result<Destination, BakeError> {
+    let asset_root = project.join(index.asset_root.as_str());
+    let directory = match explicit {
+        Some(directory) => canonical_or_pending(&project.join(directory))?,
+        None => asset_root.join("baked-lighting"),
+    };
     let candidate = directory
         .join(baked.to_string())
         .join(format!("{baked}.nscn"));
-    let asset_root = project.join(index.asset_root.as_str());
-    if (reuse || candidate.starts_with(asset_root))
+    if (explicit.is_none() || candidate.starts_with(&asset_root))
         && index
             .diagnostics()
             .iter()
@@ -93,37 +95,177 @@ pub(super) fn destination(
             "baked asset UUID {baked} already has multiple owners"
         )));
     }
+    let mut path = candidate;
     if let Some(record) = index
         .record_for_id(baked)
         .and_then(|row| index.indexed_asset(row))
     {
         let existing = project.join(record.path());
-        if reuse || existing == candidate || existing.parent() == Some(directory.as_path()) {
+        if explicit.is_none() || existing == path || existing.parent() == Some(directory.as_path())
+        {
             check_meta(record.meta, authored, baked)?;
-            return Ok(existing);
-        }
-        if candidate.starts_with(project.join(index.asset_root.as_str())) {
+            path = existing;
+        } else if path.starts_with(&asset_root) {
             return Err(invalid(format!(
                 "baked asset UUID {baked} is already used by {}",
                 record.path()
             )));
         }
     }
-    let meta = candidate.with_extension("nscn.meta");
-    check_pair(&candidate, &meta, authored, baked)?;
-    Ok(candidate)
+    let confined = if explicit.is_none() {
+        let root = index.asset_root.as_str().split('/').try_fold(
+            SourceDirectory::open_root(project).map_err(invalid)?,
+            |directory, name| directory.open_dir(name).map_err(invalid),
+        )?;
+        let parent = path
+            .parent()
+            .and_then(|parent| parent.strip_prefix(&asset_root).ok())
+            .ok_or_else(|| invalid("default bake output must be beneath the asset root"))?;
+        let components = parent
+            .iter()
+            .map(|part| {
+                part.to_str()
+                    .map(str::to_owned)
+                    .ok_or_else(|| invalid("invalid bake directory name"))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut directory = root;
+        let mut remaining = components.as_slice();
+        while let Some((name, rest)) = remaining.split_first() {
+            match directory.open_dir(name) {
+                Ok(child) => directory = child,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => break,
+                Err(error) => return Err(invalid(error)),
+            }
+            remaining = rest;
+        }
+        if remaining.is_empty() {
+            check_confined_pair(&directory, filename(&path)?, authored, baked)?;
+        }
+        Some((directory, remaining.to_vec()))
+    } else {
+        check_pair(&path, &path.with_extension("nscn.meta"), authored, baked)?;
+        None
+    };
+    Ok(Destination { path, confined })
 }
 
-pub(super) fn publish(
+pub(super) struct Destination {
+    pub(super) path: PathBuf,
+    confined: Option<(SourceDirectory, Vec<String>)>,
+}
+
+impl Destination {
+    pub(super) fn publish(
+        self,
+        meta: &Path,
+        authored: AssetId,
+        baked: AssetId,
+        bytes: &[u8],
+    ) -> Result<(), BakeError> {
+        let sidecar = format!(
+            "AssetMeta(id: \"{baked}\", importer: \"{BAKED_SCENE_IMPORTER}\", settings: (authored_scene: \"{authored}\"))\n"
+        );
+        if let Some((directory, missing)) = self.confined {
+            let directory = missing.iter().try_fold(directory, |directory, part| {
+                directory.ensure_dir(part).map_err(invalid)
+            })?;
+            return publish_confined(
+                &directory,
+                filename(&self.path)?,
+                authored,
+                baked,
+                bytes,
+                &sidecar,
+            );
+        }
+        publish_explicit(&self.path, meta, authored, baked, bytes, &sidecar)
+    }
+}
+
+fn filename(path: &Path) -> Result<&str, BakeError> {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| invalid("invalid bake filename"))
+}
+
+fn check_confined_pair(
+    directory: &SourceDirectory,
+    name: &str,
+    authored: AssetId,
+    baked: AssetId,
+) -> Result<Option<AssetMeta>, BakeError> {
+    let open = |name| match directory.open_file(name) {
+        Ok(file) => Ok(Some(file)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(invalid(error)),
+    };
+    match (open(name)?, open(&format!("{name}.meta"))?) {
+        (None, None) => Ok(None),
+        (Some(_), Some(file)) => {
+            let mut sidecar = String::new();
+            file.take(1024 * 1024)
+                .read_to_string(&mut sidecar)
+                .map_err(invalid)?;
+            let meta = AssetMeta::from_ron(&sidecar).map_err(invalid)?;
+            check_meta(&meta, authored, baked)?;
+            Ok(Some(meta))
+        }
+        _ => Err(invalid(format!("incomplete baked scene pair at {name}"))),
+    }
+}
+
+fn publish_confined(
+    directory: &SourceDirectory,
+    name: &str,
+    authored: AssetId,
+    baked: AssetId,
+    bytes: &[u8],
+    sidecar: &str,
+) -> Result<(), BakeError> {
+    let existing = check_confined_pair(directory, name, authored, baked)?;
+    let mut scene = directory.stage_file(true).map_err(invalid)?;
+    scene.file().write_all(bytes).map_err(invalid)?;
+    scene.file().sync_all().map_err(invalid)?;
+    let mut staged_meta = if existing
+        .as_ref()
+        .map(provenance)
+        .transpose()?
+        .flatten()
+        .is_none()
+    {
+        let mut staged = directory.stage_file(true).map_err(invalid)?;
+        staged
+            .file()
+            .write_all(sidecar.as_bytes())
+            .map_err(invalid)?;
+        staged.file().sync_all().map_err(invalid)?;
+        staged
+            .publish(&format!("{name}.meta"), existing.is_some())
+            .map_err(invalid)?;
+        Some(staged)
+    } else {
+        None
+    };
+    if let Err(error) = scene.publish(name, existing.is_some()) {
+        if existing.is_none()
+            && let Some(meta) = staged_meta.take()
+        {
+            meta.remove().map_err(invalid)?;
+        }
+        return Err(invalid(error));
+    }
+    directory.sync_entries().map_err(invalid)
+}
+
+fn publish_explicit(
     output: &Path,
     meta: &Path,
     authored: AssetId,
     baked: AssetId,
     bytes: &[u8],
+    sidecar: &str,
 ) -> Result<(), BakeError> {
-    let sidecar = format!(
-        "AssetMeta(id: \"{baked}\", importer: \"{BAKED_SCENE_IMPORTER}\", settings: (authored_scene: \"{authored}\"))\n"
-    );
     if let Some(existing) = check_pair(output, meta, authored, baked)? {
         // Provenance is immutable for a baked UUID. Existing readers retain a valid pair while
         // the scene is replaced, including when upgrading equivalent legacy sidecar metadata.

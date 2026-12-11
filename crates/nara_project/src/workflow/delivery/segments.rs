@@ -1,8 +1,10 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
-    fs::{self, File},
+    fs::{self, File, TryLockError},
     io::{self, Read, Seek, Write},
     path::Path,
+    thread,
+    time::Duration,
 };
 
 use nara_asset::{
@@ -164,10 +166,18 @@ pub(super) fn cook(
 ) -> Result<(PublishedPacks, u64), DeliveryError> {
     let project = SourceDirectory::open_root(project)?;
     let state = project.ensure_dir(super::PROJECT_STATE)?;
-    let directory = state.ensure_dir("packs")?;
     let lock = state.lock_file(COOK_LOCK)?;
-    lock.lock()?;
+    loop {
+        check_stop(stop)?;
+        match lock.try_lock() {
+            Ok(()) => break,
+            Err(TryLockError::WouldBlock) => thread::sleep(Duration::from_millis(10)),
+            Err(TryLockError::Error(error)) => return Err(error.into()),
+        }
+    }
+    check_stop(stop)?;
     recover(&state)?;
+    let directory = state.ensure_dir("packs")?;
     let mut archive = state.stage_file(false)?;
     let bytes = write_archive(pack, archive.file())?;
     archive.file().rewind()?;
