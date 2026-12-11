@@ -362,6 +362,19 @@ impl GpuFrameResources {
         }
     }
 
+    pub(in crate::gpu) fn recording_upload_staging(
+        &self,
+    ) -> impl Iterator<Item = &crate::gpu::GpuMapBuffer> {
+        self.uploads.recording_staging()
+    }
+
+    pub(in crate::gpu) fn finish_upload_maps(
+        &mut self,
+        maps: crate::gpu::device::StagingMapResults,
+    ) {
+        self.uploads.finish_mapped(maps);
+    }
+
     pub(in crate::gpu) fn end_frame(
         &mut self,
         context: &GpuContext,

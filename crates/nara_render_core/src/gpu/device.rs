@@ -104,6 +104,8 @@ fn web_device_features(
     Ok(requirements.required_features | (supported & optional))
 }
 
+pub(super) type StagingMapResults = Vec<Result<GpuMap, WgpuRenderError>>;
+
 impl GpuContext {
     /// Imports a host-owned device once. Clone the returned context to share the device binding,
     /// callbacks, tickets, and owner boundary with additional renderers and host consumers.
@@ -439,6 +441,18 @@ impl GpuContext {
         commands: impl IntoIterator<Item = wgpu::CommandBuffer>,
         retained: Vec<Box<dyn Send + Sync>>,
     ) -> Result<(GpuSubmission, wgpu::SubmissionIndex), WgpuRenderError> {
+        let (submission, raw, _) =
+            self.submit_owned_with_staging(owner, commands, retained, std::iter::empty())?;
+        Ok((submission, raw))
+    }
+
+    pub(super) fn submit_owned_with_staging<'a>(
+        &self,
+        owner: &GpuBoundary<'_>,
+        commands: impl IntoIterator<Item = wgpu::CommandBuffer>,
+        retained: Vec<Box<dyn Send + Sync>>,
+        staging: impl IntoIterator<Item = &'a GpuMapBuffer>,
+    ) -> Result<(GpuSubmission, wgpu::SubmissionIndex, StagingMapResults), WgpuRenderError> {
         self.collect(owner)?;
         #[cfg(target_arch = "wasm32")]
         let (commands, proof) = {
@@ -474,7 +488,15 @@ impl GpuContext {
         };
         #[cfg(target_arch = "wasm32")]
         let raw = self.queue().submit(commands);
-        self.collect(owner)?;
+        // Issue frame staging remaps before completion hooks and WebGPU proof readbacks so
+        // staging maps precede proof replies on FIFO browser wire protocols and gate ticket
+        // settlement until every upload buffer from this frame is reusable.
+        let staging_maps = staging
+            .into_iter()
+            .map(|buffer| {
+                self.map_buffer_inner(owner, &submission, buffer, wgpu::MapMode::Write, true)
+            })
+            .collect();
         let hub = Arc::downgrade(&self.binding.hub.ingress);
         self.queue().on_submitted_work_done(move || {
             if let Some(hub) = hub.upgrade() {
@@ -497,7 +519,8 @@ impl GpuContext {
                 }
             });
         }
-        Ok((submission, raw))
+        self.collect(owner)?;
+        Ok((submission, raw, staging_maps))
     }
 
     /// Requests a map whose callback result is delivered through the epoch's owner boundary.
@@ -518,11 +541,26 @@ impl GpuContext {
         buffer: &GpuMapBuffer,
         mode: wgpu::MapMode,
     ) -> Result<GpuMap, WgpuRenderError> {
+        self.map_buffer_inner(owner, submission, buffer, mode, false)
+    }
+
+    fn map_buffer_inner(
+        &self,
+        owner: &GpuBoundary<'_>,
+        submission: &GpuSubmission,
+        buffer: &GpuMapBuffer,
+        mode: wgpu::MapMode,
+        gates_submission: bool,
+    ) -> Result<GpuMap, WgpuRenderError> {
         let epoch = self.epoch();
         if buffer.epoch != epoch {
             return Err(WgpuRenderError::StaleSubmission);
         }
-        let (mapping, map) = owner.reserve_map(submission)?;
+        let (mapping, map) = if gates_submission {
+            owner.reserve_submission_map(submission)?
+        } else {
+            owner.reserve_map(submission)?
+        };
         let hub = Arc::downgrade(&self.binding.hub.ingress);
         buffer.buffer().map_async(mode, .., move |result| {
             if let Some(hub) = hub.upgrade() {

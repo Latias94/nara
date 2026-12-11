@@ -314,7 +314,7 @@ test("steady effects reject a missing particle dispatch or ocean cascade after t
   const frames = Array.from({ length: EXPOSURE_END_FRAME + 1 }, (_, frame) => ({
     frame,
     dispatchZ: Object.fromEntries([
-      ...["cs_begin", "cs_rank_dead", "cs_prefix_dead", "cs_simulate"].map((entry) => [`${particleLabel}:${entry}`, [1, 1]]),
+      ...["cs_begin", "cs_rank_dead", "cs_prefix_dead", "cs_simulate"].map((entry) => [`${particleLabel}:${entry}`, [1]]),
       ...["evolve_spectrum", "ifft_rows", "ifft_cols", "pack_ocean_maps"].map((entry) => [`${entry}:${entry}`, [3]]),
     ]),
     indirect: { [particleLabel]: 2 },
@@ -327,8 +327,10 @@ test("steady effects reject a missing particle dispatch or ocean cascade after t
   frames[EXPOSURE_END_FRAME].dispatchZ["ifft_cols:ifft_cols"] = [1];
   assert.throws(() => verifySteadyEffects(gpu), /Expected three cascades for ifft_cols/);
   frames[EXPOSURE_END_FRAME].dispatchZ["ifft_cols:ifft_cols"] = [3];
+  frames[EXPOSURE_END_FRAME].dispatchZ[`${particleLabel}:cs_simulate`] = [1, 1];
+  assert.throws(() => verifySteadyEffects(gpu), /Expected one driver particle entry cs_simulate/);
   delete frames[EXPOSURE_END_FRAME].dispatchZ[`${particleLabel}:cs_simulate`];
-  assert.throws(() => verifySteadyEffects(gpu), /Missing particle entry cs_simulate/);
+  assert.throws(() => verifySteadyEffects(gpu), /Expected one driver particle entry cs_simulate/);
 });
 
 test("reports the individual EV and gain changes after the programmed luminance step", () => {

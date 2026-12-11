@@ -167,7 +167,8 @@ export function verifySteadyEffects(gpu) {
   const steady = gpu.frames.slice(8).filter(({ frame }) => frame !== GRADED_FRAME);
   for (const { frame, dispatchZ, indirect, emitter, particleOutput, presentation } of steady) {
     for (const entry of particleEntries) {
-      assert.ok(dispatchZ[`${label}:${entry}`]?.length >= 2, `Missing particle entry ${entry} on frame ${frame}`);
+      const dispatches = dispatchZ[`${label}:${entry}`]?.length ?? 0;
+      assert.equal(dispatches, 1, `Expected one driver particle entry ${entry} on frame ${frame}, got ${dispatches}`);
     }
     for (const entry of oceanEntries) {
       const extents = dispatchZ[`${entry}:${entry}`];

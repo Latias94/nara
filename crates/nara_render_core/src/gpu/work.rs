@@ -410,6 +410,7 @@ struct PendingSubmission {
     result: Settlement,
     verified: bool,
     failed: bool,
+    pending_maps: usize,
     retained: Vec<Box<dyn Send + Sync>>,
     #[cfg(target_arch = "wasm32")]
     proof: Option<wgpu::Buffer>,
@@ -419,6 +420,7 @@ struct PendingMap {
     submission: GpuSubmission,
     result: Settlement,
     mapped: Option<bool>,
+    gates_submission: bool,
 }
 
 #[derive(Default)]
@@ -571,6 +573,7 @@ impl GpuBoundary<'_> {
                 result: result.clone(),
                 verified: false,
                 failed: false,
+                pending_maps: 0,
                 retained,
                 #[cfg(target_arch = "wasm32")]
                 proof: None,
@@ -613,6 +616,21 @@ impl GpuBoundary<'_> {
         &self,
         submission: &GpuSubmission,
     ) -> Result<(GpuMap, u64), WgpuRenderError> {
+        self.reserve_map_inner(submission, false)
+    }
+
+    pub(super) fn reserve_submission_map(
+        &self,
+        submission: &GpuSubmission,
+    ) -> Result<(GpuMap, u64), WgpuRenderError> {
+        self.reserve_map_inner(submission, true)
+    }
+
+    fn reserve_map_inner(
+        &self,
+        submission: &GpuSubmission,
+        gates_submission: bool,
+    ) -> Result<(GpuMap, u64), WgpuRenderError> {
         self.check_live()?;
         let ticket = submission.ticket();
         if ticket.epoch != self.0.epoch
@@ -624,8 +642,20 @@ impl GpuBoundary<'_> {
             return Err(WgpuRenderError::StaleSubmission);
         }
         let mut work = lock(&self.0.work);
-        work.map_serial = next_serial(work.map_serial)?;
-        let serial = work.map_serial;
+        let serial = next_serial(work.map_serial)?;
+        let gates_submission = if gates_submission {
+            let Some(pending) = work.submissions.get_mut(&ticket.serial) else {
+                return Err(WgpuRenderError::StaleSubmission);
+            };
+            pending.pending_maps = pending
+                .pending_maps
+                .checked_add(1)
+                .ok_or(WgpuRenderError::Capacity("GPU submission maps"))?;
+            true
+        } else {
+            false
+        };
+        work.map_serial = serial;
         let result = Settlement::default();
         work.maps.insert(
             serial,
@@ -633,6 +663,7 @@ impl GpuBoundary<'_> {
                 submission: submission.clone(),
                 result: result.clone(),
                 mapped: None,
+                gates_submission,
             },
         );
         Ok((
@@ -691,8 +722,25 @@ impl GpuBoundary<'_> {
                     self.retire_completed();
                 }
                 GpuEvent::Mapped { epoch, map, ok } if epoch == self.0.epoch => {
-                    if let Some(pending) = lock(&self.0.work).maps.get_mut(&map) {
-                        pending.mapped.get_or_insert(ok);
+                    let mut retire = false;
+                    {
+                        let mut work = lock(&self.0.work);
+                        if let Some(pending) = work.maps.get_mut(&map)
+                            && pending.mapped.is_none()
+                        {
+                            pending.mapped = Some(ok);
+                            if pending.gates_submission {
+                                let serial = pending.submission.ticket().serial;
+                                if let Some(submission) = work.submissions.get_mut(&serial) {
+                                    submission.pending_maps =
+                                        submission.pending_maps.saturating_sub(1);
+                                    retire = submission.verified && submission.pending_maps == 0;
+                                }
+                            }
+                        }
+                    }
+                    if retire {
+                        self.retire_completed();
                     }
                 }
                 #[cfg(target_arch = "wasm32")]
@@ -749,7 +797,8 @@ impl GpuBoundary<'_> {
             .submissions
             .first_key_value()
             .is_some_and(|(&serial, pending)| {
-                pending.verified || pending.failed && serial <= work.completed_through
+                (pending.verified && pending.pending_maps == 0)
+                    || (pending.failed && serial <= work.completed_through)
             })
         {
             let inbox = lock(&self.0.ingress.inbox);

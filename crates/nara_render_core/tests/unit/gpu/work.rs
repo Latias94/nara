@@ -389,3 +389,92 @@ fn validation_wake_selects_only_the_targets_waiting_for_its_pipeline() {
     waker.wake();
     assert_eq!(hub.take_redraws(), (false, HashSet::new()));
 }
+
+#[test]
+fn submission_gated_staging_maps_hold_ticket_until_all_maps_arrive() {
+    let epoch = GpuEpoch::next().unwrap();
+    let mut queue = FakeQueue::new(epoch);
+    let first = queue.submit(1, Vec::new());
+    let second = queue.submit(2, Vec::new());
+    let (staging_a, map_a) = queue
+        .hub
+        .owner()
+        .unwrap()
+        .reserve_submission_map(&first)
+        .unwrap();
+    let (staging_b, map_b) = queue
+        .hub
+        .owner()
+        .unwrap()
+        .reserve_submission_map(&first)
+        .unwrap();
+
+    queue.verify(&first);
+    queue.verify(&second);
+    queue.collect().unwrap();
+    assert_eq!(first.status(), GpuWorkStatus::Pending);
+    assert_eq!(second.status(), GpuWorkStatus::Pending);
+    assert_eq!(staging_a.status(epoch), GpuWorkStatus::Pending);
+    assert_eq!(staging_b.status(epoch), GpuWorkStatus::Pending);
+
+    queue.mapped(epoch, map_a, true);
+    queue.collect().unwrap();
+    assert_eq!(first.status(), GpuWorkStatus::Pending);
+    assert_eq!(second.status(), GpuWorkStatus::Pending);
+
+    // Duplicate arrival for map_a must not double-decrement pending_maps.
+    queue.mapped(epoch, map_a, true);
+    queue.collect().unwrap();
+    assert_eq!(first.status(), GpuWorkStatus::Pending);
+
+    queue.mapped(epoch, map_b, true);
+    queue.collect().unwrap();
+    assert_eq!(first.status(), GpuWorkStatus::Complete);
+    assert_eq!(second.status(), GpuWorkStatus::Complete);
+    assert_eq!(staging_a.status(epoch), GpuWorkStatus::Complete);
+    assert_eq!(staging_b.status(epoch), GpuWorkStatus::Complete);
+    assert!(!queue.hub.has_pending_work());
+}
+
+#[test]
+fn failed_staging_map_unblocks_verified_submission_and_failed_proof_unblocks_pending_maps() {
+    let epoch = GpuEpoch::next().unwrap();
+    let mut queue = FakeQueue::new(epoch);
+    let ok_frame = queue.submit(1, Vec::new());
+    let (bad_staging, bad_map) = queue
+        .hub
+        .owner()
+        .unwrap()
+        .reserve_submission_map(&ok_frame)
+        .unwrap();
+    queue.verify(&ok_frame);
+    queue.mapped(epoch, bad_map, false);
+    queue.collect().unwrap();
+    assert_eq!(ok_frame.status(), GpuWorkStatus::Complete);
+    assert_eq!(bad_staging.status(epoch), GpuWorkStatus::Failed);
+    assert!(!queue.hub.has_pending_work());
+
+    let lease = Arc::new(());
+    let weak = Arc::downgrade(&lease);
+    let failed_frame = queue.submit(2, vec![Box::new(lease)]);
+    let (dropped_staging, _) = queue
+        .hub
+        .owner()
+        .unwrap()
+        .reserve_submission_map(&failed_frame)
+        .unwrap();
+    queue
+        .hub
+        .owner()
+        .unwrap()
+        .verify(failed_frame.ticket(), false);
+    queue
+        .hub
+        .ingress
+        .enqueue(GpuEvent::QueueDrained(failed_frame.ticket()));
+    queue.collect().unwrap();
+    assert_eq!(failed_frame.status(), GpuWorkStatus::Failed);
+    assert_eq!(dropped_staging.status(epoch), GpuWorkStatus::Failed);
+    assert!(weak.upgrade().is_none());
+    assert!(!queue.hub.has_pending_work());
+}

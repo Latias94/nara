@@ -60,6 +60,21 @@ impl FrameRingBuffer {
         }
     }
 
+    pub(super) fn recording_staging(&self) -> impl Iterator<Item = &GpuMapBuffer> {
+        self.recording.iter().map(|upload| &upload.staging)
+    }
+
+    pub(super) fn finish_mapped(&mut self, maps: Vec<Result<GpuMap, WgpuRenderError>>) {
+        let mut maps = maps.into_iter();
+        for upload in self.recording.drain(..) {
+            if let Some(Ok(map)) = maps.next() {
+                self.mapping.push((upload, map));
+            } else {
+                self.cached_bytes -= upload.bytes();
+            }
+        }
+    }
+
     pub(super) fn end_frame(
         &mut self,
         context: &GpuContext,

@@ -22,10 +22,15 @@ fn submit(
     encoder: wgpu::CommandEncoder,
 ) -> wgpu::SubmissionIndex {
     let owner = gpu.owner().unwrap();
-    let (ticket, submission) = gpu
-        .submit_owned(&owner, [encoder.finish()], Vec::new())
+    let (_, submission, maps) = gpu
+        .submit_owned_with_staging(
+            &owner,
+            [encoder.finish()],
+            Vec::new(),
+            ring.recording_staging(),
+        )
         .unwrap();
-    ring.end_frame(gpu, &owner, Some(&ticket));
+    ring.finish_mapped(maps);
     submission
 }
 

@@ -1058,7 +1058,13 @@ impl Renderer {
             let submitted_at = timing
                 .as_ref()
                 .map(|_| nara_app::profiling::TraceInstant::now());
-            let (ticket, submission) = context.submit_owned(owner, commands, retained)?;
+            let (ticket, submission, staging_maps) = context.submit_owned_with_staging(
+                owner,
+                commands,
+                retained,
+                self.resources.recording_upload_staging(),
+            )?;
+            self.resources.finish_upload_maps(staging_maps);
             for target in &targets {
                 if let Some(index) = target.image_output {
                     images[index]
