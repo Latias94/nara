@@ -9,15 +9,15 @@ assets = "assets"
 play = "snapshot"
 
 [delivery]
-scenes = ["0193f300-657f-7000-8000-000000000101"] # Vault room
-assets = [
-    "0193f300-657f-7000-8000-000000000001", # Skinned maintenance robot and three clips
-    "0193f300-657f-7000-8000-000000000002", # Idle music (Ogg Vorbis)
-    "0193f300-657f-7000-8000-000000000003", # Charged music (Ogg Opus)
-    "0193f300-657f-7000-8000-000000000004", # Relay cue
-    "0193f300-657f-7000-8000-000000000005", # Spatial footsteps
-    "0193f300-657f-7000-8000-000000000006", # Baked maintenance routes
-    "0193f300-657f-7000-8000-000000000007", # Cooked HUD and terminal UI
+scenes = ["vault-lighting.scene.ron"]
+boot_assets = [
+    "relay-robot.glb",
+    "music-idle.ogg",
+    "music-charged.opus",
+    "relay-cue.wav",
+    "pilot-footstep.wav",
+    "vault.nav.ron",
+    "vault.fret",
 ]
 
 [window]

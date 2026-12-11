@@ -6,7 +6,7 @@ use std::{
 };
 
 use nara_asset::{
-    AssetSourcePath, ProjectAssetDatabase,
+    AssetScanOptions, AssetSourcePath, ProjectAssetDatabase,
     cook::{ContentFingerprint, DependencyFingerprint, DependencyManifest},
     source::{ProjectAssetSource, SourceDirectory, StagedSourceFile},
 };
@@ -134,15 +134,24 @@ impl CookInputs {
         }
     }
 
-    fn verify(&self, project: &Path, root: &AssetSourcePath) -> io::Result<()> {
+    fn verify(
+        &self,
+        project: &Path,
+        root: &AssetSourcePath,
+        options: &AssetScanOptions,
+    ) -> io::Result<()> {
         if let Some(path) = &self.incomplete {
             return Err(invalid(format!(
                 "Cook could not fingerprint all inputs for '{path}'"
             )));
         }
         let directory = DirAssetSource::new(project)?;
-        let scan = ProjectAssetDatabase::scan_read_only(&directory, std::slice::from_ref(root))
-            .map_err(io::Error::other)?;
+        let scan = ProjectAssetDatabase::scan_read_only_with_options(
+            &directory,
+            std::slice::from_ref(root),
+            options,
+        )
+        .map_err(io::Error::other)?;
         let source = ProjectAssetSource::new(&directory, &scan.database);
         for (path, expected) in &self.files {
             let Some(meta) = scan
@@ -272,7 +281,12 @@ pub(super) fn verify(
     if requested_root != *root {
         return Err(invalid("the asset root changed since Cook"));
     }
-    receipt.cook.inputs.verify(project, root)?;
+    let manifest = crate::workflow::read_manifest_config(project).map_err(io::Error::other)?;
+    receipt.cook.inputs.verify(
+        project,
+        root,
+        &crate::workflow::check::asset_scan_options(&manifest.paths),
+    )?;
     let mut archive = state.open_file(GAME_ARCHIVE)?;
     if !receipt.archive.matches(&mut archive)? {
         return Err(invalid(

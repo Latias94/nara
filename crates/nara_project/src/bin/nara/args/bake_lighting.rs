@@ -1,6 +1,6 @@
 use std::{collections::BTreeSet, ffi::OsString, path::PathBuf};
 
-use super::{BakeLightingOptions, Command, require_end, text_arg, unknown_option, value_path};
+use super::{BakeLightingOptions, Command, text_arg, unknown_option, value_path};
 
 pub(super) fn parse(mut args: impl Iterator<Item = OsString>) -> Result<Command, String> {
     let mut project = PathBuf::from(".");
@@ -12,10 +12,6 @@ pub(super) fn parse(mut args: impl Iterator<Item = OsString>) -> Result<Command,
             return Err(format!("duplicate option {arg:?}"));
         }
         match arg.to_str() {
-            Some("-h" | "--help") => {
-                require_end(args)?;
-                return Ok(Command::Help);
-            }
             Some("--project") => project = value_path(&mut args, "--project")?,
             Some("--scene") => options.scene = Some(text_arg(&mut args, "--scene")?),
             Some("--samples") => options.samples = number(&mut args, "--samples")?,

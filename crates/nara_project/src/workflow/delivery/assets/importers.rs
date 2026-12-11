@@ -21,6 +21,9 @@ use nara_render_data::animation::MAX_SPRITE_ANIMATION_SOURCE_BYTES;
 
 use super::*;
 
+mod material3d;
+mod tabular;
+
 pub(in crate::workflow::delivery) fn registry() -> Result<ImporterRegistry, ImportError> {
     let mut importers = ImporterRegistry::new();
     register_png_importer(&mut importers)?;
@@ -70,12 +73,14 @@ pub(in crate::workflow::delivery) fn registry() -> Result<ImporterRegistry, Impo
     )?;
     nara_render_2d::material::register_wesl_importers(&mut importers)?;
     nara_render_core::shader::register_material_3d_wesl_importer(&mut importers)?;
+    material3d::register(&mut importers)?;
     nara_ui::authoring::register_fret_importers(&mut importers)?;
     nara_nav::bake::register_nav_importers(&mut importers)?;
     register_audio_importer(&mut importers)?;
     nara_audio::register_audio_mix_importer(&mut importers)?;
     nara_scene::loc::register_localization_importer(&mut importers)?;
     nara_scene::table::register_data_table_importer(&mut importers)?;
+    tabular::register(&mut importers)?;
     nara_animation::timeline::register_timeline_importer(&mut importers)?;
     nara_render_data::mesh2d::register_mesh2d_importer(&mut importers)?;
     register(

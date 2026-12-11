@@ -6,6 +6,9 @@ pub const HELP: &str = "\
 Capture a cooked Nara scene to PNG without opening a window.
 
 Usage: nara-shot --archive <path.npak> --out <image.png> [options]
+       nara-shot --budget --json [--archive <path.npak>] [--scene <path|uuid>] [options]
+  --budget                          Sample offscreen runtime budgets after warmup.
+                                    Uses .nara/game.npak by default. --frames sets sample count.
   --scene <uuid|archive-path>       Select a scene. Omit for a single-scene archive.
   --width <px> --height <px>        Target dimensions (default 1280 x 720).
   --steps <n> --frames <n>          Fixed steps and render frames (default 1 each).
@@ -33,14 +36,14 @@ Usage: nara-shot --archive <path.npak> --out <image.png> [options]
 pub enum Command {
     Help,
     Version,
-    Capture(Box<Options>),
+    Capture(Box<Options>, PathBuf),
+    Budget(Box<Options>),
 }
 
 #[derive(Debug)]
 pub struct Options {
     pub archive: PathBuf,
     pub scene: Option<String>,
-    pub out: PathBuf,
     settings: CaptureSettings,
 }
 
@@ -68,6 +71,7 @@ pub fn parse(arguments: Vec<OsString>) -> Result<Command, String> {
     }
     let (mut archive, mut out, mut scene) = (None, None, None);
     let mut settings = CaptureSettings::default();
+    let mut budget = false;
     let mut seen = BTreeSet::new();
     let mut arguments = arguments.into_iter();
     while let Some(option) = arguments.next() {
@@ -79,6 +83,7 @@ pub fn parse(arguments: Vec<OsString>) -> Result<Command, String> {
         }
         match flag.as_str() {
             "--json" => continue,
+            "--budget" => budget = true,
             "--archive" | "--out" | "--scene" => {
                 let value = arguments
                     .next()
@@ -102,12 +107,34 @@ pub fn parse(arguments: Vec<OsString>) -> Result<Command, String> {
         }
     }
     settings.validate()?;
-    Ok(Command::Capture(Box::new(Options {
-        archive: archive.ok_or("capture requires --archive <path.npak>")?,
-        out: out.ok_or("capture requires --out <image.png>")?,
-        scene,
-        settings,
-    })))
+    if budget {
+        if !seen.contains("--json") {
+            return Err("--budget requires --json".into());
+        }
+        if out.is_some()
+            || settings.compare.is_some()
+            || !settings.aovs.is_empty()
+            || !settings.probes.is_empty()
+        {
+            return Err(
+                "--budget cannot be combined with PNG output, comparisons, AOVs, or visual probes"
+                    .into(),
+            );
+        }
+        return Ok(Command::Budget(Box::new(Options {
+            archive: archive.unwrap_or_else(|| PathBuf::from(".nara/game.npak")),
+            scene,
+            settings,
+        })));
+    }
+    Ok(Command::Capture(
+        Box::new(Options {
+            archive: archive.ok_or("capture requires --archive <path.npak>")?,
+            scene,
+            settings,
+        }),
+        out.ok_or("capture requires --out <image.png>")?,
+    ))
 }
 
 #[cfg(test)]
@@ -126,7 +153,7 @@ mod tests {
 
     #[test]
     fn defaults_and_bounds() {
-        let Command::Capture(options) = capture(&[]).unwrap() else {
+        let Command::Capture(options, _) = capture(&[]).unwrap() else {
             panic!("expected capture")
         };
         assert_eq!(
@@ -173,7 +200,7 @@ mod tests {
     fn repeatable_settings_survive_helper_argument_forwarding() {
         use nara::core::visual_verification::{Aov, VisualProbe};
 
-        let Command::Capture(options) = capture(&[
+        let Command::Capture(options, _) = capture(&[
             "--camera",
             "Main Camera",
             "--camera",
@@ -200,7 +227,7 @@ mod tests {
             .map(OsString::from)
             .to_vec();
         options.append_arguments(&mut args, None);
-        let Command::Capture(forwarded) = parse(args).unwrap() else {
+        let Command::Capture(forwarded, _) = parse(args).unwrap() else {
             panic!("expected capture");
         };
         assert_eq!(
@@ -228,7 +255,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let out = root.path().join("shot.png");
         let second_depth = root.path().join("shot.view-2.depth.png");
-        let Command::Capture(options) = capture(&[
+        let Command::Capture(options, _) = capture(&[
             "--camera", "Main", "--camera", "Detail", "--aov", "3d.depth",
         ])
         .unwrap() else {

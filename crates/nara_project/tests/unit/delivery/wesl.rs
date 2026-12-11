@@ -949,7 +949,10 @@ fn wesl_type_errors_keep_the_last_archive_and_abort_export_before_building() {
     let error = export_project_for_target(
         project,
         &output,
-        ExportTarget::Host,
+        crate::workflow::delivery::ExportOptions {
+            target: ExportTarget::Host,
+            ..Default::default()
+        },
         ProjectTrust::Trusted,
         || false,
         |_| {

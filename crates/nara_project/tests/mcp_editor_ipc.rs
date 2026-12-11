@@ -80,7 +80,7 @@ impl StdioSession {
         self.send(json!({ "jsonrpc": "2.0", "id": self.id, "method": method, "params": params }));
         let mut line = String::new();
         self.output.read_line(&mut line).unwrap();
-        assert!(line.len() <= 24_576);
+        assert!(line.len() < 262_144);
         let reply: Value = serde_json::from_str(&line).unwrap();
         assert_eq!(reply["id"], self.id);
         reply

@@ -304,9 +304,34 @@ mod available {
             .collect();
         if (include_delivery_with_scene_hints || assets.is_empty())
             && let Some(delivery) = &scene.manifest.delivery
-            && delivery.scenes.as_slice() == [scene.asset_id]
+            && let [entry] = delivery.scenes.as_slice()
         {
-            assets.extend(delivery.assets.iter().copied().filter_map(nav_at));
+            let scope = AssetPathScope::under(scene.index.asset_root.clone());
+            let resolve = |field, asset| {
+                crate::workflow::check::resolve_delivery_asset(
+                    &scene.index.scan.database,
+                    &scope,
+                    field,
+                    asset,
+                )
+                .ok()
+            };
+            if resolve("scenes", entry) == Some(scene.asset_id) {
+                assets.extend(
+                    delivery
+                        .assets
+                        .iter()
+                        .filter_map(|asset| resolve("assets", asset))
+                        .filter_map(nav_at),
+                );
+                assets.extend(
+                    delivery
+                        .boot_assets
+                        .iter()
+                        .filter_map(|asset| resolve("boot_assets", asset))
+                        .filter_map(nav_at),
+                );
+            }
         }
         if assets.is_empty() && unique_scene(&scene.index) == Some(scene.asset_id) {
             assets.extend(

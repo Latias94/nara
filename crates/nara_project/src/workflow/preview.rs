@@ -29,9 +29,7 @@ const DOCUMENT_LIMIT: usize = 64 * 1024 * 1024;
 pub fn project_preview_importers(
     project_schemas: &ComponentSchemaCatalog,
 ) -> Result<ImporterRegistry, ImportError> {
-    let schemas = super::schema::scene_schemas(project_schemas).map_err(ImportError::adapter)?;
-    let schemas =
-        Arc::new(ComponentSchemaCatalog::from_components(schemas).map_err(ImportError::adapter)?);
+    let schemas = Arc::new(project_scene_schemas(project_schemas).map_err(ImportError::adapter)?);
     let fingerprint = schemas.fingerprint();
     let mut importers = super::delivery::default_importers()?;
     for (importer, kind, version) in [
@@ -54,6 +52,15 @@ pub fn project_preview_importers(
         })?;
     }
     Ok(importers)
+}
+
+/// Builds the combined project and stock schema catalog used by preview scene and prefab import.
+pub fn project_scene_schemas(
+    project_schemas: &ComponentSchemaCatalog,
+) -> Result<ComponentSchemaCatalog, nara_reflect::ComponentCodecError> {
+    let schemas = super::schema::scene_schemas(project_schemas)?;
+    ComponentSchemaCatalog::from_components(schemas)
+        .map_err(|error| nara_reflect::ComponentCodecError::Message(error.to_string()))
 }
 
 struct PreviewDocumentImporter {

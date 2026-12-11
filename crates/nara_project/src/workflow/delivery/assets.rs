@@ -16,7 +16,7 @@ use nara_asset::{
     },
     cooked::{
         MAX_NPAK_ENTRIES, MAX_NPAK_LZ4_BYTES, NpakCompression, NpakEntryKind, NpakError, NpakInput,
-        write_npak,
+        write_npak_with_paths,
     },
     fret::{FretAtlasAsset, FretAtlasPage},
     image::{ImageAsset, ImageExtent},
@@ -56,6 +56,10 @@ use super::freshness::CookInputs;
 use super::{CookPolicy, DeliveryError, DeliveryReport, ExportTarget, check_stop};
 use crate::workflow::preview::document_links;
 use crate::workflow::schema::scene_schemas;
+use crate::{
+    DeliveryAsset, ProjectDelivery, ProjectPaths,
+    workflow::check::{asset_scan_options, resolve_delivery_asset},
+};
 
 pub(super) use nara_asset::cook::host_import_target as host_platform;
 
@@ -102,6 +106,12 @@ pub(super) struct Cooker {
     platform: String,
     cache_hits: usize,
     cache_misses: usize,
+}
+
+pub(super) struct DeliveryRoots {
+    pub(super) scenes: Vec<AssetId>,
+    pub(super) assets: Vec<AssetId>,
+    pub(super) boot_assets: Vec<AssetId>,
 }
 
 struct TilemapReference {
@@ -177,19 +187,20 @@ impl ProductLinks {
 impl Cooker {
     pub(super) fn open(
         project: &Path,
-        asset_root: &str,
+        paths: &ProjectPaths,
         target: ExportTarget,
         policy: CookPolicy,
         project_schemas: ComponentSchemaCatalog,
         importers: ImporterRegistry,
     ) -> Result<Self, DeliveryError> {
-        let root = AssetSourcePath::new(asset_root)
-            .map_err(|_| super::ProjectCheckError::AssetDirectory(asset_root.to_owned()))?;
+        let root = AssetSourcePath::new(paths.assets.as_str())
+            .map_err(|_| super::ProjectCheckError::AssetDirectory(paths.assets.clone()))?;
         let source = DirAssetSource::new(project)?;
-        let database = ProjectAssetDatabase::scan_with_importers(
+        let database = ProjectAssetDatabase::scan_with_options_and_importers(
             source.root(),
             std::slice::from_ref(&root),
             policy.scan,
+            &asset_scan_options(paths),
             &importers,
         )?;
         let catalog = ComponentSchemaCatalog::from_components(scene_schemas(&project_schemas)?)?;
@@ -208,6 +219,27 @@ impl Cooker {
             platform: target.platform(),
             cache_hits: 0,
             cache_misses: 0,
+        })
+    }
+
+    pub(super) fn resolve_roots(
+        &self,
+        profile: &ProjectDelivery,
+    ) -> Result<DeliveryRoots, DeliveryError> {
+        let resolve = |field, assets: &[DeliveryAsset]| {
+            assets
+                .iter()
+                .map(|asset| resolve_delivery_asset(&self.database, &self.scope, field, asset))
+                .collect::<Result<Vec<_>, _>>()
+        };
+        let scenes = resolve("scenes", &profile.scenes)?;
+        let boot_assets = resolve("boot_assets", &profile.boot_assets)?;
+        let mut assets = resolve("assets", &profile.assets)?;
+        assets.extend(&boot_assets);
+        Ok(DeliveryRoots {
+            scenes,
+            assets,
+            boot_assets,
         })
     }
 
@@ -483,9 +515,9 @@ impl Cooker {
                 .audio_products
                 .get(&clip)
                 .ok_or_else(|| self.missing_product(clip, Some(stream.owner)))?;
-            if codec != AudioCodec::OggVorbis {
+            if !matches!(codec, AudioCodec::OggVorbis | AudioCodec::Opus) {
                 return Err(self.asset(stream.owner.source_id())?.error(format!(
-                    "AudioStreamPlayer on {} field '{}' in product {} requires Ogg Vorbis audio, got {codec:?} from '{}'",
+                    "AudioStreamPlayer on {} field '{}' in product {} requires Ogg Vorbis or Opus audio, got {codec:?} from '{}'",
                     stream.entity, stream.field, stream.owner, stream.clip
                 )));
             }
@@ -506,8 +538,23 @@ impl Cooker {
             let _ = cache.prune(ImportCacheGcPolicy::default());
         }
         let pso = links.pso.manifest(&pack, stop)?;
+        let paths = pack
+            .keys()
+            .filter(|key| key.is_primary())
+            .map(|key| {
+                let id = key.source_id();
+                let source = self.asset(id)?;
+                let path = self
+                    .scope
+                    .relative_path(source.record.path())
+                    .ok_or_else(|| source.error("cooked source is outside the asset root"))?;
+                let path = AssetSourcePath::new(path).map_err(|error| source.error(error))?;
+                Ok((id, path))
+            })
+            .collect::<Result<_, DeliveryError>>()?;
         Ok(Pack {
             products: pack,
+            paths,
             pso_manifest: pso::encode_pso_manifest_json(&pso)?,
             pso_manifest_cooked: pso.encode_cooked(),
         })
@@ -1375,6 +1422,7 @@ impl Payload {
 
 pub(super) struct Pack {
     pub(super) products: BTreeMap<AssetProductRef, Payload>,
+    pub(super) paths: BTreeMap<AssetId, AssetSourcePath>,
     pub(super) pso_manifest: Vec<u8>,
     pub(super) pso_manifest_cooked: Vec<u8>,
 }
@@ -1391,15 +1439,41 @@ impl Pack {
         ]
     }
 
-    pub(super) fn write(&self, output: &mut (impl Seek + Write)) -> Result<(), NpakError> {
-        let entries = self
+    pub(super) fn write(
+        &self,
+        output: &mut (impl Seek + Write),
+        boot: &[AssetProductRef],
+    ) -> Result<(), NpakError> {
+        use nara_scene::cooked::boot::{
+            MAX_BOOT_PRODUCT_BYTES, boot_index_entry, encode_boot_products,
+        };
+
+        let boot_bytes: u64 = boot
+            .iter()
+            .map(|key| self.products[key].bytes.len() as u64)
+            .sum();
+        if boot_bytes > MAX_BOOT_PRODUCT_BYTES {
+            return Err(NpakError::InvalidHeader(
+                "scene boot products exceed the residency budget",
+            ));
+        }
+        let index = encode_boot_products(boot)?;
+        let mut entries = self
             .products
             .iter()
             .map(|(&reference, payload)| {
                 NpakInput::for_product(reference, payload.kind, &payload.bytes, payload.compression)
             })
             .collect::<Vec<_>>();
-        write_npak(output, &entries)
+        if !boot.is_empty() {
+            entries.push(boot_index_entry(&index));
+        }
+        let paths = self
+            .paths
+            .iter()
+            .map(|(&id, path)| (path, id))
+            .collect::<Vec<_>>();
+        write_npak_with_paths(output, &entries, &paths)
     }
 }
 
@@ -1428,7 +1502,7 @@ mod tests {
         }
         let mut cooker = Cooker::open(
             project.path(),
-            "assets",
+            &ProjectPaths::default(),
             ExportTarget::Host,
             ProjectTrust::Untrusted.into(),
             ComponentSchemaCatalog::default(),

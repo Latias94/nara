@@ -3,7 +3,7 @@ use std::{
     num::NonZeroU32,
 };
 
-use nara_core::{AssetId, vfs::AssetPath};
+use nara_core::{AssetId, source::AssetSourcePath, vfs::AssetPath};
 use nara_reflect::{ComponentSchema, ComponentValueShape, validate_bitmask_registry_name};
 use serde::{Deserialize, Deserializer, de::Error as _};
 
@@ -17,14 +17,14 @@ use serde::{Deserialize, Deserializer, de::Error as _};
     derive(serde::Serialize)
 )]
 #[serde(deny_unknown_fields)]
-pub struct ProjectManifest {
+pub struct ProjectManifest<A = DeliveryAsset> {
     pub project: ProjectInfo,
     #[serde(default)]
     pub paths: ProjectPaths,
     pub window: Option<ProjectWindow>,
     #[serde(default)]
     pub editor: ProjectEditor,
-    pub delivery: Option<ProjectDelivery>,
+    pub delivery: Option<ProjectDelivery<A>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub verify: Option<ProjectVerify>,
     /// Human-readable names for individual bits, keyed by Schema bitmask registry name.
@@ -192,12 +192,15 @@ pub struct ProjectPaths {
     /// Portable path relative to the project directory. Defaults to `assets`.
     #[serde(deserialize_with = "asset_path")]
     pub assets: String,
+    /// Project-root ignore rules using the same syntax as `.naraignore`.
+    pub ignore: Vec<String>,
 }
 
 impl Default for ProjectPaths {
     fn default() -> Self {
         Self {
             assets: "assets".into(),
+            ignore: Vec::new(),
         }
     }
 }
@@ -265,7 +268,7 @@ pub enum EditorPlayMode {
 }
 
 /// Stable asset roots and additional Cargo features for standalone export.
-#[derive(Debug, Default, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[cfg_attr(
     all(
         feature = "workflow",
@@ -274,13 +277,13 @@ pub enum EditorPlayMode {
     derive(serde::Serialize)
 )]
 #[serde(default, deny_unknown_fields)]
-pub struct ProjectDelivery {
-    /// Entry scene IDs from the corresponding `.scene.ron.meta` files.
-    #[serde(deserialize_with = "asset_ids")]
-    pub scenes: Vec<AssetId>,
-    /// Additional asset IDs to cook even when no scene refers to them.
-    #[serde(deserialize_with = "asset_ids")]
-    pub assets: Vec<AssetId>,
+pub struct ProjectDelivery<A = DeliveryAsset> {
+    /// Entry scenes, in startup order.
+    pub scenes: Vec<A>,
+    /// Additional assets to cook even when no scene refers to them.
+    pub assets: Vec<A>,
+    /// Additional roots to pack into the boot segment with the first scene.
+    pub boot_assets: Vec<A>,
     /// Features added to the game binary's required features with Cargo defaults disabled.
     pub features: Vec<String>,
     /// Replaces `features` when exporting for the web. The binary's required features still apply.
@@ -296,6 +299,55 @@ pub struct ProjectDelivery {
     /// Web exports use `web_static_dir` for static content.
     #[serde(default, deserialize_with = "desktop_extra_files")]
     pub extra_files: Vec<String>,
+}
+
+impl<A> Default for ProjectDelivery<A> {
+    fn default() -> Self {
+        Self {
+            scenes: Vec::new(),
+            assets: Vec::new(),
+            boot_assets: Vec::new(),
+            features: Vec::new(),
+            web_features: None,
+            web_static_dir: None,
+            web_boot_module: None,
+            extra_files: Vec::new(),
+        }
+    }
+}
+
+/// An asset UUID or an exact, portable source path.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DeliveryAsset {
+    Id(AssetId),
+    Path(AssetSourcePath),
+}
+
+impl std::fmt::Display for DeliveryAsset {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Id(id) => id.fmt(f),
+            Self::Path(path) => path.fmt(f),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for DeliveryAsset {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value = String::deserialize(deserializer)?;
+        if let Ok(id) = value.parse() {
+            return Ok(Self::Id(id));
+        }
+        AssetSourcePath::new(value)
+            .map(Self::Path)
+            .map_err(D::Error::custom)
+    }
+}
+
+impl serde::Serialize for DeliveryAsset {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_str(self)
+    }
 }
 
 /// Plugin settings keys are nonempty and contain no whitespace or control characters.
@@ -405,13 +457,6 @@ fn web_module<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<Strin
     Ok(Some(format!("./{path}")))
 }
 
-fn asset_ids<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<AssetId>, D::Error> {
-    Vec::<String>::deserialize(deserializer)?
-        .iter()
-        .map(|value| value.parse().map_err(D::Error::custom))
-        .collect()
-}
-
 pub(crate) fn nonempty<'de, D: Deserializer<'de>>(deserializer: D) -> Result<String, D::Error> {
     let value = String::deserialize(deserializer)?;
     validate_nonempty(value)
@@ -439,258 +484,5 @@ fn asset_path<'de, D: Deserializer<'de>>(deserializer: D) -> Result<String, D::E
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    const PROJECT: &str = "[project]\nname = 'Fixture'\nversion = '0.1.0'\n";
-
-    #[test]
-    fn named_bitmasks_validate_indices_and_have_independent_label_namespaces() {
-        let source = format!(
-            "{PROJECT}[bitmasks.render_layers]\n63 = 'Actors'\n0 = 'Default'\n[bitmasks.collision_layers]\n31 = 'Actors'\n"
-        );
-        let manifest = ProjectManifest::parse_toml(&source).unwrap();
-        assert_eq!(
-            manifest.bitmasks["render_layers"]
-                .iter()
-                .collect::<Vec<_>>(),
-            [(0, "Default"), (63, "Actors")]
-        );
-        assert_eq!(
-            manifest.bitmasks["collision_layers"]
-                .iter()
-                .collect::<Vec<_>>(),
-            [(31, "Actors")]
-        );
-        assert!(
-            ProjectManifest::parse_toml(PROJECT)
-                .unwrap()
-                .bitmasks
-                .is_empty()
-        );
-
-        for (table, entries) in [
-            ("render_layers", "64 = 'Overflow'"),
-            ("render_layers", "-1 = 'Negative'"),
-            ("render_layers", "0 = 'Default'\n00 = 'Leading zero'"),
-            ("render_layers", "0 = 'Default'\n0 = 'Duplicate bit'"),
-            ("render_layers", "0 = 'Default'\n1 = 'Default'"),
-            ("render_layers", "0 = ' '"),
-        ] {
-            assert!(
-                ProjectManifest::parse_toml(&format!("{PROJECT}[bitmasks.{table}]\n{entries}\n"))
-                    .is_err(),
-                "{table}\n{entries}"
-            );
-        }
-    }
-
-    #[test]
-    fn bitmask_labels_use_the_width_of_nested_schema_fields() {
-        use nara_reflect::{
-            ComponentFieldId, ComponentFieldPath, ComponentFieldSchema, ComponentSchemaCatalog,
-            ComponentSchemaVersion, ComponentTypeId,
-        };
-
-        let registry = "Player flags";
-        let source =
-            format!("{PROJECT}[bitmasks.'{registry}']\n7 = 'Sprint'\n8 = 'Out of range'\n");
-        let manifest = ProjectManifest::parse_toml(&source).unwrap();
-        let flags = |bits| {
-            ComponentSchemaCatalog::from_components([ComponentSchema::new(
-                ComponentTypeId::new("game.Player"),
-                "Player",
-                ComponentSchemaVersion::ONE,
-            )
-            .with_fields([ComponentFieldSchema::required(
-                ComponentFieldId::new("input"),
-                "Input",
-                ComponentFieldPath::from_fields(["input"]),
-                ComponentValueShape::record([(
-                    "flags".into(),
-                    ComponentValueShape::bitmask_with_registry(bits, registry),
-                )]),
-            )])])
-            .unwrap()
-        };
-        manifest.validate_bitmasks(flags(16).components()).unwrap();
-        let error = manifest
-            .validate_bitmasks(flags(8).components())
-            .unwrap_err();
-        assert_eq!(
-            error,
-            BitmaskLabelError {
-                registry: registry.into(),
-                bit: 8,
-                width: 8
-            }
-        );
-        assert!(error.to_string().contains("Player flags"));
-        assert!(error.to_string().contains("bit 8"));
-        let too_long = "a".repeat(1024);
-        assert!(
-            ProjectManifest::parse_toml(&format!(
-                "{PROJECT}[bitmasks.'{too_long}']\n0 = 'Label'\n"
-            ))
-            .is_err()
-        );
-    }
-
-    #[test]
-    fn manifest_accepts_only_namespaced_plugin_configuration() {
-        let source = format!(
-            "{PROJECT}\n[plugins.'vendor.csharp']\nframework = 'net10.0'\nflags = ['debug']\n[plugins.'vendor.csharp'.runtime]\nthreads = true\n"
-        );
-        let manifest = ProjectManifest::parse_toml(&source).unwrap();
-        let plugin = &manifest.plugins["vendor.csharp"];
-        assert_eq!(plugin["framework"].as_str(), Some("net10.0"));
-        assert_eq!(plugin["runtime"]["threads"].as_bool(), Some(true));
-        assert!(
-            ProjectManifest::parse_toml(PROJECT)
-                .unwrap()
-                .plugins
-                .is_empty()
-        );
-
-        for invalid in [
-            format!("typo = true\n{source}"),
-            format!("{PROJECT}typo = true\n"),
-            format!("{PROJECT}[paths]\nasssets = 'assets'\n"),
-            format!("{PROJECT}[editor]\nplai = 'external'\n"),
-            format!("{PROJECT}[delivery]\nweb_static_dirs = 'web'\n"),
-            format!("{PROJECT}[window]\nwidht = 320\n"),
-            format!("{PROJECT}[plugins]\n'vendor.tool' = true\n"),
-            format!("{PROJECT}[plugins.'']\n"),
-            format!("{PROJECT}[plugins.'vendor tool']\n"),
-            format!("{PROJECT}[plugins.\"vendor\\n.tool\"]\n"),
-        ] {
-            assert!(ProjectManifest::parse_toml(&invalid).is_err(), "{invalid}");
-        }
-    }
-
-    #[test]
-    fn plugin_entries_require_tables_but_can_contain_datetimes() {
-        let source = format!("{PROJECT}[plugins]\n'vendor.tool' = 2026-12-03T08:00:00Z\n");
-        let error = ProjectManifest::parse_toml(&source)
-            .unwrap_err()
-            .to_string();
-        assert!(
-            error.contains(r#"expected a table for plugin "vendor.tool", found datetime"#),
-            "{error}"
-        );
-
-        let source =
-            format!("{PROJECT}[plugins.'vendor.tool']\nreleased_at = 2026-12-03T08:00:00Z\n");
-        let manifest = ProjectManifest::parse_toml(&source).unwrap();
-        assert!(manifest.plugins["vendor.tool"]["released_at"].is_datetime());
-    }
-
-    #[test]
-    fn extra_files_require_non_overlapping_portable_paths() {
-        for paths in [
-            vec![""],
-            vec!["../file"],
-            vec!["deploy/../file"],
-            vec!["deploy//file"],
-            vec!["./file"],
-            vec!["deploy/.private/file"],
-            vec!["/deploy"],
-            vec!["deploy/"],
-            vec![r"deploy\file"],
-            vec!["C:/file"],
-            vec!["deploy/bad name"],
-            vec!["deploy/bad\u{a0}name"],
-            vec!["deploy/bad\u{7f}name"],
-            vec!["deploy/NUL.bin"],
-            vec!["asset.bin", "asset.bin"],
-            vec!["asset.bin", "ASSET.bin"],
-            vec!["deploy/lib/file", "DEPLOY", "deploy-extra"],
-            vec!["Deploy/a.bin", "deploy/b.bin"],
-        ] {
-            let mut table = toml::Table::new();
-            table.insert("extra_files".into(), toml::Value::try_from(&paths).unwrap());
-            let error = toml::from_str::<ProjectDelivery>(&table.to_string()).unwrap_err();
-            assert!(
-                error.message().starts_with("extra_files "),
-                "{paths:?}: {error}"
-            );
-        }
-        let delivery: ProjectDelivery =
-            toml::from_str("extra_files = ['deploy/lib', 'deploy/data.bin', 'deploy-extra']")
-                .unwrap();
-        assert_eq!(
-            delivery.extra_files,
-            ["deploy/lib", "deploy/data.bin", "deploy-extra"]
-        );
-    }
-
-    #[cfg(all(
-        feature = "workflow",
-        any(target_os = "linux", target_os = "macos", windows)
-    ))]
-    #[test]
-    fn window_title_can_round_trip_through_json_as_null() {
-        let window = ProjectWindow {
-            width: NonZeroU32::new(640),
-            ..ProjectWindow::default()
-        };
-        let json = serde_json::to_value(&window).unwrap();
-        assert_eq!(json["title"], serde_json::Value::Null);
-        assert_eq!(
-            serde_json::from_value::<ProjectWindow>(json).unwrap(),
-            window
-        );
-        assert!(serde_json::from_str::<ProjectWindow>(r#"{"title":" "}"#).is_err());
-    }
-
-    #[cfg(all(
-        feature = "workflow",
-        any(target_os = "linux", target_os = "macos", windows)
-    ))]
-    fn delivery_profiles() -> [ProjectDelivery; 2] {
-        [
-            ProjectDelivery::default(),
-            toml::from_str(
-                "scenes = ['f2ccaa32-1010-7000-8000-000000000001']\n\
-                 web_features = ['web']\n\
-                 web_static_dir = 'public'\n\
-                 web_boot_module = 'scripts/start.js'\n\
-                 extra_files = ['deploy/guest.dll', 'deploy/runtime']\n",
-            )
-            .unwrap(),
-        ]
-    }
-
-    #[cfg(all(
-        feature = "workflow",
-        any(target_os = "linux", target_os = "macos", windows)
-    ))]
-    #[test]
-    fn delivery_profiles_round_trip_through_json_and_toml() {
-        for profile in delivery_profiles() {
-            let json = serde_json::to_string(&profile).unwrap();
-            assert_eq!(
-                serde_json::from_str::<ProjectDelivery>(&json).unwrap(),
-                profile
-            );
-            let toml = toml::to_string(&profile).unwrap();
-            assert_eq!(toml::from_str::<ProjectDelivery>(&toml).unwrap(), profile);
-        }
-    }
-
-    #[cfg(all(
-        feature = "delivery",
-        any(target_os = "linux", target_os = "macos", windows)
-    ))]
-    #[test]
-    fn delivery_profiles_round_trip_through_postcard() {
-        use nara_reflect::runtime_wire::{decode_postcard_prefix, encode_postcard};
-
-        for profile in delivery_profiles() {
-            let bytes = encode_postcard(&profile).unwrap();
-            let (decoded, remainder) = decode_postcard_prefix::<ProjectDelivery>(&bytes).unwrap();
-            assert_eq!(decoded, profile);
-            assert!(remainder.is_empty());
-        }
-    }
-}
+#[path = "../tests/unit/manifest.rs"]
+mod tests;

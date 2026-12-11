@@ -40,7 +40,7 @@ const MOVED_STATION: Vec3 = Vec3::new(0.435, 0.32, 5.50);
 const MOVED_CELL: Vec3 = Vec3::new(-1.50, 0.85, 4.50);
 
 #[test]
-fn relay_vault_mounts_cooked_ui_from_boot_and_requests_music_separately() -> GameResult<()> {
+fn relay_vault_mounts_cooked_ui_and_both_music_streams_from_boot() -> GameResult<()> {
     use std::{
         future::Future,
         io::Read,
@@ -50,8 +50,8 @@ fn relay_vault_mounts_cooked_ui_from_boot_and_requests_music_separately() -> Gam
     };
 
     use nara::asset::{
-        AssetLoadError, SegmentBudgetConfig, SegmentCancellation, SegmentError, SegmentGet,
-        SegmentHttpResponse, SegmentSink, SegmentTransport, SegmentedAssetBackend,
+        SegmentBudgetConfig, SegmentCancellation, SegmentError, SegmentGet, SegmentHttpResponse,
+        SegmentSink, SegmentTransport, SegmentedAssetBackend,
         cooked::{ASSET_BUILD_MANIFEST, AssetBuildManifest, SegmentId},
         fret::FretDocumentAsset,
     };
@@ -110,11 +110,22 @@ fn relay_vault_mounts_cooked_ui_from_boot_and_requests_music_separately() -> Gam
     let manifest = AssetBuildManifest::decode(&fs::read(&segmented.manifest)?)?;
     let hud = AssetProductRef::primary(crate::presentation::hud::VAULT_UI.parse()?);
     let room = AssetProductRef::primary(VAULT_SCENE.parse()?);
-    let music = AssetProductRef::primary("0193f300-657f-7000-8000-000000000002".parse()?);
     assert_eq!(manifest.index()[&hud].segment, SegmentId::BOOT);
     assert_eq!(manifest.index()[&room].segment, SegmentId::BOOT);
-    let music_segment = manifest.index()[&music].segment;
-    assert_ne!(music_segment, SegmentId::BOOT);
+    let tracks = [
+        (
+            "0193f300-657f-7000-8000-000000000002",
+            AudioStreamFormat::Vorbis,
+        ),
+        (
+            "0193f300-657f-7000-8000-000000000003",
+            AudioStreamFormat::Opus,
+        ),
+    ];
+    for (id, _) in tracks {
+        let product = AssetProductRef::primary(id.parse()?);
+        assert_eq!(manifest.index()[&product].segment, SegmentId::BOOT);
+    }
     let requests = Arc::new(Mutex::new(Vec::new()));
     let backend = SegmentedAssetBackend::new(
         manifest,
@@ -153,21 +164,17 @@ fn relay_vault_mounts_cooked_ui_from_boot_and_requests_music_separately() -> Gam
                 .is_some()
         );
     }
-    assert!(matches!(
-        source.backend().read_resident(music, None),
-        Err(AssetLoadError::NotResident { .. })
-    ));
+    for (id, format) in tracks {
+        let bytes = source
+            .backend()
+            .read_resident(
+                AssetProductRef::primary(id.parse()?),
+                Some(NpakEntryKind::Audio),
+            )?
+            .bytes;
+        assert_eq!(AudioStream::from_cooked(bytes)?.format(), format);
+    }
     assert_eq!(*requests.lock().unwrap(), [SegmentId::BOOT]);
-    ready(source.request_product(music, &cancel))?;
-    let bytes = source
-        .backend()
-        .read_resident(music, Some(NpakEntryKind::Raw))?
-        .bytes;
-    assert_eq!(
-        AudioStream::from_bytes(bytes)?.format(),
-        AudioStreamFormat::Vorbis
-    );
-    assert_eq!(*requests.lock().unwrap(), [SegmentId::BOOT, music_segment]);
     Ok(())
 }
 
@@ -206,8 +213,8 @@ fn snapshot_mount_imports_project_products_without_an_archive() -> GameResult<()
         ("music-idle.ogg", AudioStreamFormat::Vorbis),
         ("music-charged.opus", AudioStreamFormat::Opus),
     ] {
-        let track = backend.read_asset(id(file)?, Some(NpakEntryKind::Raw))?;
-        assert_eq!(AudioStream::from_bytes(track)?.format(), format);
+        let track = backend.read_asset(id(file)?, Some(NpakEntryKind::Audio))?;
+        assert_eq!(AudioStream::from_cooked(track)?.format(), format);
     }
     assert!(!root.join("game.npak").exists());
     assert_only_import_cache(root)?;
@@ -390,7 +397,10 @@ fn explicit_archive_only_supplies_products_without_project_sources() -> GameResu
 
     let source = editor_play::mount_snapshot(root, &snapshot, Some(&archive))?;
     assert!(product(&source, VAULT_SCENE, NpakEntryKind::Scene)?.starts_with(b"NSCN"));
-    assert!(product(&source, idle_track, NpakEntryKind::Raw)?.starts_with(b"OggS"));
+    assert_eq!(
+        AudioStream::from_cooked(product(&source, idle_track, NpakEntryKind::Audio)?)?.format(),
+        AudioStreamFormat::Vorbis
+    );
     assert_eq!(
         product(&source, archive_only, NpakEntryKind::Raw)?,
         b"archive only"

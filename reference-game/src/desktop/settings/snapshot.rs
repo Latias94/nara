@@ -7,12 +7,12 @@ use nara::{
 use super::{
     Settings,
     controls::{Bindings, CONTROL_COUNT},
-    unit_gain,
+    merge_settings_edits, unit_gain,
 };
 
-#[derive(Component, Schema)]
+#[derive(Clone, Component, Schema)]
 #[schema(id = "night-relay.SettingsSnapshot", version = 1)]
-pub(super) struct SettingsSnapshot {
+pub(in crate::desktop) struct SettingsSnapshot {
     master: f32,
     sfx: f32,
     muted: bool,
@@ -23,6 +23,10 @@ pub(super) struct SettingsSnapshot {
     callsign: String,
     keyboard: String,
     gamepad: PackedU16,
+    #[schema(skip)]
+    baseline: Option<Settings>,
+    #[schema(skip)]
+    previous: Option<Settings>,
 }
 
 impl From<&Settings> for SettingsSnapshot {
@@ -38,11 +42,39 @@ impl From<&Settings> for SettingsSnapshot {
             callsign: settings.callsign.clone(),
             keyboard: settings.bindings.keyboard.map(KeyCode::wire_name).join(" "),
             gamepad: PackedU16(settings.bindings.gamepad.map(GamepadButton::code).to_vec()),
+            baseline: None,
+            previous: None,
         }
     }
 }
 
 impl SettingsSnapshot {
+    pub(super) fn checkpoint(
+        edited: &Settings,
+        baseline: &Settings,
+        previous: Option<&Settings>,
+    ) -> Self {
+        Self {
+            baseline: Some(baseline.clone()),
+            previous: previous.cloned(),
+            ..Self::from(edited)
+        }
+    }
+
+    pub(super) fn merge(local: &Self, remote: &Self) -> Self {
+        let Some(baseline) = &local.baseline else {
+            return local.clone();
+        };
+        let mut edited = local.clone().into_settings();
+        merge_settings_edits(
+            &mut edited,
+            baseline,
+            local.previous.as_ref(),
+            &remote.clone().into_settings(),
+        );
+        Self::from(&edited)
+    }
+
     pub(super) fn into_settings(self) -> Settings {
         let defaults = Settings::default();
         let keyboard = decode_keyboard(&self.keyboard).unwrap_or_else(|| {

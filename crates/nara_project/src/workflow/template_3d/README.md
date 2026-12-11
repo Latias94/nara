@@ -1,6 +1,7 @@
 # Nara 3D starter
 
-Run `nara play . --trusted` from the project directory to open a window with a spinning beacon.
+Run `cargo run` or `nara dev --trusted` from the project directory to open a window with a spinning
+beacon.
 `assets/main.scene.ron` mounts `assets/beacon.prefab.ron` and overrides its position and
 `game.Turntable.radians_per_second`. Edit the scene or prefab, save, and restart Play to see the
 changes. The game builds cuboid meshes from the authored collider sizes in `src/main.rs`.
@@ -12,20 +13,21 @@ prefabs. When running from outside the project, set `NARA_PROJECT_ROOT` to the d
 contains `nara.toml` and `assets/`.
 
 ```text
-nara check .
-nara schema . --trusted
-nara cook . --trusted
+nara check
+nara schema --trusted
+nara cook --trusted
 ```
 
-Check validates the manifests and asset sidecars. Schema runs the headless exporter and updates
-`.nara/schema_cache.json`. Cook writes `.nara/game.npak`. Use `--trusted` only for a project whose
-Cargo and Rust code you trust to run. The Cargo manifest points to the local Nara checkout.
+Check validates the manifests and asset sidecars. Register scene components in
+`register_game_components` in `src/lib.rs`. Schema runs the headless exporter and updates
+`.nara/schema_cache.json`. Cook writes `.nara/game.npak`. The source feature includes the Baozi
+model importer. Use `--trusted` for projects whose Cargo and Rust code you trust to run.
 
 ## Export
 
 ```text
-nara export . --out ../my-game-desktop --trusted
-nara export . --target web --out ../my-game-web --trusted
+nara export --out ../my-game-desktop --trusted
+nara export --target web --out ../my-game-web --trusted
 ```
 
 For desktop, distribute `game.exe` (Windows) or `game` (macOS/Linux) beside `game.npak`. For web,
@@ -40,5 +42,6 @@ on `PATH`. Set `NARA_WASM_OPT` to select a specific executable. The export inclu
 `game_bg.wasm` by negotiating `Accept-Encoding` and setting `Vary: Accept-Encoding`,
 `Content-Type: application/wasm`, and the matching `Content-Encoding` for compressed responses.
 
-If you change the entry scene, update its asset ID in `[delivery].scenes` in `nara.toml` and
-`ENTRY_SCENE` in `src/main.rs`.
+If you change the entry scene, update `[delivery].scenes` in `nara.toml` and `ENTRY_SCENE` in
+`src/main.rs`. List startup assets referenced by Rust code in `[delivery].boot_assets` to prefetch
+them in both desktop and web builds.

@@ -32,6 +32,7 @@ pub fn switch_scene_sync(
         SceneInstantiateOptions::default(),
         kind,
         root_pin,
+        |_| Ok(()),
     )
     .map(|outcome| outcome.instance)
 }
@@ -88,6 +89,7 @@ pub fn instantiate_scene_sync(
         options,
         ActivationKind::Additive,
         root_pin,
+        |_| Ok(()),
     )
 }
 
@@ -110,6 +112,7 @@ pub fn instantiate_scene_asset_sync(
         options,
         ActivationKind::Additive,
         root_pin,
+        |_| Ok(()),
     )
 }
 
@@ -178,7 +181,40 @@ pub fn switch_scene_asset_sync_with_options(
         },
         kind,
         root_pin,
+        |_| Ok(()),
     )
+}
+
+#[cfg(all(feature = "hot-reload", any(unix, windows)))]
+pub(in crate::runtime) fn reload_main_asset(
+    world: &mut World,
+    scene_id: AssetId,
+    asset: &SceneAsset,
+    validate: impl FnOnce(&PreparedScene<'_>) -> Result<(), String>,
+) -> Result<Option<SceneInstanceId>, SceneError> {
+    let manager = world.resource::<SceneManager>();
+    if manager
+        .main
+        .and_then(|instance| manager.instances.get(&instance)?.scene_digest)
+        .is_some_and(|digest| digest == blake3::hash(asset.bytes()))
+    {
+        // A dependency can be reimported while the scene's own cooked data stays the same.
+        return Ok(None);
+    }
+    let kind = manager.sync_replacement();
+    let root_pin = world
+        .resource::<AssetServer>()
+        .acquire_lease(AssetProductRef::primary(scene_id));
+    activate_sync(
+        world,
+        scene_id,
+        asset,
+        SceneInstantiateOptions::default(),
+        kind,
+        root_pin,
+        validate,
+    )
+    .map(|outcome| Some(outcome.instance))
 }
 
 fn activate_sync(
@@ -188,6 +224,7 @@ fn activate_sync(
     options: SceneInstantiateOptions,
     kind: ActivationKind,
     root_pin: AssetLease,
+    validate: impl FnOnce(&PreparedScene<'_>) -> Result<(), String>,
 ) -> Result<SceneSpawnOutcome, SceneError> {
     let scene = CookedScene::parse(asset.bytes())?;
     let mut prepared = prepare_scene(world, scene_id, &scene, options, None)?;
@@ -212,6 +249,7 @@ fn activate_sync(
         kind.replaces_main(),
         &dependencies,
     )?;
+    validate(&prepared).map_err(|message| SceneError::ValidationFailed { scene_id, message })?;
     let skipped_components = prepared.skipped_components().to_vec();
     let skipped_dependencies = dependencies.skipped();
     let instance = world
@@ -222,6 +260,8 @@ fn activate_sync(
         Activation {
             instance,
             scene_id,
+            #[cfg(all(feature = "hot-reload", any(unix, windows)))]
+            scene_digest: kind.replaces_main().then(|| blake3::hash(asset.bytes())),
             parent: options.parent,
             kind,
             preload: None,

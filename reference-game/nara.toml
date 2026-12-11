@@ -10,14 +10,14 @@ play = "snapshot"
 
 [delivery]
 scenes = [
-    "01a219c4-2965-7297-b503-da50fb749023",
-    "0193f100-2222-7000-8000-000000000002",
+    "night-relay.scene.ron",
+    "sector-2.scene.ron",
 ]
-assets = [
-    "01a22230-3d82-7536-8a37-4e8ec96f2a2a", # Noto Sans SC callsign subset
-    "01a22230-3d82-77bd-8de0-f8c9eb11fe67", # Noto Sans JP callsign subset
-    "01a22230-3d82-7929-8058-048091979f51", # Noto SIL Open Font License
+boot_assets = [
+    "fonts/NotoSansSC-Callsign.otf",
+    "fonts/NotoSansJP-Callsign.otf",
 ]
+assets = ["fonts/NOTO-OFL.txt"]
 
 [window]
 title = "Night Relay"

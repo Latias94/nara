@@ -18,6 +18,11 @@ pub(super) fn definition(tool: Tool, options: &McpOptions) -> Value {
             ),
             true,
         ),
+        Tool::InspectAsset => (
+            "Read an asset's source metadata and cooked products by path or UUID.",
+            object(json!({"asset": {"type": "string"}}), &["asset"]),
+            true,
+        ),
         Tool::InspectScene => (
             "Inspect authored scene data or request the expanded spatial digest. Supply a scene unless spatial_digest is true.",
             object(
@@ -42,13 +47,18 @@ pub(super) fn definition(tool: Tool, options: &McpOptions) -> Value {
             ),
             true,
         ),
+        Tool::SchemaList => (
+            "List the stable IDs of built-in and cached component schemas.",
+            object(json!({"component_prefix": {"type": "string"}}), &[]),
+            true,
+        ),
         Tool::Check => (
             "Validate manifests and asset sidecars. Missing sidecars are reported as errors.",
             object(json!({}), &[]),
             true,
         ),
         Tool::Verify => (
-            "Run deterministic static, performance, or gameplay verification. Requires --trusted.",
+            "Run static, performance, gameplay, or runtime budget verification. Requires --trusted.",
             verify(scene),
             false,
         ),
@@ -60,6 +70,20 @@ pub(super) fn definition(tool: Tool, options: &McpOptions) -> Value {
         Tool::Cook => (
             "Publish project delivery artifacts. Requires --trusted.",
             object(json!({}), &[]),
+            false,
+        ),
+        Tool::BakeLighting => (
+            "Bake diffuse lighting into authored scene copies. Requires --trusted.",
+            object(
+                json!({
+                    "scene": scene,
+                    "samples": {"type": "integer", "minimum": 1, "default": 32},
+                    "bounces": nonnegative_integer(), "atlas_size": nonnegative_integer(),
+                    "output_dir": {"type": "string"}, "include_direct": {"type": "boolean"},
+                    "dry_run": {"type": "boolean"},
+                }),
+                &[],
+            ),
             false,
         ),
         Tool::SubmitProposal => (
@@ -204,11 +228,21 @@ fn verify(scene: Value) -> Value {
     );
     object(
         json!({
-            "suite": { "enum": ["static", "gameplay", "perf", "all"], "default": "static" },
+            "suite": { "enum": ["static", "gameplay", "perf", "all", "budget"], "default": "static" },
             "scene": scene,
             "replay_log": { "type": "string", "description": "Expected replay log path relative to the project or absolute" },
             "helper": { "type": "string", "description": "Version-matched nara-shot helper path relative to the project or absolute" },
             "budgets": budgets,
+            "budget_report": { "type": "string", "description": "Snapshot or trace path relative to the project or absolute" },
+            "budget_file": { "type": "string", "description": "JSON or RON runtime budget limits" },
+            "trace_out": { "type": "string", "description": "Optional annotated trace destination" },
+            "budget_limits": object(json!({
+                "max_vram_mb": { "type": "number", "minimum": 0 },
+                "max_steady_gpu_allocs": nonnegative_integer(),
+                "max_frame_p95_ms": { "type": "number", "minimum": 0 },
+                "max_entities": nonnegative_integer(),
+                "max_resident_assets": nonnegative_integer(),
+            }), &[]),
         }),
         &[],
     )

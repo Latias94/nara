@@ -362,9 +362,9 @@ impl MenuFlow {
     fn refresh_view(&mut self, world: &mut World) -> SystemResult {
         #[cfg(target_arch = "wasm32")]
         {
-            let status = settings::poll_save(world);
-            if status != self.settings_save_note {
-                self.settings_save_note = status;
+            let status = super::web::settings_notice(world);
+            if status != self.settings_save_note.as_deref() {
+                self.settings_save_note = status.map(str::to_owned);
                 self.sync_view = true;
             }
         }
@@ -402,7 +402,6 @@ pub(super) fn install(world: &mut World) -> SystemResult {
     Ok(())
 }
 
-#[cfg(any(test, target_arch = "wasm32"))]
 pub(super) fn sync_title_progress(world: &mut World) {
     let unlocked = world.resource::<Campaign>().latest_unlocked() == Sector::Two;
     if world.contains_resource::<MenuFlow>() {

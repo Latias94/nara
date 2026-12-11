@@ -1,0 +1,248 @@
+use super::*;
+
+const PROJECT: &str = "[project]\nname = 'Fixture'\nversion = '0.1.0'\n";
+
+#[test]
+fn named_bitmasks_validate_indices_and_have_independent_label_namespaces() {
+    let source = format!(
+        "{PROJECT}[bitmasks.render_layers]\n63 = 'Actors'\n0 = 'Default'\n[bitmasks.collision_layers]\n31 = 'Actors'\n"
+    );
+    let manifest = ProjectManifest::parse_toml(&source).unwrap();
+    assert_eq!(
+        manifest.bitmasks["render_layers"]
+            .iter()
+            .collect::<Vec<_>>(),
+        [(0, "Default"), (63, "Actors")]
+    );
+    assert_eq!(
+        manifest.bitmasks["collision_layers"]
+            .iter()
+            .collect::<Vec<_>>(),
+        [(31, "Actors")]
+    );
+    assert!(
+        ProjectManifest::parse_toml(PROJECT)
+            .unwrap()
+            .bitmasks
+            .is_empty()
+    );
+
+    for (table, entries) in [
+        ("render_layers", "64 = 'Overflow'"),
+        ("render_layers", "-1 = 'Negative'"),
+        ("render_layers", "0 = 'Default'\n00 = 'Leading zero'"),
+        ("render_layers", "0 = 'Default'\n0 = 'Duplicate bit'"),
+        ("render_layers", "0 = 'Default'\n1 = 'Default'"),
+        ("render_layers", "0 = ' '"),
+    ] {
+        assert!(
+            ProjectManifest::parse_toml(&format!("{PROJECT}[bitmasks.{table}]\n{entries}\n"))
+                .is_err(),
+            "{table}\n{entries}"
+        );
+    }
+}
+
+#[test]
+fn bitmask_labels_use_the_width_of_nested_schema_fields() {
+    use nara_reflect::{
+        ComponentFieldId, ComponentFieldPath, ComponentFieldSchema, ComponentSchemaCatalog,
+        ComponentSchemaVersion, ComponentTypeId,
+    };
+
+    let registry = "Player flags";
+    let source = format!("{PROJECT}[bitmasks.'{registry}']\n7 = 'Sprint'\n8 = 'Out of range'\n");
+    let manifest = ProjectManifest::parse_toml(&source).unwrap();
+    let flags = |bits| {
+        ComponentSchemaCatalog::from_components([ComponentSchema::new(
+            ComponentTypeId::new("game.Player"),
+            "Player",
+            ComponentSchemaVersion::ONE,
+        )
+        .with_fields([ComponentFieldSchema::required(
+            ComponentFieldId::new("input"),
+            "Input",
+            ComponentFieldPath::from_fields(["input"]),
+            ComponentValueShape::record([(
+                "flags".into(),
+                ComponentValueShape::bitmask_with_registry(bits, registry),
+            )]),
+        )])])
+        .unwrap()
+    };
+    manifest.validate_bitmasks(flags(16).components()).unwrap();
+    let error = manifest
+        .validate_bitmasks(flags(8).components())
+        .unwrap_err();
+    assert_eq!(
+        error,
+        BitmaskLabelError {
+            registry: registry.into(),
+            bit: 8,
+            width: 8
+        }
+    );
+    assert!(error.to_string().contains("Player flags"));
+    assert!(error.to_string().contains("bit 8"));
+    let too_long = "a".repeat(1024);
+    assert!(
+        ProjectManifest::parse_toml(&format!("{PROJECT}[bitmasks.'{too_long}']\n0 = 'Label'\n"))
+            .is_err()
+    );
+}
+
+#[test]
+fn manifest_accepts_only_namespaced_plugin_configuration() {
+    let source = format!(
+        "{PROJECT}\n[plugins.'vendor.csharp']\nframework = 'net10.0'\nflags = ['debug']\n[plugins.'vendor.csharp'.runtime]\nthreads = true\n"
+    );
+    let manifest = ProjectManifest::parse_toml(&source).unwrap();
+    let plugin = &manifest.plugins["vendor.csharp"];
+    assert_eq!(plugin["framework"].as_str(), Some("net10.0"));
+    assert_eq!(plugin["runtime"]["threads"].as_bool(), Some(true));
+    assert!(
+        ProjectManifest::parse_toml(PROJECT)
+            .unwrap()
+            .plugins
+            .is_empty()
+    );
+
+    for invalid in [
+        format!("typo = true\n{source}"),
+        format!("{PROJECT}typo = true\n"),
+        format!("{PROJECT}[paths]\nasssets = 'assets'\n"),
+        format!("{PROJECT}[editor]\nplai = 'external'\n"),
+        format!("{PROJECT}[delivery]\nweb_static_dirs = 'web'\n"),
+        format!("{PROJECT}[window]\nwidht = 320\n"),
+        format!("{PROJECT}[plugins]\n'vendor.tool' = true\n"),
+        format!("{PROJECT}[plugins.'']\n"),
+        format!("{PROJECT}[plugins.'vendor tool']\n"),
+        format!("{PROJECT}[plugins.\"vendor\\n.tool\"]\n"),
+    ] {
+        assert!(ProjectManifest::parse_toml(&invalid).is_err(), "{invalid}");
+    }
+}
+
+#[test]
+fn plugin_entries_require_tables_but_can_contain_datetimes() {
+    let source = format!("{PROJECT}[plugins]\n'vendor.tool' = 2026-12-03T08:00:00Z\n");
+    let error = ProjectManifest::parse_toml(&source)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains(r#"expected a table for plugin "vendor.tool", found datetime"#),
+        "{error}"
+    );
+
+    let source = format!("{PROJECT}[plugins.'vendor.tool']\nreleased_at = 2026-12-03T08:00:00Z\n");
+    let manifest = ProjectManifest::parse_toml(&source).unwrap();
+    assert!(manifest.plugins["vendor.tool"]["released_at"].is_datetime());
+}
+
+#[test]
+fn extra_files_require_non_overlapping_portable_paths() {
+    for paths in [
+        vec![""],
+        vec!["../file"],
+        vec!["deploy/../file"],
+        vec!["deploy//file"],
+        vec!["./file"],
+        vec!["deploy/.private/file"],
+        vec!["/deploy"],
+        vec!["deploy/"],
+        vec![r"deploy\file"],
+        vec!["C:/file"],
+        vec!["deploy/bad name"],
+        vec!["deploy/bad\u{a0}name"],
+        vec!["deploy/bad\u{7f}name"],
+        vec!["deploy/NUL.bin"],
+        vec!["asset.bin", "asset.bin"],
+        vec!["asset.bin", "ASSET.bin"],
+        vec!["deploy/lib/file", "DEPLOY", "deploy-extra"],
+        vec!["Deploy/a.bin", "deploy/b.bin"],
+    ] {
+        let mut table = toml::Table::new();
+        table.insert("extra_files".into(), toml::Value::try_from(&paths).unwrap());
+        let error = toml::from_str::<ProjectDelivery>(&table.to_string()).unwrap_err();
+        assert!(
+            error.message().starts_with("extra_files "),
+            "{paths:?}: {error}"
+        );
+    }
+    let delivery: ProjectDelivery =
+        toml::from_str("extra_files = ['deploy/lib', 'deploy/data.bin', 'deploy-extra']").unwrap();
+    assert_eq!(
+        delivery.extra_files,
+        ["deploy/lib", "deploy/data.bin", "deploy-extra"]
+    );
+}
+
+#[cfg(all(
+    feature = "workflow",
+    any(target_os = "linux", target_os = "macos", windows)
+))]
+#[test]
+fn window_title_can_round_trip_through_json_as_null() {
+    let window = ProjectWindow {
+        width: NonZeroU32::new(640),
+        ..ProjectWindow::default()
+    };
+    let json = serde_json::to_value(&window).unwrap();
+    assert_eq!(json["title"], serde_json::Value::Null);
+    assert_eq!(
+        serde_json::from_value::<ProjectWindow>(json).unwrap(),
+        window
+    );
+    assert!(serde_json::from_str::<ProjectWindow>(r#"{"title":" "}"#).is_err());
+}
+
+#[cfg(all(
+    feature = "workflow",
+    any(target_os = "linux", target_os = "macos", windows)
+))]
+fn delivery_profiles() -> [ProjectDelivery; 2] {
+    [
+        ProjectDelivery::default(),
+        toml::from_str(
+            "scenes = ['f2ccaa32-1010-7000-8000-000000000001']\n\
+             web_features = ['web']\n\
+             web_static_dir = 'public'\n\
+             web_boot_module = 'scripts/start.js'\n\
+             extra_files = ['deploy/guest.dll', 'deploy/runtime']\n",
+        )
+        .unwrap(),
+    ]
+}
+
+#[cfg(all(
+    feature = "workflow",
+    any(target_os = "linux", target_os = "macos", windows)
+))]
+#[test]
+fn delivery_profiles_round_trip_through_json_and_toml() {
+    for profile in delivery_profiles() {
+        let json = serde_json::to_string(&profile).unwrap();
+        assert_eq!(
+            serde_json::from_str::<ProjectDelivery>(&json).unwrap(),
+            profile
+        );
+        let toml = toml::to_string(&profile).unwrap();
+        assert_eq!(toml::from_str::<ProjectDelivery>(&toml).unwrap(), profile);
+    }
+}
+
+#[cfg(all(
+    feature = "delivery",
+    any(target_os = "linux", target_os = "macos", windows)
+))]
+#[test]
+fn delivery_profiles_round_trip_through_postcard() {
+    use nara_reflect::runtime_wire::{decode_postcard_prefix, encode_postcard};
+
+    for profile in delivery_profiles() {
+        let bytes = encode_postcard(&profile).unwrap();
+        let (decoded, remainder) = decode_postcard_prefix::<ProjectDelivery>(&bytes).unwrap();
+        assert_eq!(decoded, profile);
+        assert!(remainder.is_empty());
+    }
+}

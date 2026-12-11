@@ -13,6 +13,7 @@ resolver = "3"
 [features]
 default = ["desktop", "editor-play"]
 desktop = ["nara/audio-device", "nara/debug-hud", "nara/gamepad", "nara/web-save"]
+web = ["desktop"]
 replay-probe = ["desktop", "nara/serde"]
 editor-play = [
     "desktop",
@@ -51,6 +52,7 @@ wasm-bindgen-futures = "0.4"
 [target.'cfg(any(target_os = "linux", target_os = "macos", windows))'.dev-dependencies]
 nara_editor_core = { path = "../crates/nara_editor_core" }
 nara_project = { path = "../crates/nara_project", features = ["baozi-importer"] }
+nara = { path = "..", default-features = false, features = ["audio-authoring", "scene-cook"] }
 tempfile = "3.27"
 
 [[bin]]

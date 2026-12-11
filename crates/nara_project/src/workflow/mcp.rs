@@ -16,7 +16,6 @@ use self::{
     rpc::{Call, RpcError},
     tools::{Tool, ToolOutput},
 };
-use super::diagnostics::Diagnostic;
 
 /// Process-level grants. Tool arguments cannot change either grant.
 #[derive(Clone, Copy, Debug, Default)]
@@ -60,7 +59,6 @@ pub fn serve_io(
         options,
         editor_ipc_dir,
         lifecycle: Lifecycle::New,
-        consecutive_errors: [0; Tool::ALL.len()],
     };
     let mut line = Vec::new();
     while let Some(fits) = rpc::read_line(&mut input, &mut line)? {
@@ -91,32 +89,30 @@ struct Session<'a> {
     options: &'a McpOptions,
     editor_ipc_dir: Option<&'a Path>,
     lifecycle: Lifecycle,
-    consecutive_errors: [u8; Tool::ALL.len()],
 }
 
-const ERROR_LIMIT: u8 = 3;
 const PROTOCOL_VERSION: &str = "2025-11-25";
 
 #[cfg(test)]
 #[test]
 fn untrusted_calls_are_rejected_before_tool_execution() {
     let options = McpOptions::default();
-    let mut session = Session {
+    let session = Session {
         project: Path::new("unopened-project"),
         options: &options,
         editor_ipc_dir: None,
         lifecycle: Lifecycle::Ready,
-        consecutive_errors: [0; Tool::ALL.len()],
     };
     for tool in [
         Tool::Verify,
         Tool::Shot,
         Tool::Cook,
+        Tool::BakeLighting,
         Tool::SubmitProposal,
         Tool::ProposalStatus,
         Tool::LiveSnapshot,
     ] {
-        for _ in 0..=ERROR_LIMIT {
+        for _ in 0..4 {
             let result = session.call_tool(tool, json!({}));
             assert!(!result.ok);
             assert_eq!(
@@ -125,7 +121,6 @@ fn untrusted_calls_are_rejected_before_tool_execution() {
             );
         }
     }
-    assert_eq!(session.consecutive_errors, [0; Tool::ALL.len()]);
 }
 
 impl Session<'_> {
@@ -195,33 +190,11 @@ impl Session<'_> {
         }))
     }
 
-    fn call_tool(&mut self, tool: Tool, arguments: Value) -> ToolOutput {
+    fn call_tool(&self, tool: Tool, arguments: Value) -> ToolOutput {
         if let Some(denial) = tool.access_denial(self.options) {
             return denial;
         }
-        let errors = &mut self.consecutive_errors[tool as usize];
-        let recovery =
-            "Resolve the previous diagnostic and restart `nara mcp serve` to reset this tool.";
-        if *errors == ERROR_LIMIT {
-            let mut blocked = ToolOutput::failed(Diagnostic::error(
-                "nara.mcp.circuit_open",
-                "mcp",
-                format!(
-                    "{} reached {ERROR_LIMIT} consecutive errors. {recovery}",
-                    tool.name()
-                ),
-            ));
-            blocked.value["circuit_open"] = json!(true);
-            blocked.value["reset_hint"] = json!(recovery);
-            return blocked;
-        }
-        let mut result = tool.execute(self.project, self.editor_ipc_dir, arguments);
-        *errors = if result.ok { 0 } else { *errors + 1 };
-        if *errors == ERROR_LIMIT {
-            result.value["circuit_open"] = json!(true);
-            result.value["reset_hint"] = json!(recovery);
-        }
-        result
+        tool.execute(self.project, self.editor_ipc_dir, arguments)
     }
 }
 

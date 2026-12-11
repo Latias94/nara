@@ -1,4 +1,4 @@
-use std::fs;
+use std::{fs, time::Duration};
 
 use nara::{
     core::Color,
@@ -7,9 +7,6 @@ use nara::{
         GamepadButton, InputBinding, InputDeviceKind, KeyCode, MouseButton,
     },
     render_wgpu::ScreenFadeSettings,
-    save::{
-        SaveCommitReceipt, SaveDurability, SaveOperationId, SaveRevision, SaveSlotKey, SaveStore,
-    },
     tasks::block_on,
 };
 
@@ -141,36 +138,47 @@ fn failed_save_keeps_the_edit_pending_for_retry() {
 
 #[test]
 fn settings_remain_unsaved_until_the_matching_operation_receipt() {
-    let mut saved = Settings::default();
-    let snapshot = Settings {
-        master: 0.25,
-        ..Settings::default()
-    };
-    let mut pending = Some(PendingSettings {
-        operation_id: SaveOperationId(2),
-        snapshot: snapshot.clone(),
-    });
-    let receipt = SaveCommitReceipt {
-        operation_id: SaveOperationId(1),
-        revision: SaveRevision {
-            incarnation: 4,
-            revision: 1,
-        },
-        durability: SaveDurability::Strict,
-    };
-    acknowledge(&mut saved, &mut pending, receipt);
-    assert_eq!(saved, Settings::default());
-    assert!(pending.is_some());
-    acknowledge(
-        &mut saved,
-        &mut pending,
-        SaveCommitReceipt {
-            operation_id: SaveOperationId(2),
-            ..receipt
-        },
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().join("blocked");
+    let mut world = World::new();
+    world.insert_resource(RealTime::default());
+    install(&mut world, Some(SaveStore::in_dir(&root))).unwrap();
+    world.resource_mut::<Settings>().master = 0.25;
+    fs::write(&root, []).unwrap();
+    save(&mut world).unwrap();
+    assert!(
+        world
+            .resource::<ManagedSaveSlot<SettingsSnapshot>>()
+            .last_receipt()
+            .is_none()
     );
-    assert_eq!(saved, snapshot);
-    assert!(pending.is_none());
+    assert_eq!(
+        world.resource::<SettingsStorage>().saved,
+        Settings::default()
+    );
+    assert_eq!(
+        world
+            .resource::<SettingsStorage>()
+            .submitted
+            .as_ref()
+            .unwrap()
+            .master,
+        0.25
+    );
+
+    // Saving was requested for master only. Later live edits remain dirty after acknowledgement.
+    world.resource_mut::<Settings>().sfx = 0.5;
+    fs::remove_file(root).unwrap();
+    world.resource_mut::<RealTime>().delta = Duration::from_secs(1);
+    poll_save(&mut world).unwrap();
+    let slot = world.resource::<ManagedSaveSlot<SettingsSnapshot>>();
+    assert!(slot.last_receipt().is_some());
+    let persisted = slot.snapshot().unwrap().clone().into_settings();
+    assert_eq!(persisted.master, 0.25);
+    assert_eq!(persisted.sfx, 1.0);
+    assert_eq!(world.resource::<Settings>().sfx, 0.5);
+    assert_eq!(world.resource::<SettingsStorage>().saved, persisted);
+    assert!(world.resource::<SettingsStorage>().submitted.is_none());
 }
 
 #[test]
@@ -425,7 +433,9 @@ fn desktop_settings_reapplies_pending_edits_to_a_concurrent_save() {
     remote_store
         .save(SAVE_SLOT, &SettingsSnapshot::from(&Settings::default()))
         .unwrap();
-    let mut saved = read_settings(store.load_with_backup(SAVE_SLOT)).unwrap();
+    let config = save_config().unwrap();
+    let mut slot = ManagedSaveSlot::with_store(config, store);
+    let saved = slot.snapshot().unwrap().clone().into_settings();
     let mut edited = saved.clone();
     edited.master = 0.25;
     let keyboard_slot = key_slot(ControlAction::Up);
@@ -445,7 +455,9 @@ fn desktop_settings_reapplies_pending_edits_to_a_concurrent_save() {
         .save(SAVE_SLOT, &SettingsSnapshot::from(&remote))
         .unwrap();
 
-    save_desktop_settings(&store, &mut saved, &mut edited).unwrap();
+    slot.checkpoint(SettingsSnapshot::checkpoint(&edited, &saved, None))
+        .unwrap();
+    let edited = slot.snapshot().unwrap().clone().into_settings();
     assert_eq!(edited.master, 0.25);
     assert_eq!(edited.sfx, 0.5);
     assert!(edited.muted);
@@ -459,5 +471,8 @@ fn desktop_settings_reapplies_pending_edits_to_a_concurrent_save() {
         remote_commit.revision.revision + 1
     );
     assert_eq!(loaded.value.into_settings(), edited);
-    assert_eq!(saved, edited);
+    assert_eq!(
+        slot.last_receipt().unwrap().revision,
+        loaded.revision.unwrap()
+    );
 }

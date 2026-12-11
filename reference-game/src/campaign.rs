@@ -1,17 +1,12 @@
 use std::time::Duration;
 
 #[cfg(any(feature = "desktop", all(test, not(target_arch = "wasm32"))))]
-use nara::save::SaveError;
+use nara::save::prelude::*;
 use nara::{
     asset::{AssetEvents, AssetProductRef, AssetStates, ImportedProductId, RuntimeAssetMode},
     core::UuidIdError,
     ecs::{Mut, bevy_ecs::error::Result as SystemResult},
     prelude::*,
-};
-#[cfg(all(not(target_arch = "wasm32"), any(feature = "desktop", test)))]
-use nara::{
-    save::{FileSaveBackend, SaveBackend, SaveOperationId, SaveRevision, SaveSlotKey, SaveStore},
-    tasks::block_on,
 };
 
 use crate::simulation::{bind_arena, validate_arena};
@@ -20,11 +15,17 @@ use crate::simulation::{bind_arena, validate_arena};
 pub(crate) const ARRIVAL_AUDIO: &str = "0193f100-2222-7000-8000-000000000003";
 #[cfg(feature = "desktop")]
 pub(crate) const PROGRESS_SLOT: &str = "progress";
+#[cfg(any(feature = "desktop", all(test, not(target_arch = "wasm32"))))]
+pub(crate) const PROJECT_ID: &str = "93ed26c5-a753-4c36-a39f-a17f33201102";
 
-#[cfg(all(not(target_arch = "wasm32"), any(feature = "desktop", test)))]
-pub(crate) type GameSaveStore = SaveStore<FileSaveBackend>;
-#[cfg(all(target_arch = "wasm32", feature = "desktop"))]
-pub(crate) type GameSaveStore = crate::desktop::web::WebSaveStore;
+#[cfg(any(feature = "desktop", all(test, not(target_arch = "wasm32"))))]
+pub(crate) fn progress_config(slot: &str) -> Result<SaveManagerConfig<SaveSnapshot>, SaveError> {
+    let project = PROJECT_ID
+        .parse()
+        .map_err(|_| SaveError::InvalidAppId(PROJECT_ID.into()))?;
+    Ok(SaveManagerConfig::new(project, SaveSlotKey::new(slot)?)
+        .with_merge(|local: &SaveSnapshot, remote: &SaveSnapshot| local.merged(*remote)))
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum Sector {
@@ -59,30 +60,12 @@ pub(crate) struct SaveSnapshot {
 
 #[cfg(any(feature = "desktop", all(test, not(target_arch = "wasm32"))))]
 impl SaveSnapshot {
-    fn merge_bests(&mut self, saved: Self) {
+    fn merged(self, saved: Self) -> Self {
         let best = |local: Option<u64>, remote: Option<u64>| local.into_iter().chain(remote).min();
-        self.sector_one_best_ms = best(self.sector_one_best_ms, saved.sector_one_best_ms);
-        self.sector_two_best_ms = best(self.sector_two_best_ms, saved.sector_two_best_ms);
-    }
-}
-
-#[cfg(all(feature = "desktop", any(test, target_arch = "wasm32")))]
-impl SaveSnapshot {
-    pub(crate) fn retry_web_conflict<B: nara::save::SaveBackend>(
-        &mut self,
-        slot: &crate::desktop::web_save_slot::WebSaveSlot<B>,
-        submit: impl FnOnce(&Self) -> Result<(), SaveError>,
-    ) -> Result<bool, SaveError> {
-        let Some(latest) = slot.take_conflict::<Self>()? else {
-            return Ok(false);
-        };
-        let before = *self;
-        self.merge_bests(latest.value.unwrap_or_default());
-        let needs_write = latest.recovered || latest.value != Some(*self);
-        if needs_write {
-            submit(self)?;
+        Self {
+            sector_one_best_ms: best(self.sector_one_best_ms, saved.sector_one_best_ms),
+            sector_two_best_ms: best(self.sector_two_best_ms, saved.sector_two_best_ms),
         }
-        Ok(needs_write || *self != before)
     }
 }
 
@@ -98,99 +81,19 @@ pub(crate) struct Campaign {
     pub pending: Option<PendingSector>,
     pub switch_failure: Option<String>,
     pub progress: SaveSnapshot,
-    #[cfg(all(not(target_arch = "wasm32"), any(feature = "desktop", test)))]
-    save: Option<CampaignSave<FileSaveBackend>>,
-    #[cfg(all(target_arch = "wasm32", feature = "desktop"))]
-    save: Option<GameSaveStore>,
-}
-
-#[cfg(all(not(target_arch = "wasm32"), any(feature = "desktop", test)))]
-struct CampaignSave<B> {
-    store: SaveStore<B>,
-    key: SaveSlotKey,
-    revision: Option<SaveRevision>,
-    // The revision stays at the attempt's baseline while its receipt is unresolved.
-    unresolved: Option<SaveOperationId>,
-}
-
-#[cfg(all(not(target_arch = "wasm32"), any(feature = "desktop", test)))]
-impl<B: SaveBackend> CampaignSave<B> {
-    fn load(store: SaveStore<B>, slot: &str) -> Result<(Self, SaveSnapshot), SaveError> {
-        let key = SaveSlotKey::new(slot)?;
-        let mut save = Self {
-            store,
-            key,
-            revision: None,
-            unresolved: None,
-        };
-        let mut progress = SaveSnapshot::default();
-        save.reload(&mut progress)?;
-        Ok((save, progress))
-    }
-
-    fn checkpoint(&mut self, progress: &mut SaveSnapshot) -> Result<(), SaveError> {
-        match self.reconcile() {
-            Ok(()) => {}
-            Err(SaveError::Conflict { .. }) => self.reload(progress)?,
-            Err(error) => return Err(error),
-        }
-        // Bound synchronous work when several desktop processes are writing the slot.
-        match self.write(progress) {
-            Err(SaveError::Conflict { .. }) => {
-                self.reload(progress)?;
-                self.write(progress)
-            }
-            result => result,
-        }
-    }
-
-    fn write(&mut self, progress: &SaveSnapshot) -> Result<(), SaveError> {
-        let operation_id = SaveOperationId::generate()?;
-        match self
-            .store
-            .commit(&self.key, self.revision, operation_id, progress)
-        {
-            Ok(receipt) => self.revision = Some(receipt.revision),
-            Err(SaveError::Indeterminate { .. } | SaveError::OperationAlreadyCommitted(_)) => {
-                self.unresolved = Some(operation_id);
-                self.reconcile()?;
-            }
-            Err(error) => return Err(error),
-        }
-        Ok(())
-    }
-
-    fn reconcile(&mut self) -> Result<(), SaveError> {
-        if let Some(operation_id) = self.unresolved {
-            let receipt = block_on(self.store.recover_commit_async(
-                &self.key,
-                self.revision,
-                operation_id,
-            ))?;
-            self.revision = Some(receipt.revision);
-            self.unresolved = None;
-        }
-        Ok(())
-    }
-
-    fn reload(&mut self, progress: &mut SaveSnapshot) -> Result<(), SaveError> {
-        let snapshot = block_on(self.store.load_async::<SaveSnapshot>(&self.key))?;
-        if snapshot.recovered {
-            eprintln!("Night Relay recovered progress from its backup save");
-        }
-        progress.merge_bests(snapshot.value.unwrap_or_default());
-        self.revision = snapshot.revision;
-        self.unresolved = None;
-        Ok(())
-    }
+    #[cfg(any(feature = "desktop", all(test, not(target_arch = "wasm32"))))]
+    pub(crate) save: Option<ManagedSaveSlot<SaveSnapshot>>,
 }
 
 impl Campaign {
     #[cfg(all(not(target_arch = "wasm32"), any(feature = "desktop", test)))]
-    pub fn load(store: GameSaveStore, slot: &str) -> Result<Self, SaveError> {
-        let (save, progress) = CampaignSave::load(store, slot)?;
+    pub fn load(store: SaveStore<FileSaveBackend>, slot: &str) -> Result<Self, SaveError> {
+        let save = ManagedSaveSlot::with_store(progress_config(slot)?, store);
+        if let SaveSlotStatus::Error(error) = save.status() {
+            eprintln!("Night Relay could not load progress: {error}");
+        }
         let mut campaign = Self {
-            progress,
+            progress: save.snapshot().copied().unwrap_or_default(),
             save: Some(save),
             ..Self::default()
         };
@@ -198,36 +101,17 @@ impl Campaign {
         Ok(campaign)
     }
 
-    #[cfg(all(target_arch = "wasm32", feature = "desktop"))]
-    pub(crate) fn restore_web(&mut self, store: GameSaveStore, snapshot: SaveSnapshot) {
-        self.progress.merge_bests(snapshot);
-        self.save = Some(store);
-        if self.progress != snapshot
-            && let Err(error) = self.save_web_checkpoint()
-        {
-            eprintln!("Night Relay could not save recovered progress: {error}");
-        }
-    }
-
-    #[cfg(all(target_arch = "wasm32", feature = "desktop"))]
-    pub(crate) fn retry_web_checkpoint(&mut self, recovery_due: bool) -> Result<bool, SaveError> {
-        let Some(store) = &self.save else {
-            return Ok(false);
+    #[cfg(feature = "desktop")]
+    pub(crate) fn poll_save(&mut self, delta: Duration) -> bool {
+        let Some(save) = &mut self.save else {
+            return false;
         };
-        store.retry_recovery(recovery_due)?;
-        self.progress.retry_web_conflict(store, |merged| {
-            store.save(PROGRESS_SLOT, merged).map(|_| ())
-        })
-    }
-
-    #[cfg(all(target_arch = "wasm32", feature = "desktop"))]
-    fn save_web_checkpoint(&mut self) -> Result<(), SaveError> {
-        if !self.retry_web_checkpoint(false)?
-            && let Some(store) = &self.save
-        {
-            store.save(PROGRESS_SLOT, &self.progress)?;
+        save.poll(delta);
+        let before = self.progress;
+        if let Some(saved) = save.snapshot() {
+            self.progress = self.progress.merged(*saved);
         }
-        Ok(())
+        self.progress != before
     }
 
     #[cfg(any(feature = "desktop", all(test, not(target_arch = "wasm32"))))]
@@ -263,15 +147,19 @@ impl Campaign {
         if best.is_none_or(|previous| millis < previous) {
             *best = Some(millis);
         }
-        #[cfg(all(not(target_arch = "wasm32"), any(feature = "desktop", test)))]
-        if let Some(save) = &mut self.save
-            && let Err(error) = save.checkpoint(&mut self.progress)
-        {
-            eprintln!("Night Relay could not save progress: {error}");
-        }
-        #[cfg(all(target_arch = "wasm32", feature = "desktop"))]
-        if let Err(error) = self.save_web_checkpoint() {
-            eprintln!("Night Relay could not save progress: {error}");
+        #[cfg(any(feature = "desktop", all(test, not(target_arch = "wasm32"))))]
+        self.checkpoint();
+    }
+
+    #[cfg(any(feature = "desktop", all(test, not(target_arch = "wasm32"))))]
+    pub(crate) fn checkpoint(&mut self) {
+        if let Some(save) = &mut self.save {
+            if let Err(error) = save.checkpoint(self.progress) {
+                eprintln!("Night Relay could not save progress: {error}");
+            }
+            if let Some(saved) = save.snapshot() {
+                self.progress = self.progress.merged(*saved);
+            }
         }
     }
 }
@@ -335,39 +223,51 @@ fn discard_rejected_source_scene(world: &mut World, id: AssetId) -> SystemResult
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
-    use nara::save::{MemorySaveBackend, MemorySaveFault};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+
+    use nara::{
+        save::{
+            LoadedSaveSlot, MemorySaveBackend, MemorySaveFault, SaveCapabilities,
+            SaveCommitRequest, SaveFuture, SaveOperationId,
+        },
+        tasks::block_on,
+    };
 
     use super::*;
 
     #[test]
     fn desktop_progress_merges_bests_and_retries_a_stale_revision() {
         let backend = MemorySaveBackend::default();
-        let (mut save, mut progress) =
-            CampaignSave::load(SaveStore::with_backend(backend.clone()), "progress").unwrap();
+        let config = progress_config("progress").unwrap();
+        let mut slot =
+            ManagedSaveSlot::with_store(config.clone(), SaveStore::with_backend(backend.clone()));
         let remote = SaveStore::with_backend(backend);
         let remote_progress = SaveSnapshot {
             sector_one_best_ms: Some(5_000),
             sector_two_best_ms: Some(8_000),
         };
         let remote_commit = remote
-            .commit(
-                &save.key,
-                save.revision,
-                SaveOperationId(1),
-                &remote_progress,
-            )
+            .commit(&config.slot, None, SaveOperationId(1), &remote_progress)
             .unwrap();
-
-        progress.sector_one_best_ms = Some(4_000);
-        save.checkpoint(&mut progress).unwrap();
+        slot.checkpoint(SaveSnapshot {
+            sector_one_best_ms: Some(4_000),
+            sector_two_best_ms: None,
+        })
+        .unwrap();
         let expected = SaveSnapshot {
             sector_one_best_ms: Some(4_000),
             ..remote_progress
         };
-        let loaded = block_on(remote.load_async::<SaveSnapshot>(&save.key)).unwrap();
+        let loaded = block_on(remote.load_async::<SaveSnapshot>(&config.slot)).unwrap();
         assert_eq!(loaded.value, Some(expected));
-        assert_eq!(progress, expected);
-        assert_eq!(loaded.revision, save.revision);
+        assert_eq!(slot.snapshot(), Some(&expected));
+        assert_eq!(
+            loaded.revision,
+            slot.last_receipt().map(|receipt| receipt.revision)
+        );
         assert_eq!(
             loaded.revision.unwrap().revision,
             remote_commit.revision.revision + 1
@@ -375,58 +275,284 @@ mod tests {
     }
 
     #[test]
-    fn desktop_progress_recovers_after_its_indeterminate_receipt_is_evicted() {
+    fn progress_recovers_lost_receipts_and_retries_in_unscaled_time() {
         let backend = MemorySaveBackend::default();
-        let (mut save, mut progress) =
-            CampaignSave::load(SaveStore::with_backend(backend.clone()), "progress").unwrap();
-        progress.sector_one_best_ms = Some(4_000);
-        let remote = SaveStore::with_backend(backend.clone());
-        let operation_id = SaveOperationId(1);
+        let config = progress_config("progress").unwrap();
+        let mut slot =
+            ManagedSaveSlot::with_store(config.clone(), SaveStore::with_backend(backend.clone()));
+        let local = SaveSnapshot {
+            sector_one_best_ms: Some(4_000),
+            sector_two_best_ms: None,
+        };
         backend
             .fail_next_commit(MemorySaveFault::LoseReceiptAfterCommit)
             .unwrap();
-        assert!(matches!(
-            save.store.commit(&save.key, save.revision, operation_id, &progress),
-            Err(SaveError::Indeterminate { operation_id: id }) if id == operation_id
-        ));
-        save.unresolved = Some(operation_id);
-        let mut revision = block_on(remote.inspect_operation_async(&save.key, operation_id))
-            .unwrap()
-            .unwrap()
-            .revision;
-        let remote_progress = SaveSnapshot {
+        slot.checkpoint(local).unwrap();
+        let first = slot.last_receipt().unwrap();
+        backend.fail_next_commit(MemorySaveFault::Blocked).unwrap();
+        let next = SaveSnapshot {
+            sector_two_best_ms: Some(7_000),
+            ..local
+        };
+        assert!(slot.checkpoint(next).is_err());
+        assert_eq!(slot.snapshot(), Some(&local));
+        assert_eq!(slot.last_receipt(), Some(first));
+        slot.poll(Duration::from_secs(1));
+        assert_eq!(slot.snapshot(), Some(&next));
+        assert_eq!(
+            slot.last_receipt().unwrap().revision.revision,
+            first.revision.revision + 1
+        );
+    }
+
+    #[test]
+    fn progress_merge_keeps_the_fastest_result_for_each_sector() {
+        let local = SaveSnapshot {
+            sector_one_best_ms: Some(2_000),
+            sector_two_best_ms: Some(9_000),
+        };
+        let remote = SaveSnapshot {
+            sector_one_best_ms: Some(3_000),
+            sector_two_best_ms: Some(8_000),
+        };
+        let expected = SaveSnapshot {
+            sector_one_best_ms: local.sector_one_best_ms,
+            sector_two_best_ms: remote.sector_two_best_ms,
+        };
+        assert_eq!(local.merged(remote), expected);
+        assert_eq!(remote.merged(local), expected);
+        assert_eq!(local.merged(SaveSnapshot::default()), local);
+    }
+
+    #[test]
+    fn progress_replays_an_unpublished_write_and_retries_a_transient_abort() {
+        let backend = MemorySaveBackend::default();
+        let config = progress_config("progress").unwrap();
+        let store = SaveStore::with_backend(backend.clone());
+        let mut slot =
+            ManagedSaveSlot::with_store(config.clone(), SaveStore::with_backend(backend.clone()));
+        for (index, fault) in [MemorySaveFault::Indeterminate, MemorySaveFault::Abort]
+            .into_iter()
+            .enumerate()
+        {
+            let progress = SaveSnapshot {
+                sector_one_best_ms: Some(5_000 - index as u64 * 100),
+                sector_two_best_ms: (index > 0).then_some(7_500),
+            };
+            backend.fail_next_commit(fault).unwrap();
+            slot.checkpoint(progress).unwrap();
+            assert_eq!(slot.status(), &SaveSlotStatus::Ready);
+            let receipt = slot.last_receipt().unwrap();
+            assert_eq!(receipt.revision.revision, index as u64 + 1);
+            assert_eq!(
+                store.load::<SaveSnapshot>(config.slot.as_str()).unwrap(),
+                progress
+            );
+        }
+    }
+
+    struct DelayedRecovery {
+        memory: MemorySaveBackend,
+        blocked: Arc<AtomicBool>,
+    }
+
+    impl SaveBackend for DelayedRecovery {
+        fn capabilities(&self) -> SaveCapabilities {
+            self.memory.capabilities()
+        }
+
+        fn load_slot<'a>(
+            &'a self,
+            key: &'a SaveSlotKey,
+        ) -> SaveFuture<'a, Result<Option<LoadedSaveSlot>, SaveError>> {
+            self.memory.load_slot(key)
+        }
+
+        fn commit(
+            &self,
+            request: SaveCommitRequest,
+        ) -> SaveFuture<'_, Result<SaveCommitReceipt, SaveError>> {
+            self.memory.commit(request)
+        }
+
+        fn inspect_operation<'a>(
+            &'a self,
+            key: &'a SaveSlotKey,
+            id: SaveOperationId,
+        ) -> SaveFuture<'a, Result<Option<SaveCommitReceipt>, SaveError>> {
+            if self.blocked.load(Ordering::Relaxed) {
+                return Box::pin(async { Err(SaveError::Blocked) });
+            }
+            self.memory.inspect_operation(key, id)
+        }
+    }
+
+    #[test]
+    fn progress_rebases_after_a_lost_receipt_is_evicted() {
+        let memory = MemorySaveBackend::default();
+        let blocked = Arc::new(AtomicBool::new(true));
+        let config = progress_config("progress").unwrap();
+        let mut slot = ManagedSaveSlot::with_store(
+            config.clone(),
+            SaveStore::with_backend(DelayedRecovery {
+                memory: memory.clone(),
+                blocked: blocked.clone(),
+            }),
+        );
+        let local = SaveSnapshot {
+            sector_one_best_ms: Some(4_000),
+            sector_two_best_ms: None,
+        };
+        memory
+            .fail_next_commit(MemorySaveFault::LoseReceiptAfterCommit)
+            .unwrap();
+        assert!(matches!(slot.checkpoint(local), Err(SaveError::Blocked)));
+        assert!(slot.last_receipt().is_none());
+
+        let store = SaveStore::with_backend(memory);
+        assert_eq!(
+            store.load::<SaveSnapshot>(config.slot.as_str()).unwrap(),
+            local
+        );
+        let remote = SaveSnapshot {
             sector_one_best_ms: Some(5_000),
             sector_two_best_ms: Some(8_000),
         };
-        // Sixteen subsequent commits evict the original receipt.
-        for id in 2..=17 {
-            revision = remote
-                .commit(
-                    &save.key,
-                    Some(revision),
-                    SaveOperationId(id),
-                    &remote_progress,
-                )
-                .unwrap()
-                .revision;
+        for _ in 0..16 {
+            store.save(config.slot.as_str(), &remote).unwrap();
         }
-        assert!(
-            block_on(remote.inspect_operation_async(&save.key, operation_id))
-                .unwrap()
-                .is_none()
-        );
+        blocked.store(false, Ordering::Relaxed);
+        slot.poll(Duration::from_secs(1));
+        let loaded = block_on(store.load_async::<SaveSnapshot>(&config.slot)).unwrap();
+        assert_eq!(loaded.value, Some(local.merged(remote)));
+        assert_eq!(slot.status(), &SaveSlotStatus::Ready);
+        assert_eq!(loaded.revision, slot.last_receipt().map(|r| r.revision));
+        assert_eq!(loaded.revision.unwrap().revision, 18);
+    }
 
-        save.checkpoint(&mut progress).unwrap();
-        let loaded = block_on(remote.load_async::<SaveSnapshot>(&save.key)).unwrap();
-        assert_eq!(
-            loaded.value,
-            Some(SaveSnapshot {
-                sector_one_best_ms: Some(4_000),
-                ..remote_progress
-            })
+    #[test]
+    fn progress_recovers_an_unpublished_write_before_saving_a_newer_checkpoint() {
+        let memory = MemorySaveBackend::default();
+        let blocked = Arc::new(AtomicBool::new(true));
+        let config = progress_config("progress").unwrap();
+        let mut slot = ManagedSaveSlot::with_store(
+            config.clone(),
+            SaveStore::with_backend(DelayedRecovery {
+                memory: memory.clone(),
+                blocked: blocked.clone(),
+            }),
         );
-        assert_eq!(loaded.revision.unwrap().revision, revision.revision + 1);
-        assert_eq!(loaded.revision, save.revision);
-        assert!(save.unresolved.is_none());
+        memory
+            .fail_next_commit(MemorySaveFault::Indeterminate)
+            .unwrap();
+        let first = SaveSnapshot {
+            sector_one_best_ms: Some(5_000),
+            sector_two_best_ms: None,
+        };
+        assert!(matches!(slot.checkpoint(first), Err(SaveError::Blocked)));
+        assert!(slot.last_receipt().is_none());
+
+        let latest = SaveSnapshot {
+            sector_one_best_ms: Some(4_200),
+            sector_two_best_ms: Some(7_500),
+        };
+        blocked.store(false, Ordering::Relaxed);
+        slot.checkpoint(latest).unwrap();
+        let store = SaveStore::with_backend(memory);
+        let loaded = block_on(store.load_async::<SaveSnapshot>(&config.slot)).unwrap();
+        assert_eq!(loaded.value, Some(latest));
+        assert_eq!(slot.status(), &SaveSlotStatus::Ready);
+        assert_eq!(loaded.revision, slot.last_receipt().map(|r| r.revision));
+        assert_eq!(loaded.revision.unwrap().revision, 2);
+    }
+
+    #[test]
+    fn progress_preserves_an_invalid_revision_until_a_remote_writer_repairs_it() {
+        #[derive(Component, Schema)]
+        #[schema(id = "night-relay.WrongProgressSchema", version = 1)]
+        struct WrongSchema {
+            label: String,
+        }
+
+        let backend = MemorySaveBackend::default();
+        let config = progress_config("progress").unwrap();
+        let store = SaveStore::with_backend(backend.clone());
+        let key = config.slot.as_str();
+        store
+            .save(
+                key,
+                &SaveSnapshot {
+                    sector_one_best_ms: Some(6_000),
+                    sector_two_best_ms: None,
+                },
+            )
+            .unwrap();
+        let mut slot =
+            ManagedSaveSlot::with_store(config.clone(), SaveStore::with_backend(backend));
+        let invalid = WrongSchema {
+            label: "invalid".into(),
+        };
+        store.save(key, &invalid).unwrap();
+        let corrupt = store.save(key, &invalid).unwrap();
+        let edited = SaveSnapshot {
+            sector_one_best_ms: Some(4_500),
+            sector_two_best_ms: None,
+        };
+        assert!(slot.checkpoint(edited).is_err());
+        slot.poll(Duration::from_secs(1));
+        assert!(matches!(slot.status(), SaveSlotStatus::Error(_)));
+        assert!(slot.last_receipt().is_none());
+        assert_eq!(
+            block_on(store.load_async::<WrongSchema>(&config.slot))
+                .unwrap()
+                .revision,
+            Some(corrupt.revision)
+        );
+        let repaired = SaveSnapshot {
+            sector_one_best_ms: Some(5_500),
+            sector_two_best_ms: Some(8_100),
+        };
+        let receipt = store.save(key, &repaired).unwrap();
+        slot.poll(Duration::from_secs(1));
+        assert_eq!(slot.status(), &SaveSlotStatus::Ready);
+        assert_eq!(slot.snapshot(), Some(&edited.merged(repaired)));
+        assert_eq!(
+            slot.last_receipt().unwrap().revision.revision,
+            receipt.revision.revision + 1
+        );
+    }
+
+    #[test]
+    fn progress_skips_an_extra_commit_when_the_remote_snapshot_has_better_times() {
+        let backend = MemorySaveBackend::default();
+        let config = progress_config("progress").unwrap();
+        let store = SaveStore::with_backend(backend.clone());
+        let key = config.slot.as_str();
+        let baseline = SaveSnapshot {
+            sector_one_best_ms: Some(6_000),
+            sector_two_best_ms: Some(9_000),
+        };
+        store.save(key, &baseline).unwrap();
+        let mut slot =
+            ManagedSaveSlot::with_store(config.clone(), SaveStore::with_backend(backend));
+        let better = SaveSnapshot {
+            sector_one_best_ms: Some(4_000),
+            sector_two_best_ms: Some(7_000),
+        };
+        let remote = store.save(key, &better).unwrap();
+        slot.checkpoint(SaveSnapshot {
+            sector_one_best_ms: Some(5_000),
+            ..baseline
+        })
+        .unwrap();
+        assert_eq!(slot.status(), &SaveSlotStatus::Ready);
+        assert_eq!(slot.snapshot(), Some(&better));
+        assert!(slot.last_receipt().is_none());
+        assert_eq!(
+            block_on(store.load_async::<SaveSnapshot>(&config.slot))
+                .unwrap()
+                .revision,
+            Some(remote.revision)
+        );
     }
 }

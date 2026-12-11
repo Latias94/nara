@@ -59,10 +59,10 @@ fn capture_archive(
     .into_iter()
     .chain(settings.iter().map(OsString::from))
     .collect();
-    let Command::Capture(options) = args::parse(arguments).unwrap() else {
+    let Command::Capture(options, out) = args::parse(arguments).unwrap() else {
         panic!("expected capture options");
     };
-    capture::run(&options)
+    capture::run(&options, &out)
 }
 
 #[test]
@@ -366,10 +366,10 @@ fn captures_multiple_cameras_with_aovs_and_visual_probes() {
         .map(OsString::from),
     )
     .collect();
-    let Command::Capture(options) = args::parse(args).unwrap() else {
+    let Command::Capture(options, out) = args::parse(args).unwrap() else {
         panic!("expected capture");
     };
-    let report = capture::run(&options)
+    let report = capture::run(&options, &out)
         .unwrap_or_else(|error| crate::failure(error.code(), &error.to_string()));
     if export.is_some() {
         let file = fs::File::create(folder.join("report.json")).unwrap();
@@ -489,7 +489,7 @@ fn captures_multiple_cameras_with_aovs_and_visual_probes() {
         OsString::from("--archive"),
         options.archive.as_os_str().to_owned(),
         "--out".into(),
-        options.out.as_os_str().to_owned(),
+        out.as_os_str().to_owned(),
     ]
     .into_iter()
     .chain(
@@ -510,10 +510,10 @@ fn captures_multiple_cameras_with_aovs_and_visual_probes() {
         .map(OsString::from),
     )
     .collect();
-    let Command::Capture(flat) = args::parse(args).unwrap() else {
+    let Command::Capture(flat, flat_out) = args::parse(args).unwrap() else {
         panic!("expected capture");
     };
-    let flat = capture::run(&flat).unwrap();
+    let flat = capture::run(&flat, &flat_out).unwrap();
     assert!(flat.ok);
     let flat = serde_json::to_value(flat).unwrap();
     assert_eq!(flat["out"], evidence.primary.out);

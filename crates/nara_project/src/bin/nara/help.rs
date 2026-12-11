@@ -1,0 +1,118 @@
+pub(super) fn subcommand(name: &str) -> Option<&'static str> {
+    Some(match name {
+        "new" => "Create a desktop-ready 2D or 3D starter from a Nara checkout.
+
+Usage: nara new <destination> --nara-checkout <path> [--template <2d|3d>] [--package <name>]
+
+The package name defaults to the destination's directory name. The template defaults to 2d.
+Example: nara new beacon --nara-checkout ../nara --template 3d
+",
+        "check" => "Validate the project manifest, asset sidecars, and delivery roots.
+
+Usage: nara check [project] [--fix-sidecars] [--json]
+
+The project defaults to the current directory. --fix-sidecars creates missing sidecars.
+Example: nara check --json
+",
+        "inspect" => "Read project, asset, scene, spatial, and component data.
+
+Usage: nara inspect [project] [--scene <path|uuid> | --asset <path|uuid> | --schema-example <type>] [--json]
+       nara inspect [project] [--scene <path|uuid>] (--spatial-digest | --spatial-query <json-or-path>)
+
+With no selector, returns project metadata and the asset inventory. Spatial reports use JSON.
+Example: nara inspect --scene main.scene.ron --spatial-digest
+",
+        "schema" => "Read the cached component schemas, or build and run nara_schema to refresh them.
+
+Usage: nara schema [project] [--trusted]
+
+Example: nara schema --trusted
+",
+        "play" => "Build and run the default or selected game binary with the project's Cargo defaults.
+
+Usage: nara play [project] --trusted [--bin <name>] [--features <list>] [--release] [-- <game args>]
+
+Example: nara play --trusted --features desktop -- --fullscreen
+",
+        "dev" => "Build and run the project from source assets in its own directory.
+
+Usage: nara dev [project] --trusted [--bin <name>] [--features <list>] [--release] [-- <game args>]
+
+Requires the project's source Cargo feature. Enables desktop and hot-reload when defined.
+This command executes local project code. Press Ctrl+C to stop the game.
+Example: nara dev ../beacon --trusted --features debug-tools
+",
+        "replay" => "Compare deterministic replay logs or run a project against a recorded log.
+
+Usage: nara replay compare <expected.json> <actual.json> [options]
+       nara replay run [project] --trusted --log <expected.json> [options] [-- <game args>]
+
+Comparison options: --tier <bit-exact|tolerance>, --tolerance <name=eps>,
+--default-tolerance <eps>, --event-tick-window <ticks>, --json.
+Run options: --bin <name>, --features <list>, --release, or --wasm <module.wasm>.
+Wasm replay requires Node.js and matching wasm-bindgen tooling.
+Example: nara replay run --trusted --log replay.json --bin headless
+",
+        "verify" => "Run static scene, gameplay, performance, or runtime budget checks.
+
+Usage: nara verify [project] [--suite <static|gameplay|perf|all|budget>] [--scene <path|uuid>] [--json]
+       nara verify [project] --budget [--budget-report <snapshot-or-trace.json> | --trusted --helper <path>]
+
+Gameplay uses --log <expected.json> or replay.json in the project directory.
+Perf limits: --max-entities, --max-assets, --max-source-bytes, --max-archive-bytes,
+--max-cooked-products, --max-draw-calls, --max-frame-ns, --baseline-draw-calls.
+Runtime budget limits: --max-vram-mb, --max-steady-gpu-allocs, --max-frame-p95-ms,
+--max-entities, --max-resident-assets. --budget-file <json|ron> overrides [verify.budget].
+--trace-out <path> writes an annotated trace. Use --trusted to run project code or a helper.
+Example: nara verify --budget --budget-report budget.json --max-entities 250
+",
+        "mcp" => "Serve project tools over newline-delimited MCP JSON-RPC on stdin and stdout.
+
+Usage: nara mcp serve [project] [--trusted] [--editor-ipc]
+
+--trusted enables tools that can run project code or publish assets. --editor-ipc also enables
+private editor tools and requires --trusted.
+Example: nara mcp serve
+",
+        #[cfg(feature = "delivery")]
+        "cook" => "Cook runtime assets into .nara/game.npak and publish the segmented asset manifest.
+
+Usage: nara cook [project] [--trusted] [--json]
+
+--trusted permits Schema refresh and creation of missing sidecars. Otherwise Cook reads
+the existing schemas and sidecars.
+Example: nara cook --trusted
+",
+        #[cfg(feature = "delivery")]
+        "export" => "Build a release executable or static WebGPU site in a new output directory.
+
+Usage: nara export [project] --out <directory> --trusted [--target <host|web>] [--force] [--json]
+
+The target defaults to host. Builds use the delivery features with Cargo defaults disabled.
+--force reimports all sources without using the incremental import cache.
+Example: nara export --target web --out dist-web --trusted --force
+",
+        #[cfg(feature = "delivery")]
+        "shot" => "Capture a cooked scene through the version-matched GPU helper.
+
+Usage: nara shot [project] --out <image.png> [--scene <path|uuid>] [--archive <file> | --cook [--trusted]]
+       [--helper <path>] [--timeout-secs <seconds>] [--json]
+
+Capture options: --width, --height, --steps, --frames, --fixed-dt-ms, --camera-2d, --camera-3d,
+--camera, --default-light, --backend, --color-conversion. Repeat --camera, --aov, or --probe
+to capture several views or layers. --compare and its tolerance flags compare a baseline PNG.
+Example: nara shot --scene main.scene.ron --out shot.png --cook --trusted
+",
+        #[cfg(feature = "delivery")]
+        "bake-lighting" => "Bake diffuse lighting from Cook into authored scene copies.
+
+Usage: nara bake-lighting [--project <dir>] [--scene <path|uuid>] [--samples <n>] [--bounces <n>]
+       [--atlas-size <n>] [--output-dir <dir>] [--include-direct] [--dry-run] [--json]
+
+Outputs default to <assets>/baked-lighting. --dry-run computes coverage without writing files.
+--include-direct transfers supported static lights to the bake and removes them from the copy.
+Example: nara bake-lighting --scene main.scene.ron --dry-run --json
+",
+        _ => return None,
+    })
+}

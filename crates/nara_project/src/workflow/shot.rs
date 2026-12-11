@@ -21,7 +21,7 @@ use super::{
     delivery::{cook_capture_archive, open_project_archive, project_archive},
     diagnostics::{Diagnostic, DiagnosticSeverity, collect_build_diagnostics, diagnostics_ok},
     inspect::resolve_shot_scene,
-    read_project_manifest,
+    read_manifest_config,
 };
 use crate::play::{
     BuildEvent, OutputLine, ProjectTrust, capture_stdout_with_timeout, program_path,
@@ -88,7 +88,7 @@ pub fn capture_project(
             .map(|path| absolute(path, "invalid_reference"))
             .transpose()?;
         let manifest =
-            read_project_manifest(project).map_err(|error| vec![Diagnostic::from(&error)])?;
+            read_manifest_config(project).map_err(|error| vec![Diagnostic::from(&error)])?;
         let scene = resolve_shot_scene(
             project,
             &manifest,
@@ -494,7 +494,8 @@ mod tests {
 
         let mut source = archive(b"valid payload");
         let budget = source.metadata().unwrap().len();
-        source.seek(SeekFrom::End(-1)).unwrap();
+        // The last byte of the TOC row precedes the four-byte empty path index.
+        source.seek(SeekFrom::End(-5)).unwrap();
         source.write_all(&[0xff]).unwrap();
         assert!(matches!(
             validate_snapshot_source(&source, budget),

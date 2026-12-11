@@ -13,22 +13,28 @@ resolver = "3"
 name = "game_components"
 
 [features]
-default = ["source", "schema"]
+default = ["desktop", "source", "schema"]
 source = [
     "nara/scene-cook",
     "nara/asset-image-import",
     "nara/asset-cook",
     "nara/asset-watch",
-    "nara/audio",
+    "nara/audio-authoring",
+    "nara/shader-authoring",
     "dep:nara_project",
 ]
-schema = ["nara/serde"]
+schema = ["nara/serde", "nara/scene-cooked"]
+editor-play = ["desktop", "source", "nara/supervised-play"]
 desktop = [
     "nara/asset-cooked",
     "nara/scene-cooked",
     "nara/presentation-2d",
+    "nara/physics-2d",
     "nara/desktop-winit",
     "nara/gamepad",
+    "nara/audio-device",
+    "nara/presentation-ui",
+    "nara/web-save",
     "nara/render-wgpu",
 ]
 

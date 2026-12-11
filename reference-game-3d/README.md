@@ -46,7 +46,7 @@ from the project.
 ## Export and verify
 
 ```text
-cargo run --locked -p nara_project --features baozi-importer -- export reference-game-3d --out relay-vault-dist --trusted
+cargo run --locked -p nara_project -- export reference-game-3d --out relay-vault-dist --trusted
 ```
 
 Run `relay-vault` (`relay-vault.exe` on Windows) from the export directory. The binary loads
@@ -54,8 +54,9 @@ Run `relay-vault` (`relay-vault.exe` on Windows) from the export directory. The 
 
 For WebGPU, add `--target web` to the export command and serve the output over HTTPS or localhost.
 The browser fetches `assets.manifest` (`NMAN` v1), then streams the content-addressed boot pack
-containing the initial scene and the HUD and terminal as cooked UI documents (`NUID`). The game
-requests the remaining startup products by ID and fetches the idle music segment separately.
+containing the initial scene and the roots in `[delivery].boot_assets`. Those roots include the
+pilot model, cooked UI documents (`NUID`), navigation, audio cues, and both music streams. The
+desktop archive carries the same explicit startup asset list.
 Plain HTTP GET works without Range support or cross-origin isolation.
 
 - `--verify-replay` records the complete fixed-step route and verifies it in a fresh simulation.

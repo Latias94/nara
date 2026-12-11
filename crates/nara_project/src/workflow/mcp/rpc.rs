@@ -10,7 +10,7 @@ use super::{
 
 const MAX_REQUEST_BYTES: usize = 4 * 1024 * 1024;
 const MAX_ID_BYTES: usize = 256;
-const MAX_RESPONSE_BYTES: usize = 24_576;
+const MAX_RESPONSE_BYTES: usize = 262_144;
 
 /// Reads one message while retaining at most one bounded request and recovering at the next LF.
 pub(super) fn read_line(input: &mut impl BufRead, line: &mut Vec<u8>) -> io::Result<Option<bool>> {
@@ -122,23 +122,18 @@ pub(super) fn send_tool(
     tool: Tool,
     result: &ToolOutput,
 ) -> io::Result<()> {
-    let encoded = Encoded::json(&result.value)?;
-    let total_bytes = encoded.total_bytes;
-    if encoded.fits() {
-        let reply = encode_tool(id, result.ok, &result.value, encoded.into_text()?)?;
-        if reply.fits() {
-            return reply.send(output);
-        }
+    let text = result.summary(tool);
+    let reply = encode_tool(id, result.ok, &result.value, &text)?;
+    if reply.fits() {
+        return reply.send(output);
     }
+    let total_bytes = reply.total_bytes;
     let hint = tool.narrowing_hint();
     let summary = result.truncated(total_bytes, hint);
-    // Apply the same ceiling after escaping and duplicating the summary for MCP clients.
-    let summary_json = Encoded::json(&summary)?;
-    if summary_json.fits() {
-        let reply = encode_tool(id, result.ok, &summary, summary_json.into_text()?)?;
-        if reply.fits() {
-            return reply.send(output);
-        }
+    let text = format!("{text} The structured report exceeded the response limit. {hint}");
+    let reply = encode_tool(id, result.ok, &summary, &text)?;
+    if reply.fits() {
+        return reply.send(output);
     }
     let minimal = json!({
         "schema_version": DIAGNOSTICS_SCHEMA_VERSION,
@@ -150,21 +145,20 @@ pub(super) fn send_tool(
             "mcp", "The full report exceeded the MCP response limit.",
         )],
     });
-    let text = serde_json::to_string(&minimal)?;
-    encode_tool(id, result.ok, &minimal, text)?.send(output)
+    encode_tool(id, result.ok, &minimal, &text)?.send(output)
 }
 
-fn encode_tool(id: &Value, ok: bool, value: &Value, text: String) -> io::Result<Encoded> {
+fn encode_tool(id: &Value, ok: bool, value: &Value, text: &str) -> io::Result<Encoded> {
     #[derive(Serialize)]
-    struct Content {
+    struct Content<'a> {
         r#type: &'static str,
-        text: String,
+        text: &'a str,
     }
 
     #[derive(Serialize)]
     #[serde(rename_all = "camelCase")]
     struct ResultBody<'a> {
-        content: [Content; 1],
+        content: [Content<'a>; 1],
         structured_content: &'a Value,
         is_error: bool,
     }
@@ -199,10 +193,6 @@ impl Encoded {
 
     fn fits(&self) -> bool {
         self.total_bytes < MAX_RESPONSE_BYTES
-    }
-
-    fn into_text(self) -> io::Result<String> {
-        String::from_utf8(self.bytes).map_err(io::Error::other)
     }
 
     fn send(self, output: &mut impl Write) -> io::Result<()> {

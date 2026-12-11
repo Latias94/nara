@@ -21,12 +21,13 @@ mod starter;
 pub mod verify;
 
 pub use crate::play::ProjectTrust;
+use check::read_manifest_config;
 pub use check::{
     CargoPackage, CheckOptions, ProjectCheckError, check_project, check_project_with_options,
     read_project_manifest,
 };
 #[cfg(feature = "delivery")]
-pub use preview::project_preview_importers;
+pub use preview::{project_preview_importers, project_scene_schemas};
 pub use schema::{
     SCHEMA_BINARY, SCHEMA_CACHE_PATH, SchemaCacheError, builtin_subsystem_schemas,
     read_schema_cache, refresh_schema, refresh_schema_interruptible,

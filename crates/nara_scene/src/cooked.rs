@@ -746,3 +746,5 @@ fn cooked_cameras_use_builtin_native_registration_and_require_a_transform() {
         );
     }
 }
+#[cfg(any(feature = "cook", all(feature = "runtime", any(unix, windows))))]
+pub mod boot;

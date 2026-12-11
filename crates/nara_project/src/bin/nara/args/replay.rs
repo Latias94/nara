@@ -8,12 +8,13 @@ use nara_project::workflow::{
     replay::{ReplayRunOptions, ReplayTolerancePolicy, ReplayVerification},
 };
 
-use super::{Command, push_features, text_arg, unknown_option, value_path};
+use super::{Command, project_arg, push_features, text_arg, unknown_option, value_path};
 
 pub(super) fn parse_replay(
     project: PathBuf,
-    mut arguments: impl Iterator<Item = OsString>,
+    arguments: impl Iterator<Item = OsString>,
 ) -> Result<Command, String> {
+    let mut arguments = arguments.peekable();
     let mut rules = ReplayRules::default();
     let mut json = false;
     if project.as_os_str() == "compare" {
@@ -34,7 +35,7 @@ pub(super) fn parse_replay(
         });
     }
     let project = if project.as_os_str() == "run" {
-        value_path(&mut arguments, "project directory")?
+        project_arg(&mut arguments)
     } else {
         project
     };

@@ -75,9 +75,31 @@ pub use runtime::{
     instantiate_scene_asset_sync, instantiate_scene_sync, register_scene_dependency_validator,
     switch_scene_asset_sync, switch_scene_asset_sync_with_options, switch_scene_sync,
 };
+#[cfg(all(feature = "hot-reload", any(unix, windows)))]
+pub use runtime::{SceneHotReloadEvent, SceneHotReloadPlugin};
 #[cfg(feature = "runtime")]
 pub use runtime::{SchemaPropertyError, SchemaPropertyOps, SchemaPropertyValues};
 pub use spatial::{SPATIAL_PLUGIN_ID, SpatialPlugin, SpatialSet, Visibility};
+
+/// Common scene, hierarchy, and spatial APIs for the enabled scene features.
+pub mod prelude {
+    #[cfg(feature = "authoring")]
+    pub use crate::authoring::{SceneDocument, SceneEntity};
+    #[cfg(feature = "cooked")]
+    pub use crate::cooked::{CookedRegistry, CookedScene};
+    pub use crate::spatial::{
+        GlobalTransform2d, GlobalTransform3d, Spatial3dPlugin, SpatialPlugin, Transform2d,
+        Transform3d,
+    };
+    pub use crate::{DespawnAfter, Name, Tags, Visibility};
+    #[cfg(feature = "runtime")]
+    pub use crate::{
+        PrefabAsset, RegisterSceneComponent, SceneAsset, SceneError, SceneEvent, SceneInstanceId,
+        SceneManager, SceneMember, ScenePlugin, switch_scene_sync,
+    };
+    #[cfg(all(feature = "hot-reload", any(unix, windows)))]
+    pub use crate::{SceneHotReloadEvent, SceneHotReloadPlugin};
+}
 
 /// Registers a built-in with the reflection catalog and any installed native scene registry.
 #[cfg(feature = "runtime")]

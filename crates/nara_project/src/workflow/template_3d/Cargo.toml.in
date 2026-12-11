@@ -13,16 +13,18 @@ resolver = "3"
 name = "game_components"
 
 [features]
-default = ["source", "schema"]
+default = ["desktop", "source", "schema"]
 source = [
     "nara/scene-cook",
     "nara/asset-cook",
+    "nara/asset-image-import",
     "nara/asset-watch",
-    "nara/audio",
+    "nara/audio-authoring",
+    "nara/shader-authoring",
     "dep:nara_project",
 ]
-schema = ["nara/serde"]
-editor-play = ["desktop", "source", "nara/asset-cook", "nara/shader-authoring", "nara/supervised-play"]
+schema = ["nara/serde", "nara/scene-cooked"]
+editor-play = ["desktop", "source", "nara/supervised-play"]
 desktop = [
     "nara/asset-cooked",
     "nara/scene-cooked",
@@ -30,13 +32,16 @@ desktop = [
     "nara/physics-3d",
     "nara/desktop-winit",
     "nara/gamepad",
+    "nara/audio-device",
+    "nara/presentation-ui",
+    "nara/web-save",
 ]
 
 [dependencies]
 nara = {{ path = {checkout}, default-features = false, features = ["runtime-core"] }}
 
 [target.'cfg(any(target_os = "linux", target_os = "macos", windows))'.dependencies]
-nara_project = {{ path = {project_path}, default-features = false, features = ["delivery"], optional = true }}
+nara_project = {{ path = {project_path}, default-features = false, features = ["baozi-importer"], optional = true }}
 
 [target.'cfg(any(unix, windows))'.dev-dependencies]
 tempfile = "3.27"

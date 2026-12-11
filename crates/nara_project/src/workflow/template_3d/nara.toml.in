@@ -6,4 +6,4 @@ version = "0.1.0"
 play = "snapshot"
 
 [delivery]
-scenes = ["{scene_asset}"]
+scenes = ["main.scene.ron"]

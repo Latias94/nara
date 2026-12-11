@@ -232,6 +232,8 @@ fn instantiate_prefab_asset(
         Activation {
             instance,
             scene_id: prefab_id,
+            #[cfg(all(feature = "hot-reload", any(unix, windows)))]
+            scene_digest: None,
             parent: options.parent,
             kind: ActivationKind::Additive,
             preload: None,

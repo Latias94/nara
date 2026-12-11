@@ -21,7 +21,7 @@ Linux builds require the [desktop audio and gamepad build dependencies](../READM
 
 ```sh
 cd reference-game
-cargo run --features desktop
+cargo run --features desktop,hot-reload
 ```
 
 Add `-- --verify-first-present` to exit successfully after the primary window presents a frame with
@@ -30,8 +30,8 @@ both world sprites and HUD glyphs. The probe requests exit if that evidence has 
 Use `-- --verify-gameplay` to fly the packaged arena's route to the first power cell and wait
 for the resulting HUD to present before exiting.
 
-The default `hot-reload` feature enables the development `source` feature. For source loading
-without a watcher, use `--no-default-features --features source,desktop`. Development launchers
+The `hot-reload` feature enables the development `source` feature. For source loading without a
+watcher, use `--features source,desktop`. Development launchers
 can set `NARA_PROJECT_ROOT` to a project directory containing `nara.toml` and `assets` when they
 cannot set the process working directory. Launches from the repository root also find its checked
 `reference-game` child directory.
@@ -149,7 +149,7 @@ Sector 2 clear after restarting from saved progress in a temporary directory.
 
 ```sh
 cd reference-game
-cargo run --features simulation --bin headless -- --stress 8
+cargo run --features simulation,source --bin headless -- --stress 8
 ```
 
 ## Project CLI
@@ -159,7 +159,7 @@ Run these from the repository root with the Nara CLI on `PATH`.
 ```sh
 nara check reference-game
 nara schema reference-game --trusted
-nara play reference-game --trusted
+nara dev reference-game --trusted
 nara play reference-game --trusted --bin headless -- --stress 8
 ```
 

@@ -59,11 +59,11 @@ windows-sys = { workspace = true, optional = true, features = [
 ] }
 
 [features]
-default = ["delivery", "replay"]
+default = ["baozi-importer"]
 baozi-importer = ["delivery", "dep:nara_import_baozi"]
 replay = ["workflow", "dep:nara_input", "dep:tempfile", "ctrlc/termination"]
 delivery = [
-    "workflow",
+    "replay",
     "dep:blake3",
     "dep:brotli",
     "dep:flate2",

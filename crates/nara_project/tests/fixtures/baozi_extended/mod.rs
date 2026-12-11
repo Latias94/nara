@@ -168,7 +168,10 @@ path = "src/main.rs"
     let report = export_project_for_target(
         &root,
         &output,
-        ExportTarget::Host,
+        nara_project::workflow::delivery::ExportOptions {
+            target: ExportTarget::Host,
+            ..Default::default()
+        },
         ProjectTrust::Trusted,
         || false,
         |event| eprintln!("{event:?}"),

@@ -1,7 +1,20 @@
 # Your first 3D game
 
-Start with [Relay Vault](../../reference-game-3d/README.md) for a complete 3D game, or use the
-[PBR demo](../../examples/pbr_demo.rs) for a smaller rendering example. Use Rust 1.97.1 or newer.
+The 3D starter builds a spinning beacon from a RON scene, a prefab, and a Rust component. Use
+Rust 1.97.1 or newer. Generate it from the engine checkout.
+
+```text
+cargo install --locked --path crates/nara_project --bin nara
+nara new ../beacon --template 3d --nara-checkout .
+cd ../beacon
+nara check
+nara dev --trusted
+```
+
+`cargo run` uses the same source-mode defaults. Change `game.Turntable.radians_per_second` in
+`assets/main.scene.ron` and relaunch. The starter uses a shared `register_game_components` function
+for the game and `nara schema --trusted`. Enable `editor-play` for the editor to launch a snapshot
+of the current scene. [Native editor guide](native-editor.md)
 
 ## Launch a 3D scene
 
@@ -53,21 +66,24 @@ cubemap faces to the camera's `EnvironmentMap` to light and reflect the scene.
 ## Import a model and ship it
 
 Place a `.glb` under your project's `assets` directory. Register it in `model.glb.meta` with a
-stable UUID. Reference the same UUID from your scene or its `[delivery]` roots in `nara.toml`.
+stable UUID. Use its UUID in a `ModelScene3dSource` component. `[delivery]` roots in `nara.toml` can also use
+paths such as `model.glb`. `nara check --fix-sidecars` can create a default Baozi sidecar.
 
 ```ron
 AssetMeta(id: "90c89863-4739-4c7b-b84d-36028a063298", importer: "nara.baozi", settings: ())
 ```
 
-Cook and export from the engine checkout. Choose a new export directory. Use `--trusted` for a
-project whose Cargo and Rust code you trust to run.
+Cook and export from the game directory. Baozi is available in the standard CLI and the 3D
+starter source build. Use `--trusted` to let Cargo run the project's schema exporter.
 
 ```text
-cargo run --locked -p nara_project --features baozi-importer -- cook ../my-game --trusted
-cargo run --locked -p nara_project --features baozi-importer -- export ../my-game --out ../my-game-dist --trusted
+nara inspect --asset model.glb --json
+nara cook --trusted
+nara export --out ../beacon-desktop --trusted
 ```
 
-Mount `.nara/game.npak` with `RuntimeAssetSource::from_npak` and install the cooked loaders.
+Mount `.nara/game.npak` with `nara::scene::cooked::boot::open_scene_archive` to prefetch boot assets.
+Install the cooked loaders in the app.
 Load the primary `ModelAsset` by UUID and attach `ModelScene3d` to spawn its mesh parts and rig.
 The spawned model exposes its cooked clips through `ModelAnimations::named`. Relay Vault's
 [pilot setup](../../reference-game-3d/src/pilot.rs) shows the skinned hierarchy and its graph.
@@ -75,7 +91,14 @@ The spawned model exposes its cooked clips through `ModelAnimations::named`. Rel
 Keep `game.npak` alongside the exported executable. The archive holds runtime products and their
 dependencies. Cook keys the import cache by host platform and lets an importer use that platform
 when generating a product. Stock model products include a CPU upload fallback for GPUs without
-BC texture support. Export builds a native release executable for the current host.
+BC texture support. Add `--target web` to export a static WebGPU bundle. Use `[delivery].boot_assets`
+for music, menus, and other assets you load during startup. Relay Vault cooks and preloads Vorbis
+and Opus from the boot pack. [Relay Vault](../../reference-game-3d/README.md)
+
+To bake a 3D navigation surface, place a `.nav.ron` recipe in the asset directory and list it in
+`[delivery].assets` or `boot_assets`. Cook emits the NNAV product. With `nav-3d`, load it as
+`NavMeshAsset`, query a path through `NavMeshQuery`, and set the route on a `NavAgent3d`.
+[Relay Vault navigation recipe](../../reference-game-3d/assets/vault.nav.ron)
 
 ## Animate a rig and morph targets
 

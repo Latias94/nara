@@ -23,7 +23,7 @@ use nara_project::play::BuildEvent;
 use nara_project::workflow::{
     ProjectTrust,
     delivery::{
-        ExportTarget, cook_project_with_importers, default_importers,
+        ExportOptions, cook_project_with_importers, default_importers,
         export_project_for_target_with_importers,
     },
 };
@@ -70,7 +70,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         let report = export_project_for_target_with_importers(
             project.path(),
             &destination,
-            ExportTarget::Host,
+            ExportOptions::default(),
             ProjectTrust::Trusted,
             importers,
             || false,

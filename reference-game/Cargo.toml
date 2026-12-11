@@ -12,17 +12,19 @@ publish = false
 resolver = "3"
 
 [features]
-default = ["hot-reload", "schema"]
+default = ["schema"]
+web = ["desktop"]
 schema = ["nara/serde", "nara/scene-cooked", "nara/audio"]
 source = [
     "dep:nara_asset",
+    "dep:nara_project",
     "nara/scene-cook",
     "nara/material-authoring",
     "nara/shader-wesl",
     "nara/asset-image-import",
 ]
-hot-reload = ["source", "nara_asset/hot-reload"]
-editor-play = ["desktop", "source", "nara/supervised-play"]
+hot-reload = ["source", "nara_asset/hot-reload", "nara_scene/hot-reload"]
+editor-play = ["desktop", "hot-reload", "nara/supervised-play"]
 simulation = ["nara/physics-2d", "nara/audio", "nara/save", "nara/replay"]
 replay-probe = ["desktop", "nara/serde"]
 desktop = [
@@ -42,6 +44,10 @@ desktop = [
 [dependencies]
 nara = { path = "..", default-features = false, features = ["runtime-core"] }
 nara_asset = { path = "../crates/nara_asset", default-features = false, optional = true }
+
+[target.'cfg(any(unix, windows))'.dependencies]
+nara_project = { path = "../crates/nara_project", default-features = false, features = ["delivery"], optional = true }
+nara_scene = { path = "../crates/nara_scene", optional = true }
 
 [dev-dependencies]
 nara = { path = "..", default-features = false, features = ["scene-cook"] }

@@ -8,10 +8,10 @@ use std::{
 };
 
 use nara_asset::{
-    AssetProductRef, NpakEntryKind,
+    AssetProductRef,
     cooked::{
         ASSET_BUILD_MANIFEST, AssetBuildManifest, AssetSegmentDescriptor, AssetSegmentProduct,
-        NpakInput, SegmentId, write_npak,
+        NpakInput, SegmentId, write_npak_with_paths,
     },
     source::{SourceDirectory, StagedSourceFile},
 };
@@ -33,36 +33,34 @@ struct Grouping<'a> {
 }
 
 impl<'a> Grouping<'a> {
-    fn new(pack: &'a Pack, scenes: &[AssetId], declared: &[AssetId]) -> Self {
+    fn boot(pack: &'a Pack, scenes: &[AssetId], boot_assets: &[AssetId]) -> Self {
         let mut groups = Self {
             pack,
             sources: BTreeMap::new(),
             index: BTreeMap::new(),
             groups: Vec::new(),
         };
-        for &key in pack.products.keys() {
-            groups.sources.entry(key.source_id()).or_default().push(key);
-        }
-        let mut boot = declared
+        let mut boot = boot_assets
             .iter()
             .copied()
             .map(AssetProductRef::primary)
-            .filter(|key| {
-                matches!(
-                    pack.products[key].kind,
-                    NpakEntryKind::Font | NpakEntryKind::FretBundle | NpakEntryKind::FretAtlas
-                )
-            })
             .collect::<Vec<_>>();
         boot.extend(scenes.first().copied().map(AssetProductRef::primary));
         groups.group(boot, true);
-        for &scene in scenes.iter().skip(1) {
-            groups.group(vec![AssetProductRef::primary(scene)], false);
-        }
-        for key in pack.products.keys() {
-            groups.group(vec![*key], false);
-        }
         groups
+    }
+
+    fn complete(mut self, scenes: &[AssetId]) -> Self {
+        for &key in self.pack.products.keys() {
+            self.sources.entry(key.source_id()).or_default().push(key);
+        }
+        for &scene in scenes.iter().skip(1) {
+            self.group(vec![AssetProductRef::primary(scene)], false);
+        }
+        for key in self.pack.products.keys() {
+            self.group(vec![*key], false);
+        }
+        self
     }
 
     fn group(&mut self, mut pending: Vec<AssetProductRef>, boot: bool) {
@@ -86,6 +84,10 @@ impl<'a> Grouping<'a> {
             self.groups.push(members);
         }
     }
+}
+
+pub(super) fn boot_products(pack: &Pack, boot_assets: &[AssetId]) -> Vec<AssetProductRef> {
+    Grouping::boot(pack, &[], boot_assets).groups.remove(0)
 }
 
 pub(super) struct PublishedPacks {
@@ -136,7 +138,7 @@ fn stage_pso<'a>(
 pub(super) fn export_web(
     pack: &Pack,
     scenes: &[AssetId],
-    declared: &[AssetId],
+    boot_assets: &[AssetId],
     output: &Path,
     stop: &mut impl FnMut() -> bool,
 ) -> Result<PublishedPacks, DeliveryError> {
@@ -144,7 +146,7 @@ pub(super) fn export_web(
     fs::create_dir(output.join("packs"))?;
     let root = SourceDirectory::open_root(output)?;
     let directory = root.open_dir("packs")?;
-    let packs = publish_packs(pack, scenes, declared, &directory, true, stop)?;
+    let packs = publish_packs(pack, scenes, boot_assets, &directory, true, stop)?;
     let mut manifest = packs.stage_manifest(&root, true)?;
     let pso = stage_pso(&root, pack, true)?;
     check_export_stop(stop)?;
@@ -159,7 +161,7 @@ pub(super) fn export_web(
 pub(super) fn cook(
     pack: &Pack,
     scenes: &[AssetId],
-    declared: &[AssetId],
+    boot_assets: &[AssetId],
     project: &Path,
     receipt: CookReceipt,
     stop: &mut impl FnMut() -> bool,
@@ -179,11 +181,11 @@ pub(super) fn cook(
     recover(&state)?;
     let directory = state.ensure_dir("packs")?;
     let mut archive = state.stage_file(false)?;
-    let bytes = write_archive(pack, archive.file())?;
+    let bytes = write_archive(pack, &boot_products(pack, boot_assets), archive.file())?;
     archive.file().rewind()?;
     let archive_hash = hash(archive.file())?;
     let receipt = receipt.stage(&state, bytes, archive_hash)?;
-    let packs = publish_packs(pack, scenes, declared, &directory, false, stop)?;
+    let packs = publish_packs(pack, scenes, boot_assets, &directory, false, stop)?;
     let manifest = packs.stage_manifest(&state, false)?;
     let [pso_json, pso_cooked] = stage_pso(&state, pack, false)?;
     check_stop(stop)?;
@@ -456,12 +458,12 @@ fn optional<T>(result: io::Result<T>) -> io::Result<Option<T>> {
 fn publish_packs(
     pack: &Pack,
     scenes: &[AssetId],
-    declared: &[AssetId],
+    boot_assets: &[AssetId],
     directory: &SourceDirectory,
     public: bool,
     stop: &mut impl FnMut() -> bool,
 ) -> Result<PublishedPacks, DeliveryError> {
-    let Grouping { index, groups, .. } = Grouping::new(pack, scenes, declared);
+    let Grouping { index, groups, .. } = Grouping::boot(pack, scenes, boot_assets).complete(scenes);
     let mut descriptors = Vec::new();
     let mut bytes = 0;
     for (position, members) in groups.iter().enumerate() {
@@ -483,7 +485,15 @@ fn publish_packs(
             })
             .collect::<Vec<_>>();
         let mut file = directory.stage_file(public)?;
-        write_npak(file.file(), &entries)?;
+        let paths = members
+            .iter()
+            .filter(|key| key.is_primary())
+            .filter_map(|key| {
+                let id = key.source_id();
+                Some((pack.paths.get(&id)?, id))
+            })
+            .collect::<Vec<_>>();
+        write_npak_with_paths(file.file(), &entries, &paths)?;
         file.file().rewind()?;
         let descriptor = AssetSegmentDescriptor {
             byte_len: file.file().metadata()?.len(),

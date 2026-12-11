@@ -1,22 +1,24 @@
-use std::{sync::Arc, time::Duration};
+use std::time::Duration;
 
 use nara::{
+    asset::NpakEntryKind,
     audio::{AudioError, AudioStreamFormat},
-    prelude::{AudioMixer, AudioStream, AudioStreamSettings},
+    prelude::{AudioMixer, AudioStream, AudioStreamSettings, RuntimeAssetSource},
 };
 
 pub(super) const IDLE_TRACK: &str = "0193f300-657f-7000-8000-000000000002";
 
-pub(super) fn decode_track(
-    bytes: impl Into<Arc<[u8]>>,
+pub(super) fn load_track(
+    source: &RuntimeAssetSource,
     id: &str,
     format: AudioStreamFormat,
-) -> Result<AudioStream, String> {
-    let stream = AudioStream::from_bytes(bytes).map_err(|error| error.to_string())?;
+) -> crate::GameResult<AudioStream> {
+    let bytes = source
+        .backend()
+        .read_asset(id.parse()?, Some(NpakEntryKind::Audio))?;
+    let stream = AudioStream::from_cooked(bytes)?;
     if stream.format() != format {
-        return Err(format!(
-            "Relay Vault track {id} must contain {format:?} audio"
-        ));
+        return Err(format!("Relay Vault track {id} must contain {format:?} audio").into());
     }
     Ok(stream)
 }
@@ -40,14 +42,25 @@ pub(super) fn crossfade(
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use super::*;
-    use nara::audio::PlaybackState;
+    use nara::{
+        asset::cooked::{NpakCompression, NpakInput, encode_npak},
+        audio::{PlaybackState, cook_audio},
+    };
 
     #[test]
     fn web_idle_track_starts_mixer_owned_vorbis_bgm() {
-        let idle = include_bytes!("../../assets/music-idle.ogg");
-        let charged = include_bytes!("../../assets/music-charged.opus");
-        let stream = decode_track(idle.as_slice(), IDLE_TRACK, AudioStreamFormat::Vorbis).unwrap();
-        assert!(decode_track(charged.as_slice(), IDLE_TRACK, AudioStreamFormat::Vorbis).is_err());
+        let idle = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/music-idle.ogg");
+        let audio = cook_audio(&std::fs::read(idle).unwrap()).unwrap();
+        let archive = encode_npak(&[NpakInput::new(
+            IDLE_TRACK.parse().unwrap(),
+            NpakEntryKind::Audio,
+            &audio,
+            NpakCompression::None,
+        )])
+        .unwrap();
+        let source = RuntimeAssetSource::from_npak_bytes(archive).unwrap();
+        let stream = load_track(&source, IDLE_TRACK, AudioStreamFormat::Vorbis).unwrap();
+        assert!(load_track(&source, IDLE_TRACK, AudioStreamFormat::Opus).is_err());
         assert!(!stream.duration().is_zero());
 
         let mut mixer = AudioMixer::mock().unwrap();
