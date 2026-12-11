@@ -82,12 +82,12 @@ fn starter_uses_the_checkout_winit_patch_and_a_code_first_manifest() {
     assert!(main.contains("RuntimeAssetSource::from_web_preload()?"));
 
     assert!(super::check_project(&project).unwrap().is_empty());
-    let manifest = super::read_project_manifest(&project).unwrap();
+    let manifest = super::read_manifest_config(&project).unwrap();
     assert_eq!(manifest.project.name, "my-game");
     assert_eq!(manifest.project.version, "0.1.0");
     assert_eq!(manifest.paths.assets, "assets");
     assert!(manifest.window.is_none());
-    assert_eq!(manifest.editor.play, EditorPlayMode::External);
+    assert_eq!(manifest.editor.play, EditorPlayMode::Snapshot);
     let delivery = manifest.delivery.unwrap();
     assert_eq!(delivery.scenes.len(), 1);
     assert!(delivery.web_features.is_none());
@@ -147,8 +147,11 @@ fn starters_generate_fresh_ids_and_resolve_their_own_assets() {
             );
             id
         });
-        let manifest = super::read_project_manifest(&project).unwrap();
-        assert_eq!(manifest.delivery.unwrap().scenes, [asset_ids[0]]);
+        let manifest = super::read_manifest_config(&project).unwrap();
+        assert_eq!(
+            manifest.delivery.unwrap().scenes[0].to_string(),
+            "main.scene.ron"
+        );
         let main = fs::read_to_string(project.join("src/main.rs")).unwrap();
         assert!(main.contains(&format!("const ENTRY_SCENE: &str = \"{}\";", asset_ids[0])));
         assert!(
@@ -164,9 +167,11 @@ fn starters_generate_fresh_ids_and_resolve_their_own_assets() {
 
             let scene = SceneDocument::read(project.join("assets/main.scene.ron")).unwrap();
             let prefab = SceneDocument::read(project.join("assets/sprite.prefab.ron")).unwrap();
-            for document in [&scene, &prefab] {
-                assert_eq!(document.entities.len(), 1);
-                for id in [document.id.as_uuid(), document.entities[0].id.as_uuid()] {
+            for (document, entity_count) in [(&scene, 2), (&prefab, 1)] {
+                assert_eq!(document.entities.len(), entity_count);
+                for id in std::iter::once(document.id.as_uuid())
+                    .chain(document.entities.iter().map(|entity| entity.id.as_uuid()))
+                {
                     assert_eq!(id.get_version_num(), 7);
                     assert!(generated.insert(id));
                 }
@@ -220,28 +225,24 @@ fn starter_3d_uses_the_checkout_winit_patch_and_a_code_first_manifest() {
             .map(|value| value.as_str().unwrap())
             .collect::<Vec<_>>()
     };
-    assert_eq!(features("default"), ["source", "schema"]);
+    assert_eq!(features("default"), ["desktop", "source", "schema"]);
     assert_eq!(
         features("source"),
         [
             "nara/scene-cook",
             "nara/asset-cook",
+            "nara/asset-image-import",
             "nara/asset-watch",
-            "nara/audio",
+            "nara/audio-authoring",
+            "nara/shader-authoring",
             "dep:nara_project"
         ]
     );
     assert_eq!(
         features("editor-play"),
-        [
-            "desktop",
-            "source",
-            "nara/asset-cook",
-            "nara/shader-authoring",
-            "nara/supervised-play"
-        ]
+        ["desktop", "source", "nara/supervised-play"]
     );
-    assert_eq!(features("schema"), ["nara/serde"]);
+    assert_eq!(features("schema"), ["nara/serde", "nara/scene-cooked"]);
     assert_eq!(
         features("desktop"),
         [
@@ -251,6 +252,9 @@ fn starter_3d_uses_the_checkout_winit_patch_and_a_code_first_manifest() {
             "nara/physics-3d",
             "nara/desktop-winit",
             "nara/gamepad",
+            "nara/audio-device",
+            "nara/presentation-ui",
+            "nara/web-save",
         ]
     );
 
@@ -265,10 +269,16 @@ fn starter_3d_uses_the_checkout_winit_patch_and_a_code_first_manifest() {
         assert!(main.contains(expected), "missing {expected}");
     }
     assert!(project.join("src/editor_play.rs").is_file());
+    let project_dependency = &cargo["target"]["cfg(any(target_os = \"linux\", target_os = \"macos\", windows))"]
+        ["dependencies"]["nara_project"];
+    assert_eq!(
+        project_dependency["features"][0].as_str(),
+        Some("baozi-importer")
+    );
     let schema = read("src/bin/nara_schema.rs");
     for expected in [
-        "DefaultPlugins::headless()",
-        "register_schema::<Turntable>",
+        "MinimalPlugins",
+        "register_game_components(&mut app)",
         "schema_json",
     ] {
         assert!(schema.contains(expected), "missing {expected}");
@@ -282,7 +292,7 @@ fn starter_3d_uses_the_checkout_winit_patch_and_a_code_first_manifest() {
     );
     assert_eq!(package.required_features(SCHEMA_BINARY), ["schema"]);
     assert!(super::check_project(&project).unwrap().is_empty());
-    let manifest = super::read_project_manifest(&project).unwrap();
+    let manifest = super::read_manifest_config(&project).unwrap();
     assert_eq!(manifest.project.name, "my-game");
     assert_eq!(manifest.project.version, "0.1.0");
     assert_eq!(manifest.paths.assets, "assets");
@@ -324,8 +334,11 @@ fn starter_3d_generates_fresh_ids_and_cooks_cleanly() {
             assert_eq!(record.source_kind(), &kind);
             AssetId::try_from(record.stable_id()).unwrap()
         });
-        let manifest = super::read_project_manifest(&project).unwrap();
-        assert_eq!(manifest.delivery.unwrap().scenes, [scene_asset]);
+        let manifest = super::read_manifest_config(&project).unwrap();
+        assert_eq!(
+            manifest.delivery.unwrap().scenes[0].to_string(),
+            "main.scene.ron"
+        );
         let main = fs::read_to_string(project.join("src/main.rs")).unwrap();
         assert!(main.contains(&format!("const ENTRY_SCENE: &str = \"{scene_asset}\";")));
 

@@ -35,6 +35,7 @@ const VALID_SHADER: &str = "fn material_fragment(sampled: vec4<f32>, tint: vec4<
 mod fret;
 mod image_links;
 mod nav;
+mod roots;
 mod targets;
 mod wesl;
 
@@ -1293,7 +1294,22 @@ fn packages_only_flattened_dependencies_and_caches_each_input_cut() {
     .unwrap();
     let moved = cook();
     assert_eq!((moved.cache_hits, moved.cache_misses), (4, 0));
-    assert_eq!(first_bytes, fs::read(&moved.archive).unwrap());
+    let moved_bytes = fs::read(&moved.archive).unwrap();
+    assert_ne!(first_bytes, moved_bytes);
+    let moved_pack = NpakArchive::from_bytes(moved_bytes.clone()).unwrap();
+    let path = |name| nara_asset::AssetSourcePath::new(name).unwrap();
+    assert_eq!(moved_pack.resolve_path(&path("pixel.png")), None);
+    assert_eq!(
+        moved_pack.resolve_path(&path("renamed.png")),
+        Some(PNG.parse().unwrap())
+    );
+    for entry in pack.entries() {
+        let key = entry.reference();
+        assert_eq!(
+            moved_pack.read_product(key).unwrap(),
+            pack.read_product(key).unwrap()
+        );
+    }
 
     let prefab = root.join("node.prefab.ron");
     let edited = fs::read_to_string(&prefab)
@@ -1303,7 +1319,7 @@ fn packages_only_flattened_dependencies_and_caches_each_input_cut() {
     let edited = cook();
     assert_eq!((edited.cache_hits, edited.cache_misses), (3, 1));
     let edited_bytes = fs::read(&edited.archive).unwrap();
-    assert_ne!(first_bytes, edited_bytes);
+    assert_ne!(moved_bytes, edited_bytes);
 
     fs::write(root.join("renamed.2d.wgsl"), "invalid WGSL").unwrap();
     let error = cook_project(temp.path(), ProjectTrust::Untrusted, || false, |_| {}).unwrap_err();
@@ -1803,7 +1819,10 @@ fn export_guards_destination_and_trust_before_running_cargo() {
         export_project_for_target(
             temp.path(),
             &output,
-            target,
+            crate::workflow::delivery::ExportOptions {
+                target,
+                ..Default::default()
+            },
             trust,
             || false,
             |_| panic!("unexpected build"),
@@ -1825,7 +1844,10 @@ fn export_guards_destination_and_trust_before_running_cargo() {
         export_project_for_target(
             temp.path(),
             &cancelled,
-            ExportTarget::Web,
+            crate::workflow::delivery::ExportOptions {
+                target: ExportTarget::Web,
+                ..Default::default()
+            },
             ProjectTrust::Trusted,
             || true,
             |_| panic!("unexpected build"),
@@ -1915,7 +1937,10 @@ fn web_export_rejects_invalid_static_configuration_before_running_tools() {
         let error = export_project_for_target(
             project,
             &output,
-            ExportTarget::Web,
+            crate::workflow::delivery::ExportOptions {
+                target: ExportTarget::Web,
+                ..Default::default()
+            },
             ProjectTrust::Trusted,
             || false,
             |_| panic!("invalid static configuration must fail before tools run"),

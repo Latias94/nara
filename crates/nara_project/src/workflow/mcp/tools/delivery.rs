@@ -11,11 +11,20 @@ use super::{ToolOutput, log_build, log_output};
 use crate::{
     play::{BuildEvent, ProjectTrust},
     workflow::{
+        bake_lighting::{BakeLightingOptions, bake_project_lighting},
         delivery::cook_project,
         diagnostics::{Diagnostic, collect_build_diagnostics},
         shot::{ArchiveSelection, ShotOptions, capture_project},
     },
 };
+
+pub(super) fn bake_lighting(project: &Path, options: BakeLightingOptions) -> ToolOutput {
+    let started = Instant::now();
+    let report = bake_project_lighting(project, &options, || {
+        started.elapsed() >= Duration::from_secs(300)
+    });
+    ToolOutput::report(&report, &report.diagnostics)
+}
 
 pub(super) fn cook(project: &Path) -> ToolOutput {
     cook_with_timeout(project, Duration::from_secs(300))

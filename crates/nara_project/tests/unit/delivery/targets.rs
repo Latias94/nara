@@ -139,8 +139,9 @@ fn host_web_host_delivery_keeps_release_catalogs_and_cached_bundles_separate() {
             &mut emit,
         )
         .unwrap();
+        let roots = cooker.resolve_roots(profile).unwrap();
         let pack = cooker
-            .build_pack(&profile.scenes, &profile.assets, &mut || false)
+            .build_pack(&roots.scenes, &roots.assets, &mut || false)
             .unwrap();
         let report = cooker.report(PathBuf::new(), None, 0, pack.len());
         assert_eq!(
@@ -148,7 +149,7 @@ fn host_web_host_delivery_keeps_release_catalogs_and_cached_bundles_separate() {
             (3, hits, 2 - hits)
         );
         let mut archive = Cursor::new(Vec::new());
-        pack.write(&mut archive).unwrap();
+        pack.write(&mut archive, &[]).unwrap();
         let archive = NpakArchive::from_bytes(archive.into_inner()).unwrap();
         let product = AssetProductRef::named(UNUSED.parse().unwrap(), "platform").unwrap();
         assert_eq!(

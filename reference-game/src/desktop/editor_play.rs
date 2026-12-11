@@ -15,11 +15,15 @@ pub(super) fn run(app: App) -> Result<(), Box<dyn Error>> {
     run_supervised_play(
         app,
         Box::new(DesktopPresentationDriver::default()),
-        NightRelayHooks,
+        NightRelayHooks::default(),
     )
 }
 
-struct NightRelayHooks;
+#[derive(Default)]
+struct NightRelayHooks {
+    #[cfg(feature = "hot-reload")]
+    next_maintenance: Option<std::time::Instant>,
+}
 
 impl SupervisedPlayHooks for NightRelayHooks {
     #[cfg(feature = "hot-reload")]
@@ -27,17 +31,18 @@ impl SupervisedPlayHooks for NightRelayHooks {
         &mut self,
         session: &mut nara::winit::WinitSession,
     ) -> Result<(), Box<dyn Error>> {
-        use nara::{app::RuntimeState, render_wgpu::desktop::DesktopPresentation};
+        use std::time::{Duration, Instant};
 
-        let world = session.runtime().world();
-        if let Some(reload) = world.get_resource::<super::reload::Reload>() {
-            reload.observe(
-                world.resource::<DesktopPresentation>(),
-                hud_presentation(world),
-            );
-            if session.runtime().state() == RuntimeState::Paused && reload.notified() {
-                session.request_paused_maintenance()?;
-            }
+        use nara::app::RuntimeState;
+
+        super::reload::report_presented(session.runtime().world());
+        let now = Instant::now();
+        if session.runtime().state() == RuntimeState::Paused
+            && self.next_maintenance.is_none_or(|deadline| now >= deadline)
+        {
+            // The project watcher and its I/O completion systems run on App frames.
+            session.request_paused_maintenance()?;
+            self.next_maintenance = Some(now + Duration::from_millis(75));
         }
         Ok(())
     }

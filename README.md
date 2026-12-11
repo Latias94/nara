@@ -28,7 +28,7 @@ of `v0.1.0`.
 See the [strategy](STRATEGY.md), [architecture](docs/architecture/overview.md), and
 [unified engine roadmap](docs/plans/v0.1.0-unified-engine-master-plan.md).
 
-## Visual Showcase
+## 3D showcase
 
 All renders below are real-time captures from Nara's built-in examples on **WGPU (`wgpu 30.0.2`)**
 with zero external 3D models or texture files and **0 steady-state GPU buffer/texture allocations**:
@@ -46,6 +46,25 @@ cargo run --release --locked --example archipelago_stress --features "desktop-wi
 cargo run --release --locked --example painterly_world --features "desktop-winit,world-3d,physics-3d,presentation-ui,gpu-timestamps,debug-hud"
 cargo run --release --locked --example render_foundry --features "desktop-winit,render-3d,presentation-ui,shader-wesl,gpu-timestamps,debug-hud"
 cargo run --release --locked --example toon_shrine --features "desktop-winit,render-3d,presentation-ui,gpu-timestamps,debug-hud"
+```
+
+## 2D showcase
+
+Night Relay puts sprites, tilemaps, camera follow and shake, layered lights, a Fret HUD, gamepad
+rebinding, and two sectors into a playable top-down game. Open it in source mode to see scene,
+prefab, and texture edits while you play. [Night Relay](reference-game/README.md)
+
+```text
+cargo run --manifest-path reference-game/Cargo.toml --locked --features desktop,hot-reload --bin game
+```
+
+The compact `first_game` example brings fixed-step movement, sprite animation, a tilemap, collision
+audio, and a HUD into one Rust file. Use WASD to move. The platformer demo adds a slope and one-way
+platforms for testing jump and landing. [First 2D game guide](docs/guides/first-2d-game.md)
+
+```text
+cargo run --locked --example first_game --no-default-features --features full-2d
+cargo run --locked --example platformer_demo --no-default-features --features full-2d
 ```
 
 ## Why Nara
@@ -68,7 +87,7 @@ cargo run --release --locked --example toon_shrine --features "desktop-winit,ren
 - Rapier 2D and 3D provide fixed-step pose interpolation, ECS character motors, detailed contacts
   and sensor events, CCD, joints, and mesh and convex colliders in 3D. `ActionTrigger` recognizes
   holds, taps, and chords. `ActionBuffer` retains presses per seat, and ECS `Window` settings
-  synchronize with the native window during play.
+  synchronize with the native window during play. [Input in the 2D quickstart](docs/guides/first-2d-game.md#add-movement-and-an-action)
 - Cooked 3D navigation supports agents with RVO avoidance, dynamic obstacles, and off-mesh links.
   Kira supplies 3D spatial attenuation, Vorbis and Opus streaming, playback control, and crossfade.
 - Both renderers use `CompiledRenderGraph` (with cross-frame persistent ping-pong textures and
@@ -83,7 +102,7 @@ cargo run --release --locked --example toon_shrine --features "desktop-winit,ren
   curved planetary volumetric clouds with cloud shadows, and CSM volumetric godrays.
 - UUID sidecars identify assets. Baozi imports glTF, GLB, OBJ, PLY, and STL, with atomic hot reload
   and BC4, BC5, and BC7 mip baking. Adapters without BC support use CPU decoding. The `nara` CLI provides
-  `new`, `check`, `schema`, `play`, `cook`, and `export`.
+  `new`, `dev`, `check`, `schema`, `inspect`, `cook`, `export`, `verify`, and `mcp serve`.
 - `nara_ui` mounts hostless Fret documents as screen HUDs, offscreen images, and interactive ECS
   `WorldUi3d` panels. They share the game's input routing and WGPU device. The native Open-GPUI
   editor provides a WGPU scene view, dockable panels, schema editing, and supervised Play.
@@ -96,8 +115,8 @@ cargo run --release --locked --example toon_shrine --features "desktop-winit,ren
 | Linux | Vulkan | ALSA or native PipeWire with ALSA fallback | evdev through Gilrs | WSL2 software Vulkan and virtual devices. Native hardware sign-off pending. |
 | macOS | Metal | CoreAudio | GameController and CoreHaptics for supported controllers | Apple M4 passed native rendering and CoreAudio. Physical controller and rumble verification pending. |
 
-See the [release verification record](docs/plans/v2-refactor-master-plan.md#v010-release-candidate)
-for the exercised paths and hardware coverage at that source cut.
+The release verification record covers the exercised paths and hardware at that source cut.
+[Release verification](docs/plans/v2-refactor-master-plan.md#v010-release-candidate)
 
 ## Requirements
 
@@ -108,26 +127,30 @@ for the exercised paths and hardware coverage at that source cut.
 
 ## Feature profiles
 
-Choose a profile with `--no-default-features --features <profile>` when building a game.
+Choose a tier with `--no-default-features --features <profile>`.
 
-| Profile | Capabilities |
+| Tier | Profiles | Use |
+| --- | --- | --- |
+| Development | `dev-2d`, `dev-3d` | Desktop showcase and iteration builds with WESL, live metrics, and GPU timestamps. `dev-3d` includes world rendering. |
+| Full runtime | `full-2d`, `full-3d` | Cooked scenes, Winit, hostless UI, saves, replay, audio, gamepads, and navigation for the selected dimension. `full-3d` also includes terrain, foliage, trees, ocean, clouds, and godrays. |
+| Minimal rendering | `2d`, `3d` | Runtime, input, Rapier, and WGPU rendering for the selected dimension. `3d` includes cooked scene loading. |
+| Simulation | `headless` | App, ECS, assets, spatial state, fixed input, and replay for tests and servers. |
+
+Use `nara::prelude::*` for common game types and `nara::scene::prelude::*` for scene APIs.
+The renderer modules are `nara::render2d` and `nara::render3d`. Use `nara::render_core` for shared
+frame types and `nara::render_wgpu` for GPU hosting. The five runtime profiles build for
+`wasm32-unknown-unknown`. The full profiles open a WebGPU canvas and enable Web Audio, browser
+gamepads, and IndexedDB saves.
+
+| Optional feature | Capabilities |
 | --- | --- |
-| `headless` | App, ECS, assets, scenes, fixed input, and replay |
-| `2d` | 2D runtime, input, Rapier 2D, sprites, tiles, and WGPU rendering |
-| `3d` | 3D runtime, input, Rapier 3D, cameras, cooked scenes, and WGPU PBR rendering |
-| `full-2d` | 2D profile, Winit, game HUD, cooked scenes, saves, replay, `audio-pipewire`, and gamepads |
-| `full-3d` | 3D profile, `world-3d` (terrain, foliage, trees, ocean, clouds, godrays), Winit, game HUD, cooked navigation, saves, replay, `audio-pipewire`, and gamepads |
 | `audio-device` | Device audio through CPAL on desktop and Web Audio in browsers |
 | `audio-pipewire` | Device audio with native PipeWire and fallback to ALSA on Linux |
-| `presentation-ui` | Built-in WGPU HUD presentation. Enables `render-wgpu`. |
+| `presentation-ui` | Built-in WGPU HUD presentation |
 | `shader-wesl` | Development and code-first compilation of modular WESL shaders |
-| `nav-3d` | Cooked 3D navigation meshes, height-aware routing, and waypoint steering |
-| `nav-bake` | Recast 3D and `spade` 2D baking for `.nav.ron` recipes and code-first collider or mesh inputs |
-
-Use `nara::prelude::*` for common game types. The renderer modules are `nara::render2d` and
-`nara::render3d`. Use `nara::render_core` for shared frame types and `nara::render_wgpu` for
-GPU hosting. All five game profiles build for `wasm32-unknown-unknown`. The full profiles open
-a WebGPU canvas and enable Web Audio, browser gamepads, and IndexedDB saves.
+| `nav-2d` | Cooked 2D navigation with `NavMesh2dAsset`, `NavMesh2dQuery`, and `NavAgent2d` |
+| `nav-3d` | Cooked 3D navigation with `NavMeshAsset`, `NavMeshQuery`, and `NavAgent3d` |
+| `nav-bake` | Recast 3D and Spade 2D baking for `.nav.ron` recipes and code-first collider or mesh inputs |
 
 For native gamepads in a standalone Linux game, use
 `DefaultPlugins::new("My Game").with_process_owned_gamepad(true)`. The evdev worker shuts down
@@ -153,23 +176,24 @@ product from static colliders or render meshes in code.
 
 ## Quick Start
 
-Create a standalone 2D project from the engine checkout. Choose a new directory under an existing
-parent.
+Install the project CLI from the engine checkout and generate a standalone game in a new directory.
 
 ```text
-cargo run --locked -p nara_project --bin nara -- new ../my-game --package my-game --nara-checkout .
-cargo run --locked -p nara_project --bin nara -- check ../my-game
-cargo run --locked -p nara_project --bin nara -- play ../my-game --trusted
+cargo install --locked --path crates/nara_project --bin nara
+nara new ../my-game --nara-checkout .
+cd ../my-game
+nara check
+nara dev --trusted
 ```
 
-Use `--trusted` for projects whose Rust and Cargo build code you trust to run. Follow the
-[first 2D game guide](docs/guides/first-2d-game.md) or the [first 3D game guide](docs/guides/first-3d-game.md)
-to add assets and export a game.
+The directory name supplies the Cargo package name. Use `--template 3d` to start with a 3D scene.
+`cargo run` also opens the starter window. Project commands use the current directory when you omit
+it. Run `nara <command> --help` for options and examples. [2D quickstart](docs/guides/first-2d-game.md) ·
+[3D quickstart](docs/guides/first-3d-game.md)
 
-Use `nara inspect <project>` for a read-only inventory of the project, assets, and schema cache.
-Select a scene or prefab with `--scene` or an asset with `--asset`. Both selectors accept a UUID
-or an exact project-relative or asset-root-relative path. Enable `baozi-importer` to inspect
-model nodes, animation clips, and cooked product references in memory.
+`nara inspect` inventories the project, assets, and schema cache. Select a scene or prefab with
+`--scene` or an asset with `--asset`. Selectors accept a UUID or an exact project-relative or
+asset-root-relative path. The default build includes Baozi for inspecting and cooking supported models.
 
 `inspect`, `check`, `cook`, `export`, `shot`, and `replay` accept `--json` and write one versioned payload to stdout.
 Progress and build logs go to stderr. Inspection findings appear in `diagnostics` alongside the
@@ -187,6 +211,10 @@ PNG output uses sRGB with straight alpha by default (`srgb-straight`). Use `srgb
 composite over black and save opaque sRGB. The capture timeout defaults to 120 seconds and can
 be changed with `--timeout-secs`.
 Captures render cooked components. Geometry and effects created by game code require a game-owned probe.
+From a cooked project, run `nara-shot --budget --json --frames 60 > budget.json` to sample offscreen
+runtime metrics. Run `nara verify --budget --budget-report budget.json --max-entities 250` to apply a
+limit, or use `nara verify --budget --trusted --helper <path-to-nara-shot>` to measure during verification.
+Put repeatable limits in `[verify.budget]` in `nara.toml`.
 
 Use `nara replay compare <expected.json> <actual.json> --json` to locate the first differing tick.
 Metadata differences appear as warnings even when simulation digests agree. Games can implement
@@ -206,28 +234,16 @@ python -m http.server --directory ./night-relay-web
 
 Open `http://localhost:8000` in a WebGPU browser. A click or key press enables audio. Serve the entire
 output directory, including the bootstrap, stylesheet, and any `snippets/` generated by wasm-bindgen.
-Use HTTPS for remote hosting. Export Relay Vault from `reference-game-3d` with the CLI's
-`--features baozi-importer` flag. Set `delivery.web_features` to override the extra Cargo features
-used for web export. Export uses `delivery.features` for both targets when the override is unset.
-
-Run the [short code-first game](examples/first_game.rs) to see fixed-step movement, sprite animation,
-tilemaps, collision audio, and a HUD together.
-
-```text
-cargo run --locked --example first_game --no-default-features --features full-2d
-```
-
-Run [Night Relay](reference-game/README.md), the 2D reference game, with its desktop or headless entry point.
-
-```text
-cargo run --manifest-path reference-game/Cargo.toml --locked --features desktop --bin game
-cargo run --manifest-path reference-game/Cargo.toml --locked --features simulation --bin headless
-```
+Use HTTPS for remote hosting. `[delivery].scenes`, `assets`, and `boot_assets` accept asset paths or
+UUIDs. The first scene, explicit boot assets, and their immediate dependencies are available at
+startup. Other web scenes fetch their packs on demand. Desktop packages include the same assets in
+`game.npak`, where the runtime can look up sources by asset-root-relative path. Set
+`delivery.web_features` to override the extra Cargo features used for web export.
 
 Cook and run [Relay Vault](reference-game-3d/README.md), the 3D reference game.
 
 ```text
-cargo run --locked -p nara_project --features baozi-importer -- cook reference-game-3d --trusted
+nara cook reference-game-3d --trusted
 cargo run --locked --manifest-path reference-game-3d/Cargo.toml
 ```
 
@@ -288,7 +304,7 @@ cargo run --locked -p nara_project --example cook_pbr_fixture -- --export pbr-di
 
 On Windows the executable is `pbr-demo.exe`.
 
-Enable `nara_project/baozi-importer` to discover and cook STL, OBJ, PLY, glTF, and GLB sources.
+The default `nara_project/baozi-importer` feature discovers and cooks STL, OBJ, PLY, glTF, and GLB sources.
 Register companions under the project's asset root with their own `.meta` sidecars. In development,
 register the adapter with `nara_import_baozi::register` and mount the registry with
 `RuntimeAssetSource::from_project_dir_with_importers`. Enable `nara_asset/hot-reload` and add

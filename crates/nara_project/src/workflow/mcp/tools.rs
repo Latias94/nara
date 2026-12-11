@@ -12,43 +12,50 @@ use serde_json::{Value, json};
 
 use super::{McpOptions, editor};
 use crate::{
+    BudgetLimits,
     play::{BuildEvent, OutputLine, ProjectTrust},
     workflow::{
         check_project,
         diagnostics::{DIAGNOSTICS_SCHEMA_VERSION, Diagnostic, diagnostics_ok},
         inspect::{
-            InspectError, inspect_project, inspect_scene, inspect_schema_example,
-            inspect_spatial_digest, inspect_spatial_query,
+            InspectError, inspect_asset, inspect_project, inspect_scene, inspect_schema_example,
+            inspect_schema_list, inspect_spatial_digest, inspect_spatial_query,
         },
-        verify::{PerfBudgets, VerifyOptions, VerifySuite, verify_project},
+        verify::{BudgetOptions, PerfBudgets, VerifyOptions, VerifySuite, verify_project},
     },
 };
 
 #[derive(Clone, Copy)]
 pub(super) enum Tool {
     InspectProject,
+    InspectAsset,
     InspectScene,
     SpatialQuery,
     SchemaExample,
+    SchemaList,
     Check,
     Verify,
     Shot,
     Cook,
+    BakeLighting,
     SubmitProposal,
     ProposalStatus,
     LiveSnapshot,
 }
 
 impl Tool {
-    pub(super) const ALL: [Self; 11] = [
+    pub(super) const ALL: [Self; 14] = [
         Self::InspectProject,
+        Self::InspectAsset,
         Self::InspectScene,
         Self::SpatialQuery,
         Self::SchemaExample,
+        Self::SchemaList,
         Self::Check,
         Self::Verify,
         Self::Shot,
         Self::Cook,
+        Self::BakeLighting,
         Self::SubmitProposal,
         Self::ProposalStatus,
         Self::LiveSnapshot,
@@ -57,13 +64,16 @@ impl Tool {
     pub(super) const fn name(self) -> &'static str {
         match self {
             Self::InspectProject => "nara_inspect_project",
+            Self::InspectAsset => "nara_inspect_asset",
             Self::InspectScene => "nara_inspect_scene",
             Self::SpatialQuery => "nara_spatial_query",
             Self::SchemaExample => "nara_schema_example",
+            Self::SchemaList => "nara_schema_list",
             Self::Check => "nara_check",
             Self::Verify => "nara_verify",
             Self::Shot => "nara_shot",
             Self::Cook => "nara_cook",
+            Self::BakeLighting => "nara_bake_lighting",
             Self::SubmitProposal => "nara_editor_submit_proposal",
             Self::ProposalStatus => "nara_editor_proposal_status",
             Self::LiveSnapshot => "nara_editor_live_snapshot",
@@ -71,7 +81,7 @@ impl Tool {
     }
 
     pub(super) const fn available(self) -> bool {
-        !matches!(self, Self::Shot | Self::Cook) || cfg!(feature = "delivery")
+        !matches!(self, Self::Shot | Self::Cook | Self::BakeLighting) || cfg!(feature = "delivery")
     }
 
     pub(super) fn definition(self, options: &McpOptions) -> Option<Value> {
@@ -85,6 +95,9 @@ impl Tool {
             }
             Self::InspectScene => {
                 "Select a scene or prefab by path or UUID, or use `nara inspect --json` for the full report."
+            }
+            Self::InspectAsset => {
+                "Use `nara inspect --asset <path|uuid> --json` for the full report."
             }
             Self::SpatialQuery => {
                 "Use `nara inspect <project> --spatial-query <spec> --json` for the full result and spatial revisions."
@@ -101,8 +114,14 @@ impl Tool {
             Self::SchemaExample => {
                 "Use `nara inspect --schema-example --json` for the full schema and example."
             }
+            Self::SchemaList => {
+                "Specify a component_prefix, or use `nara schema` for cached schemas."
+            }
             Self::Check => "Use `nara check --json` for all diagnostics.",
             Self::Cook => "Use `nara cook --json` for the full report.",
+            Self::BakeLighting => {
+                "Select one scene or use `nara bake-lighting --json` for the full report."
+            }
             Self::SubmitProposal | Self::ProposalStatus => {
                 "Use nara_editor_proposal_status with the proposal ID to confirm its recorded state."
             }
@@ -117,7 +136,11 @@ impl Tool {
     }
 
     const fn requires_trust(self) -> bool {
-        self.is_editor() || matches!(self, Self::Verify | Self::Shot | Self::Cook)
+        self.is_editor()
+            || matches!(
+                self,
+                Self::Verify | Self::Shot | Self::Cook | Self::BakeLighting
+            )
     }
 
     pub(super) fn access_denial(self, options: &McpOptions) -> Option<ToolOutput> {
@@ -146,6 +169,11 @@ impl Tool {
     ) -> ToolOutput {
         match self {
             Self::InspectProject => with_args(args, |args| inspect_inventory(project, args)),
+            Self::InspectAsset => with_args(args, |args: AssetArgs| {
+                inspected(inspect_asset(project, &args.asset), |report| {
+                    &report.diagnostics
+                })
+            }),
             Self::InspectScene => with_args(args, |args| inspect_selected_scene(project, args)),
             Self::SpatialQuery => with_args(args, |args: QueryArgs| {
                 inspected(
@@ -159,6 +187,12 @@ impl Tool {
                     |report| &report.diagnostics,
                 )
             }),
+            Self::SchemaList => with_args(args, |args: SchemaListArgs| {
+                inspected(
+                    inspect_schema_list(project, args.component_prefix.as_deref()),
+                    |report| &report.diagnostics,
+                )
+            }),
             Self::Check => with_args(args, |_: EmptyArgs| match check_project(project) {
                 Ok(diagnostics) => ToolOutput::from_diagnostics(&diagnostics),
                 Err(error) => ToolOutput::failed(Diagnostic::from(&error)),
@@ -168,8 +202,10 @@ impl Tool {
             Self::Shot => with_args(args, |args| delivery::shot(project, args)),
             #[cfg(feature = "delivery")]
             Self::Cook => with_args(args, |_: EmptyArgs| delivery::cook(project)),
+            #[cfg(feature = "delivery")]
+            Self::BakeLighting => with_args(args, |args| delivery::bake_lighting(project, args)),
             #[cfg(not(feature = "delivery"))]
-            Self::Shot | Self::Cook => ToolOutput::failed(Diagnostic::error(
+            Self::Shot | Self::Cook | Self::BakeLighting => ToolOutput::failed(Diagnostic::error(
                 "nara.mcp.feature_unavailable",
                 "mcp",
                 "This tool requires a Nara CLI built with the delivery feature.",
@@ -205,6 +241,18 @@ struct EmptyArgs {}
 #[serde(deny_unknown_fields)]
 struct ProjectArgs {
     asset_prefix: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AssetArgs {
+    asset: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SchemaListArgs {
+    component_prefix: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -273,9 +321,25 @@ struct VerifyArgs {
     helper: Option<PathBuf>,
     #[serde(default)]
     budgets: PerfBudgets,
+    #[serde(default)]
+    budget_limits: BudgetLimits,
+    budget_report: Option<PathBuf>,
+    budget_file: Option<PathBuf>,
+    trace_out: Option<PathBuf>,
 }
 
 fn verify(project: &Path, args: VerifyArgs) -> ToolOutput {
+    let budget = BudgetOptions {
+        limits: args.budget_limits,
+        report_file: args.budget_report.map(|path| project.join(path)),
+        config_file: args.budget_file.map(|path| project.join(path)),
+        trace_out: args.trace_out.map(|path| project.join(path)),
+    };
+    let budget = if args.suite == VerifySuite::Budget || budget != BudgetOptions::default() {
+        Some(budget)
+    } else {
+        None
+    };
     let report = verify_project(
         project,
         &VerifyOptions {
@@ -285,6 +349,7 @@ fn verify(project: &Path, args: VerifyArgs) -> ToolOutput {
             replay_log: args.replay_log.map(|path| project.join(path)),
             helper: args.helper.map(|path| project.join(path)),
             budgets: args.budgets,
+            budget,
             ..VerifyOptions::default()
         },
         || false,
@@ -319,6 +384,27 @@ pub(super) struct ToolOutput {
 }
 
 impl ToolOutput {
+    pub(super) fn summary(&self, tool: Tool) -> String {
+        let diagnostics = self.value["diagnostics"]
+            .as_array()
+            .map_or(&[][..], Vec::as_slice);
+        let outcome = if self.ok { "completed" } else { "failed" };
+        let mut summary = format!(
+            "{} {outcome} with {} diagnostics.",
+            tool.name(),
+            diagnostics.len()
+        );
+        let detail = diagnostics
+            .iter()
+            .find(|entry| entry["severity"] == "error")
+            .or_else(|| diagnostics.first());
+        if let Some(message) = detail.and_then(|entry| entry["message"].as_str()) {
+            summary.push(' ');
+            summary.push_str(&shorten(message));
+        }
+        summary
+    }
+
     pub(super) fn report(report: &impl Serialize, diagnostics: &[Diagnostic]) -> Self {
         let Ok(Value::Object(mut fields)) = serde_json::to_value(report) else {
             return Self::failed(Diagnostic::error(
@@ -388,8 +474,6 @@ impl ToolOutput {
             "state",
             "fence",
             "type",
-            "circuit_open",
-            "reset_hint",
         ] {
             if let Some(value) = self.value.get(key) {
                 summary[key] = value.clone();
@@ -400,17 +484,18 @@ impl ToolOutput {
 }
 
 fn diagnostic_preview(diagnostic: &Value) -> Value {
-    let shorten = |key| {
-        let text = diagnostic[key].as_str().unwrap_or_default();
-        let mut chars = text.chars();
-        let mut preview = chars.by_ref().take(160).collect::<String>();
-        if chars.next().is_some() {
-            preview.push('…');
-        }
-        preview
-    };
+    let field = |key| shorten(diagnostic[key].as_str().unwrap_or_default());
     json!({
-        "code": shorten("code"), "severity": diagnostic["severity"],
-        "stage": shorten("stage"), "message": shorten("message"),
+        "code": field("code"), "severity": diagnostic["severity"],
+        "stage": field("stage"), "message": field("message"),
     })
+}
+
+fn shorten(text: &str) -> String {
+    let mut chars = text.chars();
+    let mut preview = chars.by_ref().take(160).collect::<String>();
+    if chars.next().is_some() {
+        preview.push('…');
+    }
+    preview
 }

@@ -19,7 +19,7 @@ use nara::{
 #[cfg(not(target_arch = "wasm32"))]
 use nara::{
     render_wgpu::desktop::{DesktopPresentation, DesktopPresentedFrame},
-    save::{SaveError, SaveStore},
+    save::prelude::{FileSaveBackend, SaveError, SaveStore},
     ui::{Ui, UiPresentation},
     window::WindowId,
 };
@@ -29,7 +29,7 @@ use crate::campaign::SaveSnapshot;
 use crate::{
     GamePlugin, PilotInput, TITLE, WINDOW_SIZE,
     audio::MENU_BUS,
-    campaign::{Campaign, GameSaveStore, Sector, resolve_switch},
+    campaign::{Campaign, Sector, resolve_switch},
     scene_roles::register_scene_roles,
     simulation::{ArenaInstance, GameplayActive, gameplay_active},
 };
@@ -43,21 +43,17 @@ mod menu;
 mod probe;
 #[cfg(all(feature = "hot-reload", not(target_arch = "wasm32")))]
 mod reload;
+#[cfg(any(test, target_arch = "wasm32"))]
+mod save_startup;
 mod settings;
 #[cfg(target_arch = "wasm32")]
 #[path = "web.rs"]
 pub(crate) mod web;
-#[cfg(any(test, target_arch = "wasm32"))]
-#[path = "web/save_slot.rs"]
-pub(crate) mod web_save_slot;
-#[cfg(any(test, target_arch = "wasm32"))]
-#[path = "web/save_startup.rs"]
-mod web_save_startup;
 mod world;
 
 #[cfg(target_arch = "wasm32")]
 pub fn web_app() -> Result<App, Box<dyn Error>> {
-    let mut app = title_app(Campaign::default(), None)?;
+    let mut app = title_app(Campaign::default())?;
     web::restore_saves(&mut app)?;
     Ok(app)
 }
@@ -151,11 +147,12 @@ fn persistent_title_app() -> Result<App, Box<dyn Error>> {
 
 fn title_app(
     mut campaign: Campaign,
-    settings_store: Option<GameSaveStore>,
+    #[cfg(not(target_arch = "wasm32"))] settings_store: Option<SaveStore<FileSaveBackend>>,
 ) -> Result<App, Box<dyn Error>> {
     let mut app = desktop_app(
         #[cfg(not(target_arch = "wasm32"))]
         true,
+        #[cfg(not(target_arch = "wasm32"))]
         settings_store,
     )?;
     campaign.sector = Sector::One;
@@ -184,7 +181,7 @@ fn install_current_runtime(app: &mut App, sector: Sector) -> Result<(), Box<dyn 
 
 #[cfg(not(target_arch = "wasm32"))]
 fn install_archive(app: &mut App, path: &Path, sector: Sector) -> Result<(), Box<dyn Error>> {
-    let source = RuntimeAssetSource::from_npak(path)
+    let source = nara::scene::cooked::boot::open_scene_archive(path)
         .map_err(|error| format!("could not open {}: {error}", path.display()))?;
     install_cooked(app, source, sector)
 }
@@ -212,69 +209,84 @@ pub fn run_editor_play(scene_path: &Path) -> Result<(), Box<dyn Error>> {
 fn install_source(
     app: &mut App,
     snapshot: Option<&Path>,
+    sector: Sector,
+) -> Result<(), Box<dyn Error>> {
+    let root = crate::development_root()?;
+    install_source_at(app, &root, snapshot, sector)
+}
+
+#[cfg(all(feature = "source", not(target_arch = "wasm32")))]
+fn install_source_at(
+    app: &mut App,
+    root: &Path,
+    snapshot: Option<&Path>,
     mut sector: Sector,
 ) -> Result<(), Box<dyn Error>> {
-    use crate::{arena::source::SourceProject, development_root};
+    use crate::arena::source::SourceProject;
 
-    let root = development_root()?;
-    #[cfg(feature = "hot-reload")]
-    let watcher = nara_asset::watch::AssetWatcher::new(root.join("assets"))?;
-    let assets = open_development_assets(&root)?;
     let project = SourceProject::new(app)?;
-    let document = snapshot
-        .map(|path| project.read_snapshot(&assets, path))
+    let assets = open_development_assets(root, &project)?;
+    let authored = snapshot
+        .map(|_| RuntimeAssetSource::from_project_dir(root, "assets"))
         .transpose()?;
-    if let Some(document) = &document
+    let document = snapshot
+        .zip(authored.as_ref())
+        .map(|(path, source)| project.read_snapshot(source, path))
+        .transpose()?;
+    if let Some((document, source)) = document.as_ref().zip(authored.as_ref())
         && project
-            .read_scene(&assets, Sector::Two.asset()?)
+            .read_scene(source, Sector::Two.asset()?)
             .is_ok_and(|saved| saved.id == document.id)
     {
         sector = Sector::Two;
         app.world_mut()?.resource_mut::<Campaign>().sector = sector;
     }
     let id = sector.asset()?;
-    app.set_asset_source(assets.clone())?;
+    app.set_asset_source(assets)?;
     let prepared = document
         .as_ref()
         .map(|scene| project.cook(scene))
         .transpose()?;
+    #[cfg(feature = "hot-reload")]
+    {
+        use crate::arena::source::SceneLayers;
+
+        let layers = authored.as_ref().map_or(SceneLayers::Saved, |source| {
+            SceneLayers::capture(&project, source, id, document)
+        });
+        reload::install(app, root.to_owned(), project, layers)?;
+    }
     if let Some(scene) = &prepared {
+        // Keep the saved product resident so the watcher can track its source and prefabs.
+        #[cfg(feature = "hot-reload")]
+        if let Err(error) = nara::asset::load_asset_sync::<SceneAsset>(app.world_mut()?, id) {
+            eprintln!("Night Relay could not watch the saved scene at startup: {error}");
+        }
         switch_scene_asset_sync(app.world_mut()?, id, scene)?;
     } else {
         switch_scene_sync(app.world_mut()?, id)?;
     }
     app.add_plugins(GamePlugin)?;
-    #[cfg(feature = "hot-reload")]
-    {
-        use crate::arena::source::SceneLayers;
-
-        let layers = SceneLayers::capture(&project, &assets, id, document);
-        reload::Reload::new(root, project, layers, id, prepared, watcher).install(app)?;
-    }
     Ok(())
 }
 
 #[cfg(all(feature = "source", not(target_arch = "wasm32")))]
-fn open_development_assets(root: &Path) -> Result<RuntimeAssetSource, Box<dyn Error>> {
-    use nara::{
-        asset::{AssetLoadError, ImporterRegistry},
-        render2d::material::register_wesl_importers,
-    };
-
-    let mut importers = ImporterRegistry::new();
-    register_wesl_importers(&mut importers)?;
-    RuntimeAssetSource::from_project_dir_with_importers(root, "assets", importers, "development")
-        .map_err(|error| -> Box<dyn Error> {
-            match error {
-                AssetLoadError::Scan(error) => Box::new(error),
-                error => Box::new(error),
-            }
-        })
+fn open_development_assets(
+    root: &Path,
+    project: &crate::arena::source::SourceProject,
+) -> Result<RuntimeAssetSource, Box<dyn Error>> {
+    let importers = nara_project::workflow::project_preview_importers(project.schemas())?;
+    Ok(RuntimeAssetSource::from_project_dir_with_importers(
+        root,
+        "assets",
+        importers,
+        "development",
+    )?)
 }
 
 fn desktop_app(
     #[cfg(not(target_arch = "wasm32"))] process_owned_gamepad: bool,
-    settings_store: Option<GameSaveStore>,
+    #[cfg(not(target_arch = "wasm32"))] settings_store: Option<SaveStore<FileSaveBackend>>,
 ) -> Result<App, Box<dyn Error>> {
     let mut app = App::new();
     let plugins = DefaultPlugins::new(TITLE).with_window_size(WINDOW_SIZE.0, WINDOW_SIZE.1);
@@ -294,7 +306,12 @@ fn desktop_app(
         .add_bus(AudioBusId::new(MENU_BUS))?;
     register_scene_roles(&mut app)?;
     app.insert_resource(world::post_process())?;
-    settings::install(app.world_mut()?, settings_store).map_err(|error| error.to_string())?;
+    settings::install(
+        app.world_mut()?,
+        #[cfg(not(target_arch = "wasm32"))]
+        settings_store,
+    )
+    .map_err(|error| error.to_string())?;
     let controls = (menu::route, settings::apply, read_controls)
         .chain()
         .in_set(FrameIntentSet::Collect);
@@ -339,7 +356,17 @@ fn desktop_app(
         )
             .in_set(FixedUpdateSet::Finalize),
     )?;
+    #[cfg(not(target_arch = "wasm32"))]
+    app.add_systems(CoreStage::TaskUpdate, poll_saves)?;
     Ok(app)
+}
+
+fn poll_saves(world: &mut World) -> nara::ecs::bevy_ecs::error::Result {
+    let delta = world.resource::<RealTime>().delta;
+    if world.resource_mut::<Campaign>().poll_save(delta) {
+        menu::sync_title_progress(world);
+    }
+    settings::poll_save(world)
 }
 
 fn read_controls(

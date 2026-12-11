@@ -8,7 +8,7 @@ use nara_scene::authoring::{
 };
 
 use super::{
-    Diagnostic, DiagnosticSeverity, InspectError, Inspection, entry_scene, read_project_manifest,
+    Diagnostic, DiagnosticSeverity, InspectError, Inspection, entry_scene, read_manifest_config,
     scene::{expand, inspection_catalog, read_scene_document},
 };
 #[cfg(feature = "delivery")]
@@ -46,16 +46,19 @@ struct SpatialScene {
 impl SpatialScene {
     fn open(project_dir: &Path, selector: Option<&str>) -> Result<Option<Self>, InspectError> {
         let manifest =
-            read_project_manifest(project_dir).map_err(|error| Diagnostic::from(&error))?;
+            read_manifest_config(project_dir).map_err(|error| Diagnostic::from(&error))?;
         let index = Inspection::scan(project_dir, &manifest)?;
         let entry;
         let selector = match selector {
             Some(selector) => selector,
             None => {
-                let Some(id) = entry_scene(&manifest).or_else(|| unique_scene(&index)) else {
+                let Some(id) = entry_scene(&manifest)
+                    .map(ToString::to_string)
+                    .or_else(|| unique_scene(&index).map(|id| id.to_string()))
+                else {
                     return Ok(None);
                 };
-                entry = id.to_string();
+                entry = id;
                 &entry
             }
         };

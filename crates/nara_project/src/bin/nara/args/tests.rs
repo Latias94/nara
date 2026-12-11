@@ -1,6 +1,8 @@
 #[cfg(feature = "delivery")]
 use super::ExportTarget;
 use super::{Command, InspectTarget, StarterTemplate, parse};
+#[cfg(feature = "delivery")]
+use nara_project::workflow::delivery::ExportOptions;
 
 fn parse_starter(options: &[&str]) -> Result<Command, String> {
     parse(
@@ -57,6 +59,11 @@ fn only_explicit_trust_enables_execution() {
     assert!(parse(["play", "."].map(Into::into)).is_err());
     assert!(parse(["play", ".", "--trusted"].map(Into::into)).is_ok());
     assert!(parse(["play", ".", "--", "--trusted"].map(Into::into)).is_err());
+    assert!(parse(["dev"].map(Into::into)).is_err());
+    assert!(matches!(
+        parse(["dev", "--trusted"].map(Into::into)).unwrap(),
+        Command::Play { project, options, .. } if project == std::path::Path::new(".") && options.source
+    ));
     assert!(matches!(
         parse(["schema", "."].map(Into::into)).unwrap(),
         Command::Schema { refresh: false, .. }
@@ -138,7 +145,7 @@ fn cooking_can_use_the_cache_and_export_requires_build_trust() {
     assert!(parse(["export", ".", "--out", "dist"].map(Into::into)).is_err());
     assert!(matches!(
         parse(["export", ".", "--trusted", "--out", "dist", "--json"].map(Into::into)).unwrap(),
-        Command::Export { output, target: ExportTarget::Host, json: true, .. }
+        Command::Export { output, options: ExportOptions { target: ExportTarget::Host, force: false }, json: true, .. }
             if output.to_str() == Some("dist")
     ));
     assert!(parse(["export", ".", "--trusted", "--out", "--json"].map(Into::into)).is_err());
@@ -164,14 +171,20 @@ fn export_accepts_only_host_or_web_as_an_explicit_target() {
     assert!(matches!(
         parse_target("host").unwrap(),
         Command::Export {
-            target: ExportTarget::Host,
+            options: ExportOptions {
+                target: ExportTarget::Host,
+                ..
+            },
             ..
         }
     ));
     assert!(matches!(
         parse_target("web").unwrap(),
         Command::Export {
-            target: ExportTarget::Web,
+            options: ExportOptions {
+                target: ExportTarget::Web,
+                ..
+            },
             ..
         }
     ));

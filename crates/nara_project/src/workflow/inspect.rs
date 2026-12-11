@@ -29,7 +29,7 @@ use thiserror::Error;
 use super::{
     CargoPackage, ProjectCheckError, SCHEMA_CACHE_PATH,
     diagnostics::{Diagnostic, DiagnosticSeverity, diagnostics_ok},
-    read_project_manifest, read_schema_cache,
+    read_manifest_config, read_schema_cache,
 };
 use crate::{ProjectDelivery, ProjectEditor, ProjectManifest};
 
@@ -38,7 +38,9 @@ pub use scene::{
     SceneInspection, inspect_scene,
 };
 
-pub use schema_example::{SchemaExampleInspection, inspect_schema_example};
+pub use schema_example::{
+    SchemaExampleInspection, SchemaListInspection, inspect_schema_example, inspect_schema_list,
+};
 pub use spatial::*;
 
 pub const INSPECT_SCHEMA_VERSION: u32 = 1;
@@ -103,8 +105,10 @@ fn serialize_delivery<S: Serializer>(
 ) -> Result<S::Ok, S::Error> {
     #[derive(Serialize)]
     struct DeliveryInspection<'a> {
-        scenes: &'a [AssetId],
-        assets: &'a [AssetId],
+        scenes: &'a [crate::DeliveryAsset],
+        assets: &'a [crate::DeliveryAsset],
+        #[serde(skip_serializing_if = "<[crate::DeliveryAsset]>::is_empty")]
+        boot_assets: &'a [crate::DeliveryAsset],
         features: &'a [String],
         web_features: Option<&'a [String]>,
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -120,6 +124,7 @@ fn serialize_delivery<S: Serializer>(
         .map(|profile| DeliveryInspection {
             scenes: &profile.scenes,
             assets: &profile.assets,
+            boot_assets: &profile.boot_assets,
             features: &profile.features,
             web_features: profile.web_features.as_deref(),
             web_static_dir: profile.web_static_dir.as_deref(),
@@ -223,7 +228,7 @@ pub struct ModelAnimationInspection {
 
 /// Reads project metadata and inventories all admissible assets, with diagnostics for rejected entries.
 pub fn inspect_project(project_dir: &Path) -> Result<ProjectInspection, InspectError> {
-    let manifest = read_project_manifest(project_dir).map_err(|error| Diagnostic::from(&error))?;
+    let manifest = read_manifest_config(project_dir).map_err(|error| Diagnostic::from(&error))?;
     let cargo = CargoPackage::read(project_dir).map_err(|error| Diagnostic::from(&error))?;
     let index = Inspection::scan(project_dir, &manifest)?;
     let mut diagnostics = index.diagnostics();
@@ -328,16 +333,19 @@ pub(super) fn resolve_shot_scene(
     selector: Option<&str>,
     diagnostics: &mut Vec<Diagnostic>,
 ) -> Result<AssetId, InspectError> {
-    let Some(selector) = selector else {
-        return entry_scene(manifest).ok_or_else(|| {
-            Diagnostic::error(
+    let configured;
+    let selector =
+        match selector {
+            Some(selector) => selector,
+            None => {
+                configured = entry_scene(manifest).ok_or_else(|| Diagnostic::error(
                 "nara.shot.scene_selection",
                 "shot",
                 "No entry scene is configured in nara.toml. Provide --scene <path|uuid>",
-            )
-            .into()
-        });
-    };
+            ))?.to_string();
+                &configured
+            }
+        };
     if let Ok(id) = selector.parse() {
         return Ok(id);
     }
@@ -356,14 +364,14 @@ pub(super) fn resolve_shot_scene(
     Ok(asset.id)
 }
 
-fn entry_scene(manifest: &ProjectManifest) -> Option<AssetId> {
-    manifest.delivery.as_ref()?.scenes.first().copied()
+fn entry_scene(manifest: &ProjectManifest) -> Option<&crate::DeliveryAsset> {
+    manifest.delivery.as_ref()?.scenes.first()
 }
 
 impl Inspection {
     fn open(project_dir: &Path) -> Result<Self, InspectError> {
         let manifest =
-            read_project_manifest(project_dir).map_err(|error| Diagnostic::from(&error))?;
+            read_manifest_config(project_dir).map_err(|error| Diagnostic::from(&error))?;
         Self::scan(project_dir, &manifest)
     }
 
@@ -380,9 +388,12 @@ impl Inspection {
                 source,
             })
         })?;
-        let scan =
-            ProjectAssetDatabase::scan_read_only(&directory, std::slice::from_ref(&asset_root))
-                .map_err(|error| Diagnostic::from(&error))?;
+        let scan = ProjectAssetDatabase::scan_read_only_with_options(
+            &directory,
+            std::slice::from_ref(&asset_root),
+            &super::check::asset_scan_options(&manifest.paths),
+        )
+        .map_err(|error| Diagnostic::from(&error))?;
         Ok(Self {
             directory,
             scan,

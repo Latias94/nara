@@ -1849,3 +1849,152 @@ fn source_scene_keeps_missing_prefab_products_in_the_loader_error_chain() {
             if *reference == AssetProductRef::primary(prefab_id)
     ));
 }
+
+#[cfg(all(feature = "hot-reload", any(unix, windows)))]
+mod hot_reload {
+    use std::{fs, path::Path, thread};
+
+    use nara_asset::{AssetReloaded, watch::ProjectImportWatchPlugin};
+    use nara_scene::{SceneHotReloadEvent, SceneHotReloadPlugin, instantiate_scene_sync};
+
+    use super::*;
+
+    fn write_scene(path: &Path, id: &str, sector: u32) {
+        let document = format!(
+            r#"Scene(version: 1, id: "{id}", entities: [(
+            id: "0193f100-2222-7000-8000-000000000080", name: "Sector",
+            components: {{ "fixture.Sector": (number: {sector}) }},
+        )])"#
+        );
+        fs::write(path, document).unwrap();
+    }
+
+    fn main_sector(world: &World) -> (SceneInstanceId, bevy_ecs::entity::Entity, u32) {
+        let manager = world.resource::<SceneManager>();
+        let instance = manager.main_instance().unwrap();
+        let entity = *manager.entities(instance).unwrap().values().next().unwrap();
+        (
+            instance,
+            entity,
+            world.get::<Sector>(entity).unwrap().number,
+        )
+    }
+
+    fn drive_until(app: &mut App, complete: impl Fn(&World) -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            app.update_with_delta(Duration::ZERO).unwrap();
+            if complete(app.world()) {
+                return;
+            }
+            assert!(Instant::now() < deadline, "the scene reload did not finish");
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn the_watcher_rejects_invalid_main_scenes_then_applies_a_repair() {
+        let dir = tempfile::tempdir().unwrap();
+        let assets = dir.path().join("assets");
+        fs::create_dir(&assets).unwrap();
+        let main = assets.join("main.scene.ron");
+        let addon = assets.join("addon.scene.ron");
+        for (path, id) in [(&main, FIRST), (&addon, SECOND)] {
+            write_scene(path, id, 1);
+            fs::write(
+                path.with_extension("ron.meta"),
+                format!(r#"(id: "{id}", importer: "nara.scene", settings: ())"#),
+            )
+            .unwrap();
+        }
+        let mut app = app(RuntimeAssetSource::from_project_dir(dir.path(), "assets").unwrap());
+        app.add_plugins((
+            ProjectImportWatchPlugin,
+            SceneHotReloadPlugin::default().with_validator(|scene| {
+                if scene
+                    .rows()
+                    .any(|row| row.get::<Sector>().is_some_and(|sector| sector.number == 0))
+                {
+                    return Err("sector number must be positive".into());
+                }
+                Ok(())
+            }),
+        ))
+        .unwrap();
+        let id = FIRST.parse().unwrap();
+        switch_scene_sync(app.world_mut().unwrap(), id).unwrap();
+        let addon_instance = instantiate_scene_sync(
+            app.world_mut().unwrap(),
+            SECOND.parse().unwrap(),
+            Default::default(),
+        )
+        .unwrap()
+        .instance;
+        let before = main_sector(app.world());
+
+        write_scene(&main, FIRST, 0);
+        drive_until(&mut app, |world| {
+            bevy_ecs::message::MessageCursor::default()
+                .read(world.resource::<Messages<SceneHotReloadEvent>>())
+                .any(|event| {
+                    matches!(event, SceneHotReloadEvent::Failed { instance, message, .. }
+                if *instance == before.0 && message.contains("sector number must be positive"))
+                })
+        });
+        assert_eq!(main_sector(app.world()), before);
+
+        fs::write(&main, "incomplete scene").unwrap();
+        drive_until(&mut app, |world| {
+            bevy_ecs::message::MessageCursor::default().read(world.resource::<Messages<SceneHotReloadEvent>>()).any(|event| {
+            matches!(event, SceneHotReloadEvent::Failed { instance, .. } if *instance == before.0)
+        })
+        });
+        assert_eq!(main_sector(app.world()), before);
+
+        write_scene(&main, FIRST, 2);
+        drive_until(&mut app, |world| main_sector(world).2 == 2);
+        let world = app.world();
+        let (instance, _, number) = main_sector(world);
+        assert_eq!(number, 2);
+        assert_ne!(instance, before.0);
+        assert!(world.get_entity(before.1).is_err());
+        assert!(
+            world
+                .resource::<SceneManager>()
+                .entities(addon_instance)
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn an_old_version_or_an_unrelated_asset_cannot_replace_the_main_scene() {
+        let mut app = app(pack(true));
+        app.add_plugin(SceneHotReloadPlugin::default()).unwrap();
+        let world = app.world_mut().unwrap();
+        for id in [FIRST, SECOND] {
+            load_asset_sync::<SceneAsset>(world, id.parse().unwrap()).unwrap();
+        }
+        switch_scene_sync(world, FIRST.parse().unwrap()).unwrap();
+        let before = main_sector(world);
+        for (id, old) in [(FIRST, true), (SECOND, false)] {
+            let reference = AssetProductRef::primary(id.parse().unwrap());
+            let handle = world
+                .resource::<AssetServer>()
+                .get_product_handle::<SceneAsset>(reference)
+                .unwrap()
+                .id();
+            let version = world.resource::<AssetStates>().version(handle).unwrap();
+            world.trigger(AssetReloaded {
+                reference,
+                handle,
+                version: if old {
+                    nara_asset::AssetVersion::ZERO
+                } else {
+                    version
+                },
+            });
+        }
+        app.update_with_delta(Duration::ZERO).unwrap();
+        assert_eq!(main_sector(app.world()), before);
+    }
+}

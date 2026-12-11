@@ -53,7 +53,7 @@ fn initialized() -> Value {
 fn run(project: &Path, flags: &[&str], requests: &[Value]) -> Vec<Value> {
     let mut child = Command::new(env!("CARGO_BIN_EXE_nara"))
         .current_dir(project)
-        .args(["mcp", "serve", "."])
+        .args(["mcp", "serve"])
         .args(flags)
         .env("CARGO", project.join("unexpected-cargo"))
         .env("NARA_EDITOR_IPC_DIR", project.join("unexpected-discovery"))
@@ -88,17 +88,16 @@ fn run(project: &Path, flags: &[&str], requests: &[Value]) -> Vec<Value> {
         .lines()
         .map(|line| {
             assert!(
-                line.len() < 24_576,
+                line.len() < 262_144,
                 "response occupied {} bytes",
                 line.len() + 1
             );
             let reply: Value = serde_json::from_str(line).unwrap();
             assert_eq!(reply["jsonrpc"], "2.0");
             if let Some(result) = reply.pointer("/result/structuredContent") {
-                let compatibility_text: Value =
-                    serde_json::from_str(reply["result"]["content"][0]["text"].as_str().unwrap())
-                        .unwrap();
-                assert_eq!(&compatibility_text, result);
+                let summary = reply["result"]["content"][0]["text"].as_str().unwrap();
+                assert!(summary.len() < 1_024);
+                assert!(serde_json::from_str::<Value>(summary).is_err());
                 assert_eq!(reply["result"]["isError"], !result["ok"].as_bool().unwrap());
             }
             reply
@@ -110,6 +109,56 @@ fn structured(reply: &Value) -> &Value {
     reply
         .pointer("/result/structuredContent")
         .unwrap_or_else(|| panic!("{reply}"))
+}
+
+#[cfg(feature = "delivery")]
+#[test]
+fn trusted_bake_dry_run_uses_the_configured_scene_path_without_writing_assets() {
+    const SCENE: &str = "0193a100-1111-7000-8000-000000000001";
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    project(root);
+    let manifest = root.join("nara.toml");
+    let config = fs::read_to_string(&manifest).unwrap();
+    fs::write(
+        manifest,
+        format!("{config}\n[delivery]\nscenes = ['entry.scene.ron']\n"),
+    )
+    .unwrap();
+    fs::write(
+        root.join("assets/entry.scene.ron"),
+        format!(r#"Scene(version: 1, id: "{SCENE}", entities: [])"#),
+    )
+    .unwrap();
+    fs::write(
+        root.join("assets/entry.scene.ron.meta"),
+        format!(r#"AssetMeta(id: "{SCENE}", importer: "nara.scene", settings: ())"#),
+    )
+    .unwrap();
+    let replies = run(
+        root,
+        &["--trusted"],
+        &[
+            initialize(),
+            initialized(),
+            call(
+                2,
+                "nara_bake_lighting",
+                json!({"dry_run": true, "samples": 0}),
+            ),
+            call(
+                3,
+                "nara_bake_lighting",
+                json!({"dry_run": true, "samples": 1}),
+            ),
+        ],
+    );
+    assert_eq!(structured(&replies[1])["ok"], false);
+    let report = structured(&replies[2]);
+    assert_eq!(report["ok"], true, "{report}");
+    assert_eq!(report["dry_run"], true);
+    assert_eq!(report["scenes"][0]["asset_id"], SCENE);
+    assert!(!root.join("assets/baked-lighting").exists());
 }
 
 #[test]
@@ -150,7 +199,10 @@ fn lifecycle_advertises_tools_and_enforces_stdio_trust() {
     assert_eq!(replies[1]["result"]["protocolVersion"], "2025-06-18");
     assert_eq!(replies[1]["result"]["capabilities"], json!({ "tools": {} }));
     let tools = replies[2]["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), if cfg!(feature = "delivery") { 11 } else { 9 });
+    assert_eq!(
+        tools.len(),
+        if cfg!(feature = "delivery") { 14 } else { 11 }
+    );
     assert!(
         tools
             .iter()
@@ -158,9 +210,11 @@ fn lifecycle_advertises_tools_and_enforces_stdio_trust() {
     );
     for name in [
         "nara_inspect_project",
+        "nara_inspect_asset",
         "nara_inspect_scene",
         "nara_spatial_query",
         "nara_schema_example",
+        "nara_schema_list",
         "nara_check",
     ] {
         assert!(
@@ -174,7 +228,7 @@ fn lifecycle_advertises_tools_and_enforces_stdio_trust() {
             .iter()
             .filter(|tool| tool["_meta"]["nara.dev/enabled"] == true)
             .count(),
-        5
+        7
     );
     assert_eq!(replies[3]["result"], json!({}));
     for reply in &replies[4..6] {
@@ -254,7 +308,7 @@ fn large_results_are_bounded_and_keep_error_status() {
     let directory = tempfile::tempdir().unwrap();
     let root = directory.path();
     project(root);
-    for index in 0..300 {
+    for index in 0..1_500 {
         fs::write(
             root.join(format!(
                 "assets/unknown-with-long-source-name-{index:03}.bin"
@@ -276,8 +330,8 @@ fn large_results_are_bounded_and_keep_error_status() {
     let report = structured(&replies[1]);
     assert_eq!(report["truncated"], true);
     assert_eq!(report["ok"], false);
-    assert_eq!(report["diagnostic_count"], 300);
-    assert!(report["total_bytes"].as_u64().unwrap() > 24_576);
+    assert_eq!(report["diagnostic_count"], 1_500);
+    assert!(report["total_bytes"].as_u64().unwrap() > 262_144);
     assert!(report["hint"].as_str().unwrap().contains("nara check"));
     assert_eq!(
         report["diagnostics"][0]["code"],
@@ -287,54 +341,98 @@ fn large_results_are_bounded_and_keep_error_status() {
 }
 
 #[test]
-fn breaker_counts_consecutive_errors_per_tool_and_session() {
+fn diagnostic_failures_leave_the_tool_available_in_the_same_session() {
     let directory = tempfile::tempdir().unwrap();
     let root = directory.path();
     project(root);
-    let bad = || json!({ "fix_sidecars": true });
-    let check = |id, args| call(id, "nara_check", args);
+    let asset_id = "00000000-0000-4000-8000-000000000141";
+    fs::write(root.join("assets/data.bin"), b"fixture").unwrap();
+    fs::write(
+        root.join("assets/data.bin.meta"),
+        format!(r#"(id: "{asset_id}", importer: "nara.raw", settings: ())"#),
+    )
+    .unwrap();
+    let inspect = |id, asset| call(id, "nara_inspect_asset", json!({"asset": asset}));
     let replies = run(
         root,
         &[],
         &[
             initialize(),
             initialized(),
-            check(2, bad()),
-            check(3, bad()),
-            check(4, json!({})),
-            check(5, bad()),
-            check(6, bad()),
-            check(7, bad()),
-            check(8, json!({})),
-            call(9, "nara_inspect_project", json!({})),
+            inspect(2, "missing.bin"),
+            inspect(3, "missing.bin"),
+            inspect(4, "missing.bin"),
+            inspect(5, "missing.bin"),
+            inspect(6, "data.bin"),
+            inspect(7, asset_id),
+            call(
+                8,
+                "nara_schema_list",
+                json!({"component_prefix": "nara.Transform"}),
+            ),
         ],
     );
-    assert_eq!(structured(&replies[3])["ok"], true);
-    for response in &replies[4..7] {
-        assert_eq!(
-            structured(response)["diagnostics"][0]["code"],
-            "nara.mcp.invalid_arguments"
+    for response in &replies[1..5] {
+        let report = structured(response);
+        assert_eq!(report["ok"], false);
+        assert!(
+            report["diagnostics"][0]["message"]
+                .as_str()
+                .unwrap()
+                .contains("missing.bin")
         );
     }
-    assert_eq!(structured(&replies[6])["circuit_open"], true);
+    for response in &replies[5..7] {
+        assert_eq!(structured(response)["ok"], true);
+        assert_eq!(structured(response)["asset_id"], asset_id);
+    }
+    let fields = structured(&replies[7]);
+    assert_eq!(fields["ok"], true);
+    let components = fields["components"].as_array().unwrap();
+    assert!(components.contains(&json!("nara.Transform2d")));
     assert!(
-        structured(&replies[6])["reset_hint"]
-            .as_str()
-            .unwrap()
-            .contains("restart")
+        components
+            .iter()
+            .all(|id| id.as_str().unwrap().starts_with("nara.Transform"))
     );
-    assert_eq!(
-        structured(&replies[7])["diagnostics"][0]["code"],
-        "nara.mcp.circuit_open"
-    );
-    assert_eq!(structured(&replies[8])["ok"], true);
+}
 
+#[test]
+fn budget_suite_uses_the_verifiers_snapshot_contract() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    project(root);
+    fs::write(
+        root.join("sample.json"),
+        r#"{"schema_version":1,"entity_count":10}"#,
+    )
+    .unwrap();
+    let budget = |id, maximum| {
+        call(
+            id,
+            "nara_verify",
+            json!({"suite": "budget", "budget_report": "sample.json", "budget_limits": {"max_entities": maximum}}),
+        )
+    };
     let replies = run(
         root,
-        &[],
-        &[initialize(), initialized(), check(2, json!({}))],
+        &["--trusted"],
+        &[
+            initialize(),
+            initialized(),
+            budget(2, 3),
+            budget(3, 3),
+            budget(4, 3),
+            budget(5, 10),
+        ],
     );
-    assert_eq!(structured(&replies[1])["ok"], true);
+    assert_eq!(
+        structured(&replies[1])["diagnostics"][0]["code"],
+        "nara.verify.budget_exceeded"
+    );
+    let passed = structured(&replies[4]);
+    assert_eq!(passed["ok"], true);
+    assert_eq!(passed["budget"]["checks"][0]["observed"], 10);
 }
 
 #[test]
@@ -416,7 +514,7 @@ fn json_rpc_recovers_from_invalid_and_oversized_messages() {
     let root = directory.path();
     let mut child = Command::new(env!("CARGO_BIN_EXE_nara"))
         .current_dir(root)
-        .args(["mcp", "serve", "."])
+        .args(["mcp", "serve"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())

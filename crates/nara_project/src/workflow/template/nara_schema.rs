@@ -3,16 +3,13 @@ use std::{
     io::{self, Write},
 };
 
-use game_components::Spin;
-use nara::{
-    prelude::{App, DefaultPlugins, RegisterSchema},
-    reflect::schema_json,
-};
+use game_components::register_game_components;
+use nara::{MinimalPlugins, prelude::App, reflect::schema_json};
 
 fn main() -> Result<(), Box<dyn Error>> {
     let mut app = App::new();
-    app.add_plugins(DefaultPlugins::headless())?
-        .register_schema::<Spin>()?;
+    app.add_plugins(MinimalPlugins)?;
+    register_game_components(&mut app)?;
     writeln!(io::stdout().lock(), "{}", schema_json(&app)?)?;
     Ok(())
 }

@@ -1,17 +1,15 @@
-use std::{ffi::OsString, path::PathBuf};
+use std::ffi::OsString;
 
 use nara_project::workflow::mcp::McpOptions;
 
-use super::{Command, unknown_option, value_path};
+use super::{Command, project_arg, unknown_option};
 
-pub(super) fn parse_mcp(
-    action: PathBuf,
-    mut arguments: impl Iterator<Item = OsString>,
-) -> Result<Command, String> {
-    if action.as_os_str() != "serve" {
-        return Err("mcp requires `serve <project>`".into());
+pub(super) fn parse_mcp(arguments: impl Iterator<Item = OsString>) -> Result<Command, String> {
+    let mut arguments = arguments.peekable();
+    if !arguments.next().is_some_and(|action| action == "serve") {
+        return Err("mcp requires `serve [project]`".into());
     }
-    let project = value_path(&mut arguments, "project directory")?;
+    let project = project_arg(&mut arguments);
     let mut options = McpOptions::default();
     for option in arguments {
         match option.to_str() {

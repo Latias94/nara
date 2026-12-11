@@ -9,7 +9,7 @@ use nara_scene::authoring::{SceneComponent, SceneDocument, SceneEntity};
 use serde::Serialize;
 
 use super::{
-    Diagnostic, INSPECT_SCHEMA_VERSION, InspectError, diagnostics_ok, read_project_manifest,
+    Diagnostic, INSPECT_SCHEMA_VERSION, InspectError, diagnostics_ok, read_manifest_config,
     scene::inspection_catalog,
 };
 
@@ -28,12 +28,42 @@ pub struct SchemaExampleInspection {
     pub diagnostics: Vec<Diagnostic>,
 }
 
+#[derive(Debug, Serialize)]
+pub struct SchemaListInspection {
+    pub schema_version: u32,
+    pub components: Vec<ComponentTypeId>,
+    pub diagnostics: Vec<Diagnostic>,
+}
+
+/// Lists the stable IDs available for schema inspection without executing the project.
+pub fn inspect_schema_list(
+    project_dir: &Path,
+    prefix: Option<&str>,
+) -> Result<SchemaListInspection, InspectError> {
+    read_manifest_config(project_dir).map_err(|error| Diagnostic::from(&error))?;
+    let mut diagnostics = Vec::new();
+    let catalog = inspection_catalog(project_dir, &mut diagnostics)
+        .map_err(|error| error.with_context(diagnostics.clone()))?;
+    let components = catalog
+        .components()
+        .iter()
+        .map(ComponentSchema::id)
+        .filter(|id| prefix.is_none_or(|prefix| id.as_str().starts_with(prefix)))
+        .cloned()
+        .collect();
+    Ok(SchemaListInspection {
+        schema_version: INSPECT_SCHEMA_VERSION,
+        components,
+        diagnostics,
+    })
+}
+
 /// Reads a built-in or cached component schema by stable type ID and renders a scene example.
 pub fn inspect_schema_example(
     project_dir: &Path,
     component_type: &str,
 ) -> Result<SchemaExampleInspection, InspectError> {
-    let manifest = read_project_manifest(project_dir).map_err(|error| Diagnostic::from(&error))?;
+    let manifest = read_manifest_config(project_dir).map_err(|error| Diagnostic::from(&error))?;
     let mut diagnostics = Vec::new();
     let catalog = match inspection_catalog(project_dir, &mut diagnostics) {
         Ok(catalog) => catalog,

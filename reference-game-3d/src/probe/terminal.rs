@@ -5,6 +5,7 @@ use nara::{
         NonSend,
         bevy_ecs::message::{MessageReader, MessageWriter},
     },
+    gameplay3d::picking::PickPointer3d,
     input::{
         ButtonTransitionPhase,
         ButtonTransitionPhase::{Pressed, Released},
@@ -14,7 +15,6 @@ use nara::{
     prelude::*,
     render_core::ExtractedViews,
     render_wgpu::desktop::DesktopPresentation,
-    gameplay3d::picking::PickPointer3d,
     ui::{FretAction, UiActionEvent, core::PseudoState},
     window::{Window, WindowId},
 };

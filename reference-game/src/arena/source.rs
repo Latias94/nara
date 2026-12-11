@@ -50,6 +50,11 @@ impl SourceProject {
         Ok(Self { schemas, catalog })
     }
 
+    #[cfg(all(feature = "desktop", not(target_arch = "wasm32")))]
+    pub(crate) fn schemas(&self) -> &ComponentSchemaCatalog {
+        &self.schemas
+    }
+
     pub fn read_snapshot(
         &self,
         assets: &RuntimeAssetSource,

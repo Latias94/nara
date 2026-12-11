@@ -12,7 +12,7 @@ use nara_reflect::{
 };
 use thiserror::Error;
 
-use super::{ProjectCheckError, read_project_manifest};
+use super::{ProjectCheckError, read_manifest_config};
 use crate::{
     BitmaskLabelError,
     play::{
@@ -243,7 +243,7 @@ fn validate_produced_schema(
         return Err(SchemaCacheError::ProducerFailed(status));
     }
     let catalog = ComponentSchemaCatalog::from_json_bytes(stdout)?;
-    match read_project_manifest(project_dir) {
+    match read_manifest_config(project_dir) {
         Ok(manifest) if !manifest.bitmasks.is_empty() => {
             manifest.validate_bitmasks(&scene_schemas(&catalog)?)?;
         }

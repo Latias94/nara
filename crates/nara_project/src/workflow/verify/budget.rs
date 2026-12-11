@@ -17,7 +17,7 @@ use thiserror::Error;
 use crate::{
     BudgetLimits,
     play::{ProjectTrust, capture_stdout_with_timeout},
-    workflow::{ProjectCheckError, read_project_manifest},
+    workflow::{ProjectCheckError, read_manifest_config},
 };
 
 pub use evidence::BudgetSnapshot;
@@ -182,7 +182,7 @@ pub(super) fn run(
     let Some(budget) = &options.budget else {
         return;
     };
-    let defaults = match read_project_manifest(project) {
+    let defaults = match read_manifest_config(project) {
         Ok(manifest) => manifest.verify.and_then(|verify| verify.budget),
         Err(ProjectCheckError::Read { source, .. })
             if budget.report_file.is_some()

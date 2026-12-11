@@ -4,14 +4,11 @@ use std::{
     path::{self, Path, PathBuf},
 };
 
-use game_components::Turntable;
+use game_components::game_component_schemas;
 use nara::{
     asset::{AssetProductRef, NpakEntryKind, PREFAB_IMPORTER, RuntimeAssetSource, SCENE_IMPORTER},
     core::AssetId,
     ecs::World,
-    physics3d::builtin_physics3d_schemas,
-    reflect::{ComponentSchemaCatalog, Schema},
-    render_data::builtin_render_data_schemas,
     render_wgpu::desktop::{DesktopPresentation, DesktopPresentationDriver},
     scene::{authoring::SceneDocument, cook::cook_scene},
     winit::supervised::{SupervisedPlayHooks, run_supervised_play},
@@ -91,11 +88,8 @@ fn mount_snapshot(project: &Path, snapshot: &Path) -> Result<RuntimeAssetSource,
         )
         .into());
     }
-    let mut schemas = builtin_render_data_schemas()?;
-    schemas.extend(builtin_physics3d_schemas()?);
-    schemas.extend(nara::audio::builtin_audio_schemas()?);
-    schemas.push(Turntable::type_schema()?);
-    let schemas = ComponentSchemaCatalog::from_components(schemas)?;
+    let project_schemas = game_component_schemas()?;
+    let schemas = nara_project::workflow::project_scene_schemas(&project_schemas)?;
     let document = SceneDocument::read_with(snapshot, schemas.components())?;
     let cooked = cook_scene(&document, &schemas, |id| -> Result<_, Box<dyn Error>> {
         let backend = authored.backend();
@@ -130,6 +124,8 @@ mod tests {
         physics3d::PhysicsMaterial3d,
         render_data::AudioOcclusionProbe3d,
     };
+
+    use game_components::Turntable;
 
     use super::*;
 

@@ -15,15 +15,12 @@ use crate::{
     simulation::{AdvanceRun, GATE_CENTER, Run, RunRestarted},
 };
 
-#[cfg_attr(target_arch = "wasm32", path = "presentation/web_audio.rs")]
 mod audio;
 pub(crate) mod hud;
 mod music;
 mod outline;
 mod vault;
 
-#[cfg(target_arch = "wasm32")]
-pub(crate) use audio::RELAY_CUE;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use audio::verify as verify_audio;
 #[cfg(not(target_arch = "wasm32"))]
@@ -37,18 +34,13 @@ const CAMERA_PIVOT: Vec3 = Vec3::new(0.0, 0.15, 0.0);
 const TERMINAL_POSITION: Vec3 = Vec3::new(2.53, 1.76, GATE_CENTER.z + 0.23);
 const TERMINAL_SIZE: Vec2 = Vec2::new(1.52, 0.76);
 
-pub(crate) fn install(
-    app: &mut App,
-    target: RenderTarget,
-    source: &RuntimeAssetSource,
-    audio: bool,
-) -> GameResult<()> {
+pub(crate) fn install(app: &mut App, target: RenderTarget, audio: bool) -> GameResult<()> {
     let camera = install_camera(app, target)?;
     vault::install(app)?;
     hud::install(app, target)?;
     outline::install(app, camera, target)?;
     if audio {
-        audio::install(app, source, camera)?;
+        audio::install(app, camera)?;
         crate::pilot::install_footstep_audio(app)?;
     }
     Ok(())

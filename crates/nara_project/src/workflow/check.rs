@@ -4,15 +4,16 @@ use std::{
 };
 
 use nara_asset::{
-    AssetScanError, AssetScanMode, AssetSourcePath, ProjectAssetDatabase, source::SourceDirectory,
+    AssetPathScope, AssetScanError, AssetScanMode, AssetScanOptions, AssetSourcePath,
+    ProjectAssetDatabase, source::SourceDirectory,
 };
-use nara_core::vfs::DirAssetSource;
+use nara_core::{AssetId, vfs::DirAssetSource};
 use serde::Deserialize;
 use thiserror::Error;
 
 use super::{GAME_BINARY, diagnostics::Diagnostic};
 use crate::{
-    ProjectManifest,
+    DeliveryAsset, ProjectDelivery, ProjectManifest, ProjectPaths,
     manifest::{nonempty, optional_nonempty},
 };
 
@@ -37,9 +38,14 @@ pub enum ProjectCheckError {
     AssetDirectory(String),
     #[error(transparent)]
     Assets(#[from] AssetScanError),
-    #[cfg(feature = "baozi-importer")]
+    #[cfg(feature = "delivery")]
     #[error(transparent)]
     Import(#[from] nara_asset::ImportError),
+    #[error("[delivery] {field} refers to unknown asset '{reference}'")]
+    UnknownDeliveryAsset {
+        field: &'static str,
+        reference: DeliveryAsset,
+    },
     #[cfg(not(feature = "baozi-importer"))]
     #[error(
         "validating custom Baozi sidecar settings for {path} requires the baozi-importer feature"
@@ -65,21 +71,28 @@ pub fn check_project_with_options(
     project_dir: &Path,
     options: CheckOptions,
 ) -> Result<Vec<Diagnostic>, ProjectCheckError> {
-    let manifest = read_project_manifest(project_dir)?;
+    let manifest = read_manifest_config(project_dir)?;
     CargoPackage::read(project_dir)?;
     let root = AssetSourcePath::new(manifest.paths.assets.as_str())
         .map_err(|_| ProjectCheckError::AssetDirectory(manifest.paths.assets.clone()))?;
     let roots = std::slice::from_ref(&root);
+    let scan_options = asset_scan_options(&manifest.paths);
     let (database, mut diagnostics) = if options.fix_sidecars {
-        #[cfg(feature = "baozi-importer")]
-        let database = ProjectAssetDatabase::scan_with_importers(
+        #[cfg(feature = "delivery")]
+        let database = ProjectAssetDatabase::scan_with_options_and_importers(
             project_dir,
             roots,
             AssetScanMode::Discover,
+            &scan_options,
             &super::delivery::default_importers()?,
         )?;
-        #[cfg(not(feature = "baozi-importer"))]
-        let database = ProjectAssetDatabase::scan(project_dir, roots, AssetScanMode::Discover)?;
+        #[cfg(not(feature = "delivery"))]
+        let database = ProjectAssetDatabase::scan_with_options(
+            project_dir,
+            roots,
+            AssetScanMode::Discover,
+            &scan_options,
+        )?;
         (database, Vec::new())
     } else {
         let source = DirAssetSource::new(project_dir).map_err(|source| AssetScanError::Io {
@@ -87,7 +100,8 @@ pub fn check_project_with_options(
             path: project_dir.to_owned(),
             source,
         })?;
-        let scan = ProjectAssetDatabase::scan_read_only(&source, roots)?;
+        let scan =
+            ProjectAssetDatabase::scan_read_only_with_options(&source, roots, &scan_options)?;
         let diagnostics = scan.errors.iter().map(Diagnostic::from).collect();
         (scan.database, diagnostics)
     };
@@ -116,12 +130,136 @@ pub fn check_project_with_options(
         &root,
         &database,
     )?);
+    if let Some(profile) = manifest.delivery {
+        let scope = AssetPathScope::under(root);
+        for (field, assets) in [
+            ("scenes", profile.scenes),
+            ("assets", profile.assets),
+            ("boot_assets", profile.boot_assets),
+        ] {
+            diagnostics.extend(assets.iter().filter_map(|asset| {
+                resolve_delivery_asset(&database, &scope, field, asset)
+                    .err()
+                    .map(|error| Diagnostic::from(&error))
+            }));
+        }
+    }
     Ok(diagnostics)
 }
 
-/// Reads the tooling metadata in `nara.toml` without running project code.
-pub fn read_project_manifest(project_dir: &Path) -> Result<ProjectManifest, ProjectCheckError> {
+pub(super) fn asset_scan_options(paths: &ProjectPaths) -> AssetScanOptions {
+    AssetScanOptions {
+        ignore_patterns: paths.ignore.clone(),
+    }
+}
+
+pub(super) fn resolve_delivery_asset(
+    database: &ProjectAssetDatabase,
+    scope: &AssetPathScope,
+    field: &'static str,
+    asset: &DeliveryAsset,
+) -> Result<AssetId, ProjectCheckError> {
+    let record = match asset {
+        DeliveryAsset::Id(id) => database.record_for_stable_id((*id).into()),
+        DeliveryAsset::Path(path) => database
+            .record_for_path(path)
+            .or_else(|| database.record_for_path(&scope.prefix()?.joined(path))),
+    };
+    record
+        .and_then(|record| record.stable_id().try_into().ok())
+        .ok_or_else(|| ProjectCheckError::UnknownDeliveryAsset {
+            field,
+            reference: asset.clone(),
+        })
+}
+
+pub(super) fn read_manifest_config(
+    project_dir: &Path,
+) -> Result<ProjectManifest, ProjectCheckError> {
     read_manifest(project_dir, "nara.toml")
+}
+
+/// Reads `nara.toml` and resolves delivery paths to stable IDs through the asset database.
+/// Use [`check_project`] to check all referenced assets and sidecars, including UUID entries.
+pub fn read_project_manifest(
+    project_dir: &Path,
+) -> Result<ProjectManifest<AssetId>, ProjectCheckError> {
+    let ProjectManifest {
+        project,
+        paths,
+        window,
+        editor,
+        delivery,
+        verify,
+        bitmasks,
+        plugins,
+    } = read_manifest_config(project_dir)?;
+    let delivery = delivery
+        .map(|delivery| resolve_manifest_delivery(project_dir, &paths, delivery))
+        .transpose()?;
+    Ok(ProjectManifest {
+        project,
+        paths,
+        window,
+        editor,
+        delivery,
+        verify,
+        bitmasks,
+        plugins,
+    })
+}
+
+fn resolve_manifest_delivery(
+    project: &Path,
+    paths: &ProjectPaths,
+    delivery: ProjectDelivery,
+) -> Result<ProjectDelivery<AssetId>, ProjectCheckError> {
+    let ProjectDelivery {
+        scenes,
+        assets,
+        boot_assets,
+        features,
+        web_features,
+        web_static_dir,
+        web_boot_module,
+        extra_files,
+    } = delivery;
+    let mut index = None;
+    let mut resolve = |field, values: Vec<_>| {
+        values
+            .into_iter()
+            .map(|value| {
+                if let DeliveryAsset::Id(id) = value {
+                    return Ok(id);
+                }
+                let (database, scope) = match &index {
+                    Some(index) => index,
+                    None => {
+                        let root = AssetSourcePath::new(paths.assets.as_str())
+                            .map_err(|_| ProjectCheckError::AssetDirectory(paths.assets.clone()))?;
+                        let database = ProjectAssetDatabase::scan_with_options(
+                            project,
+                            std::slice::from_ref(&root),
+                            AssetScanMode::ReadOnly,
+                            &asset_scan_options(paths),
+                        )?;
+                        index.insert((database, AssetPathScope::under(root)))
+                    }
+                };
+                resolve_delivery_asset(database, scope, field, &value)
+            })
+            .collect::<Result<Vec<_>, ProjectCheckError>>()
+    };
+    Ok(ProjectDelivery {
+        scenes: resolve("scenes", scenes)?,
+        assets: resolve("assets", assets)?,
+        boot_assets: resolve("boot_assets", boot_assets)?,
+        features,
+        web_features,
+        web_static_dir,
+        web_boot_module,
+        extra_files,
+    })
 }
 
 /// Cargo manifest fields used to select a local binary and its required features.

@@ -13,5 +13,13 @@ Scene(
                 "game.Spin": (radians_per_second: 0.8),
             }},
         ),
+        (
+            id: "{camera}",
+            name: "Main camera",
+            components: {{
+                "nara.Transform2d": (),
+                "nara.Camera2dSource": (clear_color: (0.04, 0.06, 0.1, 1.0)),
+            }},
+        ),
     ],
 )

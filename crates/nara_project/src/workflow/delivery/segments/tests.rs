@@ -1,4 +1,5 @@
 use nara_asset::{
+    NpakEntryKind,
     cooked::{NpakArchive, NpakCompression},
     model::MeshTopology,
 };
@@ -50,9 +51,46 @@ fn payload(kind: NpakEntryKind, dependencies: Vec<AssetProductRef>, bytes: &[u8]
 fn pack(products: impl IntoIterator<Item = (AssetProductRef, Payload)>) -> Pack {
     Pack {
         products: products.into_iter().collect(),
+        paths: BTreeMap::new(),
         pso_manifest: super::super::assets::pso::encode_pso_manifest_json(&PsoManifest::default())
             .unwrap(),
         pso_manifest_cooked: PsoManifest::default().encode_cooked(),
+    }
+}
+
+#[test]
+fn desktop_boot_preloads_the_declared_products_and_their_dependencies() {
+    use nara_scene::cooked::boot::open_scene_archive;
+
+    let temp = tempfile::tempdir().unwrap();
+    let (boot, dependency, late) = (key(1), key(2), key(3));
+    let pack = pack([
+        (boot, payload(NpakEntryKind::Raw, vec![dependency], b"boot")),
+        (dependency, payload(NpakEntryKind::Raw, vec![], b"dep")),
+        (late, payload(NpakEntryKind::Raw, vec![], b"late")),
+    ]);
+    cook(&pack, &[], &[boot.source_id()], temp.path(), &mut || false).unwrap();
+    let path = temp.path().join(".nara").join(GAME_ARCHIVE);
+    let source = open_scene_archive(&path).unwrap();
+    let archive = NpakArchive::open(&path).unwrap();
+    let mut file = fs::OpenOptions::new().write(true).open(&path).unwrap();
+    for (product, replacement, expected) in [
+        (boot, b"BOOT".as_slice(), b"boot".as_slice()),
+        (dependency, b"DEP", b"dep"),
+        (late, b"LATE", b"LATE"),
+    ] {
+        file.seek(io::SeekFrom::Start(
+            archive.entry_product(product).unwrap().offset,
+        ))
+        .unwrap();
+        file.write_all(replacement).unwrap();
+        assert_eq!(
+            source
+                .backend()
+                .read_asset(product.source_id(), None)
+                .unwrap(),
+            expected
+        );
     }
 }
 
@@ -186,6 +224,16 @@ fn two_scene_pack(first: &[u8]) -> Pack {
         (
             key(2),
             payload(NpakEntryKind::Scene, Vec::new(), b"second scene"),
+        ),
+    ]);
+    pack.paths.extend([
+        (
+            key(1).source_id(),
+            nara_asset::AssetSourcePath::new("first.scene.ron").unwrap(),
+        ),
+        (
+            key(2).source_id(),
+            nara_asset::AssetSourcePath::new("second.scene.ron").unwrap(),
         ),
     ]);
     let pso = PsoManifest::new([PsoManifestEntry {
@@ -337,7 +385,7 @@ fn pending_cook_restores_the_manifest_after_interrupted_rollback() {
     .unwrap();
     let manifest = packs.manifest.encode();
     let mut archive = state.stage_file(false).unwrap();
-    let archive_len = write_archive(&replacement, archive.file()).unwrap();
+    let archive_len = write_archive(&replacement, &[], archive.file()).unwrap();
     archive.file().rewind().unwrap();
     let archive_hash = hash(archive.file()).unwrap();
     let mut receipt = CookReceipt::new("assets", Default::default())
@@ -638,7 +686,7 @@ fn web_boot_fixture_matches_cook_and_second_scene_is_only_fetched_on_request() {
 fn deferred_stream_audio_stays_out_of_boot_segment_and_prefetch_edges() {
     use crate::play::ProjectTrust;
     use crate::workflow::delivery::cook_project;
-    use nara_audio::AudioStreamPlayer;
+    use nara_audio::{AudioStream, AudioStreamFormat, AudioStreamPlayer};
     use nara_core::{DocumentId, EntityUuid};
     use nara_reflect::ComponentSchemaCatalog;
     use nara_scene::authoring::{SceneDocument, SceneEntity};
@@ -677,12 +725,12 @@ fn deferred_stream_audio_stays_out_of_boot_segment_and_prefetch_edges() {
     )
     .unwrap();
     fs::write(
-        assets.join("music.ogg"),
-        include_bytes!("../../../../../../reference-game-3d/assets/music-idle.ogg"),
+        assets.join("music.opus"),
+        include_bytes!("../../../../../../reference-game-3d/assets/music-charged.opus"),
     )
     .unwrap();
     fs::write(
-        assets.join("music.ogg.meta"),
+        assets.join("music.opus.meta"),
         format!(r#"AssetMeta(id: "{MUSIC}", importer: "nara.audio", settings: ())"#),
     )
     .unwrap();
@@ -710,6 +758,12 @@ fn deferred_stream_audio_stays_out_of_boot_segment_and_prefetch_edges() {
         .get(&AssetProductRef::primary(music_id))
         .expect("deferred clip packaged in its own on-demand segment");
     assert_ne!(music_entry.segment, SegmentId::BOOT);
+    let single_pack = NpakArchive::open(report.archive).unwrap();
+    let cooked = single_pack.read(music_id).unwrap();
+    assert_eq!(
+        AudioStream::from_cooked(cooked).unwrap().format(),
+        AudioStreamFormat::Opus
+    );
 }
 
 #[test]
@@ -738,7 +792,7 @@ fn rollback_preflight_validates_all_five_entries_before_mutating_targets() {
     .unwrap();
     let manifest = packs.manifest.encode();
     let mut archive = state.stage_file(false).unwrap();
-    let archive_len = write_archive(&replacement, archive.file()).unwrap();
+    let archive_len = write_archive(&replacement, &[], archive.file()).unwrap();
     archive.file().rewind().unwrap();
     let archive_hash = hash(archive.file()).unwrap();
     let mut receipt = CookReceipt::new("assets", Default::default())

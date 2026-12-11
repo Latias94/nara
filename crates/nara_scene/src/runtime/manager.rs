@@ -35,6 +35,8 @@ mod dependencies;
 mod prefab;
 mod preload;
 mod spawn;
+#[cfg(all(feature = "hot-reload", any(unix, windows)))]
+pub(super) use spawn::reload_main_asset;
 mod transition;
 
 use dependencies::{Prefetches, SceneDependencies, SceneLease};
@@ -281,6 +283,8 @@ struct PendingScene {
 
 struct Instance {
     scene_id: AssetId,
+    #[cfg(all(feature = "hot-reload", any(unix, windows)))]
+    scene_digest: Option<blake3::Hash>,
     state: SceneLoadState,
     entities: BTreeMap<EntityUuid, Entity>,
     prefab_targets: Option<(Arc<AnimationTargetBindings>, EntityHashMap<EntityUuid>)>,
@@ -366,6 +370,8 @@ impl SceneManager {
             instance,
             Instance {
                 scene_id,
+                #[cfg(all(feature = "hot-reload", any(unix, windows)))]
+                scene_digest: None,
                 state: SceneLoadState::LoadingScene,
                 entities: BTreeMap::new(),
                 prefab_targets: None,
@@ -504,6 +510,15 @@ impl SceneManager {
     #[must_use]
     pub const fn main_instance(&self) -> Option<SceneInstanceId> {
         self.main
+    }
+
+    #[cfg(all(feature = "hot-reload", any(unix, windows)))]
+    pub(super) fn reload_target(&self) -> Option<(SceneInstanceId, AssetId)> {
+        let instance = self.main?;
+        if self.switching.is_some() || self.unload.contains(&instance) {
+            return None;
+        }
+        Some((instance, self.instances.get(&instance)?.scene_id))
     }
 
     /// Changes when a scene activation or unload commits.
@@ -733,6 +748,8 @@ fn instantiate_pending(
         Activation {
             instance,
             scene_id,
+            #[cfg(all(feature = "hot-reload", any(unix, windows)))]
+            scene_digest: kind.replaces_main().then(|| blake3::hash(asset.bytes())),
             parent: request.options.parent,
             kind,
             preload: request.preload.as_ref(),
@@ -778,6 +795,8 @@ impl ActivationKind {
 struct Activation<'a> {
     instance: SceneInstanceId,
     scene_id: AssetId,
+    #[cfg(all(feature = "hot-reload", any(unix, windows)))]
+    scene_digest: Option<blake3::Hash>,
     parent: Option<Entity>,
     kind: ActivationKind,
     preload: Option<&'a PreloadStamp>,
@@ -818,6 +837,8 @@ fn commit_instance(
     let Activation {
         instance,
         scene_id,
+        #[cfg(all(feature = "hot-reload", any(unix, windows)))]
+        scene_digest,
         parent,
         kind,
         preload,
@@ -915,6 +936,10 @@ fn commit_instance(
         .expect("validated instance");
     entry.state = SceneLoadState::Ready;
     entry.lease = Some(lease);
+    #[cfg(all(feature = "hot-reload", any(unix, windows)))]
+    {
+        entry.scene_digest = scene_digest;
+    }
     manager.world = Some(world_id);
     manager.world_revision = manager.world_revision.saturating_add(1);
     manager.pending.remove(&instance);

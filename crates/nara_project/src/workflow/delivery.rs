@@ -33,12 +33,12 @@ use thiserror::Error;
 use self::assets::Cooker;
 use self::freshness::CookInputs;
 use super::{
-    CargoPackage, ProjectCheckError, SCHEMA_BINARY, SchemaCacheError, read_project_manifest,
+    CargoPackage, ProjectCheckError, SCHEMA_BINARY, SchemaCacheError, read_manifest_config,
     read_schema_cache,
     schema::{produce_schema, read_at, refresh_at, scene_schemas},
 };
 use crate::{
-    BitmaskLabelError, ProjectDelivery, ProjectManifest,
+    BitmaskLabelError, DeliveryAsset, ProjectDelivery, ProjectManifest,
     play::{BuildError, BuildEvent, BuildRequest, ProjectTrust, build_interruptible},
 };
 
@@ -95,6 +95,13 @@ pub enum ExportTarget {
     #[default]
     Host,
     Web,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct ExportOptions {
+    pub target: ExportTarget,
+    /// Reimport every source without reading or updating the incremental import cache.
+    pub force: bool,
 }
 
 impl ExportTarget {
@@ -367,10 +374,10 @@ pub(super) fn cook_capture_archive(
     mut emit: impl FnMut(BuildEvent),
 ) -> Result<tempfile::TempPath, DeliveryError> {
     let project = project.canonicalize()?;
-    manifest
+    let profile = manifest
         .delivery
-        .get_or_insert_with(ProjectDelivery::default)
-        .scenes = vec![scene];
+        .get_or_insert_with(ProjectDelivery::default);
+    profile.scenes = vec![DeliveryAsset::Id(scene)];
     let mut cooker = prepare(
         &project,
         &manifest,
@@ -384,17 +391,18 @@ pub(super) fn cook_capture_archive(
         &mut stop,
         &mut emit,
     )?;
-    let assets = manifest
+    let profile = manifest
         .delivery
         .as_ref()
-        .map_or(&[][..], |profile| profile.assets.as_slice());
-    let pack = cooker.build_pack(&[scene], assets, &mut stop)?;
+        .ok_or(DeliveryError::MissingDeliveryProfile)?;
+    let roots = cooker.resolve_roots(profile)?;
+    let pack = cooker.build_pack(&roots.scenes, &roots.assets, &mut stop)?;
     check_stop(&mut stop)?;
     let archive = tempfile::Builder::new()
         .prefix("nara-shot-")
         .suffix(".npak")
         .tempfile()?;
-    write_archive(&pack, archive.as_file())?;
+    write_archive(&pack, &[], archive.as_file())?;
     Ok(archive.into_temp_path())
 }
 
@@ -407,7 +415,7 @@ fn cook_with_policy(
 ) -> Result<DeliveryReport, DeliveryError> {
     let project = project.canonicalize()?;
     check_stop(&mut stop)?;
-    let manifest = read_project_manifest(&project)?;
+    let manifest = read_manifest_config(&project)?;
     let profile = manifest
         .delivery
         .as_ref()
@@ -421,10 +429,11 @@ fn cook_with_policy(
         &mut stop,
         &mut emit,
     )?;
+    let roots = cooker.resolve_roots(profile)?;
     let mut inputs = CookInputs::default();
     let pack = cooker.build_pack_with_inputs(
-        &profile.scenes,
-        &profile.assets,
+        &roots.scenes,
+        &roots.assets,
         Some(&mut inputs),
         &mut stop,
     )?;
@@ -432,8 +441,8 @@ fn cook_with_policy(
     let archive = project_archive(&project);
     let (packs, bytes) = segments::cook(
         &pack,
-        &profile.scenes,
-        &profile.assets,
+        &roots.scenes,
+        &roots.boot_assets,
         &project,
         freshness::CookReceipt::new(&manifest.paths.assets, inputs)?,
         &mut stop,
@@ -448,7 +457,7 @@ fn cook_with_policy(
 pub fn export_project_for_target(
     project: &Path,
     output: &Path,
-    target: ExportTarget,
+    options: ExportOptions,
     trust: ProjectTrust,
     stop: impl FnMut() -> bool,
     emit: impl FnMut(BuildEvent),
@@ -456,7 +465,7 @@ pub fn export_project_for_target(
     export_project_for_target_with_importers(
         project,
         output,
-        target,
+        options,
         trust,
         default_importers()?,
         stop,
@@ -468,12 +477,13 @@ pub fn export_project_for_target(
 pub fn export_project_for_target_with_importers(
     project: &Path,
     output: &Path,
-    target: ExportTarget,
+    options: ExportOptions,
     trust: ProjectTrust,
     importers: ImporterRegistry,
     mut stop: impl FnMut() -> bool,
     mut emit: impl FnMut(BuildEvent),
 ) -> Result<DeliveryReport, DeliveryError> {
+    let ExportOptions { target, force } = options;
     if trust != ProjectTrust::Trusted {
         return Err(DeliveryError::UntrustedProject);
     }
@@ -491,7 +501,7 @@ pub fn export_project_for_target_with_importers(
     let output = parent.join(name);
     let project = project.canonicalize()?;
     check_export_stop(&mut stop)?;
-    let manifest = read_project_manifest(&project)?;
+    let manifest = read_manifest_config(&project)?;
     let profile = manifest
         .delivery
         .as_ref()
@@ -525,12 +535,16 @@ pub fn export_project_for_target_with_importers(
         &project,
         &manifest,
         target,
-        trust.into(),
+        CookPolicy {
+            publish_caches: !force,
+            ..trust.into()
+        },
         importers,
         &mut stop,
         &mut emit,
     )?;
-    let pack = cooker.build_pack(&profile.scenes, &profile.assets, &mut stop)?;
+    let roots = cooker.resolve_roots(profile)?;
+    let pack = cooker.build_pack(&roots.scenes, &roots.assets, &mut stop)?;
     let artifacts = tempfile::tempdir_in(&parent)?;
     let request = BuildRequest {
         artifact_directory: Some(artifacts.path()),
@@ -581,13 +595,14 @@ pub fn export_project_for_target_with_importers(
                 file.write_all(bytes)?;
                 file.sync_all()?;
             }
-            (GAME_ARCHIVE, write_archive(&pack, &archive)?, None)
+            let boot = segments::boot_products(&pack, &roots.boot_assets);
+            (GAME_ARCHIVE, write_archive(&pack, &boot, &archive)?, None)
         }
         ExportTarget::Web => {
             let packs = segments::export_web(
                 &pack,
-                &profile.scenes,
-                &profile.assets,
+                &roots.scenes,
+                &roots.boot_assets,
                 temporary.path(),
                 &mut stop,
             )?;
@@ -637,17 +652,19 @@ fn prepare(
         .delivery
         .as_ref()
         .ok_or(DeliveryError::MissingDeliveryProfile)?;
-    let project_schemas = if profile.scenes.is_empty() && profile.assets.is_empty() {
-        ComponentSchemaCatalog::default()
-    } else {
-        load_schemas(project, profile, target, policy, stop, emit)?
-    };
+    let project_schemas =
+        if profile.scenes.is_empty() && profile.assets.is_empty() && profile.boot_assets.is_empty()
+        {
+            ComponentSchemaCatalog::default()
+        } else {
+            load_schemas(project, profile, target, policy, stop, emit)?
+        };
     if !manifest.bitmasks.is_empty() {
         manifest.validate_bitmasks(&scene_schemas(&project_schemas)?)?;
     }
     Cooker::open(
         project,
-        &manifest.paths.assets,
+        &manifest.paths,
         target,
         policy,
         project_schemas,
@@ -740,8 +757,12 @@ fn build_features<'a>(
     features
 }
 
-fn write_archive(pack: &assets::Pack, mut file: &fs::File) -> Result<u64, DeliveryError> {
-    pack.write(&mut file)?;
+fn write_archive(
+    pack: &assets::Pack,
+    boot: &[AssetProductRef],
+    mut file: &fs::File,
+) -> Result<u64, DeliveryError> {
+    pack.write(&mut file, boot)?;
     file.flush()?;
     file.sync_all()?;
     Ok(file.metadata()?.len())

@@ -149,8 +149,12 @@ impl From<&ProjectCheckError> for Diagnostic {
             ProjectCheckError::AssetDirectory(path) => {
                 Self::error("nara.manifest.asset_directory", "manifest", message).at_path(path)
             }
+            ProjectCheckError::UnknownDeliveryAsset { .. } => {
+                Self::error("nara.manifest.unknown_delivery_asset", "manifest", message)
+                    .at_path("nara.toml")
+            }
             ProjectCheckError::Assets(error) => Self::from(error),
-            #[cfg(feature = "baozi-importer")]
+            #[cfg(feature = "delivery")]
             ProjectCheckError::Import(error) => Self::from(error),
             #[cfg(not(feature = "baozi-importer"))]
             ProjectCheckError::BaoziSettingsUnavailable { path, id } => {

@@ -91,12 +91,12 @@ fn write_2d(destination: &Path, package: &str, cargo: &str) -> Result<(), Starte
     let project_manifest = format!(
         include_str!("template/nara.toml.in"),
         name = toml_string(package),
-        scene_asset = scene_asset,
     );
     let scene = format!(
         include_str!("template/main.scene.ron"),
         document = new_id()?,
         entity = new_id()?,
+        camera = new_id()?,
         prefab_asset = prefab_asset,
     );
     let prefab = format!(
@@ -127,6 +127,10 @@ fn write_2d(destination: &Path, package: &str, cargo: &str) -> Result<(), Starte
         ("src/lib.rs", include_bytes!("template/lib.rs")),
         ("src/main.rs", main.as_bytes()),
         (
+            "src/editor_play.rs",
+            include_bytes!("template/editor_play.rs"),
+        ),
+        (
             "src/bin/nara_schema.rs",
             include_bytes!("template/nara_schema.rs"),
         ),
@@ -142,7 +146,6 @@ fn write_3d(destination: &Path, package: &str, cargo: &str) -> Result<(), Starte
     let project_manifest = format!(
         include_str!("template_3d/nara.toml.in"),
         name = toml_string(package),
-        scene_asset = scene_asset,
     );
     let scene = format!(
         include_str!("template_3d/assets/main.scene.ron"),

@@ -1,24 +1,30 @@
-use std::{
-    error::Error,
-    thread,
-    time::{Duration, Instant},
-};
+use std::time::Duration;
+#[cfg(not(target_arch = "wasm32"))]
+use std::{thread, time::Instant};
 
 use nara::{
-    asset::NpakEntryKind,
-    audio::{AudioBusId, AudioBusMeter, AudioStreamFormat, PlaybackState, StreamPlayback},
+    audio::{AudioBusId, AudioStreamFormat, StreamPlayback},
     ecs::bevy_ecs::error::Result as SystemResult,
-    input::ButtonTransitionPhase,
     prelude::*,
+};
+
+#[cfg(not(target_arch = "wasm32"))]
+use nara::{
+    audio::{AudioBusMeter, PlaybackState},
+    input::ButtonTransitionPhase,
 };
 
 use crate::{
     GameResult,
+    simulation::{Phase, Run},
+};
+#[cfg(not(target_arch = "wasm32"))]
+use crate::{
     pilot::{self, PilotRig},
-    simulation::{self, Phase, Run},
+    simulation,
 };
 
-use super::music::{IDLE_TRACK, crossfade, decode_track};
+use super::music::{IDLE_TRACK, crossfade, load_track};
 
 const CHARGED_TRACK: &str = "0193f300-657f-7000-8000-000000000003";
 const RELAY_CUE: &str = "0193f300-657f-7000-8000-000000000004";
@@ -31,14 +37,11 @@ struct RelayAudio {
     playing_charged: bool,
 }
 
-pub(super) fn install(
-    app: &mut App,
-    source: &RuntimeAssetSource,
-    camera: Entity,
-) -> Result<(), Box<dyn Error>> {
-    let idle = load_stream(source, IDLE_TRACK, AudioStreamFormat::Vorbis)?;
-    let charged = load_stream(source, CHARGED_TRACK, AudioStreamFormat::Opus)?;
+pub(super) fn install(app: &mut App, camera: Entity) -> GameResult<()> {
     let world = app.world_mut()?;
+    let source = world.resource::<RuntimeAssetSource>();
+    let idle = load_track(source, IDLE_TRACK, AudioStreamFormat::Vorbis)?;
+    let charged = load_track(source, CHARGED_TRACK, AudioStreamFormat::Opus)?;
     let (relay, playing_charged, paused) = {
         let run = world.resource::<Run>();
         (run.actors.relay, is_charged(run.phase), run.paused)
@@ -73,17 +76,6 @@ pub(super) fn install(
     });
     app.add_systems(Update, update)?;
     Ok(())
-}
-
-fn load_stream(
-    source: &RuntimeAssetSource,
-    id: &str,
-    format: AudioStreamFormat,
-) -> Result<AudioStream, Box<dyn Error>> {
-    let bytes = source
-        .backend()
-        .read_asset(id.parse()?, Some(NpakEntryKind::Raw))?;
-    Ok(decode_track(bytes, id, format)?)
 }
 
 fn is_charged(phase: Phase) -> bool {
@@ -122,10 +114,11 @@ fn update(
     Ok(())
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn verify(source: RuntimeAssetSource) -> GameResult<()> {
     let mut app = App::new();
     app.add_plugins(DefaultPlugins::headless())?;
-    app.set_asset_source(source.clone())?;
+    app.set_asset_source(source)?;
     simulation::install(&mut app)?;
     pilot::install(&mut app)?;
     pilot::install_footstep_audio(&mut app)?;
@@ -139,7 +132,7 @@ pub(crate) fn verify(source: RuntimeAssetSource) -> GameResult<()> {
         .world_mut()?
         .spawn(Transform3d::from_translation(origin - 10.0 * Vec3::X))
         .id();
-    install(&mut app, &source, listener)?;
+    install(&mut app, listener)?;
 
     let idle = until(&mut app, |mixer| {
         let playback = mixer.bgm_playback()?;
@@ -223,6 +216,7 @@ pub(crate) fn verify(source: RuntimeAssetSource) -> GameResult<()> {
     Ok(())
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn until<T>(app: &mut App, observe: impl Fn(&AudioMixer) -> Option<T>) -> GameResult<T> {
     let deadline = Instant::now() + Duration::from_secs(3);
     loop {
@@ -237,6 +231,7 @@ fn until<T>(app: &mut App, observe: impl Fn(&AudioMixer) -> Option<T>) -> GameRe
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn meter(mixer: &AudioMixer, id: &AudioBusId) -> AudioBusMeter {
     mixer.meter_snapshot().get(id).copied().unwrap_or_default()
 }

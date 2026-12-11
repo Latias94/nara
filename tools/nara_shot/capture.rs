@@ -1,6 +1,7 @@
 use std::{
     collections::BTreeSet,
     io::{self, Seek},
+    path::Path,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -26,7 +27,8 @@ use nara::{
         TimeSettingsError,
     },
     asset::{
-        AssetError, AssetLoadError, AssetProductRef, Assets, NpakEntryKind, RuntimeAssetSource,
+        AssetError, AssetLoadError, AssetProductRef, AssetSourcePath, Assets, NpakEntryKind,
+        RuntimeAssetSource,
         cooked::{NpakArchive, NpakError},
         image::ImageAsset,
         load_asset_product_sync,
@@ -62,7 +64,7 @@ use nara::{
         vfx::{ParticleEmitter3d, Trail3d},
     },
     scene::{
-        SceneAsset, SceneError, SceneSpawnOptions,
+        SceneAsset, SceneError, SceneSpawnOptions, SceneSpawnOutcome,
         components::{ModelScene3dSource, ParticleEmitter3dSource, Trail3dSource},
         cooked::{CookedSceneError, UnknownComponentPolicy},
         spatial::propagate_spatial_3d,
@@ -142,13 +144,13 @@ impl CaptureError {
     }
 }
 
-pub fn run(options: &Options) -> Result<CaptureReport, CaptureError> {
+pub fn run(options: &Options, out: &Path) -> Result<CaptureReport, CaptureError> {
     let archive_path = options.archive.as_path();
     let protected: Vec<_> = std::iter::once(archive_path)
         .chain(options.compare.as_deref())
         .collect();
     let outputs = options
-        .output_plan(&options.out, &protected)
+        .output_plan(out, &protected)
         .map_err(|error| CaptureError::Output(error.into()))?;
     let mut file = open_regular(archive_path)?;
     let archive = NpakArchive::from_file(file.try_clone()?)?;
@@ -159,7 +161,6 @@ pub fn run(options: &Options) -> Result<CaptureReport, CaptureError> {
         .to_hex()
         .to_string();
     let scene = select_scene(&archive, options.scene.as_deref())?;
-    let asset = SceneAsset::from_cooked(archive.read_product_kind(scene, NpakEntryKind::Scene)?)?;
     let reference = options
         .compare
         .as_deref()
@@ -167,72 +168,16 @@ pub fn run(options: &Options) -> Result<CaptureReport, CaptureError> {
         .transpose()
         .map_err(CaptureError::Reference)?;
 
-    let extent =
-        Extent2d::new(options.width, options.height).ok_or(CaptureError::IncompleteTarget)?;
-    let images = (0..outputs.views.len())
-        .map(|_| {
-            Ok(RenderImagePacket::new(
-                RenderImage2d::allocate_handle()?,
-                extent,
-            )?)
-        })
-        .collect::<Result<Vec<_>, CaptureError>>()?;
-    let fixed_dt = options.fixed_dt();
-    let mut app = preview_app(&images, fixed_dt)?;
-    let world = app.world_mut()?;
-    set_runtime_asset_source(
-        world,
-        RuntimeAssetSource::from_npak_archive(Arc::new(archive)),
-    )?;
-    let spawned = switch_scene_asset_sync_with_options(
-        world,
-        scene.source_id(),
-        &asset,
-        SceneSpawnOptions {
-            unknown_components: UnknownComponentPolicy::Skip,
-            skip_unregistered_dependencies: true,
-        },
-    )
-    .map_err(Box::new)?;
-    validate_scene_budget(world)?;
-    prepare_models_and_textures(world)?;
-    let bindings = bind_preview_cameras(&mut app, &images, options)?;
-
-    for _ in 0..options.steps {
-        app.update_with_delta(fixed_dt)?;
-    }
-    app.update_with_delta(Duration::ZERO)?;
+    let Preview {
+        mut app,
+        images,
+        bindings,
+        spawned,
+        default_light_applied,
+    } = prepare_preview(archive, scene, outputs.views.len(), options)?;
     let fixed_steps = app.world().resource::<FixedTime>().tick();
-    if fixed_steps != u64::from(options.steps) {
-        return Err(CaptureError::FixedSteps {
-            actual: fixed_steps,
-            expected: options.steps,
-        });
-    }
-    let extracted = app.world().resource::<ExtractedViews>().as_slice();
-    for (index, binding) in bindings.iter().enumerate() {
-        if !extracted.iter().any(|view| view.target == binding.target) {
-            return Err(CaptureError::NoCamera(index + 1));
-        }
-    }
-    let default_light_applied =
-        options.default_light && camera::apply_default_light(app.world_mut()?, &bindings);
-    if default_light_applied {
-        app.update_with_delta(Duration::ZERO)?;
-    }
-
-    let backends = match options.backend {
-        Backend::Auto => None,
-        Backend::Dx12 => Some(wgpu::Backends::DX12),
-        Backend::Vulkan => Some(wgpu::Backends::VULKAN),
-        Backend::Metal => Some(wgpu::Backends::METAL),
-        Backend::Gl => Some(wgpu::Backends::GL),
-    };
-    let requirements = app.world().resource::<GpuDeviceRequirements>().clone();
-    let gpu = OffscreenRunner::request_gpu(backends, Some(requirements))?;
-    let adapter = gpu.adapter().get_info();
-    let mut renderer = Renderer::new(gpu);
-    renderer.adopt_passes(app.world_mut()?)?;
+    let mut renderer = preview_renderer(&mut app, options.backend)?;
+    let adapter = renderer.context().adapter().get_info();
     let CapturedFrames {
         mut last,
         metrics,
@@ -357,6 +302,99 @@ pub fn run(options: &Options) -> Result<CaptureReport, CaptureError> {
             views,
         }),
     })
+}
+
+pub(super) struct Preview {
+    pub app: App,
+    pub images: Vec<RenderImagePacket>,
+    bindings: Arc<[camera::CameraBinding]>,
+    spawned: SceneSpawnOutcome,
+    default_light_applied: bool,
+}
+
+pub(super) fn prepare_preview(
+    archive: NpakArchive,
+    scene: AssetProductRef,
+    view_count: usize,
+    options: &Options,
+) -> Result<Preview, CaptureError> {
+    let asset = SceneAsset::from_cooked(archive.read_product_kind(scene, NpakEntryKind::Scene)?)?;
+    let extent =
+        Extent2d::new(options.width, options.height).ok_or(CaptureError::IncompleteTarget)?;
+    let images = (0..view_count)
+        .map(|_| {
+            Ok(RenderImagePacket::new(
+                RenderImage2d::allocate_handle()?,
+                extent,
+            )?)
+        })
+        .collect::<Result<Vec<_>, CaptureError>>()?;
+    let fixed_dt = options.fixed_dt();
+    let mut app = preview_app(&images, fixed_dt)?;
+    let world = app.world_mut()?;
+    set_runtime_asset_source(
+        world,
+        RuntimeAssetSource::from_npak_archive(Arc::new(archive)),
+    )?;
+    let spawned = switch_scene_asset_sync_with_options(
+        world,
+        scene.source_id(),
+        &asset,
+        SceneSpawnOptions {
+            unknown_components: UnknownComponentPolicy::Skip,
+            skip_unregistered_dependencies: true,
+        },
+    )
+    .map_err(Box::new)?;
+    validate_scene_budget(world)?;
+    prepare_models_and_textures(world)?;
+    let bindings = bind_preview_cameras(&mut app, &images, options)?;
+
+    for _ in 0..options.steps {
+        app.update_with_delta(fixed_dt)?;
+    }
+    app.update_with_delta(Duration::ZERO)?;
+    let fixed_steps = app.world().resource::<FixedTime>().tick();
+    if fixed_steps != u64::from(options.steps) {
+        return Err(CaptureError::FixedSteps {
+            actual: fixed_steps,
+            expected: options.steps,
+        });
+    }
+    let extracted = app.world().resource::<ExtractedViews>().as_slice();
+    for (index, binding) in bindings.iter().enumerate() {
+        if !extracted.iter().any(|view| view.target == binding.target) {
+            return Err(CaptureError::NoCamera(index + 1));
+        }
+    }
+    let default_light_applied =
+        options.default_light && camera::apply_default_light(app.world_mut()?, &bindings);
+    if default_light_applied {
+        app.update_with_delta(Duration::ZERO)?;
+    }
+
+    Ok(Preview {
+        app,
+        images,
+        bindings,
+        spawned,
+        default_light_applied,
+    })
+}
+
+pub(super) fn preview_renderer(app: &mut App, backend: Backend) -> Result<Renderer, CaptureError> {
+    let backends = match backend {
+        Backend::Auto => None,
+        Backend::Dx12 => Some(wgpu::Backends::DX12),
+        Backend::Vulkan => Some(wgpu::Backends::VULKAN),
+        Backend::Metal => Some(wgpu::Backends::METAL),
+        Backend::Gl => Some(wgpu::Backends::GL),
+    };
+    let requirements = app.world().resource::<GpuDeviceRequirements>().clone();
+    let gpu = OffscreenRunner::request_gpu(backends, Some(requirements))?;
+    let mut renderer = Renderer::new(gpu);
+    renderer.adopt_passes(app.world_mut()?)?;
+    Ok(renderer)
 }
 
 struct CapturedFrames {
@@ -588,7 +626,7 @@ fn bind_preview_cameras(
     Ok(bindings)
 }
 
-fn select_scene(
+pub(super) fn select_scene(
     archive: &NpakArchive,
     selector: Option<&str>,
 ) -> Result<AssetProductRef, CaptureError> {
@@ -602,7 +640,10 @@ fn select_scene(
             .next()
             .filter(|_| scenes.clone().nth(1).is_none()),
         Some(selector) => {
-            let id = selector.parse().ok();
+            let id = selector
+                .parse()
+                .ok()
+                .or_else(|| archive.resolve_path(&AssetSourcePath::new(selector).ok()?));
             scenes.clone().find(|entry| {
                 entry.reference().is_primary() && Some(entry.id) == id
                     || asset_product_path(entry.reference()).as_str() == selector

@@ -1,4 +1,6 @@
 pub mod bridge;
+#[cfg(all(feature = "hot-reload", any(unix, windows)))]
+mod hot_reload;
 mod manager;
 mod prefab_asset;
 mod schema_properties;
@@ -33,6 +35,8 @@ use crate::{
 };
 
 use crate::cooked::UnknownComponentPolicy;
+#[cfg(all(feature = "hot-reload", any(unix, windows)))]
+pub use hot_reload::{SceneHotReloadEvent, SceneHotReloadPlugin};
 pub(crate) use manager::SceneRetryStamp;
 pub use manager::{
     LiveEntityAddress, PrefabCommandsExt, PrefabInstantiateOptions, PrefabMember, PrefabOrigin,

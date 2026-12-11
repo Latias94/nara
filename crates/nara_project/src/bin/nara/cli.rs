@@ -43,40 +43,43 @@ use nara_project::{
 };
 
 mod args;
+mod help;
 use args::{Command, InspectTarget, PlayOptions};
 
 const HELP: &str = "\
 Nara project workflow
 
 Usage:
-  nara new <destination> --package <name> --nara-checkout <path> [--template <2d|3d>]
-  nara check <project> [--fix-sidecars] [--json]
-  nara inspect <project> [--scene <path|uuid> | --asset <path|uuid> | --schema-example <component_type>] [--json]
-  nara inspect <project> [--scene <path|uuid>] (--spatial-digest | --spatial-query <json-or-path>)
-  nara verify <project> [--suite <static|gameplay|perf|all>] [--scene <path|uuid>] [--trusted] [--json]
+  nara new <destination> --nara-checkout <path> [--package <name>] [--template <2d|3d>]
+  nara check [project] [--fix-sidecars] [--json]
+  nara inspect [project] [--scene <path|uuid> | --asset <path|uuid> | --schema-example <component_type>] [--json]
+  nara inspect [project] [--scene <path|uuid>] (--spatial-digest | --spatial-query <json-or-path>)
+  nara verify [project] [--suite <static|gameplay|perf|all|budget>] [--scene <path|uuid>] [--trusted] [--json]
     --scene selects authored scenes for static and perf checks.
     Gameplay uses --log <expected.json> or replay.json in the project directory.
     Perf options: --max-entities, --max-assets, --max-source-bytes, --max-archive-bytes,
     --max-cooked-products, --helper, --max-draw-calls, --max-frame-ns, --baseline-draw-calls.
-  nara verify <project> --budget (--budget-report <snapshot-or-trace.json> | --trusted --helper <path>) [--json]
+  nara verify [project] --budget (--budget-report <snapshot-or-trace.json> | --trusted --helper <path>) [--json]
     --budget-file <limits.ron|json> overrides nara.toml [verify.budget]. Flags override both.
     --max-vram-mb <MiB>, --max-steady-gpu-allocs <N>, --max-frame-p95-ms <ms>,
     --max-entities <N>, --max-resident-assets <N>, --trace-out <path.trace.json>.
     A budget probe runs in the project directory with --budget --json and optional --scene.
     Add --suite to include its checks alongside the runtime budget gate.
-  nara mcp serve <project> [--trusted] [--editor-ipc]
-  nara schema <project> [--trusted]
-  nara play <project> --trusted [--bin <name>] [--features <list>] [--release] [-- <game args>]
+  nara mcp serve [project] [--trusted] [--editor-ipc]
+  nara schema [project] [--trusted]
+  nara dev [project] --trusted [--bin <name>] [--features <list>] [--release] [-- <game args>]
+  nara play [project] --trusted [--bin <name>] [--features <list>] [--release] [-- <game args>]
   nara replay compare <expected.json> <actual.json> [replay options] [--json]
-  nara replay run <project> --trusted --log <expected.json> [--bin <name>] [--features <list>] [--release] [replay options] [--json] [-- <game args>]
-  nara replay run <project> --trusted --log <expected.json> --wasm <module.wasm> [replay options] [--json]
+  nara replay run [project] --trusted --log <expected.json> [--bin <name>] [--features <list>] [--release] [replay options] [--json] [-- <game args>]
+  nara replay run [project] --trusted --log <expected.json> --wasm <module.wasm> [replay options] [--json]
     Wasm requires Node.js and wasm-bindgen matching the module's build.
     --tier bit-exact|tolerance (default bit-exact)
     --tolerance name=eps or name[unit]=eps (repeatable), --default-tolerance eps
     --event-tick-window ticks (default 0)
     Wasm runs with Node.js on PATH and requires the nara_replay guest ABI.
 
-New creates a 2D starter by default.
+Project commands use the current directory by default. See `nara <command> --help`.
+New creates a 2D starter by default. Dev builds and runs the game with source assets.
 Check validates project manifests and sidecars. Pass --fix-sidecars to create missing sidecars.
 Validating custom Baozi sidecar settings requires the baozi-importer feature.
 Inspect reads manifests, assets, and cached schemas without changing the project.
@@ -88,19 +91,19 @@ declared required features. Trusted commands can execute project code.
 #[cfg(feature = "delivery")]
 const DELIVERY_HELP: &str = "
 Delivery:
-  nara cook <project> [--trusted] [--json]
+  nara cook [project] [--trusted] [--json]
   nara bake-lighting [--project <dir>] [--scene <path|uuid>] [--samples <u32>] [--bounces <u32>]
     [--atlas-size <u32>] [--output-dir <dir>] [--include-direct] [--dry-run] [--json]
     Bakes HDR scenes to <assets>/baked-lighting by default. Relative paths use the project directory.
     --include-direct transfers static punctual and ambient lighting to the bake and removes
     those lights from the baked scene copy.
-  nara shot <project> --out <image.png> [--scene <path|uuid>] [--archive <path.npak> | --cook [--trusted]] [--helper <path>] [--timeout-secs <seconds>] [--json]
+  nara shot [project] --out <image.png> [--scene <path|uuid>] [--archive <path.npak> | --cook [--trusted]] [--helper <path>] [--timeout-secs <seconds>] [--json]
     Capture options: --width, --height, --steps, --frames, --fixed-dt-ms, --camera-3d,
     --camera-2d, --camera <uuid|name|2d:override|3d:override> (repeatable),
     --aov <3d.depth|3d.normal|entity_id> and --probe <zfight|missing_mat|luma_hist> (repeatable),
     --default-light, --color-conversion, --backend, --compare, --channel-tolerance,
     --max-channel-diff, --max-mean-abs-error, --max-outlier-ratio.
-  nara export <project> [--target <host|web>] --out <new directory> --trusted [--json]
+  nara export [project] [--target <host|web>] --out <new directory> --trusted [--force] [--json]
 
 Cook uses the last compatible Schema cache unless --trusted refreshes it.
 Cook writes .nara/game.npak, .nara/assets.manifest, and .nara/packs/.
@@ -161,6 +164,7 @@ fn usage_exit(arguments: &[OsString]) -> ExitCode {
 fn execute(command: Command) -> Result<ExitCode, Box<dyn Error>> {
     match command {
         Command::Help => write!(io::stdout().lock(), "{HELP}{DELIVERY_HELP}")?,
+        Command::SubcommandHelp(help) => write!(io::stdout().lock(), "{help}")?,
         Command::Version => writeln!(io::stdout().lock(), "nara {}", env!("CARGO_PKG_VERSION"))?,
         Command::New {
             destination,
@@ -225,7 +229,7 @@ fn execute(command: Command) -> Result<ExitCode, Box<dyn Error>> {
                 }
             } else {
                 read_schema_cache(&project)?.ok_or_else(|| {
-                    format!("no Schema cache at {SCHEMA_CACHE_PATH}. Create it with `nara schema <project> --trusted`")
+                    format!("no Schema cache at {SCHEMA_CACHE_PATH}. Create it with `nara schema --trusted`")
                 })?
             };
             writeln!(io::stdout().lock(), "{}", catalog.to_json_string()?)?;
@@ -374,14 +378,14 @@ fn execute(command: Command) -> Result<ExitCode, Box<dyn Error>> {
         Command::Export {
             project,
             output,
-            target,
+            options,
             json,
         } => {
             return deliver(json, |stop, emit| {
                 export_project_for_target(
                     &project,
                     &output,
-                    target,
+                    options,
                     ProjectTrust::Trusted,
                     stop,
                     emit,
@@ -700,11 +704,22 @@ fn play(
         .chain(&options.features)
         .map(String::as_str)
         .collect();
+    if options.source {
+        if !package.has_feature("source") {
+            return Err("nara dev requires a project with a `source` Cargo feature".into());
+        }
+        features.extend(
+            ["desktop", "source", "hot-reload"]
+                .into_iter()
+                .filter(|name| package.has_feature(name)),
+        );
+    }
     features.sort_unstable();
     features.dedup();
     let request = BuildRequest {
         features: &features,
         release: options.release,
+        no_default_features: options.source,
         ..BuildRequest::new(project, package.name(), binary)
     };
     let interrupted = watch_interrupt()?;

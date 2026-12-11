@@ -1,10 +1,16 @@
 use std::error::Error;
 
-use game_components::Spin;
+use game_components::{Spin, register_game_components};
 use nara::prelude::{
-    App, AssetAppExt, Camera2d, Color, DefaultPlugins, Query, RegisterSceneComponent, Res,
-    RuntimeAssetSource, Transform2d, Update, VirtualTime,
+    App, AssetAppExt, DefaultPlugins, Query, Res, RuntimeAssetSource, Transform2d, Update,
+    VirtualTime,
 };
+
+#[cfg(all(
+    feature = "editor-play",
+    any(target_os = "linux", target_os = "macos", windows)
+))]
+mod editor_play;
 
 const ENTRY_SCENE: &str = "{entry_scene}";
 
@@ -29,31 +35,40 @@ pub async fn nara_segmented_start() -> Result<(), wasm_bindgen::JsValue> {
 
 #[cfg(not(target_arch = "wasm32"))]
 fn main() -> Result<(), Box<dyn Error>> {
+    #[cfg(all(
+        feature = "editor-play",
+        any(target_os = "linux", target_os = "macos", windows)
+    ))]
+    if let Some(snapshot) = editor_play::snapshot_argument(std::env::args_os().skip(1))? {
+        return editor_play::run(&snapshot);
+    }
     #[cfg(feature = "source")]
-    let source = {
-        let project = std::env::current_dir()?;
-        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-        {
-            use nara::reflect::{ComponentSchemaCatalog, Schema};
-
-            let schemas = ComponentSchemaCatalog::from_components([Spin::type_schema()?])?;
-            let importers = nara_project::workflow::project_preview_importers(&schemas)?;
-            RuntimeAssetSource::from_project_dir_with_importers_and_cache(
-                &project, "assets", importers,
-            )?
-        }
-        #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
-        RuntimeAssetSource::from_project_dir(&project, "assets")?
-    };
+    let source = mount_project(&std::env::current_dir()?)?;
     #[cfg(not(feature = "source"))]
     let source = {
         let path = std::env::current_exe()?.with_file_name("game.npak");
-        RuntimeAssetSource::from_npak(&path)
+        nara::scene::cooked::boot::open_scene_archive(&path)
             .map_err(|error| format!("could not open {}: {error}", path.display()))?
     };
 
     build_app(source)?.run()?;
     Ok(())
+}
+
+#[cfg(all(feature = "source", not(target_arch = "wasm32")))]
+fn mount_project(project: &std::path::Path) -> Result<RuntimeAssetSource, Box<dyn Error>> {
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    {
+        let schemas = game_components::game_component_schemas()?;
+        let importers = nara_project::workflow::project_preview_importers(&schemas)?;
+        Ok(
+            RuntimeAssetSource::from_project_dir_with_importers_and_cache(
+                project, "assets", importers,
+            )?,
+        )
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+    Ok(RuntimeAssetSource::from_project_dir(project, "assets")?)
 }
 
 fn build_app(source: RuntimeAssetSource) -> Result<App, Box<dyn Error>> {
@@ -62,14 +77,7 @@ fn build_app(source: RuntimeAssetSource) -> Result<App, Box<dyn Error>> {
     app.set_asset_source(source)?;
     #[cfg(all(feature = "source", any(unix, windows)))]
     app.add_plugin(nara::asset_watch::ProjectImportWatchPlugin)?;
-    app.register_scene_component::<Spin>()?;
-    app.world_mut()?.spawn((
-        Camera2d {
-            clear_color: Some(Color::rgb(0.04, 0.06, 0.1)),
-            ..Camera2d::default()
-        },
-        Transform2d::default(),
-    ));
+    register_game_components(&mut app)?;
 
     let entry = ENTRY_SCENE.parse()?;
     nara::scene::switch_scene_sync(app.world_mut()?, entry)?;

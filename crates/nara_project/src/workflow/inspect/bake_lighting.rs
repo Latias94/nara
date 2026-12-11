@@ -18,8 +18,7 @@ use nara_scene::{
 use serde::Serialize;
 
 use super::{
-    Diagnostic, IndexedAsset, InspectError, Inspection, diagnostics_ok, read_project_manifest,
-    scene,
+    Diagnostic, IndexedAsset, InspectError, Inspection, diagnostics_ok, read_manifest_config, scene,
 };
 use crate::workflow::{delivery::DeliveryError, diagnostics::DIAGNOSTICS_SCHEMA_VERSION};
 
@@ -34,7 +33,8 @@ mod trace;
 
 pub use environment::UnbakedEnvironment;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
 pub struct BakeLightingOptions {
     pub scene: Option<String>,
     pub samples: u32,
@@ -167,7 +167,7 @@ fn bake(
         return Err(invalid("lighting bake requires at least one sample"));
     }
     let project = project.canonicalize().map_err(invalid)?;
-    let manifest = read_project_manifest(&project)
+    let manifest = read_manifest_config(&project)
         .map_err(|error| InspectError::from(Diagnostic::from(&error)))?;
     // Keep the UUID check and publication in the same project-wide bake transaction.
     let _lock = (!options.dry_run)

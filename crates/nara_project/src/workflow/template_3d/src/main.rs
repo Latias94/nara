@@ -1,15 +1,14 @@
 use std::{error::Error, sync::Arc};
 
-use game_components::Turntable;
+use game_components::{Turntable, register_game_components};
 use nara::{
     asset::{
         AssetServer, Heightfield3dAsset, Heightfield3dLoader,
         model::{Material3dAsset, Material3dDescriptor},
     },
     prelude::{
-        App, AssetAppExt, Camera3d, Color, DefaultPlugins, Mesh3d, Quat, Query,
-        RegisterSceneComponent, Res, RuntimeAssetSource, StandardMaterial, Transform3d, Update,
-        Vec3, VirtualTime,
+        App, AssetAppExt, Camera3d, Color, DefaultPlugins, Mesh3d, Quat, Query, Res,
+        RuntimeAssetSource, StandardMaterial, Transform3d, Update, Vec3, VirtualTime,
     },
     render_core::material::PsoManifest,
     render3d::{configure_pso_prewarm, geometry::cuboid},
@@ -64,7 +63,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     #[cfg(not(feature = "source"))]
     let (source, manifest) = {
         let path = std::env::current_exe()?.with_file_name("game.npak");
-        nara::render3d::open_archive_with_pso(&path)
+        nara::scene::cooked::boot::open_scene_archive_with(&path, nara::render3d::read_pso_manifest)
             .map_err(|error| format!("could not open {}: {error}", path.display()))?
     };
     build_app(source, manifest)?.run()?;
@@ -75,9 +74,7 @@ fn main() -> Result<(), Box<dyn Error>> {
 fn mount_project(project: &std::path::Path) -> Result<RuntimeAssetSource, Box<dyn Error>> {
     #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     let importers = {
-        use nara::reflect::{ComponentSchemaCatalog, Schema};
-
-        let schemas = ComponentSchemaCatalog::from_components([Turntable::type_schema()?])?;
+        let schemas = game_components::game_component_schemas()?;
         nara_project::workflow::project_preview_importers(&schemas)?
     };
     #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
@@ -123,7 +120,7 @@ fn build_app(
     #[cfg(all(feature = "source", any(unix, windows)))]
     app.add_plugin(nara::asset_watch::ProjectImportWatchPlugin)?;
     configure_pso_prewarm(app.world_mut()?, manifest, &source)?;
-    app.register_scene_component::<Turntable>()?;
+    register_game_components(&mut app)?;
 
     let world = app.world_mut()?;
     world.spawn((

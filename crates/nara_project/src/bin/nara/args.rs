@@ -11,7 +11,9 @@ use nara_project::workflow::{
 };
 #[cfg(feature = "delivery")]
 use nara_project::workflow::{
-    bake_lighting::BakeLightingOptions, delivery::ExportTarget, shot::ShotOptions,
+    bake_lighting::BakeLightingOptions,
+    delivery::{ExportOptions, ExportTarget},
+    shot::ShotOptions,
 };
 
 #[cfg(feature = "delivery")]
@@ -25,6 +27,7 @@ mod verify;
 #[derive(Debug)]
 pub(super) enum Command {
     Help,
+    SubcommandHelp(&'static str),
     Version,
     New {
         destination: PathBuf,
@@ -95,7 +98,7 @@ pub(super) enum Command {
     Export {
         project: PathBuf,
         output: PathBuf,
-        target: ExportTarget,
+        options: ExportOptions,
         json: bool,
     },
 }
@@ -115,6 +118,7 @@ pub(super) struct PlayOptions {
     pub(super) binary: Option<String>,
     pub(super) features: Vec<String>,
     pub(super) release: bool,
+    pub(super) source: bool,
 }
 
 fn supports_json(command: &str) -> bool {
@@ -144,48 +148,44 @@ pub(super) fn parse(arguments: impl IntoIterator<Item = OsString>) -> Result<Com
         return Ok(Command::Help);
     };
     let command = command.to_str().ok_or("expected a command")?;
+    let arguments: Vec<_> = arguments.collect();
     match command {
-        "-h" | "--help" | "help" if arguments.next().is_none() => return Ok(Command::Help),
-        "-V" | "--version" if arguments.next().is_none() => return Ok(Command::Version),
-        "new" | "check" | "inspect" | "schema" | "play" | "replay" | "verify" | "mcp" => {}
-        #[cfg(feature = "delivery")]
-        "bake-lighting" => return bake_lighting::parse(arguments),
-        #[cfg(feature = "delivery")]
-        "cook" | "export" | "shot" => {}
-        _ => return Err(format!("unknown command {command:?}")),
+        "-h" | "--help" | "help" if arguments.is_empty() => return Ok(Command::Help),
+        "-V" | "--version" if arguments.is_empty() => return Ok(Command::Version),
+        _ => {}
     }
-    let path = path_arg(
-        &mut arguments,
-        if command == "new" {
-            "destination"
-        } else {
-            "project directory"
-        },
-    )?;
-    if matches!(path.to_str(), Some("--help" | "-h")) {
-        require_end(arguments)?;
-        return Ok(Command::Help);
+    let help =
+        super::help::subcommand(command).ok_or_else(|| format!("unknown command {command:?}"))?;
+    if arguments
+        .iter()
+        .take_while(|arg| *arg != "--")
+        .any(|arg| arg == "--help" || arg == "-h")
+    {
+        return Ok(Command::SubcommandHelp(help));
     }
-    if path.as_os_str().as_encoded_bytes().starts_with(b"--") {
-        let label = if command == "new" {
-            "destination"
-        } else {
-            "project directory"
-        };
-        return Err(format!("missing {label}"));
+    let mut arguments = arguments.into_iter().peekable();
+    #[cfg(feature = "delivery")]
+    if command == "bake-lighting" {
+        return bake_lighting::parse(arguments);
     }
+    if command == "new" {
+        let destination = value_path(&mut arguments, "destination")?;
+        return parse_new(destination, arguments);
+    }
+    if command == "mcp" {
+        return mcp::parse_mcp(arguments);
+    }
+    let path = project_arg(&mut arguments);
     match command {
-        "new" => parse_new(path, arguments),
         "check" => parse_check(path, arguments),
         "inspect" => parse_inspect(path, arguments),
         "schema" => Ok(Command::Schema {
             project: path,
             refresh: optional_flag(arguments, "--trusted")?,
         }),
-        "play" => parse_play(path, arguments),
+        "play" | "dev" => parse_play(path, arguments, command == "dev"),
         "replay" => replay::parse_replay(path, arguments),
         "verify" => verify::parse_verify(path, arguments),
-        "mcp" => mcp::parse_mcp(path, arguments),
         #[cfg(feature = "delivery")]
         "shot" => shot::parse_shot(path, arguments),
         #[cfg(feature = "delivery")]
@@ -193,6 +193,19 @@ pub(super) fn parse(arguments: impl IntoIterator<Item = OsString>) -> Result<Com
         #[cfg(feature = "delivery")]
         "export" => parse_export(path, arguments),
         _ => Err(format!("unknown command {command:?}")),
+    }
+}
+
+fn project_arg(arguments: &mut std::iter::Peekable<impl Iterator<Item = OsString>>) -> PathBuf {
+    if arguments
+        .peek()
+        .is_some_and(|value| !value.as_encoded_bytes().starts_with(b"-"))
+    {
+        arguments
+            .next()
+            .map_or_else(|| PathBuf::from("."), PathBuf::from)
+    } else {
+        PathBuf::from(".")
     }
 }
 
@@ -304,10 +317,12 @@ fn parse_export(
     let mut trusted = false;
     let mut output = None;
     let mut target = None;
+    let mut force = false;
     let mut json = false;
     while let Some(option) = arguments.next() {
         match option.to_str() {
             Some("--trusted") if !trusted => trusted = true,
+            Some("--force") if !force => force = true,
             Some("--json") if !json => json = true,
             Some("--out") if output.is_none() => {
                 let path = path_arg(&mut arguments, "--out")?;
@@ -334,7 +349,10 @@ fn parse_export(
     Ok(Command::Export {
         project,
         output: output.ok_or("export requires --out <directory>")?,
-        target: target.unwrap_or_default(),
+        options: ExportOptions {
+            target: target.unwrap_or_default(),
+            force,
+        },
         json,
     })
 }
@@ -352,7 +370,7 @@ fn parse_new(
                 package = Some(text_arg(&mut arguments, "--package")?)
             }
             Some("--nara-checkout") if checkout.is_none() => {
-                checkout = Some(path_arg(&mut arguments, "--nara-checkout")?)
+                checkout = Some(value_path(&mut arguments, "--nara-checkout")?)
             }
             Some("--template") if template.is_none() => {
                 template = Some(match text_arg(&mut arguments, "--template")?.as_str() {
@@ -366,20 +384,50 @@ fn parse_new(
             _ => return Err(unknown_option(&option)),
         }
     }
+    let package = package.map_or_else(|| infer_package(&destination), Ok)?;
     Ok(Command::New {
         destination,
-        package: package.ok_or("new requires --package <name>")?,
+        package,
         checkout: checkout.ok_or("new requires --nara-checkout <path>")?,
         template: template.unwrap_or_default(),
     })
 }
 
+fn infer_package(destination: &std::path::Path) -> Result<String, String> {
+    let err =
+        || "could not infer a package name from the destination. Pass --package <name>".to_owned();
+    let path = std::path::absolute(destination).map_err(|_| err())?;
+    let name = path.file_name().and_then(OsStr::to_str).ok_or_else(err)?;
+    let name = name
+        .split(|ch: char| !ch.is_ascii_alphanumeric() && ch != '_' && ch != '-')
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join("-")
+        .to_ascii_lowercase();
+    let name = name.trim_matches(['-', '_']);
+    if name.is_empty() || name.len() > 59 {
+        return Err(err());
+    }
+    if name.starts_with(|ch: char| ch.is_ascii_digit())
+        || name == "nara"
+        || name.starts_with("nara_")
+    {
+        Ok(format!("game-{name}"))
+    } else {
+        Ok(name.to_owned())
+    }
+}
+
 fn parse_play(
     project: PathBuf,
     mut arguments: impl Iterator<Item = OsString>,
+    source: bool,
 ) -> Result<Command, String> {
     let mut trusted = false;
-    let mut options = PlayOptions::default();
+    let mut options = PlayOptions {
+        source,
+        ..PlayOptions::default()
+    };
     let mut game_args = Vec::new();
     while let Some(option) = arguments.next() {
         match option.to_str() {
@@ -399,7 +447,10 @@ fn parse_play(
         }
     }
     if !trusted {
-        return Err("play requires --trusted to execute project code".into());
+        let command = if source { "dev" } else { "play" };
+        return Err(format!(
+            "{command} requires --trusted to execute project code"
+        ));
     }
     Ok(Command::Play {
         project,
