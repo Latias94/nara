@@ -205,6 +205,11 @@ impl Gpu3dPass {
             );
             self.gpu_particles_installed = true;
         }
+        if planning {
+            for feature in self.features_mut() {
+                feature.plan_target(world, frame);
+            }
+        }
         self.active_features_for_target = self.capture_features(world, frame, self.publish_csm);
         self.scene.capture_probes(world, &self.draws);
         let decal_frusta = frame.views().iter().filter_map(|view| {

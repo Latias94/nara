@@ -5,12 +5,15 @@ use super::post_process::{
     pipeline::{bind_group, binding, create_fullscreen_pipeline},
 };
 
-use crate::{WorldCanvasFrame, shader::builtin::CANVAS};
+use crate::{Color, ViewportRect, WorldCanvasFrame, shader::builtin::CANVAS};
 
 use super::{RenderPassContext, WgpuRenderError, premultiplied_clear_color};
 
 #[derive(Default)]
-pub(super) struct CanvasPipelines(HashMap<wgpu::TextureFormat, wgpu::RenderPipeline>);
+pub(super) struct CanvasPipelines {
+    composite: HashMap<wgpu::TextureFormat, wgpu::RenderPipeline>,
+    clear: HashMap<wgpu::TextureFormat, wgpu::RenderPipeline>,
+}
 
 impl CanvasPipelines {
     pub(super) fn composite(
@@ -20,9 +23,9 @@ impl CanvasPipelines {
         canvas: Option<WorldCanvasFrame>,
     ) -> Result<(), WgpuRenderError> {
         let pipeline = self
-            .0
+            .composite
             .entry(context.target.format)
-            .or_insert_with(|| create_pipeline(context.device, context.target.format));
+            .or_insert_with(|| create_pipeline(context.device, context.target.format, "fs_main"));
         let viewport = canvas.map(CanvasViewport::new);
         let rect = CanvasViewport::target_edges(viewport, context.target.extent);
         let uniform = context.upload_buffer(
@@ -57,9 +60,62 @@ impl CanvasPipelines {
         }
         Ok(())
     }
+
+    pub(super) fn clear_viewport(
+        &mut self,
+        context: &mut RenderPassContext<'_>,
+        viewport: ViewportRect,
+        color: Color,
+        preserve_outside: bool,
+    ) -> Result<(), WgpuRenderError> {
+        let pipeline = self
+            .clear
+            .entry(context.target.format)
+            .or_insert_with(|| create_pipeline(context.device, context.target.format, "fs_clear"));
+        let color = premultiplied_clear_color(color);
+        let rgba = [
+            color.r as f32,
+            color.g as f32,
+            color.b as f32,
+            color.a as f32,
+        ];
+        let uniform = context.upload_buffer(
+            "nara_viewport_clear",
+            wgpu::BufferUsages::UNIFORM,
+            bytemuck::bytes_of(&rgba),
+        )?;
+        let group = bind_group(
+            context.device,
+            "nara_viewport_clear",
+            &pipeline.get_bind_group_layout(0),
+            &[binding(2, uniform.as_entire_binding())],
+        );
+        let load = if preserve_outside {
+            wgpu::LoadOp::Load
+        } else {
+            wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT)
+        };
+        let mut pass = context.begin_color_pass("nara_viewport_clear", load);
+        pass.set_scissor_rect(
+            viewport.physical_x,
+            viewport.physical_y,
+            viewport.physical_width,
+            viewport.physical_height,
+        );
+        pass.set_pipeline(pipeline);
+        pass.set_bind_group(0, &group, &[]);
+        pass.draw(0..3, 0..1);
+        drop(pass);
+        context.record_draw_calls(1);
+        Ok(())
+    }
 }
 
-fn create_pipeline(device: &wgpu::Device, format: wgpu::TextureFormat) -> wgpu::RenderPipeline {
+fn create_pipeline(
+    device: &wgpu::Device,
+    format: wgpu::TextureFormat,
+    fragment_entry: &str,
+) -> wgpu::RenderPipeline {
     let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some("nara_canvas_shader"),
         source: wgpu::ShaderSource::Wgsl(CANVAS.into()),
@@ -69,7 +125,7 @@ fn create_pipeline(device: &wgpu::Device, format: wgpu::TextureFormat) -> wgpu::
         "nara_canvas_pipeline",
         None,
         (&shader, "vs_main"),
-        (&shader, "fs_main"),
+        (&shader, fragment_entry),
         format.into(),
     )
 }

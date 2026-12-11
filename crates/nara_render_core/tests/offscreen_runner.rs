@@ -501,6 +501,17 @@ fn vulkan_budget_counts_active_and_idle_history_textures() {
         .populate_gpu_budget(&mut budget, &output.report);
     assert_eq!(budget.gpu_active_textures, 1);
     assert_eq!(budget.gpu_idle_texture_bytes, pool_bytes);
+    drop(output);
+    assert!(runner.renderer().estimated_idle_texture_bytes() > pool_bytes);
+    runner
+        .renderer_mut()
+        .set_idle_texture_budget_bytes(pool_bytes);
+    assert!(runner.renderer().estimated_idle_texture_bytes() <= pool_bytes);
+    runner.renderer_mut().set_idle_texture_budget_bytes(0);
+    assert_eq!(runner.renderer().estimated_idle_texture_bytes(), 0);
+    let output = runner.step(step).unwrap();
+    drop(output);
+    assert_eq!(runner.renderer().estimated_idle_texture_bytes(), 0);
     runner.finish().unwrap();
 }
 

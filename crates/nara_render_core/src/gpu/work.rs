@@ -195,10 +195,12 @@ impl GpuMap {
 }
 
 pub(super) enum GpuEvent {
-    #[cfg(any(test, target_arch = "wasm32"))]
+    #[cfg(test)]
     Wake,
     #[cfg(any(test, not(target_arch = "wasm32")))]
     Verified(SubmissionTicket),
+    #[cfg(any(test, target_arch = "wasm32"))]
+    QueueDrained(SubmissionTicket),
     Mapped {
         epoch: GpuEpoch,
         map: u64,
@@ -423,7 +425,7 @@ struct PendingMap {
 struct PendingWork {
     serial: u64,
     map_serial: u64,
-    last_verified: u64,
+    completed_through: u64,
     submissions: BTreeMap<u64, PendingSubmission>,
     maps: BTreeMap<u64, PendingMap>,
 }
@@ -681,6 +683,13 @@ impl GpuBoundary<'_> {
                 GpuEvent::Verified(ticket) if ticket.epoch == self.0.epoch => {
                     self.verify(ticket, true)
                 }
+                #[cfg(any(test, target_arch = "wasm32"))]
+                GpuEvent::QueueDrained(ticket) if ticket.epoch == self.0.epoch => {
+                    let mut work = lock(&self.0.work);
+                    work.completed_through = work.completed_through.max(ticket.serial);
+                    drop(work);
+                    self.retire_completed();
+                }
                 GpuEvent::Mapped { epoch, map, ok } if epoch == self.0.epoch => {
                     if let Some(pending) = lock(&self.0.work).maps.get_mut(&map) {
                         pending.mapped.get_or_insert(ok);
@@ -717,7 +726,7 @@ impl GpuBoundary<'_> {
             return;
         }
         if succeeded {
-            work.last_verified = work.last_verified.max(ticket.serial);
+            work.completed_through = work.completed_through.max(ticket.serial);
             if let Some(pending) = work.submissions.get_mut(&ticket.serial) {
                 pending.verified = true;
             }
@@ -730,11 +739,17 @@ impl GpuBoundary<'_> {
                 pending.result.settle(GpuWorkStatus::Failed);
             }
         }
+        drop(work);
+        self.retire_completed();
+    }
+
+    fn retire_completed(&self) {
+        let mut work = lock(&self.0.work);
         while work
             .submissions
             .first_key_value()
             .is_some_and(|(&serial, pending)| {
-                pending.verified || pending.failed && serial < work.last_verified
+                pending.verified || pending.failed && serial <= work.completed_through
             })
         {
             let inbox = lock(&self.0.ingress.inbox);

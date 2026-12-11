@@ -3,25 +3,56 @@ use std::ops::Range;
 use nara_render_data::ReflectionCaptureMode;
 
 use super::{
-    Arc, BakePass, Baker, CUBE_LAYERS, CUBE_SIZE, CacheEntry, CacheKey, CaptureKey,
+    Arc, BakePass, Baker, CUBE_LAYERS, CUBE_MIPS, CUBE_SIZE, CacheEntry, CacheKey, CaptureKey,
     EnvironmentViews, FORMAT, HashSet, IblBindings, IblCache, RenderPassContext, SAMPLED,
     SamplerDescriptor, SpecularAtlas, WgpuRenderError, bake_shader, fallback, sampler_entry,
     square, storage_view, texture_entry,
 };
 use crate::gpu::{pipeline::DEPTH_FORMAT, reflections::CaptureRequest};
 
+const CAPTURE_CACHE_BUDGET_BYTES: u64 = 64 * 1024 * 1024;
+const FILTERED_CUBE_BYTES: u64 = {
+    const RGBA16_FLOAT_BYTES: u64 = 8;
+    let mut bytes = 0;
+    let mut mip = 0;
+    while mip < CUBE_MIPS {
+        let side = (CUBE_SIZE >> mip) as u64;
+        bytes += side * side * CUBE_LAYERS as u64 * RGBA16_FLOAT_BYTES;
+        mip += 1;
+    }
+    bytes
+};
+
 #[derive(Clone)]
 pub(super) struct CaptureProgress {
     request: CaptureRequest,
-    targets: Arc<CaptureTargets>,
-    next_face: u32,
+    pending: Option<PendingCapture>,
     completed: Option<CompletedCapture>,
+    last_used: u64,
 }
 
 #[derive(Clone)]
-struct CompletedCapture {
-    absolute_origin: [f64; 3],
-    cube: SpecularAtlas,
+struct PendingCapture {
+    targets: Arc<CaptureTargets>,
+    next_face: u32,
+}
+
+#[derive(Clone)]
+enum CompletedCapture {
+    Resident {
+        absolute_origin: [f64; 3],
+        cube: SpecularAtlas,
+    },
+    Evicted,
+}
+
+impl CaptureProgress {
+    fn cube(&self) -> Option<&SpecularAtlas> {
+        match self.completed.as_ref()? {
+            CompletedCapture::Resident { cube, .. } => Some(cube),
+            CompletedCapture::Evicted => None,
+        }
+    }
 }
 
 pub(in crate::gpu) struct CaptureWork {
@@ -82,21 +113,81 @@ impl CaptureTargets {
 }
 
 impl IblCache {
+    pub(super) fn trim_captures(&mut self) {
+        self.trim_capture_cache(CAPTURE_CACHE_BUDGET_BYTES);
+    }
+
+    fn trim_capture_cache(&mut self, budget_bytes: u64) {
+        let captures = &self.published.captures;
+        let mut bytes = captures
+            .values()
+            .filter(|capture| capture.cube().is_some())
+            .count() as u64
+            * FILTERED_CUBE_BYTES;
+        let mut evicted = HashSet::new();
+        if bytes > budget_bytes {
+            let mut idle: Vec<_> = captures
+                .iter()
+                .filter(|(_, capture)| capture.last_used < self.frame && capture.cube().is_some())
+                .map(|(&key, capture)| (capture.last_used, key))
+                .collect();
+            idle.sort_unstable_by_key(|&(last_used, (_, entity))| (last_used, entity));
+            for (_, key) in idle {
+                evicted.insert(key);
+                bytes -= FILTERED_CUBE_BYTES;
+                if bytes <= budget_bytes {
+                    break;
+                }
+            }
+        }
+        if evicted.is_empty()
+            && !captures
+                .values()
+                .any(|capture| capture.last_used < self.frame && capture.pending.is_some())
+        {
+            return;
+        }
+        let state = Arc::make_mut(&mut self.published);
+        for capture in state.captures.values_mut() {
+            if capture.last_used < self.frame {
+                capture.pending = None;
+            }
+        }
+        state
+            .captures
+            .retain(|_, capture| capture.last_used == self.frame || capture.completed.is_some());
+        for key in &evicted {
+            if let Some(capture) = state.captures.get_mut(key) {
+                capture.completed = Some(CompletedCapture::Evicted);
+            }
+        }
+        state
+            .entries
+            .retain(|entry| !matches!(entry.key, CacheKey::Capture(key) if evicted.contains(&key)));
+        self.recorded = Arc::clone(&self.published);
+    }
+
     pub(in crate::gpu) fn has_capture(&self, key: CaptureKey) -> bool {
         self.recorded
             .captures
             .get(&key)
-            .is_some_and(|state| state.completed.is_some())
+            .and_then(CaptureProgress::cube)
+            .is_some()
     }
 
     pub(in crate::gpu) fn capture_slot(&self, key: CaptureKey) -> Option<(u32, [f64; 3])> {
-        let capture = self.recorded.captures.get(&key)?.completed.as_ref()?;
+        let CompletedCapture::Resident {
+            absolute_origin, ..
+        } = self.recorded.captures.get(&key)?.completed.as_ref()?
+        else {
+            return None;
+        };
         let entry = self
             .recorded
             .entries
             .iter()
             .find(|entry| entry.key == CacheKey::Capture(key))?;
-        Some((entry.maps.slot, capture.absolute_origin))
+        Some((entry.maps.slot, *absolute_origin))
     }
 
     pub(in crate::gpu) fn plan_capture(
@@ -105,23 +196,20 @@ impl IblCache {
     ) -> Option<(CaptureRequest, Range<u32>)> {
         let previous = cache.and_then(|cache| cache.recorded.captures.get(&request.key));
         let revision = request.settings.refresh_revision();
+        let evicted = previous
+            .is_some_and(|capture| matches!(capture.completed, Some(CompletedCapture::Evicted)));
+        let refresh = revision != 0
+            && previous
+                .is_none_or(|capture| capture.request.settings.refresh_revision() != revision);
         let budget = match request.settings.mode {
             ReflectionCaptureMode::RealtimeAmortized { faces_per_frame } => faces_per_frame,
-            ReflectionCaptureMode::OnDemand
-                if revision != 0
-                    && previous.is_none_or(|capture| {
-                        capture.request.settings.refresh_revision() != revision
-                    }) =>
-            {
-                CUBE_LAYERS
-            }
+            ReflectionCaptureMode::OnDemand if evicted || refresh => CUBE_LAYERS,
             _ => return None,
         };
         let (locked, first) = previous
-            .filter(|capture| {
-                capture.next_face != 0 && capture.request.settings == request.settings
-            })
-            .map_or((request, 0), |capture| (capture.request, capture.next_face));
+            .filter(|capture| capture.request.settings == request.settings)
+            .and_then(|capture| Some((capture.request, capture.pending.as_ref()?.next_face)))
+            .unwrap_or((request, 0));
         Some((locked, first..(first + budget).min(CUBE_LAYERS)))
     }
 
@@ -149,16 +237,20 @@ impl IblCache {
         let (request, faces) = Self::plan_capture(Some(self), request)?;
         let previous = self.recorded.captures.get(&request.key);
         let targets = previous
-            .filter(|capture| capture.request.settings.resolution == request.settings.resolution)
+            .and_then(|capture| capture.pending.as_ref())
+            .filter(|pending| pending.next_face == faces.start)
             .map_or_else(
                 || Arc::new(CaptureTargets::new(context, request.settings.resolution)),
-                |capture| Arc::clone(&capture.targets),
+                |pending| Arc::clone(&pending.targets),
             );
         let capture = CaptureProgress {
             request,
-            targets: Arc::clone(&targets),
-            next_face: faces.end % CUBE_LAYERS,
+            pending: (faces.end < CUBE_LAYERS).then(|| PendingCapture {
+                targets: Arc::clone(&targets),
+                next_face: faces.end,
+            }),
             completed: previous.and_then(|capture| capture.completed.clone()),
+            last_used: self.frame,
         };
         self.stage(context.frame)
             .captures
@@ -178,14 +270,25 @@ impl IblCache {
         capture: CaptureKey,
         keep: &HashSet<CacheKey>,
     ) -> Result<(), WgpuRenderError> {
-        if self.capture_slot(capture).is_some() {
-            return Ok(());
-        }
-        let Some(completed) = self
+        let frame = self.frame;
+        if self
             .recorded
             .captures
             .get(&capture)
-            .and_then(|capture| capture.completed.clone())
+            .is_some_and(|state| state.last_used != frame)
+            && let Some(state) = self.stage(context.frame).captures.get_mut(&capture)
+        {
+            state.last_used = frame;
+        }
+        if self.capture_slot(capture).is_some() {
+            return Ok(());
+        }
+        let Some(cube) = self
+            .recorded
+            .captures
+            .get(&capture)
+            .and_then(CaptureProgress::cube)
+            .cloned()
         else {
             return Ok(());
         };
@@ -194,7 +297,7 @@ impl IblCache {
             .atlas
             .as_ref()
             .expect("reserved atlas slot")
-            .copy_from(context, &completed.cube, 0, slot);
+            .copy_from(context, &cube, 0, slot);
         let irradiance = self
             .fallback
             .get_or_insert_with(|| fallback(context))
@@ -218,8 +321,8 @@ impl IblCache {
             return Ok(());
         }
         let key = work.request.key;
-        let cube = match self.recorded.captures[&key].completed.as_ref() {
-            Some(completed) => completed.cube.clone(),
+        let cube = match self.recorded.captures[&key].cube() {
+            Some(cube) => cube.clone(),
             None => SpecularAtlas::grow(context, None, 1, std::iter::empty())?,
         };
         let sampler = context.image_sampler(SamplerDescriptor::LINEAR_CLAMP);
@@ -251,10 +354,14 @@ impl IblCache {
             .captures
             .get_mut(&key)
             .expect("recorded capture")
-            .completed = Some(CompletedCapture {
+            .completed = Some(CompletedCapture::Resident {
             absolute_origin: work.request.absolute_origin,
             cube,
         });
         Ok(())
     }
 }
+
+#[cfg(all(test, not(target_family = "wasm")))]
+#[path = "../../../tests/unit/gpu/ibl_capture_tests.rs"]
+mod tests;

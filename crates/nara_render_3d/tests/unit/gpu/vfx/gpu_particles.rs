@@ -6,8 +6,9 @@ use nara_asset::model::{
 };
 use nara_core::{Color, Vec2};
 use nara_render_core::{
-    Extent2d, ExtractedViews, RenderFrameSourceGeneration, RenderImage2d, RenderImagePacket,
-    RenderTarget, ViewLoadOp, ViewportRect, build_image_render_frame_packet,
+    Extent2d, ExtractedViews, RenderFrameBuilder, RenderFrameSourceGeneration, RenderImage2d,
+    RenderImagePacket, RenderTarget, RenderTargetDependency, ViewLoadOp, ViewportRect,
+    build_image_render_frame_packet,
     gpu::{GpuContext, RenderInput, Renderer, post_process::HdrSettings},
 };
 use nara_scene::{
@@ -21,6 +22,65 @@ use crate::{
     gpu::readback::{capture_pixels, read_image},
     vfx,
 };
+
+#[test]
+fn particle_driver_uses_priority_and_layers_independently_of_plan_order() {
+    let mut world = World::new();
+    let main = world.spawn(RenderLayers::DEFAULT).id();
+    let auxiliary = world.spawn(RenderLayers::DEFAULT.with(2)).id();
+    let extent = Extent2d::new(64, 64).unwrap();
+    let viewport = ViewportRect::from_extent(extent).unwrap();
+    let mapping = Projection3d::default()
+        .view_mapping(Mat4::IDENTITY, viewport)
+        .unwrap()
+        .into();
+    let generation = RenderFrameSourceGeneration::try_acquire().unwrap();
+    let packet = |camera_entity, order, id| {
+        let image =
+            RenderImagePacket::new(RenderImage2d::allocate_handle().unwrap(), extent).unwrap();
+        let mut views = ExtractedViews::default();
+        views.push(ExtractedView {
+            id,
+            camera_entity,
+            target: RenderTarget::Image(image.image()),
+            viewport,
+            mapping,
+            order,
+            load: ViewLoadOp::Clear(Color::BLACK),
+        });
+        build_image_render_frame_packet(generation, 0, &views, image)
+            .unwrap()
+            .unwrap()
+    };
+    let auxiliary_id = RenderViewId::try_acquire().unwrap();
+    let main_id = RenderViewId::try_acquire().unwrap();
+    let tied_id = RenderViewId::try_acquire().unwrap();
+    let auxiliary = packet(auxiliary, 1, auxiliary_id);
+    let main = packet(main, 0, main_id);
+    let tied = packet(main.views()[0].camera_entity, 0, tied_id);
+    let mut particles = GpuParticles::default();
+    for plans in [[&auxiliary, &tied, &main], [&main, &auxiliary, &tied]] {
+        particles.begin_frame_extraction(&world, &plans, true);
+        for plan in plans {
+            particles.plan_target(&world, plan);
+        }
+        assert_eq!(
+            driver_for(&particles.drivers, RenderLayers::DEFAULT),
+            Some(main_id)
+        );
+        assert_eq!(
+            driver_for(&particles.drivers, RenderLayers::layer(2)),
+            Some(auxiliary_id)
+        );
+        assert_eq!(driver_for(&particles.drivers, RenderLayers::layer(3)), None);
+    }
+    particles.begin_frame_extraction(&world, &[&main, &auxiliary], true);
+    particles.plan_target(&world, &auxiliary);
+    assert_eq!(
+        driver_for(&particles.drivers, RenderLayers::DEFAULT),
+        Some(auxiliary_id)
+    );
+}
 
 #[test]
 fn gpu_particle_shader_and_storage_layouts_agree() {
@@ -111,7 +171,11 @@ fn gpu_particles_draw_and_bounce_with_off_and_x4_msaa() {
                     ..Default::default()
                 },
                 Transform3d::from_translation(base),
+                RenderLayers::DEFAULT.with(1),
             ))
+            .id();
+        let auxiliary_camera = world
+            .spawn((Camera3d::default(), Transform3d::from_translation(base)))
             .id();
         let wall = Arc::new(
             MeshAsset::new(
@@ -138,6 +202,7 @@ fn gpu_particles_draw_and_bounce_with_off_and_x4_msaa() {
             Mesh3d(wall),
             StandardMaterial(wall_material),
             Transform3d::from_translation(base),
+            RenderLayers::layer(1),
         ));
         let settings = GpuParticleEmitter3d {
             max_particles: 16_384,
@@ -183,8 +248,9 @@ fn gpu_particles_draw_and_bounce_with_off_and_x4_msaa() {
         let viewport = ViewportRect::new(0, 0, 64, 64).unwrap();
         let image =
             RenderImagePacket::new(RenderImage2d::allocate_handle().unwrap(), extent).unwrap();
-        let mut views = ExtractedViews::default();
-        views.push(ExtractedView {
+        let auxiliary_image =
+            RenderImagePacket::new(RenderImage2d::allocate_handle().unwrap(), extent).unwrap();
+        let main_view = ExtractedView {
             id: RenderViewId::try_acquire().unwrap(),
             camera_entity: camera,
             target: RenderTarget::Image(image.image()),
@@ -199,7 +265,16 @@ fn gpu_particles_draw_and_bounce_with_off_and_x4_msaa() {
             .into(),
             order: 0,
             load: ViewLoadOp::Clear(Color::BLACK),
+        };
+        let mut views = ExtractedViews::default();
+        views.push(ExtractedView {
+            id: RenderViewId::try_acquire().unwrap(),
+            camera_entity: auxiliary_camera,
+            target: RenderTarget::Image(auxiliary_image.image()),
+            order: 1,
+            ..main_view
         });
+        views.push(main_view);
         let generation = RenderFrameSourceGeneration::try_acquire().unwrap();
         for frame in 0..9 {
             if frame == 8 {
@@ -208,11 +283,17 @@ fn gpu_particles_draw_and_bounce_with_off_and_x4_msaa() {
                 world.despawn(through);
             }
             app.update_with_delta(Duration::from_millis(80)).unwrap();
-            let packet = build_image_render_frame_packet(generation, frame, &views, image)
-                .unwrap()
+            let mut builder = RenderFrameBuilder::new(generation, frame, &views);
+            builder.add_image(auxiliary_image);
+            builder.add_image(image);
+            builder.add_dependency(RenderTargetDependency {
+                producer: auxiliary_image.image(),
+                consumer: main_view.target,
+            });
+            let output = renderer
+                .render_frame(app.world(), &builder.build().unwrap(), &[])
                 .unwrap();
-            let input = RenderInput::capture(app.world(), packet);
-            let (output, report) = renderer.render_to_image(app.world(), &input).unwrap();
+            let report = output.report;
             if (3..8).contains(&frame) {
                 assert_eq!(
                     report.work.created_buffer_calls, 0,
@@ -224,7 +305,12 @@ fn gpu_particles_draw_and_bounce_with_off_and_x4_msaa() {
                 );
             }
             if matches!(frame, 0 | 7 | 8) {
-                let pixels = read_image(&gpu, &output);
+                let (_, main) = output
+                    .images
+                    .iter()
+                    .find(|(packet, _)| *packet == image)
+                    .unwrap();
+                let pixels = read_image(&gpu, main);
                 let bounce_px = pixels[32 * 64 + 16];
                 let through_px = pixels[32 * 64 + 48];
                 assert_eq!(
@@ -237,6 +323,15 @@ fn gpu_particles_draw_and_bounce_with_off_and_x4_msaa() {
                     frame == 0,
                     "through {samples:?} base {base:?} frame {frame} px={through_px:?} bounce={bounce_px:?}"
                 );
+                if frame == 7 {
+                    let (_, auxiliary) = output
+                        .images
+                        .iter()
+                        .find(|(packet, _)| *packet == auxiliary_image)
+                        .unwrap();
+                    let pixels = read_image(&gpu, auxiliary);
+                    assert!(pixels[32 * 64 + 16][0] > 200);
+                }
             }
         }
     }

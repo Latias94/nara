@@ -14,6 +14,71 @@ use crate::gpu::Surface;
 use super::{Water3d, foam::FoamPosePath, water_elapsed_from_time};
 
 #[test]
+fn water_and_fft_shader_buffer_layouts_match_rust() {
+    use crate::shader::builtin::{FFT_OCEAN_3D, WATER_3D};
+
+    fn check(module: &naga::Module, binding: u32, size: usize, offsets: &[u32]) {
+        let global = module
+            .global_variables
+            .iter()
+            .map(|(_, global)| global)
+            .find(|global| {
+                global
+                    .binding
+                    .is_some_and(|slot| slot.group == 0 && slot.binding == binding)
+            })
+            .unwrap();
+        let mut layout = &module.types[global.ty].inner;
+        if let naga::TypeInner::Array { base, stride, .. } = *layout {
+            assert_eq!(stride as usize, size);
+            layout = &module.types[base].inner;
+        }
+        let naga::TypeInner::Struct { members, span } = layout else {
+            panic!("expected a struct at binding {binding}");
+        };
+        assert_eq!(*span as usize, size);
+        assert!(
+            members
+                .iter()
+                .map(|member| member.offset)
+                .eq(offsets.iter().copied())
+        );
+    }
+
+    let water = naga::front::wgsl::parse_str(WATER_3D).unwrap();
+    let fft = naga::front::wgsl::parse_str(FFT_OCEAN_3D).unwrap();
+    check(
+        &water,
+        0,
+        size_of::<super::WaterUniform>(),
+        &[
+            0, 64, 112, 160, 176, 192, 208, 224, 240, 288, 448, 464, 480, 496, 512, 528, 544, 560,
+            576, 592, 608, 624, 640, 656, 672, 688, 704, 720, 736,
+        ],
+    );
+    check(
+        &fft,
+        0,
+        size_of::<super::ocean::OceanUniform>(),
+        &[0, 4, 8, 12, 16, 24, 28, 32, 48],
+    );
+    check(
+        &fft,
+        5,
+        size_of::<super::foam::FoamUniform>(),
+        &[0, 64, 80, 96, 112, 128, 176, 192],
+    );
+    for (module, binding) in [(&water, 9), (&fft, 11)] {
+        check(
+            module,
+            binding,
+            size_of::<crate::interactors::GpuWorldInteractor3d>(),
+            &[0, 16, 32, 48],
+        );
+    }
+}
+
+#[test]
 fn subpixel_child_edits_invalidate_foam_even_if_the_global_is_unchanged() {
     let mut app = App::new();
     app.add_plugin(Spatial3dPlugin).unwrap();

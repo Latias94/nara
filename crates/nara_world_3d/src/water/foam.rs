@@ -25,7 +25,7 @@ pub(super) const WAKE_MARGIN: f32 = 121.0;
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 pub(super) struct FoamUniform {
-    pub(super) world_from_local: [[f32; 4]; 4],
+    pub(super) relative_from_local: [[f32; 4]; 4],
     pub(super) up: [f32; 4],
     pub(super) region: [f32; 4],
     pub(super) previous_region: [f32; 4],
@@ -34,6 +34,20 @@ pub(super) struct FoamUniform {
     pub(super) drift_time: [f32; 4],
     pub(super) layers: [u32; 4],
 }
+
+const _: () = {
+    use std::mem::offset_of;
+
+    assert!(size_of::<FoamUniform>() == 208);
+    assert!(offset_of!(FoamUniform, relative_from_local) == 0);
+    assert!(offset_of!(FoamUniform, up) == 64);
+    assert!(offset_of!(FoamUniform, region) == 80);
+    assert!(offset_of!(FoamUniform, previous_region) == 96);
+    assert!(offset_of!(FoamUniform, patch_inv) == 112);
+    assert!(offset_of!(FoamUniform, band_phase) == 128);
+    assert!(offset_of!(FoamUniform, drift_time) == 176);
+    assert!(offset_of!(FoamUniform, layers) == 192);
+};
 
 pub(super) struct FoamCompute {
     pub(super) layout: wgpu::BindGroupLayout,
@@ -238,7 +252,8 @@ pub(super) fn wake_affects_surface(
     let beam = radius + half_height * axis.dot(side).abs();
     let reach = (speed * 4.0 + 5.0 * radius + falloff).clamp(4.0, 100.0);
     let local = surface.local_from_world;
-    let start = horizontal(local.transform_point3(center));
+    let [x, _, z] = surface.local_eye(center);
+    let start = Vec2::new(x as f32, z as f32);
     let end = start - horizontal(local.transform_vector3(direction * (stern + reach)));
     // Bound the wake arms and stern wash in the water's local rectangle, including wakes
     // that enter a finite patch from beyond its clipped edge.

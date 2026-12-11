@@ -896,6 +896,92 @@ fn wake_boat() -> WorldInteractor3d {
 
 #[test]
 #[ignore = "requires a native Vulkan adapter"]
+fn water_optics_and_wakes_preserve_detail_at_large_coordinates() {
+    let mut render = Offscreen::new(192, 144);
+    let mut draw = |offset: Vec3, projection| {
+        let mut world = World::new();
+        wake_lighting(&mut world);
+        let camera = world.spawn(Camera3d::default()).id();
+        let mut pose =
+            Transform3d::looking_at(Vec3::new(0.0, 4.0, 8.0), Vec3::new(0.0, 0.5, -2.0), Vec3::Y)
+                .unwrap();
+        pose.translation += offset;
+        let at = |translation| {
+            GlobalTransform3d::from_transform(Transform3d::from_translation(offset + translation))
+        };
+        world.spawn((
+            Water3d {
+                size: Vec2::splat(50.0),
+                subdivisions: 64,
+                refraction_strength: 0.07,
+                fresnel_f0: 0.10,
+                ssr_strength: 1.0,
+                ..Default::default()
+            },
+            at(Vec3::ZERO),
+        ));
+        unlit_box(
+            &mut world,
+            offset + Vec3::new(-4.0, -1.0, 1.0),
+            Vec3::new(9.0, 1.5, 26.0),
+            Color::rgb(0.42, 0.52, 0.18),
+        );
+        unlit_box(
+            &mut world,
+            offset + Vec3::new(0.0, 2.0, -4.0),
+            Vec3::new(2.5, 2.4, 1.3),
+            Color::rgb(1.0, 0.02, 0.09),
+        );
+        world.spawn((
+            PointLight {
+                color: Color::rgb(0.20, 0.43, 1.0),
+                intensity: 16.0,
+                range: 18.0,
+                ..Default::default()
+            },
+            at(Vec3::new(4.0, 4.0, -4.0)),
+        ));
+        let boat = wake_boat();
+        let boat_pose = at(Vec3::new(0.0, 0.0, -6.0));
+        let entity = world.spawn((boat, boat_pose)).id();
+        let mut wakes = WorldInteractorState3d::default();
+        wakes.extract(
+            0.0,
+            Default::default(),
+            std::iter::once((entity, &boat, &boat_pose)),
+        );
+        world.insert_resource(wakes);
+        render.render(&world, camera, pose, projection).0
+    };
+
+    for projection in [
+        WAKE_PROJECTION,
+        Projection3d::Orthographic {
+            viewport_height: 15.0,
+            near: 0.1,
+            far: 80.0,
+        },
+    ] {
+        let nearby = draw(Vec3::ZERO, projection);
+        let distant = draw(Vec3::new(16_777_216.0, 16_777_216.0, 0.0), projection);
+        let differences = nearby.iter().zip(&distant).map(|(near, far)| {
+            near[..3]
+                .iter()
+                .zip(&far[..3])
+                .map(|(&near, &far)| near.abs_diff(far))
+                .max()
+                .unwrap()
+        });
+        let outliers = differences.filter(|&difference| difference > 5).count();
+        assert!(
+            outliers < nearby.len() / 100,
+            "{projection:?}: {outliers} water pixels differ"
+        );
+    }
+}
+
+#[test]
+#[ignore = "requires a native Vulkan adapter"]
 fn overlapping_split_screen_wakes_keep_their_layer_budget() {
     const WIDTH: usize = 192;
     const HEIGHT: usize = 144;

@@ -348,6 +348,98 @@ fn startup_prewarm_keeps_polling_an_expanded_target_until_validation_settles() {
 
 #[test]
 #[ignore = "requires a native WGPU adapter"]
+fn startup_prewarm_reacts_to_late_residency_once() {
+    use std::sync::atomic::AtomicBool;
+
+    use nara_asset::{
+        AssetLoadError, NpakEntryKind, RuntimeAssetBackend, RuntimeAssetMode, RuntimeAssetPayload,
+        RuntimeAssetSource,
+    };
+    use nara_core::AssetId;
+
+    struct ShaderSegment {
+        reference: AssetProductRef,
+        resident: Arc<AtomicBool>,
+        bytes: Vec<u8>,
+    }
+
+    impl RuntimeAssetBackend for ShaderSegment {
+        fn mode(&self) -> RuntimeAssetMode {
+            RuntimeAssetMode::Cooked
+        }
+
+        fn read_asset(
+            &self,
+            _id: AssetId,
+            _expected: Option<NpakEntryKind>,
+        ) -> Result<Vec<u8>, AssetLoadError> {
+            panic!("startup prewarm must use resident reads");
+        }
+
+        fn read_resident(
+            &self,
+            reference: AssetProductRef,
+            kind: Option<NpakEntryKind>,
+        ) -> Result<RuntimeAssetPayload, AssetLoadError> {
+            assert_eq!(kind, Some(NpakEntryKind::Material3dShader));
+            if reference == self.reference && self.resident.load(Ordering::Relaxed) {
+                Ok(RuntimeAssetPayload::new(self.bytes.clone(), self.mode()))
+            } else {
+                Err(AssetLoadError::NotResident { reference })
+            }
+        }
+    }
+
+    let gpu = request_gpu();
+    let (inventory, shader) = custom_inventory();
+    let late = inventory.entries()[0];
+    let still_cold = PsoManifestEntry {
+        custom_shader: Some(AssetProductRef::primary(
+            "77777777-0000-4000-a000-000000000002".parse().unwrap(),
+        )),
+        ..late
+    };
+    let manifest = PsoManifest::new([late, still_cold]).unwrap();
+    let resident = Arc::new(AtomicBool::new(false));
+    let source = RuntimeAssetSource::new(ShaderSegment {
+        reference: late.custom_shader.unwrap(),
+        resident: Arc::clone(&resident),
+        bytes: shader.encode_cooked().unwrap(),
+    });
+    let mut pass = Gpu3dPass::default();
+    pass.set_pso_manifest(manifest, &source);
+    drop(source);
+    pass.startup_prewarm
+        .as_ref()
+        .unwrap()
+        .plan(wgpu::TextureFormat::Rgba16Float, MsaaSamples::Off);
+    let runs = |pass: &Gpu3dPass| pass.startup_prewarm.as_ref().unwrap().runs;
+    let creations = |pass: &Gpu3dPass| pass.gpu.as_ref().unwrap().pipelines.creations.get();
+    for _ in 0..3 {
+        pass.begin_frame();
+        pass.prewarm_startup(&gpu).unwrap();
+    }
+    let fallback_creations = creations(&pass);
+    assert!(fallback_creations > 0);
+    assert_eq!(runs(&pass), 1);
+
+    resident.store(true, Ordering::Relaxed);
+    pass.begin_frame();
+    pass.prewarm_startup(&gpu).unwrap();
+    let warmed_creations = creations(&pass);
+    assert!(warmed_creations > fallback_creations);
+    assert_eq!(runs(&pass), 2);
+    for _ in 0..3 {
+        pass.begin_frame();
+        pass.prewarm_startup(&gpu).unwrap();
+    }
+    assert_eq!(runs(&pass), 2);
+    assert_eq!(creations(&pass), warmed_creations);
+    Renderer::new(gpu).check_errors().unwrap();
+}
+
+#[test]
+#[ignore = "requires a native WGPU adapter"]
 fn shared_rejected_unlit_candidate_keeps_the_pbr_members_shadow_inputs() {
     let gpu = request_gpu();
     let image = image_target(64, 64).with_post_process_mode(PostProcessMode::Disabled);

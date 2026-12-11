@@ -79,3 +79,57 @@ fn drained_one_shot_uses_the_birth_lifetime_and_waits_for_new_emission() {
     assert!(playback.plan(6, &mut uniforms).is_some());
     assert_eq!(uniforms.len(), 1);
 }
+
+#[test]
+fn moving_frames_keep_pending_steps_bounded_during_paused_rendering() {
+    let mut playback = Playback::default();
+    let settings = GpuParticleEmitter2d::default();
+    for frame in 1..=10_000 {
+        playback.enqueue(
+            time(frame),
+            settings,
+            Affine2::from_translation(nara_core::Vec2::new(frame as f32, 0.0)),
+        );
+    }
+
+    assert_eq!(playback.pending.len(), MAX_PENDING_STEPS as usize);
+    assert_eq!(
+        playback.pending.iter().map(|run| run.steps).sum::<u64>(),
+        MAX_PENDING_STEPS
+    );
+}
+
+#[test]
+fn bounded_backlog_preserves_the_initial_one_shot_burst() {
+    let mut playback = Playback::default();
+    let mut settings = GpuParticleEmitter2d {
+        burst_count: 8,
+        one_shot: true,
+        ..Default::default()
+    };
+    for frame in 1..=10_000 {
+        playback.enqueue(
+            time(frame),
+            settings,
+            Affine2::from_translation(nara_core::Vec2::new(frame as f32, 0.0)),
+        );
+        settings.burst_count = 0;
+    }
+
+    let first = playback.pending.front().unwrap();
+    assert_eq!(first.first_frame, 1);
+    assert_eq!(first.steps, 1);
+    assert!(first.params.bursts());
+    assert_eq!(
+        playback.pending.iter().map(|run| run.steps).sum::<u64>(),
+        MAX_PENDING_STEPS
+    );
+
+    let mut uniforms = Vec::new();
+    let recorded = playback.plan(10_000, &mut uniforms).unwrap();
+    assert!(uniforms.len() <= MAX_STEPS_PER_SUBMISSION);
+    assert_eq!(uniforms.iter().filter(|params| params.bursts()).count(), 1);
+    assert!(uniforms[0].bursts());
+    playback.commit(recorded);
+    assert!(playback.simulated.started);
+}

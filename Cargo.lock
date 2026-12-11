@@ -2575,6 +2575,7 @@ name = "nara"
 version = "0.1.0"
 dependencies = [
  "blake3",
+ "bytemuck",
  "image",
  "nara_animation",
  "nara_app",

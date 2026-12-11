@@ -309,6 +309,40 @@ fn proof_failure_is_local_to_its_ticket() {
 }
 
 #[test]
+fn failed_proof_retires_without_another_submission_after_queue_drains() {
+    for drain_first in [false, true] {
+        let epoch = GpuEpoch::next().unwrap();
+        let mut queue = FakeQueue::new(epoch);
+        let lease = Arc::new(());
+        let weak = Arc::downgrade(&lease);
+        let rejected = queue.submit(4, vec![Box::new(lease)]);
+        let (readback, _) = queue.map(&rejected);
+        let drain = || {
+            queue
+                .hub
+                .ingress
+                .enqueue(GpuEvent::QueueDrained(rejected.ticket()))
+        };
+        if drain_first {
+            drain();
+            queue.collect().unwrap();
+            assert_eq!(rejected.status(), GpuWorkStatus::Pending);
+            assert!(weak.upgrade().is_some());
+        }
+        queue.hub.owner().unwrap().verify(rejected.ticket(), false);
+        if !drain_first {
+            assert!(weak.upgrade().is_some());
+            drain();
+        }
+        queue.collect().unwrap();
+        assert_eq!(rejected.status(), GpuWorkStatus::Failed);
+        assert_eq!(readback.status(epoch), GpuWorkStatus::Failed);
+        assert!(weak.upgrade().is_none());
+        assert!(!queue.hub.has_pending_work());
+    }
+}
+
+#[test]
 fn replaced_wake_and_deferred_gpu_owners_drop_outside_their_locks() {
     struct ReenterOnDrop {
         inbox: std::sync::Weak<CallbackIngress>,

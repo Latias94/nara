@@ -7,6 +7,7 @@ use nara_render_data::GpuParticleEmitter2d;
 use super::compute::SimulationParams;
 
 const MAX_STEPS_PER_SUBMISSION: usize = 32;
+const MAX_PENDING_STEPS: u64 = 64;
 
 #[derive(Clone, Default)]
 pub(super) struct Playback {
@@ -75,6 +76,44 @@ impl Playback {
                 steps: 1,
                 params,
             });
+        }
+        self.bound_pending_steps();
+    }
+
+    fn bound_pending_steps(&mut self) {
+        let mut pending_steps = self.pending.iter().map(|run| run.steps).sum::<u64>();
+        if pending_steps <= MAX_PENDING_STEPS {
+            return;
+        }
+
+        let preserve_burst =
+            !self.simulated.started && self.pending.front().is_some_and(|run| run.params.bursts());
+        if preserve_burst
+            && let Some(first) = self.pending.front_mut()
+            && first.steps > 1
+        {
+            let remainder = StepRun {
+                first_frame: first.first_frame + 1,
+                steps: first.steps - 1,
+                params: first.params,
+            };
+            first.steps = 1;
+            self.pending.insert(1, remainder);
+        }
+
+        while pending_steps > MAX_PENDING_STEPS {
+            let index = usize::from(preserve_burst);
+            let Some(run) = self.pending.get_mut(index) else {
+                break;
+            };
+            let excess = pending_steps - MAX_PENDING_STEPS;
+            let removed = excess.min(run.steps);
+            run.first_frame += removed;
+            run.steps -= removed;
+            pending_steps -= removed;
+            if run.steps == 0 {
+                self.pending.remove(index);
+            }
         }
     }
 

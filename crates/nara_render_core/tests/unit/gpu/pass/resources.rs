@@ -313,6 +313,55 @@ fn persistent_textures_flip_only_on_submission_and_reclaim_inactive_views() {
 
 #[test]
 #[ignore = "requires a native WGPU adapter"]
+fn full_history_pool_can_replace_its_last_pending_view() {
+    let gpu = GpuContext::request(
+        wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env()),
+        None,
+    )
+    .unwrap();
+    let mut resources = GpuFrameResources::new(&gpu);
+    let keys: [_; 64] = std::array::from_fn(|_| PersistentTextureKey {
+        view: RenderViewId::try_acquire().unwrap(),
+        slot: "test.full_history",
+        target: RenderTarget::PrimaryWindow,
+    });
+    let descriptor = |width| {
+        PooledTextureDescriptor::target(
+            Extent2d::new(width, 4).unwrap(),
+            wgpu::TextureFormat::Rgba8Unorm,
+        )
+    };
+    let mut work = WgpuNativeWorkStats::default();
+    let owner = gpu.owner().unwrap();
+    for (width, reset) in [(4, false), (8, false), (8, true)] {
+        resources.begin_frame(gpu.epoch());
+        for (index, key) in keys.into_iter().enumerate() {
+            let last = index == keys.len() - 1;
+            let pair = resources
+                .acquire_persistent_texture(
+                    &gpu,
+                    &mut work,
+                    key,
+                    descriptor(if last { width } else { 4 }),
+                    last && reset,
+                )
+                .unwrap();
+            assert_eq!(pair.history_valid, width != 4 && !last);
+        }
+        assert_eq!(resources.persistent_textures.residency().1, 128);
+        let mut retained = Vec::new();
+        resources.retain_transients(&mut retained);
+        let (ticket, _) = gpu.submit_owned(&owner, [], retained).unwrap();
+        resources.end_frame(&gpu, &owner, Some(&ticket), None);
+        gpu.device()
+            .poll(wgpu::PollType::wait_indefinitely())
+            .unwrap();
+        gpu.collect(&owner).unwrap();
+    }
+}
+
+#[test]
+#[ignore = "requires a native WGPU adapter"]
 fn overlapping_pending_submissions_preserve_ping_pong_history_and_advance_temporal_state() {
     let gpu = GpuContext::request(
         wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env()),

@@ -38,6 +38,64 @@ const EDITOR_PASS: PassId = PassId("test.editor");
 mod batch;
 mod post_process;
 
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+fn fallback_viewport_clear_preserves_pixels_from_an_earlier_view() {
+    use nara_render_core::{RenderFrameSourceGeneration, build_image_render_frame_packet};
+
+    let extent = Extent2d::new(8, 8).unwrap();
+    let image = RenderImagePacket::new(RenderImage2d::allocate_handle().unwrap(), extent).unwrap();
+    let mut views = ExtractedViews::default();
+    for (order, viewport, load) in [
+        (
+            0,
+            ViewportRect::from_extent(extent).unwrap(),
+            ViewLoadOp::Clear(Color::WHITE),
+        ),
+        (
+            1,
+            ViewportRect::new(2, 1, 3, 4).unwrap(),
+            ViewLoadOp::ClearViewport(Color::BLACK),
+        ),
+    ] {
+        views.push(ExtractedView {
+            id: RenderViewId::try_acquire().unwrap(),
+            camera_entity: Entity::PLACEHOLDER,
+            target: RenderTarget::Image(image.image()),
+            order,
+            viewport,
+            mapping: ViewMapping2d::orthographic(Mat3::IDENTITY, 2.0, viewport)
+                .unwrap()
+                .into(),
+            load,
+        });
+    }
+    let packet = build_image_render_frame_packet(
+        RenderFrameSourceGeneration::try_acquire().unwrap(),
+        1,
+        &views,
+        image,
+    )
+    .unwrap()
+    .unwrap();
+    let world = World::new();
+    let mut renderer = gpu();
+    let (output, _) = renderer
+        .render_to_image(&world, &RenderInput::capture(&world, packet))
+        .unwrap();
+    let context = renderer.context();
+    let pixels = read(
+        context.device(),
+        context.queue(),
+        output.native_texture().unwrap(),
+        extent,
+    );
+    for (index, pixel) in pixels.into_iter().enumerate() {
+        let inside = (2..5).contains(&(index % 8)) && (1..5).contains(&(index / 8));
+        assert_eq!(pixel, if inside { [0, 0, 0, 255] } else { [255; 4] });
+    }
+}
+
 fn gpu() -> Renderer {
     Renderer::new(
         GpuContext::request(

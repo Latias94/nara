@@ -50,14 +50,14 @@ impl FoundryConfig {
 // ============================================================================
 
 #[repr(C)]
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 struct FeatureVertex {
     position: [f32; 3],
     color: [f32; 4],
 }
 
 #[repr(C)]
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 struct FeatureUniform {
     view_proj: [[f32; 4]; 4],
     model: [[f32; 4]; 4],
@@ -97,11 +97,6 @@ fn fs_main(input: VertexOut) -> @location(0) vec4<f32> {
     return vec4<f32>(input.color.rgb * input.color.a, input.color.a);
 }
 "#;
-
-fn raw_bytes<T: Copy>(slice: &[T]) -> &[u8] {
-    // SAFETY: All local GPU vertex/uniform structs are `#[repr(C)]` plain float arrays with no padding.
-    unsafe { std::slice::from_raw_parts(slice.as_ptr().cast::<u8>(), std::mem::size_of_val(slice)) }
-}
 
 fn build_ring_strip_mesh(
     radius: f32,
@@ -282,7 +277,7 @@ impl RenderFeature3d for ForcefieldRingFeature {
         if self.vertex_buffer.is_none() {
             let vertices = build_ring_strip_mesh(1.53, 0.031, 64, [1.0, 1.0, 1.0, 1.0]);
             self.vertex_count = vertices.len() as u32;
-            let bytes = raw_bytes(&vertices);
+            let bytes = bytemuck::cast_slice(&vertices);
             let buffer = gpu.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("foundry.forcefield_ring.vb"),
                 size: bytes.len() as u64,
@@ -326,7 +321,7 @@ impl RenderFeature3d for ForcefieldRingFeature {
             let buffer = gpu.upload_buffer(
                 "foundry.forcefield_ring.ub",
                 wgpu::BufferUsages::UNIFORM,
-                raw_bytes(std::slice::from_ref(&uniform)),
+                bytemuck::bytes_of(&uniform),
             )?;
             let group = gpu.device().create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("foundry.forcefield_ring.bg"),
@@ -412,7 +407,7 @@ impl RenderFeature3d for ScannerBeamFeature {
         if self.vertex_buffer.is_none() {
             let vertices = build_ring_strip_mesh(1.0, 0.08, 72, [1.0, 1.0, 1.0, 1.0]);
             self.vertex_count = vertices.len() as u32;
-            let bytes = raw_bytes(&vertices);
+            let bytes = bytemuck::cast_slice(&vertices);
             let buffer = gpu.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("foundry.scanner_beam.vb"),
                 size: bytes.len() as u64,
@@ -450,7 +445,7 @@ impl RenderFeature3d for ScannerBeamFeature {
         let buffer = gpu.upload_buffer(
             "foundry.scanner_beam.ub",
             wgpu::BufferUsages::UNIFORM,
-            raw_bytes(std::slice::from_ref(&uniform)),
+            bytemuck::bytes_of(&uniform),
         )?;
         self.prepared_bind_group =
             Some(gpu.device().create_bind_group(&wgpu::BindGroupDescriptor {
@@ -495,7 +490,7 @@ impl RenderFeature3d for ScannerBeamFeature {
 // ============================================================================
 
 #[repr(C)]
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 struct EdgeUniform {
     params: [f32; 4], // x = time, y = toon_ink (0.0 = cyber accent, 1.0 = dark ink), z = strength, w = unused
 }
@@ -741,7 +736,7 @@ impl PostProcessPass for TacticalEdgePostProcess {
         let uniform_buffer = context.upload_buffer(
             "foundry.tactical_edge.ub",
             wgpu::BufferUsages::UNIFORM,
-            raw_bytes(std::slice::from_ref(&uniform)),
+            bytemuck::bytes_of(&uniform),
         )?;
         let (_, pipeline, layout) = self.pipeline.as_ref().expect("pipeline initialized");
         let bind_group = context

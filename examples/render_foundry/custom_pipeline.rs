@@ -37,21 +37,21 @@ const STEP_TOON_PASS: u8 = 0;
 const MAX_LOCAL_LIGHTS: usize = 16;
 
 #[repr(C)]
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 struct ToonVertex {
     position: [f32; 3],
     normal: [f32; 3],
 }
 
 #[repr(C)]
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 struct ToonLight {
     pos_range: [f32; 4],
     color_intensity: [f32; 4],
 }
 
 #[repr(C)]
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 struct ToonViewUniform {
     view_proj: [[f32; 4]; 4],
     view_rot: [[f32; 4]; 4],
@@ -64,7 +64,7 @@ struct ToonViewUniform {
 }
 
 #[repr(C)]
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 struct ToonDrawRecord {
     model: [[f32; 4]; 4],
     normal_matrix: [[f32; 4]; 4],
@@ -193,11 +193,6 @@ fn fs_color_and_normal(input: VertexOut) -> FragOut {
 }
 "#;
 
-fn raw_bytes<T: Copy>(slice: &[T]) -> &[u8] {
-    // SAFETY: All local structs are `#[repr(C)]` plain numeric arrays.
-    unsafe { std::slice::from_raw_parts(slice.as_ptr().cast::<u8>(), std::mem::size_of_val(slice)) }
-}
-
 struct CachedMesh {
     vb: wgpu::Buffer,
     ib: wgpu::Buffer,
@@ -241,8 +236,8 @@ impl ToonCustomPipeline {
                 })
                 .collect();
             let indices: Vec<u32> = mesh.indices().iter().collect();
-            let vb_bytes = raw_bytes(&vertices);
-            let ib_bytes = raw_bytes(&indices);
+            let vb_bytes = bytemuck::cast_slice(&vertices);
+            let ib_bytes = bytemuck::cast_slice(&indices);
             let vb = context.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("foundry.toon.vb"),
                 size: vb_bytes.len() as u64,
@@ -581,12 +576,12 @@ impl RenderViewPass for ToonCustomPipeline {
         let view_ub = context.upload_buffer(
             "foundry.toon.view_ub",
             wgpu::BufferUsages::UNIFORM,
-            raw_bytes(std::slice::from_ref(&view_uniform)),
+            bytemuck::bytes_of(&view_uniform),
         )?;
         let draws_sb = context.upload_buffer(
             "foundry.toon.draws_sb",
             wgpu::BufferUsages::STORAGE,
-            raw_bytes(&records),
+            bytemuck::cast_slice(&records),
         )?;
 
         let color_format = color_target.format;
