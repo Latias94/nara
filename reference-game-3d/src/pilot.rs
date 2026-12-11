@@ -1,6 +1,15 @@
 use std::{collections::HashSet, time::Duration};
 
 use nara::{
+    animation::{
+        AnimationSet, PropertyAnimationClip, PropertyAnimationClipError, PropertyMarker,
+        PropertyPlaybackMode,
+        graph::{
+            AnimCondition, AnimParam, AnimParameter, AnimationEvent, AnimationGraph,
+            AnimationGraphError, AnimationGraphPlayer, AnimationNode, AnimationState, ClipNode,
+            StateMachineNode, StateTransition, TransitionSource,
+        },
+    },
     app::{App, CoreStage, FixedUpdateSet},
     asset::{
         Assets, Handle, add_asset,
@@ -20,15 +29,6 @@ use nara::{
     },
     scene::{
         Name,
-        animation::{
-            AnimationSet, PropertyAnimationClip, PropertyAnimationClipError, PropertyMarker,
-            PropertyPlaybackMode,
-            graph::{
-                AnimCondition, AnimParam, AnimParameter, AnimationEvent, AnimationGraph,
-                AnimationGraphError, AnimationGraphPlayer, AnimationNode, AnimationState, ClipNode,
-                StateMachineNode, StateTransition, TransitionSource,
-            },
-        },
         spatial::{ChildOf, Children, MorphWeights3d, Transform3d},
     },
 };
@@ -308,6 +308,7 @@ fn animate(
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use nara::{
+        animation::{Easing, KeyframeValue, PropertyKeyframe, PropertyTrack},
         app::FixedTime,
         asset::{
             AssetAppExt, RuntimeAssetMode, RuntimeAssetSource,
@@ -321,7 +322,6 @@ mod tests {
             replay::{CanonicalDigest, FixedInputReplay, ReplayObservation, ReplaySampleError},
         },
         reflect::{ComponentTypeId, Schema},
-        scene::animation::{Easing, KeyframeValue, PropertyKeyframe, PropertyTrack},
     };
 
     use super::*;

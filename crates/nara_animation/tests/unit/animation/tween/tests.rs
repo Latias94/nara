@@ -1,0 +1,229 @@
+use std::time::Duration;
+
+use nara_app::{App, FixedTime};
+use nara_core::{Quat, Vec2, Vec3};
+
+use super::{Tween2d, Tween3d, TweenFinished, TweenPlugin, TweenRepeat, TweenSequence, Tweens};
+use crate::{AnimationClock, Easing};
+use nara_scene::spatial::{Transform2d, Transform3d};
+
+fn test_app() -> App {
+    let mut app = App::new();
+    app.insert_resource(FixedTime::new(Duration::from_millis(100)).unwrap())
+        .unwrap();
+    app.add_plugin(TweenPlugin).unwrap();
+    app
+}
+
+#[test]
+fn tween_3d_interpolates_translation_rotation_scale_and_overshoots_on_back_out() {
+    let mut app = test_app();
+    let target_rot = Quat::from_rotation_y(std::f32::consts::FRAC_PI_2);
+    let entity = app
+        .world_mut()
+        .unwrap()
+        .spawn((
+            Transform3d::IDENTITY,
+            Tween3d::new(Duration::from_millis(400), Easing::BackOut)
+                .with_translation(Vec3::ZERO, Vec3::new(0.0, 10.0, 0.0))
+                .with_rotation(Quat::IDENTITY, target_rot)
+                .with_scale(Vec3::ONE, Vec3::splat(2.0)),
+        ))
+        .id();
+
+    app.update_with_delta(Duration::from_millis(200)).unwrap();
+    let mid = *app.world().get::<Transform3d>(entity).unwrap();
+    assert!(
+        mid.translation.y > 10.0,
+        "BackOut should overshoot above 10.0 at t=0.5, got {}",
+        mid.translation.y
+    );
+
+    app.update_with_delta(Duration::from_millis(200)).unwrap();
+    let end = *app.world().get::<Transform3d>(entity).unwrap();
+    assert!((end.translation - Vec3::new(0.0, 10.0, 0.0)).length() < 1e-4);
+    assert!(end.rotation.dot(target_rot).abs() > 0.9999);
+    assert!((end.scale - Vec3::splat(2.0)).length() < 1e-4);
+    assert!(app.world().get::<Tween3d>(entity).unwrap().is_finished());
+    assert_eq!(
+        app.world()
+            .resource::<bevy_ecs::prelude::Messages<TweenFinished>>()
+            .len(),
+        1
+    );
+}
+
+#[test]
+fn concurrent_tweens_run_independently_and_named_replacement_preserves_siblings() {
+    let mut app = test_app();
+    let entity = app
+        .world_mut()
+        .unwrap()
+        .spawn((
+            Transform2d::IDENTITY,
+            Tweens::new()
+                .with_named_2d(
+                    "move",
+                    Tween2d::new(Duration::from_millis(200), Easing::Linear)
+                        .with_translation(Vec2::ZERO, Vec2::new(20.0, 0.0)),
+                )
+                .with_named_2d(
+                    "scale",
+                    Tween2d::new(Duration::from_millis(400), Easing::Linear)
+                        .with_scale(Vec2::ONE, Vec2::splat(3.0)),
+                ),
+        ))
+        .id();
+
+    app.update_with_delta(Duration::from_millis(100)).unwrap();
+    let mid = *app.world().get::<Transform2d>(entity).unwrap();
+    assert!((mid.translation.x - 10.0).abs() < 1e-3);
+    assert!((mid.scale.x - 1.5).abs() < 1e-3);
+
+    // Replacing "move" keeps "scale" advancing without reset.
+    app.world_mut()
+        .unwrap()
+        .get_mut::<Tweens>(entity)
+        .unwrap()
+        .set_named_2d(
+            "move",
+            Tween2d::new(Duration::from_millis(200), Easing::Linear)
+                .with_translation(Vec2::new(10.0, 0.0), Vec2::new(10.0, 10.0)),
+        );
+
+    app.update_with_delta(Duration::from_millis(100)).unwrap();
+    let after = *app.world().get::<Transform2d>(entity).unwrap();
+    assert!((after.translation - Vec2::new(10.0, 5.0)).length() < 1e-3);
+    assert!((after.scale.x - 2.0).abs() < 1e-3);
+}
+
+#[test]
+fn tween_sequence_chains_steps_and_ping_pong_repeats() {
+    let mut app = test_app();
+    let entity = app
+        .world_mut()
+        .unwrap()
+        .spawn((
+            Transform3d::IDENTITY,
+            TweenSequence::new()
+                .with_clock(AnimationClock::Fixed)
+                .then_3d(
+                    Tween3d::new(Duration::from_millis(100), Easing::Linear)
+                        .with_translation(Vec3::ZERO, Vec3::X * 5.0),
+                )
+                .then_3d(
+                    Tween3d::new(Duration::from_millis(100), Easing::Linear)
+                        .with_translation(Vec3::X * 5.0, Vec3::Y * 3.0),
+                ),
+        ))
+        .id();
+
+    app.update_with_delta(Duration::from_millis(100)).unwrap();
+    assert_eq!(
+        app.world().get::<Transform3d>(entity).unwrap().translation,
+        Vec3::X * 5.0
+    );
+    assert_eq!(
+        app.world()
+            .get::<TweenSequence>(entity)
+            .unwrap()
+            .current_step(),
+        1
+    );
+    assert!(
+        !app.world()
+            .get::<TweenSequence>(entity)
+            .unwrap()
+            .is_finished()
+    );
+
+    app.update_with_delta(Duration::from_millis(100)).unwrap();
+    assert_eq!(
+        app.world().get::<Transform3d>(entity).unwrap().translation,
+        Vec3::Y * 3.0
+    );
+    assert!(
+        app.world()
+            .get::<TweenSequence>(entity)
+            .unwrap()
+            .is_finished()
+    );
+
+    // PingPong twice: forward -> back to start -> finished
+    let pp = app
+        .world_mut()
+        .unwrap()
+        .spawn((
+            Transform2d::IDENTITY,
+            Tween2d::new(Duration::from_millis(100), Easing::Linear)
+                .with_repeat(TweenRepeat::ping_pong_times(2))
+                .with_translation(Vec2::ZERO, Vec2::new(10.0, 0.0)),
+        ))
+        .id();
+    app.update_with_delta(Duration::from_millis(100)).unwrap();
+    assert!(!app.world().get::<Tween2d>(pp).unwrap().is_finished());
+    app.update_with_delta(Duration::from_millis(100)).unwrap();
+    assert!(app.world().get::<Tween2d>(pp).unwrap().is_finished());
+    assert!(
+        app.world()
+            .get::<Transform2d>(pp)
+            .unwrap()
+            .translation
+            .length()
+            < 1e-4
+    );
+
+    // Sequence PingPong reverses steps back to A and zero-count finishes immediately.
+    let seq_pp = app
+        .world_mut()
+        .unwrap()
+        .spawn((
+            Transform3d::IDENTITY,
+            TweenSequence::new()
+                .with_clock(AnimationClock::Fixed)
+                .with_repeat(TweenRepeat::ping_pong_times(2))
+                .then_3d(
+                    Tween3d::new(Duration::from_millis(100), Easing::Linear)
+                        .with_translation(Vec3::ZERO, Vec3::X * 4.0),
+                )
+                .then_3d(
+                    Tween3d::new(Duration::from_millis(100), Easing::Linear)
+                        .with_translation(Vec3::X * 4.0, Vec3::X * 10.0),
+                ),
+        ))
+        .id();
+    app.update_with_delta(Duration::from_millis(200)).unwrap();
+    assert!(
+        (app.world().get::<Transform3d>(seq_pp).unwrap().translation - Vec3::X * 10.0).length()
+            < 1e-3
+    );
+    app.update_with_delta(Duration::from_millis(200)).unwrap();
+    assert!(
+        app.world()
+            .get::<TweenSequence>(seq_pp)
+            .unwrap()
+            .is_finished()
+    );
+    assert!(
+        app.world()
+            .get::<Transform3d>(seq_pp)
+            .unwrap()
+            .translation
+            .length()
+            < 1e-3
+    );
+
+    // Extreme finite speed saturates without panicking.
+    let fast = app
+        .world_mut()
+        .unwrap()
+        .spawn((
+            Transform2d::IDENTITY,
+            Tween2d::new(Duration::from_millis(100), Easing::Linear)
+                .with_speed(f32::MAX)
+                .with_translation(Vec2::ZERO, Vec2::X),
+        ))
+        .id();
+    app.update_with_delta(Duration::from_millis(100)).unwrap();
+    assert!(app.world().get::<Tween2d>(fast).unwrap().is_finished());
+}

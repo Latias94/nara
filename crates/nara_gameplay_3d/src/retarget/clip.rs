@@ -4,14 +4,12 @@ use std::{
     time::Duration,
 };
 
+use nara_animation::{KeyframeValue, PropertyAnimationClip};
 use nara_asset::model::SkeletonAsset;
 use nara_core::{EntityUuid, Quat};
 use nara_reflect::{ComponentFieldPath, ComponentFieldPathSegment, Schema};
 use nara_render_data::retarget3d::skeleton_bind_pose;
-use nara_scene::{
-    animation::{KeyframeValue, PropertyAnimationClip},
-    spatial::Transform3d,
-};
+use nara_scene::spatial::Transform3d;
 
 use super::AnimationRetargetError;
 

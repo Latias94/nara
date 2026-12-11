@@ -14,6 +14,10 @@ use std::{
 };
 
 use nara::{
+    animation::{
+        AnimationHydrationSet, PropertyAnimationLoader, PropertyAppliers,
+        validate_prepared_animation,
+    },
     app::FrameExecutionStart,
     asset::{
         AssetEvents, AssetProductRef, AssetStates, ImportedProductId, NpakEntryKind, PreparedAsset,
@@ -33,14 +37,7 @@ use nara::{
         sprite::SpriteSourceHydrationSet,
         tilemap::{TileSetLoader, TilemapSourceHydrationSet},
     },
-    scene::{
-        ResolveTilemapAssets,
-        animation::{
-            AnimationHydrationSet, PropertyAnimationLoader, PropertyAppliers,
-            validate_prepared_animation,
-        },
-        cooked::PreparedScene,
-    },
+    scene::{ResolveTilemapAssets, cooked::PreparedScene},
     tasks::{Task, io_pool},
     ui::{Ui, UiPresentation},
 };

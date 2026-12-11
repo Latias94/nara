@@ -2,6 +2,7 @@
 
 use std::{f32::consts::FRAC_PI_2, sync::Arc, time::Duration};
 
+use nara_animation::{AnimationClock, Easing, Tween3d, TweenPlugin};
 use nara_app::{App, CoreStage, FixedTime, SpatialDiscontinuity};
 use nara_asset::model::{SkeletonAsset, SkeletonJoint};
 use nara_core::{Mat4, Quat, Vec3};
@@ -24,7 +25,6 @@ use nara_physics3d::{
 use nara_render_data::MeshSkin3d;
 use nara_scene::{
     FloatingOrigin3d, FloatingOriginSettings3d, WorldOriginOffset3d,
-    animation::{AnimationClock, Easing, Tween3d, TweenPlugin},
     spatial::{ChildOf, GlobalTransform3d, Spatial3dPlugin, Transform3d},
 };
 

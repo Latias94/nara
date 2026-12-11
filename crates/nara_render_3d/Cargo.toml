@@ -7,6 +7,7 @@ license.workspace = true
 links = "nara_render_3d_shaders"
 
 [dependencies]
+nara_animation = { workspace = true, features = ["runtime"] }
 bytemuck.workspace = true
 blake3.workspace = true
 naga.workspace = true

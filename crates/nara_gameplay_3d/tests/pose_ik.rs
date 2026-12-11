@@ -1,5 +1,6 @@
 use std::{f32::consts::FRAC_PI_2, sync::Arc, time::Duration};
 
+use nara_animation::{AnimationClock, AnimationPlugin, Easing, Tween3d, TweenPlugin};
 use nara_app::{App, CoreStage};
 use nara_asset::{
     AssetPlugin,
@@ -20,7 +21,6 @@ use nara_gameplay_3d::{
 use nara_render_data::MeshSkin3d;
 use nara_scene::{
     FloatingOrigin3d, WorldOriginOffset3d,
-    animation::{AnimationClock, AnimationPlugin, Easing, Tween3d, TweenPlugin},
     spatial::{
         ChildOf, GlobalTransform3d, InheritedVisibility, Spatial3dPlugin, SpatialPlugin,
         Transform3d, Visibility,

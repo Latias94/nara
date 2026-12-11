@@ -2,24 +2,21 @@
 
 use std::time::Duration;
 
+use nara_animation::{
+    AnimationPlugin, Easing, KeyframeValue, PropertyAnimationClip, PropertyKeyframe,
+    PropertyPlaybackMode, PropertyTrack, SPRITE_COMPONENT_ID,
+    graph::{
+        AddLayerNode, AnimParam, AnimParameter, AnimationGraph, AnimationGraphPlayer,
+        AnimationNode, ClipNode, LayerMode, LayerWeight,
+    },
+};
 use nara_app::App;
 use nara_asset::{AssetPlugin, add_asset};
 use nara_core::{Color, Vec2};
 use nara_ecs::World;
 use nara_reflect::{ComponentTypeId, Schema};
 use nara_render_2d::sprite::{Sprite, SpritePropertyAnimationPlugin};
-use nara_scene::{
-    animation::{
-        AnimationPlugin, Easing, KeyframeValue, PropertyAnimationClip, PropertyKeyframe,
-        PropertyPlaybackMode, PropertyTrack, SPRITE_COMPONENT_ID,
-        graph::{
-            AddLayerNode, AnimParam, AnimParameter, AnimationGraph, AnimationGraphPlayer,
-            AnimationNode, ClipNode, LayerMode, LayerWeight,
-        },
-    },
-    components::SpriteSource,
-    spatial::Transform2d,
-};
+use nara_scene::{components::SpriteSource, spatial::Transform2d};
 
 const CLIP_DURATION: Duration = Duration::from_millis(100);
 

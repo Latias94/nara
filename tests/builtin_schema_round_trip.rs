@@ -1692,7 +1692,7 @@ fn deferred_long_vorbis_streams_in_cooked_scene_and_prefab_without_static_clip_l
 
 #[test]
 fn component_validators_apply_to_set_field_batched_animation_and_invalid_geometry_or_mass() {
-    use nara::scene::animation::{
+    use nara::animation::{
         AnimationPlayer, Easing, KeyframeValue, PropertyAnimationClip, PropertyKeyframe,
         PropertyPlaybackMode, PropertyTrack,
     };

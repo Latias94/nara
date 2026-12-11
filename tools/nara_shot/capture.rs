@@ -20,6 +20,7 @@ use crate::{
 };
 use nara::{
     MinimalPlugins,
+    animation::{AnimationPlugin, TweenPlugin},
     app::{
         AddPluginsError, App, AppRunError, CoreStage, FixedTime, PluginError, RuntimeTimeSettings,
         TimeSettingsError,
@@ -62,7 +63,6 @@ use nara::{
     },
     scene::{
         SceneAsset, SceneError, SceneSpawnOptions,
-        animation::{AnimationPlugin, TweenPlugin},
         components::{ModelScene3dSource, ParticleEmitter3dSource, Trail3dSource},
         cooked::{CookedSceneError, UnknownComponentPolicy},
         spatial::propagate_spatial_3d,

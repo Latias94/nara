@@ -11,6 +11,7 @@ image = { workspace = true, features = ["jpeg"] }
 nara_asset = { workspace = true, features = ["authoring", "cooked", "mip-bake"] }
 nara_core.workspace = true
 nara_reflect.workspace = true
+nara_animation = { workspace = true, features = ["cooked"] }
 nara_scene = { workspace = true, features = ["cooked"] }
 thiserror.workspace = true
 uuid = { workspace = true, features = ["v5"] }

@@ -3,8 +3,6 @@
 #[cfg(all(test, feature = "runtime"))]
 extern crate self as nara_scene;
 
-#[cfg(any(feature = "authoring", feature = "cooked"))]
-pub mod animation;
 #[cfg(feature = "cook")]
 pub mod cook;
 #[cfg(feature = "cooked")]
@@ -62,8 +60,6 @@ pub use spatial::{
     StreamingSource3d, StreamingVolume3d, StreamingVolumeShape3d, WorldPartitionBounds3d,
     WorldPartitionCell, WorldPartitionCellSource, WorldPartitionGrid, WorldPartitionGridSource,
 };
-#[cfg(any(feature = "authoring", feature = "cooked"))]
-pub mod timeline;
 
 pub use nara_scene_data::{DespawnAfter, Easing, Tags};
 #[cfg(feature = "runtime")]
@@ -79,6 +75,8 @@ pub use runtime::{
     instantiate_scene_asset_sync, instantiate_scene_sync, register_scene_dependency_validator,
     switch_scene_asset_sync, switch_scene_asset_sync_with_options, switch_scene_sync,
 };
+#[cfg(feature = "runtime")]
+pub use runtime::{SchemaPropertyError, SchemaPropertyOps, SchemaPropertyValues};
 pub use spatial::{SPATIAL_PLUGIN_ID, SpatialPlugin, SpatialSet, Visibility};
 
 /// Registers a built-in with the reflection catalog and any installed native scene registry.

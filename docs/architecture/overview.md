@@ -33,16 +33,19 @@ preserves earlier results.
 | Layer | Owners |
 | --- | --- |
 | Core | `nara_core` owns math, linear color, `RenderLayerMask`, `DeterministicRng`, durable IDs, VFS, shared `editor_ipc` DTOs, and diagnostics. `nara_ecs` and `nara_ecs_derive` expose Bevy ECS. `nara_app` owns plugins, schedules, states, fixed steps, and tasks. |
-| Data and scenes | `nara_reflect` and `nara_reflect_derive` own `Schema`, non-ECS `SchemaValue`, `Enum`/`Set`/`Bitmask` shapes, and wire-only Postcard v1 hashes. `nara_asset` owns typed assets, canonical suffix classification, loading, import contracts, and reload. `nara_scene_data` owns transforms, scene and prefab authoring, and built-in component schemas. `nara_scene` owns cooked scene and prefab loading, animation, and timelines. `nara_content` owns localization and typed game tables. `nara_save` owns `NSAV` v1 saves. `nara_render_data` owns GPU- and window-free rendering authoring components and schema registration shared by renderers and headless Cook. |
+| Data and scenes | `nara_reflect` and `nara_reflect_derive` own `Schema`, non-ECS `SchemaValue`, `Enum`/`Set`/`Bitmask` shapes, and wire-only Postcard v1 hashes. `nara_asset` owns typed assets, canonical suffix classification, loading, import contracts, and reload. `nara_scene_data` owns transforms, scene and prefab authoring, and built-in component schemas. `nara_scene` owns cooked scene and prefab loading and exposes native Schema field operations. `nara_animation` sits above it and owns property clips, graphs, tweens, and timelines. `nara_content` owns localization and typed game tables. `nara_save` owns `NSAV` v1 saves. `nara_render_data` owns GPU- and window-free rendering authoring components and schema registration shared by renderers and headless Cook. |
 | Simulation and I/O | `nara_input` owns actions and replay. `nara_physics2d` and `nara_physics3d` integrate Rapier and share contacts through `nara_physics`. `nara_nav` owns 2D and 3D pathfinding, dynamic tiles, and steering. `nara_audio` owns playback, spatial audio, streams, and buses. `nara_window` owns Winit. |
 | Rendering and UI | `nara_render_core` owns the device, graphs, caches, captured frames, HDR, and leases. `nara_render_2d` and `nara_render_3d` own their cameras, materials, and draw passes. `nara_gameplay_3d` sits above `nara_render_3d` with zero direct `wgpu` calls to own camera rigs, picking (direct presented-view queries require `RayPick3dPlugin` or registering `PresentedMeshes3d` before first submission), and procedural poses with optional input and physics integration. `nara_material_derive` supplies typed material layouts. `nara_ui` connects retained Fret UI to ECS, assets, input, and render targets. |
 | Game facade | Root `nara` exposes `DefaultPlugins` and `prelude`. The boundary check measures `src/` against a 1,500-line target. |
 | Workflow and verification | `nara_project` owns the headless CLI, Schema discovery, Play, Cook, and Export. `nara_import_baozi` adapts Baozi. `tools/nara_shot` holds the standalone `nara-shot` GPU helper, built with the root `tool-shot` feature. |
 | Editor | `nara_editor_core` owns editing, selection, gestures, Undo, drafts, and registry. `nara_editor_gizmo` draws world-space overlays. The frozen `nara_editor` hosts the shell and `nara_editor_viewport` supplies leased viewport textures. |
 
-Dependencies point inward toward the headless core. The main workspace contains 33 member crates
-under `crates/` plus the root facade (`nara_render_data` sits strictly one-way above `nara_scene`
-and stays excluded from `headless`). The current editor's two crates build in a standalone workspace.
+Dependencies point inward toward the headless core. Of the 34 crates under `crates/`, 32 build
+in the main workspace alongside the root facade. The current editor's two crates build in a
+standalone workspace. `nara_render_data` sits above `nara_scene`, uses `nara_animation/runtime`
+for camera cuts, and stays excluded from `headless`. `nara_scene_data` owns the shared prefab
+target bindings. Cook can use Spade to bake animation blend spaces, and `nara_animation/runtime`
+loads them without Spade or RON.
 See the [Open-GPUI package table](../plans/v2-refactor-master-plan.md#open-gpui-packages) for the
 six framework packages and the [integration notes](baozi-and-fret-integration.md) for Baozi and Fret.
 

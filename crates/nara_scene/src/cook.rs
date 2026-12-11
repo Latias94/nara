@@ -17,9 +17,10 @@ use nara_scene_data::authoring::prefab::{
 };
 use thiserror::Error;
 
+use nara_scene_data::AnimationTargetBindings;
+
 use crate::{
     Name,
-    animation::AnimationTargetBindings,
     authoring::{
         SceneDocument, SceneDocumentError, TilemapSource, builtin_component_schemas,
         prefab::{ExpandedScene, PrefabError, expand_prefabs},

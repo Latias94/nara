@@ -6,6 +6,7 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
+nara_animation = { workspace = true, features = ["runtime"] }
 nara_app.workspace = true
 nara_asset = { workspace = true, features = ["runtime", "cooked"] }
 nara_audio = { workspace = true, optional = true }

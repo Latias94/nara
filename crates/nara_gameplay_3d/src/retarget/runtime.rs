@@ -1,5 +1,8 @@
 use std::{collections::BTreeSet, sync::Arc, time::Duration};
 
+use nara_animation::{
+    AnimationClock, AnimationPlayer, AnimationSet, Tween3d, graph::AnimationGraphPlayer,
+};
 use nara_app::{
     App, CoreStage, FixedUpdateSet, Plugin, PluginCategory, PluginDeclaration, PluginError,
     PluginId,
@@ -11,12 +14,7 @@ use nara_ecs::{
     bevy_ecs::{self, change_detection::Tick, entity::EntityHashMap, message::Message},
 };
 use nara_render_data::{MeshSkin3d, ModelInstance3d, PoseEntity3d, retarget3d::RetargetFrame};
-use nara_scene::{
-    animation::{
-        AnimationClock, AnimationPlayer, AnimationSet, Tween3d, graph::AnimationGraphPlayer,
-    },
-    spatial::{ChildOf, SPATIAL_3D_PLUGIN_ID, SpatialSet, Transform3d},
-};
+use nara_scene::spatial::{ChildOf, SPATIAL_3D_PLUGIN_ID, SpatialSet, Transform3d};
 
 use crate::pose::PosePostProcessSet;
 

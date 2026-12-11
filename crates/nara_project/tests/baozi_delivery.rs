@@ -11,6 +11,9 @@ use std::{
     time::{Duration, Instant},
 };
 
+use nara_animation::{
+    KeyframeValue, PropertyAnimationClip, PropertyAnimationLoader, PropertyTrack,
+};
 use nara_app::App;
 use nara_asset::{
     AssetAppExt, AssetLoader, AssetMeta, AssetPlugin, AssetProductRef, AssetStates, Assets,
@@ -34,7 +37,6 @@ use nara_project::workflow::{
 use nara_reflect::ComponentRegistryPlugin;
 use nara_scene::{
     SceneAssetLoader, SceneManager, ScenePlugin,
-    animation::{KeyframeValue, PropertyAnimationClip, PropertyAnimationLoader, PropertyTrack},
     components::{Mesh3dSource, ModelScene3dSource, PointLight, Transform3d},
     cooked::CookedScene,
     switch_scene_asset_sync, switch_scene_sync,

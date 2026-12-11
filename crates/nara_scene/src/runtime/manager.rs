@@ -20,8 +20,9 @@ use nara_asset::{
 use nara_core::{AssetId, EntityUuid};
 use thiserror::Error;
 
+use nara_scene_data::AnimationTargetBindings;
+
 use crate::{
-    animation::AnimationTargetBindings,
     components::TilemapSourceError,
     cooked::{
         CookedScene, CookedSceneError, PreparedScene, SkippedComponent, UnknownComponentPolicy,
@@ -390,7 +391,9 @@ impl SceneManager {
         }
     }
 
-    pub(crate) fn resolve_prefab_target(
+    /// Resolves an authored UUID from an entity's prefab scope or returns it unchanged.
+    #[must_use]
+    pub fn resolve_prefab_target(
         &self,
         instance: SceneInstanceId,
         entity: Entity,

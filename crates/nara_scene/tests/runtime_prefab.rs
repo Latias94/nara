@@ -15,8 +15,8 @@ use bevy_ecs::{
 };
 use nara_app::App;
 use nara_asset::{
-    AssetAppExt, AssetPlugin, AssetProductRef, Assets, NpakEntryKind, RuntimeAssetMode,
-    RuntimeAssetSource, add_asset, load_asset_sync,
+    AssetAppExt, AssetLoadContext, AssetLoader, AssetPlugin, Assets, NpakEntryKind,
+    RuntimeAssetMode, RuntimeAssetSource, load_asset_sync,
     source::{MemoryAssetSource, asset_id_path},
 };
 use nara_core::{AssetId, EntityUuid, Vec2, Vec3};
@@ -25,18 +25,13 @@ use nara_reflect::{
     SchemaValue,
 };
 use nara_scene::{
-    LiveEntityAddress, Name, PrefabAsset, PrefabCommandsExt, PrefabInstantiateOptions,
-    PrefabMember, PrefabOrigin, PrefabParentUnloadPolicy, PrefabReady, RegisterSceneComponent,
-    SceneAsset, SceneError, SceneEvent, SceneInstanceId, SceneInstantiateOptions, SceneManager,
-    SceneMember, ScenePlugin,
-    animation::{AnimationPlayer, AnimationPlugin, PropertyAnimationClip},
-    authoring::{
-        PrefabInstance, RawRon, SceneDocument, SceneEntity,
-        prefab::{PrefabError, expand_prefabs},
-    },
+    Name, PrefabAsset, PrefabCommandsExt, PrefabInstantiateOptions, PrefabMember, PrefabOrigin,
+    PrefabParentUnloadPolicy, PrefabReady, RegisterSceneComponent, SceneAsset, SceneError,
+    SceneEvent, SceneInstanceId, SceneInstantiateOptions, SceneManager, SceneMember, ScenePlugin,
+    authoring::{PrefabInstance, RawRon, SceneDocument, SceneEntity, prefab::PrefabError},
     components::AnimationSource,
     cook::{CookSceneError, CookedPrefabOutput, cook_flattened_scene, cook_prefab},
-    cooked::{CookedPrefab, CookedRegistry, CookedScene, CookedSceneError},
+    cooked::{CookedPrefab, CookedRegistry, CookedSceneError},
     instantiate_prefab_asset_sync, instantiate_prefab_sync, instantiate_scene_asset_sync,
     register_scene_dependency_validator,
     spatial::{Transform2d, Transform3d, Visibility},
@@ -53,7 +48,6 @@ const PREFAB: u128 = 100;
 const DELEGATE: u128 = 101;
 const INNER: u128 = 102;
 const CLIP: u128 = 103;
-const STEP: Duration = Duration::from_millis(10);
 
 #[derive(Debug, PartialEq, SchemaValue)]
 struct LinkRecord {
@@ -247,16 +241,21 @@ fn cook_single(doc: SceneDocument, schemas: &ComponentSchemaCatalog) -> CookedPr
     cook_prefab(asset(PREFAB), &doc, schemas, |_| Err("unexpected prefab")).unwrap()
 }
 
-fn animation(value: f32) -> PropertyAnimationClip {
-    PropertyAnimationClip::from_ron(&format!(
-        r#"PropertyAnimationClip(
-        duration_ns: 20_000_000,
-        tracks: [(target_child: Some("{}"), component: "nara.Transform2d", path: "translation.x",
-            keyframes: [(time_ns: 0, value: F32({value:?}))])],
-    )"#,
-        entity(TARGET)
-    ))
-    .unwrap()
+struct FixtureClip;
+
+struct FixtureClipLoader;
+
+impl AssetLoader for FixtureClipLoader {
+    type Asset = FixtureClip;
+    type Error = std::convert::Infallible;
+
+    fn cooked_kind(&self) -> Option<NpakEntryKind> {
+        Some(NpakEntryKind::PropertyAnimation)
+    }
+
+    fn load(&self, _: &[u8], _: &mut AssetLoadContext<'_>) -> Result<Self::Asset, Self::Error> {
+        Ok(FixtureClip)
+    }
 }
 
 fn cooked_source(
@@ -273,13 +272,9 @@ fn cooked_source(
 
 fn app(source: RuntimeAssetSource) -> App {
     let mut app = App::new();
-    app.add_plugins((
-        ComponentRegistryPlugin,
-        AssetPlugin,
-        ScenePlugin,
-        AnimationPlugin,
-    ))
-    .unwrap();
+    app.add_plugins((ComponentRegistryPlugin, AssetPlugin, ScenePlugin))
+        .unwrap();
+    app.register_asset_loader(FixtureClipLoader).unwrap();
     app.set_asset_source(source).unwrap();
     app.register_scene_component::<Links>().unwrap();
     app.register_scene_component::<TargetSet>().unwrap();
@@ -290,276 +285,8 @@ fn app(source: RuntimeAssetSource) -> App {
 fn nested_source(cooked: CookedPrefabOutput) -> RuntimeAssetSource {
     cooked_source([
         (asset(PREFAB), NpakEntryKind::Prefab, cooked.bytes),
-        (
-            asset(CLIP),
-            NpakEntryKind::PropertyAnimation,
-            animation(7.0).encode_cooked().unwrap(),
-        ),
+        (asset(CLIP), NpakEntryKind::PropertyAnimation, vec![1]),
     ])
-}
-
-fn assert_component<T: Component + std::fmt::Debug + PartialEq>(
-    left: (&World, Entity),
-    right: (&World, Entity),
-) {
-    assert_eq!(left.0.get::<T>(left.1), right.0.get::<T>(right.1));
-}
-
-#[test]
-fn cooked_prefab_is_isomorphic_to_static_expansion_with_a_delegated_root() {
-    let mut prefabs = nested_prefabs();
-    prefabs
-        .get_mut(&asset(DELEGATE))
-        .unwrap()
-        .entities
-        .iter_mut()
-        .find(|row| row.id == entity(MOUNT))
-        .unwrap()
-        .set(&TargetSet {
-            targets: BTreeSet::from([entity(ATTACHMENT), entity(TARGET)]),
-        })
-        .unwrap();
-    assert!(child(child(entity(ROOT), MOUNT), TARGET) < child(entity(ROOT), ATTACHMENT));
-    let cooked = cook_nested(&prefabs);
-    assert_eq!(cooked.prefab_dependencies, [asset(DELEGATE), asset(INNER)]);
-    assert_eq!(
-        cooked.asset_dependencies,
-        [AssetProductRef::primary(asset(CLIP))]
-    );
-    let mut reordered = prefabs.clone();
-    for document in reordered.values_mut() {
-        document.entities.reverse();
-    }
-    assert_eq!(cook_nested(&reordered).bytes, cooked.bytes);
-    let prefab = CookedPrefab::parse(&cooked.bytes).unwrap();
-    assert_eq!(prefab.root_slot() as usize, prefab.entity_count() - 1);
-    assert_ne!(prefab.root_slot(), 0);
-    let mut static_app = app(nested_source(cook_nested(&prefabs)));
-    let mut prefab_app = app(nested_source(cook_nested(&prefabs)));
-
-    for root in [entity(200), entity(201), entity(ROOT), entity(TARGET)] {
-        let scene = document(900, vec![mount(root.as_uuid().as_u128(), None, PREFAB)]);
-        let flattened = expand_prefabs(&scene, &catalog(), |id| {
-            prefabs.get(&id).cloned().ok_or("no prefab")
-        })
-        .unwrap();
-        let scene = cook_flattened_scene(&flattened.document, &catalog()).unwrap();
-        let parsed = CookedScene::parse(&scene.bytes).unwrap();
-        let registry = registry();
-        let static_rows = parsed.prepare(&registry).unwrap();
-        let prefab_rows = prefab.prepare(&registry, root).unwrap();
-        let mounted = child(root, MOUNT);
-        let target = child(mounted, TARGET);
-        let player = child(mounted, PLAYER);
-        let attachment = child(root, ATTACHMENT);
-        for (id, parent) in [
-            (root, None),
-            (mounted, Some(root)),
-            (target, Some(mounted)),
-            (player, Some(target)),
-            (attachment, Some(mounted)),
-        ] {
-            assert_eq!(static_rows.row(id).unwrap().parent(), parent);
-            assert_eq!(prefab_rows.scene().row(id).unwrap().parent(), parent);
-        }
-        assert_eq!(prefab_rows.scene().rows().len(), 5);
-        for authored in [
-            entity(TARGET),
-            entity(PLAYER),
-            entity(30),
-            entity(10),
-            entity(ATTACHMENT),
-        ] {
-            assert_eq!(
-                prefab_rows
-                    .scene()
-                    .row(player)
-                    .unwrap()
-                    .resolve_animation_target(authored),
-                static_rows
-                    .row(player)
-                    .unwrap()
-                    .resolve_animation_target(authored),
-            );
-        }
-        let fallback = if root == entity(TARGET) { root } else { target };
-        assert_eq!(
-            prefab_rows
-                .scene()
-                .row(player)
-                .unwrap()
-                .resolve_animation_target(entity(TARGET)),
-            fallback
-        );
-
-        let static_asset = SceneAsset::from_cooked(scene.bytes).unwrap();
-        let static_instance =
-            switch_scene_asset_sync(static_app.world_mut().unwrap(), asset(900), &static_asset)
-                .unwrap();
-        let runtime = instantiate_prefab_sync(
-            prefab_app.world_mut().unwrap(),
-            asset(PREFAB),
-            PrefabInstantiateOptions::default().with_instance_uuid(root),
-        )
-        .unwrap();
-        assert_eq!(runtime.root, runtime.entities[&root]);
-        static_app.step_fixed(STEP).unwrap();
-        prefab_app.step_fixed(STEP).unwrap();
-        let static_world = static_app.world();
-        let prefab_world = prefab_app.world();
-        let static_entities = static_world
-            .resource::<SceneManager>()
-            .entities(static_instance)
-            .unwrap();
-        assert_eq!(
-            static_entities.keys().collect::<Vec<_>>(),
-            runtime.entities.keys().collect::<Vec<_>>()
-        );
-        for (&id, &runtime_entity) in &runtime.entities {
-            let expected = (static_world, static_entities[&id]);
-            let actual = (prefab_world, runtime_entity);
-            assert_component::<Name>(expected, actual);
-            assert_component::<Links>(expected, actual);
-            assert_component::<TargetSet>(expected, actual);
-            assert_component::<AnimationSource>(expected, actual);
-            assert_component::<Transform2d>(expected, actual);
-            assert_component::<Transform3d>(expected, actual);
-            assert_component::<Visibility>(expected, actual);
-            let parent_uuid = |world: &World, entity| {
-                world.get::<ChildOf>(entity).map(|parent| {
-                    world
-                        .resource::<SceneManager>()
-                        .address_of(world, parent.parent())
-                        .unwrap()
-                        .entity
-                })
-            };
-            assert_eq!(
-                parent_uuid(expected.0, expected.1),
-                parent_uuid(actual.0, actual.1)
-            );
-        }
-        assert_eq!(
-            prefab_world.get::<Links>(runtime.entities[&mounted]),
-            Some(&Links::new(fallback, attachment))
-        );
-        assert_eq!(
-            prefab_world.get::<TargetSet>(runtime.entities[&mounted]),
-            Some(&TargetSet {
-                targets: BTreeSet::from([attachment, fallback]),
-            })
-        );
-        let mut expected_links = Links::new(player, mounted);
-        expected_links.record.peer = fallback;
-        assert_eq!(
-            prefab_world.get::<Links>(runtime.entities[&target]),
-            Some(&expected_links)
-        );
-        assert!(
-            prefab_world
-                .get::<Visibility>(runtime.entities[&mounted])
-                .is_none()
-        );
-        let target_x = if fallback == target { 7.0 } else { 3.0 };
-        assert_eq!(
-            prefab_world
-                .get::<Transform2d>(runtime.entities[&target])
-                .unwrap()
-                .translation,
-            Vec2::new(target_x, 5.0)
-        );
-        assert_eq!(
-            prefab_world
-                .get::<Transform2d>(runtime.entities[&fallback])
-                .unwrap()
-                .translation
-                .x,
-            7.0
-        );
-    }
-}
-
-#[test]
-fn active_prefabs_have_independent_references_animation_and_unload() {
-    let mut app = app(nested_source(cook_nested(&nested_prefabs())));
-    let world = app.world_mut().unwrap();
-    let spawn = |world: &mut World| {
-        instantiate_prefab_sync(world, asset(PREFAB), PrefabInstantiateOptions::default()).unwrap()
-    };
-    let left = spawn(world);
-    let right = spawn(world);
-    assert_ne!(left.instance, right.instance);
-    assert!(
-        left.entities
-            .keys()
-            .all(|id| !right.entities.contains_key(id))
-    );
-    let left_mount = child(left.root_uuid, MOUNT);
-    let right_mount = child(right.root_uuid, MOUNT);
-    let left_target = child(left_mount, TARGET);
-    let right_target = child(right_mount, TARGET);
-    let player = left.entities[&child(left_mount, PLAYER)];
-    let clip = add_asset(world, animation(19.0)).unwrap();
-    app.step_fixed(STEP).unwrap();
-    app.world_mut()
-        .unwrap()
-        .get_mut::<AnimationPlayer>(player)
-        .unwrap()
-        .play(clip);
-    app.step_fixed(STEP).unwrap();
-    let world = app.world();
-    assert_eq!(
-        world
-            .get::<Transform2d>(left.entities[&left_target])
-            .unwrap()
-            .translation
-            .x,
-        19.0
-    );
-    assert_eq!(
-        world
-            .get::<Transform2d>(right.entities[&right_target])
-            .unwrap()
-            .translation
-            .x,
-        7.0
-    );
-    for (spawn, mount, target) in [
-        (&left, left_mount, left_target),
-        (&right, right_mount, right_target),
-    ] {
-        let reference = &world.get::<Links>(spawn.entities[&mount]).unwrap().direct;
-        let address = LiveEntityAddress {
-            instance: spawn.instance,
-            entity: *reference,
-        };
-        assert_eq!(
-            world
-                .resource::<SceneManager>()
-                .resolve_live_entity(world, address),
-            Some(spawn.entities[&target])
-        );
-    }
-    app.world_mut()
-        .unwrap()
-        .resource_mut::<SceneManager>()
-        .despawn_scene(left.instance);
-    app.update_with_delta(Duration::ZERO).unwrap();
-    let world = app.world();
-    assert!(
-        left.entities
-            .values()
-            .all(|&entity| world.get_entity(entity).is_err())
-    );
-    assert!(
-        right
-            .entities
-            .values()
-            .all(|&entity| world.get_entity(entity).is_ok())
-    );
-    let manager = world.resource::<SceneManager>();
-    assert_eq!(manager.state(left.instance), None);
-    assert_eq!(manager.entities(right.instance), Some(&right.entities));
 }
 
 #[test]
@@ -722,11 +449,7 @@ fn commands_trigger_prefab_ready_only_after_the_whole_instance_is_live() {
             NpakEntryKind::Prefab,
             cook_nested(&nested_prefabs()).bytes,
         ),
-        (
-            asset(CLIP),
-            NpakEntryKind::PropertyAnimation,
-            animation(7.0).encode_cooked().unwrap(),
-        ),
+        (asset(CLIP), NpakEntryKind::PropertyAnimation, vec![1]),
         (asset(401), NpakEntryKind::Prefab, missing_dependency.bytes),
         (asset(402), NpakEntryKind::Prefab, incompatible.bytes),
     ]);
@@ -1741,124 +1464,6 @@ fn standalone_scene_plugin_cooks_and_loads_scene_and_prefab_with_tags() {
         Some(&Tags::single("prefab-tag").with_tag("common"))
     );
     assert_ne!(prefab_root, instance_uuid);
-}
-
-#[test]
-fn animation_graph_attached_on_prefab_ready_targets_each_instances_own_children() {
-    use nara_scene::animation::{
-        Easing, KeyframeValue, PropertyAnimationClip, PropertyKeyframe, PropertyPlaybackMode,
-        PropertyTrack,
-        graph::{AnimationGraph, AnimationGraphPlayer, AnimationNode, ClipNode},
-    };
-
-    const CHILD: u128 = 911;
-    let mut root_row = row(ROOT, "Rig Root", None);
-    root_row
-        .set(&Transform2d::from_translation(Vec2::ZERO))
-        .unwrap();
-    let mut child_row = row(CHILD, "Rig Child", Some(ROOT));
-    child_row
-        .set(&Transform2d::from_translation(Vec2::new(1.0, 0.0)))
-        .unwrap();
-    let cooked_prefab = cook_single(document(910, vec![root_row, child_row]), &catalog()).bytes;
-
-    let clip = PropertyAnimationClip::new(
-        Duration::from_millis(500),
-        PropertyPlaybackMode::Once,
-        vec![
-            PropertyTrack::new(
-                Some(entity(CHILD)),
-                ComponentTypeId::new(Transform2d::COMPONENT_ID),
-                "translation.x".parse().unwrap(),
-                vec![
-                    PropertyKeyframe::new(Duration::ZERO, KeyframeValue::F32(1.0), Easing::Linear),
-                    PropertyKeyframe::new(
-                        Duration::from_millis(500),
-                        KeyframeValue::F32(11.0),
-                        Easing::Linear,
-                    ),
-                ],
-            )
-            .unwrap(),
-        ],
-        Vec::new(),
-    )
-    .unwrap();
-    let graph_clip_id = asset(912);
-    let mut app = app(cooked_source([
-        (asset(PREFAB), NpakEntryKind::Prefab, cooked_prefab),
-        (
-            graph_clip_id,
-            NpakEntryKind::PropertyAnimation,
-            clip.encode_cooked().unwrap(),
-        ),
-    ]));
-
-    let clip_handle =
-        load_asset_sync::<PropertyAnimationClip>(app.world_mut().unwrap(), graph_clip_id).unwrap();
-    let graph = AnimationGraph::new(AnimationNode::Clip(ClipNode::new(clip_handle)), []).unwrap();
-    let graph_handle = add_asset(app.world_mut().unwrap(), graph).unwrap();
-
-    #[derive(Resource)]
-    struct SharedGraph(nara_asset::Handle<AnimationGraph>);
-
-    app.world_mut()
-        .unwrap()
-        .insert_resource(SharedGraph(graph_handle));
-    app.world_mut().unwrap().add_observer(
-        |ready: On<PrefabReady>,
-         graph: Res<SharedGraph>,
-         mut commands: bevy_ecs::prelude::Commands| {
-            commands
-                .entity(ready.entity)
-                .insert(AnimationGraphPlayer::new(graph.0));
-        },
-    );
-
-    let first = instantiate_prefab_sync(
-        app.world_mut().unwrap(),
-        asset(PREFAB),
-        PrefabInstantiateOptions::default().with_instance_uuid(entity(913)),
-    )
-    .unwrap();
-    let second = instantiate_prefab_sync(
-        app.world_mut().unwrap(),
-        asset(PREFAB),
-        PrefabInstantiateOptions::default().with_instance_uuid(entity(914)),
-    )
-    .unwrap();
-
-    app.step_fixed(Duration::from_millis(250)).unwrap();
-
-    let first_child = first.entities[&child(entity(913), CHILD)];
-    let second_child = second.entities[&child(entity(914), CHILD)];
-    assert_ne!(first_child, second_child);
-    let world = app.world();
-    assert!(
-        world
-            .get::<AnimationGraphPlayer>(first.root)
-            .unwrap()
-            .error()
-            .is_none()
-    );
-    assert!(
-        world
-            .get::<AnimationGraphPlayer>(second.root)
-            .unwrap()
-            .error()
-            .is_none()
-    );
-    assert!((world.get::<Transform2d>(first_child).unwrap().translation.x - 6.0).abs() < 1e-3);
-    assert!(
-        (world
-            .get::<Transform2d>(second_child)
-            .unwrap()
-            .translation
-            .x
-            - 6.0)
-            .abs()
-            < 1e-3
-    );
 }
 
 #[test]

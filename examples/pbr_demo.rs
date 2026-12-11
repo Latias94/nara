@@ -48,7 +48,7 @@ struct DemoMesh {
     material: StandardMaterial,
     skeleton: Arc<SkeletonAsset>,
     #[cfg(feature = "scene-cooked")]
-    animation: Option<[Handle<nara::scene::animation::PropertyAnimationClip>; 2]>,
+    animation: Option<[Handle<nara::animation::PropertyAnimationClip>; 2]>,
 }
 
 fn main() -> Result<(), Box<dyn Error>> {

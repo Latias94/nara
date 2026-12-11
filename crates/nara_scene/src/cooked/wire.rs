@@ -4,7 +4,7 @@ use nara_asset::AssetProductRef;
 use nara_core::EntityUuid;
 use uuid::Uuid;
 
-use crate::animation::AnimationTargetBindings;
+use nara_scene_data::AnimationTargetBindings;
 
 use super::CookedSceneError;
 

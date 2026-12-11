@@ -5,6 +5,10 @@ use std::{error::Error, ffi::OsStr, fs, io, path::PathBuf, time::Duration};
 #[path = "support/pbr_fixture_manifest.rs"]
 mod pbr_fixture_manifest;
 
+use nara_animation::{
+    Easing, KeyframeValue, PropertyAnimationClip, PropertyKeyframe, PropertyPlaybackMode,
+    PropertyTrack,
+};
 use nara_asset::{
     AssetProductRef, ImportContext, ImportError, ImportedBundle, ImportedProduct, NpakEntryKind,
     image::{ImageAsset, ImageColorSpace, ImageExtent, ImageFormat, SamplerDescriptor},
@@ -24,10 +28,6 @@ use nara_project::workflow::{
     },
 };
 use nara_reflect::{ComponentFieldPath, ComponentTypeId};
-use nara_scene::animation::{
-    Easing, KeyframeValue, PropertyAnimationClip, PropertyKeyframe, PropertyPlaybackMode,
-    PropertyTrack,
-};
 
 const FIXTURE_ID: &str = "c5d71085-21ca-49da-9f43-b059e2a9550d";
 const IMPORTER: &str = "example.skinned-quad";

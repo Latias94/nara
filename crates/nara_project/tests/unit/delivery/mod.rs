@@ -149,7 +149,7 @@ fn default_registry_uses_the_authoring_table_for_registered_and_reserved_suffixe
 
 #[test]
 fn cook_packs_animation_graph_clip_dependencies_and_enforces_their_kind() {
-    use nara_scene::animation::graph::CookedAnimationGraph;
+    use nara_animation::graph::CookedAnimationGraph;
 
     let directory = tempfile::tempdir().unwrap();
     let project = directory.path();
@@ -2733,6 +2733,10 @@ fn wave6_loc_table_audiomix_and_nimg_v1_cook_and_pack_end_to_end() {
 fn wave7_tileset_rules_mesh2d_nav2d_and_timeline_cook_and_pack_end_to_end() {
     use std::sync::Arc;
 
+    use nara_animation::{
+        AnimationPlugin,
+        timeline::{TimelineAsset, TimelinePlugin},
+    };
     use nara_app::App;
     use nara_asset::{
         AssetAppExt, AssetPlugin, AssetStates, Assets, RuntimeAssetSource, load_asset_sync,
@@ -2741,12 +2745,7 @@ fn wave7_tileset_rules_mesh2d_nav2d_and_timeline_cook_and_pack_end_to_end() {
     use nara_core::Vec2;
     use nara_nav::{Nav2dPlugin, NavMesh2dAsset, NavMesh2dQuery, NavMeshDimension, NavQueryFilter};
     use nara_render_data::mesh2d::{Mesh2dAsset, Mesh2dLoader, Mesh2dSource};
-    use nara_scene::{
-        animation::AnimationPlugin,
-        authoring::SceneEntity,
-        spatial::Transform2d,
-        timeline::{TimelineAsset, TimelinePlugin},
-    };
+    use nara_scene::{authoring::SceneEntity, spatial::Transform2d};
 
     const SCENE_ID: &str = "0193a100-7777-7000-8000-000000000001";
     const MESH2D_ID: &str = "0193a100-7777-7000-8000-000000000002";

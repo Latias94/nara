@@ -12,6 +12,7 @@ mod two_bone;
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use nara_animation::{AnimationHydrationSet, AnimationSet};
 use nara_app::{
     App, CoreStage, FixedUpdateSet, Plugin, PluginCategory, PluginDeclaration, PluginError,
     PluginId,
@@ -24,10 +25,7 @@ use nara_ecs::{
 use nara_scene::spatial::{
     ChildOf, GlobalTransform3d, SPATIAL_3D_PLUGIN_ID, SpatialSet, Transform3d, propagate_spatial_3d,
 };
-use nara_scene::{
-    WorldOriginRebase, WorldOriginRebaseEvent, WorldOriginRebaseSet,
-    animation::{AnimationHydrationSet, AnimationSet},
-};
+use nara_scene::{WorldOriginRebase, WorldOriginRebaseEvent, WorldOriginRebaseSet};
 
 use crate::rebase::rebase_query;
 

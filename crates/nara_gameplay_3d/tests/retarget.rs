@@ -1,5 +1,9 @@
 use std::{collections::BTreeMap, f32::consts::FRAC_PI_2, sync::Arc, time::Duration};
 
+use nara_animation::{
+    AnimationClock, Easing, KeyframeValue, PropertyAnimationClip, PropertyKeyframe,
+    PropertyPlaybackMode, PropertyTrack,
+};
 use nara_app::App;
 use nara_asset::{
     Assets, allocate_anonymous_handle,
@@ -18,13 +22,7 @@ use nara_gameplay_3d::{
 };
 use nara_reflect::{ComponentRegistryPlugin, ComponentTypeId, Schema, component_registry};
 use nara_render_data::{MeshSkin3d, ModelInstance3d};
-use nara_scene::{
-    animation::{
-        AnimationClock, Easing, KeyframeValue, PropertyAnimationClip, PropertyKeyframe,
-        PropertyPlaybackMode, PropertyTrack,
-    },
-    spatial::{ChildOf, GlobalTransform3d, Spatial3dPlugin, Transform3d},
-};
+use nara_scene::spatial::{ChildOf, GlobalTransform3d, Spatial3dPlugin, Transform3d};
 
 const STEP: Duration = Duration::from_millis(16);
 
@@ -517,15 +515,15 @@ fn bind_failure_reports_the_missing_name_once_per_map_and_skeleton_revision() {
 fn fixed_animation_retargets_into_the_ragdoll_proxy_on_each_step() {
     use std::num::NonZeroU32;
 
+    use nara_animation::{
+        AnimationPlayer, AnimationPlugin, AnimationTargetEntities,
+        graph::{AnimationGraph, AnimationGraphPlayer, ClipNode},
+    };
     use nara_asset::{AssetPlugin, add_asset};
     use nara_gameplay_3d::{
         PhysicalBone3d, PhysicalBoneShape3d, Ragdoll3d, Ragdoll3dPlugin, RagdollBodies3d,
     };
     use nara_physics3d::{Physics3dPlugin, PhysicsWorld3d};
-    use nara_scene::animation::{
-        AnimationPlayer, AnimationPlugin, AnimationTargetEntities,
-        graph::{AnimationGraph, AnimationGraphPlayer, ClipNode},
-    };
 
     for graph in [false, true] {
         let mut app = App::new();

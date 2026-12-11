@@ -2576,6 +2576,7 @@ version = "0.1.0"
 dependencies = [
  "blake3",
  "image",
+ "nara_animation",
  "nara_app",
  "nara_asset",
  "nara_audio",
@@ -2602,6 +2603,25 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "windows-sys 0.101.0",
+]
+
+[[package]]
+name = "nara_animation"
+version = "0.1.0"
+dependencies = [
+ "bevy_ecs",
+ "nara_app",
+ "nara_asset",
+ "nara_core",
+ "nara_reflect",
+ "nara_scene",
+ "nara_scene_data",
+ "ron",
+ "serde",
+ "spade",
+ "tempfile",
+ "thiserror 2.0.21",
+ "uuid",
 ]
 
 [[package]]
@@ -2752,6 +2772,7 @@ dependencies = [
 name = "nara_gameplay_3d"
 version = "0.1.0"
 dependencies = [
+ "nara_animation",
  "nara_app",
  "nara_asset",
  "nara_audio",
@@ -2773,6 +2794,7 @@ version = "0.1.0"
 dependencies = [
  "baozi",
  "image",
+ "nara_animation",
  "nara_asset",
  "nara_core",
  "nara_reflect",
@@ -2889,6 +2911,7 @@ dependencies = [
  "ctrlc",
  "flate2",
  "libc",
+ "nara_animation",
  "nara_app",
  "nara_asset",
  "nara_audio",
@@ -2954,6 +2977,7 @@ dependencies = [
  "encase",
  "glam 0.34.3",
  "naga",
+ "nara_animation",
  "nara_app",
  "nara_asset",
  "nara_core",
@@ -2979,6 +3003,7 @@ dependencies = [
  "blake3",
  "bytemuck",
  "naga",
+ "nara_animation",
  "nara_app",
  "nara_asset",
  "nara_core",
@@ -3030,6 +3055,7 @@ name = "nara_render_data"
 version = "0.1.0"
 dependencies = [
  "bytemuck",
+ "nara_animation",
  "nara_app",
  "nara_asset",
  "nara_core",
@@ -3073,7 +3099,6 @@ dependencies = [
  "ron",
  "serde",
  "serde_json",
- "spade",
  "tempfile",
  "thiserror 2.0.21",
  "uuid",
