@@ -448,7 +448,7 @@ fn table_reloads_ntbl_and_recovers_from_invalid_ron() {
         DataTableAssetLoader,
         |index| {
             format!(
-                r#"(version: 1, table_id: "items", primary_key: "id", columns: [(name: "id", kind: String)], rows: [{{"id": String("{}")}}])"#,
+                r#"(version: 1, table_id: "items", primary_key: "id", columns: [(name: "id", kind: String)], rows: [{{"id": "{}"}}])"#,
                 LABELS[index]
             )
         },

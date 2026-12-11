@@ -175,7 +175,7 @@ fn prepare_edits(
         ),
         (
             "probe.table.ron",
-            r#"(version: 1, table_id: "items", primary_key: "id", columns: [(name: "id", kind: String)], rows: [{"id": String("alpha")}])"#,
+            r#"(version: 1, table_id: "items", primary_key: "id", columns: [(name: "id", kind: String)], rows: [{"id": "alpha"}])"#,
             "alpha",
             "bravo",
         ),

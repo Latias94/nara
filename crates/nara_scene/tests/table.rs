@@ -14,7 +14,7 @@ use nara_scene::table::{
 const COLUMNS: &str = r#"
     (name: "id", kind: String),
     (name: "cost", kind: I64, required: true),
-    (name: "rarity", kind: U64, indexed: true, default: Some(U64(0))),
+    (name: "rarity", kind: U64, indexed: true, default: Some(0)),
     (name: "description", kind: String),
 "#;
 
@@ -46,39 +46,38 @@ fn strict_validation_reports_authored_rows_and_declared_types() {
     let duplicate = invalid(
         COLUMNS,
         r#"
-        {"id": String("z"), "cost": I64(1)},
-        {"id": String("a"), "cost": I64(2)},
-        {"id": String("z"), "cost": I64(3)},
+        {"id": "z", "cost": 1},
+        {"id": "a", "cost": 2},
+        {"id": "z", "cost": 3},
     "#,
     );
     assert!(
         matches!(duplicate, DataTableError::DuplicatePrimaryKey { row_index: 2, first_row_index: 0, key: TableKey::String(key) } if key == "z")
     );
     assert!(
-        matches!(invalid(COLUMNS, r#"{"id": String("shield")}"#), DataTableError::MissingRequiredColumn { row_index: 0, column } if column == "cost")
+        matches!(invalid(COLUMNS, r#"{"id": "shield"}"#), DataTableError::MissingRequiredColumn { row_index: 0, column } if column == "cost")
     );
     assert!(
-        matches!(invalid(COLUMNS, r#"{"cost": I64(4)}"#), DataTableError::MissingRequiredColumn { row_index: 0, column } if column == "id")
+        matches!(invalid(COLUMNS, r#"{"cost": 4}"#), DataTableError::MissingRequiredColumn { row_index: 0, column } if column == "id")
     );
     assert!(
-        matches!(invalid(COLUMNS, r#"{"id": String("a"), "cost": I64(1), "gold": Bool(true)}"#), DataTableError::UnknownRowColumn { row_index: 0, column } if column == "gold")
+        matches!(invalid(COLUMNS, r#"{"id": "a", "cost": 1, "gold": true}"#), DataTableError::UnknownRowColumn { row_index: 0, column } if column == "gold")
     );
     assert!(matches!(
-        invalid(COLUMNS, r#"{"id": String("a"), "cost": U64(1)}"#),
-        DataTableError::TypeMismatch {
+        DataTableSource::from_ron(&document(COLUMNS, r#"{"id": "a", "cost": "bad"}"#)),
+        Err(DataTableSourceError::RonCell {
             row_index: Some(0),
             expected: TableFieldType::I64,
-            actual: TableFieldType::U64,
             ..
-        }
+        })
     ));
     assert!(matches!(
-        invalid(COLUMNS, r#"{"id": I64(1), "cost": I64(1)}"#),
-        DataTableError::TypeMismatch {
+        DataTableSource::from_ron(&document(COLUMNS, r#"{"id": 1, "cost": 1}"#)),
+        Err(DataTableSourceError::RonCell {
             row_index: Some(0),
             expected: TableFieldType::String,
             ..
-        }
+        })
     ));
     assert!(matches!(
         invalid(r#"(name:"id", kind:Bool)"#, ""),
@@ -96,26 +95,25 @@ fn strict_validation_reports_authored_rows_and_declared_types() {
         matches!(invalid(r#"(name:"id", kind:U64), (name:"bad", kind:F64, indexed:true)"#, ""), DataTableError::InvalidIndexType { column, .. } if column == "bad")
     );
     assert!(matches!(
-        invalid(
-            r#"(name:"id", kind:U64), (name:"bad", kind:F32, default:Some(F64(1.0)))"#,
+        DataTableSource::from_ron(&document(
+            r#"(name:"id", kind:U64), (name:"bad", kind:F32, default:Some("bad"))"#,
             ""
-        ),
-        DataTableError::TypeMismatch {
+        )),
+        Err(DataTableSourceError::RonCell {
             row_index: None,
             expected: TableFieldType::F32,
-            actual: TableFieldType::F64,
             ..
-        }
+        })
     ));
     for (kind, cell) in [
-        ("F32", "F32(NaN)"),
-        ("F64", "F64(inf)"),
-        ("F32List", "F32List([1.0, -inf])"),
-        ("Vec3", "Vec3(1.0, NaN, 2.0)"),
+        ("F32", "NaN"),
+        ("F64", "inf"),
+        ("F32List", "[1.0, -inf]"),
+        ("Vec3", "(1.0, NaN, 2.0)"),
     ] {
         let error = invalid(
             &format!(r#"(name:"id", kind:U64), (name:"bad", kind:{kind})"#),
-            &format!(r#"{{"id": U64(1), "bad": {cell}}}"#),
+            &format!(r#"{{"id": 1, "bad": {cell}}}"#),
         );
         assert!(
             matches!(error, DataTableError::InvalidValue { row_index: Some(0), column, .. } if column == "bad")
@@ -140,7 +138,7 @@ fn strict_validation_reports_authored_rows_and_declared_types() {
         Err(DataTableSourceError::UnsupportedVersion(2))
     ));
     assert!(matches!(
-        DataTableSource::from_ron(&document(COLUMNS, r#"{"id": String("a"), "cost": F32(NaN), "cost": I64(1)}"#)),
+        DataTableSource::from_ron(&document(COLUMNS, r#"{"id": "a", "cost": 2, "cost": 1}"#)),
         Err(DataTableSourceError::Ron(error)) if error.to_string().contains("duplicate map key")
     ));
     assert!(matches!(
@@ -155,9 +153,9 @@ fn primary_and_secondary_queries_use_homogeneous_keys_and_schema_defaults() {
     let table = parse(
         COLUMNS,
         r#"
-        {"id": String("z"), "cost": I64(-2), "rarity": U64(2)},
-        {"id": String("b"), "cost": I64(4)},
-        {"id": String("a"), "cost": I64(2), "rarity": U64(2)},
+        {"id": "z", "cost": -2, "rarity": 2},
+        {"id": "b", "cost": 4},
+        {"id": "a", "cost": 2, "rarity": 2},
     "#,
     );
     let keys = |rows: Vec<TableRowRef<'_>>| {
@@ -225,16 +223,10 @@ fn primary_and_secondary_queries_use_homogeneous_keys_and_schema_defaults() {
         Err(DataTableError::UnknownColumn(_))
     ));
 
-    let signed = parse(
-        r#"(name:"id", kind:I64)"#,
-        r#"{"id":I64(1)}, {"id":I64(-1)}"#,
-    );
+    let signed = parse(r#"(name:"id", kind:I64)"#, r#"{"id":1}, {"id":-1}"#);
     assert_eq!(signed.get_i64(-1).unwrap().key(), TableKeyRef::Int(-1));
     assert!(signed.get_u64(1).is_none());
-    let unsigned = parse(
-        r#"(name:"id", kind:U64)"#,
-        r#"{"id":U64(18446744073709551615)}"#,
-    );
+    let unsigned = parse(r#"(name:"id", kind:U64)"#, r#"{"id":18446744073709551615}"#);
     assert_eq!(
         unsigned.get_u64(u64::MAX).unwrap().key(),
         TableKeyRef::Uint(u64::MAX)
@@ -263,7 +255,7 @@ impl TableRow for Cost {
 #[cfg(feature = "authoring")]
 #[test]
 fn typed_tables_validate_schema_and_refresh_only_after_every_row_decodes() {
-    let rows = r#"{"id": String("sword"), "cost": I64(8), "description": String("sharp")}"#;
+    let rows = r#"{"id": "sword", "cost": 8, "description": "sharp"}"#;
     let table = parse(COLUMNS, rows);
     let mut typed = TypedDataTable::<String, InventoryRow>::decode(&table).unwrap();
     assert_eq!(
@@ -289,8 +281,8 @@ fn typed_tables_validate_schema_and_refresh_only_after_every_row_decodes() {
     let broken = parse(
         COLUMNS,
         r#"
-        {"id": String("axe"), "cost": I64(6)},
-        {"id": String("sword"), "cost": I64(2147483648)},
+        {"id": "axe", "cost": 6},
+        {"id": "sword", "cost": 2147483648},
     "#,
     );
     assert!(
@@ -305,7 +297,7 @@ fn typed_tables_validate_schema_and_refresh_only_after_every_row_decodes() {
         Err(DataTableError::TypedSchema(_))
     ));
     assert_eq!(typed.len(), 1);
-    let fixed = parse(COLUMNS, r#"{"id": String("axe"), "cost": I64(32)}"#);
+    let fixed = parse(COLUMNS, r#"{"id": "axe", "cost": 32}"#);
     typed.refresh(&fixed).unwrap();
     assert_eq!(typed.get("axe").unwrap().description, None);
     assert_eq!(typed.get("axe").unwrap().cost, 32);
@@ -326,7 +318,7 @@ mod cooked {
         (name:"f32", kind:F32),
         (name:"f64", kind:F64),
         (name:"label", kind:String),
-        (name:"icon", kind:AssetRef, default:Some(AssetRef("20000000-0000-0000-0000-000000000010"))),
+        (name:"icon", kind:AssetRef, default:Some("20000000-0000-0000-0000-000000000010")),
         (name:"offset", kind:Vec2),
         (name:"direction", kind:Vec3),
         (name:"vector", kind:Vec4),
@@ -336,12 +328,12 @@ mod cooked {
         (name:"floats", kind:F32List),
     "#;
     const FIRST_ROW: &str = r#"{
-        "id": U64(1), "enabled": Bool(true), "i64": I64(-9), "f32": F32(-0.0), "f64": F64(1.25),
-        "label": String("守り"), "offset": Vec2(1.0, 2.0), "direction": Vec3(1.0, 2.0, 3.0),
-        "vector": Vec4(1.0, 2.0, 3.0, 4.0), "tint": Color(0.0, 0.5, 1.0, 1.0),
-        "tags": StringList(["blade", "shiny"]), "ints": I64List([-4, 3]), "floats": F32List([0.5, 1.0]),
+        "id": 1, "enabled": true, "i64": -9, "f32": -0.0, "f64": 1.25,
+        "label": "守り", "offset": (1.0, 2.0), "direction": (1.0, 2.0, 3.0),
+        "vector": (1.0, 2.0, 3.0, 4.0), "tint": (0.0, 0.5, 1.0, 1.0),
+        "tags": ["blade", "shiny"], "ints": [-4, 3], "floats": [0.5, 1.0],
     }"#;
-    const SECOND_ROW: &str = r#"{"id": U64(2), "icon": AssetProduct((source:"20000000-0000-0000-0000-000000000008", product:(kind:"subproduct", id:"20000000-0000-0000-0000-000000000009")))}"#;
+    const SECOND_ROW: &str = r#"{"id": 2, "icon": (source:"20000000-0000-0000-0000-000000000008", product:(kind:"subproduct", id:"20000000-0000-0000-0000-000000000009"))}"#;
 
     #[test]
     fn ntbl_reencodes_every_type_and_keeps_schema_hash_independent_of_row_order() {
@@ -362,7 +354,7 @@ mod cooked {
         );
         assert_ne!(
             parse(
-                &WIDE_COLUMNS.replace("kind:Bool", "kind:Bool, default:Some(Bool(false))"),
+                &WIDE_COLUMNS.replace("kind:Bool", "kind:Bool, default:Some(false)"),
                 FIRST_ROW
             )
             .schema_hash(),
@@ -420,7 +412,7 @@ mod cooked {
         let table = parse(
             r#"(name:"id", kind:I64), (name:"weight", kind:F32)"#,
             r#"
-            {"id": I64(1), "weight": F32(1.0)}, {"id": I64(2), "weight": F32(2.0)},
+            {"id": 1, "weight": 1.0}, {"id": 2, "weight": 2.0},
         "#,
         );
         let bytes = table.encode_cooked().unwrap();
@@ -475,7 +467,7 @@ mod cooked {
 
         let mut list = parse(
             r#"(name:"id", kind:U64), (name:"tags", kind:StringList)"#,
-            r#"{"id":U64(1), "tags":StringList([])}"#,
+            r#"{"id":1, "tags":[]}"#,
         )
         .encode_cooked()
         .unwrap();
@@ -527,9 +519,9 @@ mod cooked {
         register_data_table_importer(&mut registry).unwrap();
         let importer = registry.get(DATA_TABLE_IMPORTER).unwrap();
         assert_eq!(importer.extensions(), DATA_TABLE_EXTENSIONS);
-        assert_eq!(importer.version(), "nara.data-table.ntbl.v1");
+        assert_eq!(importer.version(), "nara.data-table.ntbl.v1.untagged-ron");
         let meta = AssetMeta::from_ron(r#"AssetMeta(id:"20000000-0000-0000-0000-000000000024", importer:"nara.data-table", settings:())"#).unwrap();
-        let third = SECOND_ROW.replace("U64(2)", "U64(3)");
+        let third = SECOND_ROW.replace("\"id\": 2", "\"id\": 3");
         let source = document(WIDE_COLUMNS, &format!("{FIRST_ROW},{SECOND_ROW},{third}"));
         let bundle = registry
             .import(source.as_bytes(), &ImportContext::new(&meta, "desktop"))
@@ -820,10 +812,10 @@ fn runtime_registry_commits_all_views_and_messages_as_one_revision() {
     let mut registry = app.world_mut().unwrap().resource_mut::<DataTableRegistry>();
     assert_eq!(registry.handle("inventory"), Some(handle));
     registry
-        .register_typed::<String, InventoryRow>("inventory")
+        .register_typed::<String, InventoryRow>("inventory", None)
         .unwrap();
     registry
-        .register_typed::<String, Cost>("inventory")
+        .register_typed::<String, Cost>("inventory", None)
         .unwrap();
     let first = registry.revision("inventory").unwrap().clone();
     let mut cursor = MessageCursor::<DataTableReloaded>::default();
@@ -940,7 +932,7 @@ fn runtime_registry_treats_reinserted_handles_as_new_generations() {
     app.update_with_delta(Duration::ZERO).unwrap();
     let mut registry = app.world_mut().unwrap().resource_mut::<DataTableRegistry>();
     registry
-        .register_typed::<String, InventoryRow>("inventory")
+        .register_typed::<String, InventoryRow>("inventory", None)
         .unwrap();
     let first = registry.revision("inventory").unwrap().clone();
     let mut cursor = MessageCursor::<DataTableReloaded>::default();
@@ -992,7 +984,7 @@ fn runtime_registry_treats_reinserted_handles_as_new_generations() {
     );
     let mut registry = app.world_mut().unwrap().resource_mut::<DataTableRegistry>();
     registry
-        .register_typed::<String, InventoryRow>("equipment")
+        .register_typed::<String, InventoryRow>("equipment", None)
         .unwrap();
     assert_eq!(
         registry
@@ -1022,7 +1014,7 @@ fn runtime_table_source_mode_respects_authoring_feature() {
     files
         .insert(
             &asset_id_path(id),
-            document(COLUMNS, r#"{"id":String("sword"), "cost":I64(4)}"#).into_bytes(),
+            document(COLUMNS, r#"{"id":"sword", "cost":4}"#).into_bytes(),
         )
         .unwrap();
     let mut app = App::new();

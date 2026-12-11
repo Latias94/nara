@@ -2610,8 +2610,8 @@ fn wave6_loc_table_audiomix_and_nimg_v1_cook_and_pack_end_to_end() {
     ],
     rows: [
         {{
-            "id": String("cell"),
-            "icon": AssetRef("{ICON_ID}"),
+            "id": "cell",
+            "icon": "{ICON_ID}",
         }},
     ],
 )"#
