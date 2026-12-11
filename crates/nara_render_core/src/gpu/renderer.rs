@@ -275,12 +275,12 @@ impl Renderer {
         self.resources.texture_residency().0
     }
 
-    /// Sets the shared pool's budget for retaining idle attachments.
+    /// Sets the combined idle attachment budget, reserving one quarter for history textures.
     pub fn set_idle_texture_budget_bytes(&mut self, budget_bytes: u64) {
         if let Ok(owner) = self.context.owner() {
             let _ = self.context.collect(&owner);
         }
-        self.resources.textures.set_idle_budget_bytes(budget_bytes);
+        self.resources.set_idle_texture_budget_bytes(budget_bytes);
     }
 
     pub fn passes(&self) -> &RenderPassRegistry {
@@ -306,10 +306,15 @@ impl Renderer {
 
     /// Services completion callbacks and returns any recorded device error without waiting.
     pub fn poll_gpu(&mut self) -> Result<wgpu::PollStatus, WgpuRenderError> {
-        let result = self.context.poll().and_then(|status| {
+        let result = (|| {
+            let owner = self.context.owner()?;
+            let status = self.context.poll_owned(&owner)?;
+            if self.resources.settle_in_flight_history() {
+                self.context.collect(&owner)?;
+            }
             self.context.check_signal(&mut self.error_cursor)?;
             Ok(status)
-        });
+        })();
         match &result {
             Err(error) if invalidates_gpu_caches(error) => self.discard_caches(),
             #[cfg(feature = "gpu-timestamps")]
@@ -708,7 +713,18 @@ impl Renderer {
                             _ => frame.clear,
                         };
                         context.set_node(pass.write(0)?.target, view, None, None);
-                        context.clear(clear);
+                        if let Some(view) =
+                            view.filter(|view| matches!(view.load, ViewLoadOp::ClearViewport(_)))
+                        {
+                            self.canvas.clear_viewport(
+                                &mut context,
+                                view.viewport,
+                                clear,
+                                !compiled.reads.is_empty(),
+                            )?;
+                        } else {
+                            context.clear(clear);
+                        }
                     }
                     FrameNode::View { view, step } => {
                         context.set_node(scene_target, Some(views[view]), None, None);

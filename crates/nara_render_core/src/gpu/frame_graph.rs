@@ -279,7 +279,7 @@ fn declare_views(
             view.load,
             ViewLoadOp::Clear(_) | ViewLoadOp::ClearViewport(_)
         ) {
-            view_graph.clear();
+            view_graph.clear(matches!(view.load, ViewLoadOp::ClearViewport(_)));
         }
         if view_graph.replaced_scene {
             return Err(WgpuRenderError::InvalidTarget(
@@ -719,12 +719,13 @@ impl ViewGraph<'_> {
         );
     }
 
-    fn clear(&mut self) {
+    fn clear(&mut self, preserve_outside: bool) {
         let next = self.graph.next_version(self.color);
+        let previous = (preserve_outside && self.last.is_some()).then_some(self.color);
         self.append(
             PassId("nara.view.clear"),
             FrameNode::Clear(Some(self.view)),
-            &[],
+            previous.as_slice(),
             &[next],
         );
         self.color = next;

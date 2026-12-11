@@ -70,6 +70,40 @@ pub struct GpuDeviceRequirements {
     pub optional_immediate_size: u32,
 }
 
+#[cfg(any(test, target_family = "wasm"))]
+fn web_device_features(
+    requirements: &GpuDeviceRequirements,
+    adapter_features: wgpu::Features,
+    adapter_limits: &wgpu::Limits,
+    optional: wgpu::Features,
+) -> Result<wgpu::Features, WgpuRenderError> {
+    let supported =
+        adapter_features & (wgpu::Features::all_webgpu_mask() - wgpu::Features::IMMEDIATES);
+    let missing = requirements.required_features - supported;
+    if !missing.is_empty() {
+        return Err(WgpuRenderError::Device(format!(
+            "required WebGPU features unavailable: {missing:?}"
+        )));
+    }
+    let mut allowed = adapter_limits.clone();
+    allowed.zero_native_only();
+    allowed.max_immediate_size = 0;
+    allowed.max_buffers_and_acceleration_structures_per_shader_stage =
+        wgpu::Limits::default().max_buffers_and_acceleration_structures_per_shader_stage;
+    let mut result = Ok(());
+    requirements.required_limits.check_limits_with_fail_fn(
+        &allowed,
+        true,
+        |limit, requested, available| {
+            result = Err(WgpuRenderError::Device(format!(
+                "required WebGPU limit {limit} unavailable: requested {requested}, supported {available}"
+            )));
+        },
+    );
+    result?;
+    Ok(requirements.required_features | (supported & optional))
+}
+
 impl GpuContext {
     /// Imports a host-owned device once. Clone the returned context to share the device binding,
     /// callbacks, tickets, and owner boundary with additional renderers and host consumers.
@@ -211,22 +245,22 @@ impl GpuContext {
             .await
             .map_err(|error| WgpuRenderError::Device(error.to_string()))?;
         let supported_features = adapter.features();
-        requirements.required_features |=
-            supported_features & wgpu::Features::TEXTURE_COMPRESSION_BC;
+        let optional_features = wgpu::Features::TEXTURE_COMPRESSION_BC;
         #[cfg(feature = "gpu-timestamps")]
-        {
-            requirements.required_features |= supported_features
-                & (wgpu::Features::TIMESTAMP_QUERY
-                    | wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS);
-        }
+        let optional_features = optional_features
+            | wgpu::Features::TIMESTAMP_QUERY
+            | wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS;
+        let supported_limits = adapter.limits();
         #[cfg(not(target_family = "wasm"))]
         {
             requirements.required_features |= supported_features
-                & (wgpu::Features::PIPELINE_CACHE | wgpu::Features::MULTI_DRAW_INDIRECT_COUNT);
+                & (optional_features
+                    | wgpu::Features::PIPELINE_CACHE
+                    | wgpu::Features::MULTI_DRAW_INDIRECT_COUNT);
             let optional_immediate_size = requirements.optional_immediate_size;
             if optional_immediate_size > requirements.required_limits.max_immediate_size
                 && supported_features.contains(wgpu::Features::IMMEDIATES)
-                && adapter.limits().max_immediate_size >= optional_immediate_size
+                && supported_limits.max_immediate_size >= optional_immediate_size
             {
                 requirements
                     .required_features
@@ -236,16 +270,12 @@ impl GpuContext {
         }
         #[cfg(target_family = "wasm")]
         {
-            requirements.required_features &=
-                supported_features & wgpu::Features::all_webgpu_mask();
-            requirements
-                .required_features
-                .remove(wgpu::Features::IMMEDIATES);
-            requirements.required_limits = requirements
-                .required_limits
-                .or_worse_values_from(&adapter.limits());
-            requirements.required_limits.zero_native_only();
-            requirements.required_limits.max_immediate_size = 0;
+            requirements.required_features = web_device_features(
+                &requirements,
+                supported_features,
+                &supported_limits,
+                optional_features,
+            )?;
         }
         let (device, queue) = adapter
             .request_device(&wgpu::DeviceDescriptor {
@@ -336,9 +366,15 @@ impl GpuContext {
     /// Polls once to service native callbacks. Resource retirement uses the hub's verified
     /// completion events, including on browsers where the returned poll status is stateless.
     pub fn poll(&self) -> Result<wgpu::PollStatus, WgpuRenderError> {
+        self.poll_owned(&self.owner()?)
+    }
+
+    pub(super) fn poll_owned(
+        &self,
+        owner: &GpuBoundary<'_>,
+    ) -> Result<wgpu::PollStatus, WgpuRenderError> {
         self.bridge_shared_error();
-        self.owner()?
-            .poll_once(|| self.device_removed(), |mode| self.device().poll(mode))
+        owner.poll_once(|| self.device_removed(), |mode| self.device().poll(mode))
     }
 
     pub(super) fn collect(&self, owner: &GpuBoundary<'_>) -> Result<(), WgpuRenderError> {
@@ -445,7 +481,7 @@ impl GpuContext {
                 #[cfg(not(target_arch = "wasm32"))]
                 hub.enqueue(GpuEvent::Verified(ticket));
                 #[cfg(target_arch = "wasm32")]
-                hub.enqueue(GpuEvent::Wake);
+                hub.enqueue(GpuEvent::QueueDrained(ticket));
             }
         });
         #[cfg(target_arch = "wasm32")]

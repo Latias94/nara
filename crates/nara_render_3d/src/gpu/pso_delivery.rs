@@ -1,6 +1,9 @@
-use std::{cell::RefCell, collections::HashMap};
+use std::{
+    cell::RefCell,
+    collections::{BTreeSet, HashMap},
+};
 
-use nara_asset::{AssetProductRef, NpakEntryKind, RuntimeAssetSource};
+use nara_asset::{AssetLoadError, AssetProductRef, NpakEntryKind, RuntimeAssetSource};
 use nara_render_core::{
     ViewDimension,
     gpu::{GpuContext, GpuEpoch, RenderPassRegistry, WgpuRenderError},
@@ -17,9 +20,13 @@ struct WarmedTarget {
 
 pub(super) struct StartupPrewarm {
     manifest: PsoManifest,
+    source: RuntimeAssetSource,
+    unresolved: BTreeSet<AssetProductRef>,
     shaders: HashMap<AssetProductRef, Material3dShaderAsset>,
     target: RefCell<WarmedTarget>,
-    warmed: Option<(GpuEpoch, WarmedTarget)>,
+    warmed: Option<(GpuEpoch, WarmedTarget, usize)>,
+    #[cfg(test)]
+    pub(super) runs: usize,
 }
 
 impl StartupPrewarm {
@@ -32,33 +39,43 @@ impl StartupPrewarm {
             target.samples.push(samples);
         }
     }
+
+    fn resolve_resident(&mut self) {
+        let backend = self.source.backend();
+        self.unresolved.retain(|&reference| {
+            match backend.read_resident(reference, Some(NpakEntryKind::Material3dShader)) {
+                Ok(payload) => {
+                    if let Ok(shader) = Material3dShaderAsset::from_cooked(&payload.bytes) {
+                        self.shaders.insert(reference, shader);
+                    }
+                    false
+                }
+                Err(AssetLoadError::NotResident { .. }) => true,
+                Err(_) => false,
+            }
+        });
+    }
 }
 
 impl Gpu3dPass {
-    /// Queues a delivered manifest for the first render on each GPU epoch. Custom shaders
-    /// resolve from resident products so segmented builds keep their on-demand loading policy.
+    /// Queues a delivered manifest for each GPU epoch and newly resident custom shaders.
+    /// Only resident products are read so segmented builds keep their on-demand loading policy.
     pub fn set_pso_manifest(&mut self, manifest: PsoManifest, source: &RuntimeAssetSource) {
         self.clear_prewarming();
-        let backend = source.backend();
-        let shaders = manifest
+        let unresolved = manifest
             .entries()
             .iter()
             .filter_map(|row| row.custom_shader)
-            .collect::<std::collections::BTreeSet<_>>()
-            .into_iter()
-            .filter_map(|reference| {
-                let payload = backend
-                    .read_resident(reference, Some(NpakEntryKind::Material3dShader))
-                    .ok()?;
-                let shader = Material3dShaderAsset::from_cooked(&payload.bytes).ok()?;
-                Some((reference, shader))
-            })
             .collect();
         self.startup_prewarm = Some(StartupPrewarm {
             manifest,
-            shaders,
+            source: source.clone(),
+            unresolved,
+            shaders: HashMap::new(),
             target: RefCell::default(),
             warmed: None,
+            #[cfg(test)]
+            runs: 0,
         });
     }
 
@@ -66,9 +83,21 @@ impl Gpu3dPass {
         let Some(prewarm) = &mut self.startup_prewarm else {
             return Ok(());
         };
-        if prewarm.warmed.as_ref().is_some_and(|(epoch, target)| {
-            *epoch == gpu.epoch() && target == prewarm.target.get_mut()
-        }) {
+        if gpu.is_lost() {
+            return Err(WgpuRenderError::DeviceLost);
+        }
+        prewarm.resolve_resident();
+        let target = prewarm.target.get_mut();
+        if prewarm
+            .warmed
+            .as_ref()
+            .is_some_and(|(epoch, warmed, resolved)| {
+                *epoch == gpu.epoch() && warmed == target && *resolved == prewarm.shaders.len()
+            })
+        {
+            if let Some(device) = self.gpu.as_mut() {
+                device.pipelines.poll_groups(self.frame);
+            }
             return Ok(());
         }
         let mut prewarm = self
@@ -76,6 +105,10 @@ impl Gpu3dPass {
             .take()
             .expect("startup prewarm configured");
         let target = prewarm.target.get_mut();
+        #[cfg(test)]
+        {
+            prewarm.runs += 1;
+        }
         let result = self.prewarm_pso_manifest(
             gpu,
             &prewarm.manifest,
@@ -85,8 +118,8 @@ impl Gpu3dPass {
             },
             |reference| prewarm.shaders.get(&reference),
         );
-        if result.as_ref().is_ok_and(|report| report.skipped == 0) {
-            prewarm.warmed = Some((gpu.epoch(), target.clone()));
+        if result.is_ok() {
+            prewarm.warmed = Some((gpu.epoch(), target.clone(), prewarm.shaders.len()));
         }
         self.startup_prewarm = Some(prewarm);
         result.map(|_| ())

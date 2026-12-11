@@ -10,6 +10,44 @@ fn context() -> GpuContext {
 }
 
 #[test]
+fn browser_preserves_supported_requirements_and_rejects_unavailable_ones() {
+    use wgpu::{Features, Limits};
+
+    let mut requirements = GpuDeviceRequirements {
+        required_features: Features::TIMESTAMP_QUERY,
+        ..Default::default()
+    };
+    let resolve = |requirements: &GpuDeviceRequirements, supported| {
+        web_device_features(
+            requirements,
+            supported,
+            &Limits::default(),
+            Features::TEXTURE_COMPRESSION_BC | Features::TIMESTAMP_QUERY_INSIDE_ENCODERS,
+        )
+    };
+    assert!(matches!(
+        resolve(&requirements, Features::empty()),
+        Err(WgpuRenderError::Device(error)) if error.contains("TIMESTAMP_QUERY")
+    ));
+    let supported = Features::TIMESTAMP_QUERY | Features::TIMESTAMP_QUERY_INSIDE_ENCODERS;
+    assert_eq!(
+        resolve(&requirements, supported).unwrap(),
+        Features::TIMESTAMP_QUERY
+    );
+    requirements.required_features = Features::IMMEDIATES;
+    assert!(matches!(
+        resolve(&requirements, Features::IMMEDIATES),
+        Err(WgpuRenderError::Device(error)) if error.contains("IMMEDIATES")
+    ));
+    requirements.required_features = Features::empty();
+    requirements.required_limits.max_bind_groups += 1;
+    assert!(matches!(
+        resolve(&requirements, Features::empty()),
+        Err(WgpuRenderError::Device(error)) if error.contains("max_bind_groups")
+    ));
+}
+
+#[test]
 #[ignore = "requires a native WGPU adapter"]
 fn independent_instances_have_distinct_bindings_and_reject_old_map_buffers() {
     let first = context();

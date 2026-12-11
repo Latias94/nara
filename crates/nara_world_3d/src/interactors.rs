@@ -201,6 +201,15 @@ impl WorldInteractorSelection {
         &self.rows[..self.len]
     }
 
+    pub(crate) fn relative_to(mut self, origin: Vec3) -> Self {
+        let origin = origin.as_dvec3().to_array();
+        for row in &mut self.rows[..self.len] {
+            let center = shift_position(Vec3::from_slice(&row.position_radius), origin);
+            row.position_radius[..3].copy_from_slice(&center.to_array());
+        }
+        self
+    }
+
     fn extend(&mut self, rows: impl Iterator<Item = GpuWorldInteractor3d>) {
         for (slot, row) in self.rows[self.len..].iter_mut().zip(rows) {
             *slot = row;

@@ -212,7 +212,7 @@ fn pack_ocean_maps(@builtin(global_invocation_id) id: vec3u) {
 }
 
 struct FoamUniform {
-    world_from_local: mat4x4f,
+    relative_from_local: mat4x4f,
     up: vec4f, // World-space surface normal and Jacobian threshold.
     region: vec4f, // Local origin and inverse extent.
     previous_region: vec4f,
@@ -235,7 +235,7 @@ fn update_foam(@builtin(global_invocation_id) id: vec3u) {
     let size = textureDimensions(current_foam);
     let uv = (vec2f(id.xy) + 0.5) / vec2f(size);
     let xz = trail.region.xy + uv / trail.region.zw;
-    let world = (trail.world_from_local * vec4f(xz.x, 0.0, xz.y, 1.0)).xyz;
+    let relative = (trail.relative_from_local * vec4f(xz.x, 0.0, xz.y, 1.0)).xyz;
     var drift = trail.drift_time.xy;
     var crest = 0.0;
     let fft_enabled = (trail.layers.z & 1u) != 0u;
@@ -256,7 +256,7 @@ fn update_foam(@builtin(global_invocation_id) id: vec3u) {
     }
     var wake = 0.0;
     for (var i = 0u; i < trail.layers.w; i += 1u) {
-        wake = max(wake, kelvin_wake(trail_interactors[i], world, trail.up.xyz, trail.drift_time.w).foam);
+        wake = max(wake, kelvin_wake(trail_interactors[i], relative, trail.up.xyz, trail.drift_time.w).foam);
     }
     let delta = trail.drift_time.z;
     var foam = vec2f(0.0);

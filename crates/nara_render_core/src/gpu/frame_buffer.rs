@@ -8,7 +8,7 @@ use super::{
     WgpuRenderError, work::GpuBoundary,
 };
 
-const MAX_SLOTS: usize = 24;
+const MAX_SLOTS: usize = 128;
 const MAX_CACHED_SIZE: u64 = 32 * 1024 * 1024;
 const MAX_CACHED_BYTES: u64 = 384 * 1024 * 1024;
 

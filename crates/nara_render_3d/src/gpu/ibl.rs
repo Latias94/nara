@@ -257,10 +257,15 @@ impl IblCache {
         self.abort_frame();
         let live = |(owner, entity): CaptureKey| {
             owner == world.id()
+                && (world.get::<crate::ReflectionProbe3d>(entity).is_some()
+                    || world
+                        .get::<nara_scene::components::ReflectionProbe3dSource>(entity)
+                        .is_some())
                 && world
                     .get::<nara_render_data::ReflectionCapture3d>(entity)
                     .is_some_and(|capture| {
                         capture.mode != nara_render_data::ReflectionCaptureMode::Static
+                            && capture.validate().is_ok()
                     })
         };
         if self.published.captures.keys().any(|&key| !live(key)) {
@@ -305,6 +310,9 @@ impl IblCache {
                 .map_or(&self.recorded, |next| &next.before);
             self.published = Arc::clone(after);
             self.staged.drain(..=index);
+        }
+        if self.staged.is_empty() {
+            self.trim_captures();
         }
     }
 

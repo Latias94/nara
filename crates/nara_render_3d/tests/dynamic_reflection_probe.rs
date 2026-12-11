@@ -233,7 +233,11 @@ fn dynamic_probe_keeps_six_face_and_on_demand_captures_across_rebases() {
         if frame >= 7 {
             let work = output.report.work;
             assert_eq!(work.created_buffer_calls, 0, "frame {frame}: {work:?}");
-            assert_eq!(work.created_texture_calls, 0, "frame {frame}: {work:?}");
+            assert_eq!(
+                work.created_texture_calls,
+                if frame == 7 { 2 } else { 0 },
+                "only the first face of the next capture cycle rebuilds color and depth: frame {frame}: {work:?}"
+            );
         }
     }
 

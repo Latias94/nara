@@ -261,7 +261,7 @@ pub struct GpuFrameResources {
 
 impl GpuFrameResources {
     pub fn new(context: &GpuContext) -> Self {
-        Self {
+        let resources = Self {
             uploads: FrameRingBuffer::default(),
             images: GpuImageCache::new(context, "nara_sampled_image", 1024),
             samplers: SamplerCache::new(context.device()),
@@ -277,7 +277,9 @@ impl GpuFrameResources {
             pending_temporal: HashMap::new(),
             in_flight_history: VecDeque::new(),
             view_exposure: HashMap::new(),
-        }
+        };
+        resources.set_idle_texture_budget_bytes(TextureCache::DEFAULT_IDLE_BUDGET_BYTES);
+        resources
     }
 
     pub fn begin_frame(&mut self, epoch: GpuEpoch) {
@@ -300,6 +302,14 @@ impl GpuFrameResources {
         let (frame_idle, frame_active) = self.textures.residency();
         let (history_idle, history_active) = self.persistent_textures.residency();
         (frame_idle + history_idle, frame_active + history_active)
+    }
+
+    pub(in crate::gpu) fn set_idle_texture_budget_bytes(&self, budget_bytes: u64) {
+        let history_bytes = budget_bytes / 4;
+        self.textures
+            .set_idle_budget_bytes(budget_bytes - history_bytes);
+        self.persistent_textures
+            .set_idle_budget_bytes(history_bytes);
     }
 
     pub(in crate::gpu) fn retire_history(&mut self, target: impl Fn(RenderTarget) -> bool) {
@@ -370,12 +380,14 @@ impl GpuFrameResources {
         self.finish_history(submission);
     }
 
-    fn settle_in_flight_history(&mut self) {
+    pub(in crate::gpu) fn settle_in_flight_history(&mut self) -> bool {
+        let mut dropped = false;
         while let Some((_, ready)) = self
             .in_flight_history
             .pop_front_if(|(_, ticket)| ticket.status() != GpuWorkStatus::Pending)
         {
             if ready.status() != GpuWorkStatus::Complete {
+                dropped |= !self.persistent.is_empty();
                 // Later frames may already have sampled the failed submission's history.
                 for (_, entry) in self.persistent.drain() {
                     entry.discard();
@@ -385,6 +397,7 @@ impl GpuFrameResources {
                 self.pending_temporal.clear();
             }
         }
+        dropped
     }
 
     fn finish_history(&mut self, submission: Option<&GpuSubmission>) {
@@ -420,17 +433,16 @@ impl GpuFrameResources {
             .retain(|_, entry| sequence - entry.sample.submission_sequence <= HISTORY_IDLE_FRAMES);
     }
 
-    fn reclaim_inactive_persistent(&mut self, keep_key: PersistentTextureKey) -> bool {
+    fn reclaim_inactive_persistent(&mut self, replacing: PersistentTextureKey) -> bool {
         let in_flight = self.in_flight_history.front();
         let victim = self
             .persistent
             .iter()
             .filter(|&(&key, entry)| {
-                key != keep_key
-                    && !self.pending_persistent.contains_key(&key)
+                !self.pending_persistent.contains_key(&key)
                     && in_flight.is_none_or(|(sequence, _)| entry.last_written < *sequence)
             })
-            .min_by_key(|(_, entry)| entry.last_written)
+            .min_by_key(|&(&key, entry)| (key != replacing, entry.last_written))
             .map(|(&key, _)| key);
         let Some(entry) = victim.and_then(|key| self.persistent.remove(&key)) else {
             return false;
@@ -446,20 +458,22 @@ impl GpuFrameResources {
         descriptor: PooledTextureDescriptor,
         work: &mut WgpuNativeWorkStats,
     ) -> Result<[Arc<TextureLease>; 2], WgpuRenderError> {
-        let acquire = |pool: &TextureCache, work: &mut WgpuNativeWorkStats| {
-            let first = pool.acquire(gpu, descriptor, work)?;
-            match pool.acquire(gpu, descriptor, work) {
-                Ok(second) => Ok([first, second]),
-                Err(error) => {
-                    first.discard();
-                    Err(error)
+        descriptor.validate_on(gpu)?;
+        loop {
+            match self.persistent_textures.check_available(2) {
+                Err(WgpuRenderError::TargetsBusy) if self.reclaim_inactive_persistent(key) => {}
+                result => {
+                    result?;
+                    break;
                 }
             }
-        };
-        loop {
-            match acquire(&self.persistent_textures, work) {
-                Err(WgpuRenderError::TargetsBusy) if self.reclaim_inactive_persistent(key) => {}
-                result => return result,
+        }
+        let first = self.persistent_textures.acquire(gpu, descriptor, work)?;
+        match self.persistent_textures.acquire(gpu, descriptor, work) {
+            Ok(second) => Ok([first, second]),
+            Err(error) => {
+                first.discard();
+                Err(error)
             }
         }
     }

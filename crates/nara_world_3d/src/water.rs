@@ -16,7 +16,7 @@ use nara_render_core::{ExtractedView, RenderFramePacket, RenderTarget, gpu::Wgpu
 use nara_render_data::world3d::{Gerstner, ocean_time, wave_speed};
 use nara_scene::WorldOriginOffset3d;
 
-use crate::gpu::{SurfaceExtraction, ViewUniform, finite, padded_mat3, rgb};
+use crate::gpu::{SurfaceExtraction, finite, padded_mat3, rgb};
 use crate::interactors::{
     WorldInteractorSample, WorldInteractorSelection, select_layered_interactors,
     world_interactor_samples,
@@ -40,17 +40,13 @@ const CLIPMAP_DIAMETER: f32 = 16.0;
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct WaterUniform {
-    view: ViewUniform,
-    inv_view_proj: [[f32; 4]; 4],
-    world_from_local: [[f32; 4]; 4],
+    relative_from_local: [[f32; 4]; 4],
     normal_from_local: [[f32; 4]; 3],
     world_normal_to_view: [[f32; 4]; 3],
     viewport: [f32; 4],
     scene_bounds: [f32; 4],
     attachment: [f32; 4],
     geometry: [f32; 4],
-    relative_from_local: [[f32; 4]; 4],
-    raster_relative_clip: [[f32; 4]; 4],
     phase: [f32; 4],
     band_phase: [[f32; 4]; 3],
     ring_anchors: [[f32; 4]; CLIPMAP_RINGS as usize],
@@ -69,7 +65,46 @@ struct WaterUniform {
     foam_region: [f32; 4],
     control: [u32; 4],
     reflection: [f32; 4],
+    sky_horizon: [f32; 4],
+    sky_zenith: [f32; 4],
+    cloud_shadow_bounds: [f32; 4],
+    cloud_shadow_direction: [f32; 4],
 }
+
+const _: () = {
+    use std::mem::offset_of;
+
+    assert!(size_of::<WaterUniform>() == 752);
+    assert!(offset_of!(WaterUniform, relative_from_local) == 0);
+    assert!(offset_of!(WaterUniform, normal_from_local) == 64);
+    assert!(offset_of!(WaterUniform, world_normal_to_view) == 112);
+    assert!(offset_of!(WaterUniform, viewport) == 160);
+    assert!(offset_of!(WaterUniform, scene_bounds) == 176);
+    assert!(offset_of!(WaterUniform, attachment) == 192);
+    assert!(offset_of!(WaterUniform, geometry) == 208);
+    assert!(offset_of!(WaterUniform, phase) == 224);
+    assert!(offset_of!(WaterUniform, band_phase) == 240);
+    assert!(offset_of!(WaterUniform, ring_anchors) == 288);
+    assert!(offset_of!(WaterUniform, shore_phase) == 448);
+    assert!(offset_of!(WaterUniform, caustic_phase) == 464);
+    assert!(offset_of!(WaterUniform, detail_phase) == 480);
+    assert!(offset_of!(WaterUniform, shallow) == 496);
+    assert!(offset_of!(WaterUniform, deep) == 512);
+    assert!(offset_of!(WaterUniform, absorption) == 528);
+    assert!(offset_of!(WaterUniform, foam) == 544);
+    assert!(offset_of!(WaterUniform, optical) == 560);
+    assert!(offset_of!(WaterUniform, subsurface) == 576);
+    assert!(offset_of!(WaterUniform, ocean) == 592);
+    assert!(offset_of!(WaterUniform, wave) == 608);
+    assert!(offset_of!(WaterUniform, clipmap) == 624);
+    assert!(offset_of!(WaterUniform, foam_region) == 640);
+    assert!(offset_of!(WaterUniform, control) == 656);
+    assert!(offset_of!(WaterUniform, reflection) == 672);
+    assert!(offset_of!(WaterUniform, sky_horizon) == 688);
+    assert!(offset_of!(WaterUniform, sky_zenith) == 704);
+    assert!(offset_of!(WaterUniform, cloud_shadow_bounds) == 720);
+    assert!(offset_of!(WaterUniform, cloud_shadow_direction) == 736);
+};
 
 struct WaterDraw {
     entity: Entity,
@@ -167,6 +202,13 @@ impl RenderFeature3d for WaterFeature3d {
         true
     }
 
+    fn finish_frame_extraction(&mut self, _submitted: bool) {
+        self.draws.clear();
+        if let Some(gpu) = &mut self.gpu {
+            gpu.finish_frame();
+        }
+    }
+
     fn extract(&mut self, world: &World, frame: &RenderFramePacket) {
         self.extraction.capture(world, frame);
         let origin = world
@@ -227,8 +269,16 @@ impl RenderFeature3d for WaterFeature3d {
         let Some(&mask) = self.extraction.view_layers.get(&view.view.id) else {
             return Ok(());
         };
-        let view_uniform = ViewUniform::new(view);
+        let origin = view.raster_origin();
         let world_normal_to_view = padded_mat3(view_normal_matrix(view));
+        let (cloud_shadow_bounds, cloud_shadow_direction) =
+            view.cloud_shadow.map_or(([0.0; 4], [0.0; 4]), |mut cloud| {
+                cloud.origin_xz -= Vec2::new(origin.x, origin.z);
+                (
+                    cloud.uniform(),
+                    (-cloud.light_direction).extend(0.0).to_array(),
+                )
+            });
         let vp = view.viewport;
         let viewport = [
             vp.physical_x as f32,
@@ -289,7 +339,7 @@ impl RenderFeature3d for WaterFeature3d {
             } * 0.035;
             // The authored water surface is the phase anchor in absolute world space.
             // Keep its eye-relative lattice in f64 until each periodic GPU phase is reduced.
-            let [x, _, z] = surface.local_eye(view.raster_origin());
+            let [x, _, z] = surface.local_eye(origin);
             let eye = [x, z].map(|axis| if axis.is_finite() { axis } else { 0.0 });
             let anchor = if grid.clipmap { eye } else { [0.0; 2] };
             let [x, z] = anchor;
@@ -301,12 +351,8 @@ impl RenderFeature3d for WaterFeature3d {
             let step = CLIPMAP_DIAMETER / grid.resolution as f32;
             let reach = CLIPMAP_DIAMETER * 0.5 * (1 << (CLIPMAP_RINGS - 1)) as f32;
             let mut anchored = Mat4::from(surface.world_from_local).as_dmat4();
-            let mut anchor_position = Vec3::ZERO.as_dvec3();
-            anchor_position.x = x;
-            anchor_position.z = z;
-            anchored.w_axis = anchored * anchor_position.extend(1.0);
-            let world_from_local = anchored.as_mat4().to_cols_array_2d();
-            anchored.w_axis -= view.raster_origin().as_dvec3().extend(0.0);
+            anchored.w_axis -= origin.as_dvec3().extend(0.0);
+            anchored.w_axis += anchored.x_axis * x + anchored.z_axis * z;
             let relative_from_local = anchored.as_mat4().to_cols_array_2d();
             let normal_from_local = Mat3::from(surface.local_from_world.matrix3).transpose();
             let up = normal_from_local.y_axis.normalize_or(Vec3::Y);
@@ -317,7 +363,8 @@ impl RenderFeature3d for WaterFeature3d {
                 None,
                 WAKE_MARGIN,
                 |row| wake_affects_surface(row, surface, up),
-            );
+            )
+            .relative_to(origin);
             let interactor_count = wakes.rows().len() as u32;
             let absolute_foam_region = foam_region(water, eye);
             let region = relative_region(absolute_foam_region, anchor);
@@ -330,17 +377,13 @@ impl RenderFeature3d for WaterFeature3d {
                 water.size
             };
             let uniform = WaterUniform {
-                view: view_uniform,
-                inv_view_proj: view.inv_view_proj.to_cols_array_2d(),
-                world_from_local,
+                relative_from_local,
                 normal_from_local: padded_mat3(normal_from_local),
                 world_normal_to_view,
                 viewport,
                 scene_bounds: view.scene_color_bounds.to_array(),
                 attachment: [width, height, width.recip(), height.recip()],
                 geometry: [size.x, size.y, grid.resolution as f32, waves.amplitude],
-                relative_from_local,
-                raster_relative_clip: view.raster_relative_world_to_clip.to_cols_array_2d(),
                 phase: [
                     periodic_phase(
                         f64::from(waves.phase[0]) - f64::from(waves.frequency) * phase_at(0.8, 0.6),
@@ -425,9 +468,13 @@ impl RenderFeature3d for WaterFeature3d {
                     0.0,
                     0.0,
                 ],
+                sky_horizon: view.lighting.sky_horizon.extend(0.0).to_array(),
+                sky_zenith: view.lighting.sky_zenith.extend(0.0).to_array(),
+                cloud_shadow_bounds,
+                cloud_shadow_direction,
             };
             let foam = FoamUniform {
-                world_from_local,
+                relative_from_local,
                 up: up.extend(threshold).to_array(),
                 region,
                 previous_region: [0.0; 4],
@@ -653,8 +700,9 @@ fn view_normal_matrix(view: &RenderFeature3dView<'_>) -> Mat3 {
     {
         return matrix;
     }
-    let near = view.inv_view_proj.project_point3(Vec3::Z);
-    let right = (view.inv_view_proj.project_point3(Vec3::X + Vec3::Z) - near).normalize_or(Vec3::X);
-    let up = (view.inv_view_proj.project_point3(Vec3::Y + Vec3::Z) - near).normalize_or(Vec3::Y);
+    let clip_to_relative = view.raster_relative_world_to_clip.inverse();
+    let near = clip_to_relative.project_point3(Vec3::Z);
+    let right = (clip_to_relative.project_point3(Vec3::X + Vec3::Z) - near).normalize_or(Vec3::X);
+    let up = (clip_to_relative.project_point3(Vec3::Y + Vec3::Z) - near).normalize_or(Vec3::Y);
     Mat3::from_cols(right, up, right.cross(up)).transpose()
 }

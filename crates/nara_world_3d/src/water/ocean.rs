@@ -66,6 +66,22 @@ pub(super) struct OceanUniform {
     bands: [[f32; 4]; CASCADE_COUNT as usize],
 }
 
+const _: () = {
+    use std::mem::offset_of;
+
+    assert!(size_of::<OceanUniform>() == 96);
+    assert!(offset_of!(OceanUniform, resolution) == 0);
+    assert!(offset_of!(OceanUniform, seed) == 4);
+    assert!(offset_of!(OceanUniform, seconds) == 8);
+    assert!(offset_of!(OceanUniform, choppiness) == 12);
+    assert!(offset_of!(OceanUniform, wind_direction) == 16);
+    assert!(offset_of!(OceanUniform, wind_speed) == 24);
+    assert!(offset_of!(OceanUniform, amplitude_scale) == 28);
+    assert!(offset_of!(OceanUniform, foam_threshold) == 32);
+    assert!(offset_of!(OceanUniform, padding) == 36);
+    assert!(offset_of!(OceanUniform, bands) == 48);
+};
+
 impl OceanUniform {
     pub(super) fn new(config: OceanSpectrumConfig, seconds: f32) -> Self {
         Self {

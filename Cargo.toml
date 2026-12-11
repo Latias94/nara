@@ -183,6 +183,7 @@ windows-sys = { workspace = true, optional = true, features = ["Win32_System_Lib
 
 [dev-dependencies]
 blake3.workspace = true
+bytemuck.workspace = true
 raw-window-handle.workspace = true
 
 [target.'cfg(any(target_os = "linux", target_os = "macos", windows))'.dev-dependencies]

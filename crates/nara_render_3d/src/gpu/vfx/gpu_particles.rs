@@ -5,10 +5,12 @@ use nara_app::VirtualTime;
 use nara_core::{Mat4, Vec3};
 use nara_ecs::{Entity, EntityRef, World, bevy_ecs::world::WorldId};
 use nara_render_core::{
-    ExtractedView, RenderFramePacket, RenderViewId, ViewDimension, gpu::WgpuRenderError,
+    ExtractedView, RenderFramePacket, RenderTarget, RenderViewId, ViewDimension,
+    gpu::WgpuRenderError,
 };
 use nara_render_data::RenderLayers;
 use nara_scene::spatial::{GlobalTransform3d, InheritedVisibility};
+use nara_window::{PrimaryWindowId, WindowId};
 
 use crate::{
     Render3dShared, RenderFeature3d, RenderFeature3dPrepare, RenderFeature3dView,
@@ -46,6 +48,7 @@ pub(crate) struct GpuParticles {
     query: CachedQuery<EmitterQuery>,
     emitters: Vec<Emitter>,
     layers: HashMap<RenderViewId, RenderLayers>,
+    drivers: Vec<ParticleDriver>,
     time: VirtualTime,
     capture: u64,
     gpu: Option<DeviceParticles>,
@@ -60,7 +63,52 @@ struct Emitter {
     layers: RenderLayers,
 }
 
+struct ParticleDriver {
+    priority: (u8, i32, RenderViewId),
+    layers: RenderLayers,
+}
+
+fn driver_for(drivers: &[ParticleDriver], layers: RenderLayers) -> Option<RenderViewId> {
+    drivers
+        .iter()
+        .filter(|view| view.layers.intersects(layers))
+        .min_by_key(|view| view.priority)
+        .map(|view| view.priority.2)
+}
+
 impl RenderFeature3d for GpuParticles {
+    fn begin_frame_extraction(&mut self, _: &World, _: &[&RenderFramePacket], _: bool) {
+        self.drivers.clear();
+    }
+
+    fn finish_frame_extraction(&mut self, _: bool) {
+        self.drivers.clear();
+    }
+
+    fn plan_target(&mut self, world: &World, frame: &RenderFramePacket) {
+        let primary = world
+            .get_resource::<PrimaryWindowId>()
+            .map_or(WindowId::PRIMARY, |primary| primary.0);
+        self.drivers.extend(
+            frame
+                .views()
+                .iter()
+                .filter(|view| view.dimension() == ViewDimension::ThreeD)
+                .map(|view| {
+                    let target_priority = match view.target {
+                        RenderTarget::PrimaryWindow => 0,
+                        RenderTarget::Window(id) if id == primary => 0,
+                        RenderTarget::Window(_) => 1,
+                        RenderTarget::Image(_) => 2,
+                    };
+                    ParticleDriver {
+                        priority: (target_priority, view.order, view.id),
+                        layers: camera_layers(world, view),
+                    }
+                }),
+        );
+    }
+
     fn extract(&mut self, world: &World, frame: &RenderFramePacket) {
         if self.world != Some(world.id()) {
             self.clear_caches();
@@ -78,15 +126,7 @@ impl RenderFeature3d for GpuParticles {
                 .views()
                 .iter()
                 .filter(|view| view.dimension() == ViewDimension::ThreeD)
-                .map(|view| {
-                    (
-                        view.id,
-                        world
-                            .get::<RenderLayers>(view.camera_entity)
-                            .copied()
-                            .unwrap_or_default(),
-                    )
-                }),
+                .map(|view| (view.id, camera_layers(world, view))),
         );
         self.emitters.clear();
         self.emitters.extend(self.query.iter(world).filter_map(
@@ -221,7 +261,7 @@ impl RenderFeature3d for GpuParticles {
             binding.fog_residency = fog_residency.cloned();
             let params = Params::new(view, emitter, self.time);
             context.write_buffer(&binding.uniform, 0, bytemuck::bytes_of(&params));
-            {
+            if driver_for(&self.drivers, emitter.layers) == Some(view.view.id) {
                 let mut compute = context.begin_compute_pass(&wgpu::ComputePassDescriptor {
                     label: Some(LABEL),
                     timestamp_writes: None,
@@ -275,6 +315,13 @@ impl RenderFeature3d for GpuParticles {
         self.draws.clear();
         self.gpu = None;
     }
+}
+
+fn camera_layers(world: &World, view: &ExtractedView) -> RenderLayers {
+    world
+        .get::<RenderLayers>(view.camera_entity)
+        .copied()
+        .unwrap_or_default()
 }
 
 struct Draw {

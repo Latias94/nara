@@ -451,6 +451,10 @@ pub trait RenderFeature3d: Send + Sync + 'static {
 
     fn finish_frame_extraction(&mut self, _submitted: bool) {}
 
+    /// Visits each admitted target before recording begins, in target execution order.
+    /// Unlike `begin_frame_extraction`, this excludes targets without a recording job.
+    fn plan_target(&mut self, _world: &World, _frame: &RenderFramePacket) {}
+
     /// Commits or discards results recorded for this destination.
     fn finish_target(&mut self, _frame: &RenderFramePacket, _submitted: bool) {}
 

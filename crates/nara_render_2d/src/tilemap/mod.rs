@@ -13,6 +13,12 @@ use nara_ecs::Component;
 use nara_render_core::image::ImageAsset;
 use nara_scene::spatial::{GlobalTransform2d, Transform2d};
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum TileChunkSizeError {
+    #[error("tile chunk size must be positive, got {0}")]
+    NonPositive(i32),
+}
+
 pub use crate::material::SpriteMaterial as TileSetMaterial;
 #[cfg(feature = "tilemap-source-hydration")]
 pub use hydration::{TilemapSourceHydrationPlugin, TilemapSourceHydrationSet};
@@ -43,11 +49,13 @@ impl TileCoord {
 
     #[must_use]
     pub fn chunk(self) -> TileChunkCoord {
-        self.chunk_with_size(DEFAULT_CHUNK_SIZE)
+        TileChunkCoord {
+            x: self.x.div_euclid(DEFAULT_CHUNK_SIZE),
+            y: self.y.div_euclid(DEFAULT_CHUNK_SIZE),
+        }
     }
 
-    #[must_use]
-    pub fn chunk_with_size(self, chunk_size: i32) -> TileChunkCoord {
+    pub fn chunk_with_size(self, chunk_size: i32) -> Result<TileChunkCoord, TileChunkSizeError> {
         TileChunkCoord::from_tile_coord(self, chunk_size)
     }
 }
@@ -65,13 +73,42 @@ impl TileChunkCoord {
         Self { x, y }
     }
 
-    #[must_use]
-    pub fn from_tile_coord(coord: TileCoord, chunk_size: i32) -> Self {
-        assert!(chunk_size > 0, "tile chunk size must be positive");
-        Self {
+    pub fn from_tile_coord(coord: TileCoord, chunk_size: i32) -> Result<Self, TileChunkSizeError> {
+        if chunk_size <= 0 {
+            return Err(TileChunkSizeError::NonPositive(chunk_size));
+        }
+        Ok(Self {
             x: coord.x.div_euclid(chunk_size),
             y: coord.y.div_euclid(chunk_size),
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{TileChunkCoord, TileChunkSizeError, TileCoord};
+
+    #[test]
+    fn chunk_size_conversion_rejects_zero_and_negative_sizes() {
+        let coord = TileCoord::new(-33, 33);
+        for size in [0, -1, i32::MIN] {
+            assert_eq!(
+                coord.chunk_with_size(size),
+                Err(TileChunkSizeError::NonPositive(size))
+            );
+            assert_eq!(
+                TileChunkCoord::from_tile_coord(coord, size),
+                Err(TileChunkSizeError::NonPositive(size))
+            );
         }
+    }
+
+    #[test]
+    fn chunk_size_conversion_preserves_euclidean_coordinates() {
+        assert_eq!(
+            TileCoord::new(-33, 33).chunk_with_size(32),
+            Ok(TileChunkCoord::new(-2, 1))
+        );
     }
 }
 

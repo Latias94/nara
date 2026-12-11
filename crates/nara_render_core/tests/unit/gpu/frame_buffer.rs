@@ -68,6 +68,37 @@ fn nine_eight_mib_uploads_reuse_all_pairs() {
 
 #[test]
 #[ignore = "requires a native WGPU adapter"]
+fn thirty_two_overlapping_small_uploads_reuse_all_pairs() {
+    let gpu = gpu();
+    let mut ring = FrameRingBuffer::default();
+    for allocations in [64, 0] {
+        let mut work = WgpuNativeWorkStats::default();
+        for frame in 0..4 {
+            ring.begin_frame(gpu.epoch());
+            let mut commands = encoder(&gpu);
+            for _ in 0..8 {
+                ring.upload(
+                    &gpu,
+                    &mut commands,
+                    &mut work,
+                    "small overlapping upload",
+                    wgpu::BufferUsages::UNIFORM,
+                    &[42; 16],
+                )
+                .unwrap();
+            }
+            let submission = submit(&mut ring, &gpu, commands);
+            if frame == 3 {
+                wait(&gpu, submission);
+            }
+        }
+        assert_eq!(work.created_buffer_calls, allocations);
+        assert_eq!(ring.cached_bytes, 32 * 32);
+    }
+}
+
+#[test]
+#[ignore = "requires a native WGPU adapter"]
 fn byte_budget_counts_in_flight_pairs_and_evicts_the_least_recently_used() {
     let gpu = gpu();
     let bytes = vec![42; 32 * MIB];

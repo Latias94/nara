@@ -28,7 +28,19 @@ use super::{
 };
 
 const WATER_LABEL: &str = "nara_water3d";
+const WATER_GRID_CACHE_BYTES: u64 = 8 * 1024 * 1024;
 const WAKE_BYTES: usize = MAX_WORLD_INTERACTORS * size_of::<GpuWorldInteractor3d>();
+
+const _: () = {
+    use std::mem::offset_of;
+
+    assert!(size_of::<GpuWorldInteractor3d>() == 64);
+    assert!(offset_of!(GpuWorldInteractor3d, position_radius) == 0);
+    assert!(offset_of!(GpuWorldInteractor3d, axis_half_height) == 16);
+    assert!(offset_of!(GpuWorldInteractor3d, velocity_strength) == 32);
+    assert!(offset_of!(GpuWorldInteractor3d, params) == 48);
+};
+
 pub(super) const OCEAN_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 pub(super) const ARRAY_VIEW: wgpu::TextureViewDimension = wgpu::TextureViewDimension::D2Array;
 pub(super) const FILTERED: wgpu::TextureSampleType =
@@ -90,7 +102,7 @@ fn wake_entry(binding: u32, buffer: &wgpu::Buffer) -> wgpu::BindGroupEntry<'_> {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) struct GridKey {
     pub(super) resolution: u32,
     pub(super) clipmap: bool,
@@ -107,6 +119,76 @@ impl GridKey {
             clipmap: water.infinite_ocean,
         }
     }
+
+    fn index_count(self) -> u32 {
+        6 * self.resolution * self.resolution
+    }
+
+    fn bytes(self) -> u64 {
+        u64::from(self.index_count()) * size_of::<u32>() as u64
+    }
+}
+
+struct WaterGridCache<T> {
+    entries: VecDeque<(GridKey, T)>,
+    idle: usize,
+    bytes: u64,
+    budget: u64,
+}
+
+impl<T> WaterGridCache<T> {
+    fn new(budget: u64) -> Self {
+        Self {
+            entries: VecDeque::new(),
+            idle: 0,
+            bytes: 0,
+            budget,
+        }
+    }
+
+    fn get_or_create<E>(
+        &mut self,
+        key: GridKey,
+        create: impl FnOnce() -> Result<T, E>,
+    ) -> Result<&T, E> {
+        let cached = self
+            .entries
+            .iter()
+            .position(|(existing, _)| *existing == key)
+            .and_then(|index| {
+                self.entries.remove(index).map(|(_, grid)| {
+                    self.idle -= usize::from(index < self.idle);
+                    grid
+                })
+            });
+        let grid = match cached {
+            Some(grid) => grid,
+            None => {
+                let bytes = key.bytes();
+                self.trim(self.budget.saturating_sub(bytes));
+                let grid = create()?;
+                self.bytes += bytes;
+                grid
+            }
+        };
+        Ok(&self.entries.push_back_mut((key, grid)).1)
+    }
+
+    /// Only the prefix before the current frame's grids can be evicted while recording.
+    fn trim(&mut self, limit: u64) {
+        while self.bytes > limit
+            && self.idle > 0
+            && let Some((key, _)) = self.entries.pop_front()
+        {
+            self.idle -= 1;
+            self.bytes -= key.bytes();
+        }
+    }
+
+    fn finish_frame(&mut self) {
+        self.idle = self.entries.len();
+        self.trim(self.budget);
+    }
 }
 
 pub(super) struct WaterGrid {
@@ -122,7 +204,7 @@ impl WaterGrid {
     ) -> Result<Self, WgpuRenderError> {
         let n = key.resolution;
         let hole = n / 4..n * 3 / 4;
-        let mut indices = Vec::with_capacity((6 * n * n) as usize);
+        let mut indices = Vec::with_capacity(key.index_count() as usize);
         if key.clipmap {
             for z in hole.clone() {
                 for x in hole.clone() {
@@ -189,7 +271,7 @@ pub(super) struct WaterGpu {
     sampler: wgpu::Sampler,
     ocean_sampler: wgpu::Sampler,
     pub(super) flat_ocean: wgpu::TextureView,
-    grids: HashMap<GridKey, WaterGrid>,
+    grids: WaterGridCache<WaterGrid>,
     ocean_compute: Option<OceanCompute>,
     pub(super) oceans: HashMap<Entity, OceanMaps>,
     pub(super) recycled_ocean: Option<RecycledOcean>,
@@ -281,7 +363,7 @@ impl WaterGpu {
                 dimension: Some(ARRAY_VIEW),
                 ..Default::default()
             }),
-            grids: HashMap::new(),
+            grids: WaterGridCache::new(WATER_GRID_CACHE_BYTES),
             ocean_compute: None,
             oceans: HashMap::new(),
             recycled_ocean: None,
@@ -403,11 +485,11 @@ impl WaterGpu {
         gpu: &mut RenderFeature3dPrepare<'_, '_>,
         key: GridKey,
     ) -> Result<&WaterGrid, WgpuRenderError> {
-        use std::collections::hash_map::Entry;
-        Ok(match self.grids.entry(key) {
-            Entry::Occupied(entry) => entry.into_mut(),
-            Entry::Vacant(entry) => entry.insert(WaterGrid::new(gpu, key)?),
-        })
+        self.grids.get_or_create(key, || WaterGrid::new(gpu, key))
+    }
+
+    pub(super) fn finish_frame(&mut self) {
+        self.grids.finish_frame();
     }
 
     pub(super) fn ocean(
@@ -655,5 +737,81 @@ impl WaterUploadLayout {
         }
         let wakes = bytemuck::cast_slice(draw.wakes.rows());
         bytes[self.wakes..self.wakes + wakes.len()].copy_from_slice(wakes);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::convert::Infallible;
+
+    use super::*;
+
+    fn finite_grid(subdivisions: u32) -> GridKey {
+        GridKey::new(Water3d {
+            subdivisions,
+            ..Water3d::default()
+        })
+    }
+
+    #[test]
+    fn water_grid_cache_evicts_least_recently_used_and_pins_current_frame() {
+        let older = finite_grid(128);
+        let recent = finite_grid(129);
+        let incoming = finite_grid(130);
+        let large = finite_grid(256);
+        let budget = recent.bytes() + incoming.bytes();
+        let mut grids = WaterGridCache::new(budget);
+
+        for key in [older, recent] {
+            grids
+                .get_or_create(key, || Ok::<_, Infallible>(10))
+                .unwrap();
+        }
+        grids.finish_frame();
+        assert_eq!(
+            *grids
+                .get_or_create(older, || Ok::<_, Infallible>(20))
+                .unwrap(),
+            10
+        );
+        grids.finish_frame();
+
+        grids
+            .get_or_create(incoming, || Ok::<_, Infallible>(30))
+            .unwrap();
+        assert!(!grids.entries.iter().any(|(key, _)| *key == recent));
+        grids
+            .get_or_create(large, || Ok::<_, Infallible>(40))
+            .unwrap();
+        assert_eq!(grids.bytes, incoming.bytes() + large.bytes());
+        assert_eq!(
+            *grids
+                .get_or_create(incoming, || Ok::<_, Infallible>(50))
+                .unwrap(),
+            30
+        );
+        grids.finish_frame();
+        assert_eq!(grids.bytes, incoming.bytes());
+        assert_eq!(grids.entries.len(), 1);
+    }
+
+    #[test]
+    fn water_grid_cache_bounds_residency_across_all_finite_subdivisions() {
+        let mut grids = WaterGridCache::new(WATER_GRID_CACHE_BYTES);
+        for subdivisions in 2..=256 {
+            let key = finite_grid(subdivisions);
+            grids
+                .get_or_create(key, || Ok::<_, Infallible>(()))
+                .unwrap();
+            grids.finish_frame();
+            assert!(grids.bytes <= WATER_GRID_CACHE_BYTES);
+        }
+        assert!(!grids.entries.iter().any(|(key, _)| *key == finite_grid(2)));
+        assert!(
+            grids
+                .entries
+                .iter()
+                .any(|(key, _)| *key == finite_grid(256))
+        );
     }
 }
