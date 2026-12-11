@@ -4,7 +4,6 @@ use nara_core::{Quat, Vec2, Vec3};
 use nara_ecs::Component;
 use nara_input::{InputFrame, InputSeatId, InputWindowId};
 use nara_scene::spatial::Transform3d;
-use nara_window::{CursorGrabMode, WindowId};
 
 use super::{clamp_pitch, damping_weight, input::RoutedInput, view_rotation};
 
@@ -48,7 +47,6 @@ pub struct FlyCamera3d {
     target_angles: Option<(f32, f32)>,
     current_angles: Option<(f32, f32)>,
     last_rotation: Option<Quat>,
-    saved_cursor: Option<(WindowId, bool, CursorGrabMode)>,
     input: RoutedInput,
 }
 
@@ -70,7 +68,6 @@ impl Default for FlyCamera3d {
             target_angles: None,
             current_angles: None,
             last_rotation: None,
-            saved_cursor: None,
             input: RoutedInput::default(),
         }
     }
@@ -314,14 +311,6 @@ impl FlyCamera3d {
 
     pub(super) fn wants_cursor_grab(&self) -> bool {
         self.grab_cursor_on_look && self.input.is_looking()
-    }
-
-    pub(super) fn saved_cursor(&self) -> Option<(WindowId, bool, CursorGrabMode)> {
-        self.saved_cursor
-    }
-
-    pub(super) fn set_saved_cursor(&mut self, saved: Option<(WindowId, bool, CursorGrabMode)>) {
-        self.saved_cursor = saved;
     }
 }
 

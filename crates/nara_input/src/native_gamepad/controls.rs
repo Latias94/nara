@@ -3,8 +3,10 @@ use ::gilrs::{Axis, Button};
 use crate::{GamepadAxis, GamepadButton};
 
 macro_rules! native_controls {
-    ($convert:ident, $control:ident, $native:ident;
+    ($convert:ident, $controls:ident, $control:ident, $native:ident;
      $($variant:ident => $mapped:ident),+ $(,)?) => {
+        pub(super) const $controls: &[$native] = &[$($native::$mapped,)+];
+
         pub(super) fn $convert(value: $native) -> Option<$control> {
             match value {
                 $($native::$mapped => Some($control::$variant),)+
@@ -15,7 +17,7 @@ macro_rules! native_controls {
 }
 
 native_controls! {
-    button_from_native, GamepadButton, Button;
+    button_from_native, BUTTONS, GamepadButton, Button;
     South => South,
     East => East,
     West => West,
@@ -38,7 +40,7 @@ native_controls! {
 }
 
 native_controls! {
-    axis_from_native, GamepadAxis, Axis;
+    axis_from_native, AXES, GamepadAxis, Axis;
     LeftStickX => LeftStickX,
     LeftStickY => LeftStickY,
     RightStickX => RightStickX,

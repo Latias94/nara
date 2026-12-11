@@ -20,7 +20,6 @@ struct Deltas {
     raw: Option<Vec2>,
     filtered: bool,
     cursor: Vec2,
-    wheel: Vec2,
 }
 
 impl RelativeInput {
@@ -50,47 +49,14 @@ impl RelativeInput {
                     self.0.entry(deltas(pointer)).or_default().cursor += delta;
                 }
             }
-            InputEdgeKind::Wheel {
-                pointer,
-                delta,
-                phase,
-                ..
-            } if !consumed && phase != TouchPhase::Cancelled => {
-                self.0.entry(deltas(pointer)).or_default().wheel += delta;
-            }
             _ => {}
         }
     }
 
-    pub(crate) fn controls<'a>(
-        &'a self,
-        pointers: Option<&'a PointerState>,
-    ) -> impl Iterator<Item = (InputSeatId, Control, Vec2)> + 'a {
+    pub(crate) fn has_raw_motion(&self, pointer: Pointer) -> bool {
         self.0
-            .iter()
-            .flat_map(move |(&(window, seat, pointer), deltas)| {
-                let physical =
-                    pointers.map(|pointers| pointers.raw_delta_at(window, seat, pointer));
-                let motion = deltas.motion(physical);
-                [
-                    (InputBinding::MouseMotionAxis(MouseAxis::X), motion),
-                    (InputBinding::MouseMotionAxis(MouseAxis::Y), motion),
-                    (InputBinding::MouseWheelAxis(MouseAxis::X), deltas.wheel),
-                    (InputBinding::MouseWheelAxis(MouseAxis::Y), deltas.wheel),
-                ]
-                .into_iter()
-                .filter_map(move |(binding, delta)| {
-                    (delta != Vec2::ZERO && delta.is_finite()).then_some((
-                        seat,
-                        Control {
-                            window,
-                            device: Device::Pointer(pointer),
-                            binding,
-                        },
-                        delta,
-                    ))
-                })
-            })
+            .get(&pointer)
+            .is_some_and(|deltas| deltas.raw.is_some())
     }
 
     pub(crate) fn motion_at(
@@ -129,11 +95,10 @@ pub(crate) fn raw_pointers(frame: &InputFrame) -> BTreeSet<Pointer> {
         .collect()
 }
 
-#[cfg(feature = "replay")]
 pub(crate) fn event_controls(
     frame: &InputFrame,
     index: usize,
-    raw: &BTreeSet<Pointer>,
+    motion: &RelativeInput,
 ) -> impl Iterator<Item = (InputSeatId, Control, Vec2)> {
     let edge = &frame.edges()[index];
     let sample = if frame.is_consumed(index) {
@@ -142,7 +107,7 @@ pub(crate) fn event_controls(
         match edge.kind {
             InputEdgeKind::MouseMotion { pointer, delta } => Some((pointer, delta, true)),
             InputEdgeKind::PointerMoved { pointer, .. }
-                if !raw.contains(&(edge.window, edge.seat, pointer)) =>
+                if !motion.has_raw_motion((edge.window, edge.seat, pointer)) =>
             {
                 Some((pointer, frame.pointer_delta(index), true))
             }

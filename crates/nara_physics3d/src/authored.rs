@@ -1,7 +1,7 @@
 use std::{collections::BTreeMap, sync::Arc};
 
 use bevy_ecs::{
-    change_detection::{DetectChanges, Ref},
+    change_detection::{DetectChanges, Ref, Tick},
     entity::EntityHashSet,
     prelude::{Bundle, Commands, Component, Entity, Local, Or, Query, Res, ResMut, With},
     query::QueryData,
@@ -49,14 +49,14 @@ pub(super) fn register_asset_loaders(app: &mut App) -> Result<(), PluginError> {
 }
 
 #[derive(Component)]
-pub(super) struct AuthoredBody;
+pub(super) struct AuthoredBody(RigidBody3d);
 
 type BodySources<'w, 's> = Query<
     'w,
     's,
     (
         Entity,
-        Option<Ref<'static, RigidBody3dSource>>,
+        Option<&'static RigidBody3dSource>,
         Option<&'static AuthoredBody>,
     ),
     Or<(With<RigidBody3dSource>, With<AuthoredBody>)>,
@@ -70,9 +70,6 @@ pub(super) fn hydrate_bodies(mut commands: Commands, sources: BodySources) {
                 .try_remove::<(AuthoredBody, RigidBody3d)>();
             continue;
         };
-        if authored.is_some() && !source.is_changed() {
-            continue;
-        }
         let body = match source.mode.as_str() {
             "static" => RigidBody3d::Static,
             "kinematic" => RigidBody3d::Kinematic,
@@ -84,13 +81,17 @@ pub(super) fn hydrate_bodies(mut commands: Commands, sources: BodySources) {
                 continue;
             }
         };
-        commands.entity(entity).try_insert((body, AuthoredBody));
+        if authored.is_none_or(|applied| applied.0 != body) {
+            commands
+                .entity(entity)
+                .try_insert((body, AuthoredBody(body)));
+        }
     }
 }
 
 #[derive(Component, PartialEq)]
 pub(super) enum AuthoredCollider {
-    Inline,
+    Inline(Tick),
     Mesh(AssetSlotRevision),
     HullSet(AssetSlotRevision, Mat3),
     Model(ModelColliderStamp),
@@ -211,9 +212,13 @@ impl ColliderAssets<'_> {
                     stamp,
                 );
             }
-        } else if source.is_changed() || authored.is_none() {
+        } else {
+            let stamp = AuthoredCollider::Inline(source.last_changed());
+            if !source.is_changed() && authored == Some(&stamp) {
+                return;
+            }
             if let Some(collider) = Collider3d::from_source(source) {
-                replace(entity, collider, AuthoredCollider::Inline);
+                replace(entity, collider, stamp);
             } else if authored.is_some() {
                 entity.try_remove::<(
                     AuthoredCollider,

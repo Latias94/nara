@@ -138,6 +138,28 @@ fn comparison_validates_tick_order_and_deltas() {
 }
 
 #[test]
+fn comparison_reports_a_different_frame_group_with_an_identical_fixed_clock() {
+    let expected = sample_log();
+    let mut actual = expected.clone();
+    actual.ticks[1].same_frame_continuation = true;
+    actual.validate().unwrap();
+
+    let report = expected.compare(&actual);
+    assert_eq!(report.status, ReplayVerificationStatus::TimeMismatch);
+    assert_eq!(report.verified_ticks, 1);
+    let difference = report.divergence.unwrap();
+    assert_eq!(difference.tick, Some(2));
+    assert_eq!(difference.expected_delta_ns, difference.actual_delta_ns);
+    assert_eq!(
+        difference.detail,
+        Some(ReplayDivergenceDetail::FrameGrouping {
+            expected_continuation: false,
+            actual_continuation: true,
+        })
+    );
+}
+
+#[test]
 fn compares_each_provenance_field_independently_of_the_simulation() {
     let mut expected = sample_log();
     expected

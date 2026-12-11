@@ -62,7 +62,7 @@ impl NavAgent3d {
         let target = self.target()?;
         if let Some(tiled) = tiled {
             if let Some((expected, cursor)) = self.external_step.take()
-                && waypoint_reached(expected, position)
+                && waypoint_reached(expected, position.as_dvec3())
             {
                 self.corridor = cursor;
             }
@@ -70,6 +70,7 @@ impl NavAgent3d {
         } else {
             self.update_plan(nav, filter, position, target);
         }
+        let position = self.precise_position(position);
         self.consume_waypoints(position);
         let target = self.remaining().first()?.as_dvec3();
         let speed = nonnegative(self.speed);
@@ -88,12 +89,11 @@ impl NavAgent3d {
         } else {
             Travel::Surface
         };
-        let offset = target - position.as_dvec3();
+        let offset = target - position;
         let distance = offset.length();
         if tiled.is_some()
             && travel == Travel::Approach
             && distance > f64::from(self.max_snap_distance).max(WAYPOINT_TOLERANCE)
-            && !waypoint_reached(target.as_vec3(), position)
         {
             self.invalidate_tiled_route();
             return None;
@@ -130,8 +130,8 @@ impl NavAgent3d {
     pub(super) fn commit_travel(
         &mut self,
         travel: Travel,
-        from: Vec3,
-        to: Vec3,
+        from: DVec3,
+        to: DVec3,
         corridor: Option<CorridorCursor>,
     ) {
         if let Some(cursor) = corridor {
@@ -141,7 +141,7 @@ impl NavAgent3d {
         self.consume_waypoints(to);
     }
 
-    fn consume_waypoints(&mut self, position: Vec3) {
+    fn consume_waypoints(&mut self, position: DVec3) {
         while self.remaining().first().is_some_and(|point| {
             waypoint_reached(*point, position)
                 && (self.remaining().len() > 1
@@ -297,8 +297,8 @@ impl NavAgent3d {
     }
 }
 
-fn waypoint_reached(waypoint: Vec3, position: Vec3) -> bool {
-    waypoint.as_dvec3().distance_squared(position.as_dvec3()) <= WAYPOINT_TOLERANCE.powi(2)
+fn waypoint_reached(waypoint: Vec3, position: DVec3) -> bool {
+    waypoint.as_dvec3().distance_squared(position) <= WAYPOINT_TOLERANCE.powi(2)
 }
 
 pub(crate) fn nonnegative(value: f32) -> f64 {

@@ -17,7 +17,7 @@ use nara_app::{
     App, CoreStage, FixedUpdateSet, Plugin, PluginCategory, PluginDeclaration, PluginError,
     PluginId,
 };
-use nara_core::{Affine3A, Quat, Vec3};
+use nara_core::{Affine3A, Quat};
 use nara_ecs::{
     Entity, IntoScheduleConfigs, Resource, SystemSet, World,
     bevy_ecs::{entity::EntityHashMap, error::BevyError, lifecycle::RemovedComponentReader},
@@ -387,22 +387,6 @@ fn parent_affine(world: &World, entity: Entity) -> Option<Affine3A> {
         }
     }
     Some(Affine3A::IDENTITY)
-}
-
-fn target_position(
-    world: &World,
-    target: Vec3,
-    entity: Option<Entity>,
-    offset: Vec3,
-) -> Option<Vec3> {
-    let position = match entity {
-        Some(entity) => {
-            let global = world.get::<GlobalTransform3d>(entity)?;
-            global.transform_point(offset)
-        }
-        None => target,
-    };
-    position.is_finite().then_some(position)
 }
 
 fn set_rotation(world: &mut World, entity: Entity, rotation: Quat) {

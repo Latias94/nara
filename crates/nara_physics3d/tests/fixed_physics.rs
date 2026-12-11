@@ -1,6 +1,9 @@
 use std::{f32::consts::FRAC_PI_2, time::Duration};
 
-use bevy_ecs::prelude::{IntoScheduleConfigs, MessageReader, ResMut, Resource};
+use bevy_ecs::{
+    entity_disabling::Disabled,
+    prelude::{IntoScheduleConfigs, MessageReader, ResMut, Resource},
+};
 use nara_app::{App, CoreStage, FixedTime, SpatialDiscontinuity};
 use nara_asset::model::{MeshAsset, MeshAttributes};
 use nara_core::{Quat, Vec3};
@@ -139,6 +142,74 @@ fn authored_collision_and_motion_are_applied_before_the_first_step_and_removed_o
     tick(&mut app, 1);
     assert!(physics(&app).body_pose(entity).is_none());
     assert!(physics(&app).colliders().next().is_none());
+}
+
+#[test]
+fn authored_body_mode_edits_while_disabled_apply_on_reenable() {
+    let mut app = physics_app();
+    let entity = app
+        .world_mut()
+        .unwrap()
+        .spawn((RigidBody3dSource::default(), BALL))
+        .id();
+    tick(&mut app, 1);
+    assert_eq!(
+        physics(&app).colliders().next().unwrap().body,
+        RigidBody3d::Static
+    );
+
+    app.world_mut().unwrap().entity_mut(entity).insert((
+        Disabled,
+        RigidBody3dSource {
+            mode: "kinematic".into(),
+        },
+    ));
+    tick(&mut app, 2);
+    assert!(physics(&app).colliders().next().is_none());
+
+    app.world_mut()
+        .unwrap()
+        .entity_mut(entity)
+        .remove::<Disabled>();
+    tick(&mut app, 1);
+    let collider = physics(&app).colliders().next().unwrap();
+    assert_eq!(collider.entity, entity);
+    assert_eq!(collider.body, RigidBody3d::Kinematic);
+}
+
+#[test]
+fn authored_inline_collider_edits_while_disabled_apply_on_reenable() {
+    let mut app = physics_app();
+    let entity = app
+        .world_mut()
+        .unwrap()
+        .spawn(Collider3dSource::default())
+        .id();
+    tick(&mut app, 1);
+    assert!(matches!(
+        physics(&app).colliders().next().unwrap().shape,
+        Collider3d::Cuboid { .. }
+    ));
+
+    app.world_mut().unwrap().entity_mut(entity).insert((
+        Disabled,
+        Collider3dSource {
+            shape: "sphere".into(),
+            radius: 0.75,
+            ..Default::default()
+        },
+    ));
+    tick(&mut app, 2);
+    assert!(physics(&app).colliders().next().is_none());
+
+    app.world_mut()
+        .unwrap()
+        .entity_mut(entity)
+        .remove::<Disabled>();
+    tick(&mut app, 1);
+    let collider = physics(&app).colliders().next().unwrap();
+    assert_eq!(collider.entity, entity);
+    assert_eq!(collider.shape, &Collider3d::Sphere { radius: 0.75 });
 }
 
 #[test]

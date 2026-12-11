@@ -60,6 +60,7 @@ struct ActionEdges {
 struct PendingFixedInput {
     events: Vec<PendingEvent>,
     overflowed: bool,
+    relative_tail_open: bool,
 }
 
 #[cfg(feature = "replay")]
@@ -82,6 +83,7 @@ enum PendingEvent {
 #[cfg(feature = "replay")]
 impl PendingFixedInput {
     fn push(&mut self, event: PendingEvent) {
+        self.relative_tail_open = matches!(event, PendingEvent::Relative { .. });
         if self.events.len() < crate::replay::ReplayLog::MAX_EDGES_PER_TICK {
             self.events.push(event);
         } else {
@@ -102,20 +104,19 @@ impl PendingFixedInput {
     }
 
     fn relative(&mut self, key: ActionKey, control: Control, binding: &ActionBinding, delta: Vec2) {
-        for event in &mut self.events {
-            if let PendingEvent::Relative {
+        if self.relative_tail_open
+            && let Some(PendingEvent::Relative {
                 key: existing,
                 control: source,
                 binding: previous,
                 delta: total,
-            } = event
-                && *existing == key
-                && *source == control
-                && previous == binding
-            {
-                *total += delta;
-                return;
-            }
+            }) = self.events.last_mut()
+            && *existing == key
+            && *source == control
+            && previous == binding
+        {
+            *total += delta;
+            return;
         }
         self.push(PendingEvent::Relative {
             key,
@@ -213,6 +214,7 @@ impl ActionState {
     pub(crate) fn clear_fixed_relative(&mut self, window: crate::InputWindowId, seat: InputSeatId) {
         if let Some(pending) = &mut self.edges.pending {
             pending.events.retain(|event| !matches!(event, PendingEvent::Relative { key, control, .. } if (control.window, key.seat) == (window, seat)));
+            pending.relative_tail_open = false;
         }
     }
 
@@ -236,10 +238,11 @@ impl ActionState {
                 (held.value.kind(), totals, scripted && held.visible),
             );
         }
-        for event in events {
+        let mut relative = RelativeTotals::default();
+        for event in &events {
             let (key, value, binding) = match event {
                 PendingEvent::Edge(edge) => {
-                    edges.push(edge);
+                    edges.push(edge.clone());
                     continue;
                 }
                 PendingEvent::Relative {
@@ -248,25 +251,33 @@ impl ActionState {
                     binding,
                     delta,
                 } => {
-                    let Some((value, _)) =
-                        CalibratedSample::Relative(delta).value(control, &binding, Vec2::ZERO)
-                    else {
-                        continue;
-                    };
-                    (key, value, control.binding)
+                    let (prior, next) = relative.accumulate(key, *control, binding, *delta);
+                    let (kind, totals, _) = actions
+                        .entry(key.clone())
+                        .or_insert_with(|| (next.kind(), ActionTotals::default(), false));
+                    let before = totals.value(*kind);
+                    totals.replace(prior, next);
+                    record(
+                        &mut edges,
+                        key,
+                        before,
+                        totals.value(*kind),
+                        Some(control.binding),
+                    );
+                    continue;
                 }
                 PendingEvent::Pulse {
                     key,
                     value,
                     binding,
-                } => (key, value, binding),
+                } => (key, *value, *binding),
             };
             let (kind, totals, _) = actions
                 .entry(key.clone())
                 .or_insert_with(|| (value.kind(), ActionTotals::default(), false));
             let before = totals.value(*kind);
             totals.add(value, 0.0);
-            record(&mut edges, &key, before, totals.value(*kind), Some(binding));
+            record(&mut edges, key, before, totals.value(*kind), Some(binding));
         }
         let mut snapshot = RecordedActions {
             edges,
@@ -281,7 +292,7 @@ impl ActionState {
                     totals.progress,
                 ));
             }
-            if totals.visible || scripted_visible {
+            if totals.is_visible() || scripted_visible {
                 snapshot
                     .held
                     .push((key.seat, key.action, key.context, totals.value(kind)));
@@ -536,6 +547,38 @@ struct ActionKey {
     action: ActionId,
 }
 
+#[cfg(feature = "replay")]
+type RelativeSources<'a> = Vec<(&'a ActionBinding, Vec2)>;
+
+#[cfg(feature = "replay")]
+#[derive(Default)]
+struct RelativeTotals<'a>(BTreeMap<(&'a ActionKey, Control), RelativeSources<'a>>);
+
+#[cfg(feature = "replay")]
+impl<'a> RelativeTotals<'a> {
+    fn accumulate(
+        &mut self,
+        key: &'a ActionKey,
+        control: Control,
+        binding: &'a ActionBinding,
+        delta: Vec2,
+    ) -> (ActionValue, ActionValue) {
+        let sources = self.0.entry((key, control)).or_default();
+        let index = sources
+            .iter()
+            .position(|(source, _)| *source == binding)
+            .unwrap_or_else(|| {
+                sources.push((binding, Vec2::ZERO));
+                sources.len() - 1
+            });
+        let total = &mut sources[index].1;
+        let prior = relative_value(control, binding, *total);
+        *total += delta;
+        let next = relative_value(control, binding, *total);
+        (prior, next)
+    }
+}
+
 #[derive(Debug)]
 struct HeldAction {
     value: ActionValue,
@@ -578,7 +621,7 @@ impl HeldAction {
         let next = totals.value(kind);
         record(&mut edges.frame, key, self.value, next, binding);
         self.value = next;
-        self.visible = totals.visible;
+        self.visible = totals.is_visible();
         self.progress = totals.progress;
 
         #[cfg(feature = "replay")]
@@ -605,29 +648,52 @@ impl HeldAction {
 
 #[derive(Default)]
 struct ActionTotals {
-    sum: Vec2,
-    visible: bool,
+    sum: [f64; 2],
+    active: usize,
     progress: f32,
 }
 
 impl ActionTotals {
     fn add(&mut self, value: ActionValue, progress: f32) {
         self.progress = self.progress.max(progress);
-        self.visible |= value.is_active();
-        match value {
-            ActionValue::Button(_) => {}
-            ActionValue::Axis(value) => self.sum.x += value.get(),
-            ActionValue::Axis2d(value) => self.sum += value,
+        self.active += usize::from(value.is_active());
+        for (sum, axis) in self.sum.iter_mut().zip(Self::axes(value).to_array()) {
+            *sum += f64::from(axis);
         }
     }
 
+    #[cfg(feature = "replay")]
+    fn replace(&mut self, prior: ActionValue, next: ActionValue) {
+        self.active = self.active + usize::from(next.is_active()) - usize::from(prior.is_active());
+        let prior = Self::axes(prior).to_array();
+        let next = Self::axes(next).to_array();
+        for (sum, (prior, next)) in self.sum.iter_mut().zip(prior.into_iter().zip(next)) {
+            *sum += f64::from(next) - f64::from(prior);
+        }
+    }
+
+    fn axes(value: ActionValue) -> Vec2 {
+        match value {
+            ActionValue::Button(_) => Vec2::ZERO,
+            ActionValue::Axis(value) => Vec2::new(value.get(), 0.0),
+            ActionValue::Axis2d(value) => value,
+        }
+    }
+
+    fn is_visible(&self) -> bool {
+        self.active != 0
+    }
+
     fn value(&self, kind: ActionValueKind) -> ActionValue {
+        let [horizontal, vertical] = self.sum;
         match kind {
-            ActionValueKind::Button => ActionValue::Button(self.visible),
-            ActionValueKind::Axis => {
-                ActionValue::Axis(AxisValue::new(self.sum.x.clamp(-1.0, 1.0)).unwrap_or_default())
-            }
-            ActionValueKind::Axis2d => ActionValue::Axis2d(self.sum.clamp_length_max(1.0)),
+            ActionValueKind::Button => ActionValue::Button(self.is_visible()),
+            ActionValueKind::Axis => ActionValue::Axis(
+                AxisValue::new(horizontal.clamp(-1.0, 1.0) as f32).unwrap_or_default(),
+            ),
+            ActionValueKind::Axis2d => ActionValue::Axis2d(
+                Vec2::new(horizontal as f32, vertical as f32).clamp_length_max(1.0),
+            ),
         }
     }
 }
@@ -768,6 +834,16 @@ fn chord_held(
     })
 }
 
+fn relative_value(control: Control, binding: &ActionBinding, delta: Vec2) -> ActionValue {
+    if delta.is_finite()
+        && let Some((value, _)) =
+            CalibratedSample::Relative(delta).value(control, binding, Vec2::ZERO)
+    {
+        return value;
+    }
+    ActionValue::neutral(binding.value_kind())
+}
+
 impl CalibratedSample {
     fn value(
         &self,
@@ -820,6 +896,43 @@ impl CalibratedSample {
 }
 
 impl ActionState {
+    fn publish_relative(
+        &mut self,
+        map: &ActionMap,
+        seat: InputSeatId,
+        control: Control,
+        slot: usize,
+        delta: Vec2,
+        clock: &RealTime,
+    ) {
+        let binding = &map.bindings()[slot];
+        let value = relative_value(control, binding, delta);
+        if !value.is_active() {
+            return;
+        }
+        let Some(context) = map.binding_context_token(slot) else {
+            return;
+        };
+        let key = ActionKey {
+            seat,
+            context: binding.context.clone(),
+            action: binding.action.clone(),
+        };
+        let held = self.held.entry(key.clone()).or_insert_with(|| {
+            HeldAction::new(
+                ActionValue::neutral(value.kind()),
+                Arc::downgrade(&map.revision),
+                Arc::downgrade(context),
+            )
+        });
+        let contribution = held
+            .contributions
+            .entry(control)
+            .or_insert_with(|| Contribution::new(slot, ActionValue::neutral(value.kind())));
+        contribution.set_input(binding.trigger(), clock, value, true);
+        held.publish(&mut self.edges, &key, Some(control.binding));
+    }
+
     fn advance(&mut self, maps: &ActionMaps, now: Duration) {
         self.held.retain(|key, held| {
             let Some(map) = maps.get(key.seat).filter(|map| held.matches_map(key, map)) else {
@@ -1024,7 +1137,14 @@ pub(crate) fn resolve_actions(
     #[cfg(feature = "replay")]
     state.track_fixed_input(replay.is_some_and(|replay| replay.accepts_live_input()));
     state.advance(&maps, clock.elapsed);
+    let mut relative = BTreeMap::<(InputSeatId, Control, usize), Vec2>::new();
     for edge in &calibrated.edges {
+        #[cfg(feature = "replay")]
+        if !matches!(edge, CalibratedEdge::Relative(..))
+            && let Some(pending) = &mut state.edges.pending
+        {
+            pending.relative_tail_open = false;
+        }
         match *edge {
             CalibratedEdge::Control {
                 seat,
@@ -1036,15 +1156,15 @@ pub(crate) fn resolve_actions(
             }
             CalibratedEdge::Loss(loss) => {
                 state.release(&maps, |seat, control| loss.affects(seat, control));
+                relative.retain(|&(seat, control, _), _| !loss.affects(seat, control));
                 #[cfg(feature = "replay")]
                 if let Some(pending) = &mut state.edges.pending {
                     pending.events.retain(|event| !matches!(event, PendingEvent::Relative { key, control, .. } if loss.affects(key.seat, *control)));
                 }
             }
-            #[cfg(feature = "replay")]
             CalibratedEdge::Relative(seat, control, delta) => {
                 let state = &mut *state;
-                let (Some(pending), Some(map)) = (&mut state.edges.pending, maps.get(seat)) else {
+                let Some(map) = maps.get(seat) else {
                     continue;
                 };
                 for slot in map.binding_indices_for_input(control.binding) {
@@ -1052,36 +1172,33 @@ pub(crate) fn resolve_actions(
                         continue;
                     }
                     let binding = &map.bindings()[slot];
-                    if !chord_held(&state.pressed_controls, binding, seat, control)
-                        || CalibratedSample::Relative(delta)
-                            .value(control, binding, Vec2::ZERO)
-                            .is_none()
+                    if delta == Vec2::ZERO
+                        || !chord_held(&state.pressed_controls, binding, seat, control)
                     {
                         continue;
                     }
-                    pending.relative(
-                        ActionKey {
-                            seat,
-                            context: binding.context.clone(),
-                            action: binding.action.clone(),
-                        },
-                        control,
-                        binding,
-                        delta,
-                    );
+                    *relative.entry((seat, control, slot)).or_default() += delta;
+                    #[cfg(feature = "replay")]
+                    if let Some(pending) = &mut state.edges.pending {
+                        pending.relative(
+                            ActionKey {
+                                seat,
+                                context: binding.context.clone(),
+                                action: binding.action.clone(),
+                            },
+                            control,
+                            binding,
+                            delta,
+                        );
+                    }
                 }
             }
         }
     }
-    for &(seat, control, delta) in &calibrated.relative {
-        state.apply(
-            &maps,
-            seat,
-            control,
-            CalibratedSample::Relative(delta),
-            false,
-            &clock,
-        );
+    for ((seat, control, slot), delta) in relative {
+        if let Some(map) = maps.get(seat) {
+            state.publish_relative(map, seat, control, slot, delta, &clock);
+        }
     }
     state.expire_relative(clock.frame);
 }

@@ -87,6 +87,10 @@ pub struct ReplayDivergence {
     serde(tag = "type", rename_all = "snake_case")
 )]
 pub enum ReplayDivergenceDetail {
+    FrameGrouping {
+        expected_continuation: bool,
+        actual_continuation: bool,
+    },
     CausalEvent {
         expected_index: Option<u32>,
         actual_index: Option<u32>,

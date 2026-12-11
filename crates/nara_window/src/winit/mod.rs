@@ -19,6 +19,8 @@
 
 mod app_events;
 mod event_loop;
+#[cfg(any(test, target_arch = "wasm32"))]
+mod ime_geometry;
 mod input_events;
 mod keyboard;
 mod maintenance_wake;

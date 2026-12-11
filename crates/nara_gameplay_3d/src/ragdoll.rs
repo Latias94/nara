@@ -495,14 +495,24 @@ struct BodyWork {
 }
 
 type ActiveBones = QueryState<(Entity, &'static PhysicalBone3d, &'static Transform3d)>;
+type ActiveOwners = QueryState<&'static Ragdoll3d>;
 
-fn prepare_bodies(world: &mut World, query: &mut ActiveBones, mut work: Local<BodyWork>) {
+fn prepare_bodies(
+    world: &mut World,
+    query: &mut ActiveBones,
+    owners: &mut ActiveOwners,
+    mut work: Local<BodyWork>,
+) {
     let work = &mut *work;
     work.inputs.clear();
+    let owners = owners.query(world);
     for (bone, &spec, &local) in query.iter(world) {
-        let Some(owner) = enabled_owner(world, spec) else {
+        let Ok(owner) = owners.get(spec.ragdoll) else {
             continue;
         };
+        if !spec.enabled || !owner.enabled {
+            continue;
+        }
         if work.hierarchy.collect(world, bone).is_none() {
             continue;
         }
@@ -606,12 +616,6 @@ fn discontinuity_stamp(world: &World, lineage: impl Iterator<Item = Entity>) -> 
     stamp.finish()
 }
 
-fn enabled_owner(world: &World, spec: PhysicalBone3d) -> Option<&Ragdoll3d> {
-    let owner = world.get::<Ragdoll3d>(spec.ragdoll)?;
-    (spec.enabled && owner.enabled && world.get::<Disabled>(spec.ragdoll).is_none())
-        .then_some(owner)
-}
-
 fn restore_pose(world: &mut World) {
     restore_base_pose(world);
 }
@@ -637,11 +641,16 @@ struct PoseWork {
     physical_locals: EntityHashMap<(Entity, Transform3d)>,
 }
 
-fn apply_pose(world: &mut World, mut work: Local<PoseWork>) -> Result<(), BevyError> {
+fn apply_pose(
+    world: &mut World,
+    owners: &mut ActiveOwners,
+    mut work: Local<PoseWork>,
+) -> Result<(), BevyError> {
     let work = &mut *work;
     let changed = world.resource_scope(|world, mut bodies: Mut<RagdollBodies3d>| {
         let mut changed = bodies.restore(world);
         let physics = world.resource::<PhysicsWorld3d>();
+        let owners = owners.query(world);
         work.inputs.clear();
         for (&bone, proxy) in &bodies.bones {
             let Some(&spec) = world.get::<PhysicalBone3d>(bone) else {
@@ -653,9 +662,12 @@ fn apply_pose(world: &mut World, mut work: Local<PoseWork>) -> Result<(), BevyEr
             {
                 continue;
             }
-            let Some(owner) = enabled_owner(world, spec) else {
+            let Ok(owner) = owners.get(spec.ragdoll) else {
                 continue;
             };
+            if !spec.enabled || !owner.enabled {
+                continue;
+            }
             let weight = owner.mode.weight();
             if weight > 0.0
                 && let Some(physical) = physics.body_pose(proxy.entity)

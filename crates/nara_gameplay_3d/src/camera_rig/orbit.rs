@@ -5,7 +5,6 @@ use nara_ecs::Component;
 use nara_input::{InputFrame, InputSeatId, InputWindowId};
 use nara_render_data::OrbitCamera3d;
 use nara_scene::spatial::Transform3d;
-use nara_window::{CursorGrabMode, WindowId};
 
 use super::{
     clamp_pitch, damping_weight,
@@ -20,7 +19,6 @@ pub struct OrbitCameraState3d {
     authored: Option<OrbitPose>,
     desired: OrbitPose,
     current: Option<OrbitPose>,
-    saved_cursor: Option<(WindowId, bool, CursorGrabMode)>,
     input: RoutedInput,
 }
 
@@ -59,14 +57,6 @@ impl OrbitCameraState3d {
 
     pub(super) fn wants_cursor_grab(&self) -> bool {
         self.input.is_dragging()
-    }
-
-    pub(super) fn saved_cursor(&self) -> Option<(WindowId, bool, CursorGrabMode)> {
-        self.saved_cursor
-    }
-
-    pub(super) fn set_saved_cursor(&mut self, saved: Option<(WindowId, bool, CursorGrabMode)>) {
-        self.saved_cursor = saved;
     }
 
     pub(super) fn advance(

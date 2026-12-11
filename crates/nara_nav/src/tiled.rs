@@ -53,6 +53,7 @@ pub struct TiledNavMesh3d {
     dirty: DirtyNavTiles,
     obstacles: obstacle::ObstacleTracking,
     baker: Option<dispatch::BakeSource>,
+    baker_generation: u64,
     minimum_area_costs: [BTreeMap<u32, usize>; crate::query::AREA_COUNT],
     filter: NavQueryFilter,
     identity: Arc<()>,
@@ -117,6 +118,7 @@ impl TiledNavMesh3d {
             dirty: DirtyNavTiles::default(),
             obstacles: obstacle::ObstacleTracking::default(),
             baker: None,
+            baker_generation: 0,
             minimum_area_costs: std::array::from_fn(|_| BTreeMap::new()),
             filter: NavQueryFilter::default(),
             identity: Arc::new(()),
@@ -193,10 +195,12 @@ impl TiledNavMesh3d {
         self.publish(coord, None, DVec3::ZERO, 0, 0).ok().flatten()
     }
 
-    /// Binds a baker to this scene. A replacement grid carries its own source.
+    /// Binds a baker to this scene. In-flight work is requeued for the new baker.
     #[must_use]
     pub fn with_baker(mut self, baker: impl NavTileBaker) -> Self {
         self.baker = Some(dispatch::BakeSource(Arc::new(baker)));
+        self.baker_generation = self.baker_generation.wrapping_add(1);
+        self.dirty.requeue_running(self.source_config);
         self
     }
 

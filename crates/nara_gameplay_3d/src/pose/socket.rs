@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 
+use nara_core::Vec3;
 use nara_ecs::{
     DetectChanges, DetectChangesMut, Entity, World,
     bevy_ecs::{change_detection::Tick, entity_disabling::Disabled, error::BevyError},
@@ -11,7 +12,7 @@ use nara_scene::spatial::{
 
 use nara_render_data::{MeshSkin3d, ModelInstance3d};
 
-use super::{PoseState, hierarchy_path, math, parent_affine, propagate};
+use super::{PoseState, hierarchy_into, hierarchy_path, math, parent_affine, propagate};
 
 pub use nara_render_data::{BoneSocket, BoneSocketTarget};
 
@@ -141,6 +142,50 @@ impl SocketPoses {
             path.push(global.to_transform()?);
         }
         Some(path)
+    }
+
+    pub(super) fn precise_point(
+        &self,
+        world: &World,
+        entity: Entity,
+        local_point: Vec3,
+        scratch: &mut Vec<Entity>,
+    ) -> Option<[f64; 3]> {
+        if !hierarchy_into(world, entity, scratch) {
+            return None;
+        }
+        self.precise_point_in_path(world, scratch, local_point)
+    }
+
+    pub(super) fn precise_point_in_path(
+        &self,
+        world: &World,
+        path: &[Entity],
+        local_point: Vec3,
+    ) -> Option<[f64; 3]> {
+        let mut point = local_point.as_dvec3();
+        let mut transform = |local: &Transform3d| {
+            point = local.orientation().as_dquat().normalize() * (local.scale.as_dvec3() * point)
+                + local.translation.as_dvec3();
+        };
+        let mut composed = false;
+        for &entity in path {
+            if let Some(override_path) = self.override_path(entity) {
+                for local in override_path.iter().rev() {
+                    transform(local);
+                }
+                composed = true;
+                break;
+            }
+            if let Some(local) = world.get::<Transform3d>(entity) {
+                transform(local);
+                composed = true;
+            }
+        }
+        if !composed && let Some(global) = world.get::<GlobalTransform3d>(*path.first()?) {
+            point = global.affine().as_daffine3().transform_point3(point);
+        }
+        point.is_finite().then_some(point.to_array())
     }
 
     pub(super) fn republish_ancestor(

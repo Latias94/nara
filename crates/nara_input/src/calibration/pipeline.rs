@@ -19,7 +19,6 @@ use super::{DeviceCalibrationProfile, DeviceCalibrations, scale_delta};
 pub(crate) struct CalibratedInput {
     gamepads: BTreeMap<PadAddress, PadAxes>,
     pub(crate) edges: Vec<CalibratedEdge>,
-    pub(crate) relative: Vec<(InputSeatId, Control, Vec2)>,
 }
 
 type PadAddress = (InputWindowId, InputSeatId, u64);
@@ -32,7 +31,6 @@ pub(crate) enum CalibratedEdge {
         consumed: bool,
     },
     Loss(ControlLoss),
-    #[cfg(feature = "replay")]
     Relative(InputSeatId, Control, Vec2),
 }
 
@@ -54,6 +52,7 @@ pub(crate) struct CompanionAxis {
 #[derive(Default)]
 struct PadAxes {
     raw: [Option<AxisValue>; 6],
+    hardware_deadzones: [f32; 6],
     profile: Option<DeviceCalibrationProfile>,
 }
 
@@ -64,6 +63,16 @@ struct AxisUpdate {
 }
 
 impl PadAxes {
+    fn uncalibrated(&self, axis: GamepadAxis) -> AxisValue {
+        let index = usize::from(axis.code());
+        let value = self.raw[index].unwrap_or_default();
+        if value.get().abs() < self.hardware_deadzones[index] {
+            AxisValue::ZERO
+        } else {
+            value
+        }
+    }
+
     fn sample(&self, axis: GamepadAxis) -> AxisUpdate {
         use GamepadAxis::{LeftStickX, LeftStickY, LeftZ, RightStickX, RightStickY, RightZ};
 
@@ -71,9 +80,8 @@ impl PadAxes {
         let raw_value = raw(axis).unwrap_or_default();
         let Some(profile) = self.profile else {
             return AxisUpdate {
-                value: raw_value,
-                companion: stick_pair(axis)
-                    .map(|(_, _, other)| (other, raw(other).unwrap_or_default())),
+                value: self.uncalibrated(axis),
+                companion: stick_pair(axis).map(|(_, _, other)| (other, self.uncalibrated(other))),
             };
         };
         if let Some((x, y, other)) = stick_pair(axis) {
@@ -138,7 +146,6 @@ impl CalibratedInput {
 
     pub(crate) fn clear_frame(&mut self) {
         self.edges.clear();
-        self.relative.clear();
     }
 
     fn observe_axis(
@@ -165,19 +172,17 @@ impl CalibratedInput {
         let index = usize::from(axis.code());
         let previous = pad.sample(axis);
         let saved = pad.raw[index];
+        pad.raw[index] = Some(value);
+        pad.hardware_deadzones[index] = hardware_deadzone;
 
         if pad.profile.is_none() {
-            let filtered = if hardware_deadzone > 0.0 && value.get().abs() < hardware_deadzone {
-                AxisValue::ZERO
-            } else {
-                value
-            };
+            let filtered = pad.uncalibrated(axis);
             if consumed {
-                if filtered == AxisValue::ZERO {
-                    pad.raw[index] = None;
-                }
-            } else {
-                pad.raw[index] = Some(value);
+                pad.raw[index] = if filtered == AxisValue::ZERO {
+                    None
+                } else {
+                    saved
+                };
             }
             self.edges
                 .push(axis_edge(address, axis, filtered, None, consumed));
@@ -188,11 +193,7 @@ impl CalibratedInput {
             // Evaluate the consumed sample solely to detect a release of an active hold without
             // committing any consumed non-neutral raw value into `pad.raw` (which would leak
             // into paired stick calibration when the orthogonal axis arrives unconsumed).
-            pad.raw[index] = if value == AxisValue::ZERO {
-                None
-            } else {
-                Some(value)
-            };
+            pad.raw[index] = (value != AxisValue::ZERO).then_some(value);
             let update = pad.sample(axis);
             if update.value != AxisValue::ZERO {
                 pad.raw[index] = saved;
@@ -206,7 +207,6 @@ impl CalibratedInput {
             return;
         }
 
-        pad.raw[index] = Some(value);
         let update = pad.sample(axis);
         push_update(&mut self.edges, address, axis, previous, update, false);
     }
@@ -286,7 +286,6 @@ fn push_update(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn calibrate_input(
     frame: Res<InputFrame>,
     profiles: Res<DeviceCalibrations>,
@@ -294,7 +293,6 @@ pub(crate) fn calibrate_input(
     clock: Res<RealTime>,
     mut output: ResMut<CalibratedInput>,
     #[cfg(feature = "gamepad")] gamepads: Option<Res<crate::native_gamepad::GamepadDevices>>,
-    #[cfg(feature = "replay")] replay: Option<Res<crate::replay::FixedInputReplay>>,
 ) {
     if frame.resolved {
         return;
@@ -302,11 +300,14 @@ pub(crate) fn calibrate_input(
     let output = &mut *output;
     output.clear_frame();
     output.refresh_profiles(&profiles);
-    let mut relative = RelativeInput::default();
-    #[cfg(feature = "replay")]
-    let raw = replay
-        .filter(|replay| replay.accepts_live_input())
-        .map(|_| crate::relative::raw_pointers(&frame));
+    let mut motion = RelativeInput::default();
+    for (index, edge) in frame.edges().iter().enumerate() {
+        if let Some(loss) = ControlLoss::from_edge(edge) {
+            motion.apply_loss(loss);
+        } else {
+            motion.observe(&frame, index);
+        }
+    }
 
     for (index, edge) in frame.edges().iter().enumerate() {
         let consumed = frame.is_consumed(index);
@@ -341,46 +342,81 @@ pub(crate) fn calibrate_input(
                 !loss.affects_device(window, seat, Device::Gamepad(pad))
             });
             output.edges.push(CalibratedEdge::Loss(loss));
-            relative.apply_loss(loss);
         } else {
-            relative.observe(&frame, index);
-            #[cfg(feature = "replay")]
-            if let Some(raw) = &raw {
-                output.edges.extend(
-                    crate::relative::event_controls(&frame, index, raw).map(
-                        |(seat, control, delta)| CalibratedEdge::Relative(seat, control, delta),
-                    ),
-                );
-            }
+            output
+                .edges
+                .extend(crate::relative::event_controls(&frame, index, &motion).map(
+                    |(seat, control, delta)| {
+                        let delta = if let InputBinding::MouseMotionAxis(_) = control.binding
+                            && let Some(profile) =
+                                profiles.resolve_for_seat(seat, InputDeviceKind::KeyboardMouse)
+                            && let Device::Pointer(pointer) = control.device
+                        {
+                            let frame_motion =
+                                motion.motion_at(control.window, seat, pointer, &pointers);
+                            scale_delta(
+                                delta,
+                                profile.pointer.gain(frame_motion, clock.delta_seconds()),
+                            )
+                        } else {
+                            delta
+                        };
+                        CalibratedEdge::Relative(seat, control, delta)
+                    },
+                ));
         }
     }
+}
 
-    let apply_pointer = |seat, control: Control, delta| {
-        if let InputBinding::MouseMotionAxis(_) = control.binding
-            && let Some(profile) = profiles.resolve_for_seat(seat, InputDeviceKind::KeyboardMouse)
-            && let Device::Pointer(pointer) = control.device
-        {
-            // Use the same frame motion and clock for both frame actions and the ordered
-            // pieces buffered for fixed steps. Wheel deltas retain their original units.
-            let motion = relative.motion_at(control.window, seat, pointer, &pointers);
-            return scale_delta(delta, profile.pointer.gain(motion, clock.delta_seconds()));
-        }
-        delta
-    };
-    output
-        .relative
-        .extend(
-            relative
-                .controls(Some(&pointers))
-                .filter_map(|(seat, control, delta)| {
-                    let delta = apply_pointer(seat, control, delta);
-                    (delta != Vec2::ZERO).then_some((seat, control, delta))
-                }),
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{DeadZoneShape, DeviceCalibrationKey, StickCalibration};
+
+    #[test]
+    fn removing_the_last_profile_restores_each_hardware_deadzone_without_new_samples() {
+        use GamepadAxis::{LeftStickX, LeftStickY};
+
+        let mut input = CalibratedInput::default();
+        let mut profiles = DeviceCalibrations::default();
+        let key = DeviceCalibrationKey::DefaultGamepad;
+        let profile = DeviceCalibrationProfile {
+            left_stick: StickCalibration {
+                shape: DeadZoneShape::Axial,
+                ..StickCalibration::default()
+            },
+            ..DeviceCalibrationProfile::default()
+        };
+        profiles.set(key, profile).unwrap();
+        let address = (InputWindowId::PRIMARY, InputSeatId::PRIMARY, 1);
+        let value = AxisValue::new(0.125).unwrap();
+        input.observe_axis(address, LeftStickX, value, false, &profiles, 0.2);
+        input.observe_axis(address, LeftStickY, value, false, &profiles, 0.1);
+        assert_eq!(input.gamepads[&address].sample(LeftStickX).value, value);
+        input.clear_frame();
+
+        profiles.remove(key).unwrap();
+        input.refresh_profiles(&profiles);
+        let [
+            CalibratedEdge::Control {
+                control,
+                sample: CalibratedSample::Axis(filtered, Some(companion)),
+                consumed: false,
+                ..
+            },
+        ] = input.edges.as_slice()
+        else {
+            panic!("expected a calibrated stick update");
+        };
+        assert_eq!(
+            control.binding,
+            InputBinding::GamepadAxis(LeftStickX.code())
         );
-    #[cfg(feature = "replay")]
-    for edge in &mut output.edges {
-        if let CalibratedEdge::Relative(seat, control, delta) = edge {
-            *delta = apply_pointer(*seat, *control, *delta);
-        }
+        assert_eq!(*filtered, AxisValue::ZERO);
+        assert_eq!(
+            companion.input,
+            InputBinding::GamepadAxis(LeftStickY.code())
+        );
+        assert_eq!(companion.value, value);
     }
 }

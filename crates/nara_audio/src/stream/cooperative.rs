@@ -1,8 +1,13 @@
 use kira::Frame;
 
-#[cfg(any(target_arch = "wasm32", test))]
-use super::transport::{self, SampleWindow};
-use super::{AudioStreamError, StreamDecoder, transport::ReadRange};
+use std::sync::Arc;
+
+#[cfg(not(target_arch = "wasm32"))]
+use super::transport::cubic_sample;
+use super::{
+    AudioStreamError, StreamDecoder,
+    transport::{DecodeFailure, ReadRange, SampleWindow, Shared},
+};
 
 struct PacketWindow {
     decoder: StreamDecoder,
@@ -104,34 +109,33 @@ impl DecodedWindow {
     }
 }
 
-#[cfg(any(target_arch = "wasm32", test))]
-pub(super) type StreamSoundData = transport::StreamSoundData<CooperativeWindow>;
-
-#[cfg(any(target_arch = "wasm32", test))]
 pub(super) struct CooperativeWindow {
     decoded: DecodedWindow,
+    #[cfg(target_arch = "wasm32")]
     samples: Option<(u64, Frame, Frame)>,
+    #[cfg(not(target_arch = "wasm32"))]
+    samples: [Option<(u64, Frame)>; 4],
 }
 
-#[cfg(any(target_arch = "wasm32", test))]
 impl SampleWindow for CooperativeWindow {
-    fn new(decoder: StreamDecoder, range: ReadRange) -> Result<Self, AudioStreamError> {
+    fn new(
+        decoder: StreamDecoder,
+        range: ReadRange,
+        _: &Arc<Shared>,
+    ) -> Result<Self, AudioStreamError> {
         Ok(Self {
             decoded: DecodedWindow::new(decoder, range)?,
-            samples: None,
+            samples: Default::default(),
         })
     }
 
     fn reset(&mut self, range: ReadRange) {
         self.decoded.reset(range);
-        self.samples = None;
+        self.samples = Default::default();
     }
 
-    fn sample(
-        &mut self,
-        offset: u64,
-        fraction: f32,
-    ) -> Result<Option<Frame>, Box<AudioStreamError>> {
+    #[cfg(target_arch = "wasm32")]
+    fn sample(&mut self, offset: u64, fraction: f32) -> Result<Option<Frame>, DecodeFailure> {
         let (current, next) = match self.samples {
             Some((cached, current, next)) if cached == offset => (current, next),
             _ => {
@@ -144,6 +148,21 @@ impl SampleWindow for CooperativeWindow {
             }
         };
         Ok(Some(current * (1.0 - fraction) + next * fraction))
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn sample(&mut self, offset: u64, fraction: f32) -> Result<Option<Frame>, DecodeFailure> {
+        cubic_sample(self.decoded.range, offset, fraction, |index| {
+            let slot = &mut self.samples[(index % 4) as usize];
+            if let Some((cached, frame)) = *slot
+                && cached == index
+            {
+                return Ok(Some(frame));
+            }
+            let frame = self.decoded.frame(index)?;
+            *slot = frame.map(|frame| (index, frame));
+            Ok(frame)
+        })
     }
 }
 
@@ -163,11 +182,13 @@ mod tests {
         mixer::tween,
         stream::{
             test_ogg::{fixture, pages, update_crc},
-            transport::{StreamSound, StreamSoundHandle},
+            transport::{StreamSound, StreamSoundData as WindowSoundData, StreamSoundHandle},
         },
     };
 
     use super::*;
+
+    type StreamSoundData = WindowSoundData<CooperativeWindow>;
 
     #[test]
     fn cooperative_vorbis_is_bounded_and_loops_through_the_mixer() {
@@ -299,14 +320,8 @@ mod tests {
             mixer.bgm_playback().unwrap().state(),
             crate::PlaybackState::Playing
         );
-        for _ in 0..100 {
-            mixer.advance_mock(Duration::from_millis(1));
-            if mixer.bgm_playback().unwrap().position() > original_position {
-                return;
-            }
-            std::thread::sleep(Duration::from_millis(1));
-        }
-        panic!("previous BGM did not advance");
+        mixer.advance_mock(Duration::from_millis(1));
+        assert!(mixer.bgm_playback().unwrap().position() > original_position);
     }
 
     #[test]
@@ -327,7 +342,7 @@ mod tests {
                 },
                 seek_pending: false,
             },
-            samples: None,
+            samples: Default::default(),
         };
         let seeks = window.decoded.packets.seeks;
         for offset in 0..64 * 4 {

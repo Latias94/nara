@@ -25,7 +25,8 @@ use winit::{
 
 use crate::{
     FileDropEvent, Window, WindowEvent, WindowId, WindowResizeSync, WindowResolution,
-    backend::WindowHandleProvider, push_window_driver_event,
+    backend::{WindowHandleProvider, WindowTargetError},
+    push_window_driver_event,
 };
 
 #[cfg(all(test, target_os = "windows"))]
@@ -64,6 +65,21 @@ impl WinitApp {
         self.frame_requested = resumed && !self.shutdown.is_started();
     }
 
+    pub(super) fn cancel_owned_window_captures(&mut self) -> Result<(), AppRunError> {
+        for id in self.owned_window_ids.iter().copied().collect::<Vec<_>>() {
+            self.cancel_pointer_capture(id)?;
+        }
+        Ok(())
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn update_suspended_input(&mut self) -> Result<(), AppRunError> {
+        self.set_native_resumed(false);
+        self.cancel_owned_window_captures()?;
+        self.sync_surface_input()?;
+        self.sync_window_ime()
+    }
+
     pub(super) fn create_primary_window(
         &mut self,
         event_loop: &ActiveEventLoop,
@@ -75,8 +91,8 @@ impl WinitApp {
         let (entity, window) = configured_window_target(&self.runtime)?;
         let window_id = window.id;
         if self.backend_windows.is_registered(window_id) {
-            return Err(AppRunError::runner(
-                "native window target is already registered",
+            return Err(window_target_registration_error(
+                WindowTargetError::DuplicateWindow { window_id },
             ));
         }
         let attributes = window_controls::window_attributes(window, self.initial_visibility);
@@ -121,7 +137,7 @@ impl WinitApp {
                 WindowHandleProvider::new(platform_window.clone()),
                 window.resolution,
             )
-            .map_err(|_| AppRunError::runner("native window target is already registered"))?;
+            .map_err(window_target_registration_error)?;
         self.owned_window_ids.insert(window_id);
         self.window_controls = Some(NativeWindowControls::new(
             window,
@@ -605,14 +621,13 @@ impl ApplicationHandler<WinitUserEvent> for WinitApp {
             self.backend_windows.set_surface_available(id, false);
         }
         let presentation_failed = self.maintain_presentation(Instant::now());
-        self.set_native_resumed(false);
+        let input_result = self.update_suspended_input();
+        if let Err(error) = input_result {
+            self.fail(event_loop, error);
+            return;
+        }
         if presentation_failed {
             self.begin_shutdown(event_loop);
-        } else if let Err(error) = self
-            .sync_surface_input()
-            .and_then(|()| self.sync_window_ime())
-        {
-            self.fail(event_loop, error);
         }
     }
 
@@ -656,6 +671,10 @@ impl ApplicationHandler<WinitUserEvent> for WinitApp {
         let directive = self.service_boundary_transition(Instant::now());
         apply_event_loop_directive(event_loop, directive);
     }
+}
+
+pub(super) fn window_target_registration_error(error: WindowTargetError) -> AppRunError {
+    AppRunError::runner(format!("could not register native window target: {error}"))
 }
 
 pub(super) fn window_event_requests_frame(event: &WinitWindowEvent) -> bool {

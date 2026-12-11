@@ -1328,8 +1328,7 @@ fn velocity_bits(velocity: Velocity2d) -> [u32; 3] {
 }
 
 #[cfg(feature = "scene-runtime")]
-#[test]
-fn hydrated_one_way_tiles_enable_solver_contacts_and_keep_their_collision_layer() {
+fn tilemap_app() -> (App, Entity) {
     use nara_asset::{
         AssetAppExt, AssetPlugin, NpakEntryKind, RuntimeAssetMode, RuntimeAssetSource,
         load_asset_sync,
@@ -1337,7 +1336,6 @@ fn hydrated_one_way_tiles_enable_solver_contacts_and_keep_their_collision_layer(
         tilemap::{TileAtlasLayout, TileDefinition, TileSetAsset},
     };
     use nara_core::AssetId;
-    use nara_physics2d::TilemapColliders2d;
     use nara_reflect::{ComponentRegistryPlugin, PackedU16};
     use nara_scene::{ScenePlugin, components::TilemapSource};
 
@@ -1394,6 +1392,15 @@ fn hydrated_one_way_tiles_enable_solver_contacts_and_keep_their_collision_layer(
         })
         .id();
     step(&mut app, 3);
+    (app, map)
+}
+
+#[cfg(feature = "scene-runtime")]
+#[test]
+fn hydrated_one_way_tiles_enable_solver_contacts_and_keep_their_collision_layer() {
+    use nara_physics2d::TilemapColliders2d;
+
+    let (mut app, map) = tilemap_app();
     let world = app.world();
     let children = world.get::<TilemapColliders2d>(map).unwrap().entities();
     assert_eq!(children.len(), 2);
@@ -1419,4 +1426,56 @@ fn hydrated_one_way_tiles_enable_solver_contacts_and_keep_their_collision_layer(
     assert!(position(&app, solid).y < 0.0);
     step(&mut app, 110);
     near(position(&app, jumper).y, 0.5, 0.008);
+}
+
+#[cfg(feature = "scene-runtime")]
+#[test]
+fn externally_discarded_tilemap_colliders_are_reclaimed_before_rebuild() {
+    use nara_physics2d::TilemapColliders2d;
+    use nara_scene::components::TilemapSource;
+
+    for replace in [false, true] {
+        let (mut app, map) = tilemap_app();
+        let original = app
+            .world()
+            .get::<TilemapColliders2d>(map)
+            .unwrap()
+            .entities()
+            .to_vec();
+        assert_eq!(original.len(), 2);
+        if replace {
+            let source = app.world().get::<TilemapSource>(map).unwrap().clone();
+            let donor = app.world_mut().unwrap().spawn(source).id();
+            step(&mut app, 2);
+            let world = app.world_mut().unwrap();
+            let replacement = world
+                .entity_mut(donor)
+                .take::<TilemapColliders2d>()
+                .unwrap();
+            world.entity_mut(map).insert(replacement);
+            world.entity_mut(donor).despawn();
+        } else {
+            app.world_mut()
+                .unwrap()
+                .entity_mut(map)
+                .remove::<TilemapColliders2d>();
+        }
+        step(&mut app, 1);
+
+        let world = app.world();
+        assert!(
+            original
+                .iter()
+                .all(|&child| world.get_entity(child).is_err())
+        );
+        let current = world.get::<TilemapColliders2d>(map).unwrap().entities();
+        assert_eq!(current.len(), original.len());
+        let physics = world.resource::<PhysicsWorld2d>();
+        let committed: Vec<_> = physics
+            .compound_colliders()
+            .map(|shape| shape.entity)
+            .collect();
+        assert_eq!(committed.len(), current.len());
+        assert!(current.iter().all(|child| committed.contains(child)));
+    }
 }

@@ -233,6 +233,33 @@ fn projected_mesh_click_and_captured_drag_have_ordered_world_hits() {
 }
 
 #[test]
+fn despawning_a_pressed_target_cancels_outside_drag_and_release() {
+    use ButtonTransitionPhase::{Pressed, Released};
+
+    let outside = Vec2::new(60.0, 25.0);
+    for despawn in [false, true] {
+        let mut fixture = Fixture::new();
+        let pressed = fixture.send(false, [button(Pressed, CENTER), pointer_move(outside)]);
+        assert!(matches!(
+            pressed.last(),
+            Some(PointerPickEvent3d::Drag { .. })
+        ));
+        if despawn {
+            assert!(fixture.app.world_mut().unwrap().despawn(fixture.mesh));
+        }
+        let released = fixture.send(true, [button(Released, outside)]);
+        if despawn {
+            assert!(released.is_empty(), "{released:?}");
+        } else {
+            assert!(
+                matches!(released.as_slice(), [PointerPickEvent3d::Up { pick, .. }]
+                if pick.hit.entity == fixture.mesh && pick.logical_position == outside)
+            );
+        }
+    }
+}
+
+#[test]
 fn captured_drag_and_hover_exit_report_current_coordinates_after_a_fixed_rebase() {
     use ButtonTransitionPhase::{Pressed, Released};
     use nara_scene::{FloatingOrigin3d, WorldOriginOffset3d};

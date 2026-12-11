@@ -6,6 +6,59 @@ use std::{
 use super::*;
 use crate::{ButtonInput, GamepadInput, GamepadRumble, InputPlugin, KeyCode};
 
+#[cfg(any(windows, target_os = "linux"))]
+#[test]
+fn reannounced_gilrs_route_starts_with_non_neutral_samples() {
+    use crate::{AxisValue, ButtonTransitionPhase, GamepadAxis, GamepadButton};
+    use ::gilrs::{Axis, Button};
+
+    let old = PRIMARY_ROUTE;
+    let new = GamepadRoute::new(old.window, InputSeatId::new(1));
+    let mut output = Messages::default();
+    let snapshot = gilrs::snapshot_samples(
+        |button| button == Button::South,
+        |axis| match axis {
+            Axis::LeftStickX => Some((0.25, false)),
+            Axis::LeftStickY => Some((0.0, false)),
+            Axis::LeftZ => Some((-1.0, true)),
+            Axis::RightZ => Some((0.0, true)),
+            _ => None,
+        },
+    );
+    send(&mut output, old, 42, GamepadInputKind::Disconnected);
+    announce_route(&mut output, new, 42, snapshot);
+    let observed: Vec<_> = output.drain().map(|edge| (edge.seat, edge.kind)).collect();
+    let event = |seat, kind| (seat, InputEdgeKind::Gamepad { gamepad: 42, kind });
+    assert_eq!(
+        observed,
+        [
+            event(old.seat, GamepadInputKind::Disconnected),
+            event(new.seat, GamepadInputKind::Connected),
+            event(
+                new.seat,
+                GamepadInputKind::Button {
+                    button: GamepadButton::South,
+                    phase: ButtonTransitionPhase::Pressed,
+                }
+            ),
+            event(
+                new.seat,
+                GamepadInputKind::Axis {
+                    axis: GamepadAxis::LeftStickX,
+                    value: AxisValue::new(0.25).unwrap(),
+                }
+            ),
+            event(
+                new.seat,
+                GamepadInputKind::Axis {
+                    axis: GamepadAxis::RightZ,
+                    value: AxisValue::new(0.5).unwrap(),
+                }
+            ),
+        ]
+    );
+}
+
 #[cfg(not(target_os = "macos"))]
 #[test]
 fn native_analog_triggers_publish_zero_at_rest_and_keep_their_full_range() {
@@ -191,8 +244,12 @@ fn native_evdev_preserves_button_edges_through_disconnect() {
                 } => {
                     match phase {
                         ButtonTransitionPhase::Pressed => {
-                            assert_eq!(input.seat, PRIMARY_ROUTE.seat);
-                            assign = true;
+                            if routed {
+                                assert_eq!(input.seat, assigned_seat);
+                            } else {
+                                assert_eq!(input.seat, PRIMARY_ROUTE.seat);
+                                assign = true;
+                            }
                         }
                         ButtonTransitionPhase::Released => {
                             assert!(routed);
@@ -206,6 +263,7 @@ fn native_evdev_preserves_button_edges_through_disconnect() {
                     assert_eq!(
                         observed,
                         [
+                            ButtonTransitionPhase::Pressed,
                             ButtonTransitionPhase::Pressed,
                             ButtonTransitionPhase::Released
                         ]

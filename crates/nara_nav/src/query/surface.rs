@@ -176,17 +176,15 @@ impl NavMeshQuery {
 
     pub(crate) fn constrain_step(
         &self,
-        start: Vec3,
+        start: DVec3,
         end: DVec2,
         filter: &NavQueryFilter,
-    ) -> Option<Vec3> {
+    ) -> Option<(DVec3, bool)> {
         let surface = self.surface.as_ref()?;
-        let origin = surface.vertical_projection(start.as_dvec3(), filter)?;
+        let origin = surface.vertical_projection(start, filter)?;
         surface.walkable(origin.triangle, filter).then(|| {
-            let hit = surface
-                .trace(origin, end - self.source_to_local.xz(), filter)
-                .1;
-            surface.asset.local_point(hit.position)
+            let (fraction, hit) = surface.trace(origin, end - self.source_to_local.xz(), filter);
+            (hit.position + self.source_to_local, fraction < 1.0)
         })
     }
 

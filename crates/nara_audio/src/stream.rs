@@ -6,7 +6,10 @@ use std::{
     time::Duration,
 };
 
-use kira::{PlaySoundError, PlaybackRate, Tween};
+use kira::{
+    PlaySoundError, PlaybackRate, Tween,
+    sound::{Sound, SoundData},
+};
 #[cfg(not(target_family = "wasm"))]
 use std::{
     fs::File,
@@ -15,7 +18,7 @@ use std::{
 use symphonia::core::io::MediaSource;
 
 use crate::{
-    AudioBusId, AudioCodec, AudioError, AudioMixer, PlaybackState,
+    AudioBusId, AudioCodec, AudioError, AudioMixer, AudioOutput, PlaybackState,
     clip::{NAUD_HEADER_BYTES, parse_cooked_header},
     mixer::{RoutedVoice, decibels, tween, validate_pitch, validate_volume},
 };
@@ -30,10 +33,6 @@ mod native;
 mod player;
 mod transport;
 
-#[cfg(target_arch = "wasm32")]
-use cooperative::StreamSoundData;
-#[cfg(not(target_arch = "wasm32"))]
-use native::StreamSoundData;
 pub(crate) use player::update_stream_players;
 pub use player::{AudioStreamPlayback, AudioStreamPlayer};
 
@@ -47,9 +46,9 @@ pub enum AudioStreamFormat {
 /// A reusable source of mono or stereo Ogg Vorbis or native Ogg Opus audio.
 ///
 /// Opus uses channel mapping family 0.
-/// Each playback holds a bounded PCM window. Native streams prefetch on a decoder thread and
-/// read encoded files on demand. Browsers decode shared encoded bytes on the mixer thread and
-/// retain two adjacent PCM packets for interpolation and short loops.
+/// Each playback holds a bounded PCM window. Native device playback prefetches on a decoder
+/// thread. Browsers and mock output decode on demand while rendering and retain two adjacent
+/// PCM packets for interpolation and short loops.
 #[derive(Clone)]
 pub struct AudioStream {
     source: Arc<StreamSource>,
@@ -434,8 +433,9 @@ impl AudioMixer {
         options: AudioStreamOptions,
     ) -> Result<StreamPlayback, AudioError> {
         let settings = settings.resolve(stream.info)?.with_options(options)?;
+        let output = self.output();
         let route = self.sound_bus(bus)?;
-        start_stream(stream, bus, settings, |data| route.play(data))
+        start_stream(stream, bus, settings, output, |data| route.play(data))
     }
 
     /// Starts a mixer-owned stream on the BGM bus and fades out the previous mixer-owned stream.
@@ -449,8 +449,9 @@ impl AudioMixer {
         let mut settings = settings.resolve(stream.info)?;
         settings.fade_in = duration;
         let id = &AudioBusId::BGM;
+        let output = self.output();
         let route = self.sound_bus(id)?;
-        let incoming = start_stream(stream, id, settings, |data| route.play(data))?;
+        let incoming = start_stream(stream, id, settings, output, |data| route.play(data))?;
         if let Some(mut outgoing) = self.bgm.replace(incoming) {
             outgoing.stop_with(Tween {
                 easing: kira::Easing::InPowi(4),
@@ -471,10 +472,42 @@ impl AudioMixer {
     }
 }
 
+enum StreamSoundData {
+    Cooperative(transport::StreamSoundData<cooperative::CooperativeWindow>),
+    #[cfg(not(target_arch = "wasm32"))]
+    Native(transport::StreamSoundData<native::NativeWindow>),
+}
+
+impl StreamSoundData {
+    fn new(decoder: StreamDecoder, settings: StreamSettings, output: AudioOutput) -> Self {
+        #[cfg(not(target_arch = "wasm32"))]
+        if output == AudioOutput::Device {
+            return Self::Native(transport::StreamSoundData::new(decoder, settings));
+        }
+        #[cfg(target_arch = "wasm32")]
+        let _ = output;
+        Self::Cooperative(transport::StreamSoundData::new(decoder, settings))
+    }
+}
+
+impl SoundData for StreamSoundData {
+    type Error = AudioStreamError;
+    type Handle = StreamSoundHandle;
+
+    fn into_sound(self) -> Result<(Box<dyn Sound>, Self::Handle), Self::Error> {
+        match self {
+            Self::Cooperative(data) => data.into_sound(),
+            #[cfg(not(target_arch = "wasm32"))]
+            Self::Native(data) => data.into_sound(),
+        }
+    }
+}
+
 fn start_stream(
     stream: &AudioStream,
     id: &AudioBusId,
     settings: StreamSettings,
+    output: AudioOutput,
     play: impl FnOnce(
         StreamSoundData,
     ) -> Result<RoutedVoice<StreamSoundHandle>, PlaySoundError<AudioStreamError>>,
@@ -485,10 +518,11 @@ fn start_stream(
     }
     let loop_region = settings.loop_region.clone();
     let (volume, pitch, paused) = (settings.volume, settings.pitch, settings.paused);
-    let voice = play(StreamSoundData::new(decoder, settings)).map_err(|error| match error {
-        PlaySoundError::SoundLimitReached => AudioError::SoundCapacity(id.clone()),
-        PlaySoundError::IntoSoundError(error) => error.into(),
-    })?;
+    let voice =
+        play(StreamSoundData::new(decoder, settings, output)).map_err(|error| match error {
+            PlaySoundError::SoundLimitReached => AudioError::SoundCapacity(id.clone()),
+            PlaySoundError::IntoSoundError(error) => error.into(),
+        })?;
     Ok(StreamPlayback {
         voice,
         sample_rate: stream.info.sample_rate,
@@ -537,5 +571,29 @@ pub(crate) mod test_ogg {
         let mut checksum = Crc32::new(0);
         checksum.process_buf_bytes(page);
         page[22..26].copy_from_slice(&checksum.crc().to_le_bytes());
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn corrupt_middle_page() -> Vec<u8> {
+        let bytes = fixture();
+        let pages = pages(&bytes);
+        let mut long = pages[..15].concat();
+        // Keep the corrupt page outside the demuxer's EOF metadata probe.
+        let repeats = 512_u32;
+        for repeat in 1..=repeats {
+            let mut page = pages[14].to_vec();
+            page[6..14].copy_from_slice(&(23_040 + u64::from(repeat) * 1_792).to_le_bytes());
+            page[18..22].copy_from_slice(&(14 + repeat).to_le_bytes());
+            update_crc(&mut page);
+            long.extend(page);
+        }
+        let mut tail = pages[15].to_vec();
+        tail[6..14].copy_from_slice(&(24_000 + u64::from(repeats) * 1_792).to_le_bytes());
+        tail[18..22].copy_from_slice(&(15 + repeats).to_le_bytes());
+        update_crc(&mut tail);
+        long.extend(tail);
+        let corrupt_checksum = pages[..6].iter().map(|page| page.len()).sum::<usize>() + 22;
+        long[corrupt_checksum] ^= 1;
+        long
     }
 }

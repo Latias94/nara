@@ -4,8 +4,10 @@ use bevy_ecs::{
     change_detection::{DetectChanges, Ref},
     entity_disabling::Disabled,
     error::{BevyError, warn},
+    lifecycle::HookContext,
     prelude::{Commands, Component, Entity, Has, Or, Query, Res, With, World},
     query::Allow,
+    world::DeferredWorld,
 };
 use nara_asset::{AssetSlotRevision, Assets, Handle, tilemap::TileSetAsset};
 use nara_core::Vec2;
@@ -30,6 +32,7 @@ pub const TILEMAP_ONE_WAY_GROUP: u32 = 1 << 31;
 /// Generated static collider entities for a hydrated tilemap. Collision layers come from the
 /// tileset. One-way tiles share a compound only with tiles at the same local height.
 #[derive(Component)]
+#[component(on_discard = discard_tilemap_colliders)]
 pub struct TilemapColliders2d {
     entities: Vec<Entity>,
     source: (Handle<TileSetAsset>, AssetSlotRevision),
@@ -41,6 +44,18 @@ impl TilemapColliders2d {
     #[must_use]
     pub fn entities(&self) -> &[Entity] {
         &self.entities
+    }
+}
+
+fn discard_tilemap_colliders(mut world: DeferredWorld, context: HookContext) {
+    let Some(mut built) = world.get_mut::<TilemapColliders2d>(context.entity) else {
+        return;
+    };
+    let entities = std::mem::take(&mut built.entities);
+    built.grid_changed = true;
+    let mut commands = world.commands();
+    for entity in entities {
+        commands.entity(entity).try_despawn();
     }
 }
 
@@ -68,8 +83,7 @@ pub(super) fn hydrate_tilemap_colliders(
 ) {
     for (entity, disabled, source, asset, global, mut built) in &mut maps {
         let Some(source) = source.filter(|_| !disabled) else {
-            if let Some(built) = built {
-                despawn_colliders(&mut commands, &built.entities);
+            if built.is_some() {
                 commands.entity(entity).try_remove::<TilemapColliders2d>();
             }
             continue;
@@ -123,21 +137,12 @@ pub(super) fn hydrate_tilemap_colliders(
                 Vec::new()
             }
         };
-        if let Some(built) = built {
-            despawn_colliders(&mut commands, &built.entities);
-        }
         commands.entity(entity).try_insert(TilemapColliders2d {
             entities,
             source: (handle, revision.clone()),
             scale,
             grid_changed: false,
         });
-    }
-}
-
-fn despawn_colliders(commands: &mut Commands, entities: &[Entity]) {
-    for &entity in entities {
-        commands.entity(entity).try_despawn();
     }
 }
 

@@ -53,6 +53,65 @@ fn resize_test_app() -> (WinitApp, Entity) {
     resize_test_app_with_resolution(WindowResolution::new(800, 600))
 }
 
+#[test]
+fn suspension_cancels_pointer_capture_even_when_surface_was_already_detached() {
+    use crate::backend::WindowSurfaceState;
+    use nara_input::MouseButton;
+    use winit::event::{DeviceId, ElementState};
+
+    let mut config = window_app();
+    config.add_plugin(InputPlugin).unwrap();
+    let mut app = platform_app(start_runtime(config));
+    let id = WindowId::PRIMARY;
+    app.backend_windows
+        .insert(
+            id,
+            WindowHandleProvider::new(Arc::new(TestWindowSource(Arc::default()))),
+        )
+        .unwrap();
+    app.owned_window_ids.insert(id);
+    let surface = app.backend_windows.surface_lifecycle(id).unwrap();
+    assert_eq!(surface.state, WindowSurfaceState::SurfaceDetached);
+    app.apply_mouse_button(
+        id,
+        DeviceId::dummy(),
+        MouseButton::Left,
+        ElementState::Pressed,
+    )
+    .unwrap();
+    assert!(app.window_input_state(id).lifecycle.capture().is_some());
+    app.update_suspended_input().unwrap();
+    assert_eq!(app.backend_windows.surface_lifecycle(id), Some(surface));
+    assert!(app.window_input_state(id).lifecycle.capture().is_none());
+    app.begin_shutdown_transition(Instant::now());
+    app.backend_windows.mark_native_destroyed(id).unwrap();
+    finish_unit_app(app);
+}
+
+#[test]
+fn native_registration_reports_invalid_safe_area_instead_of_a_duplicate() {
+    let (app, _) = resize_test_app();
+    let id = WindowId::PRIMARY;
+    let resolution = WindowResolution {
+        safe_area_insets: WindowSafeAreaInsets {
+            left: -1.0,
+            ..Default::default()
+        },
+        ..WindowResolution::default()
+    };
+    let error = app
+        .backend_windows
+        .insert_with_resolution(
+            id,
+            WindowHandleProvider::new(Arc::new(TestWindowSource(Arc::default()))),
+            resolution,
+        )
+        .map_err(super::super::app_events::window_target_registration_error)
+        .unwrap_err();
+    assert!(error.to_string().contains("invalid safe area insets"));
+    finish_unit_app(app);
+}
+
 fn resize_test_app_with_resolution(resolution: WindowResolution) -> (WinitApp, Entity) {
     let window = Window::new("resize", resolution);
     let mut app = App::new();

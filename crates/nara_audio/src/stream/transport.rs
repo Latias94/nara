@@ -6,6 +6,8 @@ use std::{
     },
 };
 
+#[cfg(not(target_arch = "wasm32"))]
+use kira::interpolate_frame;
 use kira::{
     Decibels, Easing, Frame, Parameter, PlaybackRate, Tween,
     command::ValueChangeCommand,
@@ -82,14 +84,29 @@ impl StreamSoundHandle {
     }
 
     pub(super) fn pop_error(&mut self) -> Option<AudioStreamError> {
-        self.shared.error.take().map(|error| *error)
+        if self.state() == PlaybackState::Failed {
+            self.shared.error.take().map(|error| *error)
+        } else {
+            None
+        }
     }
 }
 
-struct Shared {
+pub(super) struct Shared {
     position: AtomicU64,
     state: AtomicU8,
     error: OwnedSlot<AudioStreamError>,
+}
+
+impl Shared {
+    pub(super) fn stage_error(&self, error: AudioStreamError) {
+        drop(self.error.replace(Box::new(error)));
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn discard_error(&self) {
+        drop(self.error.take());
+    }
 }
 
 /// Translates sequential offsets in the current read into source frames, including loop wraps.
@@ -116,19 +133,60 @@ impl ReadRange {
     }
 }
 
+#[derive(Debug)]
+pub(super) enum DecodeFailure {
+    #[cfg(not(target_arch = "wasm32"))]
+    Staged,
+    Inline(AudioStreamError),
+}
+
+impl From<AudioStreamError> for DecodeFailure {
+    fn from(error: AudioStreamError) -> Self {
+        Self::Inline(error)
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn cubic_sample<E>(
+    range: ReadRange,
+    offset: u64,
+    fraction: f32,
+    mut frame_at: impl FnMut(u64) -> Result<Option<Frame>, E>,
+) -> Result<Option<Frame>, E> {
+    let offsets = [
+        offset.checked_sub(1),
+        Some(offset),
+        Some(offset + 1),
+        Some(offset + 2),
+    ];
+    let mut frames = [Frame::ZERO; 4];
+    for (frame, index) in frames.iter_mut().zip(offsets) {
+        if let Some(index) = index.filter(|&index| !range.exhausted(index)) {
+            let Some(sample) = frame_at(index)? else {
+                return Ok(None);
+            };
+            *frame = sample;
+        }
+    }
+    let [previous, current, next, lookahead] = frames;
+    Ok(Some(interpolate_frame(
+        previous, current, next, lookahead, fraction,
+    )))
+}
+
 pub(super) trait SampleWindow: Send + 'static {
-    fn new(decoder: StreamDecoder, range: ReadRange) -> Result<Self, AudioStreamError>
+    fn new(
+        decoder: StreamDecoder,
+        range: ReadRange,
+        shared: &Arc<Shared>,
+    ) -> Result<Self, AudioStreamError>
     where
         Self: Sized;
 
     fn reset(&mut self, range: ReadRange);
 
     /// Returns `None` while waiting for samples from the native decoder.
-    fn sample(
-        &mut self,
-        offset: u64,
-        fraction: f32,
-    ) -> Result<Option<Frame>, Box<AudioStreamError>>;
+    fn sample(&mut self, offset: u64, fraction: f32) -> Result<Option<Frame>, DecodeFailure>;
 
     fn stop(&self) {}
 }
@@ -160,9 +218,7 @@ impl<W: SampleWindow> StreamSoundData<W> {
             end: settings.loop_region.as_ref().map_or(info.frames, |r| r.end),
             loop_start: settings.loop_region.as_ref().map(|r| r.start),
         };
-        let window = W::new(self.decoder, range)?;
         let rate = f64::from(info.sample_rate);
-        let (commands, readers) = command_writers_and_readers();
         let phase = if settings.paused {
             Phase::Paused
         } else {
@@ -173,6 +229,8 @@ impl<W: SampleWindow> StreamSoundData<W> {
             state: AtomicU8::new(phase.state() as u8),
             error: OwnedSlot::new(),
         });
+        let window = W::new(self.decoder, range, &shared)?;
+        let (commands, readers) = command_writers_and_readers();
         let volume = decibels(settings.volume);
         let pitch = PlaybackRate(f64::from(settings.pitch));
         let first_gain = if settings.fade_in.is_zero() {
@@ -357,9 +415,13 @@ impl<W: SampleWindow> Sound for StreamSound<W> {
                 }
                 Ok(None) => (),
                 Err(error) => {
-                    // The decoder supplies an owned error. This voice stops on its first error.
-                    let previous = self.shared.error.replace(error);
-                    debug_assert!(previous.is_none());
+                    match error {
+                        // The native decoder has already staged the detail. The callback
+                        // acknowledges it by publishing the terminal playback state.
+                        #[cfg(not(target_arch = "wasm32"))]
+                        DecodeFailure::Staged => (),
+                        DecodeFailure::Inline(error) => self.shared.stage_error(error),
+                    }
                     self.set_phase(Phase::Ended(PlaybackState::Failed));
                     break;
                 }

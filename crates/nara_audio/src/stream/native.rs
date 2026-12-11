@@ -1,8 +1,9 @@
 use std::{
+    cell::UnsafeCell,
+    mem::MaybeUninit,
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
-        mpsc::{Receiver, SyncSender, TrySendError, sync_channel},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     thread,
     time::Duration,
@@ -11,19 +12,16 @@ use std::{
 use kira::{
     Frame,
     command::{CommandReader, CommandWriter, command_writer_and_reader},
-    interpolate_frame,
 };
 
 use super::{
     AudioStreamError, StreamDecoder,
     cooperative::DecodedWindow,
-    transport::{self, ReadRange, SampleWindow},
+    transport::{DecodeFailure, ReadRange, SampleWindow, Shared, cubic_sample},
 };
 
 const BATCH_FRAMES: usize = 1_024;
 const QUEUED_BATCHES: usize = 16;
-
-pub(super) type StreamSoundData = transport::StreamSoundData<NativeWindow>;
 
 #[derive(Clone, Copy)]
 struct ReadRequest {
@@ -35,21 +33,85 @@ struct ReadRequest {
 pub(super) struct NativeWindow {
     request: ReadRequest,
     requests: CommandWriter<ReadRequest>,
-    batches: Receiver<Batch>,
+    batches: Consumer,
     running: Arc<AtomicBool>,
     previous: Option<Pcm>,
     current: Option<Pcm>,
 }
 
-struct Batch {
+#[derive(Clone, Copy)]
+struct PcmBatch {
     generation: u64,
-    pcm: Result<Pcm, Box<AudioStreamError>>,
+    pcm: Option<Pcm>,
 }
 
+#[derive(Clone, Copy)]
 struct Pcm {
     offset: u64,
     len: usize,
     frames: [Frame; BATCH_FRAMES],
+}
+
+struct Queue {
+    slots: [UnsafeCell<MaybeUninit<PcmBatch>>; QUEUED_BATCHES],
+    write_idx: AtomicUsize,
+    read_idx: AtomicUsize,
+}
+
+// SAFETY: Only Producer writes a slot and only Consumer reads it. They acquire the other
+// endpoint's progress before accessing the slot and release their own progress afterward.
+unsafe impl Sync for Queue {}
+
+struct Producer(Arc<Queue>);
+struct Consumer(Arc<Queue>);
+
+fn pcm_queue() -> (Producer, Consumer) {
+    let queue = Arc::new(Queue {
+        slots: std::array::from_fn(|_| UnsafeCell::new(MaybeUninit::uninit())),
+        write_idx: AtomicUsize::new(0),
+        read_idx: AtomicUsize::new(0),
+    });
+    (Producer(Arc::clone(&queue)), Consumer(queue))
+}
+
+impl Producer {
+    fn try_publish(&mut self, batch: impl FnOnce() -> PcmBatch) -> bool {
+        let queue = &self.0;
+        let write = queue.write_idx.load(Ordering::Relaxed);
+        let read = queue.read_idx.load(Ordering::Acquire);
+        if write.wrapping_sub(read) == QUEUED_BATCHES {
+            return false;
+        }
+        let value = batch();
+        // SAFETY: The consumer has released this slot, or it has never been written.
+        unsafe { (*queue.slots[write % QUEUED_BATCHES].get()).write(value) };
+        queue
+            .write_idx
+            .store(write.wrapping_add(1), Ordering::Release);
+        true
+    }
+}
+
+impl Consumer {
+    fn pop(&mut self) -> Option<PcmBatch> {
+        let queue = &self.0;
+        let read = queue.read_idx.load(Ordering::Relaxed);
+        if read == queue.write_idx.load(Ordering::Acquire) {
+            return None;
+        }
+        // SAFETY: The producer initialized and released this slot, and cannot reuse it yet.
+        let batch = unsafe { (*queue.slots[read % QUEUED_BATCHES].get()).assume_init_read() };
+        queue
+            .read_idx
+            .store(read.wrapping_add(1), Ordering::Release);
+        Some(batch)
+    }
+
+    fn discard_published(&mut self) {
+        let queue = &self.0;
+        let write = queue.write_idx.load(Ordering::Acquire);
+        queue.read_idx.store(write, Ordering::Release);
+    }
 }
 
 impl Pcm {
@@ -76,10 +138,7 @@ impl Pcm {
 }
 
 impl NativeWindow {
-    fn frame(&mut self, offset: u64) -> Result<Option<Frame>, Box<AudioStreamError>> {
-        if self.request.range.exhausted(offset) {
-            return Ok(Some(Frame::ZERO));
-        }
+    fn frame(&mut self, offset: u64) -> Result<Option<Frame>, DecodeFailure> {
         if let Some(frame) = self
             .current
             .as_ref()
@@ -90,13 +149,13 @@ impl NativeWindow {
         }
 
         for _ in 0..QUEUED_BATCHES {
-            let Ok(batch) = self.batches.try_recv() else {
+            let Some(batch) = self.batches.pop() else {
                 break;
             };
             if batch.generation != self.request.generation {
                 continue;
             }
-            let pcm = batch.pcm?;
+            let pcm = batch.pcm.ok_or(DecodeFailure::Staged)?;
             let sample = pcm.frame(offset);
             self.previous = self.current.replace(pcm);
             if sample.is_some() {
@@ -108,16 +167,21 @@ impl NativeWindow {
 }
 
 impl SampleWindow for NativeWindow {
-    fn new(decoder: StreamDecoder, range: ReadRange) -> Result<Self, AudioStreamError> {
+    fn new(
+        decoder: StreamDecoder,
+        range: ReadRange,
+        shared: &Arc<Shared>,
+    ) -> Result<Self, AudioStreamError> {
         // Prime the initial packet before admission so an invalid start cannot replace current BGM.
         let window = DecodedWindow::new(decoder, range)?;
-        let (send, batches) = sync_channel(QUEUED_BATCHES);
+        let (send, batches) = pcm_queue();
         let (requests, read_requests) = command_writer_and_reader();
         let running = Arc::new(AtomicBool::new(true));
         let active = Arc::clone(&running);
+        let shared = Arc::clone(shared);
         thread::Builder::new()
             .name("nara-audio-stream".to_owned())
-            .spawn(move || prefetch(window, send, read_requests, &active))
+            .spawn(move || prefetch(window, send, read_requests, &active, &shared))
             .map_err(AudioStreamError::DecoderThread)?;
         Ok(Self {
             request: ReadRequest {
@@ -139,38 +203,14 @@ impl SampleWindow for NativeWindow {
         };
         self.previous = None;
         self.current = None;
-        for _ in 0..QUEUED_BATCHES {
-            if self.batches.try_recv().is_err() {
-                break;
-            }
-        }
+        self.batches.discard_published();
         self.requests.write(self.request);
     }
 
-    fn sample(
-        &mut self,
-        offset: u64,
-        fraction: f32,
-    ) -> Result<Option<Frame>, Box<AudioStreamError>> {
-        let offsets = [
-            offset.checked_sub(1),
-            Some(offset),
-            Some(offset + 1),
-            Some(offset + 2),
-        ];
-        let mut frames = [Frame::ZERO; 4];
-        for (frame, index) in frames.iter_mut().zip(offsets) {
-            if let Some(index) = index {
-                let Some(sample) = self.frame(index)? else {
-                    return Ok(None);
-                };
-                *frame = sample;
-            }
-        }
-        let [previous, current, next, lookahead] = frames;
-        Ok(Some(interpolate_frame(
-            previous, current, next, lookahead, fraction,
-        )))
+    fn sample(&mut self, offset: u64, fraction: f32) -> Result<Option<Frame>, DecodeFailure> {
+        cubic_sample(self.request.range, offset, fraction, |index| {
+            self.frame(index)
+        })
     }
 
     fn stop(&self) {
@@ -186,9 +226,10 @@ impl Drop for NativeWindow {
 
 fn prefetch(
     mut window: DecodedWindow,
-    send: SyncSender<Batch>,
+    mut send: Producer,
     mut requests: CommandReader<ReadRequest>,
     running: &AtomicBool,
+    shared: &Shared,
 ) {
     let mut generation = 0;
     let mut offset = 0;
@@ -196,6 +237,7 @@ fn prefetch(
     let mut pending = None;
     while running.load(Ordering::Relaxed) {
         if let Some(request) = requests.read() {
+            shared.discard_error();
             window.reset(request.range);
             generation = request.generation;
             offset = 0;
@@ -203,21 +245,182 @@ fn prefetch(
             pending = None;
         }
         if pending.is_none() && !ended {
-            let pcm = Pcm::read(&mut window, offset).map_err(Box::new);
-            let len = pcm.as_ref().map_or(0, |pcm| pcm.len);
-            offset += len as u64;
-            ended = len < BATCH_FRAMES;
-            if len != 0 || pcm.is_err() {
-                pending = Some(Batch { generation, pcm });
+            match Pcm::read(&mut window, offset) {
+                Ok(pcm) => {
+                    offset += pcm.len as u64;
+                    ended = pcm.len < BATCH_FRAMES;
+                    if pcm.len != 0 {
+                        pending = Some(PcmBatch {
+                            generation,
+                            pcm: Some(pcm),
+                        });
+                    }
+                }
+                Err(error) => {
+                    shared.stage_error(error);
+                    pending = Some(PcmBatch {
+                        generation,
+                        pcm: None,
+                    });
+                    ended = true;
+                }
             }
         }
-        if let Some(batch) = pending.take() {
-            match send.try_send(batch) {
-                Ok(()) => continue,
-                Err(TrySendError::Full(batch)) => pending = Some(batch),
-                Err(TrySendError::Disconnected(_)) => break,
-            }
+        if let Some(batch) = pending
+            && send.try_publish(|| batch)
+        {
+            pending = None;
+            continue;
         }
         thread::sleep(Duration::from_millis(1));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        alloc::{GlobalAlloc, Layout, System},
+        cell::Cell,
+        time::Instant,
+    };
+
+    use kira::{info::MockInfoBuilder, sound::Sound};
+
+    use super::*;
+    use crate::{
+        AudioStream, AudioStreamSettings, PlaybackState,
+        stream::{test_ogg, transport::StreamSoundData},
+    };
+
+    thread_local! {
+        static CALLBACK_ALLOCATIONS: Cell<Option<usize>> = const { Cell::new(None) };
+    }
+
+    struct CountingAllocator;
+
+    // SAFETY: All allocation requests and matching deallocations are forwarded to System.
+    unsafe impl GlobalAlloc for CountingAllocator {
+        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+            count_callback_allocation();
+            // SAFETY: The caller provides a valid layout.
+            unsafe { System.alloc(layout) }
+        }
+
+        unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+            count_callback_allocation();
+            // SAFETY: The caller provides the pointer and layout from System above.
+            unsafe { System.dealloc(ptr, layout) }
+        }
+    }
+
+    #[global_allocator]
+    static ALLOCATOR: CountingAllocator = CountingAllocator;
+
+    fn count_callback_allocation() {
+        let _ = CALLBACK_ALLOCATIONS.try_with(|count| {
+            if let Some(counted) = count.get() {
+                count.set(Some(counted.saturating_add(1)));
+            }
+        });
+    }
+
+    fn error_batch(generation: u64) -> PcmBatch {
+        PcmBatch {
+            generation,
+            pcm: None,
+        }
+    }
+
+    #[test]
+    fn queue_exposes_only_committed_slots_and_preserves_fifo_at_capacity() {
+        let (mut producer, mut consumer) = pcm_queue();
+        assert!(producer.try_publish(|| {
+            assert!(consumer.pop().is_none());
+            error_batch(0)
+        }));
+        for index in 1..QUEUED_BATCHES {
+            assert!(producer.try_publish(|| error_batch(index as u64)));
+        }
+        assert!(!producer.try_publish(|| panic!("full queue attempted to publish")));
+        assert_eq!(consumer.pop().unwrap().generation, 0);
+        assert!(producer.try_publish(|| error_batch(QUEUED_BATCHES as u64)));
+        for index in 1..=QUEUED_BATCHES {
+            assert_eq!(consumer.pop().unwrap().generation, index as u64);
+        }
+        assert!(consumer.pop().is_none());
+    }
+
+    #[test]
+    fn reset_and_late_stale_failure_require_no_callback_allocation_or_free() {
+        let range = ReadRange {
+            start: 0,
+            end: 8_000,
+            loop_start: None,
+        };
+        let (mut producer, batches) = pcm_queue();
+        let (requests, mut reader) = command_writer_and_reader();
+        let mut window = NativeWindow {
+            request: ReadRequest {
+                range,
+                generation: 0,
+            },
+            requests,
+            batches,
+            running: Arc::new(AtomicBool::new(true)),
+            previous: None,
+            current: None,
+        };
+        assert!(producer.try_publish(|| error_batch(0)));
+        assert!(producer.try_publish(|| {
+            CALLBACK_ALLOCATIONS.set(Some(0));
+            window.reset(range);
+            let allocations = CALLBACK_ALLOCATIONS.replace(None);
+            assert_eq!(allocations, Some(0));
+            error_batch(0)
+        }));
+        assert_eq!(reader.read().unwrap().generation, 1);
+        CALLBACK_ALLOCATIONS.set(Some(0));
+        let stale = window.sample(0, 0.0);
+        let allocations = CALLBACK_ALLOCATIONS.replace(None);
+        assert_eq!(allocations, Some(0));
+        assert!(stale.unwrap().is_none());
+
+        assert!(producer.try_publish(|| error_batch(1)));
+        CALLBACK_ALLOCATIONS.set(Some(0));
+        let current = window.sample(0, 0.0);
+        let allocations = CALLBACK_ALLOCATIONS.replace(None);
+        assert_eq!(allocations, Some(0));
+        assert!(matches!(current, Err(DecodeFailure::Staged)));
+    }
+
+    #[test]
+    fn native_decoder_preserves_the_decode_detail_through_callback_failure() {
+        let stream = AudioStream::from_bytes(test_ogg::corrupt_middle_page()).unwrap();
+        let decoder = StreamDecoder::open(stream.source.open().unwrap()).unwrap();
+        let settings = AudioStreamSettings::default().resolve(stream.info).unwrap();
+        let (mut sound, mut handle) = StreamSoundData::<NativeWindow>::new(decoder, settings)
+            .into_stream()
+            .unwrap();
+        let info = MockInfoBuilder::new().build();
+        let mut out = [Frame::ZERO; 128];
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while handle.state() == PlaybackState::Playing {
+            assert!(Instant::now() < deadline, "no failure from decoder");
+            assert!(handle.pop_error().is_none());
+            let position = handle.position();
+            CALLBACK_ALLOCATIONS.set(Some(0));
+            sound.process(&mut out, 1.0 / 8_000.0, &info);
+            let allocations = CALLBACK_ALLOCATIONS.replace(None);
+            assert_eq!(allocations, Some(0));
+            if handle.position() == position && !sound.finished() {
+                thread::sleep(Duration::from_millis(1));
+            }
+        }
+        assert_eq!(handle.state(), PlaybackState::Failed);
+        assert!(
+            matches!(handle.pop_error(), Some(AudioStreamError::Decode(message))
+            if message.contains("gap in Ogg audio"))
+        );
+        assert!(handle.pop_error().is_none());
     }
 }

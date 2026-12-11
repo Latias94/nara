@@ -35,7 +35,7 @@ type TransformAccess<'w, 's> = ParamSet<
 
 struct AgentFrame {
     entity: Entity,
-    position: Vec3,
+    position: DVec3,
     depth: usize,
     steering: Steering,
     body: Option<Body>,
@@ -44,8 +44,9 @@ struct AgentFrame {
 struct Motion {
     entity: Entity,
     depth: usize,
-    from: Vec3,
-    to: Vec3,
+    from: DVec3,
+    to: DVec3,
+    clamped: bool,
     velocity: Vec3,
     turn: f64,
     travel: Travel,
@@ -172,6 +173,13 @@ pub(crate) fn update(
             };
             let position = Vec3::from(world.affine.translation);
             current.insert(entity, position);
+            if let Some((applied, _)) = agent.motion_remainder
+                && (!agent.auto_move_transform
+                    || applied != position
+                    || !previous.contains_key(&entity))
+            {
+                agent.motion_remainder = None;
+            }
             filter.area_mask = NavAreaMask(default_mask & agent.area_mask.0);
             let can_move = agent.target.is_some()
                 && (!agent.auto_move_transform
@@ -186,6 +194,7 @@ pub(crate) fn update(
             };
             let radius = nonnegative(agent.radius);
             let height = nonnegative(agent.height);
+            let precise_position = agent.precise_position(position);
             let body = (radius > 0.0 && height > 0.0).then(|| {
                 let velocity = if steering.is_some() && agent.auto_move_transform {
                     agent.velocity.as_dvec3()
@@ -194,7 +203,7 @@ pub(crate) fn update(
                 };
                 Body {
                     entity,
-                    position: position.as_dvec3().xz(),
+                    position: precise_position.xz(),
                     velocity: velocity.xz(),
                     radius,
                     height_span: Some([f64::from(position.y), f64::from(position.y) + height]),
@@ -212,7 +221,7 @@ pub(crate) fn update(
             if let Some(steering) = steering {
                 moving.push(AgentFrame {
                     entity,
-                    position,
+                    position: precise_position,
                     depth: world.depth,
                     steering,
                     body,
@@ -236,7 +245,7 @@ pub(crate) fn update(
         filter.area_mask = NavAreaMask(default_mask & agent.area_mask.0);
         let speed = nonnegative(agent.speed);
         let (destination, corridor) = destination(&frame, speed, dt, &crowd, shapes.as_ref());
-        let (destination, corridor) = if let Some(step) = corridor {
+        let (destination, corridor, clamped) = if let Some(step) = corridor {
             if let Some(tiled) = tiled {
                 let constrained = agent.path.as_ref().and_then(|path| {
                     tiled.constrain_step(
@@ -251,23 +260,27 @@ pub(crate) fn update(
                         },
                     )
                 });
-                let Some((position, cursor)) = constrained else {
+                let Some((position, cursor, clamped)) = constrained else {
                     agent.invalidate_tiled_route();
                     zero_velocity(&mut agent);
                     continue;
                 };
-                (position, Some(cursor))
+                (position, Some(cursor), clamped)
             } else {
-                (
-                    nav.constrain_step(frame.position, destination.xz(), &filter)
-                        .unwrap_or(frame.position),
-                    None,
-                )
+                let (position, clamped) = nav
+                    .constrain_step(frame.position, destination.xz(), &filter)
+                    .unwrap_or((frame.position, true));
+                (position, None, clamped)
             }
         } else {
-            (destination.as_vec3(), None)
+            (destination, None, false)
         };
-        let velocity = ((destination.as_dvec3() - frame.position.as_dvec3()) / dt).as_vec3();
+        let solved = if agent.auto_move_transform {
+            destination
+        } else {
+            destination.as_vec3().as_dvec3()
+        };
+        let velocity = ((solved - frame.position) / dt).as_vec3();
         agent.desired_velocity = frame.steering.desired.as_vec3();
         agent.velocity = if velocity.is_finite() {
             velocity
@@ -280,13 +293,14 @@ pub(crate) fn update(
                 depth: frame.depth,
                 from: frame.position,
                 to: destination,
+                clamped,
                 velocity: agent.velocity,
                 turn: nonnegative(agent.turn_speed) * dt,
                 travel: frame.steering.travel,
                 corridor,
             });
         } else {
-            agent.external_step = corridor.map(|cursor| (destination, cursor));
+            agent.external_step = corridor.map(|cursor| (destination.as_vec3(), cursor));
         }
     }
 
@@ -303,7 +317,7 @@ pub(crate) fn update(
                 let local = pose::local_motion(
                     *local?,
                     parent.affine,
-                    motion.to,
+                    motion.to.as_vec3(),
                     motion.velocity,
                     motion.turn,
                 )?;
@@ -313,11 +327,18 @@ pub(crate) fn update(
                 continue;
             };
             if let Some((parent, local)) = result {
-                cache.stage(motion.entity, parent, &local);
+                let Some(applied) = cache.stage(motion.entity, parent, &local) else {
+                    agent.velocity = Vec3::ZERO;
+                    agent.motion_remainder = None;
+                    continue;
+                };
                 staged.push((motion.entity, local));
                 agent.commit_travel(motion.travel, motion.from, motion.to, motion.corridor);
+                agent.motion_remainder = (!motion.clamped && agent.has_path())
+                    .then_some((applied, motion.to - applied.as_dvec3()));
             } else {
                 agent.velocity = Vec3::ZERO;
+                agent.motion_remainder = None;
             }
         }
     }
@@ -336,7 +357,7 @@ fn destination(
     crowd: &RTree<Body>,
     shapes: Option<&RTree<ShapeBody>>,
 ) -> (DVec3, Option<f64>) {
-    let start = frame.position.as_dvec3();
+    let start = frame.position;
     let steering = frame.steering;
     if steering.travel == Travel::Link {
         return (start + steering.preferred * dt, None);
@@ -377,6 +398,9 @@ fn measured_velocity(
 }
 
 fn zero_velocity(agent: &mut nara_ecs::Mut<'_, NavAgent3d>) {
+    if agent.motion_remainder.is_some() {
+        agent.motion_remainder = None;
+    }
     if agent.velocity != Vec3::ZERO || agent.desired_velocity != Vec3::ZERO {
         agent.velocity = Vec3::ZERO;
         agent.desired_velocity = Vec3::ZERO;

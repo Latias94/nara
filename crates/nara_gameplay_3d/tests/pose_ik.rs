@@ -534,6 +534,24 @@ fn look_at_exact_aim_with_custom_axes_and_a_nonuniform_parent() {
 }
 
 #[test]
+fn look_at_preserves_a_target_direction_below_a_world_position_ulp() {
+    for origin in [0.0, 16_777_216.0] {
+        let mut app = app();
+        let world = app.world_mut().unwrap();
+        let parent = spawn(world, Transform3d::from_xyz(origin, 0.0, 0.0), None);
+        let bone = spawn(world, Transform3d::IDENTITY, Some(parent));
+        let target = spawn(world, Transform3d::from_xyz(0.25, 0.0, 0.0), Some(parent));
+        world.entity_mut(bone).insert(LookAtIk3d {
+            target_entity: Some(target.into()),
+            target_offset: Vec3::X * 0.25,
+            ..Default::default()
+        });
+        tick(&mut app);
+        assert_position(global(app.world(), bone).forward(), Vec3::X);
+    }
+}
+
+#[test]
 fn look_at_clamps_are_symmetric_relative_to_reference_and_never_drift() {
     let mut app = app();
     let world = app.world_mut().unwrap();

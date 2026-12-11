@@ -341,7 +341,7 @@ impl AudioMixer {
 
     /// Renders and discards elapsed mock audio using the mixer's sample rate. Device output owns
     /// its clock and ignores this call. Duration shorter than one sample carries into the next call.
-    /// Native streaming voices advance when their background decoders have supplied audio.
+    /// Mock streaming voices decode on demand as this clock advances.
     /// Also maintains DSP state for device-backed mixers.
     pub fn advance_mock(&mut self, elapsed: Duration) {
         let _ = self.sync_dsp();

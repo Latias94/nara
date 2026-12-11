@@ -510,6 +510,40 @@ fn springs_sample_moving_socket_ancestors_of_roots_and_colliders_before_solving(
 }
 
 #[test]
+fn spring_colliders_preserve_sub_ulp_hierarchy_offsets() {
+    for origin in [0.0, 16_777_216.0] {
+        let mut app = app();
+        let joints = chain(&mut app, Transform3d::IDENTITY, 2);
+        let world = app.world_mut().unwrap();
+        let parent = world.spawn(Transform3d::from_xyz(origin, 0.0, 0.0)).id();
+        world.entity_mut(joints[0]).insert(ChildOf(parent));
+        let collider = world
+            .spawn((
+                ChildOf(parent),
+                Transform3d::from_xyz(0.75, 0.0, 0.0),
+                SpringCollider3d::Sphere {
+                    offset: Vec3::X * 0.25,
+                    radius: 0.3,
+                },
+            ))
+            .id();
+        world.spawn(SpringBone3d {
+            gravity: Vec3::ZERO,
+            radius: 0.02,
+            colliders: vec![collider.into()],
+            ..SpringBone3d::new(joints.iter().copied())
+        });
+
+        tick(&mut app);
+        let relative_tip = orientation(&app, joints[0]) * Vec3::X;
+        assert!(
+            relative_tip.distance(Vec3::X) >= 0.31999,
+            "{relative_tip:?}"
+        );
+    }
+}
+
+#[test]
 fn springs_test_world_clearance_under_a_nonuniform_bone_parent() {
     let mut app = app();
     let joints = chain(&mut app, Transform3d::IDENTITY, 2);

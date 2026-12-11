@@ -4,7 +4,10 @@ use std::{
     sync::{Mutex, PoisonError},
 };
 
-use bevy_ecs::prelude::{Component, Entity};
+use bevy_ecs::{
+    entity::Entities,
+    prelude::{Component, Entity},
+};
 use nara_core::Vec2;
 use nara_reflect::Schema;
 use rapier2d::{
@@ -162,6 +165,7 @@ impl OneWayState {
     pub(super) fn finish_step(
         &mut self,
         world: &rapier2d::prelude::PhysicsWorld,
+        entities: &Entities,
     ) -> PassThroughContacts {
         let solver = self
             .solver
@@ -232,6 +236,9 @@ impl OneWayState {
             }
         }
         self.sweep_pairs.retain(|&body, platforms| {
+            if !entities.contains_spawned(body) {
+                return false;
+            }
             platforms.retain(|&key, passage| {
                 let live = self.surfaces.contains_key(&key) && colliders.contains(handle(key));
                 if passage.explicit {
@@ -834,5 +841,65 @@ impl PhysicsHooks for OneWayPhysicsHooks<'_> {
         if suppress && let Some(rigid) = context.rigid_mut() {
             rigid.solver_contacts.clear();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use nara_app::App;
+
+    use super::*;
+    use crate::{Collider2d, Physics2dPlugin, PhysicsPose2d, TopDownCharacter};
+
+    #[test]
+    fn despawning_a_query_only_character_reclaims_its_passage() {
+        let mut app = App::new();
+        app.add_plugin(Physics2dPlugin).unwrap();
+        let world = app.world_mut().unwrap();
+        let platform = world
+            .spawn((
+                Collider2d::Box {
+                    half_extents: Vec2::new(2.0, 0.1),
+                },
+                OneWayCollider2d::default(),
+            ))
+            .id();
+        let character = world.spawn_empty().id();
+        let step = Duration::from_millis(10);
+        app.step_fixed(step).unwrap();
+
+        let controller = TopDownCharacter::new(Collider2d::Circle { radius: 0.25 }, 0.01).unwrap();
+        let filter = PhysicsQueryFilter2d {
+            exclude: Some(character),
+            ..Default::default()
+        };
+        let pass = OneWayPassThrough2d {
+            ignored_platforms: vec![platform],
+            ..Default::default()
+        };
+        let world = app.world_mut().unwrap();
+        world
+            .resource_mut::<PhysicsWorld2d>()
+            .move_top_down_character_with_pass(
+                &controller,
+                PhysicsPose2d::new(Vec2::ZERO, 0.0),
+                Vec2::ZERO,
+                step,
+                filter,
+                Some(&pass),
+            )
+            .unwrap();
+        app.step_fixed(step).unwrap();
+        let physics = app.world().resource::<PhysicsWorld2d>();
+        assert!(physics.body_handle(character).is_none());
+        assert!(physics.one_way.sweep_pairs.contains_key(&character));
+
+        app.world_mut().unwrap().entity_mut(character).despawn();
+        app.step_fixed(step).unwrap();
+        let physics = app.world().resource::<PhysicsWorld2d>();
+        assert!(physics.body_handle(platform).is_some());
+        assert!(!physics.one_way.sweep_pairs.contains_key(&character));
     }
 }

@@ -657,6 +657,76 @@ fn fixed_animation_retargets_into_the_ragdoll_proxy_on_each_step() {
 }
 
 #[test]
+fn mapped_joint_uses_fixed_retargeting_only_when_all_its_drivers_are_fixed() {
+    use nara_animation::{AnimationPlayer, Tween3d};
+
+    for (player, tween, should_run_fixed) in [
+        (None, None, false),
+        (None, Some(AnimationClock::Fixed), true),
+        (Some(AnimationClock::Fixed), None, true),
+        (
+            Some(AnimationClock::Fixed),
+            Some(AnimationClock::Fixed),
+            true,
+        ),
+        (
+            Some(AnimationClock::Fixed),
+            Some(AnimationClock::Virtual),
+            false,
+        ),
+        (
+            Some(AnimationClock::Virtual),
+            Some(AnimationClock::Fixed),
+            false,
+        ),
+    ] {
+        let mut app = App::new();
+        app.add_plugins((Spatial3dPlugin, AnimationRetargetPlugin))
+            .unwrap();
+        let world = app.world_mut().unwrap();
+        let rest = Transform3d::IDENTITY;
+        let (source, source_bone) = spawn_skin(world, "source", rest);
+        let (target, target_bone) = spawn_skin(world, "target", rest);
+        let rotation = Quat::from_rotation_x(0.75);
+        let mut joint = world.entity_mut(source_bone);
+        joint.insert(rest.with_rotation(rotation));
+        if let Some(clock) = player {
+            let mut player = AnimationPlayer::new(allocate_anonymous_handle().unwrap());
+            player.clock = clock;
+            joint.insert(player);
+        }
+        if let Some(clock) = tween {
+            joint.insert(Tween3d::new(STEP, Easing::Linear).with_clock(clock));
+        }
+        world.entity_mut(target).insert((
+            AnimationRetarget3d::new(source),
+            AnimationRetargetMap {
+                rules: vec![BoneRetargetRule::named("source", "target")],
+                ..Default::default()
+            },
+        ));
+
+        let target_rotation = |app: &App| {
+            app.world()
+                .get::<Transform3d>(target_bone)
+                .unwrap()
+                .rotation
+        };
+        app.step_fixed(STEP).unwrap();
+        assert_rotation(
+            target_rotation(&app),
+            if should_run_fixed {
+                rotation
+            } else {
+                Quat::IDENTITY
+            },
+        );
+        app.update_with_delta(STEP).unwrap();
+        assert_rotation(target_rotation(&app), rotation);
+    }
+}
+
+#[test]
 fn live_retarget_propagates_before_look_at_and_only_reads_source_animation() {
     let mut app = App::new();
     app.add_plugins((
