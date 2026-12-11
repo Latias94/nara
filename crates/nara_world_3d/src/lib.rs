@@ -18,7 +18,7 @@ mod terrain;
 mod trees;
 mod water;
 
-pub use clouds::{CloudWind3d, VolumetricClouds3d, VolumetricCloudsFeature3d};
+pub use clouds::{VolumetricClouds3d, VolumetricCloudsFeature3d};
 #[cfg(feature = "physics")]
 pub use collider::TerrainCollider3d;
 pub use foliage::{FoliageFeature3d, FoliageField3d};
@@ -48,8 +48,8 @@ pub use water::{
 /// Terrain, foliage, water, and volumetric components for authoring 3D worlds.
 pub mod prelude {
     pub use crate::{
-        CloudWind3d, FogGridDimensions, FogVolume3d, FogVolumeBlend3d, FogVolumeShape3d,
-        FoliageField3d, FoliageField3dSource, Heightfield3dAsset, HeightfieldError,
+        FogGridDimensions, FogVolume3d, FogVolumeBlend3d, FogVolumeShape3d, FoliageField3d,
+        FoliageField3dSource, GeneratedTreeLods, Heightfield3dAsset, HeightfieldError,
         InteractorShape3d, OceanSpectrumConfig, ProceduralTree3d, ProceduralTreeInstance3d,
         Terrain3d, Terrain3dSource, TerrainLayer3d, TreeGenerationError, TreeParams, TreePreset,
         TreeSpawnError, VolumetricClouds3d, VolumetricFog3d, VolumetricGodrays3d, Water3d,

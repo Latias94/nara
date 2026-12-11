@@ -83,11 +83,10 @@ pub mod prelude {
         ExternalForce3d, ExternalForceAtPoint3d, ExternalImpulse3d, ExternalImpulseAtPoint3d,
         GravityScale3d, Joint3d, JointKind3d, JointMotor3d, LockedAxes3d, MassProperties3d,
         Physics3dPlugin, Physics3dSet, PhysicsArea3d, PhysicsAreaEvent3d, PhysicsAreaOverrideMode,
-        PhysicsBodyOwner3d, PhysicsError, PhysicsInterpolation, PhysicsInterpolationSettings,
-        PhysicsMaterial3d, PhysicsPose3d, PhysicsQueryFilter3d, PhysicsWorld3d, PointGravity3d,
-        PointProjection3d, RayHit3d, RaycastVehicle3d, RigidBody3d, Sensor3d, SensorEvent,
-        ShapeHit3d, Sleeping3d, StepForce3d, Teleport3d, VehicleInput3d, VehicleWheel3d,
-        VehicleWheelState3d, Velocity3d,
+        PhysicsBodyOwner3d, PhysicsInterpolation, PhysicsInterpolationSettings, PhysicsMaterial3d,
+        PhysicsPose3d, PhysicsQueryFilter3d, PhysicsWorld3d, PointGravity3d, PointProjection3d,
+        RayHit3d, RaycastVehicle3d, RigidBody3d, Sensor3d, SensorEvent, ShapeHit3d, Sleeping3d,
+        StepForce3d, Teleport3d, VehicleInput3d, VehicleWheel3d, VehicleWheelState3d, Velocity3d,
     };
     #[cfg(feature = "debug-draw")]
     pub use crate::{PhysicsDebugDraw3dConfig, PhysicsDebugDraw3dPlugin};

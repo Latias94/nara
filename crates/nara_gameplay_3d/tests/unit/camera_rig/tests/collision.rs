@@ -3,7 +3,7 @@ use nara_physics3d::{
     RigidBody3d, Sensor3d,
 };
 
-use super::super::{OrbitCamera3dExt, SpringArm3dExt, SpringArmCollision3d, SpringArmSweep3d};
+use super::super::{SpringArmCollision3d, SpringArmSweep3d};
 use super::*;
 
 #[test]

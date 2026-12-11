@@ -42,13 +42,13 @@ pub use tiled::{
 /// Path queries, steering, and navigation plugins for XY and three-dimensional worlds.
 pub mod prelude {
     pub use crate::{
-        Nav2dPlugin, Nav2dUpdateSet, Nav3dPlugin, NavAgent2d, NavAgent3d, NavAreaId, NavAreaMask,
-        NavMesh2dAsset, NavMesh2dQuery, NavMeshAsset, NavMeshError, NavMeshQuery, NavObstacle2d,
-        NavObstacle3d, NavObstacleShape3d, NavPath2d, NavPath2dResult, NavPath3d, NavPathLink,
-        NavPathLink2d, NavPathResult, NavQueryError, NavQueryFilter, NavRaycastHit,
-        NavRaycastHit2d, NavRaycastOutcome, NavRaycastOutcome2d, NavReachability, NavTileConfig,
-        NavTileCoord, NavUpdateSet, OffMeshLink2d, OffMeshLink3d, OffMeshLinkId, TiledNavMesh3d,
-        TiledNavMesh3dPlugin,
+        DirtyNavTiles, Nav2dPlugin, Nav2dUpdateSet, Nav3dPlugin, NavAgent2d, NavAgent3d, NavAreaId,
+        NavAreaMask, NavMesh2dAsset, NavMesh2dQuery, NavMeshAsset, NavMeshDimension, NavMeshError,
+        NavMeshQuery, NavMeshTile3d, NavObstacle2d, NavObstacle3d, NavObstacleShape3d, NavPath2d,
+        NavPath2dResult, NavPath3d, NavPathLink, NavPathLink2d, NavPathResult, NavQueryError,
+        NavQueryFilter, NavRaycastHit, NavRaycastHit2d, NavRaycastOutcome, NavRaycastOutcome2d,
+        NavReachability, NavTileBaker, NavTileConfig, NavTileCoord, NavUpdateSet, OffMeshLink2d,
+        OffMeshLink3d, OffMeshLinkId, TiledNavMesh3d, TiledNavMesh3dPlugin,
     };
     #[cfg(feature = "nav-bake")]
     pub use crate::{

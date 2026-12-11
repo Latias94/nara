@@ -65,8 +65,7 @@ pub mod prelude {
         OrbitCameraState3d, Pickable3d, PointerPickEvent3d, RayPick3d, RayPick3dPlugin,
         SpringArmState3d, VirtualCamera3d,
         camera_rig::{
-            CameraShake3d, FlyCameraCommand3d, OrbitCamera3d, OrbitCamera3dExt, SpringArm3d,
-            SpringArm3dExt, SpringArmSweep3d,
+            CameraShake3d, FlyCameraCommand3d, OrbitCamera3d, SpringArm3d, SpringArmSweep3d,
         },
         picking::{PickPointer3d, PointerPick3d, RayPickHit3d, RayPickQuery3d},
     };

@@ -71,29 +71,73 @@ class FretAuthoringTests(unittest.TestCase):
 
 
 class Dev3dFeatureTests(unittest.TestCase):
-    def test_manifest_declares_the_dev_alias_outside_shipping_profiles(self):
+    def test_manifest_declares_the_dev_aliases_outside_shipping_profiles(self):
         with Path("Cargo.toml").open("rb") as manifest:
             features = check_boundaries.tomllib.load(manifest)["features"]
+        self.assertEqual(features["dev-2d"], [
+            "desktop-winit", "render-2d", "physics-2d", "nav-2d", "audio",
+            "presentation-ui", "asset-image-import", "shader-wesl",
+            "gpu-timestamps", "debug-hud", "save",
+        ])
         self.assertEqual(features["dev-3d"], [
-            "desktop-winit", "world-3d", "physics-3d", "nav-3d", "audio",
-            "presentation-ui", "shader-wesl", "gpu-timestamps", "debug-hud",
+            "desktop-winit", "world-3d", "physics-3d", "nav-bake", "audio",
+            "presentation-ui", "asset-image-import", "shader-wesl",
+            "gpu-timestamps", "debug-hud", "save",
         ])
         check_boundaries.check_shipping_profile_features(features)
 
     def test_rejects_direct_and_transitive_inclusions_in_each_shipping_profile(self):
-        for profile in ("default", "headless", "2d", "3d", "full-2d", "full-3d"):
-            for feature in ("dev-3d", "alias"):
-                with self.subTest(profile=profile, feature=feature):
-                    features = {profile: [feature], "alias": ["nested"], "nested": ["dev-3d"], "dev-3d": []}
-                    with self.assertRaisesRegex(SystemExit, rf"Shipping profile {profile} enables dev-3d$"):
-                        check_boundaries.check_shipping_profile_features(features)
+        for dev_profile in ("dev-2d", "dev-3d"):
+            for profile in ("default", "headless", "2d", "3d", "full-2d", "full-3d"):
+                for feature in (dev_profile, "alias"):
+                    with self.subTest(dev_profile=dev_profile, profile=profile, feature=feature):
+                        features = {
+                            profile: [feature],
+                            "alias": ["nested"],
+                            "nested": [dev_profile],
+                            dev_profile: [],
+                        }
+                        with self.assertRaisesRegex(SystemExit, rf"Shipping profile {profile} enables {dev_profile}$"):
+                            check_boundaries.check_shipping_profile_features(features)
 
     def test_ignores_dependency_features_and_unreachable_aliases(self):
         check_boundaries.check_shipping_profile_features({
-            "headless": ["dep:dev-3d", "dependency/dev-3d", "dependency?/dev-3d"],
-            "tools": ["dev-3d"],
+            "headless": ["dep:dev-2d", "dep:dev-3d", "dependency/dev-3d", "dependency?/dev-2d"],
+            "tools": ["dev-2d", "dev-3d"],
+            "dev-2d": [],
             "dev-3d": [],
         })
+
+
+class Dev2dGraphTests(unittest.TestCase):
+    runtime = {
+        "nara": "dev-2d",
+        "nara_render_2d": "sprite-render",
+        "nara_physics2d": "",
+        "nara_nav": "",
+        "nara_save": "",
+        "nara_asset": "image-import",
+        "nara_ui": "debug-hud,wgpu",
+        "nara_render_core": "debug-draw,gpu-timestamps,wgpu",
+        "nara_window": "winit",
+        "wesl": "",
+    }
+
+    @staticmethod
+    def tree(runtime):
+        return "\n".join(f"{name} v0.1.0|{features} (*)" for name, features in runtime.items())
+
+    def test_requests_all_targets_for_bans_and_normal_edges_for_runtime(self):
+        with patch.object(check_boundaries, "packages", return_value=self.runtime.keys()) as packages, \
+                patch.object(check_boundaries.subprocess, "check_output", return_value=self.tree(self.runtime)) as tree:
+            check_boundaries.check_dev_2d()
+        options = ("-p", "nara", "--no-default-features", "--features", "dev-2d")
+        packages.assert_called_once_with(*options, "--target", "all", edges="normal,build")
+        tree.assert_called_once_with(
+            ["cargo", "tree", "--locked", "--color=never", "--edges", "normal",
+             "--prefix", "none", "--format", "{p}|{f}", *options],
+            text=True,
+        )
 
 
 class Dev3dGraphTests(unittest.TestCase):
@@ -101,6 +145,9 @@ class Dev3dGraphTests(unittest.TestCase):
         "nara": "dev-3d",
         "nara_world_3d": "",
         "nara_physics3d": "",
+        "nara_nav": "nav-bake",
+        "nara_save": "",
+        "nara_asset": "image-import",
         "nara_ui": "debug-hud,wgpu",
         "nara_render_core": "debug-draw,gpu-timestamps,wgpu",
         "nara_window": "winit",

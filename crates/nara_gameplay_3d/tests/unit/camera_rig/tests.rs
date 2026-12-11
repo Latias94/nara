@@ -1001,7 +1001,7 @@ fn fly_and_orbit_share_a_window_grab_until_the_last_holder_releases() {
         Camera3d::default(),
         OrbitCamera3d {
             grab_cursor_on_drag: true,
-            input_seat: Some(SEAT.get()),
+            input_seat: Some(SEAT),
             ..Default::default()
         },
     ));

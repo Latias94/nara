@@ -115,7 +115,7 @@ pub mod prelude {
         ContactPair2d, Damping2d, Dominance2d, ExternalForce2d, ExternalForceAtPoint2d,
         ExternalImpulse2d, ExternalImpulseAtPoint2d, GravityScale2d, Joint2d, JointKind2d,
         LockedAxes2d, MassProperties2d, OneWayCollider2d, OneWayPassThrough2d, Physics2dPlugin,
-        Physics2dSet, PhysicsArea2d, PhysicsAreaEvent2d, PhysicsAreaOverrideMode, PhysicsError,
+        Physics2dSet, PhysicsArea2d, PhysicsAreaEvent2d, PhysicsAreaOverrideMode,
         PhysicsInterpolation, PhysicsInterpolationSettings, PhysicsMaterial2d, PhysicsPose2d,
         PhysicsQueryFilter2d, PhysicsWorld2d, PlatformerAutostep, PlatformerCharacter,
         PlatformerConfig, PlatformerJumpTimers, PlatformerMovement, PointGravity2d,

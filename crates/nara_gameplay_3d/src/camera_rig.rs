@@ -9,12 +9,12 @@ mod virtual_camera;
 
 pub use fly::{FlyCamera3d, FlyCameraCommand3d};
 pub use nara_render_data::{CameraShake3d, OrbitCamera3d, SpringArm3d, SpringArmSweep3d};
-pub use orbit::{OrbitCamera3dExt, OrbitCameraState3d};
+pub use orbit::OrbitCameraState3d;
 pub use shake::CameraShake3dState;
 use spring_arm::ArmGoal;
 #[cfg(feature = "physics")]
 pub use spring_arm::SpringArmCollision3d;
-pub use spring_arm::{SpringArm3dExt, SpringArmState3d};
+pub use spring_arm::SpringArmState3d;
 use virtual_camera::{
     CameraBlendTiming3d, advance_brains, discard_brain_timing, publish_brain_poses, rebase_brain,
     rebase_brain_poses, restore_brain_poses,

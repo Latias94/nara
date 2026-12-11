@@ -1,5 +1,5 @@
 use nara_asset::AssetProductRef;
-use nara_core::{Color, EntityUuid, Vec3, Vec4};
+use nara_core::{Color, EntityUuid, InputSeatId, Vec3, Vec4};
 use nara_ecs::Component;
 use nara_reflect::{ComponentCodecError, Schema, SchemaValue};
 use nara_scene::spatial::Transform3d;
@@ -241,8 +241,8 @@ impl LodSettings3d {
 )]
 #[require(Transform3d)]
 pub struct OrbitCamera3d {
-    /// Input seat index. `None` disables stock controls.
-    pub input_seat: Option<u32>,
+    /// Input seat. `None` disables stock controls.
+    pub input_seat: Option<InputSeatId>,
     /// Scene-local target. If unset, the rig orbits `focus` in world space.
     pub target: Option<EntityUuid>,
     pub focus: Vec3,
@@ -264,7 +264,7 @@ pub struct OrbitCamera3d {
 impl Default for OrbitCamera3d {
     fn default() -> Self {
         Self {
-            input_seat: Some(0),
+            input_seat: Some(InputSeatId::PRIMARY),
             target: None,
             focus: Vec3::ZERO,
             yaw: 0.0,
@@ -300,6 +300,19 @@ impl OrbitCamera3d {
         }
         Ok(())
     }
+    #[must_use]
+    pub const fn with_input_seat(mut self, input_seat: Option<InputSeatId>) -> Self {
+        self.input_seat = input_seat;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_distance_range(mut self, min: f32, max: f32) -> Self {
+        self.min_distance = min;
+        self.max_distance = max;
+        self
+    }
+
     #[must_use]
     pub const fn with_target(mut self, target: Option<EntityUuid>) -> Self {
         self.target = target;
@@ -472,6 +485,18 @@ impl SpringArm3d {
     #[must_use]
     pub const fn with_max_lag_distance(mut self, max_lag_distance: Option<f32>) -> Self {
         self.max_lag_distance = max_lag_distance;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_offset(mut self, offset: Vec3) -> Self {
+        self.offset = offset;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_collision(mut self, sweep: SpringArmSweep3d) -> Self {
+        self.collision = Some(sweep);
         self
     }
 }

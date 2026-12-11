@@ -13,8 +13,8 @@ use nara_asset::{
     AssetProductRef, AssetRef, AssetReferenceDemand, ImportedProductId, StableAssetId,
 };
 use nara_core::{
-    Aabb3d, Affine3A, AssetId, BoundingSphere, CollisionLayerMask, Color, EntityUuid, IVec3, Mat3,
-    Mat4, Quat, Ray3d, RenderLayerMask, UVec3, Vec2, Vec3, Vec4,
+    Aabb3d, Affine3A, AssetId, BoundingSphere, CollisionLayerMask, Color, EntityUuid, IVec3,
+    InputSeatId, Mat3, Mat4, Quat, Ray3d, RenderLayerMask, UVec3, Vec2, Vec3, Vec4,
 };
 use serde::{
     Deserialize, Deserializer, Serialize, Serializer,
@@ -270,6 +270,25 @@ impl PostcardField for CollisionLayerMask {
         let value = crate::ComponentValue::U64(raw);
         <Self as crate::SchemaValue>::decode((&value).into(), "<bitmask>")
             .map_err(serde::de::Error::custom)
+    }
+}
+
+impl PostcardField for InputSeatId {
+    fn write<S: Serializer>(
+        &self,
+        serializer: S,
+        depth: usize,
+        budget: &mut PostcardElementBudget,
+    ) -> Result<S::Ok, S::Error> {
+        self.get().write(serializer, depth, budget)
+    }
+
+    fn read<'de, D: Deserializer<'de>>(
+        deserializer: D,
+        depth: usize,
+        budget: &mut PostcardElementBudget,
+    ) -> Result<Self, D::Error> {
+        u32::read(deserializer, depth, budget).map(Self::new)
     }
 }
 

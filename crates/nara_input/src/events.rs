@@ -1,3 +1,4 @@
+pub use nara_core::InputSeatId;
 use nara_core::Vec2;
 use nara_ecs::{Resource, bevy_ecs::message::Message};
 
@@ -28,8 +29,6 @@ macro_rules! input_id {
 
 input_id!(/// A window identifier supplied by the native host or a headless producer.
           InputWindowId(u64), UNSPECIFIED);
-input_id!(/// A local player or UI seat.
-          InputSeatId(u32), PRIMARY);
 input_id!(/// A pointer slot within a window and seat.
           InputPointerId(u32), PRIMARY);
 

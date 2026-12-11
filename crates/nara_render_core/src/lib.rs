@@ -34,8 +34,7 @@ mod world_pointer;
 
 /// Common render settings, fullscreen effects, and scene controls.
 pub mod prelude {
-    #[cfg(feature = "runtime")]
-    pub use crate::WorldPointer;
+    pub use crate::RenderTarget;
     #[cfg(all(feature = "wgpu", not(target_family = "wasm")))]
     pub use crate::gpu::OffscreenRunner;
     #[cfg(feature = "wgpu")]
@@ -47,6 +46,8 @@ pub mod prelude {
     pub use crate::scene3d::{
         DepthOfFieldSettings, MotionBlurSettings, SsrSettings, StandardMaterial, TaaSettings,
     };
+    #[cfg(feature = "runtime")]
+    pub use crate::{ClearColor, RenderPlugin, WorldPointer};
     #[cfg(feature = "scene-3d")]
     pub use nara_asset::model::{Material3dAsset, Material3dDescriptor};
 }

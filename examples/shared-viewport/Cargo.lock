@@ -2972,8 +2972,10 @@ name = "nara_app"
 version = "0.1.0"
 dependencies = [
  "bevy_platform",
+ "nara_core",
  "nara_ecs",
  "thiserror 2.0.21",
+ "tracing",
 ]
 
 [[package]]
@@ -3003,6 +3005,7 @@ dependencies = [
  "nara_asset",
  "nara_core",
  "nara_reflect",
+ "serde",
  "thiserror 2.0.21",
 ]
 

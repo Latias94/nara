@@ -24,27 +24,6 @@ struct ArmState {
     distance: f32,
 }
 
-/// Code-first builders for the spring arm's sweep and rest offset.
-pub trait SpringArm3dExt {
-    #[must_use]
-    fn with_collision(self, sweep: SpringArmSweep3d) -> Self;
-
-    #[must_use]
-    fn with_offset(self, offset: Vec3) -> Self;
-}
-
-impl SpringArm3dExt for SpringArm3d {
-    fn with_collision(mut self, sweep: SpringArmSweep3d) -> Self {
-        self.collision = Some(sweep);
-        self
-    }
-
-    fn with_offset(mut self, offset: Vec3) -> Self {
-        self.offset = offset;
-        self
-    }
-}
-
 pub(super) struct ArmGoal {
     pub target: Entity,
     pub pivot: Vec3,

@@ -140,7 +140,9 @@ fn interactive() -> DemoResult {
     app.add_plugins(
         DefaultPlugins::new(format!("{TITLE}   |   {CONTROLS}"))
             .with_window_size(1280, 720)
-            .without_gamepad(),
+            .without_gamepad()
+            .build()
+            .disable_id(TiledNavMesh3dPlugin::declaration().id),
     )?;
     println!("{TITLE}\n{CONTROLS}");
     setup(&mut app, RenderTarget::PrimaryWindow, false)?;

@@ -18,9 +18,7 @@ use nara_render_core::{
     },
 };
 use nara_scene::spatial::{GlobalTransform3d, Transform3d};
-use nara_world_3d::{
-    CloudWind3d, VolumetricClouds3d, VolumetricGodrays3d, install_world_3d_features,
-};
+use nara_world_3d::{VolumetricClouds3d, VolumetricGodrays3d, install_world_3d_features};
 
 const VIEW_WIDTH: usize = 96;
 const HEIGHT: usize = 80;
@@ -369,9 +367,10 @@ fn spatial_wind_warps_clouds_cloud_shadows_and_dust_at_fixed_mean_flow() {
         }
     }
 
-    world.entity_mut(clouds).insert(CloudWind3d {
-        use_world_wind: false,
-    });
+    world
+        .get_mut::<VolumetricClouds3d>(clouds)
+        .unwrap()
+        .use_world_wind = false;
     world
         .query::<&mut VolumetricGodrays3d>()
         .single_mut(&mut world)

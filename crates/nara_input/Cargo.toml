@@ -46,5 +46,5 @@ gamepad = [
     "dep:wasm-bindgen",
     "dep:web-sys",
 ]
-serde = ["dep:serde"]
+serde = ["dep:serde", "nara_core/serde"]
 replay = ["dep:blake3", "dep:thiserror"]

@@ -168,20 +168,10 @@ pub mod prelude {
     #[cfg(feature = "debug-draw")]
     pub use crate::debug_draw::{self, DebugDraw2d, DebugDraw3d, DebugDrawPlugin};
     pub use crate::{DefaultPlugins, MinimalPlugins};
-    #[cfg(feature = "scene-cooked")]
-    pub use nara_animation::timeline::{
-        TimelineActivationEvent, TimelineAsset, TimelineAudioCueEvent, TimelineBindings,
-        TimelineCameraCutEvent, TimelineClock, TimelineFinished, TimelineLoopMode,
-        TimelinePlaybackState, TimelinePlayer, TimelinePlugin, TimelineSignalEvent,
-        TimelineUpdateSet,
-    };
     #[cfg(any(feature = "scene-cooked", feature = "render-3d"))]
-    pub use nara_animation::{
-        AnimationClock, AnimationPlayer, AnimationPlugin, Easing, KeyframeValue,
-        PropertyAnimationClip, Tween2d, Tween3d, TweenFinished, TweenPlugin, TweenRepeat,
-        TweenSequence, Tweens,
-        graph::{AnimationEvent, AnimationGraph, AnimationGraphPlayer, RootMotion3d},
-    };
+    pub use nara_animation::prelude::*;
+    #[cfg(feature = "scene-cooked")]
+    pub use nara_animation::timeline::TimelineUpdateSet;
     pub use nara_app::{
         AddPluginsError, App, AppExit, AppExitRequests, AppRunError, CoreStage,
         CoreStage::{
@@ -201,182 +191,39 @@ pub mod prelude {
     pub use nara_asset::image::{
         AddressMode, AnisotropyClamp, FilterMode, MipmapFilterMode, SamplerDescriptor,
     };
+    pub use nara_asset::prelude::*;
     pub use nara_asset::{
-        Asset, AssetAppExt, AssetDependencyEdge, AssetDependencyGraph, AssetDependencyKind,
-        AssetHandleId, AssetLease, AssetServer, Assets, Handle, RuntimeAssetSource,
-        export_mesh_to_glb, export_scene_to_glb, load_asset_sync,
+        AssetDependencyEdge, AssetDependencyGraph, AssetDependencyKind, AssetHandleId, AssetLease,
+        export_mesh_to_glb, export_scene_to_glb,
     };
     #[cfg(feature = "audio")]
-    pub use nara_audio::{
-        AttenuationModel, AudioAttenuation, AudioBusId, AudioClip, AudioClipBank, AudioClipSource,
-        AudioClockMode, AudioCone3d, AudioDopplerSettings, AudioFinished, AudioListener,
-        AudioListener3d, AudioMixAsset, AudioMixer, AudioOcclusion, AudioOcclusion3d,
-        AudioPlayback, AudioPlayer, AudioReverbZone3d, AudioSendId, AudioStream,
-        AudioStreamPlayback, AudioStreamPlayer, AudioStreamSettings, AudioVelocity3d, BusDucking,
-        BusEffectConfig, LookaheadLimiterSettings, OneShotOptions, ReverbSendConfig, SpatialAudio,
-        SpatialAudio3d, StreamPlayback, builtin_audio_schemas,
-    };
+    pub use nara_audio::{builtin_audio_schemas, prelude::*};
     #[cfg(feature = "scene-3d")]
-    pub use nara_core::{Aabb3d, BoundingSphere, Quat, Ray3d, spline::Spline3d};
+    pub use nara_core::{Aabb3d, BoundingSphere, Mat4, Quat, Ray3d, spline::Spline3d};
     pub use nara_core::{
-        AssetId, Color, DeterministicRng, RenderLayerMask, Stopwatch, Timer, TimerMode, Vec2, Vec3,
-        spline::Spline2d,
+        AssetId, Color, DeterministicRng, InputSeatId, RenderLayerMask, Stopwatch, Timer,
+        TimerMode, Vec2, Vec3, Vec4, spline::Spline2d,
     };
-    pub use nara_ecs::{
-        Bundle, Commands, Component, Entity, Query, Res, ResMut, Resource, SystemParam, World,
-    };
-    #[cfg(all(
-        feature = "render-3d",
-        feature = "runtime-input",
-        feature = "physics-3d"
-    ))]
-    pub use nara_gameplay_3d::SpringArmCollision3d;
+    pub use nara_ecs::prelude::*;
     #[cfg(feature = "render-3d")]
-    pub use nara_gameplay_3d::{
-        AnimationRetarget3d, AnimationRetargetMap, AnimationRetargetPlugin, BoneRetargetRule,
-        BoneSocket, BoneSocketTarget, FabrikIk3d, HumanoidBone, IkPole3d, LookAtIk3d,
-        PosePostProcessPlugin, PosePostProcessSet, SpringBone3d, SpringCollider3d, TwoBoneIk3d,
-    };
-    #[cfg(all(feature = "render-3d", feature = "physics-3d", feature = "audio"))]
-    pub use nara_gameplay_3d::{AudioOcclusion3dPlugin, AudioOcclusionProbe3d};
-    #[cfg(all(feature = "render-3d", feature = "runtime-input"))]
-    pub use nara_gameplay_3d::{
-        CameraBrain3d, CameraRig3dPlugin, CameraShake3dState, CameraTarget3d, FlyCamera3d,
-        OrbitCameraState3d, Pickable3d, PointerPickEvent3d, RayPick3d, RayPick3dPlugin,
-        SpringArmState3d, VirtualCamera3d,
-    };
-    #[cfg(all(feature = "render-3d", feature = "physics-3d"))]
-    pub use nara_gameplay_3d::{
-        PhysicalBone3d, PhysicalBoneJoint3d, PhysicalBoneShape3d, Ragdoll3d, Ragdoll3dPlugin,
-        RagdollMode,
-    };
+    pub use nara_gameplay_3d::prelude::*;
+    #[cfg(feature = "runtime-input")]
+    pub use nara_input::prelude::*;
     #[cfg(feature = "replay")]
     pub use nara_input::replay::{
         FixedInput, FixedInputReplay, FixedInputReplayPlugin, ReplayError, ReplayLog,
     };
-    #[cfg(feature = "runtime-input")]
-    pub use nara_input::{
-        ActionBinding, ActionBuffer, ActionContext, ActionId, ActionMap, ActionMapBuilder,
-        ActionMaps, ActionState, ActionTrigger, ActiveInputDevice, Axis2dBinding, AxisDirection,
-        ButtonInput, DeadZoneShape, DeviceCalibrationKey, DeviceCalibrationProfile,
-        DeviceCalibrations, GamepadAxis, GamepadButton, GamepadInput, GamepadInputKind,
-        GamepadLayout, GamepadRumble, ImeEvent, ImeEventKind, InputBinding, InputCapture,
-        InputCaptureResult, InputDeviceKind, InputSeatId, KeyCode, MouseAxis, MouseButton,
-        MouseWheel, MouseWheelUnit, PointerCalibration, PointerState, RadialDeadZone, RebindPolicy,
-        StickCalibration, StickCalibrationSession, TextInput, TouchInput, TouchPhase,
-        TriggerCalibration,
-    };
-    #[cfg(feature = "nav-3d")]
-    pub use nara_nav::{
-        DirtyNavTiles, Nav3dPlugin, NavAgent3d, NavMeshAsset, NavMeshQuery, NavMeshTile3d,
-        NavObstacle3d, NavObstacleShape3d, NavPath3d, NavPathResult, NavRaycastHit, NavTileBaker,
-        NavTileConfig, NavTileCoord, OffMeshLink3d, TiledNavMesh3d, TiledNavMesh3dPlugin,
-    };
-    #[cfg(feature = "nav-2d")]
-    pub use nara_nav::{
-        Nav2dPlugin, Nav2dUpdateSet, NavAgent2d, NavMesh2dAsset, NavMesh2dQuery, NavObstacle2d,
-        NavPath2d, NavPath2dResult, NavRaycastHit2d, OffMeshLink2d,
-    };
     #[cfg(any(feature = "nav-2d", feature = "nav-3d"))]
-    pub use nara_nav::{NavAreaId, NavAreaMask, NavMeshDimension, NavQueryFilter};
+    pub use nara_nav::prelude::*;
     #[cfg(feature = "physics-2d")]
-    pub use nara_physics2d::{
-        Buoyancy2d, Ccd2d, CharacterMotor2d, CharacterMovement2d, CharacterState2d, Collider2d,
-        ColliderShape2d, CollisionEvent, CollisionGroups2d, CollisionLayerMask, CompoundBox2d,
-        CompoundCollider2d, ContactEvent2d, ContactForceEvent2d, ContactPair2d, Damping2d,
-        Dominance2d, ExternalForce2d, ExternalForceAtPoint2d, ExternalImpulse2d,
-        ExternalImpulseAtPoint2d, GravityScale2d, Joint2d, JointKind2d, LockedAxes2d,
-        MassProperties2d, OneWayCollider2d, OneWayPassThrough2d, Physics2dPlugin, Physics2dSet,
-        PhysicsArea2d, PhysicsAreaEvent2d, PhysicsAreaOverrideMode, PhysicsInterpolation,
-        PhysicsInterpolationSettings, PhysicsMaterial2d, PhysicsPose2d, PhysicsQueryFilter2d,
-        PhysicsWorld2d, PlatformerAutostep, PlatformerCharacter, PlatformerConfig,
-        PlatformerJumpTimers, PlatformerMovement, PointGravity2d, PointProjection2d, RigidBody2d,
-        Sensor2d, SensorEvent, Teleport2d, TopDownCharacter, Velocity2d, builtin_physics2d_schemas,
-    };
+    pub use nara_physics2d::{builtin_physics2d_schemas, prelude::*};
     #[cfg(feature = "physics-3d")]
-    pub use nara_physics3d::{
-        Buoyancy3d, Ccd3d, CharacterAutostep3d, CharacterConfig3d, CharacterController3d,
-        CharacterJumpTimers3d, CharacterMotor3d, CharacterMovement3d, CharacterState3d, Collider3d,
-        ColliderGeometry3d, ColliderMesh3d, ColliderOffset3d, CollisionGroups3d,
-        CompoundCollider3d, ContactEvent3d, ContactForceEvent3d, ContactPair3d, Damping3d,
-        Dominance3d, ExternalForce3d, ExternalForceAtPoint3d, ExternalImpulse3d,
-        ExternalImpulseAtPoint3d, GravityScale3d, Joint3d, JointKind3d, JointMotor3d, LockedAxes3d,
-        MassProperties3d, Physics3dPlugin, Physics3dSet, PhysicsArea3d, PhysicsAreaEvent3d,
-        PhysicsMaterial3d, PhysicsPose3d, PhysicsQueryFilter3d, PhysicsWorld3d, PointGravity3d,
-        PointProjection3d, RaycastVehicle3d, RigidBody3d, Sensor3d, Sleeping3d, StepForce3d,
-        Teleport3d, VehicleInput3d, VehicleWheel3d, VehicleWheelState3d, Velocity3d,
-        builtin_physics3d_schemas,
-    };
-    #[cfg(all(feature = "physics-3d", not(feature = "physics-2d")))]
-    pub use nara_physics3d::{
-        CollisionEvent, CollisionLayerMask, PhysicsAreaOverrideMode, PhysicsInterpolation,
-        PhysicsInterpolationSettings, SensorEvent,
-    };
-    pub use nara_reflect::{RegisterSchema, Schema, SchemaValue};
+    pub use nara_physics3d::{builtin_physics3d_schemas, prelude::*};
+    pub use nara_reflect::{RegisterSchema, Schema, SchemaValue, prelude::*};
     #[cfg(feature = "runtime-2d")]
-    pub use nara_render_2d::{
-        Bone2d, Camera2d, Camera2dPlugin, CanvasBlendMode2d, CanvasGroup2d, ClipMask2d,
-        GpuParticleEmitter2d, GpuParticleSpawnShape2d, MeshSkin2d, MultiMesh2d,
-        MultiMesh2dInstance, MultiMesh2dInstances, Pickable2d, PointerPickEvent2d, RayPick2d,
-        RayPick2dPlugin, Skeleton2d, SkeletonEntity2d, SkinWeight2d,
-        animation::{SpriteAnimationEvent, SpriteAnimationSet, SpriteAnimator},
-        camera::{
-            CameraBounds2d, CameraBrain2d, CameraFraming2d, CameraRig2d, CameraRig2dPlugin,
-            CameraShake2d, CameraShake2dState, CameraTarget2d, CameraTargetGroup2d,
-            CameraTracking2d, ParallaxLayer2d, VirtualCamera2d,
-        },
-        mesh2d::{Mesh2d, Mesh2dAsset, Mesh2dPlugin, Mesh2dSource, Mesh2dVertex},
-        particles::{
-            EmissionShape2d, ParticleClock2d, ParticleEmitter2d, ParticleEmitterConfig,
-            ParticleEmitterState2d, ParticlePlugin,
-        },
-        pick_2d,
-        sprite::{Sprite, SpriteAnchor, SpriteMaterial, TextureRegion},
-        tilemap::{
-            TileAtlasLayout, TileAutotileRule, TileCell, TileCoord, TileDefinition, TileIndex,
-            TileLayer, TileNeighborMatch, TileRuleCandidate, TileRuleNeighbors, TileSet,
-            TileSetAsset, TileTerrain, TileTerrainId, Tilemap,
-        },
-    };
-    #[cfg(feature = "presentation-2d")]
-    pub use nara_render_2d::{
-        Trail2d, Trail2dState,
-        lighting::{
-            LightOccluder2d, Lighting2d, LightingDefaults2d, PointLight2d, SpotLight2d, Unlit2d,
-        },
-    };
-    #[cfg(all(feature = "runtime-2d", feature = "scene-cooked"))]
-    pub use nara_render_2d::{
-        mesh2d::Mesh2dSourceHydrationPlugin, sprite::SpriteSourceHydrationPlugin,
-    };
+    pub use nara_render_2d::prelude::*;
     #[cfg(feature = "render-3d")]
-    pub use nara_render_3d::vfx::{
-        Billboard3d, BillboardAlignment3d, Decal3d, DecalCoverage3d, DecalMaterial3d,
-        EmissionShape3d, GpuParticleEmitter3d, GpuParticleSpawnShape3d, LifetimeCurve,
-        NotDecalReceiver, ParticleEmitter3d, ParticleSettings3d, ParticleShape3d, Ribbon3d,
-        Trail3d, TrailSettings3d, VfxBlend3d, VfxBlendMode,
-    };
-    #[cfg(feature = "render-3d")]
-    pub use nara_render_3d::{
-        AmbientLight, AreaLight3d, AtmosphericSky3d, AutoExposure3d, BaseColorRenderImage,
-        CLOUD_SHADOW_LABEL, Camera3d, CameraCut3d, CameraShading3d, CameraShake3d,
-        CloudShadowProjection, DayNightCycle3d, DayNightMoonLight, DayNightSample,
-        DayNightSunLight, DepthOfFieldPass, DepthOfFieldSettings, DirectionalLight, EnvironmentMap,
-        EnvironmentSettings3d, Fog3d, FogMode3d, GtaoSettings, IrradianceProbe3d, IrradianceSh3d,
-        LightCookie3d, Lightmap3d, LightmapAtlas3d, LightmapUvRect, LightmapUvSet, LodGroup3d,
-        LodGroup3dHandles, LodLevel3d, LodLevel3dHandles, LodState, Material3d, Material3dOptions,
-        MaterialInstanceData3d, MaterialLayoutTier, Mesh3d, MeshColliderMode, MeshSkin3d,
-        ModelAnimations, ModelInstance3d, ModelScene3d, ModelSceneOverrides, MorphTargetNames3d,
-        MotionBlurPass, MotionBlurSettings, MotionVectors3d, MsaaSamples, MultiMesh3d,
-        MultiMesh3dInstance, MultiMesh3dInstances, NotShadowCaster, NotShadowReceiver,
-        OrbitCamera3d, Outline3d, PointLight, ProceduralSky, Projection3d, ReflectionCapture3d,
-        ReflectionCaptureMode, ReflectionProbe3d, Render3dPlugin, Render3dShared, RenderFeature3d,
-        RenderFeature3dCascades, RenderFeature3dLighting, RenderFeature3dPrepare,
-        RenderFeature3dStage, RenderFeature3dView, ShadowBias3d, ShadowConfig3d, SkinnedMesh,
-        Skybox, SpotLight, SpringArm3d, SpringArmSweep3d, SsrPass, SsrSettings, StandardMaterial,
-        TaaPass, TaaSettings, TemporalJitter3d, ViewTemporalContext, WorldWind3d, WorldWind3dView,
-        WorldWindState3d,
-    };
+    pub use nara_render_3d::prelude::*;
     #[cfg(any(
         feature = "runtime-2d",
         feature = "render-3d",
@@ -389,13 +236,19 @@ pub mod prelude {
     pub use nara_render_core::material::MaterialParameters;
     #[cfg(any(
         feature = "runtime-2d",
+        feature = "render-3d",
+        feature = "presentation-ui",
+        feature = "render-wgpu"
+    ))]
+    pub use nara_render_core::prelude::*;
+    #[cfg(any(
+        feature = "runtime-2d",
         feature = "presentation-ui",
         feature = "render-wgpu"
     ))]
     pub use nara_render_core::{
-        ClearColor, Extent2d, NormalizedViewport, PostProcessMode, RenderImage2d,
-        RenderImagePacket, RenderImageTargets, RenderPlugin, RenderTarget, RenderTargetDependency,
-        ViewLoadOp, WorldCanvas, WorldPointer,
+        Extent2d, NormalizedViewport, PostProcessMode, RenderImage2d, RenderImagePacket,
+        RenderImageTargets, RenderTargetDependency, ViewLoadOp, WorldCanvas, WorldPointer,
     };
     #[cfg(any(
         feature = "runtime-2d",
@@ -409,30 +262,30 @@ pub mod prelude {
     pub use nara_render_data::{
         RENDER_DATA_PLUGIN_ID, RenderDataPlugin, register_render_data_schemas,
     };
-    pub use nara_scene::spatial::{
-        ChildOf, Children, GlobalTransform2d, InheritedVisibility, SpatialPlugin, SpatialSet,
-        Transform2d, Visibility,
-    };
-    pub use nara_scene::{DespawnAfter, Name, Tags};
+    #[cfg(feature = "save")]
+    pub use nara_scene::save::prelude::*;
     #[cfg(feature = "scene-3d")]
     pub use nara_scene::{
         FloatingOrigin3d, FloatingOriginSettings3d, WorldOriginOffset3d, WorldOriginRebase,
         WorldOriginRebaseEvent, WorldOriginRebaseSet,
-        spatial::{
-            Frustum, GlobalTransform3d, MorphWeights3d, Spatial3dPlugin, Transform3d,
-            ViewVisibility,
-        },
+        spatial::{Frustum, MorphWeights3d, ViewVisibility},
     };
     #[cfg(feature = "scene-cooked")]
     pub use nara_scene::{
-        PrefabAsset, PrefabAssetLoader, PrefabCommandsExt, PrefabInstantiateOptions, PrefabMember,
-        PrefabOrigin, PrefabParentUnloadPolicy, PrefabReady, PrefabSpawnOutcome,
-        RegisterSceneComponent, SceneAsset, SceneEvent, SceneInstanceId, SceneInstantiateOptions,
-        SceneLoadProgress, SceneLoadState, SceneManager, SceneMember, ScenePlugin, ScenePreloadId,
-        SceneRegistry, SceneTransition, SceneTransitionClock, SceneTransitionEvent,
-        SceneTransitionKind, SceneTransitionPhase, SceneTransitionRequest,
+        PrefabAssetLoader, PrefabCommandsExt, PrefabInstantiateOptions, PrefabMember, PrefabOrigin,
+        PrefabParentUnloadPolicy, PrefabReady, PrefabSpawnOutcome, SceneInstantiateOptions,
+        SceneLoadProgress, SceneLoadState, ScenePreloadId, SceneRegistry, SceneTransition,
+        SceneTransitionClock, SceneTransitionEvent, SceneTransitionKind, SceneTransitionPhase,
+        SceneTransitionRequest,
+        components::{AnimationSource, SpriteAnimatorSource, TilemapSource},
         instantiate_prefab_asset_sync, instantiate_prefab_sync, instantiate_scene_asset_sync,
-        instantiate_scene_sync, switch_scene_asset_sync, switch_scene_sync,
+        instantiate_scene_sync,
+        loc::{LocaleChanged, LocaleId, Localization, LocalizationCatalog, LocalizationPlugin},
+        switch_scene_asset_sync,
+        table::{
+            DataTableAsset, DataTablePlugin, DataTableRegistry, DataTableReloaded, TableKey,
+            TableRow, TypedDataTable,
+        },
     };
     #[cfg(all(feature = "scene-3d", feature = "scene-cooked"))]
     pub use nara_scene::{
@@ -440,19 +293,15 @@ pub mod prelude {
         WorldPartitionCellSource, WorldPartitionGrid, WorldPartitionGridSource,
         WorldPartitionPlugin, WorldPartitionState,
     };
-    #[cfg(feature = "scene-cooked")]
     pub use nara_scene::{
-        components::{AnimationSource, SpriteAnimatorSource, TilemapSource},
-        loc::{LocaleChanged, LocaleId, Localization, LocalizationCatalog, LocalizationPlugin},
-        table::{
-            DataTableAsset, DataTablePlugin, DataTableRegistry, DataTableReloaded, TableKey,
-            TableRow, TypedDataTable,
-        },
+        prelude::*,
+        spatial::{InheritedVisibility, SpatialSet},
     };
     #[cfg(all(
         feature = "runtime-ui",
         not(any(
             feature = "runtime-2d",
+            feature = "render-3d",
             feature = "presentation-ui",
             feature = "render-wgpu"
         ))
@@ -474,13 +323,5 @@ pub mod prelude {
         WindowSafeAreaInsets,
     };
     #[cfg(feature = "world-3d")]
-    pub use nara_world_3d::{
-        FogVolume3d, FoliageField3d, FoliageField3dSource, GeneratedTreeLods, Heightfield3dAsset,
-        Heightfield3dLoader, InteractorShape3d, OceanSpectrumConfig, ProceduralTree3d, Terrain3d,
-        Terrain3dSource, TerrainLayer3d, TreeGenerationError, TreeParams, TreePreset,
-        VolumetricClouds3d, VolumetricFog3d, VolumetricGodrays3d, Water3d, WaterPlanarReflections,
-        WaterSurfaceSample, WaterWaveModel, World3dPlugin, WorldInteractor3d,
-    };
-    #[cfg(all(feature = "world-3d", feature = "physics-3d"))]
-    pub use nara_world_3d::{TerrainCollider3d, WaterFloater3d};
+    pub use nara_world_3d::{Heightfield3dLoader, prelude::*};
 }

@@ -8,11 +8,24 @@ mod native {
     #[test]
     fn default_plugins_run_a_fixed_tick() {
         let mut app = App::new();
-        app.add_plugins(DefaultPlugins::new("Runtime profile"))
-            .unwrap();
+        app.add_plugins(DefaultPlugins::headless()).unwrap();
         let outcome = app.step_fixed(FixedTime::DEFAULT_TIMESTEP).unwrap();
         assert_eq!(outcome.exit, None);
         assert_eq!(app.world().resource::<FixedTime>().tick(), 1);
+    }
+
+    #[cfg(not(all(feature = "desktop-winit", feature = "render-wgpu")))]
+    #[test]
+    fn default_plugins_new_requires_window_and_render_features() {
+        let mut app = App::new();
+        let error = app
+            .add_plugins(DefaultPlugins::new("Runtime profile"))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("desktop-winit") && error.contains("DefaultPlugins::headless()"),
+            "unexpected error: {error}"
+        );
     }
 
     #[cfg(any(feature = "full-2d", feature = "full-3d"))]
@@ -86,8 +99,7 @@ mod native {
         source.insert(&asset_id_path(scene), bytes).unwrap();
 
         let mut app = App::new();
-        app.add_plugins(DefaultPlugins::new("Cooked scene"))
-            .unwrap();
+        app.add_plugins(DefaultPlugins::headless()).unwrap();
         app.set_asset_source(RuntimeAssetSource::from_memory_with_kinds(
             RuntimeAssetMode::Cooked,
             source,

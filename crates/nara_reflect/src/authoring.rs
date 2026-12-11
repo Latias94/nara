@@ -5,7 +5,7 @@ mod math;
 use std::collections::{BTreeMap, BTreeSet};
 
 use nara_asset::{AssetProductRef, AssetRef};
-use nara_core::{AssetId, CollisionLayerMask, Color, EntityUuid, RenderLayerMask};
+use nara_core::{AssetId, CollisionLayerMask, Color, EntityUuid, InputSeatId, RenderLayerMask};
 use nara_ecs::Component;
 
 use crate::{
@@ -617,6 +617,20 @@ impl SchemaValue for CollisionLayerMask {
 
     fn encode(&self) -> Result<ComponentValue, ComponentCodecError> {
         Ok(ComponentValue::U64(u64::from(self.0)))
+    }
+}
+
+impl SchemaValue for InputSeatId {
+    fn value_shape() -> Result<ComponentValueShape, ComponentCodecError> {
+        u32::value_shape()
+    }
+
+    fn decode(value: ComponentValueRef<'_>, field: &str) -> Result<Self, ComponentCodecError> {
+        u32::decode(value, field).map(Self::new)
+    }
+
+    fn encode(&self) -> Result<ComponentValue, ComponentCodecError> {
+        self.get().encode()
     }
 }
 

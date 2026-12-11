@@ -32,6 +32,25 @@ pub use source::{SourceUniverseId, SourceUniverseIdError};
 pub use time::{Stopwatch, Timer, TimerMode};
 pub use viewport::{Extent2d, ViewMapping3d, ViewportRect, orthographic_half_extents};
 
+/// A local player or UI input seat.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct InputSeatId(u32);
+
+impl InputSeatId {
+    pub const PRIMARY: Self = Self(0);
+
+    #[must_use]
+    pub const fn new(value: u32) -> Self {
+        Self(value)
+    }
+
+    #[must_use]
+    pub const fn get(self) -> u32 {
+        self.0
+    }
+}
+
 /// Linear-sRGB RGB channels with linear, unassociated alpha.
 ///
 /// RGB uses sRGB/Rec.709 primaries and a linear transfer function. Use [`Self::srgb`] or

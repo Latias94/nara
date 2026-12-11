@@ -31,6 +31,8 @@ impl PluginGroup for MinimalPlugins {
 pub struct DefaultPlugins {
     #[cfg(all(feature = "desktop-winit", feature = "render-wgpu"))]
     window: Option<nara_window::Window>,
+    #[cfg(not(all(feature = "desktop-winit", feature = "render-wgpu")))]
+    window_requested: bool,
     gamepad: gamepad_slot::Slot,
 }
 
@@ -41,13 +43,17 @@ impl Default for DefaultPlugins {
 }
 
 impl DefaultPlugins {
-    /// Uses a Winit window or browser canvas when Winit and WGPU are enabled.
+    /// Opens a Winit window or browser canvas. Requires both `desktop-winit` and `render-wgpu`
+    /// features; otherwise `App::add_plugins` returns an actionable configuration error instead
+    /// of silently running headless.
     pub fn new(title: impl Into<String>) -> Self {
         #[cfg(not(all(feature = "desktop-winit", feature = "render-wgpu")))]
         let _ = title;
         Self {
             #[cfg(all(feature = "desktop-winit", feature = "render-wgpu"))]
             window: Some(nara_window::Window::new(title, Default::default())),
+            #[cfg(not(all(feature = "desktop-winit", feature = "render-wgpu")))]
+            window_requested: true,
             gamepad: gamepad_slot::Slot::default_window(),
         }
     }
@@ -57,6 +63,8 @@ impl DefaultPlugins {
         Self {
             #[cfg(all(feature = "desktop-winit", feature = "render-wgpu"))]
             window: None,
+            #[cfg(not(all(feature = "desktop-winit", feature = "render-wgpu")))]
+            window_requested: false,
             gamepad: gamepad_slot::Slot::none(),
         }
     }
@@ -117,6 +125,8 @@ impl PluginGroup for DefaultPlugins {
             .add_default::<nara_animation::TweenPlugin>();
         #[cfg(feature = "runtime-2d")]
         let plugins = plugins
+            .add_default::<nara_render_2d::Camera2dPlugin>()
+            .add_default::<nara_render_2d::camera::CameraRig2dPlugin>()
             .add_default::<nara_render_2d::animation::SpriteAnimationPlugin>()
             .add_default::<nara_render_2d::mesh2d::Mesh2dPlugin>()
             .add_default::<nara_render_2d::particles::ParticlePlugin>()
@@ -161,7 +171,9 @@ impl PluginGroup for DefaultPlugins {
         #[cfg(feature = "nav-2d")]
         let plugins = plugins.add_default::<nara_nav::Nav2dPlugin>();
         #[cfg(feature = "nav-3d")]
-        let plugins = plugins.add_default::<nara_nav::Nav3dPlugin>();
+        let plugins = plugins
+            .add_default::<nara_nav::Nav3dPlugin>()
+            .add_default::<nara_nav::TiledNavMesh3dPlugin>();
 
         #[cfg(all(
             feature = "desktop-winit",
@@ -191,20 +203,45 @@ impl PluginGroup for DefaultPlugins {
                 .add_definition(nara_window::plugin(Some(window)))
                 .add_default::<nara_render_core::RenderPlugin>()
                 .add_default::<nara_render_core::gpu::desktop::DesktopPresentationPlugin>();
-            #[cfg(feature = "runtime-2d")]
-            let plugins = plugins
-                .add_default::<nara_render_2d::Camera2dPlugin>()
-                .add_default::<nara_render_2d::camera::CameraRig2dPlugin>();
             #[cfg(feature = "presentation-2d")]
             let plugins = plugins
                 .add_default::<nara_render_core::image::ImagePreparePlugin>()
                 .add_default::<nara_render_2d::sprite_render::SpriteRenderPlugin>();
             return plugins;
         }
+        #[cfg(not(all(feature = "desktop-winit", feature = "render-wgpu")))]
+        if self.window_requested {
+            return plugins.add_default::<MissingWindowBackendPlugin>();
+        }
         let _ = self.gamepad;
         #[cfg(feature = "audio")]
         let plugins = plugins.add_default::<nara_audio::AudioPlugin>();
         plugins
+    }
+}
+
+#[cfg(not(all(feature = "desktop-winit", feature = "render-wgpu")))]
+#[derive(Default)]
+struct MissingWindowBackendPlugin;
+
+#[cfg(not(all(feature = "desktop-winit", feature = "render-wgpu")))]
+impl nara_app::Plugin for MissingWindowBackendPlugin {
+    fn declaration() -> &'static nara_app::PluginDeclaration {
+        const DECLARATION: nara_app::PluginDeclaration = nara_app::PluginDeclaration::new(
+            nara_app::PluginId::new("nara.window.missing-backend"),
+            nara_app::PluginCategory::Runtime,
+        );
+        &DECLARATION
+    }
+
+    fn build(&self, _app: &mut nara_app::App) -> Result<(), nara_app::PluginError> {
+        Err(nara_app::PluginError::SetupFailed {
+            plugin: Self::declaration().id,
+            message: "DefaultPlugins::new(...) requires both the `desktop-winit` and `render-wgpu` features \
+                      (for example `dev-2d`, `dev-3d`, `full-2d`, or `full-3d`). Use `DefaultPlugins::headless()` \
+                      for windowless runs."
+                .into(),
+        })
     }
 }
 

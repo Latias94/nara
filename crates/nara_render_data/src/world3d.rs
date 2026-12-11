@@ -38,6 +38,8 @@ pub struct VolumetricClouds3d {
     pub coverage: f32,
     pub density: f32,
     pub detail_erosion: f32,
+    /// Couple cloud drift and shadow gusts to the active [`WorldWind3d`].
+    pub use_world_wind: bool,
     pub wind_velocity: Vec2,
     pub cloud_scale: f32,
     /// Reciprocal of the weather tile's world-space width in metres.
@@ -68,6 +70,7 @@ impl Default for VolumetricClouds3d {
             coverage: 0.48,
             density: 0.045,
             detail_erosion: 0.35,
+            use_world_wind: true,
             wind_velocity: Vec2::new(4.5, 1.8),
             cloud_scale: 0.0022,
             weather_scale: 1.0 / 12_000.0,
@@ -104,6 +107,7 @@ impl VolumetricClouds3d {
             coverage: finite(self.coverage, defaults.coverage).clamp(0.0, 1.0),
             density: finite(self.density, defaults.density).clamp(0.0, 2.0),
             detail_erosion: finite(self.detail_erosion, defaults.detail_erosion).clamp(0.0, 1.0),
+            use_world_wind: self.use_world_wind,
             wind_velocity: Vec2::new(
                 wind(self.wind_velocity.x, defaults.wind_velocity.x),
                 wind(self.wind_velocity.y, defaults.wind_velocity.y),
@@ -583,7 +587,7 @@ impl Default for Water3d {
             size: Vec2::splat(20.0),
             subdivisions: 32,
             infinite_ocean: false,
-            use_world_wind: false,
+            use_world_wind: true,
             shallow_color: Color::rgb(0.06, 0.45, 0.38),
             deep_color: Color::rgb(0.008, 0.055, 0.10),
             subsurface_color: Color::rgb(0.025, 0.72, 0.43),

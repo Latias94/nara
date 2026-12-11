@@ -42,45 +42,69 @@ def check_dependencies(package, forbidden, *features, edges="normal,build"):
         raise SystemExit(f"{package} {' '.join(features)} includes forbidden packages: {', '.join(unexpected)}")
 
 
+DEV_PROFILES = ("dev-2d", "dev-3d")
+
+
 def check_shipping_profile_features(features):
     for profile in ("default", *SHIPPING_PROFILES):
         pending = [profile]
         visited = set()
         while pending:
             feature = pending.pop()
-            if feature == "dev-3d":
-                raise SystemExit(f"Shipping profile {profile} enables dev-3d")
+            if feature in DEV_PROFILES:
+                raise SystemExit(f"Shipping profile {profile} enables {feature}")
             if feature not in visited:
                 visited.add(feature)
                 pending.extend(features.get(feature, ()))
 
 
-def check_dev_3d():
-    with Path("Cargo.toml").open("rb") as manifest:
-        check_shipping_profile_features(tomllib.load(manifest)["features"])
-
-    options = ("--no-default-features", "--features", "dev-3d")
+def check_dev_profile(profile, required):
+    options = ("--no-default-features", "--features", profile)
     check_dependencies("nara", SHIPPING_BANS, *options, "--target", "all")
     # Stock shaders already pull in WESL through build dependencies.
     runtime = resolved_features("-p", "nara", *options, edges="normal")
-    required = {
-        "nara_world_3d": set(),
-        "nara_physics3d": set(),
-        "nara_ui": {"debug-hud"},
-        "nara_render_core": {"gpu-timestamps", "debug-draw"},
-        "nara_window": {"winit"},
-        "wesl": set(),
-    }
     missing = sorted(required.keys() - runtime.keys())
     if missing:
-        raise SystemExit(f"nara dev-3d is missing runtime packages: {', '.join(missing)}")
+        raise SystemExit(f"nara {profile} is missing runtime packages: {', '.join(missing)}")
     missing = sorted(
         f"{name}/{feature}"
         for name, features in required.items()
         for feature in features - runtime[name]
     )
     if missing:
-        raise SystemExit(f"nara dev-3d is missing runtime features: {', '.join(missing)}")
+        raise SystemExit(f"nara {profile} is missing runtime features: {', '.join(missing)}")
+
+
+def check_dev_2d():
+    with Path("Cargo.toml").open("rb") as manifest:
+        check_shipping_profile_features(tomllib.load(manifest)["features"])
+    check_dev_profile("dev-2d", {
+        "nara_render_2d": {"sprite-render"},
+        "nara_physics2d": set(),
+        "nara_nav": set(),
+        "nara_save": set(),
+        "nara_asset": {"image-import"},
+        "nara_ui": {"debug-hud"},
+        "nara_render_core": {"gpu-timestamps", "debug-draw"},
+        "nara_window": {"winit"},
+        "wesl": set(),
+    })
+
+
+def check_dev_3d():
+    with Path("Cargo.toml").open("rb") as manifest:
+        check_shipping_profile_features(tomllib.load(manifest)["features"])
+    check_dev_profile("dev-3d", {
+        "nara_world_3d": set(),
+        "nara_physics3d": set(),
+        "nara_nav": {"nav-bake"},
+        "nara_save": set(),
+        "nara_asset": {"image-import"},
+        "nara_ui": {"debug-hud"},
+        "nara_render_core": {"gpu-timestamps", "debug-draw"},
+        "nara_window": {"winit"},
+        "wesl": set(),
+    })
 
 
 def check_game_ui(package, *features):
@@ -327,6 +351,7 @@ def check_linux_audio():
 
 
 if __name__ == "__main__":
+    check_dev_2d()
     check_dev_3d()
     fret = r"fret(?:[-_]|$)"
     export_assets = re.compile(rf"{SHIPPING_BANS.pattern}|^(?:notify|png|ron|image|block_compression|serde_json|rerecast)$")

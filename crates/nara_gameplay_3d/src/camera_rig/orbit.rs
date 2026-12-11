@@ -35,28 +35,6 @@ pub(super) struct OrbitShot {
     pub rotation: Quat,
 }
 
-/// Code-first builders for orbit controls.
-pub trait OrbitCamera3dExt {
-    #[must_use]
-    fn with_input_seat(self, seat: Option<InputSeatId>) -> Self;
-
-    #[must_use]
-    fn with_distance_range(self, min: f32, max: f32) -> Self;
-}
-
-impl OrbitCamera3dExt for OrbitCamera3d {
-    fn with_input_seat(mut self, seat: Option<InputSeatId>) -> Self {
-        self.input_seat = seat.map(InputSeatId::get);
-        self
-    }
-
-    fn with_distance_range(mut self, min: f32, max: f32) -> Self {
-        self.min_distance = min;
-        self.max_distance = max;
-        self
-    }
-}
-
 impl OrbitCameraState3d {
     /// Snaps damped state to the current desired `focus`, `yaw`, `pitch`, and `distance`.
     pub fn reset_damping(&mut self) {
@@ -77,9 +55,9 @@ impl OrbitCameraState3d {
         &mut self,
         window: Option<InputWindowId>,
         frame: &InputFrame,
-        seat: Option<u32>,
+        seat: Option<InputSeatId>,
     ) -> RigControls {
-        self.input.sample(frame, window, seat.map(InputSeatId::new))
+        self.input.sample(frame, window, seat)
     }
 
     pub(super) fn wants_cursor_grab(&self) -> bool {

@@ -272,7 +272,7 @@ impl Bindings {
         ] {
             bindings.push(ActionBinding::gamepad_axis(
                 ActionId::new(name)?,
-                axis.code(),
+                axis,
                 AxisDeadZone::NONE,
                 false,
             ));
