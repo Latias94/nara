@@ -106,7 +106,7 @@ fn native_rejected_material_pipeline_keeps_each_draws_bindings_and_submits_its_s
     .map(|(x, rgba)| {
         world
             .spawn((
-                Sprite::from_texture(base, Vec2::splat(4.0)),
+                Sprite::from_image(base, Vec2::splat(4.0)),
                 Transform2d::from_xy(x, 0.0),
                 binding(&previous, rgba),
             ))
@@ -305,7 +305,7 @@ fn native_rejected_material_pipeline_keeps_each_draws_bindings_and_submits_its_s
     world.insert_resource(images);
     world.insert_resource(states);
     world.spawn((
-        Sprite::from_texture(oversized, Vec2::splat(4.0)).with_layer(1),
+        Sprite::from_image(oversized, Vec2::splat(4.0)).with_layer(1),
         Transform2d::from_xy(2.0, 0.0),
         binding(&recovered, Vec4::ONE),
     ));

@@ -1,6 +1,6 @@
 use nara::{
     asset::add_asset,
-    ecs::{Local, Single, schedule::IntoScheduleConfigs},
+    ecs::{IntoScheduleConfigs, Local, Single, SystemResult},
     prelude::*,
     render2d::animation::{Clip, Frame, PlaybackMode},
     ui::{Ui, UiDocument, UiSurfaceMode, parse_blueprint},
@@ -24,16 +24,13 @@ pub(crate) fn configure(app: &mut App) -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-fn setup(world: &mut World) -> nara::ecs::bevy_ecs::error::Result {
-    use AxisDirection::{Negative, Positive};
-    let bindings = [
-        ("move.x", KeyCode::KeyA, Negative),
-        ("move.x", KeyCode::KeyD, Positive),
-        ("move.y", KeyCode::KeyS, Negative),
-        ("move.y", KeyCode::KeyW, Positive),
-    ]
-    .map(|(id, key, sign)| ActionBinding::key_axis(ActionId::new(id).unwrap(), key, sign));
-    world.insert_resource(ActionMaps::new(ActionMap::from_bindings(bindings)?));
+fn setup(world: &mut World) -> SystemResult {
+    let mut bindings = ActionMapBuilder::default();
+    bindings
+        .declare_context(ActionContext::gameplay(), true)?
+        .wasd(ActionId::new("move")?)?;
+    world.insert_resource(ActionMaps::new(bindings.build()?));
+    world.insert_resource(PhysicsWorld2d::with_pixels_per_meter(32.0)?);
     let pixels = vec![50, 220, 255, 255, 232, 250, 125, 255];
     let extent = ImageExtent::new(2, 1);
     let image = ImageAsset::new(extent, ImageFormat::Rgba8, ImageColorSpace::Srgb, pixels)?;
@@ -44,21 +41,16 @@ fn setup(world: &mut World) -> nara::ecs::bevy_ecs::error::Result {
     let frames = [Vec2::ZERO, Vec2::new(0.5, 0.0)]
         .map(|min| Frame::new(TextureRegion::new(min, half), Duration::from_millis(150)).unwrap());
     let clip = Clip::new(PlaybackMode::Loop, frames)?;
-    let character = TopDownCharacter::new(Collider2d::Circle { radius: 16.0 }, 0.1)?;
-    let camera = Camera2d {
-        viewport_height: 300.0,
-        ..Default::default()
-    };
-    world.spawn((camera, Transform2d::default()));
+    let character = TopDownCharacter::new(Collider2d::circle(16.0), 0.1)?;
+    world.spawn(Camera2d::default().with_viewport_height(300.0));
     world.spawn((
         Player(clip, character, sound),
         Transform2d::from_xy(-135.0, 0.0),
-        Sprite::from_texture(texture, Vec2::splat(32.0)),
+        Sprite::from_image(texture, Vec2::splat(32.0)),
     ));
-    let collider = Collider2d::Box {
-        half_extents: Vec2::new(14.0, 90.0),
-    };
-    let sprite = Sprite::from_color(Vec2::new(28.0, 180.0), Color::rgb(0.82, 0.29, 0.20));
+    let size = Vec2::new(28.0, 180.0);
+    let collider = Collider2d::rect(size);
+    let sprite = Sprite::from_color(size, Color::rgb(0.82, 0.29, 0.20));
     world.spawn((Transform2d::from_xy(90.0, 0.0), collider, sprite));
     let mut floor = Tilemap::new(Vec2::splat(24.0)).with_layer(-1);
     let cells = [Color::rgb(0.10, 0.13, 0.17), Color::rgb(0.14, 0.19, 0.24)]
@@ -68,7 +60,7 @@ fn setup(world: &mut World) -> nara::ecs::bevy_ecs::error::Result {
             floor.set_cell(TileCoord::new(x, y), cells[((x + y) & 1) as usize]);
         }
     }
-    world.spawn((floor, Transform2d::default()));
+    world.spawn(floor);
     let hud = UiDocument::new(parse_blueprint(include_str!("first_game.fret"))?, "Hud")?;
     let target = RenderTarget::PrimaryWindow;
     let mut ui = world.non_send_mut::<Ui>();
@@ -83,10 +75,9 @@ fn play(
     physics: Res<PhysicsWorld2d>,
     mut player: Single<(&Player, &mut Transform2d, &mut Sprite)>,
     mut hit: Local<bool>,
-) -> nara::ecs::bevy_ecs::error::Result {
+) -> SystemResult {
     let (player, transform, sprite) = &mut *player;
-    let axis = input.axis_2d("move").clamp_length_max(1.0);
-    let desire = axis * 130.0 * time.delta().as_secs_f32();
+    let desire = input.axis_2d("move") * 130.0 * time.delta().as_secs_f32();
     let pose = PhysicsPose2d::new(transform.translation, transform.rotation);
     let motion = physics.move_top_down_character(&player.1, pose, desire, time.delta(), None)?;
     let collided = motion.collision_count > 0;

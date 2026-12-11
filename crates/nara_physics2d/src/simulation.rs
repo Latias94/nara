@@ -1,12 +1,12 @@
 use std::collections::{BTreeMap, HashMap};
 
 use bevy_ecs::{
-    entity::{Entities, EntityHashMap},
+    entity::{Entities, EntityHashMap, EntityHashSet},
     prelude::{Commands, Entity, Has, Local, Or, Query, Res, ResMut, Resource, With},
     query::QueryData,
 };
-use nara_app::FixedTime;
-use nara_core::Vec2;
+use nara_app::{FixedTime, diagnostics::emit_diagnostic_to_tracing};
+use nara_core::{Diagnostic, DiagnosticSeverity, Vec2};
 use nara_physics::{PhysicsInterpolation, PhysicsInterpolationSettings};
 use nara_scene::spatial::{ChildOf, GlobalTransform2d, Transform2d};
 use rapier2d::prelude::{
@@ -23,7 +23,7 @@ use crate::{
     dynamics::{ConsumedImpulses, DynamicsInput},
     native_vector,
     one_way::{OneWayPhysicsHooks, OneWayState},
-    scene_vector, validate_shape_pose,
+    positive_finite, scene_vector, validate_shape_pose,
 };
 
 mod areas;
@@ -84,7 +84,27 @@ impl<'a> CompoundColliderGeometry2d<'a> {
 }
 
 impl PhysicsWorld2d {
-    /// The default is `(0, -9.81)` scene units per second squared.
+    /// Creates a world for pixel-space simulation. Insert it before the first fixed step.
+    /// The scale sets Rapier's length tolerances and default downward gravity (`9.81 * ppm`).
+    /// Author positions, collider dimensions, linear velocities, and custom gravity directly
+    /// in pixels, pixels per second, and pixels per second squared as appropriate.
+    pub fn with_pixels_per_meter(ppm: f32) -> Result<Self, PhysicsError> {
+        let mut world = Self::default();
+        let gravity = world.native.gravity * ppm;
+        if !positive_finite(ppm) || !gravity.is_finite() {
+            return Err(PhysicsError::InvalidPixelsPerMeter);
+        }
+        world.native.integration_parameters.length_unit = ppm;
+        world.native.gravity = gravity;
+        Ok(world)
+    }
+
+    #[must_use]
+    pub fn pixels_per_meter(&self) -> f32 {
+        self.native.integration_parameters.length_unit
+    }
+
+    /// World gravity in scene units per second squared.
     #[must_use]
     pub fn gravity(&self) -> Vec2 {
         scene_vector(self.native.gravity)
@@ -210,6 +230,10 @@ impl PhysicsWorld2d {
         default_mode: PhysicsInterpolation,
     ) -> Result<ConsumedImpulses, PhysicsError> {
         let entity = input.entity;
+        let (local, global) = input
+            .local
+            .zip(input.global)
+            .ok_or(PhysicsError::MissingBodyTransform)?;
         let body_type = match input.kind.copied().unwrap_or_default() {
             RigidBody2d::Static => RigidBodyType::Fixed,
             RigidBody2d::Kinematic => RigidBodyType::KinematicPositionBased,
@@ -241,9 +265,9 @@ impl PhysicsWorld2d {
 
         let prior = self.bodies.get(&entity);
         let prior_body = prior.map(|entry| &self.native.bodies[entry.handle]);
-        let local = PhysicsPose2d::from_transform(input.local);
+        let local_pose = PhysicsPose2d::from_transform(local);
         let edited = prior.is_some_and(|entry| {
-            local != entry.pose.current && Some(local) != entry.pose.character_target
+            local_pose != entry.pose.current && Some(local_pose) != entry.pose.character_target
         });
         let mode = input.interpolation.copied().unwrap_or(default_mode);
         let reposition = input.teleport
@@ -252,7 +276,7 @@ impl PhysicsWorld2d {
             Some(body) if body.is_dynamic() && body_type.is_dynamic() && !reposition => {
                 *body.position()
             }
-            _ => input.authored_pose()?.native()?,
+            _ => input.authored_pose(local, global)?.native()?,
         };
 
         let prior_collider = prior.and_then(|entry| entry.collider.as_ref());
@@ -288,7 +312,7 @@ impl PhysicsWorld2d {
                 .native
                 .insert_body(RigidBodyBuilder::new(body_type).pose(pose)),
             collider: None,
-            pose: PreviousPhysicsPose2d::new(local),
+            pose: PreviousPhysicsPose2d::new(local_pose),
         });
         let body = &self.native.bodies[entry.handle];
         let type_changed = body.body_type() != body_type;
@@ -501,8 +525,8 @@ enum ColliderSpec {
 #[derive(QueryData)]
 pub(super) struct BodyInput {
     entity: Entity,
-    local: &'static Transform2d,
-    global: &'static GlobalTransform2d,
+    local: Option<&'static Transform2d>,
+    global: Option<&'static GlobalTransform2d>,
     kind: Option<&'static RigidBody2d>,
     collider: Option<&'static Collider2d>,
     extended: Option<&'static ColliderShape2d>,
@@ -520,19 +544,20 @@ pub(super) struct BodyInput {
 }
 
 impl BodyInputItem<'_, '_> {
-    fn authored_pose(&self) -> Result<PhysicsPose2d, PhysicsError> {
+    fn authored_pose(
+        &self,
+        local: &Transform2d,
+        global: &GlobalTransform2d,
+    ) -> Result<PhysicsPose2d, PhysicsError> {
         if !self.parented {
-            return Ok(PhysicsPose2d::new(
-                self.local.translation,
-                self.local.rotation,
-            ));
+            return Ok(PhysicsPose2d::from_transform(local));
         }
-        if !self.local.translation.is_finite() || !self.local.rotation.is_finite() {
+        if !local.translation.is_finite() || !local.rotation.is_finite() {
             return Err(PhysicsError::InvalidPose);
         }
-        let axes = self.global.affine().matrix2;
-        let right = axes.x_axis * self.local.scale.x.signum();
-        let up = axes.y_axis * self.local.scale.y.signum();
+        let axes = global.affine().matrix2;
+        let right = axes.x_axis * local.scale.x.signum();
+        let up = axes.y_axis * local.scale.y.signum();
         let rotation = if right.is_finite() && right != Vec2::ZERO {
             right.y.atan2(right.x)
         } else if up.is_finite() && up != Vec2::ZERO {
@@ -540,7 +565,7 @@ impl BodyInputItem<'_, '_> {
         } else {
             return Err(PhysicsError::InvalidPose);
         };
-        Ok(PhysicsPose2d::new(self.global.translation(), rotation))
+        Ok(PhysicsPose2d::new(global.translation(), rotation))
     }
 }
 
@@ -609,6 +634,26 @@ fn entity_order(entity: &Entity) -> (u32, u64) {
     (entity.index_u32(), entity.to_bits())
 }
 
+pub(super) fn warn_rejection(entity: Entity, kind: &str, error: PhysicsError) {
+    emit_diagnostic_to_tracing(&Diagnostic {
+        severity: DiagnosticSeverity::Warning,
+        code: Some("physics2d.rejected-input".into()),
+        message: format!("Rejected 2D physics {kind} on {entity}: {error}"),
+        location: None,
+    });
+}
+
+#[derive(Default)]
+pub(super) struct RejectionWarnings(pub(super) EntityHashSet);
+
+impl RejectionWarnings {
+    pub(super) fn report(&mut self, entity: Entity, kind: &str, error: PhysicsError) {
+        if self.0.insert(entity) {
+            warn_rejection(entity, kind, error);
+        }
+    }
+}
+
 pub(super) fn step_physics(
     (time, settings): (Res<FixedTime>, Res<PhysicsInterpolationSettings>),
     mut physics: ResMut<PhysicsWorld2d>,
@@ -620,7 +665,12 @@ pub(super) fn step_physics(
     joints: Query<(Entity, &Joint2d)>,
     mut messages: ContactMessages<'_>,
     mut commands: Commands,
-    (mut events, mut ordered, entities): (Local<RapierEvents>, Local<Vec<Entity>>, &Entities),
+    (mut events, mut ordered, mut warnings, entities): (
+        Local<RapierEvents>,
+        Local<Vec<Entity>>,
+        Local<RejectionWarnings>,
+        &Entities,
+    ),
 ) {
     let physics = &mut *physics;
     physics.errors.clear();
@@ -705,6 +755,17 @@ pub(super) fn step_physics(
         {
             pass.ignored_platforms
                 .retain(|&platform| !passages.ended(entity, platform));
+        }
+    }
+    warnings
+        .0
+        .retain(|entity| physics.body_error(*entity).is_some());
+    for (&entity, &error) in &physics.errors {
+        warnings.report(entity, "body input", error);
+    }
+    for (&entity, &error) in &physics.areas.errors {
+        if !physics.errors.contains_key(&entity) {
+            warnings.report(entity, "area input", error);
         }
     }
     events.publish(physics, &mut messages);

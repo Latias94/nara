@@ -5,20 +5,12 @@ use std::{
 
 use nara::{
     app::{FrameExecutionStart, FrameIntent, FrameIntentSet},
-    asset::{
-        NpakEntryKind, RuntimeAssetMode,
-        image::SamplerDescriptor,
-        source::{MemoryAssetSource, asset_id_path},
-    },
-    ecs::{Single, bevy_ecs::error::Result as SystemResult, schedule::IntoScheduleConfigs},
+    ecs::{IntoScheduleConfigs, Single, SystemResult},
     input::ActionPhase,
-    physics2d::TilemapColliders2d,
+    physics2d::{TileCollision2d, TilemapColliderGrid2d, TilemapColliders2d},
     prelude::*,
     render_wgpu::desktop::DesktopPresentation,
 };
-
-const TILESET: &str = "0193a100-1111-7000-8000-000000000041";
-const ATLAS: &str = "0193a100-1111-7000-8000-000000000042";
 
 #[derive(Component)]
 struct Jumper {
@@ -49,7 +41,6 @@ fn main() -> Result<(), Box<dyn Error>> {
         DefaultPlugins::new("Nara Platformer — A/D or arrows, Space to jump")
             .with_window_size(960, 600),
     )?;
-    app.set_asset_source(tile_assets()?)?;
     app.init_resource::<Controls>()?
         .add_systems(Startup, setup)?
         .add_systems(FrameIntent, controls.in_set(FrameIntentSet::Collect))?
@@ -78,84 +69,57 @@ fn main() -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-fn tile_assets() -> Result<RuntimeAssetSource, Box<dyn Error>> {
-    let atlas = ATLAS.parse()?;
-    let tileset = TILESET.parse()?;
-    let a = ImageAsset::new(
-        ImageExtent::new(2, 1),
-        ImageFormat::Rgba8,
-        ImageColorSpace::Srgb,
-        vec![62, 83, 128, 255, 38, 201, 165, 255],
-    )?;
-    let t = TileSetAsset {
-        image: atlas,
-        layout: TileAtlasLayout::grid(Vec2::ONE, 2, 1),
-        sampler: SamplerDescriptor::NEAREST_CLAMP,
-        tiles: vec![
-            TileDefinition {
-                solid: true,
-                ..Default::default()
-            },
-            TileDefinition {
-                one_way: true,
-                ..Default::default()
-            },
-        ],
-        terrains: Vec::new(),
-        rules: Vec::new(),
-    };
-    let mut assets = MemoryAssetSource::new();
-    assets.insert(&asset_id_path(atlas), a.encode_cooked()?)?;
-    assets.insert(&asset_id_path(tileset), t.encode_cooked()?)?;
-    Ok(RuntimeAssetSource::from_memory_with_kinds(
-        RuntimeAssetMode::Cooked,
-        assets,
-        [
-            (atlas, NpakEntryKind::Image),
-            (tileset, NpakEntryKind::TileSet),
-        ],
-    ))
-}
-
 fn setup(world: &mut World) -> SystemResult {
     use AxisDirection::{Negative, Positive};
     let movement = ActionId::new("horizontal")?;
-    let jump = ActionId::new("jump")?;
-    world.insert_resource(ActionMaps::new(ActionMap::from_bindings([
-        ActionBinding::key_axis(movement.clone(), KeyCode::KeyA, Negative),
-        ActionBinding::key_axis(movement.clone(), KeyCode::ArrowLeft, Negative),
-        ActionBinding::key_axis(movement.clone(), KeyCode::KeyD, Positive),
-        ActionBinding::key_axis(movement, KeyCode::ArrowRight, Positive),
-        ActionBinding::key(jump, KeyCode::Space),
-        ActionBinding::key(ActionId::new("exit")?, KeyCode::Escape),
-    ])?));
-    let tileset = TILESET.parse()?;
-    load_asset_sync::<TileSetAsset>(world, tileset)?;
-    load_asset_sync::<ImageAsset>(world, ATLAS.parse()?)?;
-    let mut cells = vec![0; 24 * 6];
-    cells[..24].fill(1);
-    cells[24..35].fill(1);
-    cells[37..48].fill(1);
-    cells[3 * 24 + 9..3 * 24 + 15].fill(2);
-    cells[5 * 24 + 15..5 * 24 + 19].fill(2);
-    world.spawn(TilemapSource {
-        tileset,
-        tile_size: Vec2::ONE,
-        width: 24,
-        height: 6,
-        origin_x: -12,
-        origin_y: -4,
-        layer: 0,
-        cells: cells.into(),
-    });
+    let mut bindings = ActionMapBuilder::default();
+    bindings
+        .declare_context(ActionContext::gameplay(), true)?
+        .bind_key(ActionId::new("jump")?, KeyCode::Space)?
+        .bind_key(ActionId::new("exit")?, KeyCode::Escape)?;
+    for (key, direction) in [
+        (KeyCode::KeyA, Negative),
+        (KeyCode::ArrowLeft, Negative),
+        (KeyCode::KeyD, Positive),
+        (KeyCode::ArrowRight, Positive),
+    ] {
+        bindings.bind(ActionBinding::key_axis(movement.clone(), key, direction))?;
+    }
+    world.insert_resource(ActionMaps::new(bindings.build()?));
+    let mut map = Tilemap::new(Vec2::ONE);
+    let solid = TileCell::new(TileIndex::new(1)).with_color(Color::from_srgb_u8(62, 83, 128, 255));
+    let one_way =
+        TileCell::new(TileIndex::new(2)).with_color(Color::from_srgb_u8(38, 201, 165, 255));
+    for (columns, y, tile) in [
+        (-12..12, -4, solid),
+        (-12..-1, -3, solid),
+        (1..12, -3, solid),
+        (-3..3, -1, one_way),
+        (3..7, 1, one_way),
+    ] {
+        for x in columns {
+            map.set_cell(TileCoord::new(x, y), tile);
+        }
+    }
+    let colliders = TilemapColliderGrid2d::new(
+        map.tile_size,
+        map.cells().map(|(coord, cell)| {
+            let collision = if cell.tile == one_way.tile {
+                TileCollision2d::ONE_WAY
+            } else {
+                TileCollision2d::SOLID
+            };
+            (coord.x, coord.y, collision)
+        }),
+    );
+    world.spawn((map, colliders));
     let mut slope = Transform2d::from_xy(-5.5, -1.7);
     slope.rotation = 0.34;
+    let size = Vec2::new(3.3, 0.4);
     world.spawn((
         slope,
-        Collider2d::Box {
-            half_extents: Vec2::new(1.65, 0.20),
-        },
-        Sprite::from_color(Vec2::new(3.3, 0.4), Color::rgb(0.24, 0.38, 0.58)),
+        Collider2d::rect(size),
+        Sprite::from_color(size, Color::rgb(0.24, 0.38, 0.58)),
     ));
     world.spawn((
         Camera2d {

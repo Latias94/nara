@@ -25,12 +25,12 @@
 //! app.add_plugins(Physics2dPlugin)?;
 //! app.world_mut()?.spawn((
 //!     Transform2d::from_xy(0.0, -0.5),
-//!     Collider2d::Box { half_extents: Vec2::new(8.0, 0.5) },
+//!     Collider2d::rect(Vec2::new(16.0, 1.0)),
 //! ));
 //! let ball = app.world_mut()?.spawn((
 //!     Transform2d::from_xy(0.0, 3.0),
 //!     RigidBody2d::Dynamic,
-//!     Collider2d::Circle { radius: 0.5 },
+//!     Collider2d::circle(0.5),
 //! )).id();
 //! app.step_fixed(Duration::from_millis(16))?;
 //! assert!(app.world().get::<Transform2d>(ball).unwrap().translation.y < 3.0);
@@ -53,7 +53,6 @@ mod platformer;
 mod query;
 mod shape;
 mod simulation;
-#[cfg(feature = "scene-runtime")]
 mod tilemap;
 
 pub mod stateless;
@@ -102,8 +101,30 @@ pub use simulation::{
     ColliderGeometry2d, CompoundColliderGeometry2d, ContactEvent2d, ContactForceEvent2d,
     ContactPair2d, PhysicsWorld2d,
 };
-#[cfg(feature = "scene-runtime")]
-pub use tilemap::{TILEMAP_ONE_WAY_GROUP, TILEMAP_SOLID_GROUP, TilemapColliders2d};
+pub use tilemap::{
+    TILEMAP_ONE_WAY_GROUP, TILEMAP_SOLID_GROUP, TileCollision2d, TilemapColliderGrid2d,
+    TilemapColliders2d,
+};
+
+/// Bodies, colliders, controllers, and queries for fixed-step 2D gameplay.
+pub mod prelude {
+    pub use crate::{
+        Buoyancy2d, Ccd2d, CharacterMotor2d, CharacterMovement, CharacterMovement2d,
+        CharacterState2d, Collider2d, ColliderShape2d, CollisionEvent, CollisionGroups2d,
+        CollisionLayerMask, CompoundBox2d, CompoundCollider2d, ContactEvent2d, ContactForceEvent2d,
+        ContactPair2d, Damping2d, Dominance2d, ExternalForce2d, ExternalForceAtPoint2d,
+        ExternalImpulse2d, ExternalImpulseAtPoint2d, GravityScale2d, Joint2d, JointKind2d,
+        LockedAxes2d, MassProperties2d, OneWayCollider2d, OneWayPassThrough2d, Physics2dPlugin,
+        Physics2dSet, PhysicsArea2d, PhysicsAreaEvent2d, PhysicsAreaOverrideMode, PhysicsError,
+        PhysicsInterpolation, PhysicsInterpolationSettings, PhysicsMaterial2d, PhysicsPose2d,
+        PhysicsQueryFilter2d, PhysicsWorld2d, PlatformerAutostep, PlatformerCharacter,
+        PlatformerConfig, PlatformerJumpTimers, PlatformerMovement, PointGravity2d,
+        PointProjection2d, RayHit2d, RigidBody2d, Sensor2d, SensorEvent, ShapeHit2d, Teleport2d,
+        TileCollision2d, TilemapColliderGrid2d, TilemapColliders2d, TopDownCharacter, Velocity2d,
+    };
+    #[cfg(feature = "debug-draw")]
+    pub use crate::{PhysicsDebugDraw2dConfig, PhysicsDebugDraw2dPlugin};
+}
 
 /// Stable ID for this plugin in Nara plugin groups.
 pub const PHYSICS_2D_PLUGIN_ID: PluginId = PluginId::new("nara.physics2d");
@@ -165,17 +186,14 @@ impl Plugin for Physics2dPlugin {
                 (
                     motor::drive_characters,
                     propagate_physics_spatial,
+                    tilemap::hydrate_live_tilemap_colliders,
                     #[cfg(feature = "scene-runtime")]
-                    (
-                        tilemap::hydrate_tilemap_colliders,
-                        propagate_physics_spatial,
-                    )
-                        .chain()
-                        .run_if(
-                            bevy_ecs::schedule::common_conditions::resource_exists::<
-                                nara_asset::Assets<nara_asset::tilemap::TileSetAsset>,
-                            >,
-                        ),
+                    tilemap::hydrate_scene_tilemap_colliders.run_if(
+                        bevy_ecs::schedule::common_conditions::resource_exists::<
+                            nara_asset::Assets<nara_asset::tilemap::TileSetAsset>,
+                        >,
+                    ),
+                    propagate_physics_spatial,
                     simulation::step_physics,
                     simulation::write_back_dynamic_state,
                     propagate_physics_spatial,
@@ -298,6 +316,19 @@ pub enum Collider2d {
 }
 
 impl Collider2d {
+    /// A centered rectangle with the supplied full width and height.
+    #[must_use]
+    pub fn rect(size: Vec2) -> Self {
+        Self::Box {
+            half_extents: size * 0.5,
+        }
+    }
+
+    #[must_use]
+    pub const fn circle(radius: f32) -> Self {
+        Self::Circle { radius }
+    }
+
     fn native_shape(self) -> Result<SharedShape, PhysicsError> {
         let shape = match self {
             Self::Box { half_extents }
@@ -421,6 +452,8 @@ pub enum PhysicsError {
     ParentedDynamic,
     #[error("the planar pose must have a finite translation and rotation")]
     InvalidPose,
+    #[error("a simulated body requires Transform2d and GlobalTransform2d")]
+    MissingBodyTransform,
     #[error("the collider must have positive, representable dimensions and bounds")]
     InvalidCollider,
     #[error("an entity can have either a primitive or a compound collider")]
@@ -431,7 +464,9 @@ pub enum PhysicsError {
     InvalidMassProperties,
     #[error("the query point must be finite")]
     InvalidQueryPoint,
-    #[error("an ECS character needs one controller and a root position-based kinematic body")]
+    #[error(
+        "an ECS character needs a transform, motor state, one controller, and a root position-based kinematic body"
+    )]
     InvalidCharacterBody,
     #[error("a one-way collider needs a finite nonzero normal and finite nonnegative tolerance")]
     InvalidOneWayCollider,
@@ -447,6 +482,8 @@ pub enum PhysicsError {
     InvalidAreaEffect,
     #[error("gravity must be finite")]
     InvalidGravity,
+    #[error("pixels per meter must be positive and finite and yield finite default gravity")]
+    InvalidPixelsPerMeter,
     #[error("linear and angular velocity must be finite")]
     InvalidVelocity,
     #[error("external force and torque must be finite")]

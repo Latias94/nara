@@ -183,7 +183,8 @@ pub(crate) fn update(
                 agent.motion_remainder = None;
             }
             filter.area_mask = agent.area_mask;
-            let can_move = agent.target().is_some()
+            let can_move = (agent.target().is_some()
+                || (agent.auto_move_transform && agent.has_path()))
                 && (!agent.auto_move_transform
                     || cache
                         .parent(entity, &poses)

@@ -63,7 +63,7 @@ fn fixture() -> App {
         ActionBinding::key(action("held"), KeyCode::KeyW),
         ActionBinding::mouse_wheel_axis(action("wheel"), MouseAxis::Y),
         ActionBinding::mouse_motion_axis(action("steer"), MouseAxis::X),
-        ActionBinding::gamepad_axis_typed(
+        ActionBinding::gamepad_axis(
             action("steer"),
             GamepadAxis::LeftStickX,
             AxisDeadZone::NONE,

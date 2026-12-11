@@ -17,12 +17,12 @@ use super::{CharacterMovement, CollisionError, StaticCollisionScene, pose_is_fin
 /// inserted into a scene. Call [`Self::overlaps`] to admit source, checkpoint, or resume poses:
 /// initial penetration is not automatically recovered by [`Self::move_shape`].
 #[derive(Clone, Debug)]
-pub struct TopDownCharacter {
+pub struct StatelessTopDownCharacter {
     shape: SharedShape,
     controller: KinematicCharacterController,
 }
 
-impl TopDownCharacter {
+impl StatelessTopDownCharacter {
     /// Admits the native shape's finite, strictly positive local AABB and separation margin once.
     ///
     /// Uses native sliding, no autostep or ground snap, fixed unit Y up, unrestricted slope

@@ -1327,6 +1327,108 @@ fn velocity_bits(velocity: Velocity2d) -> [u32; 3] {
     [x, y, velocity.angular].map(f32::to_bits)
 }
 
+#[test]
+fn live_tile_grid_merges_cells_and_reclaims_generated_colliders_on_edit() {
+    use nara_physics2d::{TileCollision2d, TilemapColliderGrid2d, TilemapColliders2d};
+
+    let mut app = app(Vec2::ZERO);
+    let world = app.world_mut().unwrap();
+    let ground = TileCollision2d::SOLID.with_memberships(1 << 5);
+    let ledge = TileCollision2d::ONE_WAY;
+    let map = world
+        .spawn(TilemapColliderGrid2d::new(
+            Vec2::new(4.0, 2.0),
+            [
+                (-2, -1, ground),
+                (-1, -1, ground),
+                (0, 0, ledge),
+                (1, 0, ledge),
+                (0, 1, ledge),
+            ],
+        ))
+        .id();
+    step(&mut app, 1);
+    let world = app.world();
+    let original = world
+        .get::<TilemapColliders2d>(map)
+        .unwrap()
+        .entities()
+        .to_vec();
+    assert_eq!(original.len(), 3);
+    let physics = world.resource::<PhysicsWorld2d>();
+    let compound_boxes: Vec<_> = physics
+        .compound_colliders()
+        .map(|collider| {
+            assert_eq!(collider.boxes().len(), 1);
+            collider.boxes()[0].half_extents
+        })
+        .collect();
+    assert_eq!(
+        compound_boxes
+            .iter()
+            .filter(|&&half| half == Vec2::new(4.0, 1.0))
+            .count(),
+        2
+    );
+    assert!(compound_boxes.contains(&Vec2::new(2.0, 1.0)));
+    assert_eq!(
+        original
+            .iter()
+            .filter(|&&entity| world.get::<OneWayCollider2d>(entity).is_some())
+            .count(),
+        2
+    );
+    assert_eq!(
+        world
+            .get::<CollisionGroups2d>(original[0])
+            .unwrap()
+            .memberships
+            .0,
+        1 << 5
+    );
+
+    app.world_mut()
+        .unwrap()
+        .entity_mut(map)
+        .insert(TilemapColliderGrid2d::new(Vec2::ONE, [(1, 1, ledge)]));
+    step(&mut app, 1);
+    let world = app.world();
+    assert!(
+        original
+            .into_iter()
+            .all(|child| world.get_entity(child).is_err())
+    );
+    assert_eq!(
+        world
+            .get::<TilemapColliders2d>(map)
+            .unwrap()
+            .entities()
+            .len(),
+        1
+    );
+    assert_eq!(
+        world
+            .resource::<PhysicsWorld2d>()
+            .compound_colliders()
+            .count(),
+        1
+    );
+
+    app.world_mut()
+        .unwrap()
+        .entity_mut(map)
+        .remove::<TilemapColliderGrid2d>();
+    step(&mut app, 1);
+    assert!(app.world().get::<TilemapColliders2d>(map).is_none());
+    assert_eq!(
+        app.world()
+            .resource::<PhysicsWorld2d>()
+            .compound_colliders()
+            .count(),
+        0
+    );
+}
+
 #[cfg(feature = "scene-runtime")]
 fn tilemap_app() -> (App, Entity) {
     use nara_asset::{

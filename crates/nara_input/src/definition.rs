@@ -5,9 +5,9 @@ use std::{any::Any, collections::BTreeSet, error::Error, fmt, mem::size_of, sync
 use nara_core::{ByteLimit, ItemLimit};
 
 use crate::{
-    ActionBinding, ActionContext, ActionId, ActionTransform, ActionValueKind, Axis2dBinding,
-    AxisDirection, BindingId, BindingOverride, InputBinding, InputLimits, MouseAxis,
-    RebindOverrideRecovery, RebindOverrides,
+    ActionBinding, ActionContext, ActionId, ActionMap, ActionTransform, ActionValueKind,
+    Axis2dBinding, AxisDirection, BindingId, BindingOverride, InputBinding, InputLimits, KeyCode,
+    MouseAxis, RebindOverrideRecovery, RebindOverrides,
 };
 
 #[cfg(feature = "serde")]
@@ -622,6 +622,12 @@ pub struct ActionMapBuilder {
     payload_bytes: usize,
 }
 
+impl Default for ActionMapBuilder {
+    fn default() -> Self {
+        Self::new(ActionMapLimits::default())
+    }
+}
+
 impl ActionMapBuilder {
     #[must_use]
     pub fn new(limits: ActionMapLimits) -> Self {
@@ -661,6 +667,52 @@ impl ActionMapBuilder {
 
     pub fn bind(&mut self, binding: ActionBinding) -> Result<&mut Self, ActionMapError> {
         self.bind_new(binding, None)
+    }
+
+    /// Binds a keyboard button in the declared `gameplay` context.
+    pub fn bind_key(
+        &mut self,
+        action: ActionId,
+        key: KeyCode,
+    ) -> Result<&mut Self, ActionMapError> {
+        self.bind(ActionBinding::key(action, key))
+    }
+
+    /// Binds A/D and S/W to the X and Y components of a gameplay action.
+    pub fn wasd(&mut self, action: ActionId) -> Result<&mut Self, ActionMapError> {
+        self.bind_direction_keys(
+            action,
+            [KeyCode::KeyA, KeyCode::KeyD, KeyCode::KeyS, KeyCode::KeyW],
+        )
+    }
+
+    /// Binds the arrow keys to the X and Y components of a gameplay action.
+    pub fn arrow_keys(&mut self, action: ActionId) -> Result<&mut Self, ActionMapError> {
+        self.bind_direction_keys(
+            action,
+            [
+                KeyCode::ArrowLeft,
+                KeyCode::ArrowRight,
+                KeyCode::ArrowDown,
+                KeyCode::ArrowUp,
+            ],
+        )
+    }
+
+    fn bind_direction_keys(
+        &mut self,
+        action: ActionId,
+        [left, right, down, up]: [KeyCode; 4],
+    ) -> Result<&mut Self, ActionMapError> {
+        self.bind_axis_2d(
+            action,
+            Axis2dBinding::Digital {
+                left: InputBinding::Key(left),
+                right: InputBinding::Key(right),
+                down: InputBinding::Key(down),
+                up: InputBinding::Key(up),
+            },
+        )
     }
 
     /// Declares a binding with an author-chosen ID that survives changes to order or default keys.
@@ -903,6 +955,13 @@ impl ActionMapBuilder {
                 Ok(self)
             }
         }
+    }
+
+    /// Compiles the bindings and builds a live map for one input seat.
+    pub fn build(self) -> Result<ActionMap, ActionMapError> {
+        let state_limit = ByteLimit::new(ActionMap::required_state_bytes())
+            .expect("the state allowance is nonzero");
+        ActionMap::new(self.compile()?.into_bindings(), state_limit)
     }
 
     pub fn compile(self) -> Result<ActionMapDefinition, ActionMapError> {

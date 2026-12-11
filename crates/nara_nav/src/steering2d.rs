@@ -3,6 +3,7 @@ use std::sync::Arc;
 use glam::DVec2;
 use nara_core::Vec2;
 use nara_ecs::{Component, SystemSet};
+use nara_scene::spatial::Transform2d;
 
 use crate::{NavAreaMask, NavMesh2dQuery, NavPath2d, NavQueryFilter, steering::nonnegative};
 
@@ -15,6 +16,7 @@ pub struct Nav2dUpdateSet;
 
 /// An avoidance disc centered on the entity's world-space XY position.
 #[derive(Clone, Copy, Debug, PartialEq, Component)]
+#[require(Transform2d)]
 pub struct NavObstacle2d {
     pub radius: f32,
     pub enabled: bool,
@@ -23,14 +25,30 @@ pub struct NavObstacle2d {
 impl Default for NavObstacle2d {
     fn default() -> Self {
         Self {
-            radius: 0.3,
+            radius: 12.0,
             enabled: true,
         }
     }
 }
 
+impl NavObstacle2d {
+    #[must_use]
+    pub const fn with_radius(mut self, radius: f32) -> Self {
+        self.radius = radius;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_enabled(mut self, enabled: bool) -> Self {
+        self.enabled = enabled;
+        self
+    }
+}
+
 /// A manual waypoint cursor or an autonomous world-space XY agent.
+/// Length defaults are sized for games using one scene unit per pixel.
 #[derive(Debug, Component)]
+#[require(Transform2d)]
 pub struct NavAgent2d {
     pub speed: f32,
     pub acceleration: f32,
@@ -75,16 +93,16 @@ struct Travel {
 impl Default for NavAgent2d {
     fn default() -> Self {
         Self {
-            speed: 3.5,
-            acceleration: 12.0,
-            arrival_distance: 0.001,
-            radius: 0.3,
+            speed: 120.0,
+            acceleration: 480.0,
+            arrival_distance: 0.5,
+            radius: 12.0,
             area_mask: NavAreaMask::ALL,
-            max_snap_distance: 0.5,
+            max_snap_distance: 16.0,
             auto_repath: true,
             auto_move_transform: false,
             enabled: true,
-            neighbor_distance: 5.0,
+            neighbor_distance: 96.0,
             time_horizon: 2.0,
             avoidance_priority: 50,
             path: None,
@@ -133,7 +151,8 @@ impl NavAgent2d {
         self.desired_velocity = Vec2::ZERO;
     }
 
-    /// Installs a route for manual advancement.
+    /// Installs a route for manual advancement or fixed-step steering with auto move enabled.
+    /// Use a path from the active [`NavMesh2dQuery`] so movement stays on its walkable surface.
     pub fn set_path(&mut self, path: NavPath2d) {
         self.clear();
         self.path = Some(path);
@@ -214,14 +233,38 @@ impl NavAgent2d {
     }
 
     #[must_use]
+    pub fn with_acceleration(mut self, acceleration: f32) -> Self {
+        self.acceleration = acceleration;
+        self
+    }
+
+    #[must_use]
+    pub fn with_radius(mut self, radius: f32) -> Self {
+        self.radius = radius;
+        self
+    }
+
+    #[must_use]
     pub fn with_arrival_distance(mut self, distance: f32) -> Self {
         self.arrival_distance = distance;
         self
     }
 
     #[must_use]
-    pub fn with_auto_move_transform(mut self, enabled: bool) -> Self {
+    pub fn with_auto_move(mut self, enabled: bool) -> Self {
         self.auto_move_transform = enabled;
+        self
+    }
+
+    #[must_use]
+    pub fn with_max_snap_distance(mut self, distance: f32) -> Self {
+        self.max_snap_distance = distance;
+        self
+    }
+
+    #[must_use]
+    pub fn with_auto_repath(mut self, enabled: bool) -> Self {
+        self.auto_repath = enabled;
         self
     }
 
@@ -259,14 +302,13 @@ impl NavAgent2d {
         }
     }
 
-    fn prepare(
+    fn refresh_plan(
         &mut self,
         nav: &NavMesh2dQuery,
         filter: &NavQueryFilter,
         position: Vec2,
-        dt: f64,
-    ) -> Option<Travel> {
-        let target = self.target?;
+        target: Vec2,
+    ) {
         let snap = nonnegative(self.max_snap_distance) as f32;
         let changed = self.plan.as_ref().is_none_or(|plan| {
             !Arc::ptr_eq(&plan.generation, nav.generation())
@@ -294,6 +336,18 @@ impl NavAgent2d {
         }
         if let Some(plan) = self.plan.as_mut() {
             plan.auto_repath = self.auto_repath;
+        }
+    }
+
+    fn prepare(
+        &mut self,
+        nav: &NavMesh2dQuery,
+        filter: &NavQueryFilter,
+        position: Vec2,
+        dt: f64,
+    ) -> Option<Travel> {
+        if let Some(target) = self.target {
+            self.refresh_plan(nav, filter, position, target);
         }
         let position = self.precise_position(position);
         self.consume_waypoints(position);

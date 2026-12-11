@@ -52,15 +52,14 @@ pub struct Sprite {
     pub y_sort_anchor: Option<Vec2>,
 }
 
-impl Sprite {
-    #[must_use]
-    pub fn from_color(size: Vec2, color: Color) -> Self {
+impl Default for Sprite {
+    fn default() -> Self {
         Self {
-            material: SpriteMaterial::from_color(color),
+            material: SpriteMaterial::default(),
             normal_map: None,
             normal_scale: 1.0,
             texture_region: None,
-            size,
+            size: Vec2::ONE,
             anchor: SpriteAnchor::CENTER,
             flip_x: false,
             flip_y: false,
@@ -70,22 +69,25 @@ impl Sprite {
             y_sort_anchor: None,
         }
     }
+}
 
+impl Sprite {
     #[must_use]
-    pub fn from_texture(texture: Handle<ImageAsset>, size: Vec2) -> Self {
+    pub fn from_color(size: Vec2, color: Color) -> Self {
         Self {
-            material: SpriteMaterial::from_image(texture),
-            normal_map: None,
-            normal_scale: 1.0,
-            texture_region: None,
+            material: SpriteMaterial::from_color(color),
             size,
-            anchor: SpriteAnchor::CENTER,
-            flip_x: false,
-            flip_y: false,
-            scale_mode: SpriteScaleMode::Stretch,
-            layer: 0,
-            sort_key: 0,
-            y_sort_anchor: None,
+            ..Self::default()
+        }
+    }
+
+    /// Creates a centered sprite that maps the whole image to `size` scene units.
+    #[must_use]
+    pub fn from_image(handle: Handle<ImageAsset>, size: Vec2) -> Self {
+        Self {
+            material: SpriteMaterial::from_image(handle),
+            size,
+            ..Self::default()
         }
     }
 
@@ -111,6 +113,24 @@ impl Sprite {
     pub const fn with_flip(mut self, flip_x: bool, flip_y: bool) -> Self {
         self.flip_x = flip_x;
         self.flip_y = flip_y;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_flip_x(mut self, flip_x: bool) -> Self {
+        self.flip_x = flip_x;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_flip_y(mut self, flip_y: bool) -> Self {
+        self.flip_y = flip_y;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_anchor(mut self, anchor: SpriteAnchor) -> Self {
+        self.anchor = anchor;
         self
     }
 

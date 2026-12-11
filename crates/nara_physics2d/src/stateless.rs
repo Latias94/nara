@@ -12,7 +12,7 @@
 //!
 //! use nara_core::{Mat3, Vec2};
 //! use nara_physics2d::stateless::{
-//!     StaticCollisionScene, TopDownCharacter, affine_box_collider,
+//!     StaticCollisionScene, StatelessTopDownCharacter, affine_box_collider,
 //!     rapier::{math::{Pose, Vector}, prelude::SharedShape},
 //! };
 //!
@@ -23,7 +23,7 @@
 //!     Mat3::from_translation(Vec2::new(2.0, 0.0)),
 //! )?;
 //! let scene = StaticCollisionScene::new([wall])?;
-//! let character = TopDownCharacter::new(SharedShape::ball(0.25), 0.01)?;
+//! let character = StatelessTopDownCharacter::new(SharedShape::ball(0.25), 0.01)?;
 //! let start = Pose::IDENTITY;
 //! assert!(!character.overlaps(&scene, start)?);
 //!
@@ -41,7 +41,7 @@ mod geometry;
 mod scene;
 
 pub use crate::CharacterMovement;
-pub use character::TopDownCharacter;
+pub use character::StatelessTopDownCharacter;
 pub use geometry::{affine_box_collider, shape_collider};
 pub use nara_physics::{
     StaticColliderId, StaticQueryFilter, StaticRayHit, StaticShapeContact, StaticShapeContacts,

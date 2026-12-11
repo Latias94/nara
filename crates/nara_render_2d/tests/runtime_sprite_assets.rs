@@ -442,7 +442,7 @@ mod hydration {
         let mut app = headless_app();
         let world = app.world_mut().unwrap();
         let handle = add_asset(world, image(80)).unwrap();
-        let sprite = Sprite::from_texture(handle, Vec2::splat(8.0)).with_texture_region(REGION);
+        let sprite = Sprite::from_image(handle, Vec2::splat(8.0)).with_texture_region(REGION);
         let binding = material(1.0).bind(SHADER).unwrap();
         let manual = world
             .spawn((source(), sprite.clone(), binding.clone()))

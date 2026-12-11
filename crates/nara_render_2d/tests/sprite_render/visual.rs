@@ -38,7 +38,7 @@ fn visual_app(extent: ImageExtent) -> (App, Handle<ImageAsset>) {
 fn stretch_flips_uvs_on_either_axis_and_keeps_invalid_authored_regions_rejected() {
     let (mut app, image) = visual_app(ImageExtent::new(16, 16));
     let region = TextureRegion::new(Vec2::new(0.125, 0.25), Vec2::new(0.25, 0.5));
-    let sprite = Sprite::from_texture(image, Vec2::splat(4.0)).with_texture_region(region);
+    let sprite = Sprite::from_image(image, Vec2::splat(4.0)).with_texture_region(region);
     let world = app.world_mut().unwrap();
     for (flip_x, flip_y) in [(false, false), (true, false), (false, true), (true, true)] {
         world.spawn((
@@ -85,7 +85,7 @@ fn stretch_flips_uvs_on_either_axis_and_keeps_invalid_authored_regions_rejected(
 fn sliced_atlas_preserves_asymmetric_borders_and_one_batch_through_flips() {
     let (mut app, image) = visual_app(ImageExtent::new(32, 16));
     let region = TextureRegion::new(Vec2::splat(0.25), Vec2::splat(0.5));
-    let mut sprite = Sprite::from_texture(image, Vec2::new(30.0, 18.0))
+    let mut sprite = Sprite::from_image(image, Vec2::new(30.0, 18.0))
         .with_texture_region(region)
         .with_y_sort_anchor(Vec2::new(1.0, 6.0))
         .with_scale_mode(SpriteScaleMode::Sliced(NineSlice::new(3.0, 5.0, 2.0, 1.0)));
@@ -181,7 +181,7 @@ fn sliced_borders_clamp_in_source_and_destination_without_gaps() {
     let world = app.world_mut().unwrap();
     for width in [4.0, 12.0] {
         world.spawn((
-            Sprite::from_texture(image, Vec2::new(width, 6.0))
+            Sprite::from_image(image, Vec2::new(width, 6.0))
                 .with_scale_mode(SpriteScaleMode::Sliced(borders)),
             Transform2d::default(),
         ));
@@ -235,7 +235,7 @@ fn additive_sprite_keeps_its_custom_material_and_splits_the_blend_batch() {
     let world = app.world_mut().unwrap();
     for alpha_mode in [AlphaMode2d::Blend, AlphaMode2d::Additive] {
         world.spawn((
-            Sprite::from_texture(texture, Vec2::ONE).with_alpha_mode(alpha_mode),
+            Sprite::from_image(texture, Vec2::ONE).with_alpha_mode(alpha_mode),
             Transform2d::default(),
             binding.clone(),
         ));
@@ -287,7 +287,7 @@ fn particles_use_sprite_batches_and_follow_inherited_visibility() {
         ChildOf(hidden_parent),
     ));
     world.spawn((
-        Sprite::from_texture(texture, Vec2::ONE)
+        Sprite::from_image(texture, Vec2::ONE)
             .with_alpha_mode(AlphaMode2d::Additive)
             .with_layer(3)
             .with_sort_key(8),

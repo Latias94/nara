@@ -6,9 +6,11 @@ writes `InputEdge` messages automatically. A headless host can write the same me
 
 Install `ActionMaps::new(ActionMap::from_bindings(bindings)?)` as a resource for a single-seat game.
 Read `ActionState::button`, `axis`, or `axis_2d` in `FixedUpdate`. Declare native vectors with
-`ActionMapBuilder::bind_axis_2d` and an `Axis2dBinding` for digital directions, a stick, or mouse
-motion. Vector values use radial clamping. `axis_2d` also reads `<action>.x` and `<action>.y` when
-there is no native value. Apply a radial response to those scalar pairs with `axis_2d_with_deadzone`.
+`ActionMapBuilder::wasd`, `arrow_keys`, or `bind_axis_2d` with an `Axis2dBinding` for a stick,
+mouse motion, or custom directions. Use `bind_key` for buttons and `build` to create the live map
+from the declared contexts and bindings. Vector values use radial clamping. `axis_2d` also reads
+`<action>.x` and `<action>.y` when there is no native value. Apply a radial response to those scalar
+pairs with `axis_2d_with_deadzone`.
 On a frame with several fixed ticks, held values are the same in every tick. Read ordered
 actions or `just_pressed` and `just_released` once per frame after `InputSet::ResolveActions` in
 `PreUpdate`, or in `FrameIntentSet::Collect` to include exact steps. Use `ActionState::for_seat` for
@@ -64,8 +66,9 @@ final shutdown. Linux builds require `libudev-dev` and `pkg-config`.
 
 The default route is the first window and primary seat. Use `GamepadDevices` to check availability,
 read the connected controller's `layout()`, and assign controllers. Assignments take effect at the
-start of the next native poll. Use `ActionBinding::gamepad_button_typed` and `gamepad_axis_typed`
-to bind standard controls. `Messages<GamepadRumble>` accepts device-routed commands and pulses from
+start of the next native poll. Use `ActionBinding::gamepad_button` and `gamepad_axis`
+with `GamepadButton` and `GamepadAxis` for standard controls. The `_raw` constructors accept numeric
+codes. `Messages<GamepadRumble>` accepts device-routed commands and pulses from
 `GamepadRumble::request_for_seat` for connected controllers that support rumble.
 Failed native initialization keeps keyboard, mouse, and synthetic input available. Polling runs
 once before projection in ordinary frames and exact fixed steps. Games that wait for explicit

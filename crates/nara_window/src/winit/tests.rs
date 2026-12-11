@@ -4,8 +4,8 @@ use nara_app::{App, CoreStage, RuntimeClosePolicy, RuntimeFaultKind};
 use nara_ecs::{Res, ResMut, Resource, schedule::IntoScheduleConfigs};
 use nara_input::{
     ActionBinding, ActionContext, ActionId, ActionMap, ActionMapBuilder, ActionMapLimits,
-    ActionMaps, ActionPhase, ActionState, AxisDeadZone, ButtonInput, GamepadButton, InputPlugin,
-    InputSet, PointerState,
+    ActionMaps, ActionPhase, ActionState, AxisDeadZone, ButtonInput, GamepadAxis, GamepadButton,
+    InputPlugin, InputSet, PointerState,
 };
 
 mod owned_session;
@@ -185,8 +185,13 @@ fn keyboard_validation_accepts_non_keyboard_bindings() {
         .unwrap();
     for binding in [
         ActionBinding::mouse(confirm.clone(), MouseButton::Left),
-        ActionBinding::gamepad_button(confirm, GamepadButton::DPadRight.code()),
-        ActionBinding::gamepad_axis(movement, 0, AxisDeadZone::default(), false),
+        ActionBinding::gamepad_button(confirm, GamepadButton::DPadRight),
+        ActionBinding::gamepad_axis(
+            movement,
+            GamepadAxis::LeftStickX,
+            AxisDeadZone::default(),
+            false,
+        ),
     ] {
         bindings.bind(binding).unwrap();
     }

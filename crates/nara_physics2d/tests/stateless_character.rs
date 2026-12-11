@@ -2,7 +2,7 @@ use std::{f32::consts::FRAC_PI_4, time::Duration};
 
 use nara_core::Vec2;
 use nara_physics2d::stateless::{
-    CollisionError, StaticCollisionScene, TopDownCharacter,
+    CollisionError, StatelessTopDownCharacter, StaticCollisionScene,
     rapier::{
         math::{Pose, Vector},
         prelude::{Collider, ColliderBuilder, SharedShape},
@@ -11,8 +11,8 @@ use nara_physics2d::stateless::{
 
 const DELTA: Duration = Duration::from_millis(16);
 
-fn character() -> TopDownCharacter {
-    TopDownCharacter::new(SharedShape::ball(0.25), 0.01).unwrap()
+fn character() -> StatelessTopDownCharacter {
+    StatelessTopDownCharacter::new(SharedShape::ball(0.25), 0.01).unwrap()
 }
 
 fn wall(normal: Vec2, half_thickness: f32) -> Collider {
@@ -131,7 +131,7 @@ fn fast_native_sweeps_cannot_cross_a_thin_wall_in_either_axis() {
 #[test]
 fn opposing_movements_and_rotated_native_shapes_retain_no_controller_history() {
     let scene = StaticCollisionScene::new([wall(Vec2::X, 0.05), wall(-Vec2::X, 0.05)]).unwrap();
-    let character = TopDownCharacter::new(SharedShape::cuboid(0.2, 0.35), 0.01).unwrap();
+    let character = StatelessTopDownCharacter::new(SharedShape::cuboid(0.2, 0.35), 0.01).unwrap();
     let cloned = character.clone();
     let pose = Pose::rotation(FRAC_PI_4);
     let desired = Vec2::new(4.0, 1.0);
@@ -195,7 +195,7 @@ fn overlap_admission_uses_native_shape_intersection_and_ignores_sensors() {
 fn invalid_shape_margin_pose_and_displacement_are_rejected() {
     for margin in [0.0, -0.01, f32::NAN, f32::INFINITY] {
         assert!(matches!(
-            TopDownCharacter::new(SharedShape::ball(0.25), margin),
+            StatelessTopDownCharacter::new(SharedShape::ball(0.25), margin),
             Err(CollisionError::InvalidMargin)
         ));
     }
@@ -204,7 +204,7 @@ fn invalid_shape_margin_pose_and_displacement_are_rejected() {
         SharedShape::ball(f32::INFINITY),
         SharedShape::cuboid(0.0, 1.0),
     ] {
-        assert!(TopDownCharacter::new(shape, 0.01).is_err());
+        assert!(StatelessTopDownCharacter::new(shape, 0.01).is_err());
     }
     let scene = StaticCollisionScene::new([]).unwrap();
     let character = character();

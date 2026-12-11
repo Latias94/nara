@@ -51,6 +51,36 @@ impl Mesh2d {
         }
     }
 
+    #[must_use]
+    pub const fn with_texture(mut self, texture: Handle<ImageAsset>) -> Self {
+        self.texture = Some(texture);
+        self
+    }
+
+    #[must_use]
+    pub const fn with_tint(mut self, tint: Color) -> Self {
+        self.tint = tint;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_alpha_mode(mut self, alpha_mode: AlphaMode2d) -> Self {
+        self.alpha_mode = alpha_mode;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_layer(mut self, layer: i32) -> Self {
+        self.layer = layer;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_z_order(mut self, z_order: f32) -> Self {
+        self.z_order = z_order;
+        self
+    }
+
     pub(crate) fn painter_order(
         &self,
         global: &GlobalTransform2d,

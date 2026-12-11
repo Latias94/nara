@@ -13,10 +13,10 @@ use nara_input::{
     ActionBinding, ActionContext, ActionContextDefinition, ActionEdge, ActionId, ActionIdError,
     ActionMap, ActionMapBindings, ActionMapBuilder, ActionMapDefinition, ActionMapError,
     ActionMapLimitKind, ActionMapLimits, ActionMaps, ActionPhase, ActionState, ActionTransform,
-    ActionValue, ActionValueKind, AxisDeadZone, AxisDirection, ButtonTransitionPhase, InputBinding,
-    InputEdge, InputEdgeKind, InputPlugin, InputSeatId, InputSet, KeyCode, MAX_ACTION_BINDINGS,
-    MAX_ACTION_CONTEXTS, MAX_ACTION_IDENTIFIER_BYTES, MAX_BINDINGS_PER_INPUT, MouseButton,
-    RebindPolicy,
+    ActionValue, ActionValueKind, AxisDeadZone, AxisDirection, ButtonTransitionPhase, GamepadAxis,
+    GamepadButton, InputBinding, InputEdge, InputEdgeKind, InputPlugin, InputSeatId, InputSet,
+    KeyCode, MAX_ACTION_BINDINGS, MAX_ACTION_CONTEXTS, MAX_ACTION_IDENTIFIER_BYTES,
+    MAX_BINDINGS_PER_INPUT, MouseButton, RebindPolicy,
 };
 
 #[cfg(feature = "serde")]
@@ -486,7 +486,12 @@ fn duplicate_binding_identities_are_rejected_and_lookup_keeps_declaration_order(
 fn mixed_value_kinds_are_rejected_before_definition_publication() {
     let action = ActionId::new("move").unwrap();
     let button = ActionBinding::key(action.clone(), KeyCode::Space);
-    let axis = ActionBinding::gamepad_axis(action.clone(), 0, AxisDeadZone::NONE, false);
+    let axis = ActionBinding::gamepad_axis(
+        action.clone(),
+        GamepadAxis::LeftStickX,
+        AxisDeadZone::NONE,
+        false,
+    );
     for (first, conflicting) in [(button.clone(), axis.clone()), (axis, button)] {
         let mut builder = ActionMapBuilder::new(ActionMapLimits::default());
         builder
@@ -583,8 +588,18 @@ fn changing_a_transform_cannot_duplicate_one_physical_binding_identity() {
             ActionBinding::key_axis(action.clone(), KeyCode::ArrowUp, AxisDirection::Positive),
         ),
         (
-            ActionBinding::gamepad_axis(action.clone(), 0, AxisDeadZone::NONE, false),
-            ActionBinding::gamepad_axis(action.clone(), 0, AxisDeadZone::new(0.25).unwrap(), true),
+            ActionBinding::gamepad_axis(
+                action.clone(),
+                GamepadAxis::LeftStickX,
+                AxisDeadZone::NONE,
+                false,
+            ),
+            ActionBinding::gamepad_axis(
+                action.clone(),
+                GamepadAxis::LeftStickX,
+                AxisDeadZone::new(0.25).unwrap(),
+                true,
+            ),
         ),
     ] {
         let mut builder = ActionMapBuilder::new(ActionMapLimits::default());
@@ -615,8 +630,14 @@ fn value_kinds_are_shared_within_each_context_and_independent_across_contexts() 
     for binding in [
         ActionBinding::key_axis(action.clone(), KeyCode::ArrowLeft, AxisDirection::Negative),
         ActionBinding::key_axis(action.clone(), KeyCode::ArrowRight, AxisDirection::Positive),
-        ActionBinding::gamepad_axis(action.clone(), 0, AxisDeadZone::new(0.25).unwrap(), false),
-        ActionBinding::gamepad_button(action.clone(), 0).with_context(menu.clone()),
+        ActionBinding::gamepad_axis(
+            action.clone(),
+            GamepadAxis::LeftStickX,
+            AxisDeadZone::new(0.25).unwrap(),
+            false,
+        ),
+        ActionBinding::gamepad_button(action.clone(), GamepadButton::South)
+            .with_context(menu.clone()),
     ] {
         builder.bind(binding).unwrap();
     }

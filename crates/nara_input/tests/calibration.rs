@@ -250,12 +250,7 @@ fn three_layer_pipeline_calibrates_actions_while_preserving_raw_layer1_state() {
     let move_x = ActionId::new("move_x").unwrap();
     let look_x = ActionId::new("look_x").unwrap();
     let map = ActionMap::from_bindings([
-        ActionBinding::gamepad_axis_typed(
-            move_x,
-            GamepadAxis::LeftStickX,
-            AxisDeadZone::NONE,
-            false,
-        ),
+        ActionBinding::gamepad_axis(move_x, GamepadAxis::LeftStickX, AxisDeadZone::NONE, false),
         ActionBinding::mouse_motion_axis(look_x, MouseAxis::X),
     ])
     .unwrap();
@@ -365,18 +360,8 @@ fn consume_before_resolve_actions_blocks_buttons_and_consumed_deadzone_stick_nev
     let move_y = ActionId::new("move_y").unwrap();
     let map = ActionMap::from_bindings([
         ActionBinding::key(fire, KeyCode::Space),
-        ActionBinding::gamepad_axis_typed(
-            move_x,
-            GamepadAxis::LeftStickX,
-            AxisDeadZone::NONE,
-            false,
-        ),
-        ActionBinding::gamepad_axis_typed(
-            move_y,
-            GamepadAxis::LeftStickY,
-            AxisDeadZone::NONE,
-            false,
-        ),
+        ActionBinding::gamepad_axis(move_x, GamepadAxis::LeftStickX, AxisDeadZone::NONE, false),
+        ActionBinding::gamepad_axis(move_y, GamepadAxis::LeftStickY, AxisDeadZone::NONE, false),
     ])
     .unwrap();
 

@@ -1,7 +1,10 @@
-use nara_app::{App, CoreStage, PluginError};
+use nara_app::{App, CoreStage, PluginError, diagnostics::emit_diagnostic_to_tracing};
 use nara_asset::{AssetSlotRevision, Assets};
-use nara_core::Affine2;
-use nara_ecs::{Entity, Has, IntoScheduleConfigs, Query, Res, ResMut, Resource};
+use nara_core::{Affine2, Diagnostic, DiagnosticSeverity};
+use nara_ecs::{
+    Entity, Has, IntoScheduleConfigs, Local, Query, Res, ResMut, Resource,
+    bevy_ecs::entity::EntityHashMap,
+};
 use nara_render_core::{image::PreparedImageSnapshot, runtime_integration::RenderExtractSet};
 use nara_render_data::{MeshSkin2d, Pickable2d, RenderLayers, Unlit2d};
 use nara_scene::spatial::{GlobalTransform2d, InheritedVisibility};
@@ -10,7 +13,7 @@ use crate::sprite_render::{NormalMapState, subtrees::SubtreeAssets};
 
 use super::{
     Mesh2d, Mesh2dAsset,
-    skin::{SkinPalette, SkinScene},
+    skin::{SkinError, SkinPalette, SkinScene},
 };
 
 #[derive(Clone, Default, Resource)]
@@ -60,8 +63,10 @@ fn extract(
     meshes: Res<Assets<Mesh2dAsset>>,
     images: SubtreeAssets,
     skin_scene: SkinScene,
+    mut warnings: Local<SkinWarnings>,
 ) {
     extracted.0.clear();
+    warnings.0.retain(|entity, _| entities.contains(*entity));
     extracted.0.extend(entities.iter().filter_map(
         |(entity, mesh, global, visible, layers, unlit, pickable, skin)| {
             if visible.is_some_and(|value| !value.get()) || !mesh.tint_is_finite() {
@@ -74,10 +79,11 @@ fn extract(
             }
             let geometry = meshes.get(mesh.mesh)?.clone();
             let image = images.image(mesh.texture, None)?;
-            let palette = match geometry.skin_weights() {
-                Some(_) => Some(skin_scene.palette(entity, affine, &geometry)?),
-                None => None,
-            };
+            let palette = geometry
+                .skin_weights()
+                .map(|_| skin_scene.palette(entity, affine, &geometry))
+                .transpose();
+            let palette = warnings.palette_for_draw(entity, palette, emit_diagnostic_to_tracing)?;
             let (normal, normal_scale) = skin.filter(|_| palette.is_some() && !unlit).map_or(
                 (NormalMapState::Absent, 1.0),
                 |skin| {
@@ -104,4 +110,97 @@ fn extract(
             })
         },
     ));
+}
+
+#[derive(Default)]
+struct SkinWarnings(EntityHashMap<SkinError>);
+
+impl SkinWarnings {
+    fn palette_for_draw(
+        &mut self,
+        entity: Entity,
+        palette: Result<Option<SkinPalette>, SkinError>,
+        emit: impl FnOnce(&Diagnostic),
+    ) -> Option<Option<SkinPalette>> {
+        match palette {
+            Ok(palette) => {
+                self.0.remove(&entity);
+                Some(palette)
+            }
+            Err(error) => {
+                if self.0.insert(entity, error) != Some(error) {
+                    emit(&Diagnostic {
+                        severity: DiagnosticSeverity::Warning,
+                        code: Some("render2d.mesh-skin".into()),
+                        message: format!("Skipping skinned mesh draw for {entity}: {error}"),
+                        location: None,
+                    });
+                }
+                None
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use nara_core::Vec2;
+    use nara_ecs::{World, bevy_ecs::system::SystemState};
+
+    use crate::mesh2d::{Bone2d, Mesh2dVertex, Skeleton2d, SkinWeight2d};
+
+    use super::*;
+
+    #[test]
+    fn invalid_skin_warns_on_drop_and_again_after_repair() {
+        let vertices = [Vec2::ZERO, Vec2::X, Vec2::Y].map(|position| Mesh2dVertex {
+            position,
+            uv: Vec2::ZERO,
+            color: [1.0; 4],
+        });
+        let mesh = Mesh2dAsset::new_skinned(
+            vertices.to_vec(),
+            vec![0, 1, 2],
+            vec![SkinWeight2d::rigid(0); 3],
+        )
+        .unwrap();
+        let mut world = World::new();
+        let entity = world.spawn(MeshSkin2d::default()).id();
+        let bone = world.spawn_empty().id();
+        let mut params = SystemState::<SkinScene>::new(&mut world);
+        let mut emitted = Vec::new();
+        let mut warnings = SkinWarnings::default();
+        let mut draw = |world: &mut World| {
+            let skin = params.get(world).unwrap();
+            let palette = skin.palette(entity, Affine2::IDENTITY, &mesh).map(Some);
+            warnings.palette_for_draw(entity, palette, |diagnostic| {
+                emitted.push(diagnostic.clone())
+            })
+        };
+
+        assert!(draw(&mut world).is_none());
+        assert!(draw(&mut world).is_none());
+        world.entity_mut(entity).insert(Skeleton2d {
+            joints: vec![bone.into()],
+        });
+        assert!(draw(&mut world).is_none());
+        assert!(draw(&mut world).is_none());
+        world.entity_mut(bone).insert(Bone2d::default());
+        assert_eq!(
+            draw(&mut world).unwrap().unwrap().as_ref(),
+            [Affine2::IDENTITY]
+        );
+        world.entity_mut(bone).remove::<Bone2d>();
+        assert!(draw(&mut world).is_none());
+
+        assert_eq!(emitted.len(), 3);
+        assert!(
+            emitted
+                .iter()
+                .all(|diagnostic| diagnostic.severity == DiagnosticSeverity::Warning)
+        );
+        assert!(emitted[0].message.contains("Skeleton2d"));
+        assert!(emitted[1].message.contains("Bone2d"));
+        assert_eq!(emitted[1], emitted[2]);
+    }
 }

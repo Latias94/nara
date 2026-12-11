@@ -49,6 +49,65 @@ pub use picking::{RAY_PICK_2D_PLUGIN_ID, RayPick2dPlugin};
 #[cfg(feature = "sprite-render")]
 pub use trail::Trail2dState;
 
+/// Cameras, drawing components, assets, and plugins for ordinary 2D rendering.
+pub mod prelude {
+    #[cfg(feature = "picking-input")]
+    pub use crate::RayPick2dPlugin;
+    #[cfg(feature = "animation")]
+    pub use crate::animation::{
+        Clip, Frame, PlaybackMode, SpriteAnimationClock, SpriteAnimationEvent,
+        SpriteAnimationPlugin, SpriteAnimationSet, SpriteAnimator,
+    };
+    #[cfg(feature = "runtime")]
+    pub use crate::camera::{
+        Camera2d, Camera2dPlugin, CameraBounds2d, CameraBrain2d, CameraFraming2d, CameraRig2d,
+        CameraRig2dPlugin, CameraShake2d, CameraShake2dState, CameraTarget2d, CameraTargetGroup2d,
+        CameraTracking2d, ParallaxLayer2d, VirtualCamera2d,
+    };
+    #[cfg(feature = "material")]
+    pub use crate::material::SamplerDescriptor;
+    #[cfg(all(feature = "sprites", feature = "image-runtime"))]
+    pub use crate::mesh2d::Mesh2dSourceHydrationPlugin;
+    #[cfg(feature = "sprite-source-hydration")]
+    pub use crate::sprite::SpriteSourceHydrationPlugin;
+    #[cfg(feature = "tilemap-source-hydration")]
+    pub use crate::tilemap::TilemapSourceHydrationPlugin;
+    #[cfg(feature = "tiles")]
+    pub use crate::tilemap::{
+        TileAtlasLayout, TileAutotileRule, TileCell, TileCoord, TileDefinition, TileIndex,
+        TileLayer, TileNeighborMatch, TileRotation, TileSet, TileSetAsset, TileTerrain,
+        TileTerrainId, Tilemap,
+    };
+    pub use crate::{
+        Bone2d, CanvasBlendMode2d, CanvasGroup2d, ClipMask2d, GpuParticleEmitter2d,
+        GpuParticleSpawnShape2d, MeshSkin2d, MultiMesh2d, MultiMesh2dInstance,
+        MultiMesh2dInstances, Pickable2d, RenderLayers, Skeleton2d, SkeletonEntity2d, SkinWeight2d,
+        Trail2d,
+    };
+    #[cfg(feature = "sprites")]
+    pub use crate::{
+        PointerPickEvent2d, RayPick2d,
+        mesh2d::{Mesh2d, Mesh2dAsset, Mesh2dError, Mesh2dPlugin, Mesh2dSource, Mesh2dVertex},
+        particles::{
+            EmissionShape2d, ParticleClock2d, ParticleEmitter2d, ParticleEmitterConfig,
+            ParticleEmitterState2d, ParticlePlugin,
+        },
+        pick_2d, pick_mesh_2d, pick_mesh_pointer_2d,
+        sprite::{NineSlice, Sprite, SpriteMaterial, SpriteScaleMode},
+    };
+    #[cfg(feature = "sprite-render")]
+    pub use crate::{
+        Trail2dState,
+        lighting::{
+            LightOccluder2d, Lighting2d, LightingDefaults2d, PointLight2d, SpotLight2d, Unlit2d,
+        },
+        sprite_render::{SpriteRenderPlugin, SpriteRenderStats},
+    };
+    #[cfg(feature = "image")]
+    pub use nara_render_core::image::ImageAsset;
+    pub use nara_render_data::{AlphaMode2d, SpriteAnchor, TextureRegion};
+}
+
 #[cfg(feature = "runtime")]
 fn register_resetting_state<T, R>(
     app: &mut nara_app::App,

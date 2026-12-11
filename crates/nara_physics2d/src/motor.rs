@@ -9,7 +9,7 @@ use nara_scene::spatial::{ChildOf, Transform2d};
 use crate::{
     CharacterMovement, CollisionGroups2d, OneWayPassThrough2d, PhysicsError, PhysicsPose2d,
     PhysicsQueryFilter2d, PhysicsWorld2d, PlatformerCharacter, PlatformerMovement, RigidBody2d,
-    TopDownCharacter,
+    TopDownCharacter, simulation::RejectionWarnings,
 };
 
 /// Opts a controller on a root entity into automatic movement. Set the world-space velocity
@@ -69,11 +69,14 @@ pub(super) fn drive_characters(
     entities: Query<Entity, bevy_ecs::query::With<CharacterMotor2d>>,
     mut characters: Query<MotorInput>,
     mut ordered: Local<Vec<Entity>>,
+    mut warnings: Local<RejectionWarnings>,
 ) {
+    warnings.0.retain(|entity| entities.contains(*entity));
     ordered.extend(entities.iter());
     ordered.sort_unstable();
     for entity in ordered.drain(..) {
         let Ok(mut input) = characters.get_mut(entity) else {
+            warnings.report(entity, "character", PhysicsError::InvalidCharacterBody);
             continue;
         };
         let base = PhysicsPose2d::from_transform(&input.transform);
@@ -110,13 +113,17 @@ pub(super) fn drive_characters(
                 _ => Err(PhysicsError::InvalidCharacterBody),
             }
         };
-        if let Ok(movement) = movement {
-            let target =
-                PhysicsPose2d::new(base.translation + movement.translation(), base.rotation);
-            if target != base {
-                target.write_transform(&mut input.transform);
-                physics.record_character_target(entity, base, target);
+        match movement {
+            Ok(movement) => {
+                warnings.0.remove(&entity);
+                let target =
+                    PhysicsPose2d::new(base.translation + movement.translation(), base.rotation);
+                if target != base {
+                    target.write_transform(&mut input.transform);
+                    physics.record_character_target(entity, base, target);
+                }
             }
+            Err(error) => warnings.report(entity, "character", error),
         }
         if input.result.movement != Some(movement) {
             input.result.movement = Some(movement);

@@ -1,25 +1,25 @@
 use std::collections::BTreeMap;
 
+#[cfg(feature = "scene-runtime")]
+use bevy_ecs::prelude::{Res, Without};
 use bevy_ecs::{
     change_detection::{DetectChanges, Ref},
     entity_disabling::Disabled,
-    error::{BevyError, warn},
     lifecycle::HookContext,
-    prelude::{Commands, Component, Entity, Has, Or, Query, Res, With, World},
+    prelude::{Commands, Component, Entity, Has, Or, Query, With},
     query::Allow,
     world::DeferredWorld,
 };
+#[cfg(feature = "scene-runtime")]
 use nara_asset::{AssetSlotRevision, Assets, Handle, tilemap::TileSetAsset};
 use nara_core::Vec2;
-use nara_scene::{
-    TilemapAsset,
-    components::TilemapSource,
-    spatial::{ChildOf, GlobalTransform2d, Transform2d},
-};
+use nara_scene::spatial::{ChildOf, GlobalTransform2d, Transform2d};
+#[cfg(feature = "scene-runtime")]
+use nara_scene::{TilemapAsset, components::TilemapSource};
 
 use crate::{
     CollisionGroups2d, CompoundBox2d, CompoundCollider2d, OneWayCollider2d, PhysicsError,
-    merge_solid_grid_rects,
+    merge_solid_grid_rects, simulation::warn_rejection,
 };
 
 const CHUNK_SIDE: i32 = 32;
@@ -29,15 +29,71 @@ pub const TILEMAP_SOLID_GROUP: u32 = 1;
 /// Default collision layer for one-way tiles whose definition omits a collision group.
 pub const TILEMAP_ONE_WAY_GROUP: u32 = 1 << 31;
 
-/// Generated static collider entities for a hydrated tilemap. Collision layers come from the
-/// tileset. One-way tiles share a compound only with tiles at the same local height.
+/// Collision behavior shared by cells that can merge into the same compound collider.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TileCollision2d {
+    pub memberships: u32,
+    pub one_way: bool,
+}
+
+impl TileCollision2d {
+    pub const SOLID: Self = Self {
+        memberships: TILEMAP_SOLID_GROUP,
+        one_way: false,
+    };
+    pub const ONE_WAY: Self = Self {
+        memberships: TILEMAP_ONE_WAY_GROUP,
+        one_way: true,
+    };
+
+    #[must_use]
+    pub const fn with_memberships(mut self, memberships: u32) -> Self {
+        self.memberships = memberships;
+        self
+    }
+}
+
+/// Static collision from an in-memory tile grid. Attach this to the entity that owns the map's
+/// transform. [`crate::Physics2dPlugin`] merges the cells and commits the collider children on
+/// the next fixed step. Replace the component after editing the grid.
+#[derive(Component, Clone, Debug)]
+#[require(Transform2d)]
+pub struct TilemapColliderGrid2d {
+    tile_size: Vec2,
+    cells: Vec<(i32, i32, TileCollision2d)>,
+}
+
+impl TilemapColliderGrid2d {
+    /// Collects occupied `(column, row, collision)` cells. Cell `(0, 0)` starts at the map's
+    /// local origin. Use positive dimensions in scene units and omit empty cells.
+    #[must_use]
+    pub fn new(
+        tile_size: Vec2,
+        cells: impl IntoIterator<Item = (i32, i32, TileCollision2d)>,
+    ) -> Self {
+        Self {
+            tile_size,
+            cells: cells.into_iter().collect(),
+        }
+    }
+}
+
+/// Generated static collider children for a tilemap. One-way tiles share a compound only with
+/// tiles at the same local height.
 #[derive(Component)]
 #[component(on_discard = discard_tilemap_colliders)]
 pub struct TilemapColliders2d {
     entities: Vec<Entity>,
-    source: (Handle<TileSetAsset>, AssetSlotRevision),
+    source: GridSource,
     scale: Vec2,
     grid_changed: bool,
+}
+
+#[derive(PartialEq, Eq)]
+enum GridSource {
+    Live,
+    #[cfg(feature = "scene-runtime")]
+    Cooked(Handle<TileSetAsset>, AssetSlotRevision),
 }
 
 impl TilemapColliders2d {
@@ -59,7 +115,46 @@ fn discard_tilemap_colliders(mut world: DeferredWorld, context: HookContext) {
     }
 }
 
-type Sources<'w, 's> = Query<
+type LiveGrids<'w, 's> = Query<
+    'w,
+    's,
+    (
+        Entity,
+        Has<Disabled>,
+        Option<Ref<'static, TilemapColliderGrid2d>>,
+        Option<&'static GlobalTransform2d>,
+        Option<&'static TilemapColliders2d>,
+    ),
+    (
+        Or<(With<TilemapColliderGrid2d>, With<TilemapColliders2d>)>,
+        Allow<Disabled>,
+    ),
+>;
+
+pub(super) fn hydrate_live_tilemap_colliders(mut commands: Commands, maps: LiveGrids) {
+    for (entity, disabled, grid, global, built) in &maps {
+        let Some(grid) = grid.filter(|_| !disabled) else {
+            if built.is_some_and(|built| built.source == GridSource::Live) {
+                commands.entity(entity).try_remove::<TilemapColliders2d>();
+            }
+            continue;
+        };
+        let scale = global.and_then(tile_scale).unwrap_or(Vec2::ZERO);
+        if built.is_some_and(|built| {
+            built.source == GridSource::Live
+                && built.scale == scale
+                && !built.grid_changed
+                && !grid.is_changed()
+        }) {
+            continue;
+        }
+        let result = build_colliders(grid.tile_size, grid.cells.iter().copied(), scale);
+        spawn_colliders(&mut commands, entity, GridSource::Live, scale, result);
+    }
+}
+
+#[cfg(feature = "scene-runtime")]
+type SceneGrids<'w, 's> = Query<
     'w,
     's,
     (
@@ -72,14 +167,16 @@ type Sources<'w, 's> = Query<
     ),
     (
         Or<(With<TilemapSource>, With<TilemapColliders2d>)>,
+        Without<TilemapColliderGrid2d>,
         Allow<Disabled>,
     ),
 >;
 
-pub(super) fn hydrate_tilemap_colliders(
+#[cfg(feature = "scene-runtime")]
+pub(super) fn hydrate_scene_tilemap_colliders(
     mut commands: Commands,
     assets: Res<Assets<TileSetAsset>>,
-    mut maps: Sources,
+    mut maps: SceneGrids,
 ) {
     for (entity, disabled, source, asset, global, mut built) in &mut maps {
         let Some(source) = source.filter(|_| !disabled) else {
@@ -98,52 +195,76 @@ pub(super) fn hydrate_tilemap_colliders(
             continue;
         };
         let scale = global.and_then(tile_scale).unwrap_or(Vec2::ZERO);
+        let grid_source = GridSource::Cooked(handle, revision.clone());
         if built.as_ref().is_some_and(|built| {
-            !built.grid_changed
-                && built.source.0 == handle
-                && &built.source.1 == revision
-                && built.scale == scale
+            !built.grid_changed && built.source == grid_source && built.scale == scale
         }) {
             continue;
         }
-        let entities = match build_colliders(&source, tileset, scale) {
-            Ok(colliders) => colliders
-                .into_iter()
-                .map(|built| {
-                    let mut child = commands.spawn((
-                        ChildOf(entity),
-                        Transform2d::from_translation(built.position),
-                        CollisionGroups2d::new(built.memberships, u32::MAX),
-                        built.collider,
-                    ));
-                    if built.one_way {
-                        child.insert(OneWayCollider2d {
-                            normal: Vec2::Y * scale.y.signum(),
-                            ..Default::default()
-                        });
-                    }
-                    child.id()
-                })
-                .collect(),
-            Err(error) => {
-                commands.queue_handled(
-                    move |_: &mut World| -> Result<(), BevyError> {
-                        Err(BevyError::warning(format!(
-                            "tilemap collider on {entity}: {error}"
-                        )))
-                    },
-                    warn,
-                );
-                Vec::new()
-            }
-        };
-        commands.entity(entity).try_insert(TilemapColliders2d {
-            entities,
-            source: (handle, revision.clone()),
-            scale,
-            grid_changed: false,
-        });
+        let cells = source
+            .cells
+            .0
+            .iter()
+            .enumerate()
+            .filter_map(|(index, &cell)| {
+                let tile = tileset.tiles.get(usize::from(cell.checked_sub(1)?))?;
+                let collision = if tile.one_way {
+                    TileCollision2d::ONE_WAY
+                } else if tile.solid {
+                    TileCollision2d::SOLID
+                } else {
+                    return None;
+                };
+                let collision = if tile.collision_group != 0 {
+                    collision.with_memberships(tile.collision_group)
+                } else {
+                    collision
+                };
+                let (x, y) = source.cell_coordinates(index)?;
+                Some((x, y, collision))
+            });
+        let result = build_colliders(source.tile_size, cells, scale);
+        spawn_colliders(&mut commands, entity, grid_source, scale, result);
     }
+}
+
+fn spawn_colliders(
+    commands: &mut Commands,
+    entity: Entity,
+    source: GridSource,
+    scale: Vec2,
+    result: Result<Vec<TileCollider>, PhysicsError>,
+) {
+    let entities = match result {
+        Ok(colliders) => colliders
+            .into_iter()
+            .map(|built| {
+                let mut child = commands.spawn((
+                    ChildOf(entity),
+                    Transform2d::from_translation(built.position),
+                    CollisionGroups2d::new(built.memberships, u32::MAX),
+                    built.collider,
+                ));
+                if built.one_way {
+                    child.insert(OneWayCollider2d {
+                        normal: Vec2::Y * scale.y.signum(),
+                        ..Default::default()
+                    });
+                }
+                child.id()
+            })
+            .collect(),
+        Err(error) => {
+            warn_rejection(entity, "tilemap collider", error);
+            Vec::new()
+        }
+    };
+    commands.entity(entity).try_insert(TilemapColliders2d {
+        entities,
+        source,
+        scale,
+        grid_changed: false,
+    });
 }
 
 fn tile_scale(global: &GlobalTransform2d) -> Option<Vec2> {
@@ -174,35 +295,21 @@ struct TileCollider {
 }
 
 fn build_colliders(
-    source: &TilemapSource,
-    tileset: &TileSetAsset,
+    tile_size: Vec2,
+    cells: impl IntoIterator<Item = (i32, i32, TileCollision2d)>,
     scale: Vec2,
 ) -> Result<Vec<TileCollider>, PhysicsError> {
+    if !tile_size.is_finite() || !tile_size.cmpgt(Vec2::ZERO).all() || scale == Vec2::ZERO {
+        return Err(PhysicsError::InvalidCollider);
+    }
     let mut chunks = BTreeMap::<ChunkLayer, Vec<(u32, u32)>>::new();
-    for (index, &cell) in source.cells.0.iter().enumerate() {
-        let Some(tile) = cell
-            .checked_sub(1)
-            .and_then(|tile| tileset.tiles.get(usize::from(tile)))
-        else {
-            continue;
-        };
-        if !tile.solid && !tile.one_way {
-            continue;
-        }
-        let Some((x, y)) = source.cell_coordinates(index) else {
-            continue;
-        };
+    for (x, y, tile) in cells {
         let local_y = y.rem_euclid(CHUNK_SIDE);
-        let memberships = match (tile.collision_group, tile.one_way) {
-            (0, true) => TILEMAP_ONE_WAY_GROUP,
-            (0, false) => TILEMAP_SOLID_GROUP,
-            (group, _) => group,
-        };
         chunks
             .entry(ChunkLayer {
                 x: x.div_euclid(CHUNK_SIDE),
                 y: y.div_euclid(CHUNK_SIDE),
-                memberships,
+                memberships: tile.memberships,
                 one_way_row: tile.one_way.then_some(local_y),
             })
             .or_default()
@@ -225,14 +332,17 @@ fn build_colliders(
                     let half = Vec2::new(rect.width as f32, rect.height as f32) * 0.5;
                     CompoundBox2d {
                         center: (Vec2::new(rect.x as f32, rect.y as f32) + half)
-                            * source.tile_size
+                            * tile_size
                             * scale,
-                        half_extents: half * source.tile_size * scale.abs(),
+                        half_extents: half * tile_size * scale.abs(),
                     }
                 })
                 .collect();
-            let position = Vec2::new((chunk.x * CHUNK_SIDE) as f32, (chunk.y * CHUNK_SIDE) as f32)
-                * source.tile_size;
+            let position =
+                Vec2::new((chunk.x * CHUNK_SIDE) as f32, (chunk.y * CHUNK_SIDE) as f32) * tile_size;
+            if !position.is_finite() {
+                return Err(PhysicsError::InvalidPose);
+            }
             Ok(TileCollider {
                 position,
                 memberships: chunk.memberships,

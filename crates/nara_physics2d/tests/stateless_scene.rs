@@ -4,7 +4,7 @@ use nara_core::Vec2;
 use nara_physics2d::{
     Collider2d, PhysicsPose2d,
     stateless::{
-        CollisionError, StaticCollisionScene, StaticQueryFilter, TopDownCharacter,
+        CollisionError, StatelessTopDownCharacter, StaticCollisionScene, StaticQueryFilter,
         rapier::{
             math::{IVector, Pose, Vector},
             prelude::{
@@ -23,7 +23,7 @@ fn empty_scene_is_immediately_queryable_and_preserves_desired_displacement() {
     let queries = scene.queries(QueryFilter::default());
     let ray = Ray::new(Vector::ZERO, Vector::X);
     assert!(queries.cast_ray(&ray, 100.0, true).is_none());
-    let character = TopDownCharacter::new(SharedShape::ball(0.25), 0.01).unwrap();
+    let character = StatelessTopDownCharacter::new(SharedShape::ball(0.25), 0.01).unwrap();
     let desired = Vec2::new(1.5, -0.25);
     for delta in [
         Duration::ZERO,
@@ -104,7 +104,7 @@ fn borrowed_native_scene_survives_movement_reuse_and_independent_scene_replaceme
         .user_data(123)
         .build()])
     .unwrap();
-    let character = TopDownCharacter::new(SharedShape::ball(0.25), 0.01).unwrap();
+    let character = StatelessTopDownCharacter::new(SharedShape::ball(0.25), 0.01).unwrap();
     let queries = scene.queries(QueryFilter::default());
     let ray = Ray::new(Vector::ZERO, Vector::X);
     let before = queries.cast_ray(&ray, 10.0, true).unwrap();

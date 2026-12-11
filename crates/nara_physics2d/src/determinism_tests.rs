@@ -2,7 +2,10 @@ use nara_app::FixedTime;
 use nara_input::replay::CanonicalDigest;
 use nara_scene::spatial::Transform2d;
 
-use crate::{App, Collider2d, Physics2dPlugin, PhysicsWorld2d, RigidBody2d, Vec2, Velocity2d};
+use crate::{
+    App, Collider2d, Physics2dPlugin, PhysicsError, PhysicsMaterial2d, PhysicsWorld2d, RigidBody2d,
+    Vec2, Velocity2d,
+};
 
 fn simulate(columns: u8, height: u8) -> Vec<[u8; 32]> {
     let mut app = App::new();
@@ -91,5 +94,90 @@ fn independent_contact_stacks_match_every_tick() {
     let baseline = simulate(4, 5);
     for _ in 0..2 {
         assert_eq!(baseline, simulate(4, 5));
+    }
+}
+
+#[test]
+fn pixel_world_configures_gravity_and_rejects_invalid_scales() {
+    let mut physics = PhysicsWorld2d::with_pixels_per_meter(100.0).unwrap();
+    assert_eq!(physics.pixels_per_meter(), 100.0);
+    assert_eq!(
+        physics.gravity(),
+        PhysicsWorld2d::default().gravity() * 100.0
+    );
+    let custom_gravity = Vec2::new(0.0, -720.0);
+    physics.set_gravity(custom_gravity).unwrap();
+    assert_eq!(physics.gravity(), custom_gravity);
+    for scale in [0.0, -1.0, f32::NAN, f32::INFINITY, f32::MAX] {
+        assert!(matches!(
+            PhysicsWorld2d::with_pixels_per_meter(scale),
+            Err(PhysicsError::InvalidPixelsPerMeter)
+        ));
+    }
+}
+
+fn scaled_trajectory(scale: f32) -> Vec<(Vec2, Velocity2d, bool)> {
+    let mut app = App::new();
+    app.add_plugin(Physics2dPlugin).unwrap();
+    let world = app.world_mut().unwrap();
+    world.insert_resource(PhysicsWorld2d::with_pixels_per_meter(scale).unwrap());
+    let frictionless = PhysicsMaterial2d {
+        friction: 0.0,
+        ..Default::default()
+    };
+    world.spawn((
+        Collider2d::rect(Vec2::new(20.0, 1.0) * scale),
+        Transform2d::from_xy(0.0, -0.5 * scale),
+        frictionless,
+    ));
+    let ball = world
+        .spawn((
+            RigidBody2d::Dynamic,
+            Collider2d::circle(0.5 * scale),
+            Transform2d::from_translation(Vec2::new(-1.0, 3.0) * scale),
+            Velocity2d {
+                linear: Vec2::new(1.25, 1.0) * scale,
+                angular: 0.5,
+            },
+            frictionless,
+        ))
+        .id();
+    (0..120)
+        .map(|_| {
+            app.step_fixed(FixedTime::DEFAULT_TIMESTEP).unwrap();
+            let world = app.world();
+            let physics = world.resource::<PhysicsWorld2d>();
+            let position = world.get::<Transform2d>(ball).unwrap().translation / scale;
+            let mut velocity = *world.get::<Velocity2d>(ball).unwrap();
+            velocity.linear /= scale;
+            (position, velocity, !physics.contacts_with(ball).is_empty())
+        })
+        .collect()
+}
+
+#[test]
+fn metered_and_pixel_trajectories_match_through_fall_and_contact() {
+    let meters = scaled_trajectory(1.0);
+    assert!(!meters[0].2);
+    assert!(meters.last().unwrap().2);
+    assert!((meters.last().unwrap().0.y - 0.5).abs() < 0.005);
+    for scale in [16.0, 100.0, 128.0] {
+        for (tick, ((position, velocity, contact), (baseline, speed, touches))) in
+            scaled_trajectory(scale)
+                .into_iter()
+                .zip(meters.iter().copied())
+                .enumerate()
+        {
+            assert!(
+                position.abs_diff_eq(baseline, 2e-4),
+                "scale {scale} at tick {tick}: {position} versus {baseline}"
+            );
+            assert!(
+                velocity.linear.abs_diff_eq(speed.linear, 2e-4),
+                "scale {scale} at tick {tick}: {velocity:?} versus {speed:?}"
+            );
+            assert!((velocity.angular - speed.angular).abs() < 2e-4);
+            assert_eq!(contact, touches, "scale {scale} at tick {tick}");
+        }
     }
 }

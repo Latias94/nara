@@ -291,7 +291,7 @@ fn point_light_reverses_relief_and_respects_sprite_orientation() {
     let tilted = image_asset(world, 1, 1, [normal_pixel(Vec3::new(-0.96, 0.0, 0.28))]);
     let up = image_asset(world, 1, 1, [normal_pixel(Vec3::new(0.0, 0.96, 0.28))]);
     let sprite = world
-        .spawn(Sprite::from_texture(albedo, Vec2::splat(5.0)).with_normal_map(sphere))
+        .spawn(Sprite::from_image(albedo, Vec2::splat(5.0)).with_normal_map(sphere))
         .id();
     let light = world
         .spawn((

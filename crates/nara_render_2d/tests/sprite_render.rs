@@ -612,7 +612,7 @@ fn queueing_records_missing_prepared_texture_snapshot() {
     app.world_mut()
         .expect("app should allow world mutation")
         .spawn((
-            Sprite::from_texture(
+            Sprite::from_image(
                 nara_asset::allocate_anonymous_handle().unwrap(),
                 Vec2::new(10.0, 10.0),
             ),
@@ -646,7 +646,7 @@ fn queueing_uses_prepared_image_resource_keys_and_uvs() {
     app.world_mut()
         .expect("app should allow world mutation")
         .spawn((
-            Sprite::from_texture(image, Vec2::new(10.0, 10.0))
+            Sprite::from_image(image, Vec2::new(10.0, 10.0))
                 .with_texture_region(TextureRegion::new(Vec2::new(0.25, 0.0), Vec2::splat(0.5))),
             Transform2d::default(),
         ));
@@ -860,13 +860,13 @@ fn same_image_with_different_samplers_splits_batches() {
     app.world_mut()
         .expect("app should allow world mutation")
         .spawn((
-            Sprite::from_texture(image, Vec2::new(10.0, 10.0)),
+            Sprite::from_image(image, Vec2::new(10.0, 10.0)),
             Transform2d::default(),
         ));
     app.world_mut()
         .expect("app should allow world mutation")
         .spawn((
-            Sprite::from_texture(image, Vec2::new(10.0, 10.0))
+            Sprite::from_image(image, Vec2::new(10.0, 10.0))
                 .with_sampler(SamplerDescriptor::NEAREST_CLAMP),
             Transform2d::default(),
         ));

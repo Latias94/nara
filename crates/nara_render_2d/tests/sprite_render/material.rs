@@ -75,14 +75,14 @@ fn offscreen_multitexture_extraction_preserves_diagnostics_with_two_or_zero_view
     ));
     let base_missing = world
         .spawn((
-            Sprite::from_texture(missing, Vec2::ONE),
+            Sprite::from_image(missing, Vec2::ONE),
             offscreen,
             binding.clone(),
         ))
         .id();
     let invalid_uv = world
         .spawn((
-            Sprite::from_texture(missing, Vec2::ONE)
+            Sprite::from_image(missing, Vec2::ONE)
                 .with_texture_region(TextureRegion::new(Vec2::ZERO, Vec2::splat(-1.0))),
             offscreen,
             binding.clone(),
@@ -193,7 +193,7 @@ fn sliced_draw_keeps_one_image_generation_when_prepare_publishes_replacements() 
     world.insert_resource(states);
     spawn_camera(world);
     world.spawn((
-        Sprite::from_texture(base, Vec2::splat(12.0))
+        Sprite::from_image(base, Vec2::splat(12.0))
             .with_scale_mode(SpriteScaleMode::Sliced(NineSlice::new(1.0, 1.0, 1.0, 1.0))),
         binding,
     ));

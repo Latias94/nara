@@ -83,3 +83,37 @@ pub use plugin::{INPUT_PLUGIN_DECLARATION, INPUT_PLUGIN_ID, InputPlugin, InputSe
 pub use rumble::{GamepadRumble, MAX_GAMEPAD_RUMBLE_DURATION};
 pub use state::{ActionMap, ActionMapInstallError, ActionMaps, MAX_SEAT_ACTION_MAPS};
 pub use trigger::ActionTrigger;
+
+/// Actions, physical controls, and the systems and events used by games.
+pub mod prelude {
+    #[cfg(feature = "replay")]
+    pub use crate::replay::{
+        FixedInput, FixedInputReplay, FixedInputReplayPlugin, ReplayError, ReplayLog,
+    };
+    pub use crate::{
+        ActionBinding, ActionBuffer, ActionContext, ActionContextDefinition, ActionEdge, ActionId,
+        ActionIdError, ActionMap, ActionMapBuilder, ActionMapDefinition, ActionMapError,
+        ActionMapInstallError, ActionMapLimits, ActionMaps, ActionPhase, ActionSeat, ActionState,
+        ActionTransform, ActionTrigger, ActionValue, ActionValueKind, ActiveInputDevice,
+        Axis2dBinding, AxisDeadZone, AxisDirection, AxisValue, BindingId, BindingOverride,
+        ButtonInput, ButtonTransition, ButtonTransitionPhase, CalibrationError, DeadZoneShape,
+        DeviceCalibrationKey, DeviceCalibrationProfile, DeviceCalibrations, GamepadAxis,
+        GamepadButton, GamepadInput, GamepadInputKind, GamepadLayout, GamepadRumble, ImeEvent,
+        ImeEventKind, InputBinding, InputCapture, InputCaptureResult, InputDeviceKind, InputEdge,
+        InputEdgeKind, InputFrame, InputPlugin, InputPointerId, InputSeatId, InputSet,
+        InputWindowEvent, InputWindowId, KeyCode, KeyboardContext, MouseAxis, MouseButton,
+        MouseWheel, MouseWheelUnit, PointerCalibration, PointerState, RadialDeadZone,
+        RebindOverrides, RebindPolicy, StickCalibration, StickCalibrationSession, TextInput,
+        TouchInput, TouchPhase, TriggerCalibration,
+    };
+    #[cfg(all(
+        feature = "gamepad",
+        any(
+            windows,
+            target_os = "linux",
+            target_os = "macos",
+            all(target_arch = "wasm32", target_os = "unknown")
+        )
+    ))]
+    pub use crate::{GamepadDevice, GamepadDevices, GamepadPlugin, GamepadRoute};
+}

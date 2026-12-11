@@ -471,15 +471,11 @@ fn native_vectors_use_digital_diagonals_with_radial_gamepad_input() {
         .declare_context(ActionContext::gameplay(), true)
         .unwrap();
     builder
-        .bind_axis_2d(
-            action("move"),
-            Axis2dBinding::Digital {
-                left: InputBinding::Key(KeyCode::KeyA),
-                right: InputBinding::Key(KeyCode::KeyD),
-                down: InputBinding::Key(KeyCode::KeyS),
-                up: InputBinding::Key(KeyCode::KeyW),
-            },
-        )
+        .wasd(action("move"))
+        .unwrap()
+        .arrow_keys(action("move"))
+        .unwrap()
+        .bind_key(action("jump"), KeyCode::Space)
         .unwrap();
     builder
         .bind_axis_2d(
@@ -495,14 +491,14 @@ fn native_vectors_use_digital_diagonals_with_radial_gamepad_input() {
         )
         .unwrap();
     builder
-        .bind(ActionBinding::gamepad_axis_typed(
+        .bind(ActionBinding::gamepad_axis(
             action("scalar"),
             GamepadAxis::RightStickY,
             AxisDeadZone::NONE,
             false,
         ))
         .unwrap();
-    let mut app = app_with(compile(builder));
+    let mut app = app_with(builder.build().unwrap());
     let seat = InputSeatId::PRIMARY;
     send(
         &mut app,
@@ -512,6 +508,20 @@ fn native_vectors_use_digital_diagonals_with_radial_gamepad_input() {
     advance(&mut app, 0);
     let vector = |app: &App| app.world().resource::<ActionState>().axis_2d("move");
     assert!(vector(&app).abs_diff_eq(Vec2::ONE.normalize(), 1e-6));
+    send(
+        &mut app,
+        seat,
+        [
+            key(KeyCode::KeyD, false),
+            key(KeyCode::KeyW, false),
+            key(KeyCode::ArrowLeft, true),
+            key(KeyCode::ArrowDown, true),
+            key(KeyCode::Space, true),
+        ],
+    );
+    advance(&mut app, 0);
+    assert!(vector(&app).abs_diff_eq(Vec2::NEG_ONE.normalize(), 1e-6));
+    assert!(app.world().resource::<ActionState>().button("jump"));
 
     let axis = |axis, value| InputEdgeKind::Gamepad {
         gamepad: 1,
@@ -524,8 +534,8 @@ fn native_vectors_use_digital_diagonals_with_radial_gamepad_input() {
         &mut app,
         seat,
         [
-            key(KeyCode::KeyD, false),
-            key(KeyCode::KeyW, false),
+            key(KeyCode::ArrowLeft, false),
+            key(KeyCode::ArrowDown, false),
             axis(GamepadAxis::LeftStickY, 0.2),
         ],
     );
@@ -560,7 +570,7 @@ fn definitions_round_trip_trigger_and_native_axis_bindings() {
         .declare_context(ActionContext::gameplay(), true)
         .unwrap();
     let bindings = [
-        ActionBinding::gamepad_button_typed(action("confirm"), GamepadButton::South).with_chord(&[
+        ActionBinding::gamepad_button(action("confirm"), GamepadButton::South).with_chord(&[
             InputBinding::GamepadButton(GamepadButton::LeftShoulder.code()),
         ]),
         ActionBinding::key(action("evade"), KeyCode::Space)

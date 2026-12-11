@@ -345,7 +345,7 @@ mod plugin {
                             .placement(entity, projected.mapping)
                             .map(|pose| pose.presented)
                     },
-                    |entity, host, mesh| self.skin_scene.palette(entity, host, mesh),
+                    |entity, host, mesh| self.skin_scene.palette(entity, host, mesh).ok(),
                 )
             });
             sprite_hits

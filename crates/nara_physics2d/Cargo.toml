@@ -8,7 +8,7 @@ description = "Fixed-step ECS physics and stateless collision queries for Nara g
 
 [dependencies]
 bevy_ecs.workspace = true
-nara_app.workspace = true
+nara_app = { workspace = true, features = ["diagnostics"] }
 nara_asset = { workspace = true, optional = true, features = ["runtime"] }
 nara_core.workspace = true
 nara_physics.workspace = true

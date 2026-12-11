@@ -61,7 +61,7 @@ fn each_view_keeps_its_order_while_offscreen_material_diagnostics_run_once() {
             Vec2::ZERO,
         ),
         (
-            Sprite::from_texture(missing, Vec2::splat(2.0)),
+            Sprite::from_image(missing, Vec2::splat(2.0)),
             Vec2::splat(100.0),
         ),
         (

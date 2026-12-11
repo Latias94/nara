@@ -11,6 +11,22 @@ use super::{Bone2d, Mesh2dAsset, MeshSkin2d, Skeleton2d, SkeletonEntity2d};
 
 pub(crate) type SkinPalette = Arc<[Affine2]>;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+pub(crate) enum SkinError {
+    #[error("weighted mesh requires MeshSkin2d")]
+    MissingSkin,
+    #[error("the skin's Skeleton2d is missing or could not be resolved")]
+    MissingSkeleton,
+    #[error("Skeleton2d joint {0} is missing or could not be resolved")]
+    MissingJoint(u16),
+    #[error("joint {0} requires Bone2d and GlobalTransform2d")]
+    MissingBone(u16),
+    #[error("joint {0} produces a non-finite skin transform")]
+    InvalidBoneTransform(u16),
+    #[error("the mesh transform must be finite and invertible")]
+    InvalidMeshTransform,
+}
+
 type RigComponents<'a> = (
     Option<&'a MeshSkin2d>,
     Option<&'a Skeleton2d>,
@@ -37,6 +53,7 @@ pub(crate) fn world_palette(
                 entity.get(),
             ))
         })
+        .ok()
     }
 }
 
@@ -60,7 +77,7 @@ impl SkinScene<'_, '_> {
         owner: Entity,
         host: Affine2,
         mesh: &Mesh2dAsset,
-    ) -> Option<SkinPalette> {
+    ) -> Result<SkinPalette, SkinError> {
         palette(owner, host, mesh, self.scenes.as_deref(), |entity| {
             self.entities.get(entity).ok()
         })
@@ -73,7 +90,7 @@ fn palette<'w>(
     mesh: &Mesh2dAsset,
     scenes: Option<&SceneManager>,
     entity: impl Fn(Entity) -> Option<RigComponents<'w>>,
-) -> Option<SkinPalette> {
+) -> Result<SkinPalette, SkinError> {
     let resolve = |reference: SkeletonEntity2d, member: Option<&SceneMember>| {
         if let Some(live) = reference.live {
             return entity(live);
@@ -82,30 +99,35 @@ fn palette<'w>(
         let id = *scenes?.entities(member.0)?.get(&reference.scene?)?;
         entity(id).filter(|target| target.4 == Some(member))
     };
-    let owner = entity(owner)?;
-    let root = match owner.0?.skeleton {
-        Some(reference) => resolve(reference, owner.4)?,
+    let owner = entity(owner).ok_or(SkinError::MissingSkin)?;
+    let skin = owner.0.ok_or(SkinError::MissingSkin)?;
+    let root = match skin.skeleton {
+        Some(reference) => resolve(reference, owner.4).ok_or(SkinError::MissingSkeleton)?,
         None => owner,
     };
-    let rig = root.1?;
+    let rig = root.1.ok_or(SkinError::MissingSkeleton)?;
     let joint_count = mesh.required_joint_count();
-    let joints = rig.joints.get(..joint_count)?;
     let host = host.as_daffine2();
     if !host.is_finite() || host.matrix2.determinant() == 0.0 {
-        return None;
+        return Err(SkinError::InvalidMeshTransform);
     }
     let mesh_from_world = host.inverse();
     let mut palette = vec![Affine2::IDENTITY; joint_count];
     for &joint in mesh.required_joints() {
         let index = usize::from(joint);
-        let (_, _, bone, pose, _) = resolve(joints[index], root.4)?;
-        let pose = pose?.affine().as_daffine2();
-        let inverse_bind = bone?.inverse_bind().as_daffine2();
-        let transform = (mesh_from_world * pose * inverse_bind).as_affine2();
+        let (_, _, bone, pose, _) = rig
+            .joints
+            .get(index)
+            .and_then(|&reference| resolve(reference, root.4))
+            .ok_or(SkinError::MissingJoint(joint))?;
+        let (bone, pose) = bone.zip(pose).ok_or(SkinError::MissingBone(joint))?;
+        let transform =
+            (mesh_from_world * pose.affine().as_daffine2() * bone.inverse_bind().as_daffine2())
+                .as_affine2();
         if !transform.is_finite() {
-            return None;
+            return Err(SkinError::InvalidBoneTransform(joint));
         }
         palette[index] = transform;
     }
-    Some(palette.into())
+    Ok(palette.into())
 }

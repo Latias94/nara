@@ -121,17 +121,18 @@ impl ActionBinding {
     }
 
     #[must_use]
-    pub fn gamepad_button(action: ActionId, button: u16) -> Self {
+    pub fn gamepad_button(action: ActionId, button: GamepadButton) -> Self {
+        Self::gamepad_button_raw(action, button.code())
+    }
+
+    /// Binds a button using its numeric input code.
+    #[must_use]
+    pub fn gamepad_button_raw(action: ActionId, button: u16) -> Self {
         Self::new(
             action,
             InputBinding::GamepadButton(button),
             ActionTransform::Button,
         )
-    }
-
-    #[must_use]
-    pub fn gamepad_button_typed(action: ActionId, button: GamepadButton) -> Self {
-        Self::gamepad_button(action, button.code())
     }
 
     #[must_use]
@@ -168,21 +169,22 @@ impl ActionBinding {
     #[must_use]
     pub fn gamepad_axis(
         action: ActionId,
+        axis: GamepadAxis,
+        dead_zone: AxisDeadZone,
+        inverted: bool,
+    ) -> Self {
+        Self::gamepad_axis_raw(action, axis.code(), dead_zone, inverted)
+    }
+
+    /// Binds an axis using its numeric input code.
+    #[must_use]
+    pub fn gamepad_axis_raw(
+        action: ActionId,
         axis: u16,
         dead_zone: AxisDeadZone,
         inverted: bool,
     ) -> Self {
         Self::analog(action, InputBinding::GamepadAxis(axis), dead_zone, inverted)
-    }
-
-    #[must_use]
-    pub fn gamepad_axis_typed(
-        action: ActionId,
-        axis: GamepadAxis,
-        dead_zone: AxisDeadZone,
-        inverted: bool,
-    ) -> Self {
-        Self::gamepad_axis(action, axis.code(), dead_zone, inverted)
     }
 
     fn analog(
@@ -428,7 +430,7 @@ mod tests {
         for binding in [
             ActionBinding::key(action.clone(), KeyCode::Enter),
             ActionBinding::mouse(action.clone(), MouseButton::Left),
-            ActionBinding::gamepad_button(action, u16::MAX),
+            ActionBinding::gamepad_button_raw(action, u16::MAX),
         ] {
             assert_eq!(binding.transform, ActionTransform::Button);
             assert_eq!(binding.value_kind(), ActionValueKind::Button);
@@ -480,7 +482,7 @@ mod tests {
     #[test]
     fn analog_bindings_apply_explicit_dead_zones_and_inversion_to_one_value() {
         for inverted in [false, true] {
-            let binding = ActionBinding::gamepad_axis(
+            let binding = ActionBinding::gamepad_axis_raw(
                 ActionId::new("move").unwrap(),
                 u16::MAX,
                 AxisDeadZone::new(0.25).unwrap(),
@@ -515,7 +517,7 @@ mod tests {
     fn invalid_input_transform_pairs_produce_no_value() {
         let analog = ActionBinding::gamepad_axis(
             ActionId::new("move").unwrap(),
-            0,
+            GamepadAxis::LeftStickX,
             AxisDeadZone::NONE,
             false,
         );

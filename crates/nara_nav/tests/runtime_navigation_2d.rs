@@ -334,7 +334,7 @@ fn both_plugins_load_and_xy_agents_replan_on_a_resident_replacement() {
     let agent = world
         .spawn((
             Transform2d::from_translation(start),
-            NavAgent2d::autonomous(target),
+            NavAgent2d::autonomous(target).with_arrival_distance(0.001),
         ))
         .id();
     let delta = Duration::from_millis(16);
@@ -374,9 +374,11 @@ fn autonomous_motion_accumulates_sub_ulp_steps_on_a_distant_surface() {
     app.add_plugins((AssetPlugin, Nav2dPlugin)).unwrap();
     let world = app.world_mut().unwrap();
     world.insert_resource(query(mesh));
-    let mut agent = NavAgent2d::autonomous(goal).with_speed(0.0625);
-    agent.acceleration = 0.0625;
-    agent.radius = 0.0;
+    let agent = NavAgent2d::autonomous(goal)
+        .with_speed(0.0625)
+        .with_acceleration(0.0625)
+        .with_arrival_distance(0.001)
+        .with_radius(0.0);
     let entity = world
         .spawn((Transform2d::from_translation(start), agent))
         .id();
@@ -401,7 +403,7 @@ fn autonomous_disc_avoids_a_stationary_obstacle_while_manual_cursor_stays_put() 
     let path = nav
         .find_path(start, goal, &NavQueryFilter::default())
         .unwrap();
-    let mut manual = NavAgent2d::default();
+    let mut manual = NavAgent2d::default().with_radius(0.3);
     manual.set_path(path);
     assert_eq!(manual.advance(start, 1.0), Vec2::new(1.5, 2.0));
     let world = app.world_mut().unwrap();
@@ -410,15 +412,16 @@ fn autonomous_disc_avoids_a_stationary_obstacle_while_manual_cursor_stays_put() 
     let center = Vec2::new(4.0, 2.0);
     world.spawn((
         Transform2d::from_translation(center),
-        NavObstacle2d {
-            radius: 0.5,
-            enabled: true,
-        },
+        NavObstacle2d::default().with_radius(0.5),
     ));
     let agent = world
         .spawn((
             Transform2d::from_translation(start),
-            NavAgent2d::autonomous(goal),
+            NavAgent2d::autonomous(goal)
+                .with_speed(3.5)
+                .with_acceleration(12.0)
+                .with_radius(0.3)
+                .with_arrival_distance(0.001),
         ))
         .id();
     let mut shortest = f32::INFINITY;
@@ -433,4 +436,49 @@ fn autonomous_disc_avoids_a_stationary_obstacle_while_manual_cursor_stays_put() 
         position(&app, agent)
     );
     assert_eq!(position(&app, manual), Vec2::splat(0.5));
+}
+
+#[test]
+fn auto_move_follows_an_explicit_path_like_a_target() {
+    let mut app = App::new();
+    app.add_plugins((AssetPlugin, Nav2dPlugin)).unwrap();
+    let world = app.world_mut().unwrap();
+    let start = Vec2::new(0.5, 1.5);
+    let goal = Vec2::new(2.5, 1.5);
+    let nav = query(grid(3, 3, |x, y| x != 1 || y != 1));
+    let path = nav
+        .find_path(start, goal, &NavQueryFilter::default())
+        .unwrap();
+    assert!(path.points().len() > 2);
+    world.insert_resource(nav);
+
+    let agent = || {
+        NavAgent2d::default()
+            .with_speed(3.5)
+            .with_radius(0.0)
+            .with_arrival_distance(0.001)
+    };
+    let mut explicit = agent().with_auto_move(true);
+    explicit.set_path(path);
+    let mut target = agent();
+    target.set_target(goal);
+    let explicit = world.spawn(explicit).id();
+    let target = world.spawn(target).id();
+    for entity in [explicit, target] {
+        world.get_mut::<Transform2d>(entity).unwrap().translation = start;
+    }
+    let obstacle = world.spawn(NavObstacle2d::default().with_enabled(false));
+    assert!(obstacle.contains::<Transform2d>());
+
+    for _ in 0..80 {
+        app.step_fixed(Duration::from_millis(16)).unwrap();
+        assert_eq!(position(&app, explicit), position(&app, target));
+    }
+    assert!(position(&app, explicit).abs_diff_eq(goal, 0.001));
+    assert!(
+        app.world()
+            .get::<NavAgent2d>(explicit)
+            .unwrap()
+            .is_finished()
+    );
 }

@@ -39,6 +39,26 @@ pub use tiled::{
     TiledNavMeshStats, TiledNavRaycastHit, TiledNavRaycastOutcome,
 };
 
+/// Path queries, steering, and navigation plugins for XY and three-dimensional worlds.
+pub mod prelude {
+    pub use crate::{
+        Nav2dPlugin, Nav2dUpdateSet, Nav3dPlugin, NavAgent2d, NavAgent3d, NavAreaId, NavAreaMask,
+        NavMesh2dAsset, NavMesh2dQuery, NavMeshAsset, NavMeshError, NavMeshQuery, NavObstacle2d,
+        NavObstacle3d, NavObstacleShape3d, NavPath2d, NavPath2dResult, NavPath3d, NavPathLink,
+        NavPathLink2d, NavPathResult, NavQueryError, NavQueryFilter, NavRaycastHit,
+        NavRaycastHit2d, NavRaycastOutcome, NavRaycastOutcome2d, NavReachability, NavTileConfig,
+        NavTileCoord, NavUpdateSet, OffMeshLink2d, OffMeshLink3d, OffMeshLinkId, TiledNavMesh3d,
+        TiledNavMesh3dPlugin,
+    };
+    #[cfg(feature = "nav-bake")]
+    pub use crate::{
+        RerecastTileBaker,
+        bake::{
+            NavBake2dInput, NavBake2dSettings, NavBakeGeometry, NavBakeSettings, bake_nav_mesh_2d,
+        },
+    };
+}
+
 use nara_app::{
     App, CoreStage, FixedUpdateSet, FrameIntent, FrameIntentSet, Plugin, PluginCategory,
     PluginDeclaration, PluginError, PluginId,

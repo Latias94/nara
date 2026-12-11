@@ -37,7 +37,7 @@ fn native_sliced_sprites_mirror_borders_and_add_alpha_weighted_color() {
     world.insert_resource(assets);
     world.insert_resource(states);
 
-    let sprite = Sprite::from_texture(texture, Vec2::splat(4.0))
+    let sprite = Sprite::from_image(texture, Vec2::splat(4.0))
         .with_scale_mode(SpriteScaleMode::Sliced(NineSlice::new(1.0, 2.0, 2.0, 1.0)))
         .with_sampler(SamplerDescriptor::NEAREST_CLAMP)
         .with_tint(Color::rgba(1.0, 1.0, 1.0, 0.5));

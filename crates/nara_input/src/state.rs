@@ -5,8 +5,7 @@ use nara_ecs::Resource;
 
 use crate::{
     ActionBinding, ActionContext, ActionMapBindings, ActionMapBuilder, ActionMapDefinition,
-    ActionMapError, ActionMapLimitKind, ActionMapLimits, InputBinding, InputSeatId,
-    MAX_ACTION_CONTEXTS,
+    ActionMapError, ActionMapLimitKind, InputBinding, InputSeatId, MAX_ACTION_CONTEXTS,
     definition::{RebindPolicy, check_limit},
 };
 
@@ -119,15 +118,9 @@ impl std::fmt::Debug for ActionMap {
 
 impl Default for ActionMap {
     fn default() -> Self {
-        let bindings = ActionMapBuilder::new(ActionMapLimits::default())
-            .compile()
-            .expect("empty definition fits default limits")
-            .into_bindings();
-        Self::new(
-            bindings,
-            ByteLimit::new(Self::required_state_bytes()).unwrap(),
-        )
-        .expect("exact state allowance")
+        ActionMapBuilder::default()
+            .build()
+            .expect("an empty map fits the default limits")
     }
 }
 
@@ -136,15 +129,12 @@ impl ActionMap {
     pub fn from_bindings(
         bindings: impl IntoIterator<Item = ActionBinding>,
     ) -> Result<Self, ActionMapError> {
-        let mut builder = ActionMapBuilder::new(ActionMapLimits::default());
+        let mut builder = ActionMapBuilder::default();
         builder.declare_context(ActionContext::gameplay(), true)?;
         for binding in bindings {
             builder.bind(binding)?;
         }
-        Self::new(
-            builder.compile()?.into_bindings(),
-            ByteLimit::new(Self::required_state_bytes()).expect("the state allowance is nonzero"),
-        )
+        builder.build()
     }
 
     /// Fixed allowance for the live map and its configurable contexts.

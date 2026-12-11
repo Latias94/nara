@@ -199,7 +199,7 @@ fn focus_loss_and_gamepad_disconnect_clear_only_matching_controls() {
     use ButtonTransitionPhase::Pressed;
     let mut app = test_app([
         ActionBinding::key(action("confirm"), KeyCode::Enter),
-        ActionBinding::gamepad_button(action("confirm"), GamepadButton::South.code()),
+        ActionBinding::gamepad_button(action("confirm"), GamepadButton::South),
     ]);
     let seat = InputSeatId::new(1);
     let window = InputWindowId::new(7);
@@ -496,7 +496,7 @@ fn captured_axis_stays_consumed_until_recenter_or_disconnect() {
     let seat = InputSeatId::PRIMARY;
     let mut app = test_app([ActionBinding::gamepad_axis(
         action("move.x"),
-        GamepadAxis::LeftStickX.code(),
+        GamepadAxis::LeftStickX,
         AxisDeadZone::NONE,
         false,
     )]);
