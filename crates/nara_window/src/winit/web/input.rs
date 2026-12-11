@@ -23,7 +23,7 @@ use super::{
     AppRunError, EventLoopProxy, WindowId, WindowImeRect, WinitApp, WinitUserEvent,
     is_active_element,
 };
-use crate::winit::pointer_lock::PointerLockState;
+use crate::winit::{ime_geometry::editor_bounds, pointer_lock::PointerLockState};
 use crate::{ImeCompositionToken, ImeFocusToken, PointerCaptureToken, winit::convert_physical_key};
 
 #[derive(Debug)]
@@ -37,6 +37,7 @@ pub(in crate::winit) enum WebInput {
         alt_graph: bool,
     },
     Text {
+        focus: ImeFocusToken,
         text: String,
         paired_key: Option<PhysicalKey>,
     },
@@ -77,13 +78,18 @@ impl WinitApp {
                     alt_graph,
                 )?;
             }
-            WebInput::Text { text, paired_key } => self.apply_text_input(
-                id,
-                ElementState::Pressed,
-                Some(&text),
-                false,
-                paired_key.and_then(convert_physical_key),
-            )?,
+            WebInput::Text {
+                focus,
+                text,
+                paired_key,
+            } => {
+                self.apply_tagged_text(
+                    id,
+                    focus,
+                    &text,
+                    paired_key.and_then(convert_physical_key),
+                )?;
+            }
             WebInput::Ime(token, kind) => self.apply_tagged_ime(id, token, kind)?,
             WebInput::CaptureLost(token) => {
                 if self.cancel_mouse_capture(id, token)? {
@@ -123,7 +129,9 @@ impl PointerLock {
             }
             CursorGrabMode::Confined => false,
             CursorGrabMode::Locked => {
-                let Some(request) = self.state.borrow_mut().request(self.owned()) else {
+                let owned = self.owned();
+                let request = self.state.borrow_mut().request(owned);
+                let Some(request) = request else {
                     return true;
                 };
                 let Ok(result) = call_method(self.canvas.as_ref(), "requestPointerLock") else {
@@ -153,10 +161,11 @@ impl PointerLock {
     }
 
     fn changed(self: &Rc<Self>) {
+        let owned = self.owned();
         let (lost_capture, relock) = self
             .state
             .borrow_mut()
-            .lock_changed(self.owned(), self.capture.get());
+            .lock_changed(owned, self.capture.get());
         self.sender.send(WebInput::PointerLockChanged(lost_capture));
         if relock {
             self.set(CursorGrabMode::Locked);
@@ -173,11 +182,12 @@ impl PointerLock {
     }
 
     fn release_if_unrequested(&self) -> bool {
-        if !self
+        let owned = self.owned();
+        let unlock = self
             .state
             .borrow_mut()
-            .begin_unlock(self.owned(), self.capture.get())
-        {
+            .begin_unlock(owned, self.capture.get());
+        if !unlock {
             return true;
         }
         // The host page can own a different lock. Release only this canvas's lock.
@@ -206,6 +216,7 @@ impl InputSender {
 struct Listener {
     target: EventTarget,
     name: &'static str,
+    capture: bool,
     callback: Closure<dyn FnMut(Event)>,
 }
 
@@ -213,6 +224,15 @@ impl Listener {
     fn new<E: JsCast + 'static>(
         target: &EventTarget,
         name: &'static str,
+        listener: impl FnMut(E) + 'static,
+    ) -> Result<Self, AppRunError> {
+        Self::register(target, name, false, listener)
+    }
+
+    fn register<E: JsCast + 'static>(
+        target: &EventTarget,
+        name: &'static str,
+        capture: bool,
         mut listener: impl FnMut(E) + 'static,
     ) -> Result<Self, AppRunError> {
         let callback = Closure::<dyn FnMut(Event)>::new(move |event: Event| {
@@ -221,13 +241,18 @@ impl Listener {
             }
         });
         target
-            .add_event_listener_with_callback(name, callback.as_ref().unchecked_ref())
+            .add_event_listener_with_callback_and_bool(
+                name,
+                callback.as_ref().unchecked_ref(),
+                capture,
+            )
             .map_err(|_| {
                 AppRunError::runner(format!("could not listen for browser {name} events"))
             })?;
         Ok(Self {
             target: target.clone(),
             name,
+            capture,
             callback,
         })
     }
@@ -235,15 +260,18 @@ impl Listener {
 
 impl Drop for Listener {
     fn drop(&mut self) {
-        let _ = self
-            .target
-            .remove_event_listener_with_callback(self.name, self.callback.as_ref().unchecked_ref());
+        let _ = self.target.remove_event_listener_with_callback_and_bool(
+            self.name,
+            self.callback.as_ref().unchecked_ref(),
+            self.capture,
+        );
     }
 }
 
 #[derive(Default)]
 struct Composition {
     focus: Cell<Option<ImeFocusToken>>,
+    area: Cell<Option<WindowImeRect>>,
     active: Cell<Option<ImeCompositionToken>>,
     paired_key: Cell<Option<PhysicalKey>>,
 }
@@ -305,6 +333,24 @@ impl WebInputBridge {
         };
         bridge.listen_for_focus(window, &sender)?;
         bridge.listen_for_text(&sender)?;
+        let (state, canvas_for_scroll, editor) = (
+            bridge.composition.clone(),
+            canvas.clone(),
+            bridge.editor.clone(),
+        );
+        bridge.listeners.push(Listener::register(
+            window,
+            "scroll",
+            true,
+            move |_: Event| {
+                if state.focus.get().is_some()
+                    && let Err(error) =
+                        position_editor(&canvas_for_scroll, &editor, state.area.get())
+                {
+                    super::report_web_error(&error.to_string());
+                }
+            },
+        )?);
         let lock = pointer_lock.clone();
         bridge.listeners.push(Listener::new(
             document,
@@ -329,13 +375,14 @@ impl WebInputBridge {
                         .and_then(|value| value.as_string());
                     if pointer_type.as_deref() == Some("mouse")
                         && let Some(token) = capture.get()
-                        && let Some(token) = lock.state.borrow_mut().capture_lost(
+                    {
+                        PointerLockState::dispatch_capture_loss(
+                            &lock.state,
                             token,
                             name == "pointercancel",
                             lock.owned(),
-                        )
-                    {
-                        sender.send(WebInput::CaptureLost(token));
+                            |lost| sender.send(WebInput::CaptureLost(lost)),
+                        );
                     }
                 })?);
         }
@@ -482,10 +529,10 @@ impl WebInputBridge {
         let (state, events, control) = (Rc::clone(composition), sender.clone(), editor.clone());
         self.listeners
             .push(Listener::new(editor, "input", move |event: InputEvent| {
-                if state.focus.get().is_none()
-                    || state.active.get().is_some()
-                    || event.is_composing()
-                {
+                let Some(focus) = state.focus.get() else {
+                    return;
+                };
+                if state.active.get().is_some() || event.is_composing() {
                     return;
                 }
                 let paired_key = state.paired_key.take();
@@ -497,7 +544,11 @@ impl WebInputBridge {
                         "insertCompositionText" | "insertFromComposition"
                     )
                 {
-                    events.send(WebInput::Text { text, paired_key });
+                    events.send(WebInput::Text {
+                        focus,
+                        text,
+                        paired_key,
+                    });
                 }
             })?);
         Ok(())
@@ -511,13 +562,14 @@ impl WebInputBridge {
     ) -> Result<(), AppRunError> {
         let allowed = focus.is_some();
         let changed = self.composition.focus.replace(focus) != focus;
+        self.composition.area.set(area);
         if changed {
             self.composition.active.set(None);
             self.composition.paired_key.set(None);
             self.editor.set_value("");
         }
         if allowed && (changed || geometry_changed) {
-            self.position_editor(area)?;
+            position_editor(&self.canvas, &self.editor, area)?;
         }
         if !self.document.has_focus().unwrap_or(false) {
             return Ok(());
@@ -531,25 +583,22 @@ impl WebInputBridge {
         }
         Ok(())
     }
+}
 
-    fn position_editor(&self, area: Option<WindowImeRect>) -> Result<(), AppRunError> {
-        let bounds = self.canvas.get_bounding_client_rect();
-        let [[x, y], [_, height]] =
-            area.map_or([[0.0, 0.0], [0.0, 1.0]], |area| [area.position, area.size]);
-        let style = self.editor.style();
-        for (property, value) in [
-            ("left", bounds.left() + f64::from(x)),
-            ("top", bounds.top() + f64::from(y)),
-            ("height", f64::from(height.max(1.0))),
-        ] {
-            style
-                .set_property(property, &format!("{value}px"))
-                .map_err(|_| {
-                    AppRunError::runner("could not position the browser IME text control")
-                })?;
-        }
-        Ok(())
+fn position_editor(
+    canvas: &HtmlCanvasElement,
+    editor: &HtmlTextAreaElement,
+    area: Option<WindowImeRect>,
+) -> Result<(), AppRunError> {
+    let bounds = canvas.get_bounding_client_rect();
+    let bounds = editor_bounds([bounds.left(), bounds.top()], area);
+    let style = editor.style();
+    for (property, value) in ["left", "top", "height"].into_iter().zip(bounds) {
+        style
+            .set_property(property, &format!("{value}px"))
+            .map_err(|_| AppRunError::runner("could not position the browser IME text control"))?;
     }
+    Ok(())
 }
 
 impl Drop for WebInputBridge {

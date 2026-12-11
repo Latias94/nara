@@ -218,6 +218,7 @@ type DeferredResult = Arc<std::sync::Mutex<Option<BakeResult>>>;
 
 struct BakeStamp {
     grid: Arc<()>,
+    baker_generation: u64,
     coord: NavTileCoord,
     entry: PendingTile,
     obstacle_revision: u64,
@@ -334,6 +335,7 @@ impl BakeState {
                 };
                 let stamp = BakeStamp {
                     grid: Arc::clone(&grid.identity),
+                    baker_generation: grid.baker_generation,
                     coord,
                     entry,
                     obstacle_revision: grid.obstacles.revision(),
@@ -394,7 +396,8 @@ fn publish_bake(
     result: BakeResult,
 ) {
     let coord = stamp.coord;
-    if !Arc::ptr_eq(&stamp.grid, &grid.identity) {
+    if !Arc::ptr_eq(&stamp.grid, &grid.identity) || stamp.baker_generation != grid.baker_generation
+    {
         stats.discarded_stale_bakes += 1;
         return;
     }

@@ -17,7 +17,7 @@ pub use spring_arm::SpringArmState3d;
 use virtual_camera::{CameraBlendTiming3d, advance_brains, discard_brain_timing, rebase_brain};
 pub use virtual_camera::{CameraBrain3d, VirtualCamera3d};
 
-use std::f32::consts::FRAC_PI_2;
+use std::{collections::HashMap, f32::consts::FRAC_PI_2};
 
 use nara_app::{
     App, CoreStage, FixedUpdateSet, FrameExecutionStart, Plugin, PluginCategory, PluginDeclaration,
@@ -26,8 +26,8 @@ use nara_app::{
 use nara_core::{Quat, Vec3};
 use nara_ecs::{
     ChildOf, Commands, Component, DetectChangesMut, Entity, Has, IntoScheduleConfigs, Or, Query,
-    Res, ResMut, SystemParam, With, Without, World,
-    bevy_ecs::{self, query::QueryData, schedule::common_conditions::any_match_filter},
+    Res, ResMut, Resource, SystemParam, With, Without, World,
+    bevy_ecs::{self, entity::EntityHashSet, query::QueryData},
 };
 use nara_input::{INPUT_PLUGIN_ID, InputFrame, InputWindowId};
 use nara_scene::spatial::{
@@ -36,7 +36,7 @@ use nara_scene::spatial::{
 use nara_scene::{
     SceneManager, SceneMember, WorldOriginRebase, WorldOriginRebaseEvent, WorldOriginRebaseSet,
 };
-use nara_window::{CursorGrabMode, CursorOptions, PrimaryWindowId, Window, WindowId};
+use nara_window::{CursorGrabMode, CursorOptions, PrimaryWindowId, Window};
 
 use nara_render_core::scene3d::{
     Camera3d, Camera3dExtractSet, CameraShotOverride3d, CameraShotOverrides3d,
@@ -79,6 +79,7 @@ impl Plugin for CameraRig3dPlugin {
             CAMERA_RIG_3D_PLUGIN_ID,
         )?;
         app.register_required_components::<SpringArm3d, SpringArmState3d>(CAMERA_RIG_3D_PLUGIN_ID)?;
+        app.init_resource::<CursorGrabLeases>()?;
         shake::install(app)?;
         app.add_systems(WorldOriginRebase, rebase_rigs.in_set(WorldOriginRebaseSet))?
             .add_systems(
@@ -103,7 +104,7 @@ impl Plugin for CameraRig3dPlugin {
                 .chain()
                 .after(FixedUpdateSet::Finalize)
                 .run_if(exact_step)
-                .run_if(any_match_filter::<HasRig>),
+                .run_if(has_rigs_or_leases),
         )?;
         Ok(())
     }
@@ -175,6 +176,10 @@ fn exact_step(now: Res<RealTime>, start: Option<Res<FrameExecutionStart>>) -> bo
     start.is_none_or(|start| start.frame() != now.frame)
 }
 
+fn has_rigs_or_leases(rigs: Query<(), HasRig>, leases: Res<CursorGrabLeases>) -> bool {
+    !rigs.is_empty() || !leases.0.is_empty()
+}
+
 /// A live target for a code-first orbit camera or spring arm.
 #[derive(Debug, Clone, Copy, Component)]
 pub struct CameraTarget3d(pub Entity);
@@ -231,7 +236,8 @@ struct RigFrame<'w, 's> {
     time: Res<'w, VirtualTime>,
     input: Res<'w, InputFrame>,
     primary: Option<Res<'w, PrimaryWindowId>>,
-    windows: Query<'w, 's, (&'static Window, &'static mut CursorOptions)>,
+    windows: Query<'w, 's, (Entity, &'static Window, &'static mut CursorOptions)>,
+    cursor_leases: ResMut<'w, CursorGrabLeases>,
     #[cfg(feature = "physics")]
     physics: spring_arm::SpringArmPhysics<'w, 's>,
     world_poses: Query<'w, 's, &'static GlobalTransform3d>,
@@ -240,50 +246,21 @@ struct RigFrame<'w, 's> {
     commands: Commands<'w, 's>,
 }
 
-fn sync_rig_cursor_grab(
-    windows: &mut Query<'_, '_, (&'static Window, &'static mut CursorOptions)>,
-    target_window: Option<WindowId>,
-    wants_grab: bool,
-    saved: Option<(WindowId, bool, CursorGrabMode)>,
-) -> Option<(WindowId, bool, CursorGrabMode)> {
-    match (wants_grab.then_some(target_window).flatten(), saved) {
-        (Some(window_id), Some((saved_id, prev_visible, prev_grab))) if saved_id == window_id => {
-            if let Some((_, mut cursor)) = windows.iter_mut().find(|(w, _)| w.id == window_id) {
-                cursor.visible = false;
-                cursor.grab_mode = CursorGrabMode::Locked;
-            }
-            Some((saved_id, prev_visible, prev_grab))
-        }
-        (Some(window_id), previous) => {
-            if let Some((old_id, prev_visible, prev_grab)) = previous
-                && let Some((_, mut cursor)) = windows.iter_mut().find(|(w, _)| w.id == old_id)
-            {
-                cursor.visible = prev_visible;
-                cursor.grab_mode = prev_grab;
-            }
-            if let Some((_, mut cursor)) = windows.iter_mut().find(|(w, _)| w.id == window_id) {
-                let record = (window_id, cursor.visible, cursor.grab_mode);
-                cursor.visible = false;
-                cursor.grab_mode = CursorGrabMode::Locked;
-                Some(record)
-            } else {
-                None
-            }
-        }
-        (None, Some((old_id, prev_visible, prev_grab))) => {
-            if let Some((_, mut cursor)) = windows.iter_mut().find(|(w, _)| w.id == old_id) {
-                cursor.visible = prev_visible;
-                cursor.grab_mode = prev_grab;
-            }
-            None
-        }
-        (None, None) => None,
-    }
+#[derive(Default, Resource)]
+struct CursorGrabLeases(HashMap<Entity, CursorGrabLease>);
+
+struct CursorGrabLease {
+    original_visible: bool,
+    original_grab: CursorGrabMode,
+    active_holders: EntityHashSet,
 }
 
 fn advance_rigs(mut frame: RigFrame) {
     let primary = frame.primary.as_ref().map(|primary| primary.0);
     let seconds = frame.time.delta_seconds();
+    for lease in frame.cursor_leases.0.values_mut() {
+        lease.active_holders.clear();
+    }
     for mut rig in &mut frame.cameras {
         let active = !rig.child
             && rig.camera.is_some_and(|camera| camera.enabled)
@@ -309,41 +286,22 @@ fn advance_rigs(mut frame: RigFrame) {
             })
         };
         let mut next = *rig.pose;
-        if rig.orbit.is_none()
-            && let Some(state) = rig.orbit_state.as_deref()
-        {
-            sync_rig_cursor_grab(&mut frame.windows, None, false, state.saved_cursor());
+        if rig.orbit.is_none() && rig.orbit_state.is_some() {
             frame
                 .commands
                 .entity(rig.entity)
                 .try_remove::<OrbitCameraState3d>();
         }
-        match (rig.fly, rig.orbit.zip(rig.orbit_state), rig.spring) {
+        let wants_grab = match (rig.fly, rig.orbit.zip(rig.orbit_state), rig.spring) {
             (Some(mut fly), None, None) if active => {
                 let (command, wheel) = fly.sample_controls(window, &frame.input);
-                let wants_grab = seconds > 0.0 && fly.wants_cursor_grab();
-                let next_saved = sync_rig_cursor_grab(
-                    &mut frame.windows,
-                    window_id,
-                    wants_grab,
-                    fly.saved_cursor(),
-                );
-                fly.set_saved_cursor(next_saved);
                 if seconds > 0.0 {
                     fly.advance(&mut next, command, wheel, seconds);
                 }
+                fly.wants_cursor_grab()
             }
             (None, Some((settings, mut orbit)), None) if active => {
                 let controls = orbit.controls(window, &frame.input, settings.input_seat);
-                let wants_grab =
-                    seconds > 0.0 && settings.grab_cursor_on_drag && orbit.wants_cursor_grab();
-                let next_saved = sync_rig_cursor_grab(
-                    &mut frame.windows,
-                    window_id,
-                    wants_grab,
-                    orbit.saved_cursor(),
-                );
-                orbit.set_saved_cursor(next_saved);
                 let origin = if settings.target.is_none() && rig.target.is_none() {
                     Some(Vec3::ZERO)
                 } else {
@@ -357,6 +315,7 @@ fn advance_rigs(mut frame: RigFrame) {
                     };
                     orbit.advance(settings, &mut next, origin, controls, seconds);
                 }
+                settings.grab_cursor_on_drag && orbit.wants_cursor_grab()
             }
             (None, None, Some((settings, mut spring))) if active => {
                 if let Some(target) = resolve_target(settings.target)
@@ -373,25 +332,56 @@ fn advance_rigs(mut frame: RigFrame) {
                         rig.collision.copied().unwrap_or_default(),
                     );
                 }
+                false
             }
             (fly, orbit, _) => {
                 if let Some(mut fly) = fly {
                     let _ = fly.sample_controls(None, &frame.input);
                     fly.reset_motion();
-                    let next_saved =
-                        sync_rig_cursor_grab(&mut frame.windows, None, false, fly.saved_cursor());
-                    fly.set_saved_cursor(next_saved);
                 }
                 if let Some((_, mut orbit)) = orbit {
                     orbit.controls(None, &frame.input, None);
-                    let next_saved =
-                        sync_rig_cursor_grab(&mut frame.windows, None, false, orbit.saved_cursor());
-                    orbit.set_saved_cursor(next_saved);
                 }
+                false
             }
+        };
+        if wants_grab
+            && seconds > 0.0
+            && let Some(window_id) = window_id
+            && let Some((window_entity, _, cursor)) = frame
+                .windows
+                .iter()
+                .find(|(_, window, _)| window.id == window_id)
+        {
+            frame
+                .cursor_leases
+                .0
+                .entry(window_entity)
+                .or_insert_with(|| CursorGrabLease {
+                    original_visible: cursor.visible,
+                    original_grab: cursor.grab_mode,
+                    active_holders: EntityHashSet::default(),
+                })
+                .active_holders
+                .insert(rig.entity);
         }
         rig.pose.set_if_neq(next);
     }
+    frame.cursor_leases.0.retain(|&window, lease| {
+        let Ok((_, _, mut cursor)) = frame.windows.get_mut(window) else {
+            return false;
+        };
+        let active = !lease.active_holders.is_empty();
+        let mut next = *cursor;
+        next.visible = !active && lease.original_visible;
+        next.grab_mode = if active {
+            CursorGrabMode::Locked
+        } else {
+            lease.original_grab
+        };
+        cursor.set_if_neq(next);
+        active
+    });
 }
 
 const MAX_PITCH: f32 = FRAC_PI_2 - 0.001;

@@ -503,6 +503,43 @@ fn fixed_step_accelerates_turns_slows_and_leaves_manual_agents_alone() {
 }
 
 #[test]
+fn autonomous_motion_accumulates_sub_ulp_steps_on_a_distant_surface() {
+    let start = ground(131_072.0, 1.0);
+    let goal = start + Vec3::X / 16.0;
+    let mesh = rectangles(&[(start - ground(1.0, 1.0), start + ground(1.0, 1.0))]);
+    let mut app = app(query(mesh));
+    let entity = spawn(
+        &mut app,
+        start,
+        NavAgent3d::autonomous(goal)
+            .with_speed(0.0625)
+            .with_acceleration(0.0625)
+            .with_stopping_distance(0.0)
+            .with_radius(0.0),
+    );
+    tick(&mut app);
+    assert_eq!(pose(&app, entity).translation, start);
+    assert!(agent(&app, entity).velocity().x > 0.0);
+    for _ in 0..8 {
+        tick(&mut app);
+    }
+    assert_eq!(pose(&app, entity).translation, start);
+    let teleported = start + Vec3::X / 64.0;
+    app.world_mut()
+        .unwrap()
+        .get_mut::<Transform3d>(entity)
+        .unwrap()
+        .translation = teleported;
+    tick(&mut app);
+    assert_eq!(pose(&app, entity).translation, teleported);
+    for _ in 0..40 {
+        tick(&mut app);
+    }
+    assert_eq!(pose(&app, entity).translation, goal);
+    assert!(agent(&app, entity).is_finished());
+}
+
+#[test]
 fn reciprocal_agents_pass_head_on_without_contact_and_reach_both_goals() {
     let (left, right) = (ground(1.0, 3.5), ground(10.0, 3.5));
     let mut app = app(query(grid(11, 7, |_, _| true)));

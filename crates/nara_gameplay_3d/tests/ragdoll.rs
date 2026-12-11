@@ -7,7 +7,7 @@ use nara_app::{App, CoreStage, FixedTime, SpatialDiscontinuity};
 use nara_asset::model::{SkeletonAsset, SkeletonJoint};
 use nara_core::{Mat4, Quat, Vec3};
 use nara_ecs::{
-    Entity, World,
+    Component, Entity, World,
     bevy_ecs::schedule::{LogLevel, ScheduleBuildSettings},
 };
 use nara_gameplay_3d::{
@@ -806,6 +806,45 @@ fn assert_retired(world: &World, body: Entity) {
     assert!(world.get_entity(body).is_err());
     assert!(physics(world).body_pose(body).is_none());
     assert!(!physics(world).contains_joint(body));
+}
+
+#[test]
+fn a_custom_disabling_component_pauses_ragdoll_pose_before_retiring_proxies() {
+    #[derive(Component)]
+    struct Paused;
+
+    let mut app = app(Vec3::NEG_Y * 10.0);
+    let world = app.world_mut().unwrap();
+    world.register_disabling_component::<Paused>();
+    let owner = world
+        .spawn(Ragdoll3d {
+            mode: RagdollMode::Physical,
+            ..Default::default()
+        })
+        .id();
+    let base = Transform3d::from_xyz(0.0, 3.0, 0.0);
+    let bone = world.spawn((PhysicalBone3d::new(owner, BALL), base)).id();
+    for _ in 0..3 {
+        fixed(&mut app);
+    }
+    let body = proxy(app.world(), bone);
+    assert!(local(app.world(), bone).translation.y < base.translation.y);
+
+    app.world_mut().unwrap().entity_mut(owner).insert(Paused);
+    app.update_with_delta(Duration::ZERO).unwrap();
+    assert_eq!(proxy(app.world(), bone), body);
+    assert_eq!(local(app.world(), bone), base);
+
+    fixed(&mut app);
+    assert_retired(app.world(), body);
+    assert_eq!(local(app.world(), bone), base);
+
+    app.world_mut()
+        .unwrap()
+        .entity_mut(owner)
+        .remove::<Paused>();
+    fixed(&mut app);
+    assert_ne!(proxy(app.world(), bone), body);
 }
 
 #[test]

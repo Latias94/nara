@@ -95,6 +95,7 @@ pub struct NavAgent3d {
     traversing_link: bool,
     velocity: Vec3,
     desired_velocity: Vec3,
+    motion_remainder: Option<(Vec3, DVec3)>,
 }
 
 #[derive(Debug)]
@@ -153,12 +154,14 @@ impl Default for NavAgent3d {
             traversing_link: false,
             velocity: Vec3::ZERO,
             desired_velocity: Vec3::ZERO,
+            motion_remainder: None,
         }
     }
 }
 
 impl NavAgent3d {
     pub(crate) fn translate_origin(&mut self, delta: Vec3) {
+        self.motion_remainder = None;
         if let Some(target) = &mut self.target {
             *target += delta.as_dvec3();
         }
@@ -250,7 +253,7 @@ impl NavAgent3d {
     /// Distance along the remaining waypoints from a world-space position.
     #[must_use]
     pub fn remaining_distance(&self, position: Vec3) -> f32 {
-        self.route_distance(position) as f32
+        self.route_distance(position.as_dvec3()) as f32
     }
 
     /// Last fixed step's solved world-space velocity.
@@ -273,13 +276,21 @@ impl NavAgent3d {
         self.partial = false;
         self.unreachable = false;
         self.traversing_link = false;
+        self.motion_remainder = None;
     }
 
-    fn route_distance(&self, position: Vec3) -> f64 {
+    fn precise_position(&self, position: Vec3) -> DVec3 {
+        position.as_dvec3()
+            + self
+                .motion_remainder
+                .map_or(DVec3::ZERO, |(_, remainder)| remainder)
+    }
+
+    fn route_distance(&self, position: DVec3) -> f64 {
         self.remaining()
             .iter()
             .copied()
-            .fold((0.0, position.as_dvec3()), |(distance, previous), point| {
+            .fold((0.0, position), |(distance, previous), point| {
                 let point = point.as_dvec3();
                 (distance + previous.distance(point), point)
             })

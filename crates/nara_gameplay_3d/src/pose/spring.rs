@@ -20,37 +20,50 @@ use super::{
 };
 
 #[derive(Clone, Copy)]
-struct Collider {
-    origin: Vec3,
+struct Collider<Origin = Vec3> {
+    origin: Origin,
     start: Vec3,
     end: Vec3,
     radius: f32,
 }
 
-impl Collider {
-    fn from_world(shape: SpringCollider3d, global: &GlobalTransform3d) -> Option<Self> {
+impl Collider<[f64; 3]> {
+    fn from_world(
+        origin: [f64; 3],
+        shape: SpringCollider3d,
+        global: &GlobalTransform3d,
+    ) -> Option<Self> {
         let (start, end, radius) = match shape {
             SpringCollider3d::Sphere { offset, radius } => (offset, offset, radius),
             SpringCollider3d::Capsule { start, end, radius } => (start, end, radius),
         };
         let affine = global.affine();
-        let origin = global.translation();
         let start = affine.transform_vector3(start);
         let end = affine.transform_vector3(end);
         let radius = (f64::from(radius) * math::maximum_stretch(affine.matrix3.into())) as f32;
-        (origin.is_finite()
-            && start.is_finite()
-            && end.is_finite()
-            && radius.is_finite()
-            && radius > 0.0)
-            .then_some(Self {
+        (start.is_finite() && end.is_finite() && radius.is_finite() && radius > 0.0).then_some(
+            Self {
                 origin,
                 start,
                 end,
                 radius,
-            })
+            },
+        )
     }
 
+    fn relative_to(self, anchor: [f64; 3]) -> Collider {
+        Collider {
+            origin: Vec3::from_array(std::array::from_fn(|axis| {
+                (self.origin[axis] - anchor[axis]) as f32
+            })),
+            start: self.start,
+            end: self.end,
+            radius: self.radius,
+        }
+    }
+}
+
+impl Collider {
     fn clearance(self, tip: Vec3, radius: f32) -> f32 {
         let tip = tip - self.origin;
         let segment = self.end - self.start;
@@ -210,7 +223,7 @@ struct History {
 #[derive(Default)]
 pub(super) struct SpringWork {
     owners: Vec<(usize, Entity)>,
-    colliders: Vec<(Entity, Collider)>,
+    colliders: Vec<(Entity, Collider<[f64; 3]>)>,
     history: EntityHashMap<History>,
     removed: RemovedComponentReader<SpringBone3d>,
     chain: ChainWork,
@@ -231,7 +244,7 @@ struct Frame<'a> {
     dt: f32,
     time: f32,
     wind: Option<SpringWind>,
-    colliders: &'a [(Entity, Collider)],
+    colliders: &'a [(Entity, Collider<[f64; 3]>)],
 }
 
 #[derive(Clone, Copy)]
@@ -343,11 +356,12 @@ pub(super) fn solve(
     }
     work.owners.sort_unstable();
     work.colliders.clear();
-    work.colliders.extend(
-        colliders.iter(world).filter_map(|(entity, shape, pose)| {
-            Some((entity, Collider::from_world(*shape, pose)?))
-        }),
-    );
+    let sockets = &world.resource::<PoseState>().socket_poses;
+    work.colliders
+        .extend(colliders.iter(world).filter_map(|(entity, shape, pose)| {
+            let origin = sockets.precise_point(world, entity, Vec3::ZERO, &mut work.chain.path)?;
+            Some((entity, Collider::from_world(origin, *shape, pose)?))
+        }));
     work.colliders.sort_unstable_by_key(|(entity, _)| *entity);
     let time = world
         .get_resource::<VirtualTime>()
@@ -441,21 +455,20 @@ fn simulate(
             parent *= local.affine().as_daffine3();
         }
     }
-    let root_translation = world.get::<Transform3d>(root)?.translation.as_dvec3();
-    let position = parent.transform_point3(root_translation);
+    let position = sockets.precise_point_in_path(world, &work.path, Vec3::ZERO)?;
     let origin_offset = world
         .get_resource::<nara_scene::WorldOriginOffset3d>()
         .copied()
         .unwrap_or_default()
         .accumulated_offset;
     let absolute_position = [
-        position.x + origin_offset[0],
-        position.y + origin_offset[1],
-        position.z + origin_offset[2],
+        position[0] + origin_offset[0],
+        position[1] + origin_offset[1],
+        position[2] + origin_offset[2],
     ];
     parent.translation = Vec3::ZERO.as_dvec3();
     let parent = parent.as_affine3a();
-    if !math::invertible(parent) || !position.is_finite() {
+    if !math::invertible(parent) {
         return None;
     }
     let anchor = Anchor {
@@ -485,8 +498,12 @@ fn simulate(
     }
     work.colliders.clear();
     if spring.colliders.is_empty() {
-        work.colliders
-            .extend(frame.colliders.iter().map(|&(_, collider)| collider));
+        work.colliders.extend(
+            frame
+                .colliders
+                .iter()
+                .map(|&(_, collider)| collider.relative_to(position)),
+        );
     } else {
         for reference in &spring.colliders {
             if let Some(entity) = reference.resolve(world, owner)
@@ -494,12 +511,10 @@ fn simulate(
                     .colliders
                     .binary_search_by_key(&entity, |&(entity, _)| entity)
             {
-                work.colliders.push(frame.colliders[index].1);
+                work.colliders
+                    .push(frame.colliders[index].1.relative_to(position));
             }
         }
-    }
-    for collider in &mut work.colliders {
-        collider.origin = (collider.origin.as_dvec3() - position).as_vec3();
     }
 
     let threshold = spring.teleport_distance.max(0.0);

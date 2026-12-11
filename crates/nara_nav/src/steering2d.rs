@@ -52,6 +52,7 @@ pub struct NavAgent2d {
     partial: bool,
     velocity: Vec2,
     desired_velocity: Vec2,
+    motion_remainder: Option<(Vec2, DVec2)>,
 }
 
 #[derive(Debug)]
@@ -93,6 +94,7 @@ impl Default for NavAgent2d {
             partial: false,
             velocity: Vec2::ZERO,
             desired_velocity: Vec2::ZERO,
+            motion_remainder: None,
         }
     }
 }
@@ -227,6 +229,7 @@ impl NavAgent2d {
         self.path = None;
         self.next = 0;
         self.partial = false;
+        self.motion_remainder = None;
     }
 
     fn is_crossing(&self) -> bool {
@@ -239,7 +242,7 @@ impl NavAgent2d {
         })
     }
 
-    fn consume_waypoints(&mut self, position: Vec2) {
+    fn consume_waypoints(&mut self, position: DVec2) {
         while let Some(&target) = self.remaining().first() {
             let tolerance = if self.remaining().len() == 1 && self.next != 0 && !self.is_crossing()
             {
@@ -249,7 +252,7 @@ impl NavAgent2d {
                 // arrival threshold. Only admit the rounding of world-space poses here.
                 f64::from(target.abs().max_element()) * f64::from(f32::EPSILON) * 2.0
             };
-            if target.as_dvec2().distance(position.as_dvec2()) > tolerance {
+            if target.as_dvec2().distance(position) > tolerance {
                 break;
             }
             self.next += 1;
@@ -292,9 +295,10 @@ impl NavAgent2d {
         if let Some(plan) = self.plan.as_mut() {
             plan.auto_repath = self.auto_repath;
         }
+        let position = self.precise_position(position);
         self.consume_waypoints(position);
         let waypoint = self.remaining().first()?.as_dvec2();
-        let offset = waypoint - position.as_dvec2();
+        let offset = waypoint - position;
         let distance = offset.length();
         let direction = offset / distance;
         let speed = nonnegative(self.speed);
@@ -319,5 +323,12 @@ impl NavAgent2d {
             approach: self.next == 0,
             crossing: self.is_crossing(),
         })
+    }
+
+    fn precise_position(&self, position: Vec2) -> DVec2 {
+        position.as_dvec2()
+            + self
+                .motion_remainder
+                .map_or(DVec2::ZERO, |(_, remainder)| remainder)
     }
 }

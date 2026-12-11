@@ -344,6 +344,18 @@ fn send(
     ));
 }
 
+fn announce_route(
+    output: &mut Messages<InputEdge>,
+    route: GamepadRoute,
+    gamepad: u64,
+    snapshot: impl IntoIterator<Item = GamepadInputKind>,
+) {
+    send(output, route, gamepad, GamepadInputKind::Connected);
+    for kind in snapshot {
+        send(output, route, gamepad, kind);
+    }
+}
+
 fn update_route(
     output: &mut Messages<InputEdge>,
     device: &mut GamepadDevice,
@@ -360,7 +372,11 @@ fn update_route(
     if let Some(route) = device.route {
         #[cfg(target_arch = "wasm32")]
         backend.reset_samples(device.native);
-        send(output, route, device.id(), GamepadInputKind::Connected);
+        #[cfg(any(windows, target_os = "linux"))]
+        let snapshot = backend.snapshot(device.native);
+        #[cfg(not(any(windows, target_os = "linux")))]
+        let snapshot = [];
+        announce_route(output, route, device.id(), snapshot);
     }
     device.emitted_route = device.route;
 }

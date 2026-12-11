@@ -377,6 +377,27 @@ impl WinitApp {
         self.input_installed() && self.accepts_focused_input(window_id)
     }
 
+    #[cfg(any(test, target_arch = "wasm32"))]
+    pub(super) fn apply_tagged_text(
+        &mut self,
+        id: WindowId,
+        focus: ImeFocusToken,
+        text: &str,
+        paired_key: Option<KeyCode>,
+    ) -> Result<(), AppRunError> {
+        self.sync_surface_input()?;
+        if self.accepts_native_ime(id)
+            && self
+                .input_windows
+                .get(&id)
+                .and_then(|input| input.lifecycle.ime_focus())
+                == Some(focus)
+        {
+            self.apply_text_input(id, ElementState::Pressed, Some(text), false, paired_key)?;
+        }
+        Ok(())
+    }
+
     pub(super) fn apply_text_input(
         &mut self,
         window_id: WindowId,

@@ -1,6 +1,9 @@
 use std::collections::BTreeMap;
 
-use nara_ecs::{Query, Res, ResMut, Resource, bevy_ecs::message::MessageWriter};
+use nara_ecs::{
+    Query, Res, ResMut, Resource,
+    bevy_ecs::{entity::Entities, message::MessageWriter},
+};
 use nara_scene::WorldOriginRebaseEvent;
 
 use super::{
@@ -49,6 +52,7 @@ pub(super) fn dispatch_scene_picks(
     input: Res<InputFrame>,
     pointer: WorldPointer<'_, '_>,
     cameras: Query<&RayPick3d>,
+    entities: &Entities,
     hits: Res<WorldPointerHits3d>,
     mut routes: ResMut<PointerRoutes>,
     mut events: Picks,
@@ -62,7 +66,9 @@ pub(super) fn dispatch_scene_picks(
             return false;
         }
         let present = |pick: PointerPick3d| {
-            cameras.contains(pick.camera) && pointer.is_3d_view_presented(*window, pick.view)
+            entities.contains_spawned(pick.hit.entity)
+                && cameras.contains(pick.camera)
+                && pointer.is_3d_view_presented(*window, pick.view)
         };
         if track.hover.is_some_and(|pick| !present(pick)) {
             track.set_hover(None, &mut events);

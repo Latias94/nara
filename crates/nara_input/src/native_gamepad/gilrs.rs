@@ -5,8 +5,11 @@ use std::{
 };
 
 use ::gilrs::{
-    Axis, EventType, Filter, Gamepad, Gilrs, GilrsBuilder,
-    ev::filter::{axis_dpad_to_button, deadzone},
+    Axis, Button, EventType, Filter, Gamepad, Gilrs, GilrsBuilder,
+    ev::{
+        Code,
+        filter::{axis_dpad_to_button, deadzone},
+    },
 };
 use nara_app::RuntimeCloseProgress;
 
@@ -80,14 +83,30 @@ impl Backend {
             .map(|(_, gamepad)| device_info(gamepad, self.force_feedback))
     }
 
+    pub(super) fn snapshot(&self, id: DeviceId) -> impl Iterator<Item = GamepadInputKind> + '_ {
+        self.gilrs
+            .connected_gamepad(id)
+            .into_iter()
+            .flat_map(|pad| {
+                snapshot_samples(
+                    move |button| pad.is_pressed(button),
+                    move |axis| {
+                        let code = pad.axis_code(axis)?;
+                        let value = pad.state().axis_data(code)?.value();
+                        Some((value, is_analog_trigger(pad, axis, code)))
+                    },
+                )
+            })
+    }
+
     pub(super) fn next_event(&mut self) -> Option<BackendEvent> {
         let raw = self.gilrs.next_event()?;
         // A native trigger axis is centered at zero and rests at -1 in Gilrs.
         // A button mapped to that axis already reports 0 on release.
         let analog_trigger = matches!(
             raw.event,
-            EventType::AxisChanged(Axis::LeftZ | Axis::RightZ, _, code)
-                if self.gilrs.gamepad(raw.id).deadzone(code).is_some()
+            EventType::AxisChanged(axis, _, code)
+                if is_analog_trigger(self.gilrs.gamepad(raw.id), axis, code)
         );
         let stick = matches!(
             raw.event,
@@ -181,6 +200,52 @@ fn device_info(gamepad: Gamepad<'_>, force_feedback: bool) -> DeviceInfo {
     }
 }
 
+fn is_analog_trigger(gamepad: Gamepad<'_>, axis: Axis, code: Code) -> bool {
+    matches!(axis, Axis::LeftZ | Axis::RightZ) && gamepad.deadzone(code).is_some()
+}
+
+pub(super) fn snapshot_samples(
+    pressed: impl Fn(Button) -> bool,
+    sample: impl Fn(Axis) -> Option<(f32, bool)>,
+) -> impl Iterator<Item = GamepadInputKind> {
+    controls::BUTTONS
+        .iter()
+        .copied()
+        .filter(move |&button| pressed(button))
+        .filter_map(move |button| {
+            Some(GamepadInputKind::Button {
+                button: controls::button_from_native(button)?,
+                phase: ButtonTransitionPhase::Pressed,
+            })
+        })
+        .chain(controls::AXES.iter().copied().filter_map(move |axis| {
+            let (value, analog_trigger) = sample(axis)?;
+            match axis_sample(axis, value, analog_trigger)? {
+                GamepadInputKind::Axis { value, .. } if value == AxisValue::ZERO => None,
+                kind => Some(kind),
+            }
+        }))
+}
+
+fn axis_sample(axis: Axis, value: f32, analog_trigger: bool) -> Option<GamepadInputKind> {
+    let value = AxisValue::new(value).ok()?;
+    let value = if analog_trigger {
+        let normalized = (value.get() + 1.0) * 0.5;
+        // Gilrs offsets the bottom sample by one step for odd native spans such as 255.
+        if normalized <= 1.0 / 256.0 {
+            AxisValue::ZERO
+        } else {
+            AxisValue::new(normalized).ok()?
+        }
+    } else {
+        value
+    };
+    Some(GamepadInputKind::Axis {
+        axis: controls::axis_from_native(axis)?,
+        value,
+    })
+}
+
 pub(super) fn gamepad_sample(event: EventType, analog_trigger: bool) -> Option<GamepadInputKind> {
     match event {
         EventType::ButtonPressed(button, _) => Some(GamepadInputKind::Button {
@@ -191,24 +256,7 @@ pub(super) fn gamepad_sample(event: EventType, analog_trigger: bool) -> Option<G
             button: controls::button_from_native(button)?,
             phase: ButtonTransitionPhase::Released,
         }),
-        EventType::AxisChanged(axis, value, _) => {
-            let value = AxisValue::new(value).ok()?;
-            let value = if analog_trigger {
-                let normalized = (value.get() + 1.0) * 0.5;
-                // Gilrs offsets the bottom sample by one step for odd native spans such as 255.
-                if normalized <= 1.0 / 256.0 {
-                    AxisValue::ZERO
-                } else {
-                    AxisValue::new(normalized).ok()?
-                }
-            } else {
-                value
-            };
-            Some(GamepadInputKind::Axis {
-                axis: controls::axis_from_native(axis)?,
-                value,
-            })
-        }
+        EventType::AxisChanged(axis, value, _) => axis_sample(axis, value, analog_trigger),
         _ => None,
     }
 }

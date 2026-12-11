@@ -293,30 +293,12 @@ mod tests {
     use std::io::Cursor;
 
     use super::*;
-    use crate::stream::test_ogg::{fixture, pages, update_crc};
+    use crate::stream::test_ogg::corrupt_middle_page;
 
     #[test]
     fn corrupt_middle_page_reports_a_gap_before_loop_end() {
-        let bytes = fixture();
-        let pages = pages(&bytes);
-        let mut long = pages[..15].concat();
-        // Keep the corrupt page outside the demuxer's EOF metadata probe.
-        let repeats = 512_u32;
-        for repeat in 1..=repeats {
-            let mut page = pages[14].to_vec();
-            page[6..14].copy_from_slice(&(23_040 + u64::from(repeat) * 1_792).to_le_bytes());
-            page[18..22].copy_from_slice(&(14 + repeat).to_le_bytes());
-            update_crc(&mut page);
-            long.extend(page);
-        }
-        let mut tail = pages[15].to_vec();
-        tail[6..14].copy_from_slice(&(24_000 + u64::from(repeats) * 1_792).to_le_bytes());
-        tail[18..22].copy_from_slice(&(15 + repeats).to_le_bytes());
-        update_crc(&mut tail);
-        long.extend(tail);
-        let corrupt_checksum = pages[..6].iter().map(|page| page.len()).sum::<usize>() + 22;
-        long[corrupt_checksum] ^= 1;
-        let mut decoder = StreamDecoder::open(Box::new(Cursor::new(long))).unwrap();
+        let mut decoder =
+            StreamDecoder::open(Box::new(Cursor::new(corrupt_middle_page()))).unwrap();
         let loop_end = 12_000;
         assert!(loop_end < decoder.info().frames);
         decoder.seek_packet(0).unwrap();

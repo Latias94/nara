@@ -1,9 +1,8 @@
 #![cfg(not(target_family = "wasm"))]
 
-use std::{
-    thread,
-    time::{Duration, Instant},
-};
+use std::time::Duration;
+#[cfg(any(feature = "device", feature = "cooked"))]
+use std::{thread, time::Instant};
 
 use nara_app::{App, RuntimeTimeSettings};
 use nara_audio::{
@@ -82,8 +81,12 @@ fn vorbis_stream_plays_from_a_tail_position_and_finishes() {
         )
         .unwrap();
     assert_eq!(playback.position(), millis(144));
-    advance_until(&mut mixer, |mixer| bgm_meter(mixer).peak_left > 0.01);
-    advance_until(&mut mixer, |_| playback.state() == PlaybackState::Finished);
+    mixer.advance_mock(millis(2));
+    assert_eq!(playback.position(), millis(146));
+    assert!(bgm_meter(&mixer).peak_left > 0.01);
+    mixer.advance_mock(millis(18));
+    assert_eq!(playback.state(), PlaybackState::Finished);
+    assert_eq!(playback.position(), stream.duration());
     assert!(playback.take_error().is_none());
 }
 
@@ -174,7 +177,7 @@ fn bgm_crossfade_overlaps_streams_and_holds_while_the_mixer_is_paused() {
 }
 
 #[test]
-fn native_stream_seeks_after_prefetching_the_tail_and_combines_pause_gates() {
+fn mock_stream_seeks_and_combines_pause_gates() {
     let stream = opus();
     let mut mixer = AudioMixer::mock().unwrap();
     let settings = AudioStreamSettings {
@@ -247,7 +250,7 @@ fn native_stream_seeks_after_prefetching_the_tail_and_combines_pause_gates() {
 }
 
 #[test]
-fn native_stream_wraps_large_seeks_and_uses_the_audio_clock_for_tweens() {
+fn mock_stream_wraps_large_seeks_and_uses_the_audio_clock_for_tweens() {
     let mut mixer = AudioMixer::mock().unwrap();
     let mut playback = mixer
         .play_stream(&opus(), &AudioBusId::BGM, looping(60, 60, 145))
@@ -560,24 +563,34 @@ fn standalone_audio_plugin_requests_nonresident_cooked_audio() {
             ..AudioStreamPlayer::new(id)
         })
         .id();
-    step_until(&mut app, |app| {
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
         let playback = app.world().get::<AudioStreamPlayback>(original).unwrap();
         assert!(playback.error().is_none(), "{:?}", playback.error());
-        playback.state() == PlaybackState::Paused
-    });
-    assert!(requested.load(Ordering::Acquire));
-}
-
-fn step_until(app: &mut App, ready: impl Fn(&App) -> bool) {
-    let deadline = Instant::now() + Duration::from_secs(2);
-    while !ready(app) {
+        if playback.state() == PlaybackState::Paused {
+            break;
+        }
         assert!(
             Instant::now() < deadline,
-            "stream player did not reach the requested state"
+            "cooked audio request did not complete"
         );
         thread::sleep(millis(1));
         app.step_fixed(millis(1)).unwrap();
     }
+    assert!(requested.load(Ordering::Acquire));
+}
+
+fn step_until(app: &mut App, ready: impl Fn(&App) -> bool) {
+    for _ in 0..2_000 {
+        if ready(app) {
+            return;
+        }
+        app.step_fixed(millis(1)).unwrap();
+    }
+    assert!(
+        ready(app),
+        "stream player did not reach the requested state"
+    );
 }
 
 fn opus() -> AudioStream {
@@ -594,16 +607,16 @@ fn looping(start: u64, from: u64, to: u64) -> AudioStreamSettings {
 }
 
 fn advance_until(mixer: &mut AudioMixer, ready: impl Fn(&AudioMixer) -> bool) {
-    let deadline = Instant::now() + Duration::from_secs(2);
-    while !ready(mixer) {
-        assert!(
-            Instant::now() < deadline,
-            "stream did not reach the requested playback state"
-        );
-        // The native worker prefetches independently of the mock renderer.
-        thread::sleep(millis(1));
+    for _ in 0..2_000 {
+        if ready(mixer) {
+            return;
+        }
         mixer.advance_mock(millis(1));
     }
+    assert!(
+        ready(mixer),
+        "stream did not reach the requested playback state"
+    );
 }
 
 fn bgm_meter(mixer: &AudioMixer) -> AudioBusMeter {

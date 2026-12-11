@@ -331,12 +331,11 @@ impl TiledNavMesh3d {
         &self,
         path: &NavPath3d,
         mut cursor: CorridorCursor,
-        start: Vec3,
+        start: DVec3,
         step: SurfaceStep,
-    ) -> Option<(Vec3, CorridorCursor)> {
+    ) -> Option<(DVec3, CorridorCursor, bool)> {
         let corridor = path.tiled_corridor()?;
-        let start = start.as_dvec3() - self.source_to_local;
-        let mut position = start;
+        let mut position = start - self.source_to_local;
         let mut budget = step.distance;
         let maximum_snap = f64::from(step.max_snap_distance);
         let snap = |position: DVec3, anchor: DVec3| {
@@ -362,11 +361,11 @@ impl TiledNavMesh3d {
             if !advance(&mut position, anchor, &mut budget)
                 || !advance(&mut position, incoming, &mut budget)
             {
-                return Some((self.local_point(position), cursor));
+                return Some((position + self.source_to_local, cursor, false));
             }
             cursor.face += 1;
             cursor.crossing = None;
-            return Some((self.local_point(position), cursor));
+            return Some((position + self.source_to_local, cursor, false));
         }
 
         let triangle = self.triangle(corridor.faces[cursor.face].0);
@@ -383,10 +382,10 @@ impl TiledNavMesh3d {
         }
         if !rounded {
             advance(&mut position, anchor, &mut budget);
-            return Some((self.local_point(position), cursor));
+            return Some((position + self.source_to_local, cursor, false));
         }
         if !advance(&mut position, anchor, &mut budget) {
-            return Some((self.local_point(position), cursor));
+            return Some((position + self.source_to_local, cursor, false));
         }
 
         let origin = position.xz();
@@ -395,7 +394,7 @@ impl TiledNavMesh3d {
         let tolerance = trace_tolerance(origin, end);
         let fraction_tolerance = tolerance / direction.length().max(tolerance);
         let mut entry = 0.0;
-        loop {
+        let clamped = loop {
             let triangle = self.triangle(corridor.faces[cursor.face].0);
             let exit = segment_exit(&triangle, origin, end, entry, tolerance);
             let crossing = corridor.portals.get(cursor.face).and_then(|&portal| {
@@ -412,15 +411,15 @@ impl TiledNavMesh3d {
                     })
             });
             let Some((fraction, outgoing, incoming)) = crossing else {
-                advance(
+                let reached_edge = advance(
                     &mut position,
                     triangle.surface_point(origin.lerp(end, exit)),
                     &mut budget,
                 );
-                break;
+                break reached_edge && exit < 1.0;
             };
             if !advance(&mut position, outgoing, &mut budget) {
-                break;
+                break false;
             }
             if outgoing != incoming {
                 if (step.target - (outgoing + self.source_to_local))
@@ -428,17 +427,17 @@ impl TiledNavMesh3d {
                     .cmple(rounding_3d(outgoing + self.source_to_local))
                     .all()
                 {
-                    break;
+                    break false;
                 }
                 if !advance(&mut position, incoming, &mut budget) {
                     cursor.crossing = Some(outgoing.xz());
-                    break;
+                    break false;
                 }
             }
             cursor.face += 1;
             entry = fraction;
-        }
-        Some((self.local_point(position), cursor))
+        };
+        Some((position + self.source_to_local, cursor, clamped))
     }
 
     fn local_point(&self, point: DVec3) -> Vec3 {

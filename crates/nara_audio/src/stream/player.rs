@@ -391,8 +391,9 @@ impl PlayerVoice {
             paused: controls.paused,
         })?;
         settings.loop_region = controls.looping.then_some(0..stream.info.frames);
+        let output = mixer.output();
         let route = mixer.sound_bus(&player.bus)?;
-        let playback = start_stream(stream, &player.bus, settings, |data| {
+        let playback = start_stream(stream, &player.bus, settings, output, |data| {
             route.play_gameplay(data)
         })?;
         Ok(Self { playback, controls })

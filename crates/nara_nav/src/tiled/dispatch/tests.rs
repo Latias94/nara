@@ -95,6 +95,57 @@ fn out_of_order_publications_preserve_the_load_epoch_with_two_slots() {
 }
 
 #[test]
+fn replacing_the_baker_requeues_running_tiles_and_discards_their_old_results() {
+    let mut driver = Driver::default();
+    let mut grid = TiledNavMesh3d::default().with_baker(ShapeBake(0.0));
+    let west = grid.mark_dirty(WEST).unwrap();
+    let east = grid.mark_dirty(EAST).unwrap();
+    driver.frame(&mut grid, 2);
+    let latest = grid.mark_dirty(WEST).unwrap();
+
+    grid = grid.with_baker(ShapeBake(5.0));
+    let new_east = Arc::new(Mutex::new(None));
+    driver.state.run_frame(
+        &mut grid,
+        &mut driver.stats,
+        &BakeSettings {
+            max_concurrent: 4,
+            max_dispatches: 2,
+            deterministic: true,
+            obstacle_epsilon: 0.0,
+        },
+        NavTileBakeFocus::default(),
+        |baker, coord, request| {
+            if coord == EAST {
+                assert_eq!(request.generation, east);
+                *new_east.lock().unwrap() = Some(baker.bake(coord, request));
+                BakeTask::Deferred(Arc::clone(&new_east))
+            } else {
+                BakeTask::spawn(baker, coord, request, true)
+            }
+        },
+    );
+    assert_eq!(grid.tile_generation(WEST), Some(latest));
+    assert_eq!(grid.tile_generation(EAST), None);
+
+    let east_result = new_east.lock().unwrap().take().unwrap();
+    driver.complete(west, Some(tile(WEST, 0.0)));
+    driver.complete(east, Some(tile(EAST, 0.0)));
+    driver.frame(&mut grid, 4);
+    assert_eq!(grid.tile_generation(EAST), None);
+    *new_east.lock().unwrap() = Some(east_result);
+    driver.frame(&mut grid, 4);
+    assert_eq!(grid.tile_generation(EAST), Some(east));
+    for coord in [WEST, EAST] {
+        assert_eq!(grid.tile(coord).unwrap().mesh().vertices()[0].y, 5.0);
+    }
+    assert_eq!(driver.stats.completed_swaps, 2);
+    assert_eq!(driver.stats.discarded_stale_bakes, 2);
+    assert_eq!(driver.stats.dirty_queue_len, 0);
+    assert!(driver.jobs.is_empty());
+}
+
+#[test]
 fn rebasing_keeps_queued_and_in_flight_bakes_in_the_source_frame() {
     let mut driver = Driver::default();
     let mut grid = TiledNavMesh3d::default().with_baker(ShapeBake(0.0));

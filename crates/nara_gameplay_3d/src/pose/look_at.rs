@@ -6,9 +6,11 @@ use std::{
 use nara_app::VirtualTime;
 use nara_core::{Quat, Vec3};
 use nara_ecs::{Entity, World, bevy_ecs::error::BevyError};
-use nara_scene::spatial::{ChildOf, Transform3d};
+use nara_scene::spatial::{ChildOf, GlobalTransform3d, Transform3d};
 
-use super::{PoseState, joint, math, parent_affine, propagate_pose, set_rotation, target_position};
+use super::{
+    PoseState, joint, math, parent_affine, propagate_pose, set_rotation, socket::SocketPoses,
+};
 
 pub use nara_render_data::LookAtIk3d;
 
@@ -159,7 +161,9 @@ pub(super) fn solve(
     let Some(reference) = state.look_at.get_mut(&entity) else {
         return Ok(());
     };
-    let Some((base, rotation, heading)) = orientation(world, entity, solver, reference) else {
+    let Some((base, rotation, heading)) =
+        orientation(world, entity, solver, reference, &state.socket_poses)
+    else {
         reference.reset_damping();
         return Ok(());
     };
@@ -178,8 +182,9 @@ fn orientation(
     entity: Entity,
     solver: &LookAtIk3d,
     reference: &ReferencePose,
+    sockets: &SocketPoses,
 ) -> Option<(Quat, Quat, f64)> {
-    let (local, global) = joint(world, entity)?;
+    let (local, _) = joint(world, entity)?;
     let parent = parent_affine(world, entity)?;
     if !math::invertible(parent)
         || !solver.max_yaw_rad.is_finite()
@@ -187,17 +192,22 @@ fn orientation(
     {
         return None;
     }
-    let target = target_position(
-        world,
-        solver.target,
-        match solver.target_entity {
-            Some(target) => Some(target.resolve(world, entity)?),
-            None => None,
-        },
-        solver.target_offset,
-    )?;
-    let direction = target.as_dvec3() - global.translation.as_dvec3();
-    if direction.length() < 1e-5 {
+    let mut path = Vec::new();
+    let origin = sockets.precise_point(world, entity, Vec3::ZERO, &mut path)?;
+    let target = match solver.target_entity {
+        Some(target) => {
+            let target = target.resolve(world, entity)?;
+            world.get::<GlobalTransform3d>(target)?;
+            sockets.precise_point(world, target, solver.target_offset, &mut path)?
+        }
+        None => solver.target.as_dvec3().to_array(),
+    };
+    let direction = Vec3::ZERO
+        .as_dvec3()
+        .with_x(target[0] - origin[0])
+        .with_y(target[1] - origin[1])
+        .with_z(target[2] - origin[2]);
+    if !direction.is_finite() || direction.length() < 1e-5 {
         return None;
     }
     let frame = AimFrame::new(reference.orientation, local.scale, solver)?;

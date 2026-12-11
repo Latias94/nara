@@ -93,9 +93,15 @@ impl PoseCache {
         }
     }
 
-    pub(super) fn stage(&mut self, entity: Entity, parent: WorldPose, local: &Transform3d) {
-        self.known
-            .insert(entity, combine(entity, parent, Some(local)));
+    pub(super) fn stage(
+        &mut self,
+        entity: Entity,
+        parent: WorldPose,
+        local: &Transform3d,
+    ) -> Option<Vec3> {
+        let pose = combine(entity, parent, Some(local))?;
+        self.known.insert(entity, Some(pose));
+        Some(pose.affine.translation.into())
     }
 }
 

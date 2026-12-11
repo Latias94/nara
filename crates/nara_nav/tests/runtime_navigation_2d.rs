@@ -355,6 +355,43 @@ fn both_plugins_load_and_xy_agents_replan_on_a_resident_replacement() {
 }
 
 #[test]
+fn autonomous_motion_accumulates_sub_ulp_steps_on_a_distant_surface() {
+    let start = Vec2::new(131_072.0, 1.0);
+    let goal = start + Vec2::X / 16.0;
+    let mesh = NavMesh2dAsset::new(
+        [
+            Vec2::NEG_ONE,
+            Vec2::new(1.0, -1.0),
+            Vec2::ONE,
+            Vec2::new(-1.0, 1.0),
+        ]
+        .map(|offset| start + offset)
+        .to_vec(),
+        vec![[0, 1, 2], [0, 2, 3]],
+    )
+    .unwrap();
+    let mut app = App::new();
+    app.add_plugins((AssetPlugin, Nav2dPlugin)).unwrap();
+    let world = app.world_mut().unwrap();
+    world.insert_resource(query(mesh));
+    let mut agent = NavAgent2d::autonomous(goal).with_speed(0.0625);
+    agent.acceleration = 0.0625;
+    agent.radius = 0.0;
+    let entity = world
+        .spawn((Transform2d::from_translation(start), agent))
+        .id();
+    let step = Duration::from_millis(50);
+    app.step_fixed(step).unwrap();
+    assert_eq!(position(&app, entity), start);
+    assert!(app.world().get::<NavAgent2d>(entity).unwrap().velocity().x > 0.0);
+    for _ in 0..40 {
+        app.step_fixed(step).unwrap();
+    }
+    assert_eq!(position(&app, entity), goal);
+    assert!(app.world().get::<NavAgent2d>(entity).unwrap().is_finished());
+}
+
+#[test]
 fn autonomous_disc_avoids_a_stationary_obstacle_while_manual_cursor_stays_put() {
     let mut app = App::new();
     app.add_plugins((AssetPlugin, Nav2dPlugin)).unwrap();

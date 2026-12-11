@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, HashMap};
 
 use bevy_ecs::{
-    entity::EntityHashMap,
+    entity::{Entities, EntityHashMap},
     prelude::{Commands, Entity, Has, Local, Or, Query, Res, ResMut, Resource, With},
     query::QueryData,
 };
@@ -620,7 +620,7 @@ pub(super) fn step_physics(
     joints: Query<(Entity, &Joint2d)>,
     mut messages: ContactMessages<'_>,
     mut commands: Commands,
-    (mut events, mut ordered): (Local<RapierEvents>, Local<Vec<Entity>>),
+    (mut events, mut ordered, entities): (Local<RapierEvents>, Local<Vec<Entity>>, &Entities),
 ) {
     let physics = &mut *physics;
     physics.errors.clear();
@@ -685,7 +685,7 @@ pub(super) fn step_physics(
     if !areas.is_empty() {
         physics.finish_areas(&areas, &mut messages.areas);
     }
-    let passages = physics.one_way.finish_step(&physics.native);
+    let passages = physics.one_way.finish_step(&physics.native, entities);
     for (entity, mut pass) in &mut drop_throughs {
         if !pass.remaining_seconds.is_finite() {
             physics

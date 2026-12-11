@@ -921,6 +921,120 @@ fn fly_grab_cursor_locks_on_rmb_and_restores_on_release_and_capture_loss() {
 }
 
 #[test]
+fn removing_or_disabling_the_last_camera_releases_its_cursor_grab() {
+    for orbit in [false, true] {
+        for retire in 0..4 {
+            let mut app = app();
+            let original = CursorOptions::default().with_grab_mode(CursorGrabMode::Confined);
+            let world = app.world_mut().unwrap();
+            world.register_disabling_component::<SuspendedCamera>();
+            let window = world
+                .spawn((
+                    Window::default().with_id(WindowId::new(WINDOW.get())),
+                    original,
+                ))
+                .id();
+            let mut camera = world.spawn(Camera3d::default());
+            if orbit {
+                camera.insert(OrbitCamera3d {
+                    grab_cursor_on_drag: true,
+                    ..Default::default()
+                });
+            } else {
+                camera.insert(FlyCamera3d::default());
+            }
+            let camera = camera.id();
+
+            send(
+                &mut app,
+                WINDOW,
+                InputSeatId::PRIMARY,
+                [button(MouseButton::Right, Pressed, Vec2::ZERO)],
+            );
+            app.step_fixed(STEP).unwrap();
+            assert_eq!(
+                app.world().get::<CursorOptions>(window),
+                Some(&CursorOptions::locked_hidden())
+            );
+
+            let world = app.world_mut().unwrap();
+            match retire {
+                0 => assert!(world.despawn(camera)),
+                1 if orbit => {
+                    world.entity_mut(camera).remove::<OrbitCamera3d>();
+                }
+                1 => {
+                    world.entity_mut(camera).remove::<FlyCamera3d>();
+                }
+                2 => {
+                    world.entity_mut(camera).insert(Disabled);
+                }
+                _ => {
+                    world.entity_mut(camera).insert(SuspendedCamera);
+                }
+            }
+            app.step_fixed(STEP).unwrap();
+            assert_eq!(
+                app.world().get::<CursorOptions>(window),
+                Some(&original),
+                "orbit={orbit}, retirement={retire}"
+            );
+        }
+    }
+}
+
+#[test]
+fn fly_and_orbit_share_a_window_grab_until_the_last_holder_releases() {
+    let mut app = app();
+    let original = CursorOptions::default().with_grab_mode(CursorGrabMode::Confined);
+    let world = app.world_mut().unwrap();
+    let window = world
+        .spawn((
+            Window::default().with_id(WindowId::new(WINDOW.get())),
+            original,
+        ))
+        .id();
+    let fly = world
+        .spawn((Camera3d::default(), FlyCamera3d::default()))
+        .id();
+    world.spawn((
+        Camera3d::default(),
+        OrbitCamera3d {
+            grab_cursor_on_drag: true,
+            input_seat: Some(SEAT.get()),
+            ..Default::default()
+        },
+    ));
+    for seat in [InputSeatId::PRIMARY, SEAT] {
+        send(
+            &mut app,
+            WINDOW,
+            seat,
+            [button(MouseButton::Right, Pressed, Vec2::ZERO)],
+        );
+        app.update_with_delta(STEP).unwrap();
+        assert_eq!(
+            app.world().get::<CursorOptions>(window),
+            Some(&CursorOptions::locked_hidden())
+        );
+    }
+    app.world_mut().unwrap().despawn(fly);
+    app.update_with_delta(STEP).unwrap();
+    assert_eq!(
+        app.world().get::<CursorOptions>(window),
+        Some(&CursorOptions::locked_hidden())
+    );
+    send(
+        &mut app,
+        WINDOW,
+        SEAT,
+        [button(MouseButton::Right, Released, Vec2::ZERO)],
+    );
+    app.update_with_delta(STEP).unwrap();
+    assert_eq!(app.world().get::<CursorOptions>(window), Some(&original));
+}
+
+#[test]
 fn fly_wheel_scales_speed_only_while_looking_and_clamps_to_range() {
     let mut app = app();
     let cam = app

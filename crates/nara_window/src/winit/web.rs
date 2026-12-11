@@ -380,6 +380,9 @@ impl ApplicationHandler<WinitUserEvent> for WinitApp {
             self.maintain_transition(Instant::now());
         }
         self.native_resumed = false;
+        if let Err(error) = self.cancel_owned_window_captures() {
+            self.record_primary_failure(error);
+        }
         if let Some(canvas) = self.web_canvas.as_mut() {
             canvas.redraw_pending = false;
             canvas.redraw_due = false;

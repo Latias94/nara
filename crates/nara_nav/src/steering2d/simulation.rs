@@ -104,8 +104,8 @@ fn inverse(affine: Affine2) -> Option<Affine2> {
 struct Motion {
     entity: Entity,
     depth: usize,
-    from: Vec2,
-    to: Vec2,
+    to: DVec2,
+    clamped: bool,
 }
 
 struct MovingAgent {
@@ -175,6 +175,13 @@ pub(crate) fn update(
             };
             let position = pose.affine.translation;
             current.insert(entity, position);
+            if let Some((applied, _)) = agent.motion_remainder
+                && (!agent.auto_move_transform
+                    || applied != position
+                    || !previous.contains_key(&entity))
+            {
+                agent.motion_remainder = None;
+            }
             filter.area_mask = agent.area_mask;
             let can_move = agent.target().is_some()
                 && (!agent.auto_move_transform
@@ -190,7 +197,7 @@ pub(crate) fn update(
             let radius = nonnegative(agent.radius);
             let body = (radius > 0.0).then(|| Body {
                 entity,
-                position: position.as_dvec2(),
+                position: agent.precise_position(position),
                 radius,
                 height_span: None,
                 velocity: if travel.is_some() && agent.auto_move_transform {
@@ -236,7 +243,7 @@ pub(crate) fn update(
         let Ok((_, mut agent)) = agents.get_mut(entity) else {
             continue;
         };
-        let from = pose.affine.translation;
+        let from = agent.precise_position(pose.affine.translation);
         let speed = nonnegative(agent.speed);
         let velocity = body.map_or(travel.preferred, |body| {
             orca::solve(
@@ -248,22 +255,25 @@ pub(crate) fn update(
                 &crowd,
             )
         });
-        let goal = from.as_dvec2() + velocity * dt;
+        let goal = from + velocity * dt;
         filter.area_mask = agent.area_mask;
-        let to = if travel.approach || travel.crossing {
-            goal.as_vec2()
+        let (to, clamped) = if travel.approach || travel.crossing {
+            (goal, false)
         } else {
-            nav.constrain_step(from, goal, &filter).unwrap_or(from)
+            nav.constrain_step(from, goal, &filter)
+                .unwrap_or((from, true))
         };
         agent.desired_velocity = travel.desired.as_vec2();
-        agent.velocity = measured_velocity(from, to, dt);
         if agent.auto_move_transform {
+            agent.velocity = measured_velocity(from, to, dt);
             motions.push(Motion {
                 entity,
-                from,
                 to,
+                clamped,
                 depth: pose.depth,
             });
+        } else {
+            agent.velocity = measured_velocity(from, to.as_vec2().as_dvec2(), dt);
         }
     }
 
@@ -277,8 +287,9 @@ pub(crate) fn update(
         for motion in motions {
             let result = cache.parent(motion.entity, &poses).and_then(|parent| {
                 let (local, _) = poses.get(motion.entity).ok()?;
-                let local =
-                    local?.with_translation(inverse(parent.affine)?.transform_point2(motion.to));
+                let local = local?.with_translation(
+                    inverse(parent.affine)?.transform_point2(motion.to.as_vec2()),
+                );
                 let pose = PoseCache::compose(parent, Some(&local))?;
                 Some((pose, local))
             });
@@ -288,10 +299,13 @@ pub(crate) fn update(
             if let Some((pose, local)) = result {
                 cache.entries.insert(motion.entity, Some(pose));
                 staged.push((motion.entity, local));
-                agent.consume_waypoints(pose.affine.translation);
-                agent.velocity = measured_velocity(motion.from, pose.affine.translation, dt);
+                let applied = pose.affine.translation;
+                agent.consume_waypoints(motion.to);
+                agent.motion_remainder = (!motion.clamped && agent.has_path())
+                    .then_some((applied, motion.to - applied.as_dvec2()));
             } else {
                 agent.velocity = Vec2::ZERO;
+                agent.motion_remainder = None;
             }
         }
     }
@@ -314,8 +328,8 @@ fn observed_velocity(
     })
 }
 
-fn measured_velocity(from: Vec2, to: Vec2, dt: f64) -> Vec2 {
-    let velocity = ((to.as_dvec2() - from.as_dvec2()) / dt).as_vec2();
+fn measured_velocity(from: DVec2, to: DVec2, dt: f64) -> Vec2 {
+    let velocity = ((to - from) / dt).as_vec2();
     if velocity.is_finite() {
         velocity
     } else {
@@ -324,6 +338,9 @@ fn measured_velocity(from: Vec2, to: Vec2, dt: f64) -> Vec2 {
 }
 
 fn stop_steering(agent: &mut Mut<'_, NavAgent2d>) {
+    if agent.motion_remainder.is_some() {
+        agent.motion_remainder = None;
+    }
     if agent.velocity != Vec2::ZERO || agent.desired_velocity != Vec2::ZERO {
         agent.velocity = Vec2::ZERO;
         agent.desired_velocity = Vec2::ZERO;

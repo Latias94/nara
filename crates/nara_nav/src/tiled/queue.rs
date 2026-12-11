@@ -10,7 +10,7 @@ use super::{NavTileBounds, NavTileConfig, NavTileCoord, grid::SourceBounds};
 #[derive(Debug, Default)]
 pub struct DirtyNavTiles {
     pending: HashMap<NavTileCoord, PendingTile>,
-    running: HashMap<NavTileCoord, u64>,
+    running: HashMap<NavTileCoord, PendingTile>,
     priority: RTree<ReadyTile>,
     fifo: BTreeSet<(u64, u64, NavTileCoord)>,
     delayed: BTreeSet<(u64, NavTileCoord)>,
@@ -54,7 +54,7 @@ impl DirtyNavTiles {
         self.pending
             .get(&coord)
             .map(|entry| entry.generation)
-            .or_else(|| self.running.get(&coord).copied())
+            .or_else(|| self.running.get(&coord).map(|entry| entry.generation))
     }
 
     #[must_use]
@@ -79,7 +79,9 @@ impl DirtyNavTiles {
     }
 
     pub(super) fn is_running(&self, coord: NavTileCoord, generation: u64) -> bool {
-        self.running.get(&coord) == Some(&generation)
+        self.running
+            .get(&coord)
+            .is_some_and(|entry| entry.generation == generation)
     }
 
     pub(super) fn mark(
@@ -124,6 +126,26 @@ impl DirtyNavTiles {
         self.running.remove(&coord);
     }
 
+    pub(super) fn requeue_running(&mut self, config: NavTileConfig) {
+        for (coord, running) in std::mem::take(&mut self.running) {
+            let entry = self.pending.entry(coord).or_insert(running);
+            if let Some(footprint) = running.footprint {
+                entry.footprint = Some(
+                    entry
+                        .footprint
+                        .map_or(footprint, |old| old.union(footprint)),
+                );
+            }
+            entry.sequence = running.sequence;
+            entry.enqueued_at = running.enqueued_at;
+            entry.ready_at = self.frame;
+            entry.retries = 0;
+            entry.present_footprint(self.source_to_local);
+            let entry = *entry;
+            self.ready(coord, config, entry);
+        }
+    }
+
     pub(super) fn advance(&mut self, config: NavTileConfig) {
         self.frame += 1;
         while let Some(&(when, coord)) = self.delayed.first() {
@@ -160,7 +182,7 @@ impl DirtyNavTiles {
             .unwrap_or(oldest);
         let entry = self.pending.remove(&coord)?;
         self.unlist(coord, config, entry);
-        self.running.insert(coord, entry.generation);
+        self.running.insert(coord, entry);
         Some((coord, entry))
     }
 

@@ -373,6 +373,52 @@ fn winit_keeps_ime_session_on_resize_and_cancels_reused_touch_contacts() {
 }
 
 #[test]
+fn tagged_dom_text_only_reaches_the_current_ime_client() {
+    let mut config = App::new();
+    config
+        .add_plugins((WindowPlugin::default(), InputPlugin))
+        .unwrap();
+    let mut app = WinitApp::new(
+        RuntimeInstance::start(config).unwrap(),
+        Box::new(NoPresentationDriver),
+        WinitControlFlow::Wait,
+        DEFAULT_NATIVE_RETIREMENT_BUDGET,
+    );
+    app.set_native_resumed(true);
+    let window = WindowId::PRIMARY;
+    app.sync_ime_client(window, WindowImeClient::allocate())
+        .unwrap();
+    let previous = app
+        .window_input_state(window)
+        .lifecycle
+        .ime_focus()
+        .unwrap();
+    app.sync_ime_client(window, WindowImeClient::allocate())
+        .unwrap();
+    let current = app
+        .window_input_state(window)
+        .lifecycle
+        .ime_focus()
+        .unwrap();
+    app.apply_tagged_text(window, previous, "stale", None)
+        .unwrap();
+    app.apply_tagged_text(window, current, "current", Some(KeyCode::KeyA))
+        .unwrap();
+    app.apply_focus_driver_event(window, false).unwrap();
+    app.apply_focus_driver_event(window, true).unwrap();
+    app.apply_tagged_text(window, current, "pre-blur", None)
+        .unwrap();
+    app.run_frame_transition(Duration::ZERO);
+    assert_eq!(
+        messages::<TextInput>(&app)
+            .into_iter()
+            .map(|event| event.text)
+            .collect::<Vec<_>>(),
+        ["current"]
+    );
+}
+
+#[test]
 fn touch_cancel_and_stale_completions_preserve_the_other_finger_and_reused_contact() {
     let mut config = App::new();
     config

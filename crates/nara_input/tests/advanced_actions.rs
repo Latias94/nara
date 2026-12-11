@@ -113,6 +113,30 @@ fn wheel(x: f32, y: f32) -> InputEdgeKind {
 }
 
 #[test]
+fn frame_relative_chord_counts_only_motion_while_the_modifier_is_held() {
+    let binding = ActionBinding::mouse_motion_axis(action("motion-y"), MouseAxis::Y)
+        .with_chord(&[InputBinding::Key(KeyCode::ShiftLeft)]);
+    let mut app = app_with(ActionMap::from_bindings([binding]).unwrap());
+    let motion = |delta| InputEdgeKind::MouseMotion {
+        pointer: POINTER,
+        delta: Vec2::new(0.0, delta),
+    };
+    send(
+        &mut app,
+        InputSeatId::PRIMARY,
+        [
+            motion(0.5),
+            key(KeyCode::ShiftLeft, true),
+            motion(0.25),
+            key(KeyCode::ShiftLeft, false),
+            motion(0.125),
+        ],
+    );
+    assert_eq!(advance(&mut app, 16).motion_y, 0.25);
+    assert_eq!(advance(&mut app, 16).motion_y, 0.0);
+}
+
+#[test]
 fn relative_actions_prefer_raw_input_and_reset_each_frame() {
     let mut builder = ActionMapBuilder::new(ActionMapLimits::default());
     builder

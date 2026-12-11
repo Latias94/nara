@@ -47,7 +47,7 @@ impl SurfaceIndex {
         max_distance: f32,
         preference: impl Fn(u32) -> Option<bool>,
     ) -> Option<Projection> {
-        let triangle = self.nearest(point, max_distance, preference)?;
+        let triangle = self.nearest(point.as_dvec2(), max_distance, preference)?;
         Some(Projection {
             position: triangle.closest(point.as_dvec2()),
             triangle: triangle.id,
@@ -59,7 +59,7 @@ impl SurfaceIndex {
         point: Vec2,
         max_distance: f32,
     ) -> Option<(Projection, AnchorFeature)> {
-        let triangle = self.nearest(point, max_distance, |_| Some(true))?;
+        let triangle = self.nearest(point.as_dvec2(), max_distance, |_| Some(true))?;
         let (position, feature) = triangle.closest_feature(point.as_dvec2());
         Some((
             Projection {
@@ -72,14 +72,13 @@ impl SurfaceIndex {
 
     fn nearest(
         &self,
-        point: Vec2,
+        point: DVec2,
         max_distance: f32,
         preference: impl Fn(u32) -> Option<bool>,
     ) -> Option<&Triangle> {
         if !point.is_finite() || max_distance.is_nan() || max_distance < 0.0 {
             return None;
         }
-        let point = point.as_dvec2();
         let mut limit = f64::from(max_distance).powi(2);
         let mut best = None;
         for (triangle, distance) in self
@@ -297,21 +296,21 @@ impl NavMesh2dQuery {
 
     pub(crate) fn constrain_step(
         &self,
-        start: Vec2,
+        start: DVec2,
         end: DVec2,
         filter: &NavQueryFilter,
-    ) -> Option<Vec2> {
+    ) -> Option<(DVec2, bool)> {
         let mesh = self.mesh()?;
         // A waypoint published as Vec2 can round just outside its incident triangle.
-        let tolerance = start.abs().max_element().max(f32::MIN_POSITIVE) * f32::EPSILON;
-        let start = mesh.surface_index().project(start, tolerance, |id| {
+        let tolerance = start.as_vec2().abs().max_element().max(f32::MIN_POSITIVE) * f32::EPSILON;
+        let triangle = mesh.surface_index().nearest(start, tolerance, |id| {
             walkable(mesh, id, filter).then_some(true)
         })?;
-        Some(
-            trace(mesh, start, end, filter)
-                .map_or(end, |(_, hit)| hit.position)
-                .as_vec2(),
-        )
+        let start = Projection {
+            position: triangle.closest(start),
+            triangle: triangle.id,
+        };
+        Some(trace(mesh, start, end, filter).map_or((end, false), |(_, hit)| (hit.position, true)))
     }
 }
 

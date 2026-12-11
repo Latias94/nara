@@ -1,3 +1,5 @@
+use std::cell::RefCell;
+
 use crate::PointerCaptureToken;
 
 /// Tracks the intent and the asynchronous acquisition for one browser canvas.
@@ -12,6 +14,19 @@ pub(super) struct PointerLockState {
 }
 
 impl PointerLockState {
+    pub(super) fn dispatch_capture_loss(
+        state: &RefCell<Self>,
+        token: PointerCaptureToken,
+        cancelled: bool,
+        owned: bool,
+        dispatch: impl FnOnce(PointerCaptureToken),
+    ) {
+        let lost = state.borrow_mut().capture_lost(token, cancelled, owned);
+        if let Some(lost) = lost {
+            dispatch(lost);
+        }
+    }
+
     pub(super) fn request(&mut self, owned: bool) -> Option<u64> {
         self.requested = true;
         self.was_locked |= owned;
@@ -96,5 +111,27 @@ impl PointerLockState {
             return None;
         }
         Some(token)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{WindowId, WindowInputLifecycle};
+
+    #[test]
+    fn capture_loss_allows_synchronous_cursor_release() {
+        let mut lifecycle = WindowInputLifecycle::new(WindowId::PRIMARY);
+        lifecycle.set_focused(true);
+        let token = lifecycle.begin_capture().unwrap();
+        for cancelled in [false, true] {
+            let state = RefCell::new(PointerLockState::default());
+            let mut delivered = None;
+            PointerLockState::dispatch_capture_loss(&state, token, cancelled, false, |lost| {
+                state.borrow_mut().release();
+                delivered = Some(lost);
+            });
+            assert_eq!(delivered, Some(token));
+        }
     }
 }

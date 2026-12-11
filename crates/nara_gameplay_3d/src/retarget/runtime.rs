@@ -355,10 +355,19 @@ impl<'a> JobInput<'a> {
         {
             return clock;
         }
-        let mut clocks = binding.bones().iter().filter_map(|bone| {
+        let mut clocks = binding.bones().iter().flat_map(|bone| {
             let joint = rig.skin.joints()[bone.source_joint()];
-            player_clock(world, joint)
-                .or_else(|| world.get::<Tween3d>(joint).map(|tween| tween.clock))
+            [
+                world
+                    .get::<AnimationGraphPlayer>(joint)
+                    .map(|player| player.clock),
+                world
+                    .get::<AnimationPlayer>(joint)
+                    .map(|player| player.clock),
+                world.get::<Tween3d>(joint).map(|tween| tween.clock),
+            ]
+            .into_iter()
+            .flatten()
         });
         if clocks.next() == Some(AnimationClock::Fixed)
             && clocks.all(|clock| clock == AnimationClock::Fixed)

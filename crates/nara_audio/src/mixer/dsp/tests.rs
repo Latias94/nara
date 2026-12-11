@@ -26,6 +26,55 @@ fn render(mixer: &mut AudioMixer, output: &mut [f32]) {
 }
 
 #[test]
+fn mock_stream_repeats_pcm_positions_and_finish_at_identical_ticks() {
+    use std::time::Duration;
+
+    use crate::{AudioStream, AudioStreamSettings, PlaybackState, stream::test_ogg::fixture};
+
+    let stream = AudioStream::from_bytes(fixture()).unwrap();
+    let replay = || {
+        let mut mixer = AudioMixer::mock().unwrap();
+        let mut playback = mixer
+            .play_stream(
+                &stream,
+                &AudioBusId::BGM,
+                AudioStreamSettings {
+                    start_position: Duration::from_millis(2_100),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let mut trace = Vec::new();
+        for elapsed in [1, 7, 11, 17] {
+            mixer.advance_mock(Duration::from_millis(elapsed));
+            let mut block = [0.0; 96];
+            render(&mut mixer, &mut block);
+            trace.push((
+                playback.position(),
+                playback.state(),
+                block.map(f32::to_bits),
+            ));
+            if elapsed == 7 {
+                playback.seek(Duration::from_millis(2_975)).unwrap();
+            }
+        }
+        assert_eq!(trace[0].0, Duration::from_millis(2_102));
+        assert_eq!(trace[2].1, PlaybackState::Playing);
+        assert_eq!(trace[3].0, stream.duration());
+        assert_eq!(trace[3].1, PlaybackState::Finished);
+        assert!(
+            trace[0]
+                .2
+                .iter()
+                .any(|bits| f32::from_bits(*bits).abs() > 0.01)
+        );
+        assert!(playback.take_error().is_none());
+        trace
+    };
+    assert_eq!(replay(), replay());
+}
+
+#[test]
 fn renderer_rejects_a_pending_chain_at_the_wrong_rate_until_mixer_sync() {
     let mut mixer = AudioMixer::mock().unwrap();
     let mix = AudioMixAsset::try_from(AudioMixSource {

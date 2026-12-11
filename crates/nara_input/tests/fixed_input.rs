@@ -404,6 +404,62 @@ fn pending_relative_chord_uses_the_modifier_state_at_arrival() {
 }
 
 #[test]
+fn frame_and_fixed_wheel_use_the_same_arrival_chord() {
+    let wheel = ActionBinding::mouse_wheel_axis(ActionId::new("wheel").unwrap(), MouseAxis::Y)
+        .with_chord(&[InputBinding::Key(KeyCode::ShiftLeft)]);
+    let mut app = app_with_map(ActionMap::from_bindings([wheel]).unwrap());
+    app.add_systems(
+        CoreStage::FixedUpdate,
+        (|frame: Res<ActionState>, fixed: Res<FixedInput>| {
+            assert_eq!(frame.axis("wheel"), 0.25);
+            assert_eq!(frame.axis("wheel"), fixed.axis("wheel"));
+        })
+        .in_set(FixedUpdateSet::Simulate),
+    )
+    .unwrap();
+    send(
+        &mut app,
+        [
+            wheel_y(0.375),
+            key(KeyCode::ShiftLeft, ButtonTransitionPhase::Pressed),
+            wheel_y(0.125),
+            wheel_y(0.125),
+            key(KeyCode::ShiftLeft, ButtonTransitionPhase::Released),
+            wheel_y(0.5),
+        ],
+    );
+    app.update_with_delta(STEP).unwrap();
+    assert_eq!(app.world().resource::<Seen>().0[0].wheel, 0.25);
+}
+
+#[test]
+fn a_button_edge_separates_fixed_relative_batches_without_changing_the_total() {
+    let mut app = fixture();
+    send(
+        &mut app,
+        [
+            wheel_y(1.5),
+            key(KeyCode::Space, ButtonTransitionPhase::Pressed),
+            wheel_y(-0.5),
+            wheel_y(-0.25),
+        ],
+    );
+    app.update_with_delta(STEP).unwrap();
+    let tick = &app.world().resource::<Seen>().0[0];
+    assert_eq!(tick.wheel, 0.75);
+    assert!(
+        tick.edges
+            .iter()
+            .map(|edge| (edge.action.as_str(), edge.phase))
+            .eq([
+                ("wheel", ActionPhase::Started),
+                ("tap", ActionPhase::Started),
+                ("wheel", ActionPhase::Changed),
+            ])
+    );
+}
+
+#[test]
 fn cursor_delta_in_one_frame_survives_raw_motion_in_the_next() {
     let mut app = fixture();
     let position = |x| InputEdgeKind::PointerMoved {

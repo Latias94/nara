@@ -162,6 +162,14 @@ fn time_difference(expected: &RecordedTick, actual: &RecordedTick) -> Option<Rep
         ReplayDivergenceKind::Tick
     } else if expected.delta != actual.delta {
         ReplayDivergenceKind::Delta
+    } else if expected.same_frame_continuation != actual.same_frame_continuation {
+        let mut difference =
+            ReplayDivergence::at(ReplayDivergenceKind::Delta, Some(expected), Some(actual));
+        difference.detail = Some(ReplayDivergenceDetail::FrameGrouping {
+            expected_continuation: expected.same_frame_continuation,
+            actual_continuation: actual.same_frame_continuation,
+        });
+        return Some(difference);
     } else {
         return None;
     };
