@@ -326,7 +326,44 @@ struct Inspection {
     asset_root: AssetSourcePath,
 }
 
-#[cfg(feature = "delivery")]
+pub(super) fn check_tabular_sources(
+    project: &Path,
+    database: &ProjectAssetDatabase,
+) -> Result<Vec<Diagnostic>, super::ProjectCheckError> {
+    use super::tabular::TabularFormat;
+
+    let mut assets = database
+        .records()
+        .filter_map(IndexedAsset::new)
+        .filter_map(|asset| Some((asset, TabularFormat::for_importer(asset.meta.importer())?)))
+        .peekable();
+    if assets.peek().is_none() {
+        return Ok(Vec::new());
+    }
+    let directory = DirAssetSource::new(project).map_err(|source| AssetScanError::Io {
+        operation: "open project directory",
+        path: project.to_owned(),
+        source,
+    })?;
+    let source = ProjectAssetSource::new(&directory, database);
+    Ok(assets
+        .filter_map(|(asset, format)| {
+            let result = asset
+                .read(&source, format.source_limit() as u64)
+                .map_err(|error| error.to_string())
+                .and_then(|bytes| {
+                    format
+                        .validate(&bytes, asset.meta)
+                        .map_err(|error| error.to_string())
+                });
+            result.err().map(|message| {
+                asset.locate(Diagnostic::error("nara.import.tabular", "import", message))
+            })
+        })
+        .collect())
+}
+
+#[cfg(feature = "replay")]
 pub(super) fn resolve_shot_scene(
     project_dir: &Path,
     manifest: &ProjectManifest,

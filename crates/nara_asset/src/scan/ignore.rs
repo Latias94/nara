@@ -11,13 +11,13 @@ use super::{
 
 const MAX_IGNORE_FILE_BYTES: u64 = 256 * 1024;
 
-#[derive(Default)]
-pub(super) struct IgnoreRules<'a> {
+#[derive(Debug, Default)]
+pub(crate) struct IgnoreRules {
     project: Vec<IgnorePattern>,
-    roots: Vec<(&'a AssetSourcePath, Vec<IgnorePattern>)>,
+    roots: Vec<(AssetSourcePath, Vec<IgnorePattern>)>,
 }
 
-impl<'a> IgnoreRules<'a> {
+impl IgnoreRules {
     pub(super) fn new(options: &AssetScanOptions) -> Result<Self, AssetScanError> {
         let mut rules = Self::default();
         for pattern in &options.ignore_patterns {
@@ -37,7 +37,7 @@ impl<'a> IgnoreRules<'a> {
         &mut self,
         directory: &SourceDirectory,
         path: &Path,
-        root: Option<&'a AssetSourcePath>,
+        root: Option<&AssetSourcePath>,
     ) -> Result<(), AssetScanError> {
         let path = path.join(ASSET_IGNORE_FILENAME);
         let read_error = |error| io_error("read asset ignore file", &path, error);
@@ -64,14 +64,14 @@ impl<'a> IgnoreRules<'a> {
             })?);
         }
         if let Some(root) = root {
-            self.roots.push((root, patterns));
+            self.roots.push((root.clone(), patterns));
         } else {
             self.project.extend(patterns);
         }
         Ok(())
     }
 
-    pub(super) fn matches(&self, path: &str, directory: bool) -> bool {
+    pub(crate) fn matches(&self, path: &str, directory: bool) -> bool {
         self.project
             .iter()
             .any(|rule| rule.matches(path, directory))
@@ -85,6 +85,7 @@ impl<'a> IgnoreRules<'a> {
     }
 }
 
+#[derive(Debug)]
 enum IgnorePattern {
     Directory(String),
     Extension(String),
@@ -97,16 +98,19 @@ impl IgnorePattern {
         if pattern.is_empty() || pattern.starts_with('#') {
             return Ok(None);
         }
-        let (value, constructor): (&str, fn(String) -> Self) = if let Some(suffix) = pattern
+        if let Some(suffix) = pattern
             .strip_prefix("*.")
             .filter(|suffix| !suffix.contains('/'))
         {
-            (suffix, Self::Extension)
-        } else if let Some(directory) = pattern.strip_suffix('/') {
-            (directory, Self::Directory)
-        } else {
-            (pattern, Self::File)
-        };
+            VfsPath::new(format!("file.{suffix}"))?;
+            return Ok(Some(Self::Extension(suffix.to_owned())));
+        }
+        let (value, constructor): (&str, fn(String) -> Self) =
+            if let Some(directory) = pattern.strip_suffix('/') {
+                (directory, Self::Directory)
+            } else {
+                (pattern, Self::File)
+            };
         VfsPath::new(value)?;
         Ok(Some(constructor(value.to_owned())))
     }

@@ -153,6 +153,10 @@ impl From<&ProjectCheckError> for Diagnostic {
                 Self::error("nara.manifest.unknown_delivery_asset", "manifest", message)
                     .at_path("nara.toml")
             }
+            ProjectCheckError::AmbiguousDeliveryPath { .. } => {
+                Self::error("nara.manifest.ambiguous_delivery_path", "manifest", message)
+                    .at_path("nara.toml")
+            }
             ProjectCheckError::Assets(error) => Self::from(error),
             #[cfg(feature = "delivery")]
             ProjectCheckError::Import(error) => Self::from(error),

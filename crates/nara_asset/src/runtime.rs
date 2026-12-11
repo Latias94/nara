@@ -36,8 +36,6 @@ mod project_reload;
 use loader::{LoadOutcome, RegisteredLoader};
 pub use loader::{prepare_asset, prepare_asset_product};
 use pending::{already_settled, load_sync};
-#[cfg(all(feature = "authoring", feature = "hot-reload", any(unix, windows)))]
-pub use project_reload::AssetReloaded;
 #[cfg(all(
     test,
     feature = "authoring",
@@ -45,6 +43,11 @@ pub use project_reload::AssetReloaded;
     any(unix, windows)
 ))]
 use project_reload::refresh_project_import;
+#[cfg(all(feature = "authoring", feature = "hot-reload", any(unix, windows)))]
+pub use project_reload::{
+    AssetReloaded, ProjectReloadBatch, ProjectReloadCommit, ProjectReloadConsumer,
+    ProjectReloadValidation,
+};
 #[cfg(all(feature = "authoring", feature = "hot-reload", any(unix, windows)))]
 pub(crate) use project_reload::{
     PreparedProjectReload, ProjectReload, prune_project_imports, resident_project_import_sources,
@@ -124,6 +127,9 @@ pub enum AssetLoadError {
     #[cfg(all(feature = "authoring", feature = "hot-reload", any(unix, windows)))]
     #[error("project inputs for '{reference}' changed during preparation")]
     ProjectInputsChanged { reference: AssetProductRef },
+    #[cfg(all(feature = "authoring", feature = "hot-reload", any(unix, windows)))]
+    #[error("project reload rejected: {message}")]
+    ReloadRejected { message: String },
     #[error(transparent)]
     Publish(#[from] AssetStateError),
 }

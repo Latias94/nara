@@ -36,7 +36,8 @@ fn generated_starters_reload_authored_products() -> Result<(), Box<dyn Error>> {
     for (name, template, snapshot) in [
         ("2d", StarterTemplate::TwoD, false),
         ("3d", StarterTemplate::ThreeD, false),
-        ("snapshot", StarterTemplate::ThreeD, true),
+        ("snapshot-2d", StarterTemplate::TwoD, true),
+        ("snapshot-3d", StarterTemplate::ThreeD, true),
     ] {
         let project = temporary.path().join(name);
         create_project_with_template(&project, "generated-play", &checkout, template)?;
@@ -84,10 +85,14 @@ fn instrument_runner(
         "\nmod generated_play_probe;\n",
     )?;
     if snapshot {
+        let build = match template {
+            StarterTemplate::TwoD => "build_app(source)?",
+            StarterTemplate::ThreeD => "build_app(source, None)?",
+        };
         insert_probe(
             &project.join("src/editor_play.rs"),
             "run_supervised_play(",
-            "super::generated_play_probe::run(build_app(source, None)?, true)",
+            &format!("super::generated_play_probe::run({build}, true)"),
             "",
         )?;
     }

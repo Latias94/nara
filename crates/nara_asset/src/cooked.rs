@@ -42,12 +42,14 @@ use crate::{AssetProductRef, AssetSourcePath, ImportedProductId, source::asset_p
 
 mod manifest;
 mod paths;
+pub(crate) mod segment_budget;
 #[cfg(not(target_family = "wasm"))]
 mod write;
 mod zstd_decode;
 
 pub use crate::NpakEntryKind;
 pub use manifest::*;
+pub use segment_budget::SegmentBudgetConfig;
 #[cfg(not(target_family = "wasm"))]
 pub use write::{
     NpakInput, encode_npak, encode_npak_with_paths, write_npak, write_npak_with_paths,
@@ -97,6 +99,7 @@ impl NpakCompression {
 
 /// Checked metadata for one entry in an open archive.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(C)]
 pub struct NpakEntry {
     /// The source asset ID shared by its primary and auxiliary products.
     pub id: AssetId,
@@ -126,6 +129,10 @@ pub enum NpakError {
     InvalidHeader(&'static str),
     #[error("unsupported NPAK version {0}")]
     UnsupportedVersion(u16),
+    #[error(
+        "NPAK v1 archive is missing its path index. Re-cook or re-export it with the current Nara CLI"
+    )]
+    MissingPathIndex,
     #[error("NPAK has {count} entries, exceeding the {MAX_NPAK_ENTRIES}-entry limit")]
     TooManyEntries { count: usize },
     #[error("invalid NPAK entry {index}: {reason}")]
@@ -504,7 +511,14 @@ fn read_toc(reader: &mut (impl Read + Seek), len: u64) -> Result<(Vec<NpakEntry>
     }
     let toc_offset = u64::from_le_bytes(field(&header, 10));
     let toc_len = u64::from_le_bytes(field(&header, 18));
-    let path_bytes = toc_len.saturating_sub((count * TOC_ROW_BYTES) as u64);
+    let row_bytes = (count * TOC_ROW_BYTES) as u64;
+    if toc_offset >= HEADER_BYTES as u64
+        && toc_len == row_bytes
+        && toc_offset.checked_add(toc_len) == Some(len)
+    {
+        return Err(NpakError::MissingPathIndex);
+    }
+    let path_bytes = toc_len.saturating_sub(row_bytes);
     if toc_offset < HEADER_BYTES as u64
         || !(paths::COUNT_BYTES..=paths::MAX_INDEX_BYTES).contains(&path_bytes)
         || toc_offset.checked_add(toc_len) != Some(len)

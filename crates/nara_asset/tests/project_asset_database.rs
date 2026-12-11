@@ -287,6 +287,7 @@ fn discovery_classifies_normalized_assets_and_shader_libraries() {
     let root = tempfile::tempdir().unwrap();
     let sources = [
         ("png", "nara.image", Some(Image)),
+        ("ktx2", "nara.image", Some(Image)),
         ("ogg", "nara.audio", Some(Audio)),
         ("opus", "nara.audio", Some(Audio)),
         ("wav", "nara.audio", Some(Audio)),
@@ -333,7 +334,7 @@ fn discovery_classifies_normalized_assets_and_shader_libraries() {
         ("wesl", "nara.shader-lib", None),
         ("wgsl", "nara.shader-lib", None),
     ];
-    let raw = ["blob.bin", "sample.KTX2", "notice.txt", "dir.2d.wesl/entry"];
+    let raw = ["blob.bin", "notice.txt", "dir.2d.wesl/entry"];
     for (suffix, _, _) in sources {
         write(
             root.path(),
@@ -384,7 +385,7 @@ fn raw_cook_guard_uses_filename_suffixes_and_covers_unclassified_authoring_files
         ("assets/custom.RON", true),
         ("assets/a.META", true),
         ("assets/a.PNG", true),
-        ("assets/a.KTX2", false),
+        ("assets/a.KTX2", true),
         ("assets/hook.2D.WESL", true),
         ("assets/hook.POST.WGSL", true),
         ("assets/module.WGSL", true),

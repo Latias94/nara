@@ -13,11 +13,17 @@ use crate::{
     args::Options,
     capture::{self, CaptureError},
     readback,
+    wire::CaptureDiagnostic,
 };
 
 const WARMUP_FRAMES: u64 = 8;
 
-pub fn run(options: &Options) -> Result<Vec<Value>, CaptureError> {
+pub struct BudgetCapture {
+    samples: Vec<Value>,
+    diagnostics: Vec<CaptureDiagnostic>,
+}
+
+pub fn run(options: &Options) -> Result<BudgetCapture, CaptureError> {
     let archive = NpakArchive::from_file(open_regular(&options.archive)?)?;
     let scene = capture::select_scene(&archive, options.scene.as_deref())?;
     let view_count = options.cameras.len().max(1);
@@ -53,7 +59,8 @@ pub fn run(options: &Options) -> Result<Vec<Value>, CaptureError> {
         if index > WARMUP_FRAMES {
             let mut runtime = RuntimeBudgetSnapshot::from_world(world, index, cpu_ms);
             renderer.populate_gpu_budget(&mut runtime, &output.report);
-            let resident_assets = world
+            // The preview instantiates its entry snapshot directly, outside the typed asset slots.
+            let resident_assets = 1 + world
                 .resource::<AssetStates>()
                 .iter()
                 .filter(|(id, _)| is_runtime_asset_resident(world, *id))
@@ -62,11 +69,14 @@ pub fn run(options: &Options) -> Result<Vec<Value>, CaptureError> {
                 .context()
                 .device()
                 .generate_allocator_report()
-                .map(|report| report.total_allocated_bytes);
+                .map(|report| report.total_reserved_bytes);
             samples.push(sample(runtime, resident_assets, vram_bytes));
         }
     }
-    Ok(samples)
+    Ok(BudgetCapture {
+        samples,
+        diagnostics: capture::skipped_diagnostics(scene, &preview.spawned),
+    })
 }
 
 fn sample(runtime: RuntimeBudgetSnapshot, resident_assets: u64, vram_bytes: Option<u64>) -> Value {
@@ -87,12 +97,18 @@ fn sample(runtime: RuntimeBudgetSnapshot, resident_assets: u64, vram_bytes: Opti
     })
 }
 
-pub fn write_report(output: impl io::Write, samples: &[Value]) -> io::Result<()> {
-    let report = match samples {
-        [sample] => sample,
-        samples => &json!({ "schema_version": 1, "snapshots": samples }),
-    };
-    serde_json::to_writer(output, report).map_err(io::Error::other)
+pub fn write_report(output: impl io::Write, capture: &BudgetCapture) -> io::Result<()> {
+    serde_json::to_writer(
+        output,
+        &json!({
+            "schema_version": 1,
+            "ok": true,
+            "vram_bytes_source": "wgpu_allocator_reserved",
+            "diagnostics": capture.diagnostics,
+            "snapshots": capture.samples,
+        }),
+    )
+    .map_err(io::Error::other)
 }
 
 #[cfg(all(test, any(target_os = "linux", target_os = "macos", windows)))]
@@ -117,8 +133,7 @@ mod tests {
         };
         let snapshot = sample(runtime, 3, Some(1_048_576));
         let mut output = Vec::new();
-        write_report(&mut output, std::slice::from_ref(&snapshot)).unwrap();
-        let decoded: BudgetSnapshot = serde_json::from_slice(&output).unwrap();
+        let decoded: BudgetSnapshot = serde_json::from_value(snapshot.clone()).unwrap();
         assert_eq!(
             decoded,
             BudgetSnapshot {
@@ -137,8 +152,14 @@ mod tests {
                 resident_asset_count: Some(3),
             }
         );
-        output.clear();
-        write_report(&mut output, &[snapshot, sample(runtime, 4, None)]).unwrap();
+        write_report(
+            &mut output,
+            &BudgetCapture {
+                samples: vec![snapshot, sample(runtime, 4, None)],
+                diagnostics: Vec::new(),
+            },
+        )
+        .unwrap();
         let series: Value = serde_json::from_slice(&output).unwrap();
         assert_eq!(series["schema_version"], 1);
         let decoded: Vec<BudgetSnapshot> =

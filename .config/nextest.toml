@@ -14,6 +14,7 @@ filter = """
   | (package(nara_ui) & test(/overlay::/))
   | (package(nara_editor_gizmo) & test(/native_tests/))
   | (package(nara) & (binary(scene_physics) | binary(ordered_hierarchy) | test(/gpu/)))
+  | (package(nara) & binary(builtin_schema_round_trip) & (test(=cooked_unbounded_lod_draws_the_cooked_mesh_in_a_far_view) | test(=presented_lod_drives_native_world_ui_depth_clicks_and_rtt_picks)))
   | test(/pixel/)
 """
 test-group = "gpu"

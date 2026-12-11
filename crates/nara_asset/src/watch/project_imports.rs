@@ -20,7 +20,7 @@ use nara_ecs::{
 
 use crate::{
     ASSET_PLUGIN_ID, AssetLoadError, AssetLoadSet, AssetServer, AssetSourcePath,
-    RuntimeAssetSource,
+    ProjectReloadConsumer, ProjectReloadValidation, RuntimeAssetSource,
     runtime::{
         PreparedProjectReload, ProjectReload, PublishedProjectImports, prune_project_imports,
         resident_project_import_sources,
@@ -86,7 +86,7 @@ impl Plugin for ProjectImportWatchPlugin {
 #[derive(Default, Resource)]
 struct ProjectImportWatch {
     watcher: Option<AssetWatcher>,
-    pending: BTreeMap<AssetId, Retry>,
+    pending: BTreeMap<AssetId, QueuedReload>,
     attach_retry: Option<Retry>,
     catalogue: Option<CatalogueRefresh>,
     #[cfg(all(feature = "tasks", not(target_arch = "wasm32")))]
@@ -98,7 +98,12 @@ struct ProjectImportWatch {
 
 #[cfg(all(feature = "tasks", not(target_arch = "wasm32")))]
 type CatalogueRead = Result<Option<crate::source::ProjectCatalogueUpdate>, crate::AssetScanError>;
-type ReloadBatch = Vec<(AssetId, Retry, PreparedProjectReload)>;
+type ReloadBatch = Vec<(AssetId, QueuedReload, PreparedProjectReload)>;
+
+struct QueuedReload {
+    retry: Retry,
+    outgoing: Option<u64>,
+}
 
 struct CatalogueRefresh {
     paths: Option<BTreeSet<AssetSourcePath>>,
@@ -214,19 +219,26 @@ impl ProjectImportWatch {
         changed: Option<&BTreeSet<ProjectInput>>,
         now: Instant,
     ) {
-        self.pending.extend(
-            resident_project_import_sources(world, changed)
-                .into_iter()
-                .map(|id| {
-                    (
-                        id,
-                        Retry {
-                            due: now,
-                            attempt: 0,
-                        },
-                    )
-                }),
-        );
+        let sources = resident_project_import_sources(world, changed);
+        if sources.is_empty() {
+            return;
+        }
+        let consumers = reload_consumers(world);
+        self.pending.extend(sources.into_iter().map(|id| {
+            let outgoing = consumers
+                .iter()
+                .find(|consumer| consumer.defer && consumer.sources.contains(&id));
+            (
+                id,
+                QueuedReload {
+                    retry: Retry {
+                        due: now,
+                        attempt: 0,
+                    },
+                    outgoing: outgoing.map(|consumer| consumer.id),
+                },
+            )
+        }));
     }
 
     fn refresh_catalogue(
@@ -332,7 +344,12 @@ fn retryable(error: &AssetLoadError) -> bool {
 fn watch_mount(source: &RuntimeAssetSource) -> notify::Result<Option<AssetWatcher>> {
     source
         .project_import_watch_root()
-        .map(|(project, root)| AssetWatcher::under(project, &project.join(root)))
+        .map(|(project, root)| {
+            let source = source.clone();
+            AssetWatcher::under_with_filter(project, &project.join(root), move |path, folder| {
+                source.ignores_project_watch_path(path, folder)
+            })
+        })
         .transpose()
 }
 
@@ -387,22 +404,40 @@ fn refresh_imports(world: &mut World) {
     }
     let generation = world.resource::<AssetServer>().runtime_source_generation();
     #[cfg(all(feature = "tasks", not(target_arch = "wasm32")))]
-    {
+    let finished = {
         let mut watch = world.resource_mut::<ProjectImportWatch>();
         if let Some(reloads) = watch.reloads.take_if(|task| task.is_finished()) {
-            publish_reloads(world, generation, block_on(reloads));
+            block_on(reloads)
         } else if watch.reloads.is_some() {
             return;
+        } else {
+            Vec::new()
         }
-        if generation != world.resource::<AssetServer>().runtime_source_generation() {
-            return;
-        }
+    };
+    #[cfg(all(feature = "tasks", not(target_arch = "wasm32")))]
+    publish_reloads(world, generation, finished);
+    if generation != world.resource::<AssetServer>().runtime_source_generation() {
+        return;
     }
-    let due: Vec<_> = world
-        .resource_mut::<ProjectImportWatch>()
-        .pending
-        .extract_if(.., |_, retry| retry.due <= now)
-        .collect();
+    if world.resource::<ProjectImportWatch>().pending.is_empty() {
+        return;
+    }
+    let consumers = reload_consumers(world);
+    let due = {
+        let mut watch = world.resource_mut::<ProjectImportWatch>();
+        watch
+            .pending
+            .retain(|_, queued| !consumer_retired(queued, &consumers));
+        watch
+            .pending
+            .extract_if(.., |_, queued| {
+                queued.retry.due <= now
+                    && !consumers
+                        .iter()
+                        .any(|consumer| consumer.defer && Some(consumer.id) == queued.outgoing)
+            })
+            .collect::<Vec<_>>()
+    };
     let mut requests = Vec::new();
     for (id, retry) in due {
         if let Some(request) = ProjectReload::observe(world, &source, id) {
@@ -437,29 +472,131 @@ fn refresh_imports(world: &mut World) {
 }
 
 fn publish_reloads(world: &mut World, generation: u64, batch: ReloadBatch) {
-    for (id, retry, prepared) in batch {
+    if batch.is_empty() {
+        return;
+    }
+    let consumers = reload_consumers(world);
+    let pending = &world.resource::<ProjectImportWatch>().pending;
+    let mut ready: BTreeMap<_, _> = batch
+        .into_iter()
+        // A new request supersedes the completed worker's candidate, including failures.
+        .filter(|(id, queued, _)| {
+            !pending.contains_key(id) && !consumer_retired(queued, &consumers)
+        })
+        .map(|(id, queued, prepared)| (id, (queued, prepared)))
+        .collect();
+    let sources: BTreeSet<_> = ready
+        .keys()
+        .copied()
+        .chain(
+            pending
+                .iter()
+                .filter(|(_, queued)| !consumer_retired(queued, &consumers))
+                .map(|(&id, _)| id),
+        )
+        .collect();
+    let mut groups: Vec<_> = ready.keys().map(|&id| BTreeSet::from([id])).collect();
+    for consumer in &consumers {
+        join_groups(
+            &mut groups,
+            consumer.sources.intersection(&sources).copied().collect(),
+        );
+    }
+    for (&id, (_, candidate)) in &ready {
+        join_groups(
+            &mut groups,
+            std::iter::once(id)
+                .chain(
+                    candidate
+                        .dependency_sources()
+                        .filter(|dep| sources.contains(dep)),
+                )
+                .collect(),
+        );
+    }
+    for group in groups {
         if generation != world.resource::<AssetServer>().runtime_source_generation() {
             return;
         }
-        let result = if prepared.inputs_pending(world) {
-            None
-        } else {
-            prepared.publish(world)
-        };
-        let retry = match result {
-            None => Some(retry),
-            Some(Err(error)) if retryable(&error) => retry.next(),
-            Some(_) => None,
-        };
-        if let Some(retry) = retry
-            && generation == world.resource::<AssetServer>().runtime_source_generation()
-        {
-            world
-                .resource_mut::<ProjectImportWatch>()
-                .pending
-                .entry(id)
-                .or_insert(retry);
+        let outgoing = consumers
+            .iter()
+            .find(|consumer| consumer.defer && !group.is_disjoint(&consumer.sources));
+        let wait = outgoing.is_some()
+            || group.iter().any(|id| {
+                ready
+                    .get(id)
+                    .is_none_or(|(_, prepared)| prepared.inputs_pending(world))
+            });
+        let mut retries = Vec::new();
+        let prepared = group
+            .into_iter()
+            .filter_map(|id| {
+                let (mut queued, prepared) = ready.remove(&id)?;
+                if let Some(consumer) = outgoing {
+                    queued.outgoing = Some(consumer.id);
+                }
+                retries.push((id, queued));
+                Some(prepared)
+            })
+            .reduce(PreparedProjectReload::join);
+        let result = prepared
+            .filter(|_| !wait)
+            .and_then(|prepared| prepared.publish(world));
+        for (id, queued) in retries {
+            retry_reload(world, generation, id, queued, result.as_ref());
         }
+    }
+}
+
+fn reload_consumers(world: &World) -> Vec<ProjectReloadConsumer> {
+    world
+        .get_resource::<ProjectReloadValidation>()
+        .map_or_else(Vec::new, |validation| (validation.consumers)(world))
+}
+
+fn consumer_retired(queued: &QueuedReload, consumers: &[ProjectReloadConsumer]) -> bool {
+    queued
+        .outgoing
+        .is_some_and(|id| !consumers.iter().any(|consumer| consumer.id == id))
+}
+
+fn join_groups(groups: &mut Vec<BTreeSet<AssetId>>, mut joined: BTreeSet<AssetId>) {
+    if joined.len() < 2 {
+        return;
+    }
+    // A scene and the linked products in its candidate graph must be checked together.
+    let matching: Vec<_> = groups
+        .extract_if(.., |group| !group.is_disjoint(&joined))
+        .collect();
+    for group in matching {
+        joined.extend(group);
+    }
+    groups.push(joined);
+}
+
+fn retry_reload(
+    world: &mut World,
+    generation: u64,
+    id: AssetId,
+    queued: QueuedReload,
+    result: Option<&Result<(), AssetLoadError>>,
+) {
+    let retry = match result {
+        None => Some(queued.retry),
+        Some(Err(error)) if retryable(error) => queued.retry.next(),
+        Some(_) => None,
+    };
+    if let Some(retry) = retry
+        && generation == world.resource::<AssetServer>().runtime_source_generation()
+    {
+        world
+            .resource_mut::<ProjectImportWatch>()
+            .pending
+            .entry(id)
+            .or_insert(QueuedReload {
+                retry,
+                outgoing: queued.outgoing,
+            });
     }
 }
 

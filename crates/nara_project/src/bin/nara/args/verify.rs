@@ -60,14 +60,14 @@ pub(super) fn parse_verify(
             _ => return Err(unknown_option(&option)),
         }
     }
-    if seen.contains("--budget") {
+    if seen.contains("--budget") || options.suite == VerifySuite::Budget {
         budget.limits.max_entities = options.budgets.max_entities.take();
         options.budget = Some(budget);
         if !seen.contains("--suite") {
             options.suite = VerifySuite::Budget;
         }
     } else if budget != BudgetOptions::default() {
-        return Err("runtime budget options require --budget".into());
+        return Err("runtime budget options require --budget or --suite budget".into());
     }
     options.validate()?;
     Ok(Command::Verify {

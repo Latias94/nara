@@ -19,7 +19,7 @@ use crate::{
 };
 
 mod ignore;
-use ignore::IgnoreRules;
+pub(crate) use ignore::IgnoreRules;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum AssetScanMode {
@@ -83,6 +83,8 @@ pub struct AssetScanReport {
     pub database: ProjectAssetDatabase,
     pub errors: Vec<AssetScanError>,
     byte_sizes: BTreeMap<AssetSourcePath, u64>,
+    #[cfg(feature = "hot-reload")]
+    pub(crate) ignore_rules: IgnoreRules,
 }
 
 impl AssetScanReport {
@@ -164,7 +166,8 @@ impl ProjectAssetDatabase {
             .map_err(|error| io_error("open project directory", project_root, error))?;
         let mut project = SourceDirectory::open_root(source.root())
             .map_err(|error| io_error("open project directory", project_root, error))?;
-        let files = inventory(&source, &project, roots, options, Err)?.files;
+        let (inventory, _) = inventory(&source, &project, roots, options, Err)?;
+        let files = inventory.files;
         let mut database = Self::default();
         let mut missing = Vec::new();
 
@@ -238,7 +241,7 @@ impl ProjectAssetDatabase {
             result.errors.push(error);
             Ok(())
         };
-        let inventory = inventory(source, &project, roots, options, &mut report)?;
+        let (inventory, _ignore_rules) = inventory(source, &project, roots, options, &mut report)?;
         report_orphans(&inventory.files, &mut report)?;
 
         let mut ids = BTreeMap::new();
@@ -289,6 +292,10 @@ impl ProjectAssetDatabase {
                 result.database.insert(record)?;
             }
         }
+        #[cfg(feature = "hot-reload")]
+        {
+            result.ignore_rules = _ignore_rules;
+        }
         Ok(result)
     }
 }
@@ -335,7 +342,7 @@ fn inventory(
     roots: &[AssetSourcePath],
     options: &AssetScanOptions,
     mut report: impl FnMut(AssetScanError) -> Result<(), AssetScanError>,
-) -> Result<Inventory, AssetScanError> {
+) -> Result<(Inventory, IgnoreRules), AssetScanError> {
     let mut ignores = IgnoreRules::new(options)?;
     ignores.read_file(project, source.root(), None)?;
     let mut pending = BTreeSet::new();
@@ -441,14 +448,14 @@ fn inventory(
             }
         }
     }
-    Ok(inventory)
+    Ok((inventory, ignores))
 }
 
 fn scan_root(
     source: &DirAssetSource,
     project: &SourceDirectory,
     root: &AssetSourcePath,
-    ignores: &IgnoreRules<'_>,
+    ignores: &IgnoreRules,
 ) -> Result<Option<SourceDirectory>, AssetScanError> {
     validate_portable_path(root.as_str())?;
     if root.as_str().split('/').any(|part| part.starts_with('.')) {

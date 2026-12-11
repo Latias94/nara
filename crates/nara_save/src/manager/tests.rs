@@ -158,6 +158,54 @@ mod native {
     }
 
     #[test]
+    fn replacing_a_checkpoint_after_a_conflict_keeps_the_remote_merge() {
+        block_on(async {
+            let config = config();
+            let backend = MemorySaveBackend::default();
+            let mut session = Session::new(&config, SaveStore::with_backend(backend.clone()));
+            session.advance(|_| unreachable!(), false).await.unwrap();
+            let remote = SaveStore::with_backend(backend.clone());
+            remote
+                .commit_async(&config.slot, None, SaveOperationId(1), &Progress::new(1, 9))
+                .await
+                .unwrap();
+
+            session.queue(Progress::new(4, 0), false);
+            let mut operation = 1;
+            assert!(matches!(
+                session
+                    .advance(
+                        |backend| {
+                            operation += 1;
+                            if operation == 3 {
+                                backend.fail_next_commit(MemorySaveFault::QuotaExceeded)?;
+                            }
+                            Ok(SaveOperationId(operation))
+                        },
+                        false
+                    )
+                    .await,
+                Err(SaveError::QuotaExceeded)
+            ));
+            assert_eq!(session.view.snapshot.as_deref(), Some(&Progress::new(1, 9)));
+
+            session.queue(Progress::new(5, 0), false);
+            session
+                .advance(|_| Ok(SaveOperationId(4)), false)
+                .await
+                .unwrap();
+            assert_eq!(
+                remote
+                    .load_async::<Progress>(&config.slot)
+                    .await
+                    .unwrap()
+                    .value,
+                Some(Progress::new(5, 9))
+            );
+        });
+    }
+
+    #[test]
     fn replays_unpublished_indeterminate_requests_and_retries_transient_aborts() {
         block_on(recover_uncertain_and_aborted_writes());
     }
@@ -197,6 +245,46 @@ mod native {
         );
     }
 
+    #[test]
+    fn dedup_and_quarantine_recheck_the_primary_at_the_same_revision() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = config();
+        let store = SaveStore::in_dir(dir.path());
+        let slot_path = store.backend().path(&config.slot, ".slot.nsav");
+        let value = Progress::new(5, 1);
+        let receipt = store.save(config.slot.as_str(), &value).unwrap();
+        let mut slot = DesktopSaveSlot::with_store(config, SaveStore::in_dir(dir.path()));
+        assert_eq!(slot.snapshot(), Some(&value));
+
+        let original = std::fs::read(&slot_path).unwrap();
+        let copy = SaveStore::<MemorySaveBackend>::encode_snapshot(&value).unwrap();
+        let primary = original
+            .windows(copy.len())
+            .position(|bytes| bytes == copy)
+            .unwrap();
+        let mut damaged = original.clone();
+        damaged[primary + wire::HEADER_BYTES] ^= 1;
+        std::fs::write(&slot_path, damaged).unwrap();
+        assert!(matches!(
+            slot.checkpoint(value.clone()),
+            Err(SaveError::Corrupt { .. })
+        ));
+        assert!(matches!(slot.status(), SaveSlotStatus::Error(_)));
+
+        std::fs::write(&slot_path, original).unwrap();
+        slot.poll(RETRY_INTERVAL);
+        assert_eq!(slot.status(), &SaveSlotStatus::Ready);
+        assert_eq!(slot.snapshot(), Some(&value));
+        assert_eq!(slot.last_receipt(), None);
+        assert_eq!(
+            store
+                .load_with_backup::<Progress>("progress")
+                .unwrap()
+                .revision,
+            Some(receipt.revision)
+        );
+    }
+
     struct InspectFault {
         backend: MemorySaveBackend,
         blocked: Arc<AtomicBool>,
@@ -232,6 +320,43 @@ mod native {
                 self.backend.inspect_operation(key, id)
             }
         }
+    }
+
+    #[test]
+    fn a_recovered_receipt_does_not_mask_a_newer_snapshot() {
+        let config = config();
+        let backend = MemorySaveBackend::default();
+        let blocked = Arc::new(AtomicBool::new(true));
+        let mut slot = DesktopSaveSlot::with_store(
+            config.clone(),
+            SaveStore::with_backend(InspectFault {
+                backend: backend.clone(),
+                blocked: blocked.clone(),
+            }),
+        );
+        backend
+            .fail_next_commit(MemorySaveFault::LoseReceiptAfterCommit)
+            .unwrap();
+        assert!(matches!(
+            slot.checkpoint(Progress::new(1, 0)),
+            Err(SaveError::Aborted)
+        ));
+        let remote = SaveStore::with_backend(backend);
+        assert_eq!(
+            remote.load::<Progress>(config.slot.as_str()).unwrap(),
+            Progress::new(1, 0)
+        );
+        let newer = Progress::new(8, 9);
+        let receipt = remote.save(config.slot.as_str(), &newer).unwrap();
+
+        blocked.store(false, Ordering::Relaxed);
+        slot.poll(RETRY_INTERVAL);
+        assert_eq!(slot.status(), &SaveSlotStatus::Ready);
+        assert_eq!(slot.snapshot(), Some(&newer));
+        assert_eq!(
+            slot.last_receipt().unwrap().revision.revision + 1,
+            receipt.revision.revision
+        );
     }
 
     #[test]

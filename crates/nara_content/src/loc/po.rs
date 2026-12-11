@@ -15,8 +15,9 @@ const CONTEXT_SEPARATOR: char = '\x04';
 /// Metadata, obsolete and fuzzy messages, and messages with empty translations are skipped.
 ///
 /// Plural indices follow the conventional gettext order for the locale's built-in cardinal
-/// rules. The `Plural-Forms` header is metadata. For languages whose gettext order ends in
-/// `Many`, the last translation also supplies the required `Other` fallback.
+/// rules. When present, `Plural-Forms` must declare a supported rule in that order.
+/// For languages whose gettext order ends in `Many`, the last translation also supplies the
+/// required `Other` fallback.
 pub fn parse_po_localization(
     po: &str,
     locale: &str,
@@ -25,7 +26,10 @@ pub fn parse_po_localization(
         return Err(LocalizationSourceError::SourceTooLarge);
     }
     let locale = parse_locale(locale)?;
-    let categories = plural_categories(&locale);
+    let mut plurals = PluralRules {
+        locale: &locale,
+        header_seen: false,
+    };
     let mut entries = BTreeMap::new();
     let mut pending = Message::default();
     let po = po.strip_prefix('\u{feff}').unwrap_or(po);
@@ -33,13 +37,13 @@ pub fn parse_po_localization(
         let number = index + 1;
         let line = line.trim();
         if line.is_empty() || (line.starts_with('#') && pending.has_translation()) {
-            finish(&mut pending, &mut entries, categories)?;
+            finish(&mut pending, &mut entries, &mut plurals)?;
         }
         if line.is_empty() {
             continue;
         }
         if line.starts_with("#~") {
-            finish(&mut pending, &mut entries, categories)?;
+            finish(&mut pending, &mut entries, &mut plurals)?;
         } else if let Some(flags) = line.strip_prefix("#,") {
             pending.fuzzy |= flags.split(',').any(|flag| flag.trim() == "fuzzy");
         } else if line.starts_with('"') {
@@ -51,12 +55,12 @@ pub fn parse_po_localization(
             let field = Field::parse(directive)
                 .ok_or_else(|| po_error(number, "unknown PO directive or invalid plural index"))?;
             if matches!(field, Field::Context | Field::Id) && pending.has_translation() {
-                finish(&mut pending, &mut entries, categories)?;
+                finish(&mut pending, &mut entries, &mut plurals)?;
             }
             pending.start(field, text.trim_start(), number)?;
         }
     }
-    finish(&mut pending, &mut entries, categories)?;
+    finish(&mut pending, &mut entries, &mut plurals)?;
     LocalizationCatalogSource::from_entries(locale, Vec::new(), entries)
 }
 
@@ -137,9 +141,11 @@ impl Message {
 
     fn into_entry(
         self,
-        categories: &[PluralCategory],
+        plurals: &mut PluralRules<'_>,
     ) -> Result<Option<(String, LocEntry)>, LocalizationSourceError> {
-        if self.fields.is_empty() || self.fuzzy {
+        if self.fields.is_empty()
+            || self.fuzzy && !self.fields.get(&Field::Id).is_some_and(Vec::is_empty)
+        {
             return Ok(None);
         }
         let error = |message| po_error(self.line, message);
@@ -161,8 +167,13 @@ impl Message {
             Some(_) => true,
             None => false,
         };
-        if id.is_empty() && context.is_none() && !has_plural && fields.contains_key(&Field::Text) {
-            return Ok(None); // The empty msgid is the gettext metadata record.
+        if id.is_empty()
+            && context.is_none()
+            && !has_plural
+            && let Some(header) = fields.get(&Field::Text)
+        {
+            plurals.validate_header(header, self.line)?;
+            return Ok(None);
         }
         if id.is_empty() {
             return Err(error("empty msgid"));
@@ -177,6 +188,7 @@ impl Message {
             ));
         }
         let entry = if has_plural {
+            let categories = plural_categories(plurals.locale);
             if fields.len() != categories.len() {
                 return Err(error("plural translation count does not match the locale"));
             }
@@ -225,10 +237,10 @@ impl Message {
 fn finish(
     pending: &mut Message,
     entries: &mut BTreeMap<String, LocEntry>,
-    categories: &[PluralCategory],
+    plurals: &mut PluralRules<'_>,
 ) -> Result<(), LocalizationSourceError> {
     let line = pending.line;
-    if let Some((key, value)) = std::mem::take(pending).into_entry(categories)? {
+    if let Some((key, value)) = std::mem::take(pending).into_entry(plurals)? {
         if entries.len() == MAX_LOC_ENTRIES {
             return Err(LocalizationCatalogError::TooManyEntries.into());
         }
@@ -245,6 +257,114 @@ fn finish(
         }
     }
     Ok(())
+}
+
+struct PluralRules<'a> {
+    locale: &'a LocaleId,
+    header_seen: bool,
+}
+
+impl PluralRules<'_> {
+    fn validate_header(
+        &mut self,
+        header: &str,
+        line: usize,
+    ) -> Result<(), LocalizationSourceError> {
+        for forms in header.lines().filter_map(|line| {
+            let (name, value) = line.split_once(':')?;
+            name.trim()
+                .eq_ignore_ascii_case("Plural-Forms")
+                .then_some(value)
+        }) {
+            if std::mem::replace(&mut self.header_seen, true) {
+                return Err(po_error(line, "duplicate Plural-Forms header"));
+            }
+            let malformed = || {
+                po_error(
+                    line,
+                    "expected Plural-Forms with nplurals and plural assignments",
+                )
+            };
+            let mut count = None;
+            let mut expression = None;
+            let forms = forms.trim();
+            for assignment in forms.strip_suffix(';').unwrap_or(forms).split(';') {
+                let (name, value) = assignment.split_once('=').ok_or_else(malformed)?;
+                match name.trim() {
+                    "nplurals" if count.is_none() => {
+                        count = Some(value.trim().parse::<usize>().map_err(|_| malformed())?)
+                    }
+                    "plural" if expression.is_none() => expression = Some(value.trim()),
+                    _ => return Err(malformed()),
+                }
+            }
+            let (Some(count), Some(expression)) = (count, expression) else {
+                return Err(malformed());
+            };
+            if count != plural_categories(self.locale).len() {
+                return Err(po_error(
+                    line,
+                    format!(
+                        "Plural-Forms nplurals={count} does not match locale {}",
+                        self.locale
+                    ),
+                ));
+            }
+            // Match supported gettext rules without evaluating arbitrary expressions.
+            if !supported_plural_expression(self.locale, expression) {
+                return Err(po_error(
+                    line,
+                    format!(
+                        "unsupported Plural-Forms expression for {}: {expression}",
+                        self.locale
+                    ),
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+fn supported_plural_expression(locale: &LocaleId, expression: &str) -> bool {
+    let compact: String = expression
+        .chars()
+        .filter(|c| !c.is_ascii_whitespace())
+        .collect();
+    let mut expression = compact.as_str();
+    while let Some(inner) = expression
+        .strip_prefix('(')
+        .and_then(|text| text.strip_suffix(')'))
+    {
+        let mut depth = 0_i32;
+        if !inner.bytes().all(|token| {
+            depth += i32::from(token == b'(') - i32::from(token == b')');
+            depth >= 0
+        }) || depth != 0
+        {
+            break;
+        }
+        expression = inner;
+    }
+    match locale.language() {
+        "zh" | "yue" | "ja" | "ko" | "th" | "vi" | "id" | "ms" | "lo" | "km" | "my" => {
+            expression == "0"
+        }
+        "fr" => expression == "n>1",
+        "pt" if !locale.as_str().split('-').any(|part| part == "PT") => expression == "n>1",
+        "ru" | "uk" | "be" | "sr" | "bs" | "hr" => {
+            expression == "n%10==1&&n%100!=11?0:n%10>=2&&n%10<=4&&(n%100<12||n%100>14)?1:2"
+                || expression == "n%10==1&&n%100!=11?0:n%10>=2&&n%10<=4&&(n%100<10||n%100>=20)?1:2"
+        }
+        "pl" => expression == "n==1?0:n%10>=2&&n%10<=4&&(n%100<12||n%100>14)?1:2",
+        "cs" | "sk" => {
+            expression == "n==1?0:n>=2&&n<=4?1:2" || expression == "n==1?0:(n>=2&&n<=4)?1:2"
+        }
+        "ar" => {
+            expression == "n==0?0:n==1?1:n==2?2:n%100>=3&&n%100<=10?3:n%100>=11&&n%100<=99?4:5"
+                || expression == "n==0?0:n==1?1:n==2?2:n%100>=3&&n%100<=10?3:n%100>=11?4:5"
+        }
+        _ => expression == "n!=1" || expression == "n==1?0:1",
+    }
 }
 
 fn plural_categories(locale: &LocaleId) -> &'static [PluralCategory] {

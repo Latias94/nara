@@ -1,4 +1,10 @@
-use std::{cell::Cell, rc::Rc, sync::Arc};
+use std::{
+    cell::Cell,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+};
 
 use bevy_ecs::prelude::Resource;
 use nara_app::{App, PluginError};
@@ -71,10 +77,23 @@ pub async fn install_web_save_backend(
 ///
 /// Startup checks IndexedDB read and write access. Clones share the selected backend for
 /// their lifetime. Use this resource on the browser main thread.
-#[derive(Debug, Clone, Resource)]
+#[derive(Debug, Resource)]
 pub struct ResilientWebSaveBackend {
     selected: Arc<LockedBackend<IndexedDbSaveBackend>>,
     changes: Option<Arc<SendWrapper<ChangeChannel>>>,
+    generation: Arc<AtomicU64>,
+    seen_generation: AtomicU64,
+}
+
+impl Clone for ResilientWebSaveBackend {
+    fn clone(&self) -> Self {
+        Self {
+            selected: self.selected.clone(),
+            changes: self.changes.clone(),
+            generation: self.generation.clone(),
+            seen_generation: AtomicU64::new(self.seen_generation.load(Ordering::Relaxed)),
+        }
+    }
 }
 
 impl ResilientWebSaveBackend {
@@ -87,11 +106,15 @@ impl ResilientWebSaveBackend {
         if backend.capabilities().writable {
             request_persistence();
         }
-        let changes = ChangeChannel::open(&format!("nara.save.{project}:{role}"))
-            .map(|channel| Arc::new(SendWrapper::new(channel)));
+        let generation = Arc::new(AtomicU64::default());
+        let changes =
+            ChangeChannel::open(&format!("nara.save.{project}:{role}"), generation.clone())
+                .map(|channel| Arc::new(SendWrapper::new(channel)));
         Ok(Self {
             selected: Arc::new(LockedBackend::IndexedDb(backend)),
             changes,
+            generation,
+            seen_generation: AtomicU64::default(),
         })
     }
 
@@ -102,6 +125,8 @@ impl ResilientWebSaveBackend {
         Self {
             selected: Arc::new(LockedBackend::memory_fallback(reason)),
             changes: None,
+            generation: Arc::new(AtomicU64::default()),
+            seen_generation: AtomicU64::default(),
         }
     }
 
@@ -139,12 +164,11 @@ impl ResilientWebSaveBackend {
             })
     }
 
-    /// Takes a coalesced reread hint for this role, shared by clones. Reload the relevant
+    /// Observes a coalesced reread hint independently for each clone. Reload the relevant
     /// slots to obtain their revisions. A browser without BroadcastChannel can still save.
     pub fn take_change_hint(&self) -> bool {
-        self.changes
-            .as_ref()
-            .is_some_and(|changes| changes.received.replace(false))
+        let generation = self.generation.load(Ordering::Relaxed);
+        self.seen_generation.swap(generation, Ordering::Relaxed) != generation
     }
 
     pub fn new_operation_id(&self) -> Result<SaveOperationId, SaveError> {
@@ -171,16 +195,23 @@ impl SaveBackend for ResilientWebSaveBackend {
     ) -> SaveFuture<'_, Result<SaveCommitReceipt, SaveError>> {
         match &*self.selected {
             LockedBackend::IndexedDb(backend) => {
-                let on_commit = self.changes.clone().map(|changes| {
-                    Box::new(move || {
+                let generation = self.generation.clone();
+                let changes = self.changes.clone();
+                let on_commit = Box::new(move || {
+                    generation.fetch_add(1, Ordering::Relaxed);
+                    if let Some(changes) = changes {
                         let _ = changes
                             .channel
                             .post_message(&JsValue::from_str(CHANGE_NOTICE));
-                    }) as Box<dyn FnOnce()>
+                    }
                 });
-                backend.commit_notifying(request, on_commit)
+                backend.commit_notifying(request, Some(on_commit))
             }
-            LockedBackend::MemoryFallback { backend, .. } => backend.commit(request),
+            LockedBackend::MemoryFallback { backend, .. } => Box::pin(async move {
+                let receipt = backend.commit(request).await?;
+                self.generation.fetch_add(1, Ordering::Relaxed);
+                Ok(receipt)
+            }),
         }
     }
 
@@ -196,26 +227,22 @@ impl SaveBackend for ResilientWebSaveBackend {
 #[derive(Debug)]
 struct ChangeChannel {
     channel: BroadcastChannel,
-    received: Rc<Cell<bool>>,
     _listener: Closure<dyn FnMut(MessageEvent)>,
 }
 
 impl ChangeChannel {
-    fn open(name: &str) -> Option<Self> {
+    fn open(name: &str, generation: Arc<AtomicU64>) -> Option<Self> {
         let channel = BroadcastChannel::new(name).ok()?;
-        let received = Rc::new(Cell::new(false));
-        let listener = Closure::<dyn FnMut(MessageEvent)>::own_assert_unwind_safe({
-            let received = received.clone();
+        let listener = Closure::<dyn FnMut(MessageEvent)>::own_assert_unwind_safe(
             move |event: MessageEvent| {
                 if event.data().as_string().as_deref() == Some(CHANGE_NOTICE) {
-                    received.set(true);
+                    generation.fetch_add(1, Ordering::Relaxed);
                 }
-            }
-        });
+            },
+        );
         channel.set_onmessage(Some(listener.as_ref().unchecked_ref()));
         Some(Self {
             channel,
-            received,
             _listener: listener,
         })
     }

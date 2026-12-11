@@ -16,7 +16,8 @@ use crate::{
 #[cfg(all(feature = "authoring", feature = "hot-reload", any(unix, windows)))]
 use super::project_reload::{
     AssetReloaded, ProductFingerprint, ProjectImportObservations, ProjectLoad,
-    ProjectReloadCandidate, RawProductFingerprint, ReloadInput, StagedProjectReload,
+    ProjectReloadCandidate, RawProductFingerprint, ReloadAsset, ReloadInput, ReloadValue,
+    StagedProjectReload,
 };
 use super::{
     AssetLoadContext, AssetLoadError, AssetLoader, AssetLoaderRegistry, DecodedAsset,
@@ -616,6 +617,20 @@ pub(super) trait ErasedLoader: Send + Sync {
         input: ReloadInput<'_>,
     ) -> LoadOutcome<ProjectReloadCandidate>;
     #[cfg(all(feature = "authoring", feature = "hot-reload", any(unix, windows)))]
+    fn reserve_reload_dependency(
+        &self,
+        server: &mut AssetServer,
+        reference: AssetProductRef,
+    ) -> Result<AssetHandleId, AssetError>;
+    #[cfg(all(feature = "authoring", feature = "hot-reload", any(unix, windows)))]
+    fn prepare_reload_dependency(
+        &self,
+        reference: AssetProductRef,
+        handle: AssetHandleId,
+        source: &RuntimeAssetSource,
+        registry: &AssetLoaderRegistry,
+    ) -> Result<Box<dyn ReloadAsset>, AssetLoadError>;
+    #[cfg(all(feature = "authoring", feature = "hot-reload", any(unix, windows)))]
     fn validate(
         &self,
         bytes: &[u8],
@@ -686,7 +701,13 @@ impl<L: AssetLoader> ErasedLoader for L {
         let previous = Arc::clone(input.previous);
         let was_loaded = input.was_loaded;
         outcome.map(|prepared| {
-            Box::new(move |world: &World| {
+            let dependencies = prepared
+                .dependency_edges()
+                .iter()
+                .filter(|edge| edge.kind.is_required())
+                .map(|edge| edge.target.source_id())
+                .collect();
+            let stage = Box::new(move |world: &World| {
                 if let Some(project) = &prepared.project
                     && world
                         .resource::<AssetServer>()
@@ -719,10 +740,38 @@ impl<L: AssetLoader> ErasedLoader for L {
                         handle,
                         version: world.resource::<AssetStates>().next_version(handle)?,
                     },
-                    prepared.into_publication(handle),
+                    ReloadValue::new(handle, prepared),
                 ))
-            }) as ProjectReloadCandidate
+            });
+            ProjectReloadCandidate {
+                dependencies,
+                stage,
+            }
         })
+    }
+
+    #[cfg(all(feature = "authoring", feature = "hot-reload", any(unix, windows)))]
+    fn reserve_reload_dependency(
+        &self,
+        server: &mut AssetServer,
+        reference: AssetProductRef,
+    ) -> Result<AssetHandleId, AssetError> {
+        server
+            .reserve_product::<L::Asset>(reference)
+            .map(Handle::id)
+    }
+
+    #[cfg(all(feature = "authoring", feature = "hot-reload", any(unix, windows)))]
+    fn prepare_reload_dependency(
+        &self,
+        reference: AssetProductRef,
+        handle: AssetHandleId,
+        source: &RuntimeAssetSource,
+        registry: &AssetLoaderRegistry,
+    ) -> Result<Box<dyn ReloadAsset>, AssetLoadError> {
+        let prepared =
+            prepare_asset_product_inner(source, reference, self, Some(registry), None).result?;
+        Ok(ReloadValue::new(handle, prepared))
     }
 
     #[cfg(all(feature = "authoring", feature = "hot-reload", any(unix, windows)))]

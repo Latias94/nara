@@ -151,6 +151,7 @@ fn write_3d(destination: &Path, package: &str, cargo: &str) -> Result<(), Starte
         include_str!("template_3d/assets/main.scene.ron"),
         document = new_id()?,
         prefab_asset = prefab_asset,
+        camera = new_id()?,
         skylight = new_id()?,
         ambient = new_id()?,
         floor = new_id()?,

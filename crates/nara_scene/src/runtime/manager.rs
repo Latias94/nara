@@ -36,7 +36,7 @@ mod prefab;
 mod preload;
 mod spawn;
 #[cfg(all(feature = "hot-reload", any(unix, windows)))]
-pub(super) use spawn::reload_main_asset;
+pub(super) use spawn::{ReloadActivation, prepare_reload_scene};
 mod transition;
 
 use dependencies::{Prefetches, SceneDependencies, SceneLease};
@@ -284,12 +284,21 @@ struct PendingScene {
 struct Instance {
     scene_id: AssetId,
     #[cfg(all(feature = "hot-reload", any(unix, windows)))]
-    scene_digest: Option<blake3::Hash>,
+    reload: Option<ReloadScene>,
     state: SceneLoadState,
     entities: BTreeMap<EntityUuid, Entity>,
     prefab_targets: Option<(Arc<AnimationTargetBindings>, EntityHashMap<EntityUuid>)>,
     lease: Option<SceneLease>,
     failed_inputs: Option<SceneRetryStamp>,
+}
+
+#[cfg(all(feature = "hot-reload", any(unix, windows)))]
+#[derive(Clone)]
+pub(super) struct ReloadScene {
+    pub(super) scene_id: AssetId,
+    pub(super) asset: SceneAsset,
+    pub(super) options: SceneInstantiateOptions,
+    pub(super) include_published_root: bool,
 }
 
 #[derive(Default)]
@@ -371,7 +380,7 @@ impl SceneManager {
             Instance {
                 scene_id,
                 #[cfg(all(feature = "hot-reload", any(unix, windows)))]
-                scene_digest: None,
+                reload: None,
                 state: SceneLoadState::LoadingScene,
                 entities: BTreeMap::new(),
                 prefab_targets: None,
@@ -515,10 +524,21 @@ impl SceneManager {
     #[cfg(all(feature = "hot-reload", any(unix, windows)))]
     pub(super) fn reload_target(&self) -> Option<(SceneInstanceId, AssetId)> {
         let instance = self.main?;
-        if self.switching.is_some() || self.unload.contains(&instance) {
+        if self.unload.contains(&instance) {
             return None;
         }
         Some((instance, self.instances.get(&instance)?.scene_id))
+    }
+
+    #[cfg(all(feature = "hot-reload", any(unix, windows)))]
+    pub(super) fn reload_scene(&self, instance: SceneInstanceId) -> Option<&ReloadScene> {
+        self.instances.get(&instance)?.reload.as_ref()
+    }
+
+    #[cfg(all(feature = "hot-reload", any(unix, windows)))]
+    pub(super) fn reload_waits_for_switch(&self, world: &World) -> bool {
+        self.switching.is_some()
+            || world.resource::<SceneTransition>().phase() != SceneTransitionPhase::Idle
     }
 
     /// Changes when a scene activation or unload commits.
@@ -749,7 +769,14 @@ fn instantiate_pending(
             instance,
             scene_id,
             #[cfg(all(feature = "hot-reload", any(unix, windows)))]
-            scene_digest: kind.replaces_main().then(|| blake3::hash(asset.bytes())),
+            reload: Some(ReloadScene {
+                scene_id,
+                asset: asset.clone(),
+                options: request.options,
+                include_published_root: true,
+            }),
+            #[cfg(all(feature = "hot-reload", any(unix, windows)))]
+            reload_batch: None,
             parent: request.options.parent,
             kind,
             preload: request.preload.as_ref(),
@@ -764,8 +791,14 @@ fn instantiate_pending(
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ActivationKind {
     Additive,
-    Replace { sync_epoch: Option<u64> },
+    Replace {
+        sync_epoch: Option<u64>,
+    },
     Transition,
+    #[cfg(all(feature = "hot-reload", any(unix, windows)))]
+    Reload {
+        epoch: u64,
+    },
 }
 
 impl ActivationKind {
@@ -774,7 +807,13 @@ impl ActivationKind {
     }
 
     fn superseded(self, manager: &SceneManager) -> bool {
-        matches!(self, Self::Replace { sync_epoch: Some(epoch) } if manager.switch_epoch.load(Ordering::Relaxed) != epoch)
+        let epoch = match self {
+            Self::Replace { sync_epoch } => sync_epoch,
+            #[cfg(all(feature = "hot-reload", any(unix, windows)))]
+            Self::Reload { epoch } => Some(epoch),
+            _ => None,
+        };
+        epoch.is_some_and(|epoch| manager.switch_epoch.load(Ordering::Relaxed) != epoch)
     }
 
     fn rebase_prepared(self, world: &mut World, scene: &mut PreparedScene<'_>, absolute: bool) {
@@ -796,7 +835,9 @@ struct Activation<'a> {
     instance: SceneInstanceId,
     scene_id: AssetId,
     #[cfg(all(feature = "hot-reload", any(unix, windows)))]
-    scene_digest: Option<blake3::Hash>,
+    reload: Option<ReloadScene>,
+    #[cfg(all(feature = "hot-reload", any(unix, windows)))]
+    reload_batch: Option<&'a mut nara_asset::ProjectReloadBatch>,
     parent: Option<Entity>,
     kind: ActivationKind,
     preload: Option<&'a PreloadStamp>,
@@ -838,7 +879,9 @@ fn commit_instance(
         instance,
         scene_id,
         #[cfg(all(feature = "hot-reload", any(unix, windows)))]
-        scene_digest,
+        reload,
+        #[cfg(all(feature = "hot-reload", any(unix, windows)))]
+        reload_batch,
         parent,
         kind,
         preload,
@@ -910,12 +953,25 @@ fn commit_instance(
             if let Some(preload) = preload {
                 preload.validate(world, scene_id)?;
             }
-            dependencies.validate_ready(world)?;
+            #[cfg(all(feature = "hot-reload", any(unix, windows)))]
+            let needs_dependency_check = reload_batch.is_none();
+            #[cfg(not(all(feature = "hot-reload", any(unix, windows))))]
+            let needs_dependency_check = true;
+            if needs_dependency_check {
+                dependencies.validate_ready(world)?;
+            }
             validate(world, &entry.entities)
         })()
     };
+    #[cfg(all(feature = "hot-reload", any(unix, windows)))]
+    let result = result.and_then(|()| {
+        if let Some(batch) = reload_batch {
+            batch.commit(world)?;
+        }
+        Ok(())
+    });
     if let Err(error) = result {
-        if manager.unload.contains(&instance)
+        if world.resource::<SceneManager>().unload.contains(&instance)
             || (!retain_on_failure && kind != ActivationKind::Transition)
         {
             unload(world, instance);
@@ -938,7 +994,7 @@ fn commit_instance(
     entry.lease = Some(lease);
     #[cfg(all(feature = "hot-reload", any(unix, windows)))]
     {
-        entry.scene_digest = scene_digest;
+        entry.reload = reload;
     }
     manager.world = Some(world_id);
     manager.world_revision = manager.world_revision.saturating_add(1);

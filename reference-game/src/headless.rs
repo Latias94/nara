@@ -67,7 +67,7 @@ fn headless_app() -> GameResult<App> {
 }
 
 fn install_project(app: &mut App, root: &Path, sector: Sector) -> GameResult<()> {
-    app.set_asset_source(RuntimeAssetSource::from_project_dir(root, "assets")?)?;
+    app.set_asset_source(crate::open_authored_assets(root)?)?;
     switch_scene_sync(app.world_mut()?, sector.asset()?)?;
     app.add_plugins(GamePlugin)?;
     Ok(())
@@ -495,8 +495,13 @@ mod tests {
     #[test]
     fn moved_scene_prefab_and_texture_keep_replay_and_snapshot_working() -> GameResult<()> {
         let project = tempfile::tempdir()?;
-        let files = project.path().join("assets/relocated");
+        fs::write(
+            project.path().join("nara.toml"),
+            "[project]\nname = 'Night Relay fixture'\nversion = '0.1.0'\n[paths]\nassets = 'content'\nignore = ['*.aux']\n",
+        )?;
+        let files = project.path().join("content/relocated");
         fs::create_dir_all(&files)?;
+        fs::write(files.join("ignored.aux"), b"no sidecar required")?;
         let original = source::test_root().join("assets");
         for (old, new) in [
             ("night-relay.scene.ron", "arena.scene.ron"),
@@ -533,7 +538,7 @@ mod tests {
         )?;
         let mut app = headless_app()?;
         let source = source::SourceProject::new(&app)?;
-        let assets = RuntimeAssetSource::from_project_dir(project.path(), "assets")?;
+        let assets = crate::open_authored_assets(project.path())?;
         let edited = source.read_snapshot(&assets, &snapshot)?;
         app.set_asset_source(assets)?;
         install_document(&mut app, &edited)?;

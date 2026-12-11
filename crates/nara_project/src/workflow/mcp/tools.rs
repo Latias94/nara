@@ -394,6 +394,62 @@ impl ToolOutput {
             tool.name(),
             diagnostics.len()
         );
+        use std::fmt::Write as _;
+        let value = &self.value;
+        let count = |field: &str| value[field].as_array().map(Vec::len);
+        match tool {
+            Tool::InspectAsset | Tool::InspectScene => {
+                if let Some(id) = value["asset_id"].as_str() {
+                    let kind = value["source_kind"]
+                        .as_str()
+                        .or_else(|| value["importer"].as_str());
+                    let _ = write!(summary, " Asset {id}");
+                    if let Some(kind) = kind {
+                        let _ = write!(summary, " ({}).", shorten(kind));
+                    } else {
+                        summary.push('.');
+                    }
+                }
+                if let Some(entities) = count("entities") {
+                    let _ = write!(summary, " {entities} entities.");
+                }
+            }
+            Tool::SchemaList => {
+                if let Some(components) = count("components") {
+                    let _ = write!(summary, " {components} component schemas.");
+                }
+            }
+            Tool::InspectProject => {
+                if let (Some(name), Some(assets)) = (value["name"].as_str(), count("assets")) {
+                    let _ = write!(summary, " {} has {assets} indexed assets.", shorten(name));
+                }
+            }
+            Tool::Cook => {
+                if let (Some(assets), Some(bytes)) =
+                    (value["assets"].as_u64(), value["bytes"].as_u64())
+                {
+                    let _ = write!(summary, " {assets} products, {bytes} bytes.");
+                }
+            }
+            Tool::Verify => {
+                if let Some(code) = value["exit_code"].as_i64() {
+                    let _ = write!(summary, " Exit code {code}.");
+                }
+            }
+            Tool::Shot => {
+                if let Some(id) = value["scene_id"].as_str()
+                    && let Some(views) = count("views")
+                {
+                    let _ = write!(summary, " Captured {views} views of scene {id}.");
+                }
+            }
+            Tool::SubmitProposal | Tool::ProposalStatus => {
+                if let Some(id) = value["proposal_id"].as_str() {
+                    let _ = write!(summary, " Proposal {}.", shorten(id));
+                }
+            }
+            _ => {}
+        }
         let detail = diagnostics
             .iter()
             .find(|entry| entry["severity"] == "error")
@@ -403,6 +459,29 @@ impl ToolOutput {
             summary.push_str(&shorten(message));
         }
         summary
+    }
+
+    pub(super) fn infrastructure_failure(&self) -> bool {
+        !self.ok
+            && self.value["diagnostics"]
+                .as_array()
+                .is_some_and(|diagnostics| {
+                    diagnostics.iter().any(|diagnostic| {
+                        matches!(
+                            diagnostic["code"].as_str(),
+                            Some(
+                                "nara.build.io"
+                                    | "nara.editor_ipc.timeout"
+                                    | "nara.mcp.cook_timeout"
+                                    | "nara.shot.helper_failed"
+                                    | "nara.shot.helper_missing"
+                                    | "nara.shot.helper_timeout"
+                                    | "nara.verify.budget_helper_io"
+                                    | "nara.verify.budget_helper_timeout"
+                            )
+                        )
+                    })
+                })
     }
 
     pub(super) fn report(report: &impl Serialize, diagnostics: &[Diagnostic]) -> Self {

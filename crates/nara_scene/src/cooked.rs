@@ -277,6 +277,18 @@ pub struct PreparedScene<'a> {
 }
 
 impl PreparedScene<'_> {
+    #[cfg(all(feature = "hot-reload", any(unix, windows)))]
+    pub(crate) fn into_owned(self) -> PreparedScene<'static> {
+        PreparedScene {
+            columns: self.columns,
+            skipped: self.skipped,
+            entities: Cow::Owned(self.entities.into_owned()),
+            by_id: self.by_id,
+            animation_targets: self.animation_targets,
+            implicit_origin_roots: self.implicit_origin_roots,
+        }
+    }
+
     fn remap_identities(&mut self, remap: &PrefabRemap) {
         self.by_id = Some(
             self.entities

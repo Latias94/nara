@@ -16,7 +16,7 @@ fn main() -> ExitCode {
         "{}",
         r#"{"entity_count":11,"cpu_frame_ms":5.5,"gpu_created_buffers":0,"gpu_created_textures":1,"vram_bytes":1048576,"resident_asset_count":3}"#
     );
-    if scene == "fail.scene.ron" {
+    if scene == "0193f300-657f-7000-8000-000000000102" {
         ExitCode::FAILURE
     } else {
         ExitCode::SUCCESS

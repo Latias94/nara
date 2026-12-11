@@ -335,7 +335,17 @@ impl RuntimeAssetSource {
         project_root: impl AsRef<std::path::Path>,
         asset_root: &str,
     ) -> Result<Self, AssetLoadError> {
-        Self::open_project(project_root.as_ref(), asset_root, None)
+        Self::from_project_dir_with_scan_options(project_root, asset_root, Default::default())
+    }
+
+    /// Opens a project source using the same ignore patterns as its authoring scan.
+    #[cfg(all(feature = "authoring", any(unix, windows)))]
+    pub fn from_project_dir_with_scan_options(
+        project_root: impl AsRef<std::path::Path>,
+        asset_root: &str,
+        scan_options: crate::AssetScanOptions,
+    ) -> Result<Self, AssetLoadError> {
+        Self::open_project(project_root.as_ref(), asset_root, scan_options, None)
     }
 
     /// Opens a project with adapters and an in-memory bundle cache. This mount does not write
@@ -347,8 +357,31 @@ impl RuntimeAssetSource {
         importers: crate::ImporterRegistry,
         target: impl Into<String>,
     ) -> Result<Self, AssetLoadError> {
+        Self::from_project_dir_with_importers_and_scan_options(
+            project_root,
+            asset_root,
+            importers,
+            target,
+            Default::default(),
+        )
+    }
+
+    /// Opens a project preview mount with custom importers and ignore rules.
+    #[cfg(all(feature = "authoring", any(unix, windows)))]
+    pub fn from_project_dir_with_importers_and_scan_options(
+        project_root: impl AsRef<std::path::Path>,
+        asset_root: &str,
+        importers: crate::ImporterRegistry,
+        target: impl Into<String>,
+        scan_options: crate::AssetScanOptions,
+    ) -> Result<Self, AssetLoadError> {
         let imports = project_imports::ProjectImports::new(importers, target.into());
-        Self::open_project(project_root.as_ref(), asset_root, Some(imports))
+        Self::open_project(
+            project_root.as_ref(),
+            asset_root,
+            scan_options,
+            Some(imports),
+        )
     }
 
     /// Opens a development mount with the host Cook target and the project's shared disk cache.
@@ -359,32 +392,59 @@ impl RuntimeAssetSource {
         asset_root: &str,
         importers: crate::ImporterRegistry,
     ) -> Result<Self, AssetLoadError> {
+        Self::from_project_dir_with_cache_and_scan_options(
+            project_root,
+            asset_root,
+            importers,
+            Default::default(),
+        )
+    }
+
+    /// Opens a cached development mount with the project's ignore rules.
+    #[cfg(all(feature = "cook", any(unix, windows)))]
+    pub fn from_project_dir_with_cache_and_scan_options(
+        project_root: impl AsRef<std::path::Path>,
+        asset_root: &str,
+        importers: crate::ImporterRegistry,
+        scan_options: crate::AssetScanOptions,
+    ) -> Result<Self, AssetLoadError> {
         let imports =
             project_imports::ProjectImports::new(importers, crate::cook::host_import_target())
                 .with_disk_cache();
-        Self::open_project(project_root.as_ref(), asset_root, Some(imports))
+        Self::open_project(
+            project_root.as_ref(),
+            asset_root,
+            scan_options,
+            Some(imports),
+        )
     }
 
     #[cfg(all(feature = "authoring", any(unix, windows)))]
     fn open_project(
         project_root: &std::path::Path,
         asset_root: &str,
+        scan_options: crate::AssetScanOptions,
         imports: Option<project_imports::ProjectImports>,
     ) -> Result<Self, AssetLoadError> {
-        use crate::{AssetPathScope, AssetScanMode, AssetSourcePath, ProjectAssetDatabase};
+        use crate::{AssetPathScope, AssetSourcePath, ProjectAssetDatabase};
         use nara_core::vfs::DirAssetSource;
 
         let asset_root = AssetSourcePath::new(asset_root)?;
         let directory = DirAssetSource::new(project_root)?;
-        let database = ProjectAssetDatabase::scan(
-            directory.root(),
+        let report = ProjectAssetDatabase::scan_read_only_with_options(
+            &directory,
             std::slice::from_ref(&asset_root),
-            AssetScanMode::ReadOnly,
+            &scan_options,
         )?;
+        if let Some(error) = report.errors.into_iter().next() {
+            return Err(error.into());
+        }
         let project = ProjectBackend {
             directory,
             catalogue: RwLock::new(ProjectCatalogue {
-                database,
+                database: report.database,
+                #[cfg(feature = "hot-reload")]
+                ignore_rules: report.ignore_rules,
                 #[cfg(feature = "hot-reload")]
                 conflicts: Default::default(),
                 #[cfg(feature = "hot-reload")]
@@ -392,6 +452,8 @@ impl RuntimeAssetSource {
             }),
             scope: AssetPathScope::under(asset_root),
             imports,
+            #[cfg(feature = "hot-reload")]
+            scan_options,
         };
         #[cfg(all(feature = "authoring", feature = "hot-reload", any(unix, windows)))]
         {
@@ -416,6 +478,48 @@ impl RuntimeAssetSource {
     pub(crate) fn project_import_watch_root(&self) -> Option<(&std::path::Path, &str)> {
         let project = self.import_project.as_ref()?;
         Some((project.directory.root(), project.scope.prefix()?.as_str()))
+    }
+
+    pub(crate) fn ignores_project_watch_path(
+        &self,
+        path: &std::path::Path,
+        folder_event: bool,
+    ) -> bool {
+        let Some(project) = &self.import_project else {
+            return false;
+        };
+        let Some(relative) =
+            path.strip_prefix(project.directory.root())
+                .ok()
+                .and_then(|relative| {
+                    relative
+                        .iter()
+                        .map(|part| part.to_str())
+                        .collect::<Option<Vec<_>>>()
+                        .map(|parts| parts.join("/"))
+                })
+        else {
+            return false;
+        };
+        let source = match relative.rsplit_once('.') {
+            Some((source, suffix)) if suffix.eq_ignore_ascii_case("meta") => source,
+            _ => &relative,
+        };
+        let (file_ignored, directory_ignored) = {
+            let catalogue = project
+                .catalogue
+                .read()
+                .unwrap_or_else(PoisonError::into_inner);
+            (
+                catalogue.ignore_rules.matches(source, false),
+                catalogue.ignore_rules.matches(&relative, true),
+            )
+        };
+        if folder_event || file_ignored != directory_ignored && path.is_dir() {
+            directory_ignored
+        } else {
+            file_ignored
+        }
     }
 
     pub(crate) fn project_changed_paths(
@@ -479,15 +583,17 @@ impl RuntimeAssetSource {
                 database,
                 conflicts,
                 changed: Some(inputs_at(&previous, paths)),
+                ignore_rules: None,
             }));
         }
         project
             .scope
             .prefix()
             .map(|root| {
-                crate::ProjectAssetDatabase::scan_read_only(
+                crate::ProjectAssetDatabase::scan_read_only_with_options(
                     &project.directory,
                     std::slice::from_ref(root),
+                    &project.scan_options,
                 )
                 .map(|report| {
                     use crate::{AssetDatabaseError, AssetScanError};
@@ -531,6 +637,7 @@ impl RuntimeAssetSource {
                         database: report.database,
                         conflicts: Arc::new(conflicts),
                         changed,
+                        ignore_rules: Some(report.ignore_rules),
                     }
                 })
             })
@@ -545,6 +652,9 @@ impl RuntimeAssetSource {
                 .unwrap_or_else(PoisonError::into_inner);
             catalogue.database = update.database;
             catalogue.conflicts = update.conflicts;
+            if let Some(ignores) = update.ignore_rules {
+                catalogue.ignore_rules = ignores;
+            }
             catalogue.revisions.advance(update.changed.as_ref());
         }
     }
@@ -643,6 +753,7 @@ pub(crate) struct ProjectCatalogueUpdate {
     database: crate::ProjectAssetDatabase,
     conflicts: Arc<BTreeSet<crate::AssetSourcePath>>,
     pub(crate) changed: Option<BTreeSet<ProjectInput>>,
+    ignore_rules: Option<crate::scan::IgnoreRules>,
 }
 
 #[cfg(all(feature = "authoring", feature = "hot-reload", any(unix, windows)))]
@@ -937,11 +1048,15 @@ struct ProjectBackend {
     catalogue: RwLock<ProjectCatalogue>,
     scope: crate::AssetPathScope,
     imports: Option<project_imports::ProjectImports>,
+    #[cfg(feature = "hot-reload")]
+    scan_options: crate::AssetScanOptions,
 }
 
 #[cfg(all(feature = "authoring", any(unix, windows)))]
 struct ProjectCatalogue {
     database: crate::ProjectAssetDatabase,
+    #[cfg(feature = "hot-reload")]
+    ignore_rules: crate::scan::IgnoreRules,
     #[cfg(feature = "hot-reload")]
     conflicts: Arc<BTreeSet<crate::AssetSourcePath>>,
     #[cfg(feature = "hot-reload")]

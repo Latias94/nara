@@ -141,8 +141,13 @@ fn publishes_immutable_packs_before_exposing_a_deterministic_manifest() {
     let state = SourceDirectory::open_root(root).unwrap();
     let packs = state.ensure_dir("packs").unwrap();
     let declared = [ui.source_id()];
-    let first_publish =
-        publish_packs(&pack, &scenes, &declared, &packs, false, &mut || false).unwrap();
+    let first_publish = publish_packs(
+        Grouping::boot(&pack, &scenes, &declared).complete(&scenes),
+        &packs,
+        false,
+        &mut || false,
+    )
+    .unwrap();
     let manifest_file = root.join(ASSET_BUILD_MANIFEST);
     assert!(!manifest_file.exists());
     assert!(!root.join("game.npak").exists());
@@ -193,20 +198,36 @@ fn publishes_immutable_packs_before_exposing_a_deterministic_manifest() {
     let published = fs::read(&manifest_file).unwrap();
     assert_eq!(&AssetBuildManifest::decode(&published).unwrap(), manifest);
 
-    let again = publish_packs(&pack, &scenes, &declared, &packs, false, &mut || false).unwrap();
+    let again = publish_packs(
+        Grouping::boot(&pack, &scenes, &declared).complete(&scenes),
+        &packs,
+        false,
+        &mut || false,
+    )
+    .unwrap();
     assert_eq!(again.manifest.encode(), published);
 
     let mut changed = pack;
     changed.products.get_mut(&third).unwrap().bytes = b"third changed".to_vec();
     let mut writes = 0;
-    let error = publish_packs(&changed, &scenes, &declared, &packs, false, &mut || {
-        writes += 1;
-        writes == 3
-    });
+    let error = publish_packs(
+        Grouping::boot(&changed, &scenes, &declared).complete(&scenes),
+        &packs,
+        false,
+        &mut || {
+            writes += 1;
+            writes == 3
+        },
+    );
     assert!(matches!(error, Err(DeliveryError::Interrupted)));
     assert_eq!(fs::read(&manifest_file).unwrap(), published);
-    let changed =
-        publish_packs(&changed, &scenes, &declared, &packs, false, &mut || false).unwrap();
+    let changed = publish_packs(
+        Grouping::boot(&changed, &scenes, &declared).complete(&scenes),
+        &packs,
+        false,
+        &mut || false,
+    )
+    .unwrap();
     assert_ne!(changed.manifest.build_id(), manifest.build_id());
     assert_eq!(fs::read(&manifest_file).unwrap(), published);
     changed
@@ -250,6 +271,35 @@ fn two_scene_pack(first: &[u8]) -> Pack {
     pack.pso_manifest = super::super::assets::pso::encode_pso_manifest_json(&pso).unwrap();
     pack.pso_manifest_cooked = pso.encode_cooked();
     pack
+}
+
+#[test]
+fn web_boot_budget_charges_the_resident_record_for_the_entire_closure() {
+    let mut pack = two_scene_pack(b"entry");
+    let dependency = key(3);
+    pack.products
+        .get_mut(&key(1))
+        .unwrap()
+        .dependencies
+        .push(dependency);
+    pack.products
+        .insert(dependency, payload(NpakEntryKind::Raw, vec![], b"linked"));
+    let grouping = Grouping::boot(&pack, &scene_ids(), &[]);
+    let bytes = SegmentBudgetConfig::web_resident_product_bytes(5)
+        + SegmentBudgetConfig::web_resident_product_bytes(6);
+    let mut budget = SegmentBudgetConfig {
+        resident_output_bytes: bytes as usize,
+        ..Default::default()
+    };
+    validate_web_boot(&grouping, budget).unwrap();
+    budget.resident_output_bytes -= 1;
+    let error = validate_web_boot(&grouping, budget).unwrap_err();
+    assert!(
+        matches!(error, DeliveryError::WebBootBudget { bytes: needed, excess: 1, .. } if needed == bytes)
+    );
+    assert!(error.to_string().contains("first.scene.ron"));
+    assert!(error.to_string().contains(&dependency.to_string()));
+    assert!(!error.to_string().contains("second.scene.ron"));
 }
 
 fn scene_ids() -> [AssetId; 2] {
@@ -375,9 +425,7 @@ fn pending_cook_restores_the_manifest_after_interrupted_rollback() {
     let previous = ROLLBACK_FILES.map(|(name, backup)| backup_file(&state, name, backup).unwrap());
     let replacement = two_scene_pack(b"new build");
     let packs = publish_packs(
-        &replacement,
-        &scene_ids(),
-        &[],
+        Grouping::boot(&replacement, &scene_ids(), &[]).complete(&scene_ids()),
         &state.open_dir("packs").unwrap(),
         false,
         &mut || false,
@@ -622,8 +670,10 @@ fn web_boot_fixture_matches_cook_and_second_scene_is_only_fetched_on_request() {
     }
 
     let output = tempfile::tempdir().unwrap();
-    let fixture: serde_json::Value =
-        serde_json::from_str(include_str!("../web/two-scenes.json")).unwrap();
+    let fixture: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../src/workflow/delivery/web/two-scenes.json"
+    ))
+    .unwrap();
     let hex = |bytes: &[u8]| {
         bytes
             .iter()
@@ -647,6 +697,12 @@ fn web_boot_fixture_matches_cook_and_second_scene_is_only_fetched_on_request() {
     {
         let bytes = fs::read(output.path().join(descriptor.relative_url())).unwrap();
         assert_eq!(hex(&bytes), fixture["packs"][id].as_str().unwrap());
+        let archive = NpakArchive::from_bytes(bytes).unwrap();
+        assert!(
+            pack.paths
+                .values()
+                .all(|path| archive.resolve_path(path).is_none())
+        );
     }
     let requests = Arc::new(Mutex::new(Vec::new()));
     let backend = SegmentedAssetBackend::new(
@@ -726,7 +782,7 @@ fn deferred_stream_audio_stays_out_of_boot_segment_and_prefetch_edges() {
     .unwrap();
     fs::write(
         assets.join("music.opus"),
-        include_bytes!("../../../../../../reference-game-3d/assets/music-charged.opus"),
+        include_bytes!("../../../../../reference-game-3d/assets/music-charged.opus"),
     )
     .unwrap();
     fs::write(
@@ -782,9 +838,7 @@ fn rollback_preflight_validates_all_five_entries_before_mutating_targets() {
     // Overwrite all 5 targets with a new interrupted publication, then delete the last backup.
     let replacement = two_scene_pack(b"new build");
     let packs = publish_packs(
-        &replacement,
-        &scene_ids(),
-        &[],
+        Grouping::boot(&replacement, &scene_ids(), &[]).complete(&scene_ids()),
         &state.open_dir("packs").unwrap(),
         false,
         &mut || false,

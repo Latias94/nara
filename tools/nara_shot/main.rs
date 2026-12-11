@@ -57,26 +57,21 @@ fn main() -> std::process::ExitCode {
                 print!("{}", args::HELP);
                 return ExitCode::SUCCESS;
             }
-            Ok(Ok(args::Command::Budget(options))) => {
-                return match budget::run(&options) {
-                    Ok(snapshots) => {
-                        let stdout = &mut io::stdout().lock();
-                        match budget::write_report(&mut *stdout, &snapshots)
-                            .and_then(|()| writeln!(stdout))
-                        {
-                            Ok(()) => ExitCode::SUCCESS,
-                            Err(error) => {
-                                eprintln!("Could not write budget report: {error}");
-                                ExitCode::FAILURE
-                            }
+            Ok(Ok(args::Command::Budget(options))) => match budget::run(&options) {
+                Ok(capture) => {
+                    let stdout = &mut io::stdout().lock();
+                    return match budget::write_report(&mut *stdout, &capture)
+                        .and_then(|()| writeln!(stdout))
+                    {
+                        Ok(()) => ExitCode::SUCCESS,
+                        Err(error) => {
+                            eprintln!("Could not write budget report: {error}");
+                            ExitCode::FAILURE
                         }
-                    }
-                    Err(error) => {
-                        eprintln!("error[{}]: {error}", error.code());
-                        ExitCode::FAILURE
-                    }
-                };
-            }
+                    };
+                }
+                Err(error) => (failure(error.code(), &error.to_string()), ExitCode::FAILURE),
+            },
             Ok(Ok(args::Command::Capture(options, out))) => match capture::run(&options, &out) {
                 Ok(report) => {
                     let code = if report.ok {

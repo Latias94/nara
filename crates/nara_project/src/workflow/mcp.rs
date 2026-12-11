@@ -5,8 +5,11 @@ mod rpc;
 mod tools;
 
 use std::{
+    collections::BTreeMap,
+    hash::{DefaultHasher, Hash, Hasher},
     io::{self, BufRead, Write},
     path::Path,
+    time::{Duration, Instant},
 };
 
 use serde::Deserialize;
@@ -59,6 +62,7 @@ pub fn serve_io(
         options,
         editor_ipc_dir,
         lifecycle: Lifecycle::New,
+        cooldowns: BTreeMap::new(),
     };
     let mut line = Vec::new();
     while let Some(fits) = rpc::read_line(&mut input, &mut line)? {
@@ -89,6 +93,31 @@ struct Session<'a> {
     options: &'a McpOptions,
     editor_ipc_dir: Option<&'a Path>,
     lifecycle: Lifecycle,
+    cooldowns: BTreeMap<&'static str, ToolCooldown>,
+}
+
+struct ToolCooldown {
+    arguments: u64,
+    failures: u8,
+    retry_at: Instant,
+}
+
+impl ToolCooldown {
+    fn record(arguments: u64, previous: Option<&Self>, now: Instant) -> Self {
+        let failures = previous
+            .filter(|state| state.arguments == arguments)
+            .map_or(1, |state| (state.failures + 1).min(7));
+        let delay = if failures == 1 {
+            0
+        } else {
+            250 * (1 << (failures - 2))
+        };
+        Self {
+            arguments,
+            failures,
+            retry_at: now + Duration::from_millis(delay),
+        }
+    }
 }
 
 const PROTOCOL_VERSION: &str = "2025-11-25";
@@ -97,11 +126,12 @@ const PROTOCOL_VERSION: &str = "2025-11-25";
 #[test]
 fn untrusted_calls_are_rejected_before_tool_execution() {
     let options = McpOptions::default();
-    let session = Session {
+    let mut session = Session {
         project: Path::new("unopened-project"),
         options: &options,
         editor_ipc_dir: None,
         lifecycle: Lifecycle::Ready,
+        cooldowns: BTreeMap::new(),
     };
     for tool in [
         Tool::Verify,
@@ -120,6 +150,55 @@ fn untrusted_calls_are_rejected_before_tool_execution() {
                 "nara.mcp.trust_required"
             );
         }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn repeated_infrastructure_failures_back_off_but_budget_violations_retry() {
+    let project = tempfile::tempdir().unwrap();
+    std::fs::write(project.path().join("nara.toml"), "[project]\nname = 'Fixture'\nversion = '0.1.0'\n[delivery]\nscenes = ['0193f300-657f-7000-8000-000000000101']\n[verify.budget]\nmax_entities = 1\n").unwrap();
+    std::fs::write(project.path().join("report.json"), r#"{"entity_count":2}"#).unwrap();
+    let options = McpOptions {
+        trusted: true,
+        ..Default::default()
+    };
+    let mut session = Session {
+        project: project.path(),
+        options: &options,
+        editor_ipc_dir: None,
+        lifecycle: Lifecycle::Ready,
+        cooldowns: BTreeMap::new(),
+    };
+
+    let args = json!({"suite": "budget", "helper": "missing-probe"});
+    for _ in 0..2 {
+        let reply = session.call_tool(Tool::Verify, args.clone());
+        assert_eq!(
+            reply.value["diagnostics"][0]["code"],
+            "nara.verify.budget_helper_io"
+        );
+    }
+    let reply = session.call_tool(Tool::Verify, args);
+    assert_eq!(
+        reply.value["diagnostics"][0]["code"],
+        "nara.mcp.infrastructure_cooldown"
+    );
+    assert!(
+        reply.value["retry_after_ms"]
+            .as_u64()
+            .is_some_and(|delay| delay <= 251)
+    );
+
+    for _ in 0..4 {
+        let reply = session.call_tool(
+            Tool::Verify,
+            json!({"suite": "budget", "budget_report": "report.json"}),
+        );
+        assert_eq!(
+            reply.value["diagnostics"][0]["code"],
+            "nara.verify.budget_exceeded"
+        );
     }
 }
 
@@ -190,11 +269,37 @@ impl Session<'_> {
         }))
     }
 
-    fn call_tool(&self, tool: Tool, arguments: Value) -> ToolOutput {
+    fn call_tool(&mut self, tool: Tool, arguments: Value) -> ToolOutput {
         if let Some(denial) = tool.access_denial(self.options) {
             return denial;
         }
-        tool.execute(self.project, self.editor_ipc_dir, arguments)
+        let name = tool.name();
+        let mut hasher = DefaultHasher::new();
+        arguments.hash(&mut hasher);
+        let fingerprint = hasher.finish();
+        let previous = self.cooldowns.get(name);
+        if let Some(previous) = previous.filter(|previous| previous.arguments == fingerprint)
+            && let Some(delay) = previous.retry_at.checked_duration_since(Instant::now())
+        {
+            let millis = (delay.as_millis() + 1) as u64;
+            let mut result = ToolOutput::failed(super::diagnostics::Diagnostic::error(
+                "nara.mcp.infrastructure_cooldown",
+                "mcp",
+                format!("{name} can retry in {millis} ms after repeated infrastructure failures."),
+            ));
+            result.value["retry_after_ms"] = json!(millis);
+            return result;
+        }
+        let result = tool.execute(self.project, self.editor_ipc_dir, arguments);
+        if result.infrastructure_failure() {
+            self.cooldowns.insert(
+                name,
+                ToolCooldown::record(fingerprint, previous, Instant::now()),
+            );
+        } else if previous.is_some_and(|previous| previous.arguments == fingerprint) {
+            self.cooldowns.remove(name);
+        }
+        result
     }
 }
 

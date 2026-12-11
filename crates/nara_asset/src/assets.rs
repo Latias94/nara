@@ -105,11 +105,21 @@ struct Slot<T> {
 }
 
 /// In-memory values for a single asset type.
-#[derive(Debug)]
 #[cfg_attr(feature = "runtime", derive(nara_ecs::Resource))]
 pub struct Assets<T: Asset> {
     values: HashMap<AssetHandleId, Slot<T>>,
     identity: Arc<()>,
+    #[cfg(all(feature = "authoring", feature = "hot-reload", any(unix, windows)))]
+    pub(crate) reload_preview: HashMap<AssetHandleId, crate::PreparedAsset<T>>,
+}
+
+impl<T: Asset + Debug> Debug for Assets<T> {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("Assets")
+            .field("values", &self.values)
+            .finish_non_exhaustive()
+    }
 }
 
 impl<T: Asset> Default for Assets<T> {
@@ -117,6 +127,8 @@ impl<T: Asset> Default for Assets<T> {
         Self {
             values: HashMap::new(),
             identity: Arc::new(()),
+            #[cfg(all(feature = "authoring", feature = "hot-reload", any(unix, windows)))]
+            reload_preview: HashMap::new(),
         }
     }
 }
@@ -219,6 +231,10 @@ impl<T: Asset> Assets<T> {
 
     #[must_use]
     pub fn get(&self, handle: Handle<T>) -> Option<&T> {
+        #[cfg(all(feature = "authoring", feature = "hot-reload", any(unix, windows)))]
+        if let Some(candidate) = self.reload_preview.get(&handle.id()) {
+            return Some(candidate.value());
+        }
         self.values.get(&handle.id()).map(|slot| &slot.value)
     }
 

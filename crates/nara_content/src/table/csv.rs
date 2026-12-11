@@ -100,7 +100,7 @@ pub fn parse_csv_table(
             .map(|(index, field)| TableColumnDef {
                 name: field.text.to_string(),
                 kind: infer_kind(&records, index, field.text == primary_key),
-                required: false,
+                required: records.iter().all(|record| !record[index].is_missing()),
                 indexed: false,
                 default: None,
             })

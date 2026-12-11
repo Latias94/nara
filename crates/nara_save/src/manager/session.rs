@@ -56,7 +56,8 @@ pub(super) struct Session<T, B> {
     key: SaveSlotKey,
     merge: Arc<dyn SaveMerge<T>>,
     baseline: Baseline,
-    primary: Option<blake3::Hash>,
+    copy_digests: (Option<blake3::Hash>, Option<blake3::Hash>),
+    verified_primary: bool,
     queued: Option<Checkpoint<T>>,
     unresolved: Option<Attempt<T>>,
     read_only_reason: Option<String>,
@@ -70,7 +71,8 @@ impl<T: Schema + Clone, B: SaveBackend> Session<T, B> {
             key: config.slot.clone(),
             merge: config.merge.clone(),
             baseline: Baseline::Reload,
-            primary: None,
+            copy_digests: (None, None),
+            verified_primary: false,
             queued: None,
             unresolved: None,
             read_only_reason: None,
@@ -83,6 +85,12 @@ impl<T: Schema + Clone, B: SaveBackend> Session<T, B> {
     }
 
     pub(super) fn queue(&mut self, value: T, merge: bool) {
+        let merge = merge
+            || self.queued.as_ref().is_some_and(|previous| previous.merge)
+            || self
+                .unresolved
+                .as_ref()
+                .is_some_and(|attempt| attempt.checkpoint.merge);
         self.queued = Some(Checkpoint {
             value: Arc::new(value),
             merge,
@@ -132,11 +140,15 @@ impl<T: Schema + Clone, B: SaveBackend> Session<T, B> {
             if let Some(attempt) = &self.unresolved {
                 match self.recover(&attempt.request).await {
                     Ok(receipt) => {
-                        self.confirm(receipt, attempt.value.clone(), attempt.fingerprint)
+                        self.confirm(receipt, attempt.value.clone(), attempt.fingerprint);
+                        // A receipt proves that our request committed, even if another writer
+                        // has already advanced the slot.
+                        refresh = true;
                     }
                     Err(error @ SaveError::Conflict { .. }) => {
                         self.queued
-                            .get_or_insert_with(|| attempt.checkpoint.clone());
+                            .get_or_insert_with(|| attempt.checkpoint.clone())
+                            .merge = true;
                         self.unresolved = None;
                         self.baseline = Baseline::Reload;
                         if !std::mem::take(&mut retry_conflict) {
@@ -176,7 +188,7 @@ impl<T: Schema + Clone, B: SaveBackend> Session<T, B> {
                 SaveMutation::Put(bytes) => Some(blake3::hash(bytes)),
                 SaveMutation::Delete => None,
             };
-            if fingerprint.is_some() && fingerprint == self.primary {
+            if self.verified_primary && fingerprint == self.copy_digests.0 {
                 // Check storage before skipping. A different writer may have advanced the slot
                 // since this manager last observed these bytes.
                 if !self.reload().await? {
@@ -255,20 +267,43 @@ impl<T: Schema + Clone, B: SaveBackend> Session<T, B> {
     }
 
     async fn reload(&mut self) -> Result<bool, SaveError> {
-        let raw = self.store.backend().load_slot(&self.key).await?;
+        let raw = self
+            .store
+            .backend()
+            .load_slot(&self.key)
+            .await
+            .inspect_err(|_| {
+                self.baseline = Baseline::Reload;
+            })?;
         let revision = raw.as_ref().map(|slot| slot.revision);
-        if !matches!(self.baseline, Baseline::Reload) && revision == self.revision() {
+        let primary = raw
+            .as_ref()
+            .and_then(|slot| slot.primary())
+            .map(blake3::hash);
+        let same_revision =
+            !matches!(self.baseline, Baseline::Reload) && revision == self.revision();
+        let same_primary = same_revision && primary == self.copy_digests.0;
+        if same_primary && self.verified_primary {
             return Ok(false);
         }
+        let backup = raw
+            .as_ref()
+            .and_then(|slot| slot.backup())
+            .map(blake3::hash);
+        if same_primary && backup == self.copy_digests.1 {
+            return Ok(false);
+        }
+        self.copy_digests = (primary, backup);
+        self.verified_primary = false;
+        if let Some(checkpoint) = &mut self.queued {
+            checkpoint.merge = true;
+        }
         let mut snapshot = None;
-        let mut primary = None;
         if let Some(raw) = raw {
             match raw.decode::<T>() {
                 Ok(loaded) => {
                     snapshot = loaded.value.map(Arc::new);
-                    if !loaded.recovered {
-                        primary = raw.primary().map(blake3::hash);
-                    }
+                    self.verified_primary = !loaded.recovered && primary.is_some();
                 }
                 Err(error) => {
                     self.baseline = Baseline::Quarantined {
@@ -280,12 +315,8 @@ impl<T: Schema + Clone, B: SaveBackend> Session<T, B> {
             }
         }
         self.baseline = Baseline::Observed(revision);
-        self.primary = primary;
         self.view.snapshot = snapshot;
         self.view.reload_generation = self.view.reload_generation.wrapping_add(1);
-        if let Some(checkpoint) = &mut self.queued {
-            checkpoint.merge = true;
-        }
         Ok(true)
     }
 
@@ -296,7 +327,8 @@ impl<T: Schema + Clone, B: SaveBackend> Session<T, B> {
         primary: Option<blake3::Hash>,
     ) {
         self.baseline = Baseline::Observed(Some(receipt.revision));
-        self.primary = primary;
+        self.copy_digests = (primary, None);
+        self.verified_primary = primary.is_some();
         self.view.snapshot = Some(value);
         self.view.receipt = Some(receipt);
         self.unresolved = None;

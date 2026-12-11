@@ -4,6 +4,9 @@ use nara_asset::{
 };
 use nara_core::AssetId;
 
+#[cfg(all(feature = "hot-reload", any(unix, windows)))]
+use {super::ReloadScene, nara_asset::ProjectReloadBatch, std::sync::atomic::Ordering};
+
 use super::{
     Activation, ActivationKind, CookedScene, PreparedScene, SceneAsset, SceneDependencies,
     SceneError, SceneEvent, SceneInstanceId, SceneInstantiateOptions, SceneManager, SceneMember,
@@ -32,7 +35,6 @@ pub fn switch_scene_sync(
         SceneInstantiateOptions::default(),
         kind,
         root_pin,
-        |_| Ok(()),
     )
     .map(|outcome| outcome.instance)
 }
@@ -89,7 +91,6 @@ pub fn instantiate_scene_sync(
         options,
         ActivationKind::Additive,
         root_pin,
-        |_| Ok(()),
     )
 }
 
@@ -112,7 +113,6 @@ pub fn instantiate_scene_asset_sync(
         options,
         ActivationKind::Additive,
         root_pin,
-        |_| Ok(()),
     )
 }
 
@@ -181,40 +181,95 @@ pub fn switch_scene_asset_sync_with_options(
         },
         kind,
         root_pin,
-        |_| Ok(()),
     )
 }
 
 #[cfg(all(feature = "hot-reload", any(unix, windows)))]
-pub(in crate::runtime) fn reload_main_asset(
-    world: &mut World,
-    scene_id: AssetId,
-    asset: &SceneAsset,
-    validate: impl FnOnce(&PreparedScene<'_>) -> Result<(), String>,
-) -> Result<Option<SceneInstanceId>, SceneError> {
-    let manager = world.resource::<SceneManager>();
-    if manager
-        .main
-        .and_then(|instance| manager.instances.get(&instance)?.scene_digest)
-        .is_some_and(|digest| digest == blake3::hash(asset.bytes()))
-    {
-        // A dependency can be reimported while the scene's own cooked data stays the same.
-        return Ok(None);
+pub(in crate::runtime) struct ReloadActivation {
+    prepared: PreparedScene<'static>,
+    dependencies: SceneDependencies,
+    reload: ReloadScene,
+    kind: ActivationKind,
+}
+
+#[cfg(all(feature = "hot-reload", any(unix, windows)))]
+impl ReloadActivation {
+    pub(in crate::runtime) fn commit(
+        mut self,
+        world: &mut World,
+        batch: &mut ProjectReloadBatch,
+    ) -> Result<SceneInstanceId, SceneError> {
+        let scene_id = self.reload.scene_id;
+        let instance = world
+            .resource_mut::<SceneManager>()
+            .reserve_instance(scene_id);
+        commit_scene(
+            world,
+            Activation {
+                instance,
+                scene_id,
+                parent: self.reload.options.parent,
+                reload: Some(self.reload),
+                reload_batch: Some(batch),
+                kind: self.kind,
+                preload: None,
+                retain_on_failure: false,
+            },
+            self.prepared,
+            &mut self.dependencies,
+        )?;
+        Ok(instance)
     }
-    let kind = manager.sync_replacement();
-    let root_pin = world
-        .resource::<AssetServer>()
-        .acquire_lease(AssetProductRef::primary(scene_id));
-    activate_sync(
+}
+
+#[cfg(all(feature = "hot-reload", any(unix, windows)))]
+pub(in crate::runtime) fn prepare_reload_scene(
+    world: &mut World,
+    batch: &mut ProjectReloadBatch,
+    previous: SceneInstanceId,
+    reload: ReloadScene,
+    replace: bool,
+    validate: impl FnOnce(&World, &PreparedScene<'_>) -> Result<(), String>,
+) -> Result<Option<ReloadActivation>, SceneError> {
+    let scene_id = reload.scene_id;
+    let scene = CookedScene::parse(reload.asset.bytes())?;
+    let mut prepared = prepare_scene(world, scene_id, &scene, reload.options, None)?;
+    let manager = world.resource::<SceneManager>();
+    let kind = ActivationKind::Reload {
+        epoch: manager.switch_epoch.load(Ordering::Relaxed),
+    };
+    let changed = replace
+        && manager
+            .reload_scene(previous)
+            .is_some_and(|live| live.asset.bytes() != reload.asset.bytes());
+    if replace {
+        kind.rebase_prepared(world, &mut prepared, false);
+    }
+    validate_activation_parent(world, scene_id, reload.options.parent, replace)?;
+    let dependencies = SceneDependencies::stage_reload(
         world,
-        scene_id,
-        asset,
-        SceneInstantiateOptions::default(),
-        kind,
-        root_pin,
-        validate,
-    )
-    .map(|outcome| Some(outcome.instance))
+        batch,
+        AssetProductRef::primary(scene_id),
+        reload.asset.asset_dependencies(),
+        reload.include_published_root,
+        reload.options.skip_unregistered_dependencies,
+    )?;
+    batch.inspect(world, |world| {
+        validate_resident_dependencies(world, scene_id, &prepared)?;
+        validate(world, &prepared)
+            .map_err(|message| SceneError::ValidationFailed { scene_id, message })
+    })?;
+    if changed {
+        let prepared = prepared.into_owned();
+        Ok(Some(ReloadActivation {
+            prepared,
+            dependencies,
+            reload,
+            kind,
+        }))
+    } else {
+        Ok(None)
+    }
 }
 
 fn activate_sync(
@@ -224,7 +279,6 @@ fn activate_sync(
     options: SceneInstantiateOptions,
     kind: ActivationKind,
     root_pin: AssetLease,
-    validate: impl FnOnce(&PreparedScene<'_>) -> Result<(), String>,
 ) -> Result<SceneSpawnOutcome, SceneError> {
     let scene = CookedScene::parse(asset.bytes())?;
     let mut prepared = prepare_scene(world, scene_id, &scene, options, None)?;
@@ -249,7 +303,6 @@ fn activate_sync(
         kind.replaces_main(),
         &dependencies,
     )?;
-    validate(&prepared).map_err(|message| SceneError::ValidationFailed { scene_id, message })?;
     let skipped_components = prepared.skipped_components().to_vec();
     let skipped_dependencies = dependencies.skipped();
     let instance = world
@@ -261,7 +314,14 @@ fn activate_sync(
             instance,
             scene_id,
             #[cfg(all(feature = "hot-reload", any(unix, windows)))]
-            scene_digest: kind.replaces_main().then(|| blake3::hash(asset.bytes())),
+            reload: Some(ReloadScene {
+                scene_id,
+                asset: asset.clone(),
+                options,
+                include_published_root,
+            }),
+            #[cfg(all(feature = "hot-reload", any(unix, windows)))]
+            reload_batch: None,
             parent: options.parent,
             kind,
             preload: None,

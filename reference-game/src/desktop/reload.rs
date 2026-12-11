@@ -5,9 +5,9 @@ use std::{
 };
 
 use nara::{
-    animation::PropertyAnimationClip,
+    animation::{PropertyAnimationClip, PropertyAppliers, validate_prepared_animation},
     app::FrameExecutionStart,
-    asset::{AssetReloaded, AssetServer},
+    asset::{AssetProductRef, AssetReloaded, AssetServer},
     ecs::{
         Local,
         bevy_ecs::{
@@ -19,7 +19,11 @@ use nara::{
     },
     prelude::*,
     render_wgpu::desktop::DesktopPresentation,
-    render2d::material::SpriteMaterialBindingAsset,
+    render2d::{animation::validate_sprite_animation_clip, material::SpriteMaterialBindingAsset},
+    scene::{
+        components::{AnimationSource, SpriteAnimatorSource},
+        cooked::PreparedScene,
+    },
 };
 use nara_asset::watch::ProjectImportWatchPlugin;
 use nara_scene::{SceneHotReloadEvent, SceneHotReloadPlugin, SceneUpdateSet};
@@ -27,6 +31,7 @@ use nara_scene::{SceneHotReloadEvent, SceneHotReloadPlugin, SceneUpdateSet};
 use crate::{
     arena::source::{SceneLayers, SourceProject},
     campaign::resolve_switch,
+    scene_roles::Pilot,
     simulation::{bind_arena, validate_arena},
 };
 
@@ -54,7 +59,8 @@ pub(super) fn install(
         ProjectImportWatchPlugin,
         SceneHotReloadPlugin::default()
             .with_candidate(merge_snapshot)
-            .with_validator(validate_arena),
+            .with_validator(validate_arena)
+            .with_dependency_validator(validate_animations),
     ))?
     .add_systems(
         CoreStage::TaskUpdate,
@@ -67,6 +73,46 @@ pub(super) fn install(
         app.init_resource::<ReloadTrace>()?
             .add_observer(trace_asset)?
             .add_systems(Last, |world: &mut World| report_presented(world))?;
+    }
+    Ok(())
+}
+
+fn validate_animations(world: &World, scene: &PreparedScene<'_>) -> Result<(), String> {
+    let server = world.resource::<AssetServer>();
+    let sprite_sets = world.resource::<Assets<SpriteAnimationSet>>();
+    let property_clips = world.resource::<Assets<PropertyAnimationClip>>();
+    let appliers = world.resource::<PropertyAppliers>();
+    for row in scene.rows() {
+        if let Some(source) = row.get::<SpriteAnimatorSource>()
+            && row.get::<Pilot>().is_some()
+        {
+            let set = server
+                .get_product_handle(AssetProductRef::primary(source.set))
+                .and_then(|handle| sprite_sets.get(handle));
+            for clip in ["idle", "thrust"] {
+                validate_sprite_animation_clip(row.id(), source.set, clip, set)
+                    .map_err(|error| error.to_string())?;
+            }
+        }
+        if let Some(source) = row.get::<AnimationSource>() {
+            let clip = server
+                .get_product_handle(AssetProductRef::primary(source.clip))
+                .and_then(|handle| property_clips.get(handle))
+                .ok_or_else(|| {
+                    format!(
+                        "entity {} is missing property animation {}",
+                        row.id(),
+                        source.clip
+                    )
+                })?;
+            validate_prepared_animation(scene, row.id(), clip, appliers).map_err(|error| {
+                format!(
+                    "entity {} property animation {}: {error}",
+                    row.id(),
+                    source.clip
+                )
+            })?;
+        }
     }
     Ok(())
 }
@@ -84,8 +130,7 @@ fn merge_snapshot(
     if !matches!(layers, SceneLayers::Snapshot { asset, .. } if *asset == scene) {
         return Ok(candidate);
     }
-    let assets =
-        RuntimeAssetSource::from_project_dir(root, "assets").map_err(|error| error.to_string())?;
+    let assets = crate::open_authored_assets(root).map_err(|error| error.to_string())?;
     layers
         .read(project, &assets, scene)
         .and_then(|document| project.cook(&document))
@@ -207,11 +252,9 @@ mod tests {
 
     use nara::{
         app::{RuntimeControl, RuntimeControlRequestResult},
-        asset::{AssetProductRef, AssetStates},
+        asset::AssetStates,
         render2d::{
-            camera::{CameraRig2dPlugin, CameraTarget2d},
-            material::SamplerDescriptor,
-            sprite::SpriteSourceHydrationSet,
+            camera::CameraTarget2d, material::SamplerDescriptor, sprite::SpriteSourceHydrationSet,
         },
         scene::TilemapAsset,
     };
@@ -231,6 +274,10 @@ mod tests {
 
     fn staged_project() -> std::io::Result<tempfile::TempDir> {
         let temporary = tempfile::tempdir()?;
+        fs::copy(
+            source::test_root().join("nara.toml"),
+            temporary.path().join("nara.toml"),
+        )?;
         let assets = temporary.path().join("assets");
         fs::create_dir(&assets)?;
         for file in fs::read_dir(source::test_root().join("assets"))? {
@@ -385,13 +432,127 @@ mod tests {
         Ok(())
     }
 
+    fn wait_for_rejection(app: &mut App, message: &str) -> Result<(), Box<dyn Error>> {
+        let mut cursor = MessageCursor::default();
+        drive_until(app, |world| {
+            cursor.read(world.resource::<Messages<SceneHotReloadEvent>>()).any(|event| {
+                matches!(event, SceneHotReloadEvent::Failed { message: error, .. } if error.contains(message))
+            })
+        })
+    }
+
+    #[test]
+    fn an_animation_reload_with_a_missing_clip_preserves_the_resident_set()
+    -> Result<(), Box<dyn Error>> {
+        let project = staged_project()?;
+        let motion = project.path().join("assets/courier.flipbook.ron");
+        let original = fs::read_to_string(&motion)?;
+        let mut app = prepare_app(project.path(), None, Sector::One)?;
+        let reference = AssetProductRef::primary("0193f100-2222-7000-8000-000000000101".parse()?);
+        let world = app.world();
+        let handle = world
+            .resource::<AssetServer>()
+            .get_product_handle::<SpriteAnimationSet>(reference)
+            .ok_or("missing courier animation")?;
+        let slot = world
+            .resource::<Assets<SpriteAnimationSet>>()
+            .slot_revision(handle);
+        let instance = world.resource::<SceneManager>().main_instance();
+
+        for clip in ["idle", "thrust"] {
+            fs::write(
+                &motion,
+                original.replace(&format!("\"{clip}\""), "\"different\""),
+            )?;
+            wait_for_rejection(&mut app, &format!("unknown clip {clip:?}"))?;
+            let world = app.world();
+            assert_eq!(world.resource::<SceneManager>().main_instance(), instance);
+            let sets = world.resource::<Assets<SpriteAnimationSet>>();
+            assert_eq!(sets.slot_revision(handle), slot);
+            assert!(sets.get(handle).unwrap().get(clip).is_some());
+        }
+
+        fs::write(&motion, original.replace("110000000", "130000000"))?;
+        drive_until(&mut app, |world| {
+            world
+                .resource::<Assets<SpriteAnimationSet>>()
+                .slot_revision(handle)
+                != slot
+        })?;
+        assert_eq!(
+            app.world().resource::<SceneManager>().main_instance(),
+            instance
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_property_animation_reload_validates_prefab_targets_and_keyframe_types()
+    -> Result<(), Box<dyn Error>> {
+        let project = staged_project()?;
+        let motion = project.path().join("assets/cell-breathe.anim.ron");
+        let original = fs::read_to_string(&motion)?;
+        let mut app = prepare_app(project.path(), None, Sector::One)?;
+        let reference = AssetProductRef::primary("0193f100-2222-7000-8000-000000000103".parse()?);
+        let world = app.world();
+        let handle = world
+            .resource::<AssetServer>()
+            .get_product_handle::<PropertyAnimationClip>(reference)
+            .ok_or("missing property animation")?;
+        let slot = world
+            .resource::<Assets<PropertyAnimationClip>>()
+            .slot_revision(handle);
+        let instance = world.resource::<SceneManager>().main_instance();
+        let missing = "1e6a425a-7625-41a7-bf24-07d4f9208dff";
+        let with_target = |target: &str| {
+            original.replace(
+                "(component:",
+                &format!("(target_child: Some(\"{target}\"), component:"),
+            )
+        };
+        let missing_component = r#"(duration_ns: 1, tracks: [(component: "night-relay.RunRules",
+            path: "move_speed", keyframes: [(time_ns: 0, value: F32(170.0))])])"#;
+        for (edited, expected) in [
+            (
+                original.replace("path: \"scale\"", "path: \"rotation\""),
+                "rotation",
+            ),
+            (with_target(missing), missing),
+            (missing_component.to_owned(), "night-relay.RunRules"),
+        ] {
+            fs::write(&motion, edited)?;
+            wait_for_rejection(&mut app, expected)?;
+            let world = app.world();
+            assert_eq!(world.resource::<SceneManager>().main_instance(), instance);
+            assert_eq!(
+                world
+                    .resource::<Assets<PropertyAnimationClip>>()
+                    .slot_revision(handle),
+                slot
+            );
+        }
+
+        fs::write(&motion, with_target("1e6a425a-7625-41a7-bf24-07d4f9208dfd"))?;
+        drive_until(&mut app, |world| {
+            world
+                .resource::<Assets<PropertyAnimationClip>>()
+                .slot_revision(handle)
+                != slot
+        })?;
+        assert_eq!(
+            app.world().resource::<SceneManager>().main_instance(),
+            instance
+        );
+        Ok(())
+    }
+
     #[test]
     fn a_paused_runtime_hydrates_the_reloaded_scene_in_its_publication_frame()
     -> Result<(), Box<dyn Error>> {
         let temporary = staged_project()?;
         let scene = temporary.path().join("assets/sector-2.scene.ron");
         let mut app = prepare_app(temporary.path(), None, Sector::Two)?;
-        app.add_plugins((RenderPlugin::default(), Camera2dPlugin, CameraRig2dPlugin))?
+        app.add_plugins(RenderPlugin::default())?
             .insert_resource(DesktopPresentation::default())?
             .insert_resource(post_process())?
             .add_systems(

@@ -12,7 +12,7 @@ use serde::{
 };
 use serde_json::{Map, Value};
 
-use super::{BudgetError, BudgetReport, MAX_REPORT_BYTES};
+use super::{BudgetError, BudgetReport, Diagnostic, MAX_REPORT_BYTES};
 
 const SCHEMA_VERSION: u32 = 1;
 const BUDGET_CATEGORY: &str = "budget";
@@ -23,7 +23,7 @@ const MAX_SNAPSHOTS: usize = 100_000;
 const MAX_TRACE_EVENTS: usize = 2 * MAX_SNAPSHOTS + 1;
 
 /// JSON wire form of a Wave 11A `RuntimeBudgetSnapshot`, extended with measured `vram_bytes`
-/// (total VRAM) and `resident_asset_count` (live asset count). An absent or null metric means
+/// (VRAM reserved by the allocator) and `resident_asset_count` (live asset count). An absent or null metric means
 /// that the producer did not measure it. Zero is a measurement. The probe should sample only
 /// the steady-state window it intends to gate. Durations are in milliseconds.
 ///
@@ -109,12 +109,18 @@ impl<'de, T: Deserialize<'de>> Deserialize<'de> for JsonObject<T> {
 #[serde(deny_unknown_fields)]
 struct SnapshotSeries {
     schema_version: Option<u32>,
+    ok: Option<bool>,
+    #[serde(default)]
+    diagnostics: Vec<Diagnostic>,
+    #[serde(rename = "vram_bytes_source")]
+    _vram_bytes_source: Option<String>,
     #[serde(rename = "snapshots")]
     _snapshots: IgnoredAny,
 }
 
 pub(super) struct BudgetEvidence {
     pub(super) samples: Samples,
+    pub(super) diagnostics: Vec<Diagnostic>,
     bytes: Vec<u8>,
     format: EvidenceFormat,
 }
@@ -174,6 +180,7 @@ impl BudgetEvidence {
         let JsonObject(keys) = serde_json::from_slice::<JsonObject<ReportKeys>>(&bytes)
             .map_err(|error| report_invalid(error.to_string()))?;
         let mut samples = Samples::default();
+        let mut diagnostics = Vec::new();
         let format = if keys.trace {
             if keys.snapshots {
                 return Err(report_invalid(
@@ -188,6 +195,12 @@ impl BudgetEvidence {
                     serde_json::from_slice::<JsonObject<SnapshotSeries>>(&bytes)
                         .map_err(|error| report_invalid(error.to_string()))?;
                 check_version(series.schema_version).map_err(report_invalid)?;
+                if series.ok == Some(false)
+                    || !crate::workflow::diagnostics::diagnostics_ok(&series.diagnostics)
+                {
+                    return Err(report_invalid("the probe reported a failed capture".into()));
+                }
+                diagnostics = series.diagnostics;
                 Some(bytes.len() - field(&bytes, "snapshots").map_err(report_invalid)?.len())
             } else {
                 None
@@ -201,6 +214,7 @@ impl BudgetEvidence {
         };
         Ok(Self {
             samples,
+            diagnostics,
             bytes,
             format,
         })

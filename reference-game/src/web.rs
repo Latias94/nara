@@ -6,17 +6,14 @@ use nara::{
         web::{wasm_bindgen, wasm_bindgen_futures},
     },
     ecs::bevy_ecs::error::Result as SystemResult,
-    prelude::{App, First, RealTime, Resource, RuntimeAssetSource, Schema, World},
-    save::{ResilientWebSaveBackend, prelude::*},
+    prelude::{App, First, RealTime, Resource, RuntimeAssetSource, World},
+    save::prelude::*,
     scene::{SceneAsset, SceneManager},
-    tasks::{Task, block_on, io_pool},
+    tasks::io_pool,
 };
 
-use super::{
-    save_startup::blocks_input,
-    settings::{self, SettingsSnapshot},
-};
-use crate::campaign::{Campaign, PROGRESS_SLOT, PendingSector, SaveSnapshot, progress_config};
+use super::{save_startup::blocks_input, settings};
+use crate::campaign::{Campaign, PROGRESS_SLOT, PendingSector, progress_config};
 
 // An explicit bindgen start suppresses the desktop binary's synchronous main on Web.
 #[wasm_bindgen::prelude::wasm_bindgen(start)]
@@ -106,19 +103,11 @@ fn request_pending_scene(world: &mut World) -> SystemResult {
     Ok(())
 }
 
-type OpenSlot<T> = Task<Result<(ManagedSaveSlot<T>, bool), SaveError>>;
-
 #[derive(Resource)]
 pub(super) struct PendingSaves;
 
-#[derive(Resource)]
+#[derive(Default, Resource)]
 struct WebSaves {
-    progress: Option<OpenSlot<SaveSnapshot>>,
-    settings: Option<OpenSlot<SettingsSnapshot>>,
-    progress_error: Option<String>,
-    settings_error: Option<String>,
-    progress_session_only: bool,
-    settings_session_only: bool,
     settings_notice: Option<String>,
     notice: String,
 }
@@ -126,27 +115,13 @@ struct WebSaves {
 pub(super) fn restore_saves(app: &mut App) -> Result<(), Box<dyn std::error::Error>> {
     let progress = progress_config(PROGRESS_SLOT)?;
     let settings = settings::save_config()?;
+    app.world_mut()?.resource_mut::<Campaign>().save =
+        Some(ManagedSaveSlot::with_role(progress, "campaign"));
+    app.insert_resource(ManagedSaveSlot::with_role(settings, "settings"))?;
     app.insert_resource(PendingSaves)?;
-    app.insert_resource(WebSaves {
-        progress: Some(open_slot(progress, "campaign")),
-        settings: Some(open_slot(settings, "settings")),
-        progress_error: None,
-        settings_error: None,
-        progress_session_only: false,
-        settings_session_only: false,
-        settings_notice: None,
-        notice: String::new(),
-    })?;
+    app.init_resource::<WebSaves>()?;
     app.add_systems(First, poll_web_saves)?;
     Ok(())
-}
-
-fn open_slot<T: Schema + Clone>(config: SaveManagerConfig<T>, role: &'static str) -> OpenSlot<T> {
-    io_pool().spawn_local(async move {
-        let backend = ResilientWebSaveBackend::open(config.project_id, role).await?;
-        let session_only = backend.fallback_reason().is_some();
-        Ok((ManagedSaveSlot::with_backend(config, backend), session_only))
-    })
 }
 
 pub(super) fn settings_notice(world: &World) -> Option<&str> {
@@ -155,28 +130,6 @@ pub(super) fn settings_notice(world: &World) -> Option<&str> {
 
 fn poll_web_saves(world: &mut World) -> SystemResult {
     world.resource_scope(|world, mut saves: nara::ecs::Mut<WebSaves>| {
-        if let Some(task) = saves.progress.take_if(|task| task.is_finished()) {
-            match block_on(task) {
-                Ok((slot, session_only)) => {
-                    saves.progress_session_only = session_only;
-                    let mut campaign = world.resource_mut::<Campaign>();
-                    campaign.save = Some(slot);
-                    if campaign.progress != SaveSnapshot::default() {
-                        campaign.checkpoint();
-                    }
-                }
-                Err(error) => saves.progress_error = Some(error.to_string()),
-            }
-        }
-        if let Some(task) = saves.settings.take_if(|task| task.is_finished()) {
-            match block_on(task) {
-                Ok((slot, session_only)) => {
-                    saves.settings_session_only = session_only;
-                    settings::attach_web_slot(world, slot);
-                }
-                Err(error) => saves.settings_error = Some(error.to_string()),
-            }
-        }
         super::poll_saves(world)?;
         let progress = world
             .resource::<Campaign>()
@@ -184,25 +137,9 @@ fn poll_web_saves(world: &mut World) -> SystemResult {
             .as_ref()
             .map(ManagedSaveSlot::status);
         let settings = settings::storage_status(world);
-        let waiting = blocks_input(
-            world.resource::<RealTime>().elapsed,
-            saves.progress.is_some() || saves.settings.is_some(),
-            [progress, settings],
-        );
-        let progress_notice = storage_notice(
-            "Progress",
-            progress,
-            saves.progress_error.as_deref(),
-            saves.progress_session_only,
-            !waiting,
-        );
-        saves.settings_notice = storage_notice(
-            "Settings",
-            settings,
-            saves.settings_error.as_deref(),
-            saves.settings_session_only,
-            !waiting,
-        );
+        let waiting = blocks_input(world.resource::<RealTime>().elapsed, [progress, settings]);
+        let progress_notice = storage_notice("Progress", progress, !waiting);
+        saves.settings_notice = storage_notice("Settings", settings, !waiting);
         let notice = progress_notice
             .as_deref()
             .into_iter()
@@ -220,18 +157,7 @@ fn poll_web_saves(world: &mut World) -> SystemResult {
     })
 }
 
-fn storage_notice(
-    label: &str,
-    status: Option<&SaveSlotStatus>,
-    open_error: Option<&str>,
-    session_only: bool,
-    timed_out: bool,
-) -> Option<String> {
-    if let Some(error) = open_error {
-        return Some(format!(
-            "{label} storage could not open ({error}). Saving is unavailable for this session."
-        ));
-    }
+fn storage_notice(label: &str, status: Option<&SaveSlotStatus>, timed_out: bool) -> Option<String> {
     match status {
         Some(SaveSlotStatus::ReadOnly(error)) => {
             Some(format!("{label} storage is read-only ({error})."))
@@ -242,7 +168,6 @@ fn storage_notice(
         None | Some(SaveSlotStatus::Loading) if timed_out => Some(format!(
             "{label} is still loading. Saving will resume after recovery."
         )),
-        _ if session_only => Some(format!("{label} storage is session-only.")),
         _ => None,
     }
 }

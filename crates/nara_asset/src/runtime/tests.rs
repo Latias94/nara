@@ -10,7 +10,13 @@ use crate::{
 #[path = "../../tests/support/runtime_project_imports.rs"]
 mod fixtures;
 
-use fixtures::{COMPANION, ENTRY, IMPORTER, app, compound_registry, project};
+use fixtures::{COMPANION, ENTRY, IMPORTER, app, asset_app, compound_registry, project};
+
+fn manual_reload_app(source: &RuntimeAssetSource, loader: impl AssetLoader) -> App {
+    let mut app = asset_app(source, loader);
+    app.init_resource::<PublishedProjectImports>().unwrap();
+    app
+}
 
 struct BytesLoader;
 
@@ -80,7 +86,7 @@ fn product_overlay_keeps_import_watching_for_siblings_and_pins_its_override() {
             .as_ref()
             .map(|(project, root)| (project.as_path(), root.as_str()))
     );
-    let mut app = app(&source, BytesLoader);
+    let mut app = manual_reload_app(&source, BytesLoader);
     let world = app.world_mut().unwrap();
     let [snapshot, sibling] = load_pair(world, &source);
     let assets = world.resource::<Assets<Vec<u8>>>();
@@ -164,7 +170,7 @@ fn path_independent_uncached_import_reads_by_id_and_refreshes_unchanged_source()
     assert_eq!(source.backend().read_asset(id, None).unwrap(), b"external1");
     assert_eq!(source.backend().read_asset(id, None).unwrap(), b"external2");
 
-    let mut app = app(&source, EquivalentBytesLoader);
+    let mut app = manual_reload_app(&source, EquivalentBytesLoader);
     let world = app.world_mut().unwrap();
     let handle = load_asset_sync::<Vec<u8>>(world, id).unwrap();
     assert_eq!(
@@ -188,7 +194,7 @@ fn path_independent_uncached_import_reads_by_id_and_refreshes_unchanged_source()
 #[test]
 fn compound_reload_preserves_both_values_on_decode_failure_and_recovers() {
     let (_directory, entry, source) = project(compound_registry(), b"main-v1|aux-v1");
-    let mut app = app(&source, BytesLoader);
+    let mut app = manual_reload_app(&source, BytesLoader);
     let world = app.world_mut().unwrap();
     let [primary, auxiliary] = load_pair(world, &source);
     let handles = [primary, auxiliary];
@@ -248,7 +254,7 @@ fn compound_reload_preserves_both_values_on_decode_failure_and_recovers() {
 #[test]
 fn equivalent_project_reload_commits_observations_with_the_batch_and_checks_dependencies() {
     let (_directory, entry, source) = project(compound_registry(), b"main|aux-v1");
-    let mut app = app(&source, EquivalentBytesLoader);
+    let mut app = manual_reload_app(&source, EquivalentBytesLoader);
     let world = app.world_mut().unwrap();
     let [primary, auxiliary] = load_pair(world, &source);
     let id = ENTRY.parse().unwrap();
@@ -352,7 +358,7 @@ fn an_imported_dependency_cannot_publish_only_one_product_of_a_failed_bundle() {
         })
         .unwrap();
     let (_directory, entry, source) = project(registry, b"main-v1|aux-v1");
-    let mut app = app(&source, LinkedBytes);
+    let mut app = manual_reload_app(&source, LinkedBytes);
     let world = app.world_mut().unwrap();
     let [primary, auxiliary] = load_pair(world, &source);
     let id = ENTRY.parse().unwrap();
@@ -416,7 +422,7 @@ fn a_refresh_batch_shares_the_first_lazily_read_import_between_products() {
     let mut registry = compound_registry();
     registry.register(Companion(AtomicU8::new(0))).unwrap();
     let (_directory, entry, source) = project(registry, b"first|second");
-    let mut app = app(&source, LinkedBytes);
+    let mut app = manual_reload_app(&source, LinkedBytes);
     let world = app.world_mut().unwrap();
     let [primary, auxiliary] = load_pair(world, &source);
     fs::write(entry, b"changed-first|changed-second").unwrap();
@@ -480,7 +486,7 @@ fn edits_to_a_raw_dependency_of_a_decoded_dependency_refresh_the_root() {
         "test",
     )
     .unwrap();
-    let mut app = app(&source, LinkedBytes);
+    let mut app = manual_reload_app(&source, LinkedBytes);
     let world = app.world_mut().unwrap();
     let id = ENTRY.parse().unwrap();
     let handle = load_asset_sync::<Vec<u8>>(world, id).unwrap();
@@ -677,7 +683,7 @@ fn nested_decoding_reports_cycles_and_depth_without_rejecting_a_valid_chain() {
 #[test]
 fn removing_a_subproduct_keeps_its_last_value_and_refreshes_present_products() {
     let (_directory, entry, source) = project(compound_registry(), b"main-v1|aux-v1");
-    let mut app = app(&source, BytesLoader);
+    let mut app = manual_reload_app(&source, BytesLoader);
     let world = app.world_mut().unwrap();
     let [primary, auxiliary] = load_pair(world, &source);
 
@@ -720,7 +726,7 @@ fn removing_a_subproduct_keeps_its_last_value_and_refreshes_present_products() {
 #[test]
 fn compound_reload_does_not_publish_when_a_later_version_is_exhausted() {
     let (_directory, entry, source) = project(compound_registry(), b"main-v1|aux-v1");
-    let mut app = app(&source, BytesLoader);
+    let mut app = manual_reload_app(&source, BytesLoader);
     let world = app.world_mut().unwrap();
     let [primary, auxiliary] = load_pair(world, &source);
     let aux_slot = world.resource::<Assets<Vec<u8>>>().slot_revision(auxiliary);

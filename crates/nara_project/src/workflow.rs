@@ -17,14 +17,15 @@ mod schema;
 #[cfg(feature = "delivery")]
 pub mod shot;
 mod starter;
+mod tabular;
 #[cfg(feature = "replay")]
 pub mod verify;
 
 pub use crate::play::ProjectTrust;
 use check::read_manifest_config;
 pub use check::{
-    CargoPackage, CheckOptions, ProjectCheckError, check_project, check_project_with_options,
-    read_project_manifest,
+    CargoPackage, CheckOptions, ProjectCheckError, asset_scan_options, check_project,
+    check_project_with_options, read_project_manifest, read_project_paths,
 };
 #[cfg(feature = "delivery")]
 pub use preview::{project_preview_importers, project_scene_schemas};

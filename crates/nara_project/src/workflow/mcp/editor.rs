@@ -418,6 +418,10 @@ impl Client {
     fn connect(directory: &Path, discovery: Discovery) -> Result<Self, Failure> {
         let mut stream = DeadlineStream::connect(directory, &discovery.endpoint, AUTH_TIMEOUT)
             .map_err(|error| match error.kind() {
+                io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock => {
+                    Failure::new(Code::NotFound, "The editor IPC connection deadline expired")
+                        .timed_out()
+                }
                 io::ErrorKind::InvalidInput => Failure::new(
                     Code::InvalidRequest,
                     "Unsupported local editor endpoint transport",
@@ -501,7 +505,7 @@ impl Client {
                 "Editor reply exceeds the frame limit",
             ),
             io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock => {
-                frame_error(Code::Internal, "The editor reply deadline expired")
+                frame_error(Code::Internal, "The editor reply deadline expired").timed_out()
             }
             _ => frame_error(
                 Code::InvalidFrame,
@@ -597,6 +601,7 @@ struct Failure {
     message: String,
     context: Option<Value>,
     identity: Option<(u64, String)>,
+    timed_out: bool,
 }
 
 impl Failure {
@@ -606,7 +611,13 @@ impl Failure {
             message: message.into(),
             context: None,
             identity: None,
+            timed_out: false,
         }
+    }
+
+    fn timed_out(mut self) -> Self {
+        self.timed_out = true;
+        self
     }
 
     fn with_message(mut self, message: String) -> Self {
@@ -640,8 +651,13 @@ impl Failure {
 
     fn into_output(self) -> ToolOutput {
         let code = json!(self.code);
+        let diagnostic_code = if self.timed_out {
+            "timeout"
+        } else {
+            code.as_str().unwrap_or("internal")
+        };
         let mut output = ToolOutput::failed(Diagnostic::error(
-            &format!("nara.editor_ipc.{}", code.as_str().unwrap_or("internal")),
+            &format!("nara.editor_ipc.{diagnostic_code}"),
             "editor_ipc",
             self.message,
         ));

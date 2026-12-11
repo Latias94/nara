@@ -33,6 +33,14 @@ fn csv_localization_selects_locale_and_preserves_quoted_text() {
             LocalizationCatalogError::Template { .. }
         ))
     ));
+    let canada = parse_csv_localization("key,text,FR-ca\na,Hello,Allô", "fr-CA")
+        .unwrap()
+        .into_catalog();
+    assert_eq!(canada.get("a"), Some(&LocEntry::Text("Allô".into())));
+    assert!(matches!(
+        parse_csv_localization("key,text,fr-CA,FR-ca\na,Hello,Allô,Bonjour", "en"),
+        Err(LocalizationSourceError::Csv(_))
+    ));
 }
 
 #[test]
@@ -123,4 +131,24 @@ fn po_localization_rejects_malformed_messages() {
             "{po}"
         );
     }
+}
+
+#[test]
+fn po_localization_rejects_plural_headers_that_reorder_the_forms() {
+    let po = r#"#, fuzzy
+msgid ""
+msgstr ""
+"Plural-Forms: nplurals=2; plural=(n == 1 ? 1 : 0);\n"
+
+msgid "gem"
+msgid_plural "gems"
+msgstr[0] "many"
+msgstr[1] "one"
+"#;
+    let error = parse_po_localization(po, "en").unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("unsupported Plural-Forms expression")
+    );
 }

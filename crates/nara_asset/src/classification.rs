@@ -96,7 +96,7 @@ use PrimaryProduct::{Direct, Imported, NoProduct};
 
 suffix_table! {
     importers {
-        IMAGE_IMPORTER = "nara.image", IMAGE_EXTENSIONS = &["png"], Direct(Image), RequireCooked;
+        IMAGE_IMPORTER = "nara.image", IMAGE_EXTENSIONS = &["png", "ktx2"], Direct(Image), RequireCooked;
         AUDIO_IMPORTER = "nara.audio", AUDIO_EXTENSIONS = &["ogg", "opus", "wav"], Direct(Audio), Inherit;
         AUDIO_MIX_IMPORTER = "nara.audio-mix", AUDIO_MIX_EXTENSIONS = &["audiomix.ron"], Imported(AudioMix), Inherit;
         FONT_IMPORTER = "nara.font", FONT_EXTENSIONS = &["ttf", "otf", "ttc"], Direct(Font), Inherit;
@@ -167,6 +167,15 @@ pub fn builtin_importer_primary_kind(importer: &str) -> Option<NpakEntryKind> {
             product: Direct(kind),
             ..
         } if *id == importer => Some(*kind),
+        _ => None,
+    })
+}
+
+/// Returns the primary kind declared by a built-in authoring importer, including cook-only products.
+#[must_use]
+pub fn authoring_importer_primary_kind(importer: &str) -> Option<NpakEntryKind> {
+    RULES.iter().find_map(|rule| match rule {
+        SuffixRule::Importer { id, product, .. } if *id == importer => product.kind(),
         _ => None,
     })
 }

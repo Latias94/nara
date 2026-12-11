@@ -67,16 +67,22 @@ fn project_root(snapshot: &Path) -> Result<PathBuf, Box<dyn Error>> {
         .chain(snapshot.ancestors().skip(1))
         .chain(current.as_deref())
         .filter(|root| !root.as_os_str().is_empty())
-        .find(|root| root.join("nara.toml").is_file() && root.join("assets").is_dir())
+        .find(|root| nara_project::workflow::read_project_paths(root)
+            .is_ok_and(|paths| root.join(paths.assets).is_dir()))
         .map(Path::to_path_buf)
         .ok_or_else(|| {
-            "could not find nara.toml and assets/ for the snapshot; set NARA_PROJECT_ROOT".into()
+            "could not find nara.toml and its configured asset directory for the snapshot; set NARA_PROJECT_ROOT".into()
         })
 }
 
 fn mount_snapshot(project: &Path, snapshot: &Path) -> Result<RuntimeAssetSource, Box<dyn Error>> {
     let entry: AssetId = ENTRY_SCENE.parse()?;
-    let authored = RuntimeAssetSource::from_project_dir(project, "assets")?;
+    let paths = nara_project::workflow::read_project_paths(project)?;
+    let authored = RuntimeAssetSource::from_project_dir_with_scan_options(
+        project,
+        &paths.assets,
+        nara_project::workflow::asset_scan_options(&paths),
+    )?;
     if authored
         .backend()
         .meta(entry)
