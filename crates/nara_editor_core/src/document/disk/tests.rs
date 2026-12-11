@@ -2,6 +2,45 @@ use std::{sync::Barrier, thread};
 
 use super::*;
 
+#[cfg(unix)]
+#[test]
+fn document_open_options_reject_links_and_open_fifos_without_waiting() {
+    use std::{
+        ffi::CString,
+        os::unix::{ffi::OsStrExt as _, fs::symlink},
+    };
+
+    let directory = tempfile::tempdir().unwrap();
+    let fifo = directory.path().join("document.fifo");
+    let name = CString::new(fifo.as_os_str().as_bytes()).unwrap();
+    assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+    let (send, receive) = std::sync::mpsc::channel();
+    let fifo_path = fifo.clone();
+    thread::spawn(move || {
+        send.send(open_options().read(true).open(fifo_path)).ok();
+    });
+    let opened = receive
+        .recv_timeout(std::time::Duration::from_secs(2))
+        .unwrap()
+        .unwrap();
+    assert!(check_regular(&fifo, &opened.metadata().unwrap()).is_err());
+    assert!(open_regular(&fifo, &fifo).is_err());
+
+    let document = directory.path().join("document.scene.ron");
+    fs::write(&document, b"scene").unwrap();
+    let alias = directory.path().join("alias.scene.ron");
+    symlink(&document, &alias).unwrap();
+    assert!(open_options().read(true).open(&alias).is_err());
+    assert!(
+        open_options()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&alias)
+            .is_err()
+    );
+}
+
 fn setup() -> (tempfile::TempDir, PathBuf, SceneDocument, EntityUuid) {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("test.scene.ron");

@@ -1,6 +1,6 @@
 use std::{
     path::{Path, PathBuf},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use nara_core::visual_verification::CaptureSettings;
@@ -18,11 +18,20 @@ use crate::{
 };
 
 pub(super) fn cook(project: &Path) -> ToolOutput {
+    cook_with_timeout(project, Duration::from_secs(300))
+}
+
+fn cook_with_timeout(project: &Path, timeout: Duration) -> ToolOutput {
     let mut diagnostics = Vec::new();
+    let started = Instant::now();
+    let mut expired = false;
     let result = cook_project(
         project,
         ProjectTrust::Trusted,
-        || false,
+        || {
+            expired |= started.elapsed() >= timeout;
+            expired
+        },
         |event| {
             if let BuildEvent::Diagnostic { diagnostic, .. } = &event {
                 collect_build_diagnostics(diagnostic, &mut diagnostics);
@@ -33,7 +42,15 @@ pub(super) fn cook(project: &Path) -> ToolOutput {
     let report = match result {
         Ok(report) => report,
         Err(error) => {
-            diagnostics.push(Diagnostic::from(&error));
+            diagnostics.push(if expired {
+                Diagnostic::error(
+                    "nara.mcp.cook_timeout",
+                    "cook",
+                    format!("Cook exceeded its {timeout:?} time limit"),
+                )
+            } else {
+                Diagnostic::from(&error)
+            });
             diagnostics.sort_unstable();
             diagnostics.dedup();
             return ToolOutput::from_diagnostics(&diagnostics);
@@ -56,6 +73,28 @@ pub(super) fn cook(project: &Path) -> ToolOutput {
         }),
         &diagnostics,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn expired_cook_reports_a_structured_timeout() {
+        let project = tempfile::tempdir().unwrap();
+        std::fs::write(
+            project.path().join("nara.toml"),
+            "[project]\nname = 'Timeout'\nversion = '0.1.0'\n[delivery]\n",
+        )
+        .unwrap();
+        let report = cook_with_timeout(project.path(), Duration::ZERO);
+        assert!(!report.ok);
+        assert_eq!(
+            report.value["diagnostics"][0]["code"],
+            "nara.mcp.cook_timeout"
+        );
+        assert!(!project.path().join(".nara/game.npak").exists());
+    }
 }
 
 #[derive(Deserialize)]

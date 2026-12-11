@@ -32,8 +32,10 @@ cache so host and WebGPU products use distinct target keys where required.
 ### Supervised Play and delivery
 
 - Build incrementally and stream structured Cargo messages and child `stdout` and `stderr` to
-  the Console. Run the game in a kill-on-close Job Object on Windows or a managed process group
-  on Unix. Stop and restart terminate and reap the prior process tree. Dev builds can watch assets.
+  the Console. On Windows, a kill-on-close Job Object contains the game and its child processes.
+  Stop and restart terminate the job and wait for its processes to exit. On Unix, Stop and restart
+  terminate active members of the original Play process group and reap its leader. Descendants
+  that leave that process group are outside Play supervision. Dev builds can watch assets.
 - Ordinary projects use normal arguments and saved data. `editor.play = "snapshot"` selects
   `--editor-play PATH` and the `editor-play` Cargo feature when declared. The child owns the live
   ECS world. The editor retains the source document and Undo history. Relay Vault and `template_3d`

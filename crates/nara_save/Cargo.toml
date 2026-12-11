@@ -18,6 +18,9 @@ bevy_ecs.workspace = true
 [target.'cfg(any(unix, windows))'.dev-dependencies]
 tempfile.workspace = true
 
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Storage_FileSystem"] }
+
 [target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
 bevy_ecs = { workspace = true, optional = true }
 send_wrapper = { workspace = true, optional = true }

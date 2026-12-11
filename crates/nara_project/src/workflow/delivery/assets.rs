@@ -13,7 +13,8 @@ use nara_asset::{
     convex_hull::{ConvexHullSetAsset, convex_collision_kind},
     cook::{ImportCache, ImportCacheError, ImportCacheGcPolicy, ImportCacheKey},
     cooked::{
-        MAX_NPAK_LZ4_BYTES, NpakCompression, NpakEntryKind, NpakError, NpakInput, write_npak,
+        MAX_NPAK_ENTRIES, MAX_NPAK_LZ4_BYTES, NpakCompression, NpakEntryKind, NpakError, NpakInput,
+        write_npak,
     },
     fret::{FretAtlasAsset, FretAtlasPage},
     image::{ImageAsset, ImageExtent},
@@ -60,6 +61,34 @@ pub(super) mod importers;
 pub(super) mod pso;
 
 const DOCUMENT_LIMIT: usize = 64 * 1024 * 1024;
+pub(super) const COOK_PAYLOAD_BYTES: usize = 512 * 1024 * 1024;
+
+struct PackBudget {
+    bytes: usize,
+    entries: usize,
+}
+
+impl PackBudget {
+    fn reserve(
+        &mut self,
+        source: Source<'_>,
+        product: &ImportedProduct,
+    ) -> Result<(), DeliveryError> {
+        self.entries = self.entries.checked_sub(1).ok_or_else(|| {
+            source.error(format!(
+                "cooked pack entry budget exceeded at product {}",
+                product.reference
+            ))
+        })?;
+        self.bytes = self.bytes.checked_sub(product.bytes.len()).ok_or_else(|| {
+            source.error(format!(
+                "cooked pack payload byte budget exceeded at product {}",
+                product.reference
+            ))
+        })?;
+        Ok(())
+    }
+}
 
 pub(super) struct Cooker {
     source: DirAssetSource,
@@ -193,8 +222,28 @@ impl Cooker {
         &mut self,
         scenes: &[AssetId],
         assets: &[AssetId],
+        inputs: Option<&mut CookInputs>,
+        stop: &mut impl FnMut() -> bool,
+    ) -> Result<Pack, DeliveryError> {
+        self.build_pack_with_budget(
+            scenes,
+            assets,
+            inputs,
+            stop,
+            PackBudget {
+                bytes: COOK_PAYLOAD_BYTES,
+                entries: MAX_NPAK_ENTRIES,
+            },
+        )
+    }
+
+    fn build_pack_with_budget(
+        &mut self,
+        scenes: &[AssetId],
+        assets: &[AssetId],
         mut inputs: Option<&mut CookInputs>,
         stop: &mut impl FnMut() -> bool,
+        mut budget: PackBudget,
     ) -> Result<Pack, DeliveryError> {
         let mut pending: BTreeMap<_, _> = scenes
             .iter()
@@ -220,6 +269,8 @@ impl Cooker {
                 })?;
                 let (bundle, hit) = self.cook_asset(source, inputs.as_deref_mut())?;
                 for product in bundle.into_products() {
+                    check_stop(stop)?;
+                    budget.reserve(source, &product)?;
                     let product_ref = product.reference;
                     let payload = self.pack_product(source, product, &mut links)?;
                     for dependency in payload.all_dependencies() {
@@ -1310,5 +1361,80 @@ impl Pack {
             })
             .collect::<Vec<_>>();
         write_npak(output, &entries)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+
+    use super::*;
+    use crate::play::ProjectTrust;
+
+    fn check_budget(bytes: usize, entries: usize, expected: &str) {
+        let project = tempfile::tempdir().unwrap();
+        let assets = project.path().join("assets");
+        fs::create_dir(&assets).unwrap();
+        let ids = [
+            "0193f300-657f-7000-8000-000000000101".parse().unwrap(),
+            "0193f300-657f-7000-8000-000000000102".parse().unwrap(),
+        ];
+        for (index, id) in ids.iter().enumerate() {
+            fs::write(assets.join(format!("{index}.bin")), b"raw").unwrap();
+            fs::write(
+                assets.join(format!("{index}.bin.meta")),
+                format!("AssetMeta(id: \"{id}\", importer: \"nara.raw\", settings: ())"),
+            )
+            .unwrap();
+        }
+        let mut cooker = Cooker::open(
+            project.path(),
+            "assets",
+            ExportTarget::Host,
+            ProjectTrust::Untrusted.into(),
+            ComponentSchemaCatalog::default(),
+            importers::registry().unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            cooker
+                .build_pack_with_budget(
+                    &[],
+                    &ids,
+                    None,
+                    &mut || false,
+                    PackBudget {
+                        bytes: 6,
+                        entries: 2
+                    }
+                )
+                .unwrap()
+                .len(),
+            2
+        );
+        match cooker.build_pack_with_budget(
+            &[],
+            &ids,
+            None,
+            &mut || false,
+            PackBudget { bytes, entries },
+        ) {
+            Err(DeliveryError::Asset { id, path, message }) => {
+                assert_eq!(id, ids[1]);
+                assert_eq!(path, "assets/1.bin");
+                assert!(message.contains(expected), "{message}");
+            }
+            _ => panic!("expected a structured budget failure for the second asset"),
+        }
+    }
+
+    #[test]
+    fn cook_enforces_cumulative_payload_bytes() {
+        check_budget(5, 2, "payload byte budget");
+    }
+
+    #[test]
+    fn cook_enforces_cumulative_entry_count() {
+        check_budget(6, 1, "entry budget");
     }
 }

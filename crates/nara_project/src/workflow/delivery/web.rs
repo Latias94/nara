@@ -113,11 +113,32 @@ pub(super) fn staging_directory(parent: &Path) -> io::Result<tempfile::TempDir> 
     {
         use std::os::unix::fs::PermissionsExt;
         tempfile::Builder::new()
-            .permissions(fs::Permissions::from_mode(0o777))
+            .permissions(fs::Permissions::from_mode(0o700))
             .tempdir_in(parent)
     }
     #[cfg(not(unix))]
     tempfile::tempdir_in(parent)
+}
+
+#[cfg(unix)]
+pub(super) fn prepare_publication(staging: &Path) -> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    for entry in fs::read_dir(staging)? {
+        let entry = entry?;
+        let kind = entry.file_type()?;
+        if kind.is_dir() {
+            prepare_publication(&entry.path())?;
+        } else if kind.is_file() {
+            fs::set_permissions(entry.path(), fs::Permissions::from_mode(0o644))?;
+        } else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("unexpected web bundle entry at {}", entry.path().display()),
+            ));
+        }
+    }
+    fs::set_permissions(staging, fs::Permissions::from_mode(0o755))
 }
 
 pub(super) fn preflight(
@@ -461,6 +482,30 @@ fn wait_for_tool<T>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn staging_is_private_and_published_modes_are_read_only_to_others() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let parent = tempfile::tempdir().unwrap();
+        let staged = staging_directory(parent.path()).unwrap();
+        let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(staged.path()), 0o700);
+        let nested = staged.path().join("snippets");
+        let file = nested.join("snippet.js");
+        fs::create_dir(&nested).unwrap();
+        fs::write(&file, "export {};").unwrap();
+        fs::set_permissions(&nested, fs::Permissions::from_mode(0o777)).unwrap();
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o666)).unwrap();
+
+        let output = parent.path().join("site");
+        prepare_publication(staged.path()).unwrap();
+        super::super::publish::directory(staged.path(), &output).unwrap();
+        assert_eq!(mode(&output), 0o755);
+        assert_eq!(mode(&output.join("snippets")), 0o755);
+        assert_eq!(mode(&output.join("snippets/snippet.js")), 0o644);
+    }
 
     #[test]
     fn pre_upgrade_starter_without_wasm_profile_uses_release() {

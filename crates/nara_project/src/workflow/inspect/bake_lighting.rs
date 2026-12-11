@@ -212,10 +212,6 @@ fn bake(
         return Err(invalid("no authored scenes are available to bake"));
     }
     let catalog = scene::inspection_catalog(&project, &mut report.diagnostics)?;
-    let directory = options.output_dir.as_ref().map_or_else(
-        || project.join(&manifest.paths.assets).join("baked-lighting"),
-        |dir| project.join(dir),
-    );
     let mut products = input::Products::new(&index, &project);
     let mut authored = Vec::with_capacity(assets.len());
     for asset in assets {
@@ -232,21 +228,25 @@ fn bake(
         }
         let result = (|| {
             let baked_id = output::baked_id(asset.id)?;
-            let output = output::destination(
+            let destination = output::destination(
                 &index,
                 &project,
-                &directory,
+                options.output_dir.as_deref(),
                 asset.id,
                 baked_id,
-                options.output_dir.is_none(),
             )?;
+            let output = &destination.path;
             let meta = output.with_extension("nscn.meta");
+            let output = output
+                .strip_prefix(&project)
+                .unwrap_or(output)
+                .to_path_buf();
             let (scene, bytes) = bake_scene(asset, &catalog, &mut products, report, stop)?;
             let content_hash = if let Some(bytes) = bytes {
                 if stop() {
                     return Err(BakeError::Interrupted);
                 }
-                output::publish(&output, &meta, asset.id, baked_id, &bytes)?;
+                destination.publish(&meta, asset.id, baked_id, &bytes)?;
                 Some(blake3::hash(&bytes).to_hex().to_string())
             } else {
                 None
@@ -255,7 +255,7 @@ fn bake(
                 scene: asset.path().into(),
                 asset_id: asset.id,
                 baked_asset_id: baked_id,
-                output: output.strip_prefix(&project).unwrap_or(&output).into(),
+                output,
                 meta: meta.strip_prefix(&project).unwrap_or(&meta).into(),
                 probe_count: scene.probe_count,
                 atlas_texel_coverage: scene.atlas_texel_coverage,
