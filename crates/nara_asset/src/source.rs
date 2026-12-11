@@ -8,6 +8,9 @@ use nara_core::{
     vfs::{AssetPath, AssetSource},
 };
 
+#[cfg(all(any(feature = "authoring", feature = "hot-reload"), any(unix, windows)))]
+pub(crate) const ASSET_IGNORE_FILENAME: &str = ".naraignore";
+
 /// Returns the canonical lower-case, hyphenated UUID path at the source root.
 #[must_use]
 pub fn asset_id_path(id: AssetId) -> AssetPath {

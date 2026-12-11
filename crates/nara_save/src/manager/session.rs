@@ -1,0 +1,304 @@
+use std::sync::Arc;
+
+use nara_reflect::Schema;
+
+use super::{SaveManagerConfig, SaveMerge, SaveSlotStatus};
+use crate::{
+    SaveBackend, SaveCommitReceipt, SaveCommitRequest, SaveError, SaveMutation, SaveOperationId,
+    SaveRevision, SaveSlotKey, SaveStore,
+};
+
+#[derive(Clone)]
+pub(super) struct SaveView<T> {
+    pub(super) status: SaveSlotStatus,
+    pub(super) snapshot: Option<Arc<T>>,
+    pub(super) receipt: Option<SaveCommitReceipt>,
+    // A reload can publish external changes while a newer Web checkpoint waits for the worker.
+    pub(super) reload_generation: u64,
+}
+
+impl<T> Default for SaveView<T> {
+    fn default() -> Self {
+        Self {
+            status: SaveSlotStatus::Loading,
+            snapshot: None,
+            receipt: None,
+            reload_generation: 0,
+        }
+    }
+}
+
+enum Baseline {
+    Reload,
+    Quarantined {
+        revision: SaveRevision,
+        message: String,
+    },
+    Observed(Option<SaveRevision>),
+}
+
+#[derive(Clone)]
+struct Checkpoint<T> {
+    value: Arc<T>,
+    merge: bool,
+}
+
+struct Attempt<T> {
+    request: SaveCommitRequest,
+    checkpoint: Checkpoint<T>,
+    value: Arc<T>,
+    fingerprint: Option<blake3::Hash>,
+}
+
+pub(super) struct Session<T, B> {
+    pub(super) store: SaveStore<B>,
+    pub(super) view: SaveView<T>,
+    key: SaveSlotKey,
+    merge: Arc<dyn SaveMerge<T>>,
+    baseline: Baseline,
+    primary: Option<blake3::Hash>,
+    queued: Option<Checkpoint<T>>,
+    unresolved: Option<Attempt<T>>,
+    read_only_reason: Option<String>,
+}
+
+impl<T: Schema + Clone, B: SaveBackend> Session<T, B> {
+    pub(super) fn new(config: &SaveManagerConfig<T>, store: SaveStore<B>) -> Self {
+        Self {
+            store,
+            view: SaveView::default(),
+            key: config.slot.clone(),
+            merge: config.merge.clone(),
+            baseline: Baseline::Reload,
+            primary: None,
+            queued: None,
+            unresolved: None,
+            read_only_reason: None,
+        }
+    }
+
+    #[cfg(all(feature = "web-save", target_arch = "wasm32", target_os = "unknown"))]
+    pub(super) fn set_read_only_reason(&mut self, reason: Option<String>) {
+        self.read_only_reason = reason;
+    }
+
+    pub(super) fn queue(&mut self, value: T, merge: bool) {
+        self.queued = Some(Checkpoint {
+            value: Arc::new(value),
+            merge,
+        });
+    }
+
+    pub(super) fn needs_retry(&self) -> bool {
+        !matches!(self.baseline, Baseline::Observed(_))
+            || self.unresolved.is_some()
+            || (self.store.backend().capabilities().writable && self.queued.is_some())
+    }
+
+    pub(super) async fn advance(
+        &mut self,
+        operation_id: impl FnMut(&B) -> Result<SaveOperationId, SaveError>,
+        refresh: bool,
+    ) -> Result<(), SaveError> {
+        let result = self.write_checkpoints(operation_id, refresh).await;
+        // Keep the original decode error visible while the quarantined revision is unchanged.
+        self.view.status = match (&result, &self.baseline) {
+            (
+                Ok(()) | Err(SaveError::Quarantined { .. }),
+                Baseline::Quarantined { message, .. },
+            ) => SaveSlotStatus::Error(message.clone()),
+            (Ok(()), _) if self.store.backend().capabilities().writable => SaveSlotStatus::Ready,
+            (Ok(()), _) => SaveSlotStatus::ReadOnly(
+                self.read_only_reason
+                    .clone()
+                    .unwrap_or_else(|| "Save storage is read-only.".into()),
+            ),
+            (Err(SaveError::PermissionDenied), _) if let Some(reason) = &self.read_only_reason => {
+                SaveSlotStatus::ReadOnly(reason.clone())
+            }
+            (Err(error), _) => SaveSlotStatus::from_error(error),
+        };
+        result
+    }
+
+    async fn write_checkpoints(
+        &mut self,
+        mut operation_id: impl FnMut(&B) -> Result<SaveOperationId, SaveError>,
+        mut refresh: bool,
+    ) -> Result<(), SaveError> {
+        // Bound work per update when several processes are contending on this slot.
+        let mut retry_conflict = true;
+        loop {
+            if let Some(attempt) = &self.unresolved {
+                match self.recover(&attempt.request).await {
+                    Ok(receipt) => {
+                        self.confirm(receipt, attempt.value.clone(), attempt.fingerprint)
+                    }
+                    Err(error @ SaveError::Conflict { .. }) => {
+                        self.queued
+                            .get_or_insert_with(|| attempt.checkpoint.clone());
+                        self.unresolved = None;
+                        self.baseline = Baseline::Reload;
+                        if !std::mem::take(&mut retry_conflict) {
+                            return Err(error);
+                        }
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
+            if std::mem::take(&mut refresh) || !matches!(self.baseline, Baseline::Observed(_)) {
+                self.reload().await?;
+            }
+            let Some(checkpoint) = self.queued.as_ref() else {
+                return Ok(());
+            };
+            let revision = match self.baseline {
+                Baseline::Observed(revision) => revision,
+                Baseline::Quarantined { revision, .. } => {
+                    return Err(SaveError::Quarantined { revision });
+                }
+                Baseline::Reload => return Err(SaveError::Aborted),
+            };
+            if !self.store.backend().capabilities().writable {
+                return Err(SaveError::PermissionDenied);
+            }
+            let value = match (checkpoint.merge, &self.view.snapshot) {
+                (true, Some(remote)) => Arc::new(self.merge.merge(&checkpoint.value, remote)),
+                _ => checkpoint.value.clone(),
+            };
+            let request = SaveCommitRequest::put(
+                self.key.clone(),
+                revision,
+                operation_id(self.store.backend())?,
+                &*value,
+            )?;
+            let fingerprint = match &request.mutation {
+                SaveMutation::Put(bytes) => Some(blake3::hash(bytes)),
+                SaveMutation::Delete => None,
+            };
+            if fingerprint.is_some() && fingerprint == self.primary {
+                // Check storage before skipping. A different writer may have advanced the slot
+                // since this manager last observed these bytes.
+                if !self.reload().await? {
+                    self.queued = None;
+                    return Ok(());
+                }
+                if !std::mem::take(&mut retry_conflict) {
+                    return Err(SaveError::Conflict {
+                        current_revision: self.revision(),
+                    });
+                }
+                continue;
+            }
+            let checkpoint = checkpoint.clone();
+            let result = self.store.backend().commit(request.clone()).await;
+            let result = if matches!(result, Err(SaveError::Aborted)) {
+                self.store.backend().commit(request.clone()).await
+            } else {
+                result
+            };
+            match result {
+                Ok(receipt) => {
+                    self.confirm(receipt, value, fingerprint);
+                    self.queued = None;
+                    return Ok(());
+                }
+                Err(SaveError::Indeterminate { .. } | SaveError::OperationAlreadyCommitted(_)) => {
+                    self.unresolved = Some(Attempt {
+                        request,
+                        checkpoint,
+                        value,
+                        fingerprint,
+                    });
+                    self.queued = None;
+                }
+                Err(error @ SaveError::Conflict { .. }) => {
+                    self.baseline = Baseline::Reload;
+                    if !std::mem::take(&mut retry_conflict) {
+                        return Err(error);
+                    }
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    }
+
+    async fn recover(&self, request: &SaveCommitRequest) -> Result<SaveCommitReceipt, SaveError> {
+        let recover = || {
+            self.store.recover_commit_async(
+                &request.key,
+                request.expected_revision,
+                request.operation_id,
+            )
+        };
+        match recover().await {
+            Err(SaveError::Indeterminate { .. }) => {
+                // The same operation and CAS baseline are safe to replay. If the transaction
+                // publishes between inspection and replay, look for the receipt again.
+                match self.store.backend().commit(request.clone()).await {
+                    Err(SaveError::Conflict { .. } | SaveError::OperationAlreadyCommitted(_)) => {
+                        recover().await
+                    }
+                    result => result,
+                }
+            }
+            result => result,
+        }
+    }
+
+    fn revision(&self) -> Option<SaveRevision> {
+        match self.baseline {
+            Baseline::Observed(revision) => revision,
+            Baseline::Quarantined { revision, .. } => Some(revision),
+            Baseline::Reload => None,
+        }
+    }
+
+    async fn reload(&mut self) -> Result<bool, SaveError> {
+        let raw = self.store.backend().load_slot(&self.key).await?;
+        let revision = raw.as_ref().map(|slot| slot.revision);
+        if !matches!(self.baseline, Baseline::Reload) && revision == self.revision() {
+            return Ok(false);
+        }
+        let mut snapshot = None;
+        let mut primary = None;
+        if let Some(raw) = raw {
+            match raw.decode::<T>() {
+                Ok(loaded) => {
+                    snapshot = loaded.value.map(Arc::new);
+                    if !loaded.recovered {
+                        primary = raw.primary().map(blake3::hash);
+                    }
+                }
+                Err(error) => {
+                    self.baseline = Baseline::Quarantined {
+                        revision: raw.revision,
+                        message: error.to_string(),
+                    };
+                    return Err(error);
+                }
+            }
+        }
+        self.baseline = Baseline::Observed(revision);
+        self.primary = primary;
+        self.view.snapshot = snapshot;
+        self.view.reload_generation = self.view.reload_generation.wrapping_add(1);
+        if let Some(checkpoint) = &mut self.queued {
+            checkpoint.merge = true;
+        }
+        Ok(true)
+    }
+
+    fn confirm(
+        &mut self,
+        receipt: SaveCommitReceipt,
+        value: Arc<T>,
+        primary: Option<blake3::Hash>,
+    ) {
+        self.baseline = Baseline::Observed(Some(receipt.revision));
+        self.primary = primary;
+        self.view.snapshot = Some(value);
+        self.view.receipt = Some(receipt);
+        self.unresolved = None;
+    }
+}

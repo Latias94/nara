@@ -1,27 +1,34 @@
 //! NPAK v1 cooked asset archives.
 //!
 //! All integers are little-endian. The 26-byte header is `NPAK`, version `u16`, entry count
-//! `u32`, TOC offset `u64`, and TOC length `u64`. The data region follows immediately. Entries
+//! `u32`, directory offset `u64`, and directory length `u64`. The data region follows immediately. Entries
 //! are stored consecutively in lexicographic order of their 32-byte product keys. Each key
 //! stores the source UUID followed by the product UUID in network byte order. A zero product
-//! UUID selects the primary product. The TOC ends at EOF.
+//! UUID selects the primary product. The directory ends at EOF.
 //! Each 68-byte row stores the key, kind `u64`, absolute offset `u64`, stored length `u64`,
 //! uncompressed length `u64`, and compression `u32`. Compression is zero for raw bytes, one
 //! for a bare LZ4 block, and two for a single standard Zstd frame. Compressed payloads are
 //! independent, dictionary-free, and smaller than their decoded lengths. Zstd frames declare
 //! their decoded size. Zero-length entries are raw.
+//!
+//! The product rows are followed by a `u32` path count, including zero for pathless archives.
+//! Each row stores a primary product's zero-based TOC index `u32`, a path byte length `u16`,
+//! and the exact UTF-8 source path bytes. Paths are strictly ordered by those bytes. Use
+//! asset-root-relative paths to match development mounts. The path table is limited to 16 MiB,
+//! with up to 262,144 paths and 4,096 bytes per path.
 
 use std::{
     borrow::Cow,
     collections::TryReserveError,
     fmt,
-    io::{self, BufReader, Cursor, Read, Seek, SeekFrom},
+    io::{self, Cursor, Read, Seek, SeekFrom},
     sync::Arc,
 };
 
 #[cfg(any(unix, windows))]
 use std::{
     fs::{self, File},
+    io::BufReader,
     path::Path,
     sync::Mutex,
 };
@@ -31,9 +38,10 @@ use nara_core::{
     vfs::{AssetPath, AssetSource},
 };
 
-use crate::{AssetProductRef, ImportedProductId, source::asset_product_path};
+use crate::{AssetProductRef, AssetSourcePath, ImportedProductId, source::asset_product_path};
 
 mod manifest;
+mod paths;
 #[cfg(not(target_family = "wasm"))]
 mod write;
 mod zstd_decode;
@@ -41,7 +49,9 @@ mod zstd_decode;
 pub use crate::NpakEntryKind;
 pub use manifest::*;
 #[cfg(not(target_family = "wasm"))]
-pub use write::{NpakInput, encode_npak, write_npak};
+pub use write::{
+    NpakInput, encode_npak, encode_npak_with_paths, write_npak, write_npak_with_paths,
+};
 
 pub const NPAK_VERSION: u16 = 1;
 pub const MAX_NPAK_ENTRIES: usize = 262_144;
@@ -127,6 +137,14 @@ pub enum NpakError {
     },
     #[error("NPAK contains duplicate product '{0}'")]
     DuplicateProduct(AssetProductRef),
+    #[error("invalid NPAK path index: {0}")]
+    InvalidPathIndex(&'static str),
+    #[error("invalid NPAK path index row {index}: {reason}")]
+    InvalidPath { index: usize, reason: &'static str },
+    #[error("NPAK contains duplicate source path '{0}'")]
+    DuplicatePath(AssetSourcePath),
+    #[error("NPAK source path '{path}' refers to missing primary product '{id}'")]
+    MissingPathTarget { path: AssetSourcePath, id: AssetId },
     #[error("NPAK product '{reference}' exceeds the {MAX_NPAK_ENTRY_BYTES}-byte limit")]
     EntryTooLarge { reference: AssetProductRef },
     #[error("NPAK does not contain product '{0}'")]
@@ -167,11 +185,12 @@ pub enum NpakError {
     NonEmptyOutput,
 }
 
-/// An archive with an eagerly checked TOC and independently readable asset blocks.
+/// An archive with an eagerly checked directory and independently readable asset blocks.
 ///
 /// Its [`AssetSource`] view exposes every product on a canonical flat virtual path.
 pub struct NpakArchive {
     entries: Vec<NpakEntry>,
+    paths: Vec<(AssetSourcePath, AssetId)>,
     backing: Backing,
 }
 
@@ -186,6 +205,7 @@ impl fmt::Debug for NpakArchive {
         formatter
             .debug_struct("NpakArchive")
             .field("entry_count", &self.entries.len())
+            .field("path_count", &self.paths.len())
             .finish_non_exhaustive()
     }
 }
@@ -216,9 +236,12 @@ impl NpakArchive {
             );
         }
         file.seek(SeekFrom::Start(0))?;
-        let entries = read_toc(&mut file, metadata.len())?;
+        let mut reader = BufReader::new(&mut file);
+        let (entries, path_bytes) = read_toc(&mut reader, metadata.len())?;
+        let paths = paths::read(&mut reader, path_bytes, &entries, true)?;
         Ok(Self {
             entries,
+            paths,
             backing: Backing::File(Mutex::new(file)),
         })
     }
@@ -226,9 +249,12 @@ impl NpakArchive {
     /// Opens a shared immutable memory buffer with the same validation as a file.
     pub fn from_bytes(bytes: impl Into<Arc<[u8]>>) -> Result<Self, NpakError> {
         let bytes = bytes.into();
-        let entries = read_toc(&mut Cursor::new(bytes.as_ref()), bytes.len() as u64)?;
+        let mut reader = Cursor::new(bytes.as_ref());
+        let (entries, path_bytes) = read_toc(&mut reader, bytes.len() as u64)?;
+        let paths = paths::read(&mut reader, path_bytes, &entries, true)?;
         Ok(Self {
             entries,
+            paths,
             backing: Backing::Memory(bytes),
         })
     }
@@ -237,6 +263,20 @@ impl NpakArchive {
     #[must_use]
     pub fn entries(&self) -> &[NpakEntry] {
         &self.entries
+    }
+
+    /// Resolves an exact source path in the archive's logical namespace to its primary asset ID.
+    #[must_use]
+    pub fn resolve_path(&self, path: &AssetSourcePath) -> Option<AssetId> {
+        self.resolve_path_str(path.as_str())
+    }
+
+    pub(crate) fn resolve_path_str(&self, path: &str) -> Option<AssetId> {
+        let index = self
+            .paths
+            .binary_search_by(|(key, _)| key.as_str().cmp(path))
+            .ok()?;
+        Some(self.paths[index].1)
     }
 
     /// Finds the primary product for a source asset.
@@ -358,8 +398,15 @@ pub(crate) fn staged_entries(bytes: &[u8], count: usize) -> Result<Vec<NpakEntry
             "entry count differs from the build manifest",
         ));
     }
-    read_toc(&mut Cursor::new(bytes), bytes.len() as u64)
+    let mut reader = Cursor::new(bytes);
+    let (entries, path_bytes) = read_toc(&mut reader, bytes.len() as u64)?;
+    paths::read(&mut reader, path_bytes, &entries, false)?;
+    Ok(entries)
 }
+
+/// Staged readers validate and discard path rows while retaining at most two path strings.
+#[cfg(feature = "runtime")]
+pub(crate) const STAGED_DIRECTORY_SCRATCH_BYTES: usize = 2 * paths::MAX_PATH_BYTES;
 
 #[cfg(feature = "runtime")]
 pub(crate) fn decode_staged(bytes: &[u8], entry: &NpakEntry) -> Result<Vec<u8>, NpakError> {
@@ -442,7 +489,7 @@ impl NpakArchive {
     }
 }
 
-fn read_toc(reader: &mut (impl Read + Seek), len: u64) -> Result<Vec<NpakEntry>, NpakError> {
+fn read_toc(reader: &mut (impl Read + Seek), len: u64) -> Result<(Vec<NpakEntry>, u64), NpakError> {
     let header = read_array::<HEADER_BYTES>(reader)?;
     if &header[..4] != MAGIC {
         return Err(NpakError::InvalidHeader("incorrect magic"));
@@ -457,21 +504,21 @@ fn read_toc(reader: &mut (impl Read + Seek), len: u64) -> Result<Vec<NpakEntry>,
     }
     let toc_offset = u64::from_le_bytes(field(&header, 10));
     let toc_len = u64::from_le_bytes(field(&header, 18));
+    let path_bytes = toc_len.saturating_sub((count * TOC_ROW_BYTES) as u64);
     if toc_offset < HEADER_BYTES as u64
-        || toc_len != (count * TOC_ROW_BYTES) as u64
+        || !(paths::COUNT_BYTES..=paths::MAX_INDEX_BYTES).contains(&path_bytes)
         || toc_offset.checked_add(toc_len) != Some(len)
     {
         return Err(NpakError::InvalidHeader("incorrect directory extent"));
     }
 
     reader.seek(SeekFrom::Start(toc_offset))?;
-    let mut reader = BufReader::new(reader.take(toc_len));
     let mut entries = Vec::new();
     entries.try_reserve_exact(count)?;
     let mut next_offset = HEADER_BYTES as u64;
     let mut previous_key = None;
     for index in 0..count {
-        let row = read_array::<TOC_ROW_BYTES>(&mut reader)?;
+        let row = read_array::<TOC_ROW_BYTES>(reader)?;
         let invalid = |reason| NpakError::InvalidEntry { index, reason };
         let key = field(&row, 0);
         let reference =
@@ -514,7 +561,7 @@ fn read_toc(reader: &mut (impl Read + Seek), len: u64) -> Result<Vec<NpakEntry>,
     if next_offset != toc_offset {
         return Err(NpakError::InvalidHeader("unused bytes in the data region"));
     }
-    Ok(entries)
+    Ok((entries, path_bytes))
 }
 
 fn read_array<const LEN: usize>(reader: &mut impl Read) -> io::Result<[u8; LEN]> {

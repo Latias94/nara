@@ -18,6 +18,6 @@ thiserror.workspace = true
 
 [features]
 authoring = ["dep:ron", "dep:serde", "nara_reflect/serde"]
-cooked = ["dep:blake3", "nara_reflect/postcard"]
+cooked = ["dep:blake3", "dep:serde", "nara_reflect/postcard"]
 cook = ["authoring", "cooked", "nara_asset/authoring"]
 runtime = ["cooked", "dep:bevy_ecs", "dep:nara_app", "nara_asset/runtime", "nara_asset/cooked"]

@@ -9,10 +9,10 @@ use symphonia::{
         io::{MediaSource, MediaSourceStream},
         units::Timestamp,
     },
-    default::{get_codecs, get_probe},
+    default::get_probe,
 };
-#[cfg(not(target_family = "wasm"))]
-use symphonia_opus::OpusDecoder;
+
+use crate::codec::{audio_decoder, decode_packet, first_playable_timestamp};
 
 use super::{AudioStreamError, AudioStreamFormat};
 
@@ -73,36 +73,17 @@ impl StreamDecoder {
             .map(|channels| channels.count())
             .filter(|&channels| matches!(channels, 1 | 2))
             .ok_or_else(|| decode_error("expected mono or stereo audio"))?;
-        let (codec, decoder): (_, Box<dyn AudioDecoder>) = match params.codec {
-            CODEC_ID_VORBIS => (
-                AudioStreamFormat::Vorbis,
-                get_codecs()
-                    .make_audio_decoder(params, &Default::default())
-                    .map_err(decode_error)?,
-            ),
-            #[cfg(not(target_family = "wasm"))]
-            CODEC_ID_OPUS => {
-                if params.extra_data.as_deref().and_then(|head| head.get(18)) != Some(&0) {
-                    return Err(decode_error("expected Ogg Opus channel mapping family 0"));
-                }
-                (
-                    AudioStreamFormat::Opus,
-                    Box::new(
-                        OpusDecoder::try_new(params, &Default::default()).map_err(decode_error)?,
-                    ),
-                )
-            }
-            #[cfg(target_family = "wasm")]
-            CODEC_ID_OPUS => return Err(decode_error("Opus streaming requires a native host")),
+        let codec = match params.codec {
+            CODEC_ID_VORBIS => AudioStreamFormat::Vorbis,
+            CODEC_ID_OPUS => AudioStreamFormat::Opus,
             _ => return Err(decode_error("expected Ogg Vorbis or Ogg Opus")),
         };
+        let decoder = audio_decoder(params).map_err(decode_error)?;
 
         let start_timestamp = track.start_ts.get();
         // Symphonia's Ogg reader reports the final granule, which includes Opus pre-skip.
         // For Vorbis, delay describes the first lapped packet, including negative timestamps.
-        let first_playable_timestamp = start_timestamp
-            .checked_add(i64::from(track.delay.unwrap_or(0)))
-            .ok_or_else(|| decode_error("invalid first audio timestamp"))?;
+        let first_playable_timestamp = first_playable_timestamp(track).map_err(decode_error)?;
         let end_timestamp = track
             .num_frames
             .and_then(|granule| i64::try_from(granule).ok())
@@ -149,59 +130,39 @@ impl StreamDecoder {
             if packet.track_id != self.track_id {
                 return Err(decode_error("unexpected Ogg track"));
             }
-            let opus = self.info.format == AudioStreamFormat::Opus;
-            if opus && packet.data.is_empty() {
-                return Err(decode_error("empty Opus packet"));
-            }
-            let audio = self.decoder.decode(&packet).map_err(decode_error)?;
+            let (audio, playable) = decode_packet(
+                self.decoder.as_mut(),
+                &packet,
+                Some(self.first_playable_timestamp),
+            )
+            .map_err(decode_error)?;
             if audio.spec().rate() != self.info.sample_rate || audio.num_planes() != channels {
                 return Err(decode_error("audio format changed during decoding"));
             }
             if audio.frames() > MAX_PACKET_FRAMES {
                 return Err(decode_error("audio packet exceeds the PCM window"));
             }
-            audio.copy_to_vec_interleaved(&mut self.samples);
-            let samples = if opus {
-                // The Vorbis decoder applies packet trims itself. The Opus decoder leaves
-                // the demuxer's pre-skip and end trim to the caller.
-                let sample_count = |frames| {
-                    usize::try_from(frames)
-                        .ok()
-                        .and_then(|frames| frames.checked_mul(channels))
-                };
-                let start = sample_count(packet.trim_start.get());
-                let end = sample_count(packet.trim_end.get())
-                    .and_then(|trim| self.samples.len().checked_sub(trim));
-                start
-                    .zip(end)
-                    .and_then(|(start, end)| self.samples.get(start..end))
-                    .ok_or_else(|| decode_error("invalid Opus packet trim"))?
-            } else {
-                self.samples.as_slice()
-            };
-            let timestamp = packet.pts.saturating_add(packet.trim_start).get();
-            let skipped = self
-                .first_playable_timestamp
-                .saturating_sub(timestamp)
-                .max(0) as usize;
-            if skipped >= samples.len() / channels {
+            if playable.is_empty() {
                 continue;
             }
-            let samples = &samples[skipped * channels..];
-            if samples.iter().any(|sample| !sample.is_finite()) {
+            audio
+                .slice(playable)
+                .copy_to_vec_interleaved(&mut self.samples);
+            if self.samples.iter().any(|sample| !sample.is_finite()) {
                 return Err(decode_error("audio stream contains non-finite samples"));
             }
             let frames = if channels == 1 {
-                samples
+                self.samples
                     .iter()
                     .map(|&sample| Frame::from_mono(sample))
                     .collect()
             } else {
-                samples
+                self.samples
                     .chunks_exact(2)
                     .map(|pair| Frame::new(pair[0], pair[1]))
                     .collect()
             };
+            let timestamp = packet.pts.saturating_add(packet.trim_start).get();
             let start = usize::try_from(
                 timestamp
                     .saturating_sub(self.first_playable_timestamp)

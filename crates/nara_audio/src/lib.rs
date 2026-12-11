@@ -7,13 +7,15 @@
 //! callback owns the playback clock when hardware is active.
 //!
 //! With [`AssetPlugin`](nara_asset::AssetPlugin), [`AudioPlugin`] registers a loader for source
-//! WAV, Ogg Vorbis and cooked NAUD clips, and a loader for NAMX mixes. [`AudioClipSource`] resolves a stable clip ID into
-//! an ECS player with the same transport as a player created in code. Spatial audio reads
-//! propagated scene transforms. 2D playback also supports [`AudioPosition2d`] as a fallback.
+//! PCM WAV, Ogg Vorbis, Ogg Opus, and cooked NAUD clips and a loader for NAMX mixes.
+//! [`AudioClipSource`] resolves a stable clip ID into an ECS player with the same transport as
+//! a player created in code. Spatial audio reads propagated scene transforms. 2D playback also
+//! supports [`AudioPosition2d`] as a fallback.
 //! Static clips and mixer buses share the same implementation for desktop and Web Audio output.
 
 mod backend;
 mod clip;
+mod codec;
 mod dsp;
 mod handoff;
 mod mix_asset;
@@ -65,3 +67,24 @@ pub use stream::{
     AudioStream, AudioStreamError, AudioStreamFormat, AudioStreamOptions, AudioStreamPlayback,
     AudioStreamPlayer, AudioStreamSettings, StreamPlayback,
 };
+
+/// Common imports for clip and stream playback, mixing, spatial audio, and audio authoring.
+pub mod prelude {
+    pub use crate::{
+        AttenuationModel, AudioAttenuation, AudioBusId, AudioBusMeter, AudioBusSettings, AudioClip,
+        AudioClipBank, AudioClipError, AudioClipSource, AudioClockMode, AudioCodec, AudioCone3d,
+        AudioDopplerSettings, AudioError, AudioFinished, AudioListener, AudioListener3d,
+        AudioMixAsset, AudioMixer, AudioOcclusion, AudioOcclusion3d, AudioPlayback, AudioPlayer,
+        AudioPlugin, AudioPosition2d, AudioReverbZone3d, AudioSendId, AudioStream,
+        AudioStreamError, AudioStreamFormat, AudioStreamOptions, AudioStreamPlayback,
+        AudioStreamPlayer, AudioStreamSettings, AudioVelocity3d, BusDucking, BusEffectConfig,
+        LookaheadLimiterSettings, OneShot, OneShotOptions, PlaybackState, ReverbSendConfig,
+        SpatialAudio, SpatialAudio3d, StreamPlayback,
+    };
+    #[cfg(feature = "authoring")]
+    pub use crate::{
+        AudioMixSource, cook_audio, register_audio_importer, register_audio_mix_importer,
+    };
+    #[cfg(feature = "cooked")]
+    pub use crate::{cooked_audio_codec, cooked_audio_fits_static_limit, validate_cooked_audio};
+}

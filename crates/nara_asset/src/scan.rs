@@ -18,6 +18,9 @@ use crate::{
     source::{ReadMetaError, SourceDirectory, read_meta},
 };
 
+mod ignore;
+use ignore::IgnoreRules;
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum AssetScanMode {
     /// Reports missing sidecars without changing the project.
@@ -25,6 +28,13 @@ pub enum AssetScanMode {
     ReadOnly,
     /// Creates missing sidecars in a trusted project.
     Discover,
+}
+
+/// Additional settings shared by discovery and read-only scans.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AssetScanOptions {
+    /// Extra ignore rules with the same syntax as a project-root `.naraignore`.
+    pub ignore_patterns: Vec<String>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -39,6 +49,12 @@ pub enum AssetScanError {
     },
     #[error("invalid asset entry '{}': {reason}", path.display())]
     InvalidEntry { path: PathBuf, reason: &'static str },
+    #[error("invalid asset scan ignore pattern '{pattern}': {source}")]
+    InvalidIgnorePattern {
+        pattern: String,
+        #[source]
+        source: io::Error,
+    },
     #[error("asset '{path}' is missing its '.meta' sidecar")]
     MissingSidecar { path: AssetSourcePath },
     #[error(
@@ -80,7 +96,14 @@ impl ProjectAssetDatabase {
     ///
     /// Paths use their exact UTF-8 spelling relative to `project_root`. Missing directories are
     /// empty. Dot-prefixed entries are ignored during traversal and cannot be named as a root.
-    /// Links and special files are rejected. Other regular files are sources or `.meta` sidecars.
+    /// Optional `.naraignore` files at the project root and each selected asset root exclude
+    /// matching sources, their sidecars, and matching directory trees.
+    ///
+    /// Ignore files are UTF-8. Each trimmed line is a rule, a blank line, or a comment starting
+    /// with `#`. Bare filenames and directory names such as `Thumbs.db` and `raw/` match at any
+    /// depth below the rule's origin. Names with an interior `/` are relative to that origin.
+    /// Names match exact case. Extension globs such as `*.blend` ignore ASCII case.
+    /// Included links and special files are rejected.
     ///
     /// Returns the first error without a partial database. Discovery checks the inventory and
     /// all existing sidecars before writing. Each creation publishes a complete file without
@@ -95,6 +118,22 @@ impl ProjectAssetDatabase {
         Self::scan_with_importers(project_root, roots, mode, &ImporterRegistry::default())
     }
 
+    /// Scans with additional ignore patterns. See [`Self::scan`] for the rule syntax.
+    pub fn scan_with_options(
+        project_root: impl AsRef<Path>,
+        roots: &[AssetSourcePath],
+        mode: AssetScanMode,
+        options: &AssetScanOptions,
+    ) -> Result<Self, AssetScanError> {
+        Self::scan_with_options_and_importers(
+            project_root,
+            roots,
+            mode,
+            options,
+            &ImporterRegistry::default(),
+        )
+    }
+
     /// Scans a project using the most specific registered or built-in suffix for new sidecars.
     /// Registrations win ties. Existing sidecars keep their declared importer.
     pub fn scan_with_importers(
@@ -103,14 +142,29 @@ impl ProjectAssetDatabase {
         mode: AssetScanMode,
         importers: &ImporterRegistry,
     ) -> Result<Self, AssetScanError> {
+        Self::scan_with_options_and_importers(
+            project_root,
+            roots,
+            mode,
+            &AssetScanOptions::default(),
+            importers,
+        )
+    }
+
+    /// Scans with additional ignore patterns and custom importer registrations.
+    pub fn scan_with_options_and_importers(
+        project_root: impl AsRef<Path>,
+        roots: &[AssetSourcePath],
+        mode: AssetScanMode,
+        options: &AssetScanOptions,
+        importers: &ImporterRegistry,
+    ) -> Result<Self, AssetScanError> {
         let project_root = project_root.as_ref();
         let source = DirAssetSource::new(project_root)
             .map_err(|error| io_error("open project directory", project_root, error))?;
-        let mut repair_root = (mode == AssetScanMode::Discover)
-            .then(|| SourceDirectory::open_root(source.root()))
-            .transpose()
+        let mut project = SourceDirectory::open_root(source.root())
             .map_err(|error| io_error("open project directory", project_root, error))?;
-        let files = inventory(&source, roots, Err)?.files;
+        let files = inventory(&source, &project, roots, options, Err)?.files;
         let mut database = Self::default();
         let mut missing = Vec::new();
 
@@ -125,12 +179,12 @@ impl ProjectAssetDatabase {
             }
         }
 
-        let Some(ref mut repair_root) = repair_root else {
+        if mode == AssetScanMode::ReadOnly {
             return match missing.into_iter().next() {
                 Some((path, _)) => Err(AssetScanError::MissingSidecar { path }),
                 None => Ok(database),
             };
-        };
+        }
 
         let discoveries = missing
             .into_iter()
@@ -152,7 +206,7 @@ impl ProjectAssetDatabase {
         for (path, sidecar, importer) in discoveries {
             discover_sidecar(
                 &source,
-                repair_root,
+                &mut project,
                 &mut database,
                 path,
                 &sidecar,
@@ -168,12 +222,23 @@ impl ProjectAssetDatabase {
         source: &DirAssetSource,
         roots: &[AssetSourcePath],
     ) -> Result<AssetScanReport, AssetScanError> {
+        Self::scan_read_only_with_options(source, roots, &AssetScanOptions::default())
+    }
+
+    /// Collects rejected entries without writing, with additional ignore patterns.
+    pub fn scan_read_only_with_options(
+        source: &DirAssetSource,
+        roots: &[AssetSourcePath],
+        options: &AssetScanOptions,
+    ) -> Result<AssetScanReport, AssetScanError> {
+        let project = SourceDirectory::open_root(source.root())
+            .map_err(|error| io_error("open project directory", source.root(), error))?;
         let mut result = AssetScanReport::default();
         let mut report = |error| {
             result.errors.push(error);
             Ok(())
         };
-        let inventory = inventory(source, roots, &mut report)?;
+        let inventory = inventory(source, &project, roots, options, &mut report)?;
         report_orphans(&inventory.files, &mut report)?;
 
         let mut ids = BTreeMap::new();
@@ -266,16 +331,21 @@ fn report_orphans(
 
 fn inventory(
     source: &DirAssetSource,
+    project: &SourceDirectory,
     roots: &[AssetSourcePath],
+    options: &AssetScanOptions,
     mut report: impl FnMut(AssetScanError) -> Result<(), AssetScanError>,
 ) -> Result<Inventory, AssetScanError> {
+    let mut ignores = IgnoreRules::new(options)?;
+    ignores.read_file(project, source.root(), None)?;
     let mut pending = BTreeSet::new();
     for root in roots.iter().collect::<BTreeSet<_>>() {
-        match scan_root(source, root) {
-            Ok(true) => {
+        match scan_root(source, project, root, &ignores) {
+            Ok(Some(directory)) => {
+                ignores.read_file(&directory, &native_path(source, root.as_str()), Some(root))?;
                 pending.insert(root.clone());
             }
-            Ok(false) => {}
+            Ok(None) => {}
             Err(error) => report(error)?,
         }
     }
@@ -310,7 +380,25 @@ fn inventory(
                 report(invalid_entry(entry.path(), "expected a UTF-8 filename"))?;
                 continue;
             };
-            let path = match logical_path(format!("{relative}/{name}")) {
+            let metadata = match entry.metadata() {
+                Ok(metadata) => metadata,
+                Err(error) => {
+                    report(io_error("inspect asset entry", entry.path(), error))?;
+                    continue;
+                }
+            };
+            let directory = metadata.is_dir() && !is_link(&metadata);
+            let sidecar = is_sidecar(name);
+            let path = format!("{relative}/{name}");
+            let source_path = if sidecar && !directory {
+                &path[..path.len() - ".meta".len()]
+            } else {
+                path.as_str()
+            };
+            if ignores.matches(source_path, directory) {
+                continue;
+            }
+            let path = match logical_path(path) {
                 Ok(path) => path,
                 Err(error) => {
                     report(error)?;
@@ -332,14 +420,7 @@ fn inventory(
             } else {
                 case_folded.insert(folded, path.clone());
             }
-            let metadata = match entry.metadata() {
-                Ok(metadata) => metadata,
-                Err(error) => {
-                    report(io_error("inspect asset entry", entry.path(), error))?;
-                    continue;
-                }
-            };
-            if is_sidecar(name) {
+            if sidecar {
                 if !name.ends_with(".meta") || !is_regular_file(&metadata) {
                     report(invalid_entry(
                         path.as_str(),
@@ -350,7 +431,7 @@ fn inventory(
                 }
             } else if is_regular_file(&metadata) {
                 inventory.files.insert(path, metadata.len());
-            } else if metadata.is_dir() && !is_link(&metadata) {
+            } else if directory {
                 pending.insert(path);
             } else {
                 report(invalid_entry(
@@ -363,7 +444,12 @@ fn inventory(
     Ok(inventory)
 }
 
-fn scan_root(source: &DirAssetSource, root: &AssetSourcePath) -> Result<bool, AssetScanError> {
+fn scan_root(
+    source: &DirAssetSource,
+    project: &SourceDirectory,
+    root: &AssetSourcePath,
+    ignores: &IgnoreRules<'_>,
+) -> Result<Option<SourceDirectory>, AssetScanError> {
     validate_portable_path(root.as_str())?;
     if root.as_str().split('/').any(|part| part.starts_with('.')) {
         return Err(invalid_entry(
@@ -371,10 +457,14 @@ fn scan_root(source: &DirAssetSource, root: &AssetSourcePath) -> Result<bool, As
             "asset roots must not name hidden directories",
         ));
     }
+    if ignores.matches(root.as_str(), true) {
+        return Ok(None);
+    }
     let mut parent = source.root().to_path_buf();
+    let mut directory = None;
     for name in root.as_str().split('/') {
         let Some(entry) = find_exact_entry(&parent, OsStr::new(name))? else {
-            return Ok(false);
+            return Ok(None);
         };
         parent = entry.path();
         let metadata = entry
@@ -386,8 +476,15 @@ fn scan_root(source: &DirAssetSource, root: &AssetSourcePath) -> Result<bool, As
                 "expected a source directory without links or the reserved '.meta' suffix",
             ));
         }
+        directory = Some(
+            directory
+                .as_ref()
+                .unwrap_or(project)
+                .open_dir(name)
+                .map_err(|error| io_error("open source directory", &parent, error))?,
+        );
     }
-    Ok(true)
+    Ok(directory)
 }
 
 fn discover_sidecar(

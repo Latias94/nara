@@ -3,10 +3,10 @@
 use std::{io, io::Cursor, sync::Arc};
 
 use nara_asset::{
-    AssetProductRef, CUSTOM_TAG_BIT, ImportedProductId,
+    AssetProductRef, AssetSourcePath, CUSTOM_TAG_BIT, ImportedProductId,
     cooked::{
         MAX_NPAK_ENTRY_BYTES, NpakArchive, NpakCompression, NpakEntryKind, NpakError, NpakInput,
-        encode_npak, write_npak,
+        encode_npak, encode_npak_with_paths, write_npak, write_npak_with_paths,
     },
     image::{CookedImageError, ImageAsset, ImageColorSpace, ImageExtent, ImageFormat},
     source::{asset_id_path, asset_product_path, read_asset},
@@ -89,7 +89,7 @@ fn archive_matches_the_fixed_wire_and_sorts_payloads_by_product_key_bytes() {
     assert_eq!(
         &bytes[..33],
         b"NPAK\x01\x00\x04\x00\x00\x00\x21\x00\x00\x00\x00\x00\x00\x00\
-          \x10\x01\x00\x00\x00\x00\x00\x00abcqxyz"
+          \x14\x01\x00\x00\x00\x00\x00\x00abcqxyz"
     );
     let expected = [
         (9u128, 0u128, 14u64, 26u64, 3u64),
@@ -97,8 +97,11 @@ fn archive_matches_the_fixed_wire_and_sorts_payloads_by_product_key_bytes() {
         (9, 256, 11, 30, 2),
         (256, 1, 13, 32, 1),
     ];
-    assert_eq!(bytes.len(), 33 + expected.len() * 68);
-    for (row, (source, product, kind, offset, len)) in bytes[33..].chunks_exact(68).zip(expected) {
+    let path_count_offset = 33 + expected.len() * 68;
+    assert_eq!(&bytes[path_count_offset..], &0u32.to_le_bytes());
+    for (row, (source, product, kind, offset, len)) in
+        bytes[33..path_count_offset].chunks_exact(68).zip(expected)
+    {
         assert_eq!(&row[..16], &source.to_be_bytes());
         assert_eq!(&row[16..32], &product.to_be_bytes());
         assert_eq!(&row[32..40], &kind.to_le_bytes());
@@ -109,6 +112,10 @@ fn archive_matches_the_fixed_wire_and_sorts_payloads_by_product_key_bytes() {
     }
 
     let archive = NpakArchive::from_bytes(bytes).unwrap();
+    assert_eq!(
+        archive.resolve_path(&AssetSourcePath::new("model.obj").unwrap()),
+        None
+    );
     assert_eq!(
         archive
             .entries()
@@ -153,6 +160,136 @@ fn archive_matches_the_fixed_wire_and_sorts_payloads_by_product_key_bytes() {
         encode_npak(&[model_input, mesh_input, mesh_input]),
         Err(NpakError::DuplicateProduct(reference)) if reference == mesh
     ));
+}
+
+#[test]
+fn archive_path_index_is_compact_deterministic_and_keeps_virtual_uuid_paths() {
+    let model = AssetSourcePath::new("model/café.obj").unwrap();
+    let texture = AssetSourcePath::new("texture.png").unwrap();
+    let mut entries = [
+        NpakInput::new(id(9), NpakEntryKind::Raw, b"9", NpakCompression::None),
+        NpakInput::for_product(
+            product(1, 2),
+            NpakEntryKind::Raw,
+            b"2",
+            NpakCompression::None,
+        ),
+        NpakInput::new(id(1), NpakEntryKind::Raw, b"1", NpakCompression::None),
+    ];
+    let mut paths = [(&texture, id(1)), (&model, id(9))];
+    let bytes = encode_npak_with_paths(&entries, &paths).unwrap();
+    entries.reverse();
+    paths.reverse();
+    assert_eq!(bytes, encode_npak_with_paths(&entries, &paths).unwrap());
+
+    let path_index = 26 + 3 + 3 * 68;
+    let path_rows = &bytes[path_index..];
+    let mut expected = vec![2, 0, 0, 0];
+    for (index, path) in [(2u32, &model), (0, &texture)] {
+        let path = path.as_str().as_bytes();
+        expected.extend(index.to_le_bytes());
+        expected.extend((path.len() as u16).to_le_bytes());
+        expected.extend(path);
+    }
+    assert_eq!(path_rows, expected);
+
+    let archive = NpakArchive::from_bytes(bytes.as_slice()).unwrap();
+    assert_eq!(archive.resolve_path(&model), Some(id(9)));
+    assert_eq!(archive.resolve_path(&texture), Some(id(1)));
+    assert_eq!(
+        archive.resolve_path(&AssetSourcePath::new("Texture.png").unwrap()),
+        None
+    );
+    assert_eq!(
+        archive.read(archive.resolve_path(&model).unwrap()).unwrap(),
+        b"9"
+    );
+    assert_eq!(archive.read_product(product(1, 2)).unwrap(), b"2");
+    assert!(!archive.exists(&AssetPath::new(texture.as_str()).unwrap()));
+
+    #[cfg(any(unix, windows))]
+    {
+        use std::io::Write as _;
+        let mut file = tempfile::tempfile().unwrap();
+        file.write_all(&bytes).unwrap();
+        let archive = NpakArchive::from_file(file).unwrap();
+        assert_eq!(archive.resolve_path(&model), Some(id(9)));
+        assert_eq!(archive.resolve_path(&texture), Some(id(1)));
+    }
+}
+
+#[test]
+fn archive_writer_rejects_ambiguous_or_unbound_paths_before_writing() {
+    let entries = [
+        NpakInput::new(id(1), NpakEntryKind::Raw, b"1", NpakCompression::None),
+        NpakInput::for_product(
+            product(2, 1),
+            NpakEntryKind::Raw,
+            b"2",
+            NpakCompression::None,
+        ),
+    ];
+    let path = AssetSourcePath::new("sprite.png").unwrap();
+    let mut output = Cursor::new(Vec::new());
+    assert!(matches!(
+        write_npak_with_paths(&mut output, &entries, &[(&path, id(1)), (&path, id(1))]),
+        Err(NpakError::DuplicatePath(actual)) if actual == path,
+    ));
+    for missing in [id(2), id(3)] {
+        assert!(matches!(
+            write_npak_with_paths(&mut output, &entries, &[(&path, missing)]),
+            Err(NpakError::MissingPathTarget { path: actual, id }) if actual == path && id == missing,
+        ));
+    }
+    let long = AssetSourcePath::new("x".repeat(4097)).unwrap();
+    assert!(matches!(
+        write_npak_with_paths(&mut output, &entries, &[(&long, id(1))]),
+        Err(NpakError::InvalidPath { index: 0, .. }),
+    ));
+    assert!(output.into_inner().is_empty());
+}
+
+#[test]
+fn archive_reader_rejects_missing_or_invalid_path_indexes() {
+    let entries = [
+        NpakInput::new(id(1), NpakEntryKind::Raw, b"a", NpakCompression::None),
+        NpakInput::for_product(
+            product(1, 1),
+            NpakEntryKind::Raw,
+            b"b",
+            NpakCompression::None,
+        ),
+    ];
+    let first = AssetSourcePath::new("ab/z").unwrap();
+    let second = AssetSourcePath::new("cd/z").unwrap();
+    let path_index = 26 + 2 + 2 * 68;
+    let mut old_layout = encode_npak(&entries).unwrap();
+    old_layout.truncate(path_index);
+    old_layout[18..26].copy_from_slice(&(2 * 68u64).to_le_bytes());
+    assert!(NpakArchive::from_bytes(old_layout).is_err());
+
+    let bytes = encode_npak_with_paths(&entries, &[(&first, id(1)), (&second, id(1))]).unwrap();
+    let first_row = path_index + 4;
+    let second_name = first_row + 6 + first.as_str().len() + 6;
+    for (offset, replacement) in [
+        (path_index, 0u32.to_le_bytes().to_vec()),
+        (path_index, u32::MAX.to_le_bytes().to_vec()),
+        (first_row, 1u32.to_le_bytes().to_vec()),
+        (first_row, 2u32.to_le_bytes().to_vec()),
+        (first_row + 4, 0u16.to_le_bytes().to_vec()),
+        (first_row + 4, u16::MAX.to_le_bytes().to_vec()),
+        (first_row + 6, vec![0xff]),
+        (first_row + 6, b"../z".to_vec()),
+        (second_name, b"aa/z".to_vec()),
+        (second_name, b"ab/z".to_vec()),
+    ] {
+        let mut invalid = bytes.clone();
+        invalid[offset..offset + replacement.len()].copy_from_slice(&replacement);
+        assert!(
+            NpakArchive::from_bytes(invalid).is_err(),
+            "invalid field at byte {offset}"
+        );
+    }
 }
 
 #[test]

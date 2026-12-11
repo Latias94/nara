@@ -43,7 +43,7 @@ pub enum AudioStreamFormat {
     Opus,
 }
 
-/// A reusable source of mono or stereo Ogg Vorbis or native Ogg Opus audio.
+/// A reusable source of mono or stereo Ogg Vorbis or Ogg Opus audio.
 ///
 /// Opus uses channel mapping family 0.
 /// Each playback holds a bounded PCM window. Native device playback prefetches on a decoder
@@ -70,19 +70,25 @@ impl AudioStream {
         }))
     }
 
-    /// Opens a cooked NAUD Vorbis product without materializing PCM or copying its payload.
+    /// Opens a cooked NAUD Vorbis or Opus product without materializing PCM or copying its payload.
     pub fn from_cooked(bytes: impl Into<Arc<[u8]>>) -> Result<Self, AudioStreamError> {
         let bytes = bytes.into();
         let (header, _) = parse_cooked_header(&bytes)
             .map_err(|error| AudioStreamError::Decode(error.to_string()))?;
-        if header.codec != AudioCodec::OggVorbis {
-            return Err(AudioStreamError::Decode("expected cooked Vorbis".into()));
-        }
+        let expected_format = match header.codec {
+            AudioCodec::OggVorbis => AudioStreamFormat::Vorbis,
+            AudioCodec::Opus => AudioStreamFormat::Opus,
+            AudioCodec::PcmWav => {
+                return Err(AudioStreamError::Decode(
+                    "expected cooked Vorbis or Opus".into(),
+                ));
+            }
+        };
         let stream = Self::new(StreamSource::Bytes(EncodedBytes {
             bytes,
             offset: NAUD_HEADER_BYTES,
         }))?;
-        if stream.info.format != AudioStreamFormat::Vorbis
+        if stream.info.format != expected_format
             || stream.info.sample_rate != header.sample_rate
             || stream.info.channels != usize::from(header.channels)
             || stream.info.frames as u64 != header.frame_count
@@ -540,8 +546,15 @@ pub(crate) mod test_ogg {
     use symphonia::core::{checksum::Crc32, io::Monitor};
 
     pub(crate) fn fixture() -> Vec<u8> {
-        include_str!("../tests/fixtures/long-tone.ogg.hex")
-            .split_whitespace()
+        hex_bytes(include_str!("../tests/fixtures/long-tone.ogg.hex"))
+    }
+
+    pub(crate) fn opus_fixture() -> Vec<u8> {
+        hex_bytes(include_str!("../tests/fixtures/stereo.opus.hex"))
+    }
+
+    fn hex_bytes(text: &str) -> Vec<u8> {
+        text.split_whitespace()
             .flat_map(|line| {
                 (0..line.len())
                     .step_by(2)

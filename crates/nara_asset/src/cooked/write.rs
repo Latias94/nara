@@ -3,8 +3,10 @@ use std::io::{self, BufWriter, Cursor, Seek, SeekFrom, Write};
 use zstd::zstd_safe;
 
 use super::{
-    AssetId, AssetProductRef, HEADER_BYTES, MAGIC, MAX_NPAK_ENTRIES, MAX_NPAK_ENTRY_BYTES,
-    NPAK_VERSION, NpakCompression, NpakEntry, NpakEntryKind, NpakError, TOC_ROW_BYTES,
+    AssetId, AssetProductRef, AssetSourcePath, HEADER_BYTES, MAGIC, MAX_NPAK_ENTRIES,
+    MAX_NPAK_ENTRY_BYTES, NPAK_VERSION, NpakCompression, NpakEntry, NpakEntryKind, NpakError,
+    TOC_ROW_BYTES,
+    paths::{COUNT_BYTES, MAX_INDEX_BYTES, MAX_PATH_BYTES, ROW_HEADER_BYTES},
     resize_bytes,
 };
 
@@ -48,22 +50,43 @@ impl<'a> NpakInput<'a> {
     }
 }
 
-/// Encodes a deterministic archive to memory.
+/// Encodes a deterministic archive without source paths to memory.
 pub fn encode_npak(entries: &[NpakInput<'_>]) -> Result<Vec<u8>, NpakError> {
+    encode_npak_with_paths(entries, &[])
+}
+
+/// Encodes a deterministic archive with source paths. See [`write_npak_with_paths`].
+pub fn encode_npak_with_paths(
+    entries: &[NpakInput<'_>],
+    paths: &[(&AssetSourcePath, AssetId)],
+) -> Result<Vec<u8>, NpakError> {
     let mut writer = Cursor::new(Vec::new());
-    write_npak(&mut writer, entries)?;
+    write_npak_with_paths(&mut writer, entries, paths)?;
     Ok(writer.into_inner())
 }
 
-/// Streams a deterministic archive into an empty seekable writer.
+/// Streams a deterministic archive without source paths into an empty seekable writer.
+pub fn write_npak(
+    writer: &mut (impl Write + Seek),
+    entries: &[NpakInput<'_>],
+) -> Result<(), NpakError> {
+    write_npak_with_paths(writer, entries, &[])
+}
+
+/// Streams a deterministic archive with an index of source paths into an empty seekable writer.
+///
+/// Paths use exact spelling and must be unique. Each ID must have a primary product in `entries`.
+/// Use paths relative to the configured asset root to support the same logical load paths as
+/// a development mount. Pass an empty slice for a pathless archive.
 ///
 /// Product key order determines both data and directory order. Requested compression is used
 /// when the result fits the codec's limits and shrinks the payload. Raw payloads are written
 /// from their borrowed slices.
 /// Use a staging file when publishing to disk because I/O errors can leave partial output.
-pub fn write_npak(
+pub fn write_npak_with_paths(
     writer: &mut (impl Write + Seek),
     entries: &[NpakInput<'_>],
+    paths: &[(&AssetSourcePath, AssetId)],
 ) -> Result<(), NpakError> {
     let count = entries.len();
     if count > MAX_NPAK_ENTRIES {
@@ -91,6 +114,7 @@ pub fn write_npak(
             return Err(NpakError::DuplicateProduct(pair[0].reference));
         }
     }
+    let paths = index_paths(paths, &sorted)?;
     if writer.seek(SeekFrom::End(0))? != 0 {
         return Err(NpakError::NonEmptyOutput);
     }
@@ -119,8 +143,15 @@ pub fn write_npak(
     for entry in &toc {
         writer.write_all(&encode_row(entry))?;
     }
+    writer.write_all(&(paths.rows.len() as u32).to_le_bytes())?;
+    for (path, product_index) in paths.rows {
+        let bytes = path.as_str().as_bytes();
+        writer.write_all(&product_index.to_le_bytes())?;
+        writer.write_all(&(bytes.len() as u16).to_le_bytes())?;
+        writer.write_all(bytes)?;
+    }
 
-    let toc_len = (count * TOC_ROW_BYTES) as u64;
+    let toc_len = (count * TOC_ROW_BYTES) as u64 + paths.byte_len;
     let mut header = [0; HEADER_BYTES];
     header[..4].copy_from_slice(MAGIC);
     header[4..6].copy_from_slice(&NPAK_VERSION.to_le_bytes());
@@ -131,6 +162,53 @@ pub fn write_npak(
     writer.write_all(&header)?;
     writer.seek(SeekFrom::Start(offset + toc_len))?;
     Ok(())
+}
+
+struct IndexedPaths<'a> {
+    rows: Vec<(&'a AssetSourcePath, u32)>,
+    byte_len: u64,
+}
+
+fn index_paths<'a>(
+    paths: &[(&'a AssetSourcePath, AssetId)],
+    entries: &[&NpakInput<'_>],
+) -> Result<IndexedPaths<'a>, NpakError> {
+    if paths.len() > MAX_NPAK_ENTRIES {
+        return Err(NpakError::InvalidPathIndex("too many paths"));
+    }
+    let mut rows = Vec::new();
+    rows.try_reserve_exact(paths.len())?;
+    let mut byte_len = COUNT_BYTES;
+    for (index, &(path, id)) in paths.iter().enumerate() {
+        let len = path.as_str().len();
+        if len > MAX_PATH_BYTES {
+            return Err(NpakError::InvalidPath {
+                index,
+                reason: "path exceeds the byte limit",
+            });
+        }
+        byte_len += (ROW_HEADER_BYTES + len) as u64;
+        if byte_len > MAX_INDEX_BYTES {
+            return Err(NpakError::InvalidPathIndex(
+                "path index exceeds the byte limit",
+            ));
+        }
+        let key = AssetProductRef::primary(id).to_bytes();
+        let product_index = entries
+            .binary_search_by_key(&key, |entry| entry.reference.to_bytes())
+            .map_err(|_| NpakError::MissingPathTarget {
+                path: path.clone(),
+                id,
+            })?;
+        rows.push((path, product_index as u32));
+    }
+    rows.sort_unstable_by_key(|&(path, _)| path);
+    for pair in rows.windows(2) {
+        if pair[0].0 == pair[1].0 {
+            return Err(NpakError::DuplicatePath(pair[0].0.clone()));
+        }
+    }
+    Ok(IndexedPaths { rows, byte_len })
 }
 
 fn encode_payload<'a>(

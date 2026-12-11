@@ -1,3 +1,8 @@
+use crate::{
+    AudioStream, AudioStreamFormat,
+    stream::test_ogg::{opus_fixture, pages, update_crc},
+};
+
 use super::*;
 
 #[test]
@@ -108,7 +113,7 @@ fn rejects_wav_exceeding_the_decoded_frame_budget() {
 
 #[test]
 fn long_vorbis_is_cookable_and_streamable_beyond_the_static_clip_limit() {
-    use crate::stream::test_ogg::{fixture, pages, update_crc};
+    use crate::stream::test_ogg::fixture;
 
     let fixture = fixture();
     let pages = pages(&fixture);
@@ -204,6 +209,95 @@ fn vorbis_round_trips_and_rejects_missing_or_corrupt_pages() {
     let mut corrupt = ogg;
     corrupt[last_page - 1] ^= 1;
     assert!(cook_audio(&corrupt).is_err());
+}
+
+#[test]
+fn opus_round_trips_with_gapless_frame_count() {
+    let opus = opus_fixture();
+    let cooked = cook_audio(&opus).unwrap();
+    let (header, payload) = parse_cooked_header(&cooked).unwrap();
+    assert_eq!(&cooked[6..8], &3_u16.to_le_bytes());
+    assert_eq!(payload, opus);
+    assert_eq!(cooked_audio_codec(&cooked).unwrap(), AudioCodec::Opus);
+    assert_eq!(validate_cooked_audio(&cooked).unwrap(), AudioCodec::Opus);
+    assert_eq!(
+        AudioClip::validate_cooked(&cooked).unwrap(),
+        AudioCodec::Opus
+    );
+    assert_eq!(header.sample_rate, 48_000);
+    assert_eq!(header.channels, 2);
+    // The EOS granule is 7,992 and the OpusHead pre-skip is 312 samples.
+    assert_eq!(header.frame_count, 7_680);
+
+    let clip = AudioClip::from_cooked(&cooked).unwrap();
+    assert_eq!(clip.0.frames.len(), 7_680);
+    assert!(clip.same_content(&AudioClip::from_bytes(opus).unwrap()));
+    let stream = AudioStream::from_cooked(cooked).unwrap();
+    assert_eq!(stream.format(), AudioStreamFormat::Opus);
+    assert_eq!(stream.sample_rate(), 48_000);
+    assert_eq!(stream.duration(), Duration::from_millis(160));
+    assert_eq!(clip.duration(), stream.duration());
+}
+
+#[test]
+fn opus_pre_skip_can_span_packets() {
+    let mut opus = opus_fixture();
+    let original = AudioClip::from_bytes(&opus).unwrap();
+    let head_len = pages(&opus)[0].len();
+    let head = &mut opus[..head_len];
+    let body = 27 + usize::from(head[26]);
+    let extra_skip = 960_u16;
+    head[body + 10..body + 12].copy_from_slice(&(312 + extra_skip).to_le_bytes());
+    update_crc(head);
+
+    let cooked = cook_audio(&opus).unwrap();
+    let clip = AudioClip::from_cooked(&cooked).unwrap();
+    assert_eq!(
+        &*clip.0.frames,
+        &original.0.frames[usize::from(extra_skip)..]
+    );
+    assert_eq!(clip.duration(), Duration::from_millis(140));
+    assert_eq!(
+        AudioStream::from_cooked(cooked).unwrap().duration(),
+        clip.duration()
+    );
+}
+
+#[test]
+fn opus_validation_rejects_forged_headers_and_malformed_packets() {
+    let mut opus = opus_fixture();
+    let cooked = cook_audio(&opus).unwrap();
+    for (offset, value) in [(6, 1), (8, 0x81), (12, 1), (16, 1)] {
+        let mut mismatched = cooked.clone();
+        mismatched[offset] = value;
+        assert!(matches!(
+            validate_cooked_audio(&mismatched),
+            Err(AudioClipError::InvalidCooked(_))
+        ));
+        assert!(AudioStream::from_cooked(mismatched).is_err());
+    }
+
+    let audio_start = pages(&opus)[..2]
+        .iter()
+        .map(|page| page.len())
+        .sum::<usize>();
+    assert!(cook_audio(&opus[..audio_start]).is_err());
+    assert!(validate_cooked_audio(&cooked[..cooked.len() - 1]).is_err());
+
+    let page = &mut opus[audio_start..];
+    let packet = 27 + usize::from(page[26]);
+    // Two 10 ms frames preserve the packet duration. The first frame's encoded length overruns it.
+    page[packet..packet + 3].copy_from_slice(&[0xf6, 0xff, 0xff]);
+    assert!(cook_audio(&opus).is_err());
+    update_crc(&mut opus[audio_start..]);
+    assert!(matches!(cook_audio(&opus), Err(AudioClipError::Decode(_))));
+
+    let mut corrupted = cooked;
+    corrupted[NAUD_HEADER_BYTES..].copy_from_slice(&opus);
+    assert!(matches!(
+        validate_cooked_audio(&corrupted),
+        Err(AudioClipError::Decode(_))
+    ));
 }
 
 fn wav(format: u16, channels: u16, rate: u32, bits: u16, samples: &[u8]) -> Vec<u8> {

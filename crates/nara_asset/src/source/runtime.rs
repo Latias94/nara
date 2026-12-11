@@ -842,6 +842,10 @@ impl RuntimeAssetBackend for ArchiveBackend {
         RuntimeAssetMode::Cooked
     }
 
+    fn resolve_path(&self, path: &AssetPath) -> Option<AssetId> {
+        self.0.resolve_path_str(path.as_str())
+    }
+
     fn has_product_kind_index(&self) -> bool {
         true
     }

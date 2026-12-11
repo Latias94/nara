@@ -684,11 +684,16 @@ fn no_task_pool_publishes_in_the_next_task_update() {
 fn project_paths_and_archive_entries_produce_the_same_asset() {
     use std::fs;
 
-    use nara_asset::cooked::{NpakArchive, NpakCompression, NpakInput, encode_npak};
+    use nara_asset::{
+        cooked::{NpakArchive, NpakCompression, NpakInput, encode_npak_with_paths},
+        prelude::{AssetPath, AssetSourcePath},
+    };
 
     let directory = tempfile::tempdir().unwrap();
     let root = directory.path().join("assets");
     fs::create_dir(&root).unwrap();
+    fs::write(directory.path().join(".naraignore"), "*.psd\n").unwrap();
+    fs::write(root.join("draft.psd"), b"source art").unwrap();
     let pairs = [
         (MAIN, "hello.txt", b"hello".as_slice()),
         (DEPENDENCY, "world.txt", b" world".as_slice()),
@@ -709,30 +714,47 @@ fn project_paths_and_archive_entries_produce_the_same_asset() {
             NpakCompression::None,
         )
     });
-    let archive = NpakArchive::from_bytes(encode_npak(&entries).unwrap()).unwrap();
-    let (mut source_app, _) =
-        app(RuntimeAssetSource::from_project_dir(directory.path(), "assets").unwrap());
-    let (mut cooked_app, _) = app(RuntimeAssetSource::from_npak_archive(Arc::new(archive)));
-    let by_path = source_app
-        .world_mut()
-        .unwrap()
-        .resource_mut::<AssetServer>()
-        .load_path::<Text>("hello.txt")
-        .unwrap();
-    let by_id =
-        load_asset_sync::<Text>(source_app.world_mut().unwrap(), MAIN.parse().unwrap()).unwrap();
-    let cooked =
-        load_asset_sync::<Text>(cooked_app.world_mut().unwrap(), MAIN.parse().unwrap()).unwrap();
-    assert_eq!(
-        nara_asset::load_dependency_sync(cooked_app.world_mut().unwrap(), MAIN.parse().unwrap())
-            .unwrap(),
-        cooked.id(),
-    );
-    assert_eq!(by_path, by_id);
-    assert_eq!(
-        source_app.world().resource::<Assets<Text>>().get(by_id),
-        cooked_app.world().resource::<Assets<Text>>().get(cooked)
-    );
+    let paths =
+        pairs.map(|(id, name, _)| (AssetSourcePath::new(name).unwrap(), id.parse().unwrap()));
+    let paths = paths.each_ref().map(|(path, id)| (path, *id));
+    let archive =
+        NpakArchive::from_bytes(encode_npak_with_paths(&entries, &paths).unwrap()).unwrap();
+    let id = MAIN.parse().unwrap();
+    for source in [
+        RuntimeAssetSource::from_project_dir(directory.path(), "assets").unwrap(),
+        RuntimeAssetSource::from_npak_archive(Arc::new(archive)),
+    ] {
+        assert_eq!(
+            source
+                .backend()
+                .resolve_path(&AssetPath::new("hello.txt").unwrap()),
+            Some(id)
+        );
+        for unknown in ["Hello.txt", "assets/hello.txt", "draft.psd"] {
+            assert_eq!(
+                source
+                    .backend()
+                    .resolve_path(&AssetPath::new(unknown).unwrap()),
+                None
+            );
+        }
+        let (mut app, _) = app(source);
+        let world = app.world_mut().unwrap();
+        let by_path = world
+            .resource_mut::<AssetServer>()
+            .load_path::<Text>("hello.txt")
+            .unwrap();
+        let by_id = load_asset_sync::<Text>(world, id).unwrap();
+        assert_eq!(by_path, by_id);
+        assert_eq!(
+            nara_asset::load_dependency_sync(world, id).unwrap(),
+            by_id.id()
+        );
+        assert_eq!(
+            app.world().resource::<Assets<Text>>().get(by_id),
+            Some(&Text(b"hello world".to_vec()))
+        );
+    }
 }
 
 #[cfg(all(feature = "authoring", any(unix, windows)))]

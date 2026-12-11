@@ -85,6 +85,19 @@ impl Transform3d {
         self
     }
 
+    /// Rotates local `-Z` toward `target`, preserving translation and scale.
+    /// Returns `None` when [`Self::looking_at`] cannot construct an orientation.
+    #[must_use]
+    pub fn with_looking_at(self, target: Vec3, up: Vec3) -> Option<Self> {
+        Self::looking_at(self.translation, target, up).map(|pose| pose.with_scale(self.scale))
+    }
+
+    /// Rotates local `-Z` toward `target` or returns the current pose for degenerate inputs.
+    #[must_use]
+    pub fn looking_at_target(self, target: Vec3, up: Vec3) -> Self {
+        self.with_looking_at(target, up).unwrap_or(self)
+    }
+
     /// Builds a unit-scale pose with local `-Z` facing `target`, using `up` to set the roll.
     /// Returns `None` for non-finite inputs, a degenerate direction, or an invalid or nearly
     /// parallel up vector.
@@ -394,5 +407,35 @@ impl From<GlobalTransform3d> for Affine3A {
 impl From<&GlobalTransform3d> for Affine3A {
     fn from(transform: &GlobalTransform3d) -> Self {
         transform.0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fluent_look_preserves_translation_and_scale() {
+        let original = Transform3d::from_xyz(2.0, 1.0, 3.0).with_scale(Vec3::new(2.0, 0.5, -3.0));
+        let target = original.translation + Vec3::X;
+        let oriented = original.with_looking_at(target, Vec3::Y).unwrap();
+        assert_eq!(oriented.translation, original.translation);
+        assert_eq!(oriented.scale, original.scale);
+        assert!(oriented.forward().abs_diff_eq(Vec3::X, 1e-6));
+        assert_eq!(original.looking_at_target(target, Vec3::Y), oriented);
+    }
+
+    #[test]
+    fn fluent_look_preserves_the_previous_pose_for_invalid_inputs() {
+        let original =
+            Transform3d::from_rotation(Quat::from_rotation_z(0.5)).with_translation(Vec3::X);
+        for target in [
+            original.translation,
+            original.translation + Vec3::Y,
+            Vec3::NAN,
+        ] {
+            assert_eq!(original.with_looking_at(target, Vec3::Y), None);
+            assert_eq!(original.looking_at_target(target, Vec3::Y), original);
+        }
     }
 }

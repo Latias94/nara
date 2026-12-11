@@ -26,9 +26,10 @@ pub const NAUD_HEADER_BYTES: usize = 24;
 pub enum AudioCodec {
     OggVorbis = 1,
     PcmWav = 2,
+    Opus = 3,
 }
 
-/// A decoded WAV (PCM) or Ogg Vorbis asset with shared, immutable samples.
+/// A decoded PCM WAV, Ogg Vorbis, or Ogg Opus asset with shared, immutable samples.
 #[derive(Clone)]
 pub struct AudioClip(pub(super) StaticSoundData);
 
@@ -49,7 +50,7 @@ impl AudioClip {
         Self::decode(payload, Some(&header))
     }
 
-    /// Validates a cooked static clip without retaining PCM. Long Vorbis products can be
+    /// Validates a cooked static clip without retaining PCM. Long Ogg products can be
     /// opened with [`crate::AudioStream::from_cooked`] instead.
     pub fn validate_cooked(bytes: &[u8]) -> Result<AudioCodec, AudioClipError> {
         let (header, payload) = parse_cooked_header(bytes)?;
@@ -185,6 +186,7 @@ pub(super) fn parse_cooked_header(bytes: &[u8]) -> Result<(AudioMetadata, &[u8])
     let codec = match u16::from_le_bytes([header[6], header[7]]) {
         1 => AudioCodec::OggVorbis,
         2 => AudioCodec::PcmWav,
+        3 => AudioCodec::Opus,
         _ => return Err(AudioClipError::InvalidCooked("unknown codec")),
     };
     let sample_rate =

@@ -13,8 +13,8 @@ use nara_core::AssetId;
 use crate::{
     AssetLeaseRegistry, AssetLoadError, AssetProductRef, NpakEntryKind,
     cooked::{
-        AssetBuildManifest, AssetSegmentDescriptor, NpakEntry, SegmentId, decode_staged,
-        staged_decode_workspace, staged_entries,
+        AssetBuildManifest, AssetSegmentDescriptor, NpakEntry, STAGED_DIRECTORY_SCRATCH_BYTES,
+        SegmentId, decode_staged, staged_decode_workspace, staged_entries,
     },
 };
 
@@ -729,7 +729,8 @@ impl SegmentedAssetBackend {
         let config = self.0.budgets.config;
         let window = len.min(64 * 1024).min(config.transfer_bytes.max(1));
         let transfer = self.0.budgets.reserve(SegmentMemory::Transfer, window)?;
-        let metadata = descriptor.product_count as usize * std::mem::size_of::<NpakEntry>() + 8192;
+        let metadata = descriptor.product_count as usize * std::mem::size_of::<NpakEntry>()
+            + STAGED_DIRECTORY_SCRATCH_BYTES;
         let input = self
             .0
             .budgets

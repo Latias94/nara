@@ -1,6 +1,6 @@
 use std::{
     any::{Any, TypeId},
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, btree_map::Entry},
 };
 
 use bevy_ecs::{
@@ -77,82 +77,119 @@ pub struct DataTableReloaded {
 }
 
 /// Discovers resident tables by their ID and retains the last accepted revision of each handle.
+///
+/// Use [`Self::register_typed`] with a table ID and an optional handle from the asset server.
+/// It accepts registrations before publication. [`Self::typed`] becomes available after
+/// `DataTablePlugin` accepts the first revision and follows subsequent accepted revisions.
+///
 /// The first resident handle for an ID stays selected until removal. If multiple handles first
-/// become resident together, the lowest ID wins. Table IDs are stable within a slot generation.
+/// become resident together, the lowest ID wins, unless an explicit handle was registered.
+/// Table IDs are stable within a slot generation.
 #[derive(Default, Resource)]
 pub struct DataTableRegistry {
     tables: BTreeMap<String, Registration>,
+    dirty: bool,
 }
 
 type ErasedTable = Box<dyn Any + Send + Sync>;
 type DecodeTable = fn(&DataTableAsset) -> Result<ErasedTable, DataTableError>;
 
-struct TypedView {
-    decode: DecodeTable,
-    value: ErasedTable,
+#[derive(Default)]
+struct Registration {
+    target: Option<Handle<DataTableAsset>>,
+    observed: Option<(Handle<DataTableAsset>, AssetSlotRevision)>,
+    decoders: BTreeMap<TypeId, DecodeTable>,
+    resident: Option<ResidentTable>,
+    error: Option<DataTableError>,
 }
 
-struct Registration {
+struct ResidentTable {
     handle: Handle<DataTableAsset>,
     table: DataTableAsset,
     revision: AssetSlotRevision,
-    observed: AssetSlotRevision,
-    views: BTreeMap<TypeId, TypedView>,
-    error: Option<DataTableError>,
+    views: BTreeMap<TypeId, ErasedTable>,
 }
 
 impl DataTableRegistry {
     #[must_use]
     pub fn handle(&self, table_id: &str) -> Option<Handle<DataTableAsset>> {
-        self.tables.get(table_id).map(|entry| entry.handle)
+        Some(self.tables.get(table_id)?.resident.as_ref()?.handle)
     }
 
     /// Returns the table revision consistent with the registry's typed views.
     #[must_use]
     pub fn table(&self, table_id: &str) -> Option<&DataTableAsset> {
-        self.tables.get(table_id).map(|entry| &entry.table)
+        Some(&self.tables.get(table_id)?.resident.as_ref()?.table)
     }
 
     #[must_use]
     pub fn revision(&self, table_id: &str) -> Option<&AssetSlotRevision> {
-        self.tables.get(table_id).map(|entry| &entry.revision)
+        Some(&self.tables.get(table_id)?.resident.as_ref()?.revision)
     }
 
-    /// The latest rejection by the registry. Byte decode failures are reported by `AssetStates`.
+    /// The latest rejection by the registry, including a failed first publication.
+    /// Byte decode failures are reported by `AssetStates`.
     #[must_use]
     pub fn last_reload_error(&self, table_id: &str) -> Option<&DataTableError> {
         self.tables.get(table_id)?.error.as_ref()
     }
 
-    /// Validates and subscribes a typed view of a resident table to future reloads.
-    pub fn register_typed<K, R>(&mut self, table_id: &str) -> Result<(), DataTableError>
+    /// Subscribes a typed view, including before the first asset publication.
+    /// Pass `None` to discover the table by its authored ID, or a handle to follow that slot.
+    /// The asset must declare `table_id`. Each ID follows one slot shared by its typed views.
+    /// An accepted table is decoded immediately. Otherwise [`Self::typed`] returns `None`
+    /// until the registry accepts a revision that all subscribed views can decode.
+    pub fn register_typed<K, R>(
+        &mut self,
+        table_id: &str,
+        target: impl Into<Option<Handle<DataTableAsset>>>,
+    ) -> Result<(), DataTableError>
     where
         K: TableKeyType + Send + Sync + 'static,
         R: TableRow + Send + Sync + 'static,
     {
-        let entry = self
-            .tables
-            .get_mut(table_id)
-            .ok_or_else(|| DataTableError::UnknownTable(table_id.to_owned()))?;
-        if let std::collections::btree_map::Entry::Vacant(view) =
-            entry.views.entry(TypeId::of::<TypedDataTable<K, R>>())
+        if table_id.is_empty() {
+            return Err(DataTableError::EmptyTableId);
+        }
+        let target = target.into();
+        if let Some(handle) = target
+            && let Some((id, _)) = self.tables.iter().find(|(id, entry)| {
+                id.as_str() != table_id && entry.selected_handle() == Some(handle)
+            })
         {
-            let decode: DecodeTable = |table| Ok(Box::new(TypedDataTable::<K, R>::decode(table)?));
-            view.insert(TypedView {
-                decode,
-                value: decode(&entry.table)?,
+            return Err(DataTableError::TableIdMismatch {
+                expected: id.clone(),
+                actual: table_id.to_owned(),
             });
+        }
+        let entry = self.tables.entry(table_id.to_owned()).or_default();
+        if let Some(handle) = target {
+            if entry.target.is_some_and(|current| current != handle) {
+                return Err(DataTableError::TableHandleConflict(table_id.to_owned()));
+            }
+            if entry
+                .selected_handle()
+                .is_some_and(|current| current != handle)
+            {
+                entry.clear_slot();
+            }
+        }
+        self.dirty |= entry.add_view::<K, R>()?;
+        if target.is_some() && target != entry.target {
+            entry.target = target;
+            self.dirty = true;
         }
         Ok(())
     }
 
     #[must_use]
     pub fn typed<K: 'static, R: 'static>(&self, table_id: &str) -> Option<&TypedDataTable<K, R>> {
-        let entry = self.tables.get(table_id)?;
-        entry
+        self.tables
+            .get(table_id)?
+            .resident
+            .as_ref()?
             .views
             .get(&TypeId::of::<TypedDataTable<K, R>>())?
-            .value
             .downcast_ref()
     }
 
@@ -161,40 +198,36 @@ impl DataTableRegistry {
         assets: &Assets<DataTableAsset>,
         messages: &mut MessageWriter<DataTableReloaded>,
     ) {
-        self.tables.retain(|table_id, entry| {
-            let Some(candidate) = assets.get(entry.handle) else {
-                return false;
+        self.dirty = false;
+        for (table_id, entry) in &mut self.tables {
+            let Some(handle) = entry.selected_handle() else {
+                continue;
             };
-            let revision = assets.slot_revision(entry.handle);
-            if !entry.observed.same_generation(&revision) {
-                return false;
+            let revision = assets.slot_revision(handle);
+            if let Some(candidate) = assets.get(handle)
+                && (entry.target.is_some() || entry.is_generation(handle, &revision))
+            {
+                entry.observe(table_id, handle, candidate, revision, messages);
+            } else {
+                entry.clear_slot();
             }
-            if revision != entry.observed {
-                entry.observed = revision;
-                match entry.accept(table_id, candidate) {
-                    Ok(()) => {
-                        entry.error = None;
-                        messages.write(DataTableReloaded {
-                            handle: entry.handle,
-                            table_id: table_id.clone(),
-                            revision: entry.revision.clone(),
-                        });
-                    }
-                    Err(error) => entry.error = Some(error),
-                }
-            }
-            true
-        });
+        }
 
         let registered: BTreeSet<_> = self
             .tables
             .values()
-            .map(|entry| entry.handle.id())
+            .filter_map(|entry| entry.selected_handle().map(Handle::id))
             .collect();
         let mut new = BTreeMap::<&str, (Handle<DataTableAsset>, &DataTableAsset)>::new();
         for (handle, table) in assets.iter() {
             let id = table.table_id();
-            if registered.contains(&handle.id()) || self.tables.contains_key(id) {
+            if registered.contains(&handle.id())
+                || self
+                    .tables
+                    .get(id)
+                    .and_then(Registration::selected_handle)
+                    .is_some()
+            {
                 continue;
             }
             let candidate = new.entry(id).or_insert((handle, table));
@@ -203,41 +236,104 @@ impl DataTableRegistry {
             }
         }
         for (id, (handle, table)) in new {
-            let revision = assets.slot_revision(handle);
-            self.tables.insert(
-                id.to_owned(),
-                Registration {
-                    handle,
-                    table: table.clone(),
-                    observed: revision.clone(),
-                    revision,
-                    views: BTreeMap::new(),
-                    error: None,
-                },
-            );
+            let entry = self.tables.entry(id.to_owned()).or_default();
+            entry.observe(id, handle, table, assets.slot_revision(handle), messages);
         }
+        self.tables
+            .retain(|_, entry| entry.selected_handle().is_some() || !entry.decoders.is_empty());
     }
 }
 
 impl Registration {
-    fn accept(&mut self, table_id: &str, candidate: &DataTableAsset) -> Result<(), DataTableError> {
+    fn add_view<K, R>(&mut self) -> Result<bool, DataTableError>
+    where
+        K: TableKeyType + Send + Sync + 'static,
+        R: TableRow + Send + Sync + 'static,
+    {
+        let id = TypeId::of::<TypedDataTable<K, R>>();
+        let Entry::Vacant(entry) = self.decoders.entry(id) else {
+            return Ok(false);
+        };
+        let decode: DecodeTable = |table| Ok(Box::new(TypedDataTable::<K, R>::decode(table)?));
+        if let Some(resident) = &mut self.resident {
+            resident.views.insert(id, decode(&resident.table)?);
+        }
+        entry.insert(decode);
+        Ok(true)
+    }
+
+    fn selected_handle(&self) -> Option<Handle<DataTableAsset>> {
+        self.target
+            .or_else(|| self.observed.as_ref().map(|(handle, _)| *handle))
+    }
+
+    fn is_generation(&self, handle: Handle<DataTableAsset>, revision: &AssetSlotRevision) -> bool {
+        self.observed.as_ref().is_some_and(|(previous, observed)| {
+            *previous == handle && observed.same_generation(revision)
+        })
+    }
+
+    fn clear_slot(&mut self) {
+        self.observed = None;
+        self.resident = None;
+        self.error = None;
+    }
+
+    fn observe(
+        &mut self,
+        table_id: &str,
+        handle: Handle<DataTableAsset>,
+        candidate: &DataTableAsset,
+        revision: AssetSlotRevision,
+        messages: &mut MessageWriter<DataTableReloaded>,
+    ) {
+        if self
+            .observed
+            .as_ref()
+            .is_some_and(|(previous, observed)| *previous == handle && *observed == revision)
+        {
+            return;
+        }
+        if !self.is_generation(handle, &revision) {
+            self.clear_slot();
+        }
+        self.observed = Some((handle, revision.clone()));
+        match self.decode_views(table_id, candidate) {
+            Ok(views) => {
+                self.error = None;
+                if self.resident.is_some() {
+                    messages.write(DataTableReloaded {
+                        handle,
+                        table_id: table_id.to_owned(),
+                        revision: revision.clone(),
+                    });
+                }
+                self.resident = Some(ResidentTable {
+                    handle,
+                    table: candidate.clone(),
+                    revision,
+                    views,
+                });
+            }
+            Err(error) => self.error = Some(error),
+        }
+    }
+
+    fn decode_views(
+        &self,
+        table_id: &str,
+        candidate: &DataTableAsset,
+    ) -> Result<BTreeMap<TypeId, ErasedTable>, DataTableError> {
         if candidate.table_id() != table_id {
             return Err(DataTableError::TableIdMismatch {
                 expected: table_id.to_owned(),
                 actual: candidate.table_id().to_owned(),
             });
         }
-        let values = self
-            .views
-            .values()
-            .map(|view| (view.decode)(candidate))
-            .collect::<Result<Vec<_>, _>>()?;
-        for (view, value) in self.views.values_mut().zip(values) {
-            view.value = value;
-        }
-        self.table = candidate.clone();
-        self.revision = self.observed.clone();
-        Ok(())
+        self.decoders
+            .iter()
+            .map(|(&id, decode)| Ok((id, decode(candidate)?)))
+            .collect()
     }
 }
 
@@ -273,7 +369,225 @@ fn sync_tables(
     mut registry: ResMut<DataTableRegistry>,
     mut messages: MessageWriter<DataTableReloaded>,
 ) {
-    if assets.is_changed() || events.is_changed() {
+    if registry.dirty || assets.is_changed() || events.is_changed() {
         registry.sync(&assets, &mut messages);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use bevy_ecs::message::{MessageCursor, Messages};
+    use nara_asset::{AssetPlugin, allocate_anonymous_handle};
+    use nara_reflect::ComponentValue;
+
+    use super::*;
+    use crate::table::{TableColumnSchema, TableFieldType, TableRowRef, schema::TableSchema, wire};
+
+    struct Cost(i32);
+
+    impl TableRow for Cost {
+        fn from_row(row: TableRowRef<'_>) -> Result<Self, DataTableError> {
+            Ok(Self(row.decode("cost")?))
+        }
+    }
+
+    struct WideCost(i64);
+
+    impl TableRow for WideCost {
+        fn from_row(row: TableRowRef<'_>) -> Result<Self, DataTableError> {
+            Ok(Self(row.decode("cost")?))
+        }
+    }
+
+    fn table(id: &str, cost: i64) -> DataTableAsset {
+        let column = |name: &str, kind| TableColumnSchema {
+            name: name.to_owned(),
+            kind,
+            required: true,
+            indexed: false,
+            default: None,
+        };
+        let schema = TableSchema::new(
+            id.to_owned(),
+            "id",
+            vec![
+                column("id", TableFieldType::U64),
+                column("cost", TableFieldType::I64),
+            ],
+        )
+        .unwrap();
+        let hash = wire::hash_schema(&schema).unwrap();
+        let rows = vec![vec![ComponentValue::U64(1), ComponentValue::I64(cost)].into_boxed_slice()];
+        DataTableAsset::from_sorted(schema, rows, hash).unwrap()
+    }
+
+    fn publish(app: &mut App, handle: Handle<DataTableAsset>, table: DataTableAsset) {
+        app.world_mut()
+            .unwrap()
+            .resource_mut::<Assets<DataTableAsset>>()
+            .insert(handle, table);
+        app.update_with_delta(Duration::ZERO).unwrap();
+    }
+
+    #[test]
+    fn pending_name_subscriptions_hydrate_together_and_keep_last_good_values() {
+        let mut app = App::new();
+        app.add_plugins((AssetPlugin, DataTablePlugin)).unwrap();
+        let mut registry = app.world_mut().unwrap().resource_mut::<DataTableRegistry>();
+        registry
+            .register_typed::<u32, Cost>("inventory", None)
+            .unwrap();
+        registry
+            .register_typed::<u32, WideCost>("inventory", None)
+            .unwrap();
+        assert!(registry.typed::<u32, Cost>("inventory").is_none());
+        app.update_with_delta(Duration::ZERO).unwrap();
+
+        let handle = allocate_anonymous_handle().unwrap();
+        let too_large = i64::from(i32::MAX) + 1;
+        publish(&mut app, handle, table("inventory", too_large));
+        let registry = app.world().resource::<DataTableRegistry>();
+        assert!(registry.table("inventory").is_none());
+        assert!(registry.typed::<u32, WideCost>("inventory").is_none());
+        assert!(matches!(
+            registry.last_reload_error("inventory"),
+            Some(DataTableError::TypedRow { .. })
+        ));
+
+        publish(&mut app, handle, table("inventory", 4));
+        let registry = app.world().resource::<DataTableRegistry>();
+        assert_eq!(registry.handle("inventory"), Some(handle));
+        assert!(registry.last_reload_error("inventory").is_none());
+        let accepted = registry.revision("inventory").unwrap().clone();
+
+        publish(&mut app, handle, table("inventory", too_large));
+        let registry = app.world().resource::<DataTableRegistry>();
+        assert_eq!(registry.revision("inventory"), Some(&accepted));
+        assert_eq!(
+            registry
+                .typed::<u32, Cost>("inventory")
+                .unwrap()
+                .get(&1)
+                .unwrap()
+                .0,
+            4
+        );
+        assert_eq!(
+            registry
+                .typed::<u32, WideCost>("inventory")
+                .unwrap()
+                .get(&1)
+                .unwrap()
+                .0,
+            4
+        );
+        let mut cursor = MessageCursor::<DataTableReloaded>::default();
+        assert_eq!(
+            cursor
+                .read(app.world().resource::<Messages<DataTableReloaded>>())
+                .count(),
+            0
+        );
+
+        publish(&mut app, handle, table("inventory", 9));
+        let registry = app.world().resource::<DataTableRegistry>();
+        assert_ne!(registry.revision("inventory"), Some(&accepted));
+        assert_eq!(
+            registry
+                .typed::<u32, Cost>("inventory")
+                .unwrap()
+                .get(&1)
+                .unwrap()
+                .0,
+            9
+        );
+        assert_eq!(
+            registry
+                .typed::<u32, WideCost>("inventory")
+                .unwrap()
+                .get(&1)
+                .unwrap()
+                .0,
+            9
+        );
+        assert_eq!(
+            cursor
+                .read(app.world().resource::<Messages<DataTableReloaded>>())
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn pending_explicit_handle_reserves_the_id_and_survives_eviction() {
+        let mut app = App::new();
+        app.add_plugins((AssetPlugin, DataTablePlugin)).unwrap();
+        let other = allocate_anonymous_handle().unwrap();
+        let selected = allocate_anonymous_handle().unwrap();
+        let mut registry = app.world_mut().unwrap().resource_mut::<DataTableRegistry>();
+        registry
+            .register_typed::<u32, Cost>("inventory", selected)
+            .unwrap();
+        assert!(matches!(
+            registry.register_typed::<u32, Cost>("inventory", other),
+            Err(DataTableError::TableHandleConflict(_))
+        ));
+        assert!(matches!(
+            registry.register_typed::<u32, Cost>("equipment", selected),
+            Err(DataTableError::TableIdMismatch { .. })
+        ));
+
+        publish(&mut app, other, table("inventory", 4));
+        assert!(
+            app.world()
+                .resource::<DataTableRegistry>()
+                .table("inventory")
+                .is_none()
+        );
+        publish(&mut app, selected, table("different", 7));
+        let registry = app.world().resource::<DataTableRegistry>();
+        assert!(matches!(
+            registry.last_reload_error("inventory"),
+            Some(DataTableError::TableIdMismatch { .. })
+        ));
+
+        publish(&mut app, selected, table("inventory", 9));
+        let registry = app.world().resource::<DataTableRegistry>();
+        assert_eq!(registry.handle("inventory"), Some(selected));
+        assert_eq!(
+            registry
+                .typed::<u32, Cost>("inventory")
+                .unwrap()
+                .get(&1)
+                .unwrap()
+                .0,
+            9
+        );
+
+        app.world_mut()
+            .unwrap()
+            .resource_mut::<Assets<DataTableAsset>>()
+            .remove(selected)
+            .unwrap();
+        app.update_with_delta(Duration::ZERO).unwrap();
+        assert!(
+            app.world()
+                .resource::<DataTableRegistry>()
+                .typed::<u32, Cost>("inventory")
+                .is_none()
+        );
+        publish(&mut app, selected, table("inventory", 12));
+        let registry = app.world().resource::<DataTableRegistry>();
+        assert_eq!(
+            registry
+                .typed::<u32, Cost>("inventory")
+                .unwrap()
+                .get(&1)
+                .unwrap()
+                .0,
+            12
+        );
     }
 }

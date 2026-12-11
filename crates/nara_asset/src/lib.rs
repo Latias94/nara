@@ -100,7 +100,7 @@ pub use runtime::{
     set_runtime_asset_source,
 };
 #[cfg(all(feature = "authoring", any(unix, windows)))]
-pub use scan::{AssetScanError, AssetScanMode, AssetScanReport};
+pub use scan::{AssetScanError, AssetScanMode, AssetScanOptions, AssetScanReport};
 /// Serde derives and visitors for types read by [`ImportContext::settings`].
 #[cfg(feature = "authoring")]
 pub use serde as import_settings_serde;
@@ -115,6 +115,31 @@ pub use source::{
     SegmentError, SegmentGet, SegmentHttpResponse, SegmentMemory, SegmentSink, SegmentTransport,
     SegmentedAssetBackend,
 };
+
+/// Common asset types and the loading and authoring APIs enabled by the selected features.
+pub mod prelude {
+    pub use nara_core::AssetId;
+
+    #[cfg(feature = "cooked")]
+    pub use crate::cooked::NpakArchive;
+    pub use crate::{
+        Asset, AssetError, AssetEvent, AssetEventKind, AssetEvents, AssetPath, AssetPathScope,
+        AssetProductRef, AssetRef, AssetServer, AssetSourcePath, AssetStates, Assets, Handle,
+        ImportedProductId, LoadState, NpakEntryKind, StableAssetId,
+    };
+    #[cfg(feature = "runtime")]
+    pub use crate::{
+        AssetAppExt, AssetLoadContext, AssetLoadError, AssetLoader, AssetPlugin,
+        RuntimeAssetBackend, RuntimeAssetMode, RuntimeAssetSource, load_asset_product_sync,
+        load_asset_sync,
+    };
+    #[cfg(feature = "authoring")]
+    pub use crate::{
+        AssetImporter, AssetMeta, ImportContext, ImporterRegistry, ProjectAssetDatabase,
+    };
+    #[cfg(all(feature = "authoring", any(unix, windows)))]
+    pub use crate::{AssetScanError, AssetScanMode, AssetScanOptions, AssetScanReport};
+}
 
 /// Selects the export form for source-bound primary products.
 ///

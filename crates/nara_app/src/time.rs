@@ -373,6 +373,16 @@ impl FixedTime {
         self.elapsed
     }
 
+    #[must_use]
+    pub fn delta_seconds(&self) -> f32 {
+        self.delta.as_secs_f32()
+    }
+
+    #[must_use]
+    pub fn elapsed_seconds(&self) -> f64 {
+        self.elapsed.as_secs_f64()
+    }
+
     pub const fn tick(&self) -> u64 {
         self.tick
     }
@@ -685,4 +695,21 @@ pub(crate) fn get_mut<T: Resource<Mutability = Mutable>>(
         .ok_or(TimeFrameError::MissingResource {
             resource: std::any::type_name::<T>(),
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fixed_seconds_report_last_tick_and_accumulated_time() {
+        let mut fixed = FixedTime::default();
+        assert_eq!(fixed.delta_seconds(), 0.0);
+        assert_eq!(fixed.elapsed_seconds(), 0.0);
+
+        fixed.advance_tick(Duration::from_millis(500));
+        fixed.advance_tick(Duration::from_millis(125));
+        assert_eq!(fixed.delta_seconds(), 0.125);
+        assert_eq!(fixed.elapsed_seconds(), 0.625);
+    }
 }

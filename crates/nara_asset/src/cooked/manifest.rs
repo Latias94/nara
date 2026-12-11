@@ -11,7 +11,7 @@ use std::collections::BTreeMap;
 
 use crate::{AssetProductRef, NpakEntryKind};
 
-use super::{HEADER_BYTES, MAX_NPAK_ENTRIES, TOC_ROW_BYTES};
+use super::{HEADER_BYTES, MAX_NPAK_ENTRIES, TOC_ROW_BYTES, paths};
 
 pub const ASSET_BUILD_MANIFEST: &str = "assets.manifest";
 pub const ASSET_BUILD_SCHEMA_VERSION: u32 = 1;
@@ -226,7 +226,9 @@ impl AssetBuildManifest {
         {
             if descriptor.product_count != counts[id]
                 || (id != 0 && descriptor.product_count == 0)
-                || descriptor.byte_len < (HEADER_BYTES + counts[id] as usize * TOC_ROW_BYTES) as u64
+                || descriptor.byte_len
+                    < (HEADER_BYTES + counts[id] as usize * TOC_ROW_BYTES) as u64
+                        + paths::COUNT_BYTES
             {
                 return Err(invalid("segment length or product count"));
             }

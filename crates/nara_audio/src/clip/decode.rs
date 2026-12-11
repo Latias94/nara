@@ -5,14 +5,16 @@ use symphonia::{
     core::{
         checksum::Crc32,
         codecs::audio::well_known::{
-            CODEC_ID_PCM_F32LE, CODEC_ID_PCM_F64LE, CODEC_ID_PCM_S16LE, CODEC_ID_PCM_S24LE,
-            CODEC_ID_PCM_S32LE, CODEC_ID_PCM_U8, CODEC_ID_VORBIS,
+            CODEC_ID_OPUS, CODEC_ID_PCM_F32LE, CODEC_ID_PCM_F64LE, CODEC_ID_PCM_S16LE,
+            CODEC_ID_PCM_S24LE, CODEC_ID_PCM_S32LE, CODEC_ID_PCM_U8, CODEC_ID_VORBIS,
         },
         formats::TrackType,
         io::{MediaSourceStream, Monitor},
     },
-    default::{get_codecs, get_probe},
+    default::get_probe,
 };
+
+use crate::codec::{audio_decoder, decode_packet, first_playable_timestamp};
 
 use super::{AudioClipError, AudioCodec, AudioMetadata, MAX_DECODED_FRAMES};
 
@@ -24,19 +26,13 @@ pub(super) fn source(
     header: Option<&AudioMetadata>,
     mut frames: Option<&mut Vec<Frame>>,
 ) -> Result<AudioMetadata, AudioClipError> {
-    let codec = if bytes.starts_with(b"OggS") {
-        AudioCodec::OggVorbis
-    } else if bytes.starts_with(b"RIFF") {
-        AudioCodec::PcmWav
-    } else {
-        return Err(decode_error("expected Ogg Vorbis or PCM WAV"));
-    };
+    let codec = sniff_codec(bytes)?;
     if header.is_some_and(|header| header.codec != codec) {
         return Err(HEADER_MISMATCH);
     }
     let wav_bytes = match codec {
         AudioCodec::PcmWav => Some(wav_data_bytes(bytes)?),
-        AudioCodec::OggVorbis => {
+        AudioCodec::OggVorbis | AudioCodec::Opus => {
             validate_ogg_pages(bytes)?;
             None
         }
@@ -69,8 +65,12 @@ pub(super) fn source(
         Some(2) => 2,
         _ => return Err(decode_error("expected mono or stereo audio")),
     };
+    let first_playable_timestamp = first_playable_timestamp(track).map_err(symphonia_error)?;
+    let declared_frames = track
+        .num_frames
+        .and_then(|end| u64::try_from(i128::from(end) - i128::from(first_playable_timestamp)).ok());
 
-    let wav_frames = if let Some(wav_bytes) = wav_bytes {
+    let source_frames = if let Some(wav_bytes) = wav_bytes {
         let sample_bytes = match params.codec {
             CODEC_ID_PCM_U8 => 1,
             CODEC_ID_PCM_S16LE => 2,
@@ -84,32 +84,32 @@ pub(super) fn source(
             return Err(decode_error("WAV data ends in a partial frame"));
         }
         Some(wav_bytes / frame_bytes)
-    } else if params.codec == CODEC_ID_VORBIS {
-        None
     } else {
-        return Err(decode_error("expected Vorbis in Ogg"));
+        match (codec, params.codec) {
+            (AudioCodec::OggVorbis, CODEC_ID_VORBIS) => None,
+            (AudioCodec::Opus, CODEC_ID_OPUS) => Some(
+                declared_frames
+                    .ok_or_else(|| decode_error("missing or invalid Ogg Opus duration"))?,
+            ),
+            _ => {
+                return Err(decode_error(
+                    "Ogg identification packet does not match the codec",
+                ));
+            }
+        }
     };
     if header.is_some_and(|header| {
         header.sample_rate != sample_rate
             || header.channels != channels
-            || wav_frames.is_some_and(|frames| header.frame_count != frames)
+            || source_frames.is_some_and(|frames| header.frame_count != frames)
     }) {
         return Err(HEADER_MISMATCH);
     }
 
-    let expected_frames = header.map(|header| header.frame_count).or(wav_frames);
+    let expected_frames = header.map(|header| header.frame_count).or(source_frames);
     let static_limit = frames.is_some() || codec == AudioCodec::PcmWav;
-    if static_limit {
-        let declared_frames = expected_frames.or_else(|| {
-            let start = track
-                .start_ts
-                .get()
-                .saturating_add(i64::from(track.delay.unwrap_or(0)));
-            u64::try_from(i128::from(track.num_frames?) - i128::from(start)).ok()
-        });
-        if let Some(frames) = declared_frames {
-            validate_static_frame_count(frames)?;
-        }
+    if static_limit && let Some(frames) = expected_frames.or(declared_frames) {
+        validate_static_frame_count(frames)?;
     }
     let frame_limit = expected_frames.unwrap_or(if static_limit {
         MAX_DECODED_FRAMES as u64
@@ -119,25 +119,28 @@ pub(super) fn source(
     let frame_count_mismatch = || {
         if header.is_some() {
             HEADER_MISMATCH
+        } else if codec == AudioCodec::Opus {
+            decode_error("Opus frame count does not match its granule position")
         } else {
             decode_error("WAV frame count does not match its data length")
         }
     };
 
-    let mut decoder = get_codecs()
-        .make_audio_decoder(params, &Default::default())
-        .map_err(symphonia_error)?;
+    let mut decoder = audio_decoder(params).map_err(symphonia_error)?;
+    let opus_start = (codec == AudioCodec::Opus).then_some(first_playable_timestamp);
+    let channel_count = usize::from(channels);
     let mut samples = Vec::<f32>::new();
     let mut frame_count = 0_u64;
     while let Some(packet) = format.next_packet().map_err(symphonia_error)? {
         if packet.track_id != track_id {
             return Err(decode_error("unexpected audio track"));
         }
-        let audio = decoder.decode(&packet).map_err(symphonia_error)?;
-        if audio.spec().rate() != sample_rate || audio.num_planes() != usize::from(channels) {
+        let (audio, playable) =
+            decode_packet(decoder.as_mut(), &packet, opus_start).map_err(symphonia_error)?;
+        if audio.spec().rate() != sample_rate || audio.num_planes() != channel_count {
             return Err(decode_error("audio format changed during decoding"));
         }
-        let total_frames = frame_count.saturating_add(audio.frames() as u64);
+        let total_frames = frame_count.saturating_add(playable.len() as u64);
         if total_frames > frame_limit {
             return Err(if expected_frames.is_some() {
                 frame_count_mismatch()
@@ -145,8 +148,8 @@ pub(super) fn source(
                 AudioClipError::StaticPcmLimit
             });
         }
-        let sample_count = audio.frames() * usize::from(channels);
-        samples.try_reserve(sample_count.saturating_sub(samples.len()))?;
+        let audio = audio.slice(playable);
+        samples.try_reserve(audio.samples_interleaved().saturating_sub(samples.len()))?;
         audio.copy_to_vec_interleaved(&mut samples);
         if samples.iter().any(|sample| !sample.is_finite()) {
             return Err(AudioClipError::NonFiniteSamples);
@@ -187,6 +190,34 @@ pub(super) fn source(
         channels,
         frame_count,
     })
+}
+
+fn sniff_codec(bytes: &[u8]) -> Result<AudioCodec, AudioClipError> {
+    if bytes.starts_with(b"RIFF") {
+        return Ok(AudioCodec::PcmWav);
+    }
+    let (header, rest) = bytes
+        .split_first_chunk::<27>()
+        .filter(|(header, _)| header.starts_with(b"OggS"))
+        .ok_or_else(|| decode_error("expected Ogg Vorbis, Ogg Opus or PCM WAV"))?;
+    let (segments, body) = rest
+        .split_at_checked(usize::from(header[26]))
+        .ok_or_else(|| decode_error("truncated Ogg segment table"))?;
+    let (last, &lace) = segments
+        .iter()
+        .enumerate()
+        .find(|&(_, &lace)| lace < 255)
+        .ok_or_else(|| decode_error("missing Ogg identification packet"))?;
+    let packet = body
+        .get(..255 * last + usize::from(lace))
+        .ok_or_else(|| decode_error("truncated Ogg identification packet"))?;
+    if packet.starts_with(b"OpusHead") {
+        Ok(AudioCodec::Opus)
+    } else if packet.starts_with(b"\x01vorbis") {
+        Ok(AudioCodec::OggVorbis)
+    } else {
+        Err(decode_error("expected Vorbis or Opus in Ogg"))
+    }
 }
 
 fn wav_data_bytes(bytes: &[u8]) -> Result<u64, AudioClipError> {

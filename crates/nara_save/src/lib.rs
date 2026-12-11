@@ -14,6 +14,12 @@ use nara_reflect::ComponentCodecError;
 mod file;
 #[cfg(all(feature = "web-save", target_arch = "wasm32", target_os = "unknown"))]
 mod indexed_db;
+#[cfg(any(
+    unix,
+    windows,
+    all(feature = "web-save", target_arch = "wasm32", target_os = "unknown")
+))]
+pub mod manager;
 mod memory;
 mod record;
 #[cfg(any(
@@ -37,6 +43,28 @@ pub use resilient_web::{
 };
 pub use store::{LoadedSave, LoadedSaveSlot, SaveStore};
 pub use wire::MAX_SAVE_BYTES;
+
+/// Snapshot storage and platform save-slot management.
+pub mod prelude {
+    #[cfg(any(
+        unix,
+        windows,
+        all(feature = "web-save", target_arch = "wasm32", target_os = "unknown")
+    ))]
+    pub use crate::manager::{
+        LastWriteWins, ManagedSaveSlot, SaveManagerConfig, SaveMerge, SaveSlotStatus,
+    };
+    #[cfg(any(unix, windows))]
+    pub use crate::{FileSaveBackend, manager::DesktopSaveSlot};
+    #[cfg(all(feature = "web-save", target_arch = "wasm32", target_os = "unknown"))]
+    pub use crate::{
+        IndexedDbSaveBackend,
+        manager::{WebSaveSlot, notify_web_save_status},
+    };
+    pub use crate::{
+        LoadedSave, SaveBackend, SaveCommitReceipt, SaveError, SaveRevision, SaveSlotKey, SaveStore,
+    };
+}
 
 #[cfg(not(target_arch = "wasm32"))]
 pub type SaveFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -209,6 +237,10 @@ pub enum SaveError {
     Conflict {
         current_revision: Option<SaveRevision>,
     },
+    #[error(
+        "the save snapshot at {revision:?} is quarantined until storage publishes a new revision"
+    )]
+    Quarantined { revision: SaveRevision },
     #[error("save revision counter exhausted")]
     RevisionExhausted,
     #[error("operation {0:?} already committed; inspect its receipt")]

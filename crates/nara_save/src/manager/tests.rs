@@ -1,0 +1,273 @@
+use bevy_ecs::component::Component;
+use nara_reflect::Schema;
+
+use super::{session::Session, *};
+use crate::{MemorySaveBackend, MemorySaveFault, SaveOperationId, SaveStore, wire};
+
+#[derive(Clone, Debug, PartialEq, Component, Schema)]
+#[schema(crate = "nara_reflect", id = "test.ManagedProgress", version = 1)]
+struct Progress {
+    level: u16,
+    discoveries: u16,
+}
+
+impl Progress {
+    fn new(level: u16, discoveries: u16) -> Self {
+        Self { level, discoveries }
+    }
+}
+
+fn config() -> SaveManagerConfig<Progress> {
+    SaveManagerConfig::new(
+        "d87fca78-dbe2-49e7-980e-a2b3146323ee".parse().unwrap(),
+        SaveSlotKey::new("progress").unwrap(),
+    )
+    .with_merge(|local: &Progress, remote: &Progress| {
+        Progress::new(
+            local.level.max(remote.level),
+            local.discoveries.max(remote.discoveries),
+        )
+    })
+}
+
+#[test]
+fn startup_deadline_uses_real_time_and_can_be_disabled() {
+    let mut startup = StartupDeadline(Some(Duration::from_millis(500)));
+    assert!(!startup.expired(Duration::from_millis(499)));
+    assert!(startup.expired(Duration::from_millis(1)));
+    assert!(!StartupDeadline(None).expired(Duration::MAX));
+}
+
+async fn recover_uncertain_and_aborted_writes() {
+    let config = config();
+    let backend = MemorySaveBackend::default();
+    let mut session = Session::new(&config, SaveStore::with_backend(backend.clone()));
+    session.advance(|_| unreachable!(), false).await.unwrap();
+    for (i, fault) in [
+        MemorySaveFault::Indeterminate,
+        MemorySaveFault::LoseReceiptAfterCommit,
+        MemorySaveFault::Abort,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let number = i as u16 + 1;
+        let id = SaveOperationId(u128::from(number));
+        let mut ids_requested = 0;
+        backend.fail_next_commit(fault).unwrap();
+        session.queue(Progress::new(number, 0), false);
+        session
+            .advance(
+                |_| {
+                    ids_requested += 1;
+                    Ok(id)
+                },
+                false,
+            )
+            .await
+            .unwrap();
+        let receipt = session.view.receipt.unwrap();
+        assert_eq!(ids_requested, 1);
+        assert_eq!(receipt.operation_id, id);
+        assert_eq!(receipt.revision.revision, u64::from(number));
+        assert_eq!(
+            session.view.snapshot.as_deref(),
+            Some(&Progress::new(number, 0))
+        );
+        assert_eq!(session.view.status, SaveSlotStatus::Ready);
+    }
+}
+
+async fn recover_newer_revision_and_skip_redundant_write() {
+    let config = config();
+    let backend = MemorySaveBackend::default();
+    let external = SaveStore::with_backend(backend.clone());
+    let malformed = wire::encode(wire::SaveSchema::of::<Progress>().unwrap(), &[]).unwrap();
+    let bad = external
+        .import_async(&config.slot, None, SaveOperationId(1), malformed)
+        .await
+        .unwrap();
+    let mut session = Session::new(&config, SaveStore::with_backend(backend));
+    session.queue(Progress::new(8, 1), false);
+    assert!(matches!(
+        session.advance(|_| unreachable!(), false).await,
+        Err(SaveError::Decode { .. })
+    ));
+    assert!(matches!(session.view.status, SaveSlotStatus::Error(_)));
+    assert!(matches!(
+        session.advance(|_| unreachable!(), false).await,
+        Err(SaveError::Quarantined { revision }) if revision == bad.revision
+    ));
+    assert!(session.view.snapshot.is_none());
+    let repaired = external
+        .commit_async(
+            &config.slot,
+            Some(bad.revision),
+            SaveOperationId(2),
+            &Progress::new(9, 2),
+        )
+        .await
+        .unwrap();
+    session
+        .advance(|_| Ok(SaveOperationId(3)), false)
+        .await
+        .unwrap();
+    assert_eq!(session.view.status, SaveSlotStatus::Ready);
+    assert_eq!(session.view.snapshot.as_deref(), Some(&Progress::new(9, 2)));
+    assert_eq!(session.view.receipt, None);
+    let saved = external.load_async::<Progress>(&config.slot).await.unwrap();
+    assert_eq!(saved.revision, Some(repaired.revision));
+    assert_eq!(saved.value, Some(Progress::new(9, 2)));
+}
+
+#[cfg(any(unix, windows))]
+mod native {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+
+    use bevy_ecs::world::World;
+    use nara_app::tasks::block_on;
+
+    use super::*;
+    use crate::{
+        LoadedSaveSlot, SaveBackend, SaveCapabilities, SaveCommitReceipt, SaveCommitRequest,
+        SaveFuture,
+    };
+
+    #[test]
+    fn desktop_merges_a_file_conflict_through_the_managed_resource() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = config();
+        let mut first = DesktopSaveSlot::with_store(config.clone(), SaveStore::in_dir(dir.path()));
+        let second = DesktopSaveSlot::with_store(config.clone(), SaveStore::in_dir(dir.path()));
+        let mut world = World::new();
+        world.insert_resource(second);
+        first.checkpoint(Progress::new(4, 0)).unwrap();
+        let mut second = world.resource_mut::<ManagedSaveSlot<Progress>>();
+        second.checkpoint(Progress::new(1, 9)).unwrap();
+        assert_eq!(second.snapshot(), Some(&Progress::new(4, 9)));
+        assert_eq!(second.last_receipt().unwrap().revision.revision, 2);
+        assert_eq!(
+            SaveStore::in_dir(dir.path())
+                .load::<Progress>(config.slot.as_str())
+                .unwrap(),
+            Progress::new(4, 9)
+        );
+    }
+
+    #[test]
+    fn replays_unpublished_indeterminate_requests_and_retries_transient_aborts() {
+        block_on(recover_uncertain_and_aborted_writes());
+    }
+
+    #[test]
+    fn quarantines_a_bad_revision_until_a_replacement_arrives() {
+        block_on(recover_newer_revision_and_skip_redundant_write());
+    }
+
+    #[test]
+    fn a_redundant_local_checkpoint_still_observes_external_updates() {
+        let backend = MemorySaveBackend::default();
+        let config = SaveManagerConfig::new(config().project_id, config().slot);
+        let mut slot =
+            DesktopSaveSlot::with_store(config.clone(), SaveStore::with_backend(backend.clone()));
+        slot.checkpoint(Progress::new(5, 1)).unwrap();
+        let original = slot.last_receipt().unwrap();
+        slot.checkpoint(Progress::new(5, 1)).unwrap();
+        assert_eq!(slot.last_receipt(), Some(original));
+        let remote = SaveStore::with_backend(backend);
+        let updated = remote
+            .commit(
+                &config.slot,
+                Some(original.revision),
+                SaveOperationId(1),
+                &Progress::new(3, 2),
+            )
+            .unwrap();
+        slot.checkpoint(Progress::new(5, 1)).unwrap();
+        assert_eq!(
+            slot.last_receipt().unwrap().revision.revision,
+            updated.revision.revision + 1
+        );
+        assert_eq!(
+            remote.load::<Progress>(config.slot.as_str()).unwrap(),
+            Progress::new(5, 1)
+        );
+    }
+
+    struct InspectFault {
+        backend: MemorySaveBackend,
+        blocked: Arc<AtomicBool>,
+    }
+
+    impl SaveBackend for InspectFault {
+        fn capabilities(&self) -> SaveCapabilities {
+            self.backend.capabilities()
+        }
+
+        fn load_slot<'a>(
+            &'a self,
+            key: &'a SaveSlotKey,
+        ) -> SaveFuture<'a, Result<Option<LoadedSaveSlot>, SaveError>> {
+            self.backend.load_slot(key)
+        }
+
+        fn commit(
+            &self,
+            request: SaveCommitRequest,
+        ) -> SaveFuture<'_, Result<SaveCommitReceipt, SaveError>> {
+            self.backend.commit(request)
+        }
+
+        fn inspect_operation<'a>(
+            &'a self,
+            key: &'a SaveSlotKey,
+            id: SaveOperationId,
+        ) -> SaveFuture<'a, Result<Option<SaveCommitReceipt>, SaveError>> {
+            if self.blocked.load(Ordering::Relaxed) {
+                Box::pin(async { Err(SaveError::Aborted) })
+            } else {
+                self.backend.inspect_operation(key, id)
+            }
+        }
+    }
+
+    #[test]
+    fn desktop_recovers_after_an_indeterminate_receipt_is_evicted() {
+        let config = config();
+        let backend = MemorySaveBackend::default();
+        let blocked = Arc::new(AtomicBool::new(true));
+        let mut slot = DesktopSaveSlot::with_store(
+            config.clone(),
+            SaveStore::with_backend(InspectFault {
+                backend: backend.clone(),
+                blocked: blocked.clone(),
+            }),
+        );
+        backend
+            .fail_next_commit(MemorySaveFault::LoseReceiptAfterCommit)
+            .unwrap();
+        assert!(matches!(
+            slot.checkpoint(Progress::new(100, 0)),
+            Err(SaveError::Aborted)
+        ));
+        assert_eq!(slot.last_receipt(), None);
+        let remote = SaveStore::with_backend(backend);
+        remote.load::<Progress>(config.slot.as_str()).unwrap();
+        for value in 1..=32 {
+            remote
+                .save(config.slot.as_str(), &Progress::new(1, value))
+                .unwrap();
+        }
+        blocked.store(false, Ordering::Relaxed);
+        slot.poll(RETRY_INTERVAL);
+        assert_eq!(slot.status(), &SaveSlotStatus::Ready);
+        assert_eq!(slot.snapshot(), Some(&Progress::new(100, 32)));
+        assert_eq!(slot.last_receipt().unwrap().revision.revision, 34);
+    }
+}
+
+#[cfg(all(feature = "web-save", target_arch = "wasm32", target_os = "unknown"))]
+mod browser;

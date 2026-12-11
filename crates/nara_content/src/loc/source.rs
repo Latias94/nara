@@ -98,6 +98,10 @@ pub enum LocalizationSourceError {
     Utf8(#[from] std::str::Utf8Error),
     #[error("localization RON: {0}")]
     Ron(#[from] ron::error::SpannedError),
+    #[error(transparent)]
+    Csv(#[from] crate::CsvError),
+    #[error("gettext PO line {line}: {message}")]
+    Po { line: usize, message: String },
     #[error("invalid localization locale '{tag}': {source}")]
     Locale { tag: String, source: LocaleIdError },
     #[error(transparent)]
@@ -137,7 +141,7 @@ pub fn audit_source_catalogs<'a>(
     Ok(missing)
 }
 
-/// A validated version 1 `.loc.ron` document.
+/// A validated localization source document. Version 1 `.loc.ron` syntax is shown below.
 ///
 /// ```ron
 /// (
@@ -160,20 +164,24 @@ impl LocalizationCatalogSource {
 
     pub(super) fn from_bytes(bytes: &[u8]) -> Result<Self, LocalizationSourceError> {
         let doc = Document::from_bytes(bytes)?;
-        let locale = parse_locale(doc.locale)?;
+        let locale = parse_locale(&doc.locale)?;
         if doc.fallbacks.len() > super::MAX_FALLBACKS {
             return Err(LocalizationCatalogError::TooManyFallbacks.into());
         }
         let fallbacks = doc
             .fallbacks
-            .into_iter()
+            .iter()
             .map(parse_locale)
             .collect::<Result<_, _>>()?;
-        Ok(Self(LocalizationCatalog::new(
-            locale,
-            fallbacks,
-            doc.entries,
-        )?))
+        Self::from_entries(locale, fallbacks, doc.entries)
+    }
+
+    pub(super) fn from_entries(
+        locale: LocaleId,
+        fallbacks: Vec<LocaleId>,
+        entries: BTreeMap<String, LocEntry>,
+    ) -> Result<Self, LocalizationSourceError> {
+        Ok(Self(LocalizationCatalog::new(locale, fallbacks, entries)?))
     }
 
     #[must_use]
@@ -187,8 +195,12 @@ impl LocalizationCatalogSource {
     }
 }
 
-fn parse_locale(tag: String) -> Result<LocaleId, LocalizationSourceError> {
-    LocaleId::parse(&tag).map_err(|source| LocalizationSourceError::Locale { tag, source })
+pub(super) fn parse_locale(tag: impl AsRef<str>) -> Result<LocaleId, LocalizationSourceError> {
+    let tag = tag.as_ref();
+    LocaleId::parse(tag).map_err(|source| LocalizationSourceError::Locale {
+        tag: tag.to_owned(),
+        source,
+    })
 }
 
 /// Adds the `.loc.ron` importer to the caller's Cook or development import registry.

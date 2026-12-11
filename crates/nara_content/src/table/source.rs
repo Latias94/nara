@@ -3,6 +3,7 @@ use std::collections::BTreeMap;
 use nara_asset::AssetProductRef;
 use nara_core::{AssetId, Color, Vec2, Vec3, Vec4};
 use nara_reflect::{ComponentValue, SchemaValue};
+use ron::value::RawValue;
 use serde::Deserialize;
 
 use super::{
@@ -14,9 +15,9 @@ use super::{
 pub const MAX_DATA_TABLE_SOURCE_BYTES: usize = 16 * 1024 * 1024;
 const VERSION: u16 = 1;
 
-/// Typed RON literals. `AssetRef` selects a source's primary product, and `AssetProduct`
-/// selects an exact product using the same identity record as other asset authoring formats.
-#[derive(Clone, Debug, PartialEq, Deserialize)]
+/// A typed value for building authoring schemas. `AssetRef` selects the primary product and
+/// `AssetProduct` selects an exact product.
+#[derive(Clone, Debug, PartialEq)]
 pub enum TableCellValue {
     Bool(bool),
     I64(i64),
@@ -36,6 +37,41 @@ pub enum TableCellValue {
 }
 
 impl TableCellValue {
+    fn from_ron(
+        value: &RawValue,
+        column: &str,
+        expected: TableFieldType,
+        row_index: Option<usize>,
+    ) -> Result<Self, DataTableSourceError> {
+        let cell = match expected {
+            TableFieldType::Bool => value.into_rust().map(Self::Bool),
+            TableFieldType::I64 => value.into_rust().map(Self::I64),
+            TableFieldType::U64 => value.into_rust().map(Self::U64),
+            TableFieldType::F32 => value.into_rust().map(Self::F32),
+            TableFieldType::F64 => value.into_rust().map(Self::F64),
+            TableFieldType::String => value.into_rust().map(Self::String),
+            TableFieldType::AssetRef => value
+                .into_rust()
+                .map(Self::AssetRef)
+                .or_else(|_| value.into_rust().map(Self::AssetProduct)),
+            TableFieldType::Vec2 => value.into_rust().map(|(x, y)| Self::Vec2(x, y)),
+            TableFieldType::Vec3 => value.into_rust().map(|(x, y, z)| Self::Vec3(x, y, z)),
+            TableFieldType::Vec4 => value.into_rust().map(|(x, y, z, w)| Self::Vec4(x, y, z, w)),
+            TableFieldType::Color => value
+                .into_rust()
+                .map(|(r, g, b, a)| Self::Color(r, g, b, a)),
+            TableFieldType::StringList => value.into_rust().map(Self::StringList),
+            TableFieldType::I64List => value.into_rust().map(Self::I64List),
+            TableFieldType::F32List => value.into_rust().map(Self::F32List),
+        };
+        cell.map_err(|source| DataTableSourceError::RonCell {
+            row_index,
+            column: column.to_owned(),
+            expected,
+            source: Box::new(source),
+        })
+    }
+
     fn kind(&self) -> TableFieldType {
         match self {
             Self::Bool(_) => TableFieldType::Bool,
@@ -111,33 +147,45 @@ impl TableCellValue {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct TableColumnDef {
     pub name: String,
     pub kind: TableFieldType,
-    #[serde(default)]
     pub required: bool,
-    #[serde(default)]
     pub indexed: bool,
-    #[serde(default)]
     pub default: Option<TableCellValue>,
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Document {
+struct Document<'a> {
     version: u16,
     table_id: String,
     primary_key: String,
-    columns: Vec<TableColumnDef>,
-    rows: Vec<AuthoredRow>,
+    #[serde(borrow)]
+    columns: Vec<AuthoredColumn<'a>>,
+    #[serde(borrow)]
+    rows: Vec<AuthoredRow<'a>>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AuthoredColumn<'a> {
+    name: String,
+    kind: TableFieldType,
+    #[serde(default)]
+    required: bool,
+    #[serde(default)]
+    indexed: bool,
+    #[serde(default, borrow)]
+    default: Option<&'a RawValue>,
 }
 
 #[derive(Deserialize)]
 #[serde(transparent)]
-struct AuthoredRow(
-    #[serde(deserialize_with = "crate::loc::unique_ron_map")] BTreeMap<String, TableCellValue>,
+struct AuthoredRow<'a>(
+    #[serde(borrow, deserialize_with = "crate::loc::unique_ron_map")]
+    BTreeMap<String, &'a RawValue>,
 );
 
 #[derive(Debug, thiserror::Error)]
@@ -151,6 +199,15 @@ pub enum DataTableSourceError {
     Utf8(#[from] std::str::Utf8Error),
     #[error("table RON: {0}")]
     Ron(#[from] ron::error::SpannedError),
+    #[error("table RON column '{column}' at row {row_index:?} expects {expected:?}: {source}")]
+    RonCell {
+        row_index: Option<usize>,
+        column: String,
+        expected: TableFieldType,
+        source: Box<ron::error::SpannedError>,
+    },
+    #[error(transparent)]
+    Csv(#[from] crate::CsvError),
     #[error(transparent)]
     Table(#[from] DataTableError),
     #[cfg(feature = "cooked")]
@@ -158,7 +215,9 @@ pub enum DataTableSourceError {
     Cooked(#[from] super::CookedDataTableError),
 }
 
-/// A validated version 1 `.table.ron` document with primary-key sorted rows.
+/// A validated authoring document with primary-key sorted rows. In version 1 `.table.ron`,
+/// column types determine how to read cell and default literals. An `AssetRef` column accepts
+/// a source UUID string or a `(source: ..., product: ...)` record for an exact product.
 ///
 /// ```ron
 /// (
@@ -167,9 +226,9 @@ pub enum DataTableSourceError {
 ///     primary_key: "id",
 ///     columns: [
 ///         (name: "id", kind: String),
-///         (name: "cost", kind: U64, required: true, default: Some(U64(0))),
+///         (name: "cost", kind: U64, required: true, default: Some(0)),
 ///     ],
-///     rows: [{"id": String("shield"), "cost": U64(45)}],
+///     rows: [{"id": "shield", "cost": 45}],
 /// )
 /// ```
 #[derive(Clone, Debug)]
@@ -184,7 +243,7 @@ impl DataTableSource {
         if bytes.len() > MAX_DATA_TABLE_SOURCE_BYTES {
             return Err(DataTableSourceError::SourceTooLarge);
         }
-        let doc: Document = ron::Options::default()
+        let doc: Document<'_> = ron::Options::default()
             .with_recursion_limit(32)
             .from_str(std::str::from_utf8(bytes)?)?;
         if doc.version != VERSION {
@@ -194,9 +253,47 @@ impl DataTableSource {
             return Err(DataTableError::Limit("column count").into());
         }
 
-        let mut budget = ValueBudget::default();
         let columns = doc
             .columns
+            .into_iter()
+            .map(|column| {
+                let default = column
+                    .default
+                    .map(|value| TableCellValue::from_ron(value, &column.name, column.kind, None))
+                    .transpose()?;
+                Ok::<_, DataTableSourceError>(TableColumnDef {
+                    name: column.name,
+                    kind: column.kind,
+                    required: column.required,
+                    indexed: column.indexed,
+                    default,
+                })
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        Self::from_rows(
+            doc.table_id,
+            &doc.primary_key,
+            columns,
+            doc.rows.into_iter().map(|AuthoredRow(row)| row),
+            |value, column, row| {
+                TableCellValue::from_ron(value, &column.name, column.kind, Some(row))
+            },
+        )
+    }
+
+    pub(super) fn from_rows<N: AsRef<str>, V>(
+        table_id: String,
+        primary_key: &str,
+        columns: Vec<TableColumnDef>,
+        rows: impl ExactSizeIterator<Item = impl IntoIterator<Item = (N, V)>>,
+        parse_cell: impl Fn(
+            V,
+            &TableColumnSchema,
+            usize,
+        ) -> Result<TableCellValue, DataTableSourceError>,
+    ) -> Result<Self, DataTableSourceError> {
+        let mut budget = ValueBudget::default();
+        let columns = columns
             .into_iter()
             .map(|column| {
                 let default = column
@@ -212,19 +309,25 @@ impl DataTableSource {
                 })
             })
             .collect::<Result<Vec<_>, _>>()?;
-        let schema = TableSchema::new(doc.table_id, &doc.primary_key, columns)?;
-        schema.check_row_count(doc.rows.len())?;
+        let schema = TableSchema::new(table_id, primary_key, columns)?;
+        schema.check_row_count(rows.len())?;
 
-        let mut rows = Vec::with_capacity(doc.rows.len());
-        for (row_index, AuthoredRow(row)) in doc.rows.into_iter().enumerate() {
+        let mut compiled_rows = Vec::with_capacity(rows.len());
+        for (row_index, row) in rows.enumerate() {
             let mut cells = vec![ComponentValue::Null; schema.columns.len()];
             for (column, value) in row {
-                let Some(&position) = schema.positions.get(&column) else {
-                    return Err(DataTableError::UnknownRowColumn { row_index, column }.into());
+                let column = column.as_ref();
+                let Some(&position) = schema.positions.get(column) else {
+                    return Err(DataTableError::UnknownRowColumn {
+                        row_index,
+                        column: column.to_owned(),
+                    }
+                    .into());
                 };
-                cells[position] = value.compile(
-                    &column,
-                    schema.columns[position].kind,
+                let definition = &schema.columns[position];
+                cells[position] = parse_cell(value, definition, row_index)?.compile(
+                    column,
+                    definition.kind,
                     Some(row_index),
                     &mut budget,
                 )?;
@@ -239,14 +342,14 @@ impl DataTableSource {
                 .and_then(TableKeyRef::from_value)
                 .ok_or_else(|| DataTableError::MissingRequiredColumn {
                     row_index,
-                    column: doc.primary_key.clone(),
+                    column: primary_key.to_owned(),
                 })?;
-            rows.push((key.to_owned(), row_index, cells.into_boxed_slice()));
+            compiled_rows.push((key.to_owned(), row_index, cells.into_boxed_slice()));
         }
-        rows.sort_unstable_by(|(a, a_index, _), (b, b_index, _)| {
+        compiled_rows.sort_unstable_by(|(a, a_index, _), (b, b_index, _)| {
             a.cmp(b).then(a_index.cmp(b_index))
         });
-        for pair in rows.windows(2) {
+        for pair in compiled_rows.windows(2) {
             let [(a, first_row_index, _), (b, row_index, _)] = pair else {
                 continue;
             };
@@ -259,7 +362,7 @@ impl DataTableSource {
                 .into());
             }
         }
-        let rows = rows.into_iter().map(|(_, _, row)| row).collect();
+        let rows = compiled_rows.into_iter().map(|(_, _, row)| row).collect();
         #[cfg(feature = "cooked")]
         let hash = super::wire::hash_schema(&schema)?;
         Ok(Self(DataTableAsset::from_sorted(
@@ -292,7 +395,7 @@ pub fn register_data_table_importer(
 
     importers.register_limited_path_independent_adapter_with_extensions(
         DATA_TABLE_IMPORTER,
-        "nara.data-table.ntbl.v1",
+        "nara.data-table.ntbl.v1.untagged-ron",
         MAX_DATA_TABLE_SOURCE_BYTES,
         DATA_TABLE_EXTENSIONS,
         |bytes, context| {

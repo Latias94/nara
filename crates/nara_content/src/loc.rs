@@ -3,13 +3,19 @@
 mod catalog;
 #[cfg(feature = "cooked")]
 mod cooked;
+#[cfg(feature = "authoring")]
+mod csv;
 mod locale;
 mod lookup;
+#[cfg(feature = "authoring")]
+mod po;
 #[cfg(feature = "runtime")]
 mod runtime;
 #[cfg(feature = "authoring")]
 mod source;
 mod template;
+#[cfg(all(test, feature = "authoring"))]
+mod tests;
 
 pub use catalog::{
     LocEntry, LocValue, LocalizationCatalog, LocalizationCatalogError, MAX_FALLBACKS,
@@ -17,8 +23,12 @@ pub use catalog::{
 };
 #[cfg(feature = "cooked")]
 pub use cooked::{CookedLocalizationError, MAX_LOC_BYTES};
+#[cfg(feature = "authoring")]
+pub use csv::parse_csv_localization;
 pub use locale::{LocaleId, LocaleIdError, PluralCategory};
 pub use lookup::{LocaleAudit, Localization, LocalizationAuditReport, PlaceholderMismatch};
+#[cfg(feature = "authoring")]
+pub use po::parse_po_localization;
 #[cfg(feature = "runtime")]
 pub use runtime::{
     LOCALIZATION_PLUGIN_ID, LocaleChanged, LocalizationCatalogLoader,

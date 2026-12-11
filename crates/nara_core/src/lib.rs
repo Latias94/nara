@@ -34,10 +34,9 @@ pub use viewport::{Extent2d, ViewMapping3d, ViewportRect, orthographic_half_exte
 
 /// Linear-sRGB RGB channels with linear, unassociated alpha.
 ///
-/// RGB uses sRGB/Rec.709 primaries and a linear transfer function. Numeric constructors do not
-/// decode encoded sRGB picker or image values. Alpha is coverage/opacity and never receives an
-/// RGB transfer function. Owning domains validate finite values and their supported range;
-/// this representation does not apply exposure, tone mapping or a display profile.
+/// RGB uses sRGB/Rec.709 primaries and a linear transfer function. Use [`Self::srgb`] or
+/// [`Self::srgba`] for encoded sRGB picker values. Alpha represents coverage or opacity and
+/// stays linear. Owning domains validate finite values and their supported range.
 #[derive(Clone, Copy, Debug, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Color {
@@ -51,29 +50,65 @@ impl Color {
     pub const WHITE: Self = Self::rgba(1.0, 1.0, 1.0, 1.0);
     pub const BLACK: Self = Self::rgba(0.0, 0.0, 0.0, 1.0);
     pub const TRANSPARENT: Self = Self::rgba(0.0, 0.0, 0.0, 0.0);
+    pub const RED: Self = Self::rgb(1.0, 0.0, 0.0);
+    pub const GREEN: Self = Self::rgb(0.0, 1.0, 0.0);
+    pub const BLUE: Self = Self::rgb(0.0, 0.0, 1.0);
+    pub const YELLOW: Self = Self::rgb(1.0, 1.0, 0.0);
+    pub const CYAN: Self = Self::rgb(0.0, 1.0, 1.0);
+    pub const MAGENTA: Self = Self::rgb(1.0, 0.0, 1.0);
+    /// sRGB `#808080`, in linear space.
+    pub const GRAY: Self = Self::rgb(0.215_860_5, 0.215_860_5, 0.215_860_5);
+    /// sRGB `#FFA500`, in linear space.
+    pub const ORANGE: Self = Self::rgb(1.0, 0.376_262_13, 0.0);
 
-    /// Constructs linear RGB with straight alpha without encoding conversion or clamping.
+    /// Takes linear RGB channels and linear, straight alpha as provided.
     pub const fn rgba(r: f32, g: f32, b: f32, a: f32) -> Self {
         Self { r, g, b, a }
     }
 
-    /// Constructs opaque linear RGB without encoding conversion or clamping.
+    /// Takes linear RGB channels as provided and sets alpha to `1.0`.
     pub const fn rgb(r: f32, g: f32, b: f32) -> Self {
         Self::rgba(r, g, b, 1.0)
     }
 
-    /// Decodes 8-bit sRGB channels into linear RGB while keeping alpha linear.
+    /// Decodes floating-point sRGB channels and sets alpha to `1.0`.
     #[must_use]
-    pub fn from_srgb_u8(r: u8, g: u8, b: u8, a: u8) -> Self {
-        fn decode(channel: u8) -> f32 {
-            let s = f32::from(channel) / 255.0;
+    pub fn srgb(r: f32, g: f32, b: f32) -> Self {
+        Self::srgba(r, g, b, 1.0)
+    }
+
+    /// Applies the IEC 61966-2-1 sRGB transfer function to RGB and takes alpha as provided.
+    #[must_use]
+    pub fn srgba(r: f32, g: f32, b: f32, a: f32) -> Self {
+        fn decode(s: f32) -> f32 {
             if s <= 0.04045 {
                 s / 12.92
             } else {
                 ((s + 0.055) / 1.055).powf(2.4)
             }
         }
-        Self::rgba(decode(r), decode(g), decode(b), f32::from(a) / 255.0)
+        Self::rgba(decode(r), decode(g), decode(b), a)
+    }
+
+    /// Decodes 8-bit sRGB channels into linear RGB while keeping alpha linear.
+    #[must_use]
+    pub fn from_srgb_u8(r: u8, g: u8, b: u8, a: u8) -> Self {
+        let [r, g, b, a] = [r, g, b, a].map(|channel| f32::from(channel) / 255.0);
+        Self::srgba(r, g, b, a)
+    }
+
+    /// Decodes opaque sRGB from the low three bytes of `0xRRGGBB`.
+    #[must_use]
+    pub fn from_hex(rgb: u32) -> Self {
+        let [_, r, g, b] = rgb.to_be_bytes();
+        Self::from_srgb_u8(r, g, b, 255)
+    }
+
+    /// Decodes sRGB and straight alpha from `0xRRGGBBAA`.
+    #[must_use]
+    pub fn from_hex_rgba(rgba: u32) -> Self {
+        let [r, g, b, a] = rgba.to_be_bytes();
+        Self::from_srgb_u8(r, g, b, a)
     }
 
     /// Returns a copy with the alpha channel replaced.
@@ -91,5 +126,43 @@ impl Color {
             b: self.b + (other.b - self.b) * t,
             a: self.a + (other.a - self.a) * t,
         }
+    }
+}
+
+#[cfg(test)]
+mod color_tests {
+    use super::Color;
+
+    #[test]
+    fn float_srgb_matches_byte_decoding() {
+        for byte in 0..=u8::MAX {
+            let s = f32::from(byte) / 255.0;
+            assert_eq!(
+                Color::srgba(s, s, s, s),
+                Color::from_srgb_u8(byte, byte, byte, byte)
+            );
+            assert_eq!(Color::srgb(s, s, s).a, 1.0);
+        }
+        let color = Color::srgb(0.04045, 0.5, 1.0);
+        assert!((color.r - 0.003_130_805).abs() < 1e-9);
+        assert!((color.g - 0.214_041_14).abs() < 1e-7);
+    }
+
+    #[test]
+    fn hex_decodes_rgb_and_keeps_alpha_linear() {
+        assert_eq!(
+            Color::from_hex(0x12_34_56),
+            Color::from_srgb_u8(0x12, 0x34, 0x56, 255)
+        );
+        assert_eq!(
+            Color::from_hex_rgba(0x12_34_56_80),
+            Color::from_srgb_u8(0x12, 0x34, 0x56, 0x80)
+        );
+        assert_eq!(
+            Color::from_hex_rgba(0xff_00_00_00),
+            Color::RED.with_alpha(0.0)
+        );
+        assert!((Color::GRAY.r - Color::from_hex(0x80_80_80).r).abs() < 1e-7);
+        assert!((Color::ORANGE.g - Color::from_hex(0xff_a5_00).g).abs() < 1e-7);
     }
 }

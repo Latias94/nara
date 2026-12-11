@@ -19,6 +19,39 @@ use super::{
 
 type Store = SaveStore<FileSaveBackend>;
 
+#[test]
+fn overwrite_observes_an_existing_slot_once_after_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let key = SaveSlotKey::new("progress").unwrap();
+    let original = Store::in_dir(dir.path());
+    let first = original
+        .save(key.as_str(), &Progress { checkpoint: 1 })
+        .unwrap();
+
+    let mut reopened = Store::in_dir(dir.path());
+    assert!(matches!(
+        reopened.save(key.as_str(), &Progress { checkpoint: 2 }),
+        Err(SaveError::Conflict { current_revision: Some(current) }) if current == first.revision
+    ));
+    let second = reopened
+        .overwrite(&key, &Progress { checkpoint: 2 })
+        .unwrap();
+    assert_eq!(second.revision.revision, first.revision.revision + 1);
+
+    original.load::<Progress>(key.as_str()).unwrap();
+    let third = original
+        .save(key.as_str(), &Progress { checkpoint: 3 })
+        .unwrap();
+    assert!(matches!(
+        reopened.overwrite(&key, &Progress { checkpoint: 4 }),
+        Err(SaveError::Conflict { current_revision: Some(current) }) if current == third.revision
+    ));
+    assert_eq!(
+        original.load::<Progress>(key.as_str()).unwrap().checkpoint,
+        3
+    );
+}
+
 fn slot_path(store: &Store, slot: &str, suffix: &str) -> std::path::PathBuf {
     store
         .backend()

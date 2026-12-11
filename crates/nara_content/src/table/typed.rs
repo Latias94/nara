@@ -10,6 +10,7 @@ pub const MAX_TYPED_TABLE_EXPANDED_BYTES: usize = 32 * 1024 * 1024;
 pub const MAX_TYPED_TABLE_EXPANDED_ELEMENTS: usize = 524_288;
 
 /// Decodes a borrowed row into a game type. `SchemaValue` records implement this automatically.
+/// With `authoring` or `cooked`, a row can use `TableRowRef::deserialize` in `from_row`.
 pub trait TableRow: Sized {
     /// Checks table-level constraints, including when a table has no rows.
     fn validate_schema(_table: &DataTableAsset) -> Result<(), DataTableError> {
@@ -21,17 +22,19 @@ pub trait TableRow: Sized {
 
 impl<T: SchemaValue> TableRow for T {
     fn validate_schema(table: &DataTableAsset) -> Result<(), DataTableError> {
-        let ComponentValueShape::Record { members } = T::value_shape()? else {
-            return Err(DataTableError::TypedSchema(
-                "expected a SchemaValue record".to_owned(),
-            ));
-        };
-        for column in table.columns() {
-            let Some(member) = members.iter().find(|member| member.name == column.name) else {
-                return Err(DataTableError::TypedSchema(format!(
-                    "unexpected column '{}'",
-                    column.name
-                )));
+        for member in record_members::<T>()? {
+            let Some(column) = table
+                .columns()
+                .iter()
+                .find(|column| column.name == member.name)
+            else {
+                if member.default_value.is_none() {
+                    return Err(DataTableError::TypedSchema(format!(
+                        "missing column '{}'",
+                        member.name
+                    )));
+                }
+                continue;
             };
             let field: &ComponentValueShape = match &member.shape {
                 ComponentValueShape::Optional { value } => value,
@@ -72,27 +75,25 @@ impl<T: SchemaValue> TableRow for T {
                 )));
             }
         }
-        for member in &members {
-            if member.default_value.is_none()
-                && !table
-                    .columns()
-                    .iter()
-                    .any(|column| column.name == member.name)
-            {
-                return Err(DataTableError::TypedSchema(format!(
-                    "missing column '{}'",
-                    member.name
-                )));
-            }
-        }
         Ok(())
     }
 
     fn from_row(row: TableRowRef<'_>) -> Result<Self, DataTableError> {
-        Ok(T::decode(
-            (&row.to_component_value()).into(),
-            "<table row>",
-        )?)
+        let values = ComponentValue::map(record_members::<T>()?.into_iter().filter_map(|member| {
+            row.get(&member.name)
+                .map(|value| (member.name, value.clone()))
+        }));
+        Ok(T::decode((&values).into(), "<table row>")?)
+    }
+}
+
+fn record_members<T: SchemaValue>()
+-> Result<Vec<nara_reflect::ComponentShapeMember>, DataTableError> {
+    match T::value_shape()? {
+        ComponentValueShape::Record { members } => Ok(members),
+        _ => Err(DataTableError::TypedSchema(
+            "expected a SchemaValue record".to_owned(),
+        )),
     }
 }
 
@@ -227,29 +228,25 @@ impl TableKeyType for String {
     }
 }
 
-impl TableKeyType for i64 {
-    fn accepts(kind: TableFieldType) -> bool {
-        kind == TableFieldType::I64
-    }
-    fn from_key(key: TableKeyRef<'_>) -> Option<Self> {
-        match key {
-            TableKeyRef::Int(value) => Some(value),
-            _ => None,
-        }
-    }
+macro_rules! integer_keys {
+    ($kind:ident, $variant:ident, $($ty:ty),+ $(,)?) => {
+        $(impl TableKeyType for $ty {
+            fn accepts(kind: TableFieldType) -> bool {
+                kind == TableFieldType::$kind
+            }
+
+            fn from_key(key: TableKeyRef<'_>) -> Option<Self> {
+                match key {
+                    TableKeyRef::$variant(value) => value.try_into().ok(),
+                    _ => None,
+                }
+            }
+        })+
+    };
 }
 
-impl TableKeyType for u64 {
-    fn accepts(kind: TableFieldType) -> bool {
-        kind == TableFieldType::U64
-    }
-    fn from_key(key: TableKeyRef<'_>) -> Option<Self> {
-        match key {
-            TableKeyRef::Uint(value) => Some(value),
-            _ => None,
-        }
-    }
-}
+integer_keys!(I64, Int, i8, i16, i32, i64);
+integer_keys!(U64, Uint, u8, u16, u32, u64);
 
 /// An owned, fully decoded projection of one table revision.
 #[derive(Clone, Debug, PartialEq)]
@@ -269,9 +266,11 @@ impl<K: TableKeyType, R: TableRow> TypedDataTable<K, R> {
         R::validate_schema(table)?;
         let mut rows = BTreeMap::new();
         for row in table.iter() {
-            let key = K::from_key(row.key()).ok_or(DataTableError::TypedKeyType(kind))?;
+            let primary_key = row.key();
+            let key = K::from_key(primary_key)
+                .ok_or_else(|| DataTableError::InvalidTypedKey(primary_key.to_owned()))?;
             let value = R::from_row(row).map_err(|source| DataTableError::TypedRow {
-                key: row.key().to_owned(),
+                key: primary_key.to_owned(),
                 source: Box::new(source),
             })?;
             if rows.insert(key, value).is_some() {

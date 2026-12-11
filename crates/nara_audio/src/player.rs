@@ -83,6 +83,41 @@ impl AudioPlayer {
         }
     }
 
+    /// Sets the linear gain in `0.0..=2.0`. Playback validates the gain when applied.
+    #[must_use]
+    pub fn with_volume(mut self, volume: f32) -> Self {
+        self.volume = volume;
+        self
+    }
+
+    /// Sets whether to restart the clip when it reaches the end.
+    #[must_use]
+    pub fn with_looping(mut self, looping: bool) -> Self {
+        self.looping = looping;
+        self
+    }
+
+    /// Sets the base playback rate in `0.25..=4.0`. Playback validates the rate when applied.
+    #[must_use]
+    pub fn with_pitch(mut self, pitch: f32) -> Self {
+        self.pitch = pitch;
+        self
+    }
+
+    /// Selects the bus for the next playback.
+    #[must_use]
+    pub fn with_bus(mut self, bus: AudioBusId) -> Self {
+        self.bus = bus;
+        self
+    }
+
+    /// Sets whether playback starts automatically when the clip is ready.
+    #[must_use]
+    pub fn with_autoplay(mut self, autoplay: bool) -> Self {
+        self.autoplay = autoplay;
+        self
+    }
+
     #[must_use]
     pub fn with_clock_mode(mut self, clock_mode: AudioClockMode) -> Self {
         self.clock_mode = clock_mode;
@@ -847,6 +882,29 @@ mod tests {
             wet_level: 1.0,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn player_builders_compose_with_existing_controls() {
+        let clip = allocate_anonymous_handle().unwrap();
+        let player = AudioPlayer::one_shot(clip)
+            .with_volume(0.5)
+            .with_looping(true)
+            .with_pitch(1.25)
+            .with_bus(AudioBusId::VOICE)
+            .with_autoplay(false)
+            .with_clock_mode(AudioClockMode::Realtime)
+            .with_priority(7);
+
+        assert_eq!(player.clip, clip);
+        assert_eq!(player.bus, AudioBusId::VOICE);
+        assert_eq!(player.volume, 0.5);
+        assert!(player.looping);
+        assert_eq!(player.pitch, 1.25);
+        assert!(!player.autoplay);
+        assert!(player.despawn_on_finish);
+        assert_eq!(player.clock_mode, AudioClockMode::Realtime);
+        assert_eq!(player.priority, 7);
     }
 
     #[test]

@@ -6,14 +6,12 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
+bevy_ecs.workspace = true
 blake3.workspace = true
 nara_app = { workspace = true, features = ["tasks"] }
 nara_core.workspace = true
 nara_reflect = { workspace = true, features = ["postcard"] }
 thiserror.workspace = true
-
-[dev-dependencies]
-bevy_ecs.workspace = true
 
 [target.'cfg(any(unix, windows))'.dev-dependencies]
 tempfile.workspace = true
@@ -22,7 +20,6 @@ tempfile.workspace = true
 windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Storage_FileSystem"] }
 
 [target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
-bevy_ecs = { workspace = true, optional = true }
 send_wrapper = { workspace = true, optional = true }
 web-sys = { workspace = true, optional = true, features = [
     "BroadcastChannel",
@@ -45,4 +42,4 @@ web-sys = { workspace = true, optional = true, features = [
 ] }
 
 [features]
-web-save = ["dep:bevy_ecs", "dep:send_wrapper", "dep:web-sys"]
+web-save = ["dep:send_wrapper", "dep:web-sys"]

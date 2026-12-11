@@ -6,10 +6,13 @@ use nara_app::App;
 use nara_asset as asset_api;
 use nara_asset::{
     AssetAppExt, AssetLoadContext, AssetLoadError, AssetLoader, AssetPlugin, AssetServer,
-    AssetStates, Assets, LoadState, NpakEntryKind, RuntimeAssetBackend, RuntimeAssetMode,
-    RuntimeAssetSource, SegmentBudgetConfig, SegmentCancellation, SegmentError,
+    AssetSourcePath, AssetStates, Assets, LoadState, NpakEntryKind, RuntimeAssetBackend,
+    RuntimeAssetMode, RuntimeAssetSource, SegmentBudgetConfig, SegmentCancellation, SegmentError,
     SegmentHttpResponse, SegmentMemory, SegmentedAssetBackend,
-    cooked::{AssetBuildManifest, AssetBuildManifestError, SegmentId},
+    cooked::{
+        AssetBuildManifest, AssetBuildManifestError, NpakCompression, NpakInput, SegmentId,
+        encode_npak_with_paths,
+    },
     load_asset_sync,
 };
 
@@ -23,7 +26,18 @@ use fixtures::{
 #[test]
 fn full_range_and_a_server_ignoring_range_share_the_same_verifier() {
     let boot = pack(key(1), BOOT_BYTES);
-    let later = pack(key(2), LATER_BYTES);
+    let path = AssetSourcePath::new("quests/later.bin").unwrap();
+    let id = key(2).source_id();
+    let later = encode_npak_with_paths(
+        &[NpakInput::new(
+            id,
+            NpakEntryKind::Raw,
+            LATER_BYTES,
+            NpakCompression::None,
+        )],
+        &[(&path, id)],
+    )
+    .unwrap();
     let size = later.len() as u64;
     let range = SegmentHttpResponse::Partial {
         start: 0,

@@ -473,6 +473,33 @@ impl<B: SaveBackend> SaveStore<B> {
     /// After an indeterminate write they look up its receipt before issuing another write.
     pub fn save<T: Schema>(&self, slot: &str, value: &T) -> Result<SaveCommitReceipt, SaveError> {
         let key = SaveSlotKey::new(slot)?;
+        self.save_key(key, value)
+    }
+
+    /// Writes a snapshot, observing storage first if this store has no baseline for `slot`.
+    /// Concurrent changes after the observation still produce a CAS conflict.
+    pub fn overwrite<T: Schema>(
+        &mut self,
+        slot: &SaveSlotKey,
+        value: &T,
+    ) -> Result<SaveCommitReceipt, SaveError> {
+        let baselines = self
+            .blocking_baselines
+            .get_mut()
+            .map_err(|_| SaveError::Aborted)?;
+        if !baselines.contains_key(slot)
+            && let Some(raw) = nara_app::tasks::block_on(self.backend.load_slot(slot))?
+        {
+            baselines.insert(slot.clone(), BlockingBaseline::confirmed(raw.revision));
+        }
+        self.save_key(slot.clone(), value)
+    }
+
+    fn save_key<T: Schema>(
+        &self,
+        key: SaveSlotKey,
+        value: &T,
+    ) -> Result<SaveCommitReceipt, SaveError> {
         self.blocking_write(key, |key, revision| {
             self.commit(key, revision, SaveOperationId::generate()?, value)
         })

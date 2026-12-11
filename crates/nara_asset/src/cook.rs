@@ -20,8 +20,8 @@ pub use cache::{
 
 #[cfg(feature = "cook")]
 use crate::{
-    AssetMeta, AssetProductRef, IMAGE_IMPORTER, ImportError, ImportedBundle, ImportedProduct,
-    ImporterRegistry, NpakEntryKind,
+    AssetMeta, AssetProductRef, IMAGE_EXTENSIONS, IMAGE_IMPORTER, ImportError, ImportedBundle,
+    ImportedProduct, ImporterRegistry, NpakEntryKind,
     image::{ImageAsset, MAX_PNG_BYTES, NimgEncodeOptions, decode_png_with_settings},
 };
 
@@ -29,8 +29,6 @@ use crate::{
 #[cfg(feature = "cook")]
 pub const IMAGE_IMPORTER_VERSION: &str = "nara.image.nimg.v1";
 
-#[cfg(feature = "cook")]
-const PNG_EXTENSIONS: &[&str] = &["png"];
 #[cfg(feature = "cook")]
 const KTX2_IDENTIFIER: &[u8; 12] = b"\xabKTX 20\xbb\r\n\x1a\n";
 
@@ -53,15 +51,14 @@ pub fn host_import_target() -> String {
     )
 }
 
-/// Registers the built-in PNG image importer. Leaves `.ktx2` unregistered so projects can install
-/// a dedicated KTX2 decoder until native KTX2 transcoding lands.
+/// Registers the built-in PNG image importer.
 #[cfg(feature = "cook")]
 pub fn register_png_importer(importers: &mut ImporterRegistry) -> Result<(), ImportError> {
     importers.register_limited_path_independent_adapter_with_extensions(
         IMAGE_IMPORTER,
         IMAGE_IMPORTER_VERSION,
         MAX_PNG_BYTES,
-        PNG_EXTENSIONS,
+        IMAGE_EXTENSIONS,
         |bytes, context| {
             if bytes.starts_with(KTX2_IDENTIFIER) {
                 return Err(ImportError::adapter(

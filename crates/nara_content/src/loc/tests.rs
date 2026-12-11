@@ -1,0 +1,126 @@
+use super::*;
+
+#[test]
+fn csv_localization_selects_locale_and_preserves_quoted_text() {
+    let csv = "key,text,fr\r\n\
+        greeting,Hello,\"Salut, {name}!\"\r\n\
+        multiline,Line,\"Première ligne\r\nDeuxième \"\"ligne\"\"\"\r\n\
+        missing,Fallback,\r\n\
+        empty,Fallback,\"\"\r\n";
+    let catalog = parse_csv_localization(csv, "fr").unwrap().into_catalog();
+    assert_eq!(catalog.locale().as_str(), "fr");
+    assert_eq!(catalog.len(), 3);
+    assert_eq!(catalog.get("empty"), Some(&LocEntry::Text(String::new())));
+    let mut loc = Localization::new(LocaleId::parse("fr").unwrap(), LocaleId::default());
+    loc.register_catalog(catalog);
+    assert_eq!(
+        loc.tr_args("greeting", &[("name", "Jo")]).unwrap(),
+        "Salut, Jo!"
+    );
+    assert_eq!(loc.tr("multiline"), "Première ligne\r\nDeuxième \"ligne\"");
+    assert!(loc.try_tr("missing").is_none());
+
+    let fallback = parse_csv_localization(csv, "en").unwrap().into_catalog();
+    assert_eq!(
+        fallback.get("greeting"),
+        Some(&LocEntry::Text("Hello".into()))
+    );
+    assert!(matches!(parse_csv_localization("key,text\na,\na,b", "en"),
+        Err(LocalizationSourceError::Csv(error)) if error.record == 3));
+    assert!(matches!(
+        parse_csv_localization("key,text\na,{", "en"),
+        Err(LocalizationSourceError::Catalog(
+            LocalizationCatalogError::Template { .. }
+        ))
+    ));
+}
+
+#[test]
+fn po_localization_handles_multiline_escapes_context_and_plural_indices() {
+    let po = r#"
+msgid ""
+msgstr ""
+"Language: en\n"
+"Plural-Forms: nplurals=2; plural=(n != 1);\n"
+
+#. A button
+msgctxt "but"
+"ton"
+msgid "op"
+"en"
+msgstr ""
+"Open, \"{name}\"!\n"
+"Path: a\\b\t\xC3\251"
+msgid "gem"
+msgid_plural "gems"
+msgstr[0] "{count} gem"
+msgstr[1] ""
+"{count} gems"
+
+#, fuzzy, c-format
+msgid "fuzzy"
+msgstr "Check later"
+
+#, fuzzy
+#~ msgid "obsolete"
+#~ msgstr "Old"
+msgid "active"
+msgstr "Keep this"
+
+msgid "untranslated"
+msgstr ""
+"#;
+    let catalog = parse_po_localization(po, "en").unwrap().into_catalog();
+    assert_eq!(
+        catalog.keys().collect::<Vec<_>>(),
+        ["active", "button\x04open", "gem"]
+    );
+    let mut loc = Localization::default();
+    loc.register_catalog(catalog);
+    assert_eq!(
+        loc.tr_args("button\x04open", &[("name", "Jo")]).unwrap(),
+        "Open, \"Jo\"!\nPath: a\\b\té"
+    );
+    assert_eq!(loc.tr_plural("gem", 1, &[]).unwrap(), "1 gem");
+    assert_eq!(loc.tr_plural("gem", 2, &[]).unwrap(), "2 gems");
+}
+
+#[test]
+fn po_localization_imports_all_locale_forms() {
+    let po = r#"
+msgid "gem"
+msgid_plural "gems"
+msgstr[2] "many"
+msgstr[0] "one"
+msgstr[1] "few"
+"#;
+    let catalog = parse_po_localization(po, "ru").unwrap().into_catalog();
+    let locale = catalog.locale().clone();
+    let mut loc = Localization::new(locale.clone(), locale);
+    loc.register_catalog(catalog);
+    assert_eq!(loc.tr_plural("gem", 1, &[]).unwrap(), "one");
+    assert_eq!(loc.tr_plural("gem", 3, &[]).unwrap(), "few");
+    assert_eq!(loc.tr_plural("gem", 5, &[]).unwrap(), "many");
+    assert_eq!(loc.tr("gem"), "many");
+}
+
+#[test]
+fn po_localization_rejects_malformed_messages() {
+    for po in [
+        "\"orphan\"",
+        "msgid \"missing translation\"",
+        "msgid \"a\"\nmsgstr \"bad\\q\"",
+        "msgid \"a\"\nmsgstr \"bad\\xff\"",
+        "msgid \"a\"\nmsgstr \"b\"\nmsgid \"a\"\nmsgstr \"c\"",
+        "msgid \"a\"\nmsgid_plural \"b\"\nmsgstr[0] \"one\"\nmsgstr[2] \"other\"",
+        "msgid \"a\"\nmsgid_plural \"b\"\nmsgstr[0] \"one\"\nmsgstr[0] \"duplicate\"",
+    ] {
+        assert!(
+            matches!(
+                parse_po_localization(po, "en"),
+                Err(LocalizationSourceError::Po { .. })
+            ),
+            "{po}"
+        );
+    }
+}

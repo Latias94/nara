@@ -1,0 +1,194 @@
+use std::time::Duration;
+
+use bevy_ecs::resource::Resource;
+use nara_app::tasks::{Task, block_on, io_pool, poll_once};
+use nara_reflect::Schema;
+use web_sys::{
+    js_sys::{Function, Reflect, global},
+    wasm_bindgen::{JsCast, JsValue},
+};
+
+use super::{
+    RETRY_INTERVAL, SaveManagerConfig, SaveSlotStatus, StartupDeadline,
+    session::{SaveView, Session},
+};
+use crate::{ResilientWebSaveBackend, SaveBackend, SaveCommitReceipt, SaveError, SaveStore};
+
+type WebSession<T> = Session<T, ResilientWebSaveBackend>;
+type Work<T> = Task<Result<WebSession<T>, SaveError>>;
+
+/// An IndexedDB slot driven by a single browser-main-thread worker at a time.
+#[derive(Resource)]
+pub struct WebSaveSlot<T> {
+    config: SaveManagerConfig<T>,
+    startup: Option<StartupDeadline>,
+    view: SaveView<T>,
+    task: Option<Work<T>>,
+    idle: Option<WebSession<T>>,
+    queued: Option<(T, u64)>,
+    retry_in: Duration,
+    retry_open: bool,
+}
+
+impl<T: Schema + Clone> WebSaveSlot<T> {
+    /// Starts loading in the background. The default IndexedDB role is `game`.
+    pub fn new(config: SaveManagerConfig<T>) -> Result<Self, SaveError> {
+        Ok(Self::start(config, None))
+    }
+
+    /// Uses an explicitly selected browser backend, for example a custom role.
+    pub fn with_backend(config: SaveManagerConfig<T>, backend: ResilientWebSaveBackend) -> Self {
+        Self::start(config, Some(backend))
+    }
+
+    fn start(config: SaveManagerConfig<T>, backend: Option<ResilientWebSaveBackend>) -> Self {
+        let task = Self::open(config.clone(), backend);
+        Self {
+            startup: Some(StartupDeadline(config.startup_timeout)),
+            config,
+            view: SaveView::default(),
+            task: Some(task),
+            idle: None,
+            queued: None,
+            retry_in: Duration::ZERO,
+            retry_open: false,
+        }
+    }
+
+    fn open(config: SaveManagerConfig<T>, backend: Option<ResilientWebSaveBackend>) -> Work<T> {
+        io_pool().spawn_local(async move {
+            let backend = match backend {
+                Some(backend) => backend,
+                None => ResilientWebSaveBackend::open(config.project_id, "game").await?,
+            };
+            let reason = backend.write_unavailable_reason().map(ToString::to_string);
+            let mut session = Session::new(&config, SaveStore::with_backend(backend));
+            session.set_read_only_reason(reason);
+            let _ = session
+                .advance(ResilientWebSaveBackend::new_operation_id, false)
+                .await;
+            Ok(session)
+        })
+    }
+
+    /// Observes completed I/O and drives retries. Drive with unscaled frame time.
+    /// A startup timeout releases input while the original read continues. Queued checkpoints
+    /// remain buffered until the worker obtains a valid baseline and can reconcile them.
+    pub fn poll(&mut self, real_delta: Duration) {
+        self.retry_in = self.retry_in.saturating_sub(real_delta);
+        if let Some(task) = &mut self.task {
+            let Some(result) = block_on(poll_once(task)) else {
+                if let Some(deadline) = &mut self.startup
+                    && deadline.expired(real_delta)
+                {
+                    self.view.status = SaveSlotStatus::ReadOnly(
+                        "Save storage is still loading. Saving will resume after recovery.".into(),
+                    );
+                    self.startup = None;
+                }
+                return;
+            };
+            self.task = None;
+            self.startup = None;
+            self.retry_in = RETRY_INTERVAL;
+            match result {
+                Ok(session) => {
+                    self.view = session.view.clone();
+                    self.idle = Some(session);
+                    self.retry_open = false;
+                }
+                Err(error) => {
+                    self.retry_open = matches!(
+                        error,
+                        SaveError::Aborted
+                            | SaveError::Blocked
+                            | SaveError::InitializationTimedOut
+                            | SaveError::VersionChange
+                    );
+                    self.view.status = SaveSlotStatus::from_error(&error);
+                }
+            }
+        }
+        if self.retry_open && self.retry_in.is_zero() {
+            self.task = Some(Self::open(self.config.clone(), None));
+        }
+        self.start_write();
+    }
+
+    pub fn status(&self) -> &SaveSlotStatus {
+        &self.view.status
+    }
+
+    /// The last verified snapshot, available while a newer checkpoint writes.
+    pub fn snapshot(&self) -> Option<&T> {
+        self.view.snapshot.as_deref()
+    }
+
+    /// The last confirmed write from this manager, if any.
+    pub fn last_receipt(&self) -> Option<SaveCommitReceipt> {
+        self.view.receipt
+    }
+
+    /// Enqueues a complete checkpoint. A newer snapshot supersedes any queued snapshot whose
+    /// write has yet to start. The active operation retains its request until recovery settles.
+    pub fn checkpoint(&mut self, value: T) -> Result<(), SaveError> {
+        if self
+            .idle
+            .as_ref()
+            .is_some_and(|session| !session.store.backend().capabilities().writable)
+        {
+            return Err(SaveError::PermissionDenied);
+        }
+        if self.task.is_none() && self.idle.is_none() && !self.retry_open {
+            return Err(SaveError::Backend {
+                location: self.config.slot.location(),
+                message: match &self.view.status {
+                    SaveSlotStatus::Error(message) | SaveSlotStatus::ReadOnly(message) => {
+                        message.clone()
+                    }
+                    _ => "Save storage is unavailable.".into(),
+                },
+            });
+        }
+        self.queued = Some((value, self.view.reload_generation));
+        self.start_write();
+        Ok(())
+    }
+
+    fn start_write(&mut self) {
+        let Some(session) = &self.idle else { return };
+        if self.queued.is_none() && !session.needs_retry() {
+            return;
+        }
+        let refresh = session.store.backend().take_change_hint();
+        if self.queued.is_none() && !refresh && !self.retry_in.is_zero() {
+            return;
+        }
+        let Some(mut session) = self.idle.take() else {
+            return;
+        };
+        if let Some((value, generation)) = self.queued.take() {
+            session.queue(value, generation != self.view.reload_generation);
+        }
+        if self.view.status == SaveSlotStatus::Ready {
+            self.view.status = SaveSlotStatus::Saving;
+        }
+        self.task = Some(io_pool().spawn_local(async move {
+            let _ = session
+                .advance(ResilientWebSaveBackend::new_operation_id, refresh)
+                .await;
+            Ok(session)
+        }));
+    }
+}
+
+/// Displays or clears a save notice through the optional browser boot HUD hook.
+pub fn notify_web_save_status(message: Option<&str>) {
+    let global = global();
+    if let Ok(callback) = Reflect::get(&global, &JsValue::from_str("__nara_on_save_status"))
+        && let Ok(callback) = callback.dyn_into::<Function>()
+    {
+        let message = message.map_or(JsValue::NULL, JsValue::from_str);
+        let _ = callback.call1(&global, &message);
+    }
+}

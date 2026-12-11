@@ -41,7 +41,7 @@ use super::{
 #[require(AudioStreamPlayback)]
 #[component(on_remove = clear_playback)]
 pub struct AudioStreamPlayer {
-    /// Vorbis source resolved on demand by the streaming player.
+    /// Vorbis or Opus source resolved on demand by the streaming player.
     #[schema(asset_demand = deferred)]
     pub clip: Option<AssetId>,
     pub bus: AudioBusId,

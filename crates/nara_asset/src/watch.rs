@@ -83,7 +83,7 @@ impl AssetWatcher {
         loop {
             match fs::canonicalize(anchor) {
                 Ok(canonical) => {
-                    return Self::start(canonical, directory_suffix(&directory, anchor)?);
+                    return Self::start(canonical, directory_suffix(&directory, anchor)?, false);
                 }
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {
                     anchor = anchor.parent().ok_or_else(|| notify::Error::io(error))?;
@@ -106,17 +106,18 @@ impl AssetWatcher {
         }
         let anchor = fs::canonicalize(project_root)
             .map_err(|error| notify::Error::io(error).add_path(project_root.to_owned()))?;
-        Self::start(anchor, suffix)
+        Self::start(anchor, suffix, true)
     }
 
-    fn start(anchor: PathBuf, suffix: &Path) -> notify::Result<Self> {
+    fn start(anchor: PathBuf, suffix: &Path, watch_ignore_files: bool) -> notify::Result<Self> {
         let root = anchor.join(suffix);
         let changes = Arc::new(Mutex::new(PendingChange::default()));
         let signal = Arc::clone(&changes);
         let target = root.clone();
+        let project = watch_ignore_files.then(|| anchor.clone());
         let mut watcher = RecommendedWatcher::new(
             move |event| {
-                if let Some(change) = relevant_change(event, &target) {
+                if let Some(change) = relevant_change(event, &target, project.as_deref()) {
                     signal.lock().unwrap().record(Instant::now(), change);
                 }
             },
@@ -252,7 +253,11 @@ impl PendingChange {
     }
 }
 
-fn relevant_change(event: notify::Result<notify::Event>, root: &Path) -> Option<AssetChange> {
+fn relevant_change(
+    event: notify::Result<notify::Event>,
+    root: &Path,
+    project: Option<&Path>,
+) -> Option<AssetChange> {
     let (paths, topology, uncertain) = match event {
         Ok(event) if event.need_rescan() => return Some(ChangeKind::Remount.into()),
         Ok(event) => {
@@ -277,9 +282,20 @@ fn relevant_change(event: notify::Result<notify::Event>, root: &Path) -> Option<
         Err(error) => (error.paths, true, true),
     };
     let mut change = AssetChange::from(ChangeKind::Content);
+    let mut ignore_changed = false;
     for path in paths {
         if topology && root.starts_with(&path) {
             return Some(ChangeKind::Remount.into());
+        }
+        if let Some(project) = project
+            && path
+                .file_name()
+                .is_some_and(|name| name == crate::source::ASSET_IGNORE_FILENAME)
+            && path
+                .parent()
+                .is_some_and(|parent| parent == project || parent == root)
+        {
+            ignore_changed = true;
         }
         if let Ok(relative) = path.strip_prefix(root)
             && !relative.as_os_str().is_empty()
@@ -297,6 +313,9 @@ fn relevant_change(event: notify::Result<notify::Event>, root: &Path) -> Option<
             }
             change.paths.insert(path);
         }
+    }
+    if ignore_changed {
+        return Some(ChangeKind::Catalogue.into());
     }
     (!change.paths.is_empty()).then_some(change)
 }

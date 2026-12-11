@@ -4,9 +4,10 @@ use std::{error::Error as _, fs, io::ErrorKind, path::Path};
 
 use nara_asset::{
     AssetDatabaseError, AssetImporter, AssetMeta, AssetMetaError, AssetPath, AssetPathScope,
-    AssetRef, AssetScanError, AssetScanMode, AssetSourceKind, AssetSourcePath, ImportContext,
-    ImportError, ImportedBundle, ImporterRegistry, NpakEntryKind, ProjectAssetDatabase,
-    StableAssetId, SuffixClassification, classify_authoring_suffix, requires_cooked_importer,
+    AssetRef, AssetScanError, AssetScanMode, AssetScanOptions, AssetSourceKind, AssetSourcePath,
+    ImportContext, ImportError, ImportedBundle, ImporterRegistry, NpakEntryKind,
+    ProjectAssetDatabase, StableAssetId, SuffixClassification, classify_authoring_suffix,
+    requires_cooked_importer,
     source::{ProjectAssetSource, asset_id_path, read_asset},
 };
 use nara_core::vfs::{AssetPath as VfsPath, AssetSource, DirAssetSource};
@@ -61,6 +62,193 @@ fn discovery_does_not_create_sidecars_in_a_hidden_mount() {
 }
 
 #[test]
+fn project_and_asset_root_ignore_files_apply_to_all_scan_modes() {
+    let root = tempfile::tempdir().unwrap();
+    let root = root.path();
+    write(
+        root,
+        ".naraignore",
+        "\u{feff} # workspace files\r\n\r\n assets/raw/ \r\n*.blend\r\nThumbs.db\r\n",
+    );
+    write(
+        root,
+        "assets/.naraignore",
+        "*.txt\ndraft.csv\nrefs/source/\n",
+    );
+    let ignored = [
+        "assets/raw/nested/table.po",
+        "assets/refs/source/ship.png",
+        "assets/sub/scene.BLEND",
+        "assets/sub/draft.csv",
+        "assets/sub/Thumbs.db",
+        "assets/notes.txt",
+    ];
+    for name in ignored {
+        write(root, name, []);
+    }
+    write(root, "assets/sub/draft.csv.meta", "ignored invalid sidecar");
+    write(root, "assets/deleted.txt.meta", "ignored orphan");
+
+    let included = [
+        "assets/kit.blend/sprite.png",
+        "assets/raw-output/ship.png",
+        "shared/notes.txt",
+    ];
+    for name in included {
+        write(root, name, []);
+    }
+    let roots = [
+        path("assets/raw/nested"),
+        path("assets/refs/source"),
+        path("shared"),
+        path("assets"),
+    ];
+    let directory = DirAssetSource::new(root).unwrap();
+    let initial = ProjectAssetDatabase::scan_read_only(&directory, &roots).unwrap();
+    assert_eq!(initial.errors.len(), included.len());
+    for (error, expected) in initial.errors.iter().zip(included) {
+        assert!(
+            matches!(error, AssetScanError::MissingSidecar { path } if path.as_str() == expected)
+        );
+    }
+
+    let discovered = ProjectAssetDatabase::scan(root, &roots, AssetScanMode::Discover).unwrap();
+    assert!(
+        discovered
+            .records()
+            .map(|record| record.path().as_str())
+            .eq(included)
+    );
+    assert_eq!(
+        ProjectAssetDatabase::scan(root, &roots, AssetScanMode::ReadOnly).unwrap(),
+        discovered
+    );
+    let report = ProjectAssetDatabase::scan_read_only(&directory, &roots).unwrap();
+    assert_eq!(report.database, discovered);
+    assert!(report.errors.is_empty());
+    for name in ignored
+        .into_iter()
+        .filter(|&name| name != "assets/sub/draft.csv")
+    {
+        assert!(!root.join(format!("{name}.meta")).exists());
+    }
+    assert_eq!(
+        fs::read_to_string(root.join("assets/sub/draft.csv.meta")).unwrap(),
+        "ignored invalid sidecar"
+    );
+    assert_eq!(
+        fs::read_to_string(root.join("assets/deleted.txt.meta")).unwrap(),
+        "ignored orphan"
+    );
+}
+
+#[test]
+fn scan_options_apply_with_custom_importers_and_to_read_only_reports() {
+    let root = tempfile::tempdir().unwrap();
+    let root = root.path();
+    for name in [
+        "assets/data.csv",
+        "assets/raw/table.po",
+        "assets/art.psd",
+        "assets/Thumbs.db",
+        "assets/notes/ticket.txt",
+        "assets/ticket.txt",
+    ] {
+        write(root, name, []);
+    }
+    let roots = [path("assets")];
+    let options = AssetScanOptions {
+        ignore_patterns: ["raw/", "*.psd", "Thumbs.db", "assets/notes/ticket.txt"]
+            .map(str::to_owned)
+            .into(),
+    };
+    let mut importers = ImporterRegistry::default();
+    importers
+        .register(SuffixImporter("custom.csv", &["csv"]))
+        .unwrap();
+    let database = ProjectAssetDatabase::scan_with_options_and_importers(
+        root,
+        &roots,
+        AssetScanMode::Discover,
+        &options,
+        &importers,
+    )
+    .unwrap();
+    assert_eq!(database.records().len(), 2);
+    assert_eq!(
+        database
+            .record_for_path(&path("assets/data.csv"))
+            .unwrap()
+            .meta()
+            .unwrap()
+            .importer(),
+        "custom.csv"
+    );
+    assert!(
+        database
+            .record_for_path(&path("assets/ticket.txt"))
+            .is_some()
+    );
+    assert_eq!(
+        ProjectAssetDatabase::scan_with_options(root, &roots, AssetScanMode::ReadOnly, &options)
+            .unwrap(),
+        database,
+    );
+    let directory = DirAssetSource::new(root).unwrap();
+    let report =
+        ProjectAssetDatabase::scan_read_only_with_options(&directory, &roots, &options).unwrap();
+    assert!(report.errors.is_empty());
+    assert_eq!(report.database, database);
+}
+
+#[test]
+fn invalid_ignore_configuration_fails_before_discovery_writes_sidecars() {
+    let root = tempfile::tempdir().unwrap();
+    let root = root.path();
+    write(root, "assets/ship.png", []);
+    let options = AssetScanOptions {
+        ignore_patterns: vec!["../raw/".into()],
+    };
+    assert!(matches!(
+        ProjectAssetDatabase::scan_with_options(root, &[path("assets")], AssetScanMode::Discover, &options),
+        Err(AssetScanError::InvalidIgnorePattern { pattern, .. }) if pattern == "../raw/",
+    ));
+
+    let ignore = "assets/.naraignore";
+    for invalid in [
+        b"# comment\n/**/".as_slice(),
+        &[0xff],
+        &vec![b' '; 256 * 1024 + 1],
+    ] {
+        write(root, ignore, invalid);
+        assert!(matches!(
+            scan(root, AssetScanMode::Discover),
+            Err(AssetScanError::Io { path, .. }) if path.ends_with(ignore),
+        ));
+    }
+    assert!(!root.join("assets/ship.png.meta").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn ignore_files_cannot_be_read_through_symlinks() {
+    let root = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    write(root.path(), "assets/ship.png", []);
+    write(outside.path(), "exclude", "*.png\n");
+    for relative in [".naraignore", "assets/.naraignore"] {
+        let link = root.path().join(relative);
+        std::os::unix::fs::symlink(outside.path().join("exclude"), &link).unwrap();
+        assert!(matches!(
+            scan(root.path(), AssetScanMode::Discover),
+            Err(AssetScanError::Io { path, .. }) if path.ends_with(relative),
+        ));
+        fs::remove_file(link).unwrap();
+    }
+    assert!(!root.path().join("assets/ship.png.meta").exists());
+}
+
+#[test]
 fn default_discovery_uses_fret_importers_and_preserves_existing_sidecars() {
     let root = tempfile::tempdir().unwrap();
     let root = root.path();
@@ -98,7 +286,10 @@ fn discovery_classifies_normalized_assets_and_shader_libraries() {
 
     let root = tempfile::tempdir().unwrap();
     let sources = [
-        ("ktx2", "nara.image", Some(Image)),
+        ("png", "nara.image", Some(Image)),
+        ("ogg", "nara.audio", Some(Audio)),
+        ("opus", "nara.audio", Some(Audio)),
+        ("wav", "nara.audio", Some(Audio)),
         ("audiomix.ron", "nara.audio-mix", Some(AudioMix)),
         ("mat2d.ron", "nara.material", Some(Material)),
         ("mat3d.ron", "nara.material-3d", Some(Material3d)),
@@ -142,7 +333,7 @@ fn discovery_classifies_normalized_assets_and_shader_libraries() {
         ("wesl", "nara.shader-lib", None),
         ("wgsl", "nara.shader-lib", None),
     ];
-    let raw = ["blob.bin", "track.opus", "notice.txt", "dir.2d.wesl/entry"];
+    let raw = ["blob.bin", "sample.KTX2", "notice.txt", "dir.2d.wesl/entry"];
     for (suffix, _, _) in sources {
         write(
             root.path(),
@@ -176,10 +367,9 @@ fn discovery_classifies_normalized_assets_and_shader_libraries() {
         );
     }
     for file in raw {
-        assert_eq!(
-            importer_at(path(&format!("assets/{file}"))),
-            Some("nara.raw")
-        );
+        let file = path(&format!("assets/{file}"));
+        assert_eq!(classify_authoring_suffix(&file), None, "{file}");
+        assert_eq!(importer_at(file), Some("nara.raw"));
     }
     assert_eq!(
         importer_at(path("assets/not2d.wgsl")),
@@ -194,7 +384,7 @@ fn raw_cook_guard_uses_filename_suffixes_and_covers_unclassified_authoring_files
         ("assets/custom.RON", true),
         ("assets/a.META", true),
         ("assets/a.PNG", true),
-        ("assets/a.KTX2", true),
+        ("assets/a.KTX2", false),
         ("assets/hook.2D.WESL", true),
         ("assets/hook.POST.WGSL", true),
         ("assets/module.WGSL", true),

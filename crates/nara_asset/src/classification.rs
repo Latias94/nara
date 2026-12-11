@@ -96,8 +96,8 @@ use PrimaryProduct::{Direct, Imported, NoProduct};
 
 suffix_table! {
     importers {
-        IMAGE_IMPORTER = "nara.image", IMAGE_EXTENSIONS = &["png", "ktx2"], Direct(Image), RequireCooked;
-        AUDIO_IMPORTER = "nara.audio", AUDIO_EXTENSIONS = &["ogg", "wav"], Direct(Audio), Inherit;
+        IMAGE_IMPORTER = "nara.image", IMAGE_EXTENSIONS = &["png"], Direct(Image), RequireCooked;
+        AUDIO_IMPORTER = "nara.audio", AUDIO_EXTENSIONS = &["ogg", "opus", "wav"], Direct(Audio), Inherit;
         AUDIO_MIX_IMPORTER = "nara.audio-mix", AUDIO_MIX_EXTENSIONS = &["audiomix.ron"], Imported(AudioMix), Inherit;
         FONT_IMPORTER = "nara.font", FONT_EXTENSIONS = &["ttf", "otf", "ttc"], Direct(Font), Inherit;
         SCENE_IMPORTER = "nara.scene", SCENE_EXTENSIONS = &["scene.ron"], Direct(Scene), Inherit;

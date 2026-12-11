@@ -137,10 +137,15 @@ pub enum DataTableError {
     },
     #[error("typed key does not match primary-key column type {0:?}")]
     TypedKeyType(TableFieldType),
+    #[error("primary key {0:?} cannot be represented by the typed key")]
+    InvalidTypedKey(TableKey),
     #[error("two rows map to the same typed key")]
     DuplicateTypedKey,
     #[error("typed row schema: {0}")]
     TypedSchema(String),
+    #[cfg(any(feature = "authoring", feature = "cooked"))]
+    #[error("could not deserialize row: {0}")]
+    DeserializeRow(#[from] serde::de::value::Error),
     #[error("could not decode typed row {key:?}: {source}")]
     TypedRow {
         key: TableKey,
@@ -149,8 +154,8 @@ pub enum DataTableError {
     #[error("expected table '{expected}', found '{actual}'")]
     TableIdMismatch { expected: String, actual: String },
     #[cfg(feature = "runtime")]
-    #[error("table '{0}' is not registered")]
-    UnknownTable(String),
+    #[error("table '{0}' already follows a different handle")]
+    TableHandleConflict(String),
     #[error(transparent)]
     Component(#[from] ComponentCodecError),
 }
@@ -216,13 +221,7 @@ impl TableSchema {
     }
 
     pub fn check_row_count(&self, count: usize) -> Result<(), DataTableError> {
-        if count > MAX_TABLE_ROWS {
-            return Err(DataTableError::Limit("row count"));
-        }
-        if count > MAX_TABLE_CELLS / self.columns.len() {
-            return Err(DataTableError::Limit("cell count"));
-        }
-        Ok(())
+        check_row_count(count, self.columns.len())
     }
 
     pub fn check_presence(
@@ -249,6 +248,16 @@ impl TableSchema {
             .filter(|value| !matches!(value, ComponentValue::Null))
             .or(self.columns[column].default.as_ref())
     }
+}
+
+pub(super) fn check_row_count(count: usize, columns: usize) -> Result<(), DataTableError> {
+    if count > MAX_TABLE_ROWS {
+        return Err(DataTableError::Limit("row count"));
+    }
+    if count.saturating_mul(columns) > MAX_TABLE_CELLS {
+        return Err(DataTableError::Limit("cell count"));
+    }
+    Ok(())
 }
 
 pub(super) struct ValueBudget {

@@ -5,7 +5,7 @@ use std::time::Duration;
 use std::{thread, time::Instant};
 
 use nara_app::{App, RuntimeTimeSettings};
-use nara_audio::{
+use nara_audio::prelude::{
     AudioBusId, AudioBusMeter, AudioError, AudioMixer, AudioPlugin, AudioStream, AudioStreamError,
     AudioStreamFormat, AudioStreamOptions, AudioStreamPlayback, AudioStreamPlayer,
     AudioStreamSettings, PlaybackState,
@@ -91,8 +91,9 @@ fn vorbis_stream_plays_from_a_tail_position_and_finishes() {
 }
 
 #[test]
-fn opus_plays_an_intro_once_then_loops_and_obeys_bus_pause() {
-    let stream = opus();
+fn cooked_opus_plays_an_intro_once_then_loops_and_obeys_bus_pause() {
+    let cooked = nara_audio::cook_audio(&opus_bytes()).unwrap();
+    let stream = AudioStream::from_cooked(cooked).unwrap();
     assert_eq!(stream.format(), AudioStreamFormat::Opus);
     assert_eq!(stream.sample_rate(), 48_000);
     assert_eq!(stream.duration(), millis(160));
@@ -594,8 +595,12 @@ fn step_until(app: &mut App, ready: impl Fn(&App) -> bool) {
 }
 
 fn opus() -> AudioStream {
+    AudioStream::from_bytes(opus_bytes()).unwrap()
+}
+
+fn opus_bytes() -> Vec<u8> {
     // FFmpeg/libopus encoded 160 ms of stereo audio. The tone moves from left to right at 35 ms.
-    AudioStream::from_bytes(hex_bytes(include_str!("fixtures/stereo.opus.hex"))).unwrap()
+    hex_bytes(include_str!("fixtures/stereo.opus.hex"))
 }
 
 fn looping(start: u64, from: u64, to: u64) -> AudioStreamSettings {
