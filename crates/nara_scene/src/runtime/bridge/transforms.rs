@@ -48,8 +48,9 @@ impl PackedTransform for Transform3d {
 
     fn append(self, values: &mut Vec<f32>) {
         values.extend(self.translation.to_array());
-        let rotation = if self.rotation.length_squared() <= 1e-12 {
-            Quat::IDENTITY
+        // Preserve invalid channels for the batch's finite-value validation.
+        let rotation = if self.rotation.is_finite() {
+            self.orientation()
         } else {
             self.rotation
         };
@@ -62,15 +63,16 @@ impl PackedTransform for Transform3d {
             return Err("invalid 3D transform stride");
         };
         let rotation = Quat::from_xyzw(qx, qy, qz, qw);
-        let length = rotation.length();
-        if !length.is_finite() || length <= 1e-6 {
-            return Err("quaternion length must be finite and greater than 1e-6");
+        if !rotation.is_finite() || rotation == Quat::from_array([0.0; 4]) {
+            return Err("quaternion must have finite components and nonzero length");
         }
-        Ok(Self {
+        let mut next = Self {
             translation: Vec3::new(tx, ty, tz),
-            rotation: rotation.normalize(),
+            rotation,
             scale: Vec3::new(sx, sy, sz),
-        })
+        };
+        next.rotation = next.orientation();
+        Ok(next)
     }
 }
 

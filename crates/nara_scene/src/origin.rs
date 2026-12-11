@@ -17,8 +17,6 @@ use crate::spatial::{
     propagate_spatial_3d,
 };
 
-mod schedule;
-
 /// Runs only on an origin change. Subsystems join [`WorldOriginRebaseSet`] in this schedule
 /// and read [`WorldOriginRebaseEvent`] as a resource. ECS global poses have already committed.
 /// Query parameters include disabled entities because their coordinates must stay valid when
@@ -84,7 +82,8 @@ impl Plugin for Spatial3dPlugin {
 
     fn build(&self, app: &mut App) -> Result<(), PluginError> {
         nara_scene_data::spatial::Spatial3dPlugin.build(app)?;
-        app.init_resource::<WorldOriginOffset3d>()?
+        app.include_disabled_entities_in_schedule(WorldOriginRebase)?
+            .init_resource::<WorldOriginOffset3d>()?
             .init_resource::<FloatingOriginSettings3d>()?
             .init_resource::<WorldOriginRebasePoses3d>()?
             .add_message::<WorldOriginRebaseEvent>()?
@@ -113,8 +112,7 @@ impl Plugin for Spatial3dPlugin {
     }
 
     fn finish(&self, app: &mut App) -> Result<(), PluginError> {
-        nara_scene_data::spatial::Spatial3dPlugin.finish(app)?;
-        schedule::include_disabled_entities(app.world_mut()?)
+        nara_scene_data::spatial::Spatial3dPlugin.finish(app)
     }
 }
 

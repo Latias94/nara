@@ -127,6 +127,7 @@ impl TweenSequence {
             reverse: false,
             repeat: TweenRepeat::Once,
             completed_cycles: 0,
+            pending_delta: std::time::Duration::ZERO,
             paused: false,
             finished: false,
             error: None,
@@ -208,6 +209,7 @@ impl TweenSequence {
         self.current = 0;
         self.reverse = false;
         self.completed_cycles = 0;
+        self.pending_delta = std::time::Duration::ZERO;
         self.finished = false;
         self.error = None;
         for step in &mut self.steps {

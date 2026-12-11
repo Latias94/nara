@@ -335,6 +335,73 @@ fn native_dynamic_map_decode_enforces_node_and_packed_byte_limits() {
 
 #[cfg(feature = "postcard")]
 #[test]
+fn dynamic_map_fields_share_one_postcard_element_budget() {
+    #[derive(Component, Debug, PartialEq, Schema)]
+    #[schema(id = "game.MapBudget", version = 1)]
+    struct MapBudget {
+        first: BTreeMap<String, ComponentValue>,
+        second: BTreeMap<String, ComponentValue>,
+        third: BTreeMap<String, ComponentValue>,
+        fourth: BTreeMap<String, ComponentValue>,
+        fifth: BTreeMap<String, ComponentValue>,
+    }
+
+    fn map(elements: usize) -> BTreeMap<String, ComponentValue> {
+        BTreeMap::from([(
+            "outer".into(),
+            ComponentValue::map([(
+                "inner",
+                ComponentValue::List(vec![ComponentValue::Null; elements - 2]),
+            )]),
+        )])
+    }
+
+    let schema = MapBudget::type_schema().unwrap();
+    for extra in [0, 1] {
+        let component = MapBudget {
+            first: map(16_383),
+            second: map(16_383),
+            third: map(16_383),
+            fourth: map(16_383),
+            fifth: map(4 + extra),
+        };
+        let bytes: Vec<u8> = [
+            &component.first,
+            &component.second,
+            &component.third,
+            &component.fourth,
+            &component.fifth,
+        ]
+        .into_iter()
+        .flat_map(|map| postcard::to_stdvec(&ComponentValue::Map(map.clone())).unwrap())
+        .collect();
+        let authored = component.encode_component().unwrap();
+        let native = component.encode_postcard();
+        let dynamic = schema.encode_postcard_value(&authored);
+        let decoded = MapBudget::decode_postcard(&bytes);
+        if extra == 0 {
+            assert_eq!(native.unwrap(), bytes);
+            assert_eq!(dynamic.unwrap(), bytes);
+            assert_eq!(decoded.unwrap(), component);
+        } else {
+            for error in [
+                native.unwrap_err(),
+                dynamic.unwrap_err(),
+                decoded.unwrap_err(),
+            ] {
+                assert!(
+                    error
+                        .to_string()
+                        .contains("collection element budget exceeded"),
+                    "{error}"
+                );
+            }
+        }
+    }
+}
+
+#[cfg(feature = "postcard")]
+#[test]
 fn native_dynamic_maps_require_canonical_key_order_at_every_level() {
     let inner =
         || ComponentValue::map([("abc", ComponentValue::Null), ("xyz", ComponentValue::Null)]);

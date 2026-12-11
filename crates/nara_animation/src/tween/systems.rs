@@ -10,7 +10,9 @@ use super::{
     ActiveConcurrentTweens, ActiveTweenSequences, ActiveTweens2d, ActiveTweens3d, Tween2d, Tween3d,
     TweenFinished, TweenRepeat, TweenSequence, Tweens,
 };
-use crate::{AnimationClock, PropertyAnimationError};
+use crate::{AnimationClock, PropertyAnimationError, player::is_native_transform_track};
+
+const MAX_SEQUENCE_STEPS_PER_UPDATE: usize = 256;
 
 pub(super) fn advance_tweens_2d(
     world: &mut World,
@@ -196,6 +198,81 @@ pub(super) fn advance_concurrent_tweens(
     }
 }
 
+struct SequencePeriod {
+    duration: Duration,
+    passes: u8,
+}
+
+impl SequencePeriod {
+    fn detect(world: &World, seq: &TweenSequence) -> Option<Self> {
+        let passes = match seq.repeat {
+            TweenRepeat::Once
+            | TweenRepeat::Loop(Some(0 | 1))
+            | TweenRepeat::PingPong(Some(0..=2)) => return None,
+            TweenRepeat::Loop(_) => 1,
+            TweenRepeat::PingPong(_) => 2,
+        };
+        let mut cycle = Duration::ZERO;
+        for step in &seq.steps {
+            if !step.valid
+                || step.error.is_some()
+                || step.speed <= 0.0
+                || step
+                    .tracks
+                    .fields
+                    .as_deref()
+                    .into_iter()
+                    .flatten()
+                    .any(|track| {
+                        !is_native_transform_track(
+                            world,
+                            &track.component,
+                            &track.path,
+                            &track.from,
+                            &track.to,
+                        )
+                    })
+            {
+                return None;
+            }
+            cycle = cycle.checked_add(step.unscaled_time(step.sequence_duration())?)?;
+        }
+        let duration = cycle.checked_mul(u32::from(passes))?;
+        if duration.is_zero()
+            || seq
+                .steps
+                .iter()
+                .any(|step| step.scaled_delta(duration) < step.sequence_duration())
+        {
+            return None;
+        }
+        Some(Self { duration, passes })
+    }
+
+    fn skip(&self, seq: &mut TweenSequence, remaining: &mut Duration) {
+        let period = self.duration.as_nanos();
+        let passes = u128::from(self.passes);
+        let available = (*remaining).as_nanos() / period;
+        let allowed = match seq.repeat {
+            TweenRepeat::Once => 0,
+            TweenRepeat::Loop(None) | TweenRepeat::PingPong(None) => u128::MAX,
+            TweenRepeat::Loop(Some(max)) | TweenRepeat::PingPong(Some(max)) => {
+                (u128::from(max) - seq.completed_cycles - 1) / passes
+            }
+        };
+        // Keep the final period for ordinary sampling, including exact boundaries and
+        // non-unit speeds whose rounded input duration may fall short of the endpoint.
+        let skipped = available.saturating_sub(1).min(allowed);
+        let nanos = remaining.as_nanos() - skipped * period;
+        let nanos_per_second = Duration::from_secs(1).as_nanos();
+        *remaining = Duration::new(
+            (nanos / nanos_per_second) as u64,
+            (nanos % nanos_per_second) as u32,
+        );
+        seq.completed_cycles = seq.completed_cycles.saturating_add(skipped * passes);
+    }
+}
+
 pub(super) fn advance_tween_sequences(
     world: &mut World,
     query: &mut ActiveTweenSequences,
@@ -206,13 +283,44 @@ pub(super) fn advance_tween_sequences(
     scratch.clear();
     scratch.extend(query.iter(world));
     for &entity in scratch.iter() {
-        let mut remaining = delta;
+        let Some(seq) = world.get::<TweenSequence>(entity) else {
+            continue;
+        };
+        if seq.clock != clock || seq.paused || seq.finished || seq.error.is_some() {
+            continue;
+        }
+        let mut remaining = delta.saturating_add(seq.pending_delta);
+        let period = SequencePeriod::detect(world, seq);
+        let first = if seq.reverse {
+            seq.steps.len().saturating_sub(1)
+        } else {
+            0
+        };
+        let mut sampled_passes = if seq.current == first
+            && seq
+                .steps
+                .get(first)
+                .is_some_and(|step| step.elapsed.is_zero())
+        {
+            Some(0)
+        } else {
+            None
+        };
+        if !seq.pending_delta.is_zero()
+            && let Some(mut seq) = world.get_mut::<TweenSequence>(entity)
+        {
+            seq.pending_delta = Duration::ZERO;
+        }
         let mut zero_progress_steps = 0usize;
-        loop {
+        for iteration in 0..=MAX_SEQUENCE_STEPS_PER_UPDATE {
             let (step_index, elapsed, consumed, progress, step_finished, tracks) = {
                 let Some(mut seq) = world.get_mut::<TweenSequence>(entity) else {
                     break;
                 };
+                if iteration == MAX_SEQUENCE_STEPS_PER_UPDATE {
+                    seq.pending_delta = remaining;
+                    break;
+                }
                 if seq.clock != clock || seq.paused || seq.finished || seq.error.is_some() {
                     break;
                 }
@@ -242,25 +350,14 @@ pub(super) fn advance_tween_sequences(
                     break;
                 }
                 let scaled = step.scaled_delta(remaining);
-                let passes = match step.repeat {
-                    TweenRepeat::Loop(Some(count)) | TweenRepeat::PingPong(Some(count)) => count,
-                    _ => 1,
-                };
-                let total_step = step
-                    .delay
-                    .saturating_add(step.duration.saturating_mul(passes));
+                let total_step = step.sequence_duration();
                 let elapsed = step.elapsed.saturating_add(scaled);
                 let (clamped_elapsed, consumed) = if elapsed >= total_step && step.speed > 0.0 {
                     let needed_scaled = total_step.saturating_sub(step.elapsed);
-                    let consumed_unscaled = if step.speed == 1.0 {
-                        needed_scaled
-                    } else {
-                        Duration::try_from_secs_f64(
-                            needed_scaled.as_secs_f64() / f64::from(step.speed),
-                        )
+                    let consumed_unscaled = step
+                        .unscaled_time(needed_scaled)
                         .unwrap_or(remaining)
-                        .min(remaining)
-                    };
+                        .min(remaining);
                     (total_step, consumed_unscaled)
                 } else {
                     (elapsed, remaining)
@@ -345,7 +442,7 @@ pub(super) fn advance_tween_sequences(
                     TweenRepeat::Once => false,
                     TweenRepeat::Loop(None) | TweenRepeat::PingPong(None) => true,
                     TweenRepeat::Loop(Some(max)) | TweenRepeat::PingPong(Some(max)) => {
-                        seq.completed_cycles < max
+                        seq.completed_cycles < u128::from(max)
                     }
                 };
                 if repeat_again {
@@ -353,8 +450,16 @@ pub(super) fn advance_tween_sequences(
                         seq.reverse = !seq.reverse;
                     }
                     seq.current = if seq.reverse { seq.steps.len() - 1 } else { 0 };
-                    for s in &mut seq.steps {
-                        s.restart();
+                    let current = seq.current;
+                    seq.steps[current].restart();
+                    if let Some(period) = &period {
+                        let passes = sampled_passes.map_or(0, |passes| passes + 1);
+                        if passes == period.passes {
+                            period.skip(&mut seq, &mut remaining);
+                            sampled_passes = Some(0);
+                        } else {
+                            sampled_passes = Some(passes);
+                        }
                     }
                 } else {
                     seq.finished = true;

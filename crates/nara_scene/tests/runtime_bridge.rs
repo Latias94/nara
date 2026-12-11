@@ -800,7 +800,7 @@ fn foreign_host_json_round_trip() {
     scaling::exercise_invalid_transform_writes(execute);
     scaling::exercise_non_finite_transform_reads(execute);
     scaling::exercise_transform_type_identity(execute);
-    scaling::exercise_default_quaternion(execute);
+    scaling::exercise_quaternion_roundtrip(execute);
 }
 
 #[cfg(feature = "postcard")]
@@ -832,7 +832,7 @@ fn foreign_host_postcard_round_trip() {
     scaling::exercise_non_finite_transform_reads(execute);
     scaling::exercise_non_finite_transform_writes(execute);
     scaling::exercise_transform_type_identity(execute);
-    scaling::exercise_default_quaternion(execute);
+    scaling::exercise_quaternion_roundtrip(execute);
 }
 
 #[test]

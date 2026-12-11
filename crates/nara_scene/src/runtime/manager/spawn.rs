@@ -19,7 +19,7 @@ pub fn switch_scene_sync(
     scene_id: AssetId,
 ) -> Result<SceneInstanceId, SceneError> {
     require_plugin(world)?;
-    world.resource::<SceneManager>().record_switch();
+    let kind = world.resource::<SceneManager>().sync_replacement();
     let root_pin = world
         .resource::<AssetServer>()
         .acquire_lease(AssetProductRef::primary(scene_id));
@@ -30,7 +30,7 @@ pub fn switch_scene_sync(
         scene_id,
         &asset,
         SceneInstantiateOptions::default(),
-        ActivationKind::Replace,
+        kind,
         root_pin,
     )
     .map(|outcome| outcome.instance)
@@ -163,7 +163,7 @@ pub fn switch_scene_asset_sync_with_options(
     options: SceneSpawnOptions,
 ) -> Result<SceneSpawnOutcome, SceneError> {
     require_plugin(world)?;
-    world.resource::<SceneManager>().record_switch();
+    let kind = world.resource::<SceneManager>().sync_replacement();
     let root_pin = world
         .resource::<AssetServer>()
         .acquire_lease(AssetProductRef::primary(scene_id));
@@ -176,7 +176,7 @@ pub fn switch_scene_asset_sync_with_options(
             skip_unregistered_dependencies: options.skip_unregistered_dependencies,
             ..SceneInstantiateOptions::default()
         },
-        ActivationKind::Replace,
+        kind,
         root_pin,
     )
 }

@@ -419,6 +419,12 @@ impl SceneManager {
         next_switch_epoch(&self.switch_epoch);
     }
 
+    fn sync_replacement(&self) -> ActivationKind {
+        ActivationKind::Replace {
+            sync_epoch: Some(self.switch_epoch.load(Ordering::Relaxed)),
+        }
+    }
+
     fn begin_switch(&mut self, instance: SceneInstanceId) {
         self.record_switch();
         if let Some(previous) = self.switching.replace(instance) {
@@ -665,8 +671,9 @@ pub(super) fn update_scenes(world: &mut World) {
                 }
             }
             Ok(Progress::Ready(asset)) => {
-                let kind = if world.resource::<SceneManager>().switching == Some(instance) {
-                    ActivationKind::Replace
+                let manager = world.resource::<SceneManager>();
+                let kind = if manager.switching == Some(instance) {
+                    ActivationKind::Replace { sync_epoch: None }
                 } else {
                     ActivationKind::Additive
                 };
@@ -740,13 +747,17 @@ fn instantiate_pending(
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ActivationKind {
     Additive,
-    Replace,
+    Replace { sync_epoch: Option<u64> },
     Transition,
 }
 
 impl ActivationKind {
     fn replaces_main(self) -> bool {
         self != Self::Additive
+    }
+
+    fn superseded(self, manager: &SceneManager) -> bool {
+        matches!(self, Self::Replace { sync_epoch: Some(epoch) } if manager.switch_epoch.load(Ordering::Relaxed) != epoch)
     }
 
     fn rebase_prepared(self, world: &mut World, scene: &mut PreparedScene<'_>, absolute: bool) {
@@ -818,7 +829,7 @@ fn commit_instance(
     if !manager.instances.contains_key(&instance) {
         return Err(cancelled());
     }
-    if manager.unload.contains(&instance) {
+    if manager.unload.contains(&instance) || kind.superseded(&manager) {
         unload(world, instance);
         return Err(cancelled());
     }
@@ -847,6 +858,7 @@ fn commit_instance(
     let entry = manager.instances.get(&instance).ok_or_else(cancelled)?;
     let result = if manager.unload.contains(&instance)
         || promotion.is_some_and(|previous| manager.main != previous)
+        || kind.superseded(manager)
         || (kind == ActivationKind::Transition && transition::staging_cancelled(world))
         || spawn::validate_activation_parent(world, scene_id, parent, replace).is_err()
         || !parents.into_iter().all(|(entity, expected_parent)| {
@@ -907,6 +919,14 @@ fn commit_instance(
     manager.world_revision = manager.world_revision.saturating_add(1);
     manager.pending.remove(&instance);
     if promotion.is_some() {
+        if matches!(
+            kind,
+            ActivationKind::Replace {
+                sync_epoch: Some(_)
+            }
+        ) {
+            manager.record_switch();
+        }
         if let Some(superseded) = superseded.filter(|&previous| previous != instance)
             && manager.switching == Some(superseded)
         {

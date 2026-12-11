@@ -369,6 +369,28 @@ enum TransformField {
     Z(f32),
 }
 
+pub(crate) fn is_native_transform_track(
+    world: &World,
+    component: &ComponentTypeId,
+    path: &ComponentFieldPath,
+    from: &KeyframeValue,
+    to: &KeyframeValue,
+) -> bool {
+    let applier = world
+        .get_resource::<PropertyAppliers>()
+        .and_then(|appliers| appliers.get(component));
+    match component.as_str() {
+        Transform2d::COMPONENT_ID => {
+            applier.is_some_and(|applier| applier.native_transform)
+                && [from, to]
+                    .into_iter()
+                    .all(|value| transform_field(path, value).is_ok_and(|field| field.is_some()))
+        }
+        Transform3d::COMPONENT_ID => applier.is_none() && TransformField3d::parse(path).is_some(),
+        _ => false,
+    }
+}
+
 fn transform_field(
     path: &ComponentFieldPath,
     value: &KeyframeValue,
