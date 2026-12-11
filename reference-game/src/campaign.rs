@@ -76,9 +76,13 @@ impl SaveSnapshot {
         let Some(latest) = slot.take_conflict::<Self>()? else {
             return Ok(false);
         };
+        let before = *self;
         self.merge_bests(latest.value.unwrap_or_default());
-        submit(self)?;
-        Ok(true)
+        let needs_write = latest.recovered || latest.value != Some(*self);
+        if needs_write {
+            submit(self)?;
+        }
+        Ok(needs_write || *self != before)
     }
 }
 

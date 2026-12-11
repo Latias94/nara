@@ -45,7 +45,7 @@ pub(super) fn read_with_settings(
                 .with_max_depth(1_024),
         )
         .with_option(gltf_displacement::register(
-            GltfOptions::default()
+            GltfOptions::khronos_validator()
                 .with_tangents_without_normals(GltfTangentsWithoutNormals::Ignore),
         ))
         .with_option(
@@ -236,5 +236,123 @@ mod tests {
             read_error.kind(),
             baozi::ImportErrorKind::InvalidData { .. }
         ));
+    }
+
+    fn base64_encode(bytes: &[u8]) -> String {
+        const TABLE: &[u8; 64] =
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+        for chunk in bytes.chunks(3) {
+            let b0 = chunk[0];
+            let b1 = *chunk.get(1).unwrap_or(&0);
+            let b2 = *chunk.get(2).unwrap_or(&0);
+            out.push(TABLE[(b0 >> 2) as usize] as char);
+            out.push(TABLE[(((b0 & 0x03) << 4) | (b1 >> 4)) as usize] as char);
+            out.push(if chunk.len() > 1 {
+                TABLE[(((b1 & 0x0f) << 2) | (b2 >> 6)) as usize] as char
+            } else {
+                '='
+            });
+            out.push(if chunk.len() > 2 {
+                TABLE[(b2 & 0x3f) as usize] as char
+            } else {
+                '='
+            });
+        }
+        out
+    }
+
+    #[test]
+    fn khronos_validator_strict_rules_are_enforced_explicitly() {
+        let meta = model_meta();
+        let path = AssetSourcePath::new("models/strict.gltf").unwrap();
+        let context = ImportContext::new(&meta, "test").with_source_path(&path);
+
+        // 1. Float normal with length 0.999952434 (ClearCoatTest boundary) is accepted under
+        // Khronos Validator's 0.00674 direction tolerance.
+        let mut normal_buf = Vec::new();
+        for position in [[0.0f32, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]] {
+            for value in position {
+                normal_buf.extend_from_slice(&value.to_le_bytes());
+            }
+        }
+        for _ in 0..3 {
+            for value in [0.0f32, 0.0, 0.999_952_43] {
+                normal_buf.extend_from_slice(&value.to_le_bytes());
+            }
+        }
+        let normal_uri = format!(
+            "data:application/octet-stream;base64,{}",
+            base64_encode(&normal_buf)
+        );
+        let accepted_normals = format!(
+            r#"{{
+                "asset": {{"version": "2.0"}},
+                "buffers": [{{"byteLength": {}, "uri": "{normal_uri}"}}],
+                "bufferViews": [
+                    {{"buffer": 0, "byteOffset": 0, "byteLength": 36}},
+                    {{"buffer": 0, "byteOffset": 36, "byteLength": 36}}
+                ],
+                "accessors": [
+                    {{"bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3", "min": [0, 0, 0], "max": [1, 1, 0]}},
+                    {{"bufferView": 1, "componentType": 5126, "count": 3, "type": "VEC3"}}
+                ],
+                "meshes": [{{"primitives": [{{"attributes": {{"POSITION": 0, "NORMAL": 1}}}}]}}],
+                "nodes": [{{"mesh": 0}}]
+            }}"#,
+            normal_buf.len()
+        );
+        assert!(read(accepted_normals.as_bytes(), &context).is_ok());
+
+        // 2. Raw JSON node rotation component outside [-1, 1] is rejected before f32 rounding.
+        let bad_rotation = format!(
+            r#"{{
+                "asset": {{"version": "2.0"}},
+                "buffers": [{{"byteLength": 36, "uri": "data:application/octet-stream;base64,{}"}}],
+                "bufferViews": [{{"buffer": 0, "byteOffset": 0, "byteLength": 36}}],
+                "accessors": [{{"bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3", "min": [0, 0, 0], "max": [1, 1, 0]}}],
+                "meshes": [{{"primitives": [{{"attributes": {{"POSITION": 0}}}}]}}],
+                "nodes": [{{"mesh": 0, "rotation": [0, 0, 0, -1.00000001]}}]
+            }}"#,
+            base64_encode(&normal_buf[..36])
+        );
+        assert!(read(bad_rotation.as_bytes(), &context).is_err());
+
+        // 3. Quantized U8 WEIGHTS_0 = [64, 64, 64, 64] (encoded sum 256) is rejected.
+        let mut skin_buf = normal_buf[..36].to_vec();
+        for _ in 0..3 {
+            skin_buf.extend_from_slice(&[0u8, 1, 2, 3]);
+        }
+        for _ in 0..3 {
+            skin_buf.extend_from_slice(&[64u8, 64, 64, 64]);
+        }
+        let bad_weights = format!(
+            r#"{{
+                "asset": {{"version": "2.0"}},
+                "buffers": [{{"byteLength": {}, "uri": "data:application/octet-stream;base64,{}"}}],
+                "bufferViews": [
+                    {{"buffer": 0, "byteOffset": 0, "byteLength": 36}},
+                    {{"buffer": 0, "byteOffset": 36, "byteLength": 12}},
+                    {{"buffer": 0, "byteOffset": 48, "byteLength": 12}}
+                ],
+                "accessors": [
+                    {{"bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3", "min": [0, 0, 0], "max": [1, 1, 0]}},
+                    {{"bufferView": 1, "componentType": 5121, "count": 3, "type": "VEC4"}},
+                    {{"bufferView": 2, "componentType": 5121, "count": 3, "type": "VEC4"}}
+                ],
+                "meshes": [{{"primitives": [{{"attributes": {{"POSITION": 0, "JOINTS_0": 1, "WEIGHTS_0": 2}}}}]}}],
+                "skins": [{{"joints": [1, 2, 3, 4]}}],
+                "nodes": [
+                    {{"mesh": 0, "skin": 0}},
+                    {{"name": "J0"}},
+                    {{"name": "J1"}},
+                    {{"name": "J2"}},
+                    {{"name": "J3"}}
+                ]
+            }}"#,
+            skin_buf.len(),
+            base64_encode(&skin_buf)
+        );
+        assert!(read(bad_weights.as_bytes(), &context).is_err());
     }
 }

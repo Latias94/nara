@@ -302,6 +302,9 @@ impl WebSaveSlot<ResilientWebSaveBackend> {
     }
 
     pub(crate) fn retry_recovery(self: &Arc<Self>, recovery_due: bool) -> Result<(), SaveError> {
+        if self.backend().write_unavailable_reason().is_some() {
+            return Ok(());
+        }
         // Some browsers lack BroadcastChannel. Periodically check an unresolved write there too.
         if self.waiting_for_recovery()? && (recovery_due || self.backend().take_change_hint()) {
             self.retry()?;

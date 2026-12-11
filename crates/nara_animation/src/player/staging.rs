@@ -6,10 +6,7 @@ use bevy_ecs::{
     entity::Entity,
     world::World,
 };
-use nara_reflect::{
-    ComponentFieldPath, ComponentTypeId, ComponentValue, Schema, TypeSchema,
-    validate_component_value,
-};
+use nara_reflect::{ComponentFieldPath, ComponentTypeId, ComponentValue, Schema};
 
 use nara_scene::{
     SchemaPropertyOps,
@@ -179,7 +176,6 @@ type SchemaFieldWrite = (ComponentFieldPath, ComponentValue);
 
 pub(crate) struct ValidatedSchemaSlot {
     pub(crate) slot: usize,
-    pub(crate) schema: TypeSchema,
     pub(crate) entries: Vec<SchemaFieldWrite>,
     pub(crate) restores: Vec<SchemaFieldWrite>,
     pub(crate) reinsert: Option<CommitCallback>,
@@ -283,7 +279,7 @@ impl<'a> PropertyBatch<'a> {
         for ((entity, _), stage) in self.schema {
             if let Some(validated) = stage.validated {
                 if let Some(candidate) = stage.value.as_ref() {
-                    validate_component_value(&validated.schema, candidate)?;
+                    validated.ops.validate_candidate(candidate)?;
                 }
                 let slot = validated.slot;
                 self.writes[slot] = validated.into_commit(entity);

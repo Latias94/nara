@@ -660,3 +660,83 @@ fn animation_graph_attached_on_prefab_ready_targets_each_instances_own_children(
             < 1e-3
     );
 }
+
+#[test]
+fn prefab_commands_hydrate_valid_clips_and_fail_on_truncated_clips() {
+    use bevy_ecs::message::Messages;
+    use nara_scene::{PrefabCommandsExt, SceneEvent};
+
+    #[derive(Default, Resource)]
+    struct ReadyEvents(Vec<PrefabReady>);
+
+    let valid_prefab = asset(920);
+    let broken_prefab = asset(921);
+    let valid_clip = asset(922);
+    let broken_clip = asset(923);
+    let build_prefab = |prefab_id: AssetId, clip_id: AssetId| {
+        let mut target = row(TARGET, "Animated", None);
+        target
+            .set(&Transform2d::from_translation(Vec2::ZERO))
+            .unwrap();
+        target.set(&AnimationSource { clip: clip_id }).unwrap();
+        let doc = document(prefab_id.as_uuid().as_u128(), vec![target]);
+        cook_prefab(prefab_id, &doc, &catalog(), |_| Err("unexpected prefab")).unwrap()
+    };
+    let valid_cooked = build_prefab(valid_prefab, valid_clip);
+    let broken_cooked = build_prefab(broken_prefab, broken_clip);
+    let mut app = app(cooked_source([
+        (valid_prefab, NpakEntryKind::Prefab, valid_cooked.bytes),
+        (broken_prefab, NpakEntryKind::Prefab, broken_cooked.bytes),
+        (
+            valid_clip,
+            NpakEntryKind::PropertyAnimation,
+            animation(14.0).encode_cooked().unwrap(),
+        ),
+        (broken_clip, NpakEntryKind::PropertyAnimation, vec![0xFF]),
+    ]));
+    {
+        let world = app.world_mut().unwrap();
+        world.insert_resource(ReadyEvents::default());
+        world.add_observer(
+            |ready: On<PrefabReady>, mut events: bevy_ecs::prelude::ResMut<ReadyEvents>| {
+                events.0.push(*ready.event());
+            },
+        );
+        let mut cursor = world
+            .resource::<Messages<SceneEvent>>()
+            .get_cursor_current();
+        world
+            .commands()
+            .instantiate_prefab(valid_prefab, PrefabInstantiateOptions::default());
+        world
+            .commands()
+            .instantiate_prefab(broken_prefab, PrefabInstantiateOptions::default());
+        world.flush();
+
+        let ready = &world.resource::<ReadyEvents>().0;
+        assert_eq!(ready.len(), 1);
+        assert_eq!(ready[0].prefab, valid_prefab);
+        let failures: Vec<_> = cursor
+            .read(world.resource::<Messages<SceneEvent>>())
+            .filter_map(|event| match event {
+                SceneEvent::Failed {
+                    scene_id, message, ..
+                } => Some((*scene_id, message.clone())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(failures.len(), 1);
+        assert_eq!(failures[0].0, broken_prefab);
+    }
+
+    app.step_fixed(STEP).unwrap();
+    let ready_root = app.world().resource::<ReadyEvents>().0[0].entity;
+    assert_eq!(
+        app.world()
+            .get::<Transform2d>(ready_root)
+            .unwrap()
+            .translation
+            .x,
+        14.0
+    );
+}

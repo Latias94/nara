@@ -44,13 +44,7 @@ pub(super) fn prepare_schema_property<T>(
     let first_field = staged.value.is_none();
     let restore_path = ComponentFieldPath::new(path.segments().first().cloned());
     let validate_batch = schema.has_value_validator();
-    component.stage_field(
-        path,
-        value.clone(),
-        &schema,
-        &mut staged.value,
-        validate_batch,
-    )?;
+    component.stage_field(path, value.clone(), &mut staged.value, validate_batch)?;
     let reinsert = first_field
         .then(|| ops.capture_restore(world, entity))
         .transpose()?;
@@ -58,7 +52,6 @@ pub(super) fn prepare_schema_property<T>(
         let slot = staged.validated.get_or_insert_with(|| ValidatedSchemaSlot {
             slot: next_slot,
             ops,
-            schema,
             entries: Vec::new(),
             restores: Vec::new(),
             reinsert,
@@ -77,17 +70,9 @@ pub(super) fn prepare_schema_property<T>(
     let before = component.read_field(&restore_path)?;
     let path = path.clone();
     Ok(Some(CommitProperty::schema(
+        move |world| ops.write_field(world, entity, &path, value).is_ok(),
         move |world| {
-            ops.write_field(world, entity, &path, value, &schema)
-                .is_ok()
-        },
-        move |world| {
-            if let Ok(schema) = ops
-                .values(world, entity)
-                .and_then(|component| component.schema().map_err(Into::into))
-            {
-                let _ = ops.write_field(world, entity, &restore_path, before, &schema);
-            }
+            let _ = ops.write_field(world, entity, &restore_path, before);
         },
         reinsert,
     )))
@@ -97,21 +82,15 @@ impl ValidatedSchemaSlot {
     pub(super) fn into_commit(self, entity: Entity) -> CommitProperty {
         let Self {
             ops,
-            schema,
             entries,
             restores,
             reinsert,
             ..
         } = self;
         CommitProperty::schema(
-            move |world| ops.write_fields(world, entity, &entries, &schema).is_ok(),
+            move |world| ops.write_fields(world, entity, &entries).is_ok(),
             move |world| {
-                if let Ok(schema) = ops
-                    .values(world, entity)
-                    .and_then(|component| component.schema().map_err(Into::into))
-                {
-                    let _ = ops.write_fields(world, entity, &restores, &schema);
-                }
+                let _ = ops.write_fields(world, entity, &restores);
             },
             reinsert,
         )
@@ -134,7 +113,7 @@ pub(super) fn validate_schema_property(
 ) -> Result<(), PropertyAnimationError> {
     let schema = component.schema()?;
     let value = schema_value(component, &schema, path, value)?;
-    component.validate_field(path, value, &schema)?;
+    component.validate_field(path, value)?;
     Ok(())
 }
 

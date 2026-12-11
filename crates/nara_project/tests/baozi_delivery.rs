@@ -737,3 +737,81 @@ fn recook_one(project: &Path, before: &NpakArchive, changed: AssetProductRef) ->
     assert_eq!(changes, [changed]);
     after
 }
+
+#[test]
+fn baozi_upgrade_invalidates_stale_v1_import_cache_entries() {
+    use nara_asset::{
+        AssetImporter, AssetSourcePath, ImportContext, ImportError, ImportedBundle,
+        ImportedProduct, cook::ImportCache,
+    };
+
+    struct LegacyV1Importer;
+
+    impl AssetImporter for LegacyV1Importer {
+        fn id(&self) -> &str {
+            nara_import_baozi::IMPORTER_ID
+        }
+
+        fn version(&self) -> &str {
+            "nara.baozi.v1"
+        }
+
+        fn extensions(&self) -> &[&str] {
+            nara_asset::MODEL_EXTENSIONS
+        }
+
+        fn import(
+            &self,
+            _bytes: &[u8],
+            ctx: &ImportContext<'_>,
+        ) -> Result<ImportedBundle, ImportError> {
+            ImportedBundle::new(
+                ImportedProduct::new(
+                    AssetProductRef::primary(ctx.source_id()),
+                    NpakEntryKind::Model,
+                    vec![1, 2, 3],
+                    Vec::new(),
+                ),
+                Vec::new(),
+            )
+        }
+    }
+
+    let project = tempfile::tempdir().unwrap();
+    let cache = ImportCache::new(project.path()).unwrap();
+    let meta = AssetMeta::from_ron(
+        r#"AssetMeta(id: "a3f0ba10-0999-7000-8000-000000000001", importer: "nara.baozi", settings: ())"#,
+    )
+    .unwrap();
+    let source_path = AssetSourcePath::new("models/rotation_edge.gltf").unwrap();
+    let context = ImportContext::new(&meta, "desktop").with_source_path(&source_path);
+    // Node rotation outside [-1, 1] in raw JSON was accepted by baozi 0.1.1 after f32 rounding,
+    // and is rejected by baozi 0.2.2.
+    let gltf = br#"{
+        "asset": {"version": "2.0"},
+        "buffers": [{"byteLength": 36, "uri": "data:application/octet-stream;base64,AAAAAAAAAAAAAAAAAACAPwAAAAAAAAAAAAAAAAAAgD8AAAAA"}],
+        "bufferViews": [{"buffer": 0, "byteOffset": 0, "byteLength": 36}],
+        "accessors": [{"bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3", "min": [0, 0, 0], "max": [1, 1, 0]}],
+        "meshes": [{"primitives": [{"attributes": {"POSITION": 0}}]}],
+        "nodes": [{"mesh": 0, "rotation": [0, 0, 0, -1.00000001]}]
+    }"#;
+
+    let mut legacy_registry = ImporterRegistry::new();
+    legacy_registry.register(LegacyV1Importer).unwrap();
+    let (_, legacy_hit) = cache
+        .get_or_import_bundle(&legacy_registry, gltf, &context)
+        .unwrap();
+    assert!(!legacy_hit);
+
+    let mut current_registry = ImporterRegistry::new();
+    nara_import_baozi::register(&mut current_registry).unwrap();
+    let warm_error = cache
+        .get_or_import_bundle(&current_registry, gltf, &context)
+        .unwrap_err();
+    let cold_project = tempfile::tempdir().unwrap();
+    let cold_cache = ImportCache::new(cold_project.path()).unwrap();
+    let cold_error = cold_cache
+        .get_or_import_bundle(&current_registry, gltf, &context)
+        .unwrap_err();
+    assert_eq!(warm_error.to_string(), cold_error.to_string());
+}

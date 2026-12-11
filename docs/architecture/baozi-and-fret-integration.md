@@ -76,9 +76,10 @@ release Cook for the large textures.
 [PBR sample instructions](../../README.md#examples-3d-pbr--verification)
 
 The Khronos `CompareClearcoat` fixture also uses `KHR_materials_ior`, which the Nara adapter
-rejects. Baozi strict import rejects `ClearCoatTest` at `NORMAL` accessor 4 on the same Khronos
-revision. The shortest of the accessor's 1,113 float normals has length 0.999952434, outside
-Baozi's float direction tolerance of four `f32::EPSILON`.
+rejects. Baozi `0.2.2` defaults to `GltfOptions::khronos_validator()` matching Khronos
+`glTF-Validator 2.0.0-dev.3.10`: the `0.999952434`-length float normals in `ClearCoatTest` fall
+within the Khronos direction tolerance (`0.00674`), while raw JSON node rotations outside `[-1, 1]`
+and quantized U8 skin weights whose encoded components exceed `255` are rejected in strict mode.
 [CompareClearcoat](https://github.com/KhronosGroup/glTF-Sample-Assets/tree/e124e8d/Models/CompareClearcoat)
 [ClearCoatTest](https://github.com/KhronosGroup/glTF-Sample-Assets/tree/e124e8d/Models/ClearCoatTest)
 
@@ -113,7 +114,7 @@ mesh and primitive ordinal. The report also carries Baozi's warning codes and so
 When a re-export removes a referenced product, Cook identifies the source and the scene or
 asset that references it.
 
-The cache key includes the adapter version `nara.baozi.v1` and the cooked product format version.
+The cache key includes the adapter version `nara.baozi.v1+baozi-0.2.2` and the cooked product format version.
 The primary model ID comes from its source sidecar. The adapter retains typed Baozi errors with
 their reported path and error code.
 [Baozi source-ordinal change](https://github.com/Latias94/baozi/commit/447bb53f)

@@ -391,6 +391,7 @@ jobs:
       - run: cargo check -p nara --locked --no-default-features --features full-2d --test runtime_profiles --target wasm32-unknown-unknown
       - run: cargo check -p nara --locked --no-default-features --features full-3d --test runtime_profiles --target wasm32-unknown-unknown
       - run: cargo check -p nara_scene --locked --no-default-features --features runtime --lib --target wasm32-unknown-unknown
+      - run: cargo check -p nara_animation --locked --no-default-features --features runtime --lib --target wasm32-unknown-unknown
       - run: cargo check -p nara_nav --locked --lib --target wasm32-unknown-unknown
       - run: cargo check -p nara --locked --no-default-features --features nav-3d --lib --target wasm32-unknown-unknown
       - run: cargo check -p nara --locked --no-default-features --features shader-wesl --lib --target wasm32-unknown-unknown

@@ -1,5 +1,6 @@
 use std::{collections::BTreeSet, time::Duration};
 
+#[cfg(any(feature = "authoring", feature = "runtime"))]
 use nara_core::Vec2;
 
 use super::{
