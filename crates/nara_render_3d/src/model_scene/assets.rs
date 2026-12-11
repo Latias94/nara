@@ -4,6 +4,7 @@ use std::{
     sync::{Arc, Weak},
 };
 
+use nara_animation::PropertyAnimationClip;
 use nara_asset::{
     Asset, AssetError, AssetHandleId, AssetLoadError, AssetProductRef, AssetServer,
     AssetSlotRevision, AssetState, AssetStates, AssetVersion, Assets, Handle, LoadState,
@@ -13,7 +14,6 @@ use nara_asset::{
     model::{Material3dAsset, MeshAsset, ModelAsset, SkeletonAsset},
 };
 use nara_ecs::{Resource, World};
-use nara_scene::animation::PropertyAnimationClip;
 
 use super::{ModelScene3d, ModelSceneError};
 

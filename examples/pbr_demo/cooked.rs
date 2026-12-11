@@ -1,13 +1,13 @@
 use std::{error::Error, path::Path, sync::Arc, time::Duration};
 
 use nara::{
+    animation::PropertyAnimationClip,
     asset::{
         AssetProductRef, load_asset_product_sync,
         model::{Material3dAsset, MeshAsset, ModelAsset, SkeletonAsset},
     },
     core::Affine3A,
     prelude::*,
-    scene::animation::PropertyAnimationClip,
 };
 
 use super::DemoMesh;

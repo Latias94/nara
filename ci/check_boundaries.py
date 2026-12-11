@@ -345,8 +345,10 @@ if __name__ == "__main__":
         profile_bans[profile] = rf"{opposite}|{desktop}|{fret}"
         profile_bans[f"full-{profile}"] = opposite
     for target in ((), wasm):
-        check_dependencies("nara_scene", re.compile(r"^spade$"), *target,
+        check_dependencies("nara_animation", re.compile(r"^(?:ron|spade)$"), *target,
                            "--no-default-features", "--features", "runtime")
+        check_dependencies("nara_scene", re.compile(r"^(?:nara_animation|spade)$"), *target,
+                           "--all-features")
         for profile, forbidden in profile_bans.items():
             options = (*target, "--no-default-features", "--features", profile)
             # Rapier 2D still uses Spade through Parry, independently of animation graphs.
@@ -419,6 +421,8 @@ if __name__ == "__main__":
         "--features", "desktop",
     )
     check_fret_authoring()
+    check_dependencies("nara_animation", re.compile(r"^(?:wgpu|winit)$"), "--all-features", "--target", "all")
+    check_dependencies("nara_scene_data", re.compile(r"^(?:nara_animation|spade|wgpu|winit)$"), "--all-features", "--target", "all")
     check_dependencies("nara_shader_build", re.compile(r"^(?:wgpu|winit|nara_ecs|bevy_ecs)$"), "--all-features")
     check_dependencies("nara_project", re.compile(rf"{EDITOR_PACKAGE_PATTERN}|^(?:wgpu|winit)$"), "--all-features")
     check_dependencies("nara_import_baozi", re.compile(rf"{EDITOR_PACKAGE_PATTERN}|^(?:wgpu|winit)$"))

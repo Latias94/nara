@@ -16,7 +16,7 @@ dependencies. Shared textures require Cargo to resolve the same WGPU package ide
 | Repository | Contract |
 | --- | --- |
 | `nara` | Own the engine, reference games, and workflows. Use Rust Edition 2024 and MSRV `1.97.1`. |
-| `baozi` | Import GLB, glTF, OBJ, PLY, and STL through the authoring-only `nara_import_baozi`. Use crates.io `baozi = "0.1"`, currently locked to `0.1.1`. |
+| `baozi` | Import GLB, glTF, OBJ, PLY, and STL through the authoring-only `nara_import_baozi`. Use crates.io `baozi = "0.2"`, currently locked to `0.2.2`. |
 | `dockspace` | Use the crates.io `0.1.0` release as the docking session engine. `fret-host` integrates it directly for M15B. |
 | `fret` | Pin every `fret-*` package, including hostless `fret-base`, to `67a3b7a0eb0f47df4bad62a210c814cd2853d947` from `https://github.com/Latias94/fret` across the active lockfiles. |
 
@@ -29,8 +29,12 @@ share exact component identities without linking `wgpu` or `winit`; `headless` e
 native shell connects the UI-framework-independent `nara_editor_core` to those services. Keep
 `nara_render_data`, `nara_project`, and `nara_import_baozi` free of `wgpu` and `winit`. `nara_gameplay_3d` sits above `nara_render_3d` (zero direct `wgpu` usage) to own camera rigs, picking, and pose processing while keeping `nara_render_3d` free of input, physics, and gameplay middleware.
 
-The root facade exposes `DefaultPlugins` and `prelude` alongside 33 member crates under `crates/`.
-The standalone editor workspace holds the two frozen crates `nara_editor` and `nara_editor_viewport`.
+`nara_scene` owns scene loading and native Schema field access. `nara_scene_data` owns shared
+prefab target bindings. `nara_animation` depends on these seams for clips, graphs, tweens, and
+sequencer timelines. Only its `cook` feature selects Spade for blend-space baking.
+
+The root facade exposes `DefaultPlugins` and `prelude`. Of the 34 crates under `crates/`, 32 belong
+to the main workspace. The two frozen editor crates build in the standalone editor workspace.
 The root package builds `tools/nara_shot/main.rs` as a separate `nara-shot` executable only with
 `tool-shot`. The headless CLI dispatches it out of process. See [the workspace map](../overview.md).
 
@@ -81,9 +85,11 @@ Maintain one active roadmap. Target cold CI under 15 minutes and warm CI under 3
   WESL (`edges="normal"`). Native full profiles and native reference-game `desktop` graphs exclude
   `web-sys`. The script enforces one registry WGPU identity per lockfile, the shared Fret Git pin,
   and aligned package versions. `nara_ui` with only `fret-authoring` stays free of `wgpu` and
-  `winit` across all targets. `nara_render_data`, `nara_project`, and `nara_import_baozi` stay GPU-
-  and window-free, and `nara_render_data` stays free of renderer and native-device crates. Editor core and gizmo
-  stay free of native UI frameworks and Dockspace. The script also rejects retired Rust patterns,
+  `winit` across all targets. `nara_animation`, `nara_render_data`, `nara_project`, and
+  `nara_import_baozi` stay GPU- and window-free. `nara_animation/runtime` excludes Spade and RON,
+  and all features of `nara_scene` exclude Spade. Rapier 2D uses Spade through Parry in 2D profiles.
+  `nara_render_data` stays free of renderer and native-device crates. Editor core and gizmo stay
+  free of native UI frameworks and Dockspace. The script also rejects retired Rust patterns,
   raw `.wgsl` files under `crates/`, machine-local paths in release docs, missing MIT or Apache
   licenses, starter WGPU patches, and Linux audio graphs that lose ALSA or the full profiles'
   PipeWire support.

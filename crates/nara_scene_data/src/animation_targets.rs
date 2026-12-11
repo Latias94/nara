@@ -1,8 +1,36 @@
 use std::collections::BTreeMap;
 #[cfg(feature = "authoring")]
 use std::collections::BTreeSet;
+#[cfg(feature = "runtime")]
+use std::sync::Arc;
 
 use nara_core::EntityUuid;
+
+/// A scene's shared UUID bindings and the owner whose scope resolves its authored targets.
+#[cfg(feature = "runtime")]
+#[derive(Clone, Debug, bevy_ecs::component::Component)]
+pub struct AnimationTargetScope {
+    bindings: Arc<AnimationTargetBindings>,
+    owner: EntityUuid,
+}
+
+#[cfg(feature = "runtime")]
+impl AnimationTargetScope {
+    #[must_use]
+    pub fn new(bindings: Arc<AnimationTargetBindings>, owner: EntityUuid) -> Self {
+        Self { bindings, owner }
+    }
+
+    #[must_use]
+    pub fn owner(&self) -> EntityUuid {
+        self.owner
+    }
+
+    #[must_use]
+    pub fn resolve(&self, authored: EntityUuid) -> EntityUuid {
+        self.bindings.resolve(self.owner, authored)
+    }
+}
 
 /// The lookup scopes of animation references in a flattened scene. Each prefab instance's UUID
 /// map is stored once and can be shared by every player authored in or mounted through it.

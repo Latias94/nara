@@ -1,6 +1,7 @@
 pub mod bridge;
 mod manager;
 mod prefab_asset;
+mod schema_properties;
 mod tilemap;
 
 use std::{
@@ -44,6 +45,7 @@ pub use manager::{
     switch_scene_asset_sync_with_options, switch_scene_sync,
 };
 pub use prefab_asset::{PrefabAsset, PrefabAssetLoader};
+pub use schema_properties::{SchemaPropertyError, SchemaPropertyOps, SchemaPropertyValues};
 pub use tilemap::{ResolveTilemapAssets, TilemapAsset};
 
 /// Validated NSCN bytes with the immediate and deferred product references required by their
@@ -331,18 +333,12 @@ pub struct SceneRegistry {
 }
 
 impl SceneRegistry {
-    pub(crate) fn property_applier(
+    /// Looks up native Schema field operations by the stable component ID.
+    pub fn schema_properties(
         &self,
         component: &nara_reflect::ComponentTypeId,
-    ) -> Option<crate::animation::PrepareSchemaProperty> {
-        self.native.property_applier(component)
-    }
-
-    pub(crate) fn property_reader(
-        &self,
-        component: &nara_reflect::ComponentTypeId,
-    ) -> Option<crate::animation::ReadSchemaProperty> {
-        self.native.property_reader(component)
+    ) -> Option<SchemaPropertyOps> {
+        self.native.schema_properties(component)
     }
 
     /// Decodes a candidate with this registry, checks its typed references against `source`,

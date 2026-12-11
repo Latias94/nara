@@ -6,20 +6,18 @@ use baozi::scene::{
     AnimationChannel, AnimationClip, AnimationExtrapolation, AnimationInterpolation,
     AnimationTarget, AnimationValues, MeshInstanceId, NodeId,
 };
+use nara_animation::{
+    Easing, KeyframeValue, MAX_PROPERTY_ANIMATION_KEYFRAMES, MAX_PROPERTY_ANIMATION_TRACKS,
+    PropertyAnimationClip, PropertyAnimationClipError, PropertyKeyframe, PropertyPlaybackMode,
+    PropertyTrack,
+};
 use nara_asset::{
     ImportContext, ImportError, ImportedProduct, NpakEntryKind,
     model::{ModelNode, named_animation_product},
 };
 use nara_core::{EntityUuid, Quat, Vec3, Vec4};
 use nara_reflect::{ComponentFieldPath, ComponentFieldPathSegment, ComponentTypeId, Schema};
-use nara_scene::{
-    animation::{
-        Easing, KeyframeValue, MAX_PROPERTY_ANIMATION_KEYFRAMES, MAX_PROPERTY_ANIMATION_TRACKS,
-        PropertyAnimationClip, PropertyAnimationClipError, PropertyKeyframe, PropertyPlaybackMode,
-        PropertyTrack,
-    },
-    spatial::{MorphWeights3d, Transform3d},
-};
+use nara_scene::spatial::{MorphWeights3d, Transform3d};
 
 use crate::ModelImportAnimation;
 

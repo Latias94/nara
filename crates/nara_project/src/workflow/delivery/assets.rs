@@ -4,6 +4,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
+use nara_animation::PropertyAnimationClip;
 use nara_asset::{
     AssetMeta, AssetPathScope, AssetProductRef, AssetRecord, AssetReferenceDemand, AssetSourcePath,
     BAKED_SCENE_IMPORTER, ImportContext, ImportedBundle, ImportedProduct, ImporterRegistry,
@@ -39,7 +40,6 @@ use nara_render_data::{
     animation::{SpriteAnimationSet, validate_sprite_animation_clip},
 };
 use nara_scene::{
-    animation::PropertyAnimationClip,
     authoring::{SceneDocument, SpriteSource, TilemapSource, prefab::expand_prefabs},
     components::{
         AnimationSource, Mesh3dSource, ModelScene3dSource, SpriteAnimatorSource,
@@ -644,7 +644,7 @@ impl Cooker {
                 PropertyAnimationClip::from_cooked(&bytes).map_err(|error| asset.error(error))?;
             }
             NpakEntryKind::AnimationGraph => {
-                let graph = nara_scene::animation::graph::CookedAnimationGraph::from_cooked(&bytes)
+                let graph = nara_animation::graph::CookedAnimationGraph::from_cooked(&bytes)
                     .map_err(|error| asset.error(error))?;
                 linked.extend(
                     graph
@@ -751,7 +751,7 @@ impl Cooker {
                     .map_err(|error| asset.error(error))?;
             }
             NpakEntryKind::Timeline => {
-                let timeline = nara_scene::timeline::TimelineAsset::from_cooked(&bytes)
+                let timeline = nara_animation::timeline::TimelineAsset::from_cooked(&bytes)
                     .map_err(|error| asset.error(error))?;
                 linked.extend(
                     timeline

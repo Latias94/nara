@@ -5,8 +5,7 @@ use nara_ecs::{Component, Entity, Query, With};
 use nara_render_core::{ViewportRect, view::orthographic_half_extents};
 use nara_render_data::camera_effects::{CameraBlendState, CameraCutReader};
 use nara_scene::{
-    Name, SceneMember,
-    animation::Easing,
+    Easing, Name, SceneMember,
     spatial::{GlobalTransform2d, InheritedVisibility, Transform2d},
 };
 

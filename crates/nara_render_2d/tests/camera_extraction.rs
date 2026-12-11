@@ -722,8 +722,8 @@ fn virtual_camera_view(app: &App, entity: Entity) -> ViewMapping2d {
 
 #[test]
 fn virtual_camera_priority_and_lens_blend_retarget_from_the_last_displayed_shot() {
+    use nara_animation::Easing;
     use nara_render_2d::camera::VirtualCamera2d;
-    use nara_scene::animation::Easing;
 
     let mut app = virtual_camera_fixture();
     let world = app.world_mut().unwrap();
@@ -865,16 +865,14 @@ fn virtual_camera_priority_and_lens_blend_retarget_from_the_last_displayed_shot(
 
 #[test]
 fn timeline_markers_cut_by_name_and_blend_to_a_bound_entity() {
+    use nara_animation::AnimationPlugin;
+    use nara_animation::timeline::{
+        CameraCutMarker, TimelineAsset, TimelineBindings, TimelinePlayer, TimelinePlugin,
+        TimelineTarget, TimelineTrack,
+    };
     use nara_asset::{AssetPlugin, add_asset};
     use nara_render_2d::camera::VirtualCamera2d;
-    use nara_scene::{
-        Name,
-        animation::AnimationPlugin,
-        timeline::{
-            CameraCutMarker, TimelineAsset, TimelineBindings, TimelinePlayer, TimelinePlugin,
-            TimelineTarget, TimelineTrack,
-        },
-    };
+    use nara_scene::Name;
 
     let mut app = virtual_camera_fixture();
     app.add_plugins((AssetPlugin, AnimationPlugin, TimelinePlugin))

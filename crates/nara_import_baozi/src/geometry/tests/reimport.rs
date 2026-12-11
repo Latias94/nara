@@ -1,8 +1,8 @@
+use nara_animation::PropertyAnimationClip;
 use nara_asset::{
     AssetMeta,
     model::{Material3dAsset, named_animation_product, named_material_product},
 };
-use nara_scene::animation::PropertyAnimationClip;
 
 use super::*;
 

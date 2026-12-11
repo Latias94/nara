@@ -11,6 +11,13 @@ use std::{
     time::{Duration, Instant},
 };
 
+use nara_animation::{
+    AnimationPlugin, PropertyAnimationClip, PropertyAnimationLoader,
+    graph::{
+        AnimParam, AnimationGraph, AnimationGraphAssetLoader, AnimationGraphPlayer, RootMotion3d,
+    },
+    timeline::TimelineLoader,
+};
 use nara_app::App;
 use nara_asset::{
     ANIMATION_GRAPH_IMPORTER, Asset, AssetAppExt, AssetEventKind, AssetEvents, AssetLoader,
@@ -26,17 +33,9 @@ use nara_ecs::{Res, ResMut, Resource, bevy_ecs::prelude::On};
 use nara_project::workflow::project_preview_importers;
 use nara_scene::{
     PrefabAsset, PrefabAssetLoader, SceneAsset, SceneAssetLoader,
-    animation::{
-        AnimationPlugin, PropertyAnimationClip, PropertyAnimationLoader,
-        graph::{
-            AnimParam, AnimationGraph, AnimationGraphAssetLoader, AnimationGraphPlayer,
-            RootMotion3d,
-        },
-    },
     loc::LocalizationCatalogLoader,
     spatial::{Transform2d, Transform3d},
     table::DataTableAssetLoader,
-    timeline::TimelineLoader,
 };
 
 const ENTRY: &str = "0193a100-1111-7000-8000-000000000001";

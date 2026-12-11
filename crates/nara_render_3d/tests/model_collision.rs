@@ -1,3 +1,4 @@
+use nara_animation::{PropertyAnimationClip, PropertyPlaybackMode};
 use nara_app::App;
 use nara_asset::{
     AssetAppExt, AssetPlugin, AssetProductRef, NpakEntryKind, RuntimeAssetSource,
@@ -12,7 +13,6 @@ use nara_asset::{
 use nara_core::{Affine3A, AssetId, Color, Vec3};
 use nara_render_3d::{Camera3d, MeshColliderMode, ModelScene3d, Render3dPlugin};
 use nara_scene::{
-    animation::{PropertyAnimationClip, PropertyPlaybackMode},
     components::MeshCollider3d,
     spatial::{ChildOf, Spatial3dPlugin, SpatialPlugin, Transform3d},
 };

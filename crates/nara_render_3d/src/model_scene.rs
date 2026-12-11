@@ -1,5 +1,6 @@
 use std::sync::Arc;
 
+use nara_animation::{AnimationTargetEntities, PropertyAnimationClip, PropertyAnimationLoader};
 use nara_app::{App, CoreStage, PluginError};
 use nara_asset::{
     AssetLoadError, AssetLoadSet, Handle,
@@ -11,12 +12,7 @@ use nara_ecs::{
     Component, Entity, IntoScheduleConfigs, World,
     bevy_ecs::query::{Or, With, Without},
 };
-use nara_scene::{
-    SceneUpdateSet,
-    animation::{AnimationTargetEntities, PropertyAnimationClip, PropertyAnimationLoader},
-    components::MeshColliderMode,
-    spatial::Transform3d,
-};
+use nara_scene::{SceneUpdateSet, components::MeshColliderMode, spatial::Transform3d};
 
 mod assets;
 mod prepare;

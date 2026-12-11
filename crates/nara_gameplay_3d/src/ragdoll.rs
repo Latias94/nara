@@ -5,6 +5,7 @@ use std::{
     hash::{DefaultHasher, Hash, Hasher},
 };
 
+use nara_animation::{AnimationHydrationSet, AnimationSet};
 use nara_app::{
     App, CoreStage, FixedTime, FixedUpdateSet, Plugin, PluginCategory, PluginDeclaration,
     PluginError, PluginId, SpatialDiscontinuity,
@@ -26,7 +27,6 @@ use nara_physics3d::{
 };
 use nara_scene::{
     WorldOriginRebase, WorldOriginRebaseEvent, WorldOriginRebaseSet,
-    animation::{AnimationHydrationSet, AnimationSet},
     spatial::{ChildOf, SpatialSet, Transform3d, propagate_spatial_3d},
 };
 

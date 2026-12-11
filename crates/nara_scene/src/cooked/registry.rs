@@ -11,11 +11,6 @@ use nara_reflect::{
     Schema, TypeSchema, validate_component_value,
 };
 
-#[cfg(feature = "runtime")]
-use crate::animation::{
-    KeyframeValue, PrepareSchemaProperty, PropertyAnimationError, ReadSchemaProperty,
-    prepare_schema_field, read_schema_field, validate_schema_keyframe,
-};
 use crate::{
     Name, Tags,
     components::{
@@ -30,6 +25,8 @@ use crate::{
     prefab_identity::visit_entity_references_mut,
     spatial::{AudioReverbZone3d, AudioVelocity3d, MorphWeights3d},
 };
+#[cfg(feature = "runtime")]
+use crate::{SchemaPropertyError, SchemaPropertyOps, SchemaPropertyValues};
 
 use super::{
     CookedRows, CookedSceneError, SkippedColumns, SkippedComponent, UnknownComponentPolicy,
@@ -91,9 +88,7 @@ impl CookedRegistry {
                 schema: Arc::new(schema.clone()),
                 decode: decode_column::<T>,
                 #[cfg(feature = "runtime")]
-                prepare_property: prepare_schema_field::<T>,
-                #[cfg(feature = "runtime")]
-                read_property: read_schema_field::<T>,
+                properties: SchemaPropertyOps::of::<T>(),
             },
         );
         Ok(self)
@@ -218,20 +213,10 @@ impl CookedRegistry {
     }
 
     #[cfg(feature = "runtime")]
-    pub(crate) fn property_applier(&self, id: &ComponentTypeId) -> Option<PrepareSchemaProperty> {
-        Some(self.property_entry(id)?.prepare_property)
-    }
-
-    #[cfg(feature = "runtime")]
-    pub(crate) fn property_reader(&self, id: &ComponentTypeId) -> Option<ReadSchemaProperty> {
-        Some(self.property_entry(id)?.read_property)
-    }
-
-    #[cfg(feature = "runtime")]
-    fn property_entry(&self, id: &ComponentTypeId) -> Option<&Entry> {
+    pub(crate) fn schema_properties(&self, id: &ComponentTypeId) -> Option<SchemaPropertyOps> {
         let id = id.as_str();
         let entry = self.entries.get(&wire::type_hash(id))?;
-        (entry.component == id).then_some(entry)
+        (entry.component == id).then_some(entry.properties)
     }
 }
 
@@ -252,9 +237,7 @@ struct Entry {
     schema: Arc<TypeSchema>,
     decode: DecodeColumn,
     #[cfg(feature = "runtime")]
-    prepare_property: PrepareSchemaProperty,
-    #[cfg(feature = "runtime")]
-    read_property: ReadSchemaProperty,
+    properties: SchemaPropertyOps,
 }
 
 pub(super) trait ReadyColumn: Any {
@@ -270,12 +253,10 @@ pub(super) trait ReadyColumn: Any {
     fn component_id(&self) -> &'static str;
 
     #[cfg(feature = "runtime")]
-    fn validate_keyframe(
+    fn schema_properties(
         &self,
         index: usize,
-        path: &ComponentFieldPath,
-        value: &KeyframeValue,
-    ) -> Result<(), PropertyAnimationError>;
+    ) -> Result<&dyn SchemaPropertyValues, SchemaPropertyError>;
 
     #[cfg(feature = "runtime")]
     fn audio_clips(&self) -> Option<AudioClipRows<'_>>;
@@ -332,17 +313,15 @@ impl<T: Schema> ReadyColumn for TypedColumn<T> {
     }
 
     #[cfg(feature = "runtime")]
-    fn validate_keyframe(
+    fn schema_properties(
         &self,
         index: usize,
-        path: &ComponentFieldPath,
-        value: &KeyframeValue,
-    ) -> Result<(), PropertyAnimationError> {
+    ) -> Result<&dyn SchemaPropertyValues, SchemaPropertyError> {
         let matching = self
             .0
             .binary_search_by_key(&index, |(row, _)| *row)
-            .map_err(|_| PropertyAnimationError::MissingComponent(T::COMPONENT_ID))?;
-        validate_schema_keyframe(&self.0[matching].1, path, value)
+            .map_err(|_| SchemaPropertyError::MissingComponent(T::COMPONENT_ID))?;
+        Ok(&self.0[matching].1)
     }
 
     #[cfg(feature = "runtime")]

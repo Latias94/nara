@@ -21,6 +21,7 @@ exclude = [
     "vendor/winit",
 ]
 members = [
+    "crates/nara_animation",
     "crates/nara_app",
     "crates/nara_asset",
     "crates/nara_audio",
@@ -62,6 +63,7 @@ license = "MIT OR Apache-2.0"
 repository = "https://github.com/Latias94/nara"
 
 [workspace.dependencies]
+nara_animation = { path = "crates/nara_animation" }
 nara_app = { path = "crates/nara_app" }
 nara_asset = { path = "crates/nara_asset" }
 nara_audio = { path = "crates/nara_audio" }
@@ -153,6 +155,7 @@ winit = { path = "vendor/winit" }
 [dependencies]
 blake3 = { workspace = true, optional = true }
 image = { workspace = true, optional = true }
+nara_animation = { workspace = true, optional = true }
 nara_app = { workspace = true, optional = true }
 nara_asset = { workspace = true, optional = true, features = ["runtime"] }
 nara_audio = { workspace = true, optional = true }
@@ -214,10 +217,10 @@ debug-hud = ["presentation-ui", "debug-draw", "gpu-timestamps", "nara_ui/debug-h
 replay = ["runtime-input", "nara_input/replay"]
 runtime-input = ["runtime-core", "dep:nara_input", "nara_gameplay_3d?/interaction"]
 runtime-window = ["runtime-core", "dep:nara_window"]
-scene-authoring = ["runtime-core", "nara_scene/authoring"]
-scene-cooked = ["runtime-core", "nara_scene/runtime", "nara_render_2d?/animation-scene", "nara_render_2d?/camera-scene", "nara_render_2d?/sprite-source-hydration", "nara_render_2d?/tilemap-source-hydration", "nara_audio?/scene-runtime", "nara_physics2d?/scene-runtime", "nara_physics3d?/scene-runtime"]
+scene-authoring = ["runtime-core", "nara_scene/authoring", "nara_animation/authoring"]
+scene-cooked = ["runtime-core", "nara_scene/runtime", "nara_animation/runtime", "nara_render_2d?/animation-scene", "nara_render_2d?/camera-scene", "nara_render_2d?/sprite-source-hydration", "nara_render_2d?/tilemap-source-hydration", "nara_audio?/scene-runtime", "nara_physics2d?/scene-runtime", "nara_physics3d?/scene-runtime"]
 scene-3d = ["runtime-core"]
-scene-cook = ["scene-authoring", "scene-cooked", "nara_scene/cook", "nara_render_2d?/animation-authoring", "asset-authoring"]
+scene-cook = ["scene-authoring", "scene-cooked", "nara_scene/cook", "nara_animation/cook", "nara_render_2d?/animation-authoring", "asset-authoring"]
 save = ["runtime-core", "nara_scene/save"]
 web-save = ["save", "nara_scene/web-save"]
 runtime-2d = [
@@ -234,7 +237,7 @@ runtime-2d = [
 ]
 presentation-2d = ["runtime-2d", "nara_render_2d/sprite-render"]
 render-2d = ["presentation-2d", "render-wgpu"]
-render-3d = ["scene-3d", "render-wgpu", "nara_render_core/image-runtime", "dep:nara_render_data", "dep:nara_render_3d", "dep:nara_gameplay_3d"]
+render-3d = ["scene-3d", "render-wgpu", "nara_animation/runtime", "nara_render_core/image-runtime", "dep:nara_render_data", "dep:nara_render_3d", "dep:nara_gameplay_3d"]
 world-3d = ["render-3d", "dep:nara_world_3d"]
 runtime-ui = ["runtime-input", "runtime-window", "dep:nara_render_data", "dep:nara_ui"]
 presentation-ui = ["runtime-ui", "render-wgpu", "nara_render_core/image-runtime", "nara_ui/wgpu"]

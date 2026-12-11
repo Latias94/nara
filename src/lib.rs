@@ -141,6 +141,13 @@ pub use {
     nara_scene as scene,
 };
 
+#[cfg(any(
+    feature = "scene-authoring",
+    feature = "scene-cooked",
+    feature = "render-3d"
+))]
+pub use nara_animation::{self as animation, timeline};
+
 #[cfg(feature = "runtime-core")]
 extern crate self as nara;
 
@@ -161,6 +168,20 @@ pub mod prelude {
     #[cfg(feature = "debug-draw")]
     pub use crate::debug_draw::{self, DebugDraw2d, DebugDraw3d, DebugDrawPlugin};
     pub use crate::{DefaultPlugins, MinimalPlugins};
+    #[cfg(feature = "scene-cooked")]
+    pub use nara_animation::timeline::{
+        TimelineActivationEvent, TimelineAsset, TimelineAudioCueEvent, TimelineBindings,
+        TimelineCameraCutEvent, TimelineClock, TimelineFinished, TimelineLoopMode,
+        TimelinePlaybackState, TimelinePlayer, TimelinePlugin, TimelineSignalEvent,
+        TimelineUpdateSet,
+    };
+    #[cfg(any(feature = "scene-cooked", feature = "render-3d"))]
+    pub use nara_animation::{
+        AnimationClock, AnimationPlayer, AnimationPlugin, Easing, KeyframeValue,
+        PropertyAnimationClip, Tween2d, Tween3d, TweenFinished, TweenPlugin, TweenRepeat,
+        TweenSequence, Tweens,
+        graph::{AnimationEvent, AnimationGraph, AnimationGraphPlayer, RootMotion3d},
+    };
     pub use nara_app::{
         AddPluginsError, App, AppExit, AppExitRequests, AppRunError, CoreStage,
         CoreStage::{
@@ -421,22 +442,11 @@ pub mod prelude {
     };
     #[cfg(feature = "scene-cooked")]
     pub use nara_scene::{
-        animation::{
-            AnimationClock, AnimationPlayer, Easing, KeyframeValue, PropertyAnimationClip, Tween2d,
-            Tween3d, TweenFinished, TweenRepeat, TweenSequence, Tweens,
-            graph::{AnimationEvent, AnimationGraph, AnimationGraphPlayer, RootMotion3d},
-        },
         components::{AnimationSource, SpriteAnimatorSource, TilemapSource},
         loc::{LocaleChanged, LocaleId, Localization, LocalizationCatalog, LocalizationPlugin},
         table::{
             DataTableAsset, DataTablePlugin, DataTableRegistry, DataTableReloaded, TableKey,
             TableRow, TypedDataTable,
-        },
-        timeline::{
-            TimelineActivationEvent, TimelineAsset, TimelineAudioCueEvent, TimelineBindings,
-            TimelineCameraCutEvent, TimelineClock, TimelineFinished, TimelineLoopMode,
-            TimelinePlaybackState, TimelinePlayer, TimelinePlugin, TimelineSignalEvent,
-            TimelineUpdateSet,
         },
     };
     #[cfg(all(

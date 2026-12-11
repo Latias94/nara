@@ -9,6 +9,7 @@ license.workspace = true
 blake3.workspace = true
 bytemuck = { workspace = true, optional = true }
 naga = { workspace = true, optional = true }
+nara_animation = { workspace = true, optional = true }
 nara_app = { workspace = true, optional = true }
 nara_asset.workspace = true
 nara_core.workspace = true
@@ -23,6 +24,7 @@ thiserror.workspace = true
 wgpu = { workspace = true, optional = true }
 
 [dev-dependencies]
+nara_animation = { workspace = true, features = ["runtime"] }
 nara_shader_build.workspace = true
 naga.workspace = true
 encase.workspace = true
@@ -69,7 +71,7 @@ animation = ["sprites"]
 animation-authoring = ["animation", "nara_render_data/authoring"]
 animation-scene = ["animation", "nara_scene/runtime"]
 sprite-render = ["sprites", "tiles", "image-runtime", "render-prepare"]
-sprite-source-hydration = ["sprites", "image-runtime", "nara_scene/runtime"]
+sprite-source-hydration = ["sprites", "image-runtime", "nara_animation/runtime", "nara_scene/runtime"]
 tilemap-source-hydration = ["tiles", "image-runtime", "nara_scene/runtime"]
 camera-scene = ["runtime", "nara_scene/runtime"]
 wgpu = ["runtime", "material", "dep:bytemuck", "dep:wgpu", "nara_render_core/wgpu"]

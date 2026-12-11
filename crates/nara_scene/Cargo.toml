@@ -17,7 +17,6 @@ nara_save = { workspace = true, optional = true }
 nara_scene_data.workspace = true
 ron = { workspace = true, optional = true }
 serde = { workspace = true, optional = true }
-spade = { workspace = true, optional = true }
 thiserror = { workspace = true, optional = true }
 uuid = { workspace = true, optional = true }
 
@@ -31,7 +30,7 @@ tempfile.workspace = true
 schema = ["nara_scene_data/schema"]
 authoring = ["nara_content/authoring", "nara_scene_data/authoring", "dep:nara_asset", "dep:nara_reflect", "nara_reflect/serde", "dep:ron", "dep:serde", "dep:thiserror", "dep:uuid", "uuid/v5"]
 cooked = ["nara_content/cooked", "nara_scene_data/cooked", "dep:blake3", "dep:nara_asset", "dep:nara_reflect", "nara_reflect/postcard", "dep:thiserror", "dep:uuid", "uuid/v5"]
-cook = ["nara_content/cook", "nara_scene_data/cook", "authoring", "cooked", "nara_asset/authoring", "dep:spade"]
+cook = ["nara_content/cook", "nara_scene_data/cook", "authoring", "cooked", "nara_asset/authoring"]
 runtime = ["nara_content/runtime", "nara_scene_data/runtime", "cooked", "nara_asset/runtime", "nara_asset/cooked"]
 serde = ["nara_scene_data/serde", "runtime", "dep:serde", "nara_core/serde", "nara_reflect/serde"]
 postcard = ["nara_scene_data/postcard", "runtime", "dep:serde", "nara_core/serde"]

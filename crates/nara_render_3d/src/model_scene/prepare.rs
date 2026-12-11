@@ -3,6 +3,7 @@ use std::{
     sync::Arc,
 };
 
+use nara_animation::PropertyAnimationClip;
 use nara_asset::{
     Asset, AssetProductRef,
     model::{
@@ -14,7 +15,6 @@ use nara_core::{Color, EntityUuid};
 use nara_ecs::{Entity, World};
 use nara_scene::{
     Name,
-    animation::PropertyAnimationClip,
     components::{MeshCollider3d, MeshColliderMode},
     spatial::{ChildOf, MorphWeights3d, Transform3d},
 };

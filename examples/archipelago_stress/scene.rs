@@ -740,7 +740,7 @@ fn spawn_trees(world: &mut World, field: &Heightfield3dAsset) -> DemoResult {
             let tree = world.spawn((Name::new(format!("{preset:?}")), pose)).id();
             world.spawn((
                 ChildOf(tree),
-                Mesh3d(Arc::clone(&lods.bark[0])),
+                Mesh3d(Arc::clone(&lods.bark()[0])),
                 lods.bark_material.clone(),
                 bark.clone(),
                 bark_wind.clone(),
@@ -748,7 +748,7 @@ fn spawn_trees(world: &mut World, field: &Heightfield3dAsset) -> DemoResult {
             ));
             world.spawn((
                 ChildOf(tree),
-                Mesh3d(Arc::clone(&lods.canopy[0])),
+                Mesh3d(Arc::clone(&lods.canopy()[0])),
                 lods.canopy_material.clone(),
                 canopy.clone(),
                 canopy_wind.clone(),

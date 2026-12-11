@@ -4,6 +4,7 @@ use std::{
 };
 
 use nara::{
+    animation::graph::{AnimationEvent, AnimationGraphPlayer},
     app::FixedTime,
     ecs::{
         NonSend,
@@ -16,10 +17,7 @@ use nara::{
         OffscreenRunner, OffscreenRunnerConfig,
         desktop::{DesktopPresentation, DesktopPresentedFrame},
     },
-    scene::{
-        animation::graph::{AnimationEvent, AnimationGraphPlayer},
-        spatial::MorphWeights3d,
-    },
+    scene::spatial::MorphWeights3d,
 };
 
 use crate::{

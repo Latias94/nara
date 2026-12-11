@@ -45,9 +45,12 @@ pub use {
     registry::CookedRegistry,
 };
 
-use crate::animation::AnimationTargetBindings;
+use nara_scene_data::AnimationTargetBindings;
 #[cfg(feature = "runtime")]
-use crate::animation::AnimationTargetScope;
+use nara_scene_data::AnimationTargetScope;
+
+#[cfg(feature = "runtime")]
+use crate::{SchemaPropertyError, SchemaPropertyValues};
 
 use prefab::{PrefabPreparation, PrefabRemap};
 use wire::{Column, EntityRow, Reader};
@@ -79,11 +82,9 @@ struct SkippedColumns {
 struct SkippedComponentTypes(Vec<u64>);
 
 #[cfg(feature = "runtime")]
-pub(crate) fn skipped_component(
-    world: &World,
-    entity: Entity,
-    component: &ComponentTypeId,
-) -> bool {
+/// Returns whether the cooked loader skipped this component on the entity.
+#[must_use]
+pub fn skipped_component(world: &World, entity: Entity, component: &ComponentTypeId) -> bool {
     world
         .get::<SkippedComponentTypes>(entity)
         .is_some_and(|skipped| {
@@ -496,7 +497,7 @@ impl PreparedScene<'_> {
                     .map(|(row, &entity)| {
                         (
                             entity,
-                            AnimationTargetScope(Arc::clone(&self.animation_targets), row.id),
+                            AnimationTargetScope::new(Arc::clone(&self.animation_targets), row.id),
                         )
                     }),
             );
@@ -546,7 +547,9 @@ pub struct PreparedSceneRow<'a> {
 
 impl<'a> PreparedSceneRow<'a> {
     #[cfg(feature = "runtime")]
-    pub(crate) fn skipped_component(&self, component: &ComponentTypeId) -> bool {
+    /// Returns whether preparation skipped the component on this row.
+    #[must_use]
+    pub fn skipped_component(&self, component: &ComponentTypeId) -> bool {
         self.scene
             .skipped
             .rows
@@ -598,20 +601,17 @@ impl<'a> PreparedSceneRow<'a> {
     }
 
     #[cfg(feature = "runtime")]
-    pub(crate) fn validate_schema_animation(
+    /// Accesses the native field codec of a component stored in this row.
+    pub fn schema_properties(
         &self,
-        component: &nara_reflect::ComponentTypeId,
-        path: &nara_reflect::ComponentFieldPath,
-        value: &crate::animation::KeyframeValue,
-    ) -> Result<(), crate::animation::PropertyAnimationError> {
+        component: &ComponentTypeId,
+    ) -> Result<&'a dyn SchemaPropertyValues, SchemaPropertyError> {
         self.scene
             .columns
             .iter()
             .find(|column| column.component_id() == component.as_str())
-            .ok_or_else(|| {
-                crate::animation::PropertyAnimationError::MissingApplier(component.clone())
-            })?
-            .validate_keyframe(self.index, path, value)
+            .ok_or_else(|| SchemaPropertyError::MissingSchema(component.clone()))?
+            .schema_properties(self.index)
     }
 
     /// Returns a stored component value. Bevy inserts required components during spawning.

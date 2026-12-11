@@ -1,10 +1,9 @@
 //! Headless, GPU- and window-free rendering and gameplay authoring components.
 //!
-//! `nara_render_data` sits strictly above `nara_core`, `nara_ecs`, `nara_asset`, `nara_reflect`,
-//! and `nara_scene` (one-way `nara_render_data -> nara_scene`) and strictly free of `wgpu`,
-//! `winit`, `nara_window`, `nara_render_core`, and native audio/input device crates. Both GPU
-//! renderers and headless tooling (`nara_project`, `nara_editor_core`) share exact Rust component
-//! identities from this crate.
+//! `nara_render_data` sits above `nara_scene` and uses `nara_animation` for runtime camera cuts.
+//! It stays free of `wgpu`, `winit`, `nara_window`, `nara_render_core`, and native audio/input
+//! device crates. GPU renderers and headless tooling (`nara_project`, `nara_editor_core`) share
+//! exact Rust component identities from this crate.
 
 pub mod animation;
 pub mod atmosphere3d;
@@ -258,14 +257,12 @@ impl nara_app::Plugin for RenderDataPlugin {
 /// Dimension-independent camera effect math shared by the runtime renderers.
 #[cfg(feature = "runtime")]
 pub mod camera_effects {
+    use nara_animation::timeline::{TimelineCameraCutEvent, TimelineTarget};
     use nara_ecs::{
         Entity, Local, Query, Res, SystemParam,
         bevy_ecs::message::{MessageCursor, Messages},
     };
-    use nara_scene::{
-        Name, SceneMember,
-        timeline::{TimelineCameraCutEvent, TimelineTarget},
-    };
+    use nara_scene::{Name, SceneMember};
 
     pub use crate::camera_blend::CameraBlendState;
 

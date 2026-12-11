@@ -2,6 +2,13 @@
 
 use std::{f32::consts::PI, time::Duration};
 
+use nara_animation::{
+    AnimationPlugin, Easing,
+    timeline::{
+        CameraCutMarker, TimelineAsset, TimelineBindings, TimelinePlayer, TimelinePlugin,
+        TimelineTarget, TimelineTrack,
+    },
+};
 use nara_app::{App, RuntimeTimeSettings};
 use nara_asset::{AssetPlugin, add_asset};
 use nara_core::{Mat4, Quat, Vec2, Vec3};
@@ -17,12 +24,7 @@ use nara_render_core::{
 use nara_render_data::{Projection3d, virtual_camera3d::CameraShot3d};
 use nara_scene::{
     FloatingOrigin3d, Name, WorldOriginOffset3d,
-    animation::{AnimationPlugin, Easing},
     spatial::{ChildOf, GlobalTransform3d, Spatial3dPlugin, Transform3d, Visibility},
-    timeline::{
-        CameraCutMarker, TimelineAsset, TimelineBindings, TimelinePlayer, TimelinePlugin,
-        TimelineTarget, TimelineTrack,
-    },
 };
 
 const VIEWPORT: ViewportRect = ViewportRect {

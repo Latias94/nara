@@ -1,5 +1,7 @@
 use std::str;
 
+use nara_animation::graph::{AnimationGraphSource, MAX_ANIMATION_GRAPH_SOURCE_BYTES};
+use nara_animation::{MAX_PROPERTY_ANIMATION_SOURCE_BYTES, PropertyAnimationClip};
 use nara_asset::{
     ANIMATION_GRAPH_EXTENSIONS, ANIMATION_GRAPH_IMPORTER, BAKED_SCENE_EXTENSIONS,
     BAKED_SCENE_IMPORTER, cooked::MAX_NPAK_ENTRY_BYTES,
@@ -16,8 +18,6 @@ use nara_asset::{
 use nara_audio::register_audio_importer;
 use nara_core::Vec4;
 use nara_render_data::animation::MAX_SPRITE_ANIMATION_SOURCE_BYTES;
-use nara_scene::animation::graph::{AnimationGraphSource, MAX_ANIMATION_GRAPH_SOURCE_BYTES};
-use nara_scene::animation::{MAX_PROPERTY_ANIMATION_SOURCE_BYTES, PropertyAnimationClip};
 
 use super::*;
 
@@ -76,7 +76,7 @@ pub(in crate::workflow::delivery) fn registry() -> Result<ImporterRegistry, Impo
     nara_audio::register_audio_mix_importer(&mut importers)?;
     nara_scene::loc::register_localization_importer(&mut importers)?;
     nara_scene::table::register_data_table_importer(&mut importers)?;
-    nara_scene::timeline::register_timeline_importer(&mut importers)?;
+    nara_animation::timeline::register_timeline_importer(&mut importers)?;
     nara_render_data::mesh2d::register_mesh2d_importer(&mut importers)?;
     register(
         &mut importers,

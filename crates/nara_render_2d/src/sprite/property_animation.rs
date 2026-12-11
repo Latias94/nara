@@ -1,13 +1,11 @@
+use nara_animation::{
+    KeyframeValue, PreparedPropertyWrite, PropertyAnimationError, PropertyAppliers,
+    SPRITE_COMPONENT_ID,
+};
 use nara_app::{App, Plugin, PluginCategory, PluginDeclaration, PluginError, PluginId};
 use nara_core::{Color, Vec2};
 use nara_ecs::{DetectChangesMut, Entity, World};
-use nara_scene::{
-    animation::{
-        KeyframeValue, PreparedPropertyWrite, PropertyAnimationError, PropertyAppliers,
-        SPRITE_COMPONENT_ID,
-    },
-    components::SpriteSource,
-};
+use nara_scene::components::SpriteSource;
 
 use super::Sprite;
 

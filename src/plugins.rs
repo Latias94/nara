@@ -107,14 +107,14 @@ impl PluginGroup for DefaultPlugins {
         let plugins = plugins
             .add_default::<nara_scene::loc::LocalizationPlugin>()
             .add_default::<nara_scene::table::DataTablePlugin>()
-            .add_default::<nara_scene::timeline::TimelinePlugin>();
+            .add_default::<nara_animation::timeline::TimelinePlugin>();
         #[cfg(all(feature = "scene-3d", feature = "scene-cooked"))]
         let plugins =
             plugins.add_default::<bridges::Conditional<nara_scene::WorldPartitionPlugin>>();
         #[cfg(any(feature = "scene-cooked", feature = "render-3d"))]
         let plugins = plugins
-            .add_default::<nara_scene::animation::AnimationPlugin>()
-            .add_default::<nara_scene::animation::TweenPlugin>();
+            .add_default::<nara_animation::AnimationPlugin>()
+            .add_default::<nara_animation::TweenPlugin>();
         #[cfg(feature = "runtime-2d")]
         let plugins = plugins
             .add_default::<nara_render_2d::animation::SpriteAnimationPlugin>()

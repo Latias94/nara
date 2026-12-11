@@ -4,6 +4,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use nara_animation::{AnimationPlugin, PropertyPlaybackMode};
 use nara_asset::{
     AssetAppExt, AssetPlugin, AssetProductRef, AssetServer, Assets, NpakEntryKind,
     RuntimeAssetMode, RuntimeAssetSource,
@@ -23,7 +24,6 @@ use nara_ecs::{
 };
 use nara_scene::{
     Name,
-    animation::{AnimationPlugin, PropertyPlaybackMode},
     components::{MeshCollider3d, ModelScene3dSource},
     spatial::{MorphWeights3d, Spatial3dPlugin, SpatialPlugin},
 };

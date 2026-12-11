@@ -6,12 +6,11 @@ use nara_asset::AssetProductRef;
 use nara_core::EntityUuid;
 use nara_reflect::{ComponentFieldPath, ComponentTypeId, Schema};
 
-use crate::{
-    animation::AnimationTargetBindings,
-    prefab_identity::{
-        MAX_EXPANDED_ENTITIES, MAX_PREFAB_DEPTH, PREFAB_LINEAGE_COMPONENTS, PrefabRootBindings,
-        child_id,
-    },
+use nara_scene_data::AnimationTargetBindings;
+
+use crate::prefab_identity::{
+    MAX_EXPANDED_ENTITIES, MAX_PREFAB_DEPTH, PREFAB_LINEAGE_COMPONENTS, PrefabRootBindings,
+    child_id,
 };
 
 use super::{
