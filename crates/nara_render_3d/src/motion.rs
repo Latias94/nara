@@ -70,9 +70,15 @@ impl TemporalJitter3d {
 }
 
 /// Enables the per-object velocity attachment for a [`Camera3d`].
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Component)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Component)]
 pub struct MotionVectors3d {
     pub enabled: bool,
+}
+
+impl Default for MotionVectors3d {
+    fn default() -> Self {
+        Self { enabled: true }
+    }
 }
 
 /// Zero-based Halton(2, 3) sample in `[-0.5, 0.5]` pixels, with +Y pointing down.

@@ -3,7 +3,7 @@ use std::{collections::HashMap, sync::Weak};
 use crate::shader::builtin::{CLOUDS_3D, CLOUDS_NOISE_3D};
 use bytemuck::{Pod, Zeroable};
 use nara_core::{Vec2, Vec3};
-use nara_ecs::{EntityRef, QueryState, World, bevy_ecs::world::WorldId};
+use nara_ecs::{Component, EntityRef, QueryState, World, bevy_ecs::world::WorldId};
 use nara_render_3d::{
     CLOUD_SHADOW_LABEL, CloudShadowProjection, DirectionalLight, RenderFeature3d,
     RenderFeature3dPrepare, RenderFeature3dView, WorldWind3dView,
@@ -22,8 +22,30 @@ use crate::gpu::{
     uniform_entry, virtual_elapsed, volume_extent, volume_texture,
 };
 
-/// A world-wide cloud layer. The renderer uses the first enabled layer in ECS query order.
+/// A world-wide cloud layer. The enabled layer with the lowest entity index is used.
 pub use nara_render_data::VolumetricClouds3d;
+
+/// Wind policy for the cloud layer on this entity. By default the global flow adds to the
+/// layer's authored drift and supplies gusts to both the visible clouds and their shadows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Component)]
+#[require(VolumetricClouds3d)]
+pub struct CloudWind3d {
+    pub use_world_wind: bool,
+}
+
+impl Default for CloudWind3d {
+    fn default() -> Self {
+        Self {
+            use_world_wind: true,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct CloudLayer {
+    settings: VolumetricClouds3d,
+    use_world_wind: bool,
+}
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -55,11 +77,12 @@ const SHADOW_EXTENT: Extent2d = Extent2d {
 
 impl CloudUniform {
     fn new(
-        clouds: VolumetricClouds3d,
+        layer: CloudLayer,
         elapsed: f64,
         view: &RenderFeature3dView<'_>,
         atmosphere: Option<&DayNightSample>,
     ) -> Self {
+        let clouds = layer.settings;
         let origin = VolumeView::origin(view);
         let altitude = view.temporal.world_position_f64(origin).y as f32;
         let lighting = view.lighting;
@@ -90,8 +113,8 @@ impl CloudUniform {
         let phase = |frequency| {
             VolumeView::advected_phase(
                 view,
-                clouds.wind_velocity,
-                elapsed,
+                (clouds.wind_velocity, elapsed),
+                layer.use_world_wind,
                 f64::from(frequency),
                 1.0,
             )
@@ -115,7 +138,11 @@ impl CloudUniform {
             moon_direction: moon_direction.extend(0.0).to_array(),
             moon_radiance: moon_radiance.extend(0.0).to_array(),
             ambient: (rgb(clouds.ambient_tint) * ambient).extend(0.0).to_array(),
-            wind: VolumeWind::new(view),
+            wind: if layer.use_world_wind {
+                VolumeWind::new(view)
+            } else {
+                VolumeWind::CALM
+            },
             layer: [
                 clouds.base_altitude,
                 clouds.layer_thickness,
@@ -388,7 +415,7 @@ impl CloudShadowLights {
 #[derive(Default)]
 pub struct VolumetricCloudsFeature3d {
     query: ComponentQuery<VolumetricClouds3d>,
-    config: Option<VolumetricClouds3d>,
+    config: Option<CloudLayer>,
     atmospheres: VolumeAtmospheres,
     shadow_lights: CloudShadowLights,
     origin: WorldOriginOffset3d,
@@ -406,7 +433,7 @@ impl RenderFeature3d for VolumetricCloudsFeature3d {
         view: &ExtractedView,
     ) -> Option<nara_render_core::gpu::PooledTextureDescriptor> {
         self.config
-            .map(|config| volume_texture(view, config.resolution_scale))
+            .map(|config| volume_texture(view, config.settings.resolution_scale))
     }
 
     fn shared_texture_outputs(
@@ -415,7 +442,7 @@ impl RenderFeature3d for VolumetricCloudsFeature3d {
     ) -> Vec<(&'static str, PooledTextureDescriptor)> {
         if self
             .config
-            .is_some_and(|clouds| clouds.shadow_strength > 0.0)
+            .is_some_and(|clouds| clouds.settings.shadow_strength > 0.0)
         {
             vec![(
                 CLOUD_SHADOW_LABEL,
@@ -434,7 +461,10 @@ impl RenderFeature3d for VolumetricCloudsFeature3d {
     }
 
     fn cloud_shadow_projection(&self, view: &ExtractedView) -> Option<CloudShadowProjection> {
-        let clouds = self.config.filter(|clouds| clouds.shadow_strength > 0.0)?;
+        let clouds = self.config?.settings;
+        if clouds.shadow_strength == 0.0 {
+            return None;
+        }
         let ViewMapping::ThreeD(mapping) = view.mapping else {
             return None;
         };
@@ -499,15 +529,20 @@ impl RenderFeature3d for VolumetricCloudsFeature3d {
         self.config = self
             .query
             .first_enabled(world, |clouds| clouds.enabled)
-            .map(VolumetricClouds3d::sanitized)
-            .filter(|clouds| clouds.coverage > 0.0 && clouds.density > 0.0);
+            .map(|(entity, settings)| CloudLayer {
+                settings: settings.sanitized(),
+                use_world_wind: world
+                    .get::<CloudWind3d>(entity)
+                    .is_none_or(|wind| wind.use_world_wind),
+            })
+            .filter(|clouds| clouds.settings.coverage > 0.0 && clouds.settings.density > 0.0);
         self.atmospheres
             .capture(world, frame, self.config.is_some());
         self.shadow_lights.capture(
             world,
             frame,
             self.config
-                .is_some_and(|clouds| clouds.shadow_strength > 0.0),
+                .is_some_and(|clouds| clouds.settings.shadow_strength > 0.0),
         );
         if self.config.is_some() {
             self.elapsed = virtual_elapsed(world, frame);
@@ -516,7 +551,7 @@ impl RenderFeature3d for VolumetricCloudsFeature3d {
             state.pass.prune_bindings(self.config.is_some());
             if self
                 .config
-                .is_none_or(|clouds| clouds.shadow_strength == 0.0)
+                .is_none_or(|clouds| clouds.settings.shadow_strength == 0.0)
             {
                 state.shadow_bindings.clear();
             }
@@ -534,7 +569,7 @@ impl RenderFeature3d for VolumetricCloudsFeature3d {
         let (Some(clouds), Some(depth)) = (self.config, view.opaque_depth) else {
             return Ok(());
         };
-        let extent = volume_extent(view.view, clouds.resolution_scale);
+        let extent = volume_extent(view.view, clouds.settings.resolution_scale);
         let mut uniform = CloudUniform::new(clouds, self.elapsed, view, self.atmospheres.get(view));
         let state = self.gpu.get_or_insert_with(|| CloudGpu::new(gpu));
         state.generate_noise(gpu);

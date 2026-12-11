@@ -46,6 +46,7 @@ mod staging;
 #[path = "../tests/unit/animation/player/tests.rs"]
 mod tests;
 
+pub(super) use crate::clip::sample_time;
 pub(super) use blend::BlendValue;
 #[cfg(test)]
 use markers::visit_markers;
@@ -610,26 +611,4 @@ pub(super) fn scene_target(
         .filter(|&resolved| world.get_entity(resolved).is_ok())
         .map(|resolved| (target, resolved))
         .ok_or(PropertyAnimationError::MissingTarget(authored))
-}
-
-pub(super) fn sample_time(
-    elapsed: Duration,
-    duration: Duration,
-    mode: PropertyPlaybackMode,
-) -> Duration {
-    let length = duration.as_nanos();
-    if length == 0 || mode == PropertyPlaybackMode::Once {
-        return elapsed.min(duration);
-    }
-    let cycle = if mode == PropertyPlaybackMode::PingPong {
-        length * 2
-    } else {
-        length
-    };
-    let phase = elapsed.as_nanos() % cycle;
-    let nanos = if phase > length { cycle - phase } else { phase };
-    Duration::new(
-        (nanos / 1_000_000_000) as u64,
-        (nanos % 1_000_000_000) as u32,
-    )
 }

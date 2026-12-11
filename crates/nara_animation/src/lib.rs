@@ -29,3 +29,39 @@ pub use player::{
 pub use targets::AnimationTargetEntities;
 #[cfg(feature = "runtime")]
 pub use tween::{Tween2d, Tween3d, TweenFinished, TweenPlugin, TweenRepeat, TweenSequence, Tweens};
+
+/// Common types for authoring clips, graphs, tweens, and timelines.
+pub mod prelude {
+    pub use crate::timeline::{
+        ActivationInterval, AudioCueMarker, CameraCutMarker, SignalMarker, TimelineAsset,
+        TimelineInterpolation, TimelineKeyframe, TimelineTarget, TimelineTrack,
+    };
+    #[cfg(feature = "runtime")]
+    pub use crate::{
+        AnimationClock, AnimationPlayer, AnimationPlugin, AnimationTargetEntities,
+        AnimationTargetScope, PropertyAnimationEvent, Tween2d, Tween3d, TweenFinished, TweenPlugin,
+        TweenRepeat, TweenSequence, Tweens,
+        graph::{
+            AnimationEvent, AnimationGraph, AnimationGraphPlayer, AnimationStateEvent,
+            AnimationStateEventKind, RootMotion3d, RootMotionDelta, RootMotionMode,
+        },
+        timeline::{
+            TimelineActivationEvent, TimelineAudioCueEvent, TimelineBindings,
+            TimelineCameraCutEvent, TimelineClock, TimelineFinished, TimelineLoopMode,
+            TimelinePlayer, TimelinePlugin, TimelineSignalEvent,
+        },
+    };
+    #[cfg(any(feature = "authoring", feature = "cooked"))]
+    pub use crate::{
+        AnimationTargetBindings,
+        graph::{
+            AddLayerNode, AnimComparison, AnimCondition, AnimParam, AnimParameter,
+            AnimationGraphError, AnimationNode, AnimationState, Blend1DNode, Blend2DNode,
+            BlendTimeSync, BoneMask, ClipNode, LayerMode, LayerWeight, StateMachineBuilder,
+        },
+    };
+    pub use crate::{
+        Easing, KeyframeValue, PropertyAnimationClip, PropertyAnimationClipError, PropertyKeyframe,
+        PropertyMarker, PropertyPlaybackMode, PropertyTangents, PropertyTrack,
+    };
+}

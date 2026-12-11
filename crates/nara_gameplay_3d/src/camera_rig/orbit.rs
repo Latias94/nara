@@ -1,10 +1,9 @@
 use std::f32::consts::{PI, TAU};
 
-use nara_core::Vec3;
+use nara_core::{Quat, Vec3};
 use nara_ecs::Component;
 use nara_input::{InputFrame, InputSeatId, InputWindowId};
 use nara_render_data::OrbitCamera3d;
-use nara_scene::spatial::Transform3d;
 
 use super::{
     clamp_pitch, damping_weight,
@@ -28,6 +27,34 @@ struct OrbitPose {
     yaw: f32,
     pitch: f32,
     focus: Vec3,
+}
+
+pub(super) struct OrbitShot {
+    pub pivot: Vec3,
+    pub offset: Vec3,
+    pub rotation: Quat,
+}
+
+/// Code-first builders for orbit controls.
+pub trait OrbitCamera3dExt {
+    #[must_use]
+    fn with_input_seat(self, seat: Option<InputSeatId>) -> Self;
+
+    #[must_use]
+    fn with_distance_range(self, min: f32, max: f32) -> Self;
+}
+
+impl OrbitCamera3dExt for OrbitCamera3d {
+    fn with_input_seat(mut self, seat: Option<InputSeatId>) -> Self {
+        self.input_seat = seat.map(InputSeatId::get);
+        self
+    }
+
+    fn with_distance_range(mut self, min: f32, max: f32) -> Self {
+        self.min_distance = min;
+        self.max_distance = max;
+        self
+    }
 }
 
 impl OrbitCameraState3d {
@@ -62,11 +89,10 @@ impl OrbitCameraState3d {
     pub(super) fn advance(
         &mut self,
         settings: &OrbitCamera3d,
-        pose: &mut Transform3d,
         origin: Vec3,
         controls: RigControls,
         seconds: f32,
-    ) {
+    ) -> Option<OrbitShot> {
         let min = settings.min_distance;
         let max = settings.max_distance;
         if !(min.is_finite()
@@ -82,7 +108,7 @@ impl OrbitCameraState3d {
             && settings.orbit_damping.is_finite()
             && settings.pan_damping.is_finite())
         {
-            return;
+            return None;
         }
         let authored = OrbitPose {
             distance: settings.distance,
@@ -152,22 +178,27 @@ impl OrbitCameraState3d {
         let prev_focus = self.current.map_or(target_focus, |pose| pose.focus);
         let focus = prev_focus.lerp(target_focus, damping_weight(settings.pan_damping, seconds));
 
-        let translation = origin + focus + rotation * (Vec3::Z * distance);
-        if translation.is_finite() {
-            self.desired = OrbitPose {
-                distance: goal,
-                yaw: target_yaw,
-                pitch: target_pitch,
-                focus: target_focus,
-            };
-            self.current = Some(OrbitPose {
-                distance,
-                yaw,
-                pitch,
-                focus,
-            });
-            pose.translation = translation;
-            pose.rotation = rotation;
+        let pivot = origin + focus;
+        let offset = rotation * (Vec3::Z * distance);
+        if !(pivot + offset).is_finite() {
+            return None;
         }
+        self.desired = OrbitPose {
+            distance: goal,
+            yaw: target_yaw,
+            pitch: target_pitch,
+            focus: target_focus,
+        };
+        self.current = Some(OrbitPose {
+            distance,
+            yaw,
+            pitch,
+            focus,
+        });
+        Some(OrbitShot {
+            pivot,
+            offset,
+            rotation,
+        })
     }
 }

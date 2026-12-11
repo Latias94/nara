@@ -1,15 +1,10 @@
 //! Authored Wave 3 materials shared by scene setup and the startup pipeline inventory.
 
-use std::{error::Error, sync::Arc};
+use std::error::Error;
 
 use nara::{
-    asset::{
-        image::{ImageAsset, ImageColorSpace, ImageExtent, ImageFormat, SamplerDescriptor},
-        model::{Material3dAsset, Material3dAssetError},
-    },
-    prelude::{
-        Component, Material3d, Material3dOptions, MaterialParameters, StandardMaterial, Vec3,
-    },
+    asset::image::{ImageAsset, ImageColorSpace, ImageExtent, ImageFormat, SamplerDescriptor},
+    prelude::{Material3d, Material3dOptions, MaterialParameters, Vec3},
     render_core::{
         material::{MaterialParameterLayout, PsoAlphaMode, PsoPassMask, compile_material_3d_wesl},
         shader::WeslSource,
@@ -31,31 +26,6 @@ struct ReactorMaterialParams {
     pulse_color: Vec3,
     #[material(id = "foundry.reactor.scan_density")]
     scan_density: f32,
-}
-
-#[derive(Clone, Copy, Component)]
-pub enum AnimatedDisplay {
-    Diagnostic,
-    Harmonics,
-}
-
-impl AnimatedDisplay {
-    pub fn update(
-        self,
-        material: &mut StandardMaterial,
-        time: f32,
-    ) -> Result<(), Material3dAssetError> {
-        let phase = match self {
-            Self::Diagnostic => (time * 0.65).rem_euclid(4.0),
-            Self::Harmonics => time,
-        };
-        // Both display hooks consume emissive.x as a clock before producing the emission.
-        // Stock surface data streams each frame while custom bind groups stay resident.
-        let mut surface = material.0.descriptor().clone();
-        surface.emissive = Vec3::X * phase;
-        material.0 = Arc::new(Material3dAsset::new(surface)?);
-        Ok(())
-    }
 }
 
 pub struct FoundryMaterials {

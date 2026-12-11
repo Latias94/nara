@@ -1,6 +1,7 @@
 //! Rest-pose retargeting between skeletons in palette order.
 
 mod clip;
+mod rig;
 mod runtime;
 
 pub use clip::SkeletalAnimationClip;

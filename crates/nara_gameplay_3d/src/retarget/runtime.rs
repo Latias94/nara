@@ -1,11 +1,11 @@
-use std::{collections::BTreeSet, sync::Arc, time::Duration};
+use std::{sync::Arc, time::Duration};
 
 use nara_animation::{
     AnimationClock, AnimationPlayer, AnimationSet, Tween3d, graph::AnimationGraphPlayer,
 };
 use nara_app::{
-    App, CoreStage, FixedUpdateSet, Plugin, PluginCategory, PluginDeclaration, PluginError,
-    PluginId,
+    App, CoreStage, FixedTime, FixedUpdateSet, Plugin, PluginCategory, PluginDeclaration,
+    PluginError, PluginId, VirtualTime,
 };
 use nara_asset::{AssetSlotRevision, Assets, Handle, model::SkeletonAsset};
 use nara_ecs::{
@@ -13,29 +13,37 @@ use nara_ecs::{
     Resource, SystemSet, World,
     bevy_ecs::{self, change_detection::Tick, entity::EntityHashMap, message::Message},
 };
-use nara_render_data::{MeshSkin3d, ModelInstance3d, PoseEntity3d, retarget3d::RetargetFrame};
-use nara_scene::spatial::{ChildOf, SPATIAL_3D_PLUGIN_ID, SpatialSet, Transform3d};
+use nara_render_data::{MeshSkin3d, PoseEntity3d, retarget3d::RetargetFrame};
+use nara_scene::spatial::{SPATIAL_3D_PLUGIN_ID, SpatialSet, Transform3d};
 
 use crate::pose::PosePostProcessSet;
 
 use super::{
     AnimationRetargetError, AnimationRetargetMap, BoundAnimationRetargetMap, SkeletalAnimationClip,
+    rig::{ModelRigs, Rig},
 };
 
 /// The input pose for a retarget driver.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AnimationRetargetSource {
-    /// A live `MeshSkin3d`, or a model instance with a single distinct palette.
+    /// A live `MeshSkin3d` or a model instance with one or more skin palettes.
     Live(PoseEntity3d),
     /// Sample a resident skeletal clip at the supplied clip-local time. The caller owns the clock.
     Clip {
         clip: Handle<SkeletalAnimationClip>,
         time: Duration,
     },
+    /// Advances on the driver's clock and follows the clip's playback mode. Set `elapsed` to
+    /// seek or restart playback. Begins advancing on the first scheduled update.
+    PlayingClip {
+        clip: Handle<SkeletalAnimationClip>,
+        elapsed: Duration,
+    },
 }
 
-/// Drives a target skin from an independent animation pose.
-/// Put it on the target skin/model entity, or supply an explicit target.
+/// Drives target joints from an independent animation pose. A driver on a model instance uses
+/// the union of its skin palettes, identifying shared joints by entity. Use a single skin as the
+/// target to restrict the driver to that palette.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Component)]
 pub struct AnimationRetarget3d {
     pub source: AnimationRetargetSource,
@@ -49,6 +57,19 @@ impl AnimationRetarget3d {
     pub fn new(source: impl Into<PoseEntity3d>) -> Self {
         Self {
             source: AnimationRetargetSource::Live(source.into()),
+            target: None,
+            map_asset: None,
+        }
+    }
+
+    /// Plays a resident skeletal clip from the beginning on the virtual clock by default.
+    #[must_use]
+    pub const fn play_clip(clip: Handle<SkeletalAnimationClip>) -> Self {
+        Self {
+            source: AnimationRetargetSource::PlayingClip {
+                clip,
+                elapsed: Duration::ZERO,
+            },
             target: None,
             map_asset: None,
         }
@@ -130,10 +151,15 @@ impl Plugin for AnimationRetargetPlugin {
 }
 
 type Drivers = QueryState<(Entity, &'static AnimationRetarget3d)>;
+type ClipDrivers = QueryState<(
+    &'static mut AnimationRetarget3d,
+    Option<&'static AnimationRetargetClock>,
+)>;
 
 #[derive(Default, Resource)]
 struct FrameJobs {
     bindings: EntityHashMap<RuntimeBinding>,
+    rigs: ModelRigs,
     ready: Vec<Entity>,
     // True means exactly one job has claimed this joint.
     writers: EntityHashMap<bool>,
@@ -174,12 +200,40 @@ struct StagedJob {
     writes: Vec<(Entity, Transform3d)>,
 }
 
-fn apply_fixed_retarget(world: &mut World, drivers: &mut Drivers) {
+fn apply_fixed_retarget(world: &mut World, drivers: &mut Drivers, clips: &mut ClipDrivers) {
+    let delta = world.resource::<FixedTime>().delta();
+    advance_clips(world, clips, AnimationClock::Fixed, delta);
     apply_retarget(world, drivers, AnimationClock::Fixed);
 }
 
-fn apply_virtual_retarget(world: &mut World, drivers: &mut Drivers) {
+fn apply_virtual_retarget(world: &mut World, drivers: &mut Drivers, clips: &mut ClipDrivers) {
+    let delta = world.resource::<VirtualTime>().delta;
+    advance_clips(world, clips, AnimationClock::Virtual, delta);
     apply_retarget(world, drivers, AnimationClock::Virtual);
+}
+
+fn advance_clips(
+    world: &mut World,
+    clips: &mut ClipDrivers,
+    clock: AnimationClock,
+    delta: Duration,
+) {
+    if delta.is_zero() {
+        return;
+    }
+    for (mut driver, selected) in clips.iter_mut(world) {
+        if selected.map_or(AnimationClock::Virtual, |clock| clock.0) == clock
+            && let AnimationRetargetSource::PlayingClip { clip, elapsed } = driver.source
+        {
+            let next = elapsed.saturating_add(delta);
+            if next != elapsed {
+                driver.source = AnimationRetargetSource::PlayingClip {
+                    clip,
+                    elapsed: next,
+                };
+            }
+        }
+    }
 }
 
 fn apply_retarget(world: &mut World, drivers: &mut Drivers, clock: AnimationClock) {
@@ -195,11 +249,12 @@ fn apply_jobs(
     clock: AnimationClock,
 ) {
     frame.writers.clear();
+    frame.rigs.begin();
     frame
         .bindings
         .retain(|&owner, _| world.get::<AnimationRetarget3d>(owner).is_some());
     for (owner, driver) in drivers.iter(world) {
-        let Some(input) = JobInput::resolve(world, owner, driver) else {
+        let Some(input) = JobInput::resolve(world, owner, driver, &mut frame.rigs) else {
             continue;
         };
         let runtime = input.bind(owner, &mut frame.bindings, &mut frame.failures);
@@ -221,6 +276,7 @@ fn apply_jobs(
                 .or_insert(true);
         }
     }
+    frame.rigs.finish();
 
     for owner in frame.ready.drain(..) {
         let job = &frame.bindings[&owner].job;
@@ -254,7 +310,12 @@ struct JobInput<'a> {
 }
 
 impl<'a> JobInput<'a> {
-    fn resolve(world: &'a World, owner: Entity, driver: &AnimationRetarget3d) -> Option<Self> {
+    fn resolve(
+        world: &'a World,
+        owner: Entity,
+        driver: &AnimationRetarget3d,
+        rigs: &'a mut ModelRigs,
+    ) -> Option<Self> {
         let (map, map_revision) = match driver.map_asset {
             Some(handle) => {
                 let assets = world.resource::<Assets<AnimationRetargetMap>>();
@@ -276,11 +337,12 @@ impl<'a> JobInput<'a> {
             Some(target) => target.resolve(world, owner)?,
             None => owner,
         };
-        let target = Rig::resolve(world, target_entity)?;
+        rigs.prepare(world, target_entity);
         let source = match driver.source {
             AnimationRetargetSource::Live(entity) => {
                 let entity = entity.resolve(world, owner)?;
-                SourcePose::Live(entity, Rig::resolve(world, entity)?)
+                rigs.prepare(world, entity);
+                SourcePose::Live(entity, Rig::resolve(world, rigs, entity)?)
             }
             AnimationRetargetSource::Clip { clip, time } => SourcePose::Clip(
                 world
@@ -288,7 +350,14 @@ impl<'a> JobInput<'a> {
                     .get(clip)?,
                 time,
             ),
+            AnimationRetargetSource::PlayingClip { clip, elapsed } => {
+                let clip = world
+                    .resource::<Assets<SkeletalAnimationClip>>()
+                    .get(clip)?;
+                SourcePose::Clip(clip, clip.clip().sample_time(elapsed))
+            }
         };
+        let target = Rig::resolve(world, rigs, target_entity)?;
         Some(Self {
             map,
             map_revision,
@@ -444,83 +513,4 @@ impl SourcePose<'_> {
             }
         }
     }
-}
-
-struct Rig<'a> {
-    skin: &'a MeshSkin3d,
-    model_root: Option<Entity>,
-}
-
-impl<'a> Rig<'a> {
-    fn resolve(world: &'a World, entity: Entity) -> Option<Self> {
-        if let Some(skin) = world.get::<MeshSkin3d>(entity) {
-            return Some(Self {
-                skin,
-                model_root: owning_model(world, entity),
-            });
-        }
-        let model = world.get::<ModelInstance3d>(entity)?;
-        let mut skins = model
-            .skin_entities()
-            .filter_map(|entity| world.get::<MeshSkin3d>(entity));
-        let skin = skins.next()?;
-        skins
-            .all(|other| {
-                skin.joints() == other.joints()
-                    && (std::ptr::eq(skin.skeleton(), other.skeleton())
-                        || skin.skeleton() == other.skeleton())
-            })
-            .then_some(Self {
-                skin,
-                model_root: Some(entity),
-            })
-    }
-
-    fn relay_frame(
-        &self,
-        world: &World,
-        index: usize,
-        reads: &mut Vec<Entity>,
-    ) -> Option<RetargetFrame> {
-        let binding = &self.skin.skeleton().joints()[index];
-        let parent = binding
-            .parent
-            .map(|parent| self.skin.joints()[parent as usize])
-            .or(self.model_root);
-        let mut frame = RetargetFrame::IDENTITY;
-        let Some(parent) = parent else {
-            return Some(frame);
-        };
-        let joint = self.skin.joints()[index];
-        let start = reads.len();
-        let mut cursor = world.get::<ChildOf>(joint)?.parent();
-        while cursor != parent {
-            if cursor == joint || reads[start..].contains(&cursor) {
-                return None;
-            }
-            reads.push(cursor);
-            if let Some(local) = world.get::<Transform3d>(cursor) {
-                frame = frame.with_parent(*local)?;
-            }
-            cursor = world.get::<ChildOf>(cursor)?.parent();
-        }
-        Some(frame)
-    }
-}
-
-fn owning_model(world: &World, skin: Entity) -> Option<Entity> {
-    let mut cursor = Some(skin);
-    let mut visited = BTreeSet::new();
-    while let Some(entity) = cursor {
-        if !visited.insert(entity) {
-            return None;
-        }
-        if let Some(model) = world.get::<ModelInstance3d>(entity)
-            && model.skin_entities().any(|owned| owned == skin)
-        {
-            return Some(entity);
-        }
-        cursor = world.get::<ChildOf>(entity).map(ChildOf::parent);
-    }
-    None
 }

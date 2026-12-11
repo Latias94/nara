@@ -11,7 +11,7 @@ nara_animation = { workspace = true, features = ["runtime"] }
 bytemuck.workspace = true
 blake3.workspace = true
 naga.workspace = true
-nara_app.workspace = true
+nara_app = { workspace = true, features = ["diagnostics"] }
 nara_asset = { workspace = true, features = ["runtime", "cooked"] }
 nara_core.workspace = true
 nara_ecs.workspace = true

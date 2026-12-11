@@ -21,7 +21,7 @@ use super::{
     ViewDraws,
     batch::CullAdmission,
     frame_images, ibl, motion, presentation,
-    scene::{Background, CapturedScene, Scene},
+    scene::{Background, CapturedScene},
     schedule, vfx,
 };
 
@@ -302,8 +302,7 @@ impl RenderViewPass for Gpu3dPass {
                 Default::default()
             };
             self.driven.pool = MeshPool::default();
-            self.scene = Scene::default();
-            self.scene.instances = instances;
+            self.scene.reset(instances);
             self.draws = ViewDraws::default();
             self.target_captures = TargetCaptures::default();
             self.vfx_scene = VfxScene::default();

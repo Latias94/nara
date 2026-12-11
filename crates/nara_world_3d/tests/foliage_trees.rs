@@ -666,7 +666,7 @@ mod gpu {
     }
 
     fn populate_scene(world: &mut World) {
-        world.insert_resource(HdrSettings::default());
+        world.insert_resource(HdrSettings::linear());
         world.init_resource::<VirtualTime>();
         world.spawn((
             AmbientLight {
@@ -1027,9 +1027,14 @@ mod gpu {
 
         // Keep the rendered terrain in place and switch the grass to source sampling.
         world.entity_mut(ground).remove::<Terrain3d>();
-        world.spawn(terrain);
+        let terrain = world.spawn(terrain).id();
         let (standalone, _) = capture.draw(&world, &[image], &[view]);
         assert_eq!(grass_count(&standalone[0], 26.5, 26.9), 0);
+
+        world.get_mut::<FoliageField3d>(ground).unwrap().terrain = Some(terrain);
+        let (linked, _) = capture.draw(&world, &[image], &[view]);
+        assert_eq!(grass_count(&linked[0], 26.5, 26.9), raised);
+        assert_eq!(grass_count(&linked[0], 25.4, 26.0), below_cutoff);
     }
 
     #[test]
@@ -1788,7 +1793,7 @@ mod gpu {
     fn procedural_tree_instances_sway_with_matching_cascade_shadows() {
         let mut capture = Capture::new(640, 400);
         let mut world = World::new();
-        world.insert_resource(HdrSettings::default());
+        world.insert_resource(HdrSettings::linear());
         world.insert_resource(VirtualTime::default());
         world.spawn(AmbientLight {
             color: Color::WHITE,

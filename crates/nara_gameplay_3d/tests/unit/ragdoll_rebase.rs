@@ -40,6 +40,8 @@ fn ragdoll_rebases_world_history_without_shifting_disabled_children_local_poses(
                     discontinuity: 7,
                     kinematic_velocity: Some(velocity),
                     auto_joint: None,
+                    damping: None,
+                    material: None,
                     saved: Some(SavedPose {
                         base: Transform3d::from_translation(anchor + Vec3::Y),
                         output: Transform3d::from_translation(anchor + Vec3::Z),

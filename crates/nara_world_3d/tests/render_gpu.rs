@@ -142,7 +142,7 @@ fn terrain_clipmap_renders_splat_layers_without_seam_gaps_under_off_and_x4_msaa(
     let gpu = request_gpu();
     let mut renderer = new_world_renderer(&gpu);
     let mut world = World::new();
-    world.insert_resource(HdrSettings::default());
+    world.insert_resource(HdrSettings::linear());
     world.spawn(AmbientLight {
         color: Color::WHITE,
         intensity: 0.6,
@@ -305,7 +305,7 @@ fn water_renders_depth_absorption_contact_foam_and_planar_reflection() {
     let gpu = request_gpu();
     let mut renderer = new_world_renderer(&gpu);
     let mut world = World::new();
-    world.insert_resource(HdrSettings::default());
+    world.insert_resource(HdrSettings::linear());
     world.insert_resource(WaterPlanarReflections::default());
     world.insert_resource(VirtualTime::default());
     world.spawn(AmbientLight {
@@ -511,7 +511,7 @@ fn foreground_transparent_mesh_blends_over_water_depth() {
     let gpu = request_gpu();
     let mut renderer = new_world_renderer(&gpu);
     let mut world = World::new();
-    world.insert_resource(HdrSettings::default());
+    world.insert_resource(HdrSettings::linear());
     world.insert_resource(WaterPlanarReflections::default());
     world.insert_resource(VirtualTime::default());
     world.spawn(AmbientLight {

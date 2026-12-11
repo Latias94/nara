@@ -737,7 +737,7 @@ fn vulkan_renders_all_procedural_meshes() {
     let mut builder = OffscreenRunner::builder(gpu, app, extent, config).unwrap();
     let image = builder.primary_image();
     let world = builder.app_mut().world_mut().unwrap();
-    world.insert_resource(HdrSettings::default());
+    world.insert_resource(HdrSettings::linear());
     world.spawn((
         Camera3d {
             target: RenderTarget::Image(image.image()),

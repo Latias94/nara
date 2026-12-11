@@ -58,7 +58,7 @@ fn fixture() -> OffscreenRunnerBuilder {
     .unwrap();
     app.world_mut()
         .unwrap()
-        .insert_resource(HdrSettings::default());
+        .insert_resource(HdrSettings::linear());
     OffscreenRunner::builder(gpu, app, EXTENT, OffscreenRunnerConfig::default()).unwrap()
 }
 

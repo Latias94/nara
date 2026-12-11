@@ -95,6 +95,61 @@ fn assert_blocked_response(app: &App, emitter: Entity, initial: f32, delta: Dura
     assert!((cutoff - (20_000.0 - 19_000.0 * expected)).abs() < 0.01);
 }
 
+#[cfg(feature = "interaction")]
+#[test]
+fn audio_listener_and_occlusion_sample_the_blended_camera_pose() {
+    use nara_gameplay_3d::{CameraBrain3d, CameraRig3dPlugin, VirtualCamera3d};
+    use nara_input::InputPlugin;
+    use nara_render_core::scene3d::Camera3d;
+
+    let mut app = app();
+    app.add_plugins((InputPlugin, CameraRig3dPlugin)).unwrap();
+    let world = app.world_mut().unwrap();
+    let clip = add_tone(world);
+    world.spawn((
+        Camera3d::default(),
+        CameraBrain3d::default(),
+        AudioListener3d,
+    ));
+    world.spawn(VirtualCamera3d::default());
+    world.spawn((
+        Transform3d::from_xyz(2.0, 0.0, -3.0),
+        Collider3d::Sphere { radius: 0.4 },
+    ));
+    let emitter = world
+        .spawn((
+            AudioPlayer::new(clip).with_looping(true),
+            SpatialAudio3d::default(),
+            AudioOcclusion3d {
+                smoothing_speed: 0.0,
+                ..Default::default()
+            },
+            Transform3d::from_xyz(0.0, 0.0, -6.0),
+        ))
+        .id();
+    app.update_with_delta(Duration::ZERO).unwrap();
+    app.step_fixed(STEP).unwrap();
+    assert_eq!(factor(&app, emitter), 0.0);
+
+    app.world_mut().unwrap().spawn((
+        VirtualCamera3d {
+            priority: 1,
+            ..Default::default()
+        },
+        Transform3d::from_xyz(8.0, 0.0, 0.0),
+    ));
+    app.update_with_delta(Duration::ZERO).unwrap();
+    app.update_with_delta(Duration::from_millis(125)).unwrap();
+    app.step_fixed(STEP).unwrap();
+    assert_eq!(factor(&app, emitter), 1.0);
+    assert_eq!(playback(&app, emitter).1, 1000.0);
+
+    app.update_with_delta(Duration::from_millis(125)).unwrap();
+    app.step_fixed(STEP).unwrap();
+    assert_eq!(factor(&app, emitter), 0.0);
+    assert_eq!(playback(&app, emitter).1, 20_000.0);
+}
+
 #[test]
 fn a_realtime_voice_starts_occluded_while_virtual_time_is_paused() {
     let mut app = app();

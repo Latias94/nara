@@ -9,7 +9,7 @@ use nara::{
     render_wgpu::{
         OffscreenRunner, OffscreenRunnerConfig, RenderFrameOutput, RenderReport, write_rgba8_png,
     },
-    render3d::Gpu3dPass,
+    render3d::{Gpu3dPass, SELECTION_OUTLINE_3D_PASS_ID},
 };
 
 use crate::{
@@ -571,7 +571,7 @@ fn verify_graph(
             "3d.after_transparent",
             "fret.ui.world",
             "foundry.tactical_edge",
-            "foundry.selection_outline",
+            SELECTION_OUTLINE_3D_PASS_ID.0,
             "fret.ui.screen",
         ]
     };

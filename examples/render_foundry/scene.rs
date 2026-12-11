@@ -4,14 +4,13 @@ use std::{error::Error, f32::consts::TAU, sync::Arc};
 
 use nara::{
     asset::model::{Material3dAsset, Material3dDescriptor, MaterialAlphaMode},
-    ecs::{IntoScheduleConfigs, Or, With, Without, bevy_ecs::error::Result as SystemResult},
+    ecs::{IntoScheduleConfigs, Or, With, Without},
     prelude::*,
     render_core::{
         Extent2d, RenderImage2d, RenderImagePacket, RenderTarget, ViewDimension, graph::PassId,
     },
     render_wgpu::{
-        BloomSettings, Fxaa, PostProcessSettings, PostProcessStage, RenderPassRegistry,
-        SelectionOutline, Vignette,
+        BloomSettings, Fxaa, PostProcessSettings, PostProcessStage, RenderPassRegistry, Vignette,
         post_process::{BloomMode, HdrSettings, ToneMapping},
     },
     render3d::{
@@ -33,7 +32,7 @@ use crate::{
     exhibits::{REACTOR_CENTER, ReactorCore, spawn_lod_beacons, spawn_material_exhibits},
     extensions::{FoundryConfig, TacticalEdgePostProcess},
     gallery::{self, Gallery},
-    materials::{AnimatedDisplay, FoundryMaterials},
+    materials::FoundryMaterials,
     prewarm::{FoundryPrewarm, PsoCounts},
 };
 
@@ -248,17 +247,6 @@ pub fn setup_foundry(
             PostProcessStage::BeforeToneMapping,
             TacticalEdgePostProcess::new(main_target),
         )?;
-        // Built-in selection outline driven by `Outline3d::VISIBLE` on the hero reactor.
-        if !custom_pipeline {
-            registry.register_post_process(
-                PassId("foundry.selection_outline"),
-                PostProcessStage::AfterToneMapping,
-                SelectionOutline::from_view_mask(
-                    Color::rgba(0.35, 0.91, 1.0, 0.54),
-                    Outline3d::MASK_LABEL,
-                ),
-            )?;
-        }
         registry.register_post_process(
             PassId("foundry.fxaa"),
             PostProcessStage::AfterToneMapping,
@@ -644,22 +632,16 @@ pub fn setup_foundry(
     // Two localized ReflectionProbe3d boxes (cool reactor bay vs warm forge side).
     world.spawn((
         Name::new("CoolReactorProbe"),
-        ReflectionProbe3d {
-            environment: cool_env,
-            half_extents: Vec3::new(5.0, 4.0, 5.0),
-            edge_blend: 0.35,
-            priority: 2,
-        },
+        ReflectionProbe3d::new(cool_env, Vec3::new(5.0, 4.0, 5.0))
+            .with_edge_blend(0.35)
+            .with_priority(2),
         Transform3d::from_translation(Vec3::new(-2.0, 2.5, 1.0)),
     ));
     world.spawn((
         Name::new("WarmForgeProbe"),
-        ReflectionProbe3d {
-            environment: warm_env,
-            half_extents: Vec3::new(5.5, 4.0, 5.5),
-            edge_blend: 0.35,
-            priority: 1,
-        },
+        ReflectionProbe3d::new(warm_env, Vec3::new(5.5, 4.0, 5.5))
+            .with_edge_blend(0.35)
+            .with_priority(1),
         Transform3d::from_translation(Vec3::new(3.0, 2.5, 0.0)),
     ));
 
@@ -1110,16 +1092,11 @@ fn animate_foundry(
 fn animate_exhibits(
     config: Res<FoundryConfig>,
     mut reactor: Query<&mut Transform3d, With<ReactorCore>>,
-    mut displays: Query<(&AnimatedDisplay, &mut StandardMaterial)>,
-) -> SystemResult {
+) {
     let time = config.time_seconds;
     if let Ok(mut core) = reactor.single_mut() {
         core.rotation = Quat::from_rotation_y(time * 2.8);
     }
-    for (display, mut material) in &mut displays {
-        display.update(&mut material, time)?;
-    }
-    Ok(())
 }
 
 fn handle_toggles(

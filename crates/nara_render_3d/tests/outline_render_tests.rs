@@ -4,8 +4,9 @@ mod common;
 
 use std::sync::Arc;
 
+use nara_app::App;
 use nara_asset::{
-    AssetProductRef, AssetServer, Assets,
+    AssetPlugin, AssetProductRef, AssetServer, Assets,
     image::{ImageAsset, ImageColorSpace, ImageExtent, ImageFormat, SamplerDescriptor},
     model::{
         Material3dAsset, Material3dDescriptor, MaterialAlphaMode, MaterialTexture, MeshAsset,
@@ -28,13 +29,15 @@ use nara_render_core::{
     graph::PassId,
 };
 use nara_scene::spatial::{
-    ChildOf, MorphWeights3d, Transform3d, propagate_spatial_3d, register_spatial_3d,
+    ChildOf, MorphWeights3d, Spatial3dPlugin, Transform3d, propagate_spatial_3d,
+    register_spatial_3d,
 };
 use nara_window::{Window, WindowResolution};
 
 use nara_render_3d::{
     Camera3d, Gpu3dPass, Mesh3d, MeshSkin3d, ModelScene3d, MsaaSamples, Outline3d, Projection3d,
-    SkinnedMesh, Skybox, StandardMaterial,
+    Render3dPlugin, RenderLayers, SELECTION_OUTLINE_3D_PASS_ID, SkinnedMesh, Skybox,
+    StandardMaterial,
 };
 
 use common::{read_image, wait_for_submission};
@@ -399,6 +402,122 @@ fn outline_without_a_consumer_costs_no_draws_or_gpu_allocations() {
 
 #[test]
 #[ignore = "requires a native WGPU adapter"]
+fn stock_outline_only_allocates_and_draws_for_visible_selections() {
+    let gpu = request_gpu();
+    for samples in SAMPLE_MODES {
+        let [baseline, stock] = [false, true].map(|stock| {
+            let mut app = stock_app(Some(HdrSettings::linear()));
+            let world = app.world_mut().unwrap();
+            let selected = world
+                .spawn(solid_quad(
+                    Vec3::new(-1.0, -1.0, 0.0),
+                    Vec3::new(1.0, 1.0, 0.0),
+                    Color::WHITE,
+                ))
+                .id();
+            world.spawn((
+                solid_quad(
+                    Vec3::new(-0.5, -0.5, 0.5),
+                    Vec3::new(0.5, 0.5, 0.5),
+                    Color::WHITE,
+                ),
+                RenderLayers::layer(3),
+                Outline3d::VISIBLE,
+            ));
+            let camera = world
+                .spawn(Camera3d {
+                    msaa: samples,
+                    ..Default::default()
+                })
+                .id();
+            propagate_scene(world);
+            let mut renderer = Renderer::new(gpu.clone());
+            renderer.adopt_passes(world).unwrap();
+            if !stock {
+                assert!(
+                    renderer
+                        .passes_mut()
+                        .remove_post_process(SELECTION_OUTLINE_3D_PASS_ID)
+                        .is_some()
+                );
+            }
+            let packet = single_view_frame(image_target(Extent2d::new(32, 32).unwrap()), camera);
+            let (pixels, report) = render_image(&mut renderer, world, &packet);
+            let passes = report.pass_ids(packet.target()).to_vec();
+            assert!(!passes.contains(&PassId("3d.outline_mask")));
+            assert!(!passes.contains(&SELECTION_OUTLINE_3D_PASS_ID));
+
+            if stock {
+                world.entity_mut(selected).insert(Outline3d::VISIBLE);
+                let (outlined, report) = render_image(&mut renderer, world, &packet);
+                let passes = report.pass_ids(packet.target());
+                assert!(passes.contains(&PassId("3d.outline_mask")));
+                assert!(passes.contains(&SELECTION_OUTLINE_3D_PASS_ID));
+                assert_eq!(outlined[16 * 32 + 16], pixels[16 * 32 + 16]);
+                assert!(
+                    outlined
+                        .iter()
+                        .zip(&pixels)
+                        .any(|(outlined, plain)| outlined != plain)
+                );
+            }
+            (pixels, report.work, passes)
+        });
+        assert!(
+            baseline.0 == stock.0,
+            "the idle selection pass changed the output"
+        );
+        assert_eq!(baseline.1, stock.1);
+        assert_eq!(baseline.2, stock.2);
+        assert_eq!(stock.0[16 * 32 + 16], [255; 4]);
+    }
+}
+
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+fn stock_renderer_applies_agx_and_respects_explicit_linear_radiance() {
+    let gpu = request_gpu();
+    let [agx, linear] = [None, Some(HdrSettings::linear())].map(|settings| {
+        let mut app = stock_app(settings);
+        let world = app.world_mut().unwrap();
+        assert_eq!(
+            *world.resource::<HdrSettings>(),
+            settings.unwrap_or(HdrSettings::agx())
+        );
+        let mesh = quad(
+            Vec3::new(-1.0, -1.0, 0.0),
+            Vec3::new(1.0, 1.0, 0.0),
+            MeshAttributes::default(),
+        );
+        world.spawn((
+            mesh,
+            StandardMaterial::from_color(Color::BLACK).emissive(Vec3::new(4.0, 2.0, 1.0)),
+        ));
+        let camera = world.spawn(Camera3d::default()).id();
+        propagate_scene(world);
+        let mut renderer = Renderer::new(gpu.clone());
+        renderer.adopt_passes(world).unwrap();
+        let packet = single_view_frame(image_target(Extent2d::new(32, 32).unwrap()), camera);
+        let (pixels, _) = render_image(&mut renderer, world, &packet);
+        pixels[16 * 32 + 16]
+    });
+    assert_eq!(linear, [255; 4]);
+    assert_eq!(agx[3], 255);
+    assert!(agx[0] > agx[1] && agx[1] > agx[2], "AgX: {agx:?}");
+}
+
+fn stock_app(hdr: Option<HdrSettings>) -> App {
+    let mut app = App::new();
+    if let Some(hdr) = hdr {
+        app.insert_resource(hdr).unwrap();
+    }
+    app.add_plugins((AssetPlugin, Spatial3dPlugin, Render3dPlugin))
+        .unwrap();
+    app
+}
+
+#[test]
+#[ignore = "requires a native WGPU adapter"]
 fn opaque_picture_in_picture_erases_covered_masks_without_a_border_halo() {
     let gpu = request_gpu();
     let mut renderer = selection_renderer(&gpu, true);
@@ -520,7 +639,7 @@ fn selection_renderer(gpu: &GpuContext, register_outline: bool) -> Renderer {
 
 fn scene_world() -> World {
     let mut world = World::new();
-    world.insert_resource(HdrSettings::default());
+    world.insert_resource(HdrSettings::linear());
     world
 }
 

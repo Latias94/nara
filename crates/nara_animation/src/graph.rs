@@ -17,6 +17,7 @@ mod pose;
 mod root_motion;
 #[cfg(feature = "authoring")]
 mod source;
+mod state_machine;
 
 #[cfg(feature = "runtime")]
 use std::time::Duration;
@@ -44,6 +45,7 @@ pub use playback::AnimationGraphPlayer;
 pub use root_motion::{RootMotion3d, RootMotionDelta, RootMotionMode};
 #[cfg(feature = "authoring")]
 pub use source::{AnimationGraphSource, MAX_ANIMATION_GRAPH_SOURCE_BYTES};
+pub use state_machine::StateMachineBuilder;
 
 #[cfg(feature = "runtime")]
 pub(super) use playback::{advance_fixed, advance_virtual};
@@ -81,6 +83,12 @@ pub enum AnimationStateEventKind {
 pub enum AnimationGraphError {
     #[error("invalid animation graph: {0}")]
     InvalidGraph(&'static str),
+    #[error("invalid animation state name '{0}'")]
+    InvalidStateName(String),
+    #[error("duplicate animation state '{0}'")]
+    DuplicateState(String),
+    #[error("unknown animation state '{0}'")]
+    UnknownState(String),
     #[error("unknown animation parameter or mismatched type for '{0}'")]
     Parameter(String),
     #[error("invalid value for animation parameter '{0}'")]

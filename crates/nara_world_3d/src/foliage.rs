@@ -32,12 +32,14 @@ use interactions::FootprintTrail;
 
 /// Grass covering a heightfield. Place this on the terrain entity or use its world transform.
 /// Spacing and blade sizes are in world units. This component honors inherited visibility and
-/// the entity's optional [`RenderLayers`]. A paired [`Terrain3d`] supplies the rendered surface
-/// in views that draw it. This component's heightfield still supplies the splat mask.
+/// the entity's optional [`RenderLayers`]. An explicitly linked or colocated [`Terrain3d`]
+/// supplies the rendered surface in views that draw it. This field still supplies the splat mask.
 #[derive(Clone, Debug, Component)]
 #[require(Transform3d)]
 pub struct FoliageField3d {
     pub heightfield: Arc<Heightfield3dAsset>,
+    /// A separate terrain entity. A visible, valid terrain also supplies the field's transform.
+    pub terrain: Option<Entity>,
     /// Maximum visible blades per view, clamped to `1..=524_288`.
     pub max_blades: u32,
     pub view_distance: f32,
@@ -75,12 +77,19 @@ impl FoliageField3d {
         Self::from_source(heightfield, &FoliageField3dSource::default())
     }
 
+    #[must_use]
+    pub const fn with_terrain(mut self, terrain: Entity) -> Self {
+        self.terrain = Some(terrain);
+        self
+    }
+
     pub(crate) fn from_source(
         heightfield: Arc<Heightfield3dAsset>,
         source: &FoliageField3dSource,
     ) -> Self {
         Self {
             heightfield,
+            terrain: None,
             max_blades: source.max_blades,
             view_distance: source.view_distance,
             lod_distance: source.lod_distance,
@@ -110,6 +119,7 @@ impl PartialEq for FoliageField3d {
     fn eq(&self, other: &Self) -> bool {
         // Each immutable heightfield revision identifies its sample data.
         self.heightfield.generation() == other.heightfield.generation()
+            && self.terrain == other.terrain
             && self.max_blades == other.max_blades
             && self.view_distance == other.view_distance
             && self.lod_distance == other.lod_distance
@@ -138,6 +148,11 @@ impl PartialEq for FoliageField3d {
 type FieldQuery = (
     Entity,
     &'static FoliageField3d,
+    &'static GlobalTransform3d,
+    &'static InheritedVisibility,
+);
+type TerrainQuery = (
+    &'static Terrain3d,
     &'static GlobalTransform3d,
     &'static InheritedVisibility,
 );
@@ -179,6 +194,7 @@ impl ExtractedField {
 #[derive(Default)]
 pub struct FoliageFeature3d {
     query: Option<(WorldId, QueryState<FieldQuery>)>,
+    terrains: Option<(WorldId, QueryState<TerrainQuery>)>,
     heightfield_buffers: SharedHeightfieldBuffers,
     fields: Vec<ExtractedField>,
     uniforms: Vec<FoliageUniform>,
@@ -246,13 +262,25 @@ impl RenderFeature3d for FoliageFeature3d {
             Some((id, query)) if *id == world.id() => query.update_archetypes(world),
             slot => *slot = QueryState::try_new(world).map(|query| (world.id(), query)),
         }
+        match &mut self.terrains {
+            Some((id, query)) if *id == world.id() => query.update_archetypes(world),
+            slot => *slot = QueryState::try_new(world).map(|query| (world.id(), query)),
+        }
         if let Some((_, query)) = &self.query {
             self.fields.extend(query.iter_manual(world).filter_map(
                 |(entity, field, transform, visibility)| {
                     if !field.enabled || !visibility.get() {
                         return None;
                     }
-                    let world_from_local = transform.affine();
+                    let terrain = self.terrains.as_ref().and_then(|(_, query)| {
+                        let (terrain, pose, visibility) = query
+                            .get_manual(world, field.terrain.unwrap_or(entity))
+                            .ok()?;
+                        visibility.get().then_some((terrain, pose))
+                    });
+                    let world_from_local = terrain
+                        .map_or(transform, |(_, terrain_pose)| terrain_pose)
+                        .affine();
                     let determinant = world_from_local.matrix3.determinant();
                     if !world_from_local.is_finite()
                         || !determinant.is_finite()
@@ -272,7 +300,7 @@ impl RenderFeature3d for FoliageFeature3d {
                             .get::<RenderLayers>(entity)
                             .copied()
                             .unwrap_or_default(),
-                        terrain: world.get::<Terrain3d>(entity).map(TerrainClipmap::from),
+                        terrain: terrain.map(|(terrain, _)| TerrainClipmap::from(terrain)),
                     })
                 },
             ));

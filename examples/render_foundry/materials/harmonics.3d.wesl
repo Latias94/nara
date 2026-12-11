@@ -3,7 +3,7 @@
 fn lighting_custom(input: LightingCustomInput) -> vec3f {
     // The channel number is constant per column but still passes through interpolation.
     let channel = material_storage[u32(round(input.uv1.x))];
-    let t = input.emissive.x;
+    let t = input.time_seconds;
     let y = clamp(input.uv1.y, 0.0, 0.999);
     let fundamental = 0.66 + 0.34 * sin(t * 2.8 + channel.y);
     let overtone = sin(t * channel.z + 2.0 * channel.y);

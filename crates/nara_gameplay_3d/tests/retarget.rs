@@ -851,6 +851,164 @@ fn live_model_retarget_folds_static_relays_in_skeleton_space() {
 }
 
 #[test]
+fn models_retarget_distinct_palettes_with_a_shared_joint_and_collapsed_parent() {
+    let mut app = App::new();
+    app.add_plugins((Spatial3dPlugin, AnimationRetargetPlugin))
+        .unwrap();
+    let world = app.world_mut().unwrap();
+    let mut spawn_model = || {
+        let model = world.spawn(Transform3d::IDENTITY).id();
+        let hips = world
+            .spawn((Transform3d::from_translation(Vec3::Y), ChildOf(model)))
+            .id();
+        let arm = world
+            .spawn((Transform3d::from_translation(Vec3::X), ChildOf(hips)))
+            .id();
+        let leg = world
+            .spawn((Transform3d::from_translation(Vec3::NEG_Y), ChildOf(hips)))
+            .id();
+        let palettes = [
+            MeshSkin3d::new(
+                single_joint("arm", Transform3d::from_translation(Vec3::X + Vec3::Y)),
+                vec![arm],
+            ),
+            MeshSkin3d::new(
+                skeleton(vec![
+                    joint("hips", None, Transform3d::from_translation(Vec3::Y)),
+                    joint("arm", Some(0), Transform3d::from_translation(Vec3::X)),
+                ]),
+                vec![hips, arm],
+            ),
+            MeshSkin3d::new(
+                skeleton(vec![
+                    joint("leg", Some(1), Transform3d::from_translation(Vec3::NEG_Y)),
+                    joint("hips", None, Transform3d::from_translation(Vec3::Y)),
+                ]),
+                vec![leg, hips],
+            ),
+        ];
+        let skins = palettes
+            .into_iter()
+            .map(|skin| world.spawn((skin.unwrap(), ChildOf(model))).id())
+            .collect();
+        world.entity_mut(model).insert(ModelInstance3d::new(
+            vec![hips],
+            vec![hips, arm, leg],
+            skins,
+            BTreeMap::new(),
+            model,
+        ));
+        (model, [hips, arm, leg])
+    };
+    let (source, from) = spawn_model();
+    let (target, to) = spawn_model();
+    let rotations = [
+        Quat::from_rotation_y(0.5),
+        Quat::from_rotation_x(0.7),
+        Quat::from_rotation_z(-0.3),
+    ];
+    for (entity, rotation) in from.into_iter().zip(rotations) {
+        world.get_mut::<Transform3d>(entity).unwrap().rotation = rotation;
+    }
+    world.entity_mut(target).insert((
+        AnimationRetargetMap {
+            rules: ["hips", "arm", "leg"]
+                .map(|name| BoneRetargetRule::named(name, name))
+                .into(),
+            ..Default::default()
+        },
+        AnimationRetarget3d::new(source),
+    ));
+    for _ in 0..2 {
+        app.update_with_delta(STEP).unwrap();
+        for (entity, rotation) in to.into_iter().zip(rotations) {
+            assert_rotation(
+                app.world().get::<Transform3d>(entity).unwrap().rotation,
+                rotation,
+            );
+        }
+    }
+}
+
+#[test]
+fn playing_clip_advances_and_loops_on_the_selected_clock() {
+    for clock in [AnimationClock::Fixed, AnimationClock::Virtual] {
+        let mut app = App::new();
+        app.add_plugins((Spatial3dPlugin, AnimationRetargetPlugin))
+            .unwrap();
+        let duration = STEP * 4;
+        let clip = PropertyAnimationClip::new(
+            duration,
+            PropertyPlaybackMode::Loop,
+            vec![
+                PropertyTrack::new(
+                    None,
+                    ComponentTypeId::new(Transform3d::COMPONENT_ID),
+                    "rotation".parse().unwrap(),
+                    vec![
+                        PropertyKeyframe::new(
+                            Duration::ZERO,
+                            KeyframeValue::Quat(Quat::IDENTITY),
+                            Easing::Linear,
+                        ),
+                        PropertyKeyframe::new(
+                            duration,
+                            KeyframeValue::Quat(Quat::from_rotation_y(1.0)),
+                            Easing::Linear,
+                        ),
+                    ],
+                )
+                .unwrap(),
+            ],
+            vec![],
+        )
+        .unwrap();
+        let clip = SkeletalAnimationClip::new(
+            clip,
+            single_joint("root", Transform3d::IDENTITY),
+            &[(None, 0)].into(),
+        )
+        .unwrap();
+        let handle = allocate_anonymous_handle().unwrap();
+        let world = app.world_mut().unwrap();
+        world
+            .resource_mut::<Assets<SkeletalAnimationClip>>()
+            .insert(handle, clip);
+        let (target, bone) = spawn_skin(world, "root", Transform3d::IDENTITY);
+        world.entity_mut(target).insert((
+            AnimationRetarget3d::play_clip(handle),
+            AnimationRetargetMap {
+                rules: vec![BoneRetargetRule::named("root", "root")],
+                ..Default::default()
+            },
+            AnimationRetargetClock(clock),
+        ));
+
+        if clock == AnimationClock::Virtual {
+            app.step_fixed(STEP).unwrap();
+            assert_rotation(
+                app.world().get::<Transform3d>(bone).unwrap().rotation,
+                Quat::IDENTITY,
+            );
+        }
+        for (delta, phase) in [(STEP, 0.25), (STEP * 2, 0.75), (STEP, 0.0), (STEP, 0.25)] {
+            match clock {
+                AnimationClock::Fixed => {
+                    app.step_fixed(delta).unwrap();
+                }
+                AnimationClock::Virtual => {
+                    app.update_with_delta(delta).unwrap();
+                }
+            }
+            assert_rotation(
+                app.world().get::<Transform3d>(bone).unwrap().rotation,
+                Quat::from_rotation_y(phase),
+            );
+        }
+    }
+}
+
+#[test]
 fn overlapping_live_input_and_output_palettes_cannot_feed_retargeted_poses_back() {
     let mut app = App::new();
     app.add_plugins((Spatial3dPlugin, AnimationRetargetPlugin))

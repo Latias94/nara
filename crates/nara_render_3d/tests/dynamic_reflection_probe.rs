@@ -104,7 +104,7 @@ fn dynamic_probe_keeps_six_face_and_on_demand_captures_across_rebases() {
         OffscreenRunner::builder(gpu, app, EXTENT, OffscreenRunnerConfig::default()).unwrap();
     let primary = builder.primary_image();
     let world = builder.app_mut().world_mut().unwrap();
-    world.insert_resource(HdrSettings::default());
+    world.insert_resource(HdrSettings::linear());
     world.resource_mut::<FloatingOriginSettings3d>().enabled = false;
     let base = Vec3::X * 4096.0;
     let anchor = world
@@ -157,16 +157,16 @@ fn dynamic_probe_keeps_six_face_and_on_demand_captures_across_rebases() {
         RenderLayers::layer(6),
         emissive(Vec3::Y),
     ));
-    let authored = EnvironmentMap::cubemap(1, std::array::from_fn(|_| vec![[0.0; 3]])).unwrap();
     let mut settings =
         ReflectionCapture3d::new(ReflectionCaptureMode::RealtimeAmortized { faces_per_frame: 1 });
     settings.resolution = 64;
     settings.far = 8.0;
     settings.capture_layers = CAPTURE_LAYER;
+    let (dynamic, capture_settings) = ReflectionProbe3d::dynamic(Vec3::splat(3.0), settings);
     let probe = world
         .spawn((
-            ReflectionProbe3d::new(authored, Vec3::splat(3.0)),
-            settings,
+            dynamic,
+            capture_settings,
             Transform3d::from_translation(base + Vec3::Z * 0.75),
             CAPTURE_LAYER,
             Mesh3d(geometry::cuboid(Vec3::splat(0.8)).unwrap()),
@@ -323,7 +323,7 @@ fn moving_capture_publishes_across_eviction_and_retains_the_completed_origin() {
         OffscreenRunner::builder(gpu, app, EXTENT, OffscreenRunnerConfig::default()).unwrap();
     let primary = builder.primary_image();
     let world = builder.app_mut().world_mut().unwrap();
-    world.insert_resource(HdrSettings::default());
+    world.insert_resource(HdrSettings::linear());
     let images = [
         primary,
         RenderImagePacket::new(RenderImage2d::allocate_handle().unwrap(), EXTENT).unwrap(),
@@ -439,7 +439,7 @@ fn capture_selects_probe_only_lod_and_batches_visible_multimeshes() {
         OffscreenRunner::builder(gpu, app, EXTENT, OffscreenRunnerConfig::default()).unwrap();
     let image = builder.primary_image();
     let world = builder.app_mut().world_mut().unwrap();
-    world.insert_resource(HdrSettings::default());
+    world.insert_resource(HdrSettings::linear());
     world.spawn((
         Camera3d {
             target: RenderTarget::Image(image.image()),
@@ -580,7 +580,7 @@ fn capture_sorts_blend_by_face_depth_and_skips_offscreen_bc_uploads() {
     .unwrap();
     let image = builder.primary_image();
     let world = builder.app_mut().world_mut().unwrap();
-    world.insert_resource(HdrSettings::default());
+    world.insert_resource(HdrSettings::linear());
     world.spawn((
         Camera3d {
             target: RenderTarget::Image(image.image()),

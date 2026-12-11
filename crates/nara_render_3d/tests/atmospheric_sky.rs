@@ -6,7 +6,8 @@ use nara_core::{Color, Quat, Vec3};
 use nara_ecs::{ChildOf, Component, IntoScheduleConfigs, Query, With};
 use nara_render_3d::{
     AmbientLight, AtmosphericSky3d, Camera3d, DayNightCycle3d, DayNightMoonLight, DayNightSunLight,
-    DirectionalLight, EnvironmentSettings3d, Fog3d, Render3dPlugin,
+    DirectionalLight, EnvironmentSettings3d, Fog3d, Render3dPlugin, Skybox,
+    atmospheric_sky_for_view,
 };
 use nara_render_core::RenderPlugin;
 use nara_scene::spatial::{
@@ -262,6 +263,67 @@ fn plugin_advances_and_drives_camera_and_lights_before_extraction() {
         sample.ambient_color
     );
     assert!(world.get::<DirectionalLight>(sun).unwrap().intensity > 0.0);
+}
+
+#[test]
+fn standalone_cycle_supplies_the_sky_and_lights_with_per_camera_overrides() {
+    let mut app = day_night_app();
+    let world = app.world_mut().unwrap();
+    let cycle = DayNightCycle3d {
+        time_of_day_hours: 7.0,
+        day_length_seconds: 6.0,
+        ..Default::default()
+    };
+    let camera_cycle = DayNightCycle3d {
+        time_of_day_hours: 12.0,
+        paused: true,
+        ..cycle
+    };
+    let overridden = world.spawn((Camera3d::default(), camera_cycle)).id();
+    let camera = world.spawn(Camera3d::default()).id();
+    let authored = world.spawn((Camera3d::default(), Skybox::default())).id();
+    let environment = world
+        .spawn((cycle, AtmosphericSky3d::CLEAR, Visibility::Visible))
+        .id();
+    let other = world.spawn((camera_cycle, AtmosphericSky3d::CLEAR)).id();
+    let sun = world.spawn(DayNightSunLight).id();
+
+    app.update_with_delta(Duration::from_millis(250)).unwrap();
+    let world = app.world();
+    let cycle = world.get::<DayNightCycle3d>(environment).unwrap();
+    assert_eq!(cycle.time_of_day_hours, 8.0);
+    let sample = cycle.evaluate();
+    let (owner, sky) = atmospheric_sky_for_view(world, camera).unwrap();
+    assert_eq!(owner, environment);
+    assert!(sky.sun_direction.abs_diff_eq(sample.sun_direction, 1e-6));
+    assert_eq!(
+        world.get::<DirectionalLight>(sun).unwrap().intensity,
+        sample.sun_intensity
+    );
+    assert!(
+        world
+            .get::<GlobalTransform3d>(sun)
+            .unwrap()
+            .forward()
+            .abs_diff_eq(-sample.sun_direction, 1e-5)
+    );
+    let (owner, sky) = atmospheric_sky_for_view(world, overridden).unwrap();
+    assert_eq!(owner, overridden);
+    assert!(
+        sky.sun_direction
+            .abs_diff_eq(camera_cycle.evaluate().sun_direction, 1e-6)
+    );
+    assert!(atmospheric_sky_for_view(world, authored).is_none());
+
+    app.world_mut()
+        .unwrap()
+        .entity_mut(environment)
+        .insert(Visibility::Hidden);
+    app.update_with_delta(Duration::ZERO).unwrap();
+    assert_eq!(
+        atmospheric_sky_for_view(app.world(), camera).unwrap().0,
+        other
+    );
 }
 
 #[test]
@@ -829,7 +891,7 @@ mod gpu_tests {
         let (pass, probe) = record_sky();
         let mut render = Offscreen::new(2 * SIDE, pass);
         let mut world = World::new();
-        world.insert_resource(HdrSettings::default());
+        world.insert_resource(HdrSettings::linear());
         let noon = AtmosphericSky3d::noon();
         let dusk = AtmosphericSky3d::sunset();
         let gradient = ProceduralSky {
@@ -920,7 +982,7 @@ mod gpu_tests {
     fn midnight_is_dark_with_stars_and_a_phased_moon() {
         let mut render = Offscreen::new(SIDE, Gpu3dPass::default());
         let mut world = World::new();
-        world.insert_resource(HdrSettings::default());
+        world.insert_resource(HdrSettings::linear());
         let midnight = AtmosphericSky3d {
             moon_phase: 0.5,
             ..AtmosphericSky3d::midnight()
@@ -1328,7 +1390,7 @@ fn lighting_custom(input: LightingCustomInput) -> vec3f {
         let (pass, probe) = record_sky();
         let mut render = Offscreen::with_gpu(device_without_bc(), SIDE, pass);
         let mut world = World::new();
-        world.insert_resource(HdrSettings::default());
+        world.insert_resource(HdrSettings::linear());
         let sky = AtmosphericSky3d {
             ibl_update_interval_frames: 1,
             ..AtmosphericSky3d::noon()
@@ -1394,7 +1456,7 @@ fn lighting_custom(input: LightingCustomInput) -> vec3f {
     fn subtexel_sun_and_moon_deposit_radiance_in_the_ibl_cube() {
         let mut render = Offscreen::new(SIDE, Gpu3dPass::default());
         let mut world = World::new();
-        world.insert_resource(HdrSettings::default());
+        world.insert_resource(HdrSettings::linear());
         // +Y hits the common corner of four texels on a 256 x 256 face.
         let sky = AtmosphericSky3d {
             sun_direction: Vec3::Y,
@@ -1446,7 +1508,7 @@ fn lighting_custom(input: LightingCustomInput) -> vec3f {
         let (pass, probe) = record_sky();
         let mut render = Offscreen::new(SIDE, pass);
         let mut world = World::new();
-        world.insert_resource(HdrSettings::default());
+        world.insert_resource(HdrSettings::linear());
         let noon = AtmosphericSky3d::noon();
         let dusk = AtmosphericSky3d::sunset();
         let camera = world.spawn((Camera3d::default(), noon)).id();

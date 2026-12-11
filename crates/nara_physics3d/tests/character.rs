@@ -4,8 +4,8 @@ use nara_app::{App, FixedTime};
 use nara_core::{Quat, Vec3};
 use nara_physics3d::{
     CharacterConfig3d, CharacterController3d, CharacterJumpTimers3d, CharacterMotor3d,
-    CharacterState3d, Collider3d, Physics3dPlugin, PhysicsPose3d, PhysicsQueryFilter3d,
-    PhysicsWorld3d, RigidBody3d, Velocity3d,
+    CharacterState3d, Collider3d, ColliderOffset3d, Physics3dPlugin, PhysicsPose3d,
+    PhysicsQueryFilter3d, PhysicsWorld3d, RigidBody3d, Velocity3d,
 };
 use nara_scene::spatial::Transform3d;
 
@@ -266,6 +266,54 @@ fn ecs_motor_moves_and_publishes_ground_support() {
             .translation
             .x
             > 0.04
+    );
+}
+
+#[test]
+fn motor_derives_its_shape_and_lands_with_gravity_and_a_collider_offset() {
+    let mut app = app();
+    let world = app.world_mut().unwrap();
+    world
+        .resource_mut::<PhysicsWorld3d>()
+        .set_gravity(Vec3::NEG_Y * 9.81)
+        .unwrap();
+    let floor = world
+        .spawn((cuboid(4.0, 0.5, 4.0), Transform3d::from_xyz(0.0, -0.5, 0.0)))
+        .id();
+    let actor = world
+        .spawn((
+            BALL,
+            ColliderOffset3d(PhysicsPose3d::new(Vec3::Y * 0.25, Quat::IDENTITY)),
+            CharacterMotor3d::default().with_gravity_scale(1.0),
+            Transform3d::from_xyz(0.0, 2.0, 0.0),
+            CharacterJumpTimers3d::new(STEP, STEP),
+        ))
+        .id();
+    assert!(world.get::<CharacterController3d>(actor).is_none());
+    assert_eq!(
+        world.get::<RigidBody3d>(actor),
+        Some(&RigidBody3d::Kinematic)
+    );
+    for _ in 0..90 {
+        app.step_fixed(STEP).unwrap();
+    }
+    let movement = app
+        .world()
+        .get::<CharacterState3d>(actor)
+        .unwrap()
+        .movement
+        .unwrap()
+        .unwrap();
+    assert!(movement.grounded);
+    assert_eq!(movement.ground_entity, Some(floor));
+    let body = app
+        .world()
+        .resource::<PhysicsWorld3d>()
+        .body_pose(actor)
+        .unwrap();
+    assert!(
+        (body.translation.y - 0.25).abs() < 0.035,
+        "offset sphere rests at {body:?}"
     );
 }
 

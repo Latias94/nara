@@ -51,6 +51,10 @@ fn rapier_heightfield_supports_falling_spheres_at_multiple_local_coordinates() {
             transform,
         ))
         .id();
+    assert_eq!(
+        app.world().get::<RigidBody3d>(terrain),
+        Some(&RigidBody3d::Static)
+    );
     tick(&mut app);
 
     const RADIUS: f32 = 0.18;

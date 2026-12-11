@@ -67,6 +67,22 @@ impl Joint3d {
         }
     }
 
+    /// Sets the frame in each body's local space.
+    #[must_use]
+    pub const fn with_frames(mut self, first: PhysicsPose3d, second: PhysicsPose3d) -> Self {
+        self.first_frame = first;
+        self.second_frame = second;
+        self
+    }
+
+    /// Sets the local anchor positions while preserving the frame rotations.
+    #[must_use]
+    pub const fn with_anchors(mut self, first: Vec3, second: Vec3) -> Self {
+        self.first_frame.translation = first;
+        self.second_frame.translation = second;
+        self
+    }
+
     /// Configures an axis relative to both local joint frames.
     #[must_use]
     pub const fn with_axis(mut self, axis: Vec3) -> Self {

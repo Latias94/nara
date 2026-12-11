@@ -14,11 +14,15 @@ use nara_asset::{
     },
 };
 use nara_core::{AssetId, Color, Vec4};
-use nara_render_3d::{LodGroup3d, LodLevel3d, Material3d, Material3dOptions, StandardMaterial};
+use nara_ecs::{ChildOf, Entity, Mut, World};
+use nara_render_3d::{
+    LodGroup3d, LodLevel3d, Material3d, Material3dOptions, Mesh3d, StandardMaterial,
+};
 use nara_render_core::material::{
     Material3dShaderAsset, Material3dShaderError, compile_material_3d,
 };
 use nara_render_data::MaterialInstanceData3d;
+use nara_scene::spatial::Transform3d;
 
 const CANOPY_ALPHA_CUTOFF: f32 = 0.42;
 
@@ -430,6 +434,36 @@ pub struct ProceduralTree3d {
     lods: GeneratedTreeLods,
 }
 
+/// The shared tree transform and its separately rendered bark and canopy.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ProceduralTreeInstance3d {
+    pub root: Entity,
+    pub bark: Entity,
+    pub canopy: Entity,
+}
+
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum TreeSpawnError {
+    #[error("spawning a procedural tree requires the AssetPlugin")]
+    MissingAssetServer,
+    #[error(transparent)]
+    Generation(#[from] TreeGenerationError),
+    #[error(transparent)]
+    Assets(#[from] AssetError),
+    #[error(transparent)]
+    WindShader(#[from] Material3dShaderError),
+}
+
+/// Generates and spawns a tree with stock materials, wind sway, and three LODs.
+pub fn spawn_procedural_tree(
+    world: &mut World,
+    params: &TreeParams,
+    transform: Transform3d,
+) -> Result<ProceduralTreeInstance3d, TreeSpawnError> {
+    ProceduralTree3d::new(params)?.spawn(world, transform)
+}
+
 impl ProceduralTree3d {
     pub fn new(params: &TreeParams) -> Result<Self, TreeGenerationError> {
         Ok(Self {
@@ -439,6 +473,54 @@ impl ProceduralTree3d {
 
     pub fn lods(&self) -> &GeneratedTreeLods {
         &self.lods
+    }
+
+    /// Spawns another tree from the same generated meshes and material assets.
+    pub fn spawn(
+        &self,
+        world: &mut World,
+        transform: Transform3d,
+    ) -> Result<ProceduralTreeInstance3d, TreeSpawnError> {
+        if !world.contains_resource::<AssetServer>() {
+            return Err(TreeSpawnError::MissingAssetServer);
+        }
+        let lods = &self.lods;
+        let (bark_lods, canopy_lods) = lods.to_lod_groups([0.13, 0.041, 0.0])?;
+        let (bark_hook, canopy_hook) = lods.wind_sway_materials()?;
+        world.init_resource::<Assets<MeshAsset>>();
+        world.init_resource::<Assets<ImageAsset>>();
+        world.resource_scope(|world, mut server: Mut<AssetServer>| {
+            world.resource_scope(|world, mut meshes: Mut<Assets<MeshAsset>>| {
+                lods.register_lod_assets(
+                    &mut server,
+                    &mut meshes,
+                    &mut world.resource_mut::<Assets<ImageAsset>>(),
+                )
+            })
+        })?;
+        let wind = lods.wind_sway_instance(0.0, 0.18, 0.065);
+        let root = world.spawn(transform).id();
+        let bark = world
+            .spawn((
+                ChildOf(root),
+                Mesh3d(lods.bark[0].clone()),
+                lods.bark_material.clone(),
+                bark_lods,
+                bark_hook,
+                wind,
+            ))
+            .id();
+        let canopy = world
+            .spawn((
+                ChildOf(root),
+                Mesh3d(lods.canopy[0].clone()),
+                lods.canopy_material.clone(),
+                canopy_lods,
+                canopy_hook,
+                wind,
+            ))
+            .id();
+        Ok(ProceduralTreeInstance3d { root, bark, canopy })
     }
 
     pub fn export_glb(&self) -> Result<Vec<u8>, GlbExportError> {

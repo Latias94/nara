@@ -11,7 +11,6 @@ use nara::{
     asset::model::{MeshAsset, MeshAttributes},
     core::{Mat3, spline::CatmullRomKind},
     ecs::Without,
-    physics3d::RigidBody3d,
     prelude::*,
     render_wgpu::{
         PostProcessStage, RenderPassRegistry,
@@ -174,6 +173,18 @@ fn spawn_atmosphere(
     };
     cycle.apply_to_sky(&mut sky);
     world.spawn((
+        Name::new("Valley atmosphere"),
+        cycle,
+        sky,
+        Fog3d {
+            mode: FogMode3d::Exponential { density: 0.0036 },
+            base_height: 1.5,
+            height_falloff: 0.23,
+            sun_scattering: Color::rgb(0.055, 0.032, 0.014),
+            ..Default::default()
+        },
+    ));
+    world.spawn((
         Name::new("Valley overlook"),
         Camera3d {
             target,
@@ -186,8 +197,6 @@ fn spawn_atmosphere(
             ..Default::default()
         },
         look_at(Vec3::new(10.8, 7.7, 18.6), Vec3::new(-0.8, 4.0, -12.2)),
-        cycle,
-        sky,
         GtaoSettings::default(),
         AutoExposure3d {
             exposure_compensation_ev: 0.55,
@@ -196,13 +205,6 @@ fn spawn_atmosphere(
             adaptation_speed_down: 4.0,
             low_percentile: 0.20,
             high_percentile: 0.83,
-            ..Default::default()
-        },
-        Fog3d {
-            mode: FogMode3d::Exponential { density: 0.0036 },
-            base_height: 1.5,
-            height_falloff: 0.23,
-            sun_scattering: Color::rgb(0.055, 0.032, 0.014),
             ..Default::default()
         },
     ));
@@ -270,7 +272,7 @@ fn handle_keys(
     mut settings: ResMut<PainterlySettings>,
     mut preset: ResMut<TimePreset>,
     mut clock: ResMut<RuntimeTimeSettings>,
-    mut cameras: Query<&mut DayNightCycle3d>,
+    mut cycles: Query<&mut DayNightCycle3d>,
 ) {
     let mut next_preset = *preset;
     let style_key = [
@@ -297,7 +299,7 @@ fn handle_keys(
     }
     if next_preset != *preset {
         *preset = next_preset;
-        for mut cycle in &mut cameras {
+        for mut cycle in &mut cycles {
             cycle.time_of_day_hours = preset.hours();
         }
     }
@@ -411,14 +413,15 @@ fn spawn_landscape(world: &mut World, field: &Arc<Heightfield3dAsset>) {
     terrain.slope_end = 0.26;
     terrain.lod_rings = 5;
     terrain.ring_grid_resolution = 96;
-    world.spawn((
-        Name::new("Terraced heightfield"),
-        terrain,
-        TerrainCollider3d,
-        RigidBody3d::Static,
-    ));
+    let terrain = world
+        .spawn((
+            Name::new("Terraced heightfield"),
+            terrain,
+            TerrainCollider3d,
+        ))
+        .id();
 
-    let mut grass = FoliageField3d::new(field.clone());
+    let mut grass = FoliageField3d::new(field.clone()).with_terrain(terrain);
     grass.splat_channel = Some(1);
     grass.splat_threshold = 0.29;
     grass.max_blades = 190_000;
@@ -449,6 +452,7 @@ fn spawn_landscape(world: &mut World, field: &Arc<Heightfield3dAsset>) {
             wave_amplitude: 0.022,
             wave_frequency: 1.73,
             wave_speed: 0.71,
+            use_world_wind: true,
             shallow_color: Color::rgb(0.045, 0.29, 0.18),
             deep_color: Color::rgb(0.010, 0.076, 0.083),
             absorption: Vec3::new(1.1, 0.34, 0.37),
@@ -524,17 +528,6 @@ fn plant_groves(world: &mut World, field: &Heightfield3dAsset) -> DemoResult<()>
         }
         let tree = ProceduralTree3d::new(&params)?;
         let lods = tree.lods();
-        world.resource_scope(|world, mut server: nara::ecs::Mut<AssetServer>| {
-            world.resource_scope(|world, mut meshes: nara::ecs::Mut<Assets<MeshAsset>>| {
-                lods.register_lod_assets(
-                    &mut server,
-                    &mut meshes,
-                    &mut world.resource_mut::<Assets<ImageAsset>>(),
-                )
-            })
-        })?;
-        let (bark_hook, leaves_hook) = lods.wind_sway_materials()?;
-        let (bark_lods, leaves_lods) = lods.to_lod_groups([0.13, 0.041, 0.0])?;
         for &(x, z) in sites {
             let size = rng.range_f32(0.70, 1.25);
             let transform = Transform3d {
@@ -544,22 +537,9 @@ fn plant_groves(world: &mut World, field: &Heightfield3dAsset) -> DemoResult<()>
             };
             let wind =
                 lods.wind_sway_instance(rng.range_f32(0.0, TAU), rng.range_f32(0.12, 0.27), 0.065);
-            world.spawn((
-                transform,
-                Mesh3d(lods.bark()[0].clone()),
-                lods.bark_material.clone(),
-                bark_lods.clone(),
-                bark_hook.clone(),
-                wind,
-            ));
-            world.spawn((
-                transform,
-                Mesh3d(lods.canopy()[0].clone()),
-                lods.canopy_material.clone(),
-                leaves_lods.clone(),
-                leaves_hook.clone(),
-                wind,
-            ));
+            let instance = tree.spawn(world, transform)?;
+            world.entity_mut(instance.bark).insert(wind);
+            world.entity_mut(instance.canopy).insert(wind);
         }
     }
     Ok(())
