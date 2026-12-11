@@ -57,7 +57,9 @@ pub use properties::{
     PreparedPropertyWrite, PropertyAppliers, ReadPropertyRest, SPRITE_COMPONENT_ID,
     validate_prepared_animation,
 };
-pub(super) use properties::{PropertySample, apply_sample, stage_properties};
+pub(super) use properties::{
+    PropertySample, apply_sample, is_native_transform_track, stage_properties,
+};
 pub(super) use property3d::TransformField3d;
 pub(super) use rest::{
     read_component_field, read_registered_rest, read_rest_property, read_transform3d_rest,

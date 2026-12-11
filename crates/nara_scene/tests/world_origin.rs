@@ -1,8 +1,11 @@
 use std::time::Duration;
 
-use bevy_ecs::prelude::{Component, Messages, Query, Res};
 use bevy_ecs::schedule::IntoScheduleConfigs;
-use nara_app::App;
+use bevy_ecs::{
+    entity_disabling::Disabled,
+    prelude::{Component, Messages, Query, Res},
+};
+use nara_app::{App, Plugin, PluginCategory, PluginDeclaration, PluginError, PluginId};
 use nara_core::Vec3;
 use nara_scene::{
     FloatingOrigin3d, FloatingOriginSettings3d, WorldOriginOffset3d, WorldOriginRebase,
@@ -164,6 +167,53 @@ struct HiddenBranch;
 
 #[derive(Component)]
 struct RetainedEffectPoint(Vec3);
+
+#[test]
+fn finish_registered_rebase_systems_include_disabled_entities() {
+    struct RetainedEffectPlugin;
+
+    impl Plugin for RetainedEffectPlugin {
+        fn declaration() -> &'static PluginDeclaration {
+            const DECLARATION: PluginDeclaration = PluginDeclaration::new(
+                PluginId::new("test.retained-effect"),
+                PluginCategory::Runtime,
+            );
+            &DECLARATION
+        }
+
+        fn build(&self, _: &mut App) -> Result<(), PluginError> {
+            Ok(())
+        }
+
+        fn finish(&self, app: &mut App) -> Result<(), PluginError> {
+            app.add_systems(
+                WorldOriginRebase,
+                (|event: Res<WorldOriginRebaseEvent>,
+                  mut points: Query<&mut RetainedEffectPoint>| {
+                    for mut point in &mut points {
+                        point.0 -= event.delta;
+                    }
+                })
+                .in_set(WorldOriginRebaseSet),
+            )?;
+            Ok(())
+        }
+    }
+
+    let mut app = App::new();
+    app.add_plugins((Spatial3dPlugin, RetainedEffectPlugin))
+        .unwrap();
+    let world = app.world_mut().unwrap();
+    world.spawn((FloatingOrigin3d, Transform3d::from_xyz(50_000.0, 0.0, 0.0)));
+    let effect = world
+        .spawn((Disabled, RetainedEffectPoint(Vec3::new(50_002.0, 3.0, 0.0))))
+        .id();
+    app.update_with_delta(Duration::ZERO).unwrap();
+    assert_eq!(
+        app.world().get::<RetainedEffectPoint>(effect).unwrap().0,
+        Vec3::new(2.0, 3.0, 0.0)
+    );
+}
 
 #[test]
 fn rebase_updates_disabled_hierarchy_and_handlers_without_enabling_normal_queries() {

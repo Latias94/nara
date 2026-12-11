@@ -32,12 +32,12 @@ use nara_core::{AssetId, DocumentId, EntityUuid};
 use nara_reflect::{ComponentRegistryPlugin, ComponentSchemaCatalog, Schema};
 use nara_scene::{
     PrefabAsset, RegisterSceneComponent, SceneAsset, SceneError, SceneEvent, SceneInstanceId,
-    SceneLoadProgress, SceneLoadState, SceneManager, SceneMember, ScenePlugin, SceneTransition,
-    SceneTransitionClock, SceneTransitionEvent, SceneTransitionKind, SceneTransitionPhase,
-    SceneTransitionRequest,
+    SceneLoadProgress, SceneLoadState, SceneManager, SceneMember, ScenePlugin, SceneSpawnOptions,
+    SceneTransition, SceneTransitionClock, SceneTransitionEvent, SceneTransitionKind,
+    SceneTransitionPhase, SceneTransitionRequest,
     authoring::{SceneDocument, SceneEntity, SpriteSource},
     cook::{cook_prefab, cook_scene},
-    register_scene_dependency_validator, switch_scene_sync,
+    register_scene_dependency_validator, switch_scene_asset_sync_with_options, switch_scene_sync,
 };
 
 const A: u128 = 1;
@@ -1102,6 +1102,83 @@ fn retirement_that_unloads_the_published_main_ends_the_transition() {
             .leased_products()
             .is_empty()
     );
+}
+
+#[test]
+fn failed_sync_switches_preserve_transitions_during_exit_and_loading() {
+    for phase_time in [25, 100] {
+        let mut app = app(memory_source(), |world| {
+            world
+                .register_component_hooks::<Sector>()
+                .on_add(|mut world, hook| {
+                    if world.get::<Sector>(hook.entity).unwrap().number == 99 {
+                        world
+                            .commands()
+                            .entity(hook.entity)
+                            .remove::<RequiredMarker>();
+                    }
+                });
+        });
+        let world = app.world_mut().unwrap();
+        let original = switch_scene_sync(world, asset(A)).unwrap();
+        let invalid = SceneAsset::from_cooked(scene(99)).unwrap();
+        load_asset_sync::<SceneAsset>(world, asset(B)).unwrap();
+        let incoming_id = asset(B);
+        let mut cursor = begin(
+            world,
+            SceneTransitionRequest::new(
+                incoming_id,
+                SceneTransitionKind::Fade {
+                    out_duration: Duration::from_millis(100),
+                    hold_min_duration: Duration::from_millis(100),
+                    in_duration: Duration::from_millis(100),
+                },
+            ),
+        );
+        let mut events = Vec::new();
+        step(&mut app, phase_time, &mut cursor, &mut events);
+        let phase = app.world().resource::<SceneTransition>().phase();
+        assert!(matches!(
+            (phase_time, phase),
+            (25, SceneTransitionPhase::Exiting { .. })
+                | (100, SceneTransitionPhase::Loading { .. })
+        ));
+        let world = app.world_mut().unwrap();
+        if phase_time == 25 {
+            assert!(switch_scene_sync(world, asset(BAD)).is_err());
+            assert!(switch_scene_sync(world, asset(99)).is_err());
+        } else {
+            assert!(matches!(
+                switch_scene_asset_sync_with_options(
+                    world,
+                    asset(99),
+                    &invalid,
+                    SceneSpawnOptions::default()
+                ),
+                Err(SceneError::ActivationCancelled { .. })
+            ));
+        }
+        assert_eq!(world.resource::<SceneTransition>().phase(), phase);
+        assert_eq!(
+            world.resource::<SceneManager>().main_instance(),
+            Some(original)
+        );
+        step(&mut app, 200, &mut cursor, &mut events);
+        step(&mut app, 100, &mut cursor, &mut events);
+        let instance = app
+            .world()
+            .resource::<SceneManager>()
+            .main_instance()
+            .unwrap();
+        assert_ne!(instance, original);
+        assert_eq!(
+            events.last(),
+            Some(&SceneTransitionEvent::Completed {
+                instance,
+                scene_id: incoming_id
+            })
+        );
+    }
 }
 
 #[test]

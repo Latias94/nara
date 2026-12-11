@@ -124,7 +124,7 @@ impl Default for PostcardElementBudget {
 }
 
 impl PostcardElementBudget {
-    fn reserve(&mut self, count: usize) -> Result<(), ElementBudgetExceeded> {
+    pub(crate) fn reserve(&mut self, count: usize) -> Result<(), ElementBudgetExceeded> {
         let Some(remaining) = self.remaining.checked_sub(count) else {
             self.exceeded = true;
             return Err(ElementBudgetExceeded);
@@ -144,7 +144,7 @@ impl PostcardElementBudget {
 
 #[derive(Debug, thiserror::Error)]
 #[error("Postcard collection element budget exceeded")]
-struct ElementBudgetExceeded;
+pub(crate) struct ElementBudgetExceeded;
 
 impl ElementBudgetExceeded {
     fn at_field(self, field: &str) -> ComponentCodecError {

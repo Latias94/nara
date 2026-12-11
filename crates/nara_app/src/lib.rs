@@ -13,6 +13,7 @@ use nara_ecs::{
     Component, Resource, World,
     bevy_ecs::{
         component::RequiredComponentsError,
+        entity_disabling::DefaultQueryFilters,
         error::FallbackErrorHandler,
         message::{Message, MessageRegistry, message_update_system},
         observer::Observer,
@@ -360,6 +361,7 @@ pub struct App {
     validators: Vec<(PluginId, Arc<RuntimeValidator>)>,
     observers: Vec<Observer>,
     final_deferred: HashMap<InternedScheduleLabel, bool>,
+    all_entities_schedules: HashSet<InternedScheduleLabel>,
     reporter: RuntimeFaultReporter,
     generation: Option<RuntimeGeneration>,
     configuration_error: Option<PluginError>,
@@ -368,6 +370,18 @@ pub struct App {
     runner: Option<Runner>,
     previous_update: Option<Instant>,
     world: World,
+}
+
+fn initialize_all_entities(world: &mut World, schedule: &mut Schedule) {
+    // Scope only system and condition initialization. ScheduleBuilt observers and graph
+    // construction run with the world's regular filters restored.
+    if world.contains_resource::<DefaultQueryFilters>() {
+        world.resource_scope::<DefaultQueryFilters, _>(|world, _| {
+            schedule.graph_mut().initialize(world);
+        });
+    } else {
+        schedule.graph_mut().initialize(world);
+    }
 }
 
 impl Default for App {
@@ -427,6 +441,7 @@ impl App {
             validators: Vec::new(),
             observers: Vec::new(),
             final_deferred: HashMap::new(),
+            all_entities_schedules: HashSet::new(),
             reporter,
             generation: None,
             configuration_error: None,
@@ -619,6 +634,19 @@ impl App {
     ) -> Result<&mut Self, PluginError> {
         self.check_configuration()?;
         self.schedules_mut().entry(schedule);
+        Ok(self)
+    }
+
+    /// Initializes this schedule's systems and run conditions without default entity filters.
+    /// Explicit query filters still apply, and other schedules retain their default filters.
+    pub fn include_disabled_entities_in_schedule(
+        &mut self,
+        schedule: impl ScheduleLabel,
+    ) -> Result<&mut Self, PluginError> {
+        self.check_configuration()?;
+        let label = schedule.intern();
+        self.all_entities_schedules.insert(label);
+        self.schedules_mut().entry(label);
         Ok(self)
     }
 
@@ -865,6 +893,9 @@ impl App {
                         schedule.set_apply_final_deferred(apply);
                     }
                 }
+                if self.all_entities_schedules.contains(&label) {
+                    initialize_all_entities(world, schedule);
+                }
                 let result =
                     schedule
                         .initialize(world)
@@ -971,6 +1002,9 @@ impl App {
         let generation = self.generation;
         let result = self.world.try_schedule_scope(label, |world, schedule| {
             let _permit = lifecycle.map(execution::ScheduleExecution::enter_lifecycle);
+            if schedule.is_changed() && self.all_entities_schedules.contains(&label) {
+                initialize_all_entities(world, schedule);
+            }
             let initialized = schedule.initialize(world).map_err(|error| {
                 RuntimeFault::app(
                     PluginError::from(ScheduleGraphError::BuildFailed {

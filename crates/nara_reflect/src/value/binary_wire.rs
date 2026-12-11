@@ -102,6 +102,7 @@ pub(super) fn deserialize<'de, D: Deserializer<'de>>(
 ) -> Result<ComponentValue, D::Error> {
     ValueSeed {
         depth: 0,
+        elements: None,
         budget: &mut ComponentValueDecodeBudget::unbounded(),
         native: false,
         map_root: false,
@@ -116,6 +117,7 @@ pub(super) fn deserialize_bounded<'de, D: Deserializer<'de>>(
 ) -> Result<ComponentValue, D::Error> {
     ValueSeed {
         depth,
+        elements: None,
         budget,
         native: false,
         map_root: false,
@@ -130,19 +132,21 @@ impl PostcardField for BTreeMap<String, ComponentValue> {
         &self,
         serializer: S,
         depth: usize,
-        _budget: &mut PostcardElementBudget,
+        budget: &mut PostcardElementBudget,
     ) -> Result<S::Ok, S::Error> {
         validate_dynamic_map(self, depth).map_err(serde::ser::Error::custom)?;
+        reserve_dynamic_elements(self.values(), budget).map_err(serde::ser::Error::custom)?;
         BinaryValue::Map(self).serialize(serializer)
     }
 
     fn read<'de, D: Deserializer<'de>>(
         deserializer: D,
         depth: usize,
-        _budget: &mut PostcardElementBudget,
+        budget: &mut PostcardElementBudget,
     ) -> Result<Self, D::Error> {
         let seed = ValueSeed {
             depth,
+            elements: Some(budget),
             budget: &mut ComponentValueDecodeBudget::default(),
             native: true,
             map_root: true,
@@ -175,8 +179,24 @@ impl PostcardField for BTreeMap<String, ComponentValue> {
     }
 }
 
+fn reserve_dynamic_elements<'a>(
+    values: impl Iterator<Item = &'a ComponentValue>,
+    budget: &mut PostcardElementBudget,
+) -> Result<(), crate::binary::ElementBudgetExceeded> {
+    for value in values {
+        budget.reserve(1)?;
+        match value {
+            ComponentValue::List(values) => reserve_dynamic_elements(values.iter(), budget)?,
+            ComponentValue::Map(values) => reserve_dynamic_elements(values.values(), budget)?,
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 struct ValueSeed<'a> {
     depth: usize,
+    elements: Option<&'a mut PostcardElementBudget>,
     budget: &'a mut ComponentValueDecodeBudget,
     native: bool,
     map_root: bool,
@@ -186,6 +206,7 @@ impl ValueSeed<'_> {
     fn child(&mut self) -> ValueSeed<'_> {
         ValueSeed {
             depth: self.depth + 1,
+            elements: self.elements.as_deref_mut(),
             budget: self.budget,
             native: self.native,
             map_root: false,
@@ -196,7 +217,15 @@ impl ValueSeed<'_> {
 impl<'de> DeserializeSeed<'de> for ValueSeed<'_> {
     type Value = ComponentValue;
 
-    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
+    fn deserialize<D: Deserializer<'de>>(
+        mut self,
+        deserializer: D,
+    ) -> Result<Self::Value, D::Error> {
+        if !self.map_root
+            && let Some(budget) = &mut self.elements
+        {
+            budget.reserve(1).map_err(de::Error::custom)?;
+        }
         if !self.native && self.depth >= GENERIC_DEPTH_LIMIT {
             return Err(de::Error::custom("component value exceeds maximum depth"));
         }
@@ -390,6 +419,7 @@ mod tests {
             list: true,
             node: ValueSeed {
                 depth: 0,
+                elements: None,
                 budget: &mut budget,
                 native: true,
                 map_root: false,

@@ -408,17 +408,17 @@ fn packed_transforms_reject_a_grant_for_an_unrelated_type() {
 }
 
 #[test]
-fn packed_transforms_default_near_zero_quaternion() {
-    exercise_default_quaternion(execute_runtime_batch);
+fn packed_transforms_roundtrip_small_quaternions() {
+    exercise_quaternion_roundtrip(execute_runtime_batch);
 }
 
-pub(super) fn exercise_default_quaternion(execute: ExecuteBatch) {
+pub(super) fn exercise_quaternion_roundtrip(execute: ExecuteBatch) {
     let mut fixture = Fixture::new();
     grant_transforms(&mut fixture);
     let (session, target, entity) = (fixture.session, fixture.first, fixture.first_entity);
     let world = fixture.world();
     world.entity_mut(entity).insert(Transform3d {
-        rotation: Quat::from_xyzw(0.0, 0.0, 0.0, 1e-8),
+        rotation: Quat::from_xyzw(1e-8, 0.0, 0.0, 0.0),
         ..Transform3d::IDENTITY
     });
     let result = execute(
@@ -434,23 +434,27 @@ pub(super) fn exercise_default_quaternion(execute: ExecuteBatch) {
     let [RuntimeOpResult::Transforms3d { values }] = result.results.as_slice() else {
         panic!("unexpected transform result: {result:?}");
     };
-    assert_eq!(&values[3..7], &[0.0, 0.0, 0.0, 1.0]);
-    let result = execute(
-        world,
-        request(
-            session,
-            None,
-            vec![RuntimeOp::WriteTransforms3d {
-                targets: vec![target],
-                values: values.clone(),
-            }],
-        ),
-    );
-    assert_eq!(result.results, [RuntimeOpResult::Written]);
-    assert_eq!(
-        world.get::<Transform3d>(entity),
-        Some(&Transform3d::IDENTITY)
-    );
+    let expected = world.get::<Transform3d>(entity).unwrap().orientation();
+    assert_eq!(expected.to_array(), [1.0, 0.0, 0.0, 0.0]);
+    assert_eq!(&values[3..7], &expected.to_array());
+    let mut small = values.clone();
+    small[3] = 1e-8;
+    for values in [values.clone(), small] {
+        world.entity_mut(entity).insert(Transform3d::IDENTITY);
+        let result = execute(
+            world,
+            request(
+                session,
+                None,
+                vec![RuntimeOp::WriteTransforms3d {
+                    targets: vec![target],
+                    values,
+                }],
+            ),
+        );
+        assert_eq!(result.results, [RuntimeOpResult::Written]);
+        assert_eq!(world.get::<Transform3d>(entity).unwrap().rotation, expected);
+    }
 }
 
 fn assert_validation(result: &RuntimeOpResult, reason: &str) {
@@ -514,27 +518,23 @@ pub(super) fn exercise_invalid_transform_writes(execute: ExecuteBatch) {
     world
         .entity_mut(second_entity)
         .insert(Transform3d::IDENTITY);
-    for quaternion in [[0.0; 4], [1e-7; 4], [f32::MAX; 4]] {
-        let mut values = SPATIAL.to_vec();
-        values[13..17].copy_from_slice(&quaternion);
-        let response = execute(
-            world,
-            request(
-                session,
-                None,
-                vec![RuntimeOp::WriteTransforms3d {
-                    targets: vec![first, second],
-                    values,
-                }],
-            ),
-        );
-        assert_validation(&response.results[0], "quaternion length");
+    let mut values = SPATIAL.to_vec();
+    values[13..17].fill(0.0);
+    let response = execute(
+        world,
+        request(
+            session,
+            None,
+            vec![RuntimeOp::WriteTransforms3d {
+                targets: vec![first, second],
+                values,
+            }],
+        ),
+    );
+    assert_validation(&response.results[0], "nonzero length");
+    for entity in [first_entity, second_entity] {
         assert_eq!(
-            world.get::<Transform3d>(first_entity),
-            Some(&Transform3d::IDENTITY)
-        );
-        assert_eq!(
-            world.get::<Transform3d>(second_entity),
+            world.get::<Transform3d>(entity),
             Some(&Transform3d::IDENTITY)
         );
     }
@@ -565,7 +565,7 @@ pub(super) fn exercise_non_finite_transform_reads(execute: ExecuteBatch) {
             ..Transform2d::IDENTITY
         },
         Transform3d {
-            scale: Vec3::splat(f32::INFINITY),
+            rotation: Quat::from_array([0.0, 0.0, f32::INFINITY, 0.0]),
             ..Transform3d::IDENTITY
         },
     ));

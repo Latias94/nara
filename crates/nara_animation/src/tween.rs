@@ -251,6 +251,23 @@ impl TweenCore {
         }
     }
 
+    fn sequence_duration(&self) -> Duration {
+        let passes = match self.repeat {
+            TweenRepeat::Loop(Some(count)) | TweenRepeat::PingPong(Some(count)) => count,
+            _ => 1,
+        };
+        self.delay
+            .saturating_add(self.duration.saturating_mul(passes))
+    }
+
+    fn unscaled_time(&self, scaled: Duration) -> Option<Duration> {
+        if self.speed == 1.0 {
+            Some(scaled)
+        } else {
+            Duration::try_from_secs_f64(scaled.as_secs_f64() / f64::from(self.speed)).ok()
+        }
+    }
+
     /// Evaluates the normalized eased progress and finished flag for `elapsed` after delay.
     /// Returns `None` while still inside the initial delay.
     fn evaluate(&self, elapsed: Duration) -> Option<(f32, bool)> {
@@ -353,13 +370,15 @@ pub struct Tweens {
 }
 
 /// Runs a sequence of tweens back-to-back on one entity (for example, pop-in -> hold -> fade-out).
+/// Long runs of non-skippable steps may carry unused time into the next update.
 #[derive(Component)]
 pub struct TweenSequence {
     steps: Vec<TweenCore>,
     current: usize,
     reverse: bool,
     repeat: TweenRepeat,
-    completed_cycles: u32,
+    completed_cycles: u128,
+    pending_delta: Duration,
     paused: bool,
     finished: bool,
     error: Option<PropertyAnimationError>,
