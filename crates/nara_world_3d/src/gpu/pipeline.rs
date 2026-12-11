@@ -1,0 +1,200 @@
+use std::collections::HashMap;
+
+use nara_render_3d::RenderFeature3dView;
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct PipelineKey {
+    color: Option<wgpu::TextureFormat>,
+    shadow: bool,
+    depth: wgpu::TextureFormat,
+    samples: u32,
+}
+
+impl From<&RenderFeature3dView<'_>> for PipelineKey {
+    fn from(view: &RenderFeature3dView<'_>) -> Self {
+        Self {
+            color: Some(view.color_format),
+            shadow: false,
+            depth: view.depth_format,
+            samples: view.sample_count,
+        }
+    }
+}
+
+impl PipelineKey {
+    pub(crate) fn depth(view: &RenderFeature3dView<'_>, shadow: bool) -> Self {
+        Self {
+            color: None,
+            shadow,
+            ..view.into()
+        }
+    }
+
+    pub(crate) fn create(
+        self,
+        device: &wgpu::Device,
+        label: &str,
+        shader: &wgpu::ShaderModule,
+        bindings: &wgpu::PipelineLayout,
+        blend: Option<wgpu::BlendState>,
+    ) -> wgpu::RenderPipeline {
+        let targets = self.color.map(|format| wgpu::ColorTargetState {
+            format,
+            blend,
+            write_mask: wgpu::ColorWrites::ALL,
+        });
+        device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some(label),
+            layout: Some(bindings),
+            vertex: wgpu::VertexState {
+                module: shader,
+                entry_point: Some("vs_main"),
+                compilation_options: Default::default(),
+                buffers: &[],
+            },
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: self.depth,
+                depth_write_enabled: Some(blend.is_none()),
+                depth_compare: Some(if blend.is_some() {
+                    wgpu::CompareFunction::Always
+                } else {
+                    wgpu::CompareFunction::GreaterEqual
+                }),
+                stencil: Default::default(),
+                bias: if self.shadow {
+                    wgpu::DepthBiasState {
+                        constant: -2,
+                        slope_scale: -1.5,
+                        clamp: 0.0,
+                    }
+                } else {
+                    Default::default()
+                },
+            }),
+            multisample: wgpu::MultisampleState {
+                count: self.samples,
+                ..Default::default()
+            },
+            fragment: self.color.map(|_| wgpu::FragmentState {
+                module: shader,
+                entry_point: Some("fs_main"),
+                compilation_options: Default::default(),
+                targets: std::slice::from_ref(&targets),
+            }),
+            multiview_mask: None,
+            cache: None,
+        })
+    }
+}
+
+pub(crate) struct SurfacePipeline {
+    pub(crate) bindings: wgpu::BindGroupLayout,
+    layout: wgpu::PipelineLayout,
+    depth_layout: wgpu::PipelineLayout,
+    shader: wgpu::ShaderModule,
+    pipelines: HashMap<PipelineKey, wgpu::RenderPipeline>,
+    blend: Option<wgpu::BlendState>,
+}
+
+impl SurfacePipeline {
+    pub(crate) fn new(
+        device: &wgpu::Device,
+        label: &str,
+        shader: &'static str,
+        entries: &[wgpu::BindGroupLayoutEntry],
+        lighting: &wgpu::BindGroupLayout,
+    ) -> Self {
+        Self::with_blend(
+            device,
+            label,
+            shader_module(device, label, shader),
+            entries,
+            None,
+            Some(lighting),
+        )
+    }
+
+    pub(super) fn with_blend(
+        device: &wgpu::Device,
+        label: &str,
+        shader: wgpu::ShaderModule,
+        entries: &[wgpu::BindGroupLayoutEntry],
+        blend: Option<wgpu::BlendState>,
+        lighting: Option<&wgpu::BindGroupLayout>,
+    ) -> Self {
+        let bindings = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some(label),
+            entries,
+        });
+        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some(label),
+            bind_group_layouts: &[Some(&bindings), lighting][..1 + usize::from(lighting.is_some())],
+            immediate_size: 0,
+        });
+        let depth_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some(label),
+            bind_group_layouts: &[Some(&bindings)],
+            immediate_size: 0,
+        });
+        Self {
+            bindings,
+            layout,
+            depth_layout,
+            shader,
+            pipelines: HashMap::new(),
+            blend,
+        }
+    }
+
+    pub(crate) fn pipeline(
+        &mut self,
+        device: &wgpu::Device,
+        label: &str,
+        key: PipelineKey,
+    ) -> wgpu::RenderPipeline {
+        self.pipelines
+            .entry(key)
+            .or_insert_with(|| {
+                key.create(
+                    device,
+                    label,
+                    &self.shader,
+                    if key.color.is_some() {
+                        &self.layout
+                    } else {
+                        &self.depth_layout
+                    },
+                    self.blend,
+                )
+            })
+            .clone()
+    }
+}
+
+pub(crate) fn shader_module(
+    device: &wgpu::Device,
+    label: &str,
+    source: &'static str,
+) -> wgpu::ShaderModule {
+    device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some(label),
+        source: wgpu::ShaderSource::Wgsl(source.into()),
+    })
+}
+
+pub(crate) fn compute_pipeline(
+    device: &wgpu::Device,
+    shader: &wgpu::ShaderModule,
+    layout: Option<&wgpu::PipelineLayout>,
+    entry: &'static str,
+) -> wgpu::ComputePipeline {
+    device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+        label: Some(entry),
+        layout,
+        module: shader,
+        entry_point: Some(entry),
+        compilation_options: Default::default(),
+        cache: None,
+    })
+}

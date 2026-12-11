@@ -19,9 +19,9 @@ fn every_preset_generates_deterministic_bark_and_canopy_at_three_resolutions() {
         let params = TreeParams::from_preset(preset, 42);
         let first = ProceduralTree3d::generate(&params).unwrap();
         let second = ProceduralTree3d::generate(&params).unwrap();
-        assert_eq!(first.bark, second.bark, "{preset:?} bark");
-        assert_eq!(first.canopy, second.canopy, "{preset:?} canopy");
-        for lods in [&first.bark, &first.canopy] {
+        assert_eq!(first.bark(), second.bark(), "{preset:?} bark");
+        assert_eq!(first.canopy(), second.canopy(), "{preset:?} canopy");
+        for lods in [first.bark(), first.canopy()] {
             let [near, middle, far] = lods.each_ref().map(|mesh| mesh.indices().len() / 3);
             assert!(near > middle && middle > far && far > 0, "{preset:?}");
             for mesh in lods {
@@ -40,7 +40,7 @@ fn every_preset_generates_deterministic_bark_and_canopy_at_three_resolutions() {
             }
         }
 
-        for mesh in &first.canopy {
+        for mesh in first.canopy() {
             let uv = mesh.attributes().tex_coords_0.as_ref().unwrap();
             let tangents = mesh.attributes().tangents.as_ref().unwrap();
             assert!(
@@ -71,7 +71,7 @@ fn every_preset_generates_deterministic_bark_and_canopy_at_three_resolutions() {
         }
 
         let another_seed = ProceduralTree3d::generate(&TreeParams { seed: 43, ..params }).unwrap();
-        assert_ne!(first.canopy[0], another_seed.canopy[0], "{preset:?}");
+        assert_ne!(first.canopy()[0], another_seed.canopy()[0], "{preset:?}");
         for (first, second, other_seed, space) in [
             (
                 &first.bark_albedo,
@@ -175,7 +175,7 @@ fn tall_thin_oak_keeps_only_non_degenerate_triangles() {
         ..TreeParams::from_preset(TreePreset::Oak, 0)
     })
     .unwrap();
-    for lods in [&tree.bark, &tree.canopy] {
+    for lods in [tree.bark(), tree.canopy()] {
         let [near, middle, far] = lods.each_ref().map(|mesh| mesh.indices().len());
         assert!(near > middle && middle > far && far > 0);
         for mesh in lods {
@@ -241,7 +241,7 @@ fn rejects_invalid_tree_parameters_and_preserves_lod_order_at_minimal_detail() {
         ..oak
     })
     .unwrap();
-    for lods in [&sparse.bark, &sparse.canopy] {
+    for lods in [sparse.bark(), sparse.canopy()] {
         let [near, middle, far] = lods.each_ref().map(|mesh| mesh.indices().len());
         assert!(near > middle && middle > far && far > 0);
     }
@@ -292,14 +292,14 @@ fn tree_glb_round_trips_textured_pbr_materials_through_baozi() {
     for (name, source, standard, albedo, normal) in [
         (
             "Bark",
-            &tree.bark[0],
+            &tree.bark()[0],
             &tree.bark_material,
             &tree.bark_albedo,
             Some(&tree.bark_normal),
         ),
         (
             "Canopy",
-            &tree.canopy[0],
+            &tree.canopy()[0],
             &tree.canopy_material,
             &tree.canopy_albedo,
             None,
@@ -373,7 +373,7 @@ fn lod_groups_resolve_their_generated_meshes_through_the_asset_server() {
     let (bark, canopy) = tree.to_lod_groups([0.4, 0.15, 0.0]).unwrap();
     assert_eq!(bark.levels.len(), 3);
     assert_eq!(canopy.levels.len(), 3);
-    for (group, source) in [(&bark, &tree.bark), (&canopy, &tree.canopy)] {
+    for (group, source) in [(&bark, tree.bark()), (&canopy, tree.canopy())] {
         assert!(group.levels[0].max_distance.unwrap() < group.levels[1].max_distance.unwrap());
         assert_eq!(group.levels[2].max_distance, None);
         for (level, mesh) in group.levels.iter().zip(source) {
@@ -1261,12 +1261,10 @@ mod gpu {
         let mut capture = Capture::new(384, 256);
         let mut world = scene();
         register_tree_assets(&mut world, &tree);
-        world.spawn((Mesh3d(Arc::clone(&tree.bark[0])), tree.bark_material));
+        let canopy_mesh = Mesh3d(Arc::clone(&tree.canopy()[0]));
+        world.spawn((Mesh3d(Arc::clone(&tree.bark()[0])), tree.bark_material));
         let canopy = world
-            .spawn((
-                Mesh3d(Arc::clone(&tree.canopy[0])),
-                tree.canopy_material.clone(),
-            ))
+            .spawn((canopy_mesh, tree.canopy_material.clone()))
             .id();
         let camera = world
             .spawn(Camera3d {
@@ -1838,7 +1836,7 @@ mod gpu {
             [
                 world
                     .spawn((
-                        Mesh3d(Arc::clone(&tree.bark[0])),
+                        Mesh3d(Arc::clone(&tree.bark()[0])),
                         tree.bark_material.clone(),
                         bark_sway.clone(),
                         data[i],
@@ -1847,7 +1845,7 @@ mod gpu {
                     .id(),
                 world
                     .spawn((
-                        Mesh3d(Arc::clone(&tree.canopy[0])),
+                        Mesh3d(Arc::clone(&tree.canopy()[0])),
                         tree.canopy_material.clone(),
                         canopy_sway.clone(),
                         data[i],
@@ -1938,7 +1936,7 @@ mod gpu {
         .unwrap();
         for ((pair, custom), x) in trees.into_iter().zip(data).zip([-4.2_f32, 4.2]) {
             let origin_xz = Vec2::new(x, -2.0);
-            for (entity, mesh) in pair.into_iter().zip([&tree.bark[0], &tree.canopy[0]]) {
+            for (entity, mesh) in pair.into_iter().zip([&tree.bark()[0], &tree.canopy()[0]]) {
                 world.entity_mut(entity).insert((
                     baked_sway(mesh, custom, origin_xz, wind, time),
                     control.clone(),

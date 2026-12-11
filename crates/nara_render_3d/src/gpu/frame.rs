@@ -1,4 +1,4 @@
-use std::{collections::HashMap, mem::size_of, num::NonZeroU64, ops::Range, sync::Weak};
+use std::{collections::HashMap, mem::size_of, num::NonZeroU64, ops::Range};
 
 use bytemuck::{Pod, Zeroable};
 use nara_asset::image::{AddressMode, SamplerDescriptor};
@@ -30,6 +30,9 @@ use super::{
     scene::{Background, Scene},
     shadows::{self, CASCADE_COUNT},
 };
+
+mod geometry;
+pub(super) use geometry::GeometryBindings;
 
 #[path = "probe_capture.rs"]
 pub(super) mod probe_capture;
@@ -115,95 +118,6 @@ impl InstanceBuffer {
 #[cfg(all(test, not(target_family = "wasm")))]
 #[path = "../../tests/unit/gpu/frame_tests.rs"]
 mod tests;
-
-#[derive(Default)]
-pub(super) struct GeometryBindings {
-    draws: Option<wgpu::Buffer>,
-    entries: Vec<GeometryBinding>,
-    frame: u64,
-}
-
-struct GeometryBinding {
-    buffer: wgpu::Buffer,
-    residency: Weak<()>,
-    wind_residency: Weak<()>,
-    ranges: [Binding; 4],
-    group: wgpu::BindGroup,
-    used: u64,
-}
-
-impl GeometryBindings {
-    pub(super) fn begin_frame(&mut self, frame: u64) {
-        self.frame = frame;
-        self.prune();
-    }
-
-    fn prune(&mut self) {
-        self.entries.retain(|entry| {
-            self.frame.saturating_sub(entry.used) <= 3
-                && entry.residency.strong_count() != 0
-                && entry.wind_residency.strong_count() != 0
-        });
-    }
-
-    fn get(
-        &mut self,
-        context: &mut RenderPassContext<'_>,
-        layout: &wgpu::BindGroupLayout,
-        draws: &wgpu::Buffer,
-        (buffer, residency): (&wgpu::Buffer, Weak<()>),
-        ranges: [Binding; 4],
-        wind: &crate::WorldWind3dView<'_>,
-    ) -> wgpu::BindGroup {
-        if self.draws.as_ref() != Some(draws) {
-            self.entries.clear();
-            self.draws = Some(draws.clone());
-        } else {
-            self.prune();
-        }
-        // A pooled buffer can alternate between render targets with different layouts.
-        if let Some(entry) = self.entries.iter_mut().find(|entry| {
-            entry.buffer == *buffer
-                && entry.ranges == ranges
-                && entry.wind_residency.ptr_eq(&wind.noise_residency)
-        }) {
-            entry.used = self.frame;
-            return entry.group.clone();
-        }
-        let [joints, instances, surfaces, morph] = ranges;
-        let wind_sampler = context.image_sampler(SamplerDescriptor {
-            address_mode_u: AddressMode::Repeat,
-            address_mode_v: AddressMode::Repeat,
-            ..SamplerDescriptor::LINEAR_CLAMP
-        });
-        let group = bind_group(
-            context.device,
-            "nara_3d_geometry",
-            layout,
-            &[
-                binding(0, draws.as_entire_binding()),
-                joints.entry(1, buffer),
-                instances.entry(2, buffer),
-                surfaces.entry(3, buffer),
-                morph.entry(4, buffer),
-                texture_binding(5, wind.noise),
-                sampler_binding(6, &wind_sampler),
-            ],
-        );
-        context.record_geometry_bind_group_creation();
-        if residency.strong_count() != 0 && wind.noise_residency.strong_count() != 0 {
-            self.entries.push(GeometryBinding {
-                buffer: buffer.clone(),
-                residency,
-                wind_residency: wind.noise_residency.clone(),
-                ranges,
-                group: group.clone(),
-                used: self.frame,
-            });
-        }
-        group
-    }
-}
 
 pub(super) struct FrameData {
     buffer: wgpu::Buffer,

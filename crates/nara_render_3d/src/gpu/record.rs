@@ -1,0 +1,673 @@
+use nara_render_core::{
+    ExtractedView, ViewLoadOp,
+    gpu::{GraphPass, RenderPassContext, View3dMetadata, WgpuRenderError, begin_color_pass},
+};
+
+use crate::{MsaaSamples, RenderFeature3dStage};
+
+use super::{
+    FeatureViewBase, FrameData, Gpu3dPass, GtaoPipelines, MsaaPipelines, ViewRecord, auto_exposure,
+    begin_depth_pass, begin_depth_pass_with_load, color_load,
+    decals::DecalTargets,
+    feature_csm_requested, motion,
+    raster::{self, DepthPhase},
+    schedule, set_viewport, shadows,
+};
+
+impl Gpu3dPass {
+    pub(super) fn record_step(
+        &mut self,
+        context: &mut RenderPassContext<'_>,
+        view: &ExtractedView,
+        step: u8,
+        pass: GraphPass<'_>,
+    ) -> Result<(), WgpuRenderError> {
+        let settings = self.scene.target.views.get(&view.id);
+        let jitter = settings.and_then(|settings| settings.jitter);
+        if self.view_jitters.needs_sample(view.id, jitter.is_some()) {
+            let camera = self.draws.view(view.id)?.camera;
+            let temporal = camera.prepare_temporal(context, view, context.target.extent, settings);
+            self.view_jitters
+                .record(context.frame, view, temporal, jitter);
+        }
+        if step == schedule::AUTO_EXPOSURE {
+            let batches = self.draws.view(view.id)?;
+            let settings = self.scene.views.get(&view.id);
+            let color = pass.read(0)?.target;
+            let temporal = batches
+                .camera
+                .prepare_temporal(context, view, color.extent, settings);
+            if let Some(exposure) = settings.and_then(|settings| settings.auto_exposure) {
+                self.device_data(context.gpu_context())
+                    .auto_exposure
+                    .get_or_insert_with(|| auto_exposure::Exposure::new(context.device))
+                    .record(context, view, color.view, temporal, exposure)?;
+            }
+            return Ok(());
+        }
+        if matches!(step, schedule::FEATURE_SCRATCH | schedule::SHARED_RESERVE) {
+            return Ok(());
+        }
+        if matches!(step, schedule::CLEAR | schedule::CLEAR_VIEWPORT) {
+            let target = pass.write(0)?.target;
+            if let Ok(batches) = self.draws.view(view.id) {
+                let settings = self.scene.views.get(&view.id);
+                let _ = batches
+                    .camera
+                    .prepare_temporal(context, view, target.extent, settings);
+            }
+            if step == schedule::CLEAR {
+                begin_color_pass(
+                    context.encoder,
+                    target.view,
+                    "nara_3d_clear",
+                    color_load(view.load),
+                );
+                return Ok(());
+            }
+            let Some(color) = view.load.clear_color() else {
+                return Ok(());
+            };
+            self.device_data(context.gpu_context());
+            let gpu = self.gpu.as_mut().expect("3D device data initialized");
+            let preserve_outside = pass.read(0).is_ok();
+            return gpu
+                .msaa
+                .get_or_insert_with(|| MsaaPipelines::new(context.device))
+                .clear_viewport_color(
+                    context,
+                    target,
+                    view.viewport,
+                    color,
+                    preserve_outside,
+                    self.frame,
+                );
+        }
+        if step == schedule::DEPTH_COPY {
+            let source = pass.read(0)?.texture.ok_or(WgpuRenderError::DeviceLost)?;
+            let target = pass.write(0)?.texture.ok_or(WgpuRenderError::DeviceLost)?;
+            let extent = pass.read(0)?.target.extent;
+            context.encoder.copy_texture_to_texture(
+                source.as_image_copy(),
+                target.as_image_copy(),
+                wgpu::Extent3d {
+                    width: extent.width,
+                    height: extent.height,
+                    depth_or_array_layers: 1,
+                },
+            );
+            return Ok(());
+        }
+        if !self.selected_for_target {
+            self.prewarm_startup(context.gpu_context())?;
+            self.device_data(context.gpu_context());
+            let gpu = self.gpu.as_mut().expect("3D device data initialized");
+            let requests = std::mem::take(self.material_requests.get_mut());
+            gpu.pipelines
+                .select_groups(requests, context, &mut gpu.images, self.frame);
+            self.draws
+                .select_materials(&self.scene, |entity, material| {
+                    gpu.pipelines.frame_material(entity, material)
+                });
+            self.driven
+                .record_counts(context.frame, &self.draws, &self.scene);
+            self.selected_for_target = true;
+        }
+        if step == schedule::PROBE_CAPTURE {
+            return self.record_probe_capture(context, pass);
+        }
+        let batches = self.draws.view(view.id)?;
+        let settings = self.scene.target.views.get(&view.id);
+        let samples = settings.map_or(MsaaSamples::Off, |view| view.samples);
+        let transparent =
+            !batches.transparent().is_empty() || self.vfx_scene.has_layers(batches.layers);
+        let csm_consumer = self.publish_csm || feature_csm_requested(self.feature_stages(), view);
+        let active_cascades = batches.cascades_for(
+            &self.scene,
+            shadows::resolution(self.scene.shadow_config, context.device),
+            csm_consumer,
+        );
+        let [opaque, before, composite, after] = self
+            .feature_stages()
+            .map(|features| schedule::StageNeeds::new(features, view, active_cascades.is_some()));
+        let before_transparent = before.active || composite.active;
+        let after_transparent = after.active;
+        let feature_depth = opaque.depth_prepass
+            || before.depth_prepass
+            || composite.depth_prepass
+            || after.depth_prepass;
+        let feature_needs_scene_color = before.scene_color || after.scene_color;
+        let wants_scene_color = batches.uses_scene_color || feature_needs_scene_color;
+        let continues_color = !batches.scene_color_opaque().is_empty()
+            || before_transparent
+            || transparent
+            || after_transparent;
+        if step == schedule::DEPTH && batches.opaque().is_empty() && !feature_depth {
+            begin_depth_pass(
+                context.encoder,
+                "nara_3d_depth_prepass",
+                pass.write(0)?.target.view,
+            );
+            return Ok(());
+        }
+
+        let attachment_extent = context
+            .frame
+            .world_canvas()
+            .map_or(context.frame.target().extent(), |canvas| canvas.extent());
+        let inv = nara_core::Vec2::new(
+            attachment_extent.width as f32,
+            attachment_extent.height as f32,
+        )
+        .recip();
+        let vp_origin = nara_core::Vec2::new(
+            view.viewport.physical_x as f32,
+            view.viewport.physical_y as f32,
+        );
+        let vp_size = nara_core::Vec2::new(
+            view.viewport.physical_width as f32,
+            view.viewport.physical_height as f32,
+        );
+        let bounds_min = (vp_origin + 0.5) * inv;
+        let bounds_max = (vp_origin + vp_size - 0.5) * inv;
+        let scene_color_bounds =
+            nara_core::Vec4::new(bounds_min.x, bounds_min.y, bounds_max.x, bounds_max.y);
+        let feature_lighting = self.scene.feature_lighting(view.id);
+        let temporal = batches
+            .camera
+            .prepare_temporal(context, view, attachment_extent, settings);
+        let jitter = self.view_jitters.get(view.id).unwrap_or_default();
+        let mapping = batches.camera.mapping;
+        let view_proj = jitter.raster_clip(mapping.world_to_clip_matrix());
+        let inv_view_proj = jitter.raster_clip_inverse(mapping.clip_to_world_matrix());
+        if context.view_3d_metadata(view.id).is_none() {
+            let view_fog = self.scene.view_fog(view.id, batches.camera);
+            let (fog_color, fog_params, fog_mode) = view_fog.metadata_fields();
+            context.publish_view_3d_metadata(
+                view.id,
+                View3dMetadata {
+                    view_proj,
+                    inv_view_proj,
+                    projection: jitter.raster_clip(batches.camera.post_projection(settings)),
+                    jitter_pixels: jitter.current_pixels,
+                    camera_position: batches.camera.position(settings),
+                    viewport: view.viewport,
+                    attachment_extent,
+                    scene_color_bounds,
+                    sun_direction: feature_lighting.sun_direction,
+                    sun_radiance: feature_lighting.sun_radiance,
+                    ambient_color: feature_lighting.ambient_color,
+                    sky_horizon: feature_lighting.sky_horizon,
+                    sky_zenith: feature_lighting.sky_zenith,
+                    fog_color,
+                    fog_params,
+                    fog_mode,
+                    temporal,
+                },
+            );
+        }
+        if step == schedule::MOTION_BACKGROUND {
+            let inputs = motion::MotionInputs::new(
+                batches.camera,
+                settings,
+                jitter,
+                temporal,
+                (self.wind, self.wind_time),
+            );
+            let gpu = self.gpu.as_mut().expect("3D device data initialized");
+            return gpu.record_motion_background(
+                context,
+                view,
+                pass,
+                inputs,
+                &mut self.motion,
+                self.frame,
+            );
+        }
+        if step == schedule::MOTION_RESOLVE {
+            let gpu = self.gpu.as_mut().expect("3D device data initialized");
+            return gpu.motion.resolve(context, view, pass, self.frame);
+        }
+        if step == schedule::DECALS {
+            let resolve = (samples == MsaaSamples::X4 && (!continues_color || wants_scene_color))
+                .then(|| pass.write(1))
+                .transpose()?
+                .map(|output| output.target);
+            return self.decals.record(
+                context,
+                &self.decal_scene,
+                (view, batches.layers, jitter),
+                self.scene.view_fog(view.id, batches.camera),
+                DecalTargets {
+                    depth: pass.read(0)?.target,
+                    color: pass.write(0)?.target,
+                    resolve,
+                    preserve_color: continues_color,
+                    excluded: batches
+                        .has_decal_exclusions
+                        .then(|| pass.read(2))
+                        .transpose()?
+                        .map(|read| read.target),
+                },
+                self.frame,
+            );
+        }
+        let background = settings.and_then(|view| view.background.as_ref());
+        if self
+            .wind_noise
+            .as_ref()
+            .is_none_or(|noise| noise.epoch != context.epoch)
+        {
+            self.wind_noise = Some(crate::wind::WindNoise::new(context));
+        }
+        let wind_noise = self
+            .wind_noise
+            .as_ref()
+            .expect("3D wind texture initialized");
+        let stage = schedule::feature_stage(step);
+        let shared_plan = if stage.is_some() || step == schedule::SHARED_PREPARE {
+            let cached = self.shared_plans.borrow().get(&view.id).cloned();
+            if let Some(plan) = cached {
+                plan
+            } else {
+                let plan = schedule::SharedPlan::new(
+                    self.feature_stages(),
+                    view,
+                    active_cascades.is_some(),
+                )?;
+                self.shared_plans.borrow_mut().insert(view.id, plan.clone());
+                plan
+            }
+        } else {
+            schedule::SharedPlan::default()
+        };
+        let scratch_count = stage.map_or(0, |stage| {
+            schedule::scratch_count(
+                &self.features[stage as usize],
+                view,
+                active_cascades.is_some(),
+            )
+        });
+        let cloud_shadow =
+            schedule::cloud_projection(self.feature_stages(), view, active_cascades.is_some()).map(
+                |projection| projection.with_default_direction(feature_lighting.sun_direction),
+            );
+        let shared_textures = shared_plan.textures(pass, scratch_count)?;
+        let feature_base = FeatureViewBase {
+            wind: (self.wind, self.wind_time, wind_noise),
+            cloud_shadow,
+            shared: &shared_textures,
+            froxel_range: shared_plan.fog_range,
+            view,
+            view_proj,
+            inv_view_proj,
+            camera_position: batches.camera.position(settings),
+            raster_relative_world_to_clip: jitter.raster_clip(
+                batches
+                    .camera
+                    .relative_clip(batches.camera.relative_origin(settings)),
+            ),
+            prev_raster_relative_world_to_clip: nara_core::Mat4::from_translation(
+                jitter.previous_ndc.extend(0.0),
+            ) * temporal.prev_relative_world_to_clip,
+            camera: batches.camera,
+            temporal,
+            attachment_extent,
+            scene_color_bounds,
+            samples,
+            lighting: feature_lighting,
+            fog_uniform: bytemuck::cast(self.scene.view_fog(view.id, batches.camera)),
+            active_cascades,
+        };
+        if step == schedule::SHARED_PREPARE {
+            let feature_view = feature_base.build(context.target.format, None, None, None);
+            let mut gpu = crate::RenderFeature3dPrepare {
+                context,
+                scratch: None,
+                shared: &shared_textures,
+                scene_lighting_layout: None,
+            };
+            for (stage, index) in shared_plan.order {
+                self.features[stage][index].prepare_shared_textures(&feature_view, &mut gpu)?;
+            }
+            return Ok(());
+        }
+        let late_stage = match step {
+            schedule::BEFORE_TRANSPARENT => Some((
+                "nara_3d_before_transparent",
+                before,
+                !composite.active && !transparent && !after_transparent,
+            )),
+            schedule::OPAQUE_COMPOSITE => Some((
+                "nara_3d_opaque_composite",
+                composite,
+                !transparent && !after_transparent,
+            )),
+            schedule::AFTER_TRANSPARENT => Some(("nara_3d_after_transparent", after, true)),
+            _ => None,
+        };
+        if let Some(((label, needs, final_color), stage)) = late_stage.zip(stage) {
+            let features = &mut self.features[stage as usize];
+            let gpu = self.gpu.as_mut().expect("3D device data initialized");
+            let scene_lighting = if needs.scene_lighting {
+                let bindings = gpu
+                    .color_bindings
+                    .as_ref()
+                    .and_then(|bindings| bindings.lean.as_ref())
+                    .map(|group| (&gpu.pipelines.view_layout, group));
+                Some(bindings.ok_or(WgpuRenderError::InvalidTarget(
+                    "3D feature stage requires scene lighting bindings",
+                ))?)
+            } else {
+                None
+            };
+            let light_cookies = if raster::feature_uses_directional_cookies(
+                features,
+                view,
+                active_cascades.is_some(),
+            ) {
+                let data = self
+                    .uploaded
+                    .as_ref()
+                    .ok_or(WgpuRenderError::InvalidTarget(
+                        "3D feature stage requires uploaded light cookies",
+                    ))?;
+                Some(data.feature_light_cookies(view.id, gpu.lightmaps.view(context, true))?)
+            } else {
+                None
+            };
+            return raster::record_feature_stage(
+                context,
+                pass,
+                raster::FeatureStageRecord {
+                    label,
+                    resolves: samples == MsaaSamples::X4 && final_color,
+                    needs,
+                    read_only_depth: step == schedule::OPAQUE_COMPOSITE,
+                    scene_lighting,
+                    light_cookies,
+                },
+                feature_base,
+                features,
+            );
+        }
+        let decals = schedule::has_decals(self, batches, opaque.active);
+        let gpu = self.gpu.as_mut().expect("3D device data initialized");
+
+        match step {
+            schedule::CULL_MAIN => {
+                return self.driven.cull_main(
+                    context,
+                    (view, samples),
+                    (batches, &self.scene, &self.draws.instances),
+                    &mut gpu.vertex_scratch,
+                );
+            }
+            schedule::CULL_RECOVER | schedule::DEPTH_RECOVER | schedule::HIZ_HISTORY
+                if !self.driven.has_previous(context, view.id) =>
+            {
+                return Ok(());
+            }
+            schedule::CULL_RECOVER => return self.driven.recover(context, view.id),
+            schedule::HIZ_PASS_ONE | schedule::HIZ_HISTORY => {
+                return self.driven.record_hiz(
+                    context,
+                    view.id,
+                    (pass.read(0)?.target, pass.read_residency(0)),
+                    samples,
+                );
+            }
+            schedule::GTAO | schedule::GTAO_BLUR => {
+                let ao =
+                    settings
+                        .and_then(|view| view.gtao)
+                        .ok_or(WgpuRenderError::InvalidTarget(
+                            "3D GTAO pass requires camera settings",
+                        ))?;
+                let pipelines = gpu
+                    .gtao
+                    .get_or_insert_with(|| GtaoPipelines::new(context.device));
+                let depth = pass.read(0)?.target;
+                let output = pass.write(0)?.target;
+                return if step == schedule::GTAO {
+                    pipelines.evaluate(context, (view, jitter), ao, depth, output)
+                } else {
+                    pipelines.blur(context, view, depth, pass.read(1)?.target, output)
+                };
+            }
+            schedule::IBL_BAKE => {
+                let scratch = pass.write(0)?.texture.ok_or(WgpuRenderError::DeviceLost)?;
+                let environments = self.scene.environments(context.device, Some(&gpu.ibl));
+                for source in environments.sources(&self.scene) {
+                    gpu.ibl
+                        .bake(context, source, scratch, environments.keys())?;
+                }
+                return Ok(());
+            }
+            schedule::MSAA_SEED | schedule::SCENE_COLOR_COPY => {
+                return gpu
+                    .msaa
+                    .get_or_insert_with(|| MsaaPipelines::new(context.device))
+                    .copy_color(
+                        context,
+                        pass.read(0)?.target,
+                        pass.write(0)?.target,
+                        if step == schedule::MSAA_SEED {
+                            MsaaSamples::X4
+                        } else {
+                            MsaaSamples::Off
+                        },
+                        self.frame,
+                    );
+            }
+            schedule::DEPTH_RESOLVE | schedule::DEPTH_RESOLVE_LOAD => {
+                gpu.msaa
+                    .get_or_insert_with(|| MsaaPipelines::new(context.device))
+                    .resolve_depth(
+                        context,
+                        pass.read(0)?.target,
+                        pass.write(0)?.target,
+                        step == schedule::DEPTH_RESOLVE_LOAD,
+                    );
+                return Ok(());
+            }
+            schedule::NORMAL | schedule::NORMAL_LOAD => {
+                return gpu
+                    .normal
+                    .record(context, (view, jitter), pass, step, self.frame);
+            }
+            schedule::SSR_RESOLVE => return gpu.resolve_reflectance(context, view, pass),
+            schedule::OUTLINE_CLEAR => {
+                gpu.msaa
+                    .get_or_insert_with(|| MsaaPipelines::new(context.device))
+                    .clear_outline(context, pass.write(0)?.target, view.viewport);
+                return Ok(());
+            }
+            _ => {}
+        }
+
+        let depth_clear = (step == schedule::DEPTH_LOAD).then(|| {
+            gpu.msaa
+                .get_or_insert_with(|| MsaaPipelines::new(context.device))
+                .depth_clear(context.device)
+                .clone()
+        });
+        if !feature_depth
+            && batches.opaque().is_empty()
+            && let Some(clear) = &depth_clear
+        {
+            let mut raster = begin_depth_pass_with_load(
+                context.encoder,
+                "nara_3d_depth_prepass",
+                pass.write(0)?.target.view,
+                wgpu::LoadOp::Load,
+            );
+            set_viewport(&mut raster, view.viewport);
+            raster.set_pipeline(clear);
+            raster.draw(0..3, 0..1);
+            drop(raster);
+            context.record_draw_calls(1);
+            return Ok(());
+        }
+
+        if self.uploaded.is_none() {
+            self.motion.prepare_morphs(
+                context,
+                &self.scene.target.views,
+                &mut self.scene.instances,
+                &self.draws,
+            )?;
+            gpu.lightmaps.prepare(
+                context,
+                &mut self.scene.instances,
+                self.lightmap_views.get_mut(),
+            );
+            let environments = self.scene.environments(context.device, Some(&gpu.ibl));
+            for request in environments.captures(&self.scene) {
+                gpu.ibl
+                    .restore_capture(context, request.key, environments.keys())?;
+            }
+            let instances = gpu.instances.upload(context, &mut self.scene.instances)?;
+            self.uploaded = Some(FrameData::upload(
+                context,
+                &gpu.pipelines,
+                (&self.scene, &gpu.lightmaps, &gpu.ibl),
+                &self.draws,
+                &mut self.light_clusters,
+                &mut self.upload_bytes,
+                (
+                    instances,
+                    &mut gpu.geometry,
+                    wind_noise.view(self.wind, self.wind_time),
+                    |view: &ExtractedView| {
+                        self.publish_csm
+                            || feature_csm_requested(
+                                self.features.each_ref().map(Vec::as_slice),
+                                view,
+                            )
+                    },
+                    |view, has_csm| {
+                        schedule::cloud_projection(
+                            self.features.each_ref().map(Vec::as_slice),
+                            view,
+                            has_csm,
+                        )
+                    },
+                    |view| {
+                        self.features[RenderFeature3dStage::OpaqueComposite as usize]
+                            .iter()
+                            .filter(|feature| feature.is_active_for_view(view))
+                            .find_map(|feature| feature.froxel_fog_range(view))
+                            .unwrap_or_default()
+                    },
+                ),
+            )?);
+        }
+        let data = self
+            .uploaded
+            .as_ref()
+            .ok_or(WgpuRenderError::InvalidTarget(
+                "3D view requires uploaded frame data",
+            ))?;
+        let indirect = (batches.indirect_arguments != 0
+            && matches!(
+                step,
+                schedule::DEPTH | schedule::DEPTH_LOAD | schedule::DEPTH_RECOVER | schedule::OPAQUE
+            ))
+        .then(|| self.driven.indirect(context, view.id))
+        .transpose()?;
+        let seed_prior = matches!(view.load, ViewLoadOp::Load)
+            || (matches!(view.load, ViewLoadOp::ClearViewport(_))
+                && context
+                    .frame
+                    .views()
+                    .iter()
+                    .position(|candidate| candidate.id == view.id)
+                    .is_some_and(|index| index > 0));
+        let record = ViewRecord {
+            indirect,
+            pool: self.driven.cull_limits().map(|_| &self.driven.pool),
+            scene: &self.scene,
+            batches,
+            draw_indices: &self.draws.instances,
+            data,
+            view,
+            background,
+            samples,
+            decals,
+            before_transparent,
+            transparent,
+            after_transparent,
+            feature_needs_scene_color,
+            after_opaque_needs_cascades: opaque.cascades,
+            after_opaque: opaque.active,
+            gtao: schedule::needs_gtao(batches, settings, feature_depth),
+            ssr: settings.is_some_and(|settings| settings.ssr) && !batches.all_opaque().is_empty(),
+            seed_prior,
+            frame: self.frame,
+        };
+        let mut phases = self.features.each_mut().map(Vec::as_mut_slice);
+        match step {
+            schedule::REFLECTANCE => gpu.record_reflectance(context, record, pass),
+            schedule::MOTION | schedule::MOTION_LOAD => {
+                let inputs = motion::MotionInputs::new(
+                    batches.camera,
+                    settings,
+                    jitter,
+                    temporal,
+                    (self.wind, self.wind_time),
+                );
+                gpu.record_motion(
+                    context,
+                    record,
+                    pass,
+                    inputs,
+                    &mut self.motion,
+                    step == schedule::MOTION_LOAD,
+                )
+            }
+            schedule::CSM => gpu.record_cascades(context, record, pass, feature_base, &mut phases),
+            schedule::ATLAS => gpu.record_atlas(context, record, pass),
+            schedule::DEPTH | schedule::DEPTH_LOAD => gpu.record_depth(
+                context,
+                record,
+                pass,
+                DepthPhase::Main(depth_clear.as_ref()),
+                feature_depth.then_some((feature_base, &mut phases[..])),
+            ),
+            schedule::DEPTH_RECOVER => {
+                gpu.record_depth(context, record, pass, DepthPhase::Recovery, None)
+            }
+            schedule::DECAL_EXCLUSIONS => {
+                gpu.record_depth(context, record, pass, DepthPhase::DecalExclusions, None)
+            }
+            schedule::OUTLINE_FIRST | schedule::OUTLINE_NEXT => {
+                gpu.record_outline(context, record, pass, step == schedule::OUTLINE_FIRST)
+            }
+            schedule::OPAQUE => {
+                gpu.record_opaque(context, record, pass, feature_base, phases[0])?;
+
+                self.mesh_presentation.record(
+                    context.frame,
+                    view.id,
+                    &self.scene.instances,
+                    batches.mesh_slots(&self.draws.instances),
+                );
+                Ok(())
+            }
+            schedule::SCENE_COLOR_OPAQUE => gpu.record_scene_color_opaque(context, record, pass),
+            schedule::TRANSPARENT => {
+                let vfx = self.vfx.prepare(
+                    context,
+                    &self.vfx_scene,
+                    (view, batches.layers, jitter),
+                    pass,
+                    self.scene.view_fog(view.id, batches.camera),
+                    self.frame,
+                )?;
+                gpu.record_transparent(context, record, pass, vfx)
+            }
+            _ => Err(WgpuRenderError::InvalidTarget("unknown 3D graph step")),
+        }
+    }
+}

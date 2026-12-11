@@ -12,183 +12,19 @@ use crate::{
 };
 
 use super::{
-    DeviceData, DrawPass, FeatureSlice, FeatureViewBase, ViewRecord, batch::DrawBatch,
-    begin_depth_pass_with_load, color_load, custom_bindings::SceneColorViews, ibl::IblBindings,
-    material::Alpha, msaa::MsaaPipelines, pipeline::DEPTH_FORMAT, scene::Background, schedule,
-    set_viewport, vfx::VfxDraws,
+    DeviceData, DrawPass, FeatureSlice, FeatureViewBase, ViewRecord, batch::DrawBatch, color_load,
+    custom_bindings::SceneColorViews, ibl::IblBindings, material::Alpha, msaa::MsaaPipelines,
+    pipeline::DEPTH_FORMAT, scene::Background, schedule, set_viewport, vfx::VfxDraws,
 };
 
 #[cfg(all(test, not(target_family = "wasm")))]
 #[path = "../../tests/unit/gpu/raster_tests.rs"]
 mod tests;
 
-pub(super) enum DepthPhase<'a> {
-    Main(Option<&'a wgpu::RenderPipeline>),
-    Recovery,
-    DecalExclusions,
-}
+mod depth;
+pub(super) use depth::DepthPhase;
 
 impl DeviceData {
-    pub(super) fn record_depth(
-        &mut self,
-        context: &mut RenderPassContext<'_>,
-        record: ViewRecord<'_>,
-        graph: GraphPass<'_>,
-        phase: DepthPhase<'_>,
-        features: Option<(FeatureViewBase<'_>, &mut [FeatureSlice<'_>])>,
-    ) -> Result<(), WgpuRenderError> {
-        let batches = record.batches.opaque();
-        let recovery = matches!(phase, DepthPhase::Recovery);
-        let exclusions_only = matches!(phase, DepthPhase::DecalExclusions);
-        let clear = match phase {
-            DepthPhase::Main(clear) => clear,
-            _ => None,
-        };
-        let depth = graph.write(0)?.target;
-        let view = record.data.uniform_view(
-            context.device,
-            &self.pipelines.depth_view_layout,
-            record.view.id,
-        )?;
-        self.prepare_commands(
-            context,
-            record,
-            batches,
-            DrawPass::Depth(
-                record.samples,
-                record.batches.shading == CameraShading3d::Wireframe,
-            ),
-            (None, None),
-            recovery,
-        )?;
-        let mut features = features.map(|(base, features)| {
-            let view = base.build(context.target.format, None, None, None);
-            (base.active_cascades.is_some(), view, features)
-        });
-        if let Some((has_csm, view, features)) = &mut features {
-            let mut gpu = RenderFeature3dPrepare {
-                context,
-                scratch: None,
-                shared: view.shared,
-                scene_lighting_layout: None,
-            };
-            for feature in features
-                .iter_mut()
-                .flat_map(|stage| stage.iter_mut())
-                .filter(|f| {
-                    f.participates_in_depth_prepass()
-                        && schedule::feature_active(f.as_ref(), view.view, *has_csm)
-                })
-            {
-                feature.prepare_depth_prepass(view, &mut gpu)?;
-            }
-        }
-        let load = if clear.is_some() || recovery {
-            wgpu::LoadOp::Load
-        } else {
-            wgpu::LoadOp::Clear(0.0)
-        };
-        let label = if recovery {
-            "nara_3d_depth_recover"
-        } else {
-            "nara_3d_depth_prepass"
-        };
-        let mut pass = begin_depth_pass_with_load(context.encoder, label, depth.view, load);
-        set_viewport(&mut pass, record.view.viewport);
-        let mut draws = 0;
-        if let Some(pipeline) = clear {
-            pass.set_pipeline(pipeline);
-            pass.draw(0..3, 0..1);
-            draws += 1;
-        }
-        pass.set_bind_group(0, &view, &[]);
-        pass.set_bind_group(1, &record.data.geometry, &[]);
-        let recorded = batches
-            .iter()
-            .filter(|batch| !recovery || batch.indirect.is_some());
-        for (command, batch) in self.commands.iter().zip(recorded) {
-            if exclusions_only {
-                let slots = &record.draw_indices
-                    [batch.instances.start as usize..batch.instances.end as usize];
-                let excludes =
-                    |slot: u32| record.scene.instances.draws[slot as usize].no_decal_receiver;
-                let mut start = batch.instances.start;
-                for run in slots.chunk_by(|&a, &b| excludes(a) == excludes(b)) {
-                    let end = start + run.len() as u32;
-                    if excludes(run[0]) {
-                        draws += command.draw(&mut pass, record.scene, start..end);
-                    }
-                    start = end;
-                }
-            } else {
-                draws += command.draw_batch(&mut pass, record, batch, recovery);
-            }
-        }
-        if let Some((has_csm, view, features)) = features {
-            for feature in features
-                .iter_mut()
-                .flat_map(|stage| stage.iter_mut())
-                .filter(|f| {
-                    f.participates_in_depth_prepass()
-                        && schedule::feature_active(f.as_ref(), view.view, has_csm)
-                })
-            {
-                set_viewport(&mut pass, view.viewport);
-                feature.record_depth_prepass(&view, &mut pass)?;
-            }
-        }
-        drop(pass);
-        context.record_draw_calls(draws);
-        self.commands.clear();
-        Ok(())
-    }
-
-    pub(super) fn record_outline(
-        &mut self,
-        context: &mut RenderPassContext<'_>,
-        record: ViewRecord<'_>,
-        graph: GraphPass<'_>,
-        first: bool,
-    ) -> Result<(), WgpuRenderError> {
-        let batches = &record.batches.outlines;
-        let view = record.data.uniform_view(
-            context.device,
-            &self.pipelines.depth_view_layout,
-            record.view.id,
-        )?;
-        let load = if first {
-            wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT)
-        } else {
-            wgpu::LoadOp::Load
-        };
-        let attachments =
-            ColorAttachments::new(graph, record.samples == MsaaSamples::X4, load, false)?;
-        let scene_color = graph
-            .read(1 + usize::from(!first))
-            .ok()
-            .map(|resource| resource.target.view);
-        self.prepare_commands(
-            context,
-            record,
-            batches,
-            DrawPass::Outline(record.samples),
-            (scene_color, None),
-            false,
-        )?;
-        let mut pass = attachments.begin(context.encoder, "nara_3d_outline_mask");
-        set_viewport(&mut pass, record.view.viewport);
-        pass.set_bind_group(0, &view, &[]);
-        pass.set_bind_group(1, &record.data.geometry, &[]);
-        let mut draws = 0;
-        for (command, batch) in self.commands.iter().zip(batches) {
-            draws += command.draw(&mut pass, record.scene, batch.instances.clone());
-        }
-        drop(pass);
-        context.record_draw_calls(draws);
-        self.commands.clear();
-        Ok(())
-    }
-
     pub(super) fn record_opaque<'a>(
         &mut self,
         context: &mut RenderPassContext<'_>,

@@ -546,7 +546,7 @@ fn plant_groves(world: &mut World, field: &Heightfield3dAsset) -> DemoResult<()>
                 lods.wind_sway_instance(rng.range_f32(0.0, TAU), rng.range_f32(0.12, 0.27), 0.065);
             world.spawn((
                 transform,
-                Mesh3d(lods.bark[0].clone()),
+                Mesh3d(lods.bark()[0].clone()),
                 lods.bark_material.clone(),
                 bark_lods.clone(),
                 bark_hook.clone(),
@@ -554,7 +554,7 @@ fn plant_groves(world: &mut World, field: &Heightfield3dAsset) -> DemoResult<()>
             ));
             world.spawn((
                 transform,
-                Mesh3d(lods.canopy[0].clone()),
+                Mesh3d(lods.canopy()[0].clone()),
                 lods.canopy_material.clone(),
                 leaves_lods.clone(),
                 leaves_hook.clone(),

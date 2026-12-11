@@ -1,0 +1,130 @@
+use std::collections::HashMap;
+
+use nara_app::VirtualTime;
+use nara_core::{Affine3A, Mat3, Vec3};
+use nara_ecs::{
+    Component, Entity, World,
+    bevy_ecs::{query::QueryState, world::WorldId},
+};
+use nara_render_core::{RenderFramePacket, ViewDimension};
+use nara_render_data::RenderLayers;
+use nara_scene::spatial::{GlobalTransform3d, InheritedVisibility};
+
+pub(crate) struct Surface<T> {
+    pub(crate) entity: Entity,
+    pub(crate) component: T,
+    pub(crate) world_from_local: Affine3A,
+    pub(crate) local_from_world: Affine3A,
+}
+
+impl<T> Surface<T> {
+    pub(crate) fn local_eye(&self, eye: Vec3) -> [f64; 3] {
+        let eye = eye.as_dvec3();
+        let center = Vec3::from(self.world_from_local.translation).as_dvec3();
+        (Mat3::from(self.local_from_world.matrix3).as_dmat3() * (eye - center)).to_array()
+    }
+}
+
+type SurfaceQuery<T> = (
+    Entity,
+    &'static T,
+    &'static GlobalTransform3d,
+    &'static InheritedVisibility,
+);
+
+pub(crate) struct SurfaceExtraction<T: Component> {
+    query: Option<(WorldId, QueryState<SurfaceQuery<T>>)>,
+    pub(crate) surfaces: Vec<Surface<T>>,
+    pub(crate) view_layers: HashMap<nara_render_core::RenderViewId, RenderLayers>,
+}
+
+impl<T: Component> Default for SurfaceExtraction<T> {
+    fn default() -> Self {
+        Self {
+            query: None,
+            surfaces: Vec::new(),
+            view_layers: HashMap::new(),
+        }
+    }
+}
+
+impl<T: Component + Clone> SurfaceExtraction<T> {
+    pub(crate) fn capture(&mut self, world: &World, frame: &RenderFramePacket) {
+        self.view_layers.clear();
+        self.view_layers.extend(
+            frame
+                .views()
+                .iter()
+                .filter(|view| view.dimension() == ViewDimension::ThreeD)
+                .map(|view| {
+                    (
+                        view.id,
+                        world
+                            .get::<RenderLayers>(view.camera_entity)
+                            .copied()
+                            .unwrap_or_default(),
+                    )
+                }),
+        );
+        self.surfaces.clear();
+        if self.view_layers.is_empty() {
+            return;
+        }
+        match &mut self.query {
+            Some((id, query)) if *id == world.id() => query.update_archetypes(world),
+            slot => *slot = QueryState::try_new(world).map(|query| (world.id(), query)),
+        }
+        if let Some((_, query)) = &self.query {
+            self.surfaces.extend(query.iter_manual(world).filter_map(
+                |(entity, component, transform, visibility)| {
+                    let world_from_local = transform.affine();
+                    let determinant = world_from_local.matrix3.determinant();
+                    if !visibility.get()
+                        || !world_from_local.is_finite()
+                        || !determinant.is_finite()
+                        || determinant == 0.0
+                    {
+                        return None;
+                    }
+                    let local_from_world = world_from_local.inverse();
+                    local_from_world.is_finite().then(|| Surface {
+                        entity,
+                        component: component.clone(),
+                        world_from_local,
+                        local_from_world,
+                    })
+                },
+            ));
+        }
+    }
+}
+
+pub(crate) struct ComponentQuery<T: Component>(Option<(WorldId, QueryState<&'static T>)>);
+
+impl<T: Component> Default for ComponentQuery<T> {
+    fn default() -> Self {
+        Self(None)
+    }
+}
+
+impl<T: Component + Copy> ComponentQuery<T> {
+    pub(crate) fn first_enabled(
+        &mut self,
+        world: &World,
+        enabled: impl Fn(&T) -> bool,
+    ) -> Option<T> {
+        match &mut self.0 {
+            Some((id, query)) if *id == world.id() => query.update_archetypes(world),
+            slot => *slot = QueryState::try_new(world).map(|query| (world.id(), query)),
+        }
+        self.0.as_ref()?.1.iter_manual(world).copied().find(enabled)
+    }
+}
+
+pub(crate) fn virtual_elapsed(world: &World, frame: &RenderFramePacket) -> f64 {
+    frame
+        .captured_time()
+        .map(|time| time.virtual_time())
+        .or_else(|| world.get_resource::<VirtualTime>().copied())
+        .map_or(0.0, |time| time.elapsed_seconds())
+}

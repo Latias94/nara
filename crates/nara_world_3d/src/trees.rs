@@ -249,8 +249,8 @@ pub enum TreeGenerationError {
 /// Separate bark and canopy meshes, ordered from the highest to the lowest detail.
 #[derive(Debug, Clone)]
 pub struct GeneratedTreeLods {
-    pub bark: [Arc<MeshAsset>; 3],
-    pub canopy: [Arc<MeshAsset>; 3],
+    bark: [Arc<MeshAsset>; 3],
+    canopy: [Arc<MeshAsset>; 3],
     pub bark_material: StandardMaterial,
     pub canopy_material: StandardMaterial,
     pub bark_albedo: Arc<ImageAsset>,
@@ -263,6 +263,16 @@ pub struct GeneratedTreeLods {
 }
 
 impl GeneratedTreeLods {
+    /// Returns the bark meshes from highest to lowest detail.
+    pub fn bark(&self) -> &[Arc<MeshAsset>; 3] {
+        &self.bark
+    }
+
+    /// Returns the canopy meshes from highest to lowest detail.
+    pub fn canopy(&self) -> &[Arc<MeshAsset>; 3] {
+        &self.canopy
+    }
+
     /// Exports the highest-detail meshes and their PBR materials with embedded PNGs.
     pub fn export_glb(&self) -> Result<Vec<u8>, GlbExportError> {
         export_scene_to_glb(&[
@@ -729,7 +739,7 @@ mod wind_render_tests {
             let entities = [
                 world
                     .spawn((
-                        Mesh3d(tree.bark[0].clone()),
+                        Mesh3d(tree.bark()[0].clone()),
                         tree.bark_material.clone(),
                         bark.clone(),
                         sway,
@@ -738,7 +748,7 @@ mod wind_render_tests {
                     .id(),
                 world
                     .spawn((
-                        Mesh3d(tree.canopy[0].clone()),
+                        Mesh3d(tree.canopy()[0].clone()),
                         canopy_material,
                         canopy.clone(),
                         sway,

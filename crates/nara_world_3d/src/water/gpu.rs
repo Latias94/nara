@@ -1,0 +1,659 @@
+use std::{
+    collections::{HashMap, VecDeque},
+    sync::Weak,
+};
+
+use nara_ecs::{Entity, World};
+use nara_render_3d::{RenderFeature3dPrepare, RenderFeature3dView};
+use nara_render_core::{
+    Extent2d, RenderFramePacket, RenderFrameSourceGeneration, RenderViewId,
+    gpu::{PooledTextureDescriptor, WgpuRenderError},
+};
+use nara_render_data::RenderLayers;
+
+use crate::{
+    gpu::{
+        GpuInitialization, PipelineKey, WorldLighting, grid_cell, hdr_storage_image,
+        immutable_buffer, sampler_entry, sampler_layout, shader_module, texture_entry,
+        texture_layout, uniform_entry,
+    },
+    interactors::{GpuWorldInteractor3d, MAX_WORLD_INTERACTORS},
+    shader::builtin::WATER_3D,
+};
+
+use super::{
+    OceanSpectrumConfig, PendingWater, Water3d, WaterUniform, WaterWaveModel,
+    foam::{FOAM_LABEL, FOAM_SIZE, FoamCompute, FoamPose, FoamUniform, relative_region},
+    ocean::{OceanCompute, OceanMaps, OceanUniform},
+};
+
+const WATER_LABEL: &str = "nara_water3d";
+const WAKE_BYTES: usize = MAX_WORLD_INTERACTORS * size_of::<GpuWorldInteractor3d>();
+pub(super) const OCEAN_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
+pub(super) const ARRAY_VIEW: wgpu::TextureViewDimension = wgpu::TextureViewDimension::D2Array;
+pub(super) const FILTERED: wgpu::TextureSampleType =
+    wgpu::TextureSampleType::Float { filterable: true };
+pub(super) const OCEAN_TEXTURE_USAGE: wgpu::TextureUsages =
+    wgpu::TextureUsages::STORAGE_BINDING.union(wgpu::TextureUsages::TEXTURE_BINDING);
+
+pub(super) fn array_storage_layout(binding: u32) -> wgpu::BindGroupLayoutEntry {
+    wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility: wgpu::ShaderStages::COMPUTE,
+        ty: wgpu::BindingType::StorageTexture {
+            access: wgpu::StorageTextureAccess::WriteOnly,
+            format: OCEAN_FORMAT,
+            view_dimension: ARRAY_VIEW,
+        },
+        count: None,
+    }
+}
+
+pub(super) fn dynamic_buffer_layout(
+    binding: u32,
+    visibility: wgpu::ShaderStages,
+    ty: wgpu::BufferBindingType,
+    bytes: usize,
+) -> wgpu::BindGroupLayoutEntry {
+    wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility,
+        ty: wgpu::BindingType::Buffer {
+            ty,
+            has_dynamic_offset: true,
+            min_binding_size: wgpu::BufferSize::new(bytes as u64),
+        },
+        count: None,
+    }
+}
+
+pub(super) fn wake_layout(
+    binding: u32,
+    visibility: wgpu::ShaderStages,
+) -> wgpu::BindGroupLayoutEntry {
+    dynamic_buffer_layout(
+        binding,
+        visibility,
+        wgpu::BufferBindingType::Storage { read_only: true },
+        WAKE_BYTES,
+    )
+}
+
+fn wake_entry(binding: u32, buffer: &wgpu::Buffer) -> wgpu::BindGroupEntry<'_> {
+    wgpu::BindGroupEntry {
+        binding,
+        resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+            buffer,
+            offset: 0,
+            size: wgpu::BufferSize::new(WAKE_BYTES as u64),
+        }),
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) struct GridKey {
+    pub(super) resolution: u32,
+    pub(super) clipmap: bool,
+}
+
+impl GridKey {
+    pub(super) fn new(water: Water3d) -> Self {
+        Self {
+            resolution: if water.infinite_ocean {
+                crate::clipmap::ring_resolution(water.subdivisions)
+            } else {
+                water.subdivisions.clamp(2, 256)
+            },
+            clipmap: water.infinite_ocean,
+        }
+    }
+}
+
+pub(super) struct WaterGrid {
+    pub(super) indices: wgpu::Buffer,
+    pub(super) count: u32,
+    pub(super) ring_start: u32,
+}
+
+impl WaterGrid {
+    fn new(
+        gpu: &mut RenderFeature3dPrepare<'_, '_>,
+        key: GridKey,
+    ) -> Result<Self, WgpuRenderError> {
+        let n = key.resolution;
+        let hole = n / 4..n * 3 / 4;
+        let mut indices = Vec::with_capacity((6 * n * n) as usize);
+        if key.clipmap {
+            for z in hole.clone() {
+                for x in hole.clone() {
+                    indices.extend(grid_cell(x, z, n + 1));
+                }
+            }
+        }
+        let ring_start = indices.len() as u32;
+        for z in 0..n {
+            for x in 0..n {
+                if !key.clipmap || !(hole.contains(&x) && hole.contains(&z)) {
+                    indices.extend(grid_cell(x, z, n + 1));
+                }
+            }
+        }
+        Ok(Self {
+            indices: immutable_buffer(
+                gpu,
+                "nara_water3d_indices",
+                wgpu::BufferUsages::INDEX,
+                bytemuck::cast_slice(&indices),
+            )?,
+            count: indices.len() as u32,
+            ring_start,
+        })
+    }
+}
+
+pub(super) struct RecycledOcean {
+    entity: Entity,
+    maps: OceanMaps,
+    frame: (RenderFrameSourceGeneration, u64),
+}
+
+pub(super) struct FoamTargets {
+    pub(super) current: wgpu::TextureView,
+    pub(super) previous: wgpu::TextureView,
+    pub(super) current_residency: Weak<()>,
+    pub(super) previous_residency: Option<Weak<()>>,
+    pub(super) writable: bool,
+}
+
+struct FoamTile {
+    entity: Entity,
+    pose: FoamPose,
+    region: [f64; 4],
+    is_fft: bool,
+}
+
+pub(super) struct FoamFrame {
+    residency: Weak<()>,
+    view_mask: RenderLayers,
+    tiles: Vec<FoamTile>,
+}
+
+pub(super) struct WaterGpu {
+    surface_layout: wgpu::BindGroupLayout,
+    pipeline_layout: wgpu::PipelineLayout,
+    shader: wgpu::ShaderModule,
+    pipelines: HashMap<PipelineKey, wgpu::RenderPipeline>,
+    pub(super) lighting: WorldLighting,
+    parameters: Option<wgpu::Buffer>,
+    pub(super) bindings: VecDeque<WaterBindings>,
+    sampler: wgpu::Sampler,
+    ocean_sampler: wgpu::Sampler,
+    pub(super) flat_ocean: wgpu::TextureView,
+    grids: HashMap<GridKey, WaterGrid>,
+    ocean_compute: Option<OceanCompute>,
+    pub(super) oceans: HashMap<Entity, OceanMaps>,
+    pub(super) recycled_ocean: Option<RecycledOcean>,
+    pub(super) foam: FoamCompute,
+    pub(super) foam_frames: Vec<FoamFrame>,
+}
+
+impl WaterGpu {
+    pub(super) fn new(
+        gpu: &mut RenderFeature3dPrepare<'_, '_>,
+        scene_lighting: &wgpu::BindGroupLayout,
+    ) -> Self {
+        let device = gpu.device();
+        let fragment = wgpu::ShaderStages::FRAGMENT;
+        let both = wgpu::ShaderStages::VERTEX_FRAGMENT;
+        let texture =
+            |binding, stage, ty| texture_layout(binding, stage, ty, wgpu::TextureViewDimension::D2);
+        let lighting = WorldLighting::new(device);
+        let surface_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some(WATER_LABEL),
+            entries: &[
+                dynamic_buffer_layout(
+                    0,
+                    both,
+                    wgpu::BufferBindingType::Uniform,
+                    size_of::<WaterUniform>(),
+                ),
+                texture(
+                    1,
+                    fragment,
+                    wgpu::TextureSampleType::Float { filterable: false },
+                ),
+                texture(2, fragment, wgpu::TextureSampleType::Depth),
+                texture(3, fragment, FILTERED),
+                sampler_layout(4, fragment, wgpu::SamplerBindingType::Filtering),
+                texture_layout(5, both, FILTERED, ARRAY_VIEW),
+                texture_layout(6, fragment, FILTERED, ARRAY_VIEW),
+                sampler_layout(7, both, wgpu::SamplerBindingType::Filtering),
+                texture_layout(8, fragment, FILTERED, ARRAY_VIEW),
+                wake_layout(9, both),
+            ],
+        });
+        // The three layouts expose 14 sampled textures, six samplers and six storage buffers
+        // to the fragment stage, within WebGPU's default limits.
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some(WATER_LABEL),
+            bind_group_layouts: &[
+                Some(&surface_layout),
+                Some(&lighting.layout),
+                Some(scene_lighting),
+            ],
+            immediate_size: 0,
+        });
+        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("nara_water3d_clamp"),
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
+        });
+        let ocean_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("nara_ocean_repeat"),
+            address_mode_u: wgpu::AddressMode::Repeat,
+            address_mode_v: wgpu::AddressMode::Repeat,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
+        });
+        Self {
+            surface_layout,
+            pipeline_layout,
+            shader: shader_module(device, WATER_LABEL, WATER_3D),
+            pipelines: HashMap::new(),
+            lighting,
+            parameters: None,
+            bindings: VecDeque::new(),
+            sampler,
+            ocean_sampler,
+            flat_ocean: hdr_storage_image(
+                gpu,
+                "nara_water3d_fallback",
+                Extent2d {
+                    width: 1,
+                    height: 1,
+                },
+                wgpu::TextureUsages::empty(),
+            )
+            .texture()
+            .create_view(&wgpu::TextureViewDescriptor {
+                dimension: Some(ARRAY_VIEW),
+                ..Default::default()
+            }),
+            grids: HashMap::new(),
+            ocean_compute: None,
+            oceans: HashMap::new(),
+            recycled_ocean: None,
+            foam: FoamCompute::new(device),
+            foam_frames: Vec::new(),
+        }
+    }
+
+    pub(super) fn pipeline(
+        &mut self,
+        device: &wgpu::Device,
+        view: &RenderFeature3dView<'_>,
+    ) -> wgpu::RenderPipeline {
+        self.pipelines
+            .entry(view.into())
+            .or_insert_with(|| {
+                device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                    label: Some(WATER_LABEL),
+                    layout: Some(&self.pipeline_layout),
+                    vertex: wgpu::VertexState {
+                        module: &self.shader,
+                        entry_point: Some("vs_main"),
+                        compilation_options: Default::default(),
+                        buffers: &[],
+                    },
+                    primitive: Default::default(),
+                    depth_stencil: Some(wgpu::DepthStencilState {
+                        format: view.depth_format,
+                        depth_write_enabled: Some(true),
+                        depth_compare: Some(wgpu::CompareFunction::GreaterEqual),
+                        stencil: Default::default(),
+                        bias: Default::default(),
+                    }),
+                    multisample: wgpu::MultisampleState {
+                        count: view.sample_count,
+                        ..Default::default()
+                    },
+                    fragment: Some(wgpu::FragmentState {
+                        module: &self.shader,
+                        entry_point: Some("fs_main"),
+                        compilation_options: Default::default(),
+                        targets: &[Some(view.color_format.into())],
+                    }),
+                    multiview_mask: None,
+                    cache: None,
+                })
+            })
+            .clone()
+    }
+
+    pub(super) fn upload_parameters(
+        &mut self,
+        gpu: &mut RenderFeature3dPrepare<'_, '_>,
+        bytes: &[u8],
+    ) -> Result<(wgpu::Buffer, wgpu::Buffer), WgpuRenderError> {
+        let size = bytes.len() as u64;
+        if self
+            .parameters
+            .as_ref()
+            .is_some_and(|buffer| buffer.size() < size)
+        {
+            self.parameters = None;
+            self.bindings.clear();
+        }
+        let destination = self.parameters.get_or_insert_with(|| {
+            gpu.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("nara_water3d_parameters"),
+                size,
+                usage: wgpu::BufferUsages::UNIFORM
+                    | wgpu::BufferUsages::STORAGE
+                    | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            })
+        });
+        // The encoder orders each view's copy before its foam dispatches and draws. Every
+        // view reuses this allocation and consumes one transient upload, even with many ponds.
+        let source =
+            gpu.upload_buffer("nara_water3d_upload", wgpu::BufferUsages::COPY_SRC, bytes)?;
+        gpu.encoder()
+            .copy_buffer_to_buffer(&source, 0, destination, 0, size);
+        Ok((source, destination.clone()))
+    }
+
+    pub(super) fn retain_oceans(&mut self, world: &World, frame: &RenderFramePacket) {
+        let uses_fft = |entity| {
+            world
+                .get::<Water3d>(entity)
+                .is_some_and(|water| matches!(water.wave_model, WaterWaveModel::FftSpectrum(_)))
+        };
+        let frame = (frame.source_generation(), frame.frame_index());
+        self.recycled_ocean = self.recycled_ocean.take().filter(|slot| {
+            world.get::<Water3d>(slot.entity).is_some()
+                && (slot.frame == frame || uses_fft(slot.entity))
+        });
+        let mut obsolete = self.oceans.extract_if(|entity, _| !uses_fft(*entity));
+        if let Some(first) = obsolete.next() {
+            self.bindings.clear();
+            self.recycled_ocean = std::iter::once(first)
+                .chain(obsolete)
+                .filter(|(entity, _)| world.get::<Water3d>(*entity).is_some())
+                .min_by_key(|(entity, _)| *entity)
+                .map(|(entity, mut maps)| {
+                    maps.spectrum = None;
+                    maps.initialization = GpuInitialization::default();
+                    RecycledOcean {
+                        entity,
+                        maps,
+                        frame,
+                    }
+                });
+        }
+        for maps in self.oceans.values_mut() {
+            maps.updated = false;
+        }
+    }
+
+    pub(super) fn grid(
+        &mut self,
+        gpu: &mut RenderFeature3dPrepare<'_, '_>,
+        key: GridKey,
+    ) -> Result<&WaterGrid, WgpuRenderError> {
+        use std::collections::hash_map::Entry;
+        Ok(match self.grids.entry(key) {
+            Entry::Occupied(entry) => entry.into_mut(),
+            Entry::Vacant(entry) => entry.insert(WaterGrid::new(gpu, key)?),
+        })
+    }
+
+    pub(super) fn ocean(
+        &mut self,
+        gpu: &mut RenderFeature3dPrepare<'_, '_>,
+        entity: Entity,
+        config: OceanSpectrumConfig,
+        parameters: (&wgpu::Buffer, u64),
+    ) -> &OceanMaps {
+        let compute = self
+            .ocean_compute
+            .get_or_insert_with(|| OceanCompute::new(gpu.device()));
+        if self
+            .oceans
+            .get(&entity)
+            .is_some_and(|maps| maps.resolution != config.resolution)
+        {
+            self.oceans.remove(&entity);
+            self.bindings.clear();
+        }
+        let maps = self.oceans.entry(entity).or_insert_with(|| {
+            if self
+                .recycled_ocean
+                .as_ref()
+                .is_some_and(|slot| slot.entity == entity)
+                && let Some(RecycledOcean { mut maps, .. }) = self.recycled_ocean.take()
+                && maps.resolution == config.resolution
+            {
+                maps.updated = false;
+                return maps;
+            }
+            OceanMaps::new(gpu, compute, config.resolution)
+        });
+        if !maps.updated {
+            maps.update(gpu, compute, config, parameters);
+            maps.updated = true;
+        }
+        maps
+    }
+
+    pub(super) fn foam_targets(
+        &mut self,
+        gpu: &mut RenderFeature3dPrepare<'_, '_>,
+        (view, view_mask): (RenderViewId, RenderLayers),
+        pending: &mut [PendingWater],
+        history_reset: bool,
+    ) -> Result<FoamTargets, WgpuRenderError> {
+        let extent = Extent2d {
+            width: FOAM_SIZE,
+            height: FOAM_SIZE,
+        };
+        let mut descriptor = PooledTextureDescriptor::target(extent, OCEAN_FORMAT);
+        descriptor.size.depth_or_array_layers = u32::try_from(pending.len())
+            .map_err(|_| WgpuRenderError::Capacity("water foam layers"))?;
+        descriptor.view_dimension = Some(ARRAY_VIEW);
+        descriptor.usage = OCEAN_TEXTURE_USAGE | wgpu::TextureUsages::COPY_SRC;
+        let pair = match gpu.acquire_persistent_texture(view, FOAM_LABEL, descriptor, history_reset)
+        {
+            Ok(pair) => pair,
+            Err(WgpuRenderError::TargetsBusy) => {
+                return Ok(FoamTargets {
+                    current: self.flat_ocean.clone(),
+                    previous: self.flat_ocean.clone(),
+                    current_residency: Weak::new(),
+                    previous_residency: None,
+                    writable: false,
+                });
+            }
+            Err(error) => return Err(error),
+        };
+        let targets = FoamTargets {
+            current: pair.current.clone(),
+            previous: pair
+                .prev
+                .cloned()
+                .unwrap_or_else(|| self.flat_ocean.clone()),
+            current_residency: pair.current_residency,
+            previous_residency: pair.prev_residency,
+            writable: true,
+        };
+        self.foam_frames
+            .retain(|frame| frame.residency.strong_count() != 0);
+        if pair.history_valid
+            && let Some(previous) = &targets.previous_residency
+            && let Some(frame) = self
+                .foam_frames
+                .iter()
+                .find(|frame| frame.residency.ptr_eq(previous) && frame.view_mask == view_mask)
+        {
+            for draw in pending.iter_mut() {
+                if let Some((index, tile)) = frame.tiles.iter().enumerate().find(|(_, tile)| {
+                    tile.entity == draw.entity && tile.pose.matches(draw.foam_pose)
+                }) {
+                    draw.foam.previous_region = relative_region(tile.region, draw.anchor);
+                    draw.foam.layers[1] = index as u32 + 1;
+                    // Reset crest foam channel if switching between Gerstner and FFT while keeping wake trail.
+                    let is_fft = (draw.foam.layers[2] & 1) != 0;
+                    if is_fft && tile.is_fft {
+                        draw.foam.layers[2] |= 2;
+                    }
+                }
+            }
+        }
+        let frame = if let Some(index) = self
+            .foam_frames
+            .iter()
+            .position(|frame| frame.residency.ptr_eq(&targets.current_residency))
+        {
+            &mut self.foam_frames[index]
+        } else {
+            self.foam_frames.push(FoamFrame {
+                residency: targets.current_residency.clone(),
+                view_mask,
+                tiles: Vec::new(),
+            });
+            self.foam_frames.last_mut().expect("current foam frame")
+        };
+        // Associate coordinates with the writable lease. A rejected encoder never publishes
+        // that lease as previous, so a retry cannot read this frame's uncommitted region.
+        frame.view_mask = view_mask;
+        frame.tiles.clear();
+        frame.tiles.extend(pending.iter().map(|draw| FoamTile {
+            entity: draw.entity,
+            pose: draw.foam_pose,
+            region: draw.absolute_foam_region,
+            is_fft: (draw.foam.layers[2] & 1) != 0,
+        }));
+        Ok(targets)
+    }
+}
+
+pub(super) struct WaterBindings {
+    // Color, depth, reflection, displacement, normal, current foam and previous foam.
+    textures: [wgpu::TextureView; 7],
+    pub(super) residency: [Option<Weak<()>>; 4],
+    pub(super) group: wgpu::BindGroup,
+    pub(super) foam: wgpu::BindGroup,
+}
+
+impl WaterBindings {
+    pub(super) fn new(
+        device: &wgpu::Device,
+        state: &WaterGpu,
+        parameters: &wgpu::Buffer,
+        textures: [wgpu::TextureView; 7],
+        residency: [Option<Weak<()>>; 4],
+    ) -> Self {
+        let [
+            color,
+            depth,
+            reflection,
+            displacement,
+            normal,
+            foam,
+            previous,
+        ] = &textures;
+        let entries = [
+            uniform_entry::<WaterUniform>(parameters, 0),
+            texture_entry(1, color),
+            texture_entry(2, depth),
+            texture_entry(3, reflection),
+            sampler_entry(4, &state.sampler),
+            texture_entry(5, displacement),
+            texture_entry(6, normal),
+            sampler_entry(7, &state.ocean_sampler),
+            texture_entry(8, foam),
+            wake_entry(9, parameters),
+        ];
+        let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some(WATER_LABEL),
+            layout: &state.surface_layout,
+            entries: &entries,
+        });
+        let compute = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some(FOAM_LABEL),
+            layout: &state.foam.layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 5,
+                    ..uniform_entry::<FoamUniform>(parameters, 0)
+                },
+                texture_entry(6, previous),
+                texture_entry(7, foam),
+                texture_entry(8, displacement),
+                texture_entry(9, normal),
+                sampler_entry(10, &state.ocean_sampler),
+                wake_entry(11, parameters),
+            ],
+        });
+        Self {
+            textures,
+            residency,
+            group,
+            foam: compute,
+        }
+    }
+
+    pub(super) fn matches(
+        &self,
+        textures: &[wgpu::TextureView; 7],
+        residency: &[Option<Weak<()>>; 4],
+    ) -> bool {
+        self.textures == *textures
+            && self
+                .residency
+                .iter()
+                .zip(residency)
+                .all(|(a, b)| match (a, b) {
+                    (Some(a), Some(b)) => a.ptr_eq(b),
+                    (None, None) => true,
+                    _ => false,
+                })
+    }
+}
+
+pub(super) struct WaterUploadLayout {
+    pub(super) stride: usize,
+    pub(super) foam: usize,
+    pub(super) ocean: usize,
+    pub(super) wakes: usize,
+}
+
+impl WaterUploadLayout {
+    pub(super) fn new(limits: &wgpu::Limits) -> Self {
+        let uniform_alignment = limits.min_uniform_buffer_offset_alignment as usize;
+        let storage_alignment = limits.min_storage_buffer_offset_alignment as usize;
+        let foam = size_of::<WaterUniform>().next_multiple_of(uniform_alignment);
+        let ocean = foam + size_of::<FoamUniform>();
+        let wakes = (ocean + size_of::<OceanUniform>()).next_multiple_of(storage_alignment);
+        Self {
+            stride: (wakes + WAKE_BYTES).next_multiple_of(uniform_alignment.max(storage_alignment)),
+            foam,
+            ocean,
+            wakes,
+        }
+    }
+
+    pub(super) fn pack(&self, draw: &PendingWater, bytes: &mut [u8]) {
+        bytes[..size_of::<WaterUniform>()].copy_from_slice(bytemuck::bytes_of(&draw.uniform));
+        bytes[self.foam..self.foam + size_of::<FoamUniform>()]
+            .copy_from_slice(bytemuck::bytes_of(&draw.foam));
+        if let Some(config) = draw.spectrum {
+            bytes[self.ocean..self.ocean + size_of::<OceanUniform>()]
+                .copy_from_slice(bytemuck::bytes_of(&OceanUniform::new(config, draw.time)));
+        }
+        let wakes = bytemuck::cast_slice(draw.wakes.rows());
+        bytes[self.wakes..self.wakes + wakes.len()].copy_from_slice(wakes);
+    }
+}
