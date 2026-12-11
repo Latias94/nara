@@ -122,7 +122,7 @@ Choose a profile with `--no-default-features --features <profile>` when building
 | `presentation-ui` | Built-in WGPU HUD presentation. Enables `render-wgpu`. |
 | `shader-wesl` | Development and code-first compilation of modular WESL shaders |
 | `nav-3d` | Cooked 3D navigation meshes, height-aware routing, and waypoint steering |
-| `nav-bake` | Recast baking for `.nav.ron` recipes and code-first collider or mesh inputs |
+| `nav-bake` | Recast 3D and `spade` 2D baking for `.nav.ron` recipes and code-first collider or mesh inputs |
 
 Use `nara::prelude::*` for common game types. The renderer modules are `nara::render2d` and
 `nara::render3d`. Use `nara::render_core` for shared frame types and `nara::render_wgpu` for

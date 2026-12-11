@@ -80,10 +80,7 @@ fn packed_view_matches_every_naga_member_offset_and_exact_span() {
             offset_of!(WgpuViewUniform, clock_available),
         ),
         ("paused", offset_of!(WgpuViewUniform, paused)),
-        (
-            "spatial_interpolated",
-            offset_of!(WgpuViewUniform, spatial_interpolated),
-        ),
+        ("_reserved0", offset_of!(WgpuViewUniform, _reserved0)),
         ("frame", offset_of!(WgpuViewUniform, frame)),
         ("fixed_tick", offset_of!(WgpuViewUniform, fixed_tick)),
         ("real_period", offset_of!(WgpuViewUniform, real_period)),
@@ -92,10 +89,10 @@ fn packed_view_matches_every_naga_member_offset_and_exact_span() {
             offset_of!(WgpuViewUniform, virtual_period),
         ),
         ("fixed_period", offset_of!(WgpuViewUniform, fixed_period)),
-        ("_reserved0", offset_of!(WgpuViewUniform, _reserved0)),
+        ("_reserved1", offset_of!(WgpuViewUniform, _reserved1)),
         ("virtual_frame", offset_of!(WgpuViewUniform, virtual_frame)),
         ("fixed_steps", offset_of!(WgpuViewUniform, fixed_steps)),
-        ("_reserved1", offset_of!(WgpuViewUniform, _reserved1)),
+        ("_reserved2", offset_of!(WgpuViewUniform, _reserved2)),
     ];
     assert_eq!(members.len(), offsets.len());
     assert_eq!(u64::from(*span), VIEW_UNIFORM_BYTES);
@@ -209,11 +206,11 @@ fn clocks_preserve_maximum_deltas_scale_pause_and_original_render_alpha() {
     assert_eq!(uniform.paused, 1);
     assert_eq!(uniform.fixed_timestep, 0.016);
     assert_eq!(uniform.interpolation_alpha, 0.625);
-    assert_eq!(uniform.spatial_interpolated, 0);
+    assert_eq!(uniform._reserved0, 0);
     assert_eq!(uniform.fixed_delta, 0.0);
     assert_eq!(uniform.fixed_steps, 0);
-    assert_eq!(uniform._reserved0, [0, 0]);
-    assert_eq!(uniform._reserved1, 0);
+    assert_eq!(uniform._reserved1, [0, 0]);
+    assert_eq!(uniform._reserved2, 0);
 }
 
 #[test]
@@ -241,7 +238,7 @@ fn fixed_delta_is_the_latest_tick_and_steps_remain_a_separate_count() {
         assert_eq!(uniform.fixed_tick, [tick, 0]);
         assert_eq!(uniform.fixed_timestep, 0.01);
         assert_eq!(uniform.fixed_delta, if steps == 0 { 0.0 } else { 0.01 });
-        assert_eq!(uniform.spatial_interpolated, 0);
+        assert_eq!(uniform._reserved0, 0);
     }
     runtime.finish().unwrap();
 }

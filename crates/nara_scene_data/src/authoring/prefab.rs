@@ -304,7 +304,6 @@ pub enum PrefabError {
     DepthLimit { asset: AssetId, limit: usize },
     #[error("prefab expansion exceeds the entity limit of {limit}")]
     EntityLimit { limit: usize },
-    #[cfg(feature = "cook")]
     #[error("prefab expansion exceeds the mount binding path budget of {limit} bytes")]
     BindingPathByteLimit { limit: usize },
     #[error("prefab expansion produced duplicate entity UUID {entity}")]

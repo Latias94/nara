@@ -56,7 +56,8 @@ entries and 256 MiB per decoded entry. Stored LZ4 blocks are capped at 15 MiB.
 
 `NpakEntryKind::Custom(u64)` reserves bit 63 for extensions. Derive the tag from the first eight
 BLAKE3 bytes of a portable dot-separated name, read little-endian, with bit 63 set. Built-in tags
-`1..=28` have active delivery validators, and decoders reject `0` and `29..(1 << 63)`. Tags
+`1..=28` are deliverable (`Raw` tag `5` enforces general archive bounds; typed tags run
+format-specific validators), and decoders reject `0` and `29..(1 << 63)`. Tags
 `20..=28` identify `NPRF`, `NAGR`, `Material3dShader`, `NLOC`, `NTBL`, `NTML`, `NMS2`, `NAMX`,
 and the `NTER` heightfield, respectively. `ProductCompression` carries the feature-independent
 import hint `Auto` (0), `None` (1), `Lz4` (2), or `Zstd` (3) through `NIC1` and Cook. Archive rows
@@ -70,7 +71,7 @@ store the codec actually used.
 | `NMAT` | PBR and unlit shading, clearcoat, sheen, and each texture slot's effective UV set and affine transform. |
 | `NIMG`, `NTLS` | Image and tileset. Images carry explicit mip counts and tightly packed levels. Tilesets and 3D materials preserve mip selection and the 1× to 16× sampler anisotropy limit. |
 | `NPAN`, `NSAN`, `NAUD` | Property animation, sprite animation, and cooked audio. |
-| `NNAV` | Recast bakes `.nav.ron` into little-endian XYZ vertices and triangle indices. Shared indexed XYZ edges form walkable portals. Endpoint projection uses 3D proximity to select a floor. `NavMeshAsset` loads the result. |
+| `NNAV` | Bakes `.nav.ron` into little-endian 2D XY (`spade` CDT) or 3D XYZ (Recast) vertices and triangle indices with shared-edge walkable portals. `NavMeshAsset` / `NavMesh2dAsset` load the result. |
 | `NUID`, `NUIA` | The cooked UI document (`NUID`) and cooked UI atlas (`NUIA`) carry typed resource links. |
 
 - NSCN loads typed components directly into ECS. Derived Schema declares the native Postcard

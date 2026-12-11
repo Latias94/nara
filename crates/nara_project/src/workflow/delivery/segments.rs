@@ -357,25 +357,47 @@ fn invalid_journal() -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, "invalid pending Cook record")
 }
 
+enum RestoreAction<'a> {
+    Remove(&'a str),
+    KeepCurrent,
+    PublishBackup {
+        name: &'a str,
+        backup: StagedSourceFile<'a>,
+    },
+}
+
 fn rollback(
     state: &SourceDirectory,
     previous: [Option<blake3::Hash>; ROLLBACK_FILES.len()],
 ) -> io::Result<()> {
+    let mut plan = Vec::with_capacity(ROLLBACK_FILES.len());
     for ((name, backup), digest) in ROLLBACK_FILES.into_iter().zip(previous) {
-        restore_file(state, name, backup, digest)?;
+        plan.push(plan_restore(state, name, backup, digest)?);
+    }
+    for action in plan {
+        match action {
+            RestoreAction::Remove(name) => remove_if_present(state, name)?,
+            RestoreAction::KeepCurrent => {}
+            RestoreAction::PublishBackup { name, mut backup } => backup.publish(name, true)?,
+        }
     }
     Ok(())
 }
 
-fn restore_file(
-    state: &SourceDirectory,
-    name: &str,
+fn plan_restore<'a>(
+    state: &'a SourceDirectory,
+    name: &'a str,
     backup: &str,
     previous: Option<blake3::Hash>,
-) -> io::Result<()> {
+) -> io::Result<RestoreAction<'a>> {
     let Some(previous) = previous else {
-        return remove_if_present(state, name);
+        return Ok(RestoreAction::Remove(name));
     };
+    if let Some(mut current) = optional(state.open_file(name))?
+        && hash(&mut current)? == previous
+    {
+        return Ok(RestoreAction::KeepCurrent);
+    }
     if let Some(mut backup) = optional(state.open_publish_file(backup))? {
         if hash(backup.file())? != previous {
             return Err(io::Error::new(
@@ -383,15 +405,12 @@ fn restore_file(
                 format!("Cook rollback file for {name} has an invalid digest"),
             ));
         }
-        backup.publish(name, true)?;
-    } else if hash(&mut state.open_file(name)?)? != previous {
-        // Recovery may have stopped after moving this backup back into place.
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("missing Cook rollback file for {name}"),
-        ));
+        return Ok(RestoreAction::PublishBackup { name, backup });
     }
-    Ok(())
+    Err(io::Error::new(
+        io::ErrorKind::InvalidData,
+        format!("missing Cook rollback file for {name}"),
+    ))
 }
 
 fn finish_commit(state: &SourceDirectory, journal: StagedSourceFile<'_>) -> io::Result<()> {

@@ -29,16 +29,16 @@ struct NaraView {
     time_scale: f32,
     clock_available: u32,
     paused: u32,
-    spatial_interpolated: u32,
+    _reserved0: u32,
     frame: vec2<u32>,
     fixed_tick: vec2<u32>,
     real_period: vec2<u32>,
     virtual_period: vec2<u32>,
     fixed_period: vec2<u32>,
-    _reserved0: vec2<u32>,
+    _reserved1: vec2<u32>,
     virtual_frame: vec2<u32>,
     fixed_steps: u32,
-    _reserved1: u32,
+    _reserved2: u32,
 };
 
 @group(2) @binding(0)

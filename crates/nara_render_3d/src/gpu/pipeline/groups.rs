@@ -289,6 +289,7 @@ impl Pipelines {
     ) {
         let mut resources = ResourceResults::new();
         for (entity, request) in requests.0 {
+            self.material_selection.remove(&entity);
             let mut state = self.promotions.remove(&entity).unwrap_or_default();
             let mut prepared = |material: &Material3d| {
                 let key = Arc::new(PreparedResourceKey::new(material));

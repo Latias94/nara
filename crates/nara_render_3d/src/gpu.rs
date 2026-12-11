@@ -139,6 +139,9 @@ pub struct Gpu3dPass {
     wind_time: f32,
     wind_noise: Option<crate::wind::WindNoise>,
     extraction_started: bool,
+    batch_extracted: bool,
+    fallback_planning_target: Option<RenderTarget>,
+    fallback_material_requests: HashMap<RenderTarget, MaterialRequests>,
     frame_images: CachedQuery<(EntityRef<'static>, &'static BaseColorRenderImage)>,
     lod_views: LodViews,
     lightmap_views: RefCell<LightmapViews>,
@@ -471,11 +474,30 @@ impl Gpu3dPass {
     }
 
     fn prepare_target(&mut self, world: &World, frame: &RenderFramePacket, outlines: bool) {
-        if !self.extraction_started && frame.presentation_stamp().submission_id.is_none() {
-            *self.material_requests.get_mut() = MaterialRequests::default();
-            self.lod_views.capture(world, &[frame], false);
-            self.extract_probe_lods(world, &[frame]);
-            self.scene.instances.begin_extraction();
+        if !self.extraction_started {
+            let target = frame.target().logical_id();
+            if frame.presentation_stamp().submission_id.is_none() {
+                if let Some(previous) = self.fallback_planning_target.replace(target) {
+                    let requests = std::mem::take(self.material_requests.get_mut());
+                    self.fallback_material_requests.insert(previous, requests);
+                }
+                *self.material_requests.get_mut() = MaterialRequests::default();
+                self.lod_views.capture(world, &[frame], false);
+                self.extract_probe_lods(world, &[frame]);
+                self.scene.instances.begin_extraction();
+            } else if !self.batch_extracted {
+                if let Some(previous) = self.fallback_planning_target.take() {
+                    let requests = std::mem::take(self.material_requests.get_mut());
+                    self.fallback_material_requests.insert(previous, requests);
+                }
+                *self.material_requests.get_mut() = self
+                    .fallback_material_requests
+                    .remove(&target)
+                    .unwrap_or_default();
+                self.lod_views.capture(world, &[frame], false);
+                self.extract_probe_lods(world, &[frame]);
+                self.scene.instances.begin_extraction();
+            }
         }
         self.uploaded = None;
         self.selected_for_target = false;
@@ -588,12 +610,15 @@ impl RenderViewPass for Gpu3dPass {
             .unwrap_or_default()
             .mode;
         self.driven.stage_retirements(frames, complete);
+        self.fallback_planning_target = None;
+        self.fallback_material_requests.clear();
         *self.material_requests.get_mut() = MaterialRequests::default();
         self.lod_views.capture(world, frames, complete);
         self.lightmap_views.get_mut().clear();
         self.scene.instances.lods.prune(world, &self.lod_views);
         let has_views = !self.lod_views.is_empty();
         self.extraction_started = true;
+        self.batch_extracted = true;
         self.target_captures.clear();
         if self
             .scene
@@ -636,7 +661,12 @@ impl RenderViewPass for Gpu3dPass {
     }
 
     fn begin_frame(&mut self) {
-        if !std::mem::take(&mut self.extraction_started) {
+        self.batch_extracted = std::mem::take(&mut self.extraction_started);
+        if !self.batch_extracted {
+            if let Some(target) = self.fallback_planning_target.take() {
+                let requests = std::mem::take(self.material_requests.get_mut());
+                self.fallback_material_requests.insert(target, requests);
+            }
             self.target_captures.clear();
             self.lightmap_views.get_mut().clear();
         }
@@ -668,6 +698,9 @@ impl RenderViewPass for Gpu3dPass {
     }
 
     fn finish_frame_extraction(&mut self, submitted: bool) {
+        self.batch_extracted = false;
+        self.fallback_planning_target = None;
+        self.fallback_material_requests.clear();
         self.view_jitters.lock().finish_retirements(submitted);
         self.motion.history.finish_retirements(submitted);
         self.driven.finish_retirements(submitted);
@@ -685,6 +718,9 @@ impl RenderViewPass for Gpu3dPass {
         self.view_jitters.lock().abort();
         self.motion.history.abort();
         self.mesh_presentation.abort_recording();
+        self.batch_extracted = false;
+        self.fallback_planning_target = None;
+        self.fallback_material_requests.clear();
         self.target_captures.clear();
         *self.material_requests.get_mut() = MaterialRequests::default();
         self.uploaded = None;
@@ -1482,6 +1518,9 @@ impl RenderViewPass for Gpu3dPass {
         {
             self.mesh_presentation = presentation::MeshPresentation::default();
         }
+        self.batch_extracted = false;
+        self.fallback_planning_target = None;
+        self.fallback_material_requests.clear();
         self.target_captures.clear();
         *self.material_requests.get_mut() = MaterialRequests::default();
         self.scene.instances.last_good.clear();

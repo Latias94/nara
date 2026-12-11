@@ -344,7 +344,13 @@ fn pending_cook_restores_the_manifest_after_interrupted_rollback() {
     receipt.publish(ARCHIVE_RECEIPT, true).unwrap();
     // A previous recovery attempt put the old archive back before it was interrupted.
     let (name, backup) = ROLLBACK_FILES[0];
-    restore_file(&state, name, backup, previous[0]).unwrap();
+    match plan_restore(&state, name, backup, previous[0]).unwrap() {
+        RestoreAction::PublishBackup { name, mut backup } => backup.publish(name, true).unwrap(),
+        other => panic!(
+            "expected backup publish for {name}, got {}",
+            matches!(other, RestoreAction::KeepCurrent)
+        ),
+    }
     assert_ne!(
         fs::read(state_path.join(ASSET_BUILD_MANIFEST)).unwrap(),
         original[3]
@@ -681,4 +687,85 @@ fn deferred_stream_audio_stays_out_of_boot_segment_and_prefetch_edges() {
         .get(&AssetProductRef::primary(music_id))
         .expect("deferred clip packaged in its own on-demand segment");
     assert_ne!(music_entry.segment, SegmentId::BOOT);
+}
+
+#[test]
+fn rollback_preflight_validates_all_five_entries_before_mutating_targets() {
+    let project = tempfile::tempdir().unwrap();
+    let root = project.path();
+    let old = two_scene_pack(b"first scene");
+    cook(&old, &scene_ids(), &[], root, &mut || false).unwrap();
+    let state_path = root.join(".nara");
+    let state = SourceDirectory::open_root(&state_path).unwrap();
+    let lock = state.lock_file(COOK_LOCK).unwrap();
+    lock.lock().unwrap();
+    let original = ROLLBACK_FILES.map(|(name, _)| fs::read(state_path.join(name)).unwrap());
+    let previous = ROLLBACK_FILES.map(|(name, backup)| backup_file(&state, name, backup).unwrap());
+
+    // Overwrite all 5 targets with a new interrupted publication, then delete the last backup.
+    let replacement = two_scene_pack(b"new build");
+    let packs = publish_packs(
+        &replacement,
+        &scene_ids(),
+        &[],
+        &state.open_dir("packs").unwrap(),
+        false,
+        &mut || false,
+    )
+    .unwrap();
+    let manifest = packs.manifest.encode();
+    let mut archive = state.stage_file(false).unwrap();
+    let archive_len = write_archive(&replacement, archive.file()).unwrap();
+    archive.file().rewind().unwrap();
+    let archive_hash = hash(archive.file()).unwrap();
+    let mut receipt = CookReceipt::new("assets", Default::default())
+        .unwrap()
+        .stage(&state, archive_len, archive_hash)
+        .unwrap();
+    receipt.file().rewind().unwrap();
+    let [json, binary] = replacement.pso_files();
+    publish_pending_journal(
+        &state,
+        [
+            archive_hash,
+            blake3::hash(json.1),
+            blake3::hash(binary.1),
+            blake3::hash(&manifest),
+            hash(receipt.file()).unwrap(),
+        ],
+        previous,
+    );
+    // Publish only targets 0..4 and leave target 4 with partial/mismatched bytes,
+    // then delete target 4's backup so rollback is required and cannot restore entry 4.
+    archive.publish(GAME_ARCHIVE, true).unwrap();
+    for (name, bytes) in [json, binary, (ASSET_BUILD_MANIFEST, &manifest)] {
+        stage_bytes(&state, bytes, false)
+            .unwrap()
+            .publish(name, true)
+            .unwrap();
+    }
+    fs::write(state_path.join(ARCHIVE_RECEIPT), b"partial receipt").unwrap();
+    let published_before_recovery =
+        ROLLBACK_FILES.map(|(name, _)| fs::read(state_path.join(name)).unwrap());
+    fs::remove_file(state_path.join(ROLLBACK_FILES[4].1)).unwrap();
+
+    // Missing last backup must fail preflight with InvalidData naming the file and leave
+    // targets 0..4 untouched instead of partially restoring them.
+    let error = recover(&state).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    assert!(error.to_string().contains(ROLLBACK_FILES[4].0));
+    for ((name, _), bytes) in ROLLBACK_FILES.into_iter().zip(&published_before_recovery) {
+        assert_eq!(&fs::read(state_path.join(name)).unwrap(), bytes);
+    }
+
+    // Restoring the last backup and putting entry 0 back in place with a corrupted backup
+    // must still succeed because preflight accepts the already-valid target digest first.
+    fs::write(state_path.join(ROLLBACK_FILES[4].1), &original[4]).unwrap();
+    fs::write(state_path.join(ROLLBACK_FILES[0].0), &original[0]).unwrap();
+    fs::write(state_path.join(ROLLBACK_FILES[0].1), b"corrupt backup").unwrap();
+    recover(&state).unwrap();
+    for ((name, backup), bytes) in ROLLBACK_FILES.into_iter().zip(&original) {
+        assert_eq!(&fs::read(state_path.join(name)).unwrap(), bytes);
+        assert!(!state_path.join(backup).exists());
+    }
 }

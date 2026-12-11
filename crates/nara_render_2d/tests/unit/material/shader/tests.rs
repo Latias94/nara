@@ -335,16 +335,16 @@ fn stock_view_has_the_exact_naga_uniform_layout_and_period_constant() {
             ("time_scale", 144),
             ("clock_available", 148),
             ("paused", 152),
-            ("spatial_interpolated", 156),
+            ("_reserved0", 156),
             ("frame", 160),
             ("fixed_tick", 168),
             ("real_period", 176),
             ("virtual_period", 184),
             ("fixed_period", 192),
-            ("_reserved0", 200),
+            ("_reserved1", 200),
             ("virtual_frame", 208),
             ("fixed_steps", 216),
-            ("_reserved1", 220),
+            ("_reserved2", 220),
         ]
     );
     let mut layouter = naga::proc::Layouter::default();
@@ -428,7 +428,7 @@ fn material_fragment(sampled: vec4<f32>, tint: vec4<f32>, uv: vec2<f32>) -> vec4
     );
     let state = vec4<f32>(
         nara_view.interpolation_alpha, nara_view.time_scale,
-        f32(nara_view.paused), f32(nara_view.spatial_interpolated),
+        f32(nara_view.paused), 0.0,
     );
     let words = nara_view.frame + nara_view.virtual_frame + nara_view.fixed_tick
         + nara_view.real_period + nara_view.virtual_period + nara_view.fixed_period;
@@ -480,10 +480,10 @@ fn rejects_compiler_observed_view_name_type_and_layout_mismatches() {
         ("fixed_delta: f32", "fixed_delta: u32"),
         ("clock_available: u32", "clock_available: f32"),
         ("    frame: vec2<u32>", "    frame: vec2<f32>"),
-        ("_reserved0: vec2<u32>", "_reserved0: vec2<f32>"),
+        ("_reserved1: vec2<u32>", "_reserved1: vec2<f32>"),
         ("fixed_steps: u32", "fixed_steps: f32"),
-        ("_reserved1: u32", "@size(32) _reserved1: u32"),
-        ("    _reserved0: vec2<u32>,\n", ""),
+        ("_reserved2: u32", "@size(32) _reserved2: u32"),
+        ("    _reserved1: vec2<u32>,\n", ""),
         (
             "    real_elapsed: f32,\n    real_delta: f32,",
             "    real_delta: f32,\n    real_elapsed: f32,",
@@ -511,7 +511,7 @@ fn view_types_and_layout_contribute_to_the_canonical_interface_digest() {
         ("clip_to_world: mat3x3<f32>", "clip_to_world: mat4x3<f32>"),
         ("    frame: vec2<u32>", "    frame: vec2<f32>"),
         ("viewport: vec4<f32>", "viewport: vec4<u32>"),
-        ("_reserved1: u32", "@size(32) _reserved1: u32"),
+        ("_reserved2: u32", "@size(32) _reserved2: u32"),
         ("real_elapsed: f32", "renamed_elapsed: f32"),
     ] {
         let altered = artifact.source().replace(original, replacement);

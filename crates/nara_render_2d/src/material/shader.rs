@@ -105,10 +105,9 @@ impl MaterialShaderArtifact {
     /// `fixed_delta` is the original `FixedTime.delta` of the latest tick;
     /// `fixed_steps` is its original `steps_this_frame`, including zero.
     /// `fixed_timestep`, `time_scale` and `paused` retain the original settings.
-    /// `interpolation_alpha` is the original `RenderTime` value. `spatial_interpolated`
-    /// is retained at its existing uniform offset and set to `0u` by the stock renderer.
-    /// Availability and pause flags use `0u`/`1u`. `_reserved0` and `_reserved1` are
-    /// engine-owned padding. These View values are independent
+    /// `interpolation_alpha` is the original `RenderTime` value.
+    /// Availability and pause flags use `0u`/`1u`. `_reserved0`, `_reserved1`, and `_reserved2`
+    /// are engine-owned padding. These View values are independent
     /// of authored material parameters and do not create pipeline variants.
     ///
     /// The supplied source and each assembled variant are limited to 1 MiB.
@@ -511,16 +510,16 @@ fn validate_view_uniform(
         ("time_scale", 144, &seconds),
         ("clock_available", 148, &flag),
         ("paused", 152, &flag),
-        ("spatial_interpolated", 156, &flag),
+        ("_reserved0", 156, &flag),
         ("frame", 160, &words),
         ("fixed_tick", 168, &words),
         ("real_period", 176, &words),
         ("virtual_period", 184, &words),
         ("fixed_period", 192, &words),
-        ("_reserved0", 200, &words),
+        ("_reserved1", 200, &words),
         ("virtual_frame", 208, &words),
         ("fixed_steps", 216, &flag),
-        ("_reserved1", 220, &flag),
+        ("_reserved2", 220, &flag),
     ];
     if uniform.name.as_deref() != Some("NaraView")
         || *span != __STOCK_VIEW_UNIFORM_BYTES

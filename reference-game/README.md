@@ -11,8 +11,8 @@ round. The HUD shows the bindings for the most recently used device.
 The title screen offers a new run, sector selection, and settings. Continue launches Sector 2
 after its unlock. Settings are also available from Pause and include volume, display mode, visual
 effects, rumble, keyboard and controller bindings, and the pilot's callsign. The desktop game
-keeps `settings.nsav` and each sector's best times in `progress.nsav` under the platform's
-`night-relay` user data directory.
+stores its settings and progress save slots as `{hash}.slot.nsav` containers under the platform's
+`night-relay/saves/` user data directory.
 
 ## Desktop
 

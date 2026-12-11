@@ -58,16 +58,16 @@ pub(crate) struct WgpuViewUniform {
     pub(crate) time_scale: f32,
     pub(crate) clock_available: u32,
     pub(crate) paused: u32,
-    pub(crate) spatial_interpolated: u32,
+    pub(crate) _reserved0: u32,
     pub(crate) frame: [u32; 2],
     pub(crate) fixed_tick: [u32; 2],
     pub(crate) real_period: [u32; 2],
     pub(crate) virtual_period: [u32; 2],
     pub(crate) fixed_period: [u32; 2],
-    pub(crate) _reserved0: [u32; 2],
+    pub(crate) _reserved1: [u32; 2],
     pub(crate) virtual_frame: [u32; 2],
     pub(crate) fixed_steps: u32,
-    pub(crate) _reserved1: u32,
+    pub(crate) _reserved2: u32,
 }
 
 const _: () = assert!(std::mem::size_of::<WgpuViewUniform>() as u64 == VIEW_UNIFORM_BYTES);

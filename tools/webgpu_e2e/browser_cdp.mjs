@@ -103,8 +103,16 @@ async function serve(directory, requests) {
       }
       const status = range ? 206 : 200;
       const stream = createReadStream(filename, range);
+      let recorded = false;
+      const record = () => {
+        if (!recorded) {
+          recorded = true;
+          requests.push({ path: pathname, status, bytes: headers["Content-Length"] });
+        }
+      };
       res.once("close", () => stream.destroy());
-      res.once("finish", () => requests.push({ path: pathname, status, bytes: headers["Content-Length"] }));
+      stream.once("end", record);
+      res.once("finish", record);
       stream.on("error", (error) => res.destroy(error));
       stream.pipe(res.writeHead(status, headers));
     } catch (error) {
