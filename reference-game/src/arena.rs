@@ -13,7 +13,11 @@ use crate::{
     scene_roles::{ExtractionGate, PatrolDrone, Pilot, PowerCell},
 };
 
-#[cfg(all(feature = "source", any(feature = "desktop", test)))]
+#[cfg(all(
+    feature = "source",
+    any(feature = "desktop", test),
+    not(target_arch = "wasm32")
+))]
 pub(crate) mod source;
 
 pub(crate) const CELL_COUNT: usize = 3;

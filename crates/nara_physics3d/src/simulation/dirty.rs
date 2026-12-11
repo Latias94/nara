@@ -20,7 +20,7 @@ use crate::{
     RigidBody3d, Sensor3d, Sleeping3d, StepForce3d, Teleport3d, Velocity3d,
 };
 
-use super::{BodyFilter, PhysicsWorld3d};
+use super::{PhysicsWorld3d, bodies::BodyFilter};
 
 #[derive(Default, Resource)]
 pub(super) struct StructuralEdits {

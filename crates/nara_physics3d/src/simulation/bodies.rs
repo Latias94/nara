@@ -1,0 +1,418 @@
+use bevy_ecs::{
+    change_detection::{DetectChanges, Ref},
+    entity::EntityHashSet,
+    prelude::{Entity, Has, Or, With},
+    query::QueryData,
+};
+use nara_core::Mat3;
+use nara_physics::PhysicsInterpolation;
+use nara_scene::{
+    components::MeshCollider3d,
+    spatial::{ChildOf, GlobalTransform3d, Transform3d},
+};
+use rapier3d::{
+    math::Pose,
+    prelude::{
+        ActiveCollisionTypes, ActiveEvents, ColliderBuilder, ColliderHandle, ColliderSet,
+        InteractionGroups, PhysicsWorld, RigidBodyBuilder, RigidBodyHandle, RigidBodyType,
+        SharedShape,
+    },
+};
+
+use crate::{
+    Ccd3d, Collider3d, ColliderOffset3d, CollisionGroups3d, CompoundCollider3d, MassProperties3d,
+    PhysicsError, PhysicsMaterial3d, PhysicsPose3d, RigidBody3d, Sensor3d, Sleeping3d, Teleport3d,
+    collider::{collider_from_mesh, validate_shape_pose},
+    dynamics::{ConsumedImpulses, DynamicsInput},
+};
+
+use super::{
+    BodyCollider, BodyEntry, ColliderSpec, PhysicsWorld3d,
+    hierarchy::{HierarchyPosition, SpatialAncestors, composed_pose},
+    interpolation::PreviousPhysicsPose3d,
+};
+
+#[derive(QueryData)]
+pub(crate) struct BodyInput {
+    entity: Entity,
+    local: &'static Transform3d,
+    global: &'static GlobalTransform3d,
+    parent: Option<&'static ChildOf>,
+    kind: Option<&'static RigidBody3d>,
+    collider: Option<Ref<'static, Collider3d>>,
+    compound: Option<Ref<'static, CompoundCollider3d>>,
+    offset: Option<&'static ColliderOffset3d>,
+    sleeping: Option<&'static Sleeping3d>,
+    mesh_collider: Option<Ref<'static, MeshCollider3d>>,
+    groups: Option<&'static CollisionGroups3d>,
+    material: Option<&'static PhysicsMaterial3d>,
+    mass: Option<&'static MassProperties3d>,
+    interpolation: Option<&'static PhysicsInterpolation>,
+    dynamics: DynamicsInput,
+    ccd: Has<Ccd3d>,
+    sensor: Has<Sensor3d>,
+    pub(super) teleport: Has<Teleport3d>,
+}
+
+pub(crate) type BodyFilter = Or<(
+    With<RigidBody3d>,
+    With<Collider3d>,
+    With<CompoundCollider3d>,
+    With<MeshCollider3d>,
+)>;
+
+impl BodyInputItem<'_, '_> {
+    fn authored_pose(
+        &self,
+        ancestors: &SpatialAncestors,
+        visited: &mut EntityHashSet,
+    ) -> Result<(PhysicsPose3d, Option<HierarchyPosition>), PhysicsError> {
+        let Some(parent) = self.parent else {
+            return Ok((
+                PhysicsPose3d::new(self.local.translation, self.local.rotation),
+                None,
+            ));
+        };
+        // Compose authored orientations so scale, shear, and collapsed visual axes are irrelevant.
+        let (rotation, position) =
+            composed_pose(self.entity, self.local, Some(parent), ancestors, visited)?;
+        Ok((
+            PhysicsPose3d::new(position.rounded(), rotation),
+            Some(position),
+        ))
+    }
+}
+
+impl PhysicsWorld3d {
+    pub(super) fn synchronize(
+        &mut self,
+        input: BodyInputItem<'_, '_>,
+        ancestors: &SpatialAncestors,
+        visited: &mut EntityHashSet,
+        default_mode: PhysicsInterpolation,
+    ) -> Result<ConsumedImpulses, PhysicsError> {
+        let entity = input.entity;
+        let body_type = match input.kind.copied().unwrap_or_default() {
+            RigidBody3d::Static => RigidBodyType::Fixed,
+            RigidBody3d::Kinematic => RigidBodyType::KinematicPositionBased,
+            RigidBody3d::KinematicVelocity if input.parent.is_some() => {
+                return Err(PhysicsError::ParentedVelocityKinematic);
+            }
+            RigidBody3d::KinematicVelocity => RigidBodyType::KinematicVelocityBased,
+            RigidBody3d::Dynamic if input.parent.is_some() => {
+                return Err(PhysicsError::ParentedDynamic);
+            }
+            RigidBody3d::Dynamic => RigidBodyType::Dynamic,
+        };
+        if body_type.is_dynamic()
+            && input
+                .collider
+                .as_deref()
+                .is_some_and(Collider3d::is_concave)
+        {
+            return Err(PhysicsError::ConcaveDynamicCollider);
+        }
+        if input.collider.is_some() && input.compound.is_some() {
+            return Err(PhysicsError::ConflictingColliders);
+        }
+        let generated = input
+            .mesh_collider
+            .as_ref()
+            .filter(|_| input.collider.is_none() && input.compound.is_none());
+        if body_type.is_dynamic() && generated.is_some() {
+            return Err(PhysicsError::DynamicMeshCollider);
+        }
+        input.dynamics.validate()?;
+        let mass = input.mass.copied();
+        if let Some(mass) = mass {
+            mass.validate()?;
+        }
+        let offset = input.offset.copied().unwrap_or_default().0.native()?;
+        let material = input.material.copied().unwrap_or_default();
+        material.validate()?;
+        let settings = ColliderSettings {
+            sensor: input.sensor,
+            groups: input.groups.copied().unwrap_or_default().native(),
+            material,
+        };
+
+        let prior = self.bodies.get(&entity);
+        let prior_body = prior.map(|entry| &self.native.bodies[entry.handle]);
+        let local = PhysicsPose3d::from_transform(input.local);
+        let edited = prior.is_some_and(|entry| {
+            local != entry.pose.current && Some(local) != entry.pose.character_target
+        });
+        let mode = input.interpolation.copied().unwrap_or(default_mode);
+        let velocity_driven = body_type == RigidBodyType::KinematicVelocityBased;
+        let reposition = input.teleport
+            || (edited
+                && (velocity_driven
+                    || (body_type.is_dynamic() && mode != PhysicsInterpolation::None)));
+        let (pose, parented_position) = match prior_body {
+            Some(body)
+                if body.body_type() == body_type
+                    && (body.is_dynamic() || velocity_driven)
+                    && !reposition =>
+            {
+                (*body.position(), None)
+            }
+            _ => {
+                let (pose, position) = input.authored_pose(ancestors, visited)?;
+                (pose.native()?, position)
+            }
+        };
+
+        let prior_collider = prior.and_then(|entry| entry.collider.as_ref());
+        let has_collider =
+            input.collider.is_some() || input.compound.is_some() || generated.is_some();
+        let replacement = if let Some(spec) = input.collider.as_ref() {
+            if prior_collider.is_some_and(|entry| {
+                matches!(entry.spec, ColliderSpec::Primitive(_)) && entry.mesh_residual.is_none()
+            }) && !spec.is_changed()
+            {
+                None
+            } else {
+                Some((
+                    ColliderSpec::Primitive((**spec).clone()),
+                    spec.native_shape()?,
+                    Pose::IDENTITY,
+                    None,
+                ))
+            }
+        } else if let Some(spec) = input.compound.as_ref() {
+            if prior_collider.is_some_and(|entry| matches!(entry.spec, ColliderSpec::Compound(_)))
+                && !spec.is_changed()
+            {
+                None
+            } else {
+                Some((
+                    ColliderSpec::Compound((**spec).clone()),
+                    spec.shape.clone(),
+                    Pose::IDENTITY,
+                    None,
+                ))
+            }
+        } else if let Some(mesh) = generated {
+            let pose_rotation = PhysicsPose3d::from_native(&pose).rotation;
+            let residual = Mat3::from_quat(pose_rotation.conjugate())
+                * Mat3::from(input.global.affine().matrix3);
+            let unchanged = prior_collider
+                .and_then(|collider| collider.mesh_residual)
+                .is_some_and(|previous| previous.abs_diff_eq(residual, 1.0e-6));
+            if unchanged && !mesh.is_changed() {
+                None
+            } else {
+                let (spec, base_offset) = collider_from_mesh(mesh, residual)?;
+                let shape = spec.native_shape()?;
+                Some((
+                    ColliderSpec::Primitive(spec),
+                    shape,
+                    base_offset,
+                    Some(residual),
+                ))
+            }
+        } else {
+            None
+        };
+        let base_offset = replacement
+            .as_ref()
+            .map(|(_, _, base, _)| *base)
+            .or_else(|| prior_collider.map(|entry| entry.base_offset))
+            .unwrap_or(Pose::IDENTITY);
+        let local_pose = offset * base_offset;
+        if let Some((_, shape, _, _)) = &replacement {
+            validate_shape_pose(shape, &(pose * local_pose))?;
+        } else if has_collider && let Some(prior_collider) = prior_collider {
+            let collider = &self.native.colliders[prior_collider.handle];
+            if collider.position_wrt_parent() != Some(&local_pose)
+                || prior_body.is_some_and(|body| body.position() != &pose)
+            {
+                validate_shape_pose(collider.shared_shape(), &(pose * local_pose))?;
+            }
+        }
+
+        let entry = self.bodies.entry(entity).or_insert_with(|| BodyEntry {
+            handle: self.native.insert_body(
+                RigidBodyBuilder::new(body_type)
+                    .pose(pose)
+                    .user_data(entity.to_bits().into()),
+            ),
+            collider: None,
+            pose: PreviousPhysicsPose3d::new(local),
+            parented_position,
+            transform_written: None,
+            velocity_written: None,
+            sleeping_written: None,
+            last_velocity: None,
+            sleeping: None,
+        });
+        entry.parented_position = parented_position;
+        let body = &self.native.bodies[entry.handle];
+        let type_changed = body.body_type() != body_type;
+        entry.pose.snap |= edited || type_changed || input.teleport;
+        entry.pose.character_target = None;
+        if velocity_driven {
+            self.velocity_kinematics.insert(entity);
+        } else {
+            self.velocity_kinematics.remove(&entity);
+        }
+        if type_changed || reposition {
+            let body = &mut self.native.bodies[entry.handle];
+            body.set_body_type(body_type, true);
+            body.set_position(pose, true);
+        } else if body_type == RigidBodyType::KinematicPositionBased
+            && body.next_position() != &pose
+        {
+            self.native.bodies[entry.handle].set_next_kinematic_position(pose);
+        } else if body.is_fixed() && body.position() != &pose {
+            self.native.bodies[entry.handle].set_position(pose, false);
+        }
+        let ccd_enabled = body_type.is_dynamic() && input.ccd;
+        if self.native.bodies[entry.handle].is_ccd_enabled() != ccd_enabled {
+            self.native.bodies[entry.handle].enable_ccd(ccd_enabled);
+        }
+
+        let shape_changed = replacement.is_some();
+        let mut mass_changed = type_changed || shape_changed;
+        if let Some((spec, shape, base_offset, mesh_residual)) = replacement {
+            let handle = if let Some(collider) = &entry.collider {
+                self.native.colliders[collider.handle].set_shape(shape);
+                collider.handle
+            } else {
+                let handle =
+                    settings.insert(&mut self.native, entity, entry.handle, shape, local_pose);
+                self.collider_entities.insert(handle, entity);
+                handle
+            };
+            entry.collider = Some(BodyCollider {
+                spec,
+                handle,
+                mesh_residual,
+                base_offset,
+                mass: None,
+            });
+        } else if !has_collider && let Some(collider) = entry.collider.take() {
+            self.native.remove_collider(collider.handle);
+            self.removed_colliders.push(collider.handle);
+            mass_changed = true;
+        }
+        if let Some(collider) = &mut entry.collider {
+            settings.update(&mut self.native.colliders, collider.handle);
+            let native = &mut self.native.colliders[collider.handle];
+            let offset_changed = native.position_wrt_parent() != Some(&local_pose);
+            if offset_changed {
+                native.set_position_wrt_parent(local_pose);
+                mass_changed = true;
+            }
+            if body_type.is_dynamic()
+                && (shape_changed || type_changed || reposition || offset_changed)
+            {
+                self.areas.moved_colliders.push(collider.handle);
+            }
+            mass_changed |= collider.mass != mass;
+            if mass_changed {
+                if let Some(mass) = mass {
+                    native.set_mass_properties(mass.native(native.shape(), &local_pose)?);
+                } else {
+                    let density = match &collider.spec {
+                        ColliderSpec::Primitive(spec) if spec.is_concave() => 0.0,
+                        _ => 1.0,
+                    };
+                    native.set_density(density);
+                }
+                collider.mass = mass;
+            }
+        }
+        let sleeping = input.sleeping.copied();
+        if body_type.is_dynamic() && (sleeping.is_some() || entry.sleeping.is_some()) {
+            let request = sleeping
+                .filter(|_| type_changed || sleeping != entry.sleeping)
+                .map(|state| state.sleeping);
+            sleeping
+                .unwrap_or_default()
+                .synchronize(&mut self.native.bodies[entry.handle], request);
+        }
+        entry.sleeping = sleeping;
+        input.dynamics.synchronize(
+            &mut self.native,
+            entry.handle,
+            mass_changed,
+            if type_changed {
+                None
+            } else {
+                entry.last_velocity
+            },
+        )
+    }
+
+    pub(super) fn forget_removed_colliders(&mut self) {
+        for handle in self.removed_colliders.drain(..) {
+            self.collider_entities.remove(&handle);
+        }
+    }
+
+    pub(super) fn retire(&mut self, entity: Entity) {
+        self.velocity_kinematics.remove(&entity);
+        if let Some(entry) = self.bodies.remove(&entity) {
+            entry.retire(&mut self.native, &mut self.removed_colliders);
+        }
+        self.errors.remove(&entity);
+    }
+}
+
+impl BodyEntry {
+    fn retire(&self, native: &mut PhysicsWorld, removed_colliders: &mut Vec<ColliderHandle>) {
+        native.remove_body(self.handle);
+        if let Some(collider) = &self.collider {
+            // The step can still emit a stopped event for this collider.
+            removed_colliders.push(collider.handle);
+        }
+    }
+}
+
+struct ColliderSettings {
+    sensor: bool,
+    groups: InteractionGroups,
+    material: PhysicsMaterial3d,
+}
+
+impl ColliderSettings {
+    fn insert(
+        &self,
+        native: &mut PhysicsWorld,
+        entity: Entity,
+        parent: RigidBodyHandle,
+        shape: SharedShape,
+        local_pose: Pose,
+    ) -> ColliderHandle {
+        let pair_types = ActiveCollisionTypes::default()
+            | ActiveCollisionTypes::KINEMATIC_FIXED
+            | ActiveCollisionTypes::KINEMATIC_KINEMATIC;
+        let builder = ColliderBuilder::new(shape)
+            .position(local_pose)
+            .user_data(entity.to_bits().into())
+            .sensor(self.sensor)
+            .collision_groups(self.groups)
+            .friction(self.material.friction)
+            .restitution(self.material.restitution)
+            .active_collision_types(pair_types)
+            .active_events(ActiveEvents::COLLISION_EVENTS | ActiveEvents::CONTACT_FORCE_EVENTS)
+            .contact_force_event_threshold(0.0);
+        native.insert_collider(builder, Some(parent))
+    }
+
+    fn update(&self, colliders: &mut ColliderSet, handle: ColliderHandle) {
+        let collider = &colliders[handle];
+        if collider.is_sensor() != self.sensor
+            || collider.collision_groups() != self.groups
+            || collider.friction() != self.material.friction
+            || collider.restitution() != self.material.restitution
+        {
+            let collider = &mut colliders[handle];
+            collider.set_sensor(self.sensor);
+            collider.set_collision_groups(self.groups);
+            collider.set_friction(self.material.friction);
+            collider.set_restitution(self.material.restitution);
+        }
+    }
+}

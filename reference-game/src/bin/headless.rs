@@ -1,7 +1,13 @@
+#[cfg(not(target_arch = "wasm32"))]
 use std::error::Error;
 
+#[cfg(not(target_arch = "wasm32"))]
 use nara_reference_game::headless::{MAX_ROUNDS, run_stress};
 
+#[cfg(target_arch = "wasm32")]
+fn main() {}
+
+#[cfg(not(target_arch = "wasm32"))]
 fn main() -> Result<(), Box<dyn Error>> {
     let mut arguments = std::env::args().skip(1);
     let rounds = match arguments.next().as_deref() {

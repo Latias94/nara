@@ -1,3 +1,5 @@
+#[cfg(not(target_arch = "wasm32"))]
+use nara::save::{SaveBackend, SaveStore};
 #[cfg(any(test, target_arch = "wasm32"))]
 use nara::save::{SaveCommitReceipt, SaveOperationId};
 use nara::{
@@ -7,7 +9,7 @@ use nara::{
     prelude::{ActionMaps, AudioMixer, GamepadRumble, Resource, World},
     render_wgpu::PostProcess2d,
     render2d::camera::{CameraShake2d, CameraShake2dState},
-    save::SaveError,
+    save::{LoadedSave, SaveError},
     window::{PrimaryWindowId, Window, WindowId, WindowMode},
 };
 
@@ -145,12 +147,12 @@ impl WebSettingsSave {
     fn rebase(&mut self, live: &mut Settings, saved: &mut Settings, latest: Settings) {
         if let Some(intent) = &mut self.intent {
             let mut rebased = intent.clone();
-            merge_web_edits(&mut rebased, saved, &latest);
+            merge_settings_edits(&mut rebased, saved, &latest);
             // Preserve edits made in the UI after the last explicit save.
-            merge_web_edits(live, intent, &rebased);
+            merge_settings_edits(live, intent, &rebased);
             *intent = rebased;
         } else {
-            merge_web_edits(live, saved, &latest);
+            merge_settings_edits(live, saved, &latest);
         }
         self.pending = None;
         *saved = latest;
@@ -171,8 +173,10 @@ fn acknowledge(
     true
 }
 
-fn load_settings(store: &GameSaveStore) -> Result<Settings, SaveError> {
-    match store.load_with_backup::<SettingsSnapshot>(SAVE_SLOT) {
+fn read_settings(
+    loaded: Result<LoadedSave<SettingsSnapshot>, SaveError>,
+) -> Result<Settings, SaveError> {
+    match loaded {
         Ok(loaded) => {
             if loaded.recovered {
                 eprintln!("Night Relay recovered settings from its backup save");
@@ -186,7 +190,7 @@ fn load_settings(store: &GameSaveStore) -> Result<Settings, SaveError> {
 
 pub(super) fn install(world: &mut World, store: Option<GameSaveStore>) -> SystemResult {
     let (store, saved) = match store {
-        Some(store) => match load_settings(&store) {
+        Some(store) => match read_settings(store.load_with_backup(SAVE_SLOT)) {
             Ok(saved) => (Some(store), saved),
             Err(error) => {
                 eprintln!("Night Relay could not load settings: {error}");
@@ -214,7 +218,7 @@ pub(super) fn restore_web(
     store: GameSaveStore,
     after_timeout: bool,
 ) -> Result<(), SaveError> {
-    let latest = load_settings(&store)?;
+    let latest = read_settings(store.load_with_backup(SAVE_SLOT))?;
     let mut live = world.resource::<Settings>().clone();
     {
         let storage = &mut *world.resource_mut::<SettingsStorage>();
@@ -234,16 +238,22 @@ pub(super) fn restore_web(
     Ok(())
 }
 
-#[cfg(any(target_arch = "wasm32", test))]
-fn merge_web_edits(edited: &mut Settings, baseline: &Settings, latest: &Settings) {
+fn merge_settings_edits(edited: &mut Settings, baseline: &Settings, latest: &Settings) {
     macro_rules! merge {
         ($($field:ident),+ $(,)?) => {
             $(if edited.$field == baseline.$field { edited.$field.clone_from(&latest.$field); })+
         };
     }
     merge!(
-        master, sfx, muted, borderless, bloom, shake, rumble, callsign, bindings
+        master, sfx, muted, borderless, bloom, shake, rumble, callsign
     );
+    // Rebinding can swap buttons within a device, so keep each device's bindings together.
+    if edited.bindings.keyboard == baseline.bindings.keyboard {
+        edited.bindings.keyboard = latest.bindings.keyboard;
+    }
+    if edited.bindings.gamepad == baseline.bindings.gamepad {
+        edited.bindings.gamepad = latest.bindings.gamepad;
+    }
 }
 
 pub(super) fn apply(world: &mut World) -> SystemResult {
@@ -341,21 +351,49 @@ pub(super) fn apply(world: &mut World) -> SystemResult {
 
 #[cfg(not(target_arch = "wasm32"))]
 pub(super) fn save(world: &mut World) -> SystemResult {
-    let Some(storage) = world.get_resource::<SettingsStorage>() else {
+    let Some(mut edited) = world.get_resource::<Settings>().cloned() else {
         return Ok(());
     };
+    let Some(mut storage) = world.get_resource_mut::<SettingsStorage>() else {
+        return Ok(());
+    };
+    let storage = &mut *storage;
     let Some(store) = &storage.store else {
         return Ok(());
     };
-    let mut settings = world.resource::<Settings>().clone();
-    settings.normalize(storage.applied.as_ref().unwrap_or(&storage.saved));
-    if settings != storage.saved {
-        if let Err(error) = store.save(SAVE_SLOT, &SettingsSnapshot::from(&settings)) {
-            eprintln!("Night Relay could not save settings: {error}");
-            return Ok(());
-        }
-        world.resource_mut::<SettingsStorage>().saved = settings;
+    edited.normalize(storage.applied.as_ref().unwrap_or(&storage.saved));
+    if let Err(error) = save_desktop_settings(store, &mut storage.saved, &mut edited) {
+        eprintln!("Night Relay could not save settings: {error}");
     }
+    if world.resource::<Settings>() != &edited {
+        world.insert_resource(edited);
+    }
+    Ok(())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn save_desktop_settings<B: SaveBackend>(
+    store: &SaveStore<B>,
+    saved: &mut Settings,
+    edited: &mut Settings,
+) -> Result<(), SaveError> {
+    if edited == saved {
+        return Ok(());
+    }
+    match store.save(SAVE_SLOT, &SettingsSnapshot::from(&*edited)) {
+        Ok(_) => {}
+        Err(SaveError::Conflict { .. }) => {
+            // Loading refreshes the blocking store's CAS baseline, including for tombstones.
+            let latest = read_settings(store.load_with_backup(SAVE_SLOT))?;
+            merge_settings_edits(edited, saved, &latest);
+            *saved = latest;
+            if edited != saved {
+                store.save(SAVE_SLOT, &SettingsSnapshot::from(&*edited))?;
+            }
+        }
+        Err(error) => return Err(error),
+    }
+    saved.clone_from(edited);
     Ok(())
 }
 
@@ -436,7 +474,7 @@ mod persistence_tests {
 
     use nara::{
         prelude::{Component, Schema},
-        save::{SaveBackend, SaveSlotKey, SaveStore},
+        save::{SaveBackend, SaveSlotKey},
         tasks::block_on,
     };
 
@@ -481,7 +519,7 @@ mod persistence_tests {
         live.muted = true;
         queue.request(live.clone(), &saved); // Back in Settings while IndexedDB is loading.
         live.set_callsign("PILOT TWO");
-        startup.complete(load_settings(&store));
+        startup.complete(read_settings(store.load_with_backup(SAVE_SLOT)));
         let (result, after_timeout) = startup.take(deadline * 2).unwrap();
         assert!(after_timeout);
         queue.rebase(&mut live, &mut saved, result.unwrap());
@@ -492,7 +530,10 @@ mod persistence_tests {
         };
         assert_eq!(receipt.revision.incarnation, baseline.revision.incarnation);
         assert_eq!(receipt.revision.revision, baseline.revision.revision + 1);
-        assert_eq!(load_settings(&store).unwrap(), expected);
+        assert_eq!(
+            read_settings(store.load_with_backup(SAVE_SLOT)).unwrap(),
+            expected
+        );
         assert_eq!(
             live,
             Settings {
@@ -521,12 +562,18 @@ mod persistence_tests {
         // Back can save a revert to the original value while the first edit is in flight.
         queue.request(Settings::default(), &saved);
         assert!(submit_to_store(&mut queue, &store).is_none());
-        assert_eq!(load_settings(&store).unwrap(), first_edit);
+        assert_eq!(
+            read_settings(store.load_with_backup(SAVE_SLOT)).unwrap(),
+            first_edit
+        );
         assert!(queue.confirm(&mut saved, first));
         let second = submit_to_store(&mut queue, &store).unwrap();
         assert_ne!(second.operation_id, first.operation_id);
         assert_eq!(second.revision.revision, first.revision.revision + 1);
-        assert_eq!(load_settings(&store).unwrap(), Settings::default());
+        assert_eq!(
+            read_settings(store.load_with_backup(SAVE_SLOT)).unwrap(),
+            Settings::default()
+        );
         assert!(!queue.confirm(&mut saved, first));
         assert_eq!(saved, first_edit);
         assert!(queue.confirm(&mut saved, second));

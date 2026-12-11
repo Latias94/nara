@@ -10,7 +10,10 @@ use crate::{
     scene_vector,
 };
 
-use super::{ContactMessages, PhysicsWorld3d, RapierEvents};
+use super::{
+    PhysicsWorld3d,
+    events::{ContactMessages, RapierEvents},
+};
 
 pub(crate) fn rebase_physics(
     event: Res<WorldOriginRebaseEvent>,
