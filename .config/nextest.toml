@@ -1,0 +1,19 @@
+# Limit concurrent GPU / Vulkan / pixel test processes so 24-core machines do not
+# spawn dozens of simultaneous wgpu/Vulkan devices and overwhelm driver runlists
+# or GPU memory. Pure CPU unit tests continue running at full concurrency.
+
+[test-groups.gpu]
+max-threads = 2
+
+[[profile.default.overrides]]
+filter = """
+  (package(nara_render_3d) & (kind(test) | test(/gpu::/)))
+  | (package(nara_world_3d) & (kind(test) | test(/gpu/)))
+  | (package(nara_render_core) & (binary(renderer) | binary(compute_graph) | binary(offscreen_runner) | binary(shader_post_process) | test(/gpu::/)))
+  | (package(nara_render_2d) & (binary(multimesh_and_canvas_group) | binary(normal_map_lighting) | binary(skeleton2d_and_gpu_particles) | binary(sprite_render) | test(/gpu::/)))
+  | (package(nara_ui) & test(/overlay::/))
+  | (package(nara_editor_gizmo) & test(/native_tests/))
+  | (package(nara) & (binary(scene_physics) | binary(ordered_hierarchy) | test(/gpu/)))
+  | test(/pixel/)
+"""
+test-group = "gpu"
