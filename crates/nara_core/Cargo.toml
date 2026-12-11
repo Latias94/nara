@@ -13,7 +13,7 @@ serde = { workspace = true, optional = true }
 thiserror.workspace = true
 
 [target.'cfg(any(unix, windows))'.dependencies]
-tempfile = "3.27"
+tempfile.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 libc = { workspace = true, optional = true }

@@ -179,9 +179,9 @@ pub(super) fn read_dir(directory: &File) -> io::Result<Vec<SourceDirectoryEntry>
                 buffer.0.as_mut_ptr().cast(),
                 buffer.0.len() as u32,
                 FileDirectoryInformation,
-                false,
+                0,
                 ptr::null(),
-                restart,
+                u8::from(restart),
             )
         };
         if status == STATUS_NO_MORE_FILES || (restart && status == STATUS_NO_SUCH_FILE) {

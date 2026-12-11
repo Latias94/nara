@@ -586,7 +586,6 @@ fn sampler_descriptor(sampler: Option<&Sampler>) -> Result<SamplerDescriptor, &'
         TextureAddressMode::MirroredRepeat => Ok(AddressMode::MirrorRepeat),
         TextureAddressMode::Decal => Err("Decal addressing (MTL -clamp on) is unsupported"),
         TextureAddressMode::ClampToBorder => Err("ClampToBorder addressing is unsupported"),
-        _ => Err("unsupported address mode"),
     };
     let mipmap_filter = match sampler.mipmap {
         MipmapFilter::None => MipmapFilterMode::BaseOnly,

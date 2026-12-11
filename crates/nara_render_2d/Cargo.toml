@@ -35,7 +35,7 @@ uuid.workspace = true
 
 [target.'cfg(any(unix, windows))'.dev-dependencies]
 nara_asset = { workspace = true, features = ["hot-reload"] }
-tempfile = "3.27"
+tempfile.workspace = true
 
 [features]
 default = []
