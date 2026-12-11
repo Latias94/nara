@@ -2598,6 +2598,7 @@ dependencies = [
  "send_wrapper",
  "thiserror 2.0.21",
  "web-sys",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]
