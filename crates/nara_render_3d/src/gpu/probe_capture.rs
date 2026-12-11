@@ -195,7 +195,7 @@ impl Gpu3dPass {
             .wind_noise
             .as_ref()
             .expect("3D wind texture initialized")
-            .view(self.wind, time_seconds);
+            .view(self.wind, self.wind_authored, time_seconds);
         gpu.lightmaps.prepare(
             context,
             &mut self.scene.instances,

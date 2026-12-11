@@ -290,7 +290,12 @@ impl Gpu3dPass {
             );
         let shared_textures = shared_plan.textures(pass, scratch_count)?;
         let feature_base = FeatureViewBase {
-            wind: (self.wind, temporal.time_seconds, wind_noise),
+            wind: (
+                self.wind,
+                self.wind_authored,
+                temporal.time_seconds,
+                wind_noise,
+            ),
             cloud_shadow,
             shared: &shared_textures,
             froxel_range: shared_plan.fog_range,
@@ -541,7 +546,7 @@ impl Gpu3dPass {
                 (
                     instances,
                     &mut gpu.geometry,
-                    wind_noise.view(self.wind, temporal.time_seconds),
+                    wind_noise.view(self.wind, self.wind_authored, temporal.time_seconds),
                     |view: &ExtractedView| {
                         self.csm_views.contains(&view.id)
                             || feature_csm_requested(

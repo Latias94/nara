@@ -138,6 +138,7 @@ pub(crate) struct VfxQueries {
 pub struct Gpu3dPass {
     frame: u64,
     wind: crate::WorldWind3d,
+    wind_authored: bool,
     wind_noise: Option<crate::wind::WindNoise>,
     extraction_started: bool,
     batch_extracted: bool,
@@ -431,7 +432,7 @@ impl DeviceData {
 
 #[derive(Clone, Copy)]
 pub(super) struct FeatureViewBase<'a> {
-    wind: (crate::WorldWind3d, f32, &'a crate::wind::WindNoise),
+    wind: (crate::WorldWind3d, bool, f32, &'a crate::wind::WindNoise),
     cloud_shadow: Option<crate::CloudShadowProjection>,
     shared: &'a [crate::render_feature::SharedTexture<'a>],
     froxel_range: [f32; 4],
@@ -486,7 +487,7 @@ impl<'a> FeatureViewBase<'a> {
             scene_lighting_group: None,
             light_cookies: None,
             lighting: self.lighting,
-            wind: self.wind.2.view(self.wind.0, self.wind.1),
+            wind: self.wind.3.view(self.wind.0, self.wind.1, self.wind.2),
             cloud_shadow: self.cloud_shadow,
             shared: self.shared,
             opaque_scene_color_residency: None,

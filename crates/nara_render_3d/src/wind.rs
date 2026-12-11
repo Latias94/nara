@@ -18,6 +18,8 @@ pub(crate) fn vertex_wind_phase([x, _, z]: [f64; 3], params: WorldWind3d, time: 
 #[derive(Clone, Debug)]
 pub struct WorldWind3dView<'a> {
     pub params: WorldWind3d,
+    /// True when the world provides an authored [`WorldWind3d`] component or [`WorldWindState3d`].
+    pub authored: bool,
     pub time_seconds: f32,
     /// RGBA8 UNORM channels contain rolling gust, fine gust, and XZ curl.
     /// Use a linear repeat sampler and decode each channel with `value * 2 - 1`.
@@ -60,9 +62,15 @@ impl WindNoise {
         }
     }
 
-    pub(crate) fn view(&self, params: WorldWind3d, time_seconds: f32) -> WorldWind3dView<'_> {
+    pub(crate) fn view(
+        &self,
+        params: WorldWind3d,
+        authored: bool,
+        time_seconds: f32,
+    ) -> WorldWind3dView<'_> {
         WorldWind3dView {
             params,
+            authored,
             time_seconds,
             noise: &self.view,
             noise_residency: Arc::downgrade(&self.residency),

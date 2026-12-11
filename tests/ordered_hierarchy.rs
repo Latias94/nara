@@ -63,7 +63,7 @@ template Hud {
         inset-top: 8px
         width: 24px
         height: 24px
-        overflow: "clip"
+        clip-children: true
         box { position: "absolute"; inset-left: 0px; inset-top: 0px; width: 32px; height: 32px; bg: #ff000080 }
         box { position: "absolute"; inset-left: 8px; inset-top: 8px; width: 32px; height: 32px; bg: #00ff0080; radius: 6px }
         sprite { position: "absolute"; inset-left: 2px; inset-top: 12px; width: 4px; height: 20px; texture: "atlas.png" }

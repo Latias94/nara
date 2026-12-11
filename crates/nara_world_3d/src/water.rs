@@ -318,7 +318,7 @@ impl RenderFeature3d for WaterFeature3d {
                 WaterWaveModel::Gerstner => None,
                 WaterWaveModel::FftSpectrum(config) => {
                     let config = config.sanitized();
-                    Some(if water.use_world_wind {
+                    Some(if water.use_world_wind && view.wind.authored {
                         config.with_world_wind(view.wind.params, surface.local_from_world)
                     } else {
                         config
@@ -330,7 +330,7 @@ impl RenderFeature3d for WaterFeature3d {
             });
             let drift = if let Some(config) = spectrum {
                 config.wind_direction * config.wind_speed
-            } else if water.use_world_wind {
+            } else if water.use_world_wind && view.wind.authored {
                 let wind = OceanSpectrumConfig::default()
                     .with_world_wind(view.wind.params, surface.local_from_world);
                 wind.wind_direction * wind.wind_speed

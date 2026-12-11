@@ -168,6 +168,7 @@ fn spotlight_unlit_overlap_and_trail_render_in_painter_order() {
     ));
     let trail = Trail2d {
         lifetime: 0.9,
+        min_vertex_distance: 0.05,
         width_start: 0.85,
         width_end: 0.05,
         color_start: Color::rgb(1.0, 0.55, 0.15),

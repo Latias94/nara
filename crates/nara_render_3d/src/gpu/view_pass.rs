@@ -185,9 +185,9 @@ impl Gpu3dPass {
         self.uploaded = None;
         self.selected_for_target = false;
         self.shared_plans.get_mut().clear();
-        self.wind = crate::WorldWind3d::from_world(world)
-            .unwrap_or_default()
-            .sanitized();
+        let authored_wind = crate::WorldWind3d::from_world(world);
+        self.wind_authored = authored_wind.is_some();
+        self.wind = authored_wind.unwrap_or_default().sanitized();
         self.csm_views.clear();
         self.normal_views.clear();
         let mut outlines = false;
