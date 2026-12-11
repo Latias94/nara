@@ -11,7 +11,8 @@ use std::{
     time::Duration,
 };
 
-use serde::Serialize;
+use nara_core::AssetId;
+use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::{
@@ -110,8 +111,8 @@ enum BudgetError {
     HelperUntrusted,
     #[error("could not run budget probe: {0}")]
     HelperIo(#[source] io::Error),
-    #[error("budget probe exited with {0}")]
-    HelperFailed(ExitStatus),
+    #[error("budget probe exited with {status}{detail}")]
+    HelperFailed { status: ExitStatus, detail: String },
     #[error("budget probe exceeded its {} second time limit", PROBE_TIMEOUT.as_secs())]
     HelperTimeout,
     #[error("Verification was interrupted")]
@@ -131,7 +132,8 @@ impl BudgetError {
             Self::TraceInvalid(_) => "nara.verify.budget_trace_invalid",
             Self::SourceMissing => "nara.verify.budget_source_missing",
             Self::HelperUntrusted => "nara.verify.helper_untrusted",
-            Self::HelperIo(_) | Self::HelperFailed(_) => "nara.verify.budget_helper_failed",
+            Self::HelperIo(_) => "nara.verify.budget_helper_io",
+            Self::HelperFailed { .. } => "nara.verify.budget_helper_failed",
             Self::HelperTimeout => "nara.verify.budget_helper_timeout",
             Self::Interrupted => "nara.verify.interrupted",
             Self::TraceWrite(_) => "nara.verify.budget_trace_write",
@@ -151,12 +153,14 @@ pub(super) fn prepare_trace(
         return Ok(None);
     };
     let manifest = project.join("nara.toml");
+    let archive = project.join(".nara/game.npak");
     budget
         .trace_out
         .as_deref()
         .map(|path| {
             TraceDestination::open(
                 path,
+                &archive,
                 [
                     Some(manifest.as_path()),
                     budget.config_file.as_deref(),
@@ -182,8 +186,8 @@ pub(super) fn run(
     let Some(budget) = &options.budget else {
         return;
     };
-    let defaults = match read_manifest_config(project) {
-        Ok(manifest) => manifest.verify.and_then(|verify| verify.budget),
+    let manifest = match read_manifest_config(project) {
+        Ok(manifest) => Some(manifest),
         Err(ProjectCheckError::Read { source, .. })
             if budget.report_file.is_some()
                 && source.kind() == io::ErrorKind::NotFound
@@ -196,7 +200,12 @@ pub(super) fn run(
             return;
         }
     };
-    let limits = match resolve_limits(defaults.unwrap_or_default(), budget) {
+    let defaults = manifest
+        .as_ref()
+        .and_then(|manifest| manifest.verify.as_ref())
+        .and_then(|verify| verify.budget.clone())
+        .unwrap_or_default();
+    let limits = match resolve_limits(defaults, budget) {
         Ok(limits) => limits,
         Err(error) => {
             report.tool_failure(error.diagnostic(budget.config_file.as_deref()));
@@ -212,7 +221,36 @@ pub(super) fn run(
             return;
         }
     };
-    let mut evidence = match load_evidence(project, budget, options, stop, output) {
+    let scene = if let Some(manifest) = &manifest
+        && budget.report_file.is_none()
+        && options.helper.is_some()
+        && options.trust == ProjectTrust::Trusted
+    {
+        let mut diagnostics = Vec::new();
+        let selection = crate::workflow::inspect::resolve_shot_scene(
+            project,
+            manifest,
+            options.scene.as_deref(),
+            &mut diagnostics,
+        );
+        let valid = crate::workflow::diagnostics::diagnostics_ok(&diagnostics);
+        report.diagnostics.extend(diagnostics);
+        match selection {
+            Ok(scene) if valid => Some(scene),
+            Ok(_) => {
+                report.tool_error = true;
+                return;
+            }
+            Err(error) => {
+                report.tool_error = true;
+                report.diagnostics.extend_from_slice(error.diagnostics());
+                return;
+            }
+        }
+    } else {
+        None
+    };
+    let mut evidence = match load_evidence(project, budget, options, scene, stop, output) {
         Ok(evidence) => evidence,
         Err(error) => {
             let path = if matches!(error, BudgetError::Interrupted) {
@@ -224,6 +262,7 @@ pub(super) fn run(
             return;
         }
     };
+    report.diagnostics.append(&mut evidence.diagnostics);
     let result = evaluate(&mut evidence, &limits);
     for check in result.checks.iter().filter(|check| !check.ok) {
         let mut diagnostic = match check.observed {
@@ -322,13 +361,14 @@ fn load_evidence(
     project: &Path,
     budget: &BudgetOptions,
     options: &VerifyOptions,
+    scene: Option<AssetId>,
     stop: &mut impl FnMut() -> bool,
     output: &mut impl FnMut(OutputLine),
 ) -> Result<BudgetEvidence, BudgetError> {
     let bytes = if let Some(path) = &budget.report_file {
         read_limited(path, MAX_REPORT_BYTES).map_err(BudgetError::ReportRead)?
     } else {
-        run_probe(project, options, stop, output)?
+        run_probe(project, options, scene, stop, output)?
     };
     BudgetEvidence::parse(bytes)
 }
@@ -336,6 +376,7 @@ fn load_evidence(
 fn run_probe(
     project: &Path,
     options: &VerifyOptions,
+    scene: Option<AssetId>,
     stop: &mut impl FnMut() -> bool,
     output: &mut impl FnMut(OutputLine),
 ) -> Result<Vec<u8>, BudgetError> {
@@ -349,8 +390,8 @@ fn run_probe(
     let helper = helper.canonicalize().map_err(BudgetError::HelperIo)?;
     let project = path::absolute(project).map_err(BudgetError::HelperIo)?;
     let mut arguments: Vec<OsString> = vec!["--budget".into(), "--json".into()];
-    if let Some(scene) = &options.scene {
-        arguments.extend(["--scene".into(), scene.into()]);
+    if let Some(scene) = scene {
+        arguments.extend(["--scene".into(), scene.to_string().into()]);
     }
 
     let capture = capture_stdout_with_timeout(
@@ -373,7 +414,18 @@ fn run_probe(
         }
     })?;
     if !status.success() {
-        return Err(BudgetError::HelperFailed(status));
+        #[derive(Deserialize)]
+        struct FailureReport {
+            schema_version: u32,
+            ok: bool,
+            diagnostics: Vec<Diagnostic>,
+        }
+        let detail = serde_json::from_slice::<FailureReport>(&bytes)
+            .ok()
+            .filter(|report| report.schema_version == 1 && !report.ok)
+            .and_then(|report| report.diagnostics.into_iter().next())
+            .map_or_else(String::new, |entry| format!(": {}", entry.message));
+        return Err(BudgetError::HelperFailed { status, detail });
     }
     Ok(bytes)
 }

@@ -181,6 +181,30 @@ struct AuthoredColumn<'a> {
     default: Option<&'a RawValue>,
 }
 
+impl AuthoredColumn<'_> {
+    fn into_definition(self) -> Result<TableColumnDef, DataTableSourceError> {
+        let default = self
+            .default
+            .map(|value| TableCellValue::from_ron(value, &self.name, self.kind, None))
+            .transpose()?;
+        Ok(TableColumnDef {
+            name: self.name,
+            kind: self.kind,
+            required: self.required,
+            indexed: self.indexed,
+            default,
+        })
+    }
+}
+
+impl<'de> Deserialize<'de> for TableColumnDef {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        AuthoredColumn::deserialize(deserializer)?
+            .into_definition()
+            .map_err(serde::de::Error::custom)
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(transparent)]
 struct AuthoredRow<'a>(
@@ -256,19 +280,7 @@ impl DataTableSource {
         let columns = doc
             .columns
             .into_iter()
-            .map(|column| {
-                let default = column
-                    .default
-                    .map(|value| TableCellValue::from_ron(value, &column.name, column.kind, None))
-                    .transpose()?;
-                Ok::<_, DataTableSourceError>(TableColumnDef {
-                    name: column.name,
-                    kind: column.kind,
-                    required: column.required,
-                    indexed: column.indexed,
-                    default,
-                })
-            })
+            .map(AuthoredColumn::into_definition)
             .collect::<Result<Vec<_>, _>>()?;
         Self::from_rows(
             doc.table_id,

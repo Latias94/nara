@@ -277,18 +277,17 @@ impl<'a> TableRowRef<'a> {
     pub fn to_component_value(self) -> ComponentValue {
         ComponentValue::map(
             self.fields()
-                .map(|(name, value)| (name.to_owned(), value.clone())),
+                .map(|(column, value)| (column.name.clone(), value.clone())),
         )
     }
 
-    pub(super) fn fields(self) -> impl Iterator<Item = (&'a str, &'a ComponentValue)> {
-        self.schema
-            .positions
-            .iter()
-            .filter_map(move |(name, &index)| {
-                self.schema
-                    .resolve_cell(self.cells, index)
-                    .map(|value| (name.as_str(), value))
-            })
+    pub(super) fn fields(
+        self,
+    ) -> impl Iterator<Item = (&'a TableColumnSchema, &'a ComponentValue)> {
+        self.schema.positions.values().filter_map(move |&index| {
+            self.schema
+                .resolve_cell(self.cells, index)
+                .map(|value| (&self.schema.columns[index], value))
+        })
     }
 }

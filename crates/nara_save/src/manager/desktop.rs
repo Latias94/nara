@@ -51,6 +51,11 @@ impl<T: Schema + Clone, B: SaveBackend> DesktopSaveSlot<T, B> {
         self.session.view.snapshot.as_deref()
     }
 
+    /// Shares the snapshot so consumers can compare its identity across polls.
+    pub fn shared_snapshot(&self) -> Option<std::sync::Arc<T>> {
+        self.session.view.snapshot.clone()
+    }
+
     /// The last confirmed write from this manager, if any.
     pub fn last_receipt(&self) -> Option<SaveCommitReceipt> {
         self.session.view.receipt

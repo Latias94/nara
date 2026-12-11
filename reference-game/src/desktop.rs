@@ -227,7 +227,7 @@ fn install_source_at(
     let project = SourceProject::new(app)?;
     let assets = open_development_assets(root, &project)?;
     let authored = snapshot
-        .map(|_| RuntimeAssetSource::from_project_dir(root, "assets"))
+        .map(|_| crate::open_authored_assets(root))
         .transpose()?;
     let document = snapshot
         .zip(authored.as_ref())
@@ -275,13 +275,17 @@ fn open_development_assets(
     root: &Path,
     project: &crate::arena::source::SourceProject,
 ) -> Result<RuntimeAssetSource, Box<dyn Error>> {
+    let paths = nara_project::workflow::read_project_paths(root)?;
     let importers = nara_project::workflow::project_preview_importers(project.schemas())?;
-    Ok(RuntimeAssetSource::from_project_dir_with_importers(
-        root,
-        "assets",
-        importers,
-        "development",
-    )?)
+    Ok(
+        RuntimeAssetSource::from_project_dir_with_importers_and_scan_options(
+            root,
+            &paths.assets,
+            importers,
+            "development",
+            nara_project::workflow::asset_scan_options(&paths),
+        )?,
+    )
 }
 
 fn desktop_app(

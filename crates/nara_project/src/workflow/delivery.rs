@@ -72,7 +72,8 @@ pub(crate) fn verify_bake_archive(
 struct CookPolicy {
     trust: ProjectTrust,
     scan: AssetScanMode,
-    publish_caches: bool,
+    use_import_cache: bool,
+    publish_schema: bool,
 }
 
 impl From<ProjectTrust> for CookPolicy {
@@ -84,7 +85,8 @@ impl From<ProjectTrust> for CookPolicy {
         Self {
             trust,
             scan,
-            publish_caches: true,
+            use_import_cache: true,
+            publish_schema: true,
         }
     }
 }
@@ -191,6 +193,15 @@ pub enum DeliveryError {
     ExportInterrupted,
     #[error("the export directory already exists: {}", .0.display())]
     DestinationExists(PathBuf),
+    #[error(
+        "Web BOOT needs {bytes} resident bytes, exceeding the {limit}-byte budget by {excess} bytes. Largest products: {largest}. Move nonessential assets out of BOOT or reduce their cooked sizes"
+    )]
+    WebBootBudget {
+        bytes: u64,
+        limit: u64,
+        excess: u64,
+        largest: String,
+    },
     #[error(
         "the exported game must have a filename distinct from {GAME_ARCHIVE}, {PSO_MANIFEST}, and {PSO_MANIFEST_COOKED}"
     )]
@@ -385,7 +396,8 @@ pub(super) fn cook_capture_archive(
         CookPolicy {
             trust,
             scan: AssetScanMode::ReadOnly,
-            publish_caches: false,
+            use_import_cache: false,
+            publish_schema: false,
         },
         default_importers()?,
         &mut stop,
@@ -536,7 +548,7 @@ pub fn export_project_for_target_with_importers(
         &manifest,
         target,
         CookPolicy {
-            publish_caches: !force,
+            use_import_cache: !force,
             ..trust.into()
         },
         importers,
@@ -545,6 +557,17 @@ pub fn export_project_for_target_with_importers(
     )?;
     let roots = cooker.resolve_roots(profile)?;
     let pack = cooker.build_pack(&roots.scenes, &roots.assets, &mut stop)?;
+    let web_packs = if target == ExportTarget::Web {
+        Some(segments::export_web(
+            &pack,
+            &roots.scenes,
+            &roots.boot_assets,
+            temporary.path(),
+            &mut stop,
+        )?)
+    } else {
+        None
+    };
     let artifacts = tempfile::tempdir_in(&parent)?;
     let request = BuildRequest {
         artifact_directory: Some(artifacts.path()),
@@ -599,14 +622,7 @@ pub fn export_project_for_target_with_importers(
             (GAME_ARCHIVE, write_archive(&pack, &boot, &archive)?, None)
         }
         ExportTarget::Web => {
-            let packs = segments::export_web(
-                &pack,
-                &roots.scenes,
-                &roots.boot_assets,
-                temporary.path(),
-                &mut stop,
-            )?;
-            let segmented = packs.report(&output);
+            let segmented = web_packs.expect("staged Web packs").report(&output);
             (ASSET_BUILD_MANIFEST, segmented.bytes, Some(segmented))
         }
     };
@@ -710,7 +726,7 @@ fn load_schemas(
             artifact_directory: Some(artifacts.path()),
             ..BuildRequest::new(project, package.name(), SCHEMA_BINARY)
         };
-        return if policy.publish_caches {
+        return if policy.publish_schema {
             Ok(refresh_at(&request, policy.trust, &cache(), stop, emit)?)
         } else {
             Ok(produce_schema(&request, policy.trust, stop, emit)?.catalog)

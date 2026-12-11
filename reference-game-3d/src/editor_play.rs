@@ -3,8 +3,8 @@ use std::path::{self, Path, PathBuf};
 use nara::{
     app::App,
     asset::{
-        AssetPathScope, AssetProductRef, AssetScanMode, AssetSourcePath, ImportContext,
-        ImporterRegistry, NpakEntryKind, ProjectAssetDatabase, RuntimeAssetSource,
+        AssetPathScope, AssetProductRef, AssetScanMode, AssetScanOptions, AssetSourcePath,
+        ImportContext, ImporterRegistry, NpakEntryKind, ProjectAssetDatabase, RuntimeAssetSource,
         source::ProjectAssetSource,
     },
     audio::register_audio_importer,
@@ -23,6 +23,7 @@ use nara::{
     winit::supervised::{SupervisedPlayHooks, run_supervised_play},
 };
 use nara_asset::{cook::register_png_importer, register_raw_importer};
+use nara_project::{ProjectManifest, ProjectPaths};
 
 use crate::{GameResult, drone::VAULT_NAV, simulation::VAULT_SCENE};
 
@@ -62,7 +63,7 @@ pub(super) fn project_root(snapshot: &Path, archive: Option<&Path>) -> GameResul
     let current = std::env::current_dir().ok();
     find_project_root(configured.as_deref(), &snapshot, current.as_deref(), archive.as_deref())
         .ok_or_else(|| {
-            "could not find a Relay Vault project with nara.toml and assets/vault.nav.ron; set NARA_PROJECT_ROOT"
+            "could not find a Relay Vault project with nara.toml and a registered asset directory containing vault.nav.ron; set NARA_PROJECT_ROOT"
                 .into()
         })
 }
@@ -85,7 +86,9 @@ fn find_project_root(
                 .flat_map(|path| path.ancestors().skip(1)),
         )
         .filter(|root| !root.as_os_str().is_empty())
-        .find(|root| root.join("nara.toml").is_file() && root.join("assets").join(RECIPE).is_file())
+        .find(|root| {
+            read_paths(root).is_ok_and(|paths| root.join(paths.assets).join(RECIPE).is_file())
+        })
         .map(Path::to_path_buf)
 }
 
@@ -112,12 +115,14 @@ pub(super) fn mount_snapshot_with_identity(
     let scene = SceneDocument::read_with(snapshot, schemas.components())?;
     let document = scene.id;
     let nav_id: AssetId = VAULT_NAV.parse()?;
-    let root = AssetSourcePath::new("assets")?;
+    let paths = read_paths(project)?;
+    let root = AssetSourcePath::new(paths.assets.as_str())?;
     let directory = DirAssetSource::new(project)?;
-    let database = ProjectAssetDatabase::scan(
+    let database = ProjectAssetDatabase::scan_with_options(
         project,
         std::slice::from_ref(&root),
         AssetScanMode::ReadOnly,
+        &scan_options(&paths),
     )?;
     let recipe_meta = database
         .record_for_stable_id(nav_id.into())
@@ -164,11 +169,21 @@ pub(super) fn mount_snapshot_with_identity(
                 .map_err(|error| format!("could not open {}: {error}", path.display()))
         })
         .transpose()?;
-    let project = open_project_assets(project)?;
+    let project = open_project_assets(project, &paths)?;
     Ok((project.with_product_overrides(overrides, archive), document))
 }
 
-fn open_project_assets(project: &Path) -> GameResult<RuntimeAssetSource> {
+fn read_paths(project: &Path) -> GameResult<ProjectPaths> {
+    Ok(ProjectManifest::parse_toml(&std::fs::read_to_string(project.join("nara.toml"))?)?.paths)
+}
+
+fn scan_options(paths: &ProjectPaths) -> AssetScanOptions {
+    AssetScanOptions {
+        ignore_patterns: paths.ignore.clone(),
+    }
+}
+
+fn open_project_assets(project: &Path, paths: &ProjectPaths) -> GameResult<RuntimeAssetSource> {
     let mut importers = ImporterRegistry::new();
     nara_import_baozi::register(&mut importers)?;
     register_png_importer(&mut importers)?;
@@ -178,8 +193,11 @@ fn open_project_assets(project: &Path) -> GameResult<RuntimeAssetSource> {
     nara::ui::authoring::register_fret_importers(&mut importers)?;
     register_raw_importer(&mut importers)?;
     Ok(
-        RuntimeAssetSource::from_project_dir_with_importers_and_cache(
-            project, "assets", importers,
+        RuntimeAssetSource::from_project_dir_with_cache_and_scan_options(
+            project,
+            &paths.assets,
+            importers,
+            scan_options(paths),
         )?,
     )
 }
@@ -202,7 +220,7 @@ mod tests {
         let configured = root.join("configured-project");
         for project in [&fallback, &archive_root, &snapshot_root, &configured] {
             fs::create_dir_all(project.join("assets"))?;
-            fs::write(project.join("nara.toml"), [])?;
+            fs::write(project.join("nara.toml"), include_str!("../nara.toml"))?;
             fs::write(project.join("assets").join(RECIPE), [])?;
         }
         let archive = archive_root.join(".nara/game.npak");
@@ -276,7 +294,7 @@ mod tests {
                 r#"AssetMeta(id: "{POST_ID}", importer: "nara.post-process-shader", settings: ())"#
             ),
         )?;
-        let source = open_project_assets(temporary.path())?;
+        let source = open_project_assets(temporary.path(), &ProjectPaths::default())?;
         let loaded = nara::asset::prepare_asset(
             &source,
             POST_ID.parse()?,

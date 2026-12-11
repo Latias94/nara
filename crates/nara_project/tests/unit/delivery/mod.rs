@@ -1303,8 +1303,26 @@ fn packages_only_flattened_dependencies_and_caches_each_input_cut() {
         moved_pack.resolve_path(&path("renamed.png")),
         Some(PNG.parse().unwrap())
     );
+    assert_eq!(moved_pack.resolve_path(&path("effect.2d.wgsl")), None);
+    assert_eq!(
+        moved_pack.resolve_path(&path("renamed.2d.wgsl")),
+        Some(SHADER.parse().unwrap())
+    );
+    let keys = |archive: &NpakArchive| {
+        archive
+            .entries()
+            .iter()
+            .map(|entry| entry.reference())
+            .collect::<std::collections::BTreeSet<_>>()
+    };
+    assert_eq!(keys(&pack), keys(&moved_pack));
     for entry in pack.entries() {
         let key = entry.reference();
+        let moved = moved_pack.entry_product(key).unwrap();
+        assert_eq!(
+            (entry.kind, entry.compression),
+            (moved.kind, moved.compression)
+        );
         assert_eq!(
             moved_pack.read_product(key).unwrap(),
             pack.read_product(key).unwrap()

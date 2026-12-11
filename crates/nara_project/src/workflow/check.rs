@@ -5,7 +5,7 @@ use std::{
 
 use nara_asset::{
     AssetPathScope, AssetScanError, AssetScanMode, AssetScanOptions, AssetSourcePath,
-    ProjectAssetDatabase, source::SourceDirectory,
+    NpakEntryKind, ProjectAssetDatabase, StableAssetId, source::SourceDirectory,
 };
 use nara_core::{AssetId, vfs::DirAssetSource};
 use serde::Deserialize;
@@ -45,6 +45,16 @@ pub enum ProjectCheckError {
     UnknownDeliveryAsset {
         field: &'static str,
         reference: DeliveryAsset,
+    },
+    #[error(
+        "[delivery] {field} path '{path}' matches the project-relative asset ({root_id}) and '{scoped_path}' ({scoped_id}). Use the intended UUID"
+    )]
+    AmbiguousDeliveryPath {
+        field: &'static str,
+        path: AssetSourcePath,
+        root_id: StableAssetId,
+        scoped_path: AssetSourcePath,
+        scoped_id: StableAssetId,
     },
     #[cfg(not(feature = "baozi-importer"))]
     #[error(
@@ -130,6 +140,10 @@ pub fn check_project_with_options(
         &root,
         &database,
     )?);
+    diagnostics.extend(super::inspect::check_tabular_sources(
+        project_dir,
+        &database,
+    )?);
     if let Some(profile) = manifest.delivery {
         let scope = AssetPathScope::under(root);
         for (field, assets) in [
@@ -138,16 +152,35 @@ pub fn check_project_with_options(
             ("boot_assets", profile.boot_assets),
         ] {
             diagnostics.extend(assets.iter().filter_map(|asset| {
-                resolve_delivery_asset(&database, &scope, field, asset)
-                    .err()
-                    .map(|error| Diagnostic::from(&error))
+                let id = match resolve_delivery_asset(&database, &scope, field, asset) {
+                    Ok(id) => id,
+                    Err(error) => return Some(Diagnostic::from(&error)),
+                };
+                if field != "scenes" {
+                    return None;
+                }
+                let record = database.record_for_stable_id(id.into())?;
+                let importer = record.meta()?.importer();
+                let kind = nara_asset::authoring_importer_primary_kind(importer);
+                let no_scene = importer == nara_asset::SHADER_LIB_IMPORTER
+                    || kind.is_some_and(|kind| kind != NpakEntryKind::Scene)
+                    || super::tabular::TabularFormat::for_importer(importer).is_some();
+                no_scene.then(|| {
+                    let mut diagnostic = Diagnostic::error(
+                        "nara.manifest.wrong_scene_kind", "manifest",
+                        format!("[delivery] scenes expects a Scene product, but '{asset}' uses importer '{importer}'"),
+                    ).at_path(record.path().to_string());
+                    diagnostic.asset_id = Some(id);
+                    diagnostic
+                })
             }));
         }
     }
     Ok(diagnostics)
 }
 
-pub(super) fn asset_scan_options(paths: &ProjectPaths) -> AssetScanOptions {
+/// The scan policy shared by project tooling and authored runtime mounts.
+pub fn asset_scan_options(paths: &ProjectPaths) -> AssetScanOptions {
     AssetScanOptions {
         ignore_patterns: paths.ignore.clone(),
     }
@@ -161,9 +194,24 @@ pub(super) fn resolve_delivery_asset(
 ) -> Result<AssetId, ProjectCheckError> {
     let record = match asset {
         DeliveryAsset::Id(id) => database.record_for_stable_id((*id).into()),
-        DeliveryAsset::Path(path) => database
-            .record_for_path(path)
-            .or_else(|| database.record_for_path(&scope.prefix()?.joined(path))),
+        DeliveryAsset::Path(path) => {
+            let root = database.record_for_path(path);
+            let scoped = scope
+                .prefix()
+                .and_then(|prefix| database.record_for_path(&prefix.joined(path)));
+            if let (Some(root), Some(scoped)) = (root, scoped)
+                && root.stable_id() != scoped.stable_id()
+            {
+                return Err(ProjectCheckError::AmbiguousDeliveryPath {
+                    field,
+                    path: path.clone(),
+                    root_id: root.stable_id(),
+                    scoped_path: scoped.path().clone(),
+                    scoped_id: scoped.stable_id(),
+                });
+            }
+            root.or(scoped)
+        }
     };
     record
         .and_then(|record| record.stable_id().try_into().ok())
@@ -177,6 +225,11 @@ pub(super) fn read_manifest_config(
     project_dir: &Path,
 ) -> Result<ProjectManifest, ProjectCheckError> {
     read_manifest(project_dir, "nara.toml")
+}
+
+/// Reads project paths without resolving delivery assets.
+pub fn read_project_paths(project_dir: &Path) -> Result<ProjectPaths, ProjectCheckError> {
+    Ok(read_manifest_config(project_dir)?.paths)
 }
 
 /// Reads `nara.toml` and resolves delivery paths to stable IDs through the asset database.
@@ -237,13 +290,18 @@ fn resolve_manifest_delivery(
                     None => {
                         let root = AssetSourcePath::new(paths.assets.as_str())
                             .map_err(|_| ProjectCheckError::AssetDirectory(paths.assets.clone()))?;
-                        let database = ProjectAssetDatabase::scan_with_options(
-                            project,
+                        let directory =
+                            DirAssetSource::new(project).map_err(|source| AssetScanError::Io {
+                                operation: "open project directory",
+                                path: project.to_owned(),
+                                source,
+                            })?;
+                        let scan = ProjectAssetDatabase::scan_read_only_with_options(
+                            &directory,
                             std::slice::from_ref(&root),
-                            AssetScanMode::ReadOnly,
                             &asset_scan_options(paths),
                         )?;
-                        index.insert((database, AssetPathScope::under(root)))
+                        index.insert((scan.database, AssetPathScope::under(root)))
                     }
                 };
                 resolve_delivery_asset(database, scope, field, &value)

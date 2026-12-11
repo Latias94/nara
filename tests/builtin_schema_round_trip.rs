@@ -66,8 +66,6 @@ fn app() -> App {
     app.add_plugins(DefaultPlugins::headless()).unwrap();
     app.add_plugins((
         RenderPlugin::default(),
-        Camera2dPlugin,
-        CameraRig2dPlugin,
         nara::render_core::image::ImagePreparePlugin,
         SpriteRenderPlugin,
     ))

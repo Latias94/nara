@@ -8,7 +8,7 @@ Capture a cooked Nara scene to PNG without opening a window.
 Usage: nara-shot --archive <path.npak> --out <image.png> [options]
        nara-shot --budget --json [--archive <path.npak>] [--scene <path|uuid>] [options]
   --budget                          Sample offscreen runtime budgets after warmup.
-                                    Uses .nara/game.npak by default. --frames sets sample count.
+                                    Uses .nara/game.npak and 20 samples by default. --frames overrides.
   --scene <uuid|archive-path>       Select a scene. Omit for a single-scene archive.
   --width <px> --height <px>        Target dimensions (default 1280 x 720).
   --steps <n> --frames <n>          Fixed steps and render frames (default 1 each).
@@ -105,6 +105,9 @@ pub fn parse(arguments: Vec<OsString>) -> Result<Command, String> {
             }
             _ => settings.parse_option(&flag, &mut arguments)?,
         }
+    }
+    if budget && !seen.contains("--frames") {
+        settings.frames = 20;
     }
     settings.validate()?;
     if budget {

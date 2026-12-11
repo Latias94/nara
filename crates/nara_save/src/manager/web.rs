@@ -1,4 +1,4 @@
-use std::time::Duration;
+use std::{sync::Arc, time::Duration};
 
 use bevy_ecs::resource::Resource;
 use nara_app::tasks::{Task, block_on, io_pool, poll_once};
@@ -21,6 +21,7 @@ type Work<T> = Task<Result<WebSession<T>, SaveError>>;
 #[derive(Resource)]
 pub struct WebSaveSlot<T> {
     config: SaveManagerConfig<T>,
+    role: Arc<str>,
     startup: Option<StartupDeadline>,
     view: SaveView<T>,
     task: Option<Work<T>>,
@@ -33,19 +34,29 @@ pub struct WebSaveSlot<T> {
 impl<T: Schema + Clone> WebSaveSlot<T> {
     /// Starts loading in the background. The default IndexedDB role is `game`.
     pub fn new(config: SaveManagerConfig<T>) -> Result<Self, SaveError> {
-        Ok(Self::start(config, None))
+        Ok(Self::with_role(config, "game"))
+    }
+
+    /// Opens and retries browser storage for the given role while retaining queued checkpoints.
+    pub fn with_role(config: SaveManagerConfig<T>, role: impl Into<Arc<str>>) -> Self {
+        Self::start(config, role.into(), None)
     }
 
     /// Uses an explicitly selected browser backend, for example a custom role.
     pub fn with_backend(config: SaveManagerConfig<T>, backend: ResilientWebSaveBackend) -> Self {
-        Self::start(config, Some(backend))
+        Self::start(config, "game".into(), Some(backend))
     }
 
-    fn start(config: SaveManagerConfig<T>, backend: Option<ResilientWebSaveBackend>) -> Self {
-        let task = Self::open(config.clone(), backend);
+    fn start(
+        config: SaveManagerConfig<T>,
+        role: Arc<str>,
+        backend: Option<ResilientWebSaveBackend>,
+    ) -> Self {
+        let task = Self::open(config.clone(), role.clone(), backend);
         Self {
             startup: Some(StartupDeadline(config.startup_timeout)),
             config,
+            role,
             view: SaveView::default(),
             task: Some(task),
             idle: None,
@@ -55,11 +66,15 @@ impl<T: Schema + Clone> WebSaveSlot<T> {
         }
     }
 
-    fn open(config: SaveManagerConfig<T>, backend: Option<ResilientWebSaveBackend>) -> Work<T> {
+    fn open(
+        config: SaveManagerConfig<T>,
+        role: Arc<str>,
+        backend: Option<ResilientWebSaveBackend>,
+    ) -> Work<T> {
         io_pool().spawn_local(async move {
             let backend = match backend {
                 Some(backend) => backend,
-                None => ResilientWebSaveBackend::open(config.project_id, "game").await?,
+                None => ResilientWebSaveBackend::open(config.project_id, &role).await?,
             };
             let reason = backend.write_unavailable_reason().map(ToString::to_string);
             let mut session = Session::new(&config, SaveStore::with_backend(backend));
@@ -110,7 +125,7 @@ impl<T: Schema + Clone> WebSaveSlot<T> {
             }
         }
         if self.retry_open && self.retry_in.is_zero() {
-            self.task = Some(Self::open(self.config.clone(), None));
+            self.task = Some(Self::open(self.config.clone(), self.role.clone(), None));
         }
         self.start_write();
     }
@@ -122,6 +137,11 @@ impl<T: Schema + Clone> WebSaveSlot<T> {
     /// The last verified snapshot, available while a newer checkpoint writes.
     pub fn snapshot(&self) -> Option<&T> {
         self.view.snapshot.as_deref()
+    }
+
+    /// Shares the snapshot so consumers can compare its identity across polls.
+    pub fn shared_snapshot(&self) -> Option<Arc<T>> {
+        self.view.snapshot.clone()
     }
 
     /// The last confirmed write from this manager, if any.
@@ -157,11 +177,9 @@ impl<T: Schema + Clone> WebSaveSlot<T> {
 
     fn start_write(&mut self) {
         let Some(session) = &self.idle else { return };
-        if self.queued.is_none() && !session.needs_retry() {
-            return;
-        }
         let refresh = session.store.backend().take_change_hint();
-        if self.queued.is_none() && !refresh && !self.retry_in.is_zero() {
+        let has_write = self.queued.is_some() || session.needs_retry();
+        if !refresh && self.queued.is_none() && (!has_write || !self.retry_in.is_zero()) {
             return;
         }
         let Some(mut session) = self.idle.take() else {
@@ -170,7 +188,7 @@ impl<T: Schema + Clone> WebSaveSlot<T> {
         if let Some((value, generation)) = self.queued.take() {
             session.queue(value, generation != self.view.reload_generation);
         }
-        if self.view.status == SaveSlotStatus::Ready {
+        if has_write && self.view.status == SaveSlotStatus::Ready {
             self.view.status = SaveSlotStatus::Saving;
         }
         self.task = Some(io_pool().spawn_local(async move {

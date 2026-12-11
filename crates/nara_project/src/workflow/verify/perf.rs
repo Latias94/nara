@@ -133,7 +133,12 @@ fn archive_metrics(project: &Path) -> Result<Option<(u64, u64)>, String> {
     let bytes = file.metadata().map_err(|error| error.to_string())?.len();
     let archive =
         nara_asset::cooked::NpakArchive::from_file(file).map_err(|error| error.to_string())?;
-    Ok(Some((bytes, archive.entries().len() as u64)))
+    let products = archive
+        .entries()
+        .iter()
+        .filter(|entry| !nara_scene::cooked::boot::uses_boot_index_id(entry.reference()))
+        .count();
+    Ok(Some((bytes, products as u64)))
 }
 
 fn check_budgets(metrics: &PerfReport, report: &mut VerifyReport) {

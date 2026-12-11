@@ -15,8 +15,8 @@ use crate::{
     readback,
     scene_meshes::{MaterialProbePass, SceneMeshes},
     wire::{
-        CaptureAdapter, CaptureEvidence, CaptureFrameMetrics, CaptureReport, CaptureSeverity,
-        CaptureSkippedComponent,
+        CaptureAdapter, CaptureDiagnostic, CaptureEvidence, CaptureFrameMetrics, CaptureReport,
+        CaptureSeverity, CaptureSkippedComponent,
     },
 };
 use nara::{
@@ -184,34 +184,15 @@ pub fn run(options: &Options, out: &Path) -> Result<CaptureReport, CaptureError>
         meshes,
     } = render_frames(&mut app, &mut renderer, &images, options)?;
 
-    let mut diagnostics = Vec::new();
-    let mut skipped_components = Vec::new();
-    for component in spawned.skipped_components {
-        let hash = format!("{:016x}", component.type_hash);
-        let mut warning = diagnostic(
-            "nara.shot.skipped_component",
-            CaptureSeverity::Warning,
-            &format!(
-                "Skipped {} rows for unregistered component type {hash} and any animation tracks targeting those rows.",
-                component.row_count
-            ),
-        );
-        warning.asset_id = Some(scene.source_id().to_string());
-        diagnostics.push(warning);
-        skipped_components.push(CaptureSkippedComponent {
-            type_hash: hash,
+    let mut diagnostics = skipped_diagnostics(scene, &spawned);
+    let skipped_components = spawned
+        .skipped_components
+        .iter()
+        .map(|component| CaptureSkippedComponent {
+            type_hash: format!("{:016x}", component.type_hash),
             row_count: component.row_count,
-        });
-    }
-    for (product, kind) in spawned.skipped_dependencies {
-        let mut warning = diagnostic(
-            "nara.shot.skipped_dependency",
-            CaptureSeverity::Warning,
-            &format!("Skipped {kind:?} product {product} because no preview loader is installed."),
-        );
-        warning.asset_id = Some(product.source_id().to_string());
-        diagnostics.push(warning);
-    }
+        })
+        .collect();
 
     let som_mapping = renderer
         .passes_mut()
@@ -308,8 +289,37 @@ pub(super) struct Preview {
     pub app: App,
     pub images: Vec<RenderImagePacket>,
     bindings: Arc<[camera::CameraBinding]>,
-    spawned: SceneSpawnOutcome,
+    pub(super) spawned: SceneSpawnOutcome,
     default_light_applied: bool,
+}
+
+pub(super) fn skipped_diagnostics(
+    scene: AssetProductRef,
+    spawned: &SceneSpawnOutcome,
+) -> Vec<CaptureDiagnostic> {
+    let mut diagnostics = Vec::new();
+    for component in &spawned.skipped_components {
+        let mut warning = diagnostic(
+            "nara.shot.skipped_component",
+            CaptureSeverity::Warning,
+            &format!(
+                "Skipped {} rows for unregistered component type {:016x} and any animation tracks targeting those rows.",
+                component.row_count, component.type_hash
+            ),
+        );
+        warning.asset_id = Some(scene.source_id().to_string());
+        diagnostics.push(warning);
+    }
+    for (product, kind) in &spawned.skipped_dependencies {
+        let mut warning = diagnostic(
+            "nara.shot.skipped_dependency",
+            CaptureSeverity::Warning,
+            &format!("Skipped {kind:?} product {product} because no preview loader is installed."),
+        );
+        warning.asset_id = Some(product.source_id().to_string());
+        diagnostics.push(warning);
+    }
+    diagnostics
 }
 
 pub(super) fn prepare_preview(

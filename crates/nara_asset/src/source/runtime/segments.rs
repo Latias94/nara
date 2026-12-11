@@ -10,11 +10,13 @@ use std::{
 
 use nara_core::AssetId;
 
+pub use crate::cooked::SegmentBudgetConfig;
 use crate::{
     AssetLeaseRegistry, AssetLoadError, AssetProductRef, NpakEntryKind,
     cooked::{
         AssetBuildManifest, AssetSegmentDescriptor, NpakEntry, STAGED_DIRECTORY_SCRATCH_BYTES,
-        SegmentId, decode_staged, staged_decode_workspace, staged_entries,
+        SegmentId, decode_staged, segment_budget::ResidentProduct, staged_decode_workspace,
+        staged_entries,
     },
 };
 
@@ -33,29 +35,6 @@ pub enum SegmentMemory {
     InputDecode,
     ResidentOutput,
     GpuStaging,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct SegmentBudgetConfig {
-    /// Total reserved transfer views across concurrent GETs.
-    pub transfer_bytes: usize,
-    /// Encoded packs, TOC parsing, and temporary decompression storage.
-    pub input_decode_bytes: usize,
-    /// Decoded cooked products and their resident directory. Caller-owned copies are separate.
-    pub resident_output_bytes: usize,
-    /// Upload memory reserved by a renderer via `reserve_gpu_staging`.
-    pub gpu_staging_bytes: usize,
-}
-
-impl Default for SegmentBudgetConfig {
-    fn default() -> Self {
-        Self {
-            transfer_bytes: 1024 * 1024,
-            input_decode_bytes: 512 * 1024 * 1024,
-            resident_output_bytes: 256 * 1024 * 1024,
-            gpu_staging_bytes: 32 * 1024 * 1024,
-        }
-    }
 }
 
 impl SegmentBudgetConfig {
@@ -451,11 +430,6 @@ impl Drop for Subscription {
     }
 }
 
-struct ResidentProduct {
-    entry: NpakEntry,
-    bytes: Vec<u8>,
-}
-
 struct ResidentSegment {
     products: Box<[ResidentProduct]>,
     _output: SegmentBudgetLease,
@@ -517,9 +491,9 @@ impl Inner {
         }
         let output_bytes = entries.iter().try_fold(0usize, |total, entry| {
             total
-                .checked_add(
-                    entry.uncompressed_len as usize + std::mem::size_of::<ResidentProduct>(),
-                )
+                .checked_add(SegmentBudgetConfig::resident_product_bytes(
+                    entry.uncompressed_len as usize,
+                ))
                 .ok_or(SegmentError::Allocation)
         })?;
         let output = self

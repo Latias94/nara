@@ -11,7 +11,7 @@ use nara_asset::{
     AssetProductRef,
     cooked::{
         ASSET_BUILD_MANIFEST, AssetBuildManifest, AssetSegmentDescriptor, AssetSegmentProduct,
-        NpakInput, SegmentId, write_npak_with_paths,
+        NpakInput, SegmentBudgetConfig, SegmentId, write_npak_with_paths,
     },
     source::{SourceDirectory, StagedSourceFile},
 };
@@ -142,11 +142,13 @@ pub(super) fn export_web(
     output: &Path,
     stop: &mut impl FnMut() -> bool,
 ) -> Result<PublishedPacks, DeliveryError> {
+    let grouping = Grouping::boot(pack, scenes, boot_assets);
+    validate_web_boot(&grouping, SegmentBudgetConfig::default())?;
     // The export staging directory is owned by this invocation.
     fs::create_dir(output.join("packs"))?;
     let root = SourceDirectory::open_root(output)?;
     let directory = root.open_dir("packs")?;
-    let packs = publish_packs(pack, scenes, boot_assets, &directory, true, stop)?;
+    let packs = publish_packs(grouping.complete(scenes), &directory, true, stop)?;
     let mut manifest = packs.stage_manifest(&root, true)?;
     let pso = stage_pso(&root, pack, true)?;
     check_export_stop(stop)?;
@@ -156,6 +158,45 @@ pub(super) fn export_web(
     manifest.publish(ASSET_BUILD_MANIFEST, false)?;
     root.sync_entries()?;
     Ok(packs)
+}
+
+fn validate_web_boot(
+    grouping: &Grouping<'_>,
+    budget: SegmentBudgetConfig,
+) -> Result<(), DeliveryError> {
+    let pack = grouping.pack;
+    let mut products = grouping.groups[0]
+        .iter()
+        .map(|key| {
+            (
+                SegmentBudgetConfig::web_resident_product_bytes(
+                    pack.products[key].bytes.len() as u64
+                ),
+                key,
+            )
+        })
+        .collect::<Vec<_>>();
+    let bytes = products.iter().map(|(cost, _)| cost).sum::<u64>();
+    let limit = budget.resident_output_bytes as u64;
+    if bytes <= limit {
+        return Ok(());
+    }
+    products.sort_unstable_by(|a, b| b.cmp(a));
+    let largest = products
+        .iter()
+        .take(5)
+        .map(|(cost, key)| match pack.paths.get(&key.source_id()) {
+            Some(path) => format!("{path} ({key}, {cost} bytes)"),
+            None => format!("{key} ({cost} bytes)"),
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    Err(DeliveryError::WebBootBudget {
+        bytes,
+        limit,
+        excess: bytes - limit,
+        largest,
+    })
 }
 
 pub(super) fn cook(
@@ -185,7 +226,12 @@ pub(super) fn cook(
     archive.file().rewind()?;
     let archive_hash = hash(archive.file())?;
     let receipt = receipt.stage(&state, bytes, archive_hash)?;
-    let packs = publish_packs(pack, scenes, boot_assets, &directory, false, stop)?;
+    let packs = publish_packs(
+        Grouping::boot(pack, scenes, boot_assets).complete(scenes),
+        &directory,
+        false,
+        stop,
+    )?;
     let manifest = packs.stage_manifest(&state, false)?;
     let [pso_json, pso_cooked] = stage_pso(&state, pack, false)?;
     check_stop(stop)?;
@@ -456,14 +502,17 @@ fn optional<T>(result: io::Result<T>) -> io::Result<Option<T>> {
 }
 
 fn publish_packs(
-    pack: &Pack,
-    scenes: &[AssetId],
-    boot_assets: &[AssetId],
+    grouping: Grouping<'_>,
     directory: &SourceDirectory,
     public: bool,
     stop: &mut impl FnMut() -> bool,
 ) -> Result<PublishedPacks, DeliveryError> {
-    let Grouping { index, groups, .. } = Grouping::boot(pack, scenes, boot_assets).complete(scenes);
+    let Grouping {
+        pack,
+        index,
+        groups,
+        ..
+    } = grouping;
     let mut descriptors = Vec::new();
     let mut bytes = 0;
     for (position, members) in groups.iter().enumerate() {
@@ -487,6 +536,8 @@ fn publish_packs(
         let mut file = directory.stage_file(public)?;
         let paths = members
             .iter()
+            // Web readers use the manifest directory and never retain the NPAK paths.
+            .filter(|_| !public)
             .filter(|key| key.is_primary())
             .filter_map(|key| {
                 let id = key.source_id();
@@ -549,4 +600,5 @@ fn hash(file: &mut File) -> io::Result<blake3::Hash> {
 }
 
 #[cfg(test)]
+#[path = "../../../tests/unit/delivery/segments.rs"]
 mod tests;

@@ -1855,7 +1855,10 @@ mod hot_reload {
     use std::{fs, path::Path, thread};
 
     use nara_asset::{AssetReloaded, watch::ProjectImportWatchPlugin};
-    use nara_scene::{SceneHotReloadEvent, SceneHotReloadPlugin, instantiate_scene_sync};
+    use nara_scene::{
+        SceneHotReloadEvent, SceneHotReloadPlugin, SceneTransition, SceneTransitionKind,
+        SceneTransitionRequest, instantiate_scene_sync, spatial::Transform2d,
+    };
 
     use super::*;
 
@@ -1867,6 +1870,15 @@ mod hot_reload {
         )])"#
         );
         fs::write(path, document).unwrap();
+    }
+
+    fn write_initial_scene(path: &Path, id: &str, sector: u32) {
+        write_scene(path, id, sector);
+        fs::write(
+            path.with_extension("ron.meta"),
+            format!(r#"(id: "{id}", importer: "nara.scene", settings: ())"#),
+        )
+        .unwrap();
     }
 
     fn main_sector(world: &World) -> (SceneInstanceId, bevy_ecs::entity::Entity, u32) {
@@ -1900,13 +1912,14 @@ mod hot_reload {
         let main = assets.join("main.scene.ron");
         let addon = assets.join("addon.scene.ron");
         for (path, id) in [(&main, FIRST), (&addon, SECOND)] {
-            write_scene(path, id, 1);
-            fs::write(
-                path.with_extension("ron.meta"),
-                format!(r#"(id: "{id}", importer: "nara.scene", settings: ())"#),
-            )
-            .unwrap();
+            write_initial_scene(path, id, 1);
         }
+        fs::write(assets.join("source.png"), b"image fixture").unwrap();
+        fs::write(
+            assets.join("source.png.meta"),
+            format!(r#"(id: "{IMAGE}", importer: "nara.image", settings: ())"#),
+        )
+        .unwrap();
         let mut app = app(RuntimeAssetSource::from_project_dir(dir.path(), "assets").unwrap());
         app.add_plugins((
             ProjectImportWatchPlugin,
@@ -1931,8 +1944,35 @@ mod hot_reload {
         .unwrap()
         .instance;
         let before = main_sector(app.world());
+        let root = AssetProductRef::primary(id);
+        let handle = app
+            .world()
+            .resource::<AssetServer>()
+            .get_product_handle::<SceneAsset>(root)
+            .unwrap();
+        let scenes = app.world().resource::<Assets<SceneAsset>>();
+        let previous_asset = scenes.get(handle).unwrap().clone();
+        let previous_slot = scenes.slot_revision(handle);
+        let previous_version = app.world().resource::<AssetStates>().version(handle.id());
+        let previous_edges = app
+            .world()
+            .resource::<AssetServer>()
+            .dependency_graph()
+            .dependencies_of(root)
+            .to_vec();
 
-        write_scene(&main, FIRST, 0);
+        // The rejected revision changes both its native rows and its dependency graph.
+        fs::write(
+            &main,
+            format!(
+                r#"Scene(version: 1, id: "{FIRST}",
+            assets: {{"image": (id: "{IMAGE}", hint: "source.png")}}, entities: [(
+            id: "0193f100-2222-7000-8000-000000000080", name: "Sector",
+            components: {{"fixture.Sector": (number: 0), "nara.SpriteSource": (image: "@image")}},
+        )])"#
+            ),
+        )
+        .unwrap();
         drive_until(&mut app, |world| {
             bevy_ecs::message::MessageCursor::default()
                 .read(world.resource::<Messages<SceneHotReloadEvent>>())
@@ -1942,6 +1982,22 @@ mod hot_reload {
                 })
         });
         assert_eq!(main_sector(app.world()), before);
+        let world = app.world();
+        let scenes = world.resource::<Assets<SceneAsset>>();
+        assert_eq!(scenes.get(handle).unwrap().bytes(), previous_asset.bytes());
+        assert_eq!(scenes.slot_revision(handle), previous_slot);
+        assert_eq!(
+            world.resource::<AssetStates>().version(handle.id()),
+            previous_version
+        );
+        assert_eq!(
+            world
+                .resource::<AssetServer>()
+                .dependency_graph()
+                .dependencies_of(root),
+            previous_edges
+        );
+        assert!(world.resource::<Assets<Vec<u8>>>().is_empty());
 
         fs::write(&main, "incomplete scene").unwrap();
         drive_until(&mut app, |world| {
@@ -1952,6 +2008,8 @@ mod hot_reload {
         assert_eq!(main_sector(app.world()), before);
 
         write_scene(&main, FIRST, 2);
+        // A broken edit to an independent scene does not block the repair.
+        fs::write(&addon, "incomplete additive scene").unwrap();
         drive_until(&mut app, |world| main_sector(world).2 == 2);
         let world = app.world();
         let (instance, _, number) = main_sector(world);
@@ -1967,6 +2025,203 @@ mod hot_reload {
     }
 
     #[test]
+    fn outgoing_edits_follow_the_explicit_transition_outcome() {
+        for commit in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let assets = dir.path().join("assets");
+            fs::create_dir(&assets).unwrap();
+            let first = assets.join("first.scene.ron");
+            let witness = assets.join("witness.scene.ron");
+            write_initial_scene(&first, FIRST, 1);
+            write_initial_scene(&assets.join("second.scene.ron"), SECOND, 2);
+            write_initial_scene(&witness, MISSING, 3);
+            let mut app = app(RuntimeAssetSource::from_project_dir(dir.path(), "assets").unwrap());
+            app.add_plugins((ProjectImportWatchPlugin, SceneHotReloadPlugin::default()))
+                .unwrap();
+
+            let world = app.world_mut().unwrap();
+            let parent = world.spawn_empty().id();
+            let offset = Transform2d::from_xy(32.0, 48.0);
+            let mut request =
+                SceneTransitionRequest::new(FIRST.parse().unwrap(), SceneTransitionKind::Immediate);
+            request.options = request
+                .options
+                .with_parent(parent)
+                .with_transform_2d(offset);
+            world
+                .resource_mut::<SceneTransition>()
+                .begin_transition(request)
+                .unwrap();
+            drive_until(&mut app, |world| {
+                world.resource::<SceneManager>().main_instance().is_some()
+            });
+            let before = main_sector(app.world());
+
+            let world = app.world_mut().unwrap();
+            let first_handle =
+                load_asset_sync::<SceneAsset>(world, FIRST.parse().unwrap()).unwrap();
+            let first_slot = world
+                .resource::<Assets<SceneAsset>>()
+                .slot_revision(first_handle);
+            let witness_handle =
+                load_asset_sync::<SceneAsset>(world, MISSING.parse().unwrap()).unwrap();
+            let kind = SceneTransitionKind::Fade {
+                out_duration: Duration::ZERO,
+                hold_min_duration: Duration::from_secs(2),
+                in_duration: Duration::ZERO,
+            };
+            world
+                .resource_mut::<SceneTransition>()
+                .begin_transition(SceneTransitionRequest::new(SECOND.parse().unwrap(), kind))
+                .unwrap();
+
+            for number in [4, 5] {
+                let before_witness = app
+                    .world()
+                    .resource::<Assets<SceneAsset>>()
+                    .slot_revision(witness_handle);
+                write_scene(&first, FIRST, number);
+                write_scene(&witness, MISSING, number);
+                drive_until(&mut app, |world| {
+                    world
+                        .resource::<Assets<SceneAsset>>()
+                        .slot_revision(witness_handle)
+                        != before_witness
+                });
+                assert_eq!(main_sector(app.world()), before);
+                assert_eq!(
+                    app.world()
+                        .resource::<Assets<SceneAsset>>()
+                        .slot_revision(first_handle),
+                    first_slot
+                );
+            }
+
+            if commit {
+                app.update_with_delta(Duration::from_secs(2)).unwrap();
+                drive_until(&mut app, |world| main_sector(world).2 == 2);
+                let before_witness = app
+                    .world()
+                    .resource::<Assets<SceneAsset>>()
+                    .slot_revision(witness_handle);
+                write_scene(&witness, MISSING, 6);
+                drive_until(&mut app, |world| {
+                    world
+                        .resource::<Assets<SceneAsset>>()
+                        .slot_revision(witness_handle)
+                        != before_witness
+                });
+                assert_eq!(
+                    app.world()
+                        .resource::<Assets<SceneAsset>>()
+                        .slot_revision(first_handle),
+                    first_slot
+                );
+            } else {
+                assert!(
+                    app.world_mut()
+                        .unwrap()
+                        .resource_mut::<SceneTransition>()
+                        .cancel_transition()
+                );
+                drive_until(&mut app, |world| main_sector(world).2 == 5);
+                let world = app.world();
+                let (_, root, _) = main_sector(world);
+                assert_eq!(world.get::<ChildOf>(root).unwrap().parent(), parent);
+                assert_eq!(world.get::<Transform2d>(root), Some(&offset));
+                assert_ne!(
+                    world
+                        .resource::<Assets<SceneAsset>>()
+                        .slot_revision(first_handle),
+                    first_slot
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn an_queued_reload_waits_for_the_async_switch_outcome() {
+        for outcome in ["success", "failure", "cancelled"] {
+            let mut app = app(pack(true));
+            app.add_plugin(SceneHotReloadPlugin::default()).unwrap();
+            app.update_with_delta(Duration::ZERO).unwrap();
+            let world = app.world_mut().unwrap();
+            let first = FIRST.parse().unwrap();
+            let second = SECOND.parse().unwrap();
+            load_asset_sync::<SceneAsset>(world, second).unwrap();
+            switch_scene_sync(world, first).unwrap();
+            let before = main_sector(world);
+            let incoming =
+                world
+                    .resource_mut::<SceneManager>()
+                    .switch_scene_validated(second, move |_| {
+                        if outcome == "failure" {
+                            Err("rejected incoming scene".into())
+                        } else {
+                            Ok(())
+                        }
+                    });
+
+            let event = publish_scene(world, 9);
+            world.trigger(event);
+            app.update_with_delta(Duration::ZERO).unwrap();
+            assert!(matches!(
+                app.world().resource::<SceneManager>().state(incoming),
+                Some(SceneLoadState::LoadingDependencies { .. })
+            ));
+            assert_eq!(main_sector(app.world()), before);
+
+            if outcome == "cancelled" {
+                app.world_mut()
+                    .unwrap()
+                    .resource_mut::<SceneManager>()
+                    .despawn_scene(incoming);
+                drive_until(&mut app, |world| main_sector(world).2 == 9);
+                assert!(
+                    app.world()
+                        .resource::<SceneManager>()
+                        .state(incoming)
+                        .is_none()
+                );
+            } else {
+                let state = settle(&mut app, incoming);
+                if outcome == "failure" {
+                    assert!(
+                        matches!(state, SceneLoadState::Failed(message) if message.contains("rejected incoming scene"))
+                    );
+                    assert_eq!(main_sector(app.world()).2, 9);
+                } else {
+                    assert_eq!(state, SceneLoadState::Ready);
+                    assert_eq!(main_sector(app.world()).0, incoming);
+                }
+            }
+        }
+    }
+
+    fn publish_scene(world: &mut World, number: u32) -> AssetReloaded {
+        let candidate = cook_scene(&document(number, None), &schemas(), |_| {
+            Err::<SceneDocument, _>("unexpected prefab")
+        })
+        .unwrap();
+        let reference = AssetProductRef::primary(FIRST.parse().unwrap());
+        let handle = world
+            .resource::<AssetServer>()
+            .get_product_handle::<SceneAsset>(reference)
+            .unwrap();
+        nara_asset::PreparedAsset::from_value(SceneAsset::from_cooked(candidate.bytes).unwrap())
+            .publish(world, handle)
+            .unwrap();
+        AssetReloaded {
+            reference,
+            handle: handle.id(),
+            version: world
+                .resource::<AssetStates>()
+                .version(handle.id())
+                .unwrap(),
+        }
+    }
+
+    #[test]
     fn an_old_version_or_an_unrelated_asset_cannot_replace_the_main_scene() {
         let mut app = app(pack(true));
         app.add_plugin(SceneHotReloadPlugin::default()).unwrap();
@@ -1976,6 +2231,7 @@ mod hot_reload {
         }
         switch_scene_sync(world, FIRST.parse().unwrap()).unwrap();
         let before = main_sector(world);
+        let current = publish_scene(world, 9);
         for (id, old) in [(FIRST, true), (SECOND, false)] {
             let reference = AssetProductRef::primary(id.parse().unwrap());
             let handle = world
@@ -1996,5 +2252,9 @@ mod hot_reload {
         }
         app.update_with_delta(Duration::ZERO).unwrap();
         assert_eq!(main_sector(app.world()), before);
+        let world = app.world_mut().unwrap();
+        world.trigger(current);
+        app.update_with_delta(Duration::ZERO).unwrap();
+        assert_eq!(main_sector(app.world()).2, 9);
     }
 }

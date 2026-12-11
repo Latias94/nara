@@ -59,11 +59,15 @@ fn main() -> Result<(), Box<dyn Error>> {
 fn mount_project(project: &std::path::Path) -> Result<RuntimeAssetSource, Box<dyn Error>> {
     #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     {
+        let paths = nara_project::workflow::read_project_paths(project)?;
         let schemas = game_components::game_component_schemas()?;
         let importers = nara_project::workflow::project_preview_importers(&schemas)?;
         Ok(
-            RuntimeAssetSource::from_project_dir_with_importers_and_cache(
-                project, "assets", importers,
+            RuntimeAssetSource::from_project_dir_with_cache_and_scan_options(
+                project,
+                &paths.assets,
+                importers,
+                nara_project::workflow::asset_scan_options(&paths),
             )?,
         )
     }

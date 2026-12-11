@@ -31,6 +31,7 @@ impl From<&DeliveryError> for Diagnostic {
             Delivery::WebStatic { .. } => ("web_static", "export"),
             Delivery::ExtraFile { .. } => ("extra_file", "export"),
             Delivery::WebBootRequiresStaticDir => ("web_boot_requires_static_dir", "export"),
+            Delivery::WebBootBudget { .. } => ("web_boot_budget", "export"),
             Delivery::MissingWebBootModule(_) => ("missing_web_boot_module", "export"),
             Delivery::Schema(_) => ("schema", "schema"),
             Delivery::Catalog(_) => ("catalog", "schema"),

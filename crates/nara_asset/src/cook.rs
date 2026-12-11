@@ -20,8 +20,8 @@ pub use cache::{
 
 #[cfg(feature = "cook")]
 use crate::{
-    AssetMeta, AssetProductRef, IMAGE_EXTENSIONS, IMAGE_IMPORTER, ImportError, ImportedBundle,
-    ImportedProduct, ImporterRegistry, NpakEntryKind,
+    AssetMeta, AssetProductRef, IMAGE_IMPORTER, ImportError, ImportedBundle, ImportedProduct,
+    ImporterRegistry, NpakEntryKind,
     image::{ImageAsset, MAX_PNG_BYTES, NimgEncodeOptions, decode_png_with_settings},
 };
 
@@ -58,7 +58,7 @@ pub fn register_png_importer(importers: &mut ImporterRegistry) -> Result<(), Imp
         IMAGE_IMPORTER,
         IMAGE_IMPORTER_VERSION,
         MAX_PNG_BYTES,
-        IMAGE_EXTENSIONS,
+        &["png"],
         |bytes, context| {
             if bytes.starts_with(KTX2_IDENTIFIER) {
                 return Err(ImportError::adapter(

@@ -3,8 +3,8 @@ use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
 use crate::csv::Records;
 
 use super::{
-    LocEntry, LocalizationCatalogError, LocalizationCatalogSource, LocalizationSourceError,
-    MAX_LOC_ENTRIES, MAX_LOCALIZATION_SOURCE_BYTES, source::parse_locale,
+    LocEntry, LocaleId, LocalizationCatalogError, LocalizationCatalogSource,
+    LocalizationSourceError, MAX_LOC_ENTRIES, MAX_LOCALIZATION_SOURCE_BYTES, source::parse_locale,
 };
 
 /// Parses a localization spreadsheet with a `key` column and either a column named for the
@@ -31,10 +31,21 @@ pub fn parse_csv_localization(
     let column = |name: &str| header.iter().position(|field| field.text == name);
     let key = column("key").ok_or_else(|| input.error("expected a 'key' column"))?;
     let locale_id = parse_locale(locale)?;
-    let text = column(locale)
-        .or_else(|| column(locale_id.as_str()))
+    let mut locales = BTreeMap::new();
+    for (index, field) in header.iter().enumerate() {
+        if !matches!(field.text.as_ref(), "key" | "text")
+            && let Ok(id) = LocaleId::parse(&field.text)
+            && locales.insert(id.clone(), index).is_some()
+        {
+            return Err(input
+                .error(format!("duplicate locale column '{id}'"))
+                .into());
+        }
+    }
+    let text = locales
+        .get(&locale_id)
+        .copied()
         .or_else(|| column("text"))
-        .filter(|&index| index != key)
         .ok_or_else(|| input.error(format!("expected a '{locale}' or 'text' column")))?;
 
     let mut entries = BTreeMap::new();

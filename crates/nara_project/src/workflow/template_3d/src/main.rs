@@ -7,15 +7,18 @@ use nara::{
         model::{Material3dAsset, Material3dDescriptor},
     },
     prelude::{
-        App, AssetAppExt, Camera3d, Color, DefaultPlugins, Mesh3d, Quat, Query, Res,
-        RuntimeAssetSource, StandardMaterial, Transform3d, Update, Vec3, VirtualTime,
+        App, AssetAppExt, Color, DefaultPlugins, Mesh3d, Quat, Query, Res, RuntimeAssetSource,
+        StandardMaterial, Transform3d, Update, VirtualTime,
     },
     render_core::material::PsoManifest,
     render3d::{configure_pso_prewarm, geometry::cuboid},
     scene::{SceneManager, components::Collider3dSource},
 };
 
-#[cfg(all(feature = "editor-play", any(unix, windows)))]
+#[cfg(all(
+    feature = "editor-play",
+    any(target_os = "linux", target_os = "macos", windows)
+))]
 mod editor_play;
 
 const ENTRY_SCENE: &str = "{entry_scene}";
@@ -48,7 +51,10 @@ pub async fn nara_segmented_start() -> Result<(), wasm_bindgen::JsValue> {
 
 #[cfg(not(target_arch = "wasm32"))]
 fn main() -> Result<(), Box<dyn Error>> {
-    #[cfg(all(feature = "editor-play", any(unix, windows)))]
+    #[cfg(all(
+        feature = "editor-play",
+        any(target_os = "linux", target_os = "macos", windows)
+    ))]
     if let Some(snapshot) = editor_play::snapshot_argument(std::env::args_os().skip(1))? {
         return editor_play::run(&snapshot);
     }
@@ -73,12 +79,18 @@ fn main() -> Result<(), Box<dyn Error>> {
 #[cfg(all(feature = "source", any(unix, windows)))]
 fn mount_project(project: &std::path::Path) -> Result<RuntimeAssetSource, Box<dyn Error>> {
     #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-    let importers = {
+    let (assets, scan, importers) = {
+        let paths = nara_project::workflow::read_project_paths(project)?;
         let schemas = game_components::game_component_schemas()?;
-        nara_project::workflow::project_preview_importers(&schemas)?
+        let scan = nara_project::workflow::asset_scan_options(&paths);
+        (
+            paths.assets,
+            scan,
+            nara_project::workflow::project_preview_importers(&schemas)?,
+        )
     };
     #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
-    let importers = {
+    let (assets, scan, importers) = {
         use nara::asset::{
             ImporterRegistry, cook::register_png_importer,
             heightfield::register_heightfield_importer, register_raw_importer,
@@ -93,11 +105,11 @@ fn mount_project(project: &std::path::Path) -> Result<RuntimeAssetSource, Box<dy
             nara::render_core::shader::register_material_3d_wesl_importer(&mut importers)?;
         }
         register_raw_importer(&mut importers)?;
-        importers
+        (String::from("assets"), Default::default(), importers)
     };
     Ok(
-        RuntimeAssetSource::from_project_dir_with_importers_and_cache(
-            project, "assets", importers,
+        RuntimeAssetSource::from_project_dir_with_cache_and_scan_options(
+            project, &assets, importers, scan,
         )?,
     )
 }
@@ -123,15 +135,6 @@ fn build_app(
     register_game_components(&mut app)?;
 
     let world = app.world_mut()?;
-    world.spawn((
-        Camera3d {
-            clear_color: Some(Color::rgb(0.025, 0.04, 0.07)),
-            ..Default::default()
-        },
-        Transform3d::looking_at(Vec3::new(5.0, 3.8, 5.8), Vec3::new(0.0, 0.35, 0.0), Vec3::Y)
-            .ok_or("invalid starter camera pose")?,
-    ));
-
     let instance = nara::scene::switch_scene_sync(world, ENTRY_SCENE.parse()?)?;
     let entities: Vec<_> = world
         .resource::<SceneManager>()

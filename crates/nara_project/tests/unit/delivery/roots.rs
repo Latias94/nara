@@ -59,6 +59,13 @@ fn delivery_resolves_paths_and_uuids_and_honors_both_ignore_sources() {
     assert_eq!(delivery.scenes, [ENTRY.parse::<AssetId>().unwrap()]);
     let boot = AssetProductRef::primary(PNG.parse().unwrap());
     assert_eq!(delivery.boot_assets, [boot.source_id()]);
+
+    fs::write(assets.join("unrelated.txt"), "text").unwrap();
+    fs::write(assets.join("unrelated.txt.meta"), "invalid meta").unwrap();
+    assert!(read_project_manifest(project).is_ok());
+    assert!(!check_project(project).unwrap().is_empty());
+    fs::remove_file(assets.join("unrelated.txt.meta")).unwrap();
+    fs::remove_file(assets.join("unrelated.txt")).unwrap();
     let cook = || cook_project(project, ProjectTrust::Untrusted, || false, |_| {});
     let report = cook().unwrap();
     let archive = NpakArchive::open(report.archive).unwrap();
@@ -104,7 +111,7 @@ fn stock_importers_cook_standalone_materials_and_explicit_csv_and_po_roles() {
     )
     .unwrap();
     fs::write(project.join("nara.toml"),
-        "[project]\nname = 'Fixture'\nversion = '0.1.0'\n[delivery]\nassets = ['surface.mat3d.ron', 'items.csv', 'menu.csv', 'menu.po']\n",
+        "[project]\nname = 'Fixture'\nversion = '0.1.0'\n[delivery]\nassets = ['surface.mat3d.ron', 'items.csv', 'keys.csv', 'menu.csv', 'menu.po']\n",
     ).unwrap();
     fs::write(
         root.join("surface.mat3d.ron"),
@@ -141,6 +148,18 @@ fn stock_importers_cook_standalone_materials_and_explicit_csv_and_po_roles() {
         )
         .unwrap();
     }
+    let keys_meta = format!(
+        r#"AssetMeta(id: "{UNUSED}", importer: "nara.csv-table", settings: (
+        table_id: "keys", primary_key: "id",
+        columns: Some([(name: "id", kind: String), (name: "item", kind: AssetRef, required: true)]),
+    ))"#
+    );
+    fs::write(
+        root.join("keys.csv"),
+        format!("id,item\n001,{PNG}\n1,{PNG}\n"),
+    )
+    .unwrap();
+    fs::write(root.join("keys.csv.meta"), &keys_meta).unwrap();
     let diagnostics =
         check_project_with_options(project, CheckOptions { fix_sidecars: true }).unwrap();
     assert!(diagnostics.is_empty(), "{diagnostics:?}");
@@ -167,6 +186,22 @@ fn stock_importers_cook_standalone_materials_and_explicit_csv_and_po_roles() {
     )
     .unwrap();
     assert_eq!(table.get_u64(1).unwrap().decode::<u64>("cost").unwrap(), 35);
+    assert!(table.columns().iter().all(|column| column.required));
+    let keys = DataTableAsset::from_cooked(
+        &archive
+            .read_kind(UNUSED.parse().unwrap(), NpakEntryKind::DataTable)
+            .unwrap(),
+    )
+    .unwrap();
+    for id in ["001", "1"] {
+        assert_eq!(
+            keys.get_str(id)
+                .unwrap()
+                .decode::<AssetProductRef>("item")
+                .unwrap(),
+            AssetProductRef::primary(PNG.parse().unwrap())
+        );
+    }
     for (id, label) in [(MATERIAL, "Ouvrir"), (SHADER, "Abrir")] {
         let catalog = LocalizationCatalog::from_cooked(
             &archive
@@ -176,4 +211,26 @@ fn stock_importers_cook_standalone_materials_and_explicit_csv_and_po_roles() {
         .unwrap();
         assert_eq!(catalog.get("open"), Some(&LocEntry::Text(label.into())));
     }
+
+    fs::write(
+        root.join("keys.csv.meta"),
+        keys_meta.replace("primary_key: \"id\"", "primary_key: \"absent\""),
+    )
+    .unwrap();
+    fs::write(
+        project.join("nara.toml"),
+        "[project]\nname = 'Fixture'\nversion = '0.1.0'\n[delivery]\nscenes = ['items.csv']\n",
+    )
+    .unwrap();
+    let diagnostics = check_project(project).unwrap();
+    assert!(
+        diagnostics
+            .iter()
+            .any(|entry| entry.code == "nara.import.tabular")
+    );
+    assert!(
+        diagnostics
+            .iter()
+            .any(|entry| entry.code == "nara.manifest.wrong_scene_kind")
+    );
 }

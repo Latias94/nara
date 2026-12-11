@@ -72,10 +72,15 @@ pub(super) fn compound_registry() -> ImporterRegistry {
 }
 
 pub(super) fn app(source: &RuntimeAssetSource, loader: impl AssetLoader) -> App {
+    let mut app = asset_app(source, loader);
+    app.add_plugin(ProjectImportWatchPlugin).unwrap();
+    app
+}
+
+pub(super) fn asset_app(source: &RuntimeAssetSource, loader: impl AssetLoader) -> App {
     let mut app = App::new();
     app.add_plugin(AssetPlugin).unwrap();
     app.set_asset_source(source.clone()).unwrap();
     app.register_asset_loader(loader).unwrap();
-    app.add_plugin(ProjectImportWatchPlugin).unwrap();
     app
 }

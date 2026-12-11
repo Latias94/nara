@@ -17,10 +17,22 @@ pub trait TableRow: Sized {
         Ok(())
     }
 
+    #[doc(hidden)]
+    fn check_expansion(table: &DataTableAsset) -> Result<(), DataTableError> {
+        check_expanded_rows(table, |_| true)
+    }
+
     fn from_row(row: TableRowRef<'_>) -> Result<Self, DataTableError>;
 }
 
 impl<T: SchemaValue> TableRow for T {
+    fn check_expansion(table: &DataTableAsset) -> Result<(), DataTableError> {
+        let members = record_members::<T>()?;
+        check_expanded_rows(table, |name| {
+            members.iter().any(|member| member.name == name)
+        })
+    }
+
     fn validate_schema(table: &DataTableAsset) -> Result<(), DataTableError> {
         for member in record_members::<T>()? {
             let Some(column) = table
@@ -172,13 +184,27 @@ impl ExpandedRowBudget {
     }
 }
 
-fn check_expanded_rows(table: &DataTableAsset) -> Result<(), DataTableError> {
+fn check_expanded_rows(
+    table: &DataTableAsset,
+    projects: impl Fn(&str) -> bool,
+) -> Result<(), DataTableError> {
     let mut budget = ExpandedRowBudget {
         bytes: MAX_TYPED_TABLE_EXPANDED_BYTES,
         elements: MAX_TYPED_TABLE_EXPANDED_ELEMENTS,
     };
     // Charge inherited defaults in one pass per column, without materializing any row.
     for (index, column) in table.columns().iter().enumerate() {
+        // The owned table also stores a separate copy of every string primary key.
+        if column.name == table.primary_key().name && column.kind == TableFieldType::String {
+            for row in table.iter() {
+                if let TableKeyRef::String(key) = row.key() {
+                    budget.charge_bytes(key.len(), 1)?;
+                }
+            }
+        }
+        if !projects(&column.name) {
+            continue;
+        }
         let mut absent = 0;
         for row in &table.0.rows {
             if matches!(row[index], ComponentValue::Null) {
@@ -262,7 +288,7 @@ impl<K: TableKeyType, R: TableRow> TypedDataTable<K, R> {
         if !K::accepts(kind) {
             return Err(DataTableError::TypedKeyType(kind));
         }
-        check_expanded_rows(table)?;
+        R::check_expansion(table)?;
         R::validate_schema(table)?;
         let mut rows = BTreeMap::new();
         for row in table.iter() {

@@ -89,8 +89,6 @@ pub use plugin::{
 };
 pub use product_identity::{AssetProductIdentityError, AssetProductRef, ImportedProductId};
 pub use reference::AssetReferenceDemand;
-#[cfg(all(feature = "authoring", feature = "hot-reload", any(unix, windows)))]
-pub use runtime::AssetReloaded;
 #[cfg(feature = "runtime")]
 pub use runtime::{
     AssetAppExt, AssetLoadContext, AssetLoadError, AssetLoadSet, AssetLoader, AssetLoaderRegistry,
@@ -98,6 +96,11 @@ pub use runtime::{
     load_asset_sync, load_dependency_sync, load_product_dependency_sync, prepare_asset,
     prepare_asset_product, reload_asset_product_sync, runtime_asset_slot_revision,
     set_runtime_asset_source,
+};
+#[cfg(all(feature = "authoring", feature = "hot-reload", any(unix, windows)))]
+pub use runtime::{
+    AssetReloaded, ProjectReloadBatch, ProjectReloadCommit, ProjectReloadConsumer,
+    ProjectReloadValidation,
 };
 #[cfg(all(feature = "authoring", any(unix, windows)))]
 pub use scan::{AssetScanError, AssetScanMode, AssetScanOptions, AssetScanReport};

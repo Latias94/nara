@@ -1,6 +1,8 @@
 //! Startup products embedded in a single-pack scene delivery archive.
 
-use nara_asset::{AssetProductRef, NpakEntryKind, cooked::NpakError};
+#[cfg(all(any(feature = "cook", feature = "runtime"), any(unix, windows)))]
+use nara_asset::NpakEntryKind;
+use nara_asset::{AssetProductRef, cooked::NpakError};
 use nara_core::AssetId;
 
 const MAGIC: [u8; 4] = *b"NBP1";
@@ -26,17 +28,22 @@ pub fn encode_boot_products(products: &[AssetProductRef]) -> Result<Vec<u8>, Npa
 }
 
 /// The reserved NPAK product containing the desktop startup index.
-#[cfg(feature = "cook")]
+#[cfg(all(feature = "cook", any(unix, windows)))]
 pub fn boot_index_entry(bytes: &[u8]) -> nara_asset::cooked::NpakInput<'_> {
     use nara_asset::cooked::{NpakCompression, NpakInput};
 
     NpakInput::new(BOOT_INDEX, NpakEntryKind::Raw, bytes, NpakCompression::None)
 }
 
+/// Whether a product uses the source UUID reserved for the startup index.
+pub fn uses_boot_index_id(product: AssetProductRef) -> bool {
+    product.source_id() == BOOT_INDEX
+}
+
 fn validate_products(products: &[AssetProductRef]) -> Result<(), NpakError> {
     if products.len() > nara_asset::cooked::MAX_NPAK_ENTRIES
         || products.windows(2).any(|pair| pair[0] >= pair[1])
-        || products.iter().any(|item| item.source_id() == BOOT_INDEX)
+        || products.iter().copied().any(uses_boot_index_id)
     {
         return Err(NpakError::InvalidHeader("invalid scene boot product list"));
     }

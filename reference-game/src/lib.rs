@@ -13,7 +13,10 @@ pub const WINDOW_SIZE: (u32, u32) = (1152, 768);
 fn development_root() -> Result<std::path::PathBuf, Box<dyn std::error::Error>> {
     use std::path::{Path, PathBuf};
 
-    let is_project = |root: &Path| root.join("nara.toml").is_file() && root.join("assets").is_dir();
+    let is_project = |root: &Path| {
+        nara_project::workflow::read_project_paths(root)
+            .is_ok_and(|paths| root.join(paths.assets).is_dir())
+    };
     let root = match std::env::var_os("NARA_PROJECT_ROOT") {
         Some(root) => PathBuf::from(root),
         None => {
@@ -34,6 +37,20 @@ fn development_root() -> Result<std::path::PathBuf, Box<dyn std::error::Error>> 
         .into());
     }
     Ok(root.canonicalize()?)
+}
+
+#[cfg(all(feature = "source", not(target_arch = "wasm32")))]
+fn open_authored_assets(
+    root: &std::path::Path,
+) -> Result<nara::asset::RuntimeAssetSource, Box<dyn std::error::Error>> {
+    let paths = nara_project::workflow::read_project_paths(root)?;
+    Ok(
+        nara::asset::RuntimeAssetSource::from_project_dir_with_scan_options(
+            root,
+            &paths.assets,
+            nara_project::workflow::asset_scan_options(&paths),
+        )?,
+    )
 }
 
 #[derive(Clone, Copy, Debug, Component, Schema)]

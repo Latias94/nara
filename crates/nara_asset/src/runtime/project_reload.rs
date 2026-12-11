@@ -1,5 +1,6 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
+    panic::{AssertUnwindSafe, catch_unwind, resume_unwind},
     sync::Arc,
 };
 
@@ -7,13 +8,14 @@ use nara_core::AssetId;
 use nara_ecs::{World, bevy_ecs, bevy_ecs::event::Event};
 
 use crate::{
-    Asset, AssetEvents, AssetHandleId, AssetProductRef, AssetServer, AssetSlotRevision,
-    AssetSourcePath, AssetStates, AssetVersion, LoadState, RuntimeAssetMode, RuntimeAssetSource,
-    importer::project_dependencies::DependencyManifest, source::ProjectInput,
+    Asset, AssetDependencyEdge, AssetEvents, AssetHandleId, AssetProductRef, AssetServer,
+    AssetSlotRevision, AssetSourcePath, AssetStates, AssetVersion, Assets, Handle, LoadState,
+    RuntimeAssetMode, RuntimeAssetSource, importer::project_dependencies::DependencyManifest,
+    is_runtime_asset_resident, source::ProjectInput,
 };
 
 use super::{
-    AssetLoadError, AssetLoaderRegistry, DecodedAsset, ProjectImport, ProjectImportInputs,
+    AssetLoadError, AssetLoaderRegistry, PreparedAsset, ProjectImport, ProjectImportInputs,
     PublishedProjectImports, RegisteredLoader, publication_states,
 };
 
@@ -30,6 +32,43 @@ pub struct AssetReloaded {
     pub reference: AssetProductRef,
     pub handle: AssetHandleId,
     pub version: AssetVersion,
+}
+
+/// Stages a consumer replacement and commits the batch at its publication boundary.
+pub type ProjectReloadCommit =
+    Box<dyn FnOnce(&mut World, &mut ProjectReloadBatch) -> Result<(), AssetLoadError>>;
+
+/// Sources that a live consumer reads together. `id` identifies that consumer for its lifetime.
+pub struct ProjectReloadConsumer {
+    pub id: u64,
+    pub sources: BTreeSet<AssetId>,
+    /// Hold edits while the consumer is being replaced. If it retires, discard those edits.
+    pub defer: bool,
+}
+
+/// Lets a runtime consumer defer publication and check a watched batch before it commits.
+#[derive(Clone, Copy, bevy_ecs::resource::Resource)]
+pub struct ProjectReloadValidation {
+    pub(crate) consumers: fn(&World) -> Vec<ProjectReloadConsumer>,
+    validate: fn(
+        &mut World,
+        &mut ProjectReloadBatch,
+    ) -> Result<Option<ProjectReloadCommit>, AssetLoadError>,
+}
+
+impl ProjectReloadValidation {
+    pub const fn new(
+        consumers: fn(&World) -> Vec<ProjectReloadConsumer>,
+        validate: fn(
+            &mut World,
+            &mut ProjectReloadBatch,
+        ) -> Result<Option<ProjectReloadCommit>, AssetLoadError>,
+    ) -> Self {
+        Self {
+            consumers,
+            validate,
+        }
+    }
 }
 
 #[derive(Clone, Default)]
@@ -233,7 +272,7 @@ pub(super) fn record_project_import_observations(
 }
 
 pub(super) enum StagedProjectReload {
-    Publish(AssetReloaded, DecodedAsset),
+    Publish(AssetReloaded, Box<dyn ReloadAsset>),
     Retain {
         handle: AssetHandleId,
         project: Option<ProjectLoad>,
@@ -241,8 +280,86 @@ pub(super) enum StagedProjectReload {
     },
 }
 
-pub(super) type ProjectReloadCandidate =
+pub(super) trait ReloadAsset {
+    fn prepared_edges(&self) -> &[AssetDependencyEdge];
+    fn inputs(&self) -> Option<&ProjectLoad>;
+    fn preview(&mut self, world: &mut World);
+    fn end_preview(&mut self, world: &mut World);
+    fn publish(self: Box<Self>, world: &mut World, event: AssetReloaded) -> Option<Box<dyn Asset>>;
+}
+
+pub(super) struct ReloadValue<T: Asset> {
+    handle: Handle<T>,
+    prepared: Option<PreparedAsset<T>>,
+}
+
+impl<T: Asset> ReloadValue<T> {
+    pub(super) fn new(handle: AssetHandleId, prepared: PreparedAsset<T>) -> Box<Self> {
+        Box::new(Self {
+            handle: Handle::new(handle),
+            prepared: Some(prepared),
+        })
+    }
+}
+
+impl<T: Asset> ReloadAsset for ReloadValue<T> {
+    fn prepared_edges(&self) -> &[AssetDependencyEdge] {
+        self.prepared.as_ref().unwrap().dependency_edges()
+    }
+
+    fn inputs(&self) -> Option<&ProjectLoad> {
+        self.prepared.as_ref().unwrap().project.as_ref()
+    }
+
+    fn preview(&mut self, world: &mut World) {
+        world
+            .resource_mut::<Assets<T>>()
+            .reload_preview
+            .insert(self.handle.id(), self.prepared.take().unwrap());
+    }
+
+    fn end_preview(&mut self, world: &mut World) {
+        self.prepared = world
+            .resource_mut::<Assets<T>>()
+            .reload_preview
+            .remove(&self.handle.id());
+    }
+
+    fn publish(self: Box<Self>, world: &mut World, event: AssetReloaded) -> Option<Box<dyn Asset>> {
+        let prepared = self.prepared.unwrap();
+        // Keep this commit free of resource hooks and observer callbacks. All values in the batch
+        // must be in place before the watcher notifies consumers.
+        let (previous, slot) = {
+            let mut assets = world.resource_mut::<Assets<T>>();
+            let previous = assets.insert(self.handle, prepared.value);
+            (previous, assets.slot_revision(self.handle))
+        };
+        let mut states = world.resource_mut::<AssetStates>();
+        states.set_loaded(event.handle, event.version, slot);
+        states.set_dependencies(event.handle, prepared.dependencies);
+        world
+            .resource_mut::<AssetServer>()
+            .set_dependencies(event.reference, prepared.dependency_edges);
+        let kind = if previous.is_some() {
+            crate::AssetEventKind::Modified
+        } else {
+            crate::AssetEventKind::Added
+        };
+        world
+            .resource_mut::<AssetEvents>()
+            .push(event.handle, event.version, kind);
+        record_project_import_observations(world, event.handle, prepared.project, false);
+        previous.map(|value| Box::new(value) as Box<dyn Asset>)
+    }
+}
+
+type StageProjectReload =
     Box<dyn FnOnce(&World) -> Result<StagedProjectReload, AssetLoadError> + Send + Sync>;
+
+pub(super) struct ProjectReloadCandidate {
+    pub(super) dependencies: BTreeSet<AssetId>,
+    pub(super) stage: StageProjectReload,
+}
 
 struct ProjectReloadProduct {
     reference: AssetProductRef,
@@ -269,6 +386,135 @@ pub(crate) struct PreparedProjectReload {
 struct ReloadCandidates {
     decoded: Vec<ProjectReloadCandidate>,
     removed: Vec<(AssetHandleId, AssetProductRef)>,
+}
+
+/// The unpublished values and dependency edges for a project reload.
+#[derive(Default)]
+pub struct ProjectReloadBatch {
+    values: BTreeMap<AssetProductRef, (AssetReloaded, Box<dyn ReloadAsset>)>,
+    removed: BTreeMap<AssetProductRef, AssetHandleId>,
+    reloaded: Vec<AssetReloaded>,
+    retired: Vec<Box<dyn Asset>>,
+}
+
+impl ProjectReloadBatch {
+    pub fn contains(&self, reference: AssetProductRef) -> bool {
+        self.values.contains_key(&reference) || self.removed.contains_key(&reference)
+    }
+
+    pub fn event(&self, reference: AssetProductRef) -> Option<AssetReloaded> {
+        self.values.get(&reference).map(|(event, _)| *event)
+    }
+
+    pub fn dependency_edges<'a>(
+        &'a self,
+        world: &'a World,
+        reference: AssetProductRef,
+    ) -> &'a [AssetDependencyEdge] {
+        self.values.get(&reference).map_or_else(
+            || {
+                world
+                    .resource::<AssetServer>()
+                    .dependency_graph()
+                    .dependencies_of(reference)
+            },
+            |(_, asset)| asset.prepared_edges(),
+        )
+    }
+
+    /// Adds an unpublished linked value if the candidate needs a product that is not loaded yet.
+    pub fn stage_dependency(
+        &mut self,
+        world: &mut World,
+        reference: AssetProductRef,
+    ) -> Result<(), AssetLoadError> {
+        if self.removed.contains_key(&reference) {
+            return Err(AssetLoadError::NotFound { reference });
+        }
+        if self.values.contains_key(&reference) {
+            return Ok(());
+        }
+        let server = world.resource::<AssetServer>();
+        let loader = server.dependency_loader(reference)?;
+        let source = server
+            .runtime
+            .source
+            .clone()
+            .ok_or(crate::AssetError::MissingRuntimeSource)?;
+        let registry = server.runtime.registry.clone();
+        let handle = loader
+            .0
+            .reserve_reload_dependency(&mut world.resource_mut::<AssetServer>(), reference)?;
+        if !is_runtime_asset_resident(world, handle) {
+            let value = loader
+                .0
+                .prepare_reload_dependency(reference, handle, &source, &registry)?;
+            if value
+                .inputs()
+                .is_some_and(|inputs| inputs.is_pending(world))
+            {
+                return Err(AssetLoadError::ProjectInputsChanged { reference });
+            }
+            let version = world.resource::<AssetStates>().next_version(handle)?;
+            self.values.insert(
+                reference,
+                (
+                    AssetReloaded {
+                        reference,
+                        handle,
+                        version,
+                    },
+                    value,
+                ),
+            );
+        }
+        Ok(())
+    }
+
+    /// Makes candidate values available through typed asset lookups for a read-only check.
+    /// Published slot revisions, load state and graph edges keep their live values throughout.
+    pub fn inspect<T>(&mut self, world: &mut World, inspect: impl FnOnce(&World) -> T) -> T {
+        for (_, asset) in self.values.values_mut() {
+            asset.preview(world);
+        }
+        let result = catch_unwind(AssertUnwindSafe(|| inspect(world)));
+        for (_, asset) in self.values.values_mut() {
+            asset.end_preview(world);
+        }
+        result.unwrap_or_else(|panic| resume_unwind(panic))
+    }
+
+    /// Commits checked values and their edges together. Reload observers run only after the
+    /// consumer has also committed its replacement.
+    pub fn commit(&mut self, world: &mut World) -> Result<(), AssetLoadError> {
+        for (event, asset) in self.values.values() {
+            if let Some(inputs) = asset.inputs() {
+                inputs.check_current()?;
+                if inputs.is_pending(world) {
+                    return Err(AssetLoadError::ProjectInputsChanged {
+                        reference: event.reference,
+                    });
+                }
+            }
+            if world.resource::<AssetStates>().next_version(event.handle)? != event.version {
+                return Err(AssetLoadError::ProjectInputsChanged {
+                    reference: event.reference,
+                });
+            }
+        }
+        for (event, asset) in std::mem::take(&mut self.values).into_values() {
+            self.retired.extend(asset.publish(world, event));
+            self.reloaded.push(event);
+        }
+        for (reference, handle) in std::mem::take(&mut self.removed) {
+            record_project_reload_failure(
+                world,
+                handle,
+                &AssetLoadError::NotFound { reference }.to_string(),
+            );
+        }
+        Ok(())
+    }
 }
 
 pub(crate) fn resident_project_import_sources(
@@ -436,6 +682,25 @@ impl ProjectReload {
 }
 
 impl PreparedProjectReload {
+    pub(crate) fn join(mut self, other: Self) -> Self {
+        self.request.products.extend(other.request.products);
+        self.attempts.extend(other.attempts);
+        self.result = self.result.and_then(|mut candidates| {
+            let other = other.result?;
+            candidates.decoded.extend(other.decoded);
+            candidates.removed.extend(other.removed);
+            Ok(candidates)
+        });
+        self
+    }
+
+    pub(crate) fn dependency_sources(&self) -> impl Iterator<Item = AssetId> + '_ {
+        self.result
+            .iter()
+            .flat_map(|candidates| &candidates.decoded)
+            .flat_map(|candidate| candidate.dependencies.iter().copied())
+    }
+
     pub(crate) fn inputs_pending(&self, world: &World) -> bool {
         self.attempts
             .iter()
@@ -453,6 +718,9 @@ impl PreparedProjectReload {
             return None;
         }
         let result = self.result.and_then(|candidates| candidates.publish(world));
+        if matches!(result, Err(AssetLoadError::ProjectInputsChanged { .. })) {
+            return None;
+        }
         if let Err(error) = &result {
             let message = error.to_string();
             for (handle, attempt) in self.attempts {
@@ -469,43 +737,46 @@ impl PreparedProjectReload {
 impl ReloadCandidates {
     fn publish(self, world: &mut World) -> Result<(), AssetLoadError> {
         publication_states(world)?;
-        let staged = self
-            .decoded
-            .into_iter()
-            .map(|stage| stage(world))
-            .collect::<Result<Vec<_>, _>>()?;
-        // Hold replaced values and discarded candidates until the whole batch is published.
-        let mut retired = Vec::with_capacity(staged.len());
-        let mut reloaded = Vec::with_capacity(staged.len());
-        for reload in staged {
-            match reload {
-                StagedProjectReload::Publish(event, publish) => {
-                    if let Some(previous) = publish(world, event.version) {
-                        retired.push(previous);
-                        reloaded.push(event);
-                    }
+        let mut batch = ProjectReloadBatch {
+            removed: self
+                .removed
+                .into_iter()
+                .map(|(handle, reference)| (reference, handle))
+                .collect(),
+            ..ProjectReloadBatch::default()
+        };
+        let mut retained = Vec::new();
+        for candidate in self.decoded {
+            match (candidate.stage)(world)? {
+                StagedProjectReload::Publish(event, asset) => {
+                    batch.values.insert(event.reference, (event, asset));
                 }
                 StagedProjectReload::Retain {
                     handle,
                     project,
                     candidate,
                 } => {
-                    record_project_import_observations(world, handle, project, false);
-                    if let Some(state) = world.resource_mut::<AssetStates>().state_mut(handle) {
-                        state.set_load_state(LoadState::Loaded);
-                    }
-                    retired.push(candidate);
+                    retained.push((handle, project, candidate));
                 }
             }
         }
-        for (handle, reference) in self.removed {
-            record_project_reload_failure(
-                world,
-                handle,
-                &AssetLoadError::NotFound { reference }.to_string(),
-            );
+        let commit = world
+            .get_resource::<ProjectReloadValidation>()
+            .copied()
+            .map(|validation| (validation.validate)(world, &mut batch))
+            .transpose()?
+            .flatten();
+        match commit {
+            Some(commit) => commit(world, &mut batch)?,
+            None => batch.commit(world)?,
         }
-        for event in reloaded {
+        for (handle, project, _candidate) in &retained {
+            record_project_import_observations(world, *handle, project.clone(), false);
+            if let Some(state) = world.resource_mut::<AssetStates>().state_mut(*handle) {
+                state.set_load_state(LoadState::Loaded);
+            }
+        }
+        for event in batch.reloaded {
             let current = world.get_resource::<AssetStates>().is_some_and(|states| {
                 states.version(event.handle) == Some(event.version)
                     && states

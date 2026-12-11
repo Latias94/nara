@@ -52,6 +52,7 @@ pub(in crate::workflow::verify) struct TraceDestination {
     path: PathBuf,
     entry: FileEntry,
     inputs: Vec<(PathBuf, FileEntry)>,
+    archive: PathBuf,
 }
 
 struct FileEntry {
@@ -63,6 +64,7 @@ struct FileEntry {
 impl TraceDestination {
     pub(super) fn open<'a>(
         destination: &Path,
+        archive: &Path,
         inputs: impl IntoIterator<Item = &'a Path>,
     ) -> io::Result<Self> {
         let name = file_name(destination)?;
@@ -75,6 +77,8 @@ impl TraceDestination {
         }
         let path = path::absolute(destination)?;
         let entry = FileEntry::open(&path)?;
+        let archive = path::absolute(archive)?;
+        entry.protect_archive(&archive)?;
         let mut protected = Vec::new();
         for input in inputs {
             let input = path::absolute(input)?;
@@ -91,6 +95,7 @@ impl TraceDestination {
             path,
             entry,
             inputs: protected,
+            archive,
         })
     }
 
@@ -117,6 +122,7 @@ impl TraceDestination {
     }
 
     fn revalidate(&self) -> io::Result<()> {
+        self.entry.protect_archive(&self.archive)?;
         for (path, initial) in &self.inputs {
             let current = FileEntry::resolve_input(path)?;
             if !initial.directory.is_same_directory(&current.directory)?
@@ -144,6 +150,18 @@ impl TraceDestination {
 }
 
 impl FileEntry {
+    fn protect_archive(&self, path: &Path) -> io::Result<()> {
+        match Self::resolve_input(path) {
+            Ok(entry) if self.conflicts(&entry)? => Err(invalid(format!(
+                "trace output would replace the active archive {}",
+                path.display()
+            ))),
+            Ok(_) => Ok(()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error),
+        }
+    }
+
     fn open(path: &Path) -> io::Result<Self> {
         let name = file_name(path)?.to_owned();
         let directory = open_parent(path)?;

@@ -5,6 +5,8 @@ use std::{
 };
 
 use bevy_ecs::prelude::World;
+#[cfg(all(feature = "hot-reload", any(unix, windows)))]
+use nara_asset::ProjectReloadBatch;
 use nara_asset::{
     AssetDependencyEdge, AssetDependencyKind, AssetError, AssetHandleId, AssetLease,
     AssetLoadError, AssetProductRef, AssetServer, AssetSlotRevision, AssetStates, LoadState,
@@ -82,18 +84,31 @@ impl SceneDependencies {
         skip_unregistered: bool,
         root_pin: AssetLease,
     ) -> Result<Self, SceneError> {
-        let server = world.resource::<AssetServer>();
+        let recorded = if include_published_root {
+            world
+                .resource::<AssetServer>()
+                .dependency_graph()
+                .dependencies_of(root)
+        } else {
+            &[]
+        };
+        Self::from_edges(world, root, direct, recorded, skip_unregistered, root_pin)
+    }
+
+    fn from_edges(
+        world: &World,
+        root: AssetProductRef,
+        direct: &[AssetProductRef],
+        recorded: &[AssetDependencyEdge],
+        skip_unregistered: bool,
+        root_pin: AssetLease,
+    ) -> Result<Self, SceneError> {
         let mut dependencies = Self {
             root,
             direct: Vec::new(),
             required: BTreeMap::new(),
             pins: vec![root_pin],
             skip_unregistered,
-        };
-        let recorded = if include_published_root {
-            server.dependency_graph().dependencies_of(root)
-        } else {
-            &[]
         };
         for edge in
             recorded
@@ -108,6 +123,57 @@ impl SceneDependencies {
         dependencies
             .direct
             .extend(dependencies.required.keys().copied());
+        Ok(dependencies)
+    }
+
+    #[cfg(all(feature = "hot-reload", any(unix, windows)))]
+    pub(super) fn stage_reload(
+        world: &mut World,
+        batch: &mut ProjectReloadBatch,
+        root: AssetProductRef,
+        direct: &[AssetProductRef],
+        include_published_root: bool,
+        skip_unregistered: bool,
+    ) -> Result<Self, SceneError> {
+        let recorded = if include_published_root {
+            batch.dependency_edges(world, root)
+        } else {
+            &[]
+        };
+        let root_pin = world.resource::<AssetServer>().acquire_lease(root);
+        let mut dependencies =
+            Self::from_edges(world, root, direct, recorded, skip_unregistered, root_pin)?;
+        let mut pending = dependencies
+            .required
+            .keys()
+            .copied()
+            .collect::<BTreeSet<_>>();
+        while let Some(reference) = pending.pop_first() {
+            let requirement = &dependencies.required[&reference];
+            validate_kind(world, reference, requirement.expected)?;
+            if requirement.linked {
+                match batch.stage_dependency(world, reference) {
+                    Err(AssetLoadError::Request(AssetError::MissingKindLoader(_)))
+                        if skip_unregistered =>
+                    {
+                        continue;
+                    }
+                    result => result?,
+                }
+            } else {
+                world
+                    .resource::<RuntimeAssetSource>()
+                    .backend()
+                    .probe_resident(reference, requirement.expected)?;
+            }
+            // A dependency can be visited again if an embedded edge acquires a typed link.
+            let edges = batch.dependency_edges(world, reference).to_vec();
+            for edge in edges {
+                if dependencies.add_edge(world, edge)? {
+                    pending.insert(edge.target);
+                }
+            }
+        }
         Ok(dependencies)
     }
 

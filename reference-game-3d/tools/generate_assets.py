@@ -711,8 +711,8 @@ def mono_wav(signal):
 def main():
     assets = (
         ("relay-robot.glb", 1, "nara.baozi", robot_glb),
-        ("music-idle.ogg", 2, "nara.raw", lambda: ogg(standby_score(), ("-c:a", "libvorbis", "-q:a", "3"), 602)),
-        ("music-charged.opus", 3, "nara.raw", lambda: ogg(charged_score(),
+        ("music-idle.ogg", 2, "nara.audio", lambda: ogg(standby_score(), ("-c:a", "libvorbis", "-q:a", "3"), 602)),
+        ("music-charged.opus", 3, "nara.audio", lambda: ogg(charged_score(),
              ("-c:a", "libopus", "-b:a", "72k", "-vbr", "constrained", "-mapping_family", "0"), 603)),
         ("relay-cue.wav", 4, "nara.audio", relay_cue),
         ("pilot-footstep.wav", 5, "nara.audio", pilot_footstep),

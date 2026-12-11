@@ -205,7 +205,7 @@ impl Cooker {
         )?;
         let catalog = ComponentSchemaCatalog::from_components(scene_schemas(&project_schemas)?)?;
         let cache = policy
-            .publish_caches
+            .use_import_cache
             .then(|| ImportCache::new(source.root()).ok())
             .flatten()
             .map(ImportCache::best_effort);
@@ -294,6 +294,12 @@ impl Cooker {
         while let Some((reference, owner)) = pending.pop_first() {
             check_stop(stop)?;
             let id = reference.source_id();
+            if nara_scene::cooked::boot::uses_boot_index_id(reference) {
+                return Err(NpakError::InvalidHeader(
+                    "ordinary assets may not use the reserved scene boot index UUID",
+                )
+                .into());
+            }
             if imported.insert(id) {
                 let source = self.asset(id).map_err(|error| match error {
                     DeliveryError::MissingAsset(_) if owner.is_some() => {
@@ -1445,9 +1451,14 @@ impl Pack {
         boot: &[AssetProductRef],
     ) -> Result<(), NpakError> {
         use nara_scene::cooked::boot::{
-            MAX_BOOT_PRODUCT_BYTES, boot_index_entry, encode_boot_products,
+            MAX_BOOT_PRODUCT_BYTES, boot_index_entry, encode_boot_products, uses_boot_index_id,
         };
 
+        if self.products.keys().copied().any(uses_boot_index_id) {
+            return Err(NpakError::InvalidHeader(
+                "ordinary assets may not use the reserved scene boot index UUID",
+            ));
+        }
         let boot_bytes: u64 = boot
             .iter()
             .map(|key| self.products[key].bytes.len() as u64)

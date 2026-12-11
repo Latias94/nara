@@ -7,7 +7,7 @@ use serde::{
     },
 };
 
-use super::{DataTableError, TableRowRef};
+use super::{DataTableError, TableFieldType, TableRowRef};
 
 type Error = de::value::Error;
 
@@ -16,14 +16,60 @@ impl<'a> TableRowRef<'a> {
     /// including names declared with `#[serde(rename)]`. Missing cells use Serde defaults,
     /// and unknown columns follow the record's Serde policy.
     pub fn deserialize<R: Deserialize<'a>>(self) -> Result<R, DataTableError> {
-        let fields = self
-            .fields()
-            .map(|(name, value)| (BorrowedStrDeserializer::new(name), Cell(value)));
+        let fields = self.fields().map(|(column, value)| {
+            (
+                BorrowedStrDeserializer::new(&column.name),
+                Cell(value, Some(column.kind)),
+            )
+        });
         Ok(R::deserialize(MapDeserializer::new(fields))?)
     }
 }
 
-struct Cell<'a>(&'a ComponentValue);
+struct Cell<'a>(&'a ComponentValue, Option<TableFieldType>);
+
+enum PrimaryReferenceField {
+    Source(String),
+    Product,
+}
+
+impl<'de> IntoDeserializer<'de, Error> for PrimaryReferenceField {
+    type Deserializer = Self;
+
+    fn into_deserializer(self) -> Self {
+        self
+    }
+}
+
+impl<'de> Deserializer<'de> for PrimaryReferenceField {
+    type Error = Error;
+
+    fn deserialize_any<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Error> {
+        match self {
+            Self::Source(source) => visitor.visit_string(source),
+            Self::Product => {
+                MapDeserializer::new([("kind", "primary")].into_iter()).deserialize_any(visitor)
+            }
+        }
+    }
+
+    serde::forward_to_deserialize_any! {
+        bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string bytes byte_buf
+        option unit unit_struct newtype_struct seq tuple tuple_struct map struct enum identifier ignored_any
+    }
+}
+
+fn visit_record<'de, V: Visitor<'de>>(
+    fields: &'de std::collections::BTreeMap<String, ComponentValue>,
+    visitor: V,
+) -> Result<V::Value, Error> {
+    MapDeserializer::new(
+        fields
+            .iter()
+            .map(|(name, value)| (BorrowedStrDeserializer::new(name), Cell(value, None))),
+    )
+    .deserialize_any(visitor)
+}
 
 macro_rules! integer_deserializers {
     ($cell:ident, $visit:ident, $($method:ident),+ $(,)?) => {
@@ -76,14 +122,28 @@ impl<'de> Deserializer<'de> for Cell<'de> {
             ComponentValue::String(value) => visitor.visit_borrowed_str(value),
             ComponentValue::AssetReference(value) => visitor.visit_string(value.to_string()),
             ComponentValue::List(values) => {
-                SeqDeserializer::new(values.iter().map(Cell)).deserialize_any(visitor)
+                SeqDeserializer::new(values.iter().map(|value| Cell(value, None)))
+                    .deserialize_any(visitor)
             }
-            ComponentValue::Map(fields) => MapDeserializer::new(
-                fields
-                    .iter()
-                    .map(|(name, value)| (BorrowedStrDeserializer::new(name), Cell(value))),
-            )
-            .deserialize_any(visitor),
+            ComponentValue::Map(fields) => {
+                let channels: &[&str] = match self.1 {
+                    Some(TableFieldType::Vec2) => &["x", "y"],
+                    Some(TableFieldType::Vec3) => &["x", "y", "z"],
+                    Some(TableFieldType::Vec4) => &["x", "y", "z", "w"],
+                    Some(TableFieldType::Color) => &["r", "g", "b", "a"],
+                    Some(TableFieldType::AssetRef) => {
+                        let Some(ComponentValue::Map(reference)) = fields.get("value") else {
+                            return Err(de::Error::custom(
+                                "expected a table asset product reference",
+                            ));
+                        };
+                        return visit_record(reference, visitor);
+                    }
+                    _ => return visit_record(fields, visitor),
+                };
+                SeqDeserializer::new(channels.iter().map(|name| Cell(&fields[*name], None)))
+                    .deserialize_any(visitor)
+            }
             _ => Err(de::Error::custom("unsupported table cell type")),
         }
     }
@@ -137,8 +197,28 @@ impl<'de> Deserializer<'de> for Cell<'de> {
         }
     }
 
+    fn deserialize_struct<V: Visitor<'de>>(
+        self,
+        name: &'static str,
+        _fields: &'static [&'static str],
+        visitor: V,
+    ) -> Result<V::Value, Error> {
+        if name == "AssetProductRef"
+            && let ComponentValue::AssetReference(source) = self.0
+        {
+            // The primary reference shares its stored cell representation with AssetId.
+            // Keep the UUID string for AssetId's scalar deserializer.
+            let entries = [
+                ("source", PrimaryReferenceField::Source(source.to_string())),
+                ("product", PrimaryReferenceField::Product),
+            ];
+            return MapDeserializer::new(entries.into_iter()).deserialize_any(visitor);
+        }
+        self.deserialize_any(visitor)
+    }
+
     serde::forward_to_deserialize_any! {
-        bool char str string bytes byte_buf unit unit_struct seq tuple tuple_struct map struct
+        bool char str string bytes byte_buf unit unit_struct seq tuple tuple_struct map
         identifier ignored_any
     }
 }

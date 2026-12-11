@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use nara::{
     audio::AudioBusId,
     ecs::bevy_ecs::{error::Result as SystemResult, message::Messages},
@@ -86,6 +88,7 @@ fn unit_gain(value: f32, previous: f32) -> f32 {
 #[derive(Default, Resource)]
 struct SettingsStorage {
     saved: Settings,
+    decoded_snapshot: Option<Arc<SettingsSnapshot>>,
     applied: Option<Settings>,
     // The last explicit edit submitted to the slot. Later UI edits stay live when it settles.
     submitted: Option<Settings>,
@@ -274,18 +277,6 @@ pub(super) fn save(world: &mut World) -> SystemResult {
     Ok(())
 }
 
-#[cfg(target_arch = "wasm32")]
-pub(super) fn attach_web_slot(world: &mut World, mut slot: ManagedSaveSlot<SettingsSnapshot>) {
-    let storage = world.resource::<SettingsStorage>();
-    if let Some(edited) = &storage.submitted
-        && let Err(error) =
-            slot.checkpoint(SettingsSnapshot::checkpoint(edited, &storage.saved, None))
-    {
-        eprintln!("Night Relay could not save settings: {error}");
-    }
-    world.insert_resource(slot);
-}
-
 pub(super) fn poll_save(world: &mut World) -> SystemResult {
     let delta = world.resource::<RealTime>().delta;
     if let Some(mut slot) = world.get_resource_mut::<ManagedSaveSlot<SettingsSnapshot>>() {
@@ -306,12 +297,21 @@ fn settle_save(world: &mut World) -> bool {
         return false;
     }
     let ready = matches!(slot.status(), SaveSlotStatus::Ready);
-    let Some(latest) = slot
-        .snapshot()
-        .cloned()
-        .map(SettingsSnapshot::into_settings)
-    else {
+    let Some(snapshot) = slot.shared_snapshot() else {
         return false;
+    };
+    let storage = world.resource::<SettingsStorage>();
+    let unchanged = storage
+        .decoded_snapshot
+        .as_ref()
+        .is_some_and(|previous| Arc::ptr_eq(previous, &snapshot));
+    if unchanged && (!ready || storage.submitted.is_none()) {
+        return false;
+    }
+    let latest = if unchanged {
+        storage.saved.clone()
+    } else {
+        (*snapshot).clone().into_settings()
     };
     let mut live = world.resource::<Settings>().clone();
     let mut storage = world.resource_mut::<SettingsStorage>();
@@ -332,6 +332,7 @@ fn settle_save(world: &mut World) -> bool {
         );
     }
     storage.saved = latest;
+    storage.decoded_snapshot = Some(snapshot);
     if world.resource::<Settings>() == &live {
         return false;
     }

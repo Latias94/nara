@@ -111,7 +111,9 @@ impl ProjectManifest {
     pub fn parse_toml(source: &str) -> Result<Self, toml::de::Error> {
         toml::from_str(source)
     }
+}
 
+impl<A> ProjectManifest<A> {
     /// Checks the labels against every use of their registry in an admitted schema catalog.
     pub fn validate_bitmasks(&self, schemas: &[ComponentSchema]) -> Result<(), BitmaskLabelError> {
         if !self.bitmasks.is_empty() {

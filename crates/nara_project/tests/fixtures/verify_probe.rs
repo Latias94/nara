@@ -4,8 +4,9 @@ fn main() {
     let args: Vec<_> = env::args_os().skip(1).collect();
     if args == ["--version"] {
         println!("nara-shot {}", env!("SHOT_TEST_VERSION"));
-    } else if args == ["--budget", "--json"] {
-        fs::write("live-budget-probe-ran", b"ok").unwrap();
+    } else if args.starts_with(&["--budget".into(), "--json".into(), "--scene".into()]) {
+        assert_eq!(args.len(), 4);
+        fs::write("live-budget-probe-ran", args[3].to_str().unwrap()).unwrap();
         println!(r#"{{"entity_count":11}}"#);
     } else {
         let arg = |flag| Path::new(&args[args.iter().position(|value| value == flag).unwrap() + 1]);

@@ -6,9 +6,21 @@ use super::*;
 
 #[test]
 fn ron_literals_follow_the_column_schema() {
+    use nara_asset::AssetProductRef;
+
+    #[derive(Deserialize)]
+    struct Visuals {
+        pos: Vec2,
+        tint: nara_core::Color,
+        icon: AssetProductRef,
+        fallback: AssetProductRef,
+    }
+
     let source = r#"(
         rows: [{"id": 18446744073709551615, "delta": -2, "pos": (1.0, 2.0),
                 "ratio": 0.5, "flag": true, "tags": ["a", "b"],
+                "tint": (0.1, 0.2, 0.3, 0.4),
+                "fallback": "20000000-0000-0000-0000-000000000003",
                 "icon": (source: "20000000-0000-0000-0000-000000000001",
                          product: (kind: "subproduct", id: "20000000-0000-0000-0000-000000000002"))}],
         columns: [
@@ -16,6 +28,7 @@ fn ron_literals_follow_the_column_schema() {
             (name: "name", default: Some("shield"), kind: String),
             (name: "pos", kind: Vec2), (name: "ratio", kind: F32), (name: "flag", kind: Bool),
             (name: "tags", kind: StringList),
+            (name: "tint", kind: Color), (name: "fallback", kind: AssetRef),
             (name: "icon", kind: AssetRef, default: Some("20000000-0000-0000-0000-000000000003")),
         ],
         version: 1, table_id: "inventory", primary_key: "id",
@@ -28,6 +41,17 @@ fn ron_literals_follow_the_column_schema() {
     assert_eq!(row.decode::<f32>("ratio").unwrap(), 0.5);
     assert!(row.decode::<bool>("flag").unwrap());
     assert_eq!(row.decode::<Vec<String>>("tags").unwrap(), ["a", "b"]);
+    let visuals: Visuals = row.deserialize().unwrap();
+    assert_eq!(visuals.pos, row.decode::<Vec2>("pos").unwrap());
+    assert_eq!(
+        visuals.tint,
+        row.decode::<nara_core::Color>("tint").unwrap()
+    );
+    assert_eq!(visuals.icon, row.decode::<AssetProductRef>("icon").unwrap());
+    assert_eq!(
+        visuals.fallback,
+        row.decode::<AssetProductRef>("fallback").unwrap()
+    );
     assert_eq!(table.asset_dependencies().len(), 2);
     assert!(!table.asset_dependencies()[0].is_primary());
     assert!(table.asset_dependencies()[1].is_primary());

@@ -181,6 +181,15 @@ impl AssetServer {
         &mut self,
         reference: AssetProductRef,
     ) -> Result<AssetHandleId, AssetError> {
+        self.dependency_loader(reference)?
+            .0
+            .request(self, reference)
+    }
+
+    pub(super) fn dependency_loader(
+        &self,
+        reference: AssetProductRef,
+    ) -> Result<RegisteredLoader, AssetError> {
         let kind = self
             .runtime
             .source
@@ -196,11 +205,7 @@ impl AssetServer {
                     AssetError::UnknownRuntimeProductKind(reference)
                 }
             })?;
-        self.runtime
-            .registry
-            .kind_loader(kind)?
-            .0
-            .request(self, reference)
+        self.runtime.registry.kind_loader(kind)
     }
 }
 

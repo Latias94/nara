@@ -344,7 +344,7 @@ fn starter_3d_generates_fresh_ids_and_cooks_cleanly() {
 
         let mut scene = SceneDocument::read(project.join("assets/main.scene.ron")).unwrap();
         let mut prefab = SceneDocument::read(project.join("assets/beacon.prefab.ron")).unwrap();
-        assert_eq!(scene.entities.len(), 4);
+        assert_eq!(scene.entities.len(), 5);
         assert_eq!(prefab.entities.len(), 1);
         for id in [
             scene_asset.as_uuid(),
@@ -403,7 +403,10 @@ fn assert_starter_3d_cook(
     use nara_reflect::{ComponentRegistryPlugin, Schema};
     use nara_scene::{
         Name, RegisterSceneComponent, SceneAssetLoader, SceneManager, ScenePlugin,
-        components::{AmbientLight, Collider3dSource, DirectionalLight, PointLight, Transform3d},
+        components::{
+            AmbientLight, Camera3dSource, Collider3dSource, DirectionalLight, PointLight,
+            Transform3d,
+        },
         switch_scene_asset_sync, switch_scene_sync,
     };
 
@@ -455,6 +458,19 @@ fn assert_starter_3d_cook(
                 row.name
             );
         }
+        let mut cameras = entities
+            .values()
+            .copied()
+            .filter(|&entity| world.get::<Camera3dSource>(entity).is_some());
+        assert_eq!(cameras.next(), Some(entity("Camera")));
+        assert_eq!(cameras.next(), None);
+        assert_eq!(
+            world
+                .get::<Transform3d>(entity("Camera"))
+                .unwrap()
+                .translation,
+            Vec3::new(5.0, 3.8, 5.8)
+        );
         assert!(
             world
                 .get::<DirectionalLight>(entity("Skylight"))

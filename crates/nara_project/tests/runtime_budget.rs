@@ -90,7 +90,8 @@ fn cli_checks_inclusive_project_limits_and_exports_replayable_trace() {
     let report = verify(
         root.path(),
         &[
-            "--budget",
+            "--suite",
+            "budget",
             "--budget-report",
             "snapshot.json",
             "--trace-out",
@@ -682,10 +683,15 @@ fn cli_rejects_trace_destinations_that_name_verification_inputs() {
     let config = r#"{"max_vram_mb":8.5}"#;
     fs::write(root.join("limits.json"), config).unwrap();
     let manifest = fs::read_to_string(root.join("nara.toml")).unwrap();
+    fs::create_dir(root.join(".nara")).unwrap();
+    fs::write(root.join(".nara/game.npak"), "active archive").unwrap();
+    fs::hard_link(root.join(".nara/game.npak"), root.join("archive-alias")).unwrap();
     for (destination, input, contents) in [
         ("./snapshot.json", "snapshot.json", SNAPSHOT),
         ("nara.toml", "nara.toml", manifest.as_str()),
         ("limits.json", "limits.json", config),
+        (".nara/game.npak", ".nara/game.npak", "active archive"),
+        ("archive-alias", ".nara/game.npak", "active archive"),
     ] {
         let report = verify(
             root,
@@ -975,8 +981,25 @@ fn workflow_rejects_missing_or_partial_measurements_for_enabled_metrics() {
 
 #[test]
 fn cli_runs_only_trusted_budget_probes_and_requires_a_successful_capture() {
-    let root = fixture(LIMITS);
+    const LIVE: &str = "0193f300-657f-7000-8000-000000000101";
+    const FAILING: &str = "0193f300-657f-7000-8000-000000000102";
+    let root = fixture(&format!(
+        "{LIMITS}\n[delivery]\nscenes = ['assets/live.scene.ron']\n"
+    ));
     let root = root.path();
+    fs::create_dir(root.join("assets")).unwrap();
+    for (name, id) in [("live", LIVE), ("fail", FAILING)] {
+        fs::write(
+            root.join(format!("assets/{name}.scene.ron")),
+            format!(r#"Scene(version: 1, id: "{id}", entities: [])"#),
+        )
+        .unwrap();
+        fs::write(
+            root.join(format!("assets/{name}.scene.ron.meta")),
+            format!(r#"AssetMeta(id: "{id}", importer: "nara.scene", settings: ())"#),
+        )
+        .unwrap();
+    }
     let helper_path = format!(
         "tools with spaces/budget-probe{}",
         std::env::consts::EXE_SUFFIX
@@ -1021,13 +1044,23 @@ fn cli_runs_only_trusted_budget_probes_and_requires_a_successful_capture() {
     assert_eq!(report["budget"]["checks"][3]["observed"], 11);
     assert_eq!(
         fs::read_to_string(root.join("budget-probe-ran")).unwrap(),
-        "live.scene.ron"
+        LIVE
     );
     assert!(
-        String::from_utf8_lossy(&output.stderr).contains("Budget probe measured live.scene.ron")
+        String::from_utf8_lossy(&output.stderr).contains(&format!("Budget probe measured {LIVE}"))
     );
     let trace = trace(root, "live.trace.json");
     assert_eq!(trace["traceEvents"][2]["args"]["passed"], 5);
+
+    verify(
+        root,
+        &["--suite", "budget", "--trusted", "--helper", &helper_path],
+        0,
+    );
+    assert_eq!(
+        fs::read_to_string(root.join("budget-probe-ran")).unwrap(),
+        LIVE
+    );
 
     let report = verify(
         root,
@@ -1052,7 +1085,8 @@ fn cli_runs_only_trusted_budget_probes_and_requires_a_successful_capture() {
 #[test]
 fn cli_runs_perf_capture_and_live_budget_with_the_same_helper() {
     const SCENE: &str = "0193f300-657f-7000-8000-000000000101";
-    let root = fixture("[verify.budget]\nmax_entities = 25\n");
+    let root =
+        fixture("[verify.budget]\nmax_entities = 25\n[delivery]\nscenes = ['chosen.scene.ron']\n");
     let root = root.path();
     fs::write(
         root.join("Cargo.toml"),
@@ -1137,5 +1171,8 @@ fn cli_runs_perf_capture_and_live_budget_with_the_same_helper() {
     assert_eq!(report["perf"]["max_frame_ns"], 200);
     assert_eq!(report["budget"]["checks"][0]["observed"], 11);
     assert!(root.join("perf-probe-ran").exists());
-    assert!(root.join("live-budget-probe-ran").exists());
+    assert_eq!(
+        fs::read_to_string(root.join("live-budget-probe-ran")).unwrap(),
+        SCENE
+    );
 }

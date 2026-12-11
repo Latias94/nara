@@ -73,8 +73,13 @@ fn only_the_asset_tree_and_its_mount_path_are_relevant() {
     let root = Path::new("project").join("content").join("assets");
     let rename = EventKind::Modify(ModifyKind::Name(RenameMode::Both));
     let event = |kind, path: &Path| {
-        relevant_change(Ok(Event::new(kind).add_path(path.into())), &root, None)
-            .map(|change| change.kind)
+        relevant_change(
+            Ok(Event::new(kind).add_path(path.into())),
+            &root,
+            None,
+            |_, _| false,
+        )
+        .map(|change| change.kind)
     };
     assert_eq!(event(rename, Path::new("project/target")), None);
     assert_eq!(event(rename, Path::new("project/content/unrelated")), None);
@@ -121,6 +126,7 @@ fn only_the_asset_tree_and_its_mount_path_are_relevant() {
                 .add_path(root.join("ship.png"))),
             &root,
             None,
+            |_, _| false,
         )
         .map(|change| change.kind),
         Some(ChangeKind::Catalogue),
@@ -136,12 +142,12 @@ fn ignore_file_edits_request_a_full_project_catalogue_scan() {
         let event = Event::new(edit)
             .add_path(directory.join(".naraignore"))
             .add_path(root.join("ship.png"));
-        let change = relevant_change(Ok(event), &root, Some(project)).unwrap();
+        let change = relevant_change(Ok(event), &root, Some(project), |_, _| true).unwrap();
         assert_eq!(change.kind, ChangeKind::Catalogue);
         assert!(change.paths.is_empty());
     }
     let nested = Event::new(edit).add_path(root.join("nested/.naraignore"));
-    assert!(relevant_change(Ok(nested), &root, Some(project)).is_none());
+    assert!(relevant_change(Ok(nested), &root, Some(project), |_, _| false).is_none());
 }
 
 fn wait_for_change(watcher: &AssetWatcher) -> notify::Result<()> {

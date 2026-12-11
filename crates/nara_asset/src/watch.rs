@@ -16,7 +16,7 @@ use nara_app::{
 use nara_ecs::{Res, ResMut, Resource, bevy_ecs::error::Result};
 use notify::{
     Config, EventKind, RecommendedWatcher, RecursiveMode, Watcher,
-    event::{AccessKind, AccessMode, ModifyKind},
+    event::{AccessKind, AccessMode, CreateKind, ModifyKind, RemoveKind},
 };
 
 use crate::image::{IMAGE_PLUGIN_ID, ImageAsset, ImageSourceDirectory};
@@ -83,7 +83,12 @@ impl AssetWatcher {
         loop {
             match fs::canonicalize(anchor) {
                 Ok(canonical) => {
-                    return Self::start(canonical, directory_suffix(&directory, anchor)?, false);
+                    return Self::start(
+                        canonical,
+                        directory_suffix(&directory, anchor)?,
+                        false,
+                        |_, _| false,
+                    );
                 }
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {
                     anchor = anchor.parent().ok_or_else(|| notify::Error::io(error))?;
@@ -97,6 +102,14 @@ impl AssetWatcher {
     /// Only the asset directory is watched recursively. The directories leading to it are
     /// watched shallowly so that creating or replacing any part of the path is observed.
     pub fn under(project_root: &Path, directory: &Path) -> notify::Result<Self> {
+        Self::under_with_filter(project_root, directory, |_, _| false)
+    }
+
+    fn under_with_filter(
+        project_root: &Path,
+        directory: &Path,
+        ignored: impl Fn(&Path, bool) -> bool + Send + 'static,
+    ) -> notify::Result<Self> {
         let suffix = directory_suffix(directory, project_root)?;
         if suffix.as_os_str().is_empty() {
             return Err(notify::Error::generic(
@@ -106,10 +119,15 @@ impl AssetWatcher {
         }
         let anchor = fs::canonicalize(project_root)
             .map_err(|error| notify::Error::io(error).add_path(project_root.to_owned()))?;
-        Self::start(anchor, suffix, true)
+        Self::start(anchor, suffix, true, ignored)
     }
 
-    fn start(anchor: PathBuf, suffix: &Path, watch_ignore_files: bool) -> notify::Result<Self> {
+    fn start(
+        anchor: PathBuf,
+        suffix: &Path,
+        watch_ignore_files: bool,
+        ignored: impl Fn(&Path, bool) -> bool + Send + 'static,
+    ) -> notify::Result<Self> {
         let root = anchor.join(suffix);
         let changes = Arc::new(Mutex::new(PendingChange::default()));
         let signal = Arc::clone(&changes);
@@ -117,7 +135,8 @@ impl AssetWatcher {
         let project = watch_ignore_files.then(|| anchor.clone());
         let mut watcher = RecommendedWatcher::new(
             move |event| {
-                if let Some(change) = relevant_change(event, &target, project.as_deref()) {
+                if let Some(change) = relevant_change(event, &target, project.as_deref(), &ignored)
+                {
                     signal.lock().unwrap().record(Instant::now(), change);
                 }
             },
@@ -257,8 +276,9 @@ fn relevant_change(
     event: notify::Result<notify::Event>,
     root: &Path,
     project: Option<&Path>,
+    ignored: impl Fn(&Path, bool) -> bool,
 ) -> Option<AssetChange> {
-    let (paths, topology, uncertain) = match event {
+    let (paths, topology, uncertain, folder) = match event {
         Ok(event) if event.need_rescan() => return Some(ChangeKind::Remount.into()),
         Ok(event) => {
             if event.kind.is_access()
@@ -276,10 +296,14 @@ fn relevant_change(
                 event.kind,
                 EventKind::Any | EventKind::Other | EventKind::Modify(ModifyKind::Other)
             );
-            (event.paths, topology, uncertain)
+            let folder = matches!(
+                event.kind,
+                EventKind::Create(CreateKind::Folder) | EventKind::Remove(RemoveKind::Folder)
+            );
+            (event.paths, topology, uncertain, folder)
         }
         Err(error) if error.paths.is_empty() => return Some(ChangeKind::Remount.into()),
-        Err(error) => (error.paths, true, true),
+        Err(error) => (error.paths, true, true, false),
     };
     let mut change = AssetChange::from(ChangeKind::Content);
     let mut ignore_changed = false;
@@ -302,6 +326,7 @@ fn relevant_change(
             && relative
                 .components()
                 .all(|part| !part.as_os_str().as_encoded_bytes().starts_with(b"."))
+            && !ignored(&path, folder)
         {
             if topology
                 || uncertain
