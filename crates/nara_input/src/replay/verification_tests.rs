@@ -1,5 +1,7 @@
 use std::{convert::Infallible, time::Duration};
 
+use nara_app::{App, FixedTime};
+
 use super::*;
 
 fn fixture() -> ReplayLog {

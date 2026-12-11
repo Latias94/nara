@@ -1,3 +1,5 @@
+#![cfg(not(target_arch = "wasm32"))]
+
 use std::{collections::BTreeSet, error::Error, process::Command};
 
 use nara::reflect::{ComponentCapability, ComponentSchemaCatalog, ComponentValue};

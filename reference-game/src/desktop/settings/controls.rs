@@ -325,7 +325,7 @@ impl Settings {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, not(target_arch = "wasm32")))]
     pub(in crate::desktop) fn pause_bindings(&self) -> [InputBinding; 2] {
         [BindDevice::Keyboard, BindDevice::Gamepad].map(|device| {
             self.binding(BindingSlot {

@@ -20,8 +20,6 @@ use crate::{
 };
 
 type GameResult<T> = Result<T, Box<dyn Error>>;
-#[cfg(test)]
-const STEP: Duration = FixedTime::DEFAULT_TIMESTEP;
 pub const MAX_ROUNDS: u32 = 200;
 #[cfg(test)]
 const START: Vec2 = at(2, 2);
@@ -252,17 +250,25 @@ mod tests {
         let round = resumed.world().resource::<Round>();
         assert_eq!(round.status(), RoundStatus::Escaped);
         assert_eq!(round.collected(), CELL_COUNT);
-        stale.clear(Duration::from_millis(1));
+        let completed = SaveSnapshot {
+            sector_two_best_ms: Some(round.elapsed.as_millis() as u64),
+            ..expected
+        };
         let reopened = SaveStore::in_dir(temporary.path());
         let second = nara::tasks::block_on(reopened.load_async::<SaveSnapshot>(&key))?;
         assert_eq!(second.revision.unwrap().revision, 2);
-        assert_eq!(
-            second.value,
-            Some(SaveSnapshot {
-                sector_two_best_ms: Some(round.elapsed.as_millis() as u64),
-                ..expected
-            }),
-        );
+        assert_eq!(second.value, Some(completed));
+
+        stale.sector = Sector::One;
+        stale.clear(Duration::from_millis(1));
+        let merged = SaveSnapshot {
+            sector_one_best_ms: Some(1),
+            ..completed
+        };
+        let latest = nara::tasks::block_on(reopened.load_async::<SaveSnapshot>(&key))?;
+        assert_eq!(latest.revision.unwrap().revision, 3);
+        assert_eq!(latest.value, Some(merged));
+        assert_eq!(stale.progress, merged);
         Ok(())
     }
 

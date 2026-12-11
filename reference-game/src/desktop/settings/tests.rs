@@ -414,3 +414,50 @@ fn apply_updates_live_controls_and_preserves_action_map_contexts() {
         0
     );
 }
+
+#[test]
+fn desktop_settings_reapplies_pending_edits_to_a_concurrent_save() {
+    use nara::save::MemorySaveBackend;
+
+    let backend = MemorySaveBackend::default();
+    let store = SaveStore::with_backend(backend.clone());
+    let remote_store = SaveStore::with_backend(backend);
+    remote_store
+        .save(SAVE_SLOT, &SettingsSnapshot::from(&Settings::default()))
+        .unwrap();
+    let mut saved = read_settings(store.load_with_backup(SAVE_SLOT)).unwrap();
+    let mut edited = saved.clone();
+    edited.master = 0.25;
+    let keyboard_slot = key_slot(ControlAction::Up);
+    let keyboard_binding = InputBinding::Key(KeyCode::KeyJ);
+    edited.rebind(keyboard_slot, keyboard_binding).unwrap();
+
+    let mut remote = Settings {
+        master: 0.75,
+        sfx: 0.5,
+        muted: true,
+        ..saved.clone()
+    };
+    let gamepad_slot = pad_slot(ControlAction::Restart);
+    let gamepad_binding = InputBinding::GamepadButton(GamepadButton::North.code());
+    remote.rebind(gamepad_slot, gamepad_binding).unwrap();
+    let remote_commit = remote_store
+        .save(SAVE_SLOT, &SettingsSnapshot::from(&remote))
+        .unwrap();
+
+    save_desktop_settings(&store, &mut saved, &mut edited).unwrap();
+    assert_eq!(edited.master, 0.25);
+    assert_eq!(edited.sfx, 0.5);
+    assert!(edited.muted);
+    assert_eq!(edited.binding(keyboard_slot), keyboard_binding);
+    assert_eq!(edited.binding(gamepad_slot), gamepad_binding);
+    let loaded = remote_store
+        .load_with_backup::<SettingsSnapshot>(SAVE_SLOT)
+        .unwrap();
+    assert_eq!(
+        loaded.revision.unwrap().revision,
+        remote_commit.revision.revision + 1
+    );
+    assert_eq!(loaded.value.into_settings(), edited);
+    assert_eq!(saved, edited);
+}

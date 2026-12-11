@@ -1,5 +1,8 @@
-use nara::{prelude::*, scene::SceneError};
+use nara::prelude::*;
+#[cfg(any(feature = "desktop", feature = "schema", not(target_arch = "wasm32")))]
+use nara::scene::SceneError;
 
+#[cfg(any(feature = "desktop", feature = "schema", not(target_arch = "wasm32")))]
 use crate::RunRules;
 
 #[derive(Component, Default, Schema)]
@@ -45,7 +48,8 @@ impl Default for PatrolDrone {
 )]
 pub(crate) struct ExtractionGate;
 
-pub(crate) fn register_scene_roles(app: &mut App) -> Result<(), SceneError> {
+#[cfg(any(feature = "desktop", feature = "schema", not(target_arch = "wasm32")))]
+pub(crate) fn register_scene_roles(app: &mut App) -> Result<(), Box<SceneError>> {
     app.register_scene_component::<RunRules>()?
         .register_scene_component::<Pilot>()?
         .register_scene_component::<PowerCell>()?
@@ -57,7 +61,7 @@ pub(crate) fn register_scene_roles(app: &mut App) -> Result<(), SceneError> {
 /// Registers the catalog in the exporter, whose minimal plugins do not install audio.
 #[cfg(feature = "schema")]
 pub fn register_game_schema(app: &mut App) -> Result<(), SceneError> {
-    register_scene_roles(app)?;
+    register_scene_roles(app).map_err(|error| *error)?;
     app.register_scene_component::<AudioClipSource>()?;
     Ok(())
 }

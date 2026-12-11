@@ -1,0 +1,252 @@
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    time::Duration,
+};
+
+use crate::{
+    ActionContext, ActionEdge, ActionId, ActionState, ActionValue, InputSeatId,
+    MAX_ACTION_BINDINGS, MAX_SEAT_ACTION_MAPS,
+};
+
+use super::{
+    RecordedActions, RecordedTick, ReplayCausalEvent, ReplayError, ReplayLog, ReplayMetadata,
+    ReplayMetadataError, ReplayObservation,
+};
+
+impl RecordedActions {
+    pub fn from_held(
+        actions: impl IntoIterator<Item = (InputSeatId, ActionId, ActionContext, ActionValue)>,
+    ) -> Result<Self, ReplayError> {
+        Self::from_resolved(actions, [])
+    }
+
+    /// Builds a fixed input snapshot from held values and ordered action edges.
+    pub fn from_resolved(
+        actions: impl IntoIterator<Item = (InputSeatId, ActionId, ActionContext, ActionValue)>,
+        edges: impl IntoIterator<Item = ActionEdge>,
+    ) -> Result<Self, ReplayError> {
+        let held = actions
+            .into_iter()
+            .take(ReplayLog::MAX_HELD_ACTIONS_PER_TICK + 1)
+            .collect();
+        let snapshot = Self {
+            held,
+            edges: edges
+                .into_iter()
+                .take(ReplayLog::MAX_EDGES_PER_TICK + 1)
+                .collect(),
+            ..Self::default()
+        };
+        if !snapshot.is_valid() {
+            return Err(ReplayError::InvalidLog);
+        }
+        Ok(snapshot)
+    }
+
+    #[must_use]
+    pub fn from_state(state: &ActionState) -> Self {
+        state.recorded()
+    }
+
+    /// Replaces the given action state with this snapshot.
+    pub fn load_input(&self, state: &mut ActionState) {
+        state.load_recorded(self);
+    }
+
+    pub(super) fn matches(&self, actual: &Self) -> bool {
+        self.edges == actual.edges
+            && keyed_values_match(&self.held, &actual.held)
+            && keyed_values_match(&self.progress, &actual.progress)
+    }
+
+    fn is_valid(&self) -> bool {
+        self.within_limits()
+            && self.has_unique_held_keys()
+            && self.valid_progress()
+            && self
+                .held
+                .iter()
+                .map(|entry| entry.3)
+                .chain(self.edges.iter().map(|edge| edge.value))
+                .all(|value| match value {
+                    ActionValue::Axis2d(value) => {
+                        value.is_finite() && value.length_squared() <= 1.0 + 4.0 * f32::EPSILON
+                    }
+                    _ => true,
+                })
+    }
+    fn within_limits(&self) -> bool {
+        self.held.len() <= ReplayLog::MAX_HELD_ACTIONS_PER_TICK
+            && self.edges.len() <= ReplayLog::MAX_EDGES_PER_TICK
+            && self.progress.len() <= ReplayLog::MAX_HELD_ACTIONS_PER_TICK
+    }
+
+    fn valid_progress(&self) -> bool {
+        let mut progress = BTreeSet::new();
+        self.progress.iter().all(|(seat, action, context, value)| {
+            (0.0..=1.0).contains(value) && progress.insert((*seat, action, context))
+        })
+    }
+
+    fn has_unique_held_keys(&self) -> bool {
+        let mut keys = BTreeSet::new();
+        self.held
+            .iter()
+            .all(|(seat, action, context, _)| keys.insert((*seat, action, context)))
+    }
+}
+
+fn keyed_values_match<T: PartialEq>(
+    expected: &[(InputSeatId, ActionId, ActionContext, T)],
+    actual: &[(InputSeatId, ActionId, ActionContext, T)],
+) -> bool {
+    if expected == actual {
+        return true;
+    }
+    if expected.len() != actual.len() {
+        return false;
+    }
+    let by_key: BTreeMap<_, _> = actual
+        .iter()
+        .map(|(seat, action, context, value)| ((*seat, action, context), value))
+        .collect();
+    expected
+        .iter()
+        .all(|(seat, action, context, value)| by_key.get(&(*seat, action, context)) == Some(&value))
+}
+
+impl RecordedTick {
+    /// Replaces the given snapshot with the actions captured for this tick.
+    pub fn load_input(&self, state: &mut ActionState) {
+        self.actions.load_input(state);
+    }
+
+    pub(super) fn check_clock(&self, tick: u64, delta: Duration) -> Result<(), ReplayError> {
+        if self.tick != tick || self.delta != delta {
+            return Err(ReplayError::TimeMismatch {
+                expected: self.tick,
+                expected_delta: self.delta,
+                tick,
+                delta,
+            });
+        }
+        Ok(())
+    }
+
+    pub(super) fn events(&self) -> &[ReplayCausalEvent] {
+        self.sample
+            .as_ref()
+            .map_or(&[], |sample| sample.events.as_slice())
+    }
+}
+
+impl ReplayLog {
+    /// Maximum number of ticks in one recording or playback session.
+    pub const MAX_TICKS: usize = 1_000_000;
+    /// Maximum number of held action keys in one tick, across all seats and contexts.
+    pub const MAX_HELD_ACTIONS_PER_TICK: usize = MAX_ACTION_BINDINGS * MAX_SEAT_ACTION_MAPS;
+    /// Maximum number of ordered action edges in one tick.
+    pub const MAX_EDGES_PER_TICK: usize = 2 * Self::MAX_HELD_ACTIONS_PER_TICK;
+
+    #[must_use]
+    pub fn ticks(&self) -> &[RecordedTick] {
+        &self.ticks
+    }
+
+    #[must_use]
+    pub const fn metadata(&self) -> &ReplayMetadata {
+        &self.metadata
+    }
+
+    pub fn set_metadata(&mut self, metadata: ReplayMetadata) -> Result<(), ReplayMetadataError> {
+        metadata.validate()?;
+        self.metadata = metadata;
+        Ok(())
+    }
+
+    pub fn with_metadata(mut self, metadata: ReplayMetadata) -> Result<Self, ReplayMetadataError> {
+        self.set_metadata(metadata)?;
+        Ok(self)
+    }
+
+    /// Appends a tick after validating the clock, input and observation. A rejected tick
+    /// leaves the log at the previous step.
+    pub fn push_tick(
+        &mut self,
+        tick: u64,
+        delta: Duration,
+        actions: RecordedActions,
+        observation: ReplayObservation,
+    ) -> Result<(), ReplayError> {
+        self.push_tick_in_frame(tick, delta, actions, observation, false)
+    }
+
+    pub(super) fn push_tick_in_frame(
+        &mut self,
+        tick: u64,
+        delta: Duration,
+        actions: RecordedActions,
+        observation: ReplayObservation,
+        same_frame_continuation: bool,
+    ) -> Result<(), ReplayError> {
+        if self.ticks.len() == Self::MAX_TICKS || !actions.within_limits() {
+            return Err(ReplayError::RecordingLimitExceeded { tick });
+        }
+        let previous = self.ticks.last();
+        if tick == 0
+            || delta.is_zero()
+            || !actions.is_valid()
+            || previous.is_some_and(|previous| previous.tick.checked_add(1) != Some(tick))
+            || same_frame_continuation && previous.is_none_or(|previous| previous.delta != delta)
+        {
+            return Err(ReplayError::InvalidLog);
+        }
+        if let Some(sample) = &observation.sample {
+            sample
+                .validate()
+                .map_err(|source| ReplayError::InvalidSample { tick, source })?;
+        }
+        self.ticks.push(RecordedTick {
+            tick,
+            delta,
+            digest: observation.digest,
+            sample: observation.sample,
+            actions,
+            same_frame_continuation,
+        });
+        Ok(())
+    }
+
+    pub fn validate(&self) -> Result<(), ReplayError> {
+        self.metadata.validate()?;
+        self.validate_ticks().map_err(|_| ReplayError::InvalidLog)
+    }
+
+    pub(super) fn validate_ticks(&self) -> Result<(), Option<u64>> {
+        if !(1..=Self::MAX_TICKS).contains(&self.ticks.len()) {
+            return Err(None);
+        }
+        let mut previous: Option<&RecordedTick> = None;
+        for tick in &self.ticks {
+            if let Some(previous) = previous
+                && previous.tick.checked_add(1) != Some(tick.tick)
+            {
+                return Err(Some(previous.tick.saturating_add(1).min(tick.tick)));
+            }
+            if tick.tick == 0
+                || tick.delta.is_zero()
+                || tick.same_frame_continuation
+                    && previous.is_none_or(|previous| previous.delta != tick.delta)
+                || !tick.actions.is_valid()
+                || tick
+                    .sample
+                    .as_ref()
+                    .is_some_and(|sample| sample.validate().is_err())
+            {
+                return Err(Some(tick.tick));
+            }
+            previous = Some(tick);
+        }
+        Ok(())
+    }
+}

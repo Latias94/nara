@@ -48,6 +48,9 @@ mod settings;
 #[path = "web.rs"]
 pub(crate) mod web;
 #[cfg(any(test, target_arch = "wasm32"))]
+#[path = "web/save_slot.rs"]
+pub(crate) mod web_save_slot;
+#[cfg(any(test, target_arch = "wasm32"))]
 #[path = "web/save_startup.rs"]
 mod web_save_startup;
 mod world;

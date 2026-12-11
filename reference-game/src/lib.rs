@@ -5,7 +5,11 @@ use nara::prelude::{Component, Schema};
 pub const TITLE: &str = "Night Relay";
 pub const WINDOW_SIZE: (u32, u32) = (1152, 768);
 
-#[cfg(all(feature = "simulation", feature = "source"))]
+#[cfg(all(
+    feature = "simulation",
+    feature = "source",
+    not(target_arch = "wasm32")
+))]
 fn development_root() -> Result<std::path::PathBuf, Box<dyn std::error::Error>> {
     use std::path::{Path, PathBuf};
 
@@ -74,14 +78,16 @@ mod audio;
 mod campaign;
 #[cfg(feature = "desktop")]
 pub mod desktop;
-#[cfg(all(feature = "simulation", feature = "source"))]
+#[cfg(all(
+    feature = "simulation",
+    feature = "source",
+    not(target_arch = "wasm32")
+))]
 pub mod headless;
 #[cfg(all(
     feature = "simulation",
-    any(
-        feature = "source",
-        all(feature = "desktop", not(target_arch = "wasm32"))
-    )
+    any(feature = "source", feature = "desktop"),
+    not(target_arch = "wasm32")
 ))]
 mod route;
 #[cfg(any(
