@@ -261,7 +261,7 @@ fn capture_caps_by_entity_order_across_archetypes() {
     }
     assert_eq!(snapshot.occluders().len(), MAX_LIGHT_OCCLUDERS);
     for (blocker, (_, x)) in snapshot.occluders().iter().zip(blockers) {
-        assert_eq!(blocker.min.x, x - 0.5);
+        assert_eq!(blocker.min.x, x - 16.0);
     }
 }
 
@@ -453,7 +453,12 @@ fn eligible_offscreen_blockers_cannot_starve_the_visible_blocker() {
     let mut blockers: Vec<_> = (0..=MAX_LIGHT_OCCLUDERS)
         .map(|_| {
             world
-                .spawn((LightOccluder2d::default(), Transform2d::from_xy(13.0, 0.0)))
+                .spawn((
+                    LightOccluder2d {
+                        half_extents: Vec2::splat(0.5),
+                    },
+                    Transform2d::from_xy(13.0, 0.0),
+                ))
                 .id()
         })
         .collect();

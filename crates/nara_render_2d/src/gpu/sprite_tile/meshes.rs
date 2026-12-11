@@ -227,7 +227,7 @@ impl GeometryQueue {
                     entity: mesh.entity,
                     order,
                     unlit: mesh.unlit,
-                    alpha_mode: mesh.mesh.blend_mode,
+                    alpha_mode: mesh.mesh.alpha_mode,
                     normal_candidate: !matches!(mesh.normal, NormalMapState::Absent),
                     before: DrawPosition(usize::MAX, 0),
                     uniform_offset: None,
@@ -239,7 +239,7 @@ impl GeometryQueue {
                 .filter(|(_, emitter)| layers.intersects(emitter.layers) && emitter.image.is_some())
             {
                 let order = PainterOrder {
-                    layer: 0,
+                    layer: emitter.settings.layer,
                     z: emitter.z,
                     sort_key: 0,
                     sort_y: 0.0,
@@ -486,7 +486,7 @@ impl HierarchyOrders {
 
 fn mesh_order(mesh: &ExtractedMesh2d) -> PainterOrder {
     PainterOrder {
-        layer: 0,
+        layer: mesh.instance.layer,
         z: mesh.z,
         sort_key: 0,
         sort_y: 0.0,

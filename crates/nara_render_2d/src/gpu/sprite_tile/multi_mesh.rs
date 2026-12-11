@@ -255,7 +255,7 @@ impl NativeScene {
                 .prepare(ctx, mesh.entity, &mesh.mesh.instances, self.frame)?;
         let mut key = DrawPipelineKey::new(
             lighting.draw_target(ctx.target.format),
-            mesh.mesh.blend_mode,
+            mesh.mesh.alpha_mode,
             Projection::MultiMesh,
             mesh.unlit || lighting.normal_mapped_multi(mesh),
         );

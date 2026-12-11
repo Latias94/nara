@@ -13,8 +13,8 @@ use nara::{
     prelude::*,
     render_core::{ExtractedViews, ViewDimension, graph::PassId},
     render_wgpu::{
-        Bloom2d, OffscreenRunner, OffscreenRunnerBuilder, OffscreenRunnerConfig, PostProcess2d,
-        RenderFrameOutput, RenderPass, RenderPassContext, WgpuRenderError,
+        BloomSettings, OffscreenRunner, OffscreenRunnerBuilder, OffscreenRunnerConfig,
+        PostProcessSettings, RenderFrameOutput, RenderPass, RenderPassContext, WgpuRenderError,
         desktop::DesktopPresentation, wgpu,
     },
     render3d::geometry,
@@ -154,8 +154,8 @@ fn setup_scene(
     target: RenderTarget,
     model: &DemoMesh,
 ) -> Result<Entity, Box<dyn Error>> {
-    world.insert_resource(PostProcess2d {
-        bloom: Some(Bloom2d {
+    world.insert_resource(PostProcessSettings {
+        bloom: Some(BloomSettings {
             threshold: 1.05,
             intensity: 0.2,
             radius: 3.0,

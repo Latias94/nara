@@ -23,13 +23,14 @@ impl Render3dShared {
     /// 1× `Depth32Float`, readable as `texture_depth_2d`. Reverse-Z maps near to one
     /// and far/background to zero. A 4× view resolves to its closest covered sample.
     /// Includes opaque and alpha-masked coverage and depth written by stage hooks.
-    pub const DEPTH_LABEL: &str = "3d.depth";
+    pub const DEPTH_LABEL: &str = nara_render_core::gpu::post_process::DEPTH_LABEL;
 
     /// 1× `Rgba16Float`, readable as `texture_2d<f32>`.
     /// RGB is a signed, camera-facing view-space unit normal (+X right, +Y up, +Z back).
-    /// Geometric normals come from the same reverse-Z depth reconstruction as GTAO.
-    /// Alpha is zero for background and one for a geometric normal.
-    pub const NORMAL_LABEL: &str = "3d.normal";
+    /// Opaque and alpha-masked meshes supply their material shading normals. For depth
+    /// written by other draws, normals are reconstructed from reverse-Z depth.
+    /// Alpha is zero for background and one for a covered pixel.
+    pub const NORMAL_LABEL: &str = nara_render_core::gpu::post_process::NORMAL_LABEL;
 
     /// SSR-only `Rgba16Float` bent normal (view-space XYZ) scaled by one plus the
     /// anisotropic spread. Alpha is the narrow-axis perceptual roughness.
@@ -57,7 +58,7 @@ impl Render3dShared {
     /// behind the previous camera and all texels on a history reset have zero velocity.
     /// A 4× view takes velocity from the closest depth sample. Scope consumers to the
     /// cameras with enabled [`crate::MotionVectors3d`].
-    pub const VELOCITY_LABEL: &str = "3d.velocity";
+    pub const VELOCITY_LABEL: &str = nara_render_core::gpu::post_process::VELOCITY_LABEL;
 }
 
 /// Square world-XZ projection of a red-channel sunlight transmittance texture.

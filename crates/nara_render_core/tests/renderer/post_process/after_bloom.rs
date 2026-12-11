@@ -97,8 +97,8 @@ fn after_bloom_reads_hdr_glow_and_feeds_tone_mapping() {
     ];
     let inputs = cases.map(|(_, bloom)| {
         world.resource_mut::<HdrSettings>().bloom = bloom.unwrap_or_default();
-        world.insert_resource(PostProcess2d {
-            bloom: bloom.map(|_| Bloom2d {
+        world.insert_resource(PostProcessSettings {
+            bloom: bloom.map(|_| BloomSettings {
                 threshold: 1.0,
                 intensity: 4.0,
                 radius: 8.0,
@@ -202,8 +202,8 @@ fn fused_bloom_applies_exposure_before_materializing_half_float_radiance() {
         tone_mapping: ToneMapping::None,
         bloom: BloomMode::MipChain,
     });
-    world.insert_resource(PostProcess2d {
-        bloom: Some(Bloom2d {
+    world.insert_resource(PostProcessSettings {
+        bloom: Some(BloomSettings {
             threshold: 0.0,
             intensity: 14.0,
             radius: 0.0,

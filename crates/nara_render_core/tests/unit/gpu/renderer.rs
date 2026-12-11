@@ -87,7 +87,7 @@ fn same_frame_retry_skips_consumers_of_replaced_or_retired_images() {
 
 use crate::{
     RenderFrameBuilder, RenderFrameSourceGeneration,
-    gpu::{Bloom2d, RenderPass, RenderPassContext, WgpuNativeWorkStats},
+    gpu::{BloomSettings, RenderPass, RenderPassContext, WgpuNativeWorkStats},
     graph::PassId,
 };
 use nara_window::{Window, WindowResolution};
@@ -353,8 +353,8 @@ fn offscreen_bloom_pool_reuses_separate_4k_and_5k_working_sets() {
         let image =
             RenderImagePacket::new(RenderImage2d::allocate_handle().unwrap(), extent).unwrap();
         let mut world = World::new();
-        world.insert_resource(PostProcess2d {
-            bloom: Some(Bloom2d {
+        world.insert_resource(PostProcessSettings {
+            bloom: Some(BloomSettings {
                 threshold: 0.25,
                 intensity: 1.0,
                 radius: 8.0,

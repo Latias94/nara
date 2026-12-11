@@ -101,8 +101,8 @@ pub async fn nara_segmented_start() -> Result<(), wasm_bindgen::JsValue> {
             tone_mapping: ToneMapping::AgX,
             bloom: BloomMode::MipChain,
         })?
-        .insert_resource(nara::render_wgpu::PostProcess2d {
-            bloom: Some(nara::render_wgpu::Bloom2d {
+        .insert_resource(nara::render_wgpu::PostProcessSettings {
+            bloom: Some(nara::render_wgpu::BloomSettings {
                 threshold: 0.8,
                 intensity: 0.19,
                 radius: 5.0,

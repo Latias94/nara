@@ -87,13 +87,13 @@ fn stock_chain_preserves_canvas_and_overlays_for_eight_steady_frames() {
         .unwrap();
     let packet = window_packet(physical, Some(canvas), Color::rgba(0.25, 0.5, 0.75, 0.5));
     let mut world = World::new();
-    world.insert_resource(PostProcess2d {
-        bloom: Some(Bloom2d {
+    world.insert_resource(PostProcessSettings {
+        bloom: Some(BloomSettings {
             threshold: 2.0,
             intensity: 0.5,
             radius: 2.0,
         }),
-        screen_fade: Some(ScreenFade2d {
+        screen_fade: Some(ScreenFadeSettings {
             color: Color::BLACK,
             alpha: 0.25,
         }),
@@ -172,7 +172,7 @@ fn stock_chain_preserves_canvas_and_overlays_for_eight_steady_frames() {
         assert_no_native_creates(report.work);
         assert_eq!(report.work.issued_texture_write_calls, 0);
     }
-    world.resource_mut::<PostProcess2d>().screen_fade = Some(ScreenFade2d {
+    world.resource_mut::<PostProcessSettings>().screen_fade = Some(ScreenFadeSettings {
         color: Color::BLACK,
         alpha: 1.0,
     });
@@ -1454,8 +1454,8 @@ fn outline_reads_a_declared_mask_image_in_the_same_submission() {
         tone_mapping: ToneMapping::Aces,
         ..Default::default()
     });
-    world.insert_resource(PostProcess2d {
-        screen_fade: Some(ScreenFade2d {
+    world.insert_resource(PostProcessSettings {
+        screen_fade: Some(ScreenFadeSettings {
             color: Color::BLACK,
             alpha: 0.25,
         }),

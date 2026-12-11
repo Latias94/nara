@@ -109,7 +109,7 @@ fn views_isolate_sprites_tiles_particles_trails_and_lights_by_render_layer() {
     runtime
         .with_driver_scope(|scope| {
             scope.with_world_mut(|world| {
-                world.get_mut::<Transform2d>(trail).unwrap().translation = Vec2::X;
+                world.get_mut::<Transform2d>(trail).unwrap().translation = Vec2::X * 5.0;
                 *world.get_mut::<RenderLayers>(camera1).unwrap() = layer;
             })
         })

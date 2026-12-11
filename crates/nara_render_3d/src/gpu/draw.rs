@@ -131,7 +131,7 @@ pub(super) enum DrawPass {
     Wireframe(wgpu::TextureFormat, MsaaSamples),
     Depth(MsaaSamples, bool),
     Motion(MsaaSamples, bool),
-    Reflectance(MsaaSamples),
+    SurfaceReplay(MsaaSamples, super::reflectance::SurfaceReplay),
     Outline(MsaaSamples),
     Shadow,
 }
@@ -139,7 +139,7 @@ pub(super) enum DrawPass {
 impl DrawPass {
     fn uses_surface(self, alpha: Alpha) -> bool {
         match self {
-            Self::Scene(..) | Self::Probe | Self::Reflectance(..) => true,
+            Self::Scene(..) | Self::Probe | Self::SurfaceReplay(..) => true,
             Self::Wireframe(..) => false,
             Self::Depth(..) | Self::Motion(..) | Self::Shadow => alpha == Alpha::Mask,
             Self::Outline(..) => alpha != Alpha::Opaque,

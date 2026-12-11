@@ -6,7 +6,7 @@ use nara::{
         ActionContext, ActionMap, ActionTransform, AxisDeadZone, AxisDirection, GamepadAxis,
         GamepadButton, InputBinding, InputDeviceKind, KeyCode, MouseButton,
     },
-    render_wgpu::ScreenFade2d,
+    render_wgpu::ScreenFadeSettings,
     save::{
         SaveCommitReceipt, SaveDurability, SaveOperationId, SaveRevision, SaveSlotKey, SaveStore,
     },
@@ -114,7 +114,7 @@ fn settings_round_trip_writes_only_dirty_settings() {
             .prompt(InputDeviceKind::Gamepad(7))
             .contains("North  Retry")
     );
-    assert!(reopened.resource::<PostProcess2d>().bloom.is_none());
+    assert!(reopened.resource::<PostProcessSettings>().bloom.is_none());
     assert!(primary_map(&reopened).bindings().iter().any(|binding| {
         binding.action.as_str() == "pause" && binding.input == InputBinding::Key(KeyCode::KeyP)
     }));
@@ -307,11 +307,11 @@ fn apply_updates_live_controls_and_preserves_action_map_contexts() {
     let mut shake_state = CameraShake2dState::default();
     shake_state.add_trauma(0.8);
     let shake = world.spawn((CameraShake2d::default(), shake_state)).id();
-    let fade = Some(ScreenFade2d {
+    let fade = Some(ScreenFadeSettings {
         color: Color::BLACK,
         alpha: 0.5,
     });
-    world.insert_resource(PostProcess2d {
+    world.insert_resource(PostProcessSettings {
         screen_fade: fade,
         ..Default::default()
     });
@@ -364,7 +364,7 @@ fn apply_updates_live_controls_and_preserves_action_map_contexts() {
         world.get::<Window>(other_window).unwrap().mode,
         WindowMode::Windowed,
     );
-    let effects = world.resource::<PostProcess2d>();
+    let effects = world.resource::<PostProcessSettings>();
     assert_eq!(effects.bloom, None);
     assert_eq!(effects.screen_fade, fade);
     assert_eq!(
@@ -404,7 +404,7 @@ fn apply_updates_live_controls_and_preserves_action_map_contexts() {
     );
     assert_eq!(world.resource::<Settings>().master, 0.55);
     assert_eq!(
-        world.resource::<PostProcess2d>().bloom,
+        world.resource::<PostProcessSettings>().bloom,
         super::super::world::post_process().bloom,
     );
     assert_eq!(

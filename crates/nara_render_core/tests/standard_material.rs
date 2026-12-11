@@ -11,7 +11,7 @@ use nara_asset::{
     },
 };
 use nara_core::{Color, Vec2, Vec3};
-use nara_render_core::scene3d::StandardMaterial;
+use nara_render_core::prelude::StandardMaterial;
 
 fn texture(slot: u8) -> MaterialTexture {
     let mut product = [0; 32];
@@ -304,4 +304,45 @@ fn fluent_edits_copy_shared_assets_and_reuse_unique_allocations() {
     assert_eq!(Arc::as_ptr(&edited.0), allocation);
     assert_eq!(edited.0.descriptor().normal_texture, None);
     assert_eq!(original.0.descriptor().normal_texture, Some(texture(3)));
+}
+
+#[test]
+fn tier_two_builders_and_descriptor_edit_share_one_validated_asset() {
+    let material = StandardMaterial::default()
+        .clearcoat(1.5)
+        .clearcoat_roughness(0.25)
+        .sheen(Color::rgb(0.5, 0.25, -1.0), 0.75)
+        .transmission(0.625)
+        .ior(1.33)
+        .thickness(0.5)
+        .attenuation(Vec3::new(0.5, 1.5, f32::NAN), 4.0)
+        .subsurface(0.375)
+        .anisotropy(0.5, -0.25)
+        .use_vertex_colors(true)
+        .with_descriptor(|descriptor| descriptor.subsurface_radius = 2.0);
+    assert_eq!(
+        *material.0.descriptor(),
+        Material3dDescriptor {
+            clearcoat_factor: 1.0,
+            clearcoat_roughness: 0.25,
+            sheen_color: Vec3::new(0.5, 0.25, 0.0),
+            sheen_roughness: 0.75,
+            transmission_factor: 0.625,
+            ior: 1.33,
+            thickness_factor: 0.5,
+            attenuation_distance: 4.0,
+            attenuation_color: Vec3::new(0.5, 1.0, 1.0),
+            subsurface_factor: 0.375,
+            subsurface_radius: 2.0,
+            anisotropy_strength: 0.5,
+            anisotropy_rotation: -0.25,
+            use_vertex_colors: true,
+            ..Default::default()
+        }
+    );
+    let updated = material.clone().with_descriptor(|descriptor| {
+        descriptor.thickness_factor = 0.25;
+        descriptor.attenuation_distance = 0.0;
+    });
+    assert!(Arc::ptr_eq(&material.0, &updated.0));
 }

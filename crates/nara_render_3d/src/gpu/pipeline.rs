@@ -137,7 +137,7 @@ pub(super) enum PassPipeline {
     Sky(wgpu::TextureFormat, MsaaSamples, bool),
     Depth(MeshPipeline, MsaaSamples, bool),
     Motion(MeshPipeline, MsaaSamples, bool),
-    Reflectance(MeshPipeline, MsaaSamples),
+    SurfaceReplay(MeshPipeline, MsaaSamples, super::reflectance::SurfaceReplay),
     Outline(MeshPipeline, MsaaSamples, bool),
     Shadow(MeshPipeline),
 }
@@ -168,7 +168,7 @@ impl PassPipeline {
                 samples,
                 wireframe,
             ),
-            DrawPass::Reflectance(samples) => Self::Reflectance(key, samples),
+            DrawPass::SurfaceReplay(samples, output) => Self::SurfaceReplay(key, samples, output),
             DrawPass::Outline(samples) => Self::Outline(key, samples, occluded),
             DrawPass::Shadow => Self::Shadow(MeshPipeline {
                 dithered: false,
@@ -179,7 +179,7 @@ impl PassPipeline {
 
     fn uses_hooks(self, material: &CompiledMaterial3d) -> bool {
         let hooks = material.hooks();
-        matches!(self, Self::Mesh(..) | Self::Reflectance(..))
+        matches!(self, Self::Mesh(..) | Self::SurfaceReplay(..))
             || hooks.vertex_displace
             || hooks.surface_override
                 && match self {

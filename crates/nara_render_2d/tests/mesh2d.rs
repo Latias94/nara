@@ -78,8 +78,10 @@ fn default_picking_arbitrates_mesh_triangles_and_sprite_quads() {
     let layers = RenderLayers::default();
     assert_eq!(pick_2d(&world, Vec2::splat(0.25), layers), Some(mesh));
     assert_eq!(pick_2d(&world, Vec2::splat(0.75), layers), Some(sprite));
-    world.get_mut::<Mesh2d>(mesh).unwrap().z_order = -1.0;
+    world.get_mut::<Mesh2d>(mesh).unwrap().z_order = -100.0;
     assert_eq!(pick_2d(&world, Vec2::splat(0.25), layers), Some(sprite));
+    world.get_mut::<Mesh2d>(mesh).unwrap().layer = 1;
+    assert_eq!(pick_2d(&world, Vec2::splat(0.25), layers), Some(mesh));
 }
 
 #[cfg(feature = "image-runtime")]

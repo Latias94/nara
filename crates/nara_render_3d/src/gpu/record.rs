@@ -11,10 +11,71 @@ use super::{
     decals::DecalTargets,
     feature_csm_requested, motion,
     raster::{self, DepthPhase},
+    reflectance::SurfaceReplay,
     schedule, set_viewport, shadows,
 };
 
 impl Gpu3dPass {
+    fn prepare_view_metadata(
+        &self,
+        context: &mut RenderPassContext<'_>,
+        view: &ExtractedView,
+    ) -> Result<View3dMetadata, WgpuRenderError> {
+        if let Some(metadata) = context.view_3d_metadata(view.id) {
+            return Ok(*metadata);
+        }
+        let camera = self.draws.view(view.id)?.camera;
+        let settings = self.scene.target.views.get(&view.id);
+        let attachment_extent = context.target.extent;
+        let temporal = camera.prepare_temporal(context, view, attachment_extent, settings);
+        let jitter_settings = settings.and_then(|settings| settings.jitter);
+        if self
+            .view_jitters
+            .needs_sample(view.id, jitter_settings.is_some())
+        {
+            self.view_jitters
+                .record(context.frame, view, temporal, jitter_settings);
+        }
+        let jitter = self.view_jitters.get(view.id).unwrap_or_default();
+        let inv = nara_core::Vec2::new(
+            attachment_extent.width as f32,
+            attachment_extent.height as f32,
+        )
+        .recip();
+        let viewport = view.viewport;
+        let origin = nara_core::Vec2::new(viewport.physical_x as f32, viewport.physical_y as f32);
+        let size = nara_core::Vec2::new(
+            viewport.physical_width as f32,
+            viewport.physical_height as f32,
+        );
+        let min = (origin + 0.5) * inv;
+        let max = (origin + size - 0.5) * inv;
+        let lighting = self.scene.feature_lighting(view.id);
+        let (fog_color, fog_params, fog_mode) =
+            self.scene.view_fog(view.id, camera).metadata_fields();
+        let metadata = View3dMetadata {
+            view_proj: jitter.raster_clip(camera.mapping.world_to_clip_matrix()),
+            inv_view_proj: jitter.raster_clip_inverse(camera.mapping.clip_to_world_matrix()),
+            projection: jitter.raster_clip(camera.post_projection(settings)),
+            jitter_pixels: jitter.current_pixels,
+            camera_position: camera.position(settings),
+            viewport,
+            attachment_extent,
+            scene_color_bounds: nara_core::Vec4::new(min.x, min.y, max.x, max.y),
+            sun_direction: lighting.sun_direction,
+            sun_radiance: lighting.sun_radiance,
+            ambient_color: lighting.ambient_color,
+            sky_horizon: lighting.sky_horizon,
+            sky_zenith: lighting.sky_zenith,
+            fog_color,
+            fog_params,
+            fog_mode,
+            temporal,
+        };
+        context.publish_view_3d_metadata(view.id, metadata);
+        Ok(metadata)
+    }
+
     pub(super) fn record_step(
         &mut self,
         context: &mut RenderPassContext<'_>,
@@ -22,21 +83,14 @@ impl Gpu3dPass {
         step: u8,
         pass: GraphPass<'_>,
     ) -> Result<(), WgpuRenderError> {
-        let settings = self.scene.target.views.get(&view.id);
-        let jitter = settings.and_then(|settings| settings.jitter);
-        if self.view_jitters.needs_sample(view.id, jitter.is_some()) {
-            let camera = self.draws.view(view.id)?.camera;
-            let temporal = camera.prepare_temporal(context, view, context.target.extent, settings);
-            self.view_jitters
-                .record(context.frame, view, temporal, jitter);
+        if matches!(step, schedule::FEATURE_SCRATCH | schedule::SHARED_RESERVE) {
+            return Ok(());
         }
+        let metadata = self.prepare_view_metadata(context, view)?;
+        let temporal = metadata.temporal;
         if step == schedule::AUTO_EXPOSURE {
-            let batches = self.draws.view(view.id)?;
             let settings = self.scene.views.get(&view.id);
             let color = pass.read(0)?.target;
-            let temporal = batches
-                .camera
-                .prepare_temporal(context, view, color.extent, settings);
             if let Some(exposure) = settings.and_then(|settings| settings.auto_exposure) {
                 self.device_data(context.gpu_context())
                     .auto_exposure
@@ -45,17 +99,11 @@ impl Gpu3dPass {
             }
             return Ok(());
         }
-        if matches!(step, schedule::FEATURE_SCRATCH | schedule::SHARED_RESERVE) {
+        if step == schedule::VIEW_METADATA {
             return Ok(());
         }
         if matches!(step, schedule::CLEAR | schedule::CLEAR_VIEWPORT) {
             let target = pass.write(0)?.target;
-            if let Ok(batches) = self.draws.view(view.id) {
-                let settings = self.scene.views.get(&view.id);
-                let _ = batches
-                    .camera
-                    .prepare_temporal(context, view, target.extent, settings);
-            }
             if step == schedule::CLEAR {
                 begin_color_pass(
                     context.encoder,
@@ -151,61 +199,8 @@ impl Gpu3dPass {
             return Ok(());
         }
 
-        let attachment_extent = context
-            .frame
-            .world_canvas()
-            .map_or(context.frame.target().extent(), |canvas| canvas.extent());
-        let inv = nara_core::Vec2::new(
-            attachment_extent.width as f32,
-            attachment_extent.height as f32,
-        )
-        .recip();
-        let vp_origin = nara_core::Vec2::new(
-            view.viewport.physical_x as f32,
-            view.viewport.physical_y as f32,
-        );
-        let vp_size = nara_core::Vec2::new(
-            view.viewport.physical_width as f32,
-            view.viewport.physical_height as f32,
-        );
-        let bounds_min = (vp_origin + 0.5) * inv;
-        let bounds_max = (vp_origin + vp_size - 0.5) * inv;
-        let scene_color_bounds =
-            nara_core::Vec4::new(bounds_min.x, bounds_min.y, bounds_max.x, bounds_max.y);
         let feature_lighting = self.scene.feature_lighting(view.id);
-        let temporal = batches
-            .camera
-            .prepare_temporal(context, view, attachment_extent, settings);
         let jitter = self.view_jitters.get(view.id).unwrap_or_default();
-        let mapping = batches.camera.mapping;
-        let view_proj = jitter.raster_clip(mapping.world_to_clip_matrix());
-        let inv_view_proj = jitter.raster_clip_inverse(mapping.clip_to_world_matrix());
-        if context.view_3d_metadata(view.id).is_none() {
-            let view_fog = self.scene.view_fog(view.id, batches.camera);
-            let (fog_color, fog_params, fog_mode) = view_fog.metadata_fields();
-            context.publish_view_3d_metadata(
-                view.id,
-                View3dMetadata {
-                    view_proj,
-                    inv_view_proj,
-                    projection: jitter.raster_clip(batches.camera.post_projection(settings)),
-                    jitter_pixels: jitter.current_pixels,
-                    camera_position: batches.camera.position(settings),
-                    viewport: view.viewport,
-                    attachment_extent,
-                    scene_color_bounds,
-                    sun_direction: feature_lighting.sun_direction,
-                    sun_radiance: feature_lighting.sun_radiance,
-                    ambient_color: feature_lighting.ambient_color,
-                    sky_horizon: feature_lighting.sky_horizon,
-                    sky_zenith: feature_lighting.sky_zenith,
-                    fog_color,
-                    fog_params,
-                    fog_mode,
-                    temporal,
-                },
-            );
-        }
         if step == schedule::MOTION_BACKGROUND {
             let inputs = motion::MotionInputs::new(
                 batches.camera,
@@ -299,9 +294,9 @@ impl Gpu3dPass {
             shared: &shared_textures,
             froxel_range: shared_plan.fog_range,
             view,
-            view_proj,
-            inv_view_proj,
-            camera_position: batches.camera.position(settings),
+            view_proj: metadata.view_proj,
+            inv_view_proj: metadata.inv_view_proj,
+            camera_position: metadata.camera_position,
             raster_relative_world_to_clip: jitter.raster_clip(
                 batches
                     .camera
@@ -312,8 +307,8 @@ impl Gpu3dPass {
             ) * temporal.prev_relative_world_to_clip,
             camera: batches.camera,
             temporal,
-            attachment_extent,
-            scene_color_bounds,
+            attachment_extent: metadata.attachment_extent,
+            scene_color_bounds: metadata.scene_color_bounds,
             samples,
             lighting: feature_lighting,
             fog_uniform: bytemuck::cast(self.scene.view_fog(view.id, batches.camera)),
@@ -476,7 +471,14 @@ impl Gpu3dPass {
                     .normal
                     .record(context, (view, jitter), pass, step, self.frame);
             }
-            schedule::SSR_RESOLVE => return gpu.resolve_reflectance(context, view, pass),
+            schedule::SSR_RESOLVE | schedule::SHADING_NORMALS_RESOLVE => {
+                let output = if step == schedule::SSR_RESOLVE {
+                    SurfaceReplay::Reflectance
+                } else {
+                    SurfaceReplay::Normals
+                };
+                return gpu.resolve_surface_replay(context, view, pass, output);
+            }
             schedule::OUTLINE_CLEAR => {
                 gpu.msaa
                     .get_or_insert_with(|| MsaaPipelines::new(context.device))
@@ -602,13 +604,19 @@ impl Gpu3dPass {
             after_opaque_needs_cascades: opaque.cascades,
             after_opaque: opaque.active,
             gtao: schedule::needs_gtao(batches, settings, feature_depth),
-            ssr: settings.is_some_and(|settings| settings.ssr) && !batches.all_opaque().is_empty(),
+            surface_replay: (self.publish_normal || settings.is_some_and(|settings| settings.ssr))
+                && !batches.all_opaque().is_empty(),
             seed_prior,
             frame: self.frame,
         };
         let mut phases = self.features.each_mut().map(Vec::as_mut_slice);
         match step {
-            schedule::REFLECTANCE => gpu.record_reflectance(context, record, pass),
+            schedule::REFLECTANCE => {
+                gpu.record_surface_replay(context, record, pass, SurfaceReplay::Reflectance)
+            }
+            schedule::SHADING_NORMALS => {
+                gpu.record_surface_replay(context, record, pass, SurfaceReplay::Normals)
+            }
             schedule::MOTION | schedule::MOTION_LOAD => {
                 let inputs = motion::MotionInputs::new(
                     batches.camera,

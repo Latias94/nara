@@ -427,6 +427,7 @@ impl RenderViewPass for Gpu3dPass {
 
     fn prepare(&mut self, world: &World, frame: &RenderFramePacket) {
         self.publish_csm = false;
+        self.publish_normal = false;
         self.prepare_target(
             world,
             frame,
@@ -441,6 +442,7 @@ impl RenderViewPass for Gpu3dPass {
         has_consumer: &dyn Fn(&'static str) -> bool,
     ) {
         self.publish_csm = has_consumer(Render3dShared::CSM_LABEL);
+        self.publish_normal = has_consumer(Render3dShared::NORMAL_LABEL);
         self.prepare_target(world, frame, has_consumer(crate::Outline3d::MASK_LABEL));
     }
 

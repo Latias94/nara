@@ -124,7 +124,7 @@ fn wave_11d_2d_rigs_and_emitters_round_trip_through_scene_cook() {
     )));
     round_trip(MeshSkin2d {
         skeleton: Some(entity(5).into()),
-        normal_map: Some(AssetProductRef::primary(heightfield())),
+        normal_map_source: Some(AssetProductRef::primary(heightfield())),
         normal_scale: 0.75,
         ..Default::default()
     });
@@ -136,7 +136,8 @@ fn wave_11d_2d_rigs_and_emitters_round_trip_through_scene_cook() {
         },
         seed: 99,
         layers: RenderLayerMask::layer(63),
-        texture: Some(AssetProductRef::primary(heightfield())),
+        texture_source: Some(AssetProductRef::primary(heightfield())),
+        layer: -3,
         local_space: true,
         ..Default::default()
     });

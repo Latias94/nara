@@ -102,9 +102,10 @@ impl Default for Bone2d {
 #[require(Transform2d)]
 pub struct MeshSkin2d {
     pub skeleton: Option<SkeletonEntity2d>,
-    pub normal_map: Option<AssetProductRef>,
+    /// Durable scene reference used when there is no explicit normal map handle.
+    pub normal_map_source: Option<AssetProductRef>,
     #[schema(skip)]
-    pub normal_map_handle: Option<Handle<ImageAsset>>,
+    pub normal_map: Option<Handle<ImageAsset>>,
     #[schema(default = 1.0)]
     pub normal_scale: f32,
 }
@@ -113,8 +114,8 @@ impl Default for MeshSkin2d {
     fn default() -> Self {
         Self {
             skeleton: None,
+            normal_map_source: None,
             normal_map: None,
-            normal_map_handle: None,
             normal_scale: 1.0,
         }
     }

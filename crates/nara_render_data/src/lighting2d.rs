@@ -39,6 +39,26 @@ impl Default for PointLight2d {
     }
 }
 
+impl PointLight2d {
+    #[must_use]
+    pub const fn with_color(mut self, color: Color) -> Self {
+        self.color = color;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_intensity(mut self, intensity: f32) -> Self {
+        self.intensity = intensity;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_radius(mut self, radius: f32) -> Self {
+        self.radius = radius;
+        self
+    }
+}
+
 /// A light cone with soft falloff between its inner and outer half-angles.
 #[derive(Debug, Clone, Copy, PartialEq, Component, Schema)]
 #[schema(
@@ -75,6 +95,44 @@ impl Default for SpotLight2d {
 }
 
 impl SpotLight2d {
+    #[must_use]
+    pub const fn with_color(mut self, color: Color) -> Self {
+        self.color = color;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_intensity(mut self, intensity: f32) -> Self {
+        self.intensity = intensity;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_radius(mut self, radius: f32) -> Self {
+        self.radius = radius;
+        self
+    }
+
+    /// Sets both cone half-angles in radians.
+    #[must_use]
+    pub const fn with_angles(mut self, inner: f32, outer: f32) -> Self {
+        self.inner_angle = inner;
+        self.outer_angle = outer;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_direction(mut self, direction: Vec2) -> Self {
+        self.direction = direction;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_enabled(mut self, enabled: bool) -> Self {
+        self.enabled = enabled;
+        self
+    }
+
     #[must_use]
     pub fn world_direction(self, transform: &GlobalTransform2d) -> Option<Vec2> {
         if !self.enabled
@@ -138,7 +196,7 @@ pub struct LightOccluder2d {
 impl Default for LightOccluder2d {
     fn default() -> Self {
         Self {
-            half_extents: Vec2::splat(0.5),
+            half_extents: Vec2::splat(16.0),
         }
     }
 }

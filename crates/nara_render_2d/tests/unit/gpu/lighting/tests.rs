@@ -203,7 +203,12 @@ fn shadow_grid_includes_world_margin_and_halves_to_one() {
     let mut world = World::new();
     let camera = world.spawn_empty().id();
     world.spawn(PointLight2d::default());
-    world.spawn((LightOccluder2d::default(), Transform2d::from_xy(5.75, 0.0)));
+    world.spawn((
+        LightOccluder2d {
+            half_extents: Vec2::splat(0.5),
+        },
+        Transform2d::from_xy(5.75, 0.0),
+    ));
     register_spatial(&mut world);
     let mut schedule = Schedule::default();
     schedule.add_systems(propagate_spatial);

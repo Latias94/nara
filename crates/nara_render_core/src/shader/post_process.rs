@@ -14,8 +14,9 @@ use super::{MAX_SHADER_SOURCE_BYTES, wgsl};
 /// The shader declares `fs_main` with a `@builtin(position)` `vec4f` input and a
 /// `@location(0)` `vec4f` result. The source texture, linear sampler and optional
 /// parameter struct occupy bindings 0, 1 and 2 of group 0. The struct supports `f32`,
-/// `i32`, `u32`, and two-, three-, or four-component `f32` vectors. Group 0 resources
-/// are fragment-only. An optional `vs_main` takes the vertex index and returns the clip-space
+/// `i32`, `u32`, and two-, three-, or four-component `f32` vectors. Optional 3D scene inputs
+/// occupy bindings 3 through 6 as documented by `CustomPostProcess`. Group 0 resources are
+/// fragment-only. An optional `vs_main` takes the vertex index and returns the clip-space
 /// position. The renderer supplies its stock fullscreen triangle when `vs_main` is absent.
 #[derive(Clone, Debug)]
 pub struct PostProcessShaderAsset(Arc<ShaderData>);
@@ -65,6 +66,11 @@ impl PostProcessShaderAsset {
     #[must_use]
     pub fn parameter_layout(&self) -> Option<&MaterialParameterLayout> {
         self.0.interface.parameters.as_ref()
+    }
+
+    #[cfg(feature = "wgpu")]
+    pub(crate) fn scene_inputs(&self) -> PostProcessSceneInputs {
+        self.0.interface.scene_inputs
     }
 }
 
@@ -133,6 +139,52 @@ fn inspect(source: &str) -> Result<ShaderInterface, PostProcessShaderError> {
 pub(super) struct ShaderInterface {
     custom_vertex: bool,
     parameters: Option<MaterialParameterLayout>,
+    #[cfg(feature = "wgpu")]
+    scene_inputs: PostProcessSceneInputs,
+}
+
+pub(crate) const POST_VIEW_BINDING: u32 = 6;
+pub(crate) const POST_VIEW_SIZE: u32 = 128;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PostProcessSceneTexture {
+    Depth = 0,
+    Normals = 1,
+    Velocity = 2,
+}
+
+impl PostProcessSceneTexture {
+    pub(crate) const ALL: [Self; 3] = [Self::Depth, Self::Normals, Self::Velocity];
+
+    #[cfg(feature = "wgpu")]
+    pub(crate) const fn binding(self) -> u32 {
+        3 + self as u32
+    }
+
+    fn image_class(self) -> ImageClass {
+        match self {
+            Self::Depth => ImageClass::Depth { multi: false },
+            Self::Normals | Self::Velocity => ImageClass::Sampled {
+                kind: ScalarKind::Float,
+                multi: false,
+            },
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct PostProcessSceneInputs {
+    pub(crate) textures: [bool; 3],
+    pub(crate) view_uniform: bool,
+}
+
+impl PostProcessSceneInputs {
+    #[cfg(feature = "wgpu")]
+    pub(crate) fn textures(self) -> impl Iterator<Item = PostProcessSceneTexture> {
+        PostProcessSceneTexture::ALL
+            .into_iter()
+            .filter(move |texture| self.textures[*texture as usize])
+    }
 }
 
 pub(super) struct AbiError {
@@ -219,6 +271,7 @@ pub(super) fn validate_abi(
     let mut texture = false;
     let mut sampler = false;
     let mut parameters = None;
+    let mut scene_inputs = PostProcessSceneInputs::default();
     for (handle, variable) in module.global_variables.iter() {
         let span = module.global_variables.get_span(handle);
         let Some(binding) = variable.binding else {
@@ -269,6 +322,31 @@ pub(super) fn validate_abi(
                         .map_err(|reason| AbiError::new(reason, span))?,
                 );
             }
+            (
+                0,
+                binding @ 3..=5,
+                AddressSpace::Handle,
+                TypeInner::Image {
+                    dim: ImageDimension::D2,
+                    arrayed: false,
+                    class,
+                },
+            ) if !scene_inputs.textures[(binding - 3) as usize]
+                && *class == PostProcessSceneTexture::ALL[(binding - 3) as usize].image_class() =>
+            {
+                scene_inputs.textures[(binding - 3) as usize] = true;
+            }
+            (
+                0,
+                POST_VIEW_BINDING,
+                AddressSpace::Uniform,
+                TypeInner::Struct {
+                    members,
+                    span: POST_VIEW_SIZE,
+                },
+            ) if !scene_inputs.view_uniform && view_uniform_matches(module, members) => {
+                scene_inputs.view_uniform = true;
+            }
             _ => {
                 let reason = match (binding.group, binding.binding) {
                     (0, 0) => "expected exactly one texture_2d<f32> at @group(0) @binding(0)",
@@ -276,7 +354,17 @@ pub(super) fn validate_abi(
                         "expected exactly one non-comparison sampler at @group(0) @binding(1)"
                     }
                     (0, 2) => "expected at most one uniform struct at @group(0) @binding(2)",
-                    _ => "only @group(0) bindings 0, 1 and 2 are allowed",
+                    (0, 3) => "expected at most one texture_depth_2d at @group(0) @binding(3)",
+                    (0, 4) => {
+                        "expected at most one normal texture_2d<f32> at @group(0) @binding(4)"
+                    }
+                    (0, 5) => {
+                        "expected at most one velocity texture_2d<f32> at @group(0) @binding(5)"
+                    }
+                    (0, POST_VIEW_BINDING) => {
+                        "expected the post-process view uniform at @group(0) @binding(6)"
+                    }
+                    _ => "only @group(0) bindings 0 through 6 are allowed",
                 };
                 return Err(AbiError::new(reason, span));
             }
@@ -291,7 +379,53 @@ pub(super) fn validate_abi(
     Ok(ShaderInterface {
         custom_vertex: vertex.is_some(),
         parameters,
+        #[cfg(feature = "wgpu")]
+        scene_inputs,
     })
+}
+
+fn view_uniform_matches(module: &Module, members: &[naga::StructMember]) -> bool {
+    let vec4 = TypeInner::Vector {
+        size: VectorSize::Quad,
+        scalar: Scalar::F32,
+    };
+    let vec3 = TypeInner::Vector {
+        size: VectorSize::Tri,
+        scalar: Scalar::F32,
+    };
+    let expected = [
+        (
+            "inv_view_proj",
+            0,
+            TypeInner::Matrix {
+                columns: VectorSize::Quad,
+                rows: VectorSize::Quad,
+                scalar: Scalar::F32,
+            },
+        ),
+        ("projection_params", 64, vec4),
+        ("camera_position", 80, vec3.clone()),
+        ("time_seconds", 92, TypeInner::Scalar(Scalar::F32)),
+        ("sun_direction", 96, vec3),
+        (
+            "viewport_rect",
+            112,
+            TypeInner::Vector {
+                size: VectorSize::Quad,
+                scalar: Scalar::U32,
+            },
+        ),
+    ];
+    members.len() == expected.len()
+        && members
+            .iter()
+            .zip(expected)
+            .all(|(member, (name, offset, ty))| {
+                member.binding.is_none()
+                    && member.name.as_deref() == Some(name)
+                    && member.offset == offset
+                    && module.types[member.ty].inner == ty
+            })
 }
 
 fn entry_span(entry: &EntryPoint) -> Span {

@@ -279,10 +279,14 @@ fn queued_image_snapshots_survive_successor_publication_and_cache_removal() {
 
 #[test]
 fn foreground_tile_follows_actor_by_layer() {
-    let actor = queued_item(0);
+    let actor = QueuedSpriteItem {
+        world_z: 50.0,
+        ..queued_item(0)
+    };
     let foreground_tile = QueuedSpriteItem {
         kind: SpriteBatchKind::Tilemap,
         layer: 1,
+        world_z: -50.0,
         ..queued_item(1)
     };
     let mut items = [foreground_tile.clone(), actor.clone()];

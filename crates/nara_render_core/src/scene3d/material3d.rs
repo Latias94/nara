@@ -11,9 +11,9 @@ use crate::RenderImage2d;
 
 /// A shared metallic-roughness material for a mesh instance.
 ///
-/// Fluent edits sanitize inputs and reuse the asset allocation when uniquely owned. Texture
-/// edits replace nonfinite UV transform components with their identity values. The `with_*`
-/// edits return validation errors for invalid inputs.
+/// Fluent factor edits sanitize inputs and reuse the asset allocation when uniquely owned.
+/// Texture edits replace nonfinite UV transform components with their identity values.
+/// Fallible edits return validation errors for invalid inputs.
 #[derive(Debug, Default, Clone, Component)]
 pub struct StandardMaterial(pub Arc<Material3dAsset>);
 
@@ -114,6 +114,90 @@ impl StandardMaterial {
         self.edit_sanitized(|descriptor| descriptor.occlusion_strength = unit_factor(strength, 1.0))
     }
 
+    /// Sets the clearcoat weight in `[0, 1]`.
+    #[must_use]
+    pub fn clearcoat(self, factor: f32) -> Self {
+        self.edit_sanitized(|descriptor| descriptor.clearcoat_factor = unit_factor(factor, 0.0))
+    }
+
+    /// Sets the clearcoat lobe roughness in `[0, 1]`.
+    #[must_use]
+    pub fn clearcoat_roughness(self, roughness: f32) -> Self {
+        self.edit_sanitized(|descriptor| {
+            descriptor.clearcoat_roughness = unit_factor(roughness, 0.0);
+        })
+    }
+
+    /// Sets the sheen's linear RGB color and roughness in `[0, 1]`.
+    #[must_use]
+    pub fn sheen(self, color: Color, roughness: f32) -> Self {
+        self.edit_sanitized(|descriptor| {
+            descriptor.sheen_color = unit_rgb(Vec3::new(color.r, color.g, color.b), 0.0);
+            descriptor.sheen_roughness = unit_factor(roughness, 0.0);
+        })
+    }
+
+    /// Sets the fraction of light transmitted through the surface in `[0, 1]`.
+    #[must_use]
+    pub fn transmission(self, factor: f32) -> Self {
+        self.edit_sanitized(|descriptor| descriptor.transmission_factor = unit_factor(factor, 0.0))
+    }
+
+    /// Sets the index of refraction. Zero selects a perfect dielectric reflector.
+    #[must_use]
+    pub fn ior(self, ior: f32) -> Self {
+        self.edit_sanitized(|descriptor| {
+            descriptor.ior = if ior == 0.0 {
+                0.0
+            } else {
+                finite_or(ior, 1.5).max(1.0)
+            };
+        })
+    }
+
+    /// Sets the medium thickness in local mesh units.
+    #[must_use]
+    pub fn thickness(self, thickness: f32) -> Self {
+        self.edit_sanitized(|descriptor| {
+            descriptor.thickness_factor = nonnegative_factor(thickness)
+        })
+    }
+
+    /// Sets the linear RGB transmission at the given world-space distance.
+    /// Nonpositive distances and NaN use infinity, which disables absorption.
+    #[must_use]
+    pub fn attenuation(self, color: Vec3, distance: f32) -> Self {
+        self.edit_sanitized(|descriptor| {
+            descriptor.attenuation_color = unit_rgb(color, 1.0);
+            descriptor.attenuation_distance = if distance > 0.0 {
+                distance
+            } else {
+                f32::INFINITY
+            };
+        })
+    }
+
+    /// Sets the subsurface weight in `[0, 1]`.
+    #[must_use]
+    pub fn subsurface(self, factor: f32) -> Self {
+        self.edit_sanitized(|descriptor| descriptor.subsurface_factor = unit_factor(factor, 0.0))
+    }
+
+    /// Sets the anisotropy strength in `[0, 1]` and the rotation in radians.
+    #[must_use]
+    pub fn anisotropy(self, strength: f32, rotation: f32) -> Self {
+        self.edit_sanitized(|descriptor| {
+            descriptor.anisotropy_strength = unit_factor(strength, 0.0);
+            descriptor.anisotropy_rotation = finite_or(rotation, 0.0);
+        })
+    }
+
+    /// Controls whether vertex RGBA multiplies the base color.
+    #[must_use]
+    pub fn use_vertex_colors(self, enabled: bool) -> Self {
+        self.edit_sanitized(|descriptor| descriptor.use_vertex_colors = enabled)
+    }
+
     /// Sets the base-color texture. `None` clears the slot.
     #[must_use]
     pub fn base_color_texture(self, texture: impl Into<Option<MaterialTexture>>) -> Self {
@@ -155,35 +239,35 @@ impl StandardMaterial {
     }
 
     pub fn with_base_color(self, color: Color) -> Result<Self, Material3dAssetError> {
-        self.with_descriptor(|descriptor| descriptor.base_color = color)
+        self.try_with_descriptor(|descriptor| descriptor.base_color = color)
     }
 
     pub fn with_metallic(self, metallic: f32) -> Result<Self, Material3dAssetError> {
-        self.with_descriptor(|descriptor| descriptor.metallic = metallic)
+        self.try_with_descriptor(|descriptor| descriptor.metallic = metallic)
     }
 
     pub fn with_roughness(self, roughness: f32) -> Result<Self, Material3dAssetError> {
-        self.with_descriptor(|descriptor| descriptor.roughness = roughness)
+        self.try_with_descriptor(|descriptor| descriptor.roughness = roughness)
     }
 
     /// Sets the linear RGB emission, including values above one for HDR.
     pub fn with_emissive(self, emissive: Vec3) -> Result<Self, Material3dAssetError> {
-        self.with_descriptor(|descriptor| descriptor.emissive = emissive)
+        self.try_with_descriptor(|descriptor| descriptor.emissive = emissive)
     }
 
     pub fn with_alpha_mode(
         self,
         alpha_mode: MaterialAlphaMode,
     ) -> Result<Self, Material3dAssetError> {
-        self.with_descriptor(|descriptor| descriptor.alpha_mode = alpha_mode)
+        self.try_with_descriptor(|descriptor| descriptor.alpha_mode = alpha_mode)
     }
 
     pub fn with_double_sided(self, double_sided: bool) -> Result<Self, Material3dAssetError> {
-        self.with_descriptor(|descriptor| descriptor.double_sided = double_sided)
+        self.try_with_descriptor(|descriptor| descriptor.double_sided = double_sided)
     }
 
     pub fn with_unlit(self, unlit: bool) -> Result<Self, Material3dAssetError> {
-        self.with_descriptor(|descriptor| {
+        self.try_with_descriptor(|descriptor| {
             descriptor.shading_model = if unlit {
                 ShadingModel3d::Unlit
             } else {
@@ -197,14 +281,16 @@ impl StandardMaterial {
         self,
         texture: impl Into<Option<MaterialTexture>>,
     ) -> Result<Self, Material3dAssetError> {
-        self.with_descriptor(|descriptor| descriptor.base_color_texture = texture.into())
+        self.try_with_descriptor(|descriptor| descriptor.base_color_texture = texture.into())
     }
 
     pub fn with_metallic_roughness_texture(
         self,
         texture: impl Into<Option<MaterialTexture>>,
     ) -> Result<Self, Material3dAssetError> {
-        self.with_descriptor(|descriptor| descriptor.metallic_roughness_texture = texture.into())
+        self.try_with_descriptor(|descriptor| {
+            descriptor.metallic_roughness_texture = texture.into()
+        })
     }
 
     /// Sets the normal map and its sampling parameters. `None` clears the slot.
@@ -212,29 +298,29 @@ impl StandardMaterial {
         self,
         texture: impl Into<Option<MaterialTexture>>,
     ) -> Result<Self, Material3dAssetError> {
-        self.with_descriptor(|descriptor| descriptor.normal_texture = texture.into())
+        self.try_with_descriptor(|descriptor| descriptor.normal_texture = texture.into())
     }
 
     pub fn with_normal_scale(self, scale: f32) -> Result<Self, Material3dAssetError> {
-        self.with_descriptor(|descriptor| descriptor.normal_scale = scale)
+        self.try_with_descriptor(|descriptor| descriptor.normal_scale = scale)
     }
 
     pub fn with_occlusion_texture(
         self,
         texture: impl Into<Option<MaterialTexture>>,
     ) -> Result<Self, Material3dAssetError> {
-        self.with_descriptor(|descriptor| descriptor.occlusion_texture = texture.into())
+        self.try_with_descriptor(|descriptor| descriptor.occlusion_texture = texture.into())
     }
 
     pub fn with_occlusion_strength(self, strength: f32) -> Result<Self, Material3dAssetError> {
-        self.with_descriptor(|descriptor| descriptor.occlusion_strength = strength)
+        self.try_with_descriptor(|descriptor| descriptor.occlusion_strength = strength)
     }
 
     pub fn with_emissive_texture(
         self,
         texture: impl Into<Option<MaterialTexture>>,
     ) -> Result<Self, Material3dAssetError> {
-        self.with_descriptor(|descriptor| descriptor.emissive_texture = texture.into())
+        self.try_with_descriptor(|descriptor| descriptor.emissive_texture = texture.into())
     }
 
     /// Bundles this material with a live base-color image override for a mesh entity.
@@ -245,7 +331,14 @@ impl StandardMaterial {
         (self, BaseColorRenderImage(image))
     }
 
-    fn with_descriptor(
+    /// Edits the descriptor in one operation. An invalid edit retains the original material.
+    #[must_use]
+    pub fn with_descriptor(self, edit: impl FnOnce(&mut Material3dDescriptor)) -> Self {
+        self.edit_sanitized(edit)
+    }
+
+    /// Edits and validates the full descriptor, returning the asset validation error on failure.
+    pub fn try_with_descriptor(
         mut self,
         edit: impl FnOnce(&mut Material3dDescriptor),
     ) -> Result<Self, Material3dAssetError> {
@@ -281,6 +374,14 @@ fn unit_factor(value: f32, nan_default: f32) -> f32 {
     } else {
         value.clamp(0.0, 1.0)
     }
+}
+
+fn unit_rgb(color: Vec3, nan_default: f32) -> Vec3 {
+    Vec3::new(
+        unit_factor(color.x, nan_default),
+        unit_factor(color.y, nan_default),
+        unit_factor(color.z, nan_default),
+    )
 }
 
 fn nonnegative_factor(value: f32) -> f32 {

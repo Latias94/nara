@@ -213,7 +213,7 @@ pub struct MultiMesh2d {
     #[schema(default)]
     pub instances: MultiMesh2dInstances,
     /// Base quad extent, scaled and rotated by each instance.
-    #[schema(default = Vec2::ONE)]
+    #[schema(default = Vec2::splat(32.0))]
     pub size: Vec2,
     #[schema(skip)]
     pub texture: Option<Handle<ImageAsset>>,
@@ -233,7 +233,7 @@ pub struct MultiMesh2d {
     #[schema(default)]
     pub z_order: f32,
     #[schema(default)]
-    pub blend_mode: AlphaMode2d,
+    pub alpha_mode: AlphaMode2d,
     #[schema(default = true)]
     pub lit: bool,
 }
@@ -242,7 +242,7 @@ impl Default for MultiMesh2d {
     fn default() -> Self {
         Self {
             instances: MultiMesh2dInstances::default(),
-            size: Vec2::ONE,
+            size: Vec2::splat(32.0),
             texture: None,
             normal_map: None,
             texture_source: None,
@@ -250,7 +250,7 @@ impl Default for MultiMesh2d {
             normal_scale: 1.0,
             layer: 0,
             z_order: 0.0,
-            blend_mode: AlphaMode2d::default(),
+            alpha_mode: AlphaMode2d::default(),
             lit: true,
         }
     }

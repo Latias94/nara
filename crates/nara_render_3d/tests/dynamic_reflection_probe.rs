@@ -364,13 +364,6 @@ fn moving_capture_publishes_across_eviction_and_retains_the_completed_origin() {
         ReflectionProbe3d::new(cube(Vec3::Z), Vec3::splat(3.0)),
         Transform3d::from_translation(Vec3::new(20.0, 0.0, 0.75)),
     ));
-    let mut idle = ReflectionProbe3d::new(cube(Vec3::X), Vec3::splat(3.0));
-    idle.priority = 10;
-    world.spawn((
-        idle,
-        ReflectionCapture3d::new(ReflectionCaptureMode::OnDemand),
-        Transform3d::from_translation(Vec3::new(20.0, 0.0, 0.75)),
-    ));
     let mut settings =
         ReflectionCapture3d::new(ReflectionCaptureMode::RealtimeAmortized { faces_per_frame: 1 });
     settings.resolution = 64;
@@ -471,7 +464,6 @@ fn capture_selects_probe_only_lod_and_batches_visible_multimeshes() {
     probe.resolution = 64;
     probe.capture_layers = CAPTURE_LAYER;
     probe.far = 6.0;
-    probe.refresh();
     world.spawn((
         ReflectionProbe3d::new(sky, Vec3::splat(4.0)),
         probe,

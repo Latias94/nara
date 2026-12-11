@@ -23,9 +23,10 @@ pub(in crate::workflow) fn component_links<'row>(
     row: &PreparedSceneRow<'row>,
 ) -> impl Iterator<Item = (AssetProductRef, NpakEntryKind, AssetReferenceDemand)> + use<'row> {
     let images = [
-        row.get::<MeshSkin2d>().and_then(|skin| skin.normal_map),
+        row.get::<MeshSkin2d>()
+            .and_then(|skin| skin.normal_map_source),
         row.get::<GpuParticleEmitter2d>()
-            .and_then(|emitter| emitter.texture),
+            .and_then(|emitter| emitter.texture_source),
     ]
     .into_iter()
     .flatten()

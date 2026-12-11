@@ -124,7 +124,7 @@ pub(super) fn plan_normals(
     graph: &mut ViewGraph<'_>,
     depth: ResourceId,
     load: bool,
-) -> Result<(), WgpuRenderError> {
+) -> Result<ResourceId, WgpuRenderError> {
     let (normals, prior) = plan_attachment(
         graph,
         Render3dShared::NORMAL_LABEL,
@@ -140,7 +140,42 @@ pub(super) fn plan_normals(
         &reads,
         &[normals],
     );
-    Ok(())
+    Ok(normals)
+}
+
+pub(super) fn plan_shading_normals(
+    graph: &mut ViewGraph<'_>,
+    depth: ResourceId,
+    normals: ResourceId,
+    samples: MsaaSamples,
+    mut reads: Vec<ResourceId>,
+) {
+    let shaded = graph.next_version(normals);
+    if samples == MsaaSamples::X4 {
+        let mut descriptor = msaa::color_descriptor(graph.extent(), reflectance::FORMAT);
+        descriptor.usage |= wgpu::TextureUsages::TEXTURE_BINDING;
+        let multisampled = graph.transient("3d.shading_normal_samples", descriptor);
+        graph.add_pass(
+            PassId("3d.shading_normals"),
+            SHADING_NORMALS,
+            &reads,
+            &[multisampled],
+        );
+        graph.add_pass(
+            PassId("3d.shading_normals_resolve"),
+            SHADING_NORMALS_RESOLVE,
+            &[depth, multisampled, normals],
+            &[shaded],
+        );
+    } else {
+        reads.push(normals);
+        graph.add_pass(
+            PassId("3d.shading_normals"),
+            SHADING_NORMALS,
+            &reads,
+            &[shaded],
+        );
+    }
 }
 
 pub(super) fn plan_reflectance(

@@ -24,8 +24,8 @@ use nara::{
         RenderTarget, RenderViewId, ViewLoadOp, ViewMapping2d, ViewportRect,
         build_image_render_frame_packet,
         gpu::{
-            Bloom2d, GpuContext, PostProcess2d, RenderFrameOutput, RenderInput, RenderTargetView,
-            Renderer, WgpuNativeWorkStats, WgpuRenderError, wgpu,
+            BloomSettings, GpuContext, PostProcessSettings, RenderFrameOutput, RenderInput,
+            RenderTargetView, Renderer, WgpuNativeWorkStats, WgpuRenderError, wgpu,
         },
     },
     ui::{
@@ -471,8 +471,8 @@ fn post_process_leaves_hud_pixels_crisp() {
     let packet = image_frame(source, 1, image, Color::rgb(0.125, 0.125, 0.125));
     let mut world = World::new();
     let direct = RenderInput::capture(&world, packet.clone());
-    world.insert_resource(PostProcess2d {
-        bloom: Some(Bloom2d {
+    world.insert_resource(PostProcessSettings {
+        bloom: Some(BloomSettings {
             threshold: 0.05,
             intensity: 3.0,
             radius: 12.0,

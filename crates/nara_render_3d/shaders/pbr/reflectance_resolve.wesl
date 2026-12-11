@@ -15,8 +15,7 @@ struct ResolvedReflectance {
     return vec4f(fullscreen_position(vertex), 0.0, 1.0);
 }
 
-@fragment fn fs_main(@builtin(position) position: vec4f) -> ResolvedReflectance {
-    let pixel = vec2i(position.xy);
+fn nearest_sample(pixel: vec2i) -> i32 {
     var nearest = 0;
     var depth = textureLoad(depth_samples, pixel, nearest);
     for (var sample = 1; sample < i32(textureNumSamples(depth_samples)); sample += 1) {
@@ -26,6 +25,21 @@ struct ResolvedReflectance {
             depth = candidate;
         }
     }
+    return nearest;
+}
+
+@fragment fn fs_main(@builtin(position) position: vec4f) -> ResolvedReflectance {
+    let pixel = vec2i(position.xy);
+    let nearest = nearest_sample(pixel);
     return ResolvedReflectance(textureLoad(surface_samples, pixel, nearest),
         textureLoad(f0_samples, pixel, nearest), textureLoad(environment_samples, pixel, nearest));
+}
+
+@fragment fn fs_normal(@builtin(position) position: vec4f) -> @location(0) vec4f {
+    let pixel = vec2i(position.xy);
+    let normal = textureLoad(surface_samples, pixel, nearest_sample(pixel));
+    if normal.a == 0.0 {
+        discard;
+    }
+    return normal;
 }

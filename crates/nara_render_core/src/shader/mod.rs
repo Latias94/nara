@@ -47,6 +47,10 @@ pub use self::import::{lower_project_wesl, register_post_process_wesl_importer};
 pub use self::native_pipeline_job::NativePipelineJob;
 #[cfg(all(feature = "material", feature = "runtime"))]
 pub use self::post_process::PostProcessShaderLoader;
+#[cfg(feature = "wgpu")]
+pub(crate) use self::post_process::{
+    POST_VIEW_BINDING, POST_VIEW_SIZE, PostProcessSceneInputs, PostProcessSceneTexture,
+};
 #[cfg(feature = "material")]
 pub use self::post_process::{
     PostProcessShaderAsset, PostProcessShaderError, validate_post_process_wgsl,

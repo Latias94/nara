@@ -63,11 +63,11 @@ fn request_draw_images(
     let skin_requests = sources
         .skins
         .iter()
-        .map(|(entity, skin)| (entity, skin.normal_map_handle, skin.normal_map));
+        .map(|(entity, skin)| (entity, skin.normal_map, skin.normal_map_source));
     let particle_requests = sources
         .emitters
         .iter()
-        .map(|(entity, emitter)| (entity, emitter.texture_handle, emitter.texture));
+        .map(|(entity, emitter)| (entity, emitter.texture, emitter.texture_source));
     for (entity, handle, reference) in mesh_requests.chain(skin_requests).chain(particle_requests) {
         let (None, Some(reference)) = (handle, reference) else {
             continue;

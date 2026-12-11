@@ -35,6 +35,7 @@ const SHADERS: &[BuiltinShader] = &[
             ("PBR_FULL", false),
             ("PBR_LIT", false),
             ("CUSTOM_MATERIAL", true),
+            ("MATERIAL_HOOKS", false),
         ],
         capabilities: BuiltinCapabilities::Default,
     },
@@ -49,6 +50,7 @@ const SHADERS: &[BuiltinShader] = &[
             ("PBR_FULL", true),
             ("PBR_LIT", true),
             ("CUSTOM_MATERIAL", false),
+            ("MATERIAL_HOOKS", false),
             ("PBR_TRANSMISSION", false),
         ],
         ..BuiltinShader::stock("MOTION_MESH", "pbr::motion_mesh")

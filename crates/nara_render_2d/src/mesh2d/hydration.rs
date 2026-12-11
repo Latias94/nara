@@ -124,6 +124,7 @@ fn hydrate(
                 tint: source.tint,
                 alpha_mode: source.alpha_mode,
                 z_order: source.z_order,
+                ..Mesh2d::new(mesh)
             };
             if let Some(mut runtime) = runtime {
                 if let Some(previous) = state.applied {

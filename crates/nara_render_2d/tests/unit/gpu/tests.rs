@@ -850,7 +850,12 @@ fn budget_boundary_pixels_keep_visible_lights_and_shadow_blockers() {
         ));
     }
     for _ in 0..MAX_LIGHT_OCCLUDERS - 1 {
-        world.spawn((LightOccluder2d::default(), Transform2d::from_xy(2.0, 8.0)));
+        world.spawn((
+            LightOccluder2d {
+                half_extents: Vec2::splat(0.5),
+            },
+            Transform2d::from_xy(2.0, 8.0),
+        ));
     }
     let mut runtime = RuntimeInstance::start(app).unwrap();
     let mut renderer = lighting_renderer();
@@ -918,7 +923,12 @@ fn budget_boundary_pixels_keep_visible_lights_and_shadow_blockers() {
     runtime
         .with_driver_scope(|scope| {
             scope.with_world_mut(|world| {
-                world.spawn((LightOccluder2d::default(), Transform2d::from_xy(26.0, -0.5)));
+                world.spawn((
+                    LightOccluder2d {
+                        half_extents: Vec2::splat(0.5),
+                    },
+                    Transform2d::from_xy(26.0, -0.5),
+                ));
             })
         })
         .unwrap();

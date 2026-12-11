@@ -32,6 +32,25 @@ mod view_id;
 #[cfg(feature = "runtime")]
 mod world_pointer;
 
+/// Common render settings, fullscreen effects, and scene controls.
+pub mod prelude {
+    #[cfg(feature = "runtime")]
+    pub use crate::WorldPointer;
+    #[cfg(all(feature = "wgpu", not(target_family = "wasm")))]
+    pub use crate::gpu::OffscreenRunner;
+    #[cfg(feature = "wgpu")]
+    pub use crate::gpu::post_process::{
+        BloomMode, BloomSettings, CustomPostProcess, HdrSettings, PostProcessSettings,
+        ScreenFadeSettings, SelectionOutline, ToneMapping, VignetteSettings,
+    };
+    #[cfg(feature = "scene-3d")]
+    pub use crate::scene3d::{
+        DepthOfFieldSettings, MotionBlurSettings, SsrSettings, StandardMaterial, TaaSettings,
+    };
+    #[cfg(feature = "scene-3d")]
+    pub use nara_asset::model::{Material3dAsset, Material3dDescriptor};
+}
+
 /// Frame capture and presentation hooks for renderer hosts.
 #[cfg(feature = "runtime")]
 pub mod runtime_integration {

@@ -8,19 +8,19 @@ use nara_render_data::{
 fn capture_settings_round_trip_without_the_runtime_refresh_revision() {
     let schema = ReflectionCapture3d::type_schema().unwrap();
     assert!(builtin_render_data_schemas().unwrap().contains(&schema));
-    let mut settings =
-        ReflectionCapture3d::new(ReflectionCaptureMode::RealtimeAmortized { faces_per_frame: 2 });
+    let mut settings = ReflectionCapture3d::new(ReflectionCaptureMode::OnDemand);
+    assert_eq!(settings.refresh_revision(), 1);
     settings.resolution = 64;
     settings.capture_layers = RenderLayers::layer(7);
     let authored = settings.encode_component().unwrap();
     settings.refresh();
-    assert_ne!(settings.refresh_revision(), 0);
+    assert!(settings.refresh_revision() > 1);
     assert_eq!(settings.encode_component().unwrap(), authored);
     let decoded = ReflectionCapture3d::decode_component((&authored).into()).unwrap();
     assert_eq!(decoded.mode, settings.mode);
     assert_eq!(decoded.resolution, 64);
     assert_eq!(decoded.capture_layers, RenderLayers::layer(7));
-    assert_eq!(decoded.refresh_revision(), 0);
+    assert_eq!(decoded.refresh_revision(), 1);
 }
 
 #[test]

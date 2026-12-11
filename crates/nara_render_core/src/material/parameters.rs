@@ -2,9 +2,10 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use encase::ShaderType;
 use encase::internal::{AlignmentValue, WriteInto};
+use encase::{ShaderSize, ShaderType};
 use glam::{Vec2, Vec3, Vec4};
+use nara_core::Color;
 
 use crate::material::declaration::{MaterialDeclarationError, validate_id, validate_name};
 
@@ -304,10 +305,13 @@ impl MaterialParameterLayout {
 
 /// Typed semantic parameters and their actual encase uniform representation.
 ///
-/// Derive this trait for a nonempty named struct with supported scalar fields or
-/// `glam::Vec2`, `glam::Vec3`, `glam::Vec4`. Every field requires an explicit
-/// `#[material(id = "stable-field-id")]`. The derive also implements encase's
-/// `ShaderType`; a second `ShaderType` derive is unnecessary.
+/// Derive this trait for a nonempty named struct. `f32`, `i32`, `u32`, and the
+/// glam floating-point vectors map directly to WGSL. `Color` maps to a linear
+/// RGBA `vec4<f32>` and `bool` maps to `u32` with zero for false and one for true.
+/// The Rust field name is both the shader member name and the default semantic
+/// ID. Use `#[material(id = "stable-field-id")]` to give the field a separate ID
+/// that survives renaming the Rust and shader member. The derive implements
+/// encase's `ShaderType` and `WriteInto`.
 ///
 /// Renamed dependencies are discovered automatically. A container attribute
 /// `#[material(crate = "my_nara::render_core::material")]` or
@@ -343,8 +347,11 @@ mod sealed {
 
 /// The closed set of Rust scalar/vector field codecs used by the derive.
 #[doc(hidden)]
-pub trait MaterialParameterField: sealed::Sealed + ShaderType + WriteInto + Sized {
+pub trait MaterialParameterField: sealed::Sealed + Sized {
+    type Uniform: ShaderType + ShaderSize + WriteInto;
     const KIND: MaterialParameterKind;
+
+    fn uniform(&self) -> Self::Uniform;
 
     fn to_parameter_value(&self) -> MaterialParameterValue;
 
@@ -359,7 +366,12 @@ macro_rules! scalar_codec {
         impl sealed::Sealed for $ty {}
 
         impl MaterialParameterField for $ty {
+            type Uniform = Self;
             const KIND: MaterialParameterKind = MaterialParameterKind::$variant;
+
+            fn uniform(&self) -> Self::Uniform {
+                *self
+            }
 
             fn to_parameter_value(&self) -> MaterialParameterValue {
                 MaterialParameterValue::$variant(*self)
@@ -384,7 +396,12 @@ macro_rules! vector_codec {
         impl sealed::Sealed for $ty {}
 
         impl MaterialParameterField for $ty {
+            type Uniform = Self;
             const KIND: MaterialParameterKind = MaterialParameterKind::$variant;
+
+            fn uniform(&self) -> Self::Uniform {
+                *self
+            }
 
             fn to_parameter_value(&self) -> MaterialParameterValue {
                 MaterialParameterValue::$variant(self.to_array())
@@ -410,6 +427,58 @@ scalar_codec!(u32, U32);
 vector_codec!(Vec2, Vec2);
 vector_codec!(Vec3, Vec3);
 vector_codec!(Vec4, Vec4);
+
+impl sealed::Sealed for bool {}
+
+impl MaterialParameterField for bool {
+    type Uniform = u32;
+    const KIND: MaterialParameterKind = MaterialParameterKind::U32;
+
+    fn uniform(&self) -> Self::Uniform {
+        u32::from(*self)
+    }
+
+    fn to_parameter_value(&self) -> MaterialParameterValue {
+        MaterialParameterValue::U32(self.uniform())
+    }
+
+    fn from_parameter_value(
+        id: &str,
+        value: &MaterialParameterValue,
+    ) -> Result<Self, MaterialDeclarationError> {
+        match value {
+            MaterialParameterValue::U32(0) => Ok(false),
+            MaterialParameterValue::U32(1) => Ok(true),
+            MaterialParameterValue::U32(_) => Err(
+                MaterialDeclarationError::InvalidBooleanParameter(id.to_owned()),
+            ),
+            _ => Err(kind_mismatch(id, Self::KIND, value.kind())),
+        }
+    }
+}
+
+impl sealed::Sealed for Color {}
+
+impl MaterialParameterField for Color {
+    type Uniform = Vec4;
+    const KIND: MaterialParameterKind = MaterialParameterKind::Vec4;
+
+    fn uniform(&self) -> Self::Uniform {
+        Vec4::new(self.r, self.g, self.b, self.a)
+    }
+
+    fn to_parameter_value(&self) -> MaterialParameterValue {
+        self.uniform().to_parameter_value()
+    }
+
+    fn from_parameter_value(
+        id: &str,
+        value: &MaterialParameterValue,
+    ) -> Result<Self, MaterialDeclarationError> {
+        let color = Vec4::from_parameter_value(id, value)?;
+        Ok(Color::rgba(color.x, color.y, color.z, color.w))
+    }
+}
 
 /// Converts encase's actual fixed uniform size to the bounded public representation.
 #[doc(hidden)]
@@ -479,7 +548,7 @@ fn kind_mismatch(
     }
 }
 
-fn encode_field<T: MaterialParameterField>(value: &T) -> Result<Vec<u8>, MaterialDeclarationError> {
+fn encode_field<T: ShaderType + WriteInto>(value: &T) -> Result<Vec<u8>, MaterialDeclarationError> {
     let size = checked_uniform_size(T::min_size().get())?;
     let mut buffer = encase::UniformBuffer::new(vec![0; size as usize]);
     buffer

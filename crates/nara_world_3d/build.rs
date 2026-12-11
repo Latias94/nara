@@ -8,6 +8,7 @@ const PBR_FEATURES: &[(&str, bool)] = &[
     ("PBR_LIT", true),
     ("PBR_FULL", false),
     ("CUSTOM_MATERIAL", false),
+    ("MATERIAL_HOOKS", false),
 ];
 
 const SHADERS: &[BuiltinShader] = &[
