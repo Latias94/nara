@@ -9,7 +9,7 @@ use nara::{
     prelude::*,
     render_core::{Extent2d, RenderTarget, ViewDimension, graph::PassId},
     render_wgpu::{
-        Bloom2d, Fxaa, PostProcess2d, PostProcessStage, RenderPassRegistry,
+        BloomSettings, Fxaa, PostProcessSettings, PostProcessStage, RenderPassRegistry,
         post_process::{BloomMode, HdrSettings, ToneMapping},
     },
     render3d::geometry,
@@ -159,8 +159,8 @@ pub fn setup_shrine(
             tone_mapping: ToneMapping::AgX,
             bloom: BloomMode::MipChain,
         })?
-        .insert_resource(PostProcess2d {
-            bloom: Some(Bloom2d {
+        .insert_resource(PostProcessSettings {
+            bloom: Some(BloomSettings {
                 threshold: 1.15,
                 intensity: 0.34,
                 radius: 7.5,
@@ -936,7 +936,7 @@ fn animate_shrine(
 fn handle_shrine_keys(
     keys: Res<ButtonInput<KeyCode>>,
     mut settings: ResMut<ToonSettings>,
-    mut post: ResMut<PostProcess2d>,
+    mut post: ResMut<PostProcessSettings>,
     mut hud: ResMut<ShrineHudState>,
 ) {
     let mut dirty = false;
@@ -966,7 +966,7 @@ fn handle_shrine_keys(
     }
     if keys.just_pressed(KeyCode::KeyB) {
         settings.bloom_enabled = !settings.bloom_enabled;
-        post.bloom = settings.bloom_enabled.then_some(Bloom2d {
+        post.bloom = settings.bloom_enabled.then_some(BloomSettings {
             threshold: 1.15,
             intensity: 0.34,
             radius: 7.5,

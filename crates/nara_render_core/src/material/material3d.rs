@@ -30,7 +30,8 @@ pub use bindings::{Material3dBinding, Material3dBindingKind, Material3dResourceL
 pub use cooked::Material3dShaderLoader;
 pub use cooked::{Material3dShaderAsset, Material3dShaderAssetError};
 
-/// Canonical ABI version for the hook signatures, inputs, outputs, and bindings.
+/// ABI version for the exported hook functions and GPU bindings. The cooked loader
+/// separately requires the exact current shader base, including the hook input definitions.
 pub const MATERIAL_3D_HOOK_ABI_VERSION: u32 = 1;
 
 pub(crate) const MAX_MATERIAL_3D_SOURCE_BYTES: usize = 64 * 1024;

@@ -5,6 +5,8 @@ use nara_reflect::{ComponentCodecError, Schema, SchemaValue};
 
 use crate::RenderLayers;
 
+const INITIAL_REFRESH_REVISION: u64 = 1;
+
 /// Selects how a local reflection probe's radiance is produced.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, SchemaValue)]
 pub enum ReflectionCaptureMode {
@@ -12,7 +14,7 @@ pub enum ReflectionCaptureMode {
     #[default]
     #[schema(discriminant = 0)]
     Static,
-    /// Capture all six faces in the next eligible submission after an explicit refresh.
+    /// Capture all six faces on the first eligible submission and after each explicit refresh.
     #[schema(discriminant = 1)]
     OnDemand,
     /// Capture this many faces per renderer submission, shared across its targets and views.
@@ -41,7 +43,7 @@ pub struct ReflectionCapture3d {
     pub far: f32,
     /// Mesh and light layers visible to the capture.
     pub capture_layers: RenderLayers,
-    #[schema(skip)]
+    #[schema(skip, default = INITIAL_REFRESH_REVISION)]
     refresh_revision: u64,
 }
 
@@ -66,7 +68,7 @@ impl ReflectionCapture3d {
 
     /// Request a fresh capture in either dynamic mode, restarting any partial cube.
     pub fn refresh(&mut self) {
-        static NEXT_REFRESH: AtomicU64 = AtomicU64::new(1);
+        static NEXT_REFRESH: AtomicU64 = AtomicU64::new(INITIAL_REFRESH_REVISION + 1);
         self.refresh_revision = NEXT_REFRESH.fetch_add(1, Ordering::Relaxed);
     }
 
@@ -119,7 +121,7 @@ impl Default for ReflectionCapture3d {
             near: 0.1,
             far: 100.0,
             capture_layers: RenderLayers::DEFAULT,
-            refresh_revision: 0,
+            refresh_revision: INITIAL_REFRESH_REVISION,
         }
     }
 }

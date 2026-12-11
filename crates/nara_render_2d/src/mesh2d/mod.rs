@@ -32,6 +32,8 @@ pub struct Mesh2d {
     pub texture: Option<Handle<ImageAsset>>,
     pub tint: Color,
     pub alpha_mode: AlphaMode2d,
+    /// Primary painter order before the world Z and `z_order` offset.
+    pub layer: i32,
     /// Added to the entity's world Z for painter ordering.
     pub z_order: f32,
 }
@@ -44,6 +46,7 @@ impl Mesh2d {
             texture: None,
             tint: Color::WHITE,
             alpha_mode: AlphaMode2d::Blend,
+            layer: 0,
             z_order: 0.0,
         }
     }
@@ -54,7 +57,7 @@ impl Mesh2d {
     ) -> Option<crate::sprite::PainterOrder> {
         let z = global.z() + self.z_order;
         z.is_finite().then_some(crate::sprite::PainterOrder {
-            layer: 0,
+            layer: self.layer,
             z,
             sort_key: 0,
             sort_y: 0.0,

@@ -29,7 +29,7 @@ fn moving_only_parallax_offset_records_a_non_degenerate_ribbon() {
         .unwrap()
         .get_mut::<ParallaxLayer2d>(entity)
         .unwrap()
-        .offset = Vec2::new(0.0, 3.0);
+        .offset = Vec2::new(0.0, 5.0);
     app.update_with_delta(std::time::Duration::from_millis(16))
         .unwrap();
     let world = app.world();

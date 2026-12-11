@@ -25,7 +25,7 @@ use nara_render_core::gpu::{GraphPass, RenderPass, TextureCache, ViewGraph};
 use nara_render_core::{
     Extent2d, RenderFramePacket, RenderFrameTarget, ViewDimension,
     gpu::{
-        GpuContext, PooledTextureDescriptor, PostProcess2d, RenderInput, RenderPassContext,
+        GpuContext, PooledTextureDescriptor, PostProcessSettings, RenderInput, RenderPassContext,
         RenderPassRegistry, RenderReport, RenderTargetView, Renderer, TextureCacheStats,
         WgpuImageOutput, WgpuNativeWorkStats, WgpuRenderError,
         post_process::{BloomMode, HdrSettings, ToneMapping},

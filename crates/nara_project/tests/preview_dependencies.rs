@@ -646,7 +646,7 @@ fn all_links() -> SceneEntity {
 
 fn set_normal(row: &mut SceneEntity, reference: AssetProductRef) {
     row.set(&MeshSkin2d {
-        normal_map: Some(reference),
+        normal_map_source: Some(reference),
         ..Default::default()
     })
     .unwrap();
@@ -654,7 +654,7 @@ fn set_normal(row: &mut SceneEntity, reference: AssetProductRef) {
 
 fn set_texture(row: &mut SceneEntity, reference: AssetProductRef) {
     row.set(&GpuParticleEmitter2d {
-        texture: Some(reference),
+        texture_source: Some(reference),
         ..Default::default()
     })
     .unwrap();

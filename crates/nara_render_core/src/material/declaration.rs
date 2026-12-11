@@ -90,6 +90,9 @@ pub enum MaterialDeclarationError {
     /// A scalar or vector component is NaN or infinite.
     #[error("material parameter {0} must contain only finite values")]
     NonFiniteParameter(String),
+    /// A Rust boolean parameter must reconstruct from zero or one.
+    #[error("boolean material parameter {0} expects a u32 value of 0 or 1")]
+    InvalidBooleanParameter(String),
     /// An encase metadata offset cannot be represented by the public layout.
     #[error("material parameter byte offset {0} exceeds the u32 range")]
     UniformOffsetOverflow(u64),

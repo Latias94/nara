@@ -1,12 +1,40 @@
 use nara_render_core::gpu::{
-    Bloom2d, RenderViewPass, ScreenFade2d, Vignette2d, premultiplied_clear_color,
+    BloomSettings, RenderViewPass, ScreenFadeSettings, VignetteSettings, premultiplied_clear_color,
 };
 
 use super::*;
 
 mod after_bloom;
 mod chain;
+mod scene_inputs;
 mod view_scope;
+
+#[test]
+fn post_process_presets_select_tone_mapping_and_default_effects() {
+    use nara_render_core::prelude::{BloomMode, HdrSettings, ToneMapping};
+
+    assert_eq!(HdrSettings::linear(), HdrSettings::default());
+    assert_eq!(HdrSettings::linear().tone_mapping, ToneMapping::None);
+    assert_eq!(HdrSettings::linear().bloom, BloomMode::Classic);
+    for (hdr, tone_mapping) in [
+        (HdrSettings::agx(), ToneMapping::AgX),
+        (HdrSettings::aces(), ToneMapping::Aces),
+    ] {
+        assert_eq!(hdr.tone_mapping, tone_mapping);
+        assert_eq!(hdr.bloom, BloomMode::MipChain);
+    }
+    let fade = ScreenFadeSettings::default();
+    let settings = PostProcessSettings::default().with_screen_fade(fade);
+    assert!(!settings.is_active());
+    let bloom = BloomSettings::default();
+    let vignette = VignetteSettings::default();
+    let settings = settings.with_bloom(bloom).with_vignette(vignette);
+    assert_eq!(settings.bloom, Some(bloom));
+    assert_eq!(settings.vignette, Some(vignette));
+    assert_eq!(settings.screen_fade, Some(fade));
+    assert!(settings.has_bloom());
+    assert!(settings.is_active());
+}
 
 fn vulkan_renderer() -> Renderer {
     let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle_from_env();
@@ -123,43 +151,43 @@ fn post_process_pixels_and_steady_state_allocations() {
     let packet = window_packet(extent, None, Color::rgba(0.125, 0.125, 0.125, 0.5));
     let mut world = World::new();
     let absent = RenderInput::capture(&world, packet.clone());
-    let bloom = Bloom2d {
+    let bloom = BloomSettings {
         threshold: 1.0,
         intensity: 4.0,
         radius: 8.0,
     };
-    world.insert_resource(PostProcess2d {
-        bloom: Some(Bloom2d {
+    world.insert_resource(PostProcessSettings {
+        bloom: Some(BloomSettings {
             intensity: 0.0,
             ..bloom
         }),
-        vignette: Some(Vignette2d {
+        vignette: Some(VignetteSettings {
             intensity: 0.0,
             smoothness: 0.5,
         }),
-        screen_fade: Some(ScreenFade2d {
+        screen_fade: Some(ScreenFadeSettings {
             color: Color::WHITE,
             alpha: 0.0,
         }),
     });
     let zero = RenderInput::capture(&world, packet.clone());
-    world.insert_resource(PostProcess2d {
+    world.insert_resource(PostProcessSettings {
         bloom: Some(bloom),
         ..Default::default()
     });
     let active = RenderInput::capture(&world, packet.clone());
-    world.resource_mut::<PostProcess2d>().bloom = Some(Bloom2d {
+    world.resource_mut::<PostProcessSettings>().bloom = Some(BloomSettings {
         radius: 0.0,
         ..bloom
     });
     let local = RenderInput::capture(&world, packet.clone());
-    world.resource_mut::<PostProcess2d>().bloom = Some(Bloom2d {
+    world.resource_mut::<PostProcessSettings>().bloom = Some(BloomSettings {
         intensity: 0.0002,
         ..bloom
     });
     let bounded_hdr = RenderInput::capture(&world, packet.clone());
     let overflowing_hdr = RenderInput::capture(&world, packet);
-    assert_eq!(absent.post_process(), PostProcess2d::default());
+    assert_eq!(absent.post_process(), PostProcessSettings::default());
     assert!(!zero.post_process().is_active());
     assert_eq!(active.post_process().bloom, Some(bloom));
 
@@ -249,8 +277,8 @@ fn mip_bloom_spreads_light_and_reuses_its_single_scratch_texture() {
         ..Default::default()
     });
     let [local, wide] = [0.0, 16.0].map(|radius| {
-        world.insert_resource(PostProcess2d {
-            bloom: Some(Bloom2d {
+        world.insert_resource(PostProcessSettings {
+            bloom: Some(BloomSettings {
                 threshold: 1.0,
                 intensity: 1.0,
                 radius,
@@ -375,8 +403,8 @@ fn vignette_transition_reaches_the_corners() {
     let extent = Extent2d::new(17, 17).unwrap();
     let packet = window_packet(extent, None, Color::rgba(1.0, 1.0, 1.0, 0.5));
     let mut world = World::new();
-    world.insert_resource(PostProcess2d {
-        vignette: Some(Vignette2d {
+    world.insert_resource(PostProcessSettings {
+        vignette: Some(VignetteSettings {
             intensity: 1.0,
             smoothness: 0.5,
         }),
@@ -404,8 +432,8 @@ fn vignette_transition_reaches_the_corners() {
 fn vignette_bounds_hdr_before_attenuating_it() {
     let extent = Extent2d::new(512, 512).unwrap();
     let mut world = World::new();
-    world.insert_resource(PostProcess2d {
-        vignette: Some(Vignette2d {
+    world.insert_resource(PostProcessSettings {
+        vignette: Some(VignetteSettings {
             intensity: 1.0,
             smoothness: 1.0,
         }),
@@ -433,12 +461,12 @@ fn post_process_preserves_canvas_and_leased_image_targets() {
     let (window, image, extent) = frame(true);
     let target = ReadbackTarget::new(&renderer, extent, wgpu::TextureFormat::Bgra8UnormSrgb);
     let mut world = World::new();
-    world.insert_resource(PostProcess2d {
-        vignette: Some(Vignette2d {
+    world.insert_resource(PostProcessSettings {
+        vignette: Some(VignetteSettings {
             intensity: 1.0,
             smoothness: 0.5,
         }),
-        screen_fade: Some(ScreenFade2d {
+        screen_fade: Some(ScreenFadeSettings {
             color: Color::rgba(0.0, 1.0, 0.0, 0.5),
             alpha: 0.5,
         }),

@@ -533,7 +533,7 @@ mod tests {
     use nara::asset::AssetPlugin;
     use nara::audio::{AudioBusMeter, AudioPlugin, PlaybackState};
     use nara::ecs::schedule::IntoScheduleConfigs;
-    use nara::render_wgpu::{PostProcess2d, ScreenFade2d};
+    use nara::render_wgpu::{PostProcessSettings, ScreenFadeSettings};
 
     use super::*;
 
@@ -607,11 +607,11 @@ mod tests {
     fn menu_clock_stops_fixed_ticks_without_pausing_the_host_or_input() {
         let mut app = App::new();
         app.insert_resource(PilotInput::default()).unwrap();
-        let fade = Some(ScreenFade2d {
+        let fade = Some(ScreenFadeSettings {
             color: Color::BLACK,
             alpha: 1.0,
         });
-        app.insert_resource(PostProcess2d {
+        app.insert_resource(PostProcessSettings {
             screen_fade: fade,
             ..Default::default()
         })
@@ -643,7 +643,10 @@ mod tests {
         assert!(!runtime.world().resource::<GameplayActive>().0);
         assert_eq!(runtime.world().resource::<FixedTime>().tick(), 0);
         assert_eq!(
-            runtime.world().resource::<PostProcess2d>().screen_fade,
+            runtime
+                .world()
+                .resource::<PostProcessSettings>()
+                .screen_fade,
             fade
         );
         runtime.drive(elapsed).unwrap();
@@ -651,7 +654,7 @@ mod tests {
         assert!(
             runtime
                 .world()
-                .resource::<PostProcess2d>()
+                .resource::<PostProcessSettings>()
                 .screen_fade
                 .unwrap()
                 .alpha

@@ -5,8 +5,8 @@ mod bloom;
 mod camera;
 mod custom;
 mod effects;
-mod effects_2d;
 pub(super) mod pipeline;
+mod scene_effects;
 
 use std::{any::Any, collections::HashMap};
 
@@ -22,8 +22,8 @@ use super::{
     WgpuRenderError, frame_graph::FrameNode, premultiplied_clear_color,
 };
 use bloom::BloomPipelines;
-use effects_2d::{nonnegative, unit};
 use pipeline::{FullscreenPipeline, PostProcessBindings};
+use scene_effects::{nonnegative, unit};
 
 #[cfg(feature = "scene-3d")]
 pub use crate::scene3d::{DepthOfFieldSettings, MotionBlurSettings, SsrSettings, TaaSettings};
@@ -31,7 +31,14 @@ pub use crate::scene3d::{DepthOfFieldSettings, MotionBlurSettings, SsrSettings, 
 pub use camera::{DepthOfFieldPass, MotionBlurPass, SsrPass, TaaPass};
 pub use custom::CustomPostProcess;
 pub use effects::{ColorGrading, Fxaa, LutDomain, SelectionOutline, Vignette};
-pub use effects_2d::{Bloom2d, PostProcess2d, ScreenFade2d, Vignette2d};
+pub use scene_effects::{BloomSettings, PostProcessSettings, ScreenFadeSettings, VignetteSettings};
+
+/// Graph label for the resolved reverse-Z depth texture of a 3D view.
+pub const DEPTH_LABEL: &str = "3d.depth";
+/// Graph label for the view-space shading normals of a 3D view.
+pub const NORMAL_LABEL: &str = "3d.normal";
+/// Graph label for the motion-vector texture of a 3D view.
+pub const VELOCITY_LABEL: &str = "3d.velocity";
 
 /// Where a registered effect runs relative to the scene composite.
 ///
@@ -47,7 +54,7 @@ pub enum PostProcessStage {
     /// Reads scene radiance with bloom already added, before vignette, exposure and tone mapping.
     /// When bloom is disabled, this follows the `BeforeToneMapping` effects directly.
     AfterBloom,
-    /// Reads the scene composite before the 2D fade, final output, and screen overlays.
+    /// Reads the scene composite before the screen fade, final output, and screen overlays.
     AfterToneMapping,
 }
 
@@ -166,6 +173,30 @@ pub struct HdrSettings {
 
 impl HdrSettings {
     #[must_use]
+    pub const fn linear() -> Self {
+        Self {
+            tone_mapping: ToneMapping::None,
+            bloom: BloomMode::Classic,
+        }
+    }
+
+    #[must_use]
+    pub const fn agx() -> Self {
+        Self {
+            tone_mapping: ToneMapping::AgX,
+            bloom: BloomMode::MipChain,
+        }
+    }
+
+    #[must_use]
+    pub const fn aces() -> Self {
+        Self {
+            tone_mapping: ToneMapping::Aces,
+            bloom: BloomMode::MipChain,
+        }
+    }
+
+    #[must_use]
     pub const fn needs_tone_mapping(self) -> bool {
         !matches!(self.tone_mapping, ToneMapping::None)
     }
@@ -184,7 +215,7 @@ pub enum ToneMapping {
     AgX = 2,
 }
 
-/// Selects the scratch attachments and blur filter for an enabled [`Bloom2d`] effect.
+/// Selects the scratch attachments and blur filter for an enabled [`BloomSettings`] effect.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum BloomMode {
     /// The stock 2D separable blur at half resolution.
@@ -299,7 +330,7 @@ impl SceneComposite {
         context: &mut RenderPassContext<'_>,
         step: PostProcessStep,
         pass: GraphPass<'_>,
-        effects: PostProcess2d,
+        effects: PostProcessSettings,
         hdr: HdrSettings,
     ) -> Result<(), WgpuRenderError> {
         let source = pass.read(0)?;
@@ -574,7 +605,7 @@ struct Settings {
 
 impl Settings {
     fn new(
-        effects: PostProcess2d,
+        effects: PostProcessSettings,
         tone_mapping: ToneMapping,
         scene: Extent2d,
         physical_rect: [f32; 4],
@@ -628,7 +659,7 @@ impl TargetSettings {
         context: &mut RenderPassContext<'_>,
         bindings: &mut PostProcessBindings,
         scene_extent: Extent2d,
-        effects: PostProcess2d,
+        effects: PostProcessSettings,
         hdr: HdrSettings,
     ) -> Result<Self, WgpuRenderError> {
         let target = context.target;

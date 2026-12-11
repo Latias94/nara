@@ -8,8 +8,8 @@ use crate::{Color, Extent2d, RenderFramePacket, RenderImage2d, ViewportRect};
 use super::{
     GraphPass, PooledTextureDescriptor, PostProcessPass, PostProcessViewScope, RenderPassContext,
     SceneComposite, WgpuRenderError,
-    effects_2d::unit,
     pipeline::{BindingCache, FullscreenPipeline, bind_group, binding, buffer_layout},
+    scene_effects::unit,
 };
 
 pub(super) type TargetFilter = dyn Fn(&RenderFramePacket) -> bool;

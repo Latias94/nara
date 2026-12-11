@@ -3,7 +3,7 @@ use std::{f32::consts::FRAC_PI_2, time::Duration};
 use nara::{
     ecs::bevy_ecs::{error::Result as SystemResult, message::MessageWriter, query::Without},
     prelude::*,
-    render_wgpu::{Bloom2d, PostProcess2d, ScreenFade2d},
+    render_wgpu::{BloomSettings, PostProcessSettings, ScreenFadeSettings},
     render2d::{
         camera::{CameraBounds2d, CameraRig2d, CameraShake2d, CameraShake2dState, CameraTarget2d},
         lighting::{
@@ -182,7 +182,7 @@ pub(super) fn dress_arena(world: &mut World) -> SystemResult {
         }
     }
     if switching_sectors {
-        world.resource_mut::<PostProcess2d>().screen_fade = Some(ScreenFade2d {
+        world.resource_mut::<PostProcessSettings>().screen_fade = Some(ScreenFadeSettings {
             color: BACKGROUND,
             alpha: 1.0,
         });
@@ -192,9 +192,9 @@ pub(super) fn dress_arena(world: &mut World) -> SystemResult {
     Ok(())
 }
 
-pub(super) fn post_process() -> PostProcess2d {
-    PostProcess2d {
-        bloom: Some(Bloom2d {
+pub(super) fn post_process() -> PostProcessSettings {
+    PostProcessSettings {
+        bloom: Some(BloomSettings {
             threshold: 0.65,
             intensity: 0.23,
             radius: 3.0,
@@ -206,7 +206,7 @@ pub(super) fn post_process() -> PostProcess2d {
 pub(super) fn update_fade(
     time: Res<RealTime>,
     active: Option<Res<GameplayActive>>,
-    mut effects: ResMut<PostProcess2d>,
+    mut effects: ResMut<PostProcessSettings>,
 ) {
     if gameplay_active(active)
         && let Some(fade) = &mut effects.screen_fade

@@ -7,7 +7,7 @@ use nara_asset::Handle;
 
 use nara_render_core::{
     RenderFrameBuilder, RenderFrameSourceGeneration, RenderTargetDependency,
-    gpu::{Bloom2d, begin_color_pass},
+    gpu::{BloomSettings, begin_color_pass},
 };
 
 use super::*;
@@ -282,8 +282,8 @@ fn one_submission_samples_an_earlier_image_and_reuses_transient_slots() {
     });
     let batch = builder.build().unwrap();
     let mut world = World::new();
-    world.insert_resource(PostProcess2d {
-        bloom: Some(Bloom2d {
+    world.insert_resource(PostProcessSettings {
+        bloom: Some(BloomSettings {
             threshold: 2.0,
             intensity: 0.5,
             radius: 1.0,

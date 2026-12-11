@@ -354,3 +354,77 @@ fn view_normals_use_inverse_transpose_for_a_scaled_camera() {
     }
     renderer.check_errors().unwrap();
 }
+
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+fn custom_post_process_gets_metadata_from_empty_3d_views() {
+    use nara_asset::{Assets, allocate_anonymous_handle};
+    use nara_render_core::{
+        ViewLoadOp, gpu::PostProcessViewScope, prelude::CustomPostProcess,
+        shader::PostProcessShaderAsset,
+    };
+
+    let gpu = request_gpu();
+    let image = image_target(32, 32);
+    let readback = ImageReadback::new(&gpu, image.extent());
+    let mut world = scene_world();
+    let background_camera = world.spawn(Camera3d::default()).id();
+    let position = Vec3::X * 0.5;
+    let camera = world
+        .spawn((Camera3d::default(), Transform3d::from_translation(position)))
+        .id();
+    propagate_scene(&mut world);
+    let background = full_view(image, background_camera, Mat4::IDENTITY);
+    let view = ExtractedView {
+        order: 1,
+        ..full_view(image, camera, Mat4::from_translation(position))
+    };
+    let handle = allocate_anonymous_handle().unwrap();
+    world.init_resource::<Assets<PostProcessShaderAsset>>();
+    world
+        .resource_mut::<Assets<PostProcessShaderAsset>>()
+        .insert(
+            handle,
+            PostProcessShaderAsset::from_wgsl(
+                r"
+@group(0) @binding(0) var source: texture_2d<f32>;
+@group(0) @binding(1) var linear_sampler: sampler;
+struct PostProcessView {
+    inv_view_proj: mat4x4f,
+    projection_params: vec4f,
+    camera_position: vec3f,
+    time_seconds: f32,
+    sun_direction: vec3f,
+    viewport_rect: vec4u,
+}
+@group(0) @binding(6) var<uniform> view: PostProcessView;
+@fragment fn fs_main(@builtin(position) position: vec4f) -> @location(0) vec4f {
+    return vec4f(view.camera_position.x, f32(view.viewport_rect.z) / 128.0,
+        textureLoad(source, vec2i(position.xy), 0).b, 1.0);
+}
+",
+            )
+            .unwrap(),
+        );
+    let mut renderer = renderer(&gpu, Gpu3dPass::default());
+    renderer
+        .passes_mut()
+        .register_post_process(
+            PassId("test.custom_view_uniform"),
+            PostProcessStage::AfterView,
+            CustomPostProcess::new(handle)
+                .with_view_uniform()
+                .with_view_scope(PostProcessViewScope::Views(vec![view.id])),
+        )
+        .unwrap();
+    for load in [ViewLoadOp::Clear(Color::BLACK), ViewLoadOp::Load] {
+        let packet = single_target(image, [background, ExtractedView { load, ..view }]);
+        let (output, _) = renderer
+            .render_to_image(&world, &RenderInput::capture(&world, packet))
+            .unwrap();
+        let pixels = readback.read(&gpu, &output);
+        let pixel = raster_pixel(&pixels, image.extent(), 16, 16);
+        assert_srgb(pixel, Vec3::new(0.5, 0.25, 0.0), 2);
+    }
+    renderer.check_errors().unwrap();
+}

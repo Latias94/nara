@@ -36,6 +36,57 @@ struct RawName {
     r#type: f32,
 }
 
+type Tint = Color;
+
+#[derive(Debug, PartialEq, MaterialParameters)]
+struct ColorAndFlag {
+    enabled: bool,
+    tint: Tint,
+    r#type: u32,
+}
+
+#[test]
+fn default_ids_and_color_and_flag_use_wgsl_layout_and_round_trip() {
+    let layout = ColorAndFlag::parameter_layout().unwrap();
+    assert_eq!(layout.byte_size(), 48);
+    assert_eq!(
+        layout.fields(),
+        [
+            field("enabled", "enabled", MaterialParameterKind::U32, 0),
+            field("tint", "tint", MaterialParameterKind::Vec4, 16),
+            field("type", "type", MaterialParameterKind::U32, 32),
+        ],
+    );
+    for enabled in [false, true] {
+        let parameters = ColorAndFlag {
+            enabled,
+            tint: Color::rgba(2.0, -0.0, 0.75, 0.5),
+            r#type: 3,
+        };
+        let mut values = parameters.parameter_values().unwrap();
+        assert_eq!(
+            values["enabled"],
+            MaterialParameterValue::U32(u32::from(enabled))
+        );
+        assert_eq!(
+            values["tint"],
+            MaterialParameterValue::Vec4([2.0, -0.0, 0.75, 0.5])
+        );
+        let bytes = parameters.encode_uniform().unwrap();
+        assert_eq!(bytes, layout.encode(&values).unwrap());
+        assert_eq!(bytes[..4], u32::from(enabled).to_le_bytes());
+        assert_eq!(bytes[20..24], (-0.0_f32).to_le_bytes());
+        assert_eq!(
+            ColorAndFlag::from_parameter_values(&values).unwrap(),
+            parameters
+        );
+        values.insert("enabled".into(), MaterialParameterValue::U32(2));
+        assert!(
+            matches!(ColorAndFlag::from_parameter_values(&values), Err(MaterialDeclarationError::InvalidBooleanParameter(id)) if id == "enabled")
+        );
+    }
+}
+
 fn mixed() -> Mixed {
     Mixed {
         gain: 1.5,

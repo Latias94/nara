@@ -52,6 +52,48 @@ fn accepts_stock_vertex_or_an_exact_authored_vertex_and_reflects_uniforms() {
 }
 
 #[test]
+fn scene_inputs_require_fixed_fragments_slots_and_view_layout() {
+    let source = include_str!("shaders/post_process_scene.wesl");
+    assert!(PostProcessShaderAsset::from_wgsl(source).is_ok());
+    assert!(
+        PostProcessShaderAsset::from_wgsl(format!(
+            "{BINDINGS}{FRAGMENT}\n@group(0) @binding(5) var velocity: texture_2d<f32>;"
+        ))
+        .is_ok()
+    );
+    for (invalid, binding) in [
+        (source.replace("texture_depth_2d", "texture_2d<f32>"), 3),
+        (
+            source.replace(
+                "normal_image: texture_2d",
+                "normal_image: texture_multisampled_2d",
+            ),
+            4,
+        ),
+        (source.replace("@binding(3)", "@binding(5)"), 5),
+        (source.replace("camera_position", "origin"), 6),
+        (
+            source.replace(
+                "time_seconds: f32,\n    sun_direction: vec3f,",
+                "sun_direction: vec3f,\n    time_seconds: f32,",
+            ),
+            6,
+        ),
+    ] {
+        // Use a fragment that leaves the declarations intact to isolate ABI validation.
+        let (declarations, _) = invalid.split_once("@fragment").unwrap();
+        let error = PostProcessShaderAsset::from_wgsl(format!(
+            "{declarations}{}",
+            FRAGMENT.replace("scene", "source")
+        ))
+        .unwrap_err();
+        assert!(
+            matches!(error, PostProcessShaderError::Abi(message) if message.contains(&format!("@binding({binding})")))
+        );
+    }
+}
+
+#[test]
 fn rejects_invalid_stages_signatures_and_overrides() {
     let valid = format!("{BINDINGS}{FRAGMENT}");
     let cases = [

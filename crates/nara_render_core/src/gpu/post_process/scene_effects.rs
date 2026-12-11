@@ -7,13 +7,31 @@ use crate::Color;
 /// Effects run before the HUD and editor overlay. With a `WorldCanvas`, they affect the world
 /// raster inside the fitted area.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Resource)]
-pub struct PostProcess2d {
-    pub bloom: Option<Bloom2d>,
-    pub vignette: Option<Vignette2d>,
-    pub screen_fade: Option<ScreenFade2d>,
+pub struct PostProcessSettings {
+    pub bloom: Option<BloomSettings>,
+    pub vignette: Option<VignetteSettings>,
+    pub screen_fade: Option<ScreenFadeSettings>,
 }
 
-impl PostProcess2d {
+impl PostProcessSettings {
+    #[must_use]
+    pub const fn with_bloom(mut self, bloom: BloomSettings) -> Self {
+        self.bloom = Some(bloom);
+        self
+    }
+
+    #[must_use]
+    pub const fn with_vignette(mut self, vignette: VignetteSettings) -> Self {
+        self.vignette = Some(vignette);
+        self
+    }
+
+    #[must_use]
+    pub const fn with_screen_fade(mut self, screen_fade: ScreenFadeSettings) -> Self {
+        self.screen_fade = Some(screen_fade);
+        self
+    }
+
     /// Returns whether the renderer needs a separate scene attachment for these effects.
     #[must_use]
     pub fn is_active(self) -> bool {
@@ -33,7 +51,7 @@ impl PostProcess2d {
 
 /// Blurs the bright parts of the world and adds the light back within the scene's coverage.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Bloom2d {
+pub struct BloomSettings {
     /// Extraction threshold on the largest premultiplied linear RGB channel.
     pub threshold: f32,
     /// Nonnegative multiplier for the extracted light. Zero disables bloom.
@@ -42,25 +60,53 @@ pub struct Bloom2d {
     pub radius: f32,
 }
 
+impl Default for BloomSettings {
+    fn default() -> Self {
+        Self {
+            threshold: 1.0,
+            intensity: 0.15,
+            radius: 4.0,
+        }
+    }
+}
+
 /// Darkens the edges of the world while preserving its alpha.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Vignette2d {
+pub struct VignetteSettings {
     /// Edge darkening from zero to one. Zero disables the vignette.
     pub intensity: f32,
     /// Width of the transition toward the center, from zero to one.
     pub smoothness: f32,
 }
 
+impl Default for VignetteSettings {
+    fn default() -> Self {
+        Self {
+            intensity: 0.25,
+            smoothness: 0.5,
+        }
+    }
+}
+
 /// Blends a solid display-linear color over the world after compositing and tone mapping.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct ScreenFade2d {
+pub struct ScreenFadeSettings {
     /// Straight linear RGBA in the range zero to one.
     pub color: Color,
     /// Opacity multiplier from zero to one. The effective opacity also includes `color.a`.
     pub alpha: f32,
 }
 
-impl ScreenFade2d {
+impl Default for ScreenFadeSettings {
+    fn default() -> Self {
+        Self {
+            color: Color::BLACK,
+            alpha: 0.0,
+        }
+    }
+}
+
+impl ScreenFadeSettings {
     pub(super) fn opacity(self) -> f32 {
         unit(self.alpha) * unit(self.color.a)
     }

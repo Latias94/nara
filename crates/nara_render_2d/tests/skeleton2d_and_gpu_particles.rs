@@ -217,7 +217,7 @@ fn spawn_arm(
                 ..Mesh2d::new(mesh)
             },
             MeshSkin2d {
-                normal_map_handle: Some(normal),
+                normal_map: Some(normal),
                 ..Default::default()
             },
             Transform2d::from_translation(origin),
@@ -399,7 +399,7 @@ fn translation_shear_rebuilds_normal_basis_with_mirrored_and_degenerate_uvs() {
         .spawn((
             Mesh2d::new(standard),
             MeshSkin2d {
-                normal_map_handle: Some(along_u),
+                normal_map: Some(along_u),
                 ..Default::default()
             },
             Skeleton2d {
@@ -427,7 +427,7 @@ fn translation_shear_rebuilds_normal_basis_with_mirrored_and_degenerate_uvs() {
     ] {
         edit(&mut runner, |world| {
             world.get_mut::<Mesh2d>(host).unwrap().mesh = mesh;
-            world.get_mut::<MeshSkin2d>(host).unwrap().normal_map_handle = Some(normal);
+            world.get_mut::<MeshSkin2d>(host).unwrap().normal_map = Some(normal);
             world.get_mut::<Transform2d>(light).unwrap().translation = sample + light_offset;
         });
         runner.warm_up_again(1);
@@ -560,7 +560,7 @@ fn skinned_strip_bends_picks_and_rotates_normals_within_a_canvas_group() {
     drop(bent);
 
     edit(&mut runner, |world| {
-        world.get_mut::<MeshSkin2d>(arm).unwrap().normal_map_handle = Some(reversed);
+        world.get_mut::<MeshSkin2d>(arm).unwrap().normal_map = Some(reversed);
     });
     runner.warm_up_again(1);
     let away = runner.step(STEP).unwrap();
@@ -576,7 +576,7 @@ fn skinned_strip_bends_picks_and_rotates_normals_within_a_canvas_group() {
 
     let mut blocker = None;
     edit(&mut runner, |world| {
-        world.get_mut::<MeshSkin2d>(arm).unwrap().normal_map_handle = Some(normal);
+        world.get_mut::<MeshSkin2d>(arm).unwrap().normal_map = Some(normal);
         blocker = Some(
             world
                 .spawn((
@@ -891,10 +891,10 @@ fn gpu_particles_obey_view_layers_canvas_clip_and_painter_order() {
     let local = world
         .spawn((
             GpuParticleEmitter2d {
-                texture_handle: Some(atlas),
+                texture: Some(atlas),
                 uv_rect: TextureRegion::new(Vec2::new(0.06, 0.0), Vec2::new(0.38, 1.0)),
                 local_space: true,
-                z_order: 2.0,
+                layer: 1,
                 layers: RenderLayerMask::layer(2),
                 ..single
             },
@@ -965,10 +965,7 @@ fn gpu_particles_obey_view_layers_canvas_clip_and_painter_order() {
     drop(output);
 
     edit(&mut runner, |world| {
-        world
-            .get_mut::<GpuParticleEmitter2d>(local)
-            .unwrap()
-            .z_order = 0.0;
+        world.get_mut::<GpuParticleEmitter2d>(local).unwrap().layer = 0;
         world
             .get_mut::<Transform2d>(world_space)
             .unwrap()

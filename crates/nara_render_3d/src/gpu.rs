@@ -170,6 +170,7 @@ pub struct Gpu3dPass {
     shared_plans: RefCell<HashMap<RenderViewId, schedule::SharedPlan>>,
     selected_for_target: bool,
     publish_csm: bool,
+    publish_normal: bool,
     shadow_texture_limit: Option<u32>,
     active_features_for_target: bool,
     features_extracted_for_submission: bool,
@@ -383,7 +384,7 @@ struct DeviceData {
     probe_buffer: ProbeBuffer,
     gtao: Option<GtaoPipelines>,
     normal: gtao::NormalPipelines,
-    reflectance_resolve: Option<wgpu::RenderPipeline>,
+    surface_replay_resolve: [Option<wgpu::RenderPipeline>; 2],
     msaa: Option<MsaaPipelines>,
     motion: motion::MotionPipelines,
 }
@@ -413,7 +414,7 @@ impl DeviceData {
             probe_buffer: ProbeBuffer::default(),
             gtao: None,
             normal: gtao::NormalPipelines::default(),
-            reflectance_resolve: None,
+            surface_replay_resolve: [None, None],
             msaa: None,
             motion: motion::MotionPipelines::default(),
         }
@@ -520,7 +521,7 @@ struct ViewRecord<'a> {
     after_opaque_needs_cascades: bool,
     after_opaque: bool,
     gtao: bool,
-    ssr: bool,
+    surface_replay: bool,
     seed_prior: bool,
     frame: u64,
 }

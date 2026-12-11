@@ -7,7 +7,7 @@ use nara::{
     ecs::bevy_ecs::{error::Result as SystemResult, message::Messages},
     input::InputSeatId,
     prelude::{ActionMaps, AudioMixer, GamepadRumble, Resource, World},
-    render_wgpu::PostProcess2d,
+    render_wgpu::PostProcessSettings,
     render2d::camera::{CameraShake2d, CameraShake2dState},
     save::{LoadedSave, SaveError},
     window::{PrimaryWindowId, Window, WindowId, WindowMode},
@@ -325,7 +325,7 @@ pub(super) fn apply(world: &mut World) -> SystemResult {
     } else {
         None
     };
-    let mut effects = world.get_resource_or_insert_with(PostProcess2d::default);
+    let mut effects = world.get_resource_or_insert_with(PostProcessSettings::default);
     if effects.bloom != bloom {
         effects.bloom = bloom;
     }

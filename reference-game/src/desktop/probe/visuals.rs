@@ -4,7 +4,9 @@ use nara::{
     physics2d::TilemapColliders2d,
     prelude::*,
     render_core::ExtractedViews,
-    render_wgpu::{PostProcess2d, ScreenFade2d, WgpuNativeWorkStats, desktop::DesktopPresentation},
+    render_wgpu::{
+        PostProcessSettings, ScreenFadeSettings, WgpuNativeWorkStats, desktop::DesktopPresentation,
+    },
     render2d::{
         camera::CameraShake2dState,
         material::AlphaMode2d,
@@ -41,7 +43,7 @@ struct SectorTwoSample {
     camera: Entity,
     camera_center: Vec2,
     tilemap_with_bloom_and_particles: bool,
-    fade: Option<ScreenFade2d>,
+    fade: Option<ScreenFadeSettings>,
     merged_tiles: Option<(usize, usize)>,
 }
 
@@ -193,7 +195,7 @@ pub(super) fn observe(
     (views, sprites, post): (
         Res<ExtractedViews>,
         Res<QueuedSpriteItems>,
-        Res<PostProcess2d>,
+        Res<PostProcessSettings>,
     ),
     (animations, tweens, shakes): (
         Query<(&AnimationPlayer, &Transform2d)>,
@@ -327,7 +329,7 @@ mod tests {
     fn confirm(
         evidence: &mut Evidence,
         index: u64,
-        fade: Option<ScreenFade2d>,
+        fade: Option<ScreenFadeSettings>,
         presented: Option<u64>,
     ) {
         evidence.pending = Some((
@@ -366,7 +368,7 @@ mod tests {
     #[test]
     fn fade_requires_visible_then_absent_on_matched_presents() {
         let mut evidence = Evidence::default();
-        let visible = ScreenFade2d {
+        let visible = ScreenFadeSettings {
             color: Color::rgb(0.01, 0.02, 0.03),
             alpha: 0.5,
         };
@@ -375,7 +377,7 @@ mod tests {
         assert_eq!(evidence.fade_frames(), None);
 
         confirm(&mut evidence, 3, Some(visible), Some(3));
-        let transparent = ScreenFade2d {
+        let transparent = ScreenFadeSettings {
             alpha: 0.0,
             ..visible
         };

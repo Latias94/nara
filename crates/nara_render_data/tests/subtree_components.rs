@@ -1,12 +1,38 @@
 use std::{f32::consts::FRAC_PI_2, sync::Arc};
 
 use nara_core::{Color, Vec2, Vec4};
-use nara_reflect::Schema;
+use nara_reflect::{ComponentValue, Schema};
 use nara_render_data::{
-    Aabb2d, AlphaMode2d, CanvasBlendMode2d, CanvasGroup2d, ClipMask2d, MultiMesh2d,
-    MultiMesh2dInstance, MultiMesh2dInstances, MultiMesh2dInstancesError, TextureRegion,
-    builtin_render_data_schemas,
+    Aabb2d, AlphaMode2d, CanvasBlendMode2d, CanvasGroup2d, ClipMask2d, GpuParticleEmitter2d,
+    LightOccluder2d, MultiMesh2d, MultiMesh2dInstance, MultiMesh2dInstances,
+    MultiMesh2dInstancesError, TextureRegion, Trail2d, builtin_render_data_schemas,
 };
+
+#[test]
+fn sparse_authored_values_use_the_default_pixel_scale() {
+    let empty = ComponentValue::map(std::iter::empty::<(&str, ComponentValue)>());
+    let mesh = MultiMesh2d::decode_component((&empty).into()).unwrap();
+    let clip = ClipMask2d::decode_component((&empty).into()).unwrap();
+    let particles = GpuParticleEmitter2d::decode_component((&empty).into()).unwrap();
+    let trail = Trail2d::decode_component((&empty).into()).unwrap();
+    let blocker = LightOccluder2d::decode_component((&empty).into()).unwrap();
+    assert_eq!(mesh.size, Vec2::splat(32.0));
+    assert_eq!(clip.size, Vec2::splat(64.0));
+    assert_eq!(blocker.half_extents, Vec2::splat(16.0));
+    assert_eq!(particles, GpuParticleEmitter2d::default());
+    assert_eq!([particles.start_size, particles.end_size], [8.0, 2.0]);
+    assert_eq!([particles.speed_min, particles.speed_max], [60.0, 140.0]);
+    assert_eq!(particles.gravity, Vec2::new(0.0, -240.0));
+    assert_eq!(particles.layer, 0);
+    assert_eq!(
+        [
+            trail.min_vertex_distance,
+            trail.width_start,
+            trail.width_end
+        ],
+        [4.0, 8.0, 0.0]
+    );
+}
 
 #[test]
 fn clones_share_instances_and_nonuniform_bounds_follow_rotation_and_scale() {
@@ -59,7 +85,7 @@ fn subtree_schemas_round_trip_authored_settings_in_the_builtin_catalog() {
         texture_source: Some(nara_asset::AssetProductRef::primary(
             "0193f990-1111-7000-8001-000000000001".parse().unwrap(),
         )),
-        blend_mode: AlphaMode2d::Additive,
+        alpha_mode: AlphaMode2d::Additive,
         ..Default::default()
     };
     round_trip(&mesh);

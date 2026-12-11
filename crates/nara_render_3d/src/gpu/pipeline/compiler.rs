@@ -6,7 +6,11 @@ use super::{
     Alpha, DEPTH_FORMAT, DrawLayer, MaterialLayoutTier, MsaaSamples, OUTLINE_FORMAT, PassPipeline,
     Pipelines, RasterPipeline, depth_state,
 };
-use crate::gpu::{mesh::Vertex, motion, reflectance};
+use crate::gpu::{
+    mesh::Vertex,
+    motion,
+    reflectance::{self, SurfaceReplay},
+};
 
 impl Pipelines {
     pub(super) fn pipeline_compiler(
@@ -141,15 +145,19 @@ impl PipelineCompiler {
                 },
                 Some(color_target(motion::FORMAT, false)),
             ),
-            PassPipeline::Reflectance(key, _) => (
+            PassPipeline::SurfaceReplay(key, _, output) => (
                 &self.view,
                 true,
                 "vs_mesh",
-                Some(match (key.alpha == Alpha::Mask, key.dithered) {
-                    (false, false) => "fs_opaque",
-                    (true, false) => "fs_mask",
-                    (false, true) => "fs_opaque_lod",
-                    (true, true) => "fs_mask_lod",
+                Some(match (output, key.alpha == Alpha::Mask, key.dithered) {
+                    (SurfaceReplay::Reflectance, false, false) => "fs_opaque",
+                    (SurfaceReplay::Reflectance, true, false) => "fs_mask",
+                    (SurfaceReplay::Reflectance, false, true) => "fs_opaque_lod",
+                    (SurfaceReplay::Reflectance, true, true) => "fs_mask_lod",
+                    (SurfaceReplay::Normals, false, false) => "fs_normal_opaque",
+                    (SurfaceReplay::Normals, true, false) => "fs_normal_mask",
+                    (SurfaceReplay::Normals, false, true) => "fs_normal_opaque_lod",
+                    (SurfaceReplay::Normals, true, true) => "fs_normal_mask_lod",
                 }),
                 key.primitive(),
                 false,
@@ -222,10 +230,9 @@ impl PipelineCompiler {
             usize::from(!matches!(kind, PassPipeline::Sky(..))) + usize::from(indirect);
         let has_color = target.is_some();
         let targets = [target.clone(), target.clone(), target];
-        let target_count = if matches!(kind, PassPipeline::Reflectance(..)) {
-            3
-        } else {
-            1
+        let target_count = match kind {
+            PassPipeline::SurfaceReplay(_, _, output) => output.target_count(),
+            _ => 1,
         };
         let samples = match kind {
             PassPipeline::Mesh(_, _, samples, _)
@@ -233,7 +240,7 @@ impl PipelineCompiler {
             | PassPipeline::Sky(_, samples, _)
             | PassPipeline::Depth(_, samples, _)
             | PassPipeline::Motion(_, samples, _)
-            | PassPipeline::Reflectance(_, samples)
+            | PassPipeline::SurfaceReplay(_, samples, _)
             | PassPipeline::Outline(_, samples, _) => samples,
             PassPipeline::Shadow(..) => MsaaSamples::Off,
         };
@@ -332,7 +339,7 @@ impl ReplayShaders {
                         .get_or_insert_with(|| ReplayShader::motion(device, material, per_sample)),
                 )
             }
-            PassPipeline::Reflectance(..) => Some(self.reflectance.get_or_insert_with(|| {
+            PassPipeline::SurfaceReplay(..) => Some(self.reflectance.get_or_insert_with(|| {
                 let (prefix, source) = ReplayShader::reflectance(tier, material.unwrap_or(PBR));
                 ReplayShader::new(device, prefix, Cow::Owned(source))
             })),

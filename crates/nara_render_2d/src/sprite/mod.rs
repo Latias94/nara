@@ -184,9 +184,9 @@ pub(crate) struct PainterOrder {
 
 impl PainterOrder {
     pub(crate) fn cmp(&self, other: &Self) -> Ordering {
-        let depth = |order: &Self| f64::from(order.layer) + f64::from(order.z);
-        depth(self)
-            .total_cmp(&depth(other))
+        self.layer
+            .cmp(&other.layer)
+            .then_with(|| (self.z + 0.0).total_cmp(&(other.z + 0.0)))
             .then_with(|| self.sort_key.cmp(&other.sort_key))
             .then_with(|| compare_world_sort_y(self.sort_y, other.sort_y))
     }

@@ -50,6 +50,32 @@ impl Default for CanvasGroup2d {
     }
 }
 
+impl CanvasGroup2d {
+    #[must_use]
+    pub const fn with_opacity(mut self, opacity: f32) -> Self {
+        self.opacity = opacity;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_tint(mut self, tint: Color) -> Self {
+        self.tint = tint;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_blend_mode(mut self, blend_mode: CanvasBlendMode2d) -> Self {
+        self.blend_mode = blend_mode;
+        self
+    }
+
+    #[must_use]
+    pub fn with_clip_rect(mut self, clip_rect: impl Into<Option<Vec2>>) -> Self {
+        self.clip_rect = clip_rect.into();
+        self
+    }
+}
+
 /// Clips the entity and its descendants to a rectangle in the entity's 2D transform.
 #[derive(Debug, Clone, Copy, PartialEq, Component, Schema)]
 #[require(Transform2d)]
@@ -62,7 +88,7 @@ impl Default for CanvasGroup2d {
 )]
 pub struct ClipMask2d {
     /// Local rectangle extent centered on the entity's origin.
-    #[schema(default = Vec2::ONE)]
+    #[schema(default = Vec2::splat(64.0))]
     pub size: Vec2,
     /// Local radius, clamped to half the smaller extent.
     #[schema(default)]
@@ -75,9 +101,29 @@ pub struct ClipMask2d {
 impl Default for ClipMask2d {
     fn default() -> Self {
         Self {
-            size: Vec2::ONE,
+            size: Vec2::splat(64.0),
             corner_radius: 0.0,
             inverted: false,
         }
+    }
+}
+
+impl ClipMask2d {
+    #[must_use]
+    pub const fn with_size(mut self, size: Vec2) -> Self {
+        self.size = size;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_corner_radius(mut self, corner_radius: f32) -> Self {
+        self.corner_radius = corner_radius;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_inverted(mut self, inverted: bool) -> Self {
+        self.inverted = inverted;
+        self
     }
 }

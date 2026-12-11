@@ -123,16 +123,16 @@ impl FrameDeclaration {
             .collect::<Result<Vec<_>, _>>()?;
 
         if let Some(hdr) = hdr {
-            let effects_2d = frame.post_process();
+            let scene_effects = frame.post_process();
             append_post_process(
                 &mut graph,
                 color,
                 output,
                 extent,
                 last.as_slice(),
-                effects_2d
+                scene_effects
                     .bloom
-                    .filter(|_| effects_2d.has_bloom())
+                    .filter(|_| scene_effects.has_bloom())
                     .map(|bloom| (hdr.bloom, bloom.radius)),
                 &effects,
             );

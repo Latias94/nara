@@ -15,7 +15,7 @@ use nara::{
     prelude::*,
     render_wgpu::{
         PostProcessStage, RenderPassRegistry,
-        post_process::{Bloom2d, BloomMode, HdrSettings, PostProcess2d, ToneMapping},
+        post_process::{BloomMode, BloomSettings, HdrSettings, PostProcessSettings, ToneMapping},
     },
     render3d::geometry,
     scene::spatial::ChildOf,
@@ -121,8 +121,8 @@ pub fn setup_world(
         tone_mapping: ToneMapping::AgX,
         bloom: BloomMode::MipChain,
     });
-    world.insert_resource(PostProcess2d {
-        bloom: Some(Bloom2d {
+    world.insert_resource(PostProcessSettings {
+        bloom: Some(BloomSettings {
             threshold: 1.2,
             intensity: 0.16,
             radius: 19.0,

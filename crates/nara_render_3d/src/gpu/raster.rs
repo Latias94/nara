@@ -222,7 +222,7 @@ impl DeviceData {
             feature_view.map(|view| (features, view, graph)),
         )?;
         self.color_bindings =
-            (post_snapshot || record.transparent || feature_lighting || record.ssr)
+            (post_snapshot || record.transparent || feature_lighting || record.surface_replay)
                 .then_some(bindings);
         Ok(())
     }
@@ -313,8 +313,9 @@ impl DeviceData {
             ColorLayer::SceneColorOpaque(scene_color),
             None,
         )?;
-        self.color_bindings = (record.transparent || record.batches.feature_lighting || record.ssr)
-            .then_some(bindings);
+        self.color_bindings =
+            (record.transparent || record.batches.feature_lighting || record.surface_replay)
+                .then_some(bindings);
         Ok(())
     }
 
@@ -444,7 +445,8 @@ impl DeviceData {
         if let Some(vfx) = vfx {
             context.record_world_instances(vfx.instance_count());
         }
-        self.color_bindings = (record.batches.feature_lighting || record.ssr).then_some(bindings);
+        self.color_bindings =
+            (record.batches.feature_lighting || record.surface_replay).then_some(bindings);
         Ok(())
     }
 

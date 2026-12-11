@@ -35,9 +35,20 @@ fn shared_depth_and_normals_read_back_across_mixed_sample_views() {
     let tilt = Quat::from_rotation_y(0.35) * Quat::from_rotation_x(0.28);
     let plane_center = Vec3::new(0.0, 0.0, -3.0);
     let world_normal = tilt * Vec3::Z;
+    let shading_normal = Vec3::new(0.55, 0.45, 1.0).normalize();
     world.spawn((
         quad(Vec2::splat(0.85)),
         StandardMaterial::metal(Color::WHITE, 0.08),
+        nara_render_3d::MaterialInstanceData3d(shading_normal.extend(0.0)),
+        nara_render_3d::Material3d::from_wgsl(
+            r"
+fn surface_override(input: SurfaceOverrideInput) -> SurfaceOverrideOutput {
+    return SurfaceOverrideOutput(input.base_color, input.instance_custom.xyz, input.metallic,
+        input.roughness, input.ao, input.emissive, input.alpha_cutoff);
+}
+",
+        )
+        .unwrap(),
         Transform3d {
             rotation: tilt,
             translation: plane_center,
@@ -101,9 +112,10 @@ fn shared_depth_and_normals_read_back_across_mixed_sample_views() {
             }
             let pixels = readback.read(&gpu, &output);
             let pixel = |x, y| raster_pixel(&pixels, image.extent(), x, y);
-            for (view, expected_normal) in
-                [(left, world_normal), (right, roll.inverse() * world_normal)]
-            {
+            for (view, expected_normal) in [
+                (left, shading_normal),
+                (right, roll.inverse() * shading_normal),
+            ] {
                 let x = view.viewport.physical_x + 12;
                 let ray = view
                     .viewport_to_ray(Vec2::new(x as f32 + 0.5, 20.5))
@@ -119,6 +131,9 @@ fn shared_depth_and_normals_read_back_across_mixed_sample_views() {
             for x in [1, 32, 80] {
                 assert_eq!(pixel(x, 20), [0, 0, 0, 255]);
                 assert_eq!(pixel(x, 21), [0, 0, 0, 255]);
+            }
+            if frame == 9 {
+                common::capture_pixels("shading-normals", left_samples, image.extent(), &pixels);
             }
         }
     }

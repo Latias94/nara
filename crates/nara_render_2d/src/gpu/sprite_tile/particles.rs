@@ -312,7 +312,7 @@ impl DeviceParticles {
             let image = (visibility.is_none_or(|visibility| visibility.get())
                 && z.is_finite()
                 && settings.uv_rect.is_valid_uv())
-            .then(|| assets.image(settings.texture_handle, settings.texture))
+            .then(|| assets.image(settings.texture, settings.texture_source))
             .flatten();
             self.emitters.push(ExtractedEmitter {
                 entity,

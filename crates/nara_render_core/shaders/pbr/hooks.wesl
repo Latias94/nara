@@ -43,6 +43,8 @@ struct SurfaceOverrideInput {
     emissive: vec3f,
     alpha_cutoff: f32,
     front_facing: bool,
+    time_seconds: f32,
+    instance_custom: vec4f,
 };
 
 struct SurfaceOverrideOutput {
@@ -69,6 +71,8 @@ struct LightingCustomInput {
     ao: f32,
     emissive: vec3f,
     screen_uv: vec2f,
+    time_seconds: f32,
+    instance_custom: vec4f,
 };
 
 fn vertex_displace(input: VertexDisplaceInput) -> VertexDisplacement {

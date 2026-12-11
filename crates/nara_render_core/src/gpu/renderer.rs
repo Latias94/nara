@@ -18,7 +18,7 @@ use crate::{
 };
 
 use super::{
-    GpuContext, GpuFrameResources, GpuSubmission, PooledTextureDescriptor, PostProcess2d,
+    GpuContext, GpuFrameResources, GpuSubmission, PooledTextureDescriptor, PostProcessSettings,
     RenderPassContext, RenderPassRegistry, RenderTargetView, TextureCache, TextureCacheStats,
     WgpuImageOutput, WgpuNativeWorkStats, WgpuRenderError,
     canvas::CanvasPipelines,
@@ -31,7 +31,7 @@ use super::{
 pub struct RenderInput {
     packet: RenderFramePacket,
     clear: Color,
-    post_process: PostProcess2d,
+    post_process: PostProcessSettings,
     hdr: Option<HdrSettings>,
 }
 
@@ -48,12 +48,12 @@ impl RenderInput {
             return Self {
                 packet,
                 clear,
-                post_process: PostProcess2d::default(),
+                post_process: PostProcessSettings::default(),
                 hdr: None,
             };
         }
         let post_process = world
-            .get_resource::<PostProcess2d>()
+            .get_resource::<PostProcessSettings>()
             .copied()
             .unwrap_or_default();
         let has_3d = packet
@@ -91,7 +91,7 @@ impl RenderInput {
 
     /// Returns the effects captured with this frame.
     #[must_use]
-    pub const fn post_process(&self) -> PostProcess2d {
+    pub const fn post_process(&self) -> PostProcessSettings {
         self.post_process
     }
 

@@ -14,7 +14,7 @@ use nara::{
     ecs::{DetectChangesMut, IntoScheduleConfigs, Without},
     prelude::*,
     render_wgpu::{
-        Bloom2d, PostProcess2d,
+        BloomSettings, PostProcessSettings,
         post_process::{BloomMode, HdrSettings, ToneMapping},
     },
     render3d::{geometry, vfx::VfxSimulationSet},
@@ -223,8 +223,8 @@ pub fn setup(
         tone_mapping: ToneMapping::AgX,
         bloom: BloomMode::MipChain,
     })?
-    .insert_resource(PostProcess2d {
-        bloom: Some(Bloom2d {
+    .insert_resource(PostProcessSettings {
+        bloom: Some(BloomSettings {
             threshold: 1.5,
             intensity: 0.14,
             radius: 6.0,

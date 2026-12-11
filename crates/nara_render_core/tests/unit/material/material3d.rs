@@ -71,6 +71,40 @@ fn compiles_each_hook_in_isolation_and_all_three_together_in_every_tier() {
     }
 }
 
+#[cfg(feature = "shader-wesl")]
+#[test]
+fn wesl_fragment_hooks_accept_time_and_per_instance_values_on_every_tier() {
+    use crate::shader::WeslSource;
+
+    let source = r"
+fn surface_override(input: SurfaceOverrideInput) -> SurfaceOverrideOutput {
+    let alpha = clamp(input.instance_custom.a + input.time_seconds, 0.0, 1.0);
+    return SurfaceOverrideOutput(vec4f(input.base_color.rgb, alpha), input.world_normal,
+        input.metallic, input.roughness, input.ao, input.emissive, input.alpha_cutoff);
+}
+fn lighting_custom(input: LightingCustomInput) -> vec3f {
+    return input.shaded_color + input.instance_custom.rgb * input.time_seconds;
+}
+";
+    for tier in [
+        MaterialLayoutTier::FullPbr,
+        MaterialLayoutTier::LeanPbr,
+        MaterialLayoutTier::UnlitCustom,
+    ] {
+        let compiled = compile_material_3d_wesl(
+            WeslSource::new("animated.3d.wesl", source),
+            None,
+            Material3dOptions {
+                tier,
+                ..Default::default()
+            },
+            |_, _| unreachable!(),
+        )
+        .unwrap();
+        assert!(compiled.hooks().surface_override && compiled.hooks().lighting_custom);
+    }
+}
+
 #[test]
 fn requires_a_recognized_hook_and_ignores_names_in_comments() {
     let missing =

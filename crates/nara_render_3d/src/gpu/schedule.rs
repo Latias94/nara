@@ -6,7 +6,9 @@ use nara_render_core::{
 
 use super::{
     DrawPass, Gpu3dPass, feature_csm_requested, gtao, ibl, local_shadows, msaa, raster,
-    reflectance, scene::Background, shadows, validate_viewport,
+    reflectance::{self, SurfaceReplay},
+    scene::Background,
+    shadows, validate_viewport,
 };
 use crate::{MsaaSamples, Outline3d, Render3dShared, RenderFeature3d, RenderFeature3dStage};
 
@@ -15,7 +17,7 @@ mod features;
 
 use attachments::{
     depth_descriptor, plan_attachment, plan_depth, plan_depth_resolve, plan_motion, plan_normals,
-    plan_outline, plan_reflectance,
+    plan_outline, plan_reflectance, plan_shading_normals,
 };
 pub(super) use attachments::{has_decals, needs_gtao};
 use features::with_feature_scratch;
@@ -66,6 +68,9 @@ pub(super) const REFLECTANCE: u8 = 39;
 pub(super) const SSR_RESOLVE: u8 = 40;
 pub(super) const OPAQUE_COMPOSITE: u8 = 41;
 pub(super) const PROBE_CAPTURE: u8 = 43;
+pub(super) const SHADING_NORMALS: u8 = 44;
+pub(super) const SHADING_NORMALS_RESOLVE: u8 = 45;
+pub(super) const VIEW_METADATA: u8 = 46;
 
 pub(super) fn plan(
     renderer: &Gpu3dPass,
@@ -121,6 +126,9 @@ pub(super) fn plan(
     let reflectance = graph.has_shared_transient_consumer(Render3dShared::SSR_SURFACE_LABEL)
         && settings.is_some_and(|settings| settings.ssr)
         && !batches.all_opaque().is_empty();
+    let shading_normals = publish_normal
+        && batches.shading != crate::CameraShading3d::Wireframe
+        && !batches.all_opaque().is_empty();
     let needs_final_depth = keep_depth || publish_depth || publish_normal;
     let prior_scene = graph.scene_color();
     let baked = renderer
@@ -168,7 +176,9 @@ pub(super) fn plan(
                 );
                 graph.set_scene_color(scene);
             }
-            ViewLoadOp::Load => {}
+            ViewLoadOp::Load => {
+                graph.add_pass(PassId("3d.view_metadata"), VIEW_METADATA, &[], &[]);
+            }
         }
         if needs_final_depth {
             let depth = plan_depth(
@@ -677,25 +687,38 @@ pub(super) fn plan(
     }
     let mut materials = renderer.material_requests.borrow_mut();
     let opaque_snapshot = scene_color_copy.filter(|_| scene_color_opaque);
+    let replay_reads = || {
+        std::iter::once(raster_depth)
+            .chain(opaque_snapshot)
+            .chain([csm, atlas, ao].into_iter().flatten())
+            .chain(shared.iter().copied())
+    };
     if reflectance {
-        plan_reflectance(
-            graph,
-            raster_depth,
-            samples,
-            std::iter::once(raster_depth)
-                .chain(opaque_snapshot)
-                .chain([csm, atlas, ao].into_iter().flatten())
-                .chain(shared.iter().copied()),
-        )?;
+        plan_reflectance(graph, raster_depth, samples, replay_reads())?;
         materials.capture_opaque_replay(
             &renderer.scene,
             batches,
-            DrawPass::Reflectance(samples),
+            DrawPass::SurfaceReplay(samples, SurfaceReplay::Reflectance),
             &renderer.draws.instances,
         );
     }
     if publish_normal {
-        plan_normals(graph, final_depth, preserves_outside)?;
+        let normals = plan_normals(graph, final_depth, preserves_outside)?;
+        if shading_normals {
+            plan_shading_normals(
+                graph,
+                raster_depth,
+                normals,
+                samples,
+                replay_reads().collect(),
+            );
+            materials.capture_opaque_replay(
+                &renderer.scene,
+                batches,
+                DrawPass::SurfaceReplay(samples, SurfaceReplay::Normals),
+                &renderer.draws.instances,
+            );
+        }
     }
     if motion {
         // Features and scene-color opaque draws can advance the raster depth after the prepass.

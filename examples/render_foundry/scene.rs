@@ -10,8 +10,8 @@ use nara::{
         Extent2d, RenderImage2d, RenderImagePacket, RenderTarget, ViewDimension, graph::PassId,
     },
     render_wgpu::{
-        Bloom2d, Fxaa, PostProcess2d, PostProcessStage, RenderPassRegistry, SelectionOutline,
-        Vignette,
+        BloomSettings, Fxaa, PostProcessSettings, PostProcessStage, RenderPassRegistry,
+        SelectionOutline, Vignette,
         post_process::{BloomMode, HdrSettings, ToneMapping},
     },
     render3d::{
@@ -211,8 +211,8 @@ pub fn setup_foundry(
             tone_mapping: ToneMapping::AgX,
             bloom: BloomMode::MipChain,
         })?
-        .insert_resource(PostProcess2d {
-            bloom: Some(Bloom2d {
+        .insert_resource(PostProcessSettings {
+            bloom: Some(BloomSettings {
                 threshold: 1.05,
                 intensity: 0.23,
                 radius: 8.0,
@@ -1125,7 +1125,7 @@ fn animate_exhibits(
 fn handle_toggles(
     keys: Res<ButtonInput<KeyCode>>,
     mut config: ResMut<FoundryConfig>,
-    mut post: ResMut<PostProcess2d>,
+    mut post: ResMut<PostProcessSettings>,
     mut hud: ResMut<FoundryHudState>,
     mut cameras: Query<(&mut Camera3d, &mut GtaoSettings), With<MainCamera>>,
 ) {
@@ -1164,7 +1164,7 @@ fn handle_toggles(
     }
     if keys.just_pressed(KeyCode::KeyB) {
         config.bloom_enabled = !config.bloom_enabled;
-        post.bloom = config.bloom_enabled.then_some(Bloom2d {
+        post.bloom = config.bloom_enabled.then_some(BloomSettings {
             threshold: 1.05,
             intensity: 0.23,
             radius: 8.0,

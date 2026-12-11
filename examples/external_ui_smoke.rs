@@ -31,8 +31,8 @@ mod native {
         prelude::*,
         render_core::{RENDER_PLUGIN_ID, RenderFramePacket, RenderFrameTarget, graph::PassId},
         render_wgpu::{
-            GpuContext, PostProcess2d, RenderPass, RenderPassContext, RenderPassRegistry,
-            RenderPresentationHook, ScreenFade2d, TextureReadback, WgpuRenderError,
+            GpuContext, PostProcessSettings, RenderPass, RenderPassContext, RenderPassRegistry,
+            RenderPresentationHook, ScreenFadeSettings, TextureReadback, WgpuRenderError,
             desktop::DesktopPresentation, wgpu,
         },
         ui::{UI_PLUGIN_ID, UiPlugin},
@@ -160,8 +160,8 @@ mod native {
                 completed,
             })
             .unwrap()
-            .insert_resource(PostProcess2d {
-                screen_fade: Some(ScreenFade2d {
+            .insert_resource(PostProcessSettings {
+                screen_fade: Some(ScreenFadeSettings {
                     color: Color::rgb(0.0, 1.0, 0.0),
                     alpha: 1.0,
                 }),

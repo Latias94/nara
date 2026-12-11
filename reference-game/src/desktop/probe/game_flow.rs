@@ -22,7 +22,7 @@ use nara::{
     },
     prelude::*,
     render_wgpu::{
-        PostProcess2d,
+        PostProcessSettings,
         desktop::{DesktopPresentation, DesktopPresentedFrame},
     },
     save::{SaveSlotKey, SaveStore},
@@ -319,7 +319,7 @@ impl Verification {
                 )?;
                 require(
                     world.resource::<Settings>().bloom
-                        && world.resource::<PostProcess2d>().bloom.is_some(),
+                        && world.resource::<PostProcessSettings>().bloom.is_some(),
                     "Bloom was inactive before toggling the setting",
                 )?;
                 if press(world, ui, "bloom", 0.5) {
@@ -331,7 +331,7 @@ impl Verification {
             Step::Rebind => {
                 require(
                     !world.resource::<Settings>().bloom
-                        && world.resource::<PostProcess2d>().bloom.is_none(),
+                        && world.resource::<PostProcessSettings>().bloom.is_none(),
                     "the Bloom toggle did not disable the live effect",
                 )?;
                 if press(world, ui, "rebind-pause-keyboard", 0.5) {
@@ -614,7 +614,11 @@ impl Verification {
                         && progress.sector_two_best_ms == previous.sector_two_best_ms,
                     "replaying Sector 1 changed the wrong score",
                 )?;
-                if world.resource::<PostProcess2d>().screen_fade.is_none() {
+                if world
+                    .resource::<PostProcessSettings>()
+                    .screen_fade
+                    .is_none()
+                {
                     self.record_steady(presented);
                 }
                 if self.quiet_frames >= 8 {
@@ -685,7 +689,7 @@ fn verify_reopened(world: &mut World, expected: &Settings) -> Result<(), String>
         "persisted window mode was not applied",
     )?;
     verify_mixer(world, expected)?;
-    let effects = world.resource::<PostProcess2d>();
+    let effects = world.resource::<PostProcessSettings>();
     require(
         effects.bloom.is_none(),
         "persisted bloom state was not applied",

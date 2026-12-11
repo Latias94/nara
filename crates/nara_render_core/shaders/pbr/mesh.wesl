@@ -21,7 +21,7 @@ import package::pbr::fragment::{
 @if(PBR_LIT) import package::pbr::fragment::{geometric_normal, toward_light, toward_light_relative};
 @if(PBR_FULL) import package::pbr::fragment::facing_normal;
 import package::pbr::hooks::SurfaceOverrideOutput;
-@if(CUSTOM_MATERIAL) import package::pbr::hooks::{LightingCustomInput, clamp_scene_color_uv, lighting_custom};
+@if(MATERIAL_HOOKS) import package::pbr::hooks::{LightingCustomInput, clamp_scene_color_uv, lighting_custom};
 @if(PBR_LIT) import package::pbr::gi::{HAS_LIGHTMAP, diffuse_gi, has_irradiance_probes};
 @if(PBR_LIT) import package::pbr::ibl::{brdf_lookup, specular_environment};
 @if(PBR_FULL) import package::pbr::ibl::environment_radiance;
@@ -97,10 +97,11 @@ fn shade(input: Varyings, raw_uv: vec4f, stock: SurfaceData, surface: SurfaceOve
         @if(!PBR_TRANSMISSION) shaded = lit;
     }
     @if(!PBR_LIT) var shaded = surface.base_color.rgb + surface.emissive;
-    @if(CUSTOM_MATERIAL) let uv = clamp_scene_color_uv(input.position.xy * view.attachment_inverse_size.xy);
-    @if(CUSTOM_MATERIAL) shaded = lighting_custom(LightingCustomInput(
+    @if(MATERIAL_HOOKS) let uv = clamp_scene_color_uv(input.position.xy * view.attachment_inverse_size.xy);
+    @if(MATERIAL_HOOKS) shaded = lighting_custom(LightingCustomInput(
         input.world, surface.world_normal, v, raw_uv.xy, raw_uv.zw, surface.base_color.rgb,
         surface.base_color.a, shaded, surface.roughness, surface.metallic, surface.ao, surface.emissive, uv,
+        view.wind_motion.z, draws[input.draw_index].custom,
     ));
     return apply_fog(shaded, input.relative);
 }

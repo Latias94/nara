@@ -58,8 +58,8 @@ impl Default for Trail2d {
     fn default() -> Self {
         Self {
             lifetime: 0.5,
-            min_vertex_distance: 0.05,
-            width_start: 1.0,
+            min_vertex_distance: 4.0,
+            width_start: 8.0,
             width_end: 0.0,
             color_start: Color::WHITE,
             color_end: Color::WHITE.with_alpha(0.0),
@@ -67,6 +67,52 @@ impl Default for Trail2d {
             layer: 0,
             emitting: true,
         }
+    }
+}
+
+impl Trail2d {
+    #[must_use]
+    pub const fn with_lifetime(mut self, lifetime: f32) -> Self {
+        self.lifetime = lifetime;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_min_vertex_distance(mut self, distance: f32) -> Self {
+        self.min_vertex_distance = distance;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_width(mut self, start: f32, end: f32) -> Self {
+        self.width_start = start;
+        self.width_end = end;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_color(mut self, start: Color, end: Color) -> Self {
+        self.color_start = start;
+        self.color_end = end;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_alpha_mode(mut self, alpha_mode: AlphaMode2d) -> Self {
+        self.alpha_mode = alpha_mode;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_layer(mut self, layer: i32) -> Self {
+        self.layer = layer;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_emitting(mut self, emitting: bool) -> Self {
+        self.emitting = emitting;
+        self
     }
 }
 

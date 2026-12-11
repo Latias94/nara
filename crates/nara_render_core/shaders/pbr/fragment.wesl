@@ -7,7 +7,8 @@ import package::pbr::bindings::{BASE_COLOR_PREMULTIPLIED, DIRECTIONAL, Light, SP
 };
 @if(PBR_FULL) import package::pbr::bindings::ScalarSource;
 @if(PBR_FULL) import package::pbr::layer_scalars::{sample_layer_scalar, parallax_depth};
-import package::pbr::hooks::{SurfaceOverrideInput, SurfaceOverrideOutput, surface_override};
+import package::pbr::hooks::SurfaceOverrideOutput;
+@if(MATERIAL_HOOKS) import package::pbr::hooks::{SurfaceOverrideInput, surface_override};
 import package::pbr::vertex::{Varyings};
 
 fn transform_uv(uv: vec3f, rows: UvRows) -> vec2f {
@@ -173,9 +174,11 @@ fn material_surface(input: Varyings, raw_uv: vec4f, stock: SurfaceData, g: Mater
     let emissive = stock.emissive_cutoff.rgb * emissive_sample;
     let cutoff = stock.emissive_cutoff.w;
 
-    var surface = surface_override(SurfaceOverrideInput(
+    @if(MATERIAL_HOOKS) var surface = surface_override(SurfaceOverrideInput(
         input.world, normal, geometric, raw_uv.xy, raw_uv.zw, input.color, base, metal, rough, ao, emissive, cutoff, front,
+        view.wind_motion.z, draws[input.draw_index].custom,
     ));
+    @if(!MATERIAL_HOOKS) var surface = SurfaceOverrideOutput(base, normal, metal, rough, ao, emissive, cutoff);
     surface.base_color.a = coverage_value(surface.base_color.a, 0.0);
     surface.alpha_cutoff = coverage_value(surface.alpha_cutoff, 1.0);
     return surface;

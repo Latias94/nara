@@ -82,7 +82,7 @@ fn extract(
                 (NormalMapState::Absent, 1.0),
                 |skin| {
                     (
-                        images.normal(skin.normal_map_handle, skin.normal_map),
+                        images.normal(skin.normal_map, skin.normal_map_source),
                         skin.normal_scale,
                     )
                 },

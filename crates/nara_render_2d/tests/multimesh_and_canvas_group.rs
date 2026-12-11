@@ -210,7 +210,7 @@ fn multimesh_50k_instances_reuse_the_upload_and_geometric_capacity() {
     let entity = world
         .spawn(MultiMesh2d {
             instances: MultiMesh2dInstances::new(instances.clone()).unwrap(),
-            blend_mode: AlphaMode2d::Opaque,
+            alpha_mode: AlphaMode2d::Opaque,
             lit: false,
             ..Default::default()
         })

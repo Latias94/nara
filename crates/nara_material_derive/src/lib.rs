@@ -6,16 +6,18 @@ use encase_derive_impl::syn as encase_syn;
 use proc_macro::TokenStream;
 use proc_macro_crate::{FoundCrate, crate_name};
 use proc_macro2::{Ident, Span, TokenStream as TokenStream2};
-use quote::quote;
+use quote::{format_ident, quote};
 use syn::ext::IdentExt;
 use syn::spanned::Spanned;
 use syn::{Data, DeriveInput, Error, Fields, LitStr, Path, Result, parse_macro_input, parse_quote};
 
 /// Implements material values, reconstruction and encase's complete `ShaderType`.
 ///
-/// Each named field requires `#[material(id = "stable-field-id")]`. Supported
-/// field types are `f32`, `i32`, `u32` and `glam::Vec2`, `Vec3`, `Vec4`; aliases
-/// work through the sealed field codec. Arrays are not WGSL vectors.
+/// The Rust field name is the shader member name and the default semantic ID.
+/// `#[material(id = "stable-field-id")]` gives a field a separate semantic ID.
+/// Supported types include `f32`, `i32`, `u32`, `glam::Vec2`, `Vec3`, and `Vec4`,
+/// as well as Nara's `Color` (linear RGBA `vec4<f32>`) and `bool` (`u32` 0 or 1).
+/// Rust type aliases work through the sealed field codec.
 ///
 /// Renamed direct dependencies are detected in this order: `nara_render_core`,
 /// `nara_render_3d`, `nara_render_2d`, then `nara`. To select an explicit material
@@ -106,12 +108,7 @@ fn expand(input: DeriveInput) -> Result<TokenStream2> {
                 Ok(())
             })?;
         }
-        let id = id.ok_or_else(|| {
-            Error::new_spanned(
-                ident,
-                "every material field requires #[material(id = \"stable-field-id\")]",
-            )
-        })?;
+        let id = id.unwrap_or_else(|| LitStr::new(&ident.unraw().to_string(), ident.span()));
         if id.value().trim().is_empty() {
             return Err(Error::new_spanned(
                 &id,
@@ -150,7 +147,7 @@ fn expand(input: DeriveInput) -> Result<TokenStream2> {
             #ident: #support::material_parameter_from_values::<#ty>(#id, values)?
         });
     }
-    let shader_type = uniform_implementation(&input, quote!(#support::encase))?;
+    let shader_type = uniform_implementation(name, &support, &field_data)?;
     Ok(quote! {
         #shader_type
 
@@ -190,31 +187,63 @@ fn expand(input: DeriveInput) -> Result<TokenStream2> {
     })
 }
 
-/// Delegates uniform layout and writing without opting into Encase's unrelated buffer readers.
-/// Transparent type groups leave aliases to Rust rather than Encase's syntactic ArrayLength
-/// special case. Semantic reconstruction remains owned by `from_parameter_values`.
-fn uniform_implementation(input: &DeriveInput, root: TokenStream2) -> Result<TokenStream2> {
+/// Derives the GPU layout from the codecs' uniform types and forwards the writes through encase.
+fn uniform_implementation(
+    name: &Ident,
+    support: &Path,
+    fields: &[(&Ident, &syn::Type, LitStr)],
+) -> Result<TokenStream2> {
     let convert_error = |error: encase_syn::Error| Error::new(error.span(), error);
-    let mut input: encase_syn::DeriveInput =
-        encase_syn::parse2(quote!(#input)).map_err(convert_error)?;
-    let root = encase_syn::parse2(root).map_err(convert_error)?;
-    if let encase_syn::Data::Struct(data) = &mut input.data {
-        for field in &mut data.fields {
-            field.ty = encase_syn::Type::Group(encase_syn::TypeGroup {
-                attrs: Vec::new(),
-                group_token: Default::default(),
-                elem: Box::new(field.ty.clone()),
-            });
-        }
-    }
-    let generated = encase_derive_impl::derive_shader_type(input, &root);
-    let mut generated: syn::File = syn::parse2(generated)?;
+    let uniform = format_ident!("__{}Uniform", name.unraw());
+    let encase = quote!(#support::encase);
+    let field_count = fields.len();
+    let declarations = fields
+        .iter()
+        .map(|(field, ty, _)| quote!(#field: <#ty as #support::MaterialParameterField>::Uniform));
+    let values = fields.iter().map(|(field, ty, _)| {
+        quote!(#field: <#ty as #support::MaterialParameterField>::uniform(&self.#field))
+    });
+    let declaration = quote! {
+        #[allow(non_camel_case_types)]
+        struct #uniform { #(#declarations,)* }
+    };
+    let input = encase_syn::parse2(declaration.clone()).map_err(convert_error)?;
+    let root = encase_syn::parse2(encase.clone()).map_err(convert_error)?;
+    let mut generated: syn::File =
+        syn::parse2(encase_derive_impl::derive_shader_type(input, &root))?;
+    // Semantic reconstruction owns reads. Encase's reader can also collide with a field name.
     generated.items.retain(|item| {
         !matches!(item, syn::Item::Impl(implementation)
             if implementation.trait_.as_ref().and_then(|(_, path, _)| path.segments.last())
                 .is_some_and(|segment| segment.ident == "CreateFrom" || segment.ident == "ReadFrom"))
     });
-    Ok(quote!(#generated))
+
+    Ok(quote! {
+        const _: () = {
+            #declaration
+            #generated
+
+            impl #encase::ShaderType for #name {
+                type ExtraMetadata = #encase::private::StructMetadata<#field_count>;
+                const METADATA: #encase::private::Metadata<Self::ExtraMetadata> =
+                    <#uniform as #encase::ShaderType>::METADATA;
+                const UNIFORM_COMPAT_ASSERT: fn() =
+                    <#uniform as #encase::ShaderType>::UNIFORM_COMPAT_ASSERT;
+            }
+
+            impl #encase::ShaderSize for #name {}
+
+            impl #encase::internal::WriteInto for #name {
+                fn write_into<B: #encase::internal::BufferMut>(
+                    &self,
+                    writer: &mut #encase::internal::Writer<B>,
+                ) {
+                    let uniform = #uniform { #(#values,)* };
+                    #encase::internal::WriteInto::write_into(&uniform, writer);
+                }
+            }
+        };
+    })
 }
 
 fn support_path(explicit: Option<Path>) -> Result<Path> {
@@ -268,22 +297,13 @@ mod tests {
     }
 
     #[test]
-    fn rejects_missing_or_duplicate_semantic_ids() {
-        assert!(
-            error(parse_quote! {
-                struct Missing {
-                    value: f32,
-                }
-            })
-            .contains("every material field requires")
-        );
+    fn rejects_duplicate_or_empty_semantic_ids() {
         assert!(
             error(parse_quote! {
                 struct Duplicate {
                     #[material(id = "value")]
                     first: f32,
-                    #[material(id = "value")]
-                    second: f32,
+                    value: f32,
                 }
             })
             .contains("duplicate material semantic field id")
@@ -387,8 +407,8 @@ mod tests {
             parse_quote! {
                 #[material(crate = "::renamed_engine::material")]
                 struct Palette {
-                    #[material(id = "palette.tint")]
-                    tint: glam::Vec4,
+                    tint: Color,
+                    enabled: bool,
                 }
             },
             parse_quote! {
