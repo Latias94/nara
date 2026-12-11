@@ -1,14 +1,19 @@
-use crate::{AmbientLight, Camera3d, DirectionalLight, EnvironmentSettings3d, Fog3d};
+use crate::{
+    AmbientLight, Camera3d, DirectionalLight, EnvironmentMap, EnvironmentSettings3d, Fog3d,
+    ProceduralSky, Skybox,
+};
 use nara_app::VirtualTime;
 use nara_core::Vec3;
 use nara_ecs::{
-    ChildOf, Component, DetectChanges, DetectChangesMut, Entity, Has, Or, Query, Res, With,
+    ChildOf, Component, DetectChanges, DetectChangesMut, Entity, Has, Or, Query, Res, ResMut,
+    Resource, With, World,
 };
 pub(crate) use nara_render_data::atmosphere3d::{
     AtmosphereParams, DEFAULT_IBL_SUN_ANGLE, DayNightClock, environment_intensity,
     scale_atmosphere_radiance, unit,
 };
 pub use nara_render_data::atmosphere3d::{AtmosphericSky3d, DayNightCycle3d, DayNightSample};
+use nara_scene::components::EnvironmentMapSource;
 use nara_scene::spatial::{
     GlobalTransform3d, InheritedVisibility, SpatialPropagation3d, Transform3d, propagate_spatial_3d,
 };
@@ -22,14 +27,52 @@ pub struct DayNightSunLight;
 #[require(DirectionalLight)]
 pub struct DayNightMoonLight;
 
-type CycleCamera<'w, 's> = Query<
+#[derive(Default, PartialEq, Resource)]
+pub(crate) struct SceneDayNight3d(Option<(Entity, AtmosphericSky3d)>);
+
+pub(crate) fn scene_environment(world: &World) -> Option<Entity> {
+    world
+        .get_resource::<SceneDayNight3d>()?
+        .0
+        .map(|(entity, _)| entity)
+}
+
+/// Resolves the atmospheric sky used by a view and the entity that owns its render history.
+/// An explicit camera background takes precedence. Otherwise, cameras inherit the first
+/// visible standalone cycle by entity index. A camera's own cycle can override its solar time.
+pub fn atmospheric_sky_for_view(
+    world: &World,
+    camera: Entity,
+) -> Option<(Entity, AtmosphericSky3d)> {
+    if let Some(sky) = world.get::<AtmosphericSky3d>(camera) {
+        return Some((camera, *sky));
+    }
+    if world.get::<Skybox>(camera).is_some()
+        || world.get::<ProceduralSky>(camera).is_some()
+        || world.get::<EnvironmentMap>(camera).is_some()
+        || world.get::<EnvironmentMapSource>(camera).is_some()
+    {
+        return None;
+    }
+    let scene = world
+        .get_resource::<SceneDayNight3d>()
+        .and_then(|scene| scene.0);
+    if let Some(cycle) = world.get::<DayNightCycle3d>(camera) {
+        let mut sky = scene.map_or(AtmosphericSky3d::CLEAR, |(_, sky)| sky);
+        cycle.apply_to_sky(&mut sky);
+        return Some((camera, sky));
+    }
+    scene
+}
+
+type Cycles<'w, 's> = Query<
     'w,
     's,
     (
         Entity,
         &'static DayNightCycle3d,
-        &'static Camera3d,
-        &'static InheritedVisibility,
+        Option<&'static Camera3d>,
+        Option<&'static InheritedVisibility>,
         Option<&'static mut AtmosphericSky3d>,
         Option<&'static mut Fog3d>,
         Option<&'static EnvironmentSettings3d>,
@@ -50,7 +93,7 @@ type CelestialLights<'w, 's> = Query<
 
 pub(crate) fn advance_day_night(
     time: Res<VirtualTime>,
-    mut clocks: Query<(&mut DayNightCycle3d, &mut DayNightClock), With<Camera3d>>,
+    mut clocks: Query<(&mut DayNightCycle3d, &mut DayNightClock)>,
 ) {
     for (mut cycle, mut clock) in &mut clocks {
         let (next, published_hours) =
@@ -63,13 +106,14 @@ pub(crate) fn advance_day_night(
 }
 
 pub(crate) fn update_day_night(
-    mut cameras: CycleCamera,
+    mut cycles: Cycles,
     mut lights: CelestialLights,
     mut ambient: Query<&mut AmbientLight>,
     transforms: Query<&GlobalTransform3d>,
+    mut scene: ResMut<SceneDayNight3d>,
 ) {
-    let mut scene_cycle = None;
-    for (entity, cycle, camera, visibility, sky, fog, environment) in &mut cameras {
+    let mut scene_cycle: Option<(_, Entity, AtmosphericSky3d, DayNightSample, bool)> = None;
+    for (entity, cycle, camera, visibility, sky, fog, environment) in &mut cycles {
         let mut snapshot = sky.as_deref().copied().unwrap_or(AtmosphericSky3d::CLEAR);
         cycle.apply_to_sky(&mut snapshot);
         if let Some(mut sky) = sky {
@@ -87,14 +131,18 @@ pub(crate) fn update_day_night(
             };
             fog.set_if_neq(updated);
         }
-        if camera.enabled
-            && visibility.get()
-            && scene_cycle.is_none_or(|(key, _, _)| entity.index() < key)
+        let key = (camera.is_some(), entity.index());
+        if camera.is_none_or(|camera| camera.enabled)
+            && visibility.is_none_or(|visibility| visibility.get())
+            && scene_cycle.is_none_or(|(previous, ..)| key < previous)
         {
-            scene_cycle = Some((entity.index(), sample, cycle.drive_ambient));
+            scene_cycle = Some((key, entity, snapshot, sample, cycle.drive_ambient));
         }
     }
-    let Some((_, sample, drive_ambient)) = scene_cycle else {
+    scene.set_if_neq(SceneDayNight3d(scene_cycle.and_then(
+        |((camera, _), entity, sky, ..)| (!camera).then_some((entity, sky)),
+    )));
+    let Some((_, _, _, sample, drive_ambient)) = scene_cycle else {
         return;
     };
     if drive_ambient {

@@ -1,10 +1,17 @@
 use std::f32::consts::{FRAC_PI_2, FRAC_PI_4};
 
 use bytemuck::{Pod, Zeroable};
-use nara_asset::image::ImageAsset;
-use nara_core::{Color, Vec3, Vec4};
-use nara_ecs::{Entity, EntityRef, World};
-use nara_render_data::{AreaLight3d, LightCookie3d, RenderLayers};
+use nara_app::diagnostics::emit_diagnostic_to_tracing;
+use nara_asset::{
+    Assets,
+    image::{ImageAsset, ImageFlags, ImageFormat},
+};
+use nara_core::{Color, Diagnostic, DiagnosticSeverity, Vec3, Vec4};
+use nara_ecs::{
+    Entity, EntityRef, World,
+    bevy_ecs::{entity::EntityHashSet, world::WorldId},
+};
+use nara_render_data::{AreaLight3d, LightCookie3d, RenderLayers, resolve_image_product};
 use nara_scene::spatial::{GlobalTransform3d, InheritedVisibility};
 
 use crate::{AmbientLight, DirectionalLight, PointLight, ShadowBias3d, ShadowConfig3d, SpotLight};
@@ -108,6 +115,7 @@ impl LightData {
 
 #[derive(Default)]
 pub(super) struct SceneLights {
+    pub(super) cookie_warnings: CookieWarnings,
     ambient_query: CachedQuery<(EntityRef<'static>, &'static AmbientLight)>,
     directional_query: CachedQuery<LightQuery<DirectionalLight>>,
     point_query: CachedQuery<LightQuery<PointLight>>,
@@ -116,6 +124,69 @@ pub(super) struct SceneLights {
     ambient: Vec<(RenderLayers, Vec3)>,
     directional: Vec<CapturedLight>,
     local: Vec<CapturedLight>,
+}
+
+#[derive(Default)]
+pub(super) struct CookieWarnings {
+    world: Option<WorldId>,
+    entities: EntityHashSet,
+}
+
+impl CookieWarnings {
+    fn capture(&mut self, world: &World) {
+        if self.world != Some(world.id()) {
+            self.world = Some(world.id());
+            self.entities.clear();
+        }
+        self.entities
+            .retain(|&entity| world.get_entity(entity).is_ok());
+    }
+
+    fn resolve<'a>(
+        &mut self,
+        entity: Entity,
+        cookie: &'a LightCookie3d,
+        world: &'a World,
+    ) -> Option<&'a ImageAsset> {
+        if !(cookie.intensity > 0.0 && cookie.intensity <= 1.0)
+            || !cookie.uv_scale.is_finite()
+            || !cookie.uv_offset.is_finite()
+        {
+            return None;
+        }
+        // Report incompatible inputs at each step of the image fallback chain.
+        let mut supported = |image: &&ImageAsset| self.accepts(entity, image);
+        cookie
+            .texture
+            .as_ref()
+            .filter(&mut supported)
+            .or_else(|| {
+                world
+                    .get_resource::<Assets<ImageAsset>>()?
+                    .get(cookie.image_handle?)
+                    .filter(&mut supported)
+            })
+            .or_else(|| resolve_image_product(world, cookie.image?).filter(supported))
+    }
+
+    fn accepts(&mut self, entity: Entity, image: &ImageAsset) -> bool {
+        if image.format() == ImageFormat::Rgba8 && !image.flags().contains(ImageFlags::NORMAL_MAP) {
+            return true;
+        }
+        if self.entities.insert(entity) {
+            emit_diagnostic_to_tracing(&Diagnostic {
+                severity: DiagnosticSeverity::Warning,
+                code: Some("render3d.light_cookie.image_format".into()),
+                message: format!(
+                    "LightCookie3d on {entity:?} requires an RGBA8 color image, received {:?} with flags {:?}",
+                    image.format(),
+                    image.flags(),
+                ),
+                location: None,
+            });
+        }
+        false
+    }
 }
 
 struct CapturedLight {
@@ -132,14 +203,15 @@ impl CapturedLight {
         entity: &EntityRef<'_>,
         transform: &GlobalTransform3d,
         world: &World,
+        warnings: &mut CookieWarnings,
     ) -> Self {
         let Some(cookie) = entity.get::<LightCookie3d>() else {
             return self;
         };
-        let Some([right, up, forward]) = LightCookie3d::projector_axes(transform) else {
+        let Some(image) = warnings.resolve(entity.id(), cookie, world) else {
             return self;
         };
-        let Some(image) = cookie.resolve(world) else {
+        let Some([right, up, forward]) = LightCookie3d::projector_axes(transform) else {
             return self;
         };
         let [scale_x, scale_y] = match self.data.kind {
@@ -181,6 +253,7 @@ type LightQuery<L> = (EntityRef<'static>, &'static L, &'static GlobalTransform3d
 
 impl SceneLights {
     pub(super) fn capture(&mut self, world: &World, config: ShadowConfig3d) {
+        self.cookie_warnings.capture(world);
         self.ambient.clear();
         self.directional.clear();
         self.local.clear();
@@ -209,8 +282,12 @@ impl SceneLights {
                     },
                     cookie: None,
                 };
-                self.directional
-                    .push(captured.with_cookie(&entity, transform, world));
+                self.directional.push(captured.with_cookie(
+                    &entity,
+                    transform,
+                    world,
+                    &mut self.cookie_warnings,
+                ));
             }
         }
         self.directional
@@ -235,8 +312,12 @@ impl SceneLights {
                     },
                     cookie: None,
                 };
-                self.local
-                    .push(captured.with_cookie(&entity, transform, world));
+                self.local.push(captured.with_cookie(
+                    &entity,
+                    transform,
+                    world,
+                    &mut self.cookie_warnings,
+                ));
             }
         }
         for (entity, light, transform) in self.spot_query.iter(world) {
@@ -265,8 +346,12 @@ impl SceneLights {
                     },
                     cookie: None,
                 };
-                self.local
-                    .push(captured.with_cookie(&entity, transform, world));
+                self.local.push(captured.with_cookie(
+                    &entity,
+                    transform,
+                    world,
+                    &mut self.cookie_warnings,
+                ));
             }
         }
         for (entity, light, transform) in self.area_query.iter(world) {

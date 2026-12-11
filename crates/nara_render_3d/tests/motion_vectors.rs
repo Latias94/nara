@@ -18,7 +18,7 @@ fn halton_samples_are_centered_bounded_and_cyclic() {
     assert_eq!(halton_2_3(u32::MAX, u32::MAX), halton_2_3(15, 16));
     assert_eq!(TemporalJitter3d::default().sample_count, 8);
     assert_eq!(TemporalJitter3d::default().scale, 1.0);
-    assert!(!MotionVectors3d::default().enabled);
+    assert!(MotionVectors3d::default().enabled);
 }
 
 #[cfg(not(target_family = "wasm"))]

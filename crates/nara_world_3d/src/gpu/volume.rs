@@ -6,12 +6,12 @@ use std::{
 use bytemuck::{Pod, Zeroable};
 use nara_core::{Mat4, Vec2, Vec3};
 use nara_ecs::World;
-use nara_render_3d::{RenderFeature3dPrepare, RenderFeature3dView};
+use nara_render_3d::{RenderFeature3dPrepare, RenderFeature3dView, atmospheric_sky_for_view};
 use nara_render_core::{
     Extent2d, ExtractedView, RenderFramePacket, ViewDimension,
     gpu::{PooledTextureDescriptor, WgpuRenderError},
 };
-use nara_render_data::{AtmosphericSky3d, DayNightSample, atmosphere3d::AtmosphereParams};
+use nara_render_data::{DayNightSample, atmosphere3d::AtmosphereParams};
 
 use super::{
     pipeline::{SurfacePipeline, compute_pipeline},
@@ -34,8 +34,8 @@ impl VolumeAtmospheres {
                     .iter()
                     .filter(|view| view.dimension() == ViewDimension::ThreeD)
                     .filter_map(|view| {
-                        let sky = world.get::<AtmosphericSky3d>(view.camera_entity)?;
-                        Some((view.id, AtmosphereParams::from(sky).day_night_sample(1.0)))
+                        let (_, sky) = atmospheric_sky_for_view(world, view.camera_entity)?;
+                        Some((view.id, AtmosphereParams::from(&sky).day_night_sample(1.0)))
                     }),
             );
         }
@@ -138,16 +138,18 @@ impl VolumeView {
     /// Phase at the camera origin in a periodic density field under horizontal world wind.
     pub(crate) fn advected_phase(
         view: &RenderFeature3dView<'_>,
-        local_wind: Vec2,
-        local_elapsed: f64,
+        (local_wind, local_elapsed): (Vec2, f64),
+        use_world_wind: bool,
         frequency: f64,
         period: f64,
     ) -> Vec2 {
         let wind = view.wind.params;
-        let offset = view.temporal.world_xz_f64(Self::origin(view))
-            - local_wind.as_dvec2() * local_elapsed
-            - wind.direction.as_dvec2()
+        let mut offset =
+            view.temporal.world_xz_f64(Self::origin(view)) - local_wind.as_dvec2() * local_elapsed;
+        if use_world_wind {
+            offset -= wind.direction.as_dvec2()
                 * (f64::from(wind.speed) * f64::from(view.wind.time_seconds));
+        }
         let phase = offset * frequency;
         Vec2::new(
             phase.x.rem_euclid(period) as f32,
@@ -164,11 +166,16 @@ pub(crate) struct VolumeWind {
 }
 
 impl VolumeWind {
+    pub(crate) const CALM: Self = Self {
+        tile: [0.0; 4],
+        flow: [0.0; 4],
+    };
+
     pub(crate) fn new(view: &RenderFeature3dView<'_>) -> Self {
         let wind = view.wind.params;
         let time = f64::from(view.wind.time_seconds);
         let tile_size = f64::from(wind.noise_scale);
-        let uv = VolumeView::advected_phase(view, Vec2::ZERO, 0.0, tile_size.recip(), 1.0);
+        let uv = VolumeView::advected_phase(view, (Vec2::ZERO, 0.0), true, tile_size.recip(), 1.0);
         let phase =
             (time * f64::from(wind.gust_frequency)).rem_euclid(1.0) as f32 * std::f32::consts::TAU;
         // The mean flow already advances the density phase. Bound the local backtrace to a

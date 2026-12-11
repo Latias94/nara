@@ -3,8 +3,49 @@ use nara_physics3d::{
     RigidBody3d, Sensor3d,
 };
 
-use super::super::{SpringArmCollision3d, SpringArmSweep3d};
+use super::super::{OrbitCamera3dExt, SpringArm3dExt, SpringArmCollision3d, SpringArmSweep3d};
 use super::*;
+
+#[test]
+fn orbit_supplies_direction_and_zoom_to_a_sweeping_spring_arm() {
+    let mut app = app();
+    app.add_plugin(Physics3dPlugin).unwrap();
+    let world = app.world_mut().unwrap();
+    let target = world.spawn(Transform3d::IDENTITY).id();
+    let wall = world
+        .spawn((
+            Transform3d::from_xyz(5.0, 1.0, 0.0),
+            Collider3d::Cuboid {
+                half_extents: Vec3::new(0.25, 1.0, 1.0),
+            },
+        ))
+        .id();
+    let camera = world
+        .spawn((
+            Camera3d::default(),
+            OrbitCamera3d::default()
+                .with_input_seat(None)
+                .with_angles(std::f32::consts::FRAC_PI_2, 0.0)
+                .with_distance(8.0),
+            SpringArm3d::default()
+                .with_pivot_offset(Vec3::Y)
+                .with_extension_damping(2.0)
+                .with_collision(SpringArmSweep3d::default()),
+            CameraTarget3d(target),
+        ))
+        .id();
+    app.step_fixed(STEP).unwrap();
+    let blocked = camera_at(&app, camera);
+    assert_vec(blocked.translation, Vec3::new(4.45, 1.0, 0.0));
+    assert_vec(blocked.forward(), Vec3::NEG_X);
+
+    app.world_mut().unwrap().despawn(wall);
+    app.step_fixed(STEP).unwrap();
+    let extended = camera_at(&app, camera);
+    let expected = 4.45 + (8.0 - 4.45) * -(-2.0 * STEP.as_secs_f32()).exp_m1();
+    assert_vec(extended.translation, Vec3::new(expected, 1.0, 0.0));
+    assert_vec(extended.forward(), Vec3::NEG_X);
+}
 
 #[test]
 fn spring_cast_filters_and_shortens_immediately_as_contact_moves() {

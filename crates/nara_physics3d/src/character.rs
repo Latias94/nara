@@ -498,7 +498,7 @@ impl CharacterController3d {
 }
 
 /// Fixed-step grace windows for leaving the ground and pressing jump before landing.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Component, Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct CharacterJumpTimers3d {
     coyote_time: Duration,
     jump_buffer: Duration,

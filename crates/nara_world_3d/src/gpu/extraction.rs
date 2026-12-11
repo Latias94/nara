@@ -99,7 +99,7 @@ impl<T: Component + Clone> SurfaceExtraction<T> {
     }
 }
 
-pub(crate) struct ComponentQuery<T: Component>(Option<(WorldId, QueryState<&'static T>)>);
+pub(crate) struct ComponentQuery<T: Component>(Option<(WorldId, QueryState<(Entity, &'static T)>)>);
 
 impl<T: Component> Default for ComponentQuery<T> {
     fn default() -> Self {
@@ -112,12 +112,18 @@ impl<T: Component + Copy> ComponentQuery<T> {
         &mut self,
         world: &World,
         enabled: impl Fn(&T) -> bool,
-    ) -> Option<T> {
+    ) -> Option<(Entity, T)> {
         match &mut self.0 {
             Some((id, query)) if *id == world.id() => query.update_archetypes(world),
             slot => *slot = QueryState::try_new(world).map(|query| (world.id(), query)),
         }
-        self.0.as_ref()?.1.iter_manual(world).copied().find(enabled)
+        self.0
+            .as_ref()?
+            .1
+            .iter_manual(world)
+            .filter(|(_, settings)| enabled(settings))
+            .min_by_key(|(entity, _)| entity.index())
+            .map(|(entity, settings)| (entity, *settings))
     }
 }
 

@@ -1,9 +1,39 @@
 use std::f32::consts::{FRAC_1_SQRT_2, FRAC_PI_3, FRAC_PI_6};
 
+use nara_asset::image::{ImageColorSpace, ImageExtent};
 use nara_scene::spatial::Transform3d;
 
 use super::*;
 use crate::gpu::local_shadows::{LocalShadows, MAX_TILES, POINT_FACE_COUNT};
+
+#[test]
+fn incompatible_cookie_records_one_warning_per_live_entity_without_filtering_the_light() {
+    let mut world = World::new();
+    let image = ImageAsset::new(
+        ImageExtent::new(4, 4),
+        ImageFormat::Bc7,
+        ImageColorSpace::Linear,
+        vec![0; 16],
+    )
+    .unwrap();
+    let entity = world
+        .spawn((
+            DirectionalLight::default(),
+            LightCookie3d::from_image(image),
+        ))
+        .id();
+    let mut lights = SceneLights::default();
+    for _ in 0..2 {
+        lights.capture(&world, ShadowConfig3d::default());
+        assert_eq!(lights.directional.len(), 1);
+        assert!(lights.directional[0].cookie.is_none());
+        assert!(lights.cookie_warnings.entities.contains(&entity));
+        assert_eq!(lights.cookie_warnings.entities.len(), 1);
+    }
+    world.despawn(entity);
+    lights.capture(&world, ShadowConfig3d::default());
+    assert!(lights.cookie_warnings.entities.is_empty());
+}
 
 #[test]
 fn layer_masks_select_ambient_directional_and_local_lights_with_per_light_bias() {

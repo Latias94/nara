@@ -116,6 +116,7 @@ impl RenderFeature3d for VolumetricGodraysFeature3d {
         self.config = self
             .query
             .first_enabled(world, |rays| rays.enabled)
+            .map(|(_, settings)| settings)
             .map(VolumetricGodrays3d::sanitized)
             .filter(|rays| rays.intensity > 0.0 && rays.density > 0.0 && rays.max_distance > 0.0);
         self.atmospheres
@@ -160,8 +161,13 @@ impl RenderFeature3d for VolumetricGodraysFeature3d {
             return Ok(());
         }
         let extent = volume_extent(view.view, rays.resolution_scale);
-        let phase =
-            VolumeView::advected_phase(view, Vec2::ZERO, 0.0, f64::from(rays.dust_scale), 256.0);
+        let phase = VolumeView::advected_phase(
+            view,
+            (Vec2::ZERO, 0.0),
+            true,
+            f64::from(rays.dust_scale),
+            256.0,
+        );
         let vertical_phase = (view.temporal.world_position_f64(VolumeView::origin(view)).y
             * f64::from(rays.dust_scale))
         .rem_euclid(256.0) as f32;

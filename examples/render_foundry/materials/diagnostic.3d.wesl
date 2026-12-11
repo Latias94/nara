@@ -3,7 +3,7 @@
 
 fn surface_override(input: SurfaceOverrideInput) -> SurfaceOverrideOutput {
     let count = i32(textureNumLayers(diagnostic_layers));
-    let page = input.emissive.x;
+    let page = input.time_seconds * 0.65;
     let layer = i32(floor(page)) % count;
     let blend = smoothstep(0.63, 1.0, fract(page));
     let first = textureSampleLevel(diagnostic_layers, diagnostic_sampler, input.uv0, layer, 0.0).rgb;

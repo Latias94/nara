@@ -76,7 +76,7 @@ impl Fixture {
         let image =
             RenderImagePacket::new(RenderImage2d::allocate_handle().unwrap(), extent).unwrap();
         let mut world = World::new();
-        world.insert_resource(HdrSettings::default());
+        world.insert_resource(HdrSettings::linear());
         let projection = Projection3d::Orthographic {
             viewport_height: VIEW_HEIGHT,
             near: 0.1,
@@ -217,25 +217,6 @@ fn assert_checker(pixels: &[[u8; 4]], top_left: usize, baked: bool) {
 fn visible_camera_lightmap_keeps_priority_over_idle_and_scheduled_probe_pages() {
     let mut fixture = Fixture::new(14);
     let probe_layer = RenderLayers::layer(5);
-    let giant_image = ImageAsset::new(
-        ImageExtent::new(4096, 4096),
-        ImageFormat::Rgba8,
-        ImageColorSpace::Linear,
-        vec![0; 4096 * 4096 * 4],
-    )
-    .unwrap();
-    let giant =
-        Arc::new(LightmapAtlas3d::from_images(vec![giant_image.clone(), giant_image]).unwrap());
-    for layer in [0, 1] {
-        fixture.world.spawn((
-            Mesh3d(geometry::quad(Vec2::ONE).unwrap()),
-            material(Color::WHITE, 0.0, 1.0),
-            Lightmap3d::new(Arc::clone(&giant), layer),
-            probe_layer,
-            transform(Vec3::new(layer as f32 - 0.5, 0.0, -2.0), Quat::IDENTITY),
-            InheritedVisibility::VISIBLE,
-        ));
-    }
     let small =
         LightmapAtlas3d::from_hdr_pixels(ImageExtent::new(1, 1), vec![vec![[0.0, 0.6, 0.0, 1.0]]])
             .unwrap();
@@ -255,9 +236,35 @@ fn visible_camera_lightmap_keeps_priority_over_idle_and_scheduled_probe_pages() 
             GlobalTransform3d::IDENTITY,
         ))
         .id();
+    let (initial, report) = fixture.render("lightmap-initial-probe");
+    assert!(
+        report
+            .pass_ids(nara_render_core::RenderFrameTarget::Image(fixture.image))
+            .contains(&nara_render_core::graph::PassId("3d.probe_capture"))
+    );
+    let giant_image = ImageAsset::new(
+        ImageExtent::new(4096, 4096),
+        ImageFormat::Rgba8,
+        ImageColorSpace::Linear,
+        vec![0; 4096 * 4096 * 4],
+    )
+    .unwrap();
+    let giant =
+        Arc::new(LightmapAtlas3d::from_images(vec![giant_image.clone(), giant_image]).unwrap());
+    for layer in [0, 1] {
+        fixture.world.spawn((
+            Mesh3d(geometry::quad(Vec2::ONE).unwrap()),
+            material(Color::WHITE, 0.0, 1.0),
+            Lightmap3d::new(Arc::clone(&giant), layer),
+            probe_layer,
+            transform(Vec3::new(layer as f32 - 0.5, 0.0, -2.0), Quat::IDENTITY),
+            InheritedVisibility::VISIBLE,
+        ));
+    }
     let (idle, report) = fixture.render("lightmap-idle-probe");
     let idle = pixel(&idle, 0.0, 0.0);
     assert!(idle[1] > 120 && idle[0] < 15, "{idle:?}");
+    assert_eq!(pixel(&initial, 0.0, 0.0), idle);
     assert!(
         !report
             .pass_ids(nara_render_core::RenderFrameTarget::Image(fixture.image))

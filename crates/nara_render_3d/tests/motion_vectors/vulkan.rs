@@ -1380,7 +1380,9 @@ fn split_screen_only_writes_velocity_for_enabled_views() {
 
     harness.change(|world| {
         world.entity_mut(a).remove::<MotionVectors3d>();
-        world.entity_mut(b).insert(MotionVectors3d::default());
+        world
+            .entity_mut(b)
+            .insert(MotionVectors3d { enabled: false });
     });
     let jitter_only = harness.frame();
     let last_jitter = harness.jitter(previous_a.view.id).unwrap();

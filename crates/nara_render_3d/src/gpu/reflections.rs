@@ -425,18 +425,14 @@ impl ReflectionExtractor {
                     probe.half_extents,
                     probe.edge_blend,
                     || {
-                        Some(
-                            CaptureRequest::new(
-                                world,
-                                entity.id(),
-                                transform.translation(),
-                                entity.get::<ReflectionCapture3d>(),
-                            )
-                            .map_or_else(
-                                || ProbeImage::Hdr(probe.environment.clone()),
-                                ProbeImage::Capture,
-                            ),
+                        CaptureRequest::new(
+                            world,
+                            entity.id(),
+                            transform.translation(),
+                            entity.get::<ReflectionCapture3d>(),
                         )
+                        .map(ProbeImage::Capture)
+                        .or_else(|| probe.environment.clone().map(ProbeImage::Hdr))
                     },
                 )
                 && frusta

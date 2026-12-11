@@ -509,7 +509,6 @@ pub(crate) struct Dummy {
 pub(crate) struct DummyMotion {
     seconds: f32,
     hold_ticks: u8,
-    pending_release: Option<[Entity; BONE_COUNT]>,
 }
 
 impl Dummy {
@@ -518,10 +517,7 @@ impl Dummy {
     }
 
     pub(crate) fn release(self, world: &mut World) {
-        world
-            .get_mut::<DummyMotion>(self.root)
-            .unwrap()
-            .pending_release = Some(self.bones);
+        world.get_mut::<Ragdoll3d>(self.root).unwrap().mode = RagdollMode::Physical;
     }
 
     pub(crate) fn reset(self, world: &mut World) {
@@ -557,23 +553,10 @@ fn proxy_bodies(
 }
 
 pub(crate) fn animate_dummy(
-    mut commands: Commands,
     time: Res<FixedTime>,
-    proxies: Res<RagdollBodies3d>,
-    mut rigs: Query<(&mut Ragdoll3d, &mut DummyMotion, &mut Transform3d)>,
+    mut rigs: Query<(&Ragdoll3d, &mut DummyMotion, &mut Transform3d)>,
 ) {
-    for (mut rig, mut motion, mut transform) in &mut rigs {
-        if let Some(bones) = motion.pending_release
-            && let Some(bodies) = proxy_bodies(&proxies, bones)
-        {
-            for body in bodies {
-                commands
-                    .entity(body)
-                    .insert((DUMMY_DAMPING, DUMMY_MATERIAL));
-            }
-            rig.mode = RagdollMode::Physical;
-            motion.pending_release = None;
-        }
+    for (rig, mut motion, mut transform) in &mut rigs {
         if rig.mode == RagdollMode::Kinematic {
             if motion.hold_ticks > 0 {
                 motion.hold_ticks -= 1;
@@ -771,6 +754,8 @@ pub(crate) fn spawn_dummy(world: &mut World, kit: &Kit) -> DemoResult<Dummy> {
                     half_extents: bone.size * 0.5,
                 },
             )
+            .with_damping(DUMMY_DAMPING)
+            .with_material(DUMMY_MATERIAL)
         };
         let anchor = world
             .spawn((

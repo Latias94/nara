@@ -1,6 +1,4 @@
-#[cfg(feature = "physics")]
-use nara_core::Quat;
-use nara_core::Vec3;
+use nara_core::{Quat, Vec3};
 #[cfg(feature = "physics")]
 use nara_ecs::{
     Children, Local, Query, Res, SystemParam,
@@ -9,9 +7,7 @@ use nara_ecs::{
 use nara_ecs::{Component, Entity};
 #[cfg(feature = "physics")]
 use nara_physics3d::{Collider3d, PhysicsPose3d, PhysicsQueryFilter3d, PhysicsWorld3d};
-use nara_render_data::SpringArm3d;
-#[cfg(feature = "physics")]
-use nara_render_data::SpringArmSweep3d;
+use nara_render_data::{SpringArm3d, SpringArmSweep3d};
 use nara_scene::spatial::Transform3d;
 
 use super::{damping_weight, view_rotation};
@@ -26,6 +22,47 @@ struct ArmState {
     target: Entity,
     pivot: Vec3,
     distance: f32,
+}
+
+/// Code-first builders for the spring arm's sweep and rest offset.
+pub trait SpringArm3dExt {
+    #[must_use]
+    fn with_collision(self, sweep: SpringArmSweep3d) -> Self;
+
+    #[must_use]
+    fn with_offset(self, offset: Vec3) -> Self;
+}
+
+impl SpringArm3dExt for SpringArm3d {
+    fn with_collision(mut self, sweep: SpringArmSweep3d) -> Self {
+        self.collision = Some(sweep);
+        self
+    }
+
+    fn with_offset(mut self, offset: Vec3) -> Self {
+        self.offset = offset;
+        self
+    }
+}
+
+pub(super) struct ArmGoal {
+    pub target: Entity,
+    pub pivot: Vec3,
+    pub offset: Vec3,
+    pub rotation: Quat,
+}
+
+impl ArmGoal {
+    pub(super) fn aim(target: Entity, pivot: Vec3, offset: Vec3) -> Self {
+        let yaw = offset.x.atan2(offset.z);
+        let pitch = offset.y.atan2(offset.x.hypot(offset.z));
+        Self {
+            target,
+            pivot,
+            offset,
+            rotation: view_rotation(yaw, -pitch),
+        }
+    }
 }
 
 impl SpringArmState3d {
@@ -44,13 +81,19 @@ impl SpringArmState3d {
         &mut self,
         settings: &SpringArm3d,
         pose: &mut Transform3d,
-        (target, target_position): (Entity, Vec3),
+        goal: ArmGoal,
         seconds: f32,
         #[cfg(feature = "physics")] physics: &mut SpringArmPhysics,
         #[cfg(feature = "physics")] collision: SpringArmCollision3d,
     ) {
-        let target_pivot = target_position + settings.pivot_offset;
-        let rest_distance = settings.offset.length();
+        let ArmGoal {
+            target,
+            pivot,
+            offset,
+            rotation,
+        } = goal;
+        let target_pivot = pivot + settings.pivot_offset;
+        let rest_distance = offset.length();
         if !target_pivot.is_finite()
             || !rest_distance.is_finite()
             || !settings.follow_damping.is_finite()
@@ -78,7 +121,7 @@ impl SpringArmState3d {
         let safe_distance = if let Some(sweep) = settings.collision {
             let previous = state.map_or(rest_distance, |state| state.distance.min(rest_distance));
             physics
-                .clearance(sweep, collision, target, pivot, settings.offset)
+                .clearance(sweep, collision, target, pivot, offset)
                 .unwrap_or(previous)
         } else {
             rest_distance
@@ -92,7 +135,7 @@ impl SpringArmState3d {
             .min(safe_distance)
         });
         let translation = if rest_distance > 0.0 {
-            pivot + settings.offset * (distance / rest_distance)
+            pivot + offset * (distance / rest_distance)
         } else {
             pivot
         };
@@ -100,12 +143,7 @@ impl SpringArmState3d {
             return;
         }
         if rest_distance > 0.0 {
-            let yaw = settings.offset.x.atan2(settings.offset.z);
-            let pitch = settings
-                .offset
-                .y
-                .atan2(settings.offset.x.hypot(settings.offset.z));
-            pose.rotation = view_rotation(yaw, -pitch);
+            pose.rotation = rotation;
         }
         pose.translation = translation;
         self.0 = Some(ArmState {

@@ -3,7 +3,7 @@
 //! Install [`Physics3dPlugin`] and spawn a [`Collider3d`] or [`CompoundCollider3d`] for fixed
 //! geometry. Add a [`RigidBody3d`] to select motion. Read committed poses, collisions, and queries
 //! after [`Physics3dSet::Step`].
-//! Add [`CharacterMotor3d`] alongside a [`CharacterController3d`] to drive a root kinematic body
+//! Add [`CharacterMotor3d`] alongside a [`Collider3d`] to drive a root kinematic body
 //! from ECS and read its latest movement in [`CharacterState3d`]. Use [`PhysicsInterpolation`]
 //! to smooth local transforms for rendering. Fixed gameplay can read committed poses through
 //! [`PhysicsWorld3d::body_pose`] or author motion after [`Physics3dSet::RestoreTransforms`].
@@ -71,6 +71,27 @@ pub use simulation::{
     ContactPair3d, PhysicsWorld3d,
 };
 pub use vehicle::{RaycastVehicle3d, VehicleInput3d, VehicleWheel3d, VehicleWheelState3d};
+
+/// Common components, queries, and events for fixed-step 3D physics.
+pub mod prelude {
+    pub use crate::{
+        Buoyancy3d, Ccd3d, CharacterAutostep3d, CharacterConfig3d, CharacterController3d,
+        CharacterJumpTimers3d, CharacterMotor3d, CharacterMovement3d, CharacterState3d, Collider3d,
+        ColliderGeometry3d, ColliderMass3d, ColliderMesh3d, ColliderOffset3d, CollisionEvent,
+        CollisionGroups3d, CollisionLayerMask, CompoundCollider3d, CompoundColliderGeometry3d,
+        ContactEvent3d, ContactForceEvent3d, ContactPair3d, Damping3d, Dominance3d,
+        ExternalForce3d, ExternalForceAtPoint3d, ExternalImpulse3d, ExternalImpulseAtPoint3d,
+        GravityScale3d, Joint3d, JointKind3d, JointMotor3d, LockedAxes3d, MassProperties3d,
+        Physics3dPlugin, Physics3dSet, PhysicsArea3d, PhysicsAreaEvent3d, PhysicsAreaOverrideMode,
+        PhysicsBodyOwner3d, PhysicsError, PhysicsInterpolation, PhysicsInterpolationSettings,
+        PhysicsMaterial3d, PhysicsPose3d, PhysicsQueryFilter3d, PhysicsWorld3d, PointGravity3d,
+        PointProjection3d, RayHit3d, RaycastVehicle3d, RigidBody3d, Sensor3d, SensorEvent,
+        ShapeHit3d, Sleeping3d, StepForce3d, Teleport3d, VehicleInput3d, VehicleWheel3d,
+        VehicleWheelState3d, Velocity3d,
+    };
+    #[cfg(feature = "debug-draw")]
+    pub use crate::{PhysicsDebugDraw3dConfig, PhysicsDebugDraw3dPlugin};
+}
 
 /// Stable ID for this plugin in Nara plugin groups.
 pub const PHYSICS_3D_PLUGIN_ID: PluginId = PluginId::new("nara.physics3d");
@@ -381,6 +402,8 @@ pub enum PhysicsError {
     ConcaveQueryShape,
     #[error("an ECS character needs a root position-based kinematic body")]
     InvalidCharacterBody,
+    #[error("a character motor needs a collider or an explicit character controller")]
+    MissingCharacterCollider,
     #[error("character mass must be finite and positive")]
     InvalidCharacterMass,
     #[error("the character's separation margin must be finite and positive")]

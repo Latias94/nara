@@ -9,10 +9,10 @@ use nara_animation::{
         TimelineTarget, TimelineTrack,
     },
 };
-use nara_app::{App, RuntimeTimeSettings};
+use nara_app::{App, CoreStage, FixedUpdateSet, RuntimeTimeSettings};
 use nara_asset::{AssetPlugin, add_asset};
 use nara_core::{Mat4, Quat, Vec2, Vec3};
-use nara_ecs::{Component, Entity};
+use nara_ecs::{Component, Entity, IntoScheduleConfigs, Query, ResMut, Resource, With};
 use nara_gameplay_3d::camera_rig::{
     CameraBrain3d, CameraRig3dPlugin, CameraShake3d, CameraShake3dState, VirtualCamera3d,
 };
@@ -24,7 +24,7 @@ use nara_render_core::{
 use nara_render_data::{Projection3d, virtual_camera3d::CameraShot3d};
 use nara_scene::{
     FloatingOrigin3d, Name, WorldOriginOffset3d,
-    spatial::{ChildOf, GlobalTransform3d, Spatial3dPlugin, Transform3d, Visibility},
+    spatial::{ChildOf, GlobalTransform3d, Spatial3dPlugin, SpatialSet, Transform3d, Visibility},
 };
 
 const VIEWPORT: ViewportRect = ViewportRect {
@@ -120,6 +120,33 @@ fn assert_mapping(actual: ViewMapping3d, pose: Mat4, projection: Projection3d) {
             .world_to_clip_matrix()
             .abs_diff_eq(expected.world_to_clip_matrix(), 2e-5)
     );
+}
+
+#[test]
+fn extraction_and_spatial_consumers_share_the_pose_under_a_scaled_parent() {
+    let mut app = app();
+    let world = app.world_mut().unwrap();
+    let parent = world
+        .spawn(Transform3d::IDENTITY.with_scale(Vec3::new(2.0, 1.0, 0.5)))
+        .id();
+    let camera = world
+        .spawn((camera(), CameraBrain3d::default(), ChildOf(parent)))
+        .id();
+    let lens = perspective(0.9, 0.1, 100.0);
+    spawn_shot(&mut app, 0, 0.0, 0.0, lens);
+    advance(&mut app, 0);
+    spawn_shot(&mut app, 1, 16.0, 0.8, lens);
+    advance(&mut app, 0);
+    advance(&mut app, 100);
+    let shot = brain(&app, camera).current_shot().unwrap();
+    let global = app.world().get::<GlobalTransform3d>(camera).unwrap();
+    assert!(brain(&app, camera).blend_progress() < 1.0);
+    assert!(
+        global
+            .translation()
+            .abs_diff_eq(shot.pose.translation.into(), 1e-5)
+    );
+    assert_mapping(mapping(&app, camera), global.matrix(), shot.projection);
 }
 
 #[test]
@@ -271,6 +298,73 @@ fn blend_retargets_from_displayed_pose_and_keeps_valid_reverse_z_lenses() {
         app.world().get::<Camera3d>(camera).unwrap().projection,
         Projection3d::default()
     );
+}
+
+#[test]
+fn directed_pose_drives_the_origin_anchor_and_fixed_pose_consumers() {
+    #[derive(Default, Resource)]
+    struct FixedCameraPosition(Vec3);
+
+    let mut app = app();
+    app.init_resource::<FixedCameraPosition>().unwrap();
+    app.add_systems(
+        CoreStage::FixedUpdate,
+        (|cameras: Query<&GlobalTransform3d, With<CameraBrain3d>>,
+          mut sample: ResMut<FixedCameraPosition>| {
+            sample.0 = cameras.single().unwrap().translation();
+        })
+        .in_set(FixedUpdateSet::Finalize)
+        .after(SpatialSet::AfterFixed),
+    )
+    .unwrap();
+    let camera = app
+        .world_mut()
+        .unwrap()
+        .spawn((
+            camera(),
+            CameraBrain3d::default().with_default_blend(0.5, Easing::Linear),
+            FloatingOrigin3d,
+        ))
+        .id();
+    let start = spawn_shot(&mut app, 0, 0.0, 0.0, Projection3d::default());
+    advance(&mut app, 0);
+    let end = spawn_shot(&mut app, 1, 4112.0, 0.5, Projection3d::default());
+    advance(&mut app, 0);
+    advance(&mut app, 250);
+
+    let origin = app.world().resource::<WorldOriginOffset3d>();
+    assert_eq!(origin.generation, 1);
+    let eye = app
+        .world()
+        .get::<GlobalTransform3d>(camera)
+        .unwrap()
+        .translation();
+    assert_eq!(origin.local_to_world_f64(eye), [2056.0, 0.0, 0.0]);
+    assert_eq!(mapping(&app, camera).camera_world_position(), Some(eye));
+    assert_eq!(brain(&app, camera).blend_progress(), 0.5);
+
+    app.step_fixed(Duration::from_millis(16)).unwrap();
+    assert_eq!(app.world().resource::<FixedCameraPosition>().0, eye);
+    assert_eq!(brain(&app, camera).blend_progress(), 0.5);
+
+    for shot in [start, end] {
+        app.world_mut().unwrap().despawn(shot);
+    }
+    advance(&mut app, 0);
+    advance(&mut app, 250);
+    advance(&mut app, 250);
+    let eye = app
+        .world()
+        .get::<GlobalTransform3d>(camera)
+        .unwrap()
+        .translation();
+    assert_eq!(
+        app.world()
+            .resource::<WorldOriginOffset3d>()
+            .local_to_world_f64(eye),
+        [0.0; 3]
+    );
+    assert_eq!(mapping(&app, camera).camera_world_position(), Some(eye));
 }
 
 #[test]

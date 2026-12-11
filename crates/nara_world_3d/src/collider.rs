@@ -6,14 +6,15 @@ use nara_ecs::{
     Component,
     prelude::{Commands, Entity, Has, IntoScheduleConfigs, Or, Query, With},
 };
-use nara_physics3d::{Collider3d, Physics3dSet};
+use nara_physics3d::{Collider3d, Physics3dSet, RigidBody3d};
 
 use crate::{Heightfield3dAsset, Terrain3d};
 
 /// Opts a terrain entity into a heightfield collider synchronized before each physics step.
-/// Attach to a static or kinematic body. Collider dimensions use the field size and height scale
+/// Defaults to a static body. Collider dimensions use the field size and height scale
 /// directly, following Rapier's convention for scene transforms with unit visual scale.
 #[derive(Clone, Copy, Debug, Default, Component)]
+#[require(RigidBody3d)]
 pub struct TerrainCollider3d;
 
 #[derive(Component)]

@@ -9,12 +9,16 @@ mod virtual_camera;
 
 pub use fly::{FlyCamera3d, FlyCameraCommand3d};
 pub use nara_render_data::{CameraShake3d, OrbitCamera3d, SpringArm3d, SpringArmSweep3d};
-pub use orbit::OrbitCameraState3d;
+pub use orbit::{OrbitCamera3dExt, OrbitCameraState3d};
 pub use shake::CameraShake3dState;
+use spring_arm::ArmGoal;
 #[cfg(feature = "physics")]
 pub use spring_arm::SpringArmCollision3d;
-pub use spring_arm::SpringArmState3d;
-use virtual_camera::{CameraBlendTiming3d, advance_brains, discard_brain_timing, rebase_brain};
+pub use spring_arm::{SpringArm3dExt, SpringArmState3d};
+use virtual_camera::{
+    CameraBlendTiming3d, advance_brains, discard_brain_timing, publish_brain_poses, rebase_brain,
+    rebase_brain_poses, restore_brain_poses,
+};
 pub use virtual_camera::{CameraBrain3d, VirtualCamera3d};
 
 use std::{collections::HashMap, f32::consts::FRAC_PI_2};
@@ -31,7 +35,8 @@ use nara_ecs::{
 };
 use nara_input::{INPUT_PLUGIN_ID, InputFrame, InputWindowId};
 use nara_scene::spatial::{
-    GlobalTransform3d, InheritedVisibility, Transform3d, propagate_spatial_3d,
+    GlobalTransform3d, InheritedVisibility, Spatial3dPass, SpatialPropagation3d, SpatialSet,
+    Transform3d, propagate_spatial_3d,
 };
 use nara_scene::{
     SceneManager, SceneMember, WorldOriginRebase, WorldOriginRebaseEvent, WorldOriginRebaseSet,
@@ -44,16 +49,18 @@ use nara_render_core::scene3d::{
 
 use crate::rebase::rebase_query;
 
-/// Installs the stock camera controller systems. Add a single rig alongside [`Camera3d`] on
-/// a scene root. Follow targets may be anywhere in the 3D scene hierarchy.
+/// Installs the stock camera controller systems. Add a rig alongside [`Camera3d`] on a scene
+/// root. Combine [`OrbitCamera3d`] with [`SpringArm3d`] to damp and sweep the orbit's desired
+/// view. In this configuration the orbit owns angles and distance, the arm adds its pivot
+/// offset and collision response, and the orbit's authored target takes precedence.
 ///
-/// Enabled, visible root cameras advance once per elapsed frame before view extraction, or once
-/// after an exact fixed step. Wheel zoom requires a known logical pointer position.
+/// Enabled, visible rigs advance once per elapsed frame or exact fixed step. Wheel zoom requires
+/// a known logical pointer position.
 /// Follow targets should be written before the corresponding scene spatial propagation.
 /// Stock fly and orbit controls see only the selected seat's unconsumed input in the target window.
 /// Image targets never read stock controls. Disable stock input on inactive rigs that share a
-/// window and seat. A [`CameraBrain3d`] can blend virtual shots over the rig's pose, and
-/// [`CameraShake3d`] offsets the final extracted view in camera-local space.
+/// window and seat. A [`CameraBrain3d`] drives the physical camera and its descendants from
+/// virtual shots. The rig supplies its fallback pose. [`CameraShake3d`] offsets the extracted view.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct CameraRig3dPlugin;
 
@@ -80,34 +87,103 @@ impl Plugin for CameraRig3dPlugin {
         )?;
         app.register_required_components::<SpringArm3d, SpringArmState3d>(CAMERA_RIG_3D_PLUGIN_ID)?;
         app.init_resource::<CursorGrabLeases>()?;
+        app.init_resource::<PreparedCameraFrame>()?;
         shake::install(app)?;
-        app.add_systems(WorldOriginRebase, rebase_rigs.in_set(WorldOriginRebaseSet))?
-            .add_systems(
-                CoreStage::Extract,
-                (advance_brains, prepare_overrides)
-                    .chain()
-                    .in_set(Camera3dExtractSet::PrepareOverrides),
-            )?;
         app.add_systems(
-            CoreStage::Extract,
-            (
-                maintain_rig_state,
-                shake::maintain_shake_state,
-                advance_rigs,
-            )
+            WorldOriginRebase,
+            (rebase_rigs, rebase_brain_poses)
                 .chain()
-                .before(propagate_spatial_3d),
+                .in_set(WorldOriginRebaseSet),
+        )?
+        .add_systems(
+            CoreStage::PostUpdate,
+            (
+                restore_brain_poses.before(Spatial3dPass(SpatialSet::PostUpdate)),
+                (
+                    (maintain_rig_state, advance_rigs, propagate_rig_poses)
+                        .chain()
+                        .run_if(has_rigs_or_leases),
+                    advance_brains,
+                    (publish_brain_poses, propagate_directed_poses)
+                        .chain()
+                        .run_if(has_brains),
+                    mark_camera_frame_prepared,
+                )
+                    .chain()
+                    .after(Spatial3dPass(SpatialSet::PostUpdate))
+                    .before(WorldOriginRebaseSet),
+            )
+                .in_set(SpatialSet::PostUpdate),
         )?
         .add_systems(
             CoreStage::FixedUpdate,
-            (maintain_rig_state, advance_rigs, propagate_spatial_3d)
+            (
+                restore_brain_poses.before(Spatial3dPass(SpatialSet::AfterFixed)),
+                (
+                    (maintain_rig_state, advance_rigs, propagate_rig_poses)
+                        .chain()
+                        .run_if(exact_step)
+                        .run_if(has_rigs_or_leases),
+                    (publish_brain_poses, propagate_directed_poses)
+                        .chain()
+                        .run_if(has_brains),
+                )
+                    .chain()
+                    .after(Spatial3dPass(SpatialSet::AfterFixed))
+                    .before(WorldOriginRebaseSet),
+            )
+                .in_set(SpatialSet::AfterFixed)
+                .in_set(FixedUpdateSet::Finalize),
+        )?
+        .add_systems(
+            CoreStage::Extract,
+            (restore_brain_poses, maintain_rig_state, advance_rigs)
                 .chain()
-                .after(FixedUpdateSet::Finalize)
-                .run_if(exact_step)
-                .run_if(has_rigs_or_leases),
+                .before(propagate_spatial_3d)
+                .run_if(camera_frame_unprepared),
+        )?
+        .add_systems(
+            CoreStage::Extract,
+            (
+                (
+                    advance_brains,
+                    (publish_brain_poses, propagate_directed_poses)
+                        .chain()
+                        .run_if(has_brains),
+                )
+                    .chain()
+                    .run_if(camera_frame_unprepared),
+                shake::maintain_shake_state,
+                prepare_overrides,
+            )
+                .chain()
+                .in_set(Camera3dExtractSet::PrepareOverrides),
         )?;
         Ok(())
     }
+}
+
+#[derive(Default, Resource)]
+struct PreparedCameraFrame(Option<u64>);
+
+fn mark_camera_frame_prepared(now: Res<RealTime>, mut frame: ResMut<PreparedCameraFrame>) {
+    frame.0 = Some(now.frame);
+}
+
+fn camera_frame_unprepared(now: Res<RealTime>, frame: Res<PreparedCameraFrame>) -> bool {
+    frame.0 != Some(now.frame)
+}
+
+fn has_brains(brains: Query<(), With<CameraBrain3d>>) -> bool {
+    !brains.is_empty()
+}
+
+fn propagate_rig_poses(spatial: SpatialPropagation3d) {
+    propagate_spatial_3d(spatial);
+}
+
+fn propagate_directed_poses(spatial: SpatialPropagation3d) {
+    propagate_spatial_3d(spatial);
 }
 
 fn rebase_rigs(world: &mut World) {
@@ -116,11 +192,15 @@ fn rebase_rigs(world: &mut World) {
         spring.rebase(delta);
     }
     let mut orbits = rebase_query::<
-        (&mut OrbitCamera3d, Option<&mut OrbitCameraState3d>),
+        (
+            &mut OrbitCamera3d,
+            Option<&mut OrbitCameraState3d>,
+            Option<&SpringArm3d>,
+        ),
         Without<CameraTarget3d>,
     >(world);
-    for (mut settings, state) in orbits.iter_mut(world) {
-        if settings.target.is_none() {
+    for (mut settings, state, arm) in orbits.iter_mut(world) {
+        if settings.target.is_none() && arm.is_none_or(|arm| arm.target.is_none()) {
             settings.focus -= delta;
             if let Some(mut state) = state {
                 state.rebase(delta);
@@ -147,24 +227,23 @@ fn prepare_overrides(
     mut overrides: ResMut<CameraShotOverrides3d>,
 ) {
     for (entity, camera, global) in &cameras {
-        let fallback = virtual_camera::CameraShot3d::new(global.affine(), camera.projection);
-        let shot = effects
+        let projection = effects
             .brains
             .get(entity)
             .ok()
-            .and_then(CameraBrain3d::current_shot);
+            .and_then(CameraBrain3d::current_shot)
+            .map(|shot| shot.projection);
         let offset = effects
             .shakes
             .get_mut(entity)
             .ok()
             .and_then(|(settings, mut state)| state.advance(settings, &effects.time));
-        if shot.is_some() || offset.is_some() {
-            let shot = shot.unwrap_or(fallback);
+        if projection.is_some() || offset.is_some() {
             overrides.insert(
                 entity,
                 CameraShotOverride3d {
-                    world_from_camera: shot.pose.into(),
-                    projection: shot.projection,
+                    world_from_camera: global.matrix(),
+                    projection: projection.unwrap_or(camera.projection),
                     local_offset: offset,
                 },
             );
@@ -300,20 +379,43 @@ fn advance_rigs(mut frame: RigFrame) {
                 }
                 fly.wants_cursor_grab()
             }
-            (None, Some((settings, mut orbit)), None) if active => {
+            (None, Some((settings, mut orbit)), spring) if active => {
                 let controls = orbit.controls(window, &frame.input, settings.input_seat);
-                let origin = if settings.target.is_none() && rig.target.is_none() {
-                    Some(Vec3::ZERO)
+                let authored_target = settings.target.or_else(|| spring.as_ref()?.0.target);
+                let target = if authored_target.is_none() && rig.target.is_none() {
+                    Some((rig.entity, Vec3::ZERO))
                 } else {
-                    resolve_target(settings.target).and_then(target_position)
+                    resolve_target(authored_target)
+                        .and_then(|target| Some((target, target_position(target)?)))
                 };
-                if let Some(origin) = origin {
+                if let Some((target, origin)) = target {
                     let controls = if seconds > 0.0 {
                         controls
                     } else {
                         Default::default()
                     };
-                    orbit.advance(settings, &mut next, origin, controls, seconds);
+                    if let Some(shot) = orbit.advance(settings, origin, controls, seconds) {
+                        if let Some((settings, mut spring)) = spring {
+                            spring.advance(
+                                settings,
+                                &mut next,
+                                ArmGoal {
+                                    target,
+                                    pivot: shot.pivot,
+                                    offset: shot.offset,
+                                    rotation: shot.rotation,
+                                },
+                                seconds,
+                                #[cfg(feature = "physics")]
+                                &mut frame.physics,
+                                #[cfg(feature = "physics")]
+                                rig.collision.copied().unwrap_or_default(),
+                            );
+                        } else {
+                            next.translation = shot.pivot + shot.offset;
+                            next.rotation = shot.rotation;
+                        }
+                    }
                 }
                 settings.grab_cursor_on_drag && orbit.wants_cursor_grab()
             }
@@ -324,7 +426,7 @@ fn advance_rigs(mut frame: RigFrame) {
                     spring.advance(
                         settings,
                         &mut next,
-                        (target, position),
+                        ArmGoal::aim(target, position, settings.offset),
                         seconds,
                         #[cfg(feature = "physics")]
                         &mut frame.physics,

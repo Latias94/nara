@@ -425,6 +425,12 @@ impl PropertyAnimationClip {
         self.0.mode
     }
 
+    /// Converts elapsed playback time to a time within the clip using its playback mode.
+    #[must_use]
+    pub fn sample_time(&self, elapsed: Duration) -> Duration {
+        sample_time(elapsed, self.duration(), self.mode())
+    }
+
     #[must_use]
     pub fn tracks(&self) -> &[PropertyTrack] {
         &self.0.tracks
@@ -434,6 +440,28 @@ impl PropertyAnimationClip {
     pub fn markers(&self) -> &[PropertyMarker] {
         &self.0.markers
     }
+}
+
+pub(super) fn sample_time(
+    elapsed: Duration,
+    duration: Duration,
+    mode: PropertyPlaybackMode,
+) -> Duration {
+    let length = duration.as_nanos();
+    if length == 0 || mode == PropertyPlaybackMode::Once {
+        return elapsed.min(duration);
+    }
+    let cycle = if mode == PropertyPlaybackMode::PingPong {
+        length * 2
+    } else {
+        length
+    };
+    let phase = elapsed.as_nanos() % cycle;
+    let nanos = if phase > length { cycle - phase } else { phase };
+    Duration::new(
+        (nanos / 1_000_000_000) as u64,
+        (nanos % 1_000_000_000) as u32,
+    )
 }
 
 #[derive(Debug, Error)]

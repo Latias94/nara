@@ -54,12 +54,7 @@ pub use model_scene::{
     ModelSceneFailure, ModelSceneOverrides,
 };
 pub use motion::{MotionVectors3d, TemporalJitter3d, ViewJitter3d, ViewJitters3d, halton_2_3};
-pub use nara_render_core::{
-    gpu::ViewTemporalContext,
-    scene3d::{
-        FogGridDimensions, FogVolume3d, FogVolumeBlend3d, FogVolumeShape3d, VolumetricFog3d,
-    },
-};
+pub use nara_render_core::gpu::ViewTemporalContext;
 pub use nara_render_data::{
     AreaLight3d, CameraShake3d, GtaoSettings, LightCookie3d, MaterialInstanceData3d, MultiMesh3d,
     MultiMesh3dInstance, MultiMesh3dInstances, MultiMesh3dInstancesError, OrbitCamera3d,
@@ -82,15 +77,49 @@ pub use shadow::{NotShadowCaster, NotShadowReceiver, ShadowBias3d, ShadowConfig3
 pub use skin::{MeshSkin3d, MeshSkinError};
 pub use sky::{
     AtmosphericSky3d, DayNightCycle3d, DayNightMoonLight, DayNightSample, DayNightSunLight,
+    atmospheric_sky_for_view,
 };
+
+/// Common cameras, meshes, materials, lighting, and world-space effects for 3D scenes.
+pub mod prelude {
+    pub use crate::vfx::{
+        Billboard3d, BillboardAlignment3d, Decal3d, DecalCoverage3d, DecalMaterial3d,
+        EmissionShape3d, GpuParticleEmitter3d, GpuParticleSpawnShape3d, LifetimeCurve,
+        NotDecalReceiver, ParticleEmitter3d, ParticleSettings3d, ParticleShape3d, Ribbon3d,
+        Trail3d, TrailSettings3d, VfxBlend3d, VfxBlendMode, VfxSimulationSet,
+    };
+    pub use crate::{
+        AmbientLight, AreaLight3d, AtmosphericSky3d, AutoExposure3d, BaseColorRenderImage,
+        Camera3d, CameraCut3d, CameraShading3d, DayNightCycle3d, DayNightMoonLight,
+        DayNightSunLight, DepthOfFieldSettings, DirectionalLight, EnvironmentMap,
+        EnvironmentSettings3d, Fog3d, FogMode3d, GtaoSettings, IrradianceProbe3d, IrradianceSh3d,
+        LightCookie3d, Lightmap3d, Lightmap3dSource, LightmapAtlas3d, LightmapUvRect,
+        LightmapUvSet, LodGroup3d, LodGroup3dHandles, LodLevel3d, LodLevel3dHandles, LodSettings3d,
+        Material3d, Material3dOptions, Material3dShaderAsset, MaterialInstanceData3d,
+        MaterialLayoutTier, Mesh3d, MeshColliderMode, MeshSkin3d, ModelAnimations, ModelInstance3d,
+        ModelNode3d, ModelScene3d, ModelSceneOverrides, MorphTargetNames3d, MotionBlurSettings,
+        MotionVectors3d, MsaaSamples, MultiMesh3d, MultiMesh3dInstance, MultiMesh3dInstances,
+        NotShadowCaster, NotShadowReceiver, Outline3d, PointLight, ProceduralSky, Projection3d,
+        ReflectionCapture3d, ReflectionCaptureMode, ReflectionProbe3d, Render3dPlugin,
+        RenderLayers, SELECTION_OUTLINE_3D_PASS_ID, ShadowBias3d, ShadowConfig3d, ShadowLodPolicy,
+        SkinnedMesh, Skybox, SpotLight, SsrSettings, StandardMaterial, TaaSettings,
+        TemporalJitter3d, WorldWind3d, WorldWindState3d, geometry, set_weight_by_name,
+    };
+    pub use nara_render_core::gpu::post_process::{HdrSettings, PostProcessSettings};
+    pub use nara_scene::spatial::{GlobalTransform3d, Transform3d, Visibility};
+}
 
 use nara_app::{App, CoreStage, Plugin, PluginCategory, PluginDeclaration, PluginError};
 use nara_asset::{AssetAppExt, AssetServer, model::register_model_asset_loaders};
+use nara_core::Color;
 use nara_ecs::{
     IntoScheduleConfigs, With, bevy_ecs::schedule::common_conditions::any_match_filter,
 };
 use nara_render_core::{
-    ViewDimension, gpu::RenderPassRegistry, runtime_integration::RenderExtractSet,
+    ViewDimension,
+    gpu::{PostProcessStage, RenderPassRegistry, SelectionOutline, post_process::HdrSettings},
+    graph::PassId,
+    runtime_integration::RenderExtractSet,
 };
 use nara_scene::spatial::propagate_spatial_3d;
 
@@ -99,6 +128,9 @@ use nara_scene::spatial::propagate_spatial_3d;
 pub struct Render3dPlugin;
 
 pub use nara_render_core::scene3d::RENDER_3D_PLUGIN_ID;
+
+/// The stock `Outline3d` composite, available for customizing its color in the pass registry.
+pub const SELECTION_OUTLINE_3D_PASS_ID: PassId = PassId("3d.selection_outline");
 
 impl Plugin for Render3dPlugin {
     fn declaration() -> &'static PluginDeclaration {
@@ -124,20 +156,26 @@ impl Plugin for Render3dPlugin {
         nara_render_core::scene3d::install_camera3d_extraction(app)?;
         lod::install(app)?;
         vfx::install(app)?;
+        app.init_resource::<sky::SceneDayNight3d>()?;
         app.add_systems(CoreStage::Update, sky::advance_day_night)?;
         app.add_systems(
             CoreStage::Extract,
-            (sky::update_day_night, sky::propagate_celestial_lights)
+            (
+                sky::update_day_night,
+                sky::propagate_celestial_lights.run_if(any_match_filter::<With<DayNightCycle3d>>),
+            )
                 .chain()
                 .after(propagate_spatial_3d)
-                .before(RenderExtractSet::AdditionalViews)
-                .run_if(any_match_filter::<(With<Camera3d>, With<DayNightCycle3d>)>),
+                .before(RenderExtractSet::AdditionalViews),
         )?;
         app.init_resource::<ShadowConfig3d>()?;
         app.init_resource::<WorldWindState3d>()?;
         app.init_resource::<GpuDrivenConfig>()?;
         app.init_resource::<ViewJitters3d>()?;
         let world = app.world_mut()?;
+        if !world.contains_resource::<HdrSettings>() {
+            world.insert_resource(HdrSettings::agx());
+        }
         let jitters = world.resource::<ViewJitters3d>().clone();
         world.init_non_send::<RenderPassRegistry>();
         let mut registry = world.non_send_mut::<RenderPassRegistry>();
@@ -151,6 +189,16 @@ impl Plugin for Render3dPlugin {
             plugin: RENDER_3D_PLUGIN_ID,
             message: error.to_string(),
         })?;
+        registry
+            .register_post_process(
+                SELECTION_OUTLINE_3D_PASS_ID,
+                PostProcessStage::AfterToneMapping,
+                SelectionOutline::from_view_mask(Color::ORANGE, Outline3d::MASK_LABEL),
+            )
+            .map_err(|error| PluginError::SetupFailed {
+                plugin: RENDER_3D_PLUGIN_ID,
+                message: error.to_string(),
+            })?;
         Ok(())
     }
 

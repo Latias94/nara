@@ -1,7 +1,7 @@
 use nara_app::VirtualTime;
 use nara_core::{Affine3A, Vec3, ViewportRect};
 use nara_ecs::{
-    Component, Entity, Query, Res,
+    Component, DetectChangesMut, Entity, Query, Res,
     bevy_ecs::{lifecycle::Discard, observer::On, world::DeferredWorld},
 };
 use nara_render_core::scene3d::Camera3d;
@@ -9,8 +9,8 @@ use nara_render_data::Projection3d;
 use nara_render_data::camera_effects::CameraCutReader;
 pub use nara_render_data::virtual_camera3d::{CameraBrain3d, CameraShot3d, VirtualCamera3d};
 use nara_scene::{
-    Easing, Name, SceneMember,
-    spatial::{GlobalTransform3d, InheritedVisibility},
+    Easing, Name, SceneMember, SpatialRoots3d, WorldOriginRebaseEvent,
+    spatial::{ChildOf, GlobalTransform3d, InheritedVisibility, Transform3d},
 };
 
 type Candidate<'a> = (
@@ -23,10 +23,33 @@ type Candidate<'a> = (
 );
 type VirtualCameras3d<'w, 's> = Query<'w, 's, Candidate<'static>>;
 
-/// Timing needed to restore an active transition when the scene origin moves.
+/// Tracks transition time and the rig pose underlying the directed camera.
 #[derive(Component, Default)]
 #[component(clone_behavior = Ignore)]
-pub(super) struct CameraBlendTiming3d(Option<BlendTiming>);
+pub(super) struct CameraBlendTiming3d {
+    blend: Option<BlendTiming>,
+    pose: Option<PublishedPose>,
+}
+
+struct PublishedPose {
+    base: Transform3d,
+    shot: Transform3d,
+}
+
+impl PublishedPose {
+    fn restore(self, local: &mut Transform3d) {
+        // Keep authored edits made while the brain controlled the camera.
+        if local.translation == self.shot.translation {
+            local.translation = self.base.translation;
+        }
+        if local.rotation == self.shot.rotation {
+            local.rotation = self.base.rotation;
+        }
+        if local.scale == self.shot.scale {
+            local.scale = self.base.scale;
+        }
+    }
+}
 
 #[derive(Clone, Copy)]
 struct BlendTiming {
@@ -48,8 +71,45 @@ impl BlendTiming {
 }
 
 pub(super) fn discard_brain_timing(event: On<Discard<CameraBrain3d>>, mut world: DeferredWorld) {
-    if let Some(mut timing) = world.get_mut::<CameraBlendTiming3d>(event.entity) {
-        timing.0 = None;
+    let pose = world
+        .get_mut::<CameraBlendTiming3d>(event.entity)
+        .and_then(|mut timing| {
+            timing.blend = None;
+            timing.pose.take()
+        });
+    if let Some(pose) = pose
+        && let Some(mut local) = world.get_mut::<Transform3d>(event.entity)
+    {
+        let mut restored = *local;
+        pose.restore(&mut restored);
+        local.set_if_neq(restored);
+    }
+}
+
+pub(super) fn restore_brain_poses(
+    mut cameras: Query<(&mut Transform3d, &mut CameraBlendTiming3d)>,
+) {
+    for (mut local, mut timing) in &mut cameras {
+        if let Some(pose) = timing.pose.take() {
+            let mut restored = *local;
+            pose.restore(&mut restored);
+            local.set_if_neq(restored);
+        }
+    }
+}
+
+pub(super) fn rebase_brain_poses(
+    mut cameras: Query<(Entity, &mut CameraBlendTiming3d)>,
+    mut roots: SpatialRoots3d,
+    event: Res<WorldOriginRebaseEvent>,
+) {
+    for (entity, mut timing) in &mut cameras {
+        if let Some(pose) = timing.pose.as_mut()
+            && roots.contains(entity)
+        {
+            pose.base.translation -= event.delta;
+            pose.shot.translation -= event.delta;
+        }
     }
 }
 
@@ -58,7 +118,7 @@ pub(super) fn rebase_brain(
     timing: &mut CameraBlendTiming3d,
     delta: Vec3,
 ) {
-    let tracked = timing.0.filter(|blend| blend.matches(brain));
+    let tracked = timing.blend.filter(|blend| blend.matches(brain));
     let current = brain.current_shot();
     if current.is_none() && brain.blend_progress() == 1.0 {
         return;
@@ -70,7 +130,7 @@ pub(super) fn rebase_brain(
         shot
     };
     let keep = |_, shot, _| shot;
-    timing.0 = if let Some(mut blend) = tracked {
+    timing.blend = if let Some(mut blend) = tracked {
         // At zero eased weight, advance returns the frozen start without calling the mixer.
         let mut start = blend.current;
         state.advance(0.0, blend.current, |from, shot, _| {
@@ -117,7 +177,7 @@ fn advance_brain(
     fallback: CameraShot3d,
     delta: f64,
 ) {
-    let tracked = timing.0.filter(|blend| blend.matches(brain));
+    let tracked = timing.blend.filter(|blend| blend.matches(brain));
     let channel = brain.channel;
     let default_duration = brain.default_blend_duration;
     let default_easing = brain.default_blend_easing;
@@ -168,7 +228,7 @@ fn advance_brain(
         shot,
         CameraShot3d::mix,
     );
-    timing.0 = if retargeted {
+    timing.blend = if retargeted {
         (state.progress() == 0.0).then_some(BlendTiming {
             active: entity,
             current,
@@ -227,5 +287,73 @@ pub(super) fn advance_brains(
                 time.delta.as_secs_f64(),
             );
         }
+    }
+}
+
+type DirectedCameras<'w, 's> = Query<
+    'w,
+    's,
+    (
+        Option<&'static ChildOf>,
+        &'static Camera3d,
+        &'static InheritedVisibility,
+        &'static CameraBrain3d,
+        &'static mut CameraBlendTiming3d,
+        &'static mut Transform3d,
+    ),
+>;
+
+pub(super) fn publish_brain_poses(
+    mut cameras: DirectedCameras,
+    ancestry: Query<(Option<&ChildOf>, Option<&GlobalTransform3d>)>,
+    mut visited: nara_ecs::Local<nara_ecs::bevy_ecs::entity::EntityHashSet>,
+) {
+    for (parent, camera, visibility, brain, mut timing, mut local) in &mut cameras {
+        if !camera.enabled
+            || !visibility.get()
+            || (brain.active().is_none() && timing.blend.is_none())
+        {
+            continue;
+        }
+        let Some(shot) = brain.current_shot() else {
+            continue;
+        };
+        let mut parent = parent.map(ChildOf::parent);
+        let mut parent_pose = Affine3A::IDENTITY;
+        visited.clear();
+        while let Some(entity) = parent {
+            let Ok((next, global)) = ancestry.get(entity) else {
+                break;
+            };
+            if !visited.insert(entity) {
+                break;
+            }
+            if let Some(global) = global {
+                parent_pose = global.affine();
+                break;
+            }
+            parent = next.map(ChildOf::parent);
+        }
+        let affine = parent_pose.inverse() * shot.pose;
+        if !affine.is_finite() {
+            continue;
+        }
+        // The stored world shot also supports sheared hierarchies. ECS TRS retains its eye
+        // position and a rigid approximation of its orientation when shear is present.
+        let Some(pose) = Transform3d::try_from_affine(affine).or_else(|| {
+            Transform3d::IDENTITY
+                .with_looking_at(
+                    -Vec3::from(affine.matrix3.z_axis),
+                    affine.matrix3.y_axis.into(),
+                )
+                .map(|pose| pose.with_translation(affine.translation.into()))
+        }) else {
+            continue;
+        };
+        timing.pose = Some(PublishedPose {
+            base: *local,
+            shot: pose,
+        });
+        local.set_if_neq(pose);
     }
 }

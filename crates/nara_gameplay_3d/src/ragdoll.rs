@@ -22,8 +22,9 @@ use nara_ecs::{
 };
 use nara_physics3d::{
     CharacterController3d, CharacterMotor3d, Collider3d, ColliderOffset3d, CollisionGroups3d,
-    Joint3d, JointKind3d, MassProperties3d, PHYSICS_3D_PLUGIN_ID, Physics3dSet, PhysicsBodyOwner3d,
-    PhysicsInterpolation, PhysicsPose3d, PhysicsWorld3d, RigidBody3d, Teleport3d, Velocity3d,
+    Damping3d, Joint3d, JointKind3d, MassProperties3d, PHYSICS_3D_PLUGIN_ID, Physics3dSet,
+    PhysicsBodyOwner3d, PhysicsInterpolation, PhysicsMaterial3d, PhysicsPose3d, PhysicsWorld3d,
+    RigidBody3d, Teleport3d, Velocity3d,
 };
 use nara_scene::{
     WorldOriginRebase, WorldOriginRebaseEvent, WorldOriginRebaseSet,
@@ -139,6 +140,8 @@ pub struct PhysicalBone3d {
     /// Collider center and orientation relative to the unscaled rigid bone frame.
     pub collider_offset: PhysicsPose3d,
     pub mass: f32,
+    pub damping: Option<Damping3d>,
+    pub material: Option<PhysicsMaterial3d>,
     pub joint: Option<PhysicalBoneJoint3d>,
 }
 
@@ -151,8 +154,22 @@ impl PhysicalBone3d {
             shape,
             collider_offset: PhysicsPose3d::IDENTITY,
             mass: 1.0,
+            damping: None,
+            material: None,
             joint: None,
         }
+    }
+
+    #[must_use]
+    pub const fn with_damping(mut self, damping: Damping3d) -> Self {
+        self.damping = Some(damping);
+        self
+    }
+
+    #[must_use]
+    pub const fn with_material(mut self, material: PhysicsMaterial3d) -> Self {
+        self.material = Some(material);
+        self
     }
 }
 
@@ -315,6 +332,8 @@ impl AnimatedPose {
 struct BoneProxy {
     entity: Entity,
     owner: Entity,
+    damping: Option<Damping3d>,
+    material: Option<PhysicsMaterial3d>,
     animated: AnimatedPose,
     discontinuity: u64,
     kinematic_velocity: Option<Velocity3d>,
@@ -324,22 +343,24 @@ struct BoneProxy {
 
 impl BoneProxy {
     fn spawn(world: &mut World, input: &BodyInput) -> Self {
-        let entity = world
-            .spawn((
-                input.kind,
-                pose_transform(input.animated.body_pose()),
-                PhysicsBodyOwner3d(input.body_owner),
-                Collider3d::from(input.spec.shape),
-                ColliderOffset3d(input.spec.collider_offset),
-                input.groups,
-                MassProperties3d::mass(input.spec.mass),
-                PhysicsInterpolation::None,
-                Velocity3d::default(),
-            ))
-            .id();
+        let mut proxy = world.spawn((
+            input.kind,
+            pose_transform(input.animated.body_pose()),
+            PhysicsBodyOwner3d(input.body_owner),
+            Collider3d::from(input.spec.shape),
+            ColliderOffset3d(input.spec.collider_offset),
+            input.groups,
+            MassProperties3d::mass(input.spec.mass),
+            PhysicsInterpolation::None,
+            Velocity3d::default(),
+        ));
+        update_optional_component(&mut proxy, None, input.spec.damping);
+        update_optional_component(&mut proxy, None, input.spec.material);
         Self {
-            entity,
+            entity: proxy.id(),
             owner: input.spec.ragdoll,
+            damping: input.spec.damping,
+            material: input.spec.material,
             animated: input.animated,
             discontinuity: input.discontinuity,
             kinematic_velocity: (input.kind == RigidBody3d::Kinematic).then(Velocity3d::default),
@@ -394,6 +415,10 @@ impl BoneProxy {
         update_component(&mut proxy, ColliderOffset3d(input.spec.collider_offset));
         update_component(&mut proxy, MassProperties3d::mass(input.spec.mass));
         update_component(&mut proxy, input.groups);
+        update_optional_component(&mut proxy, self.damping, input.spec.damping);
+        update_optional_component(&mut proxy, self.material, input.spec.material);
+        self.damping = input.spec.damping;
+        self.material = input.spec.material;
         self.kinematic_velocity = kinematic.then_some(velocity);
         self.animated = input.animated;
         self.discontinuity = input.discontinuity;
@@ -445,6 +470,18 @@ impl BoneProxy {
 fn update_component<T: Component + PartialEq>(proxy: &mut EntityWorldMut, value: T) {
     if proxy.get::<T>() != Some(&value) {
         proxy.insert(value);
+    }
+}
+
+fn update_optional_component<T: Component + PartialEq>(
+    proxy: &mut EntityWorldMut,
+    previous: Option<T>,
+    value: Option<T>,
+) {
+    if let Some(value) = value {
+        update_component(proxy, value);
+    } else if previous.is_some() {
+        proxy.remove::<T>();
     }
 }
 

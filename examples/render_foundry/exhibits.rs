@@ -11,7 +11,7 @@ use nara::{
     render3d::{LodSettings3d, ShadowLodPolicy, geometry},
 };
 
-use crate::materials::{AnimatedDisplay, CONTAINMENT_CUTOFF, FoundryMaterials, HARMONIC_CHANNELS};
+use crate::materials::{CONTAINMENT_CUTOFF, FoundryMaterials, HARMONIC_CHANNELS};
 
 pub const REACTOR_CENTER: Vec3 = Vec3::new(0.0, 2.22, 0.0);
 
@@ -93,7 +93,6 @@ pub fn spawn_material_exhibits(
             .metallic(0.28)
             .roughness(0.44),
         diagnostic,
-        AnimatedDisplay::Diagnostic,
         NotShadowCaster,
         diagnostic_mount,
     ));
@@ -116,7 +115,6 @@ pub fn spawn_material_exhibits(
         Mesh3d(harmonic_columns()?),
         StandardMaterial::matte(Color::rgb(0.022, 0.032, 0.067), 0.60),
         harmonics,
-        AnimatedDisplay::Harmonics,
         NotShadowCaster,
         meter,
     ));

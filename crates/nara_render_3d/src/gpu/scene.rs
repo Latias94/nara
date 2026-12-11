@@ -19,9 +19,9 @@ use nara_scene::{
 };
 
 use crate::{
-    AtmosphericSky3d, Camera3d, CameraShading3d, EnvironmentMap, EnvironmentSettings3d, Fog3d,
-    GtaoSettings, ModelNode3d, ModelScene3d, MsaaSamples, Outline3d, ProceduralSky, ShadowConfig3d,
-    Skybox, resolve_image_product,
+    Camera3d, CameraShading3d, EnvironmentMap, EnvironmentSettings3d, Fog3d, GtaoSettings,
+    ModelNode3d, ModelScene3d, MsaaSamples, Outline3d, ProceduralSky, ShadowConfig3d, Skybox,
+    resolve_image_product,
     sky::{environment_intensity, scale_atmosphere_radiance},
 };
 
@@ -173,11 +173,11 @@ pub(super) enum Background {
 
 impl Background {
     fn capture(world: &World, camera: Entity) -> Option<Self> {
-        if let Some(sky) = world.get::<AtmosphericSky3d>(camera) {
+        if let Some((entity, sky)) = crate::atmospheric_sky_for_view(world, camera) {
             return Some(Self::Atmosphere(AtmosphericEnvironment::new(
                 world.id(),
-                camera,
-                sky,
+                entity,
+                &sky,
             )));
         }
         let hdr = world.get::<EnvironmentMap>(camera).cloned();
@@ -235,6 +235,13 @@ impl Background {
 }
 
 impl Scene {
+    pub(super) fn reset(&mut self, instances: InstanceTable) {
+        let cookie_warnings = std::mem::take(&mut self.light_scene.cookie_warnings);
+        *self = Self::default();
+        self.instances = instances;
+        self.light_scene.cookie_warnings = cookie_warnings;
+    }
+
     pub(super) fn capture(
         &mut self,
         world: &World,
@@ -282,7 +289,11 @@ impl Scene {
                         .get::<GtaoSettings>(view.camera_entity)
                         .copied()
                         .filter(|settings| shading.uses_gtao() && settings.is_active()),
-                    fog: world.get::<Fog3d>(view.camera_entity).copied(),
+                    fog: world.get::<Fog3d>(view.camera_entity).copied().or_else(|| {
+                        world
+                            .get::<Fog3d>(crate::sky::scene_environment(world)?)
+                            .copied()
+                    }),
                     layers: world
                         .get::<RenderLayers>(view.camera_entity)
                         .copied()
@@ -322,6 +333,10 @@ impl Scene {
                     exposure: camera.map_or(0.0, |camera| camera.exposure),
                     environment: world
                         .get::<EnvironmentSettings3d>(view.camera_entity)
+                        .or_else(|| {
+                            world
+                                .get::<EnvironmentSettings3d>(crate::sky::scene_environment(world)?)
+                        })
                         .copied()
                         .unwrap_or_default(),
                 },
