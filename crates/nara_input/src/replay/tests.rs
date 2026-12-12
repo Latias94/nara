@@ -160,6 +160,80 @@ fn comparison_reports_a_different_frame_group_with_an_identical_fixed_clock() {
 }
 
 #[test]
+fn comparison_checks_the_presence_and_order_of_empty_frames() {
+    use ReplayEmptyFrame::{Active, Paused};
+
+    for (first, second) in [
+        (&[][..], &[Active][..]),
+        (&[Active, Paused], &[Paused, Active]),
+    ] {
+        let mut expected = sample_log();
+        let mut actual = expected.clone();
+        expected.ticks[1].preceding_empty_frames = first.to_vec();
+        actual.ticks[1].preceding_empty_frames = second.to_vec();
+
+        let bit_exact = ReplayVerification::BitExact;
+        let tolerance = ReplayVerification::CrossIsaTolerance(ReplayTolerancePolicy::default());
+        for log in [&mut expected, &mut actual] {
+            for tick in &mut log.ticks {
+                tick.sample = Some(ReplaySample::default());
+            }
+        }
+        for report in [
+            expected.compare(&actual),
+            expected.compare_with(&actual, &tolerance),
+            expected.compare_execution(&actual, &bit_exact),
+            expected.compare_execution(&actual, &tolerance),
+        ] {
+            assert_eq!(report.status, ReplayVerificationStatus::TimeMismatch);
+            assert_eq!(report.verified_ticks, 1);
+            let difference = report.divergence.unwrap();
+            assert_eq!(difference.tick, Some(2));
+            assert_eq!(difference.expected_delta_ns, difference.actual_delta_ns);
+            assert_eq!(
+                difference.detail,
+                Some(ReplayDivergenceDetail::EmptyFrames {
+                    index: 0,
+                    expected_count: first.len(),
+                    actual_count: second.len(),
+                    expected: first.first().copied(),
+                    actual: second.first().copied(),
+                })
+            );
+        }
+    }
+}
+
+#[cfg(feature = "serde")]
+#[test]
+fn postcard_round_trips_single_multi_and_mixed_frame_logs() {
+    let multi = sample_log();
+    let mut single = multi.clone();
+    single.ticks.truncate(1);
+    let mut mixed = multi.clone();
+    mixed.ticks[0].preceding_empty_frames = vec![ReplayEmptyFrame::Paused];
+    mixed.ticks[1].same_frame_continuation = true;
+    mixed.ticks[2].preceding_empty_frames =
+        vec![ReplayEmptyFrame::Active, ReplayEmptyFrame::Paused];
+    mixed.ticks[2].sample = Some(ReplaySample {
+        events: vec![ReplayCausalEvent::new("checkpoint")],
+        quantities: vec![ReplayQuantity::new(
+            "height",
+            "m",
+            ReplayQuantityValue::Scalar(2.0),
+        )],
+    });
+    for log in [single, multi, mixed] {
+        log.validate().unwrap();
+        let mut storage = [0; 4096];
+        let encoded = postcard::to_slice(&log, &mut storage).unwrap();
+        let (decoded, trailing) = postcard::take_from_bytes::<ReplayLog>(encoded).unwrap();
+        assert_eq!(decoded, log);
+        assert!(trailing.is_empty());
+    }
+}
+
+#[test]
 fn compares_each_provenance_field_independently_of_the_simulation() {
     let mut expected = sample_log();
     expected

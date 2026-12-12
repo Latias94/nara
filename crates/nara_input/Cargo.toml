@@ -30,6 +30,7 @@ wasm-bindgen = { workspace = true, optional = true }
 web-sys = { workspace = true, optional = true, features = ["Gamepad", "GamepadButton", "GamepadMappingType", "Navigator", "Window"] }
 
 [dev-dependencies]
+postcard.workspace = true
 ron.workspace = true
 serde_json.workspace = true
 

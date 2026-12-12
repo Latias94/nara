@@ -1,10 +1,11 @@
 use std::{num::NonZeroU32, time::Duration};
 
 use nara_app::{
-    App, AppExit, AppExitRequests, CoreStage, ExecutionProfile, FixedTime, FrameIntent, NextState,
-    OnEnter, OnExit, Plugin, PluginCategory, PluginDeclaration, PluginError, PluginId, RealTime,
-    RuntimeCommandsExt, RuntimeFaultDetail, RuntimeFaultKind, RuntimeInstance,
-    RuntimeScheduleError, StateTransition, VirtualTime,
+    App, AppExit, AppExitRequests, CoreStage, ExecutionProfile, FixedPreStep, FixedTime,
+    FrameIntent, NextState, OnEnter, OnExit, Plugin, PluginCategory, PluginDeclaration,
+    PluginError, PluginId, RealTime, RuntimeCommandsExt, RuntimeFaultDetail, RuntimeFaultKind,
+    RuntimeFaultReporter, RuntimeInstance, RuntimeScheduleError, ScheduleGraphError,
+    StateTransition, VirtualTime,
 };
 use nara_ecs::{
     Commands, Res, ResMut, Resource, ScheduleLabel, World,
@@ -312,14 +313,97 @@ fn native_commands_cannot_run_fixed_stage_outside_driver() {
 
 #[test]
 fn missing_fixed_schedule_faults_without_counting_a_tick() {
+    for started in [false, true] {
+        let mut app = App::new();
+        app.init_resource::<Calls>().unwrap();
+        app.add_systems(FixedPreStep, mark("input")).unwrap();
+        if started {
+            app.update_with_delta(Duration::ZERO).unwrap();
+        }
+        app.world_mut()
+            .unwrap()
+            .resource_mut::<nara_ecs::bevy_ecs::schedule::Schedules>()
+            .remove(CoreStage::FixedUpdate)
+            .unwrap();
+        let error = app
+            .update_with_delta(FixedTime::DEFAULT_TIMESTEP)
+            .unwrap_err();
+        let fault = app.world().resource::<RuntimeFaultReporter>().fault();
+        let plugin_error = error
+            .plugin_error()
+            .or_else(|| fault.as_ref()?.app_error()?.plugin_error());
+        assert_eq!(
+            plugin_error,
+            Some(&PluginError::ScheduleGraph(ScheduleGraphError::Missing {
+                schedule: CoreStage::FixedUpdate.intern(),
+            }))
+        );
+        let fixed = app.world().resource::<FixedTime>();
+        assert_eq!(fixed.tick(), 0);
+        assert_eq!(fixed.elapsed(), Duration::ZERO);
+        assert!(app.world().resource::<Calls>().0.is_empty());
+    }
+}
+
+#[test]
+fn tick_hooks_cannot_remove_or_replace_the_running_fixed_schedule() {
+    use nara_app::FixedUpdateSet;
+    use nara_ecs::bevy_ecs::schedule::Schedules;
+
     let mut app = App::new();
-    app.update_with_delta(Duration::ZERO).unwrap();
-    app.world_mut()
-        .unwrap()
-        .resource_mut::<nara_ecs::bevy_ecs::schedule::Schedules>()
-        .remove(CoreStage::FixedUpdate);
-    assert!(app.update_with_delta(FixedTime::DEFAULT_TIMESTEP).is_err());
-    assert_eq!(app.world().resource::<FixedTime>().tick(), 0);
+    app.init_resource::<Calls>().unwrap();
+    app.insert_fixed_state(Flow::Ready).unwrap();
+    app.add_systems(FixedPreStep, |world: &mut World| {
+        world.resource_mut::<Calls>().0.push("input");
+        let removed = world
+            .resource_mut::<Schedules>()
+            .remove(CoreStage::FixedUpdate);
+        assert!(removed.is_none());
+        world.resource_mut::<NextState<Flow>>().set(Flow::Started);
+    })
+    .unwrap();
+    app.add_systems(OnEnter(Flow::Started), |world: &mut World| {
+        world.resource_mut::<Calls>().0.push("entered");
+        // Inserting a cyclic replacement cannot change the schedule held by the driver.
+        world.resource_mut::<Schedules>().configure_sets(
+            CoreStage::FixedUpdate,
+            (
+                FixedUpdateSet::Prepare.before(FixedUpdateSet::Finalize),
+                FixedUpdateSet::Finalize.before(FixedUpdateSet::Prepare),
+            ),
+        );
+    })
+    .unwrap();
+    app.add_systems(CoreStage::FixedUpdate, mark("fixed"))
+        .unwrap();
+
+    let step = FixedTime::DEFAULT_TIMESTEP;
+    assert_eq!(app.step_fixed(step).unwrap().status.fixed_tick, 1);
+    assert_eq!(app.step_fixed(step).unwrap().status.fixed_tick, 2);
+    assert_eq!(
+        app.world().resource::<Calls>().0,
+        ["input", "entered", "fixed", "input", "fixed"]
+    );
+    assert!(app.get_schedule(CoreStage::FixedUpdate).is_some());
+}
+
+#[test]
+fn a_fixed_state_hook_error_restores_the_held_schedule() {
+    let mut app = App::new();
+    app.init_resource::<Calls>().unwrap();
+    app.insert_fixed_state(Flow::Ready).unwrap();
+    app.add_systems(FixedPreStep, |mut next: ResMut<NextState<Flow>>| {
+        next.set(Flow::Started);
+    })
+    .unwrap();
+    app.add_systems(OnEnter(Flow::Started), fail).unwrap();
+    app.add_systems(CoreStage::FixedUpdate, mark("fixed"))
+        .unwrap();
+
+    let error = app.step_fixed(FixedTime::DEFAULT_TIMESTEP).unwrap_err();
+    assert_eq!(error.runtime_fault_detail(), Some(detail()));
+    assert!(app.world().resource::<Calls>().0.is_empty());
+    assert!(app.get_schedule(CoreStage::FixedUpdate).is_some());
 }
 
 #[test]
@@ -370,6 +454,8 @@ fn runtime_graph_cycle_is_a_typed_fault_and_does_not_enter_fixed_tick() {
     use nara_app::FixedUpdateSet;
     use nara_ecs::bevy_ecs::schedule::Schedules;
     let mut app = App::new();
+    app.init_resource::<Calls>().unwrap();
+    app.add_systems(FixedPreStep, mark("input")).unwrap();
     app.update_with_delta(Duration::ZERO).unwrap();
     app.world_mut()
         .unwrap()
@@ -380,8 +466,14 @@ fn runtime_graph_cycle_is_a_typed_fault_and_does_not_enter_fixed_tick() {
         );
     let mut runtime = RuntimeInstance::start(app).unwrap();
     let error = runtime.drive(FixedTime::DEFAULT_TIMESTEP).unwrap_err();
-    assert!(error.fault().app_error().unwrap().plugin_error().is_some());
-    assert_eq!(runtime.world().resource::<FixedTime>().tick(), 0);
+    assert!(matches!(error.fault().app_error().unwrap().plugin_error(),
+        Some(PluginError::ScheduleGraph(ScheduleGraphError::BuildFailed { schedule, .. }))
+            if *schedule == CoreStage::FixedUpdate.intern()
+    ));
+    let fixed = runtime.world().resource::<FixedTime>();
+    assert_eq!(fixed.tick(), 0);
+    assert_eq!(fixed.elapsed(), Duration::ZERO);
+    assert!(runtime.world().resource::<Calls>().0.is_empty());
     runtime.finish().unwrap();
 }
 

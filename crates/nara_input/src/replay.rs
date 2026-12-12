@@ -63,7 +63,7 @@ pub enum ReplayEmptyFrame {
 
 /// A captured fixed tick with its simulation checksum.
 #[derive(Debug, Clone, PartialEq)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", derive(serde::Deserialize))]
 pub struct RecordedTick {
     pub tick: u64,
     pub delta: Duration,
@@ -71,7 +71,8 @@ pub struct RecordedTick {
     #[cfg_attr(feature = "serde", serde(default))]
     pub sample: Option<ReplaySample>,
     actions: RecordedActions,
-    /// True when this tick shared a display frame with the previous tick.
+    /// True when this tick shared a display frame with the previous tick, including when
+    /// that previous tick is in the checkpoint that precedes this log.
     #[cfg_attr(feature = "serde", serde(default))]
     pub same_frame_continuation: bool,
     /// Zero-step display frames since the previous recorded tick or the start of recording.
@@ -79,7 +80,6 @@ pub struct RecordedTick {
         feature = "serde",
         serde(
             default,
-            skip_serializing_if = "Vec::is_empty",
             deserialize_with = "bounded::vec::<_, _, { ReplayLog::MAX_EMPTY_FRAMES }>"
         )
     )]
@@ -105,6 +105,12 @@ pub type SimulationObserver = fn(&World) -> Result<ReplayObservation, ReplaySamp
 
 /// Switches between live fixed input, recording, and playback. A game supplies its own simulation
 /// observer and recreates the initial world state before replaying a recorded sequence.
+///
+/// [`run_app_replay`] reproduces fixed simulation and the recorded display-frame state and cleanup
+/// boundaries, including zero-step frames. Gameplay that depends on display-frame
+/// [`nara_app::VirtualTime::delta`] or mutations in `PreUpdate` and `Update` is outside this
+/// contract. Use [`nara_app::App::add_fixed_message`] and [`nara_app::App::insert_fixed_state`]
+/// for simulation that must match across display frame rates or rollback.
 #[derive(Default, Resource)]
 pub struct FixedInputReplay {
     mode: Mode,
@@ -120,8 +126,7 @@ enum Mode {
     Recording {
         log: ReplayLog,
         observe: SimulationObserver,
-        preceding_empty_frames: Vec<ReplayEmptyFrame>,
-        empty_frame_count: usize,
+        empty_frames: EmptyFrames,
     },
     Playing {
         log: ReplayLog,
@@ -132,7 +137,14 @@ enum Mode {
         log: ReplayLog,
         observe: SimulationObserver,
         cursor: usize,
+        empty_frames: EmptyFrames,
     },
+}
+
+#[derive(Default)]
+struct EmptyFrames {
+    preceding: Vec<ReplayEmptyFrame>,
+    total: usize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
@@ -144,6 +156,8 @@ pub enum ReplayError {
         "a replay log requires contiguous positive ticks, positive deltas, valid frame groups, bounded counts, unique action keys, and valid samples"
     )]
     InvalidLog,
+    #[error("tick {tick} is outside the replay log")]
+    TickNotRecorded { tick: u64 },
     #[error("invalid replay observation at tick {tick}: {source}")]
     InvalidSample {
         tick: u64,

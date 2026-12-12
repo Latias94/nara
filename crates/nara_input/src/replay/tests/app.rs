@@ -1,6 +1,74 @@
 use super::*;
 
 #[test]
+fn app_replay_reproduces_fixed_work_and_boundaries_without_host_frame_deltas() {
+    use nara_app::{FixedPreStep, FrameCleanup, RuntimeFrameStatus, VirtualTime};
+
+    #[derive(Default, Resource)]
+    struct DisplayTrace {
+        pre_update_deltas: Vec<Duration>,
+        updates: usize,
+        cleanups: Vec<u32>,
+    }
+
+    let app = || {
+        let mut app = fixture();
+        app.init_resource::<DisplayTrace>().unwrap();
+        app.add_systems(FixedPreStep, |mut score: ResMut<Score>| score.0 += 1)
+            .unwrap();
+        app.add_systems(
+            CoreStage::PreUpdate,
+            |time: Res<VirtualTime>, mut trace: ResMut<DisplayTrace>| {
+                trace.pre_update_deltas.push(time.delta());
+            },
+        )
+        .unwrap();
+        app.add_systems(CoreStage::Update, |mut trace: ResMut<DisplayTrace>| {
+            trace.updates += 1
+        })
+        .unwrap();
+        app.add_systems(
+            FrameCleanup,
+            |status: Res<RuntimeFrameStatus>, mut trace: ResMut<DisplayTrace>| {
+                trace.cleanups.push(status.fixed_steps);
+            },
+        )
+        .unwrap();
+        app
+    };
+    let step = FixedTime::DEFAULT_TIMESTEP;
+    let deltas = [step * 2, step / 2, step - step / 2];
+    let mut live = app();
+    edit(&mut live).start_recording(digest);
+    for delta in deltas {
+        live.update_with_delta(delta).unwrap();
+    }
+    let log = edit(&mut live).finish_recording().unwrap();
+    let mut replayed = app();
+    let observed = run_app_replay(
+        &mut replayed,
+        log.clone(),
+        ReplayMetadata::default(),
+        digest,
+    )
+    .unwrap();
+    assert_eq!(
+        log.compare_execution(&observed, &ReplayVerification::BitExact)
+            .status,
+        ReplayVerificationStatus::Matched
+    );
+    assert_eq!(replayed.world().resource::<Score>().0, 3);
+    let live = live.world().resource::<DisplayTrace>();
+    let replayed = replayed.world().resource::<DisplayTrace>();
+    assert_eq!(live.cleanups, [2, 0, 1]);
+    assert_eq!(replayed.cleanups, live.cleanups);
+    assert_eq!(live.pre_update_deltas, deltas);
+    assert_eq!(live.updates, 3);
+    assert_eq!(replayed.pre_update_deltas, [Duration::ZERO]);
+    assert_eq!(replayed.updates, 1);
+}
+
+#[test]
 fn app_replay_applies_state_transitions_once_per_recorded_frame() {
     use nara_app::{FrameCleanup, NextState, State};
 
@@ -117,6 +185,118 @@ fn app_replay_stops_at_exit_and_returns_only_the_completed_ticks() {
     let report = expected.compare(&observed);
     assert_eq!(report.status, ReplayVerificationStatus::LengthMismatch);
     assert_eq!(report.verified_ticks, 2);
+}
+
+#[test]
+fn completed_and_interrupted_app_replays_clear_buffered_actions_before_live_ticks() {
+    use nara_app::AppExitRequests;
+
+    let log = recording_with_buffered_press();
+    for exit_early in [false, true] {
+        let mut app = app_with_buffer();
+        app.add_systems(
+            CoreStage::FixedUpdate,
+            move |time: Res<FixedTime>, mut exit: ResMut<AppExitRequests>| {
+                if exit_early && time.tick() == 2 {
+                    exit.request_exit();
+                }
+            },
+        )
+        .unwrap();
+        let observed =
+            run_app_replay(&mut app, log.clone(), ReplayMetadata::default(), digest).unwrap();
+        assert_eq!(observed.ticks().len(), if exit_early { 2 } else { 3 });
+        assert!(
+            app.world()
+                .resource::<FixedInputReplay>()
+                .accepts_live_input()
+        );
+        check_first_live_tick(&mut app);
+    }
+}
+
+#[test]
+fn failed_app_replay_clears_buffered_actions_before_reusing_input_in_a_live_app() {
+    fn observe(world: &World) -> Result<ReplayObservation, ReplaySampleError> {
+        if world.resource::<FixedTime>().tick() == 2 {
+            return Err(ReplaySampleError::MissingState("test observation"));
+        }
+        digest(world)
+    }
+
+    let mut app = app_with_buffer();
+    let error = run_app_replay(
+        &mut app,
+        recording_with_buffered_press(),
+        ReplayMetadata::default(),
+        observe,
+    )
+    .unwrap_err();
+    assert!(matches!(
+        error,
+        ReplayAppError::FixedStep {
+            source: ReplayError::InvalidSample { tick: 2, .. },
+            ..
+        }
+    ));
+    assert!(app.step_fixed(FixedTime::DEFAULT_TIMESTEP).is_err());
+    let world = app.world_mut().unwrap();
+    let mut buffer = world.remove_resource::<crate::ActionBuffer>().unwrap();
+    assert!(!buffer.consume("fire"));
+    let replay = world.remove_resource::<FixedInputReplay>().unwrap();
+    assert!(replay.accepts_live_input());
+
+    // A system fault stops the original app. Reuse its input resources on the next live tick.
+    let mut recovered = fixture();
+    recovered.insert_resource(buffer).unwrap();
+    recovered.insert_resource(replay).unwrap();
+    check_first_live_tick(&mut recovered);
+}
+
+fn recording_with_buffered_press() -> ReplayLog {
+    let mut recorder = fixture();
+    edit(&mut recorder).start_recording(digest);
+    send_space(&mut recorder, ButtonTransitionPhase::Pressed);
+    recorder
+        .update_with_delta(FixedTime::DEFAULT_TIMESTEP * 3)
+        .unwrap();
+    edit(&mut recorder).finish_recording().unwrap()
+}
+
+fn app_with_buffer() -> App {
+    use crate::ActionBuffer;
+
+    let step = FixedTime::DEFAULT_TIMESTEP;
+    let mut app = fixture();
+    app.insert_resource(ActionBuffer::default().with_window("fire", step * 10))
+        .unwrap();
+    app.add_systems(
+        CoreStage::FixedUpdate,
+        move |time: Res<FixedTime>, mut buffer: ResMut<ActionBuffer>| {
+            if time.tick() == 1 {
+                assert!(buffer.consume("fire"));
+                buffer.record("fire", step * 10);
+            }
+        },
+    )
+    .unwrap();
+    app
+}
+
+fn check_first_live_tick(app: &mut App) {
+    assert!(
+        app.world()
+            .resource::<FixedActionState>()
+            .edges()
+            .is_empty()
+    );
+    app.step_fixed(FixedTime::DEFAULT_TIMESTEP).unwrap();
+    assert!(
+        !app.world_mut()
+            .unwrap()
+            .resource_mut::<crate::ActionBuffer>()
+            .consume("fire")
+    );
 }
 
 #[test]

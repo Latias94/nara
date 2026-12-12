@@ -104,12 +104,21 @@ impl ReplayAppError {
     }
 }
 
-/// Reproduces an entire log in an initialized or fresh app with the same starting simulation and
-/// the [`super::FixedInputReplayPlugin`] installed.
-/// The normal fixed schedule supplies actions and observes the authoritative state once per
-/// tick. Recorded frame groups share one display state transition and cleanup. Empty display
-/// boundaries run with zero elapsed time and their recorded pause status. An exit request
-/// returns the completed prefix. Input returns to live mode when the run ends.
+/// Reproduces a log in an app with the same starting simulation and
+/// [`super::FixedInputReplayPlugin`] installed. `FixedPreStep` publishes the recorded input and
+/// `FixedUpdate` runs the simulation. Fixed states and fixed messages advance once per tick.
+/// Recorded frame groups share one display state transition and cleanup. Empty display frames
+/// run with zero elapsed time and their recorded pause status.
+///
+/// For a suffix starting inside a frame, restore the checkpoint from the previous tick of the
+/// in-progress elapsed frame. [`App::resume_fixed_frame`] consumes the already scheduled steps
+/// for that group and finishes its cleanup. Later groups run as headless frames.
+///
+/// Gameplay that depends on display-frame [`nara_app::VirtualTime::delta`] or mutations in
+/// `PreUpdate` and `Update` is outside the deterministic contract. Use
+/// [`App::add_fixed_message`] and [`App::insert_fixed_state`] for cross-framerate or rollback
+/// determinism. An exit request returns the completed prefix. Input returns to live mode when
+/// the run ends.
 pub fn run_app_replay(
     app: &mut App,
     baseline: ReplayLog,
@@ -139,6 +148,7 @@ pub fn run_app_replay(
                 .and_then(NonZeroU32::new)
                 .ok_or(ReplayError::InvalidLog)?;
             Ok((
+                frame[0].same_frame_continuation,
                 frame[0].preceding_empty_frames.clone(),
                 frame[0].delta,
                 steps,
@@ -149,11 +159,12 @@ pub fn run_app_replay(
         log: baseline,
         observe,
         cursor: 0,
+        empty_frames: Default::default(),
     };
     replay.error = None;
     replay.causal_divergence = None;
     let steps = (|| -> Result<bool, AppRunError> {
-        for (empty_frames, delta, steps) in frames {
+        for (resuming, empty_frames, delta, steps) in frames {
             for frame in empty_frames {
                 if app
                     .update_display_boundary(frame == ReplayEmptyFrame::Paused)?
@@ -163,26 +174,19 @@ pub fn run_app_replay(
                     return Ok(true);
                 }
             }
-            if app.step_fixed_batch(delta, steps)?.exit.is_some() {
+            let outcome = if resuming {
+                app.resume_fixed_frame(delta, steps)?
+            } else {
+                app.step_fixed_batch(delta, steps)?
+            };
+            if outcome.exit.is_some() {
                 return Ok(true);
             }
         }
         Ok(false)
     })();
-    let world = app.world_mut()?;
-    let (error, mode) =
-        world.resource_scope(|world, mut replay: nara_ecs::Mut<FixedInputReplay>| {
-            let error = replay.error();
-            let mode = std::mem::take(&mut replay.mode);
-            replay.stop(&mut world.resource_mut::<FixedActionState>());
-            (error, mode)
-        });
-    let Mode::Reproducing {
-        mut log, cursor, ..
-    } = mode
-    else {
-        return Err(ReplayAppError::Unavailable);
-    };
+    let (mut log, cursor, error) = FixedInputReplay::finish_reproduction(app.world_mut()?)
+        .ok_or(ReplayAppError::Unavailable)?;
     if let Some(source) = error {
         log.ticks.truncate(cursor);
         return Err(ReplayAppError::FixedStep {

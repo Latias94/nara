@@ -68,7 +68,22 @@ impl ReplayOutcome {
                     _ => "Simulation digest differs",
                 },
             ),
-            Status::TimeMismatch => ("time_mismatch", "Fixed tick or delta differs"),
+            Status::TimeMismatch => (
+                "time_mismatch",
+                match report
+                    .divergence
+                    .as_ref()
+                    .and_then(|entry| entry.detail.as_ref())
+                {
+                    Some(ReplayDivergenceDetail::EmptyFrames { .. }) => {
+                        "Preceding empty display frames differ"
+                    }
+                    Some(ReplayDivergenceDetail::FrameGrouping { .. }) => {
+                        "Display frame grouping differs"
+                    }
+                    _ => "Fixed tick or delta differs",
+                },
+            ),
             Status::LengthMismatch => ("length_mismatch", "Replay log lengths differ"),
             Status::InvalidLog => ("invalid_log", "Invalid replay log"),
             Status::InvalidSample => (
@@ -667,6 +682,37 @@ fn valid_report(
                 && entry.expected_tick.is_none()
                 && entry.actual_tick.is_none()
         }
+        Kind::Delta if entry.detail.is_some() => {
+            let Some(tick) = tick.filter(|_| at_next && same_clock && has_actual) else {
+                return false;
+            };
+            match &entry.detail {
+                Some(ReplayDivergenceDetail::FrameGrouping {
+                    expected_continuation,
+                    actual_continuation,
+                }) => {
+                    *expected_continuation == tick.same_frame_continuation
+                        && expected_continuation != actual_continuation
+                        && (!actual_continuation || tick.tick > 1)
+                }
+                Some(ReplayDivergenceDetail::EmptyFrames {
+                    index,
+                    expected_count,
+                    actual_count,
+                    expected,
+                    actual,
+                }) => {
+                    !tick.same_frame_continuation
+                        && *expected_count == tick.preceding_empty_frames.len()
+                        && *actual_count <= ReplayLog::MAX_EMPTY_FRAMES
+                        && index <= expected_count.min(actual_count)
+                        && *expected == tick.preceding_empty_frames.get(*index).copied()
+                        && actual.is_some() == (index < actual_count)
+                        && expected != actual
+                }
+                _ => false,
+            }
+        }
         _ if entry.detail.is_some() => false,
         Kind::Exhausted => {
             next.is_none()
@@ -1024,6 +1070,25 @@ mod tests {
         assert!(valid_report(&report, &log, &ReplayVerification::BitExact));
         report.divergence.as_mut().unwrap().expected_delta_ns = Some(16);
         assert!(!valid_report(&report, &log, &ReplayVerification::BitExact));
+    }
+
+    #[test]
+    fn native_reports_validate_empty_frame_divergence_against_the_baseline() {
+        let expected = journal(None, 0);
+        let mut actual = serde_json::to_value(&expected).unwrap();
+        actual["ticks"][0]["preceding_empty_frames"] = serde_json::json!(["active"]);
+        let actual: ReplayLog = serde_json::from_value(actual).unwrap();
+        let verification = ReplayVerification::BitExact;
+        let mut report = expected.compare_execution(&actual, &verification);
+        assert_eq!(report.status, ReplayVerificationStatus::TimeMismatch);
+        assert!(valid_report(&report, &expected, &verification));
+        let Some(ReplayDivergenceDetail::EmptyFrames { actual_count, .. }) =
+            report.divergence.as_mut().unwrap().detail.as_mut()
+        else {
+            panic!("expected an empty-frame mismatch");
+        };
+        *actual_count = 0;
+        assert!(!valid_report(&report, &expected, &verification));
     }
 
     #[cfg(unix)]

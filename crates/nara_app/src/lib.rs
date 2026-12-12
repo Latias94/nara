@@ -396,6 +396,20 @@ pub struct App {
     world: World,
 }
 
+/// Holds a schedule outside the world while the driver runs it and any prerequisite schedules.
+struct RuntimeScheduleScope<'a> {
+    app: &'a mut App,
+    schedule: Option<Schedule>,
+}
+
+impl Drop for RuntimeScheduleScope<'_> {
+    fn drop(&mut self) {
+        if let Some(schedule) = self.schedule.take() {
+            self.app.schedules_mut().reinsert(schedule);
+        }
+    }
+}
+
 #[derive(Default, Resource)]
 struct IncludeDisabledSchedules(HashSet<InternedScheduleLabel>);
 
@@ -548,6 +562,10 @@ impl App {
     /// Runs exact fixed steps as one headless frame, preserving elapsed-time debt.
     /// Frame intent, frame state transitions, and frame cleanup run once. Fixed states and
     /// messages advance per tick. An exit request stops the batch after the current tick.
+    ///
+    /// The batch runs [`FixedPreStep`] and [`CoreStage::FixedUpdate`] without `PreUpdate` or
+    /// `Update`. Use [`Self::add_fixed_message`] and [`Self::insert_fixed_state`] for gameplay
+    /// that must remain deterministic across display frame rates or rollback.
     pub fn step_fixed_batch(
         &mut self,
         delta: Duration,
@@ -559,6 +577,24 @@ impl App {
         self.drive_headless(
             delta,
             FrameDrive::Exact {
+                step: delta,
+                count: steps,
+            },
+        )
+    }
+
+    /// Finishes a checkpointed elapsed frame with its remaining fixed ticks and frame cleanup.
+    /// Restore the clocks and simulation from a completed fixed tick before frame cleanup.
+    /// The remaining ticks consume time already accumulated by that frame. Frame intent,
+    /// display-state transitions, and variable-rate schedules are skipped on resume.
+    pub fn resume_fixed_frame(
+        &mut self,
+        delta: Duration,
+        steps: NonZeroU32,
+    ) -> Result<AppFrameOutcome, AppRunError> {
+        self.drive_headless(
+            Duration::ZERO,
+            FrameDrive::ResumeFixed {
                 step: delta,
                 count: steps,
             },
@@ -956,12 +992,12 @@ impl App {
             .insert_resource(FallbackErrorHandler(runtime::handle_execution_error));
         let _scope = self.reporter.scope();
         for stage in [CoreStage::FixedUpdate, CoreStage::Cleanup] {
-            if !self
-                .schedules_mut()
-                .entry(stage)
-                .get_build_settings()
-                .auto_insert_apply_deferred
-            {
+            let schedule = self
+                .get_schedule(stage)
+                .ok_or(ScheduleGraphError::Missing {
+                    schedule: stage.intern(),
+                })?;
+            if !schedule.get_build_settings().auto_insert_apply_deferred {
                 return Err(PluginError::ScheduleCompatibility { schedule: stage });
             }
         }
@@ -1078,13 +1114,15 @@ impl App {
     }
 
     fn run_schedule(&mut self, schedule: impl ScheduleLabel) -> Result<(), RuntimeFault> {
-        self.with_runtime_schedule(schedule, execute_runtime_schedule)
+        self.with_runtime_schedule(schedule, |app, schedule| {
+            execute_runtime_schedule(&mut app.world, schedule)
+        })
     }
 
     fn with_runtime_schedule(
         &mut self,
         schedule: impl ScheduleLabel,
-        run: impl FnOnce(&mut World, &mut Schedule) -> Result<(), RuntimeFault>,
+        run: impl FnOnce(&mut Self, &mut Schedule) -> Result<(), RuntimeFault>,
     ) -> Result<(), RuntimeFault> {
         self.check_health()?;
         let label = schedule.intern();
@@ -1093,31 +1131,36 @@ impl App {
         }
         let lifecycle = (is_built_in_schedule(label) || self.is_state_schedule(label))
             .then(|| self.schedule_execution.get(&label))
-            .flatten();
+            .flatten()
+            .cloned();
         let _scope = self.reporter.scope();
-        let reporter = &self.reporter;
-        let validators = &self.validators;
-        let generation = self.generation;
-        let result = self.world.try_schedule_scope(label, |world, schedule| {
-            let _permit = lifecycle.map(execution::ScheduleExecution::enter_lifecycle);
-            initialize_runtime_schedule(world, schedule, label)?;
-            if let Some(fault) = reporter.fault() {
-                return Err(fault);
-            }
-            for (_, validate) in validators {
-                validate(world, generation)?;
-            }
-            run(world, schedule)
-        });
-        match result {
-            Ok(Err(fault)) => return Err(self.reporter.record(fault)),
-            Err(_) if is_built_in_schedule(label) => {
+        let Some(schedule) = self
+            .world
+            .get_resource_mut::<Schedules>()
+            .and_then(|mut schedules| schedules.remove_temporarily(label))
+        else {
+            if is_built_in_schedule(label) {
                 return Err(self.reporter.record(RuntimeFault::app(
                     PluginError::from(ScheduleGraphError::Missing { schedule: label }).into(),
                 )));
             }
-            _ => {}
-        }
+            return self.check_health();
+        };
+        let mut scope = RuntimeScheduleScope {
+            app: self,
+            schedule: None,
+        };
+        let result = (|| {
+            let _permit = lifecycle
+                .as_ref()
+                .map(execution::ScheduleExecution::enter_lifecycle);
+            let schedule = scope.schedule.insert(schedule);
+            initialize_runtime_schedule(&mut scope.app.world, schedule, label)?;
+            scope.app.check_health()?;
+            run(scope.app, schedule)
+        })();
+        drop(scope);
+        result.map_err(|fault| self.reporter.record(fault))?;
         self.check_health()
     }
 
@@ -1130,20 +1173,25 @@ impl App {
             .map_err(|fault| AppRunError::managed_runtime_fault(&fault))?;
         let started_at = Instant::now();
         let mut time = time::FrameTime::plan(&self.world, delta, drive)?;
-        time.start(&mut self.world, started_at);
+        let resuming = matches!(drive, FrameDrive::ResumeFixed { .. });
+        if !resuming {
+            time.start(&mut self.world, started_at);
+        }
         #[cfg(feature = "profiling")]
         let _profile = profiling::frame_span(&self.world).entered();
-        let status = if matches!(drive, FrameDrive::Exact { .. }) {
+        let status = if resuming {
+            self.run_fixed_ticks(&mut time, false)?
+        } else if matches!(drive, FrameDrive::Exact { .. }) {
             if let Err(error) = self.frame_schedule(FrameIntent) {
                 let _ = time.settle(&mut self.world);
                 return Err(error);
             }
-            self.run_fixed_ticks(&mut time)?
+            self.run_fixed_ticks(&mut time, true)?
         } else {
             let mut status = RuntimeFrameStatus::default();
             for stage in CoreStage::ALL {
                 if stage == CoreStage::FixedUpdate {
-                    status = self.run_fixed_ticks(&mut time)?;
+                    status = self.run_fixed_ticks(&mut time, true)?;
                 } else if !time.paused || stage.runs_while_paused() {
                     self.frame_schedule(stage)?;
                     if stage == CoreStage::PreUpdate {
@@ -1166,9 +1214,10 @@ impl App {
     fn run_fixed_ticks(
         &mut self,
         time: &mut time::FrameTime,
+        transition_frame: bool,
     ) -> Result<RuntimeFrameStatus, AppRunError> {
         let result = (|| {
-            if !time.paused {
+            if transition_frame && !time.paused {
                 self.frame_schedule(StateTransition)?;
                 self.transition_states(StateCadence::Frame)?;
             }
@@ -1189,22 +1238,18 @@ impl App {
     }
 
     fn run_fixed_tick(&mut self, time: &mut time::FrameTime) -> Result<(), AppRunError> {
-        // Validate a changed or removed simulation schedule before publishing a new tick.
-        if self
-            .get_schedule(CoreStage::FixedUpdate)
-            .is_none_or(Schedule::is_changed)
-        {
-            self.with_runtime_schedule(CoreStage::FixedUpdate, |_, _| Ok(()))
-                .map_err(|fault| AppRunError::managed_runtime_fault(&fault))?;
-        }
-        self.with_runtime_schedule(FixedPreStep, |world, schedule| {
-            time.advance_fixed(world)
-                .map_err(|error| RuntimeFault::app(error.into()))?;
-            execute_runtime_schedule(world, schedule)
+        // Hold the validated schedule before publishing the clock and across tick hooks.
+        self.with_runtime_schedule(CoreStage::FixedUpdate, |app, fixed_update| {
+            app.with_runtime_schedule(FixedPreStep, |app, schedule| {
+                time.advance_fixed(&mut app.world)
+                    .map_err(|error| RuntimeFault::app(error.into()))?;
+                execute_runtime_schedule(&mut app.world, schedule)
+            })?;
+            app.transition_states(StateCadence::Fixed)
+                .map_err(RuntimeFault::app)?;
+            execute_runtime_schedule(&mut app.world, fixed_update)
         })
         .map_err(|fault| AppRunError::managed_runtime_fault(&fault))?;
-        self.transition_states(StateCadence::Fixed)?;
-        self.frame_schedule(CoreStage::FixedUpdate)?;
         if !self.fixed_message_types.is_empty() {
             self.frame_schedule(FixedMessageCleanup)?;
         }

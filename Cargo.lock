@@ -2839,6 +2839,7 @@ dependencies = [
  "objc2-core-haptics",
  "objc2-foundation 0.3.2",
  "objc2-game-controller",
+ "postcard",
  "ron",
  "serde",
  "serde_json",

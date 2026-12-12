@@ -4,7 +4,7 @@ use nara_app::{
 };
 use nara_ecs::{IntoScheduleConfigs, Res, ResMut, World, error::BevyError};
 
-use crate::{ActionState, INPUT_PLUGIN_ID};
+use crate::{ActionBuffer, ActionState, INPUT_PLUGIN_ID};
 
 use super::{
     FixedActionState, FixedInputReplay, FixedInputReplayPlugin, Mode, RecordedActions,
@@ -34,8 +34,7 @@ impl FixedInputReplay {
         self.mode = Mode::Recording {
             log,
             observe,
-            preceding_empty_frames: Vec::new(),
-            empty_frame_count: 0,
+            empty_frames: Default::default(),
         };
         self.error = None;
         self.causal_divergence = None;
@@ -51,7 +50,8 @@ impl FixedInputReplay {
     }
 
     /// Validates the log before replacing the current replay session. The caller drives frame
-    /// boundaries. [`super::run_app_replay`] drives the recorded boundaries automatically.
+    /// boundaries and this session verifies the fixed clock and observations. Use
+    /// [`super::run_app_replay`] to reproduce the recorded display cadence as well.
     pub fn start_playback(
         &mut self,
         log: ReplayLog,
@@ -83,13 +83,39 @@ impl FixedInputReplay {
     /// Returns to live mode and immediately clears the supplied fixed input snapshot.
     /// Pass the [`FixedActionState`] resource from the same world as this replay resource.
     pub fn stop(&mut self, input: &mut FixedActionState) {
-        if matches!(self.mode, Mode::Playing { .. } | Mode::Reproducing { .. }) {
-            self.clear_buffer = true;
-        }
-        self.mode = Mode::Live;
+        self.return_to_live();
+        *input = FixedActionState::default();
+    }
+
+    fn return_to_live(&mut self) -> Mode {
+        let previous = std::mem::take(&mut self.mode);
+        self.clear_buffer |= matches!(previous, Mode::Playing { .. } | Mode::Reproducing { .. });
         self.error = None;
         self.causal_divergence = None;
-        *input = FixedActionState::default();
+        previous
+    }
+
+    pub(super) fn finish_reproduction(
+        world: &mut World,
+    ) -> Option<(ReplayLog, usize, Option<ReplayError>)> {
+        world
+            .try_resource_scope(|world, mut replay: nara_ecs::Mut<Self>| {
+                let error = replay.error;
+                let previous = replay.return_to_live();
+                if let Some(mut input) = world.get_resource_mut::<FixedActionState>() {
+                    *input = FixedActionState::default();
+                }
+                if let Some(mut buffer) = world.get_resource_mut::<ActionBuffer>()
+                    && replay.take_clear_buffer()
+                {
+                    buffer.clear();
+                }
+                let Mode::Reproducing { log, cursor, .. } = previous else {
+                    return None;
+                };
+                Some((log, cursor, error))
+            })
+            .flatten()
     }
 
     pub(crate) fn take_clear_buffer(&mut self) -> bool {
@@ -164,21 +190,18 @@ fn record_empty_frame(
     if status.fixed_steps != 0 || replay.error.is_some() {
         return Ok(());
     }
-    let Mode::Recording {
-        preceding_empty_frames,
-        empty_frame_count,
-        ..
-    } = &mut replay.mode
+    let (Mode::Recording { empty_frames, .. } | Mode::Reproducing { empty_frames, .. }) =
+        &mut replay.mode
     else {
         return Ok(());
     };
-    if *empty_frame_count == ReplayLog::MAX_EMPTY_FRAMES {
+    if empty_frames.total == ReplayLog::MAX_EMPTY_FRAMES {
         return Err(replay.fail(ReplayError::RecordingLimitExceeded {
             tick: status.fixed_tick.saturating_add(1),
         }));
     }
-    *empty_frame_count += 1;
-    preceding_empty_frames.push(if status.simulation_paused {
+    empty_frames.total += 1;
+    empty_frames.preceding.push(if status.simulation_paused {
         ReplayEmptyFrame::Paused
     } else {
         ReplayEmptyFrame::Active
@@ -211,19 +234,16 @@ fn verify(world: &mut World) -> Result<(), BevyError> {
         }
         match &mut replay.mode {
             Mode::Recording {
-                log,
-                preceding_empty_frames,
-                ..
+                log, empty_frames, ..
             } => {
                 let actions = world.resource::<FixedActionState>().0.recorded();
-                let continuation = time.steps_this_frame() > 1 && !log.ticks.is_empty();
                 log.push_tick_in_frame(
                     tick,
                     time.delta(),
                     actions,
                     actual,
-                    continuation,
-                    std::mem::take(preceding_empty_frames),
+                    time.steps_this_frame() > 1,
+                    std::mem::take(&mut empty_frames.preceding),
                 )
                 .map_err(|error| replay.fail(error))?;
             }
@@ -237,7 +257,7 @@ fn verify(world: &mut World) -> Result<(), BevyError> {
                     digest: actual.digest,
                     sample: actual.sample,
                     actions: RecordedActions::default(),
-                    same_frame_continuation: entry.same_frame_continuation,
+                    same_frame_continuation: time.steps_this_frame() > 1,
                     preceding_empty_frames: Vec::new(),
                 };
                 if let Some(difference) = bit_exact_difference(entry, &output) {
@@ -255,12 +275,19 @@ fn verify(world: &mut World) -> Result<(), BevyError> {
                 }
                 *cursor += 1;
             }
-            Mode::Reproducing { log, cursor, .. } => {
+            Mode::Reproducing {
+                log,
+                cursor,
+                empty_frames,
+                ..
+            } => {
                 let Some(entry) = log.ticks.get_mut(*cursor) else {
                     return Ok(());
                 };
                 entry.digest = actual.digest;
                 entry.sample = actual.sample;
+                entry.same_frame_continuation = time.steps_this_frame() > 1;
+                entry.preceding_empty_frames = std::mem::take(&mut empty_frames.preceding);
                 *cursor += 1;
             }
             Mode::Live => {}

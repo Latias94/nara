@@ -140,6 +140,28 @@ impl RecordedTick {
     }
 }
 
+#[cfg(feature = "serde")]
+impl serde::Serialize for RecordedTick {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct;
+
+        let include_empty_frames =
+            !serializer.is_human_readable() || !self.preceding_empty_frames.is_empty();
+        let mut tick =
+            serializer.serialize_struct("RecordedTick", 6 + usize::from(include_empty_frames))?;
+        tick.serialize_field("tick", &self.tick)?;
+        tick.serialize_field("delta", &self.delta)?;
+        tick.serialize_field("digest", &self.digest)?;
+        tick.serialize_field("sample", &self.sample)?;
+        tick.serialize_field("actions", &self.actions)?;
+        tick.serialize_field("same_frame_continuation", &self.same_frame_continuation)?;
+        if include_empty_frames {
+            tick.serialize_field("preceding_empty_frames", &self.preceding_empty_frames)?;
+        }
+        tick.end()
+    }
+}
+
 impl ReplayLog {
     /// Maximum number of ticks in one recording or playback session.
     pub const MAX_TICKS: usize = 1_000_000;
@@ -153,6 +175,21 @@ impl ReplayLog {
     #[must_use]
     pub fn ticks(&self) -> &[RecordedTick] {
         &self.ticks
+    }
+
+    /// Copies the suffix beginning at `tick`, with its original metadata and frame boundaries.
+    /// The first tick's [`RecordedTick::same_frame_continuation`] marks a suffix that must be
+    /// resumed from an in-progress display frame at the preceding tick.
+    pub fn slice_from_tick(&self, tick: u64) -> Result<Self, ReplayError> {
+        self.validate()?;
+        let index = self
+            .ticks
+            .binary_search_by_key(&tick, |entry| entry.tick)
+            .map_err(|_| ReplayError::TickNotRecorded { tick })?;
+        Ok(Self {
+            ticks: self.ticks[index..].to_vec(),
+            metadata: self.metadata.clone(),
+        })
     }
 
     #[must_use]
@@ -204,7 +241,7 @@ impl ReplayLog {
             || !actions.is_valid()
             || previous.is_some_and(|previous| previous.tick.checked_add(1) != Some(tick))
             || same_frame_continuation
-                && !valid_continuation(previous, delta, &preceding_empty_frames)
+                && !valid_continuation(previous, tick, delta, &preceding_empty_frames)
         {
             return Err(ReplayError::InvalidLog);
         }
@@ -248,7 +285,12 @@ impl ReplayLog {
             if tick.tick == 0
                 || tick.delta.is_zero()
                 || tick.same_frame_continuation
-                    && !valid_continuation(previous, tick.delta, &tick.preceding_empty_frames)
+                    && !valid_continuation(
+                        previous,
+                        tick.tick,
+                        tick.delta,
+                        &tick.preceding_empty_frames,
+                    )
                 || !tick.actions.is_valid()
                 || tick
                     .sample
@@ -265,8 +307,11 @@ impl ReplayLog {
 
 fn valid_continuation(
     previous: Option<&RecordedTick>,
+    tick: u64,
     delta: Duration,
     preceding_empty_frames: &[ReplayEmptyFrame],
 ) -> bool {
-    preceding_empty_frames.is_empty() && previous.is_some_and(|previous| previous.delta == delta)
+    preceding_empty_frames.is_empty()
+        && tick > 1
+        && previous.is_none_or(|previous| previous.delta == delta)
 }
