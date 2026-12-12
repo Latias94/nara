@@ -18,6 +18,9 @@ pub enum SuffixClassification<'a> {
         suffix: &'static str,
         reason: &'static str,
     },
+    UnsupportedDiscovery {
+        suffix: &'static str,
+    },
 }
 
 impl SuffixClassification<'_> {
@@ -25,7 +28,9 @@ impl SuffixClassification<'_> {
     pub const fn suffix(&self) -> &str {
         match self {
             Self::Importer { suffix, .. } => suffix,
-            Self::RequiresExplicitMeta { suffix, .. } => suffix,
+            Self::RequiresExplicitMeta { suffix, .. } | Self::UnsupportedDiscovery { suffix } => {
+                suffix
+            }
         }
     }
 }
@@ -63,7 +68,7 @@ enum SuffixRule {
         suffix: &'static str,
         reason: &'static str,
     },
-    CookOnly(&'static [&'static str]),
+    Explicit(&'static [&'static str]),
 }
 
 macro_rules! suffix_table {
@@ -72,7 +77,7 @@ macro_rules! suffix_table {
             $($id:ident = $name:literal, $extensions:ident = $suffixes:expr, $product:expr, $policy:ident;)*
         }
         ambiguous { $($suffix:literal => $reason:literal,)* }
-        cook_only $cook_only:expr
+        explicit $explicit:expr
     ) => {
         $(
             pub const $id: &str = $name;
@@ -87,7 +92,7 @@ macro_rules! suffix_table {
                 raw_policy: RawPolicy::$policy,
             },)*
             $(SuffixRule::Ambiguous { suffix: $suffix, reason: $reason },)*
-            SuffixRule::CookOnly($cook_only),
+            SuffixRule::Explicit($explicit),
         ];
     };
 }
@@ -98,24 +103,24 @@ suffix_table! {
     importers {
         IMAGE_IMPORTER = "nara.image", IMAGE_EXTENSIONS = &["png", "ktx2"], Direct(Image), RequireCooked;
         AUDIO_IMPORTER = "nara.audio", AUDIO_EXTENSIONS = &["ogg", "opus", "wav"], Direct(Audio), Inherit;
-        AUDIO_MIX_IMPORTER = "nara.audio-mix", AUDIO_MIX_EXTENSIONS = &["audiomix.ron"], Imported(AudioMix), Inherit;
+        AUDIO_MIX_IMPORTER = "nara.audio-mix", AUDIO_MIX_EXTENSIONS = &["audiomix.ron"], Imported(AudioMix), RequireCooked;
         FONT_IMPORTER = "nara.font", FONT_EXTENSIONS = &["ttf", "otf", "ttc"], Direct(Font), Inherit;
-        SCENE_IMPORTER = "nara.scene", SCENE_EXTENSIONS = &["scene.ron"], Direct(Scene), Inherit;
+        SCENE_IMPORTER = "nara.scene", SCENE_EXTENSIONS = &["scene.ron"], Direct(Scene), RequireCooked;
         BAKED_SCENE_IMPORTER = "nara.baked-scene", BAKED_SCENE_EXTENSIONS = &["nscn"], Imported(Scene), RequireCooked;
-        PREFAB_IMPORTER = "nara.prefab", PREFAB_EXTENSIONS = &["prefab.ron"], Direct(Prefab), Inherit;
+        PREFAB_IMPORTER = "nara.prefab", PREFAB_EXTENSIONS = &["prefab.ron"], Direct(Prefab), RequireCooked;
         MODEL_IMPORTER = "nara.baozi", MODEL_EXTENSIONS = &["glb", "gltf", "obj", "ply", "stl"], Imported(Model), Inherit;
-        MATERIAL_IMPORTER = "nara.material", MATERIAL_EXTENSIONS = &["mat2d.ron"], Direct(Material), Inherit;
-        MATERIAL_3D_IMPORTER = "nara.material-3d", MATERIAL_3D_EXTENSIONS = &["mat3d.ron"], Imported(Material3d), Inherit;
-        TILESET_IMPORTER = "nara.tileset", TILESET_EXTENSIONS = &["tileset.ron"], Direct(TileSet), Inherit;
-        MESH_2D_IMPORTER = "nara.mesh2d", MESH_2D_EXTENSIONS = &["mesh2d.ron"], Imported(Mesh2d), Inherit;
-        SPRITE_ANIMATION_IMPORTER = "nara.sprite-animation", SPRITE_ANIMATION_EXTENSIONS = &["flipbook.ron"], Direct(SpriteAnimation), Inherit;
-        PROPERTY_ANIMATION_IMPORTER = "nara.property-animation", PROPERTY_ANIMATION_EXTENSIONS = &["anim.ron"], Direct(PropertyAnimation), Inherit;
-        ANIMATION_GRAPH_IMPORTER = "nara.animation-graph", ANIMATION_GRAPH_EXTENSIONS = &["animgraph.ron"], Direct(AnimationGraph), Inherit;
-        TIMELINE_IMPORTER = "nara.timeline", TIMELINE_EXTENSIONS = &["timeline.ron"], Imported(Timeline), Inherit;
-        LOCALIZATION_IMPORTER = "nara.localization", LOCALIZATION_EXTENSIONS = &["loc.ron"], Imported(LocalizationCatalog), Inherit;
-        DATA_TABLE_IMPORTER = "nara.data-table", DATA_TABLE_EXTENSIONS = &["table.ron"], Imported(DataTable), Inherit;
-        NAV_MESH_IMPORTER = "nara.nav-mesh", NAV_MESH_EXTENSIONS = &["nav.ron"], Imported(NavMesh), Inherit;
-        HEIGHTFIELD_IMPORTER = "nara.heightfield", HEIGHTFIELD_EXTENSIONS = &["heightfield.ron"], Imported(Heightfield), Inherit;
+        MATERIAL_IMPORTER = "nara.material", MATERIAL_EXTENSIONS = &["mat2d.ron"], Direct(Material), RequireCooked;
+        MATERIAL_3D_IMPORTER = "nara.material-3d", MATERIAL_3D_EXTENSIONS = &["mat3d.ron"], Imported(Material3d), RequireCooked;
+        TILESET_IMPORTER = "nara.tileset", TILESET_EXTENSIONS = &["tileset.ron"], Direct(TileSet), RequireCooked;
+        MESH_2D_IMPORTER = "nara.mesh2d", MESH_2D_EXTENSIONS = &["mesh2d.ron"], Imported(Mesh2d), RequireCooked;
+        SPRITE_ANIMATION_IMPORTER = "nara.sprite-animation", SPRITE_ANIMATION_EXTENSIONS = &["flipbook.ron"], Direct(SpriteAnimation), RequireCooked;
+        PROPERTY_ANIMATION_IMPORTER = "nara.property-animation", PROPERTY_ANIMATION_EXTENSIONS = &["anim.ron"], Direct(PropertyAnimation), RequireCooked;
+        ANIMATION_GRAPH_IMPORTER = "nara.animation-graph", ANIMATION_GRAPH_EXTENSIONS = &["animgraph.ron"], Direct(AnimationGraph), RequireCooked;
+        TIMELINE_IMPORTER = "nara.timeline", TIMELINE_EXTENSIONS = &["timeline.ron"], Imported(Timeline), RequireCooked;
+        LOCALIZATION_IMPORTER = "nara.localization", LOCALIZATION_EXTENSIONS = &["loc.ron"], Imported(LocalizationCatalog), RequireCooked;
+        DATA_TABLE_IMPORTER = "nara.data-table", DATA_TABLE_EXTENSIONS = &["table.ron"], Imported(DataTable), RequireCooked;
+        NAV_MESH_IMPORTER = "nara.nav-mesh", NAV_MESH_EXTENSIONS = &["nav.ron"], Imported(NavMesh), RequireCooked;
+        HEIGHTFIELD_IMPORTER = "nara.heightfield", HEIGHTFIELD_EXTENSIONS = &["heightfield.ron"], Imported(Heightfield), RequireCooked;
         SHADER_IMPORTER = "nara.shader", SHADER_EXTENSIONS = &["2d.wgsl"], Direct(Shader), Inherit;
         WESL_SHADER_IMPORTER = "nara.shader-wesl", WESL_SHADER_EXTENSIONS = &["2d.wesl"], Imported(Shader), Inherit;
         SHADER_3D_IMPORTER = "nara.shader-3d", SHADER_3D_EXTENSIONS = &["3d.wesl", "3d.wgsl"], Imported(Material3dShader), Inherit;
@@ -130,7 +135,8 @@ suffix_table! {
         "po" => "PO catalogs require an explicit import policy",
         "csv" => "CSV files can contain data tables, localization catalogs, or raw data",
     }
-    cook_only &["ron", "meta"]
+    explicit &["ron", "meta", "jpg", "jpeg", "webp", "hdr", "exr", "mp3", "flac",
+        "fbx", "blend", "psd", "aseprite"]
 }
 
 /// Returns the most specific built-in authoring rule, ignoring ASCII case.
@@ -152,6 +158,9 @@ pub fn classify_authoring_suffix(path: &AssetSourcePath) -> Option<SuffixClassif
             SuffixRule::Ambiguous { suffix, reason } if suffix.eq_ignore_ascii_case(candidate) => {
                 Some(SuffixClassification::RequiresExplicitMeta { suffix, reason })
             }
+            SuffixRule::Explicit(suffixes) => Some(SuffixClassification::UnsupportedDiscovery {
+                suffix: matching_suffix(suffixes, candidate)?,
+            }),
             _ => None,
         })
     })
@@ -185,18 +194,18 @@ pub fn authoring_importer_primary_kind(importer: &str) -> Option<NpakEntryKind> 
 #[must_use]
 pub fn requires_cooked_importer(path: &AssetSourcePath) -> bool {
     dot_suffixes(path.as_str()).any(|candidate| {
-        RULES.iter().any(|rule| {
-            let suffixes = match rule {
-                SuffixRule::Importer {
+        candidate.eq_ignore_ascii_case("meta")
+            || RULES.iter().any(|rule| {
+                let SuffixRule::Importer {
                     suffixes,
                     raw_policy: RawPolicy::RequireCooked,
                     ..
-                }
-                | SuffixRule::CookOnly(suffixes) => suffixes,
-                _ => return false,
-            };
-            matching_suffix(suffixes, candidate).is_some()
-        })
+                } = rule
+                else {
+                    return false;
+                };
+                matching_suffix(suffixes, candidate).is_some()
+            })
     })
 }
 

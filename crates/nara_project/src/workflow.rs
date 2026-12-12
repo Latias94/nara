@@ -6,7 +6,7 @@ pub mod delivery;
 pub mod diagnostics;
 pub mod inspect;
 #[cfg(feature = "delivery")]
-mod preview;
+pub mod preview;
 #[cfg(feature = "delivery")]
 pub use inspect::bake_lighting;
 #[cfg(feature = "replay")]
@@ -14,7 +14,7 @@ pub mod mcp;
 #[cfg(feature = "replay")]
 pub mod replay;
 mod schema;
-#[cfg(feature = "delivery")]
+#[cfg(feature = "replay")]
 pub mod shot;
 mod starter;
 mod tabular;

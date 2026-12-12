@@ -573,7 +573,8 @@ impl ImporterRegistry {
             SuffixClassification::Importer {
                 suffix, importer, ..
             } => Some((suffix, importer)),
-            SuffixClassification::RequiresExplicitMeta { .. } => None,
+            SuffixClassification::RequiresExplicitMeta { .. }
+            | SuffixClassification::UnsupportedDiscovery { .. } => None,
         }
     }
 

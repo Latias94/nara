@@ -1,33 +1,39 @@
 //! Typed, game-owned checkpoint slots for desktop and the browser.
 //!
-//! Insert a [`ManagedSaveSlot<T>`](ManagedSaveSlot) into the ECS world with `new(config)`. Call
-//! `poll(real_time.delta)` in `CoreStage::TaskUpdate` so recovery continues while gameplay is
-//! paused. Read the most recent verified `snapshot()` and submit a complete snapshot with
-//! `checkpoint(value)` when gameplay reaches a checkpoint. Use `status()` to gate startup and
-//! display storage notices. Desktop checkpoints can complete during the call. Browser writes are
-//! acknowledged after `poll` observes their transaction receipts.
+//! Install [`SavePlugin`] with the save schema types your game uses. Open named slots in each
+//! [`SaveManager<T>`] resource. The plugin polls storage during `CoreStage::TaskUpdate`, including
+//! while gameplay is paused. Read the latest verified `snapshot()` and submit a complete snapshot
+//! with `checkpoint(value)`. Use `status()` for startup and `last_receipt()` for confirmation.
+//! Desktop writes can complete during the call. Browser writes complete after polling.
 //!
 //! ```
 //! # use nara_reflect::Schema;
-//! use bevy_ecs::{error::Result as EcsResult, prelude::{Res, ResMut}};
-//! use nara_app::{App, CoreStage, RealTime};
+//! use bevy_ecs::error::Result as EcsResult;
+//! use nara_app::App;
 //! use nara_save::prelude::*;
 //!
 //! fn install<T: Schema + Clone>(app: &mut App, config: SaveManagerConfig<T>) -> EcsResult {
-//!     app.insert_resource(ManagedSaveSlot::new(config)?)?;
-//!     app.add_systems(
-//!         CoreStage::TaskUpdate,
-//!         |time: Res<RealTime>, mut slot: ResMut<ManagedSaveSlot<T>>| slot.poll(time.delta),
-//!     )?;
+//!     app.add_plugin(SavePlugin::default().with_slots::<T>())?;
+//!     app.world_mut()?.resource_mut::<SaveManager<T>>().open(config)?;
 //!     Ok(())
 //! }
 //! ```
 
-use std::{sync::Arc, time::Duration};
+use std::{
+    any::TypeId,
+    collections::{BTreeMap, btree_map::Entry},
+    sync::Arc,
+    time::Duration,
+};
 
+use bevy_ecs::prelude::{Res, ResMut, Resource};
+use nara_app::{
+    App, CoreStage, Plugin, PluginCategory, PluginDeclaration, PluginError, PluginId, RealTime,
+};
 use nara_core::DocumentId;
+use nara_reflect::Schema;
 
-use crate::{SaveError, SaveSlotKey};
+use crate::{LoadedSaveSlot, SaveCommitRequest, SaveError, SaveOperationId, SaveSlotKey};
 
 #[cfg(any(unix, windows))]
 mod desktop;
@@ -66,6 +72,10 @@ impl<T: Clone> SaveMerge<T> for LastWriteWins {
     }
 }
 
+type PrepareMigration = dyn Fn(LoadedSaveSlot, SaveSlotKey, SaveOperationId) -> Result<Option<SaveCommitRequest>, SaveError>
+    + Send
+    + Sync;
+
 #[derive(Clone)]
 pub struct SaveManagerConfig<T> {
     pub project_id: DocumentId,
@@ -73,6 +83,7 @@ pub struct SaveManagerConfig<T> {
     /// How long Web startup may block on the initial snapshot. `None` waits for the load.
     pub startup_timeout: Option<Duration>,
     merge: Arc<dyn SaveMerge<T>>,
+    migration: Option<Arc<PrepareMigration>>,
 }
 
 impl<T: Clone> SaveManagerConfig<T> {
@@ -82,7 +93,110 @@ impl<T: Clone> SaveManagerConfig<T> {
             slot,
             startup_timeout: Some(Duration::from_secs(5)),
             merge: Arc::new(LastWriteWins),
+            migration: None,
         }
+    }
+}
+
+impl<T: Schema> SaveManagerConfig<T> {
+    /// Converts a verified older schema and commits it with the original snapshot as backup.
+    /// As in [`crate::SaveStore::commit_migration_async`], `Old` must match the stored version,
+    /// wire hash, and typed codec. The hook should be deterministic and free of side effects.
+    #[must_use]
+    pub fn with_migration<Old: Schema>(
+        mut self,
+        migrate: impl Fn(Old) -> Result<T, SaveError> + Send + Sync + 'static,
+    ) -> Self {
+        self.migration = Some(Arc::new(move |loaded, slot, operation| {
+            loaded.migration_request(slot, operation, &migrate)
+        }));
+        self
+    }
+}
+
+/// Multiple named checkpoint slots sharing one save schema.
+#[derive(Resource)]
+pub struct SaveManager<T> {
+    slots: BTreeMap<String, ManagedSaveSlot<T>>,
+}
+
+impl<T> Default for SaveManager<T> {
+    fn default() -> Self {
+        Self {
+            slots: BTreeMap::new(),
+        }
+    }
+}
+
+impl<T: Schema + Clone> SaveManager<T> {
+    /// Opens a new named slot with the platform backend, or returns the already open slot.
+    pub fn open(
+        &mut self,
+        config: SaveManagerConfig<T>,
+    ) -> Result<&mut ManagedSaveSlot<T>, SaveError> {
+        match self.slots.entry(config.slot.as_str().to_owned()) {
+            Entry::Occupied(entry) => Ok(entry.into_mut()),
+            Entry::Vacant(entry) => Ok(entry.insert(ManagedSaveSlot::new(config)?)),
+        }
+    }
+
+    /// Registers an explicitly constructed slot with the manager.
+    pub fn insert(&mut self, slot: ManagedSaveSlot<T>) -> Option<ManagedSaveSlot<T>> {
+        self.slots.insert(slot.key().as_str().to_owned(), slot)
+    }
+
+    pub fn get(&self, name: &str) -> Option<&ManagedSaveSlot<T>> {
+        self.slots.get(name)
+    }
+
+    pub fn get_mut(&mut self, name: &str) -> Option<&mut ManagedSaveSlot<T>> {
+        self.slots.get_mut(name)
+    }
+
+    pub fn poll(&mut self, real_delta: Duration) {
+        for slot in self.slots.values_mut() {
+            slot.poll(real_delta);
+        }
+    }
+}
+
+type InstallSlots = fn(&mut App) -> Result<(), PluginError>;
+
+/// Installs a named [`SaveManager`] and polls it with unscaled time for each configured schema.
+#[derive(Default)]
+pub struct SavePlugin {
+    schemas: BTreeMap<TypeId, InstallSlots>,
+}
+
+impl SavePlugin {
+    #[must_use]
+    pub fn with_slots<T: Schema + Clone>(mut self) -> Self {
+        self.schemas.insert(TypeId::of::<T>(), |app| {
+            app.init_resource::<SaveManager<T>>()?;
+            app.add_systems(
+                CoreStage::TaskUpdate,
+                |time: Res<RealTime>, mut manager: ResMut<SaveManager<T>>| {
+                    manager.poll(time.delta);
+                },
+            )?;
+            Ok(())
+        });
+        self
+    }
+}
+
+impl Plugin for SavePlugin {
+    fn declaration() -> &'static PluginDeclaration {
+        static DECLARATION: PluginDeclaration =
+            PluginDeclaration::new(PluginId::new("nara.save"), PluginCategory::Service);
+        &DECLARATION
+    }
+
+    fn build(&self, app: &mut App) -> Result<(), PluginError> {
+        for install in self.schemas.values() {
+            install(app)?;
+        }
+        Ok(())
     }
 }
 

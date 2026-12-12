@@ -118,6 +118,20 @@ pub fn run() -> GameResult<()> {
     if !cfg!(feature = "replay-probe") && (record.is_some() || replay_input.is_some()) {
         return Err("JSON replay requires a build with --features replay-probe".into());
     }
+    #[cfg(all(
+        feature = "source",
+        any(target_os = "linux", target_os = "macos", windows)
+    ))]
+    if archive.is_none()
+        && record.is_none()
+        && replay_input.is_none()
+        && mode.as_deref().is_none_or(|mode| mode == "--verify-window")
+    {
+        let project = std::env::current_dir()?;
+        let source =
+            nara_project::workflow::preview::mount_project_source(&project, &Default::default())?;
+        return run_window(source, None, mode.is_some());
+    }
     let archive = archive.map_or_else(default_archive, Ok)?;
     if record.is_some()
         || replay_input.is_some()

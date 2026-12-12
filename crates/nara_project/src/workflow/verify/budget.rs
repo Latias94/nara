@@ -18,7 +18,7 @@ use thiserror::Error;
 use crate::{
     BudgetLimits,
     play::{ProjectTrust, capture_stdout_with_timeout},
-    workflow::{ProjectCheckError, read_manifest_config},
+    workflow::{ProjectCheckError, read_manifest_config, shot::find_helper},
 };
 
 pub use evidence::BudgetSnapshot;
@@ -39,7 +39,7 @@ pub struct BudgetOptions {
     pub config_file: Option<PathBuf>,
     /// A JSON [`BudgetSnapshot`], snapshot series, or Chrome Trace with budget samples.
     /// Accepts at most 64 MiB, 100,000 snapshots, and 200,001 trace events.
-    /// When omitted, `VerifyOptions::helper` supplies the report via stdout and must be trusted.
+    /// When omitted, the trusted helper supplies the report via stdout.
     /// The helper runs in the project directory with `--budget --json` and optional `--scene`.
     pub report_file: Option<PathBuf>,
     /// Destination for the capture with a budget summary counter appended.
@@ -105,10 +105,10 @@ enum BudgetError {
     ReportInvalid(String),
     #[error("invalid runtime budget trace: {0}")]
     TraceInvalid(String),
-    #[error("runtime budget verification requires --budget-report or --trusted --helper")]
-    SourceMissing,
-    #[error("Pass --trusted to run the budget probe supplied via --helper.")]
+    #[error("Pass --trusted to run the budget probe, or supply --budget-report.")]
     HelperUntrusted,
+    #[error("{}", .0.message)]
+    HelperMissing(Box<Diagnostic>),
     #[error("could not run budget probe: {0}")]
     HelperIo(#[source] io::Error),
     #[error("budget probe exited with {status}{detail}")]
@@ -130,9 +130,8 @@ impl BudgetError {
             Self::ReportRead(_) => "nara.verify.budget_report_read",
             Self::ReportInvalid(_) => "nara.verify.budget_report_invalid",
             Self::TraceInvalid(_) => "nara.verify.budget_trace_invalid",
-            Self::SourceMissing => "nara.verify.budget_source_missing",
             Self::HelperUntrusted => "nara.verify.helper_untrusted",
-            Self::HelperIo(_) => "nara.verify.budget_helper_io",
+            Self::HelperMissing(_) | Self::HelperIo(_) => "nara.verify.budget_helper_io",
             Self::HelperFailed { .. } => "nara.verify.budget_helper_failed",
             Self::HelperTimeout => "nara.verify.budget_helper_timeout",
             Self::Interrupted => "nara.verify.interrupted",
@@ -144,17 +143,43 @@ impl BudgetError {
     }
 }
 
-pub(super) fn prepare_trace(
+enum EvidenceSource<'a> {
+    Report(&'a Path),
+    Probe(PathBuf),
+}
+
+impl EvidenceSource<'_> {
+    fn path(&self) -> &Path {
+        match self {
+            Self::Report(path) => path,
+            Self::Probe(path) => path,
+        }
+    }
+}
+
+pub(super) struct BudgetInputs<'a> {
+    source: Result<EvidenceSource<'a>, BudgetError>,
+    trace: io::Result<Option<TraceDestination>>,
+}
+
+pub(super) fn prepare_inputs<'a>(
     project: &Path,
-    options: &VerifyOptions,
+    options: &'a VerifyOptions,
     replay_log: Option<&Path>,
-) -> io::Result<Option<TraceDestination>> {
-    let Some(budget) = &options.budget else {
-        return Ok(None);
+) -> Option<BudgetInputs<'a>> {
+    let budget = options.budget.as_ref()?;
+    let source = if let Some(path) = &budget.report_file {
+        Ok(EvidenceSource::Report(path))
+    } else if options.trust == ProjectTrust::Trusted {
+        find_helper(options.helper.as_deref())
+            .map(EvidenceSource::Probe)
+            .map_err(BudgetError::HelperMissing)
+    } else {
+        Err(BudgetError::HelperUntrusted)
     };
     let manifest = project.join("nara.toml");
     let archive = project.join(".nara/game.npak");
-    budget
+    let trace = budget
         .trace_out
         .as_deref()
         .map(|path| {
@@ -164,7 +189,7 @@ pub(super) fn prepare_trace(
                 [
                     Some(manifest.as_path()),
                     budget.config_file.as_deref(),
-                    budget.report_file.as_deref(),
+                    source.as_ref().ok().map(EvidenceSource::path),
                     options.helper.as_deref(),
                     replay_log,
                 ]
@@ -172,13 +197,14 @@ pub(super) fn prepare_trace(
                 .flatten(),
             )
         })
-        .transpose()
+        .transpose();
+    Some(BudgetInputs { source, trace })
 }
 
 pub(super) fn run(
     project: &Path,
     options: &VerifyOptions,
-    trace: io::Result<Option<TraceDestination>>,
+    inputs: BudgetInputs<'_>,
     report: &mut VerifyReport,
     stop: &mut impl FnMut() -> bool,
     output: &mut impl FnMut(OutputLine),
@@ -212,7 +238,7 @@ pub(super) fn run(
             return;
         }
     };
-    let trace = match trace {
+    let trace = match inputs.trace {
         Ok(trace) => trace,
         Err(error) => {
             report.tool_failure(
@@ -221,10 +247,15 @@ pub(super) fn run(
             return;
         }
     };
+    let source = match inputs.source {
+        Ok(source) => source,
+        Err(error) => {
+            report.tool_failure(error.diagnostic(options.helper.as_deref()));
+            return;
+        }
+    };
     let scene = if let Some(manifest) = &manifest
-        && budget.report_file.is_none()
-        && options.helper.is_some()
-        && options.trust == ProjectTrust::Trusted
+        && matches!(source, EvidenceSource::Probe(_))
     {
         let mut diagnostics = Vec::new();
         let selection = crate::workflow::inspect::resolve_shot_scene(
@@ -250,13 +281,19 @@ pub(super) fn run(
     } else {
         None
     };
-    let mut evidence = match load_evidence(project, budget, options, scene, stop, output) {
+    let bytes = match &source {
+        EvidenceSource::Report(path) => {
+            read_limited(path, MAX_REPORT_BYTES).map_err(BudgetError::ReportRead)
+        }
+        EvidenceSource::Probe(helper) => run_probe(project, helper, scene, stop, output),
+    };
+    let mut evidence = match bytes.and_then(BudgetEvidence::parse) {
         Ok(evidence) => evidence,
         Err(error) => {
             let path = if matches!(error, BudgetError::Interrupted) {
                 None
             } else {
-                budget.report_file.as_deref().or(options.helper.as_deref())
+                Some(source.path())
             };
             report.tool_failure(error.diagnostic(path));
             return;
@@ -309,6 +346,13 @@ impl BudgetLimits {
             max_frame_p95_ms: overrides.max_frame_p95_ms.or(self.max_frame_p95_ms),
             max_entities: overrides.max_entities.or(self.max_entities),
             max_resident_assets: overrides.max_resident_assets.or(self.max_resident_assets),
+            max_assets: overrides.max_assets.or(self.max_assets),
+            max_source_bytes: overrides.max_source_bytes.or(self.max_source_bytes),
+            max_archive_bytes: overrides.max_archive_bytes.or(self.max_archive_bytes),
+            max_cooked_products: overrides.max_cooked_products.or(self.max_cooked_products),
+            max_draw_calls: overrides.max_draw_calls.or(self.max_draw_calls),
+            max_frame_ms: overrides.max_frame_ms.or(self.max_frame_ms),
+            baseline_draw_calls: overrides.baseline_draw_calls.or(self.baseline_draw_calls),
         }
     }
 }
@@ -332,7 +376,12 @@ fn resolve_limits(
             )));
         }
     }
-    if limits == BudgetLimits::default() {
+    if limits.max_vram_mb.is_none()
+        && limits.max_steady_gpu_allocs.is_none()
+        && limits.max_frame_p95_ms.is_none()
+        && limits.max_entities.is_none()
+        && limits.max_resident_assets.is_none()
+    {
         return Err(BudgetError::NoLimits);
     }
     Ok(limits)
@@ -357,37 +406,13 @@ fn read_limits(path: &Path) -> Result<BudgetLimits, BudgetError> {
     }
 }
 
-fn load_evidence(
-    project: &Path,
-    budget: &BudgetOptions,
-    options: &VerifyOptions,
-    scene: Option<AssetId>,
-    stop: &mut impl FnMut() -> bool,
-    output: &mut impl FnMut(OutputLine),
-) -> Result<BudgetEvidence, BudgetError> {
-    let bytes = if let Some(path) = &budget.report_file {
-        read_limited(path, MAX_REPORT_BYTES).map_err(BudgetError::ReportRead)?
-    } else {
-        run_probe(project, options, scene, stop, output)?
-    };
-    BudgetEvidence::parse(bytes)
-}
-
 fn run_probe(
     project: &Path,
-    options: &VerifyOptions,
+    helper: &Path,
     scene: Option<AssetId>,
     stop: &mut impl FnMut() -> bool,
     output: &mut impl FnMut(OutputLine),
 ) -> Result<Vec<u8>, BudgetError> {
-    let helper = options
-        .helper
-        .as_deref()
-        .ok_or(BudgetError::SourceMissing)?;
-    if options.trust != ProjectTrust::Trusted {
-        return Err(BudgetError::HelperUntrusted);
-    }
-    let helper = helper.canonicalize().map_err(BudgetError::HelperIo)?;
     let project = path::absolute(project).map_err(BudgetError::HelperIo)?;
     let mut arguments: Vec<OsString> = vec!["--budget".into(), "--json".into()];
     if let Some(scene) = scene {
@@ -396,7 +421,7 @@ fn run_probe(
 
     let capture = capture_stdout_with_timeout(
         &project,
-        &helper,
+        helper,
         &arguments,
         MAX_REPORT_BYTES,
         PROBE_TIMEOUT,

@@ -33,9 +33,9 @@ use thiserror::Error;
 use self::assets::Cooker;
 use self::freshness::CookInputs;
 use super::{
-    CargoPackage, ProjectCheckError, SCHEMA_BINARY, SchemaCacheError, read_manifest_config,
-    read_schema_cache,
-    schema::{produce_schema, read_at, refresh_at, scene_schemas},
+    CargoPackage, ProjectCheckError, SCHEMA_BINARY, SCHEMA_CACHE_PATH, SchemaCacheError,
+    read_manifest_config, read_schema_cache,
+    schema::{produce_schema, read_at, scene_schemas},
 };
 use crate::{
     BitmaskLabelError, DeliveryAsset, ProjectDelivery, ProjectManifest,
@@ -73,7 +73,14 @@ struct CookPolicy {
     trust: ProjectTrust,
     scan: AssetScanMode,
     use_import_cache: bool,
-    publish_schema: bool,
+    schema_publication: SchemaPublication,
+}
+
+#[derive(Clone, Copy)]
+enum SchemaPublication {
+    None,
+    Delivery,
+    DeliveryAndAuthoring,
 }
 
 impl From<ProjectTrust> for CookPolicy {
@@ -86,7 +93,7 @@ impl From<ProjectTrust> for CookPolicy {
             trust,
             scan,
             use_import_cache: true,
-            publish_schema: true,
+            schema_publication: SchemaPublication::DeliveryAndAuthoring,
         }
     }
 }
@@ -184,6 +191,16 @@ pub enum DeliveryError {
         path: String,
         component: String,
         version: u32,
+    },
+    #[error(
+        "could not cook asset {id} at {path}: {source}. Verify that nara_schema registers '{component}' and rerun Cook or Export with --trusted"
+    )]
+    MissingPrefabSchema {
+        id: AssetId,
+        path: String,
+        component: String,
+        #[source]
+        source: Box<PrefabError>,
     },
     #[error("building a standalone game requires a trusted project")]
     UntrustedProject,
@@ -397,7 +414,7 @@ pub(super) fn cook_capture_archive(
             trust,
             scan: AssetScanMode::ReadOnly,
             use_import_cache: false,
-            publish_schema: false,
+            schema_publication: SchemaPublication::None,
         },
         default_importers()?,
         &mut stop,
@@ -549,6 +566,7 @@ pub fn export_project_for_target_with_importers(
         target,
         CookPolicy {
             use_import_cache: !force,
+            schema_publication: SchemaPublication::Delivery,
             ..trust.into()
         },
         importers,
@@ -726,11 +744,16 @@ fn load_schemas(
             artifact_directory: Some(artifacts.path()),
             ..BuildRequest::new(project, package.name(), SCHEMA_BINARY)
         };
-        return if policy.publish_schema {
-            Ok(refresh_at(&request, policy.trust, &cache(), stop, emit)?)
-        } else {
-            Ok(produce_schema(&request, policy.trust, stop, emit)?.catalog)
-        };
+        let produced = produce_schema(&request, policy.trust, &mut *stop, emit)?;
+        match policy.schema_publication {
+            SchemaPublication::None => {}
+            SchemaPublication::Delivery => produced.publish(&cache(), stop)?,
+            SchemaPublication::DeliveryAndAuthoring => {
+                produced.publish(&cache(), &mut *stop)?;
+                produced.publish(SCHEMA_CACHE_PATH, stop)?;
+            }
+        }
+        return Ok(produced.catalog);
     }
     // The release catalog describes this delivery profile even after an authoring refresh.
     if let Some(catalog) = read_at(project, &cache())? {

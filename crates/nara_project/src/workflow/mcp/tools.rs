@@ -5,6 +5,7 @@ mod schema;
 use std::{
     io::{self, Write as _},
     path::{Path, PathBuf},
+    time::{Duration, Instant},
 };
 
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -13,14 +14,15 @@ use serde_json::{Value, json};
 use super::{McpOptions, editor};
 use crate::{
     BudgetLimits,
-    play::{BuildEvent, OutputLine, ProjectTrust},
+    play::{BuildEvent, BuildRequest, OutputLine, ProjectTrust},
     workflow::{
-        check_project,
+        CargoPackage, CheckOptions, SCHEMA_BINARY, SCHEMA_CACHE_PATH, check_project_with_options,
         diagnostics::{DIAGNOSTICS_SCHEMA_VERSION, Diagnostic, diagnostics_ok},
         inspect::{
             InspectError, inspect_asset, inspect_project, inspect_scene, inspect_schema_example,
             inspect_schema_list, inspect_spatial_digest, inspect_spatial_query,
         },
+        refresh_schema_interruptible,
         verify::{BudgetOptions, PerfBudgets, VerifyOptions, VerifySuite, verify_project},
     },
 };
@@ -33,6 +35,7 @@ pub(super) enum Tool {
     SpatialQuery,
     SchemaExample,
     SchemaList,
+    SchemaRefresh,
     Check,
     Verify,
     Shot,
@@ -44,13 +47,14 @@ pub(super) enum Tool {
 }
 
 impl Tool {
-    pub(super) const ALL: [Self; 14] = [
+    pub(super) const ALL: [Self; 15] = [
         Self::InspectProject,
         Self::InspectAsset,
         Self::InspectScene,
         Self::SpatialQuery,
         Self::SchemaExample,
         Self::SchemaList,
+        Self::SchemaRefresh,
         Self::Check,
         Self::Verify,
         Self::Shot,
@@ -69,6 +73,7 @@ impl Tool {
             Self::SpatialQuery => "nara_spatial_query",
             Self::SchemaExample => "nara_schema_example",
             Self::SchemaList => "nara_schema_list",
+            Self::SchemaRefresh => "nara_schema_refresh",
             Self::Check => "nara_check",
             Self::Verify => "nara_verify",
             Self::Shot => "nara_shot",
@@ -117,6 +122,7 @@ impl Tool {
             Self::SchemaList => {
                 "Specify a component_prefix, or use `nara schema` for cached schemas."
             }
+            Self::SchemaRefresh => "Use `nara schema --trusted` for the full refresh output.",
             Self::Check => "Use `nara check --json` for all diagnostics.",
             Self::Cook => "Use `nara cook --json` for the full report.",
             Self::BakeLighting => {
@@ -139,17 +145,13 @@ impl Tool {
         self.is_editor()
             || matches!(
                 self,
-                Self::Verify | Self::Shot | Self::Cook | Self::BakeLighting
+                Self::SchemaRefresh | Self::Shot | Self::Cook | Self::BakeLighting
             )
     }
 
     pub(super) fn access_denial(self, options: &McpOptions) -> Option<ToolOutput> {
         if self.requires_trust() && !options.trusted {
-            return Some(ToolOutput::failed(Diagnostic::error(
-                "nara.mcp.trust_required",
-                "mcp",
-                format!("{} requires a session started with --trusted.", self.name()),
-            )));
+            return Some(self.trust_denial());
         }
         if self.is_editor() && !options.editor_ipc {
             return Some(ToolOutput::failed(Diagnostic::error(
@@ -161,10 +163,22 @@ impl Tool {
         None
     }
 
+    fn trust_denial(self) -> ToolOutput {
+        ToolOutput::failed(Diagnostic::error(
+            "nara.mcp.trust_required",
+            "mcp",
+            format!(
+                "{} requires a session started with --trusted for this operation.",
+                self.name()
+            ),
+        ))
+    }
+
     pub(super) fn execute(
         self,
         project: &Path,
         editor_ipc_dir: Option<&Path>,
+        trusted: bool,
         args: Value,
     ) -> ToolOutput {
         match self {
@@ -193,11 +207,32 @@ impl Tool {
                     |report| &report.diagnostics,
                 )
             }),
-            Self::Check => with_args(args, |_: EmptyArgs| match check_project(project) {
-                Ok(diagnostics) => ToolOutput::from_diagnostics(&diagnostics),
-                Err(error) => ToolOutput::failed(Diagnostic::from(&error)),
+            Self::SchemaRefresh => with_args(args, |_: EmptyArgs| refresh_schema(project)),
+            Self::Check => with_args(args, |args: CheckArgs| {
+                if args.fix_sidecars && !trusted {
+                    return self.trust_denial();
+                }
+                match check_project_with_options(
+                    project,
+                    CheckOptions {
+                        fix_sidecars: args.fix_sidecars,
+                    },
+                ) {
+                    Ok(diagnostics) => ToolOutput::from_diagnostics(&diagnostics),
+                    Err(error) => ToolOutput::failed(Diagnostic::from(&error)),
+                }
             }),
-            Self::Verify => with_args(args, |args| verify(project, args)),
+            Self::Verify => with_args(args, |args: VerifyArgs| {
+                if !trusted && args.requires_trust() {
+                    return self.trust_denial();
+                }
+                let trust = if trusted {
+                    ProjectTrust::Trusted
+                } else {
+                    ProjectTrust::Untrusted
+                };
+                verify(project, args, trust)
+            }),
             #[cfg(feature = "delivery")]
             Self::Shot => with_args(args, |args| delivery::shot(project, args)),
             #[cfg(feature = "delivery")]
@@ -236,6 +271,13 @@ fn with_args<T: DeserializeOwned>(args: Value, run: impl FnOnce(T) -> ToolOutput
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct EmptyArgs {}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CheckArgs {
+    #[serde(default)]
+    fix_sidecars: bool,
+}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -328,7 +370,17 @@ struct VerifyArgs {
     trace_out: Option<PathBuf>,
 }
 
-fn verify(project: &Path, args: VerifyArgs) -> ToolOutput {
+impl VerifyArgs {
+    fn requires_trust(&self) -> bool {
+        self.suite != VerifySuite::Static
+            || self.budget_limits != BudgetLimits::default()
+            || self.budget_report.is_some()
+            || self.budget_file.is_some()
+            || self.trace_out.is_some()
+    }
+}
+
+fn verify(project: &Path, args: VerifyArgs, trust: ProjectTrust) -> ToolOutput {
     let budget = BudgetOptions {
         limits: args.budget_limits,
         report_file: args.budget_report.map(|path| project.join(path)),
@@ -345,7 +397,7 @@ fn verify(project: &Path, args: VerifyArgs) -> ToolOutput {
         &VerifyOptions {
             suite: args.suite,
             scene: args.scene,
-            trust: ProjectTrust::Trusted,
+            trust,
             replay_log: args.replay_log.map(|path| project.join(path)),
             helper: args.helper.map(|path| project.join(path)),
             budgets: args.budgets,
@@ -359,6 +411,38 @@ fn verify(project: &Path, args: VerifyArgs) -> ToolOutput {
     let mut output = ToolOutput::report(&report, &report.diagnostics);
     output.value["exit_code"] = json!(report.exit_code());
     output
+}
+
+fn refresh_schema(project: &Path) -> ToolOutput {
+    let package = match CargoPackage::read(project) {
+        Ok(package) => package,
+        Err(error) => return ToolOutput::failed(Diagnostic::from(&error)),
+    };
+    let features: Vec<_> = package
+        .required_features(SCHEMA_BINARY)
+        .iter()
+        .map(String::as_str)
+        .collect();
+    let request = BuildRequest {
+        features: &features,
+        ..BuildRequest::new(project, package.name(), SCHEMA_BINARY)
+    };
+    let started = Instant::now();
+    match refresh_schema_interruptible(
+        &request,
+        ProjectTrust::Trusted,
+        || started.elapsed() >= Duration::from_secs(300),
+        log_build,
+    ) {
+        Ok(catalog) => ToolOutput::report(
+            &json!({
+                "cache_path": SCHEMA_CACHE_PATH,
+                "components": catalog.components().len(),
+            }),
+            &[],
+        ),
+        Err(error) => ToolOutput::failed(Diagnostic::from(&error)),
+    }
 }
 
 fn log_build(event: BuildEvent) {

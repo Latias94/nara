@@ -2,8 +2,13 @@ use std::{collections::BTreeSet, ffi::OsString, path::PathBuf};
 
 use super::{BakeLightingOptions, Command, text_arg, unknown_option, value_path};
 
-pub(super) fn parse(mut args: impl Iterator<Item = OsString>) -> Result<Command, String> {
-    let mut project = PathBuf::from(".");
+pub(super) fn parse(args: impl Iterator<Item = OsString>) -> Result<Command, String> {
+    let mut args = args.peekable();
+    let mut project = args
+        .peek()
+        .is_some_and(|arg| !arg.as_encoded_bytes().starts_with(b"-"))
+        .then(|| args.next().map(PathBuf::from))
+        .flatten();
     let mut options = BakeLightingOptions::default();
     let mut json = false;
     let mut seen = BTreeSet::new();
@@ -12,7 +17,12 @@ pub(super) fn parse(mut args: impl Iterator<Item = OsString>) -> Result<Command,
             return Err(format!("duplicate option {arg:?}"));
         }
         match arg.to_str() {
-            Some("--project") => project = value_path(&mut args, "--project")?,
+            Some("--project") if project.is_none() => {
+                project = Some(value_path(&mut args, "--project")?)
+            }
+            Some("--project") => {
+                return Err("specify the project positionally or with --project, not both".into());
+            }
             Some("--scene") => options.scene = Some(text_arg(&mut args, "--scene")?),
             Some("--samples") => options.samples = number(&mut args, "--samples")?,
             Some("--bounces") => options.bounces = number(&mut args, "--bounces")?,
@@ -30,7 +40,7 @@ pub(super) fn parse(mut args: impl Iterator<Item = OsString>) -> Result<Command,
         return Err("--samples must be positive".into());
     }
     Ok(Command::BakeLighting {
-        project,
+        project: project.unwrap_or_else(|| PathBuf::from(".")),
         options,
         json,
     })

@@ -59,7 +59,7 @@ Usage:
     Gameplay uses --log <expected.json> or replay.json in the project directory.
     Perf options: --max-entities, --max-assets, --max-source-bytes, --max-archive-bytes,
     --max-cooked-products, --helper, --max-draw-calls, --max-frame-ns, --baseline-draw-calls.
-  nara verify [project] --budget (--budget-report <snapshot-or-trace.json> | --trusted --helper <path>) [--json]
+  nara verify [project] --budget (--budget-report <snapshot-or-trace.json> | --trusted [--helper <path>]) [--json]
     --budget-file <limits.ron|json> overrides nara.toml [verify.budget]. Flags override both.
     --max-vram-mb <MiB>, --max-steady-gpu-allocs <N>, --max-frame-p95-ms <ms>,
     --max-entities <N>, --max-resident-assets <N>, --trace-out <path.trace.json>.
@@ -81,7 +81,6 @@ Usage:
 Project commands use the current directory by default. See `nara <command> --help`.
 New creates a 2D starter by default. Dev builds and runs the game with source assets.
 Check validates project manifests and sidecars. Pass --fix-sidecars to create missing sidecars.
-Validating custom Baozi sidecar settings requires the baozi-importer feature.
 Inspect reads manifests, assets, and cached schemas without changing the project.
 Schema reads the last cache by default. With --trusted it builds and runs the exporter.
 Play builds and runs Cargo's default-run target or game, with the target's
@@ -92,7 +91,7 @@ declared required features. Trusted commands can execute project code.
 const DELIVERY_HELP: &str = "
 Delivery:
   nara cook [project] [--trusted] [--json]
-  nara bake-lighting [--project <dir>] [--scene <path|uuid>] [--samples <u32>] [--bounces <u32>]
+  nara bake-lighting [project | --project <dir>] [--scene <path|uuid>] [--samples <u32>] [--bounces <u32>]
     [--atlas-size <u32>] [--output-dir <dir>] [--include-direct] [--dry-run] [--json]
     Bakes HDR scenes to <assets>/baked-lighting by default. Relative paths use the project directory.
     --include-direct transfers static punctual and ambient lighting to the bake and removes
@@ -144,10 +143,15 @@ pub(super) fn run() -> ExitCode {
             usage_exit(&arguments),
         ),
         Err(error) => {
-            let _ = writeln!(
-                io::stderr().lock(),
-                "error: {error}\n\n{HELP}{DELIVERY_HELP}"
-            );
+            let mut stderr = io::stderr().lock();
+            let _ = writeln!(stderr, "error: {error}");
+            if let Some(command) = arguments.first().and_then(|command| command.to_str()) {
+                if help::subcommand(command).is_some() {
+                    let _ = writeln!(stderr, "Run 'nara {command} --help' for usage.");
+                } else {
+                    let _ = writeln!(stderr, "Run 'nara --help' for usage.");
+                }
+            }
             usage_exit(&arguments)
         }
     }

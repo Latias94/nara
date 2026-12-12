@@ -6,7 +6,10 @@ use super::{
     BuildEvent, Diagnostic, DiagnosticSeverity, OutputLine, ProjectInspection, ProjectTrust,
     VerifyOptions, VerifyReport,
 };
-use crate::workflow::inspect::inspect_scene;
+use crate::{
+    BudgetLimits,
+    workflow::{inspect::inspect_scene, read_manifest_config, shot::find_helper},
+};
 
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -22,6 +25,23 @@ pub struct PerfBudgets {
 }
 
 impl PerfBudgets {
+    fn with_defaults(&self, defaults: BudgetLimits) -> Self {
+        Self {
+            max_entities: self.max_entities.or(defaults.max_entities),
+            max_assets: self.max_assets.or(defaults.max_assets),
+            max_source_bytes: self.max_source_bytes.or(defaults.max_source_bytes),
+            max_archive_bytes: self.max_archive_bytes.or(defaults.max_archive_bytes),
+            max_cooked_products: self.max_cooked_products.or(defaults.max_cooked_products),
+            max_draw_calls: self.max_draw_calls.or(defaults.max_draw_calls),
+            max_frame_ns: self.max_frame_ns.or_else(|| {
+                defaults
+                    .max_frame_ms
+                    .map(|ms| (ms * 1_000_000.0).round() as u64)
+            }),
+            baseline_draw_calls: self.baseline_draw_calls.or(defaults.baseline_draw_calls),
+        }
+    }
+
     pub(super) fn requires_capture(&self) -> bool {
         self.max_draw_calls.is_some()
             || self.max_frame_ns.is_some()
@@ -53,13 +73,23 @@ pub(super) fn run(
         &mut impl FnMut(OutputLine),
     ),
 ) {
+    let defaults = match read_manifest_config(project) {
+        Ok(manifest) => manifest
+            .verify
+            .and_then(|verify| verify.budget)
+            .unwrap_or_default(),
+        Err(error) => {
+            report.tool_failure(Diagnostic::from(&error));
+            return;
+        }
+    };
     let mut metrics = PerfReport {
         authored_assets: inventory.assets.len() as u64,
         source_bytes: inventory
             .assets
             .iter()
             .fold(0_u64, |bytes, asset| bytes.saturating_add(asset.byte_size)),
-        budgets: options.budgets.clone(),
+        budgets: options.budgets.with_defaults(defaults),
         ..PerfReport::default()
     };
     #[cfg(feature = "delivery")]
@@ -95,21 +125,30 @@ pub(super) fn run(
         }
     }
     metrics.max_scene_entities = largest_scene;
-    if let Some(helper) = options.perf_helper() {
+    let explicit = options.perf_helper();
+    let required = metrics.budgets.requires_capture() || explicit.is_some();
+    if required
+        || (options.trust == ProjectTrust::Trusted
+            && !scenes.is_empty()
+            && cfg!(feature = "delivery"))
+    {
         if options.trust != ProjectTrust::Trusted {
             report.error(
                 "nara.verify.helper_untrusted",
-                "Performance capture was skipped. Pass --trusted to run --helper.",
+                "Performance capture was skipped. Pass --trusted to run nara-shot.",
             );
         } else {
-            capture_metrics(
-                project,
-                scenes,
-                helper,
-                &mut metrics,
-                report,
-                (stop, build, output),
-            );
+            match find_helper(explicit.or(options.helper.as_deref())) {
+                Ok(helper) => capture_metrics(
+                    project,
+                    scenes,
+                    (&helper, options.trust),
+                    &mut metrics,
+                    report,
+                    (stop, build, output),
+                ),
+                Err(diagnostic) => report.tool_failure(*diagnostic),
+            }
         }
     }
     check_budgets(&metrics, report);
@@ -196,7 +235,7 @@ fn check_budgets(metrics: &PerfReport, report: &mut VerifyReport) {
 fn capture_metrics(
     project: &Path,
     scenes: &[String],
-    helper: &Path,
+    (helper, trust): (&Path, ProjectTrust),
     metrics: &mut PerfReport,
     report: &mut VerifyReport,
     (stop, build, output): (
@@ -227,7 +266,7 @@ fn capture_metrics(
     let mut capture = ShotOptions {
         scene: None,
         out: directory.path().join("frame.png"),
-        archive: ArchiveSelection::Cook(ProjectTrust::Untrusted),
+        archive: ArchiveSelection::Cook(trust),
         helper: Some(helper.to_path_buf()),
         settings,
         timeout: std::time::Duration::from_secs(120),
@@ -263,7 +302,7 @@ fn capture_metrics(
 fn capture_metrics(
     _: &Path,
     _: &[String],
-    _: &Path,
+    _: (&Path, ProjectTrust),
     _: &mut PerfReport,
     report: &mut VerifyReport,
     _: (

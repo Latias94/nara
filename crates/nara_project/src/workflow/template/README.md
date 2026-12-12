@@ -4,8 +4,8 @@ From the project directory, run `cargo run` or `nara dev --trusted` to open a wi
 sprite. Change `game.Spin` in `assets/main.scene.ron` to adjust the speed.
 The scene mounts `assets/sprite.prefab.ron`, which defines the sprite's size, tint, starting
 transform, and PNG image. The development game resolves assets by their `.meta` IDs and refreshes
-loaded asset products when their sources change. Move or rename an asset together with its `.meta`
-file to keep its references working. Restart the game to rebuild the initial scene entities.
+loaded assets and the active scene when scenes, prefabs, or asset sources change. `hot-reload`
+enables the `source` feature. Move or rename an asset together with its `.meta` file to retain its ID.
 The editor can also launch the current scene snapshot with the `editor-play` Cargo feature.
 
 ## Export
@@ -35,8 +35,7 @@ on `PATH`. Set `NARA_WASM_OPT` to select a specific executable. The export inclu
 ## Project checks and Schema
 
 Run `nara check` to validate the project manifest, Cargo package, and source assets. The project
-manifest requires `[project]` with `name` and `version`. If you change `paths.assets`, pass the same
-path to the project asset mount in `src/main.rs`. Tooling can read optional `[window]`
+manifest requires `[project]` with `name` and `version`. Tooling can read optional `[window]`
 metadata (`title`, `width`, and `height`). The running app configures its window in Rust.
 
 Register scene components in `register_game_components` in `src/lib.rs`. Run `nara schema --trusted`
@@ -46,3 +45,5 @@ Run `cargo run --no-default-features --features schema --bin nara_schema` to pri
 directly.
 
 The Cargo manifest points at the local Nara checkout used to create this project.
+If you change the entry scene, update `[delivery].scenes` in `nara.toml` and the `ENTRY_SCENE`
+path and `ENTRY_SCENE_ID` UUID in `src/main.rs`.

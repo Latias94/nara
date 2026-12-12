@@ -95,9 +95,10 @@ fn run(project: &Path, flags: &[&str], requests: &[Value]) -> Vec<Value> {
             let reply: Value = serde_json::from_str(line).unwrap();
             assert_eq!(reply["jsonrpc"], "2.0");
             if let Some(result) = reply.pointer("/result/structuredContent") {
-                let summary = reply["result"]["content"][0]["text"].as_str().unwrap();
-                assert!(summary.len() < 1_024);
-                assert!(serde_json::from_str::<Value>(summary).is_err());
+                let text = reply["result"]["content"][0]["text"].as_str().unwrap();
+                if result.to_string().len() <= 64 * 1024 {
+                    assert_eq!(&serde_json::from_str::<Value>(text).unwrap(), result);
+                }
                 assert_eq!(reply["result"]["isError"], !result["ok"].as_bool().unwrap());
             }
             reply
@@ -186,6 +187,7 @@ fn lifecycle_advertises_tools_and_enforces_stdio_trust() {
         "nara_editor_submit_proposal",
         "nara_editor_proposal_status",
         "nara_editor_live_snapshot",
+        "nara_schema_refresh",
     ]) {
         calls.push(call(
             id,
@@ -193,15 +195,21 @@ fn lifecycle_advertises_tools_and_enforces_stdio_trust() {
             json!({ "trusted": true, "editor_ipc": true }),
         ));
     }
+    calls.push(call(14, "nara_check", json!({"fix_sidecars":true})));
+    calls.push(call(
+        15,
+        "nara_verify",
+        json!({"suite":"static", "trace_out":"write.json"}),
+    ));
     let replies = run(root, &[], &calls);
-    assert_eq!(replies.len(), 13);
+    assert_eq!(replies.len(), 16);
     assert_eq!(replies[0]["error"]["code"], -32002);
     assert_eq!(replies[1]["result"]["protocolVersion"], "2025-06-18");
     assert_eq!(replies[1]["result"]["capabilities"], json!({ "tools": {} }));
     let tools = replies[2]["result"]["tools"].as_array().unwrap();
     assert_eq!(
         tools.len(),
-        if cfg!(feature = "delivery") { 14 } else { 11 }
+        if cfg!(feature = "delivery") { 15 } else { 12 }
     );
     assert!(
         tools
@@ -228,10 +236,10 @@ fn lifecycle_advertises_tools_and_enforces_stdio_trust() {
             .iter()
             .filter(|tool| tool["_meta"]["nara.dev/enabled"] == true)
             .count(),
-        7
+        8
     );
     assert_eq!(replies[3]["result"], json!({}));
-    for reply in &replies[4..6] {
+    for reply in &replies[4..7] {
         assert_eq!(structured(reply)["ok"], false);
         assert!(
             structured(reply)["diagnostics"]
@@ -241,7 +249,8 @@ fn lifecycle_advertises_tools_and_enforces_stdio_trust() {
                 .any(|note| note["code"] == "nara.assets.missing_sidecar")
         );
     }
-    for reply in &replies[6..] {
+    assert_eq!(structured(&replies[6])["exit_code"], 2);
+    for reply in &replies[7..] {
         assert_eq!(
             structured(reply)["diagnostics"][0]["code"],
             "nara.mcp.trust_required"
@@ -250,6 +259,7 @@ fn lifecycle_advertises_tools_and_enforces_stdio_trust() {
     assert!(!root.join("assets/uncataloged.bin.meta").exists());
     assert!(!root.join(".nara").exists());
     assert!(!root.join("unexpected-discovery").exists());
+    assert!(!root.join("write.json").exists());
     assert_eq!(fs::read_dir(root.join("assets")).unwrap().count(), 1);
 
     let replies = run(
@@ -268,6 +278,33 @@ fn lifecycle_advertises_tools_and_enforces_stdio_trust() {
     );
     assert!(structured(&replies[2])["badges"].is_object());
     assert_eq!(structured(&replies[2])["exit_code"], 2);
+}
+
+#[test]
+fn trusted_check_fixes_assets_despite_other_authoring_issues() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    project(root);
+    fs::write(root.join("assets/ordinary.bin"), b"fixture").unwrap();
+    fs::write(root.join("assets/ambiguous.csv"), b"id,text\na,hello\n").unwrap();
+    let replies = run(
+        root,
+        &["--trusted"],
+        &[
+            initialize(),
+            initialized(),
+            call(2, "nara_check", json!({"fix_sidecars":true})),
+        ],
+    );
+    let report = structured(&replies[1]);
+    assert_eq!(report["ok"], false);
+    let hint = report["diagnostics"].to_string();
+    assert!(
+        hint.contains("nara.csv-table") && hint.contains("nara.csv-loc"),
+        "{hint}"
+    );
+    assert!(root.join("assets/ordinary.bin.meta").is_file());
+    assert!(!root.join("assets/ambiguous.csv.meta").exists());
 }
 
 #[test]

@@ -67,8 +67,9 @@ pub fn create_project(
 ///
 /// `package` starts with an ASCII letter and uses ASCII letters, digits, `-`, or `_`.
 /// `nara` and the `nara_` prefix are reserved for the engine. `destination` must have an
-/// existing parent and must not exist. The generated workspace uses absolute local dependency
-/// paths and the checkout's Winit patch. This operation writes source files without running Cargo.
+/// existing parent and must not exist. The generated workspace uses relative dependency paths
+/// when the checkout shares a directory ancestor and applies the checkout's Winit patch.
+/// This operation writes source files without running Cargo.
 pub fn create_project_with_template(
     destination: &Path,
     package: &str,
@@ -76,7 +77,7 @@ pub fn create_project_with_template(
     template: StarterTemplate,
 ) -> Result<(), StarterError> {
     validate_package(package)?;
-    let cargo = cargo_manifest(package, nara_checkout, template)?;
+    let cargo = cargo_manifest(destination, package, nara_checkout, template)?;
     match template {
         StarterTemplate::TwoD => write_2d(destination, package, &cargo),
         StarterTemplate::ThreeD => write_3d(destination, package, &cargo),
@@ -114,7 +115,8 @@ fn write_2d(destination: &Path, package: &str, cargo: &str) -> Result<(), Starte
         id = prefab_asset
     );
     let image_meta = format!(include_str!("template/white.png.meta"), id = image_asset);
-    let main = include_str!("template/main.rs").replace("{entry_scene}", &scene_asset.to_string());
+    let main =
+        include_str!("template/main.rs").replace("{entry_scene_id}", &scene_asset.to_string());
     let files = [
         ("README.md", include_bytes!("template/README.md").as_slice()),
         ("nara.toml", project_manifest.as_bytes()),
@@ -143,6 +145,8 @@ fn write_3d(destination: &Path, package: &str, cargo: &str) -> Result<(), Starte
     let new_id = || try_uuid_v7().map_err(StarterError::Identity);
     let scene_asset = new_id()?;
     let prefab_asset = new_id()?;
+    let beacon_model = new_id()?;
+    let floor_model = new_id()?;
     let project_manifest = format!(
         include_str!("template_3d/nara.toml.in"),
         name = toml_string(package),
@@ -156,11 +160,13 @@ fn write_3d(destination: &Path, package: &str, cargo: &str) -> Result<(), Starte
         ambient = new_id()?,
         floor = new_id()?,
         beacon = new_id()?,
+        floor_model = floor_model,
     );
     let prefab = format!(
         include_str!("template_3d/assets/beacon.prefab.ron"),
         document = new_id()?,
         entity = new_id()?,
+        beacon_model = beacon_model,
     );
     let scene_meta = format!(
         include_str!("template_3d/assets/main.scene.ron.meta"),
@@ -170,8 +176,18 @@ fn write_3d(destination: &Path, package: &str, cargo: &str) -> Result<(), Starte
         include_str!("template_3d/assets/beacon.prefab.ron.meta"),
         id = prefab_asset,
     );
-    let main =
-        include_str!("template_3d/src/main.rs").replace("{entry_scene}", &scene_asset.to_string());
+    let beacon = starter_model("Beacon", "1.0, 1.8, 0.7", "1.0, 0.28, 0.055, 1.0", 0.32);
+    let floor = starter_model("Floor", "6.0, 0.3, 6.0", "0.13, 0.20, 0.27, 1.0", 0.8);
+    let beacon_meta = format!(
+        include_str!("template_3d/assets/cuboid.gltf.meta"),
+        id = beacon_model
+    );
+    let floor_meta = format!(
+        include_str!("template_3d/assets/cuboid.gltf.meta"),
+        id = floor_model
+    );
+    let main = include_str!("template_3d/src/main.rs")
+        .replace("{entry_scene_id}", &scene_asset.to_string());
     let files = [
         (
             "README.md",
@@ -182,6 +198,10 @@ fn write_3d(destination: &Path, package: &str, cargo: &str) -> Result<(), Starte
         ("assets/main.scene.ron.meta", scene_meta.as_bytes()),
         ("assets/beacon.prefab.ron", prefab.as_bytes()),
         ("assets/beacon.prefab.ron.meta", prefab_meta.as_bytes()),
+        ("assets/beacon.gltf", beacon.as_bytes()),
+        ("assets/beacon.gltf.meta", beacon_meta.as_bytes()),
+        ("assets/floor.gltf", floor.as_bytes()),
+        ("assets/floor.gltf.meta", floor_meta.as_bytes()),
         ("src/lib.rs", include_bytes!("template_3d/src/lib.rs")),
         (
             "src/bin/nara_schema.rs",
@@ -195,6 +215,16 @@ fn write_3d(destination: &Path, package: &str, cargo: &str) -> Result<(), Starte
     ];
 
     write_project(destination, cargo, &files)
+}
+
+fn starter_model(name: &str, scale: &str, color: &str, roughness: f32) -> String {
+    format!(
+        include_str!("template_3d/assets/cuboid.gltf.in"),
+        name = name,
+        scale = scale,
+        color = color,
+        roughness = roughness
+    )
 }
 
 fn validate_package(name: &str) -> Result<(), StarterError> {
@@ -213,6 +243,7 @@ fn validate_package(name: &str) -> Result<(), StarterError> {
 }
 
 fn cargo_manifest(
+    destination: &Path,
     package: &str,
     checkout: &Path,
     template: StarterTemplate,
@@ -233,6 +264,18 @@ fn cargo_manifest(
 
     let winit_path = checkout.join(field("patch.crates-io.winit.path")?);
     fs::metadata(winit_path.join("Cargo.toml")).map_err(StarterError::CheckoutIo)?;
+    let canonical_checkout = checkout.canonicalize().map_err(StarterError::CheckoutIo)?;
+    let destination = path::absolute(destination).map_err(|source| StarterError::Create {
+        destination: destination.to_owned(),
+        source,
+    })?;
+    let portable_path = |target: &Path| {
+        let relative = destination.parent().and_then(|parent| {
+            let base = parent.canonicalize().ok()?.join(destination.file_name()?);
+            relative_from(&base, target)
+        });
+        toml_path(relative.as_deref().unwrap_or(target))
+    };
     macro_rules! render {
         ($path:literal) => {
             format!(
@@ -243,9 +286,13 @@ fn cargo_manifest(
                 game_binary = toml_string(GAME_BINARY),
                 schema_binary = toml_string(SCHEMA_BINARY),
                 desktop_feature = toml_string(DESKTOP_FEATURE),
-                checkout = toml_path(&checkout)?,
-                project_path = toml_path(&checkout.join("crates/nara_project"))?,
-                winit_path = toml_path(&winit_path)?,
+                checkout = portable_path(&canonical_checkout)?,
+                project_path = portable_path(&canonical_checkout.join("crates/nara_project"))?,
+                winit_path = portable_path(
+                    &winit_path
+                        .canonicalize()
+                        .map_err(StarterError::CheckoutIo)?
+                )?,
             )
         };
     }
@@ -255,9 +302,38 @@ fn cargo_manifest(
     })
 }
 
+fn relative_from(base: &Path, target: &Path) -> Option<PathBuf> {
+    use std::path::Component;
+
+    let shared = base
+        .components()
+        .zip(target.components())
+        .take_while(|(base, target)| base == target)
+        .count();
+    if !base
+        .components()
+        .take(shared)
+        .any(|component| matches!(component, Component::Normal(_)))
+    {
+        return None;
+    }
+    let mut path = PathBuf::new();
+    for _ in base.components().skip(shared) {
+        path.push("..");
+    }
+    path.extend(target.components().skip(shared));
+    Some(path)
+}
+
 fn toml_path(path: &Path) -> Result<String, StarterError> {
     path.to_str()
-        .map(toml_string)
+        .map(|value| {
+            if path.is_relative() {
+                toml_string(&value.replace(std::path::MAIN_SEPARATOR, "/"))
+            } else {
+                toml_string(value)
+            }
+        })
         .ok_or_else(|| StarterError::NonUtf8Checkout(path.to_path_buf()))
 }
 

@@ -230,7 +230,9 @@ pub struct ProjectVerify {
     pub budget: Option<BudgetLimits>,
 }
 
-/// Inclusive runtime budget limits. Omitted metrics have no limit in this configuration layer.
+/// Inclusive `[verify.budget]` limits. The perf suite measures authored scenes,
+/// artifacts, and captures; the runtime budget gate measures a running scene.
+/// Omitted metrics are unlimited in this configuration layer.
 #[derive(Debug, Default, Clone, PartialEq, Deserialize, serde::Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct BudgetLimits {
@@ -242,8 +244,20 @@ pub struct BudgetLimits {
     /// Nearest-rank 95th percentile of measured CPU frame durations, in milliseconds.
     #[serde(deserialize_with = "optional_budget_float")]
     pub max_frame_p95_ms: Option<f64>,
+    /// Entity count limit for both expanded authored scenes and runtime snapshots.
     pub max_entities: Option<u64>,
     pub max_resident_assets: Option<u64>,
+    /// Number of indexed authoring assets.
+    pub max_assets: Option<u64>,
+    pub max_source_bytes: Option<u64>,
+    pub max_archive_bytes: Option<u64>,
+    pub max_cooked_products: Option<u64>,
+    pub max_draw_calls: Option<u64>,
+    /// Maximum duration of a captured render frame, in milliseconds.
+    #[serde(deserialize_with = "optional_budget_float")]
+    pub max_frame_ms: Option<f64>,
+    /// Reference draw-call count for the perf badge (not a limit).
+    pub baseline_draw_calls: Option<u32>,
 }
 
 fn optional_budget_float<'de, D: Deserializer<'de>>(

@@ -20,6 +20,7 @@ Usage: nara inspect [project] [--scene <path|uuid> | --asset <path|uuid> | --sch
        nara inspect [project] [--scene <path|uuid>] (--spatial-digest | --spatial-query <json-or-path>)
 
 With no selector, returns project metadata and the asset inventory. Spatial reports use JSON.
+Returns 1 on errors (including error diagnostics in a completed report), 0 otherwise.
 Example: nara inspect --scene main.scene.ron --spatial-digest
 ",
         "schema" => "Read the cached component schemas, or build and run nara_schema to refresh them.
@@ -56,13 +57,16 @@ Example: nara replay run --trusted --log replay.json --bin headless
         "verify" => "Run static scene, gameplay, performance, or runtime budget checks.
 
 Usage: nara verify [project] [--suite <static|gameplay|perf|all|budget>] [--scene <path|uuid>] [--json]
-       nara verify [project] --budget [--budget-report <snapshot-or-trace.json> | --trusted --helper <path>]
+       nara verify [project] --budget [--budget-report <snapshot-or-trace.json> | --trusted [--helper <path>]]
 
 Gameplay uses --log <expected.json> or replay.json in the project directory.
 Perf limits: --max-entities, --max-assets, --max-source-bytes, --max-archive-bytes,
 --max-cooked-products, --max-draw-calls, --max-frame-ns, --baseline-draw-calls.
 Runtime budget limits: --max-vram-mb, --max-steady-gpu-allocs, --max-frame-p95-ms,
 --max-entities, --max-resident-assets. --budget-file <json|ron> overrides [verify.budget].
+In [verify.budget], max_frame_ms limits the maximum captured frame time, max_frame_p95_ms
+limits runtime p95, and max_vram_mb uses MiB. max_entities applies to both checks.
+The helper is selected by --helper, NARA_SHOT_BIN, a sibling nara-shot, or PATH.
 --trace-out <path> writes an annotated trace. Use --trusted to run project code or a helper.
 Example: nara verify --budget --budget-report budget.json --max-entities 250
 ",
@@ -101,12 +105,15 @@ Usage: nara shot [project] --out <image.png> [--scene <path|uuid>] [--archive <f
 Capture options: --width, --height, --steps, --frames, --fixed-dt-ms, --camera-2d, --camera-3d,
 --camera, --default-light, --backend, --color-conversion. Repeat --camera, --aov, or --probe
 to capture several views or layers. --compare and its tolerance flags compare a baseline PNG.
+--camera-2d x,y[:zoom] (e.g. 0,0:2)
+--camera-3d px,py,pz:tx,ty,tz[:fov_deg] (e.g. 5,4,6:0,1,0:45)
+--camera <uuid|name|2d:x,y[:zoom]|3d:px,py,pz:tx,ty,tz[:fov_deg]>
 Example: nara shot --scene main.scene.ron --out shot.png --cook --trusted
 ",
         #[cfg(feature = "delivery")]
         "bake-lighting" => "Bake diffuse lighting from Cook into authored scene copies.
 
-Usage: nara bake-lighting [--project <dir>] [--scene <path|uuid>] [--samples <n>] [--bounces <n>]
+Usage: nara bake-lighting [project | --project <dir>] [--scene <path|uuid>] [--samples <n>] [--bounces <n>]
        [--atlas-size <n>] [--output-dir <dir>] [--include-direct] [--dry-run] [--json]
 
 Outputs default to <assets>/baked-lighting. --dry-run computes coverage without writing files.

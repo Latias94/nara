@@ -72,8 +72,10 @@ pub use runtime::{
     SceneRegistry, SceneSpawnOptions, SceneSpawnOutcome, SceneTransition, SceneTransitionClock,
     SceneTransitionEvent, SceneTransitionKind, SceneTransitionPhase, SceneTransitionRequest,
     SceneUpdateSet, TilemapAsset, bridge, instantiate_prefab_asset_sync, instantiate_prefab_sync,
-    instantiate_scene_asset_sync, instantiate_scene_sync, register_scene_dependency_validator,
-    switch_scene_asset_sync, switch_scene_asset_sync_with_options, switch_scene_sync,
+    instantiate_scene_asset_sync, instantiate_scene_sync, load_scene_path,
+    register_scene_dependency_validator, switch_scene_asset_sync,
+    switch_scene_asset_sync_with_options, switch_scene_path, switch_scene_path_sync,
+    switch_scene_sync,
 };
 #[cfg(all(feature = "hot-reload", any(unix, windows)))]
 pub use runtime::{SceneHotReloadEvent, SceneHotReloadPlugin};
@@ -95,7 +97,8 @@ pub mod prelude {
     #[cfg(feature = "runtime")]
     pub use crate::{
         PrefabAsset, RegisterSceneComponent, SceneAsset, SceneError, SceneEvent, SceneInstanceId,
-        SceneManager, SceneMember, ScenePlugin, switch_scene_sync,
+        SceneManager, SceneMember, ScenePlugin, load_scene_path, switch_scene_path,
+        switch_scene_path_sync, switch_scene_sync,
     };
     #[cfg(all(feature = "hot-reload", any(unix, windows)))]
     pub use crate::{SceneHotReloadEvent, SceneHotReloadPlugin};

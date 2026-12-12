@@ -40,3 +40,23 @@ pub use typed::{
 };
 #[cfg(feature = "cooked")]
 pub use wire::{CookedDataTableError, MAX_TABLE_BYTES};
+
+/// Sidecar `settings` for `importer: "nara.csv-table"`. The CSV header supplies column names.
+#[cfg(feature = "authoring")]
+#[derive(Clone, Debug, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TableSettings {
+    /// The name used to access the table in game code.
+    pub table_id: String,
+    /// The header name of the unique row identifier column.
+    pub primary_key: String,
+    /// Explicit column types and constraints. Omit this field to infer types from the CSV.
+    #[serde(default)]
+    pub columns: Option<Vec<TableColumnDef>>,
+}
+
+#[cfg(feature = "authoring")]
+impl TableSettings {
+    /// Example settings for a CSV with an `id` column.
+    pub const RON_EXAMPLE: &str = r#"(table_id: "items", primary_key: "id", columns: Some([(name: "id", kind: String, required: true)]))"#;
+}

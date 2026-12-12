@@ -255,7 +255,7 @@ fn budget_manifest_defaults_are_optional_and_strict() {
     assert_eq!(limits.max_entities, Some(25));
     for suffix in [
         "[verify]\ntrace = true\n",
-        "[verify.budget]\nmax_assets = 10\n",
+        "[verify.budget]\nmax_objects = 10\n",
         "[verify.budget]\nmax_steady_gpu_allocs = -1\n",
         "[verify.budget]\nmax_vram_mb = inf\n",
         "[verify.budget]\nmax_frame_p95_ms = -0.5\n",

@@ -52,15 +52,23 @@ pub(super) fn definition(tool: Tool, options: &McpOptions) -> Value {
             object(json!({"component_prefix": {"type": "string"}}), &[]),
             true,
         ),
-        Tool::Check => (
-            "Validate manifests and asset sidecars. Missing sidecars are reported as errors.",
+        Tool::SchemaRefresh => (
+            "Build and run nara_schema and refresh .nara/schema_cache.json. Requires --trusted.",
             object(json!({}), &[]),
-            true,
+            false,
+        ),
+        Tool::Check => (
+            "Validate manifests and asset sidecars. Read-only unless fix_sidecars is true in a trusted session.",
+            object(
+                json!({"fix_sidecars": {"type": "boolean", "default": false, "description": "Create missing unambiguous sidecars; requires --trusted"}}),
+                &[],
+            ),
+            !options.trusted,
         ),
         Tool::Verify => (
-            "Run static, performance, gameplay, or runtime budget verification. Requires --trusted.",
+            "Run project verification. The static suite is read-only; other suites and runtime budget options require --trusted.",
             verify(scene),
-            false,
+            !options.trusted,
         ),
         Tool::Shot => (
             "Capture a scene with the version-matched GPU helper. Requires --trusted. Relative file paths are resolved under the project.",
@@ -123,7 +131,7 @@ pub(super) fn definition(tool: Tool, options: &McpOptions) -> Value {
     json!({
         "name": tool.name(), "description": description, "inputSchema": input,
         "_meta": { "nara.dev/enabled": enabled },
-        "annotations": { "readOnlyHint": read_only, "openWorldHint": matches!(tool, Tool::Verify | Tool::Shot | Tool::Cook) },
+        "annotations": { "readOnlyHint": read_only, "openWorldHint": matches!(tool, Tool::Verify | Tool::Shot | Tool::Cook | Tool::SchemaRefresh) },
     })
 }
 
@@ -260,9 +268,9 @@ fn shot(scene: Value) -> Value {
             "steps": { "type": "integer", "minimum": 0, "maximum": 10000 },
             "frames": { "type": "integer", "minimum": 1, "maximum": 120 },
             "fixed_dt_ms": { "type": "number", "minimum": 0.1, "maximum": 1000 },
-            "cameras": { "type": "array", "items": { "type": "string" }, "maxItems": 16, "description": "Camera UUIDs, names, or inline overrides using nara shot --camera syntax" },
-            "camera_2d": { "type": "string", "description": "2D override using nara shot --camera-2d syntax" },
-            "camera_3d": { "type": "string", "description": "3D override using nara shot --camera-3d syntax" },
+            "cameras": { "type": "array", "items": { "type": "string" }, "maxItems": 16, "description": "Camera UUIDs, names, or overrides: 2d:x,y[:zoom] (2d:0,0:1.25), 3d:px,py,pz:tx,ty,tz[:fov_deg] (3d:5,4,6:0,1,0:55)" },
+            "camera_2d": { "type": "string", "description": "2d:x,y[:zoom], e.g. 2d:0,0:1.25 (2d: prefix optional here)" },
+            "camera_3d": { "type": "string", "description": "3d:px,py,pz:tx,ty,tz[:fov_deg], e.g. 3d:5,4,6:0,1,0:55 (3d: prefix optional here)" },
             "aovs": { "type": "array", "items": { "enum": ["3d.depth", "3d.normal", "entity_id"] } },
             "probes": { "type": "array", "items": { "enum": ["zfight", "missing_mat", "luma_hist"] } },
             "default_light": { "type": "boolean" },
