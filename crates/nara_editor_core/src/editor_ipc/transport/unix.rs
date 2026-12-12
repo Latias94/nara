@@ -1,6 +1,6 @@
 use std::{
     ffi::{CStr, CString, c_char, c_int, c_short, c_uint, c_void},
-    fs::{self, DirBuilder, File, OpenOptions},
+    fs::{DirBuilder, File, OpenOptions},
     io::{self, Read as _},
     os::{
         fd::{AsRawFd as _, FromRawFd as _, OwnedFd, RawFd},

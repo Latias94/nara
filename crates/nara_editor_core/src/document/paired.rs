@@ -197,6 +197,9 @@ impl PrefabApplyWorkspace {
         Ok(changed)
     }
 
+    /// Adopts a clean tab's disk changes after validating its rebased history and all paired tabs.
+    /// A paired entry stays linked if its changes are already present. A reload that makes either
+    /// side of a reachable transaction invalid returns a history error.
     #[cfg(any(unix, windows))]
     pub fn reload_document(&mut self, document: DocumentId) -> Result<bool, EditorError> {
         self.reload_disk(document, false)
@@ -227,8 +230,7 @@ impl PrefabApplyWorkspace {
         let mut staged = local.stage_edit();
         let authored_changed = *disk_scene != local.document.scene;
         if authored_changed {
-            self.check_has_no_pair(document)?;
-            staged.history = local.disk_history(disk_scene);
+            staged.history = local.disk_history(disk_scene)?;
             staged.document.scene.clone_from(disk_scene);
             staged.advance_revision();
         }

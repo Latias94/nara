@@ -338,12 +338,15 @@ impl EditorSession {
         Ok(DiskReload::Adopt(disk))
     }
 
-    /// Prepares the Undo entry for an explicitly admitted change in the disk scene.
-    pub(super) fn disk_history(&self, scene: &SceneDocument) -> CommandHistory {
+    /// Prepares the reload's Undo entry and rebases pending Redo against the new disk scene.
+    pub(super) fn disk_history(
+        &self,
+        scene: &SceneDocument,
+    ) -> Result<CommandHistory, EditorError> {
         let mut history = self.history.clone();
-        history.rebase_redo(scene);
-        history.insert_before_redo(ScenePatch::between(&self.document.scene, scene));
-        history
+        history.rebase_redo(scene)?;
+        history.insert_reload(ScenePatch::between(&self.document.scene, scene))?;
+        Ok(history)
     }
 
     /// The external scene edit held back by the latest successful source reload, if any.
@@ -354,6 +357,9 @@ impl EditorSession {
     /// Installs externally prepared sources, preserving Undo and the dirty document's save baseline.
     /// A dirty scene conflict is recorded by [`Self::external_reload_conflict`] while validated
     /// prefab replacements are published. A change to the conflict state counts as a reload.
+    /// Pending Redo applies the command's changes over the reloaded scene, preferring the command
+    /// when both edits change the same field. Undo restores the reloaded values. A pending command
+    /// that edits an externally deleted entity is discarded.
     pub fn reload_sources(
         &mut self,
         disk: Option<EditorDocument>,
@@ -414,8 +420,10 @@ impl EditorSession {
         let changed = changed_scene.is_some() || self.prefabs != library;
         if changed {
             let expanded = prefabs::expand(scene, &library, &self.registry)?;
-            let history = changed_scene
-                .map_or_else(|| self.history.clone(), |scene| self.disk_history(scene));
+            let history = match changed_scene {
+                Some(scene) => self.disk_history(scene)?,
+                None => self.history.clone(),
+            };
             validate_reload_history(scene, &history, &library, &self.registry)?;
             self.projection = SceneProjection::admitted(expanded);
             self.prefabs = library;

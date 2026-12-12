@@ -9,6 +9,8 @@ mod mcp_editor_ipc_e2e;
 mod outliner;
 #[cfg(any(unix, windows))]
 mod project_authoring;
+#[cfg(any(unix, windows))]
+mod redo_reload;
 mod value_draft;
 mod viewport2d;
 mod viewport3d;

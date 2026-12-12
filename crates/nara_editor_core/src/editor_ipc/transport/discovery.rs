@@ -48,7 +48,9 @@ pub fn workspace_hash(workspace_root: &Path) -> Result<String, EditorIpcError> {
             .flat_map(u16::to_le_bytes)
             .collect::<Vec<_>>()
     };
-    Ok(hex(&document_digest(bytes.as_ref())))
+    #[cfg(windows)]
+    let bytes = bytes.as_slice();
+    Ok(hex(&document_digest(bytes)))
 }
 
 /// Computes the discovery path without creating or reading an endpoint record.

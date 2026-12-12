@@ -14,10 +14,13 @@ use crate::{
     runtime::SceneRetryStamp,
     spatial::{
         GlobalTransform3d, SPATIAL_3D_PLUGIN_ID, StreamingSource3d, StreamingVolume3d,
-        StreamingVolumeShape3d, WorldOriginOffset3d, WorldPartitionCell, WorldPartitionGrid,
-        WorldPartitionGridSource,
+        StreamingVolumeShape3d, WorldOriginOffset3d, WorldPartitionGrid, WorldPartitionGridSource,
     },
 };
+
+mod index;
+
+use index::{PartitionIndex, cell_bounds};
 
 /// Streams additive scenes using the scene manager and absolute 3D world distances.
 #[derive(Default)]
@@ -73,7 +76,7 @@ impl Chunk {
 #[derive(Default, Resource)]
 pub struct WorldPartitionState {
     chunks: BTreeMap<AssetId, Chunk>,
-    pinned_volumes: BTreeSet<Entity>,
+    demand: CachedDemand,
     frame: u64,
 }
 
@@ -116,120 +119,180 @@ type GridInputs<'w, 's> = (
     Res<'w, WorldPartitionGrid>,
     Query<'w, 's, (Entity, Ref<'static, WorldPartitionGridSource>)>,
     Local<'s, Option<(Entity, Tick, WorldPartitionGrid)>>,
+    Local<'s, PartitionIndex>,
 );
 
+type Volumes<'w, 's> = Query<
+    'w,
+    's,
+    (
+        Entity,
+        Ref<'static, StreamingVolume3d>,
+        Ref<'static, GlobalTransform3d>,
+    ),
+>;
+
+#[derive(Clone, Copy, PartialEq)]
+struct Source {
+    position: [f64; 3],
+    radius: f64,
+}
+
+#[derive(Default)]
+struct CachedDemand {
+    sources: Vec<Source>,
+    origin: WorldOriginOffset3d,
+    volume_count: usize,
+    pinned_volumes: BTreeSet<Entity>,
+    desired: BTreeMap<AssetId, Demand>,
+    ordered: Vec<(AssetId, Demand)>,
+    residency_changed: bool,
+}
+
+impl CachedDemand {
+    fn evaluate(
+        &mut self,
+        grid: &WorldPartitionGrid,
+        index: &PartitionIndex,
+        active_scenes: impl Iterator<Item = AssetId>,
+        volumes: &Volumes<'_, '_>,
+    ) {
+        self.desired.clear();
+        if grid.has_valid_distances() {
+            let size = f64::from(grid.cell_size);
+            let margin = f64::from(grid.unload_radius) - f64::from(grid.load_radius);
+            let mut record = |row: usize, distance2| {
+                let cell = &grid.cells[row];
+                let demand = Demand {
+                    pinned: false,
+                    priority: cell.priority,
+                    distance2,
+                };
+                let best = self.desired.entry(cell.scene).or_insert(demand);
+                if demand.order(*best).is_lt() {
+                    *best = demand;
+                }
+            };
+            for source in &self.sources {
+                index.visit_in_radius(source.position, source.radius, size, &mut record);
+            }
+            for scene in active_scenes {
+                for &row in index.scene_cells(scene) {
+                    let (min, max) = cell_bounds(&grid.cells[row], size);
+                    for source in &self.sources {
+                        let radius = source.radius + margin;
+                        let distance2 = distance_to_box2(source.position, min, max);
+                        if distance2 <= radius * radius {
+                            record(row, distance2);
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut pinned_volumes = BTreeSet::new();
+        for (entity, volume, pose) in volumes {
+            let margin = if self.pinned_volumes.contains(&entity) && volume.exit_margin.is_finite()
+            {
+                f64::from(volume.exit_margin.max(0.0))
+            } else {
+                0.0
+            };
+            if overlaps_volume(&self.sources, &volume, &pose, self.origin, margin) {
+                pinned_volumes.insert(entity);
+                for &scene in &volume.scenes {
+                    self.desired.insert(
+                        scene,
+                        Demand {
+                            pinned: true,
+                            priority: 0,
+                            distance2: 0.0,
+                        },
+                    );
+                }
+            }
+        }
+        self.pinned_volumes = pinned_volumes;
+        self.ordered.clear();
+        self.ordered
+            .extend(self.desired.iter().map(|(&scene, &demand)| (scene, demand)));
+        self.ordered
+            .sort_unstable_by(|(a, lhs), (b, rhs)| lhs.order(*rhs).then_with(|| a.cmp(b)));
+    }
+}
+
 fn stream_chunks(
-    (grid, authored, mut last_authored): GridInputs,
+    (grid, authored, mut last_authored, mut index): GridInputs,
     origin: Res<WorldOriginOffset3d>,
     sources: Query<(&StreamingSource3d, &GlobalTransform3d)>,
-    volumes: Query<(Entity, &StreamingVolume3d, &GlobalTransform3d)>,
+    volumes: Volumes,
     mut manager: ResMut<SceneManager>,
     mut state: ResMut<WorldPartitionState>,
     (server, asset_states): (Res<AssetServer>, Res<AssetStates>),
 ) {
-    state.frame = state.frame.saturating_add(1);
-    let frame = state.frame;
-    let grid = if let Some((entity, source)) = authored.iter().min_by_key(|(id, _)| id.to_bits()) {
-        let changed = source.last_changed();
-        if last_authored
-            .as_ref()
-            .is_none_or(|(last, tick, _)| *last != entity || *tick != changed)
-        {
-            *last_authored = Some((entity, changed, WorldPartitionGrid::from(&*source)));
-        }
-        &last_authored.as_ref().expect("authored grid cached").2
-    } else {
-        *last_authored = None;
-        &*grid
-    };
-    let sources: Vec<_> = sources
-        .iter()
-        .filter_map(|(source, pose)| {
-            let local = pose.translation();
-            local
-                .is_finite()
-                .then(|| (origin.local_to_world_f64(local), source.radius_override))
-        })
-        .collect();
-    let mut desired = BTreeMap::<AssetId, Demand>::new();
-    if grid.has_valid_distances() {
-        let size = f64::from(grid.cell_size);
-        let margin = f64::from(grid.unload_radius) - f64::from(grid.load_radius);
-        for cell in &grid.cells {
-            let retain = state.chunks.contains_key(&cell.scene);
-            let (min, max) = cell_bounds(cell, size);
-            for &(position, radius) in &sources {
-                let radius = f64::from(
-                    radius
-                        .filter(|radius| radius.is_finite() && *radius >= 0.0)
-                        .unwrap_or(grid.load_radius),
-                );
-                let radius = if retain { radius + margin } else { radius };
-                let distance2 = distance_to_box2(position, min, max);
-                if distance2 <= radius * radius {
-                    let demand = Demand {
-                        pinned: false,
-                        priority: cell.priority,
-                        distance2,
-                    };
-                    let best = desired.entry(cell.scene).or_insert(demand);
-                    if demand.order(*best).is_lt() {
-                        *best = demand;
-                    }
-                }
+    let WorldPartitionState {
+        chunks,
+        demand,
+        frame,
+    } = &mut *state;
+    *frame = frame.saturating_add(1);
+    let frame = *frame;
+    let (grid, grid_changed) =
+        if let Some((entity, source)) = authored.iter().min_by_key(|(id, _)| id.to_bits()) {
+            let tick = source.last_changed();
+            let changed = last_authored
+                .as_ref()
+                .is_none_or(|(last, revision, _)| *last != entity || *revision != tick);
+            if changed {
+                *last_authored = Some((entity, tick, WorldPartitionGrid::from(&*source)));
             }
-        }
-    }
-    let mut pinned_volumes = BTreeSet::new();
-    for (entity, volume, pose) in &volumes {
-        if !pose.affine().is_finite() {
-            continue;
-        }
-        let inverse = Mat3::from(pose.affine().matrix3).as_dmat3().inverse();
-        let center = origin.local_to_world_f64(pose.translation());
-        let margin = if state.pinned_volumes.contains(&entity) && volume.exit_margin.is_finite() {
-            f64::from(volume.exit_margin.max(0.0))
+            (
+                &last_authored.as_ref().expect("authored grid cached").2,
+                changed,
+            )
         } else {
-            0.0
+            let authored_removed = last_authored.take().is_some();
+            (&*grid, authored_removed || grid.is_changed())
         };
-        let overlaps = inverse.is_finite()
-            && sources.iter().any(|(position, _)| {
-                let local = inverse.x_axis * (position[0] - center[0])
-                    + inverse.y_axis * (position[1] - center[1])
-                    + inverse.z_axis * (position[2] - center[2]);
-                match volume.shape {
-                    StreamingVolumeShape3d::Sphere { radius } => {
-                        let radius = f64::from(radius);
-                        radius.is_finite()
-                            && radius >= 0.0
-                            && local.length_squared() <= (radius + margin).powi(2)
-                    }
-                    StreamingVolumeShape3d::Box { bounds } => {
-                        distance_to_box2(
-                            local.to_array(),
-                            bounds.min().to_array().map(f64::from),
-                            bounds.max().to_array().map(f64::from),
-                        ) <= margin * margin
-                    }
-                }
-            });
-        if overlaps {
-            pinned_volumes.insert(entity);
-            for &scene in &volume.scenes {
-                desired.insert(
-                    scene,
-                    Demand {
-                        pinned: true,
-                        priority: 0,
-                        distance2: 0.0,
-                    },
-                );
-            }
-        }
+    if grid_changed {
+        *index = PartitionIndex::new(grid);
     }
-    state.pinned_volumes = pinned_volumes;
-    state.chunks.retain(|scene, chunk| {
-        if !desired.contains_key(scene) {
+
+    let source_inputs = || {
+        sources.iter().filter_map(|(source, pose)| {
+            let position = origin.local_to_world_f64(pose.translation());
+            let radius = source
+                .radius_override
+                .filter(|radius| radius.is_finite() && *radius >= 0.0)
+                .unwrap_or(grid.load_radius.max(0.0));
+            position.into_iter().all(f64::is_finite).then_some(Source {
+                position,
+                radius: f64::from(radius),
+            })
+        })
+    };
+    let volume_count = volumes.iter().len();
+    if grid_changed
+        || demand.residency_changed
+        || demand.origin != *origin
+        || demand.volume_count != volume_count
+        || volumes
+            .iter()
+            .any(|(_, volume, pose)| volume.is_changed() || pose.is_changed())
+        || !demand.sources.iter().copied().eq(source_inputs())
+    {
+        demand.origin = *origin;
+        demand.volume_count = volume_count;
+        demand.sources.clear();
+        demand.sources.extend(source_inputs());
+        demand.evaluate(grid, &index, chunks.keys().copied(), &volumes);
+    }
+
+    // Scene progress and retry inputs can change while the streaming inputs are stationary.
+    let previous_chunks = chunks.len();
+    let mut preloads = 0;
+    chunks.retain(|scene, chunk| {
+        if !demand.desired.contains_key(scene) {
             match chunk.phase {
                 ChunkPhase::Preloading(preload) => {
                     manager.cancel_preload(preload);
@@ -260,21 +323,22 @@ fn stream_chunks(
             },
             ChunkPhase::Backoff { .. } => {}
         }
+        preloads += usize::from(matches!(chunk.phase, ChunkPhase::Preloading(_)));
         true
     });
+    demand.residency_changed = chunks.len() != previous_chunks;
 
-    let mut desired: Vec<_> = desired.into_iter().collect();
-    desired.sort_unstable_by(|(a, lhs), (b, rhs)| lhs.order(*rhs).then_with(|| a.cmp(b)));
     let mut activation_budget = grid.max_activations_per_frame;
-    for &(scene, _) in &desired {
-        if activation_budget == 0 {
+    for &(scene, _) in &demand.ordered {
+        if activation_budget == 0 || preloads == 0 {
             break;
         }
-        if let Some(chunk) = state.chunks.get_mut(&scene)
+        if let Some(chunk) = chunks.get_mut(&scene)
             && let ChunkPhase::Preloading(preload) = chunk.phase
             && manager.preload_progress(preload) == Some(&SceneLoadProgress::Ready)
         {
             activation_budget -= 1;
+            preloads -= 1;
             if let Ok(instance) = manager.add_partition_scene(preload) {
                 chunk.phase = ChunkPhase::Activating(instance);
             } else {
@@ -282,16 +346,15 @@ fn stream_chunks(
             }
         }
     }
-    let mut preload_budget = grid
-        .max_concurrent_preloads
-        .saturating_sub(state.preload_count());
-    for (scene, _) in desired {
+    let mut preload_budget = grid.max_concurrent_preloads.saturating_sub(preloads);
+    for &(scene, _) in &demand.ordered {
         if preload_budget == 0 {
             break;
         }
-        match state.chunks.entry(scene) {
+        match chunks.entry(scene) {
             Entry::Vacant(entry) => {
                 preload_budget -= 1;
+                demand.residency_changed = true;
                 entry.insert(Chunk {
                     phase: ChunkPhase::Preloading(manager.preload_scene(scene)),
                     failures: 0,
@@ -316,14 +379,40 @@ fn stream_chunks(
     }
 }
 
-fn cell_bounds(cell: &WorldPartitionCell, size: f64) -> ([f64; 3], [f64; 3]) {
-    cell.bounds.map_or_else(
-        || {
-            let min = cell.coord.map(|coord| f64::from(coord) * size);
-            (min, min.map(|origin| origin + size))
-        },
-        |bounds| (bounds.min(), bounds.max()),
-    )
+fn overlaps_volume(
+    sources: &[Source],
+    volume: &StreamingVolume3d,
+    pose: &GlobalTransform3d,
+    origin: WorldOriginOffset3d,
+    margin: f64,
+) -> bool {
+    if !pose.affine().is_finite() {
+        return false;
+    }
+    let inverse = Mat3::from(pose.affine().matrix3).as_dmat3().inverse();
+    let center = origin.local_to_world_f64(pose.translation());
+    inverse.is_finite()
+        && sources.iter().any(|source| {
+            let position = source.position;
+            let local = inverse.x_axis * (position[0] - center[0])
+                + inverse.y_axis * (position[1] - center[1])
+                + inverse.z_axis * (position[2] - center[2]);
+            match volume.shape {
+                StreamingVolumeShape3d::Sphere { radius } => {
+                    let radius = f64::from(radius);
+                    radius.is_finite()
+                        && radius >= 0.0
+                        && local.length_squared() <= (radius + margin).powi(2)
+                }
+                StreamingVolumeShape3d::Box { bounds } => {
+                    distance_to_box2(
+                        local.to_array(),
+                        bounds.min().to_array().map(f64::from),
+                        bounds.max().to_array().map(f64::from),
+                    ) <= margin * margin
+                }
+            }
+        })
 }
 
 fn distance_to_box2(point: [f64; 3], min: [f64; 3], max: [f64; 3]) -> f64 {
