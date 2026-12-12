@@ -4,12 +4,10 @@ use std::{
     sync::Arc,
 };
 
-use nara_core::{
-    DocumentId, EntityUuid,
-    editor_ipc::{
-        EditorIpcErrorCode as Code, ProposalOpWire, ProposalStateWire as State, SubmitProposalWire,
-        VerifyBadgesWire,
-    },
+use nara_core::{DocumentId, EntityUuid};
+use nara_dev_protocol::editor_ipc::{
+    EditorIpcErrorCode as Code, ProposalOpWire, ProposalStateWire as State, SubmitProposalWire,
+    VerifyBadgesWire,
 };
 use nara_scene::authoring::{
     AuthoringSpatialSnapshot, SceneDocument, SceneEntity, SpatialSnapshotEntity, document_digest,

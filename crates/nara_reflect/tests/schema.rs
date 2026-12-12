@@ -304,9 +304,10 @@ fn stable_references_dense_fields_and_paths_share_the_same_value_tree() {
             demand: AssetReferenceDemand::Immediate
         }
     );
-    let locator =
-        nara_reflect::encode_asset_reference_value(&nara_asset::AssetRef::path("a.png").unwrap())
-            .unwrap();
+    let locator = nara_reflect::encode_asset_reference_value(
+        &nara_core::source::AssetRef::path("a.png").unwrap(),
+    )
+    .unwrap();
     assert!(!schema.fields()[0].accepts_value(&locator));
     assert_eq!(schema.fields()[1].shape(), &ComponentValueShape::EntityRef);
     assert_eq!(
@@ -438,7 +439,7 @@ fn postcard_reads_typed_components_and_rejects_bad_payloads() {
 #[cfg(feature = "postcard")]
 #[test]
 fn exported_schema_writes_the_same_postcard_as_the_native_codec() {
-    use nara_asset::{AssetProductRef, AssetRef, ImportedProductId};
+    use nara_core::source::{AssetProductRef, AssetRef, ImportedProductId};
     use nara_reflect::PostcardReference;
 
     #[derive(Component, Schema, Debug, PartialEq)]
@@ -460,7 +461,7 @@ fn exported_schema_writes_the_same_postcard_as_the_native_codec() {
 
     let id = bulk().source;
     let primary = AssetProductRef::primary(id);
-    let auxiliary = AssetProductRef::from_asset_id(
+    let auxiliary = AssetProductRef::new(
         id,
         ImportedProductId::parse_subproduct("011a8cc0-343a-4b95-8adb-3aa6d81977ed").unwrap(),
     );
@@ -480,7 +481,7 @@ fn exported_schema_writes_the_same_postcard_as_the_native_codec() {
             "parts".to_owned(),
             vec![
                 None,
-                Some(AssetRef::StableId(id.into())),
+                Some(AssetRef::StableId(id)),
                 Some(AssetRef::Product(primary)),
                 Some(AssetRef::Product(auxiliary)),
             ],

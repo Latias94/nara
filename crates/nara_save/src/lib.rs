@@ -7,7 +7,7 @@ use std::{fmt, future::Future, pin::Pin};
 #[cfg(any(unix, windows))]
 use std::{io, path::PathBuf};
 
-use nara_core::vfs::AssetPath;
+use nara_core::vfs::VfsPath;
 use nara_reflect::ComponentCodecError;
 
 #[cfg(any(unix, windows))]
@@ -309,7 +309,7 @@ fn is_portable_id(value: &str, punctuation: &[u8]) -> bool {
         && value
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || punctuation.contains(&byte))
-        && AssetPath::new(value).is_ok()
+        && VfsPath::new(value).is_ok()
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]

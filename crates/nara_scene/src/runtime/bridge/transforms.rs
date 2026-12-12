@@ -1,6 +1,6 @@
 use bevy_ecs::{
     change_detection::DetectChangesMut,
-    component::Mutable,
+    component::{Component, Mutable},
     prelude::{Entity, World},
 };
 use nara_core::{Quat, Vec2, Vec3};
@@ -13,7 +13,9 @@ use crate::spatial::{Transform2d, Transform3d};
 
 use super::{LiveEntityAddress, ResponseBudget, RuntimeBridgeError, RuntimeBridgeLimits, resolve};
 
-pub(super) trait PackedTransform: Schema<Mutability = Mutable> + Copy + PartialEq {
+pub(super) trait PackedTransform:
+    Component<Mutability = Mutable> + Schema + Copy + PartialEq
+{
     const STRIDE: usize;
     const FIELDS: [&str; 3] = ["translation", "rotation", "scale"];
 
@@ -179,7 +181,7 @@ fn validation(component: &ComponentTypeId, message: impl Into<String>) -> Runtim
     .into()
 }
 
-fn resolve_transform<'world, Transform: Schema>(
+fn resolve_transform<'world, Transform: Component + Schema>(
     world: &'world World,
     target: LiveEntityAddress,
     component: &ComponentTypeId,

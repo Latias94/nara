@@ -14,7 +14,7 @@ use std::{
     fmt::Display,
 };
 
-use nara_core::{AssetId, DocumentId, EntityUuid, vfs::AssetPath};
+use nara_core::{AssetId, DocumentId, EntityUuid, vfs::VfsPath};
 use nara_reflect::{ComponentSchemaCatalog, ComponentTypeId, ComponentValue};
 use thiserror::Error;
 
@@ -52,7 +52,7 @@ pub struct ExpandedScene {
     pub provenance: BTreeMap<EntityUuid, PrefabProvenance>,
     /// Hints from the scene and every loaded prefab, indexed by durable ID rather than alias.
     /// When hints disagree, the original scene and then the first visited prefab take precedence.
-    pub asset_hints: BTreeMap<AssetId, AssetPath>,
+    pub asset_hints: BTreeMap<AssetId, VfsPath>,
     /// Overrides retained in the input but not applied because the component was opaque.
     pub deferred_overrides: Vec<DeferredPrefabOverride>,
     instance_ids: InstanceEntityIds,

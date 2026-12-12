@@ -122,7 +122,7 @@ enum DependencySource<'a> {
 impl<'a> ImportContext<'a> {
     #[must_use]
     pub fn new(meta: &'a AssetMeta, target: &'a str) -> Self {
-        let source_id = AssetId::try_from(meta.id()).expect("asset sidecars have non-nil IDs");
+        let source_id = meta.id();
         Self {
             source_id,
             meta,

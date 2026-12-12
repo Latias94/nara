@@ -3,7 +3,7 @@
 use nara_app::App;
 use nara_asset::{AssetPlugin, AssetProductRef, image::ImageExtent};
 use nara_core::{AssetId, Color, EntityUuid, Quat, Vec2, Vec3};
-use nara_ecs::World;
+use nara_ecs::{Component, World};
 use nara_reflect::{
     ComponentRegistryPlugin, ComponentSchemaCatalog, ComponentValue, Schema, component_registry,
     validate_component_value,
@@ -25,7 +25,7 @@ fn entity(index: u32) -> EntityUuid {
 fn heightfield() -> AssetId {
     "0193f990-1111-7000-8001-000000000001".parse().unwrap()
 }
-fn round_trip<T: Schema + Default>(edited: T) {
+fn round_trip<T: Component + Schema + Default>(edited: T) {
     let schemas = builtin_render_data_schemas().unwrap();
     let schema = schemas
         .iter()
@@ -45,7 +45,7 @@ fn round_trip<T: Schema + Default>(edited: T) {
         "terrain".into(),
         SceneAsset {
             id: heightfield(),
-            hint: nara_core::vfs::AssetPath::new("fixture.heightfield.ron").unwrap(),
+            hint: nara_core::vfs::VfsPath::new("fixture.heightfield.ron").unwrap(),
         },
     );
     for index in 1..=6 {

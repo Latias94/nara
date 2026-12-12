@@ -1,8 +1,5 @@
 use std::collections::BTreeSet;
 
-use nara::core::visual_verification::{
-    CameraOverride, CameraTarget, CaptureSettings, viewport_height,
-};
 use nara::{
     core::{Color, Mat3, Mat4, Vec3},
     ecs::{Entity, Or, With, World},
@@ -16,6 +13,9 @@ use nara::{
         },
         spatial::{InheritedVisibility, Transform2d, Transform3d},
     },
+};
+use nara_dev_protocol::visual_verification::{
+    CameraOverride, CameraTarget, CaptureSettings, viewport_height,
 };
 
 use crate::wire::{

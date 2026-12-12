@@ -3,14 +3,12 @@ use std::{
     path::Path,
 };
 
-use nara_core::{
-    AssetId, EntityUuid,
-    visual_verification::{
-        Aov, Backend, Budget, CameraOverride, CameraTarget, CaptureAovEncoding, CaptureAovEvidence,
-        CaptureCamera, CaptureCameraPose, CaptureCameraSource, CaptureComparison,
-        CaptureComparisonBudgets, CaptureOutputPlan, CaptureProjection, CaptureReport,
-        CaptureSettings, CaptureSeverity, CaptureViewEvidence, CaptureViewOutput, VisualProbe,
-    },
+use nara_core::{AssetId, EntityUuid};
+use nara_dev_protocol::visual_verification::{
+    Aov, Backend, Budget, CameraOverride, CameraTarget, CaptureAovEncoding, CaptureAovEvidence,
+    CaptureCamera, CaptureCameraPose, CaptureCameraSource, CaptureComparison,
+    CaptureComparisonBudgets, CaptureOutputPlan, CaptureProjection, CaptureReport, CaptureSettings,
+    CaptureSeverity, CaptureViewEvidence, CaptureViewOutput, VisualProbe,
 };
 
 pub(super) fn valid(

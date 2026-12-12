@@ -3,7 +3,6 @@ pub mod bridge;
 mod hot_reload;
 mod manager;
 mod prefab_asset;
-mod schema_properties;
 mod tilemap;
 
 use std::{
@@ -25,7 +24,7 @@ use nara_asset::{
     RuntimeAssetSource,
 };
 use nara_core::{AssetId, EntityUuid};
-use nara_reflect::{COMPONENT_REGISTRY_PLUGIN_ID, RegisterSchema, Schema};
+use nara_reflect::{COMPONENT_REGISTRY_PLUGIN_ID, RegisterSchema, Schema, SchemaPropertyOps};
 use thiserror::Error;
 
 use crate::{
@@ -50,7 +49,6 @@ pub use manager::{
     switch_scene_sync,
 };
 pub use prefab_asset::{PrefabAsset, PrefabAssetLoader};
-pub use schema_properties::{SchemaPropertyError, SchemaPropertyOps, SchemaPropertyValues};
 pub use tilemap::{ResolveTilemapAssets, TilemapAsset};
 
 /// Validated NSCN bytes with the immediate and deferred product references required by their
@@ -564,11 +562,11 @@ pub fn register_scene_dependency_validator<T: Component>(
 pub trait RegisterSceneComponent {
     /// Registers both the native scene codec and its discoverable Schema.
     /// Re-registering an installed native type has no effect.
-    fn register_scene_component<T: Schema>(&mut self) -> Result<&mut Self, SceneError>;
+    fn register_scene_component<T: Component + Schema>(&mut self) -> Result<&mut Self, SceneError>;
 }
 
 impl RegisterSceneComponent for App {
-    fn register_scene_component<T: Schema>(&mut self) -> Result<&mut Self, SceneError> {
+    fn register_scene_component<T: Component + Schema>(&mut self) -> Result<&mut Self, SceneError> {
         let registry = self
             .world()
             .get_resource::<SceneRegistry>()

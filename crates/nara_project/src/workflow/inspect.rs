@@ -19,7 +19,7 @@ use std::{
 
 use nara_asset::{
     AssetMeta, AssetProductRef, AssetRecord, AssetScanError, AssetScanReport, AssetSourcePath,
-    MODEL_IMPORTER, NpakEntryKind, ProjectAssetDatabase, StableAssetId, source::ProjectAssetSource,
+    MODEL_IMPORTER, NpakEntryKind, ProjectAssetDatabase, source::ProjectAssetSource,
 };
 use nara_core::{AssetId, EntityUuid, vfs::DirAssetSource};
 use nara_reflect::ComponentSchemaCatalog;
@@ -439,9 +439,7 @@ impl Inspection {
     }
 
     fn record_for_id(&self, id: AssetId) -> Option<&AssetRecord> {
-        self.scan
-            .database
-            .record_for_stable_id(StableAssetId::from_uuid(id.as_uuid()))
+        self.scan.database.record_for_stable_id(id)
     }
 
     fn indexed_asset<'a>(&self, record: &'a AssetRecord) -> Option<IndexedAsset<'a>> {
@@ -563,7 +561,7 @@ impl<'a> IndexedAsset<'a> {
         Some(Self {
             record,
             meta: record.meta()?,
-            id: AssetId::try_from(record.stable_id()).ok()?,
+            id: record.stable_id(),
         })
     }
 

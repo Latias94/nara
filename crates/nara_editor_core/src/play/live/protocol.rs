@@ -5,7 +5,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use nara_core::dev_channel::{
+use nara_dev_protocol::dev_channel::{
     DevChannelFrame, DevControlCommand, DevFrameEncoding, DevFrameKind, TOPIC_BRIDGE,
 };
 use nara_reflect::{

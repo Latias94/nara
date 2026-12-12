@@ -8,7 +8,7 @@ use std::{
     },
 };
 
-use nara_core::{AssetId, DocumentId, EntityUuid, vfs::AssetPath};
+use nara_core::{AssetId, DocumentId, EntityUuid, vfs::VfsPath};
 use nara_reflect::{
     ComponentCodecError, ComponentFieldPath, ComponentFieldPathError, ComponentSchema,
     ComponentTypeId, ComponentValue,
@@ -793,11 +793,11 @@ impl EditorSession {
     }
 
     /// Refreshes informational paths for declared aliases and schema-typed references.
-    pub fn refresh_asset_hints(&mut self, hint: impl Fn(AssetId) -> Option<AssetPath>) {
+    pub fn refresh_asset_hints(&mut self, hint: impl Fn(AssetId) -> Option<VfsPath>) {
         self.poll_gizmo_lease();
         let scene = &mut self.document.scene;
         let mut assets = scene.assets.clone();
-        let hint = |id| hint(id).filter(|path| *path != AssetPath::ROOT);
+        let hint = |id| hint(id).filter(|path| *path != VfsPath::ROOT);
         for asset in assets.values_mut() {
             if let Some(path) = hint(asset.id) {
                 asset.hint = path;

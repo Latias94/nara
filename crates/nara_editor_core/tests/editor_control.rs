@@ -8,14 +8,12 @@ use std::{
     time::{Duration, Instant},
 };
 
-use nara_core::{
-    AssetId, DocumentId, EntityUuid, Quat, Vec3,
-    editor_ipc::{
-        EDITOR_IPC_PROTOCOL_VERSION, EditorControlEnvelope, EditorControlRequest as Request,
-        EditorControlResponse as Response, EditorIpcErrorCode as Code,
-        ProposalDecisionWire as Decision, ProposalOpWire as Op, ProposalStateWire as State,
-        SubmitProposalWire, VerifyBadgesWire,
-    },
+use nara_core::{AssetId, DocumentId, EntityUuid, Quat, Vec3};
+use nara_dev_protocol::editor_ipc::{
+    EDITOR_IPC_PROTOCOL_VERSION, EditorControlEnvelope, EditorControlRequest as Request,
+    EditorControlResponse as Response, EditorIpcErrorCode as Code,
+    ProposalDecisionWire as Decision, ProposalOpWire as Op, ProposalStateWire as State,
+    SubmitProposalWire, VerifyBadgesWire,
 };
 use nara_editor_core::{
     EditorCommand, EditorDocument, EditorError, EditorRegistry, EditorSession,
@@ -1031,7 +1029,7 @@ fn rebinding_unused_asset_aliases_stales_all_alias_operation_forms_and_badges() 
         "resource".into(),
         SceneAsset {
             id: asset_a,
-            hint: nara_core::vfs::AssetPath::new("a.mesh").unwrap(),
+            hint: nara_core::vfs::VfsPath::new("a.mesh").unwrap(),
         },
     );
     let dir = tempfile::tempdir().unwrap();

@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 
 use bevy_ecs::{component::Component, hierarchy::ChildOf, world::World};
 use nara_asset::{AssetProductRef, AssetRef, ImportedProductId};
-use nara_core::{AssetId, Color, DocumentId, EntityUuid, Vec2, vfs::AssetPath};
+use nara_core::{AssetId, Color, DocumentId, EntityUuid, Vec2, vfs::VfsPath};
 use nara_reflect::{
     ComponentCodecError, ComponentSchemaCatalog, ComponentSchemaVersion, ComponentTypeId,
     ComponentValue, ComponentValueRef, PackedU16, Schema, TypeSchema, validate_component_value,
@@ -216,14 +216,14 @@ fn prefab_cook_is_deterministic_and_matches_the_native_authored_components() {
         "gate".into(),
         SceneAsset {
             id: asset(250),
-            hint: AssetPath::new("assets/gate.mat2d.ron").unwrap(),
+            hint: VfsPath::new("assets/gate.mat2d.ron").unwrap(),
         },
     );
     prefab.assets.insert(
         "unused".into(),
         SceneAsset {
             id: asset(17),
-            hint: AssetPath::new("assets/unused.png").unwrap(),
+            hint: VfsPath::new("assets/unused.png").unwrap(),
         },
     );
     let schemas = catalog();
@@ -317,8 +317,8 @@ fn cooked_product_keys_keep_source_and_product_identity() {
     let source_id = asset(500);
     let product = ImportedProductId::subproduct(Uuid::from_u128(2)).unwrap();
     let primary = AssetProductRef::primary(source_id);
-    let auxiliary = AssetProductRef::from_asset_id(source_id, product);
-    let other_source = AssetProductRef::from_asset_id(asset(501), product);
+    let auxiliary = AssetProductRef::new(source_id, product);
+    let other_source = AssetProductRef::new(asset(501), product);
     let expected = ProductRefs {
         implicit: source_id,
         explicit: [other_source, primary, auxiliary, auxiliary]
@@ -334,7 +334,7 @@ fn cooked_product_keys_keep_source_and_product_identity() {
         "bundle".into(),
         SceneAsset {
             id: source_id,
-            hint: AssetPath::new("assets/bundle.glb").unwrap(),
+            hint: VfsPath::new("assets/bundle.glb").unwrap(),
         },
     );
     let schemas =
@@ -359,7 +359,7 @@ fn cooked_product_keys_keep_source_and_product_identity() {
     let entity_count = world.entity_count();
 
     let mut changed = output.bytes;
-    let sibling = AssetProductRef::from_asset_id(
+    let sibling = AssetProductRef::new(
         source_id,
         ImportedProductId::subproduct(Uuid::from_u128(3)).unwrap(),
     );

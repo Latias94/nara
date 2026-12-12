@@ -13,7 +13,7 @@ use std::{
 };
 
 use nara_asset::cooked::NpakArchive;
-use nara_core::visual_verification::{
+use nara_dev_protocol::visual_verification::{
     CaptureEvidence, CaptureOutputPlan, CaptureReport, CaptureSettings, CaptureSeverity,
 };
 use serde::Serialize;
@@ -444,7 +444,7 @@ fn failure(code: &str, message: impl Into<String>) -> Diagnostic {
 mod tests {
     use super::*;
     use nara_asset::cooked::{NpakCompression, NpakEntryKind, NpakError, NpakInput, write_npak};
-    use nara_core::visual_verification::{Aov, CaptureViewOutput};
+    use nara_dev_protocol::visual_verification::{Aov, CaptureViewOutput};
 
     fn archive(payload: &[u8]) -> File {
         let mut file = tempfile::tempfile().unwrap();

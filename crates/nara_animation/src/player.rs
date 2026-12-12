@@ -18,13 +18,11 @@ use nara_app::{
 };
 use nara_asset::{
     ASSET_PLUGIN_ID, AssetError, AssetLoadSet, AssetProductRef, AssetServer, AssetSlotRevision,
-    AssetStates, AssetVersion, Assets, Handle, ImportedProductId,
+    AssetStates, AssetVersion, Assets, Handle,
 };
 use nara_core::{AssetId, EntityUuid};
-use nara_reflect::{ComponentCodecError, ComponentFieldPath, ComponentTypeId};
-use nara_scene::{
-    SceneManager, SceneMember, SceneUpdateSet, SchemaPropertyError, components::AnimationSource,
-};
+use nara_reflect::{ComponentCodecError, ComponentFieldPath, ComponentTypeId, SchemaPropertyError};
+use nara_scene::{SceneManager, SceneMember, SceneUpdateSet, components::AnimationSource};
 
 use super::{
     AnimationTargetEntities, AnimationTargetScope, KeyframeValue, PropertyAnimationClip,
@@ -503,7 +501,7 @@ fn resident_clip(
     assets: &Assets<PropertyAnimationClip>,
     id: AssetId,
 ) -> Option<Handle<PropertyAnimationClip>> {
-    let product = AssetProductRef::new(id.into(), ImportedProductId::PRIMARY).ok()?;
+    let product = AssetProductRef::primary(id);
     server
         .get_product_handle(product)
         .filter(|&handle| assets.get(handle).is_some())

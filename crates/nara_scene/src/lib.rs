@@ -7,14 +7,10 @@ extern crate self as nara_scene;
 pub mod cook;
 #[cfg(feature = "cooked")]
 pub mod cooked;
-#[cfg(any(feature = "authoring", feature = "cooked"))]
-pub use nara_content::{loc, table};
 #[cfg(feature = "cooked")]
 use nara_scene_data::prefab_identity;
 #[cfg(feature = "runtime")]
 mod runtime;
-#[cfg(feature = "save")]
-pub use nara_save as save;
 #[cfg(feature = "authoring")]
 pub mod authoring {
     #[cfg(any(unix, windows))]
@@ -79,8 +75,6 @@ pub use runtime::{
 };
 #[cfg(all(feature = "hot-reload", any(unix, windows)))]
 pub use runtime::{SceneHotReloadEvent, SceneHotReloadPlugin};
-#[cfg(feature = "runtime")]
-pub use runtime::{SchemaPropertyError, SchemaPropertyOps, SchemaPropertyValues};
 pub use spatial::{SPATIAL_PLUGIN_ID, SpatialPlugin, SpatialSet, Visibility};
 
 /// Common scene, hierarchy, and spatial APIs for the enabled scene features.
@@ -106,7 +100,7 @@ pub mod prelude {
 
 /// Registers a built-in with the reflection catalog and any installed native scene registry.
 #[cfg(feature = "runtime")]
-pub fn register_builtin_scene_component<T: nara_reflect::Schema>(
+pub fn register_builtin_scene_component<T: Component + nara_reflect::Schema>(
     app: &mut nara_app::App,
 ) -> Result<(), Box<SceneError>> {
     use nara_reflect::RegisterSchema as _;

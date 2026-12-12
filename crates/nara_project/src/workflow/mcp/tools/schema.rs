@@ -1,4 +1,4 @@
-use nara_core::editor_ipc::{
+use nara_dev_protocol::editor_ipc::{
     MAX_LIVE_SNAPSHOT_BYTES, MAX_PROPOSAL_ENTITY_REVS, MAX_PROPOSAL_ID_BYTES, MAX_PROPOSAL_OPS,
 };
 use serde_json::{Value, json};

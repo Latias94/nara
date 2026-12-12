@@ -1,10 +1,10 @@
 use bevy_ecs::{entity::Entity, world::World};
 use nara_reflect::{
     ComponentCodecError, ComponentFieldPath, ComponentTypeId, ComponentValue, ComponentValueKind,
-    Schema, SchemaValue,
+    Schema, SchemaPropertyOps, SchemaPropertyValues, SchemaValue,
 };
 use nara_scene::{
-    SceneRegistry, SchemaPropertyOps, SchemaPropertyValues,
+    SceneRegistry,
     spatial::{MorphWeights3d, Transform3d},
 };
 

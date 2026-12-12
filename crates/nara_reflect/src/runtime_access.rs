@@ -7,7 +7,7 @@ use std::{
 };
 
 use nara_app::{App, PluginError};
-use nara_ecs::{Entity, Resource, World, bevy_ecs::component::Mutable};
+use nara_ecs::{Component, Entity, Resource, World, bevy_ecs::component::Mutable};
 use thiserror::Error;
 
 use crate::{
@@ -228,7 +228,7 @@ pub struct RuntimeCapabilities {
 }
 
 impl RuntimeCapabilities {
-    pub fn register<T: Schema<Mutability = Mutable>>(
+    pub fn register<T: Component<Mutability = Mutable> + Schema>(
         &mut self,
         permissions: RuntimeComponentPermissions,
     ) -> Result<&mut Self, RuntimeAccessRegistrationError> {
@@ -272,7 +272,7 @@ impl RuntimeCapabilities {
     }
 
     /// Authorizes direct access to the registered Rust component and every requested field.
-    pub fn check_typed_access<T: Schema>(
+    pub fn check_typed_access<T: Component + Schema>(
         &self,
         operation: RuntimeAccessOperation,
         fields: &[ComponentFieldPath],
@@ -432,14 +432,14 @@ impl RuntimeCapabilities {
 }
 
 pub trait RegisterRuntimeAccess {
-    fn register_runtime_access<T: Schema<Mutability = Mutable>>(
+    fn register_runtime_access<T: Component<Mutability = Mutable> + Schema>(
         &mut self,
         permissions: RuntimeComponentPermissions,
     ) -> Result<&mut Self, RuntimeAccessRegistrationError>;
 }
 
 impl RegisterRuntimeAccess for App {
-    fn register_runtime_access<T: Schema<Mutability = Mutable>>(
+    fn register_runtime_access<T: Component<Mutability = Mutable> + Schema>(
         &mut self,
         permissions: RuntimeComponentPermissions,
     ) -> Result<&mut Self, RuntimeAccessRegistrationError> {
@@ -450,7 +450,7 @@ impl RegisterRuntimeAccess for App {
 }
 
 impl RegisterRuntimeAccess for World {
-    fn register_runtime_access<T: Schema<Mutability = Mutable>>(
+    fn register_runtime_access<T: Component<Mutability = Mutable> + Schema>(
         &mut self,
         permissions: RuntimeComponentPermissions,
     ) -> Result<&mut Self, RuntimeAccessRegistrationError> {
@@ -463,7 +463,7 @@ impl RegisterRuntimeAccess for World {
 }
 
 impl RegisteredComponent {
-    fn new<T: Schema<Mutability = Mutable>>(
+    fn new<T: Component<Mutability = Mutable> + Schema>(
         permissions: RuntimeComponentPermissions,
     ) -> Result<Self, RuntimeAccessRegistrationError> {
         let schema = T::type_schema()?;
@@ -530,7 +530,7 @@ fn editable_field(
     Ok(())
 }
 
-fn read_component<T: Schema>(
+fn read_component<T: Component + Schema>(
     world: &World,
     entity: Entity,
     schema: &TypeSchema,
@@ -556,7 +556,7 @@ fn read_component<T: Schema>(
         .map_err(|error| codec_error(schema, error))
 }
 
-fn read_field<T: Schema>(
+fn read_field<T: Component + Schema>(
     world: &World,
     entity: Entity,
     schema: &TypeSchema,
@@ -569,7 +569,7 @@ fn read_field<T: Schema>(
         .map_err(|error| codec_error(schema, error))
 }
 
-fn write_field<T: Schema<Mutability = Mutable>>(
+fn write_field<T: Component<Mutability = Mutable> + Schema>(
     world: &mut World,
     entity: Entity,
     schema: &TypeSchema,
@@ -598,7 +598,7 @@ fn write_field<T: Schema<Mutability = Mutable>>(
     Ok(())
 }
 
-fn insert_component<T: Schema>(
+fn insert_component<T: Component + Schema>(
     world: &mut World,
     entity: Entity,
     schema: &TypeSchema,
@@ -621,7 +621,7 @@ fn insert_component<T: Schema>(
     Ok(())
 }
 
-fn remove_component<T: Schema>(
+fn remove_component<T: Component + Schema>(
     world: &mut World,
     entity: Entity,
 ) -> Result<bool, RuntimeAccessError> {

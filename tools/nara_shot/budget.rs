@@ -3,10 +3,10 @@ use std::{io, time::Instant};
 use nara::{
     app::profiling::RuntimeBudgetSnapshot,
     asset::{AssetStates, cooked::NpakArchive, is_runtime_asset_resident},
-    core::visual_verification::open_regular,
     render_core::{ExtractedViews, RenderFrameSourceGeneration, RenderFrameTarget},
     render_wgpu::OffscreenFrame,
 };
+use nara_dev_protocol::visual_verification::open_regular;
 use serde_json::{Value, json};
 
 use crate::{

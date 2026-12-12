@@ -13,9 +13,9 @@ pub use native::{DirAssetSource, write_atomic};
 
 /// A source-relative UTF-8 path with `/` separators and portable filenames.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct AssetPath(String);
+pub struct VfsPath(String);
 
-impl AssetPath {
+impl VfsPath {
     /// The source directory itself, with an empty string representation.
     pub const ROOT: Self = Self(String::new());
 
@@ -45,7 +45,7 @@ impl AssetPath {
     }
 }
 
-impl fmt::Display for AssetPath {
+impl fmt::Display for VfsPath {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str(self.as_str())
     }
@@ -81,13 +81,13 @@ pub(crate) fn is_portable_component(name: &str) -> bool {
 /// A synchronous byte source. Runtime owners choose how to schedule its I/O.
 pub trait AssetSource: Send + Sync {
     /// Reads a complete file. A directory returns [`io::ErrorKind::IsADirectory`].
-    fn read_bytes(&self, path: &AssetPath) -> io::Result<Vec<u8>>;
+    fn read_bytes(&self, path: &VfsPath) -> io::Result<Vec<u8>>;
 
     /// Checks for a file or directory. I/O failures are reported as `false`.
-    fn exists(&self, path: &AssetPath) -> bool;
+    fn exists(&self, path: &VfsPath) -> bool;
 
     /// Lists immediate children in lexicographic order, with paths relative to the source root.
-    fn list_dir(&self, dir: &AssetPath) -> io::Result<Vec<AssetPath>>;
+    fn list_dir(&self, dir: &VfsPath) -> io::Result<Vec<VfsPath>>;
 }
 
 /// A byte source whose directory structure is inferred from its files.
@@ -103,7 +103,7 @@ impl MemoryAssetSource {
     }
 
     /// Inserts or replaces a file and creates its parent directories as needed.
-    pub fn insert(&mut self, path: &AssetPath, bytes: impl Into<Vec<u8>>) -> io::Result<()> {
+    pub fn insert(&mut self, path: &VfsPath, bytes: impl Into<Vec<u8>>) -> io::Result<()> {
         if self.is_directory(path) {
             return Err(io::ErrorKind::IsADirectory.into());
         }
@@ -114,8 +114,8 @@ impl MemoryAssetSource {
         Ok(())
     }
 
-    fn files_below(&self, dir: &AssetPath) -> impl Iterator<Item = &str> {
-        let prefix = if dir == &AssetPath::ROOT {
+    fn files_below(&self, dir: &VfsPath) -> impl Iterator<Item = &str> {
+        let prefix = if dir == &VfsPath::ROOT {
             String::new()
         } else {
             format!("{dir}/")
@@ -125,11 +125,11 @@ impl MemoryAssetSource {
             .map_while(move |(path, _)| path.strip_prefix(&prefix))
     }
 
-    fn is_directory(&self, path: &AssetPath) -> bool {
-        path == &AssetPath::ROOT || self.files_below(path).next().is_some()
+    fn is_directory(&self, path: &VfsPath) -> bool {
+        path == &VfsPath::ROOT || self.files_below(path).next().is_some()
     }
 
-    fn has_file_ancestor(&self, path: &AssetPath) -> bool {
+    fn has_file_ancestor(&self, path: &VfsPath) -> bool {
         let path = path.as_str();
         path.match_indices('/')
             .any(|(end, _)| self.files.contains_key(&path[..end]))
@@ -137,7 +137,7 @@ impl MemoryAssetSource {
 }
 
 impl AssetSource for MemoryAssetSource {
-    fn read_bytes(&self, path: &AssetPath) -> io::Result<Vec<u8>> {
+    fn read_bytes(&self, path: &VfsPath) -> io::Result<Vec<u8>> {
         if let Some(bytes) = self.files.get(path.as_str()) {
             return Ok(bytes.clone());
         }
@@ -151,16 +151,16 @@ impl AssetSource for MemoryAssetSource {
         .into())
     }
 
-    fn exists(&self, path: &AssetPath) -> bool {
+    fn exists(&self, path: &VfsPath) -> bool {
         self.files.contains_key(path.as_str()) || self.is_directory(path)
     }
 
-    fn list_dir(&self, dir: &AssetPath) -> io::Result<Vec<AssetPath>> {
+    fn list_dir(&self, dir: &VfsPath) -> io::Result<Vec<VfsPath>> {
         let children: BTreeSet<_> = self
             .files_below(dir)
             .map(|path| path.split_once('/').map_or(path, |(name, _)| name))
             .collect();
-        if children.is_empty() && dir != &AssetPath::ROOT {
+        if children.is_empty() && dir != &VfsPath::ROOT {
             return Err(
                 if self.files.contains_key(dir.as_str()) || self.has_file_ancestor(dir) {
                     io::ErrorKind::NotADirectory

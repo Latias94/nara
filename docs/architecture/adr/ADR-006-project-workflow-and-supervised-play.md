@@ -62,13 +62,13 @@ cache so host and WebGPU products use distinct target keys where required.
 
 ### Native Development Channel v1
 
-- Opt in via `nara_core/dev-channel` and the game's `nara_window/supervised-play` feature.
+- Opt in via the game's `nara_window/supervised-play` feature, which enables `nara_dev_protocol`.
   The supervisor binds IPv4 loopback at `127.0.0.1:0` and sets `NARA_DEV_CHANNEL_ADDR`.
   The game runs standalone when the address is absent. Stdin carries one 256-bit token as
   64 hex digits followed by LF or CRLF, then the supervisor closes the pipe.
 - Both peers verify `NDC1` and one 128-bit half of the token before exchanging frames. The game
   sends the first half. The host replies with the second. Both endpoints reject non-loopback
-  addresses (`crates/nara_core/src/dev_channel.rs`). The host keeps up to eight pending peers
+  addresses (`crates/nara_dev_protocol/src/dev_channel.rs`). The host keeps up to eight pending peers
   with 500 ms authentication deadlines and closes the listener on the first successful handshake.
 - Each frame starts with a little-endian `u32` body length, then a `u64` sequence, `u16` topic
   length, `u16` flags, topic, and up to 4 MiB of payload. Topics use 1 to 128 ASCII bytes in
@@ -88,7 +88,7 @@ cache so host and WebGPU products use distinct target keys where required.
 - The game exits on disconnect. Process containment enforces Stop if graceful retirement fails.
   Child `stdout` and `stderr` remain independent console streams. Keep `NDC1` strictly 1:1 between
   a supervised Play child and its owning supervisor; external tooling (such as future MCP servers)
-  interacts with an active editor through shared `nara_core::editor_ipc` DTOs over a separate
+  interacts with an active editor through shared `nara_dev_protocol::editor_ipc` DTOs over a separate
   user-private Editor Control IPC boundary rather than sharing `NDC1`.
 
 ## Consequences & Trade-offs

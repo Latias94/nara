@@ -2,7 +2,7 @@ use nara_asset::{
     AssetSourcePath,
     cooked::{AssetBuildManifest, SegmentId},
 };
-use nara_scene::{
+use nara_content::{
     loc::{LocEntry, LocalizationCatalog},
     table::DataTableAsset,
 };

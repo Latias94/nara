@@ -1,6 +1,6 @@
 use std::{collections::BTreeSet, ffi::OsString, ops::Deref, path::PathBuf, time::Duration};
 
-use nara::core::visual_verification::CaptureSettings;
+use nara_dev_protocol::visual_verification::CaptureSettings;
 
 pub const HELP: &str = "\
 Capture a cooked Nara scene to PNG without opening a window.
@@ -201,7 +201,7 @@ mod tests {
 
     #[test]
     fn repeatable_settings_survive_helper_argument_forwarding() {
-        use nara::core::visual_verification::{Aov, VisualProbe};
+        use nara_dev_protocol::visual_verification::{Aov, VisualProbe};
 
         let Command::Capture(options, _) = capture(&[
             "--camera",
@@ -253,7 +253,7 @@ mod tests {
     #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     #[test]
     fn all_generated_outputs_are_validated() {
-        use nara::core::visual_verification::Aov;
+        use nara_dev_protocol::visual_verification::Aov;
 
         let root = tempfile::tempdir().unwrap();
         let out = root.path().join("shot.png");

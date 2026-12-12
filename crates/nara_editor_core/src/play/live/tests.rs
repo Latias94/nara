@@ -1,4 +1,4 @@
-use nara_core::dev_channel::{DevChannelFrame, DevFrameEncoding, TOPIC_BRIDGE};
+use nara_dev_protocol::dev_channel::{DevChannelFrame, DevFrameEncoding, TOPIC_BRIDGE};
 use nara_reflect::{ComponentCapability, ComponentSchema, ComponentSchemaCatalog, Schema};
 use nara_scene::{
     authoring::{PrefabInstance, SceneComponent, SceneEntity, builtin_component_schemas},

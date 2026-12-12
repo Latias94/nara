@@ -81,7 +81,7 @@ impl AssetLoadContext<'_> {
         #[cfg(all(feature = "hot-reload", any(unix, windows)))]
         if let Some(catalogue) = &self.catalogue {
             self.project_inputs.watched.insert(id);
-            return catalogue.record_for_stable_id(id.into())?.meta().cloned();
+            return catalogue.record_for_stable_id(id)?.meta().cloned();
         }
         self.source.backend().meta(id)
     }
@@ -180,7 +180,7 @@ impl AssetLoadContext<'_> {
                     .catalogue
                     .as_ref()
                     .unwrap()
-                    .record_for_stable_id(target.source())
+                    .record_for_stable_id(target.source_id())
                     .and_then(|record| record.meta())
                     .and_then(|meta| crate::builtin_importer_primary_kind(meta.importer()))
             {

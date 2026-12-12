@@ -23,17 +23,20 @@ dependencies. Shared textures require Cargo to resolve the same WGPU package ide
 Dependencies point inward toward a dimension-independent, GPU- and window-free core. Runtime
 crates own game services. `nara_scene_data` owns scene authoring documents, built-in component
 schemas, and spatial propagation. `nara_content` owns localization and typed game tables, and
-`nara_save` owns checkpoint storage. `nara_scene` re-exports their APIs. `nara_render_data` owns GPU- and window-free rendering authoring
+`nara_save` owns checkpoint storage. The facade exposes them directly through `nara::content`
+and `nara::save`. `nara_render_data` owns GPU- and window-free rendering authoring
 components and schemas strictly one-way above `nara_scene` so 2D/3D/UI renderers and headless Cook
 share exact component identities without linking `wgpu` or `winit`; `headless` excludes it. The
 native shell connects the UI-framework-independent `nara_editor_core` to those services. Keep
 `nara_render_data`, `nara_project`, and `nara_import_baozi` free of `wgpu` and `winit`. `nara_gameplay_3d` sits above `nara_render_3d` (zero direct `wgpu` usage) to own camera rigs, picking, and pose processing while keeping `nara_render_3d` free of input, physics, and gameplay middleware.
 
-`nara_scene` owns scene loading and native Schema field access. `nara_scene_data` owns shared
-prefab target bindings. `nara_animation` depends on these seams for clips, graphs, tweens, and
-sequencer timelines. Only its `cook` feature selects Spade for blend-space baking.
+`nara_core::source` owns `AssetId`, source paths, and product references. `nara_reflect` uses
+those values directly and owns native Schema field access. `nara_asset` re-exports the canonical
+asset values and adds runtime handles, catalogs, and loading. `nara_scene` owns scene loading and
+`nara_scene_data` owns shared prefab target bindings. `nara_animation` uses those seams for clips,
+graphs, tweens, and timelines. Only its `cook` feature selects Spade for blend-space baking.
 
-The root facade exposes `DefaultPlugins` and `prelude`. Of the 34 crates under `crates/`, 32 belong
+The root facade exposes `DefaultPlugins` and `prelude`. Of the 35 crates under `crates/`, 33 belong
 to the main workspace. The two frozen editor crates build in the standalone editor workspace.
 The root package builds `tools/nara_shot/main.rs` as a separate `nara-shot` executable only with
 `tool-shot`. The headless CLI dispatches it out of process. See [the workspace map](../overview.md).
@@ -44,19 +47,20 @@ The root package builds `tools/nara_shot/main.rs` as a separate `nara-shot` exec
 | --- | --- |
 | `headless` | Core simulation and replay with zero GPU, windowing, Fret, or native device dependencies. |
 | `2d` | 2D rendering and Rapier 2D with no desktop shell, UI, audio devices, or 3D renderer and physics. |
-| `3d` | 3D rendering, Rapier 3D, input, and `ScenePlugin` for cooked scene loading. The profile stays free of Winit, UI, audio, navigation, and 2D rendering and physics. |
-| `full-2d` | 2D plus Winit, hostless UI, replay, audio, gamepads, cooked loading, cooked 2D navigation, and `save`. |
+| `3d` | 3D rendering, Rapier 3D, input, cooked content, and `ScenePlugin` for cooked scene loading. The profile stays free of Winit, UI, audio, navigation, and 2D rendering and physics. |
+| `full-2d` | 2D plus Winit, hostless UI, replay, audio, gamepads, cooked content, scene loading, cooked 2D navigation, and `save`. |
 | `full-3d` | 3D plus the same presentation, delivery, and save services, `world-3d` (`nara_world_3d`), and cooked 3D navigation. |
 
 Keep editor, `nara_project`, Open-GPUI, `dockspace`, `fret-host`, `bevy_reflect`, model parsers,
-authoring codecs and watchers, and the development channel outside all five shipping profiles.
+authoring codecs and watchers, `nara_dev_protocol`, and `tempfile` outside all five shipping profiles.
+The development protocol owns supervised Play, Editor Control IPC, and visual verification DTOs.
 `3d`, `full-2d`, and `full-3d` include cooked asset and scene loading by default; `headless` and
 `2d` stay leaner and opt into `asset-cooked` or `scene-cooked` when needed. `nav-2d` and `nav-3d`
 let `2d` and `3d` games opt into cooked `nara_nav`. Cook and explicit `nav-bake` users can also link
 the Recast 3D and Spade CDT 2D bakers. `nara_save` is independent of cooked scene loading. The full
 profiles enable `save` on every target and provide `IndexedDbSaveBackend` on
-`wasm32-unknown-unknown`, where `nara_scene/web-save` forwards to `nara_save/web-save` and links `web-sys`. Native full profiles stay free of `web-sys`. Browser profiles
-avoid `zstd-sys`.
+`wasm32-unknown-unknown`, where the facade's `web-save` selects `nara_save/web-save` and links
+`web-sys`. Native full profiles stay free of `web-sys`. Browser profiles avoid `zstd-sys`.
 
 Compile stock WESL in each owning renderer with GPU-free `nara_shader_build` and ship validated
 WGSL. Core publishes shared shader sources and enables the PBR mesh contract through `material-3d`.
@@ -88,6 +92,8 @@ Maintain one active roadmap. Target cold CI under 15 minutes and warm CI under 3
   `winit` across all targets. `nara_animation`, `nara_render_data`, `nara_project`, and
   `nara_import_baozi` stay GPU- and window-free. `nara_animation/runtime` excludes Spade and RON,
   and all features of `nara_scene` exclude Spade. Rapier 2D uses Spade through Parry in 2D profiles.
+  Across all targets, `nara_reflect` excludes `nara_asset`, `nara_scene` excludes `nara_save` and
+  `nara_content`, and all five shipping profiles exclude `tempfile` and `nara_dev_protocol`.
   `nara_render_data` stays free of renderer and native-device crates. Editor core and gizmo stay
   free of native UI frameworks and Dockspace. The script also rejects retired Rust patterns,
   raw `.wgsl` files under `crates/`, machine-local paths in release docs, missing MIT or Apache

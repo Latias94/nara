@@ -13,9 +13,9 @@ use std::{
     time::{Duration, Instant},
 };
 
-use nara_core::{
-    AssetId,
-    dev_channel::{DevChannelFrame, DevControlCommand, DevControlEvent, TOPIC_CONTROL},
+use nara_core::AssetId;
+use nara_dev_protocol::dev_channel::{
+    DevChannelFrame, DevControlCommand, DevControlEvent, TOPIC_CONTROL,
 };
 use nara_project::{
     EditorPlayMode,
@@ -682,7 +682,7 @@ pub(crate) mod tests {
         thread,
     };
 
-    use nara_core::dev_channel::{
+    use nara_dev_protocol::dev_channel::{
         DevChannelClient, DevControlCommand, DevFrameEncoding, TOPIC_TELEMETRY,
     };
     use nara_project::play::OutputStream;
@@ -1141,7 +1141,7 @@ pub(crate) mod tests {
     #[test]
     #[ignore = "launched as a contained subprocess by the editor Play test"]
     fn snapshot_game_helper() {
-        use nara_core::dev_channel::DevTelemetrySample;
+        use nara_dev_protocol::dev_channel::DevTelemetrySample;
 
         let channel = DevChannelClient::connect_from_env().unwrap().unwrap();
         let sender = channel.sender();
@@ -1196,7 +1196,7 @@ pub(crate) mod tests {
                 await_permission(ALLOW_EXIT);
                 return;
             }
-            if frame.topic == nara_core::dev_channel::TOPIC_BRIDGE {
+            if frame.topic == nara_dev_protocol::dev_channel::TOPIC_BRIDGE {
                 if Path::new(BRIDGE_DESCRIBE_ONLY).is_file() {
                     assert_eq!(frame.encoding, DevFrameEncoding::Json);
                     assert_eq!(frame.payload.as_slice(), br#""describe_capabilities""#);

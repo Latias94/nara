@@ -1,7 +1,8 @@
 use nara_asset::{
-    AssetDatabaseError, AssetPath, AssetPathError, AssetPathScope, AssetProductRef, AssetRecord,
-    AssetRef, AssetRefError, AssetRefExportPolicy, AssetReferenceResolver, AssetServer,
-    AssetSourceKind, AssetSourcePath, ImportedProductId, ProjectAssetDatabase, StableAssetId,
+    AssetDatabaseError, AssetId, AssetPath, AssetPathError, AssetPathScope, AssetProductRef,
+    AssetRecord, AssetRef, AssetRefError, AssetRefExportPolicy, AssetRefExt,
+    AssetReferenceResolver, AssetServer, AssetSourceKind, AssetSourcePath, ImportedProductId,
+    ProjectAssetDatabase,
 };
 
 fn source(path: &str) -> AssetSourcePath {
@@ -16,8 +17,8 @@ fn scope(prefix: &str) -> AssetPathScope {
     AssetPathScope::under(source(prefix))
 }
 
-fn stable_id(value: u128) -> StableAssetId {
-    StableAssetId::from_uuid(uuid::Uuid::from_u128(value))
+fn stable_id(value: u128) -> AssetId {
+    AssetId::try_from_uuid(uuid::Uuid::from_u128(value)).unwrap()
 }
 
 fn record(id: u128, path: &str, kind: AssetSourceKind) -> AssetRecord {
@@ -25,7 +26,7 @@ fn record(id: u128, path: &str, kind: AssetSourceKind) -> AssetRecord {
 }
 
 fn primary(record: &AssetRecord) -> AssetProductRef {
-    AssetProductRef::new(record.stable_id(), ImportedProductId::PRIMARY).unwrap()
+    AssetProductRef::new(record.stable_id(), ImportedProductId::PRIMARY)
 }
 
 #[test]
@@ -214,8 +215,7 @@ fn borrowed_resolvers_keep_explicit_scope_and_snapshot_identity() {
     let auxiliary = AssetProductRef::new(
         second.stable_id(),
         ImportedProductId::parse_subproduct("011a8cc0-343a-4b95-8adb-3aa6d81977ed").unwrap(),
-    )
-    .unwrap();
+    );
     assert_eq!(
         resolver.resolve_ref(&AssetRef::Product(auxiliary)),
         Ok(&second)

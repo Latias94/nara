@@ -1,4 +1,4 @@
-#![cfg(all(feature = "serde", feature = "postcard"))]
+#![cfg(feature = "serde")]
 
 use nara_asset::image::{AnisotropyClamp, SamplerDescriptor};
 

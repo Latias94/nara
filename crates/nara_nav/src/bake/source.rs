@@ -8,7 +8,7 @@ use nara_asset::{
     AssetImporter, AssetPath, ImportContext, ImportError, ImportedBundle, ImporterRegistry,
     NAV_MESH_EXTENSIONS, NAV_MESH_IMPORTER, NpakEntryKind,
 };
-use nara_core::{Affine3A, AssetId, Quat, Vec2, Vec3, vfs::AssetPath as VfsAssetPath};
+use nara_core::{Affine3A, AssetId, Quat, Vec2, Vec3, vfs::VfsPath};
 use nara_physics3d::{Collider3d, PhysicsPose3d};
 use nara_reflect::{ComponentSchemaCatalog, Schema};
 use nara_scene::{
@@ -272,7 +272,7 @@ fn decode_area_costs(recipe: BTreeMap<u8, f32>) -> Result<[f32; AREA_COUNT], Imp
 }
 
 fn validate_scene_path(path: &str) -> Result<(), ImportError> {
-    VfsAssetPath::new(path)
+    VfsPath::new(path)
         .and_then(|_| {
             AssetPath::new(path).map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))
         })

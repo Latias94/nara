@@ -4,7 +4,7 @@ use std::{
     thread,
 };
 
-use nara_core::editor_ipc::{EditorIpcHandshakeAck, ProposalOpWire, SubmitProposalWire};
+use nara_dev_protocol::editor_ipc::{EditorIpcHandshakeAck, ProposalOpWire, SubmitProposalWire};
 use nara_reflect::runtime_wire::decode_json;
 
 use super::*;

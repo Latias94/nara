@@ -1,6 +1,6 @@
 use std::{
     any::{TypeId, type_name},
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     fmt::{self, Display, Formatter},
     panic::{AssertUnwindSafe, catch_unwind},
     sync::Arc,
@@ -13,6 +13,8 @@ use crate::{App, RuntimeCloseParticipantId, ScheduleGraphError};
 
 mod domain_error;
 pub use domain_error::{PluginDomainError, PluginDomainErrorError};
+#[cfg(test)]
+mod tests;
 
 macro_rules! identifier {
     ($name:ident) => {
@@ -58,6 +60,10 @@ pub struct PluginDeclaration {
     pub id: PluginId,
     pub category: PluginCategory,
     pub requires_plugins: &'static [PluginId],
+    /// Orders this plugin after each listed plugin that is active in the installation plan.
+    pub after_plugins: &'static [PluginId],
+    /// Activates this plugin only when all listed plugins are active and orders it after them.
+    pub optional_requires_all: &'static [PluginId],
     pub conflicts: &'static [PluginId],
     pub provides_schema: &'static [PluginSchemaProviderId],
     pub requires_schema: &'static [PluginSchemaProviderId],
@@ -69,6 +75,8 @@ impl PluginDeclaration {
             id,
             category,
             requires_plugins: &[],
+            after_plugins: &[],
+            optional_requires_all: &[],
             conflicts: &[],
             provides_schema: &[],
             requires_schema: &[],
@@ -77,6 +85,16 @@ impl PluginDeclaration {
 
     pub const fn requires_plugins(mut self, plugins: &'static [PluginId]) -> Self {
         self.requires_plugins = plugins;
+        self
+    }
+
+    pub const fn after_plugins(mut self, plugins: &'static [PluginId]) -> Self {
+        self.after_plugins = plugins;
+        self
+    }
+
+    pub const fn optional_requires_all(mut self, plugins: &'static [PluginId]) -> Self {
+        self.optional_requires_all = plugins;
         self
     }
 
@@ -227,8 +245,10 @@ pub enum PluginPlanError {
     },
     #[error("plugins {plugin} and {other} conflict")]
     Conflict { plugin: PluginId, other: PluginId },
-    #[error("plugin {plugin} participates in an unresolved dependency cycle")]
+    #[error("plugin {plugin} is blocked by a dependency cycle")]
     DependencyCycle { plugin: PluginId },
+    #[error("plugin {plugin} already built and must run after {after}. Add them in the same batch")]
+    OrderingAlreadyCommitted { plugin: PluginId, after: PluginId },
     #[error("a plugin declaration or group builder panicked")]
     DeclarationPanicked,
     #[error("plugin group {group} contains itself")]
@@ -704,7 +724,7 @@ pub(crate) fn prepare<M>(
     inputs: impl Plugins<M>,
     installed: &[InstalledPlugin],
 ) -> Result<Vec<InstalledPlugin>, AddPluginsError> {
-    let pending = catch_unwind(AssertUnwindSafe(|| {
+    let mut pending = catch_unwind(AssertUnwindSafe(|| {
         let members = expand(inputs.collect(PluginGroupBuilder::new()), &mut Vec::new())?;
         let pending: Vec<_> = members
             .into_iter()
@@ -713,6 +733,8 @@ pub(crate) fn prepare<M>(
         Ok::<_, PluginPlanError>(pending)
     }))
     .map_err(|_| PluginPlanError::DeclarationPanicked)??;
+
+    retain_active_plugins(&mut pending, installed);
 
     let mut keys: HashMap<_, _> = installed
         .iter()
@@ -740,6 +762,22 @@ pub(crate) fn prepare<M>(
             (candidate.entry.declaration(), candidate.key().cloned()),
         );
         unique.push(candidate);
+    }
+
+    for plugin in installed {
+        let declaration = plugin.entry.declaration();
+        for &after in declaration.after_plugins {
+            if unique
+                .iter()
+                .any(|candidate| candidate.entry.plugin_id() == after)
+            {
+                return Err(PluginPlanError::OrderingAlreadyCommitted {
+                    plugin: declaration.id,
+                    after,
+                }
+                .into());
+            }
+        }
     }
 
     let declarations = installed
@@ -775,6 +813,14 @@ pub(crate) fn prepare<M>(
                 return Err(PluginPlanError::MissingPlugin { plugin, required }.into());
             }
         }
+        required_plugins.extend_from_slice(declaration.optional_requires_all);
+        required_plugins.extend(
+            declaration
+                .after_plugins
+                .iter()
+                .copied()
+                .filter(|plugin| keys.contains_key(plugin)),
+        );
         for &required in declaration.requires_schema {
             let provider = *providers
                 .get(&required)
@@ -803,6 +849,30 @@ pub(crate) fn prepare<M>(
         ordered.push(candidate);
     }
     ordered.into_iter().map(PendingPlugin::prepare).collect()
+}
+
+fn retain_active_plugins(pending: &mut Vec<PendingPlugin>, installed: &[InstalledPlugin]) {
+    // An inactive optional plugin can also deactivate plugins that depend on it. Starting with all
+    // enabled declarations leaves fully present cycles for the dependency planner to report.
+    loop {
+        let registered: HashSet<_> = installed
+            .iter()
+            .map(|plugin| plugin.entry.plugin_id())
+            .chain(pending.iter().map(|plugin| plugin.entry.plugin_id()))
+            .collect();
+        let count = pending.len();
+        pending.retain(|plugin| {
+            plugin
+                .entry
+                .declaration()
+                .optional_requires_all
+                .iter()
+                .all(|id| registered.contains(id))
+        });
+        if pending.len() == count {
+            break;
+        }
+    }
 }
 
 pub(crate) fn run_hook(

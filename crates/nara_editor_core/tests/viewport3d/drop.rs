@@ -1,5 +1,5 @@
 use nara_asset::AssetProductRef;
-use nara_core::{AssetId, EntityUuid, Quat, Vec2, Vec3, vfs::AssetPath};
+use nara_core::{AssetId, EntityUuid, Quat, Vec2, Vec3, vfs::VfsPath};
 use nara_editor_core::{
     EditorDocument, EditorError, EditorRegistry, EditorSession,
     viewport3d::{
@@ -26,7 +26,7 @@ fn entity(suffix: u8) -> EntityUuid {
 fn source(path: &str) -> SceneAsset {
     SceneAsset {
         id: "22222222-2222-4222-8222-222222222222".parse().unwrap(),
-        hint: AssetPath::new(path).unwrap(),
+        hint: VfsPath::new(path).unwrap(),
     }
 }
 
@@ -349,7 +349,7 @@ fn project_drops_validate_importers_and_accept_an_explicitly_repaired_model() {
     )
     .unwrap();
 
-    let prefab_hint = AssetPath::new("Prop.PREFAB.RON").unwrap();
+    let prefab_hint = VfsPath::new("Prop.PREFAB.RON").unwrap();
     let mut prefab = SceneDocument::new("77777777-7777-4777-8777-777777777777".parse().unwrap());
     prefab.entities.push(SceneEntity::new(entity(10), "Root"));
     prefab.write(assets.join(prefab_hint.as_str())).unwrap();
@@ -373,7 +373,7 @@ fn project_drops_validate_importers_and_accept_an_explicitly_repaired_model() {
     let placement = ground_placement();
     let asset_id = |name: &str| {
         project
-            .asset_reference(&AssetPath::new(name).unwrap())
+            .asset_reference(&VfsPath::new(name).unwrap())
             .unwrap()
             .id
     };
@@ -422,7 +422,7 @@ fn project_drops_validate_importers_and_accept_an_explicitly_repaired_model() {
     assert_eq!(project.asset_reference(&raw.hint), Some(raw.clone()));
     assert_eq!(project.asset_importer(raw.id), Some("nara.baozi"));
     let repaired = AssetMeta::from_ron(fs::read_to_string(&raw_sidecar).unwrap()).unwrap();
-    assert_eq!(repaired.id(), raw.id.into());
+    assert_eq!(repaired.id(), raw.id);
     assert_eq!(repaired.importer(), "nara.baozi");
     assert!(repaired.as_ron().contains(settings_comment));
     assert_eq!(

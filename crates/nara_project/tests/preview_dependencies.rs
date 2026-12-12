@@ -397,9 +397,7 @@ fn preview_tracks_nested_prefab_source_reads_separately_from_product_metadata() 
         )
         .unwrap();
         let source = ProjectAssetSource::new(&directory, &database);
-        let entry = database
-            .record_for_stable_id(asset_id(ENTRY).into())
-            .unwrap();
+        let entry = database.record_for_stable_id(asset_id(ENTRY)).unwrap();
         let context = ImportContext::new(entry.meta().unwrap(), "test")
             .with_project_source(&source, AssetPathScope::under(assets));
         let cache = ImportCache::new(project.path()).unwrap();

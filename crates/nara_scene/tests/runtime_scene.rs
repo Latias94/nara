@@ -761,9 +761,8 @@ fn switches_preload_exact_products_using_their_own_kinds() {
 
     let source: AssetId = IMAGE.parse().unwrap();
     let primary = AssetProductRef::primary(source);
-    let auxiliary = |id| {
-        AssetProductRef::from_asset_id(source, ImportedProductId::parse_subproduct(id).unwrap())
-    };
+    let auxiliary =
+        |id| AssetProductRef::new(source, ImportedProductId::parse_subproduct(id).unwrap());
     let first = auxiliary("011a8cc0-343a-4b95-8adb-3aa6d81977ed");
     let second = auxiliary("011a8cc0-343a-4b95-8adb-3aa6d81977ee");
     let mut document = document(2, None);

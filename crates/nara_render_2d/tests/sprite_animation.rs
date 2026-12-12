@@ -560,9 +560,7 @@ fn scene_animator_reloads_an_evicted_set_and_refreshes_a_paused_frame() {
 fn verify_evicted_set_reload(load_with_server: bool) {
     use std::time::Instant;
 
-    use nara_asset::{
-        AssetProductRef, AssetServer, AssetStates, AssetVersion, ImportedProductId, LoadState,
-    };
+    use nara_asset::{AssetProductRef, AssetServer, AssetStates, AssetVersion, LoadState};
     use nara_scene::components::SpriteAnimatorSource;
 
     let id: AssetId = ANIMATION_ID.parse().unwrap();
@@ -587,7 +585,7 @@ fn verify_evicted_set_reload(load_with_server: bool) {
     let handle = if load_with_server {
         load_asset_sync::<SpriteAnimationSet>(world, id).unwrap()
     } else {
-        let product = AssetProductRef::new(id.into(), ImportedProductId::PRIMARY).unwrap();
+        let product = AssetProductRef::primary(id);
         let handle = world
             .resource_mut::<AssetServer>()
             .reserve_product(product)

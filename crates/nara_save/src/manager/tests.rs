@@ -1,10 +1,9 @@
-use bevy_ecs::component::Component;
 use nara_reflect::Schema;
 
 use super::{session::Session, *};
 use crate::{MemorySaveBackend, MemorySaveFault, SaveOperationId, SaveStore, wire};
 
-#[derive(Clone, Debug, PartialEq, Component, Schema)]
+#[derive(Clone, Debug, PartialEq, Schema)]
 #[schema(crate = "nara_reflect", id = "test.ManagedProgress", version = 1)]
 struct Progress {
     level: u16,
@@ -136,12 +135,30 @@ mod native {
         SaveFuture,
     };
 
-    #[derive(Clone, Debug, PartialEq, Component, Schema)]
+    #[derive(Clone, Debug, PartialEq, Schema)]
     #[schema(crate = "nara_reflect", id = "test.ManagedProgress", version = 2)]
     struct ProgressV2 {
         level: u16,
         discoveries: u16,
         intro_complete: bool,
+    }
+
+    #[test]
+    fn plain_schema_round_trips_through_store_and_managed_slot() {
+        let config = config();
+        let key = config.slot.clone();
+        let backend = MemorySaveBackend::default();
+        let store = SaveStore::with_backend(backend.clone());
+        let initial = Progress::new(3, 2);
+        store.save(key.as_str(), &initial).unwrap();
+        assert_eq!(store.load::<Progress>(key.as_str()).unwrap(), initial);
+
+        let mut managed = ManagedSaveSlot::with_store(config, SaveStore::with_backend(backend));
+        assert_eq!(managed.snapshot(), Some(&initial));
+        let updated = Progress::new(4, 6);
+        managed.checkpoint(updated.clone()).unwrap();
+        assert_eq!(managed.snapshot(), Some(&updated));
+        assert_eq!(store.load::<Progress>(key.as_str()).unwrap(), updated);
     }
 
     #[test]

@@ -458,7 +458,7 @@ fn rename(entity: u64, name: impl Into<String>) -> EditorCommand {
 
 #[test]
 fn ordinary_source_scene_and_spatial_edits_cannot_split_paired_redo() {
-    use nara_core::editor_ipc::{
+    use nara_dev_protocol::editor_ipc::{
         EditorIpcErrorCode, ProposalDecisionWire, ProposalOpWire, ProposalStateWire,
         SubmitProposalWire,
     };

@@ -4,13 +4,18 @@ use std::{error::Error, fmt, str::FromStr};
 
 use uuid::Uuid;
 
+mod asset_reference;
 mod identity;
+mod product_identity;
+mod reference_demand;
 
+pub use asset_reference::{AssetPath, AssetPathScope, AssetRef};
 pub use identity::{
-    AssetPathError, AssetSourcePath, SourceDocumentBindingError, SourceDocumentKey,
-    SourceDocumentKeyError, SourceDocumentKind, SourceDocumentOrigin, StableAssetId,
-    StableAssetIdError, StableAssetIdGenerationError,
+    AssetId, AssetPathError, AssetSourcePath, SourceDocumentBindingError, SourceDocumentKey,
+    SourceDocumentKeyError, SourceDocumentKind, SourceDocumentOrigin,
 };
+pub use product_identity::{AssetProductIdentityError, AssetProductRef, ImportedProductId};
+pub use reference_demand::AssetReferenceDemand;
 
 /// Authored namespace for named and project-location sources.
 ///

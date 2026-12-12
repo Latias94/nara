@@ -46,6 +46,7 @@ windows-sys = { workspace = true, optional = true, features = [
 ] }
 
 [dev-dependencies]
+postcard = { workspace = true, features = ["use-std"] }
 ron.workspace = true
 ruzstd = "0.9"
 serde_json.workspace = true

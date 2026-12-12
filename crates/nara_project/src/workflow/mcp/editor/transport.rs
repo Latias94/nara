@@ -5,7 +5,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use nara_core::editor_ipc::{EditorIpcEndpointRecord, EditorIpcTransport};
+use nara_dev_protocol::editor_ipc::{EditorIpcEndpointRecord, EditorIpcTransport};
 
 #[cfg(unix)]
 mod unix;

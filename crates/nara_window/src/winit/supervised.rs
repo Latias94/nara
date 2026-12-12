@@ -10,7 +10,7 @@ use nara_app::{
     App, FixedTime, RealTime, RuntimeControl, RuntimeControlRequestResult, RuntimeControlStatus,
     RuntimeControlTicket, RuntimeInstance, RuntimeState,
 };
-use nara_core::dev_channel::{
+use nara_dev_protocol::dev_channel::{
     DevChannelClient, DevChannelFrame, DevChannelSender, DevControlCommand, DevControlEvent,
     DevFrameKind, DevTelemetrySample, TOPIC_BRIDGE, TOPIC_CONTROL,
 };

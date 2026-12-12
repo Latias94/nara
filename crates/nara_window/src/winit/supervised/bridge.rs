@@ -1,5 +1,5 @@
 use nara_app::{Plugin, PluginCategory, PluginDeclaration, PluginError, PluginId};
-use nara_core::dev_channel::{
+use nara_dev_protocol::dev_channel::{
     DevFrameEncoding, MAX_DEV_PAYLOAD_BYTES, TOPIC_BRIDGE, new_session_epoch,
 };
 use nara_ecs::Resource;

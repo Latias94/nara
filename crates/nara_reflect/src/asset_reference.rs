@@ -1,5 +1,4 @@
-use nara_asset::{AssetProductRef, AssetRef, ImportedProductId, StableAssetId};
-use nara_core::AssetId;
+use nara_core::source::{AssetId, AssetProductRef, AssetRef, ImportedProductId};
 
 use crate::{ComponentCodecError, ComponentValue, ComponentValueRef};
 
@@ -11,7 +10,7 @@ pub fn decode_asset_reference_value<'a>(
         || ComponentCodecError::invalid_field("<asset-ref>", "a canonical asset reference");
     let value = value.into();
     if let Some(stable) = value.as_asset_reference() {
-        return Ok(AssetRef::StableId((*stable).into()));
+        return Ok(AssetRef::StableId(*stable));
     }
     let fields = value
         .as_map()
@@ -39,7 +38,7 @@ fn decode_product(value: ComponentValueRef<'_>) -> Result<AssetRef, ()> {
         .get("product")
         .and_then(ComponentValueRef::as_map)
         .ok_or(())?;
-    let source_id = StableAssetId::parse_str(source).map_err(|_| ())?;
+    let source_id = source.parse::<AssetId>().map_err(|_| ())?;
     if source_id.to_string() != source {
         return Err(());
     }
@@ -54,9 +53,9 @@ fn decode_product(value: ComponentValueRef<'_>) -> Result<AssetRef, ()> {
         }
         _ => return Err(()),
     };
-    AssetProductRef::new(source_id, product_id)
-        .map(AssetRef::product)
-        .map_err(|_| ())
+    Ok(AssetRef::product(AssetProductRef::new(
+        source_id, product_id,
+    )))
 }
 
 /// Encodes a reference without resolving its target. Source IDs use the same value as `AssetId`
@@ -67,11 +66,7 @@ pub fn encode_asset_reference_value(
     let (kind, value) = match reference {
         AssetRef::Path(path) => ("path", ComponentValue::String(path.as_str().to_owned())),
         AssetRef::StableId(id) => {
-            return AssetId::try_from(*id)
-                .map(ComponentValue::AssetReference)
-                .map_err(|_| {
-                    ComponentCodecError::invalid_field("<asset-ref>", "non-nil asset UUID")
-                });
+            return Ok(ComponentValue::AssetReference(*id));
         }
         AssetRef::Product(reference) => {
             let product = match reference.product().as_subproduct() {
@@ -88,7 +83,7 @@ pub fn encode_asset_reference_value(
                 ComponentValue::map([
                     (
                         "source",
-                        ComponentValue::String(reference.source().to_string()),
+                        ComponentValue::String(reference.source_id().to_string()),
                     ),
                     ("product", product),
                 ]),

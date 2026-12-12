@@ -37,7 +37,10 @@ pub fn validate_png_output(out: &Path, protected: &[&Path]) -> io::Result<PathBu
         })
         .ok_or_else(|| invalid("expected a PNG file path"))?;
     #[cfg(windows)]
-    if !name.to_str().is_some_and(crate::vfs::is_portable_component) {
+    if !name
+        .to_str()
+        .is_some_and(|name| nara_core::vfs::VfsPath::new(name).is_ok())
+    {
         return Err(invalid("expected a portable PNG filename"));
     }
     let absolute = std::path::absolute(out)?;

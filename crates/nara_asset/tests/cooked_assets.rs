@@ -13,7 +13,7 @@ use nara_asset::{
 };
 use nara_core::{
     AssetId,
-    vfs::{AssetPath, AssetSource, MemoryAssetSource},
+    vfs::{AssetSource, MemoryAssetSource, VfsPath},
 };
 
 fn id(value: u128) -> AssetId {
@@ -58,7 +58,7 @@ fn runtime_source_reads_raw_lz4_and_zstd_from_shared_bytes() {
 
 fn product(source: u128, product: u128) -> AssetProductRef {
     let product = ImportedProductId::subproduct(uuid::Uuid::from_u128(product)).unwrap();
-    AssetProductRef::from_asset_id(id(source), product)
+    AssetProductRef::new(id(source), product)
 }
 
 #[test]
@@ -205,7 +205,7 @@ fn archive_path_index_is_compact_deterministic_and_keeps_virtual_uuid_paths() {
         b"9"
     );
     assert_eq!(archive.read_product(product(1, 2)).unwrap(), b"2");
-    assert!(!archive.exists(&AssetPath::new(texture.as_str()).unwrap()));
+    assert!(!archive.exists(&VfsPath::new(texture.as_str()).unwrap()));
 
     #[cfg(any(unix, windows))]
     {
@@ -459,14 +459,14 @@ fn compressed_entries_read_independently_and_share_the_memory_source_namespace()
             read_asset(source, id(1)).unwrap_err().kind(),
             io::ErrorKind::NotFound
         );
-        let child = AssetPath::new(format!("{}/child", asset_id_path(id(8)))).unwrap();
+        let child = VfsPath::new(format!("{}/child", asset_id_path(id(8)))).unwrap();
         assert_eq!(
             source.read_bytes(&child).unwrap_err().kind(),
             io::ErrorKind::NotADirectory
         );
     }
     assert_eq!(
-        archive.list_dir(&AssetPath::ROOT).unwrap(),
+        archive.list_dir(&VfsPath::ROOT).unwrap(),
         [
             asset_id_path(id(7)),
             zstd_path,
@@ -474,7 +474,7 @@ fn compressed_entries_read_independently_and_share_the_memory_source_namespace()
             asset_id_path(id(9))
         ]
     );
-    assert!(!archive.exists(&AssetPath::new(id(8).as_uuid().simple().to_string()).unwrap()));
+    assert!(!archive.exists(&VfsPath::new(id(8).as_uuid().simple().to_string()).unwrap()));
 
     let mut impossible = bytes.clone();
     let toc = u64::from_le_bytes(impossible[10..18].try_into().unwrap()) as usize;

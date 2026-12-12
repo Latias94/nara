@@ -2,7 +2,7 @@
 
 use std::{collections::BTreeMap, fmt, mem::size_of};
 
-use nara_asset::AssetProductRef;
+use nara_core::source::AssetProductRef;
 use nara_core::{AssetId, EntityUuid};
 use serde::{
     Deserialize, Deserializer, Serialize, Serializer,

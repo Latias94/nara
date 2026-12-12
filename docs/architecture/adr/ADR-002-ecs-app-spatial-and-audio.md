@@ -16,6 +16,8 @@ replaceable without changing game systems.
 - Expose `bevy_ecs = "=0.20.1"` through `nara_ecs`, including `#[require]`, hooks, observers, and
   `ChildOf`/`Children`. Enable its `async_executor` and `backtrace` features on non-`wasm32` targets.
   Use thin optional `bevy_tasks` 0.20 pools for `Future`-based work, with multithreaded pools on native.
+  Games use `Event`, `EntityEvent`, and `On<E>` through the facade. Use `Allow<T>` for one disabling
+  component or `query_including_disabled` to build a query state without world default filters.
 - `nara_app` owns `App`, plugins, schedules, game states, `Time`, fixed simulation, and graceful
   `AppExit`. `App::run` uses the selected runner. `App::step_fixed` drives an exact headless step.
   Frame updates use a configurable fixed-step catch-up policy. Both paths apply state transitions
@@ -24,6 +26,10 @@ replaceable without changing game systems.
   independent plugins. `PluginGroupBuilder::disable_id(PluginId)` removes a default subsystem so a
   project can install its replacement. The non-generic `AudioPlugin { device: bool }` uses one ID
   for device and headless modes. App diagnostics report lifecycle failures through typed errors.
+- `requires_plugins` supplies mandatory edges. `after_plugins` orders a plugin after active
+  predecessors. `optional_requires_all` skips a plugin unless every prerequisite is active.
+  Build and finish follow the planned order, and shutdown reverses it. The planner rejects cycles
+  and adding a predecessor after a plugin that declares it has already built.
 - `WinitApp::suspended()` clears `native_resumed` and stops native frame requests and presentation
   until resume. Winit owns surface and event-loop lifecycle through its public runtime adapter.
 

@@ -15,7 +15,7 @@
 
 use std::collections::BTreeMap;
 
-use crate::{DocumentId, EntityUuid, Quat, Vec3};
+use nara_core::{DocumentId, EntityUuid, Quat, Vec3};
 
 /// Wire protocol version for Editor Control IPC.
 pub const EDITOR_IPC_PROTOCOL_VERSION: u32 = 1;

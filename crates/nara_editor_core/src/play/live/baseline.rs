@@ -390,7 +390,7 @@ pub(in crate::play) fn attach_prefab_origins(
             format!("{PREFAB_ORIGIN_ALIAS}{encoded}"),
             SceneAsset {
                 id: origin.chain.first().ok_or(PlayError::PrefabProvenance)?.0,
-                hint: nara_core::vfs::AssetPath::new(PREFAB_ORIGIN_HINT)
+                hint: nara_core::vfs::VfsPath::new(PREFAB_ORIGIN_HINT)
                     .map_err(|_| PlayError::PrefabProvenance)?,
             },
         );

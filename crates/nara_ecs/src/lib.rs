@@ -1,7 +1,7 @@
 //! Native Bevy ECS types with Nara's selected authoring surface.
 //!
-//! Use the crate root or [`prelude`] for ordinary components, resources, queries, messages,
-//! commands and system composition. The selected derives resolve a direct `nara` or
+//! Use the crate root or [`prelude`] for ordinary components, resources, queries, events,
+//! messages, commands and system composition. The selected derives resolve a direct `nara` or
 //! `nara_ecs` dependency, including renamed dependencies, without requiring a direct Bevy
 //! dependency.
 //!
@@ -12,16 +12,19 @@
 // The explicit type list is separate so facade derives can shadow the upstream macros while
 // retaining the traits with the same names.
 mod authoring {
-    pub use crate::{SystemResult, conditions::*};
+    pub use crate::{SystemResult, conditions::*, query_including_disabled};
     pub use bevy_ecs::{
         bundle::Bundle,
         change_detection::{DetectChanges, DetectChangesMut, Mut, Ref},
         component::Component,
         entity::Entity,
+        entity_disabling::Disabled,
         error::Result as EcsResult,
+        event::{EntityEvent, Event},
         hierarchy::{ChildOf, Children},
         message::{Message, MessageReader, MessageWriter, Messages},
-        query::{Added, AnyOf, Changed, Has, Or, QueryState, With, Without},
+        observer::On,
+        query::{Added, Allow, AnyOf, Changed, Has, Or, QueryState, With, Without},
         resource::Resource,
         schedule::{
             IntoScheduleConfigs, IntoSystemSet, Schedule, ScheduleLabel, SystemCondition, SystemSet,
@@ -51,6 +54,23 @@ pub type SystemResult<T = ()> = bevy_ecs::error::Result<T>;
 /// use nara_ecs::upstream;
 /// ```
 pub use bevy_ecs;
+
+use bevy_ecs::{
+    entity_disabling::DefaultQueryFilters,
+    query::{QueryData, QueryFilter},
+};
+
+/// Creates a query that includes entities with built-in or custom disabling components.
+///
+/// The returned state uses the explicit filter `F`. Other queries retain the world's default
+/// filters. Use [`Allow`] to include one disabling component in a system query.
+pub fn query_including_disabled<D: QueryData, F: QueryFilter>(
+    world: &mut World,
+) -> QueryState<D, F> {
+    world
+        .try_resource_scope::<DefaultQueryFilters, _>(|world, _| world.query_filtered())
+        .unwrap_or_else(|| world.query_filtered())
+}
 
 /// Bundles and their facade-aware derive.
 pub mod bundle {
@@ -105,7 +125,8 @@ pub mod schedule {
 pub mod prelude {
     pub use crate::authoring::*;
     pub use nara_ecs_derive::{
-        Bundle, Component, Message, Resource, ScheduleLabel, SystemParam, SystemSet,
+        Bundle, Component, EntityEvent, Event, Message, Resource, ScheduleLabel, SystemParam,
+        SystemSet,
     };
 }
 
@@ -116,8 +137,73 @@ mod tests {
     #[derive(Message)]
     struct Hit(u32);
 
+    #[derive(Event)]
+    struct Award<T>(T);
+
+    #[derive(EntityEvent)]
+    struct AwardTarget {
+        #[event_target]
+        recipient: Entity,
+        points: u32,
+    }
+
     #[derive(Resource, Default)]
     struct Total(u32);
+
+    #[test]
+    fn prelude_derives_events_for_global_and_targeted_observers() {
+        let mut world = World::new();
+        world.init_resource::<Total>();
+        world.add_observer(|award: On<Award<u32>>, mut total: ResMut<Total>| {
+            total.0 += award.event().0;
+        });
+        let recipient = world
+            .spawn_empty()
+            .observe(|award: On<AwardTarget>, mut total: ResMut<Total>| {
+                assert_eq!(award.event().event_target(), award.event().recipient);
+                total.0 += award.event().points;
+            })
+            .id();
+
+        world.trigger(Award(2_u32));
+        let other = world.spawn_empty().id();
+        world.trigger(AwardTarget {
+            recipient: other,
+            points: 100,
+        });
+        world.trigger(AwardTarget {
+            recipient,
+            points: 5,
+        });
+        assert_eq!(world.resource::<Total>().0, 7);
+    }
+
+    #[test]
+    fn query_can_include_builtin_and_custom_disabled_entities() {
+        #[derive(Component)]
+        struct Hidden;
+        #[derive(Component)]
+        struct Marker;
+
+        let mut world = World::new();
+        world.register_disabling_component::<Hidden>();
+        world.spawn(Marker);
+        world.spawn((Marker, Disabled));
+        world.spawn((Marker, Hidden));
+        world.spawn((Marker, Disabled, Hidden));
+        world.spawn_empty();
+
+        let mut query = query_including_disabled::<Entity, With<Marker>>(&mut world);
+        assert_eq!(query.iter(&world).count(), 4);
+        assert_eq!(world.query::<&Marker>().iter(&world).count(), 1);
+        assert_eq!(
+            world
+                .query_filtered::<&Marker, Allow<Disabled>>()
+                .iter(&world)
+                .count(),
+            2
+        );
+    }
 
     fn send_hit(mut messages: MessageWriter<Hit>) -> SystemResult {
         messages.write(Hit(12));

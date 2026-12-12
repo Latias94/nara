@@ -257,7 +257,7 @@ fn capture_metrics(
     ),
 ) {
     use crate::workflow::shot::{ArchiveSelection, ShotOptions, capture_project};
-    use nara_core::visual_verification::CaptureSettings;
+    use nara_dev_protocol::visual_verification::CaptureSettings;
 
     if scenes.is_empty() {
         report.error(

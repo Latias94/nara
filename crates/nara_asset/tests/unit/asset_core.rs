@@ -1,11 +1,15 @@
 use super::*;
 
-fn stable_id() -> StableAssetId {
-    StableAssetId::parse_str("2f0d71c7-14fc-4ed4-b48b-1c61bba8b97f").unwrap()
+fn stable_id() -> AssetId {
+    "2f0d71c7-14fc-4ed4-b48b-1c61bba8b97f"
+        .parse::<AssetId>()
+        .unwrap()
 }
 
-fn other_stable_id() -> StableAssetId {
-    StableAssetId::parse_str("b73f0f16-09e8-4265-b090-b689b41c197e").unwrap()
+fn other_stable_id() -> AssetId {
+    "b73f0f16-09e8-4265-b090-b689b41c197e"
+        .parse::<AssetId>()
+        .unwrap()
 }
 
 fn asset_record(path: &str) -> AssetRecord {
@@ -183,9 +187,9 @@ fn asset_path_deserialization_validates_shape() {
 #[cfg(feature = "serde")]
 #[test]
 fn stable_asset_id_deserialization_validates_shape() {
-    let error = serde_json::from_str::<StableAssetId>(r#""asset-123""#).unwrap_err();
+    let error = serde_json::from_str::<AssetId>(r#""asset-123""#).unwrap_err();
 
-    assert!(error.to_string().contains("invalid stable asset id"));
+    assert!(error.is_data());
 }
 
 #[test]
@@ -217,8 +221,10 @@ fn stable_asset_ids_resolve_through_project_database() {
     let mut server = AssetServer::new();
     let path_ref = AssetRef::path("textures/player.png").unwrap();
     let stable_ref = AssetRef::stable_id(stable_id().to_string()).unwrap();
-    let primary_ref =
-        AssetRef::product(AssetProductRef::new(stable_id(), ImportedProductId::PRIMARY).unwrap());
+    let primary_ref = AssetRef::product(AssetProductRef::new(
+        stable_id(),
+        ImportedProductId::PRIMARY,
+    ));
 
     let path_handle = path_ref
         .resolve_with_database::<String>(&mut server, database.resolver(&AssetPathScope::ROOT))
@@ -256,8 +262,8 @@ fn product_source_lookup_does_not_prove_product_membership() {
         ImportedProductId::parse_subproduct("011a8cc0-343a-4b95-8adb-3aa6d81977ed").unwrap();
 
     for product in [ImportedProductId::PRIMARY, auxiliary] {
-        let known = AssetRef::product(AssetProductRef::new(stable_id(), product).unwrap());
-        let unknown = AssetRef::product(AssetProductRef::new(other_stable_id(), product).unwrap());
+        let known = AssetRef::product(AssetProductRef::new(stable_id(), product));
+        let unknown = AssetRef::product(AssetProductRef::new(other_stable_id(), product));
         assert_eq!(
             database.resolver(&AssetPathScope::ROOT).resolve_ref(&known),
             Ok(&record)
@@ -279,8 +285,7 @@ fn source_database_routes_reject_auxiliary_products_even_when_bound() {
     let product = AssetProductRef::new(
         stable_id(),
         ImportedProductId::parse_subproduct("011a8cc0-343a-4b95-8adb-3aa6d81977ed").unwrap(),
-    )
-    .unwrap();
+    );
     let reference = AssetRef::product(product);
     let expected = AssetRefError::UnsupportedProductSelection(product);
 
@@ -342,7 +347,7 @@ fn source_database_routes_reject_auxiliary_products_even_when_bound() {
 
 #[test]
 fn source_primary_resolution_requires_database_kind_identity_and_type_proofs() {
-    let product = AssetProductRef::new(stable_id(), ImportedProductId::PRIMARY).unwrap();
+    let product = AssetProductRef::new(stable_id(), ImportedProductId::PRIMARY);
     let reference = AssetRef::product(product);
     let mut server = AssetServer::new();
     let baseline = server.clone();
@@ -533,7 +538,9 @@ fn project_database_rejects_case_insensitive_path_collisions() {
 
     let error = database
         .insert(AssetRecord::new(
-            StableAssetId::parse_str("b73f0f16-09e8-4265-b090-b689b41c197e").unwrap(),
+            "b73f0f16-09e8-4265-b090-b689b41c197e"
+                .parse::<AssetId>()
+                .unwrap(),
             AssetSourcePath::new("Textures/Player.png").unwrap(),
             AssetSourceKind::Image,
         ))

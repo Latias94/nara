@@ -7,8 +7,8 @@ use std::{
 };
 
 use nara_asset::{
-    AssetAppExt, AssetEvents, AssetLoadError, AssetPlugin, ImportedProductId, NpakEntryKind,
-    RuntimeAssetBackend, RuntimeAssetMode, RuntimeAssetSource, load_asset_sync,
+    AssetAppExt, AssetEvents, AssetLoadError, AssetPlugin, NpakEntryKind, RuntimeAssetBackend,
+    RuntimeAssetMode, RuntimeAssetSource, load_asset_sync,
     source::{MemoryAssetSource, asset_id_path},
 };
 use nara_core::{AssetId, Vec4};
@@ -141,7 +141,7 @@ fn sprite_image_recovers_from_request_and_decode_failures_after_remounts() {
         .entity_mut(entity)
         .remove::<Disabled>();
     app.update_with_delta(Duration::ZERO).unwrap();
-    let reference = AssetProductRef::new(id.into(), ImportedProductId::PRIMARY).unwrap();
+    let reference = AssetProductRef::primary(id);
     let handle = app
         .world()
         .resource::<AssetServer>()

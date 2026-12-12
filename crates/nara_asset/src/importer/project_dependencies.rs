@@ -7,7 +7,7 @@ use std::{
 
 use nara_core::{
     AssetId,
-    vfs::{AssetPath as VfsPath, DirAssetSource},
+    vfs::{DirAssetSource, VfsPath},
 };
 
 use crate::{
@@ -234,7 +234,7 @@ impl ImportDependencyIo {
         let result = self
             .source
             .database
-            .record_for_stable_id(id.into())
+            .record_for_stable_id(id)
             .ok_or(io::ErrorKind::NotFound.into())
             .and_then(|record| self.read_record_with_meta(record, limit));
         self.observe(result, None)
@@ -390,7 +390,7 @@ impl ScopedSource {
             return Err(io::ErrorKind::PermissionDenied.into());
         }
         let (file, sidecar) = open_indexed_source(&self.directory, record)?;
-        let id = AssetId::try_from(sidecar.id()).map_err(io::Error::other)?;
+        let id = sidecar.id();
         let fingerprint = DependencyFingerprint {
             id,
             meta: blake3::hash(sidecar.as_ron().as_bytes()),

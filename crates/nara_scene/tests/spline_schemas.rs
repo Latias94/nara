@@ -1,5 +1,5 @@
 #![cfg(feature = "cook")]
-use bevy_ecs::world::World;
+use bevy_ecs::{component::Component, world::World};
 use nara_core::{Vec2, Vec3};
 use nara_reflect::{ComponentSchemaCatalog, Schema, validate_component_value};
 use nara_scene::{
@@ -9,7 +9,7 @@ use nara_scene::{
     cooked::{CookedRegistry, CookedScene},
 };
 
-fn round_trip<T: Schema + Default>(edited: T) {
+fn round_trip<T: Component + Schema + Default>(edited: T) {
     let schemas = builtin_component_schemas().unwrap();
     let schema = schemas
         .iter()

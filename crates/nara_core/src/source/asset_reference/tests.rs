@@ -6,7 +6,7 @@ const OTHER_SOURCE: &str = "7214561b-ae28-454f-888b-fd049235d212";
 const PRODUCT: &str = "011a8cc0-343a-4b95-8adb-3aa6d81977ed";
 
 fn product_reference(source: &str, product: ImportedProductId) -> AssetProductRef {
-    AssetProductRef::new(StableAssetId::parse_str(source).unwrap(), product).unwrap()
+    AssetProductRef::new(source.parse::<AssetId>().unwrap(), product)
 }
 
 #[test]
@@ -23,7 +23,7 @@ fn complete_product_selection_is_preserved_by_constructors_and_accessors() {
     assert!(stable.is_primary());
     assert_eq!(path.as_path().unwrap().as_str(), "bundles/text.bundle");
     assert_eq!(path.as_stable_id(), None);
-    assert_eq!(stable.as_stable_id(), Some(primary.source()));
+    assert_eq!(stable.as_stable_id(), Some(primary.source_id()));
     assert_eq!(stable.as_path(), None);
     assert_eq!(path.as_product(), None);
     assert_eq!(stable.as_product(), None);

@@ -859,11 +859,11 @@ impl Cooker {
                     .insert(reference, shader.compiled().into());
             }
             NpakEntryKind::LocalizationCatalog => {
-                nara_scene::loc::LocalizationCatalog::from_cooked(&bytes)
+                nara_content::loc::LocalizationCatalog::from_cooked(&bytes)
                     .map_err(|error| asset.error(error))?;
             }
             NpakEntryKind::DataTable => {
-                let table = nara_scene::table::DataTableAsset::from_cooked(&bytes)
+                let table = nara_content::table::DataTableAsset::from_cooked(&bytes)
                     .map_err(|error| asset.error(error))?;
                 for &target in table.asset_dependencies() {
                     if target == reference {
@@ -1010,7 +1010,7 @@ impl Cooker {
     ) -> DeliveryError {
         let source_path = |product: AssetProductRef| {
             self.database
-                .record_for_stable_id(product.source_id().into())
+                .record_for_stable_id(product.source_id())
                 .map(|record| record.path().to_string())
         };
         DeliveryError::MissingProduct {
@@ -1024,7 +1024,7 @@ impl Cooker {
     fn asset(&self, id: AssetId) -> Result<Source<'_>, DeliveryError> {
         let record = self
             .database
-            .record_for_stable_id(id.into())
+            .record_for_stable_id(id)
             .ok_or(DeliveryError::MissingAsset(id))?;
         let meta = record.meta().ok_or(DeliveryError::MissingAsset(id))?;
         Ok(Source { id, record, meta })

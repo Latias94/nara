@@ -4,7 +4,7 @@ use std::{
     rc::Rc,
 };
 
-use nara_core::{AssetId, DocumentId, EntityUuid, vfs::AssetPath};
+use nara_core::{AssetId, DocumentId, EntityUuid, vfs::VfsPath};
 use nara_reflect::{
     ComponentCodecError, ComponentFieldPath, ComponentFieldPathSegment, ComponentSchema,
     ComponentSchemaCatalog, ComponentShapeErrorKind, ComponentTypeId, ComponentValue,
@@ -475,7 +475,7 @@ struct Expansion<'a, F> {
     indices: BTreeMap<EntityUuid, usize>,
     provenance: BTreeMap<EntityUuid, PrefabProvenance>,
     instance_ids: InstanceEntityIds,
-    asset_hints: BTreeMap<AssetId, AssetPath>,
+    asset_hints: BTreeMap<AssetId, VfsPath>,
     deferred_overrides: Vec<DeferredPrefabOverride>,
     animation_targets: AnimationTargetBindings,
     #[cfg(feature = "cook")]

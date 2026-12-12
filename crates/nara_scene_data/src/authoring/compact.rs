@@ -139,7 +139,7 @@ fn decode_asset_locator(text: &str, assets: &Assets) -> Result<ComponentValue, C
     } else {
         ImportedProductId::parse_subproduct(product).map_err(|_| invalid())?
     };
-    let reference = AssetProductRef::from_asset_id(source, product);
+    let reference = AssetProductRef::new(source, product);
     Ok(encode_asset_reference_value(&AssetRef::Product(reference))?)
 }
 

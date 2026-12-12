@@ -1,6 +1,8 @@
 use std::thread;
 
-use nara_core::dev_channel::{DevChannelHost, DevFrameEncoding, TOPIC_BRIDGE, TOPIC_TELEMETRY};
+use nara_dev_protocol::dev_channel::{
+    DevChannelHost, DevFrameEncoding, TOPIC_BRIDGE, TOPIC_TELEMETRY,
+};
 
 use super::{
     super::{DEFAULT_NATIVE_RETIREMENT_BUDGET, NoPresentationDriver, WinitApp},

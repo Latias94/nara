@@ -6,12 +6,11 @@ use bevy_ecs::{
     entity::Entity,
     world::World,
 };
-use nara_reflect::{ComponentFieldPath, ComponentTypeId, ComponentValue, Schema};
-
-use nara_scene::{
-    SchemaPropertyOps,
-    spatial::{MorphWeights3d, Transform3d},
+use nara_reflect::{
+    ComponentFieldPath, ComponentTypeId, ComponentValue, Schema, SchemaPropertyOps,
 };
+
+use nara_scene::spatial::{MorphWeights3d, Transform3d};
 
 use super::{
     PrepareProperty, PreparedPropertyWrite, PropertyAnimationError, PropertyApplier,

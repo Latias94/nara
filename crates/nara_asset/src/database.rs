@@ -8,7 +8,7 @@ use std::{
 #[cfg(feature = "runtime")]
 use nara_ecs::Resource;
 
-use crate::{AssetPath, AssetPathScope, AssetRef, AssetSourcePath, StableAssetId};
+use crate::{AssetId, AssetPath, AssetPathScope, AssetRef, AssetSourcePath};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -40,7 +40,7 @@ impl Display for AssetSourceKind {
 /// One stable source at its canonical logical catalogue location.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AssetRecord {
-    stable_id: StableAssetId,
+    stable_id: AssetId,
     path: AssetSourcePath,
     source_kind: AssetSourceKind,
     #[cfg(feature = "authoring")]
@@ -50,7 +50,7 @@ pub struct AssetRecord {
 impl AssetRecord {
     #[must_use]
     pub const fn new(
-        stable_id: StableAssetId,
+        stable_id: AssetId,
         path: AssetSourcePath,
         source_kind: AssetSourceKind,
     ) -> Self {
@@ -83,7 +83,7 @@ impl AssetRecord {
     }
 
     #[must_use]
-    pub const fn stable_id(&self) -> StableAssetId {
+    pub const fn stable_id(&self) -> AssetId {
         self.stable_id
     }
 
@@ -104,7 +104,7 @@ pub enum AssetDatabaseError {
         path: AssetSourcePath,
     },
     DuplicateStableId {
-        stable_id: StableAssetId,
+        stable_id: AssetId,
         existing_path: AssetSourcePath,
         new_path: AssetSourcePath,
     },
@@ -113,7 +113,7 @@ pub enum AssetDatabaseError {
         new_path: AssetSourcePath,
     },
     UnknownPath(AssetSourcePath),
-    UnknownStableId(StableAssetId),
+    UnknownStableId(AssetId),
 }
 
 impl Display for AssetDatabaseError {
@@ -157,7 +157,7 @@ pub struct ProjectAssetDatabase {
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 struct AssetIndex {
     by_path: BTreeMap<AssetSourcePath, AssetRecord>,
-    by_stable_id: BTreeMap<StableAssetId, AssetSourcePath>,
+    by_stable_id: BTreeMap<AssetId, AssetSourcePath>,
     case_folded_paths: BTreeMap<String, AssetSourcePath>,
 }
 
@@ -220,7 +220,7 @@ impl ProjectAssetDatabase {
     }
 
     #[must_use]
-    pub fn record_for_stable_id(&self, stable_id: StableAssetId) -> Option<&AssetRecord> {
+    pub fn record_for_stable_id(&self, stable_id: AssetId) -> Option<&AssetRecord> {
         self.index
             .by_stable_id
             .get(&stable_id)
@@ -330,8 +330,8 @@ impl<'a> AssetReferenceResolver<'a> {
                 .ok_or(AssetDatabaseError::UnknownStableId(*id)),
             AssetRef::Product(reference) => self
                 .database
-                .record_for_stable_id(reference.source())
-                .ok_or(AssetDatabaseError::UnknownStableId(reference.source())),
+                .record_for_stable_id(reference.source_id())
+                .ok_or(AssetDatabaseError::UnknownStableId(reference.source_id())),
         }
     }
 }

@@ -36,7 +36,6 @@ use nara::{
         set_runtime_asset_source,
         source::asset_product_path,
     },
-    core::visual_verification::{Aov, Backend, CaptureSettings, VisualProbe, open_regular},
     ecs::{Entity, IntoScheduleConfigs, World, bevy_ecs::query::With},
     gameplay3d::{CameraRig3dPlugin, PosePostProcessPlugin},
     render_core::{
@@ -72,6 +71,9 @@ use nara::{
     },
     ui::UiPlugin,
     world3d::World3dPlugin,
+};
+use nara_dev_protocol::visual_verification::{
+    Aov, Backend, CaptureSettings, VisualProbe, open_regular,
 };
 
 const MAX_SCENE_PARTICLES: u64 = 250_000;
@@ -690,7 +692,7 @@ mod tests {
     use super::*;
     use crate::wire::CaptureCameraPose;
     use nara::{
-        core::{Quat, Vec3, visual_verification::CameraTarget},
+        core::{Quat, Vec3},
         gameplay3d::{BoneSocket, BoneSocketTarget, CameraBrain3d, VirtualCamera3d},
         scene::{
             Name,
@@ -698,6 +700,7 @@ mod tests {
             spatial::{GlobalTransform3d, Transform3d},
         },
     };
+    use nara_dev_protocol::visual_verification::CameraTarget;
 
     #[test]
     fn preview_app_installs_world_3d_without_plugin_conflicts() {

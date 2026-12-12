@@ -4,9 +4,8 @@ mod math;
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use nara_asset::{AssetProductRef, AssetRef};
+use nara_core::source::{AssetProductRef, AssetRef};
 use nara_core::{AssetId, CollisionLayerMask, Color, EntityUuid, InputSeatId, RenderLayerMask};
-use nara_ecs::Component;
 
 use crate::{
     AssetReferenceDemand, Bytes, ComponentCodecError, ComponentFieldEditorHint, ComponentFieldPath,
@@ -16,7 +15,7 @@ use crate::{
     schema::validate_dynamic_map, validate_component_value,
 };
 
-pub trait Schema: Component + Sized + 'static {
+pub trait Schema: Send + Sync + Sized + 'static {
     /// The stable schema identifier also used to register this type with an app.
     const COMPONENT_ID: &'static str;
 

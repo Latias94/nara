@@ -2,13 +2,13 @@ use std::{collections::BTreeMap, path::Path};
 
 use image::{ExtendedColorType, RgbaImage};
 use nara::{
-    core::visual_verification::{
-        Aov, CameraTarget, CaptureViewOutput, VisualProbe, validate_png_output,
-    },
     ecs::World,
     render_core::{ExtractedView, RenderFramePacket, ViewDimension},
     render_wgpu::{Renderer, WgpuImageOutput},
     render3d::Camera3d,
+};
+use nara_dev_protocol::visual_verification::{
+    Aov, CameraTarget, CaptureViewOutput, VisualProbe, validate_png_output,
 };
 
 use crate::{

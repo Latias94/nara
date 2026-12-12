@@ -1,6 +1,6 @@
 use std::{collections::BTreeSet, num::NonZeroUsize};
 
-use nara_core::{AssetId, DocumentId, EntityUuid, vfs::AssetPath};
+use nara_core::{AssetId, DocumentId, EntityUuid, vfs::VfsPath};
 use nara_editor_core::{
     EditorCommand, EditorDocument, EditorRegistry, EditorSession, HierarchyModel,
     outliner::{
@@ -59,7 +59,7 @@ fn opaque(component: ComponentTypeId) -> SceneComponent {
 fn asset(number: usize, path: &str) -> SceneAsset {
     SceneAsset {
         id: AssetId::try_from_uuid(entity_id(number).as_uuid()).unwrap(),
-        hint: AssetPath::new(path).unwrap(),
+        hint: VfsPath::new(path).unwrap(),
     }
 }
 

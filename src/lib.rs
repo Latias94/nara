@@ -3,10 +3,25 @@
 #[cfg(feature = "debug-draw")]
 pub mod debug_draw;
 
+#[cfg(all(
+    feature = "supervised-play",
+    any(
+        target_os = "windows",
+        target_os = "macos",
+        target_os = "linux",
+        target_os = "freebsd",
+        target_os = "dragonfly",
+        target_os = "netbsd",
+        target_os = "openbsd"
+    )
+))]
+pub use live_bridge_plugin::LiveBridgePlugin;
 #[cfg(all(feature = "asset-watch", any(unix, windows)))]
 pub use nara_asset::watch as asset_watch;
 #[cfg(feature = "audio")]
 pub use nara_audio as audio;
+#[cfg(feature = "content")]
+pub use nara_content as content;
 #[cfg(feature = "runtime-input")]
 pub use nara_input as input;
 #[cfg(any(feature = "nav-2d", feature = "nav-3d"))]
@@ -34,29 +49,10 @@ pub use nara_render_core::gpu as render_wgpu;
     feature = "render-wgpu"
 ))]
 pub use nara_render_data as render_data;
-#[cfg(feature = "world-3d")]
-pub use nara_world_3d as world3d;
-#[cfg(feature = "render-3d")]
-pub use {nara_gameplay_3d as gameplay3d, nara_render_3d as render3d};
 /// Portable NSAV persistence. The browser `full-2d` and `full-3d` profiles include
 /// `install_web_save_backend` for a game-owned project ID and role, plus direct IndexedDB access.
 #[cfg(feature = "save")]
-pub mod save {
-    pub use nara_scene::save::*;
-}
-#[cfg(all(
-    feature = "supervised-play",
-    any(
-        target_os = "windows",
-        target_os = "macos",
-        target_os = "linux",
-        target_os = "freebsd",
-        target_os = "dragonfly",
-        target_os = "netbsd",
-        target_os = "openbsd"
-    )
-))]
-pub use live_bridge_plugin::LiveBridgePlugin;
+pub use nara_save as save;
 #[cfg(feature = "runtime-ui")]
 pub use nara_ui as ui;
 #[cfg(feature = "runtime-window")]
@@ -75,6 +71,10 @@ pub use nara_window as window;
     )
 ))]
 pub use nara_window::winit;
+#[cfg(feature = "world-3d")]
+pub use nara_world_3d as world3d;
+#[cfg(feature = "render-3d")]
+pub use {nara_gameplay_3d as gameplay3d, nara_render_3d as render3d};
 #[cfg(all(
     feature = "supervised-play",
     any(
@@ -88,7 +88,7 @@ pub use nara_window::winit;
     )
 ))]
 mod live_bridge_plugin {
-    use nara_core::dev_channel::DevFrameEncoding;
+    use nara_dev_protocol::dev_channel::DevFrameEncoding;
     use nara_scene::bridge::{
         RuntimeBridgeLimits, RuntimeBridgeSession,
         live::{
@@ -194,10 +194,15 @@ pub mod prelude {
     pub use nara_asset::prelude::*;
     pub use nara_asset::{
         AssetDependencyEdge, AssetDependencyGraph, AssetDependencyKind, AssetHandleId, AssetLease,
-        export_mesh_to_glb, export_scene_to_glb,
     };
+    #[cfg(feature = "render-3d")]
+    pub use nara_asset::{export_mesh_to_glb, export_scene_to_glb};
     #[cfg(feature = "audio")]
     pub use nara_audio::{builtin_audio_schemas, prelude::*};
+    #[cfg(feature = "content")]
+    pub use nara_content::prelude::*;
+    #[cfg(all(feature = "content", feature = "scene-authoring"))]
+    pub use nara_content::{loc::LocaleSettings, table::TableSettings};
     #[cfg(feature = "scene-3d")]
     pub use nara_core::{
         Aabb3d, BoundingSphere, IVec3, Mat4, Quat, Ray3d, UVec3, spline::Spline3d,
@@ -265,7 +270,7 @@ pub mod prelude {
         RENDER_DATA_PLUGIN_ID, RenderDataPlugin, register_render_data_schemas,
     };
     #[cfg(feature = "save")]
-    pub use nara_scene::save::prelude::*;
+    pub use nara_save::prelude::*;
     #[cfg(feature = "scene-3d")]
     pub use nara_scene::{
         FloatingOrigin3d, FloatingOriginSettings3d, WorldOriginOffset3d, WorldOriginRebase,
@@ -281,13 +286,7 @@ pub mod prelude {
         SceneTransitionRequest,
         components::{AnimationSource, SpriteAnimatorSource, TilemapSource},
         instantiate_prefab_asset_sync, instantiate_prefab_sync, instantiate_scene_asset_sync,
-        instantiate_scene_sync,
-        loc::{LocaleChanged, LocaleId, Localization, LocalizationCatalog, LocalizationPlugin},
-        switch_scene_asset_sync,
-        table::{
-            DataTableAsset, DataTablePlugin, DataTableRegistry, DataTableReloaded, TableKey,
-            TableRow, TypedDataTable,
-        },
+        instantiate_scene_sync, switch_scene_asset_sync,
     };
     #[cfg(all(feature = "scene-3d", feature = "scene-cooked"))]
     pub use nara_scene::{
@@ -295,8 +294,6 @@ pub mod prelude {
         WorldPartitionCellSource, WorldPartitionGrid, WorldPartitionGridSource,
         WorldPartitionPlugin, WorldPartitionState,
     };
-    #[cfg(feature = "scene-authoring")]
-    pub use nara_scene::{loc::LocaleSettings, table::TableSettings};
     pub use nara_scene::{
         prelude::*,
         spatial::{InheritedVisibility, SpatialSet},

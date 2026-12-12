@@ -1,4 +1,4 @@
-use nara_asset::AssetRef;
+use nara_core::source::AssetRef;
 use nara_ecs::Component;
 use nara_reflect::Schema;
 

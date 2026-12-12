@@ -11,12 +11,9 @@ use std::{
     time::Duration,
 };
 
-use nara_core::{
-    EntityUuid, Quat, Vec3,
-    editor_ipc::{
-        EditorIpcErrorCode, ProposalDecisionWire, ProposalOpWire, ProposalStateWire,
-        SubmitProposalWire,
-    },
+use nara_core::{EntityUuid, Quat, Vec3};
+use nara_dev_protocol::editor_ipc::{
+    EditorIpcErrorCode, ProposalDecisionWire, ProposalOpWire, ProposalStateWire, SubmitProposalWire,
 };
 use nara_editor_core::{
     EditorDocument, EditorRegistry, EditorSession, PrefabApplyWorkspace,

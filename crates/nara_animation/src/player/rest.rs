@@ -2,12 +2,11 @@ use std::mem::discriminant;
 
 use bevy_ecs::{entity::Entity, world::World};
 use nara_core::{Color, Quat, Vec2, Vec3, Vec4};
-use nara_reflect::{ComponentFieldPath, ComponentTypeId, ComponentValue, Schema, SchemaValue};
-
-use nara_scene::{
-    SchemaPropertyOps,
-    spatial::{MorphWeights3d, Transform2d, Transform3d, Visibility},
+use nara_reflect::{
+    ComponentFieldPath, ComponentTypeId, ComponentValue, Schema, SchemaPropertyOps, SchemaValue,
 };
+
+use nara_scene::spatial::{MorphWeights3d, Transform2d, Transform3d, Visibility};
 
 use super::{
     KeyframeValue, PropertyAnimationError, PropertyApplier, PropertyAppliers,

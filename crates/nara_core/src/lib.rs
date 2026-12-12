@@ -1,11 +1,7 @@
 //! Shared engine primitives that are independent from ECS and rendering.
 
 mod affine;
-#[cfg(all(feature = "dev-channel", any(unix, windows)))]
-pub mod dev_channel;
 pub mod diagnostic;
-#[cfg(all(feature = "dev-channel", feature = "serde"))]
-pub mod editor_ipc;
 mod geometry;
 pub mod identity;
 mod layers;
@@ -16,19 +12,17 @@ pub mod spline;
 pub mod time;
 pub mod vfs;
 pub mod viewport;
-#[cfg(all(feature = "visual-verification", any(unix, windows)))]
-pub mod visual_verification;
 
 pub use affine::try_decompose_affine_trs;
 pub use diagnostic::{Diagnostic, DiagnosticSeverity, SourceLoc};
 pub use geometry::{Aabb3d, BoundingSphere, Ray3d};
 pub use glam::camera;
 pub use glam::{Affine2, Affine3A, IVec2, IVec3, Mat3, Mat4, Quat, UVec2, UVec3, Vec2, Vec3, Vec4};
-pub use identity::{AssetId, DocumentId, EntityUuid, UuidIdError};
+pub use identity::{DocumentId, EntityUuid, UuidIdError};
 pub use layers::{CollisionLayerMask, RenderLayerMask};
 pub use limits::{ByteLimit, DepthLimit, ItemLimit, TimeLimit};
 pub use rng::DeterministicRng;
-pub use source::{SourceUniverseId, SourceUniverseIdError};
+pub use source::{AssetId, SourceUniverseId, SourceUniverseIdError};
 pub use time::{Stopwatch, Timer, TimerMode};
 pub use viewport::{Extent2d, ViewMapping3d, ViewportRect, orthographic_half_extents};
 

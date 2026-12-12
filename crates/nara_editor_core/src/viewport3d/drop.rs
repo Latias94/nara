@@ -1,7 +1,7 @@
 use nara_asset::{AssetProductRef, model::is_model_extension};
 #[cfg(any(unix, windows))]
 use nara_asset::{MODEL_IMPORTER, PREFAB_IMPORTER};
-use nara_core::{AssetId, EntityUuid, Quat, Vec3, vfs::AssetPath};
+use nara_core::{AssetId, EntityUuid, Quat, Vec3, vfs::VfsPath};
 use nara_reflect::Schema;
 use nara_scene::{
     authoring::{
@@ -137,13 +137,13 @@ fn surface_rotation([x, y, z]: [f64; 3]) -> Quat {
 #[derive(Debug, Error)]
 pub enum AssetDropError3D {
     #[error("asset '{0}' is not a supported 3D model or prefab source")]
-    UnsupportedAsset(AssetPath),
+    UnsupportedAsset(VfsPath),
     #[error("asset {0} is not registered in the project")]
     MissingAsset(AssetId),
     #[error("asset '{0}' has no indexed sidecar importer")]
-    MissingImporter(AssetPath),
+    MissingImporter(VfsPath),
     #[error("asset '{path}' has importer '{importer}', which does not match a supported 3D source")]
-    UnsupportedImporter { path: AssetPath, importer: String },
+    UnsupportedImporter { path: VfsPath, importer: String },
     #[error(transparent)]
     Component(#[from] SceneComponentError),
     #[error(transparent)]
@@ -192,7 +192,7 @@ pub fn commit_project_asset_drop_3d(
     )
 }
 
-fn drop_source(path: &AssetPath) -> Option<(&str, bool)> {
+fn drop_source(path: &VfsPath) -> Option<(&str, bool)> {
     let filename = path.as_str().rsplit('/').next()?;
     if filename.to_ascii_lowercase().ends_with(PREFAB_SUFFIX) {
         return Some((&filename[..filename.len() - PREFAB_SUFFIX.len()], true));

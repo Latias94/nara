@@ -6,7 +6,7 @@ use std::{
     sync::LazyLock,
 };
 
-use nara_core::vfs::AssetPath;
+use nara_core::vfs::VfsPath;
 use nara_shader_build::lowering;
 use wesl::{
     Features, Resolver,
@@ -339,7 +339,7 @@ fn lower<'reader>(
     validate_modules: bool,
 ) -> Result<LoweredWesl, WeslError> {
     let entry =
-        AssetPath::new(source.path).map_err(|_| WeslError::EntryPath(source.path.to_owned()))?;
+        VfsPath::new(source.path).map_err(|_| WeslError::EntryPath(source.path.to_owned()))?;
     let stem = entry
         .as_str()
         .rsplit_once('.')
@@ -627,7 +627,7 @@ fn project_module_stem(path: &ModulePath) -> Option<String> {
         return None;
     }
     let stem = path.components.join("/");
-    AssetPath::new(&stem).ok().map(|_| stem)
+    VfsPath::new(&stem).ok().map(|_| stem)
 }
 
 #[cfg(test)]

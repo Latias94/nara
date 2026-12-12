@@ -1,7 +1,6 @@
 use nara_app::{App, CoreStage, PluginError};
 use nara_asset::{
     AssetError, AssetLoadSet, AssetProductRef, AssetServer, AssetStates, Assets, Handle,
-    ImportedProductId,
 };
 use nara_core::{AssetId, EntityUuid};
 use nara_ecs::{
@@ -33,7 +32,7 @@ pub(super) fn install(app: &mut App) -> Result<(), PluginError> {
 }
 
 fn animation_set_handle(server: &AssetServer, id: AssetId) -> Option<Handle<SpriteAnimationSet>> {
-    let product = AssetProductRef::new(id.into(), ImportedProductId::PRIMARY).ok()?;
+    let product = AssetProductRef::primary(id);
     server.get_product_handle(product)
 }
 

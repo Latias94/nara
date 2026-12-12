@@ -2,9 +2,11 @@ use std::{
     fs,
     io::{self, Write},
     path::{Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
+    time::{SystemTime, UNIX_EPOCH},
 };
 
-use super::{AssetPath, AssetSource, is_portable_component};
+use super::{AssetSource, VfsPath, is_portable_component};
 
 /// A native byte source for a trusted development directory.
 ///
@@ -31,11 +33,11 @@ impl DirAssetSource {
     }
 
     /// Opens a regular file for streaming or a caller-bounded read.
-    pub fn open(&self, path: &AssetPath) -> io::Result<fs::File> {
+    pub fn open(&self, path: &VfsPath) -> io::Result<fs::File> {
         fs::File::open(self.resolve_file(path)?)
     }
 
-    fn resolve(&self, path: &AssetPath) -> io::Result<(PathBuf, fs::FileType)> {
+    fn resolve(&self, path: &VfsPath) -> io::Result<(PathBuf, fs::FileType)> {
         let mut candidate = self.root.clone();
         candidate.extend(path.as_str().split_terminator('/'));
         let resolved = fs::canonicalize(candidate)?;
@@ -46,7 +48,7 @@ impl DirAssetSource {
         Ok((resolved, kind))
     }
 
-    fn resolve_file(&self, path: &AssetPath) -> io::Result<PathBuf> {
+    fn resolve_file(&self, path: &VfsPath) -> io::Result<PathBuf> {
         let (resolved, kind) = self.resolve(path)?;
         if kind.is_dir() {
             return Err(io::ErrorKind::IsADirectory.into());
@@ -62,16 +64,16 @@ impl DirAssetSource {
 }
 
 impl AssetSource for DirAssetSource {
-    fn read_bytes(&self, path: &AssetPath) -> io::Result<Vec<u8>> {
+    fn read_bytes(&self, path: &VfsPath) -> io::Result<Vec<u8>> {
         fs::read(self.resolve_file(path)?)
     }
 
-    fn exists(&self, path: &AssetPath) -> bool {
+    fn exists(&self, path: &VfsPath) -> bool {
         self.resolve(path)
             .is_ok_and(|(_, kind)| kind.is_file() || kind.is_dir())
     }
 
-    fn list_dir(&self, dir: &AssetPath) -> io::Result<Vec<AssetPath>> {
+    fn list_dir(&self, dir: &VfsPath) -> io::Result<Vec<VfsPath>> {
         let (resolved, kind) = self.resolve(dir)?;
         if !kind.is_dir() {
             return Err(io::ErrorKind::NotADirectory.into());
@@ -126,12 +128,64 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
     } else {
         ".tmp"
     };
-    let mut temporary = tempfile::Builder::new()
-        .prefix(".nara-write-")
-        .suffix(staging_suffix)
-        .tempfile_in(parent)?;
-    temporary.write_all(bytes)?;
-    temporary.as_file().sync_all()?;
-    temporary.persist(target)?;
-    Ok(())
+    let (temporary, mut file) = TempFileGuard::create(&parent, staging_suffix)?;
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    drop(file);
+    temporary.persist(&target)
+}
+
+struct TempFileGuard {
+    path: PathBuf,
+    published: bool,
+}
+
+impl TempFileGuard {
+    fn create(parent: &Path, suffix: &str) -> io::Result<(Self, fs::File)> {
+        static NEXT_FILE: AtomicU64 = AtomicU64::new(0);
+
+        let pid = std::process::id();
+        let salt = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        loop {
+            let sequence = NEXT_FILE.fetch_add(1, Ordering::Relaxed);
+            let path = parent.join(format!(".nara-write-{pid:x}-{salt:x}-{sequence:x}{suffix}"));
+            match options.open(&path) {
+                Ok(file) => {
+                    return Ok((
+                        Self {
+                            path,
+                            published: false,
+                        },
+                        file,
+                    ));
+                }
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(error) => return Err(error),
+            }
+        }
+    }
+
+    fn persist(mut self, target: &Path) -> io::Result<()> {
+        fs::rename(&self.path, target)?;
+        self.published = true;
+        Ok(())
+    }
+}
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        if !self.published {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
 }

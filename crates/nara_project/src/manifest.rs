@@ -3,7 +3,7 @@ use std::{
     num::NonZeroU32,
 };
 
-use nara_core::{AssetId, source::AssetSourcePath, vfs::AssetPath};
+use nara_core::{AssetId, source::AssetSourcePath, vfs::VfsPath};
 use nara_reflect::{ComponentSchema, ComponentValueShape, validate_bitmask_registry_name};
 use serde::{Deserialize, Deserializer, de::Error as _};
 
@@ -394,7 +394,7 @@ fn plugin_tables<'de, D: Deserializer<'de>>(
 }
 
 pub(crate) fn is_static_path(path: &str) -> bool {
-    AssetPath::new(path).is_ok()
+    VfsPath::new(path).is_ok()
         && !path.split('/').any(|part| part.starts_with('.'))
         && !path.chars().any(char::is_control)
 }
@@ -495,7 +495,7 @@ pub(crate) fn optional_nonempty<'de, D: Deserializer<'de>>(
 
 fn asset_path<'de, D: Deserializer<'de>>(deserializer: D) -> Result<String, D::Error> {
     let value = String::deserialize(deserializer)?;
-    AssetPath::new(value.as_str()).map_err(D::Error::custom)?;
+    VfsPath::new(value.as_str()).map_err(D::Error::custom)?;
     Ok(value)
 }
 

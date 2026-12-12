@@ -1,7 +1,7 @@
 #![cfg(feature = "authoring")]
 
 use bevy_ecs::component::Component;
-use nara_core::{AssetId, DocumentId, EntityUuid, vfs::AssetPath};
+use nara_core::{AssetId, DocumentId, EntityUuid, vfs::VfsPath};
 use nara_reflect::{
     Bytes, ComponentFieldId, ComponentFieldPath, ComponentFieldSchema, ComponentSchema,
     ComponentSchemaCatalog, ComponentSchemaVersion, ComponentTypeId, ComponentValue,
@@ -603,7 +603,7 @@ fn saves_named_files_atomically_after_validation() {
         "texture".into(),
         SceneAsset {
             id: IMAGE.parse().unwrap(),
-            hint: AssetPath::new("texture.png").unwrap(),
+            hint: VfsPath::new("texture.png").unwrap(),
         },
     );
     document.write(&scene_path).unwrap();

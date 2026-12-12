@@ -362,7 +362,7 @@ pub(super) fn walk_asset_references(
             .iter()
             .all(|value| walk_asset_references(value, None, visit)),
         (None | Some(Shape::StableAssetRef { .. }), Value::AssetReference(id)) => {
-            visit(AssetRef::StableId((*id).into()))
+            visit(AssetRef::StableId(*id))
         }
         _ => true,
     }

@@ -2,13 +2,13 @@ use std::{collections::BTreeMap, fs, io, path::Path};
 
 use nara::{
     asset::{
-        AssetPath as RuntimeAssetPath, AssetProductRef, NpakEntryKind, RuntimeAssetMode,
+        AssetPath, AssetProductRef, NpakEntryKind, RuntimeAssetMode,
         cooked::{NpakCompression, NpakInput, encode_npak},
         image::ImageAsset,
         model::{Material3dAsset, MeshAsset, ModelAsset},
     },
     audio::AudioStreamFormat,
-    core::{EntityUuid, vfs::AssetPath},
+    core::{EntityUuid, vfs::VfsPath},
     input::ButtonTransitionPhase,
     prelude::*,
     reflect::{ComponentTypeId, Schema},
@@ -186,7 +186,7 @@ fn snapshot_mount_imports_project_products_without_an_archive() -> GameResult<()
     let source = editor_play::mount_snapshot(root, &snapshot, None)?;
     let backend = source.backend();
     let id = |path| -> GameResult<AssetId> {
-        let path = RuntimeAssetPath::new(path)?;
+        let path = AssetPath::new(path)?;
         backend
             .resolve_path(&path)
             .ok_or_else(|| format!("missing asset {path}").into())
@@ -302,7 +302,7 @@ fn snapshot_resolves_a_new_glb_and_its_auxiliary_products_without_cook() -> Game
         "preview_robot".into(),
         SceneAssetAlias {
             id,
-            hint: AssetPath::new(file)?,
+            hint: VfsPath::new(file)?,
         },
     );
     let mut robot = SceneEntity::new(
@@ -442,7 +442,7 @@ fn unsaved_room_edits_drive_snapshot_play_and_match_the_shipping_archive() -> Ga
     let root = temporary.path();
     let project = EditorProject::open(root)?;
     assert_eq!(project.manifest().editor.play, EditorPlayMode::Snapshot);
-    let document = project.open_document(&AssetPath::new(ROOM)?)?;
+    let document = project.open_document(&VfsPath::new(ROOM)?)?;
     let scene_path = document
         .path()
         .expect("an opened scene has a path")

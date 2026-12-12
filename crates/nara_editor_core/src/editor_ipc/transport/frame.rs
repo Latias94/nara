@@ -3,7 +3,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use nara_core::editor_ipc::{
+use nara_dev_protocol::editor_ipc::{
     EditorControlEnvelope, EditorIpcErrorCode, MAX_EDITOR_IPC_FRAME_BYTES,
 };
 use nara_reflect::runtime_wire::{decode_json, encode_json_to_writer};

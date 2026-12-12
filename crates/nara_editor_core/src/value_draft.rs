@@ -388,7 +388,7 @@ pub fn parse_scalar(shape: &ComponentValueShape, text: &str) -> Result<Component
         } else {
             ImportedProductId::parse_subproduct(product).map_err(|_| invalid())?
         };
-        return encode_asset_reference_value(&AssetRef::product(AssetProductRef::from_asset_id(
+        return encode_asset_reference_value(&AssetRef::product(AssetProductRef::new(
             source, product,
         )))
         .map_err(|error| error.to_string());

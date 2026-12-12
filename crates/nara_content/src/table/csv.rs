@@ -173,9 +173,7 @@ fn parse_cell(text: Cow<'_, str>, kind: TableFieldType) -> Result<TableCellValue
                 let source = scalar(source)?;
                 let product = ImportedProductId::parse_subproduct(product)
                     .map_err(|_| "invalid subproduct UUID")?;
-                Ok(Cell::AssetProduct(AssetProductRef::from_asset_id(
-                    source, product,
-                )))
+                Ok(Cell::AssetProduct(AssetProductRef::new(source, product)))
             }
             None => scalar(value).map(Cell::AssetRef),
         },

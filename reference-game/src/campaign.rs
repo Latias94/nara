@@ -3,7 +3,7 @@ use std::time::Duration;
 #[cfg(any(feature = "desktop", all(test, not(target_arch = "wasm32"))))]
 use nara::save::prelude::*;
 use nara::{
-    asset::{AssetEvents, AssetProductRef, AssetStates, ImportedProductId, RuntimeAssetMode},
+    asset::{AssetEvents, AssetProductRef, AssetStates, RuntimeAssetMode},
     core::UuidIdError,
     ecs::{Mut, bevy_ecs::error::Result as SystemResult},
     prelude::*,
@@ -51,7 +51,7 @@ impl Sector {
     }
 }
 
-#[derive(Clone, Copy, Component, Debug, Default, PartialEq, Eq, Schema)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Schema)]
 #[schema(id = "night-relay.SaveSnapshot", version = 1)]
 pub(crate) struct SaveSnapshot {
     pub sector_one_best_ms: Option<u64>,
@@ -204,7 +204,7 @@ fn discard_rejected_source_scene(world: &mut World, id: AssetId) -> SystemResult
         .get_resource::<RuntimeAssetSource>()
         .is_some_and(|source| source.backend().mode() == RuntimeAssetMode::Source)
     {
-        let product = AssetProductRef::new(id.into(), ImportedProductId::PRIMARY)?;
+        let product = AssetProductRef::primary(id);
         if let Some(handle) = world.resource::<AssetServer>().get_product_handle(product) {
             // The next attempt must read the edited scene from disk even if it has the same UUID.
             world.resource_scope(|world, mut scenes: Mut<Assets<SceneAsset>>| {
@@ -468,7 +468,7 @@ mod tests {
 
     #[test]
     fn progress_preserves_an_invalid_revision_until_a_remote_writer_repairs_it() {
-        #[derive(Component, Schema)]
+        #[derive(Schema)]
         #[schema(id = "night-relay.WrongProgressSchema", version = 1)]
         struct WrongSchema {
             label: String,

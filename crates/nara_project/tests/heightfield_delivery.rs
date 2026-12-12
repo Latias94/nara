@@ -43,7 +43,7 @@ fn project(root: &Path, source: &str) -> AssetId {
         .record_for_path(&AssetSourcePath::new(SOURCE).unwrap())
         .unwrap();
     assert_eq!(record.meta().unwrap().importer(), "nara.heightfield");
-    let id = AssetId::try_from_uuid(record.stable_id().as_uuid()).unwrap();
+    let id = record.stable_id();
     fs::write(
         root.join("nara.toml"),
         format!("[project]\nname = 'Terrain fixture'\nversion = '0.1.0'\n[delivery]\nassets = ['{id}']\n"),

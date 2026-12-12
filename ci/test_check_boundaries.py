@@ -70,18 +70,66 @@ class FretAuthoringTests(unittest.TestCase):
                         check_boundaries.check_fret_authoring()
 
 
+class CoreDependencyTests(unittest.TestCase):
+    def test_rejects_shipping_dependencies_in_every_profile(self):
+        for profile in ("headless", "2d", "3d", "full-2d", "full-3d"):
+            for forbidden in ("tempfile", "nara_dev_protocol"):
+                with self.subTest(profile=profile, forbidden=forbidden):
+                    def graph(*args, edges):
+                        if args == ("-p", "nara", "--no-default-features", "--features", profile, "--target", "all"):
+                            self.assertEqual(edges, "normal,build")
+                            return {"nara", "nara_core", forbidden}
+                        return set()
+
+                    with patch.object(check_boundaries, "packages", side_effect=graph):
+                        with self.assertRaisesRegex(SystemExit, rf"includes forbidden packages: {forbidden}$"):
+                            check_boundaries.check_core_dependency_boundaries()
+
+    def test_rejects_inverted_edges_with_all_features_on_all_targets(self):
+        for owner, forbidden in (
+            ("nara_reflect", "nara_asset"),
+            ("nara_scene", "nara_content"),
+            ("nara_scene", "nara_save"),
+        ):
+            with self.subTest(owner=owner, forbidden=forbidden):
+                def graph(*args, edges):
+                    if args == ("-p", owner, "--all-features", "--target", "all"):
+                        expected_edges = "normal,build,dev" if owner == "nara_reflect" else "normal,build"
+                        self.assertEqual(edges, expected_edges)
+                        return {owner, "nara_core", forbidden}
+                    return set()
+
+                with patch.object(check_boundaries, "packages", side_effect=graph):
+                    with self.assertRaisesRegex(SystemExit, rf"includes forbidden packages: {forbidden}$"):
+                        check_boundaries.check_core_dependency_boundaries()
+
+    def test_play_requires_the_protocol_package_and_the_window_feature(self):
+        with patch.object(check_boundaries, "resolved_features") as graph:
+            graph.return_value = {"nara_dev_protocol": set(), "nara_window": {"supervised-play"}}
+            check_boundaries.check_play_features(development=True)
+            with self.assertRaisesRegex(SystemExit, "Unexpected Play feature graph"):
+                check_boundaries.check_play_features()
+            for package in ("nara_dev_protocol", "nara_window"):
+                with self.subTest(missing=package):
+                    complete = graph.return_value
+                    graph.return_value = {name: features for name, features in complete.items() if name != package}
+                    with self.assertRaisesRegex(SystemExit, "Unexpected Play feature graph"):
+                        check_boundaries.check_play_features(development=True)
+                    graph.return_value = complete
+
+
 class Dev3dFeatureTests(unittest.TestCase):
     def test_manifest_declares_the_dev_aliases_outside_shipping_profiles(self):
         with Path("Cargo.toml").open("rb") as manifest:
             features = check_boundaries.tomllib.load(manifest)["features"]
         self.assertEqual(features["dev-2d"], [
             "desktop-winit", "render-2d", "physics-2d", "nav-2d", "audio-device", "gamepad",
-            "scene-cooked", "replay", "presentation-ui", "asset-image-import", "shader-wesl",
+            "scene-cooked", "content", "replay", "presentation-ui", "asset-image-import", "shader-wesl",
             "gpu-timestamps", "debug-hud", "save",
         ])
         self.assertEqual(features["dev-3d"], [
             "desktop-winit", "world-3d", "physics-3d", "nav-bake", "audio-device", "gamepad",
-            "scene-cooked", "replay", "presentation-ui", "asset-image-import", "shader-wesl",
+            "scene-cooked", "content", "replay", "presentation-ui", "asset-image-import", "shader-wesl",
             "gpu-timestamps", "debug-hud", "save",
         ])
         check_boundaries.check_shipping_profile_features(features)

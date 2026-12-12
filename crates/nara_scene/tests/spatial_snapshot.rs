@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 
 use nara_core::{AssetId, DocumentId, EntityUuid, Vec3};
-use nara_core::{Quat, Vec2, vfs::AssetPath};
+use nara_core::{Quat, Vec2, vfs::VfsPath};
 use nara_reflect::{
     ComponentFieldId, ComponentFieldPath, ComponentFieldSchema, ComponentSchema,
     ComponentSchemaCatalog, ComponentSchemaVersion, ComponentTypeId, ComponentValue,
@@ -82,7 +82,7 @@ fn nested_prefabs() -> (SceneDocument, BTreeMap<AssetId, SceneDocument>) {
         "outer".into(),
         SceneAsset {
             id: asset(OUTER_ASSET),
-            hint: AssetPath::new("outer.prefab.ron").unwrap(),
+            hint: VfsPath::new("outer.prefab.ron").unwrap(),
         },
     );
 
@@ -94,7 +94,7 @@ fn nested_prefabs() -> (SceneDocument, BTreeMap<AssetId, SceneDocument>) {
         "inner".into(),
         SceneAsset {
             id: asset(INNER_ASSET),
-            hint: AssetPath::new("inner.prefab.ron").unwrap(),
+            hint: VfsPath::new("inner.prefab.ron").unwrap(),
         },
     );
 

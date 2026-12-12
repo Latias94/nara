@@ -318,7 +318,7 @@ fn project_discovery_loads_a_tileset_by_its_generated_kind() {
         ProjectAssetDatabase::scan(root.path(), &[scope], AssetScanMode::Discover).unwrap();
     let record = database.record_for_path(&path).unwrap();
     assert_eq!(record.meta().unwrap().importer(), "nara.tileset");
-    let id = AssetId::try_from(record.stable_id()).unwrap();
+    let id = record.stable_id();
     let source = RuntimeAssetSource::from_project_dir(root.path(), "assets").unwrap();
     assert_eq!(
         source.backend().kind(id).unwrap(),

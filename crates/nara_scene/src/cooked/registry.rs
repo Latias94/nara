@@ -26,7 +26,7 @@ use crate::{
     spatial::{AudioReverbZone3d, AudioVelocity3d, MorphWeights3d},
 };
 #[cfg(feature = "runtime")]
-use crate::{SchemaPropertyError, SchemaPropertyOps, SchemaPropertyValues};
+use nara_reflect::{SchemaPropertyError, SchemaPropertyOps, SchemaPropertyValues};
 
 use super::{
     CookedRows, CookedSceneError, SkippedColumns, SkippedComponent, UnknownComponentPolicy,
@@ -47,7 +47,7 @@ impl CookedRegistry {
     }
 
     #[cfg(feature = "runtime")]
-    pub(crate) fn contains<T: Schema>(&self) -> bool {
+    pub(crate) fn contains<T: Component + Schema>(&self) -> bool {
         self.entries
             .get(&wire::type_hash(T::COMPONENT_ID))
             .is_some_and(|entry| entry.native_type == std::any::TypeId::of::<T>())
@@ -286,7 +286,7 @@ impl dyn ReadyColumn {
 
 pub(super) struct TypedColumn<T>(pub(super) Vec<(usize, T)>);
 
-impl<T: Schema> ReadyColumn for TypedColumn<T> {
+impl<T: Component + Schema> ReadyColumn for TypedColumn<T> {
     fn insert(self: Box<Self>, world: &mut World, spawned: &[Entity]) {
         world.insert_batch(
             self.0

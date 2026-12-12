@@ -1,4 +1,4 @@
-use nara_asset::{AssetProductIdentityError, AssetProductRef, ImportedProductId, StableAssetId};
+use nara_core::source::{AssetId, AssetProductIdentityError, AssetProductRef, ImportedProductId};
 use uuid::Uuid;
 
 #[cfg(feature = "serde")]
@@ -10,21 +10,19 @@ const PRODUCT: &str = "011a8cc0-343a-4b95-8adb-3aa6d81977ed";
 fn equal_auxiliary_ids_remain_scoped_to_their_source() {
     let product =
         ImportedProductId::parse_subproduct("011a8cc0-343a-4b95-8adb-3aa6d81977ed").unwrap();
-    let first = StableAssetId::parse_str("919617ea-c89c-4f83-9cce-b084de435a83").unwrap();
-    let second = StableAssetId::parse_str("7214561b-ae28-454f-888b-fd049235d212").unwrap();
+    let first = "919617ea-c89c-4f83-9cce-b084de435a83"
+        .parse::<AssetId>()
+        .unwrap();
+    let second = "7214561b-ae28-454f-888b-fd049235d212"
+        .parse::<AssetId>()
+        .unwrap();
     assert_ne!(
-        AssetProductRef::new(first, product).unwrap(),
-        AssetProductRef::new(second, product).unwrap()
+        AssetProductRef::new(first, product),
+        AssetProductRef::new(second, product)
     );
     assert_ne!(product, ImportedProductId::PRIMARY);
-    assert_eq!(
-        AssetProductRef::new(first, product).unwrap().source(),
-        first
-    );
-    assert_eq!(
-        AssetProductRef::new(first, product).unwrap().product(),
-        product
-    );
+    assert_eq!(AssetProductRef::new(first, product).source_id(), first);
+    assert_eq!(AssetProductRef::new(first, product).product(), product);
 }
 
 #[test]
@@ -42,10 +40,7 @@ fn nil_and_noncanonical_product_ids_never_alias_primary() {
         Err(AssetProductIdentityError::NilProduct)
     );
     assert_eq!(
-        AssetProductRef::new(
-            StableAssetId::from_uuid(Uuid::nil()),
-            ImportedProductId::PRIMARY
-        ),
+        AssetProductRef::from_bytes([0; 32]),
         Err(AssetProductIdentityError::NilSource)
     );
 }
@@ -143,7 +138,7 @@ fn product_id_records_reject_sequences_unknown_and_duplicate_fields() {
 #[cfg(feature = "serde")]
 #[test]
 fn product_reference_records_round_trip_json_and_ron() {
-    let source = StableAssetId::parse_str(SOURCE).unwrap();
+    let source = SOURCE.parse::<AssetId>().unwrap();
     for (product, json_product, ron_product) in [
         (
             ImportedProductId::PRIMARY,
@@ -156,7 +151,7 @@ fn product_reference_records_round_trip_json_and_ron() {
             format!(r#"(kind:"subproduct",id:"{PRODUCT}")"#),
         ),
     ] {
-        let reference = AssetProductRef::new(source, product).unwrap();
+        let reference = AssetProductRef::new(source, product);
         let json = format!(r#"{{"source":"{SOURCE}","product":{json_product}}}"#);
         let ron = format!(r#"(source:"{SOURCE}",product:{ron_product})"#);
         assert_eq!(serde_json::to_string(&reference).unwrap(), json);
@@ -237,10 +232,9 @@ fn product_reference_wire_rejects_ambiguous_or_unknown_identity_fields() {
     let source = "919617ea-c89c-4f83-9cce-b084de435a83";
     let product = "011a8cc0-343a-4b95-8adb-3aa6d81977ed";
     let reference = AssetProductRef::new(
-        StableAssetId::parse_str(source).unwrap(),
+        source.parse::<AssetId>().unwrap(),
         ImportedProductId::parse_subproduct(product).unwrap(),
-    )
-    .unwrap();
+    );
     let encoded = serde_json::to_string(&reference).unwrap();
     assert_eq!(
         serde_json::from_str::<AssetProductRef>(&encoded).unwrap(),

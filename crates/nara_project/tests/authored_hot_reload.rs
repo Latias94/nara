@@ -28,14 +28,13 @@ use nara_asset::{
     watch::ProjectImportWatchPlugin,
 };
 use nara_audio::AudioMixLoader;
+use nara_content::{loc::LocalizationCatalogLoader, table::DataTableAssetLoader};
 use nara_core::{AssetId, Vec3};
-use nara_ecs::{Res, ResMut, Resource, bevy_ecs::prelude::On};
+use nara_ecs::{On, Res, ResMut, Resource};
 use nara_project::workflow::project_preview_importers;
 use nara_scene::{
     PrefabAsset, PrefabAssetLoader, SceneAsset, SceneAssetLoader,
-    loc::LocalizationCatalogLoader,
     spatial::{Transform2d, Transform3d},
-    table::DataTableAssetLoader,
 };
 
 const ENTRY: &str = "0193a100-1111-7000-8000-000000000001";
@@ -458,7 +457,7 @@ fn table_reloads_ntbl_and_recovers_from_invalid_ron() {
                 .into_iter()
                 .find(|name| {
                     asset
-                        .get(&nara_scene::table::TableKey::String((*name).to_owned()))
+                        .get(&nara_content::table::TableKey::String((*name).to_owned()))
                         .is_some()
                 })
                 .unwrap()

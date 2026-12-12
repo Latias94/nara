@@ -2,7 +2,7 @@ use crate::SourceUniverseId;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use super::{
-    AssetSourcePath, SourceDocumentKey, SourceDocumentKind, SourceDocumentOrigin, StableAssetId,
+    AssetId, AssetSourcePath, SourceDocumentKey, SourceDocumentKind, SourceDocumentOrigin,
 };
 
 // Text is borrowed for serialization and owned for deserialization. The same private grammar
@@ -32,7 +32,7 @@ enum OriginWire<Text> {
         path: Text,
     },
     StableAsset {
-        stable_id: StableAssetId,
+        stable_id: AssetId,
     },
 }
 

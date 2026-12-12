@@ -234,7 +234,7 @@ mod hydration {
         load_asset_sync,
         source::{MemoryAssetSource, asset_product_path},
     };
-    use nara_core::{Color, Vec2, vfs::AssetPath};
+    use nara_core::{Color, Vec2, vfs::VfsPath};
     use nara_ecs::{Entity, World};
     use nara_reflect::{ComponentCapability, ComponentSchemaCatalog, Schema};
     use nara_render_2d::{
@@ -655,7 +655,7 @@ mod hydration {
             "sprite_texture".into(),
             SceneAsset {
                 id: reference.source_id(),
-                hint: AssetPath::new("sprite.png").unwrap(),
+                hint: VfsPath::new("sprite.png").unwrap(),
             },
         );
         let mut row = SceneEntity::new(

@@ -1,14 +1,14 @@
 #![cfg(any(feature = "authoring", feature = "cooked"))]
 
+use nara_content::table::{DataTableAsset, DataTableError, TableRow, TableRowRef, TypedDataTable};
 #[cfg(feature = "authoring")]
-use nara_reflect::ComponentValue;
-use nara_reflect::SchemaValue;
-use nara_scene::table::{DataTableAsset, DataTableError, TableRow, TableRowRef, TypedDataTable};
-#[cfg(feature = "authoring")]
-use nara_scene::table::{
+use nara_content::table::{
     DataTableSource, DataTableSourceError, MAX_DATA_TABLE_SOURCE_BYTES, TableFieldType, TableKey,
     TableKeyRef,
 };
+#[cfg(feature = "authoring")]
+use nara_reflect::ComponentValue;
+use nara_reflect::SchemaValue;
 
 #[cfg(any(feature = "authoring", feature = "runtime"))]
 const COLUMNS: &str = r#"
@@ -306,8 +306,8 @@ fn typed_tables_validate_schema_and_refresh_only_after_every_row_decodes() {
 #[cfg(all(feature = "cooked", feature = "authoring"))]
 mod cooked {
     use nara_asset::AssetProductRef;
+    use nara_content::table::{CookedDataTableError, MAX_TABLE_BYTES};
     use nara_core::{AssetId, Color, Vec2, Vec3, Vec4};
-    use nara_scene::table::{CookedDataTableError, MAX_TABLE_BYTES};
 
     use super::*;
 
@@ -513,7 +513,7 @@ mod cooked {
             AssetMeta, DATA_TABLE_EXTENSIONS, DATA_TABLE_IMPORTER, ImportContext, ImporterRegistry,
             NpakEntryKind,
         };
-        use nara_scene::table::register_data_table_importer;
+        use nara_content::table::register_data_table_importer;
 
         let mut registry = ImporterRegistry::new();
         register_data_table_importer(&mut registry).unwrap();
@@ -547,7 +547,7 @@ mod cooked {
 #[cfg(feature = "cooked")]
 mod fixtures {
     use super::*;
-    use nara_scene::table::{MAX_TYPED_TABLE_EXPANDED_BYTES, MAX_TYPED_TABLE_EXPANDED_ELEMENTS};
+    use nara_content::table::{MAX_TYPED_TABLE_EXPANDED_BYTES, MAX_TYPED_TABLE_EXPANDED_ELEMENTS};
 
     fn text(bytes: &mut Vec<u8>, value: &str) {
         bytes.extend(u32::try_from(value.len()).unwrap().to_le_bytes());
@@ -777,8 +777,8 @@ fn runtime_registry_commits_all_views_and_messages_as_one_revision() {
         RuntimeAssetSource, load_asset_sync, reload_asset_product_sync, set_runtime_asset_source,
         source::{MemoryAssetSource, asset_id_path},
     };
+    use nara_content::table::{DataTablePlugin, DataTableRegistry, DataTableReloaded};
     use nara_core::AssetId;
-    use nara_scene::table::{DataTablePlugin, DataTableRegistry, DataTableReloaded};
 
     let id: AssetId = "20000000-0000-0000-0000-000000000024".parse().unwrap();
     let memory = |mode, bytes| {
@@ -918,7 +918,7 @@ fn runtime_registry_treats_reinserted_handles_as_new_generations() {
     use bevy_ecs::message::{MessageCursor, Messages};
     use nara_app::App;
     use nara_asset::{AssetPlugin, Assets, allocate_anonymous_handle};
-    use nara_scene::table::{DataTablePlugin, DataTableRegistry, DataTableReloaded};
+    use nara_content::table::{DataTablePlugin, DataTableRegistry, DataTableReloaded};
 
     let mut app = App::new();
     app.add_plugins((AssetPlugin, DataTablePlugin)).unwrap();
@@ -1006,8 +1006,8 @@ fn runtime_table_source_mode_respects_authoring_feature() {
         load_asset_sync,
         source::{MemoryAssetSource, asset_id_path},
     };
+    use nara_content::table::DataTablePlugin;
     use nara_core::AssetId;
-    use nara_scene::table::DataTablePlugin;
 
     let id: AssetId = "20000000-0000-0000-0000-000000000024".parse().unwrap();
     let mut files = MemoryAssetSource::new();
@@ -1044,7 +1044,7 @@ fn runtime_table_source_mode_respects_authoring_feature() {
     #[cfg(not(feature = "authoring"))]
     {
         use nara_asset::AssetLoadError;
-        use nara_scene::table::DataTableAssetLoaderError;
+        use nara_content::table::DataTableAssetLoaderError;
 
         let Err(AssetLoadError::Decode { source, .. }) = result else {
             panic!("expected a loader decode error");

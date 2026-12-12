@@ -1,5 +1,5 @@
 use nara_asset::{AssetProductRef, AssetRef, ImportedProductId};
-use nara_core::{AssetId, vfs::AssetPath};
+use nara_core::{AssetId, vfs::VfsPath};
 use nara_editor_core::value_draft::parse_scalar;
 use nara_reflect::{
     AssetReferenceDemand, ComponentFieldId, ComponentFieldPath, ComponentFieldSchema,
@@ -50,7 +50,7 @@ fn native_locator_and_inspector_save_the_same_id_and_resolve_aliases() {
     let field = field();
     let id: AssetId = SOURCE_UUID.parse().unwrap();
     let from_inspector = parse_scalar(field.shape(), SOURCE_UUID).unwrap();
-    let from_native = encode_asset_reference_value(&AssetRef::StableId(id.into())).unwrap();
+    let from_native = encode_asset_reference_value(&AssetRef::StableId(id)).unwrap();
     assert_eq!(from_inspector, ComponentValue::AssetReference(id));
     assert_eq!(from_inspector, from_native);
 
@@ -62,7 +62,7 @@ fn native_locator_and_inspector_save_the_same_id_and_resolve_aliases() {
                 "source".into(),
                 SceneAsset {
                     id,
-                    hint: AssetPath::new("textures/new.png").unwrap(),
+                    hint: VfsPath::new("textures/new.png").unwrap(),
                 },
             );
         }
@@ -113,7 +113,7 @@ fn compact_preserves_explicit_products_in_fields_and_defaults() {
         ImportedProductId::PRIMARY,
         ImportedProductId::parse_subproduct("011a8cc0-343a-4b95-8adb-3aa6d81977ed").unwrap(),
     ] {
-        let locator = AssetRef::Product(AssetProductRef::from_asset_id(id, product));
+        let locator = AssetRef::Product(AssetProductRef::new(id, product));
         let value = encode_asset_reference_value(&locator).unwrap();
         assert_ne!(value, ComponentValue::AssetReference(id));
         let source = scene(ComponentValue::map([("image", value.clone())]));

@@ -35,7 +35,7 @@ use std::{
 
 use nara_core::{
     AssetId,
-    vfs::{AssetPath, AssetSource},
+    vfs::{AssetSource, VfsPath},
 };
 
 use crate::{AssetProductRef, AssetSourcePath, ImportedProductId, source::asset_product_path};
@@ -114,7 +114,7 @@ pub struct NpakEntry {
 impl NpakEntry {
     #[must_use]
     pub const fn reference(&self) -> AssetProductRef {
-        AssetProductRef::from_asset_id(self.id, self.product)
+        AssetProductRef::new(self.id, self.product)
     }
 }
 
@@ -445,7 +445,7 @@ fn staged_payload<'a>(bytes: &'a [u8], entry: &NpakEntry) -> &'a [u8] {
 }
 
 impl AssetSource for NpakArchive {
-    fn read_bytes(&self, path: &AssetPath) -> io::Result<Vec<u8>> {
+    fn read_bytes(&self, path: &VfsPath) -> io::Result<Vec<u8>> {
         let entry = self.entry_at_path(path)?;
         self.read_entry(entry).map_err(|error| match error {
             NpakError::Io(error) => error,
@@ -454,12 +454,12 @@ impl AssetSource for NpakArchive {
         })
     }
 
-    fn exists(&self, path: &AssetPath) -> bool {
-        path == &AssetPath::ROOT || self.entry_at_path(path).is_ok()
+    fn exists(&self, path: &VfsPath) -> bool {
+        path == &VfsPath::ROOT || self.entry_at_path(path).is_ok()
     }
 
-    fn list_dir(&self, dir: &AssetPath) -> io::Result<Vec<AssetPath>> {
-        if dir != &AssetPath::ROOT {
+    fn list_dir(&self, dir: &VfsPath) -> io::Result<Vec<VfsPath>> {
+        if dir != &VfsPath::ROOT {
             self.entry_at_path(dir)?;
             return Err(io::ErrorKind::NotADirectory.into());
         }
@@ -472,7 +472,7 @@ impl AssetSource for NpakArchive {
 }
 
 impl NpakArchive {
-    fn entry_at_path(&self, path: &AssetPath) -> io::Result<&NpakEntry> {
+    fn entry_at_path(&self, path: &VfsPath) -> io::Result<&NpakEntry> {
         let path = path.as_str();
         if path.is_empty() {
             return Err(io::ErrorKind::IsADirectory.into());
@@ -493,7 +493,7 @@ impl NpakArchive {
             .map_err(|_| io::ErrorKind::NotFound)?
             .unwrap_or(ImportedProductId::PRIMARY);
         let entry = self
-            .entry_product(AssetProductRef::from_asset_id(id, product))
+            .entry_product(AssetProductRef::new(id, product))
             .ok_or(io::ErrorKind::NotFound)?;
         if child {
             return Err(io::ErrorKind::NotADirectory.into());

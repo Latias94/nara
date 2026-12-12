@@ -1,7 +1,6 @@
 use std::sync::Arc;
 
 use nara::{
-    core::visual_verification::{Aov, CaptureSettings, VisualProbe},
     ecs::World,
     render_core::{Extent2d, RenderFramePacket, RenderFrameTarget, ViewDimension, graph::PassId},
     render_wgpu::{
@@ -10,6 +9,7 @@ use nara::{
     },
     render3d::Render3dShared,
 };
+use nara_dev_protocol::visual_verification::{Aov, CaptureSettings, VisualProbe};
 
 use crate::{
     readback::TextureReadback, scene_meshes::SceneMeshes, som::SomCapture, wire::CaptureSomCoverage,

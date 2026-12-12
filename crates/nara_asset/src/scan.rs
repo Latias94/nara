@@ -9,12 +9,12 @@ use std::io::Write as _;
 
 use nara_core::{
     identity::try_uuid_v7,
-    vfs::{AssetPath as VfsPath, DirAssetSource},
+    vfs::{DirAssetSource, VfsPath},
 };
 
 use crate::{
-    AssetDatabaseError, AssetMeta, AssetMetaError, AssetRecord, AssetSourcePath, ImporterRegistry,
-    ProjectAssetDatabase, RAW_IMPORTER, StableAssetId, SuffixClassification,
+    AssetDatabaseError, AssetId, AssetMeta, AssetMetaError, AssetRecord, AssetSourcePath,
+    ImporterRegistry, ProjectAssetDatabase, RAW_IMPORTER, SuffixClassification,
     source::{ReadMetaError, SourceDirectory, read_meta},
 };
 
@@ -598,7 +598,7 @@ fn discover_sidecar(
 
     let target = native_path(source, sidecar.as_str());
     let id = try_uuid_v7()
-        .map(StableAssetId::from_uuid)
+        .and_then(|id| AssetId::try_from_uuid(id).map_err(io::Error::other))
         .map_err(|error| io_error("generate asset UUID", &target, error))?;
     let meta = AssetMeta::generated(id, importer)
         .map_err(|error| io_error("encode asset sidecar", &target, io::Error::other(error)))?;

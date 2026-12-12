@@ -27,6 +27,7 @@ members = [
     "crates/nara_audio",
     "crates/nara_content",
     "crates/nara_core",
+    "crates/nara_dev_protocol",
     "crates/nara_ecs",
     "crates/nara_ecs_derive",
     "crates/nara_editor_core",
@@ -69,6 +70,7 @@ nara_asset = { path = "crates/nara_asset" }
 nara_audio = { path = "crates/nara_audio" }
 nara_content = { path = "crates/nara_content" }
 nara_core = { path = "crates/nara_core" }
+nara_dev_protocol = { path = "crates/nara_dev_protocol" }
 nara_ecs = { path = "crates/nara_ecs" }
 nara_ecs_derive = { path = "crates/nara_ecs_derive" }
 nara_editor_core = { path = "crates/nara_editor_core" }
@@ -159,6 +161,7 @@ nara_animation = { workspace = true, optional = true }
 nara_app = { workspace = true, optional = true }
 nara_asset = { workspace = true, optional = true, features = ["runtime"] }
 nara_audio = { workspace = true, optional = true }
+nara_content = { workspace = true, optional = true }
 nara_core = { workspace = true, optional = true }
 nara_ecs = { workspace = true, optional = true }
 nara_input = { workspace = true, optional = true }
@@ -171,12 +174,16 @@ nara_render_3d = { workspace = true, optional = true }
 nara_gameplay_3d = { workspace = true, optional = true }
 nara_render_core = { workspace = true, optional = true, features = ["runtime"] }
 nara_render_data = { workspace = true, optional = true }
+nara_save = { workspace = true, optional = true }
 nara_scene = { workspace = true, optional = true }
 nara_ui = { workspace = true, optional = true, features = ["runtime"] }
 nara_window = { workspace = true, optional = true, features = ["runtime"] }
 nara_world_3d = { workspace = true, optional = true }
 serde_json = { workspace = true, optional = true }
 thiserror = { workspace = true, optional = true }
+
+[target.'cfg(any(unix, windows))'.dependencies]
+nara_dev_protocol = { workspace = true, optional = true }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { workspace = true, optional = true, features = ["Win32_System_LibraryLoader"] }
@@ -195,12 +202,12 @@ tempfile.workspace = true
 default = ["runtime-core", "runtime-input", "runtime-window"]
 headless = ["runtime-core", "replay"]
 2d = ["physics-2d", "render-2d"]
-3d = ["physics-3d", "render-3d", "runtime-input", "scene-cooked"]
-full-2d = ["2d", "nav-2d", "audio-pipewire", "desktop-winit", "gamepad", "presentation-ui", "replay", "scene-cooked", "web-save"]
+3d = ["physics-3d", "render-3d", "runtime-input", "scene-cooked", "content"]
+full-2d = ["2d", "nav-2d", "audio-pipewire", "desktop-winit", "gamepad", "presentation-ui", "replay", "scene-cooked", "content", "web-save"]
 full-3d = ["3d", "world-3d", "nav-3d", "audio-pipewire", "desktop-winit", "gamepad", "presentation-ui", "replay", "web-save"]
-dev-2d = ["desktop-winit", "render-2d", "physics-2d", "nav-2d", "audio-device", "gamepad", "scene-cooked", "replay", "presentation-ui", "asset-image-import", "shader-wesl", "gpu-timestamps", "debug-hud", "save"]
-dev-3d = ["desktop-winit", "world-3d", "physics-3d", "nav-bake", "audio-device", "gamepad", "scene-cooked", "replay", "presentation-ui", "asset-image-import", "shader-wesl", "gpu-timestamps", "debug-hud", "save"]
-tool-shot = ["render-2d", "render-3d", "world-3d", "scene-cooked", "presentation-ui", "nara_core/visual-verification", "dep:blake3", "dep:image", "dep:serde_json", "dep:thiserror", "dep:windows-sys"]
+dev-2d = ["desktop-winit", "render-2d", "physics-2d", "nav-2d", "audio-device", "gamepad", "scene-cooked", "content", "replay", "presentation-ui", "asset-image-import", "shader-wesl", "gpu-timestamps", "debug-hud", "save"]
+dev-3d = ["desktop-winit", "world-3d", "physics-3d", "nav-bake", "audio-device", "gamepad", "scene-cooked", "content", "replay", "presentation-ui", "asset-image-import", "shader-wesl", "gpu-timestamps", "debug-hud", "save"]
+tool-shot = ["render-2d", "render-3d", "world-3d", "scene-cooked", "presentation-ui", "dep:nara_dev_protocol", "dep:blake3", "dep:image", "dep:serde_json", "dep:thiserror", "dep:windows-sys"]
 runtime-core = [
     "dep:nara_app",
     "nara_app/diagnostics",
@@ -219,12 +226,13 @@ debug-hud = ["presentation-ui", "debug-draw", "gpu-timestamps", "nara_ui/debug-h
 replay = ["runtime-input", "nara_input/replay"]
 runtime-input = ["runtime-core", "dep:nara_input", "nara_gameplay_3d?/interaction"]
 runtime-window = ["runtime-core", "dep:nara_window"]
-scene-authoring = ["runtime-core", "nara_scene/authoring", "nara_animation/authoring"]
+scene-authoring = ["runtime-core", "nara_scene/authoring", "nara_animation/authoring", "nara_content?/authoring"]
 scene-cooked = ["runtime-core", "nara_scene/runtime", "nara_animation/runtime", "nara_render_2d?/animation-scene", "nara_render_2d?/camera-scene", "nara_render_2d?/sprite-source-hydration", "nara_render_2d?/tilemap-source-hydration", "nara_audio?/scene-runtime", "nara_physics2d?/scene-runtime", "nara_physics3d?/scene-runtime"]
 scene-3d = ["runtime-core"]
-scene-cook = ["scene-authoring", "scene-cooked", "nara_scene/cook", "nara_animation/cook", "nara_render_2d?/animation-authoring", "asset-authoring"]
-save = ["runtime-core", "nara_scene/save"]
-web-save = ["save", "nara_scene/web-save"]
+scene-cook = ["scene-authoring", "scene-cooked", "nara_scene/cook", "nara_animation/cook", "nara_render_2d?/animation-authoring", "nara_content?/cook", "asset-authoring"]
+content = ["runtime-core", "dep:nara_content", "nara_content/runtime"]
+save = ["runtime-core", "dep:nara_save"]
+web-save = ["save", "nara_save/web-save"]
 runtime-2d = [
     "runtime-input",
     "runtime-window",
@@ -253,7 +261,7 @@ material-authoring = ["dep:nara_render_2d", "nara_render_2d/material-authoring",
 shader-wesl = ["dep:nara_render_core", "nara_render_core/shader-wesl", "nara_render_2d?/shader-wesl", "nara_render_3d?/shader-wesl"]
 shader-authoring = ["shader-wesl", "nara_render_core/authoring", "nara_render_core/material"]
 desktop-winit = ["runtime-input", "runtime-window", "nara_window/winit", "nara_render_core?/winit"]
-supervised-play = ["desktop-winit", "nara_window/supervised-play", "nara_scene/serde", "nara_scene/postcard"]
+supervised-play = ["desktop-winit", "dep:nara_dev_protocol", "nara_window/supervised-play", "nara_scene/serde", "nara_scene/postcard"]
 audio = ["runtime-core", "dep:nara_audio", "nara_gameplay_3d?/audio"]
 audio-authoring = ["audio", "nara_audio/authoring"]
 audio-device = ["audio", "nara_audio/device"]

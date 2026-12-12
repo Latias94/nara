@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use nara_core::{EntityUuid, editor_ipc::ProposalOpWire};
+use nara_core::EntityUuid;
+use nara_dev_protocol::editor_ipc::ProposalOpWire;
 use nara_reflect::{
     BitmaskPatch, ComponentFieldPath, ComponentFieldSchema, ComponentTypeId, ComponentValueKind,
     ComponentValueShape, Schema, SetPatch,

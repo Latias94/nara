@@ -23,7 +23,7 @@ lifecycle across desktop and browser targets.
   `ComponentSchema` and `ComponentFieldSchema` carry optional
   `attributes: BTreeMap<String, ComponentValue>` through `#[schema(attr(...))]`. Empty attributes
   are elided. Use `PackedU16`, `PackedU32`, `PackedI32`, `PackedF32`, and byte payloads for bulk
-  values.
+  values. `Schema` supports plain types. ECS registration requires both `Component` and `Schema`.
 - Canonical `FieldPath` (including `#Variant` segments and root list indices) addresses the same
   data in the Inspector, prefab overrides, and property animation. Heterogeneous
   `ComponentValueShape::DynamicMap` recursively visits `AssetRef` leaves for Cook dependencies and
@@ -95,8 +95,8 @@ store the codec actually used.
 
 ### Player saves
 
-`nara_save` owns `NSAV` v1 independently of scene and asset codecs. `nara_scene::save` re-exports
-its API. `SaveStore` validates a 64-byte header with the schema version and hash, zero format
+`nara_save` owns `NSAV` v1 independently of scene and asset codecs. The facade exposes its API as
+`nara::save`. `SaveStore` validates a 64-byte header with the schema version and hash, zero format
 flags, payload length, and BLAKE3 digest (Postcard payloads capped at 16 MiB). The game defines
 its save Schema and an optional `migrate` hook for older versions. It commits explicitly at
 gameplay checkpoints rather than browser exit events (`unload` / `pagehide`).

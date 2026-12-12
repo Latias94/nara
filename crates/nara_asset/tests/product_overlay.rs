@@ -31,7 +31,7 @@ fn replacements_match_the_full_product_reference() {
     let primary = AssetProductRef::primary(id);
     let auxiliary = AssetProductRef::named(id, "image").unwrap();
     let sibling = AssetProductRef::named(id, "sibling").unwrap();
-    let other_source = AssetProductRef::from_asset_id(other, auxiliary.product());
+    let other_source = AssetProductRef::new(other, auxiliary.product());
     let source = memory(
         Source,
         &[

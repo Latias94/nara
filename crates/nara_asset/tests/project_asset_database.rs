@@ -3,14 +3,14 @@
 use std::{error::Error as _, fs, io::ErrorKind, path::Path};
 
 use nara_asset::{
-    AssetDatabaseError, AssetImporter, AssetMeta, AssetMetaError, AssetPath, AssetPathScope,
-    AssetRef, AssetScanError, AssetScanMode, AssetScanOptions, AssetSourceKind, AssetSourcePath,
-    ImportContext, ImportError, ImportedBundle, ImporterRegistry, NpakEntryKind,
-    ProjectAssetDatabase, StableAssetId, SuffixClassification, classify_authoring_suffix,
+    AssetDatabaseError, AssetId, AssetImporter, AssetMeta, AssetMetaError, AssetPath,
+    AssetPathScope, AssetRef, AssetScanError, AssetScanMode, AssetScanOptions, AssetSourceKind,
+    AssetSourcePath, ImportContext, ImportError, ImportedBundle, ImporterRegistry, NpakEntryKind,
+    ProjectAssetDatabase, SuffixClassification, classify_authoring_suffix,
     requires_cooked_importer,
     source::{ProjectAssetSource, asset_id_path, read_asset},
 };
-use nara_core::vfs::{AssetPath as VfsPath, AssetSource, DirAssetSource};
+use nara_core::vfs::{AssetSource, DirAssetSource, VfsPath};
 use serde::Deserialize;
 
 const FIXTURE_ID: &str = "0193a100-1111-7000-8000-000000000001";
@@ -886,7 +886,7 @@ AssetMeta(
         &AssetSourceKind::Other("studio.sprite-atlas".into())
     );
     let meta = record.meta().unwrap();
-    assert_eq!(meta.id(), FIXTURE_ID.parse::<StableAssetId>().unwrap());
+    assert_eq!(meta.id(), FIXTURE_ID.parse::<AssetId>().unwrap());
     assert_eq!(meta.as_ron(), sidecar);
     assert_eq!(
         meta.settings::<Settings>().unwrap(),

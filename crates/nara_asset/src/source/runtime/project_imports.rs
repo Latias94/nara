@@ -200,7 +200,7 @@ impl ProjectBackend {
             return Ok(None);
         };
         let Some(record) = database
-            .record_for_stable_id(reference.source())
+            .record_for_stable_id(reference.source_id())
             .filter(|record| imports.handles(record))
         else {
             return Ok(None);

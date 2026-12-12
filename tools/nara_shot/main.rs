@@ -22,11 +22,7 @@ mod scene_meshes;
 mod som;
 
 #[cfg(any(unix, windows))]
-mod wire {
-    use nara::reflect::__macro_support::postcard_serde as serde;
-
-    nara::core::__nara_capture_report_types!();
-}
+use nara_dev_protocol::visual_verification as wire;
 
 #[cfg(all(test, any(target_os = "linux", target_os = "macos", windows)))]
 mod smoke;

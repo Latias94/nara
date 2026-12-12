@@ -6,7 +6,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-use bevy_ecs::component::Component;
 use nara_app::tasks::block_on;
 use nara_reflect::{Bytes, Schema};
 
@@ -58,13 +57,13 @@ fn slot_path(store: &Store, slot: &str, suffix: &str) -> std::path::PathBuf {
         .path(&SaveSlotKey::new(slot).unwrap(), suffix)
 }
 
-#[derive(Component, Schema, Debug)]
+#[derive(Schema, Debug)]
 #[schema(crate = "nara_reflect", id = "game.OtherSnapshot", version = 1)]
 struct OtherSnapshot {
     checkpoint: u16,
 }
 
-#[derive(Component, Schema)]
+#[derive(Schema)]
 #[schema(crate = "nara_reflect", id = "game.Blob", version = 1)]
 struct Blob {
     data: Bytes,

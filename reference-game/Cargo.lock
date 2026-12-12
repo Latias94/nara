@@ -2283,7 +2283,9 @@ dependencies = [
  "nara_app",
  "nara_asset",
  "nara_audio",
+ "nara_content",
  "nara_core",
+ "nara_dev_protocol",
  "nara_ecs",
  "nara_gameplay_3d",
  "nara_input",
@@ -2294,6 +2296,7 @@ dependencies = [
  "nara_render_3d",
  "nara_render_core",
  "nara_render_data",
+ "nara_save",
  "nara_scene",
  "nara_ui",
  "nara_window",
@@ -2409,11 +2412,19 @@ version = "0.1.0"
 dependencies = [
  "getrandom",
  "glam 0.34.3",
- "libc",
  "serde",
- "tempfile",
  "thiserror 2.0.21",
  "uuid",
+]
+
+[[package]]
+name = "nara_dev_protocol"
+version = "0.1.0"
+dependencies = [
+ "getrandom",
+ "libc",
+ "nara_core",
+ "serde",
 ]
 
 [[package]]
@@ -2560,7 +2571,9 @@ dependencies = [
  "nara_animation",
  "nara_asset",
  "nara_audio",
+ "nara_content",
  "nara_core",
+ "nara_dev_protocol",
  "nara_input",
  "nara_nav",
  "nara_physics2d",
@@ -2587,7 +2600,6 @@ dependencies = [
  "blake3",
  "bytemuck",
  "nara_app",
- "nara_asset",
  "nara_core",
  "nara_ecs",
  "nara_reflect_derive",
@@ -2723,10 +2735,8 @@ dependencies = [
  "blake3",
  "nara_app",
  "nara_asset",
- "nara_content",
  "nara_core",
  "nara_reflect",
- "nara_save",
  "nara_scene_data",
  "ron",
  "serde",
@@ -2794,6 +2804,7 @@ dependencies = [
  "js-sys",
  "nara_app",
  "nara_core",
+ "nara_dev_protocol",
  "nara_ecs",
  "nara_input",
  "raw-window-handle",

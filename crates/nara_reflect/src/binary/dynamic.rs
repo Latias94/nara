@@ -1,4 +1,4 @@
-use nara_asset::AssetProductRef;
+use nara_core::source::AssetProductRef;
 use nara_core::{Aabb3d, Ray3d};
 
 use crate::{

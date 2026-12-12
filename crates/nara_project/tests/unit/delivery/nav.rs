@@ -26,7 +26,7 @@ fn discovered_nav_recipe_cooks_and_loads_through_the_shipping_asset_api() {
         .record_for_path(&AssetSourcePath::new("assets/service.nav.ron").unwrap())
         .unwrap();
     assert_eq!(record.meta().unwrap().importer(), "nara.nav-mesh");
-    let id = AssetId::try_from_uuid(record.stable_id().as_uuid()).unwrap();
+    let id = record.stable_id();
     fs::write(
         project.join("nara.toml"),
         format!("[project]\nname = 'Navigation fixture'\nversion = '0.1.0'\n[delivery]\nassets = ['{id}']\n"),

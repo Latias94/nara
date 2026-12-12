@@ -6,7 +6,7 @@
 
 use std::io::{self, Write};
 
-use nara_core::{AssetId, vfs::AssetPath as VfsPath};
+use nara_core::{AssetId, vfs::VfsPath};
 use uuid::Uuid;
 
 use crate::{

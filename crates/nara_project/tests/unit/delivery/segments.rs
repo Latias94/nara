@@ -110,7 +110,7 @@ fn publishes_immutable_packs_before_exposing_a_deterministic_manifest() {
     let atlas = key(6);
     let texture = key(7);
     let later_atlas = key(8);
-    let sibling = AssetProductRef::from_asset_id(
+    let sibling = AssetProductRef::new(
         ui.source_id(),
         nara_asset::ImportedProductId::parse_subproduct("00000000-0000-0000-0000-000000000009")
             .unwrap(),

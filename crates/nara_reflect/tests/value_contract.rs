@@ -1,12 +1,12 @@
 use std::collections::BTreeSet;
 
 #[cfg(feature = "postcard")]
-use nara_asset::AssetRef;
-#[cfg(feature = "postcard")]
 use nara_core::AssetId;
 use nara_core::EntityUuid;
 #[cfg(feature = "postcard")]
 use nara_core::RenderLayerMask;
+#[cfg(feature = "postcard")]
+use nara_core::source::AssetRef;
 use nara_ecs::Component;
 #[cfg(feature = "postcard")]
 use nara_reflect::PostcardReference;
@@ -329,7 +329,7 @@ fn sparse_enum_discriminants_produce_identical_postcard_bytes_and_wire_hashes_ac
             EnumHostA {
                 shape: ShapeValueOrderA::Link {
                     target,
-                    asset: AssetRef::StableId(asset.into()),
+                    asset: AssetRef::StableId(asset),
                     count: 17,
                 },
                 tags: tags.clone(),
@@ -338,7 +338,7 @@ fn sparse_enum_discriminants_produce_identical_postcard_bytes_and_wire_hashes_ac
             EnumHostB {
                 shape: ShapeValueOrderB::Edge {
                     target,
-                    asset: AssetRef::StableId(asset.into()),
+                    asset: AssetRef::StableId(asset),
                     count: 17,
                 },
                 tags,
@@ -346,7 +346,9 @@ fn sparse_enum_discriminants_produce_identical_postcard_bytes_and_wire_hashes_ac
             },
             vec![
                 PostcardReference::Entity(target),
-                PostcardReference::immediate_asset(nara_asset::AssetProductRef::primary(asset)),
+                PostcardReference::immediate_asset(nara_core::source::AssetProductRef::primary(
+                    asset,
+                )),
             ],
         ),
     ];
@@ -798,7 +800,7 @@ fn postcard_encoding_shares_the_element_budget_across_fields_and_nested_lists() 
 #[cfg(feature = "postcard")]
 #[test]
 fn asset_product_sets_use_the_same_canonical_order_in_both_postcard_encoders() {
-    use nara_asset::AssetProductRef;
+    use nara_core::source::AssetProductRef;
 
     #[derive(Component, Debug, PartialEq, Schema)]
     #[schema(id = "nara.test.ProductSet", version = 1)]
@@ -827,11 +829,11 @@ fn asset_product_sets_use_the_same_canonical_order_in_both_postcard_encoders() {
     };
     products.reverse();
 
-    let ron = ron::to_string(&authored).unwrap();
-    let authored: ComponentValue = ron::from_str(&ron).unwrap();
-    let from_ron = ProductSet::decode_component((&authored).into()).unwrap();
-    assert_eq!(from_ron, expected);
-    assert_eq!(from_ron.encode_component().unwrap(), encoded);
+    #[cfg(feature = "serde")]
+    let authored: ComponentValue = ron::from_str(&ron::to_string(&authored).unwrap()).unwrap();
+    let decoded = ProductSet::decode_component((&authored).into()).unwrap();
+    assert_eq!(decoded, expected);
+    assert_eq!(decoded.encode_component().unwrap(), encoded);
 
     let native = expected.encode_postcard().unwrap();
     let mut references = Vec::new();
@@ -853,7 +855,7 @@ fn asset_product_sets_use_the_same_canonical_order_in_both_postcard_encoders() {
 #[cfg(feature = "postcard")]
 #[test]
 fn asset_product_postcard_canonicalizes_explicit_primary_but_asset_ref_preserves_it() {
-    use nara_asset::AssetProductRef;
+    use nara_core::source::AssetProductRef;
     use nara_reflect::encode_asset_reference_value;
 
     #[derive(Component, Schema)]

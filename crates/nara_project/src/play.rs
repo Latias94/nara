@@ -18,7 +18,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use nara_core::dev_channel::{
+use nara_dev_protocol::dev_channel::{
     DEV_CHANNEL_ADDR_ENV, DevChannelFrame, DevChannelHost, DevControlCommand,
 };
 

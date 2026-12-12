@@ -645,9 +645,7 @@ impl RuntimeAssetSource {
                                 new.record_for_stable_id(record.stable_id()) != Some(*record)
                             }) {
                                 changed.insert(ProjectInput::Path(record.path().clone()));
-                                if let Ok(id) = AssetId::try_from(record.stable_id()) {
-                                    changed.insert(ProjectInput::Source(id));
-                                }
+                                changed.insert(ProjectInput::Source(record.stable_id()));
                             }
                         }
                         changed
@@ -794,8 +792,7 @@ fn inputs_at(
                 .record_for_path_ignoring_case(path)
                 .into_iter()
                 .chain(database.records_with_prefix(&format!("{path}/")))
-                .filter_map(|record| AssetId::try_from(record.stable_id()).ok())
-                .map(ProjectInput::Source),
+                .map(|record| ProjectInput::Source(record.stable_id())),
         );
     }
     inputs
@@ -852,7 +849,7 @@ struct MemoryBackend {
 impl MemoryBackend {
     fn index(files: &MemoryAssetSource) -> BTreeMap<AssetProductRef, bool> {
         files
-            .list_dir(&nara_core::vfs::AssetPath::ROOT)
+            .list_dir(&nara_core::vfs::VfsPath::ROOT)
             .into_iter()
             .flatten()
             .filter_map(|path| {
@@ -867,7 +864,7 @@ impl MemoryBackend {
                     return None;
                 }
                 let is_file = files.list_dir(&path).is_err();
-                Some((AssetProductRef::from_asset_id(id, product), is_file))
+                Some((AssetProductRef::new(id, product), is_file))
             })
             .collect()
     }
@@ -1129,7 +1126,7 @@ impl RuntimeAssetBackend for ProjectBackend {
         let database = self.database();
         let id = reference.source_id();
         let record = database
-            .record_for_stable_id(id.into())
+            .record_for_stable_id(id)
             .ok_or(AssetLoadError::NotFound { reference })?;
         let uses_importer = self
             .imports
@@ -1144,7 +1141,7 @@ impl RuntimeAssetBackend for ProjectBackend {
     fn resolve_path(&self, path: &AssetPath) -> Option<AssetId> {
         let database = self.database();
         let record = database.record_for_path(&self.scope.resolve(path))?;
-        AssetId::try_from_uuid(record.stable_id().as_uuid()).ok()
+        Some(record.stable_id())
     }
 
     fn supports_path_lookup(&self) -> bool {
@@ -1187,10 +1184,7 @@ impl RuntimeAssetBackend for ProjectBackend {
     }
 
     fn meta(&self, id: AssetId) -> Option<crate::AssetMeta> {
-        self.database()
-            .record_for_stable_id(id.into())?
-            .meta()
-            .cloned()
+        self.database().record_for_stable_id(id)?.meta().cloned()
     }
 }
 
@@ -1230,7 +1224,7 @@ impl ProjectBackend {
     ) -> Result<(std::fs::File, crate::AssetMeta), AssetLoadError> {
         let id = reference.source_id();
         let record = database
-            .record_for_stable_id(id.into())
+            .record_for_stable_id(id)
             .filter(|_| reference.is_primary())
             .ok_or(AssetLoadError::NotFound { reference })?;
         let (file, meta) = super::open_indexed_source(&self.directory, record)
@@ -1340,7 +1334,7 @@ impl ProjectBackend {
     }
 
     fn source_kind(database: &crate::ProjectAssetDatabase, id: AssetId) -> Option<NpakEntryKind> {
-        let record = database.record_for_stable_id(id.into())?;
+        let record = database.record_for_stable_id(id)?;
         crate::builtin_importer_primary_kind(record.meta()?.importer())
     }
 
@@ -1350,7 +1344,7 @@ impl ProjectBackend {
         expected: NpakEntryKind,
         actual: Option<NpakEntryKind>,
     ) -> Result<(), AssetError> {
-        if actual.is_none() && database.record_for_stable_id(id.into()).is_some() {
+        if actual.is_none() && database.record_for_stable_id(id).is_some() {
             return Err(AssetError::UnknownRuntimeKind(id));
         }
         validate_kind(id, expected, actual)

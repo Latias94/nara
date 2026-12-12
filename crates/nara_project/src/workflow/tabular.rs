@@ -1,5 +1,5 @@
 use nara_asset::{AssetMeta, ImportError};
-use nara_scene::{
+use nara_content::{
     loc::{self, LocaleSettings},
     table::{self, TableSettings},
 };

@@ -2,7 +2,7 @@
 
 use std::{collections::BTreeMap, error::Error as _, fs, io::ErrorKind, path::Path};
 
-use nara_core::{AssetId, DocumentId, EntityUuid, vfs::AssetPath};
+use nara_core::{AssetId, DocumentId, EntityUuid, vfs::VfsPath};
 use nara_editor_core::{
     AssetKind, EditorCommand, EditorDocument, EditorError, EditorProject, EditorRegistry,
     EditorSession, PrefabApplyWorkspace, ProjectError, SelectionMode,
@@ -127,8 +127,8 @@ fn dirty_tab_reload_preserves_the_save_baseline_and_external_bytes() {
 fn mixed_case_authoring_suffixes_open_and_save_with_the_correct_wrappers() {
     let directory = project();
     let assets = directory.path().join("assets");
-    let scene = AssetPath::new("game.SCENE.RON").unwrap();
-    let prefab = AssetPath::new("piece.PrEfAb.RoN").unwrap();
+    let scene = VfsPath::new("game.SCENE.RON").unwrap();
+    let prefab = VfsPath::new("piece.PrEfAb.RoN").unwrap();
     assert_eq!(AssetKind::of(&scene), AssetKind::Scene);
     assert_eq!(AssetKind::of(&prefab), AssetKind::Prefab);
     document(1).write(assets.join(scene.as_str())).unwrap();
@@ -158,7 +158,7 @@ fn mixed_case_authoring_suffixes_open_and_save_with_the_correct_wrappers() {
 fn entry_scene_rewrites_preserve_raw_plugin_settings() {
     let directory = project();
     let path = directory.path().join(".nara.ron");
-    let scene = AssetPath::new("available.scene.ron").unwrap();
+    let scene = VfsPath::new("available.scene.ron").unwrap();
     document(1)
         .write(directory.path().join("assets").join(scene.as_str()))
         .unwrap();
@@ -272,7 +272,7 @@ fn implicit_some_survives_entry_scene_and_plugin_setting_rewrites() {
 
     let directory = project();
     let path = directory.path().join(".nara.ron");
-    let scene = AssetPath::new("available.scene.ron").unwrap();
+    let scene = VfsPath::new("available.scene.ron").unwrap();
     document(1)
         .write(directory.path().join("assets").join(scene.as_str()))
         .unwrap();
@@ -322,7 +322,7 @@ fn a_configured_entry_id_must_resolve_to_a_scene() {
     );
     let project = EditorProject::open(directory.path()).unwrap();
     for asset in ["piece.PREFAB.RON", "image.png", "marks.scene.ron"] {
-        let path = AssetPath::new(asset).unwrap();
+        let path = VfsPath::new(asset).unwrap();
         let id = project.asset_reference(&path).unwrap().id;
         fs::write(
             directory.path().join(".nara.ron"),
@@ -340,12 +340,12 @@ fn a_configured_entry_id_must_resolve_to_a_scene() {
 fn saving_a_moved_document_resolves_its_sidecar_again() {
     let directory = project();
     let assets = directory.path().join("assets");
-    let path = AssetPath::new("first.scene.ron").unwrap();
+    let path = VfsPath::new("first.scene.ron").unwrap();
     let original = assets.join(path.as_str());
     fs::create_dir(assets.join("archive")).unwrap();
     let renamed = assets.join("archive/moved.SCENE.RON");
     document(1).write(&original).unwrap();
-    let stale_path = AssetPath::new("archive/MOVED.scene.ron").unwrap();
+    let stale_path = VfsPath::new("archive/MOVED.scene.ron").unwrap();
     let stale = assets.join(stale_path.as_str());
     document(4).write(&stale).unwrap();
     let mut project = EditorProject::open(directory.path()).unwrap();
@@ -398,24 +398,24 @@ fn saving_a_moved_document_resolves_its_sidecar_again() {
     assert!(
         project
             .asset_database()
-            .record_for_stable_id(stale_id.into())
+            .record_for_stable_id(stale_id)
             .is_none()
     );
     assert_eq!(
-        project.entry_scene().map(AssetPath::as_str),
+        project.entry_scene().map(VfsPath::as_str),
         Some("archive/moved.SCENE.RON")
     );
     assert!(
         project
             .asset_database()
-            .record_for_stable_id(id.into())
+            .record_for_stable_id(id)
             .and_then(|record| record.meta())
             .is_some()
     );
     fs::remove_file(unrelated_meta).unwrap();
     let reopened = EditorProject::open(directory.path()).unwrap();
     assert_eq!(
-        reopened.entry_scene().map(AssetPath::as_str),
+        reopened.entry_scene().map(VfsPath::as_str),
         Some("archive/moved.SCENE.RON")
     );
 }
@@ -423,7 +423,7 @@ fn saving_a_moved_document_resolves_its_sidecar_again() {
 #[test]
 fn a_replaced_document_with_the_same_sidecar_is_rejected_before_save() {
     let directory = project();
-    let path = AssetPath::new("first.scene.ron").unwrap();
+    let path = VfsPath::new("first.scene.ron").unwrap();
     let native = directory.path().join("assets").join(path.as_str());
     let original = document(1);
     original.write(&native).unwrap();
@@ -440,7 +440,7 @@ fn a_replaced_document_with_the_same_sidecar_is_rejected_before_save() {
 #[test]
 fn same_id_external_edits_block_in_place_and_background_saves() {
     let directory = project();
-    let path = AssetPath::new("first.scene.ron").unwrap();
+    let path = VfsPath::new("first.scene.ron").unwrap();
     let native = directory.path().join("assets").join(path.as_str());
     let original = document(1);
     original.write(&native).unwrap();
@@ -621,7 +621,7 @@ fn a_new_scene_cannot_take_an_existing_sidecar() {
 fn new_scene_can_reuse_the_name_of_a_deleted_asset_with_different_case() {
     let directory = project();
     let assets = directory.path().join("assets");
-    let path = AssetPath::new("Level.scene.ron").unwrap();
+    let path = VfsPath::new("Level.scene.ron").unwrap();
     let old_path = assets.join(path.as_str());
     document(1).write(&old_path).unwrap();
     let mut project = EditorProject::open(directory.path()).unwrap();
@@ -629,7 +629,7 @@ fn new_scene_can_reuse_the_name_of_a_deleted_asset_with_different_case() {
     fs::remove_file(&old_path).unwrap();
     fs::remove_file(assets.join("Level.scene.ron.meta")).unwrap();
 
-    let path = AssetPath::new("level.scene.ron").unwrap();
+    let path = VfsPath::new("level.scene.ron").unwrap();
     let destination = assets.join(path.as_str());
     let scene = document(2);
     let mut session = EditorSession::new(
@@ -642,7 +642,7 @@ fn new_scene_can_reuse_the_name_of_a_deleted_asset_with_different_case() {
     assert!(
         project
             .asset_database()
-            .record_for_stable_id(old_id.into())
+            .record_for_stable_id(old_id)
             .is_none()
     );
     assert_eq!(SceneDocument::read(&destination).unwrap(), scene);
@@ -684,7 +684,7 @@ fn save_new_records_the_published_bytes_as_the_baseline() {
 #[test]
 fn external_scene_write_is_undoable_and_preserves_existing_history() {
     let directory = project();
-    let path = AssetPath::new("scene.scene.ron").unwrap();
+    let path = VfsPath::new("scene.scene.ron").unwrap();
     let native = directory.path().join("assets").join(path.as_str());
     let mut scene = document(1);
     let entity = scene.entities[0].id;
@@ -736,7 +736,7 @@ fn external_scene_write_is_undoable_and_preserves_existing_history() {
 #[test]
 fn byte_only_reload_refreshes_the_baseline_and_allows_repeated_saves() {
     let directory = project();
-    let path = AssetPath::new("scene.scene.ron").unwrap();
+    let path = VfsPath::new("scene.scene.ron").unwrap();
     let native = directory.path().join("assets").join(path.as_str());
     let scene = document(1);
     let entity = scene.entities[0].id;
@@ -844,7 +844,7 @@ fn dirty_reload_without_a_disk_path_preserves_the_save_destination() {
 fn reload_recognizes_a_moved_scene_without_disturbing_a_dirty_edit_or_gesture() {
     let directory = project();
     let assets = directory.path().join("assets");
-    let path = AssetPath::new("original.scene.ron").unwrap();
+    let path = VfsPath::new("original.scene.ron").unwrap();
     let mut scene = document(1);
     let entity = scene.entities[0].id;
     scene.write(assets.join(path.as_str())).unwrap();
@@ -982,7 +982,7 @@ fn editor_discovers_model_importers_on_open_and_refresh() {
     let mut project = EditorProject::open(directory.path()).unwrap();
     let assert_model_importer = |project: &EditorProject, name: &str| {
         let asset = project
-            .asset_reference(&AssetPath::new(name).unwrap())
+            .asset_reference(&VfsPath::new(name).unwrap())
             .unwrap();
         assert_eq!(
             project.asset_importer(asset.id),
@@ -1105,7 +1105,7 @@ fn prefab_publish_checks_overrides_in_the_already_saved_scene() {
         "piece".into(),
         SceneAsset {
             id,
-            hint: AssetPath::new("piece.prefab.ron").unwrap(),
+            hint: VfsPath::new("piece.prefab.ron").unwrap(),
         },
     );
     let mut instance = PrefabInstance::new(id);

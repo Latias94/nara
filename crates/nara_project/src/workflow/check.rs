@@ -4,10 +4,10 @@ use std::{
 };
 
 use nara_asset::{
-    AssetPathScope, AssetScanError, AssetScanOptions, AssetSourcePath, NpakEntryKind,
-    ProjectAssetDatabase, StableAssetId, source::SourceDirectory,
+    AssetId, AssetPathScope, AssetScanError, AssetScanOptions, AssetSourcePath, NpakEntryKind,
+    ProjectAssetDatabase, source::SourceDirectory,
 };
-use nara_core::{AssetId, vfs::DirAssetSource};
+use nara_core::vfs::DirAssetSource;
 use serde::Deserialize;
 use thiserror::Error;
 
@@ -52,9 +52,9 @@ pub enum ProjectCheckError {
     AmbiguousDeliveryPath {
         field: &'static str,
         path: AssetSourcePath,
-        root_id: StableAssetId,
+        root_id: AssetId,
         scoped_path: AssetSourcePath,
-        scoped_id: StableAssetId,
+        scoped_id: AssetId,
     },
     #[cfg(not(feature = "baozi-importer"))]
     #[error(
@@ -62,7 +62,7 @@ pub enum ProjectCheckError {
     )]
     BaoziSettingsUnavailable {
         path: AssetSourcePath,
-        id: nara_asset::StableAssetId,
+        id: nara_asset::AssetId,
     },
 }
 
@@ -147,7 +147,7 @@ pub fn check_project_with_options(
                 if field != "scenes" {
                     return None;
                 }
-                let record = database.record_for_stable_id(id.into())?;
+                let record = database.record_for_stable_id(id)?;
                 let importer = record.meta()?.importer();
                 let kind = nara_asset::authoring_importer_primary_kind(importer);
                 let no_scene = importer == nara_asset::SHADER_LIB_IMPORTER
@@ -181,7 +181,7 @@ pub(super) fn resolve_delivery_asset(
     asset: &DeliveryAsset,
 ) -> Result<AssetId, ProjectCheckError> {
     let record = match asset {
-        DeliveryAsset::Id(id) => database.record_for_stable_id((*id).into()),
+        DeliveryAsset::Id(id) => database.record_for_stable_id(*id),
         DeliveryAsset::Path(path) => {
             let root = database.record_for_path(path);
             let scoped = scope
@@ -202,7 +202,7 @@ pub(super) fn resolve_delivery_asset(
         }
     };
     record
-        .and_then(|record| record.stable_id().try_into().ok())
+        .map(nara_asset::AssetRecord::stable_id)
         .ok_or_else(|| ProjectCheckError::UnknownDeliveryAsset {
             field,
             reference: asset.clone(),

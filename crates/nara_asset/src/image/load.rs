@@ -3,7 +3,7 @@ use std::{
     path::Path,
 };
 
-use nara_core::vfs::{AssetPath, DirAssetSource};
+use nara_core::vfs::{DirAssetSource, VfsPath};
 use nara_ecs::{Resource, World};
 
 use crate::plugin::{ensure_asset_plugin, publish_asset};
@@ -36,7 +36,7 @@ impl ImageSourceDirectory {
         path: &AssetSourcePath,
         color_space: ImageColorSpace,
     ) -> Result<ImageAsset, ImageLoadError> {
-        let path = AssetPath::new(path.as_str())?;
+        let path = VfsPath::new(path.as_str())?;
         let file = self.source.open(&path)?;
         if file.metadata()?.len() > MAX_PNG_BYTES as u64 {
             return Err(ImageDecodeError::EncodedTooLarge {

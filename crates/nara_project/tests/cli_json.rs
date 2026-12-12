@@ -232,7 +232,7 @@ fn verify_static(root: &Path, code: i32) -> Value {
 #[cfg(feature = "delivery")]
 #[test]
 fn verify_checks_every_associated_navigation_recipe() {
-    use nara_core::vfs::AssetPath;
+    use nara_core::vfs::VfsPath;
     use nara_project::workflow::inspect::{
         SpatialQueryResult, SpatialQuerySpec, inspect_spatial_query,
     };
@@ -287,7 +287,7 @@ fn verify_checks_every_associated_navigation_recipe() {
         "floor".into(),
         SceneAsset {
             id: floor,
-            hint: AssetPath::new("floor.nav.ron").unwrap(),
+            hint: VfsPath::new("floor.nav.ron").unwrap(),
         },
     );
     fs::write(root.join("assets/main.scene.ron"), scene.to_ron().unwrap()).unwrap();

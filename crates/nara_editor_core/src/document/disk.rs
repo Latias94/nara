@@ -675,10 +675,7 @@ fn document_name(path: &Path) -> io::Result<&std::ffi::OsStr> {
         .filter(|name| !spelling.contains(&0) && spelling.ends_with(name.as_encoded_bytes()))
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "expected a file path"))?;
     #[cfg(windows)]
-    if !name
-        .to_str()
-        .is_some_and(|name| AssetPath::new(name).is_ok())
-    {
+    if !name.to_str().is_some_and(|name| VfsPath::new(name).is_ok()) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "expected a portable filename",

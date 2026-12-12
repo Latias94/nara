@@ -1,4 +1,4 @@
-use nara_core::editor_ipc::{ProposalOpWire, SubmitProposalWire};
+use nara_dev_protocol::editor_ipc::{ProposalOpWire, SubmitProposalWire};
 use nara_reflect::ComponentValue;
 use nara_scene::authoring::{
     AuthoringSpatialSnapshot, SceneComponent, SceneEntity, SpatialSnapshotEntity,

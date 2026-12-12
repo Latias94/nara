@@ -5,7 +5,7 @@
 
 use std::{fs, path::Path};
 
-use nara_core::{Vec2, Vec3, vfs::AssetPath};
+use nara_core::{Vec2, Vec3, vfs::VfsPath};
 use nara_physics2d::{RigidBody2d, Sensor2d};
 #[cfg(feature = "delivery")]
 use nara_project::workflow::inspect::{SpatialNavRaycast, SpatialReachability};
@@ -104,7 +104,7 @@ fn digest_and_query_share_document_revisions_and_prefab_reads() {
         "mount".into(),
         SceneAsset {
             id: PREFAB.parse().unwrap(),
-            hint: AssetPath::new("mount.prefab.ron").unwrap(),
+            hint: VfsPath::new("mount.prefab.ron").unwrap(),
         },
     );
     source.entities = vec![distant.clone(), mount.clone(), parent.clone()];

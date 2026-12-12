@@ -10,7 +10,7 @@ use std::{
 };
 
 use nara_asset::SCENE_IMPORTER;
-use nara_core::editor_ipc::VerifyBadgesWire;
+use nara_dev_protocol::editor_ipc::VerifyBadgesWire;
 use serde::{Deserialize, Serialize};
 
 pub use budget::{BudgetCheck, BudgetOptions, BudgetReport, BudgetSnapshot, BudgetValue};

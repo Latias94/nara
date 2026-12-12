@@ -13,7 +13,7 @@ use nara_asset::{
 };
 use nara_core::{
     AssetId, DocumentId, UuidIdError,
-    vfs::{AssetPath, DirAssetSource, write_atomic},
+    vfs::{DirAssetSource, VfsPath, write_atomic},
 };
 use nara_project::{ProjectManifest, is_valid_plugin_id};
 use nara_reflect::{ComponentSchema, ComponentSchemaCatalog};
@@ -51,9 +51,9 @@ pub enum ProjectError {
     #[error("invalid plugin ID {0:?}. Use a nonempty key without whitespace or control characters")]
     InvalidPluginId(String),
     #[error("{0} does not name an authored scene or prefab")]
-    NotDocument(AssetPath),
+    NotDocument(VfsPath),
     #[error("{0} does not name a project scene")]
-    NotScene(AssetPath),
+    NotScene(VfsPath),
     #[error("invalid entry scene asset UUID: {0}")]
     EntryAsset(#[from] UuidIdError),
     #[error("entry scene asset {0} is missing or is not a scene")]
@@ -123,7 +123,7 @@ pub struct EditorProject {
     asset_prefix: AssetSourcePath,
     database: ProjectAssetDatabase,
     manifest: ProjectManifest,
-    entry_scene: Option<AssetPath>,
+    entry_scene: Option<VfsPath>,
     entry_asset: Option<AssetId>,
     plugins: BTreeMap<String, Box<RawValue>>,
 }
@@ -157,7 +157,7 @@ impl EditorProject {
         let entry_asset: Option<AssetId> =
             settings.scene_id.as_deref().map(str::parse).transpose()?;
         let entry_scene = if entry_asset.is_none() {
-            settings.scene.map(AssetPath::new).transpose()?
+            settings.scene.map(VfsPath::new).transpose()?
         } else {
             None
         };
@@ -198,7 +198,7 @@ impl EditorProject {
         &self.manifest
     }
 
-    pub fn entry_scene(&self) -> Option<&AssetPath> {
+    pub fn entry_scene(&self) -> Option<&VfsPath> {
         self.entry_scene.as_ref()
     }
 
@@ -243,12 +243,7 @@ impl EditorProject {
 
     /// Returns the importer declared by the asset's indexed sidecar.
     pub fn asset_importer(&self, id: AssetId) -> Option<&str> {
-        Some(
-            self.database
-                .record_for_stable_id(id.into())?
-                .meta()?
-                .importer(),
-        )
+        Some(self.database.record_for_stable_id(id)?.meta()?.importer())
     }
 
     /// Explicitly upgrades a raw model sidecar, preserving its stable identity and settings.
@@ -257,7 +252,7 @@ impl EditorProject {
         &mut self,
         id: AssetId,
     ) -> Result<bool, ProjectError> {
-        let Some(record) = self.database.record_for_stable_id(id.into()) else {
+        let Some(record) = self.database.record_for_stable_id(id) else {
             return Ok(false);
         };
         let Some(meta) = record.meta().filter(|meta| meta.importer() == RAW_IMPORTER) else {
@@ -323,10 +318,10 @@ impl EditorProject {
     fn resolve_entry(
         &self,
         database: &ProjectAssetDatabase,
-    ) -> Result<(Option<AssetPath>, Option<AssetId>), ProjectError> {
+    ) -> Result<(Option<VfsPath>, Option<AssetId>), ProjectError> {
         if let Some(id) = self.entry_asset {
             let path = database
-                .record_for_stable_id(id.into())
+                .record_for_stable_id(id)
                 .map(|record| {
                     self.relative_asset_path(record.path())
                         .filter(|path| is_scene_record(path, record))
@@ -345,7 +340,7 @@ impl EditorProject {
     fn entry_id_at(
         &self,
         database: &ProjectAssetDatabase,
-        path: &AssetPath,
+        path: &VfsPath,
     ) -> Result<Option<AssetId>, ProjectError> {
         let key = self.project_asset_path(path)?;
         let Some(record) = database.record_for_path(&key) else {
@@ -354,7 +349,7 @@ impl EditorProject {
         if !is_scene_record(path, record) {
             return Err(ProjectError::NotScene(path.clone()));
         }
-        Ok(Some(record.stable_id().try_into()?))
+        Ok(Some(record.stable_id()))
     }
 
     fn scan(&self, mode: AssetScanMode) -> Result<ProjectAssetDatabase, ProjectError> {
@@ -373,7 +368,7 @@ impl EditorProject {
                 .filter_map(|record| {
                     let path = self.relative_asset_path(record.path())?;
                     Some(AssetEntry {
-                        id: record.stable_id().try_into().ok()?,
+                        id: record.stable_id(),
                         kind: match record.source_kind() {
                             AssetSourceKind::Scene => AssetKind::Scene,
                             AssetSourceKind::Prefab => AssetKind::Prefab,
@@ -387,41 +382,41 @@ impl EditorProject {
         }
     }
 
-    pub fn asset_reference(&self, path: &AssetPath) -> Option<SceneAsset> {
+    pub fn asset_reference(&self, path: &VfsPath) -> Option<SceneAsset> {
         let record = self
             .database
             .record_for_path(&self.project_asset_path(path).ok()?)?;
         Some(SceneAsset {
-            id: record.stable_id().try_into().ok()?,
+            id: record.stable_id(),
             hint: path.clone(),
         })
     }
 
-    pub fn asset_hint(&self, id: AssetId) -> Option<AssetPath> {
-        self.relative_asset_path(self.database.record_for_stable_id(id.into())?.path())
+    pub fn asset_hint(&self, id: AssetId) -> Option<VfsPath> {
+        self.relative_asset_path(self.database.record_for_stable_id(id)?.path())
     }
 
-    fn relative_asset_path(&self, path: &AssetSourcePath) -> Option<AssetPath> {
+    fn relative_asset_path(&self, path: &AssetSourcePath) -> Option<VfsPath> {
         let relative = path
             .as_str()
             .strip_prefix(self.asset_prefix.as_str())?
             .strip_prefix('/')?;
-        AssetPath::new(relative).ok()
+        VfsPath::new(relative).ok()
     }
 
-    fn project_asset_path(&self, path: &AssetPath) -> io::Result<AssetSourcePath> {
+    fn project_asset_path(&self, path: &VfsPath) -> io::Result<AssetSourcePath> {
         let relative = AssetSourcePath::new(path.as_str()).map_err(io::Error::other)?;
         Ok(self.asset_prefix.joined(&relative))
     }
 
     /// Opens a scene or prefab on the project's asset mount.
-    pub fn open_document(&self, path: &AssetPath) -> Result<EditorDocument, ProjectError> {
+    pub fn open_document(&self, path: &VfsPath) -> Result<EditorDocument, ProjectError> {
         self.open_document_with(path, &[])
     }
 
     pub fn open_document_with(
         &self,
-        path: &AssetPath,
+        path: &VfsPath,
         schemas: &[ComponentSchema],
     ) -> Result<EditorDocument, ProjectError> {
         if !matches!(AssetKind::of(path), AssetKind::Scene | AssetKind::Prefab) {
@@ -447,7 +442,7 @@ impl EditorProject {
         )?)
     }
 
-    fn document_path(&self, path: &AssetPath) -> Result<PathBuf, ProjectError> {
+    fn document_path(&self, path: &VfsPath) -> Result<PathBuf, ProjectError> {
         let root = self.asset_source()?;
         let (parent, name) = path
             .as_str()
@@ -469,7 +464,7 @@ impl EditorProject {
     ) -> Result<PathBuf, ProjectError> {
         let record = self
             .database
-            .record_for_stable_id(asset.into())
+            .record_for_stable_id(asset)
             .ok_or(ProjectError::MissingDocument(asset))?;
         let kind = match record.source_kind() {
             AssetSourceKind::Scene => AssetKind::Scene,
@@ -597,7 +592,7 @@ impl EditorProject {
         Ok(())
     }
 
-    pub fn relative_document_path(&self, path: &Path) -> io::Result<AssetPath> {
+    pub fn relative_document_path(&self, path: &Path) -> io::Result<VfsPath> {
         let root = self.asset_source()?;
         within(path, root.root())?;
         let relative = path
@@ -607,7 +602,7 @@ impl EditorProject {
             .map(|part| part.to_str().ok_or(io::ErrorKind::InvalidInput))
             .collect::<Result<Vec<_>, _>>()?
             .join("/");
-        AssetPath::new(relative)
+        VfsPath::new(relative)
     }
 
     /// Parses only prefabs reachable from the active document.
@@ -681,9 +676,7 @@ impl EditorProject {
                 AssetSourceKind::Scene => false,
                 _ => continue,
             };
-            let Ok(asset) = AssetId::try_from(record.stable_id()) else {
-                continue;
-            };
+            let asset = record.stable_id();
             let dependent_path = self.indexed_document_path(&index, asset)?;
             let source = if asset == id {
                 baseline.scene().clone()
@@ -751,7 +744,7 @@ impl EditorProject {
         id: AssetId,
     ) -> Result<PathBuf, ProjectError> {
         if index
-            .record_for_stable_id(id.into())
+            .record_for_stable_id(id)
             .is_none_or(|record| record.source_kind() != &AssetSourceKind::Prefab)
         {
             return Err(ProjectError::MissingPrefab(id));
@@ -765,7 +758,7 @@ impl EditorProject {
         id: AssetId,
     ) -> Result<PathBuf, ProjectError> {
         let record = index
-            .record_for_stable_id(id.into())
+            .record_for_stable_id(id)
             .filter(|record| {
                 matches!(
                     record.source_kind(),
@@ -779,7 +772,7 @@ impl EditorProject {
         self.document_path(&path)
     }
 
-    pub fn set_entry_scene(&mut self, scene: Option<AssetPath>) -> Result<(), ProjectError> {
+    pub fn set_entry_scene(&mut self, scene: Option<VfsPath>) -> Result<(), ProjectError> {
         let asset = if let Some(path) = &scene {
             if AssetKind::of(path) != AssetKind::Scene {
                 return Err(ProjectError::NotScene(path.clone()));
@@ -870,7 +863,7 @@ fn plugin_settings<'de, D: Deserializer<'de>>(
     deserializer.deserialize_map(PluginSettings)
 }
 
-fn is_scene_record(path: &AssetPath, record: &AssetRecord) -> bool {
+fn is_scene_record(path: &VfsPath, record: &AssetRecord) -> bool {
     AssetKind::of(path) == AssetKind::Scene && record.source_kind() == &AssetSourceKind::Scene
 }
 
@@ -888,7 +881,7 @@ fn authored_document_error(path: &Path, error: EditorError) -> ProjectError {
 
 fn document_at(
     root: &Path,
-    path: &AssetPath,
+    path: &VfsPath,
     id: AssetId,
     kind: AssetKind,
 ) -> Option<(PathBuf, AssetMeta)> {
@@ -906,7 +899,7 @@ fn document_at(
         (kind, meta.source_kind()),
         (AssetKind::Scene, AssetSourceKind::Scene) | (AssetKind::Prefab, AssetSourceKind::Prefab)
     );
-    (meta.id() == id.into() && matches_kind && is_exact_file(&document)).then_some((document, meta))
+    (meta.id() == id && matches_kind && is_exact_file(&document)).then_some((document, meta))
 }
 
 fn is_exact_file(path: &Path) -> bool {
@@ -918,7 +911,7 @@ fn find_moved_document(
     root: &Path,
     id: AssetId,
     kind: AssetKind,
-) -> Result<(AssetPath, PathBuf, AssetMeta), ProjectError> {
+) -> Result<(VfsPath, PathBuf, AssetMeta), ProjectError> {
     let mut directories = vec![(String::new(), root.to_path_buf())];
     let mut found = None;
     while let Some((prefix, directory)) = directories.pop() {
@@ -938,7 +931,7 @@ fn find_moved_document(
                 directories.push((format!("{prefix}{name}/"), entry.path()));
             } else if file_type.is_file()
                 && let Some(base) = name.strip_suffix(".meta")
-                && let Ok(path) = AssetPath::new(format!("{prefix}{base}"))
+                && let Ok(path) = VfsPath::new(format!("{prefix}{base}"))
                 && let Some((native, meta)) = document_at(root, &path, id, kind)
             {
                 if found.is_some() {
@@ -988,7 +981,7 @@ pub enum AssetKind {
 }
 
 impl AssetKind {
-    pub fn of(path: &AssetPath) -> Self {
+    pub fn of(path: &VfsPath) -> Self {
         let name = path.as_str().to_ascii_lowercase();
         if name.ends_with(".scene.ron") {
             Self::Scene
@@ -1005,7 +998,7 @@ impl AssetKind {
 #[derive(Debug, Clone)]
 pub struct AssetEntry {
     pub id: AssetId,
-    pub path: AssetPath,
+    pub path: VfsPath,
     pub kind: AssetKind,
 }
 

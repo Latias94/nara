@@ -89,7 +89,7 @@ fn import_bundle(bytes: &[u8], ctx: &ImportContext<'_>) -> Result<ImportedBundle
     let primary = AssetProductRef::primary(ctx.source_id());
     let preview = ctx.named_subproduct("preview")?;
     let details = ctx.named_subproduct("details")?;
-    let dependency = AssetProductRef::from_asset_id(
+    let dependency = AssetProductRef::new(
         DEPENDENCY_ID.parse().unwrap(),
         ImportedProductId::parse_subproduct("e258e5ce-d40b-4ee1-b647-2c284f0b032e")?,
     );
@@ -380,7 +380,7 @@ fn nic1_preserves_custom_kinds_and_compression_hints_but_rejects_reserved_tags()
             let subproduct =
                 ImportedProductId::subproduct(uuid::Uuid::from_u128(index as u128 + 1)).unwrap();
             product(
-                AssetProductRef::from_asset_id(reference.source_id(), subproduct),
+                AssetProductRef::new(reference.source_id(), subproduct),
                 NpakEntryKind::Custom(CUSTOM_TAG_BIT | 1),
                 compression,
             )

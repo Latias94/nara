@@ -427,7 +427,7 @@ fn native_dynamic_maps_require_canonical_key_order_at_every_level() {
 #[cfg(feature = "postcard")]
 #[test]
 fn native_dynamic_map_postcard_matches_catalog_encoding_and_reference_visits() {
-    use nara_asset::AssetProductRef;
+    use nara_core::source::AssetProductRef;
     use nara_reflect::PostcardReference;
 
     let asset = "00000000-0000-0000-0000-000000000101".parse().unwrap();

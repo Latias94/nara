@@ -9,7 +9,7 @@ mod transport;
 
 use std::path::Path;
 
-use nara_core::editor_ipc::{
+use nara_dev_protocol::editor_ipc::{
     EDITOR_IPC_PROTOCOL_VERSION, EditorControlRequest, EditorControlResponse,
     EditorIpcEndpointRecord, EditorIpcErrorCode, MAX_PROPOSAL_ID_BYTES,
 };

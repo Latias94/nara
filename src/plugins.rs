@@ -132,10 +132,10 @@ impl PluginGroup for DefaultPlugins {
             feature = "presentation-ui"
         ))]
         let plugins = plugins.add_default::<nara_render_core::image::ImagePlugin>();
-        #[cfg(feature = "scene-cooked")]
+        #[cfg(feature = "content")]
         let plugins = plugins
-            .add_default::<nara_scene::loc::LocalizationPlugin>()
-            .add_default::<nara_scene::table::DataTablePlugin>();
+            .add_default::<nara_content::loc::LocalizationPlugin>()
+            .add_default::<nara_content::table::DataTablePlugin>();
         #[cfg(all(feature = "scene-3d", feature = "scene-cooked"))]
         let plugins =
             plugins.add_default::<bridges::Conditional<nara_scene::WorldPartitionPlugin>>();

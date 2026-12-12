@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use nara_core::{AssetId, DocumentId, EntityUuid, vfs::AssetPath};
+use nara_core::{AssetId, DocumentId, EntityUuid, vfs::VfsPath};
 use nara_reflect::{
     AssetReferenceDemand, ComponentCapability, ComponentFieldId, ComponentFieldPath,
     ComponentFieldPathSegment, ComponentFieldSchema, ComponentSchema, ComponentSchemaCatalog,
@@ -464,7 +464,7 @@ fn override_references_and_aliases_keep_the_declaring_documents_scope() {
         "selected".to_owned(),
         SceneAsset {
             id: asset_id(20),
-            hint: AssetPath::new("prefab.png").unwrap(),
+            hint: VfsPath::new("prefab.png").unwrap(),
         },
     );
     let mut mount = instance(700);
@@ -482,7 +482,7 @@ fn override_references_and_aliases_keep_the_declaring_documents_scope() {
         "selected".to_owned(),
         SceneAsset {
             id: asset_id(30),
-            hint: AssetPath::new("scene.png").unwrap(),
+            hint: VfsPath::new("scene.png").unwrap(),
         },
     );
     let load = |_| Ok::<_, &str>(prefab.clone());
@@ -502,11 +502,11 @@ fn override_references_and_aliases_keep_the_declaring_documents_scope() {
     );
     assert_eq!(
         expanded.asset_hints[&asset_id(20)],
-        AssetPath::new("prefab.png").unwrap()
+        VfsPath::new("prefab.png").unwrap()
     );
     assert_eq!(
         expanded.asset_hints[&asset_id(30)],
-        AssetPath::new("scene.png").unwrap()
+        VfsPath::new("scene.png").unwrap()
     );
     assert_eq!(
         expanded.override_entity_reference(entity_id(100), kid(entity_id(100), 12)),

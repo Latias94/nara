@@ -1,18 +1,17 @@
 use std::{sync::Barrier, thread};
 
-use bevy_ecs::component::Component;
 use nara_app::tasks::block_on;
 use nara_reflect::Schema;
 
 use super::*;
 
-#[derive(Component, Schema, Debug, PartialEq)]
+#[derive(Schema, Debug, PartialEq)]
 #[schema(crate = "nara_reflect", id = "game.Progress", version = 1)]
 pub(super) struct Progress {
     pub checkpoint: u16,
 }
 
-#[derive(Component, Schema, Debug, PartialEq)]
+#[derive(Schema, Debug, PartialEq)]
 #[schema(crate = "nara_reflect", id = "game.Progress", version = 2)]
 pub(super) struct ProgressV2 {
     pub checkpoint: u16,
@@ -58,7 +57,7 @@ fn golden_nsav_v1() {
 
 #[test]
 fn an_oversized_collection_cannot_replace_a_readable_save() {
-    #[derive(Component, Debug, PartialEq, Schema)]
+    #[derive(Debug, PartialEq, Schema)]
     #[schema(crate = "nara_reflect", id = "game.Inventory", version = 1)]
     struct Inventory {
         carried: Vec<u32>,

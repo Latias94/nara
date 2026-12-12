@@ -3,12 +3,16 @@ use super::*;
 #[test]
 fn exact_removal_preserves_foreign_records_and_releases_every_identity_index() {
     let own = AssetRecord::new(
-        StableAssetId::parse_str("2f0d71c7-14fc-4ed4-b48b-1c61bba8b97f").unwrap(),
+        "2f0d71c7-14fc-4ed4-b48b-1c61bba8b97f"
+            .parse::<AssetId>()
+            .unwrap(),
         AssetSourcePath::new("textures/Icon.png").unwrap(),
         AssetSourceKind::Image,
     );
     let foreign = AssetRecord::new(
-        StableAssetId::parse_str("4e438770-1757-44f0-bbeb-6237cd6768ab").unwrap(),
+        "4e438770-1757-44f0-bbeb-6237cd6768ab"
+            .parse::<AssetId>()
+            .unwrap(),
         AssetSourcePath::new("textures/foreign.png").unwrap(),
         AssetSourceKind::Image,
     );
@@ -39,8 +43,12 @@ fn exact_removal_preserves_foreign_records_and_releases_every_identity_index() {
 
 #[test]
 fn insertion_preflight_checks_collisions_without_mutation_or_reservation() {
-    let first_id = StableAssetId::parse_str("2f0d71c7-14fc-4ed4-b48b-1c61bba8b97f").unwrap();
-    let second_id = StableAssetId::parse_str("4e438770-1757-44f0-bbeb-6237cd6768ab").unwrap();
+    let first_id = "2f0d71c7-14fc-4ed4-b48b-1c61bba8b97f"
+        .parse::<AssetId>()
+        .unwrap();
+    let second_id = "4e438770-1757-44f0-bbeb-6237cd6768ab"
+        .parse::<AssetId>()
+        .unwrap();
     let first = AssetRecord::new(
         first_id,
         AssetSourcePath::new("textures/Icon.png").unwrap(),

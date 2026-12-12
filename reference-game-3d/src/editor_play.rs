@@ -125,7 +125,7 @@ pub(super) fn mount_snapshot_with_identity(
         &scan_options(&paths),
     )?;
     let recipe_meta = database
-        .record_for_stable_id(nav_id.into())
+        .record_for_stable_id(nav_id)
         .and_then(|row| row.meta())
         .filter(|meta| meta.importer() == "nara.nav-mesh")
         .ok_or("the vault navigation recipe is missing its registered sidecar")?;
@@ -245,7 +245,7 @@ mod tests {
         );
 
         fs::create_dir(current.join("assets"))?;
-        fs::write(current.join("nara.toml"), [])?;
+        fs::write(current.join("nara.toml"), include_str!("../nara.toml"))?;
         fs::write(current.join("assets").join(RECIPE), [])?;
         assert_eq!(find(None, &loose, None), Some(current.clone()));
         Ok(())

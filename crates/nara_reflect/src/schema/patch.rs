@@ -1,7 +1,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use nara_asset::{AssetProductRef, AssetRef, StableAssetId};
-use nara_core::{AssetId, EntityUuid};
+use nara_core::{
+    AssetId, EntityUuid,
+    source::{AssetProductRef, AssetRef},
+};
 
 use crate::{ComponentCodecError, ComponentValue, ComponentValueKind, ComponentValueRef};
 
@@ -108,7 +110,7 @@ pub(crate) enum SetItemKey {
     String(String),
     Entity(EntityUuid),
     AssetPath(String),
-    AssetId(StableAssetId),
+    AssetId(AssetId),
     Product(AssetProductRef),
 }
 
@@ -130,7 +132,7 @@ impl SetItemKey {
             ComponentValue::U64(value) => Some(Self::U64(*value)),
             ComponentValue::String(value) => Some(Self::String(value.clone())),
             ComponentValue::EntityReference(value) => Some(Self::Entity(*value)),
-            ComponentValue::AssetReference(value) => Some(Self::AssetId((*value).into())),
+            ComponentValue::AssetReference(value) => Some(Self::AssetId(*value)),
             _ => None,
         }
     }
@@ -155,7 +157,7 @@ impl SetItemKey {
 
 pub(crate) fn asset_product(value: ComponentValueRef<'_>) -> Option<AssetProductRef> {
     match crate::decode_asset_reference_value(value).ok()? {
-        AssetRef::StableId(id) => AssetId::try_from(id).ok().map(AssetProductRef::primary),
+        AssetRef::StableId(id) => Some(AssetProductRef::primary(id)),
         AssetRef::Product(product) => Some(product),
         AssetRef::Path(_) => None,
     }

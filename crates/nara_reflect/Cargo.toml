@@ -9,7 +9,6 @@ license.workspace = true
 blake3.workspace = true
 bytemuck = { workspace = true, optional = true }
 nara_app.workspace = true
-nara_asset.workspace = true
 nara_core.workspace = true
 nara_ecs.workspace = true
 nara_reflect_derive.workspace = true
@@ -26,5 +25,5 @@ trybuild.workspace = true
 
 [features]
 default = []
-serde = ["dep:serde", "dep:serde_json", "nara_asset/serde"]
+serde = ["dep:serde", "dep:serde_json", "nara_core/serde"]
 postcard = ["dep:bytemuck", "dep:postcard", "dep:serde", "dep:uuid"]

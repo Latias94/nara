@@ -8,10 +8,8 @@ use image::{
     DynamicImage, ImageDecoder, ImageEncoder, Limits, RgbaImage,
     codecs::png::{PngDecoder, PngEncoder},
 };
-use nara::core::{
-    vfs::write_atomic,
-    visual_verification::{Budget, ColorConversion, open_regular},
-};
+use nara::core::vfs::write_atomic;
+use nara_dev_protocol::visual_verification::{Budget, ColorConversion, open_regular};
 
 const MAX_REFERENCE_BYTES: u64 = 64 * 1024 * 1024;
 

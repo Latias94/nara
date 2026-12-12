@@ -152,7 +152,7 @@ fn product(source: u128, auxiliary: u128) -> AssetProductRef {
     if auxiliary == 0 {
         AssetProductRef::primary(id)
     } else {
-        AssetProductRef::from_asset_id(
+        AssetProductRef::new(
             id,
             ImportedProductId::subproduct(Uuid::from_u128(auxiliary)).unwrap(),
         )

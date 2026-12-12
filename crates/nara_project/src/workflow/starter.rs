@@ -4,7 +4,7 @@ use std::{
     path::{self, Path, PathBuf},
 };
 
-use nara_core::{identity::try_uuid_v7, vfs::AssetPath};
+use nara_core::{identity::try_uuid_v7, vfs::VfsPath};
 use thiserror::Error;
 
 use super::SCHEMA_BINARY;
@@ -235,7 +235,7 @@ fn validate_package(name: &str) -> Result<(), StarterError> {
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
         || name == "nara"
         || name.starts_with("nara_")
-        || AssetPath::new(name).is_err()
+        || VfsPath::new(name).is_err()
     {
         return Err(StarterError::InvalidPackage(name.to_owned()));
     }

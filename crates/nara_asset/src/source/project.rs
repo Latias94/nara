@@ -4,14 +4,14 @@ use std::{io::Read, string::FromUtf8Error};
 
 use nara_core::vfs::DirAssetSource;
 
-use crate::{AssetRecord, ProjectAssetDatabase, StableAssetId};
+use crate::{AssetRecord, ProjectAssetDatabase};
 
 #[cfg(feature = "authoring")]
 use crate::{AssetMeta, AssetMetaError, meta::MAX_META_BYTES};
 
 #[cfg(feature = "authoring")]
 use super::SourceDirectory;
-use super::{AssetId, AssetPath, AssetSource, asset_id_path, check_root_dir, lookup_id};
+use super::{AssetId, AssetSource, VfsPath, asset_id_path, check_root_dir, lookup_id};
 
 /// A native development directory viewed through its project's stable-ID index.
 ///
@@ -46,13 +46,11 @@ impl<'a> ProjectAssetSource<'a> {
     /// Opens the registered regular file for streaming or a caller-bounded read.
     pub fn open_asset(&self, id: AssetId) -> io::Result<File> {
         let record = self.record(id).ok_or(io::ErrorKind::NotFound)?;
-        self.directory
-            .open(&AssetPath::new(record.path().as_str())?)
+        self.directory.open(&VfsPath::new(record.path().as_str())?)
     }
 
     pub(crate) fn record(&self, id: AssetId) -> Option<&'a AssetRecord> {
-        self.database
-            .record_for_stable_id(StableAssetId::from_uuid(id.as_uuid()))
+        self.database.record_for_stable_id(id)
     }
 
     #[cfg(feature = "authoring")]
@@ -82,7 +80,7 @@ impl ProjectAssetSource<'_> {
 
     // Each lookup starts from the last opened directory. The pair shares one parent handle.
     fn open_indexed_pair(root: &SourceDirectory, path: &str) -> io::Result<(File, File)> {
-        let path = AssetPath::new(path)?;
+        let path = VfsPath::new(path)?;
         let (parents, name) = path
             .as_str()
             .rsplit_once('/')
@@ -97,7 +95,7 @@ impl ProjectAssetSource<'_> {
         Ok((file, sidecar))
     }
 
-    pub(crate) fn read_indexed_meta(sidecar: File, id: StableAssetId) -> io::Result<AssetMeta> {
+    pub(crate) fn read_indexed_meta(sidecar: File, id: AssetId) -> io::Result<AssetMeta> {
         let meta = read_meta(sidecar).map_err(|error| match error {
             ReadMetaError::Read(error) => error,
             ReadMetaError::Utf8(error) => io::Error::other(error),
@@ -114,25 +112,25 @@ impl ProjectAssetSource<'_> {
 }
 
 impl AssetSource for ProjectAssetSource<'_> {
-    fn read_bytes(&self, path: &AssetPath) -> io::Result<Vec<u8>> {
+    fn read_bytes(&self, path: &VfsPath) -> io::Result<Vec<u8>> {
         let record = lookup_id(path, |id| self.record(id))?;
         self.directory
-            .read_bytes(&AssetPath::new(record.path().as_str())?)
+            .read_bytes(&VfsPath::new(record.path().as_str())?)
     }
 
-    fn exists(&self, path: &AssetPath) -> bool {
-        path == &AssetPath::ROOT
+    fn exists(&self, path: &VfsPath) -> bool {
+        path == &VfsPath::ROOT
             || lookup_id(path, Some)
                 .and_then(|id| self.open_asset(id))
                 .is_ok()
     }
 
-    fn list_dir(&self, dir: &AssetPath) -> io::Result<Vec<AssetPath>> {
+    fn list_dir(&self, dir: &VfsPath) -> io::Result<Vec<VfsPath>> {
         check_root_dir(dir, |id| self.record(id))?;
         let mut paths: Vec<_> = self
             .database
             .records()
-            .filter_map(|record| AssetId::try_from_uuid(record.stable_id().as_uuid()).ok())
+            .map(AssetRecord::stable_id)
             .map(asset_id_path)
             .collect();
         paths.sort_unstable();

@@ -200,7 +200,7 @@ impl From<&AssetScanError> for Diagnostic {
                     existing_path,
                     new_path,
                 } => {
-                    asset_id = AssetId::try_from(*stable_id).ok();
+                    asset_id = Some(*stable_id);
                     owner_path = Some(existing_path.to_string());
                     ("duplicate_asset_id", Some(new_path.to_string()))
                 }
@@ -216,7 +216,7 @@ impl From<&AssetScanError> for Diagnostic {
                 }
                 AssetDatabaseError::UnknownPath(path) => ("unknown_path", Some(path.to_string())),
                 AssetDatabaseError::UnknownStableId(id) => {
-                    asset_id = AssetId::try_from(*id).ok();
+                    asset_id = Some(*id);
                     ("unknown_asset_id", None)
                 }
             },

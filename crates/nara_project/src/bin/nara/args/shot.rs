@@ -1,6 +1,6 @@
 use std::{collections::BTreeSet, ffi::OsString, path::PathBuf, time::Duration};
 
-use nara_core::visual_verification::CaptureSettings;
+use nara_dev_protocol::visual_verification::CaptureSettings;
 use nara_project::workflow::{
     ProjectTrust,
     shot::{ArchiveSelection, ShotOptions},

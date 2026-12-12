@@ -5,7 +5,7 @@ use std::io;
 pub use nara_core::vfs::MemoryAssetSource;
 use nara_core::{
     AssetId,
-    vfs::{AssetPath, AssetSource},
+    vfs::{AssetSource, VfsPath},
 };
 
 #[cfg(all(any(feature = "authoring", feature = "hot-reload"), any(unix, windows)))]
@@ -13,15 +13,15 @@ pub(crate) const ASSET_IGNORE_FILENAME: &str = ".naraignore";
 
 /// Returns the canonical lower-case, hyphenated UUID path at the source root.
 #[must_use]
-pub fn asset_id_path(id: AssetId) -> AssetPath {
-    AssetPath::new(id.to_string()).expect("a UUID is a portable filename")
+pub fn asset_id_path(id: AssetId) -> VfsPath {
+    VfsPath::new(id.to_string()).expect("a UUID is a portable filename")
 }
 
 /// Returns a flat virtual filename for an imported product.
 #[must_use]
-pub fn asset_product_path(reference: crate::AssetProductRef) -> AssetPath {
+pub fn asset_product_path(reference: crate::AssetProductRef) -> VfsPath {
     match reference.product().as_subproduct() {
-        Some(product) => AssetPath::new(format!("{}.{product}", reference.source_id()))
+        Some(product) => VfsPath::new(format!("{}.{product}", reference.source_id()))
             .expect("two UUIDs are a portable filename"),
         None => asset_id_path(reference.source_id()),
     }
@@ -40,7 +40,7 @@ pub fn content_digest(bytes: &[u8]) -> [u8; 32] {
 
 #[cfg(any(unix, windows))]
 pub(crate) fn lookup_id<T>(
-    path: &AssetPath,
+    path: &VfsPath,
     lookup: impl FnOnce(AssetId) -> Option<T>,
 ) -> io::Result<T> {
     let path = path.as_str();
@@ -63,10 +63,10 @@ pub(crate) fn lookup_id<T>(
 
 #[cfg(any(unix, windows))]
 pub(crate) fn check_root_dir<T>(
-    path: &AssetPath,
+    path: &VfsPath,
     lookup: impl FnOnce(AssetId) -> Option<T>,
 ) -> io::Result<()> {
-    if path == &AssetPath::ROOT {
+    if path == &VfsPath::ROOT {
         return Ok(());
     }
     lookup_id(path, lookup)?;

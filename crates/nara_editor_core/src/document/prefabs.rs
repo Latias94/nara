@@ -778,11 +778,7 @@ fn visit_assets(
 ) {
     super::edits::walk_asset_references(value, shape, &mut |reference| {
         match reference {
-            nara_asset::AssetRef::StableId(id) => {
-                if let Ok(id) = AssetId::try_from(id) {
-                    visit(id);
-                }
-            }
+            nara_asset::AssetRef::StableId(id) => visit(id),
             nara_asset::AssetRef::Product(product) => visit(product.source_id()),
             nara_asset::AssetRef::Path(_) => {}
         }
@@ -803,12 +799,12 @@ mod tests {
         let source = "26c27aed-2c06-44ce-9432-3317fb04f8d4".parse().unwrap();
         let product =
             ImportedProductId::parse_subproduct("27ce4674-75a9-5770-9a32-cffda4f71946").unwrap();
-        let reference = AssetRef::product(AssetProductRef::from_asset_id(source, product));
+        let reference = AssetRef::product(AssetProductRef::new(source, product));
         let selection =
             ComponentValue::List(vec![encode_asset_reference_value(&reference).unwrap()]);
         let alias = SceneAsset {
             id: source,
-            hint: nara_core::vfs::AssetPath::new("robot.glb").unwrap(),
+            hint: nara_core::vfs::VfsPath::new("robot.glb").unwrap(),
         };
         scene.assets.insert("r".into(), alias.clone());
         let mut prefab =

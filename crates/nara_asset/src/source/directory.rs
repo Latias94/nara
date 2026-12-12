@@ -1,6 +1,6 @@
 use std::{ffi::OsString, fs, io, path::Path};
 
-use nara_core::vfs::AssetPath;
+use nara_core::vfs::VfsPath;
 
 #[cfg_attr(unix, path = "directory/unix.rs")]
 #[cfg_attr(windows, path = "directory/windows.rs")]
@@ -93,7 +93,7 @@ fn check_name(name: &str) -> io::Result<()> {
             "expected a single filename",
         ));
     }
-    AssetPath::new(name)?;
+    VfsPath::new(name)?;
     Ok(())
 }
 

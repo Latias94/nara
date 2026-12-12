@@ -1,5 +1,6 @@
-use bevy_ecs::{component::ComponentMutability, entity::Entity, world::World};
-use nara_reflect::{
+use nara_ecs::{Component, Entity, World, bevy_ecs::component::ComponentMutability};
+
+use crate::{
     ComponentCodecError, ComponentFieldPath, ComponentTypeId, ComponentValue, Schema, TypeSchema,
     validate_component_value,
 };
@@ -91,7 +92,7 @@ pub struct SchemaPropertyOps {
 
 impl SchemaPropertyOps {
     #[must_use]
-    pub const fn of<T: Schema>() -> Self {
+    pub const fn of<T: Component + Schema>() -> Self {
         Self {
             component: T::COMPONENT_ID,
             read: |world, entity| world.get::<T>(entity).map(|value| value as _),
@@ -151,7 +152,7 @@ fn validate_candidate<T: Schema>(candidate: &ComponentValue) -> Result<(), Schem
     Ok(())
 }
 
-fn capture_restore<T: Schema>(
+fn capture_restore<T: Component + Schema>(
     world: &World,
     entity: Entity,
 ) -> Result<RestoreComponent, SchemaPropertyError> {
@@ -166,7 +167,7 @@ fn capture_restore<T: Schema>(
     }))
 }
 
-fn write_field<T: Schema>(
+fn write_field<T: Component + Schema>(
     world: &mut World,
     entity: Entity,
     path: &ComponentFieldPath,
@@ -180,7 +181,7 @@ fn write_field<T: Schema>(
     Ok(())
 }
 
-fn write_fields<T: Schema>(
+fn write_fields<T: Component + Schema>(
     world: &mut World,
     entity: Entity,
     entries: &[(ComponentFieldPath, ComponentValue)],
@@ -210,13 +211,13 @@ fn write_fields<T: Schema>(
     Ok(())
 }
 
-fn native<T: Schema>(world: &World, entity: Entity) -> Result<&T, SchemaPropertyError> {
+fn native<T: Component + Schema>(world: &World, entity: Entity) -> Result<&T, SchemaPropertyError> {
     world
         .get::<T>(entity)
         .ok_or(SchemaPropertyError::MissingComponent(T::COMPONENT_ID))
 }
 
-fn apply_native<T: Schema>(
+fn apply_native<T: Component + Schema>(
     world: &mut World,
     entity: Entity,
     write: impl FnOnce(&mut T),

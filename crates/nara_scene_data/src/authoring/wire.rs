@@ -4,7 +4,7 @@ use std::{
     fmt::{self, Display},
 };
 
-use nara_core::{AssetId, DocumentId, EntityUuid, vfs::AssetPath};
+use nara_core::{AssetId, DocumentId, EntityUuid, vfs::VfsPath};
 use nara_reflect::{ComponentSchemaVersion, ComponentTypeId};
 use serde::{
     Deserialize, Deserializer, Serialize, Serializer,
@@ -245,7 +245,7 @@ impl<'de> Deserialize<'de> for SceneAsset {
             hint: String,
         }
         let Asset { id, hint } = Asset::deserialize(deserializer)?;
-        let hint = AssetPath::new(hint).map_err(D::Error::custom)?;
+        let hint = VfsPath::new(hint).map_err(D::Error::custom)?;
         Ok(Self { id, hint })
     }
 }

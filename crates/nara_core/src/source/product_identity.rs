@@ -2,10 +2,8 @@
 
 use std::{error::Error, fmt};
 
-use nara_core::AssetId;
+use super::AssetId;
 use uuid::Uuid;
-
-use crate::StableAssetId;
 
 /// A logical product scoped to one source asset, independent of product kind and display name.
 ///
@@ -62,23 +60,15 @@ pub struct AssetProductRef {
 }
 
 impl AssetProductRef {
-    pub fn new(
-        source: StableAssetId,
-        product: ImportedProductId,
-    ) -> Result<Self, AssetProductIdentityError> {
-        let source = AssetId::try_from(source).map_err(|_| AssetProductIdentityError::NilSource)?;
-        Ok(Self::from_asset_id(source, product))
-    }
-
     /// Pairs a non-nil source ID with one of its imported products.
     #[must_use]
-    pub const fn from_asset_id(source: AssetId, product: ImportedProductId) -> Self {
+    pub const fn new(source: AssetId, product: ImportedProductId) -> Self {
         Self { source, product }
     }
 
     #[must_use]
     pub const fn primary(source: AssetId) -> Self {
-        Self::from_asset_id(source, ImportedProductId::PRIMARY)
+        Self::new(source, ImportedProductId::PRIMARY)
     }
 
     /// Derives an auxiliary identity from the source UUID and the exact bytes of a stable name.
@@ -88,12 +78,7 @@ impl AssetProductRef {
             return None;
         }
         let id = Uuid::new_v5(&source.as_uuid(), name.as_bytes());
-        Some(Self::from_asset_id(source, ImportedProductId(Some(id))))
-    }
-
-    #[must_use]
-    pub const fn source(self) -> StableAssetId {
-        StableAssetId::from_uuid(self.source.as_uuid())
+        Some(Self::new(source, ImportedProductId(Some(id))))
     }
 
     #[must_use]
@@ -128,10 +113,12 @@ impl AssetProductRef {
         let (source, product) = bytes.split_at(16);
         let source = Uuid::from_slice(source).expect("source has a fixed UUID length");
         let product = Uuid::from_slice(product).expect("product has a fixed UUID length");
-        Self::new(
-            StableAssetId::from_uuid(source),
+        let source =
+            AssetId::try_from_uuid(source).map_err(|_| AssetProductIdentityError::NilSource)?;
+        Ok(Self::new(
+            source,
             ImportedProductId((!product.is_nil()).then_some(product)),
-        )
+        ))
     }
 }
 
@@ -139,7 +126,7 @@ impl fmt::Debug for AssetProductRef {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
             .debug_struct("AssetProductRef")
-            .field("source", &StableAssetId::from(self.source))
+            .field("source", &self.source)
             .field("product", &self.product)
             .finish()
     }
@@ -251,12 +238,12 @@ mod wire {
         }
     }
 
-    fn canonical_source(value: &str) -> Result<StableAssetId, &'static str> {
+    fn canonical_source(value: &str) -> Result<AssetId, &'static str> {
         const EXPECTED: &str = "source identity requires canonical UUID text";
         if value.len() != 36 {
             return Err(EXPECTED);
         }
-        let id = StableAssetId::parse_str(value).map_err(|_| EXPECTED)?;
+        let id = value.parse::<AssetId>().map_err(|_| EXPECTED)?;
         if id.to_string() != value {
             return Err(EXPECTED);
         }
@@ -266,7 +253,7 @@ mod wire {
     impl Serialize for AssetProductRef {
         fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
             let mut record = serializer.serialize_struct("AssetProductRef", 2)?;
-            record.serialize_field("source", &self.source())?;
+            record.serialize_field("source", &self.source_id())?;
             record.serialize_field("product", &self.product)?;
             record.end()
         }
@@ -315,7 +302,7 @@ mod wire {
                     }
                     let source = source.ok_or_else(|| de::Error::missing_field("source"))?;
                     let product = product.ok_or_else(|| de::Error::missing_field("product"))?;
-                    AssetProductRef::new(source, product).map_err(de::Error::custom)
+                    Ok(AssetProductRef::new(source, product))
                 }
             }
 

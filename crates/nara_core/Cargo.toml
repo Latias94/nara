@@ -8,15 +8,9 @@ license.workspace = true
 [dependencies]
 getrandom.workspace = true
 glam.workspace = true
-uuid.workspace = true
+uuid = { workspace = true, features = ["v5"] }
 serde = { workspace = true, optional = true }
 thiserror.workspace = true
-
-[target.'cfg(any(unix, windows))'.dependencies]
-tempfile.workspace = true
-
-[target.'cfg(unix)'.dependencies]
-libc = { workspace = true, optional = true }
 
 [target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
 getrandom = { workspace = true, features = ["wasm_js"] }
@@ -24,9 +18,8 @@ getrandom = { workspace = true, features = ["wasm_js"] }
 [dev-dependencies]
 ron.workspace = true
 serde_json.workspace = true
+tempfile.workspace = true
 
 [features]
 default = []
-dev-channel = []
 serde = ["dep:serde"]
-visual-verification = ["dep:libc"]

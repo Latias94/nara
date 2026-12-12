@@ -2596,7 +2596,7 @@ fn wave6_loc_table_audiomix_and_nimg_v1_cook_and_pack_end_to_end() {
         AssetAppExt, AssetPlugin, AssetStates, Assets, RuntimeAssetSource, load_asset_sync,
     };
     use nara_audio::{AudioMixAsset, AudioPlugin};
-    use nara_scene::{
+    use nara_content::{
         loc::{LocaleId, LocalizationCatalog, LocalizationPlugin},
         table::{DataTableAsset, DataTablePlugin, TableKey},
     };

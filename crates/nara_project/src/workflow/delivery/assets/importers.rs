@@ -78,8 +78,8 @@ pub(in crate::workflow::delivery) fn registry() -> Result<ImporterRegistry, Impo
     nara_nav::bake::register_nav_importers(&mut importers)?;
     register_audio_importer(&mut importers)?;
     nara_audio::register_audio_mix_importer(&mut importers)?;
-    nara_scene::loc::register_localization_importer(&mut importers)?;
-    nara_scene::table::register_data_table_importer(&mut importers)?;
+    nara_content::loc::register_localization_importer(&mut importers)?;
+    nara_content::table::register_data_table_importer(&mut importers)?;
     tabular::register(&mut importers)?;
     nara_animation::timeline::register_timeline_importer(&mut importers)?;
     nara_render_data::mesh2d::register_mesh2d_importer(&mut importers)?;

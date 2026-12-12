@@ -1,5 +1,5 @@
 use nara_asset::{ImportError, ImportedBundle, ImporterRegistry, NpakEntryKind};
-use nara_scene::loc;
+use nara_content::loc;
 
 use crate::workflow::tabular::{LocaleParser, TabularFormat, parse_locale, parse_table};
 

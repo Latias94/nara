@@ -6,7 +6,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use nara_core::editor_ipc::{
+use nara_dev_protocol::editor_ipc::{
     EDITOR_IPC_PROTOCOL_VERSION, EditorIpcEndpointRecord, EditorIpcErrorCode, EditorIpcHandshake,
     EditorIpcHandshakeAck,
 };

@@ -1,6 +1,6 @@
 use std::{collections::BTreeMap, sync::mpsc, thread, time::Instant};
 
-use nara_core::editor_ipc::{EditorControlEnvelope, EditorControlRequest};
+use nara_dev_protocol::editor_ipc::{EditorControlEnvelope, EditorControlRequest};
 use nara_reflect::{
     ComponentFieldPath, ComponentSchemaVersion, ComponentTypeId, RuntimeComponentPermissions,
 };

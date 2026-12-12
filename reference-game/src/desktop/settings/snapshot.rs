@@ -1,6 +1,5 @@
 use nara::{
     input::{GamepadButton, KeyCode},
-    prelude::Component,
     reflect::{PackedU16, Schema},
 };
 
@@ -10,7 +9,7 @@ use super::{
     merge_settings_edits, unit_gain,
 };
 
-#[derive(Clone, Component, Schema)]
+#[derive(Clone, Schema)]
 #[schema(id = "night-relay.SettingsSnapshot", version = 1)]
 pub(in crate::desktop) struct SettingsSnapshot {
     master: f32,

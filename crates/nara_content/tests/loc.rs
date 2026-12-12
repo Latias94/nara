@@ -2,7 +2,7 @@
 
 use std::collections::BTreeSet;
 
-use nara_scene::loc::{
+use nara_content::loc::{
     FormatError, LocArg, LocEntry, LocaleId, Localization, LocalizationCatalog,
     MAX_FORMATTED_OUTPUT_BYTES, PluralCategory,
 };
@@ -93,7 +93,7 @@ fn nloc_verifies_canonical_extension_order() {
     noncanonical[10..10 + tag.len()].copy_from_slice(tag);
     assert!(matches!(
         LocalizationCatalog::from_cooked(&noncanonical),
-        Err(nara_scene::loc::CookedLocalizationError::Invalid(
+        Err(nara_content::loc::CookedLocalizationError::Invalid(
             "expected a canonical locale tag"
         ))
     ));
@@ -438,7 +438,7 @@ fn audit_compares_plural_forms_reached_by_the_same_count() {
 
 #[cfg(feature = "authoring")]
 mod authoring {
-    use nara_scene::loc::{
+    use nara_content::loc::{
         LocalizationCatalogError, LocalizationCatalogSource, LocalizationSourceError,
         MAX_LOCALIZATION_SOURCE_BYTES, MissingPluralOther, audit_source_catalogs,
     };
@@ -552,7 +552,7 @@ mod authoring {
     #[cfg(feature = "cooked")]
     #[test]
     fn nloc_round_trips_and_uses_canonical_order() {
-        use nara_scene::loc::LocalizationCatalog;
+        use nara_content::loc::LocalizationCatalog;
 
         let catalog = LocalizationCatalogSource::from_ron(SOURCE)
             .unwrap()
@@ -584,7 +584,7 @@ mod authoring {
             AssetMeta, ImportContext, ImporterRegistry, LOCALIZATION_EXTENSIONS,
             LOCALIZATION_IMPORTER, NpakEntryKind,
         };
-        use nara_scene::loc::{LocalizationCatalog, register_localization_importer};
+        use nara_content::loc::{LocalizationCatalog, register_localization_importer};
 
         let mut importers = ImporterRegistry::new();
         register_localization_importer(&mut importers).unwrap();
@@ -605,7 +605,7 @@ mod authoring {
 #[cfg(feature = "cooked")]
 #[test]
 fn nloc_checks_version_counts_order_and_exact_consumption() {
-    use nara_scene::loc::{CookedLocalizationError, MAX_LOC_BYTES};
+    use nara_content::loc::{CookedLocalizationError, MAX_LOC_BYTES};
 
     let catalog = catalog("en", &[], &[("a", text("first")), ("b", text("other"))]);
     let bytes = catalog.encode_cooked().unwrap();
@@ -654,8 +654,8 @@ fn runtime_hot_switches_and_refreshes_a_mounted_catalog_atomically() {
         RuntimeAssetSource, load_asset_sync, reload_asset_product_sync, set_runtime_asset_source,
         source::{MemoryAssetSource, asset_id_path},
     };
+    use nara_content::loc::{LocaleChanged, LocalizationPlugin};
     use nara_core::AssetId;
-    use nara_scene::loc::{LocaleChanged, LocalizationPlugin};
 
     let id: AssetId = "10000000-0000-0000-0000-000000000024".parse().unwrap();
     let source = |mode, bytes| {
@@ -756,7 +756,7 @@ fn standalone_locale_switches_do_not_queue_messages() {
     use bevy_ecs::message::{MessageCursor, Messages};
     use nara_app::App;
     use nara_asset::AssetPlugin;
-    use nara_scene::loc::{LocaleChanged, LocalizationPlugin};
+    use nara_content::loc::{LocaleChanged, LocalizationPlugin};
 
     let mut loc = Localization::default();
     for _ in 0..4096 {
@@ -802,8 +802,8 @@ fn runtime_localization_source_mode_respects_authoring_feature() {
         load_asset_sync,
         source::{MemoryAssetSource, asset_id_path},
     };
+    use nara_content::loc::LocalizationPlugin;
     use nara_core::AssetId;
-    use nara_scene::loc::LocalizationPlugin;
 
     let id: AssetId = "10000000-0000-0000-0000-000000000024".parse().unwrap();
     let mut files = MemoryAssetSource::new();
@@ -836,7 +836,7 @@ fn runtime_localization_source_mode_respects_authoring_feature() {
     #[cfg(not(feature = "authoring"))]
     {
         use nara_asset::AssetLoadError;
-        use nara_scene::loc::LocalizationCatalogLoaderError;
+        use nara_content::loc::LocalizationCatalogLoaderError;
 
         let Err(AssetLoadError::Decode { source, .. }) = result else {
             panic!("expected a loader decode error");

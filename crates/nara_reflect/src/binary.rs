@@ -9,9 +9,7 @@ use std::{
     marker::PhantomData,
 };
 
-use nara_asset::{
-    AssetProductRef, AssetRef, AssetReferenceDemand, ImportedProductId, StableAssetId,
-};
+use nara_core::source::{AssetProductRef, AssetRef, AssetReferenceDemand, ImportedProductId};
 use nara_core::{
     Aabb3d, Affine3A, AssetId, BoundingSphere, CollisionLayerMask, Color, EntityUuid, IVec3,
     InputSeatId, Mat3, Mat4, Quat, Ray3d, RenderLayerMask, UVec3, Vec2, Vec3, Vec4,
@@ -793,7 +791,7 @@ impl PostcardField for AssetRef {
             Self::Path(path) => AssetLocator::Path(path.as_str()),
             Self::StableId(id) => AssetLocator::StableId(*id.as_uuid().as_bytes()),
             Self::Product(reference) => AssetLocator::Product(
-                *reference.source().as_uuid().as_bytes(),
+                *reference.source_id().as_uuid().as_bytes(),
                 reference
                     .product()
                     .as_subproduct()
@@ -810,18 +808,18 @@ impl PostcardField for AssetRef {
     ) -> Result<Self, D::Error> {
         match AssetLocator::deserialize(deserializer)? {
             AssetLocator::Path(path) => Self::path(path).map_err(serde::de::Error::custom),
-            AssetLocator::StableId(bytes) => Ok(Self::StableId(StableAssetId::from_uuid(
-                Uuid::from_bytes(bytes),
-            ))),
+            AssetLocator::StableId(bytes) => AssetId::try_from_uuid(Uuid::from_bytes(bytes))
+                .map(Self::StableId)
+                .map_err(serde::de::Error::custom),
             AssetLocator::Product(source, product) => {
                 let product = match product {
                     Some(bytes) => ImportedProductId::subproduct(Uuid::from_bytes(bytes))
                         .map_err(serde::de::Error::custom)?,
                     None => ImportedProductId::PRIMARY,
                 };
-                AssetProductRef::new(StableAssetId::from_uuid(Uuid::from_bytes(source)), product)
-                    .map(Self::product)
-                    .map_err(serde::de::Error::custom)
+                let source = AssetId::try_from_uuid(Uuid::from_bytes(source))
+                    .map_err(serde::de::Error::custom)?;
+                Ok(Self::product(AssetProductRef::new(source, product)))
             }
         }
     }
@@ -848,7 +846,7 @@ impl PostcardField for AssetProductRef {
         budget: &mut PostcardElementBudget,
     ) -> Result<S::Ok, S::Error> {
         let reference = if self.is_primary() {
-            AssetRef::StableId(self.source())
+            AssetRef::StableId(self.source_id())
         } else {
             AssetRef::Product(*self)
         };
@@ -881,7 +879,7 @@ fn referenced_product(
     field: &str,
 ) -> Result<AssetProductRef, ComponentCodecError> {
     match reference {
-        AssetRef::StableId(id) => AssetId::try_from(*id).ok().map(AssetProductRef::primary),
+        AssetRef::StableId(id) => Some(AssetProductRef::primary(*id)),
         AssetRef::Product(reference) => Some(*reference),
         AssetRef::Path(_) => None,
     }

@@ -4,8 +4,8 @@ use ron::{error::SpannedError, value::RawValue};
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    AUDIO_IMPORTER, AssetSourceKind, FONT_IMPORTER, IMAGE_IMPORTER, PREFAB_IMPORTER,
-    SCENE_IMPORTER, StableAssetId,
+    AUDIO_IMPORTER, AssetId, AssetSourceKind, FONT_IMPORTER, IMAGE_IMPORTER, PREFAB_IMPORTER,
+    SCENE_IMPORTER,
 };
 
 pub(crate) const MAX_META_BYTES: usize = 64 * 1024;
@@ -20,7 +20,7 @@ pub struct AssetMeta {
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename = "AssetMeta", deny_unknown_fields)]
 struct MetaDocument {
-    id: StableAssetId,
+    id: AssetId,
     importer: String,
     settings: Box<RawValue>,
 }
@@ -46,9 +46,6 @@ impl AssetMeta {
             return Err(AssetMetaError::TooLarge);
         }
         let document: MetaDocument = ron::from_str(&source)?;
-        if document.id.as_uuid().is_nil() {
-            return Err(AssetMetaError::NilId);
-        }
         if document.importer.is_empty()
             || document
                 .importer
@@ -61,7 +58,7 @@ impl AssetMeta {
     }
 
     #[must_use]
-    pub const fn id(&self) -> StableAssetId {
+    pub const fn id(&self) -> AssetId {
         self.document.id
     }
 
@@ -110,7 +107,7 @@ impl AssetMeta {
     }
 
     #[cfg(any(unix, windows))]
-    pub(crate) fn generated(id: StableAssetId, importer: &str) -> Result<Self, ron::Error> {
+    pub(crate) fn generated(id: AssetId, importer: &str) -> Result<Self, ron::Error> {
         let document = MetaDocument {
             id,
             importer: importer.to_owned(),
@@ -128,7 +125,6 @@ pub enum AssetMetaError {
     Utf8(std::str::Utf8Error),
     Ron(Box<SpannedError>),
     Serialize(ron::Error),
-    NilId,
     InvalidImporter,
 }
 
@@ -141,7 +137,6 @@ impl fmt::Display for AssetMetaError {
             Self::Serialize(error) => {
                 write!(formatter, "could not serialize asset sidecar: {error}")
             }
-            Self::NilId => formatter.write_str("asset id must not be nil"),
             Self::InvalidImporter => formatter.write_str(
                 "asset importer must be nonempty and contain no whitespace or control characters",
             ),
@@ -155,7 +150,7 @@ impl Error for AssetMetaError {
             Self::Utf8(error) => Some(error),
             Self::Ron(error) => Some(error.as_ref()),
             Self::Serialize(error) => Some(error),
-            Self::TooLarge | Self::NilId | Self::InvalidImporter => None,
+            Self::TooLarge | Self::InvalidImporter => None,
         }
     }
 }

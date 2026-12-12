@@ -7,133 +7,21 @@ use std::{
     sync::Arc,
 };
 
-use crate::{AssetId, SourceUniverseId, UuidIdError};
-use uuid::{Builder, Uuid};
+use crate::{SourceUniverseId, UuidIdError, identity::uuid_identity};
+use uuid::Uuid;
 
 #[cfg(feature = "serde")]
 mod wire;
 
-/// A stable source identity used by asset metadata and source-document identities.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct StableAssetId(Uuid);
-
-impl StableAssetId {
-    /// Generates a stable identity from the platform's fallible random-byte source.
-    pub fn try_random() -> Result<Self, StableAssetIdGenerationError> {
-        let mut bytes = [0_u8; 16];
-        getrandom::fill(&mut bytes).map_err(StableAssetIdGenerationError::new)?;
-        Ok(Self(Builder::from_random_bytes(bytes).into_uuid()))
-    }
-
-    pub fn parse_str(id: impl AsRef<str>) -> Result<Self, StableAssetIdError> {
-        Uuid::parse_str(id.as_ref())
-            .map(Self)
-            .map_err(|_| StableAssetIdError::Invalid(id.as_ref().to_string()))
-    }
-
-    #[must_use]
-    pub const fn from_uuid(uuid: Uuid) -> Self {
-        Self(uuid)
-    }
-
-    #[must_use]
-    pub const fn as_uuid(self) -> Uuid {
-        self.0
-    }
-}
-
-/// Admits a stable source UUID into the non-nil asset identity type.
-impl TryFrom<StableAssetId> for AssetId {
-    type Error = UuidIdError;
-
-    fn try_from(id: StableAssetId) -> Result<Self, Self::Error> {
-        Self::try_from_uuid(id.as_uuid())
-    }
-}
-
-impl From<AssetId> for StableAssetId {
-    fn from(id: AssetId) -> Self {
-        Self::from_uuid(id.as_uuid())
-    }
-}
-
-#[derive(Debug)]
-pub struct StableAssetIdGenerationError {
-    source: getrandom::Error,
-}
-
-impl StableAssetIdGenerationError {
-    const fn new(source: getrandom::Error) -> Self {
-        Self { source }
-    }
-}
-
-impl Display for StableAssetIdGenerationError {
-    fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
-        formatter.write_str("stable asset identity generation failed")
-    }
-}
-
-impl Error for StableAssetIdGenerationError {
-    fn source(&self) -> Option<&(dyn Error + 'static)> {
-        Some(&self.source)
-    }
-}
-
-impl Display for StableAssetId {
-    fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
-        Display::fmt(&self.0, formatter)
-    }
-}
-
-impl FromStr for StableAssetId {
-    type Err = StableAssetIdError;
-
-    fn from_str(id: &str) -> Result<Self, Self::Err> {
-        Self::parse_str(id)
-    }
-}
-
-#[cfg(feature = "serde")]
-impl serde::Serialize for StableAssetId {
-    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: serde::Serializer,
-    {
-        serializer.serialize_str(&self.to_string())
-    }
-}
-
-#[cfg(feature = "serde")]
-impl<'de> serde::Deserialize<'de> for StableAssetId {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        let id = <String as serde::Deserialize>::deserialize(deserializer)?;
-        Self::parse_str(&id).map_err(serde::de::Error::custom)
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum StableAssetIdError {
-    Invalid(String),
-}
-
-impl Display for StableAssetIdError {
-    fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Invalid(id) => write!(formatter, "invalid stable asset id '{id}'"),
-        }
-    }
-}
-
-impl Error for StableAssetIdError {}
+uuid_identity!(
+    AssetId,
+    "Stable UUID of a source asset. Typed runtime handles have their own identity."
+);
 
 /// A canonical logical source location in one admitted catalogue.
 ///
 /// This lexical value grants no filesystem access and cannot be used as an authored alias
-/// without an explicit Asset-owned path scope.
+/// without an explicit asset path scope.
 ///
 /// ```
 /// use nara_core::source::AssetSourcePath;
@@ -311,7 +199,7 @@ pub enum SourceDocumentOrigin {
         path: AssetSourcePath,
     },
     StableAsset {
-        stable_id: StableAssetId,
+        stable_id: AssetId,
     },
 }
 
@@ -392,7 +280,7 @@ impl SourceDocumentKey {
 
     /// Creates an identity backed by an admitted stable asset metadata record.
     #[must_use]
-    pub const fn stable_asset(stable_id: StableAssetId, kind: SourceDocumentKind) -> Self {
+    pub const fn stable_asset(stable_id: AssetId, kind: SourceDocumentKind) -> Self {
         Self {
             origin: SourceDocumentOrigin::StableAsset { stable_id },
             kind,
@@ -473,32 +361,6 @@ mod tests {
     }
 
     #[test]
-    fn stable_asset_ids_preserve_uuid_parsing_and_typed_errors() {
-        let id = StableAssetId::parse_str(STABLE_ID).unwrap();
-        assert_eq!(id.to_string(), STABLE_ID);
-        assert_eq!(
-            id.as_uuid(),
-            uuid::Uuid::parse_str(STABLE_ID).expect("test stable id is valid")
-        );
-        assert_eq!(
-            StableAssetId::parse_str("asset-123"),
-            Err(StableAssetIdError::Invalid("asset-123".to_owned()))
-        );
-    }
-
-    #[test]
-    fn core_asset_id_admission_rejects_nil_stable_id() {
-        let stable = StableAssetId::parse_str(STABLE_ID).unwrap();
-        let admitted = AssetId::try_from(stable).unwrap();
-        assert_eq!(admitted.as_uuid(), stable.as_uuid());
-        assert_eq!(StableAssetId::from(admitted), stable);
-
-        let nil = StableAssetId::parse_str("00000000-0000-0000-0000-000000000000").unwrap();
-        assert_eq!(nil.as_uuid(), Uuid::nil());
-        assert_eq!(AssetId::try_from(nil), Err(UuidIdError::Nil));
-    }
-
-    #[test]
     fn canonical_source_paths_reject_invalid_names_and_join_without_reparsing() {
         for (path, error) in [
             ("", AssetPathError::Empty),
@@ -558,7 +420,7 @@ mod tests {
         assert_ne!(
             SourceDocumentKey::named(universe(), "startup", SourceDocumentKind::Scene).unwrap(),
             SourceDocumentKey::stable_asset(
-                StableAssetId::parse_str(STABLE_ID).unwrap(),
+                STABLE_ID.parse::<AssetId>().unwrap(),
                 SourceDocumentKind::Scene,
             )
         );
@@ -584,7 +446,7 @@ mod tests {
         assert_eq!(key.checked_retained_bytes(), Some(expected));
         assert_eq!(
             SourceDocumentKey::stable_asset(
-                StableAssetId::parse_str(STABLE_ID).unwrap(),
+                STABLE_ID.parse::<AssetId>().unwrap(),
                 SourceDocumentKind::Scene,
             )
             .checked_retained_bytes(),
@@ -596,7 +458,7 @@ mod tests {
     #[test]
     fn pure_source_values_round_trip_their_json_and_ron_wire_shapes() {
         let path = source("Content/Images/player.png");
-        let stable_id = StableAssetId::parse_str(STABLE_ID).unwrap();
+        let stable_id = STABLE_ID.parse::<AssetId>().unwrap();
         let key = SourceDocumentKey::stable_asset(stable_id, SourceDocumentKind::Prefab);
 
         assert_eq!(
@@ -620,11 +482,8 @@ mod tests {
             serde_json::to_string(&stable_id).unwrap(),
             ron::to_string(&stable_id).unwrap(),
         ] {
-            assert_eq!(
-                serde_json::from_str::<StableAssetId>(&wire).unwrap(),
-                stable_id
-            );
-            assert_eq!(ron::from_str::<StableAssetId>(&wire).unwrap(), stable_id);
+            assert_eq!(serde_json::from_str::<AssetId>(&wire).unwrap(), stable_id);
+            assert_eq!(ron::from_str::<AssetId>(&wire).unwrap(), stable_id);
         }
 
         let json = serde_json::to_string(&key).unwrap();

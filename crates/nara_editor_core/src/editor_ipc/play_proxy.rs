@@ -17,12 +17,10 @@ use std::{
     time::Duration,
 };
 
-use nara_core::{
-    DocumentId,
-    editor_ipc::{
-        EditorControlResponse, EditorIpcErrorCode, MAX_LIVE_SNAPSHOT_BYTES, PlayEpochFence,
-        PlaySamplePhaseWire,
-    },
+use nara_core::DocumentId;
+use nara_dev_protocol::editor_ipc::{
+    EditorControlResponse, EditorIpcErrorCode, MAX_LIVE_SNAPSHOT_BYTES, PlayEpochFence,
+    PlaySamplePhaseWire,
 };
 use nara_reflect::{RuntimeComponentCapability, runtime_wire};
 use serde::Serialize;

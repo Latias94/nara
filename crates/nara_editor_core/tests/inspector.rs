@@ -1,4 +1,4 @@
-use nara_core::{AssetId, DocumentId, EntityUuid, vfs::AssetPath};
+use nara_core::{AssetId, DocumentId, EntityUuid, vfs::VfsPath};
 use nara_editor_core::{
     AccessState, AggregateState, BaselineDiff, EditorDocument, EditorRegistry, EditorSession,
     EffectiveValue, InspectorAccessReason, InspectorField, InspectorFieldAddress,
@@ -110,7 +110,7 @@ fn inherited_tags_are_patchable_without_opening_a_draft_or_writing_noop_override
         "tagged".into(),
         SceneAsset {
             id: prefab_id,
-            hint: AssetPath::new("tagged.prefab.ron").unwrap(),
+            hint: VfsPath::new("tagged.prefab.ron").unwrap(),
         },
     );
     let mut inherited = SceneEntity::new(entity(1), "Inherited");
@@ -186,7 +186,7 @@ fn mixed_inspection_keeps_source_sample_access_and_value_agreement_independent()
         "vitals".into(),
         SceneAsset {
             id: prefab_id,
-            hint: AssetPath::new("vitals.prefab.ron").unwrap(),
+            hint: VfsPath::new("vitals.prefab.ron").unwrap(),
         },
     );
     let mut overridden = SceneEntity::new(entity(1), "Overridden");

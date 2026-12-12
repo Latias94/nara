@@ -32,11 +32,11 @@ mod native {
     #[test]
     fn full_profile_exposes_portable_save_storage() {
         use nara::{
-            prelude::{Component, Schema},
+            prelude::Schema,
             save::{MemorySaveBackend, SaveOperationId, SavePersistence, SaveSlotKey, SaveStore},
         };
 
-        #[derive(Component, Schema)]
+        #[derive(Schema)]
         #[schema(id = "runtime-profile.Checkpoint", version = 1)]
         struct Checkpoint {
             count: u16,
@@ -123,7 +123,7 @@ mod native {
 const _: fn(
     nara::core::DocumentId,
     &str,
-) -> Result<nara::scene::save::IndexedDbSaveBackend, nara::save::SaveError> =
+) -> Result<nara::prelude::IndexedDbSaveBackend, nara::save::SaveError> =
     nara::save::IndexedDbSaveBackend::new;
 
 #[cfg(all(

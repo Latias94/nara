@@ -25,8 +25,8 @@ mod crate_override {
 mod nested_aliases {
     use std::collections::BTreeMap;
 
-    use nara_asset::AssetRef;
     use nara_core::EntityUuid;
+    use nara_core::source::AssetRef;
     use nara_ecs::Component;
     use nara_reflect::{ComponentSchemaCatalog, Schema};
 

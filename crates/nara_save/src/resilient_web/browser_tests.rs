@@ -1,4 +1,3 @@
-use bevy_ecs::component::Component;
 use nara_reflect::Schema;
 use web_sys::js_sys::{Promise, futures::JsFuture};
 use web_sys::wasm_bindgen::prelude::wasm_bindgen;
@@ -10,7 +9,7 @@ use crate::{
 };
 use nara_app::App;
 
-#[derive(Component, Schema, Debug, PartialEq)]
+#[derive(Schema, Debug, PartialEq)]
 #[schema(crate = "nara_reflect", id = "test.WebSaveProgress", version = 1)]
 struct Progress {
     checkpoint: u16,

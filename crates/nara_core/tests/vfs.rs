@@ -1,6 +1,6 @@
 use std::io::ErrorKind;
 
-use nara_core::vfs::{AssetPath, AssetSource, MemoryAssetSource};
+use nara_core::vfs::{AssetSource, MemoryAssetSource, VfsPath};
 
 const FILES: &[(&str, &[u8])] = &[
     ("assets/sub/file.txt", b"nested"),
@@ -10,8 +10,8 @@ const FILES: &[(&str, &[u8])] = &[
     ("plain.txt", b"root"),
 ];
 
-fn path(value: &str) -> AssetPath {
-    AssetPath::new(value).unwrap()
+fn path(value: &str) -> VfsPath {
+    VfsPath::new(value).unwrap()
 }
 
 fn assert_source_contract(source: &dyn AssetSource) {
@@ -20,9 +20,9 @@ fn assert_source_contract(source: &dyn AssetSource) {
         assert!(source.exists(&name));
         assert_eq!(source.read_bytes(&name).unwrap(), *bytes);
     }
-    assert!(source.exists(&AssetPath::ROOT));
+    assert!(source.exists(&VfsPath::ROOT));
     assert_eq!(
-        source.list_dir(&AssetPath::ROOT).unwrap(),
+        source.list_dir(&VfsPath::ROOT).unwrap(),
         [path("assets"), path("plain.txt")]
     );
     assert!(source.exists(&path("assets")));
@@ -35,7 +35,7 @@ fn assert_source_contract(source: &dyn AssetSource) {
         ],
     );
     assert_eq!(
-        source.read_bytes(&AssetPath::ROOT).unwrap_err().kind(),
+        source.read_bytes(&VfsPath::ROOT).unwrap_err().kind(),
         ErrorKind::IsADirectory
     );
     assert_eq!(
@@ -74,7 +74,7 @@ fn portable_paths_reject_escape_and_windows_alias_spelling() {
         "nested/pipe|name",
     ] {
         assert_eq!(
-            AssetPath::new(invalid).unwrap_err().kind(),
+            VfsPath::new(invalid).unwrap_err().kind(),
             ErrorKind::InvalidInput,
             "{invalid}"
         );
@@ -88,7 +88,7 @@ fn portable_paths_reject_escape_and_windows_alias_spelling() {
 #[test]
 fn memory_files_replace_without_colliding_with_directories() {
     let mut source = MemoryAssetSource::new();
-    assert!(source.list_dir(&AssetPath::ROOT).unwrap().is_empty());
+    assert!(source.list_dir(&VfsPath::ROOT).unwrap().is_empty());
     for (name, bytes) in FILES {
         source.insert(&path(name), *bytes).unwrap();
     }
@@ -150,7 +150,7 @@ mod native {
             ErrorKind::PermissionDenied
         );
         assert_eq!(
-            source.list_dir(&AssetPath::ROOT).unwrap(),
+            source.list_dir(&VfsPath::ROOT).unwrap(),
             [path("alias.txt"), path("inside.txt")]
         );
     }

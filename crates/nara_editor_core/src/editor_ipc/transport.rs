@@ -23,7 +23,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use nara_core::editor_ipc::{
+use nara_dev_protocol::editor_ipc::{
     EDITOR_IPC_PROTOCOL_VERSION, EditorControlEnvelope, EditorControlReply, EditorControlRequest,
     EditorControlResponse, EditorIpcEndpointRecord, EditorIpcErrorCode, MAX_EDITOR_IPC_FRAME_BYTES,
 };

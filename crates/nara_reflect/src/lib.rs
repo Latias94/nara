@@ -1,6 +1,7 @@
 //! Component Schema metadata, dynamic field access, and typed codecs.
 //!
-//! Derive [`Schema`] alongside `Component`. A component supplies a stable `id` and a nonzero
+//! Derive [`Schema`] for persisted values, and add `Component` for values stored in ECS. A
+//! schema supplies a stable `id` and a nonzero
 //! `version`. Fields use their Rust names unless given an explicit `id`. Exported fields retain
 //! declaration order.
 //!
@@ -62,6 +63,7 @@ pub mod runtime_actions;
 #[cfg(any(feature = "serde", feature = "postcard"))]
 pub mod runtime_wire;
 pub mod schema;
+mod schema_properties;
 mod value;
 mod value_ref;
 
@@ -72,7 +74,7 @@ pub use binary::{PostcardElementBudget, PostcardField, PostcardReference};
 pub use codec::ComponentCodecError;
 #[cfg(feature = "serde")]
 pub use format::{ComponentCatalogFileError, ComponentCatalogFileLimits};
-pub use nara_asset::AssetReferenceDemand;
+pub use nara_core::source::AssetReferenceDemand;
 pub use nara_reflect_derive::{Schema, SchemaValue};
 pub use numeric_interval::{ComponentNumericBound, ComponentNumericInterval};
 pub use packed::{Bytes, PackedF32, PackedI32, PackedU16, PackedU32};
@@ -109,6 +111,7 @@ pub use schema::{
     ComponentValueShape, SchemaHash, SetPatch, TypeSchema, same_set_members, sort_set_items,
     validate_bitmask_registry_name,
 };
+pub use schema_properties::{SchemaPropertyError, SchemaPropertyOps, SchemaPropertyValues};
 #[cfg(any(feature = "serde", feature = "postcard"))]
 pub use value::ComponentValueDecodeBudget;
 pub use value::{ComponentFloat, ComponentValue, ComponentValueError};

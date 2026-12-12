@@ -752,6 +752,11 @@ impl App {
         }
     }
 
+    /// Plans and builds a batch of plugins. Ordering considers this batch and installed plugins.
+    ///
+    /// Optional plugins with missing prerequisites are skipped for this installation. Group an
+    /// optional plugin and its prerequisites in one call to activate them together. Adding a
+    /// plugin that was required to run before an already built plugin returns a planning error.
     pub fn add_plugins<M>(
         &mut self,
         inputs: impl Plugins<M>,

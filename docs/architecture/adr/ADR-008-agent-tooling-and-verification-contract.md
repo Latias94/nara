@@ -32,7 +32,7 @@ to both fixed-step simulation and GPU rendering.
 - Use explicit `--trusted` or the editor's trust grant for operations that build or run project
   code, publish a refreshed Schema catalog, launch Play, or execute a game-owned probe, including
   a prebuilt probe. Planned Wave 4 MCP tooling (`nara mcp serve`) will wrap the headless CLI and
-  user-private Editor Control IPC (`nara_core::editor_ipc`) under the same `--trusted` gate rather
+  user-private Editor Control IPC (`nara_dev_protocol::editor_ipc`) under the same `--trusted` gate rather
   than attaching directly to `NDC1`.
   See [the project trust boundary](ADR-006-project-workflow-and-supervised-play.md).
 

@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use nara_asset::{AssetRef, AssetReferenceDemand};
+use nara_core::source::{AssetRef, AssetReferenceDemand};
 use nara_ecs::Component;
 use nara_reflect::{
     ComponentSchemaCatalog, ComponentValue, ComponentValueShape, Schema, validate_component_value,
@@ -148,8 +148,8 @@ fn asset_codecs_round_trip_nested_empty_and_absent_values() {
 #[cfg(feature = "postcard")]
 #[test]
 fn postcard_reference_visitors_match_declared_and_overridden_demands() {
-    use nara_asset::AssetProductRef;
     use nara_core::AssetId;
+    use nara_core::source::AssetProductRef;
     use nara_reflect::{PostcardReference, SchemaValue};
 
     #[derive(SchemaValue, Debug, Clone, PartialEq)]

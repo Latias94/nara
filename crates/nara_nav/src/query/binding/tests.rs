@@ -28,7 +28,6 @@ fn product() -> AssetProductRef {
         "0193a100-1111-7000-8000-000000000041".parse().unwrap(),
         ImportedProductId::parse_subproduct("011a8cc0-343a-4b95-8adb-3aa6d81977ed").unwrap(),
     )
-    .unwrap()
 }
 
 fn islands(tag: u32) -> NavMeshAsset {

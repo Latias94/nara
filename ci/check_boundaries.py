@@ -45,6 +45,20 @@ def check_dependencies(package, forbidden, *features, edges="normal,build"):
 DEV_PROFILES = ("dev-2d", "dev-3d")
 
 
+def check_core_dependency_boundaries():
+    all_configurations = ("--all-features", "--target", "all")
+    check_dependencies(
+        "nara_reflect", re.compile(r"^nara_asset$"), *all_configurations,
+        edges="normal,build,dev",
+    )
+    check_dependencies("nara_scene", re.compile(r"^nara_(?:content|save)$"), *all_configurations)
+    for profile in SHIPPING_PROFILES:
+        check_dependencies(
+            "nara", re.compile(r"^(?:tempfile|nara_dev_protocol)$"),
+            "--no-default-features", "--features", profile, "--target", "all",
+        )
+
+
 def check_shipping_profile_features(features):
     for profile in ("default", *SHIPPING_PROFILES):
         pending = [profile]
@@ -149,10 +163,10 @@ def resolved_features(*arguments, edges="normal,build"):
 
 
 def check_play_features(*arguments, development=False):
-    play = {"nara_core/dev-channel", "nara_window/supervised-play"}
+    graph = resolved_features(*arguments)
     found = {
         f"{name}/{feature}"
-        for name, features in resolved_features(*arguments).items()
+        for name, features in graph.items()
         for feature in features
     }
     authoring = found & {"nara_asset/authoring", "nara_asset/cook"}
@@ -161,9 +175,12 @@ def check_play_features(*arguments, development=False):
     if "--features" in arguments and arguments[arguments.index("--features") + 1] in ("2d", "full-2d"):
         if "nara_render_core/material-3d" in found:
             raise SystemExit(f"Unexpected 3D material shaders for {' '.join(arguments)}")
-    found &= play
-    if found != (play if development else set()):
-        raise SystemExit(f"Unexpected Play feature graph for {' '.join(arguments)}: {sorted(found)}")
+    play = found & {"nara_window/supervised-play"}
+    if "nara_dev_protocol" in graph:
+        play.add("nara_dev_protocol")
+    expected = {"nara_dev_protocol", "nara_window/supervised-play"} if development else set()
+    if play != expected:
+        raise SystemExit(f"Unexpected Play feature graph for {' '.join(arguments)}: {sorted(play)}")
 
 
 def check_locked_versions():
@@ -357,6 +374,7 @@ def check_linux_audio():
 
 
 if __name__ == "__main__":
+    check_core_dependency_boundaries()
     check_dev_2d()
     check_dev_3d()
     fret = r"fret(?:[-_]|$)"

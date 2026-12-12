@@ -138,13 +138,10 @@ fn starters_generate_fresh_ids_and_resolve_their_own_assets() {
             let path = AssetSourcePath::new(path).unwrap();
             let record = assets.record_for_path(&path).unwrap();
             assert_eq!(record.source_kind(), &kind);
-            let id = AssetId::try_from(record.stable_id()).unwrap();
+            let id = record.stable_id();
             assert_eq!(id.as_uuid().get_version_num(), 7);
             assert!(generated.insert(id.as_uuid()));
-            assert_eq!(
-                assets.record_for_stable_id(id.into()).unwrap().path(),
-                &path
-            );
+            assert_eq!(assets.record_for_stable_id(id).unwrap().path(), &path);
             id
         });
         let manifest = super::read_manifest_config(&project).unwrap();
@@ -336,7 +333,7 @@ fn starter_3d_generates_fresh_ids_and_cooks_cleanly() {
             let path = AssetSourcePath::new(path).unwrap();
             let record = assets.record_for_path(&path).unwrap();
             assert_eq!(record.source_kind(), &kind);
-            AssetId::try_from(record.stable_id()).unwrap()
+            record.stable_id()
         });
         let manifest = super::read_manifest_config(&project).unwrap();
         assert_eq!(

@@ -77,10 +77,8 @@ macro_rules! uuid_identity {
     };
 }
 
-uuid_identity!(
-    AssetId,
-    "Stable UUID of a source asset. Typed runtime handles have their own identity."
-);
+pub(crate) use uuid_identity;
+
 uuid_identity!(
     EntityUuid,
     "UUID of an entity, independent of its runtime incarnation."
@@ -126,6 +124,7 @@ impl Error for UuidIdError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::AssetId;
 
     #[test]
     fn conversion_retains_existing_uuid_values_and_rejects_nil() {

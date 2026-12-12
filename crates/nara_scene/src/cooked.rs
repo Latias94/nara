@@ -50,7 +50,7 @@ use nara_scene_data::AnimationTargetBindings;
 use nara_scene_data::AnimationTargetScope;
 
 #[cfg(feature = "runtime")]
-use crate::{SchemaPropertyError, SchemaPropertyValues};
+use nara_reflect::{SchemaPropertyError, SchemaPropertyValues};
 
 use prefab::{PrefabPreparation, PrefabRemap};
 use wire::{Column, EntityRow, Reader};
@@ -339,7 +339,7 @@ impl PreparedScene<'_> {
     }
 
     #[cfg(feature = "runtime")]
-    pub(crate) fn map_root_components<T: nara_reflect::Schema>(
+    pub(crate) fn map_root_components<T: bevy_ecs::component::Component + nara_reflect::Schema>(
         &mut self,
         mut map: impl FnMut(Option<T>) -> T,
     ) {

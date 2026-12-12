@@ -2,7 +2,7 @@
 
 use std::fs;
 
-use nara_core::{Affine2, AssetId, DocumentId, EntityUuid, Vec2, vfs::AssetPath};
+use nara_core::{Affine2, AssetId, DocumentId, EntityUuid, Vec2, vfs::VfsPath};
 use nara_editor_core::{
     EditorCommand, EditorDocument, EditorError, EditorProject, EditorRegistry, EditorSession,
     HierarchyModel, InspectorModel, InspectorValue, PrefabFieldOverride,
@@ -36,7 +36,7 @@ fn document() -> SceneDocument {
 fn prefab_asset(number: u64, hint: &str) -> SceneAsset {
     SceneAsset {
         id: AssetId::try_from_uuid(id(number).as_uuid()).unwrap(),
-        hint: AssetPath::new(hint).unwrap(),
+        hint: VfsPath::new(hint).unwrap(),
     }
 }
 
@@ -1029,7 +1029,7 @@ fn project_settings_and_asset_documents_round_trip_on_the_same_mount() {
     )
     .unwrap();
     fs::create_dir(root.join("assets")).unwrap();
-    let path = AssetPath::new("night-relay.scene.ron").unwrap();
+    let path = VfsPath::new("night-relay.scene.ron").unwrap();
     document()
         .write(root.join("assets").join(path.as_str()))
         .unwrap();
@@ -1053,8 +1053,8 @@ fn saving_after_moving_a_png_and_its_sidecar_updates_the_hint_and_keeps_the_id()
     .unwrap();
     let assets = root.join("assets");
     fs::create_dir_all(assets.join("sprites")).unwrap();
-    let old = AssetPath::new("power-cell.png").unwrap();
-    let new = AssetPath::new("sprites/charge.png").unwrap();
+    let old = VfsPath::new("power-cell.png").unwrap();
+    let new = VfsPath::new("sprites/charge.png").unwrap();
     fs::write(
         assets.join(old.as_str()),
         include_bytes!("../../../reference-game/assets/power-cell.png"),

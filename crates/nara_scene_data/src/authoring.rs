@@ -27,7 +27,7 @@ use std::{
 };
 
 pub use nara_asset::source::content_digest as document_digest;
-use nara_core::{AssetId, DocumentId, EntityUuid, vfs::AssetPath};
+use nara_core::{AssetId, DocumentId, EntityUuid, vfs::VfsPath};
 use nara_reflect::{
     ComponentCodecError, ComponentSchema, ComponentSchemaVersion, ComponentTypeId,
     ComponentTypeIdError, ComponentValue, Schema,
@@ -270,7 +270,7 @@ impl SceneDocument {
                     alias: alias.clone(),
                 });
             }
-            if asset.hint == AssetPath::ROOT {
+            if asset.hint == VfsPath::ROOT {
                 return Err(SceneDocumentError::EmptyAssetHint {
                     alias: alias.clone(),
                 });
@@ -470,7 +470,7 @@ fn validate_component_id(
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SceneAsset {
     pub id: AssetId,
-    pub hint: AssetPath,
+    pub hint: VfsPath,
 }
 
 /// One entity in the flat source table.

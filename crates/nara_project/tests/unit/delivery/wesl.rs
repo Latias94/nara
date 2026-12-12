@@ -205,7 +205,7 @@ fn cook_imports_3d_wgsl_and_wesl_and_invalidates_settings_and_helpers() {
     .unwrap();
     let meta = database.record_for_path(&raw).unwrap().meta().unwrap();
     assert_eq!(meta.importer(), SHADER_3D_IMPORTER);
-    let raw_id = nara_core::AssetId::try_from(meta.id()).unwrap();
+    let raw_id = meta.id();
     let wesl_id = SHADER_3D.parse().unwrap();
     declare_assets(project, &[SHADER_3D, &raw_id.to_string()]);
 
@@ -680,7 +680,7 @@ fn cook_discovers_and_validates_post_process_wgsl_as_an_entry_shader() {
     .unwrap();
     let meta = database.record_for_path(&entry).unwrap().meta().unwrap();
     assert_eq!(meta.importer(), POST_PROCESS_SHADER_IMPORTER);
-    let id = nara_core::AssetId::try_from(meta.id()).unwrap();
+    let id = meta.id();
     let manifest = project.join("nara.toml");
     let text = fs::read_to_string(&manifest).unwrap();
     fs::write(&manifest, format!("{text}assets = ['{id}']\n")).unwrap();

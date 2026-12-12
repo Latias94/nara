@@ -31,6 +31,7 @@ desktop = [
     "simulation",
     "dep:nara_asset",
     "nara/audio-device",
+    "nara/content",
     "nara/presentation-2d",
     "nara/presentation-ui",
     "nara/desktop-winit",

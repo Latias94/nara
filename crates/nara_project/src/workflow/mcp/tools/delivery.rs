@@ -3,7 +3,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use nara_core::visual_verification::CaptureSettings;
+use nara_dev_protocol::visual_verification::CaptureSettings;
 use serde::Deserialize;
 use serde_json::json;
 

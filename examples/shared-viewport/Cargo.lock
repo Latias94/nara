@@ -2996,26 +2996,11 @@ dependencies = [
 ]
 
 [[package]]
-name = "nara_content"
-version = "0.1.0"
-dependencies = [
- "bevy_ecs",
- "blake3",
- "nara_app",
- "nara_asset",
- "nara_core",
- "nara_reflect",
- "serde",
- "thiserror 2.0.21",
-]
-
-[[package]]
 name = "nara_core"
 version = "0.1.0"
 dependencies = [
  "getrandom 0.4.3",
  "glam 0.34.3",
- "tempfile",
  "thiserror 2.0.21",
  "uuid",
 ]
@@ -3058,7 +3043,6 @@ dependencies = [
  "blake3",
  "bytemuck",
  "nara_app",
- "nara_asset",
  "nara_core",
  "nara_ecs",
  "nara_reflect_derive",
@@ -3144,7 +3128,6 @@ dependencies = [
  "blake3",
  "nara_app",
  "nara_asset",
- "nara_content",
  "nara_core",
  "nara_reflect",
  "nara_scene_data",
