@@ -2,15 +2,17 @@ use std::path::Path;
 
 use nara_reflect::{
     ComponentFieldPathSegment as Segment, ComponentNumericBound as Bound, ComponentNumericDomain,
-    ComponentNumericInterval as Interval, ComponentSchema, ComponentTypeId,
+    ComponentNumericInterval as Interval, ComponentSchema, ComponentSchemaCatalog, ComponentTypeId,
     ComponentValue as Value, ComponentValueKind as Kind, ComponentValueShape as Shape,
 };
 use nara_scene::authoring::{SceneComponent, SceneDocument, SceneEntity};
 use serde::Serialize;
 
+use crate::workflow::schema::scene_schema_refs;
+
 use super::{
-    Diagnostic, INSPECT_SCHEMA_VERSION, InspectError, diagnostics_ok, read_manifest_config,
-    scene::inspection_catalog,
+    Diagnostic, INSPECT_SCHEMA_VERSION, InspectError, cached_schema, diagnostics_ok,
+    read_manifest_config, scene::schema_expansion_error,
 };
 
 const DOCUMENT: &str = "00000000-0000-4000-8000-000000000001";
@@ -42,11 +44,11 @@ pub fn inspect_schema_list(
 ) -> Result<SchemaListInspection, InspectError> {
     read_manifest_config(project_dir).map_err(|error| Diagnostic::from(&error))?;
     let mut diagnostics = Vec::new();
-    let catalog = inspection_catalog(project_dir, &mut diagnostics)
-        .map_err(|error| error.with_context(diagnostics.clone()))?;
-    let components = catalog
-        .components()
-        .iter()
+    let cached = cached_schema(project_dir, &mut diagnostics).unwrap_or_default();
+    let components =
+        inspection_schemas(&cached).map_err(|error| error.with_context(diagnostics.clone()))?;
+    let components = components
+        .into_iter()
         .map(ComponentSchema::id)
         .filter(|id| prefix.is_none_or(|prefix| id.as_str().starts_with(prefix)))
         .cloned()
@@ -65,19 +67,23 @@ pub fn inspect_schema_example(
 ) -> Result<SchemaExampleInspection, InspectError> {
     let manifest = read_manifest_config(project_dir).map_err(|error| Diagnostic::from(&error))?;
     let mut diagnostics = Vec::new();
-    let catalog = match inspection_catalog(project_dir, &mut diagnostics) {
-        Ok(catalog) => catalog,
+    let cached = cached_schema(project_dir, &mut diagnostics).unwrap_or_default();
+    let schemas = match inspection_schemas(&cached) {
+        Ok(schemas) => schemas,
         Err(error) => return Err(error.with_context(diagnostics)),
     };
-    if let Err(error) = manifest.validate_bitmasks(catalog.components()) {
+    if !manifest.bitmasks.is_empty()
+        && let Err(error) = schemas
+            .iter()
+            .try_for_each(|schema| manifest.validate_bitmasks(std::slice::from_ref(*schema)))
+    {
         diagnostics.push(
             Diagnostic::error("nara.schema.bitmask_labels", "schema", error.to_string())
                 .at_path("nara.toml"),
         );
     }
-    let schema = catalog
-        .components()
-        .iter()
+    let schema = schemas
+        .into_iter()
         .find(|schema| schema.id().as_str() == component_type);
     let Some(schema) = schema else {
         let mut diagnostic = Diagnostic::error(
@@ -104,6 +110,14 @@ pub fn inspect_schema_example(
         example_ron,
         diagnostics,
     })
+}
+
+fn inspection_schemas(
+    cached: &ComponentSchemaCatalog,
+) -> Result<Vec<&ComponentSchema>, InspectError> {
+    let mut schemas = scene_schema_refs(cached).map_err(schema_expansion_error)?;
+    schemas.sort_unstable_by_key(|schema| schema.id());
+    Ok(schemas)
 }
 
 fn render_example(schema: &ComponentSchema) -> Result<String, String> {

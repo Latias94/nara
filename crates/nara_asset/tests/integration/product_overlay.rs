@@ -1,0 +1,178 @@
+use nara_asset::{
+    AssetError, AssetLoadError, AssetProductRef, NpakEntryKind,
+    NpakEntryKind::{Image, Raw, Scene},
+    RuntimeAssetMode,
+    RuntimeAssetMode::{Cooked, Source},
+    RuntimeAssetSource,
+    source::{MemoryAssetSource, asset_product_path},
+};
+use nara_core::AssetId;
+
+fn memory(
+    mode: RuntimeAssetMode,
+    products: &[(AssetProductRef, NpakEntryKind, &[u8])],
+) -> RuntimeAssetSource {
+    let mut files = MemoryAssetSource::new();
+    for &(reference, _, bytes) in products {
+        files.insert(&asset_product_path(reference), bytes).unwrap();
+    }
+    let kinds = products
+        .iter()
+        .map(|&(reference, kind, _)| (reference, kind));
+    RuntimeAssetSource::from_memory_products(mode, files, kinds)
+}
+
+#[test]
+fn replacements_match_the_full_product_reference() {
+    let id: AssetId = "0193a100-1111-7000-8000-000000000001".parse().unwrap();
+    let other = "0193a100-1111-7000-8000-000000000002".parse().unwrap();
+    let primary = AssetProductRef::primary(id);
+    let auxiliary = AssetProductRef::named(id, "image").unwrap();
+    let sibling = AssetProductRef::named(id, "sibling").unwrap();
+    let other_source = AssetProductRef::new(other, auxiliary.product());
+    let source = memory(
+        Source,
+        &[
+            (primary, Raw, b"saved scene"),
+            (auxiliary, Raw, b"saved image"),
+            (sibling, Raw, b"saved sibling"),
+            (other_source, Raw, b"saved other source"),
+        ],
+    );
+    let mounted = source.with_product_overrides(
+        [
+            (primary, Scene, b"snapshot scene".to_vec()),
+            (auxiliary, Image, b"snapshot image".to_vec()),
+        ],
+        None,
+    );
+    let backend = mounted.backend();
+    assert_eq!(backend.mode(), Source);
+    assert_eq!(backend.kind(id).unwrap(), Some(Scene));
+    assert_eq!(
+        backend.read_asset(id, Some(Scene)).unwrap(),
+        b"snapshot scene"
+    );
+    assert_eq!(backend.validate_kind(id, Scene), Ok(()));
+
+    for (reference, kind, bytes, mode) in [
+        (primary, Scene, b"snapshot scene".as_slice(), Cooked),
+        (auxiliary, Image, b"snapshot image", Cooked),
+        (sibling, Raw, b"saved sibling", Source),
+        (other_source, Raw, b"saved other source", Source),
+    ] {
+        let payload = backend.read_product(reference, Some(kind)).unwrap();
+        assert_eq!(payload.bytes, bytes);
+        assert_eq!(payload.mode, mode);
+        assert_eq!(backend.product_kind(reference).unwrap(), Some(kind));
+        assert_eq!(backend.validate_product_kind(reference, kind), Ok(()));
+    }
+
+    assert!(matches!(
+        backend.read_asset(id, Some(Raw)),
+        Err(AssetLoadError::WrongKind { id: actual_id, expected: Raw, actual: Scene })
+            if actual_id == id
+    ));
+    assert!(matches!(
+        backend.read_product(auxiliary, Some(Raw)),
+        Err(AssetLoadError::Request(AssetError::WrongRuntimeProductKind { reference, expected: Raw, actual: Image }))
+            if reference == auxiliary
+    ));
+}
+
+#[test]
+fn memory_fallback_keeps_present_and_untyped_primary_products() {
+    let id = "0193a100-1111-7000-8000-000000000001".parse().unwrap();
+    let present = AssetProductRef::primary(id);
+    let missing = AssetProductRef::named(id, "missing").unwrap();
+    let mut files = MemoryAssetSource::new();
+    files
+        .insert(&asset_product_path(present), b"untyped primary")
+        .unwrap();
+    let primary = RuntimeAssetSource::from_memory(Source, files);
+    let fallback = memory(
+        Cooked,
+        &[(present, Image, b"stale"), (missing, Raw, b"fallback")],
+    );
+    let mounted = primary.with_product_overrides([], Some(fallback));
+    let backend = mounted.backend();
+    assert_eq!(
+        backend.read_product(present, Some(Raw)).unwrap().bytes,
+        b"untyped primary"
+    );
+    assert_eq!(backend.product_kind(present).unwrap(), None);
+    assert_eq!(
+        backend.read_product(missing, Some(Raw)).unwrap().bytes,
+        b"fallback"
+    );
+    assert_eq!(backend.product_kind(missing).unwrap(), Some(Raw));
+}
+
+#[cfg(all(feature = "cook", any(unix, windows)))]
+#[test]
+fn fallback_supplies_absent_products_and_preserves_primary_io_errors() {
+    use std::{fs, io};
+
+    use nara_asset::{
+        AssetPath, SCENE_IMPORTER,
+        cooked::{NpakCompression, NpakInput, encode_npak},
+    };
+
+    let id: AssetId = "0193a100-1111-7000-8000-000000000001".parse().unwrap();
+    let archive_id = "0193a100-1111-7000-8000-000000000002".parse().unwrap();
+    let scene = AssetProductRef::primary(id);
+    let missing = AssetProductRef::named(id, "image").unwrap();
+    let archive_product = AssetProductRef::named(archive_id, "image").unwrap();
+    let directory = tempfile::tempdir().unwrap();
+    let assets = directory.path().join("assets");
+    fs::create_dir(&assets).unwrap();
+    let scene_path = assets.join("local.scene.ron");
+    fs::write(&scene_path, b"project scene").unwrap();
+    fs::write(
+        assets.join("local.scene.ron.meta"),
+        format!(r#"AssetMeta(id: "{id}", importer: "{SCENE_IMPORTER}", settings: ())"#),
+    )
+    .unwrap();
+
+    let source = RuntimeAssetSource::from_project_dir(directory.path(), "assets").unwrap();
+    let archive = encode_npak(&[
+        NpakInput::for_product(scene, Scene, b"stale scene", NpakCompression::None),
+        NpakInput::for_product(missing, Image, b"stale auxiliary", NpakCompression::None),
+        NpakInput::for_product(
+            archive_product,
+            Image,
+            b"archive only",
+            NpakCompression::None,
+        ),
+    ])
+    .unwrap();
+    let fallback = RuntimeAssetSource::from_npak_bytes(archive).unwrap();
+    let mounted = source.with_product_overrides([], Some(fallback));
+    let backend = mounted.backend();
+    assert_eq!(backend.meta(id).unwrap().importer(), SCENE_IMPORTER);
+    assert!(backend.meta(archive_id).is_none());
+    let path = AssetPath::new("local.scene.ron").unwrap();
+    assert_eq!(backend.resolve_path(&path), Some(id));
+    assert_eq!(
+        backend.read_asset(id, Some(Scene)).unwrap(),
+        b"project scene"
+    );
+
+    let payload = backend.read_product(archive_product, Some(Image)).unwrap();
+    assert_eq!(payload.bytes, b"archive only");
+    assert_eq!(payload.mode, Cooked);
+    assert_eq!(backend.product_kind(archive_product).unwrap(), Some(Image));
+    assert_eq!(
+        backend.read_product(missing, Some(Image)).unwrap().bytes,
+        b"stale auxiliary"
+    );
+    assert_eq!(backend.product_kind(missing).unwrap(), Some(Image));
+    assert_eq!(backend.validate_product_kind(missing, Image), Ok(()));
+
+    fs::remove_file(scene_path).unwrap();
+    assert!(matches!(
+        backend.read_asset(id, Some(Scene)),
+        Err(AssetLoadError::Read { id: actual, source })
+            if actual == id && source.kind() == io::ErrorKind::NotFound
+    ));
+}

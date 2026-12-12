@@ -1,0 +1,712 @@
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
+
+use nara_app::App;
+use nara_asset::{
+    AssetAppExt, AssetPlugin, AssetProductRef, RuntimeAssetSource,
+    cooked::{NpakArchive, NpakCompression, NpakEntryKind, NpakInput, encode_npak},
+};
+use nara_core::{AssetId, IVec3, Vec3};
+use nara_reflect::{ComponentRegistryPlugin, ComponentSchemaCatalog, ComponentTypeId};
+use nara_scene::{
+    FloatingOrigin3d, SceneInstanceId, SceneLoadProgress, SceneLoadState, SceneManager,
+    SceneMember, ScenePlugin, SceneTransition, SceneTransitionKind, SceneTransitionRequest,
+    StreamingSource3d, StreamingVolume3d, StreamingVolumeShape3d, WorldOriginOffset3d,
+    WorldPartitionBounds3d, WorldPartitionCell, WorldPartitionCellSource, WorldPartitionGrid,
+    WorldPartitionGridSource, WorldPartitionPlugin, WorldPartitionState,
+    authoring::{SceneDocument, SceneEntity, builtin_component_schemas},
+    cook::cook_flattened_scene,
+    spatial::{GlobalTransform3d, Spatial3dPlugin, Transform3d},
+    switch_scene_sync,
+};
+
+fn id(suffix: u8) -> String {
+    format!("0193f100-2222-7000-8000-0000000000{suffix:02x}")
+}
+
+fn catalog() -> ComponentSchemaCatalog {
+    ComponentSchemaCatalog::from_components(builtin_component_schemas().unwrap()).unwrap()
+}
+
+#[test]
+fn partition_schema_cooks_cell_and_volume_scenes_as_deferred_dependencies() {
+    let cell = id(1).parse().unwrap();
+    let volume = id(2).parse().unwrap();
+    let mut setup = SceneEntity::new(id(3).parse().unwrap(), "Streaming setup");
+    setup.set(&FloatingOrigin3d).unwrap();
+    setup.set(&StreamingSource3d::default()).unwrap();
+    setup
+        .set(&StreamingVolume3d {
+            scenes: vec![volume],
+            ..Default::default()
+        })
+        .unwrap();
+    let mut grid = WorldPartitionGridSource {
+        cells: vec![WorldPartitionCellSource {
+            coord: IVec3::ZERO,
+            scene: cell,
+            bounds: None,
+            priority: 1,
+        }],
+        ..Default::default()
+    };
+    setup.set(&grid).unwrap();
+    let grid_type = ComponentTypeId::new("nara.WorldPartitionGrid");
+    assert_eq!(setup.components[&grid_type].version().get(), 1);
+    let mut document = SceneDocument::new(id(4).parse().unwrap());
+    document.entities.push(setup);
+    let output = cook_flattened_scene(&document, &catalog()).unwrap();
+    assert!(output.asset_dependencies.is_empty());
+    assert_eq!(
+        output.deferred_asset_dependencies,
+        [
+            AssetProductRef::primary(cell),
+            AssetProductRef::primary(volume)
+        ]
+    );
+    grid.unload_radius = grid.load_radius;
+    assert!(document.entities[0].set(&grid).is_err());
+}
+
+fn partition_app<const N: usize>(scenes: [AssetId; N]) -> App {
+    let documents = scenes.map(|scene| {
+        let mut root = SceneEntity::new(id(20).parse().unwrap(), "Chunk root");
+        root.set(&Transform3d::from_xyz(50_000.5, 1.0, 0.0))
+            .unwrap();
+        let mut child = SceneEntity::new(id(21).parse().unwrap(), "Chunk child");
+        child.parent = Some(root.id);
+        child.set(&Transform3d::from_xyz(1.0, 2.0, 3.0)).unwrap();
+        let mut document = SceneDocument::new(scene.to_string().parse().unwrap());
+        document.entities.extend([root, child]);
+        (scene, document)
+    });
+    app_with_source(partition_source(documents))
+}
+
+fn partition_source(
+    documents: impl IntoIterator<Item = (AssetId, SceneDocument)>,
+) -> RuntimeAssetSource {
+    let schemas = catalog();
+    let bytes: Vec<_> = documents
+        .into_iter()
+        .map(|(id, document)| (id, cook_flattened_scene(&document, &schemas).unwrap().bytes))
+        .collect();
+    let inputs: Vec<_> = bytes
+        .iter()
+        .map(|(id, bytes)| NpakInput::new(*id, NpakEntryKind::Scene, bytes, NpakCompression::None))
+        .collect();
+    RuntimeAssetSource::from_npak_archive(Arc::new(
+        NpakArchive::from_bytes(encode_npak(&inputs).unwrap()).unwrap(),
+    ))
+}
+
+fn app_with_source(source: RuntimeAssetSource) -> App {
+    let mut app = App::new();
+    app.add_plugins((
+        ComponentRegistryPlugin,
+        AssetPlugin,
+        ScenePlugin,
+        Spatial3dPlugin,
+        WorldPartitionPlugin,
+    ))
+    .unwrap();
+    app.set_asset_source(source).unwrap();
+    app
+}
+
+fn chunk_instance(app: &App, scene: AssetId) -> Option<SceneInstanceId> {
+    let world = app.world();
+    let instance = world.resource::<WorldPartitionState>().instance(scene)?;
+    (world.resource::<SceneManager>().state(instance) == Some(&SceneLoadState::Ready))
+        .then_some(instance)
+}
+
+fn until<T>(app: &mut App, mut ready: impl FnMut(&App) -> Option<T>) -> T {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        app.update_with_delta(Duration::ZERO).unwrap();
+        if let Some(output) = ready(app) {
+            return output;
+        }
+        assert!(Instant::now() < deadline, "partition did not settle");
+        std::thread::yield_now();
+    }
+}
+
+#[test]
+fn reentering_an_absolute_main_preserves_the_anchor_and_resident_chunk() {
+    let main = id(1).parse().unwrap();
+    let chunk = id(2).parse().unwrap();
+    let mut entry = SceneDocument::new(id(1).parse().unwrap());
+    let mut config = SceneEntity::new(id(5).parse().unwrap(), "Partition");
+    config
+        .set(&WorldPartitionGridSource {
+            cell_size: 1.0,
+            load_radius: 0.0,
+            unload_radius: 1.0,
+            cells: vec![WorldPartitionCellSource {
+                coord: IVec3::new(50_000, 0, 0),
+                scene: chunk,
+                bounds: None,
+                priority: 0,
+            }],
+            ..Default::default()
+        })
+        .unwrap();
+    let mut player = SceneEntity::new(id(6).parse().unwrap(), "Player");
+    player.parent = Some(config.id);
+    player.set(&FloatingOrigin3d).unwrap();
+    player.set(&StreamingSource3d::default()).unwrap();
+    player
+        .set(&Transform3d::from_xyz(50_000.5, 0.0, 0.0))
+        .unwrap();
+    let player_id = player.id;
+    entry.entities.extend([config, player]);
+
+    let mut app = app_with_source(partition_source([
+        (main, entry),
+        (chunk, SceneDocument::new(id(2).parse().unwrap())),
+    ]));
+    let original = switch_scene_sync(app.world_mut().unwrap(), main).unwrap();
+    let resident = until(&mut app, |app| chunk_instance(app, chunk));
+    let offset = *app.world().resource::<WorldOriginOffset3d>();
+    assert_eq!(offset.accumulated_offset, [50_000.5, 0.0, 0.0]);
+
+    enum Switch {
+        Sync,
+        Queued,
+        Preloaded,
+        Transition,
+    }
+    for method in [
+        Switch::Sync,
+        Switch::Queued,
+        Switch::Preloaded,
+        Switch::Transition,
+    ] {
+        let previous = app
+            .world()
+            .resource::<SceneManager>()
+            .main_instance()
+            .unwrap();
+        let reentry = match method {
+            Switch::Sync => switch_scene_sync(app.world_mut().unwrap(), main).unwrap(),
+            Switch::Queued => app
+                .world_mut()
+                .unwrap()
+                .resource_mut::<SceneManager>()
+                .switch_scene(main),
+            Switch::Preloaded => {
+                let preload = app
+                    .world_mut()
+                    .unwrap()
+                    .resource_mut::<SceneManager>()
+                    .preload_scene(main);
+                until(&mut app, |app| {
+                    (app.world()
+                        .resource::<SceneManager>()
+                        .preload_progress(preload)
+                        == Some(&SceneLoadProgress::Ready))
+                    .then_some(())
+                });
+                app.world_mut()
+                    .unwrap()
+                    .resource_mut::<SceneManager>()
+                    .switch_to_preloaded_scene(preload)
+                    .unwrap()
+            }
+            Switch::Transition => {
+                app.world_mut()
+                    .unwrap()
+                    .resource_mut::<SceneTransition>()
+                    .begin_transition(SceneTransitionRequest::new(
+                        main,
+                        SceneTransitionKind::Immediate,
+                    ))
+                    .unwrap();
+                until(&mut app, |app| {
+                    app.world()
+                        .resource::<SceneManager>()
+                        .main_instance()
+                        .filter(|&current| current != previous)
+                })
+            }
+        };
+        until(&mut app, |app| {
+            (app.world().resource::<SceneManager>().main_instance() == Some(reentry)).then_some(())
+        });
+        let world = app.world();
+        let manager = world.resource::<SceneManager>();
+        assert_ne!(reentry, original);
+        assert_eq!(manager.state(previous), None);
+        assert_eq!(*world.resource::<WorldOriginOffset3d>(), offset);
+        let player = manager.entities(reentry).unwrap()[&player_id];
+        assert_eq!(
+            world
+                .get::<GlobalTransform3d>(player)
+                .unwrap()
+                .translation(),
+            Vec3::ZERO
+        );
+        assert_eq!(chunk_instance(&app, chunk), Some(resident));
+    }
+}
+
+#[test]
+fn absolute_main_offsets_implicit_roots_and_keeps_descendants_local() {
+    let main = id(1).parse().unwrap();
+    let mut document = SceneDocument::new(id(1).parse().unwrap());
+    let mut group = SceneEntity::new(id(2).parse().unwrap(), "Partition");
+    group.set(&WorldPartitionGridSource::default()).unwrap();
+    let mut player = SceneEntity::new(id(3).parse().unwrap(), "Implicit spatial root");
+    player.parent = Some(group.id);
+    player.set(&FloatingOrigin3d).unwrap();
+    player.set(&StreamingSource3d::default()).unwrap();
+    let mut child = SceneEntity::new(id(4).parse().unwrap(), "Local child");
+    child.parent = Some(player.id);
+    child.set(&Transform3d::from_xyz(0.25, 0.0, 0.0)).unwrap();
+    let ids = [group.id, player.id, child.id];
+    document.entities.extend([group, player, child]);
+
+    let mut app = app_with_source(partition_source([(main, document)]));
+    let world = app.world_mut().unwrap();
+    world
+        .resource_mut::<WorldOriginOffset3d>()
+        .accumulated_offset = [500.0, 0.0, 0.0];
+    let active = switch_scene_sync(world, main).unwrap();
+    app.update_with_delta(Duration::ZERO).unwrap();
+    let world = app.world();
+    let scene = world.resource::<SceneManager>().entities(active).unwrap();
+    let [group, player, child] = ids.map(|id| scene[&id]);
+    assert!(world.get::<Transform3d>(group).is_none());
+    assert_eq!(
+        world.get::<Transform3d>(player).unwrap().translation.x,
+        -500.0
+    );
+    assert_eq!(world.get::<Transform3d>(child).unwrap().translation.x, 0.25);
+    assert_eq!(
+        world
+            .get::<GlobalTransform3d>(child)
+            .unwrap()
+            .translation()
+            .x,
+        -499.75
+    );
+}
+
+#[test]
+fn cooked_explicit_bounds_preserve_meter_scale_streaming_at_large_offsets() {
+    let main = id(1).parse().unwrap();
+    let chunk = id(2).parse().unwrap();
+    let min = [1_000_000_001.0, -1.0, -1.0];
+    let max = [1_000_000_002.0, 1.0, 1.0];
+    let bounds = WorldPartitionBounds3d::new(min, max).unwrap();
+    assert!(WorldPartitionBounds3d::new(max, min).is_none());
+    assert!(WorldPartitionBounds3d::new([f64::NAN, -1.0, -1.0], max).is_none());
+
+    let mut document = SceneDocument::new(id(1).parse().unwrap());
+    let mut config = SceneEntity::new(id(5).parse().unwrap(), "Thin partition cell");
+    config
+        .set(&WorldPartitionGridSource {
+            cells: vec![WorldPartitionCellSource {
+                coord: IVec3::ZERO,
+                scene: chunk,
+                bounds: Some(bounds),
+                priority: 0,
+            }],
+            load_radius: 0.0,
+            unload_radius: 0.25,
+            ..Default::default()
+        })
+        .unwrap();
+    let config_id = config.id;
+    document.entities.push(config);
+    let authored = document.to_ron_with(catalog().components()).unwrap();
+    let mut app = app_with_source(partition_source([
+        (main, SceneDocument::parse(&authored).unwrap()),
+        (chunk, SceneDocument::new(id(2).parse().unwrap())),
+    ]));
+    let world = app.world_mut().unwrap();
+    world
+        .resource_mut::<WorldOriginOffset3d>()
+        .accumulated_offset = [1_000_000_000.0, 0.0, 0.0];
+    let active = switch_scene_sync(world, main).unwrap();
+    let manager = world.resource::<SceneManager>();
+    let entity = manager.entities(active).unwrap()[&config_id];
+    let grid = world.get::<WorldPartitionGridSource>(entity).unwrap();
+    assert_eq!(grid.cells[0].bounds, Some(bounds));
+    assert_eq!(
+        manager.asset_lease(active).unwrap().products(),
+        [AssetProductRef::primary(main)]
+    );
+
+    let source = world
+        .spawn((
+            StreamingSource3d::default(),
+            Transform3d::from_xyz(0.5, 0.0, 0.0),
+        ))
+        .id();
+    app.update_with_delta(Duration::ZERO).unwrap();
+    assert_eq!(
+        app.world()
+            .resource::<WorldPartitionState>()
+            .preload_count(),
+        0
+    );
+
+    let move_source = |app: &mut App, x| {
+        app.world_mut()
+            .unwrap()
+            .get_mut::<Transform3d>(source)
+            .unwrap()
+            .translation
+            .x = x;
+    };
+    move_source(&mut app, 1.25);
+    let instance = until(&mut app, |app| chunk_instance(app, chunk));
+    move_source(&mut app, 2.125);
+    app.update_with_delta(Duration::ZERO).unwrap();
+    assert_eq!(chunk_instance(&app, chunk), Some(instance));
+    move_source(&mut app, 2.5);
+    until(&mut app, |app| {
+        app.world()
+            .resource::<SceneManager>()
+            .state(instance)
+            .is_none()
+            .then_some(())
+    });
+}
+
+#[test]
+fn chunk_conversion_offsets_the_first_transform_under_grouping_nodes_only() {
+    let chunk = id(1).parse().unwrap();
+    let mut document = SceneDocument::new(id(1).parse().unwrap());
+    let group = SceneEntity::new(id(30).parse().unwrap(), "Group");
+    let mut first = SceneEntity::new(id(20).parse().unwrap(), "First spatial root");
+    first.parent = Some(group.id);
+    first
+        .set(&Transform3d::from_xyz(16_777_218.0, 0.0, 0.0))
+        .unwrap();
+    let mut nested_group = SceneEntity::new(id(40).parse().unwrap(), "Nested group");
+    nested_group.parent = Some(first.id);
+    let mut child = SceneEntity::new(id(10).parse().unwrap(), "Local child");
+    child.parent = Some(nested_group.id);
+    child.set(&Transform3d::from_xyz(0.25, 0.0, 0.0)).unwrap();
+    let mut second = SceneEntity::new(id(31).parse().unwrap(), "Second spatial root");
+    second.parent = Some(group.id);
+    second
+        .set(&Transform3d::from_xyz(16_777_216.0, 0.0, 0.0))
+        .unwrap();
+    let ids = [group.id, nested_group.id, first.id, child.id, second.id];
+    document
+        .entities
+        .extend([group, first, nested_group, child, second]);
+    let mut app = app_with_source(partition_source([(chunk, document)]));
+    let world = app.world_mut().unwrap();
+    world
+        .resource_mut::<WorldOriginOffset3d>()
+        .accumulated_offset = [16_777_217.0, 0.0, 0.0];
+    world.insert_resource(WorldPartitionGrid {
+        cell_size: 1.0,
+        cells: vec![WorldPartitionCell {
+            coord: [16_777_217, 0, 0],
+            scene: chunk,
+            bounds: None,
+            priority: 0,
+        }],
+        ..Default::default()
+    });
+    world.spawn(StreamingSource3d::default());
+    let instance = until(&mut app, |app| chunk_instance(app, chunk));
+    let world = app.world();
+    let entities = world.resource::<SceneManager>().entities(instance).unwrap();
+    let [group, nested_group, first, child, second] = ids.map(|id| entities[&id]);
+    assert!(world.get::<Transform3d>(group).is_none());
+    assert!(world.get::<Transform3d>(nested_group).is_none());
+    for (entity, local, global) in [(first, 1.0, 1.0), (child, 0.25, 1.25), (second, -1.0, -1.0)] {
+        assert_eq!(
+            world.get::<Transform3d>(entity).unwrap().translation.x,
+            local
+        );
+        assert_eq!(
+            world
+                .get::<GlobalTransform3d>(entity)
+                .unwrap()
+                .translation()
+                .x,
+            global
+        );
+    }
+}
+
+#[test]
+fn spatial_partition_preloads_limits_activation_and_unloads_with_hysteresis() {
+    let scenes: [AssetId; 3] = [1, 2, 3].map(|number| id(number).parse().unwrap());
+    let mut app = partition_app(scenes);
+    let world = app.world_mut().unwrap();
+    world.insert_resource(WorldPartitionGrid {
+        cell_size: 10.0,
+        load_radius: 2.0,
+        unload_radius: 4.0,
+        max_concurrent_preloads: 2,
+        max_activations_per_frame: 1,
+        cells: [1, 0]
+            .map(|i| WorldPartitionCell {
+                coord: [5000, 0, 0],
+                scene: scenes[i],
+                bounds: None,
+                priority: i as i32,
+            })
+            .to_vec(),
+    });
+    let anchor = world
+        .spawn((FloatingOrigin3d, Transform3d::from_xyz(25_000.0, 0.0, 0.0)))
+        .id();
+    let source = world
+        .spawn((
+            StreamingSource3d::default(),
+            Transform3d::from_xyz(50_001.0, 0.0, 0.0),
+        ))
+        .id();
+    world.spawn((
+        StreamingVolume3d {
+            shape: StreamingVolumeShape3d::Sphere { radius: 4.0 },
+            exit_margin: 2.0,
+            scenes: vec![scenes[2]],
+        },
+        Transform3d::from_xyz(50_000.0, 0.0, 0.0),
+    ));
+    let ready = |app: &App, scene| {
+        let world = app.world();
+        let instance = world.resource::<WorldPartitionState>().instance(scene)?;
+        (world.resource::<SceneManager>().state(instance) == Some(&SceneLoadState::Ready))
+            .then_some(instance)
+    };
+    let tick = |app: &mut App| app.update_with_delta(Duration::ZERO).unwrap();
+    tick(&mut app);
+    assert_eq!(
+        app.world()
+            .resource::<WorldOriginOffset3d>()
+            .accumulated_offset,
+        [25_000.0, 0.0, 0.0]
+    );
+    assert_eq!(
+        app.world()
+            .resource::<WorldPartitionState>()
+            .preload_count(),
+        2
+    );
+    assert!(scenes.iter().all(|&scene| ready(&app, scene).is_none()));
+    app.world_mut()
+        .unwrap()
+        .get_mut::<Transform3d>(anchor)
+        .unwrap()
+        .translation
+        .x = 25_000.0;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut active = [None; 3];
+    while active.iter().any(Option::is_none) {
+        tick(&mut app);
+        let next = scenes.map(|scene| ready(&app, scene));
+        assert!(
+            app.world()
+                .resource::<WorldPartitionState>()
+                .preload_count()
+                <= 2
+        );
+        assert!(
+            next.iter()
+                .zip(active)
+                .filter(|(new, old)| new.is_some() && old.is_none())
+                .count()
+                <= 1
+        );
+        active = next;
+        assert!(Instant::now() < deadline, "chunks did not activate");
+        std::thread::yield_now();
+    }
+    let instances = active.map(Option::unwrap);
+    let world = app.world();
+    assert_eq!(
+        world.resource::<WorldOriginOffset3d>().accumulated_offset,
+        [50_000.0, 0.0, 0.0]
+    );
+    let manager = world.resource::<SceneManager>();
+    let entities: Vec<_> = instances
+        .iter()
+        .flat_map(|instance| manager.entities(*instance).unwrap().values().copied())
+        .collect();
+    for pair in entities.chunks_exact(2) {
+        let root = world
+            .get::<GlobalTransform3d>(pair[0])
+            .unwrap()
+            .translation();
+        let child = world
+            .get::<GlobalTransform3d>(pair[1])
+            .unwrap()
+            .translation();
+        assert_eq!(root, Vec3::new(0.5, 1.0, 0.0));
+        assert_eq!(child, Vec3::new(1.5, 3.0, 3.0));
+    }
+    for x in [3.9, 4.1, 3.95, 5.9, -1.9, -2.1, -1.95, -3.9] {
+        app.world_mut()
+            .unwrap()
+            .get_mut::<Transform3d>(source)
+            .unwrap()
+            .translation
+            .x = x;
+        tick(&mut app);
+        assert_eq!(scenes.map(|scene| ready(&app, scene)), active);
+    }
+    app.world_mut()
+        .unwrap()
+        .get_mut::<Transform3d>(source)
+        .unwrap()
+        .translation
+        .x = -6.25;
+    tick(&mut app);
+    tick(&mut app);
+    let world = app.world_mut().unwrap();
+    assert_eq!(world.query::<&SceneMember>().iter(world).count(), 0);
+    assert!(
+        entities
+            .into_iter()
+            .all(|entity| world.get_entity(entity).is_err())
+    );
+    assert!(
+        instances
+            .into_iter()
+            .all(|instance| world.resource::<SceneManager>().state(instance).is_none())
+    );
+}
+
+#[test]
+fn partition_rolls_back_a_chunk_invalidated_during_commit_and_can_retry() {
+    use nara_ecs::{Messages, Resource};
+    use nara_scene::SceneEvent;
+
+    #[derive(Resource)]
+    struct RejectChunk(bool);
+
+    let scene = id(1).parse::<AssetId>().unwrap();
+    let mut app = partition_app([scene]);
+    let world = app.world_mut().unwrap();
+    world.insert_resource(RejectChunk(true));
+    world
+        .register_component_hooks::<SceneMember>()
+        .on_add(|mut world, context| {
+            if world
+                .get_resource::<RejectChunk>()
+                .is_some_and(|flag| flag.0)
+            {
+                world
+                    .commands()
+                    .entity(context.entity)
+                    .remove::<Transform3d>();
+            }
+        });
+    world.spawn(WorldPartitionGridSource {
+        cells: vec![WorldPartitionCellSource {
+            coord: IVec3::new(5000, 0, 0),
+            scene,
+            bounds: None,
+            priority: 0,
+        }],
+        cell_size: 10.0,
+        load_radius: 2.0,
+        unload_radius: 4.0,
+        ..Default::default()
+    });
+    world.spawn((FloatingOrigin3d, Transform3d::from_xyz(50_000.0, 0.0, 0.0)));
+    world.spawn((
+        StreamingSource3d::default(),
+        Transform3d::from_xyz(50_001.0, 0.0, 0.0),
+    ));
+    let mut events = world
+        .resource::<Messages<SceneEvent>>()
+        .get_cursor_current();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let failed = loop {
+        app.update_with_delta(Duration::ZERO).unwrap();
+        if let Some(instance) = events
+            .read(app.world().resource::<Messages<SceneEvent>>())
+            .find_map(|event| match *event {
+                SceneEvent::Failed {
+                    instance, scene_id, ..
+                } if scene_id == scene => Some(instance),
+                _ => None,
+            })
+        {
+            break instance;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "partition activation did not fail"
+        );
+        std::thread::yield_now();
+    };
+    let world = app.world_mut().unwrap();
+    assert_eq!(world.query::<&SceneMember>().iter(world).count(), 0);
+    assert!(world.resource::<SceneManager>().entities(failed).is_none());
+    app.update_with_delta(Duration::ZERO).unwrap();
+    assert_eq!(
+        app.world()
+            .resource::<WorldPartitionState>()
+            .preload_count(),
+        0
+    );
+
+    app.world_mut().unwrap().resource_mut::<RejectChunk>().0 = false;
+    let recovered = until(&mut app, |app| chunk_instance(app, scene));
+    assert_ne!(recovered, failed);
+    let manager = app.world().resource::<SceneManager>();
+    assert!(manager.state(failed).is_none());
+    assert_eq!(manager.entities(recovered).unwrap().len(), 2);
+}
+
+#[test]
+fn failed_chunk_requeues_on_remount_before_its_backoff_expires() {
+    let missing = id(1).parse().unwrap();
+    let placeholder = id(2).parse().unwrap();
+    let mut app = partition_app([placeholder]);
+    let world = app.world_mut().unwrap();
+    world.insert_resource(WorldPartitionGrid {
+        cells: vec![WorldPartitionCell {
+            coord: [0; 3],
+            scene: missing,
+            bounds: None,
+            priority: 0,
+        }],
+        ..Default::default()
+    });
+    world.spawn(StreamingSource3d::default());
+    app.update_with_delta(Duration::ZERO).unwrap();
+    assert_eq!(
+        app.world()
+            .resource::<WorldPartitionState>()
+            .preload_count(),
+        1
+    );
+    until(&mut app, |app| {
+        (app.world()
+            .resource::<WorldPartitionState>()
+            .preload_count()
+            == 0)
+            .then_some(())
+    });
+    app.set_asset_source(partition_source([(
+        missing,
+        SceneDocument::new(id(1).parse().unwrap()),
+    )]))
+    .unwrap();
+    app.update_with_delta(Duration::ZERO).unwrap();
+    assert_eq!(
+        app.world()
+            .resource::<WorldPartitionState>()
+            .preload_count(),
+        1
+    );
+    until(&mut app, |app| chunk_instance(app, missing));
+}

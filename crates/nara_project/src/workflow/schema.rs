@@ -3,6 +3,7 @@ use std::{
     io::{self, Read},
     path::{Path, PathBuf},
     process::ExitStatus,
+    sync::OnceLock,
 };
 
 use nara_core::vfs::write_atomic;
@@ -35,18 +36,34 @@ pub fn builtin_subsystem_schemas() -> Result<Vec<ComponentSchema>, ComponentCode
 pub(super) fn scene_schemas(
     project: &ComponentSchemaCatalog,
 ) -> Result<Vec<ComponentSchema>, ComponentCodecError> {
-    let mut builtin = nara_scene::authoring::builtin_component_schemas()?;
-    builtin.extend(builtin_subsystem_schemas()?);
-    let builtin = ComponentSchemaCatalog::from_components(builtin)
-        .map_err(|error| ComponentCodecError::Message(error.to_string()))?;
-    let mut schemas = builtin.components().to_vec();
+    Ok(scene_schema_refs(project)?.into_iter().cloned().collect())
+}
+
+pub(super) fn builtin_scene_catalog() -> Result<&'static ComponentSchemaCatalog, ComponentCodecError>
+{
+    static BUILTIN: OnceLock<Result<ComponentSchemaCatalog, ComponentCodecError>> = OnceLock::new();
+
+    BUILTIN
+        .get_or_init(|| {
+            let mut schemas = nara_scene::authoring::builtin_component_schemas()?;
+            schemas.extend(builtin_subsystem_schemas()?);
+            ComponentSchemaCatalog::from_components(schemas)
+                .map_err(|error| ComponentCodecError::Message(error.to_string()))
+        })
+        .as_ref()
+        .map_err(Clone::clone)
+}
+
+pub(super) fn scene_schema_refs(
+    project: &ComponentSchemaCatalog,
+) -> Result<Vec<&ComponentSchema>, ComponentCodecError> {
+    let builtin = builtin_scene_catalog()?.components();
+    let mut schemas = Vec::with_capacity(builtin.len() + project.components().len());
+    schemas.extend(builtin);
     for schema in project.components() {
-        match builtin
-            .components()
-            .binary_search_by(|internal| internal.id().cmp(schema.id()))
-        {
+        match builtin.binary_search_by(|internal| internal.id().cmp(schema.id())) {
             Ok(index) => {
-                let internal = &builtin.components()[index];
+                let internal = &builtin[index];
                 let compatible = internal == schema
                     || (schema.authoring_initial_value().is_none()
                         && internal.authoring_initial_value().is_some_and(|initial| {
@@ -58,7 +75,7 @@ pub(super) fn scene_schemas(
                     return Err(ComponentCodecError::Message(error.to_string()));
                 }
             }
-            Err(_) => schemas.push(schema.clone()),
+            Err(_) => schemas.push(schema),
         }
     }
     Ok(schemas)

@@ -1,4 +1,4 @@
-use std::path::Path;
+use std::{borrow::Cow, fmt::Display, path::Path};
 
 use nara_asset::{AssetProductRef, PREFAB_IMPORTER, SCENE_IMPORTER};
 use nara_core::{AssetId, DocumentId, EntityUuid};
@@ -9,7 +9,7 @@ use nara_scene::authoring::{
 };
 use serde::Serialize;
 
-use crate::workflow::schema::scene_schemas;
+use crate::workflow::schema::{builtin_scene_catalog, scene_schema_refs};
 
 use super::{
     Diagnostic, INSPECT_SCHEMA_VERSION, IndexedAsset, InspectError, Inspection, cached_schema,
@@ -120,14 +120,20 @@ pub fn inspect_scene(project_dir: &Path, target: &str) -> Result<SceneInspection
 pub(super) fn inspection_catalog(
     project_dir: &Path,
     diagnostics: &mut Vec<Diagnostic>,
-) -> Result<ComponentSchemaCatalog, InspectError> {
+) -> Result<Cow<'static, ComponentSchemaCatalog>, InspectError> {
     let cached = cached_schema(project_dir, diagnostics).unwrap_or_default();
-    scene_schemas(&cached)
-        .map_err(|error| error.to_string())
-        .and_then(|schemas| {
-            ComponentSchemaCatalog::from_components(schemas).map_err(|error| error.to_string())
-        })
-        .map_err(|error| Diagnostic::error("nara.scene.expansion_schema", "schema", error).into())
+    let builtin = builtin_scene_catalog().map_err(schema_expansion_error)?;
+    let schemas = scene_schema_refs(&cached).map_err(schema_expansion_error)?;
+    if schemas.len() == builtin.components().len() {
+        return Ok(Cow::Borrowed(builtin));
+    }
+    ComponentSchemaCatalog::from_components(schemas.into_iter().cloned())
+        .map(Cow::Owned)
+        .map_err(schema_expansion_error)
+}
+
+pub(super) fn schema_expansion_error(error: impl Display) -> InspectError {
+    Diagnostic::error("nara.scene.expansion_schema", "schema", error.to_string()).into()
 }
 
 pub(super) fn read_scene_document(

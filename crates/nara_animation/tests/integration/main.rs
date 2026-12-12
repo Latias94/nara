@@ -1,0 +1,20 @@
+#[cfg(feature = "runtime")]
+mod animation_blending;
+#[cfg(feature = "runtime")]
+mod animation_graph;
+#[cfg(all(feature = "authoring", feature = "cooked"))]
+mod animation_graph_source;
+#[cfg(feature = "runtime")]
+mod animation_player;
+#[cfg(all(feature = "runtime", feature = "cook"))]
+mod animation_runtime;
+#[cfg(all(feature = "runtime", feature = "cook"))]
+mod animation_transactions;
+#[cfg(any(feature = "authoring", feature = "cooked"))]
+mod property_animation_clip;
+#[cfg(all(feature = "runtime", feature = "cook"))]
+mod runtime_prefab;
+#[cfg(any(feature = "authoring", feature = "cooked"))]
+mod timeline;
+#[cfg(feature = "runtime")]
+mod world_origin;
