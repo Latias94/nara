@@ -13,17 +13,14 @@ use nara::{
     core::{Affine3A, Vec4},
     ecs::{DetectChangesMut, IntoScheduleConfigs, Without},
     prelude::*,
-    render_wgpu::{
-        BloomSettings, PostProcessSettings,
-        post_process::{BloomMode, HdrSettings, ToneMapping},
-    },
+    render_wgpu::{BloomSettings, PostProcessSettings, post_process::BloomMode},
     render3d::{geometry, vfx::VfxSimulationSet},
     world3d::{
-        FoliageField3d, GeneratedTreeLods, Heightfield3dAsset, HeightfieldError, InteractorShape3d,
+        FoliageField3d, Heightfield3dAsset, HeightfieldError, InteractorShape3d,
         OceanSpectrumConfig, ProceduralTree3d, Terrain3d, TerrainCollider3d, TerrainLayer3d,
-        TreeGenerationError, TreeParams, TreePreset, VolumetricClouds3d, VolumetricGodrays3d,
-        Water3d, WaterFloater3d, WaterWaveModel, WorldInteractor3d, WorldInteractorState3d,
-        interactors::extract_world_interactors,
+        TreeGenerationError, TreeParams, TreePreset, TreeSpawnOptions, VolumetricClouds3d,
+        VolumetricGodrays3d, Water3d, WaterFloater3d, WaterWaveModel, WorldInteractor3d,
+        WorldInteractorState3d, interactors::extract_world_interactors,
     },
 };
 
@@ -219,12 +216,9 @@ pub fn setup(
         softness: 1.35,
         ..Default::default()
     })?
-    .insert_resource(HdrSettings {
-        tone_mapping: ToneMapping::AgX,
-        bloom: BloomMode::MipChain,
-    })?
     .insert_resource(PostProcessSettings {
         bloom: Some(BloomSettings {
+            mode: BloomMode::MipChain,
             threshold: 1.5,
             intensity: 0.14,
             radius: 6.0,
@@ -656,7 +650,7 @@ const GROVES: [(TreePreset, u64, Vec2, Vec2); 5] = [
     ),
 ];
 
-fn generate_tree(preset: TreePreset, seed: u64) -> Result<GeneratedTreeLods, TreeGenerationError> {
+fn generate_tree(preset: TreePreset, seed: u64) -> Result<ProceduralTree3d, TreeGenerationError> {
     let mut params = TreeParams::from_preset(preset, seed);
     params.canopy_density = 1.0;
     match preset {
@@ -681,7 +675,7 @@ fn generate_tree(preset: TreePreset, seed: u64) -> Result<GeneratedTreeLods, Tre
             params.leaf_cluster_size = 1.26;
         }
     }
-    ProceduralTree3d::generate(&params)
+    ProceduralTree3d::new(&params)
 }
 
 pub fn export_tree() -> DemoResult<Vec<u8>> {
@@ -693,15 +687,8 @@ fn spawn_trees(world: &mut World, field: &Heightfield3dAsset) -> DemoResult {
     const TREES_PER_GROVE: usize = 10;
     let mut occupied: Vec<Vec2> = Vec::with_capacity(GROVES.len() * TREES_PER_GROVE);
     for (preset, seed, center, radius) in GROVES {
-        let lods = generate_tree(preset, seed)?;
-        world.resource_scope(|world, mut server: nara::ecs::Mut<AssetServer>| {
-            world.resource_scope(|world, mut meshes: nara::ecs::Mut<Assets<MeshAsset>>| {
-                let mut images = world.resource_mut::<Assets<ImageAsset>>();
-                lods.register_lod_assets(&mut server, &mut meshes, &mut images)
-            })
-        })?;
-        let (bark, canopy) = lods.to_lod_groups([0.073, 0.032, 0.0])?;
-        let (bark_wind, canopy_wind) = lods.wind_sway_materials()?;
+        let tree = generate_tree(preset, seed)?;
+        let assets = tree.prepare(world)?;
         let mut rng = DeterministicRng::from_seed(seed);
         let start_count = occupied.len();
         for _ in 0..750 {
@@ -732,28 +719,20 @@ fn spawn_trees(world: &mut World, field: &Heightfield3dAsset) -> DemoResult {
                 rotation: Quat::from_rotation_y(rng.range_f32(0.0, TAU)),
                 scale: Vec3::splat(rng.range_f32(0.80, 1.12)),
             };
-            let wind = lods.wind_sway_instance(
-                rng.range_f32(0.0, TAU),
-                rng.range_f32(0.25, 0.64),
-                rng.range_f32(0.055, 0.14),
-            );
-            let tree = world.spawn((Name::new(format!("{preset:?}")), pose)).id();
-            world.spawn((
-                ChildOf(tree),
-                Mesh3d(Arc::clone(&lods.bark()[0])),
-                lods.bark_material.clone(),
-                bark.clone(),
-                bark_wind.clone(),
-                wind,
-            ));
-            world.spawn((
-                ChildOf(tree),
-                Mesh3d(Arc::clone(&lods.canopy()[0])),
-                lods.canopy_material.clone(),
-                canopy.clone(),
-                canopy_wind.clone(),
-                wind,
-            ));
+            let instance = assets.spawn(
+                world,
+                pose,
+                TreeSpawnOptions {
+                    wind_phase: Some(rng.range_f32(0.0, TAU)),
+                    wind_amplitude: Some(rng.range_f32(0.25, 0.64)),
+                    wind_flutter: Some(rng.range_f32(0.055, 0.14)),
+                    lod_coverages: Some([0.073, 0.032, 0.0]),
+                    ..Default::default()
+                },
+            )?;
+            world
+                .entity_mut(instance.root)
+                .insert(Name::new(format!("{preset:?}")));
         }
         if occupied.len() - start_count != TREES_PER_GROVE {
             return Err(format!(

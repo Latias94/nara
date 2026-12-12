@@ -19,8 +19,8 @@ fn fs_clear_color() -> @location(0) vec4f {
 }
 
 @fragment
-fn fs_clear_outline() -> @location(0) f32 {
-    return 0.0;
+fn fs_clear_outline() -> @location(0) vec4f {
+    return vec4f(0.0);
 }
 
 @fragment

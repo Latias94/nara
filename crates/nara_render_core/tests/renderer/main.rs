@@ -36,6 +36,8 @@ use std::sync::Arc;
 const EDITOR_PASS: PassId = PassId("test.editor");
 
 mod batch;
+#[cfg(all(feature = "image-runtime", feature = "render-prepare"))]
+mod image;
 mod post_process;
 
 #[test]
@@ -645,7 +647,6 @@ fn view_pass_cannot_replace_scene_color_in_hdr_or_direct_rendering() {
         if hdr {
             world.insert_resource(HdrSettings {
                 tone_mapping: ToneMapping::Aces,
-                ..Default::default()
             });
         }
         let input = RenderInput::capture(&world, packet.clone());

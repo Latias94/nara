@@ -193,6 +193,18 @@ impl CameraRig2d {
     }
 
     #[must_use]
+    pub const fn with_deadzone(mut self, size: Vec2) -> Self {
+        self.deadzone = size;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_pixel_snap(mut self, world_units_per_pixel: f32) -> Self {
+        self.pixel_snap = Some(world_units_per_pixel);
+        self
+    }
+
+    #[must_use]
     pub const fn with_look_ahead(mut self, seconds: Vec2) -> Self {
         self.look_ahead = seconds;
         self

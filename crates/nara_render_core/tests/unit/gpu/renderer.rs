@@ -1,7 +1,7 @@
 use super::*;
 use crate::{
     Extent2d, ExtractedViews, RenderFrameTarget, RenderImage2d, RenderImagePacket, RenderTarget,
-    RenderTargetDependency,
+    RenderTargetDependency, gpu::post_process::BloomMode,
 };
 
 #[test]
@@ -375,6 +375,7 @@ fn offscreen_bloom_pool_reuses_separate_4k_and_5k_working_sets() {
         let mut world = World::new();
         world.insert_resource(PostProcessSettings {
             bloom: Some(BloomSettings {
+                mode: BloomMode::Classic,
                 threshold: 0.25,
                 intensity: 1.0,
                 radius: 8.0,

@@ -551,12 +551,9 @@ impl RenderViewPass for ToonCustomPipeline {
             return Ok(());
         };
         let view_proj = mapping3d.world_to_clip_matrix();
-        let eye = view
-            .viewport_to_ray(Vec2::new(
-                view.viewport.physical_x as f32 + view.viewport.physical_width as f32 * 0.5,
-                view.viewport.physical_y as f32 + view.viewport.physical_height as f32 * 0.5,
-            ))
-            .map_or(Vec3::new(0.0, 4.0, 10.0), |ray| ray.origin());
+        let eye = mapping3d
+            .camera_world_position()
+            .unwrap_or(Vec3::new(0.0, 4.0, 10.0));
         let normal_m3 = mapping3d
             .world_to_view_normal_matrix()
             .unwrap_or(Mat3::IDENTITY);

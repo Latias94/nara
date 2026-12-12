@@ -286,7 +286,7 @@ fn wireframe_draws_deformed_edges_and_preserves_outline_and_view_depth() {
         Mesh3d(Arc::new(deformed)),
         SkinnedMesh::new(vec![Mat4::from_translation(Vec3::X * 2.7)]).unwrap(),
         MorphWeights3d { weights: vec![1.0] },
-        Outline3d::VISIBLE,
+        Outline3d::VISIBLE.with_color(Color::rgb(1.0, 0.0, 0.0)),
     ));
     let occluder_mesh = mesh(
         vec![
@@ -336,7 +336,7 @@ fn wireframe_draws_deformed_edges_and_preserves_outline_and_view_depth() {
         .register_post_process(
             PassId("test.shading_outline"),
             PostProcessStage::AfterToneMapping,
-            SelectionOutline::from_view_mask(Color::rgb(1.0, 0.0, 0.0), Outline3d::MASK_LABEL),
+            SelectionOutline::from_3d_mask(Outline3d::MASK_LABEL),
         )
         .unwrap();
     let extent = probe.image.extent();

@@ -1,10 +1,11 @@
 use nara_core::Vec2;
 
-use super::{Mesh2dAsset, Mesh2dError, Mesh2dVertex, validate_counts};
+use super::{Mesh2dAsset, Mesh2dColor, Mesh2dError, Mesh2dVertex, validate_counts};
 
 impl Mesh2dAsset {
     /// Creates a centered quad with top-left texture origin.
-    pub fn quad(size: Vec2, color: [f32; 4]) -> Result<Self, Mesh2dError> {
+    pub fn quad(size: Vec2, color: impl Into<Mesh2dColor>) -> Result<Self, Mesh2dError> {
+        let Mesh2dColor(color) = color.into();
         let half = size * 0.5;
         if !half.is_finite() || half.min_element() <= 0.0 {
             return Err(Mesh2dError::InvalidGeometry(
@@ -30,7 +31,11 @@ impl Mesh2dAsset {
     }
 
     /// Triangulates a strictly convex perimeter in either winding. UVs span its local bounds.
-    pub fn convex_polygon(points: &[Vec2], color: [f32; 4]) -> Result<Self, Mesh2dError> {
+    pub fn convex_polygon(
+        points: &[Vec2],
+        color: impl Into<Mesh2dColor>,
+    ) -> Result<Self, Mesh2dError> {
+        let Mesh2dColor(color) = color.into();
         let count = points.len();
         if count < 3 || !points.iter().all(|point| point.is_finite()) {
             return Err(Mesh2dError::InvalidGeometry(
@@ -94,8 +99,9 @@ impl Mesh2dAsset {
         inner_radius: f32,
         outer_radius: f32,
         segments: usize,
-        color: [f32; 4],
+        color: impl Into<Mesh2dColor>,
     ) -> Result<Self, Mesh2dError> {
+        let Mesh2dColor(color) = color.into();
         if !inner_radius.is_finite()
             || !outer_radius.is_finite()
             || inner_radius <= 0.0
@@ -139,8 +145,9 @@ impl Mesh2dAsset {
         points: &[Vec2],
         width: f32,
         closed: bool,
-        color: [f32; 4],
+        color: impl Into<Mesh2dColor>,
     ) -> Result<Self, Mesh2dError> {
+        let Mesh2dColor(color) = color.into();
         if !width.is_finite()
             || width <= 0.0
             || points.len() < 2 + usize::from(closed)

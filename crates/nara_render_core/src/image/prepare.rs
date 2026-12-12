@@ -6,7 +6,7 @@ use std::{
 use crate::{
     RenderResourceContentHash, RenderResourceKey, RenderResourceKind, RenderResourceSnapshot,
 };
-use nara_asset::{AssetSlotRevision, AssetStates, AssetVersion, Assets, Handle};
+use nara_asset::{AssetSlotRevision, AssetState, AssetStates, AssetVersion, Assets, Handle};
 
 use crate::image::{ImageAsset, ImageColorSpace, ImageContentHash, ImageExtent, ImageFormat};
 
@@ -90,7 +90,7 @@ pub struct PreparedImageSnapshot {
 }
 
 impl PreparedImageSnapshot {
-    /// Captures a code-first image directly from its typed store and usable load state.
+    /// Captures a resident image, respecting any tracked load state.
     ///
     /// A managed catalog is not required. The returned value retains the exact stored pixels;
     /// later slot replacement cannot change an already captured render packet.
@@ -100,11 +100,10 @@ impl PreparedImageSnapshot {
         images: &Assets<ImageAsset>,
         states: &AssetStates,
     ) -> Option<Self> {
-        let version = states.state(handle.id())?.usable_version()?;
         let image = images.get(handle)?;
         Some(Self::from_image(
             handle,
-            version,
+            resident_image_version(states, handle)?,
             images.slot_revision(handle),
             image,
         ))
@@ -136,6 +135,15 @@ impl PreparedImageSnapshot {
     pub const fn resource(&self) -> &PreparedImageResource {
         &self.resource
     }
+}
+
+fn resident_image_version(
+    states: &AssetStates,
+    handle: Handle<ImageAsset>,
+) -> Option<AssetVersion> {
+    states
+        .state(handle.id())
+        .map_or(Some(AssetVersion::ZERO), AssetState::usable_version)
 }
 
 /// Image-owned prepared values. Each entry retains its identity and pixels together.

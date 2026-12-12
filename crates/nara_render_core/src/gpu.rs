@@ -90,7 +90,8 @@ pub use pass::{
 };
 pub use pipeline_cache::PersistentPipelineCache;
 pub use post_process::{
-    BloomSettings, ColorGrading, CustomPostProcess, Fxaa, LutDomain, PostProcessPass,
+    BloomSettings, ColorGrading, ColorGradingLut, ColorGradingSettings, CustomPostProcess,
+    CustomPostProcessError, Fxaa, FxaaSettings, LutDomain, OutlineSettings3d, PostProcessPass,
     PostProcessSettings, PostProcessStage, PostProcessViewScope, ScreenFadeSettings,
     SelectionOutline, Vignette, VignetteSettings,
 };

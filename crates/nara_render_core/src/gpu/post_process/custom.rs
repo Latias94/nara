@@ -2,7 +2,9 @@ mod scene;
 
 use std::{cell::RefCell, sync::Arc};
 
-use nara_asset::{AssetSlotRevision, Assets, Handle, image::SamplerDescriptor};
+use nara_asset::{
+    AddAssetError, AssetSlotRevision, Assets, Handle, add_asset, image::SamplerDescriptor,
+};
 use nara_ecs::World;
 
 use crate::{
@@ -13,8 +15,8 @@ use crate::{
     },
     material::{MaterialDeclarationError, MaterialParameterLayout, MaterialParameters},
     shader::{
-        PostProcessSceneInputs, PostProcessSceneTexture, PostProcessShaderAsset,
-        ShaderAssetFailure, builtin,
+        PostProcessSceneInputs, PostProcessShaderAsset, PostProcessShaderError, ShaderAssetFailure,
+        builtin,
     },
 };
 
@@ -23,7 +25,7 @@ use super::{
     effects::{TargetFilter, accepts_target, target_filter_method, view_scope_methods},
     pipeline::{BindingCache, bind_group, binding, buffer_layout, create_fullscreen_pipeline},
 };
-use scene::{SceneBindings, SceneInputs};
+use scene::SceneBindings;
 
 #[cfg(target_family = "wasm")]
 use crate::gpu::work::ValidationRedraw;
@@ -41,8 +43,8 @@ const PIPELINE_GRACE_FRAMES: u64 = 3;
 /// shader is ready. A pending or rejected replacement keeps the last validated effect active
 /// while the shader asset remains resident.
 ///
-/// All bindings are fragment-only in group 0. Declare the same optional scene inputs in the
-/// shader and on this pass. Scene inputs scope the effect to 3D views, intersected with any
+/// All bindings are fragment-only in group 0. The pass reflects scene inputs from the active
+/// shader. Scene inputs scope the effect to 3D views, intersected with any
 /// explicit view selection. Register at `AfterView` to read each view's own attachment versions.
 /// Later stages read the latest target-wide attachments. Texture coordinates are in scene raster
 /// pixels, including the viewport offset. Enable camera motion vectors to supply velocity.
@@ -55,7 +57,7 @@ const PIPELINE_GRACE_FRAMES: u64 = 3;
 /// | 3 | `texture_depth_2d` | Resolved reverse-Z depth, zero for background |
 /// | 4 | `texture_2d<f32>` | Signed view-space shading normals and coverage in alpha |
 /// | 5 | `texture_2d<f32>` | Unjittered current minus previous viewport UV in XY |
-/// | 6 | `var<uniform>` | Optional 128-byte view struct below |
+/// | 6 | `var<uniform>` | Optional 128-byte view struct (`nara::post::PostProcessView` in WESL) |
 ///
 /// ```wgsl
 /// struct PostProcessView {
@@ -77,10 +79,21 @@ pub struct CustomPostProcess {
     shader: Handle<PostProcessShaderAsset>,
     filter: Option<Box<TargetFilter>>,
     scope: PostProcessViewScope,
-    scene: SceneInputs,
     parameters: Option<Parameters>,
     state: RefCell<CustomState>,
     frame: u64,
+}
+
+/// Failure to create a code-first post-process effect.
+#[derive(Debug, thiserror::Error)]
+pub enum CustomPostProcessError {
+    #[error("post-process shader '{name}' is invalid: {source}")]
+    Shader {
+        name: String,
+        source: PostProcessShaderError,
+    },
+    #[error(transparent)]
+    Asset(#[from] AddAssetError),
 }
 
 impl CustomPostProcess {
@@ -91,48 +104,38 @@ impl CustomPostProcess {
             shader,
             filter: None,
             scope: PostProcessViewScope::Target,
-            scene: SceneInputs::default(),
             parameters: None,
             state: RefCell::default(),
             frame: 0,
         }
     }
 
+    /// Validates a WGSL effect and registers it as a resident shader in an `AssetPlugin` world.
+    pub fn from_wgsl(
+        world: &mut World,
+        name: &str,
+        source: impl Into<String>,
+    ) -> Result<Self, CustomPostProcessError> {
+        let shader = PostProcessShaderAsset::from_wgsl(source).map_err(|source| {
+            CustomPostProcessError::Shader {
+                name: name.to_owned(),
+                source,
+            }
+        })?;
+        Ok(Self::from_shader(world, shader)?)
+    }
+
+    /// Registers a validated code-first shader in an `AssetPlugin` world.
+    pub fn from_shader(
+        world: &mut World,
+        shader: PostProcessShaderAsset,
+    ) -> Result<Self, AddAssetError> {
+        Ok(Self::new(add_asset(world, shader)?))
+    }
+
     target_filter_method!();
 
     view_scope_methods!("Restricts the output to selected world viewports.");
-
-    /// Binds the resolved 3D depth texture at binding 3.
-    #[must_use]
-    pub fn with_depth(self) -> Self {
-        self.with_scene_texture(PostProcessSceneTexture::Depth)
-    }
-
-    /// Binds the 3D view-space shading-normal texture at binding 4.
-    #[must_use]
-    pub fn with_normals(self) -> Self {
-        self.with_scene_texture(PostProcessSceneTexture::Normals)
-    }
-
-    /// Binds the 3D motion-vector texture at binding 5 when the camera produces it.
-    #[must_use]
-    pub fn with_velocity(self) -> Self {
-        self.with_scene_texture(PostProcessSceneTexture::Velocity)
-    }
-
-    /// Binds the active 3D view's camera and scene metadata at binding 6.
-    #[must_use]
-    pub fn with_view_uniform(mut self) -> Self {
-        self.scene.inputs.view_uniform = true;
-        *self.state.get_mut() = CustomState::default();
-        self
-    }
-
-    fn with_scene_texture(mut self, texture: PostProcessSceneTexture) -> Self {
-        self.scene.enable_texture(texture);
-        *self.state.get_mut() = CustomState::default();
-        self
-    }
 
     /// Supplies a value whose encase layout must match the shader's binding 2 struct.
     pub fn with_parameters(
@@ -203,7 +206,8 @@ impl CustomPostProcess {
         shader: &PostProcessShaderAsset,
         device: &wgpu::Device,
     ) -> Result<(), WgpuRenderError> {
-        self.scene.validate(shader.scene_inputs(), device)?;
+        let inputs = shader.scene_inputs();
+        scene::validate(inputs, device)?;
         let expected = shader.parameter_layout();
         let provided = self
             .parameters
@@ -233,8 +237,7 @@ impl CustomPostProcess {
             let limits = device.limits();
             if u64::from(layout.byte_size()) > limits.max_uniform_buffer_binding_size
                 || limits.max_bindings_per_bind_group <= 2
-                || limits.max_uniform_buffers_per_shader_stage
-                    <= u32::from(self.scene.inputs.view_uniform)
+                || limits.max_uniform_buffers_per_shader_stage <= u32::from(inputs.view_uniform)
             {
                 return Err(WgpuRenderError::Capacity(
                     "custom post-process parameter uniform",
@@ -278,6 +281,14 @@ impl CustomPostProcess {
             state.clear_shader();
         }
         state.revision = Some(revision);
+        if !self.has_applicable_view(packet, shader.scene_inputs())
+            && state
+                .active
+                .as_ref()
+                .is_none_or(|active| !self.has_applicable_view(packet, active.scene_inputs))
+        {
+            return Ok(None);
+        }
         // Planning precedes begin_frame. Touch pipelines in the frame that will use them.
         let frame = self.frame.saturating_add(1);
         if self.shader_asset_failure(world).is_some() && state.active.is_some() {
@@ -335,31 +346,64 @@ impl CustomPostProcess {
         }
         Ok(state.active.is_some().then(Vec::new))
     }
+
+    fn accepts_view(&self, view: &crate::ExtractedView) -> bool {
+        match &self.scope {
+            PostProcessViewScope::Target => true,
+            PostProcessViewScope::Views(ids) => ids.contains(&view.id),
+        }
+    }
+
+    fn has_applicable_view(
+        &self,
+        packet: &RenderFramePacket,
+        inputs: PostProcessSceneInputs,
+    ) -> bool {
+        if inputs == PostProcessSceneInputs::default() && self.scope == PostProcessViewScope::Target
+        {
+            return true;
+        }
+        packet.views().iter().any(|view| {
+            self.accepts_view(view)
+                && (inputs == PostProcessSceneInputs::default()
+                    || view.dimension() == ViewDimension::ThreeD)
+        })
+    }
 }
 
 impl PostProcessPass for CustomPostProcess {
-    fn view_scope(&self, _: &World, frame: &RenderFramePacket) -> PostProcessViewScope {
-        if self.scene.inputs == PostProcessSceneInputs::default() {
+    fn view_scope(&self, world: &World, frame: &RenderFramePacket) -> PostProcessViewScope {
+        let inputs = self
+            .state
+            .borrow()
+            .active
+            .as_ref()
+            .map(|active| active.scene_inputs)
+            .or_else(|| {
+                world
+                    .get_resource::<Assets<PostProcessShaderAsset>>()?
+                    .get(self.shader)
+                    .map(PostProcessShaderAsset::scene_inputs)
+            });
+        if inputs.is_none_or(|inputs| inputs == PostProcessSceneInputs::default()) {
             return self.scope.clone();
         }
         PostProcessViewScope::Views(
             frame
                 .views()
                 .iter()
-                .filter(|view| {
-                    view.dimension() == ViewDimension::ThreeD
-                        && match &self.scope {
-                            PostProcessViewScope::Target => true,
-                            PostProcessViewScope::Views(ids) => ids.contains(&view.id),
-                        }
-                })
+                .filter(|view| view.dimension() == ViewDimension::ThreeD && self.accepts_view(view))
                 .map(|view| view.id)
                 .collect(),
         )
     }
 
     fn required_view_transients(&self) -> &[&'static str] {
-        &self.scene.labels
+        self.state
+            .borrow()
+            .active
+            .as_ref()
+            .map_or(&[], |active| scene::labels(active.scene_inputs))
     }
 
     fn plan(
@@ -408,7 +452,7 @@ impl PostProcessPass for CustomPostProcess {
                 "missing planned custom post-process effect",
             ));
         };
-        let Some(scene) = self.scene.bindings(context, pass)? else {
+        let Some(scene) = scene::bindings(active.scene_inputs, context, pass)? else {
             return Ok(());
         };
         if let Some(bytes) = &active.bytes {
@@ -439,6 +483,7 @@ struct Parameters {
 struct ActiveEffect {
     key: PipelineKey,
     pipeline: wgpu::RenderPipeline,
+    scene_inputs: PostProcessSceneInputs,
     parameter_layout: Option<MaterialParameterLayout>,
     bytes: Option<Arc<[u8]>>,
 }
@@ -499,6 +544,7 @@ impl CustomState {
         callbacks: Option<&GpuCallbackHub>,
     ) -> Result<bool, WgpuRenderError> {
         let size = parameters.map(|parameters| parameters.layout.byte_size());
+        let scene_inputs = shader.scene_inputs();
         let key = pipeline_key(shader);
         if self.active.as_ref().is_some_and(|active| active.key == key) {
             self.clear_candidate();
@@ -506,7 +552,10 @@ impl CustomState {
             return Ok(true);
         }
         let destination = (target, callbacks, self.active.is_some());
-        let pipeline = if let Some(gpu) = self.gpu.as_mut().filter(|gpu| gpu.parameter_size == size)
+        let pipeline = if let Some(gpu) = self
+            .gpu
+            .as_mut()
+            .filter(|gpu| gpu.matches(size, scene_inputs))
         {
             self.pending = None;
             gpu.plan_pipeline(device, shader, frame, destination)?
@@ -517,9 +566,9 @@ impl CustomState {
             if self
                 .pending
                 .as_ref()
-                .is_none_or(|gpu| gpu.parameter_size != size)
+                .is_none_or(|gpu| !gpu.matches(size, scene_inputs))
             {
-                self.pending = Some(CustomGpu::new(device, size, shader.scene_inputs()));
+                self.pending = Some(CustomGpu::new(device, size, scene_inputs));
             }
             let gpu = self
                 .pending
@@ -537,6 +586,7 @@ impl CustomState {
         self.active = Some(ActiveEffect {
             key,
             pipeline,
+            scene_inputs,
             parameter_layout: shader.parameter_layout().cloned(),
             bytes: parameters.map(|parameters| Arc::clone(&parameters.bytes)),
         });
@@ -567,6 +617,7 @@ struct CustomGpu {
     layout: wgpu::BindGroupLayout,
     pipeline_layout: wgpu::PipelineLayout,
     parameter_size: Option<u32>,
+    scene_inputs: PostProcessSceneInputs,
     uniform: Option<(wgpu::Buffer, Arc<[u8]>)>,
     bindings: BindingCache<(wgpu::TextureView, SceneBindings), wgpu::BindGroup>,
 }
@@ -602,9 +653,14 @@ impl CustomGpu {
             layout,
             pipeline_layout,
             parameter_size,
+            scene_inputs,
             uniform: None,
             bindings: BindingCache(Default::default()),
         }
+    }
+
+    fn matches(&self, size: Option<u32>, inputs: PostProcessSceneInputs) -> bool {
+        self.parameter_size == size && self.scene_inputs == inputs
     }
 
     fn reuse_pipeline(&mut self, active: &ActiveEffect, frame: u64) -> Result<(), WgpuRenderError> {
@@ -741,6 +797,7 @@ impl CustomGpu {
                     error: Box::pin(scope.pop()),
                     redraw: ValidationRedraw::default(),
                     waker: None,
+                    last_poll: None,
                 }
             });
         validation.redraw.insert(target);
@@ -749,6 +806,11 @@ impl CustomGpu {
                 .waker
                 .get_or_insert_with(|| validation.redraw.waker(callbacks));
         }
+        if validation.last_poll == Some(frame) {
+            self.validation = Some(validation);
+            return Ok(None);
+        }
+        validation.last_poll = Some(frame);
         // Every destination using this candidate can retry when the browser settles the scope.
         // A direct call to plan with only a wgpu::Device can still poll the result manually.
         let waker = validation.waker.as_ref().unwrap_or_else(|| Waker::noop());
@@ -814,6 +876,7 @@ struct PipelineValidation {
     error: std::pin::Pin<Box<dyn std::future::Future<Output = Option<wgpu::Error>>>>,
     redraw: ValidationRedraw,
     waker: Option<std::task::Waker>,
+    last_poll: Option<u64>,
 }
 
 #[cfg(not(target_family = "wasm"))]

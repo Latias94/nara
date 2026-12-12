@@ -26,6 +26,22 @@ pub use source::{MAX_MESH2D_SOURCE_BYTES, Mesh2dSourceDocument, register_mesh2d_
 pub const MAX_MESH2D_VERTICES: usize = 1_048_576;
 pub const MAX_MESH2D_INDICES: usize = 3_145_728;
 
+/// Linear RGBA vertex color for procedural geometry.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Mesh2dColor([f32; 4]);
+
+impl From<Color> for Mesh2dColor {
+    fn from(color: Color) -> Self {
+        Self([color.r, color.g, color.b, color.a])
+    }
+}
+
+impl From<[f32; 4]> for Mesh2dColor {
+    fn from(channels: [f32; 4]) -> Self {
+        Self(channels)
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[cfg_attr(
     feature = "authoring",

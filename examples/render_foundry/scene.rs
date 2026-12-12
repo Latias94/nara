@@ -11,7 +11,7 @@ use nara::{
     },
     render_wgpu::{
         BloomSettings, Fxaa, PostProcessSettings, PostProcessStage, RenderPassRegistry, Vignette,
-        post_process::{BloomMode, HdrSettings, ToneMapping},
+        post_process::BloomMode,
     },
     render3d::{
         Gpu3dPass, geometry,
@@ -206,12 +206,9 @@ pub fn setup_foundry(
         .transpose()?
         .unzip();
     app.insert_resource(config)?
-        .insert_resource(HdrSettings {
-            tone_mapping: ToneMapping::AgX,
-            bloom: BloomMode::MipChain,
-        })?
         .insert_resource(PostProcessSettings {
             bloom: Some(BloomSettings {
+                mode: BloomMode::MipChain,
                 threshold: 1.05,
                 intensity: 0.23,
                 radius: 8.0,
@@ -1142,6 +1139,7 @@ fn handle_toggles(
     if keys.just_pressed(KeyCode::KeyB) {
         config.bloom_enabled = !config.bloom_enabled;
         post.bloom = config.bloom_enabled.then_some(BloomSettings {
+            mode: BloomMode::MipChain,
             threshold: 1.05,
             intensity: 0.23,
             radius: 8.0,

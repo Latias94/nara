@@ -486,7 +486,7 @@ fn material_rtt_samples_live_pixels_and_rejects_target_feedback() {
         .register_post_process(
             PassId("test.rtt_outline"),
             PostProcessStage::BeforeToneMapping,
-            SelectionOutline::from_view_mask(Color::WHITE, Outline3d::MASK_LABEL),
+            SelectionOutline::from_3d_mask(Outline3d::MASK_LABEL),
         )
         .unwrap();
     assert_eq!(draw(&mut renderer), producer);

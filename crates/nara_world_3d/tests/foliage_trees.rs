@@ -7,6 +7,94 @@ use nara_core::Color;
 use nara_world_3d::{ProceduralTree3d, TreeGenerationError, TreeParams, TreePreset};
 
 #[test]
+fn prepared_grove_shares_products_and_keeps_per_tree_settings() {
+    use std::sync::Arc;
+
+    use nara_core::Vec3;
+    use nara_ecs::World;
+    use nara_render_3d::{LodGroup3d, MaterialInstanceData3d, Mesh3d};
+    use nara_scene::spatial::Transform3d;
+    use nara_world_3d::{TreeSpawnError, TreeSpawnOptions};
+
+    let params = TreeParams::from_preset(TreePreset::Aspen, 13);
+    let tree = ProceduralTree3d::new(&params).unwrap();
+    let mut world = World::new();
+    assert!(matches!(
+        tree.prepare(&mut world),
+        Err(TreeSpawnError::MissingAssetServer)
+    ));
+    world.init_resource::<AssetServer>();
+    let assets = tree.prepare(&mut world).unwrap();
+    assert_eq!(world.resource::<Assets<MeshAsset>>().len(), 6);
+    assert_eq!(world.resource::<Assets<ImageAsset>>().len(), 3);
+    let first = assets
+        .spawn(
+            &mut world,
+            Transform3d::default(),
+            TreeSpawnOptions::default(),
+        )
+        .unwrap();
+    let coverages = [0.19, 0.08, 0.0];
+    let second = assets
+        .spawn(
+            &mut world,
+            Transform3d::from_translation(Vec3::X * 5.0),
+            TreeSpawnOptions {
+                wind_phase: Some(2.0),
+                wind_amplitude: Some(0.4),
+                lod_coverages: Some(coverages),
+                trunk_collider: cfg!(feature = "physics"),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    for (base, variant) in [(first.bark, second.bark), (first.canopy, second.canopy)] {
+        assert!(Arc::ptr_eq(
+            &world.get::<Mesh3d>(base).unwrap().0,
+            &world.get::<Mesh3d>(variant).unwrap().0
+        ));
+        assert_eq!(world.get::<MaterialInstanceData3d>(base).unwrap().0.x, 0.0);
+        let wind = world.get::<MaterialInstanceData3d>(variant).unwrap().0;
+        assert_eq!((wind.x, wind.y), (2.0, 0.4));
+        let baseline = &world.get::<LodGroup3d>(base).unwrap().levels[0];
+        let overridden = &world.get::<LodGroup3d>(variant).unwrap().levels[0];
+        assert_eq!(baseline.mesh, overridden.mesh);
+        assert!(overridden.max_distance.unwrap() < baseline.max_distance.unwrap());
+    }
+    assert_eq!(world.resource::<Assets<MeshAsset>>().len(), 6);
+    assert_eq!(world.resource::<Assets<ImageAsset>>().len(), 3);
+    #[cfg(feature = "physics")]
+    {
+        use nara_physics3d::{Collider3d, ColliderOffset3d};
+        let half_height = params.height * 0.225;
+        assert_eq!(
+            world.get::<Collider3d>(second.root),
+            Some(&Collider3d::CylinderY {
+                half_height,
+                radius: params.trunk_radius
+            })
+        );
+        assert_eq!(
+            world
+                .get::<ColliderOffset3d>(second.root)
+                .unwrap()
+                .0
+                .translation,
+            Vec3::Y * half_height
+        );
+        assert!(world.get::<Collider3d>(first.root).is_none());
+    }
+    assert!(matches!(
+        assets.spawn(
+            &mut World::new(),
+            Transform3d::default(),
+            TreeSpawnOptions::default()
+        ),
+        Err(TreeSpawnError::WrongWorld)
+    ));
+}
+
+#[test]
 fn every_preset_generates_deterministic_bark_and_canopy_at_three_resolutions() {
     let mut texture_hashes = std::collections::HashSet::new();
     for preset in [

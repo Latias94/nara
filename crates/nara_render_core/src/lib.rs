@@ -39,7 +39,8 @@ pub mod prelude {
     pub use crate::gpu::OffscreenRunner;
     #[cfg(feature = "wgpu")]
     pub use crate::gpu::post_process::{
-        BloomMode, BloomSettings, CustomPostProcess, HdrSettings, PostProcessSettings,
+        BloomMode, BloomSettings, ColorGradingLut, ColorGradingSettings, CustomPostProcess,
+        FxaaSettings, HdrSettings, LutDomain, OutlineSettings3d, PostProcessSettings,
         ScreenFadeSettings, SelectionOutline, ToneMapping, VignetteSettings,
     };
     #[cfg(feature = "scene-3d")]

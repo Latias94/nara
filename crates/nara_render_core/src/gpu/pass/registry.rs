@@ -61,6 +61,26 @@ pub struct RenderPassRegistry {
 }
 
 impl RenderPassRegistry {
+    pub(in crate::gpu) fn with_stock_effects() -> Self {
+        use crate::gpu::{ColorGrading, Fxaa};
+
+        Self {
+            post_process: vec![
+                (
+                    PassId("nara.color_grading"),
+                    PostProcessStage::AfterToneMapping,
+                    Box::new(ColorGrading::from_world()),
+                ),
+                (
+                    PassId("nara.fxaa"),
+                    PostProcessStage::AfterToneMapping,
+                    Box::new(Fxaa::from_world()),
+                ),
+            ],
+            ..Self::default()
+        }
+    }
+
     pub fn register_view_pass(
         &mut self,
         dimension: ViewDimension,
@@ -301,18 +321,22 @@ impl RenderPassRegistry {
         let extent = frame
             .world_canvas()
             .map_or(frame.target().extent(), |canvas| canvas.extent());
-        let has_consumer = |label| {
-            frame.post_process_mode() == crate::PostProcessMode::Inherit
-                && self.post_process.iter().any(|(_, _, pass)| {
-                    pass.required_view_transients().contains(&label)
-                        && pass
-                            .view_scope(world, frame)
-                            .invocations(frame)
-                            .next()
-                            .is_some()
-                        && !matches!(pass.plan_with_gpu(world, frame, extent, gpu), Ok(None))
-                })
-        };
+        let mut shared_reads = Vec::new();
+        if frame.post_process_mode() == crate::PostProcessMode::Inherit {
+            for (_, _, pass) in &self.post_process {
+                if !matches!(pass.plan_with_gpu(world, frame, extent, gpu), Ok(None))
+                    && !pass.required_view_transients().is_empty()
+                    && pass
+                        .view_scope(world, frame)
+                        .invocations(frame)
+                        .next()
+                        .is_some()
+                {
+                    shared_reads.extend_from_slice(pass.required_view_transients());
+                }
+            }
+        }
+        let has_consumer = |label| shared_reads.contains(&label);
         for (dimension, pass) in &mut self.views {
             if frame
                 .views()

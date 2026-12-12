@@ -1,12 +1,12 @@
 use std::sync::Arc;
 
-use nara_asset::{AssetProductRef, image::ImageAsset, model::MeshAsset};
+use nara_asset::{image::ImageAsset, model::MeshAsset};
 use nara_core::{Quat, Vec2, Vec3};
 use nara_ecs::{EntityRef, World};
-use nara_render_data::RenderLayers;
+use nara_render_data::{ImageRef3d, RenderLayers};
 use nara_scene::spatial::{GlobalTransform3d, InheritedVisibility};
 
-use crate::{gpu::VfxQueries, resolve_image_product};
+use crate::gpu::VfxQueries;
 
 use super::{
     BillboardAlignment3d, FULL_UV_RECT, MAX_VFX_INSTANCES_PER_FRAME, ParticleShape3d, Trail3d,
@@ -161,7 +161,13 @@ impl VfxScene {
                 ParticleShape3d::Mesh(mesh) => Some(Arc::clone(mesh)),
                 _ => None,
             };
-            let style = style(world, settings.texture, mesh, entity, entity_layers);
+            let style = style(
+                world,
+                settings.texture.map(Into::into),
+                mesh,
+                entity,
+                entity_layers,
+            );
             let half_texel = style.image.as_ref().map_or(Vec2::ZERO, |image| {
                 let extent = image.extent();
                 Vec2::new(0.5 / extent.width as f32, 0.5 / extent.height as f32)
@@ -265,7 +271,7 @@ impl VfxScene {
             if self.items.len() != first {
                 self.styles.push(style(
                     world,
-                    trail.settings.texture,
+                    trail.settings.texture.map(Into::into),
                     None,
                     entity,
                     entity_layers,
@@ -291,14 +297,14 @@ fn scaled_length(axis: Vec3, length: f32) -> f32 {
 
 fn style(
     world: &World,
-    texture: Option<AssetProductRef>,
+    texture: Option<ImageRef3d>,
     mesh: Option<Arc<MeshAsset>>,
     entity: EntityRef<'_>,
     layers: RenderLayers,
 ) -> VfxStyle {
     VfxStyle {
         image: texture
-            .and_then(|reference| resolve_image_product(world, reference))
+            .and_then(|reference| reference.resolve(world))
             .cloned(),
         mesh,
         layers,

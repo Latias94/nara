@@ -1,41 +1,36 @@
-use nara_asset::{Assets, allocate_anonymous_handle};
+#![cfg(feature = "shader-wesl")]
+
+use nara_app::App;
+use nara_asset::AssetPlugin;
 use nara_core::{Mat4, Vec2, Vec3, Vec4};
 use nara_render_core::{
     RenderFrameSourceGeneration, ViewMapping3d, build_image_render_frame_packet,
     gpu::{
         PostProcessPass, PostProcessStage, PostProcessViewScope, View3dMetadata,
         ViewTemporalContext, begin_color_pass, begin_raster_pass, depth_attachment,
-        post_process::{DEPTH_LABEL, NORMAL_LABEL, VELOCITY_LABEL},
+        post_process::{DEPTH_LABEL, NORMAL_LABEL},
     },
     prelude::CustomPostProcess,
-    shader::PostProcessShaderAsset,
+    shader::{PostProcessShaderAsset, WeslSource},
 };
 
 use super::*;
 
 const EFFECT: PassId = PassId("test.post_process_scene");
 
+fn scene_shader() -> PostProcessShaderAsset {
+    PostProcessShaderAsset::from_wesl(WeslSource::new(
+        "reflected_scene.post.wesl",
+        include_str!("../../shaders/reflected_scene.post.wesl"),
+    ))
+    .unwrap()
+}
+
 #[test]
-fn post_process_declares_each_texture_once_in_binding_order() {
-    let shader = allocate_anonymous_handle().unwrap();
-    let effect = CustomPostProcess::new(shader);
-    assert!(effect.required_view_transients().is_empty());
-    let effect = effect
-        .with_view_uniform()
-        .with_velocity()
-        .with_normals()
-        .with_depth()
-        .with_normals();
-    assert_eq!(
-        effect.required_view_transients(),
-        &[DEPTH_LABEL, NORMAL_LABEL, VELOCITY_LABEL]
-    );
-    assert_eq!(
-        CustomPostProcess::new(shader)
-            .with_velocity()
-            .required_view_transients(),
-        &[VELOCITY_LABEL]
-    );
+fn post_process_wesl_import_supplies_the_canonical_view_layout() {
+    let shader = scene_shader();
+    assert!(shader.wgsl().contains("time_seconds: f32"));
+    assert!(!shader.wgsl().contains("import nara::post"));
 }
 
 struct SceneAttachments;
@@ -147,19 +142,11 @@ impl RenderViewPass for SceneAttachments {
 #[ignore = "requires a native Vulkan WGPU adapter"]
 fn custom_post_process_binds_3d_depth_normals_and_distinct_view_uniforms() {
     let mut renderer = vulkan_renderer();
-    let mut world = World::new();
+    let mut app = App::new();
+    app.add_plugins(AssetPlugin).unwrap();
+    let world = app.world_mut().unwrap();
     world.insert_resource(HdrSettings::linear());
-    let handle = allocate_anonymous_handle().unwrap();
-    world.init_resource::<Assets<PostProcessShaderAsset>>();
-    world
-        .resource_mut::<Assets<PostProcessShaderAsset>>()
-        .insert(
-            handle,
-            PostProcessShaderAsset::from_wgsl(include_str!(
-                "../../shaders/post_process_scene.wesl"
-            ))
-            .unwrap(),
-        );
+    let effect = CustomPostProcess::from_shader(world, scene_shader()).unwrap();
     let extent = Extent2d::new(48, 16).unwrap();
     let image = RenderImagePacket::new(RenderImage2d::allocate_handle().unwrap(), extent).unwrap();
     let source = RenderFrameSourceGeneration::try_acquire().unwrap();
@@ -189,12 +176,8 @@ fn custom_post_process_binds_3d_depth_normals_and_distinct_view_uniforms() {
     let packet = build_image_render_frame_packet(source, 1, &views, image)
         .unwrap()
         .unwrap();
-    let effect = CustomPostProcess::new(handle)
-        .with_normals()
-        .with_view_uniform()
-        .with_depth();
     assert_eq!(
-        effect.view_scope(&world, &packet),
+        effect.view_scope(world, &packet),
         PostProcessViewScope::Views(ids)
     );
     let passes = renderer.passes_mut();
@@ -205,7 +188,7 @@ fn custom_post_process_binds_3d_depth_normals_and_distinct_view_uniforms() {
         .register_post_process(EFFECT, PostProcessStage::AfterView, effect)
         .unwrap();
     let (output, report) = renderer
-        .render_to_image(&world, &RenderInput::capture(&world, packet))
+        .render_to_image(world, &RenderInput::capture(world, packet))
         .unwrap();
     assert!(
         report

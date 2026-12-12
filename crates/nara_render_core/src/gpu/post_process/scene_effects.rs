@@ -2,6 +2,8 @@ use nara_ecs::Resource;
 
 use crate::Color;
 
+use super::BloomMode;
+
 /// Optional world effects captured from the ECS world for each render destination.
 ///
 /// Effects run before the HUD and editor overlay. With a `WorldCanvas`, they affect the world
@@ -52,6 +54,8 @@ impl PostProcessSettings {
 /// Blurs the bright parts of the world and adds the light back within the scene's coverage.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct BloomSettings {
+    /// The blur filter. Defaults to multiscale HDR bloom.
+    pub mode: BloomMode,
     /// Extraction threshold on the largest premultiplied linear RGB channel.
     pub threshold: f32,
     /// Nonnegative multiplier for the extracted light. Zero disables bloom.
@@ -63,6 +67,7 @@ pub struct BloomSettings {
 impl Default for BloomSettings {
     fn default() -> Self {
         Self {
+            mode: BloomMode::MipChain,
             threshold: 1.0,
             intensity: 0.15,
             radius: 4.0,
@@ -77,6 +82,8 @@ pub struct VignetteSettings {
     pub intensity: f32,
     /// Width of the transition toward the center, from zero to one.
     pub smoothness: f32,
+    /// Zero fits the raster; one makes the vignette circular in raster pixels.
+    pub roundness: f32,
 }
 
 impl Default for VignetteSettings {
@@ -84,6 +91,7 @@ impl Default for VignetteSettings {
         Self {
             intensity: 0.25,
             smoothness: 0.5,
+            roundness: 0.0,
         }
     }
 }
@@ -117,9 +125,9 @@ pub(super) fn unit(value: f32) -> f32 {
 }
 
 pub(super) fn nonnegative(value: f32) -> f32 {
-    if value.is_finite() {
-        value.max(0.0)
-    } else {
-        0.0
-    }
+    finite_or(value, 0.0).max(0.0)
+}
+
+pub(super) fn finite_or(value: f32, fallback: f32) -> f32 {
+    if value.is_finite() { value } else { fallback }
 }

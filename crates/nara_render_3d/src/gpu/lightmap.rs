@@ -9,7 +9,7 @@ use crate::{LightmapAtlas3d, LightmapUvSet};
 
 use super::instances::InstanceTable;
 
-// Match pbr/gi.wesl. The fourth lane of lightmap_meta is reserved.
+// Match pbr/gi.wesl.
 const HAS_LIGHTMAP: u32 = 1;
 const USE_UV1: u32 = 1 << 1;
 const REPLACES_DIFFUSE_IBL: u32 = 1 << 2;
@@ -327,7 +327,7 @@ impl LightmapCache {
                         | (u32::from(map.replaces_diffuse_ibl) * REPLACES_DIFFUSE_IBL);
                     Some((
                         [scale.x, scale.y, offset.x, offset.y],
-                        [slice, flags, map.intensity.to_bits(), 0],
+                        [slice, flags, map.intensity.to_bits()],
                     ))
                 })
                 .unwrap_or_default();

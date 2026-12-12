@@ -79,8 +79,9 @@ struct DrawData {
     morph: vec4u,
     // Chart scale and offset in the bound array's UV space.
     lightmap_uv_rect: vec4f,
-    // Array slice, UV selection and flags, intensity bits, reserved.
-    lightmap_meta: vec4u,
+    // Array slice, UV selection and flags, intensity bits.
+    lightmap_meta: vec3u,
+    outline_color: u32,
     custom: vec4<f32>,
     instance_color: vec4f,
 };

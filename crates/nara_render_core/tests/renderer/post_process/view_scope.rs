@@ -237,7 +237,6 @@ fn scoped_post_process_isolates_raw_clears_on_split_screen_and_canvas() {
     let mut world = World::new();
     world.insert_resource(HdrSettings {
         tone_mapping: ToneMapping::Aces,
-        ..Default::default()
     });
     let missing = RenderViewId::try_acquire().unwrap();
     for (extent, canvas, scale, [offset_x, offset_y]) in [

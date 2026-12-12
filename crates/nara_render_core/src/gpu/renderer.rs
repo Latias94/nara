@@ -36,7 +36,8 @@ pub struct RenderInput {
 }
 
 impl RenderInput {
-    /// Captures target-wide settings. Registered passes prepare their own data from the world.
+    /// Captures target-wide settings. Without an explicit `HdrSettings`, targets with 3D views
+    /// use AgX. Post-process passes read their own settings from the world when rendering.
     pub fn capture(world: &World, mut packet: RenderFramePacket) -> Self {
         packet.world_origin_offset = Some(packet.resolve_world_origin(world));
         if packet.virtual_time().is_none() {
@@ -258,7 +259,7 @@ impl Renderer {
             canvas: CanvasPipelines::default(),
             post_process: SceneComposite::default(),
             plans: Vec::new(),
-            passes: RenderPassRegistry::default(),
+            passes: RenderPassRegistry::with_stock_effects(),
         }
     }
 

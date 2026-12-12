@@ -40,7 +40,7 @@ pub(crate) fn hydrate(world: &mut World) {
         }
         Some(Skybox {
             color: source.color,
-            image: source.image,
+            image: source.image.map(Into::into),
             procedural: source.gradient.then_some(ProceduralSky {
                 zenith: source.zenith,
                 horizon: source.horizon,

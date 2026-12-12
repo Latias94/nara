@@ -30,7 +30,7 @@ pub(super) fn hydrate(world: &mut World) {
                 },
                 size: source.size,
                 color: source.color,
-                texture: request_texture(world, source.texture),
+                texture: request_texture(world, source.texture).map(Into::into),
                 soft_depth: source.soft_depth,
             })
         },

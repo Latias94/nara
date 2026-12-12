@@ -1,9 +1,14 @@
+use std::sync::Once;
+
 use crate::shader::builtin::GODRAYS_3D;
 use bytemuck::{Pod, Zeroable};
-use nara_core::Vec2;
+use nara_app::diagnostics::emit_diagnostic_to_tracing;
+use nara_core::{Diagnostic, DiagnosticSeverity, Vec2};
 use nara_ecs::World;
-use nara_render_3d::{RenderFeature3d, RenderFeature3dPrepare, RenderFeature3dView};
-use nara_render_core::{ExtractedView, RenderFramePacket, gpu::WgpuRenderError};
+use nara_render_3d::{
+    DirectionalLight, RenderFeature3d, RenderFeature3dPrepare, RenderFeature3dView,
+};
+use nara_render_core::{ExtractedView, RenderFramePacket, ViewDimension, gpu::WgpuRenderError};
 
 use crate::gpu::{
     CascadeUniform, ComponentQuery, VolumeAtmospheres, VolumeInputs, VolumePass, VolumeView,
@@ -86,6 +91,7 @@ impl GodrayGpu {
 #[derive(Default)]
 pub struct VolumetricGodraysFeature3d {
     query: ComponentQuery<VolumetricGodrays3d>,
+    lights: ComponentQuery<DirectionalLight>,
     config: Option<VolumetricGodrays3d>,
     atmospheres: VolumeAtmospheres,
     gpu: Option<GodrayGpu>,
@@ -119,6 +125,26 @@ impl RenderFeature3d for VolumetricGodraysFeature3d {
             .map(|(_, settings)| settings)
             .map(VolumetricGodrays3d::sanitized)
             .filter(|rays| rays.intensity > 0.0 && rays.density > 0.0 && rays.max_distance > 0.0);
+        if self.config.is_some()
+            && frame
+                .views()
+                .iter()
+                .any(|view| view.dimension() == ViewDimension::ThreeD)
+            && self
+                .lights
+                .first_enabled(world, |light| {
+                    light.shadows_enabled && light.intensity > 0.0
+                })
+                .is_none()
+        {
+            static WARN: Once = Once::new();
+            WARN.call_once(|| emit_diagnostic_to_tracing(&Diagnostic {
+                severity: DiagnosticSeverity::Warning,
+                code: Some("godrays_missing_directional_shadows".into()),
+                message: "VolumetricGodrays3d needs a DirectionalLight with shadows_enabled and positive intensity.".into(),
+                location: None,
+            }));
+        }
         self.atmospheres
             .capture(world, frame, self.config.is_some());
         if let Some(state) = &mut self.gpu {

@@ -34,6 +34,7 @@ use nara_ecs::{
     bevy_ecs::{self, entity::EntityHashSet, query::QueryData},
 };
 use nara_input::{INPUT_PLUGIN_ID, InputFrame, InputWindowId};
+use nara_render_data::PoseEntity3d;
 use nara_scene::spatial::{
     GlobalTransform3d, InheritedVisibility, Spatial3dPass, SpatialPropagation3d, SpatialSet,
     Transform3d, propagate_spatial_3d,
@@ -268,7 +269,7 @@ fn has_rigs_or_leases(rigs: Query<(), HasRig>, leases: Res<CursorGrabLeases>) ->
     !rigs.is_empty() || !leases.0.is_empty()
 }
 
-/// A live target for a code-first orbit camera or spring arm.
+/// Overrides the configured target of the orbit camera or spring arm on this entity.
 #[derive(Debug, Clone, Copy, Component)]
 pub struct CameraTarget3d(pub Entity);
 
@@ -363,14 +364,19 @@ fn advance_rigs(mut frame: RigFrame) {
                 .flatten()
                 .map(GlobalTransform3d::translation)
         };
-        let resolve_target = |target| {
+        let resolve_target = |target: Option<PoseEntity3d>| {
             rig.target.map(|target| target.0).or_else(|| {
-                frame
-                    .scenes
-                    .as_deref()?
-                    .entities(rig.scene?.0)?
-                    .get(&target?)
-                    .copied()
+                let target = target?;
+                if let Some(uuid) = target.scene {
+                    frame
+                        .scenes
+                        .as_deref()?
+                        .entities(rig.scene?.0)?
+                        .get(&uuid)
+                        .copied()
+                } else {
+                    target.live_entity()
+                }
             })
         };
         let mut next = *rig.pose;

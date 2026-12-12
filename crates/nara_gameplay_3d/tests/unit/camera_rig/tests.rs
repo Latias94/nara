@@ -413,7 +413,7 @@ fn orbit_fixture() -> (App, Entity, Entity) {
         ..OrbitCamera3d::default()
     };
     let camera = world
-        .spawn((Camera3d::default(), orbit, CameraTarget3d(target)))
+        .spawn((Camera3d::default(), orbit.with_target(target)))
         .id();
     (app, parent, camera)
 }
@@ -576,7 +576,7 @@ fn spring_follow(partitions: &[Duration]) -> Vec3 {
     let mut arm = SpringArm3d::new(Vec3::Z * 5.0);
     arm.pivot_offset = Vec3::Y;
     let camera = world
-        .spawn((Camera3d::default(), arm, CameraTarget3d(target)))
+        .spawn((Camera3d::default(), arm.with_target(target)))
         .id();
     app.step_fixed(STEP).unwrap();
     assert_vec(

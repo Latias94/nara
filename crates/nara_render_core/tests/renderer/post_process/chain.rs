@@ -89,6 +89,7 @@ fn stock_chain_preserves_canvas_and_overlays_for_eight_steady_frames() {
     let mut world = World::new();
     world.insert_resource(PostProcessSettings {
         bloom: Some(BloomSettings {
+            mode: BloomMode::Classic,
             threshold: 2.0,
             intensity: 0.5,
             radius: 2.0,
@@ -395,7 +396,6 @@ fn custom_passes_read_scene_radiance_before_and_display_linear_after_tone_mappin
     let mut world = World::new();
     world.insert_resource(HdrSettings {
         tone_mapping: ToneMapping::Aces,
-        ..Default::default()
     });
     let input = |value| {
         RenderInput::capture(
@@ -879,7 +879,7 @@ fn fxaa_falls_back_when_the_dominant_metric_cannot_filter() {
     const SIDE: u32 = 17;
     let extent = Extent2d::new(SIDE, SIDE).unwrap();
     let renderer = gpu();
-    let draw = stock_shader_readback(&renderer, extent, "fs_fxaa", &[]);
+    let draw = fxaa_shader_readback(&renderer, extent);
     let center = (8 * SIDE + 8) as usize;
     for dominant_luma in [true, false] {
         let mut texels = (0..SIDE)
@@ -929,7 +929,7 @@ fn fxaa_checks_wide_taps_against_both_local_ranges() {
     const SIDE: usize = 17;
     let extent = Extent2d::new(SIDE as u32, SIDE as u32).unwrap();
     let renderer = gpu();
-    let draw = stock_shader_readback(&renderer, extent, "fs_fxaa", &[]);
+    let draw = fxaa_shader_readback(&renderer, extent);
     let center = 8 * SIDE + 8;
     for (luma_edge, distance) in [(true, 4), (false, 4), (true, 1), (false, 1)] {
         let outlier = center + distance;
@@ -962,7 +962,7 @@ fn fxaa_checks_wide_taps_against_both_local_ranges() {
 fn fxaa_clamps_hdr_highlights_before_interpolating_taps() {
     let extent = Extent2d::new(17, 17).unwrap();
     let renderer = gpu();
-    let draw = stock_shader_readback(&renderer, extent, "fs_fxaa", &[]);
+    let draw = fxaa_shader_readback(&renderer, extent);
     let mut finite = (0..17)
         .flat_map(|y| {
             (0..17).map(move |x| {
@@ -988,33 +988,47 @@ fn fxaa_clamps_hdr_highlights_before_interpolating_taps() {
 fn vignette_sanitizes_nonfinite_color_before_darkening() {
     let extent = Extent2d::new(3, 3).unwrap();
     let renderer = gpu();
-    let gpu = renderer.context();
-    let params = gpu.device().create_buffer(&wgpu::BufferDescriptor {
-        label: None,
-        size: 16,
-        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-        mapped_at_creation: false,
-    });
-    gpu.queue()
-        .write_buffer(&params, 0, bytemuck::bytes_of(&[1.0f32, 0.0, 0.0, 0.0]));
-    let parameters = [wgpu::BindGroupEntry {
-        binding: 2,
-        resource: params.as_entire_binding(),
-    }];
-    let draw = stock_shader_readback(&renderer, extent, "fs_vignette", &parameters);
+    let draw = stock_shader_readback(
+        &renderer,
+        extent,
+        "fs_vignette",
+        [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+    );
     let finite = draw(&[[0x7bff, 0xfbff, 0, 0x3c00]; 9]);
     let actual = draw(&[[0x7c00, 0xfc00, 0xfe00, 0x7c00]; 9]);
     assert_eq!(finite, actual);
     assert_eq!(actual[4], [0x7bff, 0xfbff, 0, 0x3c00]);
     assert!(actual[0][..3].iter().all(|value| value & 0x7fff == 0));
-    gpu.check_signal(&mut 0).unwrap();
+    renderer.context().check_signal(&mut 0).unwrap();
+}
+
+fn fxaa_shader_readback(
+    renderer: &Renderer,
+    extent: Extent2d,
+) -> impl Fn(&[[u16; 4]]) -> Vec<[u16; 4]> + use<'_> {
+    let settings = nara_render_core::gpu::FxaaSettings::default();
+    stock_shader_readback(
+        renderer,
+        extent,
+        "fs_fxaa",
+        [
+            settings.edge_threshold,
+            settings.edge_threshold_min,
+            settings.max_span_px,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+        ],
+    )
 }
 
 fn stock_shader_readback<'a>(
     renderer: &'a Renderer,
     extent: Extent2d,
     fragment: &str,
-    extra: &[wgpu::BindGroupEntry<'_>],
+    parameters: [f32; 8],
 ) -> impl Fn(&[[u16; 4]]) -> Vec<[u16; 4]> + use<'a> {
     let gpu = renderer.context();
     let device = gpu.device();
@@ -1047,10 +1061,22 @@ fn stock_shader_readback<'a>(
         0,
         bytemuck::bytes_of(&[0, 0, extent.width, extent.height]),
     );
+    let params = device.create_buffer(&wgpu::BufferDescriptor {
+        label: None,
+        size: size_of_val(&parameters) as u64,
+        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    gpu.queue()
+        .write_buffer(&params, 0, bytemuck::bytes_of(&parameters));
     let entries = [
         wgpu::BindGroupEntry {
             binding: 0,
             resource: wgpu::BindingResource::TextureView(&view),
+        },
+        wgpu::BindGroupEntry {
+            binding: 2,
+            resource: params.as_entire_binding(),
         },
         wgpu::BindGroupEntry {
             binding: 6,
@@ -1060,7 +1086,7 @@ fn stock_shader_readback<'a>(
     let bindings = device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: None,
         layout: &pipeline.get_bind_group_layout(0),
-        entries: &[&entries[..], extra].concat(),
+        entries: &entries,
     });
     move |texels| {
         gpu.queue().write_texture(
@@ -1107,10 +1133,11 @@ fn stock_shader_readback<'a>(
             size(extent),
         );
         let submission = gpu.queue().submit([encoder.finish()]);
+        gpu.check_signal(&mut 0).unwrap();
         let (mapped, received) = mpsc::channel();
         let slice = buffer.slice(..);
         slice.map_async(wgpu::MapMode::Read, move |result| {
-            mapped.send(result).unwrap()
+            let _ = mapped.send(result);
         });
         wait(device, Some(submission));
         received
@@ -1452,7 +1479,6 @@ fn outline_reads_a_declared_mask_image_in_the_same_submission() {
     world.insert_resource(nara_render_core::ClearColor(Color::BLACK));
     world.insert_resource(HdrSettings {
         tone_mapping: ToneMapping::Aces,
-        ..Default::default()
     });
     world.insert_resource(PostProcessSettings {
         screen_fade: Some(ScreenFadeSettings {

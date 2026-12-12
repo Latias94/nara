@@ -12,6 +12,7 @@ struct Settings {
     vignette_smoothness: f32,
     rgb_limit: f32,
     tone_mapping: u32,
+    vignette_roundness: f32,
 };
 
 @group(0) @binding(0) var source: texture_2d<f32>;
@@ -146,8 +147,10 @@ fn composite(pixel: vec2i, scene: vec4f, multiplier: f32) -> vec4f {
     let alpha = scene.a;
     var rgb = scene.rgb;
     if settings.vignette_intensity > 0.0 {
-        let uv = (vec2f(pixel) + vec2f(0.5)) / vec2f(textureDimensions(source));
-        rgb *= vignette_multiplier(uv, vec2f(1.0), settings.vignette_intensity, settings.vignette_smoothness);
+        let size = vec2f(textureDimensions(source));
+        let uv = (vec2f(pixel) + vec2f(0.5)) / size;
+        let scale = mix(vec2f(1.0), size / min(size.x, size.y), settings.vignette_roundness);
+        rgb *= vignette_multiplier(uv, scale, settings.vignette_intensity, settings.vignette_smoothness);
     }
     rgb = tone_map(rgb * multiplier, alpha);
     return raster_precision(vec4f(clamp(rgb, vec3f(0.0), vec3f(settings.rgb_limit * alpha)), alpha));

@@ -158,6 +158,7 @@ fn setup_scene(
             threshold: 1.05,
             intensity: 0.2,
             radius: 3.0,
+            ..Default::default()
         }),
         ..Default::default()
     });

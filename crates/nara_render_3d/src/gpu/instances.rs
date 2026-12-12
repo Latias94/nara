@@ -6,7 +6,7 @@ use std::{
 
 use bytemuck::{Pod, Zeroable};
 use nara_asset::model::{Material3dAsset, MeshAsset, MeshTopology};
-use nara_core::{Aabb3d, Affine3A, Mat4, Vec3, Vec4};
+use nara_core::{Aabb3d, Affine3A, Color, Mat4, Vec3, Vec4};
 use nara_ecs::{
     Entity, Ref, World,
     bevy_ecs::{
@@ -24,7 +24,7 @@ use nara_scene::{
 use crate::{
     Lightmap3d, Lightmap3dSource, LightmapAtlas3d, LightmapUvRect, LightmapUvSet, LodGroup3d,
     Material3d, Material3dOptions, Mesh3d, MeshSkin3d, ModelNode3d, ModelScene3d, NotShadowCaster,
-    NotShadowReceiver, SkinnedMesh, material::LiveMaterialSnapshots,
+    NotShadowReceiver, Outline3d, SkinnedMesh, material::LiveMaterialSnapshots,
     model_scene::ModelMorphWeights, vfx::NotDecalReceiver,
 };
 
@@ -84,7 +84,8 @@ pub(super) struct DrawData {
     // The fourth lane stores the signed LOD dither threshold.
     pub(super) morph: [u32; 4],
     pub(super) lightmap_uv_rect: [f32; 4],
-    pub(super) lightmap_meta: [u32; 4],
+    pub(super) lightmap_meta: [u32; 3],
+    outline_color: u32,
     custom: [u32; 4],
     instance_color: [f32; 4],
 }
@@ -235,6 +236,27 @@ pub(super) struct InstanceTable {
 }
 
 impl InstanceTable {
+    pub(super) fn set_outline_colors(
+        &mut self,
+        outlines: &HashMap<Entity, Outline3d>,
+        fallback: Color,
+    ) {
+        for (slot, (draw, data)) in self.draws.iter().zip(&mut self.data).enumerate() {
+            let Some(outline) = outlines.get(&draw.entity) else {
+                continue;
+            };
+            let color = outline.color.unwrap_or(fallback);
+            let packed = u32::from_le_bytes(
+                [color.r, color.g, color.b, color.a]
+                    .map(|value| (value.clamp(0.0, 1.0) * 255.0).round() as u8),
+            );
+            if data.outline_color != packed {
+                data.outline_color = packed;
+                self.dirty.insert(slot);
+            }
+        }
+    }
+
     pub(super) fn begin_extraction(&mut self) {
         self.synced = false;
     }
@@ -506,6 +528,7 @@ impl InstanceTable {
             data.surface_index = previous.surface_index;
             data.lightmap_uv_rect = previous.lightmap_uv_rect;
             data.lightmap_meta = previous.lightmap_meta;
+            data.outline_color = previous.outline_color;
         }
         let mesh = MeshKey(Arc::clone(mesh));
         let (local_bounds, uncertain_winding) = if deformed {

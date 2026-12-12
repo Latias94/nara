@@ -130,7 +130,7 @@ impl FrameDeclaration {
             .filter_map(|effect| effect.resolve(&shared_transients))
             .collect::<Result<Vec<_>, _>>()?;
 
-        if let Some(hdr) = hdr {
+        if hdr.is_some() {
             let scene_effects = frame.post_process();
             append_post_process(
                 &mut graph,
@@ -141,7 +141,7 @@ impl FrameDeclaration {
                 scene_effects
                     .bloom
                     .filter(|_| scene_effects.has_bloom())
-                    .map(|bloom| (hdr.bloom, bloom.radius)),
+                    .map(|bloom| (bloom.mode, bloom.radius)),
                 &effects,
             );
             color = output;
@@ -432,6 +432,7 @@ fn plan_effects(
     passes
         .post_processes()
         .filter_map(|(index, id, stage, pass)| {
+            let scratch = pass.plan_with_gpu(world, packet, extent, gpu).transpose()?;
             let views: Vec<_> = pass
                 .view_scope(world, packet)
                 .invocations(packet)
@@ -440,7 +441,6 @@ fn plan_effects(
             if views.is_empty() {
                 return None;
             }
-            let scratch = pass.plan_with_gpu(world, packet, extent, gpu).transpose()?;
             Some(EffectCandidate {
                 index,
                 id,

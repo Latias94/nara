@@ -84,6 +84,9 @@ pub trait RenderViewPass: Any {
 
     /// Captures CPU data for a destination. The renderer calls this during planning and again
     /// after `begin_frame` before recording the destination.
+    /// To query this shared `&World`, initialize a `QueryState` during setup with `&mut World`.
+    /// Refresh its archetypes with `QueryState::update_archetypes(world)` before calling
+    /// `QueryState::iter_manual(world)` here.
     fn prepare(&mut self, _world: &World, _frame: &RenderFramePacket) {}
 
     /// Captures a destination with access to post-process reads across its views.

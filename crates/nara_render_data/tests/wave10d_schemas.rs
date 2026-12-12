@@ -144,6 +144,13 @@ fn wave_11d_2d_rigs_and_emitters_round_trip_through_scene_cook() {
 }
 
 #[test]
+fn colored_outline_and_uuid_camera_targets_round_trip_through_scene_cook() {
+    round_trip(Outline3d::OCCLUDED.with_color(Color::rgb(0.1, 0.8, 0.4)));
+    round_trip(OrbitCamera3d::default().with_target(entity(4)));
+    round_trip(SpringArm3d::default().with_target(entity(5)));
+}
+
+#[test]
 fn terrain_source_requires_four_splat_layers() {
     for count in [0, 3, 5] {
         let source = Terrain3dSource {

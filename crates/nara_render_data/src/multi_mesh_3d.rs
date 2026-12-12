@@ -210,6 +210,8 @@ nara_reflect::__schema_postcard_methods! {
 )]
 pub struct MultiMesh3d {
     #[schema(skip)]
+    pub shared_mesh: Option<std::sync::Arc<MeshAsset>>,
+    #[schema(skip)]
     pub mesh: Option<Handle<MeshAsset>>,
     #[schema(skip)]
     pub material: Option<Handle<Material3dAsset>>,
@@ -233,6 +235,19 @@ pub struct MultiMesh3d {
 }
 
 impl MultiMesh3d {
+    /// Instances shared geometry directly, without registering it as an asset product.
+    #[must_use]
+    pub fn from_mesh(
+        mesh: impl Into<std::sync::Arc<MeshAsset>>,
+        instances: MultiMesh3dInstances,
+    ) -> Self {
+        Self {
+            shared_mesh: Some(mesh.into()),
+            instances,
+            ..Self::default()
+        }
+    }
+
     #[must_use]
     pub fn new(mesh: Handle<MeshAsset>, instances: MultiMesh3dInstances) -> Self {
         Self {
@@ -265,6 +280,7 @@ impl MultiMesh3d {
 impl Default for MultiMesh3d {
     fn default() -> Self {
         Self {
+            shared_mesh: None,
             mesh: None,
             material: None,
             mesh_source: None,

@@ -318,6 +318,60 @@ fn motor_derives_its_shape_and_lands_with_gravity_and_a_collider_offset() {
 }
 
 #[test]
+fn grounded_jump_impulse_composes_with_motor_gravity() {
+    let mut app = app();
+    let world = app.world_mut().unwrap();
+    world
+        .resource_mut::<PhysicsWorld3d>()
+        .set_gravity(Vec3::NEG_Y * 9.81)
+        .unwrap();
+    let floor = world
+        .spawn((cuboid(4.0, 0.5, 4.0), Transform3d::from_xyz(0.0, -0.5, 0.0)))
+        .id();
+    let actor = world
+        .spawn((
+            BALL,
+            CharacterMotor3d::default().with_gravity_scale(1.0),
+            Transform3d::from_xyz(0.0, 0.52, 0.0),
+        ))
+        .id();
+    for _ in 0..10 {
+        app.step_fixed(STEP).unwrap();
+    }
+    let height = |app: &App| {
+        app.world()
+            .resource::<PhysicsWorld3d>()
+            .body_pose(actor)
+            .unwrap()
+            .translation
+            .y
+    };
+    let resting_height = height(&app);
+    let world = app.world_mut().unwrap();
+    let mut state = world.get_mut::<CharacterState3d>(actor).unwrap();
+    assert_eq!(state.movement.unwrap().unwrap().ground_entity, Some(floor));
+    assert!(state.gravity_velocity().length() < 1e-4);
+    state.set_gravity_velocity(Vec3::Y);
+    state.add_gravity_impulse(Vec3::Y * 4.0);
+    assert_eq!(state.gravity_velocity(), Vec3::Y * 5.0);
+    app.step_fixed(STEP).unwrap();
+    let state = app.world().get::<CharacterState3d>(actor).unwrap();
+    assert!(!state.movement.unwrap().unwrap().grounded);
+    assert!((state.gravity_velocity().y - (5.0 - 9.81 * STEP.as_secs_f32())).abs() < 1e-4);
+
+    let mut apex = height(&app);
+    for _ in 0..90 {
+        app.step_fixed(STEP).unwrap();
+        apex = apex.max(height(&app));
+    }
+    assert!((1.1..1.35).contains(&(apex - resting_height)));
+    assert!((height(&app) - resting_height).abs() < 0.03);
+    let state = app.world().get::<CharacterState3d>(actor).unwrap();
+    assert_eq!(state.movement.unwrap().unwrap().ground_entity, Some(floor));
+    assert!(state.gravity_velocity().length() < 1e-4);
+}
+
+#[test]
 fn motor_keeps_tangential_gravity_along_floors_and_ceilings() {
     for direction in [-1.0, 1.0] {
         let mut app = app();

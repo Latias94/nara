@@ -107,7 +107,7 @@ pub(super) struct Scene {
     pub(super) instances: InstanceTable,
     pub(super) target: CapturedScene,
     outline_markers: CachedQuery<(Entity, &'static Outline3d)>,
-    outlined: Option<HashMap<Entity, bool>>,
+    outlined: Option<HashMap<Entity, Outline3d>>,
     light_scene: SceneLights,
     pub(super) reflection_extractor: ReflectionExtractor,
     irradiance_extractor: IrradianceExtractor,
@@ -190,10 +190,7 @@ impl Background {
                 let image = if hdr.is_none() {
                     environment
                         .and_then(|source| resolve_image_product(world, source.image))
-                        .or_else(|| {
-                            sky.image
-                                .and_then(|image| resolve_image_product(world, image))
-                        })
+                        .or_else(|| sky.image.and_then(|image| image.resolve(world)))
                         .cloned()
                 } else {
                     None
@@ -366,6 +363,11 @@ impl Scene {
             let outlined = self
                 .outlined
                 .get_or_insert_with(|| capture_outlines(world, self.outline_markers.iter(world)));
+            let settings = world
+                .get_resource::<crate::OutlineSettings3d>()
+                .copied()
+                .unwrap_or_default();
+            self.instances.set_outline_colors(outlined, settings.color);
             self.target.has_outlines = !outlined.is_empty()
                 && self
                     .instances
@@ -400,7 +402,7 @@ impl Scene {
         self.outlined
             .as_ref()?
             .get(&self.instances.draws[slot].entity)
-            .copied()
+            .map(|outline| outline.occluded)
             .filter(|_| self.has_outlines)
     }
 
@@ -576,25 +578,25 @@ impl Scene {
 fn capture_outlines<'a>(
     world: &World,
     markers: impl Iterator<Item = (Entity, &'a Outline3d)>,
-) -> HashMap<Entity, bool> {
+) -> HashMap<Entity, Outline3d> {
     let mut outlined = HashMap::new();
     let mut scopes = HashMap::new();
     for (entity, marker) in markers {
-        outlined.insert(entity, marker.occluded);
+        outlined.insert(entity, *marker);
         if world.get::<ModelScene3d>(entity).is_some() || world.get::<ModelNode3d>(entity).is_some()
         {
-            scopes.insert(entity, marker.occluded);
+            scopes.insert(entity, *marker);
         }
     }
     let mut pending = Vec::new();
     let mut visited = HashSet::new();
-    for (&root, &occluded) in &scopes {
+    for (&root, &outline) in &scopes {
         if let Some(children) = world.get::<Children>(root) {
             pending.extend(children.iter().copied());
         }
         while let Some(entity) = pending.pop() {
             if !scopes.contains_key(&entity) && visited.insert(entity) {
-                outlined.entry(entity).or_insert(occluded);
+                outlined.entry(entity).or_insert(outline);
                 if let Some(children) = world.get::<Children>(entity) {
                     pending.extend(children.iter().copied());
                 }

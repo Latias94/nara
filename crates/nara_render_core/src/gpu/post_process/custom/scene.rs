@@ -10,85 +10,70 @@ use crate::gpu::post_process::{DEPTH_LABEL, NORMAL_LABEL, VELOCITY_LABEL};
 
 const VIEW_SIZE: Option<wgpu::BufferSize> = wgpu::BufferSize::new(POST_VIEW_SIZE as u64);
 
-#[derive(Default)]
-pub(super) struct SceneInputs {
-    pub(super) inputs: PostProcessSceneInputs,
-    pub(super) labels: Vec<&'static str>,
+pub(super) fn labels(inputs: PostProcessSceneInputs) -> &'static [&'static str] {
+    match inputs.textures {
+        [false, false, false] => &[],
+        [true, false, false] => &[DEPTH_LABEL],
+        [false, true, false] => &[NORMAL_LABEL],
+        [false, false, true] => &[VELOCITY_LABEL],
+        [true, true, false] => &[DEPTH_LABEL, NORMAL_LABEL],
+        [true, false, true] => &[DEPTH_LABEL, VELOCITY_LABEL],
+        [false, true, true] => &[NORMAL_LABEL, VELOCITY_LABEL],
+        [true, true, true] => &[DEPTH_LABEL, NORMAL_LABEL, VELOCITY_LABEL],
+    }
 }
 
-impl SceneInputs {
-    pub(super) fn enable_texture(&mut self, texture: PostProcessSceneTexture) {
-        self.inputs.textures[texture as usize] = true;
-        self.labels.clear();
-        self.labels
-            .extend(self.inputs.textures().map(|texture| match texture {
-                PostProcessSceneTexture::Depth => DEPTH_LABEL,
-                PostProcessSceneTexture::Normals => NORMAL_LABEL,
-                PostProcessSceneTexture::Velocity => VELOCITY_LABEL,
-            }));
+pub(super) fn validate(
+    inputs: PostProcessSceneInputs,
+    device: &wgpu::Device,
+) -> Result<(), WgpuRenderError> {
+    let limits = device.limits();
+    if inputs.view_uniform
+        && (limits.max_bindings_per_bind_group <= POST_VIEW_BINDING
+            || limits.max_uniform_buffer_binding_size < u64::from(POST_VIEW_SIZE)
+            || limits.max_uniform_buffers_per_shader_stage == 0)
+    {
+        return Err(WgpuRenderError::Capacity(
+            "custom post-process view uniform",
+        ));
     }
+    if inputs
+        .textures()
+        .any(|texture| texture.binding() >= limits.max_bindings_per_bind_group)
+        || inputs.textures().count() as u32 + 1 > limits.max_sampled_textures_per_shader_stage
+    {
+        return Err(WgpuRenderError::Capacity(
+            "custom post-process scene textures",
+        ));
+    }
+    Ok(())
+}
 
-    pub(super) fn validate(
-        &self,
-        declared: PostProcessSceneInputs,
-        device: &wgpu::Device,
-    ) -> Result<(), WgpuRenderError> {
-        if declared != self.inputs {
-            return Err(WgpuRenderError::Validation(format!(
-                "custom post-process shader declares scene inputs {:?}, pass enables {:?} (textures ordered depth, normals, velocity)",
-                declared, self.inputs,
-            )));
-        }
-        let limits = device.limits();
-        if self.inputs.view_uniform
-            && (limits.max_bindings_per_bind_group <= POST_VIEW_BINDING
-                || limits.max_uniform_buffer_binding_size < u64::from(POST_VIEW_SIZE)
-                || limits.max_uniform_buffers_per_shader_stage == 0)
-        {
-            return Err(WgpuRenderError::Capacity(
-                "custom post-process view uniform",
-            ));
-        }
-        if self
-            .inputs
-            .textures()
-            .any(|texture| texture.binding() >= limits.max_bindings_per_bind_group)
-            || self.inputs.textures().count() as u32 + 1
-                > limits.max_sampled_textures_per_shader_stage
-        {
-            return Err(WgpuRenderError::Capacity(
-                "custom post-process scene textures",
-            ));
-        }
-        Ok(())
+pub(super) fn bindings(
+    inputs: PostProcessSceneInputs,
+    context: &mut RenderPassContext<'_>,
+    pass: GraphPass<'_>,
+) -> Result<Option<SceneBindings>, WgpuRenderError> {
+    let mut bindings = SceneBindings::default();
+    if inputs.view_uniform {
+        let Some(metadata) = context
+            .active_view_id()
+            .and_then(|view| context.view_3d_metadata(view))
+        else {
+            return Ok(None);
+        };
+        let uniform = ViewUniform::from(metadata);
+        // The frame ring records an ordered copy and keeps inputs distinct across views.
+        bindings.view_uniform = Some(context.upload_buffer(
+            LABEL,
+            wgpu::BufferUsages::UNIFORM,
+            bytemuck::bytes_of(&uniform),
+        )?);
     }
-
-    pub(super) fn bindings(
-        &self,
-        context: &mut RenderPassContext<'_>,
-        pass: GraphPass<'_>,
-    ) -> Result<Option<SceneBindings>, WgpuRenderError> {
-        let mut bindings = SceneBindings::default();
-        if self.inputs.view_uniform {
-            let Some(metadata) = context
-                .active_view_id()
-                .and_then(|view| context.view_3d_metadata(view))
-            else {
-                return Ok(None);
-            };
-            let uniform = ViewUniform::from(metadata);
-            // The frame ring records an ordered copy and keeps inputs distinct across views.
-            bindings.view_uniform = Some(context.upload_buffer(
-                LABEL,
-                wgpu::BufferUsages::UNIFORM,
-                bytemuck::bytes_of(&uniform),
-            )?);
-        }
-        for (index, texture) in self.inputs.textures().enumerate() {
-            bindings.textures[texture as usize] = Some(pass.read(index + 1)?.target.view.clone());
-        }
-        Ok(Some(bindings))
+    for (index, texture) in inputs.textures().enumerate() {
+        bindings.textures[texture as usize] = Some(pass.read(index + 1)?.target.view.clone());
     }
+    Ok(Some(bindings))
 }
 
 pub(super) fn append_layout(

@@ -27,7 +27,7 @@ fn fxaa_in_range(color: vec4f, lows: vec2f, highs: vec2f) -> bool {
     return all(metrics >= lows - vec2f(0.0001)) && all(metrics <= highs + vec2f(0.0001));
 }
 
-fn fxaa(image: texture_2d<f32>, position: vec2f, bounds: vec4i) -> vec4f {
+fn fxaa(image: texture_2d<f32>, position: vec2f, bounds: vec4i, quality: vec3f) -> vec4f {
     let pixel = vec2i(position);
     let center = fxaa_load(image, bounds, pixel);
     let nw = fxaa_contrast(fxaa_load(image, bounds, pixel + vec2i(-1, -1)));
@@ -38,7 +38,7 @@ fn fxaa(image: texture_2d<f32>, position: vec2f, bounds: vec4i) -> vec4f {
     let lows = min(middle, min(min(nw, ne), min(sw, se)));
     let highs = max(middle, max(max(nw, ne), max(sw, se)));
     let ranges = highs - lows;
-    let threshold = max(vec2f(0.0312), highs * 0.125);
+    let threshold = max(vec2f(quality.y), highs * quality.x);
     if all(ranges < threshold) {
         return center;
     }
@@ -60,7 +60,7 @@ fn fxaa(image: texture_2d<f32>, position: vec2f, bounds: vec4i) -> vec4f {
 
         // Filter along the estimated edge with a bounded search span in texel units.
         let span = clamp(dir / (min(abs(dir.x), abs(dir.y)) + reduction[metric]),
-            vec2f(-8.0), vec2f(8.0));
+            vec2f(-quality.z), vec2f(quality.z));
         let inner = (fxaa_sample(image, bounds, texel - span / 6.0)
             + fxaa_sample(image, bounds, texel + span / 6.0)) * 0.5;
         let outer = inner * 0.5 + (fxaa_sample(image, bounds, texel - span * 0.5)

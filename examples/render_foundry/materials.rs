@@ -20,7 +20,6 @@ pub const HARMONIC_CHANNELS: usize = 12;
 pub const CONTAINMENT_CUTOFF: f32 = 0.5;
 
 #[derive(Clone, Copy, Debug, PartialEq, MaterialParameters)]
-#[material(crate = "nara::render3d::material")]
 struct ReactorMaterialParams {
     #[material(id = "foundry.reactor.pulse_color")]
     pulse_color: Vec3,

@@ -235,10 +235,7 @@ impl PostProcessPass for SharedProbe {
         let depth = graph.read(1)?.target;
         let auxiliary = graph.read(2)?.target;
         let (format, source) = if self.outline_mask {
-            (
-                wgpu::TextureFormat::R8Unorm,
-                DEPTH_AND_OUTLINE_PROBE,
-            )
+            (wgpu::TextureFormat::Rgba8Unorm, DEPTH_AND_OUTLINE_PROBE)
         } else {
             (wgpu::TextureFormat::Rgba16Float, SHARED_PROBE)
         };
@@ -439,6 +436,6 @@ const DEPTH_AND_OUTLINE_PROBE: &str = r"
     }
     @fragment fn fs(@builtin(position) position: vec4f) -> @location(0) vec4f {
         let pixel = vec2i(position.xy);
-        return vec4f(textureLoad(depth, pixel, 0), textureLoad(outline, pixel, 0).r, 0.0, 1.0);
+        return vec4f(textureLoad(depth, pixel, 0), textureLoad(outline, pixel, 0).a, 0.0, 1.0);
     }
 ";

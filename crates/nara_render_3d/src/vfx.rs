@@ -1,7 +1,6 @@
 //! Particles, world-space billboards, and ribbons for the 3D renderer.
 
 use nara_app::{App, CoreStage, PluginError, VirtualTime};
-use nara_asset::AssetProductRef;
 use nara_core::{Color, Vec2};
 use nara_ecs::{
     Component, IntoScheduleConfigs, Query, Res, World,
@@ -10,6 +9,7 @@ use nara_ecs::{
         query::{AnyOf, FilteredAccess, QueryBuilder},
     },
 };
+use nara_render_data::ImageRef3d;
 use nara_scene::{
     WorldOriginRebase, WorldOriginRebaseEvent, WorldOriginRebaseSet,
     spatial::{GlobalTransform3d, SpatialSet, Transform3d},
@@ -67,10 +67,18 @@ pub struct Billboard3d {
     pub size: Vec2,
     /// Linear tint with straight alpha.
     pub color: Color,
-    /// Optional resident image product. The renderer uses white while it is unavailable.
-    pub texture: Option<AssetProductRef>,
+    /// Optional resident image. The renderer uses white while it is unavailable.
+    pub texture: Option<ImageRef3d>,
     /// Distance in world units over which the quad fades near opaque geometry. Zero uses a hard test.
     pub soft_depth: f32,
+}
+
+impl Billboard3d {
+    #[must_use]
+    pub fn with_image(mut self, image: impl Into<ImageRef3d>) -> Self {
+        self.texture = Some(image.into());
+        self
+    }
 }
 
 impl Default for Billboard3d {

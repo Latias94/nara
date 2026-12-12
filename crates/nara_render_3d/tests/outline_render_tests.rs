@@ -23,8 +23,8 @@ use nara_render_core::{
     ViewportRect, WorldCanvas, build_image_render_frame_packet,
     frame::build_render_frame_packet_for_source,
     gpu::{
-        GpuContext, PostProcessStage, RenderInput, RenderReport, Renderer, SelectionOutline,
-        post_process::HdrSettings,
+        GpuContext, OutlineSettings3d, PostProcessStage, RenderInput, RenderReport, Renderer,
+        SelectionOutline, post_process::HdrSettings,
     },
     graph::PassId,
 };
@@ -156,6 +156,49 @@ fn outline_mask_tracks_deformed_coverage_and_stays_inside_its_views() {
         assert_eq!(read_image(&gpu, &without_effect.images[0].1), pixels);
         renderer.check_errors().unwrap();
     }
+}
+
+#[test]
+#[ignore = "requires a native Vulkan adapter"]
+fn outline_color_and_width_follow_live_ecs_settings() {
+    let gpu = request_gpu();
+    let mut renderer = selection_renderer(&gpu, true);
+    let mut world = scene_world();
+    let image = image_target(Extent2d::new(32, 32).unwrap());
+    let (mesh, material) = solid_quad(
+        Vec3::new(-0.5, -1.0, 0.0),
+        Vec3::new(0.5, 1.0, 0.0),
+        Color::BLACK,
+    );
+    let selected = world.spawn((mesh, material, Outline3d::VISIBLE)).id();
+    let camera = world.spawn(Camera3d::default()).id();
+    propagate_scene(&mut world);
+    let packet = single_view_frame(image, camera);
+    let (red, _) = render_image(&mut renderer, &world, &packet);
+    let red_count = red.iter().filter(|pixel| pixel[0] > 200).count();
+    assert!(red_count > 0);
+
+    let blue = Color::rgb(0.0, 0.0, 1.0);
+    world.insert_resource(OutlineSettings3d {
+        color: blue,
+        width_px: 3.0,
+    });
+    let (wide, _) = render_image(&mut renderer, &world, &packet);
+    assert!(wide.iter().filter(|pixel| pixel[2] > 200).count() > red_count);
+    assert!(wide.iter().all(|pixel| pixel[0] == 0));
+
+    let green = Color::rgb(0.0, 1.0, 0.0);
+    world
+        .entity_mut(selected)
+        .insert(Outline3d::VISIBLE.with_color(green));
+    let (overridden, _) = render_image(&mut renderer, &world, &packet);
+    assert!(overridden.iter().any(|pixel| pixel[1] > 200));
+    assert!(overridden.iter().all(|pixel| pixel[2] == 0));
+
+    world.resource_mut::<OutlineSettings3d>().width_px = 0.0;
+    let (disabled, report) = render_image(&mut renderer, &world, &packet);
+    assert!(disabled.iter().all(|pixel| *pixel == [0, 0, 0, 255]));
+    assert!(!report.pass_ids(packet.target()).contains(&OUTLINE));
 }
 
 #[test]
@@ -667,7 +710,7 @@ fn selection_renderer(gpu: &GpuContext, register_outline: bool) -> Renderer {
             .register_post_process(
                 OUTLINE,
                 PostProcessStage::AfterToneMapping,
-                SelectionOutline::from_view_mask(Color::rgb(1.0, 0.0, 0.0), Outline3d::MASK_LABEL),
+                SelectionOutline::from_3d_mask(Outline3d::MASK_LABEL),
             )
             .unwrap();
     }
@@ -677,6 +720,10 @@ fn selection_renderer(gpu: &GpuContext, register_outline: bool) -> Renderer {
 fn scene_world() -> World {
     let mut world = World::new();
     world.insert_resource(HdrSettings::linear());
+    world.insert_resource(OutlineSettings3d {
+        color: Color::rgb(1.0, 0.0, 0.0),
+        ..Default::default()
+    });
     world
 }
 

@@ -6,7 +6,7 @@ use nara_app::VirtualTime;
 use nara_core::Vec3;
 use nara_ecs::{
     ChildOf, Component, DetectChanges, DetectChangesMut, Entity, Has, Or, Query, Res, ResMut,
-    Resource, With, World,
+    Resource, With, Without, World, bevy_ecs::entity::EntityIndex,
 };
 pub(crate) use nara_render_data::atmosphere3d::{
     AtmosphereParams, DEFAULT_IBL_SUN_ANGLE, DayNightClock, environment_intensity,
@@ -29,6 +29,15 @@ pub struct DayNightMoonLight;
 
 #[derive(Default, PartialEq, Resource)]
 pub(crate) struct SceneDayNight3d(Option<(Entity, AtmosphericSky3d)>);
+
+struct DrivenEnvironment {
+    key: (bool, EntityIndex),
+    entity: Entity,
+    sky: AtmosphericSky3d,
+    sample: DayNightSample,
+    drive_ambient: bool,
+    drive_camera_fog: bool,
+}
 
 pub(crate) fn scene_environment(world: &World) -> Option<Entity> {
     world
@@ -109,10 +118,11 @@ pub(crate) fn update_day_night(
     mut cycles: Cycles,
     mut lights: CelestialLights,
     mut ambient: Query<&mut AmbientLight>,
+    mut camera_fog: Query<(&Camera3d, &InheritedVisibility, &mut Fog3d), Without<DayNightCycle3d>>,
     transforms: Query<&GlobalTransform3d>,
     mut scene: ResMut<SceneDayNight3d>,
 ) {
-    let mut scene_cycle: Option<(_, Entity, AtmosphericSky3d, DayNightSample, bool)> = None;
+    let mut scene_cycle: Option<DrivenEnvironment> = None;
     for (entity, cycle, camera, visibility, sky, fog, environment) in &mut cycles {
         let mut snapshot = sky.as_deref().copied().unwrap_or(AtmosphericSky3d::CLEAR);
         cycle.apply_to_sky(&mut snapshot);
@@ -122,6 +132,7 @@ pub(crate) fn update_day_night(
         let atmosphere = AtmosphereParams::from(&snapshot);
         let scale = environment_intensity(environment.copied().unwrap_or_default());
         let sample = atmosphere.day_night_sample(scale);
+        let drive_camera_fog = cycle.drive_fog && camera.is_none() && fog.is_none();
         if cycle.drive_fog
             && let Some(mut fog) = fog
         {
@@ -134,17 +145,44 @@ pub(crate) fn update_day_night(
         let key = (camera.is_some(), entity.index());
         if camera.is_none_or(|camera| camera.enabled)
             && visibility.get()
-            && scene_cycle.is_none_or(|(previous, ..)| key < previous)
+            && scene_cycle
+                .as_ref()
+                .is_none_or(|previous| key < previous.key)
         {
-            scene_cycle = Some((key, entity, snapshot, sample, cycle.drive_ambient));
+            scene_cycle = Some(DrivenEnvironment {
+                key,
+                entity,
+                sky: snapshot,
+                sample,
+                drive_ambient: cycle.drive_ambient,
+                drive_camera_fog,
+            });
         }
     }
-    scene.set_if_neq(SceneDayNight3d(scene_cycle.and_then(
-        |((camera, _), entity, sky, ..)| (!camera).then_some((entity, sky)),
+    scene.set_if_neq(SceneDayNight3d(scene_cycle.as_ref().and_then(
+        |environment| (!environment.key.0).then_some((environment.entity, environment.sky)),
     )));
-    let Some((_, _, _, sample, drive_ambient)) = scene_cycle else {
+    let Some(DrivenEnvironment {
+        sample,
+        drive_ambient,
+        drive_camera_fog,
+        ..
+    }) = scene_cycle
+    else {
         return;
     };
+    if drive_camera_fog {
+        for (_, _, mut fog) in camera_fog
+            .iter_mut()
+            .filter(|(camera, visibility, _)| camera.enabled && visibility.get())
+        {
+            let updated = Fog3d {
+                color: sample.horizon_fog_color,
+                ..*fog
+            };
+            fog.set_if_neq(updated);
+        }
+    }
     if drive_ambient {
         for mut light in &mut ambient {
             light.set_if_neq(AmbientLight {

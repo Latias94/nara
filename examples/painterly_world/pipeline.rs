@@ -286,7 +286,7 @@ impl Pipelines {
     fn new(device: &wgpu::Device, epoch: GpuEpoch) -> Self {
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("painterly.shader"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("painterly.post.wgsl").into()),
+            source: wgpu::ShaderSource::Wgsl(include_str!("painterly_passes.wgsl").into()),
         });
         Self {
             epoch,

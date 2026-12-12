@@ -136,7 +136,9 @@ fn after_opaque_depth_occludes_visible_outlines() {
         Vec3::NEG_Z * 4.0,
         unlit(Color::rgb(0.0, 0.0, 1.0), MaterialAlphaMode::Opaque),
     );
-    world.entity_mut(mesh).insert(Outline3d::VISIBLE);
+    world
+        .entity_mut(mesh)
+        .insert(Outline3d::VISIBLE.with_color(Color::rgb(0.0, 1.0, 0.0)));
     let camera = world.spawn(Camera3d::default()).id();
     propagate_scene(&mut world);
     let input = RenderInput::capture(
@@ -151,7 +153,7 @@ fn after_opaque_depth_occludes_visible_outlines() {
             .register_post_process(
                 PassId("test.visible_outline"),
                 PostProcessStage::BeforeToneMapping,
-                SelectionOutline::from_view_mask(Color::rgb(0.0, 1.0, 0.0), Outline3d::MASK_LABEL),
+                SelectionOutline::from_3d_mask(Outline3d::MASK_LABEL),
             )
             .unwrap();
         let (baseline, _) = renderer.render_to_image(&world, &input).unwrap();
@@ -415,8 +417,6 @@ struct PostProcessView {
             PassId("test.custom_view_uniform"),
             PostProcessStage::AfterView,
             CustomPostProcess::new(handle)
-                .with_normals()
-                .with_view_uniform()
                 .with_view_scope(PostProcessViewScope::Views(vec![view.id])),
         )
         .unwrap();
@@ -517,11 +517,11 @@ fn late_velocity_effect_only_runs_for_views_that_publish_motion() {
         .register_post_process(
             PassId("test.late_velocity"),
             PostProcessStage::AfterToneMapping,
-            CustomPostProcess::new(shader)
-                .with_velocity()
-                .with_view_scope(nara_render_core::gpu::PostProcessViewScope::Views(
+            CustomPostProcess::new(shader).with_view_scope(
+                nara_render_core::gpu::PostProcessViewScope::Views(
                     views.iter().map(|view| view.id).collect(),
-                )),
+                ),
+            ),
         )
         .unwrap();
     let input = RenderInput::capture(&world, single_target(image, views));

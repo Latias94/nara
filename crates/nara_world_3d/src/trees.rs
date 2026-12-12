@@ -14,7 +14,7 @@ use nara_asset::{
     },
 };
 use nara_core::{AssetId, Color, Vec4};
-use nara_ecs::{ChildOf, Entity, Mut, World};
+use nara_ecs::{ChildOf, Entity, Mut, World, bevy_ecs::world::WorldId};
 use nara_render_3d::{
     LodGroup3d, LodLevel3d, Material3d, Material3dOptions, Mesh3d, StandardMaterial,
 };
@@ -264,6 +264,8 @@ pub struct GeneratedTreeLods {
     image_products: [AssetProductRef; 3],
     radius: f32,
     height: f32,
+    #[cfg(feature = "physics")]
+    trunk_radius: f32,
 }
 
 impl GeneratedTreeLods {
@@ -442,11 +444,43 @@ pub struct ProceduralTreeInstance3d {
     pub canopy: Entity,
 }
 
+/// Per-instance overrides for the stock three-LOD tree.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct TreeSpawnOptions {
+    /// Wind phase in radians. Defaults to zero.
+    pub wind_phase: Option<f32>,
+    /// Sway amplitude in meters. Defaults to 0.18.
+    pub wind_amplitude: Option<f32>,
+    /// Leaf flutter amplitude in meters. Defaults to 0.065.
+    pub wind_flutter: Option<f32>,
+    /// Descending coverage fractions. Defaults to `[0.13, 0.041, 0.0]`.
+    pub lod_coverages: Option<[f32; 3]>,
+    /// Adds a static cylinder around the lower trunk. Requires the `physics` feature.
+    pub trunk_collider: bool,
+}
+
+/// Tree assets registered in one world. Reuse this to spawn a grove without re-registering assets.
+pub struct PreparedTreeAssets<'a> {
+    world: WorldId,
+    lods: &'a GeneratedTreeLods,
+    default_lods: (LodGroup3d, LodGroup3d),
+    bark_hook: Material3d,
+    canopy_hook: Material3d,
+}
+
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum TreeSpawnError {
     #[error("spawning a procedural tree requires the AssetPlugin")]
     MissingAssetServer,
+    #[error("tree assets are registered in a different world")]
+    WrongWorld,
+    #[cfg(not(feature = "physics"))]
+    #[error("trunk colliders require the nara_world_3d physics feature")]
+    MissingPhysicsFeature,
+    #[cfg(feature = "physics")]
+    #[error("a trunk collider requires positive finite dimensions after scaling")]
+    InvalidTrunkCollider,
     #[error(transparent)]
     Generation(#[from] TreeGenerationError),
     #[error(transparent)]
@@ -481,11 +515,26 @@ impl ProceduralTree3d {
         world: &mut World,
         transform: Transform3d,
     ) -> Result<ProceduralTreeInstance3d, TreeSpawnError> {
+        self.spawn_with_options(world, transform, TreeSpawnOptions::default())
+    }
+
+    /// Spawns a tree with per-instance wind, LOD, and collision settings.
+    pub fn spawn_with_options(
+        &self,
+        world: &mut World,
+        transform: Transform3d,
+        options: TreeSpawnOptions,
+    ) -> Result<ProceduralTreeInstance3d, TreeSpawnError> {
+        self.prepare(world)?.spawn(world, transform, options)
+    }
+
+    /// Registers the bark, canopy, and their LOD products once in the destination world.
+    pub fn prepare(&self, world: &mut World) -> Result<PreparedTreeAssets<'_>, TreeSpawnError> {
         if !world.contains_resource::<AssetServer>() {
             return Err(TreeSpawnError::MissingAssetServer);
         }
         let lods = &self.lods;
-        let (bark_lods, canopy_lods) = lods.to_lod_groups([0.13, 0.041, 0.0])?;
+        let default_lods = lods.to_lod_groups([0.13, 0.041, 0.0])?;
         let (bark_hook, canopy_hook) = lods.wind_sway_materials()?;
         world.init_resource::<Assets<MeshAsset>>();
         world.init_resource::<Assets<ImageAsset>>();
@@ -498,29 +547,13 @@ impl ProceduralTree3d {
                 )
             })
         })?;
-        let wind = lods.wind_sway_instance(0.0, 0.18, 0.065);
-        let root = world.spawn(transform).id();
-        let bark = world
-            .spawn((
-                ChildOf(root),
-                Mesh3d(lods.bark[0].clone()),
-                lods.bark_material.clone(),
-                bark_lods,
-                bark_hook,
-                wind,
-            ))
-            .id();
-        let canopy = world
-            .spawn((
-                ChildOf(root),
-                Mesh3d(lods.canopy[0].clone()),
-                lods.canopy_material.clone(),
-                canopy_lods,
-                canopy_hook,
-                wind,
-            ))
-            .id();
-        Ok(ProceduralTreeInstance3d { root, bark, canopy })
+        Ok(PreparedTreeAssets {
+            world: world.id(),
+            lods,
+            default_lods,
+            bark_hook,
+            canopy_hook,
+        })
     }
 
     pub fn export_glb(&self) -> Result<Vec<u8>, GlbExportError> {
@@ -593,7 +626,97 @@ impl ProceduralTree3d {
             image_products,
             radius,
             height: params.height,
+            #[cfg(feature = "physics")]
+            trunk_radius: params.trunk_radius,
         })
+    }
+}
+
+impl PreparedTreeAssets<'_> {
+    /// Spawns an instance sharing the registered products and material hooks.
+    pub fn spawn(
+        &self,
+        world: &mut World,
+        transform: Transform3d,
+        options: TreeSpawnOptions,
+    ) -> Result<ProceduralTreeInstance3d, TreeSpawnError> {
+        if world.id() != self.world {
+            return Err(TreeSpawnError::WrongWorld);
+        }
+        let lods = self.lods;
+        let (bark_lods, canopy_lods) = match options.lod_coverages {
+            Some(coverages) => lods.to_lod_groups(coverages)?,
+            None => self.default_lods.clone(),
+        };
+        let wind = lods.wind_sway_instance(
+            options.wind_phase.unwrap_or(0.0),
+            options.wind_amplitude.unwrap_or(0.18),
+            options.wind_flutter.unwrap_or(0.065),
+        );
+        #[cfg(not(feature = "physics"))]
+        if options.trunk_collider {
+            return Err(TreeSpawnError::MissingPhysicsFeature);
+        }
+        #[cfg(feature = "physics")]
+        let collider = options
+            .trunk_collider
+            .then(|| self.trunk_collider(transform))
+            .transpose()?;
+
+        let root = world.spawn(transform).id();
+        #[cfg(feature = "physics")]
+        if let Some(collider) = collider {
+            world.entity_mut(root).insert(collider);
+        }
+        let bark = world
+            .spawn((
+                ChildOf(root),
+                Mesh3d::from(Arc::clone(&lods.bark[0])),
+                lods.bark_material.clone(),
+                bark_lods,
+                self.bark_hook.clone(),
+                wind,
+            ))
+            .id();
+        let canopy = world
+            .spawn((
+                ChildOf(root),
+                Mesh3d::from(Arc::clone(&lods.canopy[0])),
+                lods.canopy_material.clone(),
+                canopy_lods,
+                self.canopy_hook.clone(),
+                wind,
+            ))
+            .id();
+        Ok(ProceduralTreeInstance3d { root, bark, canopy })
+    }
+
+    #[cfg(feature = "physics")]
+    fn trunk_collider(
+        &self,
+        transform: Transform3d,
+    ) -> Result<(nara_physics3d::Collider3d, nara_physics3d::ColliderOffset3d), TreeSpawnError>
+    {
+        use nara_core::{Quat, Vec3};
+        use nara_physics3d::{Collider3d, ColliderOffset3d, PhysicsPose3d};
+
+        let center = self.lods.height * 0.225 * transform.scale.y;
+        let radius = self.lods.trunk_radius * transform.scale.x.abs().max(transform.scale.z.abs());
+        if !transform.scale.is_finite()
+            || !center.is_finite()
+            || center == 0.0
+            || !radius.is_finite()
+            || radius <= 0.0
+        {
+            return Err(TreeSpawnError::InvalidTrunkCollider);
+        }
+        Ok((
+            Collider3d::CylinderY {
+                half_height: center.abs(),
+                radius,
+            },
+            ColliderOffset3d(PhysicsPose3d::new(Vec3::Y * center, Quat::IDENTITY)),
+        ))
     }
 }
 

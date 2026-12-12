@@ -1,4 +1,4 @@
-use nara_asset::AssetEvents;
+use nara_asset::{AssetEvents, AssetServer};
 
 use super::*;
 
@@ -37,8 +37,6 @@ fn code_first_prepared_capture_binds_the_actual_slot_without_a_managed_catalog()
         )
         .unwrap()
     };
-    assert!(PreparedImageSnapshot::capture(handle, &images, &states).is_none());
-    images.insert(handle, image(vec![255, 0, 0, 255]));
     assert!(PreparedImageSnapshot::capture(handle, &images, &states).is_none());
     images
         .commit_loaded(
@@ -81,4 +79,114 @@ fn code_first_prepared_capture_binds_the_actual_slot_without_a_managed_catalog()
     drop(prepared);
     assert_eq!(retained.resource().pixels(), &[255, 0, 0, 255]);
     assert_eq!(second.resource().pixels(), &[0, 255, 0, 255]);
+}
+
+#[test]
+fn anonymous_image_added_to_the_store_uses_its_slot_revision() {
+    let mut images = Assets::default();
+    let states = AssetStates::default();
+    let image = |pixels| {
+        ImageAsset::new(
+            ImageExtent::new(1, 1),
+            ImageFormat::Rgba8,
+            ImageColorSpace::Srgb,
+            pixels,
+        )
+        .unwrap()
+    };
+    let handle = images
+        .add(&mut AssetServer::default(), image(vec![255, 0, 0, 255]))
+        .unwrap();
+    let first = PreparedImageSnapshot::capture(handle, &images, &states).unwrap();
+    assert_eq!(first.identity().asset_version(), AssetVersion::ZERO);
+    images.insert(handle, image(vec![0, 255, 0, 255]));
+    let second = PreparedImageSnapshot::capture(handle, &images, &states).unwrap();
+    assert_ne!(
+        first.identity().slot_revision(),
+        second.identity().slot_revision()
+    );
+    assert_eq!(second.resource().pixels(), &[0, 255, 0, 255]);
+}
+
+#[cfg(all(
+    feature = "image-runtime",
+    feature = "render-prepare",
+    not(target_family = "wasm")
+))]
+#[test]
+fn unpublished_loading_and_failed_images_stay_unprepared() {
+    use crate::image::{ImagePlugin, ImagePreparePlugin};
+    use nara_app::App;
+    use nara_asset::{
+        AssetAppExt, AssetPlugin, LoadState, NpakEntryKind, RuntimeAssetMode, RuntimeAssetSource,
+        load_asset_sync, source::asset_id_path,
+    };
+    use nara_core::vfs::MemoryAssetSource;
+
+    let id = "0193a100-1111-7000-8000-000000000063".parse().unwrap();
+    let mut source = MemoryAssetSource::new();
+    source
+        .insert(&asset_id_path(id), b"invalid cooked image")
+        .unwrap();
+    let mut app = App::new();
+    app.add_plugins((AssetPlugin, ImagePlugin, ImagePreparePlugin))
+        .unwrap();
+    app.set_asset_source(RuntimeAssetSource::from_memory_with_kinds(
+        RuntimeAssetMode::Cooked,
+        source,
+        [(id, NpakEntryKind::Image)],
+    ))
+    .unwrap();
+    let handle = app
+        .world_mut()
+        .unwrap()
+        .resource_mut::<AssetServer>()
+        .load_id::<ImageAsset>(id)
+        .unwrap();
+    let image = ImageAsset::new(
+        ImageExtent::new(1, 1),
+        ImageFormat::Rgba8,
+        ImageColorSpace::Linear,
+        vec![255; 4],
+    )
+    .unwrap();
+    app.world_mut()
+        .unwrap()
+        .resource_mut::<Assets<ImageAsset>>()
+        .insert(handle, image);
+    app.update_with_delta(std::time::Duration::ZERO).unwrap();
+    let assert_unprepared = |world: &nara_ecs::World| {
+        let images = world.resource::<Assets<ImageAsset>>();
+        let states = world.resource::<AssetStates>();
+        assert!(images.get(handle).is_some());
+        assert!(PreparedImageSnapshot::capture(handle, images, states).is_none());
+        assert!(
+            world
+                .resource::<PreparedImages>()
+                .get(image_resource_key(handle))
+                .is_none()
+        );
+    };
+    let world = app.world();
+    assert_eq!(
+        world
+            .resource::<AssetStates>()
+            .state(handle.id())
+            .unwrap()
+            .load_state(),
+        &LoadState::Loading
+    );
+    assert_unprepared(world);
+    assert!(load_asset_sync::<ImageAsset>(app.world_mut().unwrap(), id).is_err());
+    app.update_with_delta(std::time::Duration::ZERO).unwrap();
+    let world = app.world();
+    assert!(matches!(
+        world
+            .resource::<AssetStates>()
+            .state(handle.id())
+            .unwrap()
+            .load_state(),
+        LoadState::Failed { .. }
+    ));
+    assert_unprepared(world);
 }

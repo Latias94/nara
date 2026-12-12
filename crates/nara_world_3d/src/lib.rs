@@ -37,8 +37,9 @@ pub use nara_render_data::{
 pub use nara_render_data::{FoliageField3dSource, Terrain3dSource};
 pub use terrain::{Terrain3d, TerrainFeature3d, TerrainLayer3d};
 pub use trees::{
-    GeneratedTreeLods, ProceduralTree3d, ProceduralTreeInstance3d, TreeGenerationError, TreeParams,
-    TreePreset, TreeSpawnError, spawn_procedural_tree,
+    GeneratedTreeLods, PreparedTreeAssets, ProceduralTree3d, ProceduralTreeInstance3d,
+    TreeGenerationError, TreeParams, TreePreset, TreeSpawnError, TreeSpawnOptions,
+    spawn_procedural_tree,
 };
 pub use water::{
     OceanSpectrumConfig, Water3d, WaterFeature3d, WaterPlanarReflection, WaterPlanarReflections,
@@ -50,11 +51,12 @@ pub mod prelude {
     pub use crate::{
         FogGridDimensions, FogVolume3d, FogVolumeBlend3d, FogVolumeShape3d, FoliageField3d,
         FoliageField3dSource, GeneratedTreeLods, Heightfield3dAsset, HeightfieldError,
-        InteractorShape3d, OceanSpectrumConfig, ProceduralTree3d, ProceduralTreeInstance3d,
-        Terrain3d, Terrain3dSource, TerrainLayer3d, TreeGenerationError, TreeParams, TreePreset,
-        TreeSpawnError, VolumetricClouds3d, VolumetricFog3d, VolumetricGodrays3d, Water3d,
-        WaterPlanarReflection, WaterPlanarReflections, WaterSurfaceSample, WaterWaveModel,
-        World3dPlugin, WorldInteractor3d, WorldInteractorState3d, spawn_procedural_tree,
+        InteractorShape3d, OceanSpectrumConfig, PreparedTreeAssets, ProceduralTree3d,
+        ProceduralTreeInstance3d, Terrain3d, Terrain3dSource, TerrainLayer3d, TreeGenerationError,
+        TreeParams, TreePreset, TreeSpawnError, TreeSpawnOptions, VolumetricClouds3d,
+        VolumetricFog3d, VolumetricGodrays3d, Water3d, WaterPlanarReflection,
+        WaterPlanarReflections, WaterSurfaceSample, WaterWaveModel, World3dPlugin,
+        WorldInteractor3d, WorldInteractorState3d, spawn_procedural_tree,
     };
     #[cfg(feature = "physics")]
     pub use crate::{TerrainCollider3d, WaterFloater3d};

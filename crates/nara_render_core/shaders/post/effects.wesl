@@ -1,13 +1,17 @@
 import package::core::color::{linear_to_srgb, srgb_to_linear};
 import package::post::fullscreen::fullscreen_position;
 import package::post::fxaa::fxaa;
-import package::post::outline::{sobel_edge, sobel_taps};
+import package::post::outline::{outline_at, sobel_taps};
 import package::post::sanitize::{POST_HALF_FLOAT_MAX, sanitize_post_color};
 import package::post::vignette::vignette_multiplier;
 
 @group(0) @binding(0) var source: texture_2d<f32>;
 @group(0) @binding(1) var linear_sampler: sampler;
-@group(0) @binding(2) var<uniform> parameters: vec4f;
+struct EffectSettings {
+    primary: vec4f,
+    secondary: vec4f,
+};
+@group(0) @binding(2) var<uniform> parameters: EffectSettings;
 @group(0) @binding(3) var color_lut: texture_3d<f32>;
 @group(0) @binding(4) var selection_mask: texture_2d<f32>;
 @group(0) @binding(5) var<storage, read> selection_viewports: array<vec4u>;
@@ -25,7 +29,7 @@ fn inclusive_texel_bounds(viewport: vec4u) -> vec4i {
 
 @fragment
 fn fs_fxaa(@builtin(position) position: vec4f) -> @location(0) vec4f {
-    return fxaa(source, position.xy, inclusive_texel_bounds(effect_viewport));
+    return fxaa(source, position.xy, inclusive_texel_bounds(effect_viewport), parameters.primary.xyz);
 }
 
 @fragment
@@ -34,14 +38,23 @@ fn fs_color_grading(@builtin(position) position: vec4f) -> @location(0) vec4f {
     if color.a <= 0.0 {
         return vec4f(0.0);
     }
-    let size = vec3f(textureDimensions(color_lut));
-    // The LUT domain spans the centers of the first and last texels.
-    let straight = clamp(color.rgb / color.a, vec3f(0.0), vec3f(1.0));
-    let srgb_domain = parameters.x != 0.0;
-    let input = select(straight, linear_to_srgb(straight), srgb_domain);
-    let uvw = (input * (size - vec3f(1.0)) + vec3f(0.5)) / size;
-    let texel = textureSampleLevel(color_lut, linear_sampler, uvw, 0.0).rgb;
-    let graded = select(texel, srgb_to_linear(texel), srgb_domain);
+    var graded = color.rgb / color.a * parameters.primary.x;
+    graded = (graded - vec3f(0.18)) * parameters.primary.y + vec3f(0.18);
+    let luminance = dot(graded, vec3f(0.2126, 0.7152, 0.0722));
+    graded = mix(vec3f(luminance), graded, parameters.primary.z);
+    let warmth = parameters.secondary.x * 0.25;
+    let tint = parameters.secondary.y * 0.25;
+    graded = max(graded * vec3f(1.0 + warmth + tint, 1.0 - tint, 1.0 - warmth + tint), vec3f(0.0));
+    if parameters.secondary.w != 0.0 {
+        let size = vec3f(textureDimensions(color_lut));
+        let straight = clamp(graded, vec3f(0.0), vec3f(1.0));
+        let srgb_domain = parameters.secondary.z != 0.0;
+        let input = select(straight, linear_to_srgb(straight), srgb_domain);
+        let uvw = (input * (size - vec3f(1.0)) + vec3f(0.5)) / size;
+        let texel = textureSampleLevel(color_lut, linear_sampler, uvw, 0.0).rgb;
+        graded = select(texel, srgb_to_linear(texel), srgb_domain);
+    }
+    graded = min(graded, vec3f(POST_HALF_FLOAT_MAX));
     return vec4f(graded * color.a, color.a);
 }
 
@@ -51,16 +64,16 @@ fn fs_vignette(@builtin(position) position: vec4f) -> @location(0) vec4f {
     let extent = vec2f(effect_viewport.zw - effect_viewport.xy);
     let uv = (position.xy - vec2f(effect_viewport.xy)) / extent;
     let aspect = extent / min(extent.x, extent.y);
-    let radial_scale = mix(vec2f(1.0), aspect, parameters.z);
-    return vec4f(color.rgb * vignette_multiplier(uv, radial_scale, parameters.x, parameters.y), color.a);
+    let radial_scale = mix(vec2f(1.0), aspect, parameters.primary.z);
+    return vec4f(color.rgb * vignette_multiplier(uv, radial_scale, parameters.primary.x, parameters.primary.y), color.a);
 }
 
 @fragment
 fn fs_selection_outline(@builtin(position) position: vec4f) -> @location(0) vec4f {
     let pixel = vec2i(position.xy);
     let color = sanitize_post_color(textureLoad(source, pixel, 0), -POST_HALF_FLOAT_MAX);
-    let taps = sobel_taps(pixel, inclusive_texel_bounds(effect_viewport));
-    let outline = parameters * sobel_edge(selection_mask, taps);
+    let taps = sobel_taps(pixel, inclusive_texel_bounds(effect_viewport), 1);
+    let outline = outline_at(selection_mask, taps, parameters.primary, false);
     return outline + color * (1.0 - outline.a);
 }
 
@@ -81,7 +94,7 @@ fn fs_selection_outline_views(@builtin(position) position: vec4f) -> @location(0
                 max(viewport.xy, effect_viewport.xy),
                 min(viewport.zw, effect_viewport.zw),
             );
-            var taps = sobel_taps(vec2i(pixel), inclusive_texel_bounds(region));
+            var taps = sobel_taps(vec2i(pixel), inclusive_texel_bounds(region), i32(round(parameters.secondary.x)));
             for (var k = owner + 1u; k < viewport_count; k += 1u) {
                 let front = selection_viewports[k];
                 for (var i = 0u; i < 8u; i += 1u) {
@@ -90,7 +103,7 @@ fn fs_selection_outline_views(@builtin(position) position: vec4f) -> @location(0
                     }
                 }
             }
-            let outline = parameters * sobel_edge(selection_mask, taps);
+            let outline = outline_at(selection_mask, taps, parameters.primary, parameters.secondary.y != 0.0);
             return outline + color * (1.0 - outline.a);
         }
     }

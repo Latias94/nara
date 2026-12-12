@@ -66,7 +66,6 @@ fn after_bloom_reads_hdr_glow_and_feeds_tone_mapping() {
     let mut world = World::new();
     world.insert_resource(HdrSettings {
         tone_mapping: ToneMapping::Aces,
-        ..Default::default()
     });
     let mut renderer = vulkan_renderer();
     install_highlight(&mut renderer, Color::rgb(512.0, 0.0, 0.0));
@@ -96,9 +95,9 @@ fn after_bloom_reads_hdr_glow_and_feeds_tone_mapping() {
         ("MipChain", Some(BloomMode::MipChain)),
     ];
     let inputs = cases.map(|(_, bloom)| {
-        world.resource_mut::<HdrSettings>().bloom = bloom.unwrap_or_default();
         world.insert_resource(PostProcessSettings {
-            bloom: bloom.map(|_| BloomSettings {
+            bloom: bloom.map(|mode| BloomSettings {
+                mode,
                 threshold: 1.0,
                 intensity: 4.0,
                 radius: 8.0,
@@ -200,10 +199,10 @@ fn fused_bloom_applies_exposure_before_materializing_half_float_radiance() {
     let mut world = World::new();
     world.insert_resource(HdrSettings {
         tone_mapping: ToneMapping::None,
-        bloom: BloomMode::MipChain,
     });
     world.insert_resource(PostProcessSettings {
         bloom: Some(BloomSettings {
+            mode: BloomMode::MipChain,
             threshold: 0.0,
             intensity: 14.0,
             radius: 0.0,

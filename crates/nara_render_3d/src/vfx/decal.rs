@@ -67,6 +67,15 @@ pub struct DecalMaterial3d {
     pub texture: Option<Handle<ImageAsset>>,
 }
 
+impl DecalMaterial3d {
+    #[must_use]
+    pub const fn from_image(image: Handle<ImageAsset>) -> Self {
+        Self {
+            texture: Some(image),
+        }
+    }
+}
+
 /// Suppresses decal projection onto the visible opaque or alpha-masked fragments of a mesh.
 #[derive(Clone, Copy, Debug, Default, Component)]
 pub struct NotDecalReceiver;

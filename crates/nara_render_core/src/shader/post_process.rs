@@ -41,6 +41,15 @@ impl PostProcessShaderAsset {
         })))
     }
 
+    /// Lowers a code-first effect using the embedded `nara::` modules.
+    #[cfg(feature = "shader-wesl")]
+    pub fn from_wesl(source: super::WeslSource<'_>) -> Result<Self, PostProcessShaderError> {
+        let wgsl = super::compile_post_process_wesl(source, |path, _| {
+            Err(format!("no project module resolver for {path}"))
+        })?;
+        Self::from_wgsl(wgsl)
+    }
+
     /// Reads the plain UTF-8 WGSL product emitted by Cook.
     pub fn from_cooked(bytes: &[u8]) -> Result<Self, PostProcessShaderError> {
         check_source_size(bytes.len())?;
@@ -103,6 +112,9 @@ impl nara_asset::AssetLoader for PostProcessShaderLoader {
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum PostProcessShaderError {
+    #[cfg(feature = "shader-wesl")]
+    #[error(transparent)]
+    Wesl(#[from] super::WeslError),
     #[error("post-process shader source exceeds the 1 MiB limit")]
     SourceLimit,
     #[error("post-process shader is not UTF-8")]

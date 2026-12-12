@@ -10,7 +10,7 @@ use nara::{
     render_core::{Extent2d, RenderTarget, ViewDimension, graph::PassId},
     render_wgpu::{
         BloomSettings, Fxaa, PostProcessSettings, PostProcessStage, RenderPassRegistry,
-        post_process::{BloomMode, HdrSettings, ToneMapping},
+        post_process::BloomMode,
     },
     render3d::geometry,
     ui::{
@@ -155,12 +155,9 @@ pub fn setup_shrine(
     sync_hud(&settings, &mut hud_state);
 
     app.insert_resource(settings)?
-        .insert_resource(HdrSettings {
-            tone_mapping: ToneMapping::AgX,
-            bloom: BloomMode::MipChain,
-        })?
         .insert_resource(PostProcessSettings {
             bloom: Some(BloomSettings {
+                mode: BloomMode::MipChain,
                 threshold: 1.15,
                 intensity: 0.34,
                 radius: 7.5,
@@ -967,6 +964,7 @@ fn handle_shrine_keys(
     if keys.just_pressed(KeyCode::KeyB) {
         settings.bloom_enabled = !settings.bloom_enabled;
         post.bloom = settings.bloom_enabled.then_some(BloomSettings {
+            mode: BloomMode::MipChain,
             threshold: 1.15,
             intensity: 0.34,
             radius: 7.5,

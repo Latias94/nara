@@ -379,20 +379,26 @@ fn fs_wireframe() -> @location(0) vec4f {
     return vec4f(0.18, 0.85, 0.96, 1.0);
 }
 
-@fragment
-fn fs_outline() -> @location(0) f32 {
-    return 1.0;
+fn outline_color(input: Varyings, coverage: f32) -> vec4f {
+    let color = unpack4x8unorm(draws[input.draw_index].outline_color);
+    let opacity = color.a * coverage;
+    return vec4f(color.rgb * opacity, opacity);
 }
 
 @fragment
-fn fs_outline_mask(input: Varyings, @builtin(front_facing) front: bool) -> @location(0) f32 {
+fn fs_outline(input: Varyings) -> @location(0) vec4f {
+    return outline_color(input, 1.0);
+}
+
+@fragment
+fn fs_outline_mask(input: Varyings, @builtin(front_facing) front: bool) -> @location(0) vec4f {
     clip_alpha(coverage_surface(input, front));
-    return 1.0;
+    return outline_color(input, 1.0);
 }
 
 @fragment
-fn fs_outline_blend(input: Varyings, @builtin(front_facing) front: bool) -> @location(0) f32 {
-    return coverage_surface(input, front).base_color.a;
+fn fs_outline_blend(input: Varyings, @builtin(front_facing) front: bool) -> @location(0) vec4f {
+    return outline_color(input, coverage_surface(input, front).base_color.a);
 }
 
 @fragment
@@ -413,23 +419,23 @@ fn fs_wireframe_lod(input: Varyings) -> @location(0) vec4f {
 }
 
 @fragment
-fn fs_outline_lod(input: Varyings) -> @location(0) f32 {
+fn fs_outline_lod(input: Varyings) -> @location(0) vec4f {
     clip_lod(input);
-    return 1.0;
+    return outline_color(input, 1.0);
 }
 
 @fragment
-fn fs_outline_mask_lod(input: Varyings, @builtin(front_facing) front: bool) -> @location(0) f32 {
+fn fs_outline_mask_lod(input: Varyings, @builtin(front_facing) front: bool) -> @location(0) vec4f {
     clip_alpha(coverage_surface(input, front));
     clip_lod(input);
-    return 1.0;
+    return outline_color(input, 1.0);
 }
 
 @fragment
-fn fs_outline_blend_lod(input: Varyings, @builtin(front_facing) front: bool) -> @location(0) f32 {
+fn fs_outline_blend_lod(input: Varyings, @builtin(front_facing) front: bool) -> @location(0) vec4f {
     let alpha = coverage_surface(input, front).base_color.a;
     clip_lod(input);
-    return alpha;
+    return outline_color(input, alpha);
 }
 
 @if(!CUSTOM_MATERIAL)

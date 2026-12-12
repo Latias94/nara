@@ -46,7 +46,7 @@ nara_shader_build = { workspace = true, features = ["wesl"] }
 [dev-dependencies]
 naga.workspace = true
 nara_shader_build.workspace = true
-nara_asset = { workspace = true, features = ["cooked", "mip-bake"] }
+nara_asset = { workspace = true, features = ["cooked", "mip-bake", "tasks"] }
 
 [features]
 default = []

@@ -55,6 +55,7 @@ pub use model_scene::{
 };
 pub use motion::{MotionVectors3d, TemporalJitter3d, ViewJitter3d, ViewJitters3d, halton_2_3};
 pub use nara_render_core::gpu::ViewTemporalContext;
+pub use nara_render_core::prelude::OutlineSettings3d;
 pub use nara_render_data::{
     AreaLight3d, CameraShake3d, GtaoSettings, LightCookie3d, MaterialInstanceData3d, MultiMesh3d,
     MultiMesh3dInstance, MultiMesh3dInstances, MultiMesh3dInstancesError, OrbitCamera3d,
@@ -93,29 +94,30 @@ pub mod prelude {
         CLOUD_SHADOW_LABEL, Camera3d, CameraCut3d, CameraShading3d, CloudShadowProjection,
         DayNightCycle3d, DayNightMoonLight, DayNightSample, DayNightSunLight, DepthOfFieldPass,
         DepthOfFieldSettings, DirectionalLight, EnvironmentMap, EnvironmentSettings3d, Fog3d,
-        FogMode3d, GtaoSettings, IrradianceProbe3d, IrradianceSh3d, LightCookie3d, Lightmap3d,
-        Lightmap3dSource, LightmapAtlas3d, LightmapUvRect, LightmapUvSet, LodGroup3d,
+        FogMode3d, GtaoSettings, ImageRef3d, IrradianceProbe3d, IrradianceSh3d, LightCookie3d,
+        Lightmap3d, Lightmap3dSource, LightmapAtlas3d, LightmapUvRect, LightmapUvSet, LodGroup3d,
         LodGroup3dHandles, LodLevel3d, LodLevel3dHandles, LodSettings3d, LodState, Material3d,
         Material3dOptions, Material3dShaderAsset, MaterialInstanceData3d, MaterialLayoutTier,
         Mesh3d, MeshColliderMode, MeshSkin3d, ModelAnimations, ModelInstance3d, ModelNode3d,
         ModelScene3d, ModelSceneOverrides, MorphTargetNames3d, MotionBlurPass, MotionBlurSettings,
         MotionVectors3d, MsaaSamples, MultiMesh3d, MultiMesh3dInstance, MultiMesh3dInstances,
-        NotShadowCaster, NotShadowReceiver, Outline3d, PointLight, ProceduralSky, Projection3d,
-        ReflectionCapture3d, ReflectionCaptureMode, ReflectionProbe3d, Render3dPlugin,
-        Render3dShared, RenderFeature3d, RenderFeature3dCascades, RenderFeature3dLighting,
-        RenderFeature3dPrepare, RenderFeature3dStage, RenderFeature3dView, RenderLayers,
-        SELECTION_OUTLINE_3D_PASS_ID, ShadowBias3d, ShadowConfig3d, ShadowLodPolicy, SkinnedMesh,
-        Skybox, SpotLight, SsrPass, SsrSettings, StandardMaterial, TaaPass, TaaSettings,
-        TemporalJitter3d, ViewTemporalContext, WorldWind3d, WorldWind3dView, WorldWindState3d,
-        geometry, set_weight_by_name,
+        NotShadowCaster, NotShadowReceiver, Outline3d, OutlineSettings3d, PointLight,
+        ProceduralSky, Projection3d, ReflectionCapture3d, ReflectionCaptureMode, ReflectionProbe3d,
+        Render3dPlugin, Render3dShared, RenderFeature3d, RenderFeature3dCascades,
+        RenderFeature3dLighting, RenderFeature3dPrepare, RenderFeature3dStage, RenderFeature3dView,
+        RenderLayers, SELECTION_OUTLINE_3D_PASS_ID, ShadowBias3d, ShadowConfig3d, ShadowLodPolicy,
+        SkinnedMesh, Skybox, SpotLight, SsrPass, SsrSettings, StandardMaterial, TaaPass,
+        TaaSettings, TemporalJitter3d, ViewTemporalContext, WorldWind3d, WorldWind3dView,
+        WorldWindState3d, geometry, set_weight_by_name,
     };
-    pub use nara_render_core::gpu::post_process::{HdrSettings, PostProcessSettings};
+    pub use nara_render_core::prelude::{
+        ColorGradingLut, ColorGradingSettings, FxaaSettings, HdrSettings, PostProcessSettings,
+    };
     pub use nara_scene::spatial::{GlobalTransform3d, Transform3d, Visibility};
 }
 
 use nara_app::{App, CoreStage, Plugin, PluginCategory, PluginDeclaration, PluginError};
 use nara_asset::{AssetAppExt, AssetServer, model::register_model_asset_loaders};
-use nara_core::Color;
 use nara_ecs::{
     IntoScheduleConfigs, With, bevy_ecs::schedule::common_conditions::any_match_filter,
 };
@@ -133,7 +135,7 @@ pub struct Render3dPlugin;
 
 pub use nara_render_core::scene3d::RENDER_3D_PLUGIN_ID;
 
-/// The stock `Outline3d` composite, available for customizing its color in the pass registry.
+/// The stock `Outline3d` composite, configured by [`OutlineSettings3d`].
 pub const SELECTION_OUTLINE_3D_PASS_ID: PassId = PassId("3d.selection_outline");
 
 impl Plugin for Render3dPlugin {
@@ -197,7 +199,7 @@ impl Plugin for Render3dPlugin {
             .register_post_process(
                 SELECTION_OUTLINE_3D_PASS_ID,
                 PostProcessStage::AfterToneMapping,
-                SelectionOutline::from_view_mask(Color::ORANGE, Outline3d::MASK_LABEL),
+                SelectionOutline::from_3d_mask(Outline3d::MASK_LABEL),
             )
             .map_err(|error| PluginError::SetupFailed {
                 plugin: RENDER_3D_PLUGIN_ID,

@@ -56,6 +56,22 @@ pub struct CharacterState3d {
 }
 
 impl CharacterState3d {
+    /// World-space velocity accumulated by the motor's built-in gravity.
+    #[must_use]
+    pub const fn gravity_velocity(&self) -> Vec3 {
+        self.gravity_velocity
+    }
+
+    /// Replaces the gravity velocity in world units per second, e.g. for a jump.
+    pub fn set_gravity_velocity(&mut self, velocity: Vec3) {
+        self.gravity_velocity = velocity;
+    }
+
+    /// Adds an instantaneous world-space change in velocity to built-in gravity.
+    pub fn add_gravity_impulse(&mut self, impulse: Vec3) {
+        self.gravity_velocity += impulse;
+    }
+
     /// Clears accumulated gravity velocity, for example after a spawn-point reset.
     pub fn reset_gravity(&mut self) {
         self.gravity_velocity = Vec3::ZERO;

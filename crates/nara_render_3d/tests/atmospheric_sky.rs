@@ -266,6 +266,51 @@ fn plugin_advances_and_drives_camera_and_lights_before_extraction() {
 }
 
 #[test]
+fn standalone_cycle_drives_fog_on_active_cameras() {
+    let mut app = day_night_app();
+    let world = app.world_mut().unwrap();
+    let cycle = DayNightCycle3d {
+        time_of_day_hours: 7.0,
+        paused: true,
+        ..Default::default()
+    };
+    let environment = world.spawn(cycle).id();
+    let fog = Fog3d {
+        color: Color::BLACK,
+        ..Default::default()
+    };
+    let active = world.spawn((Camera3d::default(), fog)).id();
+    let disabled = world
+        .spawn((
+            Camera3d {
+                enabled: false,
+                ..Default::default()
+            },
+            fog,
+        ))
+        .id();
+    let hidden = world
+        .spawn((Camera3d::default(), fog, Visibility::Hidden))
+        .id();
+    app.update_with_delta(Duration::ZERO).unwrap();
+    let expected = Fog3d {
+        color: cycle.evaluate().horizon_fog_color,
+        ..fog
+    };
+    assert_ne!(expected.color, fog.color);
+    assert_eq!(app.world().get::<Fog3d>(active), Some(&expected));
+    assert_eq!(app.world().get::<Fog3d>(disabled), Some(&fog));
+    assert_eq!(app.world().get::<Fog3d>(hidden), Some(&fog));
+
+    let world = app.world_mut().unwrap();
+    let mut cycle = world.get_mut::<DayNightCycle3d>(environment).unwrap();
+    cycle.drive_fog = false;
+    cycle.time_of_day_hours = 12.0;
+    app.update_with_delta(Duration::ZERO).unwrap();
+    assert_eq!(app.world().get::<Fog3d>(active), Some(&expected));
+}
+
+#[test]
 fn standalone_cycle_supplies_the_sky_and_lights_with_per_camera_overrides() {
     let mut app = day_night_app();
     let world = app.world_mut().unwrap();

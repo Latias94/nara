@@ -57,7 +57,8 @@ pub mod prelude {
         graph::{
             AddLayerNode, AnimComparison, AnimCondition, AnimParam, AnimParameter,
             AnimationGraphError, AnimationNode, AnimationState, Blend1DNode, Blend2DNode,
-            BlendTimeSync, BoneMask, ClipNode, LayerMode, LayerWeight, StateMachineBuilder,
+            BlendTimeSync, BoneMask, ClipNode, LayerMode, LayerWeight, StateAlias,
+            StateMachineBuilder, StateMachineNode, StateTransition, TransitionSource,
         },
     };
     pub use crate::{

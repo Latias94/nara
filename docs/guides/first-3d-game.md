@@ -24,22 +24,27 @@ In a game manifest, depend on Nara from the engine checkout.
 nara = { path = "../nara", default-features = false, features = ["full-3d"] }
 ```
 
-Use `3d` and `desktop-winit` for a smaller desktop build. The `3d` profile includes `scene-cooked`,
-so `DefaultPlugins::new` installs `ScenePlugin` to load packaged scenes. Enable
-`save` separately if your game needs persistence, or use `full-3d` to include it.
+`3d` includes physics, rendering, input, and `scene-cooked`. `DefaultPlugins::new` installs
+`ScenePlugin` for loading packaged scenes. Add `desktop-winit` for a minimal native windowed game.
+`full-3d` adds the window host, world features, navigation, audio, UI, and save support.
+`dev-3d` enables source asset import, WESL compilation, navigation baking, and GPU diagnostics
+for development. Use the shipping profile when distributing cooked assets.
+
+Cargo applies patches from the consuming workspace root. When building against a local Nara
+checkout, point that root at the same vendored `winit` used by the engine.
+
+```toml
+[patch.crates-io]
+winit = { path = "../nara/vendor/winit" }
+```
 
 ```rust
-use nara::{
-    asset::model::{MeshAsset, MeshAttributes},
-    prelude::*,
-    render_wgpu::post_process::{HdrSettings, ToneMapping},
-};
-use std::sync::Arc;
+use nara::prelude::*;
+use nara::prelude::geometry::cuboid;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut app = App::new();
     app.add_plugins(DefaultPlugins::new("First 3D Game"))?;
-    app.insert_resource(HdrSettings { tone_mapping: ToneMapping::Aces, ..Default::default() })?;
     let world = app.world_mut()?;
     world.spawn((
         Camera3d { msaa: MsaaSamples::X4, ..Default::default() },
@@ -47,12 +52,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         EnvironmentMap::equirectangular(2, 1, vec![[0.1, 0.12, 0.16]; 2])?,
     ));
     world.spawn(DirectionalLight { shadows_enabled: true, ..Default::default() });
-    let triangle = MeshAsset::new(
-        vec![Vec3::new(-1.0, -1.0, 0.0), Vec3::new(1.0, -1.0, 0.0), Vec3::Y],
-        vec![0, 1, 2],
-        MeshAttributes { normals: Some(vec![Vec3::Z; 3]), ..Default::default() },
-    )?;
-    world.spawn((Mesh3d(Arc::new(triangle)), StandardMaterial::default()));
+    let mesh = Mesh3d::from_mesh(cuboid(Vec3::ONE)?);
+    world.spawn((mesh, StandardMaterial::matte(Color::rgb(0.1, 0.5, 0.9), 0.65)));
     app.run()?;
     Ok(())
 }
@@ -62,6 +63,8 @@ The camera and `DirectionalLight` look along their local `-Z` axes. Set their po
 `Transform3d`. Add a `PointLight` for light in all directions or a `SpotLight` for a cone.
 Choose a range and enable their shadows when needed. Supply a linear HDR panorama or six
 cubemap faces to the camera's `EnvironmentMap` to light and reflect the scene.
+The default 3D tone mapper is AgX. See the [shader and rendering guide](shaders-and-rendering.md)
+for material hooks, post-processing, and custom passes.
 
 ## Import a model and ship it
 
@@ -112,9 +115,22 @@ samples are clips that should share a normalized cycle, such as Walk and Run. Th
 period sets the rate, and a clip entering the blend joins at the current phase. Use
 `BlendTimeSync::Independent` to give each child its own clock.
 
-A `StateMachineNode` uses typed parameter conditions, optional exit times, and timed transitions
-between its named states. An interrupted fade starts from the current blend. Each state machine
-can use an armed trigger once during the update. The player clears it when the update commits.
+Use `StateMachineBuilder` from `nara::prelude::*` to assemble named states. For example, wrap an
+existing idle node and select it as the initial state.
+
+```rust
+use nara::prelude::*;
+
+fn idle_machine(idle: AnimationNode) -> Result<AnimationNode, AnimationGraphError> {
+    let mut machine = StateMachineBuilder::new();
+    machine.add_state(AnimationState::new("Idle", idle))?;
+    machine.build("Idle")
+}
+```
+
+Add typed conditions, optional exit times, and a crossfade through `add_transition`. An
+interrupted fade starts from the current blend. Each state machine can use an armed trigger once
+during the update. The player clears it when the update commits.
 
 Both animation players stage Schema-backed fields and registered prepared writers as one
 transaction. Playback commits the writes, advances its clock and emits markers when the sample

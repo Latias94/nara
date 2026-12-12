@@ -234,8 +234,8 @@ pub enum WeslError {
 ///
 /// Project modules are read through the supplied callback with a portable asset-root-relative
 /// path and byte limit. Imports are local to the module and cannot be re-exported.
-/// The `nara::` namespace exposes the `core::math`, `core::color`, `pbr::brdf`, and
-/// `post::fullscreen` helpers. Callers must validate the result against the complete renderer
+/// The `nara::` namespace exposes `core::math`, `core::color`, `pbr::brdf`, `post`, and
+/// `post::fullscreen`. Callers must validate the result against the complete renderer
 /// interface before GPU use.
 pub fn lower_wesl(
     source: WeslSource<'_>,

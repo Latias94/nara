@@ -4,7 +4,7 @@ mod bloom;
 #[cfg(feature = "scene-3d")]
 mod camera;
 mod custom;
-mod effects;
+pub(super) mod effects;
 pub(super) mod pipeline;
 mod scene_effects;
 
@@ -29,8 +29,11 @@ use scene_effects::{nonnegative, unit};
 pub use crate::scene3d::{DepthOfFieldSettings, MotionBlurSettings, SsrSettings, TaaSettings};
 #[cfg(feature = "scene-3d")]
 pub use camera::{DepthOfFieldPass, MotionBlurPass, SsrPass, TaaPass};
-pub use custom::CustomPostProcess;
-pub use effects::{ColorGrading, Fxaa, LutDomain, SelectionOutline, Vignette};
+pub use custom::{CustomPostProcess, CustomPostProcessError};
+pub use effects::{
+    ColorGrading, ColorGradingLut, ColorGradingSettings, Fxaa, FxaaSettings, LutDomain,
+    OutlineSettings3d, SelectionOutline, Vignette,
+};
 pub use scene_effects::{BloomSettings, PostProcessSettings, ScreenFadeSettings, VignetteSettings};
 
 /// Graph label for the resolved reverse-Z depth texture of a 3D view.
@@ -116,6 +119,7 @@ pub trait PostProcessPass: Any {
     /// produce every attachment, the effect is omitted. View-scoped effects require a writer
     /// in each selected view. `AfterView` reads that view's versions. Other stages read the latest
     /// target-wide versions. Bindings start at read index 1.
+    /// The renderer reads these labels after planning the effect for the destination.
     fn required_view_transients(&self) -> &[&'static str] {
         &[]
     }
@@ -165,11 +169,13 @@ pub trait PostProcessPass: Any {
     fn clear_caches(&mut self) {}
 }
 
-/// Selects the scene-to-display mapping and the filter for the stock Bloom effect.
+/// Selects the scene-to-display mapping, independent of bloom.
+///
+/// [`super::RenderInput::capture`] selects AgX for 3D views when this resource is absent.
+/// Insert [`Self::linear`] to opt out. Set the bloom filter on [`BloomSettings::mode`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Resource)]
 pub struct HdrSettings {
     pub tone_mapping: ToneMapping,
-    pub bloom: BloomMode,
 }
 
 impl HdrSettings {
@@ -177,7 +183,6 @@ impl HdrSettings {
     pub const fn linear() -> Self {
         Self {
             tone_mapping: ToneMapping::None,
-            bloom: BloomMode::Classic,
         }
     }
 
@@ -185,7 +190,6 @@ impl HdrSettings {
     pub const fn agx() -> Self {
         Self {
             tone_mapping: ToneMapping::AgX,
-            bloom: BloomMode::MipChain,
         }
     }
 
@@ -193,7 +197,6 @@ impl HdrSettings {
     pub const fn aces() -> Self {
         Self {
             tone_mapping: ToneMapping::Aces,
-            bloom: BloomMode::MipChain,
         }
     }
 
@@ -220,9 +223,9 @@ pub enum ToneMapping {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum BloomMode {
     /// The stock 2D separable blur at half resolution.
-    #[default]
     Classic,
     /// A multiscale blur using the mip levels of one half-resolution texture.
+    #[default]
     MipChain,
 }
 
@@ -601,7 +604,7 @@ struct Settings {
     vignette_smoothness: f32,
     rgb_limit: f32,
     tone_mapping: u32,
-    padding: u32,
+    vignette_roundness: f32,
 }
 
 impl Settings {
@@ -643,7 +646,7 @@ impl Settings {
             vignette_smoothness: vignette.map_or(0.0, |vignette| unit(vignette.smoothness)),
             rgb_limit,
             tone_mapping: tone_mapping as u32,
-            padding: 0,
+            vignette_roundness: vignette.map_or(0.0, |vignette| unit(vignette.roundness)),
         }
     }
 }
@@ -679,7 +682,11 @@ impl TargetSettings {
             wgpu::BufferUsages::UNIFORM,
             bytemuck::bytes_of(&settings),
         )?;
-        let mip_depth = if hdr.bloom == BloomMode::MipChain && effects.has_bloom() {
+        let mip_depth = if effects.has_bloom()
+            && effects
+                .bloom
+                .is_some_and(|bloom| bloom.mode == BloomMode::MipChain)
+        {
             bloom::mip_depth(scene_extent, settings.bloom_radius)
         } else {
             0.0

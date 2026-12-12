@@ -45,6 +45,12 @@ impl From<EntityUuid> for PoseEntity3d {
 }
 
 impl PoseEntity3d {
+    /// Returns a directly bound entity when the reference has no scene UUID.
+    #[must_use]
+    pub fn live_entity(self) -> Option<Entity> {
+        self.live.filter(|_| self.scene.is_none())
+    }
+
     fn missing_scene_uuid() -> ComponentCodecError {
         ComponentCodecError::invalid_field("scene", "a stable scene UUID for a live pose entity")
     }

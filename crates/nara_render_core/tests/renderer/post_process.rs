@@ -15,18 +15,17 @@ fn post_process_presets_select_tone_mapping_and_default_effects() {
 
     assert_eq!(HdrSettings::linear(), HdrSettings::default());
     assert_eq!(HdrSettings::linear().tone_mapping, ToneMapping::None);
-    assert_eq!(HdrSettings::linear().bloom, BloomMode::Classic);
     for (hdr, tone_mapping) in [
         (HdrSettings::agx(), ToneMapping::AgX),
         (HdrSettings::aces(), ToneMapping::Aces),
     ] {
         assert_eq!(hdr.tone_mapping, tone_mapping);
-        assert_eq!(hdr.bloom, BloomMode::MipChain);
     }
     let fade = ScreenFadeSettings::default();
     let settings = PostProcessSettings::default().with_screen_fade(fade);
     assert!(!settings.is_active());
     let bloom = BloomSettings::default();
+    assert_eq!(bloom.mode, BloomMode::MipChain);
     let vignette = VignetteSettings::default();
     let settings = settings.with_bloom(bloom).with_vignette(vignette);
     assert_eq!(settings.bloom, Some(bloom));
@@ -42,6 +41,54 @@ fn vulkan_renderer() -> Renderer {
     let context = GpuContext::request(wgpu::Instance::new(descriptor), None).unwrap();
     assert_eq!(context.adapter().get_info().backend, wgpu::Backend::Vulkan);
     Renderer::new(context)
+}
+
+#[test]
+#[ignore = "requires a native Vulkan adapter"]
+fn post_process_resources_toggle_stock_passes_and_grade_pixels() {
+    use nara_render_core::prelude::{ColorGradingSettings, FxaaSettings};
+
+    let extent = Extent2d::new(8, 8).unwrap();
+    let packet = window_packet(extent, None, Color::rgb(0.25, 0.0, 0.0));
+    let target_id = packet.target();
+    let mut world = World::new();
+    let mut renderer = vulkan_renderer();
+    let target = ReadbackTarget::new(&renderer, extent, wgpu::TextureFormat::Rgba8Unorm);
+    let draw = |renderer: &mut Renderer, world: &World| {
+        target.draw_with_world(
+            renderer,
+            world,
+            &RenderInput::capture(world, packet.clone()),
+        )
+    };
+    let (baseline, _) = draw(&mut renderer, &world);
+    world.insert_resource(FxaaSettings::default());
+    world.insert_resource(ColorGradingSettings {
+        saturation: 0.0,
+        ..Default::default()
+    });
+    let (graded, report) = draw(&mut renderer, &world);
+    assert!(
+        report
+            .pass_ids(target_id)
+            .contains(&PassId("nara.color_grading"))
+    );
+    assert!(report.pass_ids(target_id).contains(&PassId("nara.fxaa")));
+    assert!(baseline[0][0] > baseline[0][1]);
+    assert_eq!(graded[0][0], graded[0][1]);
+    assert_eq!(graded[0][1], graded[0][2]);
+    assert!(graded[0][0] > 0);
+
+    world.resource_mut::<ColorGradingSettings>().enabled = false;
+    world.resource_mut::<FxaaSettings>().enabled = false;
+    let (disabled, report) = draw(&mut renderer, &world);
+    assert!(
+        !report
+            .pass_ids(target_id)
+            .contains(&PassId("nara.color_grading"))
+    );
+    assert!(!report.pass_ids(target_id).contains(&PassId("nara.fxaa")));
+    assert_eq!(disabled, baseline);
 }
 
 fn max_lsb_outside(
@@ -152,6 +199,7 @@ fn post_process_pixels_and_steady_state_allocations() {
     let mut world = World::new();
     let absent = RenderInput::capture(&world, packet.clone());
     let bloom = BloomSettings {
+        mode: BloomMode::Classic,
         threshold: 1.0,
         intensity: 4.0,
         radius: 8.0,
@@ -164,6 +212,7 @@ fn post_process_pixels_and_steady_state_allocations() {
         vignette: Some(VignetteSettings {
             intensity: 0.0,
             smoothness: 0.5,
+            ..Default::default()
         }),
         screen_fade: Some(ScreenFadeSettings {
             color: Color::WHITE,
@@ -243,10 +292,7 @@ fn hdr_tone_mapping_uses_straight_color_and_preserves_coverage() {
     let mut renderer = gpu();
     let target = ReadbackTarget::new(&renderer, extent, wgpu::TextureFormat::Rgba8Unorm);
     let [aces, agx] = [ToneMapping::Aces, ToneMapping::AgX].map(|tone_mapping| {
-        world.insert_resource(HdrSettings {
-            tone_mapping,
-            ..Default::default()
-        });
+        world.insert_resource(HdrSettings { tone_mapping });
         let [opaque, translucent, transparent] = [1.0, 0.5, 0.0].map(|alpha| {
             let packet = window_packet(extent, None, Color::rgba(2.0, 2.0, 2.0, alpha));
             let input = RenderInput::capture(&world, packet);
@@ -272,13 +318,10 @@ fn mip_bloom_spreads_light_and_reuses_its_single_scratch_texture() {
     let packet = window_packet(extent, None, Color::rgba(0.125, 0.125, 0.125, 0.5));
     let mut world = World::new();
     let without_bloom = RenderInput::capture(&world, packet.clone());
-    world.insert_resource(HdrSettings {
-        bloom: BloomMode::MipChain,
-        ..Default::default()
-    });
     let [local, wide] = [0.0, 16.0].map(|radius| {
         world.insert_resource(PostProcessSettings {
             bloom: Some(BloomSettings {
+                mode: BloomMode::MipChain,
                 threshold: 1.0,
                 intensity: 1.0,
                 radius,
@@ -407,6 +450,7 @@ fn vignette_transition_reaches_the_corners() {
         vignette: Some(VignetteSettings {
             intensity: 1.0,
             smoothness: 0.5,
+            ..Default::default()
         }),
         ..Default::default()
     });
@@ -436,6 +480,7 @@ fn vignette_bounds_hdr_before_attenuating_it() {
         vignette: Some(VignetteSettings {
             intensity: 1.0,
             smoothness: 1.0,
+            ..Default::default()
         }),
         ..Default::default()
     });
@@ -465,6 +510,7 @@ fn post_process_preserves_canvas_and_leased_image_targets() {
         vignette: Some(VignetteSettings {
             intensity: 1.0,
             smoothness: 0.5,
+            ..Default::default()
         }),
         screen_fade: Some(ScreenFadeSettings {
             color: Color::rgba(0.0, 1.0, 0.0, 0.5),

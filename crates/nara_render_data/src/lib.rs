@@ -59,8 +59,8 @@ pub use lightmap3d::{
 #[cfg(feature = "runtime")]
 pub use mesh3d::resolve_image_product;
 pub use mesh3d::{
-    Mesh3d, MorphTargetNames3d, MorphWeightByNameError, SkinnedMesh, SkinnedMeshError, Skybox,
-    set_weight_by_name,
+    ImageRef3d, Mesh3d, MorphTargetNames3d, MorphWeightByNameError, SkinnedMesh, SkinnedMeshError,
+    Skybox, set_weight_by_name,
 };
 pub use model_instance::ModelInstance3d;
 pub use multi_mesh_2d::{

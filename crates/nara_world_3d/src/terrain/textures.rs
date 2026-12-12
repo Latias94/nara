@@ -1,13 +1,14 @@
 use std::{
     collections::{HashMap, HashSet, hash_map::Entry},
-    sync::Arc,
+    sync::{Arc, Once},
 };
 
+use nara_app::diagnostics::emit_diagnostic_to_tracing;
 use nara_asset::image::{
     ImageAsset, ImageAssetCreateError, ImageColorSpace, ImageContentHash, ImageExtent, ImageFormat,
     ImageMip,
 };
-use nara_core::Color;
+use nara_core::{Color, Diagnostic, DiagnosticSeverity};
 use nara_ecs::World;
 use nara_render_3d::RenderFeature3dPrepare;
 use nara_render_core::gpu::WgpuRenderError;
@@ -62,12 +63,19 @@ impl TerrainTextures {
         Self(std::array::from_fn(|index| {
             let slot = TextureSlot::ALL[index];
             let layers = references.map(|layer| {
-                resolve_image_product(world, layer[index]?)
-                    .filter(|image| {
-                        image.format() == ImageFormat::Rgba8
-                            && image.color_space() == slot.color_space()
-                    })
-                    .cloned()
+                let product = layer[index]?;
+                let image = resolve_image_product(world, product)?;
+                if image.format() != ImageFormat::Rgba8 {
+                    static WARN: Once = Once::new();
+                    WARN.call_once(|| emit_diagnostic_to_tracing(&Diagnostic {
+                        severity: DiagnosticSeverity::Warning,
+                        code: Some("terrain_layer_format".into()),
+                        message: format!("TerrainLayer3d texture {product:?} uses {:?}. Terrain layers require RGBA8 and use a neutral fallback for unsupported formats.", image.format()),
+                        location: None,
+                    }));
+                    return None;
+                }
+                (image.color_space() == slot.color_space()).then(|| image.clone())
             });
             TextureArray {
                 key: ArrayKey {

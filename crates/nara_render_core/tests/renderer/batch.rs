@@ -284,6 +284,7 @@ fn one_submission_samples_an_earlier_image_and_reuses_transient_slots() {
     let mut world = World::new();
     world.insert_resource(PostProcessSettings {
         bloom: Some(BloomSettings {
+            mode: BloomMode::Classic,
             threshold: 2.0,
             intensity: 0.5,
             radius: 1.0,

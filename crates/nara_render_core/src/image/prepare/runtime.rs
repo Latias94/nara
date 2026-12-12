@@ -5,7 +5,7 @@ use nara_ecs::{Res, ResMut, Resource};
 
 use super::{
     PreparedImageResource, PreparedImageSnapshot, PreparedImages, image_content_hash,
-    image_resource_key,
+    image_resource_key, resident_image_version,
 };
 use crate::image::ImageAsset;
 
@@ -13,7 +13,6 @@ use crate::image::ImageAsset;
 pub struct ImagePrepareStats {
     pub prepared: u32,
     pub removed: u32,
-    pub skipped_missing_state: u32,
     pub skipped_unavailable: u32,
 }
 
@@ -54,7 +53,7 @@ pub fn prepare_images(
             !images.contains_id(key.asset_handle_id())
                 || states
                     .state(key.asset_handle_id())
-                    .is_none_or(|state| state.usable_version().is_none())
+                    .is_some_and(|state| state.usable_version().is_none())
         })
         .collect::<Vec<_>>();
     for key in removed_keys {
@@ -64,11 +63,7 @@ pub fn prepare_images(
     }
 
     for (handle, image) in images.iter() {
-        let Some(state) = states.state(handle.id()) else {
-            stats.skipped_missing_state += 1;
-            continue;
-        };
-        let Some(version) = state.usable_version() else {
+        let Some(version) = resident_image_version(&states, handle) else {
             stats.skipped_unavailable += 1;
             continue;
         };

@@ -1,5 +1,5 @@
 use nara_asset::AssetProductRef;
-use nara_core::{Color, EntityUuid, InputSeatId, Vec3, Vec4};
+use nara_core::{Color, InputSeatId, Vec3, Vec4};
 use nara_ecs::Component;
 use nara_reflect::{ComponentCodecError, Schema, SchemaValue};
 use nara_scene::spatial::Transform3d;
@@ -37,7 +37,7 @@ pub struct NotShadowCaster;
 pub struct NotShadowReceiver;
 
 /// Includes a mesh or model subtree in the 3D selection mask.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Component, Schema)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Component, Schema)]
 #[schema(
     id = "nara.Outline3d",
     version = 1,
@@ -47,12 +47,28 @@ pub struct NotShadowReceiver;
 )]
 pub struct Outline3d {
     pub occluded: bool,
+    /// Overrides the selection outline color for this mesh or model subtree.
+    #[schema(default)]
+    pub color: Option<Color>,
 }
 
 impl Outline3d {
+    /// Premultiplied RGBA mask published by the 3D renderer. Alpha stores coverage × opacity.
     pub const MASK_LABEL: &'static str = "3d.outline_mask";
-    pub const VISIBLE: Self = Self { occluded: false };
-    pub const OCCLUDED: Self = Self { occluded: true };
+    pub const VISIBLE: Self = Self {
+        occluded: false,
+        color: None,
+    };
+    pub const OCCLUDED: Self = Self {
+        occluded: true,
+        color: None,
+    };
+
+    #[must_use]
+    pub const fn with_color(mut self, color: Color) -> Self {
+        self.color = Some(color);
+        self
+    }
 }
 
 /// Linear sky and ground colors for a camera, with world `+Y` up.
@@ -72,6 +88,18 @@ pub struct ProceduralSky {
 
 impl Default for ProceduralSky {
     fn default() -> Self {
+        let source = nara_scene::components::SkyboxSource::default();
+        Self {
+            zenith: source.zenith,
+            horizon: source.horizon,
+            ground: source.ground,
+        }
+    }
+}
+
+impl ProceduralSky {
+    #[must_use]
+    pub const fn black() -> Self {
         Self {
             zenith: Color::BLACK,
             horizon: Color::BLACK,
@@ -243,8 +271,8 @@ impl LodSettings3d {
 pub struct OrbitCamera3d {
     /// Input seat. `None` disables stock controls.
     pub input_seat: Option<InputSeatId>,
-    /// Scene-local target. If unset, the rig orbits `focus` in world space.
-    pub target: Option<EntityUuid>,
+    /// A live entity or scene-local target. If unset, the rig orbits `focus` in world space.
+    pub target: Option<crate::PoseEntity3d>,
     pub focus: Vec3,
     pub yaw: f32,
     pub pitch: f32,
@@ -314,8 +342,8 @@ impl OrbitCamera3d {
     }
 
     #[must_use]
-    pub const fn with_target(mut self, target: Option<EntityUuid>) -> Self {
-        self.target = target;
+    pub fn with_target(mut self, target: impl Into<crate::PoseEntity3d>) -> Self {
+        self.target = Some(target.into());
         self
     }
 
@@ -374,7 +402,7 @@ impl OrbitCamera3d {
 )]
 #[require(Transform3d)]
 pub struct SpringArm3d {
-    pub target: Option<EntityUuid>,
+    pub target: Option<crate::PoseEntity3d>,
     pub pivot_offset: Vec3,
     pub offset: Vec3,
     pub follow_damping: f32,
@@ -459,8 +487,8 @@ impl SpringArm3d {
     }
 
     #[must_use]
-    pub const fn with_target(mut self, target: EntityUuid) -> Self {
-        self.target = Some(target);
+    pub fn with_target(mut self, target: impl Into<crate::PoseEntity3d>) -> Self {
+        self.target = Some(target.into());
         self
     }
 

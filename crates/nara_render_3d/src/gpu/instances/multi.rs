@@ -60,10 +60,10 @@ impl MultiExtractor {
             if !visibility.get() || records.is_empty() {
                 continue;
             }
-            let Some(mesh) = self
-                .meshes
-                .resolve(meshes, server, multi.mesh, multi.mesh_source)
-            else {
+            let Some(mesh) = multi.shared_mesh.as_ref().or_else(|| {
+                self.meshes
+                    .resolve(meshes, server, multi.mesh, multi.mesh_source)
+            }) else {
                 continue;
             };
             let material =
