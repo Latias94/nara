@@ -1,26 +1,26 @@
-use std::{borrow::Cow, num::NonZeroU64, sync::Weak};
+use std::{borrow::Cow, num::NonZeroU64};
 
-use nara_render_core::{
+use crate::{
     Extent2d,
-    gpu::{RenderPassContext, bind_group, binding, texture_binding},
+    shader::builtin::{
+        DEPTH_PYRAMID, DEPTH_PYRAMID_REDUCE_WORKGROUP_SIZE, DEPTH_PYRAMID_SEED_MSAA_WORKGROUP_SIZE,
+        DEPTH_PYRAMID_SEED_WORKGROUP_SIZE, dispatch,
+    },
 };
 
-use crate::shader::builtin::PBR_HIZ;
+use super::{
+    GpuAllocationId, RenderPassContext, bind_group, binding, compute_pipeline, dispatch_compute,
+    sampled_texture_layout, texture_binding,
+};
 
-use crate::MsaaSamples;
-
-use super::{super::dispatch_compute, HIZ_USAGE};
-
-const TILE: u32 = 8;
 const SEED_CACHE_SIZE: usize = 4;
 
-pub(super) struct Pyramid {
-    pub(super) extent: Extent2d,
-    pub(super) view: wgpu::TextureView,
+pub struct DepthPyramid {
+    pub extent: Extent2d,
+    pub view: wgpu::TextureView,
     first_level: wgpu::TextureView,
     seeds: Vec<SeedBinding>,
-    #[cfg(test)]
-    pub(super) seed_creations: usize,
+    seed_creations: u64,
     levels: Vec<Reduction>,
 }
 
@@ -28,7 +28,7 @@ struct SeedBinding {
     depth: wgpu::TextureView,
     params: wgpu::Buffer,
     group: wgpu::BindGroup,
-    residency: Option<Weak<()>>,
+    residency: Option<GpuAllocationId>,
 }
 
 struct Reduction {
@@ -36,8 +36,18 @@ struct Reduction {
     extent: Extent2d,
 }
 
-impl Pyramid {
-    pub(super) fn new(
+impl DepthPyramid {
+    pub const USAGE: wgpu::TextureUsages = wgpu::TextureUsages::STORAGE_BINDING
+        .union(wgpu::TextureUsages::TEXTURE_BINDING)
+        .union(wgpu::TextureUsages::COPY_SRC)
+        .union(wgpu::TextureUsages::COPY_DST);
+
+    /// Number of seed bind groups created over this pyramid's lifetime.
+    pub const fn seed_bind_groups_created(&self) -> u64 {
+        self.seed_creations
+    }
+
+    pub fn new(
         context: &mut RenderPassContext<'_>,
         pipelines: &HizPipelines,
         extent: Extent2d,
@@ -54,7 +64,7 @@ impl Pyramid {
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
             format: wgpu::TextureFormat::R32Float,
-            usage: HIZ_USAGE,
+            usage: Self::USAGE,
             view_formats: &[],
         });
         let mip = |level| {
@@ -90,30 +100,29 @@ impl Pyramid {
             view: texture.create_view(&Default::default()),
             first_level,
             seeds: Vec::new(),
-            #[cfg(test)]
             seed_creations: 0,
             levels: reductions,
         }
     }
 
-    pub(super) fn prune_seeds(&mut self) {
+    pub fn prune_seeds(&mut self) {
         self.seeds.retain(|entry| {
             entry
                 .residency
                 .as_ref()
-                .is_none_or(|residency| residency.strong_count() != 0)
+                .is_none_or(|residency| residency.is_live())
         });
     }
 
-    pub(super) fn record(
+    pub fn record(
         &mut self,
         context: &mut RenderPassContext<'_>,
         pipelines: &HizPipelines,
-        (depth, residency): (&wgpu::TextureView, Option<Weak<()>>),
-        samples: MsaaSamples,
+        (depth, residency): (&wgpu::TextureView, Option<GpuAllocationId>),
+        multisampled: bool,
         params: &wgpu::Buffer,
     ) {
-        let msaa = samples == MsaaSamples::X4;
+        let msaa = multisampled;
         let seed = &pipelines.seed[usize::from(msaa)];
         self.prune_seeds();
         let entry = if let Some(index) = self
@@ -126,10 +135,7 @@ impl Pyramid {
             if self.seeds.len() == SEED_CACHE_SIZE {
                 self.seeds.remove(0);
             }
-            #[cfg(test)]
-            {
-                self.seed_creations += 1;
-            }
+            self.seed_creations += 1;
             let group = bind_group(
                 context.device,
                 "nara_3d_hiz_seed",
@@ -149,18 +155,33 @@ impl Pyramid {
         };
         self.seeds.push(entry);
         let group = &self.seeds.last().expect("seed binding inserted").group;
-        let mut record = |pipeline, group, extent: Extent2d| {
-            dispatch(
-                context,
+        let mut record = |pipeline, group, extent: Extent2d, workgroup| {
+            let groups = dispatch::dispatch_workgroups_2d([extent.width, extent.height], workgroup);
+            dispatch_compute(
+                context.encoder,
+                Some("nara_3d_hiz_compute"),
                 pipeline,
                 group,
-                extent.width.div_ceil(TILE),
-                extent.height.div_ceil(TILE),
+                groups,
             );
         };
-        record(&seed.pipeline, group, self.extent);
+        record(
+            &seed.pipeline,
+            group,
+            self.extent,
+            if msaa {
+                DEPTH_PYRAMID_SEED_MSAA_WORKGROUP_SIZE
+            } else {
+                DEPTH_PYRAMID_SEED_WORKGROUP_SIZE
+            },
+        );
         for level in &self.levels {
-            record(&pipelines.reduce, &level.group, level.extent);
+            record(
+                &pipelines.reduce,
+                &level.group,
+                level.extent,
+                DEPTH_PYRAMID_REDUCE_WORKGROUP_SIZE,
+            );
         }
     }
 }
@@ -170,17 +191,17 @@ struct Seed {
     pipeline: wgpu::ComputePipeline,
 }
 
-pub(super) struct HizPipelines {
+pub struct HizPipelines {
     seed: [Seed; 2],
     reduce_layout: wgpu::BindGroupLayout,
     reduce: wgpu::ComputePipeline,
 }
 
 impl HizPipelines {
-    pub(super) fn new(device: &wgpu::Device) -> Self {
+    pub fn new(device: &wgpu::Device) -> Self {
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("nara_3d_hiz"),
-            source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(PBR_HIZ)),
+            source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(DEPTH_PYRAMID)),
         });
         let output = wgpu::BindGroupLayoutEntry {
             binding: 3,
@@ -196,7 +217,7 @@ impl HizPipelines {
             let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
                 label: Some("nara_3d_hiz_seed"),
                 entries: &[
-                    sampled_texture(u32::from(msaa), wgpu::TextureSampleType::Depth, msaa),
+                    sampled_texture_layout(u32::from(msaa), wgpu::TextureSampleType::Depth, msaa),
                     output,
                     wgpu::BindGroupLayoutEntry {
                         binding: 4,
@@ -221,7 +242,7 @@ impl HizPipelines {
         let reduce_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("nara_3d_hiz_reduce"),
             entries: &[
-                sampled_texture(
+                sampled_texture_layout(
                     2,
                     wgpu::TextureSampleType::Float { filterable: false },
                     false,
@@ -236,58 +257,4 @@ impl HizPipelines {
             reduce,
         }
     }
-}
-
-pub(super) fn sampled_texture(
-    binding: u32,
-    sample_type: wgpu::TextureSampleType,
-    multisampled: bool,
-) -> wgpu::BindGroupLayoutEntry {
-    wgpu::BindGroupLayoutEntry {
-        binding,
-        visibility: wgpu::ShaderStages::COMPUTE,
-        ty: wgpu::BindingType::Texture {
-            sample_type,
-            view_dimension: wgpu::TextureViewDimension::D2,
-            multisampled,
-        },
-        count: None,
-    }
-}
-
-pub(super) fn compute_pipeline(
-    device: &wgpu::Device,
-    module: &wgpu::ShaderModule,
-    layout: &wgpu::BindGroupLayout,
-    entry: &str,
-) -> wgpu::ComputePipeline {
-    let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-        label: Some(entry),
-        bind_group_layouts: &[Some(layout)],
-        immediate_size: 0,
-    });
-    device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-        label: Some(entry),
-        layout: Some(&layout),
-        module,
-        entry_point: Some(entry),
-        compilation_options: Default::default(),
-        cache: None,
-    })
-}
-
-pub(super) fn dispatch(
-    context: &mut RenderPassContext<'_>,
-    pipeline: &wgpu::ComputePipeline,
-    group: &wgpu::BindGroup,
-    x: u32,
-    y: u32,
-) {
-    dispatch_compute(
-        context.encoder,
-        Some("nara_3d_hiz_compute"),
-        pipeline,
-        group,
-        [x, y, 1],
-    );
 }

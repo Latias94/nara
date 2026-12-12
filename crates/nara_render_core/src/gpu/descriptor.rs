@@ -146,3 +146,102 @@ pub fn begin_raster_pass<'a>(
         ..Default::default()
     })
 }
+
+pub fn set_viewport(pass: &mut wgpu::RenderPass<'_>, viewport: crate::ViewportRect) {
+    pass.set_viewport(
+        viewport.physical_x as f32,
+        viewport.physical_y as f32,
+        viewport.physical_width as f32,
+        viewport.physical_height as f32,
+        0.0,
+        1.0,
+    );
+    pass.set_scissor_rect(
+        viewport.physical_x,
+        viewport.physical_y,
+        viewport.physical_width,
+        viewport.physical_height,
+    );
+}
+
+pub fn depth_state(
+    format: wgpu::TextureFormat,
+    write: bool,
+    compare: wgpu::CompareFunction,
+) -> wgpu::DepthStencilState {
+    wgpu::DepthStencilState {
+        format,
+        depth_write_enabled: Some(write),
+        depth_compare: Some(compare),
+        stencil: Default::default(),
+        bias: Default::default(),
+    }
+}
+
+pub fn begin_depth_pass_with_load<'a>(
+    encoder: &'a mut wgpu::CommandEncoder,
+    label: &str,
+    depth: &wgpu::TextureView,
+    load: wgpu::LoadOp<f32>,
+) -> wgpu::RenderPass<'a> {
+    begin_raster_pass(
+        encoder,
+        label,
+        &[],
+        Some(depth_attachment(depth, Some(load), wgpu::StoreOp::Store)),
+    )
+}
+
+pub fn sampled_texture_layout(
+    binding: u32,
+    sample_type: wgpu::TextureSampleType,
+    multisampled: bool,
+) -> wgpu::BindGroupLayoutEntry {
+    wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility: wgpu::ShaderStages::COMPUTE,
+        ty: wgpu::BindingType::Texture {
+            sample_type,
+            view_dimension: wgpu::TextureViewDimension::D2,
+            multisampled,
+        },
+        count: None,
+    }
+}
+
+pub fn compute_pipeline(
+    device: &wgpu::Device,
+    module: &wgpu::ShaderModule,
+    layout: &wgpu::BindGroupLayout,
+    entry: &str,
+) -> wgpu::ComputePipeline {
+    let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some(entry),
+        bind_group_layouts: &[Some(layout)],
+        immediate_size: 0,
+    });
+    device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+        label: Some(entry),
+        layout: Some(&layout),
+        module,
+        entry_point: Some(entry),
+        compilation_options: Default::default(),
+        cache: None,
+    })
+}
+
+pub fn dispatch_compute(
+    encoder: &mut wgpu::CommandEncoder,
+    label: Option<&str>,
+    pipeline: &wgpu::ComputePipeline,
+    group: &wgpu::BindGroup,
+    [width, height, depth]: [u32; 3],
+) {
+    let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+        label,
+        timestamp_writes: None,
+    });
+    pass.set_pipeline(pipeline);
+    pass.set_bind_group(0, group, &[]);
+    pass.dispatch_workgroups(width, height, depth);
+}

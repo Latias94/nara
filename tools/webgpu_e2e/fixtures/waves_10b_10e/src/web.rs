@@ -17,7 +17,7 @@ use nara::{
         wgpu,
     },
     render3d::{
-        CLOUD_SHADOW_LABEL, Gpu3dPass, RenderFeature3d, RenderFeature3dStage, RenderFeature3dView,
+        Gpu3dPass, RenderFeature3d, RenderFeature3dStage, RenderFeature3dView,
     },
     world3d::Terrain3d,
 };
@@ -91,11 +91,9 @@ pub async fn nara_segmented_start() -> Result<(), wasm_bindgen::JsValue> {
                 .with_target_filter(|packet| packet.frame_index() < 8 || grade_enabled()),
         )?;
         registry
-            .view_pass_mut::<Gpu3dPass>(ViewDimension::ThreeD)
+            .view_pass_mut::<Gpu3dPass>(nara::render_core::ViewPipelineId::RENDER_3D)
             .ok_or("missing 3D renderer")?
-            .register_feature(
-                RenderFeature3dStage::AfterTransparent,
-                HistoryWitness { left, emitter },
+            .register_feature(HistoryWitness { left, emitter },
             );
         app.insert_resource(HdrSettings {
             tone_mapping: ToneMapping::AgX,
@@ -186,6 +184,13 @@ struct HistoryWitness {
 }
 
 impl RenderFeature3d for HistoryWitness {
+    fn descriptor(&self) -> nara::render3d::FeatureDescriptor {
+        nara::render3d::FeatureDescriptor {
+            shared_reads: &[nara::world3d::CLOUD_LIGHT_MASK],
+            ..nara::render3d::FeatureDescriptor::new(nara::render3d::RenderFeature3dStage::AfterTransparent)
+        }
+    }
+
     fn extract(&mut self, world: &World, _: &RenderFramePacket) {
         if let (Some(emitter), Some(clock)) = (
             world.get::<GpuParticleEmitter3d>(self.emitter),
@@ -204,24 +209,25 @@ impl RenderFeature3d for HistoryWitness {
         }
     }
 
-    fn shared_texture_inputs(&self) -> &'static [&'static str] {
-        &[CLOUD_SHADOW_LABEL]
-    }
 
-    fn record(
+
+    fn draw(
         &mut self,
-        view: &RenderFeature3dView<'_>,
+        _frame: &nara::render3d::ViewFrameContext3d,
         _: &mut wgpu::RenderPass<'_>,
+        board: &mut nara::render3d::ViewBlackboard<'_, '_>,
     ) -> Result<(), WgpuRenderError> {
+        let view = board.attachments();
+        let wind = board.get::<nara::render3d::WindField3d>().expect("wind field published for the view");
         let temporal = view.temporal;
         view_sample(
             u32::from(view.view.viewport.physical_x > 0),
             temporal.frame_index,
-            temporal.history_reset,
+            temporal.reset_geometry,
             &view.view_proj.to_cols_array(),
             &temporal.prev_world_to_clip.to_cols_array(),
-            view.shared_texture(CLOUD_SHADOW_LABEL).is_some() && view.cloud_shadow.is_some(),
-            view.wind.noise_residency.strong_count() > 0 && view.wind.params.speed == 11.0,
+            board.texture(nara::world3d::CLOUD_LIGHT_MASK).is_some() && board.get::<nara::render3d::ProjectedLightMask>().copied().is_some(),
+            wind.noise_residency.is_live() && wind.params.speed == 11.0,
         );
         Ok(())
     }

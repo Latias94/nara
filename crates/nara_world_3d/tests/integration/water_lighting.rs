@@ -21,7 +21,7 @@ use nara_render_3d::{
 use nara_render_core::{
     Extent2d, ExtractedView, ExtractedViews, MAX_VIEWS_PER_TARGET, PostProcessMode,
     RenderFrameSourceGeneration, RenderImage2d, RenderImagePacket, RenderPlugin, RenderTarget,
-    RenderViewId, ViewDimension, ViewLoadOp, ViewportRect, build_image_render_frame_packet,
+    RenderViewId, ViewLoadOp, ViewportRect, build_image_render_frame_packet,
     gpu::{
         GpuContext, RenderInput, Renderer, WgpuImageOutput, WgpuNativeWorkStats, readback_rgba8,
     },
@@ -61,7 +61,7 @@ impl Offscreen {
         install_world_3d_features(&mut pass);
         renderer
             .passes_mut()
-            .register_view_pass(ViewDimension::ThreeD, pass)
+            .register_view_pass(nara_render_core::ViewPipelineId::RENDER_3D, pass)
             .unwrap();
         Self {
             gpu,

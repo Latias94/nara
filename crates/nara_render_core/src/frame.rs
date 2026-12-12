@@ -235,6 +235,31 @@ impl RenderFramePacket {
         Arc::clone(&self.views)
     }
 
+    #[cfg(feature = "wgpu")]
+    pub(crate) fn for_pipeline(
+        &self,
+        world: &nara_ecs::World,
+        pipeline: crate::ViewPipelineId,
+    ) -> std::borrow::Cow<'_, Self> {
+        let owns = |view: &ExtractedView| view.pipeline(world) == pipeline;
+        if self.views.iter().all(owns) {
+            return std::borrow::Cow::Borrowed(self);
+        }
+        let (views, indices): (Vec<_>, Vec<_>) = self
+            .views
+            .iter()
+            .copied()
+            .enumerate()
+            .filter(|(_, view)| owns(view))
+            .map(|(index, view)| (view, self.extraction_view_index(index).unwrap()))
+            .unzip();
+        std::borrow::Cow::Owned(Self {
+            views: views.into(),
+            extraction_indices: Some(indices.into()),
+            ..self.clone()
+        })
+    }
+
     /// Returns the packet-local index of a view selected from the extracted frame.
     #[must_use]
     pub fn local_view_index(&self, extraction_index: usize) -> Option<usize> {

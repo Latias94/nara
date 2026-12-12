@@ -5,9 +5,7 @@ use bytemuck::{Pod, Zeroable};
 use nara_app::diagnostics::emit_diagnostic_to_tracing;
 use nara_core::{Diagnostic, DiagnosticSeverity, Vec2};
 use nara_ecs::World;
-use nara_render_3d::{
-    DirectionalLight, RenderFeature3d, RenderFeature3dPrepare, RenderFeature3dView,
-};
+use nara_render_3d::{DirectionalLight, RenderFeature3d, RenderFeature3dPrepare};
 use nara_render_core::{ExtractedView, RenderFramePacket, ViewDimension, gpu::WgpuRenderError};
 
 use crate::gpu::{
@@ -64,10 +62,16 @@ impl GodrayGpu {
                 color: additive,
                 alpha: additive,
             },
-            [
-                "nara.world3d.godrays.history",
-                "nara.world3d.godrays.geometry",
-            ],
+            (
+                [
+                    "nara.world3d.godrays.history",
+                    "nara.world3d.godrays.geometry",
+                ],
+                [
+                    crate::shader::builtin::GODRAYS_3D_RAYMARCH_WORKGROUP_SIZE,
+                    crate::shader::builtin::GODRAYS_3D_RESOLVE_HISTORY_WORKGROUP_SIZE,
+                ],
+            ),
             &[
                 texture_layout(
                     4,
@@ -98,6 +102,16 @@ pub struct VolumetricGodraysFeature3d {
 }
 
 impl RenderFeature3d for VolumetricGodraysFeature3d {
+    fn descriptor(&self) -> nara_render_3d::FeatureDescriptor {
+        nara_render_3d::FeatureDescriptor {
+            flags: nara_render_3d::FeatureFlags::OPAQUE_DEPTH
+                | nara_render_3d::FeatureFlags::REQUIRE_SHADOW_CASCADES,
+            ..nara_render_3d::FeatureDescriptor::new(
+                nara_render_3d::RenderFeature3dStage::AfterTransparent,
+            )
+        }
+    }
+
     fn is_active_for_view(&self, _: &ExtractedView) -> bool {
         self.config.is_some()
     }
@@ -110,15 +124,7 @@ impl RenderFeature3d for VolumetricGodraysFeature3d {
             .map(|config| volume_texture(view, config.resolution_scale))
     }
 
-    fn needs_opaque_depth(&self) -> bool {
-        true
-    }
-
-    fn requires_shadow_cascades(&self) -> bool {
-        true
-    }
-
-    fn extract(&mut self, world: &World, frame: &RenderFramePacket) {
+    fn extract(&mut self, world: &World, frames: &[&RenderFramePacket]) {
         self.config = self
             .query
             .first_enabled(world, |rays| rays.enabled)
@@ -126,9 +132,9 @@ impl RenderFeature3d for VolumetricGodraysFeature3d {
             .map(VolumetricGodrays3d::sanitized)
             .filter(|rays| rays.intensity > 0.0 && rays.density > 0.0 && rays.max_distance > 0.0);
         if self.config.is_some()
-            && frame
-                .views()
+            && frames
                 .iter()
+                .flat_map(|frame| frame.views())
                 .any(|view| view.dimension() == ViewDimension::ThreeD)
             && self
                 .lights
@@ -146,7 +152,7 @@ impl RenderFeature3d for VolumetricGodraysFeature3d {
             }));
         }
         self.atmospheres
-            .capture(world, frame, self.config.is_some());
+            .capture(world, frames, self.config.is_some());
         if let Some(state) = &mut self.gpu {
             state.pass.prune_bindings(self.config.is_some());
         }
@@ -154,9 +160,14 @@ impl RenderFeature3d for VolumetricGodraysFeature3d {
 
     fn prepare(
         &mut self,
-        view: &RenderFeature3dView<'_>,
+        _frame: &nara_render_3d::ViewFrameContext3d,
         gpu: &mut RenderFeature3dPrepare<'_, '_>,
+        board: &mut nara_render_3d::ViewBlackboard<'_, '_>,
     ) -> Result<(), WgpuRenderError> {
+        let view = board.attachments();
+        let wind_field = board
+            .get::<nara_render_3d::WindField3d>()
+            .expect("view wind field");
         if let Some(state) = &mut self.gpu {
             state.pass.clear_draw();
         }
@@ -189,6 +200,7 @@ impl RenderFeature3d for VolumetricGodraysFeature3d {
         let extent = volume_extent(view.view, rays.resolution_scale);
         let phase = VolumeView::advected_phase(
             view,
+            wind_field,
             (Vec2::ZERO, 0.0),
             true,
             f64::from(rays.dust_scale),
@@ -209,7 +221,7 @@ impl RenderFeature3d for VolumetricGodraysFeature3d {
                 rays.dust_scale,
             ],
             dust: [phase.x, vertical_phase, phase.y, 0.0],
-            wind: VolumeWind::new(view),
+            wind: VolumeWind::new(view, wind_field),
             steps: [rays.ray_steps, 0, 0, 0],
         };
         let state = self.gpu.get_or_insert_with(|| GodrayGpu::new(gpu));
@@ -222,6 +234,7 @@ impl RenderFeature3d for VolumetricGodraysFeature3d {
                 source: cascades.shadow_map,
                 sampler: &state.sampler,
                 weather: None,
+                wind_field,
                 wind_sampler: Some(&state.wind_sampler),
             },
             |valid| {
@@ -231,10 +244,11 @@ impl RenderFeature3d for VolumetricGodraysFeature3d {
         )
     }
 
-    fn record(
+    fn draw(
         &mut self,
-        _: &RenderFeature3dView<'_>,
+        _frame: &nara_render_3d::ViewFrameContext3d,
         pass: &mut wgpu::RenderPass<'_>,
+        _board: &mut nara_render_3d::ViewBlackboard<'_, '_>,
     ) -> Result<(), WgpuRenderError> {
         if let Some(state) = &self.gpu {
             state.pass.record(pass);

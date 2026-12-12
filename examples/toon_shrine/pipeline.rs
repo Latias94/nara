@@ -21,16 +21,21 @@ use nara::{
     },
     render_wgpu::{
         GraphPass, PooledTextureDescriptor, PostProcessPass, RenderPassContext, RenderViewPass,
-        View3dMetadata, ViewGraph, WgpuRenderError, wgpu,
+        ViewFrameContext3d, ViewGraph, WgpuRenderError, wgpu,
     },
     render3d::Render3dShared,
     scene::spatial::{GlobalTransform3d, InheritedVisibility},
 };
 
-const STEP_SHADOW: u8 = 0;
-const STEP_SKY: u8 = 1;
-const STEP_CEL: u8 = 2;
-const STEP_OUTLINE: u8 = 3;
+use nara::render_wgpu::{GraphResourceKey, ViewPassResources, ViewStepId};
+
+const DEPTH: GraphResourceKey = GraphResourceKey::new("toon", "depth");
+const NORMAL: GraphResourceKey = GraphResourceKey::new("toon", "normal");
+const SHADOW: GraphResourceKey = GraphResourceKey::new("toon", "shadow_map");
+const STEP_SHADOW: ViewStepId = ViewStepId::new("shadow");
+const STEP_SKY: ViewStepId = ViewStepId::new("sky");
+const STEP_CEL: ViewStepId = ViewStepId::new("cel");
+const STEP_OUTLINE: ViewStepId = ViewStepId::new("outline");
 
 const SHADOW_MAP_SIZE: u32 = 2048;
 const MAX_POINT_LIGHTS: usize = 8;
@@ -1161,7 +1166,7 @@ impl ToonShrinePipeline {
         &mut self,
         context: &mut RenderPassContext<'_>,
         view: &ExtractedView,
-    ) -> Result<View3dMetadata, WgpuRenderError> {
+    ) -> Result<ViewFrameContext3d, WgpuRenderError> {
         let mesh_keys: Vec<usize> = self
             .draws
             .iter()
@@ -1336,7 +1341,7 @@ impl ToonShrinePipeline {
         );
         let min = (origin + 0.5) / size;
         let max = (origin + viewport_size - 0.5) / size;
-        Ok(View3dMetadata {
+        Ok(ViewFrameContext3d {
             view_proj,
             inv_view_proj,
             projection: view_proj * Mat4::from_translation(eye) * view_rot.transpose(),
@@ -1363,7 +1368,8 @@ impl ToonShrinePipeline {
                 time_seconds: 0.0,
                 delta_seconds: 0.0,
                 frame_index: 0,
-                history_reset: true,
+                reset_geometry: true,
+                reset_lighting: true,
                 target: view.target,
                 submission_sequence: 0,
                 world_origin_offset: [0.0; 3],
@@ -1381,20 +1387,8 @@ impl RenderViewPass for ToonShrinePipeline {
         true
     }
 
-    fn begin_frame(&mut self) {
+    fn begin_frame(&mut self, world: &World, _: &[&RenderFramePacket]) {
         self.cached_view_bindings = None;
-    }
-
-    fn abort_frame(&mut self) {
-        self.cached_view_bindings = None;
-    }
-
-    fn prepare_with_shared_transients(
-        &mut self,
-        world: &World,
-        _frame: &RenderFramePacket,
-        _has_consumer: &dyn Fn(&'static str) -> bool,
-    ) {
         self.draws.clear();
         self.point_lights.clear();
         self.settings = world.get_resource::<ToonSettings>().cloned();
@@ -1460,6 +1454,10 @@ impl RenderViewPass for ToonShrinePipeline {
         }
     }
 
+    fn abort_frame(&mut self) {
+        self.cached_view_bindings = None;
+    }
+
     fn plan(&self, graph: &mut ViewGraph<'_>, view: &ExtractedView) -> Result<(), WgpuRenderError> {
         let extent = graph.extent();
         let shadow_extent =
@@ -1468,7 +1466,7 @@ impl RenderViewPass for ToonShrinePipeline {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
             ..PooledTextureDescriptor::target(shadow_extent, wgpu::TextureFormat::Depth32Float)
         };
-        let shadow_map = graph.transient("toon.shadow_map", shadow_desc);
+        let shadow_map = graph.transient(SHADOW, shadow_desc);
         graph.add_pass(PassId("toon.shadow_map"), STEP_SHADOW, &[], &[shadow_map]);
 
         let prior_scene = graph.scene_color();
@@ -1486,10 +1484,11 @@ impl RenderViewPass for ToonShrinePipeline {
             ..PooledTextureDescriptor::target(extent, wgpu::TextureFormat::Depth32Float)
         };
         let depth = if graph.has_shared_transient_consumer(Render3dShared::DEPTH_LABEL) {
-            let (id, first) = graph.shared_transient(Render3dShared::DEPTH_LABEL, depth_desc)?;
+            let (id, first) =
+                graph.shared_transient(Render3dShared::DEPTH_LABEL, DEPTH, depth_desc)?;
             if first { id } else { graph.next_version(id) }
         } else {
-            graph.transient("toon.depth", depth_desc)
+            graph.transient(DEPTH, depth_desc)
         };
 
         let cel_color = graph.next_version(sky_color);
@@ -1497,7 +1496,8 @@ impl RenderViewPass for ToonShrinePipeline {
         if graph.has_shared_transient_consumer(Render3dShared::NORMAL_LABEL) {
             let normal_desc =
                 PooledTextureDescriptor::target(extent, wgpu::TextureFormat::Rgba16Float);
-            let (id, first) = graph.shared_transient(Render3dShared::NORMAL_LABEL, normal_desc)?;
+            let (id, first) =
+                graph.shared_transient(Render3dShared::NORMAL_LABEL, NORMAL, normal_desc)?;
             cel_writes.push(if first { id } else { graph.next_version(id) });
         }
         graph.add_pass(
@@ -1531,16 +1531,16 @@ impl RenderViewPass for ToonShrinePipeline {
         &mut self,
         context: &mut RenderPassContext<'_>,
         view: &ExtractedView,
-        step: u8,
-        pass: GraphPass<'_>,
+        step: ViewStepId,
+        pass: ViewPassResources<'_>,
     ) -> Result<(), WgpuRenderError> {
         if step == STEP_SHADOW || self.cached_view_bindings.is_none() {
             self.cached_view_bindings = None;
             let metadata = self.prepare_view_gpu_data(context, view)?;
-            context.publish_view_3d_metadata(view.id, metadata);
+            context.publish_view_frame_context_3d(view.id, metadata);
         }
         if step == STEP_SHADOW {
-            let shadow_target = pass.write(0)?.target;
+            let shadow_target = pass.write(SHADOW)?.target;
             let (scene_bg, mesh_keys) = self
                 .cached_view_bindings
                 .as_ref()
@@ -1589,7 +1589,7 @@ impl RenderViewPass for ToonShrinePipeline {
 
         match step {
             STEP_SKY => {
-                let color_target = pass.write(0)?.target;
+                let color_target = pass.write(GraphResourceKey::SCENE_COLOR)?.target;
                 let cache = self.cache.as_mut().expect("pipeline cache initialized");
                 let _ = cache.sky_pipeline(context.device, color_target.format);
                 let pipeline = cache
@@ -1636,10 +1636,10 @@ impl RenderViewPass for ToonShrinePipeline {
                 context.record_draw_calls(1);
             }
             STEP_CEL => {
-                let shadow_view = pass.read(0)?.target.view;
-                let color_target = pass.write(0)?.target;
-                let depth_target = pass.write(1)?.target;
-                let normal_target = pass.write(2).ok().map(|t| t.target);
+                let shadow_view = pass.read(SHADOW)?.target.view;
+                let color_target = pass.write(GraphResourceKey::SCENE_COLOR)?.target;
+                let depth_target = pass.write(DEPTH)?.target;
+                let normal_target = pass.write(NORMAL).ok().map(|t| t.target);
                 let with_normals = normal_target.is_some();
 
                 let cache = self.cache.as_mut().expect("pipeline cache initialized");
@@ -1738,8 +1738,8 @@ impl RenderViewPass for ToonShrinePipeline {
                 context.record_draw_calls(mesh_keys.len());
             }
             STEP_OUTLINE => {
-                let color_target = pass.write(0)?.target;
-                let depth_target = pass.write(1)?.target;
+                let color_target = pass.write(GraphResourceKey::SCENE_COLOR)?.target;
+                let depth_target = pass.write(DEPTH)?.target;
                 let cache = self.cache.as_mut().expect("pipeline cache initialized");
                 let _ = cache.outline_pipeline(context.device, color_target.format);
                 let pipeline = cache
@@ -2071,7 +2071,7 @@ impl PostProcessPass for InkCreasePostProcess {
             .views()
             .iter()
             .rev()
-            .find_map(|view| context.view_3d_metadata(view.id))
+            .find_map(|view| context.view_frame_context_3d(view.id))
             .ok_or(WgpuRenderError::InvalidTarget(
                 "missing Toon Shrine 3D view metadata",
             ))?;

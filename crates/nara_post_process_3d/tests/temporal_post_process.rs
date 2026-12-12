@@ -1,3 +1,5 @@
+#![cfg(not(target_arch = "wasm32"))]
+
 use nara_app::{App, FixedTime};
 use nara_asset::{
     AssetPlugin, AssetProductRef, AssetServer, Assets,
@@ -7,9 +9,9 @@ use nara_asset::{
 use nara_core::{Color, Quat, Vec2, Vec3};
 use nara_ecs::World;
 use nara_render_3d::{
-    AmbientLight, Camera3d, DepthOfFieldSettings, Mesh3d, MotionBlurSettings, MsaaSamples,
-    Projection3d, Render3dPlugin, Render3dShared, RenderLayers, SsrSettings, StandardMaterial,
-    TaaSettings, ViewJitters3d, geometry,
+    AmbientLight, Camera3d, CameraLightingCut3d, DepthOfFieldSettings, Mesh3d, MotionBlurSettings,
+    MsaaSamples, Projection3d, Render3dPlugin, Render3dShared, RenderLayers, SsrSettings,
+    StandardMaterial, TaaSettings, ViewJitters3d, geometry,
 };
 use nara_render_core::{
     Extent2d, RenderFrameTarget, RenderImage2d, RenderImagePacket, RenderImageTargets,
@@ -54,9 +56,12 @@ fn fixture() -> OffscreenRunnerBuilder {
         Render3dPlugin,
     ))
     .unwrap();
-    app.world_mut()
-        .unwrap()
-        .insert_resource(HdrSettings::linear());
+    let world = app.world_mut().unwrap();
+    world.insert_resource(HdrSettings::linear());
+    nara_post_process_3d::register_camera_post_process(
+        &mut world.non_send_mut::<nara_render_core::gpu::RenderPassRegistry>(),
+    )
+    .unwrap();
     OffscreenRunner::builder(gpu, app, EXTENT, OffscreenRunnerConfig::default()).unwrap()
 }
 
@@ -242,6 +247,36 @@ fn taa_stabilizes_eight_jitter_samples_and_resets_history() {
     assert!(
         visible > 45,
         "the converged edge remains visible ({visible} pixels)"
+    );
+
+    change(&mut runner, |world| {
+        world
+            .entity_mut(filtered)
+            .insert(CameraLightingCut3d::default());
+        world
+            .entity_mut(edge)
+            .insert(StandardMaterial::unlit(Color::rgb(0.7, 0.3, 0.1)));
+    });
+    let lighting_cut = frame(&mut runner);
+    let target = RenderFrameTarget::Image(primary);
+    let view = lighting_cut
+        .report
+        .presented_packet(target)
+        .unwrap()
+        .views()[0]
+        .id;
+    let jitter = runner
+        .runtime()
+        .world()
+        .resource::<ViewJitters3d>()
+        .get(view)
+        .unwrap();
+    assert_eq!(jitter.previous_pixels, samples[7]);
+    let resolved = Pixels::read(&runner, &lighting_cut, primary);
+    resolved.capture("taa-lighting-cut");
+    assert_eq!(
+        resolved.rgb_difference(&Pixels::read(&runner, &lighting_cut, reference)),
+        0
     );
 
     change(&mut runner, |world| {

@@ -63,12 +63,12 @@ impl<T: Component> Default for SurfaceExtraction<T> {
 }
 
 impl<T: Component + Clone> SurfaceExtraction<T> {
-    pub(crate) fn capture(&mut self, world: &World, frame: &RenderFramePacket) {
+    pub(crate) fn capture(&mut self, world: &World, frames: &[&RenderFramePacket]) {
         self.view_layers.clear();
         self.view_layers.extend(
-            frame
-                .views()
+            frames
                 .iter()
+                .flat_map(|frame| frame.views())
                 .filter(|view| view.dimension() == ViewDimension::ThreeD)
                 .map(|view| {
                     (
@@ -129,9 +129,10 @@ impl<T: Component + Copy> ComponentQuery<T> {
     }
 }
 
-pub(crate) fn virtual_elapsed(world: &World, frame: &RenderFramePacket) -> f64 {
-    frame
-        .captured_time()
+pub(crate) fn virtual_elapsed(world: &World, frames: &[&RenderFramePacket]) -> f64 {
+    frames
+        .first()
+        .and_then(|frame| frame.captured_time())
         .map(|time| time.virtual_time())
         .or_else(|| world.get_resource::<VirtualTime>().copied())
         .map_or(0.0, |time| time.elapsed_seconds())

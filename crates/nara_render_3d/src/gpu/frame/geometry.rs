@@ -1,5 +1,4 @@
-use std::sync::Weak;
-
+use nara_render_core::gpu::GpuAllocationId;
 use nara_render_core::gpu::{RenderPassContext, bind_group, binding};
 
 use super::Binding;
@@ -13,7 +12,7 @@ pub(in crate::gpu) struct GeometryBindings {
 
 struct GeometryBinding {
     buffer: wgpu::Buffer,
-    residency: Weak<()>,
+    residency: GpuAllocationId,
     ranges: [Binding; 4],
     group: wgpu::BindGroup,
     used: u64,
@@ -27,7 +26,7 @@ impl GeometryBindings {
 
     fn prune(&mut self) {
         self.entries.retain(|entry| {
-            self.frame.saturating_sub(entry.used) <= 3 && entry.residency.strong_count() != 0
+            self.frame.saturating_sub(entry.used) <= 3 && entry.residency.is_live()
         });
     }
 
@@ -36,7 +35,7 @@ impl GeometryBindings {
         context: &mut RenderPassContext<'_>,
         layout: &wgpu::BindGroupLayout,
         draws: &wgpu::Buffer,
-        (buffer, residency): (&wgpu::Buffer, Weak<()>),
+        (buffer, residency): (&wgpu::Buffer, GpuAllocationId),
         ranges: [Binding; 4],
     ) -> wgpu::BindGroup {
         if self.draws.as_ref() != Some(draws) {
@@ -68,7 +67,7 @@ impl GeometryBindings {
             ],
         );
         context.record_geometry_bind_group_creation();
-        if residency.strong_count() != 0 {
+        if residency.is_live() {
             self.entries.push(GeometryBinding {
                 buffer: buffer.clone(),
                 residency,

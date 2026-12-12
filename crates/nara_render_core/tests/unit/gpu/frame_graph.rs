@@ -17,7 +17,12 @@ fn effects_order_around_bloom_and_composite_and_ping_pong_color() {
     );
     let last = graph.add_pass(
         PassId("test.view.finish"),
-        FrameNode::View { view: 0, step: 0 },
+        FrameNode::View {
+            view: 0,
+            pipeline: crate::ViewPipelineId::RENDER_3D,
+            step: crate::gpu::ViewStepId::new("view_0"),
+            keys_start: 0,
+        },
         &[],
         &[],
         &[view],

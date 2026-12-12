@@ -64,11 +64,9 @@ const SHADERS: &[BuiltinShader] = &[
         capabilities: BuiltinCapabilities::Default,
     },
     BuiltinShader::stock("AUTO_EXPOSURE", "pbr::auto_exposure"),
-    BuiltinShader::stock("PBR_HIZ", "pbr::hiz"),
     BuiltinShader::stock("PBR_CULL", "pbr::cull"),
     BuiltinShader::stock("GTAO", "pbr::gtao"),
     BuiltinShader::stock("SSR_RESOLVE", "pbr::reflectance_resolve"),
-    BuiltinShader::stock("CAMERA_POST", "post::camera_post"),
     BuiltinShader::stock("MOTION_FULLSCREEN", "pbr::motion_fullscreen"),
     BuiltinShader {
         features: &motion_features(false),
@@ -145,24 +143,17 @@ fn compile_shaders(shaders: PathBuf) -> Result<(), Box<dyn Error>> {
         ],
         &[],
     )?;
-    let reflectance = [
-        lut,
-        surface,
-        shaders.join("post/reflection_basis.wesl"),
-        shaders.join("post/reflectance_mesh.wesl"),
-    ];
-    for (tier, full, lit) in [
-        ("full", true, true),
-        ("lean", false, true),
-        ("unlit", false, false),
-    ] {
-        write_replay(
-            &out,
-            &format!("reflectance_{tier}"),
-            &reflectance,
-            &[("PBR_FULL", full), ("PBR_LIT", lit)],
-        )?;
-    }
+    write_replay(
+        &out,
+        "normal_material",
+        &[
+            lut,
+            surface,
+            pbr.join("pbr/surface_clip.wesl"),
+            shaders.join("pbr/normal_mesh.wesl"),
+        ],
+        &[],
+    )?;
     Ok(())
 }
 

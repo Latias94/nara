@@ -8,7 +8,7 @@ use nara::{
     render_core::{Extent2d, RenderFramePacket, RenderTarget, graph::PassId},
     render_wgpu::{
         GpuEpoch, GraphPass, PooledTextureDescriptor, PostProcessPass, RenderPassContext,
-        View3dMetadata, WgpuRenderError, wgpu,
+        ViewFrameContext3d, WgpuRenderError, wgpu,
     },
     render3d::Render3dShared,
 };
@@ -137,7 +137,7 @@ impl PostProcessPass for PainterlyPostProcess {
             .views()
             .iter()
             .rev()
-            .find_map(|view| context.view_3d_metadata(view.id))
+            .find_map(|view| context.view_frame_context_3d(view.id))
             .ok_or(WgpuRenderError::InvalidTarget(
                 "Painterly World requires 3D view metadata",
             ))?;
@@ -211,7 +211,7 @@ struct Uniform {
 }
 
 impl Uniform {
-    fn new(view: &View3dMetadata, settings: PainterlySettings, lanterns: [Vec3; 3]) -> Self {
+    fn new(view: &ViewFrameContext3d, settings: PainterlySettings, lanterns: [Vec3; 3]) -> Self {
         let extent = view.attachment_extent;
         let lanterns = lanterns.map(|position| {
             let clip = view.view_proj * position.extend(1.0);

@@ -1,7 +1,6 @@
-//! L4 Custom Render Pipeline (`impl RenderViewPass`): completely replaces Nara's stock
-//! `Gpu3dPass` with a stylized Reverse-Z Cel-Shaded + Rim-Lit pipeline while reusing
-//! `CompiledRenderGraph`, `FrameRingBuffer`, shared `"3d.depth"` / `"3d.normal"` transients,
-//! L2 ink-outline post-processing, Bloom, ToneMapping, FXAA, and WorldSpace3d Fret UI.
+//! L4 custom `RenderViewPass` with reverse-Z cel shading and rim lighting. It reuses
+//! graph transients for shared depth and normals, ring-buffer uploads, and the stock
+//! post-process and Fret overlay stages.
 
 use std::{collections::HashMap, sync::Arc};
 
@@ -9,12 +8,14 @@ use nara::{
     asset::model::MeshAsset,
     core::{Mat3, Mat4},
     prelude::*,
-    render_core::{ExtractedView, RenderFramePacket, ViewLoadOp, ViewMapping, graph::PassId},
-    render_wgpu::{
-        GraphPass, PooledTextureDescriptor, RenderPassContext, RenderViewPass, ViewGraph,
-        WgpuRenderError, premultiplied_clear_color, wgpu,
+    render_core::{
+        ExtractedView, RenderFramePacket, ViewLoadOp, ViewMapping, ViewPipelineId, graph::PassId,
     },
-    render3d::{Gpu3dPass, Render3dShared, RenderFeature3dStage},
+    render_wgpu::{
+        GraphResourceKey, PooledTextureDescriptor, RenderPassContext, RenderViewPass, ViewGraph,
+        ViewPassResources, ViewStepId, WgpuRenderError, premultiplied_clear_color, wgpu,
+    },
+    render3d::{Gpu3dPass, Render3dShared},
     scene::spatial::{GlobalTransform3d, InheritedVisibility},
 };
 
@@ -23,17 +24,14 @@ use nara::{
 pub(crate) fn install_stock_features(pass: &mut Gpu3dPass) {
     use crate::extensions::{ForcefieldRingFeature, ScannerBeamFeature};
 
-    pass.register_feature(
-        RenderFeature3dStage::AfterOpaque,
-        ForcefieldRingFeature::default(),
-    );
-    pass.register_feature(
-        RenderFeature3dStage::AfterTransparent,
-        ScannerBeamFeature::default(),
-    );
+    pass.register_feature(ForcefieldRingFeature::default());
+    pass.register_feature(ScannerBeamFeature::default());
 }
 
-const STEP_TOON_PASS: u8 = 0;
+pub(crate) const TOON_PIPELINE: ViewPipelineId = ViewPipelineId::new("foundry.toon");
+const TOON_DEPTH: GraphResourceKey = GraphResourceKey::new("foundry.toon", "depth");
+const TOON_NORMAL: GraphResourceKey = GraphResourceKey::new("foundry.toon", "normal");
+const STEP_TOON_PASS: ViewStepId = ViewStepId::new("toon_pass");
 const MAX_LOCAL_LIGHTS: usize = 16;
 
 #[repr(C)]
@@ -204,7 +202,7 @@ struct CapturedDraw {
     record: ToonDrawRecord,
 }
 
-/// Standalone L4 custom `RenderViewPass` replacing `Gpu3dPass` on `ViewDimension::ThreeD`.
+/// Cel-shaded view pass selected by [`TOON_PIPELINE`].
 #[derive(Default)]
 pub struct ToonCustomPipeline {
     draws: Vec<CapturedDraw>,
@@ -212,8 +210,6 @@ pub struct ToonCustomPipeline {
     sun_color: Vec3,
     ambient: Vec3,
     local_lights: Vec<ToonLight>,
-    publish_depth: bool,
-    publish_normal: bool,
     meshes: HashMap<usize, CachedMesh>,
     pipelines: HashMap<(wgpu::TextureFormat, bool), (wgpu::RenderPipeline, wgpu::BindGroupLayout)>,
 }
@@ -381,14 +377,7 @@ impl RenderViewPass for ToonCustomPipeline {
         true
     }
 
-    fn prepare_with_shared_transients(
-        &mut self,
-        world: &World,
-        _frame: &RenderFramePacket,
-        has_consumer: &dyn Fn(&'static str) -> bool,
-    ) {
-        self.publish_depth = has_consumer(Render3dShared::DEPTH_LABEL);
-        self.publish_normal = has_consumer(Render3dShared::NORMAL_LABEL);
+    fn begin_frame(&mut self, world: &World, _: &[&RenderFramePacket]) {
         self.draws.clear();
         self.local_lights.clear();
 
@@ -404,17 +393,14 @@ impl RenderViewPass for ToonCustomPipeline {
         self.sun_dir = Vec3::new(-0.45, -0.82, -0.35).normalize();
         self.sun_color = Vec3::new(1.25, 1.15, 1.0);
 
-        // SAFETY-free read-only snapshot iteration using `world.try_query` / `query`.
-        for (entity, mesh, transform, material, vis) in world.iter_entities().filter_map(|e| {
+        for (mesh, transform, material, vis) in world.iter_entities().filter_map(|e| {
             Some((
-                e.id(),
                 e.get::<Mesh3d>()?,
                 e.get::<GlobalTransform3d>()?,
                 e.get::<StandardMaterial>(),
                 e.get::<InheritedVisibility>(),
             ))
         }) {
-            let _ = entity;
             if vis.is_some_and(|v| !v.get()) {
                 continue;
             }
@@ -479,10 +465,11 @@ impl RenderViewPass for ToonCustomPipeline {
             ..PooledTextureDescriptor::target(extent, wgpu::TextureFormat::Depth32Float)
         };
         let depth = if graph.has_shared_transient_consumer(Render3dShared::DEPTH_LABEL) {
-            let (id, first) = graph.shared_transient(Render3dShared::DEPTH_LABEL, depth_desc)?;
+            let (id, first) =
+                graph.shared_transient(Render3dShared::DEPTH_LABEL, TOON_DEPTH, depth_desc)?;
             if first { id } else { graph.next_version(id) }
         } else {
-            graph.transient("foundry.toon.depth", depth_desc)
+            graph.transient(TOON_DEPTH, depth_desc)
         };
 
         let previous_color = graph.scene_color();
@@ -493,7 +480,8 @@ impl RenderViewPass for ToonCustomPipeline {
         if graph.has_shared_transient_consumer(Render3dShared::NORMAL_LABEL) {
             let normal_desc =
                 PooledTextureDescriptor::target(extent, wgpu::TextureFormat::Rgba16Float);
-            let (id, first) = graph.shared_transient(Render3dShared::NORMAL_LABEL, normal_desc)?;
+            let (id, first) =
+                graph.shared_transient(Render3dShared::NORMAL_LABEL, TOON_NORMAL, normal_desc)?;
             writes.push(if first { id } else { graph.next_version(id) });
         }
 
@@ -512,12 +500,12 @@ impl RenderViewPass for ToonCustomPipeline {
         &mut self,
         context: &mut RenderPassContext<'_>,
         view: &ExtractedView,
-        _step: u8,
-        pass: GraphPass<'_>,
+        _step: ViewStepId,
+        pass: ViewPassResources<'_>,
     ) -> Result<(), WgpuRenderError> {
-        let color_target = pass.write(0)?.target;
-        let depth_target = pass.write(1)?.target;
-        let normal_target = pass.write(2).ok().map(|t| t.target);
+        let color_target = pass.write(GraphResourceKey::SCENE_COLOR)?.target;
+        let depth_target = pass.write(TOON_DEPTH)?.target;
+        let normal_target = pass.write(TOON_NORMAL).ok().map(|t| t.target);
         let with_normals = normal_target.is_some();
 
         let mesh_keys: Vec<usize> = self

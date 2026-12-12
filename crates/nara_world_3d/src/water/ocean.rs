@@ -225,7 +225,11 @@ impl OceanMaps {
             self.spectrum = Some(spectrum);
             self.initialization = GpuInitialization::default();
         }
-        let tiles = self.resolution.div_ceil(8);
+        use crate::shader::builtin::{
+            FFT_OCEAN_3D_EVOLVE_SPECTRUM_WORKGROUP_SIZE, FFT_OCEAN_3D_INIT_H0_WORKGROUP_SIZE,
+            FFT_OCEAN_3D_PACK_OCEAN_MAPS_WORKGROUP_SIZE, dispatch,
+        };
+        let extent = [self.resolution, self.resolution, CASCADE_COUNT];
         self.initialization.run(gpu, |gpu| {
             let mut pass = gpu.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("nara_ocean_init"),
@@ -233,21 +237,25 @@ impl OceanMaps {
             });
             pass.set_pipeline(&compute.init);
             pass.set_bind_group(0, &self.bindings, &[]);
-            pass.dispatch_workgroups(tiles, tiles, CASCADE_COUNT);
+            let [x, y, z] =
+                dispatch::dispatch_workgroups_3d(extent, FFT_OCEAN_3D_INIT_H0_WORKGROUP_SIZE);
+            pass.dispatch_workgroups(x, y, z);
         });
         let mut pass = gpu.begin_compute_pass(&wgpu::ComputePassDescriptor {
             label: Some(OCEAN_LABEL),
             timestamp_writes: None,
         });
-        for (pipeline, (x, y)) in compute.update.iter().zip([
-            (tiles, tiles),
-            (self.resolution, 1),
-            (self.resolution, 1),
-            (tiles, tiles),
+        // Each FFT workgroup processes one complete row or column.
+        let fft = [self.resolution, 1, CASCADE_COUNT];
+        for (pipeline, [x, y, z]) in compute.update.iter().zip([
+            dispatch::dispatch_workgroups_3d(extent, FFT_OCEAN_3D_EVOLVE_SPECTRUM_WORKGROUP_SIZE),
+            fft,
+            fft,
+            dispatch::dispatch_workgroups_3d(extent, FFT_OCEAN_3D_PACK_OCEAN_MAPS_WORKGROUP_SIZE),
         ]) {
             pass.set_pipeline(pipeline);
             pass.set_bind_group(0, &self.bindings, &[]);
-            pass.dispatch_workgroups(x, y, CASCADE_COUNT);
+            pass.dispatch_workgroups(x, y, z);
         }
     }
 }

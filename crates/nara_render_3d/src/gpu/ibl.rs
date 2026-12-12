@@ -331,7 +331,7 @@ impl IblCache {
     }
 
     pub(super) fn needs_bake(&self, source: IblSource<'_>) -> bool {
-        Self::needs_bake_at(&self.published, source, self.frame.saturating_add(1))
+        Self::needs_bake_at(&self.published, source, self.frame)
     }
 
     fn needs_bake_at(residency: &IblResidency, source: IblSource<'_>, frame: u64) -> bool {

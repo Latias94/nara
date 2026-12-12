@@ -1,12 +1,10 @@
-use std::{collections::HashMap, sync::Weak};
+use nara_render_core::gpu::GpuAllocationId;
+use std::collections::HashMap;
 
 use bytemuck::{Pod, Zeroable};
 use nara_core::Vec4;
 use nara_ecs::{Entity, World, bevy_ecs::world::WorldId};
-use nara_render_3d::{
-    CLOUD_SHADOW_LABEL, Render3dShared, RenderFeature3d, RenderFeature3dPrepare,
-    RenderFeature3dView,
-};
+use nara_render_3d::{AtmosphereLut, RenderFeature3d, RenderFeature3dPrepare, RenderFeature3dView};
 use nara_render_core::{
     Extent2d, ExtractedView, RenderFramePacket, RenderPresentationStamp, RenderTarget,
     RenderViewId,
@@ -45,6 +43,18 @@ pub struct VolumetricFogFeature3d {
 }
 
 impl RenderFeature3d for VolumetricFogFeature3d {
+    fn descriptor(&self) -> nara_render_3d::FeatureDescriptor {
+        nara_render_3d::FeatureDescriptor {
+            flags: nara_render_3d::FeatureFlags::SCENE_LIGHTING
+                | nara_render_3d::FeatureFlags::SHADOW_CASCADES,
+            shared_reads: &[crate::CLOUD_LIGHT_MASK],
+            shared_writes: &[nara_render_3d::AtmosphereLut::TEXTURE],
+            ..nara_render_3d::FeatureDescriptor::new(
+                nara_render_3d::RenderFeature3dStage::OpaqueComposite,
+            )
+        }
+    }
+
     fn begin_frame_extraction(
         &mut self,
         world: &World,
@@ -116,8 +126,8 @@ impl RenderFeature3d for VolumetricFogFeature3d {
         }
     }
 
-    fn extract(&mut self, world: &World, frame: &RenderFramePacket) {
-        self.extraction.capture(world, frame);
+    fn extract(&mut self, world: &World, frames: &[&RenderFramePacket]) {
+        self.extraction.capture(world, frames);
         self.world = Some(world.id());
     }
 
@@ -125,36 +135,29 @@ impl RenderFeature3d for VolumetricFogFeature3d {
         self.extraction.views.contains_key(&view.id)
     }
 
-    fn shared_texture_outputs(
+    fn texture_descriptor(
         &self,
         view: &ExtractedView,
-    ) -> Vec<(&'static str, PooledTextureDescriptor)> {
-        self.extraction
+        _: nara_render_core::gpu::GraphResourceKey,
+    ) -> Option<PooledTextureDescriptor> {
+        let [width, height, slices] = self
+            .extraction
             .views
-            .get(&view.id)
-            .map_or_else(Vec::new, |fog| {
-                let [width, height, slices] = fog.settings.grid_dimensions.0;
-                vec![(
-                    Render3dShared::FROXEL_FOG_LABEL,
-                    volume_descriptor(width, height, slices),
-                )]
-            })
+            .get(&view.id)?
+            .settings
+            .grid_dimensions
+            .0;
+        Some(volume_descriptor(width, height, slices))
     }
 
-    fn froxel_fog_range(&self, view: &ExtractedView) -> Option<[f32; 4]> {
-        self.extraction.views.get(&view.id).map(FogView::range)
-    }
-
-    fn needs_scene_lighting(&self) -> bool {
-        true
-    }
-
-    fn needs_shadow_cascades(&self) -> bool {
-        true
-    }
-
-    fn shared_texture_inputs(&self) -> &'static [&'static str] {
-        &[CLOUD_SHADOW_LABEL]
+    fn publish_view_metadata(
+        &self,
+        view: &ExtractedView,
+        metadata: &mut nara_render_3d::ViewMetadata,
+    ) {
+        if let Some(fog) = self.extraction.views.get(&view.id) {
+            metadata.insert(AtmosphereLut { range: fog.range() });
+        }
     }
 
     fn scratch_texture(&self, view: &ExtractedView) -> Option<PooledTextureDescriptor> {
@@ -172,9 +175,11 @@ impl RenderFeature3d for VolumetricFogFeature3d {
 
     fn prepare(
         &mut self,
-        view: &RenderFeature3dView<'_>,
+        _frame: &nara_render_3d::ViewFrameContext3d,
         gpu: &mut RenderFeature3dPrepare<'_, '_>,
+        board: &mut nara_render_3d::ViewBlackboard<'_, '_>,
     ) -> Result<(), WgpuRenderError> {
+        let view = board.attachments();
         let fog =
             self.extraction
                 .views
@@ -194,7 +199,7 @@ impl RenderFeature3d for VolumetricFogFeature3d {
             view.scene_lighting_group,
             gpu.scratch_texture(),
             gpu.scene_lighting_layout().cloned(),
-            gpu.shared_texture(Render3dShared::FROXEL_FOG_LABEL),
+            board.texture(AtmosphereLut::TEXTURE),
             self.world,
         )
         else {
@@ -228,14 +233,14 @@ impl RenderFeature3d for VolumetricFogFeature3d {
                 .insert(FogTargets::new(gpu, pipelines, fog, view, world)),
         };
 
-        let cloud = view.shared_texture(CLOUD_SHADOW_LABEL);
+        let cloud = board.texture(crate::CLOUD_LIGHT_MASK);
         let atlas = TextureBinding::new(atlas, gpu.scratch_residency());
         let integrated = TextureBinding::new(integrated, Some(residency));
         let previous = resources
             .last_sample
             .map(|(_, sample)| sample)
             .filter(|sample| {
-                !view.temporal.history_reset
+                !view.temporal.reset_lighting
                     && sample.sequence.checked_add(1) == Some(view.temporal.submission_sequence)
                     && sample.settings == fog.settings
                     && sample.layers == fog.layers
@@ -244,7 +249,15 @@ impl RenderFeature3d for VolumetricFogFeature3d {
             TextureBinding::new(&resources.history[1 - resources.history_write], None);
         let current_texture =
             TextureBinding::new(&resources.history[resources.history_write], None);
-        let parameters = FogParameters::new(view, fog, previous, cloud.is_some())?;
+        let parameters = FogParameters::new(
+            view,
+            fog,
+            previous,
+            board
+                .get::<nara_render_3d::ProjectedLightMask>()
+                .copied()
+                .filter(|_| cloud.is_some()),
+        )?;
         resources.upload(gpu, upload, &parameters, &fog.volumes)?;
 
         let cloud = match cloud {
@@ -290,7 +303,7 @@ impl RenderFeature3d for VolumetricFogFeature3d {
         );
         let variant = usize::from(view.sample_count > 1);
         let (apply_layout, composite_layout, composite_shader) = &pipelines.apply[variant];
-        let depth = TextureBinding::new(depth, view.raster_depth_residency.clone());
+        let depth = TextureBinding::new(depth, view.raster_depth_residency);
         resources.composite = Some(cached_group(
             &mut resources.apply,
             [depth, integrated],
@@ -322,7 +335,10 @@ impl RenderFeature3d for VolumetricFogFeature3d {
             gpu,
             &pipelines.inject,
             &resources.inject,
-            [width.div_ceil(4), height.div_ceil(4), slices.div_ceil(4)],
+            crate::shader::builtin::dispatch::dispatch_workgroups_3d(
+                [width, height, slices],
+                crate::shader::builtin::FROXEL_INJECT_WORKGROUP_SIZE,
+            ),
         );
         {
             // The stock PBR lighting layout exposes its cluster and shadow resources to
@@ -351,7 +367,10 @@ impl RenderFeature3d for VolumetricFogFeature3d {
             gpu,
             &pipelines.integrate,
             &integrate,
-            [width.div_ceil(8), height.div_ceil(8), 1],
+            crate::shader::builtin::dispatch::dispatch_workgroups_2d(
+                [width, height],
+                crate::shader::builtin::FROXEL_TEMPORAL_INTEGRATE_WORKGROUP_SIZE,
+            ),
         );
         gpu.record_draw_calls(2);
         resources.pending_sample = Some(HistorySample {
@@ -363,11 +382,13 @@ impl RenderFeature3d for VolumetricFogFeature3d {
         Ok(())
     }
 
-    fn record(
+    fn draw(
         &mut self,
-        view: &RenderFeature3dView<'_>,
+        _frame: &nara_render_3d::ViewFrameContext3d,
         pass: &mut wgpu::RenderPass<'_>,
+        board: &mut nara_render_3d::ViewBlackboard<'_, '_>,
     ) -> Result<(), WgpuRenderError> {
+        let view = board.attachments();
         let key = (view.view.id, view.temporal.target);
         let (pipeline, group) = self
             .gpu
@@ -419,7 +440,7 @@ impl FogParameters {
         view: &RenderFeature3dView<'_>,
         fog: &FogView,
         previous: Option<HistorySample>,
-        has_cloud_texture: bool,
+        projection: Option<nara_render_3d::ProjectedLightMask>,
     ) -> Result<Self, WgpuRenderError> {
         let settings = fog.settings;
         let [width, height, slices] = settings.grid_dimensions.0;
@@ -439,7 +460,6 @@ impl FogParameters {
         let relative_to_prev_clip =
             rebase_previous_raster_clip(previous_clip, origin, view.temporal.prev_origin);
         let viewport = view.viewport;
-        let projection = view.cloud_shadow.filter(|_| has_cloud_texture);
         let mut cloud_bounds = projection.map_or([0.0; 4], |cloud| cloud.uniform());
         cloud_bounds[0] -= origin.x;
         cloud_bounds[1] -= origin.z;
@@ -842,11 +862,11 @@ impl FogPipelines {
 #[derive(Clone)]
 struct TextureBinding {
     view: wgpu::TextureView,
-    residency: Option<Weak<()>>,
+    residency: Option<GpuAllocationId>,
 }
 
 impl TextureBinding {
-    fn new(view: &wgpu::TextureView, residency: Option<Weak<()>>) -> Self {
+    fn new(view: &wgpu::TextureView, residency: Option<GpuAllocationId>) -> Self {
         Self {
             view: view.clone(),
             residency,
@@ -856,7 +876,7 @@ impl TextureBinding {
     fn matches(&self, other: &Self) -> bool {
         self.view == other.view
             && match (&self.residency, &other.residency) {
-                (Some(a), Some(b)) => a.ptr_eq(b),
+                (Some(a), Some(b)) => a == b,
                 (None, None) => true,
                 _ => false,
             }
@@ -878,7 +898,7 @@ fn cached_group<const N: usize>(
             texture
                 .residency
                 .as_ref()
-                .is_none_or(|token| token.strong_count() > 0)
+                .is_none_or(|token| token.is_live())
         })
     });
     if let Some(entry) = cache.iter().find(|entry| {

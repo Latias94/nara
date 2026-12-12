@@ -3,7 +3,7 @@ use std::collections::HashMap;
 use nara_asset::model::{MeshAsset, MorphDelta3d};
 use nara_core::{Aabb3d, Vec3};
 
-use super::mesh::MeshKey;
+use nara_render_core::gpu::mesh_asset::MeshKey;
 
 /// Packs one copy of each active mesh's morph streams and a weight slice per draw.
 /// Indices, float bits, and stream headers share a storage binding in the frame ring.

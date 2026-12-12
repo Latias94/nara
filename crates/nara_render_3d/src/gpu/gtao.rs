@@ -1,11 +1,13 @@
+use super::schedule::texture;
 use crate::shader::builtin::GTAO;
 use bytemuck::{Pod, Zeroable};
 use nara_core::{Mat4, Vec3};
+use nara_render_core::gpu::ViewStepId;
 use nara_render_core::{
     Extent2d, ExtractedView, RenderViewId, ViewportRect,
     gpu::{
-        GraphPass, PooledTextureDescriptor, RenderPassContext, RenderTargetView, WgpuRenderError,
-        begin_color_pass, bind_group, buffer_binding, texture_binding,
+        PooledTextureDescriptor, RenderPassContext, RenderTargetView, ViewPassResources,
+        WgpuRenderError, begin_color_pass, bind_group, buffer_binding, texture_binding,
     },
 };
 
@@ -134,15 +136,15 @@ impl NormalPipelines {
         &mut self,
         context: &mut RenderPassContext<'_>,
         (view, jitter): (&ExtractedView, ViewJitter3d),
-        graph: GraphPass<'_>,
-        step: u8,
+        graph: ViewPassResources<'_>,
+        step: ViewStepId,
         frame: u64,
     ) -> Result<(), WgpuRenderError> {
         let preserve = step == schedule::NORMAL_LOAD;
         let settings = GtaoView::for_reconstruction(view, 0.0, 0.0, jitter).ok_or(
             WgpuRenderError::InvalidTarget("3D normal reconstruction requires a valid camera"),
         )?;
-        let (uniform, residency) = context.upload_buffer_with_residency(
+        let (uniform, residency) = context.upload_buffer_with_allocation(
             NORMAL,
             wgpu::BufferUsages::UNIFORM,
             bytemuck::bytes_of(&settings),
@@ -166,18 +168,24 @@ impl NormalPipelines {
         });
         let entries = [
             buffer_binding(0, &uniform, 0, VIEW_SIZE),
-            texture_binding(1, graph.read(0)?.target.view),
+            texture_binding(1, graph.read(texture::DEPTH)?.target.view),
         ];
         let binding = self.groups.group(
             context,
             layout,
             (NORMAL, &entries),
-            [Some(residency), graph.read_residency(0)],
+            [
+                Some(residency),
+                graph
+                    .read(texture::DEPTH)
+                    .ok()
+                    .and_then(|binding| binding.allocation_id),
+            ],
             frame,
         );
         let mut raster = begin_color_pass(
             context.encoder,
-            graph.write(0)?.target.view,
+            graph.write(texture::NORMAL)?.target.view,
             NORMAL,
             normal_load(preserve),
         );

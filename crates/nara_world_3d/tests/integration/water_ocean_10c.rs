@@ -54,14 +54,13 @@ mod native {
     use nara_render_3d::{
         Camera3d, CameraCut3d, DirectionalLight, Fog3d, FogMode3d, Gpu3dPass,
         GpuParticleSpawnShape3d, Mesh3d, MsaaSamples, Projection3d, Render3dPlugin,
-        RenderFeature3d, RenderFeature3dPrepare, RenderFeature3dStage, RenderFeature3dView,
-        StandardMaterial, WorldWind3d, WorldWindState3d, geometry,
+        RenderFeature3d, RenderFeature3dPrepare, StandardMaterial, WorldWind3d, WorldWindState3d,
+        geometry,
     };
     use nara_render_core::{
         CapturedRenderTime, Extent2d, ExtractedView, ExtractedViews, PostProcessMode,
         RenderFramePacket, RenderFrameSourceGeneration, RenderImage2d, RenderImagePacket,
-        RenderTarget, RenderViewId, ViewDimension, ViewLoadOp, ViewportRect,
-        build_image_render_frame_packet,
+        RenderTarget, RenderViewId, ViewLoadOp, ViewportRect, build_image_render_frame_packet,
         gpu::{
             GpuContext, RenderInput, Renderer, WgpuNativeWorkStats, WgpuRenderError, poll_gpu,
             readback_rgba8, write_rgba8_png,
@@ -186,39 +185,34 @@ mod native {
     }
 
     impl RenderFeature3d for WaterProbe {
-        fn extract(&mut self, world: &World, frame: &RenderFramePacket) {
-            self.water.extract(world, frame);
+        fn descriptor(&self) -> nara_render_3d::FeatureDescriptor {
+            nara_render_3d::FeatureDescriptor {
+                flags: nara_render_3d::FeatureFlags::SCENE_COLOR
+                    | nara_render_3d::FeatureFlags::OPAQUE_DEPTH
+                    | nara_render_3d::FeatureFlags::SCENE_LIGHTING
+                    | nara_render_3d::FeatureFlags::SHADOW_CASCADES,
+                shared_reads: self.water.descriptor().shared_reads,
+                ..nara_render_3d::FeatureDescriptor::new(
+                    nara_render_3d::RenderFeature3dStage::BeforeTransparent,
+                )
+            }
+        }
+
+        fn extract(&mut self, world: &World, frames: &[&RenderFramePacket]) {
+            self.water.extract(world, frames);
         }
 
         fn is_active_for_view(&self, view: &ExtractedView) -> bool {
             self.water.is_active_for_view(view)
         }
 
-        fn shared_texture_inputs(&self) -> &'static [&'static str] {
-            self.water.shared_texture_inputs()
-        }
-
-        fn needs_opaque_depth(&self) -> bool {
-            true
-        }
-        fn needs_scene_color(&self) -> bool {
-            true
-        }
-
-        fn needs_scene_lighting(&self) -> bool {
-            self.water.needs_scene_lighting()
-        }
-
-        fn needs_shadow_cascades(&self) -> bool {
-            self.water.needs_shadow_cascades()
-        }
-
         fn prepare(
             &mut self,
-            view: &RenderFeature3dView<'_>,
+            frame: &nara_render_3d::ViewFrameContext3d,
             gpu: &mut RenderFeature3dPrepare<'_, '_>,
+            board: &mut nara_render_3d::ViewBlackboard<'_, '_>,
         ) -> Result<(), WgpuRenderError> {
-            self.water.prepare(view, gpu)?;
+            self.water.prepare(frame, gpu, board)?;
             let mut capture = self.capture.lock().unwrap();
             if let Some(entity) = capture.requested.take() {
                 capture.ocean = self.water.ocean_maps(entity).map(|(displacement, normal)| {
@@ -235,12 +229,13 @@ mod native {
             Ok(())
         }
 
-        fn record(
+        fn draw(
             &mut self,
-            view: &RenderFeature3dView<'_>,
+            frame: &nara_render_3d::ViewFrameContext3d,
             pass: &mut wgpu::RenderPass<'_>,
+            board: &mut nara_render_3d::ViewBlackboard<'_, '_>,
         ) -> Result<(), WgpuRenderError> {
-            self.water.record(view, pass)
+            self.water.draw(frame, pass, board)
         }
     }
 
@@ -335,16 +330,13 @@ mod native {
             let mut renderer = Renderer::new(gpu.clone());
             let capture = Arc::new(Mutex::new(Capture::default()));
             let mut pass = Gpu3dPass::default();
-            pass.register_feature(
-                RenderFeature3dStage::BeforeTransparent,
-                WaterProbe {
-                    water: WaterFeature3d::default(),
-                    capture: Arc::clone(&capture),
-                },
-            );
+            pass.register_feature(WaterProbe {
+                water: WaterFeature3d::default(),
+                capture: Arc::clone(&capture),
+            });
             renderer
                 .passes_mut()
-                .register_view_pass(ViewDimension::ThreeD, pass)
+                .register_view_pass(nara_render_core::ViewPipelineId::RENDER_3D, pass)
                 .unwrap();
             let image = RenderImagePacket::new(
                 RenderImage2d::allocate_handle().unwrap(),

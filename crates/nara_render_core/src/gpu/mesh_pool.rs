@@ -1,10 +1,10 @@
 use std::{collections::HashMap, mem::size_of, ops::Range};
 
+use crate::gpu::{RenderPassContext, WgpuRenderError};
 use nara_asset::model::{Indices, MeshAsset};
 use nara_core::Aabb3d;
-use nara_render_core::gpu::{RenderPassContext, WgpuRenderError};
 
-use super::mesh::{MeshKey, Vertex, pack_vertices};
+use super::{MeshKey, Vertex, pack_vertices};
 
 const VERTEX_STRIDE: u64 = size_of::<Vertex>() as u64;
 const INDEX_STRIDE: u64 = size_of::<u32>() as u64;
@@ -14,13 +14,13 @@ const MAX_PAGES: usize = 16;
 const MAX_BYTES: u64 = 96 * 1024 * 1024;
 
 #[derive(Clone, Copy)]
-pub(super) struct PageCapacity {
+pub struct PageCapacity {
     vertices: u32,
     indices: u32,
 }
 
 impl PageCapacity {
-    pub(super) fn new(limits: &wgpu::Limits) -> Self {
+    pub fn new(limits: &wgpu::Limits) -> Self {
         let max = limits.max_buffer_size;
         Self {
             vertices: (max.min(PAGE_VERTEX_BYTES) / VERTEX_STRIDE) as u32,
@@ -36,7 +36,7 @@ impl PageCapacity {
         max_pages.min((max_bytes / self.bytes()) as usize)
     }
 
-    pub(super) fn fits(self, mesh: &MeshAsset) -> bool {
+    pub fn fits(self, mesh: &MeshAsset) -> bool {
         mesh.attributes().skin.is_none()
             && mesh.morph_targets().is_empty()
             && (1..=self.vertices as usize).contains(&mesh.positions().len())
@@ -140,23 +140,23 @@ struct PageBuffers {
 }
 
 #[derive(Clone)]
-pub(super) struct PooledMesh {
+pub struct PooledMesh {
     allocation: Allocation,
     buffers: PageBuffers,
-    pub(super) local_bounds: Aabb3d,
+    pub local_bounds: Aabb3d,
 }
 
 impl PooledMesh {
-    pub(super) fn base_vertex(&self) -> i32 {
+    pub fn base_vertex(&self) -> i32 {
         // Page sizes are capped well below i32::MAX vertices.
         self.allocation.base_vertex as i32
     }
 
-    pub(super) fn first_index(&self) -> u32 {
+    pub fn first_index(&self) -> u32 {
         self.allocation.first_index
     }
 
-    pub(super) fn bind(&self, pass: &mut wgpu::RenderPass<'_>, full_page: bool) {
+    pub fn bind(&self, pass: &mut wgpu::RenderPass<'_>, full_page: bool) {
         let a = self.allocation;
         let vertex = if full_page {
             self.buffers.vertices.slice(..)
@@ -186,14 +186,14 @@ struct Resident {
 }
 
 #[derive(Default)]
-pub(super) struct MeshPool {
+pub struct MeshPool {
     pages: Vec<Option<Page<Option<PageBuffers>>>>,
     meshes: HashMap<MeshKey, Resident>,
     indices: Vec<u32>,
 }
 
 impl MeshPool {
-    pub(super) fn stats(&self) -> (usize, u64) {
+    pub fn stats(&self) -> (usize, u64) {
         self.pages
             .iter()
             .flatten()
@@ -206,7 +206,7 @@ impl MeshPool {
             })
     }
 
-    pub(super) fn prune(&mut self, frame: u64) {
+    pub fn prune(&mut self, frame: u64) {
         // Never recycle a span during recording. Later submissions' queue uploads are
         // ordered after earlier draws from that span, even while those draws are in flight.
         self.meshes.retain(|key, resident| {
@@ -234,7 +234,7 @@ impl MeshPool {
     }
 
     // Reserve geometry during graph planning, so budget misses can take the direct route.
-    pub(super) fn admit(
+    pub fn admit(
         &mut self,
         key: &MeshKey,
         capacity: PageCapacity,
@@ -267,7 +267,7 @@ impl MeshPool {
         Ok(true)
     }
 
-    pub(super) fn resident(&self, key: &MeshKey) -> Option<PooledMesh> {
+    pub fn resident(&self, key: &MeshKey) -> Option<PooledMesh> {
         let resident = self.meshes.get(key).filter(|resident| resident.uploaded)?;
         let allocation = resident.allocation;
         Some(PooledMesh {
@@ -281,7 +281,7 @@ impl MeshPool {
         })
     }
 
-    pub(super) fn upload(
+    pub fn upload(
         &mut self,
         context: &mut RenderPassContext<'_>,
         key: &MeshKey,
@@ -393,5 +393,5 @@ fn page_buffer(
 }
 
 #[cfg(test)]
-#[path = "../../tests/unit/gpu/mesh_pool/inline_tests.rs"]
+#[path = "../../tests/unit/gpu/mesh_pool.rs"]
 mod tests;

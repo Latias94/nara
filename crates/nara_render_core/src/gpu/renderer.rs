@@ -1,5 +1,5 @@
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     num::NonZeroU64,
     sync::{
         Arc,
@@ -687,30 +687,6 @@ impl Renderer {
         Ok(TargetPlan { frame: plan, hdr })
     }
 
-    fn plan_submission(
-        &mut self,
-        world: &World,
-        jobs: &[(&RenderInput, Option<RenderTargetView<'_>>)],
-        outputs: usize,
-    ) -> Result<Vec<TargetPlan>, WgpuRenderError> {
-        let mut leases = SubmissionLeases {
-            reusable: Vec::new(),
-            count: outputs,
-        };
-        let mut plans = Vec::with_capacity(jobs.len());
-        for &(frame, target) in jobs {
-            let format = target.map_or(WgpuImageOutput::FORMAT, |target| target.format);
-            let plan = self.compile_frame_plan(world, frame, format)?;
-            leases.include_target(plan.frame.graph.slot_descriptors());
-            if leases.count > TextureCache::MAX_ACTIVE {
-                return Err(WgpuRenderError::Capacity("render frame texture leases"));
-            }
-            plans.push(plan);
-        }
-        self.resources.textures.check_available(leases.count)?;
-        Ok(plans)
-    }
-
     fn record_target(
         &mut self,
         world: &World,
@@ -746,6 +722,19 @@ impl Renderer {
             .ok_or(WgpuRenderError::DeviceLost)?;
         let bindings = GraphBindings::new(&plan.frame, &slots, target);
         let scene_target = bindings.scene_target()?;
+        let views = frame.packet.views();
+        let mut pipeline_frames = HashMap::new();
+        let routes = || views.iter().map(|view| view.pipeline(world));
+        let mut pipelines = routes();
+        if let Some(first) = pipelines.next()
+            && pipelines.any(|pipeline| pipeline != first)
+        {
+            for pipeline in routes() {
+                pipeline_frames
+                    .entry(pipeline)
+                    .or_insert_with(|| frame.packet.for_pipeline(world, pipeline));
+            }
+        }
         let mut context = RenderPassContext::new(
             &self.context,
             recording.encoder,
@@ -766,7 +755,6 @@ impl Renderer {
         }
 
         self.post_process.begin_target();
-        let views = frame.packet.views();
         let recorded = record_graph_nodes(&mut context, graph.passes(), |context, compiled| {
             let pass = bindings.pass(compiled);
             match compiled.node {
@@ -790,9 +778,24 @@ impl Renderer {
                         context.clear(clear);
                     }
                 }
-                FrameNode::View { view, step } => {
+                FrameNode::View {
+                    pipeline,
+                    view,
+                    step,
+                    keys_start,
+                } => {
                     context.set_node(scene_target, Some(views[view]), None, None);
-                    self.passes.record_view(context, &views[view], step, pass)?;
+                    if let Some(scoped) = pipeline_frames.get(&pipeline) {
+                        context.frame = scoped;
+                    }
+                    let result = self.passes.record_view(
+                        context,
+                        (pipeline, &views[view]),
+                        step,
+                        bindings.view_pass(compiled, keys_start),
+                    );
+                    context.frame = frame.packet();
+                    result?;
                 }
                 FrameNode::ViewOverlay {
                     view,
@@ -923,8 +926,40 @@ impl Renderer {
             }
         }
         let outputs = jobs.iter().filter(|(_, target)| target.is_none()).count();
-        // Freeze the target graphs from CPU snapshots before starting the GPU frame.
-        let plans = match self.plan_submission(world, jobs, outputs) {
+        let jobs: Vec<_> = jobs
+            .iter()
+            .map(|&(frame, target)| {
+                let mut frame = frame.clone();
+                frame.packet.submission_id = Some(submission_id);
+                frame.packet.presentation_epoch = Some(crate::frame::PresentationEpoch(
+                    Arc::downgrade(context.unavailable_signal()),
+                ));
+                (frame, target)
+            })
+            .collect();
+        let frames: Vec<_> = jobs.iter().map(|(frame, _)| frame.packet()).collect();
+        self.passes.begin_view_frame(world, &frames);
+        let mut leases = SubmissionLeases {
+            reusable: Vec::new(),
+            count: outputs,
+        };
+        // Validate every graph and the combined lease budget before preparing overlays or
+        // recording any commands. View passes retain the CPU snapshots used in these plans.
+        let plans = (|| {
+            let mut plans = Vec::with_capacity(jobs.len());
+            for (frame, target) in &jobs {
+                let format = target.map_or(WgpuImageOutput::FORMAT, |target| target.format);
+                let plan = self.compile_frame_plan(world, frame, format)?;
+                leases.include_target(plan.frame.graph.slot_descriptors());
+                if leases.count > TextureCache::MAX_ACTIVE {
+                    return Err(WgpuRenderError::Capacity("render frame texture leases"));
+                }
+                plans.push(plan);
+            }
+            self.resources.textures.check_available(leases.count)?;
+            Ok(plans)
+        })();
+        let plans = match plans {
             Ok(plans) => plans,
             Err(error) => {
                 let error = self
@@ -972,7 +1007,7 @@ impl Renderer {
         self.resources
             .set_asset_source(world.get_resource::<RuntimeAssetSource>());
         self.resources.begin_frame(context.epoch());
-        self.passes.begin_frame();
+        self.passes.begin_overlays();
         self.post_process.begin_frame();
         let mut work = WgpuNativeWorkStats::default();
         let mut targets = Vec::with_capacity(jobs.len());
@@ -1004,7 +1039,8 @@ impl Renderer {
                 .is_some_and(|layers| layers.shadow_frustums),
         };
         let encoded = recording.record_frame(!isolate_targets, |recording| {
-            for (&(frame, target), plan) in jobs.iter().zip(&plans) {
+            for ((frame, target), plan) in jobs.iter().zip(&plans) {
+                let target = *target;
                 if isolate_targets
                     && frame
                         .packet
@@ -1016,10 +1052,6 @@ impl Renderer {
                     continue;
                 }
                 let mut frame = frame.clone();
-                frame.packet.submission_id = Some(submission_id);
-                frame.packet.presentation_epoch = Some(crate::frame::PresentationEpoch(
-                    Arc::downgrade(context.unavailable_signal()),
-                ));
                 if frame.packet.image_registration.is_none()
                     && let RenderFrameTarget::Image(image) = frame.packet.target()
                 {
@@ -1033,16 +1065,11 @@ impl Renderer {
                 if prepare_overlays {
                     self.passes.prepare(world, frame.packet());
                 }
-                // Rebuild the recording snapshot after the pass frame hooks. Use the frozen graph.
-                self.passes.prepare_views(
-                    world,
-                    frame.packet(),
-                    plan.frame.declaration.shared_consumers(),
-                );
+                self.passes.begin_view_target(world, frame.packet());
                 // A target can discover an image dependency in a pass. Keep its commands
                 // private until the whole target is ready, so siblings can still present.
                 let prior_metadata =
-                    isolate_targets.then(|| self.resources.view_3d_metadata.clone());
+                    isolate_targets.then(|| self.resources.view_frame_context_3d.clone());
                 let mut target_encoder = isolate_targets
                     .then(|| context.device().create_command_encoder(&Default::default()));
                 #[cfg(feature = "gpu-timestamps")]
@@ -1072,7 +1099,7 @@ impl Renderer {
                     Ok(recorded) => recorded,
                     Err(WgpuRenderError::TargetsBusy) if isolate_targets => {
                         if let Some(prior) = prior_metadata {
-                            self.resources.view_3d_metadata = prior;
+                            self.resources.view_frame_context_3d = prior;
                         }
                         self.resources.discard_view_history(frame.packet().views());
                         self.passes.finish_unpresented_target(frame.packet(), false);

@@ -1,11 +1,30 @@
 use nara_render_core::gpu::{
-    GraphPass, RenderPassContext, WgpuRenderError, begin_raster_pass, bind_group, color_attachment,
-    depth_attachment, texture_binding,
+    RenderPassContext, ViewPassResources, WgpuRenderError, begin_raster_pass, bind_group,
+    color_attachment, depth_attachment, texture_binding,
 };
 
+use super::schedule::texture;
 use crate::MsaaSamples;
 
 use super::{DeviceData, DrawPass, ViewRecord, pipeline::RasterPipeline, set_viewport};
+
+/// Material replay fragments that produce the three SSR surface attachments.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct ReflectanceReplay {
+    pub full_pbr: &'static str,
+    pub lean_pbr: &'static str,
+    pub unlit: &'static str,
+}
+
+impl ReflectanceReplay {
+    pub fn source(self, tier: crate::MaterialLayoutTier) -> &'static str {
+        match tier {
+            crate::MaterialLayoutTier::FullPbr => self.full_pbr,
+            crate::MaterialLayoutTier::LeanPbr => self.lean_pbr,
+            crate::MaterialLayoutTier::UnlitCustom => self.unlit,
+        }
+    }
+}
 
 pub(super) const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 const LABEL: &str = "nara_3d_reflectance";
@@ -24,6 +43,17 @@ impl SurfaceReplay {
         }
     }
 
+    fn texture_keys(self) -> &'static [nara_render_core::gpu::GraphResourceKey] {
+        match self {
+            Self::Reflectance => &[
+                texture::SSR_SURFACE,
+                texture::SSR_F0,
+                texture::SSR_ENVIRONMENT,
+            ],
+            Self::Normals => &[texture::NORMAL],
+        }
+    }
+
     fn load(self, preserve: bool) -> wgpu::LoadOp<wgpu::Color> {
         if self == Self::Normals && preserve {
             wgpu::LoadOp::Load
@@ -38,12 +68,16 @@ impl DeviceData {
         &mut self,
         context: &mut RenderPassContext<'_>,
         record: ViewRecord<'_>,
-        graph: GraphPass<'_>,
+        graph: ViewPassResources<'_>,
         output: SurfaceReplay,
     ) -> Result<(), WgpuRenderError> {
         let batches = record.batches.all_opaque();
         let scene_color = (!record.batches.scene_color_opaque().is_empty())
-            .then(|| graph.read(1).map(|read| read.target.view))
+            .then(|| {
+                graph
+                    .read(texture::OPAQUE_COLOR)
+                    .map(|read| read.target.view)
+            })
             .transpose()?;
         self.prepare_commands(
             context,
@@ -75,7 +109,7 @@ impl DeviceData {
             LABEL,
             &attachments[..output.target_count()],
             Some(depth_attachment(
-                graph.read(0)?.target.view,
+                graph.read(texture::DEPTH)?.target.view,
                 None,
                 wgpu::StoreOp::Store,
             )),
@@ -97,7 +131,7 @@ impl DeviceData {
         &mut self,
         context: &mut RenderPassContext<'_>,
         view: &nara_render_core::ExtractedView,
-        graph: GraphPass<'_>,
+        graph: ViewPassResources<'_>,
         output: SurfaceReplay,
     ) -> Result<(), WgpuRenderError> {
         let device = context.device;
@@ -122,10 +156,15 @@ impl DeviceData {
             }
             .create(device)
         });
-        let depth = texture_binding(0, graph.read(0)?.target.view);
+        let depth = texture_binding(0, graph.read(texture::DEPTH)?.target.view);
         let mut entries = [depth.clone(), depth.clone(), depth.clone(), depth];
-        for (index, entry) in entries.iter_mut().enumerate().take(count + 1).skip(1) {
-            *entry = texture_binding(index as u32, graph.read(index)?.target.view);
+        for (index, (&key, entry)) in output
+            .texture_keys()
+            .iter()
+            .zip(&mut entries[1..])
+            .enumerate()
+        {
+            *entry = texture_binding(index as u32 + 1, graph.read(key)?.target.view);
         }
         let group = bind_group(
             device,
@@ -146,17 +185,13 @@ impl DeviceData {
 }
 
 fn attachments(
-    graph: GraphPass<'_>,
+    graph: ViewPassResources<'_>,
     output: SurfaceReplay,
     load: wgpu::LoadOp<wgpu::Color>,
 ) -> Result<[Option<wgpu::RenderPassColorAttachment<'_>>; 3], WgpuRenderError> {
     let mut attachments = [None, None, None];
-    for (index, attachment) in attachments
-        .iter_mut()
-        .take(output.target_count())
-        .enumerate()
-    {
-        *attachment = color_attachment(graph.write(index)?.target.view, load, None);
+    for (&key, attachment) in output.texture_keys().iter().zip(&mut attachments) {
+        *attachment = color_attachment(graph.write(key)?.target.view, load, None);
     }
     Ok(attachments)
 }

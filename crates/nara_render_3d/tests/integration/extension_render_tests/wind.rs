@@ -1,6 +1,5 @@
-use std::sync::Weak;
-
 use nara_render_3d::{WorldWind3d, WorldWindState3d};
+use nara_render_core::gpu::GpuAllocationId;
 
 use super::*;
 
@@ -88,7 +87,7 @@ fn world_wind_texture_repeats_and_keeps_residency_on_parameter_update() {
     let camera = world.spawn(Camera3d::default()).id();
     let packet = single_target(image, [full_view(image, camera, Mat4::IDENTITY)]);
     let mut pass = Gpu3dPass::default();
-    pass.register_feature(RenderFeature3dStage::AfterOpaque, WindProbe::default());
+    pass.register_feature(WindProbe::default());
     let mut renderer = renderer(&gpu, pass);
     let mut samples = Vec::new();
     for speed in [0.0, 4.0] {
@@ -114,25 +113,33 @@ fn world_wind_texture_repeats_and_keeps_residency_on_parameter_update() {
 struct WindProbe {
     pipeline: Option<wgpu::RenderPipeline>,
     group: Option<wgpu::BindGroup>,
-    residency: Option<Weak<()>>,
+    residency: Option<GpuAllocationId>,
 }
 
 impl RenderFeature3d for WindProbe {
+    fn descriptor(&self) -> nara_render_3d::FeatureDescriptor {
+        nara_render_3d::FeatureDescriptor::new(nara_render_3d::RenderFeature3dStage::AfterOpaque)
+    }
+
     fn prepare(
         &mut self,
-        view: &RenderFeature3dView<'_>,
+        _frame: &nara_render_3d::ViewFrameContext3d,
         gpu: &mut RenderFeature3dPrepare<'_, '_>,
+        board: &mut nara_render_3d::ViewBlackboard<'_, '_>,
     ) -> Result<(), WgpuRenderError> {
-        let wind = &view.wind;
+        let view = board.attachments();
+        let wind = board
+            .get::<nara_render_3d::WindField3d>()
+            .expect("wind field published for the view");
         assert_eq!(
             wind.noise.texture().format(),
             wgpu::TextureFormat::Rgba8Unorm
         );
         if let Some(previous) = &self.residency {
-            assert!(previous.ptr_eq(&wind.noise_residency));
+            assert_eq!(*previous, wind.noise_residency);
         }
-        assert!(wind.noise_residency.upgrade().is_some());
-        self.residency = Some(wind.noise_residency.clone());
+        assert!(wind.noise_residency.is_live());
+        self.residency = Some(wind.noise_residency);
         let device = gpu.device();
         let pipeline = self.pipeline.get_or_insert_with(|| {
             pipeline(
@@ -162,7 +169,7 @@ impl RenderFeature3d for WindProbe {
             entries: &[
                 wgpu::BindGroupEntry {
                     binding: 0,
-                    resource: wgpu::BindingResource::TextureView(wind.noise),
+                    resource: wgpu::BindingResource::TextureView(&wind.noise),
                 },
                 wgpu::BindGroupEntry {
                     binding: 1,
@@ -177,10 +184,11 @@ impl RenderFeature3d for WindProbe {
         Ok(())
     }
 
-    fn record(
+    fn draw(
         &mut self,
-        _view: &RenderFeature3dView<'_>,
+        _frame: &nara_render_3d::ViewFrameContext3d,
         pass: &mut wgpu::RenderPass<'_>,
+        _board: &mut nara_render_3d::ViewBlackboard<'_, '_>,
     ) -> Result<(), WgpuRenderError> {
         pass.set_pipeline(self.pipeline.as_ref().unwrap());
         pass.set_bind_group(0, self.group.as_ref().unwrap(), &[]);

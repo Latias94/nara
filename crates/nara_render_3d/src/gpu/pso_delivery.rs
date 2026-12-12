@@ -5,10 +5,7 @@ use std::{
 
 use nara_asset::{AssetLoadError, AssetProductRef, NpakEntryKind, RuntimeAssetSource};
 use nara_pbr_shader::{Material3dShaderAsset, PsoManifest};
-use nara_render_core::{
-    ViewDimension,
-    gpu::{GpuContext, GpuEpoch, RenderPassRegistry, WgpuRenderError},
-};
+use nara_render_core::gpu::{GpuContext, GpuEpoch, RenderPassRegistry, WgpuRenderError};
 
 use super::{Gpu3dPass, MsaaSamples, PsoPrewarmTarget};
 
@@ -138,7 +135,7 @@ pub fn configure_pso_prewarm(
             .and_then(|passes| {
                 passes
                     .into_inner()
-                    .view_pass_mut::<Gpu3dPass>(ViewDimension::ThreeD)
+                    .view_pass_mut::<Gpu3dPass>(nara_render_core::ViewPipelineId::RENDER_3D)
             })
             .ok_or(WgpuRenderError::InvalidTarget(
                 "3D startup prewarm requires the registered 3D pass",

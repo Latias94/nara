@@ -1,11 +1,11 @@
-use std::{collections::VecDeque, sync::Weak};
+use nara_render_core::gpu::GpuAllocationId;
+use std::collections::VecDeque;
 
 use bytemuck::{Pod, Zeroable};
 use nara_core::{Color, Vec3};
 use nara_render_3d::{
-    CLOUD_SHADOW_LABEL, CloudShadowProjection, RenderFeature3dCascades,
-    RenderFeature3dLightCookies, RenderFeature3dPrepare, RenderFeature3dShadowCasterView,
-    RenderFeature3dView,
+    ProjectedLightMask, RenderFeature3dCascades, RenderFeature3dLightCookies,
+    RenderFeature3dPrepare, RenderFeature3dShadowCasterView, RenderFeature3dView,
 };
 use nara_render_core::gpu::WgpuRenderError;
 
@@ -60,7 +60,11 @@ impl From<RenderFeature3dCascades<'_>> for CascadeUniform {
 }
 
 impl ViewUniform {
-    pub(crate) fn new(view: &RenderFeature3dView<'_>) -> Self {
+    pub(crate) fn new(
+        view: &RenderFeature3dView<'_>,
+        projection: nara_core::Mat4,
+        light_mask: Option<ProjectedLightMask>,
+    ) -> Self {
         let lighting = view.lighting;
         let (csm, caster_direction, caster_radiance) = view.shadow_cascades.map_or(
             (
@@ -79,7 +83,7 @@ impl ViewUniform {
             },
         );
         Self {
-            view_proj: view.view_proj.to_cols_array_2d(),
+            view_proj: projection.to_cols_array_2d(),
             eye: view.eye.to_array(),
             forward: view.forward.extend(0.0).to_array(),
             sun_direction: (-lighting.sun_direction).extend(0.0).to_array(),
@@ -91,11 +95,9 @@ impl ViewUniform {
             csm,
             caster_direction,
             caster_radiance,
-            cloud_shadow_bounds: view
-                .cloud_shadow
-                .map_or([0.0; 4], CloudShadowProjection::uniform),
+            cloud_shadow_bounds: light_mask.map_or([0.0; 4], ProjectedLightMask::uniform),
             // PBR light data stores light travel, while WorldView stores directions toward lights.
-            cloud_shadow_direction: view.cloud_shadow.map_or([0.0; 4], |projection| {
+            cloud_shadow_direction: light_mask.map_or([0.0; 4], |projection| {
                 (-projection.light_direction).extend(0.0).to_array()
             }),
         }
@@ -116,8 +118,8 @@ struct WorldLightingEntry {
     shadow: wgpu::TextureView,
     ao: wgpu::TextureView,
     cloud_shadow: wgpu::TextureView,
-    csm_token: Option<Weak<()>>,
-    cloud_token: Option<Weak<()>>,
+    csm_token: Option<GpuAllocationId>,
+    cloud_token: Option<GpuAllocationId>,
     cookies: Option<CookieBindingKey>,
     group: wgpu::BindGroup,
 }
@@ -145,14 +147,6 @@ impl From<&RenderFeature3dLightCookies<'_>> for CookieBindingKey {
             view: (&cookies.view).into(),
             lights: (&cookies.lights).into(),
         }
-    }
-}
-
-fn weak_matches(cached: Option<&Weak<()>>, current: Option<&Weak<()>>) -> bool {
-    match (cached, current) {
-        (None, None) => true,
-        (Some(a), Some(b)) => a.strong_count() > 0 && Weak::ptr_eq(a, b),
-        _ => false,
     }
 }
 
@@ -262,6 +256,7 @@ impl WorldLighting {
         &mut self,
         gpu: &mut RenderFeature3dPrepare<'_, '_>,
         view: &RenderFeature3dView<'_>,
+        board: &nara_render_3d::ViewBlackboard<'_, '_>,
     ) -> Result<wgpu::BindGroup, WgpuRenderError> {
         let cookies = if self.directional_cookies {
             Some(
@@ -276,14 +271,11 @@ impl WorldLighting {
         };
         let cookie_key = cookies.map(CookieBindingKey::from);
         self.bindings.retain(|entry| {
-            entry
-                .csm_token
-                .as_ref()
-                .is_none_or(|token| token.strong_count() != 0)
+            entry.csm_token.as_ref().is_none_or(|token| token.is_live())
                 && entry
                     .cloud_token
                     .as_ref()
-                    .is_none_or(|token| token.strong_count() != 0)
+                    .is_none_or(|token| token.is_live())
         });
         let shadow = view
             .shadow_cascades
@@ -292,7 +284,7 @@ impl WorldLighting {
             Some(ao) => ao.clone(),
             None => gpu.white_image()?,
         };
-        let (cloud_shadow, cloud_token) = match view.shared_texture(CLOUD_SHADOW_LABEL) {
+        let (cloud_shadow, cloud_token) = match board.texture(crate::CLOUD_LIGHT_MASK) {
             Some((tex, token)) => (tex.clone(), Some(token)),
             None => (gpu.white_image()?, None),
         };
@@ -304,11 +296,8 @@ impl WorldLighting {
                     && entry.ao == ao
                     && entry.cloud_shadow == cloud_shadow
                     && entry.cookies == cookie_key
-                    && weak_matches(
-                        entry.csm_token.as_ref(),
-                        view.shadow_cascades_residency.as_ref(),
-                    )
-                    && weak_matches(entry.cloud_token.as_ref(), cloud_token.as_ref())
+                    && entry.csm_token == view.shadow_cascades_residency
+                    && entry.cloud_token == cloud_token
             })
             .and_then(|index| self.bindings.remove(index))
             .unwrap_or_else(|| {
@@ -341,7 +330,7 @@ impl WorldLighting {
                     shadow: shadow.clone(),
                     ao,
                     cloud_shadow,
-                    csm_token: view.shadow_cascades_residency.clone(),
+                    csm_token: view.shadow_cascades_residency,
                     cloud_token,
                     cookies: cookie_key,
                     group,

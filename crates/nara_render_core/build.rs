@@ -9,6 +9,7 @@ const SHADERS: &[BuiltinShader] = &[
     BuiltinShader::stock("POST_PROCESS", "post::composite"),
     BuiltinShader::stock("POST_EFFECTS", "post::effects"),
     BuiltinShader::stock("DEBUG_LINES", "core::debug_lines"),
+    BuiltinShader::stock("DEPTH_PYRAMID", "core::depth_pyramid"),
     BuiltinShader::stock("MSAA_DEPTH", "core::msaa"),
     BuiltinShader::stock("SCENE_COLOR_MIPS", "post::scene_color_mips"),
 ];

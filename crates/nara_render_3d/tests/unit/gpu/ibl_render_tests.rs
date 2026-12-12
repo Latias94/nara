@@ -8,9 +8,9 @@ use nara_ecs::{Schedule, World};
 use nara_render_core::{
     Color, Extent2d, ExtractedView, ExtractedViews, RenderFrameBuilder, RenderFramePacket,
     RenderFrameSourceGeneration, RenderFrameTarget, RenderImage2d, RenderImagePacket, RenderTarget,
-    RenderViewId, ViewDimension, ViewLoadOp, ViewportRect, build_image_render_frame_packet,
+    RenderViewId, ViewLoadOp, ViewportRect, build_image_render_frame_packet,
     gpu::{
-        GpuContext, GraphPass, RenderInput, RenderPassContext, RenderViewPass, Renderer, ViewGraph,
+        GpuContext, RenderInput, RenderPassContext, RenderViewPass, Renderer, ViewGraph,
         WgpuImageOutput, WgpuRenderError, post_process::HdrSettings,
     },
 };
@@ -34,7 +34,7 @@ fn two_camera_targets_share_one_ibl_bake_and_one_sampled_local_shadow_atlas() {
     struct Recorded {
         bakes: Vec<RenderViewId>,
         atlas_owners: Vec<RenderViewId>,
-        atlas_reads: Vec<(RenderViewId, u8)>,
+        atlas_reads: Vec<(RenderViewId, nara_render_core::gpu::ViewStepId)>,
     }
 
     struct Probe {
@@ -44,8 +44,12 @@ fn two_camera_targets_share_one_ibl_bake_and_one_sampled_local_shadow_atlas() {
     }
 
     impl RenderViewPass for Probe {
-        fn begin_frame(&mut self) {
-            self.pass.begin_frame();
+        fn begin_frame(&mut self, world: &World, frames: &[&RenderFramePacket]) {
+            self.pass.begin_frame(world, frames);
+        }
+
+        fn begin_target(&mut self, target: nara_render_core::RenderFrameTarget) {
+            self.pass.begin_target(target);
         }
 
         fn abort_frame(&mut self) {
@@ -62,9 +66,14 @@ fn two_camera_targets_share_one_ibl_bake_and_one_sampled_local_shadow_atlas() {
             self.pass.presentation_hook()
         }
 
-        fn prepare(&mut self, world: &World, frame: &RenderFramePacket) {
+        fn extract(
+            &mut self,
+            world: &World,
+            frame: &RenderFramePacket,
+            has_consumer: &dyn Fn(nara_render_core::RenderViewId, &'static str) -> bool,
+        ) {
             self.atlas = None;
-            self.pass.prepare(world, frame);
+            self.pass.extract(world, frame, has_consumer);
         }
 
         fn plan(
@@ -79,15 +88,21 @@ fn two_camera_targets_share_one_ibl_bake_and_one_sampled_local_shadow_atlas() {
             &mut self,
             context: &mut RenderPassContext<'_>,
             view: &ExtractedView,
-            step: u8,
-            pass: GraphPass<'_>,
+            step: nara_render_core::gpu::ViewStepId,
+            pass: nara_render_core::gpu::ViewPassResources<'_>,
         ) -> Result<(), WgpuRenderError> {
             if step == ATLAS {
                 self.recorded.borrow_mut().atlas_owners.push(view.id);
-                self.atlas = pass.write(0)?.texture.cloned();
+                self.atlas = pass
+                    .write(crate::gpu::schedule::texture::ATLAS)?
+                    .texture
+                    .cloned();
             } else if matches!(step, OPAQUE | TRANSPARENT) {
                 assert!(self.atlas.is_some());
-                assert_eq!(pass.read(1)?.texture, self.atlas.as_ref());
+                assert_eq!(
+                    pass.read(crate::gpu::schedule::texture::ATLAS)?.texture,
+                    self.atlas.as_ref()
+                );
                 self.recorded.borrow_mut().atlas_reads.push((view.id, step));
             }
             self.pass.record(context, view, step, pass)?;
@@ -197,7 +212,7 @@ fn two_camera_targets_share_one_ibl_bake_and_one_sampled_local_shadow_atlas() {
     renderer
         .passes_mut()
         .register_view_pass(
-            ViewDimension::ThreeD,
+            nara_render_core::ViewPipelineId::RENDER_3D,
             Probe {
                 pass: Gpu3dPass::default(),
                 recorded: Rc::clone(&recorded),
@@ -244,7 +259,10 @@ fn two_camera_targets_share_one_ibl_bake_and_one_sampled_local_shadow_atlas() {
     let mut unshadowed = Renderer::new(gpu.clone());
     unshadowed
         .passes_mut()
-        .register_view_pass(ViewDimension::ThreeD, Gpu3dPass::default())
+        .register_view_pass(
+            nara_render_core::ViewPipelineId::RENDER_3D,
+            Gpu3dPass::default(),
+        )
         .unwrap();
     let lit = unshadowed.render_frame(&world, &frame, &[]).unwrap();
     assert_eq!(cold.images.len(), 2);
@@ -360,7 +378,10 @@ fn white_hdr_environment_conserves_dielectric_energy_at_grazing_angles() {
     let mut renderer = Renderer::new(gpu.clone());
     renderer
         .passes_mut()
-        .register_view_pass(ViewDimension::ThreeD, Gpu3dPass::default())
+        .register_view_pass(
+            nara_render_core::ViewPipelineId::RENDER_3D,
+            Gpu3dPass::default(),
+        )
         .unwrap();
     let (output, report) = renderer.render_to_image(&world, &input).unwrap();
     assert_eq!(report.world_instances(input.packet().target()), 1);
@@ -438,7 +459,10 @@ fn environment_settings_rotate_and_scale_the_sky_and_mirror_without_rebaking() {
     let mut renderer = Renderer::new(gpu.clone());
     renderer
         .passes_mut()
-        .register_view_pass(ViewDimension::ThreeD, Gpu3dPass::default())
+        .register_view_pass(
+            nara_render_core::ViewPipelineId::RENDER_3D,
+            Gpu3dPass::default(),
+        )
         .unwrap();
     let generation = RenderFrameSourceGeneration::try_acquire().unwrap();
     let mut render = |world: &World, frame| {
@@ -534,7 +558,10 @@ fn distance_height_and_sun_fog_render_in_linear_light_without_steady_allocations
     let mut renderer = Renderer::new(gpu.clone());
     renderer
         .passes_mut()
-        .register_view_pass(ViewDimension::ThreeD, Gpu3dPass::default())
+        .register_view_pass(
+            nara_render_core::ViewPipelineId::RENDER_3D,
+            Gpu3dPass::default(),
+        )
         .unwrap();
     let draw = |renderer: &mut Renderer, world: &World, eye, frame| {
         let mut views = ExtractedViews::default();
@@ -745,7 +772,10 @@ fn imported_material_layers_and_uv1_transform_change_pixels_and_preserve_mask_co
     let mut renderer = Renderer::new(gpu.clone());
     renderer
         .passes_mut()
-        .register_view_pass(ViewDimension::ThreeD, Gpu3dPass::default())
+        .register_view_pass(
+            nara_render_core::ViewPipelineId::RENDER_3D,
+            Gpu3dPass::default(),
+        )
         .unwrap();
     let mut frame_index = 0;
     let mut render = |world: &mut World, descriptor| {
@@ -1092,7 +1122,10 @@ fn dense_and_sparse_morphs_match_baked_geometry_in_depth_color_and_shadows() {
     let mut renderer = Renderer::new(gpu.clone());
     renderer
         .passes_mut()
-        .register_view_pass(ViewDimension::ThreeD, Gpu3dPass::default())
+        .register_view_pass(
+            nara_render_core::ViewPipelineId::RENDER_3D,
+            Gpu3dPass::default(),
+        )
         .unwrap();
     let render = |renderer: &mut Renderer, world: &World, frame| {
         let packet = build_image_render_frame_packet(generation, frame, &views, image)

@@ -30,8 +30,6 @@ mod pose_ik;
 mod procedural_geometry;
 #[cfg(not(target_family = "wasm"))]
 mod shading_render_tests;
-#[cfg(not(target_arch = "wasm32"))]
-mod temporal_post_process;
 #[cfg(not(target_family = "wasm"))]
 mod transmissive_shadows;
 

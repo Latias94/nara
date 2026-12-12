@@ -10,12 +10,12 @@ use nara_pbr_shader::{PsoAlphaMode, PsoManifest, PsoManifestEntry, PsoPassMask};
 use nara_render_3d::{
     AmbientLight, Camera3d, DirectionalLight, Gpu3dPass, MaterialLayoutTier, MsaaSamples,
     Projection3d, PsoPrewarmTarget, RenderFeature3d, RenderFeature3dPrepare,
-    RenderFeature3dShadowCasterView, RenderFeature3dStage, RenderFeature3dView, ShadowConfig3d,
+    RenderFeature3dShadowCasterView, ShadowConfig3d,
 };
 use nara_render_core::{
     Extent2d, ExtractedView, ExtractedViews, RenderFramePacket, RenderFrameSourceGeneration,
-    RenderImage2d, RenderImagePacket, RenderTarget, RenderViewId, ViewDimension, ViewLoadOp,
-    ViewportRect, build_image_render_frame_packet,
+    RenderImage2d, RenderImagePacket, RenderTarget, RenderViewId, ViewLoadOp, ViewportRect,
+    build_image_render_frame_packet,
     gpu::{GpuContext, RenderInput, Renderer, WgpuRenderError, readback_rgba8},
 };
 use nara_scene::spatial::{GlobalTransform3d, Transform3d};
@@ -34,28 +34,23 @@ struct ObservedTerrain {
 struct TerrainProbe(Arc<Mutex<ObservedTerrain>>);
 
 impl RenderFeature3d for TerrainProbe {
+    fn descriptor(&self) -> nara_render_3d::FeatureDescriptor {
+        nara_render_3d::FeatureDescriptor {
+            flags: nara_render_3d::FeatureFlags::DIRECTIONAL_COOKIES
+                | nara_render_3d::FeatureFlags::SHADOW_CASCADES
+                | nara_render_3d::FeatureFlags::CAST_SHADOWS,
+            ..nara_render_3d::FeatureDescriptor::new(
+                nara_render_3d::RenderFeature3dStage::AfterOpaque,
+            )
+        }
+    }
+
     fn is_active_for_view(&self, view: &ExtractedView) -> bool {
         self.0.lock().unwrap().terrain.is_active_for_view(view)
     }
 
-    fn needs_directional_light_cookies(&self) -> bool {
-        self.0
-            .lock()
-            .unwrap()
-            .terrain
-            .needs_directional_light_cookies()
-    }
-
-    fn extract(&mut self, world: &World, frame: &RenderFramePacket) {
-        self.0.lock().unwrap().terrain.extract(world, frame);
-    }
-
-    fn casts_shadows(&self) -> bool {
-        true
-    }
-
-    fn needs_shadow_cascades(&self) -> bool {
-        true
+    fn extract(&mut self, world: &World, frames: &[&RenderFramePacket]) {
+        self.0.lock().unwrap().terrain.extract(world, frames);
     }
 
     fn shadow_caster_bounds(&self, view: &ExtractedView, visit: &mut dyn FnMut(Aabb3d)) {
@@ -66,13 +61,16 @@ impl RenderFeature3d for TerrainProbe {
             .shadow_caster_bounds(view, visit);
     }
 
-    fn prepare_shadow_caster(
+    fn prepare_shadow_cascade(
         &mut self,
         cascade: &RenderFeature3dShadowCasterView<'_>,
         gpu: &mut RenderFeature3dPrepare<'_, '_>,
+        board: &mut nara_render_3d::ViewBlackboard<'_, '_>,
     ) -> Result<(), WgpuRenderError> {
         let mut observed = self.0.lock().unwrap();
-        observed.terrain.prepare_shadow_caster(cascade, gpu)?;
+        observed
+            .terrain
+            .prepare_shadow_cascade(cascade, gpu, board)?;
         let uniform: TerrainUniform =
             bytemuck::pod_read_unaligned(&observed.terrain.bytes[..size_of::<TerrainUniform>()]);
         let origin = cascade.camera.raster_origin();
@@ -90,32 +88,35 @@ impl RenderFeature3d for TerrainProbe {
         Ok(())
     }
 
-    fn record_shadow_caster(
+    fn shadow_cascade(
         &mut self,
         cascade: &RenderFeature3dShadowCasterView<'_>,
         pass: &mut wgpu::RenderPass<'_>,
+        board: &mut nara_render_3d::ViewBlackboard<'_, '_>,
     ) -> Result<(), WgpuRenderError> {
         self.0
             .lock()
             .unwrap()
             .terrain
-            .record_shadow_caster(cascade, pass)
+            .shadow_cascade(cascade, pass, board)
     }
 
     fn prepare(
         &mut self,
-        view: &RenderFeature3dView<'_>,
+        frame: &nara_render_3d::ViewFrameContext3d,
         gpu: &mut RenderFeature3dPrepare<'_, '_>,
+        board: &mut nara_render_3d::ViewBlackboard<'_, '_>,
     ) -> Result<(), WgpuRenderError> {
-        self.0.lock().unwrap().terrain.prepare(view, gpu)
+        self.0.lock().unwrap().terrain.prepare(frame, gpu, board)
     }
 
-    fn record(
+    fn draw(
         &mut self,
-        view: &RenderFeature3dView<'_>,
+        frame: &nara_render_3d::ViewFrameContext3d,
         pass: &mut wgpu::RenderPass<'_>,
+        board: &mut nara_render_3d::ViewBlackboard<'_, '_>,
     ) -> Result<(), WgpuRenderError> {
-        self.0.lock().unwrap().terrain.record(view, pass)
+        self.0.lock().unwrap().terrain.draw(frame, pass, board)
     }
 
     fn clear_caches(&mut self) {
@@ -135,14 +136,11 @@ fn distant_terrain_uploads_the_native_camera_relative_cascade_projection() {
     .unwrap();
     let observed = Arc::new(Mutex::new(ObservedTerrain::default()));
     let mut pass = Gpu3dPass::default();
-    pass.register_feature(
-        RenderFeature3dStage::AfterOpaque,
-        TerrainProbe(Arc::clone(&observed)),
-    );
+    pass.register_feature(TerrainProbe(Arc::clone(&observed)));
     let mut renderer = Renderer::new(gpu);
     renderer
         .passes_mut()
-        .register_view_pass(ViewDimension::ThreeD, pass)
+        .register_view_pass(nara_render_core::ViewPipelineId::RENDER_3D, pass)
         .unwrap();
     let mut world = World::new();
     world.insert_resource(ShadowConfig3d {
@@ -226,10 +224,7 @@ fn terrain_draws_after_a_device_epoch_change_and_releases_the_last_draw() {
 
     let observed = Arc::new(Mutex::new(ObservedTerrain::default()));
     let mut pass = Gpu3dPass::default();
-    pass.register_feature(
-        RenderFeature3dStage::AfterOpaque,
-        TerrainProbe(Arc::clone(&observed)),
-    );
+    pass.register_feature(TerrainProbe(Arc::clone(&observed)));
     let manifest = PsoManifest::new([PsoManifestEntry {
         tier: MaterialLayoutTier::FullPbr,
         alpha: PsoAlphaMode::Opaque,
@@ -312,12 +307,12 @@ fn terrain_draws_after_a_device_epoch_change_and_releases_the_last_draw() {
     let mut old_renderer = Renderer::new(old_gpu);
     old_renderer
         .passes_mut()
-        .register_view_pass(ViewDimension::ThreeD, pass)
+        .register_view_pass(nara_render_core::ViewPipelineId::RENDER_3D, pass)
         .unwrap();
     let old_pixel = render(&mut old_renderer, &world);
     let pass = old_renderer
         .passes_mut()
-        .remove_view_pass(ViewDimension::ThreeD)
+        .remove_view_pass(nara_render_core::ViewPipelineId::RENDER_3D)
         .unwrap();
     let pass = (pass as Box<dyn Any>)
         .downcast::<Gpu3dPass>()
@@ -325,7 +320,7 @@ fn terrain_draws_after_a_device_epoch_change_and_releases_the_last_draw() {
     let mut renderer = Renderer::new(gpu);
     renderer
         .passes_mut()
-        .register_view_pass(ViewDimension::ThreeD, *pass)
+        .register_view_pass(nara_render_core::ViewPipelineId::RENDER_3D, *pass)
         .unwrap();
 
     let first_pixel = render(&mut renderer, &world);

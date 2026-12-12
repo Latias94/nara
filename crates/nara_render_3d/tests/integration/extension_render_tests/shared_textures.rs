@@ -1,8 +1,9 @@
-use std::sync::{Mutex, Weak};
+use nara_render_core::gpu::GpuAllocationId;
+use std::sync::Mutex;
 
 use nara_render_3d::{
-    CLOUD_SHADOW_LABEL, CloudShadowProjection, DirectionalLight, IrradianceProbe3d, Material3d,
-    Material3dOptions, PointLight, WorldWind3d, WorldWindState3d,
+    DirectionalLight, IrradianceProbe3d, Material3d, Material3dOptions, PointLight,
+    ProjectedLightMask, WorldWind3d, WorldWindState3d,
 };
 use nara_render_core::gpu::PooledTextureDescriptor;
 use nara_render_data::RenderLayers;
@@ -52,22 +53,16 @@ fn cloud_shadow_shared_texture_attenuates_only_its_light_and_reaches_consumer() 
     let state = Arc::new(Mutex::new(None));
     let mut pass = Gpu3dPass::default();
     // The consumer registers first, so the shared preparation must sort by dependency.
-    pass.register_feature(
-        RenderFeature3dStage::AfterOpaque,
-        Consumer {
-            state: state.clone(),
-            pipeline: None,
-            group: None,
-        },
-    );
-    pass.register_feature(
-        RenderFeature3dStage::AfterOpaque,
-        Producer {
-            state,
-            pipeline: None,
-            light_direction: Vec3::ZERO,
-        },
-    );
+    pass.register_feature(Consumer {
+        state: state.clone(),
+        pipeline: None,
+        group: None,
+    });
+    pass.register_feature(Producer {
+        state,
+        pipeline: None,
+        light_direction: Vec3::ZERO,
+    });
     let mut baseline = renderer(&gpu, Gpu3dPass::default());
     let input = RenderInput::capture(&world, packet.clone());
     let (output, _) = baseline.render_to_image(&world, &input).unwrap();
@@ -116,14 +111,11 @@ fn cloud_shadow_shared_texture_attenuates_only_its_light_and_reaches_consumer() 
     }
 
     let mut pass = Gpu3dPass::default();
-    pass.register_feature(
-        RenderFeature3dStage::AfterOpaque,
-        Producer {
-            state: Arc::default(),
-            pipeline: None,
-            light_direction: moon_rotation * Vec3::NEG_Z,
-        },
-    );
+    pass.register_feature(Producer {
+        state: Arc::default(),
+        pipeline: None,
+        light_direction: moon_rotation * Vec3::NEG_Z,
+    });
     let mut explicit = self::renderer(&gpu, pass);
     let (output, _) = explicit.render_to_image(&world, &input).unwrap();
     let pixels = readback.read(&gpu, &output);
@@ -188,14 +180,11 @@ fn full_material_samples_wind_and_cloud_with_or_without_a_cloud_producer() {
     for cloud in [false, true] {
         let mut pass = Gpu3dPass::default();
         if cloud {
-            pass.register_feature(
-                RenderFeature3dStage::AfterOpaque,
-                Producer {
-                    state: Arc::default(),
-                    pipeline: None,
-                    light_direction: Vec3::ZERO,
-                },
-            );
+            pass.register_feature(Producer {
+                state: Arc::default(),
+                pipeline: None,
+                light_direction: Vec3::ZERO,
+            });
         }
         let mut renderer = renderer(&gpu, pass);
         let (output, _) = renderer.render_to_image(&world, &input).unwrap();
@@ -245,13 +234,11 @@ fn late_features_read_their_views_lighting_without_stock_meshes() {
             index as i32,
             (index == 0).then_some(Color::BLACK),
         );
-        pass.register_feature(
+        pass.register_feature(LightingProbe {
             stage,
-            LightingProbe {
-                view: view.id,
-                pipeline: None,
-            },
-        );
+            view: view.id,
+            pipeline: None,
+        });
         view
     })
     .collect::<Vec<_>>();
@@ -282,24 +269,33 @@ fn late_features_read_their_views_lighting_without_stock_meshes() {
 }
 
 struct LightingProbe {
+    stage: nara_render_3d::RenderFeature3dStage,
     view: RenderViewId,
     pipeline: Option<wgpu::RenderPipeline>,
 }
 
+const CLOUD_LIGHT_MASK: nara_render_core::gpu::GraphResourceKey =
+    nara_render_core::gpu::GraphResourceKey::new("test", "light_mask");
+
 impl RenderFeature3d for LightingProbe {
+    fn descriptor(&self) -> nara_render_3d::FeatureDescriptor {
+        nara_render_3d::FeatureDescriptor {
+            flags: nara_render_3d::FeatureFlags::SCENE_LIGHTING,
+            ..nara_render_3d::FeatureDescriptor::new(self.stage)
+        }
+    }
+
     fn is_active_for_view(&self, view: &ExtractedView) -> bool {
         view.id == self.view
     }
 
-    fn needs_scene_lighting(&self) -> bool {
-        true
-    }
-
     fn prepare(
         &mut self,
-        view: &RenderFeature3dView<'_>,
+        _frame: &nara_render_3d::ViewFrameContext3d,
         gpu: &mut RenderFeature3dPrepare<'_, '_>,
+        board: &mut nara_render_3d::ViewBlackboard<'_, '_>,
     ) -> Result<(), WgpuRenderError> {
+        let view = board.attachments();
         self.pipeline.get_or_insert_with(|| {
             let device = gpu.device();
             let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -342,11 +338,13 @@ impl RenderFeature3d for LightingProbe {
         Ok(())
     }
 
-    fn record(
+    fn draw(
         &mut self,
-        view: &RenderFeature3dView<'_>,
+        _frame: &nara_render_3d::ViewFrameContext3d,
         pass: &mut wgpu::RenderPass<'_>,
+        board: &mut nara_render_3d::ViewBlackboard<'_, '_>,
     ) -> Result<(), WgpuRenderError> {
+        let view = board.attachments();
         pass.set_pipeline(self.pipeline.as_ref().unwrap());
         pass.set_bind_group(0, view.scene_lighting_group.unwrap(), &[]);
         pass.draw(0..3, 0..1);
@@ -369,7 +367,7 @@ const LIGHTING_PROBE_SHADER: &str = r"
 }
 ";
 
-type Residency = Arc<Mutex<Option<Weak<()>>>>;
+type Residency = Arc<Mutex<Option<GpuAllocationId>>>;
 
 struct Producer {
     state: Residency,
@@ -378,41 +376,49 @@ struct Producer {
 }
 
 impl RenderFeature3d for Producer {
-    fn shared_texture_outputs(
-        &self,
-        _: &ExtractedView,
-    ) -> Vec<(&'static str, PooledTextureDescriptor)> {
-        vec![(
-            CLOUD_SHADOW_LABEL,
-            PooledTextureDescriptor::target(
-                Extent2d::new(64, 64).unwrap(),
-                wgpu::TextureFormat::Rgba8Unorm,
-            ),
-        )]
+    fn descriptor(&self) -> nara_render_3d::FeatureDescriptor {
+        nara_render_3d::FeatureDescriptor {
+            shared_writes: &[CLOUD_LIGHT_MASK],
+            ..nara_render_3d::FeatureDescriptor::new(
+                nara_render_3d::RenderFeature3dStage::AfterOpaque,
+            )
+        }
     }
 
-    fn cloud_shadow_projection(&self, _: &ExtractedView) -> Option<CloudShadowProjection> {
-        Some(CloudShadowProjection {
+    fn texture_descriptor(
+        &self,
+        _: &ExtractedView,
+        _: nara_render_core::gpu::GraphResourceKey,
+    ) -> Option<PooledTextureDescriptor> {
+        Some(PooledTextureDescriptor::target(
+            Extent2d::new(64, 64).unwrap(),
+            wgpu::TextureFormat::Rgba8Unorm,
+        ))
+    }
+
+    fn publish_view_metadata(
+        &self,
+        _: &ExtractedView,
+        metadata: &mut nara_render_3d::ViewMetadata,
+    ) {
+        metadata.insert(ProjectedLightMask {
+            texture: CLOUD_LIGHT_MASK,
             origin_xz: Vec2::new(-1.0, -4.0),
             inv_extent: 0.5,
             strength: 1.0,
             light_direction: self.light_direction,
-        })
+        });
     }
 
-    fn prepare_shared_textures(
+    fn compute(
         &mut self,
-        view: &RenderFeature3dView<'_>,
+        _frame: &nara_render_3d::ViewFrameContext3d,
         gpu: &mut RenderFeature3dPrepare<'_, '_>,
+        board: &mut nara_render_3d::ViewBlackboard<'_, '_>,
     ) -> Result<(), WgpuRenderError> {
-        let (texture, residency) = gpu.shared_texture(CLOUD_SHADOW_LABEL).unwrap();
-        assert!(
-            view.shared_texture(CLOUD_SHADOW_LABEL)
-                .unwrap()
-                .1
-                .ptr_eq(&residency)
-        );
-        assert!(residency.upgrade().is_some());
+        let (texture, residency) = board.texture(CLOUD_LIGHT_MASK).unwrap();
+        assert_eq!(board.texture(CLOUD_LIGHT_MASK).unwrap().1, residency);
+        assert!(residency.is_live());
         let pipeline = self.pipeline.get_or_insert_with(|| {
             pipeline(
                 gpu.device(),
@@ -425,7 +431,7 @@ impl RenderFeature3d for Producer {
         });
         let mut pass = self.state.lock().unwrap();
         if let Some(previous) = &*pass {
-            assert!(previous.ptr_eq(&residency));
+            assert_eq!(*previous, residency);
         }
         *pass = Some(residency);
         let mut render = begin_color_pass(
@@ -439,10 +445,11 @@ impl RenderFeature3d for Producer {
         Ok(())
     }
 
-    fn record(
+    fn draw(
         &mut self,
-        _: &RenderFeature3dView<'_>,
+        _frame: &nara_render_3d::ViewFrameContext3d,
         _: &mut wgpu::RenderPass<'_>,
+        _board: &mut nara_render_3d::ViewBlackboard<'_, '_>,
     ) -> Result<(), WgpuRenderError> {
         Ok(())
     }
@@ -455,29 +462,36 @@ struct Consumer {
 }
 
 impl RenderFeature3d for Consumer {
-    fn shared_texture_inputs(&self) -> &'static [&'static str] {
-        &[CLOUD_SHADOW_LABEL]
+    fn descriptor(&self) -> nara_render_3d::FeatureDescriptor {
+        nara_render_3d::FeatureDescriptor {
+            flags: nara_render_3d::FeatureFlags::EARLY_COMPUTE,
+            shared_reads: &[CLOUD_LIGHT_MASK],
+            ..nara_render_3d::FeatureDescriptor::new(
+                nara_render_3d::RenderFeature3dStage::AfterOpaque,
+            )
+        }
     }
 
-    fn prepare_shared_textures(
+    fn compute(
         &mut self,
-        view: &RenderFeature3dView<'_>,
-        gpu: &mut RenderFeature3dPrepare<'_, '_>,
+        _frame: &nara_render_3d::ViewFrameContext3d,
+        _gpu: &mut RenderFeature3dPrepare<'_, '_>,
+        board: &mut nara_render_3d::ViewBlackboard<'_, '_>,
     ) -> Result<(), WgpuRenderError> {
-        let (_, token) = gpu.shared_texture(CLOUD_SHADOW_LABEL).unwrap();
-        assert!(token.ptr_eq(self.state.lock().unwrap().as_ref().unwrap()));
-        assert!(token.ptr_eq(&view.shared_texture(CLOUD_SHADOW_LABEL).unwrap().1));
+        self.check_allocation(board);
         Ok(())
     }
 
     fn prepare(
         &mut self,
-        view: &RenderFeature3dView<'_>,
+        _frame: &nara_render_3d::ViewFrameContext3d,
         gpu: &mut RenderFeature3dPrepare<'_, '_>,
+        board: &mut nara_render_3d::ViewBlackboard<'_, '_>,
     ) -> Result<(), WgpuRenderError> {
-        self.prepare_token(view);
+        let view = board.attachments();
+        self.check_allocation(board);
         let device = gpu.device();
-        let (map, _) = gpu.shared_texture(CLOUD_SHADOW_LABEL).unwrap();
+        let (map, _) = board.texture(CLOUD_LIGHT_MASK).unwrap();
         let pipeline = self.pipeline.get_or_insert_with(|| {
             pipeline(
                 device,
@@ -499,12 +513,13 @@ impl RenderFeature3d for Consumer {
         Ok(())
     }
 
-    fn record(
+    fn draw(
         &mut self,
-        view: &RenderFeature3dView<'_>,
+        _frame: &nara_render_3d::ViewFrameContext3d,
         pass: &mut wgpu::RenderPass<'_>,
+        board: &mut nara_render_3d::ViewBlackboard<'_, '_>,
     ) -> Result<(), WgpuRenderError> {
-        self.prepare_token(view);
+        self.check_allocation(board);
         pass.set_scissor_rect(0, 0, 64, 4);
         pass.set_pipeline(self.pipeline.as_ref().unwrap());
         pass.set_bind_group(0, self.group.as_ref().unwrap(), &[]);
@@ -514,9 +529,10 @@ impl RenderFeature3d for Consumer {
 }
 
 impl Consumer {
-    fn prepare_token(&self, view: &RenderFeature3dView<'_>) {
-        let (_, token) = view.shared_texture(CLOUD_SHADOW_LABEL).unwrap();
-        assert!(token.ptr_eq(self.state.lock().unwrap().as_ref().unwrap()));
+    fn check_allocation(&self, board: &nara_render_3d::ViewBlackboard<'_, '_>) {
+        let (_, allocation) = board.texture(CLOUD_LIGHT_MASK).unwrap();
+        assert_eq!(Some(allocation), *self.state.lock().unwrap());
+        assert!(allocation.is_live());
     }
 }
 

@@ -1,3 +1,4 @@
+use nara_render_core::gpu::ViewStepId;
 use std::{collections::HashMap, f32::consts::FRAC_PI_2};
 
 use bytemuck::Zeroable;
@@ -6,14 +7,14 @@ use nara_ecs::World;
 use nara_render_core::{
     Extent2d, RenderFramePacket, RenderViewId, ViewportRect,
     gpu::{
-        GraphPass, RenderPassContext, ViewGraph, WgpuRenderError, begin_raster_pass,
+        RenderPassContext, ViewGraph, ViewPassResources, WgpuRenderError, begin_raster_pass,
         color_attachment, depth_attachment,
     },
     graph::PassId,
 };
 use nara_scene::{WorldOriginOffset3d, spatial::Frustum};
 
-use crate::{Projection3d, WorldWind3dView, wind::WindNoise};
+use crate::{Projection3d, WindField3d, wind::WindNoise};
 
 use super::super::{
     DeviceData, DrawPass, Gpu3dPass, MeshPool, Scene, ShadowFallback,
@@ -106,7 +107,7 @@ impl Gpu3dPass {
         &self,
         graph: &mut ViewGraph<'_>,
         view: RenderViewId,
-        step: u8,
+        step: ViewStepId,
     ) -> Result<(), WgpuRenderError> {
         let ibl = self
             .gpu
@@ -158,7 +159,10 @@ impl Gpu3dPass {
             }
         }
         if scheduled {
-            let scratch = graph.transient("3d.probe_radiance", ibl::radiance_descriptor());
+            let scratch = graph.transient(
+                crate::gpu::schedule::texture::PROBE_RADIANCE,
+                ibl::radiance_descriptor(),
+            );
             graph.add_pass(PassId("3d.probe_capture"), step, &[], &[scratch]);
         }
         Ok(())
@@ -167,7 +171,7 @@ impl Gpu3dPass {
     pub(in crate::gpu) fn record_probe_capture(
         &mut self,
         context: &mut RenderPassContext<'_>,
-        graph: GraphPass<'_>,
+        graph: ViewPassResources<'_>,
         time_seconds: f32,
     ) -> Result<(), WgpuRenderError> {
         let gpu = self.gpu.as_mut().expect("3D device data initialized");
@@ -184,7 +188,10 @@ impl Gpu3dPass {
         if captures.is_empty() {
             return Ok(());
         }
-        let radiance = graph.write(0)?.texture.ok_or(WgpuRenderError::DeviceLost)?;
+        let radiance = graph
+            .write(crate::gpu::schedule::texture::PROBE_RADIANCE)?
+            .texture
+            .ok_or(WgpuRenderError::DeviceLost)?;
         if self
             .wind_noise
             .as_ref()
@@ -258,7 +265,7 @@ impl DeviceData {
         (scene, pool, frame, view): (&Scene, &MeshPool, u64, RenderViewId),
         (draws, wind, clusters, bytes): (
             &wgpu::Buffer,
-            &WorldWind3dView<'_>,
+            &WindField3d,
             &mut ClusterLists,
             &mut Vec<u8>,
         ),
@@ -338,7 +345,7 @@ impl DeviceData {
             &limits,
         )?;
         let morph = append_storage(bytes, nonempty(&scene.instances.morph.words, &0), &limits)?;
-        let (buffer, residency) = context.upload_buffer_with_residency(
+        let (buffer, residency) = context.upload_buffer_with_allocation(
             "nara_3d_probe_frame",
             wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::STORAGE,
             bytes,
@@ -462,7 +469,7 @@ fn capture_face(
     bytes: &mut Vec<u8>,
     clusters: &mut ClusterLists,
     limits: &wgpu::Limits,
-    (lights, lighting, wind): (&ViewLights, &super::LightBindings, &WorldWind3dView<'_>),
+    (lights, lighting, wind): (&ViewLights, &super::LightBindings, &WindField3d),
     request: CaptureRequest,
     (camera, direction, origin): (Camera, Vec3, Vec3),
 ) -> Result<ViewBindings, WgpuRenderError> {

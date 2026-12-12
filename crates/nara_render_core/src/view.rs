@@ -481,7 +481,36 @@ pub struct ExtractedView {
     pub load: ViewLoadOp,
 }
 
+/// Selects a renderer for a camera. Attach this component to select a custom pipeline.
+/// Cameras without a selection use the stock pipeline for their projection dimension.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Component)]
+pub struct ViewPipelineId(&'static str);
+
+impl ViewPipelineId {
+    pub const RENDER_2D: Self = Self::new("nara.render.2d");
+    pub const RENDER_3D: Self = Self::new("nara.render.3d");
+
+    pub const fn new(name: &'static str) -> Self {
+        Self(name)
+    }
+
+    pub const fn for_dimension(dimension: ViewDimension) -> Self {
+        match dimension {
+            ViewDimension::TwoD => Self::RENDER_2D,
+            ViewDimension::ThreeD => Self::RENDER_3D,
+        }
+    }
+}
+
 impl ExtractedView {
+    /// Resolves the pipeline selected by the camera in the submission's world.
+    pub fn pipeline(&self, world: &World) -> ViewPipelineId {
+        world
+            .get::<ViewPipelineId>(self.camera_entity)
+            .copied()
+            .unwrap_or_else(|| ViewPipelineId::for_dimension(self.dimension()))
+    }
+
     /// Assembles a view once its camera identity, viewport, and projection are resolved.
     pub fn from_camera(
         id: RenderViewId,

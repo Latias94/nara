@@ -17,8 +17,8 @@ impl RenderViewPass for DummyViewPass {
         &mut self,
         _context: &mut RenderPassContext<'_>,
         _view: &ExtractedView,
-        _step: u8,
-        _pass: GraphPass<'_>,
+        _step: crate::gpu::ViewStepId,
+        _pass: crate::gpu::ViewPassResources<'_>,
     ) -> Result<(), WgpuRenderError> {
         Ok(())
     }
@@ -89,31 +89,35 @@ fn pending_window_submissions_are_bounded_and_consumed_by_exact_stamp() {
 #[test]
 fn remove_view_pass_replaces_dimension_owner() {
     let mut registry = RenderPassRegistry::default();
-    assert!(registry.remove_view_pass(ViewDimension::ThreeD).is_none());
-
-    registry
-        .register_view_pass(ViewDimension::ThreeD, DummyViewPass("stock"))
-        .unwrap();
     assert!(
         registry
-            .register_view_pass(ViewDimension::ThreeD, DummyViewPass("duplicate"))
-            .is_err()
-    );
-
-    let removed = registry.remove_view_pass(ViewDimension::ThreeD);
-    assert!(removed.is_some());
-    assert!(
-        registry
-            .view_pass_mut::<DummyViewPass>(ViewDimension::ThreeD)
+            .remove_view_pass(crate::ViewPipelineId::RENDER_3D)
             .is_none()
     );
 
     registry
-        .register_view_pass(ViewDimension::ThreeD, DummyViewPass("custom"))
+        .register_view_pass(crate::ViewPipelineId::RENDER_3D, DummyViewPass("stock"))
+        .unwrap();
+    assert!(
+        registry
+            .register_view_pass(crate::ViewPipelineId::RENDER_3D, DummyViewPass("duplicate"))
+            .is_err()
+    );
+
+    let removed = registry.remove_view_pass(crate::ViewPipelineId::RENDER_3D);
+    assert!(removed.is_some());
+    assert!(
+        registry
+            .view_pass_mut::<DummyViewPass>(crate::ViewPipelineId::RENDER_3D)
+            .is_none()
+    );
+
+    registry
+        .register_view_pass(crate::ViewPipelineId::RENDER_3D, DummyViewPass("custom"))
         .unwrap();
     assert_eq!(
         registry
-            .view_pass_mut::<DummyViewPass>(ViewDimension::ThreeD)
+            .view_pass_mut::<DummyViewPass>(crate::ViewPipelineId::RENDER_3D)
             .map(|pass| pass.0),
         Some("custom")
     );

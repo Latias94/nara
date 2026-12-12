@@ -38,6 +38,7 @@ members = [
     "crates/nara_material_derive",
     "crates/nara_nav",
     "crates/nara_pbr_shader",
+    "crates/nara_post_process_3d",
     "crates/nara_project",
     "crates/nara_physics",
     "crates/nara_physics2d",
@@ -82,6 +83,7 @@ nara_input = { path = "crates/nara_input" }
 nara_material_derive = { path = "crates/nara_material_derive" }
 nara_nav = { path = "crates/nara_nav" }
 nara_pbr_shader = { path = "crates/nara_pbr_shader" }
+nara_post_process_3d = { path = "crates/nara_post_process_3d" }
 nara_physics = { path = "crates/nara_physics" }
 nara_physics2d = { path = "crates/nara_physics2d" }
 nara_physics3d = { path = "crates/nara_physics3d" }
@@ -171,6 +173,7 @@ nara_ecs = { workspace = true, optional = true }
 nara_input = { workspace = true, optional = true }
 nara_nav = { workspace = true, optional = true }
 nara_pbr_shader = { workspace = true, optional = true }
+nara_post_process_3d = { workspace = true, optional = true }
 nara_physics2d = { workspace = true, optional = true }
 nara_physics3d = { workspace = true, optional = true }
 nara_reflect = { workspace = true, optional = true }
@@ -254,7 +257,7 @@ presentation-2d = ["runtime-2d", "nara_render_2d/sprite-render"]
 render-2d = ["presentation-2d", "render-wgpu"]
 gameplay-3d = ["scene-3d", "nara_animation/runtime", "dep:nara_render_data", "dep:nara_gameplay_3d"]
 world-3d-sim = ["scene-3d", "dep:nara_render_data", "dep:nara_world_3d"]
-render-3d = ["gameplay-3d", "render-wgpu", "dep:nara_pbr_shader", "nara_render_3d/wgpu"]
+render-3d = ["gameplay-3d", "render-wgpu", "dep:nara_pbr_shader", "dep:nara_post_process_3d", "nara_render_3d/wgpu"]
 world-3d = ["render-3d", "world-3d-sim", "nara_world_3d/render"]
 runtime-ui = ["runtime-input", "runtime-window", "dep:nara_render_data", "dep:nara_ui"]
 presentation-ui = ["runtime-ui", "render-wgpu", "nara_render_core/image-runtime", "nara_ui/wgpu"]

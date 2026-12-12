@@ -578,15 +578,14 @@ mod gpu {
     use nara_core::{Color, Vec2, Vec3};
     use nara_ecs::{Entity, World};
     use nara_render_3d::{
-        AmbientLight, CLOUD_SHADOW_LABEL, Camera3d, CloudShadowProjection, DirectionalLight,
-        Gpu3dPass, Material3d, Mesh3d, MsaaSamples, NotShadowCaster, Projection3d, Render3dPlugin,
-        RenderFeature3d, RenderFeature3dPrepare, RenderFeature3dStage, RenderFeature3dView,
-        ShadowConfig3d, StandardMaterial, WorldWind3d, WorldWindState3d,
+        AmbientLight, Camera3d, DirectionalLight, Gpu3dPass, Material3d, Mesh3d, MsaaSamples,
+        NotShadowCaster, ProjectedLightMask, Projection3d, Render3dPlugin, RenderFeature3d,
+        RenderFeature3dPrepare, ShadowConfig3d, StandardMaterial, WorldWind3d, WorldWindState3d,
     };
     use nara_render_core::{
         Extent2d, ExtractedView, ExtractedViews, RenderFrameBuilder, RenderFrameSourceGeneration,
         RenderFrameTarget, RenderImage2d, RenderImagePacket, RenderTarget, RenderViewId,
-        ViewDimension, ViewLoadOp, ViewportRect,
+        ViewLoadOp, ViewportRect,
         gpu::{
             GpuContext, PooledTextureDescriptor, RenderReport, Renderer, WgpuImageOutput,
             WgpuRenderError, post_process::HdrSettings, write_rgba8_png,
@@ -639,7 +638,7 @@ mod gpu {
             extra(&mut pass);
             renderer
                 .passes_mut()
-                .register_view_pass(ViewDimension::ThreeD, pass)
+                .register_view_pass(nara_render_core::ViewPipelineId::RENDER_3D, pass)
                 .unwrap();
             let extent = Extent2d::new(width, height).unwrap();
             let stride = (width * 4).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
@@ -1802,35 +1801,50 @@ mod gpu {
 
     struct TestCloudShadow;
 
+    use nara_world_3d::CLOUD_LIGHT_MASK;
+
     impl RenderFeature3d for TestCloudShadow {
-        fn shared_texture_outputs(
-            &self,
-            _: &ExtractedView,
-        ) -> Vec<(&'static str, PooledTextureDescriptor)> {
-            vec![(
-                CLOUD_SHADOW_LABEL,
-                PooledTextureDescriptor::target(
-                    Extent2d::new(4, 4).unwrap(),
-                    wgpu::TextureFormat::Rgba8Unorm,
-                ),
-            )]
+        fn descriptor(&self) -> nara_render_3d::FeatureDescriptor {
+            nara_render_3d::FeatureDescriptor {
+                shared_writes: &[CLOUD_LIGHT_MASK],
+                ..nara_render_3d::FeatureDescriptor::new(
+                    nara_render_3d::RenderFeature3dStage::AfterOpaque,
+                )
+            }
         }
 
-        fn cloud_shadow_projection(&self, _: &ExtractedView) -> Option<CloudShadowProjection> {
-            Some(CloudShadowProjection {
+        fn texture_descriptor(
+            &self,
+            _: &ExtractedView,
+            _: nara_render_core::gpu::GraphResourceKey,
+        ) -> Option<PooledTextureDescriptor> {
+            Some(PooledTextureDescriptor::target(
+                Extent2d::new(4, 4).unwrap(),
+                wgpu::TextureFormat::Rgba8Unorm,
+            ))
+        }
+
+        fn publish_view_metadata(
+            &self,
+            _: &ExtractedView,
+            metadata: &mut nara_render_3d::ViewMetadata,
+        ) {
+            metadata.insert(ProjectedLightMask {
+                texture: CLOUD_LIGHT_MASK,
                 origin_xz: Vec2::new(-5.0, -2.5),
                 inv_extent: 0.2,
                 strength: 1.0,
                 light_direction: -SUN_POSITION.normalize(),
-            })
+            });
         }
 
-        fn prepare_shared_textures(
+        fn compute(
             &mut self,
-            _: &RenderFeature3dView<'_>,
+            _frame: &nara_render_3d::ViewFrameContext3d,
             gpu: &mut RenderFeature3dPrepare<'_, '_>,
+            board: &mut nara_render_3d::ViewBlackboard<'_, '_>,
         ) -> Result<(), WgpuRenderError> {
-            let (map, _) = gpu.shared_texture(CLOUD_SHADOW_LABEL).unwrap();
+            let (map, _) = board.texture(CLOUD_LIGHT_MASK).unwrap();
             gpu.encoder()
                 .begin_render_pass(&wgpu::RenderPassDescriptor {
                     label: Some("test_grass_cloud_shadow"),
@@ -1848,10 +1862,11 @@ mod gpu {
             Ok(())
         }
 
-        fn record(
+        fn draw(
             &mut self,
-            _: &RenderFeature3dView<'_>,
+            _frame: &nara_render_3d::ViewFrameContext3d,
             _: &mut wgpu::RenderPass<'_>,
+            _board: &mut nara_render_3d::ViewBlackboard<'_, '_>,
         ) -> Result<(), WgpuRenderError> {
             Ok(())
         }
@@ -1862,7 +1877,7 @@ mod gpu {
     fn grass_receives_cloud_transmittance_with_and_without_cascades() {
         let mut clear = Capture::new(384, 256);
         let mut shaded = Capture::with_features(384, 256, |pass| {
-            pass.register_feature(RenderFeature3dStage::AfterOpaque, TestCloudShadow);
+            pass.register_feature(TestCloudShadow);
         });
         let mut world = scene();
         world.insert_resource(ShadowConfig3d {

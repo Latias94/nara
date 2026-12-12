@@ -1,4 +1,6 @@
-use std::{collections::HashMap, mem::size_of, sync::Weak};
+use nara_render_core::gpu::GpuAllocationId;
+use nara_render_core::gpu::mesh_asset::{MeshPool, PageCapacity, Vertex};
+use std::{collections::HashMap, mem::size_of};
 
 use nara_core::{Mat4, Vec4};
 use nara_ecs::{Entity, Resource};
@@ -12,13 +14,10 @@ use crate::MsaaSamples;
 
 use super::{
     batch::{IndirectBatch, ViewBatches, ViewDraws},
-    mesh::Vertex,
-    mesh_pool::{MeshPool, PageCapacity},
     scene::Scene,
 };
 
 mod cull;
-mod hiz;
 #[cfg(all(test, not(target_family = "wasm")))]
 #[path = "../../tests/unit/gpu/gpu_driven/render_tests.rs"]
 mod render_tests;
@@ -30,7 +29,7 @@ use cull::{
     ARG_STRIDE, COMMAND_BYTES, CullBuffers, CullPipeline, CullScratch, INSTANCE_STRIDE, Params,
     WORKGROUP_SIZE,
 };
-use hiz::{HizPipelines, Pyramid};
+use nara_render_core::gpu::{DepthPyramid, HizPipelines};
 
 /// Selects how the main 3D raster submits static opaque and masked geometry.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -83,11 +82,6 @@ pub(super) struct CullLimits {
     pub(super) instances: usize,
 }
 
-const HIZ_USAGE: wgpu::TextureUsages = wgpu::TextureUsages::STORAGE_BINDING
-    .union(wgpu::TextureUsages::TEXTURE_BINDING)
-    .union(wgpu::TextureUsages::COPY_SRC)
-    .union(wgpu::TextureUsages::COPY_DST);
-
 impl CullLimits {
     fn new(
         limits: &wgpu::Limits,
@@ -109,7 +103,7 @@ impl CullLimits {
             .min(workgroups.saturating_mul(u64::from(WORKGROUP_SIZE)))
             .min(u64::from(u32::MAX / 2)) as usize;
         (flags.contains(required)
-            && format.contains(HIZ_USAGE)
+            && format.contains(DepthPyramid::USAGE)
             && arguments > 0
             && instances > 0
             && limits.max_uniform_buffer_binding_size >= size_of::<Params>() as u64
@@ -123,11 +117,14 @@ impl CullLimits {
             && limits.max_vertex_buffers >= 2
             && limits.max_vertex_attributes >= 9
             && limits.max_compute_workgroups_per_dimension
-                >= limits.max_texture_dimension_2d.div_ceil(8)
+                >= limits.max_texture_dimension_2d.div_ceil(
+                    nara_render_core::shader::builtin::DEPTH_PYRAMID_REDUCE_WORKGROUP_SIZE[0],
+                )
             && limits.max_compute_workgroup_storage_size >= 528
-            && limits.max_compute_invocations_per_workgroup >= 64
-            && limits.max_compute_workgroup_size_x >= 64
-            && limits.max_compute_workgroup_size_y >= 8)
+            && limits.max_compute_invocations_per_workgroup >= WORKGROUP_SIZE
+            && limits.max_compute_workgroup_size_x >= WORKGROUP_SIZE
+            && limits.max_compute_workgroup_size_y
+                >= nara_render_core::shader::builtin::DEPTH_PYRAMID_REDUCE_WORKGROUP_SIZE[1])
             .then(|| Self {
                 pool: PageCapacity::new(limits),
                 arguments,
@@ -197,7 +194,7 @@ struct CullView {
     stats: Option<GpuDrivenStats>,
     recorded: Option<(RenderPresentationStamp, GpuDrivenStats)>,
     history: TemporalHistory,
-    pyramid: Option<Pyramid>,
+    pyramid: Option<DepthPyramid>,
     buffers: Option<CullBuffers>,
     instance_count: u32,
     argument_count: u32,
@@ -394,7 +391,7 @@ impl GpuDriven {
             .entry((context.frame.target().logical_id(), view.id))
             .or_default();
         let extent = key.viewport.extent();
-        let metadata = context.view_3d_metadata(view.id).copied();
+        let metadata = context.view_frame_context_3d(view.id).copied();
         let basis = context.frame.world_origin_offset();
         let clip = metadata.map_or_else(
             || batches.camera.mapping.world_to_clip_matrix(),
@@ -406,10 +403,10 @@ impl GpuDriven {
             .is_none_or(|pyramid| pyramid.extent != extent)
         {
             entry.history.previous = None;
-            entry.pyramid = Some(Pyramid::new(context, hiz, extent));
+            entry.pyramid = Some(DepthPyramid::new(context, hiz, extent));
         }
         let previous_clip = metadata
-            .filter(|metadata| metadata.temporal.history_reset)
+            .filter(|metadata| metadata.temporal.reset_geometry)
             .map_or_else(|| entry.history.previous_clip(key, basis), |_| None);
         let pyramid = entry.pyramid.as_ref().ok_or(missing_cull_data())?;
         self.scratch
@@ -444,7 +441,7 @@ impl GpuDriven {
         &mut self,
         context: &mut RenderPassContext<'_>,
         id: RenderViewId,
-        (depth, residency): (RenderTargetView<'_>, Option<Weak<()>>),
+        (depth, residency): (RenderTargetView<'_>, Option<GpuAllocationId>),
         samples: MsaaSamples,
     ) -> Result<(), WgpuRenderError> {
         let entry = self
@@ -458,7 +455,7 @@ impl GpuDriven {
             context,
             hiz,
             (depth.view, residency),
-            samples,
+            samples == MsaaSamples::X4,
             &buffers.params,
         );
         Ok(())

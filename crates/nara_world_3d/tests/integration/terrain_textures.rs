@@ -13,7 +13,7 @@ use nara_ecs::{Entity, World};
 use nara_render_3d::{AmbientLight, Camera3d, DirectionalLight, Gpu3dPass, Projection3d};
 use nara_render_core::{
     Extent2d, ExtractedView, ExtractedViews, RenderFrameSourceGeneration, RenderImage2d,
-    RenderImagePacket, RenderTarget, RenderViewId, ViewDimension, ViewLoadOp, ViewportRect,
+    RenderImagePacket, RenderTarget, RenderViewId, ViewLoadOp, ViewportRect,
     build_image_render_frame_packet,
     gpu::{
         GpuContext, RenderInput, Renderer, WgpuNativeWorkStats, readback_rgba8, write_rgba8_png,
@@ -55,7 +55,7 @@ impl Probe {
         install_world_3d_features(&mut pass);
         renderer
             .passes_mut()
-            .register_view_pass(ViewDimension::ThreeD, pass)
+            .register_view_pass(nara_render_core::ViewPipelineId::RENDER_3D, pass)
             .unwrap();
         let extent = Extent2d::new(SIZE as u32, SIZE as u32).unwrap();
         let mapping = PROJECTION

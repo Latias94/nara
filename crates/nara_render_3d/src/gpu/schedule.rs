@@ -1,11 +1,15 @@
+use nara_render_core::gpu::multisampled_color_descriptor;
 use nara_render_core::{
     Extent2d, ExtractedView, ViewLoadOp,
-    gpu::{PooledTextureDescriptor, SceneColorMips, ViewGraph, WgpuRenderError},
-    graph::{PassId, ResourceId},
+    gpu::{
+        GraphResourceKey, GraphTextureHandle, PooledTextureDescriptor, SceneColorMips, ViewGraph,
+        ViewStepId, WgpuRenderError,
+    },
+    graph::PassId,
 };
 
 use super::{
-    DrawPass, Gpu3dPass, feature_csm_requested, gtao, ibl, local_shadows, msaa, raster,
+    DrawPass, Gpu3dPass, feature_csm_requested, gtao, ibl, local_shadows, raster,
     reflectance::{self, SurfaceReplay},
     scene::Background,
     shadows, validate_viewport,
@@ -15,62 +19,112 @@ use crate::{MsaaSamples, Outline3d, Render3dShared, RenderFeature3d, RenderFeatu
 mod attachments;
 mod features;
 
+pub(super) mod texture {
+    use super::GraphResourceKey;
+    pub(in crate::gpu) const DEPTH: GraphResourceKey = GraphResourceKey::new("nara.3d", "3d.depth");
+    pub(in crate::gpu) const DEPTH_SNAPSHOT: GraphResourceKey =
+        GraphResourceKey::new("nara.3d", "3d.opaque_depth");
+    pub(in crate::gpu) const NORMAL: GraphResourceKey =
+        GraphResourceKey::new("nara.3d", "3d.normal");
+    pub(in crate::gpu) const VELOCITY: GraphResourceKey =
+        GraphResourceKey::new("nara.3d", "3d.velocity");
+    pub(in crate::gpu) const VELOCITY_SAMPLES: GraphResourceKey =
+        GraphResourceKey::new("nara.3d", "3d.velocity_samples");
+    pub(in crate::gpu) const PREVIOUS_VELOCITY: GraphResourceKey =
+        GraphResourceKey::new("nara.3d", "3d.previous_velocity");
+    pub(in crate::gpu) const CSM: GraphResourceKey =
+        GraphResourceKey::new("nara.3d", "3d.cascades");
+    pub(in crate::gpu) const ATLAS: GraphResourceKey =
+        GraphResourceKey::new("nara.3d", "3d.local_shadow_atlas");
+    pub(in crate::gpu) const GTAO_RAW: GraphResourceKey =
+        GraphResourceKey::new("nara.3d", "3d.gtao_raw");
+    pub(in crate::gpu) const GTAO: GraphResourceKey =
+        GraphResourceKey::new("nara.3d", "3d.gtao_filtered");
+    pub(in crate::gpu) const ENVIRONMENT_BAKE: GraphResourceKey =
+        GraphResourceKey::new("nara.3d", "3d.ibl_radiance");
+    pub(in crate::gpu) const PROBE_RADIANCE: GraphResourceKey =
+        GraphResourceKey::new("nara.3d", "3d.probe_radiance");
+    pub(in crate::gpu) const COLOR: GraphResourceKey = GraphResourceKey::new("nara.3d", "3d.color");
+    pub(in crate::gpu) const RESOLVE_COLOR: GraphResourceKey =
+        GraphResourceKey::new("nara.3d", "3d.resolve_color");
+    pub(in crate::gpu) const COPY_SOURCE: GraphResourceKey =
+        GraphResourceKey::new("nara.3d", "3d.copy_source");
+    pub(in crate::gpu) const COPY_DESTINATION: GraphResourceKey =
+        GraphResourceKey::new("nara.3d", "3d.copy_destination");
+    pub(in crate::gpu) const OPAQUE_COLOR: GraphResourceKey =
+        GraphResourceKey::new("nara.3d", "3d.scene_color_copy");
+    pub(in crate::gpu) const DECAL_EXCLUSIONS: GraphResourceKey =
+        GraphResourceKey::new("nara.3d", "3d.decal_exclusions");
+    pub(in crate::gpu) const SSR_SURFACE: GraphResourceKey =
+        GraphResourceKey::new("nara.3d", "3d.ssr.surface");
+    pub(in crate::gpu) const SSR_F0: GraphResourceKey =
+        GraphResourceKey::new("nara.3d", "3d.ssr.f0");
+    pub(in crate::gpu) const SSR_ENVIRONMENT: GraphResourceKey =
+        GraphResourceKey::new("nara.3d", "3d.ssr.environment");
+    pub(in crate::gpu) const OUTLINE: GraphResourceKey =
+        GraphResourceKey::new("nara.3d", "3d.outline");
+    pub(in crate::gpu) const TRANSMISSION_RESOLVE: GraphResourceKey =
+        GraphResourceKey::new("nara.3d", "3d.transmission_resolve");
+    pub(in crate::gpu) const SCENE_COLOR_MIPS: GraphResourceKey =
+        GraphResourceKey::new("nara.3d", "3d.scene_color_mips");
+    pub(in crate::gpu) const FEATURE_SCRATCH: GraphResourceKey =
+        GraphResourceKey::new("nara.3d", "3d.feature_scratch");
+}
+
 use attachments::{
     depth_descriptor, plan_attachment, plan_depth, plan_depth_resolve, plan_motion, plan_normals,
     plan_outline, plan_reflectance, plan_shading_normals,
 };
 pub(super) use attachments::{has_decals, needs_gtao};
 use features::with_feature_scratch;
-pub(super) use features::{
-    SharedPlan, StageNeeds, cloud_projection, feature_active, feature_stage, scratch_count,
-};
+pub(super) use features::{SharedPlan, StageNeeds, feature_active, feature_stage};
 
-pub(super) const CLEAR: u8 = 0;
-pub(super) const CSM: u8 = 1;
-pub(super) const ATLAS: u8 = 2;
-pub(super) const DEPTH: u8 = 3;
-pub(super) const OPAQUE: u8 = 4;
-pub(super) const TRANSPARENT: u8 = 5;
-pub(super) const MSAA_SEED: u8 = 6;
-pub(super) const DEPTH_RESOLVE: u8 = 7;
-pub(super) const IBL_BAKE: u8 = 8;
-pub(super) const GTAO: u8 = 9;
-pub(super) const GTAO_BLUR: u8 = 10;
-pub(super) const DECALS: u8 = 11;
-pub(super) const OUTLINE_FIRST: u8 = 12;
-pub(super) const OUTLINE_NEXT: u8 = 13;
-pub(super) const OUTLINE_CLEAR: u8 = 14;
-pub(super) const DEPTH_LOAD: u8 = 15;
-pub(super) const DEPTH_RESOLVE_LOAD: u8 = 16;
-pub(super) const NORMAL: u8 = 17;
-pub(super) const NORMAL_LOAD: u8 = 18;
-pub(super) const AFTER_TRANSPARENT: u8 = 19;
-pub(super) const DECAL_EXCLUSIONS: u8 = 20;
-pub(super) const SCENE_COLOR_COPY: u8 = 21;
-pub(super) const SCENE_COLOR_OPAQUE: u8 = 22;
-pub(super) const CULL_MAIN: u8 = 23;
-pub(super) const HIZ_PASS_ONE: u8 = 24;
-pub(super) const CULL_RECOVER: u8 = 25;
-pub(super) const DEPTH_RECOVER: u8 = 26;
-pub(super) const HIZ_HISTORY: u8 = 27;
-pub(super) const CLEAR_VIEWPORT: u8 = 28;
-pub(super) const DEPTH_COPY: u8 = 29;
-pub(super) const BEFORE_TRANSPARENT: u8 = 30;
-pub(super) const FEATURE_SCRATCH: u8 = 31;
-pub(super) const SHARED_RESERVE: u8 = 32;
-pub(super) const SHARED_PREPARE: u8 = 33;
-pub(super) const AUTO_EXPOSURE: u8 = 34;
-pub(super) const MOTION_BACKGROUND: u8 = 35;
-pub(super) const MOTION: u8 = 36;
-pub(super) const MOTION_LOAD: u8 = 37;
-pub(super) const MOTION_RESOLVE: u8 = 38;
-pub(super) const REFLECTANCE: u8 = 39;
-pub(super) const SSR_RESOLVE: u8 = 40;
-pub(super) const OPAQUE_COMPOSITE: u8 = 41;
-pub(super) const PROBE_CAPTURE: u8 = 43;
-pub(super) const SHADING_NORMALS: u8 = 44;
-pub(super) const SHADING_NORMALS_RESOLVE: u8 = 45;
-pub(super) const VIEW_METADATA: u8 = 46;
+pub(super) const CLEAR: ViewStepId = ViewStepId::new("clear");
+pub(super) const CSM: ViewStepId = ViewStepId::new("csm");
+pub(super) const ATLAS: ViewStepId = ViewStepId::new("atlas");
+pub(super) const DEPTH: ViewStepId = ViewStepId::new("depth");
+pub(super) const OPAQUE: ViewStepId = ViewStepId::new("opaque");
+pub(super) const TRANSPARENT: ViewStepId = ViewStepId::new("transparent");
+pub(super) const MSAA_SEED: ViewStepId = ViewStepId::new("msaa_seed");
+pub(super) const DEPTH_RESOLVE: ViewStepId = ViewStepId::new("depth_resolve");
+pub(super) const IBL_BAKE: ViewStepId = ViewStepId::new("ibl_bake");
+pub(super) const GTAO: ViewStepId = ViewStepId::new("gtao");
+pub(super) const GTAO_BLUR: ViewStepId = ViewStepId::new("gtao_blur");
+pub(super) const DECALS: ViewStepId = ViewStepId::new("decals");
+pub(super) const OUTLINE_FIRST: ViewStepId = ViewStepId::new("outline_first");
+pub(super) const OUTLINE_NEXT: ViewStepId = ViewStepId::new("outline_next");
+pub(super) const OUTLINE_CLEAR: ViewStepId = ViewStepId::new("outline_clear");
+pub(super) const DEPTH_LOAD: ViewStepId = ViewStepId::new("depth_load");
+pub(super) const DEPTH_RESOLVE_LOAD: ViewStepId = ViewStepId::new("depth_resolve_load");
+pub(super) const NORMAL: ViewStepId = ViewStepId::new("normal");
+pub(super) const NORMAL_LOAD: ViewStepId = ViewStepId::new("normal_load");
+pub(super) const AFTER_TRANSPARENT: ViewStepId = ViewStepId::new("after_transparent");
+pub(super) const DECAL_EXCLUSIONS: ViewStepId = ViewStepId::new("decal_exclusions");
+pub(super) const SCENE_COLOR_COPY: ViewStepId = ViewStepId::new("scene_color_copy");
+pub(super) const SCENE_COLOR_OPAQUE: ViewStepId = ViewStepId::new("scene_color_opaque");
+pub(super) const CULL_MAIN: ViewStepId = ViewStepId::new("cull_main");
+pub(super) const HIZ_PASS_ONE: ViewStepId = ViewStepId::new("hiz_pass_one");
+pub(super) const CULL_RECOVER: ViewStepId = ViewStepId::new("cull_recover");
+pub(super) const DEPTH_RECOVER: ViewStepId = ViewStepId::new("depth_recover");
+pub(super) const HIZ_HISTORY: ViewStepId = ViewStepId::new("hiz_history");
+pub(super) const CLEAR_VIEWPORT: ViewStepId = ViewStepId::new("clear_viewport");
+pub(super) const DEPTH_COPY: ViewStepId = ViewStepId::new("depth_copy");
+pub(super) const BEFORE_TRANSPARENT: ViewStepId = ViewStepId::new("before_transparent");
+pub(super) const FEATURE_SCRATCH: ViewStepId = ViewStepId::new("feature_scratch");
+pub(super) const SHARED_RESERVE: ViewStepId = ViewStepId::new("shared_reserve");
+pub(super) const SHARED_PREPARE: ViewStepId = ViewStepId::new("shared_prepare");
+pub(super) const AUTO_EXPOSURE: ViewStepId = ViewStepId::new("auto_exposure");
+pub(super) const MOTION_BACKGROUND: ViewStepId = ViewStepId::new("motion_background");
+pub(super) const MOTION: ViewStepId = ViewStepId::new("motion");
+pub(super) const MOTION_LOAD: ViewStepId = ViewStepId::new("motion_load");
+pub(super) const MOTION_RESOLVE: ViewStepId = ViewStepId::new("motion_resolve");
+pub(super) const REFLECTANCE: ViewStepId = ViewStepId::new("reflectance");
+pub(super) const SSR_RESOLVE: ViewStepId = ViewStepId::new("ssr_resolve");
+pub(super) const OPAQUE_COMPOSITE: ViewStepId = ViewStepId::new("opaque_composite");
+pub(super) const PROBE_CAPTURE: ViewStepId = ViewStepId::new("probe_capture");
+pub(super) const SHADING_NORMALS: ViewStepId = ViewStepId::new("shading_normals");
+pub(super) const SHADING_NORMALS_RESOLVE: ViewStepId = ViewStepId::new("shading_normals_resolve");
+pub(super) const VIEW_METADATA: ViewStepId = ViewStepId::new("view_metadata");
 
 pub(super) fn plan(
     renderer: &Gpu3dPass,
@@ -98,8 +152,8 @@ pub(super) fn plan(
         .any(|features| raster::feature_uses_directional_cookies(features, view, has_csm));
     renderer.plan_lightmaps(batches, directional_cookies);
     let feature_stages = renderer.feature_stages();
-    let [opaque, before, composite, after] =
-        feature_stages.map(|features| StageNeeds::new(features, view, has_csm));
+    let shared_plan = SharedPlan::new(feature_stages, view, has_csm)?;
+    let [opaque, before, composite, after] = shared_plan.stages;
     let needs_gtao = needs_gtao(
         batches,
         settings,
@@ -107,7 +161,7 @@ pub(super) fn plan(
             .iter()
             .any(|stage| stage.depth_prepass),
     );
-    let needs_decals = has_decals(renderer, batches, opaque.active);
+    let needs_decals = has_decals(&renderer.decal_scene, batches, opaque.active);
     let needs_vfx = renderer.vfx_scene.has_layers(batches.layers);
     let transparent = !batches.transparent().is_empty() || needs_vfx;
     let after_opaque = opaque.active;
@@ -123,7 +177,8 @@ pub(super) fn plan(
     let keep_depth = graph.has_view_overlays();
     let publish_depth = graph.has_shared_transient_consumer(Render3dShared::DEPTH_LABEL);
     let publish_normal = graph.has_shared_transient_consumer(Render3dShared::NORMAL_LABEL);
-    let reflectance = graph.has_shared_transient_consumer(Render3dShared::SSR_SURFACE_LABEL)
+    let reflectance = renderer.reflectance_replay.is_some()
+        && graph.has_shared_transient_consumer(Render3dShared::SSR_SURFACE_LABEL)
         && settings.is_some_and(|settings| settings.ssr)
         && !batches.all_opaque().is_empty();
     let shading_normals = publish_normal
@@ -151,7 +206,7 @@ pub(super) fn plan(
             .sources(&renderer.scene)
             .any(|source| baked.is_none_or(|gpu| gpu.ibl.needs_bake(source)))
     {
-        let scratch = graph.transient("3d.ibl_radiance", ibl::radiance_descriptor());
+        let scratch = graph.transient(texture::ENVIRONMENT_BAKE, ibl::radiance_descriptor());
         graph.add_pass(PassId("3d.ibl_bake"), IBL_BAKE, &[], &[scratch]);
     }
     renderer.plan_probe_capture(graph, view.id, PROBE_CAPTURE)?;
@@ -207,6 +262,10 @@ pub(super) fn plan(
         {
             plan_motion(graph, None, None, preserves_outside)?;
         }
+        renderer
+            .shared_plans
+            .borrow_mut()
+            .insert(view.id, shared_plan);
         return Ok(());
     }
 
@@ -216,6 +275,7 @@ pub(super) fn plan(
         let (map, _) = plan_attachment(
             graph,
             Render3dShared::CSM_LABEL,
+            texture::CSM,
             shadows::descriptor(resolution),
             publish_csm,
             false,
@@ -232,9 +292,9 @@ pub(super) fn plan(
                 .shared_atlas_owner(&renderer.scene, max_dimension)
                 .is_some()
             {
-                graph.shared_transient("3d.local_shadow_atlas", descriptor)?
+                graph.shared_transient("3d.local_shadow_atlas", texture::ATLAS, descriptor)?
             } else {
-                (graph.transient("3d.local_shadow_atlas", descriptor), true)
+                (graph.transient(texture::ATLAS, descriptor), true)
             };
             if first {
                 graph.add_pass(PassId("3d.shadow_atlas"), ATLAS, &[], &[map]);
@@ -302,8 +362,8 @@ pub(super) fn plan(
         depth
     };
     let ao = needs_gtao.then(|| {
-        let raw = graph.transient("3d.gtao_raw", gtao::descriptor(extent));
-        let filtered = graph.transient("3d.gtao_filtered", gtao::descriptor(extent));
+        let raw = graph.transient(texture::GTAO_RAW, gtao::descriptor(extent));
+        let filtered = graph.transient(texture::GTAO, gtao::descriptor(extent));
         graph.add_pass(PassId("3d.gtao"), GTAO, &[resolved_depth], &[raw]);
         graph.add_pass(
             PassId("3d.gtao_blur"),
@@ -315,14 +375,19 @@ pub(super) fn plan(
     });
 
     let (opaque_color, color_input) = if multisampled {
-        let mut descriptor = msaa::color_descriptor(extent, graph.format());
+        let mut descriptor = multisampled_color_descriptor(extent, graph.format(), 4);
         if reflectance && graph.format() == reflectance::FORMAT {
             // The replay can reuse the MSAA color allocation after its final resolve.
             descriptor.usage |= wgpu::TextureUsages::TEXTURE_BINDING;
         }
-        let color = graph.transient("3d.msaa_color", descriptor);
+        let color = graph.transient(texture::COLOR, descriptor);
         if seed_prior {
-            graph.add_pass(PassId("3d.msaa_seed"), MSAA_SEED, &[prior_scene], &[color]);
+            graph.add_pass(
+                PassId("3d.msaa_seed"),
+                MSAA_SEED,
+                &[prior_scene.with_key(texture::COPY_SOURCE)],
+                &[color.with_key(texture::COPY_DESTINATION)],
+            );
             (graph.next_version(color), Some(color))
         } else {
             (color, None)
@@ -336,7 +401,7 @@ pub(super) fn plan(
 
     let scene_color_copy = (wants_scene_color && continues_color).then(|| {
         graph.transient(
-            "3d.scene_color_copy",
+            texture::OPAQUE_COLOR,
             PooledTextureDescriptor::target(extent, graph.format()),
         )
     });
@@ -369,16 +434,13 @@ pub(super) fn plan(
         opaque_resolves_final.then_some(scene_color)
     };
     let opaque_writes = [
-        opaque_color,
-        opaque_resolve.unwrap_or(raster_depth),
+        opaque_color.with_key(texture::COLOR),
+        opaque_resolve.map_or(raster_depth, |target| {
+            target.with_key(texture::RESOLVE_COLOR)
+        }),
         raster_depth,
     ];
-    let shared_plan = SharedPlan::new(renderer.feature_stages(), view, has_csm)?;
     let mut shared = shared_plan.declare(graph);
-    renderer
-        .shared_plans
-        .borrow_mut()
-        .insert(view.id, shared_plan.clone());
     let mut opaque_inputs = reads[..read_count].to_vec();
     opaque_inputs.extend_from_slice(&shared);
     let opaque_reads =
@@ -393,7 +455,7 @@ pub(super) fn plan(
     if needs_decals {
         let excluded = batches.has_decal_exclusions.then(|| {
             let mask = graph.transient(
-                "3d.decal_exclusions",
+                texture::DECAL_EXCLUSIONS,
                 depth_descriptor(extent, samples, true),
             );
             graph.add_pass(
@@ -419,16 +481,20 @@ pub(super) fn plan(
             DECALS,
             &[raster_depth, opaque_color, excluded.unwrap_or(raster_depth)]
                 [..2 + usize::from(excluded.is_some())],
-            &[mesh_color, decal_resolve.unwrap_or(mesh_color)]
-                [..1 + usize::from(decal_resolve.is_some())],
+            &[
+                mesh_color.with_key(texture::COLOR),
+                decal_resolve
+                    .unwrap_or(mesh_color)
+                    .with_key(texture::RESOLVE_COLOR),
+            ][..1 + usize::from(decal_resolve.is_some())],
         );
     }
     if !multisampled && let Some(copy) = scene_color_copy {
         graph.add_pass(
             PassId("3d.scene_color_copy"),
             SCENE_COLOR_COPY,
-            &[mesh_color],
-            &[copy],
+            &[mesh_color.with_key(texture::COPY_SOURCE)],
+            &[copy.with_key(texture::COPY_DESTINATION)],
         );
     }
     let mut feature_scene_color = scene_color_copy;
@@ -443,7 +509,7 @@ pub(super) fn plan(
         let post_opaque_copy =
             (later_after_scene_color_opaque && feature_needs_scene_color).then(|| {
                 graph.transient(
-                    "3d.post_opaque_scene_color_copy",
+                    texture::OPAQUE_COLOR,
                     PooledTextureDescriptor::target(extent, graph.format()),
                 )
             });
@@ -460,8 +526,12 @@ pub(super) fn plan(
             post_opaque_copy.unwrap_or(next_depth)
         };
         let writes = [
-            color,
-            if resolves { resolve_target } else { next_depth },
+            color.with_key(texture::COLOR),
+            if resolves {
+                resolve_target.with_key(texture::RESOLVE_COLOR)
+            } else {
+                next_depth
+            },
             next_depth,
         ];
         let mut late_reads = reads;
@@ -484,8 +554,8 @@ pub(super) fn plan(
                 graph.add_pass(
                     PassId("3d.post_opaque_scene_color_copy"),
                     SCENE_COLOR_COPY,
-                    &[mesh_color],
-                    &[post_copy],
+                    &[mesh_color.with_key(texture::COPY_SOURCE)],
+                    &[post_copy.with_key(texture::COPY_DESTINATION)],
                 );
             }
             feature_scene_color = Some(post_copy);
@@ -510,70 +580,73 @@ pub(super) fn plan(
     if !transmission_depth {
         outlines(graph, raster_depth)?;
     }
-    let plan_feature_layer = |graph: &mut ViewGraph<'_>,
-                              (stage, step, name): (RenderFeature3dStage, u8, &'static str),
-                              needs: StageNeeds,
-                              final_color: bool,
-                              (color, depth): (ResourceId, ResourceId),
-                              shared: &mut Vec<ResourceId>| {
-        let read_only = stage == RenderFeature3dStage::OpaqueComposite;
-        let mut inputs = vec![depth, color];
-        if !read_only {
-            inputs.extend(feature_scene_color.filter(|_| needs.scene_color));
-            if needs.opaque_depth {
-                let (target, resolve, copy) = if step == BEFORE_TRANSPARENT {
-                    (
-                        "3d.before_transparent_opaque_depth",
-                        "3d.before_transparent_depth_resolve",
-                        "3d.before_transparent_depth_copy",
-                    )
-                } else {
-                    (
-                        "3d.feature_opaque_depth",
-                        "3d.feature_depth_resolve",
-                        "3d.feature_depth_copy",
-                    )
-                };
-                let snapshot =
-                    graph.transient(target, depth_descriptor(extent, MsaaSamples::Off, true));
-                let (name, step) = if multisampled {
-                    (resolve, DEPTH_RESOLVE)
-                } else {
-                    (copy, DEPTH_COPY)
-                };
-                graph.add_pass(PassId(name), step, &[depth], &[snapshot]);
-                inputs.push(snapshot);
+    let plan_feature_layer =
+        |graph: &mut ViewGraph<'_>,
+         (stage, step, name): (RenderFeature3dStage, ViewStepId, &'static str),
+         needs: StageNeeds,
+         final_color: bool,
+         (color, depth): (GraphTextureHandle, GraphTextureHandle),
+         shared: &mut Vec<GraphTextureHandle>| {
+            let read_only = stage == RenderFeature3dStage::OpaqueComposite;
+            let mut inputs = vec![depth, color];
+            if !read_only {
+                inputs.extend(feature_scene_color.filter(|_| needs.scene_color));
+                if needs.opaque_depth {
+                    let (resolve, copy) = if step == BEFORE_TRANSPARENT {
+                        (
+                            "3d.before_transparent_depth_resolve",
+                            "3d.before_transparent_depth_copy",
+                        )
+                    } else {
+                        ("3d.feature_depth_resolve", "3d.feature_depth_copy")
+                    };
+                    let snapshot = graph.transient(
+                        texture::DEPTH_SNAPSHOT,
+                        depth_descriptor(extent, MsaaSamples::Off, true),
+                    );
+                    let (name, step) = if multisampled {
+                        (resolve, DEPTH_RESOLVE)
+                    } else {
+                        (copy, DEPTH_COPY)
+                    };
+                    graph.add_pass(
+                        PassId(name),
+                        step,
+                        &[depth],
+                        &[snapshot.with_key(texture::DEPTH)],
+                    );
+                    inputs.push(snapshot);
+                }
             }
-        }
-        let color = graph.next_version(color);
-        let resolved = (multisampled && final_color).then(|| graph.next_version(prior_scene));
-        let next_depth = if read_only {
-            depth
-        } else {
-            graph.next_version(depth)
+            let color = graph.next_version(color);
+            let resolved = (multisampled && final_color).then(|| graph.next_version(prior_scene));
+            let next_depth = if read_only {
+                depth
+            } else {
+                graph.next_version(depth)
+            };
+            inputs.extend(csm.filter(|_| needs.cascades || needs.scene_lighting));
+            if needs.scene_lighting {
+                inputs.extend([atlas, ao].into_iter().flatten());
+            }
+            inputs.extend_from_slice(shared);
+            let reads = with_feature_scratch(
+                graph,
+                view,
+                feature_stages[stage as usize],
+                has_csm,
+                &inputs,
+            );
+            let mut writes = vec![color.with_key(texture::COLOR)];
+            writes.extend(resolved.map(|target| target.with_key(texture::RESOLVE_COLOR)));
+            if read_only {
+                writes.extend(shared_plan.advance_versions(graph, shared, true));
+            } else {
+                writes.push(next_depth);
+            }
+            graph.add_pass(PassId(name), step, &reads, &writes);
+            (color, next_depth, resolved.unwrap_or(color))
         };
-        inputs.extend(csm.filter(|_| needs.cascades || needs.scene_lighting));
-        if needs.scene_lighting {
-            inputs.extend([atlas, ao].into_iter().flatten());
-        }
-        inputs.extend_from_slice(shared);
-        let reads = with_feature_scratch(
-            graph,
-            view,
-            feature_stages[stage as usize],
-            has_csm,
-            &inputs,
-        );
-        let mut writes = vec![color];
-        writes.extend(resolved);
-        if read_only {
-            shared_plan.write_composite(graph, shared, &mut writes);
-        } else {
-            writes.push(next_depth);
-        }
-        graph.add_pass(PassId(name), step, &reads, &writes);
-        (color, next_depth, resolved.unwrap_or(color))
-    };
     let ends_before_transparency = !transparent && !after_transparent;
     for (stage, needs, final_color) in [
         (
@@ -624,8 +697,8 @@ pub(super) fn plan(
         reads[color_index] = mesh_color;
         let mut inputs = reads[..color_index + 1].to_vec();
         inputs.extend_from_slice(&shared);
-        let mut outputs = vec![color];
-        outputs.extend(resolves.then_some(scene_color));
+        let mut outputs = vec![color.with_key(texture::COLOR)];
+        outputs.extend(resolves.then_some(scene_color.with_key(texture::RESOLVE_COLOR)));
         if transmission_depth {
             raster_depth = graph.next_version(raster_depth);
             outputs.push(raster_depth);
@@ -634,12 +707,12 @@ pub(super) fn plan(
             // One pair of scratch textures is reused between all ordered refraction layers.
             if multisampled {
                 outputs.push(graph.transient(
-                    "3d.transmission_resolve",
+                    texture::TRANSMISSION_RESOLVE,
                     PooledTextureDescriptor::target(extent, graph.format()),
                 ));
             }
             outputs.push(graph.transient(
-                "3d.scene_color_mips",
+                texture::SCENE_COLOR_MIPS,
                 SceneColorMips::descriptor(view.viewport, graph.format()),
             ));
             "3d.scene_color_mips"
@@ -687,7 +760,10 @@ pub(super) fn plan(
         graph.set_view_depth(final_depth);
     }
     let mut materials = renderer.material_requests.borrow_mut();
-    let cloud = cloud_projection(feature_stages, view, has_csm).is_some();
+    let cloud = shared_plan
+        .metadata
+        .get::<crate::ProjectedLightMask>()
+        .is_some();
     let opaque_snapshot = scene_color_copy.filter(|_| scene_color_opaque);
     let replay_reads = || {
         std::iter::once(raster_depth)
@@ -754,5 +830,9 @@ pub(super) fn plan(
         ),
         &renderer.draws.instances,
     );
+    renderer
+        .shared_plans
+        .borrow_mut()
+        .insert(view.id, shared_plan);
     Ok(())
 }

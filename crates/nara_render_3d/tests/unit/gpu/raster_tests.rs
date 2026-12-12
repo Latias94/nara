@@ -88,7 +88,10 @@ fn prepass_matches_skinned_mask_coverage_and_resolves_ordered_transparency() {
     let mut renderer = Renderer::new(gpu.clone());
     renderer
         .passes_mut()
-        .register_view_pass(ViewDimension::ThreeD, Gpu3dPass::default())
+        .register_view_pass(
+            nara_render_core::ViewPipelineId::RENDER_3D,
+            Gpu3dPass::default(),
+        )
         .unwrap();
     renderer
         .passes_mut()
@@ -391,9 +394,7 @@ fn split_screen_x4_clear_viewport_preserves_quadrants_and_supplies_feature_snaps
 
     use nara_render_core::NormalizedViewport;
 
-    use crate::{
-        RenderFeature3d, RenderFeature3dPrepare, RenderFeature3dStage, RenderFeature3dView,
-    };
+    use crate::{RenderFeature3d, RenderFeature3dPrepare};
 
     struct ProbeFeature {
         seen_color: Arc<AtomicUsize>,
@@ -401,19 +402,20 @@ fn split_screen_x4_clear_viewport_preserves_quadrants_and_supplies_feature_snaps
     }
 
     impl RenderFeature3d for ProbeFeature {
-        fn needs_scene_color(&self) -> bool {
-            true
-        }
-
-        fn needs_opaque_depth(&self) -> bool {
-            true
+        fn descriptor(&self) -> crate::FeatureDescriptor {
+            crate::FeatureDescriptor {
+                flags: crate::FeatureFlags::SCENE_COLOR | crate::FeatureFlags::OPAQUE_DEPTH,
+                ..crate::FeatureDescriptor::new(crate::RenderFeature3dStage::AfterTransparent)
+            }
         }
 
         fn prepare(
             &mut self,
-            view: &RenderFeature3dView<'_>,
+            _frame: &crate::ViewFrameContext3d,
             _gpu: &mut RenderFeature3dPrepare<'_, '_>,
+            board: &mut crate::ViewBlackboard<'_, '_>,
         ) -> Result<(), WgpuRenderError> {
+            let view = board.attachments();
             if view.opaque_scene_color.is_some() {
                 self.seen_color.fetch_add(1, Ordering::Relaxed);
             }
@@ -425,10 +427,11 @@ fn split_screen_x4_clear_viewport_preserves_quadrants_and_supplies_feature_snaps
             Ok(())
         }
 
-        fn record(
+        fn draw(
             &mut self,
-            _view: &RenderFeature3dView<'_>,
+            _frame: &crate::ViewFrameContext3d,
             _pass: &mut wgpu::RenderPass<'_>,
+            _board: &mut crate::ViewBlackboard<'_, '_>,
         ) -> Result<(), WgpuRenderError> {
             Ok(())
         }
@@ -459,17 +462,14 @@ fn split_screen_x4_clear_viewport_preserves_quadrants_and_supplies_feature_snaps
     let seen_color = Arc::new(AtomicUsize::new(0));
     let seen_depth = Arc::new(AtomicUsize::new(0));
     let mut pass_3d = Gpu3dPass::default();
-    pass_3d.register_feature(
-        RenderFeature3dStage::AfterTransparent,
-        ProbeFeature {
-            seen_color: seen_color.clone(),
-            seen_depth: seen_depth.clone(),
-        },
-    );
+    pass_3d.register_feature(ProbeFeature {
+        seen_color: seen_color.clone(),
+        seen_depth: seen_depth.clone(),
+    });
     let mut renderer = Renderer::new(gpu.clone());
     renderer
         .passes_mut()
-        .register_view_pass(ViewDimension::ThreeD, pass_3d)
+        .register_view_pass(nara_render_core::ViewPipelineId::RENDER_3D, pass_3d)
         .unwrap();
 
     let generation = RenderFrameSourceGeneration::try_acquire().unwrap();
@@ -578,8 +578,8 @@ fn render_feature_compute_pass_and_shadow_cascades_work_together() {
     use nara_scene::spatial::Transform3d;
 
     use crate::{
-        DirectionalLight, Mesh3d, RenderFeature3d, RenderFeature3dPrepare, RenderFeature3dStage,
-        RenderFeature3dView, StandardMaterial, geometry,
+        DirectionalLight, Mesh3d, RenderFeature3d, RenderFeature3dPrepare, StandardMaterial,
+        geometry,
     };
 
     const COMPUTE_WGSL: &str = r#"
@@ -617,15 +617,20 @@ fn fs_main() -> @location(0) vec4f {
     }
 
     impl RenderFeature3d for ComputeCsmFeature {
-        fn needs_shadow_cascades(&self) -> bool {
-            true
+        fn descriptor(&self) -> crate::FeatureDescriptor {
+            crate::FeatureDescriptor {
+                flags: crate::FeatureFlags::SHADOW_CASCADES,
+                ..crate::FeatureDescriptor::new(crate::RenderFeature3dStage::AfterTransparent)
+            }
         }
 
         fn prepare(
             &mut self,
-            view: &RenderFeature3dView<'_>,
+            _frame: &crate::ViewFrameContext3d,
             gpu: &mut RenderFeature3dPrepare<'_, '_>,
+            board: &mut crate::ViewBlackboard<'_, '_>,
         ) -> Result<(), WgpuRenderError> {
+            let view = board.attachments();
             let cascades = view
                 .shadow_cascades
                 .expect("expected active CSM cascades on RenderFeature3dView");
@@ -751,10 +756,11 @@ fn fs_main() -> @location(0) vec4f {
             Ok(())
         }
 
-        fn record(
+        fn draw(
             &mut self,
-            _view: &RenderFeature3dView<'_>,
+            _frame: &crate::ViewFrameContext3d,
             pass: &mut wgpu::RenderPass<'_>,
+            _board: &mut crate::ViewBlackboard<'_, '_>,
         ) -> Result<(), WgpuRenderError> {
             pass.set_pipeline(self.draw_pipeline.as_ref().unwrap());
             pass.set_bind_group(0, self.draw_bg.as_ref().unwrap(), &[]);
@@ -823,20 +829,17 @@ fn fs_main() -> @location(0) vec4f {
     .unwrap();
     let saw_cascades = Arc::new(AtomicBool::new(false));
     let mut pass_3d = Gpu3dPass::default();
-    pass_3d.register_feature(
-        RenderFeature3dStage::AfterTransparent,
-        ComputeCsmFeature {
-            saw_cascades: saw_cascades.clone(),
-            compute_pipeline: None,
-            draw_pipeline: None,
-            storage_buf: None,
-            draw_bg: None,
-        },
-    );
+    pass_3d.register_feature(ComputeCsmFeature {
+        saw_cascades: saw_cascades.clone(),
+        compute_pipeline: None,
+        draw_pipeline: None,
+        storage_buf: None,
+        draw_bg: None,
+    });
     let mut renderer = Renderer::new(gpu.clone());
     renderer
         .passes_mut()
-        .register_view_pass(ViewDimension::ThreeD, pass_3d)
+        .register_view_pass(nara_render_core::ViewPipelineId::RENDER_3D, pass_3d)
         .unwrap();
 
     let packet = build_image_render_frame_packet(

@@ -1,13 +1,15 @@
 use nara_core::{Color, Vec3};
 use nara_render_core::{
     ExtractedViews, RenderFrameBuilder, RenderFrameSourceGeneration, RenderImage2d,
-    RenderImagePacket, ViewDimension, ViewMapping3d, gpu::RenderPassRegistry,
+    RenderImagePacket, ViewMapping3d, gpu::RenderPassRegistry,
 };
 use nara_window::{Window, WindowId, WindowResolution};
 
 use crate::Gpu3dPass;
 
 use super::*;
+use nara_ecs::Entity;
+use nara_render_core::RenderTarget;
 
 fn view(camera: Entity, target: RenderTarget) -> ExtractedView {
     ExtractedView::from_camera(
@@ -31,7 +33,8 @@ fn temporal(target: RenderTarget, index: u32) -> ViewTemporalContext {
         time_seconds: 0.0,
         delta_seconds: 0.0,
         frame_index: index,
-        history_reset: index == 0,
+        reset_geometry: index == 0,
+        reset_lighting: index == 0,
         target,
         submission_sequence: u64::from(index) + 1,
     }
@@ -98,7 +101,7 @@ fn view_retirement_during_extraction_requires_a_commit() {
     history.stage(&packet, &view, temporal(target, 0), 42);
     history.finish(&packet, true);
 
-    history.stage_retirements(world, &[], true);
+    history.stage_retirements(|camera| world.get::<Camera3d>(camera).is_some(), &[], true);
     assert_eq!(
         history.previous(&packet, &view, temporal(target, 1)),
         Some(&42)
@@ -109,7 +112,7 @@ fn view_retirement_during_extraction_requires_a_commit() {
         Some(&42)
     );
 
-    history.stage_retirements(world, &[], true);
+    history.stage_retirements(|camera| world.get::<Camera3d>(camera).is_some(), &[], true);
     history.finish_retirements(true);
     assert_eq!(history.previous(&packet, &view, temporal(target, 1)), None);
 }
@@ -147,16 +150,21 @@ fn detaching_surfaces_and_removing_the_pass_clear_published_jitter() {
     }
     let mut registry = RenderPassRegistry::default();
     registry
-        .register_view_pass(ViewDimension::ThreeD, pass)
+        .register_view_pass(nara_render_core::ViewPipelineId::RENDER_3D, pass)
         .unwrap();
     assert!(jitters.get(window.id).is_some());
     registry.on_surface_detached(&mut world);
     assert!(jitters.get(window.id).is_none());
     assert!(jitters.get(image_view.id).is_some());
 
-    let removed = registry.remove_view_pass(ViewDimension::ThreeD).unwrap();
+    let removed = registry
+        .remove_view_pass(nara_render_core::ViewPipelineId::RENDER_3D)
+        .unwrap();
     registry
-        .register_view_pass(ViewDimension::ThreeD, Gpu3dPass::default())
+        .register_view_pass(
+            nara_render_core::ViewPipelineId::RENDER_3D,
+            Gpu3dPass::default(),
+        )
         .unwrap();
     assert!(jitters.get(image_view.id).is_none());
     drop(removed);

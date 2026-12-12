@@ -111,7 +111,11 @@ fn reflectance_replay_validates_every_stock_fallback_and_custom_tier() {
             .into_iter()
             .chain(stock)
         {
-            let (prefix, source) = ReplayShader::reflectance(tier, base);
+            let (prefix, source) = ReplayShader::append_source(
+                base,
+                "nara_surface_",
+                nara_post_process_3d::REFLECTANCE_REPLAY.source(tier),
+            );
             let module = parse_wgsl(&source).unwrap_or_else(|error| panic!("{tier:?}: {error}"));
             validate_wgsl(&module, &source).unwrap_or_else(|error| panic!("{tier:?}: {error}"));
             for entry in ["fs_opaque", "fs_mask", "fs_opaque_lod", "fs_mask_lod"] {

@@ -88,7 +88,7 @@ fn native_sprite_tile_bindings_expire_on_empty_frames() {
         let native = harness
             .renderer
             .passes_mut()
-            .view_pass_mut::<SpriteTilePass>(ViewDimension::TwoD)
+            .view_pass_mut::<SpriteTilePass>(nara_render_core::ViewPipelineId::RENDER_2D)
             .unwrap()
             .native
             .get_mut()

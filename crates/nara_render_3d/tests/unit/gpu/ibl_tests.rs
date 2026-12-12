@@ -76,7 +76,12 @@ fn charlie_sheen_lut_stays_below_saturation_at_every_angle_and_roughness() {
         usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
         mapped_at_creation: false,
     });
-    let bake = BakePass::new(device, &bake_shader(device), "integrate_brdf");
+    let bake = BakePass::new(
+        device,
+        &bake_shader(device),
+        "integrate_brdf",
+        crate::shader::builtin::IBL_BAKE_INTEGRATE_BRDF_WORKGROUP_SIZE,
+    );
     let binding = device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("nara_charlie_test_lut"),
         layout: &bake.layout,
@@ -126,11 +131,11 @@ fn ibl_retries_an_aborted_bake_and_reuses_linear_ldr_irradiance() {
     use nara_ecs::{Entity, World};
     use nara_render_core::{
         Color, Extent2d, ExtractedView, ExtractedViews, RenderFrameSourceGeneration, RenderImage2d,
-        RenderImagePacket, RenderTarget, RenderViewId, ViewDimension, ViewLoadOp, ViewMapping2d,
-        ViewportRect, build_image_render_frame_packet,
+        RenderImagePacket, RenderTarget, RenderViewId, ViewLoadOp, ViewMapping2d, ViewportRect,
+        build_image_render_frame_packet,
         gpu::{
-            GpuContext, GraphPass, RenderInput, RenderPresentationHook, RenderViewPass, Renderer,
-            ViewGraph, WgpuNativeWorkStats,
+            GpuContext, RenderInput, RenderPresentationHook, RenderViewPass, Renderer, ViewGraph,
+            WgpuNativeWorkStats,
         },
         graph::PassId,
     };
@@ -145,7 +150,7 @@ fn ibl_retries_an_aborted_bake_and_reuses_linear_ldr_irradiance() {
     }
 
     impl RenderViewPass for Probe {
-        fn begin_frame(&mut self) {
+        fn begin_frame(&mut self, _: &nara_ecs::World, _: &[&nara_render_core::RenderFramePacket]) {
             self.cache.begin_frame();
         }
 
@@ -174,10 +179,23 @@ fn ibl_retries_an_aborted_bake_and_reuses_linear_ldr_irradiance() {
             _view: &ExtractedView,
         ) -> Result<(), WgpuRenderError> {
             if self.cache.needs_bake(IblSource::Ldr(&self.image)) {
-                let scratch = graph.transient("test.ibl_radiance", radiance_descriptor());
-                graph.add_pass(PassId("test.ibl_bake"), 0, &[], &[scratch]);
+                let scratch = graph.transient(
+                    crate::gpu::schedule::texture::ENVIRONMENT_BAKE,
+                    radiance_descriptor(),
+                );
+                graph.add_pass(
+                    PassId("test.ibl_bake"),
+                    nara_render_core::gpu::ViewStepId::new("main"),
+                    &[],
+                    &[scratch],
+                );
             }
-            graph.add_pass(PassId("test.ibl_readback"), 1, &[], &[]);
+            graph.add_pass(
+                PassId("test.ibl_readback"),
+                nara_render_core::gpu::ViewStepId::new("resolve"),
+                &[],
+                &[],
+            );
             Ok(())
         }
 
@@ -185,12 +203,15 @@ fn ibl_retries_an_aborted_bake_and_reuses_linear_ldr_irradiance() {
             &mut self,
             context: &mut RenderPassContext<'_>,
             _view: &ExtractedView,
-            step: u8,
-            pass: GraphPass<'_>,
+            step: nara_render_core::gpu::ViewStepId,
+            pass: nara_render_core::gpu::ViewPassResources<'_>,
         ) -> Result<(), WgpuRenderError> {
             let source = IblSource::Ldr(&self.image);
-            if step == 0 {
-                let scratch = pass.write(0)?.texture.ok_or(WgpuRenderError::DeviceLost)?;
+            if step == nara_render_core::gpu::ViewStepId::new("main") {
+                let scratch = pass
+                    .write(crate::gpu::schedule::texture::ENVIRONMENT_BAKE)?
+                    .texture
+                    .ok_or(WgpuRenderError::DeviceLost)?;
                 return self
                     .cache
                     .bake(context, source, scratch, &HashSet::from([source.key()]));
@@ -239,7 +260,7 @@ fn ibl_retries_an_aborted_bake_and_reuses_linear_ldr_irradiance() {
     renderer
         .passes_mut()
         .register_view_pass(
-            ViewDimension::TwoD,
+            nara_render_core::ViewPipelineId::RENDER_2D,
             Probe {
                 cache: IblCache::default(),
                 image: ImageAsset::new(

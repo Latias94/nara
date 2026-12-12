@@ -1,3 +1,4 @@
+use nara_render_core::gpu::mesh_asset::Vertex;
 use std::borrow::Cow;
 
 use super::{
@@ -5,7 +6,6 @@ use super::{
     Pipelines, RasterPipeline, depth_state,
 };
 use crate::gpu::{
-    mesh::Vertex,
     motion,
     reflectance::{self, SurfaceReplay},
 };
@@ -15,6 +15,7 @@ impl Pipelines {
         PipelineCompiler {
             device: self.device.clone(),
             pipeline_cache: self.pipeline_cache.clone(),
+            reflectance_replay: self.reflectance_replay,
             material: self.material_layout(tier).clone(),
             geometry: self.geometry_layout.clone(),
             sky: self.sky_view_layout.clone(),
@@ -26,6 +27,7 @@ impl Pipelines {
 pub(super) struct PipelineCompiler {
     pub(super) device: wgpu::Device,
     pipeline_cache: Option<wgpu::PipelineCache>,
+    pub(super) reflectance_replay: Option<crate::ReflectanceReplay>,
     material: wgpu::BindGroupLayout,
     geometry: wgpu::BindGroupLayout,
     sky: wgpu::BindGroupLayout,
@@ -294,7 +296,7 @@ pub(super) struct ReplayShader {
 #[derive(Default)]
 pub(super) struct ReplayShaders {
     motion: [Option<ReplayShader>; 2],
-    reflectance: Option<ReplayShader>,
+    surface: [Option<ReplayShader>; 2],
     transparent: Option<ReplayShader>,
 }
 
@@ -306,6 +308,7 @@ impl ReplayShaders {
         tier: MaterialLayoutTier,
         source: &str,
         stock_motion: bool,
+        reflectance: Option<crate::ReflectanceReplay>,
     ) -> Option<&ReplayShader> {
         match pass {
             PassPipeline::Motion(_, samples, _) => {
@@ -314,10 +317,19 @@ impl ReplayShaders {
                     ReplayShader::motion(device, (!stock_motion).then_some(source), per_sample)
                 }))
             }
-            PassPipeline::SurfaceReplay(..) => Some(self.reflectance.get_or_insert_with(|| {
-                let (prefix, source) = ReplayShader::reflectance(tier, source);
-                ReplayShader::new(device, prefix, Cow::Owned(source))
-            })),
+            PassPipeline::SurfaceReplay(_, _, output, _) => {
+                let extension = match output {
+                    SurfaceReplay::Reflectance => reflectance
+                        .expect("planned reflectance replay")
+                        .source(tier),
+                    SurfaceReplay::Normals => {
+                        include_str!(concat!(env!("OUT_DIR"), "/normal_material.wgsl"))
+                    }
+                };
+                Some(self.surface[output as usize].get_or_insert_with(|| {
+                    ReplayShader::append(device, source, "nara_surface_", extension)
+                }))
+            }
             PassPipeline::Mesh(key, ..) if key.alpha == Alpha::Blend => {
                 Some(self.transparent.get_or_insert_with(|| {
                     ReplayShader::append(device, source, "nara_surface_", TRANSPARENT_REPLAY)
@@ -350,27 +362,16 @@ impl ReplayShader {
         Self::new(device, PREFIX.to_owned(), Cow::Borrowed(stock))
     }
 
-    pub(super) fn reflectance(tier: MaterialLayoutTier, material: &str) -> (String, String) {
-        let extension = match tier {
-            MaterialLayoutTier::FullPbr => {
-                include_str!(concat!(env!("OUT_DIR"), "/reflectance_full.wgsl"))
-            }
-            MaterialLayoutTier::LeanPbr => {
-                include_str!(concat!(env!("OUT_DIR"), "/reflectance_lean.wgsl"))
-            }
-            MaterialLayoutTier::UnlitCustom => {
-                include_str!(concat!(env!("OUT_DIR"), "/reflectance_unlit.wgsl"))
-            }
-        };
-        Self::append_source(material, "nara_surface_", extension)
-    }
-
     fn append(device: &wgpu::Device, material: &str, base_prefix: &str, extension: &str) -> Self {
         let (prefix, source) = Self::append_source(material, base_prefix, extension);
         Self::new(device, prefix, Cow::Owned(source))
     }
 
-    fn append_source(material: &str, base_prefix: &str, extension: &str) -> (String, String) {
+    pub(super) fn append_source(
+        material: &str,
+        base_prefix: &str,
+        extension: &str,
+    ) -> (String, String) {
         let mut prefix = base_prefix.to_owned();
         while material.contains(&prefix) {
             prefix.push('_');

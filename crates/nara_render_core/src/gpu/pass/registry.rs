@@ -10,10 +10,10 @@ use nara_window::WindowId;
 
 use crate::{
     ExtractedView, RenderFramePacket, RenderFrameTarget, RenderImage2d, RenderImageRegistration,
-    RenderPresentationStamp, ViewDimension,
+    RenderPresentationStamp, ViewDimension, ViewPipelineId,
     gpu::{
         GpuContext, GraphPass, PostProcessPass, PostProcessStage, TextureCache, TextureLease,
-        WgpuImageOutput, WgpuRenderError,
+        ViewPassResources, ViewStepId, WgpuImageOutput, WgpuRenderError,
     },
     graph::{GraphError, PassId},
 };
@@ -53,7 +53,7 @@ enum ImagePresentationLifetime {
 #[derive(Default)]
 pub struct RenderPassRegistry {
     overlays: Vec<(PassId, Box<dyn RenderPass>)>,
-    views: HashMap<ViewDimension, Box<dyn RenderViewPass>>,
+    views: HashMap<ViewPipelineId, Box<dyn RenderViewPass>>,
     view_overlays: Vec<(ViewDimension, PassId, Box<dyn RenderPass>)>,
     post_process: Vec<(PassId, PostProcessStage, Box<dyn PostProcessPass>)>,
     windows: HashMap<WindowId, VecDeque<RenderPresentationStamp>>,
@@ -83,38 +83,38 @@ impl RenderPassRegistry {
 
     pub fn register_view_pass(
         &mut self,
-        dimension: ViewDimension,
+        pipeline: ViewPipelineId,
         pass: impl RenderViewPass + 'static,
     ) -> Result<(), WgpuRenderError> {
-        if self.views.contains_key(&dimension) {
+        if self.views.contains_key(&pipeline) {
             return Err(WgpuRenderError::InvalidTarget(
-                "a view pass already owns this projection dimension",
+                "a renderer already owns this view pipeline ID",
             ));
         }
-        self.views.insert(dimension, Box::new(pass));
+        self.views.insert(pipeline, Box::new(pass));
         Ok(())
     }
 
-    /// Removes the view renderer owning `dimension`, allowing a custom pipeline to replace it.
+    /// Removes the renderer registered for `pipeline`.
     pub fn remove_view_pass(
         &mut self,
-        dimension: ViewDimension,
+        pipeline: ViewPipelineId,
     ) -> Option<Box<dyn RenderViewPass>> {
-        let mut pass = self.views.remove(&dimension)?;
+        let mut pass = self.views.remove(&pipeline)?;
         pass.on_removed();
         Some(pass)
     }
 
     pub(in crate::gpu) fn view_renderer(
         &self,
-        dimension: ViewDimension,
+        pipeline: ViewPipelineId,
     ) -> Option<&dyn RenderViewPass> {
-        self.views.get(&dimension).map(Box::as_ref)
+        self.views.get(&pipeline).map(Box::as_ref)
     }
 
     /// Accesses a registered view renderer to configure its extensions in place.
-    pub fn view_pass_mut<P: RenderViewPass>(&mut self, dimension: ViewDimension) -> Option<&mut P> {
-        let pass: &mut dyn Any = self.views.get_mut(&dimension)?.as_mut();
+    pub fn view_pass_mut<P: RenderViewPass>(&mut self, pipeline: ViewPipelineId) -> Option<&mut P> {
+        let pass: &mut dyn Any = self.views.get_mut(&pipeline)?.as_mut();
         pass.downcast_mut()
     }
 
@@ -141,12 +141,12 @@ impl RenderPassRegistry {
     pub(in crate::gpu) fn record_view(
         &mut self,
         context: &mut RenderPassContext<'_>,
-        view: &ExtractedView,
-        step: u8,
-        bindings: GraphPass<'_>,
+        (pipeline, view): (ViewPipelineId, &ExtractedView),
+        step: ViewStepId,
+        bindings: ViewPassResources<'_>,
     ) -> Result<(), WgpuRenderError> {
         self.views
-            .get_mut(&view.dimension())
+            .get_mut(&pipeline)
             .ok_or(WgpuRenderError::InvalidTarget(
                 "unregistered renderer in the frame plan",
             ))?
@@ -283,7 +283,7 @@ impl RenderPassRegistry {
         }
     }
 
-    pub(in crate::gpu) fn prepare_views(
+    pub(in crate::gpu) fn extract_views(
         &mut self,
         world: &World,
         frame: &RenderFramePacket,
@@ -298,13 +298,10 @@ impl RenderPassRegistry {
                 .any(|(candidate, labels)| candidate.id == view && labels.contains(&label))
         };
         let inherits_effects = frame.post_process_mode() == crate::PostProcessMode::Inherit;
-        for (dimension, pass) in &mut self.views {
-            if frame
-                .views()
-                .iter()
-                .any(|view| view.dimension() == *dimension)
-            {
-                pass.prepare_with_view_transients(world, frame, &has_consumer);
+        for (pipeline, pass) in &mut self.views {
+            let scoped = frame.for_pipeline(world, *pipeline);
+            if !scoped.views().is_empty() {
+                pass.extract(world, &scoped, &has_consumer);
                 needs_hdr |= pass.requires_linear_scene() || inherits_effects && pass.needs_hdr();
             }
         }
@@ -337,20 +334,47 @@ impl RenderPassRegistry {
             }
         }
         let has_consumer = |label| shared_reads.contains(&label);
-        for (dimension, pass) in &mut self.views {
-            if frame
-                .views()
-                .iter()
-                .any(|view| view.dimension() == *dimension)
-            {
-                pass.frame_image_reads(world, frame, gpu.device(), &has_consumer, &mut read)?;
+        for (pipeline, pass) in &mut self.views {
+            let scoped = frame.for_pipeline(world, *pipeline);
+            if !scoped.views().is_empty() {
+                pass.frame_image_reads(world, &scoped, gpu.device(), &has_consumer, &mut read)?;
             }
         }
         Ok(())
     }
 
-    pub fn begin_frame(&mut self) {
-        frame_hook!(self, begin_frame);
+    pub(in crate::gpu) fn begin_view_frame(
+        &mut self,
+        world: &World,
+        frames: &[&RenderFramePacket],
+    ) {
+        for (pipeline, pass) in &mut self.views {
+            let scoped: Vec<_> = frames
+                .iter()
+                .map(|frame| frame.for_pipeline(world, *pipeline))
+                .collect();
+            let packets: Vec<_> = scoped.iter().map(std::borrow::Cow::as_ref).collect();
+            pass.begin_frame(world, &packets);
+        }
+    }
+
+    pub(in crate::gpu) fn begin_view_target(&mut self, world: &World, frame: &RenderFramePacket) {
+        for (pipeline, pass) in &mut self.views {
+            if frame
+                .views()
+                .iter()
+                .any(|view| view.pipeline(world) == *pipeline)
+            {
+                pass.begin_target(frame.target());
+            }
+        }
+    }
+
+    pub(in crate::gpu) fn begin_overlays(&mut self) {
+        self.overlays_mut().for_each(|pass| pass.begin_frame());
+        self.post_process
+            .iter_mut()
+            .for_each(|(_, _, pass)| pass.begin_frame());
     }
 
     pub(in crate::gpu) fn begin_frame_extraction(
@@ -360,9 +384,14 @@ impl RenderPassRegistry {
         frames: &[&RenderFramePacket],
         complete: bool,
     ) {
-        for pass in self.views.values_mut() {
+        for (pipeline, pass) in &mut self.views {
             pass.prepare_device(gpu);
-            pass.begin_frame_extraction(world, frames, complete);
+            let scoped: Vec<_> = frames
+                .iter()
+                .map(|frame| frame.for_pipeline(world, *pipeline))
+                .collect();
+            let packets: Vec<_> = scoped.iter().map(std::borrow::Cow::as_ref).collect();
+            pass.begin_frame_extraction(world, &packets, complete);
         }
     }
 
@@ -396,10 +425,10 @@ impl RenderPassRegistry {
         if pending
             .views
             .keys()
-            .any(|dimension| self.views.contains_key(dimension))
+            .any(|pipeline| self.views.contains_key(pipeline))
         {
             return Err(WgpuRenderError::InvalidTarget(
-                "a view pass already owns this projection dimension",
+                "a renderer already owns this view pipeline ID",
             ));
         }
         if let Some((_, id, _)) = pending.view_overlays.iter().find(|(_, id, _)| {

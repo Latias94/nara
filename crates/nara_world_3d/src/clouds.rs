@@ -1,12 +1,16 @@
-use std::{collections::HashMap, sync::Weak};
+use nara_render_core::gpu::GpuAllocationId;
+use std::collections::HashMap;
 
-use crate::shader::builtin::{CLOUDS_3D, CLOUDS_NOISE_3D};
+use crate::shader::builtin::{
+    CLOUDS_3D, CLOUDS_3D_PROJECT_SHADOW_WORKGROUP_SIZE, CLOUDS_NOISE_3D,
+    CLOUDS_NOISE_3D_WORKGROUP_SIZE, dispatch,
+};
 use bytemuck::{Pod, Zeroable};
 use nara_core::{Vec2, Vec3};
 use nara_ecs::{EntityRef, QueryState, World, bevy_ecs::world::WorldId};
 use nara_render_3d::{
-    CLOUD_SHADOW_LABEL, CloudShadowProjection, DirectionalLight, RenderFeature3d,
-    RenderFeature3dPrepare, RenderFeature3dView, WorldWind3dView,
+    DirectionalLight, ProjectedLightMask, RenderFeature3d, RenderFeature3dPrepare,
+    RenderFeature3dView, WindField3d,
 };
 use nara_render_core::{
     Extent2d, ExtractedView, RenderFramePacket, RenderViewId, ViewMapping,
@@ -59,6 +63,7 @@ impl CloudUniform {
         elapsed: f64,
         view: &RenderFeature3dView<'_>,
         atmosphere: Option<&DayNightSample>,
+        (wind_field, light_mask): (&WindField3d, Option<ProjectedLightMask>),
     ) -> Self {
         let origin = VolumeView::origin(view);
         let altitude = view.temporal.world_position_f64(origin).y as f32;
@@ -90,6 +95,7 @@ impl CloudUniform {
         let phase = |frequency| {
             VolumeView::advected_phase(
                 view,
+                wind_field,
                 (clouds.wind_velocity, elapsed),
                 clouds.use_world_wind,
                 f64::from(frequency),
@@ -99,7 +105,7 @@ impl CloudUniform {
         let noise = phase(clouds.cloud_scale);
         let weather = phase(clouds.weather_scale);
         let mut shadow = [0.0; 4];
-        if let Some(projection) = view.cloud_shadow {
+        if let Some(projection) = light_mask {
             let corner = projection.origin_xz - Vec2::new(origin.x, origin.z);
             shadow = [corner.x, corner.y, projection.inv_extent.recip(), 0.0];
         }
@@ -116,7 +122,7 @@ impl CloudUniform {
             moon_radiance: moon_radiance.extend(0.0).to_array(),
             ambient: (rgb(clouds.ambient_tint) * ambient).extend(0.0).to_array(),
             wind: if clouds.use_world_wind {
-                VolumeWind::new(view)
+                VolumeWind::new(view, wind_field)
             } else {
                 VolumeWind::CALM
             },
@@ -147,9 +153,9 @@ impl CloudUniform {
 
 struct ShadowBindings {
     image: wgpu::TextureView,
-    residency: Weak<()>,
+    residency: GpuAllocationId,
     wind_noise: wgpu::TextureView,
-    wind_residency: Weak<()>,
+    wind_residency: GpuAllocationId,
     group: wgpu::BindGroup,
 }
 
@@ -216,10 +222,16 @@ impl CloudGpu {
             CLOUD_LABEL,
             shader,
             wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING,
-            [
-                "nara.world3d.clouds.history",
-                "nara.world3d.clouds.geometry",
-            ],
+            (
+                [
+                    "nara.world3d.clouds.history",
+                    "nara.world3d.clouds.geometry",
+                ],
+                [
+                    crate::shader::builtin::CLOUDS_3D_RAYMARCH_WORKGROUP_SIZE,
+                    crate::shader::builtin::CLOUDS_3D_RESOLVE_HISTORY_WORKGROUP_SIZE,
+                ],
+            ),
             &[
                 texture_layout(
                     4,
@@ -257,8 +269,9 @@ impl CloudGpu {
             });
             pass.set_pipeline(&self.generate);
             pass.set_bind_group(0, &self.noise_bindings, &[]);
-            let groups = NOISE_SIZE.div_ceil(4);
-            pass.dispatch_workgroups(groups, groups, groups);
+            let [x, y, z] =
+                dispatch::dispatch_workgroups_3d([NOISE_SIZE; 3], CLOUDS_NOISE_3D_WORKGROUP_SIZE);
+            pass.dispatch_workgroups(x, y, z);
         });
     }
 
@@ -266,25 +279,24 @@ impl CloudGpu {
         &mut self,
         gpu: &mut RenderFeature3dPrepare<'_, '_>,
         image: &wgpu::TextureView,
-        residency: Weak<()>,
-        wind: &WorldWind3dView<'_>,
+        residency: GpuAllocationId,
+        wind: &WindField3d,
         uniform: &CloudUniform,
     ) -> Result<(), WgpuRenderError> {
         self.generate_noise(gpu);
-        self.shadow_bindings.retain(|entry| {
-            entry.residency.strong_count() > 0 && entry.wind_residency.strong_count() > 0
-        });
+        self.shadow_bindings
+            .retain(|entry| entry.residency.is_live() && entry.wind_residency.is_live());
         let cached = self.shadow_bindings.iter().position(|entry| {
             entry.image == *image
-                && entry.residency.ptr_eq(&residency)
-                && entry.wind_noise == *wind.noise
-                && entry.wind_residency.ptr_eq(&wind.noise_residency)
+                && entry.residency == residency
+                && entry.wind_noise == wind.noise
+                && entry.wind_residency == wind.noise_residency
         });
         let bindings = if let Some(index) = cached {
             self.shadow_bindings.remove(index)
         } else {
             let group = gpu.device().create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some(CLOUD_SHADOW_LABEL),
+                label: Some(crate::CLOUD_LIGHT_MASK.name),
                 layout: &self.shadow.get_bind_group_layout(0),
                 entries: &[
                     uniform_entry::<CloudUniform>(self.pass.uniform(), 0),
@@ -292,25 +304,34 @@ impl CloudGpu {
                     sampler_entry(5, &self.sampler),
                     texture_entry(10, image),
                     texture_entry(11, &self.weather),
-                    texture_entry(12, wind.noise),
+                    texture_entry(12, &wind.noise),
                 ],
             });
             ShadowBindings {
                 image: image.clone(),
                 residency,
                 wind_noise: wind.noise.clone(),
-                wind_residency: wind.noise_residency.clone(),
+                wind_residency: wind.noise_residency,
                 group,
             }
         };
-        copy_uniform(gpu, CLOUD_SHADOW_LABEL, self.pass.uniform(), uniform)?;
+        copy_uniform(
+            gpu,
+            crate::CLOUD_LIGHT_MASK.name,
+            self.pass.uniform(),
+            uniform,
+        )?;
         let mut pass = gpu.begin_compute_pass(&wgpu::ComputePassDescriptor {
-            label: Some(CLOUD_SHADOW_LABEL),
+            label: Some(crate::CLOUD_LIGHT_MASK.name),
             timestamp_writes: None,
         });
         pass.set_pipeline(&self.shadow);
         pass.set_bind_group(0, &bindings.group, &[]);
-        pass.dispatch_workgroups(SHADOW_SIZE.div_ceil(8), SHADOW_SIZE.div_ceil(8), 1);
+        let [x, y, z] = dispatch::dispatch_workgroups_2d(
+            [SHADOW_SIZE; 2],
+            CLOUDS_3D_PROJECT_SHADOW_WORKGROUP_SIZE,
+        );
+        pass.dispatch_workgroups(x, y, z);
         if self.shadow_bindings.len() == 8 {
             self.shadow_bindings.remove(0);
         }
@@ -333,7 +354,7 @@ struct CloudShadowLights {
 }
 
 impl CloudShadowLights {
-    fn capture(&mut self, world: &World, frame: &RenderFramePacket, enabled: bool) {
+    fn capture(&mut self, world: &World, frames: &[&RenderFramePacket], enabled: bool) {
         self.directions.clear();
         if !enabled {
             return;
@@ -345,9 +366,9 @@ impl CloudShadowLights {
         let Some((_, query)) = &self.query else {
             return;
         };
-        for view in frame
-            .views()
+        for view in frames
             .iter()
+            .flat_map(|frame| frame.views())
             .filter(|view| view.mapping_3d().is_some())
         {
             let mask = world
@@ -401,6 +422,16 @@ pub struct VolumetricCloudsFeature3d {
 }
 
 impl RenderFeature3d for VolumetricCloudsFeature3d {
+    fn descriptor(&self) -> nara_render_3d::FeatureDescriptor {
+        nara_render_3d::FeatureDescriptor {
+            flags: nara_render_3d::FeatureFlags::OPAQUE_DEPTH,
+            shared_writes: &[crate::CLOUD_LIGHT_MASK],
+            ..nara_render_3d::FeatureDescriptor::new(
+                nara_render_3d::RenderFeature3dStage::AfterTransparent,
+            )
+        }
+    }
+
     fn is_active_for_view(&self, _: &ExtractedView) -> bool {
         self.config.is_some()
     }
@@ -413,92 +444,98 @@ impl RenderFeature3d for VolumetricCloudsFeature3d {
             .map(|config| volume_texture(view, config.resolution_scale))
     }
 
-    fn shared_texture_outputs(
+    fn texture_descriptor(
         &self,
         _: &ExtractedView,
-    ) -> Vec<(&'static str, PooledTextureDescriptor)> {
+        _: nara_render_core::gpu::GraphResourceKey,
+    ) -> Option<PooledTextureDescriptor> {
         if self
             .config
             .is_some_and(|clouds| clouds.shadow_strength > 0.0)
         {
-            vec![(
-                CLOUD_SHADOW_LABEL,
-                PooledTextureDescriptor {
-                    usage: wgpu::TextureUsages::STORAGE_BINDING
-                        | wgpu::TextureUsages::TEXTURE_BINDING,
-                    ..PooledTextureDescriptor::target(
-                        SHADOW_EXTENT,
-                        wgpu::TextureFormat::Rgba16Float,
-                    )
-                },
-            )]
+            Some(PooledTextureDescriptor {
+                usage: wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::TEXTURE_BINDING,
+                ..PooledTextureDescriptor::target(SHADOW_EXTENT, wgpu::TextureFormat::Rgba16Float)
+            })
         } else {
-            Vec::new()
+            None
         }
     }
 
-    fn cloud_shadow_projection(&self, view: &ExtractedView) -> Option<CloudShadowProjection> {
-        let clouds = self.config?;
-        if clouds.shadow_strength == 0.0 {
-            return None;
-        }
-        let ViewMapping::ThreeD(mapping) = view.mapping else {
-            return None;
-        };
-        let eye = mapping.clip_to_world_matrix().z_axis;
-        let position = mapping.camera_world_position().or_else(|| {
-            if eye.w != 0.0 {
-                Some(eye.truncate() / eye.w)
-            } else {
-                mapping.ray(Vec2::ZERO).map(|ray| ray.origin())
+    fn publish_view_metadata(
+        &self,
+        view: &ExtractedView,
+        metadata: &mut nara_render_3d::ViewMetadata,
+    ) {
+        let projection = (|| {
+            let clouds = self.config?;
+            if clouds.shadow_strength == 0.0 {
+                return None;
             }
-        })?;
-        let [x, _, z] = self.origin.local_to_world_f64(position);
-        let [offset_x, _, offset_z] = self.origin.accumulated_offset;
-        let texel = f64::from(clouds.shadow_extent) / f64::from(SHADOW_SIZE);
-        let corner = |coordinate: f64, offset| {
-            ((coordinate / texel).round() * texel - offset - f64::from(clouds.shadow_extent) * 0.5)
-                as f32
-        };
-        let origin_xz = Vec2::new(corner(x, offset_x), corner(z, offset_z));
-        Some(CloudShadowProjection {
-            origin_xz,
-            inv_extent: clouds.shadow_extent.recip(),
-            strength: clouds.shadow_strength,
-            // CloudShadowProjection and stock PBR lights both encode direction of travel.
-            light_direction: self
-                .shadow_lights
-                .directions
-                .get(&view.id)
-                .copied()
-                .unwrap_or(Vec3::ZERO),
-        })
+            let ViewMapping::ThreeD(mapping) = view.mapping else {
+                return None;
+            };
+            let eye = mapping.clip_to_world_matrix().z_axis;
+            let position = mapping.camera_world_position().or_else(|| {
+                if eye.w != 0.0 {
+                    Some(eye.truncate() / eye.w)
+                } else {
+                    mapping.ray(Vec2::ZERO).map(|ray| ray.origin())
+                }
+            })?;
+            let [x, _, z] = self.origin.local_to_world_f64(position);
+            let [offset_x, _, offset_z] = self.origin.accumulated_offset;
+            let texel = f64::from(clouds.shadow_extent) / f64::from(SHADOW_SIZE);
+            let corner = |coordinate: f64, offset| {
+                ((coordinate / texel).round() * texel
+                    - offset
+                    - f64::from(clouds.shadow_extent) * 0.5) as f32
+            };
+            let origin_xz = Vec2::new(corner(x, offset_x), corner(z, offset_z));
+            Some(ProjectedLightMask {
+                texture: crate::CLOUD_LIGHT_MASK,
+                origin_xz,
+                inv_extent: clouds.shadow_extent.recip(),
+                strength: clouds.shadow_strength,
+                // ProjectedLightMask and stock PBR lights both encode direction of travel.
+                light_direction: self
+                    .shadow_lights
+                    .directions
+                    .get(&view.id)
+                    .copied()
+                    .unwrap_or(Vec3::ZERO),
+            })
+        })();
+        if let Some(projection) = projection {
+            metadata.insert(projection);
+        }
     }
 
-    fn prepare_shared_textures(
+    fn compute(
         &mut self,
-        view: &RenderFeature3dView<'_>,
+        _frame: &nara_render_3d::ViewFrameContext3d,
         gpu: &mut RenderFeature3dPrepare<'_, '_>,
+        board: &mut nara_render_3d::ViewBlackboard<'_, '_>,
     ) -> Result<(), WgpuRenderError> {
+        let view = board.attachments();
+        let wind_field = board.get::<WindField3d>().expect("view wind field");
+        let light_mask = board.get::<ProjectedLightMask>().copied();
         if let (Some(clouds), Some((image, residency))) =
-            (self.config, gpu.shared_texture(CLOUD_SHADOW_LABEL))
+            (self.config, board.texture(crate::CLOUD_LIGHT_MASK))
         {
-            let mut uniform = CloudUniform::new(clouds, self.elapsed, view, None);
-            if let Some(projection) = view.cloud_shadow {
+            let mut uniform =
+                CloudUniform::new(clouds, self.elapsed, view, None, (wind_field, light_mask));
+            if let Some(projection) = board.get::<nara_render_3d::ProjectedLightMask>().copied() {
                 // The raymarch travels from the receiver toward the selected emitter.
                 uniform.sun_direction = (-projection.light_direction).extend(0.0).to_array();
             }
             let state = self.gpu.get_or_insert_with(|| CloudGpu::new(gpu));
-            state.project_shadow(gpu, image, residency, &view.wind, &uniform)?;
+            state.project_shadow(gpu, image, residency, wind_field, &uniform)?;
         }
         Ok(())
     }
 
-    fn needs_opaque_depth(&self) -> bool {
-        true
-    }
-
-    fn extract(&mut self, world: &World, frame: &RenderFramePacket) {
+    fn extract(&mut self, world: &World, frames: &[&RenderFramePacket]) {
         self.origin = world
             .get_resource::<WorldOriginOffset3d>()
             .copied()
@@ -509,15 +546,15 @@ impl RenderFeature3d for VolumetricCloudsFeature3d {
             .map(|(_, settings)| settings.sanitized())
             .filter(|clouds| clouds.coverage > 0.0 && clouds.density > 0.0);
         self.atmospheres
-            .capture(world, frame, self.config.is_some());
+            .capture(world, frames, self.config.is_some());
         self.shadow_lights.capture(
             world,
-            frame,
+            frames,
             self.config
                 .is_some_and(|clouds| clouds.shadow_strength > 0.0),
         );
         if self.config.is_some() {
-            self.elapsed = virtual_elapsed(world, frame);
+            self.elapsed = virtual_elapsed(world, frames);
         }
         if let Some(state) = &mut self.gpu {
             state.pass.prune_bindings(self.config.is_some());
@@ -532,9 +569,13 @@ impl RenderFeature3d for VolumetricCloudsFeature3d {
 
     fn prepare(
         &mut self,
-        view: &RenderFeature3dView<'_>,
+        _frame: &nara_render_3d::ViewFrameContext3d,
         gpu: &mut RenderFeature3dPrepare<'_, '_>,
+        board: &mut nara_render_3d::ViewBlackboard<'_, '_>,
     ) -> Result<(), WgpuRenderError> {
+        let view = board.attachments();
+        let wind_field = board.get::<WindField3d>().expect("view wind field");
+        let light_mask = board.get::<ProjectedLightMask>().copied();
         if let Some(state) = &mut self.gpu {
             state.pass.clear_draw();
         }
@@ -542,7 +583,13 @@ impl RenderFeature3d for VolumetricCloudsFeature3d {
             return Ok(());
         };
         let extent = volume_extent(view.view, clouds.resolution_scale);
-        let mut uniform = CloudUniform::new(clouds, self.elapsed, view, self.atmospheres.get(view));
+        let mut uniform = CloudUniform::new(
+            clouds,
+            self.elapsed,
+            view,
+            self.atmospheres.get(view),
+            (wind_field, light_mask),
+        );
         let state = self.gpu.get_or_insert_with(|| CloudGpu::new(gpu));
         state.generate_noise(gpu);
         state.pass.prepare(
@@ -555,6 +602,7 @@ impl RenderFeature3d for VolumetricCloudsFeature3d {
                 sampler: &state.sampler,
                 weather: Some(&state.weather),
                 wind_sampler: None,
+                wind_field,
             },
             |valid| {
                 uniform.view = uniform.view.with_history(valid);
@@ -563,10 +611,11 @@ impl RenderFeature3d for VolumetricCloudsFeature3d {
         )
     }
 
-    fn record(
+    fn draw(
         &mut self,
-        _: &RenderFeature3dView<'_>,
+        _frame: &nara_render_3d::ViewFrameContext3d,
         pass: &mut wgpu::RenderPass<'_>,
+        _board: &mut nara_render_3d::ViewBlackboard<'_, '_>,
     ) -> Result<(), WgpuRenderError> {
         if let Some(state) = &self.gpu {
             state.pass.record(pass);

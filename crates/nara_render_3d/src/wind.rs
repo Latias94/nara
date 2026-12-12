@@ -1,7 +1,7 @@
+use nara_render_core::gpu::{GpuAllocation, GpuAllocationId};
 use nara_render_core::gpu::{GpuEpoch, RenderPassContext};
 use nara_render_data::wind3d::{SIZE, texel};
 pub use nara_render_data::{WorldWind3d, WorldWindState3d};
-use std::sync::{Arc, Weak};
 
 pub(crate) fn vertex_wind_phase([x, _, z]: [f64; 3], params: WorldWind3d, time: f32) -> [f32; 4] {
     let advection = params.direction.as_dvec2() * (f64::from(params.speed) * f64::from(time));
@@ -16,21 +16,21 @@ pub(crate) fn vertex_wind_phase([x, _, z]: [f64; 3], params: WorldWind3d, time: 
 
 /// Borrowed global wind field and the residency token for its sampled texture.
 #[derive(Clone, Debug)]
-pub struct WorldWind3dView<'a> {
+pub struct WindField3d {
     pub params: WorldWind3d,
     /// True when the world provides an authored [`WorldWind3d`] component or [`WorldWindState3d`].
     pub authored: bool,
     pub time_seconds: f32,
     /// RGBA8 UNORM channels contain rolling gust, fine gust, and XZ curl.
     /// Use a linear repeat sampler and decode each channel with `value * 2 - 1`.
-    pub noise: &'a wgpu::TextureView,
-    pub noise_residency: Weak<()>,
+    pub noise: wgpu::TextureView,
+    pub noise_residency: GpuAllocationId,
 }
 
 pub(crate) struct WindNoise {
     pub(crate) epoch: GpuEpoch,
     view: wgpu::TextureView,
-    residency: Arc<()>,
+    residency: GpuAllocation,
 }
 
 impl WindNoise {
@@ -58,7 +58,7 @@ impl WindNoise {
         Self {
             epoch: context.epoch,
             view: texture.create_view(&Default::default()),
-            residency: Arc::new(()),
+            residency: GpuAllocation::default(),
         }
     }
 
@@ -67,13 +67,13 @@ impl WindNoise {
         params: WorldWind3d,
         authored: bool,
         time_seconds: f32,
-    ) -> WorldWind3dView<'_> {
-        WorldWind3dView {
+    ) -> WindField3d {
+        WindField3d {
             params,
             authored,
             time_seconds,
-            noise: &self.view,
-            noise_residency: Arc::downgrade(&self.residency),
+            noise: self.view.clone(),
+            noise_residency: self.residency.id(),
         }
     }
 }

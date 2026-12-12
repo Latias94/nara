@@ -3,7 +3,6 @@ use std::{cell::RefCell, collections::HashMap, sync::Arc};
 use nara_app::VirtualTime;
 use nara_render_core::{
     Extent2d, ExtractedView, RenderFramePacket, RenderPresentationStamp, RenderTarget,
-    ViewDimension,
     gpu::{GpuEpoch, RenderPassRegistry, WgpuRenderError},
 };
 
@@ -62,6 +61,8 @@ pub struct SpriteTilePass {
     native: RefCell<Option<NativeScene>>,
     lighting: LightPass2d,
     frame: u64,
+    capture_target: Option<RenderTarget>,
+    captures: HashMap<RenderTarget, TargetCapture>,
     sprites: SpriteBatches,
     auxiliary: GeometryQueue,
     particle_device: ParticleDevice,
@@ -73,8 +74,6 @@ pub struct SpriteTilePass {
     custom_batches: Vec<Vec<usize>>,
     draw_owners: DrawOwners,
     view_lighting: Vec<ViewLighting>,
-    planning: bool,
-    planned_lighting: HashMap<(RenderTarget, RenderPresentationStamp), Vec<ViewLighting>>,
     prepared: Vec<PreparedView>,
     prepared_ready: bool,
     capture_picks: bool,
@@ -85,14 +84,45 @@ pub struct SpriteTilePass {
     pending_picks: HashMap<(RenderTarget, RenderPresentationStamp), PresentedTarget2d>,
 }
 
+#[derive(Default)]
+struct TargetCapture {
+    sprites: SpriteBatches,
+    auxiliary: GeometryQueue,
+    particle_time: VirtualTime,
+    particle_error: Option<WgpuRenderError>,
+    canvas: CanvasViews,
+    custom_batches: Vec<Vec<usize>>,
+    draw_owners: DrawOwners,
+    view_lighting: Vec<ViewLighting>,
+    shadow_extent: Option<Extent2d>,
+}
+
+impl TargetCapture {
+    fn swap(&mut self, pass: &mut SpriteTilePass) {
+        use std::mem::swap;
+
+        swap(&mut self.sprites, &mut pass.sprites);
+        swap(&mut self.auxiliary, &mut pass.auxiliary);
+        swap(&mut self.particle_time, &mut pass.particle_time);
+        swap(&mut self.particle_error, &mut pass.particle_error);
+        swap(&mut self.canvas, &mut pass.canvas);
+        swap(&mut self.custom_batches, &mut pass.custom_batches);
+        swap(&mut self.draw_owners, &mut pass.draw_owners);
+        swap(&mut self.view_lighting, &mut pass.view_lighting);
+        swap(&mut self.shadow_extent, &mut pass.shadow_extent);
+    }
+}
+
 impl SpriteTilePass {
     /// Installs the 2D view renderer and its lighting stage in the host registry.
     pub fn register(registry: &mut RenderPassRegistry) -> Result<(), WgpuRenderError> {
-        registry.register_view_pass(ViewDimension::TwoD, Self::default())
+        registry.register_view_pass(nara_render_core::ViewPipelineId::RENDER_2D, Self::default())
     }
 
     fn clear_capture(&mut self) {
         self.clear_prepared();
+        self.capture_target = None;
+        self.captures.clear();
         self.sprites = SpriteBatches::default();
         self.auxiliary.clear();
         self.canvas.clear();
@@ -100,6 +130,17 @@ impl SpriteTilePass {
         self.draw_owners = DrawOwners::default();
         self.view_lighting.clear();
         self.recorded_picks.clear();
+    }
+
+    fn select_capture(&mut self, target: RenderTarget) {
+        if let Some(previous) = self.capture_target.replace(target)
+            && previous != target
+        {
+            self.clear_prepared();
+            let mut capture = self.captures.remove(&target).unwrap_or_default();
+            capture.swap(self);
+            self.captures.insert(previous, capture);
+        }
     }
 
     fn clear_prepared(&mut self) {

@@ -23,14 +23,27 @@ fn a_missing_or_unwritten_view_mask_has_no_gpu_cost() {
         ) -> Result<(), WgpuRenderError> {
             let descriptor =
                 PooledTextureDescriptor::target(graph.extent(), wgpu::TextureFormat::R8Unorm);
-            let (mask, first) = graph.shared_transient("test.unwritten_mask", descriptor)?;
+            let (mask, first) = graph.shared_transient(
+                "test.unwritten_mask",
+                nara_render_core::gpu::GraphResourceKey::new("test", "unwritten_mask"),
+                descriptor,
+            )?;
             assert!(first);
             assert_eq!(
-                graph.shared_transient("test.unwritten_mask", descriptor)?,
+                graph.shared_transient(
+                    "test.unwritten_mask",
+                    nara_render_core::gpu::GraphResourceKey::new("test", "unwritten_mask"),
+                    descriptor
+                )?,
                 (mask, true)
             );
             let color = graph.next_version(graph.scene_color());
-            graph.add_pass(PassId("test.clear"), 0, &[], &[color]);
+            graph.add_pass(
+                PassId("test.clear"),
+                nara_render_core::gpu::ViewStepId::new("main"),
+                &[],
+                &[color],
+            );
             graph.set_scene_color(color);
             Ok(())
         }
@@ -39,8 +52,8 @@ fn a_missing_or_unwritten_view_mask_has_no_gpu_cost() {
             &mut self,
             context: &mut RenderPassContext<'_>,
             _: &ExtractedView,
-            _: u8,
-            _: GraphPass<'_>,
+            _: nara_render_core::gpu::ViewStepId,
+            _: nara_render_core::gpu::ViewPassResources<'_>,
         ) -> Result<(), WgpuRenderError> {
             context.clear(Color::BLACK);
             Ok(())
@@ -54,7 +67,10 @@ fn a_missing_or_unwritten_view_mask_has_no_gpu_cost() {
     let target = ReadbackTarget::new(&renderer, extent, wgpu::TextureFormat::Rgba8Unorm);
     renderer
         .passes_mut()
-        .register_view_pass(ViewDimension::TwoD, DeclaresMaskOnly)
+        .register_view_pass(
+            nara_render_core::ViewPipelineId::RENDER_2D,
+            DeclaresMaskOnly,
+        )
         .unwrap();
     for label in ["test.unwritten_mask", "test.absent_mask"] {
         renderer
@@ -1197,7 +1213,12 @@ fn raw_image_keeps_independent_channels_when_a_view_requests_hdr() {
                 assert_eq!(graph.format(), wgpu::TextureFormat::Rgba16Float);
             }
             let color = graph.next_version(graph.scene_color());
-            graph.add_pass(PassId("test.raw_channels"), 0, &[], &[color]);
+            graph.add_pass(
+                PassId("test.raw_channels"),
+                nara_render_core::gpu::ViewStepId::new("main"),
+                &[],
+                &[color],
+            );
             graph.set_scene_color(color);
             Ok(())
         }
@@ -1206,8 +1227,8 @@ fn raw_image_keeps_independent_channels_when_a_view_requests_hdr() {
             &mut self,
             context: &mut RenderPassContext<'_>,
             _: &ExtractedView,
-            _: u8,
-            _: GraphPass<'_>,
+            _: nara_render_core::gpu::ViewStepId,
+            _: nara_render_core::gpu::ViewPassResources<'_>,
         ) -> Result<(), WgpuRenderError> {
             let pass = context.begin_color_pass(
                 "test raw channels",
@@ -1230,7 +1251,7 @@ fn raw_image_keeps_independent_channels_when_a_view_requests_hdr() {
     let mut renderer = gpu();
     renderer
         .passes_mut()
-        .register_view_pass(ViewDimension::TwoD, HdrView(false))
+        .register_view_pass(nara_render_core::ViewPipelineId::RENDER_2D, HdrView(false))
         .unwrap();
     let render = |renderer: &mut Renderer, mode| {
         let packet = window
@@ -1256,7 +1277,7 @@ fn raw_image_keeps_independent_channels_when_a_view_requests_hdr() {
     assert_eq!(inherited[1..], [0, 0, 64]);
     renderer
         .passes_mut()
-        .view_pass_mut::<HdrView>(ViewDimension::TwoD)
+        .view_pass_mut::<HdrView>(nara_render_core::ViewPipelineId::RENDER_2D)
         .unwrap()
         .0 = true;
     assert_eq!(

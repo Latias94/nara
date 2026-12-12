@@ -49,8 +49,8 @@ pub(super) struct GpuFogVolume {
 }
 
 impl FogExtraction {
-    pub fn capture(&mut self, world: &World, frame: &RenderFramePacket) {
-        self.surfaces.capture(world, frame);
+    pub fn capture(&mut self, world: &World, frames: &[&RenderFramePacket]) {
+        self.surfaces.capture(world, frames);
         match &mut self.settings {
             Some((id, query)) if *id == world.id() => query.update_archetypes(world),
             slot => *slot = QueryState::try_new(world).map(|query| (world.id(), query)),
@@ -58,7 +58,10 @@ impl FogExtraction {
         self.views
             .retain(|id, _| self.surfaces.view_layers.contains_key(id));
 
-        for view in frame.views() {
+        for (frame, view) in frames
+            .iter()
+            .flat_map(|&frame| frame.views().iter().map(move |view| (frame, view)))
+        {
             let Some(&layers) = self.surfaces.view_layers.get(&view.id) else {
                 continue;
             };

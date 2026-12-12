@@ -2,8 +2,8 @@ use nara_core::{Mat4, Vec3};
 use nara_ecs::{Schedule, World};
 use nara_render_core::{
     Color, Extent2d, ExtractedView, ExtractedViews, RenderFrameSourceGeneration, RenderFrameTarget,
-    RenderImage2d, RenderImagePacket, RenderTarget, RenderViewId, ViewDimension, ViewLoadOp,
-    ViewportRect, build_image_render_frame_packet,
+    RenderImage2d, RenderImagePacket, RenderTarget, RenderViewId, ViewLoadOp, ViewportRect,
+    build_image_render_frame_packet,
     gpu::{GpuContext, RenderInput, Renderer},
     graph::PassId,
 };
@@ -112,7 +112,10 @@ fn completed_capture_releases_faces_and_offscreen_lru_captures_again() {
     let mut renderer = Renderer::new(gpu.clone());
     renderer
         .passes_mut()
-        .register_view_pass(ViewDimension::ThreeD, Gpu3dPass::default())
+        .register_view_pass(
+            nara_render_core::ViewPipelineId::RENDER_3D,
+            Gpu3dPass::default(),
+        )
         .unwrap();
     let extent = Extent2d::new(16, 16).unwrap();
     let image = RenderImagePacket::new(RenderImage2d::allocate_handle().unwrap(), extent).unwrap();
@@ -151,7 +154,7 @@ fn completed_capture_releases_faces_and_offscreen_lru_captures_again() {
     fn cache(renderer: &mut Renderer) -> &mut IblCache {
         &mut renderer
             .passes_mut()
-            .view_pass_mut::<Gpu3dPass>(ViewDimension::ThreeD)
+            .view_pass_mut::<Gpu3dPass>(nara_render_core::ViewPipelineId::RENDER_3D)
             .unwrap()
             .gpu
             .as_mut()

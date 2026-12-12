@@ -31,21 +31,7 @@ use super::{
 pub(super) const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 pub(super) const OUTLINE_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 
-pub(super) use nara_render_core::gpu::RasterPipeline;
-
-pub(super) fn depth_state(
-    format: wgpu::TextureFormat,
-    write: bool,
-    compare: wgpu::CompareFunction,
-) -> wgpu::DepthStencilState {
-    wgpu::DepthStencilState {
-        format,
-        depth_write_enabled: Some(write),
-        depth_compare: Some(compare),
-        stencil: Default::default(),
-        bias: Default::default(),
-    }
-}
+pub(super) use nara_render_core::gpu::{RasterPipeline, depth_state};
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) struct MeshPipeline {
@@ -235,6 +221,7 @@ pub(super) use view::{PbrViewLayoutKey, PbrViewPass};
 pub(super) struct Pipelines {
     device: wgpu::Device,
     pipeline_cache: Option<wgpu::PipelineCache>,
+    pub(super) reflectance_replay: Option<crate::ReflectanceReplay>,
     stock_shaders: [Option<wgpu::ShaderModule>; 2],
     atmospheric_shader: Option<wgpu::ShaderModule>,
     transmission_shaders: [Option<wgpu::ShaderModule>; 2],
@@ -339,6 +326,7 @@ impl Pipelines {
         Self {
             device: device.clone(),
             pipeline_cache,
+            reflectance_replay: None,
             stock_shaders: Default::default(),
             atmospheric_shader: None,
             transmission_shaders: Default::default(),
@@ -504,6 +492,7 @@ impl Pipelines {
                 tier,
                 source,
                 !material.fallback && tier == MaterialLayoutTier::FullPbr,
+                self.reflectance_replay,
             );
             let shader = match replay {
                 Some(replay) => replay.module.clone(),

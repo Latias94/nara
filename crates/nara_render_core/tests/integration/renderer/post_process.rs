@@ -362,7 +362,12 @@ fn install_highlight(renderer: &mut Renderer, color: Color) -> std::rc::Rc<std::
             let previous = graph.scene_color();
             let color = graph.next_version(previous);
             let input = matches!(view.load, ViewLoadOp::Load).then_some(previous);
-            graph.add_pass(PassId("test.highlight"), 0, input.as_slice(), &[color]);
+            graph.add_pass(
+                PassId("test.highlight"),
+                nara_render_core::gpu::ViewStepId::new("main"),
+                input.as_slice(),
+                &[color],
+            );
             graph.set_scene_color(color);
             Ok(())
         }
@@ -371,8 +376,8 @@ fn install_highlight(renderer: &mut Renderer, color: Color) -> std::rc::Rc<std::
             &mut self,
             context: &mut RenderPassContext<'_>,
             view: &ExtractedView,
-            _: u8,
-            _: GraphPass<'_>,
+            _: nara_render_core::gpu::ViewStepId,
+            _: nara_render_core::gpu::ViewPassResources<'_>,
         ) -> Result<(), WgpuRenderError> {
             let color = self.0.get();
             let shader = context
@@ -436,7 +441,10 @@ fn install_highlight(renderer: &mut Renderer, color: Color) -> std::rc::Rc<std::
     let color = Rc::new(Cell::new(color));
     renderer
         .passes_mut()
-        .register_view_pass(ViewDimension::TwoD, Highlight(Rc::clone(&color)))
+        .register_view_pass(
+            nara_render_core::ViewPipelineId::RENDER_2D,
+            Highlight(Rc::clone(&color)),
+        )
         .unwrap();
     color
 }

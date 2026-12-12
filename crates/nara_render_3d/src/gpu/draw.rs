@@ -1,3 +1,6 @@
+use nara_render_core::gpu::mesh_asset::{
+    PooledMesh, index_ranges, mesh_upload, pack_vertices, upload_wireframe_indices,
+};
 use std::ops::Range;
 
 use nara_render_core::gpu::{GpuMesh, RenderPassContext, WgpuRenderError};
@@ -9,8 +12,6 @@ use super::{
     batch::{DrawBatch, DrawLayer},
     custom_bindings::SceneColorViews,
     material::Alpha,
-    mesh::{index_ranges, mesh_upload, pack_vertices, upload_wireframe_indices},
-    mesh_pool::PooledMesh,
     pipeline::{MeshPipeline, PassPipeline, PbrViewLayoutKey},
     shadows,
 };

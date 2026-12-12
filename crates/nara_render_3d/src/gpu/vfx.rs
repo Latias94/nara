@@ -1,9 +1,16 @@
+use nara_render_core::gpu::mesh_asset::{
+    MeshKey, Vertex, index_ranges, mesh_upload, pack_vertices,
+};
 use std::{collections::HashMap, mem::size_of, ops::Range, sync::Arc};
 
+use super::schedule::texture;
 use nara_asset::image::{ImageAsset, ImageContentHash, SamplerDescriptor};
 use nara_render_core::{
     ExtractedView,
-    gpu::{GpuMesh, GpuMeshCache, GraphPass, RenderPassContext, RenderTargetView, WgpuRenderError},
+    gpu::{
+        GpuMesh, GpuMeshCache, RenderPassContext, RenderTargetView, ViewPassResources,
+        WgpuRenderError,
+    },
 };
 use nara_render_data::RenderLayers;
 
@@ -11,7 +18,6 @@ use crate::vfx::{VfxBlendMode, VfxScene, VfxStyle};
 
 use super::{
     fog::ViewFog,
-    mesh::{MeshKey, Vertex, index_ranges, mesh_upload, pack_vertices},
     pipeline::{DEPTH_FORMAT, MeshPipeline},
     validate_viewport,
 };
@@ -62,15 +68,15 @@ impl GpuVfx {
         context: &mut RenderPassContext<'_>,
         scene: &'a VfxScene,
         (view, layers, jitter): (&ExtractedView, RenderLayers, crate::ViewJitter3d),
-        pass: GraphPass<'_>,
+        pass: ViewPassResources<'_>,
         fog: ViewFog,
         frame: u64,
     ) -> Result<Option<VfxDraws<'a>>, WgpuRenderError> {
         if !scene.has_layers(layers) {
             return Ok(None);
         }
-        let color = pass.write(0)?.target;
-        let depth = pass.read(0)?.target;
+        let color = pass.write(texture::COLOR)?.target;
+        let depth = pass.read(texture::DEPTH)?.target;
         let samples = validate_target(view, color, depth)?;
         let uniform = self.view.prepare(scene, (view, layers, jitter), fog)?;
         if self.view.items.is_empty() {

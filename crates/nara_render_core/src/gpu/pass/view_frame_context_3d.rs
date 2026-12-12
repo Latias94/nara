@@ -4,7 +4,7 @@ use crate::{Extent2d, ViewportRect};
 
 /// Camera and scene parameters published by a 3D view for later passes in the same submission.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct View3dMetadata {
+pub struct ViewFrameContext3d {
     /// World-to-clip projection in WGPU's reverse-Z convention.
     pub view_proj: Mat4,
     pub inv_view_proj: Mat4,

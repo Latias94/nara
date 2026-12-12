@@ -81,11 +81,9 @@ pub async fn nara_segmented_start() -> Result<(), wasm_bindgen::JsValue> {
         let jitters = world.resource::<ViewJitters3d>().clone();
         world
             .non_send_mut::<RenderPassRegistry>()
-            .view_pass_mut::<Gpu3dPass>(ViewDimension::ThreeD)
+            .view_pass_mut::<Gpu3dPass>(nara::render_core::ViewPipelineId::RENDER_3D)
             .ok_or("missing 3D renderer")?
-            .register_feature(
-                RenderFeature3dStage::AfterTransparent,
-                ViewWitness { jitters },
+            .register_feature(ViewWitness { jitters },
             );
         app.insert_resource(HdrSettings {
             tone_mapping: ToneMapping::AgX,
@@ -171,15 +169,20 @@ struct ViewWitness {
 }
 
 impl RenderFeature3d for ViewWitness {
-    fn needs_shadow_cascades(&self) -> bool {
-        true
+    fn descriptor(&self) -> nara::render3d::FeatureDescriptor {
+        nara::render3d::FeatureDescriptor {
+            flags: nara::render3d::FeatureFlags::SHADOW_CASCADES,
+            ..nara::render3d::FeatureDescriptor::new(nara::render3d::RenderFeature3dStage::AfterTransparent)
+        }
     }
 
-    fn record(
+    fn draw(
         &mut self,
-        view: &RenderFeature3dView<'_>,
+        _frame: &nara::render3d::ViewFrameContext3d,
         _: &mut wgpu::RenderPass<'_>,
+        board: &mut nara::render3d::ViewBlackboard<'_, '_>,
     ) -> Result<(), WgpuRenderError> {
+        let view = board.attachments();
         let temporal = view.temporal;
         let jitter = self
             .jitters
@@ -187,7 +190,7 @@ impl RenderFeature3d for ViewWitness {
             .ok_or(WgpuRenderError::InvalidTarget("missing jitter sample"))?;
         report_view(
             temporal.frame_index,
-            temporal.history_reset,
+            temporal.reset_geometry,
             &view.camera_position.to_array(),
             &temporal.prev_origin.to_array(),
             &view.raster_relative_world_to_clip.to_cols_array(),

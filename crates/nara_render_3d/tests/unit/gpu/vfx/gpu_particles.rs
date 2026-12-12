@@ -24,82 +24,54 @@ use crate::{
 };
 
 #[test]
-fn particle_driver_prefers_the_image_that_the_primary_window_samples() {
-    use nara_window::{Window, WindowResolution};
-
+fn discarded_particle_driver_releases_its_emitter_for_the_next_target() {
     let mut world = World::new();
-    let main = world.spawn(RenderLayers::DEFAULT.with(2)).id();
-    let image_camera = world.spawn(RenderLayers::DEFAULT).id();
+    let camera = world.spawn_empty().id();
+    let emitter = world.spawn_empty().id();
     let extent = Extent2d::new(64, 64).unwrap();
     let viewport = ViewportRect::from_extent(extent).unwrap();
-    let mapping = Projection3d::default()
-        .view_mapping(Mat4::IDENTITY, viewport)
-        .unwrap()
-        .into();
     let image = RenderImagePacket::new(RenderImage2d::allocate_handle().unwrap(), extent).unwrap();
-    let preferred = RenderViewId::try_acquire().unwrap();
-    let tied = RenderViewId::try_acquire().unwrap();
-    let window_view = RenderViewId::try_acquire().unwrap();
+    let first = RenderTarget::Image(image.image());
+    let second = RenderTarget::Image(RenderImage2d::allocate_handle().unwrap());
     let mut views = ExtractedViews::default();
-    for (id, camera_entity, target, order) in [
-        (window_view, main, RenderTarget::PrimaryWindow, -100),
-        (tied, image_camera, RenderTarget::Image(image.image()), 0),
-        (
-            preferred,
-            image_camera,
-            RenderTarget::Image(image.image()),
-            0,
-        ),
-        (
-            RenderViewId::try_acquire().unwrap(),
-            image_camera,
-            RenderTarget::Image(image.image()),
-            1,
-        ),
-    ] {
-        views.push(ExtractedView {
-            id,
-            camera_entity,
-            target,
-            viewport,
-            mapping,
-            order,
-            load: ViewLoadOp::Clear(Color::BLACK),
-        });
-    }
-    let generation = RenderFrameSourceGeneration::try_acquire().unwrap();
-    let mut builder = RenderFrameBuilder::new(generation, 0, &views);
-    builder.primary_window(Some(WindowId::PRIMARY));
-    builder.add_window(
-        &Window::new("Primary", WindowResolution::new(64, 64)),
-        false,
-    );
-    builder.add_image(image);
-    builder.add_dependency(RenderTargetDependency {
-        producer: image.image(),
-        consumer: RenderTarget::PrimaryWindow,
+    views.push(ExtractedView {
+        id: RenderViewId::try_acquire().unwrap(),
+        camera_entity: camera,
+        target: first,
+        viewport,
+        mapping: Projection3d::default()
+            .view_mapping(Mat4::IDENTITY, viewport)
+            .unwrap()
+            .into(),
+        order: 0,
+        load: ViewLoadOp::Clear(Color::BLACK),
     });
-    let frame = builder.build().unwrap();
-    let plans: Vec<_> = frame.packets().iter().collect();
-    assert_eq!(
-        plans[0].views()[0].target,
-        RenderTarget::Image(image.image())
-    );
-
+    let packet = build_image_render_frame_packet(
+        RenderFrameSourceGeneration::try_acquire().unwrap(),
+        0,
+        &views,
+        image,
+    )
+    .unwrap()
+    .unwrap();
     let mut particles = GpuParticles::default();
-    particles.begin_frame_extraction(&world, &plans, true);
-    for plan in plans {
-        particles.plan_target(&world, plan);
-    }
-    assert_eq!(
-        driver_for(&particles.drivers, RenderLayers::DEFAULT),
-        Some(preferred)
-    );
-    assert_eq!(
-        driver_for(&particles.drivers, RenderLayers::layer(2)),
-        Some(window_view)
-    );
-    assert_eq!(driver_for(&particles.drivers, RenderLayers::layer(3)), None);
+    assert!(claim_simulation(&mut particles.simulations, emitter, first));
+    assert!(!claim_simulation(
+        &mut particles.simulations,
+        emitter,
+        second
+    ));
+    particles.finish_target(&packet, false);
+    assert!(claim_simulation(
+        &mut particles.simulations,
+        emitter,
+        second
+    ));
+    assert!(!claim_simulation(
+        &mut particles.simulations,
+        emitter,
+        second
+    ));
 }
 
 #[test]
@@ -262,7 +234,10 @@ fn gpu_particles_draw_and_bounce_with_off_and_x4_msaa() {
         let mut renderer = Renderer::new(gpu.clone());
         renderer
             .passes_mut()
-            .register_view_pass(ViewDimension::ThreeD, Gpu3dPass::default())
+            .register_view_pass(
+                nara_render_core::ViewPipelineId::RENDER_3D,
+                Gpu3dPass::default(),
+            )
             .unwrap();
         let extent = Extent2d::new(64, 64).unwrap();
         let viewport = ViewportRect::new(0, 0, 64, 64).unwrap();
@@ -314,6 +289,14 @@ fn gpu_particles_draw_and_bounce_with_off_and_x4_msaa() {
                 .render_frame(app.world(), &builder.build().unwrap(), &[])
                 .unwrap();
             let report = output.report;
+            // Retire the frame's staging maps before measuring reuse on the next frame.
+            gpu.device()
+                .poll(wgpu::PollType::Wait {
+                    submission_index: Some(report.submission),
+                    timeout: Some(Duration::from_secs(20)),
+                })
+                .unwrap();
+            gpu.poll().unwrap();
             if (3..8).contains(&frame) {
                 assert_eq!(
                     report.work.created_buffer_calls, 0,
@@ -449,7 +432,10 @@ fn small_cpu_and_gpu_particles_move_and_fade_against_opaque_depth_across_rebases
     let mut renderer = Renderer::new(gpu.clone());
     renderer
         .passes_mut()
-        .register_view_pass(ViewDimension::ThreeD, Gpu3dPass::default())
+        .register_view_pass(
+            nara_render_core::ViewPipelineId::RENDER_3D,
+            Gpu3dPass::default(),
+        )
         .unwrap();
     let extent = Extent2d::new(64, 64).unwrap();
     let viewport = ViewportRect::from_extent(extent).unwrap();

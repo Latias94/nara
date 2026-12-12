@@ -19,15 +19,18 @@ use nara_render_core::{
 
 use nara_core::Color;
 use nara_ecs::World;
-use nara_render_core::gpu::{GraphPass, RenderPass, TextureCache, ViewGraph};
 use nara_render_core::{
-    Extent2d, RenderFramePacket, RenderFrameTarget, ViewDimension,
+    Extent2d, RenderFramePacket, RenderFrameTarget,
     gpu::{
         GpuContext, PooledTextureDescriptor, PostProcessSettings, RenderInput, RenderPassContext,
         RenderPassRegistry, RenderReport, RenderTargetView, Renderer, TextureCacheStats,
         WgpuImageOutput, WgpuNativeWorkStats, WgpuRenderError,
         post_process::{BloomMode, HdrSettings, ToneMapping},
     },
+};
+use nara_render_core::{
+    ViewDimension,
+    gpu::{GraphPass, RenderPass, TextureCache, ViewGraph},
 };
 use std::sync::Arc;
 
@@ -590,10 +593,15 @@ fn view_pass_cannot_replace_scene_color_in_hdr_or_direct_rendering() {
         ) -> Result<(), WgpuRenderError> {
             self.0.lock().unwrap().push(graph.format());
             let replacement = graph.transient(
-                "test.replacement",
+                nara_render_core::gpu::GraphResourceKey::new("test", "replacement"),
                 PooledTextureDescriptor::target(graph.extent(), graph.format()),
             );
-            graph.add_pass(PassId("test.draw"), 0, &[], &[replacement]);
+            graph.add_pass(
+                PassId("test.draw"),
+                nara_render_core::gpu::ViewStepId::new("main"),
+                &[],
+                &[replacement],
+            );
             graph.set_scene_color(replacement);
             Ok(())
         }
@@ -602,8 +610,8 @@ fn view_pass_cannot_replace_scene_color_in_hdr_or_direct_rendering() {
             &mut self,
             _: &mut RenderPassContext<'_>,
             _: &ExtractedView,
-            _: u8,
-            _: GraphPass<'_>,
+            _: nara_render_core::gpu::ViewStepId,
+            _: nara_render_core::gpu::ViewPassResources<'_>,
         ) -> Result<(), WgpuRenderError> {
             panic!("the invalid plan must fail before recording")
         }
@@ -614,7 +622,7 @@ fn view_pass_cannot_replace_scene_color_in_hdr_or_direct_rendering() {
     renderer
         .passes_mut()
         .register_view_pass(
-            ViewDimension::TwoD,
+            nara_render_core::ViewPipelineId::RENDER_2D,
             ReplaceSceneColor(Arc::clone(&seen_formats)),
         )
         .unwrap();
@@ -660,6 +668,136 @@ fn view_pass_cannot_replace_scene_color_in_hdr_or_direct_rendering() {
         vec![format, wgpu::TextureFormat::Rgba16Float]
     );
     assert_eq!(renderer.texture_cache_stats(), TextureCacheStats::default());
+}
+
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+fn stock_and_custom_pipelines_extract_their_views_once_per_target() {
+    use nara_render_core::{
+        RenderFrameSourceGeneration, ViewPipelineId, build_image_render_frame_packet,
+        gpu::{GraphResourceKey, RenderViewPass, ViewPassResources, ViewStepId},
+    };
+
+    const CLEAR: ViewStepId = ViewStepId::new("clear");
+    const CUSTOM: ViewPipelineId = ViewPipelineId::new("test.custom");
+
+    struct CameraPass {
+        id: PassId,
+        camera: Entity,
+        calls: Arc<AtomicUsize>,
+    }
+
+    impl RenderViewPass for CameraPass {
+        fn extract(
+            &mut self,
+            _: &World,
+            frame: &RenderFramePacket,
+            _: &dyn Fn(RenderViewId, &'static str) -> bool,
+        ) {
+            let [view] = frame.views() else {
+                panic!("one view for this pipeline");
+            };
+            assert_eq!(view.camera_entity, self.camera);
+            self.calls.fetch_add(1, Ordering::Relaxed);
+        }
+
+        fn plan(
+            &self,
+            graph: &mut ViewGraph<'_>,
+            view: &ExtractedView,
+        ) -> Result<(), WgpuRenderError> {
+            assert_eq!(view.camera_entity, self.camera);
+            let color = graph.next_version(graph.scene_color());
+            graph.add_pass(self.id, CLEAR, &[], &[color]);
+            graph.set_scene_color(color);
+            Ok(())
+        }
+
+        fn record(
+            &mut self,
+            context: &mut RenderPassContext<'_>,
+            view: &ExtractedView,
+            step: ViewStepId,
+            bindings: ViewPassResources<'_>,
+        ) -> Result<(), WgpuRenderError> {
+            assert_eq!(step, CLEAR);
+            assert_eq!(context.frame.views(), &[*view]);
+            let color = bindings.write(GraphResourceKey::SCENE_COLOR)?.target;
+            drop(nara_render_core::gpu::begin_color_pass(
+                context.encoder,
+                color.view,
+                self.id.0,
+                wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+            ));
+            Ok(())
+        }
+    }
+
+    let mut renderer = gpu();
+    let mut world = World::new();
+    let extent = Extent2d::new(8, 8).unwrap();
+    let image = RenderImagePacket::new(RenderImage2d::allocate_handle().unwrap(), extent).unwrap();
+    let viewport = ViewportRect::from_extent(extent).unwrap();
+    let mut views = ExtractedViews::default();
+    let mut counters = Vec::new();
+    let passes = [PassId("test.stock"), PassId("test.custom")];
+    for (order, (pipeline, id)) in [ViewPipelineId::RENDER_2D, CUSTOM]
+        .into_iter()
+        .zip(passes)
+        .enumerate()
+    {
+        let mut camera = world.spawn_empty();
+        if pipeline == CUSTOM {
+            camera.insert(pipeline);
+        }
+        let camera = camera.id();
+        let calls = Arc::new(AtomicUsize::new(0));
+        renderer
+            .passes_mut()
+            .register_view_pass(
+                pipeline,
+                CameraPass {
+                    id,
+                    camera,
+                    calls: Arc::clone(&calls),
+                },
+            )
+            .unwrap();
+        counters.push(calls);
+        views.push(ExtractedView {
+            id: RenderViewId::try_acquire().unwrap(),
+            camera_entity: camera,
+            target: RenderTarget::Image(image.image()),
+            order: order as i32,
+            viewport,
+            mapping: ViewMapping2d::orthographic(Mat3::IDENTITY, 2.0, viewport)
+                .unwrap()
+                .into(),
+            load: if order == 0 {
+                ViewLoadOp::Clear(Color::BLACK)
+            } else {
+                ViewLoadOp::Load
+            },
+        });
+    }
+    let packet = build_image_render_frame_packet(
+        RenderFrameSourceGeneration::try_acquire().unwrap(),
+        0,
+        &views,
+        image,
+    )
+    .unwrap()
+    .unwrap();
+    let input = RenderInput::capture(&world, packet);
+    let (_, report) = renderer.render_to_image(&world, &input).unwrap();
+    assert_eq!(report.pass_ids(RenderFrameTarget::Image(image)), passes);
+    assert!(
+        counters
+            .iter()
+            .all(|calls| calls.load(Ordering::Relaxed) == 1)
+    );
+    renderer.poll_gpu().unwrap();
+    renderer.check_errors().unwrap();
 }
 
 #[test]
@@ -787,7 +925,7 @@ fn a_rejected_late_overlay_aborts_once_and_discards_view_attachments() {
         ) -> Result<(), WgpuRenderError> {
             let color = graph.next_version(graph.scene_color());
             let depth = graph.transient(
-                "test.depth",
+                nara_render_core::gpu::GraphResourceKey::new("test", "depth"),
                 PooledTextureDescriptor {
                     usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
                     ..PooledTextureDescriptor::target(
@@ -796,7 +934,12 @@ fn a_rejected_late_overlay_aborts_once_and_discards_view_attachments() {
                     )
                 },
             );
-            graph.add_pass(PassId("test.scratch"), 0, &[], &[color, depth]);
+            graph.add_pass(
+                PassId("test.scratch"),
+                nara_render_core::gpu::ViewStepId::new("main"),
+                &[],
+                &[color, depth],
+            );
             graph.set_scene_color(color);
             Ok(())
         }
@@ -805,11 +948,15 @@ fn a_rejected_late_overlay_aborts_once_and_discards_view_attachments() {
             &mut self,
             context: &mut RenderPassContext<'_>,
             _: &ExtractedView,
-            _: u8,
-            pass: GraphPass<'_>,
+            _: nara_render_core::gpu::ViewStepId,
+            pass: nara_render_core::gpu::ViewPassResources<'_>,
         ) -> Result<(), WgpuRenderError> {
             assert_eq!(
-                pass.write(1)?.target.format,
+                pass.write(nara_render_core::gpu::GraphResourceKey::new(
+                    "test", "depth"
+                ))?
+                .target
+                .format,
                 wgpu::TextureFormat::Depth32Float
             );
             context.clear(Color::BLACK);
@@ -850,7 +997,7 @@ fn a_rejected_late_overlay_aborts_once_and_discards_view_attachments() {
     let lifecycle = Rc::new(Lifecycle::default());
     lifecycle.reject.set(true);
     let mut late = RenderPassRegistry::default();
-    late.register_view_pass(ViewDimension::TwoD, ScratchView)
+    late.register_view_pass(nara_render_core::ViewPipelineId::RENDER_2D, ScratchView)
         .unwrap();
     late.register_overlay(PassId("test.late"), Overlay(Rc::clone(&lifecycle)))
         .unwrap();
@@ -885,9 +1032,20 @@ fn oversized_submissions_report_capacity_even_with_an_empty_pool() {
             let descriptor =
                 PooledTextureDescriptor::target(graph.extent(), wgpu::TextureFormat::Rgba16Float);
             let writes: Vec<_> = (0..TextureCache::MAX_ACTIVE)
-                .map(|_| graph.transient("test.over_budget", descriptor))
+                .map(|index| {
+                    graph.transient(
+                        nara_render_core::gpu::GraphResourceKey::new("test", "over_budget")
+                            .indexed(index),
+                        descriptor,
+                    )
+                })
                 .collect();
-            graph.add_pass(PassId("test.over_budget"), 0, &[], &writes);
+            graph.add_pass(
+                PassId("test.over_budget"),
+                nara_render_core::gpu::ViewStepId::new("main"),
+                &[],
+                &writes,
+            );
             Ok(())
         }
 
@@ -895,8 +1053,8 @@ fn oversized_submissions_report_capacity_even_with_an_empty_pool() {
             &mut self,
             _: &mut RenderPassContext<'_>,
             _: &ExtractedView,
-            _: u8,
-            _: GraphPass<'_>,
+            _: nara_render_core::gpu::ViewStepId,
+            _: nara_render_core::gpu::ViewPassResources<'_>,
         ) -> Result<(), WgpuRenderError> {
             Ok(())
         }
@@ -905,7 +1063,7 @@ fn oversized_submissions_report_capacity_even_with_an_empty_pool() {
     let mut renderer = gpu();
     renderer
         .passes_mut()
-        .register_view_pass(ViewDimension::TwoD, ScratchTextures)
+        .register_view_pass(nara_render_core::ViewPipelineId::RENDER_2D, ScratchTextures)
         .unwrap();
     let (_, input, _) = frame(false);
     assert!(matches!(

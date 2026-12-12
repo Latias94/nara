@@ -1,3 +1,5 @@
+use nara_render_core::gpu::mesh_asset::{MeshPool, Vertex, index_ranges};
+use nara_render_core::gpu::{compute_pipeline, dispatch_compute, sampled_texture_layout};
 use std::{borrow::Cow, mem::size_of, num::NonZeroU64};
 
 use crate::shader::builtin::PBR_CULL;
@@ -10,17 +12,16 @@ use nara_render_core::{
 use wgpu::util::DrawIndexedIndirectArgs;
 
 use super::{
-    super::{
-        batch::ViewBatches,
-        mesh::{Vertex, index_ranges},
-        mesh_pool::MeshPool,
-        scene::Scene,
-    },
+    super::{batch::ViewBatches, scene::Scene},
     missing_cull_data,
 };
 
 pub(super) const ARG_STRIDE: u64 = size_of::<DrawIndexedIndirectArgs>() as u64;
-pub(super) const WORKGROUP_SIZE: u32 = 64;
+use crate::shader::builtin::{
+    PBR_CULL_CULL_MAIN_WORKGROUP_SIZE, PBR_CULL_CULL_RECOVER_WORKGROUP_SIZE, dispatch,
+};
+pub(super) const WORKGROUP_SIZE: u32 = PBR_CULL_CULL_MAIN_WORKGROUP_SIZE[0];
+const _: () = assert!(WORKGROUP_SIZE == PBR_CULL_CULL_RECOVER_WORKGROUP_SIZE[0]);
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -393,7 +394,7 @@ impl CullPipeline {
                 storage(2, true, size_of::<DrawTemplate>() as u64),
                 storage(3, false, ARG_STRIDE),
                 storage(4, false, size_of::<u32>() as u64),
-                super::hiz::sampled_texture(
+                sampled_texture_layout(
                     5,
                     wgpu::TextureSampleType::Float { filterable: false },
                     false,
@@ -405,11 +406,10 @@ impl CullPipeline {
             label: Some("nara_3d_culling"),
             source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(PBR_CULL)),
         });
-        let main = super::hiz::compute_pipeline(device, &shader, &layout, "cull_main");
-        let recover = super::hiz::compute_pipeline(device, &shader, &layout, "cull_recover");
-        let compact = super::hiz::compute_pipeline(device, &shader, &layout, "compact_main");
-        let compact_recovered =
-            super::hiz::compute_pipeline(device, &shader, &layout, "compact_recovered");
+        let main = compute_pipeline(device, &shader, &layout, "cull_main");
+        let recover = compute_pipeline(device, &shader, &layout, "cull_recover");
+        let compact = compute_pipeline(device, &shader, &layout, "compact_main");
+        let compact_recovered = compute_pipeline(device, &shader, &layout, "compact_recovered");
         Self {
             layout,
             main,
@@ -435,9 +435,18 @@ impl CullPipeline {
         let max_groups = context.device.limits().max_compute_workgroups_per_dimension;
         let mut dispatch = |pipeline, workgroups: u32| {
             let x = workgroups.min(max_groups);
-            super::hiz::dispatch(context, pipeline, group, x, workgroups.div_ceil(x));
+            dispatch_compute(
+                context.encoder,
+                Some("nara_3d_cull"),
+                pipeline,
+                group,
+                [x, workgroups.div_ceil(x), 1],
+            );
         };
-        dispatch(classify, instances.div_ceil(WORKGROUP_SIZE));
+        dispatch(
+            classify,
+            dispatch::dispatch_workgroups_1d(instances, PBR_CULL_CULL_MAIN_WORKGROUP_SIZE)[0],
+        );
         dispatch(compact, arguments);
         Ok(())
     }

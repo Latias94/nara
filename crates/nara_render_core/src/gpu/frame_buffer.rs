@@ -1,11 +1,9 @@
-use std::{
-    cmp::Reverse,
-    sync::{Arc, Weak},
-};
+use crate::gpu::GpuAllocationId;
+use std::cmp::Reverse;
 
 use super::{
-    GpuContext, GpuEpoch, GpuMap, GpuMapBuffer, GpuSubmission, GpuWorkStatus, WgpuNativeWorkStats,
-    WgpuRenderError, work::GpuBoundary,
+    GpuAllocation, GpuContext, GpuEpoch, GpuMap, GpuMapBuffer, GpuSubmission, GpuWorkStatus,
+    WgpuNativeWorkStats, WgpuRenderError, work::GpuBoundary,
 };
 
 const MAX_SLOTS: usize = 128;
@@ -20,7 +18,7 @@ struct Upload {
     staging: GpuMapBuffer,
     destination: wgpu::Buffer,
     last_used: u64,
-    residency: Option<Arc<()>>,
+    allocation: GpuAllocation,
 }
 
 impl Upload {
@@ -118,7 +116,7 @@ impl FrameRingBuffer {
         label: &'static str,
         usage: wgpu::BufferUsages,
         bytes: &[u8],
-    ) -> Result<(wgpu::Buffer, Weak<()>), WgpuRenderError> {
+    ) -> Result<(wgpu::Buffer, GpuAllocationId), WgpuRenderError> {
         self.begin_frame(context.epoch());
         let device = context.device();
         let length = bytes.len() as u64;
@@ -170,7 +168,7 @@ impl FrameRingBuffer {
                     staging,
                     destination,
                     last_used: 0,
-                    residency: cache.then(|| Arc::new(())),
+                    allocation: GpuAllocation::default(),
                 },
                 cache,
             )
@@ -189,18 +187,14 @@ impl FrameRingBuffer {
         encoder.copy_buffer_to_buffer(slot.staging.buffer(), 0, &slot.destination, 0, length);
         work.issued_buffer_write_calls += 1;
         let destination = slot.destination.clone();
-        let residency = slot
-            .residency
-            .as_ref()
-            .map(Arc::downgrade)
-            .unwrap_or_default();
+        let allocation = slot.allocation.id();
         if cache {
             self.use_counter = self.use_counter.saturating_add(1);
             slot.last_used = self.use_counter;
             self.cached_bytes += slot.bytes();
             self.recording.push(slot);
         }
-        Ok((destination, residency))
+        Ok((destination, allocation))
     }
 
     fn admit(&mut self, bytes: u64) -> bool {

@@ -1,6 +1,7 @@
+use crate::gpu::GpuAllocationId;
 use std::{
     collections::{HashMap, VecDeque},
-    sync::{Arc, Weak},
+    sync::Arc,
 };
 
 use glam::{DVec2, DVec3};
@@ -12,7 +13,7 @@ use crate::{Extent2d, RenderFrameSourceGeneration, RenderTarget, RenderViewId, V
 
 use crate::gpu::{
     FrameRingBuffer, GpuContext, GpuEpoch, GpuImageCache, GpuSubmission, GpuWorkStatus,
-    PooledTextureDescriptor, SamplerCache, TextureCache, TextureLease, View3dMetadata,
+    PooledTextureDescriptor, SamplerCache, TextureCache, TextureLease, ViewFrameContext3d,
     WgpuNativeWorkStats, WgpuRenderError, work::GpuBoundary,
 };
 
@@ -41,8 +42,8 @@ pub struct PersistentTextureKey {
 pub struct PersistentTexturePair<'a> {
     pub prev: Option<&'a wgpu::TextureView>,
     pub current: &'a wgpu::TextureView,
-    pub prev_residency: Option<Weak<()>>,
-    pub current_residency: Weak<()>,
+    pub prev_residency: Option<GpuAllocationId>,
+    pub current_residency: GpuAllocationId,
     pub history_valid: bool,
 }
 
@@ -75,7 +76,10 @@ pub struct ViewTemporalContext {
     pub delta_seconds: f32,
     /// Advances with consecutive view samples, including camera cuts.
     pub frame_index: u32,
-    pub history_reset: bool,
+    /// Previous geometry and camera samples are discontinuous.
+    pub reset_geometry: bool,
+    /// Previous lighting samples are discontinuous. Also set on geometry resets.
+    pub reset_lighting: bool,
     /// Logical destination whose camera and texture history this view uses.
     pub target: RenderTarget,
     /// Renderer-local sequence that advances only when a submission commits.
@@ -131,6 +135,7 @@ pub(super) struct TemporalSample {
     pub(super) camera: ViewTemporalCamera,
     pub(super) world_origin_offset: [f64; 3],
     pub(super) cut: Option<u64>,
+    pub(super) lighting_cut: Option<u64>,
     pub(super) time_seconds: f32,
     pub(super) delta_seconds: f32,
     pub(super) has_clock: bool,
@@ -207,7 +212,7 @@ impl TemporalSample {
             prev
         });
         let previous = previous.as_ref();
-        let history_reset = previous.is_none_or(|prev| {
+        let reset_geometry = previous.is_none_or(|prev| {
             prev.camera.extent != self.camera.extent
                 || prev.camera.viewport != self.camera.viewport
                 || projection_jump
@@ -216,7 +221,7 @@ impl TemporalSample {
                 || prev.camera.forward.dot(self.camera.forward) < 0.5
                 || prev.camera.right.dot(self.camera.right) < 0.5
         });
-        let previous_camera = &previous.filter(|_| !history_reset).unwrap_or(self).camera;
+        let previous_camera = &previous.filter(|_| !reset_geometry).unwrap_or(self).camera;
         let time_seconds = self.time_seconds;
         let delta_seconds = match previous {
             Some(prev) if self.has_clock && prev.has_clock => {
@@ -233,7 +238,11 @@ impl TemporalSample {
             time_seconds,
             delta_seconds,
             frame_index,
-            history_reset,
+            reset_geometry,
+            reset_lighting: reset_geometry
+                || previous.is_some_and(|prev| {
+                    self.lighting_cut.is_some() && self.lighting_cut != prev.lighting_cut
+                }),
             target: self.target,
             submission_sequence: self.submission_sequence,
         }
@@ -246,7 +255,7 @@ pub struct GpuFrameResources {
     pub(super) images: GpuImageCache,
     pub(super) samplers: SamplerCache,
     pub(super) frame: u64,
-    pub(in crate::gpu) view_3d_metadata: HashMap<RenderViewId, View3dMetadata>,
+    pub(in crate::gpu) view_frame_context_3d: HashMap<RenderViewId, ViewFrameContext3d>,
     pub(in crate::gpu) textures: TextureCache,
     persistent_textures: TextureCache,
     transients: Vec<Arc<TextureLease>>,
@@ -266,7 +275,7 @@ impl GpuFrameResources {
             images: GpuImageCache::new(context, "nara_sampled_image", 1024),
             samplers: SamplerCache::new(context.device()),
             frame: 0,
-            view_3d_metadata: HashMap::new(),
+            view_frame_context_3d: HashMap::new(),
             textures: frame_texture_cache(context.adapter().get_info().backend),
             persistent_textures: TextureCache::with_max_active(128),
             transients: Vec::new(),
@@ -284,7 +293,7 @@ impl GpuFrameResources {
 
     pub fn begin_frame(&mut self, epoch: GpuEpoch) {
         self.settle_in_flight_history();
-        self.view_3d_metadata.clear();
+        self.view_frame_context_3d.clear();
         self.view_exposure.clear();
         self.pending_temporal.clear();
         self.pending_persistent.clear();
@@ -334,7 +343,7 @@ impl GpuFrameResources {
         self.pending_temporal.clear();
         self.in_flight_history.clear();
         self.view_exposure.clear();
-        self.view_3d_metadata.clear();
+        self.view_frame_context_3d.clear();
         self.committed_frames = 0;
     }
 
@@ -549,8 +558,8 @@ impl GpuFrameResources {
         Ok(PersistentTexturePair {
             prev: prev.map(|lease| lease.target().view),
             current: current.target().view,
-            prev_residency: prev.map(|lease| lease.weak_residency()),
-            current_residency: current.weak_residency(),
+            prev_residency: prev.map(|lease| lease.allocation_id()),
+            current_residency: current.allocation_id(),
             history_valid: prev.is_some(),
         })
     }
@@ -585,7 +594,7 @@ impl GpuFrameResources {
                     valid.map_or(0, |state| state.context.frame_index.saturating_add(1));
                 let context = sample.context(valid.map(|state| &state.sample), frame_index);
                 let reset_generation = valid
-                    .filter(|_| !context.history_reset)
+                    .filter(|_| !context.reset_geometry)
                     .map_or(sample.submission_sequence, |state| state.reset_generation);
                 TemporalState {
                     sample,

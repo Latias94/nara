@@ -31,9 +31,8 @@ fn target_only_planning_extracts_material_edits_at_the_same_world_tick() {
     let packet = single_target(image, [full_view(image, camera, Mat4::IDENTITY)]);
     let mut pass = Gpu3dPass::default();
 
-    pass.prepare(&world, &packet);
-    pass.begin_frame();
-    pass.prepare(&world, &packet);
+    pass.begin_frame(&world, &[&packet]);
+    pass.extract(&world, &packet, &|_, _| false);
     let alpha = |pass: &Gpu3dPass| {
         let instances = &pass.scene.instances;
         instances.materials.get(instances.draws[0].material).alpha
@@ -45,7 +44,9 @@ fn target_only_planning_extracts_material_edits_at_the_same_world_tick() {
         .entity_mut(entity)
         .insert(unlit(Color::WHITE, MaterialAlphaMode::Mask { cutoff: 0.5 }));
     assert_eq!(world.read_change_tick(), tick);
-    pass.prepare(&world, &packet);
+    pass.finish_frame_extraction(false);
+    pass.begin_frame(&world, &[&packet]);
+    pass.extract(&world, &packet, &|_, _| false);
     assert!(alpha(&pass) == Alpha::Mask);
 }
 
@@ -62,11 +63,19 @@ fn target_only_wrapper_preserves_multi_target_materials_and_lods() {
     struct TargetOnlyWrapper(Gpu3dPass);
 
     impl RenderViewPass for TargetOnlyWrapper {
-        fn begin_frame(&mut self) {
-            self.0.begin_frame();
+        fn begin_frame(&mut self, world: &World, frames: &[&RenderFramePacket]) {
+            self.0.begin_frame(world, frames);
         }
-        fn prepare(&mut self, world: &World, frame: &RenderFramePacket) {
-            self.0.prepare(world, frame);
+        fn begin_target(&mut self, target: nara_render_core::RenderFrameTarget) {
+            self.0.begin_target(target);
+        }
+        fn extract(
+            &mut self,
+            world: &World,
+            frame: &RenderFramePacket,
+            has_consumer: &dyn Fn(nara_render_core::RenderViewId, &'static str) -> bool,
+        ) {
+            self.0.extract(world, frame, has_consumer);
         }
         fn requires_linear_scene(&self) -> bool {
             self.0.requires_linear_scene()
@@ -82,8 +91,8 @@ fn target_only_wrapper_preserves_multi_target_materials_and_lods() {
             &mut self,
             context: &mut RenderPassContext<'_>,
             view: &ExtractedView,
-            step: u8,
-            pass: GraphPass<'_>,
+            step: nara_render_core::gpu::ViewStepId,
+            pass: nara_render_core::gpu::ViewPassResources<'_>,
         ) -> Result<(), WgpuRenderError> {
             self.0.record(context, view, step, pass)
         }
@@ -202,7 +211,7 @@ fn target_only_wrapper_preserves_multi_target_materials_and_lods() {
     renderer
         .passes_mut()
         .register_view_pass(
-            ViewDimension::ThreeD,
+            nara_render_core::ViewPipelineId::RENDER_3D,
             TargetOnlyWrapper(Gpu3dPass::default()),
         )
         .unwrap();

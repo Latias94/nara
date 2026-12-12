@@ -1,8 +1,7 @@
 use std::{cell::RefCell, collections::HashMap, task::Waker};
 
 use crate::{
-    BaseColorRenderImage, MsaaSamples, RenderFeature3d, RenderFeature3dStage, RenderFeature3dView,
-    ViewJitters3d,
+    BaseColorRenderImage, MsaaSamples, RenderFeature3d, RenderFeature3dView, ViewJitters3d,
     vfx::{Billboard3d, ParticleEmitter3d, Trail3d, VfxScene},
 };
 use nara_asset::AssetProductRef;
@@ -18,7 +17,7 @@ use nara_render_core::{
     Extent2d, ExtractedView, RenderTarget, RenderViewId, ViewLoadOp, ViewportRect,
     gpu::{
         GpuContext, GpuEpoch, GpuMeshCache, PersistentPipelineCache, WgpuRenderError,
-        begin_raster_pass, depth_attachment, premultiplied_clear_color,
+        begin_depth_pass_with_load, premultiplied_clear_color, set_viewport,
     },
 };
 use nara_scene::spatial::GlobalTransform3d;
@@ -44,11 +43,8 @@ mod lightmap;
 mod local_shadows;
 mod lod;
 mod material;
-mod mesh;
-mod mesh_pool;
 mod morph;
 mod motion;
-mod msaa;
 mod pipeline;
 
 pub(crate) mod presentation;
@@ -60,6 +56,7 @@ mod readback;
 mod record;
 mod reflectance;
 mod reflections;
+pub use reflectance::ReflectanceReplay;
 mod scene;
 mod schedule;
 mod shadow_pass;
@@ -80,9 +77,8 @@ use ibl::IblCache;
 use lightmap::{LightmapCache, LightmapViews};
 use lod::LodViews;
 use material::ImageBindings;
-use mesh::{MeshKey, Vertex};
-use mesh_pool::MeshPool;
-use msaa::MsaaPipelines;
+use nara_render_core::gpu::MsaaPipelines;
+use nara_render_core::gpu::mesh_asset::{MeshKey, MeshPool, Vertex};
 use pipeline::{DEPTH_FORMAT, MaterialRequests, Pipelines};
 pub use pipeline::{PsoPrewarmReport, PsoPrewarmTarget};
 use pso_delivery::StartupPrewarm;
@@ -139,9 +135,6 @@ pub struct Gpu3dPass {
     wind_authored: bool,
     wind_noise: Option<crate::wind::WindNoise>,
     extraction_started: bool,
-    batch_extracted: bool,
-    fallback_planning_target: Option<RenderTarget>,
-    fallback_material_requests: HashMap<RenderTarget, MaterialRequests>,
     frame_images: CachedQuery<(EntityRef<'static>, &'static BaseColorRenderImage)>,
     lod_views: LodViews,
     lightmap_views: RefCell<LightmapViews>,
@@ -171,7 +164,7 @@ pub struct Gpu3dPass {
     normal_views: Vec<RenderViewId>,
     shadow_texture_limit: Option<u32>,
     active_features_for_target: bool,
-    features_extracted_for_submission: bool,
+    reflectance_replay: Option<ReflectanceReplay>,
     startup_prewarm: Option<StartupPrewarm>,
     redraw_waker: Option<Waker>,
     features: [Vec<Box<dyn RenderFeature3d>>; 4],
@@ -334,15 +327,24 @@ impl Gpu3dPass {
                 .cloned();
             let mut gpu = DeviceData::new(context, cache);
             gpu.pipelines.redraw_waker = waker.or_else(|| gpu.context_waker.clone());
+            gpu.pipelines.reflectance_replay = self.reflectance_replay;
             gpu
         })
+    }
+
+    /// Installs the material replay supplied by a screen-space reflections effect.
+    pub fn set_reflectance_replay(&mut self, replay: ReflectanceReplay) {
+        if self.reflectance_replay != Some(replay) {
+            self.reflectance_replay = Some(replay);
+            self.gpu = None;
+        }
     }
 
     /// Adds a feature in registration order within its stage, for every 3D view.
     /// In an app plugin, access the 3D pass through `RenderPassRegistry::view_pass_mut`
     /// after `Render3dPlugin` registers it. A custom host can configure its pass before registration.
-    pub fn register_feature(&mut self, stage: RenderFeature3dStage, feature: impl RenderFeature3d) {
-        self.features[stage as usize].push(Box::new(feature));
+    pub fn register_feature(&mut self, feature: impl RenderFeature3d) {
+        self.features[feature.descriptor().stage as usize].push(Box::new(feature));
     }
 
     fn feature_stages(&self) -> [&[Box<dyn RenderFeature3d>]; 4] {
@@ -444,24 +446,15 @@ impl DeviceData {
 
 #[derive(Clone, Copy)]
 pub(super) struct FeatureViewBase<'a> {
-    wind: (crate::WorldWind3d, bool, f32, &'a crate::wind::WindNoise),
-    cloud_shadow: Option<crate::CloudShadowProjection>,
-    shared: &'a [crate::render_feature::SharedTexture<'a>],
-    froxel_range: [f32; 4],
     view: &'a ExtractedView,
-    view_proj: nara_core::Mat4,
-    inv_view_proj: nara_core::Mat4,
-    camera_position: nara_core::Vec3,
+    frame_context: &'a nara_render_core::gpu::ViewFrameContext3d,
     camera: scene::Camera,
     raster_relative_world_to_clip: nara_core::Mat4,
     prev_raster_relative_world_to_clip: nara_core::Mat4,
-    attachment_extent: Extent2d,
-    scene_color_bounds: nara_core::Vec4,
     samples: MsaaSamples,
     lighting: crate::RenderFeature3dLighting,
     fog_uniform: [[f32; 4]; 5],
     active_cascades: Option<&'a shadows::Cascades>,
-    temporal: nara_render_core::gpu::ViewTemporalContext,
 }
 
 impl<'a> FeatureViewBase<'a> {
@@ -477,14 +470,9 @@ impl<'a> FeatureViewBase<'a> {
     {
         RenderFeature3dView {
             view: self.view,
-            view_proj: self.view_proj,
-            inv_view_proj: self.inv_view_proj,
+            viewport: self.view.viewport,
             raster_relative_world_to_clip: self.raster_relative_world_to_clip,
             prev_raster_relative_world_to_clip: self.prev_raster_relative_world_to_clip,
-            camera_position: self.camera_position,
-            viewport: self.view.viewport,
-            attachment_extent: self.attachment_extent,
-            scene_color_bounds: self.scene_color_bounds,
             color_format: format,
             depth_format: DEPTH_FORMAT,
             sample_count: self.samples.count(),
@@ -492,16 +480,12 @@ impl<'a> FeatureViewBase<'a> {
             opaque_depth,
             raster_depth: None,
             raster_depth_residency: None,
-            froxel_range: self.froxel_range,
             shadow_cascades: shadow_map
                 .zip(self.active_cascades)
                 .map(|(map, cascades)| cascades.to_feature_cascades(map, self.camera)),
             scene_lighting_group: None,
             light_cookies: None,
             lighting: self.lighting,
-            wind: self.wind.3.view(self.wind.0, self.wind.1, self.wind.2),
-            cloud_shadow: self.cloud_shadow,
-            shared: self.shared,
             opaque_scene_color_residency: None,
             opaque_depth_residency: None,
             shadow_cascades_residency: None,
@@ -509,7 +493,7 @@ impl<'a> FeatureViewBase<'a> {
             fog_uniform: self.fog_uniform,
             eye: self.camera.eye,
             forward: self.camera.forward,
-            temporal: self.temporal,
+            frame: self.frame_context,
         }
     }
 }
@@ -553,29 +537,23 @@ impl<'a> ViewRecord<'a> {
 
 type FeatureSlice<'a> = &'a mut [Box<dyn RenderFeature3d>];
 
-fn dispatch_compute(
-    encoder: &mut wgpu::CommandEncoder,
-    label: Option<&str>,
-    pipeline: &wgpu::ComputePipeline,
-    group: &wgpu::BindGroup,
-    [width, height, depth]: [u32; 3],
-) {
-    let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-        label,
-        timestamp_writes: None,
-    });
-    pass.set_pipeline(pipeline);
-    pass.set_bind_group(0, group, &[]);
-    pass.dispatch_workgroups(width, height, depth);
-}
-
 fn feature_csm_requested(stages: [&[Box<dyn RenderFeature3d>]; 4], view: &ExtractedView) -> bool {
     stages.into_iter().enumerate().any(|(stage, features)| {
         features.iter().any(|feature| {
             feature.is_active_for_view(view)
-                && (feature.needs_shadow_cascades()
-                    || feature.requires_shadow_cascades()
-                    || (stage != 0 && feature.needs_scene_lighting()))
+                && (feature
+                    .descriptor()
+                    .flags
+                    .contains(crate::FeatureFlags::SHADOW_CASCADES)
+                    || feature
+                        .descriptor()
+                        .flags
+                        .contains(crate::FeatureFlags::REQUIRE_SHADOW_CASCADES)
+                    || (stage != 0
+                        && feature
+                            .descriptor()
+                            .flags
+                            .contains(crate::FeatureFlags::SCENE_LIGHTING)))
         })
     })
 }
@@ -589,43 +567,12 @@ fn color_load(load: ViewLoadOp) -> wgpu::LoadOp<wgpu::Color> {
     }
 }
 
-fn set_viewport(pass: &mut wgpu::RenderPass<'_>, viewport: ViewportRect) {
-    pass.set_viewport(
-        viewport.physical_x as f32,
-        viewport.physical_y as f32,
-        viewport.physical_width as f32,
-        viewport.physical_height as f32,
-        0.0,
-        1.0,
-    );
-    pass.set_scissor_rect(
-        viewport.physical_x,
-        viewport.physical_y,
-        viewport.physical_width,
-        viewport.physical_height,
-    );
-}
-
 fn begin_depth_pass<'a>(
     encoder: &'a mut wgpu::CommandEncoder,
     label: &str,
     depth: &wgpu::TextureView,
 ) -> wgpu::RenderPass<'a> {
     begin_depth_pass_with_load(encoder, label, depth, wgpu::LoadOp::Clear(0.0))
-}
-
-fn begin_depth_pass_with_load<'a>(
-    encoder: &'a mut wgpu::CommandEncoder,
-    label: &str,
-    depth: &wgpu::TextureView,
-    load: wgpu::LoadOp<f32>,
-) -> wgpu::RenderPass<'a> {
-    begin_raster_pass(
-        encoder,
-        label,
-        &[],
-        Some(depth_attachment(depth, Some(load), wgpu::StoreOp::Store)),
-    )
 }
 
 #[cfg(test)]

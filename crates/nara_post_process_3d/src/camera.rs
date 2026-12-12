@@ -7,7 +7,9 @@ use nara_render_data::{DepthOfFieldSettings, MotionBlurSettings, SsrSettings, Ta
 
 use nara_render_core::{
     Extent2d, RenderFramePacket, RenderViewId, ViewDimension,
-    gpu::{GraphPass, PooledTextureDescriptor, RenderPassContext, View3dMetadata, WgpuRenderError},
+    gpu::{
+        GraphPass, PooledTextureDescriptor, RenderPassContext, ViewFrameContext3d, WgpuRenderError,
+    },
 };
 
 use kernel::{CameraUniform, Kernel, NativeKernel};
@@ -58,9 +60,12 @@ impl<S: Component + Copy, const N: usize> ViewEffect<S, N> {
             }));
     }
 
-    fn view(&self, context: &RenderPassContext<'_>) -> Option<(RenderViewId, S, View3dMetadata)> {
+    fn view(
+        &self,
+        context: &RenderPassContext<'_>,
+    ) -> Option<(RenderViewId, S, ViewFrameContext3d)> {
         let id = context.active_view_id()?;
-        let metadata = *context.view_3d_metadata(id)?;
+        let metadata = *context.view_frame_context_3d(id)?;
         let (_, settings) = self.settings.iter().find(|entry| entry.0 == id)?;
         Some((id, *settings, metadata))
     }
@@ -129,7 +134,7 @@ impl TaaPass {
         graph: GraphPass<'_>,
         id: RenderViewId,
         settings: TaaSettings,
-        view: View3dMetadata,
+        view: ViewFrameContext3d,
     ) -> Result<(), WgpuRenderError> {
         let viewport = view.viewport;
         let extent = Extent2d {
@@ -145,11 +150,10 @@ impl TaaPass {
                 id,
                 "nara.taa.color",
                 descriptor,
-                view.temporal.history_reset,
+                view.temporal.reset_lighting,
             )?;
             (pair.current.clone(), pair.prev.cloned(), pair.history_valid)
         };
-        let valid = valid && !view.temporal.history_reset;
         let [dx, dy] = view.jitter_pixels.to_array();
         let uniform = CameraUniform::new(
             view,
@@ -208,11 +212,11 @@ impl MotionBlurPass {
         graph: GraphPass<'_>,
         _id: RenderViewId,
         settings: MotionBlurSettings,
-        view: View3dMetadata,
+        view: ViewFrameContext3d,
     ) -> Result<(), WgpuRenderError> {
         let shutter = bounded(settings.shutter_scale, 0.0, 4.0);
         let radius = bounded(settings.max_blur_px, 0.0, 64.0);
-        if view.temporal.history_reset || shutter == 0.0 || radius < 0.5 {
+        if view.temporal.reset_geometry || shutter == 0.0 || radius < 0.5 {
             // The graph already seeded the view output from the input color.
             return Ok(());
         }
@@ -268,7 +272,7 @@ impl DepthOfFieldPass {
         graph: GraphPass<'_>,
         _id: RenderViewId,
         settings: DepthOfFieldSettings,
-        view: View3dMetadata,
+        view: ViewFrameContext3d,
     ) -> Result<(), WgpuRenderError> {
         let radius = bounded(settings.max_blur_px, 0.0, 48.0);
         if radius < 0.5 {
@@ -305,7 +309,7 @@ impl SsrPass {
         graph: GraphPass<'_>,
         _id: RenderViewId,
         settings: SsrSettings,
-        view: View3dMetadata,
+        view: ViewFrameContext3d,
     ) -> Result<(), WgpuRenderError> {
         let cutoff = bounded(settings.roughness_cutoff, 0.0, 1.0);
         let intensity = bounded(settings.intensity, 0.0, 8.0);

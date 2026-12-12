@@ -7,14 +7,15 @@ use crate::gpu::{
 
 pub(super) fn plan_motion(
     graph: &mut ViewGraph<'_>,
-    depth: Option<(ResourceId, MsaaSamples)>,
-    scene_color: Option<ResourceId>,
+    depth: Option<(GraphTextureHandle, MsaaSamples)>,
+    scene_color: Option<GraphTextureHandle>,
     preserves_outside: bool,
 ) -> Result<(), WgpuRenderError> {
     let descriptor = PooledTextureDescriptor::target(graph.extent(), motion::FORMAT);
     let (velocity, prior) = plan_attachment(
         graph,
         Render3dShared::VELOCITY_LABEL,
+        texture::VELOCITY,
         descriptor,
         true,
         preserves_outside,
@@ -32,7 +33,7 @@ pub(super) fn plan_motion(
     reads.extend(scene_color);
     if samples == MsaaSamples::X4 {
         let multisampled = graph.transient(
-            "3d.velocity_samples",
+            texture::VELOCITY_SAMPLES,
             PooledTextureDescriptor {
                 sample_count: samples.count(),
                 usage: wgpu::TextureUsages::RENDER_ATTACHMENT
@@ -44,9 +45,13 @@ pub(super) fn plan_motion(
             PassId("3d.velocity_samples"),
             MOTION,
             &reads,
-            &[multisampled],
+            &[multisampled.with_key(texture::VELOCITY)],
         );
-        let reads = [multisampled, depth, prior.unwrap_or(depth)];
+        let reads = [
+            multisampled,
+            depth,
+            prior.unwrap_or(depth).with_key(texture::PREVIOUS_VELOCITY),
+        ];
         graph.add_pass(
             PassId(Render3dShared::VELOCITY_LABEL),
             MOTION_RESOLVE,
@@ -71,10 +76,11 @@ pub(super) fn plan_depth(
     sampled: bool,
     shared: bool,
     load: bool,
-) -> Result<ResourceId, WgpuRenderError> {
+) -> Result<GraphTextureHandle, WgpuRenderError> {
     let (depth, prior) = plan_attachment(
         graph,
         Render3dShared::DEPTH_LABEL,
+        texture::DEPTH,
         depth_descriptor(graph.extent(), samples, sampled),
         shared,
         load,
@@ -90,11 +96,11 @@ pub(super) fn plan_depth(
 
 pub(super) fn plan_depth_resolve(
     graph: &mut ViewGraph<'_>,
-    depth: ResourceId,
+    depth: GraphTextureHandle,
     sampled: bool,
     shared: bool,
     load: bool,
-) -> Result<ResourceId, WgpuRenderError> {
+) -> Result<GraphTextureHandle, WgpuRenderError> {
     let (resolved, prior) = plan_attachment(
         graph,
         if shared {
@@ -102,11 +108,17 @@ pub(super) fn plan_depth_resolve(
         } else {
             "3d.view_depth"
         },
+        texture::DEPTH,
         depth_descriptor(graph.extent(), MsaaSamples::Off, sampled),
         shared,
         load,
     )?;
-    let reads = [depth, prior.unwrap_or(depth)];
+    let reads = [
+        depth,
+        prior
+            .unwrap_or(depth)
+            .with_key(GraphResourceKey::new("nara.3d", "previous_depth")),
+    ];
     graph.add_pass(
         PassId("3d.depth_resolve"),
         if prior.is_some() {
@@ -122,12 +134,13 @@ pub(super) fn plan_depth_resolve(
 
 pub(super) fn plan_normals(
     graph: &mut ViewGraph<'_>,
-    depth: ResourceId,
+    depth: GraphTextureHandle,
     load: bool,
-) -> Result<ResourceId, WgpuRenderError> {
+) -> Result<GraphTextureHandle, WgpuRenderError> {
     let (normals, prior) = plan_attachment(
         graph,
         Render3dShared::NORMAL_LABEL,
+        texture::NORMAL,
         gtao::normal_descriptor(graph.extent()),
         true,
         load,
@@ -145,16 +158,16 @@ pub(super) fn plan_normals(
 
 pub(super) fn plan_shading_normals(
     graph: &mut ViewGraph<'_>,
-    depth: ResourceId,
-    normals: ResourceId,
+    depth: GraphTextureHandle,
+    normals: GraphTextureHandle,
     samples: MsaaSamples,
-    mut reads: Vec<ResourceId>,
+    mut reads: Vec<GraphTextureHandle>,
 ) {
     let shaded = graph.next_version(normals);
     if samples == MsaaSamples::X4 {
-        let mut descriptor = msaa::color_descriptor(graph.extent(), reflectance::FORMAT);
+        let mut descriptor = multisampled_color_descriptor(graph.extent(), reflectance::FORMAT, 4);
         descriptor.usage |= wgpu::TextureUsages::TEXTURE_BINDING;
-        let multisampled = graph.transient("3d.shading_normal_samples", descriptor);
+        let multisampled = graph.transient(texture::NORMAL, descriptor);
         graph.add_pass(
             PassId("3d.shading_normals"),
             SHADING_NORMALS,
@@ -164,7 +177,11 @@ pub(super) fn plan_shading_normals(
         graph.add_pass(
             PassId("3d.shading_normals_resolve"),
             SHADING_NORMALS_RESOLVE,
-            &[depth, multisampled, normals],
+            &[
+                depth,
+                multisampled,
+                normals.with_key(GraphResourceKey::new("nara.3d", "previous_normals")),
+            ],
             &[shaded],
         );
     } else {
@@ -180,23 +197,30 @@ pub(super) fn plan_shading_normals(
 
 pub(super) fn plan_reflectance(
     graph: &mut ViewGraph<'_>,
-    depth: ResourceId,
+    depth: GraphTextureHandle,
     samples: MsaaSamples,
-    reads: impl Iterator<Item = ResourceId>,
+    reads: impl Iterator<Item = GraphTextureHandle>,
 ) -> Result<(), WgpuRenderError> {
     let labels = [
         Render3dShared::SSR_SURFACE_LABEL,
         Render3dShared::SSR_F0_LABEL,
         Render3dShared::SSR_ENVIRONMENT_LABEL,
     ];
+    let keys = [
+        texture::SSR_SURFACE,
+        texture::SSR_F0,
+        texture::SSR_ENVIRONMENT,
+    ];
     let reads: Vec<_> = reads.collect();
     let extent = graph.extent();
     let targets = labels
         .into_iter()
-        .map(|label| {
+        .zip(keys)
+        .map(|(label, key)| {
             plan_attachment(
                 graph,
                 label,
+                key,
                 PooledTextureDescriptor::target(extent, reflectance::FORMAT),
                 true,
                 false,
@@ -205,9 +229,9 @@ pub(super) fn plan_reflectance(
         })
         .collect::<Result<Vec<_>, _>>()?;
     if samples == MsaaSamples::X4 {
-        let mut descriptor = msaa::color_descriptor(extent, reflectance::FORMAT);
+        let mut descriptor = multisampled_color_descriptor(extent, reflectance::FORMAT, 4);
         descriptor.usage |= wgpu::TextureUsages::TEXTURE_BINDING;
-        let multisampled = labels.map(|label| graph.transient(label, descriptor));
+        let multisampled = keys.map(|key| graph.transient(key, descriptor));
         graph.add_pass(PassId("3d.reflectance"), REFLECTANCE, &reads, &multisampled);
         let [surface, f0, environment] = multisampled;
         graph.add_pass(
@@ -225,14 +249,15 @@ pub(super) fn plan_reflectance(
 pub(super) fn plan_attachment(
     graph: &mut ViewGraph<'_>,
     label: &'static str,
+    key: GraphResourceKey,
     descriptor: PooledTextureDescriptor,
     shared: bool,
     load: bool,
-) -> Result<(ResourceId, Option<ResourceId>), WgpuRenderError> {
+) -> Result<(GraphTextureHandle, Option<GraphTextureHandle>), WgpuRenderError> {
     if !shared {
-        return Ok((graph.transient(label, descriptor), None));
+        return Ok((graph.transient(key, descriptor), None));
     }
-    let (prior, first) = graph.shared_transient(label, descriptor)?;
+    let (prior, first) = graph.shared_transient(label, key, descriptor)?;
     if first {
         Ok((prior, None))
     } else {
@@ -242,14 +267,15 @@ pub(super) fn plan_attachment(
 
 pub(super) fn plan_outline(
     graph: &mut ViewGraph<'_>,
-    depth: Option<ResourceId>,
-    scene_color: Option<ResourceId>,
+    depth: Option<GraphTextureHandle>,
+    scene_color: Option<GraphTextureHandle>,
     multisampled: bool,
     replace: bool,
 ) -> Result<(), WgpuRenderError> {
     let extent = graph.extent();
     let (mut prior, first) = graph.shared_transient(
         Outline3d::MASK_LABEL,
+        texture::OUTLINE,
         PooledTextureDescriptor::target(extent, OUTLINE_FORMAT),
     )?;
     if replace {
@@ -272,8 +298,8 @@ pub(super) fn plan_outline(
     };
     let (color, loaded) = if multisampled {
         let scratch = graph.transient(
-            "3d.outline_msaa",
-            msaa::color_descriptor(extent, OUTLINE_FORMAT),
+            texture::OUTLINE,
+            multisampled_color_descriptor(extent, OUTLINE_FORMAT, 4),
         );
         if first {
             (scratch, scratch)
@@ -283,8 +309,8 @@ pub(super) fn plan_outline(
             graph.add_pass(
                 PassId("3d.outline_msaa_seed"),
                 MSAA_SEED,
-                &[prior],
-                &[scratch],
+                &[prior.with_key(texture::COPY_SOURCE)],
+                &[scratch.with_key(texture::COPY_DESTINATION)],
             );
             (graph.next_version(scratch), scratch)
         }
@@ -301,7 +327,10 @@ pub(super) fn plan_outline(
         PassId(Outline3d::MASK_LABEL),
         if first { OUTLINE_FIRST } else { OUTLINE_NEXT },
         &reads[..read_count],
-        &[color, mask][..1 + usize::from(multisampled)],
+        &[
+            color.with_key(texture::COLOR),
+            mask.with_key(texture::RESOLVE_COLOR),
+        ][..1 + usize::from(multisampled)],
     );
     Ok(())
 }
@@ -328,14 +357,12 @@ pub(super) const fn depth_descriptor(
 }
 
 pub(in crate::gpu) fn has_decals(
-    renderer: &Gpu3dPass,
+    decals: &crate::gpu::decals::DecalScene,
     batches: &ViewBatches,
     after_opaque: bool,
 ) -> bool {
     batches.has_decal_receivers(after_opaque)
-        && renderer
-            .decal_scene
-            .has_for_view(batches.layers, &batches.frustum)
+        && decals.has_for_view(batches.layers, &batches.frustum)
 }
 
 pub(in crate::gpu) fn needs_gtao(

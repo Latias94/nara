@@ -1,6 +1,7 @@
 use nara_render_core::{RenderFramePacket, RenderImage2d, gpu::RenderViewPass};
 
 use super::*;
+use crate::RenderFeature3dStage;
 
 #[test]
 fn cached_query_matches_new_archetypes_and_switches_worlds() {
@@ -69,23 +70,25 @@ fn image_capture_cache_restores_targets_in_dependency_order() {
 
     let (consumer, consumer_id) = frame();
     let (producer, producer_id) = frame();
-    let mut cache = TargetCaptures::default();
-    let mut scene = Scene::default();
-    let mut draws = ViewDraws::default();
+    let mut pass = Gpu3dPass::default();
     let world = World::new();
     for frame in [&consumer, &producer] {
-        assert!(!cache.select(frame, false, &mut scene.target, &mut draws));
-        scene.capture(&world, frame, false, &LodViews::default());
-        draws.prepare(&scene, frame, None);
+        let (index, reused) = pass.target_captures.capture_index(frame, false);
+        assert!(!reused);
+        pass.select_capture(index);
+        pass.scene
+            .capture(&world, frame, false, &LodViews::default());
+        pass.draws.prepare(&pass.scene, frame, None);
     }
     for (frame, id) in [(producer, producer_id), (consumer.clone(), consumer_id)] {
-        assert!(cache.select(&frame, false, &mut scene.target, &mut draws));
-        assert_eq!(scene.view_order, [id]);
-        assert!(draws.view(id).is_ok());
+        assert!(pass.target_captures.capture_index(&frame, false).1);
+        pass.begin_target(frame.target());
+        assert_eq!(pass.scene.view_order, [id]);
+        assert!(pass.draws.view(id).is_ok());
     }
-    assert!(!cache.select(&consumer, true, &mut scene.target, &mut draws));
-    cache.clear();
-    assert!(!cache.select(&consumer, false, &mut scene.target, &mut draws));
+    assert!(!pass.target_captures.capture_index(&consumer, true).1);
+    pass.target_captures.clear();
+    assert!(!pass.target_captures.capture_index(&consumer, false).1);
 }
 
 #[test]
@@ -137,22 +140,28 @@ fn prepare_extracts_ecs_state_for_both_feature_stages() {
     struct CounterResource(u32);
 
     struct ExtractingFeature {
+        stage: RenderFeature3dStage,
         observed: Arc<AtomicU32>,
         multiplier: u32,
     }
 
     impl RenderFeature3d for ExtractingFeature {
-        fn extract(&mut self, world: &World, _frame: &RenderFramePacket) {
+        fn descriptor(&self) -> crate::FeatureDescriptor {
+            crate::FeatureDescriptor::new(self.stage)
+        }
+
+        fn extract(&mut self, world: &World, _: &[&RenderFramePacket]) {
             if let Some(counter) = world.get_resource::<CounterResource>() {
                 self.observed
                     .store(counter.0 * self.multiplier, Ordering::SeqCst);
             }
         }
 
-        fn record(
+        fn draw(
             &mut self,
-            _view: &RenderFeature3dView<'_>,
+            _frame: &crate::ViewFrameContext3d,
             _pass: &mut wgpu::RenderPass<'_>,
+            _board: &mut crate::ViewBlackboard<'_, '_>,
         ) -> Result<(), WgpuRenderError> {
             Ok(())
         }
@@ -162,20 +171,16 @@ fn prepare_extracts_ecs_state_for_both_feature_stages() {
     let after_transparent = Arc::new(AtomicU32::new(0));
 
     let mut pass = Gpu3dPass::default();
-    pass.register_feature(
-        RenderFeature3dStage::AfterOpaque,
-        ExtractingFeature {
-            observed: Arc::clone(&after_opaque),
-            multiplier: 3,
-        },
-    );
-    pass.register_feature(
-        RenderFeature3dStage::AfterTransparent,
-        ExtractingFeature {
-            observed: Arc::clone(&after_transparent),
-            multiplier: 7,
-        },
-    );
+    pass.register_feature(ExtractingFeature {
+        stage: RenderFeature3dStage::AfterOpaque,
+        observed: Arc::clone(&after_opaque),
+        multiplier: 3,
+    });
+    pass.register_feature(ExtractingFeature {
+        stage: RenderFeature3dStage::AfterTransparent,
+        observed: Arc::clone(&after_transparent),
+        multiplier: 7,
+    });
 
     let mut world = World::new();
     world.insert_resource(CounterResource(6));
@@ -208,7 +213,8 @@ fn prepare_extracts_ecs_state_for_both_feature_stages() {
     .unwrap()
     .unwrap();
 
-    pass.prepare(&world, &frame);
+    pass.begin_frame(&world, &[&frame]);
+    pass.extract(&world, &frame, &|_, _| false);
     assert_eq!(after_opaque.load(Ordering::SeqCst), 18);
     assert_eq!(after_transparent.load(Ordering::SeqCst), 42);
 }

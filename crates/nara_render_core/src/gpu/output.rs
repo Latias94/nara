@@ -1,4 +1,5 @@
-use std::sync::{Arc, OnceLock, Weak};
+use crate::gpu::GpuAllocationId;
+use std::sync::{Arc, OnceLock};
 
 use crate::{Extent2d, RenderPresentationStamp};
 
@@ -102,8 +103,8 @@ impl WgpuImageOutput {
     /// Tracks the physical view across pool checkouts without retaining a texture lease.
     /// The token expires when the texture is discarded or evicted from the pool.
     #[must_use]
-    pub fn weak_residency(&self) -> Weak<()> {
-        self.0.weak_residency()
+    pub fn allocation_id(&self) -> GpuAllocationId {
+        self.0.allocation_id()
     }
 }
 

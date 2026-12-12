@@ -6,7 +6,6 @@ use nara_render_core::{
 
 use crate::AutoExposure3d;
 
-const WORKGROUP: u32 = 8;
 const BIN_COUNT: u64 = 64;
 
 #[repr(C)]
@@ -167,7 +166,7 @@ impl Exposure {
             view.id,
             "nara.3d.exposure",
             descriptor,
-            temporal.history_reset,
+            temporal.reset_lighting,
         )?;
         let (previous, current, valid) =
             (pair.prev.cloned(), pair.current.clone(), pair.history_valid);
@@ -211,18 +210,26 @@ impl Exposure {
                 ],
             });
         context.encoder.clear_buffer(histogram, 0, None);
-        for (pipeline, x, y) in [
+        for (pipeline, [x, y, z]) in [
             (
                 &self.build,
-                viewport.physical_width.div_ceil(WORKGROUP),
-                viewport.physical_height.div_ceil(WORKGROUP),
+                crate::shader::builtin::dispatch::dispatch_workgroups_2d(
+                    [viewport.physical_width, viewport.physical_height],
+                    crate::shader::builtin::AUTO_EXPOSURE_BUILD_HISTOGRAM_WORKGROUP_SIZE,
+                ),
             ),
-            (&self.adapt, 1, 1),
+            (
+                &self.adapt,
+                crate::shader::builtin::dispatch::dispatch_workgroups_1d(
+                    1,
+                    crate::shader::builtin::AUTO_EXPOSURE_ADAPT_EXPOSURE_WORKGROUP_SIZE,
+                ),
+            ),
         ] {
             let mut pass = context.encoder.begin_compute_pass(&Default::default());
             pass.set_pipeline(pipeline);
             pass.set_bind_group(0, &group, &[]);
-            pass.dispatch_workgroups(x, y, 1);
+            pass.dispatch_workgroups(x, y, z);
         }
         context.publish_view_exposure(view.id, current);
         Ok(())

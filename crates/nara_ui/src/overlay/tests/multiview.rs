@@ -13,10 +13,8 @@ use nara_input::{
     InputWindowId, MouseButton,
 };
 use nara_render_core::{
-    RenderFrameBuilder, RenderImageTargets, ViewDimension, WorldInputMapping2d,
-    gpu::{
-        GraphPass, PooledTextureDescriptor, RenderTargetView, RenderViewPass, Renderer, ViewGraph,
-    },
+    RenderFrameBuilder, RenderImageTargets, WorldInputMapping2d,
+    gpu::{PooledTextureDescriptor, RenderTargetView, RenderViewPass, Renderer, ViewGraph},
     graph::PassId,
     runtime_integration::publish_presented_world_frame,
 };
@@ -171,7 +169,7 @@ fn split_screen_and_rtt_present_each_world_ui_billboard_and_reuse_gpu_resources(
     renderer.adopt_passes(app.world_mut().unwrap()).unwrap();
     renderer
         .passes_mut()
-        .register_view_pass(ViewDimension::ThreeD, DepthClear)
+        .register_view_pass(nara_render_core::ViewPipelineId::RENDER_3D, DepthClear)
         .unwrap();
     let generation = RenderFrameSourceGeneration::try_acquire().unwrap();
     let mut rendered_frames = 0;
@@ -580,7 +578,7 @@ struct DepthClear;
 impl RenderViewPass for DepthClear {
     fn plan(&self, graph: &mut ViewGraph<'_>, view: &ExtractedView) -> Result<(), WgpuRenderError> {
         let depth = graph.transient(
-            "test.world-ui.depth",
+            nara_render_core::gpu::GraphResourceKey::new("test.world-ui", "depth"),
             PooledTextureDescriptor {
                 usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
                 ..PooledTextureDescriptor::target(graph.extent(), wgpu::TextureFormat::Depth32Float)
@@ -589,10 +587,20 @@ impl RenderViewPass for DepthClear {
         let id = PassId("test.world-ui.clear");
         if matches!(view.load, ViewLoadOp::Clear(_)) {
             let color = graph.next_version(graph.scene_color());
-            graph.add_pass(id, 0, &[], &[depth, color]);
+            graph.add_pass(
+                id,
+                nara_render_core::gpu::ViewStepId::new("depth_clear"),
+                &[],
+                &[depth, color],
+            );
             graph.set_scene_color(color);
         } else {
-            graph.add_pass(id, 0, &[], &[depth]);
+            graph.add_pass(
+                id,
+                nara_render_core::gpu::ViewStepId::new("depth_clear"),
+                &[],
+                &[depth],
+            );
         }
         graph.set_view_depth(depth);
         Ok(())
@@ -602,13 +610,21 @@ impl RenderViewPass for DepthClear {
         &mut self,
         context: &mut RenderPassContext<'_>,
         view: &ExtractedView,
-        _: u8,
-        pass: GraphPass<'_>,
+        _: nara_render_core::gpu::ViewStepId,
+        pass: nara_render_core::gpu::ViewPassResources<'_>,
     ) -> Result<(), WgpuRenderError> {
-        let depth = pass.write(0)?.target;
+        let depth = pass
+            .write(nara_render_core::gpu::GraphResourceKey::new(
+                "test.world-ui",
+                "depth",
+            ))?
+            .target;
         let color = if matches!(view.load, ViewLoadOp::Clear(_)) {
             Some(wgpu::RenderPassColorAttachment {
-                view: pass.write(1)?.target.view,
+                view: pass
+                    .write(nara_render_core::gpu::GraphResourceKey::SCENE_COLOR)?
+                    .target
+                    .view,
                 depth_slice: None,
                 resolve_target: None,
                 ops: wgpu::Operations {

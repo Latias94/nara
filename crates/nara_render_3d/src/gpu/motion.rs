@@ -1,8 +1,6 @@
-use std::{
-    collections::HashMap,
-    ops::Range,
-    sync::{Arc, Weak},
-};
+use super::schedule::texture;
+use nara_render_core::gpu::GpuAllocationId;
+use std::{collections::HashMap, ops::Range, sync::Arc};
 
 use bytemuck::{Pod, Zeroable};
 use nara_core::{Mat4, Vec3, Vec4};
@@ -10,7 +8,7 @@ use nara_ecs::Entity;
 use nara_render_core::{
     ExtractedView, RenderViewId,
     gpu::{
-        GraphPass, RenderPassContext, WgpuRenderError, begin_raster_pass, bind_group,
+        RenderPassContext, ViewPassResources, WgpuRenderError, begin_raster_pass, bind_group,
         color_attachment, depth_attachment, texture_binding,
     },
 };
@@ -38,7 +36,7 @@ const HISTORY_CAPACITY: WgpuRenderError = WgpuRenderError::Capacity("3D motion h
 
 #[derive(Default)]
 pub(super) struct MotionFrame {
-    pub(super) history: crate::motion::ViewHistory<Snapshot>,
+    pub(super) history: nara_render_core::gpu::ViewHistory<Snapshot>,
     previous_morphs: HashMap<(RenderViewId, u32), [u32; 4]>,
     previous_poses: Vec<DrawData>,
     bytes: Vec<u8>,
@@ -167,7 +165,7 @@ impl MotionUniform {
             jitter: inputs.jitter.current_ndc.extend(0.0).extend(0.0).to_array(),
             first_instance_and_reset: [
                 first_instance,
-                u32::from(temporal.history_reset),
+                u32::from(temporal.reset_geometry),
                 u32::from(orthographic),
                 0,
             ],
@@ -177,7 +175,7 @@ impl MotionUniform {
 
 struct MotionUpload {
     buffer: wgpu::Buffer,
-    residency: Weak<()>,
+    residency: GpuAllocationId,
     uniform: Binding,
     geometry: Option<(Binding, Binding)>,
 }
@@ -292,7 +290,7 @@ impl MotionFrame {
                     .map_err(|_| HISTORY_CAPACITY)?;
                 next.joints.extend_from_slice(joints);
                 let material = pipelines.motion_material(draw.entity);
-                if !inputs.temporal.history_reset {
+                if !inputs.temporal.reset_geometry {
                     // Replay uses the submitted pose and camera origin in their original basis.
                     let mut old = DrawData::zeroed();
                     old.skin_offset = CAMERA_ONLY;
@@ -336,7 +334,7 @@ impl MotionFrame {
                     },
                 );
             }
-            if inputs.temporal.history_reset {
+            if inputs.temporal.reset_geometry {
                 None
             } else {
                 let limits = context.device.limits();
@@ -366,7 +364,7 @@ impl MotionFrame {
                 wgpu::BufferUsages::empty()
             };
         let (buffer, residency) =
-            context.upload_buffer_with_residency("3D motion frame", usage, &self.bytes)?;
+            context.upload_buffer_with_allocation("3D motion frame", usage, &self.bytes)?;
         self.history
             .stage(context.frame, view, inputs.temporal, next);
         Ok(MotionUpload {
@@ -401,7 +399,7 @@ enum ResourceKey {
 }
 
 type GroupKey = (wgpu::BindGroupLayout, [Option<(u32, ResourceKey)>; 6]);
-type Residency = [Option<Weak<()>>; 2];
+type Residency = [Option<GpuAllocationId>; 2];
 
 struct CachedGroup {
     group: wgpu::BindGroup,
@@ -448,7 +446,7 @@ impl MotionBindings {
                 .iter()
                 .zip(&residency)
                 .all(|(a, b)| match (a, b) {
-                    (Some(a), Some(b)) => a.ptr_eq(b) && a.strong_count() != 0,
+                    (Some(a), Some(b)) => a == b && a.is_live(),
                     (None, None) => true,
                     _ => false,
                 })
@@ -462,11 +460,7 @@ impl MotionBindings {
         } else {
             context.record_post_process_bind_group_creation();
         }
-        if residency
-            .iter()
-            .flatten()
-            .all(|token| token.strong_count() != 0)
-        {
+        if residency.iter().flatten().all(|token| token.is_live()) {
             self.entries.insert(
                 key,
                 CachedGroup {
@@ -485,7 +479,7 @@ impl MotionBindings {
                     .residency
                     .iter()
                     .flatten()
-                    .all(|token| token.strong_count() != 0)
+                    .all(|token| token.is_live())
         });
     }
 }
@@ -531,24 +525,33 @@ impl MotionPipelines {
         &mut self,
         context: &mut RenderPassContext<'_>,
         view: &ExtractedView,
-        graph: GraphPass<'_>,
+        graph: ViewPassResources<'_>,
         frame: u64,
     ) -> Result<(), WgpuRenderError> {
         let (pipeline, group) = self.fullscreen(
             context,
             Fullscreen::Resolve,
             &[
-                texture_binding(0, graph.read(0)?.target.view),
-                texture_binding(1, graph.read(1)?.target.view),
+                texture_binding(0, graph.read(texture::VELOCITY_SAMPLES)?.target.view),
+                texture_binding(1, graph.read(texture::DEPTH)?.target.view),
             ],
-            [graph.read_residency(0), graph.read_residency(1)],
+            [
+                graph
+                    .read(texture::VELOCITY_SAMPLES)
+                    .ok()
+                    .and_then(|binding| binding.allocation_id),
+                graph
+                    .read(texture::DEPTH)
+                    .ok()
+                    .and_then(|binding| binding.allocation_id),
+            ],
             frame,
         );
         let mut pass = begin_motion(
             context,
-            graph.write(0)?.target.view,
+            graph.write(texture::VELOCITY)?.target.view,
             None,
-            graph.read(2).is_ok(),
+            graph.read(texture::PREVIOUS_VELOCITY).is_ok(),
         );
         set_viewport(&mut pass, view.viewport);
         draw_fullscreen(&mut pass, &pipeline, &group);
@@ -563,7 +566,7 @@ impl DeviceData {
         &mut self,
         context: &mut RenderPassContext<'_>,
         view: &ExtractedView,
-        graph: GraphPass<'_>,
+        graph: ViewPassResources<'_>,
         inputs: MotionInputs,
         motion: &mut MotionFrame,
         frame: u64,
@@ -578,9 +581,9 @@ impl DeviceData {
         );
         let mut pass = begin_motion(
             context,
-            graph.write(0)?.target.view,
+            graph.write(texture::VELOCITY)?.target.view,
             None,
-            graph.read(0).is_ok(),
+            graph.read(texture::VELOCITY).is_ok(),
         );
         set_viewport(&mut pass, view.viewport);
         draw_fullscreen(&mut pass, &pipeline, &group);
@@ -593,7 +596,7 @@ impl DeviceData {
         &mut self,
         context: &mut RenderPassContext<'_>,
         record: ViewRecord<'_>,
-        graph: GraphPass<'_>,
+        graph: ViewPassResources<'_>,
         inputs: MotionInputs,
         motion: &mut MotionFrame,
         preserve: bool,
@@ -610,7 +613,11 @@ impl DeviceData {
         let mut views = super::frame::PbrViewGroups::default();
         if let Some((poses, joints)) = upload.geometry {
             let scene_color = (!record.batches.scene_color_opaque().is_empty())
-                .then(|| graph.read(1).map(|read| read.target.view))
+                .then(|| {
+                    graph
+                        .read(texture::OPAQUE_COLOR)
+                        .map(|read| read.target.view)
+                })
                 .transpose()?;
             self.prepare_commands(
                 context,
@@ -640,14 +647,14 @@ impl DeviceData {
                     self.pipelines.view_layout(key),
                     ("nara_3d_motion_geometry", &entries),
                     [
-                        Some(upload.residency.clone()),
-                        key.wind_field.then(|| wind.residency.clone()),
+                        Some(upload.residency),
+                        key.wind_field.then_some(wind.residency),
                     ],
                     record.frame,
                 ))
             })?;
         }
-        let depth = graph.read(0)?.target.view;
+        let depth = graph.read(texture::DEPTH)?.target.view;
         let (mode, binding) = match record.samples {
             MsaaSamples::Off => (Fullscreen::Surface, 2),
             MsaaSamples::X4 => (Fullscreen::SurfaceMsaa, 1),
@@ -659,10 +666,21 @@ impl DeviceData {
                 upload.uniform.entry(VIEW_BINDING, &upload.buffer),
                 texture_binding(binding, depth),
             ],
-            [Some(upload.residency), graph.read_residency(0)],
+            [
+                Some(upload.residency),
+                graph
+                    .read(texture::DEPTH)
+                    .ok()
+                    .and_then(|binding| binding.allocation_id),
+            ],
             record.frame,
         );
-        let mut pass = begin_motion(context, graph.write(0)?.target.view, Some(depth), preserve);
+        let mut pass = begin_motion(
+            context,
+            graph.write(texture::VELOCITY)?.target.view,
+            Some(depth),
+            preserve,
+        );
         set_viewport(&mut pass, record.view.viewport);
         draw_fullscreen(&mut pass, &pipeline, &group);
         let mut draws = 1;

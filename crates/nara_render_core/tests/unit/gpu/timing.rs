@@ -75,9 +75,9 @@ mod native {
     use super::*;
     use crate::{
         Color, Extent2d, ExtractedView, ExtractedViews, RenderFrameBuilder, RenderFrameTarget,
-        RenderImage2d, RenderImagePacket, ViewDimension, ViewLoadOp, ViewMapping2d, ViewportRect,
+        RenderImage2d, RenderImagePacket, ViewLoadOp, ViewMapping2d, ViewportRect,
         gpu::{
-            GpuDeviceErrors, GraphPass, RenderInput, RenderPass, RenderPassContext, RenderReport,
+            GpuDeviceErrors, RenderInput, RenderPass, RenderPassContext, RenderReport,
             RenderViewPass, Renderer, ViewGraph,
         },
     };
@@ -143,7 +143,12 @@ mod native {
         ) -> Result<(), WgpuRenderError> {
             let current = graph.scene_color();
             let next = graph.next_version(current);
-            graph.add_pass(PROFILED_PASS, 0, &[current], &[next]);
+            graph.add_pass(
+                PROFILED_PASS,
+                crate::gpu::ViewStepId::new("main"),
+                &[current],
+                &[next],
+            );
             graph.set_scene_color(next);
             Ok(())
         }
@@ -152,8 +157,8 @@ mod native {
             &mut self,
             context: &mut RenderPassContext<'_>,
             view: &ExtractedView,
-            _step: u8,
-            _pass: GraphPass<'_>,
+            _step: crate::gpu::ViewStepId,
+            _pass: crate::gpu::ViewPassResources<'_>,
         ) -> Result<(), WgpuRenderError> {
             if view.target == self.reject {
                 return context
@@ -212,7 +217,7 @@ mod native {
         renderer
             .passes_mut()
             .register_view_pass(
-                ViewDimension::TwoD,
+                crate::ViewPipelineId::RENDER_2D,
                 TimedView {
                     reject: rejected_view.target,
                     executed: Rc::clone(&executed),

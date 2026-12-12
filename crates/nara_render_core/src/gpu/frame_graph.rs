@@ -1,9 +1,10 @@
-use std::sync::Arc;
+use crate::gpu::GpuAllocationId;
+use std::{collections::HashMap, sync::Arc};
 
 use nara_ecs::World;
 
 use crate::{
-    Extent2d, PostProcessMode, RenderFramePacket, ViewLoadOp,
+    Extent2d, PostProcessMode, RenderFramePacket, ViewLoadOp, ViewPipelineId,
     graph::{CompiledPass, CompiledRenderGraph, PassId, PassIndex, RenderGraph, ResourceId},
 };
 
@@ -18,7 +19,9 @@ pub(super) enum FrameNode {
     Clear(Option<usize>),
     View {
         view: usize,
-        step: u8,
+        pipeline: ViewPipelineId,
+        step: ViewStepId,
+        keys_start: usize,
     },
     ViewOverlay {
         view: usize,
@@ -40,7 +43,7 @@ pub(super) struct FrameDeclaration {
     scene: ResourceId,
     output: ResourceId,
     shared_transients: Vec<SharedTransient>,
-    shared_consumers: Vec<Vec<&'static str>>,
+    view_keys: Vec<GraphResourceKey>,
 }
 
 pub(super) struct FramePlan {
@@ -77,7 +80,7 @@ impl FrameDeclaration {
                 labels
             })
             .collect();
-        let needs_hdr = passes.prepare_views(world, packet, &shared_consumers);
+        let needs_hdr = passes.extract_views(world, packet, &shared_consumers);
         let mut hdr = frame.hdr().or_else(|| {
             (needs_hdr && packet.post_process_mode() == PostProcessMode::Inherit)
                 .then(HdrSettings::default)
@@ -118,6 +121,7 @@ impl FrameDeclaration {
         let DeclaredViews {
             mut graph,
             shared_transients,
+            view_keys,
             scene,
             output,
             mut color,
@@ -185,14 +189,10 @@ impl FrameDeclaration {
                 scene,
                 output,
                 shared_transients,
-                shared_consumers,
+                view_keys,
             },
             hdr,
         ))
-    }
-
-    pub fn shared_consumers(&self) -> &[Vec<&'static str>] {
-        &self.shared_consumers
     }
 
     pub fn compile(self) -> Result<FramePlan, WgpuRenderError> {
@@ -216,6 +216,7 @@ impl FrameDeclaration {
 struct DeclaredViews {
     graph: RenderGraph<PooledTextureDescriptor, FrameNode>,
     shared_transients: Vec<SharedTransient>,
+    view_keys: Vec<GraphResourceKey>,
     scene: ResourceId,
     output: ResourceId,
     color: ResourceId,
@@ -243,6 +244,7 @@ fn declare_views(
     };
     let mut graph = RenderGraph::new();
     let mut shared_transients = Vec::new();
+    let mut view_keys = Vec::new();
     let output = graph.import("target.color");
     let scene = if linear || canvas.is_some() {
         graph.transient(
@@ -265,7 +267,10 @@ fn declare_views(
             &[],
         ));
     }
+    let mut pipeline_view_counts = HashMap::new();
     for (index, view) in packet.views().iter().enumerate() {
+        let pipeline = view.pipeline(world);
+        let pipeline_view_index = pipeline_view_counts.entry(pipeline).or_insert(0);
         let mut view_graph = ViewGraph {
             graph: &mut graph,
             shared_transients: &mut shared_transients,
@@ -274,6 +279,10 @@ fn declare_views(
             extent,
             format: scene_format,
             view: index,
+            pipeline,
+            pipeline_view_index: *pipeline_view_index,
+            keys: &mut view_keys,
+            invalid_bindings: false,
             color,
             replaced_scene: false,
             depth: None,
@@ -281,8 +290,13 @@ fn declare_views(
             has_overlays: passes.view_overlays(view.dimension()).next().is_some(),
             final_color_reads: Vec::new(),
         };
-        if let Some(pass) = passes.view_renderer(view.dimension()) {
+        *pipeline_view_index += 1;
+        if let Some(pass) = passes.view_renderer(pipeline) {
             pass.plan(&mut view_graph, view)?;
+        } else if pipeline != ViewPipelineId::for_dimension(view.dimension()) {
+            return Err(WgpuRenderError::InvalidTarget(
+                "camera selected an unregistered view pipeline",
+            ));
         } else if matches!(
             view.load,
             ViewLoadOp::Clear(_) | ViewLoadOp::ClearViewport(_)
@@ -299,7 +313,12 @@ fn declare_views(
             view_graph.overlay(overlay, id, &scratch);
         }
         for (id, step) in std::mem::take(&mut view_graph.final_color_reads) {
-            view_graph.add_pass(id, step, &[view_graph.color], &[]);
+            view_graph.add_pass(id, step, &[view_graph.scene_color()], &[]);
+        }
+        if view_graph.invalid_bindings {
+            return Err(WgpuRenderError::InvalidTarget(
+                "duplicate texture key in a view pass",
+            ));
         }
         color = view_graph.color;
         last = view_graph.last;
@@ -334,6 +353,7 @@ fn declare_views(
     Ok(DeclaredViews {
         graph,
         shared_transients,
+        view_keys,
         scene,
         output,
         color,
@@ -596,6 +616,55 @@ struct SharedTransient {
     writers: Vec<usize>,
 }
 
+/// A step within a view pipeline. Independent pipelines can reuse step names.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct ViewStepId(&'static str);
+
+impl ViewStepId {
+    pub const fn new(name: &'static str) -> Self {
+        Self(name)
+    }
+}
+
+/// A name for a texture binding within a graph pass.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct GraphResourceKey {
+    pub domain: &'static str,
+    pub name: &'static str,
+    index: usize,
+}
+
+impl GraphResourceKey {
+    pub const SCENE_COLOR: Self = Self::new("nara.view", "scene_color");
+
+    pub const fn new(domain: &'static str, name: &'static str) -> Self {
+        Self {
+            domain,
+            name,
+            index: 0,
+        }
+    }
+
+    /// Names an element of a repeated resource such as a canvas layer or a probe face.
+    pub const fn indexed(self, index: usize) -> Self {
+        Self { index, ..self }
+    }
+}
+
+/// The binding name and exact SSA version of a texture in a view's graph.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct GraphTextureHandle {
+    resource: ResourceId,
+    key: GraphResourceKey,
+}
+
+impl GraphTextureHandle {
+    /// Binds this version under another name for a particular step.
+    pub const fn with_key(self, key: GraphResourceKey) -> Self {
+        Self { key, ..self }
+    }
+}
+
 /// Declares one view's graph nodes and the final attachments passed to its overlays.
 pub struct ViewGraph<'a> {
     graph: &'a mut RenderGraph<PooledTextureDescriptor, FrameNode>,
@@ -605,12 +674,16 @@ pub struct ViewGraph<'a> {
     extent: Extent2d,
     format: wgpu::TextureFormat,
     view: usize,
+    pipeline: ViewPipelineId,
+    pipeline_view_index: usize,
+    keys: &'a mut Vec<GraphResourceKey>,
+    invalid_bindings: bool,
     color: ResourceId,
     replaced_scene: bool,
     depth: Option<ResourceId>,
     last: Option<PassIndex>,
     has_overlays: bool,
-    final_color_reads: Vec<(PassId, u8)>,
+    final_color_reads: Vec<(PassId, ViewStepId)>,
 }
 
 impl ViewGraph<'_> {
@@ -630,32 +703,43 @@ impl ViewGraph<'_> {
         self.view
     }
 
+    /// Index within the pipeline-specific packet passed to extraction and recording.
+    pub const fn pipeline_view_index(&self) -> usize {
+        self.pipeline_view_index
+    }
+
     pub const fn has_view_overlays(&self) -> bool {
         self.has_overlays
     }
 
-    pub const fn scene_color(&self) -> ResourceId {
-        self.color
+    pub const fn scene_color(&self) -> GraphTextureHandle {
+        GraphTextureHandle {
+            resource: self.color,
+            key: GraphResourceKey::SCENE_COLOR,
+        }
     }
 
     /// Publishes the latest version of the shared scene color attachment.
     /// A version of another attachment rejects the frame plan.
-    pub fn set_scene_color(&mut self, color: ResourceId) {
-        self.replaced_scene |= !self.graph.same_root(self.color, color);
-        self.color = color;
+    pub fn set_scene_color(&mut self, color: GraphTextureHandle) {
+        self.replaced_scene |= !self.graph.same_root(self.color, color.resource);
+        self.color = color.resource;
     }
 
     /// Supplies the version of view depth read by subsequent overlays.
-    pub fn set_view_depth(&mut self, depth: ResourceId) {
-        self.depth = Some(depth);
+    pub fn set_view_depth(&mut self, depth: GraphTextureHandle) {
+        self.depth = Some(depth.resource);
     }
 
     pub fn transient(
         &mut self,
-        label: &'static str,
+        key: GraphResourceKey,
         descriptor: PooledTextureDescriptor,
-    ) -> ResourceId {
-        self.graph.transient(label, descriptor.normalized())
+    ) -> GraphTextureHandle {
+        GraphTextureHandle {
+            resource: self.graph.transient(key.name, descriptor.normalized()),
+            key,
+        }
     }
 
     /// Whether an active post-process plan requests this named view attachment.
@@ -680,8 +764,9 @@ impl ViewGraph<'_> {
     pub fn shared_transient(
         &mut self,
         label: &'static str,
+        key: GraphResourceKey,
         descriptor: PooledTextureDescriptor,
-    ) -> Result<(ResourceId, bool), WgpuRenderError> {
+    ) -> Result<(GraphTextureHandle, bool), WgpuRenderError> {
         let descriptor = descriptor.normalized();
         if let Some(shared) = self
             .shared_transients
@@ -693,7 +778,13 @@ impl ViewGraph<'_> {
                     "shared transient uses conflicting texture descriptors",
                 ));
             }
-            return Ok((shared.resource, shared.writers.is_empty()));
+            return Ok((
+                GraphTextureHandle {
+                    resource: shared.resource,
+                    key,
+                },
+                shared.writers.is_empty(),
+            ));
         }
         let resource = self.graph.transient(label, descriptor);
         self.shared_transients.push(SharedTransient {
@@ -702,28 +793,48 @@ impl ViewGraph<'_> {
             resource,
             writers: Vec::new(),
         });
-        Ok((resource, true))
+        Ok((GraphTextureHandle { resource, key }, true))
     }
 
-    pub fn next_version(&mut self, resource: ResourceId) -> ResourceId {
-        self.graph.next_version(resource)
+    pub fn next_version(&mut self, previous: GraphTextureHandle) -> GraphTextureHandle {
+        GraphTextureHandle {
+            resource: self.graph.next_version(previous.resource),
+            ..previous
+        }
     }
 
     /// Schedules a view step that reads the completed scene color after the view's overlays.
-    pub fn read_final_color(&mut self, id: PassId, step: u8) {
+    pub fn read_final_color(&mut self, id: PassId, step: ViewStepId) {
         self.final_color_reads.push((id, step));
     }
 
     /// A view records its steps in declaration order within the destination's graph.
-    pub fn add_pass(&mut self, id: PassId, step: u8, reads: &[ResourceId], writes: &[ResourceId]) {
+    pub fn add_pass(
+        &mut self,
+        id: PassId,
+        step: ViewStepId,
+        reads: &[GraphTextureHandle],
+        writes: &[GraphTextureHandle],
+    ) {
+        let keys_start = self.keys.len();
+        for handles in [reads, writes] {
+            self.invalid_bindings |= handles.iter().enumerate().any(|(index, handle)| {
+                handles[..index].iter().any(|other| other.key == handle.key)
+            });
+            self.keys.extend(handles.iter().map(|handle| handle.key));
+        }
+        let reads: Vec<_> = reads.iter().map(|handle| handle.resource).collect();
+        let writes: Vec<_> = writes.iter().map(|handle| handle.resource).collect();
         self.append(
             id,
             FrameNode::View {
                 view: self.view,
+                pipeline: self.pipeline,
                 step,
+                keys_start,
             },
-            reads,
-            writes,
+            &reads,
+            &writes,
         );
     }
 
@@ -823,11 +934,13 @@ impl<'a> GraphBindings<'a> {
             Ok(GraphTexture {
                 target: lease.target(),
                 texture: lease.texture(),
+                allocation_id: Some(lease.allocation_id()),
             })
         } else if self.plan.declaration.graph.same_root(id, self.output_root) {
             Ok(GraphTexture {
                 target: self.output,
                 texture: Some(self.output.view.texture()),
+                allocation_id: None,
             })
         } else {
             Err(WgpuRenderError::InvalidTarget(
@@ -843,6 +956,59 @@ impl<'a> GraphBindings<'a> {
             writes: &node.writes,
         }
     }
+
+    pub fn view_pass(
+        self,
+        node: &'a CompiledPass<FrameNode>,
+        keys_start: usize,
+    ) -> ViewPassResources<'a> {
+        let split = keys_start + node.reads.len();
+        ViewPassResources {
+            pass: self.pass(node),
+            reads: &self.plan.declaration.view_keys[keys_start..split],
+            writes: &self.plan.declaration.view_keys[split..split + node.writes.len()],
+        }
+    }
+}
+
+/// The named reads and writes declared for a view step.
+#[derive(Clone, Copy)]
+pub struct ViewPassResources<'a> {
+    pass: GraphPass<'a>,
+    reads: &'a [GraphResourceKey],
+    writes: &'a [GraphResourceKey],
+}
+
+impl<'a> ViewPassResources<'a> {
+    pub fn read(self, key: GraphResourceKey) -> Result<GraphTexture<'a>, WgpuRenderError> {
+        let index = self
+            .reads
+            .iter()
+            .position(|&candidate| candidate == key)
+            .ok_or_else(|| {
+                WgpuRenderError::Validation(format!("view step did not declare read {key:?}"))
+            })?;
+        self.pass.read(index)
+    }
+
+    pub fn write(self, key: GraphResourceKey) -> Result<GraphTexture<'a>, WgpuRenderError> {
+        let index = self
+            .writes
+            .iter()
+            .position(|&candidate| candidate == key)
+            .ok_or_else(|| {
+                WgpuRenderError::Validation(format!("view step did not declare write {key:?}"))
+            })?;
+        self.pass.write(index)
+    }
+
+    pub fn has_read(self, key: GraphResourceKey) -> bool {
+        self.reads.contains(&key)
+    }
+
+    pub fn has_write(self, key: GraphResourceKey) -> bool {
+        self.writes.contains(&key)
+    }
 }
 
 /// The native texture and default attachment view bound to a pass's declared resource.
@@ -850,6 +1016,7 @@ impl<'a> GraphBindings<'a> {
 pub struct GraphTexture<'a> {
     pub target: RenderTargetView<'a>,
     pub texture: Option<&'a wgpu::Texture>,
+    pub allocation_id: Option<GpuAllocationId>,
 }
 
 /// Attachments in the same order as the pass declaration's read and write lists.
@@ -877,17 +1044,17 @@ impl<'a> GraphPass<'a> {
 
     /// Tracks the backing allocation of a pooled read across graph submissions.
     /// The token expires when the texture pool retires the allocation.
-    pub fn read_residency(self, index: usize) -> Option<std::sync::Weak<()>> {
+    pub fn read_residency(self, index: usize) -> Option<GpuAllocationId> {
         let id = *self.reads.get(index)?;
         let slot = self.bindings.plan.graph.slot(id)?;
-        Some(self.bindings.slots.get(slot)?.weak_residency())
+        Some(self.bindings.slots.get(slot)?.allocation_id())
     }
 
     /// Tracks the backing allocation of a pooled write across graph submissions.
-    pub fn write_residency(self, index: usize) -> Option<std::sync::Weak<()>> {
+    pub fn write_residency(self, index: usize) -> Option<GpuAllocationId> {
         let id = *self.writes.get(index)?;
         let slot = self.bindings.plan.graph.slot(id)?;
-        Some(self.bindings.slots.get(slot)?.weak_residency())
+        Some(self.bindings.slots.get(slot)?.allocation_id())
     }
 
     pub fn read(self, index: usize) -> Result<GraphTexture<'a>, WgpuRenderError> {

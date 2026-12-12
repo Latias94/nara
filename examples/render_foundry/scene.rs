@@ -6,9 +6,7 @@ use nara::{
     asset::model::{Material3dAsset, Material3dDescriptor, MaterialAlphaMode},
     ecs::{IntoScheduleConfigs, Or, With, Without},
     prelude::*,
-    render_core::{
-        Extent2d, RenderImage2d, RenderImagePacket, RenderTarget, ViewDimension, graph::PassId,
-    },
+    render_core::{Extent2d, RenderImage2d, RenderImagePacket, RenderTarget, graph::PassId},
     render_wgpu::{
         BloomSettings, Fxaa, PostProcessSettings, PostProcessStage, RenderPassRegistry, Vignette,
         post_process::BloomMode,
@@ -28,7 +26,7 @@ use nara::{
 };
 
 use crate::{
-    custom_pipeline::{ToonCustomPipeline, install_stock_features},
+    custom_pipeline::{TOON_PIPELINE, ToonCustomPipeline, install_stock_features},
     exhibits::{REACTOR_CENTER, ReactorCore, spawn_lod_beacons, spawn_material_exhibits},
     extensions::{FoundryConfig, TacticalEdgePostProcess},
     gallery::{self, Gallery},
@@ -186,8 +184,7 @@ fn security_camera_transform(t: f32) -> Transform3d {
     )
 }
 
-/// Installs the L1–L3 extensions (or replaces `ViewDimension::ThreeD` with the L4 custom
-/// `ToonCustomPipeline`), builds the Neon Foundry scene, and mounts both 2D and 3D Fret UI.
+/// Builds Neon Foundry with the stock extensions or the custom Toon pipeline and mounts Fret UI.
 pub fn setup_foundry(
     app: &mut App,
     main_target: RenderTarget,
@@ -226,11 +223,10 @@ pub fn setup_foundry(
         }
         let mut registry = world.non_send_mut::<RenderPassRegistry>();
         if custom_pipeline {
-            registry.remove_view_pass(ViewDimension::ThreeD);
-            registry.register_view_pass(ViewDimension::ThreeD, ToonCustomPipeline::default())?;
+            registry.register_view_pass(TOON_PIPELINE, ToonCustomPipeline::default())?;
         } else {
             let pass3d = registry
-                .view_pass_mut::<Gpu3dPass>(ViewDimension::ThreeD)
+                .view_pass_mut::<Gpu3dPass>(nara::render_core::ViewPipelineId::RENDER_3D)
                 .ok_or("missing stock 3D view pass")?;
             install_stock_features(pass3d);
             if interactive && let Some(inventory) = prewarm.take() {
@@ -381,6 +377,9 @@ pub fn setup_foundry(
     ));
     if interactive {
         main_cam.insert(FlyCamera3d::default().with_speed(7.5));
+    }
+    if custom_pipeline {
+        main_cam.insert(TOON_PIPELINE);
     }
     let main_camera = main_cam.id();
 

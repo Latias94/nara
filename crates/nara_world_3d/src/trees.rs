@@ -900,7 +900,7 @@ mod wind_render_tests {
     };
     use nara_render_core::{
         Extent2d, ExtractedView, ExtractedViews, PostProcessMode, RenderFrameSourceGeneration,
-        RenderImage2d, RenderImagePacket, RenderTarget, RenderViewId, ViewDimension, ViewportRect,
+        RenderImage2d, RenderImagePacket, RenderTarget, RenderViewId, ViewportRect,
         build_image_render_frame_packet,
         gpu::{GpuContext, RenderInput, Renderer, readback_rgba8, write_rgba8_png},
     };
@@ -933,7 +933,10 @@ mod wind_render_tests {
         let mut renderer = Renderer::new(gpu.clone());
         renderer
             .passes_mut()
-            .register_view_pass(ViewDimension::ThreeD, Gpu3dPass::default())
+            .register_view_pass(
+                nara_render_core::ViewPipelineId::RENDER_3D,
+                Gpu3dPass::default(),
+            )
             .unwrap();
         let results = [0.0, 50_000_000.0].map(|x| {
             let origin = Vec3::X * x;

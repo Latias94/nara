@@ -1,6 +1,7 @@
+use nara_render_core::gpu::{GpuAllocation, GpuAllocationId};
 use std::{
     collections::{HashMap, hash_map::Entry},
-    sync::{Arc, Weak},
+    sync::Arc,
 };
 
 #[cfg(all(test, not(target_family = "wasm")))]
@@ -27,7 +28,7 @@ use nara_render_core::{
 
 use crate::{MaterialLayoutTier, resolve_image_product};
 
-use super::dispatch_compute;
+use nara_render_core::gpu::dispatch_compute;
 
 pub(super) const TEXTURE_SLOTS: usize = 10;
 const MATERIAL_MAPS: usize = 15;
@@ -340,8 +341,8 @@ struct MaterialKey {
 struct MaterialBinding {
     group: wgpu::BindGroup,
     used: u64,
-    residency: Option<Weak<()>>,
-    packed: Option<Weak<()>>,
+    residency: Option<GpuAllocationId>,
+    packed: Option<GpuAllocationId>,
 }
 
 impl ImageBindings {
@@ -368,11 +369,11 @@ impl ImageBindings {
                 && binding
                     .packed
                     .as_ref()
-                    .is_none_or(|packed| packed.strong_count() != 0)
+                    .is_none_or(|packed| packed.is_live())
                 && binding
                     .residency
                     .as_ref()
-                    .is_none_or(|residency| residency.strong_count() != 0)
+                    .is_none_or(|residency| residency.is_live())
         });
     }
 
@@ -396,12 +397,8 @@ impl ImageBindings {
     }
 
     fn prune_packed_groups(&mut self) {
-        self.materials.retain(|_, material| {
-            material
-                .packed
-                .as_ref()
-                .is_none_or(|entry| entry.strong_count() > 0)
-        });
+        self.materials
+            .retain(|_, material| material.packed.as_ref().is_none_or(|entry| entry.is_live()));
     }
 
     pub(super) fn view(
@@ -566,8 +563,8 @@ impl ImageBindings {
                 MaterialBinding {
                     group: group.clone(),
                     used: frame,
-                    residency: frame_output.map(|output| output.weak_residency()),
-                    packed: packed.map(|packed| Arc::downgrade(&packed.residency)),
+                    residency: frame_output.map(|output| output.allocation_id()),
+                    packed: packed.map(|packed| packed.residency.id()),
                 },
             );
         }
@@ -614,7 +611,7 @@ impl ImageBindings {
 #[derive(Clone)]
 struct PackedScalars {
     view: wgpu::TextureView,
-    residency: Arc<()>,
+    residency: Arc<GpuAllocation>,
     used: u64,
 }
 
@@ -758,14 +755,17 @@ impl ScalarPacker {
                     Some("nara_pbr_pack_layer"),
                     &self.pipeline,
                     &bindings,
-                    [width.div_ceil(8), height.div_ceil(8), 1],
+                    crate::shader::builtin::dispatch::dispatch_workgroups_2d(
+                        [width, height],
+                        crate::shader::builtin::PBR_PACK_LAYER_WORKGROUP_SIZE,
+                    ),
                 );
             }
         }
         Ok(PackedScalars {
             view,
             used: 0,
-            residency: Arc::new(()),
+            residency: Arc::new(GpuAllocation::default()),
         })
     }
 }

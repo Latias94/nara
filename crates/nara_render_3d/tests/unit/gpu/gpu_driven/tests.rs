@@ -8,7 +8,7 @@ use super::*;
 fn mode_resolves_against_device_limits_and_downlevel_capabilities() {
     let mut limits = wgpu::Limits::default();
     let flags = wgpu::DownlevelFlags::all();
-    let supported = CullLimits::new(&limits, flags, HIZ_USAGE);
+    let supported = CullLimits::new(&limits, flags, DepthPyramid::USAGE);
     assert_eq!(
         active_mode(GpuDrivenConfig::default().mode, supported),
         GpuDrivenMode::Indirect
@@ -24,7 +24,7 @@ fn mode_resolves_against_device_limits_and_downlevel_capabilities() {
     let no_compute = CullLimits::new(
         &limits,
         flags - wgpu::DownlevelFlags::COMPUTE_SHADERS,
-        HIZ_USAGE,
+        DepthPyramid::USAGE,
     );
     assert_eq!(
         active_mode(GpuDrivenMode::Indirect, no_compute),
@@ -35,7 +35,7 @@ fn mode_resolves_against_device_limits_and_downlevel_capabilities() {
     assert_eq!(
         active_mode(
             GpuDrivenMode::Indirect,
-            CullLimits::new(&limits, flags, HIZ_USAGE)
+            CullLimits::new(&limits, flags, DepthPyramid::USAGE)
         ),
         GpuDrivenMode::CpuDirect
     );
@@ -43,7 +43,7 @@ fn mode_resolves_against_device_limits_and_downlevel_capabilities() {
     assert_eq!(
         active_mode(
             GpuDrivenMode::Indirect,
-            CullLimits::new(&limits, flags, HIZ_USAGE)
+            CullLimits::new(&limits, flags, DepthPyramid::USAGE)
         ),
         GpuDrivenMode::Indirect
     );
@@ -51,7 +51,7 @@ fn mode_resolves_against_device_limits_and_downlevel_capabilities() {
     assert_eq!(
         active_mode(
             GpuDrivenMode::Auto,
-            CullLimits::new(&limits, flags, HIZ_USAGE)
+            CullLimits::new(&limits, flags, DepthPyramid::USAGE)
         ),
         GpuDrivenMode::CpuDirect
     );

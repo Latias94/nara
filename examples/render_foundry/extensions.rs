@@ -10,7 +10,7 @@ use nara::{
         GraphPass, PooledTextureDescriptor, PostProcessPass, RenderPassContext, WgpuRenderError,
         begin_color_pass, wgpu,
     },
-    render3d::{Render3dShared, RenderFeature3d, RenderFeature3dPrepare, RenderFeature3dView},
+    render3d::{Render3dShared, RenderFeature3d, RenderFeature3dPrepare},
 };
 
 use crate::exhibits::REACTOR_CENTER;
@@ -255,11 +255,15 @@ pub struct ForcefieldRingFeature {
 }
 
 impl RenderFeature3d for ForcefieldRingFeature {
+    fn descriptor(&self) -> nara::render3d::FeatureDescriptor {
+        nara::render3d::FeatureDescriptor::new(nara::render3d::RenderFeature3dStage::AfterOpaque)
+    }
+
     fn is_active_for_view(&self, _: &ExtractedView) -> bool {
         self.enabled
     }
 
-    fn extract(&mut self, world: &World, _frame: &RenderFramePacket) {
+    fn extract(&mut self, world: &World, _: &[&RenderFramePacket]) {
         if let Some(config) = world.get_resource::<FoundryConfig>() {
             self.time = config.time_seconds;
             self.enabled = config.forcefield_enabled;
@@ -270,9 +274,11 @@ impl RenderFeature3d for ForcefieldRingFeature {
 
     fn prepare(
         &mut self,
-        view: &RenderFeature3dView<'_>,
+        _frame: &nara::render3d::ViewFrameContext3d,
         gpu: &mut RenderFeature3dPrepare<'_, '_>,
+        board: &mut nara::render3d::ViewBlackboard<'_, '_>,
     ) -> Result<(), WgpuRenderError> {
+        let view = board.attachments();
         self.prepared_bind_groups.clear();
         if self.vertex_buffer.is_none() {
             let vertices = build_ring_strip_mesh(1.53, 0.031, 64, [1.0, 1.0, 1.0, 1.0]);
@@ -336,11 +342,13 @@ impl RenderFeature3d for ForcefieldRingFeature {
         Ok(())
     }
 
-    fn record(
+    fn draw(
         &mut self,
-        view: &RenderFeature3dView<'_>,
+        _frame: &nara::render3d::ViewFrameContext3d,
         pass: &mut wgpu::RenderPass<'_>,
+        board: &mut nara::render3d::ViewBlackboard<'_, '_>,
     ) -> Result<(), WgpuRenderError> {
+        let view = board.attachments();
         if !self.enabled || self.prepared_bind_groups.is_empty() {
             return Ok(());
         }
@@ -385,11 +393,17 @@ pub struct ScannerBeamFeature {
 }
 
 impl RenderFeature3d for ScannerBeamFeature {
+    fn descriptor(&self) -> nara::render3d::FeatureDescriptor {
+        nara::render3d::FeatureDescriptor::new(
+            nara::render3d::RenderFeature3dStage::AfterTransparent,
+        )
+    }
+
     fn is_active_for_view(&self, _: &ExtractedView) -> bool {
         self.enabled
     }
 
-    fn extract(&mut self, world: &World, _frame: &RenderFramePacket) {
+    fn extract(&mut self, world: &World, _: &[&RenderFramePacket]) {
         if let Some(config) = world.get_resource::<FoundryConfig>() {
             self.time = config.time_seconds;
             self.enabled = config.scanner_enabled;
@@ -400,9 +414,11 @@ impl RenderFeature3d for ScannerBeamFeature {
 
     fn prepare(
         &mut self,
-        view: &RenderFeature3dView<'_>,
+        _frame: &nara::render3d::ViewFrameContext3d,
         gpu: &mut RenderFeature3dPrepare<'_, '_>,
+        board: &mut nara::render3d::ViewBlackboard<'_, '_>,
     ) -> Result<(), WgpuRenderError> {
+        let view = board.attachments();
         self.prepared_bind_group = None;
         if self.vertex_buffer.is_none() {
             let vertices = build_ring_strip_mesh(1.0, 0.08, 72, [1.0, 1.0, 1.0, 1.0]);
@@ -459,11 +475,13 @@ impl RenderFeature3d for ScannerBeamFeature {
         Ok(())
     }
 
-    fn record(
+    fn draw(
         &mut self,
-        view: &RenderFeature3dView<'_>,
+        _frame: &nara::render3d::ViewFrameContext3d,
         pass: &mut wgpu::RenderPass<'_>,
+        board: &mut nara::render3d::ViewBlackboard<'_, '_>,
     ) -> Result<(), WgpuRenderError> {
+        let view = board.attachments();
         let (Some(vb), Some(group)) = (&self.vertex_buffer, &self.prepared_bind_group) else {
             return Ok(());
         };

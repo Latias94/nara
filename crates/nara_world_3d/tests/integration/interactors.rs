@@ -155,7 +155,7 @@ mod native {
     use nara_render_3d::{AmbientLight, Camera3d, Gpu3dPass, Render3dPlugin};
     use nara_render_core::{
         Extent2d, ExtractedViews, RenderFrameSourceGeneration, RenderImage2d, RenderImagePacket,
-        ViewDimension, build_image_render_frame_packet,
+        build_image_render_frame_packet,
         gpu::{GpuContext, RenderInput, Renderer, WgpuNativeWorkStats, readback_rgba8},
     };
     use nara_render_data::RenderLayers;
@@ -200,7 +200,7 @@ mod native {
         install_world_3d_features(&mut pass);
         renderer
             .passes_mut()
-            .register_view_pass(ViewDimension::ThreeD, pass)
+            .register_view_pass(nara_render_core::ViewPipelineId::RENDER_3D, pass)
             .unwrap();
 
         let mut app = App::new();

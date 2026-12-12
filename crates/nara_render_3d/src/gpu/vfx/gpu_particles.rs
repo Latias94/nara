@@ -1,4 +1,5 @@
-use std::{collections::HashMap, sync::Weak};
+use nara_render_core::gpu::GpuAllocationId;
+use std::collections::{HashMap, hash_map::Entry};
 
 use bytemuck::{Pod, Zeroable};
 use nara_app::VirtualTime;
@@ -10,10 +11,9 @@ use nara_render_core::{
 };
 use nara_render_data::RenderLayers;
 use nara_scene::spatial::{GlobalTransform3d, InheritedVisibility};
-use nara_window::{PrimaryWindowId, WindowId};
 
 use crate::{
-    Render3dShared, RenderFeature3d, RenderFeature3dPrepare, RenderFeature3dView,
+    RenderFeature3d, RenderFeature3dPrepare, RenderFeature3dView,
     gpu::fog::{empty_froxel_lut, froxel_lut_entry, froxel_lut_layout},
     shader::builtin::GPU_PARTICLES,
     vfx::{
@@ -31,7 +31,10 @@ use super::{
 };
 
 const LABEL: &str = "nara_gpu_particles_3d";
-const WORKGROUP_SIZE: u32 = 64;
+use crate::shader::builtin::{
+    GPU_PARTICLES_CS_BEGIN_WORKGROUP_SIZE, GPU_PARTICLES_CS_PREFIX_DEAD_WORKGROUP_SIZE,
+    GPU_PARTICLES_CS_RANK_DEAD_WORKGROUP_SIZE, GPU_PARTICLES_CS_SIMULATE_WORKGROUP_SIZE, dispatch,
+};
 const PARTICLE_STRIDE: u64 = 80;
 const INDIRECT_BYTES: u64 = 40;
 
@@ -48,8 +51,7 @@ pub(crate) struct GpuParticles {
     query: CachedQuery<EmitterQuery>,
     emitters: Vec<Emitter>,
     layers: HashMap<RenderViewId, RenderLayers>,
-    drivers: Vec<ParticleDriver>,
-    target_order: usize,
+    simulations: HashMap<Entity, RenderTarget>,
     time: VirtualTime,
     capture: u64,
     gpu: Option<DeviceParticles>,
@@ -64,72 +66,52 @@ struct Emitter {
     layers: RenderLayers,
 }
 
-struct ParticleDriver {
-    priority: (usize, u8, i32, RenderViewId),
-    layers: RenderLayers,
-}
-
-fn driver_for(drivers: &[ParticleDriver], layers: RenderLayers) -> Option<RenderViewId> {
-    drivers
-        .iter()
-        .filter(|view| view.layers.intersects(layers))
-        .min_by_key(|view| view.priority)
-        .map(|view| view.priority.3)
+fn claim_simulation(
+    simulations: &mut HashMap<Entity, RenderTarget>,
+    emitter: Entity,
+    target: RenderTarget,
+) -> bool {
+    if let Entry::Vacant(entry) = simulations.entry(emitter) {
+        entry.insert(target);
+        return true;
+    }
+    false
 }
 
 impl RenderFeature3d for GpuParticles {
-    fn begin_frame_extraction(&mut self, _: &World, _: &[&RenderFramePacket], _: bool) {
-        self.drivers.clear();
-        self.target_order = 0;
+    fn descriptor(&self) -> crate::FeatureDescriptor {
+        crate::FeatureDescriptor {
+            flags: crate::FeatureFlags::OPAQUE_DEPTH,
+            shared_reads: &[crate::AtmosphereLut::TEXTURE],
+            ..crate::FeatureDescriptor::new(crate::RenderFeature3dStage::AfterTransparent)
+        }
     }
 
-    fn finish_frame_extraction(&mut self, _: bool) {
-        self.drivers.clear();
+    fn finish_target(&mut self, frame: &RenderFramePacket, submitted: bool) {
+        if !submitted {
+            self.simulations
+                .retain(|_, target| *target != frame.temporal_target());
+        }
     }
 
-    fn plan_target(&mut self, world: &World, frame: &RenderFramePacket) {
-        // Planning follows target execution order, so the first consumer must simulate.
-        let target_order = self.target_order;
-        self.target_order += 1;
-        let primary = world
-            .get_resource::<PrimaryWindowId>()
-            .map_or(WindowId::PRIMARY, |primary| primary.0);
-        self.drivers.extend(
-            frame
-                .views()
-                .iter()
-                .filter(|view| view.dimension() == ViewDimension::ThreeD)
-                .map(|view| {
-                    let target_priority = match view.target {
-                        RenderTarget::PrimaryWindow => 0,
-                        RenderTarget::Window(id) if id == primary => 0,
-                        RenderTarget::Window(_) => 1,
-                        RenderTarget::Image(_) => 2,
-                    };
-                    ParticleDriver {
-                        priority: (target_order, target_priority, view.order, view.id),
-                        layers: camera_layers(world, view),
-                    }
-                }),
-        );
-    }
-
-    fn extract(&mut self, world: &World, frame: &RenderFramePacket) {
+    fn extract(&mut self, world: &World, frames: &[&RenderFramePacket]) {
+        self.simulations.clear();
         if self.world != Some(world.id()) {
             self.clear_caches();
             self.world = Some(world.id());
         }
         self.capture = self.capture.wrapping_add(1);
-        self.time = frame
-            .captured_time()
+        self.time = frames
+            .first()
+            .and_then(|frame| frame.captured_time())
             .map(|time| time.virtual_time())
             .or_else(|| world.get_resource::<VirtualTime>().copied())
             .unwrap_or_default();
         self.layers.clear();
         self.layers.extend(
-            frame
-                .views()
+            frames
                 .iter()
+                .flat_map(|frame| frame.views())
                 .filter(|view| view.dimension() == ViewDimension::ThreeD)
                 .map(|view| (view.id, camera_layers(world, view))),
         );
@@ -155,14 +137,11 @@ impl RenderFeature3d for GpuParticles {
             gpu.emitters.retain(|&entity, state| {
                 state.views.retain(|_, view| {
                     self.capture.wrapping_sub(view.used) <= 120
-                        && view
-                            .residency
-                            .as_ref()
-                            .is_none_or(|token| token.strong_count() > 0)
+                        && view.residency.as_ref().is_none_or(|token| token.is_live())
                         && view
                             .fog_residency
                             .as_ref()
-                            .is_none_or(|token| token.strong_count() > 0)
+                            .is_none_or(|token| token.is_live())
                 });
                 world
                     .get::<GpuParticleEmitter3d>(entity)
@@ -179,15 +158,13 @@ impl RenderFeature3d for GpuParticles {
         })
     }
 
-    fn needs_opaque_depth(&self) -> bool {
-        true
-    }
-
     fn prepare(
         &mut self,
-        view: &RenderFeature3dView<'_>,
+        _frame: &crate::ViewFrameContext3d,
         context: &mut RenderFeature3dPrepare<'_, '_>,
+        board: &mut crate::ViewBlackboard<'_, '_>,
     ) -> Result<(), WgpuRenderError> {
+        let view = board.attachments();
         self.draws.clear();
         let Some(&layers) = self.layers.get(&view.view.id) else {
             return Ok(());
@@ -200,9 +177,9 @@ impl RenderFeature3d for GpuParticles {
             self.gpu = None;
         }
         let gpu = self.gpu.get_or_insert_with(|| DeviceParticles::new(device));
-        let fog = view.shared_texture(Render3dShared::FROXEL_FOG_LABEL);
-        let (lut, fog_residency) = match &fog {
-            Some((lut, token)) => (*lut, Some(token)),
+        let fog = board.texture(crate::AtmosphereLut::TEXTURE);
+        let (lut, fog_residency) = match fog {
+            Some((lut, id)) => (lut, Some(id)),
             None => (&gpu.empty_froxel_lut, None),
         };
         let mut draws = 0;
@@ -212,8 +189,15 @@ impl RenderFeature3d for GpuParticles {
             .filter(|emitter| emitter.layers.intersects(layers))
         {
             let capacity = emitter.settings.capacity();
-            let groups = capacity.div_ceil(WORKGROUP_SIZE);
-            if groups > device.limits().max_compute_workgroups_per_dimension {
+            let groups = dispatch::dispatch_workgroups_1d(
+                capacity,
+                GPU_PARTICLES_CS_RANK_DEAD_WORKGROUP_SIZE,
+            )[0];
+            let simulate = dispatch::dispatch_workgroups_1d(
+                capacity,
+                GPU_PARTICLES_CS_SIMULATE_WORKGROUP_SIZE,
+            );
+            if groups.max(simulate[0]) > device.limits().max_compute_workgroups_per_dimension {
                 return Err(WgpuRenderError::Capacity(
                     "GPU particle emitter capacity exceeds device max_compute_workgroups_per_dimension",
                 ));
@@ -231,11 +215,8 @@ impl RenderFeature3d for GpuParticles {
                 .and_modify(|binding| {
                     if binding.depth != *depth
                         || binding.fog != *lut
-                        || !same_residency(
-                            binding.residency.as_ref(),
-                            view.opaque_depth_residency.as_ref(),
-                        )
-                        || !same_residency(binding.fog_residency.as_ref(), fog_residency)
+                        || binding.residency != view.opaque_depth_residency
+                        || binding.fog_residency != fog_residency
                     {
                         *binding = ViewBinding::new(
                             device,
@@ -262,23 +243,32 @@ impl RenderFeature3d for GpuParticles {
                     )
                 });
             binding.used = self.capture;
-            binding.residency = view.opaque_depth_residency.clone();
-            binding.fog_residency = fog_residency.cloned();
-            let params = Params::new(view, emitter, self.time);
+            binding.residency = view.opaque_depth_residency;
+            binding.fog_residency = fog_residency;
+            let range = board
+                .get::<crate::AtmosphereLut>()
+                .map_or([0.0; 4], |lut| lut.range);
+            let params = Params::new(view, emitter, self.time, range);
             context.write_buffer(&binding.uniform, 0, bytemuck::bytes_of(&params));
-            if driver_for(&self.drivers, emitter.layers) == Some(view.view.id) {
+            // The first recorded eligible view simulates for the submission. A later view
+            // can take over if the commands for this destination are discarded.
+            if claim_simulation(&mut self.simulations, emitter.entity, view.temporal.target) {
                 let mut compute = context.begin_compute_pass(&wgpu::ComputePassDescriptor {
                     label: Some(LABEL),
                     timestamp_writes: None,
                 });
                 compute.set_bind_group(0, &binding.compute, &[]);
-                for (pipeline, dispatch) in
-                    gpu.compute
-                        .iter()
-                        .zip([1, params.control[2], 1, params.control[2]])
-                {
+                for (pipeline, [x, y, z]) in gpu.compute.iter().zip([
+                    dispatch::dispatch_workgroups_1d(1, GPU_PARTICLES_CS_BEGIN_WORKGROUP_SIZE),
+                    [groups, 1, 1],
+                    dispatch::dispatch_workgroups_1d(
+                        1,
+                        GPU_PARTICLES_CS_PREFIX_DEAD_WORKGROUP_SIZE,
+                    ),
+                    simulate,
+                ]) {
                     compute.set_pipeline(pipeline);
-                    compute.dispatch_workgroups(dispatch, 1, 1);
+                    compute.dispatch_workgroups(x, y, z);
                 }
             }
             let key = DrawKey {
@@ -302,10 +292,11 @@ impl RenderFeature3d for GpuParticles {
         Ok(())
     }
 
-    fn record(
+    fn draw(
         &mut self,
-        _: &RenderFeature3dView<'_>,
+        _frame: &crate::ViewFrameContext3d,
         pass: &mut wgpu::RenderPass<'_>,
+        _board: &mut crate::ViewBlackboard<'_, '_>,
     ) -> Result<(), WgpuRenderError> {
         for draw in &self.draws {
             pass.set_pipeline(&draw.pipeline);
@@ -484,7 +475,10 @@ impl EmitterGpu {
     fn new(context: &mut RenderFeature3dPrepare<'_, '_>, capacity: u32) -> Self {
         let storage = wgpu::BufferUsages::STORAGE;
         let slots = u64::from(capacity);
-        let groups = u64::from(capacity.div_ceil(WORKGROUP_SIZE));
+        let groups = u64::from(
+            dispatch::dispatch_workgroups_1d(capacity, GPU_PARTICLES_CS_RANK_DEAD_WORKGROUP_SIZE)
+                [0],
+        );
         Self {
             capacity,
             views: HashMap::new(),
@@ -522,16 +516,8 @@ struct ViewBinding {
     compute: wgpu::BindGroup,
     draw: wgpu::BindGroup,
     used: u64,
-    residency: Option<Weak<()>>,
-    fog_residency: Option<Weak<()>>,
-}
-
-fn same_residency(a: Option<&Weak<()>>, b: Option<&Weak<()>>) -> bool {
-    match (a, b) {
-        (Some(a), Some(b)) => a.ptr_eq(b),
-        (None, None) => true,
-        _ => false,
-    }
+    residency: Option<GpuAllocationId>,
+    fog_residency: Option<GpuAllocationId>,
 }
 
 impl ViewBinding {
@@ -619,7 +605,12 @@ struct Params {
 }
 
 impl Params {
-    fn new(view: &RenderFeature3dView<'_>, emitter: &Emitter, time: VirtualTime) -> Self {
+    fn new(
+        view: &RenderFeature3dView<'_>,
+        emitter: &Emitter,
+        time: VirtualTime,
+        froxel_range: [f32; 4],
+    ) -> Self {
         let settings = emitter.settings;
         let clip = view.raster_relative_world_to_clip;
         let inverse = clip.inverse();
@@ -715,10 +706,13 @@ impl Params {
             control: [
                 shape,
                 emitter.entity.to_bits() as u32,
-                capacity.div_ceil(WORKGROUP_SIZE),
+                dispatch::dispatch_workgroups_1d(
+                    capacity,
+                    GPU_PARTICLES_CS_RANK_DEAD_WORKGROUP_SIZE,
+                )[0],
                 u32::from(settings.blend == VfxBlendMode::Additive),
             ],
-            froxel_range: view.froxel_range,
+            froxel_range,
             camera_high,
             camera_low,
             emitter_low,

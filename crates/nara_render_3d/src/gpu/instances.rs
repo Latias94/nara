@@ -1,3 +1,4 @@
+use nara_render_core::gpu::mesh_asset::MeshKey;
 use std::{
     collections::{BTreeSet, HashMap, HashSet},
     ops::Range,
@@ -31,7 +32,6 @@ use crate::{
 use super::{
     CachedQuery,
     lod::{DrawRequest, LodFrame, LodViews, Variant},
-    mesh::MeshKey,
     morph::MorphFrame,
     scene::{Matrix, SkinWinding, skin_joint_range, skinned_bounds},
 };

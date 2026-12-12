@@ -137,16 +137,10 @@ fn recording_reuses_each_targets_planned_lighting() {
         batches.replace(vec![batch(&packet.views()[0], 0, Color::WHITE, None)]);
         world.insert_resource(batches);
         update_ambient(&mut world, Color::rgb(channel, 0.0, 0.0));
-        pass.prepare(&world, packet);
+        pass.extract(&world, packet, &|_, _| false);
         assert_eq!(capture(&pass).x, channel);
     }
-    update_ambient(&mut world, Color::BLACK);
-    pass.begin_frame();
-    pass.prepare(&world, &first);
-    assert_eq!(capture(&pass).x, 0.25);
-    pass.prepare(&world, &second);
-    assert_eq!(capture(&pass).x, 0.5);
-    assert!(pass.planned_lighting.is_empty());
+    pass.finish_frame_extraction(true);
 }
 
 #[test]
