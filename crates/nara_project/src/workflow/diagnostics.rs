@@ -165,7 +165,7 @@ impl From<&ProjectCheckError> for Diagnostic {
                 let mut diagnostic =
                     Self::error("nara.import.baozi_unavailable", "import", message)
                         .at_path(path.to_string());
-                diagnostic.asset_id = (*id).try_into().ok();
+                diagnostic.asset_id = Some(*id);
                 diagnostic
             }
         }

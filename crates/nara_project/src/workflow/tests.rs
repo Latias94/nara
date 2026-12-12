@@ -1,6 +1,7 @@
 use std::{collections::BTreeSet, fs, path::Path, process::ExitStatus};
 
 use nara_asset::{AssetScanMode, AssetSourceKind, AssetSourcePath, ProjectAssetDatabase};
+#[cfg(feature = "delivery")]
 use nara_core::AssetId;
 use nara_reflect::ComponentSchemaCatalog;
 
@@ -156,6 +157,9 @@ fn starters_generate_fresh_ids_and_resolve_their_own_assets() {
                 .unwrap()
                 .starts_with(b"\x89PNG\r\n\x1a\n")
         );
+
+        #[cfg(not(feature = "delivery"))]
+        let _ = &asset_ids;
 
         #[cfg(feature = "delivery")]
         {

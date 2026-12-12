@@ -70,7 +70,10 @@ use nara_app::{
     RuntimeControlRejection, RuntimeTimeContinuation, RuntimeTimeContinuationError,
     RuntimeTimeContinuationRejection,
 };
-#[cfg(all(feature = "supervised-play", any(unix, windows)))]
+#[cfg(any(
+    all(feature = "supervised-play", any(unix, windows)),
+    all(test, not(target_arch = "wasm32"))
+))]
 use nara_app::{RuntimeControlStatus, RuntimeControlTicket};
 #[cfg(all(test, not(target_arch = "wasm32")))]
 use nara_ecs::{Entity, Messages};
