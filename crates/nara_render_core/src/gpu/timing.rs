@@ -2,17 +2,24 @@ use std::{collections::VecDeque, sync::Arc, time::Duration};
 
 use nara_app::profiling::{ChromeTraceRecorder, GpuTraceSpan, TraceInstant};
 
-use crate::{RenderFramePacket, RenderFrameSourceGeneration, RenderTarget, graph::PassId};
+use crate::{
+    RenderFramePacket, RenderFrameSourceGeneration, RenderTarget, RenderViewId, graph::PassId,
+};
 
 use super::{
-    GpuContext, GpuEpoch, GpuMap, GpuSubmission, GpuWorkStatus, SubmissionTicket, work::GpuBoundary,
+    GpuContext, GpuEpoch, GpuMap, GpuMapBuffer, GpuSubmission, GpuWorkStatus, SubmissionTicket,
+    WgpuRenderError, work::GpuBoundary,
 };
 
 const SLOT_COUNT: usize = 3;
 const COMPLETED_TIMING_LIMIT: usize = 32;
-const MAX_PROFILED_PASSES: usize = 64;
-const QUERY_COUNT: u32 = 2 + 2 * MAX_PROFILED_PASSES as u32;
-const QUERY_SIZE: u64 = std::mem::size_of::<u64>() as u64;
+pub const MAX_PROFILED_SCOPES: usize = 128;
+const QUERY_COUNT: u32 = 2 * MAX_PROFILED_SCOPES as u32;
+const QUERY_SIZE: u64 = wgpu::QUERY_SIZE as u64;
+const _: () = {
+    assert!(QUERY_COUNT <= wgpu::QUERY_SET_MAX_QUERIES);
+    assert!(MAX_PROFILED_SCOPES <= u8::MAX as usize + 1);
+};
 
 /// GPU execution time between the endpoints of a render submission. Presentation is outside
 /// this interval. The result arrives asynchronously and carries its original frame identity.
@@ -39,26 +46,124 @@ pub struct GpuPassTimings {
     pub frame: GpuFrameTiming,
     pub passes: Arc<[GpuPassTiming]>,
     pub submitted_at: TraceInstant,
+    scopes: GpuScopeTimings,
 }
 
 impl GpuPassTimings {
-    /// Uses CPU queue submission as an approximate origin for the GPU timestamps. Pass offsets
-    /// and durations come from GPU queries. Queue delay is outside this clock correlation.
+    /// Returns the complete scope tree for this graph sample.
+    pub const fn scopes(&self) -> &GpuScopeTimings {
+        &self.scopes
+    }
+
+    /// Converts just the compiled graph nodes to trace events.
     pub fn to_trace_spans(&self, recorder: &ChromeTraceRecorder) -> Vec<GpuTraceSpan> {
-        let frame_start = recorder.timestamp_us(self.submitted_at);
-        self.passes
+        self.scopes.trace_spans(recorder, |scope| {
+            matches!(scope.kind, GpuScopeKind::Pass(_))
+        })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GpuScopeKind {
+    Frame,
+    Target(RenderTarget),
+    View(RenderViewId),
+    Pass(PassId),
+    Subpass(&'static str),
+}
+
+impl GpuScopeKind {
+    const fn label(self) -> &'static str {
+        match self {
+            Self::Frame => "Frame",
+            Self::Target(RenderTarget::Window(_) | RenderTarget::PrimaryWindow) => "Window target",
+            Self::Target(RenderTarget::Image(_)) => "Image target",
+            Self::View(_) => "View",
+            Self::Pass(id) => id.0,
+            Self::Subpass(label) => label,
+        }
+    }
+}
+
+/// One interval in submission order. The CPU interval measures command encoding.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GpuTimingScope {
+    pub index: u16,
+    pub parent: Option<u16>,
+    pub depth: u8,
+    pub kind: GpuScopeKind,
+    pub label: &'static str,
+    pub target: Option<RenderTarget>,
+    pub cpu_start: TraceInstant,
+    pub cpu_duration: Duration,
+    pub gpu_start_offset: Option<Duration>,
+    pub gpu_duration: Option<Duration>,
+}
+
+/// A bounded scope tree stored in preorder. Scope indices are local to this sample.
+#[derive(Debug, Clone)]
+pub struct GpuScopeTimings {
+    scopes: Arc<[GpuTimingScope]>,
+    frame_index: u64,
+    submitted_at: TraceInstant,
+}
+
+impl GpuScopeTimings {
+    /// Returns the recorded prefix, starting with the frame scope.
+    pub fn flat(&self) -> &[GpuTimingScope] {
+        &self.scopes
+    }
+
+    pub fn root(&self) -> Option<&GpuTimingScope> {
+        self.scopes.first()
+    }
+
+    pub fn children(&self, parent: u16) -> impl Iterator<Item = &GpuTimingScope> {
+        let depth = self
+            .scopes
+            .get(usize::from(parent))
+            .map(|scope| scope.depth);
+        self.scopes
             .iter()
-            .filter_map(|pass| {
-                let start = pass.start_offset?;
-                let duration = pass.duration?;
+            .skip(usize::from(parent) + 1)
+            .take_while(move |scope| depth.is_some_and(|depth| scope.depth > depth))
+            .filter(move |scope| scope.parent == Some(parent))
+    }
+
+    /// Uses CPU queue submission as an approximate origin for the GPU timeline.
+    /// Each event also carries the actual CPU encoding interval on the recorder's clock.
+    pub fn to_trace_spans(&self, recorder: &ChromeTraceRecorder) -> Vec<GpuTraceSpan> {
+        self.trace_spans(recorder, |_| true)
+    }
+
+    fn trace_spans(
+        &self,
+        recorder: &ChromeTraceRecorder,
+        include: impl Fn(&GpuTimingScope) -> bool,
+    ) -> Vec<GpuTraceSpan> {
+        let frame_start = recorder.timestamp_us(self.submitted_at);
+        self.scopes
+            .iter()
+            .filter(|scope| include(scope))
+            .filter_map(|scope| {
+                let start = scope.gpu_start_offset?;
+                let duration = scope.gpu_duration?;
                 let offset_us = u64::try_from(start.as_micros()).ok()?;
                 let end_us = u64::try_from(start.checked_add(duration)?.as_micros()).ok()?;
                 Some(GpuTraceSpan {
-                    label: pass.id.0.into(),
-                    target: format!("{:?}", pass.target),
+                    label: scope.label.into(),
+                    target: scope
+                        .target
+                        .map_or_else(String::new, |target| format!("{target:?}")),
                     start_us: frame_start.saturating_add(offset_us),
                     duration_us: end_us - offset_us,
-                    frame_index: self.frame.frame_index,
+                    frame_index: self.frame_index,
+                    scope_index: scope.index,
+                    parent: scope.parent,
+                    depth: scope.depth,
+                    cpu_start_us: recorder.timestamp_us(scope.cpu_start),
+                    cpu_duration_us: scope.cpu_duration.as_micros().min(u128::from(u64::MAX))
+                        as u64,
                 })
             })
             .collect()
@@ -68,6 +173,7 @@ impl GpuPassTimings {
 /// A bounded ring of timestamp readbacks and a history of completed samples by submission.
 /// A busy device can skip a sample without blocking.
 pub struct GpuTimestampProfiler {
+    epoch: GpuEpoch,
     slots: [Slot; SLOT_COUNT],
     encoder_timestamps: bool,
     sample_period_ns: f64,
@@ -132,7 +238,7 @@ fn write_timestamp(
 struct Slot {
     queries: wgpu::QuerySet,
     resolved: wgpu::Buffer,
-    readback: super::GpuMapBuffer,
+    readback: GpuMapBuffer,
     pending: Option<PendingTiming>,
 }
 
@@ -141,37 +247,112 @@ struct PendingTiming {
     frame_index: u64,
     submitted_at: TraceInstant,
     map: GpuMap,
-    passes: Vec<(RenderTarget, PassId)>,
+    scopes: Vec<GpuTimingScope>,
 }
 
 pub(super) struct TimestampRecording {
     index: usize,
     encoder_timestamps: bool,
-    queries: Option<wgpu::QuerySet>,
-    passes: Vec<(RenderTarget, PassId)>,
+    queries: wgpu::QuerySet,
+    scopes: Vec<GpuTimingScope>,
+    active: Option<u16>,
 }
 
 impl TimestampRecording {
-    pub(super) fn begin_pass(
+    fn begin_scope(
         &mut self,
         encoder: &mut wgpu::CommandEncoder,
-        target: RenderTarget,
-        id: PassId,
-    ) -> Option<u32> {
-        let queries = self.queries.as_ref()?;
-        if self.passes.len() == MAX_PROFILED_PASSES {
+        kind: GpuScopeKind,
+    ) -> Option<u16> {
+        if self.scopes.len() == MAX_PROFILED_SCOPES {
             return None;
         }
-        let start = 2 + 2 * self.passes.len() as u32;
-        self.passes.push((target, id));
-        write_timestamp(encoder, queries, start, self.encoder_timestamps);
-        Some(start + 1)
+        let parent = self.active;
+        let parent_scope = parent.and_then(|index| self.scopes.get(usize::from(index)));
+        let index = self.scopes.len() as u16;
+        self.scopes.push(GpuTimingScope {
+            index,
+            parent,
+            depth: parent_scope.map_or(0, |scope| scope.depth + 1),
+            kind,
+            label: kind.label(),
+            target: match kind {
+                GpuScopeKind::Target(target) => Some(target),
+                _ => parent_scope.and_then(|scope| scope.target),
+            },
+            cpu_start: TraceInstant::now(),
+            cpu_duration: Duration::ZERO,
+            gpu_start_offset: None,
+            gpu_duration: None,
+        });
+        self.active = Some(index);
+        self.write_timestamp(encoder, 2 * u32::from(index));
+        Some(index)
     }
 
-    pub(super) fn end_pass(&self, encoder: &mut wgpu::CommandEncoder, end: u32) {
-        if let Some(queries) = &self.queries {
-            write_timestamp(encoder, queries, end, self.encoder_timestamps);
+    fn end_scope(&mut self, encoder: &mut wgpu::CommandEncoder, index: u16) {
+        if let Some(scope) = self.scopes.get_mut(usize::from(index)) {
+            scope.cpu_duration = TraceInstant::now().saturating_duration_since(scope.cpu_start);
+            self.active = scope.parent;
+            self.write_timestamp(encoder, 2 * u32::from(index) + 1);
         }
+    }
+
+    fn write_timestamp(&self, encoder: &mut wgpu::CommandEncoder, index: u32) {
+        write_timestamp(encoder, &self.queries, index, self.encoder_timestamps);
+    }
+
+    pub(super) fn end_frame(&mut self, encoder: &mut wgpu::CommandEncoder) {
+        if self.scopes.is_empty() {
+            self.write_timestamp(encoder, 1);
+        } else {
+            self.end_scope(encoder, 0);
+        }
+    }
+
+    /// Isolated target encoders can be discarded while the frame remains open.
+    pub(super) fn checkpoint(&self) -> usize {
+        self.scopes.len()
+    }
+
+    pub(super) fn discard_target(&mut self, checkpoint: usize) {
+        self.scopes.truncate(checkpoint);
+    }
+}
+
+pub(super) trait ScopeContext {
+    fn scope_parts(&mut self) -> (&mut wgpu::CommandEncoder, Option<&mut TimestampRecording>);
+}
+
+/// Passes a reborrow into the closure so the guard always owns encoder cleanup.
+pub(super) fn record_scope<T: ScopeContext, R>(
+    context: &mut T,
+    kind: GpuScopeKind,
+    record: impl FnOnce(&mut T) -> R,
+) -> R {
+    let (encoder, timing) = context.scope_parts();
+    encoder.push_debug_group(kind.label());
+    // The frame's timestamp interval can span several command buffers. Its debug groups
+    // open and close in the command buffers that contain the work.
+    let index = timing
+        .filter(|timing| kind != GpuScopeKind::Frame && timing.active.is_some())
+        .and_then(|timing| timing.begin_scope(encoder, kind));
+    let guard = ScopeGuard { context, index };
+    record(guard.context)
+}
+
+struct ScopeGuard<'a, T: ScopeContext> {
+    context: &'a mut T,
+    index: Option<u16>,
+}
+
+impl<T: ScopeContext> Drop for ScopeGuard<'_, T> {
+    fn drop(&mut self) {
+        let (encoder, timing) = self.context.scope_parts();
+        if let (Some(index), Some(timing)) = (self.index, timing) {
+            timing.end_scope(encoder, index);
+        }
+        encoder.pop_debug_group();
     }
 }
 
@@ -218,6 +399,7 @@ impl GpuTimestampProfiler {
             pending: None,
         });
         Some(Self {
+            epoch: context.epoch(),
             slots,
             encoder_timestamps: features.contains(wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS),
             sample_period_ns,
@@ -225,26 +407,34 @@ impl GpuTimestampProfiler {
         })
     }
 
-    /// Writes the first timestamp and returns its slot. Call `resolve` before submit or discard
-    /// the encoder.
-    pub fn begin(&self, encoder: &mut wgpu::CommandEncoder) -> Option<usize> {
+    pub(super) fn begin_recording(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        profile_scopes: bool,
+    ) -> Option<TimestampRecording> {
         let index = self.slots.iter().position(|slot| slot.pending.is_none())?;
-        write_timestamp(
-            encoder,
-            &self.slots[index].queries,
-            0,
-            self.encoder_timestamps,
-        );
-        Some(index)
+        let mut recording = TimestampRecording {
+            index,
+            encoder_timestamps: self.encoder_timestamps,
+            queries: self.slots[index].queries.clone(),
+            scopes: Vec::new(),
+            active: None,
+        };
+        if profile_scopes {
+            recording.begin_scope(encoder, GpuScopeKind::Frame);
+        } else {
+            recording.write_timestamp(encoder, 0);
+        }
+        Some(recording)
     }
 
-    pub fn resolve(&self, index: usize, encoder: &mut wgpu::CommandEncoder) {
-        self.resolve_queries(index, encoder, 2);
-    }
-
-    fn resolve_queries(&self, index: usize, encoder: &mut wgpu::CommandEncoder, count: u32) {
-        let slot = &self.slots[index];
-        write_timestamp(encoder, &slot.queries, 1, self.encoder_timestamps);
+    pub(super) fn resolve_recording(
+        &self,
+        recording: &TimestampRecording,
+        encoder: &mut wgpu::CommandEncoder,
+    ) {
+        let slot = &self.slots[recording.index];
+        let count = 2 * recording.scopes.len().max(1) as u32;
         encoder.resolve_query_set(&slot.queries, 0..count, &slot.resolved, 0);
         encoder.copy_buffer_to_buffer(
             &slot.resolved,
@@ -253,29 +443,6 @@ impl GpuTimestampProfiler {
             0,
             u64::from(count) * QUERY_SIZE,
         );
-    }
-
-    pub(super) fn begin_recording(
-        &self,
-        encoder: &mut wgpu::CommandEncoder,
-        profile_passes: bool,
-    ) -> Option<TimestampRecording> {
-        let index = self.begin(encoder)?;
-        Some(TimestampRecording {
-            index,
-            encoder_timestamps: self.encoder_timestamps,
-            queries: profile_passes.then(|| self.slots[index].queries.clone()),
-            passes: Vec::new(),
-        })
-    }
-
-    pub(super) fn resolve_recording(
-        &self,
-        recording: &TimestampRecording,
-        encoder: &mut wgpu::CommandEncoder,
-    ) {
-        let passes = recording.passes.len() as u32;
-        self.resolve_queries(recording.index, encoder, 2 + 2 * passes);
     }
 
     pub(super) fn submit_recording(
@@ -296,60 +463,72 @@ impl GpuTimestampProfiler {
                 frame_index: packet.frame_index(),
                 submitted_at,
                 map,
-                passes: recording.passes,
+                scopes: recording.scopes,
             });
         }
     }
 
     pub fn collect(&mut self, epoch: GpuEpoch) {
+        if self.epoch != epoch {
+            return;
+        }
         for slot in &mut self.slots {
-            let Some(pending) = slot
+            let Some(mut pending) = slot
                 .pending
                 .take_if(|pending| pending.map.status(epoch) != GpuWorkStatus::Pending)
             else {
                 continue;
             };
-            if pending.map.status(epoch) != GpuWorkStatus::Complete {
-                continue;
-            }
-            let readback = slot.readback.buffer();
-            if let Ok(data) = readback.get_mapped_range(..)
-                && let Some(start) = timestamp(&data, 0)
-                && let Some(duration) =
-                    timestamp(&data, 1).and_then(|end| elapsed(start, end, self.sample_period_ns))
-                && pending.map.status(epoch) == GpuWorkStatus::Complete
-            {
+            let period = self.sample_period_ns;
+            let sample = read_mapped(&slot.readback, &pending.map, epoch, |data| {
+                let start = timestamp(data, 0)?;
+                let duration = elapsed(start, timestamp(data, 1)?, period)?;
                 let frame = GpuFrameTiming {
                     source: pending.source,
                     frame_index: pending.frame_index,
                     duration,
                 };
-                let passes = (!pending.passes.is_empty()).then(|| GpuPassTimings {
-                    frame,
-                    submitted_at: pending.submitted_at,
-                    passes: pending
-                        .passes
-                        .into_iter()
-                        .enumerate()
-                        .map(|(index, (target, id))| {
-                            let pass_start = timestamp(&data, 2 + 2 * index);
-                            let pass_end = timestamp(&data, 3 + 2 * index);
-                            GpuPassTiming {
-                                target,
+                for scope in &mut pending.scopes {
+                    let index = 2 * usize::from(scope.index);
+                    let scope_start = timestamp(data, index);
+                    scope.gpu_start_offset =
+                        scope_start.and_then(|tick| elapsed(start, tick, period));
+                    scope.gpu_duration = scope_start
+                        .zip(timestamp(data, index + 1))
+                        .and_then(|(start, end)| elapsed(start, end, period));
+                }
+                let passes = (!pending.scopes.is_empty()).then(|| {
+                    let scopes = std::mem::take(&mut pending.scopes);
+                    let passes = scopes
+                        .iter()
+                        .filter_map(|scope| {
+                            let GpuScopeKind::Pass(id) = scope.kind else {
+                                return None;
+                            };
+                            Some(GpuPassTiming {
+                                target: scope.target?,
                                 id,
-                                start_offset: pass_start
-                                    .and_then(|value| elapsed(start, value, self.sample_period_ns)),
-                                duration: pass_start.zip(pass_end).and_then(|(start, end)| {
-                                    elapsed(start, end, self.sample_period_ns)
-                                }),
-                            }
+                                start_offset: scope.gpu_start_offset,
+                                duration: scope.gpu_duration,
+                            })
                         })
-                        .collect(),
+                        .collect();
+                    GpuPassTimings {
+                        frame,
+                        passes,
+                        submitted_at: pending.submitted_at,
+                        scopes: GpuScopeTimings {
+                            scopes: scopes.into(),
+                            frame_index: frame.frame_index,
+                            submitted_at: pending.submitted_at,
+                        },
+                    }
                 });
-                self.completed
-                    .publish(pending.map.ticket(), CompletedTiming { frame, passes });
+                Some(CompletedTiming { frame, passes })
+            });
+            if let Some(sample) = sample {
+                self.completed.publish(pending.map.ticket(), sample);
             }
-            readback.unmap();
         }
     }
 
@@ -391,6 +570,181 @@ fn timestamp(bytes: &[u8], index: usize) -> Option<u64> {
 fn elapsed(start: u64, end: u64, period_ns: f64) -> Option<Duration> {
     let ticks = end.checked_sub(start)?;
     Duration::try_from_secs_f64(ticks as f64 * period_ns * 1e-9).ok()
+}
+
+struct UnmapBuffer<'a>(&'a wgpu::Buffer);
+
+impl Drop for UnmapBuffer<'_> {
+    fn drop(&mut self) {
+        self.0.unmap();
+    }
+}
+
+fn read_mapped<T>(
+    buffer: &GpuMapBuffer,
+    map: &GpuMap,
+    epoch: GpuEpoch,
+    read: impl FnOnce(&[u8]) -> Option<T>,
+) -> Option<T> {
+    let buffer = buffer.buffer();
+    let _unmap = UnmapBuffer(buffer);
+    if map.status(epoch) != GpuWorkStatus::Complete {
+        return None;
+    }
+    let data = buffer.get_mapped_range(..).ok()?;
+    let value = read(&data)?;
+    (map.status(epoch) == GpuWorkStatus::Complete).then_some(value)
+}
+
+pub(super) const GPU_COUNTER_COUNT: usize = 128;
+const COUNTER_BUFFER_SIZE: u64 = (GPU_COUNTER_COUNT * size_of::<u32>()) as u64;
+
+/// GPU-writable counter banks and their readbacks, owned by one device epoch.
+pub(super) struct GpuCounterPool {
+    epoch: GpuEpoch,
+    slots: [CounterSlot; SLOT_COUNT],
+    next_slot: usize,
+}
+
+struct CounterSlot {
+    storage: wgpu::Buffer,
+    readback: GpuMapBuffer,
+    pending: Option<GpuMap>,
+    completed: Option<(SubmissionTicket, [u32; GPU_COUNTER_COUNT])>,
+}
+
+pub(super) struct CounterRecording {
+    index: usize,
+    storage: wgpu::Buffer,
+    pub(super) used: bool,
+}
+
+impl CounterRecording {
+    pub(super) fn buffer(&mut self, encoder: &mut wgpu::CommandEncoder) -> &wgpu::Buffer {
+        if !self.used {
+            encoder.clear_buffer(&self.storage, 0, None);
+            self.used = true;
+        }
+        &self.storage
+    }
+}
+
+impl GpuCounterPool {
+    pub(super) fn new(context: &GpuContext) -> Result<Self, WgpuRenderError> {
+        context.owner()?.check_live()?;
+        let device = context.device();
+        let limits = device.limits();
+        if limits.max_storage_buffers_per_shader_stage == 0
+            || COUNTER_BUFFER_SIZE
+                > limits
+                    .max_buffer_size
+                    .min(limits.max_storage_buffer_binding_size)
+        {
+            return Err(WgpuRenderError::Capacity("GPU counter buffer"));
+        }
+        let slots = std::array::from_fn(|_| {
+            let storage = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("nara_gpu_counters"),
+                size: COUNTER_BUFFER_SIZE,
+                usage: wgpu::BufferUsages::STORAGE
+                    | wgpu::BufferUsages::COPY_SRC
+                    | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            let readback = context.create_map_buffer(&wgpu::BufferDescriptor {
+                label: Some("nara_gpu_counter_readback"),
+                size: COUNTER_BUFFER_SIZE,
+                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                mapped_at_creation: false,
+            });
+            context.record_compute_buffer_creation();
+            context.record_compute_buffer_creation();
+            CounterSlot {
+                storage,
+                readback,
+                pending: None,
+                completed: None,
+            }
+        });
+        Ok(Self {
+            epoch: context.epoch(),
+            slots,
+            next_slot: 0,
+        })
+    }
+
+    pub(super) fn begin(&mut self, epoch: GpuEpoch) -> Option<CounterRecording> {
+        if self.epoch != epoch {
+            return None;
+        }
+        let index = (0..SLOT_COUNT)
+            .map(|offset| (self.next_slot + offset) % SLOT_COUNT)
+            .find(|&index| self.slots[index].pending.is_none())?;
+        self.next_slot = (index + 1) % SLOT_COUNT;
+        Some(CounterRecording {
+            index,
+            storage: self.slots[index].storage.clone(),
+            used: false,
+        })
+    }
+
+    pub(super) fn resolve(&self, recording: &CounterRecording, encoder: &mut wgpu::CommandEncoder) {
+        if recording.used {
+            encoder.copy_buffer_to_buffer(
+                &recording.storage,
+                0,
+                self.slots[recording.index].readback.buffer(),
+                0,
+                COUNTER_BUFFER_SIZE,
+            );
+        }
+    }
+
+    pub(super) fn submit(
+        &mut self,
+        recording: CounterRecording,
+        context: &GpuContext,
+        owner: &GpuBoundary<'_>,
+        submission: &GpuSubmission,
+    ) {
+        if recording.used {
+            let slot = &mut self.slots[recording.index];
+            slot.pending = context
+                .map_buffer_owned(owner, submission, &slot.readback, wgpu::MapMode::Read)
+                .ok();
+        }
+    }
+
+    pub(super) fn collect(&mut self, epoch: GpuEpoch) {
+        if self.epoch != epoch {
+            return;
+        }
+        for slot in &mut self.slots {
+            let Some(map) = slot
+                .pending
+                .take_if(|map| map.status(epoch) != GpuWorkStatus::Pending)
+            else {
+                continue;
+            };
+            if let Some(values) = read_mapped(&slot.readback, &map, epoch, |data| {
+                let words: &[[u8; 4]; GPU_COUNTER_COUNT] =
+                    data.as_chunks::<4>().0.try_into().ok()?;
+                Some(words.map(u32::from_le_bytes))
+            }) {
+                slot.completed = Some((map.ticket(), values));
+            }
+        }
+    }
+
+    pub(super) fn for_submission(&self, ticket: SubmissionTicket) -> Option<&[u32]> {
+        if self.epoch != ticket.epoch {
+            return None;
+        }
+        self.slots.iter().find_map(|slot| {
+            let (sample_ticket, values) = slot.completed.as_ref()?;
+            (*sample_ticket == ticket).then_some(values.as_slice())
+        })
+    }
 }
 
 #[cfg(test)]

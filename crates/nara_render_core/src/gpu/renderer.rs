@@ -15,8 +15,14 @@ use crate::{
     ClearColor, Color, Extent2d, PostProcessMode, RenderFrame, RenderFramePacket,
     RenderFrameTarget, RenderImage2d, RenderImagePacket, RenderPresentationStamp, RenderTarget,
     RenderTargetDependency, ViewDimension, ViewLoadOp, frame::order_target_dependencies,
+    graph::CompiledPass,
 };
 
+#[cfg(feature = "gpu-timestamps")]
+use super::timing::{
+    self, CounterRecording, GpuCounterPool, GpuScopeKind, GpuScopeTimings, ScopeContext,
+    TimestampRecording,
+};
 use super::{
     GpuContext, GpuFrameResources, GpuSubmission, PooledTextureDescriptor, PostProcessSettings,
     RenderPassContext, RenderPassRegistry, RenderTargetView, TextureCache, TextureCacheStats,
@@ -139,9 +145,30 @@ struct SubmissionRecording<'a> {
     encoder: &'a mut wgpu::CommandEncoder,
     work: &'a mut WgpuNativeWorkStats,
     #[cfg(feature = "gpu-timestamps")]
-    timing: Option<&'a mut super::timing::TimestampRecording>,
+    timing: Option<&'a mut TimestampRecording>,
+    #[cfg(feature = "gpu-timestamps")]
+    counters: Option<&'a mut CounterRecording>,
     #[cfg(feature = "debug-draw")]
     debug_shadows: bool,
+}
+
+impl SubmissionRecording<'_> {
+    fn record_frame<R>(&mut self, grouped: bool, record: impl FnOnce(&mut Self) -> R) -> R {
+        #[cfg(feature = "gpu-timestamps")]
+        if grouped {
+            return timing::record_scope(self, GpuScopeKind::Frame, record);
+        }
+        #[cfg(not(feature = "gpu-timestamps"))]
+        let _ = grouped;
+        record(self)
+    }
+}
+
+#[cfg(feature = "gpu-timestamps")]
+impl ScopeContext for SubmissionRecording<'_> {
+    fn scope_parts(&mut self) -> (&mut wgpu::CommandEncoder, Option<&mut TimestampRecording>) {
+        (self.encoder, self.timing.as_deref_mut())
+    }
 }
 
 struct TargetReport {
@@ -239,6 +266,10 @@ pub struct Renderer {
     context: GpuContext,
     #[cfg(feature = "gpu-timestamps")]
     timing: Option<super::GpuTimestampProfiler>,
+    #[cfg(feature = "gpu-timestamps")]
+    profile_gpu_scopes: bool,
+    #[cfg(feature = "gpu-timestamps")]
+    counters: Option<GpuCounterPool>,
     error_cursor: u64,
     resources: GpuFrameResources,
     canvas: CanvasPipelines,
@@ -248,11 +279,19 @@ pub struct Renderer {
 }
 
 impl Renderer {
+    /// Number of shader counter words shared by passes in one submission.
+    #[cfg(feature = "gpu-timestamps")]
+    pub const GPU_COUNTER_COUNT: usize = timing::GPU_COUNTER_COUNT;
+
     pub fn new(context: GpuContext) -> Self {
         let resources = GpuFrameResources::new(&context);
         Self {
             #[cfg(feature = "gpu-timestamps")]
             timing: super::GpuTimestampProfiler::new(&context),
+            #[cfg(feature = "gpu-timestamps")]
+            profile_gpu_scopes: false,
+            #[cfg(feature = "gpu-timestamps")]
+            counters: None,
             context,
             error_cursor: 0,
             resources,
@@ -314,17 +353,20 @@ impl Renderer {
                 self.context.collect(&owner)?;
             }
             self.context.check_signal(&mut self.error_cursor)?;
-            Ok(status)
-        })();
-        match &result {
-            Err(error) if invalidates_gpu_caches(error) => self.discard_caches(),
             #[cfg(feature = "gpu-timestamps")]
-            Ok(_) => {
+            {
+                let epoch = self.context.epoch();
                 if let Some(timing) = &mut self.timing {
-                    timing.collect(self.context.epoch());
+                    timing.collect(epoch);
+                }
+                if let Some(counters) = &mut self.counters {
+                    counters.collect(epoch);
                 }
             }
-            _ => {}
+            Ok(status)
+        })();
+        if result.as_ref().is_err_and(invalidates_gpu_caches) {
+            self.discard_caches();
         }
         result
     }
@@ -338,6 +380,34 @@ impl Renderer {
     #[cfg(feature = "gpu-timestamps")]
     pub fn latest_gpu_pass_timings(&self) -> Option<&super::GpuPassTimings> {
         self.timing.as_ref()?.latest_passes()
+    }
+
+    /// Requests nested scopes independently of the world's render diagnostics resource.
+    #[cfg(feature = "gpu-timestamps")]
+    pub fn set_gpu_scope_profiling(&mut self, enabled: bool) {
+        self.profile_gpu_scopes = enabled;
+    }
+
+    /// The full scope tree of the latest completed sample, when requested.
+    #[cfg(feature = "gpu-timestamps")]
+    pub fn latest_gpu_scope_timings(&self) -> Option<&GpuScopeTimings> {
+        Some(self.latest_gpu_pass_timings()?.scopes())
+    }
+
+    /// Preallocates the counter banks for this renderer's epoch. Repeated calls reuse them.
+    #[cfg(feature = "gpu-timestamps")]
+    pub fn enable_gpu_counters(&mut self) -> Result<(), WgpuRenderError> {
+        if self.counters.is_none() {
+            self.counters = Some(GpuCounterPool::new(&self.context)?);
+        }
+        Ok(())
+    }
+
+    /// Returns a completed counter sample after polling. The slot retains its values until
+    /// its next successful readback. An unused bank produces no sample for that submission.
+    #[cfg(feature = "gpu-timestamps")]
+    pub fn gpu_counters_for_submission(&self, ticket: super::SubmissionTicket) -> Option<&[u32]> {
+        self.counters.as_ref()?.for_submission(ticket)
     }
 
     /// Returns the retained frame and optional graph timings after polling the renderer.
@@ -405,6 +475,7 @@ impl Renderer {
         #[cfg(feature = "gpu-timestamps")]
         {
             self.timing = None;
+            self.counters = None;
         }
     }
 
@@ -414,7 +485,7 @@ impl Renderer {
         let passes = std::mem::take(&mut self.passes);
         let resources = (self.resources, self.canvas, self.post_process);
         #[cfg(feature = "gpu-timestamps")]
-        let resources = (resources, self.timing);
+        let resources = (resources, self.timing, self.counters);
         self.context.retire_on_worker(resources);
         passes
     }
@@ -684,110 +755,90 @@ impl Renderer {
             &mut self.resources,
         )
         .with_frame_images(images);
+        #[cfg(feature = "gpu-timestamps")]
+        context.set_recorders(
+            recording.timing.as_deref_mut(),
+            recording.counters.as_deref_mut(),
+        );
         #[cfg(feature = "debug-draw")]
         if recording.debug_shadows {
             context.shadow_debug = Some(crate::DebugDraw3d::default());
         }
 
         self.post_process.begin_target();
-        let recorded = (|| {
-            let views = frame.packet.views();
-            for compiled in graph.passes() {
-                #[cfg(feature = "gpu-timestamps")]
-                let measurement = recording.timing.as_deref_mut().and_then(|timing| {
-                    timing
-                        .begin_pass(
-                            context.encoder,
-                            frame.packet.target().logical_id(),
-                            compiled.id,
-                        )
-                        .map(|end| (timing, end))
-                });
-                let pass = bindings.pass(compiled);
-                match compiled.node {
-                    FrameNode::Clear(view) => {
-                        let view = view.map(|index| views[index]);
-                        let clear = match view.map(|view| view.load) {
-                            Some(ViewLoadOp::Clear(clear) | ViewLoadOp::ClearViewport(clear)) => {
-                                clear
-                            }
-                            _ => frame.clear,
-                        };
-                        context.set_node(pass.write(0)?.target, view, None, None);
-                        if let Some(view) =
-                            view.filter(|view| matches!(view.load, ViewLoadOp::ClearViewport(_)))
-                        {
-                            self.canvas.clear_viewport(
-                                &mut context,
-                                view.viewport,
-                                clear,
-                                !compiled.reads.is_empty(),
-                            )?;
-                        } else {
-                            context.clear(clear);
-                        }
-                    }
-                    FrameNode::View { view, step } => {
-                        context.set_node(scene_target, Some(views[view]), None, None);
-                        self.passes
-                            .record_view(&mut context, &views[view], step, pass)?;
-                    }
-                    FrameNode::ViewOverlay {
-                        view,
-                        overlay,
-                        depth,
-                    } => {
-                        let depth = depth
-                            .then(|| pass.read(1).map(|depth| depth.target))
-                            .transpose()?;
-                        context.set_node(
-                            pass.write(0)?.target,
-                            Some(views[view]),
-                            depth,
-                            Some(pass),
-                        );
-                        self.passes.record_overlay(overlay, true, &mut context)?;
-                    }
-                    FrameNode::PostProcess(step) => {
-                        context.set_node(target, None, None, None);
-                        self.post_process.record(
-                            &mut context,
-                            step,
-                            pass,
-                            frame.post_process(),
-                            plan.hdr.ok_or(WgpuRenderError::InvalidTarget(
-                                "missing HDR settings in frame plan",
-                            ))?,
+        let views = frame.packet.views();
+        let recorded = record_graph_nodes(&mut context, graph.passes(), |context, compiled| {
+            let pass = bindings.pass(compiled);
+            match compiled.node {
+                FrameNode::Clear(view) => {
+                    let view = view.map(|index| views[index]);
+                    let clear = match view.map(|view| view.load) {
+                        Some(ViewLoadOp::Clear(clear) | ViewLoadOp::ClearViewport(clear)) => clear,
+                        _ => frame.clear,
+                    };
+                    context.set_node(pass.write(0)?.target, view, None, None);
+                    if let Some(view) =
+                        view.filter(|view| matches!(view.load, ViewLoadOp::ClearViewport(_)))
+                    {
+                        self.canvas.clear_viewport(
+                            context,
+                            view.viewport,
+                            clear,
+                            !compiled.reads.is_empty(),
                         )?;
-                    }
-                    FrameNode::Effect { index, view } => {
-                        context.set_effect_target(
-                            pass.write(0)?.target,
-                            view.map(|index| views[index]),
-                        );
-                        self.passes
-                            .record_post_process(index, world, &mut context, pass)?;
-                    }
-                    FrameNode::BlitScene => {
-                        context.set_node(pass.write(0)?.target, None, None, None);
-                        self.canvas.composite(
-                            &mut context,
-                            pass.read(0)?.target.view,
-                            frame.packet.world_canvas(),
-                        )?;
-                    }
-                    FrameNode::Overlay(overlay) => {
-                        context.set_node(pass.write(0)?.target, None, None, Some(pass));
-                        self.passes.record_overlay(overlay, false, &mut context)?;
+                    } else {
+                        context.clear(clear);
                     }
                 }
-                #[cfg(feature = "gpu-timestamps")]
-                if let Some((timing, end)) = measurement {
-                    timing.end_pass(context.encoder, end);
+                FrameNode::View { view, step } => {
+                    context.set_node(scene_target, Some(views[view]), None, None);
+                    self.passes.record_view(context, &views[view], step, pass)?;
+                }
+                FrameNode::ViewOverlay {
+                    view,
+                    overlay,
+                    depth,
+                } => {
+                    let depth = depth
+                        .then(|| pass.read(1).map(|depth| depth.target))
+                        .transpose()?;
+                    context.set_node(pass.write(0)?.target, Some(views[view]), depth, Some(pass));
+                    self.passes.record_overlay(overlay, true, context)?;
+                }
+                FrameNode::PostProcess(step) => {
+                    context.set_node(target, None, None, None);
+                    self.post_process.record(
+                        context,
+                        step,
+                        pass,
+                        frame.post_process(),
+                        plan.hdr.ok_or(WgpuRenderError::InvalidTarget(
+                            "missing HDR settings in frame plan",
+                        ))?,
+                    )?;
+                }
+                FrameNode::Effect { index, view } => {
+                    context
+                        .set_effect_target(pass.write(0)?.target, view.map(|index| views[index]));
+                    self.passes
+                        .record_post_process(index, world, context, pass)?;
+                }
+                FrameNode::BlitScene => {
+                    context.set_node(pass.write(0)?.target, None, None, None);
+                    self.canvas.composite(
+                        context,
+                        pass.read(0)?.target.view,
+                        frame.packet.world_canvas(),
+                    )?;
+                }
+                FrameNode::Overlay(overlay) => {
+                    context.set_node(pass.write(0)?.target, None, None, Some(pass));
+                    self.passes.record_overlay(overlay, false, context)?;
                 }
             }
-            Ok((context.world_instances, context.draw_calls))
-        })();
+            Ok(())
+        })
+        .map(|()| (context.world_instances, context.draw_calls));
         if recorded.is_ok() {
             images.extend(output);
         } else if let Some((_, output)) = output {
@@ -894,7 +945,7 @@ impl Renderer {
                     label: Some("nara_frame"),
                 });
         #[cfg(feature = "gpu-timestamps")]
-        let profile_passes = {
+        let profile_scopes = self.profile_gpu_scopes || {
             #[cfg(feature = "render-diagnostics")]
             {
                 world
@@ -910,9 +961,14 @@ impl Renderer {
         let mut timing = jobs.first().and_then(|(frame, _)| {
             self.timing
                 .as_ref()?
-                .begin_recording(&mut encoder, profile_passes)
+                .begin_recording(&mut encoder, profile_scopes)
                 .map(|recording| (recording, frame.packet()))
         });
+        #[cfg(feature = "gpu-timestamps")]
+        let mut counters = self
+            .counters
+            .as_mut()
+            .and_then(|pool| pool.begin(context.epoch()));
         self.resources
             .set_asset_source(world.get_resource::<RuntimeAssetSource>());
         self.resources.begin_frame(context.epoch());
@@ -935,10 +991,20 @@ impl Renderer {
                 .device()
                 .create_command_encoder(&Default::default());
         }
-        let encoded = jobs
-            .iter()
-            .zip(&plans)
-            .try_for_each(|(&(frame, target), plan)| {
+        let mut recording = SubmissionRecording {
+            encoder: &mut encoder,
+            work: &mut work,
+            #[cfg(feature = "gpu-timestamps")]
+            timing: timing.as_mut().map(|(recording, _)| recording),
+            #[cfg(feature = "gpu-timestamps")]
+            counters: counters.as_mut(),
+            #[cfg(feature = "debug-draw")]
+            debug_shadows: world
+                .get_resource::<super::DebugDrawLayers>()
+                .is_some_and(|layers| layers.shadow_frustums),
+        };
+        let encoded = recording.record_frame(!isolate_targets, |recording| {
+            for (&(frame, target), plan) in jobs.iter().zip(&plans) {
                 if isolate_targets
                     && frame
                         .packet
@@ -947,7 +1013,7 @@ impl Renderer {
                         .any(|input| !images.iter().any(|(packet, _)| packet.image() == *input))
                 {
                     // A producer in this submission is still waiting for its own image upload.
-                    return Ok(());
+                    continue;
                 }
                 let mut frame = frame.clone();
                 frame.packet.submission_id = Some(submission_id);
@@ -979,23 +1045,29 @@ impl Renderer {
                     isolate_targets.then(|| self.resources.view_3d_metadata.clone());
                 let mut target_encoder = isolate_targets
                     .then(|| context.device().create_command_encoder(&Default::default()));
-                let result = self.record_target(
-                    world,
-                    &frame,
-                    target,
-                    plan,
-                    &mut images,
-                    &mut SubmissionRecording {
-                        encoder: target_encoder.as_mut().unwrap_or(&mut encoder),
-                        work: &mut work,
-                        #[cfg(feature = "gpu-timestamps")]
-                        timing: timing.as_mut().map(|(recording, _)| recording),
-                        #[cfg(feature = "debug-draw")]
-                        debug_shadows: world
-                            .get_resource::<super::DebugDrawLayers>()
-                            .is_some_and(|layers| layers.shadow_frustums),
-                    },
-                );
+                #[cfg(feature = "gpu-timestamps")]
+                let prior_scopes = recording
+                    .timing
+                    .as_deref()
+                    .map(TimestampRecording::checkpoint);
+                #[cfg(feature = "gpu-timestamps")]
+                let prior_counter_use = recording
+                    .counters
+                    .as_deref()
+                    .is_some_and(|counters| counters.used);
+                let mut target_recording = SubmissionRecording {
+                    encoder: target_encoder.as_mut().unwrap_or(recording.encoder),
+                    work: recording.work,
+                    #[cfg(feature = "gpu-timestamps")]
+                    timing: recording.timing.as_deref_mut(),
+                    #[cfg(feature = "gpu-timestamps")]
+                    counters: recording.counters.as_deref_mut(),
+                    #[cfg(feature = "debug-draw")]
+                    debug_shadows: recording.debug_shadows,
+                };
+                let result = target_recording.record_frame(isolate_targets, |recording| {
+                    self.record_target(world, &frame, target, plan, &mut images, recording)
+                });
                 let (world_instances, draw_calls) = match result {
                     Ok(recorded) => recorded,
                     Err(WgpuRenderError::TargetsBusy) if isolate_targets => {
@@ -1006,9 +1078,16 @@ impl Renderer {
                         self.passes.finish_unpresented_target(frame.packet(), false);
                         #[cfg(feature = "gpu-timestamps")]
                         {
-                            timing = None;
+                            if let Some((timing, checkpoint)) =
+                                recording.timing.as_deref_mut().zip(prior_scopes)
+                            {
+                                timing.discard_target(checkpoint);
+                            }
+                            if let Some(counters) = recording.counters.as_deref_mut() {
+                                counters.used = prior_counter_use;
+                            }
                         }
-                        return Ok(());
+                        continue;
                     }
                     Err(error) => return Err(error),
                 };
@@ -1024,12 +1103,21 @@ impl Renderer {
                     passes: Arc::clone(&plan.frame.pass_ids),
                     shared_outputs: Arc::clone(&plan.frame.shared_outputs),
                 });
-                Ok(())
-            });
+            }
+            Ok(())
+        });
+        #[cfg(feature = "gpu-timestamps")]
+        if let Some((recording, _)) = &mut timing {
+            recording.end_frame(&mut encoder);
+        }
         let encoded = encoded.map(|()| {
             #[cfg(feature = "gpu-timestamps")]
             if let (Some((recording, _)), Some(profiler)) = (timing.as_ref(), &self.timing) {
                 profiler.resolve_recording(recording, &mut encoder);
+            }
+            #[cfg(feature = "gpu-timestamps")]
+            if let (Some(recording), Some(pool)) = (&counters, &self.counters) {
+                pool.resolve(recording, &mut encoder);
             }
             commands.push(encoder.finish());
         });
@@ -1084,6 +1172,10 @@ impl Renderer {
                     owner,
                     &ticket,
                 );
+            }
+            #[cfg(feature = "gpu-timestamps")]
+            if let (Some(recording), Some(pool)) = (counters, &mut self.counters) {
+                pool.submit(recording, context, owner, &ticket);
             }
             self.context.check_signal(&mut self.error_cursor)?;
             work.created_buffer_calls = work
@@ -1147,6 +1239,61 @@ impl Renderer {
             packets,
             reads.into_iter().map(Ok),
         )?))
+    }
+}
+
+fn record_graph_nodes<'a>(
+    context: &mut RenderPassContext<'a>,
+    nodes: &'a [CompiledPass<FrameNode>],
+    mut record: impl FnMut(
+        &mut RenderPassContext<'a>,
+        &'a CompiledPass<FrameNode>,
+    ) -> Result<(), WgpuRenderError>,
+) -> Result<(), WgpuRenderError> {
+    let mut record_nodes = |context: &mut RenderPassContext<'a>,
+                            nodes: &'a [CompiledPass<FrameNode>]| {
+        for node in nodes {
+            context.record_profiled(
+                #[cfg(feature = "gpu-timestamps")]
+                GpuScopeKind::Pass(node.id),
+                |context| record(context, node),
+            )?;
+        }
+        Ok::<(), WgpuRenderError>(())
+    };
+    context.record_profiled(
+        #[cfg(feature = "gpu-timestamps")]
+        GpuScopeKind::Target(context.frame.target().logical_id()),
+        |context| {
+            #[cfg(feature = "gpu-timestamps")]
+            {
+                // The compiled graph can return to a view later in the same target.
+                // Group contiguous nodes so the trace follows actual encoder order.
+                for nodes in nodes.chunk_by(|a, b| scope_view(a.node) == scope_view(b.node)) {
+                    if let Some(view) = scope_view(nodes[0].node) {
+                        let id = context.frame.views()[view].id;
+                        context.record_profiled(GpuScopeKind::View(id), |context| {
+                            record_nodes(context, nodes)
+                        })?;
+                    } else {
+                        record_nodes(context, nodes)?;
+                    }
+                }
+                Ok(())
+            }
+            #[cfg(not(feature = "gpu-timestamps"))]
+            record_nodes(context, nodes)
+        },
+    )
+}
+
+#[cfg(feature = "gpu-timestamps")]
+fn scope_view(node: FrameNode) -> Option<usize> {
+    match node {
+        FrameNode::Clear(view) | FrameNode::Effect { view, .. } => view,
+        FrameNode::View { view, .. } | FrameNode::ViewOverlay { view, .. } => Some(view),
+        FrameNode::PostProcess(super::post_process::PostProcessStep::Passthrough(view)) => view,
+        FrameNode::PostProcess(_) | FrameNode::BlitScene | FrameNode::Overlay(_) => None,
     }
 }
 

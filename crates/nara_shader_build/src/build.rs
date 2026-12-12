@@ -155,7 +155,7 @@ impl BuiltinShader {
     }
 }
 
-/// Validates the linked WGSL and writes shader sources and `ALL_BUILTINS` into `OUT_DIR`.
+/// Writes validated WGSL, reflected compute workgroup sizes, and `ALL_BUILTINS` into `OUT_DIR`.
 pub fn write_builtins<'a>(
     resolver: &MultiRootResolver,
     shaders: impl IntoIterator<Item = &'a BuiltinShader>,
@@ -166,6 +166,7 @@ pub fn write_builtins<'a>(
     let out = PathBuf::from(env::var_os("OUT_DIR").ok_or("Cargo did not set OUT_DIR")?);
     let mut builtins = String::new();
     let mut catalog = String::from("#[cfg(test)]\npub const ALL_BUILTINS: &[(&str, &str)] = &[\n");
+    let mut workgroup_constants = BTreeSet::new();
     for shader in shaders {
         let name = shader.name;
         let hooks = shader.hooks;
@@ -180,7 +181,8 @@ pub fn write_builtins<'a>(
         let mut compiled =
             wesl::compile(&root, &options, resolver).map_err(|error| format!("{name}: {error}"))?;
         let wgsl = lowering::emit(&compiled.syntax, |_, _, _| {});
-        validate_wgsl(name, &wgsl, shader.capabilities.into_naga())?;
+        let module = validate_wgsl(name, &wgsl, shader.capabilities.into_naga())?;
+        write_workgroup_sizes(&mut builtins, &mut workgroup_constants, name, &module)?;
 
         let wgsl = if hooks.is_empty() {
             wgsl
@@ -209,10 +211,54 @@ pub fn write_builtins<'a>(
         )?;
         writeln!(catalog, "    ({name:?}, {name}),")?;
     }
+    if !workgroup_constants.is_empty() {
+        // Renderers consuming the generated catalog only need a build dependency.
+        writeln!(
+            builtins,
+            "#[allow(dead_code)]\npub mod dispatch {{\n{}}}",
+            include_str!("dispatch.rs")
+        )?;
+    }
     catalog.push_str("];\n");
     builtins.push_str(&catalog);
     fs::write(out.join("builtins.rs"), builtins)?;
     Ok(out)
+}
+
+fn write_workgroup_sizes(
+    builtins: &mut String,
+    constants: &mut BTreeSet<String>,
+    shader: &str,
+    module: &naga::Module,
+) -> Result<(), Box<dyn Error>> {
+    let compute = module
+        .entry_points
+        .iter()
+        .filter(|entry| entry.stage == naga::ShaderStage::Compute);
+    let multiple = compute.clone().nth(1).is_some();
+    for entry in compute {
+        if entry.workgroup_size_overrides.is_some() {
+            return Err(format!(
+                "{shader}: compute entry {} needs a fixed @workgroup_size for reflection",
+                entry.name
+            )
+            .into());
+        }
+        let name = if multiple {
+            format!("{shader}_{}_WORKGROUP_SIZE", entry.name.to_uppercase())
+        } else {
+            format!("{shader}_WORKGROUP_SIZE")
+        };
+        if !constants.insert(name.clone()) {
+            return Err(format!("{shader}: duplicate reflected constant {name}").into());
+        }
+        writeln!(
+            builtins,
+            "#[allow(dead_code)]\npub const {name}: [u32; 3] = {:?};",
+            entry.workgroup_size
+        )?;
+    }
+    Ok(())
 }
 
 fn material_reserved_names(unit: &TranslationUnit, hooks: &[&str]) -> BTreeSet<String> {
@@ -353,3 +399,7 @@ pub fn write_public_helpers(
     fs::write(out.join("nara_modules.rs"), catalog)?;
     Ok(())
 }
+
+#[cfg(test)]
+#[path = "../tests/unit/workgroup_reflection.rs"]
+mod tests;

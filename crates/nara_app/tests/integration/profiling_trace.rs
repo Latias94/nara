@@ -21,11 +21,28 @@ fn exports_complete_spans_and_counters_on_a_shared_microsecond_timeline() {
         ],
     );
     recorder.record_gpu_span(GpuTraceSpan {
+        label: "target".into(),
+        target: "main\"".into(),
+        start_us: 120,
+        duration_us: 20,
+        frame_index: 7,
+        scope_index: 0,
+        parent: None,
+        depth: 0,
+        cpu_start_us: 101,
+        cpu_duration_us: 10,
+    });
+    recorder.record_gpu_span(GpuTraceSpan {
         label: "opaque\n".into(),
         target: "main\"".into(),
         start_us: 125,
         duration_us: 10,
         frame_index: 7,
+        scope_index: 1,
+        parent: Some(0),
+        depth: 1,
+        cpu_start_us: 102,
+        cpu_duration_us: 3,
     });
     recorder.record_counter("bytes", "budget", 140, &[("gpu", TraceValue::Number(52.5))]);
     recorder.record_counter(
@@ -40,7 +57,8 @@ fn exports_complete_spans_and_counters_on_a_shared_microsecond_timeline() {
     assert_eq!(json, concat!(
         r#"{"traceEvents":["#,
         r#"{"name":"frame\"\\\n\r\t\u0000\u001f é","cat":"CPU","ph":"X","pid":1,"tid":TRACK,"ts":100,"dur":50,"args":{"detail\"":"stage\\\b\f","frame_index":7,"enabled":true}},"#,
-        r#"{"name":"opaque\n","cat":"gpu","ph":"X","pid":1,"tid":0,"ts":125,"dur":10,"args":{"target":"main\"","frame_index":7}},"#,
+        r#"{"name":"target","cat":"gpu","ph":"X","pid":1,"tid":0,"ts":120,"dur":20,"args":{"target":"main\"","frame_index":7,"scope_index":0,"parent":null,"depth":0,"cpu_start_us":101,"cpu_duration_us":10}},"#,
+        r#"{"name":"opaque\n","cat":"gpu","ph":"X","pid":1,"tid":0,"ts":125,"dur":10,"args":{"target":"main\"","frame_index":7,"scope_index":1,"parent":0,"depth":1,"cpu_start_us":102,"cpu_duration_us":3}},"#,
         r#"{"name":"bytes","cat":"budget","ph":"C","pid":1,"tid":TRACK,"ts":140,"args":{"gpu":52.5}},"#,
         r#"{"name":"missing","cat":"budget","ph":"C","pid":1,"tid":TRACK,"ts":141,"args":{"gpu":null}}"#,
         r#"],"displayTimeUnit":"ms"}"#,
