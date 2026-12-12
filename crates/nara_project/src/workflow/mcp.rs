@@ -134,7 +134,7 @@ fn untrusted_calls_are_rejected_before_tool_execution() {
         cooldowns: BTreeMap::new(),
     };
     for tool in [
-        Tool::Verify,
+        Tool::SchemaRefresh,
         Tool::Shot,
         Tool::Cook,
         Tool::BakeLighting,
@@ -290,7 +290,12 @@ impl Session<'_> {
             result.value["retry_after_ms"] = json!(millis);
             return result;
         }
-        let result = tool.execute(self.project, self.editor_ipc_dir, arguments);
+        let result = tool.execute(
+            self.project,
+            self.editor_ipc_dir,
+            self.options.trusted,
+            arguments,
+        );
         if result.infrastructure_failure() {
             self.cooldowns.insert(
                 name,

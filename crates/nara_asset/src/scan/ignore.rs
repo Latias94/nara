@@ -72,24 +72,36 @@ impl IgnoreRules {
     }
 
     pub(crate) fn matches(&self, path: &str, directory: bool) -> bool {
+        let mut decision = last_match(&self.project, path, directory);
+        for (root, rules) in &self.roots {
+            if let Some(relative) = relative_to(path, root.as_str()) {
+                decision = last_match(rules, relative, directory).or(decision);
+            }
+        }
+        decision.unwrap_or(false)
+    }
+
+    pub(super) fn has_exceptions(&self) -> bool {
         self.project
             .iter()
-            .any(|rule| rule.matches(path, directory))
-            || self.roots.iter().any(|(root, patterns)| {
-                relative_to(path, root.as_str()).is_some_and(|relative| {
-                    patterns
-                        .iter()
-                        .any(|rule| rule.matches(relative, directory))
-                })
-            })
+            .chain(self.roots.iter().flat_map(|(_, rules)| rules))
+            .any(|rule| rule.negated)
     }
 }
 
+fn last_match(rules: &[IgnorePattern], path: &str, directory: bool) -> Option<bool> {
+    rules
+        .iter()
+        .rev()
+        .find(|rule| rule.matches(path, directory))
+        .map(|rule| !rule.negated)
+}
+
 #[derive(Debug)]
-enum IgnorePattern {
-    Directory(String),
-    Extension(String),
-    File(String),
+struct IgnorePattern {
+    negated: bool,
+    directory: bool,
+    parts: Vec<String>,
 }
 
 impl IgnorePattern {
@@ -98,42 +110,140 @@ impl IgnorePattern {
         if pattern.is_empty() || pattern.starts_with('#') {
             return Ok(None);
         }
-        if let Some(suffix) = pattern
-            .strip_prefix("*.")
-            .filter(|suffix| !suffix.contains('/'))
-        {
-            VfsPath::new(format!("file.{suffix}"))?;
-            return Ok(Some(Self::Extension(suffix.to_owned())));
-        }
-        let (value, constructor): (&str, fn(String) -> Self) =
-            if let Some(directory) = pattern.strip_suffix('/') {
-                (directory, Self::Directory)
-            } else {
-                (pattern, Self::File)
-            };
-        VfsPath::new(value)?;
-        Ok(Some(constructor(value.to_owned())))
+        let (negated, pattern) = pattern
+            .strip_prefix('!')
+            .map_or((false, pattern), |pattern| (true, pattern));
+        let directory = pattern.ends_with('/');
+        let pattern = pattern.strip_suffix('/').unwrap_or(pattern);
+        VfsPath::new(pattern.replace(['*', '?'], "x"))?;
+        Ok(Some(Self {
+            negated,
+            directory,
+            parts: pattern.split('/').map(str::to_owned).collect(),
+        }))
     }
 
     fn matches(&self, path: &str, directory: bool) -> bool {
         let (parent, name) = path.rsplit_once('/').unwrap_or(("", path));
-        match self {
-            Self::Directory(prefix) if prefix.contains('/') => {
-                (directory && path == prefix) || relative_to(path, prefix).is_some()
+        if self.directory {
+            let directories = if directory { path } else { parent };
+            let parts: Vec<_> = directories
+                .split('/')
+                .filter(|part| !part.is_empty())
+                .collect();
+            if let [pattern] = self.parts.as_slice() {
+                return parts.iter().any(|part| segment_matches(pattern, part));
             }
-            Self::Directory(name) => {
-                let directories = if directory { path } else { parent };
-                directories.split('/').any(|part| part == name)
+            return (1..=parts.len()).any(|length| path_matches(&self.parts, &parts[..length]));
+        }
+        if directory {
+            return false;
+        }
+        if let [pattern] = self.parts.as_slice() {
+            if let Some(suffix) = pattern
+                .strip_prefix("*.")
+                .filter(|suffix| !suffix.contains(['*', '?']))
+            {
+                return dot_suffixes(name).any(|candidate| candidate.eq_ignore_ascii_case(suffix));
             }
-            Self::Extension(suffix) => {
-                !directory
-                    && dot_suffixes(name).any(|candidate| candidate.eq_ignore_ascii_case(suffix))
-            }
-            Self::File(file) => !directory && (path == file || name == file),
+            return segment_matches(pattern, name);
+        }
+        path_matches(&self.parts, &path.split('/').collect::<Vec<_>>())
+    }
+}
+
+fn segment_matches(mut pattern: &str, mut name: &str) -> bool {
+    let mut star = None;
+    while let Some(character) = name.chars().next() {
+        if let Some(rest) = pattern.strip_prefix('*') {
+            pattern = rest;
+            star = Some((rest, name));
+        } else if let Some(token) = pattern
+            .chars()
+            .next()
+            .filter(|&token| token == '?' || token == character)
+        {
+            pattern = &pattern[token.len_utf8()..];
+            name = &name[character.len_utf8()..];
+        } else if let Some((rest, tail)) = star
+            && let Some(skipped) = tail.chars().next()
+        {
+            name = &tail[skipped.len_utf8()..];
+            pattern = rest;
+            star = Some((rest, name));
+        } else {
+            return false;
         }
     }
+    pattern.bytes().all(|byte| byte == b'*')
+}
+
+fn path_matches(mut pattern: &[String], mut path: &[&str]) -> bool {
+    let mut recursive: Option<(&[String], &[&str])> = None;
+    while let Some((name, tail)) = path.split_first() {
+        if let Some((part, rest)) = pattern.split_first() {
+            if part == "**" {
+                recursive = Some((rest, path));
+                pattern = rest;
+                continue;
+            }
+            if segment_matches(part, name) {
+                pattern = rest;
+                path = tail;
+                continue;
+            }
+        }
+        let Some((rest, [_, tail @ ..])) = recursive else {
+            return false;
+        };
+        recursive = Some((rest, tail));
+        pattern = rest;
+        path = tail;
+    }
+    pattern.iter().all(|part| part == "**")
 }
 
 fn relative_to<'a>(path: &'a str, prefix: &str) -> Option<&'a str> {
     path.strip_prefix(prefix)?.strip_prefix('/')
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn globs_are_segment_aware_and_last_match_wins() {
+        let rules = IgnoreRules::new(&AssetScanOptions {
+            ignore_patterns: [
+                "dir/*.ext",
+                "**/tmp?.png",
+                "*_wip.png",
+                "raw/",
+                "!**/raw/keep_wip.png",
+                "*.blend",
+            ]
+            .map(str::to_owned)
+            .into(),
+        })
+        .unwrap();
+        for path in [
+            "dir/something.ext",
+            "tmpé.png",
+            "a/b/tmp1.png",
+            "a/idea_wip.png",
+            "raw/a/else.png",
+            "a/model.BLEND",
+        ] {
+            assert!(rules.matches(path, false), "{path}");
+        }
+        for path in [
+            "a/dir/something.ext",
+            "dir/a/b.ext",
+            "tmp12.png",
+            "raw/keep_wip.png",
+            "a/raw/keep_wip.png",
+        ] {
+            assert!(!rules.matches(path, false), "{path}");
+        }
+    }
 }

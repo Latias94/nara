@@ -127,3 +127,33 @@ pub fn open_scene_archive_with<T>(
     let source = open_scene_archive(path).map_err(io::Error::other)?;
     Ok((source, read_companion(directory)?))
 }
+
+/// Opens the shipped `game.npak` beside the running executable.
+#[cfg(all(feature = "runtime", any(unix, windows)))]
+pub fn open_packaged_scene_archive() -> std::io::Result<nara_asset::RuntimeAssetSource> {
+    let path = std::env::current_exe()?.with_file_name("game.npak");
+    open_scene_archive(&path)
+        .map_err(|error| std::io::Error::other(format!("{}: {error}", path.display())))
+}
+
+/// Opens `game.npak` and a companion from the running executable's directory.
+#[cfg(all(feature = "runtime", any(unix, windows)))]
+pub fn open_packaged_scene_archive_with<T>(
+    read_companion: impl FnOnce(&std::path::Path) -> std::io::Result<T>,
+) -> std::io::Result<(nara_asset::RuntimeAssetSource, T)> {
+    let path = std::env::current_exe()?.with_file_name("game.npak");
+    open_scene_archive_with(&path, read_companion)
+        .map_err(|error| std::io::Error::new(error.kind(), format!("{}: {error}", path.display())))
+}
+
+/// Preloads the web boot pack and mounts it using the default segmented residency budget.
+#[cfg(all(feature = "runtime", target_arch = "wasm32", target_os = "unknown"))]
+pub async fn open_web_scene_archive()
+-> Result<nara_asset::RuntimeAssetSource, nara_asset::AssetLoadError> {
+    use nara_asset::{RuntimeAssetSource, SegmentBudgetConfig};
+
+    RuntimeAssetSource::preload_web(SegmentBudgetConfig::default()).await?;
+    RuntimeAssetSource::from_web_preload()?.ok_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::NotFound, "missing prepared boot pack").into()
+    })
+}

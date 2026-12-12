@@ -12,7 +12,10 @@ use nara::prelude::{
 ))]
 mod editor_play;
 
-const ENTRY_SCENE: &str = "{entry_scene}";
+#[cfg(not(target_arch = "wasm32"))]
+const ENTRY_SCENE: &str = "main.scene.ron";
+#[cfg(target_arch = "wasm32")]
+const ENTRY_SCENE_ID: &str = "{entry_scene_id}";
 
 #[cfg(target_arch = "wasm32")]
 fn main() {}
@@ -24,8 +27,7 @@ use nara::asset::web::{wasm_bindgen, wasm_bindgen_futures};
 #[wasm_bindgen::prelude::wasm_bindgen]
 pub async fn nara_segmented_start() -> Result<(), wasm_bindgen::JsValue> {
     async {
-        RuntimeAssetSource::preload_web(nara::asset::SegmentBudgetConfig::default()).await?;
-        let source = RuntimeAssetSource::from_web_preload()?.ok_or("missing prepared boot pack")?;
+        let source = nara::scene::cooked::boot::open_web_scene_archive().await?;
         build_app(source)?.run()?;
         Ok::<(), Box<dyn Error>>(())
     }
@@ -39,52 +41,33 @@ fn main() -> Result<(), Box<dyn Error>> {
         feature = "editor-play",
         any(target_os = "linux", target_os = "macos", windows)
     ))]
-    if let Some(snapshot) = editor_play::snapshot_argument(std::env::args_os().skip(1))? {
+    if let Some(snapshot) = nara_project::workflow::preview::snapshot_argument(std::env::args_os().skip(1))? {
         return editor_play::run(&snapshot);
     }
-    #[cfg(feature = "source")]
-    let source = mount_project(&std::env::current_dir()?)?;
-    #[cfg(not(feature = "source"))]
-    let source = {
-        let path = std::env::current_exe()?.with_file_name("game.npak");
-        nara::scene::cooked::boot::open_scene_archive(&path)
-            .map_err(|error| format!("could not open {}: {error}", path.display()))?
-    };
+    #[cfg(all(feature = "source", any(target_os = "linux", target_os = "macos", windows)))]
+    let source = nara_project::workflow::preview::mount_project_source(
+        &std::env::current_dir()?, &game_components::game_component_schemas()?,
+    )?;
+    #[cfg(not(all(feature = "source", any(target_os = "linux", target_os = "macos", windows))))]
+    let source = nara::scene::cooked::boot::open_packaged_scene_archive()?;
 
     build_app(source)?.run()?;
     Ok(())
-}
-
-#[cfg(all(feature = "source", not(target_arch = "wasm32")))]
-fn mount_project(project: &std::path::Path) -> Result<RuntimeAssetSource, Box<dyn Error>> {
-    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-    {
-        let paths = nara_project::workflow::read_project_paths(project)?;
-        let schemas = game_components::game_component_schemas()?;
-        let importers = nara_project::workflow::project_preview_importers(&schemas)?;
-        Ok(
-            RuntimeAssetSource::from_project_dir_with_cache_and_scan_options(
-                project,
-                &paths.assets,
-                importers,
-                nara_project::workflow::asset_scan_options(&paths),
-            )?,
-        )
-    }
-    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
-    Ok(RuntimeAssetSource::from_project_dir(project, "assets")?)
 }
 
 fn build_app(source: RuntimeAssetSource) -> Result<App, Box<dyn Error>> {
     let mut app = App::new();
     app.add_plugins(DefaultPlugins::new(env!("CARGO_PKG_NAME")).with_process_owned_gamepad(true))?;
     app.set_asset_source(source)?;
-    #[cfg(all(feature = "source", any(unix, windows)))]
-    app.add_plugin(nara::asset_watch::ProjectImportWatchPlugin)?;
+    #[cfg(all(feature = "source", any(target_os = "linux", target_os = "macos", windows)))]
+    app.add_plugin(nara::asset_watch::ProjectImportWatchPlugin)?
+        .add_plugin(nara::scene::SceneHotReloadPlugin::default())?;
     register_game_components(&mut app)?;
 
-    let entry = ENTRY_SCENE.parse()?;
-    nara::scene::switch_scene_sync(app.world_mut()?, entry)?;
+    #[cfg(not(target_arch = "wasm32"))]
+    nara::scene::switch_scene_path_sync(app.world_mut()?, ENTRY_SCENE)?;
+    #[cfg(target_arch = "wasm32")]
+    nara::scene::switch_scene_sync(app.world_mut()?, ENTRY_SCENE_ID.parse()?)?;
 
     app.add_systems(Update, spin)?;
     Ok(app)

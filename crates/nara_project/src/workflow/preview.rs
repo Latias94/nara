@@ -11,6 +11,12 @@ use nara_scene::{
     cook::{cook_prefab, cook_scene},
 };
 
+mod mount;
+pub use mount::{
+    PreviewMountError, mount_project_source, mount_scene_snapshot, snapshot_argument,
+    snapshot_project_root,
+};
+
 #[path = "delivery/document_links.rs"]
 pub(super) mod document_links;
 

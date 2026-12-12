@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use nara_reflect::Schema;
 
-use super::{SaveManagerConfig, SaveMerge, SaveSlotStatus};
+use super::{PrepareMigration, SaveManagerConfig, SaveMerge, SaveSlotStatus};
 use crate::{
     SaveBackend, SaveCommitReceipt, SaveCommitRequest, SaveError, SaveMutation, SaveOperationId,
     SaveRevision, SaveSlotKey, SaveStore,
@@ -43,22 +43,29 @@ struct Checkpoint<T> {
     merge: bool,
 }
 
+#[derive(Clone)]
+enum Pending<T> {
+    Put(Checkpoint<T>),
+    Delete,
+}
+
 struct Attempt<T> {
     request: SaveCommitRequest,
-    checkpoint: Checkpoint<T>,
-    value: Arc<T>,
+    pending: Option<Pending<T>>,
+    snapshot: Option<Arc<T>>,
     fingerprint: Option<blake3::Hash>,
 }
 
 pub(super) struct Session<T, B> {
     pub(super) store: SaveStore<B>,
     pub(super) view: SaveView<T>,
-    key: SaveSlotKey,
+    pub(super) key: SaveSlotKey,
     merge: Arc<dyn SaveMerge<T>>,
+    migration: Option<Arc<PrepareMigration>>,
     baseline: Baseline,
     copy_digests: (Option<blake3::Hash>, Option<blake3::Hash>),
     verified_primary: bool,
-    queued: Option<Checkpoint<T>>,
+    queued: Option<Pending<T>>,
     unresolved: Option<Attempt<T>>,
     read_only_reason: Option<String>,
 }
@@ -70,6 +77,7 @@ impl<T: Schema + Clone, B: SaveBackend> Session<T, B> {
             view: SaveView::default(),
             key: config.slot.clone(),
             merge: config.merge.clone(),
+            migration: config.migration.clone(),
             baseline: Baseline::Reload,
             copy_digests: (None, None),
             verified_primary: false,
@@ -85,16 +93,23 @@ impl<T: Schema + Clone, B: SaveBackend> Session<T, B> {
     }
 
     pub(super) fn queue(&mut self, value: T, merge: bool) {
+        let needs_merge =
+            |pending: &Pending<T>| matches!(pending, Pending::Put(checkpoint) if checkpoint.merge);
         let merge = merge
-            || self.queued.as_ref().is_some_and(|previous| previous.merge)
+            || self.queued.as_ref().is_some_and(needs_merge)
             || self
                 .unresolved
                 .as_ref()
-                .is_some_and(|attempt| attempt.checkpoint.merge);
-        self.queued = Some(Checkpoint {
+                .and_then(|attempt| attempt.pending.as_ref())
+                .is_some_and(needs_merge);
+        self.queued = Some(Pending::Put(Checkpoint {
             value: Arc::new(value),
             merge,
-        });
+        }));
+    }
+
+    pub(super) fn queue_delete(&mut self) {
+        self.queued = Some(Pending::Delete);
     }
 
     pub(super) fn needs_retry(&self) -> bool {
@@ -136,36 +151,72 @@ impl<T: Schema + Clone, B: SaveBackend> Session<T, B> {
     ) -> Result<(), SaveError> {
         // Bound work per update when several processes are contending on this slot.
         let mut retry_conflict = true;
+        let mut next_reload = None;
         loop {
             if let Some(attempt) = &self.unresolved {
                 match self.recover(&attempt.request).await {
                     Ok(receipt) => {
-                        self.confirm(receipt, attempt.value.clone(), attempt.fingerprint);
+                        self.confirm(receipt, attempt.snapshot.clone(), attempt.fingerprint);
                         // A receipt proves that our request committed, even if another writer
                         // has already advanced the slot.
                         refresh = true;
                     }
                     Err(error @ SaveError::Conflict { .. }) => {
-                        self.queued
-                            .get_or_insert_with(|| attempt.checkpoint.clone())
-                            .merge = true;
+                        let delete = matches!(attempt.pending, Some(Pending::Delete));
+                        if let Some(Pending::Put(checkpoint)) = &attempt.pending {
+                            self.queued
+                                .get_or_insert_with(|| Pending::Put(checkpoint.clone()));
+                        }
                         self.unresolved = None;
                         self.baseline = Baseline::Reload;
-                        if !std::mem::take(&mut retry_conflict) {
+                        if delete || !std::mem::take(&mut retry_conflict) {
                             return Err(error);
                         }
                     }
                     Err(error) => return Err(error),
                 }
             }
-            if std::mem::take(&mut refresh) || !matches!(self.baseline, Baseline::Observed(_)) {
-                self.reload().await?;
+            if next_reload.is_some()
+                || std::mem::take(&mut refresh)
+                || !matches!(self.baseline, Baseline::Observed(_))
+            {
+                let reloaded = match next_reload.take() {
+                    Some(reloaded) => reloaded,
+                    None => self.reload(&mut operation_id).await?,
+                };
+                match reloaded {
+                    Reload::Migration(request) => {
+                        match self.commit(&request).await {
+                            Ok(receipt) => {
+                                self.view.receipt = Some(receipt);
+                                self.baseline = Baseline::Reload;
+                            }
+                            Err(
+                                SaveError::Indeterminate { .. }
+                                | SaveError::OperationAlreadyCommitted(_),
+                            ) => {
+                                self.unresolved = Some(Attempt {
+                                    request,
+                                    pending: None,
+                                    snapshot: self.view.snapshot.clone(),
+                                    fingerprint: None,
+                                });
+                            }
+                            Err(error) => return Err(error),
+                        }
+                        continue;
+                    }
+                    Reload::Unchanged | Reload::Observed => {}
+                }
             }
-            let Some(checkpoint) = self.queued.as_ref() else {
+            let Some(pending) = self.queued.as_ref() else {
                 return Ok(());
             };
             let revision = match self.baseline {
                 Baseline::Observed(revision) => revision,
+                Baseline::Quarantined { revision, .. } if matches!(pending, Pending::Delete) => {
+                    Some(revision)
+                }
                 Baseline::Quarantined { revision, .. } => {
                     return Err(SaveError::Quarantined { revision });
                 }
@@ -174,16 +225,25 @@ impl<T: Schema + Clone, B: SaveBackend> Session<T, B> {
             if !self.store.backend().capabilities().writable {
                 return Err(SaveError::PermissionDenied);
             }
-            let value = match (checkpoint.merge, &self.view.snapshot) {
-                (true, Some(remote)) => Arc::new(self.merge.merge(&checkpoint.value, remote)),
-                _ => checkpoint.value.clone(),
+            let snapshot = match pending {
+                Pending::Put(checkpoint) => Some(match (checkpoint.merge, &self.view.snapshot) {
+                    (true, Some(remote)) => Arc::new(self.merge.merge(&checkpoint.value, remote)),
+                    _ => checkpoint.value.clone(),
+                }),
+                Pending::Delete => None,
             };
-            let request = SaveCommitRequest::put(
-                self.key.clone(),
-                revision,
-                operation_id(self.store.backend())?,
-                &*value,
-            )?;
+            let operation = operation_id(self.store.backend())?;
+            let request = match &snapshot {
+                Some(value) => {
+                    SaveCommitRequest::put(self.key.clone(), revision, operation, &**value)?
+                }
+                None => SaveCommitRequest::new(
+                    self.key.clone(),
+                    revision,
+                    operation,
+                    SaveMutation::Delete,
+                ),
+            };
             let fingerprint = match &request.mutation {
                 SaveMutation::Put(bytes) => Some(blake3::hash(bytes)),
                 SaveMutation::Delete => None,
@@ -191,9 +251,13 @@ impl<T: Schema + Clone, B: SaveBackend> Session<T, B> {
             if self.verified_primary && fingerprint == self.copy_digests.0 {
                 // Check storage before skipping. A different writer may have advanced the slot
                 // since this manager last observed these bytes.
-                if !self.reload().await? {
-                    self.queued = None;
-                    return Ok(());
+                match self.reload(&mut operation_id).await? {
+                    Reload::Unchanged => {
+                        self.queued = None;
+                        return Ok(());
+                    }
+                    migration @ Reload::Migration(_) => next_reload = Some(migration),
+                    Reload::Observed => {}
                 }
                 if !std::mem::take(&mut retry_conflict) {
                     return Err(SaveError::Conflict {
@@ -202,36 +266,39 @@ impl<T: Schema + Clone, B: SaveBackend> Session<T, B> {
                 }
                 continue;
             }
-            let checkpoint = checkpoint.clone();
-            let result = self.store.backend().commit(request.clone()).await;
-            let result = if matches!(result, Err(SaveError::Aborted)) {
-                self.store.backend().commit(request.clone()).await
-            } else {
-                result
-            };
-            match result {
+            match self.commit(&request).await {
                 Ok(receipt) => {
-                    self.confirm(receipt, value, fingerprint);
+                    self.confirm(receipt, snapshot, fingerprint);
                     self.queued = None;
                     return Ok(());
                 }
                 Err(SaveError::Indeterminate { .. } | SaveError::OperationAlreadyCommitted(_)) => {
                     self.unresolved = Some(Attempt {
                         request,
-                        checkpoint,
-                        value,
+                        pending: self.queued.take(),
+                        snapshot,
                         fingerprint,
                     });
-                    self.queued = None;
                 }
                 Err(error @ SaveError::Conflict { .. }) => {
                     self.baseline = Baseline::Reload;
+                    if matches!(self.queued, Some(Pending::Delete)) {
+                        self.queued = None;
+                        return Err(error);
+                    }
                     if !std::mem::take(&mut retry_conflict) {
                         return Err(error);
                     }
                 }
                 Err(error) => return Err(error),
             }
+        }
+    }
+
+    async fn commit(&self, request: &SaveCommitRequest) -> Result<SaveCommitReceipt, SaveError> {
+        match self.store.backend().commit(request.clone()).await {
+            Err(SaveError::Aborted) => self.store.backend().commit(request.clone()).await,
+            result => result,
         }
     }
 
@@ -266,7 +333,10 @@ impl<T: Schema + Clone, B: SaveBackend> Session<T, B> {
         }
     }
 
-    async fn reload(&mut self) -> Result<bool, SaveError> {
+    async fn reload(
+        &mut self,
+        operation_id: &mut impl FnMut(&B) -> Result<SaveOperationId, SaveError>,
+    ) -> Result<Reload, SaveError> {
         let raw = self
             .store
             .backend()
@@ -284,18 +354,18 @@ impl<T: Schema + Clone, B: SaveBackend> Session<T, B> {
             !matches!(self.baseline, Baseline::Reload) && revision == self.revision();
         let same_primary = same_revision && primary == self.copy_digests.0;
         if same_primary && self.verified_primary {
-            return Ok(false);
+            return Ok(Reload::Unchanged);
         }
         let backup = raw
             .as_ref()
             .and_then(|slot| slot.backup())
             .map(blake3::hash);
         if same_primary && backup == self.copy_digests.1 {
-            return Ok(false);
+            return Ok(Reload::Unchanged);
         }
         self.copy_digests = (primary, backup);
         self.verified_primary = false;
-        if let Some(checkpoint) = &mut self.queued {
+        if let Some(Pending::Put(checkpoint)) = &mut self.queued {
             checkpoint.merge = true;
         }
         let mut snapshot = None;
@@ -306,31 +376,65 @@ impl<T: Schema + Clone, B: SaveBackend> Session<T, B> {
                     self.verified_primary = !loaded.recovered && primary.is_some();
                 }
                 Err(error) => {
+                    let deleting = matches!(self.queued, Some(Pending::Delete));
+                    if !deleting
+                        && matches!(&error, SaveError::SchemaVersionMismatch { expected, found } if found < expected)
+                        && let Some(migration) = &self.migration
+                        && self.store.backend().capabilities().writable
+                    {
+                        self.baseline = Baseline::Reload;
+                        let revision = raw.revision;
+                        return match migration(
+                            raw,
+                            self.key.clone(),
+                            operation_id(self.store.backend())?,
+                        ) {
+                            Ok(Some(request)) => Ok(Reload::Migration(request)),
+                            Ok(None) => Err(error),
+                            Err(error) => {
+                                self.baseline = Baseline::Quarantined {
+                                    revision,
+                                    message: error.to_string(),
+                                };
+                                Err(error)
+                            }
+                        };
+                    }
                     self.baseline = Baseline::Quarantined {
                         revision: raw.revision,
                         message: error.to_string(),
                     };
-                    return Err(error);
+                    return if deleting {
+                        Ok(Reload::Observed)
+                    } else {
+                        Err(error)
+                    };
                 }
             }
         }
         self.baseline = Baseline::Observed(revision);
         self.view.snapshot = snapshot;
         self.view.reload_generation = self.view.reload_generation.wrapping_add(1);
-        Ok(true)
+        Ok(Reload::Observed)
     }
 
     fn confirm(
         &mut self,
         receipt: SaveCommitReceipt,
-        value: Arc<T>,
+        snapshot: Option<Arc<T>>,
         primary: Option<blake3::Hash>,
     ) {
         self.baseline = Baseline::Observed(Some(receipt.revision));
         self.copy_digests = (primary, None);
         self.verified_primary = primary.is_some();
-        self.view.snapshot = Some(value);
+        self.view.snapshot = snapshot;
         self.view.receipt = Some(receipt);
         self.unresolved = None;
     }
+}
+
+enum Reload {
+    Unchanged,
+    Observed,
+    Migration(SaveCommitRequest),
 }

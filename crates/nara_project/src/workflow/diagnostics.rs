@@ -184,6 +184,9 @@ impl From<&AssetScanError> for Diagnostic {
             AssetScanError::AmbiguousImporter { path, .. } => {
                 ("ambiguous_importer", Some(path.to_string()))
             }
+            AssetScanError::UnsupportedDiscovery { path, .. } => {
+                ("unsupported_discovery", Some(path.to_string()))
+            }
             AssetScanError::OrphanSidecar { path } => ("orphan_sidecar", Some(path.to_string())),
             AssetScanError::InvalidSidecar { path, source } => {
                 if let AssetMetaError::Ron(source) = source {
@@ -225,10 +228,10 @@ impl From<&AssetScanError> for Diagnostic {
             "assets",
             error.to_string(),
         );
-        if matches!(error, AssetScanError::MissingSidecar { .. }) {
-            diagnostic.message.push_str(
-                ". Run `nara check <project> --fix-sidecars` to discover known formats, or add an explicit .meta for ambiguous formats.",
-            );
+        if let AssetScanError::AmbiguousImporter { suffix, .. } = error {
+            diagnostic
+                .message
+                .push_str(&super::tabular::missing_sidecar_examples(suffix));
         }
         diagnostic.path = path;
         diagnostic.asset_id = asset_id;

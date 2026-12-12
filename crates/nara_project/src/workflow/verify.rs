@@ -87,9 +87,6 @@ impl VerifyOptions {
         {
             return Err("performance options require the perf or all suite".into());
         }
-        if self.budgets.requires_capture() && perf_helper.is_none() {
-            return Err("draw-call and frame-time budgets require --helper".into());
-        }
         Ok(())
     }
 
@@ -225,7 +222,7 @@ pub fn verify_project(
         return report.finish();
     }
     let gameplay_log = options.gameplay_log(project);
-    let trace = budget::prepare_trace(project, options, gameplay_log.as_deref());
+    let budget_inputs = budget::prepare_inputs(project, options, gameplay_log.as_deref());
     if run_static {
         match check_project(project) {
             Ok(diagnostics) => report.extend(diagnostics),
@@ -283,8 +280,17 @@ pub fn verify_project(
             report.gameplay = Some(outcome);
         }
     }
-    if options.budget.is_some() && !stop() {
-        budget::run(project, options, trace, &mut report, &mut stop, &mut output);
+    if let Some(inputs) = budget_inputs
+        && !stop()
+    {
+        budget::run(
+            project,
+            options,
+            inputs,
+            &mut report,
+            &mut stop,
+            &mut output,
+        );
     }
     if stop() {
         report.error("nara.verify.interrupted", "Verification was interrupted");

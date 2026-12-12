@@ -50,10 +50,10 @@ fn starter_uses_the_checkout_winit_patch_and_a_code_first_manifest() {
     assert_eq!(cargo["package"]["rust-version"].as_str(), Some("1.97.1"));
     let dependency = &cargo["dependencies"]["nara"];
     let patches = &cargo["patch"]["crates-io"];
-    assert_eq!(dependency["path"].as_str(), checkout.to_str());
+    assert_eq!(dependency["path"].as_str(), Some("../engine with spaces"));
     assert_eq!(
         patches["winit"]["path"].as_str(),
-        checkout.join("vendor/winit").to_str()
+        Some("../engine with spaces/vendor/winit")
     );
     assert!(patches.get("wgpu").is_none());
     assert_eq!(cargo["dependencies"].as_table().unwrap().len(), 1);
@@ -79,7 +79,7 @@ fn starter_uses_the_checkout_winit_patch_and_a_code_first_manifest() {
     assert!(project.join("src/bin/nara_schema.rs").is_file());
     assert!(!project.join("src/source.rs").exists());
     let main = fs::read_to_string(project.join("src/main.rs")).unwrap();
-    assert!(main.contains("RuntimeAssetSource::from_web_preload()?"));
+    assert!(main.contains("open_web_scene_archive().await?"));
 
     assert!(super::check_project(&project).unwrap().is_empty());
     let manifest = super::read_manifest_config(&project).unwrap();
@@ -153,7 +153,7 @@ fn starters_generate_fresh_ids_and_resolve_their_own_assets() {
             "main.scene.ron"
         );
         let main = fs::read_to_string(project.join("src/main.rs")).unwrap();
-        assert!(main.contains(&format!("const ENTRY_SCENE: &str = \"{}\";", asset_ids[0])));
+        assert!(main.contains("const ENTRY_SCENE: &str = \"main.scene.ron\";"));
         assert!(
             fs::read(project.join("assets/white.png"))
                 .unwrap()
@@ -206,7 +206,10 @@ fn starter_3d_uses_the_checkout_winit_patch_and_a_code_first_manifest() {
     assert_eq!(cargo["lib"]["name"].as_str(), Some("game_components"));
     let dependencies = cargo["dependencies"].as_table().unwrap();
     assert_eq!(dependencies.len(), 1);
-    assert_eq!(dependencies["nara"]["path"].as_str(), checkout.to_str());
+    assert_eq!(
+        dependencies["nara"]["path"].as_str(),
+        Some("../engine with spaces")
+    );
     assert_eq!(
         dependencies["nara"]["default-features"].as_bool(),
         Some(false)
@@ -215,7 +218,7 @@ fn starter_3d_uses_the_checkout_winit_patch_and_a_code_first_manifest() {
     assert_eq!(patches.len(), 1);
     assert_eq!(
         patches["winit"]["path"].as_str(),
-        checkout.join("vendor/winit").to_str()
+        Some("../engine with spaces/vendor/winit")
     );
     let features = |name: &str| {
         cargo["features"][name]
@@ -243,6 +246,7 @@ fn starter_3d_uses_the_checkout_winit_patch_and_a_code_first_manifest() {
         ["desktop", "source", "nara/supervised-play"]
     );
     assert_eq!(features("schema"), ["nara/serde", "nara/scene-cooked"]);
+    assert_eq!(features("hot-reload"), ["source"]);
     assert_eq!(
         features("desktop"),
         [
@@ -261,9 +265,9 @@ fn starter_3d_uses_the_checkout_winit_patch_and_a_code_first_manifest() {
     assert!(read("src/lib.rs").contains("id = \"game.Turntable\", version = 1"));
     let main = read("src/main.rs");
     for expected in [
-        "from_web_preload",
+        "open_web_scene_archive",
         "Turntable",
-        "switch_scene_sync",
+        "switch_scene_path_sync",
         "editor_play::run",
     ] {
         assert!(main.contains(expected), "missing {expected}");
@@ -273,7 +277,7 @@ fn starter_3d_uses_the_checkout_winit_patch_and_a_code_first_manifest() {
         ["dependencies"]["nara_project"];
     assert_eq!(
         project_dependency["features"][0].as_str(),
-        Some("baozi-importer")
+        Some("source-preview")
     );
     let schema = read("src/bin/nara_schema.rs");
     for expected in [
@@ -323,7 +327,7 @@ fn starter_3d_generates_fresh_ids_and_cooks_cleanly() {
             AssetScanMode::ReadOnly,
         )
         .unwrap();
-        assert_eq!(assets.len(), 2);
+        assert_eq!(assets.len(), 4);
         let [scene_asset, prefab_asset] = [
             ("assets/main.scene.ron", AssetSourceKind::Scene),
             ("assets/beacon.prefab.ron", AssetSourceKind::Prefab),
@@ -340,7 +344,7 @@ fn starter_3d_generates_fresh_ids_and_cooks_cleanly() {
             "main.scene.ron"
         );
         let main = fs::read_to_string(project.join("src/main.rs")).unwrap();
-        assert!(main.contains(&format!("const ENTRY_SCENE: &str = \"{scene_asset}\";")));
+        assert!(main.contains("const ENTRY_SCENE: &str = \"main.scene.ron\";"));
 
         let mut scene = SceneDocument::read(project.join("assets/main.scene.ron")).unwrap();
         let mut prefab = SceneDocument::read(project.join("assets/beacon.prefab.ron")).unwrap();
@@ -383,12 +387,12 @@ fn starter_3d_generates_fresh_ids_and_cooks_cleanly() {
             );
         }
 
-        #[cfg(feature = "delivery")]
+        #[cfg(feature = "baozi-importer")]
         assert_starter_3d_cook(&project, scene_asset, &scene, &prefab);
     }
 }
 
-#[cfg(feature = "delivery")]
+#[cfg(feature = "baozi-importer")]
 fn assert_starter_3d_cook(
     project: &Path,
     scene_asset: AssetId,
@@ -397,7 +401,8 @@ fn assert_starter_3d_cook(
 ) {
     use nara_app::App;
     use nara_asset::{
-        AssetAppExt, AssetPlugin, AssetProductRef, RuntimeAssetSource, prepare_asset_product,
+        AssetAppExt, AssetPlugin, AssetProductRef, RuntimeAssetSource,
+        model::register_model_asset_loaders, prepare_asset_product,
     };
     use nara_core::Vec3;
     use nara_reflect::{ComponentRegistryPlugin, Schema};
@@ -407,7 +412,7 @@ fn assert_starter_3d_cook(
             AmbientLight, Camera3dSource, Collider3dSource, DirectionalLight, PointLight,
             Transform3d,
         },
-        switch_scene_asset_sync, switch_scene_sync,
+        switch_scene_path_sync,
     };
 
     #[derive(nara_ecs::Component, Default, Schema)]
@@ -419,8 +424,11 @@ fn assert_starter_3d_cook(
 
     let catalog =
         ComponentSchemaCatalog::from_components([Turntable::type_schema().unwrap()]).unwrap();
+    let error = super::delivery::cook_project(project, ProjectTrust::Untrusted, || false, |_| {})
+        .unwrap_err();
+    assert!(error.to_string().contains("Verify that nara_schema registers 'game.Turntable' and rerun Cook or Export with --trusted"), "{error}");
     let cache = project.join(SCHEMA_CACHE_PATH);
-    fs::create_dir(cache.parent().unwrap()).unwrap();
+    fs::create_dir_all(cache.parent().unwrap()).unwrap();
     fs::write(cache, catalog.to_json_string().unwrap()).unwrap();
     let report = super::delivery::cook_project(
         project,
@@ -429,7 +437,7 @@ fn assert_starter_3d_cook(
         |_| panic!("untrusted Cook must not build project code"),
     )
     .unwrap();
-    assert_eq!(report.assets, 1);
+    assert!(report.assets >= 7);
     let source = RuntimeAssetSource::from_npak(&report.archive).unwrap();
     let cooked = prepare_asset_product(
         &source,
@@ -437,13 +445,14 @@ fn assert_starter_3d_cook(
         &SceneAssetLoader::default(),
     )
     .unwrap();
-    assert!(cooked.value().asset_dependencies().is_empty());
+    assert_eq!(cooked.value().asset_dependencies().len(), 2);
 
     let mut app = App::new();
     app.add_plugins((ComponentRegistryPlugin, AssetPlugin, ScenePlugin))
         .unwrap()
         .register_scene_component::<Turntable>()
         .unwrap();
+    register_model_asset_loaders(&mut app).unwrap();
     let verify = |app: &App, instance| {
         let world = app.world();
         let entities = world.resource::<SceneManager>().entities(instance).unwrap();
@@ -518,12 +527,11 @@ fn assert_starter_3d_cook(
         );
     };
     app.set_asset_source(source).unwrap();
-    let instance =
-        switch_scene_asset_sync(app.world_mut().unwrap(), scene_asset, cooked.value()).unwrap();
+    let instance = switch_scene_path_sync(app.world_mut().unwrap(), "main.scene.ron").unwrap();
     verify(&app, instance);
-    app.set_asset_source(RuntimeAssetSource::from_project_dir(project, "assets").unwrap())
+    app.set_asset_source(super::preview::mount_project_source(project, &catalog).unwrap())
         .unwrap();
-    let instance = switch_scene_sync(app.world_mut().unwrap(), scene_asset).unwrap();
+    let instance = switch_scene_path_sync(app.world_mut().unwrap(), "main.scene.ron").unwrap();
     verify(&app, instance);
 }
 

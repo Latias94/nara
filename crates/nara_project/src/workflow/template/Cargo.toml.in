@@ -24,6 +24,7 @@ source = [
     "dep:nara_project",
 ]
 schema = ["nara/serde", "nara/scene-cooked"]
+hot-reload = ["source"]
 editor-play = ["desktop", "source", "nara/supervised-play"]
 desktop = [
     "nara/asset-cooked",
@@ -42,7 +43,7 @@ desktop = [
 nara = {{ path = {checkout}, default-features = false, features = ["runtime-core"] }}
 
 [target.'cfg(any(target_os = "linux", target_os = "macos", windows))'.dependencies]
-nara_project = {{ path = {project_path}, default-features = false, features = ["delivery"], optional = true }}
+nara_project = {{ path = {project_path}, default-features = false, features = ["source-preview"], optional = true }}
 
 [[bin]]
 name = {game_binary}

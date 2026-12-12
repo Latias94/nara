@@ -52,7 +52,8 @@ pub mod prelude {
         all(feature = "web-save", target_arch = "wasm32", target_os = "unknown")
     ))]
     pub use crate::manager::{
-        LastWriteWins, ManagedSaveSlot, SaveManagerConfig, SaveMerge, SaveSlotStatus,
+        LastWriteWins, ManagedSaveSlot, SaveManager, SaveManagerConfig, SaveMerge, SavePlugin,
+        SaveSlotStatus,
     };
     #[cfg(any(unix, windows))]
     pub use crate::{FileSaveBackend, manager::DesktopSaveSlot};

@@ -14,6 +14,15 @@ resolver = "3"
 default = ["desktop", "editor-play"]
 desktop = ["nara/audio-device", "nara/debug-hud", "nara/gamepad", "nara/web-save"]
 web = ["desktop"]
+source = [
+    "desktop",
+    "dep:nara_project",
+    "nara_project/baozi-importer",
+    "nara/scene-cook",
+    "nara/audio-authoring",
+    "nara/shader-authoring",
+    "nara/ui-authoring",
+]
 replay-probe = ["desktop", "nara/serde"]
 editor-play = [
     "desktop",

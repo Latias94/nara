@@ -136,6 +136,96 @@ mod native {
         SaveFuture,
     };
 
+    #[derive(Clone, Debug, PartialEq, Component, Schema)]
+    #[schema(crate = "nara_reflect", id = "test.ManagedProgress", version = 2)]
+    struct ProgressV2 {
+        level: u16,
+        discoveries: u16,
+        intro_complete: bool,
+    }
+
+    #[test]
+    fn plugin_manages_named_slots_and_migrates_only_the_older_one() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = SaveStore::in_dir(directory.path());
+        let old = config();
+        store.save(old.slot.as_str(), &Progress::new(3, 2)).unwrap();
+        let archived = block_on(store.backend().load_slot(&old.slot))
+            .unwrap()
+            .unwrap();
+
+        let mut app = App::new();
+        app.add_plugin(SavePlugin::default().with_slots::<ProgressV2>())
+            .unwrap();
+        let mut manager = app
+            .world_mut()
+            .unwrap()
+            .resource_mut::<SaveManager<ProgressV2>>();
+        let current = SaveManagerConfig::new(old.project_id, old.slot.clone()).with_migration(
+            |old: Progress| {
+                Ok(ProgressV2 {
+                    level: old.level,
+                    discoveries: old.discoveries,
+                    intro_complete: true,
+                })
+            },
+        );
+        let other_key = SaveSlotKey::new("slot_two").unwrap();
+        let other = SaveManagerConfig::new(old.project_id, other_key.clone());
+        assert!(
+            manager
+                .insert(ManagedSaveSlot::with_store(
+                    current,
+                    SaveStore::in_dir(directory.path())
+                ))
+                .is_none()
+        );
+        assert!(
+            manager
+                .insert(ManagedSaveSlot::with_store(
+                    other,
+                    SaveStore::in_dir(directory.path())
+                ))
+                .is_none()
+        );
+        let migrated = ProgressV2 {
+            level: 3,
+            discoveries: 2,
+            intro_complete: true,
+        };
+        let slot = manager.get(old.slot.as_str()).unwrap();
+        assert_eq!(slot.snapshot(), Some(&migrated));
+        assert_eq!(slot.last_receipt().unwrap().revision.revision, 2);
+        let persisted = block_on(store.backend().load_slot(&old.slot))
+            .unwrap()
+            .unwrap();
+        assert_eq!(persisted.backup(), archived.primary());
+        assert_eq!(
+            persisted.decode::<ProgressV2>().unwrap().value,
+            Some(migrated.clone())
+        );
+
+        manager
+            .get_mut(other_key.as_str())
+            .unwrap()
+            .checkpoint(migrated.clone())
+            .unwrap();
+        let slot = manager.get_mut(old.slot.as_str()).unwrap();
+        slot.delete().unwrap();
+        assert!(slot.snapshot().is_none());
+        assert!(
+            block_on(store.backend().load_slot(&old.slot))
+                .unwrap()
+                .unwrap()
+                .is_tombstone()
+        );
+        assert_eq!(
+            manager.get(other_key.as_str()).unwrap().snapshot(),
+            Some(&migrated)
+        );
+        app.update_with_delta(Duration::from_secs(1)).unwrap();
+    }
+
     #[test]
     fn desktop_merges_a_file_conflict_through_the_managed_resource() {
         let dir = tempfile::tempdir().unwrap();

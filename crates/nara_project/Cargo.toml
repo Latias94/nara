@@ -62,6 +62,7 @@ windows-sys = { workspace = true, optional = true, features = [
 default = ["baozi-importer"]
 baozi-importer = ["delivery", "dep:nara_import_baozi"]
 replay = ["workflow", "dep:nara_input", "dep:tempfile", "ctrlc/termination"]
+source-preview = ["delivery", "nara_scene/hot-reload"]
 delivery = [
     "replay",
     "dep:blake3",

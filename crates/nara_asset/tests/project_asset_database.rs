@@ -379,10 +379,10 @@ fn discovery_classifies_normalized_assets_and_shader_libraries() {
 }
 
 #[test]
-fn raw_cook_guard_uses_filename_suffixes_and_covers_unclassified_authoring_files() {
+fn raw_cook_guard_protects_known_authoring_formats_but_allows_explicit_raw_ron() {
     for (file, expected) in [
         ("assets/mat.mat2d.RON", true),
-        ("assets/custom.RON", true),
+        ("assets/custom.RON", false),
         ("assets/a.META", true),
         ("assets/a.PNG", true),
         ("assets/a.KTX2", true),
@@ -402,7 +402,7 @@ fn raw_cook_guard_uses_filename_suffixes_and_covers_unclassified_authoring_files
 }
 
 #[test]
-fn ambiguous_sources_need_explicit_metadata_before_discovery_writes_sidecars() {
+fn ambiguous_sources_do_not_block_discovery_of_other_sidecars() {
     for (filename, suffix, importer) in [
         ("dialogue.PO", "po", "custom.catalog"),
         ("levels.CSV", "csv", "nara.raw"),
@@ -419,7 +419,7 @@ fn ambiguous_sources_need_explicit_metadata_before_discovery_writes_sidecars() {
                 if path == file && matched == suffix && !reason.is_empty()
         ));
         assert!(!root.join(file.meta_path()).exists());
-        assert!(!root.join("assets/00-unrelated.png.meta").exists());
+        assert!(root.join("assets/00-unrelated.png.meta").exists());
 
         let sidecar = fixture_meta(importer);
         write(root, file.meta_path().as_str(), &sidecar);
@@ -438,6 +438,87 @@ fn ambiguous_sources_need_explicit_metadata_before_discovery_writes_sidecars() {
         assert_eq!(meta.as_ron(), sidecar);
         assert_eq!(meta.id().to_string(), FIXTURE_ID);
     }
+}
+
+#[test]
+fn discovery_reports_unsupported_sources_and_preserves_explicit_raw_admission() {
+    let root = tempfile::tempdir().unwrap();
+    let root = root.path();
+    let unsupported = [
+        "settings.ron",
+        "cover.JPG",
+        "model.fbx",
+        "song.flac",
+        "sprite.aseprite",
+    ];
+    for file in unsupported {
+        write(root, &format!("assets/{file}"), []);
+    }
+    write(root, "assets/base.png", []);
+    let report = ProjectAssetDatabase::discover_sidecars(
+        root,
+        &[path("assets")],
+        &AssetScanOptions::default(),
+        &ImporterRegistry::default(),
+    )
+    .unwrap();
+    assert_eq!(report.database.records().len(), 1);
+    assert_eq!(report.errors.len(), unsupported.len());
+    assert!(
+        report
+            .errors
+            .iter()
+            .all(|error| matches!(error, AssetScanError::UnsupportedDiscovery { .. }))
+    );
+    assert!(root.join("assets/base.png.meta").is_file());
+    assert!(
+        unsupported
+            .iter()
+            .all(|file| !root.join(format!("assets/{file}.meta")).exists())
+    );
+
+    write(root, "assets/settings.ron.meta", fixture_meta("nara.raw"));
+    let report = ProjectAssetDatabase::discover_sidecars(
+        root,
+        &[path("assets")],
+        &AssetScanOptions::default(),
+        &ImporterRegistry::default(),
+    )
+    .unwrap();
+    assert_eq!(report.errors.len(), unsupported.len() - 1);
+    assert_eq!(
+        report
+            .database
+            .record_for_path(&path("assets/settings.ron"))
+            .unwrap()
+            .meta()
+            .unwrap()
+            .importer(),
+        "nara.raw"
+    );
+}
+
+#[test]
+fn glob_negation_reincludes_a_file_and_its_sidecar_below_an_ignored_directory() {
+    let root = tempfile::tempdir().unwrap();
+    let root = root.path();
+    write(root, ".naraignore", "assets/drafts/\nassets/*_wip.png\n");
+    write(root, "assets/.naraignore", "!**/keep?.png\n");
+    for file in [
+        "assets/drafts/sub/keep1.png",
+        "assets/drafts/sub/keep12.png",
+        "assets/tree_wip.png",
+    ] {
+        write(root, file, []);
+    }
+    let database = scan(root, AssetScanMode::Discover).unwrap();
+    assert!(
+        database
+            .records()
+            .map(|record| record.path().as_str())
+            .eq(["assets/drafts/sub/keep1.png"])
+    );
+    assert_eq!(scan(root, AssetScanMode::ReadOnly).unwrap(), database);
 }
 
 #[test]

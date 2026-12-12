@@ -3,6 +3,7 @@ Scene(
     id: "{document}",
     assets: {{
         "beacon": (id: "{prefab_asset}", hint: "beacon.prefab.ron"),
+        "floor-model": (id: "{floor_model}", hint: "floor.gltf"),
     }},
     entities: [
         (
@@ -32,6 +33,7 @@ Scene(
             components: {{
                 "nara.Transform3d": (translation: (0.0, -0.15, 0.0)),
                 "nara.Collider3dSource": (shape: "cuboid", half_extents: (3.0, 0.15, 3.0)),
+                "nara.ModelScene3dSource": (model: "@floor-model", enable_shadows: true),
             }},
         ),
         (

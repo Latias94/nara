@@ -12,7 +12,9 @@ use super::{
     RETRY_INTERVAL, SaveManagerConfig, SaveSlotStatus, StartupDeadline,
     session::{SaveView, Session},
 };
-use crate::{ResilientWebSaveBackend, SaveBackend, SaveCommitReceipt, SaveError, SaveStore};
+use crate::{
+    ResilientWebSaveBackend, SaveBackend, SaveCommitReceipt, SaveError, SaveSlotKey, SaveStore,
+};
 
 type WebSession<T> = Session<T, ResilientWebSaveBackend>;
 type Work<T> = Task<Result<WebSession<T>, SaveError>>;
@@ -26,7 +28,7 @@ pub struct WebSaveSlot<T> {
     view: SaveView<T>,
     task: Option<Work<T>>,
     idle: Option<WebSession<T>>,
-    queued: Option<(T, u64)>,
+    queued: Option<(Option<T>, u64)>,
     retry_in: Duration,
     retry_open: bool,
 }
@@ -134,6 +136,10 @@ impl<T: Schema + Clone> WebSaveSlot<T> {
         &self.view.status
     }
 
+    pub fn key(&self) -> &SaveSlotKey {
+        &self.config.slot
+    }
+
     /// The last verified snapshot, available while a newer checkpoint writes.
     pub fn snapshot(&self) -> Option<&T> {
         self.view.snapshot.as_deref()
@@ -152,6 +158,15 @@ impl<T: Schema + Clone> WebSaveSlot<T> {
     /// Enqueues a complete checkpoint. A newer snapshot supersedes any queued snapshot whose
     /// write has yet to start. The active operation retains its request until recovery settles.
     pub fn checkpoint(&mut self, value: T) -> Result<(), SaveError> {
+        self.enqueue(Some(value))
+    }
+
+    /// Queues a tombstone. The snapshot clears when polling confirms the commit.
+    pub fn delete(&mut self) -> Result<(), SaveError> {
+        self.enqueue(None)
+    }
+
+    fn enqueue(&mut self, value: Option<T>) -> Result<(), SaveError> {
         if self
             .idle
             .as_ref()
@@ -185,8 +200,12 @@ impl<T: Schema + Clone> WebSaveSlot<T> {
         let Some(mut session) = self.idle.take() else {
             return;
         };
-        if let Some((value, generation)) = self.queued.take() {
-            session.queue(value, generation != self.view.reload_generation);
+        match self.queued.take() {
+            Some((Some(value), generation)) => {
+                session.queue(value, generation != self.view.reload_generation)
+            }
+            Some((None, _)) => session.queue_delete(),
+            None => {}
         }
         if has_write && self.view.status == SaveSlotStatus::Ready {
             self.view.status = SaveSlotStatus::Saving;

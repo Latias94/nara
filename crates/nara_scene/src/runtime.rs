@@ -45,8 +45,9 @@ pub use manager::{
     SceneMember, ScenePreloadId, SceneSpawnOptions, SceneSpawnOutcome, SceneTransition,
     SceneTransitionClock, SceneTransitionEvent, SceneTransitionKind, SceneTransitionPhase,
     SceneTransitionRequest, instantiate_prefab_asset_sync, instantiate_prefab_sync,
-    instantiate_scene_asset_sync, instantiate_scene_sync, switch_scene_asset_sync,
-    switch_scene_asset_sync_with_options, switch_scene_sync,
+    instantiate_scene_asset_sync, instantiate_scene_sync, load_scene_path, switch_scene_asset_sync,
+    switch_scene_asset_sync_with_options, switch_scene_path, switch_scene_path_sync,
+    switch_scene_sync,
 };
 pub use prefab_asset::{PrefabAsset, PrefabAssetLoader};
 pub use schema_properties::{SchemaPropertyError, SchemaPropertyOps, SchemaPropertyValues};

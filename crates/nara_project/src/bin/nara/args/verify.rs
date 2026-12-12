@@ -61,11 +61,14 @@ pub(super) fn parse_verify(
         }
     }
     if seen.contains("--budget") || options.suite == VerifySuite::Budget {
-        budget.limits.max_entities = options.budgets.max_entities.take();
-        options.budget = Some(budget);
         if !seen.contains("--suite") {
             options.suite = VerifySuite::Budget;
         }
+        budget.limits.max_entities = options.budgets.max_entities;
+        if !matches!(options.suite, VerifySuite::Perf | VerifySuite::All) {
+            options.budgets.max_entities = None;
+        }
+        options.budget = Some(budget);
     } else if budget != BudgetOptions::default() {
         return Err("runtime budget options require --budget or --suite budget".into());
     }

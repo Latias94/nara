@@ -4,8 +4,8 @@ use std::{
 };
 
 use nara_asset::{
-    AssetPathScope, AssetScanError, AssetScanMode, AssetScanOptions, AssetSourcePath,
-    NpakEntryKind, ProjectAssetDatabase, StableAssetId, source::SourceDirectory,
+    AssetPathScope, AssetScanError, AssetScanOptions, AssetSourcePath, NpakEntryKind,
+    ProjectAssetDatabase, StableAssetId, source::SourceDirectory,
 };
 use nara_core::{AssetId, vfs::DirAssetSource};
 use serde::Deserialize;
@@ -87,34 +87,22 @@ pub fn check_project_with_options(
         .map_err(|_| ProjectCheckError::AssetDirectory(manifest.paths.assets.clone()))?;
     let roots = std::slice::from_ref(&root);
     let scan_options = asset_scan_options(&manifest.paths);
-    let (database, mut diagnostics) = if options.fix_sidecars {
+    let scan = if options.fix_sidecars {
         #[cfg(feature = "delivery")]
-        let database = ProjectAssetDatabase::scan_with_options_and_importers(
-            project_dir,
-            roots,
-            AssetScanMode::Discover,
-            &scan_options,
-            &super::delivery::default_importers()?,
-        )?;
+        let importers = super::delivery::default_importers()?;
         #[cfg(not(feature = "delivery"))]
-        let database = ProjectAssetDatabase::scan_with_options(
-            project_dir,
-            roots,
-            AssetScanMode::Discover,
-            &scan_options,
-        )?;
-        (database, Vec::new())
+        let importers = nara_asset::ImporterRegistry::default();
+        ProjectAssetDatabase::discover_sidecars(project_dir, roots, &scan_options, &importers)?
     } else {
         let source = DirAssetSource::new(project_dir).map_err(|source| AssetScanError::Io {
             operation: "open project directory",
             path: project_dir.to_owned(),
             source,
         })?;
-        let scan =
-            ProjectAssetDatabase::scan_read_only_with_options(&source, roots, &scan_options)?;
-        let diagnostics = scan.errors.iter().map(Diagnostic::from).collect();
-        (scan.database, diagnostics)
+        ProjectAssetDatabase::scan_read_only_with_options(&source, roots, &scan_options)?
     };
+    let database = scan.database;
+    let mut diagnostics: Vec<_> = scan.errors.iter().map(Diagnostic::from).collect();
     #[cfg(not(feature = "baozi-importer"))]
     for record in database.records().filter(|record| {
         record.meta().is_some_and(|meta| {

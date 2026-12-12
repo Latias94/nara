@@ -36,7 +36,9 @@ impl From<&DeliveryError> for Diagnostic {
             Delivery::Schema(_) => ("schema", "schema"),
             Delivery::Catalog(_) => ("catalog", "schema"),
             Delivery::BitmaskLabels(_) => ("bitmask_labels", "manifest"),
-            Delivery::MissingComponentSchema { .. } => ("missing_component_schema", "schema"),
+            Delivery::MissingComponentSchema { .. } | Delivery::MissingPrefabSchema { .. } => {
+                ("missing_component_schema", "schema")
+            }
             Delivery::MissingAsset(_) => ("missing_asset", "assets"),
             Delivery::MissingProduct { .. } => ("missing_product", "cook"),
             Delivery::AssetImporter { .. } => ("asset_importer", "assets"),
@@ -75,6 +77,12 @@ impl From<&DeliveryError> for Diagnostic {
                 diagnostic.owner_ref = Some(*owner);
             }
             Delivery::MissingComponentSchema {
+                id,
+                path,
+                component,
+                ..
+            }
+            | Delivery::MissingPrefabSchema {
                 id,
                 path,
                 component,

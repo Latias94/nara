@@ -1,6 +1,8 @@
 use nara_asset::{AssetMeta, ImportError};
-use nara_scene::{loc, table};
-use serde::Deserialize;
+use nara_scene::{
+    loc::{self, LocaleSettings},
+    table::{self, TableSettings},
+};
 
 #[derive(Clone, Copy)]
 pub(super) enum TabularFormat {
@@ -33,6 +35,13 @@ impl TabularFormat {
         }
     }
 
+    pub(super) const fn settings_example(self) -> &'static str {
+        match self {
+            Self::TableCsv => TableSettings::RON_EXAMPLE,
+            Self::LocaleCsv | Self::LocalePo => LocaleSettings::RON_EXAMPLE,
+        }
+    }
+
     pub(super) fn validate(self, bytes: &[u8], meta: &AssetMeta) -> Result<(), ImportError> {
         match self {
             Self::TableCsv => parse_table(bytes, meta).map(drop),
@@ -46,7 +55,9 @@ pub(super) fn parse_table(
     bytes: &[u8],
     meta: &AssetMeta,
 ) -> Result<table::DataTableSource, ImportError> {
-    let settings: TableSettings = meta.settings().map_err(ImportError::adapter)?;
+    let settings: TableSettings = meta
+        .settings()
+        .map_err(|error| invalid_settings(TabularFormat::TableCsv, error))?;
     let schema = match settings.columns {
         Some(columns) => table::CsvTableSchema::Explicit {
             table_id: &settings.table_id,
@@ -70,22 +81,40 @@ pub(super) fn parse_locale(
     meta: &AssetMeta,
     parser: LocaleParser,
 ) -> Result<loc::LocalizationCatalogSource, ImportError> {
-    let settings: LocaleSettings = meta.settings().map_err(ImportError::adapter)?;
+    let settings: LocaleSettings = meta.settings().map_err(|error| {
+        let format =
+            TabularFormat::for_importer(meta.importer()).unwrap_or(TabularFormat::LocaleCsv);
+        invalid_settings(format, error)
+    })?;
     let text = std::str::from_utf8(bytes).map_err(ImportError::adapter)?;
     parser(text, &settings.locale).map_err(ImportError::adapter)
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct TableSettings {
-    table_id: String,
-    primary_key: String,
-    #[serde(default)]
-    columns: Option<Vec<table::TableColumnDef>>,
+fn invalid_settings(format: TabularFormat, error: impl std::fmt::Display) -> ImportError {
+    ImportError::adapter(format!(
+        "invalid {} sidecar settings: {error}. Example: {}",
+        format.importer(),
+        format.settings_example()
+    ))
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct LocaleSettings {
-    locale: String,
+pub(super) fn missing_sidecar_examples(suffix: &str) -> String {
+    use std::fmt::Write as _;
+    let formats: &[TabularFormat] = match suffix {
+        "csv" => &[TabularFormat::TableCsv, TabularFormat::LocaleCsv],
+        "po" => &[TabularFormat::LocalePo],
+        _ => return String::new(),
+    };
+    let mut examples = String::from(
+        ". Create the sidecar using one example below; adapt the settings to the file and use a unique UUID for each sidecar:",
+    );
+    for format in formats {
+        let _ = write!(
+            examples,
+            "\nAssetMeta(id: \"0193a100-1111-7000-8000-000000000001\", importer: {:?}, settings: {})",
+            format.importer(),
+            format.settings_example()
+        );
+    }
+    examples
 }

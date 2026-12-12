@@ -43,7 +43,10 @@ use nara_render_data::{
     animation::{SpriteAnimationSet, validate_sprite_animation_clip},
 };
 use nara_scene::{
-    authoring::{SceneDocument, SpriteSource, TilemapSource, prefab::expand_prefabs},
+    authoring::{
+        SceneDocument, SpriteSource, TilemapSource,
+        prefab::{PrefabError, PrefabOverrideError, expand_prefabs},
+    },
     components::{
         AnimationSource, Mesh3dSource, ModelScene3dSource, SpriteAnimatorSource,
         StandardMaterialSource,
@@ -925,7 +928,8 @@ impl Cooker {
         let mut prefab_inputs = BTreeMap::new();
         let expanded = expand_prefabs(&scene, &self.catalog, |id| {
             self.read_prefab(id, &mut prefab_inputs, inputs.as_deref_mut())
-        })?;
+        })
+        .map_err(|error| asset.prefab_error(error))?;
         let version = self.document_cache_version("nara.scene.nscn.v1", prefab_inputs);
         self.cached(
             asset,
@@ -1394,6 +1398,7 @@ impl Source<'_> {
 
     fn cook_error(self, error: CookSceneError) -> DeliveryError {
         match error {
+            CookSceneError::Prefab(error) => self.prefab_error(error),
             CookSceneError::Opaque {
                 component, version, ..
             } => DeliveryError::MissingComponentSchema {
@@ -1404,6 +1409,24 @@ impl Source<'_> {
             },
             error => self.error(error),
         }
+    }
+
+    fn prefab_error(self, error: PrefabError) -> DeliveryError {
+        if let PrefabError::Override {
+            source:
+                PrefabOverrideError::OpaqueComponent(component)
+                | PrefabOverrideError::MissingSchema(component),
+            ..
+        } = &error
+        {
+            return DeliveryError::MissingPrefabSchema {
+                id: self.id,
+                path: self.record.path().to_string(),
+                component: component.to_string(),
+                source: Box::new(error),
+            };
+        }
+        error.into()
     }
 }
 

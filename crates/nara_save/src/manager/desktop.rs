@@ -6,7 +6,8 @@ use nara_reflect::Schema;
 
 use super::{RETRY_INTERVAL, SaveManagerConfig, SaveSlotStatus, session::Session};
 use crate::{
-    FileSaveBackend, SaveBackend, SaveCommitReceipt, SaveError, SaveOperationId, SaveStore,
+    FileSaveBackend, SaveBackend, SaveCommitReceipt, SaveError, SaveOperationId, SaveSlotKey,
+    SaveStore,
 };
 
 /// A typed checkpoint slot using the platform's per-user directory by default.
@@ -46,6 +47,10 @@ impl<T: Schema + Clone, B: SaveBackend> DesktopSaveSlot<T, B> {
         &self.session.view.status
     }
 
+    pub fn key(&self) -> &SaveSlotKey {
+        &self.session.key
+    }
+
     /// The last verified snapshot, including a merge that has since committed.
     pub fn snapshot(&self) -> Option<&T> {
         self.session.view.snapshot.as_deref()
@@ -64,6 +69,12 @@ impl<T: Schema + Clone, B: SaveBackend> DesktopSaveSlot<T, B> {
     /// Submits a complete snapshot. A recent write can still be under recovery if this fails.
     pub fn checkpoint(&mut self, value: T) -> Result<(), SaveError> {
         self.session.queue(value, false);
+        self.advance()
+    }
+
+    /// Commits a tombstone against the observed slot revision.
+    pub fn delete(&mut self) -> Result<(), SaveError> {
+        self.session.queue_delete();
         self.advance()
     }
 

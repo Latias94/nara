@@ -114,18 +114,9 @@ pub fn refresh_schema_interruptible(
     interrupted: impl FnMut() -> bool,
     emit: impl FnMut(BuildEvent),
 ) -> Result<ComponentSchemaCatalog, SchemaCacheError> {
-    refresh_at(request, trust, SCHEMA_CACHE_PATH, interrupted, emit)
-}
-
-pub(super) fn refresh_at(
-    request: &BuildRequest<'_>,
-    trust: ProjectTrust,
-    cache: &str,
-    mut interrupted: impl FnMut() -> bool,
-    emit: impl FnMut(BuildEvent),
-) -> Result<ComponentSchemaCatalog, SchemaCacheError> {
+    let mut interrupted = interrupted;
     let produced = produce_schema(request, trust, &mut interrupted, emit)?;
-    publish_schema(&produced.project_dir, cache, &produced.bytes, interrupted)?;
+    produced.publish(SCHEMA_CACHE_PATH, interrupted)?;
     Ok(produced.catalog)
 }
 
@@ -133,6 +124,16 @@ pub(super) struct ProducedSchema {
     project_dir: PathBuf,
     bytes: Vec<u8>,
     pub(super) catalog: ComponentSchemaCatalog,
+}
+
+impl ProducedSchema {
+    pub(super) fn publish(
+        &self,
+        cache: &str,
+        interrupted: impl FnMut() -> bool,
+    ) -> Result<(), SchemaCacheError> {
+        publish_schema(&self.project_dir, cache, &self.bytes, interrupted)
+    }
 }
 
 pub(super) fn produce_schema(

@@ -85,7 +85,7 @@ pub use nara_core::source::{
 };
 #[cfg(feature = "runtime")]
 pub use plugin::{
-    ASSET_PLUGIN_DECLARATION, ASSET_PLUGIN_ID, AddAssetError, AssetPlugin, add_asset,
+    ASSET_PLUGIN_DECLARATION, ASSET_PLUGIN_ID, AddAssetError, AssetPlugin, AssetStore, add_asset,
 };
 pub use product_identity::{AssetProductIdentityError, AssetProductRef, ImportedProductId};
 pub use reference::AssetReferenceDemand;
@@ -125,16 +125,16 @@ pub mod prelude {
 
     #[cfg(feature = "cooked")]
     pub use crate::cooked::NpakArchive;
+    #[cfg(feature = "runtime")]
+    pub use crate::{
+        AddAssetError, AssetAppExt, AssetLoadContext, AssetLoadError, AssetLoader, AssetPlugin,
+        AssetStore, RuntimeAssetBackend, RuntimeAssetMode, RuntimeAssetSource, add_asset,
+        load_asset_product_sync, load_asset_sync,
+    };
     pub use crate::{
         Asset, AssetError, AssetEvent, AssetEventKind, AssetEvents, AssetPath, AssetPathScope,
         AssetProductRef, AssetRef, AssetServer, AssetSourcePath, AssetStates, Assets, Handle,
         ImportedProductId, LoadState, NpakEntryKind, StableAssetId,
-    };
-    #[cfg(feature = "runtime")]
-    pub use crate::{
-        AssetAppExt, AssetLoadContext, AssetLoadError, AssetLoader, AssetPlugin,
-        RuntimeAssetBackend, RuntimeAssetMode, RuntimeAssetSource, load_asset_product_sync,
-        load_asset_sync,
     };
     #[cfg(feature = "authoring")]
     pub use crate::{

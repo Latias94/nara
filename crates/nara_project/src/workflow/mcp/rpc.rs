@@ -11,6 +11,7 @@ use super::{
 const MAX_REQUEST_BYTES: usize = 4 * 1024 * 1024;
 const MAX_ID_BYTES: usize = 256;
 const MAX_RESPONSE_BYTES: usize = 262_144;
+const MAX_DUPLICATED_BYTES: usize = 64 * 1024;
 
 /// Reads one message while retaining at most one bounded request and recovering at the next LF.
 pub(super) fn read_line(input: &mut impl BufRead, line: &mut Vec<u8>) -> io::Result<Option<bool>> {
@@ -122,16 +123,28 @@ pub(super) fn send_tool(
     tool: Tool,
     result: &ToolOutput,
 ) -> io::Result<()> {
+    let payload = Encoded::json(&result.value)?;
+    if payload.total_bytes <= MAX_DUPLICATED_BYTES {
+        let reply = encode_tool(id, result.ok, &result.value, payload.text()?)?;
+        if reply.fits() {
+            return reply.send(output);
+        }
+    }
     let text = result.summary(tool);
-    let reply = encode_tool(id, result.ok, &result.value, &text)?;
+    let reply = encode_tool(id, result.ok, &result.value, Some(&text))?;
     if reply.fits() {
+        let preview = result.truncated(payload.total_bytes, tool.narrowing_hint());
+        let content = serde_json::to_string(&preview)?;
+        let with_preview = encode_tool(id, result.ok, &result.value, Some(&content))?;
+        if with_preview.fits() {
+            return with_preview.send(output);
+        }
         return reply.send(output);
     }
     let total_bytes = reply.total_bytes;
     let hint = tool.narrowing_hint();
     let summary = result.truncated(total_bytes, hint);
-    let text = format!("{text} The structured report exceeded the response limit. {hint}");
-    let reply = encode_tool(id, result.ok, &summary, &text)?;
+    let reply = encode_tool(id, result.ok, &summary, None)?;
     if reply.fits() {
         return reply.send(output);
     }
@@ -145,10 +158,18 @@ pub(super) fn send_tool(
             "mcp", "The full report exceeded the MCP response limit.",
         )],
     });
-    encode_tool(id, result.ok, &minimal, &text)?.send(output)
+    encode_tool(id, result.ok, &minimal, None)?.send(output)
 }
 
-fn encode_tool(id: &Value, ok: bool, value: &Value, text: &str) -> io::Result<Encoded> {
+fn encode_tool(id: &Value, ok: bool, value: &Value, text: Option<&str>) -> io::Result<Encoded> {
+    let contents;
+    let text = match text {
+        Some(text) => text,
+        None => {
+            contents = serde_json::to_string(value)?;
+            &contents
+        }
+    };
     #[derive(Serialize)]
     struct Content<'a> {
         r#type: &'static str,
@@ -193,6 +214,12 @@ impl Encoded {
 
     fn fits(&self) -> bool {
         self.total_bytes < MAX_RESPONSE_BYTES
+    }
+
+    fn text(&self) -> io::Result<Option<&str>> {
+        std::str::from_utf8(&self.bytes)
+            .map(Some)
+            .map_err(io::Error::other)
     }
 
     fn send(self, output: &mut impl Write) -> io::Result<()> {

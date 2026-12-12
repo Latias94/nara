@@ -249,6 +249,28 @@ impl<T: Asset> Assets<T> {
         Some(&mut slot.value)
     }
 
+    #[cfg(feature = "runtime")]
+    pub(crate) fn get_mut_loaded(
+        &mut self,
+        handle: Handle<T>,
+        states: &mut AssetStates,
+        events: &mut AssetEvents,
+    ) -> Result<Option<&mut T>, AssetStateError> {
+        let id = handle.id();
+        let Some(slot) = self.values.get_mut(&id) else {
+            return Ok(None);
+        };
+        let version = states.next_version(id)?;
+        slot.revision.advance();
+        let revision = AssetSlotRevision(RevisionIdentity::capture(
+            &self.identity,
+            Some(&slot.revision),
+        ));
+        states.set_loaded(id, version, revision);
+        events.push(id, version, AssetEventKind::Modified);
+        Ok(Some(&mut slot.value))
+    }
+
     pub fn remove(&mut self, handle: Handle<T>) -> Option<T> {
         self.values.remove(&handle.id()).map(|slot| slot.value)
     }

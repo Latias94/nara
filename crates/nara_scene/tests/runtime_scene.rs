@@ -17,8 +17,11 @@ use nara_app::{App, CoreStage};
 use nara_asset::{
     AssetAppExt, AssetDependencyEdge, AssetDependencyKind, AssetEventKind, AssetEvents,
     AssetLoadContext, AssetLoadSet, AssetLoader, AssetPlugin, AssetProductRef, AssetRef,
-    AssetServer, AssetStates, Assets, ImportedProductId, RuntimeAssetMode, RuntimeAssetSource,
-    cooked::{NpakArchive, NpakCompression, NpakEntryKind, NpakInput, encode_npak},
+    AssetServer, AssetSourcePath, AssetStates, Assets, ImportedProductId, RuntimeAssetMode,
+    RuntimeAssetSource,
+    cooked::{
+        NpakArchive, NpakCompression, NpakEntryKind, NpakInput, encode_npak, encode_npak_with_paths,
+    },
     load_asset_sync, reload_asset_product_sync,
     source::{MemoryAssetSource, asset_id_path, asset_product_path},
 };
@@ -31,7 +34,8 @@ use nara_scene::{
     authoring::{SceneDocument, SceneEntity, SpriteSource},
     cook::{cook_flattened_scene, cook_scene},
     cooked::{CookedSceneError, UnknownComponentPolicy},
-    switch_scene_asset_sync, switch_scene_asset_sync_with_options, switch_scene_sync,
+    load_scene_path, switch_scene_asset_sync, switch_scene_asset_sync_with_options,
+    switch_scene_path, switch_scene_path_sync, switch_scene_sync,
 };
 
 const FIRST: &str = "0193f100-2222-7000-8000-000000000011";
@@ -141,6 +145,78 @@ fn document(number: u32, image: Option<AssetId>) -> SceneDocument {
     child.parent = Some(root);
     scene.entities.extend([sector, child]);
     scene
+}
+
+#[test]
+fn scene_paths_activate_from_an_archive_index() {
+    let path = AssetSourcePath::new("levels/first.scene.ron").unwrap();
+    let scene_id = FIRST.parse().unwrap();
+    let scene = cook_scene(&document(1, None), &schemas(), |_| {
+        Err::<SceneDocument, _>("unexpected prefab")
+    })
+    .unwrap();
+    let entry = NpakInput::new(
+        scene_id,
+        NpakEntryKind::Scene,
+        &scene.bytes,
+        NpakCompression::None,
+    );
+    let bytes = encode_npak_with_paths(&[entry], &[(&path, scene_id)]).unwrap();
+    let mut app = app(RuntimeAssetSource::from_npak_bytes(bytes).unwrap());
+    let world = app.world_mut().unwrap();
+    let main = switch_scene_path_sync(world, path.as_str()).unwrap();
+    assert!(matches!(
+        switch_scene_path_sync(world, "missing.scene.ron"),
+        Err(SceneError::UnknownPath(_))
+    ));
+    assert!(matches!(
+        switch_scene_path_sync(world, "../invalid.scene.ron"),
+        Err(SceneError::InvalidPath(_))
+    ));
+    assert_eq!(world.resource::<SceneManager>().main_instance(), Some(main));
+    let additive = load_scene_path(world, path.as_str()).unwrap();
+    assert_eq!(settle(&mut app, additive), SceneLoadState::Ready);
+    assert_eq!(
+        app.world().resource::<SceneManager>().main_instance(),
+        Some(main)
+    );
+}
+
+#[cfg(any(unix, windows))]
+#[test]
+fn scene_paths_switch_between_authored_scenes() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    std::fs::create_dir_all(root.join("content/levels")).unwrap();
+    for (path, asset, number) in [
+        ("levels/first.scene.ron", FIRST, 1),
+        ("second.scene.ron", SECOND, 2),
+    ] {
+        let path = root.join("content").join(path);
+        std::fs::write(
+            &path,
+            document(number, None)
+                .to_ron_with(schemas().components())
+                .unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            path.with_extension("ron.meta"),
+            format!(r#"AssetMeta(id: "{asset}", importer: "nara.scene", settings: ())"#),
+        )
+        .unwrap();
+    }
+    let mut app = app(RuntimeAssetSource::from_project_dir(root, "content").unwrap());
+    let world = app.world_mut().unwrap();
+    let first = switch_scene_path_sync(world, "levels/first.scene.ron").unwrap();
+    let second = switch_scene_path(world, "second.scene.ron").unwrap();
+    assert_eq!(settle(&mut app, second), SceneLoadState::Ready);
+    let world = app.world();
+    let manager = world.resource::<SceneManager>();
+    assert_eq!(manager.main_instance(), Some(second));
+    assert!(manager.state(first).is_none());
+    let root = *manager.entities(second).unwrap().values().next().unwrap();
+    assert_eq!(world.get::<Sector>(root), Some(&Sector { number: 2 }));
 }
 
 fn pack(include_image: bool) -> RuntimeAssetSource {

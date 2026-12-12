@@ -14,8 +14,8 @@ use bevy_ecs::{
     world::WorldId,
 };
 use nara_asset::{
-    AssetError, AssetLease, AssetLoadError, AssetProductRef, AssetServer, Handle, NpakEntryKind,
-    RuntimeAssetSource,
+    AssetError, AssetLease, AssetLoadError, AssetPath, AssetPathError, AssetProductRef,
+    AssetServer, Handle, NpakEntryKind, RuntimeAssetSource,
 };
 use nara_core::{AssetId, EntityUuid};
 use thiserror::Error;
@@ -55,6 +55,42 @@ pub use transition::{
     SceneTransition, SceneTransitionClock, SceneTransitionEvent, SceneTransitionKind,
     SceneTransitionPhase, SceneTransitionRequest,
 };
+
+fn resolve_scene_path(source: &RuntimeAssetSource, path: &str) -> Result<AssetId, SceneError> {
+    let path = AssetPath::new(path)?;
+    source
+        .resolve_path(&path)
+        .ok_or(SceneError::UnknownPath(path))
+}
+
+fn resolve_mounted_scene_path(world: &World, path: &str) -> Result<AssetId, SceneError> {
+    spawn::require_plugin(world)?;
+    let source = world
+        .get_resource::<RuntimeAssetSource>()
+        .ok_or(SceneError::MissingAssetSource)?;
+    resolve_scene_path(source, path)
+}
+
+/// Immediately activates the scene at an asset-root-relative path in a source mount or NPAK.
+pub fn switch_scene_path_sync(
+    world: &mut World,
+    path: &str,
+) -> Result<SceneInstanceId, SceneError> {
+    let id = resolve_mounted_scene_path(world, path)?;
+    switch_scene_sync(world, id)
+}
+
+/// Queues a main-scene replacement at an asset-root-relative path.
+pub fn switch_scene_path(world: &mut World, path: &str) -> Result<SceneInstanceId, SceneError> {
+    let id = resolve_mounted_scene_path(world, path)?;
+    Ok(world.resource_mut::<SceneManager>().switch_scene(id))
+}
+
+/// Queues an additive scene at an asset-root-relative path.
+pub fn load_scene_path(world: &mut World, path: &str) -> Result<SceneInstanceId, SceneError> {
+    let id = resolve_mounted_scene_path(world, path)?;
+    Ok(world.resource_mut::<SceneManager>().load_scene(id))
+}
 
 /// An instance identifier scoped to the current world. Persist only the authored UUIDs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -147,6 +183,12 @@ pub enum SceneEvent {
 pub enum SceneError {
     #[error("install ScenePlugin before loading scenes")]
     MissingPlugin,
+    #[error("mount a runtime asset source before loading a scene by path")]
+    MissingAssetSource,
+    #[error(transparent)]
+    InvalidPath(#[from] AssetPathError),
+    #[error("scene path '{0}' is not in the mounted asset index")]
+    UnknownPath(AssetPath),
     #[error(transparent)]
     Asset(#[from] AssetLoadError),
     #[error(transparent)]
@@ -335,10 +377,28 @@ impl SceneManager {
         instance
     }
 
+    /// Queues an additive instance using a path relative to the mounted asset root.
+    pub fn load_scene_path(
+        &mut self,
+        source: &RuntimeAssetSource,
+        path: &str,
+    ) -> Result<SceneInstanceId, SceneError> {
+        Ok(self.load_scene(resolve_scene_path(source, path)?))
+    }
+
     /// Replaces the main scene after the new scene is ready. A later request supersedes an earlier
     /// switch that is still pending.
     pub fn switch_scene(&mut self, scene_id: AssetId) -> SceneInstanceId {
         self.queue_switch(scene_id, None)
+    }
+
+    /// Queues a main-scene switch using a path relative to the mounted asset root.
+    pub fn switch_to_path(
+        &mut self,
+        source: &RuntimeAssetSource,
+        path: &str,
+    ) -> Result<SceneInstanceId, SceneError> {
+        Ok(self.switch_scene(resolve_scene_path(source, path)?))
     }
 
     /// Runs application validation after the scene's dependencies, codecs, and asset kinds have

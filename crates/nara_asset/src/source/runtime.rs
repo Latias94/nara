@@ -239,6 +239,12 @@ impl RuntimeAssetSource {
         self.backend.as_ref()
     }
 
+    /// Resolves an asset-root-relative path using the mounted source or archive index.
+    #[must_use]
+    pub fn resolve_path(&self, path: &AssetPath) -> Option<AssetId> {
+        self.backend.resolve_path(path)
+    }
+
     #[must_use]
     pub fn is_resident(&self, reference: AssetProductRef, expected: Option<NpakEntryKind>) -> bool {
         self.backend.is_resident(reference, expected)

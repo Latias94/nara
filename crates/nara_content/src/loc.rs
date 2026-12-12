@@ -44,3 +44,17 @@ pub use source::{
     MAX_LOCALIZATION_SOURCE_BYTES, MissingPluralOther, audit_source_catalogs,
 };
 pub use template::{FormatError, LocArg, MAX_FORMATTED_OUTPUT_BYTES};
+
+/// Sidecar `settings` for `importer: "nara.csv-loc"` or `importer: "nara.po-loc"`.
+#[cfg(feature = "authoring")]
+#[derive(Clone, Debug, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LocaleSettings {
+    /// The locale represented by the file, such as `en` or `pt-BR`.
+    pub locale: String,
+}
+
+#[cfg(feature = "authoring")]
+impl LocaleSettings {
+    pub const RON_EXAMPLE: &str = r#"(locale: "en")"#;
+}
