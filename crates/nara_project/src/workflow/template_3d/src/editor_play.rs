@@ -6,7 +6,7 @@ use nara::{
     render_wgpu::desktop::{DesktopPresentation, DesktopPresentationDriver},
     winit::supervised::{SupervisedPlayHooks, run_supervised_play},
 };
-use nara_project::workflow::preview::{mount_scene_snapshot, snapshot_project_root};
+use nara_cook::preview::{mount_scene_snapshot, snapshot_project_root};
 
 use super::{ENTRY_SCENE, build_app};
 

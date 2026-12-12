@@ -7,7 +7,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use nara::{prelude::*, pbr_shader::PsoManifest, render3d::configure_pso_prewarm};
+use nara::{pbr_shader::PsoManifest, prelude::*, render3d::configure_pso_prewarm};
 
 mod drone;
 #[cfg(all(not(target_arch = "wasm32"), feature = "editor-play"))]
@@ -128,8 +128,7 @@ pub fn run() -> GameResult<()> {
         && mode.as_deref().is_none_or(|mode| mode == "--verify-window")
     {
         let project = std::env::current_dir()?;
-        let source =
-            nara_project::workflow::preview::mount_project_source(&project, &Default::default())?;
+        let source = nara_cook::preview::mount_project_source(&project, &Default::default())?;
         return run_window(source, None, mode.is_some());
     }
     let archive = archive.map_or_else(default_archive, Ok)?;

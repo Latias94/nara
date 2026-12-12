@@ -19,15 +19,16 @@ last usable values, and a watcher notification invalidates older in-flight impor
 they can publish. When the image becomes readable again, the watcher updates the existing
 handles. The delivery tests change a glTF buffer, an MTL file, and both external images.
 The native watcher recovers an invalid OBJ texture on its original handle.
-[Delivery tests](../../crates/nara_project/tests/baozi_delivery.rs)
+[Delivery tests](../../crates/nara_cook/tests/integration/baozi_delivery.rs)
 
 ### Mapping to runtime products
 
 Skin weights address slots in an ordered joint palette. The imported model stores the exact
 model node for each palette slot and stable node UUIDs for animation targets. Standalone exports of GLB, glTF,
 OBJ, STL, and PLY passed DX12 and Vulkan readback, including visible skin animation in the
-GLB and glTF cases. Baozi runs during authoring and Cook. The exported game reads cooked
-products with its own loaders. [Skin adapter](../../crates/nara_import_baozi/src/geometry/skin.rs)
+GLB and glTF cases. `nara_cook` uses Baozi during 3D authoring and Cook when `baozi-importer`
+is enabled. The default `nara_cli` build enables it. The exported game reads cooked products
+with its own loaders. [Skin adapter](../../crates/nara_import_baozi/src/geometry/skin.rs)
 [Verification](../plans/v2-refactor-master-plan.md#baozi-model-import-and-standalone-delivery)
 
 The adapter normalizes animation keyframe quaternions in `f64` before storing them as `f32`.

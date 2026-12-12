@@ -175,7 +175,7 @@ pub(super) fn run(
 
 #[cfg(feature = "delivery")]
 fn archive_metrics(project: &Path) -> Result<Option<(u64, u64)>, String> {
-    let file = match crate::workflow::delivery::open_project_archive(project) {
+    let file = match nara_cook::delivery::open_project_archive(project) {
         Ok(file) => file,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error.to_string()),

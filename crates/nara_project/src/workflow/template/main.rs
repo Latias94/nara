@@ -41,11 +41,11 @@ fn main() -> Result<(), Box<dyn Error>> {
         feature = "editor-play",
         any(target_os = "linux", target_os = "macos", windows)
     ))]
-    if let Some(snapshot) = nara_project::workflow::preview::snapshot_argument(std::env::args_os().skip(1))? {
+    if let Some(snapshot) = nara_cook::preview::snapshot_argument(std::env::args_os().skip(1))? {
         return editor_play::run(&snapshot);
     }
     #[cfg(all(feature = "source", any(target_os = "linux", target_os = "macos", windows)))]
-    let source = nara_project::workflow::preview::mount_project_source(
+    let source = nara_cook::preview::mount_project_source(
         &std::env::current_dir()?, &game_components::game_component_schemas()?,
     )?;
     #[cfg(not(all(feature = "source", any(target_os = "linux", target_os = "macos", windows))))]

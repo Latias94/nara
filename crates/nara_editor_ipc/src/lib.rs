@@ -294,8 +294,8 @@ impl DiscoveredEndpoint {
     pub fn connect(self) -> Result<EditorControlClient, EditorIpcError> {
         let deadline = Instant::now() + AUTH_TIMEOUT;
         let mut stream = Stream::connect(&self.directory, &self.info.endpoint, deadline)?;
-        let hello = FrameWriter::encode(&self.info.handshake(), AUTH_FRAME_BYTES)?;
-        let ack = transmit(&mut stream, hello, deadline)
+        let mut hello = FrameWriter::encode(&self.info.handshake(), AUTH_FRAME_BYTES)?;
+        let ack = transmit(&mut stream, &mut hello, deadline)
             .and_then(|()| receive(&mut stream, AUTH_FRAME_BYTES, deadline))
             .map_err(|error| error.with_code(EditorIpcErrorCode::AuthFailed))?;
         self.info.verify_acknowledgment(&ack)?;
@@ -317,8 +317,8 @@ impl EditorControlClient {
         DiscoveredEndpoint::discover(runtime_dir, workspace_root)?.connect()
     }
 
-    /// Sends a request and checks the reply's correlation ID. A wire failure closes the
-    /// connection. If a submitted proposal's reply is lost, its outcome is unknown.
+    /// Sends a request and checks the reply's correlation ID. An unconfirmed exchange closes
+    /// the connection once any request bytes were written and returns `UnknownOutcome` for a proposal.
     pub fn request(
         &mut self,
         envelope: EditorControlEnvelope,
@@ -332,18 +332,30 @@ impl EditorControlClient {
         envelope: EditorControlEnvelope,
         timeout: Duration,
     ) -> Result<EditorControlReply, EditorIpcError> {
+        if timeout.is_zero() {
+            return Err(EditorIpcError::new(
+                EditorIpcErrorCode::InvalidRequest,
+                "control timeout must be positive",
+            ));
+        }
         let deadline = Instant::now().checked_add(timeout).ok_or_else(|| {
             EditorIpcError::new(
                 EditorIpcErrorCode::InvalidRequest,
                 "control timeout is too large",
             )
         })?;
-        let frame = FrameWriter::encode(&envelope, MAX_EDITOR_IPC_FRAME_BYTES)?;
-        let mut stream = self.stream.take().ok_or_else(|| {
+        if let EditorControlRequest::SubmitProposal { proposal } = &envelope.request {
+            proposal.validate_bounds().map_err(|code| {
+                EditorIpcError::new(code, "invalid control proposal ID, size, or transform")
+            })?;
+        }
+        let mut frame = FrameWriter::encode(&envelope, MAX_EDITOR_IPC_FRAME_BYTES)?;
+        frame::check_deadline(Instant::now(), deadline)?;
+        let stream = self.stream.as_mut().ok_or_else(|| {
             EditorIpcError::new(EditorIpcErrorCode::NotFound, "control connection is closed")
         })?;
-        let result = transmit(&mut stream, frame, deadline)
-            .and_then(|()| receive(&mut stream, MAX_EDITOR_IPC_FRAME_BYTES, deadline))
+        let result = transmit(stream, &mut frame, deadline)
+            .and_then(|()| receive(stream, MAX_EDITOR_IPC_FRAME_BYTES, deadline))
             .and_then(|reply: EditorControlReply| {
                 if reply.request_id != envelope.request_id {
                     return Err(EditorIpcError::new(
@@ -353,25 +365,22 @@ impl EditorControlClient {
                 }
                 Ok(reply)
             });
-        match result {
-            Ok(reply) => {
-                self.stream = Some(stream);
-                Ok(reply)
-            }
+        let Err(error) = result else {
+            return result;
+        };
+        if frame.bytes_written() == 0 {
+            return Err(error);
+        }
+        self.stream = None;
+        if matches!(
+            envelope.request,
+            EditorControlRequest::SubmitProposal { .. }
+        ) {
+            Err(error.with_code(EditorIpcErrorCode::UnknownOutcome))
+        } else if error.is_timeout() || error.code == EditorIpcErrorCode::PayloadTooLarge {
             Err(error)
-                if matches!(
-                    envelope.request,
-                    EditorControlRequest::SubmitProposal { .. }
-                ) =>
-            {
-                Err(error.with_code(EditorIpcErrorCode::UnknownOutcome))
-            }
-            Err(error)
-                if error.is_timeout() || error.code == EditorIpcErrorCode::PayloadTooLarge =>
-            {
-                Err(error)
-            }
-            Err(error) => Err(error.with_code(EditorIpcErrorCode::InvalidFrame)),
+        } else {
+            Err(error.with_code(EditorIpcErrorCode::InvalidFrame))
         }
     }
 }

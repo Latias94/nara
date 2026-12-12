@@ -13,10 +13,11 @@ build outside the project directory.
 
 ### Headless workflow and project trust
 
-`nara_project` owns `nara.toml`, project creation, Cargo metadata and compiler diagnostics,
-Schema discovery, Play, Cook, and Export. The `nara` CLI and desktop editor call the same
-headless workflow. The crate and CLI stay free of WGPU and Winit. The project manifest describes
-the game and asset directory. Game code owns runtime configuration.
+`nara_manifest` owns `nara.toml`, project paths, and bitmask labels. `nara_cook` owns Schema
+discovery, source preview, Cook, and Export. `nara_bake_lighting` owns CPU lightmap and irradiance
+probe baking. `nara_project` coordinates project creation, inspection, supervised Play, and
+verification. `nara_cli` provides the `nara` binary. The CLI and editor share the headless
+workflow APIs, and game code owns runtime configuration.
 
 Building or executing project Rust or Cargo code requires `--trusted` on the CLI or explicit
 project trust in the editor. Ordinary reads can use the last compatible `ComponentSchemaCatalog`
@@ -38,8 +39,9 @@ cache so host and WebGPU products use distinct target keys where required.
   that leave that process group are outside Play supervision. Dev builds can watch assets.
 - Ordinary projects use normal arguments and saved data. `editor.play = "snapshot"` selects
   `--editor-play PATH` and the `editor-play` Cargo feature when declared. The child owns the live
-  ECS world. The editor retains the source document and Undo history. Relay Vault and `template_3d`
-  support source-backed Snapshot Play without `game.npak`. `RuntimeAssetSource::with_product_overrides`
+  ECS world. The editor retains the source document and Undo history. Both starters use
+  `nara_cook/source-preview` with their dimension's feature for source-backed Snapshot Play.
+  `RuntimeAssetSource::with_product_overrides`
   overlays cooked snapshot products by exact key on the watched project source, with an optional
   archive fallback for absent products. Live edits affect the running world.
 - List stable entry-scene IDs in `[delivery]`. Cook publishes `.nara/game.npak` and the segmented
@@ -87,9 +89,9 @@ cache so host and WebGPU products use distinct target keys where required.
   `<plugin.topic>` frames. Runtime grants govern the [bridge](ADR-009-modular-plugins-and-runtime-seams.md#live-batch-protocol-v1).
 - The game exits on disconnect. Process containment enforces Stop if graceful retirement fails.
   Child `stdout` and `stderr` remain independent console streams. Keep `NDC1` strictly 1:1 between
-  a supervised Play child and its owning supervisor; external tooling (such as future MCP servers)
-  interacts with an active editor through shared `nara_dev_protocol::editor_ipc` DTOs over a separate
-  user-private Editor Control IPC boundary rather than sharing `NDC1`.
+  a supervised Play child and its owning supervisor. External tooling such as `nara mcp serve`
+  interacts with an active editor over the user-private `nara_editor_ipc` transport using
+  `nara_dev_protocol::editor_ipc` DTOs.
 
 ## Consequences & Trade-offs
 

@@ -13,6 +13,10 @@ use std::{
 };
 
 use nara_asset::cooked::NpakArchive;
+use nara_cook::{
+    delivery::{cook_capture_archive, open_project_archive, project_archive},
+    process::capture_stdout_with_timeout,
+};
 use nara_dev_protocol::visual_verification::{
     CaptureEvidence, CaptureOutputPlan, CaptureReport, CaptureSettings, CaptureSeverity,
 };
@@ -21,12 +25,10 @@ use serde::Serialize;
 use super::find_helper;
 use crate::play::{BuildEvent, OutputLine, ProjectTrust};
 use crate::workflow::{
-    delivery::{cook_capture_archive, open_project_archive, project_archive},
     diagnostics::{Diagnostic, DiagnosticSeverity, collect_build_diagnostics, diagnostics_ok},
     inspect::resolve_shot_scene,
     read_manifest_config,
 };
-use nara_cook::process::capture_stdout_with_timeout;
 
 const SCHEMA_VERSION: u32 = 1;
 const MAX_REPORT_BYTES: usize = 8 * 1024 * 1024;

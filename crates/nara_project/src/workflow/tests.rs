@@ -232,7 +232,7 @@ fn starter_3d_uses_the_checkout_winit_patch_and_a_code_first_manifest() {
             "nara/asset-watch",
             "nara/audio-authoring",
             "nara/shader-authoring",
-            "dep:nara_project"
+            "dep:nara_cook"
         ]
     );
     assert_eq!(
@@ -267,11 +267,13 @@ fn starter_3d_uses_the_checkout_winit_patch_and_a_code_first_manifest() {
         assert!(main.contains(expected), "missing {expected}");
     }
     assert!(project.join("src/editor_play.rs").is_file());
-    let project_dependency = &cargo["target"]["cfg(any(target_os = \"linux\", target_os = \"macos\", windows))"]
-        ["dependencies"]["nara_project"];
+    let cook = &cargo["target"]["cfg(any(target_os = \"linux\", target_os = \"macos\", windows))"]
+        ["dependencies"]["nara_cook"];
+    assert_eq!(cook["default-features"].as_bool(), Some(false));
     assert_eq!(
-        project_dependency["features"][0].as_str(),
-        Some("source-preview")
+        cook["features"].as_array().unwrap(),
+        &["3d", "source-preview", "baozi-importer"]
+            .map(|feature| toml::Value::String(feature.into()))
     );
     let schema = read("src/bin/nara_schema.rs");
     for expected in [
@@ -418,13 +420,14 @@ fn assert_starter_3d_cook(
 
     let catalog =
         ComponentSchemaCatalog::from_components([Turntable::type_schema().unwrap()]).unwrap();
-    let error = super::delivery::cook_project(project, ProjectTrust::Untrusted, || false, |_| {})
-        .unwrap_err();
+    let error =
+        nara_cook::delivery::cook_project(project, ProjectTrust::Untrusted, || false, |_| {})
+            .unwrap_err();
     assert!(error.to_string().contains("Verify that nara_schema registers 'game.Turntable' and rerun Cook or Export with --trusted"), "{error}");
     let cache = project.join(SCHEMA_CACHE_PATH);
     fs::create_dir_all(cache.parent().unwrap()).unwrap();
     fs::write(cache, catalog.to_json_string().unwrap()).unwrap();
-    let report = super::delivery::cook_project(
+    let report = nara_cook::delivery::cook_project(
         project,
         ProjectTrust::Untrusted,
         || false,
@@ -523,7 +526,7 @@ fn assert_starter_3d_cook(
     app.set_asset_source(source).unwrap();
     let instance = switch_scene_path_sync(app.world_mut().unwrap(), "main.scene.ron").unwrap();
     verify(&app, instance);
-    app.set_asset_source(super::preview::mount_project_source(project, &catalog).unwrap())
+    app.set_asset_source(nara_cook::preview::mount_project_source(project, &catalog).unwrap())
         .unwrap();
     let instance = switch_scene_path_sync(app.world_mut().unwrap(), "main.scene.ron").unwrap();
     verify(&app, instance);

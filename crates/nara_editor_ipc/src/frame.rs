@@ -135,6 +135,10 @@ pub(super) struct FrameWriter {
 }
 
 impl FrameWriter {
+    pub(super) fn bytes_written(&self) -> usize {
+        self.written
+    }
+
     pub(super) fn encode(value: &impl Serialize, limit: usize) -> Result<Self, EditorIpcError> {
         let mut output = BoundedBody {
             bytes: vec![0; PREFIX_BYTES],
@@ -209,13 +213,14 @@ fn oversized() -> EditorIpcError {
 
 pub(super) fn transmit(
     stream: &mut Stream,
-    mut frame: FrameWriter,
+    frame: &mut FrameWriter,
     deadline: Instant,
 ) -> Result<(), EditorIpcError> {
     loop {
         stream
             .set_write_timeout(remaining(deadline)?)
             .map_err(|error| io_error("set control write timeout", error))?;
+        check_deadline(Instant::now(), deadline)?;
         if frame.advance(stream)? {
             return Ok(());
         }

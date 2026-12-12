@@ -35,16 +35,13 @@ use nara::{
     },
     ui::{Ui, UiSurfaceMode},
 };
+use nara_cook::{delivery::cook_project, process::ProjectTrust, schema::builtin_subsystem_schemas};
 use nara_core::Mat4;
 use nara_editor_core::{
     AggregateState, EditorCommand, EditorDocument, EditorRegistry, EditorSession, InspectorModel,
     InspectorPatch,
 };
-use nara_project::{
-    ProjectManifest,
-    play::ProjectTrust,
-    workflow::{builtin_subsystem_schemas, delivery::cook_project},
-};
+use nara_manifest::ProjectManifest;
 
 const SCENE: &str = "ab700000-6231-7000-8000-000000000001";
 const LEFT: &str = "ab700000-6231-7000-8000-000000000002";

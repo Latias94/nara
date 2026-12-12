@@ -4,7 +4,9 @@ use std::{
     thread,
 };
 
-use nara_dev_protocol::editor_ipc::{EditorIpcHandshakeAck, ProposalOpWire, SubmitProposalWire};
+use nara_dev_protocol::editor_ipc::{
+    EditorIpcHandshakeAck, MAX_PROPOSAL_ID_BYTES, ProposalOpWire, SubmitProposalWire,
+};
 
 use super::*;
 
@@ -28,10 +30,35 @@ fn send(stream: &mut Stream, value: &impl serde::Serialize) {
     let deadline = Instant::now() + AUTH_TIMEOUT;
     transmit(
         stream,
-        FrameWriter::encode(value, AUTH_FRAME_BYTES).unwrap(),
+        &mut FrameWriter::encode(value, AUTH_FRAME_BYTES).unwrap(),
         deadline,
     )
     .unwrap();
+}
+
+fn proposal() -> SubmitProposalWire {
+    SubmitProposalWire {
+        proposal_id: "test proposal".into(),
+        document_id: "13299ef7-45b8-46c8-9c5e-0afe10539ae2".parse().unwrap(),
+        base_scene_rev: "a".repeat(64),
+        expected_entity_revs: Default::default(),
+        spatial_read_revs: Default::default(),
+        ops: vec![ProposalOpWire::CreateEntity {
+            entity: "eacc9233-14de-434b-b8ba-96a74e659710".parse().unwrap(),
+            parent: None,
+            name: None,
+            components_ron: Default::default(),
+        }],
+        verify_badges: None,
+        summary: Some(String::new()),
+    }
+}
+
+fn submit(request_id: u64, proposal: SubmitProposalWire) -> EditorControlEnvelope {
+    EditorControlEnvelope {
+        request_id,
+        request: EditorControlRequest::SubmitProposal { proposal },
+    }
 }
 
 fn accept_handshake(server: &ControlTransport) -> Stream {
@@ -225,7 +252,9 @@ fn client_rejects_bad_server_acknowledgments() {
 }
 
 #[test]
-fn client_closes_after_a_mismatched_reply_id() {
+fn client_reuses_the_connection_after_rejecting_unsent_proposals() {
+    use EditorIpcErrorCode::{InvalidRequest, PayloadTooLarge};
+
     let root = tempfile::tempdir().unwrap();
     let root = root.path();
     let server = bind(root, 7);
@@ -233,23 +262,46 @@ fn client_closes_after_a_mismatched_reply_id() {
         let client = scope.spawn(|| {
             let mut client = EditorControlClient::connect(root, root).unwrap();
             assert_eq!(
-                client.request(ping(22)).unwrap_err().code,
-                EditorIpcErrorCode::InvalidFrame
+                client
+                    .request_with_timeout(submit(1, proposal()), Duration::ZERO)
+                    .unwrap_err()
+                    .code,
+                InvalidRequest
             );
-            assert_eq!(
-                client.request(ping(23)).unwrap_err().code,
-                EditorIpcErrorCode::NotFound
-            );
+            for (proposal_id, code) in [
+                (String::new(), InvalidRequest),
+                ("a".repeat(MAX_PROPOSAL_ID_BYTES + 1), PayloadTooLarge),
+            ] {
+                let invalid = SubmitProposalWire {
+                    proposal_id,
+                    ..proposal()
+                };
+                assert_eq!(client.request(submit(2, invalid)).unwrap_err().code, code);
+            }
+            for non_finite in [f32::NAN, f32::INFINITY] {
+                let mut invalid = proposal();
+                invalid.ops.push(ProposalOpWire::SetTransform3d {
+                    entity: "eacc9233-14de-434b-b8ba-96a74e659710".parse().unwrap(),
+                    translation: [non_finite, 0.0, 0.0].into(),
+                    rotation: Default::default(),
+                    scale: [1.0; 3].into(),
+                });
+                assert_eq!(
+                    client.request(submit(3, invalid)).unwrap_err().code,
+                    InvalidRequest
+                );
+            }
+            assert_eq!(client.request(ping(4)).unwrap().request_id, 4);
         });
         let mut stream = accept_handshake(&server);
         send(&mut stream, &server.publication.info.acknowledgment());
         let request: EditorControlEnvelope =
             receive(&mut stream, AUTH_FRAME_BYTES, Instant::now() + AUTH_TIMEOUT).unwrap();
-        assert_eq!(request, ping(22));
+        assert_eq!(request, ping(4));
         send(
             &mut stream,
             &EditorControlReply {
-                request_id: 23,
+                request_id: 4,
                 response: EditorControlResponse::Pong {
                     boot_epoch: server.record().boot_epoch,
                     protocol_version: EDITOR_IPC_PROTOCOL_VERSION,
@@ -257,6 +309,71 @@ fn client_closes_after_a_mismatched_reply_id() {
             },
         );
         client.join().unwrap();
+    });
+}
+
+#[test]
+fn client_closes_after_a_mismatched_reply_id() {
+    let root = tempfile::tempdir().unwrap();
+    let root = root.path();
+    let server = bind(root, 7);
+    for (request, code) in [
+        (ping(22), EditorIpcErrorCode::InvalidFrame),
+        (submit(22, proposal()), EditorIpcErrorCode::UnknownOutcome),
+    ] {
+        thread::scope(|scope| {
+            let client = scope.spawn(|| {
+                let mut client = EditorControlClient::connect(root, root).unwrap();
+                assert_eq!(client.request(request.clone()).unwrap_err().code, code);
+                assert_eq!(
+                    client.request(ping(23)).unwrap_err().code,
+                    EditorIpcErrorCode::NotFound
+                );
+            });
+            let mut stream = accept_handshake(&server);
+            send(&mut stream, &server.publication.info.acknowledgment());
+            let received: EditorControlEnvelope =
+                receive(&mut stream, AUTH_FRAME_BYTES, Instant::now() + AUTH_TIMEOUT).unwrap();
+            assert_eq!(received, request);
+            send(
+                &mut stream,
+                &EditorControlReply {
+                    request_id: 23,
+                    response: EditorControlResponse::Pong {
+                        boot_epoch: server.record().boot_epoch,
+                        protocol_version: EDITOR_IPC_PROTOCOL_VERSION,
+                    },
+                },
+            );
+            client.join().unwrap();
+        });
+    }
+}
+
+#[test]
+fn client_reports_a_first_write_failure_without_an_unknown_outcome() {
+    let root = tempfile::tempdir().unwrap();
+    let root = root.path();
+    let server = bind(root, 7);
+    thread::scope(|scope| {
+        let client = scope.spawn(|| {
+            let mut client = EditorControlClient::connect(root, root).unwrap();
+            let write = std::net::Shutdown::Write;
+            match client.stream.as_ref().unwrap() {
+                #[cfg(unix)]
+                Stream::Unix(stream) => stream.shutdown(write),
+                Stream::Tcp(stream) => stream.shutdown(write),
+            }
+            .unwrap();
+            let error = client.request(submit(1, proposal())).unwrap_err();
+            assert_eq!(error.code, EditorIpcErrorCode::Internal);
+            assert!(client.stream.is_some());
+        });
+        let mut stream = accept_handshake(&server);
+        send(&mut stream, &server.publication.info.acknowledgment());
+        client.join().unwrap();
+        stream.set_read_timeout(AUTH_TIMEOUT).unwrap();
+        assert_eq!(stream.read(&mut [0]).unwrap(), 0);
     });
 }
 
@@ -406,26 +523,7 @@ fn rejects_symlinked_unix_socket_paths_before_connecting() {
 
 #[test]
 fn maximum_frame_finishes_at_ten_polls_per_second() {
-    let mut envelope = EditorControlEnvelope {
-        request_id: 4,
-        request: EditorControlRequest::SubmitProposal {
-            proposal: SubmitProposalWire {
-                proposal_id: "maximum frame".into(),
-                document_id: "13299ef7-45b8-46c8-9c5e-0afe10539ae2".parse().unwrap(),
-                base_scene_rev: "a".repeat(64),
-                expected_entity_revs: Default::default(),
-                spatial_read_revs: Default::default(),
-                ops: vec![ProposalOpWire::CreateEntity {
-                    entity: "eacc9233-14de-434b-b8ba-96a74e659710".parse().unwrap(),
-                    parent: None,
-                    name: None,
-                    components_ron: Default::default(),
-                }],
-                verify_badges: None,
-                summary: Some(String::new()),
-            },
-        },
-    };
+    let mut envelope = submit(4, proposal());
     let overhead = serde_json::to_vec(&envelope).unwrap().len();
     let EditorControlRequest::SubmitProposal { proposal } = &mut envelope.request else {
         unreachable!();

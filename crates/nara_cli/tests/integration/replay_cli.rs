@@ -283,12 +283,33 @@ fn replay_metadata_round_trips_through_postcard_with_bounded_fields() {
 }
 
 #[test]
+fn replay_rejects_missing_and_unknown_subcommands() {
+    let fixture = tempfile::tempdir().unwrap();
+    for (arguments, message) in [
+        (["replay"].as_slice(), "replay requires a subcommand"),
+        (
+            &["replay", ".", "--trusted", "--log", "expected.json"],
+            "unknown replay subcommand \".\"",
+        ),
+        (
+            &["replay", "rn", "--help"],
+            "unknown replay subcommand \"rn\"",
+        ),
+    ] {
+        let output = cli(fixture.path()).args(arguments).output().unwrap();
+        assert_eq!(output.status.code(), Some(2));
+        assert!(String::from_utf8_lossy(&output.stderr).contains(message));
+    }
+}
+
+#[test]
 fn execution_requires_trust_and_validates_the_log_before_building() {
     let fixture = tempfile::tempdir().unwrap();
     let root = fixture.path();
     let output = cli(root)
         .args([
             "replay",
+            "run",
             ".",
             "--log",
             "missing.json",
@@ -305,6 +326,7 @@ fn execution_requires_trust_and_validates_the_log_before_building() {
     let output = cli(root)
         .args([
             "replay",
+            "run",
             ".",
             "--trusted",
             "--log",
@@ -323,6 +345,7 @@ fn execution_requires_trust_and_validates_the_log_before_building() {
     let output = cli(root)
         .args([
             "replay",
+            "run",
             ".",
             "--trusted",
             "--log",

@@ -4,7 +4,7 @@ The 3D starter builds a spinning beacon from a RON scene, a prefab, and a Rust c
 Rust 1.97.1 or newer. Generate it from the engine checkout.
 
 ```text
-cargo install --locked --path crates/nara_project --bin nara
+cargo install --locked --path crates/nara_cli --bin nara
 nara new ../beacon --template 3d --nara-checkout .
 cd ../beacon
 nara check
@@ -76,8 +76,8 @@ paths such as `model.glb`. `nara check --fix-sidecars` can create a default Baoz
 AssetMeta(id: "90c89863-4739-4c7b-b84d-36028a063298", importer: "nara.baozi", settings: ())
 ```
 
-Cook and export from the game directory. Baozi is available in the standard CLI and the 3D
-starter source build. Use `--trusted` to let Cargo run the project's schema exporter.
+Cook and export from the game directory. The standard CLI and the starter's `nara_cook` source
+preview both enable Baozi. Use `--trusted` to let Cargo run the project's schema exporter.
 
 ```text
 nara inspect --asset model.glb --json

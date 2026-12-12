@@ -4,6 +4,7 @@ use std::{
 };
 
 use nara_bake_lighting::{BakeLightingOptions, bake_project_lighting};
+use nara_cook::delivery::cook_project;
 use nara_dev_protocol::visual_verification::CaptureSettings;
 use serde::Deserialize;
 use serde_json::json;
@@ -12,7 +13,6 @@ use super::{ToolOutput, log_build, log_output};
 use crate::{
     play::{BuildEvent, ProjectTrust},
     workflow::{
-        delivery::cook_project,
         diagnostics::{Diagnostic, collect_build_diagnostics},
         shot::{ArchiveSelection, ShotOptions, capture_project},
     },

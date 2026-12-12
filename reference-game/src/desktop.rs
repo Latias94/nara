@@ -275,15 +275,15 @@ fn open_development_assets(
     root: &Path,
     project: &crate::arena::source::SourceProject,
 ) -> Result<RuntimeAssetSource, Box<dyn Error>> {
-    let paths = nara_project::workflow::read_project_paths(root)?;
-    let importers = nara_project::workflow::project_preview_importers(project.schemas())?;
+    let paths = nara_cook::project::read_project_paths(root)?;
+    let importers = nara_cook::preview::project_preview_importers(project.schemas())?;
     Ok(
         RuntimeAssetSource::from_project_dir_with_importers_and_scan_options(
             root,
             &paths.assets,
             importers,
             "development",
-            nara_project::workflow::asset_scan_options(&paths),
+            nara_cook::project::asset_scan_options(&paths),
         )?,
     )
 }

@@ -1,3 +1,16 @@
+pub(super) const REPLAY: &str =
+    "Compare deterministic replay logs or run a project against a recorded log.
+
+Usage: nara replay compare <expected.json> <actual.json> [options]
+       nara replay run [project] --trusted --log <expected.json> [options] [-- <game args>]
+
+Comparison options include --tier <bit-exact|tolerance>, --tolerance <name=eps>,
+--default-tolerance <eps>, --event-tick-window <ticks>, and --json.
+Run options include --bin <name>, --features <list>, --release, and --wasm <module.wasm>.
+Wasm replay requires Node.js and matching wasm-bindgen tooling.
+Example: nara replay run --trusted --log replay.json --bin headless
+";
+
 pub(super) fn subcommand(name: &str) -> Option<&'static str> {
     Some(match name {
         "new" => "Create a desktop-ready 2D or 3D starter from a Nara checkout.
@@ -20,7 +33,7 @@ Usage: nara inspect [project] [--scene <path|uuid> | --asset <path|uuid> | --sch
        nara inspect [project] [--scene <path|uuid>] (--spatial-digest | --spatial-query <json-or-path>)
 
 With no selector, returns project metadata and the asset inventory. Spatial reports use JSON.
-Returns 1 on errors (including error diagnostics in a completed report), 0 otherwise.
+Error diagnostics in a completed report return exit code 1. Argument errors return 2.
 Example: nara inspect --scene main.scene.ron --spatial-digest
 ",
         "schema" => "Read the cached component schemas, or build and run nara_schema to refresh them.
@@ -43,17 +56,7 @@ Requires the project's source Cargo feature. Enables desktop and hot-reload when
 This command executes local project code. Press Ctrl+C to stop the game.
 Example: nara dev ../beacon --trusted --features debug-tools
 ",
-        "replay" => "Compare deterministic replay logs or run a project against a recorded log.
-
-Usage: nara replay compare <expected.json> <actual.json> [options]
-       nara replay run [project] --trusted --log <expected.json> [options] [-- <game args>]
-
-Comparison options: --tier <bit-exact|tolerance>, --tolerance <name=eps>,
---default-tolerance <eps>, --event-tick-window <ticks>, --json.
-Run options: --bin <name>, --features <list>, --release, or --wasm <module.wasm>.
-Wasm replay requires Node.js and matching wasm-bindgen tooling.
-Example: nara replay run --trusted --log replay.json --bin headless
-",
+        "replay" => REPLAY,
         "verify" => "Run static scene, gameplay, performance, or runtime budget checks.
 
 Usage: nara verify [project] [--suite <static|gameplay|perf|all|budget>] [--scene <path|uuid>] [--json]

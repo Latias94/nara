@@ -124,6 +124,7 @@ fn stage_bytes<'a>(
     Ok(file)
 }
 
+#[cfg(feature = "3d")]
 fn stage_pso<'a>(
     directory: &'a SourceDirectory,
     pack: &Pack,
@@ -155,8 +156,10 @@ pub(super) fn export_web(
     let directory = root.open_dir("packs")?;
     let packs = publish_packs(grouping.complete(scenes), &directory, true, stop)?;
     let mut manifest = packs.stage_manifest(&root, true)?;
+    #[cfg(feature = "3d")]
     let pso = stage_pso(&root, pack, true)?;
     check_export_stop(stop)?;
+    #[cfg(feature = "3d")]
     for (file, name) in pso.into_iter().zip([PSO_MANIFEST, PSO_MANIFEST_COOKED]) {
         if let Some(mut file) = file {
             file.publish(name, false)?;
@@ -240,7 +243,10 @@ pub(super) fn cook(
         stop,
     )?;
     let manifest = packs.stage_manifest(&state, false)?;
+    #[cfg(feature = "3d")]
     let [pso_json, pso_cooked] = stage_pso(&state, pack, false)?;
+    #[cfg(not(feature = "3d"))]
+    let [pso_json, pso_cooked] = [None, None];
     check_stop(stop)?;
     project.sync_entries()?;
     commit(

@@ -21,7 +21,7 @@ source = [
     "nara/asset-watch",
     "nara/audio-authoring",
     "nara/shader-authoring",
-    "dep:nara_project",
+    "dep:nara_cook",
 ]
 schema = ["nara/serde", "nara/scene-cooked"]
 hot-reload = ["source"]
@@ -43,7 +43,7 @@ desktop = [
 nara = {{ path = {checkout}, default-features = false, features = ["runtime-core"] }}
 
 [target.'cfg(any(target_os = "linux", target_os = "macos", windows))'.dependencies]
-nara_project = {{ path = {project_path}, default-features = false, features = ["source-preview"], optional = true }}
+nara_cook = {{ path = {cook_path}, default-features = false, features = ["2d", "source-preview"], optional = true }}
 
 [[bin]]
 name = {game_binary}

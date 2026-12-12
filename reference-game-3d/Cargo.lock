@@ -2473,9 +2473,10 @@ dependencies = [
  "bytemuck",
  "nara",
  "nara_asset",
+ "nara_cook",
  "nara_editor_core",
  "nara_import_baozi",
- "nara_project",
+ "nara_manifest",
  "tempfile",
  "wasm-bindgen",
  "wasm-bindgen-futures",
@@ -2560,22 +2561,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "nara_bake_lighting"
-version = "0.1.0"
-dependencies = [
- "blake3",
- "nara_asset",
- "nara_cook",
- "nara_core",
- "nara_reflect",
- "nara_render_data",
- "nara_scene",
- "serde",
- "tempfile",
- "thiserror 2.0.21",
-]
-
-[[package]]
 name = "nara_content"
 version = "0.1.0"
 dependencies = [
@@ -2610,7 +2595,6 @@ dependencies = [
  "nara_physics2d",
  "nara_physics3d",
  "nara_reflect",
- "nara_render_2d",
  "nara_render_core",
  "nara_render_data",
  "nara_scene",
@@ -2876,19 +2860,14 @@ dependencies = [
 name = "nara_project"
 version = "0.1.0"
 dependencies = [
- "blake3",
  "ctrlc",
  "libc",
  "nara_asset",
- "nara_bake_lighting",
  "nara_cook",
  "nara_core",
  "nara_dev_protocol",
  "nara_editor_ipc",
- "nara_import_baozi",
- "nara_input",
  "nara_manifest",
- "nara_nav",
  "nara_physics2d",
  "nara_physics3d",
  "nara_reflect",
@@ -2896,7 +2875,6 @@ dependencies = [
  "nara_scene",
  "serde",
  "serde_json",
- "tempfile",
  "thiserror 2.0.21",
  "toml",
 ]

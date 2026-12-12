@@ -49,7 +49,6 @@ windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_System_
 default = ["baozi-importer"]
 baozi-importer = ["delivery", "nara_bake_lighting/baozi-importer", "nara_cook/baozi-importer", "dep:nara_import_baozi"]
 replay = ["workflow", "dep:nara_input", "dep:tempfile", "ctrlc/termination"]
-source-preview = ["delivery", "nara_cook/source-preview"]
 delivery = [
     "replay",
     "dep:blake3",

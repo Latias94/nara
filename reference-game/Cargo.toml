@@ -17,7 +17,7 @@ web = ["desktop"]
 schema = ["nara/serde", "nara/scene-cooked", "nara/audio"]
 source = [
     "dep:nara_asset",
-    "dep:nara_project",
+    "dep:nara_cook",
     "nara/scene-cook",
     "nara/runtime-2d",
     "nara/material-authoring",
@@ -48,7 +48,7 @@ nara = { path = "..", default-features = false, features = ["runtime-core"] }
 nara_asset = { path = "../crates/nara_asset", default-features = false, optional = true }
 
 [target.'cfg(any(unix, windows))'.dependencies]
-nara_project = { path = "../crates/nara_project", default-features = false, features = ["delivery"], optional = true }
+nara_cook = { path = "../crates/nara_cook", default-features = false, features = ["2d", "source-preview"], optional = true }
 nara_scene = { path = "../crates/nara_scene", optional = true }
 
 [dev-dependencies]

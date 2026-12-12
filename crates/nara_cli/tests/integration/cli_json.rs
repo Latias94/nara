@@ -187,7 +187,11 @@ fn verify_exit_codes_and_badges_distinguish_failures_from_tool_errors() {
         "nara.replay.invalid_log"
     );
     verify(&["--scene", "missing.scene.ron"], 1);
-    verify(&["--suite", "unsupported"], 1);
+    let invalid = verify(&["--suite", "unsupported"], 2);
+    assert_eq!(
+        invalid["diagnostics"][0]["code"],
+        "nara.cli.invalid_arguments"
+    );
     assert_eq!(directory_contents(root), before);
 
     fs::write(root.join("assets/no-meta.bin"), b"asset").unwrap();
@@ -598,18 +602,34 @@ fn inspect_and_check_report_unmatched_model_override_slots() {
 #[test]
 fn json_usage_errors_have_a_payload() {
     let root = tempfile::tempdir().unwrap();
+    for arguments in [
+        ["inspect", ".", "--scene", "level", "--asset", "model"].as_slice(),
+        &["verify", ".", "--suite", "unknown"],
+        &["replay", "rn"],
+    ] {
+        let output = cli(root.path())
+            .args(arguments)
+            .arg("--json")
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(2), "{arguments:?}");
+        let failed = payload(&output, false);
+        assert_eq!(failed["ok"], false);
+        assert_eq!(
+            failed["diagnostics"][0]["code"],
+            "nara.cli.invalid_arguments"
+        );
+    }
+
     let output = cli(root.path())
-        .args([
-            "inspect", ".", "--scene", "level", "--asset", "model", "--json",
-        ])
+        .args(["verify", "--suite", "unknown"])
         .output()
         .unwrap();
     assert_eq!(output.status.code(), Some(2));
-    let failed = payload(&output, false);
-    assert_eq!(failed["ok"], false);
-    assert_eq!(
-        failed["diagnostics"][0]["code"],
-        "nara.cli.invalid_arguments"
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("--suite requires static, gameplay, perf, all, or budget"),
+        "{stderr}"
     );
 }
 

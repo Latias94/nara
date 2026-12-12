@@ -86,6 +86,7 @@ Usage:
     Wasm runs with Node.js on PATH and requires the nara_replay guest ABI.
 
 Project commands use the current directory by default. See `nara <command> --help`.
+Argument errors exit with code 2.
 New creates a 2D starter by default. Dev builds and runs the game with source assets.
 Check validates project manifests and sidecars. Pass --fix-sidecars to create missing sidecars.
 Inspect reads manifests, assets, and cached schemas without changing the project.
@@ -141,15 +142,18 @@ pub(super) fn run() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
-        Err(error) if json => json_failure(
-            &[Diagnostic::error(
-                "nara.cli.invalid_arguments",
-                "cli",
-                error,
-            )],
-            usage_exit(&arguments),
-        ),
         Err(error) => {
+            let code = ExitCode::from(2);
+            if json {
+                return json_failure(
+                    &[Diagnostic::error(
+                        "nara.cli.invalid_arguments",
+                        "cli",
+                        error,
+                    )],
+                    code,
+                );
+            }
             let mut stderr = io::stderr().lock();
             let _ = writeln!(stderr, "error: {error}");
             if let Some(command) = arguments.first().and_then(|command| command.to_str()) {
@@ -159,16 +163,8 @@ pub(super) fn run() -> ExitCode {
                     let _ = writeln!(stderr, "Run 'nara --help' for usage.");
                 }
             }
-            usage_exit(&arguments)
+            code
         }
-    }
-}
-
-fn usage_exit(arguments: &[OsString]) -> ExitCode {
-    if arguments.first().is_some_and(|command| command == "verify") {
-        ExitCode::FAILURE
-    } else {
-        ExitCode::from(2)
     }
 }
 

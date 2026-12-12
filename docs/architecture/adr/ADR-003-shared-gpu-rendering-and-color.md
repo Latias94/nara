@@ -65,6 +65,7 @@ the stock passes on desktop and WebGPU.
   previous raster and writes a separate pooled attachment. Stock FXAA, 3D LUT grading, vignette,
   and mask outlines use the same API. Scene images inherit the chain. Auxiliary images can use
   `PostProcessMode::Disabled`. `ScreenFade2d` runs at final output before screen overlays.
+  `nara_post_process_3d` owns the passes for TAA, SSR, motion blur, and depth of field.
 - `debug-draw` registers 2D and 3D line overlays with the view and fixed-canvas mapping.
   `gpu-timestamps` reports asynchronous timings on devices with native timestamp queries.
 
@@ -100,11 +101,10 @@ the stock passes on desktop and WebGPU.
 
 ### Shader Modules
 
-- Owning crates (`nara_render_core`, `nara_render_2d`, `nara_render_3d`, `nara_world_3d`,
-  `nara_editor_gizmo`) lower their own `shaders/` roots via `nara_shader_build` (WESL `=0.6.0` +
-  Naga `=30.0.2`), resolving shared `core::*` and `pbr::*` modules through Cargo `links` metadata.
-  `nara_render_core` gates the 7 PBR mesh material bases behind `material-3d` so pure 2D builds
-  exclude 3D, World3D, and editor gizmo shaders. Cook also emits validated plain WGSL, and
+- Shader owners lower their own `shaders/` roots via `nara_shader_build` (WESL `=0.6.0` and
+  Naga `=30.0.2`). Cargo `links` metadata publishes shared `core::*` from `nara_render_core`
+  and `pbr::*` from `nara_pbr_shader`. The latter owns the GPU-free PBR material contract and
+  pipeline manifests and is excluded from pure 2D builds. `nara_cook` emits validated plain WGSL.
   `shader-wesl` opts into virtual runtime compilation for development or code-first shaders.
 - Public modules include `nara::core::math`, `nara::core::color`, `nara::pbr::brdf`, and
   `nara::post::fullscreen`. Entry shaders declare explicit roles (`.2d.wesl`/`.2d.wgsl`,

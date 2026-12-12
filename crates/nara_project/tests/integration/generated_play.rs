@@ -14,6 +14,54 @@ const PROBE: &str = include_str!("../fixtures/generated_play_probe.rs");
 const CLIP_ID: &str = "0193a102-1111-7000-8000-000000000001";
 
 #[test]
+fn two_d_starter_preview_keeps_the_development_graph_2d() -> Result<(), Box<dyn Error>> {
+    let checkout = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let temporary = tempfile::tempdir()?;
+    let project = temporary.path().join("starter");
+    create_project_with_template(&project, "starter", &checkout, StarterTemplate::TwoD)?;
+    fs::copy(checkout.join("Cargo.lock"), project.join("Cargo.lock"))?;
+    let output = Command::new(env!("CARGO"))
+        .current_dir(&project)
+        .args([
+            "tree",
+            "--features",
+            "editor-play",
+            "--edges",
+            "normal,build,dev",
+            "--prefix",
+            "none",
+            "--color",
+            "never",
+        ])
+        .output()?;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let tree = String::from_utf8(output.stdout)?;
+    let packages: std::collections::BTreeSet<_> = tree
+        .lines()
+        .filter_map(|line| line.split_whitespace().next())
+        .collect();
+    assert!(packages.contains("nara_cook"));
+    for forbidden in [
+        "rapier3d",
+        "rerecast",
+        "nara_pbr_shader",
+        "nara_bake_lighting",
+        "nara_editor_ipc",
+        "nara_project",
+    ] {
+        assert!(
+            !packages.contains(forbidden),
+            "2D starter pulls in {forbidden}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
 #[ignore = "builds and runs the generated native games with Cargo"]
 fn generated_starters_reload_authored_products() -> Result<(), Box<dyn Error>> {
     let checkout = Path::new(env!("CARGO_MANIFEST_DIR"))

@@ -1,8 +1,10 @@
+#[cfg(feature = "3d")]
+use nara_asset::model::MeshTopology;
 use nara_asset::{
     NpakEntryKind,
     cooked::{NpakArchive, NpakCompression},
-    model::MeshTopology,
 };
+#[cfg(feature = "3d")]
 use nara_pbr_shader::{
     MaterialLayoutTier, PsoAlphaMode, PsoManifest, PsoManifestEntry, PsoPassMask,
 };
@@ -52,10 +54,8 @@ fn pack(products: impl IntoIterator<Item = (AssetProductRef, Payload)>) -> Pack 
     Pack {
         products: products.into_iter().collect(),
         paths: BTreeMap::new(),
-        pso_manifest: Some(
-            super::super::assets::pso::encode_pso_manifest_json(&PsoManifest::default()).unwrap(),
-        ),
-        pso_manifest_cooked: Some(PsoManifest::default().encode_cooked()),
+        pso_manifest: None,
+        pso_manifest_cooked: None,
     }
 }
 
@@ -95,6 +95,7 @@ fn desktop_boot_preloads_the_declared_products_and_their_dependencies() {
     }
 }
 
+#[cfg(feature = "3d")]
 fn assert_pso_files(root: &Path, pack: &Pack) {
     for (name, bytes) in pack.pso_files() {
         assert_eq!(fs::read(root.join(name)).unwrap(), bytes);
@@ -258,19 +259,23 @@ fn two_scene_pack(first: &[u8]) -> Pack {
             nara_asset::AssetSourcePath::new("second.scene.ron").unwrap(),
         ),
     ]);
-    let pso = PsoManifest::new([PsoManifestEntry {
-        tier: MaterialLayoutTier::FullPbr,
-        alpha: PsoAlphaMode::Opaque,
-        topology: MeshTopology::TriangleList,
-        double_sided: false,
-        uses_scene_color: false,
-        custom_shader: None,
-        shader_digest: Some(*blake3::hash(first).as_bytes()),
-        passes: PsoPassMask::MESH,
-    }])
-    .unwrap();
-    pack.pso_manifest = Some(super::super::assets::pso::encode_pso_manifest_json(&pso).unwrap());
-    pack.pso_manifest_cooked = Some(pso.encode_cooked());
+    #[cfg(feature = "3d")]
+    {
+        let pso = PsoManifest::new([PsoManifestEntry {
+            tier: MaterialLayoutTier::FullPbr,
+            alpha: PsoAlphaMode::Opaque,
+            topology: MeshTopology::TriangleList,
+            double_sided: false,
+            uses_scene_color: false,
+            custom_shader: None,
+            shader_digest: Some(*blake3::hash(first).as_bytes()),
+            passes: PsoPassMask::MESH,
+        }])
+        .unwrap();
+        pack.pso_manifest =
+            Some(super::super::assets::pso::encode_pso_manifest_json(&pso).unwrap());
+        pack.pso_manifest_cooked = Some(pso.encode_cooked());
+    }
     pack
 }
 
@@ -388,6 +393,7 @@ fn cook_serializes_concurrent_publications() {
     let scene = archive.read(key(1).source_id()).unwrap();
     assert!(scene == b"left" || scene == b"right");
     assert_eq!(boot.read(key(1).source_id()).unwrap(), scene);
+    #[cfg(feature = "3d")]
     assert_pso_files(&workspace, &two_scene_pack(&scene));
     assert!(!workspace.join(PENDING_COOK).exists());
 }
@@ -422,48 +428,10 @@ fn pending_cook_restores_the_manifest_after_interrupted_rollback() {
     let state = SourceDirectory::open_root(&state_path).unwrap();
     let lock = state.lock_file(COOK_LOCK).unwrap();
     lock.lock().unwrap();
-    let original = ROLLBACK_FILES.map(|(name, _)| fs::read(state_path.join(name)).unwrap());
+    let original = read_generation(&state_path);
     let previous = ROLLBACK_FILES.map(|(name, backup)| backup_file(&state, name, backup).unwrap());
-    let replacement = two_scene_pack(b"new build");
-    let packs = publish_packs(
-        Grouping::boot(&replacement, &scene_ids(), &[]).complete(&scene_ids()),
-        &state.open_dir("packs").unwrap(),
-        false,
-        &mut || false,
-    )
-    .unwrap();
-    let manifest = packs.manifest.encode();
-    let mut archive = state.stage_file(false).unwrap();
-    let archive_len = write_archive(&replacement, &[], archive.file()).unwrap();
-    archive.file().rewind().unwrap();
-    let archive_hash = hash(archive.file()).unwrap();
-    let mut receipt = CookReceipt::new("assets", Default::default())
-        .unwrap()
-        .stage(&state, archive_len, archive_hash)
-        .unwrap();
-    receipt.file().rewind().unwrap();
-    let mut pso_files = replacement.pso_files();
-    let json = pso_files.next().unwrap();
-    let binary = pso_files.next().unwrap();
-    publish_pending_journal(
-        &state,
-        [
-            archive_hash,
-            blake3::hash(json.1),
-            blake3::hash(binary.1),
-            blake3::hash(&manifest),
-            hash(receipt.file()).unwrap(),
-        ],
-        previous,
-    );
-    archive.publish(GAME_ARCHIVE, true).unwrap();
-    for (name, bytes) in [json, binary, (ASSET_BUILD_MANIFEST, &manifest)] {
-        stage_bytes(&state, bytes, false)
-            .unwrap()
-            .publish(name, true)
-            .unwrap();
-    }
-    receipt.publish(ARCHIVE_RECEIPT, true).unwrap();
+    publish_replacement(&state, previous, true);
+
     // A previous recovery attempt put the old archive back before it was interrupted.
     let (name, backup) = ROLLBACK_FILES[0];
     match plan_restore(&state, name, backup, previous[0]).unwrap() {
@@ -475,14 +443,68 @@ fn pending_cook_restores_the_manifest_after_interrupted_rollback() {
     }
     assert_ne!(
         fs::read(state_path.join(ASSET_BUILD_MANIFEST)).unwrap(),
-        original[3]
+        original[3].as_deref().unwrap()
     );
     recover(&state).unwrap();
-    for ((name, backup), bytes) in ROLLBACK_FILES.into_iter().zip(original) {
-        assert_eq!(fs::read(state_path.join(name)).unwrap(), bytes);
+    assert_eq!(read_generation(&state_path), original);
+    for (_, backup) in ROLLBACK_FILES {
         assert!(!state_path.join(backup).exists());
     }
     assert!(!state_path.join(PENDING_COOK).exists());
+}
+
+fn read_generation(path: &Path) -> [Option<Vec<u8>>; ROLLBACK_FILES.len()] {
+    ROLLBACK_FILES.map(|(name, _)| optional(fs::read(path.join(name))).unwrap())
+}
+
+fn publish_replacement(
+    state: &SourceDirectory,
+    previous: [Option<blake3::Hash>; ROLLBACK_FILES.len()],
+    publish_receipt: bool,
+) {
+    let replacement = two_scene_pack(b"new build");
+    let packs = publish_packs(
+        Grouping::boot(&replacement, &scene_ids(), &[]).complete(&scene_ids()),
+        &state.open_dir("packs").unwrap(),
+        false,
+        &mut || false,
+    )
+    .unwrap();
+    let manifest = packs.stage_manifest(state, false).unwrap();
+    let mut archive = state.stage_file(false).unwrap();
+    let archive_len = write_archive(&replacement, &[], archive.file()).unwrap();
+    archive.file().rewind().unwrap();
+    let archive_hash = hash(archive.file()).unwrap();
+    let receipt = CookReceipt::new("assets", Default::default())
+        .unwrap()
+        .stage(state, archive_len, archive_hash)
+        .unwrap();
+    #[cfg(feature = "3d")]
+    let [pso_json, pso_cooked] = stage_pso(state, &replacement, false).unwrap();
+    #[cfg(not(feature = "3d"))]
+    let [pso_json, pso_cooked] = [None, None];
+    let mut staged = [
+        Some(archive),
+        pso_json,
+        pso_cooked,
+        Some(manifest),
+        Some(receipt),
+    ];
+    let next = staged.each_mut().map(|file| {
+        file.as_mut().map_or(ABSENT_DIGEST, |file| {
+            file.file().rewind().unwrap();
+            hash(file.file()).unwrap()
+        })
+    });
+    publish_pending_journal(state, next, previous);
+    if !publish_receipt {
+        staged[4] = None;
+    }
+    for (file, (name, _)) in staged.into_iter().zip(ROLLBACK_FILES) {
+        if let Some(mut file) = file {
+            file.publish(name, true).unwrap();
+        }
+    }
 }
 
 fn publish_pending_journal(
@@ -611,6 +633,7 @@ fn web_files_follow_static_file_permissions_and_cook_stays_private() {
     let packs = export_web(&pack, &scene_ids(), &[], path, &mut || false).unwrap();
     let report = packs.report(path);
     assert_eq!(mode(&report.manifest), static_mode);
+    #[cfg(feature = "3d")]
     for (name, _) in pack.pso_files() {
         assert_eq!(mode(&path.join(name)), static_mode);
     }
@@ -626,6 +649,7 @@ fn web_files_follow_static_file_permissions_and_cook_stays_private() {
     let (cooked, _) = cook(&pack, &scene_ids(), &[], project.path(), &mut || false).unwrap();
     let state = project.path().join(".nara");
     assert_eq!(mode(&state.join(ASSET_BUILD_MANIFEST)) & 0o077, 0);
+    #[cfg(feature = "3d")]
     for (name, _) in pack.pso_files() {
         assert_eq!(mode(&state.join(name)) & 0o077, 0);
     }
@@ -687,6 +711,7 @@ fn web_boot_fixture_matches_cook_and_second_scene_is_only_fetched_on_request() {
     assert_eq!(report.manifest, output.path().join("assets.manifest"));
     let manifest_bytes = fs::read(&report.manifest).unwrap();
     assert_eq!(hex(&manifest_bytes), fixture["manifest"].as_str().unwrap());
+    #[cfg(feature = "3d")]
     assert_pso_files(output.path(), &pack);
     assert_eq!(report.packs, output.path().join("packs"));
     assert_eq!(report.bytes, manifest_bytes.len() as u64 + packs.bytes);
@@ -832,54 +857,13 @@ fn rollback_preflight_validates_all_five_entries_before_mutating_targets() {
     let state = SourceDirectory::open_root(&state_path).unwrap();
     let lock = state.lock_file(COOK_LOCK).unwrap();
     lock.lock().unwrap();
-    let original = ROLLBACK_FILES.map(|(name, _)| fs::read(state_path.join(name)).unwrap());
+    let original = read_generation(&state_path);
     let previous = ROLLBACK_FILES.map(|(name, backup)| backup_file(&state, name, backup).unwrap());
 
-    // Overwrite all 5 targets with a new interrupted publication, then delete the last backup.
-    let replacement = two_scene_pack(b"new build");
-    let packs = publish_packs(
-        Grouping::boot(&replacement, &scene_ids(), &[]).complete(&scene_ids()),
-        &state.open_dir("packs").unwrap(),
-        false,
-        &mut || false,
-    )
-    .unwrap();
-    let manifest = packs.manifest.encode();
-    let mut archive = state.stage_file(false).unwrap();
-    let archive_len = write_archive(&replacement, &[], archive.file()).unwrap();
-    archive.file().rewind().unwrap();
-    let archive_hash = hash(archive.file()).unwrap();
-    let mut receipt = CookReceipt::new("assets", Default::default())
-        .unwrap()
-        .stage(&state, archive_len, archive_hash)
-        .unwrap();
-    receipt.file().rewind().unwrap();
-    let mut pso_files = replacement.pso_files();
-    let json = pso_files.next().unwrap();
-    let binary = pso_files.next().unwrap();
-    publish_pending_journal(
-        &state,
-        [
-            archive_hash,
-            blake3::hash(json.1),
-            blake3::hash(binary.1),
-            blake3::hash(&manifest),
-            hash(receipt.file()).unwrap(),
-        ],
-        previous,
-    );
-    // Publish only targets 0..4 and leave target 4 with partial/mismatched bytes,
-    // then delete target 4's backup so rollback is required and cannot restore entry 4.
-    archive.publish(GAME_ARCHIVE, true).unwrap();
-    for (name, bytes) in [json, binary, (ASSET_BUILD_MANIFEST, &manifest)] {
-        stage_bytes(&state, bytes, false)
-            .unwrap()
-            .publish(name, true)
-            .unwrap();
-    }
+    // Leave a partial receipt and delete its backup so recovery requires an unavailable file.
+    publish_replacement(&state, previous, false);
     fs::write(state_path.join(ARCHIVE_RECEIPT), b"partial receipt").unwrap();
-    let published_before_recovery =
-        ROLLBACK_FILES.map(|(name, _)| fs::read(state_path.join(name)).unwrap());
+    let published_before_recovery = read_generation(&state_path);
     fs::remove_file(state_path.join(ROLLBACK_FILES[4].1)).unwrap();
 
     // Missing last backup must fail preflight with InvalidData naming the file and leave
@@ -887,18 +871,24 @@ fn rollback_preflight_validates_all_five_entries_before_mutating_targets() {
     let error = recover(&state).unwrap_err();
     assert_eq!(error.kind(), io::ErrorKind::InvalidData);
     assert!(error.to_string().contains(ROLLBACK_FILES[4].0));
-    for ((name, _), bytes) in ROLLBACK_FILES.into_iter().zip(&published_before_recovery) {
-        assert_eq!(&fs::read(state_path.join(name)).unwrap(), bytes);
-    }
+    assert_eq!(read_generation(&state_path), published_before_recovery);
 
     // Restoring the last backup and putting entry 0 back in place with a corrupted backup
     // must still succeed because preflight accepts the already-valid target digest first.
-    fs::write(state_path.join(ROLLBACK_FILES[4].1), &original[4]).unwrap();
-    fs::write(state_path.join(ROLLBACK_FILES[0].0), &original[0]).unwrap();
+    fs::write(
+        state_path.join(ROLLBACK_FILES[4].1),
+        original[4].as_deref().unwrap(),
+    )
+    .unwrap();
+    fs::write(
+        state_path.join(ROLLBACK_FILES[0].0),
+        original[0].as_deref().unwrap(),
+    )
+    .unwrap();
     fs::write(state_path.join(ROLLBACK_FILES[0].1), b"corrupt backup").unwrap();
     recover(&state).unwrap();
-    for ((name, backup), bytes) in ROLLBACK_FILES.into_iter().zip(&original) {
-        assert_eq!(&fs::read(state_path.join(name)).unwrap(), bytes);
+    assert_eq!(read_generation(&state_path), original);
+    for (_, backup) in ROLLBACK_FILES {
         assert!(!state_path.join(backup).exists());
     }
 }

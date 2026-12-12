@@ -2,7 +2,10 @@
 
 from collections import defaultdict
 from pathlib import Path
+import ast
+import json
 import re
+import shlex
 import subprocess
 import tomllib
 
@@ -23,12 +26,28 @@ EDITOR_PACKAGE_PATTERN = (
 TOOLING_PACKAGES = (
     "nara_manifest", "nara_bake_lighting", "nara_cook", "nara_project", "nara_cli", "nara_shot",
 )
+PROJECT_SOURCE_LIMIT = 15_000
 TOOLING_PATTERN = rf"^(?:{'|'.join(TOOLING_PACKAGES)})$"
 SHIPPING_BANS = re.compile(
     rf"{EDITOR_PACKAGE_PATTERN}|{TOOLING_PATTERN}|bevy_reflect$|baozi(?:[-_]|$)|nara_import_baozi$"
     r"|fret[-_]host(?:[-_]|$)|dockspace(?:[-_]|$)"
 )
+SHIPPING_ASSET_BANS = re.compile(
+    rf"{SHIPPING_BANS.pattern}|^(?:notify|png|ron|image|block_compression|serde_json|rerecast)$"
+)
 RUNTIME_WESL = re.compile(r"^(?:wesl(?:-.*)?|wgsl-parse|wgsl-types)$")
+TOOL_COMMAND_DOCS = (
+    "README.md",
+    "docs/guides/first-2d-game.md",
+    "docs/guides/first-3d-game.md",
+    "reference-game-3d/README.md",
+    "docs/architecture/overview.md",
+    "docs/architecture/adr/ADR-001-workspace-and-dependency-law.md",
+    "docs/architecture/adr/ADR-003-shared-gpu-rendering-and-color.md",
+    "docs/architecture/adr/ADR-006-project-workflow-and-supervised-play.md",
+    "docs/architecture/adr/ADR-008-agent-tooling-and-verification-contract.md",
+    "docs/architecture/baozi-and-fret-integration.md",
+)
 
 
 def packages(*arguments, edges="normal,build"):
@@ -40,11 +59,15 @@ def packages(*arguments, edges="normal,build"):
     return {line.split()[0] for line in tree.splitlines() if line.strip()}
 
 
-def check_dependencies(package, forbidden, *features, edges="normal,build", required=(), allowed=()):
-    graph = packages("-p", package, *features, edges=edges) - {package}
+def check_dependency_bans(package, graph, forbidden, features, allowed=()):
     unexpected = sorted(name for name in graph if forbidden.match(name) and name not in allowed)
     if unexpected:
         raise SystemExit(f"{package} {' '.join(features)} includes forbidden packages: {', '.join(unexpected)}")
+
+
+def check_dependencies(package, forbidden, *features, edges="normal,build", required=(), allowed=()):
+    graph = packages("-p", package, *features, edges=edges) - {package}
+    check_dependency_bans(package, graph, forbidden, features, allowed)
     missing = sorted(set(required) - graph)
     if missing:
         raise SystemExit(f"{package} {' '.join(features)} is missing required packages: {', '.join(missing)}")
@@ -254,15 +277,21 @@ def resolved_features(*arguments, edges="normal,build"):
 
 
 def check_play_features(*arguments, development=False):
-    graph = resolved_features(*arguments)
+    check_play_graph(resolved_features(*arguments), arguments, development=development)
+
+
+def check_play_graph(graph, arguments, *, development=False):
     found = {
         f"{name}/{feature}"
         for name, features in graph.items()
         for feature in features
     }
-    authoring = found & {"nara_asset/authoring", "nara_asset/cook"}
+    authoring = found & {
+        "nara_asset/authoring", "nara_asset/cook", "nara_asset/image-import",
+        "nara_scene/authoring", "nara_scene/cook",
+    }
     if authoring and not development:
-        raise SystemExit(f"Unexpected asset features for {' '.join(arguments)}: {sorted(authoring)}")
+        raise SystemExit(f"Unexpected authoring features for {' '.join(arguments)}: {sorted(authoring)}")
     if "--features" in arguments and arguments[arguments.index("--features") + 1] in ("2d", "full-2d"):
         if "nara_pbr_shader" in graph:
             raise SystemExit(f"Unexpected 3D material shaders for {' '.join(arguments)}")
@@ -272,6 +301,102 @@ def check_play_features(*arguments, development=False):
     expected = {"nara_dev_protocol", "nara_window/supervised-play"} if development else set()
     if play != expected:
         raise SystemExit(f"Unexpected Play feature graph for {' '.join(arguments)}: {sorted(play)}")
+
+
+def check_shipping_profile_selection(profile, forbidden, *target):
+    options = (*target, "--no-default-features", "--features", profile)
+    default = resolved_features(*options)
+    explicit = resolved_features("-p", "nara", *options)
+    check_dependency_bans("nara", default.keys() - {"nara"}, forbidden, options)
+    check_play_graph(default, options)
+    if default != explicit:
+        differences = []
+        for name in sorted(default.keys() | explicit.keys()):
+            if name not in explicit:
+                differences.append(f"{name} is present only with default selection")
+            elif name not in default:
+                differences.append(f"{name} is present only with -p nara")
+            elif default[name] != explicit[name]:
+                differences.append(
+                    f"{name} features {sorted(default[name])} vs {sorted(explicit[name])}"
+                )
+        raise SystemExit(f"Default members differ from -p nara for {' '.join(options)}: "
+                         + "; ".join(differences))
+
+
+def tool_commands(root):
+    qualify = "tools/webgpu_e2e/qualify.py"
+    builds = []
+    for node in ast.walk(ast.parse((root / qualify).read_text(encoding="utf-8"), filename=qualify)):
+        if isinstance(node, ast.List):
+            match node.elts:
+                case [ast.Starred(value=ast.Name(id="CARGO")), ast.Constant(value="build"), *options]:
+                    builds.append((f"{qualify}:{node.lineno}",
+                                   ["build", *(ast.literal_eval(option) for option in options)], "nara"))
+    if not builds:
+        raise SystemExit(f"{qualify} is missing a Cargo build command for the CLI")
+    yield from builds
+
+    command = re.compile(r"\bcargo(?:\s+\+\S+)?\s+((?:build|run|install)\b[^`\r\n]*)")
+    for document in TOOL_COMMAND_DOCS:
+        for line_number, line in enumerate((root / document).read_text(encoding="utf-8").splitlines(), 1):
+            for match in command.finditer(line):
+                yield f"{document}:{line_number}", shlex.split(match[1]), None
+
+
+def check_tool_targets(root=Path(".")):
+    metadata = json.loads(subprocess.check_output(
+        ["cargo", "metadata", "--locked", "--no-deps", "--format-version", "1"],
+        cwd=root, encoding="utf-8",
+    ))
+    packages_by_name = {package["name"]: package for package in metadata["packages"]}
+    packages_by_manifest = {
+        Path(package["manifest_path"]).resolve(): package for package in metadata["packages"]
+    }
+    selectors = {"-p", "--package", "--path", "--bin", "--example", "--manifest-path"}
+    for location, (command, *arguments), required_binary in tool_commands(root):
+        options = {}
+        tokens = iter(arguments)
+        for token in tokens:
+            if token == "--":
+                break
+            key, equals, value = token.partition("=")
+            if key in selectors:
+                options[key] = value if equals else next(tokens, "")
+        if required_binary is not None and options.get("--bin") != required_binary:
+            raise SystemExit(f"{location} must build --bin {required_binary}")
+        if not options:
+            continue
+        if command == "install":
+            if "--path" not in options:
+                continue
+            owner = options["--path"]
+            package = packages_by_manifest.get((root / owner / "Cargo.toml").resolve())
+        else:
+            named_package = options.get("-p", options.get("--package"))
+            manifest = options.get("--manifest-path")
+            if named_package is None and manifest is not None:
+                owner = manifest
+                package = packages_by_manifest.get((root / manifest).resolve())
+                if package is None and required_binary is None:
+                    continue  # Standalone consumers have their own lockfiles and targets.
+            else:
+                owner = named_package or "nara"
+                package = packages_by_name.get(owner)
+        if package is None:
+            raise SystemExit(f"{location} references unknown workspace package {owner}")
+        for kind in ("bin", "example"):
+            target = options.get(f"--{kind}")
+            if target is not None and not any(
+                entry["name"] == target and kind in entry["kind"] for entry in package["targets"]
+            ):
+                raise SystemExit(f"{location} references unknown {kind} target {target} in {package['name']}")
+        if package["name"] in ("nara_cli", "nara_shot") and "--bin" not in options:
+            raise SystemExit(f"{location} must select the {package['name']} binary with --bin")
+        if command in ("run", "install") and "--example" not in options and not any(
+            "bin" in entry["kind"] for entry in package["targets"]
+        ):
+            raise SystemExit(f"{location} selects {package['name']}, which has no binary target")
 
 
 def check_locked_versions():
@@ -394,38 +519,37 @@ def rust_test_lines(sources):
     )
 
 
-def check_source_size():
+def read_rust_sources(directory):
+    return {path: path.read_text(encoding="utf-8") for path in directory.rglob("*.rs")}
+
+
+def check_source_size(root=Path(".")):
     packages = [(Path("."), 1_500)]
-    packages.extend((manifest.parent, 30_000) for manifest in sorted(Path("crates").glob("*/Cargo.toml")))
+    packages.extend(
+        (manifest.parent.relative_to(root), 30_000)
+        for manifest in sorted((root / "crates").glob("*/Cargo.toml"))
+    )
+    capture = Path("tools/nara_shot")
+    packages.append((capture, 30_000))
     for package, limit in packages:
-        sources = {
-            path: path.read_text(encoding="utf-8")
-            for path in (package / "src").rglob("*.rs")
-        }
+        source = package if package == capture else package / "src"
+        sources = read_rust_sources(root / source)
         total = sum(len(source.splitlines()) for source in sources.values())
+        if package.name == "nara_project" and total > PROJECT_SOURCE_LIMIT:
+            raise SystemExit(f"{source.as_posix()} has {total:,} Rust lines, "
+                             f"above the {PROJECT_SOURCE_LIMIT:,}-line limit")
+        if package.name in TOOLING_PACKAGES:
+            print(f"{source.as_posix()}: {total:,} Rust lines")
         if total <= limit:
             continue
         unit_tests = rust_test_lines(sources)
         integration_tests = sum(
-            len(path.read_text(encoding="utf-8").splitlines())
-            for path in (package / "tests").rglob("*.rs")
+            len(source.splitlines()) for source in read_rust_sources(root / package / "tests").values()
         )
-        location = f"{package.name}/src" if package.name else "root src"
+        location = source.as_posix() if package.name else "root src"
         print(f"Warning: {location} has {total:,} Rust lines, above the {limit:,}-line target")
         print(f"  Estimated {total - unit_tests:,} production and {unit_tests:,} test lines in src/.")
         print(f"  The tests/ directory has {integration_tests:,} additional Rust lines.")
-
-
-def check_tooling_source_size():
-    for name in TOOLING_PACKAGES:
-        source = Path("tools/nara_shot") if name == "nara_shot" else Path("crates", name, "src")
-        total = sum(len(path.read_text(encoding="utf-8").splitlines()) for path in source.rglob("*.rs"))
-        if name == "nara_project" and total > 15_000:
-            raise SystemExit(f"{source.as_posix()} has {total:,} Rust lines, above the 15,000-line limit")
-        print(f"{source.as_posix()}: {total:,} Rust lines")
-    adr = Path("docs/architecture/adr/ADR-001-workspace-and-dependency-law.md")
-    lines = len(adr.read_text(encoding="utf-8").splitlines())
-    print(f"{adr.name}: {lines} lines")
 
 
 def check_release_files():
@@ -442,6 +566,8 @@ def check_release_files():
             raise SystemExit(f"{document} contains a machine-local link or path")
     for path in sorted(Path("docs/architecture/adr").glob("ADR-*.md")):
         lines = len(path.read_text(encoding="utf-8").splitlines())
+        if path.name.startswith("ADR-001-"):
+            print(f"{path.name}: {lines} lines")
         if lines > 150:
             print(f"Warning: {path} has {lines} lines, above the 150-line ADR target")
     for name in ("LICENSE-APACHE", "LICENSE-MIT"):
@@ -487,11 +613,11 @@ if __name__ == "__main__":
     check_dev_2d()
     check_dev_3d()
     fret = r"fret(?:[-_]|$)"
-    export_assets = re.compile(rf"{SHIPPING_BANS.pattern}|^(?:notify|png|ron|image|block_compression|serde_json|rerecast)$")
+    export_assets = SHIPPING_ASSET_BANS
     native_devices = r"cpal|gilrs|objc2-core-haptics|objc2-game-controller|pipewire"
     wasm = ("--target", "wasm32-unknown-unknown")
     profile_bans = {
-        "headless": rf"{export_assets.pattern}|{fret}|^(?:nara_render_.*|nara_world_3d|nara_nav|nara_window|nara_input|nara_audio|nara_ui|wgpu|winit|{native_devices})$",
+        "headless": rf"{export_assets.pattern}|{fret}|^(?:nara_render_.*|nara_world_3d|nara_nav|nara_window|nara_input|nara_audio|nara_ui|rapier2d|rapier3d|wgpu|winit|{native_devices})$",
         "nav-2d": SHIPPING_BANS.pattern,
         "nav-3d": SHIPPING_BANS.pattern,
     }
@@ -516,8 +642,11 @@ if __name__ == "__main__":
                 forbidden += r"|^zstd-sys$"
             elif profile in ("full-2d", "full-3d"):
                 forbidden += r"|^web-sys$"
-            check_dependencies("nara", re.compile(forbidden), *options)
-            check_play_features("-p", "nara", *options)
+            if profile in SHIPPING_PROFILES:
+                check_shipping_profile_selection(profile, re.compile(forbidden), *target)
+            else:
+                check_dependencies("nara", re.compile(forbidden), *options)
+                check_play_features("-p", "nara", *options)
             if profile in ("full-2d", "full-3d"):
                 check_game_ui("nara", *options)
             if profile in SHIPPING_PROFILES:
@@ -612,9 +741,9 @@ if __name__ == "__main__":
         if not editor_packages.match(package) and package not in (*TOOLING_PACKAGES, "nara_import_baozi"):
             check_dependencies(package, SHIPPING_BANS, "--all-features", "--target", "all")
     check_locked_versions()
+    check_tool_targets()
     check_rust_sources()
     check_source_size()
-    check_tooling_source_size()
     check_release_files()
     check_linux_audio()
     first_game = Path("examples/first_game.rs")

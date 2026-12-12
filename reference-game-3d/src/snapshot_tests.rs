@@ -20,13 +20,11 @@ use nara::{
         components::{Collider3dSource, ModelScene3dSource, RigidBody3dSource},
     },
 };
+use nara_cook::{delivery::cook_project, process::ProjectTrust};
 use nara_editor_core::{
     EditorCommand, EditorProject, EditorRegistry, EditorSession, play::flatten_snapshot,
 };
-use nara_project::{
-    EditorPlayMode,
-    workflow::{ProjectTrust, delivery::cook_project},
-};
+use nara_manifest::EditorPlayMode;
 
 use crate::{
     GameResult, drone, editor_play, install_game,

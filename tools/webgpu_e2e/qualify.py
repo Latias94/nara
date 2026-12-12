@@ -157,7 +157,7 @@ def main():
     failures = []
     try:
         env["CARGO_TARGET_DIR"] = str(host_target)
-        run([*CARGO, "build", "--locked", "-p", "nara_project", "--bin", "nara"], REPO, env)
+        run([*CARGO, "build", "--locked", "-p", "nara_cli", "--bin", "nara"], REPO, env)
         cli = host_target / "debug" / ("nara.exe" if os.name == "nt" else "nara")
         env["CARGO_TARGET_DIR"] = str(web_target)
         for scenario in scenarios:

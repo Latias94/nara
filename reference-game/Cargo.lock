@@ -861,17 +861,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "460fbee9c2c2f33933d720630a6a0bac33ba7053db5344fac858d4b8952d77d5"
 
 [[package]]
-name = "ctrlc"
-version = "3.5.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9e3856ec917bc75acd6f710368fe26b352b5d274c20642d2c0a3ee620e27f818"
-dependencies = [
- "dispatch2",
- "nix",
- "windows-sys 0.61.2",
-]
-
-[[package]]
 name = "cursor-icon"
 version = "1.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2307,7 +2296,7 @@ version = "0.1.0"
 dependencies = [
  "nara",
  "nara_asset",
- "nara_project",
+ "nara_cook",
  "nara_scene",
  "tempfile",
 ]
@@ -2391,22 +2380,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "nara_bake_lighting"
-version = "0.1.0"
-dependencies = [
- "blake3",
- "nara_asset",
- "nara_cook",
- "nara_core",
- "nara_reflect",
- "nara_render_data",
- "nara_scene",
- "serde",
- "tempfile",
- "thiserror 2.0.21",
-]
-
-[[package]]
 name = "nara_content"
 version = "0.1.0"
 dependencies = [
@@ -2436,9 +2409,7 @@ dependencies = [
  "nara_core",
  "nara_manifest",
  "nara_nav",
- "nara_pbr_shader",
  "nara_physics2d",
- "nara_physics3d",
  "nara_reflect",
  "nara_render_2d",
  "nara_render_core",
@@ -2493,20 +2464,6 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 2.0.119",
-]
-
-[[package]]
-name = "nara_editor_ipc"
-version = "0.1.0"
-dependencies = [
- "blake3",
- "getrandom",
- "libc",
- "nara_dev_protocol",
- "serde",
- "serde_json",
- "thiserror 2.0.21",
- "windows-sys 0.101.0",
 ]
 
 [[package]]
@@ -2582,14 +2539,8 @@ dependencies = [
  "nara_asset",
  "nara_core",
  "nara_ecs",
- "nara_physics3d",
- "nara_reflect",
  "nara_scene",
- "rerecast",
- "ron",
  "rstar 0.14.0",
- "serde",
- "spade",
  "thiserror 2.0.21",
 ]
 
@@ -2602,8 +2553,6 @@ dependencies = [
  "nara_asset",
  "nara_render_core",
  "nara_shader_build",
- "serde",
- "serde_json",
  "thiserror 2.0.21",
 ]
 
@@ -2645,34 +2594,6 @@ dependencies = [
  "nara_scene",
  "rapier3d",
  "thiserror 2.0.21",
-]
-
-[[package]]
-name = "nara_project"
-version = "0.1.0"
-dependencies = [
- "blake3",
- "ctrlc",
- "libc",
- "nara_asset",
- "nara_bake_lighting",
- "nara_cook",
- "nara_core",
- "nara_dev_protocol",
- "nara_editor_ipc",
- "nara_input",
- "nara_manifest",
- "nara_nav",
- "nara_physics2d",
- "nara_physics3d",
- "nara_reflect",
- "nara_render_data",
- "nara_scene",
- "serde",
- "serde_json",
- "tempfile",
- "thiserror 2.0.21",
- "toml",
 ]
 
 [[package]]
@@ -3971,19 +3892,6 @@ name = "renderdoc-sys"
 version = "1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "19b30a45b0cd0bcca8037f3d0dc3421eaf95327a17cad11964fb8179b4fc4832"
-
-[[package]]
-name = "rerecast"
-version = "1.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "71fb021f09acc9f578681db0a54ba16e952565fdc07ab963278d0f93a6b07b14"
-dependencies = [
- "bitflags 2.13.2",
- "glam 0.33.12",
- "slotmap",
- "thiserror 2.0.21",
- "tracing",
-]
 
 [[package]]
 name = "robust"

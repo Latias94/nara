@@ -16,8 +16,8 @@ desktop = ["nara/audio-device", "nara/debug-hud", "nara/gamepad", "nara/web-save
 web = ["desktop"]
 source = [
     "desktop",
-    "dep:nara_project",
-    "nara_project/baozi-importer",
+    "dep:nara_cook",
+    "nara_cook/source-preview",
     "nara/scene-cook",
     "nara/audio-authoring",
     "nara/shader-authoring",
@@ -29,7 +29,7 @@ editor-play = [
     "dep:nara_asset",
     "nara_asset/hot-reload",
     "dep:nara_import_baozi",
-    "dep:nara_project",
+    "dep:nara_manifest",
     "nara/asset-image-import",
     "nara/audio-authoring",
     "nara/nav-bake",
@@ -53,16 +53,17 @@ nara = { path = "..", default-features = false, features = [
 
 [target.'cfg(any(unix, windows))'.dependencies]
 nara_asset = { path = "../crates/nara_asset", optional = true, features = ["cook"] }
+nara_cook = { path = "../crates/nara_cook", default-features = false, features = ["3d", "baozi-importer"], optional = true }
 nara_import_baozi = { path = "../crates/nara_import_baozi", optional = true }
-nara_project = { path = "../crates/nara_project", default-features = false, optional = true }
+nara_manifest = { path = "../crates/nara_manifest", optional = true }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 wasm-bindgen = "0.2"
 wasm-bindgen-futures = "0.4"
 
 [target.'cfg(any(target_os = "linux", target_os = "macos", windows))'.dev-dependencies]
+nara_cook = { path = "../crates/nara_cook", default-features = false, features = ["3d", "baozi-importer"] }
 nara_editor_core = { path = "../crates/nara_editor_core" }
-nara_project = { path = "../crates/nara_project", features = ["baozi-importer"] }
 nara = { path = "..", default-features = false, features = ["audio-authoring", "scene-cook"] }
 tempfile = "3.27"
 

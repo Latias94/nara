@@ -181,7 +181,7 @@ product from static colliders or render meshes in code.
 Install the project CLI from the engine checkout and generate a standalone game in a new directory.
 
 ```text
-cargo install --locked --path crates/nara_project --bin nara
+cargo install --locked --path crates/nara_cli --bin nara
 nara new ../my-game --nara-checkout .
 cd ../my-game
 nara check
@@ -204,7 +204,7 @@ error-level diagnostics are reported, `1` when error-level diagnostics or check 
 on invalid CLI arguments. Failed commands return a nonzero exit status with `ok: false` and structured
 diagnostics.
 
-Build the optional GPU helper with `cargo build --locked --features tool-shot --bin nara-shot`.
+Build the optional GPU helper with `cargo build --locked -p nara_shot --bin nara-shot`.
 Use `nara shot <project> --out shot.png --json` to capture the first delivery scene from
 `.nara/game.npak`. Select another scene by path or UUID with `--scene`. Use `--archive` for a
 specific archive or `--cook` to bake one. `--cook --trusted` permits the project schema exporter to run.
@@ -232,7 +232,7 @@ matches the game's lockfile. Both reference games use `0.2.130`.
 ```text
 rustup target add wasm32-unknown-unknown
 cargo install --locked wasm-bindgen-cli --version 0.2.130
-cargo run --locked -p nara_project -- export reference-game --target web --out ./night-relay-web --trusted
+cargo run --locked -p nara_cli --bin nara -- export reference-game --target web --out ./night-relay-web --trusted
 python -m http.server --directory ./night-relay-web
 ```
 
@@ -295,20 +295,21 @@ one render target.
 Cook the small skinned fixture to exercise the archive and animation paths in the same demo.
 
 ```text
-cargo run --locked -p nara_project --example cook_pbr_fixture -- pbr.npak
+cargo run --locked -p nara_cook --example cook_pbr_fixture -- pbr.npak
 cargo run --locked --example pbr_demo --features render-2d,render-3d,desktop-winit,scene-cooked -- --verify-cooked pbr.npak
 ```
 
 Use the same fixture importer to export a standalone game into a new directory.
 
 ```text
-cargo run --locked -p nara_project --example cook_pbr_fixture -- --export pbr-dist
+cargo run --locked -p nara_cook --example cook_pbr_fixture -- --export pbr-dist
 ./pbr-dist/pbr-demo --verify-cooked pbr-dist/game.npak
 ```
 
 On Windows the executable is `pbr-demo.exe`.
 
-The default `nara_project/baozi-importer` feature discovers and cooks STL, OBJ, PLY, glTF, and GLB sources.
+The CLI enables `baozi-importer` by default so `nara_cook` can discover and cook STL, OBJ, PLY,
+glTF, and GLB sources.
 Register companions under the project's asset root with their own `.meta` sidecars. In development,
 register the adapter with `nara_import_baozi::register` and mount the registry with
 `RuntimeAssetSource::from_project_dir_with_importers`. Enable `nara_asset/hot-reload` and add
@@ -324,8 +325,8 @@ The local `NIC1` cache stores import bundles and their input manifests. The
 hosting.
 
 ```text
-cargo run --locked -p nara_project --features baozi-importer --example write_baozi_fixture -- baozi-demo
-cargo run --locked -p nara_project --features baozi-importer --bin nara -- export baozi-demo --out baozi-dist --trusted
+cargo run --locked -p nara_cook --features baozi-importer --example write_baozi_fixture -- baozi-demo
+cargo run --locked -p nara_cli --features baozi-importer --bin nara -- export baozi-demo --out baozi-dist --trusted
 ./baozi-dist/pbr-demo --verify-model a3f0ba10-0100-7000-8000-000000000002
 ```
 
@@ -360,7 +361,7 @@ Cook the archive with Baozi and open the water bottle. Press **←/→** to orbi
 other UUID to view the sphere array. `--verify-model` checks either model offscreen.
 
 ```text
-cargo run --locked --release -p nara_project --features baozi-importer --bin nara -- cook target/pbr-khronos-samples
+cargo run --locked --release -p nara_cli --features baozi-importer --bin nara -- cook target/pbr-khronos-samples
 cargo run --locked --example pbr_demo --features render-3d,desktop-winit,scene-cooked -- --model c5190e73-3cda-41d2-9ea7-5e40c3b3d220 target/pbr-khronos-samples/.nara/game.npak
 ```
 
@@ -386,7 +387,7 @@ cargo run --locked --example external_ui_smoke --features desktop-winit,presenta
 ```text
 cargo check --workspace --locked
 cargo nextest run --locked
-cargo nextest run --locked -p nara --test ordered_hierarchy --features desktop-winit,debug-hud,render-3d,presentation-2d --run-ignored only
+cargo nextest run --locked -p nara --test integration --features desktop-winit,debug-hud,render-3d,presentation-2d --run-ignored only -E 'test(/^ordered_hierarchy::/)'
 cargo run --locked --example game_ui --features desktop-winit,debug-hud,audio -- --verify-window
 ```
 

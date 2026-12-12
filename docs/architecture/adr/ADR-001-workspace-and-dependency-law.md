@@ -39,8 +39,9 @@ those values directly and owns native Schema field access independently of `nara
 `nara_animation` uses those seams for clips, graphs, tweens, and timelines. Only its `cook`
 feature selects Spade for blend-space baking.
 
-The root facade exposes `DefaultPlugins` and `prelude`. The frozen editor crates build in a
-standalone workspace. `nara_manifest` owns project configuration. `nara_cook` owns Schema discovery,
+The root facade exposes `DefaultPlugins` and `prelude` and is the sole Cargo default member.
+The frozen editor crates build in a standalone workspace. `nara_manifest` owns project
+configuration. `nara_cook` owns Schema discovery,
 Cook, preview, and Export. `nara_bake_lighting` owns CPU lighting bake. `nara_project` coordinates
 project workflows. `nara_cli` builds `nara` and dispatches capture to the version-matched `nara-shot`
 executable from the `nara_shot` workspace member. See [the workspace map](../overview.md).
@@ -72,7 +73,8 @@ profiles enable `save` on every target and provide `IndexedDbSaveBackend` on
 `web-sys`. Native full profiles stay free of `web-sys`. Browser profiles avoid `zstd-sys`.
 
 Compile stock WESL in each owning renderer with GPU-free `nara_shader_build` and ship validated
-WGSL. Core publishes shared shader sources and enables the PBR mesh contract through `material-3d`.
+WGSL. `nara_render_core` publishes shared core shaders. `nara_pbr_shader` owns the PBR material
+contract and publishes its shader modules. `nara_post_process_3d` supplies stock 3D post-process passes.
 Cook and development source mounts enable `shader-wesl` for runtime compilation.
 Resolve one crates.io `wgpu = "=30.0.2"` identity per active lockfile across Nara, the frozen
 Open-GPUI integration, and Fret. Check the all-feature workspace consumers with
@@ -94,6 +96,8 @@ Maintain one active roadmap. Target cold CI under 15 minutes and warm CI under 3
 
 - **Enforced** checks keep Dockspace and other authoring dependencies out of shipping graphs on
   host and `wasm32-unknown-unknown`, including both reference games' `desktop` configurations.
+  Each shipping profile resolves the same packages and features with Cargo's default selection
+  and explicit `-p nara`. Cargo metadata verifies repository tool target references.
   These graphs also exclude development Play features and, where rendering is enabled, runtime
   WESL (`edges="normal"`). Native full profiles and native reference-game `desktop` graphs exclude
   `web-sys`. The script enforces one registry WGPU identity per lockfile, the shared Fret Git pin,
@@ -109,7 +113,7 @@ Maintain one active roadmap. Target cold CI under 15 minutes and warm CI under 3
   free of native UI frameworks and Dockspace. The script also rejects retired Rust patterns,
   raw `.wgsl` files under `crates/`, machine-local paths in release docs, missing MIT or Apache
   licenses, starter WGPU patches, and Linux audio graphs that lose ALSA or the full profiles'
-  PipeWire support.
+  PipeWire support. The tooling monolith cap is 15,000 Rust lines under `crates/nara_project/src`.
 - **Measured** thresholds emit warnings above 1,500 Rust lines in root `src/`, 100 lines in
   `examples/first_game.rs`, 25 active release documents, 150 lines per ADR, and 30,000 Rust lines
   per crate. Rust source warnings include estimated production and test lines in `src/` and

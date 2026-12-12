@@ -12,7 +12,7 @@ categories = ["game-engines", "rendering"]
 
 [workspace]
 resolver = "3"
-default-members = [".", "crates/nara_cli"]
+default-members = ["."]
 exclude = [
     "crates/nara_editor",
     "crates/nara_editor_viewport",
@@ -201,8 +201,9 @@ bytemuck.workspace = true
 raw-window-handle.workspace = true
 
 [target.'cfg(any(target_os = "linux", target_os = "macos", windows))'.dev-dependencies]
+nara_cook = { workspace = true, features = ["2d", "3d"] }
 nara_editor_core.workspace = true
-nara_project = { workspace = true, features = ["delivery"] }
+nara_manifest.workspace = true
 tempfile.workspace = true
 
 [features]

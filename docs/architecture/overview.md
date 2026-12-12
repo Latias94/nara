@@ -54,12 +54,12 @@ for fixed input recording and playback. `DefaultPlugins` builds its bridges in d
 when their prerequisites are active in the app or the same plugin batch.
 
 Each renderer compiles stock WESL from its own `shaders/` tree with `nara_shader_build` and ships
-validated WGSL. `nara_render_core` owns shared core and post-process shaders and the GPU-free PBR
-material contract behind `material-3d`. The 2D, 3D, and world renderers own their dimension-specific
-passes. Cargo `links` metadata publishes the core and 3D shader roots to downstream build scripts.
+validated WGSL. `nara_render_core` owns shared core shaders. `nara_pbr_shader` owns the GPU-free PBR
+material contract, and `nara_post_process_3d` owns stock 3D post-process passes. The 2D, 3D, and
+world renderers own their draw passes. Cargo `links` metadata publishes shared shader roots.
 
-Build the command line with `cargo build --locked -p nara_cli` and capture with
-`cargo build --locked -p nara_shot`. `nara shot` dispatches the version-matched helper as a child
+Build the command line with `cargo build --locked -p nara_cli --bin nara` and the capture helper with
+`cargo build --locked -p nara_shot --bin nara-shot`. `nara shot` dispatches the version-matched helper as a child
 process. The shipping profiles exclude project tooling.
 
 `nara_cook` supports `2d`, `3d`, and `baozi-importer`. The `2d` feature alone includes 2D schemas,

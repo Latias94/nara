@@ -132,8 +132,8 @@ jobs:
         run: |
           for template in 2d 3d; do
             starter="$RUNNER_TEMP/smoke-game-$template"
-            cargo run --locked -p nara_cli -- new "$starter" --package smoke-game --nara-checkout . --template "$template"
-            cargo run --locked -p nara_cli -- check "$starter"
+            cargo run --locked -p nara_cli --bin nara -- new "$starter" --package smoke-game --nara-checkout . --template "$template"
+            cargo run --locked -p nara_cli --bin nara -- check "$starter"
             cargo check --manifest-path "$starter/Cargo.toml" --features desktop --all-targets
             cargo check --manifest-path "$starter/Cargo.toml" --locked --no-default-features --features desktop --bin game
             wgpu=$(cargo tree --manifest-path "$starter/Cargo.toml" --locked --target all --features desktop --invert wgpu --depth 0 --color never)
@@ -245,6 +245,15 @@ jobs:
       - name: Test the 2D-only Cook pipeline
         if: matrix.suite == 'core'
         run: cargo nextest run --locked -p nara_cook --no-default-features --features 2d --test cook_2d --no-tests fail
+      - name: Test the 2D-only Cook library
+        if: matrix.suite == 'core'
+        run: cargo nextest run --locked -p nara_cook --no-default-features --features 2d --lib --no-tests fail
+      - name: Test the 3D-only Cook library
+        if: matrix.suite == 'core'
+        run: cargo nextest run --locked -p nara_cook --no-default-features --features 3d --lib --no-tests fail
+      - name: Test the 3D-only Cook library with Baozi
+        if: matrix.suite == 'core'
+        run: cargo nextest run --locked -p nara_cook --no-default-features --features 3d,baozi-importer --lib --no-tests fail
       - name: Test offscreen capture helper on software Vulkan
         if: matrix.suite == 'render'
         env:
@@ -347,7 +356,7 @@ jobs:
           WGPU_BACKEND: vulkan
           NARA_WGPU_FORCE_FALLBACK: "1"
         run: |
-          cargo run --locked -p nara_cli -- cook reference-game-3d --trusted
+          cargo run --locked -p nara_cli --bin nara -- cook reference-game-3d --trusted
           cargo nextest run --manifest-path reference-game-3d/Cargo.toml --locked --no-tests fail
           cargo run --manifest-path reference-game-3d/Cargo.toml --locked -- --verify-replay
           cargo run --manifest-path reference-game-3d/Cargo.toml --locked -- --verify-3d
@@ -401,7 +410,7 @@ jobs:
           fallback: none
       - name: Cook and test Relay Vault
         run: |
-          cargo run --locked -p nara_cli -- cook reference-game-3d --trusted
+          cargo run --locked -p nara_cli --bin nara -- cook reference-game-3d --trusted
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo nextest run --manifest-path reference-game-3d/Cargo.toml --locked --no-tests fail
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -439,7 +448,7 @@ jobs:
         run: |
           for template in 2d 3d; do
             starter="$RUNNER_TEMP/wasm-game-$template"
-            cargo run --locked -p nara_cli --no-default-features -- new "$starter" --package wasm-game --nara-checkout . --template "$template"
+            cargo run --locked -p nara_cli --bin nara --no-default-features -- new "$starter" --package wasm-game --nara-checkout . --template "$template"
             cargo check --manifest-path "$starter/Cargo.toml" --no-default-features --features desktop --bin game --target wasm32-unknown-unknown
           done
 
@@ -488,7 +497,7 @@ jobs:
         run: |
           export NARA_WASM_OPT="$(command -v wasm-opt)"
           bundle="$RUNNER_TEMP/$NARA_WEB_PROJECT-web"
-          cargo run --locked -p nara_cli -- \
+          cargo run --locked -p nara_cli --bin nara -- \
             export "$NARA_WEB_PROJECT" --target web --out "$bundle" --trusted
           {
             echo '### Web executable sizes in bytes'

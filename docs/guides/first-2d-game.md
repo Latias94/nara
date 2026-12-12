@@ -5,7 +5,7 @@ Use Rust 1.97.1 or newer. From a Nara checkout, install the CLI and generate a p
 directory.
 
 ```text
-cargo install --locked --path crates/nara_project --bin nara
+cargo install --locked --path crates/nara_cli --bin nara
 nara new ../my-game --nara-checkout .
 cd ../my-game
 nara check
@@ -19,6 +19,7 @@ source-mode game. Close the window or press Ctrl+C in the terminal to stop it.
 ## Choose a 2D profile
 
 The starter splits its features into `desktop`, `source`, and `schema` for the CLI workflows.
+Its `source` feature mounts assets through `nara_cook` with `2d` and `source-preview`.
 For a hand-written Cargo project, choose the Nara profile that matches how you plan to run it.
 
 | Nara feature | Use |

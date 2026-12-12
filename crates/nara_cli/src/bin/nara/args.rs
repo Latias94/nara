@@ -143,6 +143,13 @@ pub(super) fn requests_json(arguments: &[OsString]) -> bool {
             })
 }
 
+fn wants_help(arguments: &[OsString]) -> bool {
+    arguments
+        .iter()
+        .take_while(|arg| *arg != "--")
+        .any(|arg| arg == "--help" || arg == "-h")
+}
+
 pub(super) fn parse(arguments: impl IntoIterator<Item = OsString>) -> Result<Command, String> {
     let mut arguments = arguments.into_iter();
     let Some(command) = arguments.next() else {
@@ -155,13 +162,12 @@ pub(super) fn parse(arguments: impl IntoIterator<Item = OsString>) -> Result<Com
         "-V" | "--version" if arguments.is_empty() => return Ok(Command::Version),
         _ => {}
     }
+    if command == "replay" {
+        return replay::parse_replay(arguments);
+    }
     let help =
         super::help::subcommand(command).ok_or_else(|| format!("unknown command {command:?}"))?;
-    if arguments
-        .iter()
-        .take_while(|arg| *arg != "--")
-        .any(|arg| arg == "--help" || arg == "-h")
-    {
+    if wants_help(&arguments) {
         return Ok(Command::SubcommandHelp(help));
     }
     let mut arguments = arguments.into_iter().peekable();
@@ -185,7 +191,6 @@ pub(super) fn parse(arguments: impl IntoIterator<Item = OsString>) -> Result<Com
             refresh: optional_flag(arguments, "--trusted")?,
         }),
         "play" | "dev" => parse_play(path, arguments, command == "dev"),
-        "replay" => replay::parse_replay(path, arguments),
         "verify" => verify::parse_verify(path, arguments),
         #[cfg(feature = "delivery")]
         "shot" => shot::parse_shot(path, arguments),

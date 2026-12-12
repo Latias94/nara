@@ -25,8 +25,6 @@ pub use nara_cook::{
         read_schema_cache, refresh_schema, refresh_schema_interruptible,
     },
 };
-#[cfg(feature = "delivery")]
-pub use nara_cook::{delivery, preview, preview::project_preview_importers};
 pub use starter::{
     DESKTOP_FEATURE, StarterError, StarterTemplate, create_project, create_project_with_template,
 };

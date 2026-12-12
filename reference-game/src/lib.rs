@@ -14,7 +14,7 @@ fn development_root() -> Result<std::path::PathBuf, Box<dyn std::error::Error>> 
     use std::path::{Path, PathBuf};
 
     let is_project = |root: &Path| {
-        nara_project::workflow::read_project_paths(root)
+        nara_cook::project::read_project_paths(root)
             .is_ok_and(|paths| root.join(paths.assets).is_dir())
     };
     let root = match std::env::var_os("NARA_PROJECT_ROOT") {
@@ -43,12 +43,12 @@ fn development_root() -> Result<std::path::PathBuf, Box<dyn std::error::Error>> 
 fn open_authored_assets(
     root: &std::path::Path,
 ) -> Result<nara::asset::RuntimeAssetSource, Box<dyn std::error::Error>> {
-    let paths = nara_project::workflow::read_project_paths(root)?;
+    let paths = nara_cook::project::read_project_paths(root)?;
     Ok(
         nara::asset::RuntimeAssetSource::from_project_dir_with_scan_options(
             root,
             &paths.assets,
-            nara_project::workflow::asset_scan_options(&paths),
+            nara_cook::project::asset_scan_options(&paths),
         )?,
     )
 }

@@ -286,7 +286,7 @@ fn cargo_manifest(
                 schema_binary = toml_string(SCHEMA_BINARY),
                 desktop_feature = toml_string(DESKTOP_FEATURE),
                 checkout = portable_path(&canonical_checkout)?,
-                project_path = portable_path(&canonical_checkout.join("crates/nara_project"))?,
+                cook_path = portable_path(&canonical_checkout.join("crates/nara_cook"))?,
                 winit_path = portable_path(
                     &winit_path
                         .canonicalize()

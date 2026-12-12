@@ -23,7 +23,7 @@ use nara::{
     winit::supervised::{SupervisedPlayHooks, run_supervised_play},
 };
 use nara_asset::{cook::register_png_importer, register_raw_importer};
-use nara_project::{ProjectManifest, ProjectPaths};
+use nara_manifest::{ProjectManifest, ProjectPaths};
 
 use crate::{GameResult, drone::VAULT_NAV, simulation::VAULT_SCENE};
 

@@ -1,3 +1,4 @@
+import json
 import re
 import tempfile
 import unittest
@@ -157,6 +158,129 @@ class CoreDependencyTests(unittest.TestCase):
                     with self.assertRaisesRegex(SystemExit, "Unexpected Play feature graph"):
                         check_boundaries.check_play_features(development=True)
                     graph.return_value = complete
+
+
+class ShippingProfileSelectionTests(unittest.TestCase):
+    graph = {"nara": set(), "nara_asset": {"cooked"}, "nara_scene": {"runtime"}}
+
+    def test_compares_default_and_explicit_packages_and_features_on_host_and_wasm(self):
+        for profile in check_boundaries.SHIPPING_PROFILES:
+            for target in ((), ("--target", "wasm32-unknown-unknown")):
+                with self.subTest(profile=profile, target=target), patch.object(
+                    check_boundaries, "resolved_features", return_value=self.graph,
+                ) as resolve:
+                    check_boundaries.check_shipping_profile_selection(
+                        profile, check_boundaries.SHIPPING_ASSET_BANS, *target,
+                    )
+                    options = (*target, "--no-default-features", "--features", profile)
+                    self.assertEqual(resolve.call_count, 2)
+                    resolve.assert_any_call(*options)
+                    resolve.assert_any_call("-p", "nara", *options)
+
+    def test_rejects_package_and_feature_differences_even_without_a_banned_dependency(self):
+        extra = self.graph | {"nara_input": set()}
+        for default, explicit, name in (
+            (extra, self.graph, "nara_input is present only with default selection"),
+            (self.graph, extra, "nara_input is present only with -p nara"),
+            (self.graph | {"nara_asset": {"runtime"}}, self.graph, "nara_asset features"),
+            (self.graph | {"nara_scene": {"cooked"}}, self.graph, "nara_scene features"),
+        ):
+            with self.subTest(name=name), patch.object(
+                check_boundaries, "resolved_features", side_effect=[default, explicit],
+            ):
+                with self.assertRaisesRegex(SystemExit, name):
+                    check_boundaries.check_shipping_profile_selection("full-2d", check_boundaries.SHIPPING_BANS)
+
+    def test_rejects_leaks_even_if_both_selections_agree(self):
+        for package in ("nara_cli", "nara_project", "nara_editor_ipc", "image", "ron"):
+            with self.subTest(package=package), patch.object(
+                check_boundaries, "resolved_features", return_value=self.graph | {package: set()},
+            ):
+                with self.assertRaisesRegex(SystemExit, f"includes forbidden packages: {package}$"):
+                    check_boundaries.check_shipping_profile_selection("full-2d", check_boundaries.SHIPPING_ASSET_BANS)
+        for package, feature in (("nara_asset", "authoring"), ("nara_scene", "cook")):
+            with self.subTest(package=package, feature=feature), patch.object(
+                check_boundaries, "resolved_features", return_value=self.graph | {package: {feature}},
+            ):
+                with self.assertRaisesRegex(SystemExit, f"Unexpected authoring features.*{package}/{feature}"):
+                    check_boundaries.check_shipping_profile_selection("full-2d", check_boundaries.SHIPPING_BANS)
+
+
+class ToolTargetTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        self.qualify = self.root / "tools/webgpu_e2e/qualify.py"
+        self.qualify.parent.mkdir(parents=True)
+        self.qualify.write_text('run([*CARGO, "build", "-p", "nara_cli", "--bin", "nara"], REPO, env)\n',
+                                encoding="utf-8")
+        self.doc = self.root / "README.md"
+        self.doc.write_text(
+            "cargo install --locked --path crates/nara_cli --bin nara\n"
+            "Build with `cargo build --locked -p nara_shot --bin nara-shot`.\n"
+            "cargo run --locked -p nara_cook --example cook_pbr_fixture -- -p game-argument\n",
+            encoding="utf-8",
+        )
+        self.metadata = {"packages": [
+            {"name": name, "manifest_path": str(self.root / path / "Cargo.toml"),
+             "targets": [{"name": target, "kind": [kind]}]}
+            for name, path, target, kind in (
+                ("nara", ".", "nara", "lib"),
+                ("nara_cli", "crates/nara_cli", "nara", "bin"),
+                ("nara_shot", "tools/nara_shot", "nara-shot", "bin"),
+                ("nara_cook", "crates/nara_cook", "cook_pbr_fixture", "example"),
+                ("nara_project", "crates/nara_project", "nara_project", "lib"),
+            )
+        ]}
+
+    def check(self):
+        with patch.object(check_boundaries, "TOOL_COMMAND_DOCS", ("README.md",)), patch.object(
+            check_boundaries.subprocess, "check_output", return_value=json.dumps(self.metadata),
+        ) as metadata:
+            check_boundaries.check_tool_targets(self.root)
+        metadata.assert_called_once_with(
+            ["cargo", "metadata", "--locked", "--no-deps", "--format-version", "1"],
+            cwd=self.root, encoding="utf-8",
+        )
+
+    def test_accepts_the_resolved_binary_and_example_owners(self):
+        self.check()
+
+    def test_rejects_a_stale_qualifier_package(self):
+        self.qualify.write_text(self.qualify.read_text(encoding="utf-8").replace("nara_cli", "nara_project"),
+                                encoding="utf-8")
+        with self.assertRaisesRegex(SystemExit, r"qualify.py:1 references unknown bin target nara in nara_project"):
+            self.check()
+
+    def test_rejects_stale_documented_tool_targets(self):
+        for command, diagnostic in (
+            ("cargo install --locked --path crates/nara_project --bin nara", "unknown bin target nara in nara_project"),
+            ("cargo build --locked --features tool-shot --bin nara-shot", "unknown bin target nara-shot in nara"),
+            ("cargo run --locked -p nara_project --example cook_pbr_fixture", "unknown example target cook_pbr_fixture in nara_project"),
+            ("cargo run --locked -p nara_project -- cook", "nara_project, which has no binary target"),
+            ("cargo run --locked -p nara_cli -- cook", "must select the nara_cli binary with --bin"),
+        ):
+            with self.subTest(command=command):
+                self.doc.write_text(f"Use `{command}`.\n", encoding="utf-8")
+                with self.assertRaisesRegex(SystemExit, f"README.md:1.*{diagnostic}"):
+                    self.check()
+
+
+class SourceSizeTests(unittest.TestCase):
+    def test_enforces_the_project_source_cap_at_15_000_lines(self):
+        with tempfile.TemporaryDirectory() as directory, patch("builtins.print") as log:
+            root = Path(directory)
+            project = root / "crates/nara_project"
+            source = project / "src/lib.rs"
+            source.parent.mkdir(parents=True)
+            (project / "Cargo.toml").touch()
+            source.write_text("// source\n" * 15_000, encoding="utf-8")
+            check_boundaries.check_source_size(root)
+            log.assert_any_call("crates/nara_project/src: 15,000 Rust lines")
+            source.with_name("extra.rs").write_text("// one more\n", encoding="utf-8")
+            with self.assertRaisesRegex(SystemExit, r"nara_project/src has 15,001 Rust lines, above the 15,000-line limit"):
+                check_boundaries.check_source_size(root)
 
 
 class Dev3dFeatureTests(unittest.TestCase):

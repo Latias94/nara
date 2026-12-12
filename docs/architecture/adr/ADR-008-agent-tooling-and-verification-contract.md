@@ -20,26 +20,26 @@ to both fixed-step simulation and GPU rendering.
   scenes, asset inventory, and cached schemas. It reports missing sidecars and can inspect Baozi
   models in memory when the importer is enabled. Inspection performs zero writes to source files,
   sidecars, or `.nara/cache/` and executes no project code.
-- Machine-readable `inspect`, `check`, `cook`, `export`, `shot`, and `replay` share a versioned
+- Machine-readable `inspect`, `check`, `cook`, `export`, `shot`, `replay`, and `verify` share a versioned
   diagnostic envelope with `schema_version`, `ok`, and `diagnostics`, plus command-specific data.
   JSON mode reserves `stdout` for the JSON payload, sends progress and subprocess logs to
-  `stderr`, and returns a nonzero exit status on error.
+  `stderr`, and returns a nonzero exit status on error. Every subcommand returns exit code `2`
+  for argument parsing errors in both text and JSON modes.
 - Diagnostic codes, severity, and pipeline stage stay stable. CLI `Diagnostic` records serialize
   available source paths, line/column spans, `slot`, `AssetId`, `AssetProductRef`, `DocumentId`,
-  `ComponentTypeId`, and authored `EntityUuid` (`crates/nara_project/src/workflow/diagnostics.rs`).
+  `ComponentTypeId`, and authored `EntityUuid`. `nara_cook` owns Cook and compiler diagnostics.
   Canonical `FieldPath` and session-scoped `(SceneInstanceId, EntityUuid)` belong to live runtime
   and bridge responses under [ADR-009](ADR-009-modular-plugins-and-runtime-seams.md).
 - Use explicit `--trusted` or the editor's trust grant for operations that build or run project
   code, publish a refreshed Schema catalog, launch Play, or execute a game-owned probe, including
-  a prebuilt probe. Planned Wave 4 MCP tooling (`nara mcp serve`) will wrap the headless CLI and
-  user-private Editor Control IPC (`nara_dev_protocol::editor_ipc`) under the same `--trusted` gate rather
-  than attaching directly to `NDC1`.
+  a prebuilt probe. `nara mcp serve` uses `nara_project` workflows. The `--editor-ipc` option
+  enables editor tools via the private `nara_editor_ipc` transport and requires `--trusted`.
   See [the project trust boundary](ADR-006-project-workflow-and-supervised-play.md).
 
 ### Offscreen capture
 
-- Keep `nara_project` and `nara shot` free of WGPU and Winit. Build `nara-shot` from
-  `tools/nara_shot` using `cargo build --locked --features tool-shot --bin nara-shot`. The
+- Keep `nara_project` and `nara_cli` free of WGPU and Winit. Build the capture helper with
+  `cargo build --locked -p nara_shot --bin nara-shot`. The
   headless CLI dispatches it as a separate toolchain binary, using the helper's directory as
   its working directory and checking `nara-shot <version>` via `--version` before capture.
   Supply a trusted helper via `--helper` or `NARA_SHOT_BIN`. Otherwise the CLI finds it beside
@@ -57,7 +57,7 @@ to both fixed-step simulation and GPU rendering.
 ### Deterministic replay
 
 - Use `nara replay compare <expected.json> <actual.json>` for read-only comparison of two logs.
-  `nara replay <project> --trusted --log <expected.json>` executes a game-owned verification probe.
+  `nara replay run [project] --trusted --log <expected.json>` executes a game-owned verification probe.
   The game consumes `NARA_REPLAY_LOG` and returns a report through `NARA_REPLAY_REPORT_OUT`.
 - Reproduce fixed-step input and compare per-tick game digests. Report the first diverging tick
   and distinguish time, digest, and length mismatches. Include expected and actual provenance,

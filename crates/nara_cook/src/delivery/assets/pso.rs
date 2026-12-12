@@ -209,7 +209,7 @@ pub(in crate::delivery) fn encode_pso_manifest_json(
     Ok(bytes)
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "2d"))]
 pub(in crate::delivery) fn decode_pso_manifest_json(bytes: &[u8]) -> Result<PsoManifest, String> {
     if bytes.len() > MAX_PSO_MANIFEST_BYTES {
         return Err(PsoManifestError::Limit.to_string());
