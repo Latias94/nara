@@ -53,7 +53,15 @@ impl PrefabAsset {
 /// Reads cooked NPRF or cooks authored prefabs using the live scene schema catalog.
 #[derive(Clone, Default)]
 pub struct PrefabAssetLoader {
-    pub(super) source: SceneAssetLoader,
+    source: SceneAssetLoader,
+}
+
+impl PrefabAssetLoader {
+    /// Shares the scene loader's component codecs and dependency kind declarations.
+    #[must_use]
+    pub fn new(source: SceneAssetLoader) -> Self {
+        Self { source }
+    }
 }
 
 impl AssetLoader for PrefabAssetLoader {
@@ -88,6 +96,7 @@ impl AssetLoader for PrefabAssetLoader {
             let registry = self.source.native_registry()?;
             let prepared = prefab.prepare_template(&registry, UnknownComponentPolicy::Skip)?;
             record_scene_dependencies(
+                &self.source.dependency_kinds.snapshot()?,
                 context,
                 &prepared,
                 NpakEntryKind::Prefab,

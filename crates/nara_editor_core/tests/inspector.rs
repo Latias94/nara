@@ -10,7 +10,7 @@ use nara_reflect::{
     ComponentValue, ComponentValueKind, SetPatch,
 };
 use nara_scene::authoring::{
-    PrefabInstance, RawRon, SceneAsset, SceneComponent, SceneDocument, SceneEntity,
+    PrefabInstance, RawRon, SceneAssetRecord, SceneComponent, SceneDocument, SceneEntity,
     UnknownComponent,
 };
 
@@ -108,7 +108,7 @@ fn inherited_tags_are_patchable_without_opening_a_draft_or_writing_noop_override
     let mut scene = document(31);
     scene.assets.insert(
         "tagged".into(),
-        SceneAsset {
+        SceneAssetRecord {
             id: prefab_id,
             hint: VfsPath::new("tagged.prefab.ron").unwrap(),
         },
@@ -184,7 +184,7 @@ fn mixed_inspection_keeps_source_sample_access_and_value_agreement_independent()
     let mut scene = document(31);
     scene.assets.insert(
         "vitals".into(),
-        SceneAsset {
+        SceneAssetRecord {
             id: prefab_id,
             hint: VfsPath::new("vitals.prefab.ron").unwrap(),
         },

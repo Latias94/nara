@@ -1,25 +1,21 @@
 use std::collections::BTreeMap;
 
-use bevy_ecs::{
-    event::EntityEvent,
-    prelude::{Commands, Component, Entity, Messages, World},
-};
 use nara_asset::{
     AssetLease, AssetProductRef, AssetServer, Assets, NpakEntryKind, RuntimeAssetSource,
     load_asset_sync,
 };
 use nara_core::{AssetId, EntityUuid};
+use nara_ecs::{Commands, Component, Entity, EntityEvent, Messages, World};
 
 use crate::{
     cooked::{CookedPrefab, SkippedComponent, UnknownComponentPolicy},
-    runtime::{PrefabAsset, validate_asset_references},
+    runtime::{PrefabAsset, dependency_validation::validate_resident_dependencies},
     spatial::{Transform2d, Transform3d},
 };
 
 use super::{
     Activation, ActivationKind, SceneDependencies, SceneError, SceneEvent, SceneInstanceId,
     SceneManager, SceneRegistry, commit_instance, emit,
-    preload::validate_resident_dependencies,
     spawn::{is_published_snapshot, offset_roots, require_plugin, validate_parent},
 };
 
@@ -167,11 +163,13 @@ fn instantiate_prefab_asset(
         )?
         .into_parts();
     offset_roots(&mut prepared, options.transform_2d, options.transform_3d);
-    validate_asset_references(
-        world.get_resource::<RuntimeAssetSource>(),
-        prefab_id,
-        &prepared,
-    )?;
+    world
+        .resource::<SceneRegistry>()
+        .validate_asset_references(
+            world.get_resource::<RuntimeAssetSource>(),
+            prefab_id,
+            &prepared,
+        )?;
     let root = AssetProductRef::primary(prefab_id);
     let include_published_root =
         is_published_snapshot(world, root, asset.bytes(), PrefabAsset::bytes);

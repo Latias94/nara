@@ -1,5 +1,5 @@
-use bevy_ecs::{entity::Entity, world::World};
 use nara_core::{Vec3, Vec4};
+use nara_ecs::{Entity, World};
 use nara_reflect::ComponentTypeId;
 
 use super::*;

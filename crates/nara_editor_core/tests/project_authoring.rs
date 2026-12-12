@@ -13,7 +13,7 @@ use nara_reflect::{
     ComponentValueKind,
 };
 use nara_scene::authoring::{
-    PrefabInstance, RawRon, SceneAsset, SceneComponent, SceneDocument, SceneDocumentError,
+    PrefabInstance, RawRon, SceneAssetRecord, SceneComponent, SceneDocument, SceneDocumentError,
     SceneEntity, builtin_component_schemas, prefab::PrefabError,
 };
 
@@ -1103,7 +1103,7 @@ fn prefab_publish_checks_overrides_in_the_already_saved_scene() {
     let mut dependent = document(2);
     dependent.assets.insert(
         "piece".into(),
-        SceneAsset {
+        SceneAssetRecord {
             id,
             hint: VfsPath::new("piece.prefab.ron").unwrap(),
         },

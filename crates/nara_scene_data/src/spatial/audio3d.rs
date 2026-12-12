@@ -1,5 +1,5 @@
-use bevy_ecs::prelude::{Component, Resource};
 use nara_core::Vec3;
+use nara_ecs::{Component, Resource};
 
 use super::Transform3d;
 

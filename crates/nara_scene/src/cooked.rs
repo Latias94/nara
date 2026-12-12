@@ -26,17 +26,9 @@ pub(crate) mod wire;
 
 use std::{borrow::Cow, collections::BTreeMap, sync::Arc};
 
-use bevy_ecs::{
-    bundle::{Bundle, NoBundleEffect},
-    component::Component,
-    entity::Entity,
-    hierarchy::ChildOf,
-    world::World,
-};
 use nara_asset::AssetProductRef;
-#[cfg(feature = "runtime")]
-use nara_core::AssetId;
 use nara_core::EntityUuid;
+use nara_ecs::{Bundle, ChildOf, Component, Entity, World, bevy_ecs::bundle::NoBundleEffect};
 use nara_reflect::{ComponentCodecError, ComponentRegistryError, ComponentTypeId};
 use thiserror::Error;
 
@@ -339,7 +331,7 @@ impl PreparedScene<'_> {
     }
 
     #[cfg(feature = "runtime")]
-    pub(crate) fn map_root_components<T: bevy_ecs::component::Component + nara_reflect::Schema>(
+    pub(crate) fn map_root_components<T: nara_ecs::Component + nara_reflect::Schema>(
         &mut self,
         mut map: impl FnMut(Option<T>) -> T,
     ) {
@@ -419,53 +411,12 @@ impl PreparedScene<'_> {
     }
 
     #[cfg(feature = "runtime")]
-    pub(crate) fn sprite_sources(
-        &self,
-    ) -> impl Iterator<Item = (EntityUuid, &crate::components::SpriteSource)> {
-        self.columns
-            .iter()
-            .filter_map(|column| column.typed_rows::<crate::components::SpriteSource>())
-            .flatten()
-            .map(|(index, sprite)| (self.entities[*index].id, sprite))
-    }
-
-    #[cfg(feature = "runtime")]
-    pub(crate) fn tilemap_sources(
-        &self,
-    ) -> impl Iterator<Item = (EntityUuid, &crate::components::TilemapSource)> {
-        self.columns
-            .iter()
-            .filter_map(|column| column.typed_rows::<crate::components::TilemapSource>())
-            .flatten()
-            .map(|(index, map)| (self.entities[*index].id, map))
-    }
-
-    #[cfg(feature = "runtime")]
     pub(crate) fn component_rows<T: Component>(&self) -> impl Iterator<Item = (EntityUuid, &T)> {
         self.columns
             .iter()
             .filter_map(|column| column.typed_rows::<T>())
             .flatten()
             .map(|(index, component)| (self.entities[*index].id, component))
-    }
-
-    #[cfg(feature = "runtime")]
-    pub(crate) fn audio_clips(
-        &self,
-    ) -> impl Iterator<Item = Result<(EntityUuid, AssetId), CookedSceneError>> {
-        self.columns
-            .iter()
-            .filter_map(|column| column.audio_clips())
-            .flatten()
-            .map(|(index, clip)| {
-                let entity = self.entities[index].id;
-                clip.map(|id| (entity, id))
-                    .map_err(|source| CookedSceneError::Component {
-                        component: registry::AUDIO_CLIP_SOURCE_ID,
-                        entity,
-                        source,
-                    })
-            })
     }
 
     pub(crate) fn spawn<B: Bundle<Effect: NoBundleEffect>>(
@@ -571,27 +522,6 @@ impl<'a> PreparedSceneRow<'a> {
                     .binary_search(&wire::type_hash(component.as_str()))
                     .is_ok()
             })
-    }
-
-    /// Exact 3D product references and their expected kinds.
-    #[cfg(any(feature = "authoring", feature = "runtime"))]
-    pub fn asset_links_3d(
-        &self,
-    ) -> impl Iterator<Item = (&'static str, AssetProductRef, nara_asset::NpakEntryKind)> + use<>
-    {
-        nara_scene_data::links3d::Links3d {
-            skybox: self.get(),
-            environment: self.get(),
-            probe: self.get(),
-            mesh: self.get(),
-            material: self.get(),
-            model: self.get(),
-            collider: self.get(),
-            billboard: self.get(),
-            particles: self.get(),
-            trail: self.get(),
-        }
-        .iter()
     }
 
     #[must_use]
@@ -728,7 +658,7 @@ mod camera_fixture;
 #[cfg(all(test, feature = "cook"))]
 #[test]
 fn cooked_cameras_use_builtin_native_registration_and_require_a_transform() {
-    use bevy_ecs::world::World;
+    use nara_ecs::World;
     use nara_reflect::ComponentSchemaCatalog;
 
     use crate::{

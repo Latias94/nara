@@ -1,7 +1,7 @@
 use std::{collections::HashSet, time::Duration};
 
-use bevy_ecs::{entity::Entity, message::Messages, world::World};
 use nara_asset::{Assets, Handle};
+use nara_ecs::{Entity, Messages, World};
 
 use super::{
     PropertyAnimationClip, PropertyAnimationError, PropertyAnimationEvent, PropertyPlaybackMode,

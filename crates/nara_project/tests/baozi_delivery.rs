@@ -36,8 +36,8 @@ use nara_project::workflow::{
 };
 use nara_reflect::ComponentRegistryPlugin;
 use nara_scene::{
-    SceneAssetLoader, SceneManager, ScenePlugin,
-    components::{Mesh3dSource, ModelScene3dSource, PointLight, Transform3d},
+    SceneAssetLoader, SceneDependencyKinds, SceneManager, ScenePlugin,
+    components::{Mesh3dSource, ModelScene3dSource, PointLight, SceneAssetLinks, Transform3d},
     cooked::CookedScene,
     switch_scene_asset_sync, switch_scene_sync,
 };
@@ -206,7 +206,12 @@ fn cooks_3d_prefab_products_and_reloads_saved_scene_data_atomically() {
     update_until(&mut app, "3D prefab edit notification", |_| {
         watcher.take_changed().unwrap()
     });
-    let conflict = prepare_asset_product(&source, scene, &SceneAssetLoader::default())
+    let mut kinds = SceneDependencyKinds::default();
+    kinds
+        .register(Mesh3dSource::visit_asset_links)
+        .register(ModelScene3dSource::visit_asset_links);
+    let loader = SceneAssetLoader::default().with_dependency_kinds(kinds);
+    let conflict = prepare_asset_product(&source, scene, &loader)
         .err()
         .expect("conflicting expected kinds must fail scene decode")
         .to_string();
@@ -235,7 +240,7 @@ fn cooks_3d_prefab_products_and_reloads_saved_scene_data_atomically() {
     update_until(&mut app, "3D prefab wrong-kind edit notification", |_| {
         watcher.take_changed().unwrap()
     });
-    let mismatch = prepare_asset_product(&source, scene, &SceneAssetLoader::default())
+    let mismatch = prepare_asset_product(&source, scene, &loader)
         .err()
         .expect("wrong product kind must fail scene decode")
         .to_string();
@@ -265,7 +270,7 @@ fn cooks_3d_prefab_products_and_reloads_saved_scene_data_atomically() {
     update_until(&mut app, "3D prefab recovery notification", |_| {
         watcher.take_changed().unwrap()
     });
-    let candidate = load(&source, scene, SceneAssetLoader::default());
+    let candidate = load(&source, scene, loader);
     let next = switch_scene_asset_sync(
         app.world_mut().unwrap(),
         scene.source_id(),

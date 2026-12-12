@@ -10,7 +10,9 @@ use nara_ecs::{
     schedule::SystemSet,
 };
 use nara_scene::{
-    SceneUpdateSet, components::SpriteAnimatorSource, register_scene_dependency_validator,
+    SceneUpdateSet,
+    components::{SceneAssetLinks, SpriteAnimatorSource},
+    register_scene_dependency_kinds, register_scene_dependency_validator,
 };
 
 use super::{SpriteAnimationSet, SpriteAnimator, validate_sprite_animation_clip};
@@ -28,6 +30,7 @@ pub(super) fn install(app: &mut App) -> Result<(), PluginError> {
     #[cfg(feature = "sprite-source-hydration")]
     let hydration = hydration.after(crate::sprite::SpriteSourceHydrationSet);
     app.add_systems(CoreStage::TaskUpdate, hydration)?;
+    register_scene_dependency_kinds(app, SpriteAnimatorSource::visit_asset_links)?;
     register_scene_dependency_validator(app, validate_resident_clip)
 }
 

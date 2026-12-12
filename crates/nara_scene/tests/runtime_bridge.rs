@@ -2,10 +2,10 @@
 
 use std::{collections::BTreeMap, time::Duration};
 
-use bevy_ecs::prelude::{Changed, Component, Entity, Query, ResMut, Resource, Schedule, World};
 use nara_app::App;
 use nara_asset::AssetPlugin;
 use nara_core::{AssetId, EntityUuid, Vec2};
+use nara_ecs::{Changed, Component, Entity, Query, ResMut, Resource, Schedule, World};
 use nara_reflect::{
     ActionDescriptor, ActionId, ActionParamSchema, ComponentFieldPath, ComponentRegistryPlugin,
     ComponentTypeId, ComponentValue, ComponentValueKind, RegisterRuntimeAccess,

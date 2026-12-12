@@ -6,9 +6,9 @@ use std::{
     time::Duration,
 };
 
-use bevy_ecs::prelude::{Message, Messages, Resource, World};
 use nara_app::{RealTime, VirtualTime};
 use nara_core::AssetId;
+use nara_ecs::{Message, Messages, Resource, World};
 
 use super::{
     SceneError, SceneInstanceId, SceneInstantiateOptions, SceneLoadProgress, SceneManager,

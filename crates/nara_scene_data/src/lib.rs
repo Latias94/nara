@@ -8,9 +8,7 @@ pub mod authoring;
 pub mod components;
 mod easing;
 mod lifecycle;
-#[cfg(any(feature = "authoring", feature = "runtime"))]
-#[path = "components/links3d.rs"]
-pub mod links3d;
+mod name;
 #[cfg(any(feature = "authoring", feature = "cooked"))]
 pub mod prefab_identity;
 pub mod spatial;
@@ -21,4 +19,6 @@ pub use animation_targets::AnimationTargetBindings;
 pub use animation_targets::AnimationTargetScope;
 pub use easing::Easing;
 pub use lifecycle::{DespawnAfter, Tags};
+pub use name::Name;
+pub use nara_app::SpatialDiscontinuity;
 pub use spatial::{SPATIAL_PLUGIN_ID, SpatialPlugin, SpatialSet, Visibility};

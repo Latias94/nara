@@ -1,7 +1,7 @@
 use std::{mem, time::Duration};
 
-use bevy_ecs::{component::Component, entity::Entity, world::World};
 use nara_core::{EntityUuid, Mat3, Quat, Vec3, Vec4};
+use nara_ecs::{Component, Entity, World};
 use nara_reflect::{ComponentFieldPath, ComponentFieldPathSegment, ComponentTypeId, Schema};
 
 use crate::{

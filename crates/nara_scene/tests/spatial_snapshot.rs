@@ -10,7 +10,7 @@ use nara_reflect::{
     ComponentValueKind, ComponentValueShape, Schema,
 };
 use nara_scene::authoring::{
-    PrefabInstance, RawRon, SceneAsset, UnknownComponent, builtin_component_schemas,
+    PrefabInstance, RawRon, SceneAssetRecord, UnknownComponent, builtin_component_schemas,
     prefab::expand_prefabs_for_editor,
 };
 use nara_scene::{
@@ -80,7 +80,7 @@ fn nested_prefabs() -> (SceneDocument, BTreeMap<AssetId, SceneDocument>) {
     let mut scene = document(101, [row_3d(8, None, Vec3::X), mounted]);
     scene.assets.insert(
         "outer".into(),
-        SceneAsset {
+        SceneAssetRecord {
             id: asset(OUTER_ASSET),
             hint: VfsPath::new("outer.prefab.ron").unwrap(),
         },
@@ -92,7 +92,7 @@ fn nested_prefabs() -> (SceneDocument, BTreeMap<AssetId, SceneDocument>) {
     let mut outer = document(102, [nested, row_3d(20, None, Vec3::X * 10.0)]);
     outer.assets.insert(
         "inner".into(),
-        SceneAsset {
+        SceneAssetRecord {
             id: asset(INNER_ASSET),
             hint: VfsPath::new("inner.prefab.ron").unwrap(),
         },

@@ -197,6 +197,18 @@ impl Plugin for Physics3dPlugin {
         register_spatial_3d(world);
         simulation::register_structural_edits(world);
         authored::register_asset_loaders(app)?;
+        #[cfg(feature = "scene-runtime")]
+        {
+            use nara_scene::{components::SceneAssetLinks, register_scene_dependency_kinds};
+            register_scene_dependency_kinds(
+                app,
+                nara_scene::components::Collider3dSource::visit_asset_links,
+            )?;
+            register_scene_dependency_kinds(
+                app,
+                nara_scene::components::ModelScene3dSource::visit_asset_links,
+            )?;
+        }
         register_schemas(app)
     }
 

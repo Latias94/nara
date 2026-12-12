@@ -14,7 +14,7 @@ use serde::{
 use crate::AnimationTargetBindings;
 
 use super::{
-    PrefabInstance, RawRon, SceneAsset, SceneComponent, SceneDocument, SceneDocumentError,
+    PrefabInstance, RawRon, SceneAssetRecord, SceneComponent, SceneDocument, SceneDocumentError,
     SceneEntity, UnknownComponent,
     compact::{self, Schemas},
 };
@@ -111,7 +111,7 @@ struct DocumentInput {
     #[serde(deserialize_with = "uuid_text::deserialize")]
     id: DocumentId,
     #[serde(default, deserialize_with = "unique_map")]
-    assets: BTreeMap<String, SceneAsset>,
+    assets: BTreeMap<String, SceneAssetRecord>,
     #[serde(default)]
     animation_targets: AnimationTargets,
     #[serde(default)]
@@ -138,7 +138,7 @@ struct DocumentOutput<'a> {
     #[serde(serialize_with = "uuid_text::serialize")]
     id: DocumentId,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
-    assets: &'a BTreeMap<String, SceneAsset>,
+    assets: &'a BTreeMap<String, SceneAssetRecord>,
     #[serde(skip_serializing_if = "AnimationTargets::is_empty")]
     animation_targets: AnimationTargets,
     entities: Vec<EntityOutput<'a>>,
@@ -219,7 +219,7 @@ impl From<AnimationTargets> for AnimationTargetBindings {
     }
 }
 
-impl Serialize for SceneAsset {
+impl Serialize for SceneAssetRecord {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         #[derive(Serialize)]
         struct Asset<'a> {
@@ -235,7 +235,7 @@ impl Serialize for SceneAsset {
     }
 }
 
-impl<'de> Deserialize<'de> for SceneAsset {
+impl<'de> Deserialize<'de> for SceneAssetRecord {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         #[derive(Deserialize)]
         #[serde(deny_unknown_fields)]
@@ -278,7 +278,7 @@ impl EntityInput {
     fn decode(
         self,
         schemas: &Schemas<'_>,
-        assets: &BTreeMap<String, SceneAsset>,
+        assets: &BTreeMap<String, SceneAssetRecord>,
     ) -> Result<SceneEntity, SceneDocumentError> {
         let decode =
             |payloads, versions| decode_components(self.id, payloads, versions, schemas, assets);
@@ -368,7 +368,7 @@ impl<'a> EntityOutput<'a> {
     fn encode(
         entity: &'a SceneEntity,
         schemas: &Schemas<'_>,
-        assets: &BTreeMap<String, SceneAsset>,
+        assets: &BTreeMap<String, SceneAssetRecord>,
     ) -> Result<Self, SceneDocumentError> {
         let components = encode_components(entity.id, &entity.components, schemas, assets)?;
         let added = entity
@@ -408,7 +408,7 @@ fn decode_components(
     payloads: BTreeMap<ComponentTypeId, RawRon>,
     mut versions: BTreeMap<ComponentTypeId, ComponentSchemaVersion>,
     schemas: &Schemas<'_>,
-    assets: &BTreeMap<String, SceneAsset>,
+    assets: &BTreeMap<String, SceneAssetRecord>,
 ) -> Result<BTreeMap<ComponentTypeId, SceneComponent>, SceneDocumentError> {
     let records = payloads
         .into_iter()
@@ -450,7 +450,7 @@ fn encode_components<'a>(
     entity: EntityUuid,
     records: &'a BTreeMap<ComponentTypeId, SceneComponent>,
     schemas: &Schemas<'_>,
-    assets: &BTreeMap<String, SceneAsset>,
+    assets: &BTreeMap<String, SceneAssetRecord>,
 ) -> Result<EncodedComponents<'a>, SceneDocumentError> {
     let mut encoded = EncodedComponents::default();
     for (id, record) in records {

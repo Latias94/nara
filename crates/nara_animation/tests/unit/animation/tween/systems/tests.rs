@@ -115,7 +115,7 @@ fn nanosecond_sequences_reduce_cycles_and_finish_at_the_correct_endpoint() {
 #[test]
 fn custom_writes_are_bounded_and_receive_carried_time_in_order() {
     use crate::{KeyframeValue, PreparedPropertyWrite, PropertyAppliers};
-    use bevy_ecs::prelude::Resource;
+    use nara_ecs::Resource;
 
     #[derive(Default, Resource)]
     struct Writes(usize);

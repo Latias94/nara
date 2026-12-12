@@ -1,8 +1,8 @@
 //! Authored scene components with typed runtime codecs.
 
-use bevy_ecs::component::Component;
 use nara_asset::AssetProductRef;
 use nara_core::{AssetId, Color, Vec2, Vec4};
+use nara_ecs::Component;
 use nara_reflect::{
     ComponentCapability, ComponentCodecError, ComponentFieldId, ComponentFieldPath,
     ComponentFieldSchema, ComponentSchema, ComponentSchemaVersion, ComponentTypeId, ComponentValue,
@@ -15,15 +15,25 @@ pub use crate::spatial::{
     AudioListener3d, AudioReverbZone3d, AudioVelocity3d, SpatialAudio3d, Transform2d, Transform3d,
     Visibility,
 };
+mod asset_links;
 mod camera;
 mod physics3d;
 mod render3d;
 mod spline;
+#[cfg(feature = "runtime")]
+mod tilemap_asset;
+#[cfg(feature = "cook")]
+mod validate;
 pub use spline::*;
+#[cfg(feature = "runtime")]
+pub use tilemap_asset::TilemapAsset;
 mod vfx3d;
+pub use asset_links::{Links3d, SceneAssetLinkVisitor, SceneAssetLinks};
 pub use camera::Camera2dSource;
 pub use physics3d::*;
 pub use render3d::*;
+#[cfg(feature = "cook")]
+pub use validate::validate_builtin_component;
 pub use vfx3d::*;
 
 /// A source quad with linear tint and optional stable texture and material references.
@@ -324,51 +334,87 @@ impl Visibility {
     }
 }
 
+macro_rules! builtin_components {
+    ($visit:ident) => {
+        $visit! {
+            crate::Tags => native,
+            Spline2d => native,
+            Spline3d => native,
+            Transform2d => initial,
+            Transform3d => initial,
+            crate::spatial::FloatingOrigin3d => initial,
+            crate::spatial::StreamingSource3d => initial,
+            crate::spatial::StreamingVolume3d => initial,
+            crate::spatial::WorldPartitionGridSource => initial,
+            MorphWeights3d => initial,
+            Visibility => initial,
+            SpriteSource => initial,
+            ColliderSource => initial,
+            TilemapSource => native,
+            AnimationSource => native,
+            SpriteAnimatorSource => native,
+            Camera2dSource => initial,
+            Camera3dSource => initial,
+            Projection3dSource => initial,
+            SkyboxSource => initial,
+            EnvironmentMapSource => native,
+            DirectionalLight => initial,
+            PointLight => initial,
+            SpotLight => initial,
+            AmbientLight => initial,
+            Fog3dSource => initial,
+            ReflectionProbe3dSource => native,
+            Mesh3dSource => native,
+            StandardMaterialSource => native,
+            ModelScene3dSource => native,
+            Billboard3dSource => initial,
+            Decal3dSource => initial,
+            ParticleEmitter3dSource => initial,
+            Trail3dSource => initial,
+            RigidBody3dSource => initial,
+            Collider3dSource => initial,
+            Sensor3d => initial,
+            AudioListener3d => initial,
+            AudioReverbZone3d => initial,
+            AudioVelocity3d => initial,
+            SpatialAudio3d => initial,
+        }
+    };
+}
+
 /// Built-in metadata with complete creation values for a source document inspector.
 pub fn builtin_component_schemas() -> Result<Vec<ComponentSchema>, ComponentCodecError> {
-    Ok(vec![
-        crate::Tags::type_schema()?,
-        Spline2d::type_schema()?,
-        Spline3d::type_schema()?,
-        schema_with_initial::<Transform2d>()?,
-        schema_with_initial::<Transform3d>()?,
-        schema_with_initial::<crate::spatial::FloatingOrigin3d>()?,
-        schema_with_initial::<crate::spatial::StreamingSource3d>()?,
-        schema_with_initial::<crate::spatial::StreamingVolume3d>()?,
-        schema_with_initial::<crate::spatial::WorldPartitionGridSource>()?,
-        schema_with_initial::<MorphWeights3d>()?,
-        schema_with_initial::<Visibility>()?,
-        schema_with_initial::<SpriteSource>()?,
-        schema_with_initial::<ColliderSource>()?,
-        TilemapSource::type_schema()?,
-        AnimationSource::type_schema()?,
-        SpriteAnimatorSource::type_schema()?,
-        schema_with_initial::<Camera2dSource>()?,
-        schema_with_initial::<Camera3dSource>()?,
-        schema_with_initial::<Projection3dSource>()?,
-        schema_with_initial::<SkyboxSource>()?,
-        EnvironmentMapSource::type_schema()?,
-        schema_with_initial::<DirectionalLight>()?,
-        schema_with_initial::<PointLight>()?,
-        schema_with_initial::<SpotLight>()?,
-        schema_with_initial::<AmbientLight>()?,
-        schema_with_initial::<Fog3dSource>()?,
-        ReflectionProbe3dSource::type_schema()?,
-        Mesh3dSource::type_schema()?,
-        StandardMaterialSource::type_schema()?,
-        ModelScene3dSource::type_schema()?,
-        schema_with_initial::<Billboard3dSource>()?,
-        schema_with_initial::<Decal3dSource>()?,
-        schema_with_initial::<ParticleEmitter3dSource>()?,
-        schema_with_initial::<Trail3dSource>()?,
-        schema_with_initial::<RigidBody3dSource>()?,
-        schema_with_initial::<Collider3dSource>()?,
-        schema_with_initial::<Sensor3d>()?,
-        schema_with_initial::<AudioListener3d>()?,
-        schema_with_initial::<AudioReverbZone3d>()?,
-        schema_with_initial::<AudioVelocity3d>()?,
-        schema_with_initial::<SpatialAudio3d>()?,
-    ])
+    macro_rules! schemas {
+        (@schema $component:ty, native) => { <$component>::type_schema()? };
+        (@schema $component:ty, initial) => { schema_with_initial::<$component>()? };
+        ($($component:ty => $kind:ident),* $(,)?) => {
+            Ok(vec![$(schemas!(@schema $component, $kind)),*])
+        };
+    }
+    builtin_components!(schemas)
+}
+
+/// Receives the native component types in the built-in scene schema catalog.
+#[cfg(feature = "cooked")]
+pub trait BuiltinComponentVisitor {
+    type Error;
+
+    fn visit<T: Component + Schema>(&mut self) -> Result<(), Self::Error>;
+}
+
+/// Visits the native types used by the built-in scene codecs.
+#[cfg(feature = "cooked")]
+pub fn visit_builtin_components<V: BuiltinComponentVisitor>(
+    visitor: &mut V,
+) -> Result<(), V::Error> {
+    macro_rules! visit {
+        ($($component:ty => $kind:ident),* $(,)?) => {
+            $(visitor.visit::<$component>()?;)*
+        };
+    }
+    visitor.visit::<crate::Name>()?;
+    builtin_components!(visit);
+    Ok(())
 }
 
 fn schema_with_initial<T: Schema + Default>() -> Result<ComponentSchema, ComponentCodecError> {

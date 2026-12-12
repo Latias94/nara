@@ -1,8 +1,8 @@
 use std::{ops::ControlFlow, time::Duration};
 
-use bevy_ecs::{entity::Entity, world::World};
 use nara_asset::{AssetStates, Assets, Handle, LoadState};
 use nara_core::Vec2;
+use nara_ecs::{Entity, World};
 
 use super::{AnimationGraphPlayer, EvalError, NodeState, QueuedEvent, ResolvedGraph, TickScratch};
 use crate::{

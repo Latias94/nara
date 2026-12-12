@@ -2,6 +2,8 @@
 
 #[cfg(feature = "tilemap-source-hydration")]
 mod hydration;
+#[cfg(feature = "tilemap-source-hydration")]
+mod resolve;
 mod terrain;
 
 use std::{collections::BTreeMap, sync::Arc};
@@ -23,6 +25,8 @@ pub use crate::material::SpriteMaterial as TileSetMaterial;
 #[cfg(feature = "tilemap-source-hydration")]
 pub use hydration::{TilemapSourceHydrationPlugin, TilemapSourceHydrationSet};
 use nara_asset::tilemap::TileRuleLookup;
+#[cfg(feature = "tilemap-source-hydration")]
+pub use resolve::ResolveTilemapAssets;
 
 pub use nara_asset::tilemap::{
     MAX_TILESET_SOURCE_BYTES, MAX_TILESET_TILES, TileAtlasLayout, TileAtlasRegion,

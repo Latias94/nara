@@ -3,16 +3,6 @@ use std::{
     sync::LazyLock,
 };
 
-use bevy_ecs::{
-    change_detection::Mut,
-    entity_disabling::Disabled,
-    lifecycle::HookContext,
-    prelude::{
-        Allow, Component, Entity, Local, Message, Messages, QueryState, Resource, With, World,
-    },
-    schedule::{IntoScheduleConfigs, SystemSet},
-    world::DeferredWorld,
-};
 use nara_app::{
     App, CoreStage, FixedTime, FixedUpdateSet, Plugin, PluginCategory, PluginDeclaration,
     PluginError, PluginId, RealTime, VirtualTime,
@@ -22,6 +12,12 @@ use nara_asset::{
     AssetSlotRevision, Assets, Handle, NpakEntryKind, RuntimeAssetMode,
 };
 use nara_core::EntityUuid;
+use nara_ecs::query_including_disabled;
+use nara_ecs::{
+    Component, Disabled, Entity, FromWorld, IntoScheduleConfigs, Local, Message, Messages, Mut,
+    QueryState, Resource, SystemSet, With, World, bevy_ecs::lifecycle::HookContext,
+    bevy_ecs::world::DeferredWorld,
+};
 
 use crate::{AnimationHydrationSet, AnimationPlugin, AnimationSet, AnimationTargetScope};
 use nara_scene::{LiveEntityAddress, SceneManager, SceneMember, SpatialSet};
@@ -573,19 +569,25 @@ impl PendingStep {
     }
 }
 
-type Players = QueryState<Entity, (With<TimelinePlayer>, Allow<Disabled>)>;
+struct Players(QueryState<Entity, With<TimelinePlayer>>);
 
-fn prepare_fixed(world: &mut World, query: &mut Players, scratch: Local<Vec<Entity>>) {
+impl FromWorld for Players {
+    fn from_world(world: &mut World) -> Self {
+        Self(query_including_disabled(world))
+    }
+}
+
+fn prepare_fixed(world: &mut World, mut query: Local<Players>, scratch: Local<Vec<Entity>>) {
     let delta = world.resource::<FixedTime>().delta().as_secs_f64();
-    prepare(world, query, scratch, |clock| {
+    prepare(world, &mut query.0, scratch, |clock| {
         (clock == TimelineClock::Fixed).then_some(delta)
     });
 }
 
-fn prepare_frame(world: &mut World, query: &mut Players, scratch: Local<Vec<Entity>>) {
+fn prepare_frame(world: &mut World, mut query: Local<Players>, scratch: Local<Vec<Entity>>) {
     let virtual_delta = world.resource::<VirtualTime>().delta.as_secs_f64();
     let real_delta = world.resource::<RealTime>().delta.as_secs_f64();
-    prepare(world, query, scratch, |clock| match clock {
+    prepare(world, &mut query.0, scratch, |clock| match clock {
         TimelineClock::Virtual => Some(virtual_delta),
         TimelineClock::Real => Some(real_delta),
         TimelineClock::Fixed => None,
@@ -594,7 +596,7 @@ fn prepare_frame(world: &mut World, query: &mut Players, scratch: Local<Vec<Enti
 
 fn prepare(
     world: &mut World,
-    query: &mut Players,
+    query: &mut QueryState<Entity, With<TimelinePlayer>>,
     mut scratch: Local<Vec<Entity>>,
     delta: impl Fn(TimelineClock) -> Option<f64>,
 ) {

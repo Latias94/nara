@@ -47,7 +47,7 @@ fn tween_3d_interpolates_translation_rotation_scale_and_overshoots_on_back_out()
     assert!(app.world().get::<Tween3d>(entity).unwrap().is_finished());
     assert_eq!(
         app.world()
-            .resource::<bevy_ecs::prelude::Messages<TweenFinished>>()
+            .resource::<nara_ecs::Messages<TweenFinished>>()
             .len(),
         1
     );

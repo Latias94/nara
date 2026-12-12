@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use nara_core::EntityUuid;
 use nara_scene::authoring::{
-    SceneAsset, SceneDocument, SceneDocumentError, SceneEntity, SceneSchemaRebind,
+    SceneAssetRecord, SceneDocument, SceneDocumentError, SceneEntity, SceneSchemaRebind,
 };
 
 use super::PairedTransactionId;
@@ -107,7 +107,7 @@ impl CommandHistory {
     pub(super) fn rebind(
         &mut self,
         rebind: &SceneSchemaRebind<'_>,
-        assets: &BTreeMap<String, SceneAsset>,
+        assets: &BTreeMap<String, SceneAssetRecord>,
     ) -> Result<(), SceneDocumentError> {
         let (undo, redo) = self.entries.split_at_mut(self.cursor);
         rebind_history_rows(undo.iter_mut().rev(), rebind, assets, false)?;
@@ -118,7 +118,7 @@ impl CommandHistory {
 fn rebind_history_rows<'a>(
     entries: impl Iterator<Item = &'a mut HistoryEntry>,
     rebind: &SceneSchemaRebind<'_>,
-    mut assets: &'a BTreeMap<String, SceneAsset>,
+    mut assets: &'a BTreeMap<String, SceneAssetRecord>,
     forward: bool,
 ) -> Result<(), SceneDocumentError> {
     for entry in entries {
@@ -144,8 +144,8 @@ pub(super) struct ScenePatch {
 
 #[derive(Clone)]
 struct AssetPatch {
-    before: BTreeMap<String, SceneAsset>,
-    after: BTreeMap<String, SceneAsset>,
+    before: BTreeMap<String, SceneAssetRecord>,
+    after: BTreeMap<String, SceneAssetRecord>,
 }
 
 impl ScenePatch {

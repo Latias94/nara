@@ -24,7 +24,7 @@ use nara_reflect::{
 };
 use nara_scene::{
     authoring::{
-        AuthoringSpatialSnapshot, PrefabInstance, SceneAsset, SceneDocument, SceneEntity,
+        AuthoringSpatialSnapshot, PrefabInstance, SceneAssetRecord, SceneDocument, SceneEntity,
         builtin_component_schemas, prefab::expand_prefabs_for_editor,
     },
     components::{Collider3dSource, ColliderSource, RigidBody3dSource, TilemapSource},
@@ -102,7 +102,7 @@ fn digest_and_query_share_document_revisions_and_prefab_reads() {
     let mut source = SceneDocument::new(DOCUMENT.parse().unwrap());
     source.assets.insert(
         "mount".into(),
-        SceneAsset {
+        SceneAssetRecord {
             id: PREFAB.parse().unwrap(),
             hint: VfsPath::new("mount.prefab.ron").unwrap(),
         },

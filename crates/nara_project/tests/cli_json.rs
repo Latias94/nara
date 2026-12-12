@@ -236,7 +236,7 @@ fn verify_checks_every_associated_navigation_recipe() {
     use nara_project::workflow::inspect::{
         SpatialQueryResult, SpatialQuerySpec, inspect_spatial_query,
     };
-    use nara_scene::authoring::{SceneAsset, SceneDocument};
+    use nara_scene::authoring::{SceneAssetRecord, SceneDocument};
 
     const ISLANDS: &str = "0193f300-657f-7000-8000-000000000103";
     let fixture = tempfile::tempdir().unwrap();
@@ -285,7 +285,7 @@ fn verify_checks_every_associated_navigation_recipe() {
     let floor = VERIFY_DEPENDENCY.parse().unwrap();
     scene.assets.insert(
         "floor".into(),
-        SceneAsset {
+        SceneAssetRecord {
             id: floor,
             hint: VfsPath::new("floor.nav.ron").unwrap(),
         },

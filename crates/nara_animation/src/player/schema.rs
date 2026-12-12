@@ -1,4 +1,4 @@
-use bevy_ecs::{entity::Entity, world::World};
+use nara_ecs::{Entity, World};
 use nara_reflect::{
     ComponentCodecError, ComponentFieldPath, ComponentTypeId, ComponentValue, ComponentValueKind,
     Schema, SchemaPropertyOps, SchemaPropertyValues, SchemaValue,

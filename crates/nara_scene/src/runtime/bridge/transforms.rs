@@ -1,9 +1,5 @@
-use bevy_ecs::{
-    change_detection::DetectChangesMut,
-    component::{Component, Mutable},
-    prelude::{Entity, World},
-};
 use nara_core::{Quat, Vec2, Vec3};
+use nara_ecs::{Component, DetectChangesMut, Entity, World, bevy_ecs::component::Mutable};
 use nara_reflect::{
     ComponentFieldPath, ComponentTypeId, RuntimeAccessError, RuntimeAccessOperation,
     RuntimeCapabilities, Schema,

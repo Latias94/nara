@@ -586,7 +586,7 @@ fn spatial_partition_preloads_limits_activation_and_unloads_with_hysteresis() {
 
 #[test]
 fn partition_rolls_back_a_chunk_invalidated_during_commit_and_can_retry() {
-    use bevy_ecs::prelude::{Messages, Resource};
+    use nara_ecs::{Messages, Resource};
     use nara_scene::SceneEvent;
 
     #[derive(Resource)]

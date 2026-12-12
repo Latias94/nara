@@ -1,9 +1,9 @@
 use std::f32::consts::FRAC_PI_2;
 use std::time::Duration;
 
-use bevy_ecs::{change_detection::DetectChanges, prelude::*};
 use nara_app::{App, CoreStage, FixedUpdateSet, StartupStage};
 use nara_core::Vec2;
+use nara_ecs::{DetectChanges, prelude::*};
 
 use nara_scene::spatial::{
     ChildOf, GlobalTransform2d, InheritedVisibility, SpatialPlugin, SpatialSet, Transform2d,
@@ -81,8 +81,8 @@ fn looking_at_aims_local_negative_z_and_rejects_degenerate_bases() {
 
 #[test]
 fn mixed_hierarchy_composes_each_dimension_and_updates_reparented_branches() {
-    use bevy_ecs::schedule::{LogLevel, ScheduleBuildSettings};
     use nara_core::{Quat, Vec3};
+    use nara_ecs::{bevy_ecs::schedule::LogLevel, bevy_ecs::schedule::ScheduleBuildSettings};
 
     use nara_scene::spatial::{GlobalTransform3d, Spatial3dPlugin, Transform3d};
 

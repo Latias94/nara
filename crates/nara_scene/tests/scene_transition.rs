@@ -7,13 +7,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-use bevy_ecs::{
-    hierarchy::ChildOf,
-    lifecycle::HookContext,
-    message::MessageCursor,
-    prelude::{Component, Entity, Messages, Resource, World},
-    world::DeferredWorld,
-};
 use nara_app::{App, RuntimeTimeSettings, VirtualTime};
 use nara_asset::{
     AssetAppExt, AssetDependencyEdge, AssetDependencyKind, AssetLoadContext, AssetLoadError,
@@ -29,6 +22,10 @@ use nara_asset::{
     source::{MemoryAssetSource, asset_product_path},
 };
 use nara_core::{AssetId, DocumentId, EntityUuid};
+use nara_ecs::{
+    ChildOf, Component, Entity, Messages, Resource, World, bevy_ecs::lifecycle::HookContext,
+    bevy_ecs::message::MessageCursor, bevy_ecs::world::DeferredWorld,
+};
 use nara_reflect::{ComponentRegistryPlugin, ComponentSchemaCatalog, Schema};
 use nara_scene::{
     PrefabAsset, RegisterSceneComponent, SceneAsset, SceneError, SceneEvent, SceneInstanceId,
@@ -36,8 +33,10 @@ use nara_scene::{
     SceneTransition, SceneTransitionClock, SceneTransitionEvent, SceneTransitionKind,
     SceneTransitionPhase, SceneTransitionRequest,
     authoring::{SceneDocument, SceneEntity, SpriteSource},
+    components::SceneAssetLinks,
     cook::{cook_prefab, cook_scene},
-    register_scene_dependency_validator, switch_scene_asset_sync_with_options, switch_scene_sync,
+    register_scene_dependency_kinds, register_scene_dependency_validator,
+    switch_scene_asset_sync_with_options, switch_scene_sync,
 };
 
 const A: u128 = 1;
@@ -719,6 +718,7 @@ fn a_loaded_prefab_indexes_hard_and_weak_edges_and_leases_only_required_products
         None,
     );
     let mut app = app(source, |_| {});
+    register_scene_dependency_kinds(&mut app, SpriteSource::visit_asset_links).unwrap();
     let world = app.world_mut().unwrap();
     load_asset_sync::<PrefabAsset>(world, asset(PREFAB)).unwrap();
     let server = world.resource::<AssetServer>();

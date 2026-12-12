@@ -4,16 +4,16 @@ use nara_core::EntityUuid;
 
 /// Maps the authored target UUIDs of one procedurally spawned instance to its entities.
 /// Attach it to an animation player to share clips between instances of a cooked model.
-#[derive(Clone, Debug, bevy_ecs::component::Component)]
-pub struct AnimationTargetEntities(Arc<BTreeMap<EntityUuid, bevy_ecs::entity::Entity>>);
+#[derive(Clone, Debug, nara_ecs::Component)]
+pub struct AnimationTargetEntities(Arc<BTreeMap<EntityUuid, nara_ecs::Entity>>);
 
 impl AnimationTargetEntities {
     #[must_use]
-    pub fn new(entities: BTreeMap<EntityUuid, bevy_ecs::entity::Entity>) -> Self {
+    pub fn new(entities: BTreeMap<EntityUuid, nara_ecs::Entity>) -> Self {
         Self(Arc::new(entities))
     }
 
-    pub(super) fn get(&self, id: EntityUuid) -> Option<bevy_ecs::entity::Entity> {
+    pub(super) fn get(&self, id: EntityUuid) -> Option<nara_ecs::Entity> {
         self.0.get(&id).copied()
     }
 }

@@ -4,6 +4,7 @@ mod audio3d;
 mod frustum;
 mod large_world;
 mod morph_weights3d;
+mod origin;
 mod plugin;
 mod propagation;
 mod transform3d;
@@ -11,7 +12,6 @@ mod transform3d;
 pub use audio3d::{
     AudioDopplerSettings, AudioListener3d, AudioReverbZone3d, AudioVelocity3d, SpatialAudio3d,
 };
-pub use bevy_ecs::hierarchy::{ChildOf, Children};
 pub use frustum::{Frustum, ViewVisibility};
 pub use large_world::{
     FloatingOrigin3d, FloatingOriginSettings3d, StreamingSource3d, StreamingVolume3d,
@@ -20,6 +20,11 @@ pub use large_world::{
 };
 pub use morph_weights3d::MorphWeights3d;
 pub use nara_core::{Aabb3d, BoundingSphere};
+pub use nara_ecs::{ChildOf, Children};
+pub use origin::{
+    SpatialRoots3d, WorldOriginRebase, WorldOriginRebaseEvent, WorldOriginRebasePoses3d,
+    WorldOriginRebaseSet,
+};
 pub use plugin::{
     SPATIAL_3D_PLUGIN_ID, SPATIAL_PLUGIN_ID, Spatial3dPass, Spatial3dPlugin, SpatialPlugin,
     SpatialSet,
@@ -30,8 +35,8 @@ pub use propagation::{
 };
 pub use transform3d::{GlobalTransform3d, Transform3d};
 
-use bevy_ecs::component::Component;
 use nara_core::{Affine2, Mat3, Vec2};
+use nara_ecs::Component;
 
 /// Editable transform relative to the parent, or to world space on a root.
 ///

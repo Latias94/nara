@@ -5,7 +5,7 @@ use nara_core::{AssetId, EntityUuid, Quat, Vec3, vfs::VfsPath};
 use nara_reflect::Schema;
 use nara_scene::{
     authoring::{
-        PrefabInstance, SceneAsset, SceneComponent, SceneComponentError, SceneDocument,
+        PrefabInstance, SceneAssetRecord, SceneComponent, SceneComponentError, SceneDocument,
         SceneEntity, prefab::expand_prefabs_for_editor,
     },
     components::ModelScene3dSource,
@@ -184,7 +184,7 @@ pub fn commit_project_asset_drop_3d(
     commit_asset_drop_3d(
         session,
         entity,
-        SceneAsset {
+        SceneAssetRecord {
             id: asset_id,
             hint: path,
         },
@@ -208,7 +208,7 @@ fn drop_source(path: &VfsPath) -> Option<(&str, bool)> {
 pub fn commit_asset_drop_3d(
     session: &mut EditorSession,
     entity: EntityUuid,
-    asset: SceneAsset,
+    asset: SceneAssetRecord,
     preview: PlacementPreview3D,
 ) -> Result<EntityUuid, AssetDropError3D> {
     if session.gesture_active() {

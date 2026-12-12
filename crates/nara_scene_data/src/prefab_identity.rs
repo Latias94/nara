@@ -3,9 +3,9 @@ use nara_reflect::ComponentValue;
 use uuid::Uuid;
 
 #[cfg(feature = "cooked")]
-use bevy_ecs::component::Component;
-#[cfg(feature = "cooked")]
 use nara_core::AssetId;
+#[cfg(feature = "cooked")]
+use nara_ecs::Component;
 #[cfg(feature = "cooked")]
 use nara_reflect::{Schema, SchemaValue};
 

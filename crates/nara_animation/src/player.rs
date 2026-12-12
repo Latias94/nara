@@ -1,17 +1,5 @@
 use std::time::Duration;
 
-use bevy_ecs::{
-    change_detection::DetectChangesMut,
-    component::Component,
-    entity::Entity,
-    error::{BevyError, warn},
-    prelude::{
-        Commands, Local, Message, Messages, Or, Query, QueryState, Res, ResMut, With, Without,
-        World,
-    },
-    schedule::{IntoScheduleConfigs, SystemSet},
-    world::EntityWorldMut,
-};
 use nara_app::{
     App, CoreStage, FixedTime, FixedUpdateSet, FrameCleanup, Plugin, PluginCategory,
     PluginDeclaration, PluginError, PluginId, VirtualTime,
@@ -21,8 +9,17 @@ use nara_asset::{
     AssetStates, AssetVersion, Assets, Handle,
 };
 use nara_core::{AssetId, EntityUuid};
+use nara_ecs::{
+    Commands, Component, DetectChangesMut, Entity, EntityWorldMut, IntoScheduleConfigs, Local,
+    Message, Messages, Or, Query, QueryState, Res, ResMut, SystemSet, With, Without, World,
+    bevy_ecs::error::warn, error::BevyError,
+};
 use nara_reflect::{ComponentCodecError, ComponentFieldPath, ComponentTypeId, SchemaPropertyError};
-use nara_scene::{SceneManager, SceneMember, SceneUpdateSet, components::AnimationSource};
+use nara_scene::{
+    SceneManager, SceneMember, SceneUpdateSet,
+    components::{AnimationSource, SceneAssetLinks},
+    register_scene_dependency_kinds,
+};
 
 use super::{
     AnimationTargetEntities, AnimationTargetScope, KeyframeValue, PropertyAnimationClip,
@@ -315,6 +312,7 @@ impl Plugin for AnimationPlugin {
 
     fn build(&self, app: &mut App) -> Result<(), PluginError> {
         PropertyAnimationLoader::register(app)?;
+        register_scene_dependency_kinds(app, AnimationSource::visit_asset_links)?;
         AnimationGraphAssetLoader::register(app)?
             .init_resource::<PropertyAppliers>()?
             .init_resource::<Messages<PropertyAnimationEvent>>()?

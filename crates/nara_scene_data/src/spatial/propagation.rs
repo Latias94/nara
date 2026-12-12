@@ -1,16 +1,16 @@
-use bevy_ecs::{
-    change_detection::{ContiguousRef, DetectChanges, DetectChangesMut, Mut, Ref, Tick},
-    component::{Component, Mutable},
-    entity::{Entity, EntityHashMap, EntityHashSet},
-    entity_disabling::{DefaultQueryFilters, Disabled},
-    lifecycle::{RemovedComponentReader, RemovedComponents},
-    query::{Allow, Has, Or, QueryData, With},
-    resource::Resource,
-    system::{
-        Local, Query, ResMut, SystemAccess, SystemChangeTick, SystemMeta, SystemParam,
-        SystemParamValidationError,
+use nara_ecs::{
+    Component, DetectChanges, DetectChangesMut, Entity, Local, Or, Query, QueryState, Ref, ResMut,
+    Resource, SystemParam, With, World,
+    bevy_ecs::{
+        change_detection::{ContiguousRef, Tick},
+        component::Mutable,
+        entity::{EntityHashMap, EntityHashSet},
+        lifecycle::{RemovedComponentReader, RemovedComponents},
+        query::{QueryData, QueryFilter},
+        system::{SystemAccess, SystemChangeTick, SystemMeta, SystemParamValidationError},
+        world::unsafe_world_cell::UnsafeWorldCell,
     },
-    world::{DeferredWorld, World, unsafe_world_cell::UnsafeWorldCell},
+    query_including_disabled,
 };
 
 use super::{
@@ -49,22 +49,20 @@ pub fn has_valid_spatial_ancestry_3d(world: &World, entity: Entity) -> bool {
 /// System parameter for [`propagate_spatial_3d`].
 #[derive(SystemParam)]
 pub struct SpatialPropagation3d<'w, 's> {
-    dimension: AllSpatialNodes<DimensionPropagation<'w, 's, Transform3d>>,
+    dimension: DimensionPropagation<'w, 's, Transform3d>,
 }
 
-struct AllSpatialNodes<P>(P);
+struct SpatialQuery<'w, 's, D: QueryData, F: QueryFilter = ()>(Query<'w, 's, D, F>);
 
-// SAFETY: State, access registration and fetch all use the same inner parameter.
-unsafe impl<P: SystemParam> SystemParam for AllSpatialNodes<P> {
-    type State = P::State;
-    type Item<'w, 's> = AllSpatialNodes<P::Item<'w, 's>>;
+// SAFETY: The same QueryState supplies the access declaration and every fetch.
+unsafe impl<D: QueryData + 'static, F: QueryFilter + 'static> SystemParam
+    for SpatialQuery<'_, '_, D, F>
+{
+    type State = QueryState<D, F>;
+    type Item<'w, 's> = SpatialQuery<'w, 's, D, F>;
 
     fn init_state(world: &mut World) -> Self::State {
-        if world.contains_resource::<DefaultQueryFilters>() {
-            world.resource_scope(|world, _: Mut<DefaultQueryFilters>| P::init_state(world))
-        } else {
-            P::init_state(world)
-        }
+        query_including_disabled(world)
     }
 
     fn init_access(
@@ -73,15 +71,7 @@ unsafe impl<P: SystemParam> SystemParam for AllSpatialNodes<P> {
         access: &mut SystemAccess,
         world: &mut World,
     ) {
-        P::init_access(state, meta, access, world);
-    }
-
-    fn apply(state: &mut Self::State, meta: &SystemMeta, world: &mut World) {
-        P::apply(state, meta, world);
-    }
-
-    fn queue(state: &mut Self::State, meta: &SystemMeta, world: DeferredWorld) {
-        P::queue(state, meta, world);
+        Query::<D, F>::init_access(state, meta, access, world);
     }
 
     unsafe fn get_param<'w, 's>(
@@ -90,8 +80,8 @@ unsafe impl<P: SystemParam> SystemParam for AllSpatialNodes<P> {
         world: UnsafeWorldCell<'w>,
         tick: Tick,
     ) -> Result<Self::Item<'w, 's>, SystemParamValidationError> {
-        // SAFETY: The caller supplies the world and access registered by P.
-        unsafe { P::get_param(state, meta, world, tick) }.map(AllSpatialNodes)
+        // SAFETY: The caller supplies the world and access registered by Query.
+        unsafe { Query::<D, F>::get_param(state, meta, world, tick) }.map(SpatialQuery)
     }
 }
 
@@ -119,15 +109,15 @@ impl LocalTransform for Transform3d {
 
 #[derive(SystemParam)]
 struct DimensionPropagation<'w, 's, T: LocalTransform> {
-    transforms: SpatialEdits<'w, 's, T>,
-    visibility: SpatialEdits<'w, 's, Visibility>,
-    parents: SpatialEdits<'w, 's, ChildOf>,
+    transforms: SpatialQuery<'w, 's, (Entity, Ref<'static, T>)>,
+    visibility: SpatialQuery<'w, 's, (Entity, Ref<'static, Visibility>)>,
+    parents: SpatialQuery<'w, 's, (Entity, Ref<'static, ChildOf>)>,
     removed_transforms: RemovedComponents<'w, 's, T>,
     removed_visibility: RemovedComponents<'w, 's, Visibility>,
     removed_parents: RemovedComponents<'w, 's, ChildOf>,
     outputs: SpatialOutputs<'w, 's, <T as LocalTransform>::Global>,
-    nodes: Query<'w, 's, SpatialNode<T>, Allow<Disabled>>,
-    derived: Query<'w, 's, DerivedSpatial<<T as LocalTransform>::Global>, Allow<Disabled>>,
+    nodes: SpatialQuery<'w, 's, SpatialNode<T>>,
+    derived: SpatialQuery<'w, 's, DerivedSpatial<<T as LocalTransform>::Global>>,
     dirty: ResMut<'w, DirtySpatial<T>>,
     ticks: SystemChangeTick,
     work: Local<'s, PropagationWork<T>>,
@@ -145,7 +135,7 @@ pub fn propagate_spatial(spatial: SpatialPropagation) {
 
 /// Updates 3D transforms and visibility for changed branches of the native Bevy hierarchy.
 pub fn propagate_spatial_3d(spatial: SpatialPropagation3d) {
-    propagate_dimension(spatial.dimension.0);
+    propagate_dimension(spatial.dimension);
 }
 
 fn propagate_dimension<T: LocalTransform>(mut spatial: DimensionPropagation<T>) {
@@ -163,23 +153,23 @@ fn propagate_dimension<T: LocalTransform>(mut spatial: DimensionPropagation<T>) 
     ) | queue_removed(&spatial.removed_parents, &mut state.removed_parents, dirty);
     if missed {
         state.invalid.clear();
-        dirty.extend(spatial.outputs.iter());
+        dirty.extend(spatial.outputs.0.iter());
     }
     let since = state.last_pass.replace(now);
-    queue_changed(&spatial.transforms, since, now, dirty);
-    queue_changed(&spatial.visibility, since, now, dirty);
-    queue_changed(&spatial.parents, since, now, dirty);
+    queue_changed(&spatial.transforms.0, since, now, dirty);
+    queue_changed(&spatial.visibility.0, since, now, dirty);
+    queue_changed(&spatial.parents.0, since, now, dirty);
     if dirty.is_empty() {
         return;
     }
 
-    spatial.work.find_branches(dirty, &spatial.nodes);
+    spatial.work.find_branches(dirty, &spatial.nodes.0);
     dirty.clear();
 
     while let Some(entity) = spatial.work.invalid.pop() {
-        if let Ok(node) = spatial.nodes.get(entity) {
+        if let Ok((_, children, _, _)) = spatial.nodes.0.get(entity) {
             if state.invalid.insert(entity)
-                && let Some(children) = node.children
+                && let Some(children) = children
             {
                 spatial.work.invalid.extend(children.iter().copied());
             }
@@ -189,11 +179,11 @@ fn propagate_dimension<T: LocalTransform>(mut spatial: DimensionPropagation<T>) 
     }
     while let Some((entity, parent)) = spatial.work.branches.pop() {
         state.invalid.remove(&entity);
-        let Ok(node) = spatial.nodes.get(entity) else {
+        let Ok((_, children, transform, visibility)) = spatial.nodes.0.get(entity) else {
             continue;
         };
-        let current = parent.with_local(node.transform, node.visibility);
-        if let Ok((global, visibility)) = spatial.derived.get_mut(entity) {
+        let current = parent.with_local(transform, visibility);
+        if let Ok((global, visibility)) = spatial.derived.0.get_mut(entity) {
             if let Some(mut global) = global {
                 global.set_if_neq(current.global);
             }
@@ -201,7 +191,7 @@ fn propagate_dimension<T: LocalTransform>(mut spatial: DimensionPropagation<T>) 
                 visibility.set_if_neq(current.visibility);
             }
         }
-        if let Some(children) = node.children {
+        if let Some(children) = children {
             spatial
                 .work
                 .branches
@@ -220,13 +210,12 @@ struct DirtySpatial<T: Component> {
     removed_parents: RemovedComponentReader<ChildOf>,
 }
 
-#[derive(QueryData)]
-struct SpatialNode<T: Component> {
-    parent: Option<&'static ChildOf>,
-    children: Option<&'static Children>,
-    transform: Option<&'static T>,
-    visibility: Option<&'static Visibility>,
-}
+type SpatialNode<T> = (
+    Option<&'static ChildOf>,
+    Option<&'static Children>,
+    Option<&'static T>,
+    Option<&'static Visibility>,
+);
 
 type DerivedSpatial<G> = (
     Option<&'static mut G>,
@@ -234,9 +223,9 @@ type DerivedSpatial<G> = (
 );
 
 type SpatialOutputs<'w, 's, G> =
-    Query<'w, 's, Entity, (Or<(With<G>, With<InheritedVisibility>)>, Allow<Disabled>)>;
+    SpatialQuery<'w, 's, Entity, Or<(With<G>, With<InheritedVisibility>)>>;
 
-type SpatialEdits<'w, 's, T> = Query<'w, 's, (Entity, Ref<'static, T>, Has<Disabled>)>;
+type SpatialEdits<'w, 's, T> = Query<'w, 's, (Entity, Ref<'static, T>)>;
 
 fn queue_removed<T: Component>(
     removed: &RemovedComponents<T>,
@@ -261,7 +250,7 @@ fn queue_changed<T: Component>(
     let needs_update = |changed: Tick| since.is_none_or(|since| changed.is_newer_than(since, now));
 
     if let Ok(tables) = query.contiguous_iter() {
-        for (entities, values, _) in tables {
+        for (entities, values) in tables {
             let (_, ticks) = ContiguousRef::split(values);
             // This system's previous run is no newer than the last pass in this world.
             // A clean table for the query therefore also contains no changes for the shared pass.
@@ -277,9 +266,9 @@ fn queue_changed<T: Component>(
         }
     } else {
         dirty.extend(
-            query.iter().filter_map(|(entity, value, _)| {
-                needs_update(value.last_changed()).then_some(entity)
-            }),
+            query
+                .iter()
+                .filter_map(|(entity, value)| needs_update(value.last_changed()).then_some(entity)),
         );
     }
 }
@@ -323,11 +312,7 @@ struct PropagationWork<T: LocalTransform> {
 }
 
 impl<T: LocalTransform> PropagationWork<T> {
-    fn find_branches(
-        &mut self,
-        dirty: &EntityHashSet,
-        nodes: &Query<SpatialNode<T>, Allow<Disabled>>,
-    ) {
+    fn find_branches(&mut self, dirty: &EntityHashSet, nodes: &Query<SpatialNode<T>>) {
         for &entity in dirty {
             let mut cursor = Some(entity);
             let mut state = loop {
@@ -340,14 +325,14 @@ impl<T: LocalTransform> PropagationWork<T> {
                         state => state,
                     };
                 }
-                let Ok(node) = nodes.get(ancestor) else {
+                let Ok((parent, _, transform, visibility)) = nodes.get(ancestor) else {
                     self.invalid.push(ancestor);
                     break AncestorState::Clean(SpatialValue::default());
                 };
                 self.ancestors.insert(ancestor, AncestorState::Visiting);
                 self.path
-                    .push((ancestor, node.transform.copied(), node.visibility.copied()));
-                cursor = node.parent.map(ChildOf::parent);
+                    .push((ancestor, transform.copied(), visibility.copied()));
+                cursor = parent.map(ChildOf::parent);
             };
 
             for (ancestor, transform, visibility) in self.path.drain(..).rev() {

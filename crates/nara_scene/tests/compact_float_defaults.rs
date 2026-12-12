@@ -1,7 +1,7 @@
 #![cfg(feature = "authoring")]
 
-use bevy_ecs::component::Component;
 use nara_core::{Color, Vec2};
+use nara_ecs::Component;
 use nara_reflect::{ComponentTypeId, ComponentValue, FieldPath, Schema};
 use nara_scene::authoring::{SceneDocument, SceneEntity};
 

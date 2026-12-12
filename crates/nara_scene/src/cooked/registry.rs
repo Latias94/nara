@@ -1,30 +1,13 @@
 use std::{any::Any, collections::BTreeMap, sync::Arc};
 
-use bevy_ecs::{component::Component, entity::Entity, world::World};
-#[cfg(feature = "runtime")]
-use nara_core::AssetId;
+use nara_ecs::{Component, Entity, World};
 use nara_reflect::{
-    __macro_support::{finish_postcard, read_postcard_field, write_postcard_field},
-    AssetReferenceDemand, ComponentCapability, ComponentCodecError, ComponentFieldId,
-    ComponentFieldPath, ComponentFieldSchema, ComponentSchemaCatalog, ComponentSchemaVersion,
-    ComponentTypeId, ComponentValue, ComponentValueKind, ComponentValueRef, PostcardReference,
-    Schema, TypeSchema, validate_component_value,
+    AssetReferenceDemand, ComponentCapability, ComponentCodecError, ComponentSchemaCatalog,
+    ComponentTypeId, ComponentValue, PostcardReference, Schema, TypeSchema,
 };
+use nara_scene_data::components::{BuiltinComponentVisitor, visit_builtin_components};
 
-use crate::{
-    Name, Tags,
-    components::{
-        AmbientLight, AnimationSource, AudioListener3d, Billboard3dSource, Camera2dSource,
-        Camera3dSource, Collider3dSource, ColliderSource, Decal3dSource, DirectionalLight,
-        EnvironmentMapSource, Fog3dSource, Mesh3dSource, ModelScene3dSource,
-        ParticleEmitter3dSource, PointLight, Projection3dSource, ReflectionProbe3dSource,
-        RigidBody3dSource, Sensor3d, SkyboxSource, SpatialAudio3d, Spline2d, Spline3d, SpotLight,
-        SpriteAnimatorSource, SpriteSource, StandardMaterialSource, TilemapSource, Trail3dSource,
-        Transform2d, Transform3d, Visibility,
-    },
-    prefab_identity::visit_entity_references_mut,
-    spatial::{AudioReverbZone3d, AudioVelocity3d, MorphWeights3d},
-};
+use crate::prefab_identity::visit_entity_references_mut;
 #[cfg(feature = "runtime")]
 use nara_reflect::{SchemaPropertyError, SchemaPropertyOps, SchemaPropertyValues};
 
@@ -97,49 +80,7 @@ impl CookedRegistry {
     /// Registers the engine's native scene components.
     pub fn register_builtins(&mut self) -> Result<&mut Self, CookedSceneError> {
         let mut builtins = Self::new();
-        builtins
-            .register::<Name>()?
-            .register::<Tags>()?
-            .register::<Spline2d>()?
-            .register::<Spline3d>()?
-            .register::<Transform2d>()?
-            .register::<Transform3d>()?
-            .register::<crate::spatial::FloatingOrigin3d>()?
-            .register::<crate::spatial::StreamingSource3d>()?
-            .register::<crate::spatial::StreamingVolume3d>()?
-            .register::<crate::spatial::WorldPartitionGridSource>()?
-            .register::<MorphWeights3d>()?
-            .register::<Visibility>()?
-            .register::<SpriteSource>()?
-            .register::<ColliderSource>()?
-            .register::<TilemapSource>()?
-            .register::<AnimationSource>()?
-            .register::<SpriteAnimatorSource>()?
-            .register::<Camera2dSource>()?
-            .register::<Camera3dSource>()?
-            .register::<Projection3dSource>()?
-            .register::<SkyboxSource>()?
-            .register::<EnvironmentMapSource>()?
-            .register::<DirectionalLight>()?
-            .register::<PointLight>()?
-            .register::<SpotLight>()?
-            .register::<AmbientLight>()?
-            .register::<Fog3dSource>()?
-            .register::<ReflectionProbe3dSource>()?
-            .register::<Mesh3dSource>()?
-            .register::<StandardMaterialSource>()?
-            .register::<ModelScene3dSource>()?
-            .register::<Billboard3dSource>()?
-            .register::<Decal3dSource>()?
-            .register::<ParticleEmitter3dSource>()?
-            .register::<Trail3dSource>()?
-            .register::<RigidBody3dSource>()?
-            .register::<Collider3dSource>()?
-            .register::<Sensor3d>()?
-            .register::<AudioListener3d>()?
-            .register::<AudioReverbZone3d>()?
-            .register::<AudioVelocity3d>()?
-            .register::<SpatialAudio3d>()?;
+        visit_builtin_components(&mut builtins)?;
         for (&type_hash, entry) in &builtins.entries {
             self.check_available(type_hash, entry.component)?;
         }
@@ -220,6 +161,14 @@ impl CookedRegistry {
     }
 }
 
+impl BuiltinComponentVisitor for CookedRegistry {
+    type Error = CookedSceneError;
+
+    fn visit<T: Component + Schema>(&mut self) -> Result<(), Self::Error> {
+        self.register::<T>().map(drop)
+    }
+}
+
 type DecodeColumn = fn(
     &CookedRows<'_>,
     &Column<'_>,
@@ -244,7 +193,7 @@ pub(super) trait ReadyColumn: Any {
     fn insert(self: Box<Self>, world: &mut World, spawned: &[Entity]);
 
     #[cfg(feature = "runtime")]
-    fn register_component(&self, world: &mut World) -> bevy_ecs::component::ComponentId;
+    fn register_component(&self, world: &mut World) -> nara_ecs::bevy_ecs::component::ComponentId;
 
     #[cfg(feature = "runtime")]
     fn visit_components(&self, visit: &mut dyn FnMut(usize, std::any::TypeId));
@@ -257,17 +206,7 @@ pub(super) trait ReadyColumn: Any {
         &self,
         index: usize,
     ) -> Result<&dyn SchemaPropertyValues, SchemaPropertyError>;
-
-    #[cfg(feature = "runtime")]
-    fn audio_clips(&self) -> Option<AudioClipRows<'_>>;
 }
-
-#[cfg(feature = "runtime")]
-pub(super) const AUDIO_CLIP_SOURCE_ID: &str = "nara.AudioClipSource";
-
-#[cfg(feature = "runtime")]
-type AudioClipRows<'a> =
-    Box<dyn Iterator<Item = (usize, Result<AssetId, ComponentCodecError>)> + 'a>;
 
 impl dyn ReadyColumn {
     pub(super) fn typed_rows<T: Component>(&self) -> Option<&[(usize, T)]> {
@@ -296,7 +235,7 @@ impl<T: Component + Schema> ReadyColumn for TypedColumn<T> {
     }
 
     #[cfg(feature = "runtime")]
-    fn register_component(&self, world: &mut World) -> bevy_ecs::component::ComponentId {
+    fn register_component(&self, world: &mut World) -> nara_ecs::bevy_ecs::component::ComponentId {
         world.register_component::<T>()
     }
 
@@ -322,24 +261,6 @@ impl<T: Component + Schema> ReadyColumn for TypedColumn<T> {
             .binary_search_by_key(&index, |(row, _)| *row)
             .map_err(|_| SchemaPropertyError::MissingComponent(T::COMPONENT_ID))?;
         Ok(&self.0[matching].1)
-    }
-
-    #[cfg(feature = "runtime")]
-    fn audio_clips(&self) -> Option<AudioClipRows<'_>> {
-        // The audio crate depends on scene. Read its stable field through the registered Schema.
-        if T::COMPONENT_ID != AUDIO_CLIP_SOURCE_ID {
-            return None;
-        }
-        let field = ComponentFieldPath::from_fields(["clip"]);
-        Some(Box::new(self.0.iter().map(move |(index, component)| {
-            let clip = component.get_field(&field).and_then(|value| {
-                value
-                    .as_asset_reference()
-                    .copied()
-                    .ok_or_else(|| ComponentCodecError::invalid_field("clip", "asset reference"))
-            });
-            (*index, clip)
-        })))
     }
 }
 
@@ -459,51 +380,4 @@ fn decode_rows<T: Schema>(
         Ok(())
     })?;
     Ok(values)
-}
-
-impl Schema for Name {
-    const COMPONENT_ID: &'static str = "nara.Name";
-
-    fn type_schema() -> Result<TypeSchema, ComponentCodecError> {
-        Ok(TypeSchema::new(
-            ComponentTypeId::new(Self::COMPONENT_ID),
-            "Name",
-            ComponentSchemaVersion::ONE,
-        )
-        .with_postcard_codec()
-        .with_fields([ComponentFieldSchema::required(
-            ComponentFieldId::new("value"),
-            "Value",
-            ComponentFieldPath::from_fields(["value"]),
-            ComponentValueKind::String,
-        )]))
-    }
-
-    fn decode_component(value: ComponentValueRef<'_>) -> Result<Self, ComponentCodecError> {
-        validate_component_value(&Self::type_schema()?, value)?;
-        value
-            .field("value")?
-            .as_str()
-            .map(Self::new)
-            .ok_or_else(|| ComponentCodecError::invalid_field("value", "string"))
-    }
-
-    fn encode_component(&self) -> Result<ComponentValue, ComponentCodecError> {
-        Ok(ComponentValue::map([(
-            "value",
-            ComponentValue::String(self.0.clone()),
-        )]))
-    }
-
-    fn encode_postcard(&self) -> Result<Vec<u8>, ComponentCodecError> {
-        let mut bytes = Vec::new();
-        write_postcard_field(&mut bytes, &self.0, "value")?;
-        Ok(bytes)
-    }
-
-    fn decode_postcard(mut bytes: &[u8]) -> Result<Self, ComponentCodecError> {
-        let value = read_postcard_field(&mut bytes, "value")?;
-        finish_postcard(bytes)?;
-        Ok(Self(value))
-    }
 }

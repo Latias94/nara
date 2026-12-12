@@ -6,13 +6,9 @@ use std::{
     time::Duration,
 };
 
-use bevy_ecs::{
-    change_detection::DetectChangesMut,
-    entity::Entity,
-    prelude::{Component, Local, Messages, QueryState, With, World},
-};
 use nara_app::{FixedTime, VirtualTime};
 use nara_asset::{AssetSlotRevision, Assets, Handle};
+use nara_ecs::{Component, DetectChangesMut, Entity, Local, Messages, QueryState, With, World};
 use nara_reflect::Schema;
 
 use super::{

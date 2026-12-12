@@ -13,7 +13,7 @@ use nara_reflect::{ComponentSchemaVersion, ComponentTypeId};
 use nara_scene::{
     LiveEntityAddress, SceneInstanceId,
     authoring::{
-        PrefabInstance, RawRon, SceneAsset, SceneComponent, SceneDocument, SceneEntity,
+        PrefabInstance, RawRon, SceneAssetRecord, SceneComponent, SceneDocument, SceneEntity,
         UnknownComponent,
     },
 };
@@ -56,8 +56,8 @@ fn opaque(component: ComponentTypeId) -> SceneComponent {
     })
 }
 
-fn asset(number: usize, path: &str) -> SceneAsset {
-    SceneAsset {
+fn asset(number: usize, path: &str) -> SceneAssetRecord {
+    SceneAssetRecord {
         id: AssetId::try_from_uuid(entity_id(number).as_uuid()).unwrap(),
         hint: VfsPath::new(path).unwrap(),
     }

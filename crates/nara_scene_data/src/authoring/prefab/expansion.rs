@@ -20,8 +20,8 @@ use crate::{
 use super::address::is_entity_set;
 use super::{
     super::{
-        PrefabInstance, RawRon, SceneAsset, SceneComponent, SceneDocument, SceneDocumentError,
-        SceneEntity, compact::ValueShape,
+        PrefabInstance, RawRon, SceneAssetRecord, SceneComponent, SceneDocument,
+        SceneDocumentError, SceneEntity, compact::ValueShape,
     },
     DeferredPrefabOverride, EntityIds, ExpandedScene, InstanceEntityIds, MAX_EXPANDED_ENTITIES,
     MAX_PREFAB_DEPTH, PrefabError, PrefabOverrideError, PrefabOverridePath, PrefabProvenance,
@@ -285,7 +285,7 @@ struct Scope<'a> {
     schemas: &'a ComponentSchemaCatalog,
     ids: EntityIds,
     parent: Option<&'a Scope<'a>>,
-    assets: &'a BTreeMap<String, SceneAsset>,
+    assets: &'a BTreeMap<String, SceneAssetRecord>,
     animation_index: Cell<Option<u32>>,
 }
 

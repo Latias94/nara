@@ -1,7 +1,7 @@
 use std::mem::discriminant;
 
-use bevy_ecs::{entity::Entity, world::World};
 use nara_core::{Color, Quat, Vec2, Vec3, Vec4};
+use nara_ecs::{Entity, World};
 use nara_reflect::{
     ComponentFieldPath, ComponentTypeId, ComponentValue, Schema, SchemaPropertyOps, SchemaValue,
 };

@@ -26,8 +26,7 @@ use nara_asset::{
     tilemap::TileSetAsset,
 };
 use nara_audio::{
-    AudioClipSource, AudioCodec, AudioStreamPlayer, cooked_audio_fits_static_limit,
-    validate_cooked_audio,
+    AudioCodec, AudioStreamPlayer, cooked_audio_fits_static_limit, validate_cooked_audio,
 };
 use nara_core::{AssetId, EntityUuid, Vec4, vfs::DirAssetSource};
 use nara_reflect::ComponentSchemaCatalog;
@@ -44,13 +43,10 @@ use nara_render_data::{
 };
 use nara_scene::{
     authoring::{
-        SceneDocument, SpriteSource, TilemapSource,
+        SceneDocument, TilemapSource,
         prefab::{PrefabError, PrefabOverrideError, expand_prefabs},
     },
-    components::{
-        AnimationSource, Mesh3dSource, ModelScene3dSource, SpriteAnimatorSource,
-        StandardMaterialSource,
-    },
+    components::{Mesh3dSource, ModelScene3dSource, SpriteAnimatorSource, StandardMaterialSource},
     cook::{CookSceneError, PrefabCook, cook_flattened_scene},
     cooked::{CookedPrefab, CookedRegistry, CookedScene, PreparedScene, UnknownComponentPolicy},
 };
@@ -1143,8 +1139,7 @@ impl Cooker {
 fn link_registry(asset: Source<'_>) -> Result<CookedRegistry, DeliveryError> {
     let mut registry = document_links::registry().map_err(|error| asset.error(error))?;
     registry
-        .register::<AudioClipSource>()
-        .and_then(|registry| registry.register::<AudioStreamPlayer>())
+        .register::<AudioStreamPlayer>()
         .and_then(|registry| registry.register::<LightmapAtlas3d>())
         .and_then(|registry| registry.register::<IrradianceProbe3d>())
         .and_then(|registry| registry.register::<LodGroup3d>())
@@ -1167,21 +1162,14 @@ fn record_component_links(
     links: &mut ProductLinks,
 ) -> Result<(), DeliveryError> {
     for row in prepared.rows() {
-        for (_, reference, expected) in row.asset_links_3d() {
-            links.product_kinds.push((owner, reference, expected, true));
-        }
-        links
-            .product_kinds
-            .extend(
-                document_links::component_links(&row).map(|(reference, kind, demand)| {
-                    (
-                        owner,
-                        reference,
-                        kind,
-                        demand == AssetReferenceDemand::Immediate,
-                    )
-                }),
-            );
+        document_links::visit_component_links(&row, |reference, kind, demand| {
+            links.product_kinds.push((
+                owner,
+                reference,
+                kind,
+                demand == AssetReferenceDemand::Immediate,
+            ));
+        });
         let terrain = row.get::<Terrain3dSource>();
         for heightfield in [
             terrain.and_then(|source| source.heightfield),
@@ -1250,22 +1238,6 @@ fn record_component_links(
                     .insert(owner);
             }
         }
-        if let Some(sprite) = row.get::<SpriteSource>() {
-            if let Some(image) = sprite.image {
-                links.require_primary(owner, image, NpakEntryKind::Image);
-            }
-            if let Some(normal_map) = sprite.normal_map {
-                links
-                    .product_kinds
-                    .push((owner, normal_map, NpakEntryKind::Image, true));
-            }
-            if let Some(material) = sprite.material {
-                links.require_primary(owner, material, NpakEntryKind::Material);
-            }
-        }
-        if let Some(audio) = row.get::<AudioClipSource>() {
-            links.require_primary(owner, audio.clip, NpakEntryKind::Audio);
-        }
         if let Some(stream) = row.get::<AudioStreamPlayer>()
             && let Some(clip) = stream.clip
         {
@@ -1333,7 +1305,6 @@ fn record_component_links(
                     row.id()
                 ))
             })?;
-            links.require_primary(owner, map.tileset, NpakEntryKind::TileSet);
             links.tilemaps.push(TilemapReference {
                 owner,
                 entity: row.id(),
@@ -1342,7 +1313,6 @@ fn record_component_links(
             });
         }
         if let Some(animation) = row.get::<SpriteAnimatorSource>() {
-            links.require_primary(owner, animation.set, NpakEntryKind::SpriteAnimation);
             links
                 .sprite_animations
                 .entry(animation.set)
@@ -1352,9 +1322,6 @@ fn record_component_links(
                     entity: row.id(),
                     clip: animation.clip.clone(),
                 });
-        }
-        if let Some(animation) = row.get::<AnimationSource>() {
-            links.require_primary(owner, animation.clip, NpakEntryKind::PropertyAnimation);
         }
     }
     Ok(())

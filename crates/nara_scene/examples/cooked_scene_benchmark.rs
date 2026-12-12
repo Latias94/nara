@@ -1,7 +1,7 @@
 use std::{error::Error, hint::black_box, time::Instant};
 
-use bevy_ecs::{component::Component, world::World};
 use nara_core::{DocumentId, EntityUuid};
+use nara_ecs::{Component, World};
 use nara_reflect::{ComponentSchemaCatalog, PackedU16, Schema};
 use nara_scene::{
     authoring::{SceneDocument, SceneEntity},

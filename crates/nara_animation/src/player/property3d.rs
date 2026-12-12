@@ -1,5 +1,5 @@
-use bevy_ecs::change_detection::{DetectChangesMut, Mut};
 use nara_core::{Quat, Vec3};
+use nara_ecs::{DetectChangesMut, Mut};
 use nara_reflect::{
     ComponentCodecError, ComponentFieldPath, ComponentFieldPathError, ComponentFieldPathSegment,
     ComponentValueError,

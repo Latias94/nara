@@ -5,14 +5,6 @@ use std::{
     time::Duration,
 };
 
-use bevy_ecs::{
-    prelude::{
-        ChildOf, Children, Component, Entity, Messages, On, Query, Res, ResMut, Resource, Without,
-        World,
-    },
-    resource::IsResource,
-    world::EntityRef,
-};
 use nara_app::App;
 use nara_asset::{
     AssetAppExt, AssetLoadContext, AssetLoader, AssetPlugin, Assets, NpakEntryKind,
@@ -20,6 +12,10 @@ use nara_asset::{
     source::{MemoryAssetSource, asset_id_path},
 };
 use nara_core::{AssetId, EntityUuid, Vec2, Vec3};
+use nara_ecs::{
+    ChildOf, Children, Component, Entity, EntityRef, Messages, On, Query, Res, ResMut, Resource,
+    Without, World, bevy_ecs::resource::IsResource,
+};
 use nara_reflect::{
     ComponentRegistryPlugin, ComponentSchemaCatalog, ComponentTypeId, ComponentValue, Schema,
     SchemaValue,

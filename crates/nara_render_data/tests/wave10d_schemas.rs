@@ -11,7 +11,7 @@ use nara_reflect::{
 use nara_render_data::*;
 use nara_scene::{
     Easing, ScenePlugin,
-    authoring::{SceneAsset, SceneComponent, SceneDocument, SceneEntity},
+    authoring::{SceneAssetRecord, SceneComponent, SceneDocument, SceneEntity},
     cook::cook_scene,
     cooked::{CookedRegistry, CookedScene},
     spatial::Transform3d,
@@ -43,7 +43,7 @@ fn round_trip<T: Component + Schema + Default>(edited: T) {
     let mut document = SceneDocument::new("0193f990-1111-7000-8002-000000000001".parse().unwrap());
     document.assets.insert(
         "terrain".into(),
-        SceneAsset {
+        SceneAssetRecord {
             id: heightfield(),
             hint: nara_core::vfs::VfsPath::new("fixture.heightfield.ron").unwrap(),
         },

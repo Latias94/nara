@@ -1,39 +1,38 @@
 pub mod bridge;
+mod dependency_validation;
 #[cfg(all(feature = "hot-reload", any(unix, windows)))]
 mod hot_reload;
 mod manager;
 mod prefab_asset;
-mod tilemap;
 
 use std::{
     collections::{BTreeMap, BTreeSet, btree_map::Entry},
     sync::{Arc, OnceLock, RwLock},
 };
 
-use bevy_ecs::{
-    prelude::{Component, Messages, ResMut, Resource, World},
-    schedule::{IntoScheduleConfigs, SystemSet},
-};
 use nara_app::{
-    App, CoreStage, FixedUpdateSet, FrameCleanup, Plugin, PluginCategory, PluginDeclaration,
-    PluginError, PluginId,
+    App, CoreStage, FrameCleanup, Plugin, PluginCategory, PluginDeclaration, PluginError, PluginId,
 };
 use nara_asset::{
     ASSET_PLUGIN_ID, AssetAppExt, AssetDependencyEdge, AssetDependencyKind, AssetError,
     AssetLoadContext, AssetLoadSet, AssetLoader, AssetProductRef, NpakEntryKind, RuntimeAssetMode,
     RuntimeAssetSource,
 };
-use nara_core::{AssetId, EntityUuid};
+use nara_core::AssetId;
+use nara_ecs::{Component, IntoScheduleConfigs, Messages, ResMut, Resource, SystemSet};
 use nara_reflect::{COMPONENT_REGISTRY_PLUGIN_ID, RegisterSchema, Schema, SchemaPropertyOps};
 use thiserror::Error;
 
 use crate::{
-    components::{AnimationSource, SpriteAnimatorSource},
     cooked::{CookedRegistry, CookedScene, CookedSceneError, PreparedScene},
     spatial::{AudioReverbZone3d, AudioVelocity3d, SpatialAudio3d},
 };
 
 use crate::cooked::UnknownComponentPolicy;
+use dependency_validation::SharedDependencyKinds;
+pub use dependency_validation::{
+    SceneDependencyKinds, register_scene_dependency_kinds, register_scene_dependency_validator,
+};
 #[cfg(all(feature = "hot-reload", any(unix, windows)))]
 pub use hot_reload::{SceneHotReloadEvent, SceneHotReloadPlugin};
 pub(crate) use manager::SceneRetryStamp;
@@ -49,7 +48,6 @@ pub use manager::{
     switch_scene_sync,
 };
 pub use prefab_asset::{PrefabAsset, PrefabAssetLoader};
-pub use tilemap::{ResolveTilemapAssets, TilemapAsset};
 
 /// Validated NSCN bytes with the immediate and deferred product references required by their
 /// component values.
@@ -100,6 +98,7 @@ impl SceneAsset {
 #[derive(Clone, Default)]
 pub struct SceneAssetLoader {
     codecs: Arc<RwLock<SceneCodecs>>,
+    dependency_kinds: SharedDependencyKinds,
 }
 
 #[derive(Default)]
@@ -141,6 +140,7 @@ impl AssetLoader for SceneAssetLoader {
             let registry = self.native_registry()?;
             let prepared = scene.prepare_with_policy(&registry, UnknownComponentPolicy::Skip)?;
             record_scene_dependencies(
+                &self.dependency_kinds.snapshot()?,
                 context,
                 &prepared,
                 NpakEntryKind::Scene,
@@ -153,6 +153,13 @@ impl AssetLoader for SceneAssetLoader {
 }
 
 impl SceneAssetLoader {
+    /// Configures typed dependency kinds for loading assets outside an app.
+    #[must_use]
+    pub fn with_dependency_kinds(mut self, kinds: SceneDependencyKinds) -> Self {
+        self.dependency_kinds = SharedDependencyKinds::new(kinds);
+        self
+    }
+
     fn native_registry(&self) -> Result<Arc<CookedRegistry>, SceneAssetError> {
         if let Some(native) = &self
             .codecs
@@ -173,6 +180,7 @@ impl SceneAssetLoader {
 }
 
 fn record_scene_dependencies(
+    validators: &SceneDependencyKinds,
     context: &mut AssetLoadContext<'_>,
     prepared: &PreparedScene<'_>,
     owner_kind: NpakEntryKind,
@@ -181,29 +189,30 @@ fn record_scene_dependencies(
     deferred: &[AssetProductRef],
 ) -> Result<(), SceneAssetError> {
     let mut kinds = BTreeMap::new();
-    validate_reference_kinds(context.id(), prepared, |reference, expected| {
-        if reference == context.reference() {
-            return Ok(owner_kind);
-        }
-        if embedded_prefabs.contains(&reference) && expected != NpakEntryKind::Prefab {
-            return Ok(NpakEntryKind::Prefab);
-        }
-        match kinds.entry(reference) {
-            Entry::Vacant(entry) => {
-                entry.insert(expected);
+    validators
+        .validate(context.id(), prepared, |reference, expected| {
+            if reference == context.reference() {
+                return Ok(owner_kind);
             }
-            Entry::Occupied(entry) if *entry.get() != expected => {
-                return Err(SceneError::ConflictingDependencyKinds {
-                    reference,
-                    first: *entry.get(),
-                    second: expected,
-                });
+            if embedded_prefabs.contains(&reference) && expected != NpakEntryKind::Prefab {
+                return Ok(NpakEntryKind::Prefab);
             }
-            Entry::Occupied(_) => {}
-        }
-        Ok(expected)
-    })
-    .map_err(Box::new)?;
+            match kinds.entry(reference) {
+                Entry::Vacant(entry) => {
+                    entry.insert(expected);
+                }
+                Entry::Occupied(entry) if *entry.get() != expected => {
+                    return Err(SceneError::ConflictingDependencyKinds {
+                        reference,
+                        first: *entry.get(),
+                        second: expected,
+                    });
+                }
+                Entry::Occupied(_) => {}
+            }
+            Ok(expected)
+        })
+        .map_err(Box::new)?;
     for (references, kind) in [
         (required, AssetDependencyKind::Hard),
         (deferred, AssetDependencyKind::Weak),
@@ -388,175 +397,35 @@ impl SceneRegistry {
         if let Some(preload_source) = preload_source
             && Some(preload_source) != source
         {
-            validate_asset_references(Some(preload_source), scene_id, &prepared)?;
+            self.validate_asset_references(Some(preload_source), scene_id, &prepared)?;
         }
-        validate_asset_references(source, scene_id, &prepared)?;
+        self.validate_asset_references(source, scene_id, &prepared)?;
         Ok(prepared)
     }
-}
 
-fn validate_asset_references(
-    source: Option<&RuntimeAssetSource>,
-    scene_id: AssetId,
-    prepared: &PreparedScene<'_>,
-) -> Result<(), SceneError> {
-    validate_reference_kinds(scene_id, prepared, |reference, _| {
-        let actual = source
-            .ok_or(AssetError::MissingRuntimeSource)?
-            .backend()
-            .product_kind(reference)?;
-        actual.ok_or_else(|| {
-            if reference.is_primary() {
-                AssetError::UnknownRuntimeKind(reference.source_id()).into()
-            } else {
-                AssetError::UnknownRuntimeProductKind(reference).into()
-            }
-        })
-    })
-}
-
-fn validate_reference_kinds(
-    scene_id: AssetId,
-    prepared: &PreparedScene<'_>,
-    mut actual_kind: impl FnMut(AssetProductRef, NpakEntryKind) -> Result<NpakEntryKind, SceneError>,
-) -> Result<(), SceneError> {
-    for (entity, sprite) in prepared.sprite_sources() {
-        for (field, id, expected) in [
-            ("image", sprite.image, NpakEntryKind::Image),
-            ("material", sprite.material, NpakEntryKind::Material),
-        ] {
-            let Some(id) = id else { continue };
-            let actual = actual_kind(AssetProductRef::primary(id), expected)?;
-            if actual != expected {
-                return Err(SceneError::SpriteAssetKindMismatch {
-                    scene_id,
-                    entity,
-                    field,
-                    id,
-                    expected,
-                    actual,
-                });
-            }
-        }
-        if let Some(reference) = sprite.normal_map {
-            let actual = actual_kind(reference, NpakEntryKind::Image)?;
-            if actual != NpakEntryKind::Image {
-                return Err(SceneError::SpriteAssetKindMismatch {
-                    scene_id,
-                    entity,
-                    field: "normal_map",
-                    id: reference.source_id(),
-                    expected: NpakEntryKind::Image,
-                    actual,
-                });
-            }
-        }
+    fn validate_asset_references(
+        &self,
+        source: Option<&RuntimeAssetSource>,
+        scene_id: AssetId,
+        prepared: &PreparedScene<'_>,
+    ) -> Result<(), SceneError> {
+        self.loader
+            .dependency_kinds
+            .snapshot()?
+            .validate(scene_id, prepared, |reference, _| {
+                let actual = source
+                    .ok_or(AssetError::MissingRuntimeSource)?
+                    .backend()
+                    .product_kind(reference)?;
+                actual.ok_or_else(|| {
+                    if reference.is_primary() {
+                        AssetError::UnknownRuntimeKind(reference.source_id()).into()
+                    } else {
+                        AssetError::UnknownRuntimeProductKind(reference).into()
+                    }
+                })
+            })
     }
-    for clip in prepared.audio_clips() {
-        let (entity, id) = clip?;
-        let actual = actual_kind(AssetProductRef::primary(id), NpakEntryKind::Audio)?;
-        if actual != NpakEntryKind::Audio {
-            return Err(SceneError::AudioClipAssetKindMismatch {
-                scene_id,
-                entity,
-                id,
-                actual,
-            });
-        }
-    }
-    for (entity, map) in prepared.tilemap_sources() {
-        map.validate().map_err(|source| SceneError::Tilemap {
-            scene_id,
-            entity,
-            source,
-        })?;
-        let actual = actual_kind(
-            AssetProductRef::primary(map.tileset),
-            NpakEntryKind::TileSet,
-        )?;
-        if actual != NpakEntryKind::TileSet {
-            return Err(SceneError::TileSetAssetKindMismatch {
-                scene_id,
-                entity,
-                id: map.tileset,
-                actual,
-            });
-        }
-    }
-    let property = prepared
-        .component_rows::<AnimationSource>()
-        .map(|(entity, source)| {
-            (
-                entity,
-                AnimationSource::COMPONENT_ID,
-                source.clip,
-                NpakEntryKind::PropertyAnimation,
-            )
-        });
-    let sprite = prepared
-        .component_rows::<SpriteAnimatorSource>()
-        .map(|(entity, source)| {
-            (
-                entity,
-                SpriteAnimatorSource::COMPONENT_ID,
-                source.set,
-                NpakEntryKind::SpriteAnimation,
-            )
-        });
-    for (entity, component, id, expected) in property.chain(sprite) {
-        let actual = actual_kind(AssetProductRef::primary(id), expected)?;
-        if actual != expected {
-            return Err(SceneError::AnimationAssetKindMismatch {
-                scene_id,
-                entity,
-                component,
-                id,
-                actual,
-                expected,
-            });
-        }
-    }
-    for row in prepared.rows() {
-        for (field, reference, expected) in row.asset_links_3d() {
-            let actual = actual_kind(reference, expected)?;
-            if actual != expected {
-                return Err(SceneError::Scene3dAssetKindMismatch {
-                    scene_id,
-                    entity: row.id(),
-                    field,
-                    reference,
-                    actual,
-                    expected,
-                });
-            }
-        }
-    }
-    Ok(())
-}
-
-type SceneDependencyValidator =
-    Box<dyn Fn(&World, &PreparedScene<'_>) -> Result<(), String> + Send + Sync>;
-
-#[derive(Default, Resource)]
-struct SceneDependencyValidators(Vec<SceneDependencyValidator>);
-
-/// Registers a read-only check for a component's resident dependencies before scene activation.
-/// Plugins can register their checks before or after installing [`ScenePlugin`].
-pub fn register_scene_dependency_validator<T: Component>(
-    app: &mut App,
-    validate: fn(&World, EntityUuid, &T) -> Result<(), String>,
-) -> Result<(), PluginError> {
-    let world = app.world_mut()?;
-    world.init_resource::<SceneDependencyValidators>();
-    world
-        .resource_mut::<SceneDependencyValidators>()
-        .0
-        .push(Box::new(move |world, scene| {
-            scene
-                .component_rows::<T>()
-                .try_for_each(|(entity, component)| validate(world, entity, component))
-        }));
-    Ok(())
 }
 
 pub trait RegisterSceneComponent {
@@ -636,7 +505,12 @@ impl Plugin for ScenePlugin {
                 message: error.to_string(),
             })?;
         let native = Arc::new(native);
+        let dependency_kinds = app
+            .world_mut()?
+            .get_resource_or_init::<SharedDependencyKinds>()
+            .clone();
         let loader = SceneAssetLoader {
+            dependency_kinds,
             codecs: Arc::new(RwLock::new(SceneCodecs {
                 native: Some(Arc::clone(&native)),
                 #[cfg(feature = "cook")]
@@ -660,9 +534,7 @@ impl Plugin for ScenePlugin {
                 message: error.to_string(),
             })?;
         app.register_asset_loader(loader.clone())?
-            .register_asset_loader(PrefabAssetLoader {
-                source: loader.clone(),
-            })?
+            .register_asset_loader(PrefabAssetLoader::new(loader.clone()))?
             .register_asset_loader(nara_asset::tilemap::TileSetLoader)?
             .insert_resource(SceneRegistry { native, loader })?
             .init_resource::<SceneManager>()?;
@@ -686,16 +558,6 @@ impl Plugin for ScenePlugin {
                     |mut messages: ResMut<Messages<SceneEvent>>| messages.update(),
                     |mut messages: ResMut<Messages<SceneTransitionEvent>>| messages.update(),
                 ),
-            )?
-            .add_systems(
-                CoreStage::TaskUpdate,
-                tilemap::resolve_tilemap_assets
-                    .in_set(ResolveTilemapAssets)
-                    .after(SceneUpdateSet),
-            )?
-            .add_systems(
-                CoreStage::FixedUpdate,
-                tilemap::resolve_tilemap_assets.in_set(FixedUpdateSet::Prepare),
             )?;
         Ok(())
     }

@@ -1,8 +1,8 @@
 #![cfg(feature = "cook")]
 
-use bevy_ecs::world::World;
 use nara_asset::{AssetProductRef, NpakEntryKind};
 use nara_core::{EntityUuid, Vec3};
+use nara_ecs::World;
 use nara_reflect::ComponentSchemaCatalog;
 use nara_scene::{
     authoring::SceneDocument,

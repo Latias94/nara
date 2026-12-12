@@ -1,12 +1,12 @@
 use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
 
-use bevy_ecs::{
-    change_detection::{DetectChanges, Ref, Tick},
-    prelude::{Entity, IntoScheduleConfigs, Local, Query, Res, ResMut, Resource},
-};
 use nara_app::{App, CoreStage, Plugin, PluginCategory, PluginDeclaration, PluginError, PluginId};
 use nara_asset::{AssetServer, AssetStates};
 use nara_core::{AssetId, Mat3};
+use nara_ecs::{
+    DetectChanges, Entity, IntoScheduleConfigs, Local, Query, Ref, Res, ResMut, Resource,
+    bevy_ecs::change_detection::Tick,
+};
 
 use crate::{
     SCENE_PLUGIN_ID, SceneInstanceId, SceneLoadProgress, SceneLoadState, SceneManager,

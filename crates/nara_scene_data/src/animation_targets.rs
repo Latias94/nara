@@ -8,7 +8,7 @@ use nara_core::EntityUuid;
 
 /// A scene's shared UUID bindings and the owner whose scope resolves its authored targets.
 #[cfg(feature = "runtime")]
-#[derive(Clone, Debug, bevy_ecs::component::Component)]
+#[derive(Clone, Debug, nara_ecs::Component)]
 pub struct AnimationTargetScope {
     bindings: Arc<AnimationTargetBindings>,
     owner: EntityUuid,

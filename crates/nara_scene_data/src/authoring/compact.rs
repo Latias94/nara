@@ -13,10 +13,10 @@ use nara_reflect::{
 };
 use ron::{error::SpannedError, value::RawValue};
 
-use super::{RawRon, SceneAsset, SceneDocumentError, builtin_component_schemas};
+use super::{RawRon, SceneAssetRecord, SceneDocumentError, builtin_component_schemas};
 use layout::{Layout, Node};
 
-type Assets = BTreeMap<String, SceneAsset>;
+type Assets = BTreeMap<String, SceneAssetRecord>;
 
 pub(super) struct Schemas<'a> {
     builtin: Vec<ComponentSchema>,

@@ -1,9 +1,7 @@
 use std::{borrow::Cow, collections::HashMap, fmt, time::Duration};
 
-use bevy_ecs::{
-    change_detection::DetectChangesMut, entity::Entity, prelude::Resource, world::World,
-};
 use nara_core::{EntityUuid, Vec2};
+use nara_ecs::{DetectChangesMut, Entity, Resource, World};
 use nara_reflect::{ComponentFieldPath, ComponentFieldPathSegment, ComponentTypeId, Schema};
 use nara_scene::{
     components::{Camera2dSource, TilemapSource},

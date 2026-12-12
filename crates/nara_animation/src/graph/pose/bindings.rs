@@ -3,8 +3,8 @@ use std::{
     ops::Bound::{Excluded, Unbounded},
 };
 
-use bevy_ecs::{entity::Entity, world::World};
 use nara_core::{Quat, Vec4};
+use nara_ecs::{Entity, World};
 use nara_reflect::{ComponentFieldPath, ComponentFieldPathSegment, ComponentTypeId, Schema};
 
 use crate::{

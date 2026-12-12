@@ -1,10 +1,10 @@
 use std::collections::BTreeMap;
 
-use bevy_ecs::{change_detection::DetectChangesMut, entity::Entity, world::World};
 use nara_asset::{
     AssetError, AssetHandleId, AssetProductRef, AssetServer, AssetSlotRevision, AssetStates,
     AssetVersion, Assets, LoadState, NpakEntryKind,
 };
+use nara_ecs::{DetectChangesMut, Entity, World};
 
 use super::{AnimationGraph, AnimationGraphError, AnimationGraphPlayer, EvalError, ResolvedGraph};
 use crate::PropertyAnimationClip;
