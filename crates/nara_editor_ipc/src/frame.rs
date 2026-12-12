@@ -6,8 +6,8 @@ use std::{
 use nara_dev_protocol::editor_ipc::{
     EditorControlEnvelope, EditorIpcErrorCode, MAX_EDITOR_IPC_FRAME_BYTES,
 };
-use nara_reflect::runtime_wire::{decode_json, encode_json_to_writer};
 use serde::{Serialize, de::DeserializeOwned};
+use serde_json::{from_slice as decode_json, to_writer as encode_json_to_writer};
 
 use super::{EditorIpcError, FRAME_TIMEOUT, IDLE_TIMEOUT, MAX_FRAME_TIME, Stream, io_error};
 

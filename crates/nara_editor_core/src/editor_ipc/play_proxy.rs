@@ -25,11 +25,11 @@ use nara_dev_protocol::editor_ipc::{
 use nara_reflect::{RuntimeComponentCapability, runtime_wire};
 use serde::Serialize;
 
-use super::EditorIpcError;
 use crate::play::{
     LiveBridgeRejection, LiveCapabilities, LiveRequestError, LiveSampleStamp, LiveScene, PlayError,
     PlayModeSession, PlaySampleRequest, SamplePhase,
 };
+use nara_editor_ipc::EditorIpcError;
 
 #[cfg(test)]
 mod tests;

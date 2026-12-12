@@ -5,7 +5,6 @@ use std::{
 };
 
 use nara_dev_protocol::editor_ipc::{EditorIpcHandshakeAck, ProposalOpWire, SubmitProposalWire};
-use nara_reflect::runtime_wire::decode_json;
 
 use super::*;
 
@@ -86,7 +85,7 @@ fn discovery_is_replaced_atomically_and_old_owner_cannot_remove_it() {
     assert_ne!(first_endpoint.owner_nonce, second.record().owner_nonce);
     let mut old_contents = Vec::new();
     old_file.read_to_end(&mut old_contents).unwrap();
-    let old_info: Discovery = decode_json(&old_contents).unwrap();
+    let old_info: Discovery = serde_json::from_slice(&old_contents).unwrap();
     assert_eq!(old_info.endpoint, first_endpoint);
     drop(old_file);
     drop(first);
@@ -393,6 +392,18 @@ fn rejects_public_unix_permissions_and_symlinked_records() {
     assert_eq!(error.code, EditorIpcErrorCode::AuthFailed);
 }
 
+#[cfg(unix)]
+#[test]
+fn rejects_symlinked_unix_socket_paths_before_connecting() {
+    use std::os::unix::fs::symlink;
+
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("control.sock");
+    symlink("target.sock", &path).unwrap();
+    let error = native::connect_socket(&path, Instant::now() + AUTH_TIMEOUT).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+}
+
 #[test]
 fn maximum_frame_finishes_at_ten_polls_per_second() {
     let mut envelope = EditorControlEnvelope {
@@ -415,15 +426,13 @@ fn maximum_frame_finishes_at_ten_polls_per_second() {
             },
         },
     };
-    let overhead = nara_reflect::runtime_wire::encode_json(&envelope)
-        .unwrap()
-        .len();
+    let overhead = serde_json::to_vec(&envelope).unwrap().len();
     let EditorControlRequest::SubmitProposal { proposal } = &mut envelope.request else {
         unreachable!();
     };
     proposal.summary = Some("a".repeat(MAX_EDITOR_IPC_FRAME_BYTES - overhead));
     proposal.validate_bounds().unwrap();
-    let body = nara_reflect::runtime_wire::encode_json(&envelope).unwrap();
+    let body = serde_json::to_vec(&envelope).unwrap();
     assert_eq!(body.len(), MAX_EDITOR_IPC_FRAME_BYTES);
     let prefix = (body.len() as u32).to_le_bytes();
     let mut input = prefix.as_slice().chain(body.as_slice());

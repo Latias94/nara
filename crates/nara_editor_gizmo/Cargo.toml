@@ -8,6 +8,7 @@ license.workspace = true
 [dependencies]
 bytemuck.workspace = true
 nara_core.workspace = true
+nara_dev_protocol.workspace = true
 nara_render_core = { workspace = true, features = ["wgpu"] }
 wgpu.workspace = true
 

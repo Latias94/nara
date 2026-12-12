@@ -35,9 +35,9 @@ def packages(*arguments, edges="normal,build"):
     return {line.split()[0] for line in tree.splitlines() if line.strip()}
 
 
-def check_dependencies(package, forbidden, *features, edges="normal,build", required=()):
+def check_dependencies(package, forbidden, *features, edges="normal,build", required=(), allowed=()):
     graph = packages("-p", package, *features, edges=edges) - {package}
-    unexpected = sorted(name for name in graph if forbidden.match(name))
+    unexpected = sorted(name for name in graph if forbidden.match(name) and name not in allowed)
     if unexpected:
         raise SystemExit(f"{package} {' '.join(features)} includes forbidden packages: {', '.join(unexpected)}")
     missing = sorted(set(required) - graph)
@@ -55,9 +55,12 @@ def check_core_dependency_boundaries():
         edges="normal,build,dev",
     )
     check_dependencies("nara_scene", re.compile(r"^nara_(?:content|save)$"), *all_configurations)
+    headless_tooling_bans = re.compile(rf"{EDITOR_PACKAGE_PATTERN}|^(?:wgpu|winit)$")
+    for package in ("nara_dev_protocol", "nara_editor_ipc"):
+        check_dependencies(package, headless_tooling_bans, *all_configurations)
     for profile in SHIPPING_PROFILES:
         check_dependencies(
-            "nara", re.compile(r"^(?:tempfile|nara_dev_protocol)$"),
+            "nara", re.compile(r"^(?:tempfile|nara_dev_protocol|nara_editor_ipc)$"),
             "--no-default-features", "--features", profile, "--target", "all",
         )
 
@@ -504,7 +507,10 @@ if __name__ == "__main__":
     check_dependencies("nara_animation", re.compile(r"^(?:wgpu|winit)$"), "--all-features", "--target", "all")
     check_dependencies("nara_scene_data", re.compile(r"^(?:nara_animation|spade|wgpu|winit)$"), "--all-features", "--target", "all")
     check_dependencies("nara_shader_build", re.compile(r"^(?:wgpu|winit|nara_ecs|bevy_ecs)$"), "--all-features")
-    check_dependencies("nara_project", re.compile(rf"{EDITOR_PACKAGE_PATTERN}|^(?:wgpu|winit)$"), "--all-features")
+    check_dependencies(
+        "nara_project", re.compile(rf"{EDITOR_PACKAGE_PATTERN}|^(?:wgpu|winit)$"),
+        "--all-features", allowed=("nara_editor_ipc",),
+    )
     check_dependencies("nara_import_baozi", re.compile(rf"{EDITOR_PACKAGE_PATTERN}|^(?:wgpu|winit)$"))
     check_dependencies(
         "nara_render_data",
@@ -522,7 +528,7 @@ if __name__ == "__main__":
     check_dependencies(
         "nara_editor_core",
         re.compile(rf"{EDITOR_PACKAGE_PATTERN}|(?:wgpu|winit|dockspace)(?:[-_]|$)"),
-        "--all-features",
+        "--all-features", allowed=("nara_editor_ipc",),
     )
     check_dependencies(
         "nara_editor_gizmo",

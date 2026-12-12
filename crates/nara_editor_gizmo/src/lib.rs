@@ -6,10 +6,10 @@ mod pipeline;
 pub(crate) mod shader;
 
 pub use overlay3d::{
-    BoneOverlay3d, ColliderOverlay3d, DepthMode3d, EditorOverlay3dPass, GizmoHighlight3d,
-    GizmoShape3d, GizmoVisual3d, LightOverlay3d, NavMeshOverlay3d, OverlayFrame3d, OverlayGrid3d,
-    OverlayPrimitive3d, OverlayState3d, camera_frustum_3d_primitives, collider_3d_primitives,
-    gizmo_3d_primitives, light_3d_primitives, navmesh_3d_primitives, skeleton_3d_primitives,
+    BoneOverlay3d, ColliderOverlay3d, DepthMode3d, EditorOverlay3dPass, GizmoVisual3d,
+    LightOverlay3d, NavMeshOverlay3d, OverlayFrame3d, OverlayGrid3d, OverlayPrimitive3d,
+    OverlayState3d, camera_frustum_3d_primitives, collider_3d_primitives, gizmo_3d_primitives,
+    light_3d_primitives, navmesh_3d_primitives, skeleton_3d_primitives,
 };
 
 #[cfg(all(test, not(target_family = "wasm")))]

@@ -1,5 +1,5 @@
 use std::{
-    fs::File,
+    fs::OpenOptions,
     io::{self, BufRead as _, BufReader, Read, Write},
     net::{Ipv4Addr, TcpListener, TcpStream},
     path::{Path, PathBuf},
@@ -9,11 +9,12 @@ use std::{
 };
 
 use nara_dev_protocol::editor_ipc::{
-    EDITOR_IPC_PROTOCOL_VERSION, EditorControlEnvelope, EditorControlReply, EditorControlRequest,
-    EditorControlResponse, EditorIpcEndpointRecord, EditorIpcErrorCode, EditorIpcHandshake,
-    EditorIpcHandshakeAck, EditorIpcTransport, MAX_EDITOR_IPC_FRAME_BYTES, PlayEpochFence,
-    PlaySamplePhaseWire, ProposalStateWire, SubmitProposalWire,
+    EditorControlEnvelope, EditorControlReply, EditorControlRequest, EditorControlResponse,
+    EditorIpcEndpointRecord, EditorIpcErrorCode, EditorIpcHandshake, EditorIpcHandshakeAck,
+    EditorIpcTransport, MAX_EDITOR_IPC_FRAME_BYTES, PlayEpochFence, PlaySamplePhaseWire,
+    ProposalStateWire, SubmitProposalWire,
 };
+use nara_editor_ipc::ControlTransport;
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 
@@ -111,37 +112,20 @@ impl Drop for StdioSession {
     }
 }
 
-fn workspace_hash(project: &Path) -> String {
-    let project = project.canonicalize().unwrap();
-    #[cfg(unix)]
-    let digest = {
-        use std::os::unix::ffi::OsStrExt as _;
-        nara_asset::source::content_digest(project.as_os_str().as_bytes())
-    };
-    #[cfg(windows)]
-    let digest = {
-        use std::os::windows::ffi::OsStrExt as _;
-        let native = project
-            .as_os_str()
-            .encode_wide()
-            .flat_map(u16::to_le_bytes)
-            .collect::<Vec<_>>();
-        nara_asset::source::content_digest(&native)
-    };
-    digest.iter().map(|byte| format!("{byte:02x}")).collect()
-}
-
 fn publish(root: &Path, transport: EditorIpcTransport) -> (EditorIpcEndpointRecord, PathBuf) {
+    let host = ControlTransport::bind(root, root, BOOT_EPOCH).unwrap();
     let endpoint = EditorIpcEndpointRecord {
-        protocol_version: EDITOR_IPC_PROTOCOL_VERSION,
-        workspace_hash: workspace_hash(root),
         owner_nonce: NONCE.to_owned(),
-        boot_epoch: BOOT_EPOCH,
         transport,
+        ..host.record().clone()
     };
-    let directory = root.join("nara-editor-control");
-    let record = directory.join(format!("{}.json", endpoint.workspace_hash));
-    let file = private_record(&directory, &record);
+    // Reuse the real discovery file's native permissions while substituting a mock wire peer.
+    let record = host.discovery_path().to_owned();
+    let file = OpenOptions::new()
+        .write(true)
+        .truncate(true)
+        .open(&record)
+        .unwrap();
     serde_json::to_writer(
         file,
         &json!({
@@ -152,134 +136,6 @@ fn publish(root: &Path, transport: EditorIpcTransport) -> (EditorIpcEndpointReco
     )
     .unwrap();
     (endpoint, record)
-}
-
-#[cfg(unix)]
-fn private_record(directory: &Path, record: &Path) -> File {
-    use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
-
-    std::fs::DirBuilder::new()
-        .mode(0o700)
-        .create(directory)
-        .unwrap();
-    std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(record)
-        .unwrap()
-}
-
-#[cfg(windows)]
-fn private_record(directory: &Path, record: &Path) -> File {
-    use std::{
-        mem::size_of_val,
-        os::windows::{
-            ffi::OsStrExt as _,
-            io::{AsRawHandle as _, FromRawHandle as _, OwnedHandle},
-        },
-        ptr,
-    };
-    use windows_sys::Win32::{
-        Foundation::{GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE},
-        Security::{
-            ACL_REVISION, AddAccessAllowedAce, GetTokenInformation, InitializeAcl,
-            InitializeSecurityDescriptor, SE_DACL_PROTECTED, SECURITY_ATTRIBUTES,
-            SECURITY_DESCRIPTOR, SetSecurityDescriptorControl, SetSecurityDescriptorDacl,
-            SetSecurityDescriptorOwner, TOKEN_QUERY, TOKEN_USER, TokenUser,
-        },
-        Storage::FileSystem::{
-            CREATE_NEW, CreateDirectoryW, CreateFileW, FILE_ALL_ACCESS, FILE_ATTRIBUTE_NORMAL,
-        },
-        System::Threading::{GetCurrentProcess, OpenProcessToken},
-    };
-
-    let mut token: HANDLE = ptr::null_mut();
-    // SAFETY: The output pointer is writable and receives the owned process token handle.
-    assert_ne!(
-        unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) },
-        0
-    );
-    // SAFETY: The token handle was successfully returned and is now owned here.
-    let token = unsafe { OwnedHandle::from_raw_handle(token) };
-    let mut storage = [0_usize; 32];
-    let mut length = 0;
-    // SAFETY: Both pointers are valid for their respective sizes and the buffer is aligned.
-    assert_ne!(
-        unsafe {
-            GetTokenInformation(
-                token.as_raw_handle(),
-                TokenUser,
-                storage.as_mut_ptr().cast(),
-                size_of_val(&storage) as u32,
-                &mut length,
-            )
-        },
-        0
-    );
-    // SAFETY: The successful query wrote an aligned TOKEN_USER into storage.
-    let user = unsafe { (*storage.as_ptr().cast::<TOKEN_USER>()).User.Sid };
-    let mut acl = [0_u32; 32];
-    let acl_ptr = acl.as_mut_ptr().cast();
-    let mut descriptor = SECURITY_DESCRIPTOR::default();
-    let descriptor = (&raw mut descriptor).cast();
-    // SAFETY: The descriptor, ACL, and token storage remain valid through both create calls.
-    unsafe {
-        assert_ne!(
-            InitializeAcl(acl_ptr, size_of_val(&acl) as u32, ACL_REVISION),
-            0
-        );
-        assert_ne!(
-            AddAccessAllowedAce(acl_ptr, ACL_REVISION, FILE_ALL_ACCESS, user),
-            0
-        );
-        assert_ne!(InitializeSecurityDescriptor(descriptor, 1), 0);
-        assert_ne!(SetSecurityDescriptorOwner(descriptor, user, 0), 0);
-        assert_ne!(SetSecurityDescriptorDacl(descriptor, 1, acl_ptr, 0), 0);
-        assert_ne!(
-            SetSecurityDescriptorControl(descriptor, SE_DACL_PROTECTED, SE_DACL_PROTECTED),
-            0
-        );
-    }
-    let attributes = SECURITY_ATTRIBUTES {
-        nLength: size_of_val(&SECURITY_ATTRIBUTES::default()) as u32,
-        lpSecurityDescriptor: descriptor,
-        bInheritHandle: 0,
-    };
-    let wide = |path: &Path| {
-        path.as_os_str()
-            .encode_wide()
-            .chain([0])
-            .collect::<Vec<_>>()
-    };
-    // SAFETY: The path is terminated and the security attributes remain live through the call.
-    let created = unsafe { CreateDirectoryW(wide(directory).as_ptr(), &attributes) };
-    assert_ne!(
-        created,
-        0,
-        "create private fixture directory: {}",
-        io::Error::last_os_error()
-    );
-    // SAFETY: The terminated path and security attributes are live; the template is optional.
-    let handle = unsafe {
-        CreateFileW(
-            wide(record).as_ptr(),
-            GENERIC_WRITE,
-            0,
-            &attributes,
-            CREATE_NEW,
-            FILE_ATTRIBUTE_NORMAL,
-            ptr::null_mut(),
-        )
-    };
-    assert_ne!(
-        handle,
-        INVALID_HANDLE_VALUE,
-        "create private fixture record: {}",
-        io::Error::last_os_error()
-    );
-    // SAFETY: The successful creation transferred ownership of this file handle.
-    File::from(unsafe { OwnedHandle::from_raw_handle(handle) })
 }
 
 fn host(root: &Path) -> (TcpListener, EditorIpcEndpointRecord) {

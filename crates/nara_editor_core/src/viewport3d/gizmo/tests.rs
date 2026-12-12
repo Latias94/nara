@@ -1,4 +1,4 @@
-use super::{GizmoHandle3D::*, *};
+use super::{GizmoHandle3d::*, *};
 use crate::viewport3d::PanelSize;
 
 fn camera(position: Vec3, projection: ViewportProjection3D) -> ViewportCamera3D {
@@ -25,8 +25,8 @@ fn projections() -> [ViewportProjection3D; 2] {
     ]
 }
 
-fn gizmo(mode: GizmoMode3D) -> Gizmo3D {
-    Gizmo3D::new(Vec3::ZERO, Quat::IDENTITY, GizmoSpace::World, mode).unwrap()
+fn gizmo(mode: GizmoMode3d) -> Gizmo3d {
+    Gizmo3d::new(Vec3::ZERO, Quat::IDENTITY, GizmoSpace::World, mode).unwrap()
 }
 
 fn panel(camera: ViewportCamera3D, world: Vec3) -> PanelPoint {
@@ -40,15 +40,15 @@ fn assert_vec(actual: Vec3, expected: Vec3) {
     );
 }
 
-fn translation(delta: GizmoDelta3D) -> Vec3 {
-    let GizmoDelta3D::Translation(value) = delta else {
+fn translation(delta: GizmoDelta3d) -> Vec3 {
+    let GizmoDelta3d::Translation(value) = delta else {
         panic!("expected translation, got {delta:?}");
     };
     value
 }
 
-fn scale(delta: GizmoDelta3D) -> Vec3 {
-    let GizmoDelta3D::Scale(value) = delta else {
+fn scale(delta: GizmoDelta3d) -> Vec3 {
+    let GizmoDelta3d::Scale(value) = delta else {
         panic!("expected scale, got {delta:?}");
     };
     value
@@ -58,7 +58,7 @@ fn scale(delta: GizmoDelta3D) -> Vec3 {
 fn world_radius_scales_with_camera_depth_and_respects_pane_bounds() {
     for depth in [2.0, 20.0, 200.0] {
         let camera = camera(Vec3::Z * depth, projections()[0]);
-        let gizmo = gizmo(GizmoMode3D::Translate);
+        let gizmo = gizmo(GizmoMode3d::Translate);
         let radius = gizmo.world_radius(&camera).unwrap();
         let center = panel(camera, Vec3::ZERO).0;
         let right = panel(camera, Vec3::X * radius).0;
@@ -88,7 +88,7 @@ fn captured_plane_drag_accepts_rays_between_the_drag_and_visibility_thresholds()
         Vec3::new(0.0, 10.0 * 12.0_f32.to_radians().tan(), 10.0),
         projections()[0],
     );
-    let tool = gizmo(GizmoMode3D::Translate);
+    let tool = gizmo(GizmoMode3d::Translate);
     let units = camera.world_units_per_pixel(Vec3::ZERO).unwrap();
     let press = panel(camera, (Vec3::X + Vec3::Z) * (28.0 * units));
     let mut drag = tool.begin_drag(&camera, press).unwrap();
@@ -96,7 +96,7 @@ fn captured_plane_drag_accepts_rays_between_the_drag_and_visibility_thresholds()
     let next = panel(camera, Vec3::NEG_Z * 48.0);
     let (_, ray) = camera.panel_ray_f64(next).unwrap();
     assert!((MIN_DRAG_SINE..PLANE_HIDE_COS).contains(&ray[1].abs()));
-    assert!(drag.update(next, GizmoSnap3D::default()).is_some());
+    assert!(drag.update(next, GizmoSnap3d::default()).is_some());
 }
 
 #[test]
@@ -187,18 +187,18 @@ fn overlapping_screen_hits_prefer_closer_depth_before_breaking_exact_ties() {
 
 #[test]
 fn planes_snap_in_their_captured_local_or_view_basis() {
-    let snap = GizmoSnap3D {
-        grid: GridSnap3D::new(0.5),
+    let snap = GizmoSnap3d {
+        grid: GridSnap3d::new(0.5),
         ..Default::default()
     };
     for projection in projections() {
         let camera = camera(Vec3::new(6.0, 5.0, 9.0), projection);
         let rotation = Quat::from_rotation_y(0.25) * Quat::from_rotation_z(0.18);
-        let gizmo = Gizmo3D::new(
+        let gizmo = Gizmo3d::new(
             Vec3::ZERO,
             rotation,
             GizmoSpace::Local,
-            GizmoMode3D::Translate,
+            GizmoMode3d::Translate,
         )
         .unwrap();
         let [x, y, z] = [Vec3::X, Vec3::Y, Vec3::Z].map(|axis| rotation * axis);
@@ -214,11 +214,11 @@ fn planes_snap_in_their_captured_local_or_view_basis() {
                 (u + v) * 0.65
             };
             let press = panel(camera, start);
-            let mut drag = GizmoDrag3D::begin(gizmo, &camera, handle, press).unwrap();
+            let mut drag = GizmoDrag3d::begin(gizmo, &camera, handle, press).unwrap();
             let movement = u * 0.8 - v * 0.3;
             let next = panel(camera, start + movement);
             assert_vec(
-                translation(drag.update(next, GizmoSnap3D::default()).unwrap()),
+                translation(drag.update(next, GizmoSnap3d::default()).unwrap()),
                 movement,
             );
             assert_vec(translation(drag.update(next, snap).unwrap()), u - v * 0.5);
@@ -228,17 +228,17 @@ fn planes_snap_in_their_captured_local_or_view_basis() {
 
 #[test]
 fn all_scale_handles_snap_around_one_and_hold_positive_factors() {
-    let snap = GizmoSnap3D {
-        scale: ScaleSnap3D::new(0.25),
+    let snap = GizmoSnap3d {
+        scale: ScaleSnap3d::new(0.25),
         ..Default::default()
     };
     for projection in projections() {
         let camera = camera(Vec3::new(6.0, 5.0, 9.0), projection);
-        let gizmo = gizmo(GizmoMode3D::Scale);
+        let gizmo = gizmo(GizmoMode3d::Scale);
         let radius = gizmo.world_radius(&camera).unwrap();
         for (handle, axis) in [(ScaleX, Vec3::X), (ScaleY, Vec3::Y), (ScaleZ, Vec3::Z)] {
             let press = panel(camera, radius * axis);
-            let mut drag = GizmoDrag3D::begin(gizmo, &camera, handle, press).unwrap();
+            let mut drag = GizmoDrag3d::begin(gizmo, &camera, handle, press).unwrap();
             let next = panel(camera, radius * 1.36 * axis);
             assert_vec(
                 scale(drag.update(next, snap).unwrap()),
@@ -251,11 +251,11 @@ fn all_scale_handles_snap_around_one_and_hold_positive_factors() {
             );
             assert_eq!(
                 drag.update(press, snap),
-                Some(GizmoDelta3D::Scale(Vec3::ONE))
+                Some(GizmoDelta3d::Scale(Vec3::ONE))
             );
         }
         let press = panel(camera, Vec3::ZERO);
-        let mut drag = GizmoDrag3D::begin(gizmo, &camera, ScaleUniform, press).unwrap();
+        let mut drag = GizmoDrag3d::begin(gizmo, &camera, ScaleUniform, press).unwrap();
         let direction = Vec2::new(1.0, -1.0) * (AXIS_PIXELS * FRAC_1_SQRT_2) as f32;
         let next = PanelPoint(press.0 + direction * 0.36);
         assert_vec(scale(drag.update(next, snap).unwrap()), Vec3::splat(1.25));
@@ -270,7 +270,7 @@ fn all_scale_handles_snap_around_one_and_hold_positive_factors() {
 
 #[test]
 fn scale_snapping_rejects_overflow_and_invalid_ratios() {
-    let snap = ScaleSnap3D::new(0.25);
+    let snap = ScaleSnap3d::new(0.25);
     for ratio in [
         f64::from(f32::MAX) * 2.0,
         f64::INFINITY,

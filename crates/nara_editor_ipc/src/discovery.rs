@@ -10,9 +10,8 @@ use nara_dev_protocol::editor_ipc::{
     EDITOR_IPC_PROTOCOL_VERSION, EditorIpcEndpointRecord, EditorIpcErrorCode, EditorIpcHandshake,
     EditorIpcHandshakeAck,
 };
-use nara_reflect::runtime_wire::{decode_json, encode_json};
-use nara_scene::authoring::document_digest;
 use serde::{Deserialize, Serialize};
+use serde_json::{from_slice as decode_json, to_vec as encode_json};
 
 use super::{EditorIpcError, io_error, native::PrivateDirectory};
 
@@ -35,22 +34,21 @@ pub fn workspace_hash(workspace_root: &Path) -> Result<String, EditorIpcError> {
         ));
     }
     #[cfg(unix)]
-    let bytes = {
+    let digest = {
         use std::os::unix::ffi::OsStrExt as _;
-        canonical.as_os_str().as_bytes()
+        blake3::hash(canonical.as_os_str().as_bytes())
     };
     #[cfg(windows)]
-    let bytes = {
+    let digest = {
         use std::os::windows::ffi::OsStrExt as _;
-        canonical
+        let bytes: Vec<_> = canonical
             .as_os_str()
             .encode_wide()
             .flat_map(u16::to_le_bytes)
-            .collect::<Vec<_>>()
+            .collect();
+        blake3::hash(&bytes)
     };
-    #[cfg(windows)]
-    let bytes = bytes.as_slice();
-    Ok(hex(&document_digest(bytes)))
+    Ok(digest.to_hex().to_string())
 }
 
 /// Computes the discovery path without creating or reading an endpoint record.

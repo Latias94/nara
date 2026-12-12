@@ -13,7 +13,7 @@ use nara_scene::{
 };
 use thiserror::Error;
 
-use super::{GridSnap3D, PanelPoint, ViewportCamera3D, dot, narrow_vec3};
+use super::{GridSnap3d, PanelPoint, ViewportCamera3D, dot, narrow_vec3};
 #[cfg(any(unix, windows))]
 use crate::EditorProject;
 use crate::{EditorCommand, EditorError, EditorSession};
@@ -47,7 +47,7 @@ impl PlacementPreview3D {
         camera: ViewportCamera3D,
         cursor: PanelPoint,
         surface: Option<PlacementSurface3D>,
-        snap: Option<GridSnap3D>,
+        snap: Option<GridSnap3d>,
     ) -> Option<Self> {
         if !camera.contains(cursor) {
             return None;

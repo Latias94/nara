@@ -1,11 +1,10 @@
 use std::f32::consts::FRAC_PI_2;
 
 use nara_core::{Affine3A, AssetId, EntityUuid, Mat3, Mat4, Quat, Vec3};
+use nara_dev_protocol::gizmo::{GizmoMode3d, GizmoSpace};
 use nara_editor_core::{
     EditorDocument, EditorError, EditorRegistry, EditorSession,
-    viewport3d::{
-        Gizmo3D, GizmoDelta3D, GizmoMode3D, GizmoSelection3D, GizmoSpace, GizmoTransformError3D,
-    },
+    viewport3d::{Gizmo3d, GizmoDelta3d, GizmoSelection3d, GizmoTransformError3d},
 };
 use nara_scene::{
     authoring::{PrefabInstance, SceneDocument, SceneEntity, builtin_component_schemas},
@@ -50,8 +49,8 @@ fn authored(session: &EditorSession, serial: u64) -> Option<Transform3d> {
         .unwrap()
 }
 
-fn gizmo(pivot: Vec3, mode: GizmoMode3D) -> Gizmo3D {
-    Gizmo3D::new(pivot, Quat::IDENTITY, GizmoSpace::World, mode).unwrap()
+fn gizmo(pivot: Vec3, mode: GizmoMode3d) -> Gizmo3d {
+    Gizmo3d::new(pivot, Quat::IDENTITY, GizmoSpace::World, mode).unwrap()
 }
 
 fn assert_vec(actual: Vec3, expected: Vec3) {
@@ -96,8 +95,8 @@ fn mixed_hierarchy_world_translation_has_one_undo_and_moves_descendants_once() {
         .selection_mut()
         .replace([id(4), id(5), id(6), id(2)]);
     let before = session.document().scene().clone();
-    let gizmo = gizmo(Vec3::new(2.0, 1.0, -3.0), GizmoMode3D::Translate);
-    let mut gesture = GizmoSelection3D::begin(&mut session, gizmo, |entity| {
+    let gizmo = gizmo(Vec3::new(2.0, 1.0, -3.0), GizmoMode3d::Translate);
+    let mut gesture = GizmoSelection3d::begin(&mut session, gizmo, |entity| {
         assert_eq!(entity, id(1));
         Some(parent.affine())
     })
@@ -107,7 +106,7 @@ fn mixed_hierarchy_world_translation_has_one_undo_and_moves_descendants_once() {
     for movement in [Vec3::X, Vec3::Y * 3.0, Vec3::new(2.0, -3.0, 1.0)] {
         assert!(
             gesture
-                .apply(&mut session, GizmoDelta3D::Translation(movement))
+                .apply(&mut session, GizmoDelta3d::Translation(movement))
                 .unwrap()
         );
         assert!(!session.can_undo());
@@ -147,18 +146,18 @@ fn dropping_the_gizmo_selection_restores_the_preview_before_the_next_drag() {
     let mut session = session([row(1, None, Some(Transform3d::IDENTITY))]);
     session.selection_mut().replace([id(1)]);
     let before = session.document().scene().clone();
-    let gizmo = gizmo(Vec3::ZERO, GizmoMode3D::Translate);
-    let mut drag = GizmoSelection3D::begin(&mut session, gizmo, |_| None)
+    let gizmo = gizmo(Vec3::ZERO, GizmoMode3d::Translate);
+    let mut drag = GizmoSelection3d::begin(&mut session, gizmo, |_| None)
         .unwrap()
         .unwrap();
     assert!(
-        drag.apply(&mut session, GizmoDelta3D::Translation(Vec3::X))
+        drag.apply(&mut session, GizmoDelta3d::Translation(Vec3::X))
             .unwrap()
     );
     assert_ne!(session.preview_scene(), &before);
     drop(drag);
 
-    let next = GizmoSelection3D::begin(&mut session, gizmo, |_| None)
+    let next = GizmoSelection3d::begin(&mut session, gizmo, |_| None)
         .unwrap()
         .unwrap();
     assert_eq!(session.document().scene(), &before);
@@ -180,18 +179,18 @@ fn escape_cancel_and_a_return_to_the_press_restore_exact_component_records() {
         row(3, None, None),
     ]);
     session.selection_mut().replace([id(1), id(2), id(3)]);
-    let gizmo = gizmo(Vec3::ZERO, GizmoMode3D::Translate);
+    let gizmo = gizmo(Vec3::ZERO, GizmoMode3d::Translate);
     let before = session.document().scene().clone();
     for escape in [false, true] {
-        let mut gesture = GizmoSelection3D::begin(&mut session, gizmo, |_| None)
+        let mut gesture = GizmoSelection3d::begin(&mut session, gizmo, |_| None)
             .unwrap()
             .unwrap();
         assert!(
             !gesture
-                .apply(&mut session, GizmoDelta3D::Translation(Vec3::ZERO))
+                .apply(&mut session, GizmoDelta3d::Translation(Vec3::ZERO))
                 .unwrap()
         );
-        let delta = GizmoDelta3D::Translation(Vec3::Z * 2.0);
+        let delta = GizmoDelta3d::Translation(Vec3::Z * 2.0);
         assert!(gesture.apply(&mut session, delta).unwrap());
         assert!(!gesture.apply(&mut session, delta).unwrap());
         assert_ne!(session.document().scene(), &before);
@@ -200,7 +199,7 @@ fn escape_cancel_and_a_return_to_the_press_restore_exact_component_records() {
         } else {
             assert!(
                 gesture
-                    .apply(&mut session, GizmoDelta3D::Translation(Vec3::ZERO))
+                    .apply(&mut session, GizmoDelta3d::Translation(Vec3::ZERO))
                     .unwrap()
             );
             assert!(!gesture.commit(&mut session));
@@ -231,12 +230,12 @@ fn group_rotation_uses_the_shared_pivot_and_preserves_trs_with_a_uniform_parent(
     ]);
     session.selection_mut().replace([id(3), id(2)]);
     let pivot = Vec3::new(4.0, -2.0, -1.0);
-    let gizmo = gizmo(pivot, GizmoMode3D::Rotate);
-    let mut gesture = GizmoSelection3D::begin(&mut session, gizmo, |_| Some(parent.affine()))
+    let gizmo = gizmo(pivot, GizmoMode3d::Rotate);
+    let mut gesture = GizmoSelection3d::begin(&mut session, gizmo, |_| Some(parent.affine()))
         .unwrap()
         .unwrap();
     let rotation = Quat::from_rotation_y(FRAC_PI_2);
-    let delta = GizmoDelta3D::Rotation {
+    let delta = GizmoDelta3d::Rotation {
         axis: Vec3::Y,
         radians: f64::from(FRAC_PI_2),
     };
@@ -270,15 +269,15 @@ fn local_axis_scale_uses_the_captured_world_basis_and_undoes_the_edit() {
     let world = parent.affine() * original.affine();
     let pivot = Vec3::from(world.translation) - parent.rotation * original.rotation * Vec3::X;
     let basis = parent.rotation * original.rotation;
-    let gizmo = Gizmo3D::new(pivot, basis, GizmoSpace::Local, GizmoMode3D::Scale).unwrap();
+    let gizmo = Gizmo3d::new(pivot, basis, GizmoSpace::Local, GizmoMode3d::Scale).unwrap();
     let mut session = session([row(1, None, Some(parent)), row(2, Some(1), Some(original))]);
     session.selection_mut().replace([id(2)]);
-    let mut gesture = GizmoSelection3D::begin(&mut session, gizmo, |_| Some(parent.affine()))
+    let mut gesture = GizmoSelection3d::begin(&mut session, gizmo, |_| Some(parent.affine()))
         .unwrap()
         .unwrap();
     assert!(
         gesture
-            .apply(&mut session, GizmoDelta3D::Scale(Vec3::new(2.0, 1.0, 1.0)))
+            .apply(&mut session, GizmoDelta3d::Scale(Vec3::new(2.0, 1.0, 1.0)))
             .unwrap()
     );
     let edited = authored(&session, 2).unwrap();
@@ -320,15 +319,15 @@ fn nonuniform_parent_shear_keeps_world_position_and_fits_a_signed_local_trs() {
     ]);
     session.selection_mut().replace([id(3)]);
     let pivot = Vec3::new(1.0, -3.0, -5.0);
-    let gizmo = gizmo(pivot, GizmoMode3D::Rotate);
-    let mut gesture = GizmoSelection3D::begin(&mut session, gizmo, |entity| {
+    let gizmo = gizmo(pivot, GizmoMode3d::Rotate);
+    let mut gesture = GizmoSelection3d::begin(&mut session, gizmo, |entity| {
         assert_eq!(entity, id(2));
         Some(parent_world)
     })
     .unwrap()
     .unwrap();
     let rotation = Quat::from_rotation_z(0.55);
-    let delta = GizmoDelta3D::Rotation {
+    let delta = GizmoDelta3d::Rotation {
         axis: Vec3::Z,
         radians: f64::from(0.55_f32),
     };
@@ -375,40 +374,40 @@ fn missing_or_singular_parents_and_invalid_deltas_leave_the_document_unchanged()
         ),
         row(3, None, Some(Transform3d::IDENTITY)),
     ]);
-    let gizmo = gizmo(Vec3::ZERO, GizmoMode3D::Translate);
+    let gizmo = gizmo(Vec3::ZERO, GizmoMode3d::Translate);
     assert!(
-        GizmoSelection3D::begin(&mut session, gizmo, |_| None)
+        GizmoSelection3d::begin(&mut session, gizmo, |_| None)
             .unwrap()
             .is_none()
     );
     session.selection_mut().replace([id(3), id(2)]);
     for parent_world in [None, Some(Affine3A::from_scale(Vec3::Z))] {
         assert!(matches!(
-            GizmoSelection3D::begin(&mut session, gizmo, |_| parent_world),
-            Err(GizmoTransformError3D::InvalidParent(parent)) if parent == id(1)
+            GizmoSelection3d::begin(&mut session, gizmo, |_| parent_world),
+            Err(GizmoTransformError3d::InvalidParent(parent)) if parent == id(1)
         ));
         assert!(!session.gesture_active());
     }
     let before = session.document().scene().clone();
-    let mut gesture = GizmoSelection3D::begin(&mut session, gizmo, |_| Some(Affine3A::IDENTITY))
+    let mut gesture = GizmoSelection3d::begin(&mut session, gizmo, |_| Some(Affine3A::IDENTITY))
         .unwrap()
         .unwrap();
     assert!(matches!(
-        GizmoSelection3D::begin(&mut session, gizmo, |_| Some(Affine3A::IDENTITY)),
-        Err(GizmoTransformError3D::Editor(EditorError::GestureActive))
+        GizmoSelection3d::begin(&mut session, gizmo, |_| Some(Affine3A::IDENTITY)),
+        Err(GizmoTransformError3d::Editor(EditorError::GestureActive))
     ));
     assert!(matches!(
-        gesture.apply(&mut session, GizmoDelta3D::Scale(Vec3::ONE)),
-        Err(GizmoTransformError3D::InvalidDelta)
+        gesture.apply(&mut session, GizmoDelta3d::Scale(Vec3::ONE)),
+        Err(GizmoTransformError3d::InvalidDelta)
     ));
     assert!(matches!(
-        gesture.apply(&mut session, GizmoDelta3D::Translation(Vec3::X * f32::MAX)),
-        Err(GizmoTransformError3D::InvalidTransform(entity)) if entity == id(2)
+        gesture.apply(&mut session, GizmoDelta3d::Translation(Vec3::X * f32::MAX)),
+        Err(GizmoTransformError3d::InvalidTransform(entity)) if entity == id(2)
     ));
     assert_eq!(session.document().scene(), &before);
     assert!(
         gesture
-            .apply(&mut session, GizmoDelta3D::Translation(Vec3::Y))
+            .apply(&mut session, GizmoDelta3d::Translation(Vec3::Y))
             .unwrap()
     );
     assert!(gesture.cancel(&mut session));
@@ -423,8 +422,8 @@ fn scale_edits_reject_overflow_and_preserve_nonzero_authored_axes() {
     };
     let mut session = session([row(1, None, Some(original))]);
     session.selection_mut().replace([id(1)]);
-    let gizmo = gizmo(Vec3::ZERO, GizmoMode3D::Scale);
-    let mut gesture = GizmoSelection3D::begin(&mut session, gizmo, |_| None)
+    let gizmo = gizmo(Vec3::ZERO, GizmoMode3d::Scale);
+    let mut gesture = GizmoSelection3d::begin(&mut session, gizmo, |_| None)
         .unwrap()
         .unwrap();
     for factors in [
@@ -434,14 +433,14 @@ fn scale_edits_reject_overflow_and_preserve_nonzero_authored_axes() {
         Vec3::new(1.0, 1.0, 0.01),
     ] {
         assert!(matches!(
-            gesture.apply(&mut session, GizmoDelta3D::Scale(factors)),
-            Err(GizmoTransformError3D::InvalidTransform(entity)) if entity == id(1)
+            gesture.apply(&mut session, GizmoDelta3d::Scale(factors)),
+            Err(GizmoTransformError3d::InvalidTransform(entity)) if entity == id(1)
         ));
         assert_eq!(authored(&session, 1), Some(original));
     }
     assert!(
         gesture
-            .apply(&mut session, GizmoDelta3D::Scale(Vec3::new(1.0, 2.0, 1.0)))
+            .apply(&mut session, GizmoDelta3d::Scale(Vec3::new(1.0, 2.0, 1.0)))
             .unwrap()
     );
     assert_eq!(
@@ -462,13 +461,13 @@ fn returning_a_prefab_gizmo_to_its_initial_pose_does_not_store_a_redundant_overr
     session.set_prefabs([(prefab_id, prefab)].into()).unwrap();
     session.selection_mut().replace([id(1)]);
     let before = session.document().scene().clone();
-    let gizmo = gizmo(Vec3::ONE, GizmoMode3D::Translate);
-    let mut gesture = GizmoSelection3D::begin(&mut session, gizmo, |_| None)
+    let gizmo = gizmo(Vec3::ONE, GizmoMode3d::Translate);
+    let mut gesture = GizmoSelection3d::begin(&mut session, gizmo, |_| None)
         .unwrap()
         .unwrap();
     assert!(
         gesture
-            .apply(&mut session, GizmoDelta3D::Translation(Vec3::X))
+            .apply(&mut session, GizmoDelta3d::Translation(Vec3::X))
             .unwrap()
     );
     assert_eq!(
@@ -477,7 +476,7 @@ fn returning_a_prefab_gizmo_to_its_initial_pose_does_not_store_a_redundant_overr
     );
     assert!(
         gesture
-            .apply(&mut session, GizmoDelta3D::Translation(Vec3::ZERO))
+            .apply(&mut session, GizmoDelta3d::Translation(Vec3::ZERO))
             .unwrap()
     );
     assert!(!gesture.commit(&mut session));
@@ -507,13 +506,13 @@ fn inherited_child_without_transform_is_rejected_before_opening_a_gesture() {
     let inherited = inherited.id;
     let before = session.document().scene().clone();
     session.selection_mut().replace([id(5), inherited]);
-    let tool = gizmo(Vec3::ZERO, GizmoMode3D::Translate);
-    let result = GizmoSelection3D::begin(&mut session, tool, |_| {
+    let tool = gizmo(Vec3::ZERO, GizmoMode3d::Translate);
+    let result = GizmoSelection3d::begin(&mut session, tool, |_| {
         panic!("inherited child should be rejected before parent lookup")
     });
     assert!(matches!(
         result,
-        Err(GizmoTransformError3D::Editor(
+        Err(GizmoTransformError3d::Editor(
             EditorError::InheritedPrefabChild
         ))
     ));

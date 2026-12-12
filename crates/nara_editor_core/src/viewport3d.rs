@@ -19,12 +19,10 @@ pub use crate::viewport::{PanelPoint, PanelSize};
 pub use drop::commit_project_asset_drop_3d;
 pub use drop::{AssetDropError3D, PlacementPreview3D, PlacementSurface3D, commit_asset_drop_3d};
 pub use gizmo::{
-    AngleSnap3D, Gizmo3D, GizmoDelta3D, GizmoDrag3D, GizmoGeometry3D, GizmoHandle3D,
-    GizmoHandleGeometry3D, GizmoHandleState3D, GizmoMode3D, GizmoShape3D, GizmoSnap3D, GizmoSpace,
-    GridSnap3D, ScaleSnap3D,
+    AngleSnap3d, Gizmo3d, GizmoDelta3d, GizmoDrag3d, GizmoSnap3d, GridSnap3d, ScaleSnap3d,
 };
 pub use picking::{PickCandidate3D, PickHit3D, pick_box_3d, pick_ray_3d};
-pub use transform::{GizmoSelection3D, GizmoTransformError3D};
+pub use transform::{GizmoSelection3d, GizmoTransformError3d};
 
 /// A reverse-Z projection for a pane. Perspective has an infinite far plane.
 #[derive(Debug, Clone, Copy, PartialEq)]

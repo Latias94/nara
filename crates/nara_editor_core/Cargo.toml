@@ -19,6 +19,7 @@ serde.workspace = true
 thiserror.workspace = true
 
 [target.'cfg(any(target_os = "linux", target_os = "macos", windows))'.dependencies]
+nara_editor_ipc.workspace = true
 nara_project = { workspace = true, features = ["workflow"] }
 
 [target.'cfg(any(unix, windows))'.dependencies]

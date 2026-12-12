@@ -8,7 +8,9 @@ use serde::Deserialize;
 
 use super::*;
 use crate::PrefabApplyWorkspace;
-use crate::editor_ipc::{EditorControlClient, EditorControlServer};
+use nara_editor_ipc::EditorControlClient;
+
+use crate::editor_ipc::EditorControlServer;
 use crate::play::{
     FencedWrite, LiveFence, LiveReply, LiveSceneInstanceId, LiveWriteOp, ReliableWriteBatch,
     ReliableWritePayload, UnknownOutcomeReason,

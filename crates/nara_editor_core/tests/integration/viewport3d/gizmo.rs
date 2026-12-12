@@ -1,10 +1,12 @@
 use std::f64::consts::{FRAC_PI_2, PI, TAU};
 
 use nara_core::{Quat, Vec2, Vec3};
+use nara_dev_protocol::gizmo::{
+    GizmoHandle3d::*, GizmoHandleState3d, GizmoMode3d, GizmoShape3d, GizmoSpace,
+};
 use nara_editor_core::viewport3d::{
-    AngleSnap3D, Gizmo3D, GizmoDelta3D, GizmoDrag3D, GizmoHandle3D::*, GizmoHandleState3D,
-    GizmoMode3D, GizmoShape3D, GizmoSnap3D, GizmoSpace, GridSnap3D, PanelPoint, PanelSize,
-    ScaleSnap3D, ViewportCamera3D, ViewportProjection3D,
+    AngleSnap3d, Gizmo3d, GizmoDelta3d, GizmoDrag3d, GizmoSnap3d, GridSnap3d, PanelPoint,
+    PanelSize, ScaleSnap3d, ViewportCamera3D, ViewportProjection3D,
 };
 
 fn camera(position: Vec3, projection: ViewportProjection3D) -> ViewportCamera3D {
@@ -31,8 +33,8 @@ fn projections() -> [ViewportProjection3D; 2] {
     ]
 }
 
-fn gizmo(mode: GizmoMode3D) -> Gizmo3D {
-    Gizmo3D::new(Vec3::ZERO, Quat::IDENTITY, GizmoSpace::World, mode).unwrap()
+fn gizmo(mode: GizmoMode3d) -> Gizmo3d {
+    Gizmo3d::new(Vec3::ZERO, Quat::IDENTITY, GizmoSpace::World, mode).unwrap()
 }
 
 fn panel(camera: ViewportCamera3D, world: Vec3) -> PanelPoint {
@@ -46,15 +48,15 @@ fn assert_vec(actual: Vec3, expected: Vec3) {
     );
 }
 
-fn translation(delta: GizmoDelta3D) -> Vec3 {
-    let GizmoDelta3D::Translation(value) = delta else {
+fn translation(delta: GizmoDelta3d) -> Vec3 {
+    let GizmoDelta3d::Translation(value) = delta else {
         panic!("expected translation, got {delta:?}");
     };
     value
 }
 
-fn angle(delta: GizmoDelta3D, expected_axis: Vec3) -> f64 {
-    let GizmoDelta3D::Rotation { axis, radians } = delta else {
+fn angle(delta: GizmoDelta3d, expected_axis: Vec3) -> f64 {
+    let GizmoDelta3d::Rotation { axis, radians } = delta else {
         panic!("expected rotation, got {delta:?}");
     };
     assert_vec(axis, expected_axis);
@@ -66,9 +68,9 @@ fn geometry_and_hit_testing_share_all_fifteen_handles_and_highlights() {
     for projection in projections() {
         let camera = camera(Vec3::new(6.0, 5.0, 9.0), projection);
         for (mode, expected) in [
-            (GizmoMode3D::Translate, 7),
-            (GizmoMode3D::Rotate, 4),
-            (GizmoMode3D::Scale, 4),
+            (GizmoMode3d::Translate, 7),
+            (GizmoMode3d::Rotate, 4),
+            (GizmoMode3d::Scale, 4),
         ] {
             let gizmo = gizmo(mode);
             let geometry = gizmo.geometry(&camera, None, None).unwrap();
@@ -78,21 +80,21 @@ fn geometry_and_hit_testing_share_all_fifteen_handles_and_highlights() {
             let highlighted = gizmo
                 .geometry(&camera, Some(hovered), Some(active))
                 .unwrap();
-            assert_eq!(highlighted.handles[0].state, GizmoHandleState3D::Hovered);
-            assert_eq!(highlighted.handles[1].state, GizmoHandleState3D::Active);
-            assert_eq!(highlighted.handles[2].state, GizmoHandleState3D::Idle);
+            assert_eq!(highlighted.handles[0].state, GizmoHandleState3d::Hovered);
+            assert_eq!(highlighted.handles[1].state, GizmoHandleState3d::Active);
+            assert_eq!(highlighted.handles[2].state, GizmoHandleState3d::Idle);
             assert_eq!(
                 gizmo
                     .geometry(&camera, Some(active), Some(active))
                     .unwrap()
                     .handles[1]
                     .state,
-                GizmoHandleState3D::Active,
+                GizmoHandleState3d::Active,
             );
             for (item, styled) in geometry.handles.into_iter().zip(highlighted.handles) {
                 assert_eq!(item.shape, styled.shape);
                 let points = match item.shape {
-                    GizmoShape3D::Arrow {
+                    GizmoShape3d::Arrow {
                         origin,
                         direction,
                         length,
@@ -104,9 +106,9 @@ fn geometry_and_hit_testing_share_all_fifteen_handles_and_highlights() {
                             origin + direction * (length - head_length * 0.5),
                         ]
                     }
-                    GizmoShape3D::Quad { corners } => vec![(corners[0] + corners[2]) * 0.5],
-                    GizmoShape3D::Cube { center, .. } => vec![center],
-                    GizmoShape3D::Ring {
+                    GizmoShape3d::Quad { corners } => vec![(corners[0] + corners[2]) * 0.5],
+                    GizmoShape3d::Cube { center, .. } => vec![center],
+                    GizmoShape3d::Ring {
                         center,
                         normal,
                         radius,
@@ -143,8 +145,8 @@ fn center_handle_interior_has_priority_but_its_halo_does_not_steal_axis_shafts()
         let camera = camera(Vec3::Z * 10.0, projection);
         let center = panel(camera, Vec3::ZERO).0;
         for (mode, center_handle, shaft) in [
-            (GizmoMode3D::Translate, TranslateView, TranslateX),
-            (GizmoMode3D::Scale, ScaleUniform, ScaleX),
+            (GizmoMode3d::Translate, TranslateView, TranslateX),
+            (GizmoMode3d::Scale, ScaleUniform, ScaleX),
         ] {
             let tool = gizmo(mode);
             assert_eq!(
@@ -162,7 +164,7 @@ fn center_handle_interior_has_priority_but_its_halo_does_not_steal_axis_shafts()
 #[test]
 fn foreshortened_arrowhead_inside_the_center_halo_is_hittable() {
     let camera = camera(Vec3::new(1.0, 0.0, 10.0), projections()[0]);
-    let tool = gizmo(GizmoMode3D::Translate);
+    let tool = gizmo(GizmoMode3d::Translate);
     let radius = tool.world_radius(&camera).unwrap();
     let press = panel(camera, Vec3::Z * radius * 0.95);
     let offset = (press.0.x - panel(camera, Vec3::ZERO).0.x).abs();
@@ -177,7 +179,7 @@ fn grazing_perspective_handles_are_hidden_before_hit_testing() {
             Vec3::new(6.0, 10.0 * degrees.to_radians().tan(), -8.0),
             projections()[0],
         );
-        let translate = gizmo(GizmoMode3D::Translate);
+        let translate = gizmo(GizmoMode3d::Translate);
         let geometry = translate.geometry(&camera, None, None).unwrap();
         assert!(
             !geometry
@@ -193,7 +195,7 @@ fn grazing_perspective_handles_are_hidden_before_hit_testing() {
             Some(TranslateX)
         );
 
-        let rotate = gizmo(GizmoMode3D::Rotate)
+        let rotate = gizmo(GizmoMode3d::Rotate)
             .geometry(&camera, None, None)
             .unwrap();
         assert_eq!(
@@ -212,7 +214,7 @@ fn perspective_visibility_uses_the_direction_to_an_off_center_pivot() {
         projections()[0],
     )
     .unwrap();
-    let tool = gizmo(GizmoMode3D::Translate);
+    let tool = gizmo(GizmoMode3d::Translate);
     let geometry = tool.geometry(&camera, None, None).unwrap();
     assert_eq!(
         geometry
@@ -251,10 +253,10 @@ fn orthographic_front_side_and_top_only_show_and_pick_the_facing_handles() {
         ),
     ] {
         let camera = camera(direction * 10.0, projections()[1]);
-        let translate = gizmo(GizmoMode3D::Translate);
-        let scale = gizmo(GizmoMode3D::Scale);
-        let rotate = gizmo(GizmoMode3D::Rotate);
-        let handles = |tool: Gizmo3D| {
+        let translate = gizmo(GizmoMode3d::Translate);
+        let scale = gizmo(GizmoMode3d::Scale);
+        let rotate = gizmo(GizmoMode3d::Rotate);
+        let handles = |tool: Gizmo3d| {
             tool.geometry(&camera, None, None)
                 .unwrap()
                 .handles
@@ -303,11 +305,11 @@ fn real_gizmo_drag_can_start_on_a_shaft_crossing_the_near_plane() {
         },
     );
     let rotation = Quat::from_rotation_y(0.6_f32.asin());
-    let tool = Gizmo3D::new(
+    let tool = Gizmo3d::new(
         Vec3::ZERO,
         rotation,
         GizmoSpace::Local,
-        GizmoMode3D::Translate,
+        GizmoMode3d::Translate,
     )
     .unwrap();
     let direction = rotation * Vec3::Z;
@@ -325,13 +327,13 @@ fn real_gizmo_drag_can_start_on_a_shaft_crossing_the_near_plane() {
 
 #[test]
 fn all_axis_drags_use_ray_closest_points_and_snap_relative_to_press() {
-    let snap = GizmoSnap3D {
-        grid: GridSnap3D::new(0.5),
+    let snap = GizmoSnap3d {
+        grid: GridSnap3d::new(0.5),
         ..Default::default()
     };
     for projection in projections() {
         let camera = camera(Vec3::new(6.0, 5.0, 9.0), projection);
-        let world = gizmo(GizmoMode3D::Translate);
+        let world = gizmo(GizmoMode3d::Translate);
         let radius = world.world_radius(&camera).unwrap();
         for (handle, axis) in [
             (TranslateX, Vec3::X),
@@ -339,29 +341,29 @@ fn all_axis_drags_use_ray_closest_points_and_snap_relative_to_press() {
             (TranslateZ, Vec3::Z),
         ] {
             let press = panel(camera, axis * radius);
-            let mut drag = GizmoDrag3D::begin(world, &camera, handle, press).unwrap();
+            let mut drag = GizmoDrag3d::begin(world, &camera, handle, press).unwrap();
             let next = panel(camera, axis * (radius + 0.85));
             assert_vec(
-                translation(drag.update(next, GizmoSnap3D::default()).unwrap()),
+                translation(drag.update(next, GizmoSnap3d::default()).unwrap()),
                 axis * 0.85,
             );
             assert_vec(translation(drag.update(next, snap).unwrap()), axis);
             assert_eq!(
                 drag.update(press, snap),
-                Some(GizmoDelta3D::Translation(Vec3::ZERO))
+                Some(GizmoDelta3d::Translation(Vec3::ZERO))
             );
         }
         let rotation = Quat::from_rotation_y(0.6) * Quat::from_rotation_z(0.5);
-        let local = Gizmo3D::new(
+        let local = Gizmo3d::new(
             Vec3::ZERO,
             rotation,
             GizmoSpace::Local,
-            GizmoMode3D::Translate,
+            GizmoMode3d::Translate,
         )
         .unwrap();
         let axis = rotation * Vec3::X;
         let mut drag =
-            GizmoDrag3D::begin(local, &camera, TranslateX, panel(camera, axis * radius)).unwrap();
+            GizmoDrag3d::begin(local, &camera, TranslateX, panel(camera, axis * radius)).unwrap();
         let mut zoomed = camera;
         zoomed.zoom(2.0).unwrap();
         let next = panel(camera, axis * (radius - 1.3));
@@ -372,13 +374,13 @@ fn all_axis_drags_use_ray_closest_points_and_snap_relative_to_press() {
 
 #[test]
 fn all_rings_rotate_with_signed_angles_and_allow_snapping_to_change_mid_drag() {
-    let snap = GizmoSnap3D {
-        angle: AngleSnap3D::from_degrees(15.0),
+    let snap = GizmoSnap3d {
+        angle: AngleSnap3d::from_degrees(15.0),
         ..Default::default()
     };
     for projection in projections() {
         let camera = camera(Vec3::new(6.0, 5.0, 9.0), projection);
-        let gizmo = gizmo(GizmoMode3D::Rotate);
+        let gizmo = gizmo(GizmoMode3d::Rotate);
         for (handle, axis) in [
             (RotateX, Vec3::X),
             (RotateY, Vec3::Y),
@@ -388,13 +390,13 @@ fn all_rings_rotate_with_signed_angles_and_allow_snapping_to_change_mid_drag() {
             let (u, v) = axis.normalize().any_orthonormal_pair();
             let cursor =
                 |radians: f32| panel(camera, (u * radians.cos() + v * radians.sin()) * 1.5);
-            let mut drag = GizmoDrag3D::begin(gizmo, &camera, handle, cursor(0.0)).unwrap();
+            let mut drag = GizmoDrag3d::begin(gizmo, &camera, handle, cursor(0.0)).unwrap();
             let next = cursor(-21.0_f32.to_radians());
             assert!(
                 (angle(drag.update(next, snap).unwrap(), axis) + 15.0_f64.to_radians()).abs()
                     < 2e-5
             );
-            let unsnapped = drag.update(next, GizmoSnap3D::default()).unwrap();
+            let unsnapped = drag.update(next, GizmoSnap3d::default()).unwrap();
             assert!((angle(unsnapped, axis) + 21.0_f64.to_radians()).abs() < 2e-5);
         }
     }
@@ -403,10 +405,10 @@ fn all_rings_rotate_with_signed_angles_and_allow_snapping_to_change_mid_drag() {
 #[test]
 fn view_rotation_unwraps_a_full_turn_and_recovers_after_crossing_the_pivot() {
     let camera = camera(Vec3::Z * 10.0, projections()[0]);
-    let gizmo = gizmo(GizmoMode3D::Rotate);
+    let gizmo = gizmo(GizmoMode3d::Rotate);
     let start = panel(camera, Vec3::X);
-    let snap = GizmoSnap3D::default();
-    let mut drag = GizmoDrag3D::begin(gizmo, &camera, RotateView, start).unwrap();
+    let snap = GizmoSnap3d::default();
+    let mut drag = GizmoDrag3d::begin(gizmo, &camera, RotateView, start).unwrap();
     for (point, radians) in [
         (Vec3::Y, FRAC_PI_2),
         (-Vec3::X, PI),
@@ -431,16 +433,16 @@ fn view_rotation_unwraps_a_full_turn_and_recovers_after_crossing_the_pivot() {
 #[test]
 fn grazing_rays_and_invalid_samples_preserve_the_previous_delta() {
     let camera = camera(Vec3::new(5.0, 0.0, 10.0), projections()[0]);
-    let translate = gizmo(GizmoMode3D::Translate);
+    let translate = gizmo(GizmoMode3d::Translate);
     let bad = panel(camera, camera.position() - Vec3::Z * 9.0);
-    let snap = GizmoSnap3D::default();
+    let snap = GizmoSnap3d::default();
     for (handle, start, next) in [
         (TranslateZ, Vec3::Z, 2.0 * Vec3::Z),
         (TranslateYZ, Vec3::Y, Vec3::Y + Vec3::Z),
     ] {
         let start = panel(camera, start);
-        let mut drag = GizmoDrag3D::begin(translate, &camera, handle, start).unwrap();
-        assert!(GizmoDrag3D::begin(translate, &camera, handle, bad).is_none());
+        let mut drag = GizmoDrag3d::begin(translate, &camera, handle, start).unwrap();
+        assert!(GizmoDrag3d::begin(translate, &camera, handle, bad).is_none());
         let previous = drag.update(panel(camera, next), snap).unwrap();
         assert_eq!(drag.update(bad, snap), None);
         assert_eq!(
@@ -450,11 +452,11 @@ fn grazing_rays_and_invalid_samples_preserve_the_previous_delta() {
         assert_eq!(drag.delta(), previous);
         assert_eq!(
             drag.update(start, snap),
-            Some(GizmoDelta3D::Translation(Vec3::ZERO))
+            Some(GizmoDelta3d::Translation(Vec3::ZERO))
         );
     }
-    let rotate = gizmo(GizmoMode3D::Rotate);
-    let mut ring = GizmoDrag3D::begin(rotate, &camera, RotateX, panel(camera, Vec3::Y)).unwrap();
+    let rotate = gizmo(GizmoMode3d::Rotate);
+    let mut ring = GizmoDrag3d::begin(rotate, &camera, RotateX, panel(camera, Vec3::Y)).unwrap();
     let previous = ring.update(panel(camera, Vec3::Z), snap).unwrap();
     assert_eq!(ring.update(bad, snap), None);
     assert_eq!(ring.delta(), previous);
@@ -464,53 +466,53 @@ fn grazing_rays_and_invalid_samples_preserve_the_previous_delta() {
 #[test]
 fn grid_snaps_world_points_and_snap_constructors_reject_invalid_steps() {
     for invalid in [-1.0, 0.0, f32::NAN, f32::INFINITY] {
-        assert_eq!(GridSnap3D::new(invalid), None);
-        assert_eq!(AngleSnap3D::from_radians(invalid), None);
-        assert_eq!(AngleSnap3D::from_degrees(invalid), None);
-        assert_eq!(ScaleSnap3D::new(invalid), None);
+        assert_eq!(GridSnap3d::new(invalid), None);
+        assert_eq!(AngleSnap3d::from_radians(invalid), None);
+        assert_eq!(AngleSnap3d::from_degrees(invalid), None);
+        assert_eq!(ScaleSnap3d::new(invalid), None);
     }
-    let grid = GridSnap3D::new(2.0).unwrap();
+    let grid = GridSnap3d::new(2.0).unwrap();
     assert_eq!(
         grid.snap_point(Vec3::new(-5.0, 7.0, 0.8)),
         Some(Vec3::new(-6.0, 8.0, 0.0))
     );
     assert_eq!(grid.snap_point(Vec3::splat(f32::NAN)), None);
-    assert_eq!(AngleSnap3D::from_radians(0.5).unwrap().step_radians(), 0.5);
+    assert_eq!(AngleSnap3d::from_radians(0.5).unwrap().step_radians(), 0.5);
 }
 
 #[test]
 fn invalid_or_unrepresentable_gizmo_geometry_cannot_start_a_drag() {
     assert!(
-        Gizmo3D::new(
+        Gizmo3d::new(
             Vec3::splat(f32::NAN),
             Quat::IDENTITY,
             GizmoSpace::Local,
-            GizmoMode3D::Rotate
+            GizmoMode3d::Rotate
         )
         .is_none()
     );
     assert!(
-        Gizmo3D::new(
+        Gizmo3d::new(
             Vec3::ZERO,
             Quat::from_xyzw(0.0, 0.0, 0.0, 0.0),
             GizmoSpace::Local,
-            GizmoMode3D::Rotate
+            GizmoMode3d::Rotate
         )
         .is_none()
     );
     let camera = camera(Vec3::Z * 10.0, projections()[0]);
-    let hidden = Gizmo3D::new(
+    let hidden = Gizmo3d::new(
         Vec3::Z * 20.0,
         Quat::IDENTITY,
         GizmoSpace::World,
-        GizmoMode3D::Scale,
+        GizmoMode3d::Scale,
     )
     .unwrap();
     let center = panel(camera, Vec3::ZERO);
     assert_eq!(hidden.geometry(&camera, None, None), None);
     assert!(hidden.begin_drag(&camera, center).is_none());
     assert!(
-        GizmoDrag3D::begin(gizmo(GizmoMode3D::Translate), &camera, ScaleUniform, center).is_none()
+        GizmoDrag3d::begin(gizmo(GizmoMode3d::Translate), &camera, ScaleUniform, center).is_none()
     );
 
     let pivot = Vec3::splat(1e20);
@@ -526,6 +528,6 @@ fn invalid_or_unrepresentable_gizmo_geometry_cannot_start_a_drag() {
     )
     .unwrap();
     let unrepresentable =
-        Gizmo3D::new(pivot, Quat::IDENTITY, GizmoSpace::World, GizmoMode3D::Scale).unwrap();
+        Gizmo3d::new(pivot, Quat::IDENTITY, GizmoSpace::World, GizmoMode3d::Scale).unwrap();
     assert_eq!(unrepresentable.geometry(&large, None, None), None);
 }

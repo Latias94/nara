@@ -16,9 +16,10 @@ use nara_dev_protocol::editor_ipc::{
 use nara_editor_core::{
     EditorCommand, EditorDocument, EditorError, EditorRegistry, EditorSession,
     PrefabApplyWorkspace,
-    editor_ipc::{EditorControlClient, EditorControlServer},
+    editor_ipc::EditorControlServer,
     spatial_ai::{PlacementQuery, SpatialQueryProvider, SpatialQueryResult},
 };
+use nara_editor_ipc::EditorControlClient;
 use nara_reflect::{
     ComponentCapability, ComponentFieldId, ComponentFieldSchema, ComponentSchema,
     ComponentSchemaCatalog, ComponentSchemaVersion, ComponentTypeId, ComponentValue,

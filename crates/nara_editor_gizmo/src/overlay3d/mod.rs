@@ -28,7 +28,7 @@ pub use debug::{
     navmesh_3d_primitives, skeleton_3d_primitives,
 };
 use geometry::Vertex;
-pub use gizmo::{GizmoHighlight3d, GizmoShape3d, GizmoVisual3d, gizmo_3d_primitives};
+pub use gizmo::{GizmoVisual3d, gizmo_3d_primitives};
 use pipeline::{PipelineCache, Stage};
 
 /// Visibility of an overlay primitive against the current view's read-only reverse-Z depth.

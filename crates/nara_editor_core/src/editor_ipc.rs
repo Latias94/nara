@@ -5,7 +5,6 @@
 //! decisions use [`PrefabApplyWorkspace::decide_proposal`] in the host process.
 
 mod play_proxy;
-mod transport;
 
 use std::path::Path;
 
@@ -13,41 +12,14 @@ use nara_dev_protocol::editor_ipc::{
     EDITOR_IPC_PROTOCOL_VERSION, EditorControlRequest, EditorControlResponse,
     EditorIpcEndpointRecord, EditorIpcErrorCode, MAX_PROPOSAL_ID_BYTES,
 };
+use nara_editor_ipc::{ControlTransport, EditorIpcError, ReplyPort};
 
-use self::{
-    play_proxy::{PlayFence, PlayProxy, PlayRead},
-    transport::{ControlTransport, ReplyPort},
-};
+use self::play_proxy::{PlayFence, PlayProxy, PlayRead};
 use crate::{
     PrefabApplyWorkspace,
     play::PlayModeSession,
     spatial_ai::{ProposalError, ProposalStatus},
 };
-
-pub use transport::{EditorControlClient, discovery_path, workspace_hash};
-
-#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
-#[error("{message}")]
-pub struct EditorIpcError {
-    pub code: EditorIpcErrorCode,
-    pub message: String,
-}
-
-impl EditorIpcError {
-    pub fn new(code: EditorIpcErrorCode, message: impl Into<String>) -> Self {
-        Self {
-            code,
-            message: message.into(),
-        }
-    }
-
-    fn into_response(self) -> EditorControlResponse {
-        EditorControlResponse::Error {
-            code: self.code,
-            message: self.message,
-        }
-    }
-}
 
 impl From<ProposalError> for EditorIpcError {
     fn from(error: ProposalError) -> Self {

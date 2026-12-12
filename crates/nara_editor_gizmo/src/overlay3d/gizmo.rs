@@ -1,51 +1,15 @@
-use nara_core::{Color, Quat, Vec3};
+use nara_core::Color;
+use nara_dev_protocol::gizmo::{GizmoHandleGeometry3d, GizmoHandleState3d, GizmoShape3d};
 
 use crate::OverlayStroke;
 
 use super::{DepthMode3d, OverlayPrimitive3d};
 
-/// Emphasis supplied by the caller's interaction state for a single handle.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub enum GizmoHighlight3d {
-    #[default]
-    Idle,
-    Hovered,
-    Active,
-}
-
-/// World-space geometry of one interactive handle. The caller provides the same dimensions used
-/// for hit testing and computes world sizes from the current view's world units per pixel.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub enum GizmoShape3d {
-    Arrow {
-        origin: Vec3,
-        direction: Vec3,
-        length: f32,
-        head_length: f32,
-        head_radius: f32,
-    },
-    Quad {
-        corners: [Vec3; 4],
-    },
-    Ring {
-        center: Vec3,
-        normal: Vec3,
-        radius: f32,
-    },
-    Cube {
-        center: Vec3,
-        half_extent: f32,
-        rotation: Quat,
-        /// Origin of the optional axis shaft. The uniform scale handle can omit it.
-        shaft_origin: Option<Vec3>,
-    },
-}
-
+/// A shared interaction handle and the base color supplied by the overlay caller.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct GizmoVisual3d {
-    pub shape: GizmoShape3d,
+    pub geometry: GizmoHandleGeometry3d,
     pub color: Color,
-    pub highlight: GizmoHighlight3d,
 }
 
 /// Styles translate, rotate, and scale geometry as depth-dimmed overlay primitives.
@@ -61,13 +25,13 @@ pub fn gizmo_3d_primitives(
     let depth = DepthMode3d::DepthDimmed {
         occluded_alpha_scale,
     };
-    for handle in handles {
-        let (accent, width, fill_alpha, output) = match handle.highlight {
-            GizmoHighlight3d::Idle => (0.0, 2.0, 0.28, &mut idle),
-            GizmoHighlight3d::Hovered => (0.5, 2.5, 0.44, &mut hovered),
-            GizmoHighlight3d::Active => (0.75, 3.0, 0.60, &mut active),
+    for GizmoVisual3d { geometry, color } in handles {
+        let (accent, width, fill_alpha, output) = match geometry.state {
+            GizmoHandleState3d::Idle => (0.0, 2.0, 0.28, &mut idle),
+            GizmoHandleState3d::Hovered => (0.5, 2.5, 0.44, &mut hovered),
+            GizmoHandleState3d::Active => (0.75, 3.0, 0.60, &mut active),
         };
-        let Color { r, g, b, a } = handle.color;
+        let Color { r, g, b, a } = color;
         let mix = |value, gold| value + (gold - value) * accent;
         let color = Color::rgba(mix(r, 1.0), mix(g, 0.75), mix(b, 0.25), a);
         let fill = Color {
@@ -75,7 +39,7 @@ pub fn gizmo_3d_primitives(
             ..color
         };
         let stroke = OverlayStroke::new(color, width);
-        match handle.shape {
+        match geometry.shape {
             GizmoShape3d::Arrow {
                 origin,
                 direction,
@@ -158,6 +122,9 @@ pub fn gizmo_3d_primitives(
 
 #[cfg(test)]
 mod tests {
+    use nara_core::{Quat, Vec3};
+    use nara_dev_protocol::gizmo::GizmoHandle3d;
+
     use super::*;
 
     #[test]
@@ -169,15 +136,18 @@ mod tests {
             Vec3::new(-1.0, 1.0, 0.0),
         ];
         let handles = [
-            GizmoHighlight3d::Active,
-            GizmoHighlight3d::Idle,
-            GizmoHighlight3d::Hovered,
+            GizmoHandleState3d::Active,
+            GizmoHandleState3d::Idle,
+            GizmoHandleState3d::Hovered,
         ];
         let primitives = gizmo_3d_primitives(
-            handles.map(|highlight| GizmoVisual3d {
-                shape: GizmoShape3d::Quad { corners },
+            handles.map(|state| GizmoVisual3d {
+                geometry: GizmoHandleGeometry3d {
+                    handle: GizmoHandle3d::TranslateView,
+                    state,
+                    shape: GizmoShape3d::Quad { corners },
+                },
                 color: Color::rgb(1.0, 0.0, 0.0),
-                highlight,
             }),
             0.25,
         );
@@ -246,32 +216,35 @@ mod tests {
         let depth = DepthMode3d::DepthDimmed {
             occluded_alpha_scale: 0.25,
         };
-        for (highlight, color, width) in [
-            (GizmoHighlight3d::Idle, Color::WHITE, 2.0),
+        for (state, color, width) in [
+            (GizmoHandleState3d::Idle, Color::WHITE, 2.0),
             (
-                GizmoHighlight3d::Hovered,
+                GizmoHandleState3d::Hovered,
                 Color::rgb(1.0, 0.875, 0.625),
                 2.5,
             ),
             (
-                GizmoHighlight3d::Active,
+                GizmoHandleState3d::Active,
                 Color::rgb(1.0, 0.8125, 0.4375),
                 3.0,
             ),
         ] {
             let primitives = gizmo_3d_primitives(
                 [
-                    arrow,
-                    ring,
-                    cube(Some(origin)),
-                    cube(Some(center - Vec3::Z * 0.25)),
-                    cube(Some(center - Vec3::Z * 0.125)),
-                    cube(None),
+                    (GizmoHandle3d::TranslateX, arrow),
+                    (GizmoHandle3d::RotateY, ring),
+                    (GizmoHandle3d::ScaleZ, cube(Some(origin))),
+                    (GizmoHandle3d::ScaleZ, cube(Some(center - Vec3::Z * 0.25))),
+                    (GizmoHandle3d::ScaleZ, cube(Some(center - Vec3::Z * 0.125))),
+                    (GizmoHandle3d::ScaleUniform, cube(None)),
                 ]
-                .map(|shape| GizmoVisual3d {
-                    shape,
+                .map(|(handle, shape)| GizmoVisual3d {
+                    geometry: GizmoHandleGeometry3d {
+                        handle,
+                        state,
+                        shape,
+                    },
                     color: Color::WHITE,
-                    highlight,
                 }),
                 0.25,
             );

@@ -1,6 +1,7 @@
 use std::{collections::HashSet, f64::consts::TAU};
 
 use nara_core::{Affine3A, EntityUuid, Mat3, Quat, Vec3};
+use nara_dev_protocol::gizmo::GizmoMode3d;
 use nara_reflect::{ComponentCodecError, ComponentSchemaVersion, ComponentTypeId, Schema};
 use nara_scene::{
     authoring::{SceneComponent, SceneComponentError},
@@ -8,11 +9,11 @@ use nara_scene::{
 };
 use thiserror::Error;
 
-use super::{Gizmo3D, GizmoDelta3D, GizmoMode3D};
+use super::{Gizmo3d, GizmoDelta3d};
 use crate::{EditorCommand, EditorError, EditorSession, spatial_ai::GizmoLease};
 
 #[derive(Debug, Error)]
-pub enum GizmoTransformError3D {
+pub enum GizmoTransformError3d {
     #[error(transparent)]
     Component(#[from] SceneComponentError),
     #[error(transparent)]
@@ -25,7 +26,7 @@ pub enum GizmoTransformError3D {
     InvalidTransform(EntityUuid),
 }
 
-impl From<ComponentCodecError> for GizmoTransformError3D {
+impl From<ComponentCodecError> for GizmoTransformError3d {
     fn from(error: ComponentCodecError) -> Self {
         Self::Editor(error.into())
     }
@@ -34,8 +35,8 @@ impl From<ComponentCodecError> for GizmoTransformError3D {
 /// The selection and authored transforms held by one active editor gesture.
 #[derive(Debug)]
 #[must_use = "commit or cancel the selection gesture"]
-pub struct GizmoSelection3D {
-    gizmo: Gizmo3D,
+pub struct GizmoSelection3d {
+    gizmo: Gizmo3d,
     lease: GizmoLease,
     component: ComponentTypeId,
     version: ComponentSchemaVersion,
@@ -50,7 +51,7 @@ struct TransformTarget {
     parent_world: Affine3A,
 }
 
-impl GizmoSelection3D {
+impl GizmoSelection3d {
     /// Starts a gesture on the selected hierarchy roots. Selected descendants follow their
     /// edited ancestor once. `parent_world` looks up the captured world affine of each root's
     /// immediate parent by that parent's UUID, including transform pass-through nodes.
@@ -58,9 +59,9 @@ impl GizmoSelection3D {
     /// An empty selection returns `None` and leaves the session idle.
     pub fn begin(
         session: &mut EditorSession,
-        gizmo: Gizmo3D,
+        gizmo: Gizmo3d,
         parent_world: impl Fn(EntityUuid) -> Option<Affine3A>,
-    ) -> Result<Option<Self>, GizmoTransformError3D> {
+    ) -> Result<Option<Self>, GizmoTransformError3d> {
         session.poll_gizmo_lease();
         if session.gesture_active() {
             return Err(EditorError::GestureActive.into());
@@ -91,13 +92,13 @@ impl GizmoSelection3D {
                 return Err(EditorError::InheritedPrefabChild.into());
             }
             if original.is_some_and(|transform| !finite_transform(transform)) {
-                return Err(GizmoTransformError3D::InvalidTransform(entity));
+                return Err(GizmoTransformError3d::InvalidTransform(entity));
             }
             let parent_world = match row.parent {
                 None => Affine3A::IDENTITY,
                 Some(parent) => parent_world(parent)
                     .filter(|affine| invertible_parent(*affine))
-                    .ok_or(GizmoTransformError3D::InvalidParent(parent))?,
+                    .ok_or(GizmoTransformError3d::InvalidParent(parent))?,
             };
             targets.push(TransformTarget {
                 entity,
@@ -120,7 +121,7 @@ impl GizmoSelection3D {
     }
 
     #[must_use]
-    pub const fn gizmo(&self) -> Gizmo3D {
+    pub const fn gizmo(&self) -> Gizmo3d {
         self.gizmo
     }
 
@@ -133,8 +134,8 @@ impl GizmoSelection3D {
     pub fn apply(
         &mut self,
         session: &mut EditorSession,
-        delta: GizmoDelta3D,
-    ) -> Result<bool, GizmoTransformError3D> {
+        delta: GizmoDelta3d,
+    ) -> Result<bool, GizmoTransformError3d> {
         let owner = self.lease.gesture();
         if !session.owns_gesture(owner) {
             return Err(EditorError::StaleGesture.into());
@@ -199,27 +200,27 @@ impl GizmoSelection3D {
 
     fn for_each_transform(
         &self,
-        delta: GizmoDelta3D,
+        delta: GizmoDelta3d,
         mut visit: impl FnMut(
             &TransformTarget,
             Option<Transform3d>,
-        ) -> Result<(), GizmoTransformError3D>,
-    ) -> Result<(), GizmoTransformError3D> {
+        ) -> Result<(), GizmoTransformError3d>,
+    ) -> Result<(), GizmoTransformError3d> {
         let identity = Mat3::IDENTITY.as_dmat3();
         let mut linear = identity;
         let mut movement = Vec3::ZERO.as_dvec3();
         let mut uniform_scale = Some(1.0_f64);
         match (self.gizmo.mode(), delta) {
-            (GizmoMode3D::Translate, GizmoDelta3D::Translation(offset)) if offset.is_finite() => {
+            (GizmoMode3d::Translate, GizmoDelta3d::Translation(offset)) if offset.is_finite() => {
                 movement = offset.as_dvec3();
             }
-            (GizmoMode3D::Rotate, GizmoDelta3D::Rotation { axis, radians })
+            (GizmoMode3d::Rotate, GizmoDelta3d::Rotation { axis, radians })
                 if radians.is_finite() =>
             {
                 let axis = axis
                     .as_dvec3()
                     .try_normalize()
-                    .ok_or(GizmoTransformError3D::InvalidDelta)?;
+                    .ok_or(GizmoTransformError3d::InvalidDelta)?;
                 let radians = radians % TAU;
                 if radians != 0.0 {
                     let (sin, cos) = radians.sin_cos();
@@ -231,7 +232,7 @@ impl GizmoSelection3D {
                     uniform_scale = None;
                 }
             }
-            (GizmoMode3D::Scale, GizmoDelta3D::Scale(factors))
+            (GizmoMode3d::Scale, GizmoDelta3d::Scale(factors))
                 if factors.is_finite() && factors.cmpgt(Vec3::ZERO).all() =>
             {
                 let factors = factors.as_dvec3();
@@ -247,7 +248,7 @@ impl GizmoSelection3D {
                     uniform_scale = None;
                 }
             }
-            _ => return Err(GizmoTransformError3D::InvalidDelta),
+            _ => return Err(GizmoTransformError3d::InvalidDelta),
         }
         let linear_delta = linear - identity;
         let pivot = self.gizmo.pivot().as_dvec3();
@@ -262,7 +263,7 @@ impl GizmoSelection3D {
                 translation: (local_origin + local_movement).as_vec3(),
                 ..original
             };
-            let invalid = || GizmoTransformError3D::InvalidTransform(target.entity);
+            let invalid = || GizmoTransformError3d::InvalidTransform(target.entity);
             if let Some(factor) = uniform_scale {
                 transform.scale = (original.scale.as_dvec3() * factor).as_vec3();
             } else {

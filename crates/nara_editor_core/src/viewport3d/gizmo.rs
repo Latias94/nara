@@ -1,6 +1,10 @@
 use std::f64::consts::{FRAC_1_SQRT_2, TAU};
 
 use nara_core::{Quat, Vec2, Vec3};
+use nara_dev_protocol::gizmo::{
+    GizmoAxis3d, GizmoGeometry3d, GizmoHandle3d, GizmoHandleGeometry3d, GizmoHandleState3d,
+    GizmoMode3d, GizmoShape3d, GizmoSpace,
+};
 
 use super::{PanelPoint, ViewportCamera3D, ViewportProjection3D, intersect_view_depth};
 
@@ -21,66 +25,11 @@ const RING_HIDE_COS: f64 = 0.08;
 const MIN_DRAG_SINE: f64 = 0.02;
 const MIN_SCALE_FACTOR: f64 = 0.01;
 
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-pub enum GizmoSpace {
-    #[default]
-    World,
-    Local,
-}
-
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-pub enum GizmoMode3D {
-    #[default]
-    Translate,
-    Rotate,
-    Scale,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum GizmoHandle3D {
-    TranslateX,
-    TranslateY,
-    TranslateZ,
-    TranslateXY,
-    TranslateXZ,
-    TranslateYZ,
-    TranslateView,
-    RotateX,
-    RotateY,
-    RotateZ,
-    RotateView,
-    ScaleX,
-    ScaleY,
-    ScaleZ,
-    ScaleUniform,
-}
-
-impl GizmoHandle3D {
-    #[must_use]
-    pub const fn mode(self) -> GizmoMode3D {
-        match self {
-            Self::TranslateX
-            | Self::TranslateY
-            | Self::TranslateZ
-            | Self::TranslateXY
-            | Self::TranslateXZ
-            | Self::TranslateYZ
-            | Self::TranslateView => GizmoMode3D::Translate,
-            Self::RotateX | Self::RotateY | Self::RotateZ | Self::RotateView => GizmoMode3D::Rotate,
-            Self::ScaleX | Self::ScaleY | Self::ScaleZ | Self::ScaleUniform => GizmoMode3D::Scale,
-        }
-    }
-
-    fn is_center(self) -> bool {
-        matches!(self, Self::TranslateView | Self::ScaleUniform)
-    }
-}
-
 /// A positive, finite grid spacing in world units.
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub struct GridSnap3D(f32);
+pub struct GridSnap3d(f32);
 
-impl GridSnap3D {
+impl GridSnap3d {
     #[must_use]
     pub fn new(step: f32) -> Option<Self> {
         (step.is_finite() && step > 0.0).then_some(Self(step))
@@ -108,9 +57,9 @@ impl GridSnap3D {
 
 /// A positive, finite angular step stored in radians.
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub struct AngleSnap3D(f64);
+pub struct AngleSnap3d(f64);
 
-impl AngleSnap3D {
+impl AngleSnap3d {
     #[must_use]
     pub fn from_radians(step: f32) -> Option<Self> {
         (step.is_finite() && step > 0.0).then_some(Self(f64::from(step)))
@@ -129,9 +78,9 @@ impl AngleSnap3D {
 
 /// A positive, finite step between multiplicative scale factors. A step of 0.1 gives 10% steps.
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub struct ScaleSnap3D(f32);
+pub struct ScaleSnap3d(f32);
 
-impl ScaleSnap3D {
+impl ScaleSnap3d {
     #[must_use]
     pub fn new(step: f32) -> Option<Self> {
         (step.is_finite() && step > 0.0).then_some(Self(step))
@@ -144,17 +93,17 @@ impl ScaleSnap3D {
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq)]
-pub struct GizmoSnap3D {
-    pub grid: Option<GridSnap3D>,
-    pub angle: Option<AngleSnap3D>,
-    pub scale: Option<ScaleSnap3D>,
+pub struct GizmoSnap3d {
+    pub grid: Option<GridSnap3d>,
+    pub angle: Option<AngleSnap3d>,
+    pub scale: Option<ScaleSnap3d>,
 }
 
 fn snap_to_step(value: f64, step: f64) -> f64 {
     (value / step).round() * step
 }
 
-fn scale_factor(ratio: f64, snap: Option<ScaleSnap3D>) -> Option<f32> {
+fn scale_factor(ratio: f64, snap: Option<ScaleSnap3d>) -> Option<f32> {
     let ratio = snap.map_or(ratio, |snap| snap_to_step(ratio, f64::from(snap.step())));
     if !ratio.is_finite() {
         return None;
@@ -163,67 +112,20 @@ fn scale_factor(ratio: f64, snap: Option<ScaleSnap3D>) -> Option<f32> {
     factor.is_finite().then_some(factor)
 }
 
-/// World-space handle geometry sized in logical pixels at the pivot. The same shapes drive hits.
-#[derive(Debug, Clone, PartialEq)]
-pub struct GizmoGeometry3D {
-    pub world_radius: f32,
-    pub handles: Vec<GizmoHandleGeometry3D>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct GizmoHandleGeometry3D {
-    pub handle: GizmoHandle3D,
-    pub state: GizmoHandleState3D,
-    pub shape: GizmoShape3D,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum GizmoHandleState3D {
-    Idle,
-    Hovered,
-    Active,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub enum GizmoShape3D {
-    Arrow {
-        origin: Vec3,
-        direction: Vec3,
-        length: f32,
-        head_length: f32,
-        head_radius: f32,
-    },
-    Quad {
-        corners: [Vec3; 4],
-    },
-    Ring {
-        center: Vec3,
-        normal: Vec3,
-        radius: f32,
-    },
-    Cube {
-        center: Vec3,
-        half_extent: f32,
-        rotation: Quat,
-        /// Axis shaft from the pivot to the cube center. The uniform handle has no shaft.
-        shaft_origin: Option<Vec3>,
-    },
-}
-
 /// A world-space pivot and the orthonormal basis of the current tool.
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub struct Gizmo3D {
+pub struct Gizmo3d {
     pivot: Vec3,
     rotation: Quat,
     space: GizmoSpace,
-    mode: GizmoMode3D,
+    mode: GizmoMode3d,
 }
 
-impl Gizmo3D {
+impl Gizmo3d {
     /// In local space `rotation` is the selected frame's orientation in world coordinates.
     /// The caller supplies the pivot in world coordinates in both modes.
     #[must_use]
-    pub fn new(pivot: Vec3, rotation: Quat, space: GizmoSpace, mode: GizmoMode3D) -> Option<Self> {
+    pub fn new(pivot: Vec3, rotation: Quat, space: GizmoSpace, mode: GizmoMode3d) -> Option<Self> {
         if !pivot.is_finite()
             || !rotation.is_finite()
             || rotation.as_dquat().length_squared() == 0.0
@@ -258,7 +160,7 @@ impl Gizmo3D {
     }
 
     #[must_use]
-    pub const fn mode(self) -> GizmoMode3D {
+    pub const fn mode(self) -> GizmoMode3d {
         self.mode
     }
 
@@ -279,10 +181,10 @@ impl Gizmo3D {
     pub fn geometry(
         self,
         camera: &ViewportCamera3D,
-        hovered: Option<GizmoHandle3D>,
-        active: Option<GizmoHandle3D>,
-    ) -> Option<GizmoGeometry3D> {
-        use GizmoHandle3D::*;
+        hovered: Option<GizmoHandle3d>,
+        active: Option<GizmoHandle3d>,
+    ) -> Option<GizmoGeometry3d> {
+        use GizmoHandle3d::*;
 
         let world_radius = self.world_radius(camera)?;
         let units = f64::from(camera.world_units_per_pixel(self.pivot)?);
@@ -293,18 +195,18 @@ impl Gizmo3D {
             |axis: Vec3| axis.as_dvec3().cross(view_direction.into()).length() >= AXIS_HIDE_SIN;
         let facing = |normal: Vec3| normal.as_dvec3().dot(view_direction.into()).abs();
         let mut handles = Vec::with_capacity(match self.mode {
-            GizmoMode3D::Translate => 7,
-            GizmoMode3D::Rotate | GizmoMode3D::Scale => 4,
+            GizmoMode3d::Translate => 7,
+            GizmoMode3d::Rotate | GizmoMode3d::Scale => 4,
         });
         let mut add = |handle, shape| {
             let state = if active == Some(handle) {
-                GizmoHandleState3D::Active
+                GizmoHandleState3d::Active
             } else if hovered == Some(handle) {
-                GizmoHandleState3D::Hovered
+                GizmoHandleState3d::Hovered
             } else {
-                GizmoHandleState3D::Idle
+                GizmoHandleState3d::Idle
             };
-            handles.push(GizmoHandleGeometry3D {
+            handles.push(GizmoHandleGeometry3d {
                 handle,
                 state,
                 shape,
@@ -318,17 +220,17 @@ impl Gizmo3D {
                 [inner, outer],
             ]
             .map(|[s, t]| self.pivot + u * s + v * t);
-            GizmoShape3D::Quad { corners }
+            GizmoShape3d::Quad { corners }
         };
         match self.mode {
-            GizmoMode3D::Translate => {
+            GizmoMode3d::Translate => {
                 for (handle, direction) in [(TranslateX, x), (TranslateY, y), (TranslateZ, z)] {
                     if !axis_visible(direction) {
                         continue;
                     }
                     add(
                         handle,
-                        GizmoShape3D::Arrow {
+                        GizmoShape3d::Arrow {
                             origin: self.pivot,
                             direction,
                             length: world_radius,
@@ -354,12 +256,12 @@ impl Gizmo3D {
                     quad(camera.right(), camera.up(), -half, half),
                 );
             }
-            GizmoMode3D::Rotate => {
+            GizmoMode3d::Rotate => {
                 for (handle, normal) in [(RotateX, x), (RotateY, y), (RotateZ, z)] {
                     if facing(normal) >= RING_HIDE_COS {
                         add(
                             handle,
-                            GizmoShape3D::Ring {
+                            GizmoShape3d::Ring {
                                 center: self.pivot,
                                 normal,
                                 radius: world_radius,
@@ -369,14 +271,14 @@ impl Gizmo3D {
                 }
                 add(
                     RotateView,
-                    GizmoShape3D::Ring {
+                    GizmoShape3d::Ring {
                         center: self.pivot,
                         normal: -camera.forward(),
                         radius: length(VIEW_RING_PIXELS),
                     },
                 );
             }
-            GizmoMode3D::Scale => {
+            GizmoMode3d::Scale => {
                 for (handle, direction) in [
                     (ScaleX, x),
                     (ScaleY, y),
@@ -388,7 +290,7 @@ impl Gizmo3D {
                     }
                     add(
                         handle,
-                        GizmoShape3D::Cube {
+                        GizmoShape3d::Cube {
                             center: self.pivot + direction * world_radius,
                             half_extent: length(HANDLE_HALF_PIXELS),
                             rotation: self.rotation,
@@ -398,7 +300,7 @@ impl Gizmo3D {
                 }
             }
         }
-        Some(GizmoGeometry3D {
+        Some(GizmoGeometry3d {
             world_radius,
             handles,
         })
@@ -407,7 +309,7 @@ impl Gizmo3D {
     /// Acquires a handle only inside the pane. Hits inside a center handle take priority. Other
     /// hits favor the smallest screen distance in half-pixel steps, then the nearer view depth.
     #[must_use]
-    pub fn hit_test(self, camera: &ViewportCamera3D, cursor: PanelPoint) -> Option<GizmoHandle3D> {
+    pub fn hit_test(self, camera: &ViewportCamera3D, cursor: PanelPoint) -> Option<GizmoHandle3d> {
         if !camera.contains(cursor) {
             return None;
         }
@@ -420,7 +322,7 @@ impl Gizmo3D {
                 ViewportProjection3D::Perspective { .. }
             ),
         };
-        let mut best: Option<(GizmoHandle3D, ScreenHit)> = None;
+        let mut best: Option<(GizmoHandle3d, ScreenHit)> = None;
         for item in geometry.handles {
             let Some(hit) = projection.shape(item.shape) else {
                 continue;
@@ -442,12 +344,12 @@ impl Gizmo3D {
     }
 
     #[must_use]
-    pub fn begin_drag(self, camera: &ViewportCamera3D, cursor: PanelPoint) -> Option<GizmoDrag3D> {
-        GizmoDrag3D::begin(self, camera, self.hit_test(camera, cursor)?, cursor)
+    pub fn begin_drag(self, camera: &ViewportCamera3D, cursor: PanelPoint) -> Option<GizmoDrag3d> {
+        GizmoDrag3d::begin(self, camera, self.hit_test(camera, cursor)?, cursor)
     }
 
     fn axes(self) -> [Vec3; 3] {
-        [Vec3::X, Vec3::Y, Vec3::Z].map(|axis| self.rotation * axis)
+        GizmoAxis3d::ALL.map(|axis| self.rotation * axis.unit_vector())
     }
 }
 
@@ -490,10 +392,10 @@ struct HitProjection<'a> {
 }
 
 impl HitProjection<'_> {
-    fn shape(&self, shape: GizmoShape3D) -> Option<ScreenHit> {
+    fn shape(&self, shape: GizmoShape3d) -> Option<ScreenHit> {
         let mut best = None;
         match shape {
-            GizmoShape3D::Arrow {
+            GizmoShape3d::Arrow {
                 origin,
                 direction,
                 length,
@@ -507,12 +409,12 @@ impl HitProjection<'_> {
                     nearer_hit(&mut best, self.triangle([tip, a, b]));
                 });
             }
-            GizmoShape3D::Quad { corners } => {
+            GizmoShape3d::Quad { corners } => {
                 let [a, b, c, d] = corners.map(|point| self.point(point));
                 best = self.triangle([a, b, c]);
                 nearer_hit(&mut best, self.triangle([a, c, d]));
             }
-            GizmoShape3D::Ring {
+            GizmoShape3d::Ring {
                 center,
                 normal,
                 radius,
@@ -521,7 +423,7 @@ impl HitProjection<'_> {
                     nearer_hit(&mut best, self.segment([a, b]));
                 });
             }
-            GizmoShape3D::Cube {
+            GizmoShape3d::Cube {
                 center,
                 half_extent,
                 rotation,
@@ -729,7 +631,7 @@ fn clip_polygon_depth<'a>(
 /// Cumulative change relative to the press. Translation and the rotation axis are world-space.
 /// Scale factors are along the gizmo's captured basis.
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub enum GizmoDelta3D {
+pub enum GizmoDelta3d {
     Translation(Vec3),
     Rotation { axis: Vec3, radians: f64 },
     Scale(Vec3),
@@ -737,22 +639,22 @@ pub enum GizmoDelta3D {
 
 /// A pointer drag using the camera and gizmo frame from the press.
 #[derive(Debug)]
-pub struct GizmoDrag3D {
-    gizmo: Gizmo3D,
+pub struct GizmoDrag3d {
+    gizmo: Gizmo3d,
     camera: ViewportCamera3D,
-    handle: GizmoHandle3D,
+    handle: GizmoHandle3d,
     operation: DragOperation,
-    delta: GizmoDelta3D,
+    delta: GizmoDelta3d,
 }
 
-impl GizmoDrag3D {
-    /// Starts a drag with a previously acquired handle. Use `Gizmo3D::begin_drag` to acquire one
+impl GizmoDrag3d {
+    /// Starts a drag with a previously acquired handle. Use `Gizmo3d::begin_drag` to acquire one
     /// with hit testing. A grazing ray or a rotation press too close to the pivot is rejected.
     #[must_use]
     pub fn begin(
-        gizmo: Gizmo3D,
+        gizmo: Gizmo3d,
         camera: &ViewportCamera3D,
-        handle: GizmoHandle3D,
+        handle: GizmoHandle3d,
         cursor: PanelPoint,
     ) -> Option<Self> {
         if handle.mode() != gizmo.mode() || !camera.contains(cursor) {
@@ -770,25 +672,25 @@ impl GizmoDrag3D {
     }
 
     #[must_use]
-    pub const fn gizmo(&self) -> Gizmo3D {
+    pub const fn gizmo(&self) -> Gizmo3d {
         self.gizmo
     }
 
     #[must_use]
-    pub const fn handle(&self) -> GizmoHandle3D {
+    pub const fn handle(&self) -> GizmoHandle3d {
         self.handle
     }
 
     /// The last valid delta, initially the identity of the captured tool.
     #[must_use]
-    pub const fn delta(&self) -> GizmoDelta3D {
+    pub const fn delta(&self) -> GizmoDelta3d {
         self.delta
     }
 
     /// Samples pane-local pixels, including off-pane positions during capture. Translation snaps
     /// relative to the press along the constraint axes. Rotation keeps its unsnapped accumulated
     /// angle. Scale snaps relative to one and clamps to positive factors of at least 0.01.
-    pub fn update(&mut self, cursor: PanelPoint, snap: GizmoSnap3D) -> Option<GizmoDelta3D> {
+    pub fn update(&mut self, cursor: PanelPoint, snap: GizmoSnap3d) -> Option<GizmoDelta3d> {
         let ray = RelativeRay::new(&self.camera, cursor, self.gizmo.pivot)?;
         let delta = self.operation.sample(cursor, ray, snap)?;
         self.delta = delta;
@@ -826,13 +728,13 @@ enum DragOperation {
 
 impl DragOperation {
     fn begin(
-        gizmo: Gizmo3D,
+        gizmo: Gizmo3d,
         camera: &ViewportCamera3D,
-        handle: GizmoHandle3D,
+        handle: GizmoHandle3d,
         cursor: PanelPoint,
         radius: f32,
     ) -> Option<Self> {
-        use GizmoHandle3D::*;
+        use GizmoHandle3d::*;
 
         let ray = RelativeRay::new(camera, cursor, gizmo.pivot)?;
         let radius = f64::from(radius);
@@ -880,20 +782,20 @@ impl DragOperation {
             RotateY => rotate(y),
             RotateZ => rotate(z),
             RotateView => rotate(-camera.forward()),
-            ScaleX => scale_axis(x, Vec3::X),
-            ScaleY => scale_axis(y, Vec3::Y),
-            ScaleZ => scale_axis(z, Vec3::Z),
+            ScaleX => scale_axis(x, GizmoAxis3d::X.unit_vector()),
+            ScaleY => scale_axis(y, GizmoAxis3d::Y.unit_vector()),
+            ScaleZ => scale_axis(z, GizmoAxis3d::Z.unit_vector()),
             ScaleUniform => Some(Self::ScaleUniform { start: cursor }),
         }
     }
 
-    fn initial_delta(&self) -> GizmoDelta3D {
+    fn initial_delta(&self) -> GizmoDelta3d {
         match *self {
             Self::TranslateAxis { .. } | Self::TranslatePlane { .. } => {
-                GizmoDelta3D::Translation(Vec3::ZERO)
+                GizmoDelta3d::Translation(Vec3::ZERO)
             }
-            Self::Rotate { axis, .. } => GizmoDelta3D::Rotation { axis, radians: 0.0 },
-            Self::ScaleAxis { .. } | Self::ScaleUniform { .. } => GizmoDelta3D::Scale(Vec3::ONE),
+            Self::Rotate { axis, .. } => GizmoDelta3d::Rotation { axis, radians: 0.0 },
+            Self::ScaleAxis { .. } | Self::ScaleUniform { .. } => GizmoDelta3d::Scale(Vec3::ONE),
         }
     }
 
@@ -901,8 +803,8 @@ impl DragOperation {
         &mut self,
         cursor: PanelPoint,
         ray: RelativeRay,
-        snap: GizmoSnap3D,
-    ) -> Option<GizmoDelta3D> {
+        snap: GizmoSnap3d,
+    ) -> Option<GizmoDelta3d> {
         let snap_distance = |distance| {
             snap.grid
                 .map_or(distance, |grid| grid.snap_distance(distance))
@@ -913,7 +815,7 @@ impl DragOperation {
                 let translation = (axis.as_dvec3().normalize() * movement).as_vec3();
                 translation
                     .is_finite()
-                    .then_some(GizmoDelta3D::Translation(translation))
+                    .then_some(GizmoDelta3d::Translation(translation))
             }
             Self::TranslatePlane { u, normal, start } => {
                 let next = ray.plane_offset(*normal)?;
@@ -926,7 +828,7 @@ impl DragOperation {
                 .as_vec3();
                 translation
                     .is_finite()
-                    .then_some(GizmoDelta3D::Translation(translation))
+                    .then_some(GizmoDelta3d::Translation(translation))
             }
             Self::Rotate {
                 axis,
@@ -956,7 +858,7 @@ impl DragOperation {
                 }
                 *radians = total;
                 *previous = Some(next);
-                Some(GizmoDelta3D::Rotation {
+                Some(GizmoDelta3d::Rotation {
                     axis: *axis,
                     radians: angle,
                 })
@@ -971,12 +873,12 @@ impl DragOperation {
                     scale_factor((ray.axis_parameter(*axis)? - *start) / *radius, snap.scale)?;
                 let factors =
                     Vec3::select(affected.cmpne(Vec3::ZERO), Vec3::splat(factor), Vec3::ONE);
-                Some(GizmoDelta3D::Scale(factors))
+                Some(GizmoDelta3d::Scale(factors))
             }
             Self::ScaleUniform { start } => {
                 let [x, y] = (cursor.0.as_dvec2() - start.0.as_dvec2()).to_array();
                 let factor = scale_factor((x - y) * FRAC_1_SQRT_2 / AXIS_PIXELS, snap.scale)?;
-                Some(GizmoDelta3D::Scale(Vec3::splat(factor)))
+                Some(GizmoDelta3d::Scale(Vec3::splat(factor)))
             }
         }
     }

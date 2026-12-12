@@ -2762,6 +2762,7 @@ dependencies = [
  "nara_asset",
  "nara_core",
  "nara_dev_protocol",
+ "nara_editor_ipc",
  "nara_project",
  "nara_reflect",
  "nara_render_data",
@@ -2781,11 +2782,27 @@ dependencies = [
  "naga",
  "nara_app",
  "nara_core",
+ "nara_dev_protocol",
  "nara_ecs",
  "nara_render_core",
  "nara_shader_build",
  "nara_window",
  "wgpu",
+]
+
+[[package]]
+name = "nara_editor_ipc"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "getrandom",
+ "libc",
+ "nara_dev_protocol",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]
@@ -2940,6 +2957,7 @@ dependencies = [
  "nara_core",
  "nara_dev_protocol",
  "nara_ecs",
+ "nara_editor_ipc",
  "nara_import_baozi",
  "nara_input",
  "nara_nav",

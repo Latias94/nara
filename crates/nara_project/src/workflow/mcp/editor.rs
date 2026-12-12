@@ -1,47 +1,25 @@
-//! Editor Control IPC v1 client. A connection is opened only for an editor tool call.
-//!
-//! `NARA_EDITOR_IPC_DIR` points to the runtime directory passed to the editor host. Its
-//! `nara-editor-control` child holds the private `<workspace-hash>.json` discovery record.
-//! Both peers authenticate the endpoint identity and their separate token halves before
-//! exchanging request envelopes. All frames are JSON with a little-endian `u32` length.
-
-mod private;
-mod transport;
+//! Editor Control tools attach to the workspace's authenticated endpoint for each call.
 
 use std::{
     env,
-    fmt::Write as _,
-    io::{self, Read, Write},
     path::{Path, PathBuf},
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use nara_dev_protocol::editor_ipc::{
-    EDITOR_IPC_PROTOCOL_VERSION, EditorControlEnvelope, EditorControlReply, EditorControlRequest,
-    EditorControlResponse, EditorIpcEndpointRecord, EditorIpcErrorCode as Code, EditorIpcHandshake,
-    EditorIpcHandshakeAck, MAX_EDITOR_IPC_FRAME_BYTES, MAX_LIVE_SNAPSHOT_BYTES,
-    MAX_PROPOSAL_ID_BYTES, PlayEpochFence, PlaySamplePhaseWire, SubmitProposalWire,
+    EditorControlEnvelope, EditorControlRequest, EditorControlResponse, EditorIpcErrorCode as Code,
+    MAX_LIVE_SNAPSHOT_BYTES, MAX_PROPOSAL_ID_BYTES, PlayEpochFence, PlaySamplePhaseWire,
+    SubmitProposalWire,
 };
-use serde::{Deserialize, de::DeserializeOwned};
+use nara_editor_ipc::{DiscoveredEndpoint, EditorControlClient, EditorIpcError};
+use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::tools::ToolOutput;
 use crate::workflow::diagnostics::Diagnostic;
-use transport::DeadlineStream;
 
 const DISCOVERY_ENV: &str = "NARA_EDITOR_IPC_DIR";
-const DISCOVERY_BYTES: usize = 4096;
-const AUTH_FRAME_BYTES: usize = 1024;
-const AUTH_TIMEOUT: Duration = Duration::from_secs(2);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
-
-/// One atomic private record, keyed by lowercase BLAKE3-256 of the native canonical path.
-#[derive(Deserialize)]
-struct Discovery {
-    endpoint: EditorIpcEndpointRecord,
-    client_half_token_hex: String,
-    server_half_token_hex: String,
-}
 
 pub(super) fn submit(
     project: &Path,
@@ -63,7 +41,8 @@ pub(super) fn submit(
         args.expected_editor_boot_epoch,
         args.expected_editor_owner_nonce.as_deref(),
         |client| {
-            let reply = client.exchange(
+            let reply = exchange(
+                client,
                 EditorControlRequest::SubmitProposal { proposal },
                 Some(&proposal_id),
             )?;
@@ -93,7 +72,8 @@ pub(super) fn status(
         args.expected_editor_boot_epoch,
         args.expected_editor_owner_nonce.as_deref(),
         |client| {
-            let reply = client.exchange(
+            let reply = exchange(
+                client,
                 EditorControlRequest::GetProposalStatus {
                     proposal_id: proposal_id.clone(),
                 },
@@ -129,7 +109,7 @@ pub(super) fn live(project: &Path, editor_ipc_dir: Option<&Path>, args: LiveArgs
         args.expected_editor_owner_nonce.as_deref(),
         |client| {
             if args.mode == LiveMode::Status {
-                let status = client.exchange(EditorControlRequest::GetPlayStatus, None)?;
+                let status = exchange(client, EditorControlRequest::GetPlayStatus, None)?;
                 let EditorControlResponse::PlayStatus { active, fence } = status else {
                     return Err(Failure::new(
                         Code::InvalidFrame,
@@ -149,7 +129,8 @@ pub(super) fn live(project: &Path, editor_ipc_dir: Option<&Path>, args: LiveArgs
             }
             // The editor applies these preconditions to the same sample it returns. A separate
             // status sample could pick a tick that has already advanced by the time this arrives.
-            let reply = client.exchange(
+            let reply = exchange(
+                client,
                 EditorControlRequest::ReadLiveSnapshot {
                     expected_play_epoch: args.expected_play_epoch,
                     expected_control_gen: args.expected_control_gen,
@@ -256,12 +237,13 @@ fn with_client(
     editor_ipc_dir: Option<&Path>,
     expected_boot_epoch: Option<u64>,
     expected_owner_nonce: Option<&str>,
-    operation: impl FnOnce(&mut Client) -> Result<EditorControlResponse, Failure>,
+    operation: impl FnOnce(&mut EditorControlClient) -> Result<EditorControlResponse, Failure>,
 ) -> ToolOutput {
     let result = (|| {
-        let (directory, discovery) = discover(project, editor_ipc_dir)?;
-        let boot_epoch = discovery.endpoint.boot_epoch;
-        let owner_nonce = discovery.endpoint.owner_nonce.clone();
+        let runtime_dir = runtime_directory(editor_ipc_dir)?;
+        let endpoint = DiscoveredEndpoint::discover(&runtime_dir, project)?;
+        let boot_epoch = endpoint.record().boot_epoch;
+        let owner_nonce = endpoint.record().owner_nonce.clone();
         if expected_boot_epoch.is_some_and(|expected| expected != boot_epoch)
             || expected_owner_nonce.is_some_and(|expected| expected != owner_nonce)
         {
@@ -270,7 +252,7 @@ fn with_client(
                     .with_identity(boot_epoch, &owner_nonce),
             );
         }
-        let mut client = Client::connect(&directory, discovery)?;
+        let mut client = endpoint.connect()?;
         let response = operation(&mut client)
             .map_err(|error| error.with_identity(boot_epoch, &owner_nonce))?;
         let mut result = ToolOutput::report(&response, &[]);
@@ -281,10 +263,7 @@ fn with_client(
     result.unwrap_or_else(Failure::into_output)
 }
 
-fn discover(
-    project: &Path,
-    editor_ipc_dir: Option<&Path>,
-) -> Result<(PathBuf, Discovery), Failure> {
+fn runtime_directory(editor_ipc_dir: Option<&Path>) -> Result<PathBuf, Failure> {
     let root = editor_ipc_dir
         .map(Path::to_path_buf)
         .or_else(|| env::var_os(DISCOVERY_ENV).map(PathBuf::from))
@@ -300,235 +279,39 @@ fn discover(
             format!("{DISCOVERY_ENV} must be an absolute runtime directory"),
         ));
     }
-    let directory = root
-        .canonicalize()
-        .map_err(|_| {
-            Failure::new(
-                Code::NotFound,
-                "Could not resolve the editor's runtime directory",
-            )
-        })?
-        .join("nara-editor-control");
-    let canonical = project.canonicalize().map_err(|_| {
-        Failure::new(
-            Code::NotFound,
-            "Could not resolve the editor's project directory",
-        )
-    })?;
-    if !canonical.is_dir() {
-        return Err(Failure::new(
-            Code::InvalidRequest,
-            "The editor workspace must be a directory",
-        ));
-    }
-    #[cfg(unix)]
-    let bytes = {
-        use std::os::unix::ffi::OsStrExt as _;
-        canonical.as_os_str().as_bytes()
+    Ok(root)
+}
+
+fn exchange(
+    client: &mut EditorControlClient,
+    request: EditorControlRequest,
+    submitted_proposal: Option<&str>,
+) -> Result<EditorControlResponse, Failure> {
+    let envelope = EditorControlEnvelope {
+        request_id: 1,
+        request,
     };
-    #[cfg(windows)]
-    let bytes = {
-        use std::os::windows::ffi::OsStrExt as _;
-        canonical
-            .as_os_str()
-            .encode_wide()
-            .flat_map(u16::to_le_bytes)
-            .collect::<Vec<_>>()
-    };
-    let mut workspace_hash = String::with_capacity(64);
-    #[cfg(unix)]
-    let digest = nara_asset::source::content_digest(bytes);
-    #[cfg(windows)]
-    let digest = nara_asset::source::content_digest(&bytes);
-    for byte in digest {
-        let _ = write!(workspace_hash, "{byte:02x}");
-    }
-    let file =
-        private::open(&directory, &format!("{workspace_hash}.json")).map_err(
-            |error| match error.kind() {
-                io::ErrorKind::NotFound => Failure::new(
-                    Code::NotFound,
-                    "No editor endpoint was found for this workspace",
-                ),
-                _ => Failure::new(
-                    Code::AuthFailed,
-                    "The editor endpoint directory and record must be private to the current user",
-                ),
-            },
-        )?;
-    let mut bytes = Vec::new();
-    file.take((DISCOVERY_BYTES + 1) as u64)
-        .read_to_end(&mut bytes)
-        .map_err(|_| Failure::new(Code::Internal, "Could not read the editor endpoint record"))?;
-    if bytes.len() > DISCOVERY_BYTES {
-        return Err(Failure::new(
-            Code::PayloadTooLarge,
-            "Editor endpoint record is too large",
-        ));
-    }
-    let discovery: Discovery = serde_json::from_slice(&bytes)
-        .map_err(|_| Failure::new(Code::InvalidFrame, "Invalid editor endpoint record"))?;
-    if discovery.endpoint.protocol_version != EDITOR_IPC_PROTOCOL_VERSION {
-        return Err(Failure::new(
-            Code::ProtocolMismatch,
-            "Unsupported editor IPC protocol version",
-        ));
-    }
-    if discovery.endpoint.workspace_hash != workspace_hash
-        || !valid_token(&discovery.endpoint.owner_nonce)
-        || !valid_token(&discovery.client_half_token_hex)
-        || !valid_token(&discovery.server_half_token_hex)
-        || equal_token(
-            &discovery.client_half_token_hex,
-            &discovery.server_half_token_hex,
-        )
-    {
-        return Err(Failure::new(
-            Code::AuthFailed,
-            "Invalid editor endpoint identity or credentials",
-        ));
-    }
-    Ok((directory, discovery))
-}
-
-fn valid_token(token: &str) -> bool {
-    token.len() == 32
-        && token
-            .bytes()
-            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
-}
-
-fn equal_token(left: &str, right: &str) -> bool {
-    left.len() == right.len()
-        && left
-            .bytes()
-            .zip(right.bytes())
-            .fold(0, |difference, (left, right)| {
-                std::hint::black_box(difference | (left ^ right))
-            })
-            == 0
-}
-
-struct Client {
-    stream: DeadlineStream,
-    request_id: u64,
-}
-
-impl Client {
-    fn connect(directory: &Path, discovery: Discovery) -> Result<Self, Failure> {
-        let mut stream = DeadlineStream::connect(directory, &discovery.endpoint, AUTH_TIMEOUT)
-            .map_err(|error| match error.kind() {
-                io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock => {
-                    Failure::new(Code::NotFound, "The editor IPC connection deadline expired")
-                        .timed_out()
-                }
-                io::ErrorKind::InvalidInput => Failure::new(
-                    Code::InvalidRequest,
-                    "Unsupported local editor endpoint transport",
-                ),
-                io::ErrorKind::PermissionDenied => Failure::new(
-                    Code::AuthFailed,
-                    "The editor socket is outside the private endpoint or belongs to another user",
-                ),
-                _ => Failure::new(
-                    Code::NotFound,
-                    "Could not connect to the local editor endpoint",
-                ),
-            })?;
-        let EditorIpcEndpointRecord {
-            protocol_version,
-            workspace_hash,
-            owner_nonce,
-            boot_epoch,
-            ..
-        } = discovery.endpoint;
-        let hello = EditorIpcHandshake {
-            protocol_version,
-            workspace_hash,
-            owner_nonce,
-            boot_epoch,
-            half_token_hex: discovery.client_half_token_hex,
-        };
-        let body = encode_frame(&hello, AUTH_FRAME_BYTES)?;
-        write_frame(&mut stream, &body)
-            .map_err(|_| Failure::new(Code::AuthFailed, "Could not send editor IPC handshake"))?;
-        let ack: EditorIpcHandshakeAck =
-            read_frame(&mut stream, AUTH_FRAME_BYTES).map_err(|_| {
-                Failure::new(
-                    Code::AuthFailed,
-                    "The editor did not return a valid handshake",
-                )
-            })?;
-        if ack.protocol_version != hello.protocol_version {
-            return Err(Failure::new(
-                Code::ProtocolMismatch,
-                "Editor handshake protocol version differs",
-            ));
-        }
-        if ack.workspace_hash != hello.workspace_hash
-            || ack.owner_nonce != hello.owner_nonce
-            || ack.boot_epoch != hello.boot_epoch
-            || !equal_token(&ack.half_token_hex, &discovery.server_half_token_hex)
-        {
-            return Err(Failure::new(
-                Code::AuthFailed,
-                "Editor handshake identity or credentials differ",
-            ));
-        }
-        Ok(Self {
-            stream,
-            request_id: 0,
-        })
-    }
-
-    fn exchange(
-        &mut self,
-        request: EditorControlRequest,
-        submitted_proposal: Option<&str>,
-    ) -> Result<EditorControlResponse, Failure> {
-        self.request_id += 1;
-        let envelope = EditorControlEnvelope {
-            request_id: self.request_id,
-            request,
-        };
-        let body = encode_frame(&envelope, MAX_EDITOR_IPC_FRAME_BYTES)?;
-        self.stream.set_deadline(Instant::now() + REQUEST_TIMEOUT);
-        let response = write_frame(&mut self.stream, &body).and_then(|()| {
-            read_frame::<EditorControlReply>(&mut self.stream, MAX_EDITOR_IPC_FRAME_BYTES)
-        });
-        let frame_error = |code, message| {
-            submitted_proposal.map_or_else(|| Failure::new(code, message), unknown_outcome)
-        };
-        let reply = response.map_err(|error| match error.kind() {
-            io::ErrorKind::FileTooLarge => frame_error(
-                Code::PayloadTooLarge,
-                "Editor reply exceeds the frame limit",
-            ),
-            io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock => {
-                frame_error(Code::Internal, "The editor reply deadline expired").timed_out()
+    let reply = client
+        .request_with_timeout(envelope, REQUEST_TIMEOUT)
+        .map_err(|error| {
+            if let (Code::UnknownOutcome, Some(id)) = (error.code, submitted_proposal) {
+                let mut failure = unknown_outcome(id);
+                failure.timed_out = error.is_timeout();
+                failure
+            } else {
+                error.into()
             }
-            _ => frame_error(
-                Code::InvalidFrame,
-                "The editor did not return a complete valid reply",
-            ),
         })?;
-        if reply.request_id != self.request_id {
-            return Err(frame_error(
-                Code::InvalidFrame,
-                "Editor reply request ID differs",
-            ));
+    match reply.response {
+        EditorControlResponse::Error { code, message } => {
+            let failure = if let (Code::UnknownOutcome, Some(id)) = (code, submitted_proposal) {
+                unknown_outcome(id)
+            } else {
+                Failure::new(code, "Editor rejected the control request")
+            };
+            Err(failure.with_message(message))
         }
-        match reply.response {
-            EditorControlResponse::Error { code, message } => {
-                let failure = if let (Code::UnknownOutcome, Some(id)) = (code, submitted_proposal) {
-                    unknown_outcome(id)
-                } else {
-                    Failure::new(code, "Editor rejected the control request")
-                };
-                Err(failure.with_message(message))
-            }
-            response => Ok(response),
-        }
+        response => Ok(response),
     }
 }
 
@@ -538,62 +321,6 @@ fn unknown_outcome(proposal_id: &str) -> Failure {
         "The editor did not confirm proposal submission",
     )
     .with_receipt(proposal_id)
-}
-
-fn write_frame(stream: &mut impl Write, body: &[u8]) -> io::Result<()> {
-    stream.write_all(&(body.len() as u32).to_le_bytes())?;
-    stream.write_all(body)
-}
-
-fn encode_frame(value: &impl serde::Serialize, limit: usize) -> Result<Vec<u8>, Failure> {
-    let mut frame = FrameBody {
-        bytes: Vec::new(),
-        limit,
-    };
-    serde_json::to_writer(&mut frame, value).map_err(|error| {
-        if error.io_error_kind() == Some(io::ErrorKind::FileTooLarge) {
-            Failure::new(
-                Code::PayloadTooLarge,
-                "Editor request exceeds the frame limit",
-            )
-        } else {
-            Failure::new(Code::InvalidRequest, "Could not encode editor IPC request")
-        }
-    })?;
-    Ok(frame.bytes)
-}
-
-struct FrameBody {
-    bytes: Vec<u8>,
-    limit: usize,
-}
-
-impl Write for FrameBody {
-    fn write(&mut self, input: &[u8]) -> io::Result<usize> {
-        if input.len() > self.limit - self.bytes.len() {
-            return Err(io::ErrorKind::FileTooLarge.into());
-        }
-        self.bytes.write(input)
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
-}
-
-fn read_frame<T: DeserializeOwned>(stream: &mut impl Read, limit: usize) -> io::Result<T> {
-    let mut header = [0; 4];
-    stream.read_exact(&mut header)?;
-    let len = u32::from_le_bytes(header) as usize;
-    if len > limit {
-        return Err(io::ErrorKind::FileTooLarge.into());
-    }
-    if len == 0 {
-        return Err(io::ErrorKind::InvalidData.into());
-    }
-    let mut body = vec![0; len];
-    stream.read_exact(&mut body)?;
-    serde_json::from_slice(&body).map_err(io::Error::other)
 }
 
 struct Failure {
@@ -613,11 +340,6 @@ impl Failure {
             identity: None,
             timed_out: false,
         }
-    }
-
-    fn timed_out(mut self) -> Self {
-        self.timed_out = true;
-        self
     }
 
     fn with_message(mut self, message: String) -> Self {
@@ -670,5 +392,14 @@ impl Failure {
             output.value["editor_owner_nonce"] = json!(nonce);
         }
         output
+    }
+}
+
+impl From<EditorIpcError> for Failure {
+    fn from(error: EditorIpcError) -> Self {
+        let timed_out = error.is_timeout() && error.code != Code::AuthFailed;
+        let mut failure = Self::new(error.code, error.message);
+        failure.timed_out = timed_out;
+        failure
     }
 }

@@ -1,5 +1,4 @@
 use std::{
-    ffi::c_void,
     fs::{self, File},
     io,
     os::windows::{
@@ -7,130 +6,49 @@ use std::{
         fs::MetadataExt as _,
         io::{AsRawHandle as _, FromRawHandle as _, OwnedHandle},
     },
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf, Prefix},
     ptr::{null, null_mut},
 };
 
-const GENERIC_READ: u32 = 0x8000_0000;
-const GENERIC_WRITE: u32 = 0x4000_0000;
-const READ_CONTROL: u32 = 0x0002_0000;
-const FILE_READ_ATTRIBUTES: u32 = 0x80;
-const FILE_ALL_ACCESS: u32 = 0x001f_01ff;
-const FILE_SHARE_READ: u32 = 1;
-const FILE_SHARE_WRITE: u32 = 2;
-const FILE_SHARE_DELETE: u32 = 4;
-const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
-const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
-const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
-const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
-const CREATE_NEW: u32 = 1;
-const OPEN_EXISTING: u32 = 3;
-const TOKEN_QUERY: u32 = 8;
-const TOKEN_USER: u32 = 1;
-const SE_FILE_OBJECT: u32 = 1;
-const OWNER_SECURITY_INFORMATION: u32 = 1;
-const DACL_SECURITY_INFORMATION: u32 = 4;
-const SE_DACL_PROTECTED: u16 = 0x1000;
+use windows_sys::Win32::{
+    Foundation::{GENERIC_READ, GENERIC_WRITE, INVALID_HANDLE_VALUE, LocalFree},
+    Security::{
+        ACCESS_ALLOWED_ACE, ACE_HEADER,
+        Authorization::{
+            ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
+            GetSecurityInfo, SDDL_REVISION_1, SE_FILE_OBJECT,
+        },
+        DACL_SECURITY_INFORMATION, GetAce, GetSecurityDescriptorControl, GetTokenInformation,
+        OWNER_SECURITY_INFORMATION, PSID, SE_DACL_PROTECTED, SECURITY_ATTRIBUTES, TOKEN_QUERY,
+        TOKEN_USER, TokenUser,
+    },
+    Storage::FileSystem::{
+        CREATE_NEW, CreateDirectoryW, CreateFileW, FILE_ALL_ACCESS, FILE_ATTRIBUTE_DIRECTORY,
+        FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+        FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, GetDriveTypeW,
+        OPEN_EXISTING, READ_CONTROL,
+    },
+    System::Threading::{GetCurrentProcess, OpenProcessToken},
+};
+
 const ACCESS_ALLOWED_ACE_TYPE: u8 = 0;
-const SDDL_REVISION_1: u32 = 1;
-const BCRYPT_USE_SYSTEM_PREFERRED_RNG: u32 = 2;
+const DRIVE_FIXED: u32 = 3;
+const DRIVE_RAMDISK: u32 = 6;
 
-#[repr(C)]
-struct SecurityAttributes {
-    len: u32,
-    descriptor: *mut c_void,
-    inherit_handle: i32,
-}
-
-#[repr(C)]
-struct Acl {
-    revision: u8,
-    reserved: u8,
-    bytes: u16,
-    ace_count: u16,
-    reserved2: u16,
-}
-
-#[repr(C)]
-struct AccessAllowedAce {
-    kind: u8,
-    flags: u8,
-    bytes: u16,
-    mask: u32,
-    sid_start: u32,
-}
-
-#[link(name = "kernel32")]
-unsafe extern "system" {
-    fn GetCurrentProcess() -> *mut c_void;
-    fn LocalFree(memory: *mut c_void) -> *mut c_void;
-    fn CreateDirectoryW(path: *const u16, attributes: *const SecurityAttributes) -> i32;
-    fn CreateFileW(
-        path: *const u16,
-        access: u32,
-        share: u32,
-        attributes: *const SecurityAttributes,
-        disposition: u32,
-        flags: u32,
-        template: *mut c_void,
-    ) -> *mut c_void;
-}
-
-#[link(name = "advapi32")]
-unsafe extern "system" {
-    fn OpenProcessToken(process: *mut c_void, access: u32, token: *mut *mut c_void) -> i32;
-    fn GetTokenInformation(
-        token: *mut c_void,
-        class: u32,
-        information: *mut c_void,
-        capacity: u32,
-        length: *mut u32,
-    ) -> i32;
-    fn ConvertSidToStringSidW(sid: *const c_void, string_sid: *mut *mut u16) -> i32;
-    fn ConvertStringSecurityDescriptorToSecurityDescriptorW(
-        text: *const u16,
-        revision: u32,
-        descriptor: *mut *mut c_void,
-        length: *mut u32,
-    ) -> i32;
-    fn GetSecurityInfo(
-        handle: *mut c_void,
-        object_type: u32,
-        information: u32,
-        owner: *mut *mut c_void,
-        group: *mut *mut c_void,
-        dacl: *mut *mut Acl,
-        sacl: *mut *mut Acl,
-        descriptor: *mut *mut c_void,
-    ) -> u32;
-    fn GetSecurityDescriptorControl(
-        descriptor: *mut c_void,
-        control: *mut u16,
-        revision: *mut u32,
-    ) -> i32;
-    fn GetAce(acl: *const Acl, index: u32, ace: *mut *mut c_void) -> i32;
-}
-
-#[link(name = "bcrypt")]
-unsafe extern "system" {
-    fn BCryptGenRandom(algorithm: *mut c_void, output: *mut u8, length: u32, flags: u32) -> i32;
-}
-
-pub(super) fn fill_random(output: &mut [u8]) -> io::Result<()> {
-    let length = u32::try_from(output.len()).map_err(io::Error::other)?;
-    // SAFETY: The writable output has `length` bytes. This flag requires a null algorithm.
-    let status = unsafe {
-        BCryptGenRandom(
-            null_mut(),
-            output.as_mut_ptr(),
-            length,
-            BCRYPT_USE_SYSTEM_PREFERRED_RNG,
-        )
+fn verify_local_volume(path: &Path) -> io::Result<()> {
+    let Some(Component::Prefix(prefix)) = path.components().next() else {
+        return Err(io::ErrorKind::InvalidInput.into());
     };
-    if status < 0 {
-        return Err(io::Error::other(format!(
-            "BCryptGenRandom failed ({status:#x})"
-        )));
+    let (Prefix::Disk(drive) | Prefix::VerbatimDisk(drive)) = prefix.kind() else {
+        return Err(io::ErrorKind::InvalidInput.into());
+    };
+    let root = [u16::from(drive), u16::from(b':'), u16::from(b'\\'), 0];
+    // SAFETY: The drive root is NUL-terminated and live throughout the call.
+    if !matches!(
+        unsafe { GetDriveTypeW(root.as_ptr()) },
+        DRIVE_FIXED | DRIVE_RAMDISK
+    ) {
+        return Err(io::ErrorKind::PermissionDenied.into());
     }
     Ok(())
 }
@@ -144,6 +62,7 @@ pub(super) struct PrivateDirectory {
 
 impl PrivateDirectory {
     pub(super) fn open(path: PathBuf, create: bool) -> io::Result<Self> {
+        verify_local_volume(&path)?;
         let owner_sid = current_user_sid()?;
         let wide = wide_path(&path)?;
         if create {
@@ -218,7 +137,7 @@ fn open_handle(
     path: &[u16],
     access: u32,
     share: u32,
-    attributes: *const SecurityAttributes,
+    attributes: *const SECURITY_ATTRIBUTES,
     disposition: u32,
     flags: u32,
 ) -> io::Result<File> {
@@ -234,7 +153,7 @@ fn open_handle(
             null_mut(),
         )
     };
-    if handle as isize == -1 {
+    if handle == INVALID_HANDLE_VALUE {
         return Err(io::Error::last_os_error());
     }
     // SAFETY: On success CreateFileW returns a new owned handle.
@@ -253,14 +172,14 @@ fn wide_path(path: &Path) -> io::Result<Vec<u16>> {
     Ok(wide)
 }
 
-struct LocalAllocation(*mut c_void);
+struct LocalAllocation(*mut std::ffi::c_void);
 
 impl LocalAllocation {
-    fn attributes(&self) -> SecurityAttributes {
-        SecurityAttributes {
-            len: size_of::<SecurityAttributes>() as u32,
-            descriptor: self.0,
-            inherit_handle: 0,
+    fn attributes(&self) -> SECURITY_ATTRIBUTES {
+        SECURITY_ATTRIBUTES {
+            nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: self.0,
+            bInheritHandle: 0,
         }
     }
 }
@@ -287,7 +206,7 @@ fn current_user_sid() -> io::Result<String> {
     if unsafe {
         GetTokenInformation(
             token.as_raw_handle(),
-            TOKEN_USER,
+            TokenUser,
             storage.as_mut_ptr().cast(),
             size_of_val(&storage) as u32,
             &mut length,
@@ -296,11 +215,11 @@ fn current_user_sid() -> io::Result<String> {
     {
         return Err(io::Error::last_os_error());
     }
-    // SAFETY: The first field is an initialized SID pointer into `storage` after a successful call.
-    sid_string(unsafe { *storage.as_ptr().cast::<*const c_void>() })
+    // SAFETY: The successful query wrote an aligned TOKEN_USER whose SID points into storage.
+    sid_string(unsafe { (*storage.as_ptr().cast::<TOKEN_USER>()).User.Sid })
 }
 
-fn sid_string(sid: *const c_void) -> io::Result<String> {
+fn sid_string(sid: PSID) -> io::Result<String> {
     let mut text = null_mut();
     // SAFETY: The caller obtained the SID from a live security descriptor or token buffer.
     if unsafe { ConvertSidToStringSidW(sid, &mut text) } == 0 {
@@ -369,7 +288,11 @@ fn verify_private(file: &File, expected_sid: &str, is_directory: bool) -> io::Re
         return Err(io::Error::from_raw_os_error(status as i32));
     }
     let descriptor = LocalAllocation(descriptor);
-    if owner.is_null() || acl.is_null() || sid_string(owner)? != expected_sid {
+    if owner.is_null()
+        || acl.is_null()
+        || descriptor.0.is_null()
+        || sid_string(owner)? != expected_sid
+    {
         return Err(not_private());
     }
     let (mut control, mut revision) = (0, 0);
@@ -378,26 +301,29 @@ fn verify_private(file: &File, expected_sid: &str, is_directory: bool) -> io::Re
         return Err(io::Error::last_os_error());
     }
     // SAFETY: `acl` is a non-null DACL in the owned descriptor.
-    if control & SE_DACL_PROTECTED == 0 || unsafe { (*acl).ace_count } != 1 {
+    if control & SE_DACL_PROTECTED == 0 || unsafe { (*acl).AceCount } != 1 {
         return Err(not_private());
     }
     let mut ace = null_mut();
     // SAFETY: The DACL contains exactly one ACE and `ace` is a writable out pointer.
-    if unsafe { GetAce(acl, 0, &mut ace) } == 0 {
-        return Err(io::Error::last_os_error());
+    if unsafe { GetAce(acl, 0, &mut ace) } == 0 || ace.is_null() {
+        return Err(not_private());
     }
-    let ace = ace.cast::<AccessAllowedAce>();
-    // SAFETY: The OS-provided ACE starts with the common ACE_HEADER. Only a full-length allow ACE
-    // is interpreted as an AccessAllowedAce and its SID remains part of the live descriptor.
+    // SAFETY: The OS-provided ACE starts with the common ACE_HEADER.
+    let header = unsafe { &*ace.cast::<ACE_HEADER>() };
+    if header.AceType != ACCESS_ALLOWED_ACE_TYPE
+        || header.AceFlags != 0
+        || usize::from(header.AceSize) < size_of::<ACCESS_ALLOWED_ACE>()
+    {
+        return Err(not_private());
+    }
+    let ace = ace.cast::<ACCESS_ALLOWED_ACE>();
+    // SAFETY: The checked allow ACE and its SID remain in the live descriptor.
     let sid = unsafe {
-        if (*ace).kind != ACCESS_ALLOWED_ACE_TYPE
-            || (*ace).flags != 0
-            || usize::from((*ace).bytes) < size_of::<AccessAllowedAce>()
-            || (*ace).mask != FILE_ALL_ACCESS
-        {
+        if (*ace).Mask != FILE_ALL_ACCESS {
             return Err(not_private());
         }
-        (&raw const (*ace).sid_start).cast()
+        (&raw mut (*ace).SidStart).cast()
     };
     if sid_string(sid)? != expected_sid {
         return Err(not_private());

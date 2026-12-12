@@ -1,17 +1,23 @@
 //! Native, user-private transport for the Editor Control wire protocol.
 //!
+//! Unix sockets verify peer credentials at both ends. Windows and Unix paths that cannot fit
+//! in a socket address use IPv4 loopback and an owner-private discovery record. On Windows,
+//! discovery requires a protected DACL granting access only to the current user's SID.
+//!
 //! The discovery JSON contains `endpoint` (the shared endpoint DTO), `client_half_token_hex`,
 //! and `server_half_token_hex`. Both proofs are private. A peer receives the server proof only
 //! after proving possession of the client half for the published workspace, owner and boot epoch.
 //! Handshakes, acknowledgments, requests and replies use little-endian `u32` lengths and JSON.
 
+#![cfg(any(target_os = "linux", target_os = "macos", windows))]
+
 mod discovery;
 mod frame;
 #[cfg(unix)]
-#[path = "transport/unix.rs"]
+#[path = "unix.rs"]
 mod native;
 #[cfg(windows)]
-#[path = "transport/windows.rs"]
+#[path = "windows.rs"]
 mod native;
 mod socket;
 
@@ -33,7 +39,6 @@ use self::{
     frame::{FrameReader, FrameWriter, RequestReader, receive, transmit},
     socket::{Listener, Stream},
 };
-use super::EditorIpcError;
 
 pub use discovery::{discovery_path, workspace_hash};
 
@@ -48,7 +53,8 @@ const MAX_CLIENTS: usize = 8;
 const MAX_ACCEPTS_PER_POLL: usize = 4;
 const MAX_REQUESTS_PER_POLL: usize = 2;
 
-pub(super) struct ControlTransport {
+/// Publishes a private endpoint and advances native I/O in bounded, nonblocking batches.
+pub struct ControlTransport {
     publication: Publication,
     listener: Listener,
     handshakes: VecDeque<Peer>,
@@ -56,7 +62,7 @@ pub(super) struct ControlTransport {
 }
 
 impl ControlTransport {
-    pub(super) fn bind(
+    pub fn bind(
         runtime_dir: &Path,
         workspace_root: &Path,
         boot_epoch: u64,
@@ -64,8 +70,12 @@ impl ControlTransport {
         let workspace_hash = workspace_hash(workspace_root)?;
         let directory = discovery::open_directory(runtime_dir, true)?;
         let mut entropy = [0; 48];
-        native::fill_random(&mut entropy)
-            .map_err(|error| io_error("get endpoint entropy", error))?;
+        getrandom::fill(&mut entropy).map_err(|error| {
+            EditorIpcError::new(
+                EditorIpcErrorCode::Internal,
+                format!("get endpoint entropy: {error}"),
+            )
+        })?;
         let owner_nonce = discovery::hex(&entropy[..16]);
         let (listener, transport) = Listener::bind(&directory, &owner_nonce)
             .map_err(|error| io_error("bind control listener", error))?;
@@ -89,15 +99,16 @@ impl ControlTransport {
         })
     }
 
-    pub(super) fn record(&self) -> &EditorIpcEndpointRecord {
+    pub fn record(&self) -> &EditorIpcEndpointRecord {
         &self.publication.info.endpoint
     }
 
-    pub(super) fn discovery_path(&self) -> &Path {
+    pub fn discovery_path(&self) -> &Path {
         self.publication.path()
     }
 
-    pub(super) fn drain(&mut self) -> Vec<(EditorControlEnvelope, ReplyPort)> {
+    /// Advances peers and returns authenticated requests with their single-use reply ports.
+    pub fn drain(&mut self) -> Vec<(EditorControlEnvelope, ReplyPort)> {
         let now = Instant::now();
         let mut requests = Vec::new();
         for _ in 0..self.peers.len() {
@@ -149,13 +160,13 @@ impl ControlTransport {
 }
 
 /// An owned, single-use reply slot. The next editor poll writes the encoded reply.
-pub(super) struct ReplyPort {
+pub struct ReplyPort {
     request_id: u64,
     sender: SyncSender<FrameWriter>,
 }
 
 impl ReplyPort {
-    pub(super) fn send(self, response: EditorControlResponse) {
+    pub fn send(self, response: EditorControlResponse) {
         let reply = EditorControlReply {
             request_id: self.request_id,
             response,
@@ -260,6 +271,40 @@ impl Peer {
     }
 }
 
+/// A checked discovery record that can be inspected for a boot fence before opening a connection.
+/// Keeps the private directory handle and the credentials associated with the same record.
+pub struct DiscoveredEndpoint {
+    directory: native::PrivateDirectory,
+    info: Discovery,
+}
+
+impl DiscoveredEndpoint {
+    pub fn discover(runtime_dir: &Path, workspace_root: &Path) -> Result<Self, EditorIpcError> {
+        let workspace_hash = workspace_hash(workspace_root)?;
+        let directory = discovery::open_directory(runtime_dir, false)?;
+        let info = discovery::read(&directory, &workspace_hash)?;
+        Ok(Self { directory, info })
+    }
+
+    pub fn record(&self) -> &EditorIpcEndpointRecord {
+        &self.info.endpoint
+    }
+
+    /// Connects to the checked endpoint and completes the mutual handshake before sending requests.
+    pub fn connect(self) -> Result<EditorControlClient, EditorIpcError> {
+        let deadline = Instant::now() + AUTH_TIMEOUT;
+        let mut stream = Stream::connect(&self.directory, &self.info.endpoint, deadline)?;
+        let hello = FrameWriter::encode(&self.info.handshake(), AUTH_FRAME_BYTES)?;
+        let ack = transmit(&mut stream, hello, deadline)
+            .and_then(|()| receive(&mut stream, AUTH_FRAME_BYTES, deadline))
+            .map_err(|error| error.with_code(EditorIpcErrorCode::AuthFailed))?;
+        self.info.verify_acknowledgment(&ack)?;
+        Ok(EditorControlClient {
+            stream: Some(stream),
+        })
+    }
+}
+
 /// A synchronous native client with one in-flight request and bounded I/O deadlines.
 /// Each connection is authenticated against the private discovery record.
 pub struct EditorControlClient {
@@ -269,19 +314,7 @@ pub struct EditorControlClient {
 impl EditorControlClient {
     /// Attaches to the endpoint currently advertised for the canonical workspace root.
     pub fn connect(runtime_dir: &Path, workspace_root: &Path) -> Result<Self, EditorIpcError> {
-        let workspace_hash = workspace_hash(workspace_root)?;
-        let directory = discovery::open_directory(runtime_dir, false)?;
-        let info = discovery::read(&directory, &workspace_hash)?;
-
-        let deadline = Instant::now() + AUTH_TIMEOUT;
-        let mut stream = Stream::connect(&directory, &info.endpoint, deadline)?;
-        let hello = FrameWriter::encode(&info.handshake(), AUTH_FRAME_BYTES)?;
-        transmit(&mut stream, hello, deadline)?;
-        let ack = receive(&mut stream, AUTH_FRAME_BYTES, deadline)?;
-        info.verify_acknowledgment(&ack)?;
-        Ok(Self {
-            stream: Some(stream),
-        })
+        DiscoveredEndpoint::discover(runtime_dir, workspace_root)?.connect()
     }
 
     /// Sends a request and checks the reply's correlation ID. A wire failure closes the
@@ -290,14 +323,28 @@ impl EditorControlClient {
         &mut self,
         envelope: EditorControlEnvelope,
     ) -> Result<EditorControlReply, EditorIpcError> {
+        self.request_with_timeout(envelope, REQUEST_TIMEOUT)
+    }
+
+    /// Sends a request using one deadline for the complete exchange.
+    pub fn request_with_timeout(
+        &mut self,
+        envelope: EditorControlEnvelope,
+        timeout: Duration,
+    ) -> Result<EditorControlReply, EditorIpcError> {
+        let deadline = Instant::now().checked_add(timeout).ok_or_else(|| {
+            EditorIpcError::new(
+                EditorIpcErrorCode::InvalidRequest,
+                "control timeout is too large",
+            )
+        })?;
         let frame = FrameWriter::encode(&envelope, MAX_EDITOR_IPC_FRAME_BYTES)?;
         let mut stream = self.stream.take().ok_or_else(|| {
             EditorIpcError::new(EditorIpcErrorCode::NotFound, "control connection is closed")
         })?;
-        let deadline = Instant::now() + REQUEST_TIMEOUT;
-        transmit(&mut stream, frame, deadline)?;
-        let result = receive(&mut stream, MAX_EDITOR_IPC_FRAME_BYTES, deadline).and_then(
-            |reply: EditorControlReply| {
+        let result = transmit(&mut stream, frame, deadline)
+            .and_then(|()| receive(&mut stream, MAX_EDITOR_IPC_FRAME_BYTES, deadline))
+            .and_then(|reply: EditorControlReply| {
                 if reply.request_id != envelope.request_id {
                     return Err(EditorIpcError::new(
                         EditorIpcErrorCode::InvalidFrame,
@@ -305,8 +352,7 @@ impl EditorControlClient {
                     ));
                 }
                 Ok(reply)
-            },
-        );
+            });
         match result {
             Ok(reply) => {
                 self.stream = Some(stream);
@@ -318,13 +364,49 @@ impl EditorControlClient {
                     EditorControlRequest::SubmitProposal { .. }
                 ) =>
             {
-                Err(EditorIpcError::new(
-                    EditorIpcErrorCode::UnknownOutcome,
-                    error.message,
-                ))
+                Err(error.with_code(EditorIpcErrorCode::UnknownOutcome))
             }
-            Err(error) => Err(error),
+            Err(error)
+                if error.is_timeout() || error.code == EditorIpcErrorCode::PayloadTooLarge =>
+            {
+                Err(error)
+            }
+            Err(error) => Err(error.with_code(EditorIpcErrorCode::InvalidFrame)),
         }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("{message}")]
+pub struct EditorIpcError {
+    pub code: EditorIpcErrorCode,
+    pub message: String,
+    timed_out: bool,
+}
+
+impl EditorIpcError {
+    pub fn new(code: EditorIpcErrorCode, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            message: message.into(),
+            timed_out: false,
+        }
+    }
+
+    pub fn is_timeout(&self) -> bool {
+        self.timed_out
+    }
+
+    pub fn into_response(self) -> EditorControlResponse {
+        EditorControlResponse::Error {
+            code: self.code,
+            message: self.message,
+        }
+    }
+
+    fn with_code(mut self, code: EditorIpcErrorCode) -> Self {
+        self.code = code;
+        self
     }
 }
 
@@ -334,7 +416,14 @@ fn io_error(action: &str, error: io::Error) -> EditorIpcError {
         io::ErrorKind::PermissionDenied => EditorIpcErrorCode::AuthFailed,
         _ => EditorIpcErrorCode::Internal,
     };
-    EditorIpcError::new(code, format!("{action}: {error}"))
+    EditorIpcError {
+        code,
+        message: format!("{action}: {error}"),
+        timed_out: matches!(
+            error.kind(),
+            io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+        ),
+    }
 }
 
 #[cfg(test)]

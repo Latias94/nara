@@ -87,7 +87,7 @@ class CoreDependencyTests(unittest.TestCase):
 
     def test_rejects_shipping_dependencies_in_every_profile(self):
         for profile in ("headless", "2d", "3d", "full-2d", "full-3d"):
-            for forbidden in ("tempfile", "nara_dev_protocol"):
+            for forbidden in ("tempfile", "nara_dev_protocol", "nara_editor_ipc"):
                 with self.subTest(profile=profile, forbidden=forbidden):
                     def graph(*args, edges):
                         if args == ("-p", "nara", "--no-default-features", "--features", profile, "--target", "all"):

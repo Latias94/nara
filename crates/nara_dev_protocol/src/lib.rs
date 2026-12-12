@@ -1,7 +1,8 @@
-//! Wire contracts and native transports for supervised Play, editor IPC, and capture tooling.
+//! Shared contracts for supervised Play, editor IPC, gizmos, and capture tooling.
 
 #[cfg(any(unix, windows))]
 pub mod dev_channel;
 pub mod editor_ipc;
+pub mod gizmo;
 #[cfg(any(unix, windows))]
 pub mod visual_verification;

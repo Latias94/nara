@@ -35,6 +35,7 @@ nara_asset = { workspace = true, optional = true, features = ["authoring"] }
 nara_audio = { workspace = true, optional = true }
 nara_content = { workspace = true, optional = true }
 nara_dev_protocol = { workspace = true, optional = true }
+nara_editor_ipc = { workspace = true, optional = true }
 nara_import_baozi = { workspace = true, optional = true }
 nara_input = { workspace = true, optional = true, features = ["replay", "serde"] }
 nara_nav = { workspace = true, optional = true, features = ["nav-bake"] }
@@ -93,6 +94,7 @@ workflow = [
     "dep:nara_audio",
     "nara_content/authoring",
     "dep:nara_dev_protocol",
+    "dep:nara_editor_ipc",
     "dep:nara_physics2d",
     "dep:nara_physics3d",
     "nara_reflect/serde",

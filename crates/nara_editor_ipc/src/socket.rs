@@ -109,19 +109,19 @@ impl Stream {
                 frame::remaining(deadline)?;
                 native::connect_socket(&expected, deadline)
                     .map(Self::Unix)
-                    .map_err(|error| io_error("connect to control socket", error))
+                    .map_err(|error| connect_error("connect to control socket", error))
             }
             EditorIpcTransport::LoopbackTcp { port } if *port != 0 => {
                 let address = SocketAddr::from((Ipv4Addr::LOCALHOST, *port));
                 let stream = TcpStream::connect_timeout(&address, frame::remaining(deadline)?)
-                    .map_err(|error| io_error("connect to control listener", error))?;
+                    .map_err(|error| connect_error("connect to control listener", error))?;
                 stream
                     .set_nodelay(true)
                     .map_err(|error| io_error("configure control socket", error))?;
                 Ok(Self::Tcp(stream))
             }
             _ => Err(EditorIpcError::new(
-                EditorIpcErrorCode::InvalidFrame,
+                EditorIpcErrorCode::InvalidRequest,
                 "invalid native control endpoint transport",
             )),
         }
@@ -142,6 +142,15 @@ impl Stream {
             Self::Tcp(stream) => stream.set_write_timeout(Some(timeout)),
         }
     }
+}
+
+fn connect_error(action: &str, error: io::Error) -> EditorIpcError {
+    let code = match error.kind() {
+        io::ErrorKind::PermissionDenied => EditorIpcErrorCode::AuthFailed,
+        io::ErrorKind::InvalidInput => EditorIpcErrorCode::InvalidRequest,
+        _ => EditorIpcErrorCode::NotFound,
+    };
+    io_error(action, error).with_code(code)
 }
 
 impl Read for Stream {

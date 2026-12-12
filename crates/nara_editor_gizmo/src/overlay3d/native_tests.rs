@@ -4,6 +4,9 @@ use nara_core::{
     Affine3A, Quat, Vec2,
     camera::rh::{proj::directx, view::look_at_mat4},
 };
+use nara_dev_protocol::gizmo::{
+    GizmoHandle3d, GizmoHandleGeometry3d, GizmoHandleState3d, GizmoShape3d,
+};
 use nara_ecs::{Entity, World};
 use nara_render_core::{
     Extent2d, ExtractedView, ExtractedViews, PostProcessMode, RenderFrameSourceGeneration,
@@ -750,38 +753,46 @@ fn gizmos(view: ExtractedView, offset: f32) -> OverlayFrame3d {
     let at = |x, y, depth| world_at_pixel(view, x, y + offset, depth);
     let origin = at(45.5, 28.5, 0.5);
     let axis = at(92.5, 28.5, 0.5) - origin;
+    let visual = |handle, shape, color| GizmoVisual3d {
+        geometry: GizmoHandleGeometry3d {
+            handle,
+            state: GizmoHandleState3d::Idle,
+            shape,
+        },
+        color,
+    };
     let mut primitives = gizmo_3d_primitives(
         [
-            GizmoVisual3d {
-                shape: GizmoShape3d::Arrow {
+            visual(
+                GizmoHandle3d::TranslateX,
+                GizmoShape3d::Arrow {
                     origin,
                     direction: axis,
                     length: axis.length(),
                     head_length: 1.5,
                     head_radius: 0.38,
                 },
-                color: RED,
-                highlight: GizmoHighlight3d::Idle,
-            },
-            GizmoVisual3d {
-                shape: GizmoShape3d::Ring {
+                RED,
+            ),
+            visual(
+                GizmoHandle3d::RotateView,
+                GizmoShape3d::Ring {
                     center: at(72.0, 51.5, 0.5),
                     normal: -mapping.ray(Vec2::ZERO).unwrap().direction(),
                     radius: 0.75,
                 },
-                color: GREEN,
-                highlight: GizmoHighlight3d::Idle,
-            },
-            GizmoVisual3d {
-                shape: GizmoShape3d::Cube {
+                GREEN,
+            ),
+            visual(
+                GizmoHandle3d::ScaleUniform,
+                GizmoShape3d::Cube {
                     center: at(72.0, 80.5, 0.5),
                     half_extent: 0.5,
                     rotation: Quat::from_rotation_x(-FRAC_PI_4),
                     shaft_origin: None,
                 },
-                color: BLUE,
-                highlight: GizmoHighlight3d::Idle,
-            },
+                BLUE,
+            ),
         ],
         0.25,
     );
