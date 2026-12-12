@@ -63,7 +63,7 @@ impl SpatialScene {
             }
         };
         let asset = index.resolve_scoped(selector)?;
-        let mut diagnostics = index.path_diagnostics(asset.record.path());
+        let mut diagnostics = index.path_diagnostics(asset.record().path());
         let catalog = match inspection_catalog(project_dir, &mut diagnostics) {
             Ok(catalog) => catalog,
             Err(error) => {
@@ -93,7 +93,7 @@ impl SpatialScene {
                 )
             },
         );
-        let asset_id = asset.id;
+        let asset_id = asset.id();
         let path = asset.path().to_owned();
         let mut scene = Self {
             index,
@@ -205,7 +205,7 @@ impl SpatialScene {
                 diagnostic.owner_ref = Some(AssetProductRef::primary(self.asset_id));
                 diagnostic.owner_path = Some(self.path.clone());
                 diagnostic.asset_id = Some(id);
-                diagnostic.path = Some(format!("{}/{hint}", self.index.asset_root));
+                diagnostic.path = Some(format!("{}/{hint}", self.index.asset_root()));
                 diagnostic
             })
             .collect()
@@ -229,13 +229,13 @@ impl SpatialScene {
 
 fn unique_scene(index: &Inspection) -> Option<AssetId> {
     let mut scenes = index
-        .scan
+        .scan_report()
         .database
         .records()
         .filter_map(|row| index.indexed_asset(row))
-        .filter(|asset| asset.meta.importer() == SCENE_IMPORTER);
+        .filter(|asset| asset.meta().importer() == SCENE_IMPORTER);
     let scene = scenes.next()?;
-    scenes.next().is_none().then_some(scene.id)
+    scenes.next().is_none().then_some(scene.id())
 }
 
 fn no_scene(severity: DiagnosticSeverity) -> Diagnostic {

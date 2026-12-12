@@ -282,8 +282,8 @@ impl InspectorField {
     /// Returns project labels for this field's declared registry and bit width.
     pub fn bitmask_labels<'a>(
         &self,
-        manifest: &'a nara_project::ProjectManifest,
-    ) -> Result<impl Iterator<Item = (u8, &'a str)>, nara_project::BitmaskLabelError> {
+        manifest: &'a nara_manifest::ProjectManifest,
+    ) -> Result<impl Iterator<Item = (u8, &'a str)>, nara_manifest::BitmaskLabelError> {
         let labels = match self.schema.shape() {
             ComponentValueShape::Bitmask {
                 bits,

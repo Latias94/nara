@@ -1,0 +1,847 @@
+//! Incremental, source-independent game delivery for the host and web.
+
+mod assets;
+mod freshness;
+mod publish;
+mod segments;
+mod static_files;
+#[cfg(all(test, feature = "2d", feature = "3d"))]
+#[path = "../tests/unit/delivery/mod.rs"]
+mod tests;
+mod web;
+
+pub use segments::with_cook_snapshot;
+
+use std::{
+    collections::BTreeSet,
+    fs,
+    io::{self, Write as _},
+    path::{self, Path, PathBuf},
+    process::ExitStatus,
+};
+
+use nara_asset::{
+    AssetProductRef, AssetScanError, AssetScanMode, ImportError, ImporterRegistry,
+    cooked::{ASSET_BUILD_MANIFEST, AssetBuildManifestError, NpakArchive, NpakError},
+};
+use nara_core::AssetId;
+#[cfg(feature = "3d")]
+use nara_pbr_shader::PsoManifestError;
+use nara_reflect::{ComponentCodecError, ComponentRegistryError, ComponentSchemaCatalog};
+use nara_scene::authoring::prefab::PrefabError;
+use thiserror::Error;
+
+use self::assets::Cooker;
+use self::freshness::CookInputs;
+use nara_manifest::{BitmaskLabelError, DeliveryAsset, ProjectDelivery, ProjectManifest};
+
+use crate::{
+    cargo::{BuildError, BuildEvent, BuildRequest, build_interruptible},
+    process::ProjectTrust,
+    project::{CargoPackage, ProjectCheckError, read_manifest_config},
+    schema::{
+        SCHEMA_BINARY, SCHEMA_CACHE_PATH, SchemaCacheError, produce_schema, read_at,
+        read_schema_cache, scene_schemas,
+    },
+};
+
+/// Cooked archive placed beside the host executable.
+pub const GAME_ARCHIVE: &str = "game.npak";
+#[cfg(feature = "3d")]
+use nara_pbr_shader::{PSO_MANIFEST, PSO_MANIFEST_COOKED};
+// Reserve the 3D artifact names across profiles for publication and recovery.
+#[cfg(not(feature = "3d"))]
+const PSO_MANIFEST: &str = "pso_manifest.json";
+#[cfg(not(feature = "3d"))]
+const PSO_MANIFEST_COOKED: &str = "pso_manifest.npso";
+const PROJECT_STATE: &str = ".nara";
+
+pub fn project_archive(project: &Path) -> PathBuf {
+    project.join(PROJECT_STATE).join(GAME_ARCHIVE)
+}
+
+pub fn open_project_archive(project: &Path) -> std::io::Result<std::fs::File> {
+    nara_asset::source::SourceDirectory::open_root(project)?
+        .open_dir(PROJECT_STATE)?
+        .open_file(GAME_ARCHIVE)
+}
+
+/// Verifies the Cook receipt and returns the same open archive for product reads.
+pub fn verify_bake_archive(
+    project: &Path,
+    asset_root: &Path,
+) -> Result<NpakArchive, DeliveryError> {
+    let file = with_cook_snapshot(project, |state| {
+        freshness::verify(project, asset_root, state)
+    })
+    .map_err(DeliveryError::RecookRequired)?;
+    NpakArchive::from_file(file).map_err(DeliveryError::Archive)
+}
+
+#[derive(Clone, Copy)]
+struct CookPolicy {
+    trust: ProjectTrust,
+    scan: AssetScanMode,
+    use_import_cache: bool,
+    schema_publication: SchemaPublication,
+}
+
+#[derive(Clone, Copy)]
+enum SchemaPublication {
+    None,
+    Delivery,
+    DeliveryAndAuthoring,
+}
+
+impl From<ProjectTrust> for CookPolicy {
+    fn from(trust: ProjectTrust) -> Self {
+        let scan = match trust {
+            ProjectTrust::Trusted => AssetScanMode::Discover,
+            ProjectTrust::Untrusted => AssetScanMode::ReadOnly,
+        };
+        Self {
+            trust,
+            scan,
+            use_import_cache: true,
+            schema_publication: SchemaPublication::DeliveryAndAuthoring,
+        }
+    }
+}
+
+/// The platform for a standalone game export.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum ExportTarget {
+    #[default]
+    Host,
+    Web,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct ExportOptions {
+    pub target: ExportTarget,
+    /// Reimport every source without reading or updating the incremental import cache.
+    pub force: bool,
+}
+
+impl ExportTarget {
+    /// Platform key passed to importers and used for delivery caches.
+    #[must_use]
+    pub fn platform(self) -> String {
+        match self {
+            Self::Host => assets::host_platform(),
+            Self::Web => web::TARGET.to_owned(),
+        }
+    }
+
+    fn features(self, profile: &ProjectDelivery) -> &[String] {
+        match self {
+            Self::Host => &profile.features,
+            Self::Web => profile.web_features.as_deref().unwrap_or(&profile.features),
+        }
+    }
+}
+
+#[derive(Debug)]
+pub struct DeliveryReport {
+    /// Primary asset entry point. Cook and host export report `game.npak`. Web export reports `assets.manifest`.
+    pub archive: PathBuf,
+    /// JSON description of logical render pipelines for the delivered products.
+    pub pso_manifest: Option<PathBuf>,
+    /// Cooked logical render pipelines for runtime prewarming.
+    pub pso_manifest_cooked: Option<PathBuf>,
+    /// Segmented asset artifacts, present for Cook and Web export.
+    pub segmented: Option<SegmentedDeliveryReport>,
+    /// The native executable for a host export or `game_bg.wasm` for a web export.
+    pub executable: Option<PathBuf>,
+    /// Transfer sizes and precompressed variants of the web executable.
+    pub web_wasm: Option<WebWasmReport>,
+    /// Size of the desktop archive, or the combined manifest and packs for a Web export.
+    pub bytes: u64,
+    pub assets: usize,
+    pub cache_hits: usize,
+    pub cache_misses: usize,
+}
+
+#[derive(Debug)]
+pub struct SegmentedDeliveryReport {
+    pub manifest: PathBuf,
+    pub packs: PathBuf,
+    pub bytes: u64,
+}
+
+#[derive(Debug, serde::Serialize)]
+pub struct WebWasmReport {
+    pub bytes: u64,
+    pub optimized: bool,
+    pub brotli: PrecompressedWasm,
+    pub gzip: PrecompressedWasm,
+}
+
+/// A precompressed representation of `game_bg.wasm`. Static hosts negotiate `br`, `gzip`, or
+/// identity for the Wasm URL and return `Vary: Accept-Encoding` and `Content-Type: application/wasm`.
+#[derive(Debug, serde::Serialize)]
+pub struct PrecompressedWasm {
+    pub path: PathBuf,
+    pub bytes: u64,
+}
+
+#[derive(Debug, Error)]
+pub enum DeliveryError {
+    #[error(transparent)]
+    AssetBuildManifest(#[from] AssetBuildManifestError),
+    #[cfg(feature = "3d")]
+    #[error(transparent)]
+    PsoManifest(#[from] PsoManifestError),
+    #[error("declare the stable entry scene IDs in [delivery] in nara.toml")]
+    MissingDeliveryProfile,
+    #[error(
+        "the {id} asset at {path} has no matching Schema for '{component}' version {version}. Verify that `nara_schema` registers the component for this delivery profile and rerun Cook or Export with `--trusted`"
+    )]
+    MissingComponentSchema {
+        id: AssetId,
+        path: String,
+        component: String,
+        version: u32,
+    },
+    #[error(
+        "could not cook asset {id} at {path}: {source}. Verify that nara_schema registers '{component}' and rerun Cook or Export with --trusted"
+    )]
+    MissingPrefabSchema {
+        id: AssetId,
+        path: String,
+        component: String,
+        #[source]
+        source: Box<PrefabError>,
+    },
+    #[error("building a standalone game requires a trusted project")]
+    UntrustedProject,
+    #[error("delivery was interrupted")]
+    Interrupted,
+    #[error("export was interrupted")]
+    ExportInterrupted,
+    #[error("the export directory already exists: {}", .0.display())]
+    DestinationExists(PathBuf),
+    #[error(
+        "Web BOOT needs {bytes} resident bytes, exceeding the {limit}-byte budget by {excess} bytes. Largest products: {largest}. Move nonessential assets out of BOOT or reduce their cooked sizes"
+    )]
+    WebBootBudget {
+        bytes: u64,
+        limit: u64,
+        excess: u64,
+        largest: String,
+    },
+    #[error(
+        "the exported game must have a filename distinct from {GAME_ARCHIVE}, {PSO_MANIFEST}, and {PSO_MANIFEST_COOKED}"
+    )]
+    InvalidExecutableName,
+    #[error(
+        "the active Rust toolchain is missing {target}. Run `rustup target add {target}` in the project directory",
+        target = web::TARGET,
+    )]
+    MissingWebTarget,
+    #[error(
+        "expected one wasm-bindgen version in the selected game's web dependencies, found {found}"
+    )]
+    WasmBindgenDependency { found: String },
+    #[error(
+        "wasm-bindgen was not found on PATH. Run `cargo install --locked wasm-bindgen-cli --version {required}`"
+    )]
+    MissingWasmBindgen { required: String },
+    #[error(
+        "the game uses wasm-bindgen {required}, but the CLI reports {installed:?}. Run `cargo install --locked wasm-bindgen-cli --version {required} --force` or put a matching CLI on PATH"
+    )]
+    WasmBindgenVersion { required: String, installed: String },
+    #[error("could not run {tool} for web export: {source}")]
+    WebToolIo {
+        tool: &'static str,
+        #[source]
+        source: io::Error,
+    },
+    #[error("{tool} failed during web export ({status}). See its diagnostics")]
+    WebToolFailed {
+        tool: &'static str,
+        status: ExitStatus,
+    },
+    #[error("Cargo did not report a .wasm artifact for web export: {}", .0.display())]
+    InvalidWasmArtifact(PathBuf),
+    #[error("wasm-bindgen did not produce a nonempty file at {}", .0.display())]
+    IncompleteWebBundle(PathBuf),
+    #[error("could not stage web_static_dir entry '{}': {source}", path.display())]
+    WebStatic {
+        path: PathBuf,
+        #[source]
+        source: io::Error,
+    },
+    #[error("could not stage extra_files entry '{}': {source}", path.display())]
+    ExtraFile {
+        path: PathBuf,
+        #[source]
+        source: io::Error,
+    },
+    #[error("web_boot_module requires [delivery].web_static_dir to supply the module file")]
+    WebBootRequiresStaticDir,
+    #[error(
+        "web_boot_module {0:?} was not found in the web_static_dir contents. Check the path and letter casing"
+    )]
+    MissingWebBootModule(String),
+    #[error(transparent)]
+    Project(#[from] ProjectCheckError),
+    #[error(transparent)]
+    Build(#[from] BuildError),
+    #[error(transparent)]
+    SchemaCache(#[from] SchemaCacheError),
+    #[error(transparent)]
+    Schema(#[from] ComponentCodecError),
+    #[error(transparent)]
+    Catalog(#[from] ComponentRegistryError),
+    #[error(transparent)]
+    BitmaskLabels(#[from] BitmaskLabelError),
+    #[error(transparent)]
+    AssetScan(#[from] AssetScanError),
+    #[error("asset {0} is not in the project asset database")]
+    MissingAsset(AssetId),
+    #[error(
+        "missing product {reference}{source_asset}{requested_by}. Check the source and update any stale product reference",
+        source_asset = .source_path.as_ref().map(|path| format!(" from '{path}'")).unwrap_or_default(),
+        requested_by = product_owner(*.owner, .owner_path.as_deref()),
+    )]
+    MissingProduct {
+        reference: AssetProductRef,
+        source_path: Option<String>,
+        owner: Option<AssetProductRef>,
+        owner_path: Option<String>,
+    },
+    #[error("expected {expected} for asset {id} at {path}, found {importer}")]
+    AssetImporter {
+        id: AssetId,
+        path: String,
+        expected: &'static str,
+        importer: String,
+    },
+    #[error("product {owner} expects {reference} to have kind {expected:?}, found {actual:?}")]
+    WrongProductKind {
+        owner: AssetProductRef,
+        reference: AssetProductRef,
+        expected: nara_asset::NpakEntryKind,
+        actual: nara_asset::NpakEntryKind,
+    },
+    #[error("could not cook asset {id} at {path}: {message}")]
+    Asset {
+        id: AssetId,
+        path: String,
+        message: String,
+    },
+    #[error(transparent)]
+    Prefab(Box<PrefabError>),
+    #[error(transparent)]
+    Archive(#[from] NpakError),
+    #[error(
+        "recook required for .nara/game.npak ({0}). Run `nara cook` with the project's importers"
+    )]
+    RecookRequired(#[source] io::Error),
+    #[error(transparent)]
+    Import(#[from] ImportError),
+    #[error(transparent)]
+    Io(#[from] io::Error),
+}
+
+fn product_owner(owner: Option<AssetProductRef>, path: Option<&str>) -> String {
+    match (owner, path) {
+        (Some(owner), Some(path)) => format!(", referenced by '{path}' ({owner})"),
+        (Some(owner), None) => format!(", referenced by {owner}"),
+        (None, _) => String::new(),
+    }
+}
+
+impl From<PrefabError> for DeliveryError {
+    fn from(error: PrefabError) -> Self {
+        Self::Prefab(Box::new(error))
+    }
+}
+
+/// Builds the stock asset importer registry. A project host may register additional adapters.
+pub fn default_importers() -> Result<ImporterRegistry, ImportError> {
+    assets::importers::registry()
+}
+
+impl DeliveryError {
+    #[must_use]
+    pub fn is_interrupted(&self) -> bool {
+        matches!(
+            self,
+            Self::Interrupted
+                | Self::ExportInterrupted
+                | Self::Build(BuildError::Interrupted)
+                | Self::SchemaCache(
+                    SchemaCacheError::Interrupted
+                        | SchemaCacheError::Build(BuildError::Interrupted)
+                )
+        )
+    }
+}
+
+/// Bakes entry scenes and dependencies into `.nara/game.npak`, `.nara/assets.manifest`, packs,
+/// `.nara/pso_manifest.json`, and `.nara/pso_manifest.npso`.
+/// Untrusted Cook reads existing sidecars and Schema caches and only writes project state.
+pub fn cook_project(
+    project: &Path,
+    trust: ProjectTrust,
+    stop: impl FnMut() -> bool,
+    emit: impl FnMut(BuildEvent),
+) -> Result<DeliveryReport, DeliveryError> {
+    cook_project_with_importers(project, trust, default_importers()?, stop, emit)
+}
+
+/// Bakes a project with the supplied stock and project-specific source importers.
+pub fn cook_project_with_importers(
+    project: &Path,
+    trust: ProjectTrust,
+    importers: ImporterRegistry,
+    stop: impl FnMut() -> bool,
+    emit: impl FnMut(BuildEvent),
+) -> Result<DeliveryReport, DeliveryError> {
+    cook_with_policy(project, trust.into(), importers, stop, emit)
+}
+
+/// Builds one capture archive without publishing delivery products or caches.
+pub fn cook_capture_archive(
+    project: &Path,
+    mut manifest: ProjectManifest,
+    scene: AssetId,
+    trust: ProjectTrust,
+    mut stop: impl FnMut() -> bool,
+    mut emit: impl FnMut(BuildEvent),
+) -> Result<tempfile::TempPath, DeliveryError> {
+    let project = project.canonicalize()?;
+    let profile = manifest
+        .delivery
+        .get_or_insert_with(ProjectDelivery::default);
+    profile.scenes = vec![DeliveryAsset::Id(scene)];
+    let mut cooker = prepare(
+        &project,
+        &manifest,
+        ExportTarget::Host,
+        CookPolicy {
+            trust,
+            scan: AssetScanMode::ReadOnly,
+            use_import_cache: false,
+            schema_publication: SchemaPublication::None,
+        },
+        default_importers()?,
+        &mut stop,
+        &mut emit,
+    )?;
+    let profile = manifest
+        .delivery
+        .as_ref()
+        .ok_or(DeliveryError::MissingDeliveryProfile)?;
+    let roots = cooker.resolve_roots(profile)?;
+    let pack = cooker.build_pack(&roots.scenes, &roots.assets, &mut stop)?;
+    check_stop(&mut stop)?;
+    let archive = tempfile::Builder::new()
+        .prefix("nara-shot-")
+        .suffix(".npak")
+        .tempfile()?;
+    write_archive(&pack, &[], archive.as_file())?;
+    Ok(archive.into_temp_path())
+}
+
+fn cook_with_policy(
+    project: &Path,
+    policy: CookPolicy,
+    importers: ImporterRegistry,
+    mut stop: impl FnMut() -> bool,
+    mut emit: impl FnMut(BuildEvent),
+) -> Result<DeliveryReport, DeliveryError> {
+    let project = project.canonicalize()?;
+    check_stop(&mut stop)?;
+    let manifest = read_manifest_config(&project)?;
+    let profile = manifest
+        .delivery
+        .as_ref()
+        .ok_or(DeliveryError::MissingDeliveryProfile)?;
+    let mut cooker = prepare(
+        &project,
+        &manifest,
+        ExportTarget::Host,
+        policy,
+        importers,
+        &mut stop,
+        &mut emit,
+    )?;
+    let roots = cooker.resolve_roots(profile)?;
+    let mut inputs = CookInputs::default();
+    let pack = cooker.build_pack_with_inputs(
+        &roots.scenes,
+        &roots.assets,
+        Some(&mut inputs),
+        &mut stop,
+    )?;
+    let state = project.join(PROJECT_STATE);
+    let archive = project_archive(&project);
+    let (packs, bytes) = segments::cook(
+        &pack,
+        &roots.scenes,
+        &roots.boot_assets,
+        &project,
+        freshness::CookReceipt::new(&manifest.paths.assets, inputs)?,
+        &mut stop,
+    )?;
+    let mut report = cooker.report(archive, None, bytes, pack.len());
+    report.segmented = Some(packs.report(&state));
+    Ok(report)
+}
+
+/// Builds and publishes a release for the host or for a static WebGPU site.
+/// Both targets use the same Cook pipeline. The destination must not exist.
+pub fn export_project_for_target(
+    project: &Path,
+    output: &Path,
+    options: ExportOptions,
+    trust: ProjectTrust,
+    stop: impl FnMut() -> bool,
+    emit: impl FnMut(BuildEvent),
+) -> Result<DeliveryReport, DeliveryError> {
+    export_project_for_target_with_importers(
+        project,
+        output,
+        options,
+        trust,
+        default_importers()?,
+        stop,
+        emit,
+    )
+}
+
+/// Exports a host executable or static WebGPU site using the supplied source importers.
+pub fn export_project_for_target_with_importers(
+    project: &Path,
+    output: &Path,
+    options: ExportOptions,
+    trust: ProjectTrust,
+    importers: ImporterRegistry,
+    mut stop: impl FnMut() -> bool,
+    mut emit: impl FnMut(BuildEvent),
+) -> Result<DeliveryReport, DeliveryError> {
+    let ExportOptions { target, force } = options;
+    if trust != ProjectTrust::Trusted {
+        return Err(DeliveryError::UntrustedProject);
+    }
+    let output = path::absolute(output)?;
+    let invalid_destination = || {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "expected an export directory name",
+        )
+    };
+    let name = output.file_name().ok_or_else(invalid_destination)?;
+    let parent = output.parent().ok_or_else(invalid_destination)?;
+    ensure_new_destination(&output)?;
+    let parent = parent.canonicalize()?;
+    let output = parent.join(name);
+    let project = project.canonicalize()?;
+    check_export_stop(&mut stop)?;
+    let manifest = read_manifest_config(&project)?;
+    let profile = manifest
+        .delivery
+        .as_ref()
+        .ok_or(DeliveryError::MissingDeliveryProfile)?;
+    let package = CargoPackage::read(&project)?;
+    let binary = package.default_binary();
+    let features = build_features(&package, binary, target.features(profile));
+    let request = BuildRequest {
+        features: &features,
+        release: true,
+        no_default_features: true,
+        target: (target == ExportTarget::Web).then_some(web::TARGET),
+        ..BuildRequest::new(&project, package.name(), binary)
+    };
+    let temporary = match target {
+        ExportTarget::Host => static_files::desktop_staging_directory(&parent)?,
+        ExportTarget::Web => web::staging_directory(&parent)?,
+    };
+    let bindgen = if target == ExportTarget::Web {
+        let title = manifest
+            .window
+            .as_ref()
+            .and_then(|window| window.title.as_deref())
+            .unwrap_or(&manifest.project.name);
+        web::stage_page(&project, temporary.path(), profile, title, &mut stop)?;
+        Some(web::preflight(&request, &mut stop, &mut emit)?)
+    } else {
+        None
+    };
+    let mut cooker = prepare(
+        &project,
+        &manifest,
+        target,
+        CookPolicy {
+            use_import_cache: !force,
+            schema_publication: SchemaPublication::Delivery,
+            ..trust.into()
+        },
+        importers,
+        &mut stop,
+        &mut emit,
+    )?;
+    let roots = cooker.resolve_roots(profile)?;
+    let pack = cooker.build_pack(&roots.scenes, &roots.assets, &mut stop)?;
+    let web_packs = if target == ExportTarget::Web {
+        Some(segments::export_web(
+            &pack,
+            &roots.scenes,
+            &roots.boot_assets,
+            temporary.path(),
+            &mut stop,
+        )?)
+    } else {
+        None
+    };
+    let artifacts = tempfile::tempdir_in(&parent)?;
+    let request = BuildRequest {
+        artifact_directory: Some(artifacts.path()),
+        ..request
+    };
+    let (executable_name, web_wasm) = match bindgen {
+        None => {
+            let executable = build_interruptible(&request, trust, &mut stop, &mut emit)?;
+            let name = executable
+                .file_name()
+                .filter(|name| {
+                    [GAME_ARCHIVE, PSO_MANIFEST, PSO_MANIFEST_COOKED]
+                        .into_iter()
+                        .all(|reserved| {
+                            !name
+                                .as_encoded_bytes()
+                                .eq_ignore_ascii_case(reserved.as_bytes())
+                        })
+                })
+                .ok_or(DeliveryError::InvalidExecutableName)?;
+            fs::copy(&executable, temporary.path().join(name))?;
+            static_files::stage_extra_files(
+                &project,
+                temporary.path(),
+                &profile.extra_files,
+                name,
+                &mut stop,
+            )?;
+            (name.to_owned(), None)
+        }
+        Some(bindgen) => {
+            let wasm = web::stage(
+                &request,
+                temporary.path(),
+                &bindgen,
+                trust,
+                &mut stop,
+                &mut emit,
+            )?;
+            (web::GAME_WASM.into(), Some(wasm.report(&output)))
+        }
+    };
+    let (asset_file, bytes, segmented) = match target {
+        ExportTarget::Host => {
+            let archive = fs::File::create_new(temporary.path().join(GAME_ARCHIVE))?;
+            for (name, bytes) in pack.pso_files() {
+                let mut file = fs::File::create_new(temporary.path().join(name))?;
+                file.write_all(bytes)?;
+                file.sync_all()?;
+            }
+            let boot = segments::boot_products(&pack, &roots.boot_assets);
+            (GAME_ARCHIVE, write_archive(&pack, &boot, &archive)?, None)
+        }
+        ExportTarget::Web => {
+            let segmented = web_packs.expect("staged Web packs").report(&output);
+            (ASSET_BUILD_MANIFEST, segmented.bytes, Some(segmented))
+        }
+    };
+    check_export_stop(&mut stop)?;
+    #[cfg(unix)]
+    if target == ExportTarget::Web {
+        web::prepare_publication(temporary.path())?;
+    }
+    publish::directory(temporary.path(), &output).map_err(|error| {
+        if error.kind() == io::ErrorKind::AlreadyExists || fs::symlink_metadata(&output).is_ok() {
+            DeliveryError::DestinationExists(output.clone())
+        } else {
+            error.into()
+        }
+    })?;
+    let _ = temporary.keep();
+    #[cfg(unix)]
+    if target == ExportTarget::Web {
+        nara_asset::source::SourceDirectory::open_root(&parent)?.sync_entries()?;
+    }
+    let mut report = cooker.report(
+        output.join(asset_file),
+        Some(output.join(executable_name)),
+        bytes,
+        pack.len(),
+    );
+    report.segmented = segmented;
+    report.web_wasm = web_wasm;
+    Ok(report)
+}
+
+fn prepare(
+    project: &Path,
+    manifest: &ProjectManifest,
+    target: ExportTarget,
+    policy: CookPolicy,
+    importers: ImporterRegistry,
+    stop: &mut impl FnMut() -> bool,
+    emit: &mut impl FnMut(BuildEvent),
+) -> Result<Cooker, DeliveryError> {
+    check_stop(stop)?;
+    let profile = manifest
+        .delivery
+        .as_ref()
+        .ok_or(DeliveryError::MissingDeliveryProfile)?;
+    let project_schemas =
+        if profile.scenes.is_empty() && profile.assets.is_empty() && profile.boot_assets.is_empty()
+        {
+            ComponentSchemaCatalog::default()
+        } else {
+            load_schemas(project, profile, target, policy, stop, emit)?
+        };
+    if !manifest.bitmasks.is_empty() {
+        manifest.validate_bitmasks(&scene_schemas(&project_schemas)?)?;
+    }
+    Cooker::open(
+        project,
+        &manifest.paths,
+        target,
+        policy,
+        project_schemas,
+        importers,
+    )
+}
+
+fn load_schemas(
+    project: &Path,
+    profile: &ProjectDelivery,
+    target: ExportTarget,
+    policy: CookPolicy,
+    stop: &mut impl FnMut() -> bool,
+    emit: &mut impl FnMut(BuildEvent),
+) -> Result<ComponentSchemaCatalog, DeliveryError> {
+    let trusted = policy.trust == ProjectTrust::Trusted;
+    let fallback = || match target {
+        ExportTarget::Host => Ok(read_schema_cache(project)?.unwrap_or_default()),
+        ExportTarget::Web => Ok(ComponentSchemaCatalog::default()),
+    };
+    if !trusted && !project.join("Cargo.toml").try_exists()? {
+        return fallback();
+    }
+    let package = CargoPackage::read(project)?;
+    let game = package.default_binary();
+    let mut features = build_features(&package, game, target.features(profile));
+    features.extend(
+        package
+            .required_features(SCHEMA_BINARY)
+            .iter()
+            .map(String::as_str),
+    );
+    features.sort_unstable();
+    features.dedup();
+    let cache = || schema_cache_path(target, package.name(), game, &features);
+    if trusted && package.has_binary(project, SCHEMA_BINARY) {
+        let artifacts = tempfile::tempdir()?;
+        // Run nara_schema on the host with the delivery target's features.
+        let request = BuildRequest {
+            features: &features,
+            release: true,
+            no_default_features: true,
+            artifact_directory: Some(artifacts.path()),
+            ..BuildRequest::new(project, package.name(), SCHEMA_BINARY)
+        };
+        let produced = produce_schema(&request, policy.trust, &mut *stop, emit)?;
+        match policy.schema_publication {
+            SchemaPublication::None => {}
+            SchemaPublication::Delivery => produced.publish(&cache(), stop)?,
+            SchemaPublication::DeliveryAndAuthoring => {
+                produced.publish(&cache(), &mut *stop)?;
+                // Seed authoring schema cache if absent so fresh projects/MCP cook expose schemas,
+                // without overwriting an existing dev-feature authoring cache with release-only types.
+                if !project.join(SCHEMA_CACHE_PATH).try_exists()? {
+                    produced.publish(SCHEMA_CACHE_PATH, stop)?;
+                }
+            }
+        }
+        return Ok(produced.catalog);
+    }
+    // The release catalog describes this delivery profile even after an authoring refresh.
+    if let Some(catalog) = read_at(project, &cache())? {
+        return Ok(catalog);
+    }
+    fallback()
+}
+
+fn schema_cache_path(target: ExportTarget, package: &str, game: &str, features: &[&str]) -> String {
+    let mut digest = blake3::Hasher::new();
+    digest.update(b"nara.delivery.schema.release.v1\0");
+    let host = assets::host_platform();
+    let platform = target.platform();
+    for piece in [host.as_str(), platform.as_str(), package, game]
+        .into_iter()
+        .chain(features.iter().copied().collect::<BTreeSet<_>>())
+    {
+        digest.update(&(piece.len() as u64).to_le_bytes());
+        digest.update(piece.as_bytes());
+    }
+    format!(
+        "{PROJECT_STATE}/delivery-schema-{}.json",
+        digest.finalize().to_hex()
+    )
+}
+
+fn build_features<'a>(
+    package: &'a CargoPackage,
+    binary: &str,
+    extra: &'a [String],
+) -> Vec<&'a str> {
+    let mut features: Vec<_> = package
+        .required_features(binary)
+        .iter()
+        .chain(extra)
+        .map(String::as_str)
+        .collect();
+    features.sort_unstable();
+    features.dedup();
+    features
+}
+
+fn write_archive(
+    pack: &assets::Pack,
+    boot: &[AssetProductRef],
+    mut file: &fs::File,
+) -> Result<u64, DeliveryError> {
+    pack.write(&mut file, boot)?;
+    file.flush()?;
+    file.sync_all()?;
+    Ok(file.metadata()?.len())
+}
+
+fn ensure_new_destination(output: &Path) -> Result<(), DeliveryError> {
+    match fs::symlink_metadata(output) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error.into()),
+        Ok(_) => Err(DeliveryError::DestinationExists(output.to_owned())),
+    }
+}
+
+fn check_stop(stop: &mut impl FnMut() -> bool) -> Result<(), DeliveryError> {
+    if stop() {
+        Err(DeliveryError::Interrupted)
+    } else {
+        Ok(())
+    }
+}
+
+fn check_export_stop(stop: &mut impl FnMut() -> bool) -> Result<(), DeliveryError> {
+    if stop() {
+        Err(DeliveryError::ExportInterrupted)
+    } else {
+        Ok(())
+    }
+}

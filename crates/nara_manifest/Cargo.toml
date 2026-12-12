@@ -1,0 +1,18 @@
+[package]
+name = "nara_manifest"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Project manifest, paths, and schema label configuration for Nara."
+
+[dependencies]
+nara_core.workspace = true
+nara_reflect.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+toml.workspace = true
+
+[dev-dependencies]
+nara_reflect = { workspace = true, features = ["postcard"] }
+serde_json.workspace = true

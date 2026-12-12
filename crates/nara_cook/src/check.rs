@@ -1,0 +1,155 @@
+use std::path::Path;
+
+use crate::{
+    diagnostics::Diagnostic,
+    project::{
+        CargoPackage, ProjectCheckError, asset_scan_options, read_manifest_config,
+        resolve_delivery_asset,
+    },
+    source::IndexedAsset,
+};
+use nara_asset::source::ProjectAssetSource;
+use nara_asset::{
+    AssetPathScope, AssetScanError, AssetSourcePath, NpakEntryKind, ProjectAssetDatabase,
+};
+use nara_core::vfs::DirAssetSource;
+
+#[cfg(test)]
+#[path = "../tests/unit/check.rs"]
+mod tests;
+
+#[derive(Debug, Default, Clone, Copy)]
+pub struct CheckOptions {
+    pub fix_sidecars: bool,
+}
+
+/// Checks project manifests and reports rejected asset entries without changing the project.
+pub fn check_project(project_dir: &Path) -> Result<Vec<Diagnostic>, ProjectCheckError> {
+    check_project_with_options(project_dir, CheckOptions::default())
+}
+
+/// Checks project data without running project code. Sidecar discovery requires explicit opt-in.
+pub fn check_project_with_options(
+    project_dir: &Path,
+    options: CheckOptions,
+) -> Result<Vec<Diagnostic>, ProjectCheckError> {
+    let manifest = read_manifest_config(project_dir)?;
+    CargoPackage::read(project_dir)?;
+    let root = AssetSourcePath::new(manifest.paths.assets.as_str())
+        .map_err(|_| ProjectCheckError::AssetDirectory(manifest.paths.assets.clone()))?;
+    let roots = std::slice::from_ref(&root);
+    let scan_options = asset_scan_options(&manifest.paths);
+    let scan = if options.fix_sidecars {
+        #[cfg(feature = "delivery")]
+        let importers = crate::delivery::default_importers()?;
+        #[cfg(not(feature = "delivery"))]
+        let importers = nara_asset::ImporterRegistry::default();
+        ProjectAssetDatabase::discover_sidecars(project_dir, roots, &scan_options, &importers)?
+    } else {
+        let source = DirAssetSource::new(project_dir).map_err(|source| AssetScanError::Io {
+            operation: "open project directory",
+            path: project_dir.to_owned(),
+            source,
+        })?;
+        ProjectAssetDatabase::scan_read_only_with_options(&source, roots, &scan_options)?
+    };
+    let database = scan.database;
+    let mut diagnostics: Vec<_> = scan.errors.iter().map(Diagnostic::from).collect();
+    #[cfg(not(feature = "baozi-importer"))]
+    for record in database.records().filter(|record| {
+        record.meta().is_some_and(|meta| {
+            // An empty tuple accepts whitespace and comments inside the parentheses.
+            meta.importer() == nara_asset::MODEL_IMPORTER && meta.settings::<[(); 0]>().is_err()
+        })
+    }) {
+        let path = record.path();
+        let mut diagnostic = Diagnostic::error(
+            "nara.import.baozi_unavailable", "import",
+            format!("validating custom Baozi sidecar settings for {path} requires the baozi-importer feature"),
+        ).at_path(path.to_string());
+        diagnostic.asset_id = Some(record.stable_id());
+        diagnostics.push(diagnostic);
+    }
+    #[cfg(feature = "baozi-importer")]
+    diagnostics.extend(crate::source::check_model_settings(
+        project_dir,
+        &root,
+        &database,
+    )?);
+    diagnostics.extend(crate::heightfield::check_sources(
+        project_dir,
+        &root,
+        &database,
+    )?);
+    diagnostics.extend(check_tabular_sources(project_dir, &database)?);
+    if let Some(profile) = manifest.delivery {
+        let scope = AssetPathScope::under(root);
+        for (field, assets) in [
+            ("scenes", profile.scenes),
+            ("assets", profile.assets),
+            ("boot_assets", profile.boot_assets),
+        ] {
+            diagnostics.extend(assets.iter().filter_map(|asset| {
+                let id = match resolve_delivery_asset(&database, &scope, field, asset) {
+                    Ok(id) => id,
+                    Err(error) => return Some(Diagnostic::from(&error)),
+                };
+                if field != "scenes" {
+                    return None;
+                }
+                let record = database.record_for_stable_id(id)?;
+                let importer = record.meta()?.importer();
+                let kind = nara_asset::authoring_importer_primary_kind(importer);
+                let no_scene = importer == nara_asset::SHADER_LIB_IMPORTER
+                    || kind.is_some_and(|kind| kind != NpakEntryKind::Scene)
+                    || crate::tabular::TabularFormat::for_importer(importer).is_some();
+                no_scene.then(|| {
+                    let mut diagnostic = Diagnostic::error(
+                        "nara.manifest.wrong_scene_kind", "manifest",
+                        format!("[delivery] scenes expects a Scene product, but '{asset}' uses importer '{importer}'"),
+                    ).at_path(record.path().to_string());
+                    diagnostic.asset_id = Some(id);
+                    diagnostic
+                })
+            }));
+        }
+    }
+    Ok(diagnostics)
+}
+
+fn check_tabular_sources(
+    project: &Path,
+    database: &ProjectAssetDatabase,
+) -> Result<Vec<Diagnostic>, ProjectCheckError> {
+    use crate::tabular::TabularFormat;
+
+    let mut assets = database
+        .records()
+        .filter_map(IndexedAsset::new)
+        .filter_map(|asset| Some((asset, TabularFormat::for_importer(asset.meta().importer())?)))
+        .peekable();
+    if assets.peek().is_none() {
+        return Ok(Vec::new());
+    }
+    let directory = DirAssetSource::new(project).map_err(|source| AssetScanError::Io {
+        operation: "open project directory",
+        path: project.to_owned(),
+        source,
+    })?;
+    let source = ProjectAssetSource::new(&directory, database);
+    Ok(assets
+        .filter_map(|(asset, format)| {
+            let result = asset
+                .read(&source, format.source_limit() as u64)
+                .map_err(|error| error.to_string())
+                .and_then(|bytes| {
+                    format
+                        .validate(&bytes, asset.meta())
+                        .map_err(|error| error.to_string())
+                });
+            result.err().map(|message| {
+                asset.locate(Diagnostic::error("nara.import.tabular", "import", message))
+            })
+        })
+        .collect())
+}

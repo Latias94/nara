@@ -88,7 +88,10 @@ class CoreDependencyTests(unittest.TestCase):
 
     def test_rejects_shipping_dependencies_in_every_profile(self):
         for profile in ("headless", "2d", "3d", "full-2d", "full-3d"):
-            for forbidden in ("tempfile", "nara_dev_protocol", "nara_editor_ipc"):
+            for forbidden in (
+                "tempfile", "nara_dev_protocol", "nara_editor_ipc", "nara_manifest",
+                "nara_bake_lighting", "nara_cook", "nara_project", "nara_cli", "nara_shot",
+            ):
                 with self.subTest(profile=profile, forbidden=forbidden):
                     def graph(*args, edges):
                         if args == ("-p", "nara", "--no-default-features", "--features", profile, "--target", "all"):
@@ -117,6 +120,29 @@ class CoreDependencyTests(unittest.TestCase):
                 with patch.object(check_boundaries, "packages", side_effect=graph):
                     with self.assertRaisesRegex(SystemExit, rf"includes forbidden packages: {forbidden}$"):
                         check_boundaries.check_core_dependency_boundaries()
+
+    def test_tooling_graphs_reject_gpu_window_and_other_dimension_dependencies(self):
+        cases = (
+            ("nara_manifest", ("--all-features", "--target", "all"),
+             ("wgpu", "winit", "rapier2d", "rapier3d", "rerecast", "nara_audio")),
+            ("nara_bake_lighting", ("--all-features", "--target", "all"), ("wgpu", "winit")),
+            ("nara_cook", ("--all-features", "--target", "all"), ("wgpu", "winit")),
+            ("nara_cook", ("--no-default-features", "--features", "2d", "--target", "all"),
+             ("wgpu", "winit", "rapier3d", "rerecast", "nara_bake_lighting", "nara_pbr_shader")),
+        )
+        for owner, options, forbidden in cases:
+            for dependency in forbidden:
+                with self.subTest(owner=owner, options=options, dependency=dependency):
+                    def graph(*args, edges):
+                        self.assertEqual(edges, "normal,build")
+                        allowed = {"nara_physics2d", "nara_render_2d"}
+                        if args == ("-p", owner, *options):
+                            return allowed | {dependency}
+                        return allowed
+
+                    with patch.object(check_boundaries, "packages", side_effect=graph):
+                        with self.assertRaisesRegex(SystemExit, rf"includes forbidden packages: {dependency}$"):
+                            check_boundaries.check_tooling_boundaries()
 
     def test_play_requires_the_protocol_package_and_the_window_feature(self):
         with patch.object(check_boundaries, "resolved_features") as graph:

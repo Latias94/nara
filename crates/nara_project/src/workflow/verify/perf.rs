@@ -6,10 +6,9 @@ use super::{
     BuildEvent, Diagnostic, DiagnosticSeverity, OutputLine, ProjectInspection, ProjectTrust,
     VerifyOptions, VerifyReport,
 };
-use crate::{
-    BudgetLimits,
-    workflow::{inspect::inspect_scene, read_manifest_config, shot::find_helper},
-};
+use nara_manifest::BudgetLimits;
+
+use crate::workflow::{inspect::inspect_scene, read_manifest_config, shot::find_helper};
 
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]

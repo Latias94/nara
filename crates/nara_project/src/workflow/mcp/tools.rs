@@ -12,8 +12,9 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 
 use super::{McpOptions, editor};
+use nara_manifest::BudgetLimits;
+
 use crate::{
-    BudgetLimits,
     play::{BuildEvent, BuildRequest, OutputLine, ProjectTrust},
     workflow::{
         CargoPackage, CheckOptions, SCHEMA_BINARY, SCHEMA_CACHE_PATH, check_project_with_options,

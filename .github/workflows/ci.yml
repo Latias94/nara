@@ -95,7 +95,9 @@ jobs:
         run: python -m unittest ci.test_check_boundaries
       - name: Test Web Export bootstrap
         if: runner.os == 'Linux'
-        run: node --test crates/nara_project/src/workflow/delivery/web/boot.test.mjs
+        run: node --test crates/nara_cook/src/delivery/web/boot.test.mjs
+      - name: Check 2D-only Cook
+        run: cargo check --locked -p nara_cook --no-default-features --features 2d
       - name: Check the standalone shared viewport
         run: cargo check --locked --manifest-path examples/shared-viewport/Cargo.toml --all-targets
       - name: Resolve a single WGPU package
@@ -130,8 +132,8 @@ jobs:
         run: |
           for template in 2d 3d; do
             starter="$RUNNER_TEMP/smoke-game-$template"
-            cargo run --locked -p nara_project -- new "$starter" --package smoke-game --nara-checkout . --template "$template"
-            cargo run --locked -p nara_project -- check "$starter"
+            cargo run --locked -p nara_cli -- new "$starter" --package smoke-game --nara-checkout . --template "$template"
+            cargo run --locked -p nara_cli -- check "$starter"
             cargo check --manifest-path "$starter/Cargo.toml" --features desktop --all-targets
             cargo check --manifest-path "$starter/Cargo.toml" --locked --no-default-features --features desktop --bin game
             wgpu=$(cargo tree --manifest-path "$starter/Cargo.toml" --locked --target all --features desktop --invert wgpu --depth 0 --color never)
@@ -218,7 +220,7 @@ jobs:
         if: matrix.suite == 'core'
         # The render and overlay suites cover the 3D renderer, editor gizmos, and GPU-only targets.
         run: >-
-          cargo nextest run --locked --workspace --exclude nara_render_3d --exclude nara_editor_gizmo --lib --bins --tests
+          cargo nextest run --locked --workspace --exclude nara_render_3d --exclude nara_editor_gizmo --exclude nara_shot --lib --bins --tests
           --features nara/headless,nara/desktop-winit,nara/gamepad,nara/parallel-executor,nara/physics-2d,nara/physics-3d,nara/profiling,nara/render-wgpu,nara/scene-cook,nara/shader-wesl
           --features nara_asset/hot-reload,nara_audio/scene-runtime,nara_input/serde,nara_nav/nav-bake,nara_physics2d/debug-draw,nara_physics3d/debug-draw,nara_project/baozi-importer
           --features nara/runtime-2d,nara/save,nara_render_2d/sprite-render,nara_scene/postcard,nara_scene/serde,nara_ui/fret-authoring
@@ -239,7 +241,16 @@ jobs:
           -E 'binary(=integration) & test(/^builtin_schema_round_trip::/)' --no-tests fail
       - name: Test offscreen capture helper without GPU
         if: matrix.suite == 'core'
-        run: cargo nextest run --locked -p nara --bin nara-shot --features tool-shot --no-tests fail
+        run: cargo nextest run --locked -p nara_shot --no-tests fail
+      - name: Test the 2D-only Cook pipeline
+        if: matrix.suite == 'core'
+        run: cargo nextest run --locked -p nara_cook --no-default-features --features 2d --test cook_2d --no-tests fail
+      - name: Test offscreen capture helper on software Vulkan
+        if: matrix.suite == 'render'
+        env:
+          WGPU_BACKEND: vulkan
+          NARA_WGPU_FORCE_FALLBACK: "1"
+        run: cargo nextest run --locked -p nara_shot --run-ignored only --no-tests fail
       - name: Test audio device startup fallback
         if: matrix.suite == 'core'
         run: >-
@@ -301,7 +312,7 @@ jobs:
           WGPU_BACKEND: vulkan
           NARA_WGPU_FORCE_FALLBACK: "1"
         run: |
-          cargo run --locked -p nara_project --example cook_pbr_fixture -- "$RUNNER_TEMP/nara-pbr.npak"
+          cargo run --locked -p nara_cook --example cook_pbr_fixture -- "$RUNNER_TEMP/nara-pbr.npak"
           cargo run --locked --example pbr_demo --features render-2d,render-3d,desktop-winit,scene-cooked -- --verify-cooked "$RUNNER_TEMP/nara-pbr.npak"
           for probe in --verify-materials --verify-msaa --verify-local-shadows --verify-ibl; do
             cargo run --locked --example pbr_demo --features render-2d,render-3d,desktop-winit,scene-cooked -- "$probe"
@@ -336,7 +347,7 @@ jobs:
           WGPU_BACKEND: vulkan
           NARA_WGPU_FORCE_FALLBACK: "1"
         run: |
-          cargo run --locked -p nara_project --features baozi-importer -- cook reference-game-3d --trusted
+          cargo run --locked -p nara_cli -- cook reference-game-3d --trusted
           cargo nextest run --manifest-path reference-game-3d/Cargo.toml --locked --no-tests fail
           cargo run --manifest-path reference-game-3d/Cargo.toml --locked -- --verify-replay
           cargo run --manifest-path reference-game-3d/Cargo.toml --locked -- --verify-3d
@@ -390,7 +401,7 @@ jobs:
           fallback: none
       - name: Cook and test Relay Vault
         run: |
-          cargo run --locked -p nara_project --features baozi-importer -- cook reference-game-3d --trusted
+          cargo run --locked -p nara_cli -- cook reference-game-3d --trusted
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo nextest run --manifest-path reference-game-3d/Cargo.toml --locked --no-tests fail
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -428,7 +439,7 @@ jobs:
         run: |
           for template in 2d 3d; do
             starter="$RUNNER_TEMP/wasm-game-$template"
-            cargo run --locked -p nara_project --no-default-features --features replay -- new "$starter" --package wasm-game --nara-checkout . --template "$template"
+            cargo run --locked -p nara_cli --no-default-features -- new "$starter" --package wasm-game --nara-checkout . --template "$template"
             cargo check --manifest-path "$starter/Cargo.toml" --no-default-features --features desktop --bin game --target wasm32-unknown-unknown
           done
 
@@ -468,7 +479,7 @@ jobs:
           NARA_REQUIRE_WASM_REPLAY: "1"
         run: |
           node --version
-          cargo nextest run --locked -p nara_project --features baozi-importer \
+          cargo nextest run --locked -p nara_cli \
             -E 'test(trusted_wasm_replay_steps_both_physics_dimensions_and_compares_on_the_host)' --no-tests fail
       - name: Export with wasm-opt and report the largest Wasm items
         shell: bash
@@ -477,7 +488,7 @@ jobs:
         run: |
           export NARA_WASM_OPT="$(command -v wasm-opt)"
           bundle="$RUNNER_TEMP/$NARA_WEB_PROJECT-web"
-          cargo run --locked -p nara_project --features baozi-importer -- \
+          cargo run --locked -p nara_cli -- \
             export "$NARA_WEB_PROJECT" --target web --out "$bundle" --trusted
           {
             echo '### Web executable sizes in bytes'

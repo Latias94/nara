@@ -2576,14 +2576,12 @@ version = "0.1.0"
 dependencies = [
  "blake3",
  "bytemuck",
- "image",
  "nara_animation",
  "nara_app",
  "nara_asset",
  "nara_audio",
  "nara_content",
  "nara_core",
- "nara_dev_protocol",
  "nara_ecs",
  "nara_editor_core",
  "nara_gameplay_3d",
@@ -2604,10 +2602,7 @@ dependencies = [
  "nara_window",
  "nara_world_3d",
  "raw-window-handle",
- "serde_json",
  "tempfile",
- "thiserror 2.0.21",
- "windows-sys 0.101.0",
 ]
 
 [[package]]
@@ -2694,6 +2689,50 @@ dependencies = [
 ]
 
 [[package]]
+name = "nara_bake_lighting"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "nara_asset",
+ "nara_cook",
+ "nara_core",
+ "nara_reflect",
+ "nara_render_data",
+ "nara_scene",
+ "ron",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "nara_cli"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "ctrlc",
+ "libc",
+ "nara_app",
+ "nara_asset",
+ "nara_bake_lighting",
+ "nara_cook",
+ "nara_core",
+ "nara_dev_protocol",
+ "nara_ecs",
+ "nara_editor_ipc",
+ "nara_input",
+ "nara_manifest",
+ "nara_project",
+ "nara_reflect",
+ "nara_scene",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "toml",
+]
+
+[[package]]
 name = "nara_content"
 version = "0.1.0"
 dependencies = [
@@ -2706,6 +2745,42 @@ dependencies = [
  "ron",
  "serde",
  "thiserror 2.0.21",
+]
+
+[[package]]
+name = "nara_cook"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "brotli",
+ "flate2",
+ "libc",
+ "nara_animation",
+ "nara_app",
+ "nara_asset",
+ "nara_audio",
+ "nara_content",
+ "nara_core",
+ "nara_ecs",
+ "nara_import_baozi",
+ "nara_manifest",
+ "nara_nav",
+ "nara_pbr_shader",
+ "nara_physics2d",
+ "nara_physics3d",
+ "nara_reflect",
+ "nara_render_2d",
+ "nara_render_core",
+ "nara_render_data",
+ "nara_scene",
+ "nara_ui",
+ "rustix 1.1.6",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+ "toml",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]
@@ -2764,6 +2839,7 @@ dependencies = [
  "nara_core",
  "nara_dev_protocol",
  "nara_editor_ipc",
+ "nara_manifest",
  "nara_project",
  "nara_reflect",
  "nara_render_data",
@@ -2868,6 +2944,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "nara_manifest"
+version = "0.1.0"
+dependencies = [
+ "nara_core",
+ "nara_reflect",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "toml",
+]
+
+[[package]]
 name = "nara_material_derive"
 version = "0.1.0"
 dependencies = [
@@ -2961,32 +3049,25 @@ name = "nara_project"
 version = "0.1.0"
 dependencies = [
  "blake3",
- "brotli",
  "ctrlc",
- "flate2",
  "libc",
- "nara_animation",
  "nara_app",
  "nara_asset",
- "nara_audio",
- "nara_content",
+ "nara_bake_lighting",
+ "nara_cook",
  "nara_core",
  "nara_dev_protocol",
  "nara_ecs",
  "nara_editor_ipc",
  "nara_import_baozi",
  "nara_input",
+ "nara_manifest",
  "nara_nav",
- "nara_pbr_shader",
  "nara_physics2d",
  "nara_physics3d",
  "nara_reflect",
- "nara_render_2d",
- "nara_render_core",
  "nara_render_data",
  "nara_scene",
- "nara_ui",
- "rustix 1.1.6",
  "serde",
  "serde_json",
  "tempfile",
@@ -3184,6 +3265,21 @@ version = "0.1.0"
 dependencies = [
  "naga",
  "wesl",
+]
+
+[[package]]
+name = "nara_shot"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "image",
+ "nara",
+ "nara_dev_protocol",
+ "nara_project",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]

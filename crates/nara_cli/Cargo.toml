@@ -1,0 +1,44 @@
+[package]
+name = "nara_cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Command-line tools for Nara projects."
+
+[features]
+default = ["baozi-importer"]
+baozi-importer = ["delivery", "nara_project/baozi-importer"]
+delivery = ["dep:nara_bake_lighting", "nara_project/delivery"]
+
+[target.'cfg(any(target_os = "linux", target_os = "macos", windows))'.dependencies]
+ctrlc = { version = "3.5", features = ["termination"] }
+nara_bake_lighting = { workspace = true, optional = true }
+nara_cook.workspace = true
+nara_dev_protocol.workspace = true
+nara_project = { workspace = true, features = ["replay"] }
+nara_reflect = { workspace = true, features = ["serde"] }
+serde.workspace = true
+serde_json.workspace = true
+
+[target.'cfg(any(target_os = "linux", target_os = "macos", windows))'.dev-dependencies]
+blake3.workspace = true
+nara_app = { workspace = true, features = ["profiling"] }
+nara_asset = { workspace = true, features = ["cook"] }
+nara_core.workspace = true
+nara_ecs.workspace = true
+nara_editor_ipc.workspace = true
+nara_input = { workspace = true, features = ["replay"] }
+nara_manifest.workspace = true
+nara_scene = { workspace = true, features = ["cook"] }
+tempfile.workspace = true
+toml.workspace = true
+
+[target.'cfg(unix)'.dev-dependencies]
+libc.workspace = true
+
+[[bin]]
+name = "nara"
+path = "src/bin/nara.rs"
+# The CLI name shares the facade library's rustdoc output path.
+doc = false

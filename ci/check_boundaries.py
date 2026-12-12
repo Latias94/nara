@@ -20,8 +20,12 @@ SHIPPING_PROFILES = ("headless", "2d", "3d", "full-2d", "full-3d")
 EDITOR_PACKAGE_PATTERN = (
     r"(?:open[-_]gpui|gpui)(?:[-_]|$)|nara[-_](?:editor|tooling)(?:[-_]|$)|dear[-_]imgui"
 )
+TOOLING_PACKAGES = (
+    "nara_manifest", "nara_bake_lighting", "nara_cook", "nara_project", "nara_cli", "nara_shot",
+)
+TOOLING_PATTERN = rf"^(?:{'|'.join(TOOLING_PACKAGES)})$"
 SHIPPING_BANS = re.compile(
-    rf"{EDITOR_PACKAGE_PATTERN}|nara_project$|bevy_reflect$|baozi(?:[-_]|$)|nara_import_baozi$"
+    rf"{EDITOR_PACKAGE_PATTERN}|{TOOLING_PATTERN}|bevy_reflect$|baozi(?:[-_]|$)|nara_import_baozi$"
     r"|fret[-_]host(?:[-_]|$)|dockspace(?:[-_]|$)"
 )
 RUNTIME_WESL = re.compile(r"^(?:wesl(?:-.*)?|wgsl-parse|wgsl-types)$")
@@ -61,9 +65,27 @@ def check_core_dependency_boundaries():
         check_dependencies(package, headless_tooling_bans, *all_configurations)
     for profile in SHIPPING_PROFILES:
         check_dependencies(
-            "nara", re.compile(r"^(?:tempfile|nara_dev_protocol|nara_editor_ipc)$"),
+            "nara", re.compile(rf"{TOOLING_PATTERN}|^(?:tempfile|nara_dev_protocol|nara_editor_ipc)$"),
             "--no-default-features", "--features", profile, "--target", "all",
         )
+
+
+def check_tooling_boundaries():
+    all_configurations = ("--all-features", "--target", "all")
+    headless = re.compile(rf"{EDITOR_PACKAGE_PATTERN}|^(?:wgpu|winit)$")
+    for package in ("nara_bake_lighting", "nara_cook", "nara_project", "nara_cli"):
+        check_dependencies(package, headless, *all_configurations, allowed=("nara_editor_ipc",))
+    check_dependencies(
+        "nara_manifest",
+        re.compile(r"^(?:wgpu|winit|rapier.*|rerecast|nara_audio)$"),
+        *all_configurations,
+    )
+    check_dependencies(
+        "nara_cook",
+        re.compile(r"^(?:wgpu|winit|rapier3d.*|rerecast|nara_bake_lighting|nara_pbr_shader)$"),
+        "--no-default-features", "--features", "2d", "--target", "all",
+        required=("nara_physics2d", "nara_render_2d"),
+    )
 
 
 def check_shipping_profile_features(features):
@@ -256,7 +278,8 @@ def check_locked_versions():
     expected = ("30.0.2", "registry+https://github.com/rust-lang/crates.io-index")
     root = tomllib.loads(Path("Cargo.toml").read_text(encoding="utf-8"))
     release = root["workspace"]["package"]["version"]
-    manifests = [Path("Cargo.toml"), *Path("crates").glob("nara_*/Cargo.toml")]
+    manifests = [Path("Cargo.toml"), *Path("crates").glob("nara_*/Cargo.toml"),
+                 *Path("tools").glob("nara_*/Cargo.toml")]
     manifests += [Path(path).with_name("Cargo.toml") for path in LOCKFILES[1:]]
     for manifest in sorted(set(manifests)):
         package = tomllib.loads(manifest.read_text(encoding="utf-8"))["package"]
@@ -393,6 +416,18 @@ def check_source_size():
         print(f"  The tests/ directory has {integration_tests:,} additional Rust lines.")
 
 
+def check_tooling_source_size():
+    for name in TOOLING_PACKAGES:
+        source = Path("tools/nara_shot") if name == "nara_shot" else Path("crates", name, "src")
+        total = sum(len(path.read_text(encoding="utf-8").splitlines()) for path in source.rglob("*.rs"))
+        if name == "nara_project" and total > 15_000:
+            raise SystemExit(f"{source.as_posix()} has {total:,} Rust lines, above the 15,000-line limit")
+        print(f"{source.as_posix()}: {total:,} Rust lines")
+    adr = Path("docs/architecture/adr/ADR-001-workspace-and-dependency-law.md")
+    lines = len(adr.read_text(encoding="utf-8").splitlines())
+    print(f"{adr.name}: {lines} lines")
+
+
 def check_release_files():
     reference = Path("docs/design/editor-reference")
     documents = [Path(name) for name in ("README.md", "STRATEGY.md", "CHANGELOG.md")]
@@ -444,6 +479,7 @@ def check_linux_audio():
 
 if __name__ == "__main__":
     check_core_dependency_boundaries()
+    check_tooling_boundaries()
     check_headless_physics_2d()
     check_headless_3d_simulation()
     check_headless_3d_interaction()
@@ -545,10 +581,6 @@ if __name__ == "__main__":
     check_dependencies("nara_animation", re.compile(r"^(?:wgpu|winit)$"), "--all-features", "--target", "all")
     check_dependencies("nara_scene_data", re.compile(r"^(?:nara_animation|spade|wgpu|winit)$"), "--all-features", "--target", "all")
     check_dependencies("nara_shader_build", re.compile(r"^(?:wgpu|winit|nara_ecs|bevy_ecs)$"), "--all-features")
-    check_dependencies(
-        "nara_project", re.compile(rf"{EDITOR_PACKAGE_PATTERN}|^(?:wgpu|winit)$"),
-        "--all-features", allowed=("nara_editor_ipc",),
-    )
     check_dependencies("nara_import_baozi", re.compile(rf"{EDITOR_PACKAGE_PATTERN}|^(?:wgpu|winit)$"))
     check_dependencies(
         "nara_render_data",
@@ -577,11 +609,12 @@ if __name__ == "__main__":
     for manifest in sorted(Path("crates").glob("nara_*/Cargo.toml")):
         with manifest.open("rb") as stream:
             package = tomllib.load(stream)["package"]["name"]
-        if not editor_packages.match(package) and package not in {"nara_project", "nara_import_baozi"}:
+        if not editor_packages.match(package) and package not in (*TOOLING_PACKAGES, "nara_import_baozi"):
             check_dependencies(package, SHIPPING_BANS, "--all-features", "--target", "all")
     check_locked_versions()
     check_rust_sources()
     check_source_size()
+    check_tooling_source_size()
     check_release_files()
     check_linux_audio()
     first_game = Path("examples/first_game.rs")

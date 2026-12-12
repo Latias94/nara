@@ -1,0 +1,514 @@
+//! Code-first project configuration from `nara.toml`.
+
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    num::NonZeroU32,
+};
+
+use nara_core::{AssetId, source::AssetSourcePath, vfs::VfsPath};
+use nara_reflect::{ComponentSchema, ComponentValueShape, validate_bitmask_registry_name};
+use serde::{Deserialize, Deserializer, de::Error as _};
+
+impl BudgetLimits {
+    /// Applies values supplied by a more specific configuration.
+    pub fn override_with(&self, overrides: &Self) -> Self {
+        Self {
+            max_vram_mb: overrides.max_vram_mb.or(self.max_vram_mb),
+            max_steady_gpu_allocs: overrides
+                .max_steady_gpu_allocs
+                .or(self.max_steady_gpu_allocs),
+            max_frame_p95_ms: overrides.max_frame_p95_ms.or(self.max_frame_p95_ms),
+            max_entities: overrides.max_entities.or(self.max_entities),
+            max_resident_assets: overrides.max_resident_assets.or(self.max_resident_assets),
+            max_assets: overrides.max_assets.or(self.max_assets),
+            max_source_bytes: overrides.max_source_bytes.or(self.max_source_bytes),
+            max_archive_bytes: overrides.max_archive_bytes.or(self.max_archive_bytes),
+            max_cooked_products: overrides.max_cooked_products.or(self.max_cooked_products),
+            max_draw_calls: overrides.max_draw_calls.or(self.max_draw_calls),
+            max_frame_ms: overrides.max_frame_ms.or(self.max_frame_ms),
+            baseline_draw_calls: overrides.baseline_draw_calls.or(self.baseline_draw_calls),
+        }
+    }
+}
+
+/// The tooling metadata in `nara.toml`. Game settings are configured in Rust.
+#[derive(Debug, Clone, PartialEq, Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProjectManifest<A = DeliveryAsset> {
+    pub project: ProjectInfo,
+    #[serde(default)]
+    pub paths: ProjectPaths,
+    pub window: Option<ProjectWindow>,
+    #[serde(default)]
+    pub editor: ProjectEditor,
+    pub delivery: Option<ProjectDelivery<A>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub verify: Option<ProjectVerify>,
+    /// Human-readable names for individual bits, keyed by Schema bitmask registry name.
+    #[serde(
+        default,
+        deserialize_with = "bitmask_tables",
+        skip_serializing_if = "BTreeMap::is_empty"
+    )]
+    pub bitmasks: BTreeMap<String, BitmaskLabels>,
+    /// Project-wide settings keyed by plugin ID. Each plugin owns its table's schema.
+    #[serde(
+        default,
+        deserialize_with = "plugin_tables",
+        skip_serializing_if = "BTreeMap::is_empty"
+    )]
+    pub plugins: BTreeMap<String, toml::Table>,
+}
+
+/// Labels indexed by bit position in ascending order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BitmaskLabels(BTreeMap<u8, String>);
+
+impl BitmaskLabels {
+    pub fn iter(&self) -> impl Iterator<Item = (u8, &str)> {
+        self.0.iter().map(|(&bit, label)| (bit, label.as_str()))
+    }
+}
+
+impl serde::Serialize for BitmaskLabels {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_map(self.iter().map(|(bit, label)| (bit.to_string(), label)))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("bitmask registry {registry:?} labels bit {bit}, outside its schema width of {width} bits")]
+pub struct BitmaskLabelError {
+    pub registry: String,
+    pub bit: u8,
+    pub width: u8,
+}
+
+fn bitmask_tables<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<BTreeMap<String, BitmaskLabels>, D::Error> {
+    let tables = BTreeMap::<String, BTreeMap<String, String>>::deserialize(deserializer)?;
+    let mut registries = BTreeMap::new();
+    for (registry, labels) in tables {
+        validate_bitmask_registry_name(&registry).map_err(|error| {
+            D::Error::custom(format!(
+                "invalid bitmask registry name {registry:?}: {error}"
+            ))
+        })?;
+        let mut used_labels = BTreeSet::new();
+        let mut indexed = BTreeMap::new();
+        for (index, label) in labels {
+            let bit = index
+                .parse::<u8>()
+                .ok()
+                .filter(|bit| *bit < 64 && bit.to_string() == index)
+                .ok_or_else(|| {
+                    D::Error::custom(format!(
+                        "bitmask {registry:?} index {index:?} must be a decimal bit position in 0..64"
+                    ))
+                })?;
+            if label.trim().is_empty() || label.chars().any(char::is_control) {
+                return Err(D::Error::custom(format!(
+                    "bitmask {registry:?} index {bit} needs a visible label"
+                )));
+            }
+            if !used_labels.insert(label.trim().to_owned()) {
+                return Err(D::Error::custom(format!(
+                    "bitmask {registry:?} repeats the label {label:?}"
+                )));
+            }
+            indexed.insert(bit, label);
+        }
+        registries.insert(registry, BitmaskLabels(indexed));
+    }
+    Ok(registries)
+}
+
+impl ProjectManifest {
+    pub fn parse_toml(source: &str) -> Result<Self, toml::de::Error> {
+        toml::from_str(source)
+    }
+}
+
+impl<A> ProjectManifest<A> {
+    /// Checks the labels against every use of their registry in an admitted schema catalog.
+    pub fn validate_bitmasks(&self, schemas: &[ComponentSchema]) -> Result<(), BitmaskLabelError> {
+        if !self.bitmasks.is_empty() {
+            for field in schemas.iter().flat_map(ComponentSchema::fields) {
+                self.validate_bitmask_shape(field.shape())?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Looks up the labels for a field and reports labels outside its declared width.
+    pub fn bitmask_labels(
+        &self,
+        registry: &str,
+        width: u8,
+    ) -> Result<Option<&BitmaskLabels>, BitmaskLabelError> {
+        let labels = self.bitmasks.get(registry);
+        if let Some(labels) = labels
+            && let Some((&bit, _)) = labels.0.range(width..).next()
+        {
+            return Err(BitmaskLabelError {
+                registry: registry.into(),
+                bit,
+                width,
+            });
+        }
+        Ok(labels)
+    }
+
+    fn validate_bitmask_shape(&self, shape: &ComponentValueShape) -> Result<(), BitmaskLabelError> {
+        use ComponentValueShape as Shape;
+
+        match shape {
+            Shape::Bitmask {
+                bits,
+                registry: Some(registry),
+            } => {
+                self.bitmask_labels(registry, *bits)?;
+            }
+            Shape::Record { members } => {
+                for member in members {
+                    self.validate_bitmask_shape(&member.shape)?;
+                }
+            }
+            Shape::Enum { variants } => {
+                for payload in variants
+                    .iter()
+                    .filter_map(|variant| variant.payload.as_ref())
+                {
+                    self.validate_bitmask_shape(payload)?;
+                }
+            }
+            Shape::List { item }
+            | Shape::Set { item }
+            | Shape::KeyedList { item, .. }
+            | Shape::Map { value: item }
+            | Shape::Optional { value: item } => {
+                self.validate_bitmask_shape(item)?;
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProjectInfo {
+    #[serde(deserialize_with = "nonempty")]
+    pub name: String,
+    #[serde(deserialize_with = "nonempty")]
+    pub version: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, serde::Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ProjectPaths {
+    /// Portable path relative to the project directory. Defaults to `assets`.
+    #[serde(deserialize_with = "asset_path")]
+    pub assets: String,
+    /// Project-root ignore rules using the same syntax as `.naraignore`.
+    pub ignore: Vec<String>,
+}
+
+impl Default for ProjectPaths {
+    fn default() -> Self {
+        Self {
+            assets: "assets".into(),
+            ignore: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq, Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProjectWindow {
+    #[serde(default, deserialize_with = "optional_nonempty")]
+    pub title: Option<String>,
+    pub width: Option<NonZeroU32>,
+    pub height: Option<NonZeroU32>,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq, Deserialize, serde::Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ProjectEditor {
+    pub play: EditorPlayMode,
+}
+
+/// Defaults for opt-in verification gates in `nara.toml`.
+#[derive(Debug, Default, Clone, PartialEq, Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProjectVerify {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub budget: Option<BudgetLimits>,
+}
+
+/// Inclusive `[verify.budget]` limits. The perf suite measures authored scenes,
+/// artifacts, and captures; the runtime budget gate measures a running scene.
+/// Omitted metrics are unlimited in this configuration layer.
+#[derive(Debug, Default, Clone, PartialEq, Deserialize, serde::Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct BudgetLimits {
+    /// Total measured VRAM, in units of 1,048,576 bytes.
+    #[serde(deserialize_with = "optional_budget_float")]
+    pub max_vram_mb: Option<f64>,
+    /// Maximum buffers plus textures created in any one measured steady-state frame.
+    pub max_steady_gpu_allocs: Option<u64>,
+    /// Nearest-rank 95th percentile of measured CPU frame durations, in milliseconds.
+    #[serde(deserialize_with = "optional_budget_float")]
+    pub max_frame_p95_ms: Option<f64>,
+    /// Entity count limit for both expanded authored scenes and runtime snapshots.
+    pub max_entities: Option<u64>,
+    pub max_resident_assets: Option<u64>,
+    /// Number of indexed authoring assets.
+    pub max_assets: Option<u64>,
+    pub max_source_bytes: Option<u64>,
+    pub max_archive_bytes: Option<u64>,
+    pub max_cooked_products: Option<u64>,
+    pub max_draw_calls: Option<u64>,
+    /// Maximum duration of a captured render frame, in milliseconds.
+    #[serde(deserialize_with = "optional_budget_float")]
+    pub max_frame_ms: Option<f64>,
+    /// Reference draw-call count for the perf badge (not a limit).
+    pub baseline_draw_calls: Option<u32>,
+}
+
+fn optional_budget_float<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<f64>, D::Error> {
+    let value = Option::<f64>::deserialize(deserializer)?;
+    if value.is_some_and(|value| !value.is_finite() || value < 0.0) {
+        return Err(D::Error::custom(
+            "expected a finite nonnegative budget limit",
+        ));
+    }
+    Ok(value)
+}
+
+/// How the editor launches the project's default game binary.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Deserialize, serde::Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum EditorPlayMode {
+    /// Supervise an ordinary game process with its usual startup.
+    #[default]
+    External,
+    /// Pass `--editor-play PATH` and use the editor's control protocol.
+    Snapshot,
+}
+
+/// Stable asset roots and additional Cargo features for standalone export.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, serde::Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ProjectDelivery<A = DeliveryAsset> {
+    /// Entry scenes, in startup order.
+    pub scenes: Vec<A>,
+    /// Additional assets to cook even when no scene refers to them.
+    pub assets: Vec<A>,
+    /// Additional roots to pack into the boot segment with the first scene.
+    pub boot_assets: Vec<A>,
+    /// Features added to the game binary's required features with Cargo defaults disabled.
+    pub features: Vec<String>,
+    /// Replaces `features` when exporting for the web. The binary's required features still apply.
+    pub web_features: Option<Vec<String>>,
+    /// A project-relative directory whose contents are copied to the root of the web bundle.
+    #[serde(deserialize_with = "web_static_directory")]
+    pub web_static_dir: Option<String>,
+    /// An optional ES module from `web_static_dir` with `beforeInit` and `afterInit` hooks.
+    #[serde(deserialize_with = "web_module")]
+    pub web_boot_module: Option<String>,
+    /// Portable project-relative files and directories copied at the same paths in host exports.
+    /// Use exact-case, whitespace-free paths with forward slashes and list each subtree once.
+    /// Web exports use `web_static_dir` for static content.
+    #[serde(default, deserialize_with = "desktop_extra_files")]
+    pub extra_files: Vec<String>,
+}
+
+impl<A> Default for ProjectDelivery<A> {
+    fn default() -> Self {
+        Self {
+            scenes: Vec::new(),
+            assets: Vec::new(),
+            boot_assets: Vec::new(),
+            features: Vec::new(),
+            web_features: None,
+            web_static_dir: None,
+            web_boot_module: None,
+            extra_files: Vec::new(),
+        }
+    }
+}
+
+/// An asset UUID or an exact, portable source path.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DeliveryAsset {
+    Id(AssetId),
+    Path(AssetSourcePath),
+}
+
+impl std::fmt::Display for DeliveryAsset {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Id(id) => id.fmt(f),
+            Self::Path(path) => path.fmt(f),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for DeliveryAsset {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value = String::deserialize(deserializer)?;
+        if let Ok(id) = value.parse() {
+            return Ok(Self::Id(id));
+        }
+        AssetSourcePath::new(value)
+            .map(Self::Path)
+            .map_err(D::Error::custom)
+    }
+}
+
+impl serde::Serialize for DeliveryAsset {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_str(self)
+    }
+}
+
+/// Plugin settings keys are nonempty and contain no whitespace or control characters.
+#[must_use]
+pub fn is_valid_plugin_id(id: &str) -> bool {
+    !id.is_empty() && !id.chars().any(|ch| ch.is_whitespace() || ch.is_control())
+}
+
+fn plugin_tables<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<BTreeMap<String, toml::Table>, D::Error> {
+    BTreeMap::<String, toml::Value>::deserialize(deserializer)?
+        .into_iter()
+        .map(|(id, value)| {
+            if !is_valid_plugin_id(&id) {
+                return Err(D::Error::custom(format!(
+                    "invalid plugin ID {id:?}. Use a nonempty key without whitespace or control characters"
+                )));
+            }
+            match value {
+                toml::Value::Table(table) => Ok((id, table)),
+                other => Err(D::Error::custom(format!(
+                    "expected a table for plugin {id:?}, found {}", other.type_str()
+                ))),
+            }
+        })
+        .collect()
+}
+
+pub fn is_static_path(path: &str) -> bool {
+    VfsPath::new(path).is_ok()
+        && !path.split('/').any(|part| part.starts_with('.'))
+        && !path.chars().any(char::is_control)
+}
+
+pub fn is_desktop_static_path(path: &str) -> bool {
+    is_static_path(path) && !path.chars().any(char::is_whitespace)
+}
+
+pub fn extra_file_key(path: &str) -> String {
+    path.to_lowercase().to_uppercase()
+}
+
+fn desktop_extra_files<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Vec<String>, D::Error> {
+    let paths = Vec::<String>::deserialize(deserializer)?;
+    let mut selected = BTreeMap::new();
+    for path in &paths {
+        if !is_desktop_static_path(path) {
+            return Err(D::Error::custom(format!(
+                "extra_files entry {path:?} must be a portable project-relative path without whitespace or dot-prefixed components"
+            )));
+        }
+        if let Some(first) = selected.insert(extra_file_key(path), path) {
+            return Err(D::Error::custom(format!(
+                "extra_files entries {first:?} and {path:?} are duplicates when ignoring case"
+            )));
+        }
+    }
+    let mut directories = BTreeMap::new();
+    for (key, path) in &selected {
+        for ((separator, _), (original_separator, _)) in
+            key.match_indices('/').zip(path.match_indices('/'))
+        {
+            let prefix = &key[..separator];
+            if let Some(ancestor) = selected.get(prefix) {
+                return Err(D::Error::custom(format!(
+                    "extra_files entries {ancestor:?} and {path:?} overlap when ignoring case"
+                )));
+            }
+            let directory = &path[..original_separator];
+            if let Some(first) = directories.insert(prefix, directory)
+                && first != directory
+            {
+                return Err(D::Error::custom(format!(
+                    "extra_files directories {first:?} and {directory:?} collide when ignoring case"
+                )));
+            }
+        }
+    }
+    Ok(paths)
+}
+
+fn web_static_directory<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<String>, D::Error> {
+    let path = Option::<String>::deserialize(deserializer)?;
+    if path.as_deref().is_some_and(|path| !is_static_path(path)) {
+        return Err(D::Error::custom(
+            "web_static_dir must be a nonempty portable project-relative directory without dot-prefixed components",
+        ));
+    }
+    Ok(path)
+}
+
+fn web_module<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<String>, D::Error> {
+    let Some(value) = Option::<String>::deserialize(deserializer)? else {
+        return Ok(None);
+    };
+    let path = value.strip_prefix("./").unwrap_or(&value);
+    if !is_static_path(path) || path.chars().any(char::is_whitespace) || path.contains(['%', '#']) {
+        return Err(D::Error::custom(
+            "web_boot_module must be a portable relative module path such as './scripts/boot.js'",
+        ));
+    }
+    Ok(Some(format!("./{path}")))
+}
+
+pub fn nonempty<'de, D: Deserializer<'de>>(deserializer: D) -> Result<String, D::Error> {
+    let value = String::deserialize(deserializer)?;
+    validate_nonempty(value)
+}
+
+fn validate_nonempty<E: serde::de::Error>(value: String) -> Result<String, E> {
+    if value.trim().is_empty() {
+        return Err(E::custom("expected a nonempty string"));
+    }
+    Ok(value)
+}
+
+pub fn optional_nonempty<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<String>, D::Error> {
+    Option::<String>::deserialize(deserializer)?
+        .map(validate_nonempty)
+        .transpose()
+}
+
+fn asset_path<'de, D: Deserializer<'de>>(deserializer: D) -> Result<String, D::Error> {
+    let value = String::deserialize(deserializer)?;
+    VfsPath::new(value.as_str()).map_err(D::Error::custom)?;
+    Ok(value)
+}
+
+#[cfg(test)]
+#[path = "../tests/unit/manifest.rs"]
+mod tests;

@@ -4,9 +4,14 @@ use std::{
     process::{Command, Stdio},
 };
 
+use nara_cook::process::capture_stdout;
+#[cfg(feature = "replay")]
+use nara_cook::process::capture_stdout_with_timeout;
+
 use super::*;
 
 const TEST_TIMEOUT: Duration = Duration::from_secs(10);
+const POLL_INTERVAL: Duration = Duration::from_millis(10);
 const MODE_FILE: &str = "play-mode";
 const READY_FILE: &str = "descendant-ready";
 const EXIT_FILE: &str = "exit-now";

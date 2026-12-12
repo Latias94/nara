@@ -1,0 +1,91 @@
+[package]
+name = "nara_cook"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Headless project schema, asset cooking, preview, and delivery for Nara."
+
+[features]
+default = ["2d", "3d", "baozi-importer"]
+2d = ["delivery", "schema-2d", "dep:nara_render_2d"]
+3d = ["delivery", "schema-3d", "dep:nara_pbr_shader", "nara_nav/nav-bake"]
+baozi-importer = ["3d", "dep:nara_import_baozi"]
+schema-2d = ["dep:nara_physics2d"]
+schema-3d = ["dep:nara_physics3d"]
+source-preview = ["delivery", "nara_scene/hot-reload"]
+delivery = [
+    "dep:blake3",
+    "dep:brotli",
+    "dep:flate2",
+    "dep:nara_animation",
+    "dep:nara_nav",
+    "dep:nara_render_core",
+    "dep:nara_ui",
+    "dep:rustix",
+    "dep:tempfile",
+    "nara_asset/cook",
+    "nara_content/cook",
+    "nara_render_data/cooked",
+    "nara_scene/cook",
+    "windows-sys/Win32_Storage_FileSystem",
+]
+
+[target.'cfg(any(target_os = "linux", target_os = "macos", windows))'.dependencies]
+blake3 = { workspace = true, optional = true }
+brotli = { version = "9", optional = true }
+flate2 = { version = "1", optional = true }
+nara_animation = { workspace = true, optional = true, features = ["cook"] }
+nara_asset = { workspace = true, features = ["heightfield-import"] }
+nara_audio = { workspace = true, features = ["authoring"] }
+nara_content = { workspace = true, features = ["authoring"] }
+nara_core = { workspace = true, features = ["serde"] }
+nara_import_baozi = { workspace = true, optional = true }
+nara_manifest.workspace = true
+nara_nav = { workspace = true, optional = true }
+nara_pbr_shader = { workspace = true, optional = true, features = ["authoring", "shader-wesl"] }
+nara_physics2d = { workspace = true, optional = true }
+nara_physics3d = { workspace = true, optional = true }
+nara_reflect = { workspace = true, features = ["serde"] }
+nara_render_2d = { workspace = true, optional = true, features = ["material-authoring", "shader-wesl"] }
+nara_render_core = { workspace = true, optional = true, features = ["authoring", "material", "shader-wesl"] }
+nara_render_data = { workspace = true, features = ["authoring"] }
+nara_scene = { workspace = true, features = ["authoring"] }
+nara_ui = { workspace = true, optional = true, features = ["font", "fret-authoring"] }
+serde.workspace = true
+serde_json.workspace = true
+tempfile = { workspace = true, optional = true }
+thiserror.workspace = true
+toml.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+rustix = { workspace = true, optional = true, features = ["fs", "std"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_JobObjects",
+    "Win32_System_Pipes",
+    "Win32_System_Threading",
+] }
+
+[target.'cfg(any(target_os = "linux", target_os = "macos", windows))'.dev-dependencies]
+nara_animation = { workspace = true, features = ["authoring", "runtime"] }
+nara_app.workspace = true
+nara_asset = { workspace = true, features = ["hot-reload"] }
+nara_content = { workspace = true, features = ["runtime"] }
+nara_ecs.workspace = true
+nara_render_2d = { workspace = true, features = ["runtime"] }
+nara_render_core = { workspace = true, features = ["runtime"] }
+nara_scene = { workspace = true, features = ["runtime"] }
+tempfile.workspace = true
+
+[[example]]
+name = "cook_pbr_fixture"
+required-features = ["2d", "3d"]
+
+[[example]]
+name = "write_baozi_fixture"
+required-features = ["baozi-importer"]

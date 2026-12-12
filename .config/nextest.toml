@@ -27,10 +27,8 @@ filter = """
       | (binary(=integration) & (
           test(=builtin_schema_round_trip::cooked_unbounded_lod_draws_the_cooked_mesh_in_a_far_view)
           | test(=builtin_schema_round_trip::presented_lod_drives_native_world_ui_depth_clicks_and_rtt_picks)))
-      | (binary(=nara-shot) & (
-          test(=smoke::captures_authored_lightmaps_on_meshes_and_model_ancestors)
-          | test(=smoke::captures_multiple_cameras_with_aovs_and_visual_probes)))
       | test(/gpu/)))
+  | (package(nara_shot) & test(/^smoke::/))
   | test(/pixel/)
 """
 test-group = "gpu"

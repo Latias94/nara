@@ -119,7 +119,7 @@ impl<'a> MeshSources<'a> {
             .ok_or_else(|| {
                 MeshSourceError::Unavailable(format!("Source asset {id} is unavailable."))
             })?;
-        if asset.meta.importer() != nara_asset::MODEL_IMPORTER {
+        if asset.meta().importer() != nara_asset::MODEL_IMPORTER {
             return Err(MeshSourceError::Unavailable(format!(
                 "Source {} does not expose model products to inspection.",
                 asset.path(),
@@ -150,20 +150,15 @@ impl<'a> MeshSources<'a> {
                 .ok_or_else(|| {
                     MeshSourceError::Unavailable(format!("Source asset {id} is unavailable."))
                 })?;
-            if asset.meta.importer() != nara_asset::MODEL_IMPORTER {
+            if asset.meta().importer() != nara_asset::MODEL_IMPORTER {
                 return Err(MeshSourceError::Unavailable(format!(
                     "Source {} does not expose model products to inspection.",
                     asset.path()
                 )));
             }
-            crate::workflow::inspect::model::import(
-                &index.source(),
-                &index.asset_root,
-                asset,
-                |bytes| {
-                    digests.insert(id, blake3::hash(bytes).to_hex().to_string());
-                },
-            )
+            nara_cook::source::import_model(&index.source(), index.asset_root(), asset, |bytes| {
+                digests.insert(id, blake3::hash(bytes).to_hex().to_string());
+            })
             .map(|report| report.bundle)
             .map_err(|error| MeshSourceError::Import(Arc::new(error.diagnostics()[0].clone())))
         });

@@ -11,13 +11,14 @@ use std::{
     time::Duration,
 };
 
+use nara_cook::process::capture_stdout_with_timeout;
 use nara_core::AssetId;
+use nara_manifest::BudgetLimits;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::{
-    BudgetLimits,
-    play::{ProjectTrust, capture_stdout_with_timeout},
+    play::ProjectTrust,
     workflow::{ProjectCheckError, read_manifest_config, shot::find_helper},
 };
 
@@ -334,27 +335,6 @@ pub(super) fn run(
         report.tool_failure(error.diagnostic(path));
     }
     report.budget = Some(result);
-}
-
-impl BudgetLimits {
-    pub(super) fn override_with(&self, overrides: &Self) -> Self {
-        Self {
-            max_vram_mb: overrides.max_vram_mb.or(self.max_vram_mb),
-            max_steady_gpu_allocs: overrides
-                .max_steady_gpu_allocs
-                .or(self.max_steady_gpu_allocs),
-            max_frame_p95_ms: overrides.max_frame_p95_ms.or(self.max_frame_p95_ms),
-            max_entities: overrides.max_entities.or(self.max_entities),
-            max_resident_assets: overrides.max_resident_assets.or(self.max_resident_assets),
-            max_assets: overrides.max_assets.or(self.max_assets),
-            max_source_bytes: overrides.max_source_bytes.or(self.max_source_bytes),
-            max_archive_bytes: overrides.max_archive_bytes.or(self.max_archive_bytes),
-            max_cooked_products: overrides.max_cooked_products.or(self.max_cooked_products),
-            max_draw_calls: overrides.max_draw_calls.or(self.max_draw_calls),
-            max_frame_ms: overrides.max_frame_ms.or(self.max_frame_ms),
-            baseline_draw_calls: overrides.baseline_draw_calls.or(self.baseline_draw_calls),
-        }
-    }
 }
 
 fn resolve_limits(

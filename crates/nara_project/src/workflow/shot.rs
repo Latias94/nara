@@ -11,7 +11,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use crate::play::program_path;
+use nara_cook::cargo::program_path;
 
 use super::diagnostics::Diagnostic;
 
@@ -48,8 +48,6 @@ fn missing_helper(message: impl std::fmt::Display) -> Box<Diagnostic> {
     Box::new(Diagnostic::error(
         "nara.shot.helper_missing",
         "shot",
-        format!(
-            "{message} Build it with `cargo build --locked --features tool-shot --bin nara-shot`."
-        ),
+        format!("{message} Build it with `cargo build --locked -p nara_shot --bin nara-shot`."),
     ))
 }

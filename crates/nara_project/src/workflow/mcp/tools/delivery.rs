@@ -3,6 +3,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use nara_bake_lighting::{BakeLightingOptions, bake_project_lighting};
 use nara_dev_protocol::visual_verification::CaptureSettings;
 use serde::Deserialize;
 use serde_json::json;
@@ -11,7 +12,6 @@ use super::{ToolOutput, log_build, log_output};
 use crate::{
     play::{BuildEvent, ProjectTrust},
     workflow::{
-        bake_lighting::{BakeLightingOptions, bake_project_lighting},
         delivery::cook_project,
         diagnostics::{Diagnostic, collect_build_diagnostics},
         shot::{ArchiveSelection, ShotOptions, capture_project},
@@ -73,8 +73,8 @@ fn cook_with_timeout(project: &Path, timeout: Duration) -> ToolOutput {
             "asset_manifest": segmented.map(|assets| assets.manifest.to_string_lossy()),
             "packs": segmented.map(|assets| assets.packs.to_string_lossy()),
             "segmented_bytes": segmented.map(|assets| assets.bytes),
-            "pso_manifest": report.pso_manifest.to_string_lossy(),
-            "pso_manifest_cooked": report.pso_manifest_cooked.to_string_lossy(),
+            "pso_manifest": report.pso_manifest.as_deref().map(Path::to_string_lossy),
+            "pso_manifest_cooked": report.pso_manifest_cooked.as_deref().map(Path::to_string_lossy),
             "bytes": report.bytes,
             "assets": report.assets,
             "cache_hits": report.cache_hits,

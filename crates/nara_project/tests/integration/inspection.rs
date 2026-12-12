@@ -450,8 +450,10 @@ fn gltf_duplicate_names_report_exact_material_and_node_identities() {
     let directory = tempfile::tempdir().unwrap();
     let root = directory.path();
     project(root);
-    let mut document: Value =
-        serde_json::from_str(include_str!("../fixtures/baozi_extended/materials.gltf")).unwrap();
+    let mut document: Value = serde_json::from_str(include_str!(
+        "../../../nara_cook/tests/fixtures/baozi_extended/materials.gltf"
+    ))
+    .unwrap();
     for index in 0..2 {
         document["materials"][index]["name"] = json!("Duplicate material");
         document["nodes"][index]["name"] = json!("Duplicate node");
@@ -468,7 +470,7 @@ fn gltf_duplicate_names_report_exact_material_and_node_identities() {
         "assets/pixel.png",
         SECOND,
         "nara.image",
-        include_bytes!("../fixtures/baozi_extended/pixel.png"),
+        include_bytes!("../../../nara_cook/tests/fixtures/baozi_extended/pixel.png"),
     );
 
     let before = snapshot(root);

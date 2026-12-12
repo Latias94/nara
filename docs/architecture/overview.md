@@ -38,11 +38,10 @@ preserves earlier results.
 | Simulation and I/O | `nara_input` owns actions and replay. `nara_physics2d` and `nara_physics3d` integrate Rapier and share contacts through `nara_physics`. `nara_nav` owns 2D and 3D pathfinding, dynamic tiles, and steering. `nara_audio` owns playback, spatial audio, streams, and buses. `nara_window` owns Winit. |
 | Rendering and UI | `nara_render_core` owns the device, graphs, caches, captured frames, HDR, and leases. `nara_render_2d` and `nara_render_3d` own their cameras, materials, and draw passes. `nara_gameplay_3d` owns camera rigs, picking, and procedural poses with optional input and physics integration. It shares CPU-side camera and presented-mesh data through `nara_render_core`, with zero `nara_render_3d`, `wgpu`, or `winit` dependencies. Direct presented-view queries require `RayPick3dPlugin` or registration of `PresentedMeshes3d` before the first submission. `nara_material_derive` supplies typed material layouts. `nara_ui` connects retained Fret UI to ECS, assets, input, and render targets. |
 | Game facade | Root `nara` exposes `DefaultPlugins` and `prelude`. The boundary check measures `src/` against a 1,500-line target. |
-| Workflow and verification | `nara_project` owns the headless CLI, Schema discovery, Play, Cook, and Export. `nara_dev_protocol` owns the development channel, Editor Control IPC, and visual verification DTOs. Shipping profiles exclude the protocol and `tempfile`. `nara_import_baozi` adapts Baozi. `tools/nara_shot` holds the standalone `nara-shot` GPU helper, built with the root `tool-shot` feature. |
+| Workflow and verification | `nara_manifest` owns `nara.toml`, project paths, and bitmask labels. `nara_cook` owns Schema discovery, source preview, Cook, and Export. `nara_bake_lighting` owns CPU lightmap and irradiance probe baking. `nara_project` coordinates project creation, inspection, supervised Play, MCP, capture, and replay. `nara_cli` builds the `nara` binary. `nara_shot` builds the `nara-shot` GPU helper from `tools/nara_shot`. `nara_editor_ipc` owns the editor control transport, and `nara_dev_protocol` owns the development channel and verification DTOs. `nara_import_baozi` adapts Baozi. |
 | Editor | `nara_editor_core` owns editing, selection, gestures, Undo, drafts, and registry. `nara_editor_gizmo` draws world-space overlays. The frozen `nara_editor` hosts the shell and `nara_editor_viewport` supplies leased viewport textures. |
 
-Dependencies point inward toward the headless core. Of the 35 crates under `crates/`, 33 build
-in the main workspace alongside the root facade. The current editor's two crates build in a
+Dependencies point inward toward the headless core. The current editor's two crates build in a
 standalone workspace. `nara_render_data` sits above `nara_scene`, uses `nara_animation/runtime`
 for camera cuts, and stays excluded from `headless`. `nara_scene_data` owns the shared prefab
 target bindings. Cook can use Spade to bake animation blend spaces, and `nara_animation/runtime`
@@ -58,6 +57,16 @@ Each renderer compiles stock WESL from its own `shaders/` tree with `nara_shader
 validated WGSL. `nara_render_core` owns shared core and post-process shaders and the GPU-free PBR
 material contract behind `material-3d`. The 2D, 3D, and world renderers own their dimension-specific
 passes. Cargo `links` metadata publishes the core and 3D shader roots to downstream build scripts.
+
+Build the command line with `cargo build --locked -p nara_cli` and capture with
+`cargo build --locked -p nara_shot`. `nara shot` dispatches the version-matched helper as a child
+process. The shipping profiles exclude project tooling.
+
+`nara_cook` supports `2d`, `3d`, and `baozi-importer`. The `2d` feature alone includes 2D schemas,
+sprite shaders, and Cook and Export without Rapier 3D, Recast, or the PBR shader crate. The `3d`
+feature adds 3D schemas, PBR shader import, and pipeline manifests. The authored navigation importer
+currently comes from the combined `nara_nav/nav-bake` feature, selected by `3d`. Both configurations
+can validate cooked navigation products.
 
 Cook reads authoring files and product dependencies through the canonical `nara_asset` suffix
 table, reuses verified import bundles from the project-local `NIC1` cache

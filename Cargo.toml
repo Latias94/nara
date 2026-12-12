@@ -12,6 +12,7 @@ categories = ["game-engines", "rendering"]
 
 [workspace]
 resolver = "3"
+default-members = [".", "crates/nara_cli"]
 exclude = [
     "crates/nara_editor",
     "crates/nara_editor_viewport",
@@ -25,7 +26,10 @@ members = [
     "crates/nara_app",
     "crates/nara_asset",
     "crates/nara_audio",
+    "crates/nara_bake_lighting",
+    "crates/nara_cli",
     "crates/nara_content",
+    "crates/nara_cook",
     "crates/nara_core",
     "crates/nara_dev_protocol",
     "crates/nara_ecs",
@@ -35,6 +39,7 @@ members = [
     "crates/nara_editor_ipc",
     "crates/nara_import_baozi",
     "crates/nara_input",
+    "crates/nara_manifest",
     "crates/nara_material_derive",
     "crates/nara_nav",
     "crates/nara_pbr_shader",
@@ -56,6 +61,7 @@ members = [
     "crates/nara_ui",
     "crates/nara_window",
     "crates/nara_world_3d",
+    "tools/nara_shot",
 ]
 
 [workspace.package]
@@ -70,7 +76,9 @@ nara_animation = { path = "crates/nara_animation" }
 nara_app = { path = "crates/nara_app" }
 nara_asset = { path = "crates/nara_asset" }
 nara_audio = { path = "crates/nara_audio" }
+nara_bake_lighting = { path = "crates/nara_bake_lighting", default-features = false }
 nara_content = { path = "crates/nara_content" }
+nara_cook = { path = "crates/nara_cook", default-features = false }
 nara_core = { path = "crates/nara_core" }
 nara_dev_protocol = { path = "crates/nara_dev_protocol" }
 nara_ecs = { path = "crates/nara_ecs" }
@@ -79,6 +87,7 @@ nara_editor_core = { path = "crates/nara_editor_core" }
 nara_editor_ipc = { path = "crates/nara_editor_ipc" }
 nara_import_baozi = { path = "crates/nara_import_baozi" }
 nara_input = { path = "crates/nara_input" }
+nara_manifest = { path = "crates/nara_manifest" }
 nara_material_derive = { path = "crates/nara_material_derive" }
 nara_nav = { path = "crates/nara_nav" }
 nara_pbr_shader = { path = "crates/nara_pbr_shader" }
@@ -159,8 +168,6 @@ windows-sys = "0.101.0"
 winit = { path = "vendor/winit" }
 
 [dependencies]
-blake3 = { workspace = true, optional = true }
-image = { workspace = true, optional = true }
 nara_animation = { workspace = true, optional = true }
 nara_app = { workspace = true, optional = true }
 nara_asset = { workspace = true, optional = true, features = ["runtime"] }
@@ -184,14 +191,6 @@ nara_scene = { workspace = true, optional = true }
 nara_ui = { workspace = true, optional = true, features = ["runtime"] }
 nara_window = { workspace = true, optional = true, features = ["runtime"] }
 nara_world_3d = { workspace = true, optional = true }
-serde_json = { workspace = true, optional = true }
-thiserror = { workspace = true, optional = true }
-
-[target.'cfg(any(unix, windows))'.dependencies]
-nara_dev_protocol = { workspace = true, optional = true }
-
-[target.'cfg(windows)'.dependencies]
-windows-sys = { workspace = true, optional = true, features = ["Win32_System_LibraryLoader"] }
 
 [dev-dependencies]
 blake3.workspace = true
@@ -212,7 +211,6 @@ full-2d = ["2d", "nav-2d", "audio-pipewire", "desktop-winit", "gamepad", "presen
 full-3d = ["3d", "world-3d", "nav-3d", "audio-pipewire", "desktop-winit", "gamepad", "presentation-ui", "replay", "web-save"]
 dev-2d = ["desktop-winit", "render-2d", "physics-2d", "nav-2d", "audio-device", "gamepad", "scene-cooked", "content", "replay", "presentation-ui", "asset-image-import", "shader-wesl", "gpu-timestamps", "debug-hud", "save"]
 dev-3d = ["desktop-winit", "world-3d", "physics-3d", "nav-bake", "audio-device", "gamepad", "scene-cooked", "content", "replay", "presentation-ui", "asset-image-import", "shader-wesl", "gpu-timestamps", "debug-hud", "save"]
-tool-shot = ["render-2d", "render-3d", "world-3d", "scene-cooked", "presentation-ui", "dep:nara_dev_protocol", "dep:blake3", "dep:image", "dep:serde_json", "dep:thiserror", "dep:windows-sys"]
 runtime-core = [
     "dep:nara_app",
     "nara_app/diagnostics",
@@ -291,12 +289,6 @@ serde = [
     "nara_window?/serde",
 ]
 
-[[bin]]
-name = "nara-shot"
-path = "tools/nara_shot/main.rs"
-required-features = ["tool-shot"]
-doc = false
-
 [[example]]
 name = "first_game"
 required-features = ["physics-2d", "audio", "presentation-2d", "presentation-ui", "desktop-winit", "render-wgpu"]
@@ -365,6 +357,9 @@ debug = "line-tables-only"
 [profile.dev.package."*"]
 opt-level = 2
 debug = 0
+
+[profile.dev.package.nara_bake_lighting]
+opt-level = 2
 
 [profile.wasm-release]
 inherits = "release"

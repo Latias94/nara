@@ -1,0 +1,26 @@
+[package]
+name = "nara_bake_lighting"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "CPU lightmap and spherical harmonic irradiance baking for Nara."
+
+[features]
+baozi-importer = ["nara_cook/baozi-importer"]
+
+[target.'cfg(any(target_os = "linux", target_os = "macos", windows))'.dependencies]
+blake3.workspace = true
+nara_asset = { workspace = true, features = ["cook"] }
+nara_cook = { workspace = true, features = ["3d"] }
+nara_core.workspace = true
+nara_reflect.workspace = true
+nara_render_data = { workspace = true, features = ["authoring", "cooked"] }
+nara_scene = { workspace = true, features = ["cook"] }
+serde.workspace = true
+tempfile.workspace = true
+thiserror.workspace = true
+
+[target.'cfg(any(target_os = "linux", target_os = "macos", windows))'.dev-dependencies]
+ron.workspace = true
+serde_json.workspace = true

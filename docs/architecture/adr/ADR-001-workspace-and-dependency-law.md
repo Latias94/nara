@@ -39,10 +39,11 @@ those values directly and owns native Schema field access independently of `nara
 `nara_animation` uses those seams for clips, graphs, tweens, and timelines. Only its `cook`
 feature selects Spade for blend-space baking.
 
-The root facade exposes `DefaultPlugins` and `prelude`. Of the 35 crates under `crates/`, 33 belong
-to the main workspace. The two frozen editor crates build in the standalone editor workspace.
-The root package builds `tools/nara_shot/main.rs` as a separate `nara-shot` executable only with
-`tool-shot`. The headless CLI dispatches it out of process. See [the workspace map](../overview.md).
+The root facade exposes `DefaultPlugins` and `prelude`. The frozen editor crates build in a
+standalone workspace. `nara_manifest` owns project configuration. `nara_cook` owns Schema discovery,
+Cook, preview, and Export. `nara_bake_lighting` owns CPU lighting bake. `nara_project` coordinates
+project workflows. `nara_cli` builds `nara` and dispatches capture to the version-matched `nara-shot`
+executable from the `nara_shot` workspace member. See [the workspace map](../overview.md).
 
 ### Runtime profiles and package identity
 
@@ -54,8 +55,12 @@ The root package builds `tools/nara_shot/main.rs` as a separate `nara-shot` exec
 | `full-2d` | 2D plus Winit, hostless UI, replay, audio, gamepads, cooked content, scene loading, cooked 2D navigation, and `save`. |
 | `full-3d` | 3D plus the same presentation, delivery, and save services, `world-3d` (`nara_world_3d`), and cooked 3D navigation. |
 
-Keep editor, `nara_project`, Open-GPUI, `dockspace`, `fret-host`, `bevy_reflect`, model parsers,
+Keep editor, project tooling, Open-GPUI, `dockspace`, `fret-host`, `bevy_reflect`, model parsers,
 authoring codecs and watchers, `nara_dev_protocol`, and `tempfile` outside all five shipping profiles.
+Project tooling includes `nara_manifest`, `nara_cook`, `nara_bake_lighting`, `nara_project`, `nara_cli`,
+and `nara_shot`. The headless tooling crates stay free of WGPU and Winit. `nara_manifest` also excludes
+Rapier, Recast, and `nara_audio`. The isolated `nara_cook/2d` graph excludes Rapier 3D, Recast,
+`nara_bake_lighting`, and `nara_pbr_shader`.
 `nara_dev_protocol` owns supervised Play transport, Editor Control IPC, and visual verification DTOs.
 `physics-2d` extends `runtime-core` and works independently of `runtime-2d` and `render-2d`.
 `3d`, `full-2d`, and `full-3d` include cooked asset and scene loading by default; `headless` and
@@ -123,5 +128,5 @@ Maintain one active roadmap. Target cold CI under 15 minutes and warm CI under 3
 - **Mixed WGPU versions or forks**. Rejected because version and source both affect type identity.
 - **Authoring or editor in runtime profiles**. Rejected because cooked loading and hostless UI cover
   the shipping needs with a smaller graph.
-- **A new workspace crate for each CLI helper**. Rejected because an opt-in binary target already
-  isolates capture and avoids another package and version boundary.
+- **Standalone capture package**. Accepted so GPU capture depends on the facade through its public
+  runtime features and the facade's package graph stays independent of the capture helper.

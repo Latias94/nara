@@ -1,0 +1,27 @@
+[package]
+name = "nara_shot"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Offscreen scene capture and visual verification for Nara."
+
+[target.'cfg(any(unix, windows))'.dependencies]
+blake3.workspace = true
+image.workspace = true
+nara = { path = "../..", default-features = false, features = ["render-2d", "world-3d", "scene-cooked", "presentation-ui"] }
+nara_dev_protocol.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = ["Win32_System_LibraryLoader"] }
+
+[target.'cfg(any(target_os = "linux", target_os = "macos", windows))'.dev-dependencies]
+nara = { path = "../..", default-features = false, features = ["scene-cook"] }
+nara_project = { workspace = true, features = ["replay"] }
+tempfile.workspace = true
+
+[[bin]]
+name = "nara-shot"
+path = "main.rs"

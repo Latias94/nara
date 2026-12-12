@@ -107,7 +107,7 @@ mod available {
                 return unknown;
             }
         };
-        let navmesh = asset.id;
+        let navmesh = asset.id();
         let Some(query) = load(scene, &asset, digests, diagnostics) else {
             return unknown;
         };
@@ -200,10 +200,10 @@ mod available {
                         "nara.spatial.navmesh_unreachable",
                         format!(
                             "Navmesh {} has no route from triangle 0 to triangle {triangle}.",
-                            asset.id
+                            asset.id()
                         ),
                     );
-                    diagnostic.product_ref = Some(nara_asset::AssetProductRef::primary(asset.id));
+                    diagnostic.product_ref = Some(nara_asset::AssetProductRef::primary(asset.id()));
                     diagnostics.push(diagnostic);
                     Some(false)
                 }
@@ -218,7 +218,7 @@ mod available {
                 }
                 None => None,
             };
-            results.insert(asset.id, reachable);
+            results.insert(asset.id(), reachable);
         }
         results
     }
@@ -229,7 +229,7 @@ mod available {
         digests: &mut BTreeMap<AssetId, String>,
         diagnostics: &mut Vec<Diagnostic>,
     ) -> Option<NavMeshQuery> {
-        if asset.meta.importer() != NAV_MESH_IMPORTER {
+        if asset.meta().importer() != NAV_MESH_IMPORTER {
             diagnostics.push(recipe_error(
                 scene,
                 asset,
@@ -251,10 +251,10 @@ mod available {
                 return None;
             }
         };
-        digests.insert(asset.id, blake3::hash(&bytes).to_hex().to_string());
-        let scope = AssetPathScope::under(scene.index.asset_root.clone());
+        digests.insert(asset.id(), blake3::hash(&bytes).to_hex().to_string());
+        let scope = AssetPathScope::under(scene.index.asset_root().clone());
         let context =
-            ImportContext::new(asset.meta, "host").with_project_source(&source, scope.clone());
+            ImportContext::new(asset.meta(), "host").with_project_source(&source, scope.clone());
         let relative = scene
             .index
             .record_for_id(scene.asset_id)
@@ -295,7 +295,7 @@ mod available {
                 .index
                 .record_for_id(id)
                 .and_then(|row| scene.index.indexed_asset(row))
-                .filter(|asset| asset.meta.importer() == NAV_MESH_IMPORTER)
+                .filter(|asset| asset.meta().importer() == NAV_MESH_IMPORTER)
         };
         let mut assets: Vec<_> = scene
             .asset_hints()
@@ -306,10 +306,10 @@ mod available {
             && let Some(delivery) = &scene.manifest.delivery
             && let [entry] = delivery.scenes.as_slice()
         {
-            let scope = AssetPathScope::under(scene.index.asset_root.clone());
+            let scope = AssetPathScope::under(scene.index.asset_root().clone());
             let resolve = |field, asset| {
-                crate::workflow::check::resolve_delivery_asset(
-                    &scene.index.scan.database,
+                nara_cook::project::resolve_delivery_asset(
+                    &scene.index.scan_report().database,
                     &scope,
                     field,
                     asset,
@@ -337,15 +337,15 @@ mod available {
             assets.extend(
                 scene
                     .index
-                    .scan
+                    .scan_report()
                     .database
                     .records()
                     .filter_map(|row| scene.index.indexed_asset(row))
-                    .filter(|asset| asset.meta.importer() == NAV_MESH_IMPORTER),
+                    .filter(|asset| asset.meta().importer() == NAV_MESH_IMPORTER),
             );
         }
-        assets.sort_unstable_by_key(|asset| asset.id);
-        assets.dedup_by_key(|asset| asset.id);
+        assets.sort_unstable_by_key(|asset| asset.id());
+        assets.dedup_by_key(|asset| asset.id());
         assets
     }
 

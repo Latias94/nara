@@ -8,7 +8,7 @@ use nara_reflect::{
 use nara_scene::authoring::{SceneComponent, SceneDocument, SceneEntity};
 use serde::Serialize;
 
-use crate::workflow::schema::scene_schema_refs;
+use nara_cook::schema::scene_schema_refs;
 
 use super::{
     Diagnostic, INSPECT_SCHEMA_VERSION, InspectError, cached_schema, diagnostics_ok,

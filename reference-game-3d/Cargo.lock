@@ -2559,6 +2559,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "nara_bake_lighting"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "nara_asset",
+ "nara_cook",
+ "nara_core",
+ "nara_reflect",
+ "nara_render_data",
+ "nara_scene",
+ "serde",
+ "tempfile",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "nara_content"
 version = "0.1.0"
 dependencies = [
@@ -2571,6 +2587,40 @@ dependencies = [
  "ron",
  "serde",
  "thiserror 2.0.21",
+]
+
+[[package]]
+name = "nara_cook"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "brotli",
+ "flate2",
+ "libc",
+ "nara_animation",
+ "nara_asset",
+ "nara_audio",
+ "nara_content",
+ "nara_core",
+ "nara_import_baozi",
+ "nara_manifest",
+ "nara_nav",
+ "nara_pbr_shader",
+ "nara_physics2d",
+ "nara_physics3d",
+ "nara_reflect",
+ "nara_render_2d",
+ "nara_render_core",
+ "nara_render_data",
+ "nara_scene",
+ "nara_ui",
+ "rustix 1.1.6",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+ "toml",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]
@@ -2623,6 +2673,7 @@ dependencies = [
  "nara_core",
  "nara_dev_protocol",
  "nara_editor_ipc",
+ "nara_manifest",
  "nara_project",
  "nara_reflect",
  "nara_render_data",
@@ -2704,6 +2755,17 @@ dependencies = [
  "thiserror 2.0.21",
  "wasm-bindgen",
  "web-sys",
+]
+
+[[package]]
+name = "nara_manifest"
+version = "0.1.0"
+dependencies = [
+ "nara_core",
+ "nara_reflect",
+ "serde",
+ "thiserror 2.0.21",
+ "toml",
 ]
 
 [[package]]
@@ -2798,36 +2860,28 @@ name = "nara_project"
 version = "0.1.0"
 dependencies = [
  "blake3",
- "brotli",
  "ctrlc",
- "flate2",
  "libc",
- "nara_animation",
  "nara_asset",
- "nara_audio",
- "nara_content",
+ "nara_bake_lighting",
+ "nara_cook",
  "nara_core",
  "nara_dev_protocol",
  "nara_editor_ipc",
  "nara_import_baozi",
  "nara_input",
+ "nara_manifest",
  "nara_nav",
- "nara_pbr_shader",
  "nara_physics2d",
  "nara_physics3d",
  "nara_reflect",
- "nara_render_2d",
- "nara_render_core",
  "nara_render_data",
  "nara_scene",
- "nara_ui",
- "rustix 1.1.6",
  "serde",
  "serde_json",
  "tempfile",
  "thiserror 2.0.21",
  "toml",
- "windows-sys 0.101.0",
 ]
 
 [[package]]

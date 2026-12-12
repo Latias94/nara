@@ -170,7 +170,7 @@ fn tile_colliders(
         .index
         .record_for_id(map.tileset)
         .and_then(|row| scene.index.indexed_asset(row))
-        .filter(|asset| asset.meta.importer() == TILESET_IMPORTER)
+        .filter(|asset| asset.meta().importer() == TILESET_IMPORTER)
         .ok_or_else(|| {
             GeometryProblem::unavailable::<TilemapSource>(format!(
                 "Tileset {} is unavailable.",

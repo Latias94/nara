@@ -15,7 +15,7 @@ use nara_core::{
     AssetId, DocumentId, UuidIdError,
     vfs::{DirAssetSource, VfsPath, write_atomic},
 };
-use nara_project::{ProjectManifest, is_valid_plugin_id};
+use nara_manifest::{ProjectManifest, is_valid_plugin_id};
 use nara_reflect::{ComponentSchema, ComponentSchemaCatalog};
 use nara_scene::authoring::{
     SceneAssetRecord, SceneDocument, SceneDocumentError,

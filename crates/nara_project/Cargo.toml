@@ -7,6 +7,7 @@ license.workspace = true
 
 [dependencies]
 nara_core.workspace = true
+nara_manifest.workspace = true
 nara_reflect.workspace = true
 serde.workspace = true
 thiserror.workspace = true
@@ -16,24 +17,16 @@ toml.workspace = true
 tempfile.workspace = true
 
 [target.'cfg(any(target_os = "linux", target_os = "macos", windows))'.dev-dependencies]
-nara_animation = { workspace = true, features = ["authoring", "runtime"] }
 nara_app.workspace = true
-nara_asset = { workspace = true, features = ["hot-reload"] }
-nara_content = { workspace = true, features = ["runtime"] }
 nara_ecs.workspace = true
-nara_render_2d = { workspace = true, features = ["runtime"] }
-nara_render_core = { workspace = true, features = ["runtime"] }
 nara_scene = { workspace = true, features = ["authoring", "runtime"] }
 
 [target.'cfg(any(target_os = "linux", target_os = "macos", windows))'.dependencies]
 blake3 = { workspace = true, optional = true }
-brotli = { version = "9", optional = true }
 ctrlc = { version = "3.5", optional = true }
-flate2 = { version = "1", optional = true }
-nara_animation = { workspace = true, optional = true }
 nara_asset = { workspace = true, optional = true, features = ["authoring"] }
-nara_audio = { workspace = true, optional = true }
-nara_content = { workspace = true, optional = true }
+nara_bake_lighting = { workspace = true, optional = true }
+nara_cook = { workspace = true, optional = true, features = ["schema-2d", "schema-3d"] }
 nara_dev_protocol = { workspace = true, optional = true }
 nara_editor_ipc = { workspace = true, optional = true }
 nara_import_baozi = { workspace = true, optional = true }
@@ -41,60 +34,39 @@ nara_input = { workspace = true, optional = true, features = ["replay", "serde"]
 nara_nav = { workspace = true, optional = true, features = ["nav-bake"] }
 nara_physics2d = { workspace = true, optional = true }
 nara_physics3d = { workspace = true, optional = true }
-nara_render_2d = { workspace = true, optional = true, features = ["material-authoring", "shader-wesl"] }
-nara_pbr_shader = { workspace = true, optional = true, features = ["authoring", "shader-wesl"] }
-nara_render_core = { workspace = true, optional = true, features = ["authoring", "material", "shader-wesl"] }
 nara_render_data = { workspace = true, optional = true, features = ["authoring"] }
 nara_scene = { workspace = true, optional = true, features = ["authoring"] }
-nara_ui = { workspace = true, optional = true, features = ["font", "fret-authoring"] }
 serde_json = { workspace = true, optional = true }
 tempfile = { workspace = true, optional = true }
 
-[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
+[target.'cfg(unix)'.dependencies]
 libc = { workspace = true, optional = true }
-rustix = { workspace = true, optional = true, features = ["fs", "std"] }
 
-[target.'cfg(windows)'.dependencies]
-windows-sys = { workspace = true, optional = true, features = [
-    "Win32_Foundation",
-    "Win32_Security",
-    "Win32_System_JobObjects",
-    "Win32_System_Pipes",
-    "Win32_System_Threading",
-] }
+[target.'cfg(windows)'.dev-dependencies]
+windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_System_Threading"] }
 
 [features]
 default = ["baozi-importer"]
-baozi-importer = ["delivery", "dep:nara_import_baozi"]
+baozi-importer = ["delivery", "nara_bake_lighting/baozi-importer", "nara_cook/baozi-importer", "dep:nara_import_baozi"]
 replay = ["workflow", "dep:nara_input", "dep:tempfile", "ctrlc/termination"]
-source-preview = ["delivery", "nara_scene/hot-reload"]
+source-preview = ["delivery", "nara_cook/source-preview"]
 delivery = [
     "replay",
     "dep:blake3",
-    "dep:brotli",
-    "dep:flate2",
-    "nara_animation/cook",
+    "dep:nara_bake_lighting",
+    "nara_cook/2d",
+    "nara_cook/3d",
     "nara_asset/cook",
-    "nara_audio/authoring",
-    "nara_content/cook",
     "dep:nara_nav",
-    "dep:nara_pbr_shader",
-    "dep:nara_render_2d",
-    "dep:nara_render_core",
-    "dep:nara_ui",
-    "dep:rustix",
-    "dep:tempfile",
     "nara_render_data/cooked",
     "nara_scene/cook",
-    "windows-sys/Win32_Storage_FileSystem",
 ]
 workflow = [
     "dep:ctrlc",
     "dep:libc",
     "dep:nara_asset",
     "nara_asset/heightfield-import",
-    "dep:nara_audio",
-    "nara_content/authoring",
+    "dep:nara_cook",
     "dep:nara_dev_protocol",
     "dep:nara_editor_ipc",
     "dep:nara_physics2d",
@@ -103,21 +75,5 @@ workflow = [
     "dep:nara_render_data",
     "dep:nara_scene",
     "dep:serde_json",
-    "dep:windows-sys",
     "nara_core/serde",
 ]
-
-[[bin]]
-name = "nara"
-path = "src/bin/nara.rs"
-required-features = ["workflow", "replay"]
-# The CLI name shares the facade library's rustdoc output path.
-doc = false
-
-[[example]]
-name = "cook_pbr_fixture"
-required-features = ["delivery"]
-
-[[example]]
-name = "write_baozi_fixture"
-required-features = ["baozi-importer"]

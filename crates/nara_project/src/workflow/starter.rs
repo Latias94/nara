@@ -7,9 +7,8 @@ use std::{
 use nara_core::{identity::try_uuid_v7, vfs::VfsPath};
 use thiserror::Error;
 
-use super::SCHEMA_BINARY;
+use super::{GAME_BINARY, SCHEMA_BINARY};
 
-pub const GAME_BINARY: &str = "game";
 pub const DESKTOP_FEATURE: &str = "desktop";
 
 const STARTER_IMAGE: &[u8] = &[

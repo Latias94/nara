@@ -23,10 +23,9 @@ use super::{
     CargoPackage,
     diagnostics::{Diagnostic, DiagnosticSeverity, collect_build_diagnostics, diagnostics_ok},
 };
-use crate::play::{
-    BuildEvent, BuildRequest, OutputLine, ProjectTrust, build_interruptible, program_path,
-    run_tool_with_env,
-};
+use crate::play::{BuildEvent, BuildRequest, OutputLine, ProjectTrust, build_interruptible};
+
+use nara_cook::{cargo::program_path, process::run_tool_with_env};
 
 const MAX_JSON_BYTES: u64 = MAX_REPLAY_JSON_BYTES as u64;
 
@@ -434,7 +433,7 @@ fn run_wasm_probe(
     if copied > MAX_JSON_BYTES {
         return Err(io_error(exchange_size_error()).into());
     }
-    std::fs::write(&script, include_str!("../bin/nara/wasm_replay.cjs")).map_err(io_error)?;
+    std::fs::write(&script, include_str!("replay/wasm_replay.cjs")).map_err(io_error)?;
     create_input(&input)
         .and_then(|mut file| file.write_all(&baseline.bytes))
         .map_err(io_error)?;
