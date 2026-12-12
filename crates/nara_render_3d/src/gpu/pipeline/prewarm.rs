@@ -4,7 +4,7 @@ use std::{
 };
 
 use nara_asset::AssetProductRef;
-use nara_render_core::material::{
+use nara_pbr_shader::{
     CompiledMaterial3d, Material3dShaderAsset, PsoAlphaMode, PsoManifest, PsoManifestEntry,
     PsoPassMask, stock_shader_digest,
 };
@@ -228,9 +228,15 @@ fn expand(
         let indirect_variants: Vec<_> = variants
             .iter()
             .filter_map(|pass| match *pass {
-                PassPipeline::Mesh(mut mesh, format, samples, DrawLayer::Opaque) => {
+                PassPipeline::Mesh(mut mesh, format, samples, DrawLayer::Opaque, cloud) => {
                     mesh.indirect = true;
-                    Some(PassPipeline::Mesh(mesh, format, samples, DrawLayer::Opaque))
+                    Some(PassPipeline::Mesh(
+                        mesh,
+                        format,
+                        samples,
+                        DrawLayer::Opaque,
+                        cloud,
+                    ))
                 }
                 PassPipeline::Depth(mut mesh, samples, false) => {
                     mesh.indirect = true;
@@ -240,6 +246,15 @@ fn expand(
             })
             .collect();
         variants.extend(indirect_variants);
+    }
+    if entry.tier == super::MaterialLayoutTier::FullPbr {
+        let cloudy: Vec<_> = variants
+            .iter()
+            .copied()
+            .filter(|pass| matches!(pass, PassPipeline::Mesh(..)))
+            .map(|pass| pass.with_cloud(true))
+            .collect();
+        variants.extend(cloudy);
     }
     variants
 }

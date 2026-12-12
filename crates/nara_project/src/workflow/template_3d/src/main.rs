@@ -6,7 +6,7 @@ use nara::{
         App, AssetAppExt, DefaultPlugins, Quat, Query, Res, RuntimeAssetSource,
         Transform3d, Update, VirtualTime,
     },
-    render_core::material::PsoManifest,
+    pbr_shader::PsoManifest,
     render3d::configure_pso_prewarm,
 };
 
@@ -32,7 +32,7 @@ use nara::asset::web::{wasm_bindgen, wasm_bindgen_futures};
 pub async fn nara_segmented_start() -> Result<(), wasm_bindgen::JsValue> {
     async {
         let source = nara::scene::cooked::boot::open_web_scene_archive().await?;
-        let manifest = nara::render_wgpu::desktop::load_web_pso_manifest()
+        let manifest = nara::render3d::load_web_pso_manifest()
             .await
             .map_err(|error| {
                 error

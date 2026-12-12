@@ -234,16 +234,28 @@ pub(super) struct BoundMip {
     pub(super) group: wgpu::BindGroup,
 }
 
-pub(super) struct BindingCache<K, V>(pub(super) HashMap<K, (V, u64)>);
+/// Frame-aged bind group cache shared by fullscreen passes.
+pub struct BindingCache<K, V>(pub(super) HashMap<K, (V, u64)>);
+
+impl<K, V> Default for BindingCache<K, V> {
+    fn default() -> Self {
+        Self(HashMap::new())
+    }
+}
 
 impl<K: Clone + Eq + Hash, V> BindingCache<K, V> {
-    pub(super) fn prune(&mut self, frame: u64) {
+    /// Releases all retained bindings.
+    pub fn clear(&mut self) {
+        self.0.clear();
+    }
+
+    pub fn prune(&mut self, frame: u64) {
         // Bind groups keep resources alive. Release working sets that the pool may have evicted.
         self.0
             .retain(|_, (_, used)| frame.saturating_sub(*used) <= 2);
     }
 
-    pub(super) fn get_or_create(&mut self, key: &K, frame: u64, create: impl FnOnce() -> V) -> &V {
+    pub fn get_or_create(&mut self, key: &K, frame: u64, create: impl FnOnce() -> V) -> &V {
         if self.0.len() == TextureCache::MAX_ACTIVE
             && !self.0.contains_key(key)
             && let Some(oldest) = self

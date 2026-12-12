@@ -1,9 +1,9 @@
 use std::{collections::BTreeMap, sync::Arc};
 
 use nara_asset::image::{ImageAsset, SamplerDescriptor};
-use nara_render_core::material::{
-    Material3dBindingKind, Material3dResourceError, Material3dResourceLayout,
-};
+use nara_pbr_shader::{Material3dBindingKind, Material3dResourceLayout};
+
+use super::Material3dResourceError;
 
 #[derive(Clone, Debug)]
 pub(crate) enum CustomResource {

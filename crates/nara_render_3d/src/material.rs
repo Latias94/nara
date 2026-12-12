@@ -8,28 +8,34 @@ use nara_asset::{
     image::{ImageAsset, SamplerDescriptor},
 };
 use nara_ecs::Component;
-use nara_render_core::material::{
+#[cfg(feature = "shader-wesl")]
+use nara_pbr_shader::compile_material_3d_wesl;
+use nara_pbr_shader::{
     CompiledMaterial3d, Material3dShaderError as CompileError, compile_material_3d,
 };
 #[cfg(feature = "shader-wesl")]
-use nara_render_core::{material::compile_material_3d_wesl, shader::WeslSource};
+use nara_render_core::shader::WeslSource;
 
 mod live;
+mod resource_error;
 mod resources;
 pub(crate) use live::LiveMaterialSnapshots;
 use live::LiveShader;
 use resources::MaterialResources;
 pub(crate) use resources::{CustomResource, binding_kind_name};
 
+pub use nara_pbr_shader::{
+    MATERIAL_3D_HOOK_ABI_VERSION, Material3dBindingKind, Material3dOptions,
+    Material3dResourceLayout, Material3dShaderAsset, MaterialLayoutTier,
+};
 #[doc(hidden)]
 pub use nara_render_core::material::__macro_support;
 pub use nara_render_core::material::{
-    MATERIAL_3D_HOOK_ABI_VERSION, Material3dBindingKind, Material3dOptions,
-    Material3dResourceError, Material3dResourceLayout, Material3dShaderAsset,
-    MaterialDeclarationError, MaterialLayoutTier, MaterialParameterKind, MaterialParameterLayout,
+    MaterialDeclarationError, MaterialParameterKind, MaterialParameterLayout,
     MaterialParameterValue, MaterialParameterValues, MaterialParameters, MaterialUniformField,
     Vec2, Vec3, Vec4,
 };
+pub use resource_error::Material3dResourceError;
 
 pub(crate) const MATERIAL_BIND_GROUP: u32 = 3;
 const PARAMETERS_BINDING: u32 = 0;

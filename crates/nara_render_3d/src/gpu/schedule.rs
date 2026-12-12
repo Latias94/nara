@@ -687,6 +687,7 @@ pub(super) fn plan(
         graph.set_view_depth(final_depth);
     }
     let mut materials = renderer.material_requests.borrow_mut();
+    let cloud = cloud_projection(feature_stages, view, has_csm).is_some();
     let opaque_snapshot = scene_color_copy.filter(|_| scene_color_opaque);
     let replay_reads = || {
         std::iter::once(raster_depth)
@@ -700,6 +701,7 @@ pub(super) fn plan(
             &renderer.scene,
             batches,
             DrawPass::SurfaceReplay(samples, SurfaceReplay::Reflectance),
+            cloud,
             &renderer.draws.instances,
         );
     }
@@ -717,6 +719,7 @@ pub(super) fn plan(
                 &renderer.scene,
                 batches,
                 DrawPass::SurfaceReplay(samples, SurfaceReplay::Normals),
+                cloud,
                 &renderer.draws.instances,
             );
         }
@@ -736,6 +739,7 @@ pub(super) fn plan(
                 samples,
                 batches.shading == crate::CameraShading3d::Wireframe,
             ),
+            false,
             &renderer.draws.instances,
         );
     }
@@ -746,6 +750,7 @@ pub(super) fn plan(
         (
             csm.is_some() || atlas.is_some(),
             graph.has_shared_transient_consumer(Outline3d::MASK_LABEL),
+            cloud,
         ),
         &renderer.draws.instances,
     );

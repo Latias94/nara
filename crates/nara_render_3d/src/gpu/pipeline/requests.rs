@@ -28,12 +28,13 @@ impl MaterialRequests {
         scene: &Scene,
         view: &ViewBatches,
         pass: DrawPass,
+        cloud: bool,
         instances: &[u32],
     ) {
         let wireframe = view.shading == CameraShading3d::Wireframe;
         for batch in view.all_opaque() {
             for &index in &instances[batch.instances.start as usize..batch.instances.end as usize] {
-                self.add(scene, index as usize, pass, wireframe);
+                self.add(scene, index as usize, pass, (wireframe, cloud));
             }
         }
     }
@@ -43,7 +44,7 @@ impl MaterialRequests {
         scene: &Scene,
         view: &ViewBatches,
         (format, samples): (wgpu::TextureFormat, crate::MsaaSamples),
-        (shadows, outlines): (bool, bool),
+        (shadows, outlines, cloud): (bool, bool, bool),
         instances: &[u32],
     ) {
         let wireframe = view.shading == CameraShading3d::Wireframe;
@@ -60,14 +61,19 @@ impl MaterialRequests {
         };
         for batch in view.all() {
             for index in members(batch.instances.clone()) {
-                self.add(scene, index, DrawPass::Depth(samples, wireframe), wireframe);
-                self.add(scene, index, color, wireframe);
+                self.add(
+                    scene,
+                    index,
+                    DrawPass::Depth(samples, wireframe),
+                    (wireframe, false),
+                );
+                self.add(scene, index, color, (wireframe, cloud));
             }
         }
         if outlines {
             for batch in &view.outlines {
                 for index in members(batch.instances.clone()) {
-                    self.add(scene, index, DrawPass::Outline(samples), wireframe);
+                    self.add(scene, index, DrawPass::Outline(samples), (wireframe, false));
                 }
             }
         }
@@ -75,7 +81,7 @@ impl MaterialRequests {
             for &index in &scene.instances.order {
                 let draw = &scene.instances.draws[index];
                 if view.layers.intersects(draw.layers) && shadows::casts_shadow(scene, draw) {
-                    self.add(scene, index, DrawPass::Shadow, wireframe);
+                    self.add(scene, index, DrawPass::Shadow, (wireframe, false));
                 }
             }
         }
@@ -86,7 +92,7 @@ impl MaterialRequests {
         scene: &Scene,
         index: usize,
         pass: DrawPass,
-        wireframe: bool,
+        (wireframe, cloud): (bool, bool),
     ) {
         let draw = &scene.instances.draws[index];
         let material = scene.instances.materials.get(draw.material);
@@ -109,7 +115,7 @@ impl MaterialRequests {
             let add = |passes: &mut HashSet<PassPipeline>, scene_color| {
                 let layer = DrawLayer::new(material.alpha, scene_color, wireframe);
                 if !matches!(pass, DrawPass::Depth(..)) || layer == DrawLayer::Opaque {
-                    passes.insert(PassPipeline::new(pass, mesh, occluded, layer));
+                    passes.insert(PassPipeline::new(pass, mesh, occluded, layer).with_cloud(cloud));
                 }
             };
             add(&mut request.recorded, draw.route.scene_color);

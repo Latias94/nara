@@ -1,9 +1,10 @@
-use std::{collections::HashMap, mem::size_of, num::NonZeroU64, ops::Range};
+use std::{collections::HashMap, mem::size_of, num::NonZeroU64, ops::Range, sync::Weak};
 
 use bytemuck::{Pod, Zeroable};
 use nara_asset::image::{AddressMode, SamplerDescriptor};
 use nara_core::{Aabb3d, Affine3A, Mat4, Vec3, Vec4};
 use nara_ecs::bevy_ecs::world::WorldId;
+use nara_pbr_shader::{CLOUD_SHADOW_BINDING, WIND_NOISE_BINDING, WIND_SAMPLER_BINDING};
 use nara_render_core::{
     RenderViewId,
     gpu::{
@@ -25,7 +26,7 @@ use super::{
     lightmap::LightmapCache,
     local_shadows::{AtlasLayout, LocalShadows, MAX_TILES, TileData},
     material::{ImageBindings, SurfaceData},
-    pipeline::Pipelines,
+    pipeline::{PbrViewLayoutKey, PbrViewPass, Pipelines},
     reflections::{Probe, ProbeBinding},
     scene::{Background, Scene},
     shadows::{self, CASCADE_COUNT},
@@ -124,12 +125,73 @@ pub(super) struct FrameData {
     views: HashMap<RenderViewId, ViewBindings>,
     shadow_views: Vec<ShadowCamera>,
     pub(super) geometry: wgpu::BindGroup,
+    pub(super) wind: WindBindings,
+}
+
+pub(super) struct PbrLightingBindings {
+    pub(super) ibl: IblBindings,
+    pub(super) probes: ProbeBinding,
+    pub(super) shadows: [wgpu::TextureView; 2],
+    pub(super) lightmaps: wgpu::TextureView,
+    pub(super) ambient_visibility: wgpu::TextureView,
+    pub(super) cloud_shadow: Option<wgpu::TextureView>,
+}
+
+#[derive(Default)]
+pub(super) struct PbrViewGroups(HashMap<PbrViewLayoutKey, wgpu::BindGroup>);
+
+impl PbrViewGroups {
+    pub(super) fn prepare(
+        &mut self,
+        keys: impl IntoIterator<Item = PbrViewLayoutKey>,
+        mut create: impl FnMut(PbrViewLayoutKey) -> Result<wgpu::BindGroup, WgpuRenderError>,
+    ) -> Result<(), WgpuRenderError> {
+        for key in keys {
+            if let std::collections::hash_map::Entry::Vacant(entry) = self.0.entry(key) {
+                entry.insert(create(key)?);
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn get(&self, key: PbrViewLayoutKey) -> Result<&wgpu::BindGroup, WgpuRenderError> {
+        self.0
+            .get(&key)
+            .ok_or(WgpuRenderError::InvalidTarget("missing 3D view bind group"))
+    }
+}
+
+pub(super) struct WindBindings {
+    texture: wgpu::TextureView,
+    sampler: wgpu::Sampler,
+    pub(super) residency: Weak<()>,
+}
+
+impl WindBindings {
+    fn new(context: &mut RenderPassContext<'_>, wind: &crate::WorldWind3dView<'_>) -> Self {
+        let sampler = context.image_sampler(SamplerDescriptor {
+            address_mode_u: AddressMode::Repeat,
+            address_mode_v: AddressMode::Repeat,
+            ..SamplerDescriptor::LINEAR_CLAMP
+        });
+        Self {
+            texture: wind.noise.clone(),
+            sampler,
+            residency: wind.noise_residency.clone(),
+        }
+    }
+
+    pub(super) fn entries(&self) -> [wgpu::BindGroupEntry<'_>; 2] {
+        [
+            texture_binding(WIND_NOISE_BINDING, &self.texture),
+            sampler_binding(WIND_SAMPLER_BINDING, &self.sampler),
+        ]
+    }
 }
 
 struct ViewBindings {
     main: Binding,
     surface: Binding,
-    shadow_camera: Option<wgpu::BindGroup>,
     atmosphere: Option<Binding>,
     cluster_words: Binding,
     first_cascade: Option<usize>,
@@ -410,7 +472,6 @@ impl FrameData {
                 ViewBindings {
                     main,
                     surface: append(bytes, bytemuck::bytes_of(&surface), uniform_alignment)?,
-                    shadow_camera: None,
                     atmosphere,
                     cluster_words,
                     first_cascade,
@@ -439,40 +500,14 @@ impl FrameData {
             draws,
             (&buffer, residency),
             [joints, instances, surfaces, morph],
-            &wind,
         );
-        for bindings in views
-            .values_mut()
-            .filter(|view| view.first_cascade.is_some() || view.lighting.atlas.is_some())
-        {
-            bindings.shadow_camera = Some(bind_group(
-                context.device,
-                "nara_3d_shadow_camera",
-                &pipelines.shadow_camera_layout,
-                &[
-                    bindings.main.entry(0, &buffer),
-                    buffer_binding(6, &buffer, 0, wgpu::BufferSize::new(SHADOW_UNIFORM_SIZE)),
-                ],
-            ));
-        }
         Ok(Self {
             buffer,
             views,
             shadow_views,
             geometry,
+            wind: WindBindings::new(context, &wind),
         })
-    }
-
-    pub(super) fn shadow_camera(
-        &self,
-        id: RenderViewId,
-    ) -> Result<&wgpu::BindGroup, WgpuRenderError> {
-        self.view_bindings(id)?
-            .shadow_camera
-            .as_ref()
-            .ok_or(WgpuRenderError::InvalidTarget(
-                "3D shadow pass requires light camera bindings",
-            ))
     }
 
     pub(super) fn feature_light_cookies<'a>(
@@ -488,59 +523,88 @@ impl FrameData {
         })
     }
 
-    pub(super) fn view(
+    pub(super) fn material_view(
         &self,
-        device: &wgpu::Device,
-        pipeline: &Pipelines,
+        context: &mut RenderPassContext<'_>,
+        pipelines: &Pipelines,
         id: RenderViewId,
-        [shadow_map, local_atlas, froxel_lut]: [&wgpu::TextureView; 3],
-        (ibl, ambient_visibility, lightmaps, probes, cloud_shadow): (
-            &IblBindings,
-            Option<&wgpu::TextureView>,
-            &wgpu::TextureView,
-            &ProbeBinding,
-            Option<&wgpu::TextureView>,
-        ),
+        key: PbrViewLayoutKey,
+        fog: &wgpu::TextureView,
+        lighting: Option<&PbrLightingBindings>,
     ) -> Result<wgpu::BindGroup, WgpuRenderError> {
         let view = self.view_bindings(id)?;
-        let [irradiance, specular, brdf, ibl_sampler] = ibl.entries();
-        let stock = [
-            view.main.entry(0, &self.buffer),
-            view.lighting.data.entry(1, &self.buffer),
-            texture_binding(4, shadow_map),
-            sampler_binding(5, &pipeline.shadow_sampler),
-            texture_binding(7, local_atlas),
-            view.lighting.tiles.entry(8, &self.buffer),
-            irradiance,
-            specular,
-            brdf,
-            ibl_sampler,
-            view.cluster_words.entry(13, &self.buffer),
-            texture_binding(15, lightmaps),
-            binding(16, probes.resource()),
-            froxel_lut_entry(21, froxel_lut),
-            view.surface.entry(SURFACE_VIEW_BINDING, &self.buffer),
-        ];
-        let mut entries =
-            std::array::from_fn::<_, 17, _>(|index| stock[index.min(stock.len() - 1)].clone());
-        let mut count = stock.len();
-        for (slot, view) in [(14, ambient_visibility), (17, cloud_shadow)] {
-            if let Some(view) = view {
-                entries[count] = texture_binding(slot, view);
-                count += 1;
+        let mut entries = vec![view.main.entry(0, &self.buffer)];
+        let mut cloud_fallback = None;
+        if key.lit() {
+            let light =
+                lighting.ok_or(WgpuRenderError::InvalidTarget("missing 3D view lighting"))?;
+            entries.extend([
+                view.lighting.data.entry(1, &self.buffer),
+                texture_binding(4, &light.shadows[0]),
+                sampler_binding(5, &pipelines.shadow_sampler),
+                texture_binding(7, &light.shadows[1]),
+                view.lighting.tiles.entry(8, &self.buffer),
+                view.cluster_words.entry(13, &self.buffer),
+                texture_binding(15, &light.lightmaps),
+                binding(16, light.probes.resource()),
+            ]);
+            entries.extend(light.ibl.entries());
+            if key.pass != PbrViewPass::Transmission {
+                entries.push(texture_binding(14, &light.ambient_visibility));
+            }
+            if key.cloud_shadow {
+                let cloud = if let Some(cloud) = &light.cloud_shadow {
+                    cloud
+                } else {
+                    cloud_fallback.insert(context.white_image()?)
+                };
+                entries.push(texture_binding(CLOUD_SHADOW_BINDING, cloud));
             }
         }
-        let layout = match (cloud_shadow, ambient_visibility) {
-            (None, _) => &pipeline.view_layout,
-            (Some(_), Some(_)) => &pipeline.full_view_layout,
-            (Some(_), None) => &pipeline.transmission_view_layout,
-        };
-        Ok(bind_group(
+        if key.lit() || key.pass == PbrViewPass::Unlit {
+            entries.extend([
+                froxel_lut_entry(21, fog),
+                view.surface.entry(SURFACE_VIEW_BINDING, &self.buffer),
+            ]);
+        }
+        Ok(self.bind_view(context.device, pipelines, key, entries))
+    }
+
+    pub(super) fn camera_view(
+        &self,
+        device: &wgpu::Device,
+        pipelines: &Pipelines,
+        id: RenderViewId,
+        key: PbrViewLayoutKey,
+    ) -> Result<wgpu::BindGroup, WgpuRenderError> {
+        let mut entries = vec![self.view_uniform_entry(id)?];
+        if key.pass == PbrViewPass::Shadow {
+            entries.push(buffer_binding(
+                6,
+                &self.buffer,
+                0,
+                wgpu::BufferSize::new(SHADOW_UNIFORM_SIZE),
+            ));
+        }
+        Ok(self.bind_view(device, pipelines, key, entries))
+    }
+
+    fn bind_view<'a>(
+        &'a self,
+        device: &wgpu::Device,
+        pipelines: &Pipelines,
+        key: PbrViewLayoutKey,
+        mut entries: Vec<wgpu::BindGroupEntry<'a>>,
+    ) -> wgpu::BindGroup {
+        if key.wind_field {
+            entries.extend(self.wind.entries());
+        }
+        bind_group(
             device,
-            "nara_3d_view",
-            layout,
-            &entries[..count],
-        ))
+            "nara_3d_pbr_view",
+            pipelines.view_layout(key),
+            &entries,
+        )
     }
 
     pub(super) fn sky_view(
@@ -589,40 +653,6 @@ impl FrameData {
             "nara_3d_atmospheric_sky_view",
             layout,
             &[view.main.entry(0, &self.buffer), sky.entry(1, &self.buffer)],
-        ))
-    }
-
-    pub(super) fn uniform_view(
-        &self,
-        device: &wgpu::Device,
-        layout: &wgpu::BindGroupLayout,
-        id: RenderViewId,
-    ) -> Result<wgpu::BindGroup, WgpuRenderError> {
-        Ok(bind_group(
-            device,
-            "nara_3d_view_uniform",
-            layout,
-            &[self.view_uniform_entry(id)?],
-        ))
-    }
-
-    pub(super) fn unlit_view(
-        &self,
-        device: &wgpu::Device,
-        layout: &wgpu::BindGroupLayout,
-        id: RenderViewId,
-        froxel_lut: &wgpu::TextureView,
-    ) -> Result<wgpu::BindGroup, WgpuRenderError> {
-        let view = self.view_bindings(id)?;
-        Ok(bind_group(
-            device,
-            "nara_3d_unlit_view",
-            layout,
-            &[
-                view.main.entry(0, &self.buffer),
-                froxel_lut_entry(21, froxel_lut),
-                view.surface.entry(SURFACE_VIEW_BINDING, &self.buffer),
-            ],
         ))
     }
 

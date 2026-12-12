@@ -1,3 +1,5 @@
+use nara_render_core::{RenderFramePacket, RenderImage2d, gpu::RenderViewPass};
+
 use super::*;
 
 #[test]

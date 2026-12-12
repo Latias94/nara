@@ -548,28 +548,11 @@ impl PostProcessPass for Vignette {
 
 type MaskProvider = dyn Fn(&World, &RenderFramePacket) -> Option<wgpu::TextureView>;
 
-/// Live defaults for mesh and model outlines drawn by the stock 3D renderer.
-#[derive(Clone, Copy, Debug, PartialEq, Resource)]
-pub struct OutlineSettings3d {
-    pub color: Color,
-    /// Edge sampling width in raster pixels, from zero (disabled) to eight.
-    pub width_px: f32,
-}
-
-impl Default for OutlineSettings3d {
-    fn default() -> Self {
-        Self {
-            color: Color::ORANGE,
-            width_px: 1.0,
-        }
-    }
-}
-
 enum MaskSource {
     External(Box<MaskProvider>),
     FrameImage(Handle<RenderImage2d>),
     View([&'static str; 1]),
-    ColoredView([&'static str; 1]),
+    ColoredView([&'static str; 1], fn(&World) -> f32),
 }
 
 /// Composites a premultiplied outline along Sobel edges in a supplied selection mask.
@@ -612,11 +595,11 @@ impl SelectionOutline {
         Self::with_source(color, MaskSource::View([label]))
     }
 
-    /// Composites outlines from the stock 3D renderer's premultiplied color mask.
-    /// The mask supplies each outline's color. Width is read live from [`OutlineSettings3d`].
+    /// Composites outlines from a premultiplied color mask, sampling the width from the world.
+    /// A nonpositive width disables the effect.
     #[must_use]
-    pub fn from_3d_mask(label: &'static str) -> Self {
-        Self::with_source(Color::WHITE, MaskSource::ColoredView([label]))
+    pub fn from_colored_view_mask(label: &'static str, width: fn(&World) -> f32) -> Self {
+        Self::with_source(Color::WHITE, MaskSource::ColoredView([label], width))
     }
 
     fn with_source(color: Color, source: MaskSource) -> Self {
@@ -651,7 +634,7 @@ impl PostProcessPass for SelectionOutline {
     fn required_view_transients(&self) -> &[&'static str] {
         match &self.source {
             MaskSource::View(label) if self.color[3] > 0.0 => label,
-            MaskSource::ColoredView(label) => label,
+            MaskSource::ColoredView(label, _) => label,
             _ => &[],
         }
     }
@@ -663,13 +646,11 @@ impl PostProcessPass for SelectionOutline {
         extent: Extent2d,
         device: &wgpu::Device,
     ) -> Result<Option<Vec<PooledTextureDescriptor>>, WgpuRenderError> {
-        let colored = matches!(self.source, MaskSource::ColoredView(_));
-        if (colored
-            && world
-                .get_resource::<OutlineSettings3d>()
-                .is_some_and(|settings| finite_or(settings.width_px, 1.0) <= 0.0))
-            || (!colored && self.color[3] == 0.0)
-        {
+        let enabled = match self.source {
+            MaskSource::ColoredView(_, width) => finite_or(width(world), 1.0) > 0.0,
+            _ => self.color[3] > 0.0,
+        };
+        if !enabled {
             return Ok(None);
         }
         match &self.source {
@@ -689,7 +670,7 @@ impl PostProcessPass for SelectionOutline {
                     ));
                 }
             }
-            MaskSource::View(_) | MaskSource::ColoredView(_) => {}
+            MaskSource::View(_) | MaskSource::ColoredView(..) => {}
         }
         Ok(Some(Vec::new()))
     }
@@ -702,16 +683,8 @@ impl PostProcessPass for SelectionOutline {
         if let MaskSource::External(mask) = &self.source {
             self.mask = mask(world, frame);
         }
-        if matches!(self.source, MaskSource::ColoredView(_)) {
-            self.width_px = finite_or(
-                world
-                    .get_resource::<OutlineSettings3d>()
-                    .copied()
-                    .unwrap_or_default()
-                    .width_px,
-                1.0,
-            )
-            .clamp(1.0, 8.0);
+        if let MaskSource::ColoredView(_, width) = self.source {
+            self.width_px = finite_or(width(world), 1.0).clamp(1.0, 8.0);
         }
     }
 
@@ -724,7 +697,7 @@ impl PostProcessPass for SelectionOutline {
         let mask = match self.source {
             MaskSource::External(_) => self.mask.take(),
             MaskSource::FrameImage(image) => context.frame_image(image).cloned(),
-            MaskSource::View(_) | MaskSource::ColoredView(_) => {
+            MaskSource::View(_) | MaskSource::ColoredView(..) => {
                 Some(pass.read(1)?.target.view.clone())
             }
         }
@@ -737,7 +710,7 @@ impl PostProcessPass for SelectionOutline {
         }
         let viewports = if matches!(
             self.source,
-            MaskSource::View(_) | MaskSource::ColoredView(_)
+            MaskSource::View(_) | MaskSource::ColoredView(..)
         ) {
             self.viewports.clear();
             self.viewports
@@ -760,7 +733,7 @@ impl PostProcessPass for SelectionOutline {
                     blue,
                     alpha,
                     self.width_px,
-                    f32::from(matches!(self.source, MaskSource::ColoredView(_))),
+                    f32::from(matches!(self.source, MaskSource::ColoredView(..))),
                     0.0,
                     0.0,
                 ],

@@ -4,10 +4,10 @@ use std::{
 };
 
 use nara_asset::{AssetLoadError, AssetProductRef, NpakEntryKind, RuntimeAssetSource};
+use nara_pbr_shader::{Material3dShaderAsset, PsoManifest};
 use nara_render_core::{
     ViewDimension,
     gpu::{GpuContext, GpuEpoch, RenderPassRegistry, WgpuRenderError},
-    material::{Material3dShaderAsset, PsoManifest},
 };
 
 use super::{Gpu3dPass, MsaaSamples, PsoPrewarmTarget};
@@ -156,7 +156,7 @@ mod native {
         path::Path,
     };
 
-    use nara_render_core::material::{MAX_PSO_MANIFEST_COOKED_BYTES, PSO_MANIFEST_COOKED};
+    use nara_pbr_shader::{MAX_PSO_MANIFEST_COOKED_BYTES, PSO_MANIFEST_COOKED};
 
     use super::PsoManifest;
 

@@ -20,8 +20,6 @@ mod prepare_tests;
 mod presentation;
 #[cfg(feature = "runtime")]
 mod runtime;
-#[cfg(feature = "scene-3d")]
-pub mod scene3d;
 pub mod shader;
 mod target;
 #[cfg(feature = "runtime")]
@@ -40,17 +38,11 @@ pub mod prelude {
     #[cfg(feature = "wgpu")]
     pub use crate::gpu::post_process::{
         BloomMode, BloomSettings, ColorGradingLut, ColorGradingSettings, CustomPostProcess,
-        FxaaSettings, HdrSettings, LutDomain, OutlineSettings3d, PostProcessSettings,
-        ScreenFadeSettings, SelectionOutline, ToneMapping, VignetteSettings,
-    };
-    #[cfg(feature = "scene-3d")]
-    pub use crate::scene3d::{
-        DepthOfFieldSettings, MotionBlurSettings, SsrSettings, StandardMaterial, TaaSettings,
+        FxaaSettings, HdrSettings, LutDomain, PostProcessSettings, ScreenFadeSettings,
+        SelectionOutline, ToneMapping, VignetteSettings,
     };
     #[cfg(feature = "runtime")]
     pub use crate::{ClearColor, RenderPlugin, WorldPointer};
-    #[cfg(feature = "scene-3d")]
-    pub use nara_asset::model::{Material3dAsset, Material3dDescriptor};
 }
 
 /// Frame capture and presentation hooks for renderer hosts.

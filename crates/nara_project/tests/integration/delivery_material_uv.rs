@@ -13,12 +13,12 @@ use nara_asset::{
     },
 };
 use nara_core::{Affine3A, AssetId, EntityUuid, Vec2, Vec3};
+use nara_pbr_shader::{PsoManifest, PsoPassMask};
 use nara_project::workflow::{
     ProjectTrust, builtin_subsystem_schemas,
     delivery::{DeliveryError, DeliveryReport, cook_project_with_importers, default_importers},
 };
 use nara_reflect::{ComponentSchemaCatalog, Schema};
-use nara_render_core::material::{PsoManifest, PsoPassMask};
 use nara_render_data::{
     IrradianceProbe3d, LightCookie3d, LightmapAtlas3d, LodGroup3d, LodLevel3d, MultiMesh3d,
 };

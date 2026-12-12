@@ -1,7 +1,8 @@
 use std::sync::{Mutex, Weak};
 
 use nara_render_3d::{
-    CLOUD_SHADOW_LABEL, CloudShadowProjection, DirectionalLight, IrradianceProbe3d, PointLight,
+    CLOUD_SHADOW_LABEL, CloudShadowProjection, DirectionalLight, IrradianceProbe3d, Material3d,
+    Material3dOptions, PointLight, WorldWind3d, WorldWindState3d,
 };
 use nara_render_core::gpu::PooledTextureDescriptor;
 use nara_render_data::RenderLayers;
@@ -140,6 +141,72 @@ fn cloud_shadow_shared_texture_attenuates_only_its_light_and_reaches_consumer() 
         "moon was lit: {left:?}"
     );
     explicit.check_errors().unwrap();
+}
+
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+fn full_material_samples_wind_and_cloud_with_or_without_a_cloud_producer() {
+    let gpu = request_gpu();
+    let limits = gpu.device().limits();
+    assert_eq!(limits.max_sampled_textures_per_shader_stage, 16);
+    assert_eq!(limits.max_samplers_per_shader_stage, 16);
+    assert_eq!(limits.max_storage_buffers_per_shader_stage, 8);
+
+    let image = image_target(64, 64).with_post_process_mode(PostProcessMode::Disabled);
+    let readback = ImageReadback::new(&gpu, image.extent());
+    let mut world = scene_world();
+    world.insert_resource(WorldWindState3d(WorldWind3d::default()));
+    let mesh = spawn_quad(
+        &mut world,
+        Vec2::splat(1.1),
+        Vec3::NEG_Z * 3.0,
+        StandardMaterial::default(),
+    );
+    let material = Material3d::from_wgsl_with_options(
+        r"
+        fn vertex_displace(input: VertexDisplaceInput) -> VertexDisplacement {
+            let wind = textureSampleLevel(world_wind_noise, world_wind_sampler, input.wind_uv, 0.0).r;
+            let offset = vec3f(0.0, (wind - 0.5) * 0.2, 0.0);
+            return VertexDisplacement(offset, input.world_normal, input.world_tangent);
+        }
+        fn lighting_custom(input: LightingCustomInput) -> vec3f {
+            let coverage = textureSample(cloud_shadow_map, ibl_sampler, vec2f(0.25, 0.5)).r;
+            return vec3f(coverage, 0.25, 0.0);
+        }
+        ",
+        Material3dOptions {
+            vertex_bounds_padding: 0.1,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    world.entity_mut(mesh).insert(material);
+    let camera = world.spawn(Camera3d::default()).id();
+    propagate_scene(&mut world);
+    let packet = single_target(image, [full_view(image, camera, Mat4::IDENTITY)]);
+    let input = RenderInput::capture(&world, packet);
+    for cloud in [false, true] {
+        let mut pass = Gpu3dPass::default();
+        if cloud {
+            pass.register_feature(
+                RenderFeature3dStage::AfterOpaque,
+                Producer {
+                    state: Arc::default(),
+                    pipeline: None,
+                    light_direction: Vec3::ZERO,
+                },
+            );
+        }
+        let mut renderer = renderer(&gpu, pass);
+        let (output, _) = renderer.render_to_image(&world, &input).unwrap();
+        let pixels = readback.read(&gpu, &output);
+        renderer.check_errors().unwrap();
+        assert_srgb(
+            raster_pixel(&pixels, image.extent(), 32, 32),
+            Vec3::new(if cloud { 0.0 } else { 1.0 }, 0.25, 0.0),
+            2,
+        );
+    }
 }
 
 #[test]

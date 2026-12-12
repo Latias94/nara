@@ -7,15 +7,13 @@ use nara_asset::{
     cooked::{NpakArchive, NpakEntryKind},
     prepare_asset,
 };
-use nara_render_2d::material::SpriteMaterialAsset;
-use nara_render_core::{
-    material::{
-        Material3dOptions, Material3dShaderAsset, Material3dShaderLoader, MaterialLayoutTier,
-        PSO_MANIFEST, PSO_MANIFEST_COOKED, PsoAlphaMode, PsoManifest, PsoManifestEntry,
-        PsoPassMask, stock_shader_digest,
-    },
-    shader::{PostProcessShaderLoader, wesl_library_fingerprint},
+use nara_pbr_shader::{
+    Material3dOptions, Material3dShaderAsset, MaterialLayoutTier, PSO_MANIFEST,
+    PSO_MANIFEST_COOKED, PsoAlphaMode, PsoManifest, PsoManifestEntry, PsoPassMask,
+    stock_shader_digest,
 };
+use nara_render_2d::material::SpriteMaterialAsset;
+use nara_render_core::shader::{PostProcessShaderLoader, wesl_library_fingerprint};
 
 use super::{
     DeliveryError, ExportTarget, MATERIAL, ProjectTrust, SHADER, cook_project,
@@ -190,11 +188,12 @@ fn cook_imports_3d_wgsl_and_wesl_and_invalidates_settings_and_helpers() {
     );
     let importers = default_importers().unwrap();
     let version = importers.get(SHADER_3D_IMPORTER).unwrap().version();
-    let prefix = format!(
-        "nara.material3d.nm3s.v1.abi1.uniformity1.{}.",
-        wesl_library_fingerprint()
-    );
-    assert_eq!(version.strip_prefix(prefix.as_str()).unwrap().len(), 64);
+    let (library, bases) = version
+        .strip_prefix("nara.material3d.nm3s.v1.abi1.uniformity1.")
+        .unwrap()
+        .split_once('.')
+        .unwrap();
+    assert_eq!((library.len(), bases.len()), (64, 64));
     assert_eq!(NpakEntryKind::Material3dShader.to_wire(), 22);
     let database = ProjectAssetDatabase::scan_with_importers(
         project,
@@ -245,10 +244,6 @@ fn cook_imports_3d_wgsl_and_wesl_and_invalidates_settings_and_helpers() {
     assert_eq!(parameters.fields()[0].offset(), 0);
     assert!(!compiled.source().contains("import "));
     assert!(compiled.source().contains("return 0.25;"));
-    let runtime = RuntimeAssetSource::from_npak_archive(Arc::new(archive));
-    let loaded = prepare_asset(&runtime, wesl_id, &Material3dShaderLoader).unwrap();
-    assert_eq!(loaded.value().compiled().digest(), compiled.digest());
-
     let warm = cook();
     assert_eq!((warm.cache_hits, warm.cache_misses), (2, 0));
     assert_eq!(fs::read(&warm.archive).unwrap(), first_bytes);

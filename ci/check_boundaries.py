@@ -24,6 +24,7 @@ SHIPPING_BANS = re.compile(
     rf"{EDITOR_PACKAGE_PATTERN}|nara_project$|bevy_reflect$|baozi(?:[-_]|$)|nara_import_baozi$"
     r"|fret[-_]host(?:[-_]|$)|dockspace(?:[-_]|$)"
 )
+RUNTIME_WESL = re.compile(r"^(?:wesl(?:-.*)?|wgsl-parse|wgsl-types)$")
 
 
 def packages(*arguments, edges="normal,build"):
@@ -175,6 +176,46 @@ def check_headless_3d_simulation():
     )
 
 
+def check_headless_3d_interaction():
+    no_renderer_backend = re.compile(r"^(?:wgpu|winit|nara_pbr_shader)$")
+    check_dependencies(
+        "nara", no_renderer_backend,
+        "--no-default-features", "--features", "headless,gameplay-3d,runtime-input", "--target", "all",
+        required=("nara_gameplay_3d", "nara_render_3d", "nara_input"),
+    )
+    check_dependencies(
+        "nara_gameplay_3d", no_renderer_backend, "--all-features", "--target", "all",
+        required=("nara_render_3d",),
+    )
+    check_dependencies(
+        "nara_render_3d", no_renderer_backend,
+        "--no-default-features", "--features", "runtime", "--target", "all",
+    )
+
+
+def check_pbr_ownership(core=Path("crates/nara_render_core")):
+    features = tomllib.loads((core / "Cargo.toml").read_text(encoding="utf-8"))["features"]
+    retired = {"material-3d", "scene-3d"} & features.keys()
+    if retired:
+        raise SystemExit(f"nara_render_core declares retired features: {', '.join(sorted(retired))}")
+    for shader in sorted((core / "shaders").rglob("*.wesl")):
+        parts = shader.relative_to(core / "shaders").parts
+        if any(part.lower().startswith("pbr") for part in parts):
+            raise SystemExit(f"{shader} belongs in nara_pbr_shader")
+    check_dependencies(
+        "nara_render_core", re.compile(r"^nara_(?:pbr_shader|render_3d|render_data|scene)$"),
+        "--all-features", "--target", "all",
+    )
+    check_dependencies(
+        "nara_pbr_shader", re.compile(r"^(?:wgpu|winit|nara_ecs|bevy_ecs|nara_scene)$"),
+        "--all-features", "--target", "all", edges="normal,build,dev",
+    )
+
+
+def check_runtime_wesl(package, *options):
+    check_dependencies(package, RUNTIME_WESL, *options, edges="normal")
+
+
 def resolved_features(*arguments, edges="normal,build"):
     graph = subprocess.check_output(
         ["cargo", "tree", "--locked", "--color=never", "--edges", edges,
@@ -201,7 +242,7 @@ def check_play_features(*arguments, development=False):
     if authoring and not development:
         raise SystemExit(f"Unexpected asset features for {' '.join(arguments)}: {sorted(authoring)}")
     if "--features" in arguments and arguments[arguments.index("--features") + 1] in ("2d", "full-2d"):
-        if "nara_render_core/material-3d" in found:
+        if "nara_pbr_shader" in graph:
             raise SystemExit(f"Unexpected 3D material shaders for {' '.join(arguments)}")
     play = found & {"nara_window/supervised-play"}
     if "nara_dev_protocol" in graph:
@@ -405,25 +446,27 @@ if __name__ == "__main__":
     check_core_dependency_boundaries()
     check_headless_physics_2d()
     check_headless_3d_simulation()
+    check_headless_3d_interaction()
+    check_pbr_ownership()
     check_dev_2d()
     check_dev_3d()
     fret = r"fret(?:[-_]|$)"
     export_assets = re.compile(rf"{SHIPPING_BANS.pattern}|^(?:notify|png|ron|image|block_compression|serde_json|rerecast)$")
     native_devices = r"cpal|gilrs|objc2-core-haptics|objc2-game-controller|pipewire"
     wasm = ("--target", "wasm32-unknown-unknown")
-    shader_compiler = re.compile(r"^(?:wesl(?:-.*)?|wgsl-parse|wgsl-types)$")
     profile_bans = {
         "headless": rf"{export_assets.pattern}|{fret}|^(?:nara_render_.*|nara_world_3d|nara_nav|nara_window|nara_input|nara_audio|nara_ui|wgpu|winit|{native_devices})$",
         "nav-2d": SHIPPING_BANS.pattern,
         "nav-3d": SHIPPING_BANS.pattern,
     }
     for profile, other in (("2d", "3d"), ("3d", "2d")):
-        extra_opposite = "|nara_world_3d" if other == "3d" else ""
+        extra_opposite = "|nara_world_3d|nara_pbr_shader" if other == "3d" else ""
         opposite = rf"{export_assets.pattern}|^(?:nara_(?:render_|physics){other}|rapier{other}{extra_opposite})$"
         desktop = rf"^(?:winit|nara_ui|nara_audio|nara_nav|{native_devices})$"
         profile_bans[profile] = rf"{opposite}|{desktop}|{fret}"
         profile_bans[f"full-{profile}"] = opposite
     for target in ((), wasm):
+        check_runtime_wesl("nara", *target)
         check_dependencies("nara_animation", re.compile(r"^(?:ron|spade)$"), *target,
                            "--no-default-features", "--features", "runtime")
         check_dependencies("nara_scene", re.compile(r"^(?:nara_animation|spade)$"), *target,
@@ -441,8 +484,8 @@ if __name__ == "__main__":
             check_play_features("-p", "nara", *options)
             if profile in ("full-2d", "full-3d"):
                 check_game_ui("nara", *options)
-            if profile in ("2d", "3d", "full-2d", "full-3d"):
-                check_dependencies("nara", shader_compiler, *options, edges="normal")
+            if profile in SHIPPING_PROFILES:
+                check_runtime_wesl("nara", *options)
     for profile in ("full-2d", "full-3d"):
         navigation = packages("-p", "nara", "--no-default-features", "--features", profile, edges="normal")
         if "nara_nav" not in navigation:
@@ -465,14 +508,13 @@ if __name__ == "__main__":
                 forbidden += r"|^spade$"
             check_dependencies(package, re.compile(forbidden), *desktop, *target)
             check_play_features("-p", package, *desktop, *target)
-            check_dependencies(package, shader_compiler, *desktop, *target, edges="normal")
+            check_runtime_wesl(package, *desktop, *target)
         check_play_features(*manifest, "--features", "editor-play", development=True)
-    check_dependencies(
-        "nara-shared-viewport", shader_compiler, "--manifest-path", "examples/shared-viewport/Cargo.toml",
-        "--all-features", edges="normal",
+    check_runtime_wesl(
+        "nara-shared-viewport", "--manifest-path", "examples/shared-viewport/Cargo.toml", "--all-features",
     )
     check_dependencies(
-        "nara", re.compile(rf"{SHIPPING_BANS.pattern}|{shader_compiler.pattern}"),
+        "nara", re.compile(rf"{SHIPPING_BANS.pattern}|{RUNTIME_WESL.pattern}"),
         "--no-default-features", "--features", "desktop-winit,debug-hud,audio-device,gamepad", edges="normal",
     )
     check_dependencies("nara", re.compile(rf"{SHIPPING_BANS.pattern}|ctrlc$"), "--all-features", "--target", "all")
@@ -486,10 +528,6 @@ if __name__ == "__main__":
         "--no-default-features", "--features", "render-3d",
     )
     check_dependencies("nara_render_3d", re.compile(r"^(nara_input|nara_physics3d|nara_gameplay_3d)$"), "--all-features")
-    check_dependencies(
-        "nara_gameplay_3d", re.compile(r"^(?:nara_render_3d|wgpu|winit)$"),
-        "--all-features", "--target", "all",
-    )
     check_dependencies(
         "nara", SHIPPING_BANS,
         "--no-default-features", "--features",

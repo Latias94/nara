@@ -6,7 +6,8 @@ use nara_render_core::gpu::{GraphPass, RenderPassContext, WgpuRenderError};
 
 use super::{
     DeviceData, DrawCommand, DrawPass, FeatureSlice, FeatureViewBase, ViewRecord, begin_depth_pass,
-    frame::ShadowCamera, local_shadows, set_viewport, shadows,
+    frame::{PbrViewGroups, ShadowCamera},
+    local_shadows, set_viewport, shadows,
 };
 
 impl DeviceData {
@@ -19,9 +20,9 @@ impl DeviceData {
         features: &mut [FeatureSlice<'_>],
     ) -> Result<(), WgpuRenderError> {
         let texture = graph.write(0)?.texture.ok_or(WgpuRenderError::DeviceLost)?;
-        let camera_group = record.data.shadow_camera(record.view.id)?;
         let cameras = record.data.cascades(record.view.id);
         self.prepare_shadow_commands(context, record, cameras)?;
+        let views = self.shadow_view_groups(context.device, record)?;
         let mut draws = 0;
         for (layer, camera) in cameras.iter().enumerate() {
             #[cfg(feature = "debug-draw")]
@@ -59,10 +60,15 @@ impl DeviceData {
                 feature.prepare_shadow_caster(&cascade, &mut gpu)?;
             }
             let mut pass = begin_depth_pass(context.encoder, "nara_3d_shadow_cascade", &depth);
-            pass.set_bind_group(0, camera_group, &[camera.offset]);
             pass.set_bind_group(1, &record.data.geometry, &[]);
+            let mut bound_view = None;
             for command in &self.shadow_commands {
                 if command.visible_in & (1 << layer) != 0 {
+                    let key = command.draw.view;
+                    if bound_view != Some(key) {
+                        pass.set_bind_group(0, views.get(key)?, &[camera.offset]);
+                        bound_view = Some(key);
+                    }
                     draws += command
                         .draw
                         .draw(&mut pass, record.scene, command.slots.clone());
@@ -98,8 +104,8 @@ impl DeviceData {
                     "3D shadow atlas requires a tile layout",
                 ))?;
         let depth = graph.write(0)?.target;
-        let camera_group = record.data.shadow_camera(record.view.id)?;
         self.prepare_shadow_commands(context, record, cameras)?;
+        let views = self.shadow_view_groups(context.device, record)?;
         #[cfg(feature = "debug-draw")]
         for camera in cameras {
             context.record_shadow_frustum(
@@ -112,9 +118,14 @@ impl DeviceData {
         let mut draws = 0;
         for (index, camera) in cameras.iter().enumerate() {
             set_viewport(&mut pass, layout.tile(index as u32));
-            pass.set_bind_group(0, camera_group, &[camera.offset]);
+            let mut bound_view = None;
             for command in &self.shadow_commands {
                 if command.visible_in & (1 << index) != 0 {
+                    let key = command.draw.view;
+                    if bound_view != Some(key) {
+                        pass.set_bind_group(0, views.get(key)?, &[camera.offset]);
+                        bound_view = Some(key);
+                    }
                     draws += command
                         .draw
                         .draw(&mut pass, record.scene, command.slots.clone());
@@ -125,6 +136,23 @@ impl DeviceData {
         context.record_draw_calls(draws);
         self.shadow_commands.clear();
         Ok(())
+    }
+
+    fn shadow_view_groups(
+        &self,
+        device: &wgpu::Device,
+        record: ViewRecord<'_>,
+    ) -> Result<PbrViewGroups, WgpuRenderError> {
+        let mut views = PbrViewGroups::default();
+        views.prepare(
+            self.shadow_commands.iter().map(|command| command.draw.view),
+            |key| {
+                record
+                    .data
+                    .camera_view(device, &self.pipelines, record.view.id, key)
+            },
+        )?;
+        Ok(views)
     }
 
     fn prepare_shadow_commands(

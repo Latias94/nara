@@ -127,8 +127,6 @@ struct ViewMerge<'w, 's> {
     time_settings: Res<'w, RuntimeTimeSettings>,
     primary_window: Option<Res<'w, PrimaryWindowId>>,
     canvas: Option<Res<'w, WorldCanvas>>,
-    #[cfg(feature = "scene-3d")]
-    world_origin: Option<Res<'w, nara_scene::WorldOriginOffset3d>>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -191,13 +189,6 @@ fn merge_views(mut frame: ViewMerge) -> Result<(), BevyError> {
         &frame.image_targets,
         time,
     );
-    #[cfg(feature = "scene-3d")]
-    {
-        frame.extracted.world_origin_offset = Some(
-            frame
-                .world_origin
-                .map_or([0.0; 3], |origin| origin.accumulated_offset),
-        );
-    }
+    frame.extracted.world_origin_offset = frame.contributions.world_origin_offset();
     Ok(())
 }

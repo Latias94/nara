@@ -2458,6 +2458,7 @@ dependencies = [
  "nara_ecs",
  "nara_input",
  "nara_reflect",
+ "nara_render_3d",
  "nara_render_core",
  "nara_render_data",
  "nara_scene",
@@ -2519,6 +2520,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "nara_pbr_shader"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "naga",
+ "nara_asset",
+ "nara_render_core",
+ "nara_shader_build",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "nara_physics"
 version = "0.1.0"
 dependencies = [
@@ -2575,6 +2590,7 @@ dependencies = [
  "nara_dev_protocol",
  "nara_input",
  "nara_nav",
+ "nara_pbr_shader",
  "nara_physics2d",
  "nara_physics3d",
  "nara_reflect",
@@ -2646,21 +2662,16 @@ dependencies = [
 name = "nara_render_3d"
 version = "0.1.0"
 dependencies = [
- "blake3",
- "bytemuck",
- "naga",
- "nara_animation",
  "nara_app",
  "nara_asset",
  "nara_core",
  "nara_ecs",
+ "nara_pbr_shader",
  "nara_render_core",
  "nara_render_data",
  "nara_scene",
- "nara_shader_build",
  "nara_window",
  "thiserror 2.0.21",
- "wgpu",
 ]
 
 [[package]]
@@ -2680,8 +2691,6 @@ dependencies = [
  "nara_core",
  "nara_ecs",
  "nara_material_derive",
- "nara_render_data",
- "nara_scene",
  "nara_shader_build",
  "nara_window",
  "pollster",

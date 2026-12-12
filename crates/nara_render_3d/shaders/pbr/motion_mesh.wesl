@@ -6,7 +6,6 @@ import package::pbr::morph::morph_vertex;
 import package::pbr::motion_view::{nara_motion_surface_delta, nara_motion_view};
 import package::pbr::vertex::{Varyings, mesh_varyings};
 
-// Material replay declarations.
 @group(0) @binding(19) var<storage, read> nara_motion_draws: array<DrawData>;
 @group(0) @binding(20) var<storage, read> nara_motion_joints: array<mat4x4f>;
 
@@ -19,8 +18,10 @@ struct nara_motion_varyings {
     @location(4) color: vec4f,
     @location(5) @interpolate(flat) draw_index: u32,
     @location(6) relative: vec3f,
-    @location(7) @interpolate(perspective, sample) current_clip: vec4f,
-    @location(8) @interpolate(perspective, sample) previous_clip: vec4f,
+    @if(MOTION_SAMPLE) @location(7) @interpolate(perspective, sample) current_clip: vec4f,
+    @else @location(7) current_clip: vec4f,
+    @if(MOTION_SAMPLE) @location(8) @interpolate(perspective, sample) previous_clip: vec4f,
+    @else @location(8) previous_clip: vec4f,
 };
 
 fn nara_motion_skin(vertex: Vertex, draw: DrawData) -> mat4x4f {

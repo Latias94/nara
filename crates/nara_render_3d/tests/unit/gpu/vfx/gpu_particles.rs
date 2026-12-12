@@ -495,16 +495,15 @@ fn small_cpu_and_gpu_particles_move_and_fade_against_opaque_depth_across_rebases
             order: 0,
             load: ViewLoadOp::Clear(Color::BLACK),
         });
+        let origin = world.resource::<WorldOriginOffset3d>();
+        views.set_world_origin_offset(origin.accumulated_offset);
         let packet = build_image_render_frame_packet(generation, frame, &views, image)
             .unwrap()
             .unwrap();
         let input = RenderInput::capture(world, packet);
         let (output, _) = renderer.render_to_image(world, &input).unwrap();
         if matches!(frame, 0 | 8 | 16) {
-            assert_eq!(
-                world.resource::<WorldOriginOffset3d>().generation,
-                frame / 8
-            );
+            assert_eq!(origin.generation, frame / 8);
             let pixels = read_image(&gpu, &output);
             capture_pixels(
                 &format!("small-particles-frame-{frame:02}"),

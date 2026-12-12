@@ -1,0 +1,24 @@
+[package]
+name = "nara_pbr_shader"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+links = "nara_pbr_shader_shaders"
+
+[dependencies]
+blake3.workspace = true
+naga.workspace = true
+nara_asset.workspace = true
+nara_render_core = { workspace = true, features = ["material"] }
+serde = { workspace = true, optional = true }
+serde_json = { workspace = true, optional = true }
+thiserror.workspace = true
+
+[build-dependencies]
+nara_shader_build = { workspace = true, features = ["wesl"] }
+
+[features]
+default = []
+authoring = ["dep:serde", "dep:serde_json", "nara_asset/authoring", "nara_render_core/authoring"]
+shader-wesl = ["nara_render_core/shader-wesl"]

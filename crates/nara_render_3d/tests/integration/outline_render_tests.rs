@@ -1,3 +1,4 @@
+use nara_render_3d::OutlineSettings3d;
 use std::sync::Arc;
 
 use nara_app::App;
@@ -19,8 +20,8 @@ use nara_render_core::{
     ViewportRect, WorldCanvas, build_image_render_frame_packet,
     frame::build_render_frame_packet_for_source,
     gpu::{
-        GpuContext, OutlineSettings3d, PostProcessStage, RenderInput, RenderReport, Renderer,
-        SelectionOutline, post_process::HdrSettings,
+        GpuContext, PostProcessStage, RenderInput, RenderReport, Renderer,
+        post_process::HdrSettings,
     },
     graph::PassId,
 };
@@ -706,7 +707,7 @@ fn selection_renderer(gpu: &GpuContext, register_outline: bool) -> Renderer {
             .register_post_process(
                 OUTLINE,
                 PostProcessStage::AfterToneMapping,
-                SelectionOutline::from_3d_mask(Outline3d::MASK_LABEL),
+                nara_render_3d::selection_outline_3d(),
             )
             .unwrap();
     }

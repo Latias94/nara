@@ -13,7 +13,7 @@ use nara_render_core::{
 };
 use nara_scene::{WorldOriginOffset3d, spatial::Frustum};
 
-use crate::{MaterialLayoutTier, Projection3d, WorldWind3dView, wind::WindNoise};
+use crate::{Projection3d, WorldWind3dView, wind::WindNoise};
 
 use super::super::{
     DeviceData, DrawPass, Gpu3dPass, MeshPool, Scene, ShadowFallback,
@@ -27,7 +27,8 @@ use super::super::{
     scene::{Camera, ViewData},
 };
 use super::{
-    FrameData, SurfaceView, ViewBindings, append, append_lighting, append_storage, nonempty,
+    FrameData, PbrLightingBindings, PbrViewGroups, SurfaceView, ViewBindings, WindBindings, append,
+    append_lighting, append_storage, nonempty,
 };
 
 // Match pbr/ibl_bake.wesl. Projecting to cube addressing flips the raster's horizontal axis.
@@ -152,7 +153,7 @@ impl Gpu3dPass {
                     if self.scene.instances.draws[index].lightmap.is_some() {
                         lightmaps.add_draw(index, false);
                     }
-                    materials.add(&self.scene, index, DrawPass::Probe, false);
+                    materials.add(&self.scene, index, DrawPass::Probe, (false, false));
                 }
             }
         }
@@ -348,13 +349,13 @@ impl DeviceData {
             draws,
             (&buffer, residency),
             [joints, instances, surfaces, morph],
-            wind,
         );
         let mut data = FrameData {
             buffer,
             views: HashMap::new(),
             shadow_views: Vec::new(),
             geometry,
+            wind: WindBindings::new(context, wind),
         };
         let ibl = self.ibl.capture_bindings(context)?;
         let probes = self.probe_buffer.empty(context);
@@ -363,14 +364,21 @@ impl DeviceData {
         let shadow = self
             .shadow_fallback
             .get_or_insert_with(|| ShadowFallback::new(context));
-        let shadows = [shadow.cascades.clone(), shadow.atlas.clone()];
+        let lighting = PbrLightingBindings {
+            ibl,
+            probes,
+            shadows: [shadow.cascades.clone(), shadow.atlas.clone()],
+            lightmaps,
+            ambient_visibility: white,
+            cloud_shadow: None,
+        };
         for face in faces {
             data.views.insert(view, face.view);
             self.commands.clear();
             for batch in &face.batches {
                 let command = self.command(
                     context,
-                    (scene, Some(pool), frame, false),
+                    (scene, Some(pool), frame, false, false),
                     batch.draw,
                     DrawPass::Probe,
                     (None, None),
@@ -378,24 +386,17 @@ impl DeviceData {
                 )?;
                 self.commands.push(command);
             }
-            let device = context.device;
-            let lit_view = |cloud| {
-                data.view(
-                    device,
+            let mut views = PbrViewGroups::default();
+            views.prepare(self.commands.iter().map(|command| command.view), |key| {
+                data.material_view(
+                    context,
                     &self.pipelines,
                     view,
-                    [&shadows[0], &shadows[1], &self.empty_froxel_lut],
-                    (&ibl, Some(&white), &lightmaps, &probes, cloud),
+                    key,
+                    &self.empty_froxel_lut,
+                    Some(&lighting),
                 )
-            };
-            let full = lit_view(Some(&white))?;
-            let lean = lit_view(None)?;
-            let unlit = data.unlit_view(
-                device,
-                &self.pipelines.unlit_view_layout,
-                view,
-                &self.empty_froxel_lut,
-            )?;
+            })?;
             let mut pass = begin_raster_pass(
                 context.encoder,
                 "nara_3d_probe_face",
@@ -413,12 +414,7 @@ impl DeviceData {
             pass.set_bind_group(1, &data.geometry, &[]);
             let mut calls = 0;
             for (command, batch) in self.commands.iter().zip(face.batches) {
-                let bindings = match command.view_tier {
-                    MaterialLayoutTier::FullPbr => &full,
-                    MaterialLayoutTier::LeanPbr => &lean,
-                    MaterialLayoutTier::UnlitCustom => &unlit,
-                };
-                pass.set_bind_group(0, bindings, &[]);
+                pass.set_bind_group(0, views.get(command.view)?, &[]);
                 calls += command.draw(&mut pass, scene, batch.instances);
             }
             drop(pass);
@@ -529,7 +525,6 @@ fn capture_face(
     Ok(ViewBindings {
         main: append(bytes, bytemuck::bytes_of(&data), alignment)?,
         surface: append(bytes, bytemuck::bytes_of(&surface), alignment)?,
-        shadow_camera: None,
         atmosphere: None,
         cluster_words,
         first_cascade: None,

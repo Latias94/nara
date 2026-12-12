@@ -1,0 +1,212 @@
+import package::pbr::cluster_grid::ClusterView;
+import package::pbr::fog_profile::ViewFog;
+
+struct ViewData {
+    world_to_clip: mat4x4<f32>,
+    clip_to_world: mat4x4<f32>,
+    eye: vec4<f32>,
+    forward: vec4<f32>,
+    ambient: vec4<f32>,
+    sky_color: vec4<f32>,
+    counts: vec4<u32>,
+    shadow_matrices: array<mat4x4<f32>, 3>,
+    shadow_splits: vec4<f32>,
+    shadow_depth_axis: vec4<f32>,
+    shadow_texel_sizes: vec4<f32>,
+    shadow_inverse_depth_spans: vec4<f32>,
+    sky_zenith: vec4<f32>,
+    sky_ground: vec4<f32>,
+    fog: ViewFog,
+    cluster: ClusterView,
+    // Camera reflection slot index, probe cluster word offset, camera shading mode, reserved.
+    reflection_view: vec4u,
+    // Environment intensity, sine and cosine of its Y rotation, reserved.
+    environment: vec4f,
+    // Active viewport in normalized attachment coordinates, inset by half a texel.
+    scene_color_bounds: vec4f,
+    attachment_inverse_size: vec4f,
+    // --- Wave 10B-1: Temporal & Camera-Relative ---
+    prev_world_to_clip: mat4x4<f32>,
+    temporal: vec4<f32>,
+    camera_world_origin: vec4<f32>,
+    // --- Wave 10B-2: WorldWind3d & Cloud Shadow ---
+    wind_params: vec4<f32>,
+    wind_motion: vec4<f32>,
+    cloud_shadow_bounds: vec4<f32>,
+    // Periodic wind UV at the camera origin, wrapped on the CPU in f64.
+    wind_uv_origin: vec4f,
+    cloud_shadow_direction: vec4f,
+};
+
+// Match CameraShading3d on the host. Wireframe uses separate raster entry points.
+const SHADING_LIT = 0u;
+const SHADING_UNLIT = 1u;
+const SHADING_NORMALS = 2u;
+const SHADING_AMBIENT_OCCLUSION = 3u;
+
+struct Light {
+    position_range: vec4<f32>,
+    direction_outer: vec4<f32>,
+    radiance: vec3<f32>,
+    kind: u32,
+    inner: f32,
+    shadow_base: u32,
+    shadow_outer_angle: f32,
+    cookie_layer: u32,
+    // XYZ shadow settings, W cookie intensity.
+    shadow_filter: vec4f,
+    // Projection axes, or half-edges and quarter area / cluster radius for a rectangle.
+    projector_right: vec4f,
+    projector_up: vec4f,
+    cookie_rect: vec4u,
+    cookie_uv: vec4f,
+};
+
+struct LocalShadowTile {
+    world_to_clip: mat4x4<f32>,
+    atlas_rect: vec4<u32>,
+};
+
+struct DrawData {
+    // Affine rows, stored as columns, with the implicit final row (0, 0, 0, 1).
+    world_from_local_rows: mat3x4f,
+    local_from_world_rows: mat3x4f, // Normal transform in xyz, translation residual in w.
+    skin_offset: u32,
+    skin_count: u32,
+    surface_index: u32,
+    flags: u32,
+    // Mesh and weight word offsets, morph target count, and signed LOD dither threshold.
+    morph: vec4u,
+    // Chart scale and offset in the bound array's UV space.
+    lightmap_uv_rect: vec4f,
+    // Array slice, UV selection and flags, intensity bits.
+    lightmap_meta: vec3u,
+    outline_color: u32,
+    custom: vec4<f32>,
+    instance_color: vec4f,
+};
+
+struct UvRows {
+    u: vec4f,
+    v: vec4f,
+};
+
+struct ScalarSource {
+    width: u32,
+    height: u32,
+    mip_count: u32,
+    first_texel: u32,
+    address_u: u32,
+    address_v: u32,
+    filters: u32,
+    anisotropy: u32,
+}
+
+struct SurfaceData {
+    base_color: vec4<f32>,
+    emissive_cutoff: vec4<f32>,
+    surface: vec4<f32>,
+    coat: vec4f,
+    sheen: vec4f,
+    // UV1 selection, derivative tangents, normal-map encoding, material flags.
+    flags: vec4u,
+    // Amount, IOR, local thickness, inverse attenuation distance.
+    transmission: vec4f,
+    attenuation: vec4f,
+    subsurface: vec4f,
+    // Anisotropy strength and rotation, height scale, subsurface radius.
+    anisotropy_height: vec4f,
+    uv_transform: array<UvRows, 15>,
+    layer_sources: array<ScalarSource, 10>,
+};
+
+const MATERIAL_UNLIT: u32 = 1u;
+const BASE_COLOR_PREMULTIPLIED: u32 = 2u;
+const USE_VERTEX_COLORS: u32 = 4u;
+
+@group(0) @binding(0) var<uniform> view: ViewData;
+@if(PBR_LIT)
+@group(0) @binding(1) var<storage, read> lights: array<Light>;
+@if(!CUSTOM_MATERIAL)
+@group(0) @binding(2) var sky_image: texture_2d<f32>;
+@if(!CUSTOM_MATERIAL)
+@group(0) @binding(3) var sky_sampler: sampler;
+@if(PBR_LIT)
+@group(0) @binding(4) var shadow_map: texture_depth_2d_array;
+@if(PBR_LIT)
+@group(0) @binding(5) var shadow_sampler: sampler_comparison;
+struct ShadowView {
+    relative_to_clip: mat4x4<f32>,
+    world_origin: vec4<f32>,
+    // Direction toward a distant light (w = 0) or a position relative to world_origin (w = 1).
+    light_source: vec4f,
+};
+
+@group(0) @binding(6) var<uniform> shadow_camera: ShadowView;
+@if(PBR_LIT)
+@group(0) @binding(7) var local_shadow_atlas: texture_depth_2d;
+@if(PBR_LIT)
+@group(0) @binding(8) var<storage, read> local_shadow_tiles: array<LocalShadowTile>;
+@if(PBR_LIT)
+@group(0) @binding(13) var<storage, read> cluster_words: array<u32>;
+@if(PBR_FULL && VIEW_CLOUD_SHADOW)
+@group(0) @binding(17) var cloud_shadow_map: texture_2d<f32>;
+@if(VIEW_WIND_FIELD)
+@group(0) @binding(23) var world_wind_noise: texture_2d<f32>;
+@if(VIEW_WIND_FIELD)
+@group(0) @binding(24) var world_wind_sampler: sampler;
+
+@group(1) @binding(0) var<storage, read> draws: array<DrawData>;
+@group(1) @binding(1) var<storage, read> joints: array<mat4x4<f32>>;
+@group(1) @binding(2) var<storage, read> instance_draws: array<u32>;
+@group(1) @binding(3) var<storage, read> surfaces: array<SurfaceData>;
+@group(1) @binding(4) var<storage, read> morph_words: array<u32>;
+@if(COOK_MATERIAL_ABI) @group(1) @binding(5) var world_wind_noise: texture_2d<f32>;
+@if(COOK_MATERIAL_ABI) @group(1) @binding(6) var world_wind_sampler: sampler;
+
+@group(2) @binding(0) var base_image: texture_2d<f32>;
+@group(2) @binding(1) var base_sampler: sampler;
+@if(PBR_LIT)
+@group(2) @binding(2) var metal_rough_image: texture_2d<f32>;
+@if(PBR_LIT)
+@group(2) @binding(3) var metal_rough_sampler: sampler;
+@if(PBR_LIT)
+@group(2) @binding(4) var normal_image: texture_2d<f32>;
+@if(PBR_LIT)
+@group(2) @binding(5) var normal_sampler: sampler;
+@if(PBR_LIT)
+@group(2) @binding(6) var occlusion_image: texture_2d<f32>;
+@if(PBR_LIT)
+@group(2) @binding(7) var occlusion_sampler: sampler;
+@if(PBR_LIT)
+@group(2) @binding(8) var emissive_image: texture_2d<f32>;
+@if(PBR_LIT)
+@group(2) @binding(9) var emissive_sampler: sampler;
+@if(PBR_FULL)
+@group(2) @binding(10) var layer_scalars: texture_2d_array<f32>;
+@if(PBR_FULL)
+@group(2) @binding(14) var coat_normal_image: texture_2d<f32>;
+@if(PBR_FULL)
+@group(2) @binding(15) var coat_normal_sampler: sampler;
+@if(PBR_FULL)
+@group(2) @binding(16) var sheen_image: texture_2d<f32>;
+@if(PBR_FULL)
+@group(2) @binding(17) var sheen_sampler: sampler;
+
+const DIRECTIONAL: u32 = 0u;
+const SPOT: u32 = 2u;
+const REFLECTED_TRANSFORM: u32 = 2u;
+const REFLECTED_SKIN: u32 = 8u;
+const NO_SHADOW_RECEIVER: u32 = 16u;
+const USES_SCENE_COLOR: u32 = 32u;
+
+struct Vertex {
+    @location(0) position: vec3<f32>,
+    @location(1) normal: vec3<f32>,
+    @location(2) tangent: vec4<f32>,
+    @location(3) uv0: vec2<f32>,
+    @location(4) uv1: vec2<f32>,
+    @location(5) color: vec4<f32>,
+    @location(6) joint_indices: vec4<u32>,
+    @location(7) weights: vec4<f32>,
+};

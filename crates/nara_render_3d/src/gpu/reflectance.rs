@@ -55,10 +55,16 @@ impl DeviceData {
         )?;
         let bindings = self
             .color_bindings
-            .as_ref()
+            .as_mut()
             .ok_or(WgpuRenderError::InvalidTarget(
                 "3D surface replay requires its view bindings",
             ))?;
+        bindings.prepare(
+            context,
+            &self.pipelines,
+            record,
+            self.commands.iter().map(|command| command.view),
+        )?;
         let attachments = attachments(
             graph,
             output,
@@ -78,7 +84,7 @@ impl DeviceData {
         raster.set_bind_group(1, &record.data.geometry, &[]);
         let mut draws = 0;
         for (command, batch) in self.commands.iter().zip(batches) {
-            raster.set_bind_group(0, bindings.material_view(command.view_tier)?, &[]);
+            raster.set_bind_group(0, bindings.groups.get(command.view)?, &[]);
             draws += command.draw(&mut raster, record.scene, batch.instances.clone());
         }
         drop(raster);

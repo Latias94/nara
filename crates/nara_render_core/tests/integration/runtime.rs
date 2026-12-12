@@ -122,7 +122,6 @@ fn mixed_views_are_sorted_and_each_physical_target_is_initialized() {
     );
 }
 
-#[cfg(feature = "scene-3d")]
 #[test]
 fn presented_and_captured_rays_use_the_origin_frozen_with_the_extracted_views() {
     use nara_core::{Vec2, Vec3};
@@ -131,7 +130,6 @@ fn presented_and_captured_rays_use_the_origin_frozen_with_the_extracted_views() 
         RenderFrameBuilder, WorldInputMapping2d, WorldPointer,
         runtime_integration::publish_presented_world_frame,
     };
-    use nara_scene::WorldOriginOffset3d;
 
     let runtime = RuntimeInstance::start(App::new()).unwrap();
     let generation = runtime.generation();
@@ -148,10 +146,7 @@ fn presented_and_captured_rays_use_the_origin_frozen_with_the_extracted_views() 
     .unwrap();
     let world = app.world_mut().unwrap();
     let world_origin_offset = [60_000.0, 4.0, -50_000.0];
-    world.insert_resource(WorldOriginOffset3d {
-        accumulated_offset: world_origin_offset,
-        ..Default::default()
-    });
+
     world.spawn(window.clone());
     let view = ExtractedView {
         id: RenderViewId::try_acquire().unwrap(),
@@ -162,8 +157,9 @@ fn presented_and_captured_rays_use_the_origin_frozen_with_the_extracted_views() 
         order: 0,
         load: ViewLoadOp::Clear(Color::BLACK),
     };
-    world
-        .resource_mut::<AdditionalViews>()
+    let mut additional = world.resource_mut::<AdditionalViews>();
+    additional.set_world_origin_offset(world_origin_offset);
+    additional
         .capture(ViewDimension::ThreeD, |views| {
             views.push(view);
             Ok::<_, Infallible>(())
@@ -171,9 +167,10 @@ fn presented_and_captured_rays_use_the_origin_frozen_with_the_extracted_views() 
         .unwrap();
     app.update().unwrap();
     let world = app.world_mut().unwrap();
+    let current_origin = [60_016.0, 4.0, -50_000.0];
     world
-        .resource_mut::<WorldOriginOffset3d>()
-        .accumulated_offset = [60_016.0, 4.0, -50_000.0];
+        .resource_mut::<AdditionalViews>()
+        .set_world_origin_offset(current_origin);
 
     let extracted = world.resource::<ExtractedViews>();
     let direct = build_render_frame_packet(generation, 1, Some(window.id), [&window], extracted)
@@ -217,9 +214,8 @@ fn presented_and_captured_rays_use_the_origin_frozen_with_the_extracted_views() 
         assert_eq!(ray, captured);
         assert_eq!(presented, world_origin_offset);
         assert_eq!(ray.ray.origin(), Vec3::Z);
-        let current = world.resource::<WorldOriginOffset3d>().accumulated_offset;
         assert_eq!(
-            ray.ray_in_world_origin(presented, current)
+            ray.ray_in_world_origin(presented, current_origin)
                 .unwrap()
                 .origin(),
             Vec3::new(-16.0, 0.0, 1.0)

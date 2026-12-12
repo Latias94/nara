@@ -222,7 +222,7 @@ fn snapshot_mount_imports_project_products_without_an_archive() -> GameResult<()
 
 #[test]
 fn snapshot_mount_loads_a_3d_wesl_material_without_a_cooked_archive() -> GameResult<()> {
-    use nara::render_core::material::{Material3dShaderAsset, Material3dShaderLoader};
+    use nara::render3d::{Material3dShaderAsset, Material3dShaderLoader};
 
     let temporary = copy_project()?;
     let root = temporary.path();

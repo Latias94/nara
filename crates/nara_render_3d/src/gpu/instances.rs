@@ -43,12 +43,6 @@ use materials::{MaterialInputs, MaterialRoute, MaterialTable};
 use multi::{MultiDraw, MultiExtractor, MultiSource};
 
 #[cfg(test)]
-use crate::{BaseColorRenderImage, StandardMaterial, gpu::material::Alpha};
-#[cfg(test)]
-use nara_asset::Assets;
-#[cfg(test)]
-use nara_render_core::RenderImage2d;
-#[cfg(test)]
 #[path = "../../tests/unit/gpu/instances/tests.rs"]
 mod tests;
 

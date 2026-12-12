@@ -6,11 +6,12 @@ use nara::{
         model::MeshTopology,
         source::{MemoryAssetSource, asset_product_path},
     },
-    render_core::material::{PsoAlphaMode, PsoManifest, PsoManifestEntry, PsoPassMask},
-    render_wgpu::{GpuContext, wgpu},
-    render3d::{
-        Gpu3dPass, Material3dShaderAsset, MaterialLayoutTier, MsaaSamples, PsoPrewarmTarget,
+    pbr_shader::{
+        Material3dShaderAsset, MaterialLayoutTier, PsoAlphaMode, PsoManifest, PsoManifestEntry,
+        PsoPassMask,
     },
+    render_wgpu::{GpuContext, wgpu},
+    render3d::{Gpu3dPass, MsaaSamples, PsoPrewarmTarget},
 };
 
 pub struct FoundryPrewarm {

@@ -9,7 +9,8 @@ use std::{
 };
 
 use nara_ecs::{Entity, World};
-use nara_render_core::{gpu::RenderPassContext, material::Material3dOptions};
+use nara_pbr_shader::Material3dOptions;
+use nara_render_core::gpu::RenderPassContext;
 #[cfg(not(target_family = "wasm"))]
 use nara_render_core::{gpu::validate_custom_pipeline, shader::NativePipelineJob};
 
@@ -19,12 +20,11 @@ use crate::Material3d;
 use super::create_custom_layout;
 use super::{
     CompiledMaterial3d, CustomPipelineKey, MaterialLayoutTier, MaterialPipelineKey, PassPipeline,
-    PipelineKey, Pipelines, PreparedPipeline, ReplayShaders, WgpuRenderError,
+    PbrViewLayoutKey, PipelineKey, Pipelines, PreparedPipeline, ReplayShaders, WgpuRenderError,
+    compiler::PipelineCompiler,
     promotion::{Promotion, ValidationState, resource_readiness},
     requests::{MaterialRequest, MaterialRequests},
 };
-#[cfg(all(test, not(target_family = "wasm")))]
-use super::{DrawLayer, MeshPipeline};
 use crate::gpu::{
     custom_bindings::{PreparedResourceKey, PreparedResources},
     material::ImageBindings,
@@ -92,9 +92,10 @@ pub(super) struct PipelineGroup {
 impl PipelineGroup {
     fn covers(&self, shader: &CompiledMaterial3d, passes: &HashSet<PassPipeline>) -> bool {
         self.material == MaterialPipelineKey::custom(shader)
-            && passes
-                .iter()
-                .all(|pass| !pass.uses_hooks(shader) || self.passes.contains_key(pass))
+            && passes.iter().all(|pass| {
+                !pass.uses_hooks(shader)
+                    || self.passes.contains_key(&pass.for_tier(self.material.tier))
+            })
     }
 }
 
@@ -116,7 +117,7 @@ pub(in crate::gpu) struct DrawPipeline {
     pub pipeline: wgpu::RenderPipeline,
     pub layout: Option<wgpu::BindGroupLayout>,
     pub tier: MaterialLayoutTier,
-    pub transmission: bool,
+    pub view: PbrViewLayoutKey,
 }
 
 type ResourceResults =
@@ -364,19 +365,16 @@ impl Pipelines {
         if custom && let Some(active) = self.material_selection.get(&entity) {
             tier = active.material.options().tier;
             if kind.uses_hooks(active.material.shader()) {
-                let (pipeline, layout) =
-                    active
-                        .pipelines
-                        .passes
-                        .get(&kind)
-                        .ok_or(WgpuRenderError::InvalidTarget(
-                            "a 3D draw pass was missing from its validated material group",
-                        ))?;
+                let (pipeline, layout) = active.pipelines.passes.get(&kind.for_tier(tier)).ok_or(
+                    WgpuRenderError::InvalidTarget(
+                        "a 3D draw pass was missing from its validated material group",
+                    ),
+                )?;
                 return Ok(DrawPipeline {
                     pipeline: pipeline.clone(),
                     layout: layout.clone(),
                     tier,
-                    transmission: false,
+                    view: kind.view_key(tier, active.material.shader().view_resources(), false),
                 });
             }
         }
@@ -385,7 +383,7 @@ impl Pipelines {
             pipeline,
             layout,
             tier,
-            transmission: false,
+            view: kind.view_key(tier, Default::default(), false),
         })
     }
 
@@ -400,7 +398,7 @@ impl Pipelines {
             pipeline,
             layout,
             tier,
-            transmission: true,
+            view: kind.view_key(tier, Default::default(), true),
         })
     }
 
@@ -422,6 +420,7 @@ impl Pipelines {
                 .iter()
                 .copied()
                 .filter(|pass| pass.uses_hooks(shader))
+                .map(|pass| pass.for_tier(shader.options().tier))
                 .collect(),
             active,
             (frame, false),
@@ -645,40 +644,39 @@ impl Pipelines {
         missing: Vec<PassPipeline>,
         frame: u64,
     ) -> Result<(), WgpuRenderError> {
-        if group.material.transmission {
-            group.passes.extend(
-                missing
-                    .into_iter()
-                    .map(|pass| (pass, self.create_transmission_pipeline(pass))),
-            );
-            return Ok(());
-        }
-        let replay_source = shader.map_or_else(
-            || super::fallback_source(group.material.tier),
-            CompiledMaterial3d::source,
-        );
-        let (shader, layout) = if let Some(shader) = shader {
+        if let Some(shader) = shader {
             let layout = self.custom_layout(shader.resource_layout(), frame)?;
-            (create_shader(&self.device, shader), layout)
+            let views = self.custom_views(&missing, shader);
+            #[cfg(test)]
+            self.creations.set(self.creations.get() + missing.len());
+            self.pipeline_compiler(group.material.tier)
+                .compile_custom(group, shader, views, layout);
         } else {
-            (
-                self.stock_shader(group.material.tier, group.material.fallback),
-                None,
-            )
-        };
-        let mut replay_shaders = ReplayShaders::default();
-        for pass in missing {
-            let replay = replay_shaders.for_pass(
-                &self.device,
-                pass,
-                group.material.tier,
-                Some(replay_source),
-            );
-            let pipeline =
-                self.create_pipeline(pass, group.material.tier, &shader, layout.as_ref(), replay);
-            group.passes.insert(pass, (pipeline, layout.clone()));
+            let mut replays: [ReplayShaders; 2] = Default::default();
+            for pass in missing {
+                let prepared = self.create_stock_pipeline(
+                    pass,
+                    &group.material,
+                    &mut replays[usize::from(pass.has_cloud())],
+                );
+                group.passes.insert(pass, prepared);
+            }
         }
         Ok(())
+    }
+
+    fn custom_views(
+        &self,
+        passes: &[PassPipeline],
+        shader: &CompiledMaterial3d,
+    ) -> Vec<CustomView> {
+        passes
+            .iter()
+            .map(|&pass| {
+                let key = pass.view_key(shader.options().tier, shader.view_resources(), false);
+                (pass, key, self.view_layout(key).clone())
+            })
+            .collect()
     }
 
     #[cfg(not(target_family = "wasm"))]
@@ -689,10 +687,8 @@ impl Pipelines {
         missing: Vec<PassPipeline>,
         frame: u64,
     ) -> Result<NativePipelineJob<Arc<PipelineGroup>>, WgpuRenderError> {
-        let needs_motion = missing
-            .iter()
-            .any(|pass| matches!(pass, PassPipeline::Motion(..)));
-        let compiler = self.pipeline_compiler(group.material.tier, needs_motion);
+        let views = self.custom_views(&missing, &shader);
+        let compiler = self.pipeline_compiler(group.material.tier);
         let cached_layout = self.cached_custom_layout(shader.resource_layout(), frame);
         let job = NativePipelineJob::start(move || {
             validate_custom_pipeline(&compiler.device, || {
@@ -700,19 +696,7 @@ impl Pipelines {
                     Some(layout) => Some(layout),
                     None => create_custom_layout(&compiler.device, shader.resource_layout())?,
                 };
-                let mut replay_shaders = ReplayShaders::default();
-                let source = shader.source();
-                let shader = create_shader(&compiler.device, &shader);
-                for pass in missing {
-                    let replay = replay_shaders.for_pass(
-                        &compiler.device,
-                        pass,
-                        group.material.tier,
-                        Some(source),
-                    );
-                    let pipeline = compiler.create(pass, &shader, layout.as_ref(), replay);
-                    group.passes.insert(pass, (pipeline, layout.clone()));
-                }
+                compiler.compile_custom(&mut group, &shader, views, layout);
                 Ok(Arc::new(group))
             })?
         })?;
@@ -744,11 +728,34 @@ impl Pipelines {
     }
 }
 
-fn create_shader(device: &wgpu::Device, shader: &CompiledMaterial3d) -> wgpu::ShaderModule {
-    device.create_shader_module(wgpu::ShaderModuleDescriptor {
-        label: Some("nara_custom_material_3d"),
-        source: wgpu::ShaderSource::Wgsl(shader.source().into()),
-    })
+type CustomView = (PassPipeline, PbrViewLayoutKey, wgpu::BindGroupLayout);
+
+impl PipelineCompiler {
+    fn compile_custom(
+        &self,
+        group: &mut PipelineGroup,
+        shader: &CompiledMaterial3d,
+        views: Vec<CustomView>,
+        layout: Option<wgpu::BindGroupLayout>,
+    ) {
+        let mut variants = [None, None];
+        for (pass, key, view) in views {
+            let (source, module, replays) = variants[usize::from(key.cloud_shadow)]
+                .get_or_insert_with(|| {
+                    let source = shader.gpu_source(key.cloud_shadow);
+                    let module = self
+                        .device
+                        .create_shader_module(wgpu::ShaderModuleDescriptor {
+                            label: Some("nara_custom_material_3d"),
+                            source: wgpu::ShaderSource::Wgsl(source.as_str().into()),
+                        });
+                    (source, module, ReplayShaders::default())
+                });
+            let replay = replays.for_pass(&self.device, pass, group.material.tier, source, false);
+            let pipeline = self.create(pass, &view, module, layout.as_ref(), replay);
+            group.passes.insert(pass, (pipeline, layout.clone()));
+        }
+    }
 }
 
 #[cfg(all(test, not(target_family = "wasm")))]

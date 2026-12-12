@@ -1,4 +1,4 @@
-use std::cell::Cell;
+use std::{cell::Cell, sync::Arc};
 
 use nara_core::{Color, Mat4, Vec2, Vec3};
 use nara_ecs::World;
@@ -10,6 +10,7 @@ use nara_scene::spatial::{GlobalTransform3d, Transform3d};
 
 use crate::{Camera3d, Mesh3d, NotShadowCaster, Projection3d, ShadowConfig3d, geometry};
 
+use super::scratch::{BatchKey, append_batches};
 use super::*;
 
 #[test]

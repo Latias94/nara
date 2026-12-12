@@ -16,7 +16,7 @@ use nara_gameplay_3d::camera_rig::{
 };
 use nara_gameplay_3d::{BoneSocket, BoneSocketTarget, PosePostProcessPlugin};
 use nara_input::InputPlugin;
-use nara_render_core::scene3d::Camera3d;
+use nara_render_3d::Camera3d;
 use nara_render_core::{
     ExtractedViews, RenderImage2d, RenderPlugin, RenderTarget, ViewMapping3d, ViewportRect,
 };

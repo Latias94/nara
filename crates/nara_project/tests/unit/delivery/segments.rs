@@ -3,7 +3,7 @@ use nara_asset::{
     cooked::{NpakArchive, NpakCompression},
     model::MeshTopology,
 };
-use nara_render_core::material::{
+use nara_pbr_shader::{
     MaterialLayoutTier, PsoAlphaMode, PsoManifest, PsoManifestEntry, PsoPassMask,
 };
 

@@ -1,7 +1,6 @@
-pub use nara_render_core::gpu::post_process::{
-    DepthOfFieldPass, DepthOfFieldSettings, MotionBlurPass, MotionBlurSettings, SsrPass,
-    SsrSettings, TaaPass, TaaSettings,
-};
+mod camera;
+
+pub use camera::{DepthOfFieldPass, MotionBlurPass, SsrPass, TaaPass};
 use nara_render_core::{
     gpu::{PostProcessStage, RenderPassRegistry},
     graph::{GraphError, PassId},
@@ -12,9 +11,9 @@ use crate::Render3dShared;
 /// Installs SSR, depth of field, motion blur, and TAA in view order before tone mapping.
 /// [`crate::Render3dPlugin`] calls this automatically. Custom hosts with a [`crate::Gpu3dPass`]
 /// can call it on their registry. Attach a settings component to an eligible camera to opt in.
-/// [`TaaSettings`] enables motion vectors and the default eight-sample [`crate::TemporalJitter3d`]
+/// [`crate::TaaSettings`] enables motion vectors and the default eight-sample [`crate::TemporalJitter3d`]
 /// sequence. Add an explicit jitter component to override the sequence or disable jitter.
-/// [`MotionBlurSettings`] also enables motion vectors and leaves jitter under camera control.
+/// [`crate::MotionBlurSettings`] also enables motion vectors and leaves jitter under camera control.
 pub fn register_camera_post_process(registry: &mut RenderPassRegistry) -> Result<(), GraphError> {
     let stage = PostProcessStage::AfterView;
     let depth = Render3dShared::DEPTH_LABEL;

@@ -28,6 +28,8 @@ pub use nara_gameplay_3d as gameplay3d;
 pub use nara_input as input;
 #[cfg(any(feature = "nav-2d", feature = "nav-3d"))]
 pub use nara_nav as nav;
+#[cfg(feature = "render-3d")]
+pub use nara_pbr_shader as pbr_shader;
 #[cfg(feature = "physics-2d")]
 pub use nara_physics2d as physics2d;
 #[cfg(feature = "physics-3d")]

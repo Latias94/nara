@@ -1,7 +1,5 @@
 use std::borrow::Cow;
 
-use nara_render_core::shader::builtin::PBR;
-
 use super::{
     Alpha, DEPTH_FORMAT, DrawLayer, MaterialLayoutTier, MsaaSamples, OUTLINE_FORMAT, PassPipeline,
     Pipelines, RasterPipeline, depth_state,
@@ -13,25 +11,12 @@ use crate::gpu::{
 };
 
 impl Pipelines {
-    pub(super) fn pipeline_compiler(
-        &self,
-        tier: MaterialLayoutTier,
-        motion: bool,
-    ) -> PipelineCompiler {
-        let view = match tier {
-            MaterialLayoutTier::UnlitCustom => &self.unlit_view_layout,
-            MaterialLayoutTier::LeanPbr => &self.view_layout,
-            MaterialLayoutTier::FullPbr => &self.full_view_layout,
-        };
+    pub(super) fn pipeline_compiler(&self, tier: MaterialLayoutTier) -> PipelineCompiler {
         PipelineCompiler {
             device: self.device.clone(),
             pipeline_cache: self.pipeline_cache.clone(),
-            view: view.clone(),
             material: self.material_layout(tier).clone(),
-            depth: self.depth_view_layout.clone(),
-            motion: motion.then(|| self.motion_view_layout().clone()),
             geometry: self.geometry_layout.clone(),
-            shadow: self.shadow_camera_layout.clone(),
             sky: self.sky_view_layout.clone(),
             atmosphere: self.atmospheric_sky_layout.clone(),
         }
@@ -41,12 +26,8 @@ impl Pipelines {
 pub(super) struct PipelineCompiler {
     pub(super) device: wgpu::Device,
     pipeline_cache: Option<wgpu::PipelineCache>,
-    pub(super) view: wgpu::BindGroupLayout,
     material: wgpu::BindGroupLayout,
-    depth: wgpu::BindGroupLayout,
-    motion: Option<wgpu::BindGroupLayout>,
     geometry: wgpu::BindGroupLayout,
-    shadow: wgpu::BindGroupLayout,
     sky: wgpu::BindGroupLayout,
     atmosphere: wgpu::BindGroupLayout,
 }
@@ -55,6 +36,7 @@ impl PipelineCompiler {
     pub(super) fn create(
         &self,
         kind: PassPipeline,
+        view_layout: &wgpu::BindGroupLayout,
         shader: &wgpu::ShaderModule,
         group: Option<&wgpu::BindGroupLayout>,
         replay: Option<&ReplayShader>,
@@ -62,8 +44,8 @@ impl PipelineCompiler {
         let device = &self.device;
         let (view, uses_material, vertex, fragment, primitive, write, compare, target) = match kind
         {
-            PassPipeline::Mesh(key, format, _, layer) => (
-                &self.view,
+            PassPipeline::Mesh(key, format, _, layer, _) => (
+                view_layout,
                 true,
                 "vs_mesh",
                 Some(match (key.alpha, key.dithered) {
@@ -84,7 +66,7 @@ impl PipelineCompiler {
                 Some(color_target(format, key.alpha == Alpha::Blend)),
             ),
             PassPipeline::Wireframe(key, format, _) => (
-                &self.depth,
+                view_layout,
                 false,
                 "vs_mesh",
                 Some(if key.dithered {
@@ -112,7 +94,7 @@ impl PipelineCompiler {
                 Some(color_target(format, !atmosphere)),
             ),
             PassPipeline::Depth(key, _, _) => (
-                &self.depth,
+                view_layout,
                 key.alpha == Alpha::Mask,
                 "vs_mesh",
                 match (key.alpha == Alpha::Mask, key.dithered) {
@@ -127,7 +109,7 @@ impl PipelineCompiler {
                 None,
             ),
             PassPipeline::Motion(key, _, wireframe) => (
-                self.motion.as_ref().expect("motion view layout"),
+                view_layout,
                 key.alpha == Alpha::Mask,
                 "vs",
                 Some(match (key.alpha == Alpha::Mask, key.dithered) {
@@ -145,8 +127,8 @@ impl PipelineCompiler {
                 },
                 Some(color_target(motion::FORMAT, false)),
             ),
-            PassPipeline::SurfaceReplay(key, _, output) => (
-                &self.view,
+            PassPipeline::SurfaceReplay(key, _, output, _) => (
+                view_layout,
                 true,
                 "vs_mesh",
                 Some(match (output, key.alpha == Alpha::Mask, key.dithered) {
@@ -165,7 +147,7 @@ impl PipelineCompiler {
                 Some(color_target(reflectance::FORMAT, false)),
             ),
             PassPipeline::Outline(key, _, occluded) => (
-                &self.depth,
+                view_layout,
                 key.alpha != Alpha::Opaque,
                 "vs_mesh",
                 Some(match (key.alpha, key.dithered) {
@@ -190,7 +172,7 @@ impl PipelineCompiler {
                 }),
             ),
             PassPipeline::Shadow(key) => (
-                &self.shadow,
+                view_layout,
                 key.alpha == Alpha::Mask,
                 "vs_shadow",
                 (key.alpha == Alpha::Mask).then_some("fs_shadow_mask"),
@@ -224,16 +206,16 @@ impl PipelineCompiler {
         let has_color = target.is_some();
         let targets = [target.clone(), target.clone(), target];
         let target_count = match kind {
-            PassPipeline::SurfaceReplay(_, _, output) => output.target_count(),
+            PassPipeline::SurfaceReplay(_, _, output, _) => output.target_count(),
             _ => 1,
         };
         let samples = match kind {
-            PassPipeline::Mesh(_, _, samples, _)
+            PassPipeline::Mesh(_, _, samples, ..)
             | PassPipeline::Wireframe(_, _, samples)
             | PassPipeline::Sky(_, samples, _)
             | PassPipeline::Depth(_, samples, _)
             | PassPipeline::Motion(_, samples, _)
-            | PassPipeline::SurfaceReplay(_, samples, _)
+            | PassPipeline::SurfaceReplay(_, samples, ..)
             | PassPipeline::Outline(_, samples, _) => samples,
             PassPipeline::Shadow(..) => MsaaSamples::Off,
         };
@@ -322,28 +304,23 @@ impl ReplayShaders {
         device: &wgpu::Device,
         pass: PassPipeline,
         tier: MaterialLayoutTier,
-        material: Option<&str>,
+        source: &str,
+        stock_motion: bool,
     ) -> Option<&ReplayShader> {
         match pass {
             PassPipeline::Motion(_, samples, _) => {
                 let per_sample = samples == MsaaSamples::X4;
-                Some(
-                    self.motion[usize::from(per_sample)]
-                        .get_or_insert_with(|| ReplayShader::motion(device, material, per_sample)),
-                )
+                Some(self.motion[usize::from(per_sample)].get_or_insert_with(|| {
+                    ReplayShader::motion(device, (!stock_motion).then_some(source), per_sample)
+                }))
             }
             PassPipeline::SurfaceReplay(..) => Some(self.reflectance.get_or_insert_with(|| {
-                let (prefix, source) = ReplayShader::reflectance(tier, material.unwrap_or(PBR));
+                let (prefix, source) = ReplayShader::reflectance(tier, source);
                 ReplayShader::new(device, prefix, Cow::Owned(source))
             })),
             PassPipeline::Mesh(key, ..) if key.alpha == Alpha::Blend => {
                 Some(self.transparent.get_or_insert_with(|| {
-                    ReplayShader::append(
-                        device,
-                        material.unwrap_or(PBR),
-                        "nara_surface_",
-                        TRANSPARENT_REPLAY,
-                    )
+                    ReplayShader::append(device, source, "nara_surface_", TRANSPARENT_REPLAY)
                 }))
             }
             _ => None,
@@ -352,44 +329,37 @@ impl ReplayShaders {
 }
 
 const TRANSPARENT_REPLAY: &str =
-    include_str!(concat!(env!("OUT_DIR"), "/transparent_material.txt"));
+    include_str!(concat!(env!("OUT_DIR"), "/transparent_material.wgsl"));
 
 impl ReplayShader {
     fn motion(device: &wgpu::Device, material: Option<&str>, per_sample: bool) -> Self {
         const PREFIX: &str = "nara_motion_";
-        const SAMPLE_INTERPOLATION: &str = "@interpolate(perspective, sample)";
-        const EXTENSION: &str = include_str!(concat!(env!("OUT_DIR"), "/motion_material.txt"));
         if let Some(material) = material {
-            return if per_sample {
-                Self::append(device, material, PREFIX, EXTENSION)
+            let extension = if per_sample {
+                include_str!(concat!(env!("OUT_DIR"), "/motion_material_msaa.wgsl"))
             } else {
-                Self::append(
-                    device,
-                    material,
-                    PREFIX,
-                    &EXTENSION.replace(SAMPLE_INTERPOLATION, ""),
-                )
+                include_str!(concat!(env!("OUT_DIR"), "/motion_material.wgsl"))
             };
+            return Self::append(device, material, PREFIX, extension);
         }
-        let stock = crate::shader::builtin::MOTION_MESH;
-        let source = if per_sample {
-            Cow::Borrowed(stock)
+        let stock = if per_sample {
+            crate::shader::builtin::MOTION_MESH_MSAA
         } else {
-            Cow::Owned(stock.replace(SAMPLE_INTERPOLATION, ""))
+            crate::shader::builtin::MOTION_MESH
         };
-        Self::new(device, PREFIX.to_owned(), source)
+        Self::new(device, PREFIX.to_owned(), Cow::Borrowed(stock))
     }
 
     pub(super) fn reflectance(tier: MaterialLayoutTier, material: &str) -> (String, String) {
         let extension = match tier {
             MaterialLayoutTier::FullPbr => {
-                include_str!(concat!(env!("OUT_DIR"), "/reflectance_full.txt"))
+                include_str!(concat!(env!("OUT_DIR"), "/reflectance_full.wgsl"))
             }
             MaterialLayoutTier::LeanPbr => {
-                include_str!(concat!(env!("OUT_DIR"), "/reflectance_lean.txt"))
+                include_str!(concat!(env!("OUT_DIR"), "/reflectance_lean.wgsl"))
             }
             MaterialLayoutTier::UnlitCustom => {
-                include_str!(concat!(env!("OUT_DIR"), "/reflectance_unlit.txt"))
+                include_str!(concat!(env!("OUT_DIR"), "/reflectance_unlit.wgsl"))
             }
         };
         Self::append_source(material, "nara_surface_", extension)

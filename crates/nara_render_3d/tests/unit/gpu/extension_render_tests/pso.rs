@@ -37,13 +37,11 @@ impl Drop for TestTempDir {
 }
 
 use nara_asset::{AssetProductRef, Assets, allocate_anonymous_handle, model::MeshTopology};
-use nara_render_core::{
-    gpu::{PersistentPipelineCache, RenderViewPass},
-    material::{
-        PSO_MANIFEST_COOKED, PsoAlphaMode, PsoManifest, PsoManifestEntry, PsoPassMask,
-        compile_material_3d,
-    },
+use nara_pbr_shader::{
+    PSO_MANIFEST_COOKED, PsoAlphaMode, PsoManifest, PsoManifestEntry, PsoPassMask,
+    compile_material_3d,
 };
+use nara_render_core::gpu::{PersistentPipelineCache, RenderViewPass};
 
 use crate::{
     DirectionalLight, LodGroup3dHandles, LodLevel3dHandles, LodSettings3d, Material3d,
@@ -82,7 +80,7 @@ fn stock_scene_color_manifest_prewarms_the_first_transmissive_draw() {
     let gpu = request_gpu();
     let manifest = PsoManifest::new([PsoManifestEntry {
         uses_scene_color: true,
-        shader_digest: Some(nara_render_core::material::stock_shader_digest(
+        shader_digest: Some(nara_pbr_shader::stock_shader_digest(
             MaterialLayoutTier::FullPbr,
         )),
         ..stock()
@@ -198,10 +196,10 @@ fn invalid_stock_and_fallback_prewarm_variants_stay_out_of_the_shared_cache() {
         let report = pass
             .prewarm_pso_manifest(&gpu, &manifest, &target, |_| None)
             .unwrap();
-        let expected_failed = 8 + 4 * usize::from(pass.driven.supports_indirect());
+        let expected_failed = 16 + 8 * usize::from(pass.driven.supports_indirect());
         assert_eq!(
             (report.failed, report.skipped),
-            (expected_failed, 4),
+            (expected_failed, 8),
             "{report:?}"
         );
         assert_eq!((report.compiled, report.cache_hits), (0, 0), "{report:?}");
@@ -231,7 +229,7 @@ fn async_prewarm_failure_is_reported_without_resubmitting_the_group() {
     let first = pass
         .prewarm_pso_manifest(&gpu, &manifest, &target, |_| Some(&shader))
         .unwrap();
-    assert_eq!((first.compiled, first.skipped, first.failed), (4, 4, 0));
+    assert_eq!((first.compiled, first.skipped, first.failed), (8, 8, 0));
     ready.set(true);
     for _ in 0..5 {
         pass.begin_frame();
@@ -246,14 +244,14 @@ fn async_prewarm_failure_is_reported_without_resubmitting_the_group() {
             settled.skipped,
             settled.failed
         ),
-        (0, 4, 0, 4),
+        (0, 8, 0, 8),
         "{settled:?}"
     );
     pass.clear_prewarming();
     let retried = pass
         .prewarm_pso_manifest(&gpu, &manifest, &target, |_| Some(&shader))
         .unwrap();
-    assert_eq!((retried.compiled, retried.cache_hits), (4, 4));
+    assert_eq!((retried.compiled, retried.cache_hits), (8, 8));
 }
 
 #[test]
@@ -278,7 +276,7 @@ fn expanded_prewarm_submits_msaa_delta_while_the_first_variants_are_pending() {
     let first = pass
         .prewarm_pso_manifest(&gpu, &manifest, &target, |_| Some(&shader))
         .unwrap();
-    assert_eq!((first.compiled, first.skipped), (4, 4));
+    assert_eq!((first.compiled, first.skipped), (8, 8));
     target.sample_counts.push(MsaaSamples::X4);
     let expanded = pass
         .prewarm_pso_manifest(&gpu, &manifest, &target, |_| Some(&shader))
@@ -290,7 +288,7 @@ fn expanded_prewarm_submits_msaa_delta_while_the_first_variants_are_pending() {
             expanded.skipped,
             expanded.failed
         ),
-        (8, 4, 4, 0),
+        (16, 8, 8, 0),
         "{expanded:?}"
     );
     ready.set(true);
@@ -304,7 +302,7 @@ fn expanded_prewarm_submits_msaa_delta_while_the_first_variants_are_pending() {
             complete.skipped,
             complete.failed
         ),
-        (0, 16, 0, 0),
+        (0, 32, 0, 0),
         "{complete:?}"
     );
 }
@@ -570,7 +568,7 @@ fn pso_manifest_prewarms_stock_and_cooked_materials_for_real_draws() {
         .unwrap();
     assert_eq!(
         first.compiled,
-        62 + 16 * usize::from(pass.driven.supports_indirect())
+        70 + 24 * usize::from(pass.driven.supports_indirect())
     );
     assert_eq!((first.cache_hits, first.skipped, first.failed), (0, 0, 0));
     let second = pass
@@ -719,7 +717,7 @@ fn pipeline_cache_round_trips_on_a_second_vulkan_device_and_recovers_from_corrup
             .unwrap();
         assert_eq!(
             report.compiled,
-            46 + 16 * usize::from(pass.driven.supports_indirect())
+            54 + 24 * usize::from(pass.driven.supports_indirect())
         );
         assert_eq!((report.skipped, report.failed), (0, 0));
         Renderer::new(gpu.clone()).check_errors().unwrap();
@@ -749,7 +747,7 @@ fn pipeline_cache_round_trips_on_a_second_vulkan_device_and_recovers_from_corrup
         .unwrap();
     assert_eq!(
         report.compiled,
-        46 + 16 * usize::from(pass.driven.supports_indirect())
+        54 + 24 * usize::from(pass.driven.supports_indirect())
     );
     assert!(pass.pipeline_cache.is_none());
     assert_eq!(pass.gpu.as_ref().unwrap().epoch, next.epoch());
@@ -824,9 +822,11 @@ fn pso_manifest_candidate_failure_keeps_last_good_shader_and_uniforms() {
          fn vertex_displace(input: VertexDisplaceInput) -> VertexDisplacement {\n\
              return VertexDisplacement(vec3f(1.0, 0.0, 0.0), input.world_normal, input.world_tangent);\n\
          }\n\
-         fn lighting_custom(input: LightingCustomInput) -> vec3f { return textureLoad(extra_image, vec2i(0), 0).xyz; }",
+         fn lighting_custom(input: LightingCustomInput) -> vec3f {
+             return textureLoad(extra_image, vec2i(0), 0).xyz * textureLoad(cloud_shadow_map, vec2i(0), 0).r;
+         }",
     ).unwrap();
-    // Group 3 fits the depth layout. The color layout exceeds the device's texture limit.
+    // The depth layout fits the limit. The hook forces the cloudy color layout, which exceeds it.
     let packet = single_target(image, [full_view(image, camera, Mat4::IDENTITY)]);
     for (material, expected, rejected, samples) in [
         (bad.clone(), Vec3::ONE, true, MsaaSamples::Off),

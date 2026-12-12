@@ -7,7 +7,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use nara::{prelude::*, render_core::material::PsoManifest, render3d::configure_pso_prewarm};
+use nara::{prelude::*, pbr_shader::PsoManifest, render3d::configure_pso_prewarm};
 
 mod drone;
 #[cfg(all(not(target_arch = "wasm32"), feature = "editor-play"))]
@@ -45,7 +45,7 @@ async fn start_web() -> GameResult<()> {
 
     RuntimeAssetSource::preload_web(SegmentBudgetConfig::default()).await?;
     let source = RuntimeAssetSource::from_web_preload()?.ok_or("missing prepared boot pack")?;
-    let manifest = nara::render_wgpu::desktop::load_web_pso_manifest()
+    let manifest = nara::render3d::load_web_pso_manifest()
         .await
         .map_err(|error| {
             error

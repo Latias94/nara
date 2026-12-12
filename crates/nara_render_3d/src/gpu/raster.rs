@@ -7,14 +7,23 @@ use nara_render_core::{
 };
 
 use crate::{
-    CameraShading3d, MaterialLayoutTier, MsaaSamples, RenderFeature3d, RenderFeature3dPrepare,
-    RenderFeature3dView,
+    CameraShading3d, MsaaSamples, RenderFeature3d, RenderFeature3dPrepare, RenderFeature3dView,
 };
 
 use super::{
-    DeviceData, DrawPass, FeatureSlice, FeatureViewBase, ViewRecord, batch::DrawBatch, color_load,
-    custom_bindings::SceneColorViews, ibl::IblBindings, material::Alpha, msaa::MsaaPipelines,
-    pipeline::DEPTH_FORMAT, scene::Background, schedule, set_viewport, vfx::VfxDraws,
+    DeviceData, DrawPass, FeatureSlice, FeatureViewBase, ViewRecord,
+    batch::DrawBatch,
+    color_load,
+    custom_bindings::SceneColorViews,
+    frame::{PbrLightingBindings, PbrViewGroups},
+    ibl::IblBindings,
+    material::Alpha,
+    msaa::MsaaPipelines,
+    pipeline::{DEPTH_FORMAT, PbrViewLayoutKey, Pipelines},
+    reflections::ProbeBinding,
+    scene::Background,
+    schedule, set_viewport,
+    vfx::VfxDraws,
 };
 
 #[cfg(all(test, not(target_family = "wasm")))]
@@ -75,12 +84,6 @@ impl DeviceData {
         };
         let wireframe = record.batches.shading == CameraShading3d::Wireframe;
         let mut sky = None;
-        let mut bindings = ColorBindings {
-            mesh: None,
-            transmission: None,
-            lean: None,
-            unlit: None,
-        };
         let mesh_lighting = !wireframe && record.batches.has_pbr;
         let feature_lighting = record.batches.feature_lighting;
         let froxel_lut = crate::render_feature::shared_texture(
@@ -89,6 +92,7 @@ impl DeviceData {
         )
         .map_or(&self.empty_froxel_lut, |(view, _)| view)
         .clone();
+        let mut lighting = None;
         if mesh_lighting
             || feature_lighting
             || matches!(record.background, Some(Background::Skybox { .. }))
@@ -99,35 +103,6 @@ impl DeviceData {
             let ibl = self
                 .ibl
                 .bindings(context, record.background.and_then(Background::ibl_source))?;
-            if mesh_lighting {
-                let cloud_shadow = feature_base
-                    .shared
-                    .iter()
-                    .find(|entry| entry.0 == crate::CLOUD_SHADOW_LABEL)
-                    .map(|entry| entry.1);
-                let fallback;
-                let cloud_shadow = if let Some(view) = cloud_shadow {
-                    view
-                } else {
-                    fallback = context.white_image()?;
-                    &fallback
-                };
-                let (view, transmission) = self.mesh_view(
-                    context,
-                    record,
-                    graph,
-                    &ibl,
-                    (&probes, Some(cloud_shadow), &froxel_lut),
-                )?;
-                bindings.mesh = Some(view);
-                bindings.transmission = transmission;
-            }
-            if mesh_lighting || feature_lighting {
-                bindings.lean = Some(
-                    self.mesh_view(context, record, graph, &ibl, (&probes, None, &froxel_lut))?
-                        .0,
-                );
-            }
             if let Some(Background::Skybox { image, .. }) = record.background {
                 let pipeline = self.pipelines.sky(
                     attachments.color.format,
@@ -145,6 +120,20 @@ impl DeviceData {
                 )?;
                 sky = Some((pipeline, binding));
             }
+            if mesh_lighting || feature_lighting {
+                let cloud_shadow = crate::render_feature::shared_texture(
+                    feature_base.shared,
+                    crate::CLOUD_SHADOW_LABEL,
+                )
+                .map(|(view, _)| view.clone());
+                lighting = Some(self.mesh_lighting(
+                    context,
+                    record,
+                    graph,
+                    (ibl, probes),
+                    cloud_shadow,
+                )?);
+            }
         }
         if matches!(record.background, Some(Background::Atmosphere(_))) {
             let pipeline =
@@ -157,19 +146,13 @@ impl DeviceData {
             )?;
             sky = Some((pipeline, binding));
         }
-        if wireframe {
-            bindings.mesh = Some(record.data.uniform_view(
-                context.device,
-                &self.pipelines.depth_view_layout,
-                record.view.id,
-            )?);
-        } else if record.batches.has_unlit {
-            bindings.unlit = Some(record.data.unlit_view(
-                context.device,
-                &self.pipelines.unlit_view_layout,
-                record.view.id,
-                &froxel_lut,
-            )?);
+        let mut bindings = ColorBindings {
+            groups: PbrViewGroups::default(),
+            fog: froxel_lut,
+            lighting,
+        };
+        if feature_lighting {
+            bindings.prepare(context, &self.pipelines, record, [PbrViewLayoutKey::LIT])?;
         }
         let feature_shadow_map = record
             .after_opaque_needs_cascades
@@ -210,7 +193,7 @@ impl DeviceData {
             context,
             record,
             attachments,
-            &bindings,
+            &mut bindings,
             ColorLayer::Opaque {
                 viewport_clear: viewport_clear
                     .as_ref()
@@ -227,18 +210,14 @@ impl DeviceData {
         Ok(())
     }
 
-    fn mesh_view(
+    fn mesh_lighting(
         &mut self,
         context: &mut RenderPassContext<'_>,
         record: ViewRecord<'_>,
         graph: GraphPass<'_>,
-        ibl: &IblBindings,
-        (probes, cloud_shadow, froxel_lut): (
-            &super::reflections::ProbeBinding,
-            Option<&wgpu::TextureView>,
-            &wgpu::TextureView,
-        ),
-    ) -> Result<(wgpu::BindGroup, Option<wgpu::BindGroup>), WgpuRenderError> {
+        (ibl, probes): (IblBindings, ProbeBinding),
+        cloud_shadow: Option<wgpu::TextureView>,
+    ) -> Result<PbrLightingBindings, WgpuRenderError> {
         let lit = record.batches.needs_lighting();
         let has_csm = !record.data.cascades(record.view.id).is_empty();
         let has_atlas = lit && record.data.local_atlas(record.view.id).is_some();
@@ -268,22 +247,14 @@ impl DeviceData {
         } else {
             context.white_image()?
         };
-        let lightmaps = self.lightmaps.view(context, lit);
-        let view = |ambient_visibility| {
-            record.data.view(
-                context.device,
-                &self.pipelines,
-                record.view.id,
-                [maps[0], maps[1], froxel_lut],
-                (ibl, ambient_visibility, lightmaps, probes, cloud_shadow),
-            )
-        };
-        Ok((
-            view(Some(&ambient_visibility))?,
-            (cloud_shadow.is_some() && record.batches.stock_transmission)
-                .then(|| view(None))
-                .transpose()?,
-        ))
+        Ok(PbrLightingBindings {
+            ibl,
+            probes,
+            shadows: maps.map(wgpu::TextureView::clone),
+            lightmaps: self.lightmaps.view(context, lit).clone(),
+            ambient_visibility,
+            cloud_shadow,
+        })
     }
 
     pub(super) fn record_scene_color_opaque(
@@ -292,7 +263,7 @@ impl DeviceData {
         record: ViewRecord<'_>,
         graph: GraphPass<'_>,
     ) -> Result<(), WgpuRenderError> {
-        let bindings = self
+        let mut bindings = self
             .color_bindings
             .take()
             .ok_or(WgpuRenderError::InvalidTarget(
@@ -309,7 +280,7 @@ impl DeviceData {
             context,
             record,
             attachments,
-            &bindings,
+            &mut bindings,
             ColorLayer::SceneColorOpaque(scene_color),
             None,
         )?;
@@ -326,7 +297,7 @@ impl DeviceData {
         graph: GraphPass<'_>,
         mut vfx: Option<VfxDraws<'_>>,
     ) -> Result<(), WgpuRenderError> {
-        let bindings = self
+        let mut bindings = self
             .color_bindings
             .take()
             .ok_or(WgpuRenderError::InvalidTarget(
@@ -391,7 +362,7 @@ impl DeviceData {
                         context,
                         record,
                         before_glass,
-                        &bindings,
+                        &mut bindings,
                         ColorLayer::Transparent {
                             batches: before,
                             vfx: vfx.as_mut(),
@@ -417,7 +388,7 @@ impl DeviceData {
                         depth_write,
                         ..intermediate
                     },
-                    &bindings,
+                    &mut bindings,
                     ColorLayer::Transparent {
                         batches: glass,
                         vfx: None,
@@ -433,7 +404,7 @@ impl DeviceData {
             context,
             record,
             attachments,
-            &bindings,
+            &mut bindings,
             ColorLayer::Transparent {
                 batches,
                 vfx: vfx.as_mut(),
@@ -455,7 +426,7 @@ impl DeviceData {
         context: &mut RenderPassContext<'_>,
         record: ViewRecord<'_>,
         attachments: ColorAttachments<'_>,
-        bindings: &ColorBindings,
+        bindings: &mut ColorBindings,
         mut layer: ColorLayer<'_, '_>,
         mut features: Option<(FeatureSlice<'_>, RenderFeature3dView<'_>, GraphPass<'_>)>,
     ) -> Result<(), WgpuRenderError> {
@@ -481,6 +452,12 @@ impl DeviceData {
             DrawPass::Scene(attachments.color.format, record.samples)
         };
         self.prepare_commands(context, record, batches, draw_pass, scene_color, false)?;
+        bindings.prepare(
+            context,
+            &self.pipelines,
+            record,
+            self.commands.iter().map(|command| command.view),
+        )?;
         if let Some((features, view, graph)) = &mut features {
             prepare_features(context, view, features, *graph, None)?;
         }
@@ -518,25 +495,9 @@ impl DeviceData {
                     bound_view = None;
                 }
             }
-            let view_key = (command.view_tier, command.transmission);
-            if bound_view != Some(view_key) {
-                let tier = if wireframe {
-                    MaterialLayoutTier::FullPbr
-                } else {
-                    command.view_tier
-                };
-                let view = if command.transmission {
-                    bindings
-                        .transmission
-                        .as_ref()
-                        .ok_or(WgpuRenderError::InvalidTarget(
-                            "missing 3D transmissive view bindings",
-                        ))?
-                } else {
-                    bindings.material_view(tier)?
-                };
-                pass.set_bind_group(0, view, &[]);
-                bound_view = Some(view_key);
+            if bound_view != Some(command.view) {
+                pass.set_bind_group(0, bindings.groups.get(command.view)?, &[]);
+                bound_view = Some(command.view);
             }
             draws += command.draw_batch(&mut pass, record, batch, false);
         }
@@ -711,26 +672,29 @@ enum ColorLayer<'a, 'vfx> {
 }
 
 pub(super) struct ColorBindings {
-    mesh: Option<wgpu::BindGroup>,
-    transmission: Option<wgpu::BindGroup>,
-    pub(super) lean: Option<wgpu::BindGroup>,
-    unlit: Option<wgpu::BindGroup>,
+    pub(super) groups: PbrViewGroups,
+    lighting: Option<PbrLightingBindings>,
+    fog: wgpu::TextureView,
 }
 
 impl ColorBindings {
-    pub(super) fn material_view(
-        &self,
-        tier: MaterialLayoutTier,
-    ) -> Result<&wgpu::BindGroup, WgpuRenderError> {
-        match tier {
-            MaterialLayoutTier::UnlitCustom => &self.unlit,
-            MaterialLayoutTier::LeanPbr => &self.lean,
-            MaterialLayoutTier::FullPbr => &self.mesh,
-        }
-        .as_ref()
-        .ok_or(WgpuRenderError::InvalidTarget(
-            "missing 3D color view bindings",
-        ))
+    pub(super) fn prepare(
+        &mut self,
+        context: &mut RenderPassContext<'_>,
+        pipelines: &Pipelines,
+        record: ViewRecord<'_>,
+        keys: impl IntoIterator<Item = PbrViewLayoutKey>,
+    ) -> Result<(), WgpuRenderError> {
+        self.groups.prepare(keys, |key| {
+            record.data.material_view(
+                context,
+                pipelines,
+                record.view.id,
+                key,
+                &self.fog,
+                self.lighting.as_ref(),
+            )
+        })
     }
 }
 

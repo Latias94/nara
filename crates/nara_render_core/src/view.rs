@@ -37,6 +37,7 @@ pub enum RenderExtractSet {
 pub struct AdditionalViews {
     two_d: ViewContribution,
     three_d: ViewContribution,
+    world_origin_offset: Option<[f64; 3]>,
 }
 
 #[derive(Debug, Default)]
@@ -46,6 +47,15 @@ struct ViewContribution {
 }
 
 impl AdditionalViews {
+    /// Records the origin shared by the views from this extraction.
+    pub fn set_world_origin_offset(&mut self, offset: [f64; 3]) {
+        self.world_origin_offset = Some(offset);
+    }
+
+    pub(crate) const fn world_origin_offset(&self) -> Option<[f64; 3]> {
+        self.world_origin_offset
+    }
+
     /// Replaces one dimension's contribution, including when it has no views this frame.
     /// A failed capture marks that contribution unavailable until the next successful capture.
     pub fn capture<E>(
@@ -74,6 +84,10 @@ impl AdditionalViews {
         (!contribution.failed).then_some(contribution.views.as_slice())
     }
 }
+
+/// Samples the world origin for frames assembled without a captured view collection.
+#[derive(Resource)]
+pub struct RenderWorldOrigin(pub fn(&World) -> [f64; 3]);
 
 /// A camera's stable view ID, scoped to the camera component type on its entity.
 #[derive(Component)]
@@ -588,6 +602,12 @@ impl ExtractedViews {
         self.captured_time = None;
         self.world_origin_offset = None;
     }
+
+    /// Freezes the origin for a manually assembled view collection. Call after adding its views.
+    pub fn set_world_origin_offset(&mut self, offset: [f64; 3]) {
+        self.world_origin_offset = Some(offset);
+    }
+
     pub fn replace(
         &mut self,
         candidate: &mut Vec<ExtractedView>,

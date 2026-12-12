@@ -14,6 +14,9 @@ const PBR_FEATURES: &[(&str, bool)] = &[
     ("PBR_FULL", false),
     ("CUSTOM_MATERIAL", false),
     ("MATERIAL_HOOKS", false),
+    ("VIEW_CLOUD_SHADOW", false),
+    ("VIEW_WIND_FIELD", false),
+    ("COOK_MATERIAL_ABI", false),
 ];
 
 #[cfg(feature = "render")]
@@ -95,8 +98,9 @@ fn compile_shaders() -> Result<(), Box<dyn Error>> {
         PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").ok_or("missing manifest directory")?)
             .join("shaders");
     let render_3d_shaders = dependency_shaders_dir("DEP_NARA_RENDER_3D_SHADERS_SHADERS_DIR")?;
+    let pbr_shaders = dependency_shaders_dir("DEP_NARA_PBR_SHADER_SHADERS_SHADERS_DIR")?;
     let core_shaders = dependency_shaders_dir("DEP_NARA_RENDER_CORE_SHADERS_SHADERS_DIR")?;
-    let resolver = MultiRootResolver::new([shaders, render_3d_shaders, core_shaders]);
+    let resolver = MultiRootResolver::new([shaders, render_3d_shaders, pbr_shaders, core_shaders]);
     write_builtins(&resolver, SHADERS)?;
     Ok(())
 }

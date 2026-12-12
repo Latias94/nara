@@ -25,8 +25,8 @@ use nara_asset::{
     cooked::{ASSET_BUILD_MANIFEST, AssetBuildManifestError, NpakArchive, NpakError},
 };
 use nara_core::AssetId;
+use nara_pbr_shader::{PSO_MANIFEST, PSO_MANIFEST_COOKED, PsoManifestError};
 use nara_reflect::{ComponentCodecError, ComponentRegistryError, ComponentSchemaCatalog};
-use nara_render_core::material::{PSO_MANIFEST, PSO_MANIFEST_COOKED, PsoManifestError};
 use nara_scene::authoring::prefab::PrefabError;
 use thiserror::Error;
 

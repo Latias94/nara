@@ -1,8 +1,6 @@
 //! Post-processing, HDR compositing, and stock effects.
 
 mod bloom;
-#[cfg(feature = "scene-3d")]
-mod camera;
 mod custom;
 pub(super) mod effects;
 pub(super) mod pipeline;
@@ -22,17 +20,14 @@ use super::{
     WgpuRenderError, frame_graph::FrameNode, premultiplied_clear_color,
 };
 use bloom::BloomPipelines;
+pub use pipeline::BindingCache;
 use pipeline::{FullscreenPipeline, PostProcessBindings};
 use scene_effects::{nonnegative, unit};
 
-#[cfg(feature = "scene-3d")]
-pub use crate::scene3d::{DepthOfFieldSettings, MotionBlurSettings, SsrSettings, TaaSettings};
-#[cfg(feature = "scene-3d")]
-pub use camera::{DepthOfFieldPass, MotionBlurPass, SsrPass, TaaPass};
 pub use custom::{CustomPostProcess, CustomPostProcessError};
 pub use effects::{
     ColorGrading, ColorGradingLut, ColorGradingSettings, Fxaa, FxaaSettings, LutDomain,
-    OutlineSettings3d, SelectionOutline, Vignette,
+    SelectionOutline, Vignette,
 };
 pub use scene_effects::{BloomSettings, PostProcessSettings, ScreenFadeSettings, VignetteSettings};
 
@@ -253,13 +248,16 @@ pub(super) enum BloomStep {
     Upsample { fine_mip: u32 },
 }
 
+/// Format of the renderer's linear HDR scene attachment.
+pub const HDR_SCENE_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
+
 #[derive(Default)]
 pub(super) struct SceneComposite {
     native: Option<NativePostProcess>,
 }
 
 impl SceneComposite {
-    pub(super) const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
+    pub(super) const FORMAT: wgpu::TextureFormat = HDR_SCENE_FORMAT;
 
     /// The mip depth bucket used to reuse graphs across fractional radius changes.
     pub(super) fn bloom_mip_steps(extent: Extent2d, radius: f32) -> u32 {

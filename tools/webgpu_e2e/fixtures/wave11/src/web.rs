@@ -61,7 +61,7 @@ pub async fn nara_segmented_start() -> Result<(), wasm_bindgen::JsValue> {
         app.add_plugins(RenderPlugin::default())?
             .add_plugins(ImagePreparePlugin)?
             .add_plugins(SpriteRenderPlugin)?;
-        let manifest = nara::render_wgpu::desktop::load_web_pso_manifest()
+        let manifest = nara::render3d::load_web_pso_manifest()
             .await
             .map_err(|error| error.as_string().unwrap_or_else(|| format!("{error:?}")))?;
         let source = app.world().resource::<RuntimeAssetSource>().clone();

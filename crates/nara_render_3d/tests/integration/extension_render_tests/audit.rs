@@ -153,7 +153,7 @@ fn after_opaque_depth_occludes_visible_outlines() {
             .register_post_process(
                 PassId("test.visible_outline"),
                 PostProcessStage::BeforeToneMapping,
-                SelectionOutline::from_3d_mask(Outline3d::MASK_LABEL),
+                nara_render_3d::selection_outline_3d(),
             )
             .unwrap();
         let (baseline, _) = renderer.render_to_image(&world, &input).unwrap();

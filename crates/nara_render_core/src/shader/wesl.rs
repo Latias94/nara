@@ -35,6 +35,13 @@ pub fn wesl_library_fingerprint() -> blake3::Hash {
     *FINGERPRINT
 }
 
+/// Returns the Cook fingerprint including the renderer's public WESL modules.
+pub fn wesl_library_fingerprint_with(modules: &[(&str, &str)]) -> blake3::Hash {
+    let mut modules: Vec<_> = NARA_MODULES.iter().chain(modules).copied().collect();
+    modules.sort_unstable_by_key(|(path, _)| *path);
+    library_fingerprint(&modules)
+}
+
 fn library_fingerprint(modules: &[(&str, &str)]) -> blake3::Hash {
     let mut hash = blake3::Hasher::new();
     for &(path, text) in modules {
@@ -56,6 +63,7 @@ pub struct WeslSource<'a> {
     path: &'a str,
     text: &'a str,
     features: &'a [(&'a str, bool)],
+    modules: &'a [(&'a str, &'a str)],
 }
 
 impl<'a> WeslSource<'a> {
@@ -66,6 +74,7 @@ impl<'a> WeslSource<'a> {
             path,
             text,
             features: &[],
+            modules: &[],
         }
     }
 
@@ -73,6 +82,13 @@ impl<'a> WeslSource<'a> {
     #[must_use]
     pub const fn with_features(mut self, features: &'a [(&'a str, bool)]) -> Self {
         self.features = features;
+        self
+    }
+
+    /// Mounts the public modules owned by the renderer along with the shared shader library.
+    #[must_use]
+    pub const fn with_modules(mut self, modules: &'a [(&'a str, &'a str)]) -> Self {
+        self.modules = modules;
         self
     }
 }
@@ -128,7 +144,8 @@ impl LoweredWesl {
         wgsl::validate(module, source, |offset| self.location(offset, hook_offset))
     }
 
-    pub(crate) fn location(&self, offset: usize, hook_offset: usize) -> Option<String> {
+    /// Maps an assembled WGSL byte offset to its authoring source.
+    pub fn location(&self, offset: usize, hook_offset: usize) -> Option<String> {
         let offset = offset.checked_sub(hook_offset)?;
         let original = self
             .mappings
@@ -234,9 +251,9 @@ pub enum WeslError {
 ///
 /// Project modules are read through the supplied callback with a portable asset-root-relative
 /// path and byte limit. Imports are local to the module and cannot be re-exported.
-/// The `nara::` namespace exposes `core::math`, `core::color`, `pbr::brdf`, `post`, and
-/// `post::fullscreen`. Callers must validate the result against the complete renderer
-/// interface before GPU use.
+/// The shared `nara::` namespace exposes `core::math`, `core::color`, `post`, and
+/// `post::fullscreen`. Renderers can supply additional modules with [`WeslSource::with_modules`].
+/// Callers must validate the result against the complete renderer interface before GPU use.
 pub fn lower_wesl(
     source: WeslSource<'_>,
     mut read_import: impl FnMut(&str, usize) -> Result<String, String>,
@@ -355,7 +372,7 @@ fn lower<'reader>(
     );
     let mut embedded = VirtualResolver::new();
     embedded.add_module(root.clone(), Cow::Borrowed(source.text));
-    for &(path, text) in NARA_MODULES {
+    for &(path, text) in NARA_MODULES.iter().chain(source.modules) {
         let path = path
             .parse::<ModulePath>()
             .map_err(|error| WeslError::Lowering {

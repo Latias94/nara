@@ -6,6 +6,7 @@ use std::{
 use nara_asset::model::MeshTopology;
 use nara_core::{Aabb3d, Color, Mat4, Vec2, Vec3};
 use nara_ecs::World;
+use nara_pbr_shader::{PsoAlphaMode, PsoManifest, PsoManifestEntry, PsoPassMask};
 use nara_render_3d::{
     AmbientLight, Camera3d, DirectionalLight, Gpu3dPass, MaterialLayoutTier, MsaaSamples,
     Projection3d, PsoPrewarmTarget, RenderFeature3d, RenderFeature3dPrepare,
@@ -16,7 +17,6 @@ use nara_render_core::{
     RenderImage2d, RenderImagePacket, RenderTarget, RenderViewId, ViewDimension, ViewLoadOp,
     ViewportRect, build_image_render_frame_packet,
     gpu::{GpuContext, RenderInput, Renderer, WgpuRenderError, readback_rgba8},
-    material::{PsoAlphaMode, PsoManifest, PsoManifestEntry, PsoPassMask},
 };
 use nara_scene::spatial::{GlobalTransform3d, Transform3d};
 

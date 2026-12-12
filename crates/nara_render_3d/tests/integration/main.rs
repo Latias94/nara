@@ -1,3 +1,5 @@
+#![cfg(feature = "wgpu")]
+
 #[cfg(not(target_family = "wasm"))]
 mod area_cookie;
 mod atmospheric_sky;
@@ -32,3 +34,8 @@ mod shading_render_tests;
 mod temporal_post_process;
 #[cfg(not(target_family = "wasm"))]
 mod transmissive_shadows;
+
+#[cfg(not(target_family = "wasm"))]
+mod material_coverage;
+mod presented_meshes;
+mod standard_material;
