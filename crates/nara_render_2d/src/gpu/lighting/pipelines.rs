@@ -1,13 +1,27 @@
 use std::collections::HashMap;
 
-use crate::shader::builtin::{LIGHTING_2D, SHADOW_FIELD_2D, TILED_LIGHTS_2D};
+use crate::shader::builtin::{
+    LIGHTING_2D, SHADOW_FIELD_2D, SHADOW_FIELD_2D_EVALUATE_WORKGROUP_SIZE,
+    SHADOW_FIELD_2D_FLOOD_WORKGROUP_SIZE, SHADOW_FIELD_2D_SEED_WORKGROUP_SIZE, TILED_LIGHTS_2D,
+    TILED_LIGHTS_2D_WORKGROUP_SIZE,
+    dispatch::{dispatch_workgroups_2d, dispatch_workgroups_3d},
+};
 use nara_render_core::{
     ViewportRect,
     gpu::{RenderPipelineCache, texture_layout_entry},
 };
 
-use super::resources::{DISTANCE_FORMAT, GpuView, JUMP_COUNT, SEED_FORMAT, tile_grid};
+use super::resources::{DISTANCE_FORMAT, GpuView, JUMP_COUNT, SEED_FORMAT, TILE_WORDS, tile_grid};
 use super::{LABEL, LightingLayers, RenderPassContext, ShadowGrid, ShadowViews, WgpuRenderError};
+
+const _: () = {
+    // Binning writes one invocation per tile word without padding the domain.
+    let [x, y, z] = TILED_LIGHTS_2D_WORKGROUP_SIZE;
+    assert!(x == 1 && y == 1 && TILE_WORDS.is_multiple_of(z));
+    assert!(SHADOW_FIELD_2D_SEED_WORKGROUP_SIZE[2] == 1);
+    assert!(SHADOW_FIELD_2D_FLOOD_WORKGROUP_SIZE[2] == 1);
+    assert!(SHADOW_FIELD_2D_EVALUATE_WORKGROUP_SIZE[2] == 1);
+};
 
 pub(super) struct Pipelines {
     pub(super) device: wgpu::Device,
@@ -70,7 +84,10 @@ impl Pipelines {
             view.lights.binding(3)?,
             view.tiles.binding(4)?,
         ];
-        kernel.dispatch(ctx, view.last_used, tile_grid(viewport), &entries);
+        let [cols, rows] = tile_grid(viewport);
+        let groups =
+            dispatch_workgroups_3d([cols, rows, TILE_WORDS], TILED_LIGHTS_2D_WORKGROUP_SIZE);
+        kernel.dispatch(ctx, view.last_used, groups, &entries);
         Ok(())
     }
 
@@ -82,15 +99,12 @@ impl Pipelines {
         field: &ShadowViews,
     ) -> Result<(), WgpuRenderError> {
         let kernels = self.shadows.get_or_insert_with(|| ShadowKernels::new(ctx));
-        let groups = [
-            grid.extent.width.div_ceil(8),
-            grid.extent.height.div_ceil(8),
-        ];
+        let pixels = [grid.extent.width, grid.extent.height];
         let [a, b] = &field.seeds;
         kernels.seed.dispatch(
             ctx,
             view.last_used,
-            groups,
+            dispatch_workgroups_2d(pixels, SHADOW_FIELD_2D_SEED_WORKGROUP_SIZE),
             &[
                 view.seeds.binding(0)?,
                 view.uniform.binding(1)?,
@@ -98,11 +112,12 @@ impl Pipelines {
             ],
         );
         let mut seeds = [a, b];
+        let flood_groups = dispatch_workgroups_2d(pixels, SHADOW_FIELD_2D_FLOOD_WORKGROUP_SIZE);
         for step in grid.jumps() {
             kernels.flood.dispatch(
                 ctx,
                 view.last_used,
-                groups,
+                flood_groups,
                 &[
                     view.uniform.binding(1)?,
                     texture(3, seeds[1]),
@@ -122,7 +137,7 @@ impl Pipelines {
         kernels.evaluate.dispatch(
             ctx,
             view.last_used,
-            groups,
+            dispatch_workgroups_2d(pixels, SHADOW_FIELD_2D_EVALUATE_WORKGROUP_SIZE),
             &[
                 view.uniform.binding(1)?,
                 texture(4, seeds[0]),
@@ -323,7 +338,7 @@ impl ComputeKernel {
         &mut self,
         ctx: &mut RenderPassContext<'_>,
         frame: u64,
-        [cols, rows]: [u32; 2],
+        [x, y, z]: [u32; 3],
         entries: &[wgpu::BindGroupEntry<'_>],
     ) {
         let group = self.groups.get(ctx.device, &self.layout, frame, entries);
@@ -335,7 +350,7 @@ impl ComputeKernel {
             });
         pass.set_pipeline(&self.pipeline);
         pass.set_bind_group(0, &group, &[]);
-        pass.dispatch_workgroups(cols, rows, 1);
+        pass.dispatch_workgroups(x, y, z);
     }
 }
 

@@ -9,7 +9,7 @@ use crate::lighting::{
 use super::{RenderPassContext, WgpuRenderError};
 
 pub(super) const TILE_WIDTH: u32 = 16;
-const TILE_WORDS: u64 = MAX_LIGHTS_2D.div_ceil(32) as u64;
+pub(super) const TILE_WORDS: u32 = MAX_LIGHTS_2D.div_ceil(32) as u32;
 const MAX_FIELD_AXIS: u32 = 1024;
 pub(super) const JUMP_COUNT: u32 = MAX_FIELD_AXIS.ilog2();
 pub(super) const SEED_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba32Float;
@@ -192,7 +192,7 @@ impl ViewData {
         let tile_bytes = if lights.is_empty() {
             4
         } else {
-            u64::from(columns) * u64::from(rows) * TILE_WORDS * 4
+            u64::from(columns) * u64::from(rows) * u64::from(TILE_WORDS) * 4
         };
         Ok(Self {
             uniform,

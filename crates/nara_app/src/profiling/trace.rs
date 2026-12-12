@@ -14,6 +14,7 @@ mod subscriber;
 /// An argument in a span or a sample in a counter event.
 #[derive(Debug, Clone, Copy)]
 pub enum TraceValue<'a> {
+    Null,
     Text(&'a str),
     Bool(bool),
     Signed(i64),
@@ -99,6 +100,18 @@ impl ChromeTraceRecorder {
             args: &[
                 ("target", TraceValue::Text(&span.target)),
                 ("frame_index", TraceValue::Unsigned(span.frame_index)),
+                ("scope_index", TraceValue::Unsigned(span.scope_index.into())),
+                (
+                    "parent",
+                    span.parent
+                        .map_or(TraceValue::Null, |index| TraceValue::Unsigned(index.into())),
+                ),
+                ("depth", TraceValue::Unsigned(span.depth.into())),
+                ("cpu_start_us", TraceValue::Unsigned(span.cpu_start_us)),
+                (
+                    "cpu_duration_us",
+                    TraceValue::Unsigned(span.cpu_duration_us),
+                ),
             ],
         });
     }
@@ -192,6 +205,7 @@ impl TraceEvent<'_> {
             write_string(&mut output, key);
             output.push(':');
             match value {
+                TraceValue::Null => output.push_str("null"),
                 TraceValue::Text(value) => write_string(&mut output, value),
                 TraceValue::Bool(value) => {
                     let _ = write!(output, "{value}");

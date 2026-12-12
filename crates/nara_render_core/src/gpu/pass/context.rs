@@ -18,6 +18,8 @@ use super::{
     GpuFrameResources, PersistentTextureKey, PersistentTexturePair, ViewTemporalCamera,
     ViewTemporalContext, create_sampled_texture, resources::TemporalSample,
 };
+#[cfg(feature = "gpu-timestamps")]
+use crate::gpu::timing::{self, CounterRecording, GpuScopeKind, ScopeContext, TimestampRecording};
 
 /// Shared attachments and GPU services for encoding one pass.
 pub struct RenderPassContext<'a> {
@@ -32,6 +34,10 @@ pub struct RenderPassContext<'a> {
     frame_images: &'a [(RenderImagePacket, WgpuImageOutput)],
     work: &'a mut WgpuNativeWorkStats,
     resources: &'a mut GpuFrameResources,
+    #[cfg(feature = "gpu-timestamps")]
+    timing: Option<&'a mut TimestampRecording>,
+    #[cfg(feature = "gpu-timestamps")]
+    counters: Option<&'a mut CounterRecording>,
     pub(in crate::gpu) world_instances: usize,
     pub(in crate::gpu) draw_calls: usize,
     #[cfg(feature = "debug-draw")]
@@ -63,6 +69,10 @@ impl<'a> RenderPassContext<'a> {
             frame_images: &[],
             work,
             resources,
+            #[cfg(feature = "gpu-timestamps")]
+            timing: None,
+            #[cfg(feature = "gpu-timestamps")]
+            counters: None,
             world_instances: 0,
             draw_calls: 0,
             #[cfg(feature = "debug-draw")]
@@ -77,6 +87,50 @@ impl<'a> RenderPassContext<'a> {
     /// The device context shared by passes in this submission.
     pub fn gpu_context(&self) -> &'a GpuContext {
         self.gpu
+    }
+
+    #[cfg(feature = "gpu-timestamps")]
+    pub(in crate::gpu) fn set_recorders(
+        &mut self,
+        timing: Option<&'a mut TimestampRecording>,
+        counters: Option<&'a mut CounterRecording>,
+    ) {
+        self.timing = timing;
+        self.counters = counters;
+    }
+
+    /// Groups the feature's commands and records a nested CPU/GPU interval when sampling.
+    /// The closure can return a `Result` and can open further nested scopes.
+    #[cfg(feature = "gpu-timestamps")]
+    pub fn record_scope<R>(
+        &mut self,
+        label: &'static str,
+        record: impl FnOnce(&mut Self) -> R,
+    ) -> R {
+        timing::record_scope(self, GpuScopeKind::Subpass(label), record)
+    }
+
+    pub(in crate::gpu) fn record_profiled<R>(
+        &mut self,
+        #[cfg(feature = "gpu-timestamps")] kind: GpuScopeKind,
+        record: impl FnOnce(&mut Self) -> R,
+    ) -> R {
+        #[cfg(feature = "gpu-timestamps")]
+        {
+            timing::record_scope(self, kind, record)
+        }
+        #[cfg(not(feature = "gpu-timestamps"))]
+        {
+            record(self)
+        }
+    }
+
+    /// Binds the submission's shared `array<atomic<u32>>` counter bank. The first access
+    /// clears it on the encoder. Passes in the submission coordinate their counter indices.
+    /// Returns `None` while counters are disabled or all three readbacks are in flight.
+    #[cfg(feature = "gpu-timestamps")]
+    pub fn gpu_counter_buffer(&mut self) -> Option<&wgpu::Buffer> {
+        Some(self.counters.as_deref_mut()?.buffer(self.encoder))
     }
 
     /// Returns an overlay scratch attachment declared by [`RenderPass::scratch_textures`](super::RenderPass::scratch_textures).
@@ -416,6 +470,13 @@ impl<'a> RenderPassContext<'a> {
     ) {
         self.queue.write_texture(target, pixels, layout, extent);
         self.work.issued_texture_write_calls += 1;
+    }
+}
+
+#[cfg(feature = "gpu-timestamps")]
+impl ScopeContext for RenderPassContext<'_> {
+    fn scope_parts(&mut self) -> (&mut wgpu::CommandEncoder, Option<&mut TimestampRecording>) {
+        (self.encoder, self.timing.as_deref_mut())
     }
 }
 

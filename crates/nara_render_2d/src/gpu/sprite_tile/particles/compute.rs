@@ -8,9 +8,21 @@ use nara_render_core::gpu::{
 };
 use nara_render_data::{GpuParticleEmitter2d, GpuParticleSpawnShape2d};
 
-use crate::shader::builtin::GPU_PARTICLES_2D;
+use crate::shader::builtin::{
+    GPU_PARTICLES_2D, GPU_PARTICLES_2D_CS_ADVANCE_WORKGROUP_SIZE,
+    GPU_PARTICLES_2D_CS_COMPACT_WORKGROUP_SIZE, GPU_PARTICLES_2D_CS_PLAN_WORKGROUP_SIZE,
+    dispatch::dispatch_workgroups_1d,
+};
 
-const WORKGROUP: u32 = 64;
+const _: () = {
+    // Advance and compact use the same per-workgroup rank table. Plan runs once.
+    let [x, y, z] = GPU_PARTICLES_2D_CS_ADVANCE_WORKGROUP_SIZE;
+    let [cx, cy, cz] = GPU_PARTICLES_2D_CS_COMPACT_WORKGROUP_SIZE;
+    assert!(x == cx && y == 1 && cy == 1 && z == 1 && cz == 1);
+    let [x, y, z] = GPU_PARTICLES_2D_CS_PLAN_WORKGROUP_SIZE;
+    assert!(x == 1 && y == 1 && z == 1);
+};
+
 pub(super) const LABEL: &str = "nara_gpu_particles_2d";
 
 pub(super) async fn compile(gpu: GpuContext) -> Result<Rc<[ComputeShader; 3]>, WgpuRenderError> {
@@ -47,7 +59,8 @@ impl EmitterGpu {
     ) -> Result<Rc<Self>, WgpuRenderError> {
         use wgpu::BufferUsages as U;
         let slots = u64::from(capacity);
-        let groups = capacity.div_ceil(WORKGROUP);
+        let advance_groups =
+            dispatch_workgroups_1d(capacity, GPU_PARTICLES_2D_CS_ADVANCE_WORKGROUP_SIZE);
         let buffer =
             async |label, bytes, usage| ComputeBuffer::new_async(&gpu, label, bytes, usage).await;
         let particles = buffer("nara_gpu_particles_2d_state", slots * 32, U::STORAGE).await?;
@@ -60,7 +73,7 @@ impl EmitterGpu {
         .await?;
         let ranks = buffer(
             "nara_gpu_particles_2d_ranks",
-            (slots + u64::from(groups)) * 4,
+            (slots + u64::from(advance_groups[0])) * 4,
             U::STORAGE,
         )
         .await?;
@@ -87,13 +100,21 @@ impl EmitterGpu {
         let advance = [uniform, particle_binding, ranks];
         let plan = [uniform, args, ranks];
         let compact = [uniform, particle_binding, alive_binding, args, ranks];
-        let passes: [(&str, &[_], u32); 3] = [
-            ("nara_gpu_particles_2d_advance", &advance, groups),
-            ("nara_gpu_particles_2d_plan", &plan, 1),
-            ("nara_gpu_particles_2d_compact", &compact, groups),
+        let passes: [(&str, &[_], [u32; 3]); 3] = [
+            ("nara_gpu_particles_2d_advance", &advance, advance_groups),
+            (
+                "nara_gpu_particles_2d_plan",
+                &plan,
+                dispatch_workgroups_1d(1, GPU_PARTICLES_2D_CS_PLAN_WORKGROUP_SIZE),
+            ),
+            (
+                "nara_gpu_particles_2d_compact",
+                &compact,
+                dispatch_workgroups_1d(capacity, GPU_PARTICLES_2D_CS_COMPACT_WORKGROUP_SIZE),
+            ),
         ];
         let mut graph = GpuComputeGraph::new();
-        for (pipeline, (label, bindings, x)) in shaders.iter().zip(passes) {
+        for (pipeline, (label, bindings, workgroups)) in shaders.iter().zip(passes) {
             graph
                 .add_pass_async(
                     &gpu,
@@ -101,7 +122,7 @@ impl EmitterGpu {
                         label,
                         pipeline,
                         bind_groups: &[ComputeBindGroup { group: 0, bindings }],
-                        workgroups: [x, 1, 1],
+                        workgroups,
                     },
                 )
                 .await?;
@@ -202,7 +223,7 @@ impl SimulationParams {
             emission: [nonnegative(value.emission_rate), 0.0, 0.0, 0.0],
             counts: [
                 capacity,
-                capacity.div_ceil(WORKGROUP),
+                dispatch_workgroups_1d(capacity, GPU_PARTICLES_2D_CS_ADVANCE_WORKGROUP_SIZE)[0],
                 value.seed,
                 value.burst_count.min(capacity),
             ],

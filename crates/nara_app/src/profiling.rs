@@ -32,7 +32,7 @@ pub(crate) fn stage_span(world: &World, stage: InternedScheduleLabel) -> tracing
     tracing::info_span!("stage", ?stage, frame, tick)
 }
 
-/// A GPU pass on the recorder's monotonic CPU timeline, in microseconds.
+/// A GPU scope and its paired CPU encoding interval on the recorder's timeline, in microseconds.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GpuTraceSpan {
     pub label: String,
@@ -40,6 +40,12 @@ pub struct GpuTraceSpan {
     pub start_us: u64,
     pub duration_us: u64,
     pub frame_index: u64,
+    /// Scope and parent indices are local to the sampled submission.
+    pub scope_index: u16,
+    pub parent: Option<u16>,
+    pub depth: u8,
+    pub cpu_start_us: u64,
+    pub cpu_duration_us: u64,
 }
 
 /// Measurements for one frame, with optional metrics for services that may be absent.
