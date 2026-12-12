@@ -3,8 +3,8 @@ use std::mem::size_of;
 use bytemuck::{Pod, Zeroable};
 
 use nara_render_core::gpu::{
-    GpuEpoch, RasterPipeline, RenderPassContext, View3dMetadata, WgpuRenderError, begin_color_pass,
-    bind_group, binding, sampler_layout_entry, texture_layout_entry,
+    GpuEpoch, RasterPipeline, RenderPassContext, ViewFrameContext3d, WgpuRenderError,
+    begin_color_pass, bind_group, binding, sampler_layout_entry, texture_layout_entry,
 };
 
 use nara_render_core::gpu::post_process::{BindingCache, HDR_SCENE_FORMAT};
@@ -21,7 +21,7 @@ pub(super) struct CameraUniform {
 }
 
 impl CameraUniform {
-    pub(super) fn new(view: View3dMetadata, parameters: [f32; 4], extra: [f32; 4]) -> Self {
+    pub(super) fn new(view: ViewFrameContext3d, parameters: [f32; 4], extra: [f32; 4]) -> Self {
         let rect = view.viewport;
         Self {
             projection: view.projection.to_cols_array_2d(),
@@ -193,7 +193,7 @@ impl DeviceKernel {
         });
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("nara_camera_post"),
-            source: wgpu::ShaderSource::Wgsl(crate::shader::builtin::CAMERA_POST.into()),
+            source: wgpu::ShaderSource::Wgsl(crate::builtin::CAMERA_POST.into()),
         });
         let pipeline = |entry, format: wgpu::TextureFormat| {
             RasterPipeline {

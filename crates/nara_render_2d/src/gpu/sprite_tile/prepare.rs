@@ -59,7 +59,7 @@ impl SpriteTilePass {
         view: &ExtractedView,
         lighting: &ViewLighting,
     ) {
-        let candidates = &self.custom_batches[graph.view_index()];
+        let candidates = &self.custom_batches[graph.pipeline_view_index()];
         if candidates.is_empty() {
             return;
         }

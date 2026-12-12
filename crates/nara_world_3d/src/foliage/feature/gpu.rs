@@ -1,8 +1,6 @@
-use std::{
-    collections::HashMap,
-    ops::Range,
-    sync::{Arc, Weak},
-};
+use nara_render_core::gpu::GpuAllocationId;
+use std::sync::Weak;
+use std::{collections::HashMap, ops::Range, sync::Arc};
 
 use crate::shader::builtin::{FOLIAGE_3D, FOLIAGE_CULL_3D};
 use bytemuck::{Pod, Zeroable};
@@ -26,7 +24,13 @@ use crate::{
 
 use super::{FoliageField3d, TerrainClipmap};
 
-const CULL_LANES: u32 = 64;
+use crate::shader::builtin::{
+    FOLIAGE_CULL_3D_CS_COUNT_WORKGROUP_SIZE, FOLIAGE_CULL_3D_CS_MAIN_WORKGROUP_SIZE,
+    FOLIAGE_CULL_3D_CS_SCAN_WORKGROUP_SIZE, dispatch,
+};
+const _: () = assert!(
+    FOLIAGE_CULL_3D_CS_COUNT_WORKGROUP_SIZE[0] == FOLIAGE_CULL_3D_CS_MAIN_WORKGROUP_SIZE[0]
+);
 const GROUP_SCAN_SIZE: u64 = 16;
 const RESIZE_DELAY: u64 = 60;
 const BLADE_SIZE: u64 = 48;
@@ -68,7 +72,11 @@ impl FoliageUniform {
         clipmap: Option<&TerrainClipmap>,
         view: &RenderFeature3dView<'_>,
         elapsed: f64,
-        device_capacity: u32,
+        (device_capacity, wind_field, light_mask): (
+            u32,
+            &nara_render_3d::WindField3d,
+            Option<nara_render_3d::ProjectedLightMask>,
+        ),
     ) -> Option<Self> {
         let field = &surface.component;
         let splats = &field.heightfield;
@@ -127,8 +135,8 @@ impl FoliageUniform {
         let gust =
             (phase * 0.61 - spatial_phase(gust_direction)).rem_euclid(std::f64::consts::TAU) as f32;
         let (world_wind, wind_tile) = if field.use_world_wind {
-            let wind = view.wind.params;
-            let time = f64::from(view.wind.time_seconds);
+            let wind = wind_field.params;
+            let time = f64::from(wind_field.time_seconds);
             let uv = (view.temporal.world_xz_f64(camera)
                 - wind.direction.as_dvec2() * (f64::from(wind.speed) * time))
                 / f64::from(wind.noise_scale);
@@ -158,8 +166,7 @@ impl FoliageUniform {
             .transpose()
             .to_cols_array_2d()
             .map(Vec4::from_array);
-        let mut relative_view = view.clone();
-        relative_view.view_proj = Mat4::from_cols(row_x, row_y, row_z, row_w).transpose();
+        let projection = Mat4::from_cols(row_x, row_y, row_z, row_w).transpose();
         let pixel_x = 2.0 / view.viewport.physical_width as f32;
         let pixel_y = 2.0 / view.viewport.physical_height as f32;
         // The vertex shader widens edges by up to half a pixel. Expanding the clip inequalities
@@ -194,7 +201,7 @@ impl FoliageUniform {
                 )
             });
         Some(Self {
-            view: ViewUniform::new(&relative_view),
+            view: ViewUniform::new(view, projection, light_mask),
             grid_axes: padded_mat3(grid_axes),
             height_from_eye: height_from_eye.to_array(),
             normal_from_local: padded_mat3(
@@ -273,7 +280,10 @@ impl FoliageUniform {
     }
 
     fn workgroups(&self) -> u32 {
-        (1u32 << (self.cells[2] + self.cells[3])).div_ceil(CULL_LANES)
+        dispatch::dispatch_workgroups_1d(
+            1u32 << (self.cells[2] + self.cells[3]),
+            FOLIAGE_CULL_3D_CS_COUNT_WORKGROUP_SIZE,
+        )[0]
     }
 }
 
@@ -424,7 +434,7 @@ struct CullScratch {
 }
 
 struct MotionBindings {
-    noise_residency: Weak<()>,
+    noise_residency: GpuAllocationId,
     group: wgpu::BindGroup,
 }
 
@@ -572,6 +582,7 @@ impl FoliageGpu {
         gpu: &mut RenderFeature3dPrepare<'_, '_>,
         view: &RenderFeature3dView<'_>,
         shadow: bool,
+        wind: &nara_render_3d::WindField3d,
         upload: Option<(&wgpu::Buffer, Range<u64>)>,
     ) {
         let motion = self
@@ -592,20 +603,18 @@ impl FoliageGpu {
                 range.end - range.start,
             );
         }
-        let wind = &view.wind;
         if motion.bindings.as_ref().is_some_and(|cached| {
-            cached.noise_residency.strong_count() > 0
-                && Weak::ptr_eq(&cached.noise_residency, &wind.noise_residency)
+            cached.noise_residency.is_live() && cached.noise_residency == wind.noise_residency
         }) {
             return;
         }
         motion.bindings = Some(MotionBindings {
-            noise_residency: wind.noise_residency.clone(),
+            noise_residency: wind.noise_residency,
             group: gpu.device().create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("nara_foliage3d_motion"),
                 layout: &self.motion_layout,
                 entries: &[
-                    texture_entry(0, wind.noise),
+                    texture_entry(0, &wind.noise),
                     sampler_entry(1, &self.wind_sampler),
                     wgpu::BindGroupEntry {
                         binding: 2,
@@ -646,7 +655,7 @@ impl FoliageGpu {
             if motion
                 .bindings
                 .as_ref()
-                .is_some_and(|bindings| bindings.noise_residency.strong_count() == 0)
+                .is_some_and(|bindings| !bindings.noise_residency.is_live())
             {
                 motion.bindings = None;
             }
@@ -779,9 +788,13 @@ impl FoliageGpu {
         });
         pass.set_bind_group(0, &*bindings, &[]);
         pass.set_bind_group(1, &scratch.bindings, &[]);
-        for (pipeline, count) in self.compute.iter().zip([workgroups, 1, workgroups]) {
+        for (pipeline, [x, y, z]) in self.compute.iter().zip([
+            [workgroups, 1, 1],
+            dispatch::dispatch_workgroups_1d(1, FOLIAGE_CULL_3D_CS_SCAN_WORKGROUP_SIZE),
+            [workgroups, 1, 1],
+        ]) {
             pass.set_pipeline(pipeline);
-            pass.dispatch_workgroups(count, 1, 1);
+            pass.dispatch_workgroups(x, y, z);
         }
         Ok(())
     }

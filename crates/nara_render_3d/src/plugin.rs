@@ -1,7 +1,7 @@
 use crate::{
     DayNightCycle3d, Gpu3dPass, GpuDrivenConfig, Material3dShaderAsset, Outline3d,
     OutlineSettings3d, ShadowConfig3d, ViewJitters3d, WorldWindState3d, authored, lod, model_scene,
-    register_camera_post_process, sky, vfx,
+    sky, vfx,
 };
 
 use nara_app::{App, CoreStage, Plugin, PluginCategory, PluginDeclaration, PluginError};
@@ -10,7 +10,6 @@ use nara_ecs::{
     IntoScheduleConfigs, With, bevy_ecs::schedule::common_conditions::any_match_filter,
 };
 use nara_render_core::{
-    ViewDimension,
     gpu::{PostProcessStage, RenderPassRegistry, SelectionOutline},
     graph::PassId,
     runtime_integration::RenderExtractSet,
@@ -86,15 +85,14 @@ impl Plugin for Render3dPlugin {
         world.init_non_send::<RenderPassRegistry>();
         let mut registry = world.non_send_mut::<RenderPassRegistry>();
         registry
-            .register_view_pass(ViewDimension::ThreeD, Gpu3dPass::with_view_jitters(jitters))
+            .register_view_pass(
+                nara_render_core::ViewPipelineId::RENDER_3D,
+                Gpu3dPass::with_view_jitters(jitters),
+            )
             .map_err(|error| PluginError::SetupFailed {
                 plugin: RENDER_3D_PLUGIN_ID,
                 message: error.to_string(),
             })?;
-        register_camera_post_process(&mut registry).map_err(|error| PluginError::SetupFailed {
-            plugin: RENDER_3D_PLUGIN_ID,
-            message: error.to_string(),
-        })?;
         registry
             .register_post_process(
                 SELECTION_OUTLINE_3D_PASS_ID,

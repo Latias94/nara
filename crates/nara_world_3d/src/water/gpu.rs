@@ -1,7 +1,5 @@
-use std::{
-    collections::{HashMap, VecDeque},
-    sync::Weak,
-};
+use nara_render_core::gpu::GpuAllocationId;
+use std::collections::{HashMap, VecDeque};
 
 use nara_ecs::{Entity, World};
 use nara_render_3d::{RenderFeature3dPrepare, RenderFeature3dView};
@@ -242,8 +240,8 @@ pub(super) struct RecycledOcean {
 pub(super) struct FoamTargets {
     pub(super) current: wgpu::TextureView,
     pub(super) previous: wgpu::TextureView,
-    pub(super) current_residency: Weak<()>,
-    pub(super) previous_residency: Option<Weak<()>>,
+    pub(super) current_residency: GpuAllocationId,
+    pub(super) previous_residency: Option<GpuAllocationId>,
     pub(super) writable: bool,
 }
 
@@ -255,7 +253,7 @@ struct FoamTile {
 }
 
 pub(super) struct FoamFrame {
-    residency: Weak<()>,
+    residency: GpuAllocationId,
     view_mask: RenderLayers,
     tiles: Vec<FoamTile>,
 }
@@ -447,16 +445,16 @@ impl WaterGpu {
         Ok((source, destination.clone()))
     }
 
-    pub(super) fn retain_oceans(&mut self, world: &World, frame: &RenderFramePacket) {
+    pub(super) fn retain_oceans(&mut self, world: &World, frame: Option<&RenderFramePacket>) {
         let uses_fft = |entity| {
             world
                 .get::<Water3d>(entity)
                 .is_some_and(|water| matches!(water.wave_model, WaterWaveModel::FftSpectrum(_)))
         };
-        let frame = (frame.source_generation(), frame.frame_index());
+        let frame = frame.map(|frame| (frame.source_generation(), frame.frame_index()));
         self.recycled_ocean = self.recycled_ocean.take().filter(|slot| {
             world.get::<Water3d>(slot.entity).is_some()
-                && (slot.frame == frame || uses_fft(slot.entity))
+                && (Some(slot.frame) == frame || uses_fft(slot.entity))
         });
         let mut obsolete = self.oceans.extract_if(|entity, _| !uses_fft(*entity));
         if let Some(first) = obsolete.next() {
@@ -465,7 +463,8 @@ impl WaterGpu {
                 .chain(obsolete)
                 .filter(|(entity, _)| world.get::<Water3d>(*entity).is_some())
                 .min_by_key(|(entity, _)| *entity)
-                .map(|(entity, mut maps)| {
+                .zip(frame)
+                .map(|((entity, mut maps), frame)| {
                     maps.spectrum = None;
                     maps.initialization = GpuInitialization::default();
                     RecycledOcean {
@@ -535,7 +534,7 @@ impl WaterGpu {
         gpu: &mut RenderFeature3dPrepare<'_, '_>,
         (view, view_mask): (RenderViewId, RenderLayers),
         pending: &mut [PendingWater],
-        history_reset: bool,
+        reset_geometry: bool,
     ) -> Result<FoamTargets, WgpuRenderError> {
         let extent = Extent2d {
             width: FOAM_SIZE,
@@ -546,20 +545,20 @@ impl WaterGpu {
             .map_err(|_| WgpuRenderError::Capacity("water foam layers"))?;
         descriptor.view_dimension = Some(ARRAY_VIEW);
         descriptor.usage = OCEAN_TEXTURE_USAGE | wgpu::TextureUsages::COPY_SRC;
-        let pair = match gpu.acquire_persistent_texture(view, FOAM_LABEL, descriptor, history_reset)
-        {
-            Ok(pair) => pair,
-            Err(WgpuRenderError::TargetsBusy) => {
-                return Ok(FoamTargets {
-                    current: self.flat_ocean.clone(),
-                    previous: self.flat_ocean.clone(),
-                    current_residency: Weak::new(),
-                    previous_residency: None,
-                    writable: false,
-                });
-            }
-            Err(error) => return Err(error),
-        };
+        let pair =
+            match gpu.acquire_persistent_texture(view, FOAM_LABEL, descriptor, reset_geometry) {
+                Ok(pair) => pair,
+                Err(WgpuRenderError::TargetsBusy) => {
+                    return Ok(FoamTargets {
+                        current: self.flat_ocean.clone(),
+                        previous: self.flat_ocean.clone(),
+                        current_residency: GpuAllocationId::UNTRACKED,
+                        previous_residency: None,
+                        writable: false,
+                    });
+                }
+                Err(error) => return Err(error),
+            };
         let targets = FoamTargets {
             current: pair.current.clone(),
             previous: pair
@@ -570,14 +569,13 @@ impl WaterGpu {
             previous_residency: pair.prev_residency,
             writable: true,
         };
-        self.foam_frames
-            .retain(|frame| frame.residency.strong_count() != 0);
+        self.foam_frames.retain(|frame| frame.residency.is_live());
         if pair.history_valid
             && let Some(previous) = &targets.previous_residency
             && let Some(frame) = self
                 .foam_frames
                 .iter()
-                .find(|frame| frame.residency.ptr_eq(previous) && frame.view_mask == view_mask)
+                .find(|frame| frame.residency == *previous && frame.view_mask == view_mask)
         {
             for draw in pending.iter_mut() {
                 if let Some((index, tile)) = frame.tiles.iter().enumerate().find(|(_, tile)| {
@@ -596,12 +594,12 @@ impl WaterGpu {
         let frame = if let Some(index) = self
             .foam_frames
             .iter()
-            .position(|frame| frame.residency.ptr_eq(&targets.current_residency))
+            .position(|frame| frame.residency == targets.current_residency)
         {
             &mut self.foam_frames[index]
         } else {
             self.foam_frames.push(FoamFrame {
-                residency: targets.current_residency.clone(),
+                residency: targets.current_residency,
                 view_mask,
                 tiles: Vec::new(),
             });
@@ -624,7 +622,7 @@ impl WaterGpu {
 pub(super) struct WaterBindings {
     // Color, depth, reflection, displacement, normal, current foam and previous foam.
     textures: [wgpu::TextureView; 7],
-    pub(super) residency: [Option<Weak<()>>; 4],
+    pub(super) residency: [Option<GpuAllocationId>; 4],
     pub(super) group: wgpu::BindGroup,
     pub(super) foam: wgpu::BindGroup,
 }
@@ -635,7 +633,7 @@ impl WaterBindings {
         state: &WaterGpu,
         parameters: &wgpu::Buffer,
         textures: [wgpu::TextureView; 7],
-        residency: [Option<Weak<()>>; 4],
+        residency: [Option<GpuAllocationId>; 4],
     ) -> Self {
         let [
             color,
@@ -690,7 +688,7 @@ impl WaterBindings {
     pub(super) fn matches(
         &self,
         textures: &[wgpu::TextureView; 7],
-        residency: &[Option<Weak<()>>; 4],
+        residency: &[Option<GpuAllocationId>; 4],
     ) -> bool {
         self.textures == *textures
             && self
@@ -698,7 +696,7 @@ impl WaterBindings {
                 .iter()
                 .zip(residency)
                 .all(|(a, b)| match (a, b) {
-                    (Some(a), Some(b)) => a.ptr_eq(b),
+                    (Some(a), Some(b)) => a == b,
                     (None, None) => true,
                     _ => false,
                 })

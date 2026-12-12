@@ -8,8 +8,8 @@ use nara_render_3d::{
 };
 use nara_render_core::{
     CapturedRenderTime, Extent2d, ExtractedView, ExtractedViews, RenderFrameSourceGeneration,
-    RenderFrameTarget, RenderImage2d, RenderImagePacket, RenderTarget, RenderViewId, ViewDimension,
-    ViewLoadOp, ViewportRect, build_image_render_frame_packet,
+    RenderFrameTarget, RenderImage2d, RenderImagePacket, RenderTarget, RenderViewId, ViewLoadOp,
+    ViewportRect, build_image_render_frame_packet,
     gpu::{GpuContext, RenderInput, Renderer, post_process::HdrSettings},
     graph::PassId,
 };
@@ -29,7 +29,10 @@ fn low_light_toe_retains_starry_night_and_bright_to_dim_adaptation() {
     let mut renderer = Renderer::new(gpu);
     renderer
         .passes_mut()
-        .register_view_pass(ViewDimension::ThreeD, Gpu3dPass::default())
+        .register_view_pass(
+            nara_render_core::ViewPipelineId::RENDER_3D,
+            Gpu3dPass::default(),
+        )
         .unwrap();
 
     let mut world = World::new();

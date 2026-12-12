@@ -5,7 +5,7 @@ use std::{error::Error, fs, path::Path, time::Duration};
 
 use nara::{
     prelude::*,
-    render_core::{RenderFrameTarget, ViewDimension, graph::PassId},
+    render_core::{RenderFrameTarget, graph::PassId},
     render_wgpu::{
         OffscreenRunner, OffscreenRunnerConfig, RenderFrameOutput, RenderReport, write_rgba8_png,
     },
@@ -103,7 +103,7 @@ fn run_offscreen_session(
             let gpu = renderer.context().clone();
             let pass = renderer
                 .passes_mut()
-                .view_pass_mut::<Gpu3dPass>(ViewDimension::ThreeD)
+                .view_pass_mut::<Gpu3dPass>(nara::render_core::ViewPipelineId::RENDER_3D)
                 .ok_or("missing stock 3D view pass")?;
             let counts = inventory.prewarm(&gpu, pass)?;
             app.world_mut()?
@@ -168,7 +168,7 @@ fn run_offscreen_session(
         let pass = runner
             .renderer_mut()
             .passes_mut()
-            .view_pass_mut::<Gpu3dPass>(ViewDimension::ThreeD)
+            .view_pass_mut::<Gpu3dPass>(nara::render_core::ViewPipelineId::RENDER_3D)
             .ok_or("missing stock 3D view pass")?;
         for (entity, name) in names {
             if let Some(error) = pass.material_pipeline_error(entity) {

@@ -2,6 +2,7 @@
 
 pub use wgpu;
 
+mod allocation;
 mod cache;
 mod canvas;
 mod compute;
@@ -28,6 +29,9 @@ mod diagnostics;
 mod error;
 mod frame_buffer;
 mod frame_graph;
+mod hiz;
+pub mod mesh_asset;
+mod msaa;
 #[cfg(not(target_family = "wasm"))]
 mod offscreen;
 mod output;
@@ -50,6 +54,7 @@ mod texture_cache;
 mod timing;
 mod work;
 
+pub use allocation::{GpuAllocation, GpuAllocationId};
 pub use cache::{
     GpuImageCache, GpuMesh, GpuMeshCache, GpuMeshIndexBuffer, GpuMeshUpload, RenderPipelineCache,
     SamplerCache,
@@ -63,8 +68,9 @@ pub use compute::{
 #[cfg(feature = "debug-draw")]
 pub use debug::{DebugDrawDeveloperSet, DebugDrawLayers, DebugDrawPlugin, DeveloperDebugGeometry};
 pub use descriptor::{
-    RasterPipeline, begin_raster_pass, bind_group, binding, buffer_binding, color_attachment,
-    depth_attachment, sampler_binding, texture_binding,
+    RasterPipeline, begin_depth_pass_with_load, begin_raster_pass, bind_group, binding,
+    buffer_binding, color_attachment, compute_pipeline, depth_attachment, depth_state,
+    dispatch_compute, sampled_texture_layout, sampler_binding, set_viewport, texture_binding,
 };
 pub use device::{
     GpuContext, GpuDeviceErrors, GpuDeviceRequirements, GpuMapBuffer, SharedGpuErrorObserver,
@@ -74,7 +80,12 @@ pub use device::{
 pub use diagnostics::{RenderDiagnostics, RenderFrameDiagnostics};
 pub use error::WgpuRenderError;
 pub use frame_buffer::FrameRingBuffer;
-pub use frame_graph::{GraphPass, GraphTexture, ViewGraph};
+pub use frame_graph::{
+    GraphPass, GraphResourceKey, GraphTexture, GraphTextureHandle, ViewGraph, ViewPassResources,
+    ViewStepId,
+};
+pub use hiz::{DepthPyramid, HizPipelines};
+pub use msaa::{MsaaPipelines, multisampled_color_descriptor};
 #[cfg(all(not(target_family = "wasm"), feature = "gpu-timestamps"))]
 pub use offscreen::OffscreenPassSummary;
 #[cfg(not(target_family = "wasm"))]
@@ -85,8 +96,9 @@ pub use offscreen::{
 pub use output::WgpuImageOutput;
 pub use pass::{
     GpuFrameResources, PersistentTextureKey, PersistentTexturePair, RenderPass, RenderPassContext,
-    RenderPassRegistry, RenderPresentationHook, RenderViewPass, View3dMetadata, ViewTemporalCamera,
-    ViewTemporalContext, begin_color_pass, sampler_layout_entry, texture_layout_entry,
+    RenderPassRegistry, RenderPresentationHook, RenderViewPass, ViewFrameContext3d, ViewHistory,
+    ViewTemporalCamera, ViewTemporalContext, begin_color_pass, sampler_layout_entry,
+    texture_layout_entry,
 };
 pub use pipeline_cache::PersistentPipelineCache;
 pub use post_process::{

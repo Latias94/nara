@@ -2,7 +2,8 @@ mod context;
 mod registry;
 mod resources;
 mod traits;
-mod view_3d_metadata;
+mod view_frame_context_3d;
+mod view_history;
 
 pub use context::{RenderPassContext, begin_color_pass};
 pub use registry::RenderPassRegistry;
@@ -12,4 +13,5 @@ pub use resources::{
     ViewTemporalContext, sampler_layout_entry, texture_layout_entry,
 };
 pub use traits::{RenderPass, RenderPresentationHook, RenderViewPass};
-pub use view_3d_metadata::View3dMetadata;
+pub use view_frame_context_3d::ViewFrameContext3d;
+pub use view_history::ViewHistory;

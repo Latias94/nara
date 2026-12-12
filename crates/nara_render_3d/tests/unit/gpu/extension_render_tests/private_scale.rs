@@ -39,7 +39,7 @@ fn inactive_or_empty_3d_releases_instance_residency() {
     let assert_released = |renderer: &mut Renderer| {
         let pass = renderer
             .passes_mut()
-            .view_pass_mut::<Gpu3dPass>(ViewDimension::ThreeD)
+            .view_pass_mut::<Gpu3dPass>(nara_render_core::ViewPipelineId::RENDER_3D)
             .unwrap();
         assert_eq!(pass.scene.instances.data.capacity(), 0);
         assert_eq!(pass.gpu.as_ref().unwrap().instances.resident_size(), 0);

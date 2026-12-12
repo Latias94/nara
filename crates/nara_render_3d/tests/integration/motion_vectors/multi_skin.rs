@@ -168,7 +168,7 @@ fn multi_mesh_preserves_sub_ulp_coverage_and_zero_motion_across_rebase() {
     harness.change(|world| world.resource_mut::<FloatingOriginSettings3d>().enabled = true);
     harness.frame();
     let temporal = harness.observe(camera).metadata.temporal;
-    assert!(!temporal.history_reset);
+    assert!(!temporal.reset_geometry);
     assert_eq!(temporal.world_origin_offset, base.as_dvec3().to_array());
     let after = harness.readback();
     for (old, new) in before.depth.iter().zip(&after.depth) {
@@ -221,7 +221,7 @@ fn vertex_displace(input: VertexDisplaceInput) -> VertexDisplacement {
     harness.change(|world| world.resource_mut::<FloatingOriginSettings3d>().enabled = true);
     harness.frame();
     let current = harness.observe(camera);
-    assert!(!current.metadata.temporal.history_reset);
+    assert!(!current.metadata.temporal.reset_geometry);
     assert_eq!(current.metadata.temporal.prev_origin, Vec3::ZERO);
     let after = harness.readback();
     assert_eq!(after.at(82, 48).1, 0.0);
@@ -282,7 +282,7 @@ fn vertex_displace(input: VertexDisplaceInput) -> VertexDisplacement {
     harness.frame();
     let current = harness.observe(camera);
     let temporal = current.metadata.temporal;
-    assert!(!temporal.history_reset);
+    assert!(!temporal.reset_geometry);
     assert_eq!(
         temporal.world_origin_offset,
         origin_delta.as_dvec3().to_array()

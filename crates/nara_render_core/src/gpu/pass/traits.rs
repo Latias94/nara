@@ -6,7 +6,10 @@ use nara_window::WindowId;
 
 use crate::{
     Extent2d, ExtractedView, RenderFramePacket, RenderImage2d, RenderViewId,
-    gpu::{GpuContext, GraphPass, PooledTextureDescriptor, ViewGraph, WgpuRenderError},
+    gpu::{
+        GpuContext, PooledTextureDescriptor, ViewGraph, ViewPassResources, ViewStepId,
+        WgpuRenderError,
+    },
 };
 
 use super::RenderPassContext;
@@ -58,7 +61,7 @@ pub trait RenderViewPass: Any {
 
     /// Starts CPU extraction before target planning. A complete batch lists all destinations,
     /// including windows waiting for an attachment. A single-target submission only updates
-    /// the views of its destination.
+    /// the views of its destination. Each packet includes only the views routed to this pipeline.
     fn begin_frame_extraction(
         &mut self,
         _world: &World,
@@ -73,8 +76,12 @@ pub trait RenderViewPass: Any {
     /// Withdraws observations shared with consumers when this pass leaves the registry.
     fn on_removed(&mut self) {}
 
-    /// Advances frame-local state after the renderer accepts the batch for recording.
-    fn begin_frame(&mut self) {}
+    /// Advances frame-local state and captures submission-wide data before graph planning.
+    /// Each packet contains only the views routed to this pipeline.
+    fn begin_frame(&mut self, _world: &World, _frames: &[&RenderFramePacket]) {}
+
+    /// Selects the already-extracted data for a destination before recording its view steps.
+    fn begin_target(&mut self, _target: crate::RenderFrameTarget) {}
 
     fn abort_frame(&mut self) {}
 
@@ -82,38 +89,18 @@ pub trait RenderViewPass: Any {
     /// Its commands were either dropped during recording or submitted for a retired image.
     fn finish_unpresented_target(&mut self, _frame: &RenderFramePacket, _submitted: bool) {}
 
-    /// Captures CPU data for a destination. The renderer calls this during planning and again
-    /// after `begin_frame` before recording the destination.
+    /// Extracts CPU data once for this pipeline's views of a destination before graph planning.
+    /// Keep the capture until recording has consumed it. A batch can plan several destinations
+    /// before calling [`Self::begin_target`] to select each capture for recording.
     /// To query this shared `&World`, initialize a `QueryState` during setup with `&mut World`.
     /// Refresh its archetypes with `QueryState::update_archetypes(world)` before calling
     /// `QueryState::iter_manual(world)` here.
-    fn prepare(&mut self, _world: &World, _frame: &RenderFramePacket) {}
-
-    /// Captures a destination with access to post-process reads across its views.
-    /// The default forwards to `prepare`.
-    fn prepare_with_shared_transients(
+    fn extract(
         &mut self,
-        world: &World,
-        frame: &RenderFramePacket,
-        _has_consumer: &dyn Fn(&'static str) -> bool,
+        _world: &World,
+        _frame: &RenderFramePacket,
+        _has_consumer: &dyn Fn(RenderViewId, &'static str) -> bool,
     ) {
-        self.prepare(world, frame);
-    }
-
-    /// Captures a destination with the post-process read requests for each view.
-    /// The default supplies their union to `prepare_with_shared_transients`.
-    fn prepare_with_view_transients(
-        &mut self,
-        world: &World,
-        frame: &RenderFramePacket,
-        has_consumer: &dyn Fn(RenderViewId, &'static str) -> bool,
-    ) {
-        self.prepare_with_shared_transients(world, frame, &|label| {
-            frame
-                .views()
-                .iter()
-                .any(|view| has_consumer(view.id, label))
-        });
     }
 
     /// Declares same-submission image reads inferred from this destination's draw data.
@@ -141,16 +128,15 @@ pub trait RenderViewPass: Any {
         false
     }
 
-    /// Declares a view from its prepared inputs before `begin_frame` and target recording.
-    /// The result must remain valid as earlier targets record work in this submission.
+    /// Declares a view from the current destination snapshot before GPU recording.
     fn plan(&self, graph: &mut ViewGraph<'_>, view: &ExtractedView) -> Result<(), WgpuRenderError>;
 
     fn record(
         &mut self,
         context: &mut RenderPassContext<'_>,
         view: &ExtractedView,
-        step: u8,
-        pass: GraphPass<'_>,
+        step: ViewStepId,
+        pass: ViewPassResources<'_>,
     ) -> Result<(), WgpuRenderError>;
 
     fn presentation_hook(&mut self) -> Option<&mut dyn RenderPresentationHook> {

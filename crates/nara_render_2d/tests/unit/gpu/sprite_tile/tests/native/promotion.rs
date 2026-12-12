@@ -201,7 +201,7 @@ fn native_rejected_material_pipeline_keeps_each_draws_bindings_and_submits_its_s
     harness
         .renderer
         .passes_mut()
-        .view_pass_mut::<SpriteTilePass>(ViewDimension::TwoD)
+        .view_pass_mut::<SpriteTilePass>(nara_render_core::ViewPipelineId::RENDER_2D)
         .unwrap()
         .native
         .get_mut()

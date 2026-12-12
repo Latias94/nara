@@ -283,14 +283,25 @@ impl TerrainFeature3d {
 }
 
 impl RenderFeature3d for TerrainFeature3d {
-    fn shared_texture_inputs(&self) -> &'static [&'static str] {
-        &[nara_render_3d::CLOUD_SHADOW_LABEL]
+    fn descriptor(&self) -> nara_render_3d::FeatureDescriptor {
+        nara_render_3d::FeatureDescriptor {
+            flags: nara_render_3d::FeatureFlags::DIRECTIONAL_COOKIES
+                | nara_render_3d::FeatureFlags::SHADOW_CASCADES
+                | nara_render_3d::FeatureFlags::DEPTH_PREPASS
+                | nara_render_3d::FeatureFlags::CAST_SHADOWS,
+            shared_reads: &[crate::CLOUD_LIGHT_MASK],
+            ..nara_render_3d::FeatureDescriptor::new(
+                nara_render_3d::RenderFeature3dStage::AfterOpaque,
+            )
+        }
     }
 
-    fn extract(&mut self, world: &World, frame: &RenderFramePacket) {
+    fn extract(&mut self, world: &World, frames: &[&RenderFramePacket]) {
         self.clear_draws();
-        self.submission = frame.presentation_stamp().submission_id;
-        self.extraction.capture(world, frame);
+        self.submission = frames
+            .first()
+            .and_then(|frame| frame.presentation_stamp().submission_id);
+        self.extraction.capture(world, frames);
         self.textures.clear();
         self.textures.extend(
             self.extraction
@@ -318,20 +329,6 @@ impl RenderFeature3d for TerrainFeature3d {
                     .iter()
                     .any(|surface| mask.intersects(surface.component.render_layers))
             })
-    }
-
-    fn participates_in_depth_prepass(&self) -> bool {
-        true
-    }
-    fn casts_shadows(&self) -> bool {
-        true
-    }
-    fn needs_shadow_cascades(&self) -> bool {
-        true
-    }
-
-    fn needs_directional_light_cookies(&self) -> bool {
-        true
     }
 
     fn shadow_caster_bounds(&self, view: &ExtractedView, visit: &mut dyn FnMut(Aabb3d)) {
@@ -365,50 +362,68 @@ impl RenderFeature3d for TerrainFeature3d {
 
     fn prepare_depth_prepass(
         &mut self,
-        view: &RenderFeature3dView<'_>,
+        _frame: &nara_render_3d::ViewFrameContext3d,
         gpu: &mut RenderFeature3dPrepare<'_, '_>,
+        board: &mut nara_render_3d::ViewBlackboard<'_, '_>,
     ) -> Result<(), WgpuRenderError> {
-        self.prepare_surface(view, gpu, PipelineKey::depth(view, false), false)
+        let view = board.attachments();
+        self.prepare_surface(view, gpu, PipelineKey::depth(view, false), board, false)
     }
 
-    fn record_depth_prepass(
+    fn depth_prepass(
         &mut self,
-        view: &RenderFeature3dView<'_>,
+        frame: &nara_render_3d::ViewFrameContext3d,
         pass: &mut wgpu::RenderPass<'_>,
+        board: &mut nara_render_3d::ViewBlackboard<'_, '_>,
     ) -> Result<(), WgpuRenderError> {
-        self.record(view, pass)
+        self.draw(frame, pass, board)
     }
 
-    fn prepare_shadow_caster(
+    fn prepare_shadow_cascade(
         &mut self,
         cascade: &RenderFeature3dShadowCasterView<'_>,
         gpu: &mut RenderFeature3dPrepare<'_, '_>,
+        board: &mut nara_render_3d::ViewBlackboard<'_, '_>,
     ) -> Result<(), WgpuRenderError> {
         let view = shadow_view(cascade);
-        self.prepare_surface(&view, gpu, PipelineKey::depth(&view, true), false)
+        self.prepare_surface(&view, gpu, PipelineKey::depth(&view, true), board, false)
     }
 
-    fn record_shadow_caster(
+    fn shadow_cascade(
         &mut self,
-        cascade: &RenderFeature3dShadowCasterView<'_>,
+        _cascade: &RenderFeature3dShadowCasterView<'_>,
         pass: &mut wgpu::RenderPass<'_>,
+        _board: &mut nara_render_3d::ViewBlackboard<'_, '_>,
     ) -> Result<(), WgpuRenderError> {
-        self.record(&cascade.camera, pass)
+        self.draw_surface(pass)
     }
 
     fn prepare(
         &mut self,
-        view: &RenderFeature3dView<'_>,
+        _frame: &nara_render_3d::ViewFrameContext3d,
         gpu: &mut RenderFeature3dPrepare<'_, '_>,
+        board: &mut nara_render_3d::ViewBlackboard<'_, '_>,
     ) -> Result<(), WgpuRenderError> {
-        self.prepare_surface(view, gpu, view.into(), true)
+        let view = board.attachments();
+        self.prepare_surface(view, gpu, view.into(), board, true)
     }
 
-    fn record(
+    fn draw(
         &mut self,
-        _: &RenderFeature3dView<'_>,
+        _frame: &nara_render_3d::ViewFrameContext3d,
         pass: &mut wgpu::RenderPass<'_>,
+        _board: &mut nara_render_3d::ViewBlackboard<'_, '_>,
     ) -> Result<(), WgpuRenderError> {
+        self.draw_surface(pass)
+    }
+
+    fn clear_caches(&mut self) {
+        self.clear_gpu_caches();
+    }
+}
+
+impl TerrainFeature3d {
+    fn draw_surface(&self, pass: &mut wgpu::RenderPass<'_>) -> Result<(), WgpuRenderError> {
         if let Some(pipeline) = &self.pipeline {
             pass.set_pipeline(pipeline);
             if let Some(lighting) = &self.lighting {
@@ -426,18 +441,17 @@ impl RenderFeature3d for TerrainFeature3d {
         Ok(())
     }
 
-    fn clear_caches(&mut self) {
+    fn clear_gpu_caches(&mut self) {
         self.clear_draws();
         self.gpu = None;
     }
-}
 
-impl TerrainFeature3d {
     fn prepare_surface(
         &mut self,
         view: &RenderFeature3dView<'_>,
         gpu: &mut RenderFeature3dPrepare<'_, '_>,
         key: PipelineKey,
+        board: &nara_render_3d::ViewBlackboard<'_, '_>,
         shade: bool,
     ) -> Result<(), WgpuRenderError> {
         self.clear_draws();
@@ -468,7 +482,11 @@ impl TerrainFeature3d {
             .gpu
             .get_or_insert_with(|| TerrainGpu::new(gpu, self.submission));
         let alignment = gpu.device().limits().min_uniform_buffer_offset_alignment as usize;
-        let view_uniform = ViewUniform::new(view);
+        let view_uniform = ViewUniform::new(
+            view,
+            view.view_proj,
+            board.get::<nara_render_3d::ProjectedLightMask>().copied(),
+        );
         for (index, surface, local_eye) in surfaces {
             let terrain = &surface.component;
             let field = &terrain.heightfield;
@@ -528,7 +546,7 @@ impl TerrainFeature3d {
         }
         let uniforms = state.upload_uniforms(gpu, &self.bytes)?;
         if shade {
-            self.lighting = Some(state.lighting.prepare(gpu, view)?);
+            self.lighting = Some(state.lighting.prepare(gpu, view, board)?);
         }
         self.pipeline = Some(state.pipeline.pipeline(gpu.device(), TERRAIN_LABEL, key));
         for draw in self.pending.drain(..) {

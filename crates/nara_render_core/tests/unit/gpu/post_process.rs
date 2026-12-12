@@ -107,8 +107,18 @@ fn post_process_waits_for_a_final_view_without_a_color_write() {
             "test.view.signal",
             PooledTextureDescriptor::target(extent, wgpu::TextureFormat::Rgba8Unorm),
         );
-        let prepare_view = FrameNode::View { view: 0, step: 0 };
-        let finish_view = FrameNode::View { view: 0, step: 1 };
+        let prepare_view = FrameNode::View {
+            view: 0,
+            pipeline: crate::ViewPipelineId::RENDER_3D,
+            step: crate::gpu::ViewStepId::new("view_0"),
+            keys_start: 0,
+        };
+        let finish_view = FrameNode::View {
+            view: 0,
+            pipeline: crate::ViewPipelineId::RENDER_3D,
+            step: crate::gpu::ViewStepId::new("view_1"),
+            keys_start: 0,
+        };
         let last = graph.add_pass(PassId("test.finish"), finish_view, &[signal], &[], &[]);
         SceneComposite::declare(
             &mut graph,

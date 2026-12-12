@@ -11,20 +11,20 @@ use nara_asset::{
 use nara_core::{Affine3A, Mat4, Quat, Vec2, Vec3, Vec4};
 use nara_ecs::{Entity, World};
 use nara_render_3d::{
-    Camera3d, Gpu3dPass, Material3d, Material3dOptions, MaterialLayoutTier, Mesh3d, MeshSkin3d,
-    MotionVectors3d, MsaaSamples, MultiMesh3d, MultiMesh3dInstance, MultiMesh3dInstances,
-    Projection3d, Render3dPlugin, Render3dShared, RenderFeature3d, RenderFeature3dPrepare,
-    RenderFeature3dStage, RenderFeature3dView, RenderLayers, SkinnedMesh, StandardMaterial,
-    TemporalJitter3d, ViewJitter3d, ViewJitters3d, geometry, halton_2_3,
+    Camera3d, CameraLightingCut3d, Gpu3dPass, Material3d, Material3dOptions, MaterialLayoutTier,
+    Mesh3d, MeshSkin3d, MotionVectors3d, MsaaSamples, MultiMesh3d, MultiMesh3dInstance,
+    MultiMesh3dInstances, Projection3d, Render3dPlugin, Render3dShared, RenderFeature3d,
+    RenderFeature3dPrepare, RenderLayers, SkinnedMesh, StandardMaterial, TemporalJitter3d,
+    ViewJitter3d, ViewJitters3d, geometry, halton_2_3,
 };
 use nara_render_core::{
     Extent2d, ExtractedView, RenderFrameTarget, RenderImage2d, RenderImagePacket,
-    RenderImageTargets, RenderPlugin, RenderTarget, RenderViewId, ViewDimension, ViewLoadOp,
-    ViewMapping3d, ViewportRect,
+    RenderImageTargets, RenderPlugin, RenderTarget, RenderViewId, ViewLoadOp, ViewMapping3d,
+    ViewportRect,
     gpu::{
         GpuWorkStatus, GraphPass, OffscreenRunner, OffscreenRunnerBuilder, OffscreenRunnerConfig,
         OffscreenRunnerError, PooledTextureDescriptor, PostProcessPass, PostProcessStage,
-        RenderFrameOutput, RenderPassContext, RenderPassRegistry, Renderer, View3dMetadata,
+        RenderFrameOutput, RenderPassContext, RenderPassRegistry, Renderer, ViewFrameContext3d,
         WgpuRenderError, begin_color_pass, render_offscreen_frame, write_rgba8_png,
     },
     graph::PassId,
@@ -54,7 +54,7 @@ const VELOCITY: PassId = PassId(Render3dShared::VELOCITY_LABEL);
 #[derive(Clone, Copy)]
 struct Observed {
     view: ExtractedView,
-    metadata: View3dMetadata,
+    metadata: ViewFrameContext3d,
     jitter: Option<ViewJitter3d>,
 }
 
@@ -113,7 +113,7 @@ impl PostProcessPass for Probe {
             .filter_map(|view| {
                 Some(Observed {
                     view: *view,
-                    metadata: *context.view_3d_metadata(view.id)?,
+                    metadata: *context.view_frame_context_3d(view.id)?,
                     jitter: self.jitters.get(view.id),
                 })
             })
@@ -479,6 +479,10 @@ fn floating_origin_keeps_motion_taa_lit_color_and_live_gpu_particles() {
     let base = Vec3::X * 10_000.0;
     let render = |rebase: bool| {
         let mut fixture = Fixture::new();
+        nara_post_process_3d::register_camera_post_process(
+            &mut fixture.world().non_send_mut::<RenderPassRegistry>(),
+        )
+        .unwrap();
         fixture.observations.borrow_mut().capture_color = true;
         let camera = fixture.camera(MsaaSamples::Off, ORTHO, Transform3d::from_translation(base));
         let world = fixture.world();
@@ -545,7 +549,7 @@ fn floating_origin_keeps_motion_taa_lit_color_and_live_gpu_particles() {
         let frame = harness.frame();
         let current = harness.observe(camera);
         let temporal = current.metadata.temporal;
-        assert!(!temporal.history_reset);
+        assert!(!temporal.reset_geometry);
         assert_eq!(
             temporal.frame_index,
             previous.metadata.temporal.frame_index + 1
@@ -719,11 +723,17 @@ fn multi_mesh_tracks_separate_poses_and_resets_on_count_change_or_teleport() {
 struct DepthSurface(Option<wgpu::RenderPipeline>);
 
 impl RenderFeature3d for DepthSurface {
+    fn descriptor(&self) -> nara_render_3d::FeatureDescriptor {
+        nara_render_3d::FeatureDescriptor::new(nara_render_3d::RenderFeature3dStage::AfterOpaque)
+    }
+
     fn prepare(
         &mut self,
-        view: &RenderFeature3dView<'_>,
+        _frame: &nara_render_3d::ViewFrameContext3d,
         gpu: &mut RenderFeature3dPrepare<'_, '_>,
+        board: &mut nara_render_3d::ViewBlackboard<'_, '_>,
     ) -> Result<(), WgpuRenderError> {
+        let view = board.attachments();
         self.0.get_or_insert_with(|| {
             let device = gpu.device();
             let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -775,10 +785,11 @@ impl RenderFeature3d for DepthSurface {
         Ok(())
     }
 
-    fn record(
+    fn draw(
         &mut self,
-        _: &RenderFeature3dView<'_>,
+        _frame: &nara_render_3d::ViewFrameContext3d,
         pass: &mut wgpu::RenderPass<'_>,
+        _board: &mut nara_render_3d::ViewBlackboard<'_, '_>,
     ) -> Result<(), WgpuRenderError> {
         pass.set_pipeline(self.0.as_ref().unwrap());
         pass.draw(0..6, 0..1);
@@ -795,9 +806,9 @@ fn camera_translation_reprojects_depth_written_by_a_render_feature() {
         fixture
             .world()
             .non_send_mut::<RenderPassRegistry>()
-            .view_pass_mut::<Gpu3dPass>(ViewDimension::ThreeD)
+            .view_pass_mut::<Gpu3dPass>(nara_render_core::ViewPipelineId::RENDER_3D)
             .unwrap()
-            .register_feature(RenderFeature3dStage::AfterOpaque, DepthSurface::default());
+            .register_feature(DepthSurface::default());
         let mut harness = fixture.start();
         harness.frame();
         let previous = harness.observe(camera).view.mapping_3d().unwrap();
@@ -851,7 +862,7 @@ fn camera_translation_rotation_and_sky_match_unjittered_reprojection() {
                 .contains(&Render3dShared::VELOCITY_LABEL)
         );
         let current = harness.observe(camera);
-        assert!(!current.metadata.temporal.history_reset);
+        assert!(!current.metadata.temporal.reset_geometry);
         let mapping = current.view.mapping_3d().unwrap();
         let jitter = current.jitter.unwrap();
         let ndc = |x, y| pixel_ndc(current.view.viewport, x, y) - jitter.current_ndc;
@@ -1180,7 +1191,7 @@ fn vertex_displace(input: VertexDisplaceInput) -> VertexDisplacement {
             }
         });
         harness.frame();
-        assert!(!harness.observe(camera).metadata.temporal.history_reset);
+        assert!(!harness.observe(camera).metadata.temporal.reset_geometry);
         let pixels = harness.readback();
         let (actual, depth) = pixels.at(64, 48);
         assert!(depth > 0.0, "{change}");
@@ -1196,7 +1207,7 @@ fn vertex_displace(input: VertexDisplaceInput) -> VertexDisplacement {
 
 #[test]
 #[ignore = "requires native Vulkan"]
-fn cuts_projection_changes_and_viewport_resizes_zero_every_texel() {
+fn geometry_cuts_zero_velocity_but_lighting_cuts_preserve_it() {
     let mut fixture = Fixture::new();
     let camera = fixture.camera(MsaaSamples::X4, PERSPECTIVE, Transform3d::default());
     fixture
@@ -1217,7 +1228,8 @@ fn cuts_projection_changes_and_viewport_resizes_zero_every_texel() {
     });
     harness.frame();
     let cut = harness.observe(camera);
-    assert!(cut.metadata.temporal.history_reset);
+    assert!(cut.metadata.temporal.reset_geometry);
+    assert!(cut.metadata.temporal.reset_lighting);
     assert_eq!(
         cut.jitter.unwrap().current_ndc,
         cut.jitter.unwrap().previous_ndc
@@ -1225,10 +1237,20 @@ fn cuts_projection_changes_and_viewport_resizes_zero_every_texel() {
     let pixels = harness.readback();
     assert!(pixels.at(63, 47).1 > 0.0);
     pixels.assert_all_zero();
-    harness.change(|world| world.get_mut::<Transform3d>(camera).unwrap().translation.x += 0.24);
+    harness.change(|world| {
+        world.get_mut::<Transform3d>(camera).unwrap().translation.x += 0.24;
+        world
+            .entity_mut(camera)
+            .insert(CameraLightingCut3d::default());
+    });
     harness.frame();
     let next = harness.observe(camera);
-    assert!(!next.metadata.temporal.history_reset);
+    assert!(!next.metadata.temporal.reset_geometry);
+    assert!(next.metadata.temporal.reset_lighting);
+    assert_eq!(
+        next.jitter.unwrap().previous_ndc,
+        cut.jitter.unwrap().current_ndc
+    );
     let point = Vec3::new(64.0, 0.0, -4.0);
     let expected = projected(next.view.mapping_3d().unwrap(), point)
         - projected(cut.view.mapping_3d().unwrap(), point);
@@ -1238,9 +1260,11 @@ fn cuts_projection_changes_and_viewport_resizes_zero_every_texel() {
         expected,
         next.view.viewport,
     );
+    harness.frame();
+    assert!(!harness.observe(camera).metadata.temporal.reset_lighting);
     harness.change(|world| world.get_mut::<Camera3d>(camera).unwrap().projection = ORTHO);
     harness.frame();
-    assert!(harness.observe(camera).metadata.temporal.history_reset);
+    assert!(harness.observe(camera).metadata.temporal.reset_geometry);
     harness.readback().assert_all_zero();
 
     harness.change(|world| {
@@ -1248,7 +1272,7 @@ fn cuts_projection_changes_and_viewport_resizes_zero_every_texel() {
     });
     harness.frame();
     let resized = harness.observe(camera);
-    assert!(resized.metadata.temporal.history_reset);
+    assert!(resized.metadata.temporal.reset_geometry);
     assert_eq!(resized.view.viewport.physical_width, 96);
     harness.readback().assert_all_zero();
 }
@@ -1274,7 +1298,7 @@ fn jitter_changes_raster_projection_without_resetting_history_or_allocating() {
         for index in 0..11 {
             let frame = harness.frame();
             let observed = harness.observe(camera);
-            assert_eq!(observed.metadata.temporal.history_reset, index == 0);
+            assert_eq!(observed.metadata.temporal.reset_geometry, index == 0);
             assert_eq!(observed.metadata.temporal.frame_index, index);
             let mapping = observed.view.mapping_3d().unwrap();
             assert_eq!(
@@ -1488,7 +1512,7 @@ fn temporal_color_motion_and_jitter_reset_together() {
             let current = harness.observe(camera);
             let temporal = current.metadata.temporal;
             assert_eq!(temporal.target, target);
-            assert_eq!(temporal.history_reset, reset, "frame {index}");
+            assert_eq!(temporal.reset_geometry, reset, "frame {index}");
             assert_eq!(
                 harness.observations.borrow().history_valid,
                 write.then_some(!reset)
@@ -1627,7 +1651,7 @@ fn consecutive_submissions_use_the_immediately_previous_morph_pose() {
 
     let third_view = harness.observe(camera);
     assert_eq!(third_view.metadata.temporal.frame_index, 2);
-    assert!(!third_view.metadata.temporal.history_reset);
+    assert!(!third_view.metadata.temporal.reset_geometry);
     assert_eq!(third_view.jitter.unwrap().previous_pixels, halton_2_3(1, 8));
     let (actual, depth) = harness.readback().at(64, 48);
     assert!(depth > 0.0);

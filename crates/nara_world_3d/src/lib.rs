@@ -84,9 +84,14 @@ use nara_app::{App, Plugin, PluginCategory, PluginDeclaration, PluginError, Plug
 use nara_app::{PluginGroup, PluginGroupBuilder};
 use nara_asset::{ASSET_PLUGIN_ID, AssetAppExt};
 #[cfg(feature = "render")]
-use nara_render_3d::{Gpu3dPass, RENDER_3D_PLUGIN_ID, RenderFeature3dStage};
+use nara_render_3d::{Gpu3dPass, RENDER_3D_PLUGIN_ID};
+/// View texture produced by the cloud feature for directional-light transmittance.
 #[cfg(feature = "render")]
-use nara_render_core::{ViewDimension, gpu::RenderPassRegistry};
+pub const CLOUD_LIGHT_MASK: nara_render_core::gpu::GraphResourceKey =
+    nara_render_core::gpu::GraphResourceKey::new("nara.world_3d", "cloud_sun_mask");
+
+#[cfg(feature = "render")]
+use nara_render_core::gpu::RenderPassRegistry;
 use nara_scene::spatial::SPATIAL_3D_PLUGIN_ID;
 
 pub const WORLD_3D_SIMULATION_PLUGIN_ID: PluginId = PluginId::new("nara.world.3d.simulation");
@@ -163,7 +168,7 @@ fn install_render(app: &mut App) -> Result<(), PluginError> {
         .get_non_send_mut::<RenderPassRegistry>()
         .ok_or_else(missing_pass)?;
     let pass = registry
-        .view_pass_mut::<Gpu3dPass>(ViewDimension::ThreeD)
+        .view_pass_mut::<Gpu3dPass>(nara_render_core::ViewPipelineId::RENDER_3D)
         .ok_or_else(missing_pass)?;
     install_world_3d_features(pass);
     app.init_resource::<WaterPlanarReflections>()?;
@@ -174,30 +179,16 @@ fn install_render(app: &mut App) -> Result<(), PluginError> {
 #[cfg(feature = "render")]
 pub fn install_world_3d_features(pass: &mut Gpu3dPass) {
     let heightfield_buffers = heightfield::SharedHeightfieldBuffers::default();
-    pass.register_feature(
-        RenderFeature3dStage::AfterOpaque,
-        TerrainFeature3d::with_heightfield_buffers(heightfield_buffers.clone()),
-    );
-    pass.register_feature(
-        RenderFeature3dStage::AfterOpaque,
-        FoliageFeature3d::with_heightfield_buffers(heightfield_buffers),
-    );
-    pass.register_feature(
-        RenderFeature3dStage::BeforeTransparent,
-        WaterFeature3d::default(),
-    );
-    pass.register_feature(
-        RenderFeature3dStage::AfterTransparent,
-        VolumetricCloudsFeature3d::default(),
-    );
-    pass.register_feature(
-        RenderFeature3dStage::AfterTransparent,
-        VolumetricGodraysFeature3d::default(),
-    );
-    pass.register_feature(
-        RenderFeature3dStage::OpaqueComposite,
-        VolumetricFogFeature3d::default(),
-    );
+    pass.register_feature(TerrainFeature3d::with_heightfield_buffers(
+        heightfield_buffers.clone(),
+    ));
+    pass.register_feature(FoliageFeature3d::with_heightfield_buffers(
+        heightfield_buffers,
+    ));
+    pass.register_feature(WaterFeature3d::default());
+    pass.register_feature(VolumetricCloudsFeature3d::default());
+    pass.register_feature(VolumetricGodraysFeature3d::default());
+    pass.register_feature(VolumetricFogFeature3d::default());
 }
 
 #[doc(hidden)]

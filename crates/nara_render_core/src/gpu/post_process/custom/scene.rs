@@ -1,7 +1,9 @@
 use std::mem::size_of;
 
 use crate::{
-    gpu::{GraphPass, RenderPassContext, View3dMetadata, WgpuRenderError, texture_layout_entry},
+    gpu::{
+        GraphPass, RenderPassContext, ViewFrameContext3d, WgpuRenderError, texture_layout_entry,
+    },
     shader::{POST_VIEW_BINDING, POST_VIEW_SIZE, PostProcessSceneInputs, PostProcessSceneTexture},
 };
 
@@ -58,7 +60,7 @@ pub(super) fn bindings(
     if inputs.view_uniform {
         let Some(metadata) = context
             .active_view_id()
-            .and_then(|view| context.view_3d_metadata(view))
+            .and_then(|view| context.view_frame_context_3d(view))
         else {
             return Ok(None);
         };
@@ -146,8 +148,8 @@ struct ViewUniform {
 
 const _: () = assert!(size_of::<ViewUniform>() == POST_VIEW_SIZE as usize);
 
-impl From<&View3dMetadata> for ViewUniform {
-    fn from(metadata: &View3dMetadata) -> Self {
+impl From<&ViewFrameContext3d> for ViewUniform {
+    fn from(metadata: &ViewFrameContext3d) -> Self {
         let projection = metadata.projection;
         let viewport = metadata.viewport;
         Self {

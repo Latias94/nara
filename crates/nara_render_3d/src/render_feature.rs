@@ -1,16 +1,22 @@
-use std::sync::{Arc, Weak};
+use nara_render_core::gpu::GpuAllocationId;
+use std::{
+    any::{Any, TypeId},
+    collections::HashMap,
+    sync::Arc,
+};
 
 use nara_asset::image::ImageAsset;
 use nara_core::{Aabb3d, Mat4, Vec2, Vec3, Vec4};
 use nara_ecs::World;
 use nara_render_core::{
-    Extent2d, ExtractedView, RenderFramePacket, ViewportRect,
-    gpu::{GpuContext, PooledTextureDescriptor, RenderPassContext, WgpuRenderError},
+    ExtractedView, RenderFramePacket,
+    gpu::{
+        GpuContext, GraphResourceKey, PooledTextureDescriptor, RenderPassContext,
+        ViewFrameContext3d, ViewPassResources, WgpuRenderError,
+    },
 };
 
-use crate::{Fog3d, WorldWind3dView};
-
-pub const CLOUD_SHADOW_LABEL: &str = "world3d.cloud_shadow";
+use crate::Fog3d;
 
 /// Screen-aligned 3D attachments for `PostProcessPass::required_view_transients`.
 ///
@@ -42,10 +48,6 @@ impl Render3dShared {
     /// Alpha is the anisotropic spread angle in the bent normal's tangent plane.
     pub const SSR_ENVIRONMENT_LABEL: &str = "3d.ssr.environment";
 
-    /// `Rgba16Float` 3D LUT of cumulative in-scattering (RGB) and optical depth (A).
-    /// The `OpaqueComposite` producer fills it before transparent shading.
-    pub const FROXEL_FOG_LABEL: &str = "3d.froxel_fog";
-
     /// 1× `Depth32Float` `D2Array` (3 layers), readable as `texture_depth_2d_array`.
     /// Produced when a shadow-casting directional light and shadow casters are active.
     pub const CSM_LABEL: &str = "3d.cascades";
@@ -61,23 +63,76 @@ impl Render3dShared {
     pub const VELOCITY_LABEL: &str = nara_render_core::gpu::post_process::VELOCITY_LABEL;
 }
 
-/// Square world-XZ projection of a red-channel sunlight transmittance texture.
+/// An insertion point for draws that can update scene color and reverse-Z depth.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RenderFeature3dStage {
+    /// Inside the opaque raster pass after the sky and opaque/masked meshes, before decals,
+    /// transparent meshes, and VFX. Later depth tests observe writes from this stage.
+    /// GTAO evaluates against the stock opaque depth prepass before `AfterOpaque`.
+    AfterOpaque,
+    /// After opaque meshes, decals, and scene-color opaque meshes, but before transparent meshes
+    /// and VFX. Loads color and writable depth at the camera's sample count so surfaces such as
+    /// refractive water can read the finalized opaque scene color and depth while writing their own
+    /// depth for foreground transparent draws and VFX to test against.
+    BeforeTransparent,
+    /// Composites opaque color after all depth-writing stages and before transparents.
+    /// The per-sample depth attachment is read-only and may be sampled directly.
+    OpaqueComposite,
+    /// After transparent meshes and VFX, before single-sample depth publication and view overlays.
+    /// The pass loads the same color and depth attachments at the camera's sample count.
+    AfterTransparent,
+}
+
+bitflags::bitflags! {
+    /// Scene attachments and auxiliary draws requested by a feature.
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    pub struct FeatureFlags: u16 {
+        const SCENE_COLOR = 1 << 0;
+        const OPAQUE_DEPTH = 1 << 1;
+        const SCENE_LIGHTING = 1 << 2;
+        const DIRECTIONAL_COOKIES = 1 << 3;
+        const SHADOW_CASCADES = 1 << 4;
+        const REQUIRE_SHADOW_CASCADES = 1 << 5;
+        const DEPTH_PREPASS = 1 << 6;
+        const CAST_SHADOWS = 1 << 7;
+        const EARLY_COMPUTE = 1 << 8;
+    }
+}
+
+/// Static graph contract for a feature. Shared textures belong to one view.
+#[derive(Clone, Copy, Debug)]
+pub struct FeatureDescriptor {
+    pub stage: RenderFeature3dStage,
+    pub flags: FeatureFlags,
+    pub shared_reads: &'static [GraphResourceKey],
+    pub shared_writes: &'static [GraphResourceKey],
+}
+
+impl FeatureDescriptor {
+    pub const fn new(stage: RenderFeature3dStage) -> Self {
+        Self {
+            stage,
+            flags: FeatureFlags::empty(),
+            shared_reads: &[],
+            shared_writes: &[],
+        }
+    }
+}
+
+/// Projected direct-light transmittance in the red channel of a filterable 2D texture.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct CloudShadowProjection {
+pub struct ProjectedLightMask {
+    pub texture: GraphResourceKey,
     pub origin_xz: Vec2,
     pub inv_extent: f32,
     pub strength: f32,
-    /// World-space direction of light travel used to project the texture.
-    /// `Vec3::ZERO` selects the view's dominant directional light.
+    /// Direction of light travel. Zero selects the dominant light.
     pub light_direction: Vec3,
 }
 
-impl CloudShadowProjection {
-    pub(crate) fn with_default_direction(mut self, sun_direction: Vec3) -> Self {
-        self.light_direction = self
-            .light_direction
-            .try_normalize()
-            .unwrap_or(sun_direction);
+impl ProjectedLightMask {
+    pub(crate) fn with_default_direction(mut self, sun: Vec3) -> Self {
+        self.light_direction = self.light_direction.try_normalize().unwrap_or(sun);
         self
     }
 
@@ -99,36 +154,82 @@ impl CloudShadowProjection {
     }
 }
 
-pub(crate) type SharedTexture<'a> = (&'static str, &'a wgpu::TextureView, Weak<()>);
-
-pub(crate) fn shared_texture<'a>(
-    textures: &[SharedTexture<'a>],
-    label: &'static str,
-) -> Option<(&'a wgpu::TextureView, Weak<()>)> {
-    textures
-        .iter()
-        .find(|entry| entry.0 == label)
-        .map(|entry| (entry.1, entry.2.clone()))
+/// Composite-stage volume of cumulative in-scattering (RGB) and optical depth (A).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AtmosphereLut {
+    /// Near, far, slice exponent, and log(far / near) in view-axis coordinates.
+    pub range: [f32; 4],
 }
 
-/// An insertion point for draws that can update scene color and reverse-Z depth.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RenderFeature3dStage {
-    /// Inside the opaque raster pass after the sky and opaque/masked meshes, before decals,
-    /// transparent meshes, and VFX. Later depth tests observe writes from this stage.
-    /// GTAO evaluates against the stock opaque depth prepass before `AfterOpaque`.
-    AfterOpaque,
-    /// After opaque meshes, decals, and scene-color opaque meshes, but before transparent meshes
-    /// and VFX. Loads color and writable depth at the camera's sample count so surfaces such as
-    /// refractive water can read the finalized opaque scene color and depth while writing their own
-    /// depth for foreground transparent draws and VFX to test against.
-    BeforeTransparent,
-    /// Composites opaque color after all depth-writing stages and before transparents.
-    /// The per-sample depth attachment is read-only and may be sampled directly.
-    OpaqueComposite,
-    /// After transparent meshes and VFX, before single-sample depth publication and view overlays.
-    /// The pass loads the same color and depth attachments at the camera's sample count.
-    AfterTransparent,
+impl AtmosphereLut {
+    pub const TEXTURE: GraphResourceKey =
+        GraphResourceKey::new("nara.atmosphere", "scattering_lut");
+}
+
+/// Per-view metadata published during planning and carried through recording.
+#[derive(Default)]
+pub struct ViewMetadata(HashMap<TypeId, Box<dyn Any + Send + Sync>>);
+
+impl ViewMetadata {
+    pub fn insert<T: Any + Send + Sync>(&mut self, value: T) {
+        self.0.insert(TypeId::of::<T>(), Box::new(value));
+    }
+
+    pub fn get<T: Any>(&self) -> Option<&T> {
+        self.0.get(&TypeId::of::<T>())?.downcast_ref()
+    }
+}
+
+/// Metadata and declared textures available to one feature hook.
+pub struct ViewBlackboard<'a, 'scope> {
+    pub(crate) metadata: &'scope mut ViewMetadata,
+    pub(crate) graph: ViewPassResources<'a>,
+    pub(crate) attachments: &'scope RenderFeature3dView<'a>,
+    pub(crate) descriptor: FeatureDescriptor,
+}
+
+impl<'a, 'scope> ViewBlackboard<'a, 'scope> {
+    pub(crate) fn new(
+        metadata: &'scope mut ViewMetadata,
+        graph: ViewPassResources<'a>,
+        attachments: &'scope RenderFeature3dView<'a>,
+        descriptor: FeatureDescriptor,
+    ) -> Self {
+        Self {
+            metadata,
+            graph,
+            attachments,
+            descriptor,
+        }
+    }
+
+    pub fn insert<T: Any + Send + Sync>(&mut self, value: T) {
+        self.metadata.insert(value);
+    }
+
+    pub fn get<T: Any>(&self) -> Option<&T> {
+        self.metadata.get()
+    }
+
+    pub fn attachments(&self) -> &RenderFeature3dView<'a> {
+        self.attachments
+    }
+
+    /// Returns a texture declared by this hook's feature and available at this step.
+    pub fn texture(
+        &self,
+        key: GraphResourceKey,
+    ) -> Option<(&'a wgpu::TextureView, GpuAllocationId)> {
+        let texture = if self.descriptor.shared_writes.contains(&key) {
+            self.graph.write(key).or_else(|_| self.graph.read(key))
+        } else if self.descriptor.shared_reads.contains(&key) {
+            self.graph.read(key)
+        } else {
+            return None;
+        }
+        .ok()?;
+        Some((texture.target.view, texture.allocation_id?))
+    }
 }
 
 /// Primary lighting and atmosphere summary for custom 3D render features.
@@ -239,63 +340,46 @@ impl ShadowProjection {
 #[derive(Clone, Debug)]
 pub struct RenderFeature3dView<'a> {
     pub view: &'a ExtractedView,
-    pub view_proj: Mat4,
-    pub inv_view_proj: Mat4,
+    pub viewport: nara_render_core::ViewportRect,
     /// Current jittered projection from the current camera-relative origin.
     pub raster_relative_world_to_clip: Mat4,
     /// Last committed jittered projection from `temporal.prev_origin`.
     pub prev_raster_relative_world_to_clip: Mat4,
-    /// World-space eye. A manually supplied orthographic view without a camera transform
-    /// uses its near-plane center.
-    pub camera_position: Vec3,
-    pub viewport: ViewportRect,
-    /// Full physical dimensions of the color/depth attachments owning `viewport`.
-    pub attachment_extent: Extent2d,
-    /// Normalized `[min_u, min_v, max_u, max_v]` inset by half a texel for safe `opaque_scene_color`
-    /// and `opaque_depth` sampling without bleeding across split-screen viewports.
-    pub scene_color_bounds: Vec4,
     /// Linear HDR scene color (`Rgba16Float`), even on targets with post-processing disabled.
     pub color_format: wgpu::TextureFormat,
     /// `Depth32Float`, cleared to zero. Use `Greater` or `GreaterEqual` for reverse-Z tests.
     pub depth_format: wgpu::TextureFormat,
     pub sample_count: u32,
     /// Single-sample opaque HDR scene color copy when a `BeforeTransparent` or `AfterTransparent`
-    /// feature requests [`RenderFeature3d::needs_scene_color`].
+    /// feature requests [`FeatureFlags::SCENE_COLOR`].
     pub opaque_scene_color: Option<&'a wgpu::TextureView>,
     /// Single-sample reverse-Z opaque depth copy when a `BeforeTransparent` or `AfterTransparent`
-    /// feature requests [`RenderFeature3d::needs_opaque_depth`]. Includes prior `AfterOpaque` draws
+    /// feature requests [`FeatureFlags::OPAQUE_DEPTH`]. Includes prior `AfterOpaque` draws
     /// (and `BeforeTransparent` depth writes when observed from `AfterTransparent`).
     pub opaque_depth: Option<&'a wgpu::TextureView>,
     /// Opaque depth at the raster sample count, available in `OpaqueComposite`.
     pub raster_depth: Option<&'a wgpu::TextureView>,
-    pub raster_depth_residency: Option<Weak<()>>,
-    pub(crate) froxel_range: [f32; 4],
+    pub raster_depth_residency: Option<GpuAllocationId>,
     /// Active directional CSM shadow map and projection data when a feature requests
-    /// [`RenderFeature3d::needs_shadow_cascades`] and a shadow-casting directional light exists.
+    /// [`FeatureFlags::SHADOW_CASCADES`] and a shadow-casting directional light exists.
     pub shadow_cascades: Option<RenderFeature3dCascades<'a>>,
-    /// Stock PBR view bindings for a late stage that requests [`RenderFeature3d::needs_scene_lighting`].
+    /// Stock PBR view bindings for a late stage that requests [`FeatureFlags::SCENE_LIGHTING`].
     pub scene_lighting_group: Option<&'a wgpu::BindGroup>,
-    /// Cookie resources for a color stage that requests [`RenderFeature3d::needs_directional_light_cookies`].
+    /// Cookie resources for a color stage that requests [`FeatureFlags::DIRECTIONAL_COOKIES`].
     pub light_cookies: Option<RenderFeature3dLightCookies<'a>>,
     /// Dominant sun, ambient, sky, and fog context for the active view.
     pub lighting: RenderFeature3dLighting,
-    /// Global wind field captured for this submission.
-    pub wind: WorldWind3dView<'a>,
-    /// World-XZ projection of the active [`CLOUD_SHADOW_LABEL`] texture, if produced for this view.
-    pub cloud_shadow: Option<CloudShadowProjection>,
-    pub(crate) shared: &'a [SharedTexture<'a>],
-    /// Weak allocation tokens for caches holding graph texture bindings.
-    pub opaque_scene_color_residency: Option<Weak<()>>,
-    pub opaque_depth_residency: Option<Weak<()>>,
-    pub shadow_cascades_residency: Option<Weak<()>>,
+    /// Allocation identities for caches holding graph texture bindings.
+    pub opaque_scene_color_residency: Option<GpuAllocationId>,
+    pub opaque_depth_residency: Option<GpuAllocationId>,
+    pub shadow_cascades_residency: Option<GpuAllocationId>,
     /// Stock camera visibility, available to opaque feature shading when GTAO runs.
     pub ambient_visibility: Option<&'a wgpu::TextureView>,
     /// Sanitized camera fog and linear exposure in the stock WESL `ViewFog` layout.
     pub fog_uniform: [[f32; 4]; 5],
     pub eye: Vec4,
     pub forward: Vec3,
-    // --- Wave 10B-1: Temporal ---
-    pub temporal: nara_render_core::gpu::ViewTemporalContext,
+    pub(crate) frame: &'a ViewFrameContext3d,
 }
 
 impl<'a> RenderFeature3dView<'a> {
@@ -307,22 +391,20 @@ impl<'a> RenderFeature3dView<'a> {
             .and_then(nara_render_core::ViewMapping3d::camera_world_position)
             .unwrap_or(self.camera_position)
     }
+}
 
-    /// Returns a declared shared texture and its graph allocation's residency token.
-    ///
-    /// Callers caching bind groups across frames MUST compare the returned token with their cached
-    /// token via [`Weak::ptr_eq`] in addition to checking `token.strong_count() > 0`, because a
-    /// reassigned pool slot can leave an older allocation temporarily alive while in-flight.
-    pub fn shared_texture(&self, label: &'static str) -> Option<(&'a wgpu::TextureView, Weak<()>)> {
-        shared_texture(self.shared, label)
+impl std::ops::Deref for RenderFeature3dView<'_> {
+    type Target = ViewFrameContext3d;
+
+    fn deref(&self) -> &Self::Target {
+        self.frame
     }
 }
 
 /// GPU services available before beginning the active raster pass.
 pub struct RenderFeature3dPrepare<'a, 'frame> {
     pub(crate) context: &'a mut RenderPassContext<'frame>,
-    pub(crate) scratch: Option<(&'a wgpu::TextureView, Weak<()>)>,
-    pub(crate) shared: &'a [SharedTexture<'a>],
+    pub(crate) scratch: Option<(&'a wgpu::TextureView, GpuAllocationId)>,
     pub(crate) scene_lighting_layout: Option<&'a wgpu::BindGroupLayout>,
 }
 
@@ -339,11 +421,6 @@ impl<'a, 'frame> RenderFeature3dPrepare<'a, 'frame> {
             .acquire_persistent_texture(view, slot, descriptor, reset_history)
     }
 
-    /// Borrows a named pooled texture during preparation.
-    pub fn shared_texture(&self, label: &'static str) -> Option<(&'a wgpu::TextureView, Weak<()>)> {
-        shared_texture(self.shared, label)
-    }
-
     /// Borrows the pooled transient declared by this feature for its current color stage.
     /// The view handle identifies its physical allocation across submissions.
     pub fn scratch_texture(&self) -> Option<&'a wgpu::TextureView> {
@@ -351,8 +428,8 @@ impl<'a, 'frame> RenderFeature3dPrepare<'a, 'frame> {
     }
 
     /// Expires when the graph pool retires the scratch allocation.
-    pub fn scratch_residency(&self) -> Option<Weak<()>> {
-        self.scratch.as_ref().map(|(_, token)| token.clone())
+    pub fn scratch_residency(&self) -> Option<GpuAllocationId> {
+        self.scratch.map(|(_, id)| id)
     }
 
     /// Shared device/adapter context for the active submission.
@@ -362,6 +439,11 @@ impl<'a, 'frame> RenderFeature3dPrepare<'a, 'frame> {
 
     pub fn device(&self) -> &'frame wgpu::Device {
         self.context.device
+    }
+
+    /// Destination packet for the active feature hook.
+    pub fn frame_packet(&self) -> &'frame RenderFramePacket {
+        self.context.frame
     }
 
     /// Queue writes run before the entire submission. Use [`Self::upload_buffer`] when
@@ -452,10 +534,6 @@ pub trait RenderFeature3d: Send + Sync + 'static {
 
     fn finish_frame_extraction(&mut self, _submitted: bool) {}
 
-    /// Visits each admitted target before recording begins, in target execution order.
-    /// Unlike `begin_frame_extraction`, this excludes targets without a recording job.
-    fn plan_target(&mut self, _world: &World, _frame: &RenderFramePacket) {}
-
     /// Commits or discards results recorded for this destination.
     fn finish_target(&mut self, _frame: &RenderFramePacket, _submitted: bool) {}
 
@@ -474,10 +552,7 @@ pub trait RenderFeature3d: Send + Sync + 'static {
         true
     }
 
-    /// Skips the feature when directional cascades cannot be produced for the view.
-    fn requires_shadow_cascades(&self) -> bool {
-        false
-    }
+    fn descriptor(&self) -> FeatureDescriptor;
 
     /// Declares scratch used within the feature's color stage. Compute or copy into it during
     /// preparation before sampling it during recording.
@@ -485,125 +560,86 @@ pub trait RenderFeature3d: Send + Sync + 'static {
         None
     }
 
-    /// Declares outputs written by `prepare_shared_textures`, or by `prepare` in `OpaqueComposite`.
-    /// Labels must have a single producer per view.
-    fn shared_texture_outputs(
+    /// Describes one declared output when it is needed by this view.
+    fn texture_descriptor(
         &self,
         _view: &ExtractedView,
-    ) -> Vec<(&'static str, PooledTextureDescriptor)> {
-        Vec::new()
-    }
-
-    /// Names inputs consumed during preparation or color recording. Absent producers yield `None`.
-    fn shared_texture_inputs(&self) -> &'static [&'static str] {
-        &[]
-    }
-
-    /// View-axis near, far, slice exponent, and log(far / near) of the froxel LUT.
-    fn froxel_fog_range(&self, _view: &ExtractedView) -> Option<[f32; 4]> {
+        _key: GraphResourceKey,
+    ) -> Option<PooledTextureDescriptor> {
         None
     }
 
-    fn cloud_shadow_projection(&self, _view: &ExtractedView) -> Option<CloudShadowProjection> {
-        None
-    }
+    fn publish_view_metadata(&self, _view: &ExtractedView, _metadata: &mut ViewMetadata) {}
 
-    /// Records outputs before opaque shading, after any declared upstream producers.
-    fn prepare_shared_textures(
+    /// Records early shared outputs in dependency order before opaque shading.
+    fn compute(
         &mut self,
-        _view: &RenderFeature3dView<'_>,
+        _frame: &ViewFrameContext3d,
         _gpu: &mut RenderFeature3dPrepare<'_, '_>,
+        _board: &mut ViewBlackboard<'_, '_>,
     ) -> Result<(), WgpuRenderError> {
         Ok(())
-    }
-
-    fn participates_in_depth_prepass(&self) -> bool {
-        false
     }
 
     fn prepare_depth_prepass(
         &mut self,
-        _view: &RenderFeature3dView<'_>,
+        _frame: &ViewFrameContext3d,
         _gpu: &mut RenderFeature3dPrepare<'_, '_>,
+        _board: &mut ViewBlackboard<'_, '_>,
     ) -> Result<(), WgpuRenderError> {
         Ok(())
     }
 
-    fn record_depth_prepass(
+    fn depth_prepass(
         &mut self,
-        _view: &RenderFeature3dView<'_>,
+        _frame: &ViewFrameContext3d,
         _pass: &mut wgpu::RenderPass<'_>,
+        _board: &mut ViewBlackboard<'_, '_>,
     ) -> Result<(), WgpuRenderError> {
         Ok(())
-    }
-
-    fn casts_shadows(&self) -> bool {
-        false
     }
 
     /// Supplies conservative world bounds to include off-camera casters in the cascades.
     fn shadow_caster_bounds(&self, _view: &ExtractedView, _visit: &mut dyn FnMut(Aabb3d)) {}
 
-    fn prepare_shadow_caster(
+    fn prepare_shadow_cascade(
         &mut self,
         _cascade: &RenderFeature3dShadowCasterView<'_>,
         _gpu: &mut RenderFeature3dPrepare<'_, '_>,
+        _board: &mut ViewBlackboard<'_, '_>,
     ) -> Result<(), WgpuRenderError> {
         Ok(())
     }
 
-    fn record_shadow_caster(
+    fn shadow_cascade(
         &mut self,
         _cascade: &RenderFeature3dShadowCasterView<'_>,
         _pass: &mut wgpu::RenderPass<'_>,
+        _board: &mut ViewBlackboard<'_, '_>,
     ) -> Result<(), WgpuRenderError> {
         Ok(())
     }
 
-    /// Requests a single-sample opaque scene color snapshot for `BeforeTransparent` or
-    /// `AfterTransparent` features.
-    fn needs_scene_color(&self) -> bool {
-        false
-    }
-
-    /// Requests a single-sample reverse-Z opaque depth snapshot for `BeforeTransparent` or
-    /// `AfterTransparent` features.
-    fn needs_opaque_depth(&self) -> bool {
-        false
-    }
-
-    /// Requests the stock PBR view bindings for a color stage after opaque shading.
-    fn needs_scene_lighting(&self) -> bool {
-        false
-    }
-
-    /// Requests the stock directional light cookies for this feature's color stage.
-    fn needs_directional_light_cookies(&self) -> bool {
-        false
-    }
-
-    /// Requests the active view's directional CSM shadow map (`Depth32Float` `D2Array`) and
-    /// cascade projection matrices when a shadow-casting directional light is present.
-    fn needs_shadow_cascades(&self) -> bool {
-        false
-    }
-
-    /// Captures ECS data for the target being prepared before GPU command recording.
-    fn extract(&mut self, _world: &World, _frame: &RenderFramePacket) {}
+    /// Captures ECS data once for the submission's views, before graph planning.
+    fn extract(&mut self, _world: &World, _frames: &[&RenderFramePacket]) {}
 
     fn prepare(
         &mut self,
-        _view: &RenderFeature3dView<'_>,
+        _frame: &ViewFrameContext3d,
         _gpu: &mut RenderFeature3dPrepare<'_, '_>,
+        _board: &mut ViewBlackboard<'_, '_>,
     ) -> Result<(), WgpuRenderError> {
         Ok(())
     }
 
-    fn record(
+    fn draw(
         &mut self,
-        view: &RenderFeature3dView<'_>,
-        pass: &mut wgpu::RenderPass<'_>,
-    ) -> Result<(), WgpuRenderError>;
+        _frame: &ViewFrameContext3d,
+        _pass: &mut wgpu::RenderPass<'_>,
+        _board: &mut ViewBlackboard<'_, '_>,
+    ) -> Result<(), WgpuRenderError> {
+        Ok(())
+    }
 
     /// Drops device-bound caches after a device error or device change.
     fn clear_caches(&mut self) {}

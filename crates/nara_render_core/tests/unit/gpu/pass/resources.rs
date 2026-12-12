@@ -21,6 +21,7 @@ fn temporal_context_reprojects_and_resets_on_discontinuities() {
             extent,
         },
         cut: None,
+        lighting_cut: None,
         time_seconds: 1.0,
         delta_seconds: 0.016,
         has_clock: true,
@@ -37,38 +38,46 @@ fn temporal_context_reprojects_and_resets_on_discontinuities() {
         ..previous
     };
     let first = previous.context(None, 0);
-    assert!(first.history_reset);
+    assert!(first.reset_geometry);
     assert_eq!(first.prev_world_to_clip, previous.camera.world_to_clip);
     let next = current.context(Some(&previous), 1);
-    assert!(!next.history_reset);
+    assert!(!next.reset_geometry);
     assert_eq!(next.prev_world_to_clip, previous.camera.world_to_clip);
     assert_eq!(next.frame_index, 1);
     assert_eq!(next.time_seconds, 2.0);
     assert!((next.delta_seconds - 1.0).abs() < 1e-6);
     // Duplicate submission of the exact same clock sample produces zero delta_seconds.
     assert_eq!(previous.context(Some(&previous), 1).delta_seconds, 0.0);
-    // Changing camera projection (FOV/aspect/ortho) must trigger history_reset.
+    current.lighting_cut = Some(1);
+    let lighting = current.context(Some(&previous), 1);
+    assert!(!lighting.reset_geometry);
+    assert!(lighting.reset_lighting);
+    assert_eq!(lighting.prev_world_to_clip, previous.camera.world_to_clip);
+    assert!(!current.context(Some(&current), 2).reset_lighting);
+    current.lighting_cut = None;
+
+    // Changing camera projection (FOV/aspect/ortho) must trigger reset_geometry.
     current.camera.projection = Some(proj_b);
-    assert!(current.context(Some(&previous), 1).history_reset);
+    assert!(current.context(Some(&previous), 1).reset_geometry);
     current.camera.projection = Some(proj_a);
     current.camera.extent.width += 1;
-    assert!(current.context(Some(&previous), 1).history_reset);
+    assert!(current.context(Some(&previous), 1).reset_geometry);
     current.camera.extent = extent;
     current.camera.viewport.physical_width -= 1;
-    assert!(current.context(Some(&previous), 1).history_reset);
+    assert!(current.context(Some(&previous), 1).reset_geometry);
     current.camera.viewport = previous.camera.viewport;
     current.cut = Some(1);
     let cut = current.context(Some(&previous), 1);
-    assert!(cut.history_reset);
+    assert!(cut.reset_geometry);
     assert_eq!(cut.frame_index, 1);
     assert_eq!(cut.prev_world_to_clip, current.camera.world_to_clip);
-    assert!(!current.context(Some(&current), 2).history_reset);
+    assert!(!current.context(Some(&current), 2).reset_geometry);
     current.cut = None;
     current.camera.position = Vec3::X * 100.0;
-    assert!(current.context(Some(&previous), 1).history_reset);
+    assert!(current.context(Some(&previous), 1).reset_geometry);
     current.camera.position = Vec3::X;
     current.camera.right = Vec3::NEG_X;
-    assert!(current.context(Some(&previous), 1).history_reset);
+    assert!(current.context(Some(&previous), 1).reset_geometry);
 
     // Manual ViewMapping3d::new (projection = None) must reset history if the clip matrix
     // changes while the camera pose stays fixed (e.g., an FOV jump).
@@ -91,7 +100,11 @@ fn temporal_context_reprojects_and_resets_on_discontinuities() {
         },
         ..previous
     };
-    assert!(manual_fov_jump.context(Some(&manual_prev), 1).history_reset);
+    assert!(
+        manual_fov_jump
+            .context(Some(&manual_prev), 1)
+            .reset_geometry
+    );
 }
 
 #[test]
@@ -116,6 +129,7 @@ fn manual_projection_preserves_history_across_a_rebase_with_rounded_absolute_cli
         },
         world_origin_offset: [0.0; 3],
         cut: None,
+        lighting_cut: None,
         time_seconds: 0.0,
         delta_seconds: 0.0,
         has_clock: false,
@@ -137,7 +151,7 @@ fn manual_projection_preserves_history_across_a_rebase_with_rounded_absolute_cli
             .abs_diff_eq(absolute_clip(relative, position), 1e-4)
     );
     let temporal = current.context(Some(&previous), 1);
-    assert!(!temporal.history_reset);
+    assert!(!temporal.reset_geometry);
     assert_eq!(temporal.prev_relative_world_to_clip, relative);
     assert_eq!(temporal.prev_origin, position);
 
@@ -152,17 +166,17 @@ fn manual_projection_preserves_history_across_a_rebase_with_rounded_absolute_cli
             .relative_world_to_clip
             .abs_diff_eq(current.camera.relative_world_to_clip, 1e-4)
     );
-    assert!(!current.context(Some(&previous), 1).history_reset);
+    assert!(!current.context(Some(&previous), 1).reset_geometry);
 
     let mut translated = current;
     translated.camera.relative_world_to_clip.w_axis.x += 1.0;
     translated.camera.world_to_clip.w_axis.x += 1.0;
-    assert!(translated.context(Some(&previous), 1).history_reset);
+    assert!(translated.context(Some(&previous), 1).reset_geometry);
 
     current.camera.relative_world_to_clip.x_axis *= 1.1;
     current.camera.world_to_clip =
         current.camera.relative_world_to_clip * Mat4::from_translation(-position);
-    assert!(current.context(Some(&previous), 1).history_reset);
+    assert!(current.context(Some(&previous), 1).reset_geometry);
 }
 
 #[test]
@@ -233,7 +247,7 @@ fn persistent_textures_flip_only_on_submission_and_reclaim_inactive_views() {
         .acquire_persistent_texture(&gpu, &mut work, key, descriptor, false)
         .unwrap();
     assert_eq!(second.prev, Some(&first_view));
-    assert!(second.prev_residency.unwrap().ptr_eq(&first_residency));
+    assert_eq!(second.prev_residency, Some(first_residency));
     let second_view = second.current.clone();
     finish(&mut resources, false);
     let retry = resources
@@ -405,6 +419,7 @@ fn overlapping_pending_submissions_preserve_ping_pong_history_and_advance_tempor
                 submission_sequence: resources.next_submission_sequence(),
                 camera,
                 cut: None,
+                lighting_cut: None,
                 time_seconds: step as f32 * 0.016,
                 delta_seconds: 0.016,
                 has_clock: true,
@@ -412,7 +427,7 @@ fn overlapping_pending_submissions_preserve_ping_pong_history_and_advance_tempor
             },
         );
         assert_eq!(temporal.frame_index, step);
-        assert_eq!(temporal.history_reset, step == 0);
+        assert_eq!(temporal.reset_geometry, step == 0);
         let pair = resources
             .acquire_persistent_texture(&gpu, &mut work, key, descriptor, false)
             .unwrap();
@@ -498,6 +513,7 @@ fn temporal_camera_and_texture_history_reset_on_target_swaps_and_gaps() {
                         viewport,
                     },
                     cut: None,
+                    lighting_cut: None,
                     time_seconds: 1.0,
                     delta_seconds: 0.016,
                     has_clock: true,
@@ -505,7 +521,7 @@ fn temporal_camera_and_texture_history_reset_on_target_swaps_and_gaps() {
                 },
             );
             assert_eq!(temporal.target, target);
-            assert_eq!(temporal.history_reset, reset);
+            assert_eq!(temporal.reset_geometry, reset);
             assert_eq!(temporal.frame_index == 0, reset);
             if write {
                 let pair = resources

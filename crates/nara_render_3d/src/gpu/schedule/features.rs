@@ -2,7 +2,7 @@ use super::*;
 
 const COMPOSITE_STAGE: usize = RenderFeature3dStage::OpaqueComposite as usize;
 
-pub(in crate::gpu) fn feature_stage(step: u8) -> Option<RenderFeature3dStage> {
+pub(in crate::gpu) fn feature_stage(step: ViewStepId) -> Option<RenderFeature3dStage> {
     match step {
         OPAQUE => Some(RenderFeature3dStage::AfterOpaque),
         BEFORE_TRANSPARENT => Some(RenderFeature3dStage::BeforeTransparent),
@@ -12,11 +12,12 @@ pub(in crate::gpu) fn feature_stage(step: u8) -> Option<RenderFeature3dStage> {
     }
 }
 
-#[derive(Clone, Default)]
+#[derive(Default)]
 pub(in crate::gpu) struct SharedPlan {
-    outputs: Vec<(&'static str, PooledTextureDescriptor, bool)>,
-    pub(in crate::gpu) fog_range: [f32; 4],
+    outputs: Vec<(GraphResourceKey, PooledTextureDescriptor, bool)>,
+    pub(in crate::gpu) metadata: crate::ViewMetadata,
     pub(in crate::gpu) order: Vec<(usize, usize)>,
+    pub(in crate::gpu) stages: [StageNeeds; 4],
 }
 
 impl SharedPlan {
@@ -25,116 +26,129 @@ impl SharedPlan {
         view: &ExtractedView,
         has_csm: bool,
     ) -> Result<Self, WgpuRenderError> {
-        let mut plan = Self::default();
+        let mut plan = Self {
+            stages: stages.map(|features| StageNeeds::new(features, view, has_csm)),
+            ..Self::default()
+        };
         let mut pending = Vec::new();
         for (stage, features) in stages.iter().enumerate() {
             for (index, feature) in features.iter().enumerate() {
                 if !feature_active(feature.as_ref(), view, has_csm) {
                     continue;
                 }
-                let outputs = feature.shared_texture_outputs(view);
+                let declared = feature.descriptor();
                 let late = stage == COMPOSITE_STAGE;
-                if outputs.is_empty() && feature.shared_texture_inputs().is_empty() {
-                    continue;
-                }
-                for &(label, descriptor) in &outputs {
-                    if plan.outputs.iter().any(|entry| entry.0 == label) {
+                let mut writes = Vec::new();
+                for &key in declared.shared_writes {
+                    let Some(descriptor) = feature.texture_descriptor(view, key) else {
+                        continue;
+                    };
+                    if plan.outputs.iter().any(|entry| entry.0 == key) {
                         return Err(WgpuRenderError::InvalidTarget(
                             "duplicate 3D shared texture producer",
                         ));
                     }
-                    if label == crate::CLOUD_SHADOW_LABEL
-                        && (descriptor.dimension != wgpu::TextureDimension::D2
-                            || descriptor.size.depth_or_array_layers != 1
-                            || descriptor.sample_count != 1
-                            || descriptor.view_dimension.is_some_and(|dimension| {
-                                dimension != wgpu::TextureViewDimension::D2
-                            })
-                            || !descriptor
-                                .usage
-                                .contains(wgpu::TextureUsages::TEXTURE_BINDING)
-                            || !matches!(
-                                descriptor.format.sample_type(None, None),
-                                Some(wgpu::TextureSampleType::Float { filterable: true })
-                            ))
-                    {
-                        return Err(WgpuRenderError::InvalidTarget(
-                            "cloud shadow requires a filterable 2D texture",
-                        ));
-                    }
-                    if label == Render3dShared::FROXEL_FOG_LABEL {
-                        if !late
-                            || descriptor.dimension != wgpu::TextureDimension::D3
-                            || descriptor.format != wgpu::TextureFormat::Rgba16Float
-                            || descriptor.sample_count != 1
-                            || !descriptor
-                                .usage
-                                .contains(wgpu::TextureUsages::STORAGE_BINDING)
-                        {
-                            return Err(WgpuRenderError::InvalidTarget(
-                                "invalid 3D froxel fog LUT",
-                            ));
-                        }
-                        plan.fog_range = feature.froxel_fog_range(view).ok_or(
-                            WgpuRenderError::InvalidTarget("missing 3D froxel fog range"),
-                        )?;
-                    }
-                    plan.outputs.push((label, descriptor, late));
+                    plan.outputs.push((key, descriptor, late));
+                    writes.push(key);
                 }
-                pending.push(((stage, index), feature.shared_texture_inputs(), outputs));
+                feature.publish_view_metadata(view, &mut plan.metadata);
+                if !writes.is_empty()
+                    || declared.flags.contains(crate::FeatureFlags::EARLY_COMPUTE)
+                    || late
+                {
+                    pending.push(((stage, index), declared.shared_reads, writes));
+                }
             }
         }
+        plan.validate_extensions()?;
         let mut ready = Vec::new();
-        // Composite-stage producers run in registration order after all early producers.
         let (late, mut early): (Vec<_>, Vec<_>) = pending
             .into_iter()
             .partition(|((stage, _), _, _)| *stage == COMPOSITE_STAGE);
+        let available = |inputs: &[GraphResourceKey], ready: &[GraphResourceKey]| {
+            inputs
+                .iter()
+                .all(|key| ready.contains(key) || !plan.outputs.iter().any(|entry| entry.0 == *key))
+        };
         while !early.is_empty() {
             let index = early
                 .iter()
-                .position(|(_, inputs, _)| {
-                    inputs.iter().all(|label| {
-                        ready.contains(label) || !plan.outputs.iter().any(|entry| entry.0 == *label)
-                    })
-                })
+                .position(|(_, inputs, _)| available(inputs, &ready))
                 .ok_or(WgpuRenderError::InvalidTarget(
                     "unavailable early 3D shared texture dependency",
                 ))?;
-            let (feature, _, outputs) = early.remove(index);
-            ready.extend(outputs.into_iter().map(|entry| entry.0));
+            let (feature, _, writes) = early.remove(index);
+            ready.extend(writes);
             plan.order.push(feature);
         }
-        for (_, inputs, outputs) in late {
-            if inputs.iter().any(|label| {
-                !ready.contains(label) && plan.outputs.iter().any(|entry| entry.0 == *label)
-            }) {
+        for (_, inputs, writes) in late {
+            if !available(inputs, &ready) {
                 return Err(WgpuRenderError::InvalidTarget(
                     "unavailable 3D composite texture dependency",
                 ));
             }
-            ready.extend(outputs.into_iter().map(|entry| entry.0));
+            ready.extend(writes);
         }
         Ok(plan)
     }
 
-    pub(super) fn declare(&self, graph: &mut ViewGraph<'_>) -> Vec<ResourceId> {
+    fn validate_extensions(&self) -> Result<(), WgpuRenderError> {
+        if let Some(mask) = self.metadata.get::<crate::ProjectedLightMask>() {
+            let compatible = self.outputs.iter().any(|&(key, descriptor, late)| {
+                key == mask.texture
+                    && !late
+                    && descriptor.dimension == wgpu::TextureDimension::D2
+                    && descriptor.size.depth_or_array_layers == 1
+                    && descriptor.sample_count == 1
+                    && descriptor
+                        .view_dimension
+                        .is_none_or(|dimension| dimension == wgpu::TextureViewDimension::D2)
+                    && descriptor
+                        .usage
+                        .contains(wgpu::TextureUsages::TEXTURE_BINDING)
+                    && matches!(
+                        descriptor.format.sample_type(None, None),
+                        Some(wgpu::TextureSampleType::Float { filterable: true })
+                    )
+            });
+            if !compatible {
+                return Err(WgpuRenderError::InvalidTarget(
+                    "projected light mask requires an early filterable 2D texture",
+                ));
+            }
+        }
+        if let Some(&(_, descriptor, late)) = self
+            .outputs
+            .iter()
+            .find(|entry| entry.0 == crate::AtmosphereLut::TEXTURE)
+            && (!late
+                || descriptor.dimension != wgpu::TextureDimension::D3
+                || descriptor.format != wgpu::TextureFormat::Rgba16Float
+                || descriptor.sample_count != 1
+                || !descriptor.usage.contains(
+                    wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::TEXTURE_BINDING,
+                )
+                || self.metadata.get::<crate::AtmosphereLut>().is_none())
+        {
+            return Err(WgpuRenderError::InvalidTarget(
+                "invalid atmosphere scattering LUT",
+            ));
+        }
+        Ok(())
+    }
+
+    pub(super) fn declare(&self, graph: &mut ViewGraph<'_>) -> Vec<GraphTextureHandle> {
         let mut shared: Vec<_> = self
             .outputs
             .iter()
-            .map(|&(label, descriptor, _)| graph.transient(label, descriptor))
+            .map(|&(key, descriptor, _)| graph.transient(key, descriptor))
             .collect();
         if !shared.is_empty() {
             graph.add_pass(PassId("3d.shared_reserve"), SHARED_RESERVE, &[], &shared);
         }
         if !self.order.is_empty() {
-            let mut written = Vec::new();
             let reserved = shared.clone();
-            for (id, &(_, _, late)) in shared.iter_mut().zip(&self.outputs) {
-                if !late {
-                    *id = graph.next_version(*id);
-                    written.push(*id);
-                }
-            }
+            let written = self.advance_versions(graph, &mut shared, false);
             graph.add_pass(
                 PassId("3d.shared_prepare"),
                 SHARED_PREPARE,
@@ -145,80 +159,23 @@ impl SharedPlan {
         shared
     }
 
-    pub(super) fn write_composite(
+    pub(super) fn advance_versions(
         &self,
         graph: &mut ViewGraph<'_>,
-        shared: &mut [ResourceId],
-        writes: &mut Vec<ResourceId>,
-    ) {
-        for (id, &(_, _, late)) in shared.iter_mut().zip(&self.outputs) {
-            if late {
-                *id = graph.next_version(*id);
-                writes.push(*id);
-            }
-        }
-    }
-
-    pub(in crate::gpu) fn textures<'a>(
-        &self,
-        graph: nara_render_core::gpu::GraphPass<'a>,
-        scratch_count: usize,
-    ) -> Result<Vec<crate::render_feature::SharedTexture<'a>>, WgpuRenderError> {
-        if self.outputs.is_empty() {
-            return Ok(Vec::new());
-        }
-        let count = (0..).take_while(|&index| graph.read(index).is_ok()).count();
-        let start = count
-            .checked_sub(self.outputs.len() + scratch_count)
-            .ok_or(WgpuRenderError::InvalidTarget("missing 3D shared textures"))?;
-        self.outputs
-            .iter()
-            .enumerate()
-            .map(|(index, &(label, _, _))| {
-                let index = start + index;
-                let view = graph.read(index)?.target.view;
-                let residency =
-                    graph
-                        .read_residency(index)
-                        .ok_or(WgpuRenderError::InvalidTarget(
-                            "3D shared texture must be pooled",
-                        ))?;
-                Ok((label, view, residency))
+        shared: &mut [GraphTextureHandle],
+        composite: bool,
+    ) -> Vec<GraphTextureHandle> {
+        shared
+            .iter_mut()
+            .zip(&self.outputs)
+            .filter_map(|(id, &(_, _, late))| {
+                (late == composite).then(|| {
+                    *id = graph.next_version(*id);
+                    *id
+                })
             })
             .collect()
     }
-}
-
-pub(in crate::gpu) fn cloud_projection(
-    stages: [&[Box<dyn RenderFeature3d>]; 4],
-    view: &ExtractedView,
-    has_csm: bool,
-) -> Option<crate::CloudShadowProjection> {
-    stages
-        .into_iter()
-        .flatten()
-        .filter(|feature| feature_active(feature.as_ref(), view, has_csm))
-        .find(|feature| {
-            feature
-                .shared_texture_outputs(view)
-                .iter()
-                .any(|entry| entry.0 == crate::CLOUD_SHADOW_LABEL)
-        })
-        .and_then(|feature| feature.cloud_shadow_projection(view))
-}
-
-pub(in crate::gpu) fn scratch_count(
-    features: &[Box<dyn RenderFeature3d>],
-    view: &ExtractedView,
-    has_csm: bool,
-) -> usize {
-    features
-        .iter()
-        .filter(|feature| {
-            feature_active(feature.as_ref(), view, has_csm)
-                && feature.scratch_texture(view).is_some()
-        })
-        .count()
 }
 
 pub(in crate::gpu) fn feature_active(
@@ -226,7 +183,12 @@ pub(in crate::gpu) fn feature_active(
     view: &ExtractedView,
     has_csm: bool,
 ) -> bool {
-    feature.is_active_for_view(view) && (has_csm || !feature.requires_shadow_cascades())
+    feature.is_active_for_view(view)
+        && (has_csm
+            || !feature
+                .descriptor()
+                .flags
+                .contains(crate::FeatureFlags::REQUIRE_SHADOW_CASCADES))
 }
 
 #[derive(Clone, Copy, Default)]
@@ -251,12 +213,31 @@ impl StageNeeds {
             .filter(|f| feature_active(f.as_ref(), view, has_csm))
         {
             needs.active = true;
-            needs.scene_color |= feature.needs_scene_color();
-            needs.opaque_depth |= feature.needs_opaque_depth();
-            needs.scene_lighting |= feature.needs_scene_lighting();
-            needs.cascades |=
-                has_csm && (feature.needs_shadow_cascades() || feature.requires_shadow_cascades());
-            needs.depth_prepass |= feature.participates_in_depth_prepass();
+            needs.scene_color |= feature
+                .descriptor()
+                .flags
+                .contains(crate::FeatureFlags::SCENE_COLOR);
+            needs.opaque_depth |= feature
+                .descriptor()
+                .flags
+                .contains(crate::FeatureFlags::OPAQUE_DEPTH);
+            needs.scene_lighting |= feature
+                .descriptor()
+                .flags
+                .contains(crate::FeatureFlags::SCENE_LIGHTING);
+            needs.cascades |= has_csm
+                && (feature
+                    .descriptor()
+                    .flags
+                    .contains(crate::FeatureFlags::SHADOW_CASCADES)
+                    || feature
+                        .descriptor()
+                        .flags
+                        .contains(crate::FeatureFlags::REQUIRE_SHADOW_CASCADES));
+            needs.depth_prepass |= feature
+                .descriptor()
+                .flags
+                .contains(crate::FeatureFlags::DEPTH_PREPASS);
         }
         needs
     }
@@ -267,15 +248,19 @@ pub(super) fn with_feature_scratch(
     view: &ExtractedView,
     features: &[Box<dyn RenderFeature3d>],
     has_csm: bool,
-    inputs: &[ResourceId],
-) -> Vec<ResourceId> {
+    inputs: &[GraphTextureHandle],
+) -> Vec<GraphTextureHandle> {
     let mut reads = inputs.to_vec();
     reads.extend(
         features
             .iter()
-            .filter(|feature| feature_active(feature.as_ref(), view, has_csm))
-            .filter_map(|feature| feature.scratch_texture(view))
-            .map(|descriptor| graph.transient("3d.feature_scratch", descriptor)),
+            .enumerate()
+            .filter(|(_, feature)| feature_active(feature.as_ref(), view, has_csm))
+            .filter_map(|(index, feature)| {
+                feature.scratch_texture(view).map(|descriptor| {
+                    graph.transient(texture::FEATURE_SCRATCH.indexed(index), descriptor)
+                })
+            }),
     );
     let scratch = &reads[inputs.len()..];
     if !scratch.is_empty() {

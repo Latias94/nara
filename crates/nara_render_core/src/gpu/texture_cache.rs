@@ -8,7 +8,10 @@ use std::{
 
 use crate::Extent2d;
 
-use super::{GpuContext, GpuEpoch, RenderTargetView, WgpuNativeWorkStats, WgpuRenderError};
+use super::{
+    GpuAllocation, GpuAllocationId, GpuContext, GpuEpoch, RenderTargetView, WgpuNativeWorkStats,
+    WgpuRenderError,
+};
 
 const MAX_IDLE_TEXTURES: usize = 24;
 // A split-screen target and independent render-to-texture views can need separate MSAA
@@ -257,7 +260,7 @@ fn estimated_allocation_bytes(descriptor: &wgpu::TextureDescriptor<'_>) -> u64 {
 struct CachedTexture {
     texture: wgpu::Texture,
     view: wgpu::TextureView,
-    residency: OnceLock<Arc<()>>,
+    allocation: OnceLock<GpuAllocation>,
     descriptor: PooledTextureDescriptor,
     estimated_bytes: u64,
 }
@@ -427,7 +430,7 @@ impl TextureCache {
             CachedTexture {
                 texture,
                 view,
-                residency: OnceLock::new(),
+                allocation: OnceLock::new(),
                 descriptor,
                 estimated_bytes: estimated_allocation_bytes(&allocation),
             }
@@ -506,12 +509,12 @@ impl TextureLease {
         Arc::ptr_eq(&self.unavailable, context.unavailable_signal()) && self.is_live()
     }
 
-    pub(super) fn weak_residency(&self) -> Weak<()> {
+    pub(super) fn allocation_id(&self) -> GpuAllocationId {
         if !self.is_live() {
-            return Weak::new();
+            return GpuAllocationId::UNTRACKED;
         }
         let entry = self.cached.as_ref().expect("texture lease is live");
-        Arc::downgrade(entry.residency.get_or_init(|| Arc::new(())))
+        entry.allocation.get_or_init(GpuAllocation::default).id()
     }
 
     pub fn discard(&self) {
@@ -546,7 +549,7 @@ impl Drop for TextureLease {
             return;
         }
         for texture in &mut retired {
-            texture.residency.take();
+            texture.allocation.take();
         }
         if let Some(owner) = self.retirement.upgrade() {
             owner.retire_resource(Box::new(retired));

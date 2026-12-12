@@ -1,3 +1,4 @@
+use nara_render_core::gpu::mesh_asset::{MeshPool, index_ranges};
 use std::{cell::OnceCell, collections::HashMap, ops::Range};
 
 use nara_ecs::Entity;
@@ -16,8 +17,6 @@ use super::{
     instances::Draw,
     local_shadows::LocalShadows,
     material::Alpha,
-    mesh::index_ranges,
-    mesh_pool::MeshPool,
     pipeline::FrameMaterial,
     scene::{Camera, Scene},
     schedule::StageNeeds,
@@ -238,11 +237,12 @@ impl ViewDraws {
             batches.feature_casters = false;
             batches.feature_lighting = false;
             batches.feature_caster_bounds.clear();
-            for feature in stages
-                .into_iter()
-                .flatten()
-                .filter(|f| f.casts_shadows() && f.is_active_for_view(view))
-            {
+            for feature in stages.into_iter().flatten().filter(|f| {
+                f.descriptor()
+                    .flags
+                    .contains(crate::FeatureFlags::CAST_SHADOWS)
+                    && f.is_active_for_view(view)
+            }) {
                 batches.feature_casters = true;
                 feature.shadow_caster_bounds(view, &mut |bounds| {
                     batches.feature_caster_bounds.push(bounds)

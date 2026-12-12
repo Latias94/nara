@@ -6,7 +6,7 @@ use crate::{Material3d, Material3dOptions, MaterialLayoutTier};
 use super::*;
 use crate::gpu::{
     readback::capture_pixels,
-    schedule::{DECALS, OPAQUE, SCENE_COLOR_COPY, SCENE_COLOR_OPAQUE, TRANSPARENT},
+    schedule::{DECALS, OPAQUE, SCENE_COLOR_COPY, SCENE_COLOR_OPAQUE, TRANSPARENT, texture},
 };
 
 #[derive(Default)]
@@ -16,13 +16,22 @@ struct SceneColorGraphProbe {
 }
 
 impl RenderViewPass for SceneColorGraphProbe {
-    fn begin_frame(&mut self) {
-        self.renderer.begin_frame();
+    fn begin_frame(&mut self, world: &World, frames: &[&RenderFramePacket]) {
+        self.renderer.begin_frame(world, frames);
         self.snapshot = None;
     }
 
-    fn prepare(&mut self, world: &World, frame: &RenderFramePacket) {
-        self.renderer.prepare(world, frame);
+    fn begin_target(&mut self, target: nara_render_core::RenderFrameTarget) {
+        self.renderer.begin_target(target);
+    }
+
+    fn extract(
+        &mut self,
+        world: &World,
+        frame: &RenderFramePacket,
+        has_consumer: &dyn Fn(nara_render_core::RenderViewId, &'static str) -> bool,
+    ) {
+        self.renderer.extract(world, frame, has_consumer);
     }
 
     fn requires_linear_scene(&self) -> bool {
@@ -37,17 +46,21 @@ impl RenderViewPass for SceneColorGraphProbe {
         &mut self,
         context: &mut RenderPassContext<'_>,
         view: &ExtractedView,
-        step: u8,
-        graph: GraphPass<'_>,
+        step: nara_render_core::gpu::ViewStepId,
+        graph: nara_render_core::gpu::ViewPassResources<'_>,
     ) -> Result<(), WgpuRenderError> {
         let batches = self.renderer.draws.view(view.id)?;
         let multisampled = self.renderer.scene.views[&view.id].samples == MsaaSamples::X4;
-        let decals = crate::gpu::schedule::has_decals(&self.renderer, batches, false);
+        let decals = crate::gpu::schedule::has_decals(&self.renderer.decal_scene, batches, false);
         if step == SCENE_COLOR_COPY
             || (multisampled && (step == DECALS || step == OPAQUE && !decals))
         {
             if batches.uses_scene_color {
-                let snapshot = graph.write(usize::from(step != SCENE_COLOR_COPY))?;
+                let snapshot = graph.write(if step == SCENE_COLOR_COPY {
+                    texture::COPY_DESTINATION
+                } else {
+                    texture::RESOLVE_COLOR
+                })?;
                 let texture = snapshot.texture.expect("pooled snapshot");
                 assert_eq!(texture.sample_count(), 1);
                 assert_eq!(texture.format(), wgpu::TextureFormat::Rgba16Float);
@@ -57,9 +70,9 @@ impl RenderViewPass for SceneColorGraphProbe {
                         .contains(wgpu::TextureUsages::TEXTURE_BINDING)
                 );
                 let source = if step == SCENE_COLOR_COPY {
-                    graph.read(0)?
+                    graph.read(texture::COPY_SOURCE)?
                 } else {
-                    graph.write(0)?
+                    graph.write(texture::COLOR)?
                 };
                 assert_ne!(source.texture, Some(texture));
                 assert_eq!(source.target.format, snapshot.target.format);
@@ -73,12 +86,12 @@ impl RenderViewPass for SceneColorGraphProbe {
             }
         }
         if matches!(step, SCENE_COLOR_OPAQUE | TRANSPARENT) && batches.uses_scene_color {
-            let snapshot = graph.read(1)?.texture;
+            let snapshot = graph.read(texture::OPAQUE_COLOR)?.texture;
             assert_eq!(snapshot, self.snapshot.as_ref());
             assert!(snapshot.is_some());
-            assert_ne!(graph.write(0)?.texture, snapshot);
+            assert_ne!(graph.write(texture::COLOR)?.texture, snapshot);
             if multisampled {
-                assert_ne!(graph.write(1)?.texture, snapshot);
+                assert_ne!(graph.write(texture::RESOLVE_COLOR)?.texture, snapshot);
             }
         }
         self.renderer.record(context, view, step, graph)
@@ -134,7 +147,10 @@ fn scene_color_snapshot_is_physical_and_reads_opaque_at_both_sample_counts() {
         let mut renderer = Renderer::new(gpu.clone());
         renderer
             .passes_mut()
-            .register_view_pass(ViewDimension::ThreeD, SceneColorGraphProbe::default())
+            .register_view_pass(
+                nara_render_core::ViewPipelineId::RENDER_3D,
+                SceneColorGraphProbe::default(),
+            )
             .unwrap();
         for (tier, mode) in passes {
             let has_extra_texture = tier != MaterialLayoutTier::FullPbr;

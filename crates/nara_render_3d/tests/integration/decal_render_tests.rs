@@ -12,8 +12,8 @@ use nara_core::{Color, Mat4, Quat, Vec2, Vec3, camera::rh::view::look_at_mat4};
 use nara_ecs::{Entity, Schedule, World};
 use nara_render_core::{
     Extent2d, ExtractedView, ExtractedViews, RenderFrameSourceGeneration, RenderFrameTarget,
-    RenderImage2d, RenderImagePacket, RenderTarget, RenderViewId, ViewDimension, ViewLoadOp,
-    ViewportRect, build_image_render_frame_packet,
+    RenderImage2d, RenderImagePacket, RenderTarget, RenderViewId, ViewLoadOp, ViewportRect,
+    build_image_render_frame_packet,
     gpu::{
         GpuContext, RenderInput, RenderReport, Renderer, WgpuImageOutput, post_process::HdrSettings,
     },
@@ -470,7 +470,10 @@ impl Probe {
         let mut renderer = Renderer::new(gpu.clone());
         renderer
             .passes_mut()
-            .register_view_pass(ViewDimension::ThreeD, Gpu3dPass::default())
+            .register_view_pass(
+                nara_render_core::ViewPipelineId::RENDER_3D,
+                Gpu3dPass::default(),
+            )
             .unwrap();
         Self {
             gpu,

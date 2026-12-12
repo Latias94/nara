@@ -99,7 +99,12 @@ impl FoamCompute {
         });
         pass.set_pipeline(&self.pipeline);
         pass.set_bind_group(0, bindings, &offsets);
-        pass.dispatch_workgroups(FOAM_SIZE / 8, FOAM_SIZE / 8, 1);
+        use crate::shader::builtin::{FFT_OCEAN_3D_UPDATE_FOAM_WORKGROUP_SIZE, dispatch};
+        let [x, y, z] = dispatch::dispatch_workgroups_2d(
+            [FOAM_SIZE; 2],
+            FFT_OCEAN_3D_UPDATE_FOAM_WORKGROUP_SIZE,
+        );
+        pass.dispatch_workgroups(x, y, z);
     }
 }
 

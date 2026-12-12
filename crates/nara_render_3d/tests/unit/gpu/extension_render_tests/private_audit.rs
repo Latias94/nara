@@ -117,7 +117,7 @@ fn blended_rtt_color_and_bindings_survive_reuse_resize_and_eviction() {
 fn cached_group(renderer: &mut Renderer, view: &wgpu::TextureView) -> Option<wgpu::BindGroup> {
     renderer
         .passes_mut()
-        .view_pass_mut::<Gpu3dPass>(ViewDimension::ThreeD)?
+        .view_pass_mut::<Gpu3dPass>(nara_render_core::ViewPipelineId::RENDER_3D)?
         .gpu
         .as_ref()?
         .images

@@ -2,7 +2,12 @@ use std::borrow::Cow;
 
 use nara_asset::image::AddressMode;
 
-use crate::shader::builtin::{IBL_ATMOSPHERIC_PROJECT, IBL_BAKE};
+use crate::shader::builtin::{
+    IBL_ATMOSPHERIC_PROJECT, IBL_ATMOSPHERIC_PROJECT_PROJECT_ATMOSPHERIC_SKY_WORKGROUP_SIZE,
+    IBL_BAKE, IBL_BAKE_DOWNSAMPLE_RADIANCE_WORKGROUP_SIZE, IBL_BAKE_INTEGRATE_BRDF_WORKGROUP_SIZE,
+    IBL_BAKE_PREFILTER_SPECULAR_WORKGROUP_SIZE, IBL_BAKE_PROJECT_DIFFUSE_WORKGROUP_SIZE,
+    IBL_BAKE_PROJECT_HDR_WORKGROUP_SIZE, IBL_BAKE_PROJECT_LDR_WORKGROUP_SIZE, dispatch,
+};
 
 use super::{
     atlas::{copy_slot, storage_slot},
@@ -22,14 +27,20 @@ pub(super) struct Baker {
 impl Baker {
     pub(super) fn new(device: &wgpu::Device) -> Self {
         let shader = bake_shader(device);
-        let pass = |name| BakePass::new(device, &shader, name);
+        let pass = |name, workgroup| BakePass::new(device, &shader, name, workgroup);
         Self {
-            project_hdr: pass("project_hdr"),
-            project_ldr: pass("project_ldr"),
+            project_hdr: pass("project_hdr", IBL_BAKE_PROJECT_HDR_WORKGROUP_SIZE),
+            project_ldr: pass("project_ldr", IBL_BAKE_PROJECT_LDR_WORKGROUP_SIZE),
             project_atmospheric: None,
-            downsample: pass("downsample_radiance"),
-            diffuse: pass("project_diffuse"),
-            prefilter: pass("prefilter_specular"),
+            downsample: pass(
+                "downsample_radiance",
+                IBL_BAKE_DOWNSAMPLE_RADIANCE_WORKGROUP_SIZE,
+            ),
+            diffuse: pass("project_diffuse", IBL_BAKE_PROJECT_DIFFUSE_WORKGROUP_SIZE),
+            prefilter: pass(
+                "prefilter_specular",
+                IBL_BAKE_PREFILTER_SPECULAR_WORKGROUP_SIZE,
+            ),
             project_capture: None,
         }
     }
@@ -80,7 +91,12 @@ impl Baker {
                         label: Some("nara_ibl_atmospheric_project"),
                         source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(IBL_ATMOSPHERIC_PROJECT)),
                     });
-                    BakePass::new(device, &shader, "project_atmospheric_sky")
+                    BakePass::new(
+                        device,
+                        &shader,
+                        "project_atmospheric_sky",
+                        IBL_ATMOSPHERIC_PROJECT_PROJECT_ATMOSPHERIC_SKY_WORKGROUP_SIZE,
+                    )
                 });
                 project.record(
                     context,
@@ -158,11 +174,13 @@ pub(super) fn bake_lut(context: &mut RenderPassContext<'_>) -> wgpu::Buffer {
         mapped_at_creation: false,
     });
     let shader = bake_shader(context.device);
-    BakePass::new(context.device, &shader, "integrate_brdf").record(
-        context,
-        square(LUT_SIZE, 1),
-        &[buffer_entry(5, &buffer)],
-    );
+    BakePass::new(
+        context.device,
+        &shader,
+        "integrate_brdf",
+        IBL_BAKE_INTEGRATE_BRDF_WORKGROUP_SIZE,
+    )
+    .record(context, square(LUT_SIZE, 1), &[buffer_entry(5, &buffer)]);
     buffer
 }
 
@@ -170,6 +188,7 @@ pub(super) struct BakePass {
     pub(super) pipeline: wgpu::ComputePipeline,
     pub(super) layout: wgpu::BindGroupLayout,
     label: &'static str,
+    workgroup: [u32; 3],
 }
 
 impl BakePass {
@@ -177,6 +196,7 @@ impl BakePass {
         device: &wgpu::Device,
         shader: &wgpu::ShaderModule,
         label: &'static str,
+        workgroup: [u32; 3],
     ) -> Self {
         let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
             label: Some(label),
@@ -191,6 +211,7 @@ impl BakePass {
             pipeline,
             layout,
             label,
+            workgroup,
         }
     }
 
@@ -236,11 +257,11 @@ impl BakePass {
             });
         pass.set_pipeline(&self.pipeline);
         pass.set_bind_group(0, &bindings, &[]);
-        pass.dispatch_workgroups(
-            size.width.div_ceil(8),
-            size.height.div_ceil(8),
-            size.depth_or_array_layers,
+        let [x, y, z] = dispatch::dispatch_workgroups_3d(
+            [size.width, size.height, size.depth_or_array_layers],
+            self.workgroup,
         );
+        pass.dispatch_workgroups(x, y, z);
     }
 }
 

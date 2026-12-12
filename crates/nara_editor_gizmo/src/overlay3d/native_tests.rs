@@ -13,8 +13,8 @@ use nara_render_core::{
     RenderImage2d, RenderImagePacket, RenderTarget, ViewLoadOp, ViewMapping3d,
     build_image_render_frame_packet,
     gpu::{
-        GpuContext, GraphPass, PooledTextureDescriptor, RenderInput, RenderViewPass, Renderer,
-        ViewGraph, post_process::HdrSettings,
+        GpuContext, PooledTextureDescriptor, RenderInput, RenderViewPass, Renderer, ViewGraph,
+        post_process::HdrSettings,
     },
     shader::builtin::MSAA_DEPTH,
     viewport_physical_to_clip,
@@ -666,7 +666,7 @@ fn renderer_with_wall(gpu: &GpuContext, samples: u32) -> Renderer {
     renderer
         .passes_mut()
         .register_view_pass(
-            ViewDimension::ThreeD,
+            nara_render_core::ViewPipelineId::RENDER_3D,
             WallPass {
                 samples,
                 wall: None,
@@ -825,7 +825,7 @@ impl RenderViewPass for WallPass {
         let color = graph.next_version(graph.scene_color());
         let depth_descriptor = PooledTextureDescriptor::target(graph.extent(), DEPTH_FORMAT);
         let depth = graph.transient(
-            "test.wall.depth",
+            nara_render_core::gpu::GraphResourceKey::new("test.wall", "depth"),
             PooledTextureDescriptor {
                 sample_count: self.samples,
                 usage: wgpu::TextureUsages::RENDER_ATTACHMENT
@@ -836,19 +836,37 @@ impl RenderViewPass for WallPass {
         let draw = PassId("test.wall.draw");
         let view_depth = if self.samples == 4 {
             let msaa = graph.transient(
-                "test.wall.msaa_color",
+                nara_render_core::gpu::GraphResourceKey::new("test.wall", "msaa_color"),
                 PooledTextureDescriptor {
                     sample_count: 4,
                     usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
                     ..PooledTextureDescriptor::target(graph.extent(), graph.format())
                 },
             );
-            let resolved = graph.transient("test.wall.resolved_depth", depth_descriptor);
-            graph.add_pass(draw, 0, &[], &[color, depth, msaa]);
-            graph.add_pass(PassId("test.wall.resolve"), 1, &[depth], &[resolved]);
+            let resolved = graph.transient(
+                nara_render_core::gpu::GraphResourceKey::new("test.wall", "resolved_depth"),
+                depth_descriptor,
+            );
+            graph.add_pass(
+                draw,
+                nara_render_core::gpu::ViewStepId::new("draw"),
+                &[],
+                &[color, depth, msaa],
+            );
+            graph.add_pass(
+                PassId("test.wall.resolve"),
+                nara_render_core::gpu::ViewStepId::new("resolve"),
+                &[depth],
+                &[resolved],
+            );
             resolved
         } else {
-            graph.add_pass(draw, 0, &[], &[color, depth]);
+            graph.add_pass(
+                draw,
+                nara_render_core::gpu::ViewStepId::new("draw"),
+                &[],
+                &[color, depth],
+            );
             depth
         };
         graph.set_view_depth(view_depth);
@@ -860,12 +878,22 @@ impl RenderViewPass for WallPass {
         &mut self,
         context: &mut RenderPassContext<'_>,
         view: &ExtractedView,
-        step: u8,
-        bindings: GraphPass<'_>,
+        step: nara_render_core::gpu::ViewStepId,
+        bindings: nara_render_core::gpu::ViewPassResources<'_>,
     ) -> Result<(), WgpuRenderError> {
-        if step == 1 {
-            let source = bindings.read(0)?.target;
-            let output = bindings.write(0)?.target;
+        if step == nara_render_core::gpu::ViewStepId::new("resolve") {
+            let source = bindings
+                .read(nara_render_core::gpu::GraphResourceKey::new(
+                    "test.wall",
+                    "depth",
+                ))?
+                .target;
+            let output = bindings
+                .write(nara_render_core::gpu::GraphResourceKey::new(
+                    "test.wall",
+                    "resolved_depth",
+                ))?
+                .target;
             let pipeline = self
                 .resolve
                 .get_or_insert_with(|| depth_resolve(context.device));
@@ -895,11 +923,23 @@ impl RenderViewPass for WallPass {
             return Ok(());
         }
 
-        let color = bindings.write(0)?.target;
-        let depth = bindings.write(1)?.target;
+        let color = bindings
+            .write(nara_render_core::gpu::GraphResourceKey::SCENE_COLOR)?
+            .target;
+        let depth = bindings
+            .write(nara_render_core::gpu::GraphResourceKey::new(
+                "test.wall",
+                "depth",
+            ))?
+            .target;
         let msaa = self.samples == 4;
         let raster = if msaa {
-            bindings.write(2)?.target
+            bindings
+                .write(nara_render_core::gpu::GraphResourceKey::new(
+                    "test.wall",
+                    "msaa_color",
+                ))?
+                .target
         } else {
             color
         };

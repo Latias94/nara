@@ -16,8 +16,8 @@ use nara_ecs::{Entity, Schedule, World};
 use nara_render_core::{
     Extent2d, ExtractedView, ExtractedViews, PostProcessMode, RenderFrameBuilder,
     RenderFramePacket, RenderFrameSourceGeneration, RenderFrameTarget, RenderImage2d,
-    RenderImagePacket, RenderTarget, RenderViewId, ViewDimension, ViewLoadOp, ViewMapping2d,
-    ViewportRect, WorldCanvas, build_image_render_frame_packet,
+    RenderImagePacket, RenderTarget, RenderViewId, ViewLoadOp, ViewMapping2d, ViewportRect,
+    WorldCanvas, build_image_render_frame_packet,
     frame::build_render_frame_packet_for_source,
     gpu::{
         GpuContext, PostProcessStage, RenderInput, RenderReport, Renderer,
@@ -700,7 +700,10 @@ fn selection_renderer(gpu: &GpuContext, register_outline: bool) -> Renderer {
     let mut renderer = Renderer::new(gpu.clone());
     let passes = renderer.passes_mut();
     passes
-        .register_view_pass(ViewDimension::ThreeD, Gpu3dPass::default())
+        .register_view_pass(
+            nara_render_core::ViewPipelineId::RENDER_3D,
+            Gpu3dPass::default(),
+        )
         .unwrap();
     if register_outline {
         passes

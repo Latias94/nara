@@ -64,7 +64,7 @@ fn view_3d_metadata_is_isolated_by_view_and_cleared_between_submissions() {
     let mut resources = GpuFrameResources::new(&gpu);
     let mut encoder = gpu.device().create_command_encoder(&Default::default());
     let mut work = WgpuNativeWorkStats::default();
-    let metadata = View3dMetadata {
+    let metadata = ViewFrameContext3d {
         view_proj: Mat4::IDENTITY,
         inv_view_proj: Mat4::IDENTITY,
         projection: Mat4::IDENTITY,
@@ -90,12 +90,13 @@ fn view_3d_metadata_is_isolated_by_view_and_cleared_between_submissions() {
             time_seconds: 0.0,
             delta_seconds: 0.0,
             frame_index: 0,
-            history_reset: true,
+            reset_geometry: true,
+            reset_lighting: true,
             target: RenderTarget::Image(image),
             submission_sequence: 1,
         },
     };
-    let other = View3dMetadata {
+    let other = ViewFrameContext3d {
         camera_position: Vec3::Y,
         ..metadata
     };
@@ -109,18 +110,18 @@ fn view_3d_metadata_is_isolated_by_view_and_cleared_between_submissions() {
             &mut work,
             &mut resources,
         );
-        context.publish_view_3d_metadata(first, metadata);
-        assert!(context.view_3d_metadata(second).is_none());
-        context.publish_view_3d_metadata(second, other);
-        assert_eq!(context.view_3d_metadata(first), Some(&metadata));
-        assert_eq!(context.view_3d_metadata(second), Some(&other));
-        assert!(context.view_3d_metadata(missing).is_none());
+        context.publish_view_frame_context_3d(first, metadata);
+        assert!(context.view_frame_context_3d(second).is_none());
+        context.publish_view_frame_context_3d(second, other);
+        assert_eq!(context.view_frame_context_3d(first), Some(&metadata));
+        assert_eq!(context.view_frame_context_3d(second), Some(&other));
+        assert!(context.view_frame_context_3d(missing).is_none());
     }
     resources.begin_frame(gpu.epoch());
     let mut context =
         RenderPassContext::new(&gpu, &mut encoder, target, &next, &mut work, &mut resources);
-    assert!(context.view_3d_metadata(first).is_none());
-    assert!(context.view_3d_metadata(second).is_none());
-    context.publish_view_3d_metadata(first, other);
-    assert_eq!(context.view_3d_metadata(first), Some(&other));
+    assert!(context.view_frame_context_3d(first).is_none());
+    assert!(context.view_frame_context_3d(second).is_none());
+    context.publish_view_frame_context_3d(first, other);
+    assert_eq!(context.view_frame_context_3d(first), Some(&other));
 }

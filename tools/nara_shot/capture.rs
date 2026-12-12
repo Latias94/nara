@@ -41,7 +41,7 @@ use nara::{
     render_core::{
         Extent2d, ExtractedViews, RenderFramePacketError, RenderFrameSourceGeneration,
         RenderFrameTarget, RenderImage2d, RenderImagePacket, RenderImageTargets, RenderPlugin,
-        ViewDimension,
+        ViewPipelineId,
         image::{ImagePlugin, ImagePreparePlugin},
         runtime_integration::RenderExtractSet,
     },
@@ -203,7 +203,7 @@ pub fn run(options: &Options, out: &Path) -> Result<CaptureReport, CaptureError>
         .unwrap_or_default();
     if let Some(pass) = renderer
         .passes_mut()
-        .view_pass_mut::<MaterialProbePass>(ViewDimension::ThreeD)
+        .view_pass_mut::<MaterialProbePass>(ViewPipelineId::RENDER_3D)
     {
         pass.finish(app.world());
     }

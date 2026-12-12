@@ -99,22 +99,34 @@ pub struct FoliageFeature3d {
 }
 
 impl RenderFeature3d for FoliageFeature3d {
-    fn shared_texture_inputs(&self) -> &'static [&'static str] {
-        &[nara_render_3d::CLOUD_SHADOW_LABEL]
+    fn descriptor(&self) -> nara_render_3d::FeatureDescriptor {
+        nara_render_3d::FeatureDescriptor {
+            flags: nara_render_3d::FeatureFlags::DIRECTIONAL_COOKIES
+                | nara_render_3d::FeatureFlags::SHADOW_CASCADES
+                | nara_render_3d::FeatureFlags::DEPTH_PREPASS
+                | nara_render_3d::FeatureFlags::CAST_SHADOWS,
+            shared_reads: &[crate::CLOUD_LIGHT_MASK],
+            ..nara_render_3d::FeatureDescriptor::new(
+                nara_render_3d::RenderFeature3dStage::AfterOpaque,
+            )
+        }
     }
 
-    fn extract(&mut self, world: &World, frame: &RenderFramePacket) {
-        let stamp = frame.presentation_stamp();
-        self.stamp = Some(stamp);
+    fn extract(&mut self, world: &World, frames: &[&RenderFramePacket]) {
+        self.stamp = frames.first().map(|frame| frame.presentation_stamp());
         self.draws = 0..0;
         self.depth_draws.clear();
         self.pipeline = None;
         self.lighting = None;
-        if stamp.submission_id.is_some() {
+        if self
+            .stamp
+            .is_some_and(|stamp| stamp.submission_id.is_some())
+        {
             self.begin_recording_submission();
         }
-        let time = frame
-            .captured_time()
+        let time = frames
+            .first()
+            .and_then(|frame| frame.captured_time())
             .map(|time| time.virtual_time())
             .or_else(|| world.get_resource::<VirtualTime>().copied())
             .unwrap_or_default();
@@ -126,9 +138,9 @@ impl RenderFeature3d for FoliageFeature3d {
         }
         self.views.clear();
         self.views.extend(
-            frame
-                .views()
+            frames
                 .iter()
+                .flat_map(|frame| frame.views())
                 .filter(|view| view.dimension() == ViewDimension::ThreeD)
                 .map(|view| {
                     (
@@ -198,20 +210,6 @@ impl RenderFeature3d for FoliageFeature3d {
         })
     }
 
-    fn participates_in_depth_prepass(&self) -> bool {
-        true
-    }
-    fn casts_shadows(&self) -> bool {
-        true
-    }
-    fn needs_shadow_cascades(&self) -> bool {
-        true
-    }
-
-    fn needs_directional_light_cookies(&self) -> bool {
-        true
-    }
-
     fn shadow_caster_bounds(&self, view: &ExtractedView, visit: &mut dyn FnMut(Aabb3d)) {
         let Some(&mask) = self.views.get(&view.id) else {
             return;
@@ -244,34 +242,39 @@ impl RenderFeature3d for FoliageFeature3d {
 
     fn prepare_depth_prepass(
         &mut self,
-        view: &RenderFeature3dView<'_>,
+        _frame: &nara_render_3d::ViewFrameContext3d,
         gpu: &mut RenderFeature3dPrepare<'_, '_>,
+        board: &mut nara_render_3d::ViewBlackboard<'_, '_>,
     ) -> Result<(), WgpuRenderError> {
-        self.prepare_blades(view, gpu, false, false)?;
+        let view = board.attachments();
+        self.prepare_blades(view, gpu, board, false, false)?;
         self.depth_draws.insert(view.view.id, self.draws.clone());
         Ok(())
     }
 
-    fn record_depth_prepass(
+    fn depth_prepass(
         &mut self,
-        view: &RenderFeature3dView<'_>,
+        frame: &nara_render_3d::ViewFrameContext3d,
         pass: &mut wgpu::RenderPass<'_>,
+        board: &mut nara_render_3d::ViewBlackboard<'_, '_>,
     ) -> Result<(), WgpuRenderError> {
-        self.record(view, pass)
+        self.draw(frame, pass, board)
     }
 
-    fn prepare_shadow_caster(
+    fn prepare_shadow_cascade(
         &mut self,
         cascade: &RenderFeature3dShadowCasterView<'_>,
         gpu: &mut RenderFeature3dPrepare<'_, '_>,
+        board: &mut nara_render_3d::ViewBlackboard<'_, '_>,
     ) -> Result<(), WgpuRenderError> {
-        self.prepare_blades(&shadow_view(cascade), gpu, false, true)
+        self.prepare_blades(&shadow_view(cascade), gpu, board, false, true)
     }
 
-    fn record_shadow_caster(
+    fn shadow_cascade(
         &mut self,
         cascade: &RenderFeature3dShadowCasterView<'_>,
         pass: &mut wgpu::RenderPass<'_>,
+        _board: &mut nara_render_3d::ViewBlackboard<'_, '_>,
     ) -> Result<(), WgpuRenderError> {
         self.record_blades(pass, cascade.camera.view.id, true);
         Ok(())
@@ -279,21 +282,25 @@ impl RenderFeature3d for FoliageFeature3d {
 
     fn prepare(
         &mut self,
-        view: &RenderFeature3dView<'_>,
+        _frame: &nara_render_3d::ViewFrameContext3d,
         gpu: &mut RenderFeature3dPrepare<'_, '_>,
+        board: &mut nara_render_3d::ViewBlackboard<'_, '_>,
     ) -> Result<(), WgpuRenderError> {
+        let view = board.attachments();
         let Some(draws) = self.depth_draws.remove(&view.view.id) else {
-            return self.prepare_blades(view, gpu, true, false);
+            return self.prepare_blades(view, gpu, board, true, false);
         };
         self.draws = draws;
-        self.prepare_pipeline(view, gpu, true, false)
+        self.prepare_pipeline(view, gpu, board, true, false)
     }
 
-    fn record(
+    fn draw(
         &mut self,
-        view: &RenderFeature3dView<'_>,
+        _frame: &nara_render_3d::ViewFrameContext3d,
         pass: &mut wgpu::RenderPass<'_>,
+        board: &mut nara_render_3d::ViewBlackboard<'_, '_>,
     ) -> Result<(), WgpuRenderError> {
+        let view = board.attachments();
         self.record_blades(pass, view.view.id, false);
         Ok(())
     }
@@ -338,6 +345,7 @@ impl FoliageFeature3d {
         &mut self,
         view: &RenderFeature3dView<'_>,
         gpu: &mut RenderFeature3dPrepare<'_, '_>,
+        board: &nara_render_3d::ViewBlackboard<'_, '_>,
         color: bool,
         shadow: bool,
     ) -> Result<(), WgpuRenderError> {
@@ -351,6 +359,10 @@ impl FoliageFeature3d {
         self.uniforms.clear();
         self.pending.clear();
         let device_capacity = FoliageGpu::blade_limit(gpu.device());
+        let wind = board
+            .get::<nara_render_3d::WindField3d>()
+            .expect("view wind field");
+        let light_mask = board.get::<nara_render_3d::ProjectedLightMask>().copied();
         for (index, field) in self.fields.iter().enumerate() {
             if !mask.intersects(field.layers) {
                 continue;
@@ -360,7 +372,7 @@ impl FoliageFeature3d {
                 field.clipmap(mask),
                 view,
                 self.elapsed,
-                device_capacity,
+                (device_capacity, wind, light_mask),
             ) {
                 self.uniforms.push(uniform);
                 self.pending.push(index);
@@ -408,6 +420,7 @@ impl FoliageFeature3d {
             gpu,
             view,
             shadow,
+            wind,
             interactor_range.map(|range| (&upload, range)),
         );
         for (ordinal, (&index, uniform)) in self.pending.iter().zip(&self.uniforms).enumerate() {
@@ -426,13 +439,14 @@ impl FoliageFeature3d {
             self.next_slot += 1;
         }
         self.draws.end = self.next_slot;
-        self.prepare_pipeline(view, gpu, color, shadow)
+        self.prepare_pipeline(view, gpu, board, color, shadow)
     }
 
     fn prepare_pipeline(
         &mut self,
         view: &RenderFeature3dView<'_>,
         gpu: &mut RenderFeature3dPrepare<'_, '_>,
+        board: &nara_render_3d::ViewBlackboard<'_, '_>,
         color: bool,
         shadow: bool,
     ) -> Result<(), WgpuRenderError> {
@@ -447,7 +461,7 @@ impl FoliageFeature3d {
             .expect("prepared foliage has resident blades");
         self.pipeline = Some(state.pipeline(gpu.device(), view, color, shadow));
         if color {
-            self.lighting = Some(state.lighting.prepare(gpu, view)?);
+            self.lighting = Some(state.lighting.prepare(gpu, view, board)?);
         }
         gpu.record_draw_calls(self.draws.len());
         Ok(())

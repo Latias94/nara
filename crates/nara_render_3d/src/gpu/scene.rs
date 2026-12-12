@@ -111,9 +111,6 @@ pub(super) struct Scene {
     light_scene: SceneLights,
     pub(super) reflection_extractor: ReflectionExtractor,
     irradiance_extractor: IrradianceExtractor,
-    environments: OnceCell<Environments>,
-    pub(super) probes: Vec<Probe>,
-    pub(super) irradiance_probes: Vec<IrradianceProbe>,
 }
 
 #[derive(Default)]
@@ -125,6 +122,9 @@ pub(super) struct CapturedScene {
     lights: HashMap<RenderLayers, ViewLights>,
     pub(super) shadow_config: ShadowConfig3d,
     pub(super) world_origin: WorldOriginOffset3d,
+    environments: OnceCell<Environments>,
+    pub(super) probes: Vec<Probe>,
+    pub(super) irradiance_probes: Vec<IrradianceProbe>,
 }
 
 impl CapturedScene {
@@ -133,6 +133,9 @@ impl CapturedScene {
         self.views.clear();
         self.view_order.clear();
         self.lights.clear();
+        self.environments.take();
+        self.probes.clear();
+        self.irradiance_probes.clear();
     }
 }
 
@@ -152,6 +155,7 @@ pub(super) struct ViewSettings {
     pub(super) gtao: Option<GtaoSettings>,
     pub(super) layers: RenderLayers,
     pub(super) cut: Option<u64>,
+    pub(super) lighting_cut: Option<u64>,
     pub(super) jitter: Option<crate::TemporalJitter3d>,
     pub(super) motion_vectors: bool,
     pub(super) ssr: bool,
@@ -251,9 +255,6 @@ impl Scene {
             .get_resource::<WorldOriginOffset3d>()
             .copied()
             .unwrap_or_default();
-        self.environments.take();
-        self.probes.clear();
-        self.irradiance_probes.clear();
         for view in frame
             .views()
             .iter()
@@ -301,6 +302,9 @@ impl Scene {
                         .chain(world.get::<crate::CameraCut3d>(view.camera_entity).copied())
                         .map(crate::CameraCut3d::revision)
                         .max(),
+                    lighting_cut: world
+                        .get::<crate::CameraLightingCut3d>(view.camera_entity)
+                        .map(|cut| cut.revision()),
                     jitter: crate::TemporalJitter3d::for_view(world, frame, view),
                     motion_vectors: taa
                         || motion_blur
@@ -407,9 +411,9 @@ impl Scene {
     }
 
     pub(super) fn capture_probes(&mut self, world: &World, draws: &ViewDraws) {
-        self.environments.take();
-        self.probes.clear();
-        self.irradiance_probes.clear();
+        self.target.environments.take();
+        self.target.probes.clear();
+        self.target.irradiance_probes.clear();
         let lit_views: [_; MAX_VIEWS_PER_TARGET] = std::array::from_fn(|index| {
             let &id = self.view_order.get(index)?;
             let view = draws.view(id).ok()?;
@@ -418,9 +422,12 @@ impl Scene {
         let frusta = lit_views.iter().flatten().map(|(_, frustum)| frustum);
         if frusta.clone().next().is_some() {
             self.reflection_extractor
-                .capture(world, frusta, &mut self.probes);
-            self.irradiance_extractor
-                .capture(world, &lit_views, &mut self.irradiance_probes);
+                .capture(world, frusta, &mut self.target.probes);
+            self.irradiance_extractor.capture(
+                world,
+                &lit_views,
+                &mut self.target.irradiance_probes,
+            );
         }
     }
 
@@ -774,7 +781,10 @@ impl Camera {
                 extent,
                 viewport: view.viewport,
             },
-            settings.and_then(|settings| settings.cut),
+            [
+                settings.and_then(|settings| settings.cut),
+                settings.and_then(|settings| settings.lighting_cut),
+            ],
         )
     }
 

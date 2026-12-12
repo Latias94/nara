@@ -10,8 +10,8 @@ use nara_core::{Affine3A, Color, Mat4, Quat, Vec2, Vec3, camera::rh::view::look_
 use nara_ecs::{Schedule, World};
 use nara_render_core::{
     Extent2d, ExtractedView, ExtractedViews, RenderFramePacket, RenderFrameSourceGeneration,
-    RenderImage2d, RenderImagePacket, RenderTarget, RenderViewId, ViewDimension, ViewLoadOp,
-    ViewportRect, build_image_render_frame_packet,
+    RenderImage2d, RenderImagePacket, RenderTarget, RenderViewId, ViewLoadOp, ViewportRect,
+    build_image_render_frame_packet,
     gpu::{GpuContext, RenderInput, Renderer, WgpuRenderError, post_process::HdrSettings},
 };
 use nara_render_data::RenderLayers;
@@ -23,8 +23,8 @@ use nara_scene::{
 use crate::{
     DirectionalLight, Gpu3dPass, Mesh3d, MsaaSamples, MultiMesh3d, MultiMesh3dInstance,
     MultiMesh3dInstances, NotShadowCaster, NotShadowReceiver, PointLight, Projection3d,
-    RenderFeature3d, RenderFeature3dPrepare, RenderFeature3dShadowCasterView, RenderFeature3dStage,
-    RenderFeature3dView, ShadowConfig3d, SpotLight, StandardMaterial, geometry,
+    RenderFeature3d, RenderFeature3dPrepare, RenderFeature3dShadowCasterView, ShadowConfig3d,
+    SpotLight, StandardMaterial, geometry,
     gpu::{
         lod::LodViews,
         readback::{capture_pixels, read_image},
@@ -151,14 +151,18 @@ fn shadow_feature_receives_the_native_relative_cascade_projection() {
     struct Caster(Arc<Mutex<Vec<Sample>>>);
 
     impl RenderFeature3d for Caster {
-        fn casts_shadows(&self) -> bool {
-            true
+        fn descriptor(&self) -> crate::FeatureDescriptor {
+            crate::FeatureDescriptor {
+                flags: crate::FeatureFlags::CAST_SHADOWS,
+                ..crate::FeatureDescriptor::new(crate::RenderFeature3dStage::AfterOpaque)
+            }
         }
 
-        fn prepare_shadow_caster(
+        fn prepare_shadow_cascade(
             &mut self,
             cascade: &RenderFeature3dShadowCasterView<'_>,
             _: &mut RenderFeature3dPrepare<'_, '_>,
+            _board: &mut crate::ViewBlackboard<'_, '_>,
         ) -> Result<(), WgpuRenderError> {
             let origin = cascade.camera.raster_origin();
             let mut samples = self.0.lock().unwrap();
@@ -171,10 +175,11 @@ fn shadow_feature_receives_the_native_relative_cascade_projection() {
             Ok(())
         }
 
-        fn record(
+        fn draw(
             &mut self,
-            _: &RenderFeature3dView<'_>,
+            _frame: &crate::ViewFrameContext3d,
             _: &mut wgpu::RenderPass<'_>,
+            _board: &mut crate::ViewBlackboard<'_, '_>,
         ) -> Result<(), WgpuRenderError> {
             Ok(())
         }
@@ -189,13 +194,10 @@ fn shadow_feature_receives_the_native_relative_cascade_projection() {
     let mut renderer = Renderer::new(gpu);
     let samples = Arc::new(Mutex::new(Vec::new()));
     let mut pass = Gpu3dPass::default();
-    pass.register_feature(
-        RenderFeature3dStage::AfterOpaque,
-        Caster(Arc::clone(&samples)),
-    );
+    pass.register_feature(Caster(Arc::clone(&samples)));
     renderer
         .passes_mut()
-        .register_view_pass(ViewDimension::ThreeD, pass)
+        .register_view_pass(nara_render_core::ViewPipelineId::RENDER_3D, pass)
         .unwrap();
     let generation = RenderFrameSourceGeneration::try_acquire().unwrap();
     let mut render = |world: &World, frame, eye| {
@@ -301,7 +303,10 @@ fn diagonal_shadow_receiver_stays_lit_with_a_graded_caster_edge() {
     let mut renderer = Renderer::new(gpu.clone());
     renderer
         .passes_mut()
-        .register_view_pass(ViewDimension::ThreeD, Gpu3dPass::default())
+        .register_view_pass(
+            nara_render_core::ViewPipelineId::RENDER_3D,
+            Gpu3dPass::default(),
+        )
         .unwrap();
     let generation = RenderFrameSourceGeneration::try_acquire().unwrap();
     let mut frame = 0;
@@ -528,7 +533,10 @@ fn camera_layers_isolate_geometry_and_lights_with_overflowing_shadow_atlases() {
     let mut renderer = Renderer::new(gpu.clone());
     renderer
         .passes_mut()
-        .register_view_pass(ViewDimension::ThreeD, Gpu3dPass::default())
+        .register_view_pass(
+            nara_render_core::ViewPipelineId::RENDER_3D,
+            Gpu3dPass::default(),
+        )
         .unwrap();
     let generation = RenderFrameSourceGeneration::try_acquire().unwrap();
     let mut render = |world: &World, frame| {

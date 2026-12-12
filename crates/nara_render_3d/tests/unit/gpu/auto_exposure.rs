@@ -5,7 +5,7 @@ use nara_core::{Color, Mat4};
 use nara_ecs::World;
 use nara_render_core::{
     CapturedRenderTime, ExtractedViews, RenderFrameSourceGeneration, RenderImage2d,
-    RenderImagePacket, RenderTarget, RenderViewId, ViewDimension, ViewLoadOp, ViewMapping3d,
+    RenderImagePacket, RenderTarget, RenderViewId, ViewLoadOp, ViewMapping3d,
     build_image_render_frame_packet,
     gpu::{GpuContext, RenderInput, Renderer},
 };
@@ -85,7 +85,10 @@ fn camera_relative_sub_ulp_triangle_preserves_coverage_depth_and_lighting() {
     let mut renderer = Renderer::new(gpu);
     renderer
         .passes_mut()
-        .register_view_pass(ViewDimension::ThreeD, Gpu3dPass::default())
+        .register_view_pass(
+            nara_render_core::ViewPipelineId::RENDER_3D,
+            Gpu3dPass::default(),
+        )
         .unwrap();
     let mesh = Arc::new(
         MeshAsset::from_streams(
@@ -195,7 +198,10 @@ fn histogram_adapts_and_snaps_in_hdr_composite_without_steady_state_allocations(
     let mut renderer = Renderer::new(gpu);
     renderer
         .passes_mut()
-        .register_view_pass(ViewDimension::ThreeD, Gpu3dPass::default())
+        .register_view_pass(
+            nara_render_core::ViewPipelineId::RENDER_3D,
+            Gpu3dPass::default(),
+        )
         .unwrap();
     let mut world = World::new();
     let camera = world

@@ -13,8 +13,7 @@ use nara_ecs::{Entity, Schedule, World};
 use nara_render_core::{
     Extent2d, ExtractedView, ExtractedViews, PostProcessMode, RenderFrameBuilder,
     RenderFramePacketError, RenderFrameSourceGeneration, RenderFrameTarget, RenderImage2d,
-    RenderImagePacket, RenderTarget, RenderViewId, ViewDimension, ViewportRect,
-    build_image_render_frame_packet,
+    RenderImagePacket, RenderTarget, RenderViewId, ViewportRect, build_image_render_frame_packet,
     gpu::{GpuContext, RenderFrameOutput, RenderInput, Renderer, TextureCache, WgpuRenderError},
 };
 use nara_scene::{
@@ -595,7 +594,7 @@ fn gpu_driven_hiz_seed_groups_reuse_alternating_depth_attachments() {
                 .pyramid
                 .as_ref()
                 .unwrap()
-                .seed_creations
+                .seed_bind_groups_created()
         })
     };
     let mut render = |probe: &mut Probe, frame| {
@@ -756,7 +755,10 @@ impl Probe {
         let mut renderer = Renderer::new(gpu.clone());
         renderer
             .passes_mut()
-            .register_view_pass(ViewDimension::ThreeD, Gpu3dPass::default())
+            .register_view_pass(
+                nara_render_core::ViewPipelineId::RENDER_3D,
+                Gpu3dPass::default(),
+            )
             .unwrap();
         Self {
             gpu,
@@ -825,7 +827,7 @@ impl Probe {
         &self
             .renderer
             .passes_mut()
-            .view_pass_mut::<Gpu3dPass>(ViewDimension::ThreeD)
+            .view_pass_mut::<Gpu3dPass>(nara_render_core::ViewPipelineId::RENDER_3D)
             .unwrap()
             .driven
     }
@@ -833,7 +835,7 @@ impl Probe {
     fn stats(&mut self, view: ExtractedView) -> GpuDrivenStats {
         self.renderer
             .passes_mut()
-            .view_pass_mut::<Gpu3dPass>(ViewDimension::ThreeD)
+            .view_pass_mut::<Gpu3dPass>(nara_render_core::ViewPipelineId::RENDER_3D)
             .unwrap()
             .gpu_driven_stats(view.target, view.id)
             .expect("view has GPU-driven stats")
@@ -862,7 +864,7 @@ impl Probe {
         let (args, flags, args_per_region, candidates) = self
             .renderer
             .passes_mut()
-            .view_pass_mut::<Gpu3dPass>(ViewDimension::ThreeD)
+            .view_pass_mut::<Gpu3dPass>(nara_render_core::ViewPipelineId::RENDER_3D)
             .unwrap()
             .driven
             .test_buffers(view.target, view.id)

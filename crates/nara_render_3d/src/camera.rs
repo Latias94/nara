@@ -86,6 +86,23 @@ impl CameraCut3d {
     }
 }
 
+/// Requests a lighting history reset on the next submitted frame for this camera.
+/// Insert a fresh component when lighting changes discontinuously.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Component)]
+pub struct CameraLightingCut3d(u64);
+
+impl Default for CameraLightingCut3d {
+    fn default() -> Self {
+        Self(CameraCut3d::default().revision())
+    }
+}
+
+impl CameraLightingCut3d {
+    pub const fn revision(self) -> u64 {
+        self.0
+    }
+}
+
 /// A 3D scene camera using the entity's completed [`GlobalTransform3d`].
 #[derive(Debug, Clone, Copy, PartialEq, Component)]
 #[require(Transform3d, CameraIdentity)]

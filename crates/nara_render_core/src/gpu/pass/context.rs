@@ -1,3 +1,4 @@
+use crate::gpu::GpuAllocationId;
 use std::sync::Arc;
 
 use nara_asset::{
@@ -9,7 +10,7 @@ use crate::{
     Color, ExtractedView, RenderFramePacket, RenderImage2d, RenderImagePacket, RenderViewId,
     ViewportRect,
     gpu::{
-        GpuContext, GpuEpoch, GraphPass, GraphTexture, RenderTargetView, View3dMetadata,
+        GpuContext, GpuEpoch, GraphPass, GraphTexture, RenderTargetView, ViewFrameContext3d,
         WgpuImageOutput, WgpuNativeWorkStats, WgpuRenderError, premultiplied_clear_color,
     },
 };
@@ -290,12 +291,12 @@ impl<'a> RenderPassContext<'a> {
     }
 
     /// Stages camera state that becomes visible to the next frame at submission.
-    /// `cut` is a camera-owned revision that changes when an explicit cut is requested.
+    /// The revisions in `cuts` identify explicit geometry and lighting cuts, respectively.
     pub fn prepare_view_temporal(
         &mut self,
         view: RenderViewId,
         camera: ViewTemporalCamera,
-        cut: Option<u64>,
+        cuts: [Option<u64>; 2],
     ) -> ViewTemporalContext {
         let clock = self.frame.virtual_time();
         self.resources.prepare_temporal(
@@ -306,7 +307,8 @@ impl<'a> RenderPassContext<'a> {
                 submission_sequence: self.resources.next_submission_sequence(),
                 camera,
                 world_origin_offset: self.frame.world_origin_offset(),
-                cut,
+                cut: cuts[0],
+                lighting_cut: cuts[1],
                 time_seconds: clock.map_or(0.0, |time| time.elapsed_seconds() as f32),
                 delta_seconds: clock.map_or(0.0, |time| time.delta_seconds().max(0.0)),
                 has_clock: clock.is_some(),
@@ -324,13 +326,19 @@ impl<'a> RenderPassContext<'a> {
     }
 
     /// Publishes or replaces the metadata for this view in the current submission.
-    pub fn publish_view_3d_metadata(&mut self, view_id: RenderViewId, metadata: View3dMetadata) {
-        self.resources.view_3d_metadata.insert(view_id, metadata);
+    pub fn publish_view_frame_context_3d(
+        &mut self,
+        view_id: RenderViewId,
+        metadata: ViewFrameContext3d,
+    ) {
+        self.resources
+            .view_frame_context_3d
+            .insert(view_id, metadata);
     }
 
     /// Looks up metadata recorded by an earlier pass in the current submission.
-    pub fn view_3d_metadata(&self, view_id: RenderViewId) -> Option<&View3dMetadata> {
-        self.resources.view_3d_metadata.get(&view_id)
+    pub fn view_frame_context_3d(&self, view_id: RenderViewId) -> Option<&ViewFrameContext3d> {
+        self.resources.view_frame_context_3d.get(&view_id)
     }
 
     /// Borrows the current view's depth attachment. The stock 3D pass uses reverse Z.
@@ -402,12 +410,12 @@ impl<'a> RenderPassContext<'a> {
     }
 
     /// The weak token expires when the frame ring stops retaining this buffer for reuse.
-    pub fn upload_buffer_with_residency(
+    pub fn upload_buffer_with_allocation(
         &mut self,
         label: &'static str,
         usage: wgpu::BufferUsages,
         bytes: &[u8],
-    ) -> Result<(wgpu::Buffer, std::sync::Weak<()>), WgpuRenderError> {
+    ) -> Result<(wgpu::Buffer, GpuAllocationId), WgpuRenderError> {
         self.resources.uploads.upload_with_residency(
             self.gpu,
             self.encoder,

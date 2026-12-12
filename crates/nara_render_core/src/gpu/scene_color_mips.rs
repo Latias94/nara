@@ -1,10 +1,11 @@
-use std::{collections::HashMap, sync::Weak};
+use crate::gpu::GpuAllocationId;
+use std::collections::HashMap;
 
 use crate::{Extent2d, ViewportRect, shader::builtin::SCENE_COLOR_MIPS};
 
 use super::{
-    GraphPass, GraphTexture, PooledTextureDescriptor, RenderPassContext, WgpuRenderError,
-    begin_color_pass, post_process::pipeline::create_fullscreen_pipeline,
+    GraphTexture, PooledTextureDescriptor, RenderPassContext, WgpuRenderError, begin_color_pass,
+    post_process::pipeline::create_fullscreen_pipeline,
 };
 
 /// Builds a linear HDR mip chain for an individual view of a resolved scene-color attachment.
@@ -15,15 +16,14 @@ pub struct SceneColorMips {
 }
 
 struct MipChain {
-    residency: Weak<()>,
+    residency: GpuAllocationId,
     levels: Vec<(wgpu::TextureView, wgpu::BindGroup)>,
 }
 
 impl SceneColorMips {
     /// Releases bind groups and views whose pooled allocations have retired.
     pub fn prune(&mut self) {
-        self.chains
-            .retain(|_, chain| chain.residency.strong_count() > 0);
+        self.chains.retain(|_, chain| chain.residency.is_live());
     }
 
     #[must_use]
@@ -43,28 +43,12 @@ impl SceneColorMips {
         descriptor
     }
 
-    /// Reads the full attachment at index 0 and writes the viewport's mip chain at index 0.
-    pub fn record(
-        &mut self,
-        context: &mut RenderPassContext<'_>,
-        graph: GraphPass<'_>,
-        viewport: ViewportRect,
-    ) -> Result<(), WgpuRenderError> {
-        self.prune();
-        self.record_from(
-            context,
-            graph.read(0)?,
-            (graph.write(0)?, graph.write_residency(0)),
-            viewport,
-        )
-    }
-
     /// Builds the chain from a resolved attachment and scratch declared by the caller's pass.
     pub fn record_from(
         &mut self,
         context: &mut RenderPassContext<'_>,
         source: GraphTexture<'_>,
-        (destination, residency): (GraphTexture<'_>, Option<Weak<()>>),
+        destination: GraphTexture<'_>,
         viewport: ViewportRect,
     ) -> Result<(), WgpuRenderError> {
         let source = source.texture.ok_or(WgpuRenderError::InvalidTarget(
@@ -110,7 +94,9 @@ impl SceneColorMips {
                 context.device,
                 texture,
                 pipeline,
-                residency.unwrap_or_default(),
+                destination
+                    .allocation_id
+                    .unwrap_or(GpuAllocationId::UNTRACKED),
             )
         });
         for (view, group) in &chain.levels {
@@ -134,7 +120,7 @@ impl MipChain {
         device: &wgpu::Device,
         texture: &wgpu::Texture,
         pipeline: &wgpu::RenderPipeline,
-        residency: Weak<()>,
+        residency: GpuAllocationId,
     ) -> Self {
         let view = |level| {
             texture.create_view(&wgpu::TextureViewDescriptor {

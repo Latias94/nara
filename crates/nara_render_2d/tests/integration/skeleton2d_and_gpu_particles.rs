@@ -19,7 +19,7 @@ use nara_render_2d::{
 };
 use nara_render_core::{
     Extent2d, NormalizedViewport, PostProcessMode, RenderFrameTarget, RenderImage2d,
-    RenderImagePacket, RenderImageTargets, RenderPlugin, RenderTarget, ViewDimension,
+    RenderImagePacket, RenderImageTargets, RenderPlugin, RenderTarget,
     gpu::{
         GpuContext, OffscreenRunner, OffscreenRunnerConfig, OffscreenRunnerError,
         RenderFrameOutput, RenderPass, RenderPassContext, Renderer, WgpuRenderError,
@@ -1200,7 +1200,7 @@ fn gpu_particle_devices_share_a_world_without_owning_each_others_residency() {
     assert_eq!(particle_allocations_on(secondary.context()).len(), 5);
     let removed = secondary
         .passes_mut()
-        .remove_view_pass(ViewDimension::TwoD)
+        .remove_view_pass(nara_render_core::ViewPipelineId::RENDER_2D)
         .unwrap();
     secondary.check_errors().unwrap();
     assert!(particle_allocations_on(secondary.context()).is_empty());

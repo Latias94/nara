@@ -2,7 +2,7 @@ use nara_core::{Color, Vec2, Vec3, camera::rh::view::look_to_mat4};
 use nara_ecs::{Schedule, World};
 use nara_render_core::{
     Extent2d, ExtractedView, ExtractedViews, RenderFrameSourceGeneration, RenderImage2d,
-    RenderImagePacket, RenderTarget, RenderViewId, ViewDimension, ViewLoadOp, ViewportRect,
+    RenderImagePacket, RenderTarget, RenderViewId, ViewLoadOp, ViewportRect,
     build_image_render_frame_packet,
     gpu::{GpuContext, RenderInput, Renderer, post_process::HdrSettings},
 };
@@ -69,7 +69,10 @@ fn gtao_darkens_concave_corners_with_reverse_z_and_msaa() {
     let mut renderer = Renderer::new(gpu.clone());
     renderer
         .passes_mut()
-        .register_view_pass(ViewDimension::ThreeD, Gpu3dPass::default())
+        .register_view_pass(
+            nara_render_core::ViewPipelineId::RENDER_3D,
+            Gpu3dPass::default(),
+        )
         .unwrap();
     let render = |renderer: &mut Renderer, world: &World, frame| {
         let packet = build_image_render_frame_packet(generation, frame, &views, image)

@@ -9,8 +9,8 @@ use nara_render_3d::{
 };
 use nara_render_core::{
     Extent2d, ExtractedView, ExtractedViews, PostProcessMode, RenderFrameSourceGeneration,
-    RenderImage2d, RenderImagePacket, RenderTarget, RenderViewId, ViewDimension, ViewLoadOp,
-    ViewportRect, build_image_render_frame_packet,
+    RenderImage2d, RenderImagePacket, RenderTarget, RenderViewId, ViewLoadOp, ViewportRect,
+    build_image_render_frame_packet,
     gpu::{
         GpuContext, RenderInput, Renderer, WgpuNativeWorkStats, readback_rgba8, write_rgba8_png,
     },
@@ -50,7 +50,7 @@ impl Offscreen {
         install_world_3d_features(&mut pass);
         renderer
             .passes_mut()
-            .register_view_pass(ViewDimension::ThreeD, pass)
+            .register_view_pass(nara_render_core::ViewPipelineId::RENDER_3D, pass)
             .unwrap();
         let image = RenderImagePacket::new(
             RenderImage2d::allocate_handle().unwrap(),
@@ -122,7 +122,10 @@ impl Offscreen {
         let packet = build_image_render_frame_packet(generation, index, &self.views, self.image)
             .unwrap()
             .unwrap();
-        let input = RenderInput::capture(world, packet);
+        let origin = world
+            .get_resource::<nara_scene::WorldOriginOffset3d>()
+            .map_or([0.0; 3], |origin| origin.accumulated_offset);
+        let input = RenderInput::capture(world, packet.with_world_origin_offset(origin));
         let (output, report) = self.renderer.render_to_image(world, &input).unwrap();
         let rgba = readback_rgba8(&self.gpu, output.native_texture().unwrap()).unwrap();
         drop(output);

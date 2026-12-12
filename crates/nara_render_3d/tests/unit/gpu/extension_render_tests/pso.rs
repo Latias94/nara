@@ -118,7 +118,7 @@ fn stock_scene_color_manifest_prewarms_the_first_transmissive_draw() {
             .unwrap();
         let pass = renderer
             .passes_mut()
-            .view_pass_mut::<Gpu3dPass>(ViewDimension::ThreeD)
+            .view_pass_mut::<Gpu3dPass>(nara_render_core::ViewPipelineId::RENDER_3D)
             .unwrap();
         assert_eq!(
             pass.gpu.as_ref().unwrap().pipelines.creations.get(),
@@ -231,8 +231,9 @@ fn async_prewarm_failure_is_reported_without_resubmitting_the_group() {
         .unwrap();
     assert_eq!((first.compiled, first.skipped, first.failed), (8, 8, 0));
     ready.set(true);
+    let world = World::new();
     for _ in 0..5 {
-        pass.begin_frame();
+        pass.begin_frame(&world, &[]);
     }
     let settled = pass
         .prewarm_pso_manifest(&gpu, &manifest, &target, |_| Some(&shader))
@@ -418,8 +419,9 @@ fn startup_prewarm_reacts_to_late_residency_once() {
         .plan(wgpu::TextureFormat::Rgba16Float, MsaaSamples::Off);
     let runs = |pass: &Gpu3dPass| pass.startup_prewarm.as_ref().unwrap().runs;
     let creations = |pass: &Gpu3dPass| pass.gpu.as_ref().unwrap().pipelines.creations.get();
+    let world = World::new();
     for _ in 0..3 {
-        pass.begin_frame();
+        pass.begin_frame(&world, &[]);
         pass.prewarm_startup(&gpu).unwrap();
     }
     let fallback_creations = creations(&pass);
@@ -427,13 +429,13 @@ fn startup_prewarm_reacts_to_late_residency_once() {
     assert_eq!(runs(&pass), 1);
 
     resident.store(true, Ordering::Relaxed);
-    pass.begin_frame();
+    pass.begin_frame(&world, &[]);
     pass.prewarm_startup(&gpu).unwrap();
     let warmed_creations = creations(&pass);
     assert!(warmed_creations > fallback_creations);
     assert_eq!(runs(&pass), 2);
     for _ in 0..3 {
-        pass.begin_frame();
+        pass.begin_frame(&world, &[]);
         pass.prewarm_startup(&gpu).unwrap();
     }
     assert_eq!(runs(&pass), 2);
@@ -498,7 +500,7 @@ fn shared_rejected_unlit_candidate_keeps_the_pbr_members_shadow_inputs() {
     }
     let pass = renderer
         .passes_mut()
-        .view_pass_mut::<Gpu3dPass>(ViewDimension::ThreeD)
+        .view_pass_mut::<Gpu3dPass>(nara_render_core::ViewPipelineId::RENDER_3D)
         .unwrap();
     pass.device_data(&gpu).pipelines.test_validation = Some(Box::pin(std::future::ready(Err(
         WgpuRenderError::Validation("candidate failure".into()),
@@ -508,7 +510,7 @@ fn shared_rejected_unlit_candidate_keeps_the_pbr_members_shadow_inputs() {
         .unwrap();
     let pass = renderer
         .passes_mut()
-        .view_pass_mut::<Gpu3dPass>(ViewDimension::ThreeD)
+        .view_pass_mut::<Gpu3dPass>(nara_render_core::ViewPipelineId::RENDER_3D)
         .unwrap();
     for entity in entities {
         assert!(matches!(
@@ -648,7 +650,7 @@ fn pso_manifest_prewarms_stock_and_cooked_materials_for_real_draws() {
             .unwrap();
         let pass = renderer
             .passes_mut()
-            .view_pass_mut::<Gpu3dPass>(ViewDimension::ThreeD)
+            .view_pass_mut::<Gpu3dPass>(nara_render_core::ViewPipelineId::RENDER_3D)
             .unwrap();
         assert!(
             pass.scene
@@ -674,7 +676,7 @@ fn pso_manifest_prewarms_stock_and_cooked_materials_for_real_draws() {
     }
     let after_draws = renderer
         .passes_mut()
-        .view_pass_mut::<Gpu3dPass>(ViewDimension::ThreeD)
+        .view_pass_mut::<Gpu3dPass>(nara_render_core::ViewPipelineId::RENDER_3D)
         .unwrap()
         .prewarm_pso_manifest(&gpu, &manifest, &target, |_| Some(&shader))
         .unwrap();
@@ -848,7 +850,7 @@ fn pso_manifest_candidate_failure_keeps_last_good_shader_and_uniforms() {
             assert_srgb(raster_pixel(&pixels, image.extent(), 16, 16), expected, 3);
             let pass = renderer
                 .passes_mut()
-                .view_pass_mut::<Gpu3dPass>(ViewDimension::ThreeD)
+                .view_pass_mut::<Gpu3dPass>(nara_render_core::ViewPipelineId::RENDER_3D)
                 .unwrap();
             let error = pass.material_pipeline_error(entity);
             assert_eq!(error.is_some(), rejected, "{error:?}");
@@ -900,7 +902,7 @@ fn pso_shares_one_validation_and_custom_bind_group_for_instanced_materials() {
         wait_for_submission(&gpu, report.submission);
         let pass = renderer
             .passes_mut()
-            .view_pass_mut::<Gpu3dPass>(ViewDimension::ThreeD)
+            .view_pass_mut::<Gpu3dPass>(nara_render_core::ViewPipelineId::RENDER_3D)
             .unwrap();
         assert_eq!(
             pass.draws
@@ -992,7 +994,7 @@ fn pso_pending_validation_promotes_the_latest_parameters_on_both_entities() {
         renderer.check_errors().unwrap();
         renderer
             .passes_mut()
-            .view_pass_mut::<Gpu3dPass>(ViewDimension::ThreeD)
+            .view_pass_mut::<Gpu3dPass>(nara_render_core::ViewPipelineId::RENDER_3D)
             .unwrap()
             .gpu
             .as_ref()
@@ -1006,7 +1008,7 @@ fn pso_pending_validation_promotes_the_latest_parameters_on_both_entities() {
     let completion = Rc::clone(&ready);
     let pass = renderer
         .passes_mut()
-        .view_pass_mut::<Gpu3dPass>(ViewDimension::ThreeD)
+        .view_pass_mut::<Gpu3dPass>(nara_render_core::ViewPipelineId::RENDER_3D)
         .unwrap();
     pass.device_data(&gpu).pipelines.test_validation = Some(Box::pin(poll_fn(move |_| {
         if completion.get() {
@@ -1159,7 +1161,7 @@ fn live_material_math_reload_reuses_the_prepared_uniform_without_gpu_buffer_work
         renderer.check_errors().unwrap();
         let pipelines = &renderer
             .passes_mut()
-            .view_pass_mut::<Gpu3dPass>(ViewDimension::ThreeD)
+            .view_pass_mut::<Gpu3dPass>(nara_render_core::ViewPipelineId::RENDER_3D)
             .unwrap()
             .gpu
             .as_ref()
@@ -1298,7 +1300,7 @@ fn pso_candidate_waits_for_bc_array_upload_and_keeps_last_good_on_resource_rejec
         assert_srgb(raster_pixel(&pixels, image.extent(), 16, 16), expected, 2);
         let pass = renderer
             .passes_mut()
-            .view_pass_mut::<Gpu3dPass>(ViewDimension::ThreeD)
+            .view_pass_mut::<Gpu3dPass>(nara_render_core::ViewPipelineId::RENDER_3D)
             .unwrap();
         let error = pass.material_pipeline_error(entity);
         assert_eq!(error.is_some(), rejection, "{error:?}");

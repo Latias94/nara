@@ -18,8 +18,8 @@ use nara_render_3d::{
 };
 use nara_render_core::{
     Extent2d, ExtractedView, ExtractedViews, PostProcessMode, RenderFrameSourceGeneration,
-    RenderImage2d, RenderImagePacket, RenderTarget, RenderViewId, ViewDimension, ViewLoadOp,
-    ViewportRect, build_image_render_frame_packet,
+    RenderImage2d, RenderImagePacket, RenderTarget, RenderViewId, ViewLoadOp, ViewportRect,
+    build_image_render_frame_packet,
     gpu::{
         GpuContext, GpuDeviceRequirements, OffscreenRunner, RenderInput, Renderer, write_rgba8_png,
     },
@@ -124,7 +124,10 @@ impl Fixture {
         let mut renderer = Renderer::new(gpu.clone());
         renderer
             .passes_mut()
-            .register_view_pass(ViewDimension::ThreeD, Gpu3dPass::default())
+            .register_view_pass(
+                nara_render_core::ViewPipelineId::RENDER_3D,
+                Gpu3dPass::default(),
+            )
             .unwrap();
         let extent = Extent2d::new(SIDE, SIDE).unwrap();
         let image = RenderImagePacket::new(RenderImage2d::allocate_handle().unwrap(), extent)

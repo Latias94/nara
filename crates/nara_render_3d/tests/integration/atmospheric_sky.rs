@@ -659,13 +659,12 @@ mod gpu_tests {
     use nara_ecs::{Entity, World};
     use nara_render_3d::{
         Gpu3dPass, Mesh3d, MsaaSamples, ProceduralSky, Projection3d, RenderFeature3d,
-        RenderFeature3dLighting, RenderFeature3dStage, RenderFeature3dView, Skybox,
-        StandardMaterial, geometry,
+        RenderFeature3dLighting, Skybox, StandardMaterial, geometry,
     };
     use nara_render_core::{
         Extent2d, ExtractedView, ExtractedViews, RenderFrameBuilder, RenderFrameSourceGeneration,
         RenderFrameTarget, RenderImage2d, RenderImagePacket, RenderTarget, RenderViewId,
-        ViewDimension, ViewLoadOp, ViewportRect, build_image_render_frame_packet,
+        ViewLoadOp, ViewportRect, build_image_render_frame_packet,
         gpu::{
             GpuContext, GpuDeviceErrors, GpuDeviceRequirements, RenderInput, RenderReport,
             Renderer, WgpuImageOutput, WgpuRenderError, post_process::HdrSettings,
@@ -691,11 +690,19 @@ mod gpu_tests {
     struct SkyProbe(Arc<Mutex<LightingProbe>>);
 
     impl RenderFeature3d for SkyProbe {
-        fn record(
+        fn descriptor(&self) -> nara_render_3d::FeatureDescriptor {
+            nara_render_3d::FeatureDescriptor::new(
+                nara_render_3d::RenderFeature3dStage::AfterOpaque,
+            )
+        }
+
+        fn draw(
             &mut self,
-            view: &RenderFeature3dView<'_>,
+            _frame: &nara_render_3d::ViewFrameContext3d,
             _pass: &mut wgpu::RenderPass<'_>,
+            board: &mut nara_render_3d::ViewBlackboard<'_, '_>,
         ) -> Result<(), WgpuRenderError> {
+            let view = board.attachments();
             assert_eq!(view.color_format, wgpu::TextureFormat::Rgba16Float);
             let mut probe = self.0.lock().unwrap();
             probe.samples.push(view.lighting);
@@ -739,7 +746,7 @@ mod gpu_tests {
             let mut renderer = Renderer::new(gpu.clone());
             renderer
                 .passes_mut()
-                .register_view_pass(ViewDimension::ThreeD, pass)
+                .register_view_pass(nara_render_core::ViewPipelineId::RENDER_3D, pass)
                 .unwrap();
             let extent = Extent2d::new(width, SIDE).unwrap();
             Self {
@@ -928,7 +935,7 @@ mod gpu_tests {
     fn record_sky() -> (Gpu3dPass, Arc<Mutex<LightingProbe>>) {
         let probe = Arc::new(Mutex::new(LightingProbe::default()));
         let mut pass = Gpu3dPass::default();
-        pass.register_feature(RenderFeature3dStage::AfterOpaque, SkyProbe(probe.clone()));
+        pass.register_feature(SkyProbe(probe.clone()));
         (pass, probe)
     }
 

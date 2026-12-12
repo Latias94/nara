@@ -1,4 +1,8 @@
-use std::{collections::BTreeSet, ops::Range, sync::Arc};
+use std::{
+    collections::{BTreeSet, HashMap},
+    ops::Range,
+    sync::Arc,
+};
 
 use nara::{
     asset::{
@@ -8,11 +12,12 @@ use nara::{
     core::{Aabb3d, Affine3A, EntityUuid, Vec3},
     ecs::{Entity, EntityRef, Or, With, World},
     render_core::{
-        ExtractedView, RenderFramePacket, RenderFrameTarget, RenderImage2d, ViewDimension,
+        ExtractedView, RenderFramePacket, RenderFrameTarget, RenderImage2d, RenderViewId,
+        ViewPipelineId,
     },
     render_wgpu::{
-        GraphPass, RenderPassContext, RenderPresentationHook, RenderViewPass, Renderer, ViewGraph,
-        WgpuRenderError, wgpu,
+        RenderPassContext, RenderPresentationHook, RenderViewPass, Renderer, ViewGraph,
+        ViewPassResources, ViewStepId, WgpuRenderError, wgpu,
     },
     render3d::{
         Camera3d, CameraShading3d, Gpu3dPass, LodGroup3d, Material3d, Material3dResourceError,
@@ -203,11 +208,17 @@ impl SceneMeshes {
     }
 }
 
+struct RecordedTargetProbe {
+    target: RenderFrameTarget,
+    view: ExtractedView,
+    rejections: HashMap<Entity, CaptureMissingMaterialReason>,
+}
+
 /// Owns the stock view pass while recording material diagnostics for the capture frame.
 pub struct MaterialProbePass {
     renderer: Box<Gpu3dPass>,
     meshes: Arc<SceneMeshes>,
-    recorded: Option<(RenderFrameTarget, ExtractedView)>,
+    recorded: Vec<RecordedTargetProbe>,
     reports: Vec<(RenderFrameTarget, CaptureMissingMatProbe)>,
 }
 
@@ -217,7 +228,7 @@ impl MaterialProbePass {
         meshes: Arc<SceneMeshes>,
     ) -> Result<(), WgpuRenderError> {
         let passes = renderer.passes_mut();
-        let stock = passes.remove_view_pass(ViewDimension::ThreeD).ok_or(
+        let stock = passes.remove_view_pass(ViewPipelineId::RENDER_3D).ok_or(
             WgpuRenderError::InvalidTarget("missing the 3D mesh renderer"),
         )?;
         let stock: Box<dyn std::any::Any> = stock;
@@ -227,26 +238,43 @@ impl MaterialProbePass {
             )
         })?;
         passes.register_view_pass(
-            ViewDimension::ThreeD,
+            ViewPipelineId::RENDER_3D,
             Self {
                 renderer,
                 meshes,
-                recorded: None,
+                recorded: Vec::new(),
                 reports: Vec::new(),
             },
         )
     }
 
     pub fn finish(&mut self, world: &World) {
-        let Some((target, view)) = self.recorded.take() else {
-            return;
-        };
-        let report = self.meshes.missing_materials(world, &view, |entity| {
-            self.renderer
-                .material_pipeline_error(entity)
-                .map(material_rejection)
-        });
-        self.reports.push((target, report));
+        for probe in self.recorded.drain(..) {
+            let report = self.meshes.missing_materials(world, &probe.view, |entity| {
+                probe.rejections.get(&entity).copied()
+            });
+            if let Some((_, existing)) = self
+                .reports
+                .iter_mut()
+                .find(|(saved, _)| *saved == probe.target)
+            {
+                *existing = report;
+            } else {
+                self.reports.push((probe.target, report));
+            }
+        }
+    }
+
+    fn snapshot_rejections(&self) -> HashMap<Entity, CaptureMissingMaterialReason> {
+        let mut rejections = HashMap::new();
+        for mesh in &self.meshes.meshes {
+            if mesh.custom_material
+                && let Some(error) = self.renderer.material_pipeline_error(mesh.entity)
+            {
+                rejections.insert(mesh.entity, material_rejection(error));
+            }
+        }
+        rejections
     }
 
     pub fn take(&mut self, target: RenderFrameTarget) -> Option<CaptureMissingMatProbe> {
@@ -259,39 +287,38 @@ impl MaterialProbePass {
 }
 
 impl RenderViewPass for MaterialProbePass {
-    fn begin_frame_extraction(
-        &mut self,
-        world: &World,
-        frames: &[&RenderFramePacket],
-        complete: bool,
-    ) {
-        self.renderer
-            .begin_frame_extraction(world, frames, complete);
+    fn on_removed(&mut self) {
+        self.renderer.on_removed();
     }
 
-    fn begin_frame(&mut self) {
-        self.recorded = None;
+    fn begin_frame(&mut self, world: &World, frames: &[&RenderFramePacket]) {
+        self.recorded.clear();
         self.reports.clear();
-        self.renderer.begin_frame();
+        self.renderer.begin_frame(world, frames);
+    }
+
+    fn begin_target(&mut self, target: RenderFrameTarget) {
+        self.renderer.begin_target(target);
     }
 
     fn abort_frame(&mut self) {
-        self.recorded = None;
+        self.recorded.clear();
         self.reports.clear();
         self.renderer.abort_frame();
     }
 
-    fn prepare_with_shared_transients(
+    fn finish_unpresented_target(&mut self, frame: &RenderFramePacket, submitted: bool) {
+        self.renderer.finish_unpresented_target(frame, submitted);
+    }
+
+    fn extract(
         &mut self,
         world: &World,
         frame: &RenderFramePacket,
-        has_consumer: &dyn Fn(&'static str) -> bool,
+        has_consumer: &dyn Fn(RenderViewId, &'static str) -> bool,
     ) {
-        // Recording advances one image target at a time, with one camera per target in shot.
-        // Snapshot the previous view before the stock renderer selects the next view's materials.
         self.finish(world);
-        self.renderer
-            .prepare_with_shared_transients(world, frame, has_consumer);
+        self.renderer.extract(world, frame, has_consumer);
     }
 
     fn frame_image_reads(
@@ -322,11 +349,26 @@ impl RenderViewPass for MaterialProbePass {
         &mut self,
         context: &mut RenderPassContext<'_>,
         view: &ExtractedView,
-        step: u8,
-        pass: GraphPass<'_>,
+        step: ViewStepId,
+        pass: ViewPassResources<'_>,
     ) -> Result<(), WgpuRenderError> {
         self.renderer.record(context, view, step, pass)?;
-        self.recorded = Some((context.frame.target(), *view));
+        let target = context.frame.target();
+        let rejections = self.snapshot_rejections();
+        if let Some(existing) = self
+            .recorded
+            .iter_mut()
+            .find(|probe| probe.target == target)
+        {
+            existing.view = *view;
+            existing.rejections = rejections;
+        } else {
+            self.recorded.push(RecordedTargetProbe {
+                target,
+                view: *view,
+                rejections,
+            });
+        }
         Ok(())
     }
 

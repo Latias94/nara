@@ -9,7 +9,7 @@ use nara_ecs::{Entity, Schedule, World};
 use nara_render_core::{
     Extent2d, ExtractedView, ExtractedViews, PostProcessMode, RenderFrameBuilder,
     RenderFramePacket, RenderFramePacketError, RenderFrameSourceGeneration, RenderImage2d,
-    RenderImagePacket, RenderTarget, RenderViewId, ViewDimension, ViewportRect,
+    RenderImagePacket, RenderTarget, RenderViewId, ViewportRect,
     build_image_render_frame_packet,
     gpu::{
         GpuContext, GraphPass, PostProcessPass, PostProcessStage, RenderInput, RenderPassContext,
@@ -23,7 +23,7 @@ use nara_scene::spatial::{Transform3d, propagate_spatial_3d, register_spatial_3d
 use nara_render_3d::{
     BaseColorRenderImage, Camera3d, CameraShading3d, Gpu3dPass, Mesh3d, MsaaSamples, Outline3d,
     Projection3d, Render3dShared, RenderFeature3d, RenderFeature3dPrepare, RenderFeature3dStage,
-    RenderFeature3dView, StandardMaterial, vfx::Billboard3d,
+    StandardMaterial, vfx::Billboard3d,
 };
 
 use self::common::{ImageReadback, wait_for_submission};
@@ -53,7 +53,7 @@ fn renderer(gpu: &GpuContext, pass: Gpu3dPass) -> Renderer {
     let mut renderer = Renderer::new(gpu.clone());
     renderer
         .passes_mut()
-        .register_view_pass(ViewDimension::ThreeD, pass)
+        .register_view_pass(nara_render_core::ViewPipelineId::RENDER_3D, pass)
         .unwrap();
     renderer
 }
@@ -297,13 +297,14 @@ const SHARED_PROBE: &str = r"
 ";
 
 struct FeatureQuad {
+    stage: RenderFeature3dStage,
     vertices: [[f32; 6]; 6],
     pipeline: Option<(wgpu::TextureFormat, u32, wgpu::RenderPipeline)>,
     buffer: Option<wgpu::Buffer>,
 }
 
 impl FeatureQuad {
-    fn new([left, bottom, right, top]: [f32; 4], depth: f32, color: Vec3) -> Self {
+    fn new(stage: RenderFeature3dStage, [left, bottom, right, top]: [f32; 4], depth: f32, color: Vec3) -> Self {
         let vertices = [
             (left, bottom),
             (right, bottom),
@@ -314,6 +315,7 @@ impl FeatureQuad {
         ]
         .map(|(x, y)| [x, y, depth, color.x, color.y, color.z]);
         Self {
+            stage,
             vertices,
             pipeline: None,
             buffer: None,
@@ -322,11 +324,17 @@ impl FeatureQuad {
 }
 
 impl RenderFeature3d for FeatureQuad {
+    fn descriptor(&self) -> nara_render_3d::FeatureDescriptor {
+        nara_render_3d::FeatureDescriptor::new(self.stage)
+    }
+
     fn prepare(
         &mut self,
-        view: &RenderFeature3dView<'_>,
+        _frame: &nara_render_3d::ViewFrameContext3d,
         gpu: &mut RenderFeature3dPrepare<'_, '_>,
+        board: &mut nara_render_3d::ViewBlackboard<'_, '_>,
     ) -> Result<(), WgpuRenderError> {
+        let view = board.attachments();
         assert_eq!(view.camera_position, Vec3::ZERO);
         assert_eq!(view.viewport, view.view.viewport);
         assert_eq!(view.color_format, wgpu::TextureFormat::Rgba16Float);
@@ -360,10 +368,11 @@ impl RenderFeature3d for FeatureQuad {
         Ok(())
     }
 
-    fn record(
+    fn draw(
         &mut self,
-        _view: &RenderFeature3dView<'_>,
+        _frame: &nara_render_3d::ViewFrameContext3d,
         pass: &mut wgpu::RenderPass<'_>,
+        _board: &mut nara_render_3d::ViewBlackboard<'_, '_>,
     ) -> Result<(), WgpuRenderError> {
         pass.set_pipeline(&self.pipeline.as_ref().unwrap().2);
         pass.set_vertex_buffer(0, self.buffer.take().unwrap().slice(..));

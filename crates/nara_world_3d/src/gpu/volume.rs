@@ -1,7 +1,5 @@
-use std::{
-    collections::{HashMap, VecDeque},
-    sync::Weak,
-};
+use nara_render_core::gpu::GpuAllocationId;
+use std::collections::{HashMap, VecDeque};
 
 use bytemuck::{Pod, Zeroable};
 use nara_core::{Mat4, Vec2, Vec3};
@@ -25,13 +23,13 @@ use super::{
 pub(crate) struct VolumeAtmospheres(HashMap<nara_render_core::RenderViewId, DayNightSample>);
 
 impl VolumeAtmospheres {
-    pub(crate) fn capture(&mut self, world: &World, frame: &RenderFramePacket, enabled: bool) {
+    pub(crate) fn capture(&mut self, world: &World, frames: &[&RenderFramePacket], enabled: bool) {
         self.0.clear();
         if enabled {
             self.0.extend(
-                frame
-                    .views()
+                frames
                     .iter()
+                    .flat_map(|frame| frame.views())
                     .filter(|view| view.dimension() == ViewDimension::ThreeD)
                     .filter_map(|view| {
                         let (_, sky) = atmospheric_sky_for_view(world, view.camera_entity)?;
@@ -138,17 +136,18 @@ impl VolumeView {
     /// Phase at the camera origin in a periodic density field under horizontal world wind.
     pub(crate) fn advected_phase(
         view: &RenderFeature3dView<'_>,
+        wind_field: &nara_render_3d::WindField3d,
         (local_wind, local_elapsed): (Vec2, f64),
         use_world_wind: bool,
         frequency: f64,
         period: f64,
     ) -> Vec2 {
-        let wind = view.wind.params;
+        let wind = wind_field.params;
         let mut offset =
             view.temporal.world_xz_f64(Self::origin(view)) - local_wind.as_dvec2() * local_elapsed;
         if use_world_wind {
             offset -= wind.direction.as_dvec2()
-                * (f64::from(wind.speed) * f64::from(view.wind.time_seconds));
+                * (f64::from(wind.speed) * f64::from(wind_field.time_seconds));
         }
         let phase = offset * frequency;
         Vec2::new(
@@ -171,11 +170,21 @@ impl VolumeWind {
         flow: [0.0; 4],
     };
 
-    pub(crate) fn new(view: &RenderFeature3dView<'_>) -> Self {
-        let wind = view.wind.params;
-        let time = f64::from(view.wind.time_seconds);
+    pub(crate) fn new(
+        view: &RenderFeature3dView<'_>,
+        wind_field: &nara_render_3d::WindField3d,
+    ) -> Self {
+        let wind = wind_field.params;
+        let time = f64::from(wind_field.time_seconds);
         let tile_size = f64::from(wind.noise_scale);
-        let uv = VolumeView::advected_phase(view, (Vec2::ZERO, 0.0), true, tile_size.recip(), 1.0);
+        let uv = VolumeView::advected_phase(
+            view,
+            wind_field,
+            (Vec2::ZERO, 0.0),
+            true,
+            tile_size.recip(),
+            1.0,
+        );
         let phase =
             (time * f64::from(wind.gust_frequency)).rem_euclid(1.0) as f32 * std::f32::consts::TAU;
         // The mean flow already advances the density phase. Bound the local backtrace to a
@@ -226,13 +235,14 @@ pub(crate) struct VolumeInputs<'a> {
     pub(crate) source: &'a wgpu::TextureView,
     pub(crate) sampler: &'a wgpu::Sampler,
     pub(crate) weather: Option<&'a wgpu::TextureView>,
+    pub(crate) wind_field: &'a nara_render_3d::WindField3d,
     /// A repeat sampler for passes whose source sampler is a comparison sampler.
     pub(crate) wind_sampler: Option<&'a wgpu::Sampler>,
 }
 
 struct VolumeBindings {
     textures: [wgpu::TextureView; 8],
-    residency: [Option<Weak<()>>; 8],
+    residency: [Option<GpuAllocationId>; 8],
     raymarch: wgpu::BindGroup,
     resolve: Option<wgpu::BindGroup>,
     composite: wgpu::BindGroup,
@@ -246,6 +256,7 @@ pub(crate) struct VolumePass {
     resolve_layout: wgpu::BindGroupLayout,
     raymarch: wgpu::ComputePipeline,
     resolve: wgpu::ComputePipeline,
+    workgroups: [[u32; 3]; 2],
     composite: SurfacePipeline,
     uniform: wgpu::Buffer,
     dummy_geometry: wgpu::TextureView,
@@ -259,7 +270,7 @@ impl VolumePass {
         label: &'static str,
         shader: wgpu::ShaderModule,
         blend: wgpu::BlendState,
-        slots: [&'static str; 2],
+        (slots, workgroups): ([&'static str; 2], [[u32; 3]; 2]),
         raymarch_inputs: &[wgpu::BindGroupLayoutEntry],
     ) -> Self {
         let device = gpu.device();
@@ -350,6 +361,7 @@ impl VolumePass {
             resolve_layout,
             raymarch,
             resolve,
+            workgroups,
             composite: SurfacePipeline::with_blend(
                 device,
                 label,
@@ -381,7 +393,7 @@ impl VolumePass {
                     .residency
                     .iter()
                     .flatten()
-                    .all(|token| token.strong_count() != 0)
+                    .all(|token| token.is_live())
         });
     }
 
@@ -398,11 +410,11 @@ impl VolumePass {
         ))?;
         let raw_residency = gpu.scratch_residency();
         let descriptor = volume_descriptor(input.extent);
-        let mut acquire = |slot| match gpu.acquire_persistent_texture(
+        let mut acquire = |slot, reset| match gpu.acquire_persistent_texture(
             view.view.id,
             slot,
             descriptor,
-            view.temporal.history_reset,
+            reset,
         ) {
             Ok(pair) => Ok(Some((
                 pair.current.clone(),
@@ -414,9 +426,9 @@ impl VolumePass {
             Err(WgpuRenderError::TargetsBusy) => Ok(None),
             Err(error) => Err(error),
         };
-        let color_pair = acquire(self.history_slot)?;
+        let color_pair = acquire(self.history_slot, view.temporal.reset_lighting)?;
         let geometry_pair = if color_pair.is_some() {
-            acquire(self.geometry_slot)?
+            acquire(self.geometry_slot, view.temporal.reset_geometry)?
         } else {
             None
         };
@@ -444,12 +456,12 @@ impl VolumePass {
                 prev_geometry,
                 Some(geometry_token),
                 prev_geometry_token,
-                color_valid && geo_valid && !view.temporal.history_reset,
+                color_valid && geo_valid && !view.temporal.reset_lighting,
             ),
             _ => (
                 raw.clone(),
                 None,
-                raw_residency.clone(),
+                raw_residency,
                 None,
                 self.dummy_geometry.clone(),
                 None,
@@ -466,17 +478,17 @@ impl VolumePass {
             previous.as_ref().unwrap_or(raw),
             &geometry,
             prev_geometry.as_ref().unwrap_or(&geometry),
-            view.wind.noise,
+            &input.wind_field.noise,
         ];
         let residency = [
-            view.opaque_depth_residency.clone(),
-            view.shadow_cascades_residency.clone(),
+            view.opaque_depth_residency,
+            view.shadow_cascades_residency,
             raw_residency,
             current_token,
             previous_token,
             geometry_token,
             prev_geometry_token,
-            Some(view.wind.noise_residency.clone()),
+            Some(input.wind_field.noise_residency),
         ];
         self.prune_bindings(true);
         let bindings = self
@@ -489,7 +501,7 @@ impl VolumePass {
                         .iter()
                         .zip(&residency)
                         .all(|(a, b)| match (a, b) {
-                            (Some(a), Some(b)) => a.ptr_eq(b),
+                            (Some(a), Some(b)) => a == b,
                             (None, None) => true,
                             _ => false,
                         })
@@ -511,7 +523,7 @@ impl VolumePass {
                     texture_entry(4, input.source),
                     sampler_entry(5, input.sampler),
                     texture_entry(6, &geometry),
-                    texture_entry(12, view.wind.noise),
+                    texture_entry(12, &input.wind_field.noise),
                 ];
                 if let Some(weather) = input.weather {
                     raymarch.push(texture_entry(11, weather));
@@ -552,22 +564,23 @@ impl VolumePass {
         copy_uniform(gpu, self.label, &self.uniform, &uniform(history_valid))?;
         let dispatch = |gpu: &mut RenderFeature3dPrepare<'_, '_>,
                         pipeline: &wgpu::ComputePipeline,
-                        group: &wgpu::BindGroup| {
+                        group: &wgpu::BindGroup,
+                        workgroup| {
             let mut pass = gpu.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some(self.label),
                 timestamp_writes: None,
             });
             pass.set_pipeline(pipeline);
             pass.set_bind_group(0, group, &[]);
-            pass.dispatch_workgroups(
-                input.extent.width.div_ceil(8),
-                input.extent.height.div_ceil(8),
-                1,
+            let [x, y, z] = crate::shader::builtin::dispatch::dispatch_workgroups_2d(
+                [input.extent.width, input.extent.height],
+                workgroup,
             );
+            pass.dispatch_workgroups(x, y, z);
         };
-        dispatch(gpu, &self.raymarch, &bindings.raymarch);
+        dispatch(gpu, &self.raymarch, &bindings.raymarch, self.workgroups[0]);
         if let Some(resolve_group) = &bindings.resolve {
-            dispatch(gpu, &self.resolve, resolve_group);
+            dispatch(gpu, &self.resolve, resolve_group, self.workgroups[1]);
         }
         const MAX_BINDINGS: usize = 64;
         if self.bindings.len() == MAX_BINDINGS {

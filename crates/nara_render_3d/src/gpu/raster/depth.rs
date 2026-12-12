@@ -12,9 +12,13 @@ impl DeviceData {
         &mut self,
         context: &mut RenderPassContext<'_>,
         record: ViewRecord<'_>,
-        graph: GraphPass<'_>,
+        graph: ViewPassResources<'_>,
         phase: DepthPhase<'_>,
-        features: Option<(FeatureViewBase<'_>, &mut [FeatureSlice<'_>])>,
+        features: Option<(
+            FeatureViewBase<'_>,
+            &mut [FeatureSlice<'_>],
+            &mut ViewMetadata,
+        )>,
     ) -> Result<(), WgpuRenderError> {
         let batches = record.batches.opaque();
         let recovery = matches!(phase, DepthPhase::Recovery);
@@ -23,7 +27,13 @@ impl DeviceData {
             DepthPhase::Main(clear) => clear,
             _ => None,
         };
-        let depth = graph.write(0)?.target;
+        let depth = graph
+            .write(if matches!(phase, DepthPhase::DecalExclusions) {
+                super::texture::DECAL_EXCLUSIONS
+            } else {
+                super::texture::DEPTH
+            })?
+            .target;
         self.prepare_commands(
             context,
             record,
@@ -36,26 +46,28 @@ impl DeviceData {
             recovery,
         )?;
         let views = self.depth_view_groups(context.device, record)?;
-        let mut features = features.map(|(base, features)| {
+        let mut features = features.map(|(base, features, metadata)| {
             let view = base.build(context.target.format, None, None, None);
-            (base.active_cascades.is_some(), view, features)
+            (base.active_cascades.is_some(), view, features, metadata)
         });
-        if let Some((has_csm, view, features)) = &mut features {
+        if let Some((has_csm, view, features, metadata)) = &mut features {
             let mut gpu = RenderFeature3dPrepare {
                 context,
                 scratch: None,
-                shared: view.shared,
                 scene_lighting_layout: None,
             };
             for feature in features
                 .iter_mut()
                 .flat_map(|stage| stage.iter_mut())
                 .filter(|f| {
-                    f.participates_in_depth_prepass()
+                    f.descriptor()
+                        .flags
+                        .contains(crate::FeatureFlags::DEPTH_PREPASS)
                         && schedule::feature_active(f.as_ref(), view.view, *has_csm)
                 })
             {
-                feature.prepare_depth_prepass(view, &mut gpu)?;
+                let mut board = ViewBlackboard::new(metadata, graph, view, feature.descriptor());
+                feature.prepare_depth_prepass(view.frame, &mut gpu, &mut board)?;
             }
         }
         let load = if clear.is_some() || recovery {
@@ -103,17 +115,20 @@ impl DeviceData {
                 draws += command.draw_batch(&mut pass, record, batch, recovery);
             }
         }
-        if let Some((has_csm, view, features)) = features {
+        if let Some((has_csm, view, features, metadata)) = features {
             for feature in features
                 .iter_mut()
                 .flat_map(|stage| stage.iter_mut())
                 .filter(|f| {
-                    f.participates_in_depth_prepass()
+                    f.descriptor()
+                        .flags
+                        .contains(crate::FeatureFlags::DEPTH_PREPASS)
                         && schedule::feature_active(f.as_ref(), view.view, has_csm)
                 })
             {
                 set_viewport(&mut pass, view.viewport);
-                feature.record_depth_prepass(&view, &mut pass)?;
+                let mut board = ViewBlackboard::new(metadata, graph, &view, feature.descriptor());
+                feature.depth_prepass(view.frame, &mut pass, &mut board)?;
             }
         }
         drop(pass);
@@ -126,7 +141,7 @@ impl DeviceData {
         &mut self,
         context: &mut RenderPassContext<'_>,
         record: ViewRecord<'_>,
-        graph: GraphPass<'_>,
+        graph: ViewPassResources<'_>,
         first: bool,
     ) -> Result<(), WgpuRenderError> {
         let batches = &record.batches.outlines;
@@ -138,7 +153,7 @@ impl DeviceData {
         let attachments =
             ColorAttachments::new(graph, record.samples == MsaaSamples::X4, load, false)?;
         let scene_color = graph
-            .read(1 + usize::from(!first))
+            .read(super::texture::OPAQUE_COLOR)
             .ok()
             .map(|resource| resource.target.view);
         self.prepare_commands(

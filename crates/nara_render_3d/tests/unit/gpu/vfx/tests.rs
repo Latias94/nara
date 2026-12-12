@@ -13,8 +13,8 @@ use nara_core::{Color, Mat4, Quat, Vec2, Vec3};
 use nara_ecs::{Entity, World};
 use nara_render_core::{
     Extent2d, ExtractedView, ExtractedViews, RenderFrameSourceGeneration, RenderFrameTarget,
-    RenderImage2d, RenderImagePacket, RenderTarget, RenderViewId, ViewDimension, ViewLoadOp,
-    ViewportRect, build_image_render_frame_packet,
+    RenderImage2d, RenderImagePacket, RenderTarget, RenderViewId, ViewLoadOp, ViewportRect,
+    build_image_render_frame_packet,
     gpu::{GpuContext, RenderInput, Renderer, post_process::HdrSettings},
 };
 use nara_render_data::RenderLayers;
@@ -60,7 +60,10 @@ fn vfx_uses_matching_depth_samples_and_sorts_with_translucent_meshes() {
     let mut renderer = Renderer::new(gpu.clone());
     renderer
         .passes_mut()
-        .register_view_pass(ViewDimension::ThreeD, Gpu3dPass::default())
+        .register_view_pass(
+            nara_render_core::ViewPipelineId::RENDER_3D,
+            Gpu3dPass::default(),
+        )
         .unwrap();
     let extent = Extent2d::new(64, 32).unwrap();
     let viewport = ViewportRect::new(8, 4, 48, 24).unwrap();
@@ -203,7 +206,10 @@ fn layered_vfx_composites_additive_batches_and_renders_rotated_meshes_and_flipbo
     let mut renderer = Renderer::new(gpu.clone());
     renderer
         .passes_mut()
-        .register_view_pass(ViewDimension::ThreeD, Gpu3dPass::default())
+        .register_view_pass(
+            nara_render_core::ViewPipelineId::RENDER_3D,
+            Gpu3dPass::default(),
+        )
         .unwrap();
     let extent = Extent2d::new(128, 32).unwrap();
     let image = RenderImagePacket::new(RenderImage2d::allocate_handle().unwrap(), extent).unwrap();

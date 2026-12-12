@@ -9,10 +9,13 @@ use std::collections::HashMap;
 
 use bytemuck::{Pod, Zeroable};
 use nara_app::VirtualTime;
+use nara_asset::Handle;
 use nara_core::{Mat3, Mat4, Vec2, Vec3};
 use nara_ecs::{Entity, World, bevy_ecs::world::WorldId};
 use nara_render_3d::{RenderFeature3d, RenderFeature3dPrepare, RenderFeature3dView};
-use nara_render_core::{ExtractedView, RenderFramePacket, RenderTarget, gpu::WgpuRenderError};
+use nara_render_core::{
+    ExtractedView, RenderFramePacket, RenderImage2d, RenderTarget, gpu::WgpuRenderError,
+};
 use nara_render_data::world3d::{Gerstner, ocean_time, wave_speed};
 use nara_scene::WorldOriginOffset3d;
 
@@ -138,7 +141,7 @@ pub struct WaterFeature3d {
     extraction: SurfaceExtraction<Water3d>,
     foam_pose_path: FoamPosePath,
     foam_poses: Vec<FoamPose>,
-    reflections: HashMap<Entity, PlanarReflection>,
+    reflections: HashMap<Entity, (Handle<RenderImage2d>, PlanarReflection)>,
     elapsed: f64,
     interactors: Vec<WorldInteractorSample>,
     gpu: Option<WaterGpu>,
@@ -171,8 +174,17 @@ impl WaterFeature3d {
 }
 
 impl RenderFeature3d for WaterFeature3d {
-    fn shared_texture_inputs(&self) -> &'static [&'static str] {
-        &[nara_render_3d::CLOUD_SHADOW_LABEL]
+    fn descriptor(&self) -> nara_render_3d::FeatureDescriptor {
+        nara_render_3d::FeatureDescriptor {
+            flags: nara_render_3d::FeatureFlags::SCENE_COLOR
+                | nara_render_3d::FeatureFlags::OPAQUE_DEPTH
+                | nara_render_3d::FeatureFlags::SCENE_LIGHTING
+                | nara_render_3d::FeatureFlags::SHADOW_CASCADES,
+            shared_reads: &[crate::CLOUD_LIGHT_MASK],
+            ..nara_render_3d::FeatureDescriptor::new(
+                nara_render_3d::RenderFeature3dStage::BeforeTransparent,
+            )
+        }
     }
 
     fn is_active_for_view(&self, view: &ExtractedView) -> bool {
@@ -187,21 +199,6 @@ impl RenderFeature3d for WaterFeature3d {
             })
     }
 
-    fn needs_shadow_cascades(&self) -> bool {
-        true
-    }
-
-    fn needs_scene_lighting(&self) -> bool {
-        true
-    }
-
-    fn needs_scene_color(&self) -> bool {
-        true
-    }
-    fn needs_opaque_depth(&self) -> bool {
-        true
-    }
-
     fn finish_frame_extraction(&mut self, _submitted: bool) {
         self.draws.clear();
         if let Some(gpu) = &mut self.gpu {
@@ -209,8 +206,8 @@ impl RenderFeature3d for WaterFeature3d {
         }
     }
 
-    fn extract(&mut self, world: &World, frame: &RenderFramePacket) {
-        self.extraction.capture(world, frame);
+    fn extract(&mut self, world: &World, frames: &[&RenderFramePacket]) {
+        self.extraction.capture(world, frames);
         let origin = world
             .get_resource::<WorldOriginOffset3d>()
             .copied()
@@ -222,7 +219,10 @@ impl RenderFeature3d for WaterFeature3d {
                 .iter()
                 .map(|surface| self.foam_pose_path.capture(world, surface, origin)),
         );
-        self.elapsed = water_elapsed(world, frame);
+        self.elapsed = water_elapsed_from_time(
+            world,
+            frames.first().and_then(|frame| frame.captured_time()),
+        );
         self.draws.clear();
         self.interactors.clear();
         if !self.extraction.surfaces.is_empty() {
@@ -230,7 +230,7 @@ impl RenderFeature3d for WaterFeature3d {
         }
         if let Some(gpu) = &mut self.gpu {
             if self.world_id == Some(world.id()) {
-                gpu.retain_oceans(world, frame);
+                gpu.retain_oceans(world, frames.first().copied());
             } else {
                 gpu.bindings.clear();
                 gpu.oceans.clear();
@@ -244,14 +244,12 @@ impl RenderFeature3d for WaterFeature3d {
             for surface in &self.extraction.surfaces {
                 if let Some(&WaterPlanarReflection(handle)) =
                     world.get::<WaterPlanarReflection>(surface.entity)
-                    && RenderTarget::Image(handle) != frame.logical_target()
-                    && RenderTarget::Image(handle) != frame.target().logical_id()
                     && let Some(reflection) = reflections.0.get(&handle)
                     && reflection_is_live(&reflection.output)
                 {
                     self.reflections
                         .entry(surface.entity)
-                        .or_insert_with(|| reflection.clone());
+                        .or_insert_with(|| (handle, reflection.clone()));
                 }
             }
         }
@@ -259,9 +257,14 @@ impl RenderFeature3d for WaterFeature3d {
 
     fn prepare(
         &mut self,
-        view: &RenderFeature3dView<'_>,
+        _frame: &nara_render_3d::ViewFrameContext3d,
         gpu: &mut RenderFeature3dPrepare<'_, '_>,
+        board: &mut nara_render_3d::ViewBlackboard<'_, '_>,
     ) -> Result<(), WgpuRenderError> {
+        let view = board.attachments();
+        let wind = board
+            .get::<nara_render_3d::WindField3d>()
+            .expect("wind field published for the view");
         self.pipeline = None;
         self.draws.clear();
         self.lighting = None;
@@ -271,8 +274,10 @@ impl RenderFeature3d for WaterFeature3d {
         };
         let origin = view.raster_origin();
         let world_normal_to_view = padded_mat3(view_normal_matrix(view));
-        let (cloud_shadow_bounds, cloud_shadow_direction) =
-            view.cloud_shadow.map_or(([0.0; 4], [0.0; 4]), |mut cloud| {
+        let (cloud_shadow_bounds, cloud_shadow_direction) = board
+            .get::<nara_render_3d::ProjectedLightMask>()
+            .copied()
+            .map_or(([0.0; 4], [0.0; 4]), |mut cloud| {
                 cloud.origin_xz -= Vec2::new(origin.x, origin.z);
                 (
                     cloud.uniform(),
@@ -290,6 +295,7 @@ impl RenderFeature3d for WaterFeature3d {
         let height = view.attachment_extent.height as f32;
         let seconds = (f64::from(view.temporal.time_seconds) % 2048.0) as f32;
         let delta = view.temporal.delta_seconds.clamp(0.0, 3_600.0);
+        let packet = gpu.frame_packet();
         for (surface, &foam_pose) in self.extraction.surfaces.iter().zip(&self.foam_poses) {
             let water = surface.component;
             if !mask.intersects(water.render_layers) || !water.has_surface() {
@@ -298,8 +304,13 @@ impl RenderFeature3d for WaterFeature3d {
             let reflection = self
                 .reflections
                 .get(&surface.entity)
-                .filter(|reflection| &reflection.device == gpu.device())
-                .and_then(|reflection| {
+                .filter(|(handle, reflection)| {
+                    let source = RenderTarget::Image(*handle);
+                    source != packet.logical_target()
+                        && source != packet.target().logical_id()
+                        && &reflection.device == gpu.device()
+                })
+                .and_then(|(_, reflection)| {
                     Some((reflection.output.native_view()?, reflection.exposure))
                 });
             let grid = GridKey::new(water);
@@ -318,8 +329,8 @@ impl RenderFeature3d for WaterFeature3d {
                 WaterWaveModel::Gerstner => None,
                 WaterWaveModel::FftSpectrum(config) => {
                     let config = config.sanitized();
-                    Some(if water.use_world_wind && view.wind.authored {
-                        config.with_world_wind(view.wind.params, surface.local_from_world)
+                    Some(if water.use_world_wind && wind.authored {
+                        config.with_world_wind(wind.params, surface.local_from_world)
                     } else {
                         config
                     })
@@ -330,9 +341,9 @@ impl RenderFeature3d for WaterFeature3d {
             });
             let drift = if let Some(config) = spectrum {
                 config.wind_direction * config.wind_speed
-            } else if water.use_world_wind && view.wind.authored {
+            } else if water.use_world_wind && wind.authored {
                 let wind = OceanSpectrumConfig::default()
-                    .with_world_wind(view.wind.params, surface.local_from_world);
+                    .with_world_wind(wind.params, surface.local_from_world);
                 wind.wind_direction * wind.wind_speed
             } else {
                 Vec2::ZERO
@@ -520,7 +531,7 @@ impl RenderFeature3d for WaterFeature3d {
             gpu,
             (view.view.id, mask),
             &mut self.pending,
-            view.temporal.history_reset,
+            view.temporal.reset_geometry,
         )?;
         let limits = gpu.device().limits();
         let layout = WaterUploadLayout::new(&limits);
@@ -542,13 +553,13 @@ impl RenderFeature3d for WaterFeature3d {
             layout.pack(draw, bytes);
         }
         let (source, parameters) = state.upload_parameters(gpu, &self.bytes)?;
-        self.lighting = Some(state.lighting.prepare(gpu, view)?);
+        self.lighting = Some(state.lighting.prepare(gpu, view, board)?);
         state.bindings.retain(|entry| {
             entry
                 .residency
                 .iter()
                 .flatten()
-                .all(|token| token.strong_count() != 0)
+                .all(|token| token.is_live())
         });
         self.pipeline = Some(state.pipeline(gpu.device(), view));
         for (ordinal, draw) in self.pending.drain(..).enumerate() {
@@ -578,10 +589,10 @@ impl RenderFeature3d for WaterFeature3d {
                 targets.previous.clone(),
             ];
             let residency = [
-                view.opaque_scene_color_residency.clone(),
-                view.opaque_depth_residency.clone(),
-                targets.writable.then(|| targets.current_residency.clone()),
-                targets.previous_residency.clone(),
+                view.opaque_scene_color_residency,
+                view.opaque_depth_residency,
+                targets.writable.then_some(targets.current_residency),
+                targets.previous_residency,
             ];
             let binding = state
                 .bindings
@@ -619,11 +630,13 @@ impl RenderFeature3d for WaterFeature3d {
         Ok(())
     }
 
-    fn record(
+    fn draw(
         &mut self,
-        view: &RenderFeature3dView<'_>,
+        _frame: &nara_render_3d::ViewFrameContext3d,
         pass: &mut wgpu::RenderPass<'_>,
+        board: &mut nara_render_3d::ViewBlackboard<'_, '_>,
     ) -> Result<(), WgpuRenderError> {
+        let view = board.attachments();
         if let Some(pipeline) = &self.pipeline {
             let scene_lighting =
                 view.scene_lighting_group
@@ -660,10 +673,6 @@ impl RenderFeature3d for WaterFeature3d {
 /// Returns the fixed-step interpolated clock so rendered water waves remain phase-locked with
 /// fixed-step buoyancy even when `DiscardExcess` drops catch-up steps during frame hitches.
 /// Falls back to virtual time only when the fixed clock has not been driven (headless render tests).
-fn water_elapsed(world: &World, frame: &RenderFramePacket) -> f64 {
-    water_elapsed_from_time(world, frame.captured_time())
-}
-
 fn water_elapsed_from_time(
     world: &World,
     captured: Option<nara_render_core::CapturedRenderTime>,

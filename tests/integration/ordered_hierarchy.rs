@@ -538,7 +538,7 @@ fn world_ui_uses_reverse_z_depth_beneath_the_screen_hud() {
     use nara::{
         asset::model::{Material3dAsset, Material3dDescriptor},
         core::{Mat4, Ray3d, Vec2, Vec3},
-        render_core::{ViewDimension, gpu::post_process::HdrSettings},
+        render_core::{ViewPipelineId, gpu::post_process::HdrSettings},
         render3d::{
             Camera3d, Gpu3dPass, Mesh3d, MsaaSamples, Projection3d, StandardMaterial, geometry,
         },
@@ -599,7 +599,7 @@ fn world_ui_uses_reverse_z_depth_beneath_the_screen_hud() {
     let mut renderer = Renderer::new(context.clone());
     renderer
         .passes_mut()
-        .register_view_pass(ViewDimension::ThreeD, Gpu3dPass::default())
+        .register_view_pass(ViewPipelineId::RENDER_3D, Gpu3dPass::default())
         .unwrap();
     let mut ui = Ui::default();
     ui.install_overlays(renderer.passes_mut()).unwrap();

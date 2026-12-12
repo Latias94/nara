@@ -4,7 +4,7 @@ use nara_core::{Mat4, Vec2, Vec3, Vec4};
 use nara_render_core::{
     RenderFrameSourceGeneration, ViewMapping3d, build_image_render_frame_packet,
     gpu::{
-        PostProcessPass, PostProcessStage, PostProcessViewScope, View3dMetadata,
+        PostProcessPass, PostProcessStage, PostProcessViewScope, ViewFrameContext3d,
         ViewTemporalContext, begin_color_pass, begin_raster_pass, depth_attachment,
         post_process::{DEPTH_LABEL, NORMAL_LABEL},
     },
@@ -37,16 +37,33 @@ impl RenderViewPass for SceneAttachments {
     fn plan(&self, graph: &mut ViewGraph<'_>, _: &ExtractedView) -> Result<(), WgpuRenderError> {
         if graph.view_index() == 0 {
             let color = graph.next_version(graph.scene_color());
-            graph.add_pass(PassId("test.scene_color"), 2, &[], &[color]);
+            graph.add_pass(
+                PassId("test.scene_color"),
+                nara_render_core::gpu::ViewStepId::new("scene_color"),
+                &[],
+                &[color],
+            );
             graph.set_scene_color(color);
         }
         for (step, label, format) in [
-            (0, DEPTH_LABEL, wgpu::TextureFormat::Depth32Float),
-            (1, NORMAL_LABEL, wgpu::TextureFormat::Rgba16Float),
+            (
+                nara_render_core::gpu::ViewStepId::new(DEPTH_LABEL),
+                DEPTH_LABEL,
+                wgpu::TextureFormat::Depth32Float,
+            ),
+            (
+                nara_render_core::gpu::ViewStepId::new(NORMAL_LABEL),
+                NORMAL_LABEL,
+                wgpu::TextureFormat::Rgba16Float,
+            ),
         ] {
             if graph.has_shared_transient_consumer(label) {
                 let descriptor = PooledTextureDescriptor::target(graph.extent(), format);
-                let (texture, first) = graph.shared_transient(label, descriptor)?;
+                let (texture, first) = graph.shared_transient(
+                    label,
+                    nara_render_core::gpu::GraphResourceKey::new("test", label),
+                    descriptor,
+                )?;
                 let texture = if first {
                     texture
                 } else {
@@ -62,11 +79,23 @@ impl RenderViewPass for SceneAttachments {
         &mut self,
         context: &mut RenderPassContext<'_>,
         view: &ExtractedView,
-        step: u8,
-        pass: GraphPass<'_>,
+        step: nara_render_core::gpu::ViewStepId,
+        pass: nara_render_core::gpu::ViewPassResources<'_>,
     ) -> Result<(), WgpuRenderError> {
-        let target = pass.write(0)?.target;
-        if step == 2 {
+        let binding = if step == nara_render_core::gpu::ViewStepId::new("scene_color") {
+            nara_render_core::gpu::GraphResourceKey::SCENE_COLOR
+        } else {
+            nara_render_core::gpu::GraphResourceKey::new(
+                "test",
+                if step == nara_render_core::gpu::ViewStepId::new(DEPTH_LABEL) {
+                    DEPTH_LABEL
+                } else {
+                    NORMAL_LABEL
+                },
+            )
+        };
+        let target = pass.write(binding)?.target;
+        if step == nara_render_core::gpu::ViewStepId::new("scene_color") {
             begin_color_pass(
                 context.encoder,
                 target.view,
@@ -76,10 +105,10 @@ impl RenderViewPass for SceneAttachments {
             return Ok(());
         }
         let offset = 0.125 * view.order as f32;
-        if step == 0 {
-            context.publish_view_3d_metadata(
+        if step == nara_render_core::gpu::ViewStepId::new(DEPTH_LABEL) {
+            context.publish_view_frame_context_3d(
                 view.id,
-                View3dMetadata {
+                ViewFrameContext3d {
                     view_proj: Mat4::from_translation(Vec3::NEG_Z * 0.125),
                     inv_view_proj: Mat4::from_translation(Vec3::Z * 0.125),
                     projection: Mat4::IDENTITY,
@@ -105,7 +134,8 @@ impl RenderViewPass for SceneAttachments {
                         time_seconds: 0.125 + offset,
                         delta_seconds: 0.0,
                         frame_index: 0,
-                        history_reset: true,
+                        reset_geometry: true,
+                        reset_lighting: true,
                         target: view.target,
                         submission_sequence: 1,
                     },
@@ -180,7 +210,10 @@ fn custom_post_process_binds_3d_depth_normals_and_distinct_view_uniforms() {
     );
     let passes = renderer.passes_mut();
     passes
-        .register_view_pass(ViewDimension::ThreeD, SceneAttachments)
+        .register_view_pass(
+            nara_render_core::ViewPipelineId::RENDER_3D,
+            SceneAttachments,
+        )
         .unwrap();
     passes
         .register_post_process(EFFECT, PostProcessStage::AfterView, effect)

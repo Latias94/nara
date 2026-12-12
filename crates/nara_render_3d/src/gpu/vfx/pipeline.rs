@@ -1,3 +1,4 @@
+use nara_render_core::gpu::mesh_asset::Vertex;
 use std::mem::size_of;
 
 use crate::shader::builtin::{PBR_VFX, PBR_VFX_MSAA};
@@ -10,10 +11,7 @@ use super::blend_state;
 use crate::vfx::VfxBlendMode;
 
 use super::{
-    super::{
-        mesh::Vertex,
-        pipeline::{DEPTH_FORMAT, RasterPipeline, depth_state},
-    },
+    super::pipeline::{DEPTH_FORMAT, RasterPipeline, depth_state},
     geometry::{Instance, ViewUniform},
 };
 

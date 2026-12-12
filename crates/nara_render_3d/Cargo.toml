@@ -7,6 +7,7 @@ license.workspace = true
 links = "nara_render_3d_shaders"
 
 [dependencies]
+bitflags = { version = "2", optional = true }
 nara_animation = { workspace = true, features = ["runtime"], optional = true }
 bytemuck = { workspace = true, optional = true }
 blake3 = { workspace = true, optional = true }
@@ -35,7 +36,7 @@ runtime = [
     "nara_render_core/runtime",
 ]
 wgpu = [
-    "runtime", "dep:blake3", "dep:bytemuck", "dep:naga", "dep:nara_animation", "dep:nara_pbr_shader",
+    "runtime", "dep:bitflags", "dep:blake3", "dep:bytemuck", "dep:naga", "dep:nara_animation", "dep:nara_pbr_shader",
     "dep:nara_shader_build", "dep:wesl", "dep:wgpu", "dep:js-sys", "dep:wasm-bindgen",
     "nara_app/diagnostics", "nara_asset/cooked", "nara_render_core/wgpu", "nara_render_core/image-runtime",
 ]
@@ -46,6 +47,7 @@ shader-wesl = ["nara_pbr_shader?/shader-wesl"]
 nara_gameplay_3d = { workspace = true, features = ["interaction", "physics"] }
 nara_input.workspace = true
 nara_physics3d.workspace = true
+nara_post_process_3d.workspace = true
 nara_shader_build.workspace = true
 
 [build-dependencies]

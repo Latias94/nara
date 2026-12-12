@@ -37,7 +37,9 @@ pub use nara_physics3d as physics3d;
 #[cfg(any(feature = "runtime-2d", feature = "material-authoring"))]
 pub use nara_render_2d as render2d;
 #[cfg(feature = "render-3d")]
-pub use nara_render_3d as render3d;
+pub mod render3d;
+#[cfg(feature = "render-3d")]
+pub use nara_post_process_3d as post_process3d;
 #[cfg(any(
     feature = "material-authoring",
     feature = "runtime-2d",
@@ -172,6 +174,8 @@ pub use plugins::{DefaultPlugins, MinimalPlugins};
 pub mod prelude {
     #[cfg(feature = "debug-draw")]
     pub use crate::debug_draw::{self, DebugDraw2d, DebugDraw3d, DebugDrawPlugin};
+    #[cfg(feature = "render-3d")]
+    pub use crate::render3d::prelude::*;
     pub use crate::{DefaultPlugins, MinimalPlugins};
     #[cfg(any(feature = "scene-cooked", feature = "gameplay-3d"))]
     pub use nara_animation::{
@@ -234,8 +238,6 @@ pub mod prelude {
     pub use nara_reflect::{RegisterSchema, Schema, SchemaValue, prelude::*};
     #[cfg(feature = "runtime-2d")]
     pub use nara_render_2d::prelude::*;
-    #[cfg(feature = "render-3d")]
-    pub use nara_render_3d::prelude::*;
     #[cfg(any(
         feature = "runtime-2d",
         feature = "render-3d",

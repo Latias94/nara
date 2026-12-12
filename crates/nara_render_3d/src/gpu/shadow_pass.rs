@@ -1,8 +1,9 @@
 use std::ops::Range;
 
+use super::schedule::texture;
 use crate::{RenderFeature3dPrepare, RenderFeature3dShadowCasterView};
 use nara_core::Aabb3d;
-use nara_render_core::gpu::{GraphPass, RenderPassContext, WgpuRenderError};
+use nara_render_core::gpu::{RenderPassContext, ViewPassResources, WgpuRenderError};
 
 use super::{
     DeviceData, DrawCommand, DrawPass, FeatureSlice, FeatureViewBase, ViewRecord, begin_depth_pass,
@@ -15,11 +16,15 @@ impl DeviceData {
         &mut self,
         context: &mut RenderPassContext<'_>,
         record: ViewRecord<'_>,
-        graph: GraphPass<'_>,
+        graph: ViewPassResources<'_>,
         feature_base: FeatureViewBase<'_>,
         features: &mut [FeatureSlice<'_>],
+        metadata: &mut crate::ViewMetadata,
     ) -> Result<(), WgpuRenderError> {
-        let texture = graph.write(0)?.texture.ok_or(WgpuRenderError::DeviceLost)?;
+        let texture = graph
+            .write(texture::CSM)?
+            .texture
+            .ok_or(WgpuRenderError::DeviceLost)?;
         let cameras = record.data.cascades(record.view.id);
         self.prepare_shadow_commands(context, record, cameras)?;
         let views = self.shadow_view_groups(context.device, record)?;
@@ -49,15 +54,25 @@ impl DeviceData {
             let mut gpu = RenderFeature3dPrepare {
                 context,
                 scratch: None,
-                shared: &[],
                 scene_lighting_layout: None,
             };
             for feature in features
                 .iter_mut()
                 .flat_map(|stage| stage.iter_mut())
-                .filter(|f| f.casts_shadows() && f.is_active_for_view(record.view))
+                .filter(|f| {
+                    f.descriptor()
+                        .flags
+                        .contains(crate::FeatureFlags::CAST_SHADOWS)
+                        && f.is_active_for_view(record.view)
+                })
             {
-                feature.prepare_shadow_caster(&cascade, &mut gpu)?;
+                let mut board = crate::ViewBlackboard::new(
+                    metadata,
+                    graph,
+                    &cascade.camera,
+                    feature.descriptor(),
+                );
+                feature.prepare_shadow_cascade(&cascade, &mut gpu, &mut board)?;
             }
             let mut pass = begin_depth_pass(context.encoder, "nara_3d_shadow_cascade", &depth);
             pass.set_bind_group(1, &record.data.geometry, &[]);
@@ -77,12 +92,23 @@ impl DeviceData {
             for feature in features
                 .iter_mut()
                 .flat_map(|stage| stage.iter_mut())
-                .filter(|f| f.casts_shadows() && f.is_active_for_view(record.view))
+                .filter(|f| {
+                    f.descriptor()
+                        .flags
+                        .contains(crate::FeatureFlags::CAST_SHADOWS)
+                        && f.is_active_for_view(record.view)
+                })
             {
                 let size = cascade.resolution;
                 pass.set_viewport(0.0, 0.0, size as f32, size as f32, 0.0, 1.0);
                 pass.set_scissor_rect(0, 0, size, size);
-                feature.record_shadow_caster(&cascade, &mut pass)?;
+                let mut board = crate::ViewBlackboard::new(
+                    metadata,
+                    graph,
+                    &cascade.camera,
+                    feature.descriptor(),
+                );
+                feature.shadow_cascade(&cascade, &mut pass, &mut board)?;
             }
         }
         context.record_draw_calls(draws);
@@ -94,7 +120,7 @@ impl DeviceData {
         &mut self,
         context: &mut RenderPassContext<'_>,
         record: ViewRecord<'_>,
-        graph: GraphPass<'_>,
+        graph: ViewPassResources<'_>,
     ) -> Result<(), WgpuRenderError> {
         let (layout, cameras) =
             record
@@ -103,7 +129,7 @@ impl DeviceData {
                 .ok_or(WgpuRenderError::InvalidTarget(
                     "3D shadow atlas requires a tile layout",
                 ))?;
-        let depth = graph.write(0)?.target;
+        let depth = graph.write(texture::ATLAS)?.target;
         self.prepare_shadow_commands(context, record, cameras)?;
         let views = self.shadow_view_groups(context.device, record)?;
         #[cfg(feature = "debug-draw")]

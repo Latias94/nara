@@ -32,19 +32,33 @@ impl RenderViewPass for SplitScreenViews {
     fn plan(&self, graph: &mut ViewGraph<'_>, view: &ExtractedView) -> Result<(), WgpuRenderError> {
         if matches!(view.load, ViewLoadOp::Clear(_)) {
             let color = graph.next_version(graph.scene_color());
-            graph.add_pass(PassId("test.split_screen_clear"), 0, &[], &[color]);
+            graph.add_pass(
+                PassId("test.split_screen_clear"),
+                nara_render_core::gpu::ViewStepId::new("main"),
+                &[],
+                &[color],
+            );
             graph.set_scene_color(color);
         }
         if graph.has_shared_transient_consumer(MASK) {
             let descriptor =
                 PooledTextureDescriptor::target(graph.extent(), wgpu::TextureFormat::R8Unorm);
-            let (mask, first) = graph.shared_transient(MASK, descriptor)?;
+            let (mask, first) = graph.shared_transient(
+                MASK,
+                nara_render_core::gpu::GraphResourceKey::new("test", MASK),
+                descriptor,
+            )?;
             let mask = if first {
                 mask
             } else {
                 graph.next_version(mask)
             };
-            graph.add_pass(PassId("test.split_screen_mask"), 1, &[], &[mask]);
+            graph.add_pass(
+                PassId("test.split_screen_mask"),
+                nara_render_core::gpu::ViewStepId::new("resolve"),
+                &[],
+                &[mask],
+            );
         }
         Ok(())
     }
@@ -53,10 +67,10 @@ impl RenderViewPass for SplitScreenViews {
         &mut self,
         context: &mut RenderPassContext<'_>,
         view: &ExtractedView,
-        step: u8,
-        bindings: GraphPass<'_>,
+        step: nara_render_core::gpu::ViewStepId,
+        bindings: nara_render_core::gpu::ViewPassResources<'_>,
     ) -> Result<(), WgpuRenderError> {
-        if step == 0 {
+        if step == nara_render_core::gpu::ViewStepId::new("main") {
             let ViewLoadOp::Clear(color) = view.load else {
                 unreachable!();
             };
@@ -80,7 +94,10 @@ impl RenderViewPass for SplitScreenViews {
             pass.set_pipeline(pipeline);
             pass.draw(0..3, 0..1);
         } else {
-            let mask = bindings.write(0)?.target.view;
+            let mask = bindings
+                .write(nara_render_core::gpu::GraphResourceKey::new("test", MASK))?
+                .target
+                .view;
             let red = if view.order == 0 { 0.25 } else { 0.6 };
             begin_color_pass(
                 context.encoder,
@@ -224,7 +241,10 @@ fn scoped_post_process_isolates_raw_clears_on_split_screen_and_canvas() {
     let invocations = Rc::new(RefCell::new(Vec::new()));
     let passes = renderer.passes_mut();
     passes
-        .register_view_pass(ViewDimension::TwoD, SplitScreenViews::default())
+        .register_view_pass(
+            nara_render_core::ViewPipelineId::RENDER_2D,
+            SplitScreenViews::default(),
+        )
         .unwrap();
     passes
         .register_post_process(

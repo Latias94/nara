@@ -5,8 +5,8 @@ use nara_core::{Color, Mat4, Quat, Vec3};
 use nara_ecs::{Schedule, World};
 use nara_render_core::{
     Extent2d, ExtractedView, ExtractedViews, RenderFrameBuilder, RenderFrameSourceGeneration,
-    RenderImage2d, RenderImagePacket, RenderTarget, RenderViewId, ViewDimension, ViewLoadOp,
-    ViewportRect, build_image_render_frame_packet,
+    RenderImage2d, RenderImagePacket, RenderTarget, RenderViewId, ViewLoadOp, ViewportRect,
+    build_image_render_frame_packet,
     gpu::{
         GpuContext, GpuDeviceRequirements, RenderInput, RenderPass, RenderPassContext, Renderer,
         WgpuRenderError, post_process::HdrSettings,
@@ -144,7 +144,10 @@ fn local_reflection_projects_the_box_and_blends_into_the_camera_environment() {
     let mut renderer = Renderer::new(gpu.clone());
     renderer
         .passes_mut()
-        .register_view_pass(ViewDimension::ThreeD, Gpu3dPass::default())
+        .register_view_pass(
+            nara_render_core::ViewPipelineId::RENDER_3D,
+            Gpu3dPass::default(),
+        )
         .unwrap();
     let render = |renderer: &mut Renderer, world: &World, frame| {
         let packet = build_image_render_frame_packet(generation, frame, &views, image)
@@ -296,7 +299,10 @@ fn full_cube_array_recovers_cache_hits_across_targets_and_rejected_frames() {
     let mut renderer = Renderer::new(gpu.clone());
     renderer
         .passes_mut()
-        .register_view_pass(ViewDimension::ThreeD, Gpu3dPass::default())
+        .register_view_pass(
+            nara_render_core::ViewPipelineId::RENDER_3D,
+            Gpu3dPass::default(),
+        )
         .unwrap();
     let reject = Rc::new(Cell::new(false));
     renderer

@@ -164,12 +164,14 @@ fn after_opaque_depth_occludes_visible_outlines() {
 
         renderer
             .passes_mut()
-            .view_pass_mut::<Gpu3dPass>(ViewDimension::ThreeD)
+            .view_pass_mut::<Gpu3dPass>(nara_render_core::ViewPipelineId::RENDER_3D)
             .unwrap()
-            .register_feature(
+            .register_feature(FeatureQuad::new(
                 RenderFeature3dStage::AfterOpaque,
-                FeatureQuad::new([-1.0, -1.0, 0.0, 1.0], 0.75, Vec3::X),
-            );
+                [-1.0, -1.0, 0.0, 1.0],
+                0.75,
+                Vec3::X,
+            ));
         for frame in 0..10 {
             let (output, report) = renderer.render_to_image(&world, &input).unwrap();
             if frame >= 2 {
@@ -209,10 +211,12 @@ fn decals_project_on_after_opaque_receivers_without_stock_meshes() {
         single_target(image, [full_view(image, camera, Mat4::IDENTITY)]),
     );
     let mut pass = Gpu3dPass::default();
-    pass.register_feature(
+    pass.register_feature(FeatureQuad::new(
         RenderFeature3dStage::AfterOpaque,
-        FeatureQuad::new([-0.8, -0.8, 0.8, 0.8], 0.625, Vec3::Z),
-    );
+        [-0.8, -0.8, 0.8, 0.8],
+        0.625,
+        Vec3::Z,
+    ));
     let mut renderer = renderer(&gpu, pass);
     for samples in SAMPLE_MODES {
         world.get_mut::<Camera3d>(camera).unwrap().msaa = samples;

@@ -7,7 +7,7 @@ use nara::{
     core::Mat4,
     ecs::Without,
     prelude::*,
-    render_core::{Extent2d, RenderTarget, ViewDimension, graph::PassId},
+    render_core::{Extent2d, RenderTarget, graph::PassId},
     render_wgpu::{
         BloomSettings, Fxaa, PostProcessSettings, PostProcessStage, RenderPassRegistry,
         post_process::BloomMode,
@@ -169,8 +169,11 @@ pub fn setup_shrine(
     {
         let world = app.world_mut()?;
         let mut registry = world.non_send_mut::<RenderPassRegistry>();
-        registry.remove_view_pass(ViewDimension::ThreeD);
-        registry.register_view_pass(ViewDimension::ThreeD, ToonShrinePipeline::default())?;
+        registry.remove_view_pass(nara::render_core::ViewPipelineId::RENDER_3D);
+        registry.register_view_pass(
+            nara::render_core::ViewPipelineId::RENDER_3D,
+            ToonShrinePipeline::default(),
+        )?;
         registry.register_post_process(
             InkCreasePostProcess::PASS_ID,
             PostProcessStage::BeforeToneMapping,

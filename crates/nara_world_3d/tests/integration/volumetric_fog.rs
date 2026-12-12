@@ -108,7 +108,7 @@ mod native {
     use nara_render_core::{
         Extent2d, ExtractedView, ExtractedViews, PostProcessMode, RenderFrameBuilder,
         RenderFrameSourceGeneration, RenderImage2d, RenderImagePacket, RenderPlugin, RenderTarget,
-        RenderViewId, ViewDimension, ViewLoadOp, ViewportRect,
+        RenderViewId, ViewLoadOp, ViewportRect,
         gpu::{
             GpuContext, RenderInput, RenderPass, RenderPassContext, Renderer, WgpuNativeWorkStats,
             WgpuRenderError, readback_rgba8, write_rgba8_png,
@@ -220,7 +220,7 @@ mod native {
             install_world_3d_features(&mut pass);
             renderer
                 .passes_mut()
-                .register_view_pass(ViewDimension::ThreeD, pass)
+                .register_view_pass(nara_render_core::ViewPipelineId::RENDER_3D, pass)
                 .unwrap();
             Self {
                 gpu,

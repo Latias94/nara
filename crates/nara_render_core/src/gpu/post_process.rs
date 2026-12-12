@@ -101,7 +101,7 @@ impl PostProcessViewScope {
 /// frame order, and the merged raster feeds subsequent stages.
 /// A pass can encode multiple GPU commands using its declared scratch textures,
 /// available from write index 1 onward.
-/// Use [`RenderPassContext::view_3d_metadata`] with a view ID from the frame packet to read
+/// Use [`RenderPassContext::view_frame_context_3d`] with a view ID from the frame packet to read
 /// camera and scene parameters published by a 3D view pass.
 pub trait PostProcessPass: Any {
     /// Selects the destination or view IDs to process from the current world and packet.

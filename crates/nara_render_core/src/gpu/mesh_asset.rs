@@ -1,3 +1,5 @@
+//! GPU packing and paged residency for immutable mesh assets.
+
 use std::{
     hash::{Hash, Hasher},
     mem::size_of,
@@ -5,17 +7,15 @@ use std::{
     sync::Arc,
 };
 
+use super::{GpuMesh, GpuMeshIndexBuffer, GpuMeshUpload, RenderPassContext, WgpuRenderError};
 use bytemuck::{Pod, Zeroable};
 use nara_asset::model::{Indices, MeshAsset};
 use nara_core::{Vec2, Vec3, Vec4};
-use nara_render_core::gpu::{
-    GpuMesh, GpuMeshIndexBuffer, GpuMeshUpload, RenderPassContext, WgpuRenderError,
-};
 
 // The key keeps the immutable allocation alive, so its address cannot be recycled for a
 // different asset while the GPU cache owns it. Cloning and editing an asset gives it a new key.
 #[derive(Clone)]
-pub(super) struct MeshKey(pub(super) Arc<MeshAsset>);
+pub struct MeshKey(pub Arc<MeshAsset>);
 
 impl PartialEq for MeshKey {
     fn eq(&self, other: &Self) -> bool {
@@ -33,7 +33,7 @@ impl Hash for MeshKey {
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
-pub(super) struct Vertex {
+pub struct Vertex {
     position: [f32; 3],
     normal: [f32; 3],
     tangent: [f32; 4],
@@ -45,7 +45,7 @@ pub(super) struct Vertex {
 }
 
 impl Vertex {
-    pub(super) const LAYOUT: wgpu::VertexBufferLayout<'static> = wgpu::VertexBufferLayout {
+    pub const LAYOUT: wgpu::VertexBufferLayout<'static> = wgpu::VertexBufferLayout {
         array_stride: size_of::<Self>() as u64,
         step_mode: wgpu::VertexStepMode::Vertex,
         attributes: &wgpu::vertex_attr_array![
@@ -55,7 +55,7 @@ impl Vertex {
     };
 }
 
-pub(super) fn pack_vertices(mesh: &MeshAsset, vertices: &mut Vec<Vertex>) {
+pub fn pack_vertices(mesh: &MeshAsset, vertices: &mut Vec<Vertex>) {
     fn at<T: Copy>(stream: &Option<Vec<T>>, index: usize, fallback: T) -> T {
         stream.as_ref().map_or(fallback, |values| values[index])
     }
@@ -82,7 +82,7 @@ pub(super) fn pack_vertices(mesh: &MeshAsset, vertices: &mut Vec<Vertex>) {
     );
 }
 
-pub(super) fn mesh_upload<'a>(mesh: &'a MeshAsset, vertices: &'a [Vertex]) -> GpuMeshUpload<'a> {
+pub fn mesh_upload<'a>(mesh: &'a MeshAsset, vertices: &'a [Vertex]) -> GpuMeshUpload<'a> {
     let indices = match mesh.indices() {
         Indices::U16(indices) => (bytemuck::cast_slice(indices), wgpu::IndexFormat::Uint16),
         Indices::U32(indices) => (bytemuck::cast_slice(indices), wgpu::IndexFormat::Uint32),
@@ -94,7 +94,7 @@ pub(super) fn mesh_upload<'a>(mesh: &'a MeshAsset, vertices: &'a [Vertex]) -> Gp
     }
 }
 
-pub(super) fn upload_wireframe_indices(
+pub fn upload_wireframe_indices(
     context: &mut RenderPassContext<'_>,
     source: &MeshAsset,
     mesh: &GpuMesh,
@@ -157,7 +157,7 @@ fn triangle_edges<T: Copy + Ord>(
     Ok(edges)
 }
 
-pub(super) fn index_ranges(mesh: &MeshAsset) -> impl Iterator<Item = Range<u32>> + '_ {
+pub fn index_ranges(mesh: &MeshAsset) -> impl Iterator<Item = Range<u32>> + '_ {
     mesh.submeshes()
         .is_empty()
         .then(|| 0..mesh.indices().len() as u32)
@@ -170,5 +170,9 @@ pub(super) fn index_ranges(mesh: &MeshAsset) -> impl Iterator<Item = Range<u32>>
 }
 
 #[cfg(test)]
-#[path = "../../tests/unit/gpu/mesh/inline_tests.rs"]
+#[path = "../../tests/unit/gpu/mesh_asset.rs"]
 mod tests;
+
+#[path = "mesh_pool.rs"]
+mod pool;
+pub use pool::{MeshPool, PageCapacity, PooledMesh};

@@ -329,7 +329,12 @@ impl IblCache {
         let baker = self.baker.get_or_insert_with(|| Baker::new(context.device));
         let project = baker.project_capture.get_or_insert_with(|| {
             let shader = bake_shader(context.device);
-            BakePass::new(context.device, &shader, "project_capture")
+            BakePass::new(
+                context.device,
+                &shader,
+                "project_capture",
+                crate::shader::builtin::IBL_BAKE_PROJECT_CAPTURE_WORKGROUP_SIZE,
+            )
         });
         let base = storage_view(radiance, wgpu::TextureViewDimension::D2Array, 0);
         project.record(

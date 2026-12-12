@@ -21,7 +21,7 @@ use nara_render_3d::{
 };
 use nara_render_core::{
     Extent2d, ExtractedView, ExtractedViews, PostProcessMode, RenderFrameSourceGeneration,
-    RenderImage2d, RenderImagePacket, RenderTarget, RenderViewId, ViewDimension, ViewportRect,
+    RenderImage2d, RenderImagePacket, RenderTarget, RenderViewId, ViewportRect,
     build_image_render_frame_packet,
     gpu::{GpuContext, RenderInput, Renderer, readback_rgba8, write_rgba8_png},
 };
@@ -167,7 +167,10 @@ fn live_material_asset_replacements_swap_color_and_depth_together() {
     );
     renderer
         .passes_mut()
-        .register_view_pass(ViewDimension::ThreeD, Gpu3dPass::default())
+        .register_view_pass(
+            nara_render_core::ViewPipelineId::RENDER_3D,
+            Gpu3dPass::default(),
+        )
         .unwrap();
     let draw = |renderer: &mut Renderer, world: &World| {
         let authored_generation = world.get::<Material3d>(mesh).unwrap().material_gen();

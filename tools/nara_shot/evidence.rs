@@ -108,7 +108,7 @@ impl ViewWriter<'_> {
                 .then(|| {
                     renderer
                         .passes_mut()
-                        .view_pass_mut::<MaterialProbePass>(view.dimension())
+                        .view_pass_mut::<MaterialProbePass>(view.pipeline(self.world))
                         .and_then(|pass| pass.take(submitted.packet.target()))
                         .unwrap_or_else(|| CaptureMissingMatProbe {
                             unavailable_reason: Some(

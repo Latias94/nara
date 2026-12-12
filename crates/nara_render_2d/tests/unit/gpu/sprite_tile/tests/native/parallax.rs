@@ -569,7 +569,7 @@ fn assert_resident_parallax_draws(
 ) {
     let pass = renderer
         .passes_mut()
-        .view_pass_mut::<SpriteTilePass>(ViewDimension::TwoD)
+        .view_pass_mut::<SpriteTilePass>(nara_render_core::ViewPipelineId::RENDER_2D)
         .unwrap();
     assert!(pass.prepared_ready);
     let prepared = &pass.prepared[..frame.views().len()];

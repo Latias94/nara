@@ -1,11 +1,12 @@
+use super::super::view_pass::texture;
 use std::mem::size_of;
 
 use nara_core::Color;
 use nara_render_core::{
     ExtractedView, ViewLoadOp,
     gpu::{
-        GraphPass, RenderPassContext, RenderPipelineCache, RenderTargetView, WgpuRenderError,
-        begin_color_pass, premultiplied_clear_color,
+        RenderPassContext, RenderPipelineCache, RenderTargetView, ViewPassResources,
+        WgpuRenderError, begin_color_pass, premultiplied_clear_color,
     },
 };
 use nara_render_data::CanvasBlendMode2d;
@@ -93,23 +94,23 @@ impl CanvasComposite {
     pub(in super::super) fn record(
         &mut self,
         ctx: &mut RenderPassContext<'_>,
-        pass: GraphPass<'_>,
+        pass: ViewPassResources<'_>,
         view: &ExtractedView,
         canvas: &CanvasView,
         prepared: &PreparedView,
     ) -> Result<(), WgpuRenderError> {
-        let mut targets = [pass.write(0)?.target; MAX_CANVAS_GROUP_DEPTH + 1];
+        let mut targets = [pass.write(texture::SCENE)?.target; MAX_CANVAS_GROUP_DEPTH + 1];
         for (index, target) in targets
             .iter_mut()
             .enumerate()
             .take(canvas.depth + 1)
             .skip(1)
         {
-            *target = pass.write(index)?.target;
+            *target = pass.write(texture::CANVAS_GROUP.indexed(index - 1))?.target;
         }
         let stencil = canvas
             .stencil
-            .then(|| pass.write(canvas.depth + 1).map(|bound| bound.target.view))
+            .then(|| pass.write(texture::STENCIL).map(|bound| bound.target.view))
             .transpose()?;
         let mut recorder = CanvasRecorder {
             ctx,

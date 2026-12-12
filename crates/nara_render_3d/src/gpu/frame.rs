@@ -1,4 +1,5 @@
-use std::{collections::HashMap, mem::size_of, num::NonZeroU64, ops::Range, sync::Weak};
+use nara_render_core::gpu::GpuAllocationId;
+use std::{collections::HashMap, mem::size_of, num::NonZeroU64, ops::Range};
 
 use bytemuck::{Pod, Zeroable};
 use nara_asset::image::{AddressMode, SamplerDescriptor};
@@ -164,11 +165,11 @@ impl PbrViewGroups {
 pub(super) struct WindBindings {
     texture: wgpu::TextureView,
     sampler: wgpu::Sampler,
-    pub(super) residency: Weak<()>,
+    pub(super) residency: GpuAllocationId,
 }
 
 impl WindBindings {
-    fn new(context: &mut RenderPassContext<'_>, wind: &crate::WorldWind3dView<'_>) -> Self {
+    fn new(context: &mut RenderPassContext<'_>, wind: &crate::WindField3d) -> Self {
         let sampler = context.image_sampler(SamplerDescriptor {
             address_mode_u: AddressMode::Repeat,
             address_mode_v: AddressMode::Repeat,
@@ -177,7 +178,7 @@ impl WindBindings {
         Self {
             texture: wind.noise.clone(),
             sampler,
-            residency: wind.noise_residency.clone(),
+            residency: wind.noise_residency,
         }
     }
 
@@ -264,20 +265,19 @@ impl ShadowCamera {
 }
 
 impl FrameData {
-    pub(super) fn upload(
+    pub(super) fn upload<'a>(
         context: &mut RenderPassContext<'_>,
         pipelines: &Pipelines,
         (scene, lightmaps, ibl): (&Scene, &LightmapCache, &IblCache),
         view_draws: &ViewDraws,
         cluster_lists: &mut ClusterLists,
         bytes: &mut Vec<u8>,
-        (draws, geometry, wind, csm_consumer, cloud_projection, froxel_range): (
+        (draws, geometry, wind, csm_consumer, extensions): (
             &wgpu::Buffer,
             &mut GeometryBindings,
-            crate::WorldWind3dView<'_>,
+            crate::WindField3d,
             impl Fn(&nara_render_core::ExtractedView) -> bool,
-            impl Fn(&nara_render_core::ExtractedView, bool) -> Option<crate::CloudShadowProjection>,
-            impl Fn(&nara_render_core::ExtractedView) -> [f32; 4],
+            impl Fn(&nara_render_core::ExtractedView) -> Option<&'a crate::ViewMetadata>,
         ),
     ) -> Result<Self, WgpuRenderError> {
         bytes.clear();
@@ -347,7 +347,9 @@ impl FrameData {
                     .world_to_view_normal()
                     .to_cols_array_2d()
                     .map(|axis| Vec3::from_array(axis).extend(0.0).to_array()),
-                fog_range: froxel_range(view),
+                fog_range: extensions(view)
+                    .and_then(|board| board.get::<crate::AtmosphereLut>())
+                    .map_or([0.0; 4], |lut| lut.range),
                 viewport: [
                     view.viewport.physical_x as f32,
                     view.viewport.physical_y as f32,
@@ -369,7 +371,7 @@ impl FrameData {
             // Preserve true world-space `data.eye` for custom materials reading `view.eye.xyz`;
             // stock PBR computes view vector directly from `-input.relative` in camera-relative space.
             data.set_relative_fog(origin);
-            data.prev_world_to_clip = if temporal.history_reset {
+            data.prev_world_to_clip = if temporal.reset_geometry {
                 clip
             } else {
                 let delta = origin.as_dvec3() - temporal.prev_origin.as_dvec3();
@@ -382,7 +384,7 @@ impl FrameData {
                 temporal.time_seconds,
                 temporal.delta_seconds,
                 temporal.frame_index as f32,
-                u32::from(temporal.history_reset) as f32,
+                u32::from(temporal.reset_geometry) as f32,
             ];
             data.camera_world_origin = origin.extend(0.0).to_array();
             data.reflection_view[0] = view_index as u32;
@@ -449,7 +451,10 @@ impl FrameData {
                 params,
                 time,
             );
-            if let Some(projection) = cloud_projection(view, first_cascade.is_some()) {
+            if let Some(projection) = extensions(view)
+                .and_then(|board| board.get::<crate::ProjectedLightMask>())
+                .copied()
+            {
                 let projection = projection.with_default_direction(-lights.sun_direction());
                 data.cloud_shadow_bounds = projection.uniform();
                 data.cloud_shadow_direction = projection.light_direction.extend(0.0).to_array();
@@ -489,7 +494,7 @@ impl FrameData {
         ))?;
         let morph = storage(nonempty(&scene.instances.morph.words, &0))?;
 
-        let (buffer, residency) = context.upload_buffer_with_residency(
+        let (buffer, residency) = context.upload_buffer_with_allocation(
             "nara_3d_frame",
             wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::VERTEX,
             bytes,

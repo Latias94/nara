@@ -72,7 +72,7 @@ fn surface_override(input: SurfaceOverrideInput) -> SurfaceOverrideOutput {
     propagate_scene(&mut world);
     let packet = single_target(image, [left, right, empty]);
     let mut renderer = renderer(&gpu, Gpu3dPass::default());
-    nara_render_3d::register_camera_post_process(renderer.passes_mut()).unwrap();
+    nara_post_process_3d::register_camera_post_process(renderer.passes_mut()).unwrap();
     register_probe(&mut renderer);
     world
         .entity_mut(left.camera_entity)
@@ -272,17 +272,21 @@ fn render_features_write_color_and_depth_before_and_after_transparent_vfx() {
     let mut renderer = renderer(&gpu, Gpu3dPass::default());
     let pass = renderer
         .passes_mut()
-        .view_pass_mut::<Gpu3dPass>(ViewDimension::ThreeD)
+        .view_pass_mut::<Gpu3dPass>(nara_render_core::ViewPipelineId::RENDER_3D)
         .unwrap();
-    pass.register_feature(
+    pass.register_feature(FeatureQuad::new(
         RenderFeature3dStage::AfterOpaque,
-        FeatureQuad::new([-0.85, -0.9, 0.0, 0.9], 0.75, Vec3::X),
-    );
+        [-0.85, -0.9, 0.0, 0.9],
+        0.75,
+        Vec3::X,
+    ));
     for (depth, color) in [(0.6, Vec3::new(1.0, 1.0, 0.0)), (0.55, Vec3::Z)] {
-        pass.register_feature(
+        pass.register_feature(FeatureQuad::new(
             RenderFeature3dStage::AfterTransparent,
-            FeatureQuad::new([-0.85, 0.38, 0.85, 0.6], depth, color),
-        );
+            [-0.85, 0.38, 0.85, 0.6],
+            depth,
+            color,
+        ));
     }
     for samples in SAMPLE_MODES {
         world.get_mut::<Camera3d>(camera).unwrap().msaa = samples;
