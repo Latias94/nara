@@ -2,8 +2,8 @@ use std::collections::BTreeMap;
 
 use nara_core::Vec3;
 use nara_ecs::{
-    DetectChanges, DetectChangesMut, Entity, World,
-    bevy_ecs::{change_detection::Tick, entity_disabling::Disabled, error::BevyError},
+    DetectChanges, DetectChangesMut, Disabled, Entity, World, bevy_ecs::change_detection::Tick,
+    error::BevyError,
 };
 use nara_scene::spatial::{
     ChildOf, Children, GlobalTransform3d, Transform3d, Visibility, propagate_spatial_3d,

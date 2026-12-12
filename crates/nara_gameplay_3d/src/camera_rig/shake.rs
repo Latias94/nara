@@ -1,8 +1,8 @@
 use nara_app::{App, PluginError, VirtualTime};
 use nara_core::{Mat4, Quat, Vec3};
 use nara_ecs::{
-    Commands, Component, Entity, Query, With, Without,
-    bevy_ecs::{entity_disabling::Disabled, lifecycle::Remove, observer::On, query::Allow},
+    Allow, Commands, Component, Disabled, Entity, On, Query, With, Without,
+    bevy_ecs::lifecycle::Remove,
 };
 use nara_render_data::{
     CameraShake3d,

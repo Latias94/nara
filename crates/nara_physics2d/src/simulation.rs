@@ -3,13 +3,16 @@ use std::{
     sync::{Arc, Weak},
 };
 
-use bevy_ecs::{
-    entity::{Entities, EntityHashMap, EntityHashSet},
-    prelude::{Commands, Entity, Has, Local, Or, Query, Res, ResMut, Resource, With},
-    query::QueryData,
-};
 use nara_app::{FixedTime, diagnostics::emit_diagnostic_to_tracing};
 use nara_core::{Diagnostic, DiagnosticSeverity, Vec2};
+use nara_ecs::{
+    Commands, Entity, Has, Local, Or, Query, Res, ResMut, Resource, With,
+    bevy_ecs::{
+        self,
+        entity::{Entities, EntityHashMap, EntityHashSet},
+        query::QueryData,
+    },
+};
 use nara_physics::{PhysicsInterpolation, PhysicsInterpolationSettings};
 use nara_scene::spatial::{ChildOf, GlobalTransform2d, Transform2d};
 use rapier2d::math::Vector;

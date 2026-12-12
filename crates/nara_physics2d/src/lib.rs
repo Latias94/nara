@@ -60,12 +60,14 @@ mod ergonomics_tests;
 
 pub mod stateless;
 
-use bevy_ecs::prelude::{Component, IntoScheduleConfigs, SystemSet};
 use nara_app::{
     App, CoreStage, FixedUpdateSet, Plugin, PluginCategory, PluginDeclaration, PluginError,
     PluginId,
 };
 use nara_core::Vec2;
+#[cfg(feature = "scene-runtime")]
+use nara_ecs::resource_exists;
+use nara_ecs::{Component, Entity, IntoScheduleConfigs, Messages, SystemSet};
 use nara_reflect::Schema;
 use nara_scene::{
     SpatialSet,
@@ -163,9 +165,9 @@ impl Plugin for Physics2dPlugin {
         nara_physics::install_collision_events(app)?;
         app.init_resource::<Physics2dConfig>()?
             .init_resource::<PhysicsWorld2d>()?
-            .init_resource::<bevy_ecs::message::Messages<ContactEvent2d>>()?
-            .init_resource::<bevy_ecs::message::Messages<ContactForceEvent2d>>()?
-            .init_resource::<bevy_ecs::message::Messages<PhysicsAreaEvent2d>>()?
+            .init_resource::<Messages<ContactEvent2d>>()?
+            .init_resource::<Messages<ContactForceEvent2d>>()?
+            .init_resource::<Messages<PhysicsAreaEvent2d>>()?
             .configure_sets(
                 CoreStage::FixedUpdate,
                 (
@@ -200,9 +202,7 @@ impl Plugin for Physics2dPlugin {
                     tilemap::hydrate_live_tilemap_colliders,
                     #[cfg(feature = "scene-runtime")]
                     tilemap::hydrate_scene_tilemap_colliders.run_if(
-                        bevy_ecs::schedule::common_conditions::resource_exists::<
-                            nara_asset::Assets<nara_asset::tilemap::TileSetAsset>,
-                        >,
+                        resource_exists::<nara_asset::Assets<nara_asset::tilemap::TileSetAsset>>,
                     ),
                     propagate_physics_spatial,
                     simulation::step_physics,
@@ -537,7 +537,7 @@ pub enum PhysicsError {
     #[error("a joint needs two different bodies")]
     JointSameBody,
     #[error("joint body {0:?} is absent from the physics world")]
-    JointBodyUnavailable(bevy_ecs::entity::Entity),
+    JointBodyUnavailable(Entity),
     #[error("a joint needs finite local frames and valid limits or spring coefficients")]
     InvalidJoint,
     #[error(

@@ -10,18 +10,16 @@ use nara_physics3d::{
     Collider3d, LockedAxes3d, Physics3dPlugin, PhysicsQueryFilter3d, PhysicsWorld3d, RigidBody3d,
     Velocity3d,
 };
-use nara_render_3d::Render3dPlugin;
 use nara_scene::spatial::{Spatial3dPlugin, Transform3d};
-use nara_world_3d::{Heightfield3dAsset, Terrain3d, TerrainCollider3d, World3dPlugin};
+use nara_world_3d::{Heightfield3dAsset, Terrain3d, TerrainCollider3d, World3dSimulationPlugin};
 
 fn app() -> App {
     let mut app = App::new();
     app.add_plugins((
         AssetPlugin,
         Spatial3dPlugin,
-        Render3dPlugin,
         Physics3dPlugin,
-        World3dPlugin,
+        World3dSimulationPlugin,
     ))
     .unwrap();
     app

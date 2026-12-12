@@ -1,4 +1,4 @@
-#![cfg(not(target_family = "wasm"))]
+#![cfg(all(feature = "render", not(target_family = "wasm")))]
 
 use std::{path::Path, sync::Arc};
 

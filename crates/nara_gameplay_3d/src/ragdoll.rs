@@ -12,13 +12,10 @@ use nara_app::{
 };
 use nara_core::{Affine3A, Quat, Vec3};
 use nara_ecs::{
-    Component, Entity, EntityWorldMut, IntoScheduleConfigs, Local, Mut, QueryState, Resource,
-    SystemSet, World,
-    bevy_ecs::{
-        entity::{EntityHashMap, EntityHashSet},
-        entity_disabling::Disabled,
-        error::BevyError,
-    },
+    Component, Disabled, Entity, EntityWorldMut, IntoScheduleConfigs, Local, Mut, QueryState,
+    Resource, SystemSet, World,
+    bevy_ecs::entity::{EntityHashMap, EntityHashSet},
+    error::BevyError,
 };
 use nara_physics3d::{
     CharacterController3d, CharacterMotor3d, Collider3d, ColliderOffset3d, CollisionGroups3d,

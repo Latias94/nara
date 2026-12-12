@@ -9,10 +9,7 @@ use nara_audio::{
     AudioSpatialSet, SpatialAudio3d, select_audio_listener_3d,
 };
 use nara_core::Vec3;
-use nara_ecs::{
-    Entity, Has, IntoScheduleConfigs, Query, Res, SystemParam, With,
-    bevy_ecs::{entity_disabling::Disabled, query::Allow},
-};
+use nara_ecs::{Allow, Disabled, Entity, Has, IntoScheduleConfigs, Query, Res, SystemParam, With};
 use nara_physics3d::{
     CharacterController3d, CharacterMotor3d, CollisionGroups3d, CollisionLayerMask,
     PHYSICS_3D_PLUGIN_ID, PhysicsBodyOwner3d, PhysicsQueryFilter3d, PhysicsWorld3d,

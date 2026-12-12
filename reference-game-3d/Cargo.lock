@@ -2735,10 +2735,10 @@ dependencies = [
 name = "nara_physics2d"
 version = "0.1.0"
 dependencies = [
- "bevy_ecs",
  "nara_app",
  "nara_asset",
  "nara_core",
+ "nara_ecs",
  "nara_physics",
  "nara_reflect",
  "nara_render_core",

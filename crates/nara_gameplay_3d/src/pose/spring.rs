@@ -6,8 +6,8 @@ use std::{
 use nara_app::{SpatialDiscontinuity, VirtualTime};
 use nara_core::{Affine3A, Mat3, Quat, Vec2, Vec3};
 use nara_ecs::{
-    Entity, Local, World,
-    bevy_ecs::{entity::EntityHashMap, lifecycle::RemovedComponentReader, query::QueryState},
+    Entity, Local, QueryState, World,
+    bevy_ecs::{entity::EntityHashMap, lifecycle::RemovedComponentReader},
 };
 use nara_render_data::{SpringBone3d, SpringCollider3d, WorldWind3d, WorldWindState3d};
 use nara_scene::spatial::{ChildOf, GlobalTransform3d, Transform3d};

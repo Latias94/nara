@@ -1,11 +1,8 @@
 use std::time::Duration;
 
-use bevy_ecs::{
-    entity_disabling::Disabled,
-    prelude::{Entity, IntoScheduleConfigs, Query, Res},
-};
 use nara_app::{App, CoreStage, FixedTime, FixedUpdateSet, RenderTime};
 use nara_core::Vec2;
+use nara_ecs::{Disabled, Entity, IntoScheduleConfigs, Query, Res};
 use nara_physics2d::{
     Collider2d, Physics2dPlugin, PhysicsInterpolation, PhysicsInterpolationSettings,
     PhysicsWorld2d, RigidBody2d, Teleport2d, Velocity2d,

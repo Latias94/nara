@@ -1,8 +1,9 @@
 use nara_app::VirtualTime;
 use nara_core::{Affine3A, Vec3, ViewportRect};
 use nara_ecs::{
-    Component, DetectChangesMut, Entity, Local, Query, QueryState, Res, SystemResult, With, World,
-    bevy_ecs::{entity::EntityHashMap, lifecycle::Discard, observer::On, world::DeferredWorld},
+    Component, DetectChangesMut, Entity, Local, On, Query, QueryState, Res, SystemResult, With,
+    World,
+    bevy_ecs::{entity::EntityHashMap, lifecycle::Discard, world::DeferredWorld},
 };
 use nara_render_core::scene3d::Camera3d;
 use nara_render_data::Projection3d;

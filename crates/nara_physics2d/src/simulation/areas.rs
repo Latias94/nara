@@ -3,8 +3,8 @@ use std::{
     collections::{BTreeMap, BTreeSet},
 };
 
-use bevy_ecs::prelude::{Entity, Messages, Query};
 use nara_core::Vec2;
+use nara_ecs::{Entity, Messages, Query};
 use nara_physics::{AreaOverlaps, AreaProperty, submerged_fraction};
 use rapier2d::{
     math::Pose,

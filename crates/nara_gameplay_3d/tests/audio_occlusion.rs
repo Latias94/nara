@@ -9,7 +9,7 @@ use nara_audio::{
     AudioPlayback, AudioPlayer, AudioPlugin, SpatialAudio3d,
 };
 use nara_core::Vec3;
-use nara_ecs::{Entity, Query, World, bevy_ecs::entity_disabling::Disabled};
+use nara_ecs::{Disabled, Entity, Query, World};
 use nara_gameplay_3d::{
     AudioOcclusion3dPlugin, AudioOcclusionProbe3d, PhysicalBone3d, PhysicalBoneShape3d, Ragdoll3d,
     Ragdoll3dPlugin,

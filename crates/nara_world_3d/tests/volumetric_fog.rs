@@ -89,7 +89,7 @@ fn fog_volume_sanitizes_shapes_scattering_and_anisotropy() {
     assert_eq!(volume.anisotropy_override, Some(-0.9));
 }
 
-#[cfg(not(target_family = "wasm"))]
+#[cfg(all(feature = "render", not(target_family = "wasm")))]
 mod native {
     use std::{ops::Range, path::Path};
 

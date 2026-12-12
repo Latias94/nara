@@ -3,9 +3,7 @@ use std::time::Duration;
 use nara_app::{App, CoreStage, FrameIntent, RuntimeTimeSettings};
 use nara_asset::AssetPlugin;
 use nara_core::{Quat, Vec2, Vec3};
-use nara_ecs::{
-    Component, Entity, IntoScheduleConfigs, Query, ResMut, bevy_ecs::entity_disabling::Disabled,
-};
+use nara_ecs::{Component, Disabled, Entity, IntoScheduleConfigs, Query, ResMut};
 use nara_input::{
     ButtonTransitionPhase::{Pressed, Released},
     InputEdge, InputEdgeKind, InputFrame, InputPlugin, InputPointerId, InputSeatId, InputSet,

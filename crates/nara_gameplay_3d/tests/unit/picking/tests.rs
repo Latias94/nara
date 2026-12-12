@@ -3,7 +3,7 @@ use std::time::Duration;
 use nara_app::RuntimeInstance;
 use nara_asset::AssetPlugin;
 use nara_core::{Mat4, Vec3};
-use nara_ecs::bevy_ecs::message::Messages;
+use nara_ecs::Messages;
 use nara_input::{InputEdge, InputPlugin, InputWindowId};
 use nara_render_core::{
     Color, ExtractedView, ExtractedViews, RenderFrameSourceGeneration, RenderTarget, ViewLoadOp,

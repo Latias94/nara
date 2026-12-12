@@ -36,7 +36,7 @@ fn cascade_bands_partition_wavenumbers_and_cpu_swell_tracks_time() {
     assert!((translated.height - sample.height - 2.0).abs() < 1e-5);
 }
 
-#[cfg(not(target_family = "wasm"))]
+#[cfg(all(feature = "render", not(target_family = "wasm")))]
 mod native {
     use std::{
         f32::consts::FRAC_PI_4,

@@ -9,7 +9,7 @@ use nara_render_core::gpu::{GpuEpoch, WgpuRenderError};
 
 use crate::gpu::immutable_buffer;
 
-pub use nara_asset::{Heightfield3dAsset, Heightfield3dLoader, HeightfieldError};
+use nara_asset::Heightfield3dAsset;
 
 /// Immutable sample buffers shared by terrain and foliage in one 3D pass.
 #[derive(Clone, Default)]

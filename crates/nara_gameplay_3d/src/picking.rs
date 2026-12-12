@@ -6,8 +6,8 @@ use nara_app::{
 };
 use nara_core::{Ray3d, Vec2};
 use nara_ecs::{
-    Component, Entity, IntoScheduleConfigs, Local, Query, Res, ResMut, Resource, SystemParam,
-    bevy_ecs::{self, message::Message},
+    Component, Entity, IntoScheduleConfigs, Local, Message, Query, Res, ResMut, Resource,
+    SystemParam,
 };
 use nara_input::{
     ButtonTransitionPhase, INPUT_PLUGIN_ID, InputEdgeKind, InputFrame, InputPointerId, InputSeatId,

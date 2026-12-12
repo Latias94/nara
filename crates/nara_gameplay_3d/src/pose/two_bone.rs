@@ -1,5 +1,5 @@
 use nara_core::{Affine3A, Mat3, Quat, Vec3};
-use nara_ecs::{Entity, World, bevy_ecs::error::BevyError};
+use nara_ecs::{Entity, World, error::BevyError};
 use nara_scene::spatial::{GlobalTransform3d, Transform3d};
 
 use super::{

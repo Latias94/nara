@@ -8,11 +8,8 @@ use nara_asset::{
 };
 use nara_core::{Affine3A, Mat4, Quat, Vec3};
 use nara_ecs::{
-    Component, Entity, Query, World,
-    bevy_ecs::{
-        entity_disabling::Disabled,
-        schedule::{LogLevel, ScheduleBuildSettings},
-    },
+    Component, Disabled, Entity, Query, World,
+    bevy_ecs::schedule::{LogLevel, ScheduleBuildSettings},
 };
 use nara_gameplay_3d::{
     BoneSocket, BoneSocketTarget, FabrikIk3d, IkPole3d, LookAtIk3d, PosePostProcessPlugin,

@@ -5,7 +5,7 @@ use std::{
 
 use nara_app::VirtualTime;
 use nara_core::{Quat, Vec3};
-use nara_ecs::{Entity, World, bevy_ecs::error::BevyError};
+use nara_ecs::{Entity, World, error::BevyError};
 use nara_scene::spatial::{ChildOf, GlobalTransform3d, Transform3d};
 
 use super::{

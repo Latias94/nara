@@ -1,8 +1,8 @@
 use std::f32::consts::{PI, TAU};
 
-use bevy_ecs::prelude::{Has, Mut, Query, Res, ResMut, World};
 use nara_app::{FixedTime, RenderTime};
 use nara_core::Vec2;
+use nara_ecs::{Has, Mut, Query, Res, ResMut, World};
 use nara_physics::{PhysicsInterpolation, PhysicsInterpolationSettings};
 use nara_scene::spatial::Transform2d;
 

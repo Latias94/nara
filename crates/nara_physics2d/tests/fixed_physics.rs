@@ -1,14 +1,11 @@
 use std::{f32::consts::FRAC_PI_2, time::Duration};
 
-use bevy_ecs::{
-    message::MessageCursor,
-    prelude::{
-        Commands, Entity, IntoScheduleConfigs, MessageReader, Messages, Query, Res, ResMut,
-        Resource,
-    },
-};
 use nara_app::{App, CoreStage, FixedTime};
 use nara_core::Vec2;
+use nara_ecs::{
+    Commands, Entity, IntoScheduleConfigs, MessageReader, Messages, Query, Res, ResMut, Resource,
+    bevy_ecs::message::MessageCursor,
+};
 use nara_physics2d::{
     Ccd2d, Collider2d, CollisionEvent, CollisionGroups2d, Damping2d, ExternalForce2d,
     ExternalImpulse2d, GravityScale2d, Joint2d, JointKind2d, LockedAxes2d, Physics2dPlugin,

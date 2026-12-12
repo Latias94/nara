@@ -152,7 +152,7 @@ fn extraction_and_spatial_consumers_share_the_pose_under_a_scaled_parent() {
 
 #[test]
 fn directed_children_use_the_published_parent_pose_through_disabled_relays() {
-    use nara_ecs::bevy_ecs::entity_disabling::Disabled;
+    use nara_ecs::Disabled;
 
     let mut app = app();
     let world = app.world_mut().unwrap();

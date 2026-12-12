@@ -1,10 +1,9 @@
 use nara_core::{Quat, Vec3};
 #[cfg(feature = "physics")]
 use nara_ecs::{
-    Children, Local, Query, Res, SystemParam,
-    bevy_ecs::{entity::EntityHashSet, entity_disabling::Disabled, query::Allow},
+    Allow, Children, Component, Disabled, Entity, Local, Query, Res, SystemParam,
+    bevy_ecs::entity::EntityHashSet,
 };
-use nara_ecs::{Component, Entity};
 #[cfg(feature = "physics")]
 use nara_physics3d::{Collider3d, PhysicsPose3d, PhysicsQueryFilter3d, PhysicsWorld3d};
 use nara_render_data::SpringArm3d;
