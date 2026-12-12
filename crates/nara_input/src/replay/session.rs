@@ -51,7 +51,8 @@ impl FixedInputReplay {
 
     /// Validates the log before replacing the current replay session. The caller drives frame
     /// boundaries and this session verifies the fixed clock and observations. Use
-    /// [`super::run_app_replay`] to reproduce the recorded display cadence as well.
+    /// [`super::run_app_replay`] to reproduce the recorded frame grouping and validate an
+    /// in-frame checkpoint before switching modes.
     pub fn start_playback(
         &mut self,
         log: ReplayLog,

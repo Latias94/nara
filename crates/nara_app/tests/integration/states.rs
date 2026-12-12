@@ -1,8 +1,8 @@
 use std::time::Duration;
 
 use nara_app::{
-    App, CoreStage, ExecutionProfile, FrameIntent, NextState, OnEnter, OnExit, RuntimeTimeSettings,
-    State, StateTransition,
+    App, CoreStage, ExecutionProfile, FrameIntent, NextState, OnEnter, OnExit, PluginError,
+    RuntimeTimeSettings, State, StateTransition,
 };
 use nara_ecs::{
     Res, ResMut, Resource, ScheduleLabel, World,
@@ -175,6 +175,68 @@ fn a_paused_frame_keeps_pending_state_until_an_exact_step_or_resume() {
 
 fn record(label: &'static str) -> impl Fn(Res<State<Flow>>, ResMut<Trace>) {
     move |state, mut trace| trace.0.push((label, *state.get()))
+}
+
+#[test]
+fn cross_cadence_registration_preserves_the_original_state_and_pending_change() {
+    for fixed_first in [false, true] {
+        let mut app = App::new();
+        if fixed_first {
+            app.insert_fixed_state(Flow::Title).unwrap();
+        } else {
+            app.insert_state(Flow::Title).unwrap();
+        }
+        app.world_mut()
+            .unwrap()
+            .resource_mut::<NextState<Flow>>()
+            .set(Flow::Playing);
+        app.init_state::<Flow>().unwrap();
+        let result = if fixed_first {
+            app.insert_state(Flow::Finished)
+        } else {
+            app.insert_fixed_state(Flow::Finished)
+        };
+        assert!(matches!(
+            result,
+            Err(PluginError::StateCadenceConflict { state })
+                if state == std::any::type_name::<Flow>()
+        ));
+        assert_eq!(*app.world().resource::<State<Flow>>().get(), Flow::Title);
+        app.update_with_delta(Duration::ZERO).unwrap();
+        let after_frame = if fixed_first {
+            Flow::Title
+        } else {
+            Flow::Playing
+        };
+        assert_eq!(*app.world().resource::<State<Flow>>().get(), after_frame);
+        app.step_fixed(Duration::from_millis(16)).unwrap();
+        assert_eq!(*app.world().resource::<State<Flow>>().get(), Flow::Playing);
+    }
+}
+
+#[test]
+fn same_cadence_registration_replaces_initial_state_and_clears_pending_change() {
+    let step = Duration::from_millis(16);
+    for insert in [App::insert_state::<Flow>, App::insert_fixed_state::<Flow>] {
+        let mut app = App::new();
+        insert(&mut app, Flow::Title).unwrap();
+        app.world_mut()
+            .unwrap()
+            .resource_mut::<NextState<Flow>>()
+            .set(Flow::Finished);
+        insert(&mut app, Flow::Playing).unwrap();
+        app.init_resource::<Trace>()
+            .unwrap()
+            .add_systems(OnEnter(Flow::Playing), record("enter"))
+            .unwrap();
+
+        app.step_fixed(step).unwrap();
+        assert_eq!(*app.world().resource::<State<Flow>>().get(), Flow::Playing);
+        assert_eq!(
+            app.world().resource::<Trace>().0,
+            [("enter", Flow::Playing)]
+        );
+    }
 }
 
 #[test]

@@ -427,6 +427,9 @@ fn render_frames(
     let collect_meshes = options.aovs.contains(&Aov::EntityId)
         || options.probes.contains(&VisualProbe::MissingMat)
         || options.probes.contains(&VisualProbe::Zfight);
+    if options.probes.contains(&VisualProbe::MissingMat) {
+        MaterialProbePass::install(renderer)?;
+    }
     for index in 1..=options.frames {
         if index > 1 {
             app.update_with_delta(Duration::ZERO)?;
@@ -437,10 +440,12 @@ fn render_frames(
         } else {
             None
         };
-        if options.probes.contains(&VisualProbe::MissingMat)
-            && let Some(meshes) = &meshes
+        if let Some(meshes) = &meshes
+            && let Some(pass) = renderer
+                .passes_mut()
+                .view_pass_mut::<MaterialProbePass>(ViewPipelineId::RENDER_3D)
         {
-            MaterialProbePass::install(renderer, Arc::clone(meshes))?;
+            pass.enable_recording(Arc::clone(meshes));
         }
         if final_frame && let Some(pass) = CapturePass::new(options, meshes.clone()) {
             renderer

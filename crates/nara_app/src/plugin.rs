@@ -160,6 +160,8 @@ pub enum PluginError {
     ScheduleCompatibility { schedule: crate::CoreStage },
     #[error("message {message} is already registered on a different update cadence")]
     MessageCadenceConflict { message: &'static str },
+    #[error("state {state} is already registered on a different update cadence")]
+    StateCadenceConflict { state: &'static str },
     #[error("plugin {plugin} failed to initialize: {message}")]
     SetupFailed { plugin: PluginId, message: String },
     #[error("plugin {plugin} failed to register component {component}: {message}")]

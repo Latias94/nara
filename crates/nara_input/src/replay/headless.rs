@@ -110,9 +110,10 @@ impl ReplayAppError {
 /// Recorded frame groups share one display state transition and cleanup. Empty display frames
 /// run with zero elapsed time and their recorded pause status.
 ///
-/// For a suffix starting inside a frame, restore the checkpoint from the previous tick of the
-/// in-progress elapsed frame. [`App::resume_fixed_frame`] consumes the already scheduled steps
-/// for that group and finishes its cleanup. Later groups run as headless frames.
+/// For a suffix starting inside a frame, restore the checkpoint from the preceding tick of the
+/// elapsed frame or exact batch. The checkpoint supplies the active cadence and remaining tick
+/// budget. Its clocks are checked before entering replay mode. [`App::resume_fixed_frame`]
+/// finishes that group and its cleanup. Later groups run as exact headless frames.
 ///
 /// Gameplay that depends on display-frame [`nara_app::VirtualTime::delta`] or mutations in
 /// `PreUpdate` and `Update` is outside the deterministic contract. Use
@@ -129,14 +130,12 @@ pub fn run_app_replay(
     let baseline = baseline
         .with_metadata(metadata)
         .map_err(ReplayError::from)?;
-    let world = app.world_mut()?;
-    if !world.contains_resource::<FixedActionState>() {
-        return Err(ReplayAppError::Unavailable);
-    }
-    let Some(mut replay) = world.get_resource_mut::<FixedInputReplay>() else {
-        return Err(ReplayAppError::Unavailable);
-    };
-    if !matches!(replay.mode, Mode::Live) {
+    let world = app.world();
+    if !world.contains_resource::<FixedActionState>()
+        || !world
+            .get_resource::<FixedInputReplay>()
+            .is_some_and(|replay| matches!(replay.mode, Mode::Live))
+    {
         return Err(ReplayAppError::Unavailable);
     }
     let frames = baseline
@@ -155,6 +154,11 @@ pub fn run_app_replay(
             ))
         })
         .collect::<Result<Vec<_>, ReplayError>>()?;
+    if let Some(&(true, _, delta, steps)) = frames.first() {
+        let next_tick = app.validate_fixed_frame_resume(delta, steps)?;
+        baseline.ticks()[0].check_clock(next_tick, delta)?;
+    }
+    let mut replay = app.world_mut()?.resource_mut::<FixedInputReplay>();
     replay.mode = Mode::Reproducing {
         log: baseline,
         observe,

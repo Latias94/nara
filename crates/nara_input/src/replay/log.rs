@@ -179,7 +179,8 @@ impl ReplayLog {
 
     /// Copies the suffix beginning at `tick`, with its original metadata and frame boundaries.
     /// The first tick's [`RecordedTick::same_frame_continuation`] marks a suffix that must be
-    /// resumed from an in-progress display frame at the preceding tick.
+    /// resumed from a checkpoint at the preceding tick. The checkpoint retains whether the
+    /// active frame is an elapsed frame or an exact-step batch.
     pub fn slice_from_tick(&self, tick: u64) -> Result<Self, ReplayError> {
         self.validate()?;
         let index = self

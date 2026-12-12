@@ -16,7 +16,7 @@ use nara::{
         ViewPipelineId,
     },
     render_wgpu::{
-        RenderPassContext, RenderPresentationHook, RenderViewPass, Renderer, ViewGraph,
+        GpuContext, RenderPassContext, RenderPresentationHook, RenderViewPass, Renderer, ViewGraph,
         ViewPassResources, ViewStepId, WgpuRenderError, wgpu,
     },
     render3d::{
@@ -35,6 +35,7 @@ use crate::wire::{
 
 const MAX_MATERIAL_FINDINGS: usize = 256;
 
+#[derive(Default)]
 pub struct SceneMeshes {
     meshes: Vec<SceneMesh>,
 }
@@ -216,36 +217,39 @@ struct RecordedTargetProbe {
 
 /// Owns the stock view pass while recording material diagnostics for the capture frame.
 pub struct MaterialProbePass {
-    renderer: Box<Gpu3dPass>,
+    renderer: Gpu3dPass,
     meshes: Arc<SceneMeshes>,
+    recording_enabled: bool,
     recorded: Vec<RecordedTargetProbe>,
     reports: Vec<(RenderFrameTarget, CaptureMissingMatProbe)>,
 }
 
 impl MaterialProbePass {
-    pub fn install(
-        renderer: &mut Renderer,
-        meshes: Arc<SceneMeshes>,
-    ) -> Result<(), WgpuRenderError> {
+    pub fn install(renderer: &mut Renderer) -> Result<(), WgpuRenderError> {
         let passes = renderer.passes_mut();
-        let stock = passes.remove_view_pass(ViewPipelineId::RENDER_3D).ok_or(
-            WgpuRenderError::InvalidTarget("missing the 3D mesh renderer"),
-        )?;
-        let stock: Box<dyn std::any::Any> = stock;
-        let renderer = stock.downcast::<Gpu3dPass>().map_err(|_| {
-            WgpuRenderError::InvalidTarget(
+        let stock = passes
+            .view_pass_mut::<Gpu3dPass>(ViewPipelineId::RENDER_3D)
+            .ok_or(WgpuRenderError::InvalidTarget(
                 "material inspection requires the stock 3D mesh renderer",
-            )
-        })?;
+            ))?;
+        // The registry runs on_removed when freeing the slot. Move the live pass out first.
+        let renderer = std::mem::take(stock);
+        drop(passes.remove_view_pass(ViewPipelineId::RENDER_3D));
         passes.register_view_pass(
             ViewPipelineId::RENDER_3D,
             Self {
                 renderer,
-                meshes,
+                meshes: Arc::default(),
+                recording_enabled: false,
                 recorded: Vec::new(),
                 reports: Vec::new(),
             },
         )
+    }
+
+    pub fn enable_recording(&mut self, meshes: Arc<SceneMeshes>) {
+        self.meshes = meshes;
+        self.recording_enabled = true;
     }
 
     pub fn finish(&mut self, world: &World) {
@@ -287,6 +291,24 @@ impl MaterialProbePass {
 }
 
 impl RenderViewPass for MaterialProbePass {
+    fn prepare_device(&mut self, gpu: &GpuContext) {
+        self.renderer.prepare_device(gpu);
+    }
+
+    fn begin_frame_extraction(
+        &mut self,
+        world: &World,
+        frames: &[&RenderFramePacket],
+        complete: bool,
+    ) {
+        self.renderer
+            .begin_frame_extraction(world, frames, complete);
+    }
+
+    fn finish_frame_extraction(&mut self, submitted: bool) {
+        self.renderer.finish_frame_extraction(submitted);
+    }
+
     fn on_removed(&mut self) {
         self.renderer.on_removed();
     }
@@ -317,7 +339,6 @@ impl RenderViewPass for MaterialProbePass {
         frame: &RenderFramePacket,
         has_consumer: &dyn Fn(RenderViewId, &'static str) -> bool,
     ) {
-        self.finish(world);
         self.renderer.extract(world, frame, has_consumer);
     }
 
@@ -353,6 +374,9 @@ impl RenderViewPass for MaterialProbePass {
         pass: ViewPassResources<'_>,
     ) -> Result<(), WgpuRenderError> {
         self.renderer.record(context, view, step, pass)?;
+        if !self.recording_enabled {
+            return Ok(());
+        }
         let target = context.frame.target();
         let rejections = self.snapshot_rejections();
         if let Some(existing) = self

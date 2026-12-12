@@ -2,6 +2,7 @@ use std::sync::Arc;
 
 use nara::{
     asset::model::MaterialAlphaMode,
+    core::Mat4,
     ecs::World,
     render_core::ExtractedView,
     render_wgpu::{RenderPassContext, begin_color_pass, wgpu},
@@ -77,6 +78,7 @@ impl SomCapture {
     pub fn record(
         &mut self,
         context: &mut RenderPassContext<'_>,
+        view_proj: Option<Mat4>,
         ids: &wgpu::TextureView,
         depth: &wgpu::TextureView,
         scene_depth: &wgpu::TextureView,
@@ -86,14 +88,16 @@ impl SomCapture {
                 "entity ID pass is missing its 3D view",
             ));
         };
-        let mapping =
-            input
-                .view
-                .mapping_3d()
-                .ok_or(nara::render_wgpu::WgpuRenderError::InvalidTarget(
-                    "entity ID pass requires a 3D projection",
-                ))?;
-        let world_to_clip = mapping.world_to_clip_matrix();
+        let world_to_clip = view_proj
+            .or_else(|| {
+                input
+                    .view
+                    .mapping_3d()
+                    .map(|mapping| mapping.world_to_clip_matrix())
+            })
+            .ok_or(nara::render_wgpu::WgpuRenderError::InvalidTarget(
+                "entity ID pass requires a 3D projection",
+            ))?;
         let mut bytes = Vec::new();
         let mut vertex_count = 0;
         'meshes: for mesh in &input.meshes {

@@ -1,4 +1,8 @@
-use std::{any::TypeId, fmt::Debug, hash::Hash};
+use std::{
+    any::{TypeId, type_name},
+    fmt::Debug,
+    hash::Hash,
+};
 
 use nara_ecs::{Res, Resource, bevy_ecs::schedule::InternedScheduleLabel, schedule::ScheduleLabel};
 
@@ -87,38 +91,51 @@ impl App {
             .any(|driver| driver.owns_schedule_type((*label).type_id()))
     }
 
-    /// Installs `S::default()` unless this state type is already initialized.
+    /// Installs `S::default()` at frame cadence unless this state type is already initialized.
+    /// An existing state keeps its value, queued change, and cadence.
     pub fn init_state<S: States + Default>(&mut self) -> Result<&mut Self, PluginError> {
         self.check_configuration()?;
         if !self.world.contains_resource::<State<S>>() {
-            self.install_state(S::default(), StateCadence::Frame);
+            self.install_state(S::default(), StateCadence::Frame)?;
         }
         Ok(self)
     }
 
-    /// Sets the initial state before startup and clears a previously queued change.
+    /// Installs a state whose pending transition is applied once per unpaused frame.
+    /// Reinserting before startup replaces the initial value and clears any queued change.
+    /// A state already registered at fixed cadence is rejected.
     pub fn insert_state<S: States>(&mut self, initial: S) -> Result<&mut Self, PluginError> {
         self.check_configuration()?;
-        self.install_state(initial, StateCadence::Frame);
+        self.install_state(initial, StateCadence::Frame)?;
         Ok(self)
     }
 
     /// Installs a state whose pending transition is applied once per fixed tick, after fixed
     /// input publication and before `FixedUpdate`. The initial `OnEnter` runs at startup.
+    /// Reinserting before startup replaces the initial value and clears any queued change.
+    /// A state already registered at frame cadence is rejected.
     pub fn insert_fixed_state<S: States>(&mut self, initial: S) -> Result<&mut Self, PluginError> {
         self.check_configuration()?;
-        self.install_state(initial, StateCadence::Fixed);
+        self.install_state(initial, StateCadence::Fixed)?;
         Ok(self)
     }
 
-    fn install_state<S: States>(&mut self, initial: S, cadence: StateCadence) {
+    fn install_state<S: States>(
+        &mut self,
+        initial: S,
+        cadence: StateCadence,
+    ) -> Result<(), PluginError> {
         let state_type = TypeId::of::<S>();
         if let Some(driver) = self
             .state_drivers
-            .iter_mut()
+            .iter()
             .find(|driver| driver.state_type == state_type)
         {
-            driver.cadence = cadence;
+            if driver.cadence != cadence {
+                return Err(PluginError::StateCadenceConflict {
+                    state: type_name::<S>(),
+                });
+            }
         } else {
             let driver = StateDriver {
                 state_type,
@@ -136,6 +153,7 @@ impl App {
         }
         self.world.insert_resource(State(initial));
         self.world.insert_resource(NextState::<S>::default());
+        Ok(())
     }
 
     pub(crate) fn enter_initial_states(&mut self) -> Result<(), AppRunError> {

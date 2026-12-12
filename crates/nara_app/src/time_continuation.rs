@@ -1,14 +1,94 @@
 //! Portable scheduling phase and its original time-owner application.
 
-use std::time::Duration;
+use std::{num::NonZeroU32, time::Duration};
 
 use nara_ecs::World;
 use thiserror::Error;
 
-use super::{FixedCatchUpPolicy, FixedTime, RenderTime, RuntimeTimeSettings, duration_remainder};
+use super::{
+    FixedCatchUpPolicy, FixedFrame, FixedTime, FixedTimeError, FrameTime, RealTime, RenderTime,
+    RuntimeFrameStatus, RuntimeTimeSettings, TimeFrameError, VirtualTime, duration_remainder, get,
+};
 use crate::{RuntimeFault, RuntimeState, ScaledTimeRemainder};
 
+impl FrameTime {
+    /// Checks an in-progress tick checkpoint without publishing clocks or running schedules.
+    pub(crate) fn resume(
+        world: &World,
+        step: Duration,
+        count: NonZeroU32,
+    ) -> Result<Self, TimeFrameError> {
+        let fixed = *get::<FixedTime>(world)?;
+        let completed = fixed.steps_this_frame;
+        let (timestep, available, exact_step) = match fixed.active_frame {
+            Some(FixedFrame::Elapsed) if completed > 0 => {
+                let budget = fixed.max_steps_per_frame().saturating_sub(completed);
+                let pending = fixed.pending.as_nanos() / fixed.timestep.as_nanos();
+                (fixed.timestep, pending.min(u128::from(budget)) as u32, None)
+            }
+            Some(FixedFrame::Exact { step, count }) if completed > 0 => {
+                (step, count.get().saturating_sub(completed), Some(step))
+            }
+            _ => return Err(FixedTimeError::NoActiveFixedFrame.into()),
+        };
+        let steps = count.get();
+        if step != timestep || steps > available {
+            return Err(FixedTimeError::InvalidFrameResume {
+                steps,
+                step,
+                available,
+                timestep,
+            }
+            .into());
+        }
+        let remaining = fixed.check_advance(step, steps)?;
+        let real = *get::<RealTime>(world)?;
+        let virtual_time = *get::<VirtualTime>(world)?;
+        let settings = get::<RuntimeTimeSettings>(world)?;
+        get::<RenderTime>(world)?;
+        get::<RuntimeFrameStatus>(world)?;
+        get::<crate::AppExitRequests>(world)?;
+        if exact_step.is_some() {
+            let spent = step * completed;
+            if real.delta != spent
+                || virtual_time.delta != spent
+                || real.elapsed < spent
+                || virtual_time.elapsed < spent
+            {
+                return Err(FixedTimeError::InvalidExactFrameClocks.into());
+            }
+            real.elapsed
+                .checked_add(remaining)
+                .ok_or(TimeFrameError::RealElapsedOverflow {
+                    elapsed: real.elapsed,
+                    delta: remaining,
+                })?;
+            virtual_time.elapsed.checked_add(remaining).ok_or(
+                TimeFrameError::VirtualElapsedOverflow {
+                    elapsed: virtual_time.elapsed,
+                    delta: remaining,
+                },
+            )?;
+        }
+        Ok(Self {
+            real,
+            virtual_time,
+            fixed,
+            steps,
+            paused: false,
+            clamped: exact_step.is_none() && real.delta > settings.max_delta,
+            exact_step,
+            resuming: true,
+        })
+    }
+
+    pub(crate) const fn next_fixed_tick(&self) -> u64 {
+        self.fixed.tick + 1
+    }
+}
+
 /// Fixed scheduling phase and policy, independently of a Runtime's identity or clock history.
+/// For resuming a tick inside a frame, see [`crate::App::resume_fixed_frame`].
 #[derive(Debug, Clone, Copy)]
 pub struct RuntimeTimeContinuation {
     settings: RuntimeTimeSettings,

@@ -71,8 +71,8 @@ pub struct RecordedTick {
     #[cfg_attr(feature = "serde", serde(default))]
     pub sample: Option<ReplaySample>,
     actions: RecordedActions,
-    /// True when this tick shared a display frame with the previous tick, including when
-    /// that previous tick is in the checkpoint that precedes this log.
+    /// True when this tick shared an elapsed frame or exact batch with the previous tick,
+    /// including when that tick is in the checkpoint that precedes this log.
     #[cfg_attr(feature = "serde", serde(default))]
     pub same_frame_continuation: bool,
     /// Zero-step display frames since the previous recorded tick or the start of recording.

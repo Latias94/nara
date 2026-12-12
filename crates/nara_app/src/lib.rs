@@ -583,22 +583,40 @@ impl App {
         )
     }
 
-    /// Finishes a checkpointed elapsed frame with its remaining fixed ticks and frame cleanup.
+    /// Checks the restored clocks for an elapsed or exact frame and returns the next fixed tick.
+    /// This check leaves the app and its fault reporter untouched.
+    pub fn validate_fixed_frame_resume(
+        &self,
+        delta: Duration,
+        steps: NonZeroU32,
+    ) -> Result<u64, AppRunError> {
+        self.check_open()?;
+        let time = time::FrameTime::resume(&self.world, delta, steps)?;
+        Ok(time.next_fixed_tick())
+    }
+
+    /// Finishes a checkpointed elapsed or exact frame with the requested ticks and frame cleanup.
     /// Restore the clocks and simulation from a completed fixed tick before frame cleanup.
-    /// The remaining ticks consume time already accumulated by that frame. Frame intent,
-    /// display-state transitions, and variable-rate schedules are skipped on resume.
+    /// Elapsed ticks consume the frame's pending time. Exact ticks advance the frame's clocks
+    /// using the original batch step and preserve elapsed-time debt. Both skip frame intent,
+    /// frame-scoped state transitions and variable-rate schedules. An incompatible checkpoint
+    /// returns a time error before any resume schedules run.
     pub fn resume_fixed_frame(
         &mut self,
         delta: Duration,
         steps: NonZeroU32,
     ) -> Result<AppFrameOutcome, AppRunError> {
-        self.drive_headless(
-            Duration::ZERO,
-            FrameDrive::ResumeFixed {
-                step: delta,
-                count: steps,
-            },
-        )
+        self.check_open()?;
+        let mut time = time::FrameTime::resume(&self.world, delta, steps)?;
+        let starting = self.generation.is_none();
+        self.start()?;
+        if starting {
+            time = time::FrameTime::resume(&self.world, delta, steps)?;
+        }
+        self.run_planned_frame(time, Instant::now())
+            .map_err(|error| {
+                AppRunError::managed_runtime_fault(&self.reporter.record(RuntimeFault::app(error)))
+            })
     }
 
     fn drive_headless(
@@ -1172,16 +1190,21 @@ impl App {
         self.check_health()
             .map_err(|fault| AppRunError::managed_runtime_fault(&fault))?;
         let started_at = Instant::now();
-        let mut time = time::FrameTime::plan(&self.world, delta, drive)?;
-        let resuming = matches!(drive, FrameDrive::ResumeFixed { .. });
-        if !resuming {
-            time.start(&mut self.world, started_at);
-        }
+        let time = time::FrameTime::plan(&self.world, delta, drive)?;
+        self.run_planned_frame(time, started_at)
+    }
+
+    fn run_planned_frame(
+        &mut self,
+        mut time: time::FrameTime,
+        started_at: Instant,
+    ) -> Result<AppFrameOutcome, AppRunError> {
+        time.start(&mut self.world, started_at);
         #[cfg(feature = "profiling")]
         let _profile = profiling::frame_span(&self.world).entered();
-        let status = if resuming {
+        let status = if time.resuming {
             self.run_fixed_ticks(&mut time, false)?
-        } else if matches!(drive, FrameDrive::Exact { .. }) {
+        } else if time.is_exact() {
             if let Err(error) = self.frame_schedule(FrameIntent) {
                 let _ = time.settle(&mut self.world);
                 return Err(error);

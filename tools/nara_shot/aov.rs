@@ -177,8 +177,13 @@ impl PostProcessPass for CapturePass {
         }
         if let Some(som) = &mut self.som {
             let target = graph.write(write)?;
+            let view_proj = context
+                .active_view_id()
+                .and_then(|id| context.view_frame_context_3d(id))
+                .map(|frame| frame.view_proj);
             let coverage = som.record(
                 context,
+                view_proj,
                 target.target.view,
                 graph.write(write + 1)?.target.view,
                 graph.read(1)?.target.view,
