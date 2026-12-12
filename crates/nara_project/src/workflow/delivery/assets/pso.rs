@@ -4,7 +4,7 @@ use nara_asset::{
     AssetProductRef,
     model::{Material3dDescriptor, MaterialAlphaMode, MeshTopology, ShadingModel3d},
 };
-use nara_render_core::material::{
+use nara_pbr_shader::{
     CompiledMaterial3d, MAX_PSO_MANIFEST_BYTES, MaterialLayoutTier, PsoAlphaMode, PsoManifest,
     PsoManifestEntry, PsoManifestError, PsoPassMask, stock_shader_digest,
 };

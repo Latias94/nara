@@ -19,7 +19,7 @@ pub enum WgpuRenderError {
     #[error("WGPU validation failed: {0}")]
     Validation(String),
     #[error(transparent)]
-    Material3dResource(#[from] crate::material::Material3dResourceError),
+    Pass(std::sync::Arc<dyn std::error::Error + Send + Sync>),
     #[error(transparent)]
     Graph(#[from] crate::graph::GraphError),
     #[error(transparent)]

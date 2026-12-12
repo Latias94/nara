@@ -1,10 +1,31 @@
-use std::{env, error::Error, fs, path::PathBuf};
+use std::{env, error::Error, path::PathBuf};
 
+#[cfg(feature = "wgpu")]
 use nara_shader_build::build::{
     BuiltinCapabilities, BuiltinShader, HookMetadata, MultiRootResolver, dependency_shaders_dir,
     write_builtins,
 };
+#[cfg(feature = "wgpu")]
+use std::{fs, path::Path};
+#[cfg(feature = "wgpu")]
+use wesl::{Feature, Features, pass::condcomp, syntax::TranslationUnit};
 
+#[cfg(feature = "wgpu")]
+const fn motion_features(per_sample: bool) -> [(&'static str, bool); 9] {
+    [
+        ("PBR_FULL", true),
+        ("PBR_LIT", true),
+        ("CUSTOM_MATERIAL", false),
+        ("MATERIAL_HOOKS", false),
+        ("PBR_TRANSMISSION", false),
+        ("VIEW_CLOUD_SHADOW", false),
+        ("VIEW_WIND_FIELD", false),
+        ("COOK_MATERIAL_ABI", false),
+        ("MOTION_SAMPLE", per_sample),
+    ]
+}
+
+#[cfg(feature = "wgpu")]
 const SHADERS: &[BuiltinShader] = &[
     BuiltinShader {
         capabilities: BuiltinCapabilities::Empty,
@@ -36,6 +57,9 @@ const SHADERS: &[BuiltinShader] = &[
             ("PBR_LIT", false),
             ("CUSTOM_MATERIAL", true),
             ("MATERIAL_HOOKS", false),
+            ("VIEW_CLOUD_SHADOW", false),
+            ("VIEW_WIND_FIELD", false),
+            ("COOK_MATERIAL_ABI", false),
         ],
         capabilities: BuiltinCapabilities::Default,
     },
@@ -44,16 +68,15 @@ const SHADERS: &[BuiltinShader] = &[
     BuiltinShader::stock("PBR_CULL", "pbr::cull"),
     BuiltinShader::stock("GTAO", "pbr::gtao"),
     BuiltinShader::stock("SSR_RESOLVE", "pbr::reflectance_resolve"),
+    BuiltinShader::stock("CAMERA_POST", "post::camera_post"),
     BuiltinShader::stock("MOTION_FULLSCREEN", "pbr::motion_fullscreen"),
     BuiltinShader {
-        features: &[
-            ("PBR_FULL", true),
-            ("PBR_LIT", true),
-            ("CUSTOM_MATERIAL", false),
-            ("MATERIAL_HOOKS", false),
-            ("PBR_TRANSMISSION", false),
-        ],
+        features: &motion_features(false),
         ..BuiltinShader::stock("MOTION_MESH", "pbr::motion_mesh")
+    },
+    BuiltinShader {
+        features: &motion_features(true),
+        ..BuiltinShader::stock("MOTION_MESH_MSAA", "pbr::motion_mesh")
     },
     BuiltinShader::stock("GPU_PARTICLES", "pbr::gpu_particles"),
     BuiltinShader {
@@ -95,61 +118,79 @@ fn main() -> Result<(), Box<dyn Error>> {
         PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").ok_or("missing manifest directory")?)
             .join("shaders");
     println!("cargo:shaders_dir={}", shaders.display());
-    let core_shaders = dependency_shaders_dir("DEP_NARA_RENDER_CORE_SHADERS_SHADERS_DIR")?;
-    let resolver = MultiRootResolver::new([shaders, core_shaders.clone()]);
+    #[cfg(feature = "wgpu")]
+    compile_shaders(shaders)?;
+    Ok(())
+}
+
+#[cfg(feature = "wgpu")]
+fn compile_shaders(shaders: PathBuf) -> Result<(), Box<dyn Error>> {
+    let core = dependency_shaders_dir("DEP_NARA_RENDER_CORE_SHADERS_SHADERS_DIR")?;
+    let pbr = dependency_shaders_dir("DEP_NARA_PBR_SHADER_SHADERS_SHADERS_DIR")?;
+    let resolver = MultiRootResolver::new([shaders.clone(), pbr.clone(), core]);
     let out = write_builtins(&resolver, SHADERS)?;
-    // Material bases already contain the imported PBR declarations and their authored hooks.
-    let view = include_str!("shaders/pbr/motion_view.wesl");
-    let (_, replay) = include_str!("shaders/pbr/motion_mesh.wesl")
-        .split_once("// Material replay declarations.")
-        .ok_or("missing material replay declarations")?;
-    fs::write(out.join("motion_material.txt"), format!("{view}\n{replay}"))?;
-    // Keep the stock material base stable for previously cooked shader products.
-    let lut = core_shaders.join("pbr/froxel_lut.wesl");
-    println!("cargo:rerun-if-changed={}", lut.display());
-    let lut = fs::read_to_string(lut)?;
-    let path = core_shaders.join("pbr/surface_view.wesl");
-    println!("cargo:rerun-if-changed={}", path.display());
-    let surface_view = fs::read_to_string(path)?;
-    let (_, surface_view) = surface_view
-        .split_once("// View fog declarations shared with material replay.")
-        .ok_or("missing surface fog declarations")?;
-    let surface_view = format!("{lut}\n{surface_view}");
-    let transparent = include_str!("shaders/pbr/surface_view.wesl");
-    fs::write(
-        out.join("transparent_material.txt"),
-        format!("{surface_view}{transparent}"),
+    let motion = ["pbr/motion_view.wesl", "pbr/motion_mesh.wesl"].map(|path| shaders.join(path));
+    for (name, per_sample) in [("motion_material", false), ("motion_material_msaa", true)] {
+        write_replay(&out, name, &motion, &[("MOTION_SAMPLE", per_sample)])?;
+    }
+    let fog = ["pbr/froxel_lut.wesl", "pbr/surface_view.wesl"].map(|path| pbr.join(path));
+    let [lut, surface] = fog;
+    write_replay(
+        &out,
+        "transparent_material",
+        &[
+            lut.clone(),
+            surface.clone(),
+            shaders.join("pbr/transparent_mesh.wesl"),
+        ],
+        &[],
     )?;
-    let reflectance = core_shaders.join("post/reflectance_mesh.wesl");
-    println!("cargo:rerun-if-changed={}", reflectance.display());
-    let source = fs::read_to_string(reflectance)?;
-    let basis = core_shaders.join("post/reflection_basis.wesl");
-    println!("cargo:rerun-if-changed={}", basis.display());
-    let basis = fs::read_to_string(basis)?;
-    let (outputs, rest) = source
-        .split_once("// Full PBR layer attenuation.")
-        .ok_or("missing reflectance outputs")?;
-    let (full, rest) = rest
-        .split_once("// Lean PBR layer attenuation.")
-        .ok_or("missing full PBR replay")?;
-    let (lean, rest) = rest
-        .split_once("// Lit material replay.")
-        .ok_or("missing lean PBR replay")?;
-    let (lit, rest) = rest
-        .split_once("// Unlit material replay.")
-        .ok_or("missing lit replay")?;
-    let (unlit, entries) = rest
-        .split_once("// Material replay entry points.")
-        .ok_or("missing unlit replay")?;
-    for (tier, layers, value) in [
-        ("full", full, lit),
-        ("lean", lean, lit),
-        ("unlit", "", unlit),
+    let reflectance = [
+        lut,
+        surface,
+        shaders.join("post/reflection_basis.wesl"),
+        shaders.join("post/reflectance_mesh.wesl"),
+    ];
+    for (tier, full, lit) in [
+        ("full", true, true),
+        ("lean", false, true),
+        ("unlit", false, false),
     ] {
-        fs::write(
-            out.join(format!("reflectance_{tier}.txt")),
-            format!("{surface_view}{outputs}{basis}{layers}{value}{entries}"),
+        write_replay(
+            &out,
+            &format!("reflectance_{tier}"),
+            &reflectance,
+            &[("PBR_FULL", full), ("PBR_LIT", lit)],
         )?;
     }
+    Ok(())
+}
+
+#[cfg(feature = "wgpu")]
+fn write_replay(
+    out: &Path,
+    name: &str,
+    modules: &[PathBuf],
+    settings: &[(&str, bool)],
+) -> Result<(), Box<dyn Error>> {
+    let mut features = Features {
+        default: Feature::Error,
+        ..Features::default()
+    };
+    for &(feature, enabled) in settings {
+        features.set(feature, enabled);
+    }
+    let mut wgsl = String::new();
+    for path in modules {
+        let source = fs::read_to_string(path)?;
+        let mut unit: TranslationUnit = source
+            .parse()
+            .map_err(|error| format!("{}: {error}", path.display()))?;
+        condcomp(&mut unit, &features).map_err(|error| format!("{}: {error}", path.display()))?;
+        // The material base supplies imported declarations. Emit only the replay modules.
+        unit.imports.clear();
+        wgsl.push_str(&nara_shader_build::lowering::emit(&unit, |_, _, _| {}));
+    }
+    fs::write(out.join(format!("{name}.wgsl")), wgsl)?;
     Ok(())
 }

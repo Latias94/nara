@@ -311,7 +311,7 @@ fn submitted_mesh_uses_the_frozen_ray_but_reports_the_current_world_basis() {
     use nara_asset::model::MaterialAlphaMode;
     use nara_core::Affine3A;
     use nara_ecs::bevy_ecs::system::RunSystemOnce;
-    use nara_render_core::scene3d::{PresentedMeshDraw, PresentedMeshes3d, TargetMeshes};
+    use nara_render_3d::{PresentedMeshDraw, PresentedMeshes3d, TargetMeshes};
     use nara_scene::{FloatingOrigin3d, WorldOriginOffset3d};
 
     let base = 10_000.0;

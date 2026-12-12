@@ -9,7 +9,7 @@ use nara_render_data::RenderLayers;
 use nara_scene::spatial::{GlobalTransform3d, InheritedVisibility};
 
 use super::RayPickHit3d;
-use nara_render_core::scene3d::{PresentedMeshDraw, PresentedMeshes3d, StandardMaterial};
+use nara_render_3d::{PresentedMeshDraw, PresentedMeshes3d, StandardMaterial};
 use nara_render_data::{LodGroup3d, Mesh3d, MultiMesh3d};
 
 /// Opts a visible mesh into ray picking. Submitted views use their recorded draw geometry.

@@ -24,11 +24,6 @@ impl DeviceData {
             _ => None,
         };
         let depth = graph.write(0)?.target;
-        let view = record.data.uniform_view(
-            context.device,
-            &self.pipelines.depth_view_layout,
-            record.view.id,
-        )?;
         self.prepare_commands(
             context,
             record,
@@ -40,6 +35,7 @@ impl DeviceData {
             (None, None),
             recovery,
         )?;
+        let views = self.depth_view_groups(context.device, record)?;
         let mut features = features.map(|(base, features)| {
             let view = base.build(context.target.format, None, None, None);
             (base.active_cascades.is_some(), view, features)
@@ -80,12 +76,16 @@ impl DeviceData {
             pass.draw(0..3, 0..1);
             draws += 1;
         }
-        pass.set_bind_group(0, &view, &[]);
         pass.set_bind_group(1, &record.data.geometry, &[]);
         let recorded = batches
             .iter()
             .filter(|batch| !recovery || batch.indirect.is_some());
+        let mut bound_view = None;
         for (command, batch) in self.commands.iter().zip(recorded) {
+            if bound_view != Some(command.view) {
+                pass.set_bind_group(0, views.get(command.view)?, &[]);
+                bound_view = Some(command.view);
+            }
             if exclusions_only {
                 let slots = &record.draw_indices
                     [batch.instances.start as usize..batch.instances.end as usize];
@@ -130,11 +130,6 @@ impl DeviceData {
         first: bool,
     ) -> Result<(), WgpuRenderError> {
         let batches = &record.batches.outlines;
-        let view = record.data.uniform_view(
-            context.device,
-            &self.pipelines.depth_view_layout,
-            record.view.id,
-        )?;
         let load = if first {
             wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT)
         } else {
@@ -154,17 +149,36 @@ impl DeviceData {
             (scene_color, None),
             false,
         )?;
+        let views = self.depth_view_groups(context.device, record)?;
         let mut pass = attachments.begin(context.encoder, "nara_3d_outline_mask");
         set_viewport(&mut pass, record.view.viewport);
-        pass.set_bind_group(0, &view, &[]);
         pass.set_bind_group(1, &record.data.geometry, &[]);
         let mut draws = 0;
+        let mut bound_view = None;
         for (command, batch) in self.commands.iter().zip(batches) {
+            if bound_view != Some(command.view) {
+                pass.set_bind_group(0, views.get(command.view)?, &[]);
+                bound_view = Some(command.view);
+            }
             draws += command.draw(&mut pass, record.scene, batch.instances.clone());
         }
         drop(pass);
         context.record_draw_calls(draws);
         self.commands.clear();
         Ok(())
+    }
+
+    fn depth_view_groups(
+        &self,
+        device: &wgpu::Device,
+        record: ViewRecord<'_>,
+    ) -> Result<PbrViewGroups, WgpuRenderError> {
+        let mut views = PbrViewGroups::default();
+        views.prepare(self.commands.iter().map(|command| command.view), |key| {
+            record
+                .data
+                .camera_view(device, &self.pipelines, record.view.id, key)
+        })?;
+        Ok(views)
     }
 }

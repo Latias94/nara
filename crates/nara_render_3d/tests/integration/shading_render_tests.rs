@@ -16,7 +16,7 @@ use nara_render_core::{
     ViewportRect, build_image_render_frame_packet,
     gpu::{
         GpuContext, PostProcessStage, RenderInput, RenderPass, RenderPassContext, RenderReport,
-        Renderer, SelectionOutline, WgpuImageOutput, WgpuRenderError, post_process::HdrSettings,
+        Renderer, WgpuImageOutput, WgpuRenderError, post_process::HdrSettings,
     },
     graph::PassId,
 };
@@ -332,7 +332,7 @@ fn wireframe_draws_deformed_edges_and_preserves_outline_and_view_depth() {
         .register_post_process(
             PassId("test.shading_outline"),
             PostProcessStage::AfterToneMapping,
-            SelectionOutline::from_3d_mask(Outline3d::MASK_LABEL),
+            nara_render_3d::selection_outline_3d(),
         )
         .unwrap();
     let extent = probe.image.extent();

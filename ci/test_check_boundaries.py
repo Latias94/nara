@@ -1,4 +1,5 @@
 import re
+import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -186,6 +187,57 @@ class HeadlessPhysics2dGraphTests(unittest.TestCase):
                 with patch.object(check_boundaries, "packages", return_value={"nara", "nara_physics2d", package}):
                     with self.assertRaisesRegex(SystemExit, rf"includes forbidden packages: {package}$"):
                         check_boundaries.check_headless_physics_2d()
+
+
+class PbrBoundaryTests(unittest.TestCase):
+    def test_headless_interaction_checks_requested_features_and_requires_renderer_runtime(self):
+        runtime = {"nara", "nara_input", "nara_gameplay_3d", "nara_render_3d"}
+        with patch.object(check_boundaries, "packages", return_value=runtime) as graph:
+            check_boundaries.check_headless_3d_interaction()
+        graph.assert_any_call(
+            "-p", "nara", "--no-default-features", "--features", "headless,gameplay-3d,runtime-input",
+            "--target", "all", edges="normal,build",
+        )
+        for package in ("wgpu", "winit", "nara_pbr_shader"):
+            with self.subTest(package=package), patch.object(
+                check_boundaries, "packages", return_value=runtime | {package},
+            ):
+                with self.assertRaisesRegex(SystemExit, rf"includes forbidden packages: {package}$"):
+                    check_boundaries.check_headless_3d_interaction()
+
+    def test_core_rejects_retired_3d_features_and_pbr_sources(self):
+        with tempfile.TemporaryDirectory() as directory:
+            core = Path(directory)
+            manifest = core / "Cargo.toml"
+            for name in ("material-3d", "scene-3d"):
+                manifest.write_text(f"[features]\n{name} = []\n", encoding="utf-8")
+                with self.assertRaisesRegex(SystemExit, f"declares retired features: {name}"):
+                    check_boundaries.check_pbr_ownership(core)
+            manifest.write_text("[features]\n", encoding="utf-8")
+            shaders = core / "shaders" / "pbr"
+            shaders.mkdir(parents=True)
+            (shaders / "mesh.wesl").touch()
+            with self.assertRaisesRegex(SystemExit, "belongs in nara_pbr_shader"):
+                check_boundaries.check_pbr_ownership(core)
+
+    def test_pbr_rejects_renderer_and_ecs_dependencies_on_all_edges(self):
+        for forbidden in ("wgpu", "winit", "nara_ecs", "bevy_ecs", "nara_scene"):
+            with self.subTest(package=forbidden):
+                def graph(*args, edges):
+                    if args == ("-p", "nara_pbr_shader", "--all-features", "--target", "all"):
+                        self.assertEqual(edges, "normal,build,dev")
+                        return {"nara_pbr_shader", forbidden}
+                    return set()
+
+                with patch.object(check_boundaries, "packages", side_effect=graph):
+                    with self.assertRaisesRegex(SystemExit, rf"includes forbidden packages: {forbidden}$"):
+                        check_boundaries.check_pbr_ownership()
+
+    def test_shipping_wesl_check_walks_only_runtime_edges(self):
+        with patch.object(check_boundaries, "packages", return_value={"nara", "wesl"}) as graph:
+            with self.assertRaisesRegex(SystemExit, "includes forbidden packages: wesl"):
+                check_boundaries.check_runtime_wesl("nara", "--features", "full-3d")
+        graph.assert_called_once_with("-p", "nara", "--features", "full-3d", edges="normal")
 
 
 class Dev2dGraphTests(unittest.TestCase):

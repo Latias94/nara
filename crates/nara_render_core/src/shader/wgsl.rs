@@ -14,7 +14,7 @@ pub fn parse_wgsl(source: &str) -> Result<naga::Module, String> {
     parse(source, |_| None)
 }
 
-pub(crate) fn parse(
+pub fn parse(
     source: &str,
     origin: impl Fn(usize) -> Option<String>,
 ) -> Result<naga::Module, String> {
@@ -43,7 +43,7 @@ pub fn validate_wgsl(module: &naga::Module, source: &str) -> Result<ModuleInfo, 
     validate(module, source, |_| None)
 }
 
-pub(crate) fn validate(
+pub fn validate(
     module: &naga::Module,
     source: &str,
     origin: impl Fn(usize) -> Option<String>,

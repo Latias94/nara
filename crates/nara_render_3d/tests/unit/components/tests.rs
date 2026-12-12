@@ -15,6 +15,7 @@ use nara_ecs::World;
 use nara_scene::spatial::MorphWeights3d;
 
 use super::*;
+use crate::StandardMaterial;
 
 #[test]
 fn material_builders_validate_and_keep_the_original_asset() -> Result<(), Material3dAssetError> {

@@ -29,12 +29,10 @@ use nara_audio::{
     AudioCodec, AudioStreamPlayer, cooked_audio_fits_static_limit, validate_cooked_audio,
 };
 use nara_core::{AssetId, EntityUuid, Vec4, vfs::DirAssetSource};
+use nara_pbr_shader::{Material3dShaderAsset, PSO_MANIFEST, PSO_MANIFEST_COOKED};
 use nara_reflect::ComponentSchemaCatalog;
 use nara_render_2d::material::SpriteMaterialAsset;
-use nara_render_core::{
-    material::{Material3dShaderAsset, PSO_MANIFEST, PSO_MANIFEST_COOKED},
-    shader::validate_post_process_wgsl,
-};
+use nara_render_core::shader::validate_post_process_wgsl;
 use nara_render_data::{
     FoliageField3dSource, IrradianceProbe3d, LightCookie3d, LightmapAtlas3d, LodGroup3d,
     Mesh2dSource, MultiMesh2d, MultiMesh3d, ParticleEmitter2d, SpriteMaterialData, Terrain3dSource,

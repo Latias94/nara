@@ -189,7 +189,7 @@ fn open_project_assets(project: &Path, paths: &ProjectPaths) -> GameResult<Runti
     register_png_importer(&mut importers)?;
     register_audio_importer(&mut importers)?;
     nara::render_core::shader::register_post_process_wesl_importer(&mut importers)?;
-    nara::render_core::shader::register_material_3d_wesl_importer(&mut importers)?;
+    nara::pbr_shader::register_material_3d_wesl_importer(&mut importers)?;
     nara::ui::authoring::register_fret_importers(&mut importers)?;
     register_raw_importer(&mut importers)?;
     Ok(

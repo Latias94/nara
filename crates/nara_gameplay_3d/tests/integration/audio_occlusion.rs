@@ -98,7 +98,7 @@ fn assert_blocked_response(app: &App, emitter: Entity, initial: f32, delta: Dura
 fn audio_listener_and_occlusion_sample_the_blended_camera_pose() {
     use nara_gameplay_3d::{CameraBrain3d, CameraRig3dPlugin, VirtualCamera3d};
     use nara_input::InputPlugin;
-    use nara_render_core::scene3d::Camera3d;
+    use nara_render_3d::Camera3d;
 
     let mut app = app();
     app.add_plugins((InputPlugin, CameraRig3dPlugin)).unwrap();

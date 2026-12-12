@@ -45,7 +45,7 @@ use nara_scene::{
 };
 use nara_window::{CursorGrabMode, CursorOptions, PrimaryWindowId, Window};
 
-use nara_render_core::scene3d::{
+use nara_render_3d::camera::{
     Camera3d, Camera3dExtractSet, CameraShotOverride3d, CameraShotOverrides3d,
 };
 
@@ -78,7 +78,7 @@ impl Plugin for CameraRig3dPlugin {
     }
 
     fn build(&self, app: &mut App) -> Result<(), PluginError> {
-        nara_render_core::scene3d::install_camera3d_extraction(app)?;
+        nara_render_3d::camera::install_camera3d_extraction(app)?;
         app.register_required_components::<CameraBrain3d, Camera3d>(CAMERA_RIG_3D_PLUGIN_ID)?;
         app.register_required_components::<CameraBrain3d, CameraBlendTiming3d>(
             CAMERA_RIG_3D_PLUGIN_ID,

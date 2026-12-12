@@ -2,7 +2,7 @@ use std::ops::Range;
 
 use nara_render_core::gpu::{GpuMesh, RenderPassContext, WgpuRenderError};
 
-use crate::{MaterialLayoutTier, MsaaSamples, material::MATERIAL_BIND_GROUP};
+use crate::{MsaaSamples, material::MATERIAL_BIND_GROUP};
 
 use super::{
     DeviceData, MeshPool, Scene, ViewRecord,
@@ -11,7 +11,7 @@ use super::{
     material::Alpha,
     mesh::{index_ranges, mesh_upload, pack_vertices, upload_wireframe_indices},
     mesh_pool::PooledMesh,
-    pipeline::{MeshPipeline, PassPipeline},
+    pipeline::{MeshPipeline, PassPipeline, PbrViewLayoutKey},
     shadows,
 };
 
@@ -19,7 +19,7 @@ impl DeviceData {
     pub(super) fn command(
         &mut self,
         context: &mut RenderPassContext<'_>,
-        (scene, pool, frame, wireframe): (&Scene, Option<&MeshPool>, u64, bool),
+        (scene, pool, frame, wireframe, cloud): (&Scene, Option<&MeshPool>, u64, bool, bool),
         index: usize,
         pass: DrawPass,
         scene_color: SceneColorViews<'_>,
@@ -38,7 +38,7 @@ impl DeviceData {
         };
         let occluded = matches!(pass, DrawPass::Outline(_)) && scene.outline(index) == Some(true);
         let layer = DrawLayer::new(key.alpha, draw.route.scene_color, wireframe);
-        let kind = PassPipeline::new(pass, key, occluded, layer);
+        let kind = PassPipeline::new(pass, key, occluded, layer).with_cloud(cloud);
         let (prepared, custom_group) =
             self.material_pipeline(context, kind, draw, material, scene_color, frame)?;
         let tier = prepared.tier;
@@ -86,8 +86,7 @@ impl DeviceData {
             pipeline: prepared.pipeline,
             textures,
             custom_group,
-            view_tier: tier,
-            transmission: prepared.transmission,
+            view: prepared.view,
             wireframe_edges,
         })
     }
@@ -158,8 +157,7 @@ pub(super) struct DrawCommand {
     pipeline: wgpu::RenderPipeline,
     textures: Option<wgpu::BindGroup>,
     custom_group: Option<wgpu::BindGroup>,
-    pub(super) view_tier: MaterialLayoutTier,
-    pub(super) transmission: bool,
+    pub(super) view: PbrViewLayoutKey,
     wireframe_edges: bool,
 }
 

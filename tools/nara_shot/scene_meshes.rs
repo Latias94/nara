@@ -341,10 +341,13 @@ impl RenderViewPass for MaterialProbePass {
 
 fn material_rejection(error: &WgpuRenderError) -> CaptureMissingMaterialReason {
     match error {
-        WgpuRenderError::Material3dResource(Material3dResourceError::Missing { .. }) => {
-            CaptureMissingMaterialReason::MissingResource
-        }
-        WgpuRenderError::Material3dResource(_) => CaptureMissingMaterialReason::InvalidResource,
+        WgpuRenderError::Pass(error) => match error.downcast_ref::<Material3dResourceError>() {
+            Some(Material3dResourceError::Missing { .. }) => {
+                CaptureMissingMaterialReason::MissingResource
+            }
+            Some(_) => CaptureMissingMaterialReason::InvalidResource,
+            None => CaptureMissingMaterialReason::OtherRejection,
+        },
         WgpuRenderError::Validation(_) => CaptureMissingMaterialReason::PipelineRejected,
         _ => CaptureMissingMaterialReason::OtherRejection,
     }

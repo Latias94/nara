@@ -4,12 +4,12 @@ use std::error::Error;
 
 use nara::{
     asset::image::{ImageAsset, ImageColorSpace, ImageExtent, ImageFormat, SamplerDescriptor},
-    prelude::{Material3d, Material3dOptions, MaterialParameters, Vec3},
-    render_core::{
-        material::{MaterialParameterLayout, PsoAlphaMode, PsoPassMask, compile_material_3d_wesl},
-        shader::WeslSource,
+    pbr_shader::{
+        Material3dOptions, Material3dShaderAsset, MaterialLayoutTier, PsoAlphaMode, PsoPassMask,
+        compile_material_3d_wesl,
     },
-    render3d::{Material3dShaderAsset, MaterialLayoutTier},
+    prelude::{Material3d, MaterialParameters, Vec3},
+    render_core::{material::MaterialParameterLayout, shader::WeslSource},
 };
 
 use crate::prewarm::FoundryPrewarm;
@@ -131,7 +131,7 @@ fn compile(
     source: &str,
     options: Material3dOptions,
     layout: Option<&MaterialParameterLayout>,
-) -> Result<Material3dShaderAsset, nara::render_core::material::Material3dShaderError> {
+) -> Result<Material3dShaderAsset, nara::pbr_shader::Material3dShaderError> {
     let shader =
         compile_material_3d_wesl(WeslSource::new(path, source), layout, options, |path, _| {
             if path == "materials/plasma_palette.wesl" {

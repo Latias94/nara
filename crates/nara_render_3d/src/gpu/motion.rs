@@ -397,9 +397,10 @@ enum Fullscreen {
 enum ResourceKey {
     Buffer(wgpu::Buffer, u64, Option<wgpu::BufferSize>),
     Texture(wgpu::TextureView),
+    Sampler(wgpu::Sampler),
 }
 
-type GroupKey = (wgpu::BindGroupLayout, [Option<(u32, ResourceKey)>; 4]);
+type GroupKey = (wgpu::BindGroupLayout, [Option<(u32, ResourceKey)>; 6]);
 type Residency = [Option<Weak<()>>; 2];
 
 struct CachedGroup {
@@ -433,7 +434,10 @@ impl MotionBindings {
                     wgpu::BindingResource::TextureView(view) => {
                         ResourceKey::Texture((*view).clone())
                     }
-                    _ => unreachable!("motion bindings use only buffers and texture views"),
+                    wgpu::BindingResource::Sampler(sampler) => {
+                        ResourceKey::Sampler((*sampler).clone())
+                    }
+                    _ => unreachable!("unexpected motion binding resource"),
                 };
                 Some((entry.binding, resource))
             }),
@@ -603,7 +607,8 @@ impl DeviceData {
             )
         });
         let upload = motion.upload(context, record.view, inputs, instances, &self.pipelines)?;
-        let geometry = if let Some((poses, joints)) = upload.geometry {
+        let mut views = super::frame::PbrViewGroups::default();
+        if let Some((poses, joints)) = upload.geometry {
             let scene_color = (!record.batches.scene_color_opaque().is_empty())
                 .then(|| graph.read(1).map(|read| read.target.view))
                 .transpose()?;
@@ -618,24 +623,30 @@ impl DeviceData {
                 (scene_color, None),
                 false,
             )?;
-            Some(self.motion.groups.group(
-                context,
-                self.pipelines.motion_view_layout(),
-                (
-                    "nara_3d_motion_geometry",
-                    &[
-                        record.data.view_uniform_entry(record.view.id)?,
-                        upload.uniform.entry(VIEW_BINDING, &upload.buffer),
-                        poses.entry(POSE_BINDING, &upload.buffer),
-                        joints.entry(JOINT_BINDING, &upload.buffer),
+            let view = record.data.view_uniform_entry(record.view.id)?;
+            let wind = &record.data.wind;
+            views.prepare(self.commands.iter().map(|command| command.view), |key| {
+                let mut entries = vec![
+                    view.clone(),
+                    upload.uniform.entry(VIEW_BINDING, &upload.buffer),
+                    poses.entry(POSE_BINDING, &upload.buffer),
+                    joints.entry(JOINT_BINDING, &upload.buffer),
+                ];
+                if key.wind_field {
+                    entries.extend(wind.entries());
+                }
+                Ok(self.motion.groups.group(
+                    context,
+                    self.pipelines.view_layout(key),
+                    ("nara_3d_motion_geometry", &entries),
+                    [
+                        Some(upload.residency.clone()),
+                        key.wind_field.then(|| wind.residency.clone()),
                     ],
-                ),
-                [Some(upload.residency.clone()), None],
-                record.frame,
-            ))
-        } else {
-            None
-        };
+                    record.frame,
+                ))
+            })?;
+        }
         let depth = graph.read(0)?.target.view;
         let (mode, binding) = match record.samples {
             MsaaSamples::Off => (Fullscreen::Surface, 2),
@@ -655,10 +666,14 @@ impl DeviceData {
         set_viewport(&mut pass, record.view.viewport);
         draw_fullscreen(&mut pass, &pipeline, &group);
         let mut draws = 1;
-        if let Some(geometry) = &geometry {
-            pass.set_bind_group(0, geometry, &[]);
+        if upload.geometry.is_some() {
             pass.set_bind_group(1, &record.data.geometry, &[]);
+            let mut bound_view = None;
             for (command, batch) in self.commands.iter().zip(batches) {
+                if bound_view != Some(command.view) {
+                    pass.set_bind_group(0, views.get(command.view)?, &[]);
+                    bound_view = Some(command.view);
+                }
                 // Indirect draws have already populated depth. Replaying the original
                 // instance ranges lets the equal-depth test select the visible surface.
                 draws += command.draw(&mut pass, record.scene, batch.instances.clone());

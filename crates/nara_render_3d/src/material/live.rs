@@ -2,7 +2,8 @@ use std::{collections::HashMap, sync::Arc};
 
 use nara_asset::{AssetSlotRevision, Assets, Handle};
 use nara_ecs::World;
-use nara_render_core::{material::CompiledMaterial3d, shader::ShaderAssetFailure};
+use nara_pbr_shader::CompiledMaterial3d;
+use nara_render_core::shader::ShaderAssetFailure;
 
 use super::{
     Material3d, Material3dShaderAsset, Material3dShaderError, MaterialParameterValues,

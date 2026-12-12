@@ -91,9 +91,9 @@ pub use pass::{
 pub use pipeline_cache::PersistentPipelineCache;
 pub use post_process::{
     BloomSettings, ColorGrading, ColorGradingLut, ColorGradingSettings, CustomPostProcess,
-    CustomPostProcessError, Fxaa, FxaaSettings, LutDomain, OutlineSettings3d, PostProcessPass,
-    PostProcessSettings, PostProcessStage, PostProcessViewScope, ScreenFadeSettings,
-    SelectionOutline, Vignette, VignetteSettings,
+    CustomPostProcessError, Fxaa, FxaaSettings, LutDomain, PostProcessPass, PostProcessSettings,
+    PostProcessStage, PostProcessViewScope, ScreenFadeSettings, SelectionOutline, Vignette,
+    VignetteSettings,
 };
 pub use readback::{ReadbackError, encode_rgba8_png};
 #[cfg(not(target_family = "wasm"))]

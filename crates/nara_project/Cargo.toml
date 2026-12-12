@@ -41,7 +41,8 @@ nara_nav = { workspace = true, optional = true, features = ["nav-bake"] }
 nara_physics2d = { workspace = true, optional = true }
 nara_physics3d = { workspace = true, optional = true }
 nara_render_2d = { workspace = true, optional = true, features = ["material-authoring", "shader-wesl"] }
-nara_render_core = { workspace = true, optional = true, features = ["authoring", "material-3d", "shader-wesl"] }
+nara_pbr_shader = { workspace = true, optional = true, features = ["authoring", "shader-wesl"] }
+nara_render_core = { workspace = true, optional = true, features = ["authoring", "material", "shader-wesl"] }
 nara_render_data = { workspace = true, optional = true, features = ["authoring"] }
 nara_scene = { workspace = true, optional = true, features = ["authoring"] }
 nara_ui = { workspace = true, optional = true, features = ["font", "fret-authoring"] }
@@ -76,6 +77,7 @@ delivery = [
     "nara_audio/authoring",
     "nara_content/cook",
     "dep:nara_nav",
+    "dep:nara_pbr_shader",
     "dep:nara_render_2d",
     "dep:nara_render_core",
     "dep:nara_ui",

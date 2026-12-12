@@ -354,8 +354,19 @@ impl Gpu3dPass {
                 let bindings = gpu
                     .color_bindings
                     .as_ref()
-                    .and_then(|bindings| bindings.lean.as_ref())
-                    .map(|group| (&gpu.pipelines.view_layout, group));
+                    .and_then(|bindings| {
+                        bindings
+                            .groups
+                            .get(super::pipeline::PbrViewLayoutKey::LIT)
+                            .ok()
+                    })
+                    .map(|group| {
+                        (
+                            gpu.pipelines
+                                .view_layout(super::pipeline::PbrViewLayoutKey::LIT),
+                            group,
+                        )
+                    });
                 Some(bindings.ok_or(WgpuRenderError::InvalidTarget(
                     "3D feature stage requires scene lighting bindings",
                 ))?)
@@ -610,6 +621,7 @@ impl Gpu3dPass {
             after_opaque_needs_cascades: opaque.cascades,
             after_opaque: opaque.active,
             gtao: schedule::needs_gtao(batches, settings, feature_depth),
+            cloud_shadow: cloud_shadow.is_some(),
             surface_replay: ((self.normal_views.contains(&view.id)
                 && batches.shading != crate::CameraShading3d::Wireframe)
                 || settings.is_some_and(|settings| settings.ssr))

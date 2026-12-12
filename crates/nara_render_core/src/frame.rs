@@ -331,15 +331,12 @@ impl RenderFramePacket {
         self
     }
 
-    pub(crate) fn resolve_world_origin(&self, _world: &nara_ecs::World) -> [f64; 3] {
-        if let Some(offset) = self.world_origin_offset {
-            return offset;
-        }
-        #[cfg(feature = "scene-3d")]
-        if let Some(origin) = _world.get_resource::<nara_scene::WorldOriginOffset3d>() {
-            return origin.accumulated_offset;
-        }
-        [0.0; 3]
+    pub(crate) fn resolve_world_origin(&self, world: &nara_ecs::World) -> [f64; 3] {
+        self.world_origin_offset.unwrap_or_else(|| {
+            world
+                .get_resource::<crate::view::RenderWorldOrigin>()
+                .map_or([0.0; 3], |origin| (origin.0)(world))
+        })
     }
 
     /// Clones this window frame for an image execution target of the same physical extent.

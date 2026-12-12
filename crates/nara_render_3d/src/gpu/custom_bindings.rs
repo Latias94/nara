@@ -4,10 +4,8 @@ use std::{
 };
 
 use nara_asset::image::SamplerDescriptor;
-use nara_render_core::{
-    gpu::{RenderPassContext, WgpuRenderError},
-    material::{Material3dBindingKind, Material3dResourceLayout},
-};
+use nara_pbr_shader::{Material3dBindingKind, Material3dResourceLayout};
+use nara_render_core::gpu::{RenderPassContext, WgpuRenderError};
 
 use crate::{
     Material3d, Material3dResourceError,

@@ -5,8 +5,6 @@ use std::{
     sync::Arc,
 };
 
-#[cfg(test)]
-use crate::shader::builtin::IBL_BAKE;
 use nara_asset::image::{ImageAsset, ImageContentHash, SamplerDescriptor};
 use nara_core::Vec3;
 use nara_ecs::{Entity, bevy_ecs::world::WorldId};

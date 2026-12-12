@@ -19,11 +19,9 @@ use nara_core::{AssetId, Color, Vec4};
 #[cfg(feature = "render")]
 use nara_ecs::{ChildOf, Entity, Mut, World, bevy_ecs::world::WorldId};
 #[cfg(feature = "render")]
-use nara_render_3d::{Material3d, Material3dOptions, Mesh3d, StandardMaterial};
+use nara_pbr_shader::{Material3dShaderAsset, Material3dShaderError, compile_material_3d};
 #[cfg(feature = "render")]
-use nara_render_core::material::{
-    Material3dShaderAsset, Material3dShaderError, compile_material_3d,
-};
+use nara_render_3d::{Material3d, Material3dOptions, Mesh3d, StandardMaterial};
 use nara_render_data::{LodGroup3d, LodLevel3d, MaterialInstanceData3d};
 #[cfg(feature = "render")]
 use nara_scene::spatial::Transform3d;

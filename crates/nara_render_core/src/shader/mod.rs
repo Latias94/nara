@@ -30,18 +30,13 @@ const MAX_SHADER_SOURCE_BYTES: usize = 1024 * 1024;
 
 #[cfg(all(
     feature = "authoring",
-    feature = "material-3d",
-    feature = "shader-wesl",
-    any(unix, windows)
-))]
-pub use self::import::register_material_3d_wesl_importer;
-#[cfg(all(
-    feature = "authoring",
     feature = "material",
     feature = "shader-wesl",
     any(unix, windows)
 ))]
-pub use self::import::{lower_project_wesl, register_post_process_wesl_importer};
+pub use self::import::{
+    lower_project_wesl, lower_project_wesl_with, register_post_process_wesl_importer,
+};
 #[doc(hidden)]
 #[cfg(all(feature = "wgpu", not(target_family = "wasm")))]
 pub use self::native_pipeline_job::NativePipelineJob;
@@ -60,7 +55,7 @@ pub use self::reload::ShaderAssetFailure;
 #[cfg(feature = "shader-wesl")]
 pub use self::wesl::{
     LoweredWesl, WeslError, WeslSource, compile_wesl, lower_wesl, lower_wesl_modules,
-    validate_shader_wgsl, wesl_library_fingerprint,
+    validate_shader_wgsl, wesl_library_fingerprint, wesl_library_fingerprint_with,
 };
 #[cfg(all(feature = "material", feature = "shader-wesl"))]
 pub use self::wesl::{compile_post_process_wesl, compile_post_process_wesl_modules};

@@ -5,7 +5,7 @@ use nara_ecs::{
     World,
     bevy_ecs::{entity::EntityHashMap, lifecycle::Discard, world::DeferredWorld},
 };
-use nara_render_core::scene3d::Camera3d;
+use nara_render_3d::Camera3d;
 use nara_render_data::Projection3d;
 use nara_render_data::camera_effects::CameraCutReader;
 pub use nara_render_data::virtual_camera3d::{CameraBrain3d, CameraShot3d, VirtualCamera3d};

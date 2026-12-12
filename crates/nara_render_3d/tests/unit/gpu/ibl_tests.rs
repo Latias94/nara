@@ -2,6 +2,7 @@ use naga::ShaderStage;
 use nara_render_core::material::shader::{parse_wgsl, validate_wgsl};
 
 use super::*;
+use crate::shader::builtin::IBL_BAKE;
 
 #[cfg(not(target_family = "wasm"))]
 #[path = "ibl_render_tests.rs"]

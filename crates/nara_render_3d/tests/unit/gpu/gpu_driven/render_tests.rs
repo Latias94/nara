@@ -776,6 +776,9 @@ impl Probe {
         for &(_, view) in &targets {
             views.push(view);
         }
+        if let Some(origin) = world.get_resource::<WorldOriginOffset3d>() {
+            views.set_world_origin_offset(origin.accumulated_offset);
+        }
         let mut builder = RenderFrameBuilder::new(self.generation, self.frame, &views);
         for (image, _) in targets {
             builder.add_image(image);

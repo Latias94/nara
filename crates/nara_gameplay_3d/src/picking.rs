@@ -15,10 +15,10 @@ use nara_input::{
 };
 #[cfg(feature = "physics")]
 use nara_physics3d::{PhysicsQueryFilter3d, PhysicsWorld3d};
+use nara_render_3d::PresentedMeshDraw;
 use nara_render_core::{
     PresentedRay3d, RenderPresentationStamp, RenderViewId, WorldPointer,
     runtime_integration::{PresentedDepthPanels, WorldPointerHits3d},
-    scene3d::PresentedMeshDraw,
 };
 use nara_render_data::RenderLayers;
 #[cfg(feature = "physics")]
@@ -93,7 +93,7 @@ impl RayPickQuery3d<'_, '_> {
     /// Finds the closest hit through this exact presented view, including submitted RTT images.
     /// Hit points use the current local world origin, even when the presented ray uses an older one.
     ///
-    /// Submitted views require [`nara_render_core::scene3d::PresentedMeshes3d`] to be initialized before the
+    /// Submitted views require [`nara_render_3d::PresentedMeshes3d`] to be initialized before the
     /// first render submission (automatically registered by [`RayPick3dPlugin`] and
     /// `DefaultPlugins`).
     #[must_use]
@@ -173,7 +173,7 @@ impl RayPickQuery3d<'_, '_> {
 
     /// Returns the nearest solid collider or opaque mesh that can obscure a depth-tested panel.
     ///
-    /// Submitted views require [`nara_render_core::scene3d::PresentedMeshes3d`] to be initialized before the
+    /// Submitted views require [`nara_render_3d::PresentedMeshes3d`] to be initialized before the
     /// first render submission (automatically registered by [`RayPick3dPlugin`] and
     /// `DefaultPlugins`).
     #[must_use]
@@ -326,7 +326,7 @@ impl Plugin for RayPick3dPlugin {
     }
 
     fn build(&self, app: &mut App) -> Result<(), PluginError> {
-        app.init_resource::<nara_render_core::scene3d::PresentedMeshes3d>()?
+        app.init_resource::<nara_render_3d::PresentedMeshes3d>()?
             .init_resource::<WorldPointerHits3d>()?
             .init_resource::<StaleWindows>()?
             .init_resource::<PointerRoutes>()?

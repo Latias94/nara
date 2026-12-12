@@ -14,6 +14,7 @@ use nara_asset::{
 };
 use nara_core::{Color, Mat4, Vec3};
 use nara_ecs::{Schedule, World};
+use nara_pbr_shader::{Material3dShaderAssetError, Material3dShaderError, compile_material_3d};
 use nara_render_3d::{
     Camera3d, Gpu3dPass, Material3d, Material3dOptions, Material3dShaderAsset, MaterialLayoutTier,
     Mesh3d, Projection3d, StandardMaterial,
@@ -23,7 +24,6 @@ use nara_render_core::{
     RenderImage2d, RenderImagePacket, RenderTarget, RenderViewId, ViewDimension, ViewportRect,
     build_image_render_frame_packet,
     gpu::{GpuContext, RenderInput, Renderer, readback_rgba8, write_rgba8_png},
-    material::{Material3dShaderAssetError, Material3dShaderError, compile_material_3d},
 };
 use nara_scene::spatial::{Transform3d, propagate_spatial_3d, register_spatial_3d};
 

@@ -13,16 +13,14 @@ use nara_ecs::{
         world::WorldId,
     },
 };
+use nara_pbr_shader::{Material3dShaderAsset, PsoManifest};
 use nara_render_core::{
     Extent2d, ExtractedView, RenderTarget, RenderViewId, ViewLoadOp, ViewportRect,
     gpu::{
         GpuContext, GpuEpoch, GpuMeshCache, PersistentPipelineCache, WgpuRenderError,
         begin_raster_pass, depth_attachment, premultiplied_clear_color,
     },
-    material::{Material3dShaderAsset, PsoManifest},
 };
-#[cfg(test)]
-use nara_render_core::{RenderFramePacket, RenderImage2d, gpu::RenderViewPass};
 use nara_scene::spatial::GlobalTransform3d;
 
 mod auto_exposure;
@@ -252,17 +250,31 @@ impl Gpu3dPass {
     /// Derives a driver-cache fingerprint from the stock shaders and a cooked shader inventory.
     #[must_use]
     pub fn pso_shader_fingerprint(manifest: &PsoManifest) -> blake3::Hash {
-        use nara_render_core::shader::builtin::{
-            PBR, PBR_FALLBACK_FULL, PBR_FALLBACK_LEAN, PBR_FALLBACK_UNLIT, PBR_TRANSMISSION,
+        use nara_pbr_shader::builtin::{
+            PBR, PBR_FALLBACK_FULL, PBR_FALLBACK_FULL_NO_CLOUD, PBR_FALLBACK_LEAN,
+            PBR_FALLBACK_UNLIT, PBR_NO_CLOUD, PBR_TRANSMISSION, PBR_TRANSMISSION_NO_CLOUD,
+            PBR_VIEW_FULL, PBR_VIEW_FULL_CLOUD, PBR_VIEW_FULL_CLOUD_WIND, PBR_VIEW_FULL_WIND,
+            PBR_VIEW_LEAN, PBR_VIEW_LEAN_WIND, PBR_VIEW_UNLIT, PBR_VIEW_UNLIT_WIND,
         };
         let mut fingerprint = blake3::Hasher::new();
-        fingerprint.update(b"nara.pso.3d.v1");
+        fingerprint.update(b"nara.pso.3d.v2");
         for source in [
             PBR,
+            PBR_NO_CLOUD,
             PBR_FALLBACK_FULL,
+            PBR_FALLBACK_FULL_NO_CLOUD,
             PBR_FALLBACK_LEAN,
             PBR_FALLBACK_UNLIT,
             PBR_TRANSMISSION,
+            PBR_TRANSMISSION_NO_CLOUD,
+            PBR_VIEW_FULL,
+            PBR_VIEW_FULL_CLOUD,
+            PBR_VIEW_FULL_WIND,
+            PBR_VIEW_FULL_CLOUD_WIND,
+            PBR_VIEW_LEAN,
+            PBR_VIEW_LEAN_WIND,
+            PBR_VIEW_UNLIT,
+            PBR_VIEW_UNLIT_WIND,
         ] {
             fingerprint.update(blake3::hash(source.as_bytes()).as_bytes());
         }
@@ -521,18 +533,20 @@ struct ViewRecord<'a> {
     after_opaque_needs_cascades: bool,
     after_opaque: bool,
     gtao: bool,
+    cloud_shadow: bool,
     surface_replay: bool,
     seed_prior: bool,
     frame: u64,
 }
 
 impl<'a> ViewRecord<'a> {
-    fn mesh_draw_context(self) -> (&'a Scene, Option<&'a MeshPool>, u64, bool) {
+    fn mesh_draw_context(self) -> (&'a Scene, Option<&'a MeshPool>, u64, bool, bool) {
         (
             self.scene,
             self.pool,
             self.frame,
             self.batches.shading == crate::CameraShading3d::Wireframe,
+            self.cloud_shadow,
         )
     }
 }

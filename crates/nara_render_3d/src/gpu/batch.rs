@@ -1,5 +1,3 @@
-#[cfg(test)]
-use std::sync::Arc;
 use std::{cell::OnceCell, collections::HashMap, ops::Range};
 
 use nara_ecs::Entity;
@@ -28,9 +26,6 @@ use super::{
 
 mod scratch;
 pub(super) use scratch::BatchScratch;
-#[cfg(test)]
-use scratch::{BatchKey, append_batches};
-
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(super) enum DrawLayer {
     Opaque,

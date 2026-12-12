@@ -5,16 +5,20 @@ use std::{
 };
 
 use nara_asset::{AssetProductRef, model::MeshTopology};
-use nara_render_core::{
-    gpu::GpuContext,
-    material::{
-        Material3dShaderAsset, PsoAlphaMode, PsoManifest, PsoManifestEntry, PsoPassMask,
-        compile_material_3d,
-    },
+use nara_pbr_shader::{
+    Material3dShaderAsset, PsoAlphaMode, PsoManifest, PsoManifestEntry, PsoPassMask,
+    compile_material_3d,
 };
+use nara_render_core::gpu::GpuContext;
 
 use super::*;
-use crate::{MsaaSamples, PsoPrewarmTarget, gpu::material::Alpha};
+use crate::{
+    MsaaSamples, PsoPrewarmTarget,
+    gpu::{
+        material::Alpha,
+        pipeline::{DrawLayer, MeshPipeline},
+    },
+};
 
 fn request_gpu() -> GpuContext {
     GpuContext::request(
@@ -47,6 +51,7 @@ fn mesh_variant(format: wgpu::TextureFormat, reflected: bool) -> PassPipeline {
         format,
         MsaaSamples::Off,
         DrawLayer::Opaque,
+        false,
     )
 }
 

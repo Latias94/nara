@@ -1,11 +1,14 @@
 use naga::{AddressSpace, Binding, BuiltIn, ImageClass, ShaderStage, TypeInner};
 use nara_render_core::material::shader::{has_exact_entry_points, parse_wgsl, validate_wgsl};
 
+use super::compiler::ReplayShader;
 use super::*;
 use crate::Material3d;
 use crate::gpu::{
     clusters::ClusterView,
     fog::ViewFog,
+    lighting::LightData,
+    local_shadows::TileData,
     reflections::{ProbeHeader, ReflectionProbeData},
 };
 
@@ -40,14 +43,15 @@ fn pbr_permutations_preserve_entry_points_coverage_and_invariant_position() {
     for source in [
         material.shader().source(),
         PBR,
-        nara_render_core::shader::builtin::PBR_FALLBACK_FULL,
+        PBR_NO_CLOUD,
+        nara_pbr_shader::builtin::PBR_FALLBACK_FULL,
         PBR_FALLBACK_LEAN,
         PBR_FALLBACK_UNLIT,
     ] {
         let module = parse_wgsl(source).unwrap();
         let info = validate_wgsl(&module, source).unwrap();
         let mut expected = expected.to_vec();
-        if source == PBR {
+        if matches!(source, PBR | PBR_NO_CLOUD) {
             expected.push(("vs_mesh_indirect", ShaderStage::Vertex));
             expected.extend([
                 ("vs_sky", ShaderStage::Vertex),
@@ -101,11 +105,12 @@ fn reflectance_replay_validates_every_stock_fallback_and_custom_tier() {
             },
         )
         .unwrap();
-        let stock = (tier == MaterialLayoutTier::FullPbr).then_some(PBR);
-        let sources = [fallback_source(tier), custom.shader().source()]
+        let gpu = custom.shader().gpu_source(false);
+        let stock = (tier == MaterialLayoutTier::FullPbr).then_some(PBR_NO_CLOUD);
+        for base in [stock_source(tier, true, false, false), &gpu]
             .into_iter()
-            .chain(stock);
-        for base in sources {
+            .chain(stock)
+        {
             let (prefix, source) = ReplayShader::reflectance(tier, base);
             let module = parse_wgsl(&source).unwrap_or_else(|error| panic!("{tier:?}: {error}"));
             validate_wgsl(&module, &source).unwrap_or_else(|error| panic!("{tier:?}: {error}"));

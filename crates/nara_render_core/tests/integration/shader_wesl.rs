@@ -46,10 +46,6 @@ fn each_public_helper_lowers_to_a_shader_without_extra_bindings_or_entry_points(
         ("core::color::aces_fitted", "aces_fitted(vec3f(1.0))"),
         ("core::math::unit", "unit(vec3f(1.0), vec3f(0.0))"),
         (
-            "pbr::brdf::direct_brdf",
-            "direct_brdf(vec3f(0.5), vec3f(0.04), 0.0, 0.5, vec3f(0, 0, 1), vec3f(0, 0, 1), vec3f(0, 0, 1))",
-        ),
-        (
             "post::fullscreen::fullscreen_position",
             "vec3f(fullscreen_position(0u), 0.0)",
         ),
@@ -79,14 +75,9 @@ fn each_public_helper_lowers_to_a_shader_without_extra_bindings_or_entry_points(
 fn internal_stock_modules_are_unavailable_to_project_shaders() {
     for (import, body) in [
         (
-            "nara::pbr::ibl_bake::hammersley",
-            "return vec4f(hammersley(1u, 2u), 0.0, 1.0);",
-        ),
-        (
             "nara::render2d::tile_vertex::tile_projection",
             "return vec4f(tile_projection()[0], 0.0, 1.0);",
         ),
-        ("nara::pbr::bindings::view", "return view.ambient;"),
         (
             "nara::render2d::vertex_output::VertexOutput",
             "var vertex: VertexOutput; return vertex.color;",

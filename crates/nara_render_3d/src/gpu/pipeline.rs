@@ -5,16 +5,15 @@ use std::{borrow::Cow, cell::OnceCell, collections::HashMap, mem::size_of, task:
 use crate::shader::builtin::ATMOSPHERIC_SKY;
 use nara_asset::model::MeshTopology;
 use nara_ecs::Entity;
+use nara_pbr_shader::builtin::{
+    PBR, PBR_FALLBACK_FULL, PBR_FALLBACK_FULL_NO_CLOUD, PBR_FALLBACK_LEAN, PBR_FALLBACK_UNLIT,
+    PBR_NO_CLOUD, PBR_TRANSMISSION, PBR_TRANSMISSION_NO_CLOUD,
+};
+use nara_pbr_shader::{
+    CompiledMaterial3d, Material3dBindingKind, Material3dResourceLayout, MaterialLayoutTier,
+};
 use nara_render_core::gpu::{
     RenderPipelineCache, WgpuRenderError, sampler_layout_entry, texture_layout_entry,
-};
-use nara_render_core::{
-    material::{
-        CompiledMaterial3d, Material3dBindingKind, Material3dResourceLayout, MaterialLayoutTier,
-    },
-    shader::builtin::{
-        PBR, PBR_FALLBACK_FULL, PBR_FALLBACK_LEAN, PBR_FALLBACK_UNLIT, PBR_TRANSMISSION,
-    },
 };
 
 use crate::{MsaaSamples, sky::AtmosphereParams};
@@ -22,14 +21,9 @@ use crate::{MsaaSamples, sky::AtmosphereParams};
 use super::{
     DrawPass,
     batch::DrawLayer,
-    fog::froxel_lut_layout,
-    frame::{SURFACE_VIEW_BINDING, SurfaceView},
     ibl::VIEW_LAYOUT_ENTRIES,
     instances::DrawData,
-    lighting::LightData,
-    local_shadows::TileData,
     material::{Alpha, SurfaceData, TEXTURE_SLOTS, stock_texture_binding},
-    motion::{self, MotionUniform},
     reflections::ProbeBufferLayout,
     scene::ViewData,
 };
@@ -132,12 +126,23 @@ struct PipelineKey(PassPipeline, MaterialPipelineKey);
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) enum PassPipeline {
-    Mesh(MeshPipeline, wgpu::TextureFormat, MsaaSamples, DrawLayer),
+    Mesh(
+        MeshPipeline,
+        wgpu::TextureFormat,
+        MsaaSamples,
+        DrawLayer,
+        bool,
+    ),
     Wireframe(MeshPipeline, wgpu::TextureFormat, MsaaSamples),
     Sky(wgpu::TextureFormat, MsaaSamples, bool),
     Depth(MeshPipeline, MsaaSamples, bool),
     Motion(MeshPipeline, MsaaSamples, bool),
-    SurfaceReplay(MeshPipeline, MsaaSamples, super::reflectance::SurfaceReplay),
+    SurfaceReplay(
+        MeshPipeline,
+        MsaaSamples,
+        super::reflectance::SurfaceReplay,
+        bool,
+    ),
     Outline(MeshPipeline, MsaaSamples, bool),
     Shadow(MeshPipeline),
 }
@@ -145,7 +150,7 @@ pub(super) enum PassPipeline {
 impl PassPipeline {
     pub(super) fn new(pass: DrawPass, key: MeshPipeline, occluded: bool, layer: DrawLayer) -> Self {
         match pass {
-            DrawPass::Scene(format, samples) => Self::Mesh(key, format, samples, layer),
+            DrawPass::Scene(format, samples) => Self::Mesh(key, format, samples, layer, false),
             DrawPass::Probe => Self::Mesh(
                 MeshPipeline {
                     dithered: false,
@@ -158,6 +163,7 @@ impl PassPipeline {
                 } else {
                     DrawLayer::SceneColorOpaque
                 },
+                false,
             ),
             DrawPass::Wireframe(format, samples) => {
                 Self::Wireframe(key.wireframe(), format, samples)
@@ -168,13 +174,30 @@ impl PassPipeline {
                 samples,
                 wireframe,
             ),
-            DrawPass::SurfaceReplay(samples, output) => Self::SurfaceReplay(key, samples, output),
+            DrawPass::SurfaceReplay(samples, output) => {
+                Self::SurfaceReplay(key, samples, output, false)
+            }
             DrawPass::Outline(samples) => Self::Outline(key, samples, occluded),
             DrawPass::Shadow => Self::Shadow(MeshPipeline {
                 dithered: false,
                 ..key
             }),
         }
+    }
+
+    pub(super) fn with_cloud(mut self, cloud: bool) -> Self {
+        if let Self::Mesh(.., enabled) | Self::SurfaceReplay(.., enabled) = &mut self {
+            *enabled = cloud;
+        }
+        self
+    }
+
+    fn has_cloud(self) -> bool {
+        matches!(self, Self::Mesh(.., true) | Self::SurfaceReplay(.., true))
+    }
+
+    fn for_tier(self, tier: MaterialLayoutTier) -> Self {
+        self.with_cloud(self.has_cloud() && tier == MaterialLayoutTier::FullPbr)
     }
 
     fn uses_hooks(self, material: &CompiledMaterial3d) -> bool {
@@ -200,36 +223,32 @@ mod groups;
 mod prewarm;
 mod promotion;
 mod requests;
+mod view;
 
-use compiler::{ReplayShader, ReplayShaders};
+use compiler::ReplayShaders;
 pub(super) use groups::{DrawPipeline, FrameMaterial};
 use groups::{GroupKey, MaterialState, TrackedGroup, ValidatedMaterial};
 pub use prewarm::{PsoPrewarmReport, PsoPrewarmTarget};
 pub(super) use requests::MaterialRequests;
+pub(super) use view::{PbrViewLayoutKey, PbrViewPass};
 
 pub(super) struct Pipelines {
     device: wgpu::Device,
     pipeline_cache: Option<wgpu::PipelineCache>,
-    shader: wgpu::ShaderModule,
+    stock_shaders: [Option<wgpu::ShaderModule>; 2],
     atmospheric_shader: Option<wgpu::ShaderModule>,
-    transmission_shader: Option<wgpu::ShaderModule>,
+    transmission_shaders: [Option<wgpu::ShaderModule>; 2],
     transmission_layout: Option<wgpu::BindGroupLayout>,
     pub(super) scene_color_mips: nara_render_core::gpu::SceneColorMips,
-    fallback_shaders: [Option<wgpu::ShaderModule>; 3],
-    pub(super) full_view_layout: wgpu::BindGroupLayout,
-    pub(super) transmission_view_layout: wgpu::BindGroupLayout,
-    pub(super) view_layout: wgpu::BindGroupLayout,
-    pub(super) unlit_view_layout: wgpu::BindGroupLayout,
+    fallback_shaders: [[Option<wgpu::ShaderModule>; 2]; 3],
+    view_layouts: [OnceCell<wgpu::BindGroupLayout>; PbrViewLayoutKey::COUNT],
     pub(super) sky_view_layout: wgpu::BindGroupLayout,
     pub(super) atmospheric_sky_layout: wgpu::BindGroupLayout,
-    pub(super) depth_view_layout: wgpu::BindGroupLayout,
-    motion_view_layout: OnceCell<wgpu::BindGroupLayout>,
     pub(super) geometry_layout: wgpu::BindGroupLayout,
     material_full_layout: wgpu::BindGroupLayout,
     material_lean_layout: wgpu::BindGroupLayout,
     material_unlit_layout: wgpu::BindGroupLayout,
     custom_layouts: HashMap<Material3dResourceLayout, (wgpu::BindGroupLayout, u64)>,
-    pub(super) shadow_camera_layout: wgpu::BindGroupLayout,
     pub(super) shadow_sampler: wgpu::Sampler,
     entries: PipelineCache,
     depth_entries: PipelineCache,
@@ -255,51 +274,7 @@ impl Pipelines {
                 entries,
             })
         };
-        let [irradiance, specular, brdf, ibl_sampler] = VIEW_LAYOUT_ENTRIES;
-        let surface_view = buffer_entry::<SurfaceView>(
-            SURFACE_VIEW_BINDING,
-            FRAGMENT,
-            wgpu::BufferBindingType::Uniform,
-        );
-        let lit_view_entries = [
-            buffer_entry::<ViewData>(0, BOTH, wgpu::BufferBindingType::Uniform),
-            storage_entry::<LightData>(1, FRAGMENT),
-            depth_texture_entry(4, wgpu::TextureViewDimension::D2Array),
-            wgpu::BindGroupLayoutEntry {
-                binding: 5,
-                visibility: FRAGMENT,
-                ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Comparison),
-                count: None,
-            },
-            depth_texture_entry(7, wgpu::TextureViewDimension::D2),
-            storage_entry::<TileData>(8, FRAGMENT),
-            irradiance,
-            specular,
-            brdf,
-            ibl_sampler,
-            storage_entry::<u32>(13, FRAGMENT),
-            texture_layout_entry(14),
-            wgpu::BindGroupLayoutEntry {
-                binding: 15,
-                visibility: FRAGMENT,
-                ty: wgpu::BindingType::Texture {
-                    sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                    view_dimension: wgpu::TextureViewDimension::D2Array,
-                    multisampled: false,
-                },
-                count: None,
-            },
-            storage_entry::<ProbeBufferLayout>(16, FRAGMENT),
-            froxel_lut_layout(21),
-            surface_view,
-        ];
-        let view_layout = layout("nara_3d_lean_view", &lit_view_entries);
-        let mut full_view_entries = lit_view_entries.to_vec();
-        full_view_entries.push(texture_layout_entry(17));
-        let full_view_layout = layout("nara_3d_full_view", &full_view_entries);
-        // Late transmissive surfaces have no opaque GTAO coverage. Reserve that slot for scene color.
-        full_view_entries.retain(|entry| entry.binding != 14);
-        let transmission_view_layout = layout("nara_3d_transmission_view", &full_view_entries);
+        let [_, specular, _, ibl_sampler] = VIEW_LAYOUT_ENTRIES;
         let sky_view_layout = layout(
             "nara_3d_sky_view",
             &[
@@ -318,12 +293,6 @@ impl Pipelines {
                 buffer_entry::<AtmosphereParams>(1, FRAGMENT, wgpu::BufferBindingType::Uniform),
             ],
         );
-        let view_entry = buffer_entry::<ViewData>(0, BOTH, wgpu::BufferBindingType::Uniform);
-        let unlit_view_layout = layout(
-            "nara_3d_unlit_view",
-            &[view_entry, froxel_lut_layout(21), surface_view],
-        );
-        let depth_view_layout = layout("nara_3d_depth_view", &[view_entry]);
         let geometry_layout = layout(
             "nara_3d_geometry",
             &[
@@ -332,14 +301,6 @@ impl Pipelines {
                 storage_entry::<u32>(2, VERTEX),
                 storage_entry::<SurfaceData>(3, FRAGMENT),
                 storage_entry::<u32>(4, VERTEX),
-                wgpu::BindGroupLayoutEntry {
-                    visibility: VERTEX,
-                    ..texture_layout_entry(5)
-                },
-                wgpu::BindGroupLayoutEntry {
-                    visibility: VERTEX,
-                    ..sampler_layout_entry(6)
-                },
             ],
         );
         let material_entries: [wgpu::BindGroupLayoutEntry; TEXTURE_SLOTS * 2] =
@@ -368,22 +329,6 @@ impl Pipelines {
             material_layout("nara_3d_material_lean", MaterialLayoutTier::LeanPbr);
         let material_unlit_layout =
             material_layout("nara_3d_material_unlit", MaterialLayoutTier::UnlitCustom);
-        let shadow_camera_layout = layout(
-            "nara_3d_shadow_camera",
-            &[
-                view_entry,
-                wgpu::BindGroupLayoutEntry {
-                    binding: 6,
-                    visibility: BOTH,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: true,
-                        min_binding_size: wgpu::BufferSize::new(super::frame::SHADOW_UNIFORM_SIZE),
-                    },
-                    count: None,
-                },
-            ],
-        );
         let shadow_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("nara_3d_shadow_compare"),
             compare: Some(wgpu::CompareFunction::GreaterEqual),
@@ -391,33 +336,23 @@ impl Pipelines {
             min_filter: wgpu::FilterMode::Linear,
             ..Default::default()
         });
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("nara_3d_pbr"),
-            source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(PBR)),
-        });
         Self {
             device: device.clone(),
             pipeline_cache,
-            shader,
+            stock_shaders: Default::default(),
             atmospheric_shader: None,
-            transmission_shader: None,
+            transmission_shaders: Default::default(),
             transmission_layout: None,
             scene_color_mips: Default::default(),
             fallback_shaders: Default::default(),
-            full_view_layout,
-            transmission_view_layout,
-            view_layout,
-            unlit_view_layout,
+            view_layouts: std::array::from_fn(|_| OnceCell::new()),
             sky_view_layout,
             atmospheric_sky_layout,
-            depth_view_layout,
-            motion_view_layout: OnceCell::new(),
             geometry_layout,
             material_full_layout,
             material_lean_layout,
             material_unlit_layout,
             custom_layouts: HashMap::new(),
-            shadow_camera_layout,
             shadow_sampler,
             entries: RenderPipelineCache::new(device, 128),
             depth_entries: RenderPipelineCache::new(device, 48),
@@ -517,126 +452,82 @@ impl Pipelines {
         transmission: bool,
         frame: u64,
     ) -> Result<PreparedPipeline, WgpuRenderError> {
-        let key = PipelineKey(
-            kind,
-            MaterialPipelineKey {
-                tier,
-                custom: None,
-                fallback,
-                transmission,
-            },
-        );
+        let kind = kind.for_tier(tier);
+        let material = MaterialPipelineKey {
+            tier,
+            custom: None,
+            fallback,
+            transmission,
+        };
+        let key = PipelineKey(kind, material.clone());
         if let Some(pipeline) = self.cache(kind).resident(&key, frame) {
             return Ok(pipeline);
         }
-        if transmission {
-            let prepared = self.create_transmission_pipeline(kind);
-            return self
-                .cache(kind)
-                .get_or_try_create(key, frame, |_| Ok(prepared));
-        }
-        let source =
-            (fallback || tier != MaterialLayoutTier::FullPbr).then(|| fallback_source(tier));
-        let mut replay_shaders = ReplayShaders::default();
-        let replay = replay_shaders.for_pass(&self.device, kind, tier, source);
-        let shader = if let Some(replay) = replay {
-            replay.module.clone()
-        } else if matches!(kind, PassPipeline::Sky(_, _, true)) {
-            self.atmospheric_shader
+        let prepared = self.create_stock_pipeline(kind, &material, &mut ReplayShaders::default());
+        self.cache(kind)
+            .get_or_try_create(key, frame, |_| Ok(prepared))
+    }
+
+    fn create_stock_pipeline(
+        &mut self,
+        kind: PassPipeline,
+        material: &MaterialPipelineKey,
+        replays: &mut ReplayShaders,
+    ) -> PreparedPipeline {
+        let tier = material.tier;
+        let view = kind.view_key(tier, Default::default(), material.transmission);
+        let cloud = view.cloud_shadow;
+        let source = stock_source(tier, material.fallback, material.transmission, cloud);
+        let index = usize::from(cloud);
+        let (shader, layout, replay) = if material.transmission {
+            let shader =
+                tier_shader(&self.device, &mut self.transmission_shaders[index], source).clone();
+            let layout = self
+                .transmission_layout
                 .get_or_insert_with(|| {
                     self.device
-                        .create_shader_module(wgpu::ShaderModuleDescriptor {
-                            label: Some("nara_3d_atmospheric_sky"),
-                            source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(ATMOSPHERIC_SKY)),
+                        .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                            label: Some("nara_3d_stock_scene_color"),
+                            entries: &[texture_layout_entry(2)],
                         })
                 })
-                .clone()
+                .clone();
+            (shader, Some(layout), None)
+        } else if matches!(kind, PassPipeline::Sky(_, _, true)) {
+            let shader =
+                tier_shader(&self.device, &mut self.atmospheric_shader, ATMOSPHERIC_SKY).clone();
+            (shader, None, None)
         } else {
-            self.stock_shader(tier, fallback)
-        };
-        let pipeline = self.create_pipeline(kind, tier, &shader, None, replay);
-        self.cache(kind)
-            .get_or_try_create(key, frame, |_| Ok((pipeline, None)))
-    }
-
-    fn create_transmission_pipeline(&mut self, kind: PassPipeline) -> PreparedPipeline {
-        let shader = tier_shader(
-            &self.device,
-            &mut self.transmission_shader,
-            PBR_TRANSMISSION,
-        )
-        .clone();
-        let layout = self
-            .transmission_layout
-            .get_or_insert_with(|| {
-                self.device
-                    .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-                        label: Some("nara_3d_stock_scene_color"),
-                        entries: &[texture_layout_entry(2)],
-                    })
-            })
-            .clone();
-        let mut compiler = self.pipeline_compiler(MaterialLayoutTier::FullPbr, false);
-        compiler.view = self.transmission_view_layout.clone();
-        #[cfg(test)]
-        self.creations.set(self.creations.get() + 1);
-        (
-            compiler.create(kind, &shader, Some(&layout), None),
-            Some(layout),
-        )
-    }
-
-    fn stock_shader(&mut self, tier: MaterialLayoutTier, fallback: bool) -> wgpu::ShaderModule {
-        if !fallback && tier == MaterialLayoutTier::FullPbr {
-            &self.shader
-        } else {
-            tier_shader(
+            let replay = replays.for_pass(
                 &self.device,
-                &mut self.fallback_shaders[tier as usize],
-                fallback_source(tier),
-            )
-        }
-        .clone()
-    }
-
-    fn create_pipeline(
-        &self,
-        kind: PassPipeline,
-        tier: MaterialLayoutTier,
-        shader: &wgpu::ShaderModule,
-        group: Option<&wgpu::BindGroupLayout>,
-        replay: Option<&ReplayShader>,
-    ) -> wgpu::RenderPipeline {
+                kind,
+                tier,
+                source,
+                !material.fallback && tier == MaterialLayoutTier::FullPbr,
+            );
+            let shader = match replay {
+                Some(replay) => replay.module.clone(),
+                None => {
+                    let cache = if material.fallback || tier != MaterialLayoutTier::FullPbr {
+                        &mut self.fallback_shaders[tier as usize][index]
+                    } else {
+                        &mut self.stock_shaders[index]
+                    };
+                    tier_shader(&self.device, cache, source).clone()
+                }
+            };
+            (shader, None, replay)
+        };
         #[cfg(test)]
         self.creations.set(self.creations.get() + 1);
-        self.pipeline_compiler(tier, matches!(kind, PassPipeline::Motion(..)))
-            .create(kind, shader, group, replay)
-    }
-
-    pub(super) fn motion_view_layout(&self) -> &wgpu::BindGroupLayout {
-        self.motion_view_layout.get_or_init(|| {
-            self.device
-                .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-                    label: Some("nara_3d_motion_view"),
-                    entries: &[
-                        buffer_entry::<ViewData>(
-                            0,
-                            wgpu::ShaderStages::VERTEX_FRAGMENT,
-                            wgpu::BufferBindingType::Uniform,
-                        ),
-                        buffer_entry::<MotionUniform>(
-                            motion::VIEW_BINDING,
-                            wgpu::ShaderStages::VERTEX_FRAGMENT,
-                            wgpu::BufferBindingType::Uniform,
-                        ),
-                        storage_entry::<DrawData>(motion::POSE_BINDING, wgpu::ShaderStages::VERTEX),
-                        storage_entry::<[[f32; 4]; 4]>(
-                            motion::JOINT_BINDING,
-                            wgpu::ShaderStages::VERTEX,
-                        ),
-                    ],
-                })
-        })
+        let pipeline = self.pipeline_compiler(tier).create(
+            kind,
+            self.view_layout(view),
+            &shader,
+            layout.as_ref(),
+            replay,
+        );
+        (pipeline, layout)
     }
 }
 
@@ -671,11 +562,21 @@ fn create_custom_layout(
     )))
 }
 
-fn fallback_source(tier: MaterialLayoutTier) -> &'static str {
-    match tier {
-        MaterialLayoutTier::FullPbr => PBR_FALLBACK_FULL,
-        MaterialLayoutTier::LeanPbr => PBR_FALLBACK_LEAN,
-        MaterialLayoutTier::UnlitCustom => PBR_FALLBACK_UNLIT,
+fn stock_source(
+    tier: MaterialLayoutTier,
+    fallback: bool,
+    transmission: bool,
+    cloud: bool,
+) -> &'static str {
+    match (tier, fallback, transmission, cloud) {
+        (MaterialLayoutTier::LeanPbr, ..) => PBR_FALLBACK_LEAN,
+        (MaterialLayoutTier::UnlitCustom, ..) => PBR_FALLBACK_UNLIT,
+        (_, _, true, false) => PBR_TRANSMISSION_NO_CLOUD,
+        (_, _, true, true) => PBR_TRANSMISSION,
+        (_, true, _, false) => PBR_FALLBACK_FULL_NO_CLOUD,
+        (_, true, _, true) => PBR_FALLBACK_FULL,
+        (_, false, _, false) => PBR_NO_CLOUD,
+        (_, false, _, true) => PBR,
     }
 }
 
