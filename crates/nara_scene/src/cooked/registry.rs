@@ -3,13 +3,13 @@ use std::{any::Any, collections::BTreeMap, sync::Arc};
 use nara_ecs::{Component, Entity, World};
 use nara_reflect::{
     AssetReferenceDemand, ComponentCapability, ComponentCodecError, ComponentSchemaCatalog,
-    ComponentTypeId, ComponentValue, PostcardReference, Schema, TypeSchema,
+    ComponentValue, PostcardReference, Schema, TypeSchema,
 };
 use nara_scene_data::components::{BuiltinComponentVisitor, visit_builtin_components};
 
 use crate::prefab_identity::visit_entity_references_mut;
 #[cfg(feature = "runtime")]
-use nara_reflect::{SchemaPropertyError, SchemaPropertyOps, SchemaPropertyValues};
+use nara_reflect::{ComponentTypeId, SchemaPropertyError, SchemaPropertyOps, SchemaPropertyValues};
 
 use super::{
     CookedRows, CookedSceneError, SkippedColumns, SkippedComponent, UnknownComponentPolicy,

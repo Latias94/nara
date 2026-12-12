@@ -243,11 +243,12 @@ mod wire {
         if value.len() != 36 {
             return Err(EXPECTED);
         }
-        let id = value.parse::<AssetId>().map_err(|_| EXPECTED)?;
-        if id.to_string() != value {
+        let id = Uuid::parse_str(value).map_err(|_| EXPECTED)?;
+        if id.hyphenated().to_string() != value {
             return Err(EXPECTED);
         }
-        Ok(id)
+        AssetId::try_from_uuid(id)
+            .map_err(|_| "a product reference requires a non-nil source identity")
     }
 
     impl Serialize for AssetProductRef {
