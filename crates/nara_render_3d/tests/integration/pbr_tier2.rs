@@ -1,0 +1,693 @@
+use std::{
+    f32::consts::{FRAC_PI_2, PI},
+    path::PathBuf,
+    sync::Arc,
+};
+
+use nara_asset::{
+    AssetProductRef, AssetServer, Assets,
+    image::{
+        AddressMode, ImageAsset, ImageColorSpace, ImageExtent, ImageFormat, SamplerDescriptor,
+    },
+    model::{
+        Material3dAsset, Material3dDescriptor, MaterialAlphaMode, MaterialTexture, MeshAsset,
+        MeshAttributes, ShadingModel3d, TextureUvSet, UvTransform2d,
+    },
+};
+use nara_core::{Color, Mat4, Quat, Vec2, Vec3, Vec4};
+use nara_ecs::{Entity, World};
+use nara_render_3d::{
+    Camera3d, CameraShading3d, DirectionalLight, EnvironmentMap, Fog3d, FogMode3d, Gpu3dPass,
+    Mesh3d, MsaaSamples, Projection3d, ReflectionProbe3d, RenderLayers, StandardMaterial,
+};
+use nara_render_core::{
+    Extent2d, ExtractedView, ExtractedViews, PostProcessMode, RenderFrameSourceGeneration,
+    RenderImage2d, RenderImagePacket, RenderTarget, RenderViewId, ViewDimension, ViewLoadOp,
+    ViewportRect, build_image_render_frame_packet,
+    gpu::{
+        GpuContext, GpuDeviceRequirements, OffscreenRunner, RenderInput, Renderer, write_rgba8_png,
+    },
+    graph::PassId,
+};
+use nara_scene::spatial::{GlobalTransform3d, InheritedVisibility, Transform3d};
+
+use crate::common::{ImageReadback, capture_pixels};
+
+const SIDE: u32 = 65;
+const SAMPLE_MODES: [MsaaSamples; 2] = [MsaaSamples::Off, MsaaSamples::X4];
+const PROJECTION: Projection3d = Projection3d::Orthographic {
+    viewport_height: 2.0,
+    near: 0.1,
+    far: 12.0,
+};
+
+struct Fixture {
+    world: World,
+    gpu: GpuContext,
+    renderer: Renderer,
+    readback: ImageReadback,
+    image: RenderImagePacket,
+    views: ExtractedViews,
+    generation: RenderFrameSourceGeneration,
+    frame: u64,
+    camera: Entity,
+    x_offset: u32,
+}
+
+impl Fixture {
+    fn new(split: bool, texture_limit: u32) -> Self {
+        let gpu = OffscreenRunner::request_gpu(
+            Some(wgpu::Backends::VULKAN),
+            Some(GpuDeviceRequirements {
+                required_limits: wgpu::Limits {
+                    max_sampled_textures_per_shader_stage: texture_limit,
+                    ..wgpu::Limits::default()
+                },
+                ..Default::default()
+            }),
+        )
+        .unwrap();
+        assert_eq!(gpu.adapter().get_info().backend, wgpu::Backend::Vulkan);
+        assert_eq!(
+            gpu.device().limits().max_sampled_textures_per_shader_stage,
+            texture_limit
+        );
+        let mut renderer = Renderer::new(gpu.clone());
+        renderer
+            .passes_mut()
+            .register_view_pass(ViewDimension::ThreeD, Gpu3dPass::default())
+            .unwrap();
+        let x_offset = if split { SIDE } else { 0 };
+        let extent = Extent2d::new(SIDE + x_offset, SIDE).unwrap();
+        let image = RenderImagePacket::new(RenderImage2d::allocate_handle().unwrap(), extent)
+            .unwrap()
+            .with_post_process_mode(PostProcessMode::Disabled);
+        let mut world = World::new();
+        let camera = world.spawn(Camera3d::default()).id();
+        let mut views = ExtractedViews::default();
+        let mut push_view = |camera_entity, x, load| {
+            let viewport = ViewportRect::new(x, 0, SIDE, SIDE).unwrap();
+            views.push(ExtractedView {
+                id: RenderViewId::try_acquire().unwrap(),
+                camera_entity,
+                target: RenderTarget::Image(image.image()),
+                order: x as i32,
+                viewport,
+                mapping: PROJECTION
+                    .view_mapping(Mat4::IDENTITY, viewport)
+                    .unwrap()
+                    .into(),
+                load,
+            });
+        };
+        let mut clear = ViewLoadOp::Clear(Color::BLACK);
+        if split {
+            let adjacent = world
+                .spawn((Camera3d::default(), RenderLayers::layer(2)))
+                .id();
+            push_view(adjacent, 0, ViewLoadOp::Clear(Color::rgb(1.0, 0.0, 0.0)));
+            clear = ViewLoadOp::ClearViewport(Color::BLACK);
+        }
+        push_view(camera, x_offset, clear);
+        Self {
+            readback: ImageReadback::new(&gpu, extent),
+            gpu,
+            renderer,
+            world,
+            image,
+            views,
+            camera,
+            x_offset,
+            generation: RenderFrameSourceGeneration::try_acquire().unwrap(),
+            frame: 0,
+        }
+    }
+
+    fn render(&mut self, samples: MsaaSamples, capture: &str, uses_mips: bool) -> Vec<[u8; 4]> {
+        self.world.get_mut::<Camera3d>(self.camera).unwrap().msaa = samples;
+        let packet =
+            build_image_render_frame_packet(self.generation, self.frame, &self.views, self.image)
+                .unwrap()
+                .unwrap();
+        self.frame += 1;
+        let target = packet.target();
+        let input = RenderInput::capture(&self.world, packet);
+        let (output, report) = self.renderer.render_to_image(&self.world, &input).unwrap();
+        assert_eq!(
+            report
+                .pass_ids(target)
+                .contains(&PassId("3d.scene_color_mips")),
+            uses_mips
+        );
+        let pixels = self.readback.read(&self.gpu, &output);
+        self.renderer.check_errors().unwrap();
+        capture_pixels(capture, samples, self.image.extent(), &pixels);
+        pixels
+    }
+
+    fn pixel(&self, pixels: &[[u8; 4]], x: u32, y: u32) -> [u8; 4] {
+        pixels[(y * self.image.extent().width + self.x_offset + x) as usize]
+    }
+
+    fn mesh(
+        &mut self,
+        half: Vec2,
+        center: Vec3,
+        angle: f32,
+        descriptor: Material3dDescriptor,
+    ) -> Entity {
+        let positions = [
+            -half,
+            Vec2::new(half.x, -half.y),
+            half,
+            Vec2::new(-half.x, half.y),
+        ];
+        let uv = vec![Vec2::Y, Vec2::ONE, Vec2::X, Vec2::ZERO];
+        let mesh = MeshAsset::new(
+            positions.map(|p| p.extend(0.0)).to_vec(),
+            vec![0, 1, 2, 0, 2, 3],
+            MeshAttributes {
+                normals: Some(vec![Vec3::Z; 4]),
+                tex_coords_1: Some(uv.iter().map(|uv| Vec2::new(1.0 - uv.x, uv.y)).collect()),
+                tex_coords_0: Some(uv),
+                colors: Some(vec![Vec4::new(1.0, 0.0, 0.0, 0.25); 4]),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        self.world
+            .spawn((
+                Mesh3d(Arc::new(mesh)),
+                pose(center, angle),
+                InheritedVisibility::VISIBLE,
+                material(descriptor),
+            ))
+            .id()
+    }
+
+    fn map(&mut self, id: u8, texels: &[[u8; 4]]) -> MaterialTexture {
+        let image = AssetProductRef::from_bytes([id; 32]).unwrap();
+        let handle = self
+            .world
+            .get_resource_or_init::<AssetServer>()
+            .reserve_product::<ImageAsset>(image)
+            .unwrap();
+        let asset = ImageAsset::new(
+            ImageExtent::new(texels.len() as u32, 1),
+            ImageFormat::Rgba8,
+            ImageColorSpace::Linear,
+            bytemuck::cast_slice(texels).to_vec(),
+        )
+        .unwrap();
+        self.world
+            .get_resource_or_init::<Assets<ImageAsset>>()
+            .insert(handle, asset);
+        MaterialTexture {
+            image,
+            sampler: SamplerDescriptor::NEAREST_CLAMP,
+            uv_set: TextureUvSet::Uv0,
+            uv_transform: UvTransform2d::IDENTITY,
+        }
+    }
+
+    fn update(&mut self, entity: Entity, descriptor: Material3dDescriptor) {
+        self.world.entity_mut(entity).insert(material(descriptor));
+    }
+}
+
+fn pose(center: Vec3, angle: f32) -> GlobalTransform3d {
+    GlobalTransform3d::from_transform(Transform3d {
+        rotation: Quat::from_rotation_y(angle),
+        ..Transform3d::from_translation(center)
+    })
+}
+
+fn material(descriptor: Material3dDescriptor) -> StandardMaterial {
+    StandardMaterial(Arc::new(Material3dAsset::new(descriptor).unwrap()))
+}
+
+fn unlit(base_color: Color) -> Material3dDescriptor {
+    Material3dDescriptor {
+        base_color,
+        shading_model: ShadingModel3d::Unlit,
+        ..Default::default()
+    }
+}
+
+#[test]
+#[ignore = "requires a native Vulkan adapter"]
+fn neutral_transmission_preserves_fog_exposure_and_sorted_blend_layers() {
+    let mut fixture = Fixture::new(false, 14);
+    let mut backgrounds = Vec::new();
+    for (x, color) in [(-0.5, Vec3::Y), (0.5, Vec3::Z)] {
+        let backdrop = fixture.mesh(
+            Vec2::new(0.5, 1.0),
+            Vec3::new(x, 0.0, -8.0),
+            0.0,
+            Material3dDescriptor {
+                base_color: Color::BLACK,
+                emissive: color,
+                ..Default::default()
+            },
+        );
+        backgrounds.push((backdrop, color));
+    }
+    let blend = |color: Color| Material3dDescriptor {
+        alpha_mode: MaterialAlphaMode::Blend,
+        ..unlit(color)
+    };
+    fixture.mesh(
+        Vec2::new(0.85, 0.45),
+        Vec3::NEG_Z * 5.0,
+        0.0,
+        blend(Color::rgba(1.0, 0.0, 0.0, 0.65)),
+    );
+    fixture.mesh(
+        Vec2::new(0.65, 0.2),
+        Vec3::new(0.0, 0.28, -2.0),
+        0.0,
+        blend(Color::rgba(0.0, 1.0, 0.0, 0.65)),
+    );
+    let glass = fixture.mesh(
+        Vec2::splat(0.94),
+        Vec3::NEG_Z * 4.0,
+        0.0,
+        Material3dDescriptor::default(),
+    );
+    let neutral = Material3dDescriptor {
+        transmission_factor: 1.0,
+        ior: 1.0,
+        roughness: 1.0,
+        ..Default::default()
+    };
+    let assert_matching = |fixture: &Fixture, baseline: &[[u8; 4]], transmitted: &[[u8; 4]]| {
+        for (x, y) in [(13, 13), (50, 13), (13, 43), (50, 43), (13, 27), (50, 27)] {
+            let a = fixture.pixel(baseline, x, y);
+            let b = fixture.pixel(transmitted, x, y);
+            assert!(
+                a.iter().zip(b).all(|(&a, b)| a.abs_diff(b) <= 2),
+                "({x}, {y}): {a:?} -> {b:?}"
+            );
+        }
+    };
+    fixture.world.entity_mut(fixture.camera).insert(Fog3d {
+        mode: FogMode3d::Linear {
+            start: 0.0,
+            end: 12.0,
+        },
+        color: Color::rgb(0.08, 0.03, 0.01),
+        ..Default::default()
+    });
+    for samples in SAMPLE_MODES {
+        fixture.world.entity_mut(glass).remove::<Mesh3d>();
+        let baseline = fixture.render(samples, "transmission-fog-without-glass", false);
+        let mesh = nara_render_3d::geometry::quad(Vec2::splat(1.88)).unwrap();
+        fixture.world.entity_mut(glass).insert(Mesh3d(mesh));
+        fixture.update(glass, neutral.clone());
+        let transmitted = fixture.render(samples, "transmission-fog-with-glass", true);
+        assert_matching(&fixture, &baseline, &transmitted);
+    }
+    fixture.world.entity_mut(fixture.camera).remove::<Fog3d>();
+    fixture
+        .world
+        .get_mut::<Camera3d>(fixture.camera)
+        .unwrap()
+        .exposure = -24.0;
+    for (backdrop, color) in backgrounds {
+        fixture.update(
+            backdrop,
+            Material3dDescriptor {
+                base_color: Color::BLACK,
+                emissive: color * 16_777_216.0,
+                ..Default::default()
+            },
+        );
+    }
+    let mesh = fixture.world.entity_mut(glass).take::<Mesh3d>().unwrap();
+    let baseline = fixture.render(
+        MsaaSamples::Off,
+        "transmission-low-exposure-without-glass",
+        false,
+    );
+    assert!(fixture.pixel(&baseline, 50, 13)[2] > 240);
+    fixture.world.entity_mut(glass).insert(mesh);
+    let transmitted = fixture.render(
+        MsaaSamples::Off,
+        "transmission-low-exposure-with-glass",
+        true,
+    );
+    assert_matching(&fixture, &baseline, &transmitted);
+    fixture.update(
+        glass,
+        Material3dDescriptor {
+            ior: 0.0,
+            ..neutral
+        },
+    );
+    let reflected = fixture.render(MsaaSamples::Off, "transmission-zero-ior", true);
+    assert!(fixture.pixel(&reflected, 50, 13)[2] < 5);
+}
+
+#[test]
+#[ignore = "requires a native Vulkan adapter"]
+fn anisotropic_reflection_rotates_in_the_environment_and_local_probe() {
+    let mut fixture = Fixture::new(false, 14);
+    let environment = EnvironmentMap::cubemap(
+        16,
+        [Vec3::X, Vec3::X, Vec3::Z, Vec3::Z, Vec3::ZERO, Vec3::ZERO]
+            .map(|color| vec![(color * 2.0).to_array(); 16 * 16]),
+    )
+    .unwrap();
+    let panel = fixture.mesh(
+        Vec2::ONE,
+        Vec3::NEG_Z * 4.0,
+        0.0,
+        Material3dDescriptor::default(),
+    );
+    for source in ["sky", "probe"] {
+        if source == "sky" {
+            fixture
+                .world
+                .entity_mut(fixture.camera)
+                .insert(environment.clone());
+        } else {
+            fixture
+                .world
+                .entity_mut(fixture.camera)
+                .remove::<EnvironmentMap>();
+            fixture.world.spawn((
+                ReflectionProbe3d::new(environment.clone(), Vec3::splat(3.0)),
+                pose(Vec3::NEG_Z * 4.0, 0.0),
+            ));
+        }
+        let [horizontal, vertical] = [("horizontal", 0.0), ("vertical", FRAC_PI_2)].map(
+            |(direction, anisotropy_rotation)| {
+                fixture.update(
+                    panel,
+                    Material3dDescriptor {
+                        base_color: Color::WHITE,
+                        metallic: 1.0,
+                        roughness: 0.18,
+                        anisotropy_strength: 1.0,
+                        anisotropy_rotation,
+                        ..Default::default()
+                    },
+                );
+                let pixels = fixture.render(
+                    MsaaSamples::Off,
+                    &format!("anisotropic-{source}-{direction}"),
+                    false,
+                );
+                fixture.pixel(&pixels, SIDE / 2, SIDE / 2)
+            },
+        );
+        assert!(
+            horizontal[0] > horizontal[2].saturating_add(80)
+                && vertical[2] > vertical[0].saturating_add(80),
+            "{source}: {horizontal:?} -> {vertical:?}"
+        );
+    }
+}
+
+#[test]
+#[ignore = "requires a native Vulkan adapter"]
+fn transmission_absorption_uses_the_geometric_interface_under_nonuniform_scale() {
+    let mut fixture = Fixture::new(false, 14);
+    fixture.mesh(Vec2::ONE, Vec3::NEG_Z * 6.0, 0.0, unlit(Color::WHITE));
+    let glass = Material3dDescriptor {
+        transmission_factor: 1.0,
+        ior: 1.0,
+        thickness_factor: 1.0,
+        attenuation_distance: 1.0,
+        attenuation_color: Vec3::new(0.5, 0.7, 0.9),
+        ..Default::default()
+    };
+    let entity = fixture.mesh(Vec2::new(0.09, 0.9), Vec3::NEG_Z * 3.0, 0.0, glass.clone());
+    fixture
+        .world
+        .entity_mut(entity)
+        .insert(GlobalTransform3d::from_transform(Transform3d {
+            translation: Vec3::NEG_Z * 3.0,
+            scale: Vec3::new(10.0, 1.0, 1.0),
+            ..Default::default()
+        }));
+    let planar = fixture.render(MsaaSamples::Off, "transmission-flat-normal", true);
+    let normal = fixture.map(42, &[[218, 128, 218, 255]]);
+    fixture.update(
+        entity,
+        Material3dDescriptor {
+            normal_texture: Some(normal),
+            ..glass
+        },
+    );
+    let tilted = fixture.render(MsaaSamples::Off, "transmission-tilted-normal", true);
+    let [flat, mapped] = [&planar, &tilted].map(|pixels| fixture.pixel(pixels, 32, 32));
+    assert!((175..=198).contains(&flat[0]), "{flat:?}");
+    assert!(
+        flat.iter().zip(mapped).all(|(&a, b)| a.abs_diff(b) <= 2),
+        "{flat:?} -> {mapped:?}"
+    );
+}
+
+#[test]
+#[ignore = "requires a native Vulkan adapter"]
+fn stock_transmission_refracts_absorbs_and_blurs_a_view_local_snapshot() {
+    let mut fixture = Fixture::new(true, 14);
+    for (x, color) in [
+        (-0.5, Color::rgb(0.0, 1.0, 0.0)),
+        (0.5, Color::rgb(0.0, 0.0, 1.0)),
+    ] {
+        fixture.mesh(
+            Vec2::new(0.5, 1.05),
+            Vec3::new(x, 0.0, -6.0),
+            0.0,
+            unlit(color),
+        );
+    }
+    let mut transmission_map = fixture.map(1, &[[255, 0, 0, 255], [0, 255, 255, 255]]);
+    transmission_map.uv_set = TextureUvSet::Uv1;
+    transmission_map.uv_transform.offset.x = 1.0;
+    transmission_map.sampler.address_mode_u = AddressMode::Repeat;
+    let thickness_map = fixture.map(2, &[[0, 128, 0, 255]]);
+    let reference = Material3dDescriptor {
+        transmission_factor: 1.0,
+        transmission_texture: Some(transmission_map),
+        thickness_factor: 1.2,
+        thickness_texture: Some(thickness_map),
+        ior: 1.0,
+        roughness: 0.0,
+        ..Default::default()
+    };
+    let glass = fixture.mesh(
+        Vec2::splat(0.92),
+        Vec3::NEG_Z * 3.0,
+        0.67,
+        reference.clone(),
+    );
+    for samples in SAMPLE_MODES {
+        fixture.update(glass, reference.clone());
+        let straight = fixture.render(samples, "pbr-tier2-straight", true);
+        fixture.update(
+            glass,
+            Material3dDescriptor {
+                ior: 1.5,
+                ..reference.clone()
+            },
+        );
+        let refracted = fixture.render(samples, "pbr-tier2-refracted", true);
+        fixture.update(
+            glass,
+            Material3dDescriptor {
+                ior: 1.5,
+                attenuation_color: Vec3::new(1.0, 0.25, 1.0),
+                attenuation_distance: 0.65,
+                ..reference.clone()
+            },
+        );
+        let absorbed = fixture.render(samples, "pbr-tier2-absorbed", true);
+        fixture.update(
+            glass,
+            Material3dDescriptor {
+                ior: 1.5,
+                roughness: 1.0,
+                base_color: Color::rgba(1.0, 1.0, 1.0, 0.75),
+                alpha_mode: MaterialAlphaMode::Blend,
+                ..reference.clone()
+            },
+        );
+        let blurred = fixture.render(samples, "pbr-tier2-rough-transmission", true);
+        let pixel = |pixels: &[[u8; 4]]| fixture.pixel(pixels, 34, 32);
+        assert!(
+            pixel(&straight)[2] > 235,
+            "{samples:?} {:?}",
+            pixel(&straight)
+        );
+        assert!(
+            pixel(&refracted)[1] > 220 && pixel(&refracted)[2] < 30,
+            "{samples:?} {:?}",
+            pixel(&refracted)
+        );
+        assert!(
+            (95..180).contains(&pixel(&absorbed)[1]),
+            "{samples:?} {:?}",
+            pixel(&absorbed)
+        );
+        let [r, g, b, a] = pixel(&blurred);
+        assert!(
+            r < 4 && g > 135 && b > 175 && a == 255,
+            "{samples:?} {r} {g} {b} {a}"
+        );
+        assert_eq!(
+            blurred[(32 * fixture.image.extent().width + SIDE - 1) as usize],
+            [255, 0, 0, 255]
+        );
+        if samples == MsaaSamples::X4
+            && let Some(directory) = std::env::var_os("NARA_TEST_READBACK_DIR")
+        {
+            let path = PathBuf::from(directory).join("pbr-tier2-rough-transmission-vulkan.png");
+            let extent = fixture.image.extent();
+            write_rgba8_png(
+                path,
+                extent.width,
+                extent.height,
+                bytemuck::cast_slice(&blurred),
+            )
+            .unwrap();
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires a native Vulkan adapter"]
+fn parallax_moves_mask_coverage_and_vertex_color_is_opt_in_at_fourteen_textures() {
+    let mut fixture = Fixture::new(false, 14);
+    fixture.world.entity_mut(fixture.camera).insert(Camera3d {
+        shading: CameraShading3d::Unlit,
+        ..Default::default()
+    });
+    fixture.mesh(
+        Vec2::ONE,
+        Vec3::NEG_Z * 6.0,
+        0.0,
+        unlit(Color::rgb(0.0, 1.0, 0.0)),
+    );
+    let base = fixture.map(3, &[[0, 0, 255, 0], [0, 0, 255, 255]]);
+    let height = fixture.map(4, &[[64, 255, 255, 255]]);
+    let reference = Material3dDescriptor {
+        base_color_texture: Some(base),
+        alpha_mode: MaterialAlphaMode::Mask { cutoff: 0.5 },
+        height_texture: Some(height),
+        ..Default::default()
+    };
+    let plane = fixture.mesh(Vec2::splat(0.9), Vec3::NEG_Z * 3.0, 0.6, reference.clone());
+    for samples in SAMPLE_MODES {
+        fixture.update(plane, reference.clone());
+        let flat = fixture.render(samples, "pbr-tier2-flat-mask", false);
+        let pom = Material3dDescriptor {
+            height_scale: 0.25,
+            ..reference.clone()
+        };
+        fixture.update(plane, pom.clone());
+        let displaced = fixture.render(samples, "pbr-tier2-parallax-mask", false);
+        fixture.update(
+            plane,
+            Material3dDescriptor {
+                use_vertex_colors: true,
+                ..pom
+            },
+        );
+        let tinted = fixture.render(samples, "pbr-tier2-vertex-mask", false);
+        let pixel = |pixels: &[[u8; 4]]| fixture.pixel(pixels, 29, 32);
+        assert_eq!(pixel(&flat), [0, 255, 0, 255]);
+        assert_eq!(pixel(&displaced), [0, 0, 255, 255]);
+        assert_eq!(pixel(&tinted), [0, 255, 0, 255]);
+    }
+    fixture
+        .world
+        .get_mut::<Camera3d>(fixture.camera)
+        .unwrap()
+        .shading = CameraShading3d::Lit;
+    fixture.update(
+        plane,
+        Material3dDescriptor {
+            transmission_factor: 1.0,
+            emissive: Vec3::X,
+            ..reference
+        },
+    );
+    let transmission = fixture.render(
+        MsaaSamples::Off,
+        "pbr-tier2-fourteen-texture-transmission",
+        true,
+    );
+    assert_eq!(fixture.pixel(&transmission, 47, 32), [255, 0, 0, 255]);
+}
+
+#[test]
+#[ignore = "requires a native Vulkan adapter"]
+fn subsurface_red_mask_and_anisotropy_rgb_drive_distinct_lobes() {
+    let mut fixture = Fixture::new(false, 16);
+    let light = fixture
+        .world
+        .spawn((
+            DirectionalLight {
+                color: Color::WHITE,
+                intensity: 1.0,
+                shadows_enabled: false,
+            },
+            pose(Vec3::ZERO, PI),
+        ))
+        .id();
+    let scattering = fixture.map(5, &[[255, 0, 0, 255], [0, 255, 255, 255]]);
+    let plane = fixture.mesh(
+        Vec2::splat(0.95),
+        Vec3::NEG_Z * 3.0,
+        0.0,
+        Material3dDescriptor {
+            subsurface_factor: 1.0,
+            subsurface_texture: Some(scattering),
+            subsurface_radius: 1.0,
+            subsurface_color: Vec3::X,
+            ..Default::default()
+        },
+    );
+    let backlit = fixture.render(MsaaSamples::Off, "pbr-tier2-subsurface", false);
+    let [red, green, blue, _] = fixture.pixel(&backlit, 19, 32);
+    assert!(red > 65 && green < 4 && blue < 4, "{red} {green} {blue}");
+    assert_eq!(fixture.pixel(&backlit, 46, 32), [0, 0, 0, 255]);
+
+    fixture
+        .world
+        .entity_mut(light)
+        .insert(pose(Vec3::ZERO, 0.45));
+    let brushing = fixture.map(
+        6,
+        &[
+            [255, 128, 255, 255],
+            [128, 255, 255, 255],
+            [255, 128, 0, 255],
+        ],
+    );
+    let polished = Material3dDescriptor {
+        base_color: Color::rgb(0.5, 0.5, 0.5),
+        metallic: 1.0,
+        roughness: 0.37,
+        anisotropy_strength: 0.8,
+        anisotropy_texture: Some(brushing),
+        ..Default::default()
+    };
+    fixture.update(plane, polished.clone());
+    let brushed = fixture.render(MsaaSamples::Off, "pbr-tier2-anisotropy", false);
+    fixture.update(
+        plane,
+        Material3dDescriptor {
+            anisotropy_rotation: FRAC_PI_2,
+            ..polished
+        },
+    );
+    let turned = fixture.render(MsaaSamples::Off, "pbr-tier2-anisotropy-rotated", false);
+    let brightness = |pixels: &[[u8; 4]], x| fixture.pixel(pixels, x, 32)[0];
+    assert!(brightness(&brushed, 13) > brightness(&brushed, 32) + 25);
+    assert!(brightness(&turned, 32) > brightness(&turned, 13) + 25);
+    assert_eq!(brightness(&brushed, 52), brightness(&turned, 52));
+}

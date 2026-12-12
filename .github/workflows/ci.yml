@@ -107,7 +107,7 @@ jobs:
           for profile in headless 2d 3d full-2d full-3d headless,physics-2d headless,physics-3d,gameplay-3d,world-3d-sim; do
             cargo test --locked -p nara --test runtime_profiles --no-default-features --features "$profile"
           done
-          cargo test --locked -p nara --test scene_physics --no-default-features --features headless,physics-2d,scene-cooked
+          cargo test --locked -p nara --test integration --no-default-features --features headless,physics-2d,scene-cooked scene_physics::
           cargo test --locked -p nara --test runtime_profiles --no-default-features --features headless,gameplay-3d,supervised-play
       - name: Check the standalone platformer example
         run: >-
@@ -222,19 +222,21 @@ jobs:
           --features nara/headless,nara/desktop-winit,nara/gamepad,nara/parallel-executor,nara/physics-2d,nara/physics-3d,nara/profiling,nara/render-wgpu,nara/scene-cook,nara/shader-wesl
           --features nara_asset/hot-reload,nara_audio/scene-runtime,nara_input/serde,nara_nav/nav-bake,nara_physics2d/debug-draw,nara_physics3d/debug-draw,nara_project/baozi-importer
           --features nara/runtime-2d,nara/save,nara_render_2d/sprite-render,nara_scene/postcard,nara_scene/serde,nara_ui/fret-authoring
-          -E 'not binary_id(nara::ordered_hierarchy)' --no-tests fail --no-fail-fast
+          -E 'not (binary_id(=nara::integration) & test(/^ordered_hierarchy::/))' --no-tests fail --no-fail-fast
       - name: Test headless scene physics without renderer dependencies
         if: matrix.suite == 'core'
         run: >-
           cargo nextest run --locked -p nara --no-default-features
           --features headless,physics-2d,world-3d-sim,scene-cook
-          --test scene_physics --test runtime_profiles --no-tests fail
+          -E 'binary(=runtime_profiles) | (binary(=integration) & test(/^scene_physics::/))' --no-tests fail
       - name: Test native reflection diagnostics
         if: matrix.suite == 'core' && runner.os == 'Linux'
         run: cargo nextest run --locked -p nara_reflect --no-default-features --no-tests fail
       - name: Test built-in schema round trips
         if: matrix.suite == 'core'
-        run: cargo nextest run --locked -p nara --features scene-cook,presentation-2d,presentation-ui,render-3d,physics-2d,physics-3d,audio --test builtin_schema_round_trip --no-tests fail
+        run: >-
+          cargo nextest run --locked -p nara --features scene-cook,presentation-2d,presentation-ui,render-3d,physics-2d,physics-3d,audio
+          -E 'binary(=integration) & test(/^builtin_schema_round_trip::/)' --no-tests fail
       - name: Test offscreen capture helper without GPU
         if: matrix.suite == 'core'
         run: cargo nextest run --locked -p nara --bin nara-shot --features tool-shot --no-tests fail
@@ -270,7 +272,7 @@ jobs:
           WGPU_BACKEND: vulkan
           NARA_WGPU_FORCE_FALLBACK: "1"
         run: >-
-          cargo nextest run --locked -p nara_world_3d --test volumetric_fog
+          cargo nextest run --locked -p nara_world_3d -E 'binary(=integration) & test(/^volumetric_fog::/)'
           --run-ignored only --no-tests fail --no-fail-fast --test-threads 1
       - name: Test world UI in split-screen and RTT on software Vulkan
         if: matrix.suite == 'render'
@@ -289,9 +291,9 @@ jobs:
         run: |
           for test in cooked_unbounded_lod_draws_the_cooked_mesh_in_a_far_view \
                       presented_lod_drives_native_world_ui_depth_clicks_and_rtt_picks; do
-            cargo nextest run --locked -p nara --test builtin_schema_round_trip \
+            cargo nextest run --locked -p nara \
               --features scene-cook,presentation-2d,presentation-ui,render-3d,physics-2d,physics-3d,audio \
-              --run-ignored only -E "test(=$test)" --no-tests fail --test-threads 1
+              --run-ignored only -E "binary(=integration) & test(=builtin_schema_round_trip::$test)" --no-tests fail --test-threads 1
           done
       - name: Cook and verify mixed 2D and 3D rendering on software Vulkan
         if: matrix.suite == 'render'

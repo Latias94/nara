@@ -76,9 +76,5 @@ tilemap-source-hydration = ["tiles", "image-runtime", "nara_scene/runtime"]
 camera-scene = ["runtime", "nara_scene/runtime"]
 wgpu = ["runtime", "material", "dep:bytemuck", "dep:wgpu", "nara_render_core/wgpu"]
 
-[[test]]
-name = "generation_workflow"
-required-features = ["material"]
-
 [build-dependencies]
 nara_shader_build = { workspace = true, features = ["wesl"] }

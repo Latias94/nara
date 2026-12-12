@@ -354,9 +354,12 @@ required-features = ["runtime-2d"]
 name = "component_schema_export"
 required-features = ["runtime-core", "serde"]
 
-[[test]]
-name = "window_surface_retirement"
-required-features = ["runtime-window"]
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+opt-level = 2
+debug = 0
 
 [profile.wasm-release]
 inherits = "release"

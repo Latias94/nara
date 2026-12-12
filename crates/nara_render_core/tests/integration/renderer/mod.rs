@@ -1,0 +1,1001 @@
+use std::{
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        mpsc,
+    },
+    time::Duration,
+};
+
+use nara_app::{App, RuntimeInstance};
+use nara_core::Mat3;
+use nara_ecs::Entity;
+use nara_window::{Window, WindowResolution};
+
+use nara_render_core::{
+    ExtractedView, ExtractedViews, RenderImage2d, RenderImagePacket, RenderTarget, RenderViewId,
+    ViewLoadOp, ViewMapping2d, ViewportRect, WorldCanvas,
+    build_render_frame_packet_with_world_canvas, graph::PassId,
+};
+
+use nara_core::Color;
+use nara_ecs::World;
+use nara_render_core::gpu::{GraphPass, RenderPass, TextureCache, ViewGraph};
+use nara_render_core::{
+    Extent2d, RenderFramePacket, RenderFrameTarget, ViewDimension,
+    gpu::{
+        GpuContext, PooledTextureDescriptor, PostProcessSettings, RenderInput, RenderPassContext,
+        RenderPassRegistry, RenderReport, RenderTargetView, Renderer, TextureCacheStats,
+        WgpuImageOutput, WgpuNativeWorkStats, WgpuRenderError,
+        post_process::{BloomMode, HdrSettings, ToneMapping},
+    },
+};
+use std::sync::Arc;
+
+const EDITOR_PASS: PassId = PassId("test.editor");
+
+mod batch;
+#[cfg(all(feature = "image-runtime", feature = "render-prepare"))]
+mod image;
+mod post_process;
+
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+fn fallback_viewport_clear_preserves_pixels_from_an_earlier_view() {
+    use nara_render_core::{RenderFrameSourceGeneration, build_image_render_frame_packet};
+
+    let extent = Extent2d::new(8, 8).unwrap();
+    let image = RenderImagePacket::new(RenderImage2d::allocate_handle().unwrap(), extent).unwrap();
+    let mut views = ExtractedViews::default();
+    for (order, viewport, load) in [
+        (
+            0,
+            ViewportRect::from_extent(extent).unwrap(),
+            ViewLoadOp::Clear(Color::WHITE),
+        ),
+        (
+            1,
+            ViewportRect::new(2, 1, 3, 4).unwrap(),
+            ViewLoadOp::ClearViewport(Color::BLACK),
+        ),
+    ] {
+        views.push(ExtractedView {
+            id: RenderViewId::try_acquire().unwrap(),
+            camera_entity: Entity::PLACEHOLDER,
+            target: RenderTarget::Image(image.image()),
+            order,
+            viewport,
+            mapping: ViewMapping2d::orthographic(Mat3::IDENTITY, 2.0, viewport)
+                .unwrap()
+                .into(),
+            load,
+        });
+    }
+    let packet = build_image_render_frame_packet(
+        RenderFrameSourceGeneration::try_acquire().unwrap(),
+        1,
+        &views,
+        image,
+    )
+    .unwrap()
+    .unwrap();
+    let world = World::new();
+    let mut renderer = gpu();
+    let (output, _) = renderer
+        .render_to_image(&world, &RenderInput::capture(&world, packet))
+        .unwrap();
+    let context = renderer.context();
+    let pixels = read(
+        context.device(),
+        context.queue(),
+        output.native_texture().unwrap(),
+        extent,
+    );
+    for (index, pixel) in pixels.into_iter().enumerate() {
+        let inside = (2..5).contains(&(index % 8)) && (1..5).contains(&(index / 8));
+        assert_eq!(pixel, if inside { [0, 0, 0, 255] } else { [255; 4] });
+    }
+}
+
+fn gpu() -> Renderer {
+    Renderer::new(
+        GpuContext::request(
+            wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env()),
+            None,
+        )
+        .unwrap(),
+    )
+}
+
+#[cfg(feature = "debug-draw")]
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+fn debug_draw_plugin_records_its_lines_in_manual_window_and_image_submissions() {
+    let extent = Extent2d::new(16, 16).unwrap();
+    let image = RenderImagePacket::new(RenderImage2d::allocate_handle().unwrap(), extent).unwrap();
+    let window = window_packet(extent, None, Color::BLACK);
+    let frame = window.with_image_target(image).unwrap();
+    let mut app = App::new();
+    app.add_plugin(nara_render_core::gpu::DebugDrawPlugin)
+        .unwrap();
+    let world = app.world_mut().unwrap();
+    world.resource_mut::<nara_render_core::DebugDraw2d>().line(
+        nara_core::Vec2::new(-0.75, 0.25),
+        nara_core::Vec2::new(0.75, 0.25),
+        Color::WHITE,
+    );
+    let mut renderer = gpu();
+    let adapter = renderer.context().adapter().get_info();
+    println!(
+        "Manual debug draw on {:?} ({}, {:?})",
+        adapter.backend, adapter.name, adapter.device_type
+    );
+    if std::env::var("NARA_REQUIRE_HARDWARE_GPU").as_deref() == Ok("1") {
+        assert_ne!(adapter.device_type, wgpu::DeviceType::Cpu);
+    }
+    *renderer.passes_mut() = world.remove_non_send::<RenderPassRegistry>().unwrap();
+    let texture = renderer
+        .context()
+        .device()
+        .create_texture(&wgpu::TextureDescriptor {
+            label: Some("manual debug draw window"),
+            size: size(extent),
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: WgpuImageOutput::FORMAT,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+    let view = texture.create_view(&Default::default());
+    renderer.passes_mut().prepare(world, &window);
+    renderer
+        .render_to_view(
+            world,
+            &RenderInput::capture(world, window),
+            RenderTargetView {
+                view: &view,
+                format: WgpuImageOutput::FORMAT,
+                extent,
+            },
+        )
+        .unwrap();
+    renderer.passes_mut().prepare(world, &frame);
+    let (output, _) = renderer
+        .render_to_image(world, &RenderInput::capture(world, frame))
+        .unwrap();
+    let context = renderer.context();
+    for texture in [&texture, output.native_texture().unwrap()] {
+        let pixels = read(context.device(), context.queue(), texture, extent);
+        assert!(pixels.iter().filter(|pixel| **pixel == [255; 4]).count() >= 8);
+        assert_eq!(pixels[0], [0, 0, 0, 255]);
+    }
+}
+
+#[cfg(feature = "gpu-timestamps")]
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+fn native_gpu_timing_carries_the_completed_frame_identity() {
+    let mut renderer = gpu();
+    let features =
+        wgpu::Features::TIMESTAMP_QUERY | wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS;
+    if !renderer.context().device().features().contains(features) {
+        return;
+    }
+    let (_, input, _) = frame(false);
+    let (_, report) = renderer.render_to_image(&World::new(), &input).unwrap();
+    wait(renderer.context().device(), Some(report.submission));
+    renderer.poll_gpu().unwrap();
+    let timing = renderer.latest_gpu_timing().unwrap();
+    assert_eq!(timing.source, input.packet().source_generation());
+    assert_eq!(timing.frame_index, input.packet().frame_index());
+    assert!(timing.duration < Duration::from_secs(5));
+}
+
+#[cfg(feature = "render-diagnostics")]
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+fn diagnostics_report_compiled_passes_and_supported_timestamp_samples() {
+    let mut renderer = gpu();
+    let (_, input, _) = frame(true);
+    let mut world = World::new();
+    let mut diagnostics = nara_render_core::gpu::RenderDiagnostics::default();
+    diagnostics.set_enabled(true);
+    world.insert_resource(diagnostics);
+    let (_, report) = renderer.render_to_image(&world, &input).unwrap();
+    wait(renderer.context().device(), Some(report.submission.clone()));
+    renderer.poll_gpu().unwrap();
+
+    let mut diagnostics = world.resource_mut::<nara_render_core::gpu::RenderDiagnostics>();
+    diagnostics.presented(&renderer, input.packet(), &report);
+    let frame = diagnostics.latest_frame().unwrap();
+    assert_eq!(frame.frame_index, input.packet().frame_index());
+    assert_eq!(
+        frame.passes.as_ref(),
+        [PassId("nara.view.clear"), PassId("nara.canvas")]
+    );
+    assert_eq!(frame.draw_calls, 1);
+    assert_eq!(frame.world_instances, 0);
+    if renderer
+        .context()
+        .device()
+        .features()
+        .contains(wgpu::Features::TIMESTAMP_QUERY | wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS)
+    {
+        let sampled = diagnostics.latest_pass_timings().unwrap();
+        assert_eq!(sampled.frame.frame_index, frame.frame_index);
+        assert_eq!(sampled.frame.source, frame.source);
+        assert_eq!(sampled.passes.len(), frame.passes.len());
+        for (timing, id) in sampled.passes.iter().zip(frame.passes.iter()) {
+            assert_eq!(timing.id, *id);
+            assert_eq!(timing.target, frame.target);
+            assert!(
+                timing
+                    .duration
+                    .is_some_and(|duration| duration <= sampled.frame.duration)
+            );
+        }
+    }
+    diagnostics.set_enabled(false);
+    assert!(diagnostics.latest_frame().is_none());
+    assert!(diagnostics.latest_pass_timings().is_none());
+}
+
+fn frame(canvas: bool) -> (RenderInput, RenderInput, Extent2d) {
+    let extent = Extent2d::new(8, 8).unwrap();
+    let canvas = canvas.then(|| {
+        WorldCanvas::new(4, 2)
+            .unwrap()
+            .with_bar_color(Color::rgb(0.0, 0.0, 1.0))
+            .unwrap()
+    });
+    let window_frame = window_packet(extent, canvas, Color::rgba(1.0, 0.0, 0.0, 0.25));
+    let image = RenderImagePacket::new(RenderImage2d::allocate_handle().unwrap(), extent).unwrap();
+    let image_frame = window_frame.with_image_target(image).unwrap();
+    let world = World::new();
+    (
+        RenderInput::capture(&world, window_frame),
+        RenderInput::capture(&world, image_frame),
+        extent,
+    )
+}
+
+fn window_packet(extent: Extent2d, canvas: Option<WorldCanvas>, clear: Color) -> RenderFramePacket {
+    let runtime = RuntimeInstance::start(App::new()).unwrap();
+    let window = Window::new(
+        "test target",
+        WindowResolution::new(extent.width, extent.height),
+    );
+    let scene_extent = canvas.map_or(extent, WorldCanvas::extent);
+    let viewport = ViewportRect::from_extent(scene_extent).unwrap();
+    let mut views = ExtractedViews::default();
+    views.push(ExtractedView {
+        id: RenderViewId::try_acquire().unwrap(),
+        camera_entity: Entity::PLACEHOLDER,
+        target: RenderTarget::Window(window.id),
+        order: 0,
+        viewport,
+        mapping: ViewMapping2d::orthographic(Mat3::IDENTITY, 2.0, viewport)
+            .unwrap()
+            .into(),
+        load: ViewLoadOp::Clear(clear),
+    });
+    let window_frame = build_render_frame_packet_with_world_canvas(
+        runtime.generation(),
+        1,
+        Some(window.id),
+        [&window],
+        &views,
+        canvas,
+    )
+    .unwrap()
+    .unwrap();
+    runtime.finish().unwrap();
+    window_frame
+}
+
+struct EditorOverlay(wgpu::RenderPipeline);
+
+impl RenderPass for EditorOverlay {
+    fn execute(&mut self, context: &mut RenderPassContext<'_>) -> Result<(), WgpuRenderError> {
+        let mut pass = context.begin_color_pass("test editor overlay", wgpu::LoadOp::Load);
+        pass.set_pipeline(&self.0);
+        pass.set_scissor_rect(4, 4, 1, 1);
+        pass.draw(0..3, 0..1);
+        Ok(())
+    }
+}
+
+fn editor_overlay(device: &wgpu::Device, format: wgpu::TextureFormat) -> EditorOverlay {
+    let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: None,
+        source: wgpu::ShaderSource::Wgsl(
+            r"
+            @vertex fn vertex(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f {
+                let vertices = array(vec2f(-1., -1.), vec2f(3., -1.), vec2f(-1., 3.));
+                return vec4f(vertices[i], 0., 1.);
+            }
+            @fragment fn fragment() -> @location(0) vec4f { return vec4f(0., 1., 0., 1.); }
+        "
+            .into(),
+        ),
+    });
+    EditorOverlay(
+        device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: None,
+            layout: None,
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vertex"),
+                buffers: &[],
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fragment"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            primitive: Default::default(),
+            depth_stencil: None,
+            multisample: Default::default(),
+            multiview_mask: None,
+            cache: None,
+        }),
+    )
+}
+
+struct RejectedOverlay;
+
+impl RenderPass for RejectedOverlay {
+    fn execute(&mut self, _: &mut RenderPassContext<'_>) -> Result<(), WgpuRenderError> {
+        Err(WgpuRenderError::Validation(
+            "test overlay rejected the frame".into(),
+        ))
+    }
+}
+
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+fn direct_and_leased_targets_share_canvas_alpha_and_editor_overlay() {
+    let mut renderer = gpu();
+    let context = renderer.context().clone();
+    let device = context.device();
+    let queue = context.queue();
+    let (direct, offscreen, extent) = frame(true);
+    let format = wgpu::TextureFormat::Bgra8UnormSrgb;
+    let multisampled = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("invalid external multisampled target"),
+        size: size(extent),
+        mip_level_count: 1,
+        sample_count: 4,
+        dimension: wgpu::TextureDimension::D2,
+        format,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+        view_formats: &[],
+    });
+    let multisampled_view = multisampled.create_view(&Default::default());
+    assert!(matches!(
+        renderer.render_to_view(
+            &World::new(),
+            &direct,
+            RenderTargetView {
+                view: &multisampled_view,
+                format,
+                extent,
+            },
+        ),
+        Err(WgpuRenderError::InvalidTarget(_))
+    ));
+    renderer.check_errors().unwrap();
+    let texture = device.create_texture(&wgpu::TextureDescriptor {
+        label: None,
+        size: size(extent),
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+    });
+    let view = texture.create_view(&Default::default());
+    let target = RenderTargetView {
+        view: &view,
+        format,
+        extent,
+    };
+    renderer
+        .passes_mut()
+        .register_overlay(EDITOR_PASS, RejectedOverlay)
+        .unwrap();
+    assert!(matches!(
+        renderer.render_to_view(&World::new(), &direct, target),
+        Err(WgpuRenderError::Validation(_))
+    ));
+    wait(device, None);
+    renderer.passes_mut().remove_overlay(EDITOR_PASS);
+    renderer
+        .passes_mut()
+        .register_overlay(EDITOR_PASS, editor_overlay(device, format))
+        .unwrap();
+    let report = renderer
+        .render_to_view(&World::new(), &direct, target)
+        .unwrap();
+    assert_eq!(report.work.created_buffer_calls, 0);
+    renderer.passes_mut().remove_overlay(EDITOR_PASS);
+    renderer
+        .passes_mut()
+        .register_overlay(EDITOR_PASS, editor_overlay(device, WgpuImageOutput::FORMAT))
+        .unwrap();
+    let (output, _) = renderer.render_to_image(&World::new(), &offscreen).unwrap();
+    let mut pixels = read(device, queue, &texture, extent);
+    for pixel in &mut pixels {
+        pixel.swap(0, 2);
+    }
+    assert_eq!(
+        pixels,
+        read(device, queue, output.native_texture().unwrap(), extent)
+    );
+    assert_eq!(pixels[0], [0, 0, 255, 255]);
+    assert_eq!(pixels[4 * 8 + 4], [0, 255, 0, 255]);
+    let premultiplied = pixels[4 * 8 + 3];
+    assert!(premultiplied[0].abs_diff(137) <= 1);
+    assert_eq!(premultiplied[1..], [0, 0, 64]);
+}
+
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+fn output_waits_for_both_queue_and_import_owner_then_reuses_texture() {
+    let mut renderer = gpu();
+    let context = renderer.context().clone();
+    let (_, input, extent) = frame(false);
+    let (early, early_report) = renderer.render_to_image(&World::new(), &input).unwrap();
+    drop(early);
+    assert_eq!(renderer.texture_cache_stats().idle, 0);
+    wait(context.device(), Some(early_report.submission));
+    renderer.poll_gpu().unwrap();
+    assert_eq!(renderer.texture_cache_stats().idle, 1);
+    let (output, initial) = renderer.render_to_image(&World::new(), &input).unwrap();
+    let texture = output.native_texture().unwrap().clone();
+    let imported = Arc::new(output);
+    wait(context.device(), Some(initial.submission));
+    renderer.poll_gpu().unwrap();
+    assert_eq!(renderer.texture_cache_stats().idle, 0);
+    let (next, _) = renderer.render_to_image(&World::new(), &input).unwrap();
+    assert_ne!(next.native_texture(), Some(&texture));
+    let imported_sampler = Arc::clone(&imported);
+    let (readback, sampled) = copy_to_readback(context.device(), context.queue(), &texture, extent);
+    context
+        .queue()
+        .on_submitted_work_done(move || drop(imported_sampler));
+    drop(imported);
+    assert_eq!(renderer.texture_cache_stats().idle, 0);
+    assert!(
+        read_pixels(context.device(), readback, sampled, extent)
+            .iter()
+            .all(|pixel| pixel[0].abs_diff(137) <= 1 && pixel[1..] == [0, 0, 64])
+    );
+    assert_eq!(renderer.texture_cache_stats().idle, 1);
+    let (reused, report) = renderer.render_to_image(&World::new(), &input).unwrap();
+    assert_eq!(reused.native_texture(), Some(&texture));
+    assert_eq!(report.work.created_texture_calls, 0);
+    assert_eq!(report.work.created_buffer_calls, 0);
+    wait(context.device(), Some(report.submission));
+    context.device().destroy();
+    assert!(matches!(
+        renderer.check_errors(),
+        Err(WgpuRenderError::DeviceLost)
+    ));
+    assert!(next.native_texture().is_none());
+    assert!(reused.native_texture().is_none());
+}
+
+struct UploadTrackingOverlay {
+    clears: Arc<AtomicUsize>,
+}
+
+impl RenderPass for UploadTrackingOverlay {
+    fn execute(&mut self, context: &mut RenderPassContext<'_>) -> Result<(), WgpuRenderError> {
+        let _queue = context.queue;
+        let _buffer = context.upload_buffer(
+            "test_editor_overlay_vertices",
+            wgpu::BufferUsages::VERTEX,
+            &[0u8; 16],
+        )?;
+        Ok(())
+    }
+
+    fn clear_caches(&mut self) {
+        self.clears.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+fn editor_overlay_reuses_uploaded_buffers_and_clears_caches_on_device_loss() {
+    let mut renderer = gpu();
+    let context = renderer.context().clone();
+    let (_, input, _) = frame(false);
+    let clears = Arc::new(AtomicUsize::new(0));
+    renderer
+        .passes_mut()
+        .register_overlay(
+            EDITOR_PASS,
+            UploadTrackingOverlay {
+                clears: Arc::clone(&clears),
+            },
+        )
+        .unwrap();
+
+    let (first_output, first) = renderer.render_to_image(&World::new(), &input).unwrap();
+    assert_eq!(first.work.created_buffer_calls, 2);
+    drop(first_output);
+    wait(context.device(), Some(first.submission));
+
+    let (second_output, second) = renderer.render_to_image(&World::new(), &input).unwrap();
+    assert_eq!(second.work.created_buffer_calls, 0);
+    assert_eq!(second.work.created_texture_calls, 0);
+    drop(second_output);
+    wait(context.device(), Some(second.submission));
+
+    assert_eq!(clears.load(Ordering::Relaxed), 0);
+    context.device().destroy();
+    assert!(matches!(
+        renderer.check_errors(),
+        Err(WgpuRenderError::DeviceLost)
+    ));
+    assert_eq!(clears.load(Ordering::Relaxed), 1);
+}
+
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+fn offscreen_targets_apply_backpressure_until_a_lease_returns() {
+    const MAX_ACTIVE_TEXTURES: usize = TextureCache::MAX_ACTIVE;
+
+    let mut renderer = gpu();
+    let context = renderer.context().clone();
+    let (_, input, _) = frame(false);
+    let mut held = Vec::new();
+    for _ in 0..MAX_ACTIVE_TEXTURES {
+        let (output, _) = renderer.render_to_image(&World::new(), &input).unwrap();
+        held.push(output);
+    }
+    wait(context.device(), None);
+    assert!(matches!(
+        renderer.render_to_image(&World::new(), &input),
+        Err(WgpuRenderError::TargetsBusy)
+    ));
+
+    let released = held.pop().unwrap();
+    let texture = released.native_texture().unwrap().clone();
+    drop(released);
+    let (reused, report) = renderer.render_to_image(&World::new(), &input).unwrap();
+    assert_eq!(reused.native_texture(), Some(&texture));
+    assert_eq!(report.work.created_texture_calls, 0);
+}
+
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+fn view_pass_cannot_replace_scene_color_in_hdr_or_direct_rendering() {
+    struct ReplaceSceneColor(Arc<std::sync::Mutex<Vec<wgpu::TextureFormat>>>);
+
+    impl nara_render_core::gpu::RenderViewPass for ReplaceSceneColor {
+        fn plan(
+            &self,
+            graph: &mut ViewGraph<'_>,
+            _: &ExtractedView,
+        ) -> Result<(), WgpuRenderError> {
+            self.0.lock().unwrap().push(graph.format());
+            let replacement = graph.transient(
+                "test.replacement",
+                PooledTextureDescriptor::target(graph.extent(), graph.format()),
+            );
+            graph.add_pass(PassId("test.draw"), 0, &[], &[replacement]);
+            graph.set_scene_color(replacement);
+            Ok(())
+        }
+
+        fn record(
+            &mut self,
+            _: &mut RenderPassContext<'_>,
+            _: &ExtractedView,
+            _: u8,
+            _: GraphPass<'_>,
+        ) -> Result<(), WgpuRenderError> {
+            panic!("the invalid plan must fail before recording")
+        }
+    }
+
+    let seen_formats = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let mut renderer = gpu();
+    renderer
+        .passes_mut()
+        .register_view_pass(
+            ViewDimension::TwoD,
+            ReplaceSceneColor(Arc::clone(&seen_formats)),
+        )
+        .unwrap();
+    let extent = Extent2d::new(8, 8).unwrap();
+    let packet = window_packet(extent, None, Color::BLACK);
+    let format = wgpu::TextureFormat::Bgra8UnormSrgb;
+    let texture = renderer
+        .context()
+        .device()
+        .create_texture(&wgpu::TextureDescriptor {
+            label: None,
+            size: size(extent),
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        });
+    let view = texture.create_view(&Default::default());
+    let target = RenderTargetView {
+        view: &view,
+        extent,
+        format,
+    };
+    let mut world = World::new();
+    for hdr in [false, true] {
+        if hdr {
+            world.insert_resource(HdrSettings {
+                tone_mapping: ToneMapping::Aces,
+            });
+        }
+        let input = RenderInput::capture(&world, packet.clone());
+        assert!(matches!(
+            renderer.render_to_view(&world, &input, target),
+            Err(WgpuRenderError::InvalidTarget(
+                "view pass replaced scene color with an unrelated resource"
+            ))
+        ));
+    }
+    assert_eq!(
+        *seen_formats.lock().unwrap(),
+        vec![format, wgpu::TextureFormat::Rgba16Float]
+    );
+    assert_eq!(renderer.texture_cache_stats(), TextureCacheStats::default());
+}
+
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+fn overlays_can_upload_to_distinct_scratch_textures_in_one_submission() {
+    struct UploadScratch {
+        x: u32,
+        pixel: [u8; 4],
+    }
+
+    impl RenderPass for UploadScratch {
+        fn scratch_textures(
+            &self,
+            _: &World,
+            _: &RenderFramePacket,
+            _: Extent2d,
+            format: wgpu::TextureFormat,
+        ) -> Vec<PooledTextureDescriptor> {
+            vec![PooledTextureDescriptor {
+                usage: wgpu::TextureUsages::COPY_SRC
+                    | wgpu::TextureUsages::COPY_DST
+                    | wgpu::TextureUsages::TEXTURE_BINDING,
+                ..PooledTextureDescriptor::target(Extent2d::new(1, 1).unwrap(), format)
+            }]
+        }
+
+        fn execute(&mut self, context: &mut RenderPassContext<'_>) -> Result<(), WgpuRenderError> {
+            let scratch = context
+                .scratch_texture(0)?
+                .texture
+                .ok_or(WgpuRenderError::DeviceLost)?;
+            context.write_texture(
+                scratch.as_image_copy(),
+                &self.pixel,
+                Default::default(),
+                scratch.size(),
+            );
+            context.encoder.copy_texture_to_texture(
+                scratch.as_image_copy(),
+                wgpu::TexelCopyTextureInfo {
+                    origin: wgpu::Origin3d {
+                        x: self.x,
+                        y: 0,
+                        z: 0,
+                    },
+                    ..context.target.view.texture().as_image_copy()
+                },
+                scratch.size(),
+            );
+            Ok(())
+        }
+    }
+
+    let mut renderer = gpu();
+    let extent = Extent2d::new(2, 1).unwrap();
+    let world = World::new();
+    let input = RenderInput::capture(&world, window_packet(extent, None, Color::BLACK));
+    let red = [255, 0, 0, 255];
+    let green = [0, 255, 0, 255];
+    for (id, overlay) in [
+        (PassId("test.red"), UploadScratch { x: 0, pixel: red }),
+        (PassId("test.green"), UploadScratch { x: 1, pixel: green }),
+    ] {
+        renderer.passes_mut().register_overlay(id, overlay).unwrap();
+    }
+    let gpu = renderer.context().clone();
+    let texture = gpu.device().create_texture(&wgpu::TextureDescriptor {
+        label: Some("overlay upload readback"),
+        size: size(extent),
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8Unorm,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+            | wgpu::TextureUsages::COPY_SRC
+            | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    let view = texture.create_view(&Default::default());
+    let report = renderer
+        .render_to_view(
+            &world,
+            &input,
+            RenderTargetView {
+                view: &view,
+                extent,
+                format: texture.format(),
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        read(gpu.device(), gpu.queue(), &texture, extent),
+        [red, green]
+    );
+    assert_eq!(report.work.created_texture_calls, 2);
+    let warm = renderer
+        .render_to_view(
+            &world,
+            &input,
+            RenderTargetView {
+                view: &view,
+                extent,
+                format: texture.format(),
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        read(gpu.device(), gpu.queue(), &texture, extent),
+        [red, green]
+    );
+    assert_eq!(warm.work.created_texture_calls, 0);
+}
+
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+fn a_rejected_late_overlay_aborts_once_and_discards_view_attachments() {
+    use std::{cell::Cell, rc::Rc};
+
+    struct ScratchView;
+    impl nara_render_core::gpu::RenderViewPass for ScratchView {
+        fn plan(
+            &self,
+            graph: &mut ViewGraph<'_>,
+            _: &ExtractedView,
+        ) -> Result<(), WgpuRenderError> {
+            let color = graph.next_version(graph.scene_color());
+            let depth = graph.transient(
+                "test.depth",
+                PooledTextureDescriptor {
+                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+                    ..PooledTextureDescriptor::target(
+                        graph.extent(),
+                        wgpu::TextureFormat::Depth32Float,
+                    )
+                },
+            );
+            graph.add_pass(PassId("test.scratch"), 0, &[], &[color, depth]);
+            graph.set_scene_color(color);
+            Ok(())
+        }
+
+        fn record(
+            &mut self,
+            context: &mut RenderPassContext<'_>,
+            _: &ExtractedView,
+            _: u8,
+            pass: GraphPass<'_>,
+        ) -> Result<(), WgpuRenderError> {
+            assert_eq!(
+                pass.write(1)?.target.format,
+                wgpu::TextureFormat::Depth32Float
+            );
+            context.clear(Color::BLACK);
+            Ok(())
+        }
+    }
+
+    #[derive(Default)]
+    struct Lifecycle {
+        begins: Cell<usize>,
+        aborts: Cell<usize>,
+        reject: Cell<bool>,
+    }
+    struct Overlay(Rc<Lifecycle>);
+    impl RenderPass for Overlay {
+        fn begin_frame(&mut self) {
+            self.0.begins.set(self.0.begins.get() + 1);
+        }
+
+        fn abort_frame(&mut self) {
+            self.0.aborts.set(self.0.aborts.get() + 1);
+        }
+
+        fn execute(&mut self, _: &mut RenderPassContext<'_>) -> Result<(), WgpuRenderError> {
+            if self.0.reject.replace(false) {
+                return Err(WgpuRenderError::InvalidTarget("rejected late overlay"));
+            }
+            Ok(())
+        }
+    }
+
+    let mut renderer = gpu();
+    let (_, input, _) = frame(false);
+    let mut world = World::new();
+    let first = renderer.render_to_image(&world, &input).unwrap();
+    wait(renderer.context().device(), Some(first.1.submission));
+    drop(first.0);
+    let lifecycle = Rc::new(Lifecycle::default());
+    lifecycle.reject.set(true);
+    let mut late = RenderPassRegistry::default();
+    late.register_view_pass(ViewDimension::TwoD, ScratchView)
+        .unwrap();
+    late.register_overlay(PassId("test.late"), Overlay(Rc::clone(&lifecycle)))
+        .unwrap();
+    world.insert_non_send(late);
+    renderer.adopt_passes(&mut world).unwrap();
+
+    assert!(matches!(
+        renderer.render_to_image(&world, &input),
+        Err(WgpuRenderError::InvalidTarget("rejected late overlay"))
+    ));
+    assert_eq!((lifecycle.begins.get(), lifecycle.aborts.get()), (1, 1));
+    assert_eq!(renderer.texture_cache_stats().idle, 0);
+    let (output, retry) = renderer.render_to_image(&world, &input).unwrap();
+    assert_eq!(retry.work.created_texture_calls, 2);
+    assert_eq!((lifecycle.begins.get(), lifecycle.aborts.get()), (2, 1));
+    drop(output);
+    wait(renderer.context().device(), Some(retry.submission));
+    let (_, warm) = renderer.render_to_image(&world, &input).unwrap();
+    assert_eq!(warm.work.created_texture_calls, 0);
+}
+
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+fn oversized_submissions_report_capacity_even_with_an_empty_pool() {
+    struct ScratchTextures;
+    impl nara_render_core::gpu::RenderViewPass for ScratchTextures {
+        fn plan(
+            &self,
+            graph: &mut ViewGraph<'_>,
+            _: &ExtractedView,
+        ) -> Result<(), WgpuRenderError> {
+            let descriptor =
+                PooledTextureDescriptor::target(graph.extent(), wgpu::TextureFormat::Rgba16Float);
+            let writes: Vec<_> = (0..TextureCache::MAX_ACTIVE)
+                .map(|_| graph.transient("test.over_budget", descriptor))
+                .collect();
+            graph.add_pass(PassId("test.over_budget"), 0, &[], &writes);
+            Ok(())
+        }
+
+        fn record(
+            &mut self,
+            _: &mut RenderPassContext<'_>,
+            _: &ExtractedView,
+            _: u8,
+            _: GraphPass<'_>,
+        ) -> Result<(), WgpuRenderError> {
+            Ok(())
+        }
+    }
+
+    let mut renderer = gpu();
+    renderer
+        .passes_mut()
+        .register_view_pass(ViewDimension::TwoD, ScratchTextures)
+        .unwrap();
+    let (_, input, _) = frame(false);
+    assert!(matches!(
+        renderer.render_to_image(&World::new(), &input),
+        Err(WgpuRenderError::Capacity("render frame texture leases"))
+    ));
+    assert_eq!(renderer.texture_cache_stats().idle, 0);
+}
+
+fn size(extent: Extent2d) -> wgpu::Extent3d {
+    wgpu::Extent3d {
+        width: extent.width,
+        height: extent.height,
+        depth_or_array_layers: 1,
+    }
+}
+
+fn wait(device: &wgpu::Device, submission: Option<wgpu::SubmissionIndex>) {
+    device
+        .poll(wgpu::PollType::Wait {
+            submission_index: submission,
+            timeout: Some(Duration::from_secs(5)),
+        })
+        .unwrap();
+}
+
+fn read(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    texture: &wgpu::Texture,
+    extent: Extent2d,
+) -> Vec<[u8; 4]> {
+    let (buffer, submission) = copy_to_readback(device, queue, texture, extent);
+    read_pixels(device, buffer, submission, extent)
+}
+
+fn copy_to_readback(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    texture: &wgpu::Texture,
+    extent: Extent2d,
+) -> (wgpu::Buffer, wgpu::SubmissionIndex) {
+    let row_stride = (extent.width * 4).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
+    let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+        label: None,
+        size: u64::from(row_stride) * u64::from(extent.height),
+        usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    let mut encoder = device.create_command_encoder(&Default::default());
+    encoder.copy_texture_to_buffer(
+        texture.as_image_copy(),
+        wgpu::TexelCopyBufferInfo {
+            buffer: &buffer,
+            layout: wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(row_stride),
+                rows_per_image: None,
+            },
+        },
+        size(extent),
+    );
+    let submission = queue.submit([encoder.finish()]);
+    (buffer, submission)
+}
+
+fn read_pixels(
+    device: &wgpu::Device,
+    buffer: wgpu::Buffer,
+    submission: wgpu::SubmissionIndex,
+    extent: Extent2d,
+) -> Vec<[u8; 4]> {
+    let row_stride = (buffer.size() / u64::from(extent.height)) as usize;
+    let (mapped, received) = mpsc::channel();
+    buffer
+        .slice(..)
+        .map_async(wgpu::MapMode::Read, move |result| {
+            mapped.send(result).unwrap()
+        });
+    wait(device, Some(submission));
+    received
+        .recv_timeout(Duration::from_secs(5))
+        .unwrap()
+        .unwrap();
+    buffer
+        .slice(..)
+        .get_mapped_range()
+        .unwrap()
+        .chunks_exact(row_stride)
+        .flat_map(|row| row[..extent.width as usize * 4].chunks_exact(4))
+        .map(|pixel| pixel.try_into().unwrap())
+        .collect()
+}
