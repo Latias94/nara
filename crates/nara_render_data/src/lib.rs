@@ -69,11 +69,19 @@ pub use multi_mesh_2d::{
 pub use multi_mesh_3d::{
     MultiMesh3d, MultiMesh3dInstance, MultiMesh3dInstances, MultiMesh3dInstancesError,
 };
+pub use nara_render_settings::{
+    BloomMode, BloomSettings, ColorGradingLut, ColorGradingLutError, ColorGradingSettings,
+    FxaaSettings, HdrSettings, LutDomain, OutlineSettings3d, PostProcessSettings,
+    ScreenFadeSettings, ToneMapping, VignetteSettings,
+};
 pub use pose3d::{
     BoneSocket, BoneSocketTarget, FabrikIk3d, IkPole3d, LookAtIk3d, PoseEntity3d, SpringBone3d,
     SpringCollider3d, TwoBoneIk3d,
 };
-pub use post_process3d::{DepthOfFieldSettings, MotionBlurSettings, SsrSettings, TaaSettings};
+pub use post_process3d::{
+    DepthOfFieldSettings, MotionBlurSettings, MotionVectors3d, SsrSettings, TaaSettings,
+    TemporalJitter3d,
+};
 pub use projection3d::Projection3d;
 pub use reflection_capture3d::{
     ReflectionCapture3d, ReflectionCaptureError, ReflectionCaptureMode,
@@ -159,6 +167,16 @@ macro_rules! render_components {
             Outline3d,
             ProceduralSky,
             GtaoSettings,
+            HdrSettings,
+            PostProcessSettings,
+            BloomSettings,
+            VignetteSettings,
+            ScreenFadeSettings,
+            FxaaSettings,
+            ColorGradingSettings,
+            OutlineSettings3d,
+            MotionVectors3d,
+            TemporalJitter3d,
             DepthOfFieldSettings,
             MotionBlurSettings,
             SsrSettings,
@@ -449,6 +467,19 @@ mod tests {
         for schema in [
             super::CameraFraming2d::type_schema().unwrap(),
             super::CameraShake3d::type_schema().unwrap(),
+            super::HdrSettings::type_schema().unwrap(),
+            super::PostProcessSettings::type_schema().unwrap(),
+            super::BloomSettings::type_schema().unwrap(),
+            super::VignetteSettings::type_schema().unwrap(),
+            super::ScreenFadeSettings::type_schema().unwrap(),
+            super::FxaaSettings::type_schema().unwrap(),
+            super::ColorGradingSettings::type_schema().unwrap(),
+            super::AutoExposure3d::type_schema().unwrap(),
+            super::TaaSettings::type_schema().unwrap(),
+            super::SsrSettings::type_schema().unwrap(),
+            super::DepthOfFieldSettings::type_schema().unwrap(),
+            super::MotionBlurSettings::type_schema().unwrap(),
+            super::OutlineSettings3d::type_schema().unwrap(),
         ] {
             assert_eq!(schema.version, ComponentSchemaVersion(1));
             assert!(schemas.contains(&schema));

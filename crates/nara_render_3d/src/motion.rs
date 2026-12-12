@@ -3,78 +3,31 @@
 use std::sync::{Arc, Mutex};
 
 use nara_core::{Mat4, Vec2};
-use nara_ecs::{
-    World,
-    prelude::{Component, Resource},
-};
+use nara_ecs::{World, prelude::Resource};
 use nara_render_core::{
     ExtractedView, RenderFramePacket, RenderViewId, ViewportRect, gpu::ViewHistory,
 };
 
-use crate::{Camera3d, ViewTemporalContext};
+use crate::{MotionVectors3d, TaaSettings, TemporalJitter3d, ViewTemporalContext};
 
-/// Adds Halton subpixel camera jitter when attached to a [`Camera3d`].
-#[derive(Clone, Copy, Debug, PartialEq, Component)]
-pub struct TemporalJitter3d {
-    pub enabled: bool,
-    /// Number of samples in the cycle. Sampling clamps this value to `1..=16`.
-    pub sample_count: u32,
-    /// Multiplier in pixels. Non-finite values are treated as zero.
-    pub scale: f32,
+pub(crate) fn taa_active(world: &World, frame: &RenderFramePacket, view: &ExtractedView) -> bool {
+    frame.post_process_mode() == nara_render_core::PostProcessMode::Inherit
+        && world
+            .get::<MotionVectors3d>(view.camera_entity)
+            .is_some_and(|motion| motion.enabled)
+        && world.get::<TaaSettings>(view.camera_entity).is_some()
 }
 
-impl Default for TemporalJitter3d {
-    fn default() -> Self {
-        Self {
-            enabled: true,
-            sample_count: 8,
-            scale: 1.0,
-        }
-    }
-}
-
-impl TemporalJitter3d {
-    /// Returns the jitter used by the renderer, including the default requested by TAA.
-    #[must_use]
-    pub fn for_view(
-        world: &World,
-        frame: &RenderFramePacket,
-        view: &ExtractedView,
-    ) -> Option<Self> {
-        world
-            .get::<Camera3d>(view.camera_entity)
-            .and(world.get::<Self>(view.camera_entity))
-            .copied()
-            .or_else(|| {
-                (frame.post_process_mode() == nara_render_core::PostProcessMode::Inherit
-                    && world
-                        .get::<crate::TaaSettings>(view.camera_entity)
-                        .is_some())
-                .then(Self::default)
-            })
-            .filter(|jitter| jitter.enabled)
-    }
-
-    #[must_use]
-    pub fn finite_scale(self) -> f32 {
-        if self.scale.is_finite() {
-            self.scale
-        } else {
-            0.0
-        }
-    }
-}
-
-/// Enables the per-object velocity attachment for a [`Camera3d`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Component)]
-pub struct MotionVectors3d {
-    pub enabled: bool,
-}
-
-impl Default for MotionVectors3d {
-    fn default() -> Self {
-        Self { enabled: true }
-    }
+/// Returns the camera's active jitter policy for this destination.
+pub fn jitter_for_view(
+    world: &World,
+    frame: &RenderFramePacket,
+    view: &ExtractedView,
+) -> Option<TemporalJitter3d> {
+    world
+        .get::<TemporalJitter3d>(view.camera_entity)
+        .copied()
+        .filter(|jitter| jitter.enabled && (!jitter.taa_only || taa_active(world, frame, view)))
 }
 
 /// Zero-based Halton(2, 3) sample in `[-0.5, 0.5]` pixels, with +Y pointing down.

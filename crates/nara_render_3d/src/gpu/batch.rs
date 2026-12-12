@@ -186,7 +186,10 @@ impl ViewDraws {
                 &mut batches.batches,
             )?;
             batches.outlines.clear();
-            if scene.has_outlines && index >= scene.first_outline_view {
+            if scene.has_outlines
+                && index >= scene.first_outline_view
+                && settings.is_none_or(|view| view.outline.width_px > 0.0)
+            {
                 outline_batches(
                     scene,
                     &frustum,

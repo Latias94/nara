@@ -18,9 +18,8 @@ use nara::{
         RenderTarget, RenderViewId, ViewLoadOp, ViewMapping2d, ViewportRect,
         build_image_render_frame_packet,
         gpu::{
-            BloomSettings, GpuContext, PostProcessSettings, RenderFrameOutput, RenderInput,
-            RenderTargetView, Renderer, WgpuNativeWorkStats, WgpuRenderError,
-            post_process::BloomMode, wgpu,
+            BloomSettings, GpuContext, RenderFrameOutput, RenderInput, RenderTargetView, Renderer,
+            WgpuNativeWorkStats, WgpuRenderError, post_process::BloomMode, wgpu,
         },
     },
     ui::{
@@ -220,7 +219,10 @@ fn hud_preserves_sibling_order_clip_and_alpha_over_the_scene() {
     assert_eq!(readback(&context, &target), updated);
 
     let image = image_packet();
-    let direct = RenderInput::capture(world, image_frame(source, 12, image, BLUE));
+    let direct = RenderInput::capture(
+        world,
+        image_frame(source, 12, image, BLUE, Entity::PLACEHOLDER),
+    );
     let (output, _) = renderer.render_to_image(world, &direct).unwrap();
     assert!(
         readback(&context, output.native_texture().unwrap())
@@ -463,17 +465,15 @@ fn sliced_hud(colors: [[[u8; 4]; 3]; 3]) -> UiDocument {
 fn post_process_leaves_hud_pixels_crisp() {
     let source = RenderFrameSourceGeneration::try_acquire().unwrap();
     let image = image_packet();
-    let packet = image_frame(source, 1, image, Color::rgb(0.125, 0.125, 0.125));
     let mut world = World::new();
+    let camera = world.spawn_empty().id();
+    let packet = image_frame(source, 1, image, Color::rgb(0.125, 0.125, 0.125), camera);
     let direct = RenderInput::capture(&world, packet.clone());
-    world.insert_resource(PostProcessSettings {
-        bloom: Some(BloomSettings {
-            threshold: 0.05,
-            intensity: 3.0,
-            radius: 12.0,
-            mode: BloomMode::Classic,
-        }),
-        ..Default::default()
+    world.entity_mut(camera).insert(BloomSettings {
+        threshold: 0.05,
+        intensity: 3.0,
+        radius: 12.0,
+        mode: BloomMode::Classic,
     });
     let active = RenderInput::capture(&world, packet);
 
@@ -515,7 +515,13 @@ fn post_process_leaves_hud_pixels_crisp() {
     let (bloomed, _) = draw(&active);
     assert_eq!(ui.work(hud).unwrap().glyphs, glyphs);
     assert!(pixel(&bloomed, 2, 2)[0] > pixel(&baseline, 2, 2)[0]);
-    assert_eq!(pixel(&bloomed, 2, 2), pixel(&bloomed, 2, 4));
+    assert!(
+        pixel(&bloomed, 2, 2)
+            .iter()
+            .zip(pixel(&bloomed, 2, 4))
+            .all(|(a, b)| a.abs_diff(*b) <= 1),
+        "sRGB dithering on the flat scene background"
+    );
     for pixels in [&baseline, &bloomed] {
         assert_eq!(pixel(pixels, 4, 4), [255, 255, 0, 255]);
     }
@@ -547,7 +553,6 @@ fn world_ui_uses_reverse_z_depth_beneath_the_screen_hud() {
     };
 
     let mut world = World::new();
-    world.insert_resource(HdrSettings::default());
     let material = Material3dAsset::new(Material3dDescriptor {
         base_color: Color::BLACK,
         metallic: 1.0,
@@ -579,6 +584,9 @@ fn world_ui_uses_reverse_z_depth_beneath_the_screen_hud() {
             ..Default::default()
         })
         .id();
+    world
+        .entity_mut(camera_entity)
+        .insert(HdrSettings::linear());
     let mut views = ExtractedViews::default();
     let view = ExtractedView {
         id: RenderViewId::try_acquire().unwrap(),
@@ -779,12 +787,13 @@ fn image_frame(
     index: u64,
     target: RenderImagePacket,
     clear: Color,
+    camera_entity: Entity,
 ) -> RenderFramePacket {
     let viewport = ViewportRect::from_extent(EXTENT).unwrap();
     let mut views = ExtractedViews::default();
     views.push(ExtractedView {
         id: RenderViewId::try_acquire().unwrap(),
-        camera_entity: Entity::PLACEHOLDER,
+        camera_entity,
         target: RenderTarget::Image(target.image()),
         viewport,
         mapping: ViewMapping2d::orthographic(Mat3::IDENTITY, 2.0, viewport)

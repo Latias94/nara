@@ -14,7 +14,7 @@ use nara::{
     prelude::*,
     render_wgpu::{
         PostProcessStage, RenderPassRegistry,
-        post_process::{BloomMode, BloomSettings, PostProcessSettings},
+        post_process::{BloomMode, BloomSettings},
     },
     render3d::geometry,
     scene::spatial::ChildOf,
@@ -116,15 +116,6 @@ pub fn setup_world(
         softness: 1.7,
         ..Default::default()
     });
-    world.insert_resource(PostProcessSettings {
-        bloom: Some(BloomSettings {
-            mode: BloomMode::MipChain,
-            threshold: 1.2,
-            intensity: 0.16,
-            radius: 19.0,
-        }),
-        ..Default::default()
-    });
     spawn_atmosphere(world, target, preset, motion);
     spawn_landscape(world, &field);
     let lanterns = build_cafe(world, &shapes, &palette, &field)?;
@@ -183,6 +174,12 @@ fn spawn_atmosphere(
     ));
     world.spawn((
         Name::new("Valley overlook"),
+        BloomSettings {
+            mode: BloomMode::MipChain,
+            threshold: 1.2,
+            intensity: 0.16,
+            radius: 19.0,
+        },
         Camera3d {
             target,
             projection: Projection3d::Perspective {

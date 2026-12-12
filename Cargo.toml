@@ -53,6 +53,7 @@ members = [
     "crates/nara_render_core",
     "crates/nara_shader_build",
     "crates/nara_render_data",
+    "crates/nara_render_settings",
     "crates/nara_render_2d",
     "crates/nara_render_3d",
     "crates/nara_gameplay_3d",
@@ -105,6 +106,7 @@ nara_gameplay_3d = { path = "crates/nara_gameplay_3d" }
 nara_render_core = { path = "crates/nara_render_core" }
 nara_shader_build = { path = "crates/nara_shader_build" }
 nara_render_data = { path = "crates/nara_render_data" }
+nara_render_settings = { path = "crates/nara_render_settings" }
 nara_save = { path = "crates/nara_save" }
 nara_scene = { path = "crates/nara_scene" }
 nara_scene_data = { path = "crates/nara_scene_data" }
@@ -335,7 +337,7 @@ required-features = ["desktop-winit", "world-3d", "physics-3d", "nav-3d", "audio
 
 [[example]]
 name = "external_ui_smoke"
-required-features = ["desktop-winit", "presentation-ui"]
+required-features = ["desktop-winit", "presentation-2d", "presentation-ui"]
 
 [[example]]
 name = "game_ui"

@@ -22,7 +22,10 @@ fn main() -> Result<(), Box<dyn Error>> {
     let resolver = MultiRootResolver::new([shaders, pbr, core]);
     let out = write_builtins(
         &resolver,
-        &[BuiltinShader::stock("CAMERA_POST", "post::camera_post")],
+        &[
+            BuiltinShader::stock("CAMERA_POST", "post::camera_post"),
+            BuiltinShader::stock("SSR", "post::ssr"),
+        ],
     )?;
     for (tier, full, lit) in [
         ("full", true, true),

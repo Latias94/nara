@@ -17,7 +17,6 @@ use crate::{
 #[ignore = "requires a native WGPU adapter"]
 fn clustered_lighting_matches_brute_force_with_128_and_512_local_lights() {
     let mut world = World::new();
-    world.insert_resource(HdrSettings::default());
     let ground = world
         .spawn(Mesh3d(geometry::plane(Vec2::splat(36.0)).unwrap()))
         .id();
@@ -61,7 +60,7 @@ fn clustered_lighting_matches_brute_force_with_128_and_512_local_lights() {
         let pose = look_to_mat4(eye, -eye.normalize(), Vec3::Y).inverse();
         views.push(ExtractedView {
             id: RenderViewId::try_acquire().unwrap(),
-            camera_entity: world.spawn_empty().id(),
+            camera_entity: world.spawn(HdrSettings::linear()).id(),
             target: RenderTarget::Image(image.image()),
             order: order as i32,
             viewport,

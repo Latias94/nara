@@ -81,7 +81,7 @@ pub use nara_asset::model::{Material3dAsset, Material3dDescriptor};
 #[cfg(feature = "runtime")]
 pub use presented_meshes::{PresentedMeshDraw, PresentedMeshes3d, TargetMeshes, ViewDraws};
 #[cfg(feature = "runtime")]
-pub use standard_material::{BaseColorRenderImage, OutlineSettings3d, StandardMaterial};
+pub use standard_material::{BaseColorRenderImage, StandardMaterial};
 #[cfg(feature = "runtime")]
 pub const RENDER_3D_PLUGIN_ID: nara_app::PluginId = nara_app::PluginId::new("nara.render.3d");
 #[cfg(all(feature = "wgpu", any(unix, windows)))]
@@ -89,7 +89,7 @@ pub use gpu::read_pso_manifest;
 #[cfg(feature = "wgpu")]
 pub use gpu::{
     Gpu3dPass, GpuDrivenConfig, GpuDrivenMode, GpuDrivenStats, PsoPrewarmReport, PsoPrewarmTarget,
-    ReflectanceReplay, configure_pso_prewarm,
+    configure_pso_prewarm,
 };
 #[cfg(feature = "wgpu")]
 pub use lightmap::*;
@@ -109,16 +109,16 @@ pub use model_scene::{
     ModelSceneFailure, ModelSceneOverrides,
 };
 #[cfg(feature = "wgpu")]
-pub use motion::{MotionVectors3d, TemporalJitter3d, ViewJitter3d, ViewJitters3d, halton_2_3};
+pub use motion::{ViewJitter3d, ViewJitters3d, halton_2_3, jitter_for_view};
 #[cfg(feature = "wgpu")]
 pub use nara_render_core::gpu::{ViewFrameContext3d, ViewTemporalContext};
 #[cfg(feature = "runtime")]
 pub use nara_render_data::{
     AreaLight3d, CameraShake3d, DepthOfFieldSettings, GtaoSettings, LightCookie3d,
-    MaterialInstanceData3d, MotionBlurSettings, MultiMesh3d, MultiMesh3dInstance,
-    MultiMesh3dInstances, MultiMesh3dInstancesError, OrbitCamera3d, ReflectionCapture3d,
-    ReflectionCaptureError, ReflectionCaptureMode, RenderLayers, SpringArm3d, SpringArmSweep3d,
-    SsrSettings, TaaSettings, builtin_render_data_schemas,
+    MaterialInstanceData3d, MotionBlurSettings, MotionVectors3d, MultiMesh3d, MultiMesh3dInstance,
+    MultiMesh3dInstances, MultiMesh3dInstancesError, OrbitCamera3d, OutlineSettings3d,
+    ReflectionCapture3d, ReflectionCaptureError, ReflectionCaptureMode, RenderLayers, SpringArm3d,
+    SpringArmSweep3d, SsrSettings, TaaSettings, TemporalJitter3d, builtin_render_data_schemas,
 };
 #[cfg(feature = "wgpu")]
 pub use nara_scene::components::MeshColliderMode;

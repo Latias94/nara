@@ -263,10 +263,7 @@ mod tests {
         Round, RunRules,
         arena::source,
         campaign::{ARRIVAL_AUDIO, Campaign, Sector},
-        desktop::{
-            install_source_at,
-            world::{ArenaEffects, post_process},
-        },
+        desktop::{install_source_at, world::ArenaEffects},
         scene_roles::register_scene_roles,
     };
 
@@ -600,7 +597,6 @@ mod tests {
         let mut app = prepare_app(temporary.path(), None, Sector::Two)?;
         app.add_plugins(RenderPlugin::default())?
             .insert_resource(DesktopPresentation::default())?
-            .insert_resource(post_process())?
             .add_systems(
                 CoreStage::TaskUpdate,
                 dress_arena

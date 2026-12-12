@@ -47,12 +47,12 @@ const QUAD_UVS: [Vec2; 4] = [Vec2::Y, Vec2::ONE, Vec2::X, Vec2::ZERO];
 #[ignore = "requires a native WGPU adapter"]
 fn outline_mask_tracks_deformed_coverage_and_stays_inside_its_views() {
     let gpu = request_gpu();
-    let mut world = scene_world();
+    let mut world = World::new();
     let (model, masked, joint_skin) = populate_scene(&mut world);
     let extent = Extent2d::new(76, 40).unwrap();
     let [selected, out_of_view] = [(); 2].map(|()| image_target(extent));
     let mut views = ExtractedViews::default();
-    let camera = world.spawn(Camera3d::default()).id();
+    let camera = world.spawn(test_camera()).id();
     for (image, order, x, offset) in [
         (selected, 0, 4, 0.0),
         (selected, 1, 40, 0.0),
@@ -160,7 +160,7 @@ fn outline_mask_tracks_deformed_coverage_and_stays_inside_its_views() {
 fn outline_color_and_width_follow_live_ecs_settings() {
     let gpu = request_gpu();
     let mut renderer = selection_renderer(&gpu, true);
-    let mut world = scene_world();
+    let mut world = World::new();
     let image = image_target(Extent2d::new(32, 32).unwrap());
     let (mesh, material) = solid_quad(
         Vec3::new(-0.5, -1.0, 0.0),
@@ -168,7 +168,7 @@ fn outline_color_and_width_follow_live_ecs_settings() {
         Color::BLACK,
     );
     let selected = world.spawn((mesh, material, Outline3d::VISIBLE)).id();
-    let camera = world.spawn(Camera3d::default()).id();
+    let camera = world.spawn(test_camera()).id();
     propagate_scene(&mut world);
     let packet = single_view_frame(image, camera);
     let (red, _) = render_image(&mut renderer, &world, &packet);
@@ -176,7 +176,7 @@ fn outline_color_and_width_follow_live_ecs_settings() {
     assert!(red_count > 0);
 
     let blue = Color::rgb(0.0, 0.0, 1.0);
-    world.insert_resource(OutlineSettings3d {
+    world.entity_mut(camera).insert(OutlineSettings3d {
         color: blue,
         width_px: 3.0,
     });
@@ -192,7 +192,7 @@ fn outline_color_and_width_follow_live_ecs_settings() {
     assert!(overridden.iter().any(|pixel| pixel[1] > 200));
     assert!(overridden.iter().all(|pixel| pixel[2] == 0));
 
-    world.resource_mut::<OutlineSettings3d>().width_px = 0.0;
+    world.get_mut::<OutlineSettings3d>(camera).unwrap().width_px = 0.0;
     let (disabled, report) = render_image(&mut renderer, &world, &packet);
     assert!(disabled.iter().all(|pixel| *pixel == [0, 0, 0, 255]));
     assert!(!report.pass_ids(packet.target()).contains(&OUTLINE));
@@ -203,7 +203,7 @@ fn outline_color_and_width_follow_live_ecs_settings() {
 fn occluded_outlines_bypass_depth_without_changing_visible_only_instances() {
     let gpu = request_gpu();
     let mut renderer = selection_renderer(&gpu, true);
-    let mut world = scene_world();
+    let mut world = World::new();
     let image = image_target(Extent2d::new(32, 32).unwrap());
     let (mesh, material) = solid_quad(
         Vec3::new(-0.5, -1.0, 0.0),
@@ -223,7 +223,7 @@ fn occluded_outlines_bypass_depth_without_changing_visible_only_instances() {
         Vec3::new(2.0, 1.75, 0.5),
         Color::rgb(0.0, 0.0, 1.0),
     ));
-    let camera = world.spawn(Camera3d::default()).id();
+    let camera = world.spawn(test_camera()).id();
     propagate_scene(&mut world);
     let packet = single_view_frame(image, camera);
 
@@ -243,7 +243,7 @@ fn occluded_outlines_bypass_depth_without_changing_visible_only_instances() {
 fn blended_outline_uses_fractional_and_zero_material_alpha() {
     let gpu = request_gpu();
     let mut renderer = selection_renderer(&gpu, true);
-    let mut world = scene_world();
+    let mut world = World::new();
     let texture = half_coverage_texture(&mut world);
     world.spawn((
         quad(
@@ -261,7 +261,7 @@ fn blended_outline_uses_fractional_and_zero_material_alpha() {
         ),
         Outline3d::VISIBLE,
     ));
-    let camera = world.spawn(Camera3d::default()).id();
+    let camera = world.spawn(test_camera()).id();
     let packet = single_view_frame(image_target(Extent2d::new(32, 32).unwrap()), camera);
 
     for samples in SAMPLE_MODES {
@@ -281,7 +281,7 @@ fn blended_outline_uses_fractional_and_zero_material_alpha() {
 fn outline_is_composited_inside_the_letterboxed_world_canvas() {
     let gpu = request_gpu();
     let mut renderer = selection_renderer(&gpu, true);
-    let mut world = scene_world();
+    let mut world = World::new();
     world.spawn((
         solid_quad(
             Vec3::new(-3.0, -1.0, 0.0),
@@ -290,7 +290,7 @@ fn outline_is_composited_inside_the_letterboxed_world_canvas() {
         ),
         Outline3d::VISIBLE,
     ));
-    let camera = world.spawn(Camera3d::default()).id();
+    let camera = world.spawn(test_camera()).id();
     let canvas = WorldCanvas::new(32, 32)
         .unwrap()
         .with_bar_color(Color::rgb(0.0, 0.0, 1.0))
@@ -340,7 +340,7 @@ fn outline_is_composited_inside_the_letterboxed_world_canvas() {
 fn mixed_sample_views_keep_both_masks_in_one_target() {
     let gpu = request_gpu();
     let mut renderer = selection_renderer(&gpu, true);
-    let mut world = scene_world();
+    let mut world = World::new();
     world.spawn((
         solid_quad(
             Vec3::new(-1.0, -1.0, 0.0),
@@ -351,8 +351,8 @@ fn mixed_sample_views_keep_both_masks_in_one_target() {
     ));
     let image = image_target(Extent2d::new(76, 40).unwrap());
     let target = RenderTarget::Image(image.image());
-    let left = world.spawn(Camera3d::default()).id();
-    let right = world.spawn(Camera3d::default()).id();
+    let left = world.spawn(test_camera()).id();
+    let right = world.spawn(test_camera()).id();
     let packet = image_frame(
         image,
         [
@@ -393,7 +393,7 @@ fn mixed_sample_views_keep_both_masks_in_one_target() {
 #[ignore = "requires a native WGPU adapter"]
 fn outline_without_a_consumer_costs_no_draws_or_gpu_allocations() {
     let gpu = request_gpu();
-    let mut world = scene_world();
+    let mut world = World::new();
     let selected = world
         .spawn(solid_quad(
             Vec3::new(-1.0, -1.0, 0.0),
@@ -401,7 +401,7 @@ fn outline_without_a_consumer_costs_no_draws_or_gpu_allocations() {
             Color::rgb(0.0, 1.0, 0.0),
         ))
         .id();
-    let camera = world.spawn(Camera3d::default()).id();
+    let camera = world.spawn(test_camera()).id();
     for samples in SAMPLE_MODES {
         world.get_mut::<Camera3d>(camera).unwrap().msaa = samples;
         for (mode, register_outline) in [
@@ -446,7 +446,7 @@ fn stock_outline_only_allocates_and_draws_for_visible_selections() {
     let gpu = request_gpu();
     for samples in SAMPLE_MODES {
         let [baseline, stock] = [false, true].map(|stock| {
-            let mut app = stock_app(Some(HdrSettings::linear()));
+            let mut app = stock_app();
             let world = app.world_mut().unwrap();
             let selected = world
                 .spawn(solid_quad(
@@ -470,6 +470,7 @@ fn stock_outline_only_allocates_and_draws_for_visible_selections() {
                     ..Default::default()
                 })
                 .id();
+            world.entity_mut(camera).insert(HdrSettings::linear());
             propagate_scene(world);
             let mut renderer = Renderer::new(gpu.clone());
             renderer.adopt_passes(world).unwrap();
@@ -517,9 +518,8 @@ fn stock_outline_only_allocates_and_draws_for_visible_selections() {
 #[ignore = "requires a native WGPU adapter"]
 fn stock_and_direct_renderers_default_to_agx_only_on_3d_targets() {
     let gpu = request_gpu();
-    let mut app = stock_app(None);
+    let mut app = stock_app();
     let world = app.world_mut().unwrap();
-    assert!(!world.contains_resource::<HdrSettings>());
     world.spawn((
         quad(
             Vec3::new(-1.0, -1.0, 0.0),
@@ -534,11 +534,12 @@ fn stock_and_direct_renderers_default_to_agx_only_on_3d_targets() {
     let three_d = single_view_frame(image_target(extent), camera);
     let image = image_target(extent);
     let viewport = ViewportRect::from_extent(extent).unwrap();
+    let camera_2d = world.spawn_empty().id();
     let two_d = image_frame(
         image,
         [ExtractedView {
             id: RenderViewId::try_acquire().unwrap(),
-            camera_entity: Entity::PLACEHOLDER,
+            camera_entity: camera_2d,
             target: RenderTarget::Image(image.image()),
             order: 0,
             viewport,
@@ -560,17 +561,14 @@ fn stock_and_direct_renderers_default_to_agx_only_on_3d_targets() {
     assert_eq!(pixel(&mut direct, world, &three_d), agx);
     assert_eq!(pixel(&mut stock, world, &two_d), [255; 4]);
 
-    world.insert_resource(HdrSettings::agx());
+    world.entity_mut(camera_2d).insert(HdrSettings::agx());
     assert_ne!(pixel(&mut stock, world, &two_d), [255; 4]);
-    world.insert_resource(HdrSettings::linear());
+    world.entity_mut(camera).insert(HdrSettings::linear());
     assert_eq!(pixel(&mut stock, world, &three_d), [255; 4]);
 }
 
-fn stock_app(hdr: Option<HdrSettings>) -> App {
+fn stock_app() -> App {
     let mut app = App::new();
-    if let Some(hdr) = hdr {
-        app.insert_resource(hdr).unwrap();
-    }
     app.add_plugins((AssetPlugin, Spatial3dPlugin, Render3dPlugin))
         .unwrap();
     app
@@ -581,7 +579,7 @@ fn stock_app(hdr: Option<HdrSettings>) -> App {
 fn opaque_picture_in_picture_erases_covered_masks_without_a_border_halo() {
     let gpu = request_gpu();
     let mut renderer = selection_renderer(&gpu, true);
-    let mut world = scene_world();
+    let mut world = World::new();
     world.spawn((
         solid_quad(
             Vec3::new(-2.0, -2.0, 0.0),
@@ -592,8 +590,8 @@ fn opaque_picture_in_picture_erases_covered_masks_without_a_border_halo() {
     ));
     let image = image_target(Extent2d::new(64, 48).unwrap());
     let target = RenderTarget::Image(image.image());
-    let main = world.spawn(Camera3d::default()).id();
-    let inset = world.spawn(Camera3d::default()).id();
+    let main = world.spawn(test_camera()).id();
+    let inset = world.spawn(test_camera()).id();
     let packet = |inset_load| {
         image_frame(
             image,
@@ -717,14 +715,15 @@ fn selection_renderer(gpu: &GpuContext, register_outline: bool) -> Renderer {
     renderer
 }
 
-fn scene_world() -> World {
-    let mut world = World::new();
-    world.insert_resource(HdrSettings::linear());
-    world.insert_resource(OutlineSettings3d {
-        color: Color::rgb(1.0, 0.0, 0.0),
-        ..Default::default()
-    });
-    world
+fn test_camera() -> (Camera3d, HdrSettings, OutlineSettings3d) {
+    (
+        Camera3d::default(),
+        HdrSettings::linear(),
+        OutlineSettings3d {
+            color: Color::rgb(1.0, 0.0, 0.0),
+            width_px: 1.0,
+        },
+    )
 }
 
 fn image_target(extent: Extent2d) -> RenderImagePacket {

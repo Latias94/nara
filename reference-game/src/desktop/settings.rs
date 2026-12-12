@@ -2,10 +2,10 @@ use std::sync::Arc;
 
 use nara::{
     audio::AudioBusId,
-    ecs::bevy_ecs::{error::Result as SystemResult, message::Messages},
+    ecs::bevy_ecs::{error::Result as SystemResult, message::Messages, query::With},
     input::InputSeatId,
-    prelude::{ActionMaps, AudioMixer, GamepadRumble, RealTime, Resource, World},
-    render_wgpu::PostProcessSettings,
+    prelude::{ActionMaps, AudioMixer, Entity, GamepadRumble, RealTime, Resource, World},
+    render_wgpu::BloomSettings,
     render2d::camera::{CameraShake2d, CameraShake2dState},
     save::prelude::*,
     window::{PrimaryWindowId, Window, WindowId, WindowMode},
@@ -216,14 +216,18 @@ pub(super) fn apply(world: &mut World) -> SystemResult {
         }
     }
 
-    let bloom = if settings.bloom {
-        super::world::post_process().bloom
-    } else {
-        None
-    };
-    let mut effects = world.get_resource_or_insert_with(PostProcessSettings::default);
-    if effects.bloom != bloom {
-        effects.bloom = bloom;
+    let cameras = world
+        .query_filtered::<(Entity, Option<&BloomSettings>), With<super::world::ArenaCamera>>()
+        .iter(world)
+        .filter_map(|(camera, bloom)| (bloom.is_some() != settings.bloom).then_some(camera))
+        .collect::<Vec<_>>();
+    for camera in cameras {
+        let mut camera = world.entity_mut(camera);
+        if settings.bloom {
+            camera.insert(super::world::arena_bloom());
+        } else {
+            camera.remove::<BloomSettings>();
+        }
     }
 
     if !settings.shake {

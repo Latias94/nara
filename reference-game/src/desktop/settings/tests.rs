@@ -98,6 +98,12 @@ fn settings_round_trip_writes_only_dirty_settings() {
     assert_eq!(loaded_progress.value, Some(progress));
 
     let mut reopened = World::new();
+    let camera = reopened
+        .spawn((
+            super::super::world::ArenaCamera,
+            super::super::world::arena_bloom(),
+        ))
+        .id();
     install(&mut reopened, Some(SaveStore::in_dir(directory.path()))).unwrap();
     let settings = reopened.resource::<Settings>();
     assert_eq!(settings, &expected);
@@ -111,7 +117,7 @@ fn settings_round_trip_writes_only_dirty_settings() {
             .prompt(InputDeviceKind::Gamepad(7))
             .contains("North  Retry")
     );
-    assert!(reopened.resource::<PostProcessSettings>().bloom.is_none());
+    assert!(reopened.get::<BloomSettings>(camera).is_none());
     assert!(primary_map(&reopened).bindings().iter().any(|binding| {
         binding.action.as_str() == "pause" && binding.input == InputBinding::Key(KeyCode::KeyP)
     }));
@@ -315,14 +321,11 @@ fn apply_updates_live_controls_and_preserves_action_map_contexts() {
     let mut shake_state = CameraShake2dState::default();
     shake_state.add_trauma(0.8);
     let shake = world.spawn((CameraShake2d::default(), shake_state)).id();
-    let fade = Some(ScreenFadeSettings {
+    let fade = ScreenFadeSettings {
         color: Color::BLACK,
         alpha: 0.5,
-    });
-    world.insert_resource(PostProcessSettings {
-        screen_fade: fade,
-        ..Default::default()
-    });
+    };
+    let camera = world.spawn((super::super::world::ArenaCamera, fade)).id();
     install(&mut world, None).unwrap();
 
     let gameplay = ActionContext::gameplay();
@@ -372,9 +375,8 @@ fn apply_updates_live_controls_and_preserves_action_map_contexts() {
         world.get::<Window>(other_window).unwrap().mode,
         WindowMode::Windowed,
     );
-    let effects = world.resource::<PostProcessSettings>();
-    assert_eq!(effects.bloom, None);
-    assert_eq!(effects.screen_fade, fade);
+    assert_eq!(world.get::<BloomSettings>(camera), None);
+    assert_eq!(world.get::<ScreenFadeSettings>(camera), Some(&fade));
     assert_eq!(
         world.get::<CameraShake2dState>(shake).unwrap().trauma(),
         0.0
@@ -412,8 +414,8 @@ fn apply_updates_live_controls_and_preserves_action_map_contexts() {
     );
     assert_eq!(world.resource::<Settings>().master, 0.55);
     assert_eq!(
-        world.resource::<PostProcessSettings>().bloom,
-        super::super::world::post_process().bloom,
+        world.get::<BloomSettings>(camera).copied(),
+        Some(super::super::world::arena_bloom()),
     );
     assert_eq!(
         rumble

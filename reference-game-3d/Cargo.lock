@@ -2864,7 +2864,6 @@ dependencies = [
  "nara_core",
  "nara_ecs",
  "nara_pbr_shader",
- "nara_render_3d",
  "nara_render_core",
  "nara_render_data",
  "nara_shader_build",
@@ -2965,6 +2964,7 @@ dependencies = [
  "nara_core",
  "nara_ecs",
  "nara_pbr_shader",
+ "nara_post_process_3d",
  "nara_render_core",
  "nara_render_data",
  "nara_scene",
@@ -2993,6 +2993,7 @@ dependencies = [
  "nara_core",
  "nara_ecs",
  "nara_material_derive",
+ "nara_render_settings",
  "nara_shader_build",
  "nara_window",
  "pollster",
@@ -3015,11 +3016,23 @@ dependencies = [
  "nara_core",
  "nara_ecs",
  "nara_reflect",
+ "nara_render_settings",
  "nara_scene",
  "ron",
  "serde",
  "thiserror 2.0.21",
  "uuid",
+]
+
+[[package]]
+name = "nara_render_settings"
+version = "0.1.0"
+dependencies = [
+ "nara_core",
+ "nara_ecs",
+ "nara_reflect",
+ "serde",
+ "thiserror 2.0.21",
 ]
 
 [[package]]

@@ -1,71 +1,63 @@
-use std::{cell::Cell, rc::Rc};
-
-use nara_app::{App, RuntimeInstance};
-use nara_asset::allocate_anonymous_handle;
-use nara_window::{WindowId, WindowResolution};
-
 use super::*;
-use crate::{
-    RenderWindowPacket, gpu::GpuContext, runtime_integration::build_window_overlay_frame_packet,
-};
+
+#[derive(Component)]
+struct Material([f32; 4]);
+
+impl FullscreenMaterial for Material {
+    const STAGE: PostProcessStage = PostProcessStage::AfterBloom;
+    type Uniform = [f32; 4];
+
+    fn shader(&self) -> FullscreenShader {
+        FullscreenShader::Wgsl(SHADER)
+    }
+
+    fn uniform(&self) -> Self::Uniform {
+        self.0
+    }
+}
+
+const SHADER: &str = r"
+    @group(0) @binding(0) var source: texture_2d<f32>;
+    @group(0) @binding(1) var linear_sampler: sampler;
+    struct Tint { color: vec4f };
+    @group(0) @binding(2) var<uniform> tint: Tint;
+    @fragment fn fs_main(@builtin(position) pixel: vec4f) -> @location(0) vec4f {
+        return textureLoad(source, vec2i(pixel.xy), 0) * tint.color;
+    }
+";
 
 #[test]
-#[ignore = "requires a native WGPU adapter"]
-fn reenabled_effect_reuses_its_active_pipeline_after_cache_pruning() {
-    let gpu = GpuContext::request(
-        wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env()),
-        None,
-    )
-    .unwrap();
-    let extent = Extent2d::new(1, 1).unwrap();
-    let runtime = RuntimeInstance::start(App::new()).unwrap();
-    let frame = build_window_overlay_frame_packet(
-        runtime.generation(),
-        1,
-        RenderWindowPacket {
-            id: WindowId::new(1),
-            resolution: WindowResolution::new(extent.width, extent.height),
-            present_mode: Default::default(),
-        },
-        None,
-    )
-    .unwrap();
-    let shader = PostProcessShaderAsset::from_wgsl(
-        r"
-            @group(0) @binding(0) var source: texture_2d<f32>;
-            @group(0) @binding(1) var linear_sampler: sampler;
-            @fragment fn fs_main(@builtin(position) p: vec4f) -> @location(0) vec4f {
-                return vec4f(1.0);
-            }",
-    )
-    .unwrap();
-    let handle = allocate_anonymous_handle().unwrap();
-    let mut world = World::new();
-    world.init_resource::<Assets<PostProcessShaderAsset>>();
-    world
-        .resource_mut::<Assets<PostProcessShaderAsset>>()
-        .insert(handle, shader);
-    let enabled = Rc::new(Cell::new(true));
-    let filter = Rc::clone(&enabled);
-    let mut effect = CustomPostProcess::new(handle).with_target_filter(move |_| filter.get());
-    let plans_effect = |effect: &CustomPostProcess| {
-        effect
-            .plan(&world, &frame, extent, gpu.device())
-            .unwrap()
-            .is_some()
-    };
-    assert!(plans_effect(&effect));
-    effect.begin_frame();
-    let active = effect.state.get_mut().active.as_ref().unwrap();
-    let pipeline = active.pipeline.clone();
-    enabled.set(false);
-    for _ in 0..=PIPELINE_GRACE_FRAMES {
-        assert!(!plans_effect(&effect));
-        effect.begin_frame();
+fn registration_uses_the_same_pass_and_stage_in_app_and_registry() {
+    let mut app = App::new();
+    app.register_fullscreen_material::<Material>().unwrap();
+    let mut registry = RenderPassRegistry::default();
+    registry.register_fullscreen_material::<Material>().unwrap();
+    let expected = [(PassId(type_name::<Material>()), Material::STAGE)];
+    for registry in [app.world().non_send::<RenderPassRegistry>(), &registry] {
+        assert!(
+            registry
+                .post_processes()
+                .map(|(_, id, stage, _)| (id, stage))
+                .eq(expected)
+        );
     }
-    enabled.set(true);
-    assert!(plans_effect(&effect));
-    let active = effect.state.get_mut().active.as_ref().unwrap();
-    assert_eq!(active.pipeline, pipeline);
-    gpu.check_signal(&mut 0).unwrap();
+    assert!(
+        matches!(registry.register_fullscreen_material::<Material>(), Err(GraphError::DuplicatePass(id)) if id == expected[0].0)
+    );
+    assert!(app.register_fullscreen_material::<Material>().is_err());
+}
+
+#[test]
+fn typed_uniform_size_matches_the_reflected_binding() {
+    let shader = PostProcessShaderAsset::from_wgsl(SHADER).unwrap();
+    let mut contract = UniformContract {
+        size: size_of::<[f32; 4]>(),
+        layout: None,
+    };
+    assert!(contract.matches(shader.parameter_layout()));
+    contract.size /= 2;
+    assert!(!contract.matches(shader.parameter_layout()));
+    contract.size = 0;
+    assert!(!contract.matches(shader.parameter_layout()));
+    assert!(contract.matches(None));
 }

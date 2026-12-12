@@ -20,10 +20,11 @@ filter = """
       (binary(=integration) & test(/^(multimesh_and_canvas_group|normal_map_lighting|skeleton2d_and_gpu_particles|sprite_render)::/))
       | test(/gpu::/)
       | test(=material::shader_import::tests::authored_post_process_hot_reloads_in_the_stock_chain_and_reuses_gpu_resources)))
+  | (package(nara_post_process_3d) & binary(=temporal_post_process))
   | (package(nara_ui) & (test(/overlay::/) | test(=mounted_asset::tests::one_bundle_revision_remains_pending_until_all_image_strips_are_ready)))
   | (package(nara_editor_gizmo) & test(/native_tests/))
   | (package(nara) & (
-      (binary(=integration) & test(/^(scene_physics|ordered_hierarchy)::/))
+      (binary(=integration) & test(/^(scene_physics|ordered_hierarchy|camera_post_process)::/))
       | (binary(=integration) & (
           test(=builtin_schema_round_trip::cooked_unbounded_lod_draws_the_cooked_mesh_in_a_far_view)
           | test(=builtin_schema_round_trip::presented_lod_drives_native_world_ui_depth_clicks_and_rtt_picks)))

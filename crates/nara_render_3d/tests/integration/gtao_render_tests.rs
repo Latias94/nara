@@ -18,7 +18,6 @@ use crate::common::{read_image, wait_for_submission};
 #[ignore = "requires a native WGPU adapter"]
 fn gtao_darkens_concave_corners_with_reverse_z_and_msaa() {
     let mut world = World::new();
-    world.insert_resource(HdrSettings::default());
     world.spawn(AmbientLight {
         intensity: 0.65,
         ..Default::default()
@@ -46,7 +45,9 @@ fn gtao_darkens_concave_corners_with_reverse_z_and_msaa() {
         let projection = Projection3d::default();
         let view = ExtractedView {
             id: RenderViewId::try_acquire().unwrap(),
-            camera_entity: world.spawn(Camera3d::default()).id(),
+            camera_entity: world
+                .spawn((Camera3d::default(), HdrSettings::linear()))
+                .id(),
             target: RenderTarget::Image(image.image()),
             order: order as i32,
             viewport,

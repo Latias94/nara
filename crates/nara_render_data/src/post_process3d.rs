@@ -1,6 +1,8 @@
 use nara_ecs::Component;
 use nara_reflect::Schema;
 
+use crate::HdrSettings;
+
 /// Enables temporal antialiasing on a 3D camera with resolved depth and motion vectors.
 #[derive(Clone, Copy, Debug, Component, PartialEq, Schema)]
 #[schema(
@@ -9,6 +11,12 @@ use nara_reflect::Schema;
     group = "Camera",
     default,
     authoring_initial
+)]
+#[require(HdrSettings, TemporalJitter3d = TemporalJitter3d::for_taa(), MotionVectors3d)]
+#[cfg_attr(
+    feature = "serde",
+    derive(serde::Serialize, serde::Deserialize),
+    serde(default)
 )]
 pub struct TaaSettings {
     /// History weight before luminance and motion rejection, in `0..=0.99`.
@@ -37,6 +45,12 @@ impl Default for TaaSettings {
     group = "Camera",
     default,
     authoring_initial
+)]
+#[require(HdrSettings, MotionVectors3d)]
+#[cfg_attr(
+    feature = "serde",
+    derive(serde::Serialize, serde::Deserialize),
+    serde(default)
 )]
 pub struct MotionBlurSettings {
     /// Shutter duration as a multiple of the time between rendered frames.
@@ -69,6 +83,12 @@ impl Default for MotionBlurSettings {
     default,
     authoring_initial
 )]
+#[require(HdrSettings)]
+#[cfg_attr(
+    feature = "serde",
+    derive(serde::Serialize, serde::Deserialize),
+    serde(default)
+)]
 pub struct DepthOfFieldSettings {
     /// Distance to the focal plane along the camera axis, in meters.
     pub focus_distance: f32,
@@ -98,6 +118,12 @@ impl Default for DepthOfFieldSettings {
     group = "Camera",
     default,
     authoring_initial
+)]
+#[require(HdrSettings)]
+#[cfg_attr(
+    feature = "serde",
+    derive(serde::Serialize, serde::Deserialize),
+    serde(default)
 )]
 pub struct SsrSettings {
     /// Ray steps before binary refinement, clamped to `1..=128`.
@@ -130,6 +156,83 @@ impl Default for SsrSettings {
             max_distance: 25.0,
             roughness_cutoff: 0.65,
             intensity: 1.0,
+        }
+    }
+}
+
+/// Adds Halton subpixel camera jitter when attached to a 3D camera.
+#[derive(Clone, Copy, Debug, PartialEq, Component, Schema)]
+#[schema(
+    id = "nara.TemporalJitter3d",
+    version = 1,
+    group = "Camera",
+    default,
+    authoring_initial
+)]
+#[cfg_attr(
+    feature = "serde",
+    derive(serde::Serialize, serde::Deserialize),
+    serde(default)
+)]
+pub struct TemporalJitter3d {
+    pub enabled: bool,
+    /// Number of samples in the cycle. Sampling clamps this value to `1..=16`.
+    pub sample_count: u32,
+    /// Multiplier in pixels. Non-finite values are treated as zero.
+    pub scale: f32,
+    /// Enables this jitter only while the camera's TAA pass is active.
+    pub taa_only: bool,
+}
+
+impl Default for TemporalJitter3d {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            sample_count: 8,
+            scale: 1.0,
+            taa_only: false,
+        }
+    }
+}
+
+/// Enables the per-object velocity attachment for a 3D camera.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Component, Schema)]
+#[schema(
+    id = "nara.MotionVectors3d",
+    version = 1,
+    group = "Camera",
+    default,
+    authoring_initial
+)]
+#[cfg_attr(
+    feature = "serde",
+    derive(serde::Serialize, serde::Deserialize),
+    serde(default)
+)]
+pub struct MotionVectors3d {
+    pub enabled: bool,
+}
+
+impl Default for MotionVectors3d {
+    fn default() -> Self {
+        Self { enabled: true }
+    }
+}
+
+impl TemporalJitter3d {
+    fn for_taa() -> Self {
+        Self {
+            taa_only: true,
+            ..Self::default()
+        }
+    }
+
+    #[must_use]
+    pub fn finite_scale(self) -> f32 {
+        if self.scale.is_finite() {
+            self.scale
+        } else {
+            0.0
         }
     }
 }

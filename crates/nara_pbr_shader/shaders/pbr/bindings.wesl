@@ -18,9 +18,9 @@ struct ViewData {
     sky_ground: vec4<f32>,
     fog: ViewFog,
     cluster: ClusterView,
-    // Camera reflection slot index, probe cluster word offset, camera shading mode, reserved.
+    // Camera reflection slot index, probe cluster word offset, camera shading mode, outline RGBA8.
     reflection_view: vec4u,
-    // Environment intensity, sine and cosine of its Y rotation, reserved.
+    // Environment intensity, sine and cosine of its Y rotation, material mip bias.
     environment: vec4f,
     // Active viewport in normalized attachment coordinates, inset by half a texel.
     scene_color_bounds: vec4f,

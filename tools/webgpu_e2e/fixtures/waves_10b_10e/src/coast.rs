@@ -3,6 +3,7 @@ use std::{error::Error, sync::Arc};
 use nara::{
     asset::model::{Material3dAsset, Material3dDescriptor, MeshAsset},
     prelude::*,
+    render_wgpu::{BloomMode, BloomSettings},
     render3d::geometry,
     world3d::{
         FoliageField3d, Heightfield3dAsset, InteractorShape3d, OceanSpectrumConfig, Terrain3d,
@@ -102,6 +103,12 @@ fn cameras(world: &mut World) -> Entity {
                 AutoExposure3d {
                     low_light_threshold_ev: 4.0,
                     ..Default::default()
+                },
+                BloomSettings {
+                    mode: BloomMode::MipChain,
+                    threshold: 0.8,
+                    intensity: 0.19,
+                    radius: 5.0,
                 },
             ))
             .id()

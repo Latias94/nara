@@ -176,7 +176,7 @@ fn two_camera_targets_share_one_ibl_bake_and_one_sampled_local_shadow_atlas() {
                 .unwrap()
                 .into();
             let id = RenderViewId::try_acquire().unwrap();
-            let camera = world.spawn_empty().id();
+            let camera = world.spawn(HdrSettings::linear()).id();
             if order == 0 {
                 owners.push(id);
             }
@@ -323,9 +323,11 @@ fn white_hdr_environment_conserves_dielectric_energy_at_grazing_angles() {
     let target = Extent2d::new(8, 8).unwrap();
     let image = RenderImagePacket::new(RenderImage2d::allocate_handle().unwrap(), target).unwrap();
     let mut world = World::new();
-    world.insert_resource(HdrSettings::default());
     let camera_entity = world
-        .spawn(EnvironmentMap::equirectangular(2, 1, vec![[1.0; 3]; 2]).unwrap())
+        .spawn((
+            EnvironmentMap::equirectangular(2, 1, vec![[1.0; 3]; 2]).unwrap(),
+            HdrSettings::linear(),
+        ))
         .id();
     world.spawn((
         Mesh3d(mesh),
@@ -405,7 +407,6 @@ fn white_hdr_environment_conserves_dielectric_energy_at_grazing_angles() {
 #[ignore = "requires a native WGPU adapter"]
 fn environment_settings_rotate_and_scale_the_sky_and_mirror_without_rebaking() {
     let mut world = World::new();
-    world.insert_resource(HdrSettings::default());
     let faces = [
         [0.0; 3],
         [0.0; 3],
@@ -416,6 +417,7 @@ fn environment_settings_rotate_and_scale_the_sky_and_mirror_without_rebaking() {
     ];
     let camera = world
         .spawn((
+            HdrSettings::linear(),
             Camera3d::default(),
             EnvironmentMap::cubemap(4, faces.map(|color| vec![color; 16])).unwrap(),
         ))
@@ -506,15 +508,17 @@ fn distance_height_and_sun_fog_render_in_linear_light_without_steady_allocations
     use nara_scene::components::Fog3dSource;
 
     let mut world = World::new();
-    world.insert_resource(HdrSettings::default());
     let camera = world
-        .spawn(Fog3dSource {
-            mode: "linear".into(),
-            color: Color::rgb(1.0, 0.0, 0.0),
-            start: 0.0,
-            end: 4.0,
-            ..Default::default()
-        })
+        .spawn((
+            HdrSettings::linear(),
+            Fog3dSource {
+                mode: "linear".into(),
+                color: Color::rgb(1.0, 0.0, 0.0),
+                start: 0.0,
+                end: 4.0,
+                ..Default::default()
+            },
+        ))
         .id();
     let sun = world
         .spawn((
@@ -671,10 +675,9 @@ fn imported_material_layers_and_uv1_transform_change_pixels_and_preserve_mask_co
     use crate::{AmbientLight, ProceduralSky, ReflectionProbe3d, Skybox};
 
     let mut world = World::new();
-    world.insert_resource(HdrSettings::default());
     world.init_resource::<AssetServer>();
     world.init_resource::<Assets<ImageAsset>>();
-    let camera = world.spawn_empty().id();
+    let camera = world.spawn(HdrSettings::linear()).id();
     let sun = world
         .spawn((DirectionalLight::default(), GlobalTransform3d::IDENTITY))
         .id();
@@ -1057,8 +1060,7 @@ fn dense_and_sparse_morphs_match_baked_geometry_in_depth_color_and_shadows() {
     ));
 
     let mut world = World::new();
-    world.insert_resource(HdrSettings::default());
-    let camera = world.spawn_empty().id();
+    let camera = world.spawn(HdrSettings::linear()).id();
     let parent = world
         .spawn(MorphWeights3d {
             weights: vec![1.0, 0.5],

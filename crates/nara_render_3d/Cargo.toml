@@ -17,6 +17,7 @@ nara_asset = { workspace = true, optional = true }
 nara_core = { workspace = true, optional = true }
 nara_ecs = { workspace = true, optional = true }
 nara_pbr_shader = { workspace = true, optional = true }
+nara_post_process_3d = { workspace = true, optional = true }
 nara_render_core = { workspace = true, optional = true }
 nara_render_data = { workspace = true, optional = true, features = ["runtime"] }
 nara_scene = { workspace = true, optional = true, features = ["runtime"] }
@@ -37,7 +38,7 @@ runtime = [
 ]
 wgpu = [
     "runtime", "dep:bitflags", "dep:blake3", "dep:bytemuck", "dep:naga", "dep:nara_animation", "dep:nara_pbr_shader",
-    "dep:nara_shader_build", "dep:wesl", "dep:wgpu", "dep:js-sys", "dep:wasm-bindgen",
+    "dep:nara_post_process_3d", "dep:nara_shader_build", "dep:wesl", "dep:wgpu", "dep:js-sys", "dep:wasm-bindgen",
     "nara_app/diagnostics", "nara_asset/cooked", "nara_render_core/wgpu", "nara_render_core/image-runtime",
 ]
 debug-draw = ["nara_render_core?/debug-draw"]
@@ -47,7 +48,6 @@ shader-wesl = ["nara_pbr_shader?/shader-wesl"]
 nara_gameplay_3d = { workspace = true, features = ["interaction", "physics"] }
 nara_input.workspace = true
 nara_physics3d.workspace = true
-nara_post_process_3d.workspace = true
 nara_shader_build.workspace = true
 
 [build-dependencies]

@@ -62,23 +62,40 @@ pub struct RenderPassRegistry {
 
 impl RenderPassRegistry {
     pub(in crate::gpu) fn with_stock_effects() -> Self {
-        use crate::gpu::{ColorGrading, Fxaa};
+        use crate::gpu::post_process::{
+            COLOR_GRADING_PASS, FXAA_PASS,
+            effects::{ColorGrading, Fxaa},
+        };
 
-        Self {
+        let mut registry = Self {
             post_process: vec![
                 (
-                    PassId("nara.color_grading"),
+                    COLOR_GRADING_PASS,
                     PostProcessStage::AfterToneMapping,
-                    Box::new(ColorGrading::from_world()),
+                    Box::new(ColorGrading::default()),
                 ),
                 (
-                    PassId("nara.fxaa"),
+                    FXAA_PASS,
                     PostProcessStage::AfterToneMapping,
-                    Box::new(Fxaa::from_world()),
+                    Box::new(Fxaa::default()),
                 ),
             ],
             ..Self::default()
+        };
+        use crate::gpu::post_process::{CustomPostProcess, MaterialPass};
+        for stage in [
+            PostProcessStage::AfterView,
+            PostProcessStage::BeforeToneMapping,
+            PostProcessStage::AfterBloom,
+            PostProcessStage::AfterToneMapping,
+        ] {
+            registry.post_process.push((
+                CustomPostProcess::pass_id(stage),
+                stage,
+                Box::new(MaterialPass::custom(stage)),
+            ));
         }
+        registry
     }
 
     pub fn register_view_pass(
@@ -211,7 +228,7 @@ impl RenderPassRegistry {
                 .ok_or(WgpuRenderError::InvalidTarget(
                     "unregistered post-process pass in the frame plan",
                 ))?;
-        pass.prepare(world, context.frame);
+        pass.prepare_view(world, context.frame, context.active_view());
         pass.record(context, bindings)
     }
 
@@ -318,21 +335,11 @@ impl RenderPassRegistry {
         let extent = frame
             .world_canvas()
             .map_or(frame.target().extent(), |canvas| canvas.extent());
-        let mut shared_reads = Vec::new();
-        if frame.post_process_mode() == crate::PostProcessMode::Inherit {
-            for (_, _, pass) in &self.post_process {
-                if !matches!(pass.plan_with_gpu(world, frame, extent, gpu), Ok(None))
-                    && !pass.required_view_transients().is_empty()
-                    && pass
-                        .view_scope(world, frame)
-                        .invocations(frame)
-                        .next()
-                        .is_some()
-                {
-                    shared_reads.extend_from_slice(pass.required_view_transients());
-                }
-            }
-        }
+        let shared_reads: Vec<_> =
+            crate::gpu::frame_graph::plan_effects(world, frame, extent, gpu, self)
+                .into_iter()
+                .flat_map(|effect| effect.labels)
+                .collect();
         let has_consumer = |label| shared_reads.contains(&label);
         for (pipeline, pass) in &mut self.views {
             let scoped = frame.for_pipeline(world, *pipeline);
@@ -415,7 +422,8 @@ impl RenderPassRegistry {
         frame_hook!(self, abort_frame);
     }
 
-    pub(crate) fn adopt(&mut self, pending: &mut Self) -> Result<(), WgpuRenderError> {
+    /// Transfers registrations from another registry after validating the complete batch.
+    pub fn append(&mut self, pending: &mut Self) -> Result<(), WgpuRenderError> {
         if let Some(id) = pending
             .overlay_ids()
             .find(|id| self.overlay_ids().any(|old| old == *id))

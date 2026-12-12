@@ -10,6 +10,12 @@
 ))]
 mod builtin_schema_round_trip;
 #[cfg(all(
+    feature = "desktop-winit",
+    any(feature = "presentation-2d", feature = "render-3d"),
+    not(target_family = "wasm")
+))]
+mod camera_post_process;
+#[cfg(all(
     feature = "presentation-ui",
     feature = "render-wgpu",
     not(target_family = "wasm")

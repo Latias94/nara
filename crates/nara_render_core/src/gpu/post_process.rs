@@ -8,11 +8,11 @@ mod scene_effects;
 
 use std::{any::Any, collections::HashMap};
 
-use nara_ecs::{Resource, World};
+use nara_ecs::World;
 
 use crate::{
-    Extent2d, RenderFramePacket, RenderViewId, ViewportRect, WorldCanvasFrame,
-    graph::{PassId, PassIndex, RenderGraph, ResourceId},
+    Extent2d, ExtractedView, RenderFramePacket, RenderViewId, ViewportRect, WorldCanvasFrame,
+    graph::{PassIndex, RenderGraph, ResourceId},
 };
 
 use super::{
@@ -24,12 +24,21 @@ pub use pipeline::BindingCache;
 use pipeline::{FullscreenPipeline, PostProcessBindings};
 use scene_effects::{nonnegative, unit};
 
-pub use custom::{CustomPostProcess, CustomPostProcessError};
-pub use effects::{
-    ColorGrading, ColorGradingLut, ColorGradingSettings, Fxaa, FxaaSettings, LutDomain,
-    SelectionOutline, Vignette,
+pub(super) use custom::MaterialPass;
+pub use custom::{
+    CustomPostProcess, FullscreenMaterial, FullscreenMaterialAppExt, FullscreenShader,
 };
-pub use scene_effects::{BloomSettings, PostProcessSettings, ScreenFadeSettings, VignetteSettings};
+pub use effects::SelectionOutline;
+pub use nara_render_settings::{
+    BloomMode, BloomSettings, ColorGradingLut, ColorGradingLutError, ColorGradingSettings,
+    FxaaSettings, HdrSettings, LutDomain, PostProcessSettings, ScreenFadeSettings, ToneMapping,
+    VignetteSettings,
+};
+pub(super) use scene_effects::CameraPostProcess;
+
+pub(super) const COLOR_GRADING_PASS: crate::graph::PassId =
+    crate::graph::PassId("nara.color_grading");
+pub(super) const FXAA_PASS: crate::graph::PassId = crate::graph::PassId("nara.fxaa");
 
 /// Graph label for the resolved reverse-Z depth texture of a 3D view.
 pub const DEPTH_LABEL: &str = "3d.depth";
@@ -47,9 +56,9 @@ pub enum PostProcessStage {
     /// Runs once after each selected view and its overlays, before the next view draws.
     /// Requires a view scope and reads attachments produced by that view.
     AfterView,
-    /// Reads scene radiance after the views and view overlays, before bloom and tone mapping.
+    /// Reads a camera's scene radiance after its overlays, before bloom and tone mapping.
     BeforeToneMapping,
-    /// Reads scene radiance with bloom already added, before vignette, exposure and tone mapping.
+    /// Reads a camera's scene radiance with bloom already added, before exposure and tone mapping.
     /// When bloom is disabled, this follows the `BeforeToneMapping` effects directly.
     AfterBloom,
     /// Reads the scene composite before the screen fade, final output, and screen overlays.
@@ -59,7 +68,9 @@ pub enum PostProcessStage {
 /// Selects the world raster regions affected by a registered post-process pass.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum PostProcessViewScope {
-    /// Run once over the entire destination, including targets without views.
+    /// Applies to every camera at HDR stages. At `AfterToneMapping` it runs once over the
+    /// composed destination, or within the camera chain when one camera fills the raster.
+    /// A target without views receives one invocation at stages other than `AfterView`.
     #[default]
     Target,
     /// Run once per matching view in frame order, ignoring absent and duplicate IDs.
@@ -96,9 +107,8 @@ impl PostProcessViewScope {
 /// invocation, the renderer seeds an isolated output with the previous color and composites
 /// only that view's viewport back into the raster. Pixels outside the viewport retain their
 /// exact values at this stage. The read-only color source covers the full raster, so taps can
-/// sample across a viewport edge. Use [`RenderPassContext::active_viewport`] to clamp taps to
-/// the selected region when needed. Overlapping viewports process the preceding result in
-/// frame order, and the merged raster feeds subsequent stages.
+/// extend past the viewport. Use [`RenderPassContext::active_viewport`] to clamp taps to
+/// that region. Camera effects run on isolated layers and the renderer composites them in view order.
 /// A pass can encode multiple GPU commands using its declared scratch textures,
 /// available from write index 1 onward.
 /// Use [`RenderPassContext::view_frame_context_3d`] with a view ID from the frame packet to read
@@ -112,8 +122,7 @@ pub trait PostProcessPass: Any {
 
     /// Names required attachments published by views of this target. If a target does not
     /// produce every attachment, the effect is omitted. View-scoped effects require a writer
-    /// in each selected view. `AfterView` reads that view's versions. Other stages read the latest
-    /// target-wide versions. Bindings start at read index 1.
+    /// in each selected view and read that view's attachment versions. Bindings start at read index 1.
     /// The renderer reads these labels after planning the effect for the destination.
     fn required_view_transients(&self) -> &[&'static str] {
         &[]
@@ -145,11 +154,37 @@ pub trait PostProcessPass: Any {
         self.plan(world, frame, extent, gpu.device())
     }
 
+    /// Plans one scoped invocation. Target effects can use the default target-wide planning hook.
+    fn plan_view_with_gpu(
+        &self,
+        world: &World,
+        frame: &RenderFramePacket,
+        output: PooledTextureDescriptor,
+        gpu: &GpuContext,
+        _view: Option<&ExtractedView>,
+    ) -> Result<Option<Vec<PooledTextureDescriptor>>, WgpuRenderError> {
+        let extent = Extent2d {
+            width: output.size.width,
+            height: output.size.height,
+        };
+        self.plan_with_gpu(world, frame, extent, gpu)
+    }
+
     /// Advances renderer-local state once per submission, including skipped targets.
     fn begin_frame(&mut self) {}
 
     /// Captures data for the active target immediately before each effect invocation.
     fn prepare(&mut self, _world: &World, _frame: &RenderFramePacket) {}
+
+    /// Captures settings for the selected camera before encoding its invocation.
+    fn prepare_view(
+        &mut self,
+        world: &World,
+        frame: &RenderFramePacket,
+        _view: Option<&ExtractedView>,
+    ) {
+        self.prepare(world, frame);
+    }
 
     fn record(
         &mut self,
@@ -164,84 +199,26 @@ pub trait PostProcessPass: Any {
     fn clear_caches(&mut self) {}
 }
 
-/// Selects the scene-to-display mapping, independent of bloom.
-///
-/// [`super::RenderInput::capture`] selects AgX for 3D views when this resource is absent.
-/// Insert [`Self::linear`] to opt out. Set the bloom filter on [`BloomSettings::mode`].
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Resource)]
-pub struct HdrSettings {
-    pub tone_mapping: ToneMapping,
-}
-
-impl HdrSettings {
-    #[must_use]
-    pub const fn linear() -> Self {
-        Self {
-            tone_mapping: ToneMapping::None,
-        }
-    }
-
-    #[must_use]
-    pub const fn agx() -> Self {
-        Self {
-            tone_mapping: ToneMapping::AgX,
-        }
-    }
-
-    #[must_use]
-    pub const fn aces() -> Self {
-        Self {
-            tone_mapping: ToneMapping::Aces,
-        }
-    }
-
-    #[must_use]
-    pub const fn needs_tone_mapping(self) -> bool {
-        !matches!(self.tone_mapping, ToneMapping::None)
-    }
-}
-
-/// Maps straight, scene-linear RGB to display-linear RGB before restoring alpha coverage.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-#[repr(u32)]
-pub enum ToneMapping {
-    /// Preserves the scene's linear values up to the output range.
-    #[default]
-    None = 0,
-    /// ACES fitted reference rendering and output transforms.
-    Aces = 1,
-    /// AgX base look with an analytical contrast fit.
-    AgX = 2,
-}
-
-/// Selects the scratch attachments and blur filter for an enabled [`BloomSettings`] effect.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum BloomMode {
-    /// The stock 2D separable blur at half resolution.
-    Classic,
-    /// A multiscale blur using the mip levels of one half-resolution texture.
-    #[default]
-    MipChain,
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum PostProcessStep {
     Bloom(BloomStep),
     MergeBloom(BloomMode),
-    Passthrough(Option<usize>),
-    Composite(Option<BloomMode>, CompositeDestination),
-    Output,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(super) enum CompositeDestination {
-    Raster,
+    Copy,
+    MergeView {
+        blend: bool,
+    },
+    Composite {
+        bloom: Option<BloomMode>,
+        finish: bool,
+    },
+    Vignette,
+    Fade,
     Output,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum BloomStep {
-    Extract(BloomMode),
+    Extract { mode: BloomMode, velocity: bool },
     Horizontal,
     Vertical,
     Downsample { fine_mip: u32 },
@@ -259,62 +236,22 @@ pub(super) struct SceneComposite {
 impl SceneComposite {
     pub(super) const FORMAT: wgpu::TextureFormat = HDR_SCENE_FORMAT;
 
-    /// The mip depth bucket used to reuse graphs across fractional radius changes.
     pub(super) fn bloom_mip_steps(extent: Extent2d, radius: f32) -> u32 {
         bloom::mip_depth(extent, clamped_bloom_radius(extent, radius)).ceil() as u32
     }
 
-    pub(super) fn declare(
-        graph: &mut RenderGraph<PooledTextureDescriptor, FrameNode>,
-        scene: ResourceId,
-        output: ResourceId,
-        extent: Extent2d,
-        after: &[PassIndex],
-        bloom: Option<(BloomMode, f32)>,
-        destination: CompositeDestination,
-    ) {
-        let mut reads = [scene; 2];
-        let (read_count, composite_after) = if let Some((mode, radius)) = bloom {
-            reads[1] = bloom::declare(graph, scene, extent, after, mode, radius);
-            (2, &[][..])
-        } else {
-            (1, after)
-        };
-        graph.add_pass(
-            PassId("nara.composite"),
-            FrameNode::PostProcess(PostProcessStep::Composite(
-                bloom.map(|(mode, _)| mode),
-                destination,
-            )),
-            &reads[..read_count],
-            &[output],
-            composite_after,
-        );
-    }
-
-    pub(super) fn declare_bloom_merge(
+    pub(super) fn declare_bloom(
         graph: &mut RenderGraph<PooledTextureDescriptor, FrameNode>,
         scene: ResourceId,
         extent: Extent2d,
         after: &[PassIndex],
-        (mode, radius): (BloomMode, f32),
+        bloom: BloomSettings,
+        view: Option<usize>,
+        velocity: Option<ResourceId>,
     ) -> ResourceId {
-        let bloom = bloom::declare(graph, scene, extent, after, mode, radius);
-        let output = graph.transient(
-            "post.bloom",
-            PooledTextureDescriptor::target(extent, Self::FORMAT),
-        );
-        graph.add_pass(
-            PassId("nara.bloom.composite"),
-            FrameNode::PostProcess(PostProcessStep::MergeBloom(mode)),
-            &[scene, bloom],
-            &[output],
-            &[],
-        );
-        output
+        bloom::declare(graph, scene, extent, after, bloom, view, velocity)
     }
 
-    /// Ages cached bindings once per submission, including frames that skip this pass.
     pub(super) fn begin_frame(&mut self) {
         if let Some(native) = &mut self.native {
             native.bindings.begin_frame();
@@ -323,7 +260,7 @@ impl SceneComposite {
 
     pub(super) fn begin_target(&mut self) {
         if let Some(native) = &mut self.native {
-            native.target = None;
+            native.settings = None;
         }
     }
 
@@ -332,8 +269,7 @@ impl SceneComposite {
         context: &mut RenderPassContext<'_>,
         step: PostProcessStep,
         pass: GraphPass<'_>,
-        effects: PostProcessSettings,
-        hdr: HdrSettings,
+        effects: Option<CameraPostProcess>,
     ) -> Result<(), WgpuRenderError> {
         let source = pass.read(0)?;
         let output = pass.write(0)?;
@@ -348,240 +284,250 @@ impl SceneComposite {
         let native = self
             .native
             .get_or_insert_with(|| NativePostProcess::new(device));
-        if let PostProcessStep::Passthrough(view) = step {
-            let viewport = view.map(|index| context.frame.views()[index].viewport);
-            record_passthrough(context, native, source.target, output.target, viewport);
+        if matches!(
+            step,
+            PostProcessStep::Copy | PostProcessStep::MergeView { .. }
+        ) {
+            let blend = matches!(step, PostProcessStep::MergeView { blend: true });
+            native.copy(context, source.target, output.target, blend);
             return Ok(());
         }
-        if native.target.is_none() {
-            native.target = Some(TargetSettings::upload(
-                context,
-                &mut native.bindings,
-                source.target.extent,
-                effects,
-                hdr,
-            )?);
-        }
-        let (kind, mode) = match step {
-            PostProcessStep::Bloom(step) => {
-                return native.bloom.record(
-                    context,
-                    &native.shader,
-                    &mut native.bindings,
-                    step,
-                    [source, output],
-                    native
-                        .target
-                        .as_ref()
-                        .expect("initialized post-process target"),
-                );
-            }
-            PostProcessStep::MergeBloom(mode) => (CompositeKind::Bloom, Some(mode)),
-            PostProcessStep::Composite(mode, destination) => (
-                CompositeKind::Scene {
-                    bloom: mode.is_some(),
-                    destination,
-                },
-                mode,
-            ),
-            PostProcessStep::Output => (CompositeKind::Output, None),
-            PostProcessStep::Passthrough(_) => unreachable!(),
+        let view = context.active_view_id();
+        let finish = match step {
+            PostProcessStep::Composite { finish: true, .. } => CameraFinish::Both,
+            PostProcessStep::Vignette => CameraFinish::Vignette,
+            PostProcessStep::Fade => CameraFinish::Fade,
+            _ => CameraFinish::None,
         };
-        let bloom = mode
+        let final_output = output.target.view == context.target.view;
+        let options = CompositeOptions {
+            final_output,
+            finish,
+        };
+        let key = (view, options);
+        if native
+            .settings
+            .as_ref()
+            .is_none_or(|(cached, _)| *cached != key)
+        {
+            native.settings = Some((
+                key,
+                TargetSettings::upload(
+                    context,
+                    &mut native.bindings,
+                    source.target.extent,
+                    effects.unwrap_or_default(),
+                    options,
+                )?,
+            ));
+        }
+        let settings = &native
+            .settings
+            .as_ref()
+            .expect("initialized post-process settings")
+            .1;
+        if let PostProcessStep::Bloom(step) = step {
+            let velocity = match step {
+                BloomStep::Extract { velocity: true, .. } => Some(pass.read(1)?),
+                _ => None,
+            };
+            return native.bloom.record(
+                context,
+                &native.shader,
+                &mut native.bindings,
+                step,
+                source,
+                output,
+                velocity,
+                settings,
+            );
+        }
+        let (kind, bloom) = match step {
+            PostProcessStep::MergeBloom(mode) => (CompositeKind::Bloom, Some(mode)),
+            PostProcessStep::Composite { bloom, .. } => (
+                CompositeKind::Scene {
+                    bloom: bloom.is_some(),
+                },
+                bloom,
+            ),
+            PostProcessStep::Vignette | PostProcessStep::Fade => {
+                (CompositeKind::FinishCamera, None)
+            }
+            PostProcessStep::Output => (CompositeKind::Output, None),
+            _ => unreachable!(),
+        };
+        let bloom = bloom
             .map(|mode| bloom::bind_result(device, &mut native.bindings, pass.read(1)?, mode))
             .transpose()?;
-        record_composite(
-            context,
-            native,
-            source.target,
-            output.target,
-            kind,
-            bloom.as_ref(),
-        )
+        native.composite(context, source.target, output.target, kind, bloom.as_ref());
+        Ok(())
     }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum CompositeKind {
     Bloom,
-    Scene {
-        bloom: bool,
-        destination: CompositeDestination,
-    },
+    Scene { bloom: bool },
+    FinishCamera,
     Output,
 }
 
-fn record_passthrough(
-    context: &mut RenderPassContext<'_>,
-    native: &mut NativePostProcess,
-    source: RenderTargetView<'_>,
-    target: RenderTargetView<'_>,
-    viewport: Option<ViewportRect>,
-) {
-    let pipeline = native.passthrough.get_or_insert_with(|| {
-        FullscreenPipeline::new(
-            &native.device,
-            &native.shader,
-            &native.bindings.layouts.sample,
-            SceneComposite::FORMAT,
-            "nara_post_passthrough",
-            ["vs_main", "fs_passthrough"],
-            None,
-        )
-    });
-    let source = native.bindings.texture(context.device, source.view);
-    if let Some(viewport) = viewport {
-        // Load the preceding color in place. The scissored draw never stores outside this view.
-        let mut pass = pipeline.begin(context.encoder, target.view, wgpu::LoadOp::Load);
-        let ViewportRect {
-            physical_x: x,
-            physical_y: y,
-            physical_width: width,
-            physical_height: height,
-        } = viewport;
-        pass.set_viewport(x as f32, y as f32, width as f32, height as f32, 0.0, 1.0);
-        pass.set_scissor_rect(x, y, width, height);
-        pipeline.draw(&mut pass, &[&source]);
-    } else {
-        pipeline.draw_to(context.encoder, target.view, &[&source]);
-    }
-    context.record_draw_calls(1);
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+struct CompositeOptions {
+    final_output: bool,
+    finish: CameraFinish,
 }
 
-fn record_composite(
-    context: &mut RenderPassContext<'_>,
-    native: &mut NativePostProcess,
-    scene: RenderTargetView<'_>,
-    target: RenderTargetView<'_>,
-    kind: CompositeKind,
-    bloom: Option<&wgpu::BindGroup>,
-) -> Result<(), WgpuRenderError> {
-    let settings = native
-        .target
-        .as_ref()
-        .ok_or(WgpuRenderError::InvalidTarget(
-            "missing post-process target settings",
-        ))?;
-    let device = context.device;
-    let scene_extent = scene.extent;
-    let scene = native.bindings.texture(device, scene.view);
-    let (viewport, clear) = if matches!(
-        kind,
-        CompositeKind::Scene {
-            destination: CompositeDestination::Raster,
-            ..
-        } | CompositeKind::Bloom
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+enum CameraFinish {
+    #[default]
+    None,
+    Vignette,
+    Fade,
+    Both,
+}
+
+fn set_scissor(pass: &mut wgpu::RenderPass<'_>, viewport: ViewportRect) {
+    pass.set_scissor_rect(
+        viewport.physical_x,
+        viewport.physical_y,
+        viewport.physical_width,
+        viewport.physical_height,
+    );
+}
+
+struct NativePostProcess {
+    device: wgpu::Device,
+    shader: wgpu::ShaderModule,
+    bloom: BloomPipelines,
+    copies: [Option<FullscreenPipeline>; 2],
+    composites: HashMap<(wgpu::TextureFormat, CompositeKind, bool), FullscreenPipeline>,
+    bindings: PostProcessBindings,
+    settings: Option<((Option<RenderViewId>, CompositeOptions), TargetSettings)>,
+}
+
+impl NativePostProcess {
+    fn new(device: &wgpu::Device) -> Self {
+        Self {
+            device: device.clone(),
+            shader: device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("nara_post_process"),
+                source: wgpu::ShaderSource::Wgsl(crate::shader::builtin::POST_PROCESS.into()),
+            }),
+            bloom: BloomPipelines::default(),
+            copies: [None, None],
+            composites: HashMap::new(),
+            bindings: PostProcessBindings::new(device),
+            settings: None,
+        }
+    }
+
+    fn copy(
+        &mut self,
+        context: &mut RenderPassContext<'_>,
+        source: RenderTargetView<'_>,
+        target: RenderTargetView<'_>,
+        blend: bool,
     ) {
-        (None, wgpu::Color::TRANSPARENT)
-    } else {
-        (settings.viewport, settings.clear)
-    };
-    let rect = CanvasViewport::target_edges(viewport, target.extent);
-    let mut regions = Vec::new();
-    if matches!(kind, CompositeKind::Scene { .. })
-        && context
-            .frame
-            .views()
-            .iter()
-            .any(|view| context.view_exposure(view.id).is_some())
-    {
-        for view in context.frame.views() {
-            if matches!(view.load, crate::ViewLoadOp::Clear(_)) {
-                // A full-target clear replaces all prior views' pixels on the shared HDR target.
-                regions.clear();
-            }
-            let viewport = view.viewport;
-            let [left, top, right, bottom] = rect;
-            let x = |pixel| left + (right - left) * (pixel as f32 / scene_extent.width as f32);
-            let y = |pixel| top + (bottom - top) * (pixel as f32 / scene_extent.height as f32);
-            let edges = [
-                x(viewport.physical_x),
-                y(viewport.physical_y),
-                x(viewport.physical_x + viewport.physical_width),
-                y(viewport.physical_y + viewport.physical_height),
-            ];
-            let [x0, y0, x1, y1] = edges.map(|edge| (edge - 0.5).ceil().max(0.0) as u32);
-            let x1 = x1.min(target.extent.width);
-            let y1 = y1.min(target.extent.height);
-            if x0 < x1 && y0 < y1 {
-                let exposure = context
-                    .view_exposure(view.id)
-                    .map(|texture| native.bindings.unfiltered_texture(device, texture));
-                // A `Load` view without its own exposure (e.g. transparent 2D HUD overlay)
-                // preserves the underlying auto-exposed 3D viewport instead of resetting it to 1.0.
-                if exposure.is_some() || !matches!(view.load, crate::ViewLoadOp::Load) {
-                    regions.push(([x0, y0, x1 - x0, y1 - y0], exposure));
-                }
-            }
-        }
-    }
-    let exposed = regions.iter().any(|(_, texture)| texture.is_some());
-    for exposure in [Some(false), exposed.then_some(true)].into_iter().flatten() {
-        let key = (target.format, kind, exposure);
-        if !native.composites.contains_key(&key) {
-            let pipeline = composite_pipeline(native, target.format, kind, exposure);
-            native.composites.insert(key, pipeline);
-        }
-    }
-    let composite = &native.composites[&(target.format, kind, false)];
-    let mut pass = composite.begin(context.encoder, target.view, wgpu::LoadOp::Clear(clear));
-    if viewport.is_none_or(|viewport| viewport.apply(&mut pass)) {
-        let groups = [&scene, &settings.uniform, bloom.unwrap_or(&scene)];
-        let base = &groups[..2 + usize::from(bloom.is_some())];
-        composite.draw(&mut pass, base);
-        for ([x, y, width, height], exposure) in &regions {
-            pass.set_scissor_rect(*x, *y, *width, *height);
-            if let Some(exposure) = exposure {
-                native.composites[&(target.format, kind, true)]
-                    .draw(&mut pass, &[groups[0], groups[1], groups[2], exposure]);
-            } else {
-                composite.draw(&mut pass, base);
-            }
-        }
-        drop(pass);
-        context.record_draw_calls(1 + regions.len());
-    }
-    Ok(())
-}
-
-fn composite_pipeline(
-    native: &NativePostProcess,
-    format: wgpu::TextureFormat,
-    kind: CompositeKind,
-    exposure: bool,
-) -> FullscreenPipeline {
-    let device = &native.device;
-    let (standard, exposed) = match kind {
-        CompositeKind::Bloom => ("fs_bloom_hdr", "fs_bloom_hdr"),
-        CompositeKind::Scene { bloom, destination } => match (destination, bloom) {
-            (CompositeDestination::Output, false) => ("fs_composite", "fs_exposure"),
-            (CompositeDestination::Output, true) => ("fs_composite_bloom", "fs_exposure_bloom"),
-            (CompositeDestination::Raster, false) => ("fs_composite_world", "fs_exposure_world"),
-            (CompositeDestination::Raster, true) => {
-                ("fs_composite_bloom_world", "fs_exposure_bloom_world")
-            }
-        },
-        CompositeKind::Output => ("fs_output", "fs_output"),
-    };
-    let layout = match kind {
-        CompositeKind::Bloom | CompositeKind::Scene { bloom: true, .. } => {
-            &native.bindings.layouts.composite_bloom
-        }
-        _ => &native.bindings.layouts.with_settings,
-    };
-    FullscreenPipeline::new(
-        device,
-        &native.shader,
-        if exposure {
-            &native.bindings.layouts.composite_exposure
+        let pipeline = self.copies[usize::from(blend)].get_or_insert_with(|| {
+            FullscreenPipeline::new(
+                &self.device,
+                &self.shader,
+                &self.bindings.layouts.sample,
+                SceneComposite::FORMAT,
+                "nara_post_copy",
+                ["vs_main", "fs_passthrough"],
+                blend.then_some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+            )
+        });
+        let source = self.bindings.texture(context.device, source.view);
+        if let Some(viewport) = context.active_viewport() {
+            let mut pass = pipeline.begin(context.encoder, target.view, wgpu::LoadOp::Load);
+            set_scissor(&mut pass, viewport);
+            pipeline.draw(&mut pass, &[&source]);
         } else {
-            layout
-        },
-        format,
-        "nara_post_composite",
-        ["vs_main", if exposure { exposed } else { standard }],
-        None,
-    )
+            pipeline.draw_to(context.encoder, target.view, &[&source]);
+        }
+        context.record_draw_calls(1);
+    }
+
+    fn composite(
+        &mut self,
+        context: &mut RenderPassContext<'_>,
+        scene: RenderTargetView<'_>,
+        target: RenderTargetView<'_>,
+        kind: CompositeKind,
+        bloom: Option<&wgpu::BindGroup>,
+    ) {
+        let settings = &self
+            .settings
+            .as_ref()
+            .expect("initialized post-process settings")
+            .1;
+        let exposure = match kind {
+            CompositeKind::Scene { .. } => context
+                .active_view_id()
+                .and_then(|id| context.view_exposure(id))
+                .cloned(),
+            _ => None,
+        };
+        let scene = self.bindings.texture(context.device, scene.view);
+        let exposure = exposure
+            .as_ref()
+            .map(|texture| self.bindings.unfiltered_texture(context.device, texture));
+        let key = (target.format, kind, exposure.is_some());
+        let pipeline = self.composites.entry(key).or_insert_with(|| {
+            let fragment = match (kind, exposure.is_some()) {
+                (CompositeKind::Bloom, _) => "fs_bloom_hdr",
+                (CompositeKind::Scene { bloom: false }, false) => "fs_composite_world",
+                (CompositeKind::Scene { bloom: false }, true) => "fs_exposure_world",
+                (CompositeKind::Scene { bloom: true }, false) => "fs_composite_bloom_world",
+                (CompositeKind::Scene { bloom: true }, true) => "fs_exposure_bloom_world",
+                (CompositeKind::FinishCamera, _) => "fs_finish_camera",
+                (CompositeKind::Output, _) => "fs_output",
+            };
+            let layouts = &self.bindings.layouts;
+            let layout = if exposure.is_some() {
+                &layouts.composite_exposure
+            } else if bloom.is_some() {
+                &layouts.composite_bloom
+            } else {
+                &layouts.with_settings
+            };
+            FullscreenPipeline::new(
+                &self.device,
+                &self.shader,
+                layout,
+                target.format,
+                "nara_post_composite",
+                ["vs_main", fragment],
+                None,
+            )
+        });
+        let mut groups = [&scene, &settings.uniform, bloom.unwrap_or(&scene), &scene];
+        let count = if let Some(exposure) = &exposure {
+            groups[3] = exposure;
+            4
+        } else {
+            2 + usize::from(bloom.is_some())
+        };
+        let canvas = (settings.values.final_output != 0)
+            .then_some(settings.canvas)
+            .flatten();
+        let clear = canvas.map_or(wgpu::Color::TRANSPARENT, |_| settings.clear);
+        let viewport = context.active_viewport();
+        let mut pass = pipeline.begin(context.encoder, target.view, wgpu::LoadOp::Clear(clear));
+        if canvas.is_none_or(|canvas| canvas.apply(&mut pass)) {
+            if canvas.is_none()
+                && let Some(viewport) = viewport
+            {
+                set_scissor(&mut pass, viewport);
+            }
+            pipeline.draw(&mut pass, &groups[..count]);
+            drop(pass);
+            context.record_draw_calls(1);
+        }
+    }
 }
 
 fn clamped_bloom_radius(scene: Extent2d, radius: f32) -> f32 {
@@ -594,6 +540,7 @@ const HALF_FLOAT_MAX: f32 = 65_504.0;
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 struct Settings {
     physical_rect: [f32; 4],
+    view_rect: [f32; 4],
     fade: [f32; 4],
     bloom_threshold: f32,
     bloom_intensity: f32,
@@ -603,18 +550,25 @@ struct Settings {
     rgb_limit: f32,
     tone_mapping: u32,
     vignette_roundness: f32,
+    sharpen_strength: f32,
+    dither: u32,
+    bloom_history: u32,
+    bloom_velocity: u32,
+    jitter_delta: [f32; 2],
+    final_output: u32,
+    finish_camera: u32,
 }
 
 impl Settings {
     fn new(
-        effects: PostProcessSettings,
-        tone_mapping: ToneMapping,
+        effects: CameraPostProcess,
         scene: Extent2d,
         physical_rect: [f32; 4],
+        viewport: ViewportRect,
         format: wgpu::TextureFormat,
     ) -> Self {
-        let fade = effects.screen_fade.map_or([0.0; 4], |fade| {
-            let a = fade.opacity();
+        let fade = effects.fade.map_or([0.0; 4], |fade| {
+            let a = scene_effects::opacity(fade);
             [
                 unit(fade.color.r) * a,
                 unit(fade.color.g) * a,
@@ -624,7 +578,6 @@ impl Settings {
         });
         let bloom = effects.bloom;
         let vignette = effects.vignette;
-        // Float outputs can carry the headroom of the linear scene raster.
         let rgb_limit = match format.remove_srgb_suffix() {
             wgpu::TextureFormat::Rgba8Unorm
             | wgpu::TextureFormat::Bgra8Unorm
@@ -634,6 +587,13 @@ impl Settings {
         };
         Self {
             physical_rect,
+            view_rect: [
+                viewport.physical_x,
+                viewport.physical_y,
+                viewport.physical_width,
+                viewport.physical_height,
+            ]
+            .map(|pixel| pixel as f32),
             fade,
             bloom_threshold: bloom.map_or(0.0, |bloom| nonnegative(bloom.threshold)),
             bloom_intensity: bloom.map_or(0.0, |bloom| {
@@ -643,16 +603,27 @@ impl Settings {
             vignette_intensity: vignette.map_or(0.0, |vignette| unit(vignette.intensity)),
             vignette_smoothness: vignette.map_or(0.0, |vignette| unit(vignette.smoothness)),
             rgb_limit,
-            tone_mapping: tone_mapping as u32,
+            tone_mapping: effects.tone_mapping as u32,
             vignette_roundness: vignette.map_or(0.0, |vignette| unit(vignette.roundness)),
+            sharpen_strength: effects.sharpen_strength,
+            dither: u32::from(matches!(
+                format,
+                wgpu::TextureFormat::Rgba8UnormSrgb | wgpu::TextureFormat::Bgra8UnormSrgb
+            )),
+            bloom_history: 0,
+            bloom_velocity: 0,
+            jitter_delta: [0.0; 2],
+            final_output: 0,
+            finish_camera: 0,
         }
     }
 }
 
 struct TargetSettings {
+    values: Settings,
     uniform: wgpu::BindGroup,
     mip_depth: f32,
-    viewport: Option<CanvasViewport>,
+    canvas: Option<CanvasViewport>,
     clear: wgpu::Color,
 }
 
@@ -661,67 +632,54 @@ impl TargetSettings {
         context: &mut RenderPassContext<'_>,
         bindings: &mut PostProcessBindings,
         scene_extent: Extent2d,
-        effects: PostProcessSettings,
-        hdr: HdrSettings,
+        mut effects: CameraPostProcess,
+        options: CompositeOptions,
     ) -> Result<Self, WgpuRenderError> {
         let target = context.target;
-        if scene_extent.is_empty() || target.extent.is_empty() {
-            return Err(WgpuRenderError::InvalidTarget("empty post-process extent"));
-        }
+        let viewport = context
+            .active_viewport()
+            .or_else(|| ViewportRect::from_extent(scene_extent))
+            .ok_or(WgpuRenderError::InvalidTarget("empty post-process extent"))?;
         let canvas = context.frame.world_canvas();
-        let viewport = canvas.map(CanvasViewport::new);
-        let rect = CanvasViewport::target_edges(viewport, target.extent);
+        let fit = canvas.map(CanvasViewport::new);
+        let rect = CanvasViewport::target_edges(fit, target.extent);
         let clear = canvas.map_or(wgpu::Color::TRANSPARENT, |canvas| {
             premultiplied_clear_color(canvas.bar_color())
         });
-        let settings = Settings::new(effects, hdr.tone_mapping, scene_extent, rect, target.format);
+        let format = if options.final_output {
+            target.format
+        } else {
+            SceneComposite::FORMAT
+        };
+        if options.finish == CameraFinish::Vignette {
+            effects.fade = None;
+        }
+        if options.finish == CameraFinish::Fade {
+            effects.vignette = None;
+        }
+        let mut settings = Settings::new(effects, scene_extent, rect, viewport, format);
+        settings.final_output = u32::from(options.final_output);
+        settings.finish_camera = u32::from(options.finish != CameraFinish::None);
         let buffer = context.upload_buffer(
             "nara_post_process_settings",
             wgpu::BufferUsages::UNIFORM,
             bytemuck::bytes_of(&settings),
         )?;
-        let mip_depth = if effects.has_bloom()
-            && effects
-                .bloom
-                .is_some_and(|bloom| bloom.mode == BloomMode::MipChain)
+        let mip_depth = if effects
+            .bloom
+            .is_some_and(|bloom| bloom.mode == BloomMode::MipChain)
         {
             bloom::mip_depth(scene_extent, settings.bloom_radius)
         } else {
             0.0
         };
         Ok(Self {
+            values: settings,
             uniform: bindings.uniform(context.device, &buffer),
             mip_depth,
-            viewport,
+            canvas: fit,
             clear,
         })
-    }
-}
-
-struct NativePostProcess {
-    device: wgpu::Device,
-    shader: wgpu::ShaderModule,
-    bloom: BloomPipelines,
-    passthrough: Option<FullscreenPipeline>,
-    composites: HashMap<(wgpu::TextureFormat, CompositeKind, bool), FullscreenPipeline>,
-    bindings: PostProcessBindings,
-    target: Option<TargetSettings>,
-}
-
-impl NativePostProcess {
-    fn new(device: &wgpu::Device) -> Self {
-        Self {
-            device: device.clone(),
-            shader: device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some("nara_post_process"),
-                source: wgpu::ShaderSource::Wgsl(crate::shader::builtin::POST_PROCESS.into()),
-            }),
-            bloom: BloomPipelines::default(),
-            passthrough: None,
-            composites: HashMap::new(),
-            bindings: PostProcessBindings::new(device),
-            target: None,
-        }
     }
 }
 

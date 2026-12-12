@@ -41,12 +41,12 @@ impl Render3dShared {
     /// SSR-only `Rgba16Float` bent normal (view-space XYZ) scaled by one plus the
     /// anisotropic spread. Alpha is the narrow-axis perceptual roughness.
     /// Zero-length normals denote surfaces without SSR. A 4× view uses the closest depth sample.
-    pub const SSR_SURFACE_LABEL: &str = "3d.ssr.surface";
+    pub const SSR_SURFACE_LABEL: &str = nara_post_process_3d::SSR_SURFACE_LABEL;
     /// SSR-only `Rgba16Float` RGB Fresnel F0 and material reflection weight (A).
-    pub const SSR_F0_LABEL: &str = "3d.ssr.f0";
+    pub const SSR_F0_LABEL: &str = nara_post_process_3d::SSR_F0_LABEL;
     /// SSR-only `Rgba16Float` RGB environment specular in exposed scene units.
     /// Alpha is the anisotropic spread angle in the bent normal's tangent plane.
-    pub const SSR_ENVIRONMENT_LABEL: &str = "3d.ssr.environment";
+    pub const SSR_ENVIRONMENT_LABEL: &str = nara_post_process_3d::SSR_ENVIRONMENT_LABEL;
 
     /// 1× `Depth32Float` `D2Array` (3 layers), readable as `texture_depth_2d_array`.
     /// Produced when a shadow-casting directional light and shadow casters are active.

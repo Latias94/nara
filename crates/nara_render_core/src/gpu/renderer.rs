@@ -14,8 +14,7 @@ use nara_window::WindowId;
 use crate::{
     ClearColor, Color, Extent2d, PostProcessMode, RenderFrame, RenderFramePacket,
     RenderFrameTarget, RenderImage2d, RenderImagePacket, RenderPresentationStamp, RenderTarget,
-    RenderTargetDependency, ViewDimension, ViewLoadOp, frame::order_target_dependencies,
-    graph::CompiledPass,
+    RenderTargetDependency, ViewLoadOp, frame::order_target_dependencies, graph::CompiledPass,
 };
 
 #[cfg(feature = "gpu-timestamps")]
@@ -24,26 +23,24 @@ use super::timing::{
     TimestampRecording,
 };
 use super::{
-    GpuContext, GpuFrameResources, GpuSubmission, PooledTextureDescriptor, PostProcessSettings,
-    RenderPassContext, RenderPassRegistry, RenderTargetView, TextureCache, TextureCacheStats,
-    WgpuImageOutput, WgpuNativeWorkStats, WgpuRenderError,
+    GpuContext, GpuFrameResources, GpuSubmission, PooledTextureDescriptor, RenderPassContext,
+    RenderPassRegistry, RenderTargetView, TextureCache, TextureCacheStats, WgpuImageOutput,
+    WgpuNativeWorkStats, WgpuRenderError,
     canvas::CanvasPipelines,
     frame_graph::{FrameDeclaration, FrameNode, FramePlan, GraphBindings},
-    post_process::{HdrSettings, SceneComposite},
+    post_process::{CameraPostProcess, SceneComposite},
 };
 
-/// Immutable view packet and target-wide rendering settings for one destination.
+/// Immutable view packet and captured stock camera settings for one destination.
 #[derive(Clone)]
 pub struct RenderInput {
     packet: RenderFramePacket,
     clear: Color,
-    post_process: PostProcessSettings,
-    hdr: Option<HdrSettings>,
+    cameras: Vec<CameraPostProcess>,
 }
 
 impl RenderInput {
-    /// Captures target-wide settings. Without an explicit `HdrSettings`, targets with 3D views
-    /// use AgX. Post-process passes read their own settings from the world when rendering.
+    /// Captures post-process settings by camera entity in the packet's view order.
     pub fn capture(world: &World, mut packet: RenderFramePacket) -> Self {
         packet.world_origin_offset = Some(packet.resolve_world_origin(world));
         if packet.virtual_time().is_none() {
@@ -54,37 +51,19 @@ impl RenderInput {
             .copied()
             .unwrap_or_default()
             .0;
-        if packet.post_process_mode() == PostProcessMode::Disabled {
-            return Self {
-                packet,
-                clear,
-                post_process: PostProcessSettings::default(),
-                hdr: None,
-            };
-        }
-        let post_process = world
-            .get_resource::<PostProcessSettings>()
-            .copied()
-            .unwrap_or_default();
-        let has_3d = packet
-            .views()
-            .iter()
-            .any(|view| view.dimension() == ViewDimension::ThreeD);
-        let hdr = world
-            .get_resource::<HdrSettings>()
-            .copied()
-            .unwrap_or_else(|| {
-                if has_3d {
-                    HdrSettings::agx()
-                } else {
-                    HdrSettings::default()
-                }
-            });
+        let cameras = if packet.post_process_mode() == PostProcessMode::Inherit {
+            packet
+                .views()
+                .iter()
+                .map(|view| CameraPostProcess::capture(world, view))
+                .collect()
+        } else {
+            Vec::new()
+        };
         Self {
-            clear,
-            post_process,
-            hdr: (has_3d || hdr.needs_tone_mapping() || post_process.is_active()).then_some(hdr),
             packet,
+            clear,
+            cameras,
         }
     }
 
@@ -96,14 +75,12 @@ impl RenderInput {
         self.clear
     }
 
-    /// Returns the effects captured with this frame.
-    #[must_use]
-    pub const fn post_process(&self) -> PostProcessSettings {
-        self.post_process
+    pub(super) fn camera_post_process(&self, index: usize) -> CameraPostProcess {
+        self.cameras.get(index).copied().unwrap_or_default()
     }
 
-    pub(super) const fn hdr(&self) -> Option<HdrSettings> {
-        self.hdr
+    pub(super) fn has_camera_post_process(&self) -> bool {
+        self.cameras.iter().any(|camera| camera.is_active())
     }
 }
 
@@ -138,7 +115,6 @@ impl SubmissionLeases {
 
 struct TargetPlan {
     frame: Arc<FramePlan>,
-    hdr: Option<HdrSettings>,
 }
 
 struct SubmissionRecording<'a> {
@@ -334,7 +310,7 @@ impl Renderer {
     /// Installs pending plugin registrations in order. Conflicts leave both registries intact.
     pub fn adopt_passes(&mut self, world: &mut World) -> Result<(), WgpuRenderError> {
         if let Some(mut pending) = world.get_non_send_mut::<RenderPassRegistry>() {
-            self.passes.adopt(&mut pending)?;
+            self.passes.append(&mut pending)?;
             world.remove_non_send::<RenderPassRegistry>();
         }
         Ok(())
@@ -663,7 +639,7 @@ impl Renderer {
         frame: &RenderInput,
         format: wgpu::TextureFormat,
     ) -> Result<TargetPlan, WgpuRenderError> {
-        let (declaration, hdr) =
+        let declaration =
             FrameDeclaration::new(world, frame, &self.context, format, &mut self.passes)?;
         if let Some(plan) = self
             .plans
@@ -672,7 +648,6 @@ impl Renderer {
         {
             return Ok(TargetPlan {
                 frame: Arc::clone(plan),
-                hdr,
             });
         }
         let plan = declaration.compile()?;
@@ -684,7 +659,7 @@ impl Renderer {
             self.plans.remove(0);
         }
         self.plans.push(Arc::clone(&plan));
-        Ok(TargetPlan { frame: plan, hdr })
+        Ok(TargetPlan { frame: plan })
     }
 
     fn record_target(
@@ -758,6 +733,10 @@ impl Renderer {
         let recorded = record_graph_nodes(&mut context, graph.passes(), |context, compiled| {
             let pass = bindings.pass(compiled);
             match compiled.node {
+                FrameNode::ClearTransparent => {
+                    context.set_node(pass.write(0)?.target, None, None, None);
+                    context.clear(Color::TRANSPARENT);
+                }
                 FrameNode::Clear(view) => {
                     let view = view.map(|index| views[index]);
                     let clear = match view.map(|view| view.load) {
@@ -783,8 +762,9 @@ impl Renderer {
                     view,
                     step,
                     keys_start,
+                    scene,
                 } => {
-                    context.set_node(scene_target, Some(views[view]), None, None);
+                    context.set_node(bindings.bind(scene)?.target, Some(views[view]), None, None);
                     if let Some(scoped) = pipeline_frames.get(&pipeline) {
                         context.frame = scoped;
                     }
@@ -808,16 +788,13 @@ impl Renderer {
                     context.set_node(pass.write(0)?.target, Some(views[view]), depth, Some(pass));
                     self.passes.record_overlay(overlay, true, context)?;
                 }
-                FrameNode::PostProcess(step) => {
-                    context.set_node(target, None, None, None);
+                FrameNode::PostProcess { step, view } => {
+                    context.set_node(target, view.map(|index| views[index]), None, None);
                     self.post_process.record(
                         context,
                         step,
                         pass,
-                        frame.post_process(),
-                        plan.hdr.ok_or(WgpuRenderError::InvalidTarget(
-                            "missing HDR settings in frame plan",
-                        ))?,
+                        view.map(|index| frame.camera_post_process(index)),
                     )?;
                 }
                 FrameNode::Effect { index, view } => {
@@ -1319,8 +1296,8 @@ fn scope_view(node: FrameNode) -> Option<usize> {
     match node {
         FrameNode::Clear(view) | FrameNode::Effect { view, .. } => view,
         FrameNode::View { view, .. } | FrameNode::ViewOverlay { view, .. } => Some(view),
-        FrameNode::PostProcess(super::post_process::PostProcessStep::Passthrough(view)) => view,
-        FrameNode::PostProcess(_) | FrameNode::BlitScene | FrameNode::Overlay(_) => None,
+        FrameNode::PostProcess { view, .. } => view,
+        FrameNode::ClearTransparent | FrameNode::BlitScene | FrameNode::Overlay(_) => None,
     }
 }
 

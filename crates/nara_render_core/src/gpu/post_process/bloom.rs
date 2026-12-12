@@ -1,14 +1,14 @@
 use crate::{
     Extent2d,
     gpu::{
-        GraphTexture, PooledTextureDescriptor, RenderPassContext, RenderTargetView,
-        WgpuRenderError, frame_graph::FrameNode,
+        GraphTexture, PooledTextureDescriptor, RasterPipeline, RenderPassContext, RenderTargetView,
+        WgpuRenderError, begin_raster_pass, color_attachment, frame_graph::FrameNode,
     },
     graph::{PassId, PassIndex, RenderGraph, ResourceId},
 };
 
 use super::{
-    BloomMode, BloomStep, PostProcessStep, SceneComposite, TargetSettings,
+    BloomMode, BloomSettings, BloomStep, PostProcessStep, SceneComposite, TargetSettings,
     pipeline::{BoundMip, FullscreenPipeline, PostProcessBindings},
 };
 
@@ -19,20 +19,28 @@ pub(super) fn declare(
     scene: ResourceId,
     extent: Extent2d,
     after: &[PassIndex],
-    mode: BloomMode,
-    radius: f32,
+    bloom: BloomSettings,
+    view: Option<usize>,
+    velocity: Option<ResourceId>,
 ) -> ResourceId {
+    let BloomSettings { mode, radius, .. } = bloom;
     let (label, descriptor) = match mode {
         BloomMode::Classic => ("bloom.a", classic_descriptor(bloom_extent(extent))),
         BloomMode::MipChain => ("bloom.chain", mip_descriptor(extent)),
     };
     let extracted = graph.transient(label, descriptor);
-    add_pass(
-        graph,
-        "nara.bloom.extract",
-        BloomStep::Extract(mode),
-        scene,
-        extracted,
+    let reads = [scene, velocity.unwrap_or(scene)];
+    graph.add_pass(
+        PassId("nara.bloom.extract"),
+        FrameNode::PostProcess {
+            step: PostProcessStep::Bloom(BloomStep::Extract {
+                mode,
+                velocity: velocity.is_some(),
+            }),
+            view,
+        },
+        &reads[..1 + usize::from(velocity.is_some())],
+        &[extracted],
         after,
     );
     match mode {
@@ -44,7 +52,7 @@ pub(super) fn declare(
                 BloomStep::Horizontal,
                 extracted,
                 horizontal,
-                &[],
+                view,
             );
             let vertical = graph.next_version(extracted);
             add_pass(
@@ -53,7 +61,7 @@ pub(super) fn declare(
                 BloomStep::Vertical,
                 horizontal,
                 vertical,
-                &[],
+                view,
             );
             vertical
         }
@@ -68,7 +76,7 @@ pub(super) fn declare(
                     BloomStep::Downsample { fine_mip },
                     chain,
                     next,
-                    &[],
+                    view,
                 );
                 chain = next;
             }
@@ -80,7 +88,7 @@ pub(super) fn declare(
                     BloomStep::Upsample { fine_mip },
                     chain,
                     next,
-                    &[],
+                    view,
                 );
                 chain = next;
             }
@@ -95,14 +103,17 @@ fn add_pass(
     step: BloomStep,
     source: ResourceId,
     output: ResourceId,
-    after: &[PassIndex],
+    view: Option<usize>,
 ) {
     graph.add_pass(
         PassId(label),
-        FrameNode::PostProcess(PostProcessStep::Bloom(step)),
+        FrameNode::PostProcess {
+            step: PostProcessStep::Bloom(step),
+            view,
+        },
         &[source],
         &[output],
-        after,
+        &[],
     );
 }
 
@@ -134,36 +145,28 @@ fn upsample_weight(depth: f32, fine_mip: u32) -> f64 {
 
 #[derive(Default)]
 pub(super) struct BloomPipelines {
-    extract: Option<FullscreenPipeline>,
+    extract: [Option<FullscreenPipeline>; 2],
+    temporal: Option<wgpu::RenderPipeline>,
     classic: Option<[FullscreenPipeline; 2]>,
     mip_chain: Option<[FullscreenPipeline; 2]>,
 }
 
 impl BloomPipelines {
+    #[expect(clippy::too_many_arguments)]
     pub(super) fn record(
         &mut self,
         context: &mut RenderPassContext<'_>,
         shader: &wgpu::ShaderModule,
         bindings: &mut PostProcessBindings,
         step: BloomStep,
-        [source, output]: [GraphTexture<'_>; 2],
+        source: GraphTexture<'_>,
+        output: GraphTexture<'_>,
+        velocity: Option<GraphTexture<'_>>,
         settings: &TargetSettings,
     ) -> Result<(), WgpuRenderError> {
         let device = context.device;
-        let encoder = &mut *context.encoder;
         match step {
-            BloomStep::Extract(mode) => {
-                let pipeline = self.extract.get_or_insert_with(|| {
-                    FullscreenPipeline::new(
-                        device,
-                        shader,
-                        &bindings.layouts.with_settings,
-                        SceneComposite::FORMAT,
-                        "nara_bloom_extract",
-                        ["vs_main", "fs_extract"],
-                        None,
-                    )
-                });
+            BloomStep::Extract { mode, .. } => {
                 let source_group = bindings.texture(device, source.target.view);
                 let view = match mode {
                     BloomMode::Classic => {
@@ -172,7 +175,7 @@ impl BloomPipelines {
                             output.target,
                             bloom_extent(source.target.extent),
                         )?;
-                        output.target.view
+                        output.target.view.clone()
                     }
                     BloomMode::MipChain => {
                         let texture = mip_texture(output)?;
@@ -181,10 +184,93 @@ impl BloomPipelines {
                                 "invalid bloom mip texture",
                             ));
                         }
-                        &bound_mip(bindings.mips(device, texture), 0)?.view
+                        bound_mip(bindings.mips(device, texture), 0)?.view.clone()
                     }
                 };
-                pipeline.draw_to(encoder, view, &[&source_group, &settings.uniform]);
+                if let Some(id) = context.active_view_id()
+                    && let Some(metadata) = context.view_frame_context_3d(id).copied()
+                {
+                    let history = context.acquire_persistent_texture(
+                        id,
+                        "nara.bloom.extract",
+                        classic_descriptor(bloom_extent(source.target.extent)),
+                        metadata.temporal.reset_geometry || metadata.temporal.reset_lighting,
+                    )?;
+                    let current = history.current.clone();
+                    let previous = history.prev.cloned();
+                    let mut values = settings.values;
+                    values.bloom_history = u32::from(history.history_valid);
+                    values.bloom_velocity = u32::from(velocity.is_some());
+                    values.jitter_delta =
+                        (metadata.previous_jitter_pixels - metadata.jitter_pixels).to_array();
+                    let buffer = context.upload_buffer(
+                        "nara_bloom_temporal",
+                        wgpu::BufferUsages::UNIFORM,
+                        bytemuck::bytes_of(&values),
+                    )?;
+                    let uniform = bindings.uniform(device, &buffer);
+                    let previous =
+                        bindings.texture(device, previous.as_ref().unwrap_or(source.target.view));
+                    let velocity = bindings.unfiltered_texture(
+                        device,
+                        velocity.map_or(source.target.view, |velocity| velocity.target.view),
+                    );
+                    let pipeline = self.temporal.get_or_insert_with(|| {
+                        RasterPipeline {
+                            vertex: (shader, "vs_main"),
+                            layout: Some(&bindings.layouts.composite_exposure),
+                            ..RasterPipeline::fullscreen(
+                                "nara_bloom_temporal",
+                                shader,
+                                "fs_extract_temporal",
+                                &[
+                                    Some(SceneComposite::FORMAT.into()),
+                                    Some(SceneComposite::FORMAT.into()),
+                                ],
+                            )
+                        }
+                        .create(device)
+                    });
+                    let clear = wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT);
+                    let mut pass = begin_raster_pass(
+                        context.encoder,
+                        "nara_bloom_temporal",
+                        &[
+                            color_attachment(&view, clear, None),
+                            color_attachment(&current, clear, None),
+                        ],
+                        None,
+                    );
+                    pass.set_pipeline(pipeline);
+                    for (index, group) in [&source_group, &uniform, &previous, &velocity]
+                        .into_iter()
+                        .enumerate()
+                    {
+                        pass.set_bind_group(index as u32, group, &[]);
+                    }
+                    pass.draw(0..3, 0..1);
+                } else {
+                    let karis = mode == BloomMode::MipChain;
+                    let pipeline = self.extract[usize::from(karis)].get_or_insert_with(|| {
+                        FullscreenPipeline::new(
+                            device,
+                            shader,
+                            &bindings.layouts.with_settings,
+                            SceneComposite::FORMAT,
+                            "nara_bloom_extract",
+                            [
+                                "vs_main",
+                                if karis {
+                                    "fs_extract_karis"
+                                } else {
+                                    "fs_extract"
+                                },
+                            ],
+                            None,
+                        )
+                    });
+                    pipeline.draw_to(context.encoder, &view, &[&source_group, &settings.uniform]);
+                }
             }
             BloomStep::Horizontal | BloomStep::Vertical => {
                 validate_classic_bloom(source.target, output.target, source.target.extent)?;
@@ -211,7 +297,11 @@ impl BloomPipelines {
                     vertical
                 };
                 let group = bindings.texture(device, source.target.view);
-                pipeline.draw_to(encoder, output.target.view, &[&group, &settings.uniform]);
+                pipeline.draw_to(
+                    context.encoder,
+                    output.target.view,
+                    &[&group, &settings.uniform],
+                );
             }
             BloomStep::Downsample { fine_mip } | BloomStep::Upsample { fine_mip } => {
                 let texture = mip_texture(output)?;
@@ -246,7 +336,7 @@ impl BloomPipelines {
                 let coarse = bound_mip(mips, fine_mip + 1)?;
                 if matches!(step, BloomStep::Upsample { .. }) {
                     let weight = upsample_weight(settings.mip_depth, fine_mip);
-                    let mut pass = upsample.begin(encoder, &fine.view, wgpu::LoadOp::Load);
+                    let mut pass = upsample.begin(context.encoder, &fine.view, wgpu::LoadOp::Load);
                     pass.set_blend_constant(wgpu::Color {
                         r: weight,
                         g: weight,
@@ -255,7 +345,7 @@ impl BloomPipelines {
                     });
                     upsample.draw(&mut pass, &[&coarse.group]);
                 } else {
-                    downsample.draw_to(encoder, &coarse.view, &[&fine.group]);
+                    downsample.draw_to(context.encoder, &coarse.view, &[&fine.group]);
                 }
             }
         }

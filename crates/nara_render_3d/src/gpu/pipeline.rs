@@ -221,7 +221,6 @@ pub(super) use view::{PbrViewLayoutKey, PbrViewPass};
 pub(super) struct Pipelines {
     device: wgpu::Device,
     pipeline_cache: Option<wgpu::PipelineCache>,
-    pub(super) reflectance_replay: Option<crate::ReflectanceReplay>,
     stock_shaders: [Option<wgpu::ShaderModule>; 2],
     atmospheric_shader: Option<wgpu::ShaderModule>,
     transmission_shaders: [Option<wgpu::ShaderModule>; 2],
@@ -326,7 +325,6 @@ impl Pipelines {
         Self {
             device: device.clone(),
             pipeline_cache,
-            reflectance_replay: None,
             stock_shaders: Default::default(),
             atmospheric_shader: None,
             transmission_shaders: Default::default(),
@@ -492,7 +490,6 @@ impl Pipelines {
                 tier,
                 source,
                 !material.fallback && tier == MaterialLayoutTier::FullPbr,
-                self.reflectance_replay,
             );
             let shader = match replay {
                 Some(replay) => replay.module.clone(),

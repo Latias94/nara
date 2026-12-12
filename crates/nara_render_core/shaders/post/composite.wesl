@@ -1,9 +1,11 @@
-import package::core::color::{aces_fitted, agx};
+import package::core::color::{aces_fitted, agx, linear_to_srgb, srgb_to_linear};
 import package::post::fullscreen::fullscreen_position;
+import package::post::sanitize::sanitize_post_color;
 import package::post::vignette::vignette_multiplier;
 
 struct Settings {
     physical_rect: vec4f,
+    view_rect: vec4f,
     fade: vec4f,
     bloom_threshold: f32,
     bloom_intensity: f32,
@@ -13,13 +15,20 @@ struct Settings {
     rgb_limit: f32,
     tone_mapping: u32,
     vignette_roundness: f32,
+    sharpen_strength: f32,
+    dither: u32,
+    bloom_history: u32,
+    bloom_velocity: u32,
+    jitter_delta: vec2f,
+    final_output: u32,
+    finish_camera: u32,
 };
 
 @group(0) @binding(0) var source: texture_2d<f32>;
 @group(0) @binding(1) var linear_sampler: sampler;
 @group(1) @binding(0) var<uniform> settings: Settings;
 @group(2) @binding(0) var bloom: texture_2d<f32>;
-@group(3) @binding(0) var exposure: texture_2d<f32>;
+@group(3) @binding(0) var exposure_or_velocity: texture_2d<f32>;
 
 const HALF_FLOAT_MAX = 65504.0;
 
@@ -28,9 +37,14 @@ fn vs_main(@builtin(vertex_index) index: u32) -> @builtin(position) vec4f {
     return vec4f(fullscreen_position(index), 0.0, 1.0);
 }
 
-fn highlight(pixel: vec2i, last: vec2i) -> vec3f {
+fn view_pixel(pixel: vec2i) -> vec2i {
+    let origin = vec2i(settings.view_rect.xy);
+    return clamp(pixel, origin, origin + vec2i(settings.view_rect.zw) - 1);
+}
+
+fn highlight(pixel: vec2i) -> vec3f {
     // A scene attachment can yield infinity when a highlight exceeds the f16 range.
-    let rgb = clamp(textureLoad(source, min(pixel, last), 0).rgb, vec3f(0.0), vec3f(HALF_FLOAT_MAX));
+    let rgb = clamp(textureLoad(source, view_pixel(pixel), 0).rgb, vec3f(0.0), vec3f(HALF_FLOAT_MAX));
     let peak = max(rgb.r, max(rgb.g, rgb.b));
     return rgb * (max(peak - settings.bloom_threshold, 0.0) / max(peak, 0.00001));
 }
@@ -38,13 +52,69 @@ fn highlight(pixel: vec2i, last: vec2i) -> vec3f {
 @fragment
 fn fs_extract(@builtin(position) position: vec4f) -> @location(0) vec4f {
     let pixel = vec2i(position.xy) * 2;
-    let last = vec2i(textureDimensions(source)) - vec2i(1);
     // Threshold each source pixel before averaging so single-pixel highlights contribute.
-    let rgb = (highlight(pixel, last)
-        + highlight(pixel + vec2i(1, 0), last)
-        + highlight(pixel + vec2i(0, 1), last)
-        + highlight(pixel + vec2i(1, 1), last)) * 0.25;
+    let rgb = (highlight(pixel)
+        + highlight(pixel + vec2i(1, 0))
+        + highlight(pixel + vec2i(0, 1))
+        + highlight(pixel + vec2i(1, 1))) * 0.25;
     return vec4f(rgb, 0.0);
+}
+
+fn highlight_quad(pixel: vec2i) -> array<vec3f, 4> {
+    return array(highlight(pixel), highlight(pixel + vec2i(1, 0)), highlight(pixel + vec2i(0, 1)), highlight(pixel + vec2i(1, 1)));
+}
+
+fn karis_weight(color: vec3f) -> f32 {
+    return 1.0 / (1.0 + dot(color, vec3f(0.2126, 0.7152, 0.0722)));
+}
+
+fn karis_average(samples: array<vec3f, 4>) -> vec3f {
+    var color = vec3f(0.0);
+    var weights = 0.0;
+    for (var i = 0u; i < 4u; i++) {
+        let w = karis_weight(samples[i]);
+        weights += w;
+        color += samples[i] * w;
+    }
+    return color / weights;
+}
+
+@fragment
+fn fs_extract_karis(@builtin(position) position: vec4f) -> @location(0) vec4f {
+    return vec4f(karis_average(highlight_quad(vec2i(position.xy) * 2)), 0.0);
+}
+
+struct BloomHistory {
+    @location(0) extracted: vec4f,
+    @location(1) history: vec4f,
+};
+
+@fragment
+fn fs_extract_temporal(@builtin(position) position: vec4f) -> BloomHistory {
+    let raster = position.xy * 2.0;
+    let samples = highlight_quad(vec2i(position.xy) * 2);
+    var color = karis_average(samples);
+    if settings.bloom_history != 0u {
+        let origin = settings.view_rect.xy;
+        let size = settings.view_rect.zw;
+        var previous = raster + settings.jitter_delta;
+        if settings.bloom_velocity != 0u {
+            let motion = textureLoad(exposure_or_velocity, view_pixel(vec2i(raster)), 0).xy;
+            previous -= motion * size;
+        }
+        if all(raster >= origin) && all(raster <= origin + size)
+            && all(previous >= origin) && all(previous <= origin + size) {
+            let uv = previous / (2.0 * vec2f(textureDimensions(bloom)));
+            let history = textureSampleLevel(bloom, linear_sampler, uv, 0.0).rgb;
+            let low = min(min(samples[0], samples[1]), min(samples[2], samples[3]));
+            let high = max(max(samples[0], samples[1]), max(samples[2], samples[3]));
+            let bounded = clamp(history, low, high);
+            let history_weight = karis_weight(bounded) / (karis_weight(bounded) + karis_weight(color));
+            color = mix(color, bounded, min(history_weight, 0.75));
+        }
+    }
+    let filtered = vec4f(color, 0.0);
+    return BloomHistory(filtered, filtered);
 }
 
 fn gaussian(position: vec2f, axis: vec2f) -> vec4f {
@@ -136,43 +206,95 @@ fn raster_precision(color: vec4f) -> vec4f {
 }
 
 fn scene_color(pixel: vec2i) -> vec4f {
-    let scene = textureLoad(source, pixel, 0);
-    return vec4f(
-        clamp(scene.rgb, vec3f(-HALF_FLOAT_MAX), vec3f(HALF_FLOAT_MAX)),
-        clamp(scene.a, 0.0, 1.0),
-    );
+    return sanitize_post_color(textureLoad(source, pixel, 0), -HALF_FLOAT_MAX);
 }
 
-fn composite(pixel: vec2i, scene: vec4f, multiplier: f32) -> vec4f {
-    let alpha = scene.a;
-    var rgb = scene.rgb;
+fn finish_camera(pixel: vec2i, color: vec4f) -> vec4f {
+    var rgb = color.rgb;
     if settings.vignette_intensity > 0.0 {
-        let size = vec2f(textureDimensions(source));
-        let uv = (vec2f(pixel) + vec2f(0.5)) / size;
+        let size = settings.view_rect.zw;
+        let uv = (vec2f(pixel) + vec2f(0.5) - settings.view_rect.xy) / size;
         let scale = mix(vec2f(1.0), size / min(size.x, size.y), settings.vignette_roundness);
         rgb *= vignette_multiplier(uv, scale, settings.vignette_intensity, settings.vignette_smoothness);
     }
-    rgb = tone_map(rgb * multiplier, alpha);
-    return raster_precision(vec4f(clamp(rgb, vec3f(0.0), vec3f(settings.rgb_limit * alpha)), alpha));
+    let faded = settings.fade + vec4f(rgb, color.a) * (1.0 - settings.fade.a);
+    return raster_precision(faded);
 }
 
-fn output_color(color: vec4f) -> vec4f {
+fn composite(pixel: vec2i, scene: vec4f, multiplier: f32) -> vec4f {
+    let rgb = max(tone_map(scene.rgb * multiplier, scene.a), vec3f(0.0));
+    var color = raster_precision(vec4f(rgb, scene.a));
+    if settings.finish_camera != 0u {
+        color = finish_camera(pixel, color);
+    }
+    if settings.final_output != 0u {
+        return output_color(color, pixel);
+    }
+    return color;
+}
+
+fn hash_pixel(pixel: vec2u, salt: u32) -> f32 {
+    var bits = (pixel.x * 0x9e3779b9u) ^ (pixel.y * 0x85ebca6bu) ^ salt;
+    bits = (bits ^ (bits >> 16u)) * 0x7feb352du;
+    bits = (bits ^ (bits >> 15u)) * 0x846ca68bu;
+    return f32((bits ^ (bits >> 16u)) & 0x00ffffffu) / 16777216.0;
+}
+
+fn output_color(color: vec4f, pixel: vec2i) -> vec4f {
     let alpha = clamp(color.a, 0.0, 1.0);
-    let world = vec4f(clamp(color.rgb, vec3f(0.0), vec3f(settings.rgb_limit * alpha)), alpha);
-    // Both operands are linear and premultiplied. An sRGB target encodes the result on store.
-    return settings.fade + world * (1.0 - settings.fade.a);
+    let rgb = clamp(color.rgb, vec3f(0.0), vec3f(settings.rgb_limit * alpha));
+    if settings.dither != 0u {
+        let encoded = linear_to_srgb(rgb);
+        let noise = (hash_pixel(vec2u(pixel), 0x243f6a88u) + hash_pixel(vec2u(pixel), 0x85a308d3u) - 1.0) / 255.0;
+        let high = linear_to_srgb(vec3f(alpha));
+        let dithered = srgb_to_linear(clamp(encoded + noise, vec3f(0.0), high));
+        return vec4f(select(rgb, dithered, (rgb > vec3f(0.0)) & (rgb < vec3f(alpha))), alpha);
+    }
+    return vec4f(rgb, alpha);
 }
 
-@fragment
-fn fs_composite(@builtin(position) position: vec4f) -> @location(0) vec4f {
-    let pixel = world_pixel(position.xy);
-    return output_color(composite(pixel, scene_color(pixel), 1.0));
+fn cas_tap(pixel: vec2i, center: vec4f) -> vec3f {
+    let sample = scene_color(view_pixel(pixel));
+    // Keep the camera layer premultiplied and avoid creating fringes along coverage edges.
+    return select(center.rgb, sample.rgb, abs(sample.a - center.a) < 0.01);
+}
+
+fn sharpen_scene(pixel: vec2i) -> vec4f {
+    let center = scene_color(pixel);
+    if settings.sharpen_strength == 0.0 || center.a <= 0.0 {
+        return center;
+    }
+    let n = cas_tap(pixel + vec2i(0, -1), center);
+    let s = cas_tap(pixel + vec2i(0, 1), center);
+    let w = cas_tap(pixel + vec2i(-1, 0), center);
+    let e = cas_tap(pixel + vec2i(1, 0), center);
+    let nw = cas_tap(pixel + vec2i(-1, -1), center);
+    let ne = cas_tap(pixel + vec2i(1, -1), center);
+    let sw = cas_tap(pixel + vec2i(-1, 1), center);
+    let se = cas_tap(pixel + vec2i(1, 1), center);
+    let cross_min = min(center.rgb, min(min(n, s), min(w, e)));
+    let cross_max = max(center.rgb, max(max(n, s), max(w, e)));
+    let soft_min = cross_min + min(cross_min, min(min(nw, ne), min(sw, se)));
+    let soft_max = cross_max + max(cross_max, max(max(nw, ne), max(sw, se)));
+    // Normalize the contrast estimate by the neighborhood peak to retain HDR headroom.
+    let limit = max(soft_max, vec3f(2.0 * center.a));
+    let adaptation = sqrt(clamp(min(soft_min, limit - soft_max) / max(soft_max, vec3f(1e-5)), vec3f(0.0), vec3f(1.0)));
+    let weight = -settings.sharpen_strength * 0.2 * adaptation;
+    let rgb = (center.rgb + (n + s + w + e) * weight) / (1.0 + 4.0 * weight);
+    return vec4f(clamp(rgb, vec3f(0.0), vec3f(HALF_FLOAT_MAX * center.a)), center.a);
+}
+
+fn composite_pixel(position: vec2f) -> vec2i {
+    if settings.final_output != 0u {
+        return world_pixel(position);
+    }
+    return vec2i(position);
 }
 
 @fragment
 fn fs_composite_world(@builtin(position) position: vec4f) -> @location(0) vec4f {
-    let pixel = vec2i(position.xy);
-    return composite(pixel, scene_color(pixel), 1.0);
+    let pixel = composite_pixel(position.xy);
+    return composite(pixel, sharpen_scene(pixel), 1.0);
 }
 
 fn bloom_at(pixel: vec2i) -> vec3f {
@@ -181,8 +303,7 @@ fn bloom_at(pixel: vec2i) -> vec3f {
     return textureSampleLevel(bloom, linear_sampler, uv, 0.0).rgb;
 }
 
-fn bloom_scene(pixel: vec2i) -> vec4f {
-    let scene = scene_color(pixel);
+fn bloom_scene(pixel: vec2i, scene: vec4f) -> vec4f {
     let glow = clamp(bloom_at(pixel), vec3f(0.0), vec3f(HALF_FLOAT_MAX));
     // Glow adds light to covered pixels. Retain scene coverage for downstream composition.
     let rgb = scene.rgb + glow * (settings.bloom_intensity * scene.a);
@@ -193,7 +314,7 @@ fn bloom_scene(pixel: vec2i) -> vec4f {
 fn fs_bloom_hdr(@builtin(position) position: vec4f) -> @location(0) vec4f {
     // AfterBloom effects sample a materialized half-float raster. Fused composites can
     // keep the sum in f32 through exposure and tone mapping.
-    return raster_precision(bloom_scene(vec2i(position.xy)));
+    return raster_precision(bloom_scene(vec2i(position.xy), scene_color(vec2i(position.xy))));
 }
 
 @fragment
@@ -201,47 +322,40 @@ fn fs_passthrough(@builtin(position) position: vec4f) -> @location(0) vec4f {
     return textureLoad(source, vec2i(position.xy), 0);
 }
 
-@fragment
-fn fs_composite_bloom(@builtin(position) position: vec4f) -> @location(0) vec4f {
-    let pixel = world_pixel(position.xy);
-    return output_color(composite(pixel, bloom_scene(pixel), 1.0));
-}
 
 @fragment
 fn fs_composite_bloom_world(@builtin(position) position: vec4f) -> @location(0) vec4f {
-    let pixel = vec2i(position.xy);
-    return composite(pixel, bloom_scene(pixel), 1.0);
+    let pixel = composite_pixel(position.xy);
+    return composite(pixel, bloom_scene(pixel, sharpen_scene(pixel)), 1.0);
 }
 
 @fragment
 fn fs_output(@builtin(position) position: vec4f) -> @location(0) vec4f {
-    return output_color(textureLoad(source, world_pixel(position.xy), 0));
+    let pixel = world_pixel(position.xy);
+    return output_color(textureLoad(source, pixel, 0), pixel);
 }
 
 fn exposure_multiplier() -> f32 {
-    return textureLoad(exposure, vec2i(0), 0).r;
+    return textureLoad(exposure_or_velocity, vec2i(0), 0).r;
 }
 
-@fragment
-fn fs_exposure(@builtin(position) position: vec4f) -> @location(0) vec4f {
-    let pixel = world_pixel(position.xy);
-    return output_color(composite(pixel, scene_color(pixel), exposure_multiplier()));
-}
 
 @fragment
 fn fs_exposure_world(@builtin(position) position: vec4f) -> @location(0) vec4f {
-    let pixel = vec2i(position.xy);
-    return composite(pixel, scene_color(pixel), exposure_multiplier());
+    let pixel = composite_pixel(position.xy);
+    return composite(pixel, sharpen_scene(pixel), exposure_multiplier());
 }
 
-@fragment
-fn fs_exposure_bloom(@builtin(position) position: vec4f) -> @location(0) vec4f {
-    let pixel = world_pixel(position.xy);
-    return output_color(composite(pixel, bloom_scene(pixel), exposure_multiplier()));
-}
 
 @fragment
 fn fs_exposure_bloom_world(@builtin(position) position: vec4f) -> @location(0) vec4f {
-    let pixel = vec2i(position.xy);
-    return composite(pixel, bloom_scene(pixel), exposure_multiplier());
+    let pixel = composite_pixel(position.xy);
+    return composite(pixel, bloom_scene(pixel, sharpen_scene(pixel)), exposure_multiplier());
+}
+
+@fragment
+fn fs_finish_camera(@builtin(position) position: vec4f) -> @location(0) vec4f {
+    let pixel = composite_pixel(position.xy);
+    let color = finish_camera(pixel, scene_color(pixel));
+    return select(color, output_color(color, pixel), settings.final_output != 0u);
 }

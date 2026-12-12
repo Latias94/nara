@@ -31,9 +31,9 @@ mod native {
         prelude::*,
         render_core::{RENDER_PLUGIN_ID, RenderFramePacket, RenderFrameTarget, graph::PassId},
         render_wgpu::{
-            GpuContext, PostProcessSettings, RenderPass, RenderPassContext, RenderPassRegistry,
-            RenderPresentationHook, ScreenFadeSettings, TextureReadback, WgpuRenderError,
-            desktop::DesktopPresentation, wgpu,
+            GpuContext, RenderPass, RenderPassContext, RenderPassRegistry, RenderPresentationHook,
+            ScreenFadeSettings, TextureReadback, WgpuRenderError, desktop::DesktopPresentation,
+            wgpu,
         },
         ui::{UI_PLUGIN_ID, UiPlugin},
         window::{
@@ -100,6 +100,14 @@ mod native {
                 producer: image,
                 consumer: RenderTarget::PrimaryWindow,
             });
+            world.spawn((
+                Camera2d::default().with_target(RenderTarget::Image(image)),
+                Transform2d::default(),
+                ScreenFadeSettings {
+                    color: Color::rgb(0.0, 1.0, 0.0),
+                    alpha: 1.0,
+                },
+            ));
             world.init_non_send::<RenderPassRegistry>();
             world
                 .non_send_mut::<RenderPassRegistry>()
@@ -158,14 +166,6 @@ mod native {
                 deadline: Instant::now() + Duration::from_secs(15),
                 saw_rejected_frame: false,
                 completed,
-            })
-            .unwrap()
-            .insert_resource(PostProcessSettings {
-                screen_fade: Some(ScreenFadeSettings {
-                    color: Color::rgb(0.0, 1.0, 0.0),
-                    alpha: 1.0,
-                }),
-                ..Default::default()
             })
             .unwrap()
             .add_systems(First, feed_input.before(InputSet::ProjectInput))

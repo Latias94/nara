@@ -22,6 +22,7 @@ fn effects_order_around_bloom_and_composite_and_ping_pong_color() {
             pipeline: crate::ViewPipelineId::RENDER_3D,
             step: crate::gpu::ViewStepId::new("view_0"),
             keys_start: 0,
+            scene,
         },
         &[],
         &[],
@@ -39,7 +40,7 @@ fn effects_order_around_bloom_and_composite_and_ping_pong_color() {
         index,
         id: PassId(id),
         stage,
-        views: vec![None],
+        output: color,
         view_reads: Vec::new(),
         scratch: Vec::new(),
     })
@@ -50,14 +51,35 @@ fn effects_order_around_bloom_and_composite_and_ping_pong_color() {
     };
     effects[0].scratch.push(scratch);
     effects[1].scratch.push(scratch);
-    append_post_process(
-        &mut graph,
-        scene,
-        output,
+    let mut chain = PostChain {
+        graph: &mut graph,
         extent,
-        &[last],
-        Some((BloomMode::Classic, 2.0)),
+        view: None,
+        color: scene,
+        last: Some(last),
+    };
+    chain.camera(
+        CameraPostProcess {
+            bloom: Some(crate::gpu::BloomSettings {
+                mode: crate::gpu::BloomMode::Classic,
+                radius: 2.0,
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
         &effects,
+        None,
+        None,
+    );
+    chain.graph.add_pass(
+        PassId("nara.post.output"),
+        FrameNode::PostProcess {
+            step: PostProcessStep::Output,
+            view: None,
+        },
+        &[chain.color],
+        &[output],
+        chain.last.as_slice(),
     );
     let presented = graph.next_version(output);
     graph.add_pass(
@@ -109,16 +131,24 @@ fn conflicting_effect_adoption_keeps_both_registries() {
     let mut registered = RenderPassRegistry::default();
     let mut pending = RenderPassRegistry::default();
     registered
-        .register_post_process(id, BeforeToneMapping, crate::gpu::Fxaa::default())
+        .register_post_process(
+            id,
+            BeforeToneMapping,
+            crate::gpu::post_process::effects::Fxaa::default(),
+        )
         .unwrap();
     pending
-        .register_post_process(id, AfterToneMapping, crate::gpu::Fxaa::default())
+        .register_post_process(
+            id,
+            AfterToneMapping,
+            crate::gpu::post_process::effects::Fxaa::default(),
+        )
         .unwrap();
     assert!(
-        matches!(registered.adopt(&mut pending), Err(WgpuRenderError::Graph(crate::graph::GraphError::DuplicatePass(previous))) if previous == id)
+        matches!(registered.append(&mut pending), Err(WgpuRenderError::Graph(crate::graph::GraphError::DuplicatePass(previous))) if previous == id)
     );
     assert!(registered.remove_post_process(id).is_some());
-    registered.adopt(&mut pending).unwrap();
+    registered.append(&mut pending).unwrap();
     let (_, adopted, stage, _) = registered.post_processes().next().unwrap();
     assert_eq!((adopted, stage), (id, AfterToneMapping));
     assert_eq!(pending.post_processes().count(), 0);

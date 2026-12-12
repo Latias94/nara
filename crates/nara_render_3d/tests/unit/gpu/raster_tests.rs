@@ -28,7 +28,6 @@ use super::{DEPTH_FORMAT, MsaaSamples};
 #[ignore = "requires a native WGPU adapter"]
 fn prepass_matches_skinned_mask_coverage_and_resolves_ordered_transparency() {
     let mut world = World::new();
-    world.insert_resource(HdrSettings::default());
     add_quad(&mut world, 0.6, MaterialAlphaMode::Blend, Vec3::ONE);
     add_quad(&mut world, -0.2, MaterialAlphaMode::Blend, Vec3::Y);
     add_quad(
@@ -43,8 +42,12 @@ fn prepass_matches_skinned_mask_coverage_and_resolves_ordered_transparency() {
     let extent = Extent2d::new(32, 16).unwrap();
     let image = RenderImagePacket::new(RenderImage2d::allocate_handle().unwrap(), extent).unwrap();
     let target = RenderTarget::Image(image.image());
-    let camera = world.spawn(Camera3d::default()).id();
-    let prior_camera = world.spawn(Camera3d::default()).id();
+    let camera = world
+        .spawn((Camera3d::default(), HdrSettings::linear()))
+        .id();
+    let prior_camera = world
+        .spawn((Camera3d::default(), HdrSettings::linear()))
+        .id();
     let projection = Projection3d::Orthographic {
         viewport_height: 2.0,
         near: 0.1,
@@ -438,7 +441,6 @@ fn split_screen_x4_clear_viewport_preserves_quadrants_and_supplies_feature_snaps
     }
 
     let mut world = World::new();
-    world.insert_resource(HdrSettings::default());
     let extent = Extent2d::new(32, 32).unwrap();
     let image = RenderImagePacket::new(RenderImage2d::allocate_handle().unwrap(), extent).unwrap();
     let target = RenderTarget::Image(image.image());
@@ -487,10 +489,13 @@ fn split_screen_x4_clear_viewport_preserves_quadrants_and_supplies_feature_snaps
         let mut extracted = ExtractedViews::default();
         for (index, &(clear, _)) in quad_colors.iter().enumerate() {
             let camera = world
-                .spawn(Camera3d {
-                    msaa: samples,
-                    ..Default::default()
-                })
+                .spawn((
+                    Camera3d {
+                        msaa: samples,
+                        ..Default::default()
+                    },
+                    HdrSettings::linear(),
+                ))
                 .id();
             let viewport = NormalizedViewport::quadrant(index as u32)
                 .unwrap()
@@ -777,7 +782,6 @@ fn fs_main() -> @location(0) vec4f {
     }
 
     let mut world = World::new();
-    world.insert_resource(HdrSettings::default());
     let cube = Mesh3d(geometry::cuboid(Vec3::ONE).unwrap());
     let mat = StandardMaterial(Arc::new(
         Material3dAsset::new(Material3dDescriptor::default()).unwrap(),
@@ -798,7 +802,9 @@ fn fs_main() -> @location(0) vec4f {
             Transform3d::looking_at(Vec3::new(3.0, 6.0, 3.0), Vec3::ZERO, Vec3::Y).unwrap(),
         ),
     ));
-    let camera = world.spawn(Camera3d::default()).id();
+    let camera = world
+        .spawn((Camera3d::default(), HdrSettings::linear()))
+        .id();
     let extent = Extent2d::new(16, 16).unwrap();
     let image = RenderImagePacket::new(RenderImage2d::allocate_handle().unwrap(), extent).unwrap();
     let viewport = ViewportRect::from_extent(extent).unwrap();

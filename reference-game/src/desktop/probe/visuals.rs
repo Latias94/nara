@@ -5,7 +5,7 @@ use nara::{
     prelude::*,
     render_core::ExtractedViews,
     render_wgpu::{
-        PostProcessSettings, ScreenFadeSettings, WgpuNativeWorkStats, desktop::DesktopPresentation,
+        BloomSettings, ScreenFadeSettings, WgpuNativeWorkStats, desktop::DesktopPresentation,
     },
     render2d::{
         camera::CameraShake2dState,
@@ -195,7 +195,7 @@ pub(super) fn observe(
     (views, sprites, post): (
         Res<ExtractedViews>,
         Res<QueuedSpriteItems>,
-        Res<PostProcessSettings>,
+        Query<(Option<&BloomSettings>, Option<&ScreenFadeSettings>)>,
     ),
     (animations, tweens, shakes): (
         Query<(&AnimationPlayer, &Transform2d)>,
@@ -294,16 +294,18 @@ pub(super) fn observe(
     };
     let sector_two = view
         .filter(|_| campaign.sector == Sector::Two)
-        .map(|(_, view, mapping)| SectorTwoSample {
-            camera: view.camera_entity,
-            camera_center: mapping.clip_to_world(Vec2::ZERO),
-            tilemap_with_bloom_and_particles: tilemap.is_some()
-                && (tail || sparks)
-                && post
-                    .bloom
-                    .is_some_and(|bloom| bloom.intensity.is_finite() && bloom.intensity > 0.0),
-            fade: post.screen_fade,
-            merged_tiles,
+        .map(|(_, view, mapping)| {
+            let (bloom, fade) = post.get(view.camera_entity).unwrap_or_default();
+            SectorTwoSample {
+                camera: view.camera_entity,
+                camera_center: mapping.clip_to_world(Vec2::ZERO),
+                tilemap_with_bloom_and_particles: tilemap.is_some()
+                    && (tail || sparks)
+                    && bloom
+                        .is_some_and(|bloom| bloom.intensity.is_finite() && bloom.intensity > 0.0),
+                fade: fade.copied(),
+                merged_tiles,
+            }
         });
     evidence.pending = Some((
         time.frame(),

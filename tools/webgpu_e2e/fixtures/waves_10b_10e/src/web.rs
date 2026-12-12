@@ -5,25 +5,18 @@ use nara::{
     },
     ecs::{Local, Single, With, Without},
     prelude::*,
-    render_core::{
-        RenderFramePacket, ViewDimension, graph::PassId, shader::PostProcessShaderAsset,
-        view::CameraViewIdentity,
-    },
+    render_core::{RenderFramePacket, shader::PostProcessShaderAsset},
     render_data::gpu_particles3d::GpuParticleSpawnClock,
     render_wgpu::{
-        CustomPostProcess, PostProcessStage, PostProcessViewScope, RenderPassRegistry,
-        WgpuRenderError,
-        post_process::{BloomMode, HdrSettings, ToneMapping},
-        wgpu,
+        CustomPostProcess, PostProcessStage, RenderPassRegistry, WgpuRenderError, wgpu,
     },
     render3d::{
-        Gpu3dPass, RenderFeature3d, RenderFeature3dStage, RenderFeature3dView,
+        Gpu3dPass, RenderFeature3d,
     },
     world3d::Terrain3d,
 };
 
 pub(super) const CAMERA_CUT_FRAME: u32 = 30;
-pub(super) const AMBER_PASS: PassId = PassId("coast.amber");
 pub(super) const SUNLIT_HOURS: f32 = 16.1;
 const LIGHT_STEP_TICK: u32 = 65;
 const NIGHT_HOURS: f32 = 22.0;
@@ -73,48 +66,27 @@ pub async fn nara_segmented_start() -> Result<(), wasm_bindgen::JsValue> {
         let world = app.world_mut()?;
         nara::render3d::configure_pso_prewarm(world, manifest, &source)?;
         let (left, emitter) = crate::coast::populate(world)?;
-        let identity = world
-            .get_mut::<CameraViewIdentity<Camera3d>>(left)
-            .ok_or("missing camera identity")?;
-        let view = CameraViewIdentity::acquire(identity).ok_or("exhausted view identities")?;
         let shader = add_asset(
             world,
             PostProcessShaderAsset::from_wgsl(include_str!("amber.wgsl"))?,
         )?;
-        let mut registry = world.non_send_mut::<RenderPassRegistry>();
-        registry.register_post_process(
-            AMBER_PASS,
-            PostProcessStage::AfterBloom,
-            CustomPostProcess::new(shader)
-                .with_view_scope(PostProcessViewScope::Views(vec![view]))
-                // Admit the async browser pipeline before the baseline/grade comparison.
-                .with_target_filter(|packet| packet.frame_index() < 8 || grade_enabled()),
-        )?;
-        registry
+        world.entity_mut(left).insert(CustomPostProcess::new(shader, PostProcessStage::AfterBloom));
+        world.non_send_mut::<RenderPassRegistry>()
             .view_pass_mut::<Gpu3dPass>(nara::render_core::ViewPipelineId::RENDER_3D)
             .ok_or("missing 3D renderer")?
-            .register_feature(HistoryWitness { left, emitter },
-            );
-        app.insert_resource(HdrSettings {
-            tone_mapping: ToneMapping::AgX,
-        })?
-        .insert_resource(nara::render_wgpu::PostProcessSettings {
-            bloom: Some(nara::render_wgpu::BloomSettings {
-                mode: BloomMode::MipChain,
-                threshold: 0.8,
-                intensity: 0.19,
-                radius: 5.0,
-            }),
-            ..Default::default()
-        })?
-        .add_systems(Update, animate)?;
+            .register_feature(HistoryWitness { left, emitter });
+        app.add_systems(Update, animate)?;
         app.add_systems(Update, walk)?;
         crate::canvas::start(
             app,
             crate::canvas::Playback {
                 title: "Coastal WebGPU Qualification",
                 paired_frames: &[CAMERA_CUT_FRAME - 1, 49],
-                grade_pass: Some(AMBER_PASS),
+                grade: Some(crate::canvas::GradePlayback {
+                    camera: left,
+                    // Admit the asynchronous browser pipeline before capturing the comparison.
+                    enabled: |frame| frame < 8 || grade_enabled(),
+                }),
                 observe_frame: None,
             },
         )

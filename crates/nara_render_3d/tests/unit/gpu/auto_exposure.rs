@@ -122,11 +122,14 @@ fn camera_relative_sub_ulp_triangle_preserves_coverage_depth_and_lighting() {
     let camera = Camera3d::default();
     let mut render = |origin: Vec3, lateral: f32| {
         let mut world = World::new();
-        world.insert_resource(nara_render_core::gpu::post_process::HdrSettings::default());
         register_spatial_3d(&mut world);
         let camera_position = origin + Vec3::X * lateral;
         let camera_entity = world
-            .spawn((camera, Transform3d::from_translation(camera_position)))
+            .spawn((
+                nara_render_core::gpu::post_process::HdrSettings::linear(),
+                camera,
+                Transform3d::from_translation(camera_position),
+            ))
             .id();
         for (depth, color) in [
             (0.25, Color::rgb(0.65, 0.015, 0.005)),

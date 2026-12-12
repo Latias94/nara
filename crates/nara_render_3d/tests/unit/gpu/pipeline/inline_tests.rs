@@ -114,7 +114,7 @@ fn reflectance_replay_validates_every_stock_fallback_and_custom_tier() {
             let (prefix, source) = ReplayShader::append_source(
                 base,
                 "nara_surface_",
-                nara_post_process_3d::REFLECTANCE_REPLAY.source(tier),
+                nara_post_process_3d::reflectance_replay(tier),
             );
             let module = parse_wgsl(&source).unwrap_or_else(|error| panic!("{tier:?}: {error}"));
             validate_wgsl(&module, &source).unwrap_or_else(|error| panic!("{tier:?}: {error}"));

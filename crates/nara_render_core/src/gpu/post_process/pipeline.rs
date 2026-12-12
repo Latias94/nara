@@ -249,6 +249,10 @@ impl<K: Clone + Eq + Hash, V> BindingCache<K, V> {
         self.0.clear();
     }
 
+    pub(super) fn retain(&mut self, mut keep: impl FnMut(&K) -> bool) {
+        self.0.retain(|key, _| keep(key));
+    }
+
     pub fn prune(&mut self, frame: u64) {
         // Bind groups keep resources alive. Release working sets that the pool may have evicted.
         self.0

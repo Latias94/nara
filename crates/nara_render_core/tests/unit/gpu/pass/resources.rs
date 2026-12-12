@@ -263,8 +263,13 @@ fn persistent_textures_flip_only_on_submission_and_reclaim_inactive_views() {
             .unwrap();
         assert!(!invalidated.history_valid);
         assert!(invalidated.prev.is_none());
-        assert_ne!(invalidated.current, &first_view);
-        assert_ne!(invalidated.current, &second_view);
+        if reset {
+            assert_eq!(invalidated.current, &first_view);
+            assert_eq!(work.created_texture_calls, allocations);
+        } else {
+            assert_ne!(invalidated.current, &first_view);
+            assert_ne!(invalidated.current, &second_view);
+        }
         finish(&mut resources, false);
     }
     let restored = resources

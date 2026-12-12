@@ -1,4 +1,4 @@
-import package::pbr::bindings::{ScalarSource, layer_scalars};
+import package::pbr::bindings::{ScalarSource, layer_scalars, view};
 
 // Address the original mip before translating to the linear atlas. Filter footprints
 // can cross a source edge without reading texels from another source or mip.
@@ -77,7 +77,7 @@ fn sample_layer_scalar(source: ScalarSource, uv: vec2f, gradient_x: vec2f, gradi
     let major = max(dx, dy);
     let minor = max(min(dx, dy), 1.0);
     let taps = min(source.anisotropy, max(1u, u32(ceil(major / minor))));
-    let lod = log2(max(major / f32(taps), 1e-6));
+    let lod = log2(max(major / f32(taps), 1e-6)) + view.environment.w;
     let axis = select(gradient_y, gradient_x, dx >= dy);
     var sum = 0.0;
     for (var tap = 0u; tap < taps; tap += 1u) {

@@ -38,8 +38,9 @@ pub mod prelude {
     #[cfg(feature = "wgpu")]
     pub use crate::gpu::post_process::{
         BloomMode, BloomSettings, ColorGradingLut, ColorGradingSettings, CustomPostProcess,
-        FxaaSettings, HdrSettings, LutDomain, PostProcessSettings, ScreenFadeSettings,
-        SelectionOutline, ToneMapping, VignetteSettings,
+        FullscreenMaterial, FullscreenMaterialAppExt, FullscreenShader, FxaaSettings, HdrSettings,
+        LutDomain, PostProcessSettings, PostProcessStage, ScreenFadeSettings, SelectionOutline,
+        ToneMapping, VignetteSettings,
     };
     #[cfg(feature = "runtime")]
     pub use crate::{ClearColor, RenderPlugin, WorldPointer};
@@ -72,6 +73,8 @@ pub use frame::{
     RenderPresentationStamp, RenderTargetDependency, build_image_render_frame_packet,
     build_render_frame_packet, build_render_frame_packet_with_world_canvas,
 };
+#[cfg(feature = "wgpu")]
+pub use gpu::{FullscreenMaterial, FullscreenMaterialAppExt, FullscreenShader};
 pub use nara_core::{Color, RenderLayerMask};
 pub use prepare::{
     RenderResourceContentHash, RenderResourceKey, RenderResourceKind, RenderResourceSnapshot,

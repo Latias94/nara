@@ -756,7 +756,6 @@ mod gpu {
     }
 
     fn populate_scene(world: &mut World) {
-        world.insert_resource(HdrSettings::linear());
         world.init_resource::<VirtualTime>();
         world.spawn((
             AmbientLight {
@@ -879,7 +878,9 @@ mod gpu {
         let landscape = world
             .spawn((terrain, grass, transform, world_from_local))
             .id();
-        let camera = world.spawn(Camera3d::default()).id();
+        let camera = world
+            .spawn((Camera3d::default(), HdrSettings::linear()))
+            .id();
         let image = capture.image();
         let viewport = ViewportRect::from_extent(capture.extent).unwrap();
         let view = view(
@@ -992,8 +993,12 @@ mod gpu {
         let red_layer = RenderLayers::layer(1);
         world.spawn((original, green_layer));
         world.spawn((red_grass, red_layer));
-        let green_camera = world.spawn((Camera3d::default(), green_layer)).id();
-        let red_camera = world.spawn((Camera3d::default(), red_layer)).id();
+        let green_camera = world
+            .spawn((HdrSettings::linear(), Camera3d::default(), green_layer))
+            .id();
+        let red_camera = world
+            .spawn((HdrSettings::linear(), Camera3d::default(), red_layer))
+            .id();
         let split = capture.image();
         let other = capture.image();
         let mut views = [
@@ -1079,6 +1084,7 @@ mod gpu {
         let ground = world.spawn((terrain.clone(), grass)).id();
         let camera = world
             .spawn((
+                HdrSettings::linear(),
                 Camera3d::default(),
                 GlobalTransform3d::from_transform(Transform3d::from_translation(Vec3::new(
                     1.25, 24.0, 5.25,
@@ -1138,7 +1144,9 @@ mod gpu {
         grass.spacing = 0.15;
         grass.blade_width = 0.13;
         let field = world.spawn(grass).id();
-        let camera = world.spawn(Camera3d::default()).id();
+        let camera = world
+            .spawn((Camera3d::default(), HdrSettings::linear()))
+            .id();
         let image = capture.image();
         let other = capture.image();
         let viewport = ViewportRect::from_extent(capture.extent).unwrap();
@@ -1200,7 +1208,9 @@ mod gpu {
         grass.blade_height_min = 0.055;
         grass.blade_height_max = 0.10;
         let field = world.spawn(grass).id();
-        let camera = world.spawn(Camera3d::default()).id();
+        let camera = world
+            .spawn((Camera3d::default(), HdrSettings::linear()))
+            .id();
         let image = capture.image();
         let viewport = ViewportRect::from_extent(capture.extent).unwrap();
         let counts = [0.0, 42_000.0].map(|x| {
@@ -1250,7 +1260,9 @@ mod gpu {
         let mut grass = FoliageField3d::new(field);
         grass.max_blades = 4_096;
         let field = world.spawn(grass).id();
-        let camera = world.spawn(Camera3d::default()).id();
+        let camera = world
+            .spawn((Camera3d::default(), HdrSettings::linear()))
+            .id();
         let image = capture.image();
         let view = view(
             image,
@@ -1298,7 +1310,9 @@ mod gpu {
         let mut grass = FoliageField3d::new(field);
         grass.max_blades = 1024;
         world.spawn(grass);
-        let camera = world.spawn(Camera3d::default()).id();
+        let camera = world
+            .spawn((Camera3d::default(), HdrSettings::linear()))
+            .id();
         let image = capture.image();
         let view = view(
             image,
@@ -1362,10 +1376,13 @@ mod gpu {
             .spawn((canopy_mesh, tree.canopy_material.clone()))
             .id();
         let camera = world
-            .spawn(Camera3d {
-                msaa: MsaaSamples::X4,
-                ..Default::default()
-            })
+            .spawn((
+                Camera3d {
+                    msaa: MsaaSamples::X4,
+                    ..Default::default()
+                },
+                HdrSettings::linear(),
+            ))
             .id();
         let image = capture.image();
         let viewport = ViewportRect::from_extent(capture.extent).unwrap();
@@ -1433,7 +1450,9 @@ mod gpu {
             let pose = GlobalTransform3d::from_transform(Transform3d::from_xyz(x, 0.0, 0.0));
             world.spawn((grass.clone(), pose)).id()
         });
-        let camera = world.spawn(Camera3d::default()).id();
+        let camera = world
+            .spawn((Camera3d::default(), HdrSettings::linear()))
+            .id();
         let image = capture.image();
         let view = view(
             image,
@@ -1550,7 +1569,9 @@ mod gpu {
             .unwrap();
         let world = app.world_mut().unwrap();
         populate_scene(world);
-        let camera = world.spawn(Camera3d::default()).id();
+        let camera = world
+            .spawn((Camera3d::default(), HdrSettings::linear()))
+            .id();
         let product =
             AssetProductRef::primary("0193f990-1111-7000-8000-000000000001".parse().unwrap());
         let handle = world
@@ -1690,6 +1711,7 @@ mod gpu {
         let focus = Vec3::new(0.0, 1.45, 0.0);
         let camera = world
             .spawn((
+                HdrSettings::linear(),
                 Camera3d::default(),
                 Transform3d::looking_at(eye, focus, Vec3::Y).unwrap(),
             ))
@@ -1889,7 +1911,9 @@ mod gpu {
         let mut grass = FoliageField3d::new(field);
         grass.wind_strength = 0.0;
         world.spawn(grass);
-        let camera = world.spawn(Camera3d::default()).id();
+        let camera = world
+            .spawn((Camera3d::default(), HdrSettings::linear()))
+            .id();
         let image = clear.image();
         let view = view(
             image,
@@ -1936,7 +1960,6 @@ mod gpu {
     fn procedural_tree_instances_sway_with_matching_cascade_shadows() {
         let mut capture = Capture::new(640, 400);
         let mut world = World::new();
-        world.insert_resource(HdrSettings::linear());
         world.insert_resource(VirtualTime::default());
         world.spawn(AmbientLight {
             color: Color::WHITE,
@@ -2027,7 +2050,9 @@ mod gpu {
             )),
             NotShadowCaster,
         ));
-        let camera = world.spawn(Camera3d::default()).id();
+        let camera = world
+            .spawn((Camera3d::default(), HdrSettings::linear()))
+            .id();
         let image = capture.image();
         let view = view(
             image,

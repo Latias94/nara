@@ -310,7 +310,6 @@ mod gpu_tests {
             .unwrap();
 
         let mut world = World::new();
-        world.insert_resource(HdrSettings::default());
 
         // 2-layer HDR atlas: layer 0 has red left half + green right half; layer 1 is pure blue.
         let extent_atlas = ImageExtent::new(4, 2);
@@ -396,7 +395,9 @@ mod gpu_tests {
             GlobalTransform3d::IDENTITY,
         ));
         let env = EnvironmentMap::equirectangular(2, 1, vec![[0.6, 0.6, 0.6]; 2]).unwrap();
-        let camera = world.spawn((Camera3d::default(), env)).id();
+        let camera = world
+            .spawn((HdrSettings::linear(), Camera3d::default(), env))
+            .id();
 
         let extent = Extent2d::new(96, 32).unwrap();
         let image =

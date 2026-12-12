@@ -1,11 +1,10 @@
-use nara_app::App;
-use nara_asset::AssetPlugin;
+use nara_asset::{Assets, allocate_anonymous_handle};
 use nara_core::{Mat4, Vec2, Vec3, Vec4};
 use nara_render_core::{
     RenderFrameSourceGeneration, ViewMapping3d, build_image_render_frame_packet,
     gpu::{
-        PostProcessPass, PostProcessStage, PostProcessViewScope, ViewFrameContext3d,
-        ViewTemporalContext, begin_color_pass, begin_raster_pass, depth_attachment,
+        PostProcessStage, ViewFrameContext3d, ViewTemporalContext, begin_color_pass,
+        begin_raster_pass, depth_attachment,
         post_process::{DEPTH_LABEL, NORMAL_LABEL},
     },
     prelude::CustomPostProcess,
@@ -14,7 +13,7 @@ use nara_render_core::{
 
 use super::*;
 
-const EFFECT: PassId = PassId("test.post_process_scene");
+const EFFECT: PassId = CustomPostProcess::pass_id(PostProcessStage::AfterView);
 
 fn scene_shader() -> PostProcessShaderAsset {
     PostProcessShaderAsset::from_wesl(WeslSource::new(
@@ -113,6 +112,8 @@ impl RenderViewPass for SceneAttachments {
                     inv_view_proj: Mat4::from_translation(Vec3::Z * 0.125),
                     projection: Mat4::IDENTITY,
                     jitter_pixels: Vec2::ZERO,
+                    previous_jitter_pixels: Vec2::ZERO,
+                    view_to_prev_clip: Mat4::IDENTITY,
                     camera_position: Vec3::X * offset,
                     viewport: view.viewport,
                     attachment_extent: target.extent,
@@ -170,21 +171,19 @@ impl RenderViewPass for SceneAttachments {
 #[ignore = "requires a native Vulkan WGPU adapter"]
 fn custom_post_process_binds_3d_depth_normals_and_distinct_view_uniforms() {
     let mut renderer = vulkan_renderer();
-    let mut app = App::new();
-    app.add_plugins(AssetPlugin).unwrap();
-    let world = app.world_mut().unwrap();
-    world.insert_resource(HdrSettings::linear());
-    let effect = CustomPostProcess::from_shader(world, scene_shader()).unwrap();
+    let mut world = World::new();
+    let shader = allocate_anonymous_handle().unwrap();
+    world
+        .get_resource_or_init::<Assets<PostProcessShaderAsset>>()
+        .insert(shader, scene_shader());
     let extent = Extent2d::new(48, 16).unwrap();
     let image = RenderImagePacket::new(RenderImage2d::allocate_handle().unwrap(), extent).unwrap();
     let source = RenderFrameSourceGeneration::try_acquire().unwrap();
     let mut views = ExtractedViews::default();
-    let mut ids = Vec::new();
     for index in 0..3 {
         let id = RenderViewId::try_acquire().unwrap();
         let viewport = ViewportRect::new(index * 16, 0, 16, 16).unwrap();
         let mapping = if index < 2 {
-            ids.push(id);
             ViewMapping3d::new(Mat4::IDENTITY).unwrap().into()
         } else {
             ViewMapping2d::orthographic(Mat3::IDENTITY, 2.0, viewport)
@@ -193,7 +192,12 @@ fn custom_post_process_binds_3d_depth_normals_and_distinct_view_uniforms() {
         };
         views.push(ExtractedView {
             id,
-            camera_entity: Entity::PLACEHOLDER,
+            camera_entity: world
+                .spawn((
+                    HdrSettings::linear(),
+                    CustomPostProcess::new(shader, PostProcessStage::AfterView),
+                ))
+                .id(),
             target: RenderTarget::Image(image.image()),
             order: index as i32,
             viewport,
@@ -204,10 +208,6 @@ fn custom_post_process_binds_3d_depth_normals_and_distinct_view_uniforms() {
     let packet = build_image_render_frame_packet(source, 1, &views, image)
         .unwrap()
         .unwrap();
-    assert_eq!(
-        effect.view_scope(world, &packet),
-        PostProcessViewScope::Views(ids)
-    );
     let passes = renderer.passes_mut();
     passes
         .register_view_pass(
@@ -215,11 +215,8 @@ fn custom_post_process_binds_3d_depth_normals_and_distinct_view_uniforms() {
             SceneAttachments,
         )
         .unwrap();
-    passes
-        .register_post_process(EFFECT, PostProcessStage::AfterView, effect)
-        .unwrap();
     let (output, report) = renderer
-        .render_to_image(world, &RenderInput::capture(world, packet))
+        .render_to_image(&world, &RenderInput::capture(&world, packet))
         .unwrap();
     assert!(
         report

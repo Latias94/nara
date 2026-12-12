@@ -3,9 +3,9 @@ use std::error::Error;
 use nara::{
     asset::web::{wasm_bindgen, wasm_bindgen_futures},
     prelude::*,
-    render_core::{ExtractedViews, RenderFrameBuilder, RenderFrameTarget, graph::PassId},
+    render_core::{ExtractedViews, RenderFrameBuilder, RenderFrameTarget},
     render_wgpu::{
-        GpuContext, GpuDeviceRequirements, GpuSubmission, GpuWorkStatus, RenderReport,
+        CustomPostProcess, GpuContext, GpuDeviceRequirements, GpuSubmission, GpuWorkStatus, RenderReport,
         RenderTargetView, Renderer, wgpu,
     },
     window::PrimaryWindowId,
@@ -54,8 +54,13 @@ type FrameObserver = fn(&World, &RenderReport, RenderFrameTarget) -> Result<(), 
 pub(super) struct Playback {
     pub title: &'static str,
     pub paired_frames: &'static [u32],
-    pub grade_pass: Option<PassId>,
+    pub grade: Option<GradePlayback>,
     pub observe_frame: Option<FrameObserver>,
+}
+
+pub(super) struct GradePlayback {
+    pub camera: Entity,
+    pub enabled: fn(u32) -> bool,
 }
 
 pub(super) async fn start(mut app: App, playback: Playback) -> Result<(), Box<dyn Error>> {
@@ -177,6 +182,23 @@ impl CanvasHost {
         if !simulation_frozen() {
             self.runtime.drive(FixedTime::DEFAULT_TIMESTEP)?;
         }
+        let grade_pass = if let Some(grade) = &self.playback.grade {
+            let operation = self.runtime.with_driver_scope(|scope| {
+                scope.with_world_mut(|world| {
+                    let mut effect = world
+                        .get_mut::<CustomPostProcess>(grade.camera)
+                        .ok_or("missing camera grade")?;
+                    effect.enabled = (grade.enabled)(frame);
+                    Ok::<_, Box<dyn Error>>(CustomPostProcess::pass_id(effect.stage))
+                })
+            })?;
+            if let Some(fault) = operation.post_operation_fault {
+                return Err(AppRunError::managed_runtime_fault(&fault).into());
+            }
+            Some(operation.output?)
+        } else {
+            None
+        };
         let world = self.runtime.world();
         let tick = world.resource::<FixedTime>().tick();
         let virtual_frame = world.resource::<VirtualTime>().frame;
@@ -238,9 +260,7 @@ impl CanvasHost {
             virtual_frame,
             stamp.get(),
             output.report.ticket.ticket().serial,
-            self.playback
-                .grade_pass
-                .is_some_and(|grade| output.report.pass_ids(target).contains(&grade)),
+            grade_pass.is_some_and(|grade| output.report.pass_ids(target).contains(&grade)),
         );
         Ok(output.report.ticket)
     }

@@ -31,7 +31,7 @@ use super::{
     clusters::ClusterView,
     fog::ViewFog,
     ibl::{AtmosphericEnvironment, IblCache, IblSource},
-    instances::InstanceTable,
+    instances::{InstanceTable, pack_outline_color},
     lighting::{SceneLights, ViewLights},
     lod::LodViews,
     reflections::{Environments, IrradianceExtractor, IrradianceProbe, Probe, ReflectionExtractor},
@@ -65,7 +65,7 @@ pub(super) struct ViewData {
     sky_ground: [f32; 4],
     pub(super) fog: ViewFog,
     pub(super) cluster: ClusterView,
-    // Camera reflection slot index, probe cluster word offset, camera shading mode, reserved.
+    // Camera reflection slot index, probe cluster word offset, camera shading mode, outline RGBA8.
     pub(super) reflection_view: [u32; 4],
     environment: [f32; 4],
     scene_color_bounds: [f32; 4],
@@ -159,6 +159,8 @@ pub(super) struct ViewSettings {
     pub(super) jitter: Option<crate::TemporalJitter3d>,
     pub(super) motion_vectors: bool,
     pub(super) ssr: bool,
+    pub(super) outline: crate::OutlineSettings3d,
+    pub(super) taa: bool,
     pub(super) auto_exposure: Option<crate::AutoExposure3d>,
     fog: Option<Fog3d>,
     exposure: f32,
@@ -265,14 +267,10 @@ impl Scene {
             let shading = camera.map_or(CameraShading3d::Lit, |camera| camera.shading);
             let background = Background::capture(world, view.camera_entity);
             let effects = frame.post_process_mode() == nara_render_core::PostProcessMode::Inherit;
-            let taa = effects
-                && world
-                    .get::<crate::TaaSettings>(view.camera_entity)
-                    .is_some();
-            let motion_blur = effects
-                && world
-                    .get::<crate::MotionBlurSettings>(view.camera_entity)
-                    .is_some();
+            let motion_vectors = world
+                .get::<crate::MotionVectors3d>(view.camera_entity)
+                .is_some_and(|motion| motion.enabled);
+            let taa = crate::motion::taa_active(world, frame, view);
             self.target.view_order.push(view.id);
             self.target.views.insert(
                 view.id,
@@ -305,12 +303,13 @@ impl Scene {
                     lighting_cut: world
                         .get::<crate::CameraLightingCut3d>(view.camera_entity)
                         .map(|cut| cut.revision()),
-                    jitter: crate::TemporalJitter3d::for_view(world, frame, view),
-                    motion_vectors: taa
-                        || motion_blur
-                        || camera
-                            .and(world.get::<crate::MotionVectors3d>(view.camera_entity))
-                            .is_some_and(|motion| motion.enabled),
+                    jitter: crate::jitter_for_view(world, frame, view),
+                    motion_vectors,
+                    taa,
+                    outline: world
+                        .get::<crate::OutlineSettings3d>(view.camera_entity)
+                        .copied()
+                        .unwrap_or_default(),
                     ssr: effects
                         && shading == CameraShading3d::Lit
                         && world
@@ -367,11 +366,7 @@ impl Scene {
             let outlined = self
                 .outlined
                 .get_or_insert_with(|| capture_outlines(world, self.outline_markers.iter(world)));
-            let settings = world
-                .get_resource::<crate::OutlineSettings3d>()
-                .copied()
-                .unwrap_or_default();
-            self.instances.set_outline_colors(outlined, settings.color);
+            self.instances.set_outline_colors(outlined);
             self.target.has_outlines = !outlined.is_empty()
                 && self
                     .instances
@@ -547,7 +542,7 @@ impl Scene {
                 0,
                 0,
                 settings.map_or(CameraShading3d::Lit, |view| view.shading) as u32,
-                0,
+                settings.map_or(0, |view| pack_outline_color(view.outline.color)),
             ],
             ..ViewData::zeroed()
         };
@@ -578,6 +573,12 @@ impl Scene {
             }
             None => {}
         }
+        // The fourth environment lane carries the PBR mip LOD bias in stops.
+        data.environment[3] = if settings.is_some_and(|view| view.taa) {
+            -0.5
+        } else {
+            0.0
+        };
         data
     }
 }

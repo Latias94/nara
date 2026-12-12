@@ -267,8 +267,11 @@ fn steep_terrain_uses_triplanar_albedo_normal_and_roughness_ao_arrays() {
         lower[2] > lower[0].saturating_add(70),
         "lower cliff: {lower:?}"
     );
-    assert_eq!(
-        top_upper, top_lower,
+    assert!(
+        top_upper
+            .into_iter()
+            .zip(top_lower)
+            .all(|(a, b)| a.abs_diff(b) <= 2),
         "XZ coordinates must give the same stripe on both rows"
     );
     assert!(

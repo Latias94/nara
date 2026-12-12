@@ -38,7 +38,6 @@ const SAMPLE_MODES: [MsaaSamples; 2] = [MsaaSamples::Off, MsaaSamples::X4];
 #[ignore = "requires a native WGPU adapter"]
 fn shading_overrides_lighting_fog_and_decals_per_camera() {
     let mut world = World::new();
-    world.insert_resource(HdrSettings::default());
     let normal = material_texel(&mut world, 1, [230, 128, 204, 255]);
     let occlusion = material_texel(&mut world, 2, [64, 255, 255, 255]);
     let base = Vec3::new(0.8, 0.2, 0.04);
@@ -104,8 +103,12 @@ fn shading_overrides_lighting_fog_and_decals_per_camera() {
         },
         ..Default::default()
     };
-    let left_camera = world.spawn((Camera3d::default(), camera_fog)).id();
-    let right_camera = world.spawn((Camera3d::default(), camera_fog)).id();
+    let left_camera = world
+        .spawn((HdrSettings::linear(), Camera3d::default(), camera_fog))
+        .id();
+    let right_camera = world
+        .spawn((HdrSettings::linear(), Camera3d::default(), camera_fog))
+        .id();
     propagate_scene(&mut world);
 
     let mut probe = Probe::new(Extent2d::new(232, 128).unwrap());
@@ -253,7 +256,6 @@ fn shading_overrides_lighting_fog_and_decals_per_camera() {
 #[ignore = "requires a native WGPU adapter"]
 fn wireframe_draws_deformed_edges_and_preserves_outline_and_view_depth() {
     let mut world = World::new();
-    world.insert_resource(HdrSettings::default());
     let corners = [(-1.8, -1.4), (1.8, -1.4), (1.8, 1.4), (-1.8, 1.4)];
     let deformed = MeshAsset::new(
         corners.map(|(x, y)| Vec3::new(x - 5.0, y, 0.0)).to_vec(),
@@ -309,10 +311,13 @@ fn wireframe_draws_deformed_edges_and_preserves_outline_and_view_depth() {
     world.spawn(points.clone());
     world.spawn((points, Transform3d::from_translation(point_offset)));
     let camera = world
-        .spawn(Camera3d {
-            shading: CameraShading3d::Wireframe,
-            ..Default::default()
-        })
+        .spawn((
+            Camera3d {
+                shading: CameraShading3d::Wireframe,
+                ..Default::default()
+            },
+            HdrSettings::linear(),
+        ))
         .id();
     propagate_scene(&mut world);
 
@@ -409,7 +414,6 @@ fn wireframe_draws_deformed_edges_and_preserves_outline_and_view_depth() {
 #[ignore = "requires a native WGPU adapter"]
 fn wireframe_renders_sloped_triangles_without_depth_fighting() {
     let mut world = World::new();
-    world.insert_resource(HdrSettings::default());
     let rotation = Quat::from_rotation_x(0.85) * Quat::from_rotation_y(0.65);
     let transform = Transform3d {
         rotation,
@@ -420,10 +424,13 @@ fn wireframe_renders_sloped_triangles_without_depth_fighting() {
         transform,
     ));
     let camera = world
-        .spawn(Camera3d {
-            shading: CameraShading3d::Wireframe,
-            ..Default::default()
-        })
+        .spawn((
+            Camera3d {
+                shading: CameraShading3d::Wireframe,
+                ..Default::default()
+            },
+            HdrSettings::linear(),
+        ))
         .id();
     propagate_scene(&mut world);
 

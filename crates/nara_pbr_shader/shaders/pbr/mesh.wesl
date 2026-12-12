@@ -381,7 +381,8 @@ fn fs_wireframe() -> @location(0) vec4f {
 }
 
 fn outline_color(input: Varyings, coverage: f32) -> vec4f {
-    let color = unpack4x8unorm(draws[input.draw_index].outline_color);
+    let packed = draws[input.draw_index].outline_color;
+    let color = unpack4x8unorm(select(packed, view.reflection_view.w, packed == 1u));
     let opacity = color.a * coverage;
     return vec4f(color.rgb * opacity, opacity);
 }

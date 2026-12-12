@@ -1,13 +1,16 @@
 use super::*;
 use crate::{
     Extent2d, ExtractedViews, RenderFrameTarget, RenderImage2d, RenderImagePacket, RenderTarget,
-    RenderTargetDependency, gpu::post_process::BloomMode,
+    RenderTargetDependency,
+    gpu::post_process::{BloomMode, HdrSettings, ToneMapping},
 };
 
 #[test]
-fn render_input_defaults_hdr_by_target_and_honors_a_world_override() {
+fn render_input_defaults_hdr_by_view_dimension_and_preserves_camera_overrides() {
     let extent = Extent2d::new(4, 4).unwrap();
-    let two_d = window_packet(extent, None, Color::BLACK);
+    let mut world = World::new();
+    let camera = world.spawn_empty().id();
+    let two_d = window_camera_packet(extent, None, Color::BLACK, camera);
     let image = RenderImagePacket::new(RenderImage2d::allocate_handle().unwrap(), extent).unwrap();
     let mut views = ExtractedViews::default();
     views.push(crate::ExtractedView {
@@ -25,17 +28,25 @@ fn render_input_defaults_hdr_by_target_and_honors_a_world_override() {
     )
     .unwrap()
     .unwrap();
-    let mut world = World::new();
-    assert!(RenderInput::capture(&world, two_d.clone()).hdr.is_none());
     assert_eq!(
-        RenderInput::capture(&world, three_d.clone()).hdr(),
-        Some(HdrSettings::agx())
+        RenderInput::capture(&world, two_d.clone())
+            .camera_post_process(0)
+            .tone_mapping,
+        ToneMapping::None
     );
-    world.insert_resource(HdrSettings::aces());
+    assert_eq!(
+        RenderInput::capture(&world, three_d.clone())
+            .camera_post_process(0)
+            .tone_mapping,
+        ToneMapping::AgX
+    );
+    world.entity_mut(camera).insert(HdrSettings::aces());
     for packet in [two_d, three_d] {
         assert_eq!(
-            RenderInput::capture(&world, packet).hdr(),
-            Some(HdrSettings::aces())
+            RenderInput::capture(&world, packet)
+                .camera_post_process(0)
+                .tone_mapping,
+            ToneMapping::Aces
         );
     }
 }
@@ -123,10 +134,11 @@ fn gpu() -> Renderer {
     )
 }
 
-fn window_packet(
+fn window_camera_packet(
     extent: Extent2d,
     canvas: Option<crate::WorldCanvas>,
     clear: Color,
+    camera_entity: nara_ecs::Entity,
 ) -> RenderFramePacket {
     let window = Window::new(
         "test target",
@@ -137,7 +149,7 @@ fn window_packet(
     let mut views = ExtractedViews::default();
     views.push(crate::ExtractedView {
         id: crate::RenderViewId::try_acquire().unwrap(),
-        camera_entity: nara_ecs::Entity::PLACEHOLDER,
+        camera_entity,
         target: RenderTarget::Window(window.id),
         order: 0,
         viewport,
@@ -369,19 +381,18 @@ fn offscreen_bloom_pool_reuses_separate_4k_and_5k_working_sets() {
     let sample_extent = Extent2d::new(1, 1).unwrap();
     for (width, height, frames) in [(3840, 2160, 2), (5120, 2880, 1)] {
         let extent = Extent2d::new(width, height).unwrap();
-        let packet = window_packet(extent, None, Color::rgb(0.5, 0.0, 0.0));
         let image =
             RenderImagePacket::new(RenderImage2d::allocate_handle().unwrap(), extent).unwrap();
         let mut world = World::new();
-        world.insert_resource(PostProcessSettings {
-            bloom: Some(BloomSettings {
+        let camera = world
+            .spawn(BloomSettings {
                 mode: BloomMode::Classic,
                 threshold: 0.25,
                 intensity: 1.0,
                 radius: 8.0,
-            }),
-            ..Default::default()
-        });
+            })
+            .id();
+        let packet = window_camera_packet(extent, None, Color::rgb(0.5, 0.0, 0.0), camera);
         let input = RenderInput::capture(&world, packet.with_image_target(image).unwrap());
         let mut renderer = Renderer::new(context.clone());
 

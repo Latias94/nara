@@ -33,9 +33,15 @@ fn selection_outline_requires_an_explicit_mask_dependency_per_target() {
     let window_readback = ImageReadback::new(&gpu, extent);
     let mut world = scene_world();
     let mask_position = Vec3::X * 20.0;
-    let mask_camera = world.spawn(Camera3d::default()).id();
-    let secondary_camera = world.spawn(Camera3d::default()).id();
-    let primary_camera = world.spawn(Camera3d::default()).id();
+    let mask_camera = world
+        .spawn((Camera3d::default(), HdrSettings::linear()))
+        .id();
+    let secondary_camera = world
+        .spawn((Camera3d::default(), HdrSettings::linear()))
+        .id();
+    let primary_camera = world
+        .spawn((Camera3d::default(), HdrSettings::linear()))
+        .id();
     let mask_view = full_view(mask, mask_camera, Mat4::from_translation(mask_position));
     let primary_view = ExtractedView {
         id: RenderViewId::try_acquire().unwrap(),
@@ -139,7 +145,9 @@ fn after_opaque_depth_occludes_visible_outlines() {
     world
         .entity_mut(mesh)
         .insert(Outline3d::VISIBLE.with_color(Color::rgb(0.0, 1.0, 0.0)));
-    let camera = world.spawn(Camera3d::default()).id();
+    let camera = world
+        .spawn((Camera3d::default(), HdrSettings::linear()))
+        .id();
     propagate_scene(&mut world);
     let input = RenderInput::capture(
         &world,
@@ -204,7 +212,9 @@ fn decals_project_on_after_opaque_receivers_without_stock_meshes() {
         },
         Transform3d::from_translation(Vec3::NEG_Z * 3.0),
     ));
-    let camera = world.spawn(Camera3d::default()).id();
+    let camera = world
+        .spawn((Camera3d::default(), HdrSettings::linear()))
+        .id();
     propagate_scene(&mut world);
     let input = RenderInput::capture(
         &world,
@@ -256,10 +266,13 @@ fn skipped_post_process_does_not_request_depth_or_normals() {
         unlit(Color::WHITE, MaterialAlphaMode::Opaque),
     );
     let camera = world
-        .spawn(Camera3d {
-            msaa: MsaaSamples::X4,
-            ..Default::default()
-        })
+        .spawn((
+            Camera3d {
+                msaa: MsaaSamples::X4,
+                ..Default::default()
+            },
+            HdrSettings::linear(),
+        ))
         .id();
     propagate_scene(&mut world);
     let input = |image| {
@@ -329,7 +342,9 @@ fn view_normals_use_inverse_transpose_for_a_scaled_camera() {
             ..Default::default()
         },
     ));
-    let camera = world.spawn(Camera3d::default()).id();
+    let camera = world
+        .spawn((Camera3d::default(), HdrSettings::linear()))
+        .id();
     propagate_scene(&mut world);
     let input = RenderInput::capture(
         &world,
@@ -369,17 +384,20 @@ fn custom_post_process_uses_the_captured_eye_and_material_clock() {
     use nara_app::VirtualTime;
     use nara_asset::{Assets, allocate_anonymous_handle};
     use nara_render_core::{
-        ViewLoadOp, gpu::PostProcessViewScope, prelude::CustomPostProcess,
-        shader::PostProcessShaderAsset,
+        ViewLoadOp, prelude::CustomPostProcess, shader::PostProcessShaderAsset,
     };
 
     let gpu = request_gpu();
     let image = image_target(32, 32);
     let readback = ImageReadback::new(&gpu, image.extent());
     let mut world = scene_world();
-    let background_camera = world.spawn(Camera3d::default()).id();
+    let background_camera = world
+        .spawn((Camera3d::default(), HdrSettings::linear()))
+        .id();
     let position = Vec3::X * 0.5;
-    let camera = world.spawn(Camera3d::default()).id();
+    let camera = world
+        .spawn((Camera3d::default(), HdrSettings::linear()))
+        .id();
     propagate_scene(&mut world);
     let background = full_view(image, background_camera, Mat4::IDENTITY);
     let view = ExtractedView {
@@ -415,15 +433,9 @@ struct PostProcessView {
             .unwrap(),
         );
     let mut renderer = renderer(&gpu, Gpu3dPass::default());
-    renderer
-        .passes_mut()
-        .register_post_process(
-            PassId("test.custom_view_uniform"),
-            PostProcessStage::AfterView,
-            CustomPostProcess::new(handle)
-                .with_view_scope(PostProcessViewScope::Views(vec![view.id])),
-        )
-        .unwrap();
+    world
+        .entity_mut(camera)
+        .insert(CustomPostProcess::new(handle, PostProcessStage::AfterView));
     for (load, material_time) in [
         (ViewLoadOp::Clear(Color::BLACK), 0.0),
         (ViewLoadOp::Load, 0.25),
@@ -481,11 +493,14 @@ fn late_velocity_effect_only_runs_for_views_that_publish_motion() {
     let mut world = scene_world();
     let moving = world
         .spawn((
+            HdrSettings::linear(),
             Camera3d::default(),
             nara_render_3d::MotionVectors3d::default(),
         ))
         .id();
-    let still = world.spawn(Camera3d::default()).id();
+    let still = world
+        .spawn((Camera3d::default(), HdrSettings::linear()))
+        .id();
     let views = [(moving, 0), (still, 16)].map(|(camera, x)| {
         let viewport = ViewportRect::new(x, 0, 16, 16).unwrap();
         ExtractedView::from_camera(
@@ -516,18 +531,12 @@ fn late_velocity_effect_only_runs_for_views_that_publish_motion() {
             .unwrap(),
         );
     let mut renderer = renderer(&gpu, Gpu3dPass::default());
-    renderer
-        .passes_mut()
-        .register_post_process(
-            PassId("test.late_velocity"),
+    for camera in [moving, still] {
+        world.entity_mut(camera).insert(CustomPostProcess::new(
+            shader,
             PostProcessStage::AfterToneMapping,
-            CustomPostProcess::new(shader).with_view_scope(
-                nara_render_core::gpu::PostProcessViewScope::Views(
-                    views.iter().map(|view| view.id).collect(),
-                ),
-            ),
-        )
-        .unwrap();
+        ));
+    }
     let input = RenderInput::capture(&world, single_target(image, views));
     let (output, _) = renderer.render_to_image(&world, &input).unwrap();
     let pixels = ImageReadback::new(&gpu, image.extent()).read(&gpu, &output);

@@ -1,3 +1,5 @@
+mod ssr;
+
 use std::mem::size_of;
 
 use bytemuck::{Pod, Zeroable};
@@ -14,6 +16,7 @@ use nara_render_core::gpu::post_process::{BindingCache, HDR_SCENE_FORMAT};
 pub(super) struct CameraUniform {
     projection: [[f32; 4]; 4],
     inverse_projection: [[f32; 4]; 4],
+    view_to_prev_clip: [[f32; 4]; 4],
     viewport: [f32; 4],
     bounds: [f32; 4],
     parameters: [f32; 4],
@@ -26,6 +29,7 @@ impl CameraUniform {
         Self {
             projection: view.projection.to_cols_array_2d(),
             inverse_projection: view.projection.inverse().to_cols_array_2d(),
+            view_to_prev_clip: view.view_to_prev_clip.to_cols_array_2d(),
             viewport: [
                 rect.physical_x,
                 rect.physical_y,
@@ -88,6 +92,9 @@ impl NativeKernel {
         self.used = 0;
         if let Some(device) = &mut self.device {
             device.bindings.prune(self.frame);
+            if let Some(ssr) = &mut device.ssr {
+                ssr.begin_frame(self.frame);
+            }
         }
     }
 
@@ -124,6 +131,9 @@ impl NativeKernel {
             device.uniforms =
                 uniform_buffer(context, end.next_power_of_two().min(limits.max_buffer_size));
             device.bindings.clear();
+            if let Some(ssr) = &mut device.ssr {
+                ssr.clear_bindings();
+            }
         }
         context.write_buffer(&device.uniforms, offset, bytemuck::bytes_of(uniform));
         self.used += 1;
@@ -144,10 +154,45 @@ struct DeviceKernel {
     pipeline: wgpu::RenderPipeline,
     secondary: Option<wgpu::RenderPipeline>,
     bindings: BindingCache<[wgpu::TextureView; 5], wgpu::BindGroup>,
+    ssr: Option<ssr::SsrKernel>,
 }
 
 const UNIFORM_SIZE: Option<wgpu::BufferSize> =
     wgpu::BufferSize::new(size_of::<CameraUniform>() as u64);
+
+fn input_layout(stages: wgpu::ShaderStages) -> [wgpu::BindGroupLayoutEntry; 7] {
+    [
+        wgpu::BindGroupLayoutEntry {
+            binding: 0,
+            visibility: stages,
+            ty: wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Uniform,
+                has_dynamic_offset: true,
+                min_binding_size: UNIFORM_SIZE,
+            },
+            count: None,
+        },
+        texture_layout_entry(1),
+        sampler_layout_entry(2),
+        wgpu::BindGroupLayoutEntry {
+            binding: 3,
+            visibility: stages,
+            ty: wgpu::BindingType::Texture {
+                sample_type: wgpu::TextureSampleType::Depth,
+                view_dimension: wgpu::TextureViewDimension::D2,
+                multisampled: false,
+            },
+            count: None,
+        },
+        texture_layout_entry(4),
+        texture_layout_entry(5),
+        texture_layout_entry(6),
+    ]
+    .map(|mut entry| {
+        entry.visibility = stages;
+        entry
+    })
+}
 
 impl DeviceKernel {
     fn new(context: &mut RenderPassContext<'_>, kind: Kernel) -> Self {
@@ -158,33 +203,7 @@ impl DeviceKernel {
         let uniforms = uniform_buffer(context, stride);
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("nara_camera_post"),
-            entries: &[
-                wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: true,
-                        min_binding_size: UNIFORM_SIZE,
-                    },
-                    count: None,
-                },
-                texture_layout_entry(1),
-                sampler_layout_entry(2),
-                wgpu::BindGroupLayoutEntry {
-                    binding: 3,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Depth,
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-                texture_layout_entry(4),
-                texture_layout_entry(5),
-                texture_layout_entry(6),
-            ],
+            entries: &input_layout(wgpu::ShaderStages::FRAGMENT),
         });
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("nara_camera_post"),
@@ -218,6 +237,7 @@ impl DeviceKernel {
             pipeline: pipeline(entry, HDR_SCENE_FORMAT),
             secondary: secondary.map(|(entry, format)| pipeline(entry, format)),
             bindings: BindingCache::default(),
+            ssr: matches!(kind, Kernel::Ssr).then(|| ssr::SsrKernel::new(device)),
         }
     }
 }

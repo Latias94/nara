@@ -109,6 +109,7 @@ fn target_only_wrapper_preserves_multi_target_materials_and_lods() {
                 ..Default::default()
             },
             Transform3d::from_translation(Vec3::new(0.0, 0.0, 2.0)),
+            HdrSettings::linear(),
         ))
         .id();
     let cam_far = world
@@ -118,6 +119,7 @@ fn target_only_wrapper_preserves_multi_target_materials_and_lods() {
                 ..Default::default()
             },
             Transform3d::from_translation(Vec3::new(0.0, 0.0, 12.0)),
+            HdrSettings::linear(),
         ))
         .id();
 

@@ -1,5 +1,5 @@
 use super::*;
-use crate::graph::CompiledRenderGraph;
+use crate::graph::{CompiledRenderGraph, PassId};
 
 fn declare_test_graph(
     bloom: Option<(BloomMode, f32)>,
@@ -8,16 +8,47 @@ fn declare_test_graph(
     let scene = graph.import("test.scene");
     let output = graph.import("test.output");
     let extent = Extent2d::new(17, 9).unwrap();
-    SceneComposite::declare(
-        &mut graph,
-        scene,
-        output,
-        extent,
-        &[],
-        bloom,
-        CompositeDestination::Output,
-    );
+    declare_test_composite(&mut graph, scene, output, extent, &[], bloom);
     graph
+}
+
+fn declare_test_composite(
+    graph: &mut RenderGraph<PooledTextureDescriptor, FrameNode>,
+    scene: ResourceId,
+    output: ResourceId,
+    extent: Extent2d,
+    after: &[PassIndex],
+    bloom: Option<(BloomMode, f32)>,
+) {
+    let mut inputs = vec![scene];
+    if let Some((mode, radius)) = bloom {
+        inputs.push(SceneComposite::declare_bloom(
+            graph,
+            scene,
+            extent,
+            after,
+            BloomSettings {
+                mode,
+                radius,
+                ..Default::default()
+            },
+            None,
+            None,
+        ));
+    }
+    graph.add_pass(
+        PassId("test.composite"),
+        FrameNode::PostProcess {
+            step: PostProcessStep::Composite {
+                bloom: bloom.map(|(mode, _)| mode),
+                finish: true,
+            },
+            view: None,
+        },
+        &inputs,
+        &[output],
+        after,
+    );
 }
 
 fn steps(
@@ -36,12 +67,18 @@ fn classic_bloom_graph_pings_and_pongs_two_slots() {
         .unwrap();
     assert!(
         steps(&graph).eq([
-            Bloom(Extract(BloomMode::Classic)),
+            Bloom(Extract {
+                mode: BloomMode::Classic,
+                velocity: false
+            }),
             Bloom(Horizontal),
             Bloom(Vertical),
-            Composite(Some(BloomMode::Classic), CompositeDestination::Output),
+            Composite {
+                bloom: Some(BloomMode::Classic),
+                finish: true
+            },
         ]
-        .map(FrameNode::PostProcess))
+        .map(|step| FrameNode::PostProcess { step, view: None }))
     );
     let [extract, horizontal, vertical, composite] = graph.passes() else {
         panic!("unexpected classic bloom graph");
@@ -70,21 +107,33 @@ fn mip_bloom_graph_uses_one_compatible_slot_across_depths() {
     assert_eq!(wide.slot_descriptors()[0].mip_level_count, 4);
     assert!(
         steps(&local).eq([
-            Bloom(Extract(BloomMode::MipChain)),
-            Composite(Some(BloomMode::MipChain), CompositeDestination::Output),
+            Bloom(Extract {
+                mode: BloomMode::MipChain,
+                velocity: false
+            }),
+            Composite {
+                bloom: Some(BloomMode::MipChain),
+                finish: true
+            },
         ]
-        .map(FrameNode::PostProcess))
+        .map(|step| FrameNode::PostProcess { step, view: None }))
     );
     assert!(
         steps(&wide).eq([
-            Bloom(Extract(BloomMode::MipChain)),
+            Bloom(Extract {
+                mode: BloomMode::MipChain,
+                velocity: false
+            }),
             Bloom(Downsample { fine_mip: 0 }),
             Bloom(Downsample { fine_mip: 1 }),
             Bloom(Upsample { fine_mip: 1 }),
             Bloom(Upsample { fine_mip: 0 }),
-            Composite(Some(BloomMode::MipChain), CompositeDestination::Output),
+            Composite {
+                bloom: Some(BloomMode::MipChain),
+                finish: true
+            },
         ]
-        .map(FrameNode::PostProcess))
+        .map(|step| FrameNode::PostProcess { step, view: None }))
     );
     let (composite, levels) = wide.passes().split_last().unwrap();
     assert!(
@@ -112,30 +161,24 @@ fn post_process_waits_for_a_final_view_without_a_color_write() {
             pipeline: crate::ViewPipelineId::RENDER_3D,
             step: crate::gpu::ViewStepId::new("view_0"),
             keys_start: 0,
+            scene,
         };
         let finish_view = FrameNode::View {
             view: 0,
             pipeline: crate::ViewPipelineId::RENDER_3D,
             step: crate::gpu::ViewStepId::new("view_1"),
             keys_start: 0,
+            scene,
         };
         let last = graph.add_pass(PassId("test.finish"), finish_view, &[signal], &[], &[]);
-        SceneComposite::declare(
-            &mut graph,
-            scene,
-            output,
-            extent,
-            &[last],
-            bloom,
-            CompositeDestination::Output,
-        );
+        declare_test_composite(&mut graph, scene, output, extent, &[last], bloom);
         graph.add_pass(PassId("test.prepare"), prepare_view, &[], &[signal], &[]);
 
         let compiled = graph.compile().unwrap();
         let mut nodes = steps(&compiled);
         assert_eq!(nodes.next(), Some(prepare_view));
         assert_eq!(nodes.next(), Some(finish_view));
-        assert!(matches!(nodes.next(), Some(FrameNode::PostProcess(_))));
+        assert!(matches!(nodes.next(), Some(FrameNode::PostProcess { .. })));
     }
 }
 

@@ -8,24 +8,6 @@ use crate::MsaaSamples;
 
 use super::{DeviceData, DrawPass, ViewRecord, pipeline::RasterPipeline, set_viewport};
 
-/// Material replay fragments that produce the three SSR surface attachments.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub struct ReflectanceReplay {
-    pub full_pbr: &'static str,
-    pub lean_pbr: &'static str,
-    pub unlit: &'static str,
-}
-
-impl ReflectanceReplay {
-    pub fn source(self, tier: crate::MaterialLayoutTier) -> &'static str {
-        match tier {
-            crate::MaterialLayoutTier::FullPbr => self.full_pbr,
-            crate::MaterialLayoutTier::LeanPbr => self.lean_pbr,
-            crate::MaterialLayoutTier::UnlitCustom => self.unlit,
-        }
-    }
-}
-
 pub(super) const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 const LABEL: &str = "nara_3d_reflectance";
 

@@ -235,6 +235,7 @@ pub(crate) fn build(world: &mut World, kit: &Kit, target: RenderTarget) -> DemoR
     let camera = world
         .spawn((
             Name::new("Arena camera"),
+            HdrSettings::aces(),
             Camera3d {
                 target,
                 projection: Projection3d::Perspective {
@@ -293,7 +294,6 @@ pub(crate) fn build(world: &mut World, kit: &Kit, target: RenderTarget) -> DemoR
         softness: 1.25,
         ..Default::default()
     });
-    world.insert_resource(HdrSettings::aces());
 
     desert_floor(world)?;
     kit.solid(

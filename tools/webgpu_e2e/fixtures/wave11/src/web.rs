@@ -7,7 +7,6 @@ use nara::{
     render_core::{RenderFrameTarget, ViewDimension, image::ImagePreparePlugin},
     render_wgpu::{
         GpuDeviceRequirements, RenderPassRegistry, RenderReport, WgpuRenderError,
-        post_process::{HdrSettings, ToneMapping},
         wgpu,
     },
     render2d::sprite_render::SpriteRenderPlugin,
@@ -85,17 +84,13 @@ pub async fn nara_segmented_start() -> Result<(), wasm_bindgen::JsValue> {
             .ok_or("missing 3D renderer")?
             .register_feature(ViewWitness { jitters },
             );
-        app.insert_resource(HdrSettings {
-            tone_mapping: ToneMapping::AgX,
-            ..Default::default()
-        })?
-        .add_systems(Update, animate)?;
+        app.add_systems(Update, animate)?;
         canvas::start(
             app,
             canvas::Playback {
                 title: "Wave 11 Prism Observatory",
                 paired_frames: &[],
-                grade_pass: None,
+                grade: None,
                 observe_frame: Some(observe_scene),
             },
         )

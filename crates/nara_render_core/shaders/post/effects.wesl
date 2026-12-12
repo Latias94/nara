@@ -3,7 +3,6 @@ import package::post::fullscreen::fullscreen_position;
 import package::post::fxaa::fxaa;
 import package::post::outline::{outline_at, sobel_taps};
 import package::post::sanitize::{POST_HALF_FLOAT_MAX, sanitize_post_color};
-import package::post::vignette::vignette_multiplier;
 
 @group(0) @binding(0) var source: texture_2d<f32>;
 @group(0) @binding(1) var linear_sampler: sampler;
@@ -56,16 +55,6 @@ fn fs_color_grading(@builtin(position) position: vec4f) -> @location(0) vec4f {
     }
     graded = min(graded, vec3f(POST_HALF_FLOAT_MAX));
     return vec4f(graded * color.a, color.a);
-}
-
-@fragment
-fn fs_vignette(@builtin(position) position: vec4f) -> @location(0) vec4f {
-    let color = sanitize_post_color(textureLoad(source, vec2i(position.xy), 0), -POST_HALF_FLOAT_MAX);
-    let extent = vec2f(effect_viewport.zw - effect_viewport.xy);
-    let uv = (position.xy - vec2f(effect_viewport.xy)) / extent;
-    let aspect = extent / min(extent.x, extent.y);
-    let radial_scale = mix(vec2f(1.0), aspect, parameters.primary.z);
-    return vec4f(color.rgb * vignette_multiplier(uv, radial_scale, parameters.primary.x, parameters.primary.y), color.a);
 }
 
 @fragment

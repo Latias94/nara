@@ -10,9 +10,8 @@ bytemuck.workspace = true
 nara_core.workspace = true
 nara_ecs.workspace = true
 nara_pbr_shader.workspace = true
-nara_render_3d = { workspace = true, features = ["wgpu"] }
 nara_render_core = { workspace = true, features = ["wgpu"] }
-nara_render_data = { workspace = true, features = ["runtime"] }
+nara_render_data.workspace = true
 wgpu.workspace = true
 
 [build-dependencies]
@@ -20,6 +19,7 @@ wesl.workspace = true
 nara_shader_build = { workspace = true, features = ["wesl"] }
 
 [dev-dependencies]
+nara_render_3d = { workspace = true, features = ["wgpu"] }
 nara_app.workspace = true
 nara_asset.workspace = true
 nara_scene = { workspace = true, features = ["runtime"] }

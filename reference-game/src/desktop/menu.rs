@@ -532,7 +532,7 @@ mod tests {
     use nara::asset::AssetPlugin;
     use nara::audio::{AudioBusMeter, AudioPlugin, PlaybackState};
     use nara::ecs::schedule::IntoScheduleConfigs;
-    use nara::render_wgpu::{PostProcessSettings, ScreenFadeSettings};
+    use nara::render_wgpu::ScreenFadeSettings;
 
     use super::*;
 
@@ -606,15 +606,15 @@ mod tests {
     fn menu_clock_stops_fixed_ticks_without_pausing_the_host_or_input() {
         let mut app = App::new();
         app.insert_resource(PilotInput::default()).unwrap();
-        let fade = Some(ScreenFadeSettings {
+        let fade = ScreenFadeSettings {
             color: Color::BLACK,
             alpha: 1.0,
-        });
-        app.insert_resource(PostProcessSettings {
-            screen_fade: fade,
-            ..Default::default()
-        })
-        .unwrap();
+        };
+        let camera = app
+            .world_mut()
+            .unwrap()
+            .spawn((super::super::world::ArenaCamera, fade))
+            .id();
         app.add_systems(Update, super::super::world::update_fade)
             .unwrap();
         let mut clock = FlightClock::default();
@@ -642,19 +642,15 @@ mod tests {
         assert!(!runtime.world().resource::<GameplayActive>().0);
         assert_eq!(runtime.world().resource::<FixedTime>().tick(), 0);
         assert_eq!(
-            runtime
-                .world()
-                .resource::<PostProcessSettings>()
-                .screen_fade,
-            fade
+            runtime.world().get::<ScreenFadeSettings>(camera),
+            Some(&fade)
         );
         runtime.drive(elapsed).unwrap();
         assert!(runtime.world().resource::<GameplayActive>().0);
         assert!(
             runtime
                 .world()
-                .resource::<PostProcessSettings>()
-                .screen_fade
+                .get::<ScreenFadeSettings>(camera)
                 .unwrap()
                 .alpha
                 < 1.0
