@@ -3,7 +3,7 @@ use nara_app::{Plugin, PluginGroup, PluginGroupBuilder};
     feature = "debug-hud",
     all(feature = "scene-3d", feature = "scene-cooked"),
     all(feature = "runtime-2d", feature = "scene-cooked"),
-    all(feature = "render-3d", feature = "physics-3d")
+    all(feature = "gameplay-3d", feature = "physics-3d")
 ))]
 use nara_app::{PluginDefinition, PluginId};
 
@@ -21,7 +21,13 @@ impl PluginGroup for MinimalPlugins {
         let plugins = plugins.add_default::<nara_scene::spatial::Spatial3dPlugin>();
         #[cfg(feature = "scene-cooked")]
         let plugins = plugins.add_default::<nara_scene::ScenePlugin>();
-        #[cfg(any(feature = "runtime-2d", feature = "render-3d", feature = "runtime-ui"))]
+        #[cfg(any(
+            feature = "runtime-2d",
+            feature = "gameplay-3d",
+            feature = "world-3d-sim",
+            feature = "render-3d",
+            feature = "runtime-ui"
+        ))]
         let plugins = plugins.add_default::<nara_render_data::RenderDataPlugin>();
         #[cfg(feature = "runtime-input")]
         let plugins = plugins.add_default::<nara_input::InputPlugin>();
@@ -150,7 +156,7 @@ impl PluginGroup for DefaultPlugins {
         #[cfg(all(feature = "scene-3d", feature = "scene-cooked"))]
         let plugins =
             plugins.add_definition(optional_default::<nara_scene::WorldPartitionPlugin>());
-        #[cfg(any(feature = "scene-cooked", feature = "render-3d"))]
+        #[cfg(any(feature = "scene-cooked", feature = "gameplay-3d"))]
         let plugins = plugins
             .add_default::<nara_animation::AnimationPlugin>()
             .add_default::<nara_animation::TweenPlugin>()
@@ -180,16 +186,19 @@ impl PluginGroup for DefaultPlugins {
             .add_default::<crate::debug_draw::DeveloperGeometryPlugin>()
             .add_definition(optional_default::<nara_ui::UiDebugHudPlugin>());
         #[cfg(feature = "render-3d")]
+        let plugins = plugins.add_default::<nara_render_3d::Render3dPlugin>();
+        #[cfg(feature = "gameplay-3d")]
         let plugins = plugins
-            .add_default::<nara_render_3d::Render3dPlugin>()
             .add_default::<nara_gameplay_3d::PosePostProcessPlugin>()
             .add_default::<nara_gameplay_3d::AnimationRetargetPlugin>();
-        #[cfg(all(feature = "render-3d", feature = "physics-3d"))]
+        #[cfg(all(feature = "gameplay-3d", feature = "physics-3d"))]
         let plugins =
             plugins.add_definition(optional_default::<nara_gameplay_3d::Ragdoll3dPlugin>());
-        #[cfg(all(feature = "render-3d", feature = "physics-3d", feature = "audio"))]
+        #[cfg(all(feature = "gameplay-3d", feature = "physics-3d", feature = "audio"))]
         let plugins =
             plugins.add_definition(optional_default::<nara_gameplay_3d::AudioOcclusion3dPlugin>());
+        #[cfg(all(feature = "world-3d-sim", not(feature = "world-3d")))]
+        let plugins = plugins.add_default::<nara_world_3d::World3dSimulationPlugin>();
         #[cfg(feature = "world-3d")]
         let plugins = plugins.add_default::<nara_world_3d::World3dPlugin>();
         #[cfg(all(feature = "render-3d", feature = "runtime-input"))]
@@ -266,7 +275,7 @@ impl PluginGroup for DefaultPlugins {
     feature = "debug-hud",
     all(feature = "scene-3d", feature = "scene-cooked"),
     all(feature = "runtime-2d", feature = "scene-cooked"),
-    all(feature = "render-3d", feature = "physics-3d")
+    all(feature = "gameplay-3d", feature = "physics-3d")
 ))]
 fn optional_default<P: Plugin + Default>() -> PluginDefinition {
     let prerequisites: &'static [PluginId] = P::declaration().requires_plugins;

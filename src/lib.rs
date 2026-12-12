@@ -22,6 +22,8 @@ pub use nara_asset::watch as asset_watch;
 pub use nara_audio as audio;
 #[cfg(feature = "content")]
 pub use nara_content as content;
+#[cfg(feature = "gameplay-3d")]
+pub use nara_gameplay_3d as gameplay3d;
 #[cfg(feature = "runtime-input")]
 pub use nara_input as input;
 #[cfg(any(feature = "nav-2d", feature = "nav-3d"))]
@@ -32,6 +34,8 @@ pub use nara_physics2d as physics2d;
 pub use nara_physics3d as physics3d;
 #[cfg(any(feature = "runtime-2d", feature = "material-authoring"))]
 pub use nara_render_2d as render2d;
+#[cfg(feature = "render-3d")]
+pub use nara_render_3d as render3d;
 #[cfg(any(
     feature = "material-authoring",
     feature = "runtime-2d",
@@ -44,6 +48,8 @@ pub use nara_render_core as render_core;
 pub use nara_render_core::gpu as render_wgpu;
 #[cfg(any(
     feature = "runtime-2d",
+    feature = "gameplay-3d",
+    feature = "world-3d-sim",
     feature = "render-3d",
     feature = "runtime-ui",
     feature = "render-wgpu"
@@ -71,10 +77,8 @@ pub use nara_window as window;
     )
 ))]
 pub use nara_window::winit;
-#[cfg(feature = "world-3d")]
+#[cfg(feature = "world-3d-sim")]
 pub use nara_world_3d as world3d;
-#[cfg(feature = "render-3d")]
-pub use {nara_gameplay_3d as gameplay3d, nara_render_3d as render3d};
 #[cfg(all(
     feature = "supervised-play",
     any(
@@ -212,7 +216,7 @@ pub mod prelude {
         TimerMode, UVec2, Vec2, Vec3, Vec4, spline::Spline2d,
     };
     pub use nara_ecs::prelude::*;
-    #[cfg(feature = "render-3d")]
+    #[cfg(feature = "gameplay-3d")]
     pub use nara_gameplay_3d::prelude::*;
     #[cfg(feature = "runtime-input")]
     pub use nara_input::prelude::*;
@@ -259,13 +263,21 @@ pub mod prelude {
     pub use nara_render_core::{ViewportRect, prelude::*};
     #[cfg(any(
         feature = "runtime-2d",
+        feature = "gameplay-3d",
+        feature = "world-3d-sim",
         feature = "render-3d",
         feature = "runtime-ui",
         feature = "presentation-ui",
         feature = "render-wgpu"
     ))]
     pub use nara_render_data::{AlphaMode2d, RenderLayers, builtin_render_data_schemas};
-    #[cfg(any(feature = "runtime-2d", feature = "render-3d", feature = "runtime-ui"))]
+    #[cfg(any(
+        feature = "runtime-2d",
+        feature = "gameplay-3d",
+        feature = "world-3d-sim",
+        feature = "render-3d",
+        feature = "runtime-ui"
+    ))]
     pub use nara_render_data::{
         RENDER_DATA_PLUGIN_ID, RenderDataPlugin, register_render_data_schemas,
     };
@@ -327,6 +339,6 @@ pub mod prelude {
         PrimaryWindow, Window, WindowId, WindowLevel, WindowMode, WindowResolution,
         WindowSafeAreaInsets,
     };
-    #[cfg(feature = "world-3d")]
+    #[cfg(feature = "world-3d-sim")]
     pub use nara_world_3d::{Heightfield3dLoader, prelude::*};
 }

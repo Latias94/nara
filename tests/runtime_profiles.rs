@@ -237,6 +237,49 @@ mod native {
             }
         }
     }
+
+    #[cfg(all(
+        feature = "headless",
+        feature = "physics-3d",
+        feature = "gameplay-3d",
+        feature = "world-3d-sim",
+        not(feature = "render-wgpu")
+    ))]
+    #[test]
+    fn headless_3d_simulation_profile_steps_world_physics_and_gameplay_without_gpu() {
+        use nara::{
+            app::Plugin,
+            gameplay3d::{AnimationRetargetPlugin, PosePostProcessPlugin, Ragdoll3dPlugin},
+            physics3d::{Collider3d, Physics3dPlugin, RigidBody3d},
+            scene::spatial::Transform3d,
+            world3d::{Water3d, WaterFloater3d, World3dSimulationPlugin},
+        };
+
+        let mut app = App::new();
+        app.add_plugins(DefaultPlugins::headless()).unwrap();
+        assert!(app.has_plugin(Physics3dPlugin::declaration().id));
+        assert!(app.has_plugin(World3dSimulationPlugin::declaration().id));
+        assert!(app.has_plugin(PosePostProcessPlugin::declaration().id));
+        assert!(app.has_plugin(AnimationRetargetPlugin::declaration().id));
+        assert!(app.has_plugin(Ragdoll3dPlugin::declaration().id));
+
+        let world = app.world_mut().unwrap();
+        world.spawn((Transform3d::IDENTITY, Water3d::default()));
+        let buoy = world
+            .spawn((
+                Transform3d::from_xyz(0.0, -0.5, 0.0),
+                RigidBody3d::Dynamic,
+                Collider3d::Sphere { radius: 0.5 },
+                WaterFloater3d::default(),
+            ))
+            .id();
+        for _ in 0..10 {
+            app.step_fixed(FixedTime::DEFAULT_TIMESTEP).unwrap();
+        }
+        let pos = app.world().get::<Transform3d>(buoy).unwrap().translation;
+        assert!(pos.is_finite());
+        assert!(pos.y > -0.5, "buoyancy should lift submerged body: {pos:?}");
+    }
 }
 
 #[cfg(all(

@@ -154,6 +154,19 @@ def check_headless_physics_2d():
     )
 
 
+def check_headless_3d_simulation():
+    check_dependencies(
+        "nara",
+        re.compile(r"^(?:wgpu|winit|nara_render_3d|nara_render_core|nara_render_2d|nara_window|nara_input)$"),
+        "--no-default-features", "--features", "headless,physics-3d,gameplay-3d,world-3d-sim", "--target", "all",
+    )
+    check_dependencies(
+        "nara_world_3d",
+        re.compile(r"^(?:wgpu|winit|nara_render_3d|nara_render_core|nara_render_2d|nara_window|nara_input)$"),
+        "--no-default-features", "--features", "physics", "--target", "all",
+    )
+
+
 def resolved_features(*arguments, edges="normal,build"):
     graph = subprocess.check_output(
         ["cargo", "tree", "--locked", "--color=never", "--edges", edges,
@@ -383,6 +396,7 @@ def check_linux_audio():
 if __name__ == "__main__":
     check_core_dependency_boundaries()
     check_headless_physics_2d()
+    check_headless_3d_simulation()
     check_dev_2d()
     check_dev_3d()
     fret = r"fret(?:[-_]|$)"

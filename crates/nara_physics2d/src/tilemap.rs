@@ -1,8 +1,10 @@
 use std::collections::BTreeMap;
 
 #[cfg(feature = "scene-runtime")]
-use nara_asset::{AssetSlotRevision, Assets, Handle, tilemap::TileSetAsset};
+use nara_asset::{AssetServer, AssetSlotRevision, Assets, Handle, tilemap::TileSetAsset};
 use nara_core::Vec2;
+#[cfg(feature = "scene-runtime")]
+use nara_ecs::ResMut;
 use nara_ecs::{
     Commands, Component, DetectChanges, Disabled, Entity, EntityRef, Local, Or, Query, QueryState,
     Ref, Res, With, Without, World,
@@ -198,6 +200,7 @@ type SceneGrids<'w, 's> = Query<
 pub(super) fn hydrate_scene_tilemap_colliders(
     mut commands: Commands,
     config: Res<crate::Physics2dConfig>,
+    mut server: Option<ResMut<AssetServer>>,
     assets: Res<Assets<TileSetAsset>>,
     mut maps: SceneGrids,
 ) {
@@ -212,14 +215,32 @@ pub(super) fn hydrate_scene_tilemap_colliders(
         if let Some(built) = &mut built {
             built.grid_changed |= source.is_changed();
         }
-        let Some((handle, revision)) = asset.and_then(TilemapAsset::ready) else {
+        let resolved = match asset {
+            Some(asset) => asset
+                .ready()
+                .map(|(handle, revision)| (handle, revision.clone())),
+            None => server.as_deref_mut().and_then(|server| {
+                let handle = server
+                    .get_product_handle::<TileSetAsset>(nara_asset::AssetProductRef::primary(
+                        source.tileset,
+                    ))
+                    .or_else(|| server.load_id::<TileSetAsset>(source.tileset).ok())?;
+                let tileset = assets.get(handle)?;
+                source
+                    .validate()
+                    .and_then(|()| source.validate_tile_indices(tileset.tiles.len()))
+                    .ok()?;
+                Some((handle, assets.slot_revision(handle)))
+            }),
+        };
+        let Some((handle, revision)) = resolved else {
             continue;
         };
         let Some(tileset) = assets.get(handle) else {
             continue;
         };
         let scale = global.and_then(tile_scale).unwrap_or(Vec2::ZERO);
-        let grid_source = GridSource::Cooked(handle, revision.clone());
+        let grid_source = GridSource::Cooked(handle, revision);
         if built.as_ref().is_some_and(|built| {
             !built.grid_changed && built.source == grid_source && built.scale == scale
         }) {

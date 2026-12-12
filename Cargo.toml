@@ -95,7 +95,7 @@ nara_scene = { path = "crates/nara_scene" }
 nara_scene_data = { path = "crates/nara_scene_data" }
 nara_ui = { path = "crates/nara_ui", default-features = false }
 nara_window = { path = "crates/nara_window" }
-nara_world_3d = { path = "crates/nara_world_3d" }
+nara_world_3d = { path = "crates/nara_world_3d", default-features = false }
 
 bevy_ecs = { version = "=0.20.1", default-features = false, features = ["std"] }
 bevy_platform = { version = "=0.20.1", default-features = false }
@@ -247,8 +247,10 @@ runtime-2d = [
 ]
 presentation-2d = ["runtime-2d", "nara_render_2d/sprite-render"]
 render-2d = ["presentation-2d", "render-wgpu"]
-render-3d = ["scene-3d", "render-wgpu", "nara_animation/runtime", "nara_render_core/image-runtime", "dep:nara_render_data", "dep:nara_render_3d", "dep:nara_gameplay_3d"]
-world-3d = ["render-3d", "dep:nara_world_3d"]
+gameplay-3d = ["scene-3d", "nara_animation/runtime", "dep:nara_render_data", "dep:nara_gameplay_3d"]
+world-3d-sim = ["scene-3d", "dep:nara_render_data", "dep:nara_world_3d"]
+render-3d = ["gameplay-3d", "render-wgpu", "nara_render_core/image-runtime", "dep:nara_render_3d"]
+world-3d = ["render-3d", "world-3d-sim", "nara_world_3d/render"]
 runtime-ui = ["runtime-input", "runtime-window", "dep:nara_render_data", "dep:nara_ui"]
 presentation-ui = ["runtime-ui", "render-wgpu", "nara_render_core/image-runtime", "nara_ui/wgpu"]
 ui-authoring = ["runtime-ui", "nara_ui/fret-authoring"]
