@@ -515,6 +515,11 @@ fn cli_preserves_wave_11a_trace_events_and_uses_only_full_cpu_frames_for_p95() {
         start_us: 200,
         duration_us: 300,
         frame_index: 21,
+        scope_index: 0,
+        parent: None,
+        depth: 0,
+        cpu_start_us: 150,
+        cpu_duration_us: 50,
     });
     let mut world = nara_ecs::World::new();
     let initial_entities = RuntimeBudgetSnapshot::from_world(&world, 0, 0.0).entity_count;
