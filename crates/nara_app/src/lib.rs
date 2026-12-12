@@ -59,13 +59,25 @@ pub use runtime::{
     RuntimeStartError, RuntimeState, RuntimeValidator, RuntimeWorldAccessError,
 };
 pub use scaled_time::ScaledTimeRemainder;
-pub use states::{NextState, OnEnter, OnExit, State, StateTransition, States};
+pub use states::{NextState, OnEnter, OnExit, State, StateTransition, States, in_state};
 pub use time::{
     FixedCatchUpPolicy, FixedTime, FixedTimeError, FrameExecutionStart, RealTime, RenderTime,
     RuntimeFrameStatus, RuntimeTimeContinuation, RuntimeTimeContinuationError,
     RuntimeTimeContinuationRejection, RuntimeTimeSettings, TimeFrameError, TimeSettingsError,
     VirtualTime,
 };
+
+/// Common app, schedule, state, and time imports for game code.
+pub mod prelude {
+    pub use crate::{
+        App, AppExit, AppExitRequests, CoreStage,
+        CoreStage::{First, FixedUpdate, Last, PostUpdate, PreUpdate, Update},
+        FixedPreStep, FixedTime, FixedUpdateSet, NextState, OnEnter, OnExit, Plugin, RealTime,
+        StartupStage,
+        StartupStage::Scene as Startup,
+        State, StateTransition, States, VirtualTime, in_state,
+    };
+}
 
 /// Monotonic per-entity generation for an accepted spatial discontinuity.
 ///
@@ -95,6 +107,10 @@ pub struct FrameIngress;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, ScheduleLabel)]
 pub struct FrameIntent;
+
+/// Publishes per-tick inputs after the fixed clock advances and before any `FixedUpdate` system.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, ScheduleLabel)]
+pub struct FixedPreStep;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, SystemSet)]
 pub enum FrameIntentSet {
@@ -182,6 +198,7 @@ fn built_in_schedules() -> impl Iterator<Item = InternedScheduleLabel> {
         .chain(CoreStage::ALL.into_iter().map(|stage| stage.intern()))
         .chain([
             FrameIntent.intern(),
+            FixedPreStep.intern(),
             StateTransition.intern(),
             FrameCleanup.intern(),
         ])
@@ -1011,6 +1028,14 @@ impl App {
         if self.get_schedule(label).is_some_and(Schedule::is_changed) {
             self.prepare_schedule(label);
         }
+        let pre_step_label = FixedPreStep.intern();
+        if tick.is_some()
+            && self
+                .get_schedule(pre_step_label)
+                .is_some_and(Schedule::is_changed)
+        {
+            self.prepare_schedule(pre_step_label);
+        }
         let lifecycle = (is_built_in_schedule(label) || self.is_state_schedule(label))
             .then(|| self.schedule_execution.get(&label))
             .flatten();
@@ -1018,47 +1043,45 @@ impl App {
         let reporter = &self.reporter;
         let validators = &self.validators;
         let generation = self.generation;
+        let pre_step = tick
+            .is_some()
+            .then(|| &self.schedule_execution[&pre_step_label]);
         let result = self.world.try_schedule_scope(label, |world, schedule| {
             let _permit = lifecycle.map(execution::ScheduleExecution::enter_lifecycle);
-            initialize_disabled_queries(world, schedule);
-            let initialized = schedule.initialize(world).map_err(|error| {
-                RuntimeFault::app(
-                    PluginError::from(ScheduleGraphError::BuildFailed {
-                        schedule: label,
-                        message: error.to_string(schedule.graph(), world),
-                    })
-                    .into(),
-                )
-            });
-            if !world.contains_resource::<Schedules>() {
-                world.init_resource::<Schedules>();
-                return Err(RuntimeFault::engine(
-                    RuntimeFaultKind::RuntimeAuthority,
-                    "nara.app.schedules-removed",
-                ));
-            }
-            initialized?;
+            initialize_runtime_schedule(world, schedule, label)?;
             if let Some(fault) = reporter.fault() {
                 return Err(fault);
             }
             for (_, validate) in validators {
                 validate(world, generation)?;
             }
-            if let Some(time) = tick {
-                time.advance_fixed(world)
-                    .map_err(|error| RuntimeFault::app(error.into()))?;
+            if let Some((time, execution)) = tick.zip(pre_step) {
+                world
+                    .try_schedule_scope(pre_step_label, |world, schedule| {
+                        let _permit = execution.enter_lifecycle();
+                        initialize_runtime_schedule(world, schedule, pre_step_label)?;
+                        if let Some(fault) = reporter.fault() {
+                            return Err(fault);
+                        }
+                        time.advance_fixed(world)
+                            .map_err(|error| RuntimeFault::app(error.into()))?;
+                        schedule.run(world);
+                        require_runtime_schedules(world)?;
+                        reporter.fault().map_or(Ok(()), Err)
+                    })
+                    .map_err(|_| {
+                        RuntimeFault::app(
+                            PluginError::from(ScheduleGraphError::Missing {
+                                schedule: pre_step_label,
+                            })
+                            .into(),
+                        )
+                    })??;
             }
             #[cfg(feature = "profiling")]
             let _profile = profiling::stage_span(world, label).entered();
             schedule.run(world);
-            if !world.contains_resource::<Schedules>() {
-                world.init_resource::<Schedules>();
-                return Err(RuntimeFault::engine(
-                    RuntimeFaultKind::RuntimeAuthority,
-                    "nara.app.schedules-removed",
-                ));
-            }
-            Ok(())
+            require_runtime_schedules(world)
         });
         match result {
             Ok(Err(fault)) => return Err(self.reporter.record(fault)),
@@ -1167,6 +1190,36 @@ impl App {
         let _scope = self.reporter.scope();
         self.close.finish(&mut self.world, &self.plugins);
     }
+}
+
+fn initialize_runtime_schedule(
+    world: &mut World,
+    schedule: &mut Schedule,
+    label: InternedScheduleLabel,
+) -> Result<(), RuntimeFault> {
+    initialize_disabled_queries(world, schedule);
+    let initialized = schedule.initialize(world).map_err(|error| {
+        RuntimeFault::app(
+            PluginError::from(ScheduleGraphError::BuildFailed {
+                schedule: label,
+                message: error.to_string(schedule.graph(), world),
+            })
+            .into(),
+        )
+    });
+    require_runtime_schedules(world)?;
+    initialized.map(|_| ())
+}
+
+fn require_runtime_schedules(world: &mut World) -> Result<(), RuntimeFault> {
+    if world.contains_resource::<Schedules>() {
+        return Ok(());
+    }
+    world.init_resource::<Schedules>();
+    Err(RuntimeFault::engine(
+        RuntimeFaultKind::RuntimeAuthority,
+        "nara.app.schedules-removed",
+    ))
 }
 
 impl Drop for App {

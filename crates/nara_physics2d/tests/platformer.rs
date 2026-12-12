@@ -47,7 +47,9 @@ fn ground_prediction_scales_with_pixels_per_meter() {
     for scale in [1.0, 100.0] {
         let mut app = physics_app();
         let world = app.world_mut().unwrap();
-        world.insert_resource(PhysicsWorld2d::with_pixels_per_meter(scale).unwrap());
+        world.insert_resource(
+            nara_physics2d::Physics2dConfig::with_pixels_per_meter(scale).unwrap(),
+        );
         world.spawn((
             Collider2d::Box {
                 half_extents: Vec2::new(2.0, 0.5) * scale,
@@ -59,10 +61,7 @@ fn ground_prediction_scales_with_pixels_per_meter() {
             Collider2d::Circle {
                 radius: 0.25 * scale,
             },
-            PlatformerConfig {
-                margin: 0.01 * scale,
-                ..Default::default()
-            },
+            PlatformerConfig::for_pixels_per_meter(scale),
         )
         .unwrap();
         for (distance, expected) in [(0.04, true), (0.08, false)] {

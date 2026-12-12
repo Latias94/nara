@@ -33,8 +33,8 @@ pub enum NavRaycastOutcome {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Carve {
     pub(crate) base: DVec3,
-    pub(crate) radius: f32,
-    pub(crate) height: f32,
+    pub(crate) radius: f64,
+    pub(crate) height: f64,
 }
 
 impl NavMeshQuery {
@@ -198,11 +198,11 @@ impl NavMeshQuery {
         let mut carved = vec![false; surface.areas.len()];
         for &carve in &carves {
             let center = carve.base;
-            let radius = f64::from(carve.radius);
+            let radius = carve.radius;
             let extent = DVec3::new(radius, 0.0, radius);
             let envelope = AABB::from_corners(
                 (center - extent).to_array(),
-                (center + extent + DVec3::Y * f64::from(carve.height)).to_array(),
+                (center + extent + DVec3::Y * carve.height).to_array(),
             );
             for triangle in surface
                 .asset
@@ -372,8 +372,8 @@ impl SurfaceTriangle {
 
     fn intersects_carve(&self, carve: Carve) -> bool {
         let base = carve.base;
-        let top = base.y + f64::from(carve.height);
-        let radius_squared = f64::from(carve.radius).powi(2);
+        let top = base.y + carve.height;
+        let radius_squared = carve.radius.powi(2);
         if self
             .points
             .iter()

@@ -173,6 +173,8 @@ pub struct AudioStreamSettings {
     /// Optional half-open loop region. The initial position must be before its end. Positions
     /// are rounded to the nearest source frame before validation.
     pub loop_region: Option<Range<Duration>>,
+    /// Repeats the entire stream when no explicit loop region is set.
+    pub loop_full_track: bool,
 }
 
 impl Default for AudioStreamSettings {
@@ -181,11 +183,20 @@ impl Default for AudioStreamSettings {
             volume: 1.0,
             start_position: Duration::ZERO,
             loop_region: None,
+            loop_full_track: false,
         }
     }
 }
 
 impl AudioStreamSettings {
+    /// Replaces any explicit loop region with a loop from the first to the last source frame.
+    #[must_use]
+    pub const fn with_full_loop(mut self) -> Self {
+        self.loop_region = None;
+        self.loop_full_track = true;
+        self
+    }
+
     fn resolve(self, info: StreamInfo) -> Result<StreamSettings, AudioError> {
         validate_volume(self.volume)?;
         let frame = |time| usize::try_from(source_frame(time, info.sample_rate)).ok();
@@ -200,7 +211,7 @@ impl AudioStreamSettings {
             }
             Some(from..to)
         } else {
-            None
+            self.loop_full_track.then_some(0..info.frames)
         };
         Ok(StreamSettings {
             volume: self.volume,

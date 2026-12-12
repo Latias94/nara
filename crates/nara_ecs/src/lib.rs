@@ -1,12 +1,12 @@
 //! Native Bevy ECS types with Nara's selected authoring surface.
 //!
 //! Use the crate root or [`prelude`] for ordinary components, resources, queries, messages,
-//! commands and system composition. The six selected derives resolve a direct `nara` or
+//! commands and system composition. The selected derives resolve a direct `nara` or
 //! `nara_ecs` dependency, including renamed dependencies, without requiring a direct Bevy
 //! dependency.
 //!
 //! [`bevy_ecs`] exposes the complete substrate for advanced integration. Its API follows the
-//! bound Bevy version; upstream derives outside the selected six do not receive Nara's dependency
+//! bound Bevy version; upstream derives not re-exported here do not receive Nara's dependency
 //! resolution guarantee. All re-exported runtime types are the original Bevy types.
 
 // The explicit type list is separate so facade derives can shadow the upstream macros while
@@ -57,20 +57,10 @@ pub mod bundle {
     pub use crate::Bundle;
 }
 
-/// Buffered messages. The upstream derive resolves `bevy_ecs` in the caller's scope.
-/// With only the facade prelude, implement the marker trait directly.
+/// Buffered messages and their facade-aware derive.
 ///
 /// ```
 /// use nara_ecs::prelude::*;
-///
-/// struct Jump;
-/// impl Message for Jump {}
-/// ```
-///
-/// To use the derive with a facade dependency, import the Bevy crate re-export in that module.
-///
-/// ```
-/// use nara_ecs::{bevy_ecs, prelude::*};
 ///
 /// #[derive(Message)]
 /// struct Jump;
@@ -114,7 +104,9 @@ pub mod schedule {
 /// APIs remain available through [`crate::bevy_ecs`].
 pub mod prelude {
     pub use crate::authoring::*;
-    pub use nara_ecs_derive::{Bundle, Component, Resource, ScheduleLabel, SystemParam, SystemSet};
+    pub use nara_ecs_derive::{
+        Bundle, Component, Message, Resource, ScheduleLabel, SystemParam, SystemSet,
+    };
 }
 
 #[cfg(test)]

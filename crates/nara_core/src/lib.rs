@@ -130,6 +130,36 @@ impl Color {
         Self::from_srgb_u8(r, g, b, a)
     }
 
+    /// Decodes sRGB hex into linear RGB and leaves alpha linear. Accepts `RRGGBB` and
+    /// `RRGGBBAA` with or without a leading `#`, and the CSS shorthands `#RGB` and `#RGBA`.
+    #[must_use]
+    pub fn from_hex_str(s: &str) -> Option<Self> {
+        let prefixed = s.strip_prefix('#');
+        let digits = prefixed.unwrap_or(s);
+        if !digits.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return None;
+        }
+        match digits.len() {
+            6 => Some(Self::from_hex(u32::from_str_radix(digits, 16).ok()?)),
+            8 => Some(Self::from_hex_rgba(u32::from_str_radix(digits, 16).ok()?)),
+            3 | 4 if prefixed.is_some() => {
+                let mut channels = [255; 4];
+                for (channel, digit) in channels.iter_mut().zip(digits.chars()) {
+                    *channel = digit.to_digit(16)? as u8 * 17;
+                }
+                let [red, green, blue, alpha] = channels;
+                Some(Self::from_srgb_u8(red, green, blue, alpha))
+            }
+            _ => None,
+        }
+    }
+
+    /// Returns the linear channels in RGBA order.
+    #[must_use]
+    pub const fn to_array(self) -> [f32; 4] {
+        [self.r, self.g, self.b, self.a]
+    }
+
     /// Returns a copy with the alpha channel replaced.
     #[must_use]
     pub const fn with_alpha(self, a: f32) -> Self {
@@ -145,6 +175,12 @@ impl Color {
             b: self.b + (other.b - self.b) * t,
             a: self.a + (other.a - self.a) * t,
         }
+    }
+}
+
+impl From<Color> for [f32; 4] {
+    fn from(color: Color) -> Self {
+        color.to_array()
     }
 }
 
@@ -183,5 +219,35 @@ mod color_tests {
         );
         assert!((Color::GRAY.r - Color::from_hex(0x80_80_80).r).abs() < 1e-7);
         assert!((Color::ORANGE.g - Color::from_hex(0xff_a5_00).g).abs() < 1e-7);
+    }
+
+    #[test]
+    fn hex_strings_accept_css_shorthand_and_optional_prefix_for_full_colors() {
+        for text in ["aBcdEf", "#ABCDEF", "#aCe"] {
+            let expected = if text == "#aCe" {
+                0xaa_cc_ee
+            } else {
+                0xab_cd_ef
+            };
+            assert_eq!(Color::from_hex_str(text), Some(Color::from_hex(expected)));
+        }
+        for text in ["aaccEE88", "#AACCEE88", "#aCe8"] {
+            assert_eq!(
+                Color::from_hex_str(text),
+                Some(Color::from_hex_rgba(0xaa_cc_ee_88))
+            );
+        }
+        for text in [
+            "", "#", "abc", "abcd", "#abcde", "##123456", "+12345", "#00é00", "#00000z",
+        ] {
+            assert_eq!(Color::from_hex_str(text), None, "{text}");
+        }
+    }
+
+    #[test]
+    fn array_conversion_preserves_linear_channels() {
+        let color = Color::rgba(0.1, 0.2, 0.3, 0.4);
+        assert_eq!(color.to_array(), [0.1, 0.2, 0.3, 0.4]);
+        assert_eq!(<[f32; 4]>::from(color), color.to_array());
     }
 }

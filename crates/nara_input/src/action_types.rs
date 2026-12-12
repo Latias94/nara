@@ -63,6 +63,20 @@ action_name!(ActionId);
 action_name!(ActionContext);
 action_name!(BindingId);
 
+impl TryFrom<&str> for ActionId {
+    type Error = ActionIdError;
+
+    fn try_from(name: &str) -> Result<Self, Self::Error> {
+        Self::new(name)
+    }
+}
+
+impl From<&ActionId> for ActionId {
+    fn from(action: &ActionId) -> Self {
+        action.clone()
+    }
+}
+
 impl Default for ActionContext {
     fn default() -> Self {
         Self::gameplay()

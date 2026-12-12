@@ -18,7 +18,7 @@ use nara_nav::{
     Nav3dPlugin, NavAgent3d, NavAreaId, NavAreaMask, NavMeshAsset, NavMeshQuery, NavMeshTile3d,
     NavObstacle3d, NavObstacleShape3d, NavQueryFilter, NavTileBakeError, NavTileBakeRequest,
     NavTileBaker, NavTileBounds, NavTileConfig, NavTileCoord, TiledNavMesh3d, TiledNavMesh3dPlugin,
-    TiledNavMeshStats, TiledNavRaycastOutcome,
+    TiledNavMeshBakeSettings, TiledNavMeshStats, TiledNavRaycastOutcome,
 };
 use nara_scene::spatial::{ChildOf, Transform3d};
 
@@ -234,6 +234,46 @@ impl NavTileBaker for OrderedBake {
         self.0.lock().unwrap().push(coord);
         Ok(None)
     }
+}
+
+#[test]
+fn tiled_bake_settings_respect_preinsertion_and_update_at_runtime() {
+    let mut app = App::new();
+    let bakes = Arc::new(Mutex::new(Vec::new()));
+    let settings = TiledNavMeshBakeSettings {
+        max_concurrent_bakes: 3,
+        max_dispatches_per_frame: 0,
+        deterministic: true,
+        obstacle_change_epsilon: 0.1,
+    };
+    app.insert_resource(settings).unwrap();
+    app.add_plugin(TiledNavMesh3dPlugin::default().with_baker(OrderedBake(Arc::clone(&bakes))))
+        .unwrap();
+    assert_eq!(
+        *app.world().resource::<TiledNavMeshBakeSettings>(),
+        settings
+    );
+    {
+        let mut grid = app.world_mut().unwrap().resource_mut::<TiledNavMesh3d>();
+        for x in 0..3 {
+            grid.mark_dirty(NavTileCoord::new(x, 0)).unwrap();
+        }
+    }
+    let step = Duration::from_millis(16);
+    app.step_fixed(step).unwrap();
+    assert!(bakes.lock().unwrap().is_empty());
+    app.world_mut()
+        .unwrap()
+        .resource_mut::<TiledNavMeshBakeSettings>()
+        .max_dispatches_per_frame = 1;
+    app.step_fixed(step).unwrap();
+    assert_eq!(bakes.lock().unwrap().len(), 1);
+    app.world_mut()
+        .unwrap()
+        .resource_mut::<TiledNavMeshBakeSettings>()
+        .max_dispatches_per_frame = 2;
+    app.step_fixed(step).unwrap();
+    assert_eq!(bakes.lock().unwrap().len(), 3);
 }
 
 #[test]

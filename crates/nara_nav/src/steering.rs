@@ -3,9 +3,10 @@ use std::sync::Arc;
 use glam::DVec3;
 use nara_core::Vec3;
 use nara_ecs::{Component, SystemSet};
+use nara_scene::spatial::Transform3d;
 
 use crate::tiled::query::{CorridorCursor, SearchWatch};
-use crate::{NavAreaMask, NavPath3d};
+use crate::{NavAreaMask, NavObstacleShape3d, NavPath3d};
 
 pub(crate) mod orca;
 mod planner;
@@ -19,30 +20,41 @@ pub(crate) use simulation::{SteeringScratch, update};
 pub struct NavUpdateSet;
 
 /// An obstacle participating in avoidance and, when `carve` is set, mesh updates.
+///
+/// Set `shape` for both standalone and tiled navigation. For a former base-anchored
+/// cylinder, use [`Self::cylinder`] and move its transform up by half the height.
 #[derive(Clone, Copy, Debug, PartialEq, Component)]
 pub struct NavObstacle3d {
-    /// Base-anchored cylinder radius used by standalone mesh navigation.
-    pub radius: f32,
-    /// Base-anchored cylinder height used by standalone mesh navigation.
-    pub height: f32,
     /// Enables carving. A tiled baker receives the shape and its world transform.
     pub carve: bool,
     pub enabled: bool,
-    /// Centered, local-space shape used by tiled navigation.
-    pub shape: crate::NavObstacleShape3d,
-    /// Additional world-space expansion around the tiled obstacle shape.
+    /// Centered, local-space shape used by avoidance and carving.
+    pub shape: NavObstacleShape3d,
+    /// Additional world-space expansion around the obstacle shape.
     pub padding: f32,
 }
 
 impl Default for NavObstacle3d {
     fn default() -> Self {
         Self {
-            radius: 0.3,
-            height: 1.75,
             carve: false,
             enabled: true,
-            shape: crate::NavObstacleShape3d::default(),
+            shape: NavObstacleShape3d::default(),
             padding: 0.0,
+        }
+    }
+}
+
+impl NavObstacle3d {
+    /// Creates an enabled cylinder centered on the entity with the given full height.
+    #[must_use]
+    pub fn cylinder(radius: f32, height: f32) -> Self {
+        Self {
+            shape: NavObstacleShape3d::Cylinder {
+                radius,
+                half_height: height * 0.5,
+            },
+            ..Self::default()
         }
     }
 }
@@ -56,6 +68,7 @@ impl Default for NavObstacle3d {
 /// interpolates between the anchors, then resumes surface steering. XZ crowd avoidance uses
 /// overlapping height spans and yields to the walkable surface boundary.
 #[derive(Debug, Component)]
+#[require(Transform3d)]
 pub struct NavAgent3d {
     /// Travel speed in scene units per second. Nonpositive or nonfinite values stop steering.
     pub speed: f32,

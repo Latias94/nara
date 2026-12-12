@@ -111,15 +111,17 @@ pub(crate) fn update(
             let Some(pose) = cache.resolve(entity, &poses) else {
                 continue;
             };
+            let Some(shape) = NavTileObstacle::new(entity, *obstacle, pose.affine) else {
+                continue;
+            };
+            let world_shape = WorldShape::new(shape);
             let position = Vec3::from(pose.affine.translation);
             current.insert(entity, position);
             let velocity = measured_velocity(previous, entity, position, dt);
-            if tiled.is_some()
-                && let Some(shape) = NavTileObstacle::new(entity, *obstacle, pose.affine)
-            {
+            if tiled.is_some() {
                 shapes.push(ShapeBody {
                     entity,
-                    shape: WorldShape::new(shape),
+                    shape: world_shape,
                     velocity: velocity.xz(),
                     bounds: AABB::from_corners(
                         shape.min.as_dvec3().xz().to_array(),
@@ -128,30 +130,30 @@ pub(crate) fn update(
                     height: [f64::from(shape.min.y), f64::from(shape.max.y)],
                 });
             }
-            let radius = nonnegative(obstacle.radius);
-            let height = nonnegative(obstacle.height);
-            if radius == 0.0 || height == 0.0 {
-                continue;
-            }
-            if tiled.is_none() {
-                crowd.push(Body {
-                    entity,
-                    position: position.as_dvec3().xz(),
-                    velocity: velocity.xz(),
-                    radius,
-                    height_span: Some([f64::from(position.y), f64::from(position.y) + height]),
-                    intent: None,
-                });
-            }
-            if obstacle.carve {
-                carves.push((
-                    entity,
-                    Carve {
-                        base: origins.source_position(pose, source_to_local),
-                        radius: obstacle.radius,
-                        height: obstacle.height,
-                    },
-                ));
+            if tiled.is_none() || obstacle.carve {
+                let (radius, half_height) = world_shape.cylinder_bounds();
+                if tiled.is_none() {
+                    let center = position.as_dvec3();
+                    crowd.push(Body {
+                        entity,
+                        position: center.xz(),
+                        velocity: velocity.xz(),
+                        radius,
+                        height_span: Some([center.y - half_height, center.y + half_height]),
+                        intent: None,
+                    });
+                }
+                if obstacle.carve {
+                    carves.push((
+                        entity,
+                        Carve {
+                            base: origins.source_position(pose, source_to_local)
+                                - DVec3::Y * half_height,
+                            radius,
+                            height: 2.0 * half_height,
+                        },
+                    ));
+                }
             }
         }
         carves.sort_unstable_by_key(|(entity, _)| *entity);

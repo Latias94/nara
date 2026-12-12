@@ -12,6 +12,7 @@ mod control;
 mod definition;
 mod devices;
 mod events;
+mod fixed;
 mod gamepad;
 mod keys;
 #[cfg(all(
@@ -62,6 +63,7 @@ pub use events::{
     ButtonTransitionPhase, InputEdge, InputEdgeKind, InputFrame, InputPointerId, InputSeatId,
     InputWindowEvent, InputWindowId, KeyboardContext, MouseButton,
 };
+pub use fixed::FixedInput as FixedActionState;
 pub use gamepad::{GamepadAxis, GamepadButton, GamepadInput, GamepadInputKind, GamepadLayout};
 pub use keys::KeyCode;
 #[cfg(all(
@@ -87,9 +89,7 @@ pub use trigger::ActionTrigger;
 /// Actions, physical controls, and the systems and events used by games.
 pub mod prelude {
     #[cfg(feature = "replay")]
-    pub use crate::replay::{
-        FixedInput, FixedInputReplay, FixedInputReplayPlugin, ReplayError, ReplayLog,
-    };
+    pub use crate::replay::{FixedInputReplay, FixedInputReplayPlugin, ReplayError, ReplayLog};
     pub use crate::{
         ActionBinding, ActionBuffer, ActionContext, ActionContextDefinition, ActionEdge, ActionId,
         ActionIdError, ActionMap, ActionMapBuilder, ActionMapDefinition, ActionMapError,
@@ -97,10 +97,10 @@ pub mod prelude {
         ActionTransform, ActionTrigger, ActionValue, ActionValueKind, ActiveInputDevice,
         Axis2dBinding, AxisDeadZone, AxisDirection, AxisValue, BindingId, BindingOverride,
         ButtonInput, ButtonTransition, ButtonTransitionPhase, CalibrationError, DeadZoneShape,
-        DeviceCalibrationKey, DeviceCalibrationProfile, DeviceCalibrations, GamepadAxis,
-        GamepadButton, GamepadInput, GamepadInputKind, GamepadLayout, GamepadRumble, ImeEvent,
-        ImeEventKind, InputBinding, InputCapture, InputCaptureResult, InputDeviceKind, InputEdge,
-        InputEdgeKind, InputFrame, InputPlugin, InputPointerId, InputSeatId, InputSet,
+        DeviceCalibrationKey, DeviceCalibrationProfile, DeviceCalibrations, FixedActionState,
+        GamepadAxis, GamepadButton, GamepadInput, GamepadInputKind, GamepadLayout, GamepadRumble,
+        ImeEvent, ImeEventKind, InputBinding, InputCapture, InputCaptureResult, InputDeviceKind,
+        InputEdge, InputEdgeKind, InputFrame, InputPlugin, InputPointerId, InputSeatId, InputSet,
         InputWindowEvent, InputWindowId, KeyCode, KeyboardContext, MouseAxis, MouseButton,
         MouseWheel, MouseWheelUnit, PointerCalibration, PointerState, RadialDeadZone,
         RebindOverrides, RebindPolicy, StickCalibration, StickCalibrationSession, TextInput,

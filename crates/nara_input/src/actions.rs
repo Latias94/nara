@@ -4,21 +4,19 @@ use std::{
     time::Duration,
 };
 
-use nara_app::{RealTime, VirtualTime};
+use nara_app::RealTime;
 use nara_core::Vec2;
 use nara_ecs::{Res, ResMut, Resource};
 
 use crate::{
-    ActionBinding, ActionBuffer, ActionContext, ActionId, ActionMap, ActionMaps, ActionPhase,
-    ActionTransform, ActionTrigger, ActionValue, ActionValueKind, AxisValue, ButtonTransitionPhase,
-    InputBinding, InputFrame, InputSeatId, RadialDeadZone,
+    ActionBinding, ActionContext, ActionId, ActionMap, ActionMaps, ActionPhase, ActionTransform,
+    ActionTrigger, ActionValue, ActionValueKind, AxisValue, ButtonTransitionPhase, InputBinding,
+    InputFrame, InputSeatId, RadialDeadZone,
     calibration::pipeline::{CalibratedEdge, CalibratedInput, CalibratedSample},
     control::Control,
+    fixed::{MAX_FIXED_EDGES, RecordedActions},
     trigger::TriggerTiming,
 };
-
-#[cfg(feature = "replay")]
-use crate::replay::{FixedInputReplay, RecordedActions};
 
 /// One change of an aggregate action value in the current frame.
 #[derive(Debug, Clone, PartialEq)]
@@ -37,10 +35,7 @@ pub struct ActionEdge {
 }
 
 /// Frame-level action values and ordered changes. Frame cleanup clears the edges.
-#[cfg_attr(
-    feature = "replay",
-    doc = "[`crate::replay::FixedInput`] provides the simulation's tick snapshot."
-)]
+/// Use [`crate::FixedActionState`] for input in fixed-step gameplay.
 #[derive(Debug, Default, Resource)]
 pub struct ActionState {
     held: BTreeMap<ActionKey, HeldAction>,
@@ -51,11 +46,9 @@ pub struct ActionState {
 #[derive(Debug, Default)]
 struct ActionEdges {
     frame: Vec<ActionEdge>,
-    #[cfg(feature = "replay")]
     pending: Option<PendingFixedInput>,
 }
 
-#[cfg(feature = "replay")]
 #[derive(Debug, Default)]
 struct PendingFixedInput {
     events: Vec<PendingEvent>,
@@ -63,9 +56,9 @@ struct PendingFixedInput {
     relative_tail_open: bool,
 }
 
-#[cfg(feature = "replay")]
 #[derive(Debug)]
 enum PendingEvent {
+    #[cfg(feature = "replay")]
     Edge(ActionEdge),
     Continuous {
         key: ActionKey,
@@ -87,11 +80,10 @@ enum PendingEvent {
     },
 }
 
-#[cfg(feature = "replay")]
 impl PendingFixedInput {
     fn push(&mut self, event: PendingEvent) {
         self.relative_tail_open = matches!(event, PendingEvent::Relative { .. });
-        if self.events.len() < crate::replay::ReplayLog::MAX_EDGES_PER_TICK {
+        if self.events.len() < MAX_FIXED_EDGES {
             self.events.push(event);
         } else {
             self.overflowed = true;
@@ -175,7 +167,6 @@ impl ActionState {
         }
     }
 
-    #[cfg(feature = "replay")]
     pub(crate) fn load_recorded(&mut self, actions: &RecordedActions) {
         self.held.clear();
         self.held
@@ -207,6 +198,7 @@ impl ActionState {
                 .progress = *progress;
         }
         self.edges.frame.clone_from(&actions.edges);
+        #[cfg(feature = "replay")]
         if let Some(pending) = &mut self.edges.pending {
             *pending = PendingFixedInput::default();
             for edge in &actions.edges {
@@ -215,7 +207,6 @@ impl ActionState {
         }
     }
 
-    #[cfg(feature = "replay")]
     pub(crate) fn track_fixed_input(&mut self, live: bool) {
         if live {
             self.edges.pending.get_or_insert_default();
@@ -224,7 +215,6 @@ impl ActionState {
         }
     }
 
-    #[cfg(feature = "replay")]
     pub(crate) fn clear_fixed_relative(&mut self, window: crate::InputWindowId, seat: InputSeatId) {
         if let Some(pending) = &mut self.edges.pending {
             pending.events.retain(|event| !matches!(event, PendingEvent::Relative { key, control, .. } if (control.window, key.seat) == (window, seat)));
@@ -232,7 +222,6 @@ impl ActionState {
         }
     }
 
-    #[cfg(feature = "replay")]
     pub(crate) fn take_fixed_input(&mut self) -> Option<RecordedActions> {
         let pending = self.edges.pending.get_or_insert_default();
         if pending.overflowed {
@@ -270,6 +259,7 @@ impl ActionState {
         let mut relative = RelativeTotals::default();
         for event in &events {
             let (key, value, binding) = match event {
+                #[cfg(feature = "replay")]
                 PendingEvent::Edge(edge) => {
                     edges.push(edge.clone());
                     continue;
@@ -404,6 +394,23 @@ impl ActionState {
         self.for_seat(InputSeatId::PRIMARY).just_released(action)
     }
 
+    #[must_use]
+    pub fn just_released_in(&self, context: &ActionContext, action: &str) -> bool {
+        self.for_seat(InputSeatId::PRIMARY)
+            .just_released_in(context, action)
+    }
+
+    #[must_use]
+    pub fn value(&self, action: &str) -> Option<ActionValue> {
+        self.for_seat(InputSeatId::PRIMARY).value(action)
+    }
+
+    #[must_use]
+    pub fn value_in(&self, context: &ActionContext, action: &str) -> Option<ActionValue> {
+        self.for_seat(InputSeatId::PRIMARY)
+            .value_in(context, action)
+    }
+
     /// The furthest hold progress, from zero to one, for this action's primary-seat bindings.
     #[must_use]
     pub fn trigger_progress(&self, action: &str) -> f32 {
@@ -498,6 +505,11 @@ impl ActionSeat<'_> {
     }
 
     #[must_use]
+    pub fn just_released_in(&self, context: &ActionContext, action: &str) -> bool {
+        self.has_edge(context.as_str(), action, ActionPhase::Released)
+    }
+
+    #[must_use]
     pub fn trigger_progress(&self, action: &str) -> f32 {
         self.progress(ActionContext::GAMEPLAY_NAME, action)
     }
@@ -508,8 +520,17 @@ impl ActionSeat<'_> {
     }
 
     #[must_use]
-    pub fn value(&self, action: &ActionId, context: &ActionContext) -> Option<ActionValue> {
-        self.held(context.as_str(), action.as_str())
+    pub fn value(&self, action: &str) -> Option<ActionValue> {
+        self.active_value(ActionContext::GAMEPLAY_NAME, action)
+    }
+
+    #[must_use]
+    pub fn value_in(&self, context: &ActionContext, action: &str) -> Option<ActionValue> {
+        self.active_value(context.as_str(), action)
+    }
+
+    fn active_value(&self, context: &str, action: &str) -> Option<ActionValue> {
+        self.held(context, action)
             .filter(|held| held.visible)
             .map(|held| held.value)
     }
@@ -591,14 +612,11 @@ struct ActionKey {
     action: ActionId,
 }
 
-#[cfg(feature = "replay")]
 type RelativeSources<'a> = Vec<(&'a ActionBinding, Vec2)>;
 
-#[cfg(feature = "replay")]
 #[derive(Default)]
 struct RelativeTotals<'a>(BTreeMap<(&'a ActionKey, Control), RelativeSources<'a>>);
 
-#[cfg(feature = "replay")]
 impl<'a> RelativeTotals<'a> {
     fn accumulate(
         &mut self,
@@ -631,7 +649,6 @@ struct HeldAction {
     map: Weak<()>,
     context: Weak<()>,
     contributions: BTreeMap<Control, Contribution>,
-    #[cfg(feature = "replay")]
     continuous: ActionTotals,
 }
 
@@ -644,7 +661,6 @@ impl HeldAction {
             map,
             context,
             contributions: BTreeMap::new(),
-            #[cfg(feature = "replay")]
             continuous: ActionTotals::default(),
         }
     }
@@ -668,17 +684,13 @@ impl HeldAction {
         self.visible = totals.is_visible();
         self.progress = totals.progress;
 
-        #[cfg(feature = "replay")]
-        {
-            let continuous = self.continuous_totals();
-            if let Some(pending) = &mut edges.pending {
-                pending.record(key, kind, self.continuous, continuous, binding);
-            }
-            self.continuous = continuous;
+        let continuous = self.continuous_totals();
+        if let Some(pending) = &mut edges.pending {
+            pending.record(key, kind, self.continuous, continuous, binding);
         }
+        self.continuous = continuous;
     }
 
-    #[cfg(feature = "replay")]
     fn continuous_totals(&self) -> ActionTotals {
         let mut totals = ActionTotals::default();
         for (control, contribution) in &self.contributions {
@@ -706,7 +718,6 @@ impl ActionTotals {
         }
     }
 
-    #[cfg(feature = "replay")]
     fn replace(&mut self, prior: ActionValue, next: ActionValue) {
         self.active = self.active + usize::from(next.is_active()) - usize::from(prior.is_active());
         let prior = Self::axes(prior).to_array();
@@ -716,7 +727,6 @@ impl ActionTotals {
         }
     }
 
-    #[cfg(feature = "replay")]
     fn replace_totals(&mut self, prior: Self, next: Self) {
         self.active = self.active - prior.active + next.active;
         for (sum, (prior, next)) in self.sum.iter_mut().zip(prior.sum.into_iter().zip(next.sum)) {
@@ -759,7 +769,6 @@ struct Contribution {
     timing: TriggerTiming,
     progress: f32,
     last_frame: u64,
-    #[cfg(feature = "replay")]
     pulse: bool,
 }
 
@@ -773,7 +782,6 @@ impl Contribution {
             timing: TriggerTiming::default(),
             progress: 0.0,
             last_frame: 0,
-            #[cfg(feature = "replay")]
             pulse: false,
         }
     }
@@ -785,13 +793,10 @@ impl Contribution {
         input: ActionValue,
         chord_held: bool,
     ) {
-        #[cfg(feature = "replay")]
-        {
-            self.pulse = matches!(
-                trigger,
-                ActionTrigger::Tap { .. } | ActionTrigger::DoubleTap { .. }
-            );
-        }
+        self.pulse = matches!(
+            trigger,
+            ActionTrigger::Tap { .. } | ActionTrigger::DoubleTap { .. }
+        );
         self.value = match trigger {
             ActionTrigger::Down => input,
             ActionTrigger::Chord { .. } => {
@@ -990,7 +995,6 @@ impl ActionState {
             let Some(map) = maps.get(key.seat).filter(|map| held.matches_map(key, map)) else {
                 let neutral = ActionValue::neutral(held.value.kind());
                 record(&mut self.edges.frame, key, held.value, neutral, None);
-                #[cfg(feature = "replay")]
                 if let Some(pending) = &mut self.edges.pending {
                     pending.record(
                         key,
@@ -1143,7 +1147,6 @@ impl ActionState {
                 value,
                 chord_held(&self.pressed_controls, binding, seat, source),
             );
-            #[cfg(feature = "replay")]
             if contribution.pulse
                 && contribution.value.is_active()
                 && let Some(pending) = &mut self.edges.pending
@@ -1183,21 +1186,15 @@ pub(crate) fn resolve_actions(
     maps: Res<ActionMaps>,
     mut state: ResMut<ActionState>,
     calibrated: Res<CalibratedInput>,
-    (clock, virtual_time): (Res<RealTime>, Res<VirtualTime>),
-    mut buffer: ResMut<ActionBuffer>,
-    #[cfg(feature = "replay")] replay: Option<Res<FixedInputReplay>>,
+    clock: Res<RealTime>,
 ) {
     if frame.resolved {
         return;
     }
     frame.resolved = true;
-    buffer.tick(virtual_time.delta);
-    #[cfg(feature = "replay")]
-    state.track_fixed_input(replay.is_some_and(|replay| replay.accepts_live_input()));
     state.advance(&maps, clock.elapsed);
     let mut relative = BTreeMap::<(InputSeatId, Control, usize), Vec2>::new();
     for edge in &calibrated.edges {
-        #[cfg(feature = "replay")]
         if !matches!(edge, CalibratedEdge::Relative(..))
             && let Some(pending) = &mut state.edges.pending
         {
@@ -1215,7 +1212,6 @@ pub(crate) fn resolve_actions(
             CalibratedEdge::Loss(loss) => {
                 state.release(&maps, |seat, control| loss.affects(seat, control));
                 relative.retain(|&(seat, control, _), _| !loss.affects(seat, control));
-                #[cfg(feature = "replay")]
                 if let Some(pending) = &mut state.edges.pending {
                     pending.events.retain(|event| !matches!(event, PendingEvent::Relative { key, control, .. } if loss.affects(key.seat, *control)));
                 }
@@ -1236,7 +1232,6 @@ pub(crate) fn resolve_actions(
                         continue;
                     }
                     *relative.entry((seat, control, slot)).or_default() += delta;
-                    #[cfg(feature = "replay")]
                     if let Some(pending) = &mut state.edges.pending {
                         pending.relative(
                             ActionKey {

@@ -1224,11 +1224,12 @@ fn invalid_areas_report_diagnostics_and_repair_without_poisoning_the_world() {
         ..Default::default()
     };
     let field = area(&mut app, settings, Vec2::ZERO, Vec2::splat(3.0));
-    let missing_sensor = app
+    let auto_sensor = app
         .world_mut()
         .unwrap()
-        .spawn(PhysicsArea2d::default())
+        .spawn((PhysicsArea2d::default(), Collider2d::circle(2.0)))
         .id();
+    assert!(app.world().get::<Sensor2d>(auto_sensor).is_some());
     let body = ball(&mut app, Vec2::ZERO, Vec2::X);
     step(&mut app, 1);
     let physics = app.world().resource::<PhysicsWorld2d>();
@@ -1236,9 +1237,11 @@ fn invalid_areas_report_diagnostics_and_repair_without_poisoning_the_world() {
         physics.body_error(field),
         Some(PhysicsError::InvalidPhysicsArea)
     );
-    assert_eq!(
-        physics.body_error(missing_sensor),
-        Some(PhysicsError::AreaRequiresSensor)
+    assert_eq!(physics.body_error(auto_sensor), None);
+    assert!(
+        physics
+            .colliders()
+            .any(|collider| collider.entity == auto_sensor && collider.sensor)
     );
     assert_eq!(velocity(&app, body).linear, Vec2::X);
     let repaired = PhysicsArea2d {

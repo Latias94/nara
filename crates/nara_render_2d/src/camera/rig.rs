@@ -18,6 +18,7 @@ use super::{CAMERA_2D_PLUGIN_ID, virtual_camera::CameraShot2d};
 
 /// A live follow target for a code-first camera. Overrides the authored scene reference.
 #[derive(Debug, Clone, Copy, Component)]
+#[require(CameraRig2d)]
 pub struct CameraTarget2d(pub Entity);
 
 /// Live targets for group framing. These replace the list of authored target references.

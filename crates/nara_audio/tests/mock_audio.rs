@@ -1662,6 +1662,25 @@ fn clip_bank_round_robins_distinct_handles_and_samples_repeatable_ranges() {
 }
 
 #[test]
+fn clip_bank_plays_resident_clips_without_stalling_on_a_missing_handle() {
+    let missing = allocate_anonymous_handle().unwrap();
+    let ready = allocate_anonymous_handle().unwrap();
+    let mut clips = nara_asset::Assets::default();
+    clips.insert(ready, tone(1_000));
+    let mut mixer = AudioMixer::mock().unwrap();
+    let mut bank = AudioClipBank::new(vec![missing, ready]);
+    assert!(bank.play_one_shot(&mut mixer, &clips).unwrap().is_none());
+    let voice = bank.play_one_shot(&mut mixer, &clips).unwrap().unwrap();
+    assert_eq!(voice.state(), PlaybackState::Playing);
+    assert!(
+        AudioClipBank::default()
+            .play_one_shot(&mut mixer, &clips)
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[test]
 fn bus_hierarchy_preserves_child_routes_through_volume_mute_solo_and_pause() {
     let mut mixer = AudioMixer::mock().unwrap();
     let effects = AudioBusId::new("effects");

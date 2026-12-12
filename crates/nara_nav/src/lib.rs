@@ -1,10 +1,14 @@
 //! Cooked walkable surfaces, any-angle paths, and fixed-step crowd steering.
 //!
-//! Insert a [`NavMeshQuery`] built from a cooked mesh to enable navigation. Bind a resident
-//! product with [`NavMeshQuery::refresh_from_assets`] to follow asset reloads. Use
-//! [`NavAgent3d::autonomous`] to drive a transform, or control a waypoint cursor manually
-//! with [`NavAgent3d::set_path`] and [`NavAgent3d::advance`].
-//! Install [`TiledNavMesh3dPlugin`] to steer on a tiled surface with streamed tile updates.
+//! For XY games, install [`Nav2dPlugin`] and use a [`NavMesh2dQuery`] to find paths for
+//! [`NavAgent2d`]. With `nav-bake`, `bake_nav_mesh_2d` builds the
+//! mesh from code-first obstacles, tile grids, or authored contours.
+//!
+//! For 3D games, install [`Nav3dPlugin`] and insert a [`NavMeshQuery`] built from a cooked
+//! mesh. Bind a resident product with [`NavMeshQuery::refresh_from_assets`] to follow reloads.
+//! Use [`NavAgent3d::autonomous`] to drive a transform, or advance a path manually with
+//! [`NavAgent3d::set_path`] and [`NavAgent3d::advance`]. [`TiledNavMesh3dPlugin`] adds streamed
+//! tile updates and dynamic carving, with live [`TiledNavMeshBakeSettings`].
 
 mod asset;
 #[cfg(feature = "nav-bake")]
@@ -36,7 +40,7 @@ pub use tiled::{
     DirtyNavTiles, NavMeshTile3d, NavObstacleShape3d, NavTileBakeError, NavTileBakeFocus,
     NavTileBakeRequest, NavTileBaker, NavTileBounds, NavTileConfig, NavTileCoord, NavTileError,
     NavTileObstacle, NavTilePortalEdge, NavTileRevision, TiledNavMesh3d, TiledNavMesh3dPlugin,
-    TiledNavMeshStats, TiledNavRaycastHit, TiledNavRaycastOutcome,
+    TiledNavMeshBakeSettings, TiledNavMeshStats, TiledNavRaycastHit, TiledNavRaycastOutcome,
 };
 
 /// Path queries, steering, and navigation plugins for XY and three-dimensional worlds.
@@ -49,12 +53,14 @@ pub mod prelude {
         NavQueryFilter, NavRaycastHit, NavRaycastHit2d, NavRaycastOutcome, NavRaycastOutcome2d,
         NavReachability, NavTileBaker, NavTileConfig, NavTileCoord, NavUpdateSet, OffMeshLink2d,
         OffMeshLink3d, OffMeshLinkId, TiledNavMesh3d, TiledNavMesh3dPlugin,
+        TiledNavMeshBakeSettings,
     };
     #[cfg(feature = "nav-bake")]
     pub use crate::{
         RerecastTileBaker,
         bake::{
-            NavBake2dInput, NavBake2dSettings, NavBakeGeometry, NavBakeSettings, bake_nav_mesh_2d,
+            NavAreaPolygon2d, NavBake2dError, NavBake2dInput, NavBake2dSettings, NavBakeGeometry,
+            NavBakeSettings, bake_nav_mesh_2d,
         },
     };
 }

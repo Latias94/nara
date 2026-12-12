@@ -2,7 +2,7 @@ use std::time::Duration;
 
 use bevy_ecs::prelude::Component;
 use kira::sound::{PlaybackState as KiraPlaybackState, static_sound::StaticSoundHandle};
-use nara_asset::Handle;
+use nara_asset::{Assets, Handle};
 
 use crate::{
     AudioBusId, AudioClip, AudioError, AudioMixer, PlaybackState,
@@ -65,6 +65,22 @@ impl AudioClipBank {
             previous: None,
             random: AudioRandom::default(),
         }
+    }
+
+    /// Plays the next selected variation. Returns `Ok(None)` for an empty bank or a selected
+    /// clip that is not resident; an unavailable clip does not stall round-robin selection.
+    pub fn play_one_shot(
+        &mut self,
+        mixer: &mut AudioMixer,
+        clips: &Assets<AudioClip>,
+    ) -> Result<Option<OneShot>, AudioError> {
+        let Some((handle, options)) = self.select()? else {
+            return Ok(None);
+        };
+        clips
+            .get(handle)
+            .map(|clip| mixer.play_one_shot_with(clip, options))
+            .transpose()
     }
 
     /// Selects the next clip in round-robin order, skipping duplicate entries of the previous

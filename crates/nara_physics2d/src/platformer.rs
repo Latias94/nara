@@ -65,9 +65,17 @@ pub struct PlatformerConfig {
 
 impl Default for PlatformerConfig {
     fn default() -> Self {
+        Self::for_pixels_per_meter(1.0)
+    }
+}
+
+impl PlatformerConfig {
+    /// Expresses the default 1 cm separation margin in scene units. Angles are unchanged.
+    #[must_use]
+    pub const fn for_pixels_per_meter(pixels_per_meter: f32) -> Self {
         Self {
             up: Vec2::Y,
-            margin: 0.01,
+            margin: 0.01 * pixels_per_meter,
             max_slope_climb_angle: FRAC_PI_4,
             min_slope_slide_angle: FRAC_PI_4,
             snap_to_ground: None,

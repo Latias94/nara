@@ -93,8 +93,33 @@ pub struct TiledNavMeshStats {
 #[derive(Clone, Copy, Debug, Default, Resource)]
 pub struct NavTileBakeFocus(pub Option<Vec3>);
 
+/// Tile bake limits and obstacle tracking settings, read on every frame.
+#[derive(Clone, Copy, Debug, PartialEq, Resource)]
+pub struct TiledNavMeshBakeSettings {
+    /// Maximum number of in-flight bakes.
+    pub max_concurrent_bakes: usize,
+    /// Maximum number of new jobs to dispatch on one frame.
+    pub max_dispatches_per_frame: usize,
+    /// Runs each dispatched bake inline. Wasm always uses this mode.
+    pub deterministic: bool,
+    /// Maximum world-space obstacle displacement to coalesce, in scene units.
+    pub obstacle_change_epsilon: f32,
+}
+
+impl Default for TiledNavMeshBakeSettings {
+    fn default() -> Self {
+        Self {
+            max_concurrent_bakes: 2,
+            max_dispatches_per_frame: 2,
+            deterministic: false,
+            obstacle_change_epsilon: 0.001,
+        }
+    }
+}
+
 /// Installs tiled navigation and one bounded bake pass per frame, including exact fixed-step
-/// frames. Each installed [`TiledNavMesh3d`] carries its own bake source.
+/// frames. Each installed [`TiledNavMesh3d`] carries its own bake source. The plugin's settings
+/// seed [`TiledNavMeshBakeSettings`] when the app has not already supplied the resource.
 #[derive(Clone)]
 pub struct TiledNavMesh3dPlugin {
     pub max_concurrent_bakes: usize,
@@ -108,11 +133,12 @@ pub struct TiledNavMesh3dPlugin {
 
 impl Default for TiledNavMesh3dPlugin {
     fn default() -> Self {
+        let settings = TiledNavMeshBakeSettings::default();
         Self {
-            max_concurrent_bakes: 2,
-            max_dispatches_per_frame: 2,
-            deterministic: false,
-            obstacle_change_epsilon: 0.001,
+            max_concurrent_bakes: settings.max_concurrent_bakes,
+            max_dispatches_per_frame: settings.max_dispatches_per_frame,
+            deterministic: settings.deterministic,
+            obstacle_change_epsilon: settings.obstacle_change_epsilon,
             baker: None,
         }
     }
@@ -156,16 +182,18 @@ impl Plugin for TiledNavMesh3dPlugin {
         app.register_required_components::<NavObstacle3d, Transform3d>(
             TiledNavMesh3dPlugin::declaration().id,
         )?;
+        if !app.world().contains_resource::<TiledNavMeshBakeSettings>() {
+            app.insert_resource(TiledNavMeshBakeSettings {
+                max_concurrent_bakes: self.max_concurrent_bakes,
+                max_dispatches_per_frame: self.max_dispatches_per_frame,
+                deterministic: self.deterministic,
+                obstacle_change_epsilon: self.obstacle_change_epsilon,
+            })?;
+        }
         app.init_resource::<TiledNavMesh3d>()?
             .init_resource::<NavMeshQuery>()?
             .init_resource::<TiledNavMeshStats>()?
             .init_resource::<NavTileBakeFocus>()?
-            .insert_resource(BakeSettings {
-                max_concurrent: self.max_concurrent_bakes,
-                max_dispatches: self.max_dispatches_per_frame,
-                deterministic: self.deterministic,
-                obstacle_epsilon: self.obstacle_change_epsilon,
-            })?
             .add_systems(
                 FrameIntent,
                 (
@@ -188,14 +216,6 @@ impl Plugin for TiledNavMesh3dPlugin {
         }
         Ok(())
     }
-}
-
-#[derive(Resource)]
-struct BakeSettings {
-    max_concurrent: usize,
-    max_dispatches: usize,
-    deterministic: bool,
-    obstacle_epsilon: f32,
 }
 
 pub(super) struct BakeSource(pub(super) Arc<dyn NavTileBaker>);
@@ -266,7 +286,7 @@ impl BakeTask {
 struct BakeResources<'w> {
     grid: ResMut<'w, TiledNavMesh3d>,
     stats: ResMut<'w, TiledNavMeshStats>,
-    settings: Res<'w, BakeSettings>,
+    settings: Res<'w, TiledNavMeshBakeSettings>,
     focus: Res<'w, NavTileBakeFocus>,
     origins: Res<'w, origin::ObstacleOrigins>,
 }
@@ -295,7 +315,7 @@ fn dispatch_bakes(
             origins.source_position(pose, source_to_local),
         )
     });
-    grid.track_obstacles(settings.obstacle_epsilon.max(0.0), obstacles);
+    grid.track_obstacles(settings.obstacle_change_epsilon.max(0.0), obstacles);
     state.run_frame(
         &mut grid,
         &mut stats,
@@ -310,7 +330,7 @@ impl BakeState {
         &mut self,
         grid: &mut TiledNavMesh3d,
         stats: &mut TiledNavMeshStats,
-        settings: &BakeSettings,
+        settings: &TiledNavMeshBakeSettings,
         focus: NavTileBakeFocus,
         mut spawn: impl FnMut(Arc<dyn NavTileBaker>, NavTileCoord, NavTileBakeRequest) -> BakeTask,
     ) {
@@ -328,8 +348,10 @@ impl BakeState {
             }
         });
         if let Some(baker) = grid.baker.as_ref().map(|baker| Arc::clone(&baker.0)) {
-            let slots = settings.max_concurrent.saturating_sub(self.in_flight.len());
-            for _ in 0..slots.min(settings.max_dispatches) {
+            let slots = settings
+                .max_concurrent_bakes
+                .saturating_sub(self.in_flight.len());
+            for _ in 0..slots.min(settings.max_dispatches_per_frame) {
                 let Some((coord, entry)) = grid.dirty.start(grid.source_config, focus) else {
                     break;
                 };

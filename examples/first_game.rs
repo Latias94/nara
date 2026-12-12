@@ -20,17 +20,15 @@ fn main() -> Result<(), Box<dyn Error>> {
 
 pub(crate) fn configure(app: &mut App) -> Result<(), Box<dyn Error>> {
     app.add_systems(Startup, setup)?
-        .add_systems(FixedUpdate, play.before(Physics2dSet::Step))?;
+        .add_systems(FixedUpdate, play.in_set(FixedUpdateSet::Prepare))?;
     Ok(())
 }
 
 fn setup(world: &mut World) -> SystemResult {
-    let mut bindings = ActionMapBuilder::default();
-    bindings
-        .declare_context(ActionContext::gameplay(), true)?
-        .wasd(ActionId::new("move")?)?;
+    let mut bindings = ActionMapBuilder::gameplay();
+    bindings.wasd("move")?;
     world.insert_resource(ActionMaps::new(bindings.build()?));
-    world.insert_resource(PhysicsWorld2d::with_pixels_per_meter(32.0)?);
+    world.insert_resource(Physics2dConfig::with_pixels_per_meter(32.0)?);
     let pixels = vec![50, 220, 255, 255, 232, 250, 125, 255];
     let extent = ImageExtent::new(2, 1);
     let image = ImageAsset::new(extent, ImageFormat::Rgba8, ImageColorSpace::Srgb, pixels)?;
@@ -70,14 +68,14 @@ fn setup(world: &mut World) -> SystemResult {
 
 fn play(
     mut commands: Commands,
-    input: Res<ActionState>,
+    input: Res<FixedActionState>,
     time: Res<FixedTime>,
     physics: Res<PhysicsWorld2d>,
     mut player: Single<(&Player, &mut Transform2d, &mut Sprite)>,
     mut hit: Local<bool>,
 ) -> SystemResult {
     let (player, transform, sprite) = &mut *player;
-    let desire = input.axis_2d("move") * 130.0 * time.delta().as_secs_f32();
+    let desire = input.axis_2d("move") * 130.0 * time.delta_seconds();
     let pose = PhysicsPose2d::new(transform.translation, transform.rotation);
     let motion = physics.move_top_down_character(&player.1, pose, desire, time.delta(), None)?;
     let collided = motion.collision_count > 0;

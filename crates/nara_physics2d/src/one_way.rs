@@ -49,14 +49,20 @@ pub struct OneWayCollider2d {
 
 impl Default for OneWayCollider2d {
     fn default() -> Self {
-        Self {
-            normal: Vec2::Y,
-            surface_tolerance: 0.02,
-        }
+        Self::for_pixels_per_meter(1.0)
     }
 }
 
 impl OneWayCollider2d {
+    /// Uses the default normal and expresses the default 2 cm contact slop in scene units.
+    #[must_use]
+    pub const fn for_pixels_per_meter(pixels_per_meter: f32) -> Self {
+        Self {
+            normal: Vec2::Y,
+            surface_tolerance: 0.02 * pixels_per_meter,
+        }
+    }
+
     pub(super) fn surface(self) -> Result<OneWaySurface, PhysicsError> {
         let scale = self.normal.abs().max_element();
         if !self.normal.is_finite() || scale == 0.0 || !nonnegative_finite(self.surface_tolerance) {

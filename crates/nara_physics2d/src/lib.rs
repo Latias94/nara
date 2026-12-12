@@ -55,6 +55,9 @@ mod shape;
 mod simulation;
 mod tilemap;
 
+#[cfg(test)]
+mod ergonomics_tests;
+
 pub mod stateless;
 
 use bevy_ecs::prelude::{Component, IntoScheduleConfigs, SystemSet};
@@ -99,7 +102,7 @@ pub use query::{PhysicsQueryFilter2d, PointProjection2d, RayHit2d, ShapeHit2d, T
 pub use shape::ColliderShape2d;
 pub use simulation::{
     ColliderGeometry2d, CompoundColliderGeometry2d, ContactEvent2d, ContactForceEvent2d,
-    ContactPair2d, PhysicsWorld2d,
+    ContactPair2d, Physics2dConfig, PhysicsWorld2d,
 };
 pub use tilemap::{
     TILEMAP_ONE_WAY_GROUP, TILEMAP_SOLID_GROUP, TileCollision2d, TilemapColliderGrid2d,
@@ -114,13 +117,14 @@ pub mod prelude {
         CollisionLayerMask, CompoundBox2d, CompoundCollider2d, ContactEvent2d, ContactForceEvent2d,
         ContactPair2d, Damping2d, Dominance2d, ExternalForce2d, ExternalForceAtPoint2d,
         ExternalImpulse2d, ExternalImpulseAtPoint2d, GravityScale2d, Joint2d, JointKind2d,
-        LockedAxes2d, MassProperties2d, OneWayCollider2d, OneWayPassThrough2d, Physics2dPlugin,
-        Physics2dSet, PhysicsArea2d, PhysicsAreaEvent2d, PhysicsAreaOverrideMode,
+        LockedAxes2d, MassProperties2d, OneWayCollider2d, OneWayPassThrough2d, Physics2dConfig,
+        Physics2dPlugin, Physics2dSet, PhysicsArea2d, PhysicsAreaEvent2d, PhysicsAreaOverrideMode,
         PhysicsInterpolation, PhysicsInterpolationSettings, PhysicsMaterial2d, PhysicsPose2d,
         PhysicsQueryFilter2d, PhysicsWorld2d, PlatformerAutostep, PlatformerCharacter,
         PlatformerConfig, PlatformerJumpTimers, PlatformerMovement, PointGravity2d,
-        PointProjection2d, RayHit2d, RigidBody2d, Sensor2d, SensorEvent, ShapeHit2d, Teleport2d,
-        TileCollision2d, TilemapColliderGrid2d, TilemapColliders2d, TopDownCharacter, Velocity2d,
+        PointProjection2d, RayHit2d, RigidBody2d, Sensor2d, SensorEvent, ShapeHit2d,
+        TILEMAP_ONE_WAY_GROUP, TILEMAP_SOLID_GROUP, Teleport2d, TileCollision2d,
+        TilemapColliderGrid2d, TilemapColliders2d, TopDownCharacter, Velocity2d,
     };
     #[cfg(feature = "debug-draw")]
     pub use crate::{PhysicsDebugDraw2dConfig, PhysicsDebugDraw2dPlugin};
@@ -157,7 +161,8 @@ impl Plugin for Physics2dPlugin {
 
     fn build(&self, app: &mut App) -> Result<(), PluginError> {
         nara_physics::install_collision_events(app)?;
-        app.init_resource::<PhysicsWorld2d>()?
+        app.init_resource::<Physics2dConfig>()?
+            .init_resource::<PhysicsWorld2d>()?
             .init_resource::<bevy_ecs::message::Messages<ContactEvent2d>>()?
             .init_resource::<bevy_ecs::message::Messages<ContactForceEvent2d>>()?
             .init_resource::<bevy_ecs::message::Messages<PhysicsAreaEvent2d>>()?
@@ -171,7 +176,12 @@ impl Plugin for Physics2dPlugin {
             .add_systems(
                 CoreStage::FixedUpdate,
                 (
-                    simulation::restore_physics_transforms.in_set(Physics2dSet::RestoreTransforms),
+                    (
+                        simulation::configure_world,
+                        simulation::restore_physics_transforms,
+                    )
+                        .chain()
+                        .in_set(Physics2dSet::RestoreTransforms),
                     simulation::advance_contact_events
                         .in_set(nara_physics::PhysicsStep::TwoD)
                         .before(Physics2dSet::Step),
@@ -314,6 +324,11 @@ pub enum Collider2d {
         half_height: f32,
         radius: f32,
     },
+    /// `half_height` measures half the horizontal distance between the two cap centers.
+    CapsuleX {
+        half_height: f32,
+        radius: f32,
+    },
 }
 
 impl Collider2d {
@@ -330,6 +345,22 @@ impl Collider2d {
         Self::Circle { radius }
     }
 
+    #[must_use]
+    pub const fn capsule_y(half_height: f32, radius: f32) -> Self {
+        Self::CapsuleY {
+            half_height,
+            radius,
+        }
+    }
+
+    #[must_use]
+    pub const fn capsule_x(half_height: f32, radius: f32) -> Self {
+        Self::CapsuleX {
+            half_height,
+            radius,
+        }
+    }
+
     fn native_shape(self) -> Result<SharedShape, PhysicsError> {
         let shape = match self {
             Self::Box { half_extents }
@@ -343,6 +374,12 @@ impl Collider2d {
                 radius,
             } if positive_finite(half_height) && positive_finite(radius) => {
                 SharedShape::capsule_y(half_height, radius)
+            }
+            Self::CapsuleX {
+                half_height,
+                radius,
+            } if positive_finite(half_height) && positive_finite(radius) => {
+                SharedShape::capsule_x(half_height, radius)
             }
             _ => return Err(PhysicsError::InvalidCollider),
         };

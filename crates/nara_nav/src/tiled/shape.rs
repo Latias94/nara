@@ -44,6 +44,41 @@ impl WorldShape {
         self.center.xz()
     }
 
+    /// Conservative world-space radius and half-height for standalone cylinder queries.
+    pub(crate) fn cylinder_bounds(self) -> (f64, f64) {
+        let projected_scale = |row_x: DVec3, row_z: DVec3| {
+            let xx = row_x.length_squared();
+            let zz = row_z.length_squared();
+            (xx.midpoint(zz) + (0.5 * (xx - zz)).hypot(row_x.dot(row_z))).sqrt()
+        };
+        let radius = match self.shape {
+            NavObstacleShape3d::Box { half_extents } => {
+                let half = half_extents.as_dvec3();
+                [1.0, -1.0]
+                    .into_iter()
+                    .flat_map(|y_sign| {
+                        [1.0, -1.0]
+                            .map(move |z_sign| DVec3::new(half.x, y_sign * half.y, z_sign * half.z))
+                    })
+                    .map(|corner| (self.basis * corner).xz().length())
+                    .fold(0.0, f64::max)
+            }
+            NavObstacleShape3d::Cylinder {
+                radius,
+                half_height,
+            } => {
+                let row_x = self.basis.row(0);
+                let row_z = self.basis.row(2);
+                let disk = projected_scale(row_x.with_y(0.0), row_z.with_y(0.0));
+                f64::from(radius) * disk + f64::from(half_height) * self.basis.y_axis.xz().length()
+            }
+            NavObstacleShape3d::Sphere { radius } => {
+                f64::from(radius) * projected_scale(self.basis.row(0), self.basis.row(2))
+            }
+        };
+        (radius + self.padding, self.support(DVec3::Y).y)
+    }
+
     fn support(self, direction: DVec3) -> DVec3 {
         let local = self.basis.transpose() * direction;
         let point = match self.shape {

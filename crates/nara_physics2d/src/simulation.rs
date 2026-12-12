@@ -1,4 +1,7 @@
-use std::collections::{BTreeMap, HashMap};
+use std::{
+    collections::{BTreeMap, HashMap},
+    sync::{Arc, Weak},
+};
 
 use bevy_ecs::{
     entity::{Entities, EntityHashMap, EntityHashSet},
@@ -9,6 +12,7 @@ use nara_app::{FixedTime, diagnostics::emit_diagnostic_to_tracing};
 use nara_core::{Diagnostic, DiagnosticSeverity, Vec2};
 use nara_physics::{PhysicsInterpolation, PhysicsInterpolationSettings};
 use nara_scene::spatial::{ChildOf, GlobalTransform2d, Transform2d};
+use rapier2d::math::Vector;
 use rapier2d::prelude::{
     ActiveCollisionTypes, ActiveEvents, ActiveHooks, ColliderBuilder, ColliderHandle, ColliderSet,
     ImpulseJointHandle, InteractionGroups, PhysicsWorld, RigidBodyBuilder, RigidBodyHandle,
@@ -38,6 +42,88 @@ use events::{ContactMessages, RapierEvents};
 use interpolation::PreviousPhysicsPose2d;
 pub(crate) use interpolation::{interpolate_physics_transforms, restore_physics_transforms};
 
+const GRAVITY_METERS_PER_SECOND_SQUARED: f32 = 9.81;
+
+/// Sets the scale used for solver tolerances and default gravity. Insert before the first fixed
+/// step. Bodies and custom gravity are still authored directly in scene units. A running world
+/// keeps its original scale; changing this resource does not rescale authored or live data.
+#[derive(Clone, Copy, Debug, PartialEq, Resource)]
+pub struct Physics2dConfig {
+    pixels_per_meter: f32,
+}
+
+impl Default for Physics2dConfig {
+    fn default() -> Self {
+        Self {
+            pixels_per_meter: 1.0,
+        }
+    }
+}
+
+impl Physics2dConfig {
+    pub fn with_pixels_per_meter(pixels_per_meter: f32) -> Result<Self, PhysicsError> {
+        if !positive_finite(pixels_per_meter)
+            || !(GRAVITY_METERS_PER_SECOND_SQUARED * pixels_per_meter).is_finite()
+        {
+            return Err(PhysicsError::InvalidPixelsPerMeter);
+        }
+        Ok(Self { pixels_per_meter })
+    }
+
+    #[must_use]
+    pub const fn pixels_per_meter(&self) -> f32 {
+        self.pixels_per_meter
+    }
+}
+
+#[derive(Default)]
+pub(super) struct WorldConfigWatch {
+    world: Weak<()>,
+    active: Option<Physics2dConfig>,
+    warned_replacement: bool,
+    warned_scale: bool,
+}
+
+pub(super) fn configure_world(
+    config: Res<Physics2dConfig>,
+    mut physics: ResMut<PhysicsWorld2d>,
+    mut watch: Local<WorldConfigWatch>,
+) {
+    let running = watch.active.is_some();
+    let active = *watch.active.get_or_insert(*config);
+    if active != *config && !watch.warned_scale {
+        watch.warned_scale = true;
+        warn_config(
+            "physics2d.scale-changed",
+            "Ignored a 2D physics scale change after simulation started",
+        );
+    }
+    if !std::ptr::eq(watch.world.as_ptr(), Arc::as_ptr(&physics.identity)) {
+        if running && !watch.warned_replacement {
+            watch.warned_replacement = true;
+            warn_config(
+                "physics2d.world-replaced",
+                "The 2D physics world was replaced after simulation started; live solver state was lost",
+            );
+        }
+        watch.world = Arc::downgrade(&physics.identity);
+        physics.native.integration_parameters.length_unit = active.pixels_per_meter();
+        if !physics.custom_gravity {
+            physics.native.gravity =
+                Vector::NEG_Y * (GRAVITY_METERS_PER_SECOND_SQUARED * active.pixels_per_meter());
+        }
+    }
+}
+
+fn warn_config(code: &str, message: &str) {
+    emit_diagnostic_to_tracing(&Diagnostic {
+        severity: DiagnosticSeverity::Warning,
+        code: Some(code.into()),
+        message: message.into(),
+        location: None,
+    });
+}
+
 /// The latest committed fixed-step physics state. Queries reuse the native acceleration structure.
 ///
 /// Changes in ECS become queryable when the next [`crate::Physics2dSet::Step`] completes. Queries
@@ -45,6 +131,8 @@ pub(crate) use interpolation::{interpolate_physics_transforms, restore_physics_t
 #[derive(Resource, Default)]
 pub struct PhysicsWorld2d {
     pub(super) native: PhysicsWorld,
+    identity: Arc<()>,
+    custom_gravity: bool,
     areas: AreaState,
     pub(super) one_way: OneWayState,
     bodies: EntityHashMap<BodyEntry>,
@@ -84,21 +172,6 @@ impl<'a> CompoundColliderGeometry2d<'a> {
 }
 
 impl PhysicsWorld2d {
-    /// Creates a world for pixel-space simulation. Insert it before the first fixed step.
-    /// The scale sets Rapier's length tolerances and default downward gravity (`9.81 * ppm`).
-    /// Author positions, collider dimensions, linear velocities, and custom gravity directly
-    /// in pixels, pixels per second, and pixels per second squared as appropriate.
-    pub fn with_pixels_per_meter(ppm: f32) -> Result<Self, PhysicsError> {
-        let mut world = Self::default();
-        let gravity = world.native.gravity * ppm;
-        if !positive_finite(ppm) || !gravity.is_finite() {
-            return Err(PhysicsError::InvalidPixelsPerMeter);
-        }
-        world.native.integration_parameters.length_unit = ppm;
-        world.native.gravity = gravity;
-        Ok(world)
-    }
-
     #[must_use]
     pub fn pixels_per_meter(&self) -> f32 {
         self.native.integration_parameters.length_unit
@@ -115,6 +188,7 @@ impl PhysicsWorld2d {
         if !gravity.is_finite() {
             return Err(PhysicsError::InvalidGravity);
         }
+        self.custom_gravity = true;
         let gravity = native_vector(gravity);
         if self.native.gravity != gravity {
             self.native.gravity = gravity;

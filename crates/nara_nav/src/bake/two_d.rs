@@ -15,13 +15,16 @@ use crate::{
     query2d::surface::orient,
 };
 
+mod grid;
+
 /// Polygon geometry in world XY. Rings may use either winding and may repeat their first
 /// vertex once to close the ring.
 #[derive(Clone, Debug)]
 pub struct NavBake2dInput {
-    /// Disjoint, non-touching outer rings. Each ring describes a walkable island.
+    /// Walkable outer rings and islands inside holes. Rings can meet at isolated corners.
     pub walkable: Vec<Vec<Vec2>>,
-    /// Disjoint, non-touching obstacle rings strictly inside the walkable islands.
+    /// Obstacle rings inside walkable space. Axis-aligned rectangular holes are unioned before
+    /// baking. Other rings may meet at corners but cannot cross or share edges.
     pub holes: Vec<Vec<Vec2>>,
     /// Area labels, clipped to walkable space. Later regions take precedence in overlaps.
     pub regions: Vec<NavAreaPolygon2d>,
@@ -39,6 +42,102 @@ impl Default for NavBake2dInput {
             area_costs: DEFAULT_AREA_COSTS,
             off_mesh_links: Vec::new(),
         }
+    }
+}
+
+impl NavBake2dInput {
+    /// Appends a rectangular obstacle rotated counterclockwise in radians about its center.
+    pub fn add_rect_obstacle(
+        &mut self,
+        center: Vec2,
+        half_extents: Vec2,
+        rotation: f32,
+    ) -> Result<&mut Self, NavBake2dError> {
+        if !half_extents.is_finite()
+            || !half_extents.cmpgt(Vec2::ZERO).all()
+            || !rotation.is_finite()
+        {
+            return Err(NavBake2dError::InvalidObstacle);
+        }
+        let orientation = Vec2::from_angle(rotation);
+        let corners = [
+            Vec2::NEG_ONE,
+            Vec2::new(1.0, -1.0),
+            Vec2::ONE,
+            Vec2::new(-1.0, 1.0),
+        ];
+        self.add_obstacle(
+            corners
+                .map(|corner| center + orientation.rotate(corner * half_extents))
+                .into(),
+        )
+    }
+
+    /// Appends a polygonal circle with `segments` equally spaced corners.
+    pub fn add_circle_obstacle(
+        &mut self,
+        center: Vec2,
+        radius: f32,
+        segments: usize,
+    ) -> Result<&mut Self, NavBake2dError> {
+        if segments > MAX_ROWS {
+            return Err(NavBake2dError::TooLarge);
+        }
+        if segments < 3 || !radius.is_finite() || radius <= 0.0 {
+            return Err(NavBake2dError::InvalidObstacle);
+        }
+        let increment = std::f32::consts::TAU / segments as f32;
+        self.add_obstacle(
+            (0..segments)
+                .map(|index| center + radius * Vec2::from_angle(index as f32 * increment))
+                .collect(),
+        )
+    }
+
+    fn add_obstacle(&mut self, vertices: Vec<Vec2>) -> Result<&mut Self, NavBake2dError> {
+        if vertices
+            .iter()
+            .any(|point| !valid_coordinate(point.as_dvec2()))
+        {
+            return Err(NavBake2dError::InvalidObstacle);
+        }
+        self.holes.push(vertices);
+        Ok(self)
+    }
+
+    /// Extracts walkable space from a finite tile grid. The origin is the lower-left corner of
+    /// cell `(0, 0)`, and Y increases with the row index. Solid edge tiles trim the outer boundary.
+    /// Diagonal contacts share a corner only and do not connect separate walkable islands.
+    pub fn from_solid_grid(
+        width: usize,
+        height: usize,
+        tile_size: f32,
+        origin: Vec2,
+        is_solid: impl Fn(usize, usize) -> bool,
+    ) -> Result<Self, NavBake2dError> {
+        grid::check_size(width, height)?;
+        if !tile_size.is_finite() || tile_size <= 0.0 || !origin.is_finite() {
+            return Err(NavBake2dError::InvalidGrid);
+        }
+        let axis = |start: f32, count| {
+            let coordinates: Vec<_> = (0..=count)
+                .map(|index| (f64::from(start) + index as f64 * f64::from(tile_size)) as f32)
+                .collect();
+            (coordinates.windows(2).all(|pair| pair[0] < pair[1])
+                && coordinates
+                    .iter()
+                    .all(|&value| valid_coordinate(DVec2::new(f64::from(value), 0.0))))
+            .then_some(coordinates)
+            .ok_or(NavBake2dError::InvalidGrid)
+        };
+        let columns = axis(origin.x, width)?;
+        let rows = axis(origin.y, height)?;
+        let rings = grid::extract(&columns, &rows, |column, row| !is_solid(column, row))?;
+        Ok(Self {
+            walkable: rings.filled,
+            holes: rings.cutouts,
+            ..Self::default()
+        })
     }
 }
 
@@ -75,6 +174,10 @@ impl NavBake2dContour {
 pub enum NavBake2dError {
     #[error("2D navigation agent radius must be finite and non-negative")]
     InvalidSettings,
+    #[error("2D navigation obstacle needs finite coordinates and positive dimensions")]
+    InvalidObstacle,
+    #[error("2D navigation grid needs positive dimensions and distinct finite tile lines")]
+    InvalidGrid,
     #[error("2D navigation baking exceeds its contour or mesh row limit")]
     TooLarge,
     #[error("2D navigation baking found no walkable triangles")]
@@ -114,7 +217,7 @@ pub enum NavBake2dError {
 /// Intersections are rounded to the asset's `Vec2` precision and shared by both constraints.
 /// Rounded contours that collapse, fold, or still cross between vertices return an error.
 pub fn bake_nav_mesh_2d(
-    input: NavBake2dInput,
+    mut input: NavBake2dInput,
     settings: NavBake2dSettings,
 ) -> Result<NavMesh2dAsset, NavBake2dError> {
     let radius = f64::from(settings.agent_radius);
@@ -124,7 +227,11 @@ pub fn bake_nav_mesh_2d(
     if input.walkable.is_empty() {
         return Err(NavBake2dError::Empty);
     }
-    let contours = input_contours(&input)?;
+    let mut contours = input_contours(&input)?;
+    let walkable_count = input.walkable.len();
+    if grid::merge_rectangles(&mut input, &contours[..walkable_count])? {
+        contours = input_contours(&input)?;
+    }
     let edges = index_edges(&contours);
     validate_contours(&contours, &edges)?;
 
@@ -294,6 +401,46 @@ impl Edge {
             || self.crosses(other)
     }
 
+    fn invalid_boundary_contact(self, other: Self, contours: &[Contour]) -> bool {
+        if !self.intersects(other) {
+            return false;
+        }
+        let Some(shared) = [self.start, self.end]
+            .into_iter()
+            .find(|&point| point == other.start || point == other.end)
+        else {
+            return true;
+        };
+        let rays = |edge: Self| {
+            let points = &contours[edge.contour].vertices;
+            let index = edge.side + usize::from(edge.end == shared);
+            let count = points.len();
+            [
+                points[(index + count - 1) % count] - shared,
+                points[(index + 1) % count] - shared,
+            ]
+        };
+        let [first, last] = rays(self);
+        let [incoming, outgoing] = rays(other);
+        if [first, last].into_iter().any(|along| {
+            [incoming, outgoing]
+                .into_iter()
+                .any(|across| orient(DVec2::ZERO, along, across) == 0.0 && along.dot(across) > 0.0)
+        }) {
+            return true;
+        }
+        let inside_wedge = |ray| {
+            let after_first = orient(DVec2::ZERO, first, ray) > 0.0;
+            let before_last = orient(DVec2::ZERO, ray, last) > 0.0;
+            if orient(DVec2::ZERO, first, last) >= 0.0 {
+                after_first && before_last
+            } else {
+                after_first || before_last
+            }
+        };
+        inside_wedge(incoming) != inside_wedge(outgoing)
+    }
+
     fn distance_squared_to(self, other: Self) -> f64 {
         if self.intersects(other) {
             return 0.0;
@@ -402,7 +549,9 @@ fn validate_contours(contours: &[Contour], edges: &RTree<Edge>) -> Result<(), Na
                 if !adjacent && edge.intersects(*other) {
                     return Err(NavBake2dError::SelfIntersectingContour(contour.id));
                 }
-            } else if contour.id.is_boundary() && other_id.is_boundary() && edge.intersects(*other)
+            } else if contour.id.is_boundary()
+                && other_id.is_boundary()
+                && edge.invalid_boundary_contact(*other, contours)
             {
                 return Err(NavBake2dError::OverlappingBoundaries {
                     first: contour.id,
@@ -420,29 +569,31 @@ fn validate_contours(contours: &[Contour], edges: &RTree<Edge>) -> Result<(), Na
         if !contour.id.is_boundary() {
             continue;
         }
-        containing_contours(edges, contour.vertices[0], &mut inside);
-        let mut enclosed = false;
-        for &other in &inside {
-            let other_id = contours[other].id;
-            if other == index || !other_id.is_boundary() {
-                continue;
-            }
-            if matches!(
-                (contour.id, other_id),
-                (NavBake2dContour::Hole(_), NavBake2dContour::Walkable(_))
-            ) {
-                enclosed = true;
-            } else {
-                return Err(NavBake2dError::OverlappingBoundaries {
-                    first: contour.id,
-                    second: other_id,
-                });
-            }
-        }
+        containing_contours(
+            edges,
+            contour.vertices[0].midpoint(contour.vertices[1]),
+            &mut inside,
+        );
+        inside.remove(&index);
+        let enclosing = |walkable| {
+            inside.iter().copied().filter(move |&other| {
+                let id = contours[other].id;
+                id.is_boundary() && matches!(id, NavBake2dContour::Walkable(_)) == walkable
+            })
+        };
+        let walkable = enclosing(true).count();
+        let holes = enclosing(false).count();
         if let NavBake2dContour::Hole(hole) = contour.id
-            && !enclosed
+            && walkable == 0
         {
             return Err(NavBake2dError::InvalidHole(hole));
+        }
+        if walkable != holes + usize::from(matches!(contour.id, NavBake2dContour::Hole(_))) {
+            let other = enclosing(walkable > holes).next().unwrap();
+            return Err(NavBake2dError::OverlappingBoundaries {
+                first: contour.id,
+                second: contours[other].id,
+            });
         }
     }
     Ok(())
@@ -837,6 +988,166 @@ mod tests {
                 (b - a).perp_dot(c - a) * 0.5
             })
             .sum()
+    }
+
+    #[test]
+    fn adjacent_grid_tiles_merge_and_boundary_tiles_trim_the_map() {
+        let input =
+            NavBake2dInput::from_solid_grid(6, 5, 2.0, Vec2::new(-6.0, -5.0), |column, row| {
+                (2..=3).contains(&column) && row == 2 || column == 0 && row <= 1
+            })
+            .unwrap();
+        assert_eq!(input.walkable.len(), 1);
+        assert_eq!(input.holes.len(), 1);
+        assert_eq!(input.holes[0].len(), 4);
+        let mesh = bake_nav_mesh_2d(input, NavBake2dSettings::default()).unwrap();
+        assert_eq!(total_area(&mesh, 0), 104.0);
+        assert!(area_at(&mesh, Vec2::ZERO).is_none());
+        assert!(area_at(&mesh, Vec2::new(-5.0, -4.0)).is_none());
+    }
+
+    #[test]
+    fn overlapping_and_touching_rectangles_form_one_l_shaped_wall() {
+        let mut input = NavBake2dInput {
+            walkable: vec![rectangle(0.0, 0.0, 10.0, 10.0)],
+            ..Default::default()
+        };
+        input
+            .add_rect_obstacle(Vec2::new(3.0, 4.0), Vec2::new(1.0, 2.0), 0.0)
+            .unwrap()
+            .add_rect_obstacle(Vec2::new(4.0, 3.0), Vec2::ONE, 0.0)
+            .unwrap()
+            .add_rect_obstacle(Vec2::new(5.5, 3.0), Vec2::new(0.5, 1.0), 0.0)
+            .unwrap();
+        let mesh = bake_nav_mesh_2d(input, NavBake2dSettings::default()).unwrap();
+        assert_eq!(total_area(&mesh, 0), 88.0);
+        assert!(area_at(&mesh, Vec2::new(3.0, 5.0)).is_none());
+        assert!(area_at(&mesh, Vec2::new(5.5, 3.0)).is_none());
+        assert!(area_at(&mesh, Vec2::new(5.5, 5.0)).is_some());
+    }
+
+    #[test]
+    fn courtyard_keeps_its_walkable_island_and_nested_solid_tile() {
+        let solid = |column, row| {
+            (1..=7).contains(&column)
+                && (1..=7).contains(&row)
+                && (column == 1 || column == 7 || row == 1 || row == 7 || (column == 4 && row == 4))
+        };
+        let grid = NavBake2dInput::from_solid_grid(9, 9, 1.0, Vec2::ZERO, solid).unwrap();
+        let mut rectangles = NavBake2dInput {
+            walkable: vec![rectangle(0.0, 0.0, 9.0, 9.0)],
+            ..Default::default()
+        };
+        for row in 1..8 {
+            for column in 1..8 {
+                if solid(column, row) {
+                    rectangles
+                        .add_rect_obstacle(
+                            Vec2::new(column as f32, row as f32) + Vec2::splat(0.5),
+                            Vec2::splat(0.5),
+                            0.0,
+                        )
+                        .unwrap();
+                }
+            }
+        }
+        for (source, input) in [("grid", grid), ("rectangles", rectangles)] {
+            let mesh = bake_nav_mesh_2d(input, NavBake2dSettings::default()).unwrap();
+            for row in 0..9 {
+                for column in 0..9 {
+                    let center = Vec2::new(column as f32, row as f32) + Vec2::splat(0.5);
+                    assert_eq!(
+                        area_at(&mesh, center).is_none(),
+                        solid(column, row),
+                        "{source}: {center:?}"
+                    );
+                }
+            }
+            assert_eq!(total_area(&mesh, 0), 56.0, "{source}");
+            let query = NavMesh2dQuery::new(Arc::new(mesh)).unwrap();
+            let filter = NavQueryFilter::default();
+            let inside = Vec2::new(3.5, 4.5);
+            let outside = Vec2::new(0.5, 4.5);
+            assert!(query.contains_point(inside, &filter));
+            assert!(query.contains_point(outside, &filter));
+            assert!(!query.contains_point(Vec2::splat(4.5), &filter));
+            assert!(
+                query
+                    .find_path(inside, Vec2::new(5.5, 4.5), &filter)
+                    .unwrap()
+                    .points()
+                    .len()
+                    > 2
+            );
+            assert!(query.find_path(outside, inside, &filter).is_none());
+        }
+    }
+
+    #[test]
+    fn diagonal_contacts_never_join_walkable_components() {
+        let input =
+            NavBake2dInput::from_solid_grid(2, 2, 1.0, Vec2::ZERO, |column, row| column != row)
+                .unwrap();
+        assert_eq!(input.walkable.len(), 2);
+        let mesh = bake_nav_mesh_2d(input, NavBake2dSettings::default()).unwrap();
+        assert_eq!(total_area(&mesh, 0), 2.0);
+        let query = NavMesh2dQuery::new(Arc::new(mesh)).unwrap();
+        assert!(
+            query
+                .find_path(
+                    Vec2::splat(0.5),
+                    Vec2::splat(1.5),
+                    &NavQueryFilter::default()
+                )
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn rotated_rectangles_and_circles_preserve_their_polygonal_outline() {
+        let mut input = NavBake2dInput {
+            walkable: vec![rectangle(0.0, 0.0, 10.0, 10.0)],
+            ..Default::default()
+        };
+        input
+            .add_rect_obstacle(
+                Vec2::splat(3.0),
+                Vec2::new(1.5, 0.5),
+                std::f32::consts::FRAC_PI_4,
+            )
+            .unwrap()
+            .add_circle_obstacle(Vec2::splat(7.0), 1.0, 12)
+            .unwrap();
+        let mesh = bake_nav_mesh_2d(input, NavBake2dSettings::default()).unwrap();
+        assert!((total_area(&mesh, 0) - 94.0).abs() < 1e-5);
+        assert!(area_at(&mesh, Vec2::splat(3.9)).is_none());
+        assert!(area_at(&mesh, Vec2::new(3.9, 3.0)).is_some());
+        assert!(area_at(&mesh, Vec2::splat(7.0)).is_none());
+    }
+
+    #[test]
+    fn small_grid_boundaries_match_every_tile_including_pinched_contours() {
+        for mask in 0_u32..(1 << 9) {
+            let solid = |column, row| mask & (1_u32 << (row * 3 + column)) != 0;
+            let input = NavBake2dInput::from_solid_grid(3, 3, 1.0, Vec2::ZERO, solid).unwrap();
+            let result = bake_nav_mesh_2d(input, NavBake2dSettings::default());
+            if mask == 511 {
+                assert!(matches!(result, Err(NavBake2dError::Empty)));
+                continue;
+            }
+            let mesh = result.unwrap_or_else(|error| panic!("grid {mask:09b}: {error}"));
+            assert_eq!(total_area(&mesh, 0), f64::from(9 - mask.count_ones()));
+            for row in 0..3 {
+                for column in 0..3 {
+                    let center = Vec2::new(column as f32, row as f32) + Vec2::splat(0.5);
+                    assert_eq!(
+                        area_at(&mesh, center).is_none(),
+                        solid(column, row),
+                        "grid {mask:09b}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]

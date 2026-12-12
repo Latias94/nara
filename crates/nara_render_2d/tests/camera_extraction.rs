@@ -457,11 +457,11 @@ fn zoomed_projection_round_trips_physical_pixels_and_disabled_cameras_keep_their
     let target = RenderTarget::Image(RenderImage2d::allocate_handle().unwrap());
     let viewport = ViewportRect::new(10, 20, 200, 100).unwrap();
     let camera = Camera2d {
-        zoom: 2.0,
         viewport: Some(viewport),
         ..Camera2d::default()
             .with_target(target)
             .with_viewport_height(40.0)
+            .with_zoom(2.0)
             .with_clear_color(Color::WHITE)
             .with_order(7)
     };

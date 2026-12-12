@@ -23,7 +23,7 @@ pub(crate) mod shape;
 
 pub use dispatch::{
     NavTileBakeError, NavTileBakeFocus, NavTileBakeRequest, NavTileBaker, TiledNavMesh3dPlugin,
-    TiledNavMeshStats,
+    TiledNavMeshBakeSettings, TiledNavMeshStats,
 };
 pub use grid::{NavTileBounds, NavTileConfig, NavTileCoord, NavTileError};
 pub use obstacle::{NavObstacleShape3d, NavTileObstacle};
