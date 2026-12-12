@@ -1,0 +1,582 @@
+use nara_app::App;
+use nara_asset::{AssetPlugin, AssetProductRef, image::ImageExtent};
+use nara_core::{AssetId, Color, EntityUuid, Quat, Vec2, Vec3};
+use nara_ecs::{Component, World};
+use nara_reflect::{
+    ComponentRegistryPlugin, ComponentSchemaCatalog, ComponentValue, Schema, component_registry,
+    validate_component_value,
+};
+use nara_render_data::*;
+use nara_scene::{
+    Easing, ScenePlugin,
+    authoring::{SceneAssetRecord, SceneComponent, SceneDocument, SceneEntity},
+    cook::cook_scene,
+    cooked::{CookedRegistry, CookedScene},
+    spatial::Transform3d,
+};
+
+fn entity(index: u32) -> EntityUuid {
+    format!("0193f990-1111-7000-8000-{index:012}")
+        .parse()
+        .unwrap()
+}
+fn heightfield() -> AssetId {
+    "0193f990-1111-7000-8001-000000000001".parse().unwrap()
+}
+fn round_trip<T: Component + Schema + Default>(edited: T) {
+    let schemas = builtin_render_data_schemas().unwrap();
+    let schema = schemas
+        .iter()
+        .find(|schema| schema.id.as_str() == T::COMPONENT_ID)
+        .unwrap();
+    assert_eq!(schema.version.get(), 1);
+    assert!(schema.group().is_some_and(|group| !group.is_empty()));
+    let initial = T::default().encode_component().unwrap();
+    assert_eq!(schema.authoring_initial_value(), Some(&initial));
+    let expected = edited.encode_component().unwrap();
+    assert_ne!(expected, initial);
+    validate_component_value(schema, &initial).unwrap();
+    validate_component_value(schema, &expected).unwrap();
+
+    let mut document = SceneDocument::new("0193f990-1111-7000-8002-000000000001".parse().unwrap());
+    document.assets.insert(
+        "terrain".into(),
+        SceneAssetRecord {
+            id: heightfield(),
+            hint: nara_core::vfs::VfsPath::new("fixture.heightfield.ron").unwrap(),
+        },
+    );
+    for index in 1..=6 {
+        document
+            .entities
+            .push(SceneEntity::new(entity(index), format!("Entity {index}")));
+    }
+    document.entities[0].set(&T::default()).unwrap();
+    document.entities[1].set(&edited).unwrap();
+    let ron = document.to_ron_with(&schemas).unwrap();
+    let parsed = SceneDocument::parse_with(&ron, &schemas).unwrap();
+    assert_eq!(
+        parsed.entities[0]
+            .typed::<T>()
+            .unwrap()
+            .unwrap()
+            .encode_component()
+            .unwrap(),
+        initial
+    );
+    assert_eq!(
+        parsed.entities[1]
+            .typed::<T>()
+            .unwrap()
+            .unwrap()
+            .encode_component()
+            .unwrap(),
+        expected
+    );
+    let catalog = ComponentSchemaCatalog::from_components(schemas.clone()).unwrap();
+    let output = cook_scene(&parsed, &catalog, |_| {
+        Err::<SceneDocument, _>("unexpected prefab")
+    })
+    .unwrap();
+    let mut registry = CookedRegistry::new();
+    registry
+        .register_builtins()
+        .unwrap()
+        .register::<T>()
+        .unwrap();
+    let mut world = World::new();
+    let entities = CookedScene::parse(&output.bytes)
+        .unwrap()
+        .instantiate(&mut world, &registry)
+        .unwrap();
+    let mut exported = parsed;
+    for (index, value) in [(1, &initial), (2, &expected)] {
+        let actual = world.get::<T>(entities[&entity(index)]).unwrap();
+        assert_eq!(&actual.encode_component().unwrap(), value);
+        let mut row = SceneEntity::new(entity(index), "Exported");
+        row.set(actual).unwrap();
+        exported.entities[index as usize - 1] = row;
+    }
+    let parsed =
+        SceneDocument::parse_with(&exported.to_ron_with(&schemas).unwrap(), &schemas).unwrap();
+    for (row, value) in parsed.entities.iter().zip([initial, expected]) {
+        assert_eq!(
+            row.typed::<T>()
+                .unwrap()
+                .unwrap()
+                .encode_component()
+                .unwrap(),
+            value
+        );
+    }
+}
+
+#[test]
+fn wave_11d_2d_rigs_and_emitters_round_trip_through_scene_cook() {
+    round_trip(Skeleton2d {
+        joints: vec![entity(4).into(), entity(3).into()],
+    });
+    round_trip(Bone2d::new(nara_core::Affine2::from_angle_translation(
+        0.45,
+        Vec2::new(-2.0, 0.5),
+    )));
+    round_trip(MeshSkin2d {
+        skeleton: Some(entity(5).into()),
+        normal_map_source: Some(AssetProductRef::primary(heightfield())),
+        normal_scale: 0.75,
+        ..Default::default()
+    });
+    round_trip(GpuParticleEmitter2d {
+        max_particles: 65_001,
+        shape: GpuParticleSpawnShape2d::Circle {
+            radius: 3.0,
+            ring_only: true,
+        },
+        seed: 99,
+        layers: RenderLayerMask::layer(63),
+        texture_source: Some(AssetProductRef::primary(heightfield())),
+        layer: -3,
+        local_space: true,
+        ..Default::default()
+    });
+}
+
+#[test]
+fn colored_outline_and_uuid_camera_targets_round_trip_through_scene_cook() {
+    round_trip(Outline3d::OCCLUDED.with_color(Color::rgb(0.1, 0.8, 0.4)));
+    round_trip(OrbitCamera3d::default().with_target(entity(4)));
+    round_trip(SpringArm3d::default().with_target(entity(5)));
+}
+
+#[test]
+fn terrain_source_requires_four_splat_layers() {
+    for count in [0, 3, 5] {
+        let source = Terrain3dSource {
+            layers: vec![TerrainLayer3d::default(); count],
+            ..Default::default()
+        };
+        assert!(source.encode_component().is_err());
+        assert!(source.encode_postcard().is_err());
+    }
+}
+
+#[test]
+fn water_reflection_strength_schema_limits_authored_values() {
+    assert_eq!(Water3d::default().ssr_strength, 0.65);
+    let schema = Water3d::type_schema().unwrap();
+    for strength in [0.0, 1.0] {
+        let water = Water3d {
+            ssr_strength: strength,
+            ..Water3d::default()
+        };
+        validate_component_value(&schema, &water.encode_component().unwrap()).unwrap();
+    }
+    for strength in [-0.01, 1.01] {
+        let water = Water3d {
+            ssr_strength: strength,
+            ..Water3d::default()
+        };
+        let error = water
+            .encode_component()
+            .and_then(|value| validate_component_value(&schema, &value));
+        assert!(error.is_err(), "out-of-range SSR strength {strength}");
+    }
+}
+
+fn assert_invalid_baked_lighting<T: Schema>(value: ComponentValue, field: &str, reason: &str) {
+    let schema = T::type_schema().unwrap();
+    assert!(schema.has_value_validator());
+    let error = validate_component_value(&schema, &value)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains(field) && error.contains(reason), "{error}");
+
+    let mut document = SceneDocument::new("0193f990-1111-7000-8002-000000000003".parse().unwrap());
+    let mut row = SceneEntity::new(entity(1), "Baked lighting");
+    row.components.insert(
+        schema.id().clone(),
+        SceneComponent::known(schema.version(), value),
+    );
+    document.entities.push(row);
+    let catalog = ComponentSchemaCatalog::from_components([schema]).unwrap();
+    let error = cook_scene(&document, &catalog, |_| {
+        Err::<SceneDocument, _>("unexpected prefab")
+    })
+    .unwrap_err()
+    .to_string();
+    assert!(
+        error.contains(T::COMPONENT_ID) && error.contains(field) && error.contains(reason),
+        "{error}"
+    );
+}
+
+#[test]
+fn cook_rejects_malformed_lightmap_atlas_data_with_field_context() {
+    let atlas = |width, height, pages: Vec<Vec<u16>>| {
+        ComponentValue::map([(
+            "data",
+            ComponentValue::map([
+                ("width", ComponentValue::U64(width)),
+                ("height", ComponentValue::U64(height)),
+                (
+                    "pages",
+                    ComponentValue::List(
+                        pages.into_iter().map(ComponentValue::PackedU16).collect(),
+                    ),
+                ),
+            ]),
+        )])
+    };
+    let white = vec![0x3c00; 4];
+    for (value, field, reason) in [
+        (atlas(0, 1, vec![white.clone()]), "data.width", "extent"),
+        (atlas(1, 0, vec![white.clone()]), "data.height", "extent"),
+        (atlas(1, 1, vec![]), "data.pages", "1 to 256"),
+        (atlas(1, 1, vec![white; 257]), "data.pages", "1 to 256"),
+        (
+            atlas(1, 1, vec![vec![0x3c00; 5]]),
+            "data.pages[0]",
+            "channels",
+        ),
+        (
+            atlas(1, 1, vec![vec![0x7c00, 0, 0, 0x3c00]]),
+            "data.pages[0]",
+            "finite",
+        ),
+    ] {
+        assert_invalid_baked_lighting::<LightmapAtlas3d>(value, field, reason);
+    }
+}
+
+#[test]
+fn cook_rejects_wrong_length_and_nonfinite_irradiance_coefficients() {
+    for (coefficients, reason) in [
+        (vec![0.0; 26], "27 finite"),
+        (vec![f32::NAN; 27], "NonFinitePackedFloat"),
+    ] {
+        assert_invalid_baked_lighting::<IrradianceProbe3d>(
+            ComponentValue::map([("sh", ComponentValue::PackedF32(coefficients))]),
+            "sh",
+            reason,
+        );
+    }
+}
+
+#[test]
+fn registers_all_wave10d_components_with_native_and_reflection_catalogs() {
+    let schemas = builtin_render_data_schemas().unwrap();
+    let mut app = App::new();
+    app.add_plugins((
+        ComponentRegistryPlugin,
+        AssetPlugin,
+        ScenePlugin,
+        RenderDataPlugin,
+    ))
+    .unwrap();
+    register_render_data_schemas(&mut app).unwrap();
+    let reflected = component_registry(app.world()).unwrap();
+    for schema in &schemas {
+        assert!(
+            reflected
+                .components()
+                .iter()
+                .any(|registered| registered == schema)
+        );
+    }
+    // Native loading goes through the actual ScenePlugin registration, including required components.
+    let mut document = SceneDocument::new("0193f990-1111-7000-8002-000000000002".parse().unwrap());
+    let mut row = SceneEntity::new(entity(1), "Wave settings");
+    macro_rules! defaults { ($($component:ty),+ $(,)?) => { $(row.set(&<$component>::default()).unwrap();)+ }; }
+    defaults!(
+        AtmosphericSky3d,
+        DayNightCycle3d,
+        AutoExposure3d,
+        WorldWind3d,
+        GpuParticleEmitter3d,
+        LightmapAtlas3d,
+        IrradianceProbe3d,
+        VirtualCamera3d,
+        CameraBrain3d,
+        TwoBoneIk3d,
+        LookAtIk3d,
+        BoneSocket,
+        Water3d,
+        VolumetricClouds3d,
+        VolumetricGodrays3d,
+        VolumetricFog3d,
+        FogVolume3d,
+        TaaSettings,
+        MotionBlurSettings,
+        DepthOfFieldSettings,
+        SsrSettings,
+        WorldInteractor3d,
+        WaterFloater3d,
+        Terrain3dSource,
+        FoliageField3dSource
+    );
+    document.entities.push(row);
+    let catalog = ComponentSchemaCatalog::from_components(schemas).unwrap();
+    let output = cook_scene(&document, &catalog, |_| {
+        Err::<SceneDocument, _>("unexpected prefab")
+    })
+    .unwrap();
+    let asset = nara_scene::SceneAsset::from_cooked(output.bytes).unwrap();
+    let outcome = nara_scene::instantiate_scene_asset_sync(
+        app.world_mut().unwrap(),
+        heightfield(),
+        &asset,
+        Default::default(),
+    )
+    .unwrap();
+    let world = app.world();
+    let live = world
+        .resource::<nara_scene::SceneManager>()
+        .entities(outcome.instance)
+        .unwrap()[&entity(1)];
+    assert!(world.get::<CameraBrain3d>(live).is_some());
+    assert!(world.get::<WaterFloater3d>(live).is_some());
+    assert!(world.get::<VolumetricFog3d>(live).is_some());
+    assert!(world.get::<FogVolume3d>(live).is_some());
+    assert!(world.get::<TaaSettings>(live).is_some());
+    assert!(world.get::<MotionBlurSettings>(live).is_some());
+    assert!(world.get::<DepthOfFieldSettings>(live).is_some());
+    assert!(world.get::<SsrSettings>(live).is_some());
+}
+
+#[test]
+fn temporal_camera_and_froxel_components_round_trip_through_scene_codecs() {
+    round_trip(TaaSettings {
+        blend_factor: 0.72,
+        ..Default::default()
+    });
+    round_trip(MotionBlurSettings {
+        sample_count: 16,
+        ..Default::default()
+    });
+    round_trip(DepthOfFieldSettings {
+        focus_distance: 12.0,
+        ..Default::default()
+    });
+    round_trip(SsrSettings {
+        max_steps: 32,
+        ..Default::default()
+    });
+    round_trip(VolumetricFog3d {
+        grid_dimensions: FogGridDimensions([39, 30, 24]),
+        ..Default::default()
+    });
+    round_trip(FogVolume3d {
+        shape: FogVolumeShape3d::Ellipsoid,
+        blend_mode: FogVolumeBlend3d::Override,
+        anisotropy_override: Some(0.45),
+        ..Default::default()
+    });
+}
+
+macro_rules! schema_test {
+    ($name:ident, $component:expr) => {
+        #[test]
+        fn $name() {
+            round_trip($component);
+        }
+    };
+}
+schema_test!(
+    atmosphere,
+    AtmosphericSky3d {
+        turbidity: 2.5,
+        cirrus_coverage: 0.7,
+        ..AtmosphericSky3d::sunset()
+    }
+);
+schema_test!(
+    day_night,
+    DayNightCycle3d {
+        paused: true,
+        latitude_deg: -22.0,
+        time_of_day_hours: 18.0,
+        ..Default::default()
+    }
+);
+schema_test!(
+    auto_exposure,
+    AutoExposure3d {
+        max_ev: 5.0,
+        adaptation_speed_down: 2.0,
+        ..Default::default()
+    }
+);
+schema_test!(
+    wind,
+    WorldWind3d {
+        direction: Vec2::Y,
+        speed: 13.0,
+        ..Default::default()
+    }
+);
+schema_test!(
+    gpu_particles,
+    GpuParticleEmitter3d {
+        max_particles: 42,
+        lifetime_range: Vec2::new(0.3, 4.0),
+        spawn_shape: GpuParticleSpawnShape3d::Ring {
+            inner_radius: 1.0,
+            outer_radius: 3.0
+        },
+        blend: VfxBlendMode::Additive,
+        ..Default::default()
+    }
+);
+schema_test!(
+    lightmap,
+    LightmapAtlas3d::from_hdr_pixels(
+        ImageExtent::new(2, 1),
+        vec![vec![[0.1, 1.0, 4.0, 1.0]; 2], vec![[3.0, 0.5, 0.0, 1.0]; 2]]
+    )
+    .unwrap()
+);
+schema_test!(
+    irradiance_probe,
+    IrradianceProbe3d::new(
+        Vec3::new(2.0, 3.0, 4.0),
+        IrradianceSh3d::from_hemisphere(Color::WHITE, Color::rgb(0.1, 0.2, 0.3))
+    )
+);
+schema_test!(
+    virtual_camera,
+    VirtualCamera3d {
+        priority: 4,
+        channel: 3,
+        projection: Some(Projection3d::Orthographic {
+            viewport_height: 8.0,
+            near: 0.0,
+            far: 50.0
+        }),
+        blend_duration: 0.75,
+        blend_easing: Easing::QuadInOut,
+        ..Default::default()
+    }
+);
+schema_test!(
+    camera_brain,
+    CameraBrain3d::new(3).with_default_blend(0.8, Easing::SineOut)
+);
+schema_test!(
+    two_bone,
+    TwoBoneIk3d {
+        root: entity(3).into(),
+        mid: entity(4).into(),
+        tip: entity(5).into(),
+        target_entity: Some(entity(6).into()),
+        pole: Some(IkPole3d::Entity(entity(6).into())),
+        align_tip_rotation: Some(Quat::from_rotation_y(0.3)),
+        weight: 0.8,
+        ..Default::default()
+    }
+);
+schema_test!(
+    look_at,
+    LookAtIk3d {
+        target_entity: Some(entity(3).into()),
+        target_offset: Vec3::Y,
+        max_angular_speed_rad_per_sec: Some(3.0),
+        ..Default::default()
+    }
+);
+schema_test!(
+    bone_socket,
+    BoneSocket {
+        local_offset: Transform3d::from_xyz(1.0, 2.0, 3.0),
+        inherit_scale: true,
+        ..BoneSocket::new(BoneSocketTarget::Named {
+            skeleton_entity: entity(3).into(),
+            bone_name: "Grip".into()
+        })
+    }
+);
+schema_test!(
+    water,
+    Water3d {
+        wave_model: WaterWaveModel::FftSpectrum(OceanSpectrumConfig {
+            resolution: 64,
+            seed: 9,
+            wind_direction: Vec2::Y,
+            ..Default::default()
+        }),
+        render_layers: RenderLayers::layer(4),
+        infinite_ocean: true,
+        ssr_strength: 0.9,
+        ..Default::default()
+    }
+);
+schema_test!(
+    clouds,
+    VolumetricClouds3d {
+        enabled: false,
+        ..Default::default()
+    }
+);
+schema_test!(
+    godrays,
+    VolumetricGodrays3d {
+        density: 0.08,
+        tint: Color::rgb(1.0, 0.6, 0.2),
+        ..Default::default()
+    }
+);
+schema_test!(
+    interactor,
+    WorldInteractor3d {
+        shape: InteractorShape3d::Capsule {
+            half_height: 1.2,
+            radius: 0.4,
+            axis: Vec3::Z
+        },
+        velocity_override: Some(Vec3::X),
+        ..Default::default()
+    }
+);
+schema_test!(
+    floater,
+    WaterFloater3d {
+        buoyancy_force: 80.0,
+        ..WaterFloater3d::hull_box(Vec3::ONE, -0.5)
+    }
+);
+schema_test!(
+    terrain_source,
+    Terrain3dSource {
+        heightfield: Some(AssetProductRef::primary(heightfield())),
+        layers: vec![
+            TerrainLayer3d {
+                roughness: 0.3,
+                base_color_texture: Some(
+                    AssetProductRef::named(heightfield(), "base-color").unwrap()
+                ),
+                normal_texture: Some(AssetProductRef::named(heightfield(), "normal").unwrap()),
+                roughness_ao_texture: Some(
+                    AssetProductRef::named(heightfield(), "roughness-ao").unwrap()
+                ),
+                uv_scale: 0.4,
+                triplanar_blend_sharpness: 6.0,
+                ..Default::default()
+            };
+            4
+        ],
+        slope_layer: Some(2),
+        lod_rings: 6,
+        render_layers: RenderLayers::layer(7),
+        ..Default::default()
+    }
+);
+schema_test!(
+    foliage_source,
+    FoliageField3dSource {
+        heightfield: Some(AssetProductRef::primary(heightfield())),
+        splat_channel: Some(2),
+        seed: 221,
+        wind_direction: Vec2::X,
+        max_blades: 505,
+        ..Default::default()
+    }
+);

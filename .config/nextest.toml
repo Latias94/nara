@@ -7,14 +7,30 @@ max-threads = 2
 
 [[profile.default.overrides]]
 filter = """
-  (package(nara_render_3d) & (kind(test) | test(/gpu::/)))
-  | (package(nara_world_3d) & (kind(test) | test(/gpu/)))
-  | (package(nara_render_core) & (binary(renderer) | binary(compute_graph) | binary(offscreen_runner) | binary(shader_post_process) | test(/gpu::/)))
-  | (package(nara_render_2d) & (binary(multimesh_and_canvas_group) | binary(normal_map_lighting) | binary(skeleton2d_and_gpu_particles) | binary(sprite_render) | test(/gpu::/)))
-  | (package(nara_ui) & test(/overlay::/))
+  (package(nara_render_3d) & ((kind(test) & binary(=integration)) | test(/gpu::/)))
+  | (package(nara_world_3d) & (
+      (kind(test) & binary(=integration))
+      | test(/gpu/)
+      | test(=trees::wind_render_tests::procedural_tree_sway_and_cascade_shadow_survive_large_world_coordinates)))
+  | (package(nara_render_core) & (
+      (binary(=integration) & test(/^(renderer|compute_graph|offscreen_runner|shader_post_process)::/))
+      | test(/gpu::/)
+      | test(=material::material3d::tests::coverage_clamps_finite_values_and_replaces_non_finite_values)))
+  | (package(nara_render_2d) & (
+      (binary(=integration) & test(/^(multimesh_and_canvas_group|normal_map_lighting|skeleton2d_and_gpu_particles|sprite_render)::/))
+      | test(/gpu::/)
+      | test(=material::shader_import::tests::authored_post_process_hot_reloads_in_the_stock_chain_and_reuses_gpu_resources)))
+  | (package(nara_ui) & (test(/overlay::/) | test(=mounted_asset::tests::one_bundle_revision_remains_pending_until_all_image_strips_are_ready)))
   | (package(nara_editor_gizmo) & test(/native_tests/))
-  | (package(nara) & (binary(scene_physics) | binary(ordered_hierarchy) | test(/gpu/)))
-  | (package(nara) & binary(builtin_schema_round_trip) & (test(=cooked_unbounded_lod_draws_the_cooked_mesh_in_a_far_view) | test(=presented_lod_drives_native_world_ui_depth_clicks_and_rtt_picks)))
+  | (package(nara) & (
+      (binary(=integration) & test(/^(scene_physics|ordered_hierarchy)::/))
+      | (binary(=integration) & (
+          test(=builtin_schema_round_trip::cooked_unbounded_lod_draws_the_cooked_mesh_in_a_far_view)
+          | test(=builtin_schema_round_trip::presented_lod_drives_native_world_ui_depth_clicks_and_rtt_picks)))
+      | (binary(=nara-shot) & (
+          test(=smoke::captures_authored_lightmaps_on_meshes_and_model_ancestors)
+          | test(=smoke::captures_multiple_cameras_with_aovs_and_visual_probes)))
+      | test(/gpu/)))
   | test(/pixel/)
 """
 test-group = "gpu"

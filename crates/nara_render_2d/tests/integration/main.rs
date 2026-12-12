@@ -1,0 +1,49 @@
+#[cfg(feature = "runtime")]
+mod camera_extraction;
+#[cfg(feature = "runtime")]
+mod camera_rig;
+#[cfg(feature = "animation")]
+mod clip;
+#[cfg(feature = "material")]
+mod generation_workflow;
+#[cfg(feature = "material")]
+mod material_declaration;
+#[cfg(feature = "sprites")]
+mod mesh2d;
+#[cfg(all(
+    feature = "wgpu",
+    feature = "sprite-render",
+    not(target_family = "wasm")
+))]
+mod multimesh_and_canvas_group;
+#[cfg(all(
+    feature = "sprite-render",
+    feature = "wgpu",
+    not(target_family = "wasm")
+))]
+mod normal_map_lighting;
+#[cfg(feature = "sprites")]
+mod particles;
+#[cfg(all(
+    feature = "material-authoring",
+    feature = "runtime",
+    feature = "shader-wesl",
+    any(unix, windows)
+))]
+mod project_material_reload;
+#[cfg(any(feature = "sprite-render", feature = "sprite-source-hydration"))]
+mod runtime_sprite_assets;
+#[cfg(all(
+    feature = "sprite-render",
+    feature = "wgpu",
+    not(target_family = "wasm")
+))]
+mod skeleton2d_and_gpu_particles;
+#[cfg(feature = "sprite-render")]
+mod spatial_presentation;
+#[cfg(feature = "animation")]
+mod sprite_animation;
+#[cfg(feature = "sprite-source-hydration")]
+mod sprite_property_animation;
+#[cfg(feature = "sprite-render")]
+mod sprite_render;
