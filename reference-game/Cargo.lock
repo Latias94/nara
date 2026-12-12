@@ -2447,6 +2447,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "nara_editor_ipc"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "getrandom",
+ "libc",
+ "nara_dev_protocol",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "windows-sys 0.101.0",
+]
+
+[[package]]
 name = "nara_gameplay_3d"
 version = "0.1.0"
 dependencies = [
@@ -2588,6 +2602,7 @@ dependencies = [
  "nara_content",
  "nara_core",
  "nara_dev_protocol",
+ "nara_editor_ipc",
  "nara_input",
  "nara_nav",
  "nara_pbr_shader",
