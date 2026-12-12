@@ -91,6 +91,23 @@ fn vorbis_stream_plays_from_a_tail_position_and_finishes() {
 }
 
 #[test]
+fn whole_stream_loop_wraps_from_the_last_source_frame_to_the_beginning() {
+    let stream = AudioStream::from_bytes(hex_bytes(include_str!("fixtures/tone.ogg.hex"))).unwrap();
+    let mut mixer = AudioMixer::mock().unwrap();
+    let mut playback = mixer
+        .play_stream(
+            &stream,
+            &AudioBusId::BGM,
+            looping(144, 144, 146).with_full_loop(),
+        )
+        .unwrap();
+    mixer.advance_mock(millis(20));
+    assert_eq!(playback.state(), PlaybackState::Playing);
+    assert_eq!(playback.position(), millis(4));
+    assert!(playback.take_error().is_none());
+}
+
+#[test]
 fn cooked_opus_plays_an_intro_once_then_loops_and_obeys_bus_pause() {
     let cooked = nara_audio::cook_audio(&opus_bytes()).unwrap();
     let stream = AudioStream::from_cooked(cooked).unwrap();
@@ -184,7 +201,7 @@ fn mock_stream_seeks_and_combines_pause_gates() {
     let settings = AudioStreamSettings {
         volume: 0.75,
         start_position: millis(4),
-        loop_region: None,
+        ..Default::default()
     };
     assert!(matches!(
         mixer.play_stream_with_options(

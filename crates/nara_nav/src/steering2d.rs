@@ -120,11 +120,12 @@ impl Default for NavAgent2d {
 impl NavAgent2d {
     #[must_use]
     pub fn autonomous(target: Vec2) -> Self {
-        let mut agent = Self::default();
+        let mut agent = Self::default().with_auto_move(true);
         agent.set_target(target);
         agent
     }
 
+    /// Sets the route goal without changing who applies the solved movement.
     pub fn set_target(&mut self, target: Vec2) {
         if !target.is_finite() {
             self.clear_target();
@@ -134,7 +135,6 @@ impl NavAgent2d {
             self.clear();
             self.target = Some(target);
         }
-        self.auto_move_transform = true;
     }
 
     pub fn clear_target(&mut self) {

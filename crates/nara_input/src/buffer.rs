@@ -2,14 +2,32 @@ use std::{collections::BTreeMap, time::Duration};
 
 use nara_ecs::Resource;
 
-use crate::InputSeatId;
+use crate::{ActionContext, ActionEdge, ActionPhase, InputSeatId};
 
 /// Single-use action presses retained per seat for a caller-defined interval of simulation time.
-/// [`crate::InputPlugin`] ages the buffer once per input frame using the virtual frame delta.
+/// [`crate::InputPlugin`] ages it once per fixed tick, then records configured presses from
+/// that tick's input snapshot. A press in a frame without a fixed step cannot expire before
+/// simulation first sees it. Consume a buffered press only when gameplay can act on it.
 #[derive(Debug, Default, Resource)]
-pub struct ActionBuffer(BTreeMap<InputSeatId, BTreeMap<Box<str>, Duration>>);
+pub struct ActionBuffer {
+    windows: BTreeMap<Box<str>, Duration>,
+    pending: BTreeMap<InputSeatId, BTreeMap<Box<str>, Duration>>,
+}
 
 impl ActionBuffer {
+    /// Automatically records presses of a gameplay action independently for each input seat.
+    /// A zero lifetime disables automatic recording for that action.
+    #[must_use]
+    pub fn with_window(mut self, action: impl Into<Box<str>>, lifetime: Duration) -> Self {
+        let action = action.into();
+        if lifetime.is_zero() {
+            self.windows.remove(action.as_ref());
+        } else {
+            self.windows.insert(action, lifetime);
+        }
+        self
+    }
+
     /// Records an action or refreshes its lifetime. A zero lifetime expires it immediately.
     pub fn record(&mut self, action: impl Into<Box<str>>, lifetime: Duration) {
         self.record_for_seat(InputSeatId::PRIMARY, action, lifetime);
@@ -25,12 +43,15 @@ impl ActionBuffer {
         if lifetime.is_zero() {
             self.consume_for_seat(seat, &action);
         } else {
-            self.0.entry(seat).or_default().insert(action, lifetime);
+            self.pending
+                .entry(seat)
+                .or_default()
+                .insert(action, lifetime);
         }
     }
 
     pub fn tick(&mut self, delta: Duration) {
-        self.0.retain(|_, actions| {
+        self.pending.retain(|_, actions| {
             actions.retain(|_, remaining| {
                 *remaining = remaining.saturating_sub(delta);
                 !remaining.is_zero()
@@ -39,17 +60,32 @@ impl ActionBuffer {
         });
     }
 
+    pub(crate) fn advance(&mut self, delta: Duration, edges: &[ActionEdge]) {
+        self.tick(delta);
+        if self.windows.is_empty() {
+            return;
+        }
+        for edge in edges {
+            if edge.phase == ActionPhase::Started
+                && edge.context.as_str() == ActionContext::GAMEPLAY_NAME
+                && let Some(&lifetime) = self.windows.get(edge.action.as_str())
+            {
+                self.record_for_seat(edge.seat, edge.action.as_str(), lifetime);
+            }
+        }
+    }
+
     pub fn consume(&mut self, action: &str) -> bool {
         self.consume_for_seat(InputSeatId::PRIMARY, action)
     }
 
     pub fn consume_for_seat(&mut self, seat: InputSeatId, action: &str) -> bool {
-        let Some(actions) = self.0.get_mut(&seat) else {
+        let Some(actions) = self.pending.get_mut(&seat) else {
             return false;
         };
         let consumed = actions.remove(action).is_some();
         if actions.is_empty() {
-            self.0.remove(&seat);
+            self.pending.remove(&seat);
         }
         consumed
     }

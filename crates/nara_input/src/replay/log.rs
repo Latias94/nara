@@ -5,7 +5,7 @@ use std::{
 
 use crate::{
     ActionContext, ActionEdge, ActionId, ActionState, ActionValue, InputSeatId,
-    MAX_ACTION_BINDINGS, MAX_SEAT_ACTION_MAPS,
+    fixed::{MAX_FIXED_EDGES, MAX_FIXED_HELD_ACTIONS},
 };
 
 use super::{
@@ -144,9 +144,9 @@ impl ReplayLog {
     /// Maximum number of ticks in one recording or playback session.
     pub const MAX_TICKS: usize = 1_000_000;
     /// Maximum number of held action keys in one tick, across all seats and contexts.
-    pub const MAX_HELD_ACTIONS_PER_TICK: usize = MAX_ACTION_BINDINGS * MAX_SEAT_ACTION_MAPS;
+    pub const MAX_HELD_ACTIONS_PER_TICK: usize = MAX_FIXED_HELD_ACTIONS;
     /// Maximum number of ordered action edges in one tick.
-    pub const MAX_EDGES_PER_TICK: usize = 2 * Self::MAX_HELD_ACTIONS_PER_TICK;
+    pub const MAX_EDGES_PER_TICK: usize = MAX_FIXED_EDGES;
 
     #[must_use]
     pub fn ticks(&self) -> &[RecordedTick] {

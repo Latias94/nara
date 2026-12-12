@@ -80,6 +80,21 @@ fn expand_resource(input: &mut DeriveInput) -> Result<TokenStream2> {
     })
 }
 
+#[proc_macro_derive(Message)]
+pub fn derive_message(input: TokenStream) -> TokenStream {
+    let input = parse_macro_input!(input as DeriveInput);
+    let ecs = match ecs_path() {
+        Ok(ecs) => ecs,
+        Err(error) => return error.into_compile_error().into(),
+    };
+    let name = &input.ident;
+    let (impl_generics, type_generics, where_clause) = input.generics.split_for_impl();
+    quote! {
+        impl #impl_generics #ecs::message::Message for #name #type_generics #where_clause {}
+    }
+    .into()
+}
+
 #[proc_macro_derive(ScheduleLabel)]
 pub fn derive_schedule_label(input: TokenStream) -> TokenStream {
     derive_ecs_label(input, "ScheduleLabel")

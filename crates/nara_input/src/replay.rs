@@ -1,7 +1,7 @@
 //! Fixed-tick action capture and deterministic replay validation.
 
 #[cfg(feature = "serde")]
-mod bounded;
+pub(crate) mod bounded;
 mod comparison;
 mod digest;
 #[cfg(all(feature = "serde", any(unix, windows)))]
@@ -22,7 +22,10 @@ use std::time::Duration;
 
 use nara_ecs::{Resource, World};
 
-use crate::{ActionContext, ActionEdge, ActionId, ActionState, ActionValue, InputSeatId};
+#[cfg(test)]
+use crate::{ActionContext, ActionEdge, ActionId, ActionValue, InputSeatId};
+
+pub use crate::fixed::{FixedInput, RecordedActions};
 
 pub use digest::{CanonicalDigest, CanonicalDigestError};
 #[cfg(all(feature = "serde", any(unix, windows)))]
@@ -48,37 +51,6 @@ pub const MAX_REPLAY_JSON_BYTES: u32 = 64 * 1024 * 1024;
 pub const NARA_REPLAY_LOG_ENV: &str = "NARA_REPLAY_LOG";
 pub const NARA_REPLAY_REPORT_ENV: &str = "NARA_REPLAY_REPORT_OUT";
 pub const NARA_REPLAY_VERIFICATION_ENV: &str = "NARA_REPLAY_VERIFICATION";
-
-/// The resolved actions for this fixed step. Simulation systems can read it in place of
-/// `ActionState`. Live input and UI remain available through their normal resources.
-/// Each tick samples the latest held actions. Ordered edges and relative axes accumulate between
-/// ticks and are consumed once. Relative axes contribute only for the tick that consumes them.
-#[derive(Debug, Default, Resource)]
-pub struct FixedInput(ActionState);
-
-/// A resolved fixed-input snapshot. Scripted headless drivers can construct held values directly.
-#[derive(Debug, Default, Clone, PartialEq)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-pub struct RecordedActions {
-    #[cfg_attr(
-        feature = "serde",
-        serde(deserialize_with = "bounded::vec::<_, _, { ReplayLog::MAX_HELD_ACTIONS_PER_TICK }>")
-    )]
-    pub(crate) held: Vec<(InputSeatId, ActionId, ActionContext, ActionValue)>,
-    #[cfg_attr(
-        feature = "serde",
-        serde(deserialize_with = "bounded::vec::<_, _, { ReplayLog::MAX_EDGES_PER_TICK }>")
-    )]
-    pub(crate) edges: Vec<ActionEdge>,
-    #[cfg_attr(
-        feature = "serde",
-        serde(
-            default,
-            deserialize_with = "bounded::vec::<_, _, { ReplayLog::MAX_HELD_ACTIONS_PER_TICK }>"
-        )
-    )]
-    pub(crate) progress: Vec<(InputSeatId, ActionId, ActionContext, f32)>,
-}
 
 /// A captured fixed tick with its simulation checksum.
 #[derive(Debug, Clone, PartialEq)]

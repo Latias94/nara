@@ -123,12 +123,67 @@ impl RenderLayerMask {
 pub struct CollisionLayerMask(pub u32);
 
 impl CollisionLayerMask {
+    pub const MAX_LAYERS: u8 = 32;
+    pub const NONE: Self = Self(0);
+    pub const DEFAULT: Self = Self(1);
     pub const ALL: Self = Self(u32::MAX);
+
+    /// Out-of-range layer indices yield an empty mask.
+    #[must_use]
+    pub const fn layer(layer: u8) -> Self {
+        if layer < Self::MAX_LAYERS {
+            Self(1u32 << layer)
+        } else {
+            Self::NONE
+        }
+    }
+
+    /// Builds a mask from the valid indices in `layers`.
+    #[must_use]
+    pub fn from_layers(layers: impl IntoIterator<Item = u8>) -> Self {
+        layers.into_iter().fold(Self::NONE, Self::with)
+    }
+
+    #[must_use]
+    pub const fn with(self, layer: u8) -> Self {
+        self.union(Self::layer(layer))
+    }
+
+    #[must_use]
+    pub const fn without(self, layer: u8) -> Self {
+        Self(self.0 & !Self::layer(layer).0)
+    }
+
+    #[must_use]
+    pub const fn contains(self, layer: u8) -> bool {
+        self.intersects(Self::layer(layer))
+    }
+
+    #[must_use]
+    pub const fn intersects(self, other: Self) -> bool {
+        self.0 & other.0 != 0
+    }
+
+    #[must_use]
+    pub const fn union(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+
+    #[must_use]
+    pub const fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+}
+
+impl Default for CollisionLayerMask {
+    fn default() -> Self {
+        Self::DEFAULT
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::RenderLayerMask;
+    use super::{CollisionLayerMask, RenderLayerMask};
 
     #[test]
     fn layer_mask_operations_and_iteration() {
@@ -145,5 +200,21 @@ mod tests {
         assert!(!mask.without(3).intersects(other));
         assert!(RenderLayerMask::NONE.is_empty());
         assert!(RenderLayerMask::ALL.intersects(RenderLayerMask::DEFAULT));
+    }
+
+    #[test]
+    fn collision_masks_combine_layers_without_out_of_range_shifts() {
+        let default = CollisionLayerMask::default();
+        let other = CollisionLayerMask::from_layers([3, 31, 31, 32, 255]);
+        let mask = default.union(other);
+        assert_eq!(default, CollisionLayerMask::layer(0));
+        assert_eq!(mask, default.with(3).with(31));
+        assert!(mask.contains(31));
+        assert!(!mask.contains(32));
+        assert_eq!(mask.with(32).without(255), mask);
+        assert_eq!(mask.without(0), other);
+        assert!(!other.intersects(default));
+        assert!(CollisionLayerMask::ALL.intersects(other));
+        assert!(CollisionLayerMask::layer(32).is_empty());
     }
 }

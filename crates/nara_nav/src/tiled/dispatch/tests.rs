@@ -52,11 +52,11 @@ impl Driver {
         self.state.run_frame(
             grid,
             &mut self.stats,
-            &BakeSettings {
-                max_concurrent: capacity,
-                max_dispatches: capacity,
+            &TiledNavMeshBakeSettings {
+                max_concurrent_bakes: capacity,
+                max_dispatches_per_frame: capacity,
                 deterministic: false,
-                obstacle_epsilon: 0.001,
+                obstacle_change_epsilon: 0.001,
             },
             NavTileBakeFocus::default(),
             |_, _, request| {
@@ -108,11 +108,11 @@ fn replacing_the_baker_requeues_running_tiles_and_discards_their_old_results() {
     driver.state.run_frame(
         &mut grid,
         &mut driver.stats,
-        &BakeSettings {
-            max_concurrent: 4,
-            max_dispatches: 2,
+        &TiledNavMeshBakeSettings {
+            max_concurrent_bakes: 4,
+            max_dispatches_per_frame: 2,
             deterministic: true,
-            obstacle_epsilon: 0.0,
+            obstacle_change_epsilon: 0.0,
         },
         NavTileBakeFocus::default(),
         |baker, coord, request| {
@@ -503,11 +503,11 @@ fn permanent_errors_stop_and_retries_back_off_without_starving_distant_work() {
         grid.mark_dirty(coord).unwrap();
     }
     let mut order = Vec::new();
-    let settings = BakeSettings {
-        max_concurrent: 1,
-        max_dispatches: 1,
+    let settings = TiledNavMeshBakeSettings {
+        max_concurrent_bakes: 1,
+        max_dispatches_per_frame: 1,
         deterministic: true,
-        obstacle_epsilon: 0.0,
+        obstacle_change_epsilon: 0.0,
     };
     for _ in 0..10 {
         driver.state.run_frame(

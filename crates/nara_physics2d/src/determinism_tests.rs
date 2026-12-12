@@ -99,7 +99,12 @@ fn independent_contact_stacks_match_every_tick() {
 
 #[test]
 fn pixel_world_configures_gravity_and_rejects_invalid_scales() {
-    let mut physics = PhysicsWorld2d::with_pixels_per_meter(100.0).unwrap();
+    let mut app = App::new();
+    app.insert_resource(crate::Physics2dConfig::with_pixels_per_meter(100.0).unwrap())
+        .unwrap();
+    app.add_plugin(Physics2dPlugin).unwrap();
+    app.step_fixed(FixedTime::DEFAULT_TIMESTEP).unwrap();
+    let mut physics = app.world_mut().unwrap().resource_mut::<PhysicsWorld2d>();
     assert_eq!(physics.pixels_per_meter(), 100.0);
     assert_eq!(
         physics.gravity(),
@@ -110,7 +115,7 @@ fn pixel_world_configures_gravity_and_rejects_invalid_scales() {
     assert_eq!(physics.gravity(), custom_gravity);
     for scale in [0.0, -1.0, f32::NAN, f32::INFINITY, f32::MAX] {
         assert!(matches!(
-            PhysicsWorld2d::with_pixels_per_meter(scale),
+            crate::Physics2dConfig::with_pixels_per_meter(scale),
             Err(PhysicsError::InvalidPixelsPerMeter)
         ));
     }
@@ -120,7 +125,7 @@ fn scaled_trajectory(scale: f32) -> Vec<(Vec2, Velocity2d, bool)> {
     let mut app = App::new();
     app.add_plugin(Physics2dPlugin).unwrap();
     let world = app.world_mut().unwrap();
-    world.insert_resource(PhysicsWorld2d::with_pixels_per_meter(scale).unwrap());
+    world.insert_resource(crate::Physics2dConfig::with_pixels_per_meter(scale).unwrap());
     let frictionless = PhysicsMaterial2d {
         friction: 0.0,
         ..Default::default()

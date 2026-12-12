@@ -1,13 +1,17 @@
 //! Finite immutable action definitions shared by code and native source files.
 
-use std::{any::Any, collections::BTreeSet, error::Error, fmt, mem::size_of, sync::Arc};
+use std::{
+    any::Any, collections::BTreeSet, convert::Infallible, error::Error, fmt, mem::size_of,
+    sync::Arc,
+};
 
 use nara_core::{ByteLimit, ItemLimit};
 
 use crate::{
-    ActionBinding, ActionContext, ActionId, ActionMap, ActionTransform, ActionValueKind,
-    Axis2dBinding, AxisDirection, BindingId, BindingOverride, InputBinding, InputLimits, KeyCode,
-    MouseAxis, RebindOverrideRecovery, RebindOverrides,
+    ActionBinding, ActionContext, ActionId, ActionIdError, ActionMap, ActionTransform,
+    ActionValueKind, Axis2dBinding, AxisDirection, BindingId, BindingOverride, GamepadAxis,
+    GamepadButton, InputBinding, InputLimits, KeyCode, MouseAxis, RadialDeadZone,
+    RebindOverrideRecovery, RebindOverrides,
 };
 
 #[cfg(feature = "serde")]
@@ -152,6 +156,7 @@ pub enum RebindPolicy {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum ActionMapError {
+    InvalidActionId(ActionIdError),
     LimitExceeded {
         kind: ActionMapLimitKind,
         required: usize,
@@ -197,6 +202,7 @@ pub enum ActionMapError {
 impl fmt::Display for ActionMapError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::InvalidActionId(error) => error.fmt(f),
             Self::LimitExceeded {
                 kind,
                 required,
@@ -254,7 +260,26 @@ impl fmt::Display for ActionMapError {
         }
     }
 }
-impl Error for ActionMapError {}
+impl Error for ActionMapError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::InvalidActionId(error) => Some(error),
+            _ => None,
+        }
+    }
+}
+
+impl From<ActionIdError> for ActionMapError {
+    fn from(error: ActionIdError) -> Self {
+        Self::InvalidActionId(error)
+    }
+}
+
+impl From<Infallible> for ActionMapError {
+    fn from(error: Infallible) -> Self {
+        match error {}
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -640,6 +665,16 @@ impl ActionMapBuilder {
         }
     }
 
+    /// Starts with the default limits and the `gameplay` context enabled.
+    #[must_use]
+    pub fn gameplay() -> Self {
+        let mut builder = Self::default();
+        builder
+            .declare_context(ActionContext::gameplay(), true)
+            .expect("default action map limits admit gameplay");
+        builder
+    }
+
     pub fn declare_context(
         &mut self,
         context: ActionContext,
@@ -670,26 +705,38 @@ impl ActionMapBuilder {
     }
 
     /// Binds a keyboard button in the declared `gameplay` context.
-    pub fn bind_key(
+    pub fn bind_key<A: TryInto<ActionId>>(
         &mut self,
-        action: ActionId,
+        action: A,
         key: KeyCode,
-    ) -> Result<&mut Self, ActionMapError> {
-        self.bind(ActionBinding::key(action, key))
+    ) -> Result<&mut Self, ActionMapError>
+    where
+        ActionMapError: From<A::Error>,
+    {
+        self.bind(ActionBinding::key(action.try_into()?, key))
     }
 
     /// Binds A/D and S/W to the X and Y components of a gameplay action.
-    pub fn wasd(&mut self, action: ActionId) -> Result<&mut Self, ActionMapError> {
+    pub fn wasd<A: TryInto<ActionId>>(&mut self, action: A) -> Result<&mut Self, ActionMapError>
+    where
+        ActionMapError: From<A::Error>,
+    {
         self.bind_direction_keys(
-            action,
+            action.try_into()?,
             [KeyCode::KeyA, KeyCode::KeyD, KeyCode::KeyS, KeyCode::KeyW],
         )
     }
 
     /// Binds the arrow keys to the X and Y components of a gameplay action.
-    pub fn arrow_keys(&mut self, action: ActionId) -> Result<&mut Self, ActionMapError> {
+    pub fn arrow_keys<A: TryInto<ActionId>>(
+        &mut self,
+        action: A,
+    ) -> Result<&mut Self, ActionMapError>
+    where
+        ActionMapError: From<A::Error>,
+    {
         self.bind_direction_keys(
-            action,
+            action.try_into()?,
             [
                 KeyCode::ArrowLeft,
                 KeyCode::ArrowRight,
@@ -697,6 +744,60 @@ impl ActionMapBuilder {
                 KeyCode::ArrowUp,
             ],
         )
+    }
+
+    /// Binds the left stick as a 2D action with the default radial dead zone.
+    pub fn gamepad_left_stick<A: TryInto<ActionId>>(
+        &mut self,
+        context: ActionContext,
+        action: A,
+    ) -> Result<&mut Self, ActionMapError>
+    where
+        ActionMapError: From<A::Error>,
+    {
+        self.bind_axis_2d_in(
+            context,
+            action,
+            Axis2dBinding::Gamepad {
+                x: GamepadAxis::LeftStickX,
+                y: GamepadAxis::LeftStickY,
+                dead_zone: RadialDeadZone::default(),
+            },
+        )
+    }
+
+    /// Binds standard D-pad buttons as a 2D action, with right and up positive.
+    pub fn gamepad_dpad<A: TryInto<ActionId>>(
+        &mut self,
+        context: ActionContext,
+        action: A,
+    ) -> Result<&mut Self, ActionMapError>
+    where
+        ActionMapError: From<A::Error>,
+    {
+        let button = |button: GamepadButton| InputBinding::GamepadButton(button.code());
+        self.bind_axis_2d_in(
+            context,
+            action,
+            Axis2dBinding::Digital {
+                left: button(GamepadButton::DPadLeft),
+                right: button(GamepadButton::DPadRight),
+                down: button(GamepadButton::DPadDown),
+                up: button(GamepadButton::DPadUp),
+            },
+        )
+    }
+
+    pub fn bind_gamepad_button<A: TryInto<ActionId>>(
+        &mut self,
+        context: ActionContext,
+        action: A,
+        button: GamepadButton,
+    ) -> Result<&mut Self, ActionMapError>
+    where
+        ActionMapError: From<A::Error>,
+    {
+        self.bind(ActionBinding::gamepad_button(action.try_into()?, button).with_context(context))
     }
 
     fn bind_direction_keys(
@@ -896,21 +997,28 @@ impl ActionMapBuilder {
     }
 
     /// Binds a native 2D source in the declared `gameplay` context.
-    pub fn bind_axis_2d(
+    pub fn bind_axis_2d<A: TryInto<ActionId>>(
         &mut self,
-        action: ActionId,
+        action: A,
         source: Axis2dBinding,
-    ) -> Result<&mut Self, ActionMapError> {
+    ) -> Result<&mut Self, ActionMapError>
+    where
+        ActionMapError: From<A::Error>,
+    {
         self.bind_axis_2d_in(ActionContext::gameplay(), action, source)
     }
 
     /// Adds a complete 2D source atomically. Digital directions are individually rebindable.
-    pub fn bind_axis_2d_in(
+    pub fn bind_axis_2d_in<A: TryInto<ActionId>>(
         &mut self,
         context: ActionContext,
-        action: ActionId,
+        action: A,
         source: Axis2dBinding,
-    ) -> Result<&mut Self, ActionMapError> {
+    ) -> Result<&mut Self, ActionMapError>
+    where
+        ActionMapError: From<A::Error>,
+    {
+        let action = action.try_into()?;
         let pair = |x, y, dead_zone| {
             ActionBinding::new(action.clone(), x, ActionTransform::Axis2d { y, dead_zone })
                 .with_context(context.clone())

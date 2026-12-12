@@ -86,6 +86,14 @@ impl Camera2d {
         self
     }
 
+    /// Sets magnification independently of the authored viewport height. Use a positive,
+    /// finite factor; `2.0` halves the visible world-space height.
+    #[must_use]
+    pub const fn with_zoom(mut self, zoom: f32) -> Self {
+        self.zoom = zoom;
+        self
+    }
+
     #[must_use]
     pub fn with_clear_color(mut self, color: impl Into<Option<Color>>) -> Self {
         self.clear_color = color.into();
@@ -107,6 +115,8 @@ impl Camera2d {
     /// Unprojects target raster pixels with the supplied camera pose and resolved viewport.
     /// Coordinates outside the viewport are extrapolated. For a rigged view, use
     /// [`ExtractedView::viewport_to_world`](nara_render_core::ExtractedView::viewport_to_world).
+    /// For logical window pointer positions, use [`WorldPointer::window_to_world`](nara_render_core::WorldPointer::window_to_world)
+    /// instead; it accounts for window scaling and the presented viewport.
     #[must_use]
     pub fn screen_to_world(
         &self,

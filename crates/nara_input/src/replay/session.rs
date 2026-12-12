@@ -1,12 +1,8 @@
-use std::ops::Deref;
-
 use nara_app::{
     App, CoreStage, FixedTime, FixedUpdateSet, Plugin, PluginCategory, PluginDeclaration,
     PluginError, PluginId,
 };
-use nara_ecs::{
-    DetectChangesMut, IntoScheduleConfigs, Res, ResMut, World, bevy_ecs::error::BevyError,
-};
+use nara_ecs::{IntoScheduleConfigs, World, bevy_ecs::error::BevyError};
 
 use crate::{ActionState, INPUT_PLUGIN_ID};
 
@@ -15,14 +11,6 @@ use super::{
     ReplayError, ReplayLog, ReplayMetadata, ReplayMetadataError, SimulationObserver,
     comparison::bit_exact_difference,
 };
-
-impl Deref for FixedInput {
-    type Target = ActionState;
-
-    fn deref(&self) -> &Self::Target {
-        &self.0
-    }
-}
 
 impl FixedInputReplay {
     pub(crate) fn accepts_live_input(&self) -> bool {
@@ -104,6 +92,34 @@ impl FixedInputReplay {
         self.error = Some(error);
         BevyError::error(error)
     }
+
+    pub(crate) fn capture_tick(
+        &mut self,
+        time: &FixedTime,
+        live: &mut ActionState,
+        input: &mut FixedInput,
+    ) -> Result<(), BevyError> {
+        let (Mode::Playing { log, cursor, .. } | Mode::Reproducing { log, cursor, .. }) =
+            &self.mode
+        else {
+            return input.capture_live(live, time.tick()).map_err(|error| {
+                self.fail(ReplayError::PendingInputLimitExceeded { tick: error.0 })
+            });
+        };
+        live.track_fixed_input(false);
+        if let Some(error) = self.error {
+            return Err(BevyError::error(error));
+        }
+        let tick = time.tick();
+        let Some(entry) = log.ticks.get(*cursor) else {
+            return Err(self.fail(ReplayError::Exhausted { tick }));
+        };
+        if let Err(error) = entry.check_clock(tick, time.delta()) {
+            return Err(self.fail(error));
+        }
+        input.0.load_recorded(&entry.actions);
+        Ok(())
+    }
 }
 
 impl Plugin for FixedInputReplayPlugin {
@@ -115,49 +131,12 @@ impl Plugin for FixedInputReplayPlugin {
     }
 
     fn build(&self, app: &mut App) -> Result<(), PluginError> {
-        app.init_resource::<FixedInput>()?
-            .init_resource::<FixedInputReplay>()?
-            .add_systems(
-                CoreStage::FixedUpdate,
-                capture.before(FixedUpdateSet::Prepare),
-            )?
-            .add_systems(
-                CoreStage::FixedUpdate,
-                verify.after(FixedUpdateSet::Finalize),
-            )?;
+        app.init_resource::<FixedInputReplay>()?.add_systems(
+            CoreStage::FixedUpdate,
+            verify.after(FixedUpdateSet::Finalize),
+        )?;
         Ok(())
     }
-}
-
-fn capture(
-    time: Res<FixedTime>,
-    mut live: ResMut<ActionState>,
-    mut replay: ResMut<FixedInputReplay>,
-    mut input: ResMut<FixedInput>,
-) -> Result<(), BevyError> {
-    let live = live.bypass_change_detection();
-    let (Mode::Playing { log, cursor, .. } | Mode::Reproducing { log, cursor, .. }) = &replay.mode
-    else {
-        let actions = live.take_fixed_input().ok_or_else(|| {
-            replay.fail(ReplayError::PendingInputLimitExceeded { tick: time.tick() })
-        })?;
-        input.0.load_recorded(&actions);
-        return Ok(());
-    };
-    live.track_fixed_input(false);
-    if let Some(error) = replay.error {
-        return Err(BevyError::error(error));
-    }
-    let tick = time.tick();
-    let delta = time.delta();
-    let Some(entry) = log.ticks.get(*cursor) else {
-        return Err(replay.fail(ReplayError::Exhausted { tick }));
-    };
-    if let Err(error) = entry.check_clock(tick, delta) {
-        return Err(replay.fail(error));
-    }
-    input.0.load_recorded(&entry.actions);
-    Ok(())
 }
 
 fn verify(world: &mut World) -> Result<(), BevyError> {

@@ -351,7 +351,7 @@ fn three_layer_pipeline_calibrates_actions_while_preserving_raw_layer1_state() {
 }
 
 #[test]
-fn consume_before_resolve_actions_blocks_buttons_and_consumed_deadzone_stick_never_leaks() {
+fn consume_before_calibration_blocks_buttons_and_consumed_deadzone_stick_never_leaks() {
     use nara_ecs::schedule::IntoScheduleConfigs;
     use nara_input::{ButtonTransitionPhase, InputFrame, InputSet, KeyCode};
 
@@ -376,7 +376,7 @@ fn consume_before_resolve_actions_blocks_buttons_and_consumed_deadzone_stick_nev
     app.add_plugin(InputPlugin).unwrap();
     app.insert_resource(ActionMaps::new(map)).unwrap();
     app.init_resource::<Seen>().unwrap();
-    // Custom router ordered `.before(InputSet::ResolveActions)` in PreUpdate consumes Space and
+    // Custom router ordered `.before(InputSet::CalibrateInput)` in PreUpdate consumes Space and
     // LeftStickX, while leaving LeftStickY unconsumed.
     app.add_systems(
         CoreStage::PreUpdate,
@@ -401,7 +401,7 @@ fn consume_before_resolve_actions_blocks_buttons_and_consumed_deadzone_stick_nev
                 }
             }
         })
-        .before(InputSet::ResolveActions),
+        .before(InputSet::CalibrateInput),
     )
     .unwrap();
     app.add_systems(
@@ -429,7 +429,7 @@ fn consume_before_resolve_actions_blocks_buttons_and_consumed_deadzone_stick_nev
         .set(DeviceCalibrationKey::DefaultGamepad, pad_profile)
         .unwrap();
 
-    // Send Space (consumed before ResolveActions), LeftStickX = 0.3 (consumed inside radial
+    // Send Space (consumed before calibration), LeftStickX = 0.3 (consumed inside radial
     // deadzone), and LeftStickY = 0.6 (unconsumed).
     let world = app.world_mut().unwrap();
     world.write_message(InputEdge::primary(InputEdgeKind::Key {
@@ -455,7 +455,7 @@ fn consume_before_resolve_actions_blocks_buttons_and_consumed_deadzone_stick_nev
     let seen = app.world().resource::<Seen>();
     assert!(
         !seen.fired,
-        "Space consumed before ResolveActions must not trigger gameplay action"
+        "Space consumed before calibration must not trigger gameplay action"
     );
     assert_eq!(
         seen.x, 0.0,

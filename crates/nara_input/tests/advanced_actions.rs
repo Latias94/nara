@@ -442,20 +442,21 @@ fn chord_reacts_to_each_modifier_and_never_uses_other_seats_or_consumed_presses(
 }
 
 #[test]
-fn plugin_expires_buffer_entries_independently_per_seat_and_exact_step() {
+fn plugin_expires_buffer_entries_on_fixed_ticks_independently_per_seat() {
+    let step = nara_app::FixedTime::DEFAULT_TIMESTEP;
     let mut app = app_with(ActionMap::default());
     let world = app.world_mut().unwrap();
     let mut buffer = world.resource_mut::<ActionBuffer>();
-    buffer.record("jump", Duration::from_millis(60));
-    buffer.record_for_seat(PLAYER_TWO, "jump", Duration::from_millis(70));
-    buffer.record_for_seat(PLAYER_TWO, "dash", Duration::from_millis(70));
-    advance(&mut app, 30);
-    app.step_fixed(Duration::from_millis(30)).unwrap();
+    buffer.record("jump", step * 2);
+    buffer.record_for_seat(PLAYER_TWO, "jump", step * 3);
+    buffer.record_for_seat(PLAYER_TWO, "dash", step * 3);
+    app.update_with_delta(step).unwrap();
+    app.step_fixed(step).unwrap();
     let mut buffer = app.world_mut().unwrap().resource_mut::<ActionBuffer>();
     assert!(!buffer.consume("jump"));
     assert!(buffer.consume_for_seat(PLAYER_TWO, "jump"));
     assert!(!buffer.consume_for_seat(PLAYER_TWO, "jump"));
-    advance(&mut app, 10);
+    app.step_fixed(step).unwrap();
     assert!(
         !app.world_mut()
             .unwrap()

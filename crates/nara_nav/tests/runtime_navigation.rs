@@ -90,11 +90,10 @@ fn obstacle(app: &mut App, at: Vec3, radius: f32, carve: bool) -> Entity {
     app.world_mut()
         .unwrap()
         .spawn((
-            Transform3d::from_translation(at),
+            Transform3d::from_translation(at + Vec3::Y * 0.875),
             NavObstacle3d {
-                radius,
                 carve,
-                ..Default::default()
+                ..NavObstacle3d::cylinder(radius, 1.75)
             },
         ))
         .id()
@@ -109,6 +108,13 @@ fn link(start: Vec3, end: Vec3, cost_multiplier: f32, area: NavAreaId, tag: u32)
         area,
         tag,
     }
+}
+
+#[test]
+fn agent_inserts_a_transform_on_spawn() {
+    let mut world = nara_ecs::World::new();
+    let agent = world.spawn(NavAgent3d::default());
+    assert_eq!(agent.get::<Transform3d>(), Some(&Transform3d::default()));
 }
 
 #[test]
@@ -597,7 +603,7 @@ fn agent_passes_a_stationary_non_carving_circle_centered_on_its_route() {
     }
     assert!(separation >= 0.84, "minimum separation {separation}");
     assert!(detour >= 0.8, "lateral progress {detour}");
-    assert_eq!(pose(&app, circle).translation, center);
+    assert_eq!(pose(&app, circle).translation, center + Vec3::Y * 0.875);
     assert!(nav(&app).raycast(start, goal).is_none());
     assert!(pose(&app, walker).translation.abs_diff_eq(goal, 1e-4));
     assert!(agent(&app, walker).is_finished());
@@ -623,7 +629,7 @@ fn agent_avoids_a_moving_non_carving_obstacle_crossing_its_route() {
             .unwrap()
             .get_mut::<Transform3d>(circle)
             .unwrap()
-            .translation = center;
+            .translation = center + Vec3::Y * 0.875;
         tick(&mut app);
         let at = pose(&app, walker).translation;
         separation = separation.min(at.distance(center));
@@ -674,7 +680,7 @@ fn a_moved_carve_invalidates_the_corridor_and_a_distant_carve_preserves_progress
         .unwrap()
         .get_mut::<Transform3d>(circle)
         .unwrap()
-        .translation = center;
+        .translation = center + Vec3::Y * 0.875;
     tick(&mut app);
     let hit = nav(&app).raycast(start, goal).unwrap();
     assert!(hit.point.abs_diff_eq(ground(4.0, 3.5), 1e-5));

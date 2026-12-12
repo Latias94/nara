@@ -1,6 +1,6 @@
 use std::{any::TypeId, fmt::Debug, hash::Hash};
 
-use nara_ecs::{Resource, bevy_ecs::schedule::InternedScheduleLabel, schedule::ScheduleLabel};
+use nara_ecs::{Res, Resource, bevy_ecs::schedule::InternedScheduleLabel, schedule::ScheduleLabel};
 
 use crate::{App, AppRunError, PluginError};
 
@@ -18,6 +18,11 @@ impl<S: States> State<S> {
     pub const fn get(&self) -> &S {
         &self.0
     }
+}
+
+/// Runs a system only when the published state matches. An uninstalled state never matches.
+pub fn in_state<S: States>(state: S) -> impl Fn(Option<Res<State<S>>>) -> bool + Clone {
+    move |current| current.is_some_and(|current| *current.get() == state)
 }
 
 /// A pending change applied at the next state transition boundary.
@@ -158,4 +163,31 @@ fn apply_pending<S: States>(app: &mut App) -> Result<(), AppRunError> {
     app.frame_schedule(OnExit(current.0.clone()))?;
     app.world.insert_resource(State(next.clone()));
     app.frame_schedule(OnEnter(next))
+}
+
+#[cfg(test)]
+mod tests {
+    use nara_ecs::{IntoScheduleConfigs, ResMut, Resource, Schedule, World};
+
+    use super::State;
+    use crate::prelude::in_state;
+
+    #[derive(Default, Resource)]
+    struct Runs(u32);
+
+    #[test]
+    fn in_state_skips_missing_and_different_states() {
+        let mut world = World::new();
+        world.init_resource::<Runs>();
+        let mut schedule = Schedule::default();
+        schedule.add_systems((|mut runs: ResMut<Runs>| runs.0 += 1).run_if(in_state("play")));
+        schedule.run(&mut world);
+        assert_eq!(world.resource::<Runs>().0, 0);
+        world.insert_resource(State("menu"));
+        schedule.run(&mut world);
+        assert_eq!(world.resource::<Runs>().0, 0);
+        world.insert_resource(State("play"));
+        schedule.run(&mut world);
+        assert_eq!(world.resource::<Runs>().0, 1);
+    }
 }

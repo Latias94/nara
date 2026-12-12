@@ -460,7 +460,7 @@ fn auto_move_follows_an_explicit_path_like_a_target() {
     };
     let mut explicit = agent().with_auto_move(true);
     explicit.set_path(path);
-    let mut target = agent();
+    let mut target = agent().with_auto_move(true);
     target.set_target(goal);
     let explicit = world.spawn(explicit).id();
     let target = world.spawn(target).id();
@@ -481,6 +481,27 @@ fn auto_move_follows_an_explicit_path_like_a_target() {
             .unwrap()
             .is_finished()
     );
+}
+
+#[test]
+fn retargeting_a_physics_driven_agent_preserves_manual_motion() {
+    let mut app = App::new();
+    app.add_plugins((AssetPlugin, Nav2dPlugin)).unwrap();
+    let world = app.world_mut().unwrap();
+    world.insert_resource(query(grid(4, 4, |_, _| true)));
+    let start = Vec2::splat(0.5);
+    let mut agent = NavAgent2d::default().with_auto_move(false).with_radius(0.0);
+    agent.set_target(Vec2::new(2.5, 0.5));
+    agent.set_target(Vec2::new(3.5, 0.5));
+    assert!(!agent.auto_move_transform);
+    let entity = world
+        .spawn((agent, Transform2d::from_translation(start)))
+        .id();
+
+    app.step_fixed(Duration::from_millis(16)).unwrap();
+
+    assert_eq!(position(&app, entity), start);
+    assert!(app.world().get::<NavAgent2d>(entity).unwrap().velocity().x > 0.0);
 }
 
 #[test]

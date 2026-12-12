@@ -37,6 +37,16 @@ impl RealTime {
         })
     }
 
+    #[must_use]
+    pub const fn delta(&self) -> Duration {
+        self.delta
+    }
+
+    #[must_use]
+    pub const fn elapsed(&self) -> Duration {
+        self.elapsed
+    }
+
     pub fn delta_seconds(&self) -> f32 {
         self.delta.as_secs_f32()
     }
@@ -68,6 +78,16 @@ impl VirtualTime {
                 .checked_add(1)
                 .ok_or(TimeFrameError::VirtualFrameOverflow { frame: self.frame })?,
         })
+    }
+
+    #[must_use]
+    pub const fn delta(&self) -> Duration {
+        self.delta
+    }
+
+    #[must_use]
+    pub const fn elapsed(&self) -> Duration {
+        self.elapsed
     }
 
     pub fn delta_seconds(&self) -> f32 {

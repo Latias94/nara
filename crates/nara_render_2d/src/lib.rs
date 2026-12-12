@@ -51,6 +51,8 @@ pub use trail::Trail2dState;
 
 /// Cameras, drawing components, assets, and plugins for ordinary 2D rendering.
 pub mod prelude {
+    #[cfg(all(feature = "sprite-render", feature = "wgpu"))]
+    pub use crate::GpuParticleEmitterState2d;
     #[cfg(feature = "picking-input")]
     pub use crate::RayPick2dPlugin;
     #[cfg(feature = "animation")]
@@ -89,8 +91,9 @@ pub mod prelude {
         PointerPickEvent2d, RayPick2d,
         mesh2d::{Mesh2d, Mesh2dAsset, Mesh2dError, Mesh2dPlugin, Mesh2dSource, Mesh2dVertex},
         particles::{
-            EmissionShape2d, ParticleClock2d, ParticleEmitter2d, ParticleEmitterConfig,
-            ParticleEmitterState2d, ParticlePlugin,
+            EmissionShape2d, ParticleClock2d, ParticleColorRamp2d, ParticleColorStop2d,
+            ParticleEmitter2d, ParticleEmitterConfig, ParticleEmitterState2d, ParticlePlugin,
+            ParticleRange2d, ParticleSizeRamp2d, ParticleSizeStop2d,
         },
         pick_2d, pick_mesh_2d, pick_mesh_pointer_2d,
         sprite::{NineSlice, Sprite, SpriteMaterial, SpriteScaleMode},
@@ -99,7 +102,8 @@ pub mod prelude {
     pub use crate::{
         Trail2dState,
         lighting::{
-            LightOccluder2d, Lighting2d, LightingDefaults2d, PointLight2d, SpotLight2d, Unlit2d,
+            LightOccluder2d, LightOccluderShape2d, LightShadow2d, Lighting2d, LightingDefaults2d,
+            PointLight2d, SpotLight2d, Unlit2d,
         },
         sprite_render::{SpriteRenderPlugin, SpriteRenderStats},
     };

@@ -36,6 +36,14 @@ pub struct Velocity2d {
 }
 
 impl Velocity2d {
+    #[must_use]
+    pub const fn linear(velocity: Vec2) -> Self {
+        Self {
+            linear: velocity,
+            angular: 0.0,
+        }
+    }
+
     pub(super) fn from_native(body: &RigidBody) -> Self {
         Self {
             linear: scene_vector(body.linvel()),
@@ -87,14 +95,19 @@ pub struct PhysicsMaterial2d {
 
 impl Default for PhysicsMaterial2d {
     fn default() -> Self {
-        Self {
-            friction: 0.5,
-            restitution: 0.0,
-        }
+        Self::new(0.5, 0.0)
     }
 }
 
 impl PhysicsMaterial2d {
+    #[must_use]
+    pub const fn new(friction: f32, restitution: f32) -> Self {
+        Self {
+            friction,
+            restitution,
+        }
+    }
+
     pub(super) fn validate(self) -> Result<(), PhysicsError> {
         if nonnegative_finite(self.friction) && nonnegative_finite(self.restitution) {
             Ok(())
@@ -154,6 +167,12 @@ pub struct LockedAxes2d {
 }
 
 impl LockedAxes2d {
+    pub const ROTATION_LOCKED: Self = Self {
+        lock_translation_x: false,
+        lock_translation_y: false,
+        lock_rotation: true,
+    };
+
     fn native(self) -> LockedAxes {
         let mut axes = LockedAxes::empty();
         axes.set(LockedAxes::TRANSLATION_LOCKED_X, self.lock_translation_x);

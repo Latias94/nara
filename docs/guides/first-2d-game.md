@@ -16,6 +16,27 @@ The folder name becomes the Cargo package name. The generated manifest links to 
 enables `desktop`, `source`, and `schema` by default. `nara dev --trusted` also builds and launches the
 source-mode game. Close the window or press Ctrl+C in the terminal to stop it.
 
+## Choose a 2D profile
+
+The starter splits its features into `desktop`, `source`, and `schema` for the CLI workflows.
+For a hand-written Cargo project, choose the Nara profile that matches how you plan to run it.
+
+| Nara feature | Use |
+| --- | --- |
+| `dev-2d` | Desktop prototyping with PNG import, WESL shaders, GPU timestamps, and a debug HUD. |
+| `full-2d` | Desktop or browser shipping with cooked assets. PNG decoding is kept out of the runtime. |
+| `2d` | Headless 2D runtime slice with physics and rendering APIs. It does not install a desktop window host. |
+
+Set `default-features = false` on the `nara` dependency when selecting a runtime profile. When
+depending on a local Nara checkout with `desktop-winit`, add its vendored `winit` patch to your
+workspace root manifest. Cargo only applies patches declared at the consuming workspace root.
+`nara new --nara-checkout` writes this patch for you. Adjust the path for your checkout layout.
+
+```toml
+[patch.crates-io]
+winit = { path = "../nara/vendor/winit" }
+```
+
 ## Edit the scene and prefab
 
 Open `assets/main.scene.ron` and change the `game.Spin` component's `radians_per_second` to `2.0`.
@@ -38,45 +59,43 @@ project's Cargo and Rust code.
 ## Add movement and an action
 
 In `src/main.rs`, import `nara::prelude::*` and call `add_controls(&mut app)?` in `build_app` after
-installing `DefaultPlugins`. The two bindings share the `move.x` axis. The starter's sprite
+installing `DefaultPlugins`. `wasd` binds a two-dimensional move action. The starter's sprite
 carries `Spin`, so the filter limits movement to that entity.
 
 ```rust
 fn add_controls(app: &mut App) -> Result<(), Box<dyn std::error::Error>> {
-    let horizontal = ActionId::new("move.x")?;
-    let bindings = [
-        ActionBinding::key_axis(horizontal.clone(), KeyCode::KeyA, AxisDirection::Negative),
-        ActionBinding::key_axis(horizontal, KeyCode::KeyD, AxisDirection::Positive),
-        ActionBinding::key(ActionId::new("reset")?, KeyCode::Space),
-    ];
-    app.insert_resource(ActionMaps::new(ActionMap::from_bindings(bindings)?))?;
-    app.add_systems(FixedUpdate, move_sprite)?;
-    app.add_systems(Update, reset_sprite)?;
+    let mut bindings = ActionMapBuilder::gameplay();
+    bindings.wasd("move")?.bind_key("reset", KeyCode::Space)?;
+    app.insert_resource(ActionMaps::new(bindings.build()?))?;
+    app.add_systems(FixedUpdate, control_sprite)?;
     Ok(())
 }
 
-fn move_sprite(
+fn control_sprite(
     time: Res<FixedTime>,
-    actions: Res<ActionState>,
+    actions: Res<FixedActionState>,
     mut sprites: Query<&mut Transform2d, With<Spin>>,
 ) {
+    let translation = actions.axis_2d("move") * 120.0 * time.delta_seconds();
     for mut transform in &mut sprites {
-        transform.translation.x += actions.axis_2d("move").x * 120.0 * time.delta().as_secs_f32();
-    }
-}
-
-fn reset_sprite(actions: Res<ActionState>, mut sprites: Query<&mut Transform2d, With<Spin>>) {
-    if actions.just_pressed("reset") {
-        for mut transform in &mut sprites {
+        if actions.just_pressed("reset") {
             transform.translation = Vec2::ZERO;
+        } else {
+            transform.translation += translation;
         }
     }
 }
 ```
 
-Press A and D to translate the sprite and Space to reset its position. `FixedUpdate` runs at the
-simulation timestep. The reset runs once per input frame in `Update`, where the starter also
-uses `VirtualTime` to spin the sprite.
+Press W, A, S, or D to move the sprite and Space to reset its position. `FixedActionState`
+retains presses and releases until the next simulation tick. If a display frame runs several
+ticks, only the first receives those edges. All ticks see the current held movement. Use
+`ActionState` in `Update` for display-frame actions such as menu shortcuts. The starter uses
+`VirtualTime` to spin the sprite in `Update`.
+
+For buffered jumps, insert `ActionBuffer::default().with_window("jump", Duration::from_millis(120))`
+and call `consume("jump")` once the character can jump. The window advances in simulation time.
+
 Use the Rapier character and collider APIs when adding walls or platforms. [Fixed-step example](../../examples/first_game.rs) ·
 [Platformer example](../../examples/platformer_demo.rs)
 

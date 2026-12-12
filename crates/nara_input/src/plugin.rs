@@ -1,6 +1,6 @@
 use nara_app::{
-    App, CoreStage, FrameCleanup, FrameCleanupSet, FrameIngress, FrameIntent, FrameIntentSet,
-    Plugin, PluginError,
+    App, CoreStage, FixedPreStep, FrameCleanup, FrameCleanupSet, FrameIngress, FrameIntent,
+    FrameIntentSet, Plugin, PluginError,
 };
 use nara_ecs::{
     Res, ResMut,
@@ -10,11 +10,12 @@ use nara_ecs::{
 
 use crate::{
     ActionBuffer, ActionMaps, ActionState, ActiveInputDevice, ButtonInput, DeviceCalibrations,
-    GamepadInput, GamepadRumble, ImeEvent, InputCapture, InputEdge, InputFrame, KeyCode,
-    MouseButton, MouseWheel, PointerState, TextInput, TouchInput,
+    FixedActionState, GamepadInput, GamepadRumble, ImeEvent, InputCapture, InputEdge, InputFrame,
+    KeyCode, MouseButton, MouseWheel, PointerState, TextInput, TouchInput,
     actions::resolve_actions,
     calibration::pipeline::{CalibratedInput, calibrate_input},
     capture::capture_input,
+    fixed::publish_fixed_actions,
     physical::{PhysicalInput, project_input},
 };
 
@@ -32,7 +33,8 @@ pub enum InputSet {
     RouteWorldUi,
     /// Dispatches scene picks for pointer edges not claimed by UI.
     PickWorld,
-    /// Applies device profiles to routed physical samples before gameplay resolution.
+    /// Applies device profiles to physical samples. Custom routers must consume edges before
+    /// this set so claimed samples cannot affect calibrated stick or button state.
     CalibrateInput,
     /// Resolves gameplay actions in `PreUpdate` or during `FrameIntent` for exact steps.
     ResolveActions,
@@ -60,6 +62,7 @@ impl Plugin for InputPlugin {
         app.init_resource::<DeviceCalibrations>()?;
         app.init_resource::<CalibratedInput>()?;
         app.init_resource::<ActionState>()?;
+        app.init_resource::<FixedActionState>()?;
         app.init_resource::<ButtonInput<KeyCode>>()?;
         app.init_resource::<ButtonInput<MouseButton>>()?;
         app.init_resource::<PointerState>()?;
@@ -110,9 +113,10 @@ impl Plugin for InputPlugin {
         )?
         .add_systems(
             CoreStage::PreUpdate,
-            (calibrate_input, resolve_actions)
-                .chain()
-                .in_set(InputSet::ResolveActions),
+            (
+                calibrate_input.in_set(InputSet::CalibrateInput),
+                resolve_actions.in_set(InputSet::ResolveActions),
+            ),
         )?
         .add_systems(
             FrameIntent,
@@ -121,20 +125,24 @@ impl Plugin for InputPlugin {
                     .in_set(InputSet::ProjectInput)
                     .run_if(needs_input_projection),
                 capture_input.in_set(InputSet::CaptureInput),
-                (calibrate_input, resolve_actions)
-                    .chain()
-                    .in_set(InputSet::ResolveActions),
+                calibrate_input.in_set(InputSet::CalibrateInput),
+                resolve_actions.in_set(InputSet::ResolveActions),
             ),
+        )?
+        .add_systems(FixedPreStep, publish_fixed_actions)?
+        .configure_sets(
+            FrameCleanup,
+            (InputSet::CalibrateInput, InputSet::ResolveActions)
+                .chain()
+                .in_set(FrameCleanupSet::Prepare),
         )?
         .add_systems(
             FrameCleanup,
             (
-                (calibrate_input, resolve_actions)
-                    .chain()
-                    .in_set(InputSet::ResolveActions),
-                clear_frame,
+                calibrate_input.in_set(InputSet::CalibrateInput),
+                resolve_actions.in_set(InputSet::ResolveActions),
+                clear_frame.after(InputSet::ResolveActions),
             )
-                .chain()
                 .in_set(FrameCleanupSet::Prepare),
         )?;
         Ok(())
@@ -159,4 +167,41 @@ pub(crate) fn clear_frame(
     keyboard.clear_transitions();
     mouse.clear_transitions();
     pointers.clear_deltas();
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::*;
+    use crate::{ActionMapBuilder, ButtonTransitionPhase, InputEdgeKind};
+
+    #[test]
+    fn calibrated_edges_are_available_between_calibration_and_resolution() {
+        let mut app = App::new();
+        app.add_plugins(InputPlugin).unwrap();
+        let mut map = ActionMapBuilder::gameplay();
+        map.bind_key("jump", KeyCode::Space).unwrap();
+        app.insert_resource(ActionMaps::new(map.build().unwrap()))
+            .unwrap();
+        app.add_systems(
+            CoreStage::PreUpdate,
+            (|input: Res<CalibratedInput>, actions: Res<ActionState>| {
+                assert_eq!(input.edges.len(), 1);
+                assert!(!actions.pressed("jump"));
+            })
+            .after(InputSet::CalibrateInput)
+            .before(InputSet::ResolveActions),
+        )
+        .unwrap();
+        app.world_mut()
+            .unwrap()
+            .write_message(InputEdge::primary(InputEdgeKind::Key {
+                key: KeyCode::Space,
+                phase: ButtonTransitionPhase::Pressed,
+            }))
+            .unwrap();
+        app.update_with_delta(Duration::ZERO).unwrap();
+        assert!(app.world().resource::<ActionState>().pressed("jump"));
+    }
 }
