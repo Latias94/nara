@@ -73,7 +73,7 @@ pub(super) fn run(
         &mut impl FnMut(OutputLine),
     ),
 ) {
-    let defaults = match read_manifest_config(project) {
+    let mut defaults = match read_manifest_config(project) {
         Ok(manifest) => manifest
             .verify
             .and_then(|verify| verify.budget)
@@ -83,6 +83,22 @@ pub(super) fn run(
             return;
         }
     };
+    if let Some(budget) = &options.budget {
+        if let Some(path) = &budget.config_file {
+            match super::budget::read_limits(path) {
+                Ok(file_limits) => defaults = defaults.override_with(&file_limits),
+                Err(error) => {
+                    report.tool_failure(Diagnostic::error(
+                        "nara.verify.budget_config",
+                        "verify",
+                        error.to_string(),
+                    ));
+                    return;
+                }
+            }
+        }
+        defaults = defaults.override_with(&budget.limits);
+    }
     let mut metrics = PerfReport {
         authored_assets: inventory.assets.len() as u64,
         source_bytes: inventory
@@ -127,11 +143,7 @@ pub(super) fn run(
     metrics.max_scene_entities = largest_scene;
     let explicit = options.perf_helper();
     let required = metrics.budgets.requires_capture() || explicit.is_some();
-    if required
-        || (options.trust == ProjectTrust::Trusted
-            && !scenes.is_empty()
-            && cfg!(feature = "delivery"))
-    {
+    if required {
         if options.trust != ProjectTrust::Trusted {
             report.error(
                 "nara.verify.helper_untrusted",

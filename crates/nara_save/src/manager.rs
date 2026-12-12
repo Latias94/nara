@@ -114,15 +114,17 @@ impl<T: Schema> SaveManagerConfig<T> {
     }
 }
 
-/// Multiple named checkpoint slots sharing one save schema.
+/// Multiple named checkpoint slots sharing one save schema and project identity.
 #[derive(Resource)]
 pub struct SaveManager<T> {
+    project_id: Option<DocumentId>,
     slots: BTreeMap<String, ManagedSaveSlot<T>>,
 }
 
 impl<T> Default for SaveManager<T> {
     fn default() -> Self {
         Self {
+            project_id: None,
             slots: BTreeMap::new(),
         }
     }
@@ -130,18 +132,36 @@ impl<T> Default for SaveManager<T> {
 
 impl<T: Schema + Clone> SaveManager<T> {
     /// Opens a new named slot with the platform backend, or returns the already open slot.
+    /// Rejects opening a slot for a different `project_id` on the same manager.
     pub fn open(
         &mut self,
         config: SaveManagerConfig<T>,
     ) -> Result<&mut ManagedSaveSlot<T>, SaveError> {
+        if let Some(bound) = self.project_id
+            && bound != config.project_id
+        {
+            return Err(SaveError::InvalidAppId(config.project_id.to_string()));
+        }
         match self.slots.entry(config.slot.as_str().to_owned()) {
-            Entry::Occupied(entry) => Ok(entry.into_mut()),
-            Entry::Vacant(entry) => Ok(entry.insert(ManagedSaveSlot::new(config)?)),
+            Entry::Occupied(entry) => {
+                if entry.get().project_id() != config.project_id {
+                    return Err(SaveError::InvalidAppId(config.project_id.to_string()));
+                }
+                self.project_id.get_or_insert(config.project_id);
+                Ok(entry.into_mut())
+            }
+            Entry::Vacant(entry) => {
+                let project_id = config.project_id;
+                let slot = ManagedSaveSlot::new(config)?;
+                self.project_id.get_or_insert(project_id);
+                Ok(entry.insert(slot))
+            }
         }
     }
 
     /// Registers an explicitly constructed slot with the manager.
     pub fn insert(&mut self, slot: ManagedSaveSlot<T>) -> Option<ManagedSaveSlot<T>> {
+        self.project_id.get_or_insert(slot.project_id());
         self.slots.insert(slot.key().as_str().to_owned(), slot)
     }
 

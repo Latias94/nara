@@ -13,6 +13,7 @@ use crate::{
 /// A typed checkpoint slot using the platform's per-user directory by default.
 #[derive(Resource)]
 pub struct DesktopSaveSlot<T, B = FileSaveBackend> {
+    project_id: nara_core::DocumentId,
     session: Session<T, B>,
     retry_in: Duration,
 }
@@ -28,6 +29,7 @@ impl<T: Schema + Clone, B: SaveBackend> DesktopSaveSlot<T, B> {
     /// Observes the slot in a caller-supplied store. Load errors are available via `status()`.
     pub fn with_store(config: SaveManagerConfig<T>, store: SaveStore<B>) -> Self {
         let mut slot = Self {
+            project_id: config.project_id,
             session: Session::new(&config, store),
             retry_in: Duration::ZERO,
         };
@@ -45,6 +47,10 @@ impl<T: Schema + Clone, B: SaveBackend> DesktopSaveSlot<T, B> {
 
     pub fn status(&self) -> &SaveSlotStatus {
         &self.session.view.status
+    }
+
+    pub fn project_id(&self) -> nara_core::DocumentId {
+        self.project_id
     }
 
     pub fn key(&self) -> &SaveSlotKey {
@@ -74,7 +80,7 @@ impl<T: Schema + Clone, B: SaveBackend> DesktopSaveSlot<T, B> {
 
     /// Commits a tombstone against the observed slot revision.
     pub fn delete(&mut self) -> Result<(), SaveError> {
-        self.session.queue_delete();
+        self.session.queue_delete(false);
         self.advance()
     }
 

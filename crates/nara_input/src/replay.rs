@@ -91,6 +91,7 @@ pub struct FixedInputReplay {
     mode: Mode,
     error: Option<ReplayError>,
     causal_divergence: Option<Box<ReplayDivergence>>,
+    clear_buffer: bool,
 }
 
 #[derive(Default)]

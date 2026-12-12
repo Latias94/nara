@@ -94,6 +94,9 @@ pub(crate) fn publish_fixed_actions(
     let live = live.bypass_change_detection();
     #[cfg(feature = "replay")]
     if let Some(mut replay) = replay {
+        if replay.take_clear_buffer() {
+            buffer.clear();
+        }
         replay.capture_tick(&time, live, &mut fixed)?;
         buffer.advance(time.delta(), fixed.edges());
         return Ok(());

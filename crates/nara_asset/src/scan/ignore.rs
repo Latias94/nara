@@ -81,7 +81,7 @@ impl IgnoreRules {
         decision.unwrap_or(false)
     }
 
-    pub(super) fn has_exceptions(&self) -> bool {
+    pub(crate) fn has_exceptions(&self) -> bool {
         self.project
             .iter()
             .chain(self.roots.iter().flat_map(|(_, rules)| rules))

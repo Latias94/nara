@@ -750,7 +750,11 @@ fn load_schemas(
             SchemaPublication::Delivery => produced.publish(&cache(), stop)?,
             SchemaPublication::DeliveryAndAuthoring => {
                 produced.publish(&cache(), &mut *stop)?;
-                produced.publish(SCHEMA_CACHE_PATH, stop)?;
+                // Seed authoring schema cache if absent so fresh projects/MCP cook expose schemas,
+                // without overwriting an existing dev-feature authoring cache with release-only types.
+                if !project.join(SCHEMA_CACHE_PATH).try_exists()? {
+                    produced.publish(SCHEMA_CACHE_PATH, stop)?;
+                }
             }
         }
         return Ok(produced.catalog);

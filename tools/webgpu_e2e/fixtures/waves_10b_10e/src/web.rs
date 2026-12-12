@@ -99,10 +99,10 @@ pub async fn nara_segmented_start() -> Result<(), wasm_bindgen::JsValue> {
             );
         app.insert_resource(HdrSettings {
             tone_mapping: ToneMapping::AgX,
-            bloom: BloomMode::MipChain,
         })?
         .insert_resource(nara::render_wgpu::PostProcessSettings {
             bloom: Some(nara::render_wgpu::BloomSettings {
+                mode: BloomMode::MipChain,
                 threshold: 0.8,
                 intensity: 0.19,
                 radius: 5.0,

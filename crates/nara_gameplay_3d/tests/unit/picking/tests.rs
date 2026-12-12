@@ -739,3 +739,34 @@ fn presented_picking_never_falls_back_to_the_authored_mesh_of_a_culled_lod() {
     assert_eq!(fixture.hits().get(0).unwrap().1, None);
     assert_eq!(fixture.hits().occluder_distance(0), None);
 }
+
+#[test]
+fn multimesh_from_mesh_supports_ray_picking() {
+    use nara_core::Affine3A;
+    use nara_render_data::{MultiMesh3d, MultiMesh3dInstance, MultiMesh3dInstances};
+
+    let mut fixture = Fixture::new();
+    let world = fixture.app.world_mut().unwrap();
+    world.despawn(fixture.mesh);
+    let instances = MultiMesh3dInstances::new(vec![MultiMesh3dInstance {
+        transform: Affine3A::from_translation(Vec3::Z * 0.5),
+        ..Default::default()
+    }])
+    .unwrap();
+    let multi_entity = world
+        .spawn((
+            MultiMesh3d::from_mesh(test_cuboid(Vec3::splat(0.5)), instances),
+            Pickable3d::Triangles,
+            Transform3d::IDENTITY,
+        ))
+        .id();
+    fixture.app.step_fixed(Duration::from_millis(17)).unwrap();
+    fixture.send(true, [pointer_move(CENTER)]);
+    let hit = fixture
+        .hits()
+        .get(0)
+        .unwrap()
+        .1
+        .expect("MultiMesh3d::from_mesh entity should be ray-pickable");
+    assert_eq!(hit.entity, multi_entity);
+}

@@ -272,6 +272,12 @@ impl NpakArchive {
         &self.entries
     }
 
+    /// Returns whether the archive contains an authored source-path index.
+    #[must_use]
+    pub fn has_path_index(&self) -> bool {
+        !self.paths.is_empty()
+    }
+
     /// Resolves an exact source path in the archive's logical namespace to its primary asset ID.
     #[must_use]
     pub fn resolve_path(&self, path: &AssetSourcePath) -> Option<AssetId> {

@@ -92,7 +92,7 @@ impl fmt::Display for BudgetValue {
 }
 
 #[derive(Debug, Error)]
-enum BudgetError {
+pub(super) enum BudgetError {
     #[error("could not read budget configuration: {0}")]
     ConfigRead(#[source] io::Error),
     #[error("invalid budget configuration: {0}")]
@@ -337,7 +337,7 @@ pub(super) fn run(
 }
 
 impl BudgetLimits {
-    fn override_with(&self, overrides: &Self) -> Self {
+    pub(super) fn override_with(&self, overrides: &Self) -> Self {
         Self {
             max_vram_mb: overrides.max_vram_mb.or(self.max_vram_mb),
             max_steady_gpu_allocs: overrides
@@ -387,7 +387,7 @@ fn resolve_limits(
     Ok(limits)
 }
 
-fn read_limits(path: &Path) -> Result<BudgetLimits, BudgetError> {
+pub(super) fn read_limits(path: &Path) -> Result<BudgetLimits, BudgetError> {
     let source = read_limited(path, MAX_CONFIG_BYTES).map_err(BudgetError::ConfigRead)?;
     let invalid = BudgetError::ConfigInvalid;
     match path.extension().and_then(|extension| extension.to_str()) {

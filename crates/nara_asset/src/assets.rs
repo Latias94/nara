@@ -266,7 +266,7 @@ impl<T: Asset> Assets<T> {
             &self.identity,
             Some(&slot.revision),
         ));
-        states.set_loaded(id, version, revision);
+        states.set_modified_in_place(id, version, revision);
         events.push(id, version, AssetEventKind::Modified);
         Ok(Some(&mut slot.value))
     }

@@ -270,6 +270,28 @@ impl AssetStates {
         );
     }
 
+    #[cfg(feature = "runtime")]
+    pub(crate) fn set_modified_in_place(
+        &mut self,
+        id: AssetHandleId,
+        version: AssetVersion,
+        slot: AssetSlotRevision,
+    ) {
+        let (dependencies, removed_at) = self.state(id).map_or((Vec::new(), 0), |state| {
+            (state.dependencies.clone(), state.removed_at)
+        });
+        self.states.insert(
+            id,
+            AssetState {
+                version,
+                load_state: LoadState::Loaded,
+                published_slot: Some(slot),
+                dependencies,
+                removed_at,
+            },
+        );
+    }
+
     pub(crate) fn set_removed(
         &mut self,
         id: AssetHandleId,

@@ -561,3 +561,57 @@ fn replay_rejects_a_tick_with_more_than_the_edge_limit() {
         Err(ReplayError::InvalidLog)
     );
 }
+
+#[test]
+fn stop_playback_clears_buffered_replay_actions() {
+    let mut recorder = fixture();
+    edit(&mut recorder).start_recording(digest);
+    send_space(&mut recorder, ButtonTransitionPhase::Pressed);
+    recorder.step_fixed(FixedTime::DEFAULT_TIMESTEP).unwrap();
+    recorder.step_fixed(FixedTime::DEFAULT_TIMESTEP).unwrap();
+    let log = edit(&mut recorder).finish_recording().unwrap();
+
+    // Baseline: without stopping playback, the buffered press survives into tick 2.
+    let mut baseline = fixture();
+    baseline
+        .insert_resource(
+            crate::ActionBuffer::default().with_window("fire", FixedTime::DEFAULT_TIMESTEP * 4),
+        )
+        .unwrap();
+    edit(&mut baseline)
+        .start_playback(log.clone(), digest)
+        .unwrap();
+    baseline.step_fixed(FixedTime::DEFAULT_TIMESTEP).unwrap();
+    baseline.step_fixed(FixedTime::DEFAULT_TIMESTEP).unwrap();
+    assert!(
+        baseline
+            .world_mut()
+            .unwrap()
+            .resource_mut::<crate::ActionBuffer>()
+            .consume("fire")
+    );
+
+    // Stopping playback after tick 1 must clear replay-buffered presses on the next fixed tick.
+    let mut playback = fixture();
+    playback
+        .insert_resource(
+            crate::ActionBuffer::default().with_window("fire", FixedTime::DEFAULT_TIMESTEP * 4),
+        )
+        .unwrap();
+    edit(&mut playback).start_playback(log, digest).unwrap();
+    playback.step_fixed(FixedTime::DEFAULT_TIMESTEP).unwrap();
+
+    let world = playback.world_mut().unwrap();
+    world.resource_scope(|world, mut replay: nara_ecs::Mut<FixedInputReplay>| {
+        let mut fixed = world.resource_mut::<FixedActionState>();
+        replay.stop(&mut fixed);
+    });
+    playback.step_fixed(FixedTime::DEFAULT_TIMESTEP).unwrap();
+    assert!(
+        !playback
+            .world_mut()
+            .unwrap()
+            .resource_mut::<crate::ActionBuffer>()
+            .consume("fire")
+    );
+}

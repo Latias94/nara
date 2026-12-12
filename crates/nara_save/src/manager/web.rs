@@ -136,6 +136,10 @@ impl<T: Schema + Clone> WebSaveSlot<T> {
         &self.view.status
     }
 
+    pub fn project_id(&self) -> nara_core::DocumentId {
+        self.config.project_id
+    }
+
     pub fn key(&self) -> &SaveSlotKey {
         &self.config.slot
     }
@@ -204,7 +208,9 @@ impl<T: Schema + Clone> WebSaveSlot<T> {
             Some((Some(value), generation)) => {
                 session.queue(value, generation != self.view.reload_generation)
             }
-            Some((None, _)) => session.queue_delete(),
+            Some((None, generation)) => {
+                session.queue_delete(generation != self.view.reload_generation)
+            }
             None => {}
         }
         if has_write && self.view.status == SaveSlotStatus::Ready {

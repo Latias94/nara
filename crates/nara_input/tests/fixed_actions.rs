@@ -195,3 +195,56 @@ fn gameplay_builder_compiles_mixed_device_bindings_and_validates_names() {
     assert!(map.is_context_enabled(&gameplay));
     assert_eq!(map.bindings().len(), 10);
 }
+
+#[test]
+fn paused_dual_axis_relative_motion_coalesces_without_overflow() {
+    let mut app = App::new();
+    app.add_plugins(InputPlugin).unwrap();
+    let mut map = ActionMapBuilder::gameplay();
+    map.bind_axis_2d(
+        ActionId::new("look").unwrap(),
+        Axis2dBinding::MouseMotion {
+            x: MouseAxis::X,
+            y: MouseAxis::Y,
+            dead_zone: RadialDeadZone::NONE,
+        },
+    )
+    .unwrap();
+    app.insert_resource(ActionMaps::new(map.build().unwrap()))
+        .unwrap();
+
+    // Pause simulation by sending >131,072 alternating X/Y motion events with zero fixed ticks.
+    // Use exact power-of-two deltas whose sum stays inside the unit circle (no clamping or rounding).
+    let dx = 1.0 / 262_144.0;
+    let dy = 2.0 / 262_144.0;
+    for _ in 0..70_000 {
+        let world = app.world_mut().unwrap();
+        world
+            .write_message(InputEdge::primary(InputEdgeKind::MouseMotion {
+                pointer: InputPointerId::PRIMARY,
+                delta: Vec2::new(dx, 0.0),
+            }))
+            .unwrap();
+        world
+            .write_message(InputEdge::primary(InputEdgeKind::MouseMotion {
+                pointer: InputPointerId::PRIMARY,
+                delta: Vec2::new(0.0, dy),
+            }))
+            .unwrap();
+    }
+    assert_eq!(
+        app.update_with_delta(Duration::ZERO)
+            .unwrap()
+            .status
+            .fixed_steps,
+        0
+    );
+
+    // Stepping fixed simulation must succeed (no queue overflow fault) with exact summed deltas.
+    app.step_fixed(STEP).unwrap();
+    let fixed = app.world().resource::<FixedActionState>();
+    assert_eq!(
+        fixed.axis_2d("look"),
+        Vec2::new(70_000.0 * dx, 70_000.0 * dy)
+    );
+}

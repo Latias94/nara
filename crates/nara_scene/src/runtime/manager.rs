@@ -58,6 +58,9 @@ pub use transition::{
 
 fn resolve_scene_path(source: &RuntimeAssetSource, path: &str) -> Result<AssetId, SceneError> {
     let path = AssetPath::new(path)?;
+    if !source.supports_path_lookup() {
+        return Err(SceneError::PathLookupUnsupported(path));
+    }
     source
         .resolve_path(&path)
         .ok_or(SceneError::UnknownPath(path))
@@ -71,7 +74,9 @@ fn resolve_mounted_scene_path(world: &World, path: &str) -> Result<AssetId, Scen
     resolve_scene_path(source, path)
 }
 
-/// Immediately activates the scene at an asset-root-relative path in a source mount or NPAK.
+/// Immediately activates the scene at an asset-root-relative path in a source mount or
+/// path-indexed NPAK. On segmented Web mounts without a path index, use [`switch_scene_sync`]
+/// with the scene's UUID instead.
 pub fn switch_scene_path_sync(
     world: &mut World,
     path: &str,
@@ -80,13 +85,17 @@ pub fn switch_scene_path_sync(
     switch_scene_sync(world, id)
 }
 
-/// Queues a main-scene replacement at an asset-root-relative path.
+/// Queues a main-scene replacement at an asset-root-relative path in a source mount or
+/// path-indexed NPAK. On segmented Web mounts without a path index, use
+/// [`SceneManager::switch_scene`] with the scene's UUID instead.
 pub fn switch_scene_path(world: &mut World, path: &str) -> Result<SceneInstanceId, SceneError> {
     let id = resolve_mounted_scene_path(world, path)?;
     Ok(world.resource_mut::<SceneManager>().switch_scene(id))
 }
 
-/// Queues an additive scene at an asset-root-relative path.
+/// Queues an additive scene at an asset-root-relative path in a source mount or path-indexed
+/// NPAK. On segmented Web mounts without a path index, use [`SceneManager::load_scene`] with
+/// the scene's UUID instead.
 pub fn load_scene_path(world: &mut World, path: &str) -> Result<SceneInstanceId, SceneError> {
     let id = resolve_mounted_scene_path(world, path)?;
     Ok(world.resource_mut::<SceneManager>().load_scene(id))
@@ -189,6 +198,10 @@ pub enum SceneError {
     InvalidPath(#[from] AssetPathError),
     #[error("scene path '{0}' is not in the mounted asset index")]
     UnknownPath(AssetPath),
+    #[error(
+        "scene path '{0}' cannot be resolved because the mounted asset source has no path index; load scenes by UUID on segmented or pathless mounts"
+    )]
+    PathLookupUnsupported(AssetPath),
     #[error(transparent)]
     Asset(#[from] AssetLoadError),
     #[error(transparent)]

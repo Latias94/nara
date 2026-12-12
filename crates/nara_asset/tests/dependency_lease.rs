@@ -380,6 +380,82 @@ mod runtime {
         assert!(!overlay.is_resident(override_key, Some(NpakEntryKind::Image)));
         assert!(!overlay.is_resident(missing, None));
     }
+
+    #[test]
+    fn asset_store_get_mut_preserves_dependencies_and_insert_clears_product_dependencies() {
+        use nara_ecs::bevy_ecs::system::RunSystemOnce;
+
+        let [owner, imported, typed] = [1, 2, 3].map(product);
+        let edge = AssetDependencyEdge::new(
+            typed,
+            Some(NpakEntryKind::Image),
+            AssetDependencyKind::Preload,
+        );
+        let mut app = App::new();
+        app.add_plugin(AssetPlugin).unwrap();
+        app.register_asset_loader(Loader(edge)).unwrap();
+        app.set_asset_source(RuntimeAssetSource::new(PayloadBackend {
+            owner,
+            imported,
+            reject: false,
+        }))
+        .unwrap();
+
+        let world = app.world_mut().unwrap();
+        let handle = load_asset_product_sync::<u8>(world, owner).unwrap();
+        let before = world
+            .resource::<AssetStates>()
+            .state(handle.id())
+            .unwrap()
+            .dependencies()
+            .to_vec();
+        assert_eq!(before, vec![imported, typed]);
+
+        // In-place mutation must preserve tracked dependency metadata.
+        world
+            .run_system_once(move |mut store: nara_asset::AssetStore<'_, u8>| {
+                *store.get_mut(handle).unwrap().unwrap() = 42;
+            })
+            .unwrap();
+        assert_eq!(
+            world
+                .resource::<AssetStates>()
+                .state(handle.id())
+                .unwrap()
+                .dependencies(),
+            before.as_slice()
+        );
+        assert_eq!(
+            world
+                .resource::<AssetServer>()
+                .dependency_graph()
+                .dependencies_of(owner)
+                .len(),
+            2
+        );
+
+        // Replacing the asset via AssetStore::insert clears stale dependency edges on AssetServer.
+        world
+            .run_system_once(move |mut store: nara_asset::AssetStore<'_, u8>| {
+                store.insert(handle, 99).unwrap();
+            })
+            .unwrap();
+        assert!(
+            world
+                .resource::<AssetStates>()
+                .state(handle.id())
+                .unwrap()
+                .dependencies()
+                .is_empty()
+        );
+        assert!(
+            world
+                .resource::<AssetServer>()
+                .dependency_graph()
+                .dependencies_of(owner)
+                .is_empty()
+        );
+    }
 }
 
 #[cfg(all(feature = "runtime", feature = "cooked"))]

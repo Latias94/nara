@@ -1176,3 +1176,71 @@ fn cli_runs_perf_capture_and_live_budget_with_the_same_helper() {
         SCENE
     );
 }
+
+#[test]
+fn cli_perf_suite_merges_budget_file_and_skips_capture_without_capture_budgets() {
+    let root = fixture("");
+    let root = root.path();
+    fs::write(
+        root.join("Cargo.toml"),
+        "[package]\nname = 'perf-budget-fixture'\nversion = '0.1.0'\n[workspace]\n",
+    )
+    .unwrap();
+    fs::create_dir(root.join("assets")).unwrap();
+    fs::write(root.join("assets/a.txt"), "one").unwrap();
+    fs::write(
+        root.join("assets/a.txt.meta"),
+        r#"AssetMeta(id: "0193f300-657f-7000-8000-000000000201", importer: "nara.raw", settings: ())"#,
+    )
+    .unwrap();
+    fs::write(root.join("assets/b.txt"), "two").unwrap();
+    fs::write(
+        root.join("assets/b.txt.meta"),
+        r#"AssetMeta(id: "0193f300-657f-7000-8000-000000000202", importer: "nara.raw", settings: ())"#,
+    )
+    .unwrap();
+    fs::write(
+        root.join("perf-limits.json"),
+        r#"{"max_assets": 1, "max_vram_mb": 16.0}"#,
+    )
+    .unwrap();
+
+    // --budget-file must feed perf budgets even when nara.toml has no [verify.budget].
+    let failed = verify(
+        root,
+        &[
+            "--suite",
+            "perf",
+            "--budget",
+            "--budget-file",
+            "perf-limits.json",
+            "--budget-report",
+            "snapshot.json",
+        ],
+        2,
+    );
+    assert_eq!(failed["perf"]["budgets"]["max_assets"], 1);
+    assert!(
+        failed["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|diag| diag["code"] == "nara.verify.budget_exceeded" && diag["slot"] == "assets")
+    );
+
+    // Passing --trusted with non-capture perf limits must not fail looking for nara-shot.
+    let passed = verify(
+        root,
+        &["--suite", "perf", "--trusted", "--max-assets", "2"],
+        0,
+    );
+    assert_eq!(passed["perf"]["authored_assets"], 2);
+    assert_eq!(passed["perf"]["max_draw_calls"], Value::Null);
+    assert!(
+        passed["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|diag| diag["severity"] != "error")
+    );
+}

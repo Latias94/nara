@@ -46,7 +46,9 @@ struct Checkpoint<T> {
 #[derive(Clone)]
 enum Pending<T> {
     Put(Checkpoint<T>),
-    Delete,
+    Delete {
+        expected: Option<Option<SaveRevision>>,
+    },
 }
 
 struct Attempt<T> {
@@ -108,8 +110,17 @@ impl<T: Schema + Clone, B: SaveBackend> Session<T, B> {
         }));
     }
 
-    pub(super) fn queue_delete(&mut self) {
-        self.queued = Some(Pending::Delete);
+    pub(super) fn queue_delete(&mut self, stale: bool) {
+        let expected = if stale {
+            None
+        } else {
+            match self.baseline {
+                Baseline::Observed(revision) => Some(revision),
+                Baseline::Quarantined { revision, .. } => Some(Some(revision)),
+                Baseline::Reload => None,
+            }
+        };
+        self.queued = Some(Pending::Delete { expected });
     }
 
     pub(super) fn needs_retry(&self) -> bool {
@@ -162,14 +173,18 @@ impl<T: Schema + Clone, B: SaveBackend> Session<T, B> {
                         refresh = true;
                     }
                     Err(error @ SaveError::Conflict { .. }) => {
-                        let delete = matches!(attempt.pending, Some(Pending::Delete));
+                        let delete = matches!(attempt.pending, Some(Pending::Delete { .. }));
                         if let Some(Pending::Put(checkpoint)) = &attempt.pending {
                             self.queued
                                 .get_or_insert_with(|| Pending::Put(checkpoint.clone()));
                         }
                         self.unresolved = None;
                         self.baseline = Baseline::Reload;
-                        if delete || !std::mem::take(&mut retry_conflict) {
+                        if delete {
+                            let _ = self.reload(&mut operation_id).await;
+                            return Err(error);
+                        }
+                        if !std::mem::take(&mut retry_conflict) {
                             return Err(error);
                         }
                     }
@@ -214,7 +229,9 @@ impl<T: Schema + Clone, B: SaveBackend> Session<T, B> {
             };
             let revision = match self.baseline {
                 Baseline::Observed(revision) => revision,
-                Baseline::Quarantined { revision, .. } if matches!(pending, Pending::Delete) => {
+                Baseline::Quarantined { revision, .. }
+                    if matches!(pending, Pending::Delete { .. }) =>
+                {
                     Some(revision)
                 }
                 Baseline::Quarantined { revision, .. } => {
@@ -222,6 +239,14 @@ impl<T: Schema + Clone, B: SaveBackend> Session<T, B> {
                 }
                 Baseline::Reload => return Err(SaveError::Aborted),
             };
+            if let Pending::Delete { expected } = pending
+                && *expected != Some(revision)
+            {
+                self.queued = None;
+                return Err(SaveError::Conflict {
+                    current_revision: self.revision(),
+                });
+            }
             if !self.store.backend().capabilities().writable {
                 return Err(SaveError::PermissionDenied);
             }
@@ -230,7 +255,7 @@ impl<T: Schema + Clone, B: SaveBackend> Session<T, B> {
                     (true, Some(remote)) => Arc::new(self.merge.merge(&checkpoint.value, remote)),
                     _ => checkpoint.value.clone(),
                 }),
-                Pending::Delete => None,
+                Pending::Delete { .. } => None,
             };
             let operation = operation_id(self.store.backend())?;
             let request = match &snapshot {
@@ -282,7 +307,8 @@ impl<T: Schema + Clone, B: SaveBackend> Session<T, B> {
                 }
                 Err(error @ SaveError::Conflict { .. }) => {
                     self.baseline = Baseline::Reload;
-                    if matches!(self.queued, Some(Pending::Delete)) {
+                    if matches!(self.queued, Some(Pending::Delete { .. })) {
+                        let _ = self.reload(&mut operation_id).await;
                         self.queued = None;
                         return Err(error);
                     }
@@ -376,7 +402,7 @@ impl<T: Schema + Clone, B: SaveBackend> Session<T, B> {
                     self.verified_primary = !loaded.recovered && primary.is_some();
                 }
                 Err(error) => {
-                    let deleting = matches!(self.queued, Some(Pending::Delete));
+                    let deleting = matches!(self.queued, Some(Pending::Delete { .. }));
                     if !deleting
                         && matches!(&error, SaveError::SchemaVersionMismatch { expected, found } if found < expected)
                         && let Some(migration) = &self.migration

@@ -482,6 +482,66 @@ mod native {
         assert_eq!(slot.snapshot(), Some(&Progress::new(100, 32)));
         assert_eq!(slot.last_receipt().unwrap().revision.revision, 34);
     }
+
+    #[test]
+    fn stale_delete_returns_conflict_without_deleting_unseen_remote_revision() {
+        let config = config();
+        let backend = MemorySaveBackend::default();
+        let mut slot =
+            DesktopSaveSlot::with_store(config.clone(), SaveStore::with_backend(backend.clone()));
+        slot.checkpoint(Progress::new(1, 0)).unwrap();
+
+        let remote = SaveStore::with_backend(backend);
+        remote.load::<Progress>(config.slot.as_str()).unwrap();
+        let newer = remote
+            .save(config.slot.as_str(), &Progress::new(9, 4))
+            .unwrap();
+
+        assert!(matches!(slot.delete(), Err(SaveError::Conflict { .. })));
+        assert_eq!(slot.snapshot(), Some(&Progress::new(9, 4)));
+        let stored = remote
+            .load_with_backup::<Progress>(config.slot.as_str())
+            .unwrap();
+        assert_eq!(stored.revision, Some(newer.revision));
+        assert_eq!(stored.value, Progress::new(9, 4));
+
+        // Once the newer revision is observed, an explicit delete succeeds.
+        slot.delete().unwrap();
+        assert_eq!(slot.snapshot(), None);
+        assert!(
+            block_on(remote.backend().load_slot(&config.slot))
+                .unwrap()
+                .unwrap()
+                .is_tombstone()
+        );
+    }
+
+    #[test]
+    fn save_manager_open_rejects_mismatched_project_id_on_same_slot() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = config();
+        let second_project: DocumentId = "5a0dc93e-8d9d-4c8d-b2d1-93c8a1f05f11".parse().unwrap();
+        assert_ne!(first.project_id, second_project);
+
+        let mut manager = SaveManager::<Progress>::default();
+        manager.insert(ManagedSaveSlot::with_store(
+            first.clone(),
+            SaveStore::in_dir(dir.path()),
+        ));
+
+        let conflicting = SaveManagerConfig::new(second_project, first.slot.clone());
+        assert!(matches!(
+            manager.open(conflicting),
+            Err(SaveError::InvalidAppId(id)) if id == second_project.to_string()
+        ));
+
+        let other_slot =
+            SaveManagerConfig::new(second_project, SaveSlotKey::new("other_slot").unwrap());
+        assert!(matches!(
+            manager.open(other_slot),
+            Err(SaveError::InvalidAppId(id)) if id == second_project.to_string()
+        ));
+    }
 }
 
 #[cfg(all(feature = "web-save", target_arch = "wasm32", target_os = "unknown"))]

@@ -77,10 +77,17 @@ impl FixedInputReplay {
     /// Returns to live mode and immediately clears the supplied fixed input snapshot.
     /// Pass the [`FixedActionState`] resource from the same world as this replay resource.
     pub fn stop(&mut self, input: &mut FixedActionState) {
+        if matches!(self.mode, Mode::Playing { .. } | Mode::Reproducing { .. }) {
+            self.clear_buffer = true;
+        }
         self.mode = Mode::Live;
         self.error = None;
         self.causal_divergence = None;
         *input = FixedActionState::default();
+    }
+
+    pub(crate) fn take_clear_buffer(&mut self) -> bool {
+        std::mem::take(&mut self.clear_buffer)
     }
 
     #[must_use]

@@ -110,19 +110,23 @@ impl PendingFixedInput {
     }
 
     fn relative(&mut self, key: ActionKey, control: Control, binding: &ActionBinding, delta: Vec2) {
-        if self.relative_tail_open
-            && let Some(PendingEvent::Relative {
-                key: existing,
-                control: source,
-                binding: previous,
-                delta: total,
-            }) = self.events.last_mut()
-            && *existing == key
-            && *source == control
-            && previous == binding
-        {
-            *total += delta;
-            return;
+        if self.relative_tail_open {
+            for event in self.events.iter_mut().rev() {
+                match event {
+                    PendingEvent::Relative {
+                        key: existing,
+                        control: source,
+                        binding: previous,
+                        delta: total,
+                    } => {
+                        if *existing == key && *source == control && previous == binding {
+                            *total += delta;
+                            return;
+                        }
+                    }
+                    _ => break,
+                }
+            }
         }
         self.push(PendingEvent::Relative {
             key,

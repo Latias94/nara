@@ -250,21 +250,12 @@ fn support_path(explicit: Option<Path>) -> Result<Path> {
     if let Some(path) = explicit {
         return Ok(parse_quote!(#path::__macro_support));
     }
-    let packages = if std::env::var("CARGO_PKG_NAME").as_deref() == Ok("nara_render_core") {
-        [
-            "nara_render_core",
-            "nara",
-            "nara_render_3d",
-            "nara_render_2d",
-        ]
-    } else {
-        [
-            "nara",
-            "nara_render_core",
-            "nara_render_3d",
-            "nara_render_2d",
-        ]
-    };
+    let packages = [
+        "nara_render_core",
+        "nara_render_3d",
+        "nara_render_2d",
+        "nara",
+    ];
     for package in packages {
         let root: Path = match crate_name(package) {
             Ok(FoundCrate::Itself)

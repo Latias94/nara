@@ -2334,3 +2334,11 @@ mod hot_reload {
         assert_eq!(main_sector(app.world()).2, 9);
     }
 }
+
+#[test]
+fn path_scene_load_reports_path_lookup_unsupported_on_pathless_npak() {
+    let mut app = app(pack(true));
+    let path = nara_asset::AssetPath::new("scenes/main.scene.ron").unwrap();
+    let err = switch_scene_path_sync(app.world_mut().unwrap(), path.as_str()).unwrap_err();
+    assert!(matches!(err, SceneError::PathLookupUnsupported(ref p) if p == &path));
+}

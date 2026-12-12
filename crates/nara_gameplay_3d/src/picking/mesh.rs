@@ -199,11 +199,13 @@ impl MeshPicker<'_, '_> {
                     {
                         return None;
                     }
-                    let mesh = self.resident_asset(
-                        self.mesh_assets.as_deref(),
-                        multi.mesh,
-                        multi.mesh_source,
-                    )?;
+                    let mesh = multi.shared_mesh.as_deref().or_else(|| {
+                        self.resident_asset(
+                            self.mesh_assets.as_deref(),
+                            multi.mesh,
+                            multi.mesh_source,
+                        )
+                    })?;
                     let material = self
                         .resident_asset(
                             self.material_assets.as_deref(),

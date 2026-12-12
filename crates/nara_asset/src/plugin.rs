@@ -71,13 +71,17 @@ impl<T: Asset> AssetStore<'_, T> {
     pub fn insert(&mut self, handle: Handle<T>, value: T) -> Result<Option<T>, AddAssetError> {
         self.server.claim::<T>(handle.id())?;
         let version = self.states.next_version(handle.id())?;
-        Ok(self.assets.commit_loaded_version(
+        let previous = self.assets.commit_loaded_version(
             handle,
             value,
             version,
             &mut self.states,
             &mut self.events,
-        ))
+        );
+        if let Some(owner) = self.server.product(handle.id()) {
+            self.server.set_dependencies(owner, Vec::new());
+        }
+        Ok(previous)
     }
 
     /// Removes a resident asset unless a product lease still pins it.

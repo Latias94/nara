@@ -1,12 +1,12 @@
 use std::collections::BTreeMap;
 
-#[cfg(feature = "scene-runtime")]
-use bevy_ecs::prelude::Res;
 use bevy_ecs::{
     change_detection::{DetectChanges, Ref},
     entity_disabling::{DefaultQueryFilters, Disabled},
     lifecycle::HookContext,
-    prelude::{Commands, Component, Entity, Local, Or, Query, QueryState, With, Without, World},
+    prelude::{
+        Commands, Component, Entity, Local, Or, Query, QueryState, Res, With, Without, World,
+    },
     world::{DeferredWorld, EntityRef},
 };
 #[cfg(feature = "scene-runtime")]
@@ -160,7 +160,12 @@ type LiveGrids<'w, 's> = Query<
     ),
 >;
 
-pub(super) fn hydrate_live_tilemap_colliders(mut commands: Commands, maps: LiveGrids) {
+pub(super) fn hydrate_live_tilemap_colliders(
+    mut commands: Commands,
+    config: Res<crate::Physics2dConfig>,
+    maps: LiveGrids,
+) {
+    let ppm = config.pixels_per_meter();
     for (entity, grid, global, built) in &maps {
         let Some(grid) = grid else {
             if built.is_some_and(|built| built.source == GridSource::Live) {
@@ -178,7 +183,7 @@ pub(super) fn hydrate_live_tilemap_colliders(mut commands: Commands, maps: LiveG
             continue;
         }
         let result = build_colliders(grid.tile_size, grid.cells.iter().copied(), scale);
-        spawn_colliders(&mut commands, entity, GridSource::Live, scale, result);
+        spawn_colliders(&mut commands, entity, GridSource::Live, scale, ppm, result);
     }
 }
 
@@ -203,9 +208,11 @@ type SceneGrids<'w, 's> = Query<
 #[cfg(feature = "scene-runtime")]
 pub(super) fn hydrate_scene_tilemap_colliders(
     mut commands: Commands,
+    config: Res<crate::Physics2dConfig>,
     assets: Res<Assets<TileSetAsset>>,
     mut maps: SceneGrids,
 ) {
+    let ppm = config.pixels_per_meter();
     for (entity, source, asset, global, mut built) in &mut maps {
         let Some(source) = source else {
             if built.is_some() {
@@ -252,7 +259,7 @@ pub(super) fn hydrate_scene_tilemap_colliders(
                 Some((x, y, collision))
             });
         let result = build_colliders(source.tile_size, cells, scale);
-        spawn_colliders(&mut commands, entity, grid_source, scale, result);
+        spawn_colliders(&mut commands, entity, grid_source, scale, ppm, result);
     }
 }
 
@@ -261,6 +268,7 @@ fn spawn_colliders(
     entity: Entity,
     source: GridSource,
     scale: Vec2,
+    pixels_per_meter: f32,
     result: Result<Vec<TileCollider>, PhysicsError>,
 ) {
     let entities = match result {
@@ -276,7 +284,8 @@ fn spawn_colliders(
                 if built.one_way {
                     child.insert(OneWayCollider2d {
                         normal: Vec2::Y * scale.y.signum(),
-                        ..Default::default()
+                        surface_tolerance: OneWayCollider2d::default().surface_tolerance
+                            * pixels_per_meter,
                     });
                 }
                 child.id()

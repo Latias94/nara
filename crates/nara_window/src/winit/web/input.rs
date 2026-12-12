@@ -91,10 +91,8 @@ impl WinitApp {
                 )?;
             }
             WebInput::Ime(token, kind) => self.apply_tagged_ime(id, token, kind)?,
-            WebInput::CaptureLost(token) => {
-                if self.cancel_mouse_capture(id, token)? {
-                    self.release_cursor_grab(id)?;
-                }
+            WebInput::CaptureLost(token) if self.cancel_mouse_capture(id, token)? => {
+                self.release_cursor_grab(id)?;
             }
             _ => (),
         }

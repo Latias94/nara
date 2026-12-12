@@ -75,6 +75,11 @@ impl ActionBuffer {
         }
     }
 
+    /// Discards every pending buffered press across all seats while keeping window definitions.
+    pub fn clear(&mut self) {
+        self.pending.clear();
+    }
+
     pub fn consume(&mut self, action: &str) -> bool {
         self.consume_for_seat(InputSeatId::PRIMARY, action)
     }

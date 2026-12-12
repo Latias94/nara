@@ -152,6 +152,11 @@ pub trait RuntimeAssetBackend: Send + Sync + 'static {
         None
     }
 
+    /// Reports whether this backend provides an asset-root-relative path index.
+    fn supports_path_lookup(&self) -> bool {
+        false
+    }
+
     /// Reports the primary product's kind when the source has a type index.
     fn kind(&self, _id: AssetId) -> Result<Option<NpakEntryKind>, AssetLoadError> {
         Ok(None)
@@ -243,6 +248,13 @@ impl RuntimeAssetSource {
     #[must_use]
     pub fn resolve_path(&self, path: &AssetPath) -> Option<AssetId> {
         self.backend.resolve_path(path)
+    }
+
+    /// Reports whether this mounted source can resolve asset-root-relative paths.
+    /// Source mounts and path-indexed archives return `true`; segmented Web mounts return `false`.
+    #[must_use]
+    pub fn supports_path_lookup(&self) -> bool {
+        self.backend.supports_path_lookup()
     }
 
     #[must_use]
@@ -511,7 +523,7 @@ impl RuntimeAssetSource {
             Some((source, suffix)) if suffix.eq_ignore_ascii_case("meta") => source,
             _ => &relative,
         };
-        let (file_ignored, directory_ignored) = {
+        let (file_ignored, directory_ignored, has_exceptions) = {
             let catalogue = project
                 .catalogue
                 .read()
@@ -519,10 +531,11 @@ impl RuntimeAssetSource {
             (
                 catalogue.ignore_rules.matches(source, false),
                 catalogue.ignore_rules.matches(&relative, true),
+                catalogue.ignore_rules.has_exceptions(),
             )
         };
         if folder_event || file_ignored != directory_ignored && path.is_dir() {
-            directory_ignored
+            directory_ignored && !has_exceptions
         } else {
             file_ignored
         }
@@ -963,6 +976,10 @@ impl RuntimeAssetBackend for ArchiveBackend {
         self.0.resolve_path_str(path.as_str())
     }
 
+    fn supports_path_lookup(&self) -> bool {
+        self.0.has_path_index()
+    }
+
     fn has_product_kind_index(&self) -> bool {
         true
     }
@@ -1128,6 +1145,10 @@ impl RuntimeAssetBackend for ProjectBackend {
         let database = self.database();
         let record = database.record_for_path(&self.scope.resolve(path))?;
         AssetId::try_from_uuid(record.stable_id().as_uuid()).ok()
+    }
+
+    fn supports_path_lookup(&self) -> bool {
+        true
     }
 
     fn kind(&self, id: AssetId) -> Result<Option<NpakEntryKind>, AssetLoadError> {

@@ -113,6 +113,12 @@ pub fn resolve_image_product(world: &World, reference: AssetProductRef) -> Optio
     let handle = world
         .get_resource::<AssetServer>()?
         .get_product_handle::<ImageAsset>(reference)?;
+    if let Some(state) = world
+        .get_resource::<AssetStates>()
+        .and_then(|states| states.state(handle.id()))
+    {
+        state.usable_version()?;
+    }
     world.get_resource::<Assets<ImageAsset>>()?.get(handle)
 }
 
