@@ -52,6 +52,15 @@ pub const NARA_REPLAY_LOG_ENV: &str = "NARA_REPLAY_LOG";
 pub const NARA_REPLAY_REPORT_ENV: &str = "NARA_REPLAY_REPORT_OUT";
 pub const NARA_REPLAY_VERIFICATION_ENV: &str = "NARA_REPLAY_VERIFICATION";
 
+/// The lifecycle of a display frame in which no fixed tick ran.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(rename_all = "snake_case"))]
+pub enum ReplayEmptyFrame {
+    Active,
+    Paused,
+}
+
 /// A captured fixed tick with its simulation checksum.
 #[derive(Debug, Clone, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -65,6 +74,16 @@ pub struct RecordedTick {
     /// True when this tick shared a display frame with the previous tick.
     #[cfg_attr(feature = "serde", serde(default))]
     pub same_frame_continuation: bool,
+    /// Zero-step display frames since the previous recorded tick or the start of recording.
+    #[cfg_attr(
+        feature = "serde",
+        serde(
+            default,
+            skip_serializing_if = "Vec::is_empty",
+            deserialize_with = "bounded::vec::<_, _, { ReplayLog::MAX_EMPTY_FRAMES }>"
+        )
+    )]
+    pub preceding_empty_frames: Vec<ReplayEmptyFrame>,
 }
 
 /// The input and observation sequence for one contiguous stretch of fixed simulation.
@@ -101,6 +120,8 @@ enum Mode {
     Recording {
         log: ReplayLog,
         observe: SimulationObserver,
+        preceding_empty_frames: Vec<ReplayEmptyFrame>,
+        empty_frame_count: usize,
     },
     Playing {
         log: ReplayLog,

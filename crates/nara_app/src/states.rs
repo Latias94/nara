@@ -10,7 +10,7 @@ pub trait States: Clone + Debug + Eq + Hash + Send + Sync + 'static {}
 impl<S: Clone + Debug + Eq + Hash + Send + Sync + 'static> States for S {}
 
 /// The published state for one state type.
-#[derive(Debug, Resource)]
+#[derive(Debug, Clone, Resource)]
 pub struct State<S: States>(S);
 
 impl<S: States> State<S> {
@@ -26,7 +26,7 @@ pub fn in_state<S: States>(state: S) -> impl Fn(Option<Res<State<S>>>) -> bool +
 }
 
 /// A pending change applied at the next state transition boundary.
-#[derive(Debug, Resource)]
+#[derive(Debug, Clone, Resource)]
 pub struct NextState<S: States>(Option<S>);
 
 impl<S: States> Default for NextState<S> {
@@ -60,8 +60,15 @@ pub struct OnExit<S: States>(pub S);
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, ScheduleLabel)]
 pub struct StateTransition;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StateCadence {
+    Frame,
+    Fixed,
+}
+
 pub(crate) struct StateDriver {
     state_type: TypeId,
+    cadence: StateCadence,
     schedule_types: [TypeId; 2],
     enter_initial: fn(&mut App) -> Result<(), AppRunError>,
     apply_pending: fn(&mut App) -> Result<(), AppRunError>,
@@ -84,7 +91,7 @@ impl App {
     pub fn init_state<S: States + Default>(&mut self) -> Result<&mut Self, PluginError> {
         self.check_configuration()?;
         if !self.world.contains_resource::<State<S>>() {
-            self.install_state(S::default());
+            self.install_state(S::default(), StateCadence::Frame);
         }
         Ok(self)
     }
@@ -92,19 +99,30 @@ impl App {
     /// Sets the initial state before startup and clears a previously queued change.
     pub fn insert_state<S: States>(&mut self, initial: S) -> Result<&mut Self, PluginError> {
         self.check_configuration()?;
-        self.install_state(initial);
+        self.install_state(initial, StateCadence::Frame);
         Ok(self)
     }
 
-    fn install_state<S: States>(&mut self, initial: S) {
+    /// Installs a state whose pending transition is applied once per fixed tick, after fixed
+    /// input publication and before `FixedUpdate`. The initial `OnEnter` runs at startup.
+    pub fn insert_fixed_state<S: States>(&mut self, initial: S) -> Result<&mut Self, PluginError> {
+        self.check_configuration()?;
+        self.install_state(initial, StateCadence::Fixed);
+        Ok(self)
+    }
+
+    fn install_state<S: States>(&mut self, initial: S, cadence: StateCadence) {
         let state_type = TypeId::of::<S>();
-        if !self
+        if let Some(driver) = self
             .state_drivers
-            .iter()
-            .any(|driver| driver.state_type == state_type)
+            .iter_mut()
+            .find(|driver| driver.state_type == state_type)
         {
+            driver.cadence = cadence;
+        } else {
             let driver = StateDriver {
                 state_type,
+                cadence,
                 schedule_types: [TypeId::of::<OnEnter<S>>(), TypeId::of::<OnExit<S>>()],
                 enter_initial: enter_initial::<S>,
                 apply_pending: apply_pending::<S>,
@@ -127,10 +145,12 @@ impl App {
         Ok(())
     }
 
-    pub(crate) fn transition_states(&mut self) -> Result<(), AppRunError> {
-        self.frame_schedule(StateTransition)?;
+    pub(crate) fn transition_states(&mut self, cadence: StateCadence) -> Result<(), AppRunError> {
         for index in 0..self.state_drivers.len() {
-            (self.state_drivers[index].apply_pending)(self)?;
+            let driver = &self.state_drivers[index];
+            if driver.cadence == cadence {
+                (driver.apply_pending)(self)?;
+            }
         }
         Ok(())
     }

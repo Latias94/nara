@@ -249,12 +249,12 @@ impl From<ViewMapping3d> for ViewMapping {
 
 /// Normalized viewport rectangle in `[0, 1]` target coordinates with top-left origin.
 #[derive(Debug, Clone, Copy, PartialEq)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
 pub struct NormalizedViewport {
-    pub x: f32,
-    pub y: f32,
-    pub width: f32,
-    pub height: f32,
+    left: f32,
+    top: f32,
+    right: f32,
+    bottom: f32,
 }
 
 impl Default for NormalizedViewport {
@@ -265,53 +265,86 @@ impl Default for NormalizedViewport {
 
 impl NormalizedViewport {
     pub const FULL: Self = Self {
-        x: 0.0,
-        y: 0.0,
-        width: 1.0,
-        height: 1.0,
+        left: 0.0,
+        top: 0.0,
+        right: 1.0,
+        bottom: 1.0,
     };
 
-    /// Validates a nonempty normalized rectangle within `[0, 1]`.
+    /// Clips a finite rectangle to `[0, 1]` and returns it if the intersection is nonempty.
     #[must_use]
     pub fn new(x: f32, y: f32, width: f32, height: f32) -> Option<Self> {
-        let valid = x.is_finite()
-            && y.is_finite()
-            && width.is_finite()
-            && height.is_finite()
-            && x >= 0.0
-            && y >= 0.0
-            && width > 0.0
-            && height > 0.0
-            && x + width <= 1.0 + 1e-6
-            && y + height <= 1.0 + 1e-6;
-        valid.then_some(Self {
-            x,
-            y,
-            width: width.min(1.0 - x),
-            height: height.min(1.0 - y),
-        })
+        if ![x, y, width, height].into_iter().all(f32::is_finite) {
+            return None;
+        }
+        Self::from_edges(
+            x.clamp(0.0, 1.0),
+            y.clamp(0.0, 1.0),
+            (x + width).clamp(0.0, 1.0),
+            (y + height).clamp(0.0, 1.0),
+        )
     }
 
     /// Validates a nonempty normalized rectangle from explicit `[left, right]` and `[top, bottom]`
     /// edges within `[0, 1]`.
     #[must_use]
-    pub fn from_edges(left: f32, top: f32, right: f32, bottom: f32) -> Option<Self> {
-        let valid = left.is_finite()
-            && top.is_finite()
-            && right.is_finite()
-            && bottom.is_finite()
-            && left >= 0.0
-            && top >= 0.0
+    pub const fn from_edges(left: f32, top: f32, right: f32, bottom: f32) -> Option<Self> {
+        if 0.0 <= left
+            && left < right
             && right <= 1.0
+            && 0.0 <= top
+            && top < bottom
             && bottom <= 1.0
-            && right > left
-            && bottom > top;
-        valid.then_some(Self {
-            x: left,
-            y: top,
-            width: right - left,
-            height: bottom - top,
-        })
+        {
+            Some(Self {
+                left,
+                top,
+                right,
+                bottom,
+            })
+        } else {
+            None
+        }
+    }
+
+    #[must_use]
+    pub const fn x(self) -> f32 {
+        self.left
+    }
+
+    #[must_use]
+    pub const fn y(self) -> f32 {
+        self.top
+    }
+
+    #[must_use]
+    pub const fn width(self) -> f32 {
+        self.right - self.left
+    }
+
+    #[must_use]
+    pub const fn height(self) -> f32 {
+        self.bottom - self.top
+    }
+
+    #[must_use]
+    pub const fn left(self) -> f32 {
+        self.left
+    }
+
+    #[must_use]
+    pub const fn top(self) -> f32 {
+        self.top
+    }
+
+    #[must_use]
+    pub const fn right(self) -> f32 {
+        self.right
+    }
+
+    #[must_use]
+    pub const fn bottom(self) -> f32 {
+        self.bottom
     }
 
     /// Horizontal split-screen slice (`index` in `0..count`, left-to-right).
@@ -349,54 +382,48 @@ impl NormalizedViewport {
     /// Four-player split-screen quadrant (`0` = top-left, `1` = top-right, `2` = bottom-left, `3` = bottom-right).
     #[must_use]
     pub const fn quadrant(index: u32) -> Option<Self> {
-        match index {
-            0 => Some(Self {
-                x: 0.0,
-                y: 0.0,
-                width: 0.5,
-                height: 0.5,
-            }),
-            1 => Some(Self {
-                x: 0.5,
-                y: 0.0,
-                width: 0.5,
-                height: 0.5,
-            }),
-            2 => Some(Self {
-                x: 0.0,
-                y: 0.5,
-                width: 0.5,
-                height: 0.5,
-            }),
-            3 => Some(Self {
-                x: 0.5,
-                y: 0.5,
-                width: 0.5,
-                height: 0.5,
-            }),
-            _ => None,
-        }
+        let (left, top) = match index {
+            0 => (0.0, 0.0),
+            1 => (0.5, 0.0),
+            2 => (0.0, 0.5),
+            3 => (0.5, 0.5),
+            _ => return None,
+        };
+        Self::from_edges(left, top, left + 0.5, top + 0.5)
     }
 
-    /// Resolves this normalized rectangle to physical pixel coordinates inside `extent`.
+    /// Quantizes each edge independently and returns a rectangle if it covers any pixels.
     #[must_use]
     pub fn resolve(self, extent: Extent2d) -> Option<ViewportRect> {
-        if extent.is_empty() || Self::new(self.x, self.y, self.width, self.height).is_none() {
-            return None;
+        let quantize = |edge, size| (f64::from(edge) * f64::from(size)).round() as u32;
+        let x0 = quantize(self.left, extent.width);
+        let y0 = quantize(self.top, extent.height);
+        let x1 = quantize(self.right, extent.width);
+        let y1 = quantize(self.bottom, extent.height);
+        ViewportRect::new(x0, y0, x1 - x0, y1 - y0)
+    }
+}
+
+#[cfg(feature = "serde")]
+impl<'de> serde::Deserialize<'de> for NormalizedViewport {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(serde::Deserialize)]
+        #[serde(rename = "NormalizedViewport")]
+        struct Edges {
+            left: f32,
+            top: f32,
+            right: f32,
+            bottom: f32,
         }
-        let w = extent.width as f64;
-        let h = extent.height as f64;
-        let x0 = (f64::from(self.x) * w).round().clamp(0.0, w) as u32;
-        let y0 = (f64::from(self.y) * h).round().clamp(0.0, h) as u32;
-        let x1 = (f64::from((self.x + self.width).clamp(0.0, 1.0)) * w)
-            .round()
-            .clamp(0.0, w) as u32;
-        let y1 = (f64::from((self.y + self.height).clamp(0.0, 1.0)) * h)
-            .round()
-            .clamp(0.0, h) as u32;
-        let pw = x1.saturating_sub(x0);
-        let ph = y1.saturating_sub(y0);
-        ViewportRect::new(x0, y0, pw, ph)
+
+        let Edges {
+            left,
+            top,
+            right,
+            bottom,
+        } = Edges::deserialize(deserializer)?;
+        Self::from_edges(left, top, right, bottom)
+            .ok_or_else(|| serde::de::Error::custom("expected nonempty viewport edges in [0, 1]"))
     }
 }
 

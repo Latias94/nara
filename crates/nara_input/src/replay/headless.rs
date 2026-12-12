@@ -3,9 +3,9 @@ use std::{num::NonZeroU32, time::Duration};
 use nara_app::{App, AppRunError, PluginError};
 
 use super::{
-    FixedActionState, FixedInputReplay, Mode, RecordedActions, RecordedTick, ReplayError,
-    ReplayLog, ReplayMetadata, ReplayObservation, ReplayVerification, ReplayVerificationReport,
-    SimulationObserver,
+    FixedActionState, FixedInputReplay, Mode, RecordedActions, RecordedTick, ReplayEmptyFrame,
+    ReplayError, ReplayLog, ReplayMetadata, ReplayObservation, ReplayVerification,
+    ReplayVerificationReport, SimulationObserver,
 };
 
 /// The actual clock, resolved input, and observation of a completed headless step.
@@ -59,6 +59,7 @@ pub fn run_headless_replay<E>(
             actions,
             observation,
             entry.same_frame_continuation,
+            entry.preceding_empty_frames.clone(),
         )?;
     }
     Ok(observed)
@@ -103,10 +104,12 @@ impl ReplayAppError {
     }
 }
 
-/// Reproduces an entire log in a fresh app with the [`super::FixedInputReplayPlugin`] installed.
+/// Reproduces an entire log in an initialized or fresh app with the same starting simulation and
+/// the [`super::FixedInputReplayPlugin`] installed.
 /// The normal fixed schedule supplies actions and observes the authoritative state once per
-/// tick. Recorded frame groups share one state transition and cleanup. An exit request returns
-/// the completed prefix. Input returns to live mode when the run ends.
+/// tick. Recorded frame groups share one display state transition and cleanup. Empty display
+/// boundaries run with zero elapsed time and their recorded pause status. An exit request
+/// returns the completed prefix. Input returns to live mode when the run ends.
 pub fn run_app_replay(
     app: &mut App,
     baseline: ReplayLog,
@@ -135,7 +138,11 @@ pub fn run_app_replay(
                 .ok()
                 .and_then(NonZeroU32::new)
                 .ok_or(ReplayError::InvalidLog)?;
-            Ok((frame[0].delta, steps))
+            Ok((
+                frame[0].preceding_empty_frames.clone(),
+                frame[0].delta,
+                steps,
+            ))
         })
         .collect::<Result<Vec<_>, ReplayError>>()?;
     replay.mode = Mode::Reproducing {
@@ -146,7 +153,16 @@ pub fn run_app_replay(
     replay.error = None;
     replay.causal_divergence = None;
     let steps = (|| -> Result<bool, AppRunError> {
-        for (delta, steps) in frames {
+        for (empty_frames, delta, steps) in frames {
+            for frame in empty_frames {
+                if app
+                    .update_display_boundary(frame == ReplayEmptyFrame::Paused)?
+                    .exit
+                    .is_some()
+                {
+                    return Ok(true);
+                }
+            }
             if app.step_fixed_batch(delta, steps)?.exit.is_some() {
                 return Ok(true);
             }

@@ -17,3 +17,4 @@ mod shader_post_process;
 mod shader_wesl;
 #[cfg(feature = "scene-3d")]
 mod standard_material;
+mod viewport_review;

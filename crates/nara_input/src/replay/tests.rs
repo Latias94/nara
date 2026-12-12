@@ -494,6 +494,7 @@ fn replay_rejects_duplicate_held_keys_without_replacing_the_current_session() {
             digest: [0; 32],
             sample: None,
             same_frame_continuation: false,
+            preceding_empty_frames: Vec::new(),
             actions: RecordedActions {
                 progress: Vec::new(),
                 held: vec![
@@ -548,6 +549,7 @@ fn replay_rejects_a_tick_with_more_than_the_edge_limit() {
             digest: [0; 32],
             sample: None,
             same_frame_continuation: false,
+            preceding_empty_frames: Vec::new(),
             actions: RecordedActions {
                 progress: Vec::new(),
                 held: Vec::new(),
