@@ -9,6 +9,7 @@ use nara_asset::{
     cooked::{NpakArchive, NpakCompression, NpakEntryKind, NpakInput, encode_npak},
 };
 use nara_core::{AssetId, IVec3, Vec3};
+use nara_ecs::Disabled;
 use nara_reflect::{ComponentRegistryPlugin, ComponentSchemaCatalog, ComponentTypeId};
 use nara_scene::{
     FloatingOrigin3d, SceneInstanceId, SceneLoadProgress, SceneLoadState, SceneManager,
@@ -186,6 +187,9 @@ fn idle_partition_100k_cells_four_sources() {
     samples.sort_unstable();
     let p50 = samples[samples.len() / 2].as_secs_f64() * 1_000.0;
     println!("100,000 cells / 4 sources: idle frame P50 = {p50:.6} ms");
+    if !cfg!(debug_assertions) {
+        assert!(p50 < 0.05, "idle frame P50 exceeded 0.05 ms");
+    }
 }
 
 #[test]
@@ -406,6 +410,43 @@ fn volume_edits_and_removal_invalidate_demand_with_a_stationary_source() {
     assert!(app.world_mut().unwrap().despawn(volume));
     app.update_with_delta(Duration::ZERO).unwrap();
     assert_eq!(chunk_instance(&app, second), None);
+}
+
+#[test]
+fn swapping_disabled_volumes_in_one_frame_replaces_the_pinned_scene() {
+    let scenes = [1, 2].map(|index| id(index).parse().unwrap());
+    let mut app = partition_app(scenes);
+    let world = app.world_mut().unwrap();
+    world.spawn(StreamingSource3d::default());
+    let [first, second] = scenes.map(|scene| {
+        world
+            .spawn(StreamingVolume3d {
+                scenes: vec![scene],
+                ..Default::default()
+            })
+            .id()
+    });
+    until(&mut app, |app| {
+        Some((
+            chunk_instance(app, scenes[0])?,
+            chunk_instance(app, scenes[1])?,
+        ))
+    });
+    app.world_mut().unwrap().entity_mut(second).insert(Disabled);
+    for _ in 0..3 {
+        app.update_with_delta(Duration::ZERO).unwrap();
+    }
+    assert!(chunk_instance(&app, scenes[0]).is_some());
+    assert_eq!(chunk_instance(&app, scenes[1]), None);
+
+    let world = app.world_mut().unwrap();
+    world.entity_mut(first).insert(Disabled);
+    world.entity_mut(second).remove::<Disabled>();
+    app.update_with_delta(Duration::ZERO).unwrap();
+    let state = app.world().resource::<WorldPartitionState>();
+    assert_eq!(state.instance(scenes[0]), None);
+    assert_eq!(state.preload_count(), 1);
+    until(&mut app, |app| chunk_instance(app, scenes[1]));
 }
 
 #[test]

@@ -1,4 +1,7 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
 
 use nara_core::{DocumentId, EntityUuid};
 use nara_scene::authoring::{
@@ -7,7 +10,10 @@ use nara_scene::authoring::{
 
 use super::PairedTransactionId;
 #[cfg(any(unix, windows))]
-use super::{EditorError, PairedHistoryBlockReason, row_index};
+use super::{EditorError, EditorRegistry, PairedHistoryBlockReason};
+
+#[cfg(any(unix, windows))]
+mod rebase;
 
 const HISTORY_LIMIT: usize = 256;
 
@@ -21,9 +27,26 @@ pub(super) struct CommandHistory {
 
 #[derive(Clone)]
 pub(super) struct HistoryEntry {
-    pub(super) patch: ScenePatch,
+    // Rebase each pending step from the command that originally created it.
+    intent: Arc<ScenePatch>,
+    #[cfg(any(unix, windows))]
+    rebased: Option<Arc<ScenePatch>>,
     pub(super) pair: Option<HistoryPair>,
     revision: u64,
+}
+
+impl HistoryEntry {
+    pub(super) fn patch(&self) -> &ScenePatch {
+        #[cfg(any(unix, windows))]
+        if let Some(patch) = &self.rebased {
+            return patch;
+        }
+        &self.intent
+    }
+
+    fn is_step(&self) -> bool {
+        self.pair.is_some() || !self.patch().is_empty()
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -37,8 +60,21 @@ impl CommandHistory {
         self.entries[..self.cursor]
             .iter()
             .rev()
-            .find(|entry| !entry.patch.is_empty())
+            .find(|entry| !entry.patch().is_empty())
             .map_or(self.base_revision, |entry| entry.revision)
+    }
+
+    pub(super) fn step_index(&self, cursor: usize, forward: bool) -> Option<usize> {
+        if forward {
+            self.entries[cursor..]
+                .iter()
+                .position(HistoryEntry::is_step)
+                .map(|offset| cursor + offset)
+        } else {
+            self.entries[..cursor]
+                .iter()
+                .rposition(HistoryEntry::is_step)
+        }
     }
 
     pub(super) fn push(&mut self, patch: ScenePatch) -> bool {
@@ -83,18 +119,29 @@ impl CommandHistory {
     }
 
     fn eviction_index(&self) -> Option<usize> {
-        (self.entries.len() == HISTORY_LIMIT).then_some(if self.cursor == 0 {
-            HISTORY_LIMIT - 1
-        } else {
-            0
+        (self.entries.len() == HISTORY_LIMIT).then(|| {
+            // A satisfied redo can retain intent while space is available. Evict it first.
+            self.entries[self.cursor..]
+                .iter()
+                .rposition(|entry| !entry.is_step())
+                .map_or_else(
+                    || {
+                        if self.cursor == 0 {
+                            HISTORY_LIMIT - 1
+                        } else {
+                            0
+                        }
+                    },
+                    |offset| self.cursor + offset,
+                )
         })
     }
 
     fn insert(&mut self, patch: ScenePatch, pair: Option<HistoryPair>) {
         if let Some(index) = self.eviction_index() {
             let removed = self.entries.remove(index);
-            if self.cursor != 0 {
-                if !removed.patch.is_empty() {
+            if index < self.cursor {
+                if !removed.patch().is_empty() {
                     self.base_revision = removed.revision;
                 }
                 self.cursor -= 1;
@@ -104,7 +151,9 @@ impl CommandHistory {
         self.entries.insert(
             self.cursor,
             HistoryEntry {
-                patch,
+                intent: Arc::new(patch),
+                #[cfg(any(unix, windows))]
+                rebased: None,
                 pair,
                 revision: self.next_revision,
             },
@@ -113,22 +162,24 @@ impl CommandHistory {
     }
 
     #[cfg(any(unix, windows))]
-    pub(super) fn rebase_redo(&mut self, scene: &SceneDocument) -> Result<(), EditorError> {
+    pub(super) fn rebase_redo(
+        &mut self,
+        scene: &SceneDocument,
+        registry: &EditorRegistry,
+    ) -> Result<(), EditorError> {
         if self.cursor == self.entries.len() {
             return Ok(());
         }
         let mut future = scene.clone();
         for mut entry in self.entries.split_off(self.cursor) {
-            entry.patch = match entry.patch.rebased_redo(&future) {
+            let patch = match entry.intent.rebased_redo(&future, registry) {
                 Ok(patch) => patch,
                 Err(EditorError::MissingEntity(_)) if entry.pair.is_none() => continue,
                 Err(error) => return Err(EditorError::ReloadHistoryConflict(Box::new(error))),
             };
-            // Even a satisfied half still gates the partner's history cursor.
-            if !entry.patch.is_empty() || entry.pair.is_some() {
-                entry.patch.apply(&mut future, true);
-                self.entries.push(entry);
-            }
+            patch.apply(&mut future, true);
+            entry.rebased = Some(Arc::new(patch));
+            self.entries.push(entry);
         }
         Ok(())
     }
@@ -136,7 +187,7 @@ impl CommandHistory {
     pub(super) fn rebind(
         &mut self,
         rebind: &SceneSchemaRebind<'_>,
-        assets: &BTreeMap<String, SceneAssetRecord>,
+        assets: &AssetBindings,
     ) -> Result<(), SceneDocumentError> {
         let (undo, redo) = self.entries.split_at_mut(self.cursor);
         rebind_history_rows(undo.iter_mut().rev(), rebind, assets, false)?;
@@ -147,18 +198,18 @@ impl CommandHistory {
 fn rebind_history_rows<'a>(
     entries: impl Iterator<Item = &'a mut HistoryEntry>,
     rebind: &SceneSchemaRebind<'_>,
-    mut assets: &'a BTreeMap<String, SceneAssetRecord>,
+    mut assets: &'a AssetBindings,
     forward: bool,
 ) -> Result<(), SceneDocumentError> {
     for entry in entries {
-        let patch = &mut entry.patch;
-        let (before, after) = patch
-            .assets
-            .as_ref()
-            .map_or((assets, assets), |patch| (&patch.before, &patch.after));
-        rebind.rebind_rows(&mut patch.before, before)?;
-        rebind.rebind_rows(&mut patch.after, after)?;
-        assets = if forward { after } else { before };
+        Arc::make_mut(&mut entry.intent).rebind(rebind, assets)?;
+        #[cfg(any(unix, windows))]
+        if let Some(patch) = &mut entry.rebased {
+            Arc::make_mut(patch).rebind(rebind, assets)?;
+        }
+        if let Some(patch) = &entry.patch().assets {
+            assets = if forward { &patch.after } else { &patch.before };
+        }
     }
     Ok(())
 }
@@ -169,12 +220,17 @@ pub(super) struct ScenePatch {
     before: Vec<SceneEntity>,
     after: Vec<SceneEntity>,
     assets: Option<AssetPatch>,
+    // Raw values can refer to aliases declared by a different history step.
+    #[cfg(any(unix, windows))]
+    unchanged_aliases: Option<Arc<AssetBindings>>,
 }
+
+type AssetBindings = BTreeMap<String, SceneAssetRecord>;
 
 #[derive(Clone)]
 struct AssetPatch {
-    before: BTreeMap<String, SceneAssetRecord>,
-    after: BTreeMap<String, SceneAssetRecord>,
+    before: AssetBindings,
+    after: AssetBindings,
 }
 
 impl ScenePatch {
@@ -225,48 +281,30 @@ impl ScenePatch {
                 after: after.assets.clone(),
             });
         }
+        #[cfg(any(unix, windows))]
+        patch.capture_aliases(&after.assets);
         patch
     }
 
-    #[cfg(any(unix, windows))]
-    fn rebased_redo(&self, scene: &SceneDocument) -> Result<Self, EditorError> {
-        let before: BTreeMap<_, _> = self.before.iter().map(|row| (row.id, row)).collect();
-        let target: BTreeMap<_, _> = self.after.iter().map(|row| (row.id, row)).collect();
-        let mut patch = Self::default();
-        for &id in &self.entities {
-            let current = row_index(scene, id).map(|index| &scene.entities[index]);
-            let before = before.get(&id).copied();
-            let target = target.get(&id).copied();
-            if before == target {
-                continue;
-            }
-            let merged = match (before, target, current) {
-                (Some(before), Some(target), Some(current)) => {
-                    Some(merge_row(before, target, current)?)
-                }
-                (Some(_), Some(_), None) => return Err(EditorError::MissingEntity(id)),
-                (None, Some(target), Some(current)) if target != current => {
-                    return Err(EditorError::DuplicateEntity(id));
-                }
-                (_, target, _) => target.cloned(),
-            };
-            if current != merged.as_ref() {
-                patch.entities.insert(id);
-                patch.before.extend(current.cloned());
-                patch.after.extend(merged);
-            }
+    fn rebind(
+        &mut self,
+        rebind: &SceneSchemaRebind<'_>,
+        assets: &AssetBindings,
+    ) -> Result<(), SceneDocumentError> {
+        let context = assets;
+        #[cfg(any(unix, windows))]
+        let context = self.unchanged_aliases.as_deref().unwrap_or(context);
+        let (before, after) = self
+            .assets
+            .as_ref()
+            .map_or((context, context), |patch| (&patch.before, &patch.after));
+        rebind.rebind_rows(&mut self.before, before)?;
+        rebind.rebind_rows(&mut self.after, after)?;
+        #[cfg(any(unix, windows))]
+        if self.unchanged_aliases.is_none() {
+            self.capture_aliases(assets);
         }
-        if let Some(assets) = &self.assets {
-            let mut merged = scene.assets.clone();
-            merge_map(&assets.before, &assets.after, &mut merged);
-            if scene.assets != merged {
-                patch.assets = Some(AssetPatch {
-                    before: scene.assets.clone(),
-                    after: merged,
-                });
-            }
-        }
-        Ok(patch)
+        Ok(())
     }
 
     pub(super) fn apply(&self, scene: &mut SceneDocument, forward: bool) {
@@ -286,80 +324,6 @@ impl ScenePatch {
                 &assets.before
             }
             .clone();
-        }
-    }
-}
-
-#[cfg(any(unix, windows))]
-fn merge_row(
-    before: &SceneEntity,
-    target: &SceneEntity,
-    current: &SceneEntity,
-) -> Result<SceneEntity, EditorError> {
-    let mut merged = current.clone();
-    merge_value(&before.name, &target.name, &mut merged.name);
-    merge_value(&before.parent, &target.parent, &mut merged.parent);
-    merge_map(
-        &before.components,
-        &target.components,
-        &mut merged.components,
-    );
-
-    match (&before.prefab, &target.prefab, &mut merged.prefab) {
-        (Some(before), Some(target), current)
-            if before != target && before.asset == target.asset =>
-        {
-            let current = current
-                .as_mut()
-                .filter(|instance| instance.asset == before.asset)
-                .ok_or(EditorError::StalePrefabOverride)?;
-            merge_map(&before.overrides, &target.overrides, &mut current.overrides);
-            merge_map(
-                &before.added_components,
-                &target.added_components,
-                &mut current.added_components,
-            );
-            for component in before
-                .removed_components
-                .difference(&target.removed_components)
-            {
-                current.removed_components.remove(component);
-            }
-            current.removed_components.extend(
-                target
-                    .removed_components
-                    .difference(&before.removed_components)
-                    .cloned(),
-            );
-        }
-        (before, target, current) => merge_value(before, target, current),
-    }
-    Ok(merged)
-}
-
-// Explicit redo wins a conflict on the same field. The rebased patch captures the external
-// value for Undo, including fields and map entries the command leaves alone.
-#[cfg(any(unix, windows))]
-fn merge_value<T: Clone + PartialEq>(before: &T, target: &T, current: &mut T) {
-    if before != target && current != target {
-        current.clone_from(target);
-    }
-}
-
-#[cfg(any(unix, windows))]
-fn merge_map<K: Clone + Ord, V: Clone + PartialEq>(
-    before: &BTreeMap<K, V>,
-    target: &BTreeMap<K, V>,
-    current: &mut BTreeMap<K, V>,
-) {
-    for key in before.keys() {
-        if !target.contains_key(key) {
-            current.remove(key);
-        }
-    }
-    for (key, value) in target {
-        if before.get(key) != Some(value) && current.get(key) != Some(value) {
-            current.insert(key.clone(), value.clone());
         }
     }
 }

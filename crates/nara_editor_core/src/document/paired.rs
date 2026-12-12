@@ -1,7 +1,9 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
 
 use nara_core::{AssetId, DocumentId, EntityUuid};
-#[cfg(any(unix, windows))]
 use nara_reflect::ComponentValue;
 use nara_scene::authoring::{SceneDocument, prefab::PrefabOverridePath};
 
@@ -36,6 +38,8 @@ struct ApplyTarget {
     asset: AssetId,
     instance: EntityUuid,
     path: PrefabOverridePath,
+    target_source: Vec<(AssetId, DocumentId, EntityUuid)>,
+    expected: Arc<ComponentValue>,
 }
 
 /// A read-only confirmation preview. Passing it to `confirm_prefab_apply` revalidates every tab.
@@ -314,6 +318,17 @@ impl PrefabApplyWorkspace {
         {
             return Err(EditorError::ReadOnlyComponent(component.clone()));
         }
+        let expanded = scene_session
+            .expanded_scene()
+            .ok_or(EditorError::StalePrefabOverride)?;
+        let target_source = super::prefabs::override_source_path(
+            expanded,
+            &scene_session.prefabs,
+            edit.instance,
+            asset,
+            &prepared.path,
+        )?;
+        let expected = expanded.resolve_override(edit.instance, &prepared.path)?;
         let plan = PrefabApplyPlan {
             workspace: self.identity,
             target: ApplyTarget {
@@ -322,6 +337,8 @@ impl PrefabApplyWorkspace {
                 asset,
                 instance: edit.instance,
                 path: prepared.path,
+                target_source,
+                expected: Arc::new(expected),
             },
             edit: edit.clone(),
             revisions: self.revisions(),
@@ -514,7 +531,7 @@ impl PrefabApplyWorkspace {
         let stage = |session: &EditorSession, index: usize| {
             let mut staged = session.stage_edit();
             session.history.entries[index]
-                .patch
+                .patch()
                 .apply(&mut staged.document.scene, forward);
             staged.history.cursor = index + usize::from(forward);
             staged.advance_revision();
@@ -523,11 +540,23 @@ impl PrefabApplyWorkspace {
         let staged = [stage(local, index), stage(partner, partner_index)];
         let replacements = staged.each_ref().map(|(id, session)| (*id, session));
         let projections = self.validate(&self.sources, &replacements, None, true)?;
+        let target = &self.pairs[&pair.transaction];
+        if forward {
+            let (_, scene) = replacements
+                .iter()
+                .find(|(id, _)| *id == target.scene)
+                .expect("paired scene staged");
+            target.validate_redo(
+                &scene.document.scene,
+                &scene.registry,
+                &projections[&target.scene],
+            )?;
+        }
         self.check_baselines()?;
         #[cfg(any(unix, windows))]
         {
-            let target = self.pairs[&pair.transaction].clone();
-            self.reject_save_cycles(&replacements, &target)?;
+            self.reject_save_cycles(&replacements, target)?;
+            let target = target.clone();
             self.record_obligation(&target);
         }
         self.publish(staged, projections);

@@ -123,7 +123,7 @@ impl EditorSession {
         } = self.prepare_override(edit)?;
         let mut previous = self.document.scene.clone();
         for entry in self.history.entries[..self.history.cursor].iter().rev() {
-            entry.patch.apply(&mut previous, false);
+            entry.patch().apply(&mut previous, false);
             expand(&previous, &library, &self.registry)
                 .map_err(|error| EditorError::PrefabHistoryWouldBreak(Box::new(error)))?;
         }
@@ -187,11 +187,8 @@ impl EditorSession {
             .as_ref()
             .zip(nested)
             .map(|(instance, row)| (instance.asset, row.id));
-        let use_nested_override = target.prefab.as_ref().is_some_and(|instance| {
-            !nested_path.is_empty()
-                || (!target.components.contains_key(path.component())
-                    && !instance.added_components.contains_key(path.component()))
-        });
+        let use_nested_override = target.prefab.is_some()
+            && (!nested_path.is_empty() || !has_local_component(target, path.component()));
 
         // Known references can be re-authored in their original scope. An unrepresentable
         // generated descendant must not turn into a reference to one specific scene occurrence.
@@ -283,6 +280,58 @@ pub(super) struct PreparedOverride {
     library: Library,
     projection: Option<Arc<ExpandedScene>>,
     pub(super) path: PrefabOverridePath,
+}
+
+pub(super) fn override_source_path(
+    expanded: &ExpandedScene,
+    library: &Library,
+    instance: EntityUuid,
+    mut asset: AssetId,
+    path: &PrefabOverridePath,
+) -> Result<Vec<(AssetId, DocumentId, EntityUuid)>, EditorError> {
+    let children = path.child_path();
+    let mut depth = 0;
+    let mut mount = instance;
+    let mut source_path = Vec::new();
+    loop {
+        let document = library
+            .get(&asset)
+            .ok_or(EditorError::MissingPrefab(asset))?;
+        let root = expanded
+            .local_entity_reference_in(mount, asset, mount)
+            .ok_or(EditorError::PrefabApplyTargetChanged)?;
+        let entity = if let Some(&child) = children.get(depth)
+            && child != root
+            && let Some(entity) = row(document, child)
+        {
+            depth += 1;
+            mount = expanded
+                .resolve_target(instance, &children[..depth])
+                .ok_or(EditorError::PrefabApplyTargetChanged)?
+                .id;
+            entity
+        } else {
+            row(document, root).ok_or(EditorError::MissingEntity(root))?
+        };
+        source_path.push((asset, document.id, entity.id));
+        if let Some(nested) = &entity.prefab
+            && (depth < children.len() || !has_local_component(entity, path.component()))
+        {
+            asset = nested.asset;
+        } else if depth == children.len() && has_local_component(entity, path.component()) {
+            return Ok(source_path);
+        } else {
+            return Err(EditorError::PrefabApplyTargetChanged);
+        }
+    }
+}
+
+fn has_local_component(entity: &SceneEntity, component: &ComponentTypeId) -> bool {
+    entity.components.contains_key(component)
+        || entity
+            .prefab
+            .as_ref()
+            .is_some_and(|mount| mount.added_components.contains_key(component))
 }
 
 pub(super) fn expand(

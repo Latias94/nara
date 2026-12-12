@@ -344,7 +344,7 @@ impl EditorSession {
         scene: &SceneDocument,
     ) -> Result<CommandHistory, EditorError> {
         let mut history = self.history.clone();
-        history.rebase_redo(scene)?;
+        history.rebase_redo(scene, &self.registry)?;
         history.insert_reload(ScenePatch::between(&self.document.scene, scene))?;
         Ok(history)
     }
@@ -357,9 +357,10 @@ impl EditorSession {
     /// Installs externally prepared sources, preserving Undo and the dirty document's save baseline.
     /// A dirty scene conflict is recorded by [`Self::external_reload_conflict`] while validated
     /// prefab replacements are published. A change to the conflict state counts as a reload.
-    /// Pending Redo applies the command's changes over the reloaded scene, preferring the command
-    /// when both edits change the same field. Undo restores the reloaded values. A pending command
-    /// that edits an externally deleted entity is discarded.
+    /// Pending Redo merges compatible fields over the reloaded scene. The command wins when both
+    /// edits change the same compatible scalar. Undo restores the reloaded values. Incompatible
+    /// payloads or unresolved alias collisions block reload. A pending command that edits an
+    /// externally deleted entity is discarded.
     pub fn reload_sources(
         &mut self,
         disk: Option<EditorDocument>,
@@ -615,12 +616,12 @@ fn validate_reload_history(
     let history_error = |error| EditorError::ReloadHistoryConflict(Box::new(error));
     let mut past = scene.clone();
     for entry in undo.iter().rev() {
-        entry.patch.apply(&mut past, false);
+        entry.patch().apply(&mut past, false);
         validate(&past).map_err(history_error)?;
     }
     let mut future = scene.clone();
     for entry in redo {
-        entry.patch.apply(&mut future, true);
+        entry.patch().apply(&mut future, true);
         validate(&future).map_err(history_error)?;
     }
     Ok(())

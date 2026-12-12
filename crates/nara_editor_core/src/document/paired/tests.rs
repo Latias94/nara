@@ -958,6 +958,52 @@ fn external_sibling_reload_refreshes_baseline_and_allows_paired_undo() {
 }
 
 #[test]
+fn reload_rejects_paired_redo_when_an_external_override_changes_the_effective_value() {
+    let folder = tempfile::tempdir().unwrap();
+    let Fixture {
+        mut workspace,
+        source,
+        first,
+        ..
+    } = Fixture::new(Some(folder.path()));
+    assert!(
+        workspace
+            .apply(first, set(2, "slots[0]", ComponentValue::U64(10)))
+            .unwrap()
+    );
+    workspace.save(first).unwrap();
+    let tab = workspace.session(first).unwrap();
+    let edit = tab.prefab_overrides(id(2)).pop().unwrap();
+    let plan = workspace.prepare_prefab_apply(first, &edit).unwrap();
+    workspace.confirm_prefab_apply(plan).unwrap();
+    assert!(workspace.undo(first).unwrap());
+
+    let tab = workspace.session(first).unwrap();
+    let mut external = tab.document().scene().clone();
+    let registry = tab.registry();
+    let overrides = &mut external.entities[0].prefab.as_mut().unwrap().overrides;
+    let replacement = PrefabOverridePath::new([], component(), "slots".parse().unwrap()).unwrap();
+    let value = nara_scene::authoring::RawRon::from_ron("[99, 2]").unwrap();
+    overrides.clear();
+    overrides.insert(replacement.canonical_key(registry.catalog()), value);
+    external
+        .write_with(
+            tab.document().path().unwrap(),
+            registry.catalog().components(),
+        )
+        .unwrap();
+
+    let revisions = workspace.revisions();
+    assert!(matches!(workspace.reload_document(first),
+        Err(EditorError::PrefabApplyDocument { document, source }) if document == first
+            && matches!(*source, EditorError::PrefabHistoryWouldBreak(ref error)
+                if matches!(**error, EditorError::PrefabApplyChangedValue))));
+    assert_eq!(workspace.revisions(), revisions);
+    assert_eq!(projected(&workspace, source), slots(&[1, 2]));
+    assert_eq!(projected(&workspace, first), slots(&[10, 2]));
+}
+
+#[test]
 fn gestures_merge_cancel_and_block_paired_history_at_the_partner() {
     let mut fixture = Fixture::new(None);
     let transaction = apply_override(&mut fixture, &[10, 11]);

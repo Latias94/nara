@@ -1,9 +1,4 @@
-use std::{
-    collections::{BTreeMap, HashMap},
-    ops::Range,
-};
-
-use nara_core::AssetId;
+use std::{collections::BTreeMap, ops::Range};
 
 use super::distance_to_box2;
 use crate::spatial::{WorldPartitionBounds3d, WorldPartitionCell, WorldPartitionGrid};
@@ -14,20 +9,30 @@ type BoundedCell = (WorldPartitionBounds3d, usize);
 
 #[derive(Default)]
 pub(super) struct PartitionIndex {
+    cell_size: f32,
+    cells: Vec<WorldPartitionCell>,
     regular: RegularCells,
     explicit: Vec<BoundedCell>,
     explicit_root: Option<BoundsNode>,
-    by_scene: HashMap<AssetId, Vec<usize>>,
 }
 
 impl PartitionIndex {
-    pub(super) fn new(grid: &WorldPartitionGrid) -> Self {
-        let mut index = Self::default();
-        if !grid.has_valid_distances() {
-            return index;
+    pub(super) fn update(&mut self, grid: &WorldPartitionGrid) -> bool {
+        // The index stores absolute cell geometry. Sources, radii and budgets drive queries.
+        if self.cell_size.to_bits() == grid.cell_size.to_bits() && self.cells == grid.cells {
+            return false;
         }
+        *self = Self::new(grid);
+        true
+    }
+
+    fn new(grid: &WorldPartitionGrid) -> Self {
+        let mut index = Self {
+            cell_size: grid.cell_size,
+            cells: grid.cells.clone(),
+            ..Self::default()
+        };
         for (row, cell) in grid.cells.iter().enumerate() {
-            index.by_scene.entry(cell.scene).or_default().push(row);
             if let Some(bounds) = cell.bounds {
                 index.explicit.push((bounds, row));
             } else {
@@ -49,17 +54,14 @@ impl PartitionIndex {
         index
     }
 
-    pub(super) fn scene_cells(&self, scene: AssetId) -> &[usize] {
-        self.by_scene.get(&scene).map_or(&[], Vec::as_slice)
-    }
-
     pub(super) fn visit_in_radius(
         &self,
         position: [f64; 3],
         radius: f64,
-        size: f64,
+        #[cfg(test)] visited_cells: &mut usize,
         mut visit: impl FnMut(usize, f64),
     ) {
+        let size = f64::from(self.cell_size);
         // The distance test uses rounded differences and closed bounds. Pad the coordinate window
         // for rounding at large absolute positions and include the cube touching the lower face.
         let range = position.map(|point| {
@@ -72,6 +74,10 @@ impl PartitionIndex {
         for (&x, ys) in self.regular.range(range[0].clone()) {
             for (&y, zs) in ys.range(range[1].clone()) {
                 for (&z, rows) in zs.range(range[2].clone()) {
+                    #[cfg(test)]
+                    {
+                        *visited_cells += rows.len();
+                    }
                     let (min, max) = regular_bounds([x, y, z], size);
                     let distance2 = distance_to_box2(position, min, max);
                     if distance2 <= radius2 {
@@ -83,16 +89,16 @@ impl PartitionIndex {
             }
         }
         if let Some(root) = &self.explicit_root {
-            root.visit(&self.explicit, position, radius2, &mut visit);
+            root.visit(
+                &self.explicit,
+                position,
+                radius2,
+                #[cfg(test)]
+                visited_cells,
+                &mut visit,
+            );
         }
     }
-}
-
-pub(super) fn cell_bounds(cell: &WorldPartitionCell, size: f64) -> ([f64; 3], [f64; 3]) {
-    cell.bounds.map_or_else(
-        || regular_bounds(cell.coord, size),
-        |bounds| (bounds.min(), bounds.max()),
-    )
 }
 
 fn regular_bounds(coord: [i32; 3], size: f64) -> ([f64; 3], [f64; 3]) {
@@ -149,6 +155,7 @@ impl BoundsNode {
         cells: &[BoundedCell],
         position: [f64; 3],
         radius2: f64,
+        #[cfg(test)] visited_cells: &mut usize,
         visit: &mut impl FnMut(usize, f64),
     ) {
         if distance_to_box2(position, self.min, self.max) > radius2 {
@@ -156,6 +163,10 @@ impl BoundsNode {
         }
         match &self.contents {
             BoundsContents::Leaf(rows) => {
+                #[cfg(test)]
+                {
+                    *visited_cells += rows.len();
+                }
                 for &(bounds, row) in &cells[rows.clone()] {
                     let distance2 = distance_to_box2(position, bounds.min(), bounds.max());
                     if distance2 <= radius2 {
@@ -165,7 +176,14 @@ impl BoundsNode {
             }
             BoundsContents::Branch(children) => {
                 for child in children.iter() {
-                    child.visit(cells, position, radius2, visit);
+                    child.visit(
+                        cells,
+                        position,
+                        radius2,
+                        #[cfg(test)]
+                        visited_cells,
+                        visit,
+                    );
                 }
             }
         }

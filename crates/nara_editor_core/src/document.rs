@@ -119,7 +119,9 @@ pub enum EditorError {
     PrefabReferenceScope(EntityUuid),
     #[error("the field would resolve to a different value after applying it to the prefab")]
     PrefabApplyChangedValue,
-    #[error("applying the override would invalidate an undo state: {0}")]
+    #[error("the prefab apply override resolves to a different source entity")]
+    PrefabApplyTargetChanged,
+    #[error("the prefab edit would invalidate an undo or redo state: {0}")]
     PrefabHistoryWouldBreak(#[source] Box<Self>),
     #[error("prefab apply would invalidate document {document}: {source}")]
     PrefabApplyDocument {
@@ -202,6 +204,17 @@ pub enum EditorError {
     ReloadedDocumentId,
     #[error("reloading changed sources would invalidate an undo or redo state: {0}")]
     ReloadHistoryConflict(#[source] Box<Self>),
+    #[cfg(any(unix, windows))]
+    #[error(
+        "a pending edit to '{component}' on entity {entity} conflicts with the reloaded component"
+    )]
+    RedoComponentConflict {
+        entity: EntityUuid,
+        component: ComponentTypeId,
+    },
+    #[cfg(any(unix, windows))]
+    #[error("a pending edit cannot preserve the asset binding for alias '@{0}'")]
+    RedoAssetAliasConflict(String),
 }
 
 #[cfg(any(unix, windows))]
@@ -554,11 +567,11 @@ impl EditorSession {
     }
 
     pub fn can_undo(&self) -> bool {
-        self.gesture.is_none() && self.history.cursor != 0
+        self.gesture.is_none() && self.history_index(false).is_some()
     }
 
     pub fn can_redo(&self) -> bool {
-        self.gesture.is_none() && self.history.cursor != self.history.entries.len()
+        self.gesture.is_none() && self.history_index(true).is_some()
     }
 
     pub fn gesture_active(&self) -> bool {
@@ -762,9 +775,9 @@ impl EditorSession {
             });
         }
         let mut scene = self.document.scene.clone();
-        entry.patch.apply(&mut scene, forward);
+        entry.patch().apply(&mut scene, forward);
         if !matches!(self.projection, SceneProjection::AwaitingPrefabs)
-            || !entry.patch.local_rows_only()
+            || !entry.patch().local_rows_only()
         {
             self.projection =
                 SceneProjection::admitted(prefabs::expand(&scene, &self.prefabs, &self.registry)?);
@@ -777,11 +790,7 @@ impl EditorSession {
     }
 
     fn history_index(&self, forward: bool) -> Option<usize> {
-        if forward {
-            (self.history.cursor < self.history.entries.len()).then_some(self.history.cursor)
-        } else {
-            self.history.cursor.checked_sub(1)
-        }
+        self.history.step_index(self.history.cursor, forward)
     }
 
     fn require_idle(&self) -> Result<(), EditorError> {

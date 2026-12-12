@@ -1,11 +1,15 @@
 use std::borrow::Cow;
 
 use super::*;
-use crate::document::prefabs;
+use crate::{
+    EditorRegistry,
+    document::{prefabs, row_index},
+};
 
 struct Replay<'a> {
     sessions: &'a BTreeMap<DocumentId, &'a EditorSession>,
     sources: &'a BTreeMap<AssetId, DocumentId>,
+    pairs: &'a BTreeMap<PairedTransactionId, ApplyTarget>,
     libraries: &'a BTreeMap<DocumentId, Library>,
     scenes: BTreeMap<DocumentId, Cow<'a, SceneDocument>>,
     cursors: BTreeMap<DocumentId, usize>,
@@ -54,6 +58,7 @@ impl PrefabApplyWorkspace {
         let fresh = || Replay {
             sessions: &sessions,
             sources: &sources,
+            pairs: &self.pairs,
             libraries: &libraries,
             scenes: sessions
                 .iter()
@@ -83,6 +88,54 @@ impl PrefabApplyWorkspace {
     }
 }
 
+impl ApplyTarget {
+    pub(super) fn validate_redo(
+        &self,
+        scene: &SceneDocument,
+        registry: &EditorRegistry,
+        (library, projection): &(Library, SceneProjection),
+    ) -> Result<(), EditorError> {
+        let validate = || {
+            let expanded = projection
+                .expanded()
+                .ok_or(EditorError::PrefabApplyTargetChanged)?;
+            let mount = row_index(scene, self.instance)
+                .and_then(|index| scene.entities[index].prefab.as_ref())
+                .filter(|mount| mount.asset == self.asset)
+                .ok_or(EditorError::PrefabApplyTargetChanged)?;
+            if prefabs::override_source_path(
+                expanded,
+                library,
+                self.instance,
+                self.asset,
+                &self.path,
+            )? != self.target_source
+            {
+                return Err(EditorError::PrefabApplyTargetChanged);
+            }
+            if mount.overrides.keys().any(|key| {
+                expanded
+                    .parse_override(self.instance, key, registry.catalog())
+                    .is_ok_and(|path| path == self.path)
+            }) {
+                return Err(EditorError::StalePrefabOverride);
+            }
+            if expanded.resolve_override(self.instance, &self.path)? != *self.expected {
+                return Err(EditorError::PrefabApplyChangedValue);
+            }
+            Ok(())
+        };
+        validate().map_err(|source| history_error(self.scene, source))
+    }
+}
+
+fn history_error(document: DocumentId, source: EditorError) -> EditorError {
+    EditorError::PrefabApplyDocument {
+        document,
+        source: Box::new(EditorError::PrefabHistoryWouldBreak(Box::new(source))),
+    }
+}
+
 impl Replay<'_> {
     fn project(
         &self,
@@ -104,27 +157,26 @@ impl Replay<'_> {
         })();
         result
             .map(|projection| (library, projection))
-            .map_err(|source| EditorError::PrefabApplyDocument {
-                document: id,
-                source: Box::new(if history {
-                    EditorError::PrefabHistoryWouldBreak(Box::new(source))
+            .map_err(|source| {
+                if history {
+                    history_error(id, source)
                 } else {
-                    source
-                }),
+                    EditorError::PrefabApplyDocument {
+                        document: id,
+                        source: Box::new(source),
+                    }
+                }
             })
     }
 
     fn index(&self, id: DocumentId, forward: bool) -> Option<usize> {
-        let cursor = self.cursors[&id];
-        if forward {
-            (cursor < self.sessions[&id].history.entries.len()).then_some(cursor)
-        } else {
-            cursor.checked_sub(1)
-        }
+        self.sessions[&id]
+            .history
+            .step_index(self.cursors[&id], forward)
     }
 
     fn apply(&mut self, id: DocumentId, index: usize, forward: bool) {
-        self.sessions[&id].history.entries[index].patch.apply(
+        self.sessions[&id].history.entries[index].patch().apply(
             self.scenes.get_mut(&id).expect("open document").to_mut(),
             forward,
         );
@@ -166,8 +218,18 @@ impl Replay<'_> {
             self.apply(id, index, forward);
             pending.pop();
             if pair.is_some() || self.sources.values().any(|source| *source == id) {
+                let target = pair
+                    .filter(|_| forward)
+                    .map(|pair| &self.pairs[&pair.transaction]);
                 for &consumer in self.sessions.keys() {
-                    self.project(consumer, true)?;
+                    let projection = self.project(consumer, true)?;
+                    if let Some(target) = target.filter(|target| target.scene == consumer) {
+                        target.validate_redo(
+                            &self.scenes[&consumer],
+                            &self.sessions[&consumer].registry,
+                            &projection,
+                        )?;
+                    }
                 }
             } else {
                 self.project(id, true)?;
