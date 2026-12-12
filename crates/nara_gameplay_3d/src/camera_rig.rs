@@ -32,6 +32,7 @@ use nara_ecs::{
     ChildOf, Commands, Component, DetectChangesMut, Entity, Has, IntoScheduleConfigs, Or, Query,
     Res, ResMut, Resource, SystemParam, With, Without, World,
     bevy_ecs::{self, entity::EntityHashSet, query::QueryData},
+    query_including_disabled,
 };
 use nara_input::{INPUT_PLUGIN_ID, InputFrame, InputWindowId};
 use nara_render_data::PoseEntity3d;
@@ -48,7 +49,7 @@ use nara_render_core::scene3d::{
     Camera3d, Camera3dExtractSet, CameraShotOverride3d, CameraShotOverrides3d,
 };
 
-use crate::{pose::PosePostProcessSet, rebase::rebase_query};
+use crate::pose::PosePostProcessSet;
 
 /// Installs the stock camera controller systems. Add a rig alongside [`Camera3d`] on a scene
 /// root. Combine [`OrbitCamera3d`] with [`SpringArm3d`] to damp and sweep the orbit's desired
@@ -198,10 +199,10 @@ fn propagate_directed_poses(spatial: SpatialPropagation3d) {
 
 fn rebase_rigs(world: &mut World) {
     let delta = world.resource::<WorldOriginRebaseEvent>().delta;
-    for mut spring in rebase_query::<&mut SpringArmState3d, ()>(world).iter_mut(world) {
+    for mut spring in query_including_disabled::<&mut SpringArmState3d, ()>(world).iter_mut(world) {
         spring.rebase(delta);
     }
-    let mut orbits = rebase_query::<
+    let mut orbits = query_including_disabled::<
         (
             &mut OrbitCamera3d,
             Option<&mut OrbitCameraState3d>,
@@ -217,7 +218,8 @@ fn rebase_rigs(world: &mut World) {
             }
         }
     }
-    let mut brains = rebase_query::<(&mut CameraBrain3d, &mut CameraBlendTiming3d), ()>(world);
+    let mut brains =
+        query_including_disabled::<(&mut CameraBrain3d, &mut CameraBlendTiming3d), ()>(world);
     for (mut brain, mut timing) in brains.iter_mut(world) {
         rebase_brain(&mut brain, &mut timing, delta);
     }

@@ -1,9 +1,14 @@
-use std::{env, error::Error, path::PathBuf};
+use std::error::Error;
 
+#[cfg(feature = "render")]
+use std::{env, path::PathBuf};
+
+#[cfg(feature = "render")]
 use nara_shader_build::build::{
     BuiltinCapabilities, BuiltinShader, MultiRootResolver, dependency_shaders_dir, write_builtins,
 };
 
+#[cfg(feature = "render")]
 const PBR_FEATURES: &[(&str, bool)] = &[
     ("PBR_LIT", true),
     ("PBR_FULL", false),
@@ -11,6 +16,7 @@ const PBR_FEATURES: &[(&str, bool)] = &[
     ("MATERIAL_HOOKS", false),
 ];
 
+#[cfg(feature = "render")]
 const SHADERS: &[BuiltinShader] = &[
     BuiltinShader {
         capabilities: BuiltinCapabilities::Empty,
@@ -75,6 +81,16 @@ const SHADERS: &[BuiltinShader] = &[
 ];
 
 fn main() -> Result<(), Box<dyn Error>> {
+    println!("cargo:rerun-if-changed=build.rs");
+    #[cfg(feature = "render")]
+    if env::var_os("CARGO_FEATURE_RENDER").is_some() {
+        compile_shaders()?;
+    }
+    Ok(())
+}
+
+#[cfg(feature = "render")]
+fn compile_shaders() -> Result<(), Box<dyn Error>> {
     let shaders =
         PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").ok_or("missing manifest directory")?)
             .join("shaders");

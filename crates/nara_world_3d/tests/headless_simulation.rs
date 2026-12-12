@@ -1,0 +1,78 @@
+#![cfg(feature = "physics")]
+
+use nara_app::{App, FixedTime, PluginCategory};
+use nara_asset::AssetPlugin;
+use nara_core::{Vec2, Vec3};
+use nara_physics3d::{
+    Collider3d, MassProperties3d, Physics3dPlugin, PhysicsWorld3d, RigidBody3d, Velocity3d,
+};
+use nara_scene::spatial::Transform3d;
+use nara_world_3d::{
+    Heightfield3dAsset, Terrain3d, TerrainCollider3d, Water3d, WaterFloater3d,
+    World3dSimulationPlugin,
+};
+
+#[test]
+fn terrain_collision_and_hydrostatic_buoyancy_share_headless_fixed_steps() {
+    let mut app = App::new();
+    app.add_plugins((AssetPlugin, Physics3dPlugin, World3dSimulationPlugin))
+        .unwrap();
+    assert!(
+        app.installed_plugins()
+            .all(|plugin| plugin.category != PluginCategory::Render)
+    );
+
+    let world = app.world_mut().unwrap();
+    world.spawn((
+        Terrain3d::new(Heightfield3dAsset::flat(3, 3, Vec2::splat(8.0), 0.0).unwrap()),
+        TerrainCollider3d,
+    ));
+
+    let radius = 0.25;
+    let falling = world
+        .spawn((
+            Transform3d::from_xyz(0.0, 2.0, 0.0),
+            RigidBody3d::Dynamic,
+            Collider3d::Sphere { radius },
+            Velocity3d::default(),
+        ))
+        .id();
+
+    let water = Water3d {
+        size: Vec2::splat(8.0),
+        wave_amplitude: 0.0,
+        ..Water3d::default()
+    };
+    let surface = water.sample_surface(Vec2::ZERO, 0.0);
+    world.spawn((water, Transform3d::from_xyz(20.0, 0.0, 0.0)));
+    let floater = WaterFloater3d::default();
+    let expected_draft =
+        9.81 * floater.max_submersion_depth / (floater.buoyancy_force * floater.fluid_density);
+    let floating = world
+        .spawn((
+            Transform3d::from_xyz(20.0, 2.0, 0.0),
+            RigidBody3d::Dynamic,
+            Collider3d::Sphere { radius },
+            MassProperties3d::mass(1.0),
+            floater,
+        ))
+        .id();
+
+    for _ in 0..420 {
+        app.step_fixed(FixedTime::DEFAULT_TIMESTEP).unwrap();
+    }
+
+    let world = app.world();
+    let physics = world.resource::<PhysicsWorld3d>();
+    let terrain_contact = physics.body_pose(falling).unwrap().translation;
+    let equilibrium = physics.body_pose(floating).unwrap().translation;
+    assert!(
+        terrain_contact.abs_diff_eq(Vec3::Y * radius, 0.005),
+        "{terrain_contact}"
+    );
+    assert!(
+        equilibrium.abs_diff_eq(Vec3::new(20.0, surface.height - expected_draft, 0.0), 0.01),
+        "{equilibrium}"
+    );
+    assert!(world.get::<Velocity3d>(floating).unwrap().linear.length() < 0.01);
+}

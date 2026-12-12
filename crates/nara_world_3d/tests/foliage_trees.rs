@@ -6,6 +6,7 @@ use nara_asset::{
 use nara_core::Color;
 use nara_world_3d::{ProceduralTree3d, TreeGenerationError, TreeParams, TreePreset};
 
+#[cfg(feature = "render")]
 #[test]
 fn prepared_grove_shares_products_and_keeps_per_tree_settings() {
     use std::sync::Arc;
@@ -192,7 +193,7 @@ fn every_preset_generates_deterministic_bark_and_canopy_at_three_resolutions() {
             assert_eq!(first.color_space(), space);
             assert_eq!(first.mip_level_count(), 9);
         }
-        let descriptor = first.canopy_material.0.descriptor();
+        let descriptor = first.canopy_material_asset().descriptor();
         assert!(descriptor.double_sided);
         let MaterialAlphaMode::Mask { cutoff } = descriptor.alpha_mode else {
             panic!("{preset:?} canopy must use alpha masking");
@@ -345,6 +346,7 @@ fn tree_glb_round_trips_textured_pbr_materials_through_baozi() {
 
     let tree = ProceduralTree3d::generate(&TreeParams::from_preset(TreePreset::Aspen, 37)).unwrap();
     let bytes = tree.export_glb().unwrap();
+    #[cfg(feature = "render")]
     for image in [&tree.bark_albedo, &tree.canopy_albedo, &tree.bark_normal] {
         let extent = image.extent();
         let png =
@@ -377,18 +379,18 @@ fn tree_glb_round_trips_textured_pbr_materials_through_baozi() {
             .sum::<usize>(),
         2
     );
-    for (name, source, standard, albedo, normal) in [
+    for (name, source, material_asset, albedo, normal) in [
         (
             "Bark",
             &tree.bark()[0],
-            &tree.bark_material,
+            tree.bark_material_asset(),
             &tree.bark_albedo,
             Some(&tree.bark_normal),
         ),
         (
             "Canopy",
             &tree.canopy()[0],
-            &tree.canopy_material,
+            tree.canopy_material_asset(),
             &tree.canopy_albedo,
             None,
         ),
@@ -420,7 +422,7 @@ fn tree_glb_round_trips_textured_pbr_materials_through_baozi() {
         let product = primitive.material.unwrap();
         let material = Material3dAsset::from_cooked(&bundle.get(product).unwrap().bytes).unwrap();
         let mut actual = material.descriptor().clone();
-        let mut expected = standard.0.descriptor().clone();
+        let mut expected = material_asset.descriptor().clone();
         for (actual, expected, image) in [
             (
                 actual.base_color_texture.take(),
@@ -477,8 +479,8 @@ fn lod_groups_resolve_their_generated_meshes_through_the_asset_server() {
     let mut images = Assets::default();
     tree.register_lod_assets(&mut server, &mut meshes, &mut images)
         .unwrap();
-    let bark_descriptor = tree.bark_material.0.descriptor();
-    let canopy_descriptor = tree.canopy_material.0.descriptor();
+    let bark_descriptor = tree.bark_material_asset().descriptor();
+    let canopy_descriptor = tree.canopy_material_asset().descriptor();
     let products = [
         bark_descriptor.base_color_texture,
         bark_descriptor.normal_texture,
@@ -544,6 +546,7 @@ fn lod_groups_reject_invalid_coverage_and_accept_a_finite_far_cutoff() {
     }
 }
 
+#[cfg(feature = "render")]
 #[test]
 fn tree_wind_material_reuses_the_shipping_vertex_hook() {
     use nara_render_3d::Material3dShaderAsset;
@@ -560,7 +563,7 @@ fn tree_wind_material_reuses_the_shipping_vertex_hook() {
     );
 }
 
-#[cfg(not(target_family = "wasm"))]
+#[cfg(all(feature = "render", not(target_family = "wasm")))]
 mod gpu {
     use std::{f32::consts::FRAC_PI_4, sync::Arc, time::Duration};
 

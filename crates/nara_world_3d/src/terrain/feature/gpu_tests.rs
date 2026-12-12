@@ -20,7 +20,9 @@ use nara_render_core::{
 };
 use nara_scene::spatial::{GlobalTransform3d, Transform3d};
 
-use super::{Heightfield3dAsset, Terrain3d, TerrainFeature3d, TerrainUniform};
+use crate::Heightfield3dAsset;
+
+use super::{Terrain3d, TerrainFeature3d, TerrainUniform};
 
 #[derive(Default)]
 struct ObservedTerrain {

@@ -4,11 +4,8 @@ use std::{
     sync::{Mutex, PoisonError},
 };
 
-use bevy_ecs::{
-    entity::Entities,
-    prelude::{Component, Entity},
-};
 use nara_core::Vec2;
+use nara_ecs::{Component, Entity, bevy_ecs::entity::Entities};
 use nara_reflect::Schema;
 use rapier2d::{
     math::{Pose, Vector},

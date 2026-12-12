@@ -1,11 +1,8 @@
 use std::time::Duration;
 
-use bevy_ecs::{
-    message::MessageCursor,
-    prelude::{Entity, Messages},
-};
 use nara_app::{App, FixedTime};
 use nara_core::Vec2;
+use nara_ecs::{Entity, Messages, bevy_ecs::message::MessageCursor};
 use nara_physics2d::SensorEvent;
 use nara_physics2d::{
     Collider2d, CollisionEvent, ContactEvent2d, ContactForceEvent2d, Physics2dPlugin,

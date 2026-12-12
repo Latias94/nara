@@ -1,7 +1,7 @@
 use std::time::Duration;
 
-use bevy_ecs::prelude::{Component, Entity};
 use nara_core::Vec2;
+use nara_ecs::{Component, Entity};
 use rapier2d::{
     control::KinematicCharacterController,
     math::Pose,

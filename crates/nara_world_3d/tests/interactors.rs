@@ -4,16 +4,15 @@ use nara_app::{App, CoreStage, VirtualTime};
 use nara_asset::AssetPlugin;
 use nara_core::Vec3;
 use nara_ecs::{Entity, IntoScheduleConfigs, Query, Res, ResMut, Resource};
-use nara_render_3d::{Projection3d, Render3dPlugin};
+#[cfg(feature = "render")]
 use nara_render_core::{ExtractedView, RenderTarget, RenderViewId, ViewLoadOp, ViewportRect};
 use nara_scene::{
     FloatingOrigin3d, FloatingOriginSettings3d, WorldOriginOffset3d, WorldOriginRebaseSet,
     spatial::{GlobalTransform3d, Spatial3dPlugin, SpatialSet, Transform3d},
 };
 use nara_world_3d::{
-    GpuWorldInteractor3d, MAX_WORLD_INTERACTORS, World3dPlugin, WorldInteractor3d,
-    WorldInteractorState3d,
-    interactors::{WorldInteractorExtractSet, select_view_interactors},
+    GpuWorldInteractor3d, World3dSimulationPlugin, WorldInteractor3d, WorldInteractorState3d,
+    interactors::WorldInteractorExtractSet,
 };
 
 #[derive(Default, Resource)]
@@ -30,13 +29,14 @@ fn sample_preview(
         .extract(time.delta_seconds(), *origin, interactors.iter());
 }
 
+#[cfg(feature = "render")]
 fn orthographic_view(
     camera: Entity,
     viewport: ViewportRect,
     transform: Transform3d,
     viewport_height: f32,
 ) -> ExtractedView {
-    let projection = Projection3d::Orthographic {
+    let projection = nara_render_data::Projection3d::Orthographic {
         viewport_height,
         near: 0.1,
         far: 100.0,
@@ -55,8 +55,11 @@ fn orthographic_view(
     }
 }
 
+#[cfg(feature = "render")]
 #[test]
 fn base_influence_outranks_closer_wake_margin_candidates() {
+    use nara_world_3d::{MAX_WORLD_INTERACTORS, interactors::select_view_interactors};
+
     let mut world = nara_ecs::World::new();
     let viewport = ViewportRect::new(160, 0, 160, 160).unwrap();
     let view = orthographic_view(
@@ -115,20 +118,23 @@ fn base_influence_outranks_closer_wake_margin_candidates() {
     );
 }
 
-#[cfg(not(target_family = "wasm"))]
+#[cfg(all(feature = "render", not(target_family = "wasm")))]
 mod native {
     use std::sync::Arc;
 
     use nara_core::{Color, Vec2};
     use nara_ecs::World;
-    use nara_render_3d::{AmbientLight, Camera3d, Gpu3dPass};
+    use nara_render_3d::{AmbientLight, Camera3d, Gpu3dPass, Render3dPlugin};
     use nara_render_core::{
         Extent2d, ExtractedViews, RenderFrameSourceGeneration, RenderImage2d, RenderImagePacket,
         ViewDimension, build_image_render_frame_packet,
         gpu::{GpuContext, RenderInput, Renderer, WgpuNativeWorkStats, readback_rgba8},
     };
     use nara_render_data::RenderLayers;
-    use nara_world_3d::{FoliageField3d, Heightfield3dAsset, install_world_3d_features};
+    use nara_world_3d::{
+        FoliageField3d, Heightfield3dAsset, MAX_WORLD_INTERACTORS, World3dPlugin,
+        install_world_3d_features,
+    };
 
     use super::*;
 
@@ -333,7 +339,7 @@ mod native {
 #[test]
 fn preview_sampling_leaves_teleport_reset_for_world_extraction() {
     let mut app = App::new();
-    app.add_plugins((AssetPlugin, Spatial3dPlugin, Render3dPlugin, World3dPlugin))
+    app.add_plugins((AssetPlugin, Spatial3dPlugin, World3dSimulationPlugin))
         .unwrap();
     app.init_resource::<PreviewState>()
         .unwrap()
@@ -413,7 +419,7 @@ fn preview_sampling_leaves_teleport_reset_for_world_extraction() {
 #[test]
 fn interactor_velocity_preserves_real_movement_on_a_rebase_frame() {
     let mut app = App::new();
-    app.add_plugins((AssetPlugin, Spatial3dPlugin, Render3dPlugin, World3dPlugin))
+    app.add_plugins((AssetPlugin, Spatial3dPlugin, World3dSimulationPlugin))
         .unwrap();
     let world = app.world_mut().unwrap();
     world.resource_mut::<FloatingOriginSettings3d>().enabled = false;
@@ -462,7 +468,7 @@ fn fixed_origin_barrier_refreshes_interactor_rows_and_preserves_the_next_velocit
     struct PausedInteractor;
 
     let mut app = App::new();
-    app.add_plugins((AssetPlugin, Spatial3dPlugin, Render3dPlugin, World3dPlugin))
+    app.add_plugins((AssetPlugin, Spatial3dPlugin, World3dSimulationPlugin))
         .unwrap();
     app.init_resource::<FixedSamples>()
         .unwrap()

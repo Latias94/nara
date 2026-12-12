@@ -1,11 +1,8 @@
 use std::{collections::HashMap, sync::mpsc};
 
-use bevy_ecs::{
-    prelude::{Entity, Message, Messages, Res, ResMut},
-    system::SystemParam,
-};
 use nara_app::FixedTime;
 use nara_core::Vec2;
+use nara_ecs::{Entity, Message, Messages, Res, ResMut, SystemParam};
 use rapier2d::{
     geometry::ContactPair,
     math::Pose,
@@ -321,8 +318,8 @@ pub(crate) fn advance_contact_events(
 
 #[cfg(test)]
 mod tests {
-    use bevy_ecs::{prelude::World, system::SystemState};
     use nara_app::App;
+    use nara_ecs::{World, bevy_ecs::system::SystemState};
     use rapier2d::geometry::CollisionEventFlags;
 
     use super::*;
@@ -459,7 +456,7 @@ mod tests {
     fn retiring_multiple_bodies_and_joints_reuses_native_slots_in_entity_order() {
         use std::time::Duration;
 
-        use bevy_ecs::prelude::Component;
+        use nara_ecs::Component;
 
         use crate::{Collider2d, Joint2d, JointKind2d, RigidBody2d};
 

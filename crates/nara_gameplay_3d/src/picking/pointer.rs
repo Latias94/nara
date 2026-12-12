@@ -1,9 +1,6 @@
 use std::collections::BTreeMap;
 
-use nara_ecs::{
-    Query, Res, ResMut, Resource,
-    bevy_ecs::{entity::Entities, message::MessageWriter},
-};
+use nara_ecs::{MessageWriter, Query, Res, ResMut, Resource, bevy_ecs::entity::Entities};
 use nara_scene::WorldOriginRebaseEvent;
 
 use super::{

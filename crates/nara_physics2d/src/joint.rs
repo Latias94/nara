@@ -1,4 +1,4 @@
-use bevy_ecs::prelude::{Component, Entity};
+use nara_ecs::{Component, Entity};
 use rapier2d::prelude::{GenericJoint, JointAxesMask, JointAxis, SpringJoint};
 
 use crate::{PhysicsError, PhysicsPose2d, nonnegative_finite, positive_finite};

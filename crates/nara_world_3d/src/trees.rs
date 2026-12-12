@@ -2,7 +2,9 @@
 
 mod geometry;
 
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
+#[cfg(feature = "render")]
+use std::sync::OnceLock;
 
 use nara_asset::{
     AssetError, AssetProductRef, AssetServer, Assets,
@@ -14,14 +16,16 @@ use nara_asset::{
     },
 };
 use nara_core::{AssetId, Color, Vec4};
+#[cfg(feature = "render")]
 use nara_ecs::{ChildOf, Entity, Mut, World, bevy_ecs::world::WorldId};
-use nara_render_3d::{
-    LodGroup3d, LodLevel3d, Material3d, Material3dOptions, Mesh3d, StandardMaterial,
-};
+#[cfg(feature = "render")]
+use nara_render_3d::{Material3d, Material3dOptions, Mesh3d, StandardMaterial};
+#[cfg(feature = "render")]
 use nara_render_core::material::{
     Material3dShaderAsset, Material3dShaderError, compile_material_3d,
 };
-use nara_render_data::MaterialInstanceData3d;
+use nara_render_data::{LodGroup3d, LodLevel3d, MaterialInstanceData3d};
+#[cfg(feature = "render")]
 use nara_scene::spatial::Transform3d;
 
 const CANOPY_ALPHA_CUTOFF: f32 = 0.42;
@@ -255,8 +259,14 @@ pub enum TreeGenerationError {
 pub struct GeneratedTreeLods {
     bark: [Arc<MeshAsset>; 3],
     canopy: [Arc<MeshAsset>; 3],
+    #[cfg(feature = "render")]
     pub bark_material: StandardMaterial,
+    #[cfg(feature = "render")]
     pub canopy_material: StandardMaterial,
+    #[cfg(not(feature = "render"))]
+    bark_material_asset: Material3dAsset,
+    #[cfg(not(feature = "render"))]
+    canopy_material_asset: Material3dAsset,
     pub bark_albedo: Arc<ImageAsset>,
     pub bark_normal: Arc<ImageAsset>,
     pub canopy_albedo: Arc<ImageAsset>,
@@ -264,7 +274,7 @@ pub struct GeneratedTreeLods {
     image_products: [AssetProductRef; 3],
     radius: f32,
     height: f32,
-    #[cfg(feature = "physics")]
+    #[cfg(all(feature = "physics", feature = "render"))]
     trunk_radius: f32,
 }
 
@@ -279,13 +289,35 @@ impl GeneratedTreeLods {
         &self.canopy
     }
 
+    pub fn bark_material_asset(&self) -> &Material3dAsset {
+        #[cfg(feature = "render")]
+        {
+            &self.bark_material.0
+        }
+        #[cfg(not(feature = "render"))]
+        {
+            &self.bark_material_asset
+        }
+    }
+
+    pub fn canopy_material_asset(&self) -> &Material3dAsset {
+        #[cfg(feature = "render")]
+        {
+            &self.canopy_material.0
+        }
+        #[cfg(not(feature = "render"))]
+        {
+            &self.canopy_material_asset
+        }
+    }
+
     /// Exports the highest-detail meshes and their PBR materials with embedded PNGs.
     pub fn export_glb(&self) -> Result<Vec<u8>, GlbExportError> {
         export_scene_to_glb(&[
             tree_glb_mesh(
                 "Bark",
                 &self.bark[0],
-                &self.bark_material,
+                self.bark_material_asset(),
                 &self.bark_albedo,
                 GlbExportSampler::REPEAT_TRILINEAR,
                 Some((&self.bark_normal, GlbExportSampler::REPEAT_TRILINEAR)),
@@ -293,7 +325,7 @@ impl GeneratedTreeLods {
             tree_glb_mesh(
                 "Canopy",
                 &self.canopy[0],
-                &self.canopy_material,
+                self.canopy_material_asset(),
                 &self.canopy_albedo,
                 GlbExportSampler::CLAMP_TRILINEAR,
                 None,
@@ -360,6 +392,7 @@ impl GeneratedTreeLods {
     }
 
     /// Returns shared vertex hooks to attach alongside the bark and canopy `StandardMaterial`s.
+    #[cfg(feature = "render")]
     pub fn wind_sway_materials(&self) -> Result<(Material3d, Material3d), Material3dShaderError> {
         static MATERIAL: OnceLock<Material3d> = OnceLock::new();
         let material = if let Some(material) = MATERIAL.get() {
@@ -437,6 +470,7 @@ pub struct ProceduralTree3d {
 }
 
 /// The shared tree transform and its separately rendered bark and canopy.
+#[cfg(feature = "render")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ProceduralTreeInstance3d {
     pub root: Entity,
@@ -445,6 +479,7 @@ pub struct ProceduralTreeInstance3d {
 }
 
 /// Per-instance overrides for the stock three-LOD tree.
+#[cfg(feature = "render")]
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct TreeSpawnOptions {
     /// Wind phase in radians. Defaults to zero.
@@ -460,6 +495,7 @@ pub struct TreeSpawnOptions {
 }
 
 /// Tree assets registered in one world. Reuse this to spawn a grove without re-registering assets.
+#[cfg(feature = "render")]
 pub struct PreparedTreeAssets<'a> {
     world: WorldId,
     lods: &'a GeneratedTreeLods,
@@ -468,6 +504,7 @@ pub struct PreparedTreeAssets<'a> {
     canopy_hook: Material3d,
 }
 
+#[cfg(feature = "render")]
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum TreeSpawnError {
@@ -490,6 +527,7 @@ pub enum TreeSpawnError {
 }
 
 /// Generates and spawns a tree with stock materials, wind sway, and three LODs.
+#[cfg(feature = "render")]
 pub fn spawn_procedural_tree(
     world: &mut World,
     params: &TreeParams,
@@ -510,6 +548,7 @@ impl ProceduralTree3d {
     }
 
     /// Spawns another tree from the same generated meshes and material assets.
+    #[cfg(feature = "render")]
     pub fn spawn(
         &self,
         world: &mut World,
@@ -519,6 +558,7 @@ impl ProceduralTree3d {
     }
 
     /// Spawns a tree with per-instance wind, LOD, and collision settings.
+    #[cfg(feature = "render")]
     pub fn spawn_with_options(
         &self,
         world: &mut World,
@@ -529,6 +569,7 @@ impl ProceduralTree3d {
     }
 
     /// Registers the bark, canopy, and their LOD products once in the destination world.
+    #[cfg(feature = "render")]
     pub fn prepare(&self, world: &mut World) -> Result<PreparedTreeAssets<'_>, TreeSpawnError> {
         if !world.contains_resource::<AssetServer>() {
             return Err(TreeSpawnError::MissingAssetServer);
@@ -569,6 +610,7 @@ impl ProceduralTree3d {
     }
 
     /// Compiles the stock tree sway hook using the shipping WGSL material path.
+    #[cfg(feature = "render")]
     pub fn wind_sway_shader() -> Result<Arc<Material3dShaderAsset>, Material3dShaderError> {
         static SHADER: OnceLock<Arc<Material3dShaderAsset>> = OnceLock::new();
         if let Some(shader) = SHADER.get() {
@@ -599,26 +641,34 @@ impl ProceduralTree3d {
             * 0.5;
         let image_products @ [bark_color, normal, canopy_color] = params.image_products();
         let [bark_albedo, bark_normal, canopy_albedo] = geometry::textures(params)?.map(Arc::new);
+        let bark_material = Material3dAsset::new(Material3dDescriptor {
+            roughness: 0.93,
+            use_vertex_colors: true,
+            base_color_texture: Some(tree_texture(bark_color, AddressMode::Repeat)),
+            normal_texture: Some(tree_texture(normal, AddressMode::Repeat)),
+            ..Default::default()
+        })?;
+        let canopy_material = Material3dAsset::new(Material3dDescriptor {
+            roughness: 0.72,
+            use_vertex_colors: true,
+            alpha_mode: MaterialAlphaMode::Mask {
+                cutoff: CANOPY_ALPHA_CUTOFF,
+            },
+            double_sided: true,
+            base_color_texture: Some(tree_texture(canopy_color, AddressMode::ClampToEdge)),
+            ..Default::default()
+        })?;
         Ok(GeneratedTreeLods {
             bark: [bark0, bark1, bark2].map(Arc::new),
             canopy: [canopy0, canopy1, canopy2].map(Arc::new),
-            bark_material: tree_material(Material3dDescriptor {
-                roughness: 0.93,
-                use_vertex_colors: true,
-                base_color_texture: Some(tree_texture(bark_color, AddressMode::Repeat)),
-                normal_texture: Some(tree_texture(normal, AddressMode::Repeat)),
-                ..Default::default()
-            })?,
-            canopy_material: tree_material(Material3dDescriptor {
-                roughness: 0.72,
-                use_vertex_colors: true,
-                alpha_mode: MaterialAlphaMode::Mask {
-                    cutoff: CANOPY_ALPHA_CUTOFF,
-                },
-                double_sided: true,
-                base_color_texture: Some(tree_texture(canopy_color, AddressMode::ClampToEdge)),
-                ..Default::default()
-            })?,
+            #[cfg(feature = "render")]
+            bark_material: StandardMaterial(Arc::new(bark_material)),
+            #[cfg(feature = "render")]
+            canopy_material: StandardMaterial(Arc::new(canopy_material)),
+            #[cfg(not(feature = "render"))]
+            bark_material_asset: bark_material,
+            #[cfg(not(feature = "render"))]
+            canopy_material_asset: canopy_material,
             bark_albedo,
             bark_normal,
             canopy_albedo,
@@ -626,12 +676,13 @@ impl ProceduralTree3d {
             image_products,
             radius,
             height: params.height,
-            #[cfg(feature = "physics")]
+            #[cfg(all(feature = "physics", feature = "render"))]
             trunk_radius: params.trunk_radius,
         })
     }
 }
 
+#[cfg(feature = "render")]
 impl PreparedTreeAssets<'_> {
     /// Spawns an instance sharing the registered products and material hooks.
     pub fn spawn(
@@ -737,23 +788,15 @@ fn tree_texture(image: AssetProductRef, address: AddressMode) -> MaterialTexture
     }
 }
 
-fn tree_material(
-    descriptor: Material3dDescriptor,
-) -> Result<StandardMaterial, Material3dAssetError> {
-    Ok(StandardMaterial(Arc::new(Material3dAsset::new(
-        descriptor,
-    )?)))
-}
-
 fn tree_glb_mesh<'a>(
     name: &'a str,
     mesh: &'a MeshAsset,
-    material: &StandardMaterial,
+    material: &Material3dAsset,
     albedo: &'a ImageAsset,
     albedo_sampler: GlbExportSampler,
     normal: Option<(&'a ImageAsset, GlbExportSampler)>,
 ) -> Result<GlbExportMesh<'a>, GlbExportError> {
-    let descriptor = material.0.descriptor();
+    let descriptor = material.descriptor();
     if albedo.format() != ImageFormat::Rgba8 {
         return Err(GlbExportError::InvalidImage);
     }
@@ -798,6 +841,7 @@ fn tree_glb_mesh<'a>(
     })
 }
 
+#[cfg(feature = "render")]
 const TREE_SWAY_WGSL: &str = r"
 fn tree_direction(v: vec3f) -> vec3f {
     return v * inverseSqrt(max(dot(v, v), 1.0e-8));
@@ -845,7 +889,7 @@ fn vertex_displace(input: VertexDisplaceInput) -> VertexDisplacement {
 }
 ";
 
-#[cfg(all(test, not(target_family = "wasm")))]
+#[cfg(all(test, feature = "render", not(target_family = "wasm")))]
 mod wind_render_tests {
     use super::*;
     use nara_app::VirtualTime;
@@ -936,11 +980,12 @@ mod wind_render_tests {
             ));
             let pose = GlobalTransform3d::from_transform(Transform3d::from_translation(origin));
             let sway = tree.wind_sway_instance(0.0, 1.45, 0.0);
-            let canopy_material = tree_material(Material3dDescriptor {
+            let canopy_material = Material3dAsset::new(Material3dDescriptor {
                 shading_model: ShadingModel3d::Unlit,
                 ..tree.canopy_material.0.descriptor().clone()
             })
             .unwrap();
+            let canopy_material = StandardMaterial(Arc::new(canopy_material));
             let entities = [
                 world
                     .spawn((
@@ -977,11 +1022,7 @@ mod wind_render_tests {
             .unwrap();
             world.spawn((
                 Mesh3d(Arc::new(ground)),
-                tree_material(Material3dDescriptor {
-                    base_color: Color::rgb(0.27, 0.27, 0.27),
-                    ..Default::default()
-                })
-                .unwrap(),
+                StandardMaterial::from_color(Color::rgb(0.27, 0.27, 0.27)),
                 pose,
                 NotShadowCaster,
             ));

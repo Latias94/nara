@@ -7,25 +7,56 @@ use nara_asset::{
     source::asset_id_path,
 };
 use nara_core::{Vec2, vfs::MemoryAssetSource};
-use nara_ecs::bevy_ecs::change_detection::DetectChanges;
-use nara_render_3d::Render3dPlugin;
+use nara_ecs::DetectChanges;
 use nara_render_data::resolve_image_product;
 use nara_scene::spatial::Spatial3dPlugin;
 use nara_world_3d::{
     FoliageField3d, FoliageField3dSource, Heightfield3dAsset, Terrain3d, Terrain3dSource,
-    World3dPlugin,
+    World3dSimulationPlugin,
 };
 use std::{sync::Arc, time::Duration};
 
 fn app() -> App {
     let mut app = App::new();
-    app.add_plugins((AssetPlugin, Spatial3dPlugin, Render3dPlugin, World3dPlugin))
+    app.add_plugins((AssetPlugin, Spatial3dPlugin, World3dSimulationPlugin))
         .unwrap();
     app
 }
 
 fn product() -> AssetProductRef {
     AssetProductRef::primary("0193f990-1111-7000-8000-000000000001".parse().unwrap())
+}
+
+#[cfg(feature = "render")]
+#[test]
+fn world_plugins_can_share_simulation_and_render_setup() {
+    use nara_render_3d::Render3dPlugin;
+    use nara_world_3d::{
+        WaterPlanarReflections, World3dPlugin, World3dRenderPlugin, WorldInteractorState3d,
+    };
+
+    for combined_first in [false, true] {
+        let mut app = App::new();
+        app.add_plugins((AssetPlugin, Spatial3dPlugin, Render3dPlugin))
+            .unwrap();
+        if combined_first {
+            app.add_plugin(World3dPlugin).unwrap();
+        }
+        app.add_plugins((World3dRenderPlugin, World3dSimulationPlugin))
+            .unwrap();
+        if !combined_first {
+            app.add_plugin(World3dPlugin).unwrap();
+        }
+        assert!(
+            app.world()
+                .resource::<AssetServer>()
+                .loader_registry()
+                .contains::<Heightfield3dAsset>()
+        );
+        assert!(app.world().contains_resource::<WorldInteractorState3d>());
+        assert!(app.world().contains_resource::<WaterPlanarReflections>());
+        app.update_with_delta(Duration::ZERO).unwrap();
+    }
 }
 
 #[test]

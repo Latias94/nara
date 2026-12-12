@@ -9,9 +9,9 @@ use nara_app::{
 };
 use nara_asset::{AssetSlotRevision, Assets, Handle, model::SkeletonAsset};
 use nara_ecs::{
-    Component, DetectChanges, DetectChangesMut, Entity, IntoScheduleConfigs, Mut, QueryState,
-    Resource, SystemSet, World,
-    bevy_ecs::{self, change_detection::Tick, entity::EntityHashMap, message::Message},
+    Component, DetectChanges, DetectChangesMut, Entity, IntoScheduleConfigs, Message, Mut,
+    QueryState, Resource, SystemSet, World,
+    bevy_ecs::{change_detection::Tick, entity::EntityHashMap},
 };
 use nara_render_data::{MeshSkin3d, PoseEntity3d, retarget3d::RetargetFrame};
 use nara_scene::spatial::{SPATIAL_3D_PLUGIN_ID, SpatialSet, Transform3d};

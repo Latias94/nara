@@ -1,5 +1,5 @@
 use nara_core::{Affine3A, Mat3, Quat, Vec3};
-use nara_ecs::{Entity, World, bevy_ecs::entity_disabling::Disabled};
+use nara_ecs::{Disabled, Entity, World};
 use nara_scene::spatial::{ChildOf, Transform3d};
 
 use super::{math, socket};

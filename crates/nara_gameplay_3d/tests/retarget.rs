@@ -10,7 +10,7 @@ use nara_asset::{
     model::{SkeletonAsset, SkeletonJoint},
 };
 use nara_core::{Affine3A, EntityUuid, Quat, Vec3};
-use nara_ecs::{Entity, World, bevy_ecs::message::Messages};
+use nara_ecs::{Entity, Messages, World};
 use nara_gameplay_3d::{
     LookAtIk3d, PosePostProcessPlugin,
     retarget::{

@@ -31,7 +31,7 @@ use self::{
     reflection::{PlanarReflection, reflection_is_live},
 };
 
-pub use nara_render_data::{OceanSpectrumConfig, Water3d, WaterSurfaceSample, WaterWaveModel};
+use crate::{OceanSpectrumConfig, Water3d, WaterWaveModel};
 pub use reflection::{WaterPlanarReflection, WaterPlanarReflections};
 
 const CLIPMAP_RINGS: u32 = 10;

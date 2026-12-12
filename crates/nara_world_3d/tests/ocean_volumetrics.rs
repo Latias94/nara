@@ -138,7 +138,7 @@ fn godrays_sanitize_distances_steps_and_radiance() {
     assert_eq!(rays.resolution_scale, 1.0);
 }
 
-#[cfg(not(target_family = "wasm"))]
+#[cfg(all(feature = "render", not(target_family = "wasm")))]
 mod native {
     use std::{f32::consts::FRAC_PI_4, io::Write, sync::Arc, time::Duration};
 

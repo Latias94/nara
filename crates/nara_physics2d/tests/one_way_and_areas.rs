@@ -1,8 +1,8 @@
 use std::{f32::consts::FRAC_PI_2, time::Duration};
 
-use bevy_ecs::prelude::Entity;
 use nara_app::App;
 use nara_core::Vec2;
+use nara_ecs::{Entity, Messages, bevy_ecs::message::MessageCursor};
 use nara_physics2d::{
     Ccd2d, CharacterMotor2d, CharacterMovement2d, CharacterState2d, Collider2d, CompoundBox2d,
     CompoundCollider2d, OneWayCollider2d, OneWayPassThrough2d, Physics2dPlugin, PhysicsError,
@@ -12,7 +12,6 @@ use nara_physics2d::{
 use nara_reflect::Schema;
 use nara_scene::spatial::Transform2d;
 
-use bevy_ecs::{message::MessageCursor, prelude::Messages};
 use nara_physics2d::{
     Buoyancy2d, CollisionGroups2d, CollisionLayerMask, Damping2d, ExternalForce2d, GravityScale2d,
     MassProperties2d, PhysicsArea2d, PhysicsAreaEvent2d, PhysicsAreaOverrideMode as Mode,
@@ -1433,7 +1432,7 @@ fn live_tile_grid_merges_cells_and_reclaims_generated_colliders_on_edit() {
 }
 
 #[cfg(feature = "scene-runtime")]
-#[derive(bevy_ecs::prelude::Component)]
+#[derive(nara_ecs::Component)]
 struct SuspendedTilemap;
 
 #[cfg(feature = "scene-runtime")]
@@ -1541,7 +1540,7 @@ fn hydrated_one_way_tiles_enable_solver_contacts_and_keep_their_collision_layer(
 #[cfg(feature = "scene-runtime")]
 #[test]
 fn disabled_live_grid_retires_previously_cooked_colliders() {
-    use bevy_ecs::entity_disabling::Disabled;
+    use nara_ecs::Disabled;
     use nara_physics2d::{TileCollision2d, TilemapColliderGrid2d, TilemapColliders2d};
 
     for custom in [false, true] {

@@ -1,17 +1,16 @@
 use std::collections::BTreeMap;
 
-use bevy_ecs::{
-    change_detection::{DetectChanges, Ref},
-    entity_disabling::{DefaultQueryFilters, Disabled},
-    lifecycle::HookContext,
-    prelude::{
-        Commands, Component, Entity, Local, Or, Query, QueryState, Res, With, Without, World,
-    },
-    world::{DeferredWorld, EntityRef},
-};
 #[cfg(feature = "scene-runtime")]
 use nara_asset::{AssetSlotRevision, Assets, Handle, tilemap::TileSetAsset};
 use nara_core::Vec2;
+use nara_ecs::{
+    Commands, Component, DetectChanges, Disabled, Entity, EntityRef, Local, Or, Query, QueryState,
+    Ref, Res, With, Without, World,
+    bevy_ecs::{
+        entity_disabling::DefaultQueryFilters, lifecycle::HookContext, world::DeferredWorld,
+    },
+    query_including_disabled,
+};
 use nara_scene::spatial::{ChildOf, GlobalTransform2d, Transform2d};
 #[cfg(feature = "scene-runtime")]
 use nara_scene::{TilemapAsset, components::TilemapSource};
@@ -121,18 +120,8 @@ pub(super) fn retire_disabled_tilemap_colliders(
     mut grids: Local<Option<BuiltGrids>>,
     mut retired: Local<Vec<Entity>>,
 ) {
-    let grids = grids.get_or_insert_with(|| {
-        // Collider ownership survives when the map drops out of normal simulation queries.
-        if world.contains_resource::<DefaultQueryFilters>() {
-            world.resource_scope(
-                |world, _: bevy_ecs::change_detection::Mut<DefaultQueryFilters>| {
-                    world.query_filtered()
-                },
-            )
-        } else {
-            world.query_filtered()
-        }
-    });
+    // Collider ownership survives when the map drops out of normal simulation queries.
+    let grids = grids.get_or_insert_with(|| query_including_disabled(world));
     let filters = world.get_resource::<DefaultQueryFilters>();
     retired.extend(grids.iter(world).filter_map(|map| {
         let disabled = map.contains::<Disabled>()

@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
-use bevy_ecs::component::Component;
 use nara_core::Vec2;
+use nara_ecs::Component;
 use nara_scene::spatial::Transform2d;
 use rapier2d::prelude::SharedShape;
 

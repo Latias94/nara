@@ -20,15 +20,15 @@ use nara_app::{
 use nara_core::{Affine3A, Quat};
 use nara_ecs::{
     Entity, IntoScheduleConfigs, Resource, SystemSet, World,
-    bevy_ecs::{entity::EntityHashMap, error::BevyError, lifecycle::RemovedComponentReader},
+    bevy_ecs::{entity::EntityHashMap, lifecycle::RemovedComponentReader},
+    error::BevyError,
+    query_including_disabled,
 };
 use nara_scene::spatial::{
     ChildOf, GlobalTransform3d, SPATIAL_3D_PLUGIN_ID, Spatial3dPass, SpatialSet, Transform3d,
     propagate_spatial_3d,
 };
 use nara_scene::{WorldOriginRebase, WorldOriginRebaseEvent, WorldOriginRebaseSet};
-
-use crate::rebase::rebase_query;
 
 pub use look_at::LookAtIk3d;
 pub use nara_render_data::{FabrikIk3d, SpringBone3d, SpringCollider3d};
@@ -60,7 +60,7 @@ pub struct PosePostProcessPlugin;
 impl Plugin for PosePostProcessPlugin {
     fn declaration() -> &'static PluginDeclaration {
         const DECLARATION: PluginDeclaration =
-            PluginDeclaration::new(POSE_POST_PROCESS_PLUGIN_ID, PluginCategory::Render)
+            PluginDeclaration::new(POSE_POST_PROCESS_PLUGIN_ID, PluginCategory::Runtime)
                 .requires_plugins(&[SPATIAL_3D_PLUGIN_ID]);
         &DECLARATION
     }
@@ -141,7 +141,7 @@ fn rebase_ik(world: &mut World) {
         Some(IkPole3d::WorldPosition(position)) => Some(IkPole3d::WorldPosition(position - delta)),
         _ => None,
     };
-    for mut settings in rebase_query::<&mut TwoBoneIk3d, ()>(world).iter_mut(world) {
+    for mut settings in query_including_disabled::<&mut TwoBoneIk3d, ()>(world).iter_mut(world) {
         if settings.target_entity.is_none() {
             settings.target -= delta;
         }
@@ -149,7 +149,7 @@ fn rebase_ik(world: &mut World) {
             settings.pole = Some(pole);
         }
     }
-    for mut settings in rebase_query::<&mut FabrikIk3d, ()>(world).iter_mut(world) {
+    for mut settings in query_including_disabled::<&mut FabrikIk3d, ()>(world).iter_mut(world) {
         if settings.target_entity.is_none() {
             settings.target -= delta;
         }
@@ -157,7 +157,7 @@ fn rebase_ik(world: &mut World) {
             settings.pole = Some(pole);
         }
     }
-    for mut settings in rebase_query::<&mut LookAtIk3d, ()>(world).iter_mut(world) {
+    for mut settings in query_including_disabled::<&mut LookAtIk3d, ()>(world).iter_mut(world) {
         if settings.target_entity.is_none() {
             settings.target -= delta;
         }

@@ -1,78 +1,158 @@
-//! Cooked heightfields, camera-centered terrain, foliage, procedural trees, ocean water, and
-//! atmospheric volumetrics for the 3D renderer.
+//! 3D world simulation and optional terrain, foliage, water, and atmosphere rendering.
 
 mod authored;
 #[cfg(feature = "physics")]
 mod buoyancy;
+#[cfg(feature = "render")]
 mod clipmap;
+#[cfg(feature = "render")]
 mod clouds;
 #[cfg(feature = "physics")]
 mod collider;
 mod foliage;
+#[cfg(feature = "render")]
 mod froxel_fog;
+#[cfg(feature = "render")]
 mod godrays;
+#[cfg(feature = "render")]
 mod gpu;
+#[cfg(feature = "render")]
 mod heightfield;
 pub mod interactors;
 mod terrain;
 mod trees;
+#[cfg(feature = "render")]
 mod water;
 
-pub use clouds::{VolumetricClouds3d, VolumetricCloudsFeature3d};
+#[cfg(feature = "render")]
+pub use clouds::VolumetricCloudsFeature3d;
 #[cfg(feature = "physics")]
 pub use collider::TerrainCollider3d;
-pub use foliage::{FoliageFeature3d, FoliageField3d};
+#[cfg(feature = "render")]
+pub use foliage::FoliageFeature3d;
+pub use foliage::FoliageField3d;
+#[cfg(feature = "render")]
 pub use froxel_fog::{MAX_FOG_VOLUMES, VolumetricFogFeature3d};
-pub use godrays::{VolumetricGodrays3d, VolumetricGodraysFeature3d};
-pub use heightfield::{Heightfield3dAsset, Heightfield3dLoader, HeightfieldError};
+#[cfg(feature = "render")]
+pub use godrays::VolumetricGodraysFeature3d;
 pub use interactors::{
     GpuWorldInteractor3d, InteractorShape3d, MAX_WORLD_INTERACTORS, WorldInteractor3d,
     WorldInteractorState3d,
 };
-pub use nara_render_data::WaterFloater3d;
+pub use nara_asset::{Heightfield3dAsset, Heightfield3dLoader, HeightfieldError};
 pub use nara_render_data::{
     DepthOfFieldSettings, FogGridDimensions, FogVolume3d, FogVolumeBlend3d, FogVolumeShape3d,
-    MotionBlurSettings, SsrSettings, TaaSettings, VolumetricFog3d,
+    FoliageField3dSource, MotionBlurSettings, OceanSpectrumConfig, SsrSettings, TaaSettings,
+    Terrain3dSource, TerrainLayer3d, VolumetricClouds3d, VolumetricFog3d, VolumetricGodrays3d,
+    Water3d, WaterFloater3d, WaterSurfaceSample, WaterWaveModel,
 };
-pub use nara_render_data::{FoliageField3dSource, Terrain3dSource};
-pub use terrain::{Terrain3d, TerrainFeature3d, TerrainLayer3d};
+pub use terrain::Terrain3d;
+#[cfg(feature = "render")]
+pub use terrain::TerrainFeature3d;
+pub use trees::{GeneratedTreeLods, ProceduralTree3d, TreeGenerationError, TreeParams, TreePreset};
+#[cfg(feature = "render")]
 pub use trees::{
-    GeneratedTreeLods, PreparedTreeAssets, ProceduralTree3d, ProceduralTreeInstance3d,
-    TreeGenerationError, TreeParams, TreePreset, TreeSpawnError, TreeSpawnOptions,
+    PreparedTreeAssets, ProceduralTreeInstance3d, TreeSpawnError, TreeSpawnOptions,
     spawn_procedural_tree,
 };
-pub use water::{
-    OceanSpectrumConfig, Water3d, WaterFeature3d, WaterPlanarReflection, WaterPlanarReflections,
-    WaterSurfaceSample, WaterWaveModel,
-};
+#[cfg(feature = "render")]
+pub use water::{WaterFeature3d, WaterPlanarReflection, WaterPlanarReflections};
 
 /// Terrain, foliage, water, and volumetric components for authoring 3D worlds.
 pub mod prelude {
+    #[cfg(feature = "physics")]
+    pub use crate::TerrainCollider3d;
     pub use crate::{
         FogGridDimensions, FogVolume3d, FogVolumeBlend3d, FogVolumeShape3d, FoliageField3d,
-        FoliageField3dSource, GeneratedTreeLods, Heightfield3dAsset, HeightfieldError,
-        InteractorShape3d, OceanSpectrumConfig, PreparedTreeAssets, ProceduralTree3d,
-        ProceduralTreeInstance3d, Terrain3d, Terrain3dSource, TerrainLayer3d, TreeGenerationError,
-        TreeParams, TreePreset, TreeSpawnError, TreeSpawnOptions, VolumetricClouds3d,
-        VolumetricFog3d, VolumetricGodrays3d, Water3d, WaterPlanarReflection,
-        WaterPlanarReflections, WaterSurfaceSample, WaterWaveModel, World3dPlugin,
-        WorldInteractor3d, WorldInteractorState3d, spawn_procedural_tree,
+        FoliageField3dSource, GeneratedTreeLods, Heightfield3dAsset, Heightfield3dLoader,
+        HeightfieldError, InteractorShape3d, OceanSpectrumConfig, ProceduralTree3d, Terrain3d,
+        Terrain3dSource, TerrainLayer3d, TreeGenerationError, TreeParams, TreePreset,
+        VolumetricClouds3d, VolumetricFog3d, VolumetricGodrays3d, Water3d, WaterFloater3d,
+        WaterSurfaceSample, WaterWaveModel, World3dSimulationPlugin, WorldInteractor3d,
+        WorldInteractorState3d,
     };
-    #[cfg(feature = "physics")]
-    pub use crate::{TerrainCollider3d, WaterFloater3d};
+    #[cfg(feature = "render")]
+    pub use crate::{
+        PreparedTreeAssets, ProceduralTreeInstance3d, TreeSpawnError, TreeSpawnOptions,
+        WaterPlanarReflection, WaterPlanarReflections, World3dPlugin, World3dRenderPlugin,
+        spawn_procedural_tree,
+    };
 }
 
 use nara_app::{App, Plugin, PluginCategory, PluginDeclaration, PluginError, PluginId};
-use nara_asset::AssetAppExt;
+use nara_asset::{ASSET_PLUGIN_ID, AssetAppExt};
+#[cfg(feature = "render")]
 use nara_render_3d::{Gpu3dPass, RENDER_3D_PLUGIN_ID, RenderFeature3dStage};
+#[cfg(feature = "render")]
 use nara_render_core::{ViewDimension, gpu::RenderPassRegistry};
 
+pub const WORLD_3D_SIMULATION_PLUGIN_ID: PluginId = PluginId::new("nara.world.3d.simulation");
+#[cfg(feature = "render")]
+pub const WORLD_3D_RENDER_PLUGIN_ID: PluginId = PluginId::new("nara.world.3d.render");
+#[cfg(feature = "render")]
 pub const WORLD_3D_PLUGIN_ID: PluginId = PluginId::new("nara.world.3d");
 
-/// Installs the 3D world features and registers their authored scene data.
+/// Installs authored world data, interactor sampling, and optional 3D physics systems.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct World3dSimulationPlugin;
+
+impl Plugin for World3dSimulationPlugin {
+    fn declaration() -> &'static PluginDeclaration {
+        const DECLARATION: PluginDeclaration =
+            PluginDeclaration::new(WORLD_3D_SIMULATION_PLUGIN_ID, PluginCategory::Runtime)
+                .requires_plugins(&[ASSET_PLUGIN_ID]);
+        &DECLARATION
+    }
+
+    fn build(&self, app: &mut App) -> Result<(), PluginError> {
+        #[cfg(feature = "render")]
+        if app.has_plugin(WORLD_3D_PLUGIN_ID) {
+            return Ok(());
+        }
+        install_simulation(app)
+    }
+}
+
+fn install_simulation(app: &mut App) -> Result<(), PluginError> {
+    app.register_asset_loader(Heightfield3dLoader)?;
+    authored::install(app)?;
+    interactors::install(app)?;
+    #[cfg(feature = "physics")]
+    {
+        collider::install(app)?;
+        buoyancy::install(app)?;
+    }
+    Ok(())
+}
+
+/// Adds world drawing features to the stock 3D render pass.
+#[cfg(feature = "render")]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct World3dRenderPlugin;
+
+#[cfg(feature = "render")]
+impl Plugin for World3dRenderPlugin {
+    fn declaration() -> &'static PluginDeclaration {
+        const DECLARATION: PluginDeclaration =
+            PluginDeclaration::new(WORLD_3D_RENDER_PLUGIN_ID, PluginCategory::Render)
+                .requires_plugins(&[RENDER_3D_PLUGIN_ID, WORLD_3D_SIMULATION_PLUGIN_ID]);
+        &DECLARATION
+    }
+
+    fn build(&self, app: &mut App) -> Result<(), PluginError> {
+        if app.has_plugin(WORLD_3D_PLUGIN_ID) {
+            return Ok(());
+        }
+        install_render(app)
+    }
+}
+
+/// Installs world simulation and drawing in a single plugin.
+#[cfg(feature = "render")]
 #[derive(Clone, Copy, Debug, Default)]
 pub struct World3dPlugin;
 
+#[cfg(feature = "render")]
 impl Plugin for World3dPlugin {
     fn declaration() -> &'static PluginDeclaration {
         const DECLARATION: PluginDeclaration =
@@ -82,29 +162,36 @@ impl Plugin for World3dPlugin {
     }
 
     fn build(&self, app: &mut App) -> Result<(), PluginError> {
-        let mut registry = app.world_mut()?.non_send_mut::<RenderPassRegistry>();
-        let pass = registry
-            .view_pass_mut::<Gpu3dPass>(ViewDimension::ThreeD)
-            .ok_or_else(|| PluginError::SetupFailed {
-                plugin: WORLD_3D_PLUGIN_ID,
-                message: "World3dPlugin requires a registered Gpu3dPass".into(),
-            })?;
-        install_world_3d_features(pass);
-
-        app.register_asset_loader(Heightfield3dLoader)?
-            .init_resource::<WaterPlanarReflections>()?;
-        #[cfg(feature = "physics")]
-        {
-            collider::install(app)?;
-            buoyancy::install(app)?;
+        if !app.has_plugin(WORLD_3D_SIMULATION_PLUGIN_ID) {
+            install_simulation(app)?;
         }
-        authored::install(app)?;
-        interactors::install(app)?;
+        if !app.has_plugin(WORLD_3D_RENDER_PLUGIN_ID) {
+            install_render(app)?;
+        }
         Ok(())
     }
 }
 
+#[cfg(feature = "render")]
+fn install_render(app: &mut App) -> Result<(), PluginError> {
+    let missing_pass = || PluginError::SetupFailed {
+        plugin: WORLD_3D_RENDER_PLUGIN_ID,
+        message: "world rendering requires a registered Gpu3dPass".into(),
+    };
+    let mut registry = app
+        .world_mut()?
+        .get_non_send_mut::<RenderPassRegistry>()
+        .ok_or_else(missing_pass)?;
+    let pass = registry
+        .view_pass_mut::<Gpu3dPass>(ViewDimension::ThreeD)
+        .ok_or_else(missing_pass)?;
+    install_world_3d_features(pass);
+    app.init_resource::<WaterPlanarReflections>()?;
+    Ok(())
+}
+
 /// Registers the world features once on a stock pass, including for offscreen renderers.
+#[cfg(feature = "render")]
 pub fn install_world_3d_features(pass: &mut Gpu3dPass) {
     let heightfield_buffers = heightfield::SharedHeightfieldBuffers::default();
     pass.register_feature(
@@ -134,4 +221,5 @@ pub fn install_world_3d_features(pass: &mut Gpu3dPass) {
 }
 
 #[doc(hidden)]
+#[cfg(feature = "render")]
 pub(crate) mod shader;

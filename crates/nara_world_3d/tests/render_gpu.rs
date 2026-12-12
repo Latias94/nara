@@ -1,4 +1,4 @@
-#![cfg(not(target_family = "wasm"))]
+#![cfg(all(feature = "render", not(target_family = "wasm")))]
 
 use std::{f32::consts::FRAC_PI_4, sync::Arc, time::Duration};
 

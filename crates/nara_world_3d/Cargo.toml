@@ -6,29 +6,30 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
-bytemuck.workspace = true
+bytemuck = { workspace = true, optional = true }
 nara_app.workspace = true
 nara_asset = { workspace = true, features = ["runtime"] }
 nara_core.workspace = true
 nara_ecs.workspace = true
 nara_physics3d = { workspace = true, optional = true }
-nara_render_3d.workspace = true
-nara_render_core = { workspace = true, features = ["runtime", "scene-3d", "wgpu"] }
+nara_render_3d = { workspace = true, optional = true }
+nara_render_core = { workspace = true, optional = true, features = ["scene-3d", "wgpu"] }
 nara_render_data = { workspace = true, features = ["runtime"] }
 nara_scene = { workspace = true, features = ["runtime"] }
 thiserror.workspace = true
-wgpu.workspace = true
+wgpu = { workspace = true, optional = true }
 
 [features]
-default = []
+default = ["render"]
 physics = ["dep:nara_physics3d"]
+render = ["dep:bytemuck", "dep:nara_render_3d", "dep:nara_render_core", "dep:nara_shader_build", "dep:wgpu"]
 
 [dev-dependencies]
 naga.workspace = true
 nara_shader_build.workspace = true
 
 [build-dependencies]
-nara_shader_build = { workspace = true, features = ["wesl"] }
+nara_shader_build = { workspace = true, optional = true, features = ["wesl"] }
 
 [target.'cfg(any(unix, windows))'.dev-dependencies]
 nara_import_baozi.workspace = true

@@ -2,9 +2,9 @@
 
 use std::{f32::consts::FRAC_PI_2, num::NonZeroU32, time::Duration};
 
-use bevy_ecs::prelude::{Bundle, IntoScheduleConfigs, Res, ResMut};
 use nara_app::{App, CoreStage, PluginGroupBuilder, RuntimeTimeSettings};
 use nara_core::{Color, Vec2};
+use nara_ecs::{Bundle, IntoScheduleConfigs, Res, ResMut};
 use nara_physics2d::{
     Collider2d, CompoundBox2d, CompoundCollider2d, Joint2d, JointKind2d, PHYSICS_2D_PLUGIN_ID,
     Physics2dPlugin, PhysicsDebugDraw2dConfig, PhysicsDebugDraw2dPlugin, PhysicsPose2d,

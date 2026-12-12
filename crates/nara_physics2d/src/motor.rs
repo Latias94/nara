@@ -1,9 +1,9 @@
-use bevy_ecs::{
-    prelude::{Component, Entity, Has, Local, Query, Res, ResMut},
-    query::QueryData,
-};
 use nara_app::FixedTime;
 use nara_core::Vec2;
+use nara_ecs::{
+    Component, Entity, Has, Local, Query, Res, ResMut, With,
+    bevy_ecs::{self, query::QueryData},
+};
 use nara_scene::spatial::{ChildOf, Transform2d};
 
 use crate::{
@@ -66,7 +66,7 @@ pub(super) struct MotorInput {
 pub(super) fn drive_characters(
     time: Res<FixedTime>,
     mut physics: ResMut<PhysicsWorld2d>,
-    entities: Query<Entity, bevy_ecs::query::With<CharacterMotor2d>>,
+    entities: Query<Entity, With<CharacterMotor2d>>,
     mut characters: Query<MotorInput>,
     mut ordered: Local<Vec<Entity>>,
     mut warnings: Local<RejectionWarnings>,

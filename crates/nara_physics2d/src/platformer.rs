@@ -3,8 +3,8 @@ use std::{
     time::Duration,
 };
 
-use bevy_ecs::component::Component;
 use nara_core::Vec2;
+use nara_ecs::{Component, Entity};
 use rapier2d::{
     math::{Pose, Vector},
     parry::{
@@ -346,7 +346,7 @@ struct PlatformerSweep<'a> {
     config: PlatformerConfig,
     length_unit: f32,
     surfaces: &'a OneWayState,
-    entity: Option<bevy_ecs::entity::Entity>,
+    entity: Option<Entity>,
     solids: QueryPipeline<'a>,
     one_way: Option<QueryPipeline<'a>>,
 }
