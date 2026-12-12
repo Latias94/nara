@@ -7,7 +7,7 @@ use nara_ecs::{Entity, Messages, World};
 #[cfg(all(feature = "hot-reload", any(unix, windows)))]
 use {super::ReloadScene, nara_asset::ProjectReloadBatch, std::sync::atomic::Ordering};
 
-use crate::runtime::dependency_validation::validate_resident_dependencies;
+use crate::runtime::dependency_validation::{optional_products, validate_resident_dependencies};
 
 use super::{
     Activation, ActivationKind, CookedScene, PreparedScene, SceneAsset, SceneDependencies,
@@ -248,6 +248,7 @@ pub(in crate::runtime) fn prepare_reload_scene(
         kind.rebase_prepared(world, &mut prepared, false);
     }
     validate_activation_parent(world, scene_id, reload.options.parent, replace)?;
+    let optional = optional_products(world, &prepared);
     let dependencies = SceneDependencies::stage_reload(
         world,
         batch,
@@ -255,6 +256,7 @@ pub(in crate::runtime) fn prepare_reload_scene(
         reload.asset.asset_dependencies(),
         reload.include_published_root,
         reload.options.skip_unregistered_dependencies,
+        optional,
     )?;
     batch.inspect(world, |world| {
         validate_resident_dependencies(world, scene_id, &prepared)?;
@@ -295,6 +297,7 @@ fn activate_sync(
         include_published_root,
         options.skip_unregistered_dependencies,
         root_pin,
+        optional_products(world, &prepared),
     )?;
     dependencies.advance(world, None)?;
     validate_activation(

@@ -202,7 +202,7 @@ pub(super) fn observe(
         Query<&Tween2d>,
         Query<&CameraShake2dState>,
     ),
-    maps: Query<(&TilemapSource, &TilemapAsset, &TilemapColliders2d)>,
+    maps: Query<(Ref<TilemapSource>, &TilemapAsset, &TilemapColliders2d)>,
     (tilesets, compounds): (Res<Assets<TileSetAsset>>, Query<&CompoundCollider2d>),
     mut evidence: ResMut<Evidence>,
 ) {
@@ -269,7 +269,7 @@ pub(super) fn observe(
     let merged_tiles = if campaign.sector == Sector::Two && evidence.merged_tiles.is_none() {
         tilemap.and_then(|tilemap| {
             let (source, asset, colliders) = maps.get(tilemap).ok()?;
-            let (tileset, _) = asset.ready()?;
+            let (tileset, _) = asset.ready(&source, &tilesets)?;
             let tileset = tilesets.get(tileset)?;
             let solid = source
                 .cells

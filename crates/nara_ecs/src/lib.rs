@@ -3,7 +3,8 @@
 //! Use the crate root or [`prelude`] for ordinary components, resources, queries, events,
 //! messages, commands and system composition. The selected derives resolve a direct `nara` or
 //! `nara_ecs` dependency, including renamed dependencies, without requiring a direct Bevy
-//! dependency.
+//! dependency. If both are declared, derives prefer `nara`. Use
+//! `#[nara_ecs(crate = "::renamed_ecs")]` to select a different path to the ECS facade.
 //!
 //! [`bevy_ecs`] exposes the complete substrate for advanced integration. Its API follows the
 //! bound Bevy version; upstream derives not re-exported here do not receive Nara's dependency
@@ -55,9 +56,11 @@ pub type SystemResult<T = ()> = bevy_ecs::error::Result<T>;
 /// ```
 pub use bevy_ecs;
 
+extern crate self as nara_ecs;
+
 use bevy_ecs::{
     entity_disabling::DefaultQueryFilters,
-    query::{QueryData, QueryFilter},
+    query::{FilteredAccess, QueryBuilder, QueryData, QueryFilter},
 };
 
 /// Creates a query that includes entities with built-in or custom disabling components.
@@ -67,9 +70,15 @@ use bevy_ecs::{
 pub fn query_including_disabled<D: QueryData, F: QueryFilter>(
     world: &mut World,
 ) -> QueryState<D, F> {
-    world
-        .try_resource_scope::<DefaultQueryFilters, _>(|world, _| world.query_filtered())
-        .unwrap_or_else(|| world.query_filtered())
+    let mut builder = QueryBuilder::<D, F>::new(world);
+    if let Some(filters) = builder.world().get_resource::<DefaultQueryFilters>() {
+        let mut access = FilteredAccess::default();
+        for id in filters.disabling_ids() {
+            access.access_mut().add_archetypal(id);
+        }
+        builder.extend_access(access);
+    }
+    builder.build()
 }
 
 /// Bundles and their facade-aware derive.
@@ -142,6 +151,7 @@ mod tests {
 
     #[derive(EntityEvent)]
     struct AwardTarget {
+        entity: Entity,
         #[event_target]
         recipient: Entity,
         points: u32,
@@ -161,6 +171,7 @@ mod tests {
             .spawn_empty()
             .observe(|award: On<AwardTarget>, mut total: ResMut<Total>| {
                 assert_eq!(award.event().event_target(), award.event().recipient);
+                assert_ne!(award.event().entity, award.event().recipient);
                 total.0 += award.event().points;
             })
             .id();
@@ -168,10 +179,12 @@ mod tests {
         world.trigger(Award(2_u32));
         let other = world.spawn_empty().id();
         world.trigger(AwardTarget {
+            entity: recipient,
             recipient: other,
             points: 100,
         });
         world.trigger(AwardTarget {
+            entity: other,
             recipient,
             points: 5,
         });
@@ -203,6 +216,59 @@ mod tests {
                 .count(),
             2
         );
+    }
+
+    #[test]
+    fn query_including_disabled_is_isolated_from_queued_queries() {
+        #[derive(Component)]
+        struct Hidden;
+        #[derive(Resource)]
+        struct NormalQuery(QueryState<Entity>);
+
+        let mut world = World::new();
+        world.register_disabling_component::<Hidden>();
+        let visible = world.spawn_empty().id();
+        let disabled = world.spawn(Disabled).id();
+        let hidden = world.spawn(Hidden).id();
+        world.commands().queue(|world: &mut World| {
+            let query = world.query::<Entity>();
+            world.insert_resource(NormalQuery(query));
+        });
+
+        let mut inclusive = query_including_disabled::<Entity, ()>(&mut world);
+        world.flush();
+        assert!(inclusive.get(&world, disabled).is_ok());
+        assert!(inclusive.get(&world, hidden).is_ok());
+        let NormalQuery(mut normal) = world.remove_resource::<NormalQuery>().unwrap();
+        assert!(normal.get(&world, visible).is_ok());
+        assert!(normal.get(&world, disabled).is_err());
+        assert!(normal.get(&world, hidden).is_err());
+    }
+
+    #[test]
+    fn event_derives_accept_static_borrowed_payloads() {
+        #[derive(Event)]
+        struct Notice<'a: 'static>(&'a str);
+
+        #[derive(EntityEvent)]
+        #[entity_event(propagate)]
+        struct Targeted<'a: 'static, '__nara_event_trigger: 'static>(
+            &'a str,
+            #[event_target] Entity,
+            &'__nara_event_trigger str,
+        );
+
+        let mut world = World::new();
+        world.add_observer(|notice: On<Notice<'static>>| assert_eq!(notice.event().0, "global"));
+        let target = world
+            .spawn_empty()
+            .observe(|notice: On<Targeted<'static, 'static>>| {
+                assert_eq!(notice.event().0, "entity");
+                assert_eq!(notice.event().2, "payload");
+            })
+            .id();
+        world.trigger(Notice("global"));
+        world.trigger(Targeted("entity", target, "payload"));
     }
 
     fn send_hit(mut messages: MessageWriter<Hit>) -> SystemResult {

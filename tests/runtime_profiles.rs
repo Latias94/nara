@@ -142,6 +142,184 @@ mod native {
         assert!(manager.entities(instance).unwrap().contains_key(&entity));
     }
 
+    #[cfg(all(
+        feature = "world-3d-sim",
+        feature = "scene-cook",
+        not(any(
+            feature = "runtime-2d",
+            feature = "render-3d",
+            feature = "presentation-ui"
+        ))
+    ))]
+    #[test]
+    fn strict_headless_terrain_scenes_load_without_an_image_loader() {
+        use nara::{
+            asset::{
+                AssetAppExt, AssetProductRef, AssetServer, NpakEntryKind, RuntimeAssetMode,
+                RuntimeAssetSource,
+                image::ImageAsset,
+                source::{MemoryAssetSource, asset_id_path},
+            },
+            core::Vec2,
+            reflect::{ComponentSchemaCatalog, Schema},
+            scene::{
+                SceneLoadState, SceneManager,
+                authoring::{SceneDocument, SceneEntity},
+                cook::cook_flattened_scene,
+                switch_scene_sync,
+            },
+            world3d::{Heightfield3dAsset, Terrain3d, Terrain3dSource},
+        };
+
+        let scene = "0193a100-1111-7000-8000-000000000003".parse().unwrap();
+        let heightfield = "0193a100-1111-7000-8000-000000000004".parse().unwrap();
+        let image = "0193a100-1111-7000-8000-000000000005".parse().unwrap();
+        let entity = "0193a100-1111-7000-8000-000000000006".parse().unwrap();
+        let mut document =
+            SceneDocument::new("0193a100-1111-7000-8000-000000000007".parse().unwrap());
+        let mut row = SceneEntity::new(entity, "Textured terrain");
+        let mut terrain = Terrain3dSource {
+            heightfield: Some(AssetProductRef::primary(heightfield)),
+            ..Default::default()
+        };
+        terrain.layers[0].base_color_texture = Some(AssetProductRef::primary(image));
+        row.set(&terrain).unwrap();
+        document.entities.push(row);
+        let schemas =
+            ComponentSchemaCatalog::from_components([Terrain3dSource::type_schema().unwrap()])
+                .unwrap();
+        let cooked = cook_flattened_scene(&document, &schemas).unwrap();
+        assert!(
+            cooked
+                .asset_dependencies
+                .contains(&AssetProductRef::primary(image))
+        );
+        let mut source = MemoryAssetSource::new();
+        source.insert(&asset_id_path(scene), cooked.bytes).unwrap();
+        source
+            .insert(
+                &asset_id_path(heightfield),
+                Heightfield3dAsset::flat(2, 2, Vec2::ONE, 2.0)
+                    .unwrap()
+                    .encode_cooked()
+                    .unwrap(),
+            )
+            .unwrap();
+        source.insert(&asset_id_path(image), Vec::new()).unwrap();
+        let source = RuntimeAssetSource::from_memory_with_kinds(
+            RuntimeAssetMode::Cooked,
+            source,
+            [
+                (scene, NpakEntryKind::Scene),
+                (heightfield, NpakEntryKind::Heightfield),
+                (image, NpakEntryKind::Image),
+            ],
+        );
+
+        for asynchronous in [false, true] {
+            let mut app = App::new();
+            app.add_plugins(DefaultPlugins::headless()).unwrap();
+            assert!(
+                !app.world()
+                    .resource::<AssetServer>()
+                    .loader_registry()
+                    .contains::<ImageAsset>()
+            );
+            app.set_asset_source(source.clone()).unwrap();
+            let world = app.world_mut().unwrap();
+            let instance = if asynchronous {
+                let instance = world.resource_mut::<SceneManager>().switch_scene(scene);
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+                loop {
+                    app.update_with_delta(FixedTime::DEFAULT_TIMESTEP).unwrap();
+                    let manager = app.world().resource::<SceneManager>();
+                    match manager.state(instance) {
+                        Some(SceneLoadState::Ready) => break,
+                        Some(SceneLoadState::Failed(error)) => panic!("{error}"),
+                        _ => assert!(
+                            std::time::Instant::now() < deadline,
+                            "terrain load timed out"
+                        ),
+                    }
+                    std::thread::yield_now();
+                }
+                instance
+            } else {
+                switch_scene_sync(world, scene).unwrap()
+            };
+            app.step_fixed(FixedTime::DEFAULT_TIMESTEP).unwrap();
+            let world = app.world();
+            let manager = world.resource::<SceneManager>();
+            let entity = manager.entities(instance).unwrap()[&entity];
+            let terrain = world.get::<Terrain3d>(entity).unwrap();
+            assert_eq!(terrain.heightfield.sample_height(0.0, 0.0), Some(2.0));
+        }
+    }
+
+    #[cfg(feature = "world-3d")]
+    #[test]
+    fn world_3d_defaults_expose_both_plugins_and_allow_disabling_rendering() {
+        use nara::world3d::{
+            WORLD_3D_RENDER_PLUGIN_ID, WORLD_3D_SIMULATION_PLUGIN_ID, WaterPlanarReflections,
+            World3dRenderPlugin, WorldInteractorState3d,
+        };
+
+        let mut app = App::new();
+        app.add_plugins(DefaultPlugins::headless()).unwrap();
+        let installed: Vec<_> = app.installed_plugins().map(|plugin| plugin.id).collect();
+        let simulation = installed
+            .iter()
+            .position(|&id| id == WORLD_3D_SIMULATION_PLUGIN_ID)
+            .unwrap();
+        let render = installed
+            .iter()
+            .position(|&id| id == WORLD_3D_RENDER_PLUGIN_ID)
+            .unwrap();
+        assert!(simulation < render);
+
+        let mut app = App::new();
+        app.add_plugins(DefaultPlugins::headless().disable::<World3dRenderPlugin>())
+            .unwrap();
+        assert!(app.has_plugin(WORLD_3D_SIMULATION_PLUGIN_ID));
+        assert!(!app.has_plugin(WORLD_3D_RENDER_PLUGIN_ID));
+        assert!(app.world().contains_resource::<WorldInteractorState3d>());
+        assert!(!app.world().contains_resource::<WaterPlanarReflections>());
+        app.step_fixed(FixedTime::DEFAULT_TIMESTEP).unwrap();
+    }
+
+    #[cfg(feature = "gameplay-3d")]
+    #[test]
+    fn gameplay_facade_exposes_the_fixed_animation_clock() {
+        use nara::{animation, gameplay3d::AnimationRetargetClock, prelude::AnimationClock};
+
+        let clock = AnimationRetargetClock(animation::AnimationClock::Fixed);
+        assert_eq!(clock.0, AnimationClock::Fixed);
+    }
+
+    #[cfg(feature = "supervised-play")]
+    #[test]
+    fn supervised_play_hooks_can_use_the_facade_frame_types() {
+        use nara::winit::{
+            WinitSession,
+            supervised::{DevChannelFrame, DevChannelSender, DevFrameKind, SupervisedPlayHooks},
+        };
+
+        struct Hooks;
+
+        impl SupervisedPlayHooks for Hooks {
+            fn on_channel_frame(
+                &mut self,
+                _: &mut WinitSession,
+                frame: DevChannelFrame,
+                _: &DevChannelSender,
+            ) -> Result<bool, Box<dyn std::error::Error>> {
+                Ok(matches!(frame.kind, DevFrameKind::Event))
+            }
+        }
+
+        let _: &dyn SupervisedPlayHooks = &Hooks;
+    }
+
     #[cfg(feature = "full-3d")]
     mod bridges {
         use super::*;
@@ -193,6 +371,46 @@ mod native {
             assert!(!no_physics.has_plugin(Ragdoll3dPlugin::declaration().id));
             assert!(no_physics.has_plugin(AUDIO_PLUGIN_ID));
             no_physics.step_fixed(FixedTime::DEFAULT_TIMESTEP).unwrap();
+        }
+
+        #[test]
+        fn disabling_physics_leaves_terrain_colliders_and_step_forces_untouched() {
+            use nara::{
+                core::{Vec2, Vec3},
+                physics3d::{Collider3d, RigidBody3d, StepForce3d},
+                scene::spatial::Transform3d,
+                world3d::{
+                    Heightfield3dAsset, Terrain3d, TerrainCollider3d, Water3d, WaterFloater3d,
+                },
+            };
+            let mut app = App::new();
+            app.add_plugins(DefaultPlugins::headless().disable::<Physics3dPlugin>())
+                .unwrap();
+            let world = app.world_mut().unwrap();
+            let terrain = world
+                .spawn((
+                    Terrain3d::new(Heightfield3dAsset::flat(2, 2, Vec2::ONE, 0.0).unwrap()),
+                    TerrainCollider3d,
+                ))
+                .id();
+            world.spawn((Transform3d::IDENTITY, Water3d::default()));
+            let initial = StepForce3d {
+                force: Vec3::X,
+                torque: Vec3::Z,
+            };
+            let floater = world
+                .spawn((
+                    Transform3d::from_xyz(0.0, -0.5, 0.0),
+                    RigidBody3d::Dynamic,
+                    WaterFloater3d::default(),
+                    initial,
+                ))
+                .id();
+            for _ in 0..3 {
+                app.step_fixed(FixedTime::DEFAULT_TIMESTEP).unwrap();
+            }
+            assert!(app.world().get::<Collider3d>(terrain).is_none());
+            assert_eq!(app.world().get::<StepForce3d>(floater), Some(&initial));
         }
 
         #[test]

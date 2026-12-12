@@ -155,6 +155,26 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(not(feature = "desktop"))]
+    #[test]
+    fn standalone_simulation_loads_the_authored_entry_scene() -> GameResult<()> {
+        let mut app = headless_app()?;
+        let root = source::test_root();
+        let assets = crate::open_authored_assets(root)?;
+        let path = nara::asset::AssetPath::new("night-relay.scene.ron")?;
+        assert_eq!(assets.resolve_path(&path), Some(Sector::One.asset()?));
+        install_project(&mut app, root, Sector::One)?;
+        let manager = app.world().resource::<SceneManager>();
+        assert_eq!(
+            manager.state(manager.main_instance().unwrap()),
+            Some(&SceneLoadState::Ready)
+        );
+        let outcome = app.step_fixed(FixedTime::DEFAULT_TIMESTEP)?;
+        assert_eq!(outcome.exit, None);
+        assert_eq!(app.world().resource::<FixedTime>().tick(), 1);
+        Ok(())
+    }
+
     #[test]
     fn escape_switches_sectors_plays_arrival_and_saves_progress() -> GameResult<()> {
         let temporary = tempfile::tempdir()?;

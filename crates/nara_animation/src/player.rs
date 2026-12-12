@@ -1,8 +1,8 @@
 use std::time::Duration;
 
 use nara_app::{
-    App, CoreStage, FixedTime, FixedUpdateSet, FrameCleanup, Plugin, PluginCategory,
-    PluginDeclaration, PluginError, PluginId, VirtualTime,
+    App, CoreStage, FixedTime, FixedUpdateSet, Plugin, PluginCategory, PluginDeclaration,
+    PluginError, PluginId, VirtualTime,
 };
 use nara_asset::{
     ASSET_PLUGIN_ID, AssetError, AssetLoadSet, AssetProductRef, AssetServer, AssetSlotRevision,
@@ -315,9 +315,9 @@ impl Plugin for AnimationPlugin {
         register_scene_dependency_kinds(app, AnimationSource::visit_asset_links)?;
         AnimationGraphAssetLoader::register(app)?
             .init_resource::<PropertyAppliers>()?
-            .init_resource::<Messages<PropertyAnimationEvent>>()?
-            .init_resource::<Messages<AnimationEvent>>()?
-            .init_resource::<Messages<AnimationStateEvent>>()?
+            .add_message::<PropertyAnimationEvent>()?
+            .add_message::<AnimationEvent>()?
+            .add_message::<AnimationStateEvent>()?
             .add_systems(
                 CoreStage::TaskUpdate,
                 hydrate_players
@@ -349,16 +349,7 @@ impl Plugin for AnimationPlugin {
                 (advance_virtual, graph::advance_virtual)
                     .chain()
                     .in_set(AnimationSet::Virtual),
-            )?
-            .add_systems(FrameCleanup, |world: &mut World| {
-                world
-                    .resource_mut::<Messages<PropertyAnimationEvent>>()
-                    .update();
-                world.resource_mut::<Messages<AnimationEvent>>().update();
-                world
-                    .resource_mut::<Messages<AnimationStateEvent>>()
-                    .update();
-            })?;
+            )?;
         Ok(())
     }
 }

@@ -80,17 +80,18 @@ pub mod prelude {
 }
 
 use nara_app::{App, Plugin, PluginCategory, PluginDeclaration, PluginError, PluginId};
+#[cfg(feature = "render")]
+use nara_app::{PluginGroup, PluginGroupBuilder};
 use nara_asset::{ASSET_PLUGIN_ID, AssetAppExt};
 #[cfg(feature = "render")]
 use nara_render_3d::{Gpu3dPass, RENDER_3D_PLUGIN_ID, RenderFeature3dStage};
 #[cfg(feature = "render")]
 use nara_render_core::{ViewDimension, gpu::RenderPassRegistry};
+use nara_scene::spatial::SPATIAL_3D_PLUGIN_ID;
 
 pub const WORLD_3D_SIMULATION_PLUGIN_ID: PluginId = PluginId::new("nara.world.3d.simulation");
 #[cfg(feature = "render")]
 pub const WORLD_3D_RENDER_PLUGIN_ID: PluginId = PluginId::new("nara.world.3d.render");
-#[cfg(feature = "render")]
-pub const WORLD_3D_PLUGIN_ID: PluginId = PluginId::new("nara.world.3d");
 
 /// Installs authored world data, interactor sampling, and optional 3D physics systems.
 #[derive(Clone, Copy, Debug, Default)]
@@ -100,29 +101,21 @@ impl Plugin for World3dSimulationPlugin {
     fn declaration() -> &'static PluginDeclaration {
         const DECLARATION: PluginDeclaration =
             PluginDeclaration::new(WORLD_3D_SIMULATION_PLUGIN_ID, PluginCategory::Runtime)
-                .requires_plugins(&[ASSET_PLUGIN_ID]);
+                .requires_plugins(&[ASSET_PLUGIN_ID, SPATIAL_3D_PLUGIN_ID]);
         &DECLARATION
     }
 
     fn build(&self, app: &mut App) -> Result<(), PluginError> {
-        #[cfg(feature = "render")]
-        if app.has_plugin(WORLD_3D_PLUGIN_ID) {
-            return Ok(());
+        app.register_asset_loader(Heightfield3dLoader)?;
+        authored::install(app)?;
+        interactors::install(app)?;
+        #[cfg(feature = "physics")]
+        {
+            collider::install(app)?;
+            buoyancy::install(app)?;
         }
-        install_simulation(app)
+        Ok(())
     }
-}
-
-fn install_simulation(app: &mut App) -> Result<(), PluginError> {
-    app.register_asset_loader(Heightfield3dLoader)?;
-    authored::install(app)?;
-    interactors::install(app)?;
-    #[cfg(feature = "physics")]
-    {
-        collider::install(app)?;
-        buoyancy::install(app)?;
-    }
-    Ok(())
 }
 
 /// Adds world drawing features to the stock 3D render pass.
@@ -140,35 +133,22 @@ impl Plugin for World3dRenderPlugin {
     }
 
     fn build(&self, app: &mut App) -> Result<(), PluginError> {
-        if app.has_plugin(WORLD_3D_PLUGIN_ID) {
-            return Ok(());
-        }
-        install_render(app)
+        install_render(app)?;
+        terrain::install_images(app)
     }
 }
 
-/// Installs world simulation and drawing in a single plugin.
+/// Installs world simulation and drawing as independently configurable plugins.
 #[cfg(feature = "render")]
 #[derive(Clone, Copy, Debug, Default)]
 pub struct World3dPlugin;
 
 #[cfg(feature = "render")]
-impl Plugin for World3dPlugin {
-    fn declaration() -> &'static PluginDeclaration {
-        const DECLARATION: PluginDeclaration =
-            PluginDeclaration::new(WORLD_3D_PLUGIN_ID, PluginCategory::Render)
-                .requires_plugins(&[RENDER_3D_PLUGIN_ID]);
-        &DECLARATION
-    }
-
-    fn build(&self, app: &mut App) -> Result<(), PluginError> {
-        if !app.has_plugin(WORLD_3D_SIMULATION_PLUGIN_ID) {
-            install_simulation(app)?;
-        }
-        if !app.has_plugin(WORLD_3D_RENDER_PLUGIN_ID) {
-            install_render(app)?;
-        }
-        Ok(())
+impl PluginGroup for World3dPlugin {
+    fn build(self) -> PluginGroupBuilder {
+        PluginGroupBuilder::new()
+            .add_default::<World3dSimulationPlugin>()
+            .add_default::<World3dRenderPlugin>()
     }
 }
 

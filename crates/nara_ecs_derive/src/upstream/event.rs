@@ -3,11 +3,11 @@
 // Licensed under MIT OR Apache-2.0; see ../../upstream/bevy-0.20.0/.
 
 use bevy_macro_utils::fq_std::{FQInto, FQSend, FQSync};
-use proc_macro2::TokenStream;
+use proc_macro2::{Span, TokenStream};
 use quote::quote;
 use syn::{
-    Data, DataStruct, DeriveInput, Fields, Index, Member, Path, Result, Token, Type, parse_quote,
-    spanned::Spanned,
+    Data, DataStruct, DeriveInput, Fields, Generics, Index, Lifetime, Member, Path, Result, Token,
+    Type, parse_quote, spanned::Spanned,
 };
 
 const EVENT: &str = "event";
@@ -48,11 +48,12 @@ pub(crate) fn derive_event(mut ast: DeriveInput, bevy_ecs_path: &Path) -> Result
     };
 
     let struct_name = &ast.ident;
+    let lifetime = trigger_lifetime(&ast.generics);
     let (impl_generics, type_generics, where_clause) = &ast.generics.split_for_impl();
 
     Ok(quote! {
         impl #impl_generics #bevy_ecs_path::event::Event for #struct_name #type_generics #where_clause {
-            type Trigger<'a> = #trigger;
+            type Trigger<#lifetime> = #trigger;
         }
     })
 }
@@ -116,6 +117,7 @@ pub(crate) fn derive_entity_event(
     let entity_field = get_event_target_field(&ast)?;
 
     let struct_name = &ast.ident;
+    let lifetime = trigger_lifetime(&ast.generics);
     let (impl_generics, type_generics, where_clause) = &ast.generics.split_for_impl();
 
     let trigger = if let Some(trigger) = trigger {
@@ -142,7 +144,7 @@ pub(crate) fn derive_entity_event(
 
     Ok(quote! {
         impl #impl_generics #bevy_ecs_path::event::Event for #struct_name #type_generics #where_clause {
-            type Trigger<'a> = #trigger;
+            type Trigger<#lifetime> = #trigger;
         }
 
         impl #impl_generics #bevy_ecs_path::event::EntityEvent for #struct_name #type_generics #where_clause {
@@ -155,8 +157,24 @@ pub(crate) fn derive_entity_event(
     })
 }
 
-/// Returns the field with the `#[event_target]` attribute, the only field if unnamed,
-/// or the field with the name "entity".
+fn trigger_lifetime(generics: &Generics) -> Lifetime {
+    // A custom trigger can refer to 'a when the event does not already bind that name.
+    let used = |name: &str| {
+        generics
+            .lifetimes()
+            .any(|param| param.lifetime.ident == name)
+    };
+    if !used("a") {
+        return Lifetime::new("'a", Span::call_site());
+    }
+    let mut name = String::from("__nara_event_trigger");
+    while used(&name) {
+        name.push('_');
+    }
+    Lifetime::new(&format!("'{name}"), Span::call_site())
+}
+
+/// Chooses the explicit target, with a default for named `entity` and newtype fields.
 fn get_event_target_field(ast: &DeriveInput) -> Result<Member> {
     let Data::Struct(DataStruct { fields, .. }) = &ast.data else {
         return Err(syn::Error::new(
@@ -164,35 +182,42 @@ fn get_event_target_field(ast: &DeriveInput) -> Result<Member> {
             "EntityEvent can only be derived for structs.",
         ));
     };
+    let mut target = None;
+    for (index, field) in fields.iter().enumerate() {
+        for attr in field
+            .attrs
+            .iter()
+            .filter(|attr| attr.path().is_ident(EVENT_TARGET))
+        {
+            if target.is_some() {
+                return Err(syn::Error::new(
+                    attr.span(),
+                    "duplicate #[event_target] attribute",
+                ));
+            }
+            target = Some(match &field.ident {
+                Some(ident) => Member::Named(ident.clone()),
+                None => Member::Unnamed(Index::from(index)),
+            });
+        }
+    }
+    if let Some(target) = target {
+        return Ok(target);
+    }
     match fields {
-        Fields::Named(fields) => fields.named.iter().find_map(|field| {
-            if field.ident.as_ref().is_some_and(|i| i == "entity") || field
-                .attrs
-                .iter()
-                .any(|attr| attr.path().is_ident(EVENT_TARGET)) {
-                    Some(Member::Named(field.ident.clone()?))
-                } else {
-                    None
-                }
-        }).ok_or(syn::Error::new(
-            fields.span(),
-            "EntityEvent derive expected a field name 'entity' or a field annotated with #[event_target]."
-        )),
+        Fields::Named(fields) => fields.named.iter()
+            .filter_map(|field| field.ident.as_ref())
+            .find(|&ident| ident == "entity")
+            .map(|ident| Member::Named(ident.clone()))
+            .ok_or_else(|| syn::Error::new(
+                fields.span(),
+                "EntityEvent derive expected a field named 'entity' or a field annotated with #[event_target]."
+            )),
         Fields::Unnamed(fields) if fields.unnamed.len() == 1 => Ok(Member::Unnamed(Index::from(0))),
-        Fields::Unnamed(fields) => fields.unnamed.iter().enumerate().find_map(|(index, field)| {
-                if field
-                    .attrs
-                    .iter()
-                    .any(|attr| attr.path().is_ident(EVENT_TARGET)) {
-                        Some(Member::Unnamed(Index::from(index)))
-                    } else {
-                        None
-                    }
-            })
-            .ok_or(syn::Error::new(
+        Fields::Unnamed(fields) => Err(syn::Error::new(
                 fields.span(),
                 "EntityEvent derive expected unnamed structs with one field or with a field annotated with #[event_target].",
-            )),
+        )),
         Fields::Unit => Err(syn::Error::new(
             fields.span(),
             "EntityEvent derive does not work on unit structs. Your type must have a field to store the `Entity` target, such as `Attack(Entity)` or `Attack { entity: Entity }`.",

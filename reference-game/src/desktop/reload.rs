@@ -323,6 +323,50 @@ mod tests {
     }
 
     #[test]
+    fn reload_rejects_a_tileset_that_invalidates_the_live_grid() -> Result<(), Box<dyn Error>> {
+        let temporary = staged_project()?;
+        let path = temporary.path().join("assets/relay-deck.tileset.ron");
+        let mut app = prepare_app(temporary.path(), None, Sector::Two)?;
+        app.update_with_delta(FixedTime::DEFAULT_TIMESTEP)?;
+        let world = app.world();
+        let instance = world.resource::<SceneManager>().main_instance().unwrap();
+        let reference = AssetProductRef::primary("0193f100-2222-7000-8000-000000000104".parse()?);
+        let handle = world
+            .resource::<AssetServer>()
+            .get_product_handle::<TileSetAsset>(reference)
+            .unwrap();
+        let tilesets = world.resource::<Assets<TileSetAsset>>();
+        let revision = tilesets.slot_revision(handle);
+        assert_eq!(tilesets.get(handle).unwrap().tiles.len(), 2);
+
+        let original = fs::read_to_string(&path)?;
+        let shorter = original.replace(
+            "tiles: [(), (solid: true, collision_group: 1)]",
+            "tiles: [()]",
+        );
+        assert_ne!(shorter, original);
+        fs::write(&path, shorter)?;
+        let mut cursor = MessageCursor::default();
+        drive_until(&mut app, |world| {
+            cursor
+                .read(world.resource::<Messages<SceneHotReloadEvent>>())
+                .any(|event| {
+                    matches!(event, SceneHotReloadEvent::Failed { instance: retained, message, .. }
+                    if *retained == instance && message.contains("selects tile 2"))
+                })
+        })?;
+        let world = app.world();
+        assert_eq!(
+            world.resource::<SceneManager>().main_instance(),
+            Some(instance)
+        );
+        let tilesets = world.resource::<Assets<TileSetAsset>>();
+        assert_eq!(tilesets.slot_revision(handle), revision);
+        assert_eq!(tilesets.get(handle).unwrap().tiles.len(), 2);
+        Ok(())
+    }
+
+    #[test]
     fn reload_keeps_play_edits_and_last_good_arena_until_a_valid_revision_arrives()
     -> Result<(), Box<dyn Error>> {
         let temporary = staged_project()?;
@@ -644,10 +688,13 @@ mod tests {
             .copied()
             .find(|&entity| world.get::<TilemapSource>(entity).is_some())
             .ok_or("missing tilemap source")?;
+        let map = world.entity(tilemap);
+        let source = map.get_ref::<TilemapSource>().unwrap();
+        let tilesets = world.resource::<Assets<TileSetAsset>>();
         assert!(
-            world
-                .get::<TilemapAsset>(tilemap)
-                .and_then(TilemapAsset::ready)
+            map.get::<TilemapAsset>()
+                .unwrap()
+                .ready(&source, tilesets)
                 .is_some()
         );
         assert_eq!(

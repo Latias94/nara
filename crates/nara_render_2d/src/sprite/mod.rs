@@ -8,7 +8,9 @@ use nara_asset::Handle;
 use nara_core::{Color, Vec2};
 use nara_ecs::Component;
 use nara_render_core::image::ImageAsset;
-use nara_scene::spatial::{GlobalTransform2d, Transform2d};
+#[cfg(feature = "sprite-render")]
+use nara_scene::spatial::GlobalTransform2d;
+use nara_scene::spatial::Transform2d;
 
 pub use crate::material::SpriteMaterial;
 
@@ -180,6 +182,7 @@ impl Sprite {
         -self.anchor.normalized * self.size
     }
 
+    #[cfg(feature = "sprite-render")]
     pub(crate) fn world_sort_y(&self, global: &GlobalTransform2d) -> f32 {
         self.y_sort_anchor
             .map_or(0.0, |anchor| global.transform_point(anchor).y)

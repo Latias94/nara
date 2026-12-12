@@ -5,8 +5,9 @@ use nara_core::Vec3;
 use nara_ecs::{
     Component,
     prelude::{Commands, Entity, Has, IntoScheduleConfigs, Or, Query, With},
+    resource_exists,
 };
-use nara_physics3d::{Collider3d, Physics3dSet, RigidBody3d};
+use nara_physics3d::{Collider3d, Physics3dSet, PhysicsWorld3d, RigidBody3d};
 
 use crate::{Heightfield3dAsset, Terrain3d};
 
@@ -38,7 +39,8 @@ pub(crate) fn install(app: &mut App) -> Result<(), PluginError> {
         CoreStage::FixedUpdate,
         sync_terrain_colliders
             .in_set(FixedUpdateSet::Simulate)
-            .before(Physics3dSet::Step),
+            .before(Physics3dSet::Step)
+            .run_if(resource_exists::<PhysicsWorld3d>),
     )?;
     Ok(())
 }

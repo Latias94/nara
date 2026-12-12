@@ -1,22 +1,84 @@
 #![cfg(feature = "physics")]
 
+use std::{num::NonZeroU32, sync::Arc};
+
 use nara_app::{App, FixedTime, PluginCategory};
-use nara_asset::AssetPlugin;
+use nara_asset::{AssetPlugin, AssetProductRef, AssetServer, Assets};
 use nara_core::{Vec2, Vec3};
 use nara_physics3d::{
     Collider3d, MassProperties3d, Physics3dPlugin, PhysicsWorld3d, RigidBody3d, Velocity3d,
 };
-use nara_scene::spatial::Transform3d;
+use nara_scene::spatial::{Spatial3dPlugin, Transform3d};
 use nara_world_3d::{
-    Heightfield3dAsset, Terrain3d, TerrainCollider3d, Water3d, WaterFloater3d,
+    Heightfield3dAsset, Terrain3d, Terrain3dSource, TerrainCollider3d, Water3d, WaterFloater3d,
     World3dSimulationPlugin,
 };
 
+fn app() -> App {
+    let mut app = App::new();
+    app.add_plugins((
+        AssetPlugin,
+        Spatial3dPlugin,
+        Physics3dPlugin,
+        World3dSimulationPlugin,
+    ))
+    .unwrap();
+    app
+}
+
+#[test]
+fn preloaded_heightfields_build_colliders_in_the_first_exact_tick() {
+    for batch in [false, true] {
+        let mut app = app();
+        let world = app.world_mut().unwrap();
+        let heightfield =
+            AssetProductRef::primary("0193f990-1111-7000-8000-000000000001".parse().unwrap());
+        let handle = world
+            .resource_mut::<AssetServer>()
+            .reserve_product::<Heightfield3dAsset>(heightfield)
+            .unwrap();
+        world.resource_mut::<Assets<Heightfield3dAsset>>().insert(
+            handle,
+            Heightfield3dAsset::flat(3, 3, Vec2::splat(8.0), 2.0).unwrap(),
+        );
+        let entity = world
+            .spawn((
+                Terrain3dSource {
+                    heightfield: Some(heightfield),
+                    ..Default::default()
+                },
+                TerrainCollider3d,
+            ))
+            .id();
+        assert!(world.get::<Terrain3d>(entity).is_none());
+        if batch {
+            app.step_fixed_batch(FixedTime::DEFAULT_TIMESTEP, NonZeroU32::new(2).unwrap())
+                .unwrap();
+        } else {
+            app.step_fixed(FixedTime::DEFAULT_TIMESTEP).unwrap();
+        }
+        let world = app.world();
+        let terrain = world.get::<Terrain3d>(entity).unwrap();
+        assert_eq!(terrain.heightfield.sample_height(0.0, 0.0), Some(2.0));
+        assert!(
+            world
+                .resource::<PhysicsWorld3d>()
+                .colliders()
+                .any(|collider| {
+                    collider.entity == entity
+                        && matches!(collider.shape, Collider3d::Heightfield { .. })
+                })
+        );
+        let previous = Arc::downgrade(&terrain.heightfield);
+        assert!(app.world_mut().unwrap().despawn(entity));
+        app.step_fixed(FixedTime::DEFAULT_TIMESTEP).unwrap();
+        assert!(previous.upgrade().is_none());
+    }
+}
+
 #[test]
 fn terrain_collision_and_hydrostatic_buoyancy_share_headless_fixed_steps() {
-    let mut app = App::new();
-    app.add_plugins((AssetPlugin, Physics3dPlugin, World3dSimulationPlugin))
-        .unwrap();
+    let mut app = app();
     assert!(
         app.installed_plugins()
             .all(|plugin| plugin.category != PluginCategory::Render)

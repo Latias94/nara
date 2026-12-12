@@ -10,9 +10,9 @@ error[E0277]: the trait bound `HashMap<std::string::String, i64>: SchemaValue` i
              BTreeSet<bool>
              BTreeSet<i32>
              BTreeSet<i64>
-             BTreeSet<nara_core::identity::AssetId>
              BTreeSet<nara_core::identity::EntityUuid>
-             BTreeSet<std::string::String>
+             BTreeSet<nara_core::source::identity::AssetId>
+             BTreeSet<nara_core::source::product_identity::AssetProductRef>
            and $N others
 
 error[E0277]: the trait bound `HashMap<std::string::String, i64>: SchemaValue` is not satisfied
@@ -27,9 +27,9 @@ error[E0277]: the trait bound `HashMap<std::string::String, i64>: SchemaValue` i
              BTreeSet<bool>
              BTreeSet<i32>
              BTreeSet<i64>
-             BTreeSet<nara_core::identity::AssetId>
              BTreeSet<nara_core::identity::EntityUuid>
-             BTreeSet<std::string::String>
+             BTreeSet<nara_core::source::identity::AssetId>
+             BTreeSet<nara_core::source::product_identity::AssetProductRef>
            and $N others
 note: required by a bound in `nara_reflect::__macro_support::decode_persistent_field`
   --> src/authoring.rs
@@ -52,9 +52,9 @@ error[E0277]: the trait bound `HashMap<std::string::String, i64>: SchemaValue` i
             BTreeSet<bool>
             BTreeSet<i32>
             BTreeSet<i64>
-            BTreeSet<nara_core::identity::AssetId>
             BTreeSet<nara_core::identity::EntityUuid>
-            BTreeSet<std::string::String>
+            BTreeSet<nara_core::source::identity::AssetId>
+            BTreeSet<nara_core::source::product_identity::AssetProductRef>
           and $N others
 note: required by a bound in `nara_reflect::__macro_support::encode_persistent_field`
  --> src/authoring.rs
@@ -78,9 +78,9 @@ error[E0277]: the trait bound `HashMap<std::string::String, i64>: SchemaValue` i
             BTreeSet<bool>
             BTreeSet<i32>
             BTreeSet<i64>
-            BTreeSet<nara_core::identity::AssetId>
             BTreeSet<nara_core::identity::EntityUuid>
-            BTreeSet<std::string::String>
+            BTreeSet<nara_core::source::identity::AssetId>
+            BTreeSet<nara_core::source::product_identity::AssetProductRef>
           and $N others
 note: required by a bound in `nara_reflect::__macro_support::read_persistent_field`
  --> src/authoring.rs
@@ -101,9 +101,9 @@ error[E0277]: the trait bound `HashMap<std::string::String, i64>: SchemaValue` i
             BTreeSet<bool>
             BTreeSet<i32>
             BTreeSet<i64>
-            BTreeSet<nara_core::identity::AssetId>
             BTreeSet<nara_core::identity::EntityUuid>
-            BTreeSet<std::string::String>
+            BTreeSet<nara_core::source::identity::AssetId>
+            BTreeSet<nara_core::source::product_identity::AssetProductRef>
           and $N others
 note: required by a bound in `nara_reflect::__macro_support::update_schema_field`
  --> src/authoring.rs
@@ -124,9 +124,9 @@ error[E0277]: the trait bound `HashMap<std::string::String, i64>: SchemaValue` i
             BTreeSet<bool>
             BTreeSet<i32>
             BTreeSet<i64>
-            BTreeSet<nara_core::identity::AssetId>
             BTreeSet<nara_core::identity::EntityUuid>
-            BTreeSet<std::string::String>
+            BTreeSet<nara_core::source::identity::AssetId>
+            BTreeSet<nara_core::source::product_identity::AssetProductRef>
           and $N others
 note: required by a bound in `nara_reflect::Schema::prepare_native_field`
  --> src/authoring.rs

@@ -9,7 +9,10 @@ use nara_ecs::{Commands, Component, Entity, EntityEvent, Messages, World};
 
 use crate::{
     cooked::{CookedPrefab, SkippedComponent, UnknownComponentPolicy},
-    runtime::{PrefabAsset, dependency_validation::validate_resident_dependencies},
+    runtime::{
+        PrefabAsset,
+        dependency_validation::{optional_products, validate_resident_dependencies},
+    },
     spatial::{Transform2d, Transform3d},
 };
 
@@ -180,6 +183,7 @@ fn instantiate_prefab_asset(
         include_published_root,
         options.skip_unregistered_dependencies,
         pin,
+        optional_products(world, &prepared),
     )?;
     dependencies.advance(world, None)?;
     dependencies.validate_ready(world)?;

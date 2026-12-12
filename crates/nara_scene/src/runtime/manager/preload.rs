@@ -367,6 +367,7 @@ impl PendingScene {
                 self.root_pin
                     .take()
                     .expect("scene request owns a root lease"),
+                crate::runtime::dependency_validation::optional_scene_products(world, &asset)?,
             )?;
             self.prepared = Some((asset, dependencies));
         }

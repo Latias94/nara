@@ -1,12 +1,18 @@
-#![cfg(all(feature = "scene-cook", feature = "physics-2d"))]
+#![cfg(all(
+    feature = "scene-cooked",
+    feature = "physics-2d",
+    not(target_family = "wasm")
+))]
 
 #[cfg(feature = "runtime-2d")]
 use std::sync::{
     Arc,
     atomic::{AtomicUsize, Ordering},
 };
+#[cfg(any(feature = "runtime-2d", feature = "scene-cook"))]
 use std::time::{Duration, Instant};
 
+#[cfg(any(feature = "runtime-2d", feature = "scene-cook"))]
 use nara::{
     asset::source::{MemoryAssetSource, asset_id_path},
     prelude::*,
@@ -18,8 +24,11 @@ use nara::{
         RuntimeAssetMode, image::SamplerDescriptor,
     },
     physics2d::{CompoundCollider2d, TilemapColliders2d},
-    reflect::ComponentSchemaCatalog,
     render2d::tilemap::TileChunkCoord,
+};
+#[cfg(all(feature = "runtime-2d", feature = "scene-cook"))]
+use nara::{
+    reflect::ComponentSchemaCatalog,
     scene::{
         authoring::{SceneDocument, SceneEntity},
         cook::cook_flattened_scene,
@@ -27,7 +36,7 @@ use nara::{
 };
 
 #[cfg(all(
-    feature = "asset-cooked",
+    feature = "scene-cook",
     feature = "presentation-2d",
     feature = "render-wgpu",
     not(target_family = "wasm"),
@@ -35,7 +44,11 @@ use nara::{
 #[path = "scene_physics/gpu.rs"]
 mod gpu;
 
-#[cfg(feature = "runtime-2d")]
+#[cfg(not(feature = "runtime-2d"))]
+#[path = "scene_physics/headless.rs"]
+mod headless;
+
+#[cfg(all(feature = "runtime-2d", feature = "scene-cook"))]
 #[test]
 fn cooked_tiles_rebuild_only_dirty_render_chunks_and_generate_merged_colliders() {
     let scene_id = "0193f100-2222-7000-8000-000000000031".parse().unwrap();
@@ -329,6 +342,7 @@ fn tilemap_recovers_an_evicted_image_and_tileset_on_the_same_mount() {
     assert_eq!(map.sort_key, 42);
 }
 
+#[cfg(feature = "scene-cook")]
 #[test]
 fn switching_scenes_retires_dynamic_bodies_and_keeps_new_roots_physical() {
     let first: AssetId = "0193f100-2222-7000-8000-000000000031".parse().unwrap();
@@ -394,6 +408,7 @@ fn switching_scenes_retires_dynamic_bodies_and_keeps_new_roots_physical() {
     assert_eq!(app.world().resource::<Assets<SceneAsset>>().len(), 2);
 }
 
+#[cfg(feature = "scene-cook")]
 fn add_body(app: &mut App, instance: SceneInstanceId) -> Entity {
     let world = app.world_mut().unwrap();
     let body = *world
@@ -411,6 +426,7 @@ fn add_body(app: &mut App, instance: SceneInstanceId) -> Entity {
     body
 }
 
+#[cfg(feature = "scene-cook")]
 fn assert_physics(app: &App, body: Entity) {
     let world = app.world();
     let physics = world.resource::<PhysicsWorld2d>();

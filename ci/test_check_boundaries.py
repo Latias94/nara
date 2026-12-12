@@ -71,6 +71,20 @@ class FretAuthoringTests(unittest.TestCase):
 
 
 class CoreDependencyTests(unittest.TestCase):
+    def test_headless_physics_profiles_require_their_simulation_packages(self):
+        profiles = (
+            (check_boundaries.check_headless_physics_2d, {"nara_physics2d"}),
+            (check_boundaries.check_headless_3d_simulation,
+             {"nara_physics3d", "nara_gameplay_3d", "nara_world_3d"}),
+        )
+        for check, required in profiles:
+            for missing in sorted(required):
+                with self.subTest(missing=missing):
+                    graph = {"nara", "nara_core"} | (required - {missing})
+                    with patch.object(check_boundaries, "packages", return_value=graph):
+                        with self.assertRaisesRegex(SystemExit, rf"is missing required packages: {missing}$"):
+                            check()
+
     def test_rejects_shipping_dependencies_in_every_profile(self):
         for profile in ("headless", "2d", "3d", "full-2d", "full-3d"):
             for forbidden in ("tempfile", "nara_dev_protocol"):

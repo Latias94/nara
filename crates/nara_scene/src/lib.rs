@@ -11,8 +11,6 @@ pub mod cooked;
 use nara_scene_data::prefab_identity;
 #[cfg(feature = "runtime")]
 mod runtime;
-#[cfg(feature = "runtime")]
-pub use components::TilemapAsset;
 #[cfg(any(feature = "authoring", feature = "cooked"))]
 pub use components::{
     Spline2d, Spline3d, SplineCurve2d, SplineCurve3d, SplineKind, SplineKnot2d, SplineKnot3d,
@@ -40,6 +38,8 @@ pub use spatial::{
 
 pub use nara_scene_data::{DespawnAfter, Easing, Name, SpatialDiscontinuity, Tags};
 #[cfg(feature = "runtime")]
+pub use runtime::tilemap::{ResolveTilemapAssets, TilemapAsset, install_tilemap_resolution};
+#[cfg(feature = "runtime")]
 pub use runtime::{
     LiveEntityAddress, PrefabAsset, PrefabAssetLoader, PrefabCommandsExt, PrefabInstantiateOptions,
     PrefabMember, PrefabOrigin, PrefabParentUnloadPolicy, PrefabReady, PrefabSpawnOutcome,
@@ -50,7 +50,8 @@ pub use runtime::{
     SceneTransitionEvent, SceneTransitionKind, SceneTransitionPhase, SceneTransitionRequest,
     SceneUpdateSet, bridge, instantiate_prefab_asset_sync, instantiate_prefab_sync,
     instantiate_scene_asset_sync, instantiate_scene_sync, load_scene_path,
-    register_scene_dependency_kinds, register_scene_dependency_validator, switch_scene_asset_sync,
+    register_optional_scene_dependencies, register_scene_dependency_kinds,
+    register_scene_dependency_validator, switch_scene_asset_sync,
     switch_scene_asset_sync_with_options, switch_scene_path, switch_scene_path_sync,
     switch_scene_sync,
 };

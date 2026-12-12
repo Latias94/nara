@@ -79,6 +79,28 @@ fn schemas() -> ComponentSchemaCatalog {
 }
 
 #[test]
+fn registering_scene_messages_twice_ages_them_once_per_frame() {
+    let first = FIRST.parse().unwrap();
+    let mut app = app(pack(false));
+    app.add_message::<SceneEvent>().unwrap();
+    let instance = switch_scene_sync(app.world_mut().unwrap(), first).unwrap();
+    let mut cursor = app.world().resource::<Messages<SceneEvent>>().get_cursor();
+    app.update_with_delta(Duration::ZERO).unwrap();
+    assert_eq!(
+        cursor
+            .read(app.world().resource::<Messages<SceneEvent>>())
+            .cloned()
+            .collect::<Vec<_>>(),
+        [SceneEvent::Ready {
+            instance,
+            scene_id: first
+        }]
+    );
+    app.update_with_delta(Duration::ZERO).unwrap();
+    assert!(app.world().resource::<Messages<SceneEvent>>().is_empty());
+}
+
+#[test]
 fn headless_scene_uses_registered_dependency_validation() {
     let reference = IMAGE.parse().unwrap();
     let mut document = document(2, None);

@@ -4,18 +4,93 @@ use std::{
 };
 
 use nara_app::diagnostics::emit_diagnostic_to_tracing;
+use nara_app::{App, CoreStage, PluginError};
 use nara_asset::image::{
     ImageAsset, ImageAssetCreateError, ImageColorSpace, ImageContentHash, ImageExtent, ImageFormat,
     ImageMip,
 };
+use nara_asset::{AssetProductRef, AssetServer, NpakEntryKind};
 use nara_core::{Color, Diagnostic, DiagnosticSeverity};
-use nara_ecs::World;
+use nara_ecs::{IntoScheduleConfigs, Local, World};
 use nara_render_3d::RenderFeature3dPrepare;
 use nara_render_core::gpu::WgpuRenderError;
 use nara_render_data::resolve_image_product;
 
-use super::{TerrainLayer3d, layer_texture_refs};
-use crate::gpu::{sampler_layout, texture_layout};
+use super::{Terrain3d, Terrain3dSource, TerrainLayer3d, layer_texture_refs};
+use crate::{
+    authored::{self, ProductRequest},
+    gpu::{sampler_layout, texture_layout},
+};
+
+pub(crate) fn install_images(app: &mut App) -> Result<(), PluginError> {
+    nara_scene::register_scene_dependency_validator(
+        app,
+        |world, entity, source: &Terrain3dSource| {
+            for (index, layer) in source.layers.iter().enumerate() {
+                let fields = [
+                    "base_color_texture",
+                    "normal_texture",
+                    "roughness_ao_texture",
+                ];
+                for (field, reference) in fields.into_iter().zip(layer_texture_refs(layer)) {
+                    if reference.is_some() {
+                        authored::validate_link::<ImageAsset>(
+                            world,
+                            entity,
+                            &format!("nara.Terrain3dSource.layers[{index}].{field}"),
+                            reference,
+                            NpakEntryKind::Image,
+                        )?;
+                    }
+                }
+            }
+            Ok(())
+        },
+    )?;
+    app.add_systems(
+        CoreStage::TaskUpdate,
+        request_images.after(authored::hydrate),
+    )?;
+    Ok(())
+}
+
+#[derive(Default)]
+struct ImageRequests {
+    used: HashSet<AssetProductRef>,
+    missing: HashMap<AssetProductRef, Option<ProductRequest>>,
+}
+
+fn request_images(world: &mut World, mut requests: Local<ImageRequests>) {
+    if !world
+        .resource::<AssetServer>()
+        .loader_registry()
+        .contains::<ImageAsset>()
+    {
+        return;
+    }
+    let ImageRequests { used, missing } = &mut *requests;
+    used.clear();
+    used.extend(
+        world
+            .query::<&Terrain3d>()
+            .iter(world)
+            .flat_map(|terrain| terrain.layers.iter())
+            .flat_map(layer_texture_refs)
+            .flatten(),
+    );
+    missing.retain(|reference, _| used.contains(reference));
+    for &reference in &*used {
+        if resolve_image_product(world, reference).is_some() {
+            missing.remove(&reference);
+        } else {
+            authored::request_product::<ImageAsset>(
+                world,
+                reference,
+                missing.entry(reference).or_default(),
+            );
+        }
+    }
+}
 
 const MAX_LAYER_EDGE: u32 = 1024;
 

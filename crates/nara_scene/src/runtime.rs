@@ -4,22 +4,21 @@ mod dependency_validation;
 mod hot_reload;
 mod manager;
 mod prefab_asset;
+pub(crate) mod tilemap;
 
 use std::{
     collections::{BTreeMap, BTreeSet, btree_map::Entry},
     sync::{Arc, OnceLock, RwLock},
 };
 
-use nara_app::{
-    App, CoreStage, FrameCleanup, Plugin, PluginCategory, PluginDeclaration, PluginError, PluginId,
-};
+use nara_app::{App, CoreStage, Plugin, PluginCategory, PluginDeclaration, PluginError, PluginId};
 use nara_asset::{
     ASSET_PLUGIN_ID, AssetAppExt, AssetDependencyEdge, AssetDependencyKind, AssetError,
     AssetLoadContext, AssetLoadSet, AssetLoader, AssetProductRef, NpakEntryKind, RuntimeAssetMode,
     RuntimeAssetSource,
 };
 use nara_core::AssetId;
-use nara_ecs::{Component, IntoScheduleConfigs, Messages, ResMut, Resource, SystemSet};
+use nara_ecs::{Component, IntoScheduleConfigs, Resource, SystemSet};
 use nara_reflect::{COMPONENT_REGISTRY_PLUGIN_ID, RegisterSchema, Schema, SchemaPropertyOps};
 use thiserror::Error;
 
@@ -31,7 +30,8 @@ use crate::{
 use crate::cooked::UnknownComponentPolicy;
 use dependency_validation::SharedDependencyKinds;
 pub use dependency_validation::{
-    SceneDependencyKinds, register_scene_dependency_kinds, register_scene_dependency_validator,
+    SceneDependencyKinds, register_optional_scene_dependencies, register_scene_dependency_kinds,
+    register_scene_dependency_validator,
 };
 #[cfg(all(feature = "hot-reload", any(unix, windows)))]
 pub use hot_reload::{SceneHotReloadEvent, SceneHotReloadPlugin};
@@ -543,21 +543,14 @@ impl Plugin for ScenePlugin {
             .resource::<SceneManager>()
             .transition_controller();
         app.insert_resource(transitions)?
-            .init_resource::<Messages<SceneEvent>>()?
-            .init_resource::<Messages<SceneTransitionEvent>>()?
+            .add_message::<SceneEvent>()?
+            .add_message::<SceneTransitionEvent>()?
             .add_systems(
                 CoreStage::TaskUpdate,
                 (manager::refresh_scene_leases, manager::update_scenes)
                     .chain()
                     .in_set(SceneUpdateSet)
                     .after(AssetLoadSet::Publish),
-            )?
-            .add_systems(
-                FrameCleanup,
-                (
-                    |mut messages: ResMut<Messages<SceneEvent>>| messages.update(),
-                    |mut messages: ResMut<Messages<SceneTransitionEvent>>| messages.update(),
-                ),
             )?;
         Ok(())
     }

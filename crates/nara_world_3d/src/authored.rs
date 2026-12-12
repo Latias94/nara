@@ -1,52 +1,53 @@
-//! Resolves heightfield products and requests images referenced by terrain layers.
+//! Resolves heightfield products for terrain and foliage.
 use crate::{
     FoliageField3d, FoliageField3dSource, Heightfield3dAsset, Terrain3d, Terrain3dSource,
     terrain::layer_texture_refs,
 };
-use nara_app::{App, CoreStage, PluginError};
+use nara_app::{App, CoreStage, FixedUpdateSet, PluginError};
 use nara_asset::{
     Asset, AssetLoadSet, AssetProductRef, AssetServer, AssetStates, AssetVersion, Assets,
     LoadState, NpakEntryKind, RuntimeAssetSource, image::ImageAsset,
 };
 use nara_core::EntityUuid;
 use nara_ecs::{
-    Component, Entity, IntoScheduleConfigs, Local, Ref, With, Without, World,
-    bevy_ecs::change_detection::DetectChanges,
+    Component, DetectChanges, Entity, IntoScheduleConfigs, Ref, Resource, With, Without, World,
+    bevy_ecs::change_detection::Tick,
 };
-use nara_render_data::resolve_image_product;
-use nara_scene::{SceneUpdateSet, register_scene_dependency_validator};
-use std::{
-    collections::{HashMap, HashSet},
-    marker::PhantomData,
-    sync::Arc,
+use nara_scene::{
+    SceneUpdateSet, register_optional_scene_dependencies, register_scene_dependency_validator,
 };
+use std::{collections::HashMap, marker::PhantomData, sync::Arc};
 
 #[derive(Component)]
 struct Hydrated<S: Component, T: Component> {
     generation: u64,
+    source_revision: Tick,
     components: PhantomData<(S, T)>,
 }
 
 #[derive(Default)]
 struct HeightfieldEntry {
-    used: bool,
+    used_by_terrain: bool,
+    used_by_foliage: bool,
     asset: Option<Arc<Heightfield3dAsset>>,
     requested: Option<ProductRequest>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-struct ProductRequest {
+pub(crate) struct ProductRequest {
     mount: u64,
     version: AssetVersion,
     resuming: bool,
 }
 
-type Heightfields = HashMap<AssetProductRef, HeightfieldEntry>;
+#[derive(Default, Resource)]
+struct Heightfields(HashMap<AssetProductRef, HeightfieldEntry>);
 
-#[derive(Default)]
-struct TerrainImageRequests {
-    used: HashSet<AssetProductRef>,
-    missing: HashMap<AssetProductRef, Option<ProductRequest>>,
+impl Heightfields {
+    fn prune_unused(&mut self) {
+        self.0
+            .retain(|_, entry| std::mem::take(&mut entry.used_by_terrain) || entry.used_by_foliage);
+    }
 }
 
 pub(crate) fn install(app: &mut App) -> Result<(), PluginError> {
@@ -57,26 +58,7 @@ pub(crate) fn install(app: &mut App) -> Result<(), PluginError> {
             "nara.Terrain3dSource.heightfield",
             source.heightfield,
             NpakEntryKind::Heightfield,
-        )?;
-        for (index, layer) in source.layers.iter().enumerate() {
-            let fields = [
-                "base_color_texture",
-                "normal_texture",
-                "roughness_ao_texture",
-            ];
-            for (field, reference) in fields.into_iter().zip(layer_texture_refs(layer)) {
-                if let Some(reference) = reference {
-                    validate_link::<ImageAsset>(
-                        world,
-                        entity,
-                        &format!("nara.Terrain3dSource.layers[{index}].{field}"),
-                        Some(reference),
-                        NpakEntryKind::Image,
-                    )?;
-                }
-            }
-        }
-        Ok(())
+        )
     })?;
     register_scene_dependency_validator(app, |world, entity, source: &FoliageField3dSource| {
         validate_link::<Heightfield3dAsset>(
@@ -87,14 +69,31 @@ pub(crate) fn install(app: &mut App) -> Result<(), PluginError> {
             NpakEntryKind::Heightfield,
         )
     })?;
-    app.add_systems(
-        CoreStage::TaskUpdate,
-        hydrate.after(AssetLoadSet::Publish).after(SceneUpdateSet),
+    register_optional_scene_dependencies::<Terrain3dSource, ImageAsset>(
+        app,
+        NpakEntryKind::Image,
+        |source, visit| {
+            source
+                .layers
+                .iter()
+                .flat_map(layer_texture_refs)
+                .flatten()
+                .for_each(visit)
+        },
     )?;
+    app.init_resource::<Heightfields>()?
+        .add_systems(
+            CoreStage::TaskUpdate,
+            hydrate.after(AssetLoadSet::Publish).after(SceneUpdateSet),
+        )?
+        .add_systems(
+            CoreStage::FixedUpdate,
+            hydrate_resident_terrains.in_set(FixedUpdateSet::Prepare),
+        )?;
     Ok(())
 }
 
-fn validate_link<T: Asset>(
+pub(crate) fn validate_link<T: Asset>(
     world: &World,
     entity: EntityUuid,
     field: &str,
@@ -110,37 +109,51 @@ fn validate_link<T: Asset>(
     Ok(())
 }
 
-fn hydrate(
-    world: &mut World,
-    mut heightfields: Local<Heightfields>,
-    mut images: Local<TerrainImageRequests>,
-) {
-    for entry in heightfields.values_mut() {
-        entry.used = false;
-    }
+pub(crate) fn hydrate(world: &mut World) {
+    world.resource_scope(|world, mut heightfields: nara_ecs::Mut<Heightfields>| {
+        for entry in heightfields.0.values_mut() {
+            entry.used_by_foliage = false;
+        }
+        hydrate_terrains(world, &mut heightfields, true);
+        hydrate_source(
+            world,
+            &mut heightfields,
+            true,
+            |entry| entry.used_by_foliage = true,
+            |source: &FoliageField3dSource| source.heightfield,
+            |asset, source, previous: Option<&FoliageField3d>| {
+                let mut field = FoliageField3d::from_source(asset, source);
+                field.terrain = previous.and_then(|field| field.terrain);
+                field
+            },
+        );
+        heightfields.prune_unused();
+    });
+}
+
+fn hydrate_resident_terrains(world: &mut World) {
+    world.resource_scope(|world, mut heightfields: nara_ecs::Mut<Heightfields>| {
+        hydrate_terrains(world, &mut heightfields, false);
+        heightfields.prune_unused();
+    });
+}
+
+fn hydrate_terrains(world: &mut World, heightfields: &mut Heightfields, request_missing: bool) {
     hydrate_source(
         world,
-        &mut heightfields,
+        heightfields,
+        request_missing,
+        |entry| entry.used_by_terrain = true,
         |source: &Terrain3dSource| source.validate().ok().and(source.heightfield),
         |asset, source, _| Terrain3d::from_source(asset, source),
     );
-    hydrate_source(
-        world,
-        &mut heightfields,
-        |source: &FoliageField3dSource| source.heightfield,
-        |asset, source, previous: Option<&FoliageField3d>| {
-            let mut field = FoliageField3d::from_source(asset, source);
-            field.terrain = previous.and_then(|field| field.terrain);
-            field
-        },
-    );
-    heightfields.retain(|_, entry| entry.used);
-    images.request_missing(world);
 }
 
 fn hydrate_source<S: Component, T: Component>(
     world: &mut World,
     heightfields: &mut Heightfields,
+    request_missing: bool,
+    mark_used: fn(&mut HeightfieldEntry),
     reference: impl Fn(&S) -> Option<AssetProductRef>,
     construct: impl Fn(Arc<Heightfield3dAsset>, &S, Option<&T>) -> T,
 ) {
@@ -154,14 +167,17 @@ fn hydrate_source<S: Component, T: Component>(
     let sources: Vec<_> = world
         .query::<(Entity, Ref<S>)>()
         .iter(world)
-        .map(|(entity, source)| (entity, reference(&source), source.is_changed()))
+        .map(|(entity, source)| (entity, reference(&source), source.last_changed()))
         .collect();
-    for (entity, reference, changed) in sources {
+    for (entity, reference, source_revision) in sources {
         let asset = reference.and_then(|reference| {
-            heightfields
-                .entry(reference)
-                .or_default()
-                .resolve(world, reference)
+            let entry = heightfields.0.entry(reference).or_default();
+            mark_used(entry);
+            let asset = entry.resident(world, reference);
+            if asset.is_none() && request_missing {
+                request_product::<Heightfield3dAsset>(world, reference, &mut entry.requested);
+            }
+            asset
         });
         let Some(asset) = asset else {
             if world.get::<Hydrated<S, T>>(entity).is_some() {
@@ -170,11 +186,10 @@ fn hydrate_source<S: Component, T: Component>(
             continue;
         };
         let generation = asset.generation();
-        if !changed
-            && world.get::<T>(entity).is_some()
-            && world
-                .get::<Hydrated<S, T>>(entity)
-                .is_some_and(|current| current.generation == generation)
+        if world.get::<T>(entity).is_some()
+            && world.get::<Hydrated<S, T>>(entity).is_some_and(|current| {
+                current.generation == generation && current.source_revision == source_revision
+            })
         {
             continue;
         }
@@ -184,6 +199,7 @@ fn hydrate_source<S: Component, T: Component>(
                 value,
                 Hydrated::<S, T> {
                     generation,
+                    source_revision,
                     components: PhantomData,
                 },
             ));
@@ -192,14 +208,11 @@ fn hydrate_source<S: Component, T: Component>(
 }
 
 impl HeightfieldEntry {
-    fn resolve(
+    fn resident(
         &mut self,
         world: &mut World,
         reference: AssetProductRef,
     ) -> Option<Arc<Heightfield3dAsset>> {
-        if std::mem::replace(&mut self.used, true) {
-            return self.asset.clone();
-        }
         let handle = world
             .resource::<AssetServer>()
             .get_product_handle::<Heightfield3dAsset>(reference);
@@ -217,46 +230,11 @@ impl HeightfieldEntry {
         }
 
         self.asset = None;
-        request_product::<Heightfield3dAsset>(world, reference, &mut self.requested);
         None
     }
 }
 
-impl TerrainImageRequests {
-    fn request_missing(&mut self, world: &mut World) {
-        if !world
-            .resource::<AssetServer>()
-            .loader_registry()
-            .contains::<ImageAsset>()
-        {
-            return;
-        }
-        self.used.clear();
-        self.used.extend(
-            world
-                .query::<&Terrain3d>()
-                .iter(world)
-                .flat_map(|terrain| terrain.layers.iter())
-                .flat_map(layer_texture_refs)
-                .flatten(),
-        );
-        self.missing
-            .retain(|reference, _| self.used.contains(reference));
-        for &reference in &self.used {
-            if resolve_image_product(world, reference).is_some() {
-                self.missing.remove(&reference);
-            } else {
-                request_product::<ImageAsset>(
-                    world,
-                    reference,
-                    self.missing.entry(reference).or_default(),
-                );
-            }
-        }
-    }
-}
-
-fn request_product<T: Asset>(
+pub(crate) fn request_product<T: Asset>(
     world: &mut World,
     reference: AssetProductRef,
     requested: &mut Option<ProductRequest>,

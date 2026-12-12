@@ -11,6 +11,8 @@ use crate::Heightfield3dAsset;
 mod feature;
 #[cfg(feature = "render")]
 mod textures;
+#[cfg(feature = "render")]
+pub(crate) use textures::install_images;
 
 #[cfg(feature = "render")]
 pub use feature::TerrainFeature3d;

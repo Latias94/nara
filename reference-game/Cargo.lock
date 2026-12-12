@@ -2285,7 +2285,6 @@ dependencies = [
  "nara_audio",
  "nara_content",
  "nara_core",
- "nara_dev_protocol",
  "nara_ecs",
  "nara_gameplay_3d",
  "nara_input",

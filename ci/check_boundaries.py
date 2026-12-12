@@ -35,11 +35,14 @@ def packages(*arguments, edges="normal,build"):
     return {line.split()[0] for line in tree.splitlines() if line.strip()}
 
 
-def check_dependencies(package, forbidden, *features, edges="normal,build"):
+def check_dependencies(package, forbidden, *features, edges="normal,build", required=()):
     graph = packages("-p", package, *features, edges=edges) - {package}
     unexpected = sorted(name for name in graph if forbidden.match(name))
     if unexpected:
         raise SystemExit(f"{package} {' '.join(features)} includes forbidden packages: {', '.join(unexpected)}")
+    missing = sorted(set(required) - graph)
+    if missing:
+        raise SystemExit(f"{package} {' '.join(features)} is missing required packages: {', '.join(missing)}")
 
 
 DEV_PROFILES = ("dev-2d", "dev-3d")
@@ -151,6 +154,7 @@ def check_headless_physics_2d():
     check_dependencies(
         "nara", re.compile(r"^(?:wgpu|winit|nara_render_2d|nara_window|nara_input)$"),
         "--no-default-features", "--features", "headless,physics-2d", "--target", "all",
+        required=("nara_physics2d",),
     )
 
 
@@ -159,6 +163,7 @@ def check_headless_3d_simulation():
         "nara",
         re.compile(r"^(?:wgpu|winit|nara_render_3d|nara_render_core|nara_render_2d|nara_window|nara_input)$"),
         "--no-default-features", "--features", "headless,physics-3d,gameplay-3d,world-3d-sim", "--target", "all",
+        required=("nara_physics3d", "nara_gameplay_3d", "nara_world_3d"),
     )
     check_dependencies(
         "nara_world_3d",

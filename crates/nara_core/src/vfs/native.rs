@@ -2,8 +2,7 @@ use std::{
     fs,
     io::{self, Write},
     path::{Path, PathBuf},
-    sync::atomic::{AtomicU64, Ordering},
-    time::{SystemTime, UNIX_EPOCH},
+    sync::atomic::{AtomicUsize, Ordering},
 };
 
 use super::{AssetSource, VfsPath, is_portable_component};
@@ -142,13 +141,12 @@ struct TempFileGuard {
 
 impl TempFileGuard {
     fn create(parent: &Path, suffix: &str) -> io::Result<(Self, fs::File)> {
-        static NEXT_FILE: AtomicU64 = AtomicU64::new(0);
+        const MAX_ATTEMPTS: usize = 64;
+        static NEXT_FILE: AtomicUsize = AtomicUsize::new(0);
 
-        let pid = std::process::id();
-        let salt = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos();
+        let mut salt = [0; 4];
+        getrandom::fill(&mut salt).map_err(io::Error::other)?;
+        let salt = u32::from_ne_bytes(salt);
         let mut options = fs::OpenOptions::new();
         options.write(true).create_new(true);
         #[cfg(unix)]
@@ -156,9 +154,10 @@ impl TempFileGuard {
             use std::os::unix::fs::OpenOptionsExt;
             options.mode(0o600);
         }
-        loop {
+        for _ in 0..MAX_ATTEMPTS {
             let sequence = NEXT_FILE.fetch_add(1, Ordering::Relaxed);
-            let path = parent.join(format!(".nara-write-{pid:x}-{salt:x}-{sequence:x}{suffix}"));
+            let id = salt.wrapping_add(sequence as u32);
+            let path = parent.join(format!("{id:08x}{suffix}"));
             match options.open(&path) {
                 Ok(file) => {
                     return Ok((
@@ -173,6 +172,10 @@ impl TempFileGuard {
                 Err(error) => return Err(error),
             }
         }
+        Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "could not create a unique staging file after 64 attempts",
+        ))
     }
 
     fn persist(mut self, target: &Path) -> io::Result<()> {

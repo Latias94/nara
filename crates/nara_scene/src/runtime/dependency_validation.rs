@@ -1,18 +1,18 @@
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashSet},
     sync::{Arc, RwLock},
 };
 
 use nara_app::{App, PluginError};
-use nara_asset::{AssetProductRef, NpakEntryKind};
+use nara_asset::{Asset, AssetLoaderRegistry, AssetProductRef, AssetServer, NpakEntryKind};
 use nara_core::{AssetId, EntityUuid};
 use nara_ecs::{Component, Resource, World};
 use nara_reflect::Schema;
 use nara_scene_data::components::SceneAssetLinkVisitor;
 
-use crate::cooked::PreparedScene;
+use crate::cooked::{CookedScene, PreparedScene, UnknownComponentPolicy};
 
-use super::{SCENE_PLUGIN_ID, SceneAssetError, SceneError};
+use super::{SCENE_PLUGIN_ID, SceneAsset, SceneAssetError, SceneError, SceneRegistry};
 
 type ResolveKind<'a> =
     dyn FnMut(AssetProductRef, NpakEntryKind) -> Result<NpakEntryKind, SceneError> + 'a;
@@ -128,6 +128,72 @@ pub fn register_scene_dependency_validator<T: Component>(
                 .try_for_each(|(entity, component)| validate(world, entity, component))
         }));
     Ok(())
+}
+
+pub(super) type OptionalProducts = HashSet<(AssetProductRef, NpakEntryKind)>;
+type VisitOptional = Box<dyn Fn(&PreparedScene<'_>, &mut OptionalProducts) + Send + Sync>;
+type VisitProducts<T> = fn(&T, &mut dyn FnMut(AssetProductRef));
+
+struct OptionalDependency {
+    missing_loader: fn(&AssetLoaderRegistry) -> bool,
+    visit: VisitOptional,
+}
+
+#[derive(Default, Resource)]
+struct OptionalSceneDependencies(Vec<OptionalDependency>);
+
+/// Allows specific component links to skip activation when their product kind has no loader.
+/// An installed loader retains ordinary kind, residency, and validation checks.
+pub fn register_optional_scene_dependencies<T: Component, A: Asset>(
+    app: &mut App,
+    kind: NpakEntryKind,
+    visit: VisitProducts<T>,
+) -> Result<(), PluginError> {
+    app.world_mut()?
+        .get_resource_or_init::<OptionalSceneDependencies>()
+        .0
+        .push(OptionalDependency {
+            missing_loader: |loaders| !loaders.contains::<A>(),
+            visit: Box::new(move |prepared, products| {
+                for (_, component) in prepared.component_rows::<T>() {
+                    visit(component, &mut |reference| {
+                        products.insert((reference, kind));
+                    });
+                }
+            }),
+        });
+    Ok(())
+}
+
+fn optional_visitors(world: &World) -> impl Iterator<Item = &OptionalDependency> {
+    world
+        .get_resource::<OptionalSceneDependencies>()
+        .into_iter()
+        .flat_map(|dependencies| &dependencies.0)
+        .filter(|dependency| {
+            (dependency.missing_loader)(world.resource::<AssetServer>().loader_registry())
+        })
+}
+
+pub(super) fn optional_products(world: &World, prepared: &PreparedScene<'_>) -> OptionalProducts {
+    let mut products = OptionalProducts::new();
+    for dependency in optional_visitors(world) {
+        (dependency.visit)(prepared, &mut products);
+    }
+    products
+}
+
+pub(super) fn optional_scene_products(
+    world: &World,
+    asset: &SceneAsset,
+) -> Result<OptionalProducts, SceneError> {
+    if optional_visitors(world).next().is_none() || asset.asset_dependencies().is_empty() {
+        return Ok(OptionalProducts::new());
+    }
+    let scene = CookedScene::parse(asset.bytes())?;
+    let registry = world.resource::<SceneRegistry>();
+    let prepared = scene.prepare_with_policy(&registry.native, UnknownComponentPolicy::Skip)?;
+    Ok(optional_products(world, &prepared))
 }
 
 pub(super) fn validate_resident_dependencies(

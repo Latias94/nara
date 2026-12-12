@@ -1,7 +1,5 @@
 use manager::ReloadScene;
-use nara_app::{
-    App, CoreStage, FrameCleanup, Plugin, PluginCategory, PluginDeclaration, PluginError, PluginId,
-};
+use nara_app::{App, CoreStage, Plugin, PluginCategory, PluginDeclaration, PluginError, PluginId};
 use nara_asset::{
     AssetLoadError, AssetLoadSet, AssetProductRef, AssetReloaded, AssetServer, AssetStates, Assets,
     LoadState, ProjectReloadBatch, ProjectReloadCommit, ProjectReloadConsumer,
@@ -95,7 +93,7 @@ impl Plugin for SceneHotReloadPlugin {
                 validate_reload,
             ))?
             .init_resource::<ReloadState>()?
-            .init_resource::<Messages<SceneHotReloadEvent>>()?
+            .add_message::<SceneHotReloadEvent>()?
             .add_observer(queue_reload)?
             .add_systems(
                 CoreStage::TaskUpdate,
@@ -103,10 +101,6 @@ impl Plugin for SceneHotReloadPlugin {
                     .in_set(SceneUpdateSet)
                     .after(AssetLoadSet::Publish)
                     .after(manager::update_scenes),
-            )?
-            .add_systems(
-                FrameCleanup,
-                |mut messages: ResMut<Messages<SceneHotReloadEvent>>| messages.update(),
             )?;
         Ok(())
     }

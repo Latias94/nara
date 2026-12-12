@@ -3,22 +3,25 @@ use nara_core::{Vec2, Vec3};
 use nara_ecs::{
     Entity, bevy_ecs,
     prelude::{Commands, IntoScheduleConfigs, Query, Res},
+    resource_exists,
 };
-use nara_physics3d::{MassProperties3d, Physics3dSet, RigidBody3d, StepForce3d, Velocity3d};
+use nara_physics3d::{
+    MassProperties3d, Physics3dSet, PhysicsWorld3d, RigidBody3d, StepForce3d, Velocity3d,
+};
 use nara_render_data::{WorldWind3d, WorldWindState3d};
 use nara_scene::spatial::{GlobalTransform3d, propagate_spatial_3d};
 
 use crate::{WORLD_3D_SIMULATION_PLUGIN_ID, Water3d, WaterFloater3d, WaterSurfaceSample};
 
 pub(crate) fn install(app: &mut App) -> Result<(), PluginError> {
-    nara_scene::spatial::register_spatial_3d(app.world_mut()?);
     app.register_required_components::<WaterFloater3d, Velocity3d>(WORLD_3D_SIMULATION_PLUGIN_ID)?;
     app.add_systems(
         CoreStage::FixedUpdate,
         (propagate_spatial_3d, apply_water_forces)
             .chain()
             .in_set(FixedUpdateSet::Simulate)
-            .before(Physics3dSet::Step),
+            .before(Physics3dSet::Step)
+            .run_if(resource_exists::<PhysicsWorld3d>),
     )?;
     Ok(())
 }

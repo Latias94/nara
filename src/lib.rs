@@ -92,7 +92,6 @@ pub use nara_world_3d as world3d;
     )
 ))]
 mod live_bridge_plugin {
-    use nara_dev_protocol::dev_channel::DevFrameEncoding;
     use nara_scene::bridge::{
         RuntimeBridgeLimits, RuntimeBridgeSession,
         live::{
@@ -101,7 +100,7 @@ mod live_bridge_plugin {
         },
     };
     use nara_window::winit::supervised::{
-        LiveBridgePlugin as WindowLiveBridgePlugin, LiveSamplePhase,
+        DevFrameEncoding, LiveBridgePlugin as WindowLiveBridgePlugin, LiveSamplePhase,
     };
 
     /// Scene-backed Live Play bridge for a native supervised runner. Grants are game-owned.
@@ -148,7 +147,7 @@ pub use {
 #[cfg(any(
     feature = "scene-authoring",
     feature = "scene-cooked",
-    feature = "render-3d"
+    feature = "gameplay-3d"
 ))]
 pub use nara_animation::{self as animation, timeline};
 
@@ -172,10 +171,10 @@ pub mod prelude {
     #[cfg(feature = "debug-draw")]
     pub use crate::debug_draw::{self, DebugDraw2d, DebugDraw3d, DebugDrawPlugin};
     pub use crate::{DefaultPlugins, MinimalPlugins};
-    #[cfg(any(feature = "scene-cooked", feature = "render-3d"))]
-    pub use nara_animation::timeline::TimelineUpdateSet;
-    #[cfg(any(feature = "scene-cooked", feature = "render-3d"))]
-    pub use nara_animation::{graph::StateTransition as AnimStateTransition, prelude::*};
+    #[cfg(any(feature = "scene-cooked", feature = "gameplay-3d"))]
+    pub use nara_animation::{
+        graph::StateTransition as AnimStateTransition, prelude::*, timeline::TimelineUpdateSet,
+    };
     pub use nara_app::{
         AddPluginsError, App, AppExit, AppExitRequests, AppRunError, CoreStage,
         CoreStage::{

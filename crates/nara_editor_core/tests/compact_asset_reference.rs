@@ -102,8 +102,7 @@ fn compact_never_accepts_paths_or_unrepresentable_defaults() {
     let omitted = valid.replace(&format!("image: \"{SOURCE_UUID}\""), "");
     assert!(SceneDocument::parse_with(&omitted, &with_default).is_err());
 
-    let nil = AssetRef::stable_id("00000000-0000-0000-0000-000000000000").unwrap();
-    assert!(encode_asset_reference_value(&nil).is_err());
+    assert!(AssetRef::stable_id("00000000-0000-0000-0000-000000000000").is_err());
 }
 
 #[test]

@@ -163,6 +163,8 @@ impl Plugin for Physics2dPlugin {
 
     fn build(&self, app: &mut App) -> Result<(), PluginError> {
         nara_physics::install_collision_events(app)?;
+        #[cfg(feature = "scene-runtime")]
+        nara_scene::install_tilemap_resolution(app)?;
         app.init_resource::<Physics2dConfig>()?
             .init_resource::<PhysicsWorld2d>()?
             .init_resource::<Messages<ContactEvent2d>>()?

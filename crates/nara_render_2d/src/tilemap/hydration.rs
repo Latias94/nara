@@ -1,28 +1,24 @@
 use std::sync::Arc;
 
-use nara_app::{
-    App, CoreStage, FixedUpdateSet, Plugin, PluginCategory, PluginDeclaration, PluginError,
-    PluginId,
-};
-use nara_asset::{
-    AssetLoadSet, AssetProductRef, AssetServer, AssetSlotRevision, AssetStates, Assets, Handle,
-};
-use nara_core::{AssetId, EntityUuid};
+use nara_app::{App, CoreStage, Plugin, PluginCategory, PluginDeclaration, PluginError, PluginId};
+use nara_asset::{AssetServer, AssetSlotRevision, AssetStates, Assets, Handle};
+use nara_core::AssetId;
 use nara_ecs::{
     Commands, Component, DetectChanges, Entity, EntityWorldMut, Or, Query, Ref, Res, ResMut, With,
     World,
-    bevy_ecs::error::{BevyError, warn},
+    bevy_ecs::{
+        change_detection::Tick,
+        error::{BevyError, warn},
+    },
     schedule::{IntoScheduleConfigs, SystemSet},
 };
 use nara_scene::{
-    SCENE_PLUGIN_ID, SceneUpdateSet, TilemapAsset,
-    components::{SceneAssetLinks, TilemapSource},
-    register_scene_dependency_kinds, register_scene_dependency_validator,
+    ResolveTilemapAssets, SCENE_PLUGIN_ID, TilemapAsset, components::TilemapSource,
+    install_tilemap_resolution,
 };
 
 use nara_render_core::image::{IMAGE_PLUGIN_ID, ImageAsset};
 
-use super::resolve::{ResolveTilemapAssets, resolve_tilemap_assets};
 use super::{TileCell, TileCoord, TileIndex, TileLayer, TileSet, TileSetAsset, Tilemap};
 
 const ID: PluginId = PluginId::new("nara.tilemap-source-hydration");
@@ -45,20 +41,8 @@ impl Plugin for TilemapSourceHydrationPlugin {
     }
 
     fn build(&self, app: &mut App) -> Result<(), PluginError> {
-        register_scene_dependency_kinds(app, TilemapSource::visit_asset_links)?;
-        register_scene_dependency_validator(app, validate_resident_tileset)?;
+        install_tilemap_resolution(app)?;
         app.add_systems(
-            CoreStage::TaskUpdate,
-            resolve_tilemap_assets
-                .in_set(ResolveTilemapAssets)
-                .after(AssetLoadSet::Publish)
-                .after(SceneUpdateSet),
-        )?
-        .add_systems(
-            CoreStage::FixedUpdate,
-            resolve_tilemap_assets.in_set(FixedUpdateSet::Prepare),
-        )?
-        .add_systems(
             CoreStage::TaskUpdate,
             hydrate_tilemaps
                 .in_set(TilemapSourceHydrationSet)
@@ -66,23 +50,6 @@ impl Plugin for TilemapSourceHydrationPlugin {
         )?;
         Ok(())
     }
-}
-
-fn validate_resident_tileset(
-    world: &World,
-    entity: EntityUuid,
-    source: &TilemapSource,
-) -> Result<(), String> {
-    let reference = AssetProductRef::primary(source.tileset);
-    let tileset = world
-        .resource::<AssetServer>()
-        .get_product_handle(reference)
-        .and_then(|handle| world.resource::<Assets<TileSetAsset>>().get(handle))
-        .ok_or_else(|| format!("tilemap on {entity} needs resident tileset '{reference}'"))?;
-    source
-        .validate()
-        .and_then(|()| source.validate_tile_indices(tileset.tiles.len()))
-        .map_err(|error| format!("invalid tilemap on {entity}: {error}"))
 }
 
 #[derive(Component, Default)]
@@ -132,7 +99,7 @@ fn hydrate_tilemaps(
             .as_deref_mut()
             .unwrap_or_else(|| new.insert(HydratedTilemap::default()));
         tracked.grid_changed |= source.is_changed() || map.is_none();
-        if let Some((handle, revision)) = asset.and_then(TilemapAsset::ready)
+        if let Some((handle, revision)) = asset.and_then(|asset| asset.ready(&source, &tilesets))
             && let Some(tileset) = tilesets.get(handle)
             && let Some(image) = request_image(
                 &mut tracked.image,
@@ -153,13 +120,13 @@ fn hydrate_tilemaps(
                     TileSet::from_image(image, tileset.layout).with_sampler(tileset.sampler);
                 let new = new.take();
                 let revision = revision.clone();
-                let tileset_id = source.tileset;
+                let source_revision = source.last_changed();
                 commands.entity(entity).queue_handled(
                     move |mut entity: EntityWorldMut| {
                         if let Some(new) = new {
                             entity.insert_if_new(new);
                         }
-                        apply_hydration(entity, visual, handle, revision, tileset_id)
+                        apply_hydration(entity, visual, handle, revision, source_revision)
                     },
                     warn,
                 );
@@ -176,11 +143,11 @@ fn apply_hydration(
     visual: TileSet,
     handle: Handle<TileSetAsset>,
     revision: AssetSlotRevision,
-    tileset_id: AssetId,
+    source_revision: Tick,
 ) -> Result<(), BevyError> {
     let Some(source) = entity
-        .get::<TilemapSource>()
-        .filter(|source| source.tileset == tileset_id)
+        .get_ref::<TilemapSource>()
+        .filter(|source| source.last_changed() == source_revision)
     else {
         return Ok(());
     };
@@ -191,10 +158,14 @@ fn apply_hydration(
         .and_then(|tracked| tracked.applied.as_ref())
         .is_none_or(|(old, applied)| *old != handle || *applied != revision);
     let tilesets = entity.world().resource::<Assets<TileSetAsset>>();
-    let Some(tileset) = tilesets
-        .get(handle)
-        .filter(|_| tilesets.slot_revision(handle) == revision)
-    else {
+    if entity
+        .get::<TilemapAsset>()
+        .and_then(|asset| asset.ready(&source, tilesets))
+        != Some((handle, &revision))
+    {
+        return Ok(());
+    }
+    let Some(tileset) = tilesets.get(handle) else {
         return Ok(());
     };
     // Validate and solve painted cells before changing the grid or its visual tileset.
@@ -221,7 +192,7 @@ fn apply_hydration(
             )));
         }
     };
-    let source = grid_changed.then(|| source.clone());
+    let source = grid_changed.then(|| (*source).clone());
     let generated = if let Some(mut map) = entity.get_mut::<Tilemap>() {
         if let Some(refresh) = refresh {
             map.apply_terrain_refresh(refresh);

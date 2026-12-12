@@ -18,6 +18,34 @@ use nara_world_3d::{
 #[derive(Default, Resource)]
 struct PreviewState(WorldInteractorState3d);
 
+#[test]
+fn simulation_samples_interactors_at_their_propagated_position() {
+    let mut app = App::new();
+    assert!(
+        app.add_plugins((AssetPlugin, World3dSimulationPlugin))
+            .is_err()
+    );
+
+    let mut app = App::new();
+    app.add_plugins((World3dSimulationPlugin, AssetPlugin, Spatial3dPlugin))
+        .unwrap();
+    let position = Vec3::new(3.0, 5.0, -8.0);
+    let entity = app
+        .world_mut()
+        .unwrap()
+        .spawn((
+            Transform3d::from_translation(position),
+            WorldInteractor3d::default(),
+        ))
+        .id();
+    app.update_with_delta(Duration::ZERO).unwrap();
+
+    let state = app.world().resource::<WorldInteractorState3d>();
+    let (sampled, row) = state.samples().next().unwrap();
+    assert_eq!(sampled, entity);
+    assert_eq!(row.position_radius[..3], position.to_array());
+}
+
 fn sample_preview(
     time: Res<VirtualTime>,
     origin: Res<WorldOriginOffset3d>,

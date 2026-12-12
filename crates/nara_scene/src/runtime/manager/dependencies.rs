@@ -15,6 +15,8 @@ use nara_asset::{
 use nara_core::AssetId;
 use nara_ecs::World;
 
+use crate::runtime::dependency_validation::OptionalProducts;
+
 use super::SceneError;
 
 #[derive(Default)]
@@ -73,6 +75,7 @@ pub(super) struct SceneDependencies {
     required: BTreeMap<AssetProductRef, Requirement>,
     pins: Vec<AssetLease>,
     skip_unregistered: bool,
+    optional: OptionalProducts,
 }
 
 impl SceneDependencies {
@@ -83,6 +86,7 @@ impl SceneDependencies {
         include_published_root: bool,
         skip_unregistered: bool,
         root_pin: AssetLease,
+        optional: OptionalProducts,
     ) -> Result<Self, SceneError> {
         let recorded = if include_published_root {
             world
@@ -92,7 +96,15 @@ impl SceneDependencies {
         } else {
             &[]
         };
-        Self::from_edges(world, root, direct, recorded, skip_unregistered, root_pin)
+        Self::from_edges(
+            world,
+            root,
+            direct,
+            recorded,
+            skip_unregistered,
+            root_pin,
+            optional,
+        )
     }
 
     fn from_edges(
@@ -102,6 +114,7 @@ impl SceneDependencies {
         recorded: &[AssetDependencyEdge],
         skip_unregistered: bool,
         root_pin: AssetLease,
+        optional: OptionalProducts,
     ) -> Result<Self, SceneError> {
         let mut dependencies = Self {
             root,
@@ -109,6 +122,7 @@ impl SceneDependencies {
             required: BTreeMap::new(),
             pins: vec![root_pin],
             skip_unregistered,
+            optional,
         };
         for edge in
             recorded
@@ -134,6 +148,7 @@ impl SceneDependencies {
         direct: &[AssetProductRef],
         include_published_root: bool,
         skip_unregistered: bool,
+        optional: OptionalProducts,
     ) -> Result<Self, SceneError> {
         let recorded = if include_published_root {
             batch.dependency_edges(world, root)
@@ -141,8 +156,15 @@ impl SceneDependencies {
             &[]
         };
         let root_pin = world.resource::<AssetServer>().acquire_lease(root);
-        let mut dependencies =
-            Self::from_edges(world, root, direct, recorded, skip_unregistered, root_pin)?;
+        let mut dependencies = Self::from_edges(
+            world,
+            root,
+            direct,
+            recorded,
+            skip_unregistered,
+            root_pin,
+            optional,
+        )?;
         let mut pending = dependencies
             .required
             .keys()
@@ -153,8 +175,9 @@ impl SceneDependencies {
             validate_kind(world, reference, requirement.expected)?;
             if requirement.linked {
                 match batch.stage_dependency(world, reference) {
-                    Err(AssetLoadError::Request(AssetError::MissingKindLoader(_)))
-                        if skip_unregistered =>
+                    Err(AssetLoadError::Request(AssetError::MissingKindLoader(kind)))
+                        if skip_unregistered
+                            || dependencies.optional.contains(&(reference, kind)) =>
                     {
                         continue;
                     }
@@ -238,7 +261,7 @@ impl SceneDependencies {
                 world,
                 reference,
                 scene_id,
-                self.skip_unregistered,
+                |kind| self.skip_unregistered || self.optional.contains(&(reference, kind)),
                 prefetches.as_deref_mut(),
             )? {
                 ready.remove(&reference);
@@ -385,7 +408,7 @@ impl Requirement {
         world: &mut World,
         reference: AssetProductRef,
         scene_id: AssetId,
-        skip_unregistered: bool,
+        may_skip: impl FnOnce(NpakEntryKind) -> bool,
         prefetches: Option<&mut Prefetches>,
     ) -> Result<bool, SceneError> {
         validate_kind(world, reference, self.expected)?;
@@ -429,7 +452,7 @@ impl Requirement {
                 };
                 let handle = match result {
                     Err(AssetLoadError::Request(AssetError::MissingKindLoader(kind)))
-                        if skip_unregistered =>
+                        if may_skip(kind) =>
                     {
                         self.skipped = Some(kind);
                         return Ok(true);

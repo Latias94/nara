@@ -1,13 +1,12 @@
 use std::{borrow::Cow, sync::Arc, time::Duration};
 
 use nara_app::{
-    App, CoreStage, FixedTime, FixedUpdateSet, FrameCleanup, Plugin, PluginCategory,
-    PluginDeclaration, PluginError, PluginId, VirtualTime,
+    App, CoreStage, FixedTime, FixedUpdateSet, Plugin, PluginCategory, PluginDeclaration,
+    PluginError, PluginId, VirtualTime,
 };
 use nara_core::Vec3;
 use nara_ecs::{
-    Component, Entity, IntoScheduleConfigs, Local, Message, Messages, Or, Query, QueryState, Res,
-    With, World,
+    Component, Entity, IntoScheduleConfigs, Local, Message, Or, Query, QueryState, Res, With, World,
 };
 use nara_reflect::{ComponentFieldPath, ComponentTypeId, Schema};
 
@@ -400,7 +399,7 @@ impl Plugin for TweenPlugin {
 
     fn build(&self, app: &mut App) -> Result<(), PluginError> {
         app.init_resource::<PropertyAppliers>()?
-            .init_resource::<Messages<TweenFinished>>()?
+            .add_message::<TweenFinished>()?
             .add_systems(
                 WorldOriginRebase,
                 rebase_tweens.in_set(WorldOriginRebaseSet),
@@ -432,10 +431,7 @@ impl Plugin for TweenPlugin {
                     .chain()
                     .in_set(AnimationSet::Virtual)
                     .after(super::player::advance_virtual),
-            )?
-            .add_systems(FrameCleanup, |world: &mut World| {
-                world.resource_mut::<Messages<TweenFinished>>().update()
-            })?;
+            )?;
         Ok(())
     }
 }

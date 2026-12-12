@@ -705,7 +705,8 @@ mod tests {
     #[test]
     fn preview_app_installs_world_3d_without_plugin_conflicts() {
         let mut app = preview_app(&[], Duration::from_millis(16)).unwrap();
-        assert!(app.has_plugin(nara::world3d::WORLD_3D_PLUGIN_ID));
+        assert!(app.has_plugin(nara::world3d::WORLD_3D_SIMULATION_PLUGIN_ID));
+        assert!(app.has_plugin(nara::world3d::WORLD_3D_RENDER_PLUGIN_ID));
         assert!(
             app.world()
                 .resource::<nara::asset::AssetServer>()

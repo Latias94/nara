@@ -104,9 +104,11 @@ jobs:
         shell: bash
         run: |
           set -e
-          for profile in headless 2d 3d full-2d full-3d; do
+          for profile in headless 2d 3d full-2d full-3d headless,physics-2d headless,physics-3d,gameplay-3d,world-3d-sim; do
             cargo test --locked -p nara --test runtime_profiles --no-default-features --features "$profile"
           done
+          cargo test --locked -p nara --test scene_physics --no-default-features --features headless,physics-2d,scene-cooked
+          cargo test --locked -p nara --test runtime_profiles --no-default-features --features headless,gameplay-3d,supervised-play
       - name: Check the standalone platformer example
         run: >-
           cargo check --locked -p nara --example platformer_demo --no-default-features
@@ -219,8 +221,17 @@ jobs:
           cargo nextest run --locked --workspace --exclude nara_render_3d --exclude nara_editor_gizmo --lib --bins --tests
           --features nara/headless,nara/desktop-winit,nara/gamepad,nara/parallel-executor,nara/physics-2d,nara/physics-3d,nara/profiling,nara/render-wgpu,nara/scene-cook,nara/shader-wesl
           --features nara_asset/hot-reload,nara_audio/scene-runtime,nara_input/serde,nara_nav/nav-bake,nara_physics2d/debug-draw,nara_physics3d/debug-draw,nara_project/baozi-importer
-          --features nara_render_2d/sprite-render,nara_scene/postcard,nara_scene/save,nara_scene/serde,nara_ui/fret-authoring
+          --features nara/runtime-2d,nara/save,nara_render_2d/sprite-render,nara_scene/postcard,nara_scene/serde,nara_ui/fret-authoring
           -E 'not binary_id(nara::ordered_hierarchy)' --no-tests fail --no-fail-fast
+      - name: Test headless scene physics without renderer dependencies
+        if: matrix.suite == 'core'
+        run: >-
+          cargo nextest run --locked -p nara --no-default-features
+          --features headless,physics-2d,world-3d-sim,scene-cook
+          --test scene_physics --test runtime_profiles --no-tests fail
+      - name: Test native reflection diagnostics
+        if: matrix.suite == 'core' && runner.os == 'Linux'
+        run: cargo nextest run --locked -p nara_reflect --no-default-features --no-tests fail
       - name: Test built-in schema round trips
         if: matrix.suite == 'core'
         run: cargo nextest run --locked -p nara --features scene-cook,presentation-2d,presentation-ui,render-3d,physics-2d,physics-3d,audio --test builtin_schema_round_trip --no-tests fail
@@ -352,6 +363,10 @@ jobs:
         run: >-
           cargo nextest run --manifest-path reference-game/Cargo.toml --locked --features desktop,hot-reload
           --no-tests fail
+      - name: Test the standalone headless game from source
+        run: >-
+          cargo nextest run --manifest-path reference-game/Cargo.toml --locked --no-default-features
+          --features simulation,source --no-tests fail
 
   reference-game-3d:
     name: 3D reference game

@@ -19,6 +19,7 @@ source = [
     "dep:nara_asset",
     "dep:nara_project",
     "nara/scene-cook",
+    "nara/runtime-2d",
     "nara/material-authoring",
     "nara/shader-wesl",
     "nara/asset-image-import",

@@ -197,10 +197,10 @@ impl PluginGroup for DefaultPlugins {
         #[cfg(all(feature = "gameplay-3d", feature = "physics-3d", feature = "audio"))]
         let plugins =
             plugins.add_definition(optional_default::<nara_gameplay_3d::AudioOcclusion3dPlugin>());
-        #[cfg(all(feature = "world-3d-sim", not(feature = "world-3d")))]
+        #[cfg(feature = "world-3d-sim")]
         let plugins = plugins.add_default::<nara_world_3d::World3dSimulationPlugin>();
         #[cfg(feature = "world-3d")]
-        let plugins = plugins.add_default::<nara_world_3d::World3dPlugin>();
+        let plugins = plugins.add_default::<nara_world_3d::World3dRenderPlugin>();
         #[cfg(all(feature = "render-3d", feature = "runtime-input"))]
         let plugins = plugins
             .add_default::<nara_gameplay_3d::CameraRig3dPlugin>()

@@ -20,13 +20,9 @@ mod camera;
 mod physics3d;
 mod render3d;
 mod spline;
-#[cfg(feature = "runtime")]
-mod tilemap_asset;
 #[cfg(feature = "cook")]
 mod validate;
 pub use spline::*;
-#[cfg(feature = "runtime")]
-pub use tilemap_asset::TilemapAsset;
 mod vfx3d;
 pub use asset_links::{Links3d, SceneAssetLinkVisitor, SceneAssetLinks};
 pub use camera::Camera2dSource;
