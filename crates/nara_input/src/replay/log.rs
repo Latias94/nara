@@ -9,8 +9,8 @@ use crate::{
 };
 
 use super::{
-    RecordedActions, RecordedTick, ReplayCausalEvent, ReplayError, ReplayLog, ReplayMetadata,
-    ReplayMetadataError, ReplayObservation,
+    RecordedActions, RecordedTick, ReplayCausalEvent, ReplayEmptyFrame, ReplayError, ReplayLog,
+    ReplayMetadata, ReplayMetadataError, ReplayObservation,
 };
 
 impl RecordedActions {
@@ -143,6 +143,8 @@ impl RecordedTick {
 impl ReplayLog {
     /// Maximum number of ticks in one recording or playback session.
     pub const MAX_TICKS: usize = 1_000_000;
+    /// Maximum total number of zero-step display frames in a session.
+    pub const MAX_EMPTY_FRAMES: usize = Self::MAX_TICKS;
     /// Maximum number of held action keys in one tick, across all seats and contexts.
     pub const MAX_HELD_ACTIONS_PER_TICK: usize = MAX_FIXED_HELD_ACTIONS;
     /// Maximum number of ordered action edges in one tick.
@@ -178,7 +180,7 @@ impl ReplayLog {
         actions: RecordedActions,
         observation: ReplayObservation,
     ) -> Result<(), ReplayError> {
-        self.push_tick_in_frame(tick, delta, actions, observation, false)
+        self.push_tick_in_frame(tick, delta, actions, observation, false, Vec::new())
     }
 
     pub(super) fn push_tick_in_frame(
@@ -188,8 +190,12 @@ impl ReplayLog {
         actions: RecordedActions,
         observation: ReplayObservation,
         same_frame_continuation: bool,
+        preceding_empty_frames: Vec<ReplayEmptyFrame>,
     ) -> Result<(), ReplayError> {
-        if self.ticks.len() == Self::MAX_TICKS || !actions.within_limits() {
+        if self.ticks.len() == Self::MAX_TICKS
+            || preceding_empty_frames.len() > Self::MAX_EMPTY_FRAMES
+            || !actions.within_limits()
+        {
             return Err(ReplayError::RecordingLimitExceeded { tick });
         }
         let previous = self.ticks.last();
@@ -197,7 +203,8 @@ impl ReplayLog {
             || delta.is_zero()
             || !actions.is_valid()
             || previous.is_some_and(|previous| previous.tick.checked_add(1) != Some(tick))
-            || same_frame_continuation && previous.is_none_or(|previous| previous.delta != delta)
+            || same_frame_continuation
+                && !valid_continuation(previous, delta, &preceding_empty_frames)
         {
             return Err(ReplayError::InvalidLog);
         }
@@ -213,6 +220,7 @@ impl ReplayLog {
             sample: observation.sample,
             actions,
             same_frame_continuation,
+            preceding_empty_frames,
         });
         Ok(())
     }
@@ -227,16 +235,20 @@ impl ReplayLog {
             return Err(None);
         }
         let mut previous: Option<&RecordedTick> = None;
+        let mut empty_frame_budget = Self::MAX_EMPTY_FRAMES;
         for tick in &self.ticks {
             if let Some(previous) = previous
                 && previous.tick.checked_add(1) != Some(tick.tick)
             {
                 return Err(Some(previous.tick.saturating_add(1).min(tick.tick)));
             }
+            empty_frame_budget = empty_frame_budget
+                .checked_sub(tick.preceding_empty_frames.len())
+                .ok_or(Some(tick.tick))?;
             if tick.tick == 0
                 || tick.delta.is_zero()
                 || tick.same_frame_continuation
-                    && previous.is_none_or(|previous| previous.delta != tick.delta)
+                    && !valid_continuation(previous, tick.delta, &tick.preceding_empty_frames)
                 || !tick.actions.is_valid()
                 || tick
                     .sample
@@ -249,4 +261,12 @@ impl ReplayLog {
         }
         Ok(())
     }
+}
+
+fn valid_continuation(
+    previous: Option<&RecordedTick>,
+    delta: Duration,
+    preceding_empty_frames: &[ReplayEmptyFrame],
+) -> bool {
+    preceding_empty_frames.is_empty() && previous.is_some_and(|previous| previous.delta == delta)
 }

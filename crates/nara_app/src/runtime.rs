@@ -2,6 +2,7 @@ use std::{
     cell::Cell,
     collections::VecDeque,
     fmt::{self, Debug, Display},
+    num::NonZeroU32,
     sync::atomic::{AtomicU64, Ordering},
     time::Duration,
 };
@@ -622,7 +623,15 @@ impl RuntimeInstance {
                     let result = time::get::<FixedTime>(&self.app.world)
                         .map(FixedTime::timestep)
                         .map_err(AppRunError::from)
-                        .and_then(|step| self.app.run_frame(delta, false, Some(step)));
+                        .and_then(|step| {
+                            self.app.run_frame(
+                                delta,
+                                time::FrameDrive::Exact {
+                                    step,
+                                    count: NonZeroU32::MIN,
+                                },
+                            )
+                        });
                     let frame = self.finish_control(ticket, result)?;
                     return Ok(RuntimeDriveOutcome {
                         state: self.state,
@@ -634,7 +643,12 @@ impl RuntimeInstance {
 
         match self.state {
             RuntimeState::Running | RuntimeState::Paused => {
-                let result = self.app.run_frame(delta, paused_interval, None);
+                let result = self.app.run_frame(
+                    delta,
+                    time::FrameDrive::Elapsed {
+                        paused: paused_interval,
+                    },
+                );
                 let frame = result.map_err(|error| self.drive_error(error))?;
                 let state = if frame.status.simulation_paused {
                     RuntimeState::Paused

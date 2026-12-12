@@ -1,15 +1,15 @@
 use nara_app::{
-    App, CoreStage, FixedTime, FixedUpdateSet, Plugin, PluginCategory, PluginDeclaration,
-    PluginError, PluginId,
+    App, CoreStage, FixedTime, FixedUpdateSet, FrameCleanup, FrameCleanupSet, Plugin,
+    PluginCategory, PluginDeclaration, PluginError, PluginId, RuntimeFrameStatus,
 };
-use nara_ecs::{IntoScheduleConfigs, World, error::BevyError};
+use nara_ecs::{IntoScheduleConfigs, Res, ResMut, World, error::BevyError};
 
 use crate::{ActionState, INPUT_PLUGIN_ID};
 
 use super::{
     FixedActionState, FixedInputReplay, FixedInputReplayPlugin, Mode, RecordedActions,
-    RecordedTick, ReplayError, ReplayLog, ReplayMetadata, ReplayMetadataError, SimulationObserver,
-    comparison::bit_exact_difference,
+    RecordedTick, ReplayEmptyFrame, ReplayError, ReplayLog, ReplayMetadata, ReplayMetadataError,
+    SimulationObserver, comparison::bit_exact_difference,
 };
 
 impl FixedInputReplay {
@@ -31,7 +31,12 @@ impl FixedInputReplay {
     }
 
     fn begin_recording(&mut self, observe: SimulationObserver, log: ReplayLog) {
-        self.mode = Mode::Recording { log, observe };
+        self.mode = Mode::Recording {
+            log,
+            observe,
+            preceding_empty_frames: Vec::new(),
+            empty_frame_count: 0,
+        };
         self.error = None;
         self.causal_divergence = None;
     }
@@ -45,7 +50,8 @@ impl FixedInputReplay {
         Some(log)
     }
 
-    /// Validates the log before replacing the current replay session.
+    /// Validates the log before replacing the current replay session. The caller drives frame
+    /// boundaries. [`super::run_app_replay`] drives the recorded boundaries automatically.
     pub fn start_playback(
         &mut self,
         log: ReplayLog,
@@ -138,12 +144,46 @@ impl Plugin for FixedInputReplayPlugin {
     }
 
     fn build(&self, app: &mut App) -> Result<(), PluginError> {
-        app.init_resource::<FixedInputReplay>()?.add_systems(
-            CoreStage::FixedUpdate,
-            verify.after(FixedUpdateSet::Finalize),
-        )?;
+        app.init_resource::<FixedInputReplay>()?
+            .add_systems(
+                CoreStage::FixedUpdate,
+                verify.after(FixedUpdateSet::Finalize),
+            )?
+            .add_systems(
+                FrameCleanup,
+                record_empty_frame.in_set(FrameCleanupSet::Prepare),
+            )?;
         Ok(())
     }
+}
+
+fn record_empty_frame(
+    status: Res<RuntimeFrameStatus>,
+    mut replay: ResMut<FixedInputReplay>,
+) -> Result<(), BevyError> {
+    if status.fixed_steps != 0 || replay.error.is_some() {
+        return Ok(());
+    }
+    let Mode::Recording {
+        preceding_empty_frames,
+        empty_frame_count,
+        ..
+    } = &mut replay.mode
+    else {
+        return Ok(());
+    };
+    if *empty_frame_count == ReplayLog::MAX_EMPTY_FRAMES {
+        return Err(replay.fail(ReplayError::RecordingLimitExceeded {
+            tick: status.fixed_tick.saturating_add(1),
+        }));
+    }
+    *empty_frame_count += 1;
+    preceding_empty_frames.push(if status.simulation_paused {
+        ReplayEmptyFrame::Paused
+    } else {
+        ReplayEmptyFrame::Active
+    });
+    Ok(())
 }
 
 fn verify(world: &mut World) -> Result<(), BevyError> {
@@ -170,11 +210,22 @@ fn verify(world: &mut World) -> Result<(), BevyError> {
                 .map_err(|source| replay.fail(ReplayError::InvalidSample { tick, source }))?;
         }
         match &mut replay.mode {
-            Mode::Recording { log, .. } => {
+            Mode::Recording {
+                log,
+                preceding_empty_frames,
+                ..
+            } => {
                 let actions = world.resource::<FixedActionState>().0.recorded();
                 let continuation = time.steps_this_frame() > 1 && !log.ticks.is_empty();
-                log.push_tick_in_frame(tick, time.delta(), actions, actual, continuation)
-                    .map_err(|error| replay.fail(error))?;
+                log.push_tick_in_frame(
+                    tick,
+                    time.delta(),
+                    actions,
+                    actual,
+                    continuation,
+                    std::mem::take(preceding_empty_frames),
+                )
+                .map_err(|error| replay.fail(error))?;
             }
             Mode::Playing { log, cursor, .. } => {
                 let Some(entry) = log.ticks.get(*cursor) else {
@@ -187,6 +238,7 @@ fn verify(world: &mut World) -> Result<(), BevyError> {
                     sample: actual.sample,
                     actions: RecordedActions::default(),
                     same_frame_continuation: entry.same_frame_continuation,
+                    preceding_empty_frames: Vec::new(),
                 };
                 if let Some(difference) = bit_exact_difference(entry, &output) {
                     let error = if entry.digest != output.digest {

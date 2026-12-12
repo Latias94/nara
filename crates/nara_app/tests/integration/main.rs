@@ -1,3 +1,4 @@
+mod fixed_cadence;
 mod lifecycle;
 mod messages;
 mod profiling_trace;

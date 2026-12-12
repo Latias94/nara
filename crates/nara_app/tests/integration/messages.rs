@@ -1,6 +1,6 @@
-use std::time::Duration;
+use std::{num::NonZeroU32, time::Duration};
 
-use nara_app::{App, CoreStage, FrameCleanup, FrameCleanupSet, RealTime};
+use nara_app::{App, CoreStage, FixedTime, FrameCleanup, FrameCleanupSet, PluginError, RealTime};
 use nara_ecs::{
     Commands, IntoScheduleConfigs, Res, ResMut, Resource,
     bevy_ecs::message::{Message, MessageReader, Messages},
@@ -50,4 +50,34 @@ fn registered_messages_are_available_and_age_once_per_frame() {
     assert!(app.world().resource::<Messages<Pulse>>().is_empty());
     app.update_with_delta(Duration::ZERO).unwrap();
     assert_eq!(app.world().resource::<Received>().0, [7]);
+}
+
+#[derive(Message)]
+struct FramePulse;
+
+#[test]
+fn frame_and_fixed_message_buffers_age_on_their_own_cadence() {
+    let mut app = App::new();
+    app.add_fixed_message::<Pulse>().unwrap();
+    app.add_message::<FramePulse>().unwrap();
+    assert!(matches!(
+        app.add_message::<Pulse>(),
+        Err(PluginError::MessageCadenceConflict { .. })
+    ));
+    assert!(matches!(
+        app.add_fixed_message::<FramePulse>(),
+        Err(PluginError::MessageCadenceConflict { .. })
+    ));
+    let world = app.world_mut().unwrap();
+    world.write_message(Pulse(7)).unwrap();
+    world.write_message(FramePulse).unwrap();
+
+    for _ in 0..10 {
+        app.update_with_delta(Duration::ZERO).unwrap();
+    }
+    assert!(app.world().resource::<Messages<FramePulse>>().is_empty());
+    assert_eq!(app.world().resource::<Messages<Pulse>>().len(), 1);
+    app.step_fixed_batch(FixedTime::DEFAULT_TIMESTEP, NonZeroU32::new(2).unwrap())
+        .unwrap();
+    assert!(app.world().resource::<Messages<Pulse>>().is_empty());
 }

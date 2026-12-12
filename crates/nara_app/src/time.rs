@@ -562,6 +562,13 @@ pub struct RuntimeFrameStatus {
     pub fixed_discarded: Duration,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum FrameDrive {
+    Elapsed { paused: bool },
+    Exact { step: Duration, count: NonZeroU32 },
+    DisplayBoundary { paused: bool },
+}
+
 pub(crate) struct FrameTime {
     real: RealTime,
     virtual_time: VirtualTime,
@@ -576,34 +583,47 @@ impl FrameTime {
     pub(crate) fn plan(
         world: &World,
         real_delta: Duration,
-        paused: bool,
-        exact: Option<(Duration, NonZeroU32)>,
+        drive: FrameDrive,
     ) -> Result<Self, TimeFrameError> {
         let settings = get::<RuntimeTimeSettings>(world)?;
         let mut fixed = *get::<FixedTime>(world)?;
         let clamped = real_delta.min(settings.max_delta);
-        let (virtual_delta, steps) = if let Some((step, count)) = exact {
-            if step.is_zero() {
-                return Err(FixedTimeError::ZeroStep.into());
+        let (virtual_delta, steps, paused, exact_step) = match drive {
+            FrameDrive::Exact { step, count } => {
+                if step.is_zero() {
+                    return Err(FixedTimeError::ZeroStep.into());
+                }
+                let steps = count.get();
+                fixed.check_advance(step, steps)?;
+                fixed.reset_frame();
+                (step * steps, steps, false, Some(step))
             }
-            let steps = count.get();
-            fixed.check_advance(step, steps)?;
-            fixed.reset_frame();
-            (step * steps, steps)
-        } else if paused || settings.paused {
-            (Duration::ZERO, fixed.start_frame(Duration::ZERO, false)?)
-        } else {
-            let (delta, remainder) = fixed
-                .scaled_remainder
-                .advance(clamped, settings.time_scale)
-                .ok_or(TimeFrameError::VirtualDeltaOverflow {
-                    clamped_real_delta: clamped,
-                    time_scale: settings.time_scale,
-                })?;
-            fixed.scaled_remainder = remainder;
-            (delta, fixed.start_frame(delta, settings.time_scale > 0.0)?)
+            FrameDrive::DisplayBoundary { paused } => {
+                fixed.reset_frame();
+                (Duration::ZERO, 0, paused, None)
+            }
+            FrameDrive::Elapsed { paused } if paused || settings.paused => {
+                fixed.reset_frame();
+                (Duration::ZERO, 0, true, None)
+            }
+            FrameDrive::Elapsed { .. } => {
+                let (delta, remainder) = fixed
+                    .scaled_remainder
+                    .advance(clamped, settings.time_scale)
+                    .ok_or(TimeFrameError::VirtualDeltaOverflow {
+                        clamped_real_delta: clamped,
+                        time_scale: settings.time_scale,
+                    })?;
+                fixed.scaled_remainder = remainder;
+                (
+                    delta,
+                    fixed.start_frame(delta, settings.time_scale > 0.0)?,
+                    false,
+                    None,
+                )
+            }
         };
-        let real_delta = if exact.is_some() && steps > 1 {
+        let real_delta = if exact_step.is_some() && steps > 1 {
             virtual_delta
         } else {
             real_delta
@@ -612,10 +632,10 @@ impl FrameTime {
         let mut virtual_time = get::<VirtualTime>(world)?.advance(virtual_delta)?;
         // Validate the whole batch above, but only publish the first step for intent.
         // Further elapsed time is published as the driver enters each fixed tick.
-        if let Some((step, count)) = exact
-            && count.get() > 1
+        if let Some(step) = exact_step
+            && steps > 1
         {
-            let remaining = step * (count.get() - 1);
+            let remaining = step * (steps - 1);
             real.delta -= remaining;
             real.elapsed -= remaining;
             virtual_time.delta -= remaining;
@@ -629,9 +649,9 @@ impl FrameTime {
             virtual_time,
             fixed,
             steps,
-            clamped: exact.is_none() && clamped != real_delta,
-            paused: exact.is_none() && (paused || settings.paused),
-            exact_step: exact.map(|(step, _)| step),
+            clamped: exact_step.is_none() && clamped != real_delta,
+            paused,
+            exact_step,
         })
     }
 

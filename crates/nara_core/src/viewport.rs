@@ -198,7 +198,10 @@ impl ViewMapping3d {
     /// Returns normalized device coordinates for a point in front of the camera.
     #[must_use]
     pub fn project(self, point: Vec3) -> Option<Vec3> {
-        let clip = self.world_to_clip * point.extend(1.0);
+        let clip = match (self.relative_world_to_clip, self.camera_world_position) {
+            (Some(relative), Some(origin)) => relative * (point - origin).extend(1.0),
+            _ => self.world_to_clip * point.extend(1.0),
+        };
         if clip.w <= 0.0 || !clip.is_finite() {
             return None;
         }

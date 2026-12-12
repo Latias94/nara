@@ -6,3 +6,7 @@ mod fixed_actions;
 #[cfg(feature = "replay")]
 mod fixed_input;
 mod rebind_overrides;
+#[cfg(feature = "replay")]
+mod replay_continuation;
+#[cfg(feature = "replay")]
+mod tick_gap_review;
