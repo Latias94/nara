@@ -5,10 +5,10 @@ use std::{
     time::Duration,
 };
 
-use bevy_ecs::{entity::Entity, message::Messages, world::World};
 use nara_app::App;
 use nara_asset::{Handle, add_asset};
 use nara_core::{EntityUuid, Quat, Vec2, Vec3};
+use nara_ecs::{Entity, Messages, World};
 use nara_reflect::Schema;
 
 use nara_animation::graph::{
@@ -1171,7 +1171,7 @@ fn a_custom_2d_property_can_supply_its_own_rest_pose() {
     );
 }
 
-#[derive(bevy_ecs::component::Component, Schema)]
+#[derive(nara_ecs::Component, Schema)]
 #[schema(crate = "nara_reflect", id = "test.GraphRotation", version = 1)]
 struct GraphRotation {
     channels: nara_core::Vec4,

@@ -28,7 +28,7 @@ use nara_reflect::{
 };
 use nara_scene::{
     authoring::{
-        AuthoringSpatialSnapshot, PrefabInstance, SceneAsset, SceneComponent, SceneDocument,
+        AuthoringSpatialSnapshot, PrefabInstance, SceneAssetRecord, SceneComponent, SceneDocument,
         SceneEntity, prefab::expand_prefabs,
     },
     components::Collider3dSource,
@@ -1027,7 +1027,7 @@ fn rebinding_unused_asset_aliases_stales_all_alias_operation_forms_and_badges() 
     scene.entities.push(row);
     scene.assets.insert(
         "resource".into(),
-        SceneAsset {
+        SceneAssetRecord {
             id: asset_a,
             hint: nara_core::vfs::VfsPath::new("a.mesh").unwrap(),
         },

@@ -1,5 +1,5 @@
-use bevy_ecs::{component::Component, resource::Resource};
 use nara_core::{Aabb3d, AssetId, Vec3};
+use nara_ecs::{Component, Resource};
 
 use super::Transform3d;
 

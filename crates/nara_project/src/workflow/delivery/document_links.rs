@@ -1,9 +1,14 @@
 use nara_asset::{
     AssetDependencyEdge, AssetDependencyKind, AssetProductRef, AssetReferenceDemand, NpakEntryKind,
 };
+use nara_audio::AudioClipSource;
 use nara_render_data::{GpuParticleEmitter2d, MeshSkin2d};
 use nara_scene::{
     StreamingVolume3d, WorldPartitionGridSource,
+    components::{
+        AnimationSource, Links3d, SceneAssetLinks, SpriteAnimatorSource, SpriteSource,
+        TilemapSource,
+    },
     cooked::{
         CookedPrefab, CookedRegistry, CookedScene, CookedSceneError, PreparedScene,
         PreparedSceneRow, UnknownComponentPolicy,
@@ -14,15 +19,52 @@ pub(in crate::workflow) fn registry() -> Result<CookedRegistry, CookedSceneError
     let mut registry = CookedRegistry::new();
     registry
         .register_builtins()?
+        .register::<AudioClipSource>()?
         .register::<MeshSkin2d>()?
         .register::<GpuParticleEmitter2d>()?;
     Ok(registry)
 }
 
-pub(in crate::workflow) fn component_links<'row>(
-    row: &PreparedSceneRow<'row>,
-) -> impl Iterator<Item = (AssetProductRef, NpakEntryKind, AssetReferenceDemand)> + use<'row> {
-    let images = [
+pub(in crate::workflow) fn visit_component_links(
+    row: &PreparedSceneRow<'_>,
+    mut visit: impl FnMut(AssetProductRef, NpakEntryKind, AssetReferenceDemand),
+) {
+    let mut immediate = |_, reference, kind| {
+        visit(reference, kind, AssetReferenceDemand::Immediate);
+    };
+    Links3d {
+        skybox: row.get(),
+        environment: row.get(),
+        probe: row.get(),
+        mesh: row.get(),
+        material: row.get(),
+        model: row.get(),
+        collider: row.get(),
+        billboard: row.get(),
+        particles: row.get(),
+        trail: row.get(),
+    }
+    .visit(&mut immediate);
+    if let Some(source) = row.get::<SpriteSource>() {
+        source.visit_asset_links(&mut immediate);
+    }
+    if let Some(source) = row.get::<TilemapSource>() {
+        source.visit_asset_links(&mut immediate);
+    }
+    if let Some(source) = row.get::<AnimationSource>() {
+        source.visit_asset_links(&mut immediate);
+    }
+    if let Some(source) = row.get::<SpriteAnimatorSource>() {
+        source.visit_asset_links(&mut immediate);
+    }
+    if let Some(source) = row.get::<AudioClipSource>() {
+        immediate(
+            "clip",
+            AssetProductRef::primary(source.clip),
+            NpakEntryKind::Audio,
+        );
+    }
+    for image in [
         row.get::<MeshSkin2d>()
             .and_then(|skin| skin.normal_map_source),
         row.get::<GpuParticleEmitter2d>()
@@ -30,7 +72,9 @@ pub(in crate::workflow) fn component_links<'row>(
     ]
     .into_iter()
     .flatten()
-    .map(|image| (image, NpakEntryKind::Image, AssetReferenceDemand::Immediate));
+    {
+        visit(image, NpakEntryKind::Image, AssetReferenceDemand::Immediate);
+    }
     let cells = row
         .get::<WorldPartitionGridSource>()
         .into_iter()
@@ -39,13 +83,13 @@ pub(in crate::workflow) fn component_links<'row>(
         .get::<StreamingVolume3d>()
         .into_iter()
         .flat_map(|volume| volume.scenes.iter().copied());
-    images.chain(cells.chain(volumes).map(|scene| {
-        (
+    for scene in cells.chain(volumes) {
+        visit(
             AssetProductRef::primary(scene),
             NpakEntryKind::Scene,
             AssetReferenceDemand::Deferred,
-        )
-    }))
+        );
+    }
 }
 
 pub(in crate::workflow) fn dependency_edges(
@@ -54,17 +98,17 @@ pub(in crate::workflow) fn dependency_edges(
 ) -> Result<Vec<AssetDependencyEdge>, CookedSceneError> {
     let registry = registry()?;
     fn edges(prepared: &PreparedScene<'_>) -> Vec<AssetDependencyEdge> {
-        prepared
-            .rows()
-            .flat_map(|row| component_links(&row))
-            .map(|(reference, kind, demand)| {
+        let mut edges = Vec::new();
+        for row in prepared.rows() {
+            visit_component_links(&row, |reference, kind, demand| {
                 let edge = match demand {
                     AssetReferenceDemand::Immediate => AssetDependencyKind::Hard,
                     AssetReferenceDemand::Deferred => AssetDependencyKind::Weak,
                 };
-                AssetDependencyEdge::new(reference, Some(kind), edge)
-            })
-            .collect()
+                edges.push(AssetDependencyEdge::new(reference, Some(kind), edge));
+            });
+        }
+        edges
     }
     if kind == NpakEntryKind::Scene {
         let scene = CookedScene::parse(bytes)?;

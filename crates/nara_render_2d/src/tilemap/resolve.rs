@@ -1,41 +1,13 @@
-use bevy_ecs::{
-    change_detection::{DetectChanges, Ref},
-    error::{BevyError, warn},
-    prelude::{Commands, Component, Entity, Or, Query, Res, ResMut, SystemSet, With, World},
+use nara_asset::{AssetError, AssetServer, AssetStates, Assets, LoadState, tilemap::TileSetAsset};
+use nara_ecs::{
+    Commands, DetectChanges, Entity, Or, Query, Ref, Res, ResMut, SystemSet, With, World,
+    bevy_ecs::error::{BevyError, warn},
 };
-use nara_asset::{
-    AssetError, AssetServer, AssetSlotRevision, AssetStates, AssetVersion, Assets, Handle,
-    LoadState, tilemap::TileSetAsset,
-};
-use nara_core::AssetId;
-
-use crate::components::TilemapSource;
+use nara_scene::{TilemapAsset, components::TilemapSource};
 
 /// Resolves tile sources after scene activation and asset publication.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, SystemSet)]
 pub struct ResolveTilemapAssets;
-
-/// The tileset request and validation status shared by presentation and physics.
-#[derive(Component)]
-pub struct TilemapAsset {
-    id: AssetId,
-    source_generation: u64,
-    handle: Option<Handle<TileSetAsset>>,
-    requested_version: Option<AssetVersion>,
-    revision: Option<AssetSlotRevision>,
-    valid: bool,
-}
-
-impl TilemapAsset {
-    /// The resident tileset if the grid and its tile indices have passed validation.
-    #[must_use]
-    pub fn ready(&self) -> Option<(Handle<TileSetAsset>, &AssetSlotRevision)> {
-        if !self.valid {
-            return None;
-        }
-        Some((self.handle?, self.revision.as_ref()?))
-    }
-}
 
 type TilemapSources<'w, 's> = Query<
     'w,

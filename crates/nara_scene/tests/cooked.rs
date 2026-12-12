@@ -2,9 +2,9 @@
 
 use std::collections::BTreeMap;
 
-use bevy_ecs::{component::Component, hierarchy::ChildOf, world::World};
 use nara_asset::{AssetProductRef, AssetRef, ImportedProductId};
 use nara_core::{AssetId, Color, DocumentId, EntityUuid, Vec2, vfs::VfsPath};
+use nara_ecs::{ChildOf, Component, World};
 use nara_reflect::{
     ComponentCodecError, ComponentSchemaCatalog, ComponentSchemaVersion, ComponentTypeId,
     ComponentValue, ComponentValueRef, PackedU16, Schema, TypeSchema, validate_component_value,
@@ -12,7 +12,7 @@ use nara_reflect::{
 use nara_scene::{
     Name,
     authoring::{
-        PrefabInstance, RawRon, SceneAsset, SceneComponent, SceneDocument, SceneEntity,
+        PrefabInstance, RawRon, SceneAssetRecord, SceneComponent, SceneDocument, SceneEntity,
         builtin_component_schemas, prefab::expand_prefabs,
     },
     components::{ColliderSource, SpriteSource, TilemapSource, Transform2d, Visibility},
@@ -154,7 +154,8 @@ fn authored_tilemap_keeps_packed_cells_and_its_tileset_reference_through_cook() 
         .unwrap();
     assert!(matches!(
         cook_flattened_scene(&parsed, &catalog()),
-        Err(CookSceneError::Tilemap { entity, .. }) if entity == id(21)
+        Err(CookSceneError::Component { entity, component, .. })
+            if entity == id(21) && component.as_str() == TilemapSource::COMPONENT_ID
     ));
 }
 
@@ -214,14 +215,14 @@ fn prefab_cook_is_deterministic_and_matches_the_native_authored_components() {
     let mut prefab = document(100, vec![child, parent]);
     prefab.assets.insert(
         "gate".into(),
-        SceneAsset {
+        SceneAssetRecord {
             id: asset(250),
             hint: VfsPath::new("assets/gate.mat2d.ron").unwrap(),
         },
     );
     prefab.assets.insert(
         "unused".into(),
-        SceneAsset {
+        SceneAssetRecord {
             id: asset(17),
             hint: VfsPath::new("assets/unused.png").unwrap(),
         },
@@ -332,7 +333,7 @@ fn cooked_product_keys_keep_source_and_product_identity() {
     let mut authored = document(201, vec![row]);
     authored.assets.insert(
         "bundle".into(),
-        SceneAsset {
+        SceneAssetRecord {
             id: source_id,
             hint: VfsPath::new("assets/bundle.glb").unwrap(),
         },

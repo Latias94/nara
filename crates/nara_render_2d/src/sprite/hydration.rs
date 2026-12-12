@@ -10,7 +10,8 @@ use nara_ecs::{
 };
 use nara_scene::{
     SceneUpdateSet,
-    components::{SpriteSource, Transform2d},
+    components::{SceneAssetLinks, SpriteSource, Transform2d},
+    register_scene_dependency_kinds,
 };
 
 use nara_render_core::image::{IMAGE_PLUGIN_ID, ImageAsset};
@@ -49,6 +50,7 @@ impl Plugin for SpriteSourceHydrationPlugin {
 
     fn build(&self, app: &mut App) -> Result<(), PluginError> {
         register_sprite_material_loader(app)?;
+        register_scene_dependency_kinds(app, SpriteSource::visit_asset_links)?;
         app.add_systems(
             CoreStage::TaskUpdate,
             hydrate_sprite_sources

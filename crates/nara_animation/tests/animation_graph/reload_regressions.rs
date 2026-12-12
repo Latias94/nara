@@ -1,5 +1,5 @@
-use bevy_ecs::component::Component;
 use nara_asset::Assets;
+use nara_ecs::Component;
 
 use super::*;
 use nara_animation::{Easing, PreparedPropertyWrite, PropertyKeyframe};

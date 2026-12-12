@@ -7,7 +7,8 @@ use nara_reflect::{
     encode_asset_reference_value,
 };
 use nara_scene::authoring::{
-    CompactValueError, SceneAsset, SceneComponent, SceneDocument, SceneDocumentError, SceneEntity,
+    CompactValueError, SceneAssetRecord, SceneComponent, SceneDocument, SceneDocumentError,
+    SceneEntity,
 };
 
 const SOURCE_UUID: &str = "0193a100-1111-7000-8000-000000000001";
@@ -60,7 +61,7 @@ fn native_locator_and_inspector_save_the_same_id_and_resolve_aliases() {
         if wire.starts_with('@') {
             scene.assets.insert(
                 "source".into(),
-                SceneAsset {
+                SceneAssetRecord {
                     id,
                     hint: VfsPath::new("textures/new.png").unwrap(),
                 },

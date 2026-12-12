@@ -1,12 +1,10 @@
-use bevy_ecs::prelude::World;
 use nara_asset::{
     AssetError, AssetHandleId, AssetProductRef, AssetServer, AssetSlotRevision, AssetStates,
     AssetVersion, Assets, Handle, LoadState, RuntimeAssetSource, is_runtime_asset_resident,
-    tilemap::TileSetAsset,
 };
 use nara_core::AssetId;
+use nara_ecs::World;
 
-use super::super::SceneDependencyValidators;
 use super::{
     ActivationKind, CookedScene, PendingScene, PreparedScene, SceneAsset, SceneDependencies,
     SceneError, SceneInstanceId, SceneInstantiateOptions, SceneLoadProgress, SceneLoadState,
@@ -423,35 +421,4 @@ pub(super) fn resident_scene(
             reference: AssetProductRef::primary(id),
             message: "the published scene is no longer resident".into(),
         })
-}
-
-pub(super) fn validate_resident_dependencies(
-    world: &World,
-    scene_id: AssetId,
-    prepared: &PreparedScene<'_>,
-) -> Result<(), SceneError> {
-    for (entity, map) in prepared.tilemap_sources() {
-        let reference = AssetProductRef::primary(map.tileset);
-        let tileset = world
-            .resource::<AssetServer>()
-            .get_product_handle(reference)
-            .and_then(|handle| world.resource::<Assets<TileSetAsset>>().get(handle))
-            .ok_or(SceneError::DependencyNotResident {
-                scene_id,
-                reference,
-            })?;
-        map.validate_tile_indices(tileset.tiles.len())
-            .map_err(|source| SceneError::Tilemap {
-                scene_id,
-                entity,
-                source,
-            })?;
-    }
-    if let Some(validators) = world.get_resource::<SceneDependencyValidators>() {
-        for validate in &validators.0 {
-            validate(world, prepared)
-                .map_err(|message| SceneError::DependencyValidationFailed { scene_id, message })?;
-        }
-    }
-    Ok(())
 }

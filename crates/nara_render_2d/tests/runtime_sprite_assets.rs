@@ -243,7 +243,7 @@ mod hydration {
     };
     use nara_render_core::image::ImagePlugin;
     use nara_scene::{
-        authoring::{SceneAsset, SceneDocument, SceneEntity},
+        authoring::{SceneAssetRecord, SceneDocument, SceneEntity},
         components::{SpriteSource, Transform2d, builtin_component_schemas},
         cook::cook_scene,
     };
@@ -653,7 +653,7 @@ mod hydration {
         let mut scene = SceneDocument::new("4f99b200-2a5e-4872-8d3d-000000000001".parse().unwrap());
         scene.assets.insert(
             "sprite_texture".into(),
-            SceneAsset {
+            SceneAssetRecord {
                 id: reference.source_id(),
                 hint: VfsPath::new("sprite.png").unwrap(),
             },

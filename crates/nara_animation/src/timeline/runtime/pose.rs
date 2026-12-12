@@ -1,8 +1,8 @@
 use std::{borrow::Cow, collections::BTreeMap, time::Duration};
 
-use bevy_ecs::prelude::{Entity, World};
 use nara_asset::{Assets, Handle, allocate_anonymous_handle};
 use nara_core::{Color, EntityUuid, Quat, Vec2, Vec3, Vec4};
+use nara_ecs::{Entity, World};
 use uuid::Uuid;
 
 use crate::timeline::{TimelineAsset, TimelineInterpolation, TimelineKeyframe, TimelineTrack};

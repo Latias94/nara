@@ -1,8 +1,8 @@
 use std::f32::consts::{FRAC_PI_3, FRAC_PI_4, PI};
 
-use bevy_ecs::component::Component;
 use nara_asset::AssetProductRef;
 use nara_core::{Color, EntityUuid, Vec3};
+use nara_ecs::Component;
 use nara_reflect::{ComponentCodecError, Schema};
 
 use super::physics3d::MeshColliderMode;

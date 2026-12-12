@@ -1,15 +1,14 @@
 use std::{borrow::Cow, sync::Arc, time::Duration};
 
-use bevy_ecs::{
-    entity::Entity,
-    prelude::{Component, Local, Message, Messages, Or, Query, QueryState, Res, With, World},
-    schedule::IntoScheduleConfigs,
-};
 use nara_app::{
     App, CoreStage, FixedTime, FixedUpdateSet, FrameCleanup, Plugin, PluginCategory,
     PluginDeclaration, PluginError, PluginId, VirtualTime,
 };
 use nara_core::Vec3;
+use nara_ecs::{
+    Component, Entity, IntoScheduleConfigs, Local, Message, Messages, Or, Query, QueryState, Res,
+    With, World,
+};
 use nara_reflect::{ComponentFieldPath, ComponentTypeId, Schema};
 
 use nara_scene::{

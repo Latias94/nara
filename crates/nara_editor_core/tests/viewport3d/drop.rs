@@ -11,7 +11,7 @@ use nara_editor_core::{
 use nara_editor_core::{EditorProject, viewport3d::commit_project_asset_drop_3d};
 use nara_scene::{
     authoring::{
-        PrefabInstance, SceneAsset, SceneDocument, SceneEntity, builtin_component_schemas,
+        PrefabInstance, SceneAssetRecord, SceneDocument, SceneEntity, builtin_component_schemas,
     },
     components::ModelScene3dSource,
     spatial::Transform3d,
@@ -23,8 +23,8 @@ fn entity(suffix: u8) -> EntityUuid {
         .unwrap()
 }
 
-fn source(path: &str) -> SceneAsset {
-    SceneAsset {
+fn source(path: &str) -> SceneAssetRecord {
+    SceneAssetRecord {
         id: "22222222-2222-4222-8222-222222222222".parse().unwrap(),
         hint: VfsPath::new(path).unwrap(),
     }

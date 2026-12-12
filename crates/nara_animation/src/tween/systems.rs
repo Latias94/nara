@@ -1,10 +1,6 @@
 use std::time::Duration;
 
-use bevy_ecs::{
-    change_detection::DetectChangesMut,
-    entity::Entity,
-    prelude::{Local, Messages, World},
-};
+use nara_ecs::{DetectChangesMut, Entity, Local, Messages, World};
 
 use super::{
     ActiveConcurrentTweens, ActiveTweenSequences, ActiveTweens2d, ActiveTweens3d, Tween2d, Tween3d,

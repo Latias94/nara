@@ -1,17 +1,13 @@
-use bevy_ecs::{
-    entity::EntityHashMap,
-    prelude::{Entity, Message, Query, Res, ResMut, Resource, World},
-    query::{Has, QueryState, With},
-    schedule::{IntoScheduleConfigs, ScheduleLabel, SystemSet},
-    system::{Local, SystemParam},
-};
 use nara_app::{
-    App, CoreStage, FixedUpdateSet, Plugin, PluginCategory, PluginDeclaration, PluginError,
-    PluginId, run_schedule_respecting_disabled_policy,
+    App, CoreStage, FixedUpdateSet, PluginError, run_schedule_respecting_disabled_policy,
 };
 use nara_core::Vec3;
+use nara_ecs::{
+    Entity, Has, IntoScheduleConfigs, Local, Message, Query, QueryState, Res, ResMut, Resource,
+    ScheduleLabel, SystemParam, SystemSet, With, World, bevy_ecs::entity::EntityHashMap,
+};
 
-use crate::spatial::{
+use super::{
     ChildOf, FloatingOrigin3d, FloatingOriginSettings3d, GlobalTransform3d, Spatial3dPass,
     SpatialSet, Transform3d, WorldOriginOffset3d, has_valid_spatial_ancestry_3d,
     propagate_spatial_3d,
@@ -66,54 +62,34 @@ impl WorldOriginRebasePoses3d {
     }
 }
 
-pub const SPATIAL_3D_PLUGIN_ID: PluginId = PluginId::new("nara.scene.spatial-3d");
-
-/// Installs 3D propagation and the floating origin barrier. Add [`FloatingOrigin3d`] to an
-/// anchor entity to opt into rebasing.
-#[derive(Default)]
-pub struct Spatial3dPlugin;
-
-impl Plugin for Spatial3dPlugin {
-    fn declaration() -> &'static PluginDeclaration {
-        const DECLARATION: PluginDeclaration =
-            PluginDeclaration::new(SPATIAL_3D_PLUGIN_ID, PluginCategory::Core);
-        &DECLARATION
-    }
-
-    fn build(&self, app: &mut App) -> Result<(), PluginError> {
-        nara_scene_data::spatial::Spatial3dPlugin.build(app)?;
-        app.include_disabled_entities_in_schedule(WorldOriginRebase)?
-            .init_resource::<WorldOriginOffset3d>()?
-            .init_resource::<FloatingOriginSettings3d>()?
-            .init_resource::<WorldOriginRebasePoses3d>()?
-            .add_message::<WorldOriginRebaseEvent>()?
-            .add_systems(
-                WorldOriginRebase,
-                (shift_roots, propagate_spatial_3d, capture_rebased_positions)
-                    .chain()
-                    .before(WorldOriginRebaseSet),
-            )?
-            .add_systems(
-                CoreStage::FixedUpdate,
-                rebase_origin
-                    .in_set(WorldOriginRebaseSet)
-                    .in_set(SpatialSet::AfterFixed)
-                    .in_set(FixedUpdateSet::Finalize)
-                    .after(Spatial3dPass(SpatialSet::AfterFixed)),
-            )?
-            .add_systems(
-                CoreStage::PostUpdate,
-                rebase_origin
-                    .in_set(WorldOriginRebaseSet)
-                    .in_set(SpatialSet::PostUpdate)
-                    .after(Spatial3dPass(SpatialSet::PostUpdate)),
-            )?;
-        Ok(())
-    }
-
-    fn finish(&self, app: &mut App) -> Result<(), PluginError> {
-        nara_scene_data::spatial::Spatial3dPlugin.finish(app)
-    }
+pub(super) fn install(app: &mut App) -> Result<(), PluginError> {
+    app.include_disabled_entities_in_schedule(WorldOriginRebase)?
+        .init_resource::<WorldOriginOffset3d>()?
+        .init_resource::<FloatingOriginSettings3d>()?
+        .init_resource::<WorldOriginRebasePoses3d>()?
+        .add_message::<WorldOriginRebaseEvent>()?
+        .add_systems(
+            WorldOriginRebase,
+            (shift_roots, propagate_spatial_3d, capture_rebased_positions)
+                .chain()
+                .before(WorldOriginRebaseSet),
+        )?
+        .add_systems(
+            CoreStage::FixedUpdate,
+            rebase_origin
+                .in_set(WorldOriginRebaseSet)
+                .in_set(SpatialSet::AfterFixed)
+                .in_set(FixedUpdateSet::Finalize)
+                .after(Spatial3dPass(SpatialSet::AfterFixed)),
+        )?
+        .add_systems(
+            CoreStage::PostUpdate,
+            rebase_origin
+                .in_set(WorldOriginRebaseSet)
+                .in_set(SpatialSet::PostUpdate)
+                .after(Spatial3dPass(SpatialSet::PostUpdate)),
+        )?;
+    Ok(())
 }
 
 type Anchors = QueryState<(Entity, &'static GlobalTransform3d), With<FloatingOrigin3d>>;
@@ -178,7 +154,7 @@ fn rebase_origin(world: &mut World, anchors: &mut Anchors) {
 #[derive(SystemParam)]
 pub struct SpatialRoots3d<'w, 's> {
     hierarchy: Query<'w, 's, (Option<&'static ChildOf>, Has<Transform3d>)>,
-    visited: Local<'s, bevy_ecs::entity::EntityHashSet>,
+    visited: Local<'s, nara_ecs::bevy_ecs::entity::EntityHashSet>,
 }
 
 impl SpatialRoots3d<'_, '_> {

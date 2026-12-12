@@ -2484,10 +2484,10 @@ dependencies = [
 name = "nara_animation"
 version = "0.1.0"
 dependencies = [
- "bevy_ecs",
  "nara_app",
  "nara_asset",
  "nara_core",
+ "nara_ecs",
  "nara_reflect",
  "nara_scene",
  "nara_scene_data",
@@ -2935,11 +2935,11 @@ dependencies = [
 name = "nara_scene"
 version = "0.1.0"
 dependencies = [
- "bevy_ecs",
  "blake3",
  "nara_app",
  "nara_asset",
  "nara_core",
+ "nara_ecs",
  "nara_reflect",
  "nara_scene_data",
  "ron",
@@ -2952,10 +2952,10 @@ dependencies = [
 name = "nara_scene_data"
 version = "0.1.0"
 dependencies = [
- "bevy_ecs",
  "nara_app",
  "nara_asset",
  "nara_core",
+ "nara_ecs",
  "nara_reflect",
  "ron",
  "serde",

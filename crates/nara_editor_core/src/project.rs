@@ -18,7 +18,7 @@ use nara_core::{
 use nara_project::{ProjectManifest, is_valid_plugin_id};
 use nara_reflect::{ComponentSchema, ComponentSchemaCatalog};
 use nara_scene::authoring::{
-    SceneAsset, SceneDocument, SceneDocumentError,
+    SceneAssetRecord, SceneDocument, SceneDocumentError,
     prefab::{PrefabError, expand_prefabs_for_editor},
 };
 use ron::{extensions::Extensions, value::RawValue};
@@ -382,11 +382,11 @@ impl EditorProject {
         }
     }
 
-    pub fn asset_reference(&self, path: &VfsPath) -> Option<SceneAsset> {
+    pub fn asset_reference(&self, path: &VfsPath) -> Option<SceneAssetRecord> {
         let record = self
             .database
             .record_for_path(&self.project_asset_path(path).ok()?)?;
-        Some(SceneAsset {
+        Some(SceneAssetRecord {
             id: record.stable_id(),
             hint: path.clone(),
         })

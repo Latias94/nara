@@ -1,5 +1,6 @@
 use std::{marker::PhantomData, sync::Arc};
 
+use nara_app::{App, PluginError};
 use nara_asset::{
     Asset, AssetProductRef, AssetServer, AssetStates, Assets, Handle, LoadState, image::ImageAsset,
 };
@@ -7,9 +8,13 @@ use nara_ecs::{
     Component, Entity, World,
     bevy_ecs::query::{Or, With, Without},
 };
-use nara_scene::components::{
-    Camera3dSource, EnvironmentMapSource, Fog3dSource, Mesh3dSource, Projection3dSource,
-    ReflectionProbe3dSource, SkyboxSource, StandardMaterialSource,
+use nara_scene::{
+    components::{
+        Billboard3dSource, Camera3dSource, EnvironmentMapSource, Fog3dSource, Mesh3dSource,
+        ModelScene3dSource, ParticleEmitter3dSource, Projection3dSource, ReflectionProbe3dSource,
+        SceneAssetLinks, SkyboxSource, StandardMaterialSource, Trail3dSource,
+    },
+    register_scene_dependency_kinds,
 };
 
 use crate::{
@@ -18,6 +23,18 @@ use crate::{
 };
 
 mod effects;
+
+pub(super) fn register_dependency_kinds(app: &mut App) -> Result<(), PluginError> {
+    register_scene_dependency_kinds(app, SkyboxSource::visit_asset_links)?;
+    register_scene_dependency_kinds(app, EnvironmentMapSource::visit_asset_links)?;
+    register_scene_dependency_kinds(app, ReflectionProbe3dSource::visit_asset_links)?;
+    register_scene_dependency_kinds(app, Mesh3dSource::visit_asset_links)?;
+    register_scene_dependency_kinds(app, StandardMaterialSource::visit_asset_links)?;
+    register_scene_dependency_kinds(app, ModelScene3dSource::visit_asset_links)?;
+    register_scene_dependency_kinds(app, Billboard3dSource::visit_asset_links)?;
+    register_scene_dependency_kinds(app, ParticleEmitter3dSource::visit_asset_links)?;
+    register_scene_dependency_kinds(app, Trail3dSource::visit_asset_links)
+}
 
 #[derive(Component)]
 struct FromScene<T: Component>(PhantomData<T>);

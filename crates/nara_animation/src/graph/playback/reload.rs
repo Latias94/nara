@@ -1,7 +1,7 @@
 use std::{collections::BTreeMap, f32::consts::TAU, mem::discriminant, time::Duration};
 
-use bevy_ecs::{entity::Entity, world::World};
 use nara_core::{Color, Quat, Vec2, Vec3, Vec4};
+use nara_ecs::{Entity, World};
 use nara_reflect::{ComponentCodecError, ComponentFieldPathError};
 
 use super::{MachineState, Node, NodeState, Playback, TickScratch};

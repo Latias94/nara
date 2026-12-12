@@ -6,11 +6,11 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
-bevy_ecs.workspace = true
 blake3 = { workspace = true, optional = true }
 nara_app.workspace = true
 nara_asset = { workspace = true, optional = true }
 nara_core.workspace = true
+nara_ecs.workspace = true
 nara_reflect = { workspace = true, optional = true }
 nara_scene_data.workspace = true
 ron = { workspace = true, optional = true }

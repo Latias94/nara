@@ -1,9 +1,9 @@
 use std::{borrow::Cow, ops::ControlFlow, time::Duration};
 
-use bevy_ecs::{component::Component, world::World};
 use nara_app::App;
 use nara_asset::AssetPlugin;
 use nara_core::{Quat, Vec3, Vec4};
+use nara_ecs::{Component, World};
 use nara_reflect::{
     ComponentCodecError, ComponentRegistryPlugin, ComponentTypeId, ComponentValueError, Schema,
 };

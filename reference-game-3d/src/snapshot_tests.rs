@@ -15,8 +15,7 @@ use nara::{
     scene::{
         SceneAsset, SceneManager,
         authoring::{
-            SceneAsset as SceneAssetAlias, SceneComponent, SceneDocument, SceneEntity,
-            builtin_component_schemas,
+            SceneAssetRecord, SceneComponent, SceneDocument, SceneEntity, builtin_component_schemas,
         },
         components::{Collider3dSource, ModelScene3dSource, RigidBody3dSource},
     },
@@ -300,7 +299,7 @@ fn snapshot_resolves_a_new_glb_and_its_auxiliary_products_without_cook() -> Game
     let mut document = SceneDocument::read(assets.join(ROOM))?;
     document.assets.insert(
         "preview_robot".into(),
-        SceneAssetAlias {
+        SceneAssetRecord {
             id,
             hint: VfsPath::new(file)?,
         },

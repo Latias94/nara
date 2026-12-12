@@ -1,12 +1,9 @@
 use std::time::Duration;
 
-use bevy_ecs::schedule::IntoScheduleConfigs;
-use bevy_ecs::{
-    entity_disabling::Disabled,
-    prelude::{Component, Messages, Query, Res},
-};
 use nara_app::{App, Plugin, PluginCategory, PluginDeclaration, PluginError, PluginId};
 use nara_core::Vec3;
+use nara_ecs::IntoScheduleConfigs;
+use nara_ecs::{Component, Disabled, Messages, Query, Res};
 use nara_scene::{
     FloatingOrigin3d, FloatingOriginSettings3d, WorldOriginOffset3d, WorldOriginRebase,
     WorldOriginRebaseEvent, WorldOriginRebaseSet,
@@ -284,7 +281,7 @@ fn rebase_initializes_handlers_added_to_the_world_after_startup() {
         .id();
     world.spawn((FloatingOrigin3d, Transform3d::from_translation(delta)));
     world
-        .resource_mut::<bevy_ecs::schedule::Schedules>()
+        .resource_mut::<nara_ecs::bevy_ecs::schedule::Schedules>()
         .add_systems(
             WorldOriginRebase,
             (|event: Res<WorldOriginRebaseEvent>, mut points: Query<&mut RetainedEffectPoint>| {
@@ -304,21 +301,15 @@ fn rebase_initializes_handlers_added_to_the_world_after_startup() {
 
 #[cfg(feature = "runtime")]
 #[test]
-fn a_propagation_only_plugin_does_not_satisfy_world_partition() {
+fn world_partition_requires_the_shared_spatial_plugin() {
     use nara_app::{AddPluginsError, Plugin, PluginPlanError};
     use nara_asset::AssetPlugin;
     use nara_reflect::ComponentRegistryPlugin;
     use nara_scene::{ScenePlugin, WorldPartitionPlugin, spatial::SPATIAL_3D_PLUGIN_ID};
-    use nara_scene_data::spatial::Spatial3dPlugin as PropagationPlugin;
 
     let mut app = App::new();
-    app.add_plugins((
-        AssetPlugin,
-        ComponentRegistryPlugin,
-        ScenePlugin,
-        PropagationPlugin,
-    ))
-    .unwrap();
+    app.add_plugins((AssetPlugin, ComponentRegistryPlugin, ScenePlugin))
+        .unwrap();
     let result = app.add_plugin(WorldPartitionPlugin);
     assert!(matches!(
         result,
@@ -326,9 +317,11 @@ fn a_propagation_only_plugin_does_not_satisfy_world_partition() {
             if plugin == WorldPartitionPlugin::declaration().id && required == SPATIAL_3D_PLUGIN_ID
     ));
     assert_eq!(Spatial3dPlugin::declaration().id, SPATIAL_3D_PLUGIN_ID);
-    app.add_plugins((Spatial3dPlugin, WorldPartitionPlugin))
-        .unwrap();
+    app.add_plugins((
+        nara_scene_data::spatial::Spatial3dPlugin,
+        WorldPartitionPlugin,
+    ))
+    .unwrap();
     app.update_with_delta(Duration::ZERO).unwrap();
-    assert!(app.has_plugin(PropagationPlugin::declaration().id));
     assert!(app.has_plugin(SPATIAL_3D_PLUGIN_ID));
 }

@@ -1,0 +1,100 @@
+use nara_asset::{AssetProductRef, NpakEntryKind, convex_hull::convex_collision_kind};
+use nara_reflect::Schema;
+
+use super::{
+    AnimationSource, Billboard3dSource, Collider3dSource, EnvironmentMapSource, Mesh3dSource,
+    ModelScene3dSource, ParticleEmitter3dSource, ReflectionProbe3dSource, SkyboxSource,
+    SpriteAnimatorSource, SpriteSource, StandardMaterialSource, TilemapSource, Trail3dSource,
+};
+
+/// Receives the field, exact product reference, and expected kind of a dependency.
+pub type SceneAssetLinkVisitor<'a> = dyn FnMut(&'static str, AssetProductRef, NpakEntryKind) + 'a;
+
+/// The typed asset links of an authored component, shared by Cook and its runtime plugin.
+pub trait SceneAssetLinks: Schema {
+    fn visit_asset_links(&self, visit: &mut SceneAssetLinkVisitor<'_>);
+}
+
+macro_rules! asset_links {
+    ($component:ty, $source:ident, $( $field:ident: $reference:expr => $kind:expr ),+ $(,)?) => {
+        impl SceneAssetLinks for $component {
+            fn visit_asset_links(&self, visit: &mut SceneAssetLinkVisitor<'_>) {
+                let $source = self;
+                $(if let Some(reference) = $reference {
+                    visit(stringify!($field), reference, $kind);
+                })+
+            }
+        }
+    };
+}
+
+use NpakEntryKind::{
+    Image, Material, Material3d, Mesh, Model, PropertyAnimation, SpriteAnimation, TileSet,
+};
+
+asset_links!(SpriteSource, sprite,
+    image: sprite.image.map(AssetProductRef::primary) => Image,
+    material: sprite.material.map(AssetProductRef::primary) => Material,
+    normal_map: sprite.normal_map => Image,
+);
+asset_links!(TilemapSource, map, tileset: Some(AssetProductRef::primary(map.tileset)) => TileSet);
+asset_links!(AnimationSource, source, clip: Some(AssetProductRef::primary(source.clip)) => PropertyAnimation);
+asset_links!(SpriteAnimatorSource, source, set: Some(AssetProductRef::primary(source.set)) => SpriteAnimation);
+
+asset_links!(SkyboxSource, source, image: source.image => Image);
+asset_links!(EnvironmentMapSource, source, image: Some(source.image) => Image);
+asset_links!(ReflectionProbe3dSource, source, image: Some(source.image) => Image);
+asset_links!(Mesh3dSource, source, mesh: Some(source.mesh) => Mesh);
+asset_links!(StandardMaterialSource, source, material: Some(source.material) => Material3d);
+asset_links!(ModelScene3dSource, source,
+    model: Some(source.model) => Model,
+    material: source.material => Material3d,
+);
+asset_links!(Collider3dSource, source, mesh: source.mesh => {
+    if source.convex_hull_product().is_some() { convex_collision_kind() } else { Mesh }
+});
+asset_links!(Billboard3dSource, source, texture: source.texture => Image);
+asset_links!(ParticleEmitter3dSource, source,
+    texture: source.texture => Image,
+    mesh: source.mesh => Mesh,
+);
+asset_links!(Trail3dSource, source, texture: source.texture => Image);
+
+/// The 3D component links inspected together by authoring and delivery tools.
+#[derive(Default)]
+pub struct Links3d<'a> {
+    pub skybox: Option<&'a SkyboxSource>,
+    pub environment: Option<&'a EnvironmentMapSource>,
+    pub probe: Option<&'a ReflectionProbe3dSource>,
+    pub mesh: Option<&'a Mesh3dSource>,
+    pub material: Option<&'a StandardMaterialSource>,
+    pub model: Option<&'a ModelScene3dSource>,
+    pub collider: Option<&'a Collider3dSource>,
+    pub billboard: Option<&'a Billboard3dSource>,
+    pub particles: Option<&'a ParticleEmitter3dSource>,
+    pub trail: Option<&'a Trail3dSource>,
+}
+
+impl Links3d<'_> {
+    pub fn visit(&self, visit: &mut SceneAssetLinkVisitor<'_>) {
+        macro_rules! visit_sources {
+            ($($source:ident),* $(,)?) => {
+                $(if let Some(source) = self.$source {
+                    source.visit_asset_links(visit);
+                })*
+            };
+        }
+        visit_sources!(
+            skybox,
+            environment,
+            probe,
+            mesh,
+            material,
+            model,
+            collider,
+            billboard,
+            particles,
+            trail
+        );
+    }
+}

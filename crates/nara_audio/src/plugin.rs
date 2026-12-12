@@ -175,14 +175,21 @@ fn register_schemas(app: &mut App) -> Result<(), PluginError> {
 
 #[cfg(feature = "scene-runtime")]
 fn register_clip_source(app: &mut App) -> Result<(), PluginError> {
-    use nara_scene::RegisterSceneComponent as _;
+    use nara_asset::{AssetProductRef, NpakEntryKind};
+    use nara_scene::{RegisterSceneComponent as _, register_scene_dependency_kinds};
 
     app.register_scene_component::<crate::AudioClipSource>()
         .map_err(|error| PluginError::SetupFailed {
             plugin: AUDIO_PLUGIN_ID,
             message: error.to_string(),
         })?;
-    Ok(())
+    register_scene_dependency_kinds(app, |source: &crate::AudioClipSource, visit| {
+        visit(
+            "clip",
+            AssetProductRef::primary(source.clip),
+            NpakEntryKind::Audio,
+        );
+    })
 }
 
 fn register_loaders(app: &mut App) -> Result<(), PluginError> {

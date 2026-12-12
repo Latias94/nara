@@ -1,12 +1,10 @@
 use std::{collections::BTreeSet, time::Duration};
 
-use bevy_ecs::{
-    prelude::{Commands, Component, Entity, Query, Res, Resource},
-    schedule::IntoScheduleConfigs,
-    system::SystemParam,
-};
 use nara_app::{App, CoreStage, FixedTime, FixedUpdateSet, PluginError, RealTime, VirtualTime};
 use nara_core::{Timer, TimerMode};
+use nara_ecs::{
+    Commands, Component, Entity, IntoScheduleConfigs, Query, Res, Resource, SystemParam,
+};
 
 use crate::spatial::SpatialSet;
 

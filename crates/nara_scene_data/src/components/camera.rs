@@ -1,5 +1,5 @@
-use bevy_ecs::component::Component;
 use nara_core::Color;
+use nara_ecs::Component;
 use nara_reflect::Schema;
 
 use crate::spatial::Transform2d;

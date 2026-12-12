@@ -158,6 +158,7 @@ impl Plugin for Render3dPlugin {
             }
         })?;
         register_model_asset_loaders(app)?;
+        authored::register_dependency_kinds(app)?;
         model_scene::install(app)?;
         nara_render_core::scene3d::install_camera3d_extraction(app)?;
         lod::install(app)?;

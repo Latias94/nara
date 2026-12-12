@@ -1,5 +1,5 @@
-use bevy_ecs::component::Component;
 use nara_core::{Aabb3d, BoundingSphere, Mat4, Vec3, Vec4};
+use nara_ecs::Component;
 
 /// Whether a renderer found the entity visible to at least one view in its latest cull pass.
 /// This result is distinct from the hierarchy's inherited visibility policy.

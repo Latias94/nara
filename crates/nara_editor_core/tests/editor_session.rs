@@ -15,7 +15,7 @@ use nara_reflect::{
 };
 use nara_scene::{
     authoring::{
-        PrefabInstance, RawRon, SceneAsset, SceneComponent, SceneDocument, SceneEntity,
+        PrefabInstance, RawRon, SceneAssetRecord, SceneComponent, SceneDocument, SceneEntity,
         SpriteSource, UnknownComponent, builtin_component_schemas, prefab::PrefabError,
     },
     spatial::Transform2d,
@@ -33,8 +33,8 @@ fn document() -> SceneDocument {
     )
 }
 
-fn prefab_asset(number: u64, hint: &str) -> SceneAsset {
-    SceneAsset {
+fn prefab_asset(number: u64, hint: &str) -> SceneAssetRecord {
+    SceneAssetRecord {
         id: AssetId::try_from_uuid(id(number).as_uuid()).unwrap(),
         hint: VfsPath::new(hint).unwrap(),
     }
@@ -1093,7 +1093,7 @@ fn saving_after_moving_a_png_and_its_sidecar_updates_the_hint_and_keeps_the_id()
     let saved = SceneDocument::read_with(&path, session.registry().catalog().components()).unwrap();
     assert_eq!(
         saved.assets["cell"],
-        SceneAsset {
+        SceneAssetRecord {
             id: image.id,
             hint: new
         }

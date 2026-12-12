@@ -8,10 +8,6 @@ use std::{
     time::Duration,
 };
 
-use bevy_ecs::{
-    component::Component, entity::Entity, lifecycle::HookContext, message::Messages,
-    resource::Resource, world::DeferredWorld,
-};
 use nara_animation::{
     AnimationPlayer, AnimationPlugin, AnimationTargetEntities, Easing, KeyframeValue,
     PreparedPropertyWrite, PropertyAnimationClip, PropertyAnimationError, PropertyAnimationEvent,
@@ -31,6 +27,10 @@ use nara_asset::{
     source::{MemoryAssetSource, asset_id_path},
 };
 use nara_core::{AssetId, Color, EntityUuid, Quat, Vec2, Vec3, Vec4};
+use nara_ecs::{
+    Component, Entity, Messages, Resource, bevy_ecs::lifecycle::HookContext,
+    bevy_ecs::world::DeferredWorld,
+};
 use nara_reflect::{
     ComponentCodecError, ComponentFieldPathError, ComponentFieldPathSegment,
     ComponentRegistryPlugin, ComponentSchemaCatalog, ComponentTypeId, Schema,
@@ -986,21 +986,19 @@ fn a_removed_slot_is_requested_once_before_task_update_consumes_the_request() {
     let before = requests.load(Ordering::Relaxed);
 
     app.world_mut().unwrap().resource_scope(
-        |world, mut assets: bevy_ecs::change_detection::Mut<Assets<PropertyAnimationClip>>| {
-            world.resource_scope(
-                |world, mut states: bevy_ecs::change_detection::Mut<AssetStates>| {
-                    assert!(
-                        assets
-                            .remove_with_state(
-                                clip,
-                                &mut states,
-                                &mut world.resource_mut::<AssetEvents>()
-                            )
-                            .unwrap()
-                            .is_some()
-                    );
-                },
-            );
+        |world, mut assets: nara_ecs::Mut<Assets<PropertyAnimationClip>>| {
+            world.resource_scope(|world, mut states: nara_ecs::Mut<AssetStates>| {
+                assert!(
+                    assets
+                        .remove_with_state(
+                            clip,
+                            &mut states,
+                            &mut world.resource_mut::<AssetEvents>()
+                        )
+                        .unwrap()
+                        .is_some()
+                );
+            });
         },
     );
     for _ in 0..4 {

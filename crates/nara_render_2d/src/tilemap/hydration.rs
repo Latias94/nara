@@ -1,18 +1,28 @@
 use std::sync::Arc;
 
-use nara_app::{App, CoreStage, Plugin, PluginCategory, PluginDeclaration, PluginError, PluginId};
-use nara_asset::{AssetServer, AssetSlotRevision, AssetStates, Assets, Handle};
-use nara_core::AssetId;
+use nara_app::{
+    App, CoreStage, FixedUpdateSet, Plugin, PluginCategory, PluginDeclaration, PluginError,
+    PluginId,
+};
+use nara_asset::{
+    AssetLoadSet, AssetProductRef, AssetServer, AssetSlotRevision, AssetStates, Assets, Handle,
+};
+use nara_core::{AssetId, EntityUuid};
 use nara_ecs::{
     Commands, Component, DetectChanges, Entity, EntityWorldMut, Or, Query, Ref, Res, ResMut, With,
     World,
     bevy_ecs::error::{BevyError, warn},
     schedule::{IntoScheduleConfigs, SystemSet},
 };
-use nara_scene::{ResolveTilemapAssets, SCENE_PLUGIN_ID, TilemapAsset, components::TilemapSource};
+use nara_scene::{
+    SCENE_PLUGIN_ID, SceneUpdateSet, TilemapAsset,
+    components::{SceneAssetLinks, TilemapSource},
+    register_scene_dependency_kinds, register_scene_dependency_validator,
+};
 
 use nara_render_core::image::{IMAGE_PLUGIN_ID, ImageAsset};
 
+use super::resolve::{ResolveTilemapAssets, resolve_tilemap_assets};
 use super::{TileCell, TileCoord, TileIndex, TileLayer, TileSet, TileSetAsset, Tilemap};
 
 const ID: PluginId = PluginId::new("nara.tilemap-source-hydration");
@@ -35,7 +45,20 @@ impl Plugin for TilemapSourceHydrationPlugin {
     }
 
     fn build(&self, app: &mut App) -> Result<(), PluginError> {
+        register_scene_dependency_kinds(app, TilemapSource::visit_asset_links)?;
+        register_scene_dependency_validator(app, validate_resident_tileset)?;
         app.add_systems(
+            CoreStage::TaskUpdate,
+            resolve_tilemap_assets
+                .in_set(ResolveTilemapAssets)
+                .after(AssetLoadSet::Publish)
+                .after(SceneUpdateSet),
+        )?
+        .add_systems(
+            CoreStage::FixedUpdate,
+            resolve_tilemap_assets.in_set(FixedUpdateSet::Prepare),
+        )?
+        .add_systems(
             CoreStage::TaskUpdate,
             hydrate_tilemaps
                 .in_set(TilemapSourceHydrationSet)
@@ -43,6 +66,23 @@ impl Plugin for TilemapSourceHydrationPlugin {
         )?;
         Ok(())
     }
+}
+
+fn validate_resident_tileset(
+    world: &World,
+    entity: EntityUuid,
+    source: &TilemapSource,
+) -> Result<(), String> {
+    let reference = AssetProductRef::primary(source.tileset);
+    let tileset = world
+        .resource::<AssetServer>()
+        .get_product_handle(reference)
+        .and_then(|handle| world.resource::<Assets<TileSetAsset>>().get(handle))
+        .ok_or_else(|| format!("tilemap on {entity} needs resident tileset '{reference}'"))?;
+    source
+        .validate()
+        .and_then(|()| source.validate_tile_indices(tileset.tiles.len()))
+        .map_err(|error| format!("invalid tilemap on {entity}: {error}"))
 }
 
 #[derive(Component, Default)]

@@ -10,7 +10,7 @@ use nara_reflect::{
     ComponentTypeId, ComponentValue, ComponentValueKind, ComponentValueShape,
 };
 use nara_scene::authoring::{
-    CompactValueError, PrefabInstance, RawRon, SceneAsset, SceneComponent, SceneDocument,
+    CompactValueError, PrefabInstance, RawRon, SceneAssetRecord, SceneComponent, SceneDocument,
     SceneDocumentError, SceneEntity, UnknownComponent,
     prefab::{
         ExpandedScene, MAX_EXPANDED_ENTITIES, MAX_PREFAB_DEPTH, PrefabError, PrefabOverrideError,
@@ -462,7 +462,7 @@ fn override_references_and_aliases_keep_the_declaring_documents_scope() {
     let mut prefab = document([root, entity(12, Some(11)), entity(13, Some(11))]);
     prefab.assets.insert(
         "selected".to_owned(),
-        SceneAsset {
+        SceneAssetRecord {
             id: asset_id(20),
             hint: VfsPath::new("prefab.png").unwrap(),
         },
@@ -480,7 +480,7 @@ fn override_references_and_aliases_keep_the_declaring_documents_scope() {
     let mut scene = document([mounted, entity(12, None)]);
     scene.assets.insert(
         "selected".to_owned(),
-        SceneAsset {
+        SceneAssetRecord {
             id: asset_id(30),
             hint: VfsPath::new("scene.png").unwrap(),
         },

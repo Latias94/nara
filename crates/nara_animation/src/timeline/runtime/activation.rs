@@ -1,10 +1,11 @@
 use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
 
-use bevy_ecs::{
-    entity::Entity,
-    entity_disabling::Disabled,
-    lifecycle::{Insert, Remove},
-    prelude::{On, ResMut, Resource, World},
+use nara_ecs::{
+    Disabled, Entity, On, ResMut, Resource, World,
+    bevy_ecs::{
+        entity_disabling::DefaultQueryFilters,
+        lifecycle::{Insert, Remove},
+    },
 };
 
 #[derive(Clone, Copy)]
@@ -32,8 +33,22 @@ impl ActivationDisables {
     }
 
     pub(super) fn suspends(world: &World, entity: Entity) -> bool {
-        world.get::<Disabled>(entity).is_some()
-            && world.resource::<Self>().owner(entity) != Some(entity)
+        let Ok(row) = world.get_entity(entity) else {
+            return false;
+        };
+        if row.contains::<Disabled>() && world.resource::<Self>().owner(entity) != Some(entity) {
+            return true;
+        }
+        // Timeline can release its own Disabled marker. Custom disabling components belong to
+        // their owners and always suspend playback.
+        let disabled = world.component_id::<Disabled>();
+        world
+            .get_resource::<DefaultQueryFilters>()
+            .is_some_and(|filters| {
+                filters
+                    .disabling_ids()
+                    .any(|id| Some(id) != disabled && row.contains_id(id))
+            })
     }
 
     pub(super) fn inserted(event: On<Insert<Disabled>>, mut sources: ResMut<Self>) {

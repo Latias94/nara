@@ -1,11 +1,6 @@
 use std::collections::HashMap;
 
-use bevy_ecs::{
-    change_detection::DetectChangesMut,
-    component::{Component, Mutable},
-    entity::Entity,
-    world::World,
-};
+use nara_ecs::{Component, DetectChangesMut, Entity, World, bevy_ecs::component::Mutable};
 use nara_reflect::{
     ComponentFieldPath, ComponentTypeId, ComponentValue, Schema, SchemaPropertyOps,
 };

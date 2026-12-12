@@ -1,6 +1,6 @@
-use bevy_ecs::component::Component;
 use nara_asset::AssetProductRef;
 use nara_core::{Color, Vec2, Vec3};
+use nara_ecs::Component;
 use nara_reflect::Schema;
 
 use crate::spatial::Transform3d;

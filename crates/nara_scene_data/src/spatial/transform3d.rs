@@ -1,5 +1,5 @@
-use bevy_ecs::component::Component;
 use nara_core::{Affine3A, Mat3, Mat4, Quat, Vec3, Vec4, try_decompose_affine_trs};
+use nara_ecs::Component;
 
 use super::InheritedVisibility;
 

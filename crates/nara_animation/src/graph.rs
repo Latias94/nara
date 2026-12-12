@@ -23,9 +23,9 @@ mod state_machine;
 use std::time::Duration;
 
 #[cfg(feature = "runtime")]
-use bevy_ecs::{entity::Entity, message::Message};
-#[cfg(feature = "runtime")]
 use nara_asset::Handle;
+#[cfg(feature = "runtime")]
+use nara_ecs::{Entity, Message};
 
 #[cfg(feature = "runtime")]
 use super::{PropertyAnimationClip, PropertyAnimationError};

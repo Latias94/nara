@@ -15,7 +15,7 @@ use thiserror::Error;
 
 use super::{
     super::{
-        CompactValueError, RawRon, SceneAsset, SceneEntity,
+        CompactValueError, RawRon, SceneAssetRecord, SceneEntity,
         compact::{self, ValueShape},
     },
     MAX_PREFAB_DEPTH,
@@ -206,7 +206,7 @@ pub fn encode_override_value(
     path: &PrefabOverridePath,
     value: &ComponentValue,
     schemas: &ComponentSchemaCatalog,
-    assets: &BTreeMap<String, SceneAsset>,
+    assets: &BTreeMap<String, SceneAssetRecord>,
 ) -> Result<RawRon, PrefabOverrideError> {
     let schema = path.value_schema(schemas)?;
     schema.validate_choices(value)?;
@@ -223,7 +223,7 @@ pub fn decode_override_value(
     path: &PrefabOverridePath,
     value: &RawRon,
     schemas: &ComponentSchemaCatalog,
-    assets: &BTreeMap<String, SceneAsset>,
+    assets: &BTreeMap<String, SceneAssetRecord>,
 ) -> Result<ComponentValue, PrefabOverrideError> {
     let schema = path.value_schema(schemas)?;
     let value = compact::decode_value(value, &schema.shape, schema.depth, assets)?;

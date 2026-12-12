@@ -103,7 +103,7 @@ fn document_io(path: &Path, source: io::Error) -> SceneDocumentError {
 #[derive(Debug, Clone, PartialEq)]
 pub struct SceneDocument {
     pub id: DocumentId,
-    pub assets: BTreeMap<String, SceneAsset>,
+    pub assets: BTreeMap<String, SceneAssetRecord>,
     pub entities: Vec<SceneEntity>,
     /// Runtime lookup data retained when a flattened document is used as a Play snapshot.
     pub animation_targets: AnimationTargetBindings,
@@ -363,7 +363,7 @@ impl<'a> SceneSchemaRebind<'a> {
     pub fn rebind_rows(
         &self,
         entities: &mut [SceneEntity],
-        assets: &BTreeMap<String, SceneAsset>,
+        assets: &BTreeMap<String, SceneAssetRecord>,
     ) -> Result<Vec<SceneDocumentError>, SceneDocumentError> {
         rebind_rows(entities, assets, Some(&self.previous), &self.current)
     }
@@ -371,7 +371,7 @@ impl<'a> SceneSchemaRebind<'a> {
 
 fn rebind_rows(
     entities: &mut [SceneEntity],
-    assets: &BTreeMap<String, SceneAsset>,
+    assets: &BTreeMap<String, SceneAssetRecord>,
     previous: Option<&compact::Schemas<'_>>,
     current: &compact::Schemas<'_>,
 ) -> Result<Vec<SceneDocumentError>, SceneDocumentError> {
@@ -440,7 +440,7 @@ fn rebind_rows(
 fn preserve_component(
     value: &ComponentValue,
     schema: &ComponentSchema,
-    assets: &BTreeMap<String, SceneAsset>,
+    assets: &BTreeMap<String, SceneAssetRecord>,
 ) -> Result<RawRon, CompactValueError> {
     if schema
         .fields()
@@ -468,7 +468,7 @@ fn validate_component_id(
 
 /// An asset alias binds a short source name to an ID and an asset-root-relative path hint.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SceneAsset {
+pub struct SceneAssetRecord {
     pub id: AssetId,
     pub hint: VfsPath,
 }
@@ -491,9 +491,10 @@ impl SceneEntity {
         impl Iterator<Item = (nara_asset::AssetProductRef, nara_asset::NpakEntryKind)> + use<>,
         SceneComponentError,
     > {
-        use crate::links3d::Links3d;
+        use crate::components::Links3d;
 
-        Ok(Links3d {
+        let mut links = Vec::new();
+        Links3d {
             skybox: self.typed()?.as_ref(),
             environment: self.typed()?.as_ref(),
             probe: self.typed()?.as_ref(),
@@ -505,8 +506,8 @@ impl SceneEntity {
             particles: self.typed()?.as_ref(),
             trail: self.typed()?.as_ref(),
         }
-        .iter()
-        .map(|(_, reference, kind)| (reference, kind)))
+        .visit(&mut |_, reference, kind| links.push((reference, kind)));
+        Ok(links.into_iter())
     }
 
     #[must_use]

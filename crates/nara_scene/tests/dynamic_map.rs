@@ -2,8 +2,8 @@
 
 use std::collections::BTreeMap;
 
-use bevy_ecs::component::Component;
 use nara_core::{AssetId, DocumentId, EntityUuid};
+use nara_ecs::Component;
 use nara_reflect::{ComponentSchemaCatalog, ComponentValue, Schema};
 use nara_scene::authoring::{
     PrefabInstance, RawRon, SceneDocument, SceneEntity,
@@ -277,7 +277,7 @@ fn native_postcard_and_scene_cook_agree_at_nested_dynamic_map_depth_limit() {
 #[cfg(feature = "cook")]
 #[test]
 fn sparse_prefab_dynamic_defaults_remap_and_support_overrides_before_and_after_ron() {
-    use bevy_ecs::world::World;
+    use nara_ecs::World;
     use nara_scene::{
         authoring::SceneComponent,
         cook::cook_scene,
@@ -430,8 +430,8 @@ fn prefab_overrides_replace_individual_entries_and_the_whole_dynamic_map() {
 #[cfg(feature = "cook")]
 #[test]
 fn cook_records_dynamic_asset_dependencies_and_checks_references_on_nscn_load() {
-    use bevy_ecs::world::World;
     use nara_asset::AssetProductRef;
+    use nara_ecs::World;
     use nara_scene::{
         cook::cook_scene,
         cooked::{CookedRegistry, CookedScene, CookedSceneError},

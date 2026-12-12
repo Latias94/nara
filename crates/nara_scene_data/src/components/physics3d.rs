@@ -1,8 +1,8 @@
 use std::sync::Arc;
 
-use bevy_ecs::component::Component;
 use nara_asset::{AssetProductRef, model::MeshAsset};
 use nara_core::Vec3;
+use nara_ecs::Component;
 use nara_reflect::{ComponentCodecError, PackedF32, PackedU32, Schema};
 
 use crate::spatial::Transform3d;

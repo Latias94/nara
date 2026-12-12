@@ -1,6 +1,6 @@
 #![cfg(feature = "cook")]
-use bevy_ecs::{component::Component, world::World};
 use nara_core::{Vec2, Vec3};
+use nara_ecs::{Component, World};
 use nara_reflect::{ComponentSchemaCatalog, Schema, validate_component_value};
 use nara_scene::{
     Spline2d, Spline3d, SplineCurve2d, SplineCurve3d, SplineKind, SplineKnot2d,

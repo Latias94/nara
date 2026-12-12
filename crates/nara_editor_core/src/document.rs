@@ -14,7 +14,7 @@ use nara_reflect::{
     ComponentTypeId, ComponentValue,
 };
 use nara_scene::authoring::{
-    AuthoringSpatialSnapshot, SceneAsset, SceneComponent, SceneDocument, SceneDocumentError,
+    AuthoringSpatialSnapshot, SceneAssetRecord, SceneComponent, SceneDocument, SceneDocumentError,
     SceneEntity, SceneSchemaRebind,
     prefab::{ExpandedScene, PrefabError, PrefabOverrideError},
 };
@@ -63,7 +63,7 @@ impl DocumentRevision {
 /// Typed changes to an authored scene or prefab. A batch is admitted as a single edit.
 #[derive(Debug, Clone)]
 pub enum EditorCommand {
-    DeclareAsset(SceneAsset),
+    DeclareAsset(SceneAssetRecord),
     Create(SceneEntity),
     Delete(Vec<EntityUuid>),
     Rename {
@@ -807,7 +807,7 @@ impl EditorSession {
         prefabs::collect_authored_assets(scene, &self.registry, &mut referenced);
         for id in referenced {
             if let Some(path) = hint(id) {
-                prefabs::declare_asset(&mut assets, SceneAsset { id, hint: path });
+                prefabs::declare_asset(&mut assets, SceneAssetRecord { id, hint: path });
             }
         }
         if assets == scene.assets {

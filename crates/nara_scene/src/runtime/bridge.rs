@@ -5,10 +5,7 @@ use std::{
     sync::atomic::{AtomicU64, Ordering},
 };
 
-use bevy_ecs::{
-    prelude::{Entity, Resource, World},
-    world::WorldId,
-};
+use nara_ecs::{Entity, Resource, World, bevy_ecs::world::WorldId};
 #[cfg(any(feature = "serde", feature = "postcard"))]
 use nara_reflect::ComponentValueDecodeBudget;
 use nara_reflect::{

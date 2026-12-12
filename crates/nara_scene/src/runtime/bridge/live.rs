@@ -2,11 +2,8 @@
 
 use std::{collections::VecDeque, io};
 
-use bevy_ecs::{
-    message::{MessageCursor, Messages},
-    prelude::Resource,
-};
 use nara_core::{AssetId, DocumentId};
+use nara_ecs::{Messages, Resource, bevy_ecs::message::MessageCursor};
 use nara_reflect::{
     RuntimeAccessError::*,
     runtime_wire::{decode_json_seed, encode_json_to_writer},
@@ -373,7 +370,7 @@ impl Default for LiveReceiptLimits {
 #[derive(Debug, Resource)]
 struct LiveSession {
     epoch: u64,
-    world: bevy_ecs::world::WorldId,
+    world: nara_ecs::bevy_ecs::world::WorldId,
     limits: RuntimeBridgeLimits,
     startup: Option<LiveStartupScene>,
     main_scene: Option<LiveScene>,
@@ -434,7 +431,7 @@ pub fn observe_live_startup(world: &mut World) {
     if !LiveSession::current(world).is_some_and(|live| live.main_scene.is_none()) {
         return;
     }
-    world.resource_scope(|world, mut live: bevy_ecs::prelude::Mut<LiveSession>| {
+    world.resource_scope(|world, mut live: nara_ecs::Mut<LiveSession>| {
         let activated = live.startup.and_then(|startup| {
             let messages = world.get_resource::<Messages<SceneEvent>>()?;
             live.activation_cursor
@@ -600,7 +597,7 @@ fn dispatch(
             LiveBridgeResponse::OperationStatus(live.lookup(key))
         }
         LiveBridgeRequest::ReliableWrite(batch) => {
-            return world.resource_scope(|world, mut live: bevy_ecs::prelude::Mut<LiveSession>| {
+            return world.resource_scope(|world, mut live: nara_ecs::Mut<LiveSession>| {
                 let (receipt, mutated) = write_batch(world, &mut live, limits, stamp, batch)?;
                 Ok((LiveBridgeResponse::Receipt(receipt), mutated))
             });

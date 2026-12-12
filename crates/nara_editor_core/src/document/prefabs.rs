@@ -9,7 +9,7 @@ use nara_reflect::{
     ComponentValueShape, validate_component_value,
 };
 use nara_scene::authoring::{
-    PrefabInstance, RawRon, SceneAsset, SceneComponent, SceneDocument, SceneEntity,
+    PrefabInstance, RawRon, SceneAssetRecord, SceneComponent, SceneDocument, SceneEntity,
     prefab::{
         ExpandedScene, PrefabOverridePath, decode_override_value, encode_override_value,
         expand_prefabs_for_editor,
@@ -309,7 +309,10 @@ pub(super) fn expand_resolving<'a>(
     Ok(Some(Arc::new(scene)))
 }
 
-pub(super) fn declare_asset(assets: &mut BTreeMap<String, SceneAsset>, asset: SceneAsset) {
+pub(super) fn declare_asset(
+    assets: &mut BTreeMap<String, SceneAssetRecord>,
+    asset: SceneAssetRecord,
+) {
     if assets.values().any(|entry| entry.id == asset.id) {
         return;
     }
@@ -802,7 +805,7 @@ mod tests {
         let reference = AssetRef::product(AssetProductRef::new(source, product));
         let selection =
             ComponentValue::List(vec![encode_asset_reference_value(&reference).unwrap()]);
-        let alias = SceneAsset {
+        let alias = SceneAssetRecord {
             id: source,
             hint: nara_core::vfs::VfsPath::new("robot.glb").unwrap(),
         };

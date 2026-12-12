@@ -1,7 +1,7 @@
 use std::{ops::ControlFlow, time::Duration};
 
-use bevy_ecs::{entity::Entity, message::Messages};
 use nara_asset::Handle;
+use nara_ecs::{Entity, Messages};
 
 use super::{PropertyAnimationClip, PropertyAnimationEvent, PropertyMarker, PropertyPlaybackMode};
 

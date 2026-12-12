@@ -1,7 +1,7 @@
 //! Scene-owned spline definitions. Numerical sampling uses the validated core spline kernels.
 use crate::spatial::{Transform2d, Transform3d};
-use bevy_ecs::component::Component;
 use nara_core::{Vec2, Vec3, spline as core};
+use nara_ecs::Component;
 use nara_reflect::{ComponentCodecError, Schema, SchemaValue};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, SchemaValue)]

@@ -1,4 +1,4 @@
-use bevy_ecs::component::Component;
+use nara_ecs::Component;
 
 /// Per-instance weights for a 3D mesh's morph targets. Put these on a mesh entity or its model node.
 #[derive(Component, Clone, Debug, Default, PartialEq)]

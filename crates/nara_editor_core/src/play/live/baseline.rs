@@ -3,7 +3,7 @@ use std::{collections::BTreeMap, path::Path};
 use nara_core::{AssetId, DocumentId, EntityUuid};
 use nara_reflect::{ComponentSchemaCatalog, ComponentValue};
 use nara_scene::authoring::{
-    SceneAsset, SceneComponent, SceneDocument, SceneDocumentError, SceneEntity,
+    SceneAssetRecord, SceneComponent, SceneDocument, SceneDocumentError, SceneEntity,
     prefab::{ExpandedScene, PrefabOverrideError, PrefabOverridePath},
 };
 
@@ -388,7 +388,7 @@ pub(in crate::play) fn attach_prefab_origins(
         let encoded = ron::to_string(&(entity, origin)).map_err(|_| PlayError::PrefabProvenance)?;
         scene.assets.insert(
             format!("{PREFAB_ORIGIN_ALIAS}{encoded}"),
-            SceneAsset {
+            SceneAssetRecord {
                 id: origin.chain.first().ok_or(PlayError::PrefabProvenance)?.0,
                 hint: nara_core::vfs::VfsPath::new(PREFAB_ORIGIN_HINT)
                     .map_err(|_| PlayError::PrefabProvenance)?,

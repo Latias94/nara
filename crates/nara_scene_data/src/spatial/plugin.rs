@@ -1,11 +1,10 @@
-use bevy_ecs::{
-    resource::Resource,
-    schedule::{IntoScheduleConfigs, ScheduleConfigs, SystemSet},
-    system::ScheduleSystem,
-};
 use nara_app::{
     App, CoreStage, FixedUpdateSet, Plugin, PluginCategory, PluginDeclaration, PluginError,
     PluginId, StartupStage,
+};
+use nara_ecs::{
+    IntoScheduleConfigs, SystemSet,
+    bevy_ecs::{schedule::ScheduleConfigs, system::ScheduleSystem},
 };
 
 use super::{propagate_spatial, propagate_spatial_3d, register_spatial, register_spatial_3d};
@@ -48,12 +47,10 @@ impl Plugin for SpatialPlugin {
     }
 }
 
-pub const SPATIAL_3D_PLUGIN_ID: PluginId = PluginId::new("nara.scene.spatial-3d.propagation");
+pub const SPATIAL_3D_PLUGIN_ID: PluginId = PluginId::new("nara.scene.spatial-3d");
 
-#[derive(Resource)]
-struct Spatial3dPassInstalled;
-
-/// Installs the 3D propagation pass in the shared spatial schedule sets.
+/// Installs 3D hierarchy propagation and the floating origin barrier.
+/// Add [`super::FloatingOrigin3d`] to an anchor entity to opt into rebasing.
 #[derive(Default)]
 pub struct Spatial3dPlugin;
 
@@ -65,9 +62,6 @@ impl Plugin for Spatial3dPlugin {
     }
 
     fn build(&self, app: &mut App) -> Result<(), PluginError> {
-        if app.world().contains_resource::<Spatial3dPassInstalled>() {
-            return Ok(());
-        }
         register_spatial_3d(app.world_mut()?);
         crate::lifecycle::install_despawn_systems(app)?;
         #[cfg(feature = "schema")]
@@ -77,8 +71,7 @@ impl Plugin for Spatial3dPlugin {
                 .in_set(Spatial3dPass(phase))
                 .after(Spatial2dPass(phase))
         })?;
-        app.insert_resource(Spatial3dPassInstalled)?;
-        Ok(())
+        super::origin::install(app)
     }
 
     #[cfg(feature = "schema")]

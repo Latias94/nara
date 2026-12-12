@@ -5,7 +5,6 @@ use std::{
     time::Duration,
 };
 
-use bevy_ecs::prelude::{ChildOf, Component, Entity, On, Res, Resource, World};
 use nara_animation::{AnimationPlayer, AnimationPlugin, PropertyAnimationClip};
 use nara_app::App;
 use nara_asset::{
@@ -14,6 +13,7 @@ use nara_asset::{
     source::{MemoryAssetSource, asset_id_path},
 };
 use nara_core::{AssetId, EntityUuid, Vec2, Vec3};
+use nara_ecs::{ChildOf, Component, Entity, On, Res, Resource, World};
 use nara_reflect::{
     ComponentRegistryPlugin, ComponentSchemaCatalog, ComponentTypeId, ComponentValue, Schema,
     SchemaValue,
@@ -606,9 +606,7 @@ fn animation_graph_attached_on_prefab_ready_targets_each_instances_own_children(
         .unwrap()
         .insert_resource(SharedGraph(graph_handle));
     app.world_mut().unwrap().add_observer(
-        |ready: On<PrefabReady>,
-         graph: Res<SharedGraph>,
-         mut commands: bevy_ecs::prelude::Commands| {
+        |ready: On<PrefabReady>, graph: Res<SharedGraph>, mut commands: nara_ecs::Commands| {
             commands
                 .entity(ready.entity)
                 .insert(AnimationGraphPlayer::new(graph.0));
@@ -663,7 +661,7 @@ fn animation_graph_attached_on_prefab_ready_targets_each_instances_own_children(
 
 #[test]
 fn prefab_commands_hydrate_valid_clips_and_fail_on_truncated_clips() {
-    use bevy_ecs::message::Messages;
+    use nara_ecs::Messages;
     use nara_scene::{PrefabCommandsExt, SceneEvent};
 
     #[derive(Default, Resource)]
@@ -698,7 +696,7 @@ fn prefab_commands_hydrate_valid_clips_and_fail_on_truncated_clips() {
         let world = app.world_mut().unwrap();
         world.insert_resource(ReadyEvents::default());
         world.add_observer(
-            |ready: On<PrefabReady>, mut events: bevy_ecs::prelude::ResMut<ReadyEvents>| {
+            |ready: On<PrefabReady>, mut events: nara_ecs::ResMut<ReadyEvents>| {
                 events.0.push(*ready.event());
             },
         );

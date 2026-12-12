@@ -4,7 +4,6 @@ use std::{
     task::{Context, Poll, Waker},
 };
 
-use bevy_ecs::prelude::World;
 #[cfg(all(feature = "hot-reload", any(unix, windows)))]
 use nara_asset::ProjectReloadBatch;
 use nara_asset::{
@@ -14,6 +13,7 @@ use nara_asset::{
     is_runtime_asset_resident, load_product_dependency_sync, runtime_asset_slot_revision,
 };
 use nara_core::AssetId;
+use nara_ecs::World;
 
 use super::SceneError;
 

@@ -5,7 +5,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-use bevy_ecs::{component::Component, message::Messages};
 use nara_animation::{
     AnimationPlayer, AnimationPlugin, Easing, KeyframeValue, PropertyAnimationClip,
     PropertyAnimationEvent, PropertyKeyframe, PropertyMarker, PropertyPlaybackMode, PropertyTrack,
@@ -18,6 +17,7 @@ use nara_asset::{
     source::{MemoryAssetSource, asset_id_path},
 };
 use nara_core::{AssetId, EntityUuid, Quat, Vec2, Vec3};
+use nara_ecs::{Component, Messages};
 use nara_reflect::{ComponentRegistryPlugin, ComponentSchemaCatalog, ComponentTypeId, Schema};
 use nara_scene::{
     RegisterSceneComponent, SceneManager, ScenePlugin, SceneRegistry,

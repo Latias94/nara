@@ -2,7 +2,6 @@
 
 use std::time::Duration;
 
-use bevy_ecs::message::Messages;
 use nara_animation::{
     AnimationPlayer, AnimationPlugin, Easing, KeyframeValue, PropertyAnimationClip,
     PropertyAnimationError, PropertyAnimationEvent, PropertyKeyframe, PropertyMarker,
@@ -11,6 +10,7 @@ use nara_animation::{
 use nara_app::App;
 use nara_asset::{AssetPlugin, Assets, add_asset, allocate_anonymous_handle};
 use nara_core::{Quat, Vec2};
+use nara_ecs::Messages;
 use nara_reflect::{ComponentTypeId, Schema};
 use nara_scene::spatial::{Transform2d, Transform3d, Visibility};
 

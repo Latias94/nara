@@ -7,26 +7,21 @@ use std::{
     },
 };
 
-use bevy_ecs::{
-    entity::{EntityHashMap, EntityHashSet},
-    hierarchy::{ChildOf, Children},
-    prelude::{Component, Entity, Message, Messages, Mut, Res, ResMut, Resource, World},
-    world::WorldId,
-};
 use nara_asset::{
     AssetError, AssetLease, AssetLoadError, AssetPath, AssetPathError, AssetProductRef,
     AssetServer, Handle, NpakEntryKind, RuntimeAssetSource,
 };
 use nara_core::{AssetId, EntityUuid};
+use nara_ecs::{
+    ChildOf, Children, Component, Entity, Message, Messages, Mut, Res, ResMut, Resource, World,
+    bevy_ecs::entity::EntityHashMap, bevy_ecs::entity::EntityHashSet, bevy_ecs::world::WorldId,
+};
 use thiserror::Error;
 
 use nara_scene_data::AnimationTargetBindings;
 
-use crate::{
-    components::TilemapSourceError,
-    cooked::{
-        CookedScene, CookedSceneError, PreparedScene, SkippedComponent, UnknownComponentPolicy,
-    },
+use crate::cooked::{
+    CookedScene, CookedSceneError, PreparedScene, SkippedComponent, UnknownComponentPolicy,
 };
 
 use super::{SceneAsset, SceneAssetError, SceneRegistry};
@@ -236,62 +231,16 @@ pub enum SceneError {
         second: NpakEntryKind,
     },
     #[error(
-        "scene '{scene_id}' entity {entity} SpriteSource.{field} refers to asset '{id}' of kind {actual:?}, expected {expected:?}"
+        "scene '{scene_id}' entity {entity} {component}.{field} refers to '{reference}' of kind {actual:?}, expected {expected:?}"
     )]
-    SpriteAssetKindMismatch {
-        scene_id: AssetId,
-        entity: EntityUuid,
-        field: &'static str,
-        id: AssetId,
-        expected: NpakEntryKind,
-        actual: NpakEntryKind,
-    },
-    #[error(
-        "scene '{scene_id}' entity {entity} AudioClipSource.clip refers to asset '{id}' of kind {actual:?}, expected Audio"
-    )]
-    AudioClipAssetKindMismatch {
-        scene_id: AssetId,
-        entity: EntityUuid,
-        id: AssetId,
-        actual: NpakEntryKind,
-    },
-    #[error(
-        "scene '{scene_id}' entity {entity} TilemapSource.tileset refers to '{id}' of kind {actual:?}, expected TileSet"
-    )]
-    TileSetAssetKindMismatch {
-        scene_id: AssetId,
-        entity: EntityUuid,
-        id: AssetId,
-        actual: NpakEntryKind,
-    },
-    #[error(
-        "scene '{scene_id}' entity {entity} {component} refers to '{id}' of kind {actual:?}, expected {expected:?}"
-    )]
-    AnimationAssetKindMismatch {
+    AssetKindMismatch {
         scene_id: AssetId,
         entity: EntityUuid,
         component: &'static str,
-        id: AssetId,
-        expected: NpakEntryKind,
-        actual: NpakEntryKind,
-    },
-    #[error(
-        "scene '{scene_id}' entity {entity} {field} refers to '{reference}' of kind {actual:?}, expected {expected:?}"
-    )]
-    Scene3dAssetKindMismatch {
-        scene_id: AssetId,
-        entity: EntityUuid,
         field: &'static str,
-        reference: AssetProductRef,
+        reference: Box<AssetProductRef>,
         expected: NpakEntryKind,
         actual: NpakEntryKind,
-    },
-    #[error("scene '{scene_id}' has an invalid tilemap on {entity}: {source}")]
-    Tilemap {
-        scene_id: AssetId,
-        entity: EntityUuid,
-        #[source]
-        source: TilemapSourceError,
     },
     #[error("scene '{scene_id}' failed dependency validation: {message}")]
     DependencyValidationFailed { scene_id: AssetId, message: String },

@@ -1,17 +1,19 @@
-use bevy_ecs::prelude::{Entity, Messages, World};
 use nara_asset::{
     AssetLease, AssetProductRef, AssetServer, Assets, RuntimeAssetSource, load_asset_sync,
 };
 use nara_core::AssetId;
+use nara_ecs::{Entity, Messages, World};
 
 #[cfg(all(feature = "hot-reload", any(unix, windows)))]
 use {super::ReloadScene, nara_asset::ProjectReloadBatch, std::sync::atomic::Ordering};
+
+use crate::runtime::dependency_validation::validate_resident_dependencies;
 
 use super::{
     Activation, ActivationKind, CookedScene, PreparedScene, SceneAsset, SceneDependencies,
     SceneError, SceneEvent, SceneInstanceId, SceneInstantiateOptions, SceneManager, SceneMember,
     SceneRegistry, SceneSpawnOptions, SceneSpawnOutcome, ancestor_chain, commit_scene,
-    preload::{resident_scene, validate_resident_dependencies},
+    preload::resident_scene,
 };
 use crate::spatial::{Transform2d, Transform3d};
 

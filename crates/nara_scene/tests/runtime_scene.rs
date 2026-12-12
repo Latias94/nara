@@ -6,13 +6,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-use bevy_ecs::{
-    hierarchy::ChildOf,
-    lifecycle::HookContext,
-    prelude::{Component, Messages, ResMut, Resource, World},
-    schedule::IntoScheduleConfigs,
-    world::DeferredWorld,
-};
 use nara_app::{App, CoreStage};
 use nara_asset::{
     AssetAppExt, AssetDependencyEdge, AssetDependencyKind, AssetEventKind, AssetEvents,
@@ -26,16 +19,22 @@ use nara_asset::{
     source::{MemoryAssetSource, asset_id_path, asset_product_path},
 };
 use nara_core::AssetId;
+use nara_ecs::{
+    ChildOf, Component, IntoScheduleConfigs, Messages, ResMut, Resource, World,
+    bevy_ecs::lifecycle::HookContext, bevy_ecs::world::DeferredWorld,
+};
 use nara_reflect::{ComponentRegistryPlugin, ComponentSchemaCatalog, Schema};
 use nara_scene::{
-    LiveEntityAddress, Name, PrefabAsset, RegisterSceneComponent, SceneAsset, SceneError,
-    SceneEvent, SceneInstanceId, SceneLoadProgress, SceneLoadState, SceneManager, SceneMember,
-    ScenePlugin, ScenePreloadId, SceneRegistry, SceneSpawnOptions, SceneUpdateSet,
+    LiveEntityAddress, Name, PrefabAsset, RegisterSceneComponent, SceneAsset, SceneDependencyKinds,
+    SceneError, SceneEvent, SceneInstanceId, SceneLoadProgress, SceneLoadState, SceneManager,
+    SceneMember, ScenePlugin, ScenePreloadId, SceneRegistry, SceneSpawnOptions, SceneUpdateSet,
     authoring::{SceneDocument, SceneEntity, SpriteSource},
+    components::{Mesh3dSource, SceneAssetLinks},
     cook::{cook_flattened_scene, cook_scene},
     cooked::{CookedSceneError, UnknownComponentPolicy},
-    load_scene_path, switch_scene_asset_sync, switch_scene_asset_sync_with_options,
-    switch_scene_path, switch_scene_path_sync, switch_scene_sync,
+    load_scene_path, register_scene_dependency_kinds, switch_scene_asset_sync,
+    switch_scene_asset_sync_with_options, switch_scene_path, switch_scene_path_sync,
+    switch_scene_sync,
 };
 
 const FIRST: &str = "0193f100-2222-7000-8000-000000000011";
@@ -77,6 +76,90 @@ fn app(source: RuntimeAssetSource) -> App {
 
 fn schemas() -> ComponentSchemaCatalog {
     ComponentSchemaCatalog::from_components([Sector::type_schema().unwrap()]).unwrap()
+}
+
+#[test]
+fn headless_scene_uses_registered_dependency_validation() {
+    let reference = IMAGE.parse().unwrap();
+    let mut document = document(2, None);
+    document.entities[0]
+        .set(&SpriteSource {
+            material: Some(reference),
+            ..Default::default()
+        })
+        .unwrap();
+    document.entities[0]
+        .set(&Mesh3dSource {
+            mesh: AssetProductRef::primary(reference),
+        })
+        .unwrap();
+    let first = FIRST.parse().unwrap();
+    let second = SECOND.parse().unwrap();
+    let bytes = cook_flattened_scene(&document, &schemas()).unwrap().bytes;
+    let mut memory = MemoryAssetSource::new();
+    memory.insert(&asset_id_path(reference), b"asset").unwrap();
+    memory.insert(&asset_id_path(first), bytes.clone()).unwrap();
+    memory.insert(&asset_id_path(second), bytes).unwrap();
+    let mut app = app(RuntimeAssetSource::from_memory_with_kinds(
+        RuntimeAssetMode::Cooked,
+        memory,
+        [
+            (reference, NpakEntryKind::Image),
+            (first, NpakEntryKind::Scene),
+            (second, NpakEntryKind::Scene),
+        ],
+    ));
+    let main = switch_scene_sync(app.world_mut().unwrap(), first).unwrap();
+
+    nara_scene::register_scene_dependency_validator::<Sector>(&mut app, |_, _, sector| {
+        if sector.number == 2 {
+            Err("sector is closed".into())
+        } else {
+            Ok(())
+        }
+    })
+    .unwrap();
+    let world = app.world_mut().unwrap();
+    assert!(matches!(
+        switch_scene_sync(world, second),
+        Err(SceneError::DependencyValidationFailed { scene_id, message })
+            if scene_id == second && message == "sector is closed"
+    ));
+    assert_eq!(world.resource::<SceneManager>().main_instance(), Some(main));
+}
+
+#[test]
+fn scene_and_3d_spatial_apps_leave_tilemaps_unresolved() {
+    use nara_core::Vec2;
+    use nara_reflect::PackedU16;
+    use nara_scene::{TilemapAsset, components::TilemapSource, spatial::Spatial3dPlugin};
+
+    for spatial_3d in [false, true] {
+        let mut app = App::new();
+        app.add_plugins((ComponentRegistryPlugin, AssetPlugin, ScenePlugin))
+            .unwrap();
+        if spatial_3d {
+            app.add_plugin(Spatial3dPlugin).unwrap();
+        }
+        let entity = app
+            .world_mut()
+            .unwrap()
+            .spawn(TilemapSource {
+                tileset: IMAGE.parse().unwrap(),
+                tile_size: Vec2::ONE,
+                width: 1,
+                height: 1,
+                origin_x: 0,
+                origin_y: 0,
+                layer: 0,
+                cells: PackedU16(vec![0]),
+            })
+            .id();
+        app.update_with_delta(Duration::ZERO).unwrap();
+        assert!(app.world().get::<TilemapAsset>(entity).is_none());
+        app.step_fixed(Duration::from_millis(16)).unwrap();
+        assert!(app.world().get::<TilemapAsset>(entity).is_none());
+    }
 }
 
 #[test]
@@ -953,16 +1036,18 @@ fn wrong_sprite_asset_kind_keeps_the_main_instance() {
             ],
         ));
         app.register_asset_loader(MaterialStub).unwrap();
+        register_scene_dependency_kinds(&mut app, SpriteSource::visit_asset_links).unwrap();
 
         let world = app.world_mut().unwrap();
         let main = switch_scene_sync(world, first).unwrap();
         let root = world.resource::<SceneManager>().entities(main).unwrap()[&entity];
         let next = world.resource_mut::<SceneManager>().switch_scene(second);
-        let message = SceneError::SpriteAssetKindMismatch {
+        let message = SceneError::AssetKindMismatch {
             scene_id: second,
             entity,
+            component: SpriteSource::COMPONENT_ID,
             field,
-            id,
+            reference: Box::new(AssetProductRef::primary(id)),
             expected,
             actual,
         }
@@ -1019,6 +1104,7 @@ fn reload_rejects_a_typed_link_to_the_candidate_itself_and_keeps_the_usable_vers
             )
         };
         let mut app = app(source(None));
+        register_scene_dependency_kinds(&mut app, SpriteSource::visit_asset_links).unwrap();
         let world = app.world_mut().unwrap();
         let handle = load_asset_sync::<T>(world, id).unwrap();
         let published = world.resource::<Assets<T>>().get(handle).unwrap().clone();
@@ -1141,25 +1227,22 @@ fn project_candidates_type_existing_links_before_publication() {
         );
     }
 
-    check(
-        "entry.scene.ron",
-        SCENE_IMPORTER,
-        "Scene",
-        SceneAssetLoader::default(),
-    );
+    let mut kinds = SceneDependencyKinds::default();
+    kinds.register(SpriteSource::visit_asset_links);
+    let loader = SceneAssetLoader::default().with_dependency_kinds(kinds);
+    check("entry.scene.ron", SCENE_IMPORTER, "Scene", loader.clone());
     check(
         "entry.prefab.ron",
         PREFAB_IMPORTER,
         "Prefab",
-        PrefabAssetLoader::default(),
+        PrefabAssetLoader::new(loader),
     );
 }
 
 #[test]
-fn audio_clip_kind_is_checked_before_promotion() {
-    // The native audio crate depends on scene, so register a fixture under its stable Schema ID.
+fn registered_clip_kind_is_checked_before_promotion() {
     #[derive(Component, Schema)]
-    #[schema(crate = "nara_reflect", id = "nara.AudioClipSource", version = 1)]
+    #[schema(crate = "nara_reflect", id = "fixture.AuthoredClip", version = 1)]
     struct AuthoredClip {
         clip: AssetId,
     }
@@ -1201,6 +1284,14 @@ fn audio_clip_kind_is_checked_before_promotion() {
     let asset = SceneAsset::from_cooked(target.bytes).unwrap();
     let mut app = app(live.clone());
     app.register_scene_component::<AuthoredClip>().unwrap();
+    register_scene_dependency_kinds(&mut app, |source: &AuthoredClip, visit| {
+        visit(
+            "clip",
+            AssetProductRef::primary(source.clip),
+            NpakEntryKind::Audio,
+        );
+    })
+    .unwrap();
     let world = app.world_mut().unwrap();
     let main = switch_scene_sync(world, first).unwrap();
     let root = world.resource::<SceneManager>().entities(main).unwrap()[&entity];
@@ -1215,10 +1306,13 @@ fn audio_clip_kind_is_checked_before_promotion() {
     assert_eq!(decoded_clip, clip);
     assert_eq!(world.resource::<RuntimeAssetSource>(), &live);
 
-    let mismatch = SceneError::AudioClipAssetKindMismatch {
+    let mismatch = SceneError::AssetKindMismatch {
         scene_id: second,
         entity,
-        id: clip,
+        component: AuthoredClip::COMPONENT_ID,
+        field: "clip",
+        reference: Box::new(AssetProductRef::primary(clip)),
+        expected: NpakEntryKind::Audio,
         actual: NpakEntryKind::Image,
     }
     .to_string();
@@ -1763,7 +1857,7 @@ fn switch_commits_the_same_scene_revision_whose_dependencies_it_requested() {
 
 #[test]
 fn unloading_a_scene_keeps_independent_instances_parented_under_it() {
-    use bevy_ecs::entity_disabling::Disabled;
+    use nara_ecs::Disabled;
 
     #[derive(Component)]
     struct CustomDisabled;
@@ -1956,7 +2050,7 @@ mod hot_reload {
         .unwrap();
     }
 
-    fn main_sector(world: &World) -> (SceneInstanceId, bevy_ecs::entity::Entity, u32) {
+    fn main_sector(world: &World) -> (SceneInstanceId, nara_ecs::Entity, u32) {
         let manager = world.resource::<SceneManager>();
         let instance = manager.main_instance().unwrap();
         let entity = *manager.entities(instance).unwrap().values().next().unwrap();
@@ -2049,7 +2143,7 @@ mod hot_reload {
         )
         .unwrap();
         drive_until(&mut app, |world| {
-            bevy_ecs::message::MessageCursor::default()
+            nara_ecs::bevy_ecs::message::MessageCursor::default()
                 .read(world.resource::<Messages<SceneHotReloadEvent>>())
                 .any(|event| {
                     matches!(event, SceneHotReloadEvent::Failed { instance, message, .. }
@@ -2076,7 +2170,7 @@ mod hot_reload {
 
         fs::write(&main, "incomplete scene").unwrap();
         drive_until(&mut app, |world| {
-            bevy_ecs::message::MessageCursor::default().read(world.resource::<Messages<SceneHotReloadEvent>>()).any(|event| {
+            nara_ecs::bevy_ecs::message::MessageCursor::default().read(world.resource::<Messages<SceneHotReloadEvent>>()).any(|event| {
             matches!(event, SceneHotReloadEvent::Failed { instance, .. } if *instance == before.0)
         })
         });

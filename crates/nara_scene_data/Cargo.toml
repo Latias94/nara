@@ -6,10 +6,10 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
-bevy_ecs.workspace = true
 nara_app.workspace = true
 nara_asset = { workspace = true, optional = true }
 nara_core.workspace = true
+nara_ecs.workspace = true
 nara_reflect = { workspace = true, optional = true }
 ron = { workspace = true, optional = true }
 serde = { workspace = true, optional = true }
@@ -24,6 +24,6 @@ schema = ["dep:nara_reflect"]
 authoring = ["schema", "dep:nara_asset", "nara_reflect/serde", "dep:ron", "dep:serde", "dep:thiserror", "dep:uuid"]
 cooked = ["schema", "dep:nara_asset", "nara_reflect/postcard", "dep:thiserror", "dep:uuid"]
 cook = ["authoring", "cooked"]
-runtime = ["cooked"]
+runtime = ["cooked", "nara_asset/runtime"]
 serde = ["runtime", "dep:serde", "nara_core/serde", "nara_reflect/serde"]
 postcard = ["runtime", "dep:serde", "nara_core/serde"]

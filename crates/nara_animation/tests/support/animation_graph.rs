@@ -2,7 +2,6 @@
 
 use std::time::Duration;
 
-use bevy_ecs::{entity::Entity, world::World};
 use nara_animation::{
     AnimationPlugin, Easing, KeyframeValue as Value, PropertyAnimationClip, PropertyKeyframe,
     PropertyMarker,
@@ -15,6 +14,7 @@ use nara_animation::{
 use nara_app::App;
 use nara_asset::{AssetPlugin, Handle, add_asset};
 use nara_core::{EntityUuid, Quat, Vec3};
+use nara_ecs::{Entity, World};
 use nara_reflect::{ComponentTypeId, Schema};
 use nara_scene::spatial::Transform3d;
 

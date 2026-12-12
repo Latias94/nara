@@ -1,7 +1,7 @@
 #![cfg(feature = "authoring")]
 
-use bevy_ecs::component::Component;
 use nara_core::{AssetId, DocumentId, EntityUuid, vfs::VfsPath};
+use nara_ecs::Component;
 use nara_reflect::{
     Bytes, ComponentFieldId, ComponentFieldPath, ComponentFieldSchema, ComponentSchema,
     ComponentSchemaCatalog, ComponentSchemaVersion, ComponentTypeId, ComponentValue,
@@ -9,8 +9,9 @@ use nara_reflect::{
 };
 use nara_scene::{
     authoring::{
-        ColliderSource, CompactValueError, RawRon, SceneAsset, SceneComponent, SceneComponentError,
-        SceneDocument, SceneDocumentError, SceneEntity, SpriteSource, builtin_component_schemas,
+        ColliderSource, CompactValueError, RawRon, SceneAssetRecord, SceneComponent,
+        SceneComponentError, SceneDocument, SceneDocumentError, SceneEntity, SpriteSource,
+        builtin_component_schemas,
     },
     spatial::{Transform2d, Visibility},
 };
@@ -601,7 +602,7 @@ fn saves_named_files_atomically_after_validation() {
         .push(SceneEntity::new(entity_id(ROOT), "Original"));
     document.assets.insert(
         "texture".into(),
-        SceneAsset {
+        SceneAssetRecord {
             id: IMAGE.parse().unwrap(),
             hint: VfsPath::new("texture.png").unwrap(),
         },
