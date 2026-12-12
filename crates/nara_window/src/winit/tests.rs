@@ -344,7 +344,7 @@ fn window_input_activation_without_input_plugin_keeps_input_optional() {
 #[test]
 fn native_file_drop_wakes_wait_mode_and_messages_retire_after_two_frames() {
     use crate::FileDropEvent;
-    use nara_ecs::bevy_ecs::message::MessageReader;
+    use nara_ecs::message::MessageReader;
     use std::path::PathBuf;
 
     #[derive(Default, Resource)]

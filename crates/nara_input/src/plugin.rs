@@ -4,7 +4,6 @@ use nara_app::{
 };
 use nara_ecs::{
     Res, ResMut,
-    bevy_ecs::message::Messages,
     schedule::{IntoScheduleConfigs, SystemSet},
 };
 
@@ -33,10 +32,11 @@ pub enum InputSet {
     RouteWorldUi,
     /// Dispatches scene picks for pointer edges not claimed by UI.
     PickWorld,
-    /// Applies device profiles to physical samples. Custom routers must consume edges before
-    /// this set so claimed samples cannot affect calibrated stick or button state.
+    /// Applies device profiles to physical samples in `PreUpdate`, `FrameIntent`, or `FrameCleanup`.
+    /// Custom routers must consume edges before this set so claimed samples cannot affect
+    /// calibrated stick or button state.
     CalibrateInput,
-    /// Resolves gameplay actions in `PreUpdate` or during `FrameIntent` for exact steps.
+    /// Resolves gameplay actions after calibration, including in `FrameCleanup` during pause.
     ResolveActions,
 }
 
@@ -66,7 +66,7 @@ impl Plugin for InputPlugin {
         app.init_resource::<ButtonInput<KeyCode>>()?;
         app.init_resource::<ButtonInput<MouseButton>>()?;
         app.init_resource::<PointerState>()?;
-        app.init_resource::<Messages<InputEdge>>()?;
+        app.add_message::<InputEdge>()?;
         app.add_message::<TextInput>()?;
         app.add_message::<ImeEvent>()?;
         app.add_message::<MouseWheel>()?;
@@ -167,41 +167,4 @@ pub(crate) fn clear_frame(
     keyboard.clear_transitions();
     mouse.clear_transitions();
     pointers.clear_deltas();
-}
-
-#[cfg(test)]
-mod tests {
-    use std::time::Duration;
-
-    use super::*;
-    use crate::{ActionMapBuilder, ButtonTransitionPhase, InputEdgeKind};
-
-    #[test]
-    fn calibrated_edges_are_available_between_calibration_and_resolution() {
-        let mut app = App::new();
-        app.add_plugins(InputPlugin).unwrap();
-        let mut map = ActionMapBuilder::gameplay();
-        map.bind_key("jump", KeyCode::Space).unwrap();
-        app.insert_resource(ActionMaps::new(map.build().unwrap()))
-            .unwrap();
-        app.add_systems(
-            CoreStage::PreUpdate,
-            (|input: Res<CalibratedInput>, actions: Res<ActionState>| {
-                assert_eq!(input.edges.len(), 1);
-                assert!(!actions.pressed("jump"));
-            })
-            .after(InputSet::CalibrateInput)
-            .before(InputSet::ResolveActions),
-        )
-        .unwrap();
-        app.world_mut()
-            .unwrap()
-            .write_message(InputEdge::primary(InputEdgeKind::Key {
-                key: KeyCode::Space,
-                phase: ButtonTransitionPhase::Pressed,
-            }))
-            .unwrap();
-        app.update_with_delta(Duration::ZERO).unwrap();
-        assert!(app.world().resource::<ActionState>().pressed("jump"));
-    }
 }

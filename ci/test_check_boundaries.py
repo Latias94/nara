@@ -157,6 +157,23 @@ class Dev3dFeatureTests(unittest.TestCase):
         })
 
 
+class HeadlessPhysics2dGraphTests(unittest.TestCase):
+    def test_checks_runtime_and_build_dependencies_on_all_targets(self):
+        with patch.object(check_boundaries, "packages", return_value={"nara", "rapier2d", "nara_physics2d"}) as graph:
+            check_boundaries.check_headless_physics_2d()
+        graph.assert_called_once_with(
+            "-p", "nara", "--no-default-features", "--features", "headless,physics-2d",
+            "--target", "all", edges="normal,build",
+        )
+
+    def test_rejects_gpu_window_renderer_and_input_dependencies(self):
+        for package in ("wgpu", "winit", "nara_render_2d", "nara_window", "nara_input"):
+            with self.subTest(package=package):
+                with patch.object(check_boundaries, "packages", return_value={"nara", "nara_physics2d", package}):
+                    with self.assertRaisesRegex(SystemExit, rf"includes forbidden packages: {package}$"):
+                        check_boundaries.check_headless_physics_2d()
+
+
 class Dev2dGraphTests(unittest.TestCase):
     runtime = {
         "nara": "dev-2d",

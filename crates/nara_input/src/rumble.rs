@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use nara_ecs::bevy_ecs::message::Message;
+use nara_ecs::message::Message;
 
 use crate::InputSeatId;
 
@@ -85,7 +85,7 @@ fn motor_strength(strength: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use nara_app::App;
-    use nara_ecs::bevy_ecs::message::Messages;
+    use nara_ecs::message::Messages;
 
     use super::*;
     use crate::InputPlugin;

@@ -1,4 +1,11 @@
-use nara_app::{PluginGroup, PluginGroupBuilder};
+use nara_app::{Plugin, PluginGroup, PluginGroupBuilder};
+#[cfg(any(
+    feature = "debug-hud",
+    all(feature = "scene-3d", feature = "scene-cooked"),
+    all(feature = "runtime-2d", feature = "scene-cooked"),
+    all(feature = "render-3d", feature = "physics-3d")
+))]
+use nara_app::{PluginDefinition, PluginId};
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct MinimalPlugins;
@@ -25,8 +32,7 @@ impl PluginGroup for MinimalPlugins {
 }
 
 /// Installs the game plugins selected by the enabled Cargo features.
-/// The default 3D physics bridges activate at startup when their dependencies are installed.
-/// Use `disable_id` with the bridge's plugin ID to opt out of a bridge in the built group.
+/// Optional bridges build when their prerequisites are active in the plugin plan.
 #[derive(Clone, Debug)]
 pub struct DefaultPlugins {
     #[cfg(all(feature = "desktop-winit", feature = "render-wgpu"))]
@@ -73,6 +79,11 @@ impl DefaultPlugins {
             physics_2d_ppm: None,
             gamepad: gamepad_slot::Slot::none(),
         }
+    }
+
+    /// Builds the default group with the selected plugin type disabled.
+    pub fn disable<P: Plugin>(self) -> PluginGroupBuilder {
+        self.build().disable::<P>()
     }
 
     /// Leaves gamepad setup to the caller. Synthetic input remains available.
@@ -138,7 +149,7 @@ impl PluginGroup for DefaultPlugins {
             .add_default::<nara_content::table::DataTablePlugin>();
         #[cfg(all(feature = "scene-3d", feature = "scene-cooked"))]
         let plugins =
-            plugins.add_default::<bridges::Conditional<nara_scene::WorldPartitionPlugin>>();
+            plugins.add_definition(optional_default::<nara_scene::WorldPartitionPlugin>());
         #[cfg(any(feature = "scene-cooked", feature = "render-3d"))]
         let plugins = plugins
             .add_default::<nara_animation::AnimationPlugin>()
@@ -156,7 +167,9 @@ impl PluginGroup for DefaultPlugins {
         let plugins = plugins
             .add_default::<nara_render_2d::mesh2d::Mesh2dSourceHydrationPlugin>()
             .add_default::<nara_render_2d::sprite::SpriteSourceHydrationPlugin>()
-            .add_default::<nara_render_2d::tilemap::TilemapSourceHydrationPlugin>()
+            .add_definition(optional_default::<
+                nara_render_2d::tilemap::TilemapSourceHydrationPlugin,
+            >())
             .add_default::<nara_render_2d::sprite::SpritePropertyAnimationPlugin>();
         #[cfg(feature = "debug-draw")]
         let plugins = plugins.add_default::<nara_render_core::gpu::DebugDrawPlugin>();
@@ -165,7 +178,7 @@ impl PluginGroup for DefaultPlugins {
         #[cfg(feature = "debug-hud")]
         let plugins = plugins
             .add_default::<crate::debug_draw::DeveloperGeometryPlugin>()
-            .add_default::<nara_ui::UiDebugHudPlugin>();
+            .add_definition(optional_default::<nara_ui::UiDebugHudPlugin>());
         #[cfg(feature = "render-3d")]
         let plugins = plugins
             .add_default::<nara_render_3d::Render3dPlugin>()
@@ -173,10 +186,10 @@ impl PluginGroup for DefaultPlugins {
             .add_default::<nara_gameplay_3d::AnimationRetargetPlugin>();
         #[cfg(all(feature = "render-3d", feature = "physics-3d"))]
         let plugins =
-            plugins.add_default::<bridges::Conditional<nara_gameplay_3d::Ragdoll3dPlugin>>();
+            plugins.add_definition(optional_default::<nara_gameplay_3d::Ragdoll3dPlugin>());
         #[cfg(all(feature = "render-3d", feature = "physics-3d", feature = "audio"))]
         let plugins =
-            plugins.add_default::<bridges::Conditional<nara_gameplay_3d::AudioOcclusion3dPlugin>>();
+            plugins.add_definition(optional_default::<nara_gameplay_3d::AudioOcclusion3dPlugin>());
         #[cfg(feature = "world-3d")]
         let plugins = plugins.add_default::<nara_world_3d::World3dPlugin>();
         #[cfg(all(feature = "render-3d", feature = "runtime-input"))]
@@ -249,6 +262,17 @@ impl PluginGroup for DefaultPlugins {
     }
 }
 
+#[cfg(any(
+    feature = "debug-hud",
+    all(feature = "scene-3d", feature = "scene-cooked"),
+    all(feature = "runtime-2d", feature = "scene-cooked"),
+    all(feature = "render-3d", feature = "physics-3d")
+))]
+fn optional_default<P: Plugin + Default>() -> PluginDefinition {
+    let prerequisites: &'static [PluginId] = P::declaration().requires_plugins;
+    PluginDefinition::for_default::<P>().with_optional_dependencies(prerequisites, prerequisites)
+}
+
 #[cfg(feature = "physics-2d")]
 struct Physics2dScalePlugin(f32);
 
@@ -259,7 +283,7 @@ impl nara_app::Plugin for Physics2dScalePlugin {
             nara_app::PluginId::new("nara.physics2d.scale"),
             nara_app::PluginCategory::Runtime,
         )
-        .requires_plugins(&[nara_physics2d::PHYSICS_2D_PLUGIN_ID]);
+        .optional_requires_all(&[nara_physics2d::PHYSICS_2D_PLUGIN_ID]);
         &DECLARATION
     }
 
@@ -382,67 +406,6 @@ mod gamepad_slot {
             plugins: nara_app::PluginGroupBuilder,
         ) -> nara_app::PluginGroupBuilder {
             plugins
-        }
-    }
-}
-
-#[cfg(any(
-    all(feature = "scene-3d", feature = "scene-cooked"),
-    all(feature = "render-3d", feature = "physics-3d")
-))]
-mod bridges {
-    use nara_app::{App, Plugin, PluginCategory, PluginDeclaration, PluginError};
-
-    pub(super) trait DefaultBridge: Plugin {
-        const DEFAULT_DECLARATION: PluginDeclaration;
-    }
-
-    macro_rules! bridge {
-        ($ty:ty, $id:expr) => {
-            impl DefaultBridge for $ty {
-                const DEFAULT_DECLARATION: PluginDeclaration =
-                    PluginDeclaration::new($id, PluginCategory::Runtime);
-            }
-        };
-    }
-
-    #[cfg(all(feature = "scene-3d", feature = "scene-cooked"))]
-    bridge!(
-        nara_scene::WorldPartitionPlugin,
-        nara_app::PluginId::new("nara.scene.world-partition")
-    );
-    #[cfg(all(feature = "render-3d", feature = "physics-3d"))]
-    bridge!(
-        nara_gameplay_3d::Ragdoll3dPlugin,
-        nara_gameplay_3d::RAGDOLL_3D_PLUGIN_ID
-    );
-    #[cfg(all(feature = "render-3d", feature = "physics-3d", feature = "audio"))]
-    bridge!(
-        nara_gameplay_3d::AudioOcclusion3dPlugin,
-        nara_gameplay_3d::AUDIO_OCCLUSION_3D_PLUGIN_ID
-    );
-
-    #[derive(Default)]
-    pub(super) struct Conditional<P>(P);
-
-    impl<P: DefaultBridge> Plugin for Conditional<P> {
-        fn declaration() -> &'static PluginDeclaration {
-            &P::DEFAULT_DECLARATION
-        }
-
-        fn build(&self, app: &mut App) -> Result<(), PluginError> {
-            self.0.finish(app)
-        }
-
-        fn finish(&self, app: &mut App) -> Result<(), PluginError> {
-            if P::declaration()
-                .requires_plugins
-                .iter()
-                .all(|&id| app.has_plugin(id))
-            {
-                self.0.build(app)?;
-            }
-            Ok(())
         }
     }
 }

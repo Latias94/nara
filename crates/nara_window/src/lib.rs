@@ -10,8 +10,8 @@ use std::{
 
 #[cfg(feature = "runtime")]
 use nara_ecs::{
-    Component, Resource,
-    bevy_ecs::{lifecycle::HookContext, message::Message, world::DeferredWorld},
+    Component, Message, Resource,
+    bevy_ecs::{lifecycle::HookContext, world::DeferredWorld},
 };
 
 #[cfg(feature = "runtime")]
@@ -635,6 +635,8 @@ impl WindowEvent {
     }
 }
 
+/// Platform observations available immediately after the driver publishes them.
+/// `WindowPlugin` clears this snapshot at the end of the ordinary frame (`Last`).
 #[derive(Debug, Default, Clone, PartialEq)]
 #[cfg_attr(feature = "runtime", derive(Resource))]
 pub struct WindowEvents {

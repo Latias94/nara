@@ -1,6 +1,6 @@
 pub use nara_core::InputSeatId;
 use nara_core::Vec2;
-use nara_ecs::{Resource, bevy_ecs::message::Message};
+use nara_ecs::{Message, Resource};
 
 use crate::{GamepadInputKind, ImeEventKind, KeyCode, MouseWheelUnit, TouchPhase};
 

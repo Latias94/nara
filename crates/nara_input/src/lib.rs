@@ -44,6 +44,7 @@ pub use active_device::{ActiveInputDevice, InputDeviceKind};
 pub use axis::{AxisDeadZone, AxisValue, AxisValueError, RadialDeadZone};
 pub use binding::{ActionBinding, ActionTransform, ActionValueKind, Axis2dBinding, AxisDirection};
 pub use buffer::ActionBuffer;
+pub use calibration::pipeline::CalibratedInput;
 pub use calibration::{
     CalibrationError, DeadZoneShape, DeviceCalibrationKey, DeviceCalibrationProfile,
     DeviceCalibrations, PointerCalibration, StickCalibration, StickCalibrationSession,
@@ -96,15 +97,15 @@ pub mod prelude {
         ActionMapInstallError, ActionMapLimits, ActionMaps, ActionPhase, ActionSeat, ActionState,
         ActionTransform, ActionTrigger, ActionValue, ActionValueKind, ActiveInputDevice,
         Axis2dBinding, AxisDeadZone, AxisDirection, AxisValue, BindingId, BindingOverride,
-        ButtonInput, ButtonTransition, ButtonTransitionPhase, CalibrationError, DeadZoneShape,
-        DeviceCalibrationKey, DeviceCalibrationProfile, DeviceCalibrations, FixedActionState,
-        GamepadAxis, GamepadButton, GamepadInput, GamepadInputKind, GamepadLayout, GamepadRumble,
-        ImeEvent, ImeEventKind, InputBinding, InputCapture, InputCaptureResult, InputDeviceKind,
-        InputEdge, InputEdgeKind, InputFrame, InputPlugin, InputPointerId, InputSeatId, InputSet,
-        InputWindowEvent, InputWindowId, KeyCode, KeyboardContext, MouseAxis, MouseButton,
-        MouseWheel, MouseWheelUnit, PointerCalibration, PointerState, RadialDeadZone,
-        RebindOverrides, RebindPolicy, StickCalibration, StickCalibrationSession, TextInput,
-        TouchInput, TouchPhase, TriggerCalibration,
+        ButtonInput, ButtonTransition, ButtonTransitionPhase, CalibratedInput, CalibrationError,
+        DeadZoneShape, DeviceCalibrationKey, DeviceCalibrationProfile, DeviceCalibrations,
+        FixedActionState, GamepadAxis, GamepadButton, GamepadInput, GamepadInputKind,
+        GamepadLayout, GamepadRumble, ImeEvent, ImeEventKind, InputBinding, InputCapture,
+        InputCaptureResult, InputDeviceKind, InputEdge, InputEdgeKind, InputFrame, InputPlugin,
+        InputPointerId, InputSeatId, InputSet, InputWindowEvent, InputWindowId, KeyCode,
+        KeyboardContext, MouseAxis, MouseButton, MouseWheel, MouseWheelUnit, PointerCalibration,
+        PointerState, RadialDeadZone, RebindOverrides, RebindPolicy, StickCalibration,
+        StickCalibrationSession, TextInput, TouchInput, TouchPhase, TriggerCalibration,
     };
     #[cfg(all(
         feature = "gamepad",

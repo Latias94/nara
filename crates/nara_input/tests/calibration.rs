@@ -1,14 +1,17 @@
 use std::time::Duration;
 
-use nara_app::{App, CoreStage};
+use nara_app::{
+    App, CoreStage, FixedTime, FrameCleanup, FrameIntent, RuntimeControl,
+    RuntimeControlRequestResult, RuntimeInstance,
+};
 use nara_core::Vec2;
-use nara_ecs::{Res, ResMut, Resource};
+use nara_ecs::{IntoScheduleConfigs, Res, ResMut, Resource, ScheduleLabel, World};
 use nara_input::{
     ActionBinding, ActionId, ActionMap, ActionMaps, ActionState, AxisDeadZone, AxisValue,
-    DeadZoneShape, DeviceCalibrationKey, DeviceCalibrationProfile, DeviceCalibrations, GamepadAxis,
-    GamepadInputKind, InputDeviceKind, InputEdge, InputEdgeKind, InputPlugin, InputPointerId,
-    InputSeatId, MouseAxis, PointerCalibration, PointerState, StickCalibration,
-    StickCalibrationSession, TriggerCalibration,
+    CalibratedInput, DeadZoneShape, DeviceCalibrationKey, DeviceCalibrationProfile,
+    DeviceCalibrations, GamepadAxis, GamepadInputKind, InputDeviceKind, InputEdge, InputEdgeKind,
+    InputPlugin, InputPointerId, InputSeatId, InputSet, MouseAxis, PointerCalibration,
+    PointerState, StickCalibration, StickCalibrationSession, TriggerCalibration,
 };
 
 #[test]
@@ -246,6 +249,78 @@ struct ObservedFrame {
 }
 
 #[test]
+fn custom_system_can_remap_calibrated_input_before_actions_resolve() {
+    fn remap(mut input: ResMut<CalibratedInput>, actions: Res<ActionState>) {
+        assert_eq!(actions.axis("look_x"), 0.0);
+        input.map_mouse_motion(|seat, delta| {
+            assert_eq!(seat, InputSeatId::PRIMARY);
+            assert_eq!(delta, Vec2::new(-0.5, 0.125));
+            delta * -0.5
+        });
+    }
+
+    fn setup(schedule: impl ScheduleLabel) -> App {
+        let mut app = App::new();
+        let map = ActionMap::from_bindings([ActionBinding::mouse_motion_axis(
+            ActionId::new("look_x").unwrap(),
+            MouseAxis::X,
+        )])
+        .unwrap();
+        app.add_plugin(InputPlugin).unwrap();
+        app.insert_resource(ActionMaps::new(map)).unwrap();
+        let world = app.world_mut().unwrap();
+        world
+            .resource_mut::<DeviceCalibrations>()
+            .set(
+                DeviceCalibrationKey::DefaultPointer,
+                DeviceCalibrationProfile {
+                    pointer: PointerCalibration {
+                        sensitivity: Vec2::new(2.0, 1.0),
+                        invert_x: true,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        world
+            .write_message(InputEdge::primary(InputEdgeKind::MouseMotion {
+                pointer: InputPointerId::PRIMARY,
+                delta: Vec2::new(0.25, 0.125),
+            }))
+            .unwrap();
+        app.add_systems(
+            schedule,
+            remap
+                .after(InputSet::CalibrateInput)
+                .before(InputSet::ResolveActions),
+        )
+        .unwrap();
+        app
+    }
+
+    fn assert_resolved(world: &World) {
+        assert_eq!(world.resource::<ActionState>().axis("look_x"), 0.25);
+    }
+
+    let mut frame = setup(CoreStage::PreUpdate);
+    frame.update_with_delta(Duration::ZERO).unwrap();
+    assert_resolved(frame.world());
+
+    let mut exact = setup(FrameIntent);
+    exact.step_fixed(FixedTime::DEFAULT_TIMESTEP).unwrap();
+    assert_resolved(exact.world());
+
+    let mut paused = RuntimeInstance::start(setup(FrameCleanup)).unwrap();
+    assert!(matches!(
+        paused.request_control(RuntimeControl::Pause),
+        RuntimeControlRequestResult::Accepted(_)
+    ));
+    paused.drive(Duration::ZERO).unwrap();
+    assert_resolved(paused.world());
+}
+
+#[test]
 fn three_layer_pipeline_calibrates_actions_while_preserving_raw_layer1_state() {
     let move_x = ActionId::new("move_x").unwrap();
     let look_x = ActionId::new("look_x").unwrap();
@@ -352,8 +427,7 @@ fn three_layer_pipeline_calibrates_actions_while_preserving_raw_layer1_state() {
 
 #[test]
 fn consume_before_calibration_blocks_buttons_and_consumed_deadzone_stick_never_leaks() {
-    use nara_ecs::schedule::IntoScheduleConfigs;
-    use nara_input::{ButtonTransitionPhase, InputFrame, InputSet, KeyCode};
+    use nara_input::{ButtonTransitionPhase, InputFrame, KeyCode};
 
     let fire = ActionId::new("fire").unwrap();
     let move_x = ActionId::new("move_x").unwrap();

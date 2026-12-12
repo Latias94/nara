@@ -1,4 +1,4 @@
-use nara_ecs::bevy_ecs::message::Message;
+use nara_ecs::message::Message;
 
 use crate::{AxisValue, ButtonTransitionPhase, InputSeatId, InputWindowId};
 

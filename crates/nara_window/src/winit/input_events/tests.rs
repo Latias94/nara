@@ -2,7 +2,7 @@ use std::time::{Duration, Instant};
 
 use crate::{Window, WindowPlugin, WindowSafeAreaInsets};
 use nara_app::{App, CoreStage, RuntimeInstance, RuntimeState};
-use nara_ecs::bevy_ecs::message::{Message, Messages};
+use nara_ecs::message::{Message, Messages};
 use nara_ecs::{Res, ResMut, Resource};
 use nara_input::{
     ButtonInput, ButtonTransitionPhase, ImeEvent, InputEdge, InputFrame, InputPlugin,

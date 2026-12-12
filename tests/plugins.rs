@@ -73,6 +73,7 @@ mod audio_occlusion_tests {
         let mut app = App::new();
         app.add_plugins(plugins).unwrap();
         assert!(!app.has_plugin(AudioPlugin::id()));
+        assert!(!app.has_plugin(AUDIO_OCCLUSION_3D_PLUGIN_ID));
         assert_eq!(occlusion_after_step(&mut app), 1.0);
     }
 
@@ -116,11 +117,13 @@ mod audio_occlusion_tests {
     }
 
     #[test]
-    fn default_occlusion_uses_audio_added_before_startup() {
+    fn skipped_default_occlusion_can_be_installed_with_audio_in_a_later_batch() {
         let mut app = App::new();
         app.add_plugins(DefaultPlugins::headless().build().disable::<AudioPlugin>())
             .unwrap();
-        app.add_plugin(AudioPlugin::mock()).unwrap();
+        assert!(!app.has_plugin(AUDIO_OCCLUSION_3D_PLUGIN_ID));
+        app.add_plugins((AudioOcclusion3dPlugin, AudioPlugin::mock()))
+            .unwrap();
         assert_eq!(occlusion_after_step(&mut app), 0.0);
     }
 
@@ -156,12 +159,16 @@ mod audio_occlusion_tests {
 
     #[test]
     fn full_3d_can_disable_scene_plugin_without_failing_world_partition() {
-        use nara::scene::{SCENE_PLUGIN_ID, ScenePlugin, WorldPartitionGrid, WorldPartitionPlugin};
+        use nara::{
+            app::Plugin,
+            scene::{SCENE_PLUGIN_ID, ScenePlugin, WorldPartitionGrid, WorldPartitionPlugin},
+        };
 
         let mut app = App::new();
         app.add_plugins(DefaultPlugins::headless().build().disable::<ScenePlugin>())
             .unwrap();
         assert!(!app.has_plugin(SCENE_PLUGIN_ID));
+        assert!(!app.has_plugin(WorldPartitionPlugin::declaration().id));
         assert!(!app.world().contains_resource::<WorldPartitionGrid>());
         app.update_with_delta(std::time::Duration::ZERO).unwrap();
 

@@ -1,7 +1,7 @@
 use std::{collections::BTreeSet, time::Duration};
 
 use nara_app::AppExitRequests;
-use nara_ecs::{Local, NonSendMut, Res, bevy_ecs::message::MessageReader};
+use nara_ecs::{Local, MessageReader, NonSendMut, Res};
 
 use super::{GamepadDevices, GamepadRoute, MAX_DEVICES, NativeGamepads};
 use crate::{

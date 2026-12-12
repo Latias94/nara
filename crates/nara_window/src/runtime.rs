@@ -21,6 +21,7 @@ pub enum WindowSet {
 
 const MAX_PENDING_WINDOW_EVENTS: usize = 4_096;
 
+// Keep driver work queued until First, including across exact ticks that skip frame ingress.
 #[derive(Debug, Default, Resource)]
 struct PendingWindowEvents(Vec<WindowEvent>);
 
@@ -443,7 +444,7 @@ fn clear_window_frame_events(
 mod tests {
     use super::*;
     use crate::WindowResolution;
-    use nara_ecs::bevy_ecs::query::Changed;
+    use nara_ecs::Changed;
     use std::time::Duration;
 
     #[derive(Debug, Default, Resource)]

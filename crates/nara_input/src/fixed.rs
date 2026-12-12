@@ -1,7 +1,7 @@
 use std::{error::Error, fmt, ops::Deref};
 
 use nara_app::FixedTime;
-use nara_ecs::{DetectChangesMut, Res, ResMut, Resource, bevy_ecs::error::BevyError};
+use nara_ecs::{DetectChangesMut, Res, ResMut, Resource, error::BevyError};
 
 use crate::{
     ActionBuffer, ActionContext, ActionEdge, ActionId, ActionState, ActionValue, InputSeatId,

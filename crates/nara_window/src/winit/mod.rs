@@ -73,7 +73,7 @@ use nara_app::{
 #[cfg(all(feature = "supervised-play", any(unix, windows)))]
 use nara_app::{RuntimeControlStatus, RuntimeControlTicket};
 #[cfg(all(test, not(target_arch = "wasm32")))]
-use nara_ecs::{Entity, bevy_ecs::message::Messages};
+use nara_ecs::{Entity, Messages};
 use nara_input::{InputEdgeKind, InputWindowEvent, MouseButton};
 #[cfg(all(test, not(target_arch = "wasm32")))]
 use nara_input::{InputSeatId, KeyCode};

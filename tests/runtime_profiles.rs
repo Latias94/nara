@@ -14,13 +14,41 @@ mod native {
         assert_eq!(app.world().resource::<FixedTime>().tick(), 1);
     }
 
+    #[cfg(all(feature = "headless", feature = "physics-2d"))]
+    #[test]
+    fn headless_2d_physics_steps_a_dynamic_body() {
+        use nara::prelude::{Collider2d, PhysicsWorld2d, RigidBody2d, Transform2d};
+
+        let mut app = App::new();
+        app.add_plugins(DefaultPlugins::headless()).unwrap();
+        let body = app
+            .world_mut()
+            .unwrap()
+            .spawn((
+                Transform2d::default(),
+                RigidBody2d::Dynamic,
+                Collider2d::circle(0.5),
+            ))
+            .id();
+        app.step_fixed(FixedTime::DEFAULT_TIMESTEP).unwrap();
+
+        let world = app.world();
+        let pose = world.resource::<PhysicsWorld2d>().body_pose(body).unwrap();
+        assert!(pose.translation.y < 0.0);
+        assert_eq!(
+            world.get::<Transform2d>(body).unwrap().translation,
+            pose.translation
+        );
+    }
+
     #[cfg(not(all(feature = "desktop-winit", feature = "render-wgpu")))]
     #[test]
     fn default_plugins_new_requires_window_and_render_features() {
         let mut app = App::new();
         let error = app
             .add_plugins(DefaultPlugins::new("Runtime profile"))
-            .unwrap_err()
+            .err()
+            .expect("opening a window requires the window and render features")
             .to_string();
         assert!(
             error.contains("desktop-winit") && error.contains("DefaultPlugins::headless()"),
@@ -112,6 +140,102 @@ mod native {
         let manager = app.world().resource::<SceneManager>();
         assert_eq!(manager.state(instance), Some(&SceneLoadState::Ready));
         assert!(manager.entities(instance).unwrap().contains_key(&entity));
+    }
+
+    #[cfg(feature = "full-3d")]
+    mod bridges {
+        use super::*;
+        use nara::{
+            app::{Plugin, PluginGroup},
+            audio::{AUDIO_PLUGIN_ID, AudioPlugin},
+            gameplay3d::{AudioOcclusion3dPlugin, Ragdoll3dPlugin},
+            physics3d::{PHYSICS_3D_PLUGIN_ID, Physics3dPlugin},
+            scene::{SCENE_PLUGIN_ID, WorldPartitionGrid, WorldPartitionPlugin},
+        };
+
+        #[test]
+        fn desktop_defaults_can_disable_world_partition_by_type() {
+            let mut app = App::new();
+            app.add_plugins(
+                DefaultPlugins::new("No partition")
+                    .without_gamepad()
+                    .disable::<WorldPartitionPlugin>()
+                    .set(AudioPlugin::mock()),
+            )
+            .unwrap();
+
+            assert!(!app.has_plugin(WorldPartitionPlugin::declaration().id));
+            assert!(!app.world().contains_resource::<WorldPartitionGrid>());
+            assert!(app.has_plugin(SCENE_PLUGIN_ID));
+            app.update_with_delta(std::time::Duration::ZERO).unwrap();
+        }
+
+        #[test]
+        fn default_bridges_skip_missing_audio_or_physics() {
+            let mut no_audio = App::new();
+            no_audio
+                .add_plugins(DefaultPlugins::headless().build().disable::<AudioPlugin>())
+                .unwrap();
+            assert!(!no_audio.has_plugin(AudioOcclusion3dPlugin::declaration().id));
+            assert!(no_audio.has_plugin(Ragdoll3dPlugin::declaration().id));
+            assert!(no_audio.has_plugin(PHYSICS_3D_PLUGIN_ID));
+            no_audio.step_fixed(FixedTime::DEFAULT_TIMESTEP).unwrap();
+
+            let mut no_physics = App::new();
+            no_physics
+                .add_plugins(
+                    DefaultPlugins::headless()
+                        .build()
+                        .disable::<Physics3dPlugin>(),
+                )
+                .unwrap();
+            assert!(!no_physics.has_plugin(AudioOcclusion3dPlugin::declaration().id));
+            assert!(!no_physics.has_plugin(Ragdoll3dPlugin::declaration().id));
+            assert!(no_physics.has_plugin(AUDIO_PLUGIN_ID));
+            no_physics.step_fixed(FixedTime::DEFAULT_TIMESTEP).unwrap();
+        }
+
+        #[test]
+        fn default_plugins_can_disable_cooked_navigation() {
+            use nara::nav::{Nav3dPlugin, TiledNavMesh3dPlugin};
+
+            let mut app = App::new();
+            app.add_plugins(DefaultPlugins::headless().disable::<Nav3dPlugin>())
+                .unwrap();
+            assert!(!app.has_plugin(Nav3dPlugin::declaration().id));
+            assert!(app.has_plugin(TiledNavMesh3dPlugin::declaration().id));
+            app.step_fixed(FixedTime::DEFAULT_TIMESTEP).unwrap();
+        }
+
+        #[test]
+        fn active_bridges_build_after_their_prerequisites() {
+            use nara::gameplay3d::RagdollBodies3d;
+
+            let mut app = App::new();
+            app.add_plugins(DefaultPlugins::headless()).unwrap();
+
+            assert!(app.world().contains_resource::<WorldPartitionGrid>());
+            assert!(app.world().contains_resource::<RagdollBodies3d>());
+            let installed: Vec<_> = app.installed_plugins().collect();
+            for standalone in [
+                WorldPartitionPlugin::declaration(),
+                Ragdoll3dPlugin::declaration(),
+                AudioOcclusion3dPlugin::declaration(),
+            ] {
+                let index = installed
+                    .iter()
+                    .position(|p| p.id == standalone.id)
+                    .unwrap();
+                assert_eq!(
+                    installed[index].optional_requires_all,
+                    standalone.requires_plugins
+                );
+                assert_eq!(installed[index].after_plugins, standalone.requires_plugins);
+                for required in installed[index].optional_requires_all {
+                    assert!(installed[..index].iter().any(|p| p.id == *required));
+                }
+            }
+        }
     }
 }
 

@@ -5,7 +5,7 @@ use bevy_platform::time::Instant;
 use nara_app::{
     AppRunError, RuntimeDriverScope, RuntimeInstance, RuntimeState, RuntimeWorldAccessError,
 };
-use nara_ecs::{Entity, bevy_ecs::message::Messages};
+use nara_ecs::{Entity, Messages};
 use nara_input::{
     ButtonTransitionPhase, InputEdge, InputEdgeKind, InputPointerId, InputSeatId, InputWindowEvent,
     InputWindowId, KeyCode, KeyboardContext,

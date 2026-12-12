@@ -2,7 +2,7 @@ use nara_app::{
     App, CoreStage, FixedTime, FixedUpdateSet, Plugin, PluginCategory, PluginDeclaration,
     PluginError, PluginId,
 };
-use nara_ecs::{IntoScheduleConfigs, World, bevy_ecs::error::BevyError};
+use nara_ecs::{IntoScheduleConfigs, World, error::BevyError};
 
 use crate::{ActionState, INPUT_PLUGIN_ID};
 

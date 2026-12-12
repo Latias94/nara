@@ -14,11 +14,7 @@ use nara_app::{
     RuntimeCloseParticipantError, RuntimeCloseParticipantId, RuntimeCloseProgress,
     RuntimeFaultDetail, StartupStage,
 };
-use nara_ecs::{
-    NonSendMut, ResMut,
-    bevy_ecs::{error::BevyError, message::Messages},
-    schedule::IntoScheduleConfigs,
-};
+use nara_ecs::{Messages, NonSendMut, ResMut, error::BevyError, schedule::IntoScheduleConfigs};
 
 use crate::{
     GamepadInputKind, GamepadLayout, INPUT_PLUGIN_ID, InputEdge, InputEdgeKind, InputSeatId,

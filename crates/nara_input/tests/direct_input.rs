@@ -2,9 +2,7 @@ use std::time::Duration;
 
 use nara_app::{App, CoreStage, FrameIntent, RuntimeInstance};
 use nara_core::Vec2;
-use nara_ecs::{
-    Res, ResMut, Resource, World, bevy_ecs::message::Messages, schedule::IntoScheduleConfigs,
-};
+use nara_ecs::{Messages, Res, ResMut, Resource, World, schedule::IntoScheduleConfigs};
 use nara_input::{
     ActionBinding, ActionBuffer, ActionContext, ActionEdge, ActionId, ActionMap, ActionMaps,
     ActionPhase, ActionState, ActiveInputDevice, AxisDeadZone, AxisDirection, AxisValue,

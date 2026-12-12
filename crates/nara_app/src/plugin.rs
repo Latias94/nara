@@ -295,15 +295,15 @@ impl PluginShutdownContext<'_> {
 }
 
 #[derive(Debug, Clone, Copy)]
-pub struct PluginPlanEntry(&'static PluginDeclaration);
+pub struct PluginPlanEntry(PluginDeclaration);
 
 impl PluginPlanEntry {
     pub const fn plugin_id(&self) -> PluginId {
         self.0.id
     }
 
-    pub const fn declaration(&self) -> &'static PluginDeclaration {
-        self.0
+    pub const fn declaration(&self) -> &PluginDeclaration {
+        &self.0
     }
 }
 
@@ -331,11 +331,33 @@ pub struct PluginDefinition {
     declaration: fn() -> &'static PluginDeclaration,
     key: DefinitionKey,
     factory: Arc<Factory>,
+    optional_dependencies: Option<OptionalDependencies>,
+}
+
+#[derive(Clone, Copy)]
+struct OptionalDependencies {
+    requires_all: &'static [PluginId],
+    after: &'static [PluginId],
 }
 
 impl PluginDefinition {
     pub fn for_default<P: Plugin + Default>() -> Self {
         Self::factory::<P, _>(None, &[], || Ok(P::default()))
+    }
+
+    /// Sets the optional activation and ordering of this installation in a plugin group.
+    /// The plugin's type, required dependencies, and lifecycle hooks still apply.
+    #[must_use]
+    pub fn with_optional_dependencies(
+        mut self,
+        requires_all: &'static [PluginId],
+        after: &'static [PluginId],
+    ) -> Self {
+        self.optional_dependencies = Some(OptionalDependencies {
+            requires_all,
+            after,
+        });
+        self
     }
 
     pub fn infallible<P, F>(
@@ -376,6 +398,7 @@ impl PluginDefinition {
                 configuration: configuration.into(),
             },
             factory: Arc::new(move || Ok(Arc::new(factory()?))),
+            optional_dependencies: None,
         }
     }
 }
@@ -412,7 +435,15 @@ impl PluginMember {
     }
 
     fn declare(self) -> Option<PendingPlugin> {
-        let entry = PluginPlanEntry((self.declaration)());
+        let mut declaration = *(self.declaration)();
+        if let PluginSource::Definition(definition) = &self.source
+            && let Some(dependencies) = definition.optional_dependencies
+        {
+            declaration = declaration
+                .optional_requires_all(dependencies.requires_all)
+                .after_plugins(dependencies.after);
+        }
+        let entry = PluginPlanEntry(declaration);
         if self.disabled_ids.contains(&entry.plugin_id()) {
             return None;
         }
@@ -741,7 +772,7 @@ pub(crate) fn prepare<M>(
         .map(|plugin| {
             (
                 plugin.entry.plugin_id(),
-                (plugin.entry.declaration(), plugin.key.clone()),
+                (plugin.entry.0, plugin.key.clone()),
             )
         })
         .collect();
@@ -751,16 +782,13 @@ pub(crate) fn prepare<M>(
         if let Some((declaration, existing)) = keys.get(&plugin) {
             if candidate.key().is_some()
                 && existing.as_ref() == candidate.key()
-                && *declaration == candidate.entry.declaration()
+                && *declaration == candidate.entry.0
             {
                 continue;
             }
             return Err(PluginPlanError::Duplicate { plugin }.into());
         }
-        keys.insert(
-            plugin,
-            (candidate.entry.declaration(), candidate.key().cloned()),
-        );
+        keys.insert(plugin, (candidate.entry.0, candidate.key().cloned()));
         unique.push(candidate);
     }
 

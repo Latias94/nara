@@ -134,7 +134,7 @@ Choose a tier with `--no-default-features --features <profile>`.
 | Development | `dev-2d`, `dev-3d` | Desktop iteration builds with Winit, device audio, gamepads, cooked scenes, replay, hostless UI, PNG import (`ImageAsset::from_png`), WESL, live metrics (`F3`/`F12`), and GPU timestamps. `dev-3d` adds world rendering and `nav-bake`. |
 | Full runtime | `full-2d`, `full-3d` | Lean shipping builds (desktop and WebGPU) with cooked scenes, Winit, hostless UI, saves, replay, audio, gamepads, and navigation—free of PNG/WESL/authoring compilers. `full-3d` also includes terrain, foliage, trees, ocean, clouds, and godrays. |
 | Minimal rendering | `2d`, `3d` | Headless WGPU rendering, input, and Rapier for the selected dimension (no window or audio device; use `dev-*`/`full-*` or add `desktop-winit` to open a window). `3d` includes cooked scene loading. |
-| Simulation | `headless` | App, ECS, assets, spatial state, fixed input, and replay for tests and servers. |
+| Simulation | `headless` | App, ECS, assets, and spatial state for tests and servers. Add `physics-2d` for Rapier 2D or `replay` for fixed input recording and playback. |
 
 Use `nara::prelude::*` for common game types and `nara::scene::prelude::*` for scene APIs.
 The renderer modules are `nara::render2d` and `nara::render3d`. Use `nara::render_core` for shared

@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use nara_core::Vec2;
-use nara_ecs::{ResMut, Resource, bevy_ecs::message::Messages};
+use nara_ecs::{Messages, ResMut, Resource};
 
 use crate::{
     ActiveInputDevice, ButtonTransitionPhase, GamepadInputKind, InputEdge, InputEdgeKind,

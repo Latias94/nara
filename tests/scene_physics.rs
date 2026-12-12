@@ -1,22 +1,23 @@
 #![cfg(all(feature = "scene-cook", feature = "physics-2d"))]
 
-use std::{
-    sync::{
-        Arc,
-        atomic::{AtomicUsize, Ordering},
-    },
-    time::{Duration, Instant},
+#[cfg(feature = "runtime-2d")]
+use std::sync::{
+    Arc,
+    atomic::{AtomicUsize, Ordering},
 };
+use std::time::{Duration, Instant};
 
+use nara::{
+    asset::source::{MemoryAssetSource, asset_id_path},
+    prelude::*,
+};
+#[cfg(feature = "runtime-2d")]
 use nara::{
     asset::{
         AssetError, AssetLoadError, AssetStates, LoadState, NpakEntryKind, RuntimeAssetBackend,
-        RuntimeAssetMode,
-        image::SamplerDescriptor,
-        source::{MemoryAssetSource, asset_id_path},
+        RuntimeAssetMode, image::SamplerDescriptor,
     },
     physics2d::{CompoundCollider2d, TilemapColliders2d},
-    prelude::*,
     reflect::ComponentSchemaCatalog,
     render2d::tilemap::TileChunkCoord,
     scene::{
@@ -34,6 +35,7 @@ use nara::{
 #[path = "scene_physics/gpu.rs"]
 mod gpu;
 
+#[cfg(feature = "runtime-2d")]
 #[test]
 fn cooked_tiles_rebuild_only_dirty_render_chunks_and_generate_merged_colliders() {
     let scene_id = "0193f100-2222-7000-8000-000000000031".parse().unwrap();
@@ -177,6 +179,7 @@ fn cooked_tiles_rebuild_only_dirty_render_chunks_and_generate_merged_colliders()
     );
 }
 
+#[cfg(feature = "runtime-2d")]
 #[test]
 fn tilemap_recovers_an_evicted_image_and_tileset_on_the_same_mount() {
     struct RequestCounter {

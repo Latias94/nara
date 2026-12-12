@@ -1,10 +1,7 @@
 use std::collections::{BTreeMap, btree_map::Entry};
 
 use nara_core::Vec2;
-use nara_ecs::{
-    SystemParam,
-    bevy_ecs::message::{Message, MessageWriter},
-};
+use nara_ecs::{Message, MessageWriter, SystemParam};
 
 use crate::{GamepadInput, InputEdge, InputEdgeKind, InputPointerId, InputSeatId, InputWindowId};
 

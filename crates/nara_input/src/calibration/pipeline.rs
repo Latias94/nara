@@ -13,10 +13,9 @@ use crate::{
 
 use super::{DeviceCalibrationProfile, DeviceCalibrations, scale_delta};
 
-/// Ordered device samples for the action layer. Calibration owns the raw axis history needed
-/// to recompute a whole stick when a provider reports just one component.
+/// Calibrated samples for the current input frame. Action resolution reads this resource.
 #[derive(Default, Resource)]
-pub(crate) struct CalibratedInput {
+pub struct CalibratedInput {
     gamepads: BTreeMap<PadAddress, PadAxes>,
     pub(crate) edges: Vec<CalibratedEdge>,
 }
@@ -139,6 +138,24 @@ fn axis_value(value: f32) -> AxisValue {
 }
 
 impl CalibratedInput {
+    /// Transforms each calibrated mouse motion sample for its seat. Nonfinite results are ignored.
+    /// Use a pure transform because both axis bindings can read the same motion.
+    ///
+    /// Order the system after [`crate::InputSet::CalibrateInput`] and before
+    /// [`crate::InputSet::ResolveActions`] to affect the actions resolved this frame.
+    pub fn map_mouse_motion(&mut self, map: impl Fn(InputSeatId, Vec2) -> Vec2) {
+        for edge in &mut self.edges {
+            if let CalibratedEdge::Relative(seat, control, delta) = edge
+                && matches!(control.binding, InputBinding::MouseMotionAxis(_))
+            {
+                let mapped = map(*seat, *delta);
+                if mapped.is_finite() {
+                    *delta = mapped;
+                }
+            }
+        }
+    }
+
     pub(crate) fn clear_gamepads_at(&mut self, window: InputWindowId, seat: InputSeatId) {
         self.gamepads
             .retain(|&(owner, player, _), _| (owner, player) != (window, seat));

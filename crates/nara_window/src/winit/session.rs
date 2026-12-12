@@ -254,7 +254,7 @@ impl WinitSession {
     }
 
     /// Applies a game-owned command and schedules an App frame on the original window.
-    pub fn apply_command<C: nara_ecs::bevy_ecs::system::Command>(
+    pub fn apply_command<C: nara_ecs::Command>(
         &mut self,
         command: C,
     ) -> Result<RuntimeScopeOutcome<C::Out>, RuntimeScopeError> {
