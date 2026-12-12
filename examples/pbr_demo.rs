@@ -14,7 +14,7 @@ use nara::{
     render_core::{ExtractedViews, ViewDimension, graph::PassId},
     render_wgpu::{
         BloomSettings, OffscreenRunner, OffscreenRunnerBuilder, OffscreenRunnerConfig,
-        PostProcessSettings, RenderFrameOutput, RenderPass, RenderPassContext, WgpuRenderError,
+        RenderFrameOutput, RenderPass, RenderPassContext, WgpuRenderError,
         desktop::DesktopPresentation, wgpu,
     },
     render3d::geometry,
@@ -153,16 +153,13 @@ fn setup_scene(
     target: RenderTarget,
     model: &DemoMesh,
 ) -> Result<Entity, Box<dyn Error>> {
-    world.insert_resource(PostProcessSettings {
-        bloom: Some(BloomSettings {
+    world.spawn((
+        BloomSettings {
             threshold: 1.05,
             intensity: 0.2,
             radius: 3.0,
             ..Default::default()
-        }),
-        ..Default::default()
-    });
-    world.spawn((
+        },
         Camera3d {
             target,
             ..Default::default()

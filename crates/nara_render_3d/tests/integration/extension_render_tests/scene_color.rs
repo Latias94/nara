@@ -34,7 +34,9 @@ fn scene_color_samples_opaque_at_both_sample_counts() {
         Vec3::NEG_Z * 3.0,
         unlit(Color::rgb(0.0, 0.0, 1.0), MaterialAlphaMode::Opaque),
     );
-    let camera = world.spawn(Camera3d::default()).id();
+    let camera = world
+        .spawn((Camera3d::default(), HdrSettings::linear()))
+        .id();
     propagate_scene(&mut world);
     let view = full_view(image, camera, Mat4::IDENTITY);
     let packet = single_target(image, [view]);
@@ -201,8 +203,12 @@ fn lighting_custom(input: LightingCustomInput) -> vec3f {
         Transform3d::from_translation(Vec3::NEG_Z * 4.0),
         material,
     ));
-    let left = world.spawn((Camera3d::default(), left_layer)).id();
-    let right = world.spawn(Camera3d::default()).id();
+    let left = world
+        .spawn((HdrSettings::linear(), Camera3d::default(), left_layer))
+        .id();
+    let right = world
+        .spawn((Camera3d::default(), HdrSettings::linear()))
+        .id();
     propagate_scene(&mut world);
     let views = [(left, 0), (right, 16)].map(|(camera, x)| {
         let viewport = ViewportRect::new(x, 0, 16, 16).unwrap();
@@ -255,7 +261,9 @@ fn scene_color_opaque_and_mask_publish_depth_and_visible_outline_after_the_snaps
     let extent = image.extent();
     let readback = ImageReadback::new(&gpu, extent);
     let mut world = scene_world();
-    let camera = world.spawn(Camera3d::default()).id();
+    let camera = world
+        .spawn((Camera3d::default(), HdrSettings::linear()))
+        .id();
     let only = single_target(image, [full_view(image, camera, Mat4::IDENTITY)]);
     let color = single_target(
         color_image,

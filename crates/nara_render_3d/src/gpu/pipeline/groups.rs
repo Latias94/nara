@@ -751,14 +751,7 @@ impl PipelineCompiler {
                         });
                     (source, module, ReplayShaders::default())
                 });
-            let replay = replays.for_pass(
-                &self.device,
-                pass,
-                group.material.tier,
-                source,
-                false,
-                self.reflectance_replay,
-            );
+            let replay = replays.for_pass(&self.device, pass, group.material.tier, source, false);
             let pipeline = self.create(pass, &view, module, layout.as_ref(), replay);
             group.passes.insert(pass, (pipeline, layout.clone()));
         }

@@ -64,15 +64,14 @@ impl PostProcessPass for ProbeBloom {
 fn after_bloom_reads_hdr_glow_and_feeds_tone_mapping() {
     let extent = Extent2d::new(17, 17).unwrap();
     let mut world = World::new();
-    world.insert_resource(HdrSettings {
-        tone_mapping: ToneMapping::Aces,
-    });
+    let camera = world.spawn(HdrSettings::aces()).id();
     let mut renderer = vulkan_renderer();
     install_highlight(&mut renderer, Color::rgb(512.0, 0.0, 0.0));
     let target = ReadbackTarget::new(&renderer, extent, wgpu::TextureFormat::Rgba8Unorm);
     let neighbor = 8 * 17 + 9;
     let [dim, bright] = [0.25, 2.0].map(|value| {
-        let packet = window_packet(extent, None, Color::rgba(value, value, value, 0.5));
+        let packet =
+            window_camera_packet(extent, None, Color::rgba(value, value, value, 0.5), camera);
         let input = RenderInput::capture(&world, packet);
         target.draw(&mut renderer, &input).0[neighbor]
     });
@@ -85,6 +84,7 @@ fn after_bloom_reads_hdr_glow_and_feeds_tone_mapping() {
         extent,
         None,
         [(
+            camera,
             viewport,
             ViewLoadOp::Clear(Color::rgba(0.125, 0.125, 0.125, 0.5)),
         )],
@@ -95,15 +95,17 @@ fn after_bloom_reads_hdr_glow_and_feeds_tone_mapping() {
         ("MipChain", Some(BloomMode::MipChain)),
     ];
     let inputs = cases.map(|(_, bloom)| {
-        world.insert_resource(PostProcessSettings {
-            bloom: bloom.map(|mode| BloomSettings {
+        let mut entity = world.entity_mut(camera);
+        if let Some(mode) = bloom {
+            entity.insert(BloomSettings {
                 mode,
                 threshold: 1.0,
-                intensity: 4.0,
+                intensity: 12.0,
                 radius: 8.0,
-            }),
-            ..Default::default()
-        });
+            });
+        } else {
+            entity.remove::<BloomSettings>();
+        }
         RenderInput::capture(&world, packet.clone())
     });
     let probe = PassId("test.probe_bloom");
@@ -197,20 +199,24 @@ fn fused_bloom_applies_exposure_before_materializing_half_float_radiance() {
         .unwrap();
 
     let mut world = World::new();
-    world.insert_resource(HdrSettings {
-        tone_mapping: ToneMapping::None,
-    });
-    world.insert_resource(PostProcessSettings {
-        bloom: Some(BloomSettings {
-            mode: BloomMode::MipChain,
-            threshold: 0.0,
-            intensity: 14.0,
-            radius: 0.0,
-        }),
-        ..Default::default()
-    });
+    let camera = world
+        .spawn((
+            HdrSettings::linear(),
+            BloomSettings {
+                mode: BloomMode::MipChain,
+                threshold: 0.0,
+                intensity: 14.0,
+                radius: 0.0,
+            },
+        ))
+        .id();
     let extent = Extent2d::new(2, 2).unwrap();
-    let packet = window_packet(extent, None, Color::rgba(32_768.0, 8_192.0, 0.0, 0.5));
+    let packet = window_camera_packet(
+        extent,
+        None,
+        Color::rgba(32_768.0, 8_192.0, 0.0, 0.5),
+        camera,
+    );
     let input = RenderInput::capture(&world, packet);
     let target = ReadbackTarget::new(&renderer, extent, wgpu::TextureFormat::Rgba8Unorm);
     let handle = allocate_anonymous_handle().unwrap();
@@ -236,17 +242,15 @@ fn fused_bloom_applies_exposure_before_materializing_half_float_radiance() {
 
     // The sum is 131072 in red. The fused path exposes that to 0.25, while a finite
     // Rgba16Float store bounds the sum to 65504 and exposes that to about 0.125.
-    let pass = PassId("test.finite_bloom_radiance");
     for (stage, red) in [
         (None, 64),
         (Some(PostProcessStage::AfterToneMapping), 64),
         (Some(PostProcessStage::AfterBloom), 32),
     ] {
         if let Some(stage) = stage {
-            renderer
-                .passes_mut()
-                .register_post_process(pass, stage, CustomPostProcess::new(handle))
-                .unwrap();
+            world
+                .entity_mut(camera)
+                .insert(CustomPostProcess::new(handle, stage));
         }
         let (pixels, _) = target.draw_with_world(&mut renderer, &world, &input);
         for pixel in pixels {
@@ -259,7 +263,7 @@ fn fused_bloom_applies_exposure_before_materializing_half_float_radiance() {
             );
         }
         if stage.is_some() {
-            assert!(renderer.passes_mut().remove_post_process(pass).is_some());
+            world.entity_mut(camera).remove::<CustomPostProcess>();
         }
     }
     renderer.check_errors().unwrap();

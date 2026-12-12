@@ -3,7 +3,7 @@ use std::collections::HashMap;
 use bytemuck::{Pod, Zeroable};
 use nara_core::{Aabb3d, Affine3A, Mat4, Vec2, Vec3};
 use nara_ecs::{Entity, QueryState, World, bevy_ecs::world::WorldId};
-use nara_render_3d::TemporalJitter3d;
+use nara_render_3d::{TemporalJitter3d, jitter_for_view};
 use nara_render_core::{ExtractedView, RenderFramePacket, RenderViewId, ViewMapping3d};
 use nara_render_data::RenderLayers;
 use nara_scene::spatial::{Frustum, GlobalTransform3d, InheritedVisibility};
@@ -84,12 +84,7 @@ impl FogExtraction {
                 ..Default::default()
             });
             let bounds = view.mapping_3d().and_then(|mapping| {
-                ViewBounds::new(
-                    world,
-                    view,
-                    mapping,
-                    TemporalJitter3d::for_view(world, frame, view),
-                )
+                ViewBounds::new(world, view, mapping, jitter_for_view(world, frame, view))
             });
             let Some(bounds) = bounds else {
                 self.views.remove(&view.id);

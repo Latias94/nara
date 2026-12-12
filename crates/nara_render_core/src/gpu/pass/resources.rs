@@ -530,13 +530,18 @@ impl GpuFrameResources {
                 ));
             }
         } else {
-            let committed = self.persistent.get(&key).filter(|slot| {
-                !reset_history
-                    && slot.textures[0].descriptor() == descriptor
-                    && slot.temporal_generation == current_temporal_gen
-            });
+            let committed = self
+                .persistent
+                .get(&key)
+                .filter(|slot| slot.textures[0].descriptor() == descriptor);
             let slot = if let Some(committed) = committed {
-                committed.clone()
+                let mut slot = committed.clone();
+                // Queue order preserves the ping-pong pair. A cut invalidates its contents only.
+                if reset_history || slot.temporal_generation != current_temporal_gen {
+                    slot.last_written = 0;
+                    slot.temporal_generation = current_temporal_gen;
+                }
+                slot
             } else {
                 let textures = self.acquire_persistent_pair(gpu, key, descriptor, work)?;
                 PersistentTextures {

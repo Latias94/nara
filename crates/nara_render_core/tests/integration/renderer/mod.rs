@@ -22,9 +22,9 @@ use nara_ecs::World;
 use nara_render_core::{
     Extent2d, RenderFramePacket, RenderFrameTarget,
     gpu::{
-        GpuContext, PooledTextureDescriptor, PostProcessSettings, RenderInput, RenderPassContext,
-        RenderPassRegistry, RenderReport, RenderTargetView, Renderer, TextureCacheStats,
-        WgpuImageOutput, WgpuNativeWorkStats, WgpuRenderError,
+        GpuContext, PooledTextureDescriptor, RenderInput, RenderPassContext, RenderPassRegistry,
+        RenderReport, RenderTargetView, Renderer, TextureCacheStats, WgpuImageOutput,
+        WgpuNativeWorkStats, WgpuRenderError,
         post_process::{BloomMode, HdrSettings, ToneMapping},
     },
 };
@@ -244,6 +244,10 @@ fn diagnostics_report_compiled_passes_and_supported_timestamp_samples() {
 }
 
 fn frame(canvas: bool) -> (RenderInput, RenderInput, Extent2d) {
+    frame_for_camera(canvas, Entity::PLACEHOLDER)
+}
+
+fn frame_for_camera(canvas: bool, camera: Entity) -> (RenderInput, RenderInput, Extent2d) {
     let extent = Extent2d::new(8, 8).unwrap();
     let canvas = canvas.then(|| {
         WorldCanvas::new(4, 2)
@@ -251,7 +255,8 @@ fn frame(canvas: bool) -> (RenderInput, RenderInput, Extent2d) {
             .with_bar_color(Color::rgb(0.0, 0.0, 1.0))
             .unwrap()
     });
-    let window_frame = window_packet(extent, canvas, Color::rgba(1.0, 0.0, 0.0, 0.25));
+    let window_frame =
+        window_camera_packet(extent, canvas, Color::rgba(1.0, 0.0, 0.0, 0.25), camera);
     let image = RenderImagePacket::new(RenderImage2d::allocate_handle().unwrap(), extent).unwrap();
     let image_frame = window_frame.with_image_target(image).unwrap();
     let world = World::new();
@@ -263,6 +268,15 @@ fn frame(canvas: bool) -> (RenderInput, RenderInput, Extent2d) {
 }
 
 fn window_packet(extent: Extent2d, canvas: Option<WorldCanvas>, clear: Color) -> RenderFramePacket {
+    window_camera_packet(extent, canvas, clear, Entity::PLACEHOLDER)
+}
+
+fn window_camera_packet(
+    extent: Extent2d,
+    canvas: Option<WorldCanvas>,
+    clear: Color,
+    camera_entity: Entity,
+) -> RenderFramePacket {
     let runtime = RuntimeInstance::start(App::new()).unwrap();
     let window = Window::new(
         "test target",
@@ -273,7 +287,7 @@ fn window_packet(extent: Extent2d, canvas: Option<WorldCanvas>, clear: Color) ->
     let mut views = ExtractedViews::default();
     views.push(ExtractedView {
         id: RenderViewId::try_acquire().unwrap(),
-        camera_entity: Entity::PLACEHOLDER,
+        camera_entity,
         target: RenderTarget::Window(window.id),
         order: 0,
         viewport,
@@ -627,7 +641,9 @@ fn view_pass_cannot_replace_scene_color_in_hdr_or_direct_rendering() {
         )
         .unwrap();
     let extent = Extent2d::new(8, 8).unwrap();
-    let packet = window_packet(extent, None, Color::BLACK);
+    let mut world = World::new();
+    let camera = world.spawn_empty().id();
+    let packet = window_camera_packet(extent, None, Color::BLACK, camera);
     let format = wgpu::TextureFormat::Bgra8UnormSrgb;
     let texture = renderer
         .context()
@@ -648,12 +664,9 @@ fn view_pass_cannot_replace_scene_color_in_hdr_or_direct_rendering() {
         extent,
         format,
     };
-    let mut world = World::new();
     for hdr in [false, true] {
         if hdr {
-            world.insert_resource(HdrSettings {
-                tone_mapping: ToneMapping::Aces,
-            });
+            world.entity_mut(camera).insert(HdrSettings::aces());
         }
         let input = RenderInput::capture(&world, packet.clone());
         assert!(matches!(

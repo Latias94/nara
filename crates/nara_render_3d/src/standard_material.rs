@@ -5,7 +5,7 @@ use nara_asset::model::{
     MaterialTexture, ShadingModel3d,
 };
 use nara_core::{Color, Vec2, Vec3};
-use nara_ecs::{Component, Resource};
+use nara_ecs::Component;
 
 use nara_render_core::RenderImage2d;
 
@@ -415,20 +415,3 @@ fn sanitized_texture(texture: Option<MaterialTexture>) -> Option<MaterialTexture
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Component)]
 #[require(StandardMaterial)]
 pub struct BaseColorRenderImage(pub nara_asset::Handle<RenderImage2d>);
-
-/// Live defaults for mesh and model outlines drawn by the stock 3D renderer.
-#[derive(Clone, Copy, Debug, PartialEq, Resource)]
-pub struct OutlineSettings3d {
-    pub color: Color,
-    /// Edge sampling width in raster pixels, from zero (disabled) to eight.
-    pub width_px: f32,
-}
-
-impl Default for OutlineSettings3d {
-    fn default() -> Self {
-        Self {
-            color: Color::ORANGE,
-            width_px: 1.0,
-        }
-    }
-}

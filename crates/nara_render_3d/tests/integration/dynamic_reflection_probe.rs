@@ -19,15 +19,15 @@ use nara_ecs::World;
 use nara_render_3d::{
     Camera3d, EnvironmentMap, LodGroup3dHandles, LodLevel3dHandles, Mesh3d, MultiMesh3d,
     MultiMesh3dInstance, MultiMesh3dInstances, NotShadowCaster, Projection3d, ReflectionCapture3d,
-    ReflectionCaptureMode, ReflectionProbe3d, Render3dPlugin, RenderLayers, StandardMaterial,
-    geometry,
+    ReflectionCaptureMode, ReflectionProbe3d, Render3dPlugin, RenderLayers, SsrSettings,
+    StandardMaterial, TaaSettings, geometry,
 };
 use nara_render_core::{
     Extent2d, RenderFrameTarget, RenderImage2d, RenderImagePacket, RenderImageTargets,
     RenderPlugin, RenderTarget,
     gpu::{
         GpuContext, GpuDeviceErrors, GpuDeviceRequirements, OffscreenRunner, OffscreenRunnerConfig,
-        RenderFrameOutput, post_process::HdrSettings, write_rgba8_png,
+        RenderFrameOutput, ScreenFadeSettings, post_process::HdrSettings, write_rgba8_png,
     },
     graph::PassId,
 };
@@ -102,7 +102,6 @@ fn dynamic_probe_keeps_six_face_and_on_demand_captures_across_rebases() {
         OffscreenRunner::builder(gpu, app, EXTENT, OffscreenRunnerConfig::default()).unwrap();
     let primary = builder.primary_image();
     let world = builder.app_mut().world_mut().unwrap();
-    world.insert_resource(HdrSettings::linear());
     world.resource_mut::<FloatingOriginSettings3d>().enabled = false;
     let base = Vec3::X * 4096.0;
     let anchor = world
@@ -113,6 +112,7 @@ fn dynamic_probe_keeps_six_face_and_on_demand_captures_across_rebases() {
     world.resource_mut::<RenderImageTargets>().insert(secondary);
     for image in [primary, secondary] {
         world.spawn((
+            HdrSettings::linear(),
             Camera3d {
                 target: RenderTarget::Image(image.image()),
                 projection: Projection3d::Orthographic {
@@ -169,6 +169,13 @@ fn dynamic_probe_keeps_six_face_and_on_demand_captures_across_rebases() {
             CAPTURE_LAYER,
             Mesh3d(geometry::cuboid(Vec3::splat(0.8)).unwrap()),
             emissive(Vec3::Y).double_sided(true),
+            // Capture radiance must bypass camera effects even if the probe carries them.
+            ScreenFadeSettings {
+                color: Color::BLACK,
+                alpha: 1.0,
+            },
+            SsrSettings::default(),
+            TaaSettings::default(),
         ))
         .id();
     let mut runner = builder.start().unwrap();
@@ -193,12 +200,10 @@ fn dynamic_probe_keeps_six_face_and_on_demand_captures_across_rebases() {
                 .generation,
             u64::from(frame >= 4)
         );
-        assert!(
-            output
-                .report
-                .pass_ids(RenderFrameTarget::Image(primary))
-                .contains(&PassId("3d.probe_capture"))
-        );
+        let passes = output.report.pass_ids(RenderFrameTarget::Image(primary));
+        assert!(passes.contains(&PassId("3d.probe_capture")));
+        assert!(!passes.contains(&PassId("nara.3d.ssr")));
+        assert!(!passes.contains(&PassId("nara.3d.taa")));
         let primary_pixels = read(&runner, &output, primary);
         assert_eq!(
             primary_pixels,
@@ -321,7 +326,6 @@ fn moving_capture_publishes_across_eviction_and_retains_the_completed_origin() {
         OffscreenRunner::builder(gpu, app, EXTENT, OffscreenRunnerConfig::default()).unwrap();
     let primary = builder.primary_image();
     let world = builder.app_mut().world_mut().unwrap();
-    world.insert_resource(HdrSettings::linear());
     let images = [
         primary,
         RenderImagePacket::new(RenderImage2d::allocate_handle().unwrap(), EXTENT).unwrap(),
@@ -333,6 +337,7 @@ fn moving_capture_publishes_across_eviction_and_retains_the_completed_origin() {
     for (index, image) in images.into_iter().enumerate() {
         world.resource_mut::<RenderImageTargets>().insert(image);
         let mut camera = world.spawn((
+            HdrSettings::linear(),
             Camera3d {
                 target: RenderTarget::Image(image.image()),
                 projection: Projection3d::Orthographic {
@@ -437,8 +442,8 @@ fn capture_selects_probe_only_lod_and_batches_visible_multimeshes() {
         OffscreenRunner::builder(gpu, app, EXTENT, OffscreenRunnerConfig::default()).unwrap();
     let image = builder.primary_image();
     let world = builder.app_mut().world_mut().unwrap();
-    world.insert_resource(HdrSettings::linear());
     world.spawn((
+        HdrSettings::linear(),
         Camera3d {
             target: RenderTarget::Image(image.image()),
             projection: Projection3d::Orthographic {
@@ -578,8 +583,8 @@ fn capture_sorts_blend_by_face_depth_and_skips_offscreen_bc_uploads() {
     .unwrap();
     let image = builder.primary_image();
     let world = builder.app_mut().world_mut().unwrap();
-    world.insert_resource(HdrSettings::linear());
     world.spawn((
+        HdrSettings::linear(),
         Camera3d {
             target: RenderTarget::Image(image.image()),
             projection: Projection3d::Orthographic {

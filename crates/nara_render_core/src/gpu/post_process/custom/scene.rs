@@ -2,7 +2,8 @@ use std::mem::size_of;
 
 use crate::{
     gpu::{
-        GraphPass, RenderPassContext, ViewFrameContext3d, WgpuRenderError, texture_layout_entry,
+        GpuAllocationId, GraphPass, RenderPassContext, ViewFrameContext3d, WgpuRenderError,
+        texture_layout_entry,
     },
     shader::{POST_VIEW_BINDING, POST_VIEW_SIZE, PostProcessSceneInputs, PostProcessSceneTexture},
 };
@@ -66,14 +67,20 @@ pub(super) fn bindings(
         };
         let uniform = ViewUniform::from(metadata);
         // The frame ring records an ordered copy and keeps inputs distinct across views.
-        bindings.view_uniform = Some(context.upload_buffer(
+        bindings.view_uniform = Some(context.upload_buffer_with_allocation(
             LABEL,
             wgpu::BufferUsages::UNIFORM,
             bytemuck::bytes_of(&uniform),
         )?);
     }
     for (index, texture) in inputs.textures().enumerate() {
-        bindings.textures[texture as usize] = Some(pass.read(index + 1)?.target.view.clone());
+        let resource = pass.read(index + 1)?;
+        let allocation = resource
+            .allocation_id
+            .ok_or(WgpuRenderError::InvalidTarget(
+                "fullscreen scene input is not pooled",
+            ))?;
+        bindings.textures[texture as usize] = Some((resource.target.view.clone(), allocation));
     }
     Ok(Some(bindings))
 }
@@ -105,23 +112,36 @@ pub(super) fn append_layout(
     }
 }
 
-#[derive(Clone, Default, PartialEq, Eq, Hash)]
+#[derive(Default)]
 pub(super) struct SceneBindings {
-    textures: [Option<wgpu::TextureView>; 3],
-    view_uniform: Option<wgpu::Buffer>,
+    textures: [Option<(wgpu::TextureView, GpuAllocationId)>; 3],
+    view_uniform: Option<(wgpu::Buffer, GpuAllocationId)>,
 }
 
 impl SceneBindings {
+    pub(super) fn allocations(&self) -> [Option<GpuAllocationId>; 4] {
+        let [depth, normal, velocity] = self
+            .textures
+            .each_ref()
+            .map(|texture| texture.as_ref().map(|(_, id)| *id));
+        [
+            depth,
+            normal,
+            velocity,
+            self.view_uniform.as_ref().map(|(_, id)| *id),
+        ]
+    }
+
     pub(super) fn append_entries<'a>(&'a self, entries: &mut Vec<wgpu::BindGroupEntry<'a>>) {
         for (texture, view) in PostProcessSceneTexture::ALL.into_iter().zip(&self.textures) {
-            if let Some(view) = view {
+            if let Some((view, _)) = view {
                 entries.push(binding(
                     texture.binding(),
                     wgpu::BindingResource::TextureView(view),
                 ));
             }
         }
-        if let Some(buffer) = &self.view_uniform {
+        if let Some((buffer, _)) = &self.view_uniform {
             entries.push(binding(
                 POST_VIEW_BINDING,
                 wgpu::BindingResource::Buffer(wgpu::BufferBinding {

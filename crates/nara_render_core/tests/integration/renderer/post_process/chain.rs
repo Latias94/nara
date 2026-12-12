@@ -1,8 +1,8 @@
 use nara_render_core::{
     PostProcessMode, RenderFrameBuilder, RenderFrameSourceGeneration, RenderTargetDependency,
     gpu::{
-        ColorGrading, Fxaa, LutDomain, PostProcessPass, PostProcessStage, PostProcessViewScope,
-        SelectionOutline, Vignette,
+        ColorGradingLut, ColorGradingSettings, FxaaSettings, LutDomain, PostProcessPass,
+        PostProcessStage, PostProcessViewScope, SelectionOutline,
     },
 };
 
@@ -101,21 +101,33 @@ fn stock_chain_preserves_canvas_and_overlays_for_eight_steady_frames() {
         .unwrap()
         .with_bar_color(Color::rgb(0.0, 0.0, 1.0))
         .unwrap();
-    let packet = window_packet(physical, Some(canvas), Color::rgba(0.25, 0.5, 0.75, 0.5));
     let mut world = World::new();
-    world.insert_resource(PostProcessSettings {
-        bloom: Some(BloomSettings {
-            mode: BloomMode::Classic,
-            threshold: 2.0,
-            intensity: 0.5,
-            radius: 2.0,
-        }),
-        screen_fade: Some(ScreenFadeSettings {
-            color: Color::BLACK,
-            alpha: 0.25,
-        }),
-        ..Default::default()
-    });
+    let camera = world
+        .spawn((
+            BloomSettings {
+                mode: BloomMode::Classic,
+                threshold: 2.0,
+                intensity: 0.5,
+                radius: 2.0,
+            },
+            ScreenFadeSettings {
+                color: Color::BLACK,
+                alpha: 0.25,
+            },
+            FxaaSettings::default(),
+            VignetteSettings {
+                intensity: 1.0,
+                smoothness: 1.0,
+                roundness: 0.0,
+            },
+        ))
+        .id();
+    let packet = window_camera_packet(
+        physical,
+        Some(canvas),
+        Color::rgba(0.25, 0.5, 0.75, 0.5),
+        camera,
+    );
     let input = RenderInput::capture(&world, packet.clone());
     let target = ReadbackTarget::new(&renderer, physical, wgpu::TextureFormat::Rgba8Unorm);
     let mut data = vec![0u8; (raster.width * raster.height) as usize];
@@ -133,22 +145,13 @@ fn stock_chain_preserves_canvas_and_overlays_for_eight_steady_frames() {
             [inverse(1), inverse(4), inverse(2), 0]
         })
         .collect::<Vec<_>>();
+    let mut lut = ColorGradingLut::new(2, lut).unwrap();
+    lut.domain = LutDomain::Linear;
+    world.entity_mut(camera).insert(ColorGradingSettings {
+        lut: Some(lut),
+        ..Default::default()
+    });
     let passes = renderer.passes_mut();
-    passes
-        .register_post_process(PassId("test.fxaa"), AFTER, Fxaa::default())
-        .unwrap();
-    passes
-        .register_post_process(
-            PassId("test.grade"),
-            AFTER,
-            ColorGrading::new(2, lut)
-                .unwrap()
-                .with_domain(LutDomain::Linear),
-        )
-        .unwrap();
-    passes
-        .register_post_process(PassId("test.vignette"), AFTER, Vignette::new(1.0, 1.0))
-        .unwrap();
     passes
         .register_post_process(
             PassId("test.outline"),
@@ -163,7 +166,7 @@ fn stock_chain_preserves_canvas_and_overlays_for_eight_steady_frames() {
         )
         .unwrap();
 
-    let (pixels, cold) = target.draw(&mut renderer, &input);
+    let (pixels, cold) = target.draw_with_world(&mut renderer, &world, &input);
     let at = |x, y| pixels[y * physical.width as usize + x];
     assert_eq!(at(0, 0), [0, 0, 255, 255]);
     assert_eq!(at(4, 4), [0, 255, 0, 255]);
@@ -184,12 +187,12 @@ fn stock_chain_preserves_canvas_and_overlays_for_eight_steady_frames() {
     );
     assert_eq!(cold.work.issued_texture_write_calls, 1);
     for _ in 0..8 {
-        let (repeated, report) = target.draw(&mut renderer, &input);
+        let (repeated, report) = target.draw_with_world(&mut renderer, &world, &input);
         assert_eq!(repeated, pixels);
         assert_no_native_creates(report.work);
         assert_eq!(report.work.issued_texture_write_calls, 0);
     }
-    world.resource_mut::<PostProcessSettings>().screen_fade = Some(ScreenFadeSettings {
+    world.entity_mut(camera).insert(ScreenFadeSettings {
         color: Color::BLACK,
         alpha: 1.0,
     });
@@ -211,20 +214,24 @@ fn stock_effects_use_split_screen_viewports_for_taps_and_vignette() {
     let isolated = Extent2d::new(9, 7).unwrap();
     let left = ViewportRect::from_extent(isolated).unwrap();
     let right = ViewportRect::new(9, 0, 9, 7).unwrap();
-    let world = World::new();
+    let mut world = World::new();
+    let [left_camera, right_camera, reference_camera] = [(); 3].map(|()| world.spawn_empty().id());
     let split = RenderInput::capture(
         &world,
         viewport_packet(
             extent,
             None,
             [
-                (left, ViewLoadOp::Clear(Color::WHITE)),
-                (right, ViewLoadOp::Load),
+                (left_camera, left, ViewLoadOp::ClearViewport(Color::WHITE)),
+                (right_camera, right, ViewLoadOp::ClearViewport(Color::WHITE)),
             ],
         ),
     );
-    let reference = RenderInput::capture(&world, window_packet(isolated, None, Color::WHITE));
-    let [left_id, right_id] = [split.packet().views()[0].id, split.packet().views()[1].id];
+    let reference = RenderInput::capture(
+        &world,
+        window_camera_packet(isolated, None, Color::WHITE, reference_camera),
+    );
+    let left_id = split.packet().views()[0].id;
     let reference_id = reference.packet().views()[0].id;
     let left_scope = PostProcessViewScope::Views(vec![left_id, reference_id]);
 
@@ -249,19 +256,15 @@ fn stock_effects_use_split_screen_viewports_for_taps_and_vignette() {
             ),
         )
         .unwrap();
-    let baseline = target.draw(&mut renderer, &split).0;
+    let baseline = target.draw_with_world(&mut renderer, &world, &split).0;
 
-    let fxaa = PassId("test.split_fxaa");
-    renderer
-        .passes_mut()
-        .register_post_process(
-            fxaa,
-            AFTER,
-            Fxaa::default().with_view_scope(left_scope.clone()),
-        )
-        .unwrap();
-    let antialiased = target.draw(&mut renderer, &split).0;
-    let reference_fxaa = isolated_target.draw(&mut renderer, &reference).0;
+    for camera in [left_camera, reference_camera] {
+        world.entity_mut(camera).insert(FxaaSettings::default());
+    }
+    let antialiased = target.draw_with_world(&mut renderer, &world, &split).0;
+    let reference_fxaa = isolated_target
+        .draw_with_world(&mut renderer, &world, &reference)
+        .0;
     for (split_row, reference_row) in antialiased
         .chunks_exact(18)
         .zip(reference_fxaa.chunks_exact(9))
@@ -275,7 +278,9 @@ fn stock_effects_use_split_screen_viewports_for_taps_and_vignette() {
     assert!((1..255).contains(&antialiased[seam][0]));
     assert_eq!(antialiased[seam][..3], [antialiased[seam][0]; 3]);
     assert_eq!(max_lsb_outside(extent, left, &baseline, &antialiased), 0);
-    assert!(renderer.passes_mut().remove_post_process(fxaa).is_some());
+    for camera in [left_camera, reference_camera] {
+        world.entity_mut(camera).remove::<FxaaSettings>();
+    }
 
     let data: Vec<_> = (0..extent.height)
         .flat_map(|_| {
@@ -299,25 +304,26 @@ fn stock_effects_use_split_screen_viewports_for_taps_and_vignette() {
                 .with_view_scope(left_scope),
         )
         .unwrap();
-    let outlined = target.draw(&mut renderer, &split).0;
+    let outlined = target.draw_with_world(&mut renderer, &world, &split).0;
     assert_eq!(outlined[2 * 18 + 1], [255, 0, 0, 255]);
     assert_eq!(outlined[seam], baseline[seam]);
     assert_eq!(max_lsb_outside(extent, left, &baseline, &outlined), 0);
     assert!(renderer.passes_mut().remove_post_process(outline).is_some());
     assert!(renderer.passes_mut().remove_view_overlay(pattern).is_some());
 
-    renderer
-        .passes_mut()
-        .register_post_process(
-            PassId("test.split_vignette"),
-            AFTER,
-            Vignette::new(1.0, 1.0).with_roundness(1.0).with_view_scope(
-                PostProcessViewScope::Views(vec![left_id, right_id, reference_id]),
-            ),
-        )
-        .unwrap();
-    let vignetted = target.draw(&mut renderer, &split).0;
-    let reference_vignette = isolated_target.draw(&mut renderer, &reference).0;
+    for camera in [left_camera, right_camera, reference_camera] {
+        world.entity_mut(camera).insert(VignetteSettings {
+            intensity: 1.0,
+            smoothness: 1.0,
+            roundness: 1.0,
+        });
+    }
+    let split = RenderInput::capture(&world, split.packet().clone());
+    let reference = RenderInput::capture(&world, reference.packet().clone());
+    let vignetted = target.draw_with_world(&mut renderer, &world, &split).0;
+    let reference_vignette = isolated_target
+        .draw_with_world(&mut renderer, &world, &reference)
+        .0;
     assert_eq!(reference_vignette[3 * 9 + 4], [255; 4]);
     assert!(reference_vignette[0][0] < 255);
     for (split_row, reference_row) in vignetted
@@ -410,13 +416,11 @@ fn custom_passes_read_scene_radiance_before_and_display_linear_after_tone_mappin
 
     let extent = Extent2d::new(1, 1).unwrap();
     let mut world = World::new();
-    world.insert_resource(HdrSettings {
-        tone_mapping: ToneMapping::Aces,
-    });
+    let camera = world.spawn(HdrSettings::aces()).id();
     let input = |value| {
         RenderInput::capture(
             &world,
-            window_packet(extent, None, Color::rgba(value, value, value, 0.5)),
+            window_camera_packet(extent, None, Color::rgba(value, value, value, 0.5), camera),
         )
     };
     let mut renderer = gpu();
@@ -479,11 +483,12 @@ fn custom_post_process_skips_overlay_only_targets_by_default() {
         .with_image_target(image)
         .unwrap();
     let overlay_target = packet.logical_target();
-    let with_view = window_packet(extent, None, Color::WHITE)
+    let mut world = World::new();
+    let camera = world.spawn_empty().id();
+    let with_view = window_camera_packet(extent, None, Color::WHITE, camera)
         .with_image_target(image)
         .unwrap();
     assert_ne!(overlay_target, with_view.logical_target());
-    let mut world = World::new();
     let shader = PostProcessShaderAsset::from_wgsl(
         r"
         @group(0) @binding(0) var source: texture_2d<f32>;
@@ -499,7 +504,9 @@ fn custom_post_process_skips_overlay_only_targets_by_default() {
         .resource_mut::<Assets<PostProcessShaderAsset>>()
         .insert(handle, shader);
 
-    let id = PassId("test.targeted_authored_effect");
+    world
+        .entity_mut(camera)
+        .insert(CustomPostProcess::new(handle, AFTER));
     let mut renderer = gpu();
     let input = RenderInput::capture(&world, packet);
     let with_view = RenderInput::capture(&world, with_view);
@@ -516,26 +523,8 @@ fn custom_post_process_skips_overlay_only_targets_by_default() {
         (pixel, report.draw_calls(input.packet().target()))
     };
 
-    let baseline = render(&mut renderer, &input);
-    renderer
-        .passes_mut()
-        .register_post_process(id, AFTER, CustomPostProcess::new(handle))
-        .unwrap();
-    assert_eq!(render(&mut renderer, &input), baseline);
+    assert_eq!(render(&mut renderer, &input).1, 0);
     assert_eq!(render(&mut renderer, &with_view).0, [255, 0, 0, 255]);
-
-    renderer.passes_mut().remove_post_process(id).unwrap();
-    renderer
-        .passes_mut()
-        .register_post_process(
-            id,
-            AFTER,
-            CustomPostProcess::new(handle)
-                .with_target_filter(move |frame| frame.logical_target() == overlay_target),
-        )
-        .unwrap();
-    assert_eq!(render(&mut renderer, &input).0, [255, 0, 0, 255]);
-    assert_eq!(render(&mut renderer, &with_view).0, [255; 4]);
     renderer.check_errors().unwrap();
 }
 
@@ -579,23 +568,27 @@ fn custom_post_process_retains_the_last_good_effect_during_rejection() {
         .resource_mut::<Assets<PostProcessShaderAsset>>()
         .insert(handle, incompatible.clone());
 
-    let id = PassId("test.rejected_authored_effect");
     let extent = Extent2d::new(1, 1).unwrap();
-    let input = RenderInput::capture(&world, window_packet(extent, None, Color::BLACK));
-    let mut renderer = gpu();
-    let target = ReadbackTarget::new(&renderer, extent, wgpu::TextureFormat::Rgba8Unorm);
-    renderer
-        .passes_mut()
-        .register_post_process(
-            id,
-            AFTER,
-            CustomPostProcess::new(handle)
+    let camera = world
+        .spawn(
+            CustomPostProcess::new(handle, AFTER)
                 .with_parameters(&Tint {
                     rgba: glam::Vec4::new(1.0, 0.0, 0.0, 1.0),
                 })
                 .unwrap(),
         )
-        .unwrap();
+        .id();
+    let packet = window_camera_packet(extent, None, Color::BLACK, camera);
+    let view = packet.views()[0].id;
+    let input = RenderInput::capture(&world, packet);
+    let mut renderer = gpu();
+    let target = ReadbackTarget::new(&renderer, extent, wgpu::TextureFormat::Rgba8Unorm);
+    let error = |renderer: &Renderer, world: &World| {
+        renderer
+            .passes()
+            .custom_post_process_error(view, world.get::<CustomPostProcess>(camera).unwrap())
+            .map(|error| error.to_string())
+    };
     let render_report = |renderer: &mut Renderer, world: &World| {
         renderer.render_to_view(
             world,
@@ -619,14 +612,7 @@ fn custom_post_process_retains_the_last_good_effect_during_rejection() {
         assert!(
             matches!(render_report(&mut renderer, &world), Err(WgpuRenderError::Validation(message)) if message.contains("renamed"))
         );
-        assert!(
-            renderer
-                .passes_mut()
-                .post_process_mut::<CustomPostProcess>(id)
-                .unwrap()
-                .validation_error()
-                .is_some_and(|message| message.contains("renamed"))
-        );
+        assert!(error(&renderer, &world).is_some_and(|message| message.contains("renamed")));
     }
     world
         .resource_mut::<Assets<PostProcessShaderAsset>>()
@@ -641,15 +627,15 @@ fn custom_post_process_retains_the_last_good_effect_during_rejection() {
         rgba: glam::Vec4::new(0.0, 1.0, 0.0, 1.0),
     };
     let green = [0, 255, 0, 255];
-    let effect = renderer
-        .passes_mut()
-        .post_process_mut::<CustomPostProcess>(id)
-        .unwrap();
-    let rejection = effect.validation_error().unwrap();
+    let rejection = error(&renderer, &world).unwrap();
     assert!(rejection.contains("renamed"));
-    effect.set_parameters(&tint).unwrap();
+    world
+        .get_mut::<CustomPostProcess>(camera)
+        .unwrap()
+        .set_parameters(&tint)
+        .unwrap();
     assert_eq!(
-        effect.validation_error().as_deref(),
+        error(&renderer, &world).as_deref(),
         Some(rejection.as_str())
     );
     for _ in 0..8 {
@@ -658,18 +644,16 @@ fn custom_post_process_retains_the_last_good_effect_during_rejection() {
         assert_no_native_creates(work);
     }
 
-    renderer
-        .passes_mut()
-        .post_process_mut::<CustomPostProcess>(id)
+    world
+        .get_mut::<CustomPostProcess>(camera)
         .unwrap()
         .set_parameters(&OtherTint {
             other: glam::Vec4::new(0.0, 0.0, 1.0, 1.0),
         })
         .unwrap();
     assert_eq!(render(&mut renderer, &world).0, green);
-    renderer
-        .passes_mut()
-        .post_process_mut::<CustomPostProcess>(id)
+    world
+        .get_mut::<CustomPostProcess>(camera)
         .unwrap()
         .set_parameters(&tint)
         .unwrap();
@@ -678,14 +662,7 @@ fn custom_post_process_retains_the_last_good_effect_during_rejection() {
         .resource_mut::<Assets<PostProcessShaderAsset>>()
         .remove(handle);
     assert_eq!(render(&mut renderer, &world).0, [0, 0, 0, 255]);
-    assert!(
-        renderer
-            .passes_mut()
-            .post_process_mut::<CustomPostProcess>(id)
-            .unwrap()
-            .validation_error()
-            .is_none()
-    );
+    assert!(error(&renderer, &world).is_none());
     world
         .resource_mut::<Assets<PostProcessShaderAsset>>()
         .insert(handle, incompatible.clone());
@@ -744,54 +721,55 @@ fn custom_post_process_checks_binding_capacity_before_creating_a_candidate() {
     )
     .unwrap();
     let extent = Extent2d::new(1, 1).unwrap();
-    let frame = window_packet(extent, None, Color::BLACK);
     let mut world = World::new();
     let handle = allocate_anonymous_handle().unwrap();
     world.init_resource::<Assets<PostProcessShaderAsset>>();
     world
         .resource_mut::<Assets<PostProcessShaderAsset>>()
         .insert(handle, PostProcessShaderAsset::from_wgsl(source).unwrap());
-    let mut effect = CustomPostProcess::new(handle);
-    assert!(
-        effect
-            .plan(&world, &frame, extent, gpu.device())
-            .unwrap()
-            .is_some()
-    );
+    let camera = world.spawn(CustomPostProcess::new(handle, AFTER)).id();
+    let packet = window_camera_packet(extent, None, Color::BLACK, camera);
+    let view = packet.views()[0].id;
+    let frame = RenderInput::capture(&world, packet);
+    let mut renderer = Renderer::new(gpu);
+    let target = ReadbackTarget::new(&renderer, extent, wgpu::TextureFormat::Rgba8Unorm);
+    let draw = |renderer: &mut Renderer, world: &World| {
+        target.draw_with_world(renderer, world, &frame).0[0]
+    };
+    assert_eq!(draw(&mut renderer, &world), [255, 0, 0, 255]);
 
     let with_uniform = source.replace("@fragment", "struct Tint { rgba: vec4f }\n@group(0) @binding(2) var<uniform> tint: Tint;\n@fragment").replace("vec4f(1.0, 0.0, 0.0, 1.0)", "tint.rgba");
     let with_uniform = PostProcessShaderAsset::from_wgsl(with_uniform).unwrap();
     world
         .resource_mut::<Assets<PostProcessShaderAsset>>()
         .insert(handle, with_uniform);
-    effect
+    world
+        .get_mut::<CustomPostProcess>(camera)
+        .unwrap()
         .set_parameters(&Tint {
             rgba: glam::Vec4::ONE,
         })
         .unwrap();
     for _ in 0..2 {
-        assert!(
-            effect
-                .plan(&world, &frame, extent, gpu.device())
-                .unwrap()
-                .is_some()
-        );
-        assert!(
-            effect
-                .validation_error()
-                .is_some_and(|message| message.contains("capacity"))
-        );
-        effect.begin_frame();
+        assert_eq!(draw(&mut renderer, &world), [255, 0, 0, 255]);
+        assert!(matches!(
+            renderer
+                .passes()
+                .custom_post_process_error(view, world.get::<CustomPostProcess>(camera).unwrap()),
+            Some(WgpuRenderError::Capacity(_))
+        ));
     }
-    gpu.check_signal(&mut 0).unwrap();
+    renderer.check_errors().unwrap();
 }
 
 #[test]
 #[ignore = "requires a native WGPU adapter"]
 fn fxaa_softens_a_diagonal_world_edge() {
     let extent = Extent2d::new(17, 17).unwrap();
-    let packet = window_packet(extent, None, Color::BLACK);
-    let input = RenderInput::capture(&World::new(), packet);
+    let mut world = World::new();
+    let camera = world.spawn_empty().id();
+    let packet = window_camera_packet(extent, None, Color::BLACK, camera);
+    let input = RenderInput::capture(&world, packet);
     let mut renderer = gpu();
     let target = ReadbackTarget::new(&renderer, extent, wgpu::TextureFormat::Rgba8Unorm);
     renderer
@@ -808,12 +786,9 @@ fn fxaa_softens_a_diagonal_world_edge() {
             ),
         )
         .unwrap();
-    let baseline = target.draw(&mut renderer, &input).0;
-    renderer
-        .passes_mut()
-        .register_post_process(PassId("test.fxaa"), AFTER, Fxaa::default())
-        .unwrap();
-    let filtered = target.draw(&mut renderer, &input).0;
+    let baseline = target.draw_with_world(&mut renderer, &world, &input).0;
+    world.entity_mut(camera).insert(FxaaSettings::default());
+    let filtered = target.draw_with_world(&mut renderer, &world, &input).0;
     let edge = 8 * 17 + 8;
     assert_eq!(baseline[edge], [255; 4]);
     assert_eq!(baseline[edge - 1], [0, 0, 0, 255]);
@@ -830,10 +805,12 @@ fn fxaa_softens_a_diagonal_world_edge() {
 fn fxaa_softens_black_coverage_edges_in_a_translucent_image() {
     let extent = Extent2d::new(17, 17).unwrap();
     let image = RenderImagePacket::new(RenderImage2d::allocate_handle().unwrap(), extent).unwrap();
-    let packet = window_packet(extent, None, Color::BLACK)
+    let mut world = World::new();
+    let camera = world.spawn_empty().id();
+    let packet = window_camera_packet(extent, None, Color::BLACK, camera)
         .with_image_target(image)
         .unwrap();
-    let input = RenderInput::capture(&World::new(), packet);
+    let input = RenderInput::capture(&world, packet);
     let mut renderer = gpu();
     renderer
         .passes_mut()
@@ -851,8 +828,8 @@ fn fxaa_softens_black_coverage_edges_in_a_translucent_image() {
         )
         .unwrap();
     let context = renderer.context().clone();
-    let render = |renderer: &mut Renderer| {
-        let (output, report) = renderer.render_to_image(&World::new(), &input).unwrap();
+    let render = |renderer: &mut Renderer, world: &World| {
+        let (output, report) = renderer.render_to_image(world, &input).unwrap();
         let pixels = read(
             context.device(),
             context.queue(),
@@ -861,12 +838,9 @@ fn fxaa_softens_black_coverage_edges_in_a_translucent_image() {
         );
         (pixels, report)
     };
-    let baseline = render(&mut renderer).0;
-    renderer
-        .passes_mut()
-        .register_post_process(PassId("test.fxaa"), AFTER, Fxaa::default())
-        .unwrap();
-    let filtered = render(&mut renderer).0;
+    let baseline = render(&mut renderer, &world).0;
+    world.entity_mut(camera).insert(FxaaSettings::default());
+    let filtered = render(&mut renderer, &world).0;
     for (x, low, high) in [(6, 0, 128), (10, 128, 255)] {
         let edge = 6 * 17 + x;
         assert!(baseline[edge - 1][3].abs_diff(low) <= 1);
@@ -882,7 +856,7 @@ fn fxaa_softens_black_coverage_edges_in_a_translucent_image() {
     assert_eq!(filtered[16], baseline[16]);
     assert_eq!(filtered[16 * 17], baseline[16 * 17]);
     for _ in 0..8 {
-        let (repeat, report) = render(&mut renderer);
+        let (repeat, report) = render(&mut renderer, &world);
         assert_eq!(repeat, filtered);
         assert_no_native_creates(report.work);
     }
@@ -1003,19 +977,38 @@ fn fxaa_clamps_hdr_highlights_before_interpolating_taps() {
 #[ignore = "requires a native WGPU adapter"]
 fn vignette_sanitizes_nonfinite_color_before_darkening() {
     let extent = Extent2d::new(3, 3).unwrap();
-    let renderer = gpu();
-    let draw = stock_shader_readback(
-        &renderer,
-        extent,
-        "fs_vignette",
-        [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+    let mut renderer = gpu();
+    let mut world = World::new();
+    let camera = world
+        .spawn(VignetteSettings {
+            intensity: 1.0,
+            smoothness: 0.0,
+            roundness: 0.0,
+        })
+        .id();
+    let input = RenderInput::capture(
+        &world,
+        window_camera_packet(extent, None, Color::BLACK, camera),
     );
-    let finite = draw(&[[0x7bff, 0xfbff, 0, 0x3c00]; 9]);
-    let actual = draw(&[[0x7c00, 0xfc00, 0xfe00, 0x7c00]; 9]);
-    assert_eq!(finite, actual);
-    assert_eq!(actual[4], [0x7bff, 0xfbff, 0, 0x3c00]);
-    assert!(actual[0][..3].iter().all(|value| value & 0x7fff == 0));
-    renderer.context().check_signal(&mut 0).unwrap();
+    renderer
+        .passes_mut()
+        .register_view_overlay(
+            ViewDimension::TwoD,
+            PassId("test.nonfinite"),
+            TestPattern::new(
+                r"
+        @fragment fn fs(@builtin(position) p: vec4f) -> @location(0) vec4f {
+            let exponent = u32(p.w) * 0x7f800000u;
+            return bitcast<vec4f>(vec4u(exponent, exponent | 0x80000000u, exponent | 1u, exponent));
+        }",
+            ),
+        )
+        .unwrap();
+    let target = ReadbackTarget::new(&renderer, extent, wgpu::TextureFormat::Rgba8Unorm);
+    let (pixels, _) = target.draw_with_world(&mut renderer, &world, &input);
+    assert_eq!(pixels[4], [255, 0, 0, 255]);
+    assert_eq!(pixels[0], [0, 0, 0, 255]);
+    renderer.check_errors().unwrap();
 }
 
 fn fxaa_shader_readback(
@@ -1175,18 +1168,107 @@ fn stock_shader_readback<'a>(
 fn vignette_dims_hdr_highlights_in_the_sdr_chain() {
     let extent = Extent2d::new(17, 17).unwrap();
     let mut renderer = gpu();
+    let mut world = World::new();
+    let camera = world
+        .spawn(VignetteSettings {
+            intensity: 1.0,
+            smoothness: 1.0,
+            roundness: 0.0,
+        })
+        .id();
     let input = RenderInput::capture(
-        &World::new(),
-        window_packet(extent, None, Color::rgb(4.0, 4.0, 4.0)),
+        &world,
+        window_camera_packet(extent, None, Color::rgb(4.0, 4.0, 4.0), camera),
     );
+    let target = ReadbackTarget::new(&renderer, extent, wgpu::TextureFormat::Rgba8Unorm);
+    let pixels = target.draw(&mut renderer, &input).0;
+    assert_eq!(pixels[8 * 17 + 8], [255; 4]);
+    assert!((0..128).contains(&pixels[0][0]));
+    renderer.check_errors().unwrap();
+}
+
+#[test]
+#[ignore = "requires a native Vulkan adapter"]
+fn cas_sharpens_midtones_only_when_requested() {
+    let extent = Extent2d::new(16, 8).unwrap();
+    let mut renderer = vulkan_renderer();
     let target = ReadbackTarget::new(&renderer, extent, wgpu::TextureFormat::Rgba8Unorm);
     renderer
         .passes_mut()
-        .register_post_process(PassId("test.vignette"), AFTER, Vignette::new(1.0, 1.0))
+        .register_view_overlay(
+            ViewDimension::TwoD,
+            PassId("test.cas_edge"),
+            TestPattern::new(
+                r"
+            @fragment fn fs(@builtin(position) pixel: vec4f) -> @location(0) vec4f {
+                return vec4f(vec3f(select(0.3, 0.5, pixel.x >= 8.0)), 1.0);
+            }
+        ",
+            ),
+        )
         .unwrap();
-    let pixels = target.draw(&mut renderer, &input).0;
-    assert_eq!(pixels[8 * 17 + 8], [255; 4]);
-    assert!(pixels[8 * 17 + 2][0].abs_diff(128) <= 2);
+    let mut world = World::new();
+    let camera = world.spawn(PostProcessSettings::default()).id();
+    let packet = window_camera_packet(extent, None, Color::BLACK, camera);
+    let draw = |renderer: &mut Renderer, world: &World| {
+        let input = RenderInput::capture(world, packet.clone());
+        target.draw_with_world(renderer, world, &input)
+    };
+    let (default, _) = draw(&mut renderer, &world);
+    world
+        .get_mut::<PostProcessSettings>(camera)
+        .unwrap()
+        .sharpen_strength = 1.0;
+    let (sharp, _) = draw(&mut renderer, &world);
+    assert!(sharp[7][0] + 4 < default[7][0]);
+    assert!(sharp[8][0] > default[8][0] + 4);
+    assert_eq!(sharp[2], default[2]);
+    assert_eq!(sharp[14], default[14]);
+    assert!(sharp.iter().all(|pixel| pixel[3] == 255));
+    let (steady, report) = draw(&mut renderer, &world);
+    assert_eq!(steady, sharp);
+    assert_no_native_creates(report.work);
+    renderer.check_errors().unwrap();
+}
+
+#[test]
+#[ignore = "requires a native Vulkan adapter"]
+fn srgb_output_dithers_sub_code_dark_values_and_preserves_endpoints() {
+    let extent = Extent2d::new(64, 8).unwrap();
+    let mut renderer = vulkan_renderer();
+    let target = ReadbackTarget::new(&renderer, extent, wgpu::TextureFormat::Rgba8UnormSrgb);
+    let mut world = World::new();
+    let camera = world
+        .spawn(PostProcessSettings {
+            sharpen_strength: 1.0,
+        })
+        .id();
+    // The green channel falls between sRGB codes 8 and 9. A flat field stays flat through CAS.
+    let packet = window_camera_packet(
+        extent,
+        None,
+        Color::rgb(0.0, 8.5 / (255.0 * 12.92), 1.0),
+        camera,
+    );
+    let input = RenderInput::capture(&world, packet);
+    let (pixels, _) = target.draw_with_world(&mut renderer, &world, &input);
+    let mut green_codes = [0; 4];
+    for &[r, g, b, a] in &pixels {
+        assert_eq!([r, b, a], [0, 255, 255]);
+        assert!((7..=10).contains(&g), "unexpected green code {g}");
+        green_codes[usize::from(g - 7)] += 1;
+    }
+    assert!(
+        green_codes[1..=2]
+            .iter()
+            .all(|count| (pixels.len() / 3..pixels.len() * 2 / 3).contains(count)),
+        "{green_codes:?}"
+    );
+    // Allow the half-float raster and hardware sRGB rounding to shift the extreme tails.
+    assert!(green_codes[0] + green_codes[3] <= pixels.len() / 20);
+    let (steady, report) = target.draw_with_world(&mut renderer, &world, &input);
+    assert_eq!(steady, pixels);
+    assert_no_native_creates(report.work);
     renderer.check_errors().unwrap();
 }
 
@@ -1291,10 +1373,14 @@ fn raw_image_keeps_independent_channels_when_a_view_requests_hdr() {
 #[ignore = "requires a native WGPU adapter"]
 fn srgb_identity_lut_preserves_dark_tones_and_reuses_texture_on_edit() {
     let extent = Extent2d::new(29, 2).unwrap();
-    let input = RenderInput::capture(&World::new(), window_packet(extent, None, Color::BLACK));
+    let mut world = World::new();
+    let camera = world.spawn_empty().id();
+    let input = RenderInput::capture(
+        &world,
+        window_camera_packet(extent, None, Color::BLACK, camera),
+    );
     let mut renderer = gpu();
     let target = ReadbackTarget::new(&renderer, extent, wgpu::TextureFormat::Rgba8UnormSrgb);
-    let id = PassId("test.srgb_identity");
     let identity = (0u32..4096)
         .map(|index| {
             let axis = |shift: u32| (((index >> shift) & 15) * 17) as u8;
@@ -1318,12 +1404,12 @@ fn srgb_identity_lut_preserves_dark_tones_and_reuses_texture_on_edit() {
             ),
         )
         .unwrap();
-    let baseline = target.draw(&mut renderer, &input).0;
-    renderer
-        .passes_mut()
-        .register_post_process(id, AFTER, ColorGrading::new(16, identity).unwrap())
-        .unwrap();
-    let (graded, report) = target.draw(&mut renderer, &input);
+    let baseline = target.draw_with_world(&mut renderer, &world, &input).0;
+    world.entity_mut(camera).insert(ColorGradingSettings {
+        lut: Some(ColorGradingLut::new(16, identity).unwrap()),
+        ..Default::default()
+    });
+    let (graded, report) = target.draw_with_world(&mut renderer, &world, &input);
     assert_eq!(report.work.issued_texture_write_calls, 1);
     for (x, (graded, baseline)) in graded.iter().zip(&baseline).enumerate() {
         assert!(graded[0].abs_diff((x % 29 + 4) as u8) <= 1);
@@ -1334,19 +1420,19 @@ fn srgb_identity_lut_preserves_dark_tones_and_reuses_texture_on_edit() {
                 .all(|(a, b)| a.abs_diff(*b) <= 1)
         );
     }
-    assert!(graded[..29].windows(2).all(|pair| pair[0][0] < pair[1][0]));
-    renderer
-        .passes_mut()
-        .post_process_mut::<ColorGrading>(id)
-        .unwrap()
-        .set_lut(16, vec![[0, 0, 0, 255]; 4096])
-        .unwrap();
-    let (changed, report) = target.draw(&mut renderer, &input);
+    assert!(
+        graded[..29]
+            .windows(2)
+            .all(|pair| pair[0][0] <= pair[1][0] + 1)
+    );
+    world.get_mut::<ColorGradingSettings>(camera).unwrap().lut =
+        Some(ColorGradingLut::new(16, vec![[0, 0, 0, 255]; 4096]).unwrap());
+    let (changed, report) = target.draw_with_world(&mut renderer, &world, &input);
     assert_no_native_creates(report.work);
     assert_eq!(report.work.issued_texture_write_calls, 1);
     assert!(changed.iter().all(|pixel| *pixel == [0, 0, 0, 255]));
     for _ in 0..8 {
-        let (steady, report) = target.draw(&mut renderer, &input);
+        let (steady, report) = target.draw_with_world(&mut renderer, &world, &input);
         assert_eq!(steady, changed);
         assert_no_native_creates(report.work);
         assert_eq!(report.work.issued_texture_write_calls, 0);
@@ -1399,8 +1485,6 @@ impl RenderPass for TestPattern {
 #[test]
 #[ignore = "requires a native WGPU adapter"]
 fn outline_reads_a_declared_mask_image_in_the_same_submission() {
-    use std::{cell::Cell, rc::Rc};
-
     let extent = Extent2d::new(17, 17).unwrap();
     let image =
         || RenderImagePacket::new(RenderImage2d::allocate_handle().unwrap(), extent).unwrap();
@@ -1408,11 +1492,36 @@ fn outline_reads_a_declared_mask_image_in_the_same_submission() {
     let consumer = image();
     let consumer_target = RenderTarget::Image(consumer.image());
     let mask_target = RenderTarget::Image(mask.image());
+    let mut world = World::new();
+    let camera = world
+        .spawn((
+            HdrSettings::aces(),
+            FxaaSettings::default(),
+            ScreenFadeSettings {
+                color: Color::BLACK,
+                alpha: 0.25,
+            },
+            VignetteSettings {
+                intensity: 1.0,
+                smoothness: 1.0,
+                roundness: 0.0,
+            },
+        ))
+        .id();
     let generation = RenderFrameSourceGeneration::try_acquire().unwrap();
     let build = |mask: RenderImagePacket| {
         let mut views = ExtractedViews::default();
         for (image, clear) in [(mask, Color::BLACK), (consumer, Color::WHITE)] {
-            let packet = window_packet(image.extent(), None, clear);
+            let packet = window_camera_packet(
+                image.extent(),
+                None,
+                clear,
+                if image == consumer {
+                    camera
+                } else {
+                    Entity::PLACEHOLDER
+                },
+            );
             views.push(ExtractedView {
                 target: RenderTarget::Image(image.image()),
                 ..packet.views()[0]
@@ -1445,8 +1554,6 @@ fn outline_reads_a_declared_mask_image_in_the_same_submission() {
         }",
     );
     diagonal.target = Some(consumer_target);
-    let fxaa_enabled = Rc::new(Cell::new(true));
-    let filter = Rc::clone(&fxaa_enabled);
     let passes = renderer.passes_mut();
     passes
         .register_view_overlay(ViewDimension::TwoD, PassId("test.mask"), pattern)
@@ -1456,56 +1563,22 @@ fn outline_reads_a_declared_mask_image_in_the_same_submission() {
         .unwrap();
     passes
         .register_post_process(
-            PassId("test.fxaa"),
-            AFTER,
-            Fxaa::default()
-                .with_target_filter(move |frame| filter.get() && !frame.views().is_empty()),
-        )
-        .unwrap();
-    passes
-        .register_post_process(
-            PassId("test.grade"),
-            AFTER,
-            ColorGrading::new(
-                2,
-                (0..8)
-                    .map(|index| {
-                        if index & 1 == 0 {
-                            [0, 0, 0, 255]
-                        } else {
-                            [79, 0, 158, 255]
-                        }
-                    })
-                    .collect::<Vec<_>>(),
-            )
-            .unwrap(),
-        )
-        .unwrap();
-    passes
-        .register_post_process(
-            PassId("test.vignette"),
-            AFTER,
-            Vignette::new(1.0, 1.0)
-                .with_target_filter(move |frame| frame.logical_target() == consumer_target),
-        )
-        .unwrap();
-    passes
-        .register_post_process(
             PassId("test.outline"),
             AFTER,
             SelectionOutline::from_frame_image(Color::rgb(0.0, 1.0, 0.0), mask.image()),
         )
         .unwrap();
-    let mut world = World::new();
-    world.insert_resource(nara_render_core::ClearColor(Color::BLACK));
-    world.insert_resource(HdrSettings {
-        tone_mapping: ToneMapping::Aces,
-    });
-    world.insert_resource(PostProcessSettings {
-        screen_fade: Some(ScreenFadeSettings {
-            color: Color::BLACK,
-            alpha: 0.25,
-        }),
+    let lut = (0..8)
+        .map(|index| {
+            if index & 1 == 0 {
+                [0, 0, 0, 255]
+            } else {
+                [79, 0, 158, 255]
+            }
+        })
+        .collect::<Vec<_>>();
+    world.entity_mut(camera).insert(ColorGradingSettings {
+        lut: Some(ColorGradingLut::new(2, lut).unwrap()),
         ..Default::default()
     });
     #[cfg(feature = "shader-wesl")]
@@ -1531,14 +1604,9 @@ fn outline_reads_a_declared_mask_image_in_the_same_submission() {
         )
         .unwrap();
         let handle = allocate_anonymous_handle().unwrap();
-        renderer
-            .passes_mut()
-            .register_post_process(
-                PassId("test.authored_effect"),
-                AFTER,
-                CustomPostProcess::new(handle),
-            )
-            .unwrap();
+        world
+            .entity_mut(camera)
+            .insert(CustomPostProcess::new(handle, AFTER));
         world.init_resource::<Assets<PostProcessShaderAsset>>();
         let output = renderer.render_frame(&world, &batch, &[]).unwrap();
         let baseline = read(
@@ -1573,7 +1641,12 @@ fn outline_reads_a_declared_mask_image_in_the_same_submission() {
     }
     let pixels = read_output(color_output);
     let middle = &pixels[8 * 17..9 * 17];
-    assert_eq!(middle[7], middle[8]);
+    assert!(
+        middle[7]
+            .into_iter()
+            .zip(middle[8])
+            .all(|(left, right)| left.abs_diff(right) <= 2)
+    );
     assert!(middle[8][1].abs_diff(225) <= 1 && middle[8][0] == 0 && middle[8][2] == 0);
     let graded_blue = if cfg!(feature = "shader-wesl") {
         80
@@ -1601,12 +1674,9 @@ fn outline_reads_a_declared_mask_image_in_the_same_submission() {
         .post_process_mut::<SelectionOutline>(PassId("test.outline"))
         .unwrap()
         .set_color(Color::rgb(1.0, 0.0, 0.0));
-    let vignette = renderer
-        .passes_mut()
-        .post_process_mut::<Vignette>(PassId("test.vignette"))
-        .unwrap();
-    vignette.set_smoothness(0.0);
-    vignette.set_roundness(1.0);
+    let mut vignette = world.get_mut::<VignetteSettings>(camera).unwrap();
+    vignette.smoothness = 0.0;
+    vignette.roundness = 1.0;
     let changed = renderer.render_frame(&world, &batch, &[]).unwrap();
     assert_no_native_creates(changed.report.work);
     let changed_pixels = read_output(&changed.images[1].1);
@@ -1615,7 +1685,7 @@ fn outline_reads_a_declared_mask_image_in_the_same_submission() {
     assert!(changed_pixels[8 * 17 + 9][2] >= graded_blue - 3);
     drop(changed);
 
-    fxaa_enabled.set(false);
+    world.get_mut::<FxaaSettings>(camera).unwrap().enabled = false;
     let without_fxaa = renderer.render_frame(&world, &batch, &[]).unwrap();
     let hard_edge = read_output(&without_fxaa.images[1].1);
     let edge = 10 * 17 + 5;

@@ -56,7 +56,6 @@ mod readback;
 mod record;
 mod reflectance;
 mod reflections;
-pub use reflectance::ReflectanceReplay;
 mod scene;
 mod schedule;
 mod shadow_pass;
@@ -164,7 +163,6 @@ pub struct Gpu3dPass {
     normal_views: Vec<RenderViewId>,
     shadow_texture_limit: Option<u32>,
     active_features_for_target: bool,
-    reflectance_replay: Option<ReflectanceReplay>,
     startup_prewarm: Option<StartupPrewarm>,
     redraw_waker: Option<Waker>,
     features: [Vec<Box<dyn RenderFeature3d>>; 4],
@@ -327,17 +325,8 @@ impl Gpu3dPass {
                 .cloned();
             let mut gpu = DeviceData::new(context, cache);
             gpu.pipelines.redraw_waker = waker.or_else(|| gpu.context_waker.clone());
-            gpu.pipelines.reflectance_replay = self.reflectance_replay;
             gpu
         })
-    }
-
-    /// Installs the material replay supplied by a screen-space reflections effect.
-    pub fn set_reflectance_replay(&mut self, replay: ReflectanceReplay) {
-        if self.reflectance_replay != Some(replay) {
-            self.reflectance_replay = Some(replay);
-            self.gpu = None;
-        }
     }
 
     /// Adds a feature in registration order within its stage, for every 3D view.

@@ -117,7 +117,12 @@ fn webgpu_default_limits_fullest_binding_combinations() {
         intensity: 1.0,
     };
     let camera = world
-        .spawn((Camera3d::default(), environment.clone(), ao))
+        .spawn((
+            HdrSettings::linear(),
+            Camera3d::default(),
+            environment.clone(),
+            ao,
+        ))
         .id();
     propagate_scene(&mut world);
 

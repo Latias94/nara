@@ -15,7 +15,9 @@ fn switching_worlds_rebuilds_the_resident_draw_buffer() {
             Vec3::new(x, 0.0, -3.0),
             unlit(color, MaterialAlphaMode::Opaque),
         );
-        let camera = world.spawn(Camera3d::default()).id();
+        let camera = world
+            .spawn((Camera3d::default(), HdrSettings::linear()))
+            .id();
         propagate_scene(&mut world);
         let packet = single_target(image, [full_view(image, camera, Mat4::IDENTITY)]);
         let input = RenderInput::capture(&world, packet);
@@ -85,7 +87,9 @@ fn retained_draws_render_and_update_at_sixty_thousand_instances() {
         }
     }
     assert_eq!(edits.len(), 10);
-    let camera = world.spawn(Camera3d::default()).id();
+    let camera = world
+        .spawn((Camera3d::default(), HdrSettings::linear()))
+        .id();
     propagate_scene(&mut world);
     let input = RenderInput::capture(
         &world,

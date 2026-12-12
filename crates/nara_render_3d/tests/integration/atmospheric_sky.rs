@@ -945,7 +945,6 @@ mod gpu_tests {
         let (pass, probe) = record_sky();
         let mut render = Offscreen::new(2 * SIDE, pass);
         let mut world = World::new();
-        world.insert_resource(HdrSettings::linear());
         let noon = AtmosphericSky3d::noon();
         let dusk = AtmosphericSky3d::sunset();
         let gradient = ProceduralSky {
@@ -955,6 +954,7 @@ mod gpu_tests {
         };
         let a = world
             .spawn((
+                HdrSettings::linear(),
                 Camera3d::default(),
                 noon,
                 gradient,
@@ -966,6 +966,7 @@ mod gpu_tests {
             .id();
         let b = world
             .spawn((
+                HdrSettings::linear(),
                 Camera3d {
                     msaa: MsaaSamples::X4,
                     ..Default::default()
@@ -1036,12 +1037,13 @@ mod gpu_tests {
     fn midnight_is_dark_with_stars_and_a_phased_moon() {
         let mut render = Offscreen::new(SIDE, Gpu3dPass::default());
         let mut world = World::new();
-        world.insert_resource(HdrSettings::linear());
         let midnight = AtmosphericSky3d {
             moon_phase: 0.5,
             ..AtmosphericSky3d::midnight()
         };
-        let camera = world.spawn((Camera3d::default(), midnight)).id();
+        let camera = world
+            .spawn((HdrSettings::linear(), Camera3d::default(), midnight))
+            .id();
         let views = [render.camera(camera, 0, midnight.moon_direction, Vec3::ZERO, 0.7)];
         let (output, _) = render.render(&world, &views).unwrap();
         let full = render.pixels(&output);
@@ -1444,14 +1446,19 @@ fn lighting_custom(input: LightingCustomInput) -> vec3f {
         let (pass, probe) = record_sky();
         let mut render = Offscreen::with_gpu(device_without_bc(), SIDE, pass);
         let mut world = World::new();
-        world.insert_resource(HdrSettings::linear());
         let sky = AtmosphericSky3d {
             ibl_update_interval_frames: 1,
             ..AtmosphericSky3d::noon()
         };
-        let camera = world.spawn((Camera3d::default(), sky)).id();
+        let camera = world
+            .spawn((HdrSettings::linear(), Camera3d::default(), sky))
+            .id();
         let sibling = world
-            .spawn((Camera3d::default(), AtmosphericSky3d::noon()))
+            .spawn((
+                HdrSettings::linear(),
+                Camera3d::default(),
+                AtmosphericSky3d::noon(),
+            ))
             .id();
         let target = RenderFrameTarget::Image(render.image);
         let other = RenderImagePacket::new(
@@ -1510,7 +1517,6 @@ fn lighting_custom(input: LightingCustomInput) -> vec3f {
     fn subtexel_sun_and_moon_deposit_radiance_in_the_ibl_cube() {
         let mut render = Offscreen::new(SIDE, Gpu3dPass::default());
         let mut world = World::new();
-        world.insert_resource(HdrSettings::linear());
         // +Y hits the common corner of four texels on a 256 x 256 face.
         let sky = AtmosphericSky3d {
             sun_direction: Vec3::Y,
@@ -1529,7 +1535,9 @@ fn lighting_custom(input: LightingCustomInput) -> vec3f {
             ground_albedo: Color::BLACK,
             ..AtmosphericSky3d::noon()
         };
-        let camera = world.spawn((Camera3d::default(), sky)).id();
+        let camera = world
+            .spawn((HdrSettings::linear(), Camera3d::default(), sky))
+            .id();
         let material = Material3dAsset::new(Material3dDescriptor {
             base_color: Color::WHITE,
             metallic: 1.0,
@@ -1562,10 +1570,11 @@ fn lighting_custom(input: LightingCustomInput) -> vec3f {
         let (pass, probe) = record_sky();
         let mut render = Offscreen::new(SIDE, pass);
         let mut world = World::new();
-        world.insert_resource(HdrSettings::linear());
         let noon = AtmosphericSky3d::noon();
         let dusk = AtmosphericSky3d::sunset();
-        let camera = world.spawn((Camera3d::default(), noon)).id();
+        let camera = world
+            .spawn((HdrSettings::linear(), Camera3d::default(), noon))
+            .id();
         let material = Material3dAsset::new(Material3dDescriptor {
             base_color: Color::WHITE,
             metallic: 1.0,

@@ -249,9 +249,18 @@ fn one_submission_samples_an_earlier_image_and_reuses_transient_slots() {
         WindowResolution::new(extent.width, extent.height),
     );
     let viewport = ViewportRect::from_extent(extent).unwrap();
+    let mut world = World::new();
+    let camera = world
+        .spawn(BloomSettings {
+            mode: BloomMode::Classic,
+            threshold: 2.0,
+            intensity: 0.5,
+            radius: 1.0,
+        })
+        .id();
     let view = ExtractedView {
         id: RenderViewId::try_acquire().unwrap(),
-        camera_entity: Entity::PLACEHOLDER,
+        camera_entity: camera,
         target: RenderTarget::PrimaryWindow,
         order: 0,
         viewport,
@@ -281,16 +290,6 @@ fn one_submission_samples_an_earlier_image_and_reuses_transient_slots() {
         consumer: RenderTarget::PrimaryWindow,
     });
     let batch = builder.build().unwrap();
-    let mut world = World::new();
-    world.insert_resource(PostProcessSettings {
-        bloom: Some(BloomSettings {
-            mode: BloomMode::Classic,
-            threshold: 2.0,
-            intensity: 0.5,
-            radius: 1.0,
-        }),
-        ..Default::default()
-    });
     let format = WgpuImageOutput::FORMAT;
     let target = device.create_texture(&wgpu::TextureDescriptor {
         label: None,

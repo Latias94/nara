@@ -43,7 +43,6 @@ const CASCADE_PROJECTION: Projection3d = Projection3d::Orthographic {
 
 fn oblique_cascade_scene() -> (World, RenderImagePacket, ExtractedView) {
     let mut world = World::new();
-    world.insert_resource(HdrSettings::default());
     world.insert_resource(ShadowConfig3d {
         cascade_resolution: CASCADE_RESOLUTION,
         ..Default::default()
@@ -63,7 +62,7 @@ fn oblique_cascade_scene() -> (World, RenderImagePacket, ExtractedView) {
     let viewport = ViewportRect::from_extent(extent).unwrap();
     let view = ExtractedView::from_camera(
         RenderViewId::try_acquire().unwrap(),
-        world.spawn_empty().id(),
+        world.spawn(HdrSettings::linear()).id(),
         RenderTarget::Image(image.image()),
         viewport,
         CASCADE_PROJECTION
@@ -239,7 +238,6 @@ fn diagonal_shadow_receiver_stays_lit_with_a_graded_caster_edge() {
 
     const SIDE: u32 = 256;
     let mut world = World::new();
-    world.insert_resource(HdrSettings::default());
     let positions = [(-3.0, -3.0), (3.0, -3.0), (3.0, 3.0), (-3.0, 3.0)]
         .map(|(x, y)| Vec3::new(x, y, FRAC_1_SQRT_2 * (x + y)));
     let normal = Vec3::new(-0.5, -0.5, FRAC_1_SQRT_2);
@@ -278,7 +276,7 @@ fn diagonal_shadow_receiver_stays_lit_with_a_graded_caster_edge() {
     let mut views = ExtractedViews::default();
     views.push(ExtractedView {
         id: RenderViewId::try_acquire().unwrap(),
-        camera_entity: world.spawn_empty().id(),
+        camera_entity: world.spawn(HdrSettings::linear()).id(),
         target: RenderTarget::Image(image.image()),
         order: 0,
         viewport,
@@ -458,7 +456,6 @@ fn camera_layers_isolate_geometry_and_lights_with_overflowing_shadow_atlases() {
         local_shadow_resolution: 32,
         ..Default::default()
     };
-    world.insert_resource(HdrSettings::default());
     world.insert_resource(config);
     let extent = Extent2d::new(128, 64).unwrap();
     let image = RenderImagePacket::new(RenderImage2d::allocate_handle().unwrap(), extent).unwrap();
@@ -468,7 +465,9 @@ fn camera_layers_isolate_geometry_and_lights_with_overflowing_shadow_atlases() {
         (0, RenderLayers::DEFAULT, -0.5, Color::rgb(1.0, 0.0, 0.0)),
         (1, RenderLayers::layer(4), 0.5, Color::rgb(0.0, 1.0, 0.0)),
     ] {
-        let camera = world.spawn(crate::Camera3d::default()).id();
+        let camera = world
+            .spawn((crate::Camera3d::default(), HdrSettings::linear()))
+            .id();
         let receiver = world
             .spawn((
                 Mesh3d(Arc::clone(&mesh)),

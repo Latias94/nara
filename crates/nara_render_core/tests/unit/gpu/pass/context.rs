@@ -69,6 +69,8 @@ fn view_3d_metadata_is_isolated_by_view_and_cleared_between_submissions() {
         inv_view_proj: Mat4::IDENTITY,
         projection: Mat4::IDENTITY,
         jitter_pixels: Vec2::ZERO,
+        previous_jitter_pixels: Vec2::ZERO,
+        view_to_prev_clip: Mat4::IDENTITY,
         camera_position: Vec3::X,
         viewport,
         attachment_extent: extent,

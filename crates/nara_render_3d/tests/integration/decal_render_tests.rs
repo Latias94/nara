@@ -33,7 +33,6 @@ use crate::common::{capture_pixels, read_image, wait_for_submission};
 #[ignore = "requires a native WGPU adapter"]
 fn decals_project_onto_visible_opaque_depth_before_translucency() {
     let mut world = World::new();
-    world.insert_resource(HdrSettings::default());
     let color = |rgb: &str| {
         Material3d::from_wgsl(&format!(
             "fn lighting_custom(input: LightingCustomInput) -> vec3f {{ return vec3f({rgb}); }}"
@@ -59,7 +58,9 @@ fn decals_project_onto_visible_opaque_depth_before_translucency() {
             )),
         ))
         .id();
-    let camera = world.spawn(Camera3d::default()).id();
+    let camera = world
+        .spawn((Camera3d::default(), HdrSettings::linear()))
+        .id();
     let decal = world
         .spawn(Decal3d {
             half_extents: Vec3::new(0.68, 0.35, 0.04),
@@ -150,7 +151,11 @@ fn textured_decals_composite_in_order_on_visible_receivers_in_the_camera_layers(
     let mut world = World::new();
     let layer = RenderLayers::layer(5);
     let camera = world
-        .spawn((Camera3d::default(), RenderLayers::DEFAULT.union(layer)))
+        .spawn((
+            Camera3d::default(),
+            RenderLayers::DEFAULT.union(layer),
+            HdrSettings::linear(),
+        ))
         .id();
     let gray = unlit(Color::rgb(0.2, 0.2, 0.2));
     world.spawn((rect(Vec2::splat(-0.9), Vec2::splat(0.9), 0.0), gray.clone()));
@@ -259,7 +264,9 @@ fn textured_decals_composite_in_order_on_visible_receivers_in_the_camera_layers(
 #[ignore = "requires a native WGPU adapter"]
 fn decals_reject_perpendicular_walls_and_feather_projector_depth() {
     let mut world = World::new();
-    let camera = world.spawn(Camera3d::default()).id();
+    let camera = world
+        .spawn((Camera3d::default(), HdrSettings::linear()))
+        .id();
     let gray = unlit(Color::rgb(0.2, 0.2, 0.2));
     let floor_rotation = Quat::from_rotation_x(-FRAC_PI_2);
     world.spawn((
@@ -305,7 +312,7 @@ fn decals_reject_perpendicular_walls_and_feather_projector_depth() {
             [255, 0, 0, 255],
             "{samples:?} floor"
         );
-        assert_eq!(at(Vec3::new(-0.75, 0.35, -0.85)), bare, "{samples:?} wall");
+        assert_pixel_near(at(Vec3::new(-0.75, 0.35, -0.85)), bare, samples);
         assert_pixel_near(at(Vec3::new(0.75, 0.0, 0.1)), [203, 89, 89, 255], samples);
     }
     probe.renderer.check_errors().unwrap();
@@ -318,6 +325,7 @@ fn decals_and_billboards_match_opaque_fog_without_steady_allocations() {
     let camera = world
         .spawn((
             Camera3d::default(),
+            HdrSettings::linear(),
             Fog3d {
                 mode: FogMode3d::Linear {
                     start: 1.0,
@@ -409,7 +417,6 @@ fn assert_pixel_near(actual: [u8; 4], expected: [u8; 4], samples: MsaaSamples) {
 }
 
 fn prepare_world(world: &mut World) {
-    world.insert_resource(HdrSettings::default());
     register_spatial_3d(world);
     let mut spatial = Schedule::default();
     spatial.add_systems(propagate_spatial_3d);

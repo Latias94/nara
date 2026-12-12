@@ -177,8 +177,7 @@ pub(super) fn plan(
     let keep_depth = graph.has_view_overlays();
     let publish_depth = graph.has_shared_transient_consumer(Render3dShared::DEPTH_LABEL);
     let publish_normal = graph.has_shared_transient_consumer(Render3dShared::NORMAL_LABEL);
-    let reflectance = renderer.reflectance_replay.is_some()
-        && graph.has_shared_transient_consumer(Render3dShared::SSR_SURFACE_LABEL)
+    let reflectance = graph.has_shared_transient_consumer(Render3dShared::SSR_SURFACE_LABEL)
         && settings.is_some_and(|settings| settings.ssr)
         && !batches.all_opaque().is_empty();
     let shading_normals = publish_normal

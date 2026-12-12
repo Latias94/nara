@@ -309,7 +309,6 @@ fn desktop_app(
         .resource_mut::<AudioMixer>()
         .add_bus(AudioBusId::new(MENU_BUS))?;
     register_scene_roles(&mut app)?;
-    app.insert_resource(world::post_process())?;
     settings::install(
         app.world_mut()?,
         #[cfg(not(target_arch = "wasm32"))]

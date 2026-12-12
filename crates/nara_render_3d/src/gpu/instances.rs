@@ -229,21 +229,23 @@ pub(super) struct InstanceTable {
     pub(super) capacity_error: Option<&'static str>,
 }
 
+pub(super) fn pack_outline_color(color: Color) -> u32 {
+    let bytes = [color.r, color.g, color.b, color.a]
+        .map(|value| (value.clamp(0.0, 1.0) * 255.0).round() as u8);
+    if bytes[3] == 0 {
+        0
+    } else {
+        u32::from_le_bytes(bytes)
+    }
+}
+
 impl InstanceTable {
-    pub(super) fn set_outline_colors(
-        &mut self,
-        outlines: &HashMap<Entity, Outline3d>,
-        fallback: Color,
-    ) {
+    pub(super) fn set_outline_colors(&mut self, outlines: &HashMap<Entity, Outline3d>) {
         for (slot, (draw, data)) in self.draws.iter().zip(&mut self.data).enumerate() {
             let Some(outline) = outlines.get(&draw.entity) else {
                 continue;
             };
-            let color = outline.color.unwrap_or(fallback);
-            let packed = u32::from_le_bytes(
-                [color.r, color.g, color.b, color.a]
-                    .map(|value| (value.clamp(0.0, 1.0) * 255.0).round() as u8),
-            );
+            let packed = outline.color.map_or(1, pack_outline_color);
             if data.outline_color != packed {
                 data.outline_color = packed;
                 self.dirty.insert(slot);

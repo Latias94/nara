@@ -409,7 +409,7 @@ impl<'a> RenderPassContext<'a> {
             .upload(self.gpu, self.encoder, self.work, label, usage, bytes)
     }
 
-    /// The weak token expires when the frame ring stops retaining this buffer for reuse.
+    /// The allocation ID remains live while the frame ring retains the buffer for reuse.
     pub fn upload_buffer_with_allocation(
         &mut self,
         label: &'static str,

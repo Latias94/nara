@@ -11,6 +11,12 @@ use nara_reflect::Schema;
     default,
     authoring_initial
 )]
+#[require(crate::HdrSettings)]
+#[cfg_attr(
+    feature = "serde",
+    derive(serde::Serialize, serde::Deserialize),
+    serde(default)
+)]
 pub struct AutoExposure3d {
     pub enabled: bool,
     /// Minimum metered EV before exposure compensation.

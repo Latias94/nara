@@ -40,7 +40,9 @@ fn custom_hooks_align_depth_shadow_outline_and_msaa_coverage() {
     );
     world.entity_mut(receiver).insert(NotShadowCaster);
 
-    let camera = world.spawn(Camera3d::default()).id();
+    let camera = world
+        .spawn((Camera3d::default(), HdrSettings::linear()))
+        .id();
     let view = full_view(image, camera, Mat4::IDENTITY);
     let probe_packet = single_target(image, [view]);
     let color_packet = single_target(
@@ -91,6 +93,12 @@ fn custom_hooks_align_depth_shadow_outline_and_msaa_coverage() {
     propagate_scene(&mut world);
 
     let mut renderer = renderer(&gpu, Gpu3dPass::default());
+    assert!(
+        renderer
+            .passes_mut()
+            .remove_post_process(nara_render_3d::SELECTION_OUTLINE_3D_PASS_ID)
+            .is_some()
+    );
     renderer
         .passes_mut()
         .register_post_process(
@@ -274,7 +282,9 @@ fn local_shadow_displacement_uses_the_same_wind_and_instance_inputs() {
         StandardMaterial::default(),
     );
     world.entity_mut(receiver).insert(NotShadowCaster);
-    let camera = world.spawn(Camera3d::default()).id();
+    let camera = world
+        .spawn((Camera3d::default(), HdrSettings::linear()))
+        .id();
     let packet = single_target(image, [full_view(image, camera, Mat4::IDENTITY)]);
     let shader = Material3d::from_wgsl_with_options(
         r"

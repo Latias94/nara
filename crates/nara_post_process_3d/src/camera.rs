@@ -6,9 +6,10 @@ use nara_ecs::{Component, World};
 use nara_render_data::{DepthOfFieldSettings, MotionBlurSettings, SsrSettings, TaaSettings};
 
 use nara_render_core::{
-    Extent2d, RenderFramePacket, RenderViewId, ViewDimension,
+    Extent2d, ExtractedView, RenderFramePacket, RenderViewId, ViewDimension,
     gpu::{
-        GraphPass, PooledTextureDescriptor, RenderPassContext, ViewFrameContext3d, WgpuRenderError,
+        GpuContext, GraphPass, PooledTextureDescriptor, RenderPassContext, ViewFrameContext3d,
+        WgpuRenderError,
     },
 };
 
@@ -150,7 +151,7 @@ impl TaaPass {
                 id,
                 "nara.taa.color",
                 descriptor,
-                view.temporal.reset_lighting,
+                view.temporal.reset_geometry || view.temporal.reset_lighting,
             )?;
             (pair.current.clone(), pair.prev.cloned(), pair.history_valid)
         };
@@ -299,21 +300,43 @@ impl DepthOfFieldPass {
 camera_pass!(
     /// Replaces environment specular on SSR hits using depth, normal and roughness,
     /// Fresnel and reflection weight, and environment specular with anisotropic spread.
-    SsrPass, SsrSettings, SsrSettings::is_active, 4, Ssr, labels, labels
+    SsrPass, SsrSettings, SsrSettings::is_active, 4, Ssr, labels, labels,
+    fn plan_view_with_gpu(
+        &self, _: &World, _: &RenderFramePacket, _: PooledTextureDescriptor, _: &GpuContext,
+        view: Option<&ExtractedView>,
+    ) -> Result<Option<Vec<PooledTextureDescriptor>>, WgpuRenderError> {
+        Ok(view.map(|view| vec![ssr_storage(view.viewport.extent())]))
+    }
 );
+
+fn ssr_storage(extent: Extent2d) -> PooledTextureDescriptor {
+    let mut descriptor = PooledTextureDescriptor::target(extent, HDR_SCENE_FORMAT);
+    descriptor.usage |= wgpu::TextureUsages::STORAGE_BINDING;
+    descriptor
+}
 
 impl SsrPass {
     fn record_view(
         &mut self,
         context: &mut RenderPassContext<'_>,
         graph: GraphPass<'_>,
-        _id: RenderViewId,
+        id: RenderViewId,
         settings: SsrSettings,
         view: ViewFrameContext3d,
     ) -> Result<(), WgpuRenderError> {
         let cutoff = bounded(settings.roughness_cutoff, 0.0, 1.0);
         let intensity = bounded(settings.intensity, 0.0, 8.0);
         let distance = bounded(settings.max_distance, 0.0, 1e5);
+        let extent = view.viewport.extent();
+        let (current, previous, valid) = {
+            let pair = context.acquire_persistent_texture(
+                id,
+                "nara.ssr.virtual_image",
+                ssr_storage(extent),
+                view.temporal.reset_geometry || view.temporal.reset_lighting,
+            )?;
+            (pair.current.clone(), pair.prev.cloned(), pair.history_valid)
+        };
         let uniform = CameraUniform::new(
             view,
             [
@@ -322,20 +345,31 @@ impl SsrPass {
                 distance,
                 cutoff,
             ],
-            [intensity, 0.0, 0.0, 0.0],
+            [intensity, f32::from(valid), 0.0, 0.0],
         );
         let scene = graph.read(0)?.target.view;
-        self.0.kernel.upload(context, &uniform)?.draw(
+        let composite = graph.write(1)?.target.view;
+        let depth = graph.read(1)?.target.view;
+        let mut kernel = self.0.kernel.upload(context, &uniform)?;
+        kernel.dispatch_ssr(
             context,
-            false,
-            (graph.write(0)?.target.view, uniform.scissor()),
+            extent,
             [
                 scene,
-                graph.read(1)?.target.view,
+                depth,
                 graph.read(2)?.target.view,
                 graph.read(3)?.target.view,
                 graph.read(4)?.target.view,
+                previous.as_ref().unwrap_or(scene),
+                &current,
+                composite,
             ],
+        );
+        kernel.draw(
+            context,
+            false,
+            (graph.write(0)?.target.view, uniform.scissor()),
+            [scene, depth, scene, composite, scene],
         );
         Ok(())
     }

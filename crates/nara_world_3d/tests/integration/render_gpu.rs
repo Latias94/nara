@@ -140,7 +140,6 @@ fn terrain_clipmap_renders_splat_layers_without_seam_gaps_under_off_and_x4_msaa(
     let gpu = request_gpu();
     let mut renderer = new_world_renderer(&gpu);
     let mut world = World::new();
-    world.insert_resource(HdrSettings::linear());
     world.spawn(AmbientLight {
         color: Color::WHITE,
         intensity: 0.6,
@@ -197,7 +196,9 @@ fn terrain_clipmap_renders_splat_layers_without_seam_gaps_under_off_and_x4_msaa(
         ),
     ));
 
-    let camera = world.spawn(Camera3d::default()).id();
+    let camera = world
+        .spawn((Camera3d::default(), HdrSettings::linear()))
+        .id();
     let extent = Extent2d::new(64, 64).unwrap();
     let image = RenderImagePacket::new(RenderImage2d::allocate_handle().unwrap(), extent).unwrap();
     let generation = RenderFrameSourceGeneration::try_acquire().unwrap();
@@ -303,7 +304,6 @@ fn water_renders_depth_absorption_contact_foam_and_planar_reflection() {
     let gpu = request_gpu();
     let mut renderer = new_world_renderer(&gpu);
     let mut world = World::new();
-    world.insert_resource(HdrSettings::linear());
     world.insert_resource(WaterPlanarReflections::default());
     world.insert_resource(VirtualTime::default());
     world.spawn(AmbientLight {
@@ -357,7 +357,9 @@ fn water_renders_depth_absorption_contact_foam_and_planar_reflection() {
         ))
         .id();
 
-    let camera = world.spawn(Camera3d::default()).id();
+    let camera = world
+        .spawn((Camera3d::default(), HdrSettings::linear()))
+        .id();
     let extent = Extent2d::new(64, 64).unwrap();
     let image = RenderImagePacket::new(RenderImage2d::allocate_handle().unwrap(), extent).unwrap();
     let generation = RenderFrameSourceGeneration::try_acquire().unwrap();
@@ -420,6 +422,7 @@ fn water_renders_depth_absorption_contact_foam_and_planar_reflection() {
         RenderImagePacket::new(RenderImage2d::allocate_handle().unwrap(), extent).unwrap();
     let refl_camera = world
         .spawn((
+            HdrSettings::linear(),
             Camera3d::default(),
             Skybox {
                 color: Color::rgb(1.0, 0.0, 1.0),
@@ -509,7 +512,6 @@ fn foreground_transparent_mesh_blends_over_water_depth() {
     let gpu = request_gpu();
     let mut renderer = new_world_renderer(&gpu);
     let mut world = World::new();
-    world.insert_resource(HdrSettings::linear());
     world.insert_resource(WaterPlanarReflections::default());
     world.insert_resource(VirtualTime::default());
     world.spawn(AmbientLight {
@@ -582,7 +584,9 @@ fn foreground_transparent_mesh_blends_over_water_depth() {
         GlobalTransform3d::from_transform(bg_tf),
     ));
 
-    let camera = world.spawn(Camera3d::default()).id();
+    let camera = world
+        .spawn((Camera3d::default(), HdrSettings::linear()))
+        .id();
     let extent = Extent2d::new(64, 64).unwrap();
     let image = RenderImagePacket::new(RenderImage2d::allocate_handle().unwrap(), extent).unwrap();
     let generation = RenderFrameSourceGeneration::try_acquire().unwrap();

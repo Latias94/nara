@@ -15,7 +15,6 @@ impl Pipelines {
         PipelineCompiler {
             device: self.device.clone(),
             pipeline_cache: self.pipeline_cache.clone(),
-            reflectance_replay: self.reflectance_replay,
             material: self.material_layout(tier).clone(),
             geometry: self.geometry_layout.clone(),
             sky: self.sky_view_layout.clone(),
@@ -27,7 +26,6 @@ impl Pipelines {
 pub(super) struct PipelineCompiler {
     pub(super) device: wgpu::Device,
     pipeline_cache: Option<wgpu::PipelineCache>,
-    pub(super) reflectance_replay: Option<crate::ReflectanceReplay>,
     material: wgpu::BindGroupLayout,
     geometry: wgpu::BindGroupLayout,
     sky: wgpu::BindGroupLayout,
@@ -308,7 +306,6 @@ impl ReplayShaders {
         tier: MaterialLayoutTier,
         source: &str,
         stock_motion: bool,
-        reflectance: Option<crate::ReflectanceReplay>,
     ) -> Option<&ReplayShader> {
         match pass {
             PassPipeline::Motion(_, samples, _) => {
@@ -319,9 +316,7 @@ impl ReplayShaders {
             }
             PassPipeline::SurfaceReplay(_, _, output, _) => {
                 let extension = match output {
-                    SurfaceReplay::Reflectance => reflectance
-                        .expect("planned reflectance replay")
-                        .source(tier),
+                    SurfaceReplay::Reflectance => nara_post_process_3d::reflectance_replay(tier),
                     SurfaceReplay::Normals => {
                         include_str!(concat!(env!("OUT_DIR"), "/normal_material.wgsl"))
                     }

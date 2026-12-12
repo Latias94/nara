@@ -73,9 +73,8 @@ fn probe_capture_orders_by_priority_size_and_entity_and_skips_singular_boxes() {
 #[ignore = "requires a native WGPU adapter"]
 fn local_reflection_projects_the_box_and_blends_into_the_camera_environment() {
     let mut world = World::new();
-    world.insert_resource(HdrSettings::default());
     let blue = EnvironmentMap::cubemap(1, std::array::from_fn(|_| vec![[0.0, 0.0, 1.0]])).unwrap();
-    let camera = world.spawn(blue.clone()).id();
+    let camera = world.spawn((blue.clone(), HdrSettings::linear())).id();
     let mirror = Mesh3d(Arc::new(
         MeshAsset::new(
             [(-3.9, -1.55), (3.9, -1.55), (3.9, 1.55), (-3.9, 1.55)]
@@ -314,10 +313,12 @@ fn full_cube_array_recovers_cache_hits_across_targets_and_rejected_frames() {
         .unwrap();
 
     let mut world = World::new();
-    world.insert_resource(HdrSettings::default());
     let [red, green, blue] = [Vec3::X, Vec3::Y, Vec3::Z].map(|color| {
         world
-            .spawn(EnvironmentMap::equirectangular(2, 1, vec![color.to_array(); 2]).unwrap())
+            .spawn((
+                EnvironmentMap::equirectangular(2, 1, vec![color.to_array(); 2]).unwrap(),
+                HdrSettings::linear(),
+            ))
             .id()
     });
     let extent = Extent2d::new(8, 8).unwrap();

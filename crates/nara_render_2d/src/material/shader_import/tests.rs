@@ -13,8 +13,9 @@ use nara_core::Color;
 use nara_render_core::{
     ClearColor, Extent2d, ExtractedViews, RenderImage2d, RenderImagePacket, RenderImageTargets,
     RenderPlugin, RenderTarget, build_image_render_frame_packet,
-    gpu::{CustomPostProcess, GpuContext, PostProcessStage, RenderInput, Renderer, Vignette},
-    graph::PassId,
+    gpu::{
+        CustomPostProcess, GpuContext, PostProcessStage, RenderInput, Renderer, VignetteSettings,
+    },
     material::{MaterialParameters, Vec4},
     shader::PostProcessShaderAsset,
 };
@@ -26,7 +27,6 @@ use nara_render_core::shader::register_post_process_wesl_importer;
 
 const SHADER: &str = "0193a100-1111-7000-8000-000000000067";
 const TUNING: &str = "0193a100-1111-7000-8000-000000000068";
-const CUSTOM: PassId = PassId("test.authored_filter");
 const ENTRY: &str = r"import package::tuning::filter_gain;
 
 struct FilterParameters { channel_gain: vec4f }
@@ -106,14 +106,25 @@ fn authored_post_process_hot_reloads_in_the_stock_chain_and_reuses_gpu_resources
     let id = SHADER.parse().unwrap();
     let world = app.world_mut().unwrap();
     world.resource_mut::<RenderImageTargets>().insert(image);
-    world.spawn((
-        Camera2d {
-            target: RenderTarget::Image(image.image()),
-            ..Default::default()
-        },
-        Transform2d::default(),
-    ));
+    let camera = world
+        .spawn((
+            Camera2d {
+                target: RenderTarget::Image(image.image()),
+                ..Default::default()
+            },
+            Transform2d::default(),
+            VignetteSettings {
+                intensity: 1.0,
+                smoothness: 1.0,
+                roundness: 0.0,
+            },
+        ))
+        .id();
     let handle = load_asset_sync::<PostProcessShaderAsset>(world, id).unwrap();
+    world.entity_mut(camera).insert(CustomPostProcess::new(
+        handle,
+        PostProcessStage::AfterToneMapping,
+    ));
     let mut runtime = RuntimeInstance::start(app).unwrap();
     runtime.drive(Duration::from_millis(17)).unwrap();
     let world = runtime.world();
@@ -125,6 +136,7 @@ fn authored_post_process_hot_reloads_in_the_stock_chain_and_reuses_gpu_resources
     )
     .unwrap()
     .unwrap();
+    let view = packet.views()[0].id;
     let input = RenderInput::capture(world, packet);
     let shader = |runtime: &RuntimeInstance| {
         runtime
@@ -142,28 +154,24 @@ fn authored_post_process_hot_reloads_in_the_stock_chain_and_reuses_gpu_resources
         )
         .unwrap(),
     );
-    let stage = PostProcessStage::AfterToneMapping;
-    renderer
-        .passes_mut()
-        .register_post_process(CUSTOM, stage, CustomPostProcess::new(handle))
-        .unwrap();
-    renderer
-        .passes_mut()
-        .register_post_process(PassId("test.vignette"), stage, Vignette::new(1.0, 1.0))
-        .unwrap();
     let result = renderer.render_to_image(runtime.world(), &input);
     assert!(
         matches!(result, Err(nara_render_core::gpu::WgpuRenderError::Validation(message))
         if message.contains("binding 2") && message.contains("channel_gain"))
     );
 
-    let set_gain = |renderer: &mut Renderer, gain| {
-        renderer
-            .passes_mut()
-            .post_process_mut::<CustomPostProcess>(CUSTOM)
-            .unwrap()
-            .set_parameters(&FilterParameters {
-                channel_gain: Vec4::splat(gain),
+    let set_gain = |runtime: &mut RuntimeInstance, gain| {
+        runtime
+            .with_driver_scope(|scope| {
+                scope.with_world_mut(|world| {
+                    world
+                        .get_mut::<CustomPostProcess>(camera)
+                        .unwrap()
+                        .set_parameters(&FilterParameters {
+                            channel_gain: Vec4::splat(gain),
+                        })
+                        .unwrap();
+                })
             })
             .unwrap();
     };
@@ -178,7 +186,7 @@ fn authored_post_process_hot_reloads_in_the_stock_chain_and_reuses_gpu_resources
         );
         (pixels, report.work)
     };
-    set_gain(&mut renderer, 1.0);
+    set_gain(&mut runtime, 1.0);
     let center = 8 * 17 + 8;
     let first_hash = shader(&runtime).content_hash();
     assert!(!shader(&runtime).has_custom_vertex());
@@ -252,16 +260,23 @@ fn authored_post_process_hot_reloads_in_the_stock_chain_and_reuses_gpu_resources
     wait_for_reload(&mut runtime, handle.id(), cursor, AssetEventKind::Modified);
     assert!(shader(&runtime).parameter_layout().is_none());
     assert_eq!(draw(&mut renderer, &runtime).0, green);
-    let effect = renderer
-        .passes_mut()
-        .post_process_mut::<CustomPostProcess>(CUSTOM)
-        .unwrap();
+    let effect = runtime.world().get::<CustomPostProcess>(camera).unwrap();
     assert!(
-        effect
-            .validation_error()
-            .is_some_and(|message| message.contains("binding 2"))
+        renderer
+            .passes()
+            .custom_post_process_error(view, effect)
+            .is_some_and(|error| error.to_string().contains("binding 2"))
     );
-    effect.clear_parameters();
+    runtime
+        .with_driver_scope(|scope| {
+            scope.with_world_mut(|world| {
+                world
+                    .get_mut::<CustomPostProcess>(camera)
+                    .unwrap()
+                    .clear_parameters();
+            })
+        })
+        .unwrap();
     let (quarter, _, _, _) = wait_for_pso_swap(&mut renderer, &runtime, &green, &|pixels| {
         (48..=52).contains(&pixels[center][1])
     });
@@ -276,29 +291,27 @@ fn authored_post_process_hot_reloads_in_the_stock_chain_and_reuses_gpu_resources
     wait_for_reload(&mut runtime, handle.id(), cursor, AssetEventKind::Modified);
     assert!(shader(&runtime).has_custom_vertex());
     assert_eq!(draw(&mut renderer, &runtime).0, quarter);
-    set_gain(&mut renderer, 1.0);
+    set_gain(&mut runtime, 1.0);
     let (recovered, created_buffers, created_textures, promoted_writes) =
         wait_for_pso_swap(&mut renderer, &runtime, &quarter, &|pixels| pixels == green);
     assert_eq!(recovered, green);
-    assert_eq!(created_buffers, 1);
+    assert_eq!(created_buffers, 0);
     assert_eq!(created_textures, 0);
 
-    set_gain(&mut renderer, 0.5);
+    set_gain(&mut runtime, 0.5);
     let (dimmed, updated_work) = draw(&mut renderer, &runtime);
     assert!(dimmed[center][1].abs_diff(71) <= 1, "{:?}", dimmed[center]);
     assert_eq!(dimmed[center][3], green[center][3]);
     assert_eq!(updated_work.created_buffer_calls, 0);
     assert_eq!(promoted_writes, updated_work.issued_buffer_write_calls);
-    set_gain(&mut renderer, 0.5);
+    set_gain(&mut runtime, 0.5);
     for _ in 0..8 {
         let (steady, work) = draw(&mut renderer, &runtime);
         assert_eq!(steady, dimmed);
         assert_eq!(work.created_buffer_calls, 0);
         assert_eq!(work.created_texture_calls, 0);
-        assert_eq!(
-            work.issued_buffer_write_calls,
-            updated_work.issued_buffer_write_calls - 1
-        );
+        assert_eq!(work.created_post_process_bind_group_calls, 0);
+        assert_eq!(work.issued_buffer_write_calls, promoted_writes);
     }
     renderer.check_errors().unwrap();
     runtime.finish().unwrap();

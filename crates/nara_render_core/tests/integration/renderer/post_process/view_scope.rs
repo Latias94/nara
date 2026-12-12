@@ -255,9 +255,7 @@ fn scoped_post_process_isolates_raw_clears_on_split_screen_and_canvas() {
         .unwrap();
 
     let mut world = World::new();
-    world.insert_resource(HdrSettings {
-        tone_mapping: ToneMapping::Aces,
-    });
+    let [left_camera, right_camera] = [(); 2].map(|()| world.spawn(HdrSettings::aces()).id());
     let missing = RenderViewId::try_acquire().unwrap();
     for (extent, canvas, scale, [offset_x, offset_y]) in [
         (raster, None, 1, [0, 0]),
@@ -268,10 +266,15 @@ fn scoped_post_process_isolates_raw_clears_on_split_screen_and_canvas() {
             canvas,
             [
                 (
+                    left_camera,
                     ViewportRect::new(1, 1, 5, 4).unwrap(),
                     ViewLoadOp::Clear(Color::BLACK),
                 ),
-                (ViewportRect::new(7, 2, 5, 4).unwrap(), ViewLoadOp::Load),
+                (
+                    right_camera,
+                    ViewportRect::new(7, 2, 5, 4).unwrap(),
+                    ViewLoadOp::Load,
+                ),
             ],
         );
         let input = RenderInput::capture(&world, packet);
@@ -336,10 +339,10 @@ fn scoped_post_process_isolates_raw_clears_on_split_screen_and_canvas() {
                 selected.iter().map(|view| view.id).collect::<Vec<_>>()
             );
 
-            let green = if selected.contains(&right) { 153 } else { 64 };
             let mut expected = baseline.clone();
             for view in selected {
                 let rect = view.viewport;
+                let green = if view.id == right.id { 153 } else { 64 };
                 for y in rect.physical_y..rect.physical_y + rect.physical_height {
                     for x in rect.physical_x..rect.physical_x + rect.physical_width {
                         let physical_x = offset_x + x * scale;
@@ -347,13 +350,7 @@ fn scoped_post_process_isolates_raw_clears_on_split_screen_and_canvas() {
                         let pixel = if x % 2 == 0 {
                             [255, 0, 0, 255]
                         } else {
-                            let blue = if x == rect.physical_x {
-                                baseline[(physical_y * extent.width + physical_x - scale) as usize]
-                                    [1]
-                            } else {
-                                0
-                            };
-                            [255, green, blue, 255]
+                            [255, green, 0, 255]
                         };
                         for row in physical_y..physical_y + scale {
                             let start = (row * extent.width + physical_x) as usize;

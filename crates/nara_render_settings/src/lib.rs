@@ -1,0 +1,353 @@
+//! GPU-free camera components shared by scene authoring and fullscreen rendering.
+
+use std::sync::Arc;
+
+use nara_core::Color;
+use nara_ecs::Component;
+use nara_reflect::{Schema, SchemaValue};
+
+/// Selects the scene-to-display mapping, independent of bloom.
+///
+/// Automatic mapping uses AgX for 3D views and linear output for 2D views.
+/// Attach [`Self::linear`] to a camera to preserve its linear radiance.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Component, Schema)]
+#[schema(
+    id = "nara.HdrSettings",
+    version = 1,
+    group = "Camera",
+    default,
+    authoring_initial
+)]
+#[cfg_attr(
+    feature = "serde",
+    derive(serde::Serialize, serde::Deserialize),
+    serde(default)
+)]
+pub struct HdrSettings {
+    pub tone_mapping: ToneMapping,
+}
+
+impl HdrSettings {
+    #[must_use]
+    pub const fn linear() -> Self {
+        Self {
+            tone_mapping: ToneMapping::None,
+        }
+    }
+
+    #[must_use]
+    pub const fn agx() -> Self {
+        Self {
+            tone_mapping: ToneMapping::AgX,
+        }
+    }
+
+    #[must_use]
+    pub const fn aces() -> Self {
+        Self {
+            tone_mapping: ToneMapping::Aces,
+        }
+    }
+}
+
+/// Maps straight, scene-linear RGB to display-linear RGB before restoring alpha coverage.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, SchemaValue)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[repr(u32)]
+pub enum ToneMapping {
+    /// Preserves the scene's linear values up to the output range.
+    #[schema(discriminant = 0)]
+    None = 0,
+    /// ACES fitted reference rendering and output transforms.
+    #[schema(discriminant = 1)]
+    Aces = 1,
+    /// AgX base look with an analytical contrast fit.
+    #[schema(discriminant = 2)]
+    AgX = 2,
+    /// Uses the view dimension to choose a mapping.
+    #[default]
+    #[schema(discriminant = 3)]
+    Auto = 3,
+}
+
+/// Selects the scratch attachments and blur filter for an enabled [`BloomSettings`] effect.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, SchemaValue)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum BloomMode {
+    /// The stock 2D separable blur at half resolution.
+    #[schema(discriminant = 0)]
+    Classic,
+    /// A multiscale blur using the mip levels of one half-resolution texture.
+    #[default]
+    #[schema(discriminant = 1)]
+    MipChain,
+}
+
+/// Optional post-process controls on a camera.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Component, Schema)]
+#[schema(
+    id = "nara.PostProcessSettings",
+    version = 1,
+    group = "Camera",
+    default,
+    authoring_initial
+)]
+#[require(HdrSettings)]
+#[cfg_attr(
+    feature = "serde",
+    derive(serde::Serialize, serde::Deserialize),
+    serde(default)
+)]
+pub struct PostProcessSettings {
+    /// Contrast adaptive sharpening strength before tone mapping, in `0..=1`.
+    /// Zero leaves the scene unchanged.
+    pub sharpen_strength: f32,
+}
+
+/// Blurs the bright parts of the world and adds the light back within the scene's coverage.
+#[derive(Clone, Copy, Debug, PartialEq, Component, Schema)]
+#[schema(
+    id = "nara.BloomSettings",
+    version = 1,
+    group = "Camera",
+    default,
+    authoring_initial
+)]
+#[require(HdrSettings)]
+#[cfg_attr(
+    feature = "serde",
+    derive(serde::Serialize, serde::Deserialize),
+    serde(default)
+)]
+pub struct BloomSettings {
+    /// The blur filter. Defaults to multiscale HDR bloom.
+    pub mode: BloomMode,
+    /// Extraction threshold on the largest premultiplied linear RGB channel.
+    pub threshold: f32,
+    /// Nonnegative multiplier for the extracted light. Zero disables bloom.
+    pub intensity: f32,
+    /// Blur radius in world raster pixels. Downsampling still applies at zero radius.
+    pub radius: f32,
+}
+
+impl Default for BloomSettings {
+    fn default() -> Self {
+        Self {
+            mode: BloomMode::MipChain,
+            threshold: 1.0,
+            intensity: 0.15,
+            radius: 4.0,
+        }
+    }
+}
+
+/// Darkens the edges of the world while preserving its alpha.
+#[derive(Clone, Copy, Debug, PartialEq, Component, Schema)]
+#[schema(
+    id = "nara.VignetteSettings",
+    version = 1,
+    group = "Camera",
+    default,
+    authoring_initial
+)]
+#[cfg_attr(
+    feature = "serde",
+    derive(serde::Serialize, serde::Deserialize),
+    serde(default)
+)]
+pub struct VignetteSettings {
+    /// Edge darkening from zero to one. Zero disables the vignette.
+    pub intensity: f32,
+    /// Width of the transition toward the center, from zero to one.
+    pub smoothness: f32,
+    /// Zero fits the raster; one makes the vignette circular in raster pixels.
+    pub roundness: f32,
+}
+
+impl Default for VignetteSettings {
+    fn default() -> Self {
+        Self {
+            intensity: 0.25,
+            smoothness: 0.5,
+            roundness: 0.0,
+        }
+    }
+}
+
+/// Blends a solid display-linear color over the world after compositing and tone mapping.
+#[derive(Clone, Copy, Debug, PartialEq, Component, Schema)]
+#[schema(
+    id = "nara.ScreenFadeSettings",
+    version = 1,
+    group = "Camera",
+    default,
+    authoring_initial
+)]
+#[cfg_attr(
+    feature = "serde",
+    derive(serde::Serialize, serde::Deserialize),
+    serde(default)
+)]
+pub struct ScreenFadeSettings {
+    /// Straight linear RGBA in the range zero to one.
+    pub color: Color,
+    /// Opacity multiplier from zero to one. The effective opacity also includes `color.a`.
+    pub alpha: f32,
+}
+
+impl Default for ScreenFadeSettings {
+    fn default() -> Self {
+        Self {
+            color: Color::BLACK,
+            alpha: 0.0,
+        }
+    }
+}
+
+/// Enables the renderer's stock FXAA pass after tone mapping.
+#[derive(Clone, Copy, Debug, PartialEq, Component, Schema)]
+#[schema(
+    id = "nara.FxaaSettings",
+    version = 1,
+    group = "Camera",
+    default,
+    authoring_initial
+)]
+#[cfg_attr(
+    feature = "serde",
+    derive(serde::Serialize, serde::Deserialize),
+    serde(default)
+)]
+pub struct FxaaSettings {
+    pub enabled: bool,
+    pub edge_threshold: f32,
+    pub edge_threshold_min: f32,
+    pub max_span_px: f32,
+}
+
+impl Default for FxaaSettings {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            edge_threshold: 0.125,
+            edge_threshold_min: 0.0312,
+            max_span_px: 8.0,
+        }
+    }
+}
+
+/// Transfer function of the LUT coordinates and texel values.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum LutDomain {
+    /// Interpolates sRGB-encoded texels in sRGB, then decodes the result to linear light.
+    #[default]
+    Srgb,
+    /// Interpolates linear texels in linear light.
+    Linear,
+}
+
+/// Validated 3D color lookup table with red varying fastest, then green, then blue.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ColorGradingLut {
+    size: u32,
+    texels: Arc<[[u8; 4]]>,
+    pub domain: LutDomain,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("color grading LUT must contain all texels of a cube with side length at least two")]
+pub struct ColorGradingLutError;
+
+impl ColorGradingLut {
+    pub const fn size(&self) -> u32 {
+        self.size
+    }
+
+    pub fn texels(&self) -> &Arc<[[u8; 4]]> {
+        &self.texels
+    }
+
+    pub fn new(size: u32, texels: impl Into<Arc<[[u8; 4]]>>) -> Result<Self, ColorGradingLutError> {
+        let texels = texels.into();
+        if size < 2 || (size as usize).checked_pow(3) != Some(texels.len()) {
+            return Err(ColorGradingLutError);
+        }
+        Ok(Self {
+            size,
+            texels,
+            domain: LutDomain::Srgb,
+        })
+    }
+}
+
+/// Optional display-linear grading after tone mapping. Neutral values leave the color unchanged.
+#[derive(Clone, Debug, PartialEq, Component, Schema)]
+#[schema(
+    id = "nara.ColorGradingSettings",
+    version = 1,
+    group = "Camera",
+    default,
+    authoring_initial
+)]
+#[cfg_attr(
+    feature = "serde",
+    derive(serde::Serialize, serde::Deserialize),
+    serde(default)
+)]
+pub struct ColorGradingSettings {
+    pub enabled: bool,
+    /// Exposure offset in stops.
+    pub exposure: f32,
+    pub contrast: f32,
+    pub saturation: f32,
+    /// Warmth in `-1..=1`, from cool to warm.
+    pub temperature: f32,
+    /// Tint in `-1..=1`, from green to magenta.
+    pub tint: f32,
+    #[schema(skip)]
+    #[cfg_attr(feature = "serde", serde(skip))]
+    pub lut: Option<ColorGradingLut>,
+}
+
+impl Default for ColorGradingSettings {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            exposure: 0.0,
+            contrast: 1.0,
+            saturation: 1.0,
+            temperature: 0.0,
+            tint: 0.0,
+            lut: None,
+        }
+    }
+}
+
+/// Default outline color and width on a 3D camera.
+#[derive(Clone, Copy, Debug, PartialEq, Component, Schema)]
+#[schema(
+    id = "nara.OutlineSettings3d",
+    version = 1,
+    group = "Camera",
+    default,
+    authoring_initial
+)]
+#[cfg_attr(
+    feature = "serde",
+    derive(serde::Serialize, serde::Deserialize),
+    serde(default)
+)]
+pub struct OutlineSettings3d {
+    pub color: Color,
+    /// Edge sampling width in raster pixels, from zero (disabled) to eight.
+    pub width_px: f32,
+}
+
+impl Default for OutlineSettings3d {
+    fn default() -> Self {
+        Self {
+            color: Color::ORANGE,
+            width_px: 1.0,
+        }
+    }
+}

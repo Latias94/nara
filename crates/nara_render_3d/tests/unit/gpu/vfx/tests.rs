@@ -37,8 +37,9 @@ fn vfx_uses_matching_depth_samples_and_sorts_with_translucent_meshes() {
     app.add_plugin(Spatial3dPlugin).unwrap();
     vfx::install(&mut app).unwrap();
     let world = app.world_mut().unwrap();
-    world.insert_resource(HdrSettings::default());
-    let camera = world.spawn(Camera3d::default()).id();
+    let camera = world
+        .spawn((Camera3d::default(), HdrSettings::linear()))
+        .id();
     let occluder = add_occluder(world);
     let effects = add_effects(world);
     let trail = effects[effects.len() - 1];
@@ -191,10 +192,13 @@ fn layered_vfx_composites_additive_batches_and_renders_rotated_meshes_and_flipbo
     app.add_plugin(Spatial3dPlugin).unwrap();
     vfx::install(&mut app).unwrap();
     let world = app.world_mut().unwrap();
-    world.insert_resource(HdrSettings::default());
     let layer = RenderLayers::layer(3);
-    let main = world.spawn(Camera3d::default()).id();
-    let effects = world.spawn((Camera3d::default(), layer)).id();
+    let main = world
+        .spawn((Camera3d::default(), HdrSettings::linear()))
+        .id();
+    let effects = world
+        .spawn((HdrSettings::linear(), Camera3d::default(), layer))
+        .id();
     let additive = add_layered_effects(world, layer);
     app.update_with_delta(Duration::ZERO).unwrap();
 

@@ -13,6 +13,10 @@ pub struct ViewFrameContext3d {
     pub projection: Mat4,
     /// Current raster jitter from the unjittered projection, in physical pixels (+Y down).
     pub jitter_pixels: Vec2,
+    /// Previous raster jitter in physical pixels (+Y down).
+    pub previous_jitter_pixels: Vec2,
+    /// Reprojects a point in current camera space into the previous raster clip space.
+    pub view_to_prev_clip: Mat4,
     /// World-space camera origin, or the near-plane center when the camera origin is unavailable.
     pub camera_position: Vec3,
     /// Physical viewport within the scene attachments.

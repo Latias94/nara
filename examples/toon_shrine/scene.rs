@@ -7,10 +7,9 @@ use nara::{
     core::Mat4,
     ecs::Without,
     prelude::*,
-    render_core::{Extent2d, RenderTarget, graph::PassId},
+    render_core::{Extent2d, RenderTarget},
     render_wgpu::{
-        BloomSettings, Fxaa, PostProcessSettings, PostProcessStage, RenderPassRegistry,
-        post_process::BloomMode,
+        BloomSettings, FxaaSettings, PostProcessStage, RenderPassRegistry, post_process::BloomMode,
     },
     render3d::geometry,
     ui::{
@@ -134,7 +133,9 @@ fn sync_hud(settings: &ToonSettings, hud: &mut ShrineHudState) {
     );
 }
 
-/// Replaces stock `Gpu3dPass` with `ToonShrinePipeline`, registers `InkCreasePostProcess` + `Fxaa`,
+const BLOOM_INTENSITY: f32 = 0.34;
+
+/// Replaces stock `Gpu3dPass` with `ToonShrinePipeline`, enables ink creases and FXAA,
 /// and spawns the floating Sky Shrine island, Torii gate, Sakura tree, Guardian Automaton, and UI.
 pub fn setup_shrine(
     app: &mut App,
@@ -154,16 +155,7 @@ pub fn setup_shrine(
     };
     sync_hud(&settings, &mut hud_state);
 
-    app.insert_resource(settings)?
-        .insert_resource(PostProcessSettings {
-            bloom: Some(BloomSettings {
-                mode: BloomMode::MipChain,
-                threshold: 1.15,
-                intensity: 0.34,
-                radius: 7.5,
-            }),
-            ..Default::default()
-        })?;
+    app.insert_resource(settings)?;
 
     // Swap out stock 3D renderer for our multi-pass L4 `ToonShrinePipeline` and attach L2 Ink + FXAA.
     {
@@ -178,11 +170,6 @@ pub fn setup_shrine(
             InkCreasePostProcess::PASS_ID,
             PostProcessStage::BeforeToneMapping,
             InkCreasePostProcess::new(main_target),
-        )?;
-        registry.register_post_process(
-            PassId("toon.fxaa"),
-            PostProcessStage::AfterToneMapping,
-            Fxaa::default().with_target_filter(move |frame| frame.logical_target() == main_target),
         )?;
     }
 
@@ -294,6 +281,13 @@ pub fn setup_shrine(
     // Main camera framing the floating shrine island, Torii gate, sakura tree, and Guardian.
     let mut main_cam = world.spawn((
         Name::new("ShrineMainCamera"),
+        BloomSettings {
+            mode: BloomMode::MipChain,
+            threshold: 1.15,
+            intensity: BLOOM_INTENSITY,
+            radius: 7.5,
+        },
+        FxaaSettings::default(),
         Camera3d {
             target: main_target,
             projection: Projection3d::Perspective {
@@ -936,7 +930,7 @@ fn animate_shrine(
 fn handle_shrine_keys(
     keys: Res<ButtonInput<KeyCode>>,
     mut settings: ResMut<ToonSettings>,
-    mut post: ResMut<PostProcessSettings>,
+    mut bloom: Query<&mut BloomSettings, With<Camera3d>>,
     mut hud: ResMut<ShrineHudState>,
 ) {
     let mut dirty = false;
@@ -964,14 +958,15 @@ fn handle_shrine_keys(
         settings.shadows_enabled = !settings.shadows_enabled;
         dirty = true;
     }
-    if keys.just_pressed(KeyCode::KeyB) {
+    if keys.just_pressed(KeyCode::KeyB)
+        && let Ok(mut bloom) = bloom.single_mut()
+    {
         settings.bloom_enabled = !settings.bloom_enabled;
-        post.bloom = settings.bloom_enabled.then_some(BloomSettings {
-            mode: BloomMode::MipChain,
-            threshold: 1.15,
-            intensity: 0.34,
-            radius: 7.5,
-        });
+        bloom.intensity = if settings.bloom_enabled {
+            BLOOM_INTENSITY
+        } else {
+            0.0
+        };
         dirty = true;
     }
 

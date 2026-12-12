@@ -36,13 +36,14 @@ fn low_light_toe_retains_starry_night_and_bright_to_dim_adaptation() {
         .unwrap();
 
     let mut world = World::new();
-    world.insert_resource(HdrSettings::default());
     let settings = AutoExposure3d::default();
     let unbiased = AutoExposure3d {
         low_light_bias_ev: 0.0,
         ..settings
     };
-    let camera = world.spawn((Camera3d::default(), settings)).id();
+    let camera = world
+        .spawn((HdrSettings::linear(), Camera3d::default(), settings))
+        .id();
     let image = RenderImage2d::allocate_handle().unwrap();
     let extent = Extent2d::new(129, 129).unwrap();
     let viewport = ViewportRect::from_extent(extent).unwrap();

@@ -3,7 +3,7 @@ use std::{f32::consts::FRAC_PI_2, time::Duration};
 use nara::{
     ecs::bevy_ecs::{error::Result as SystemResult, message::MessageWriter, query::Without},
     prelude::*,
-    render_wgpu::{BloomSettings, PostProcessSettings, ScreenFadeSettings},
+    render_wgpu::{BloomSettings, ScreenFadeSettings},
     render2d::{
         camera::{CameraBounds2d, CameraRig2d, CameraShake2d, CameraShake2dState, CameraTarget2d},
         lighting::{
@@ -28,6 +28,9 @@ const BACKGROUND: Color = Color::rgb(0.009, 0.015, 0.026);
 const GATE_POWERED: Color = Color::rgb(0.12, 0.90, 0.60);
 const POWERED_SCALE: f32 = 1.16;
 const FADE_SECONDS: f32 = 0.46;
+
+#[derive(Component)]
+pub(super) struct ArenaCamera;
 
 #[derive(Resource)]
 pub(super) struct ArenaEffects {
@@ -159,6 +162,9 @@ pub(super) fn dress_arena(world: &mut World) -> SystemResult {
         .min_by_key(|(entity, _, camera)| (camera.order, entity.to_bits()))
         .map(|(entity, _, _)| entity);
     if let Some(camera) = effects.camera {
+        let bloom = world
+            .get_resource::<Settings>()
+            .is_none_or(|settings| settings.bloom);
         let rig = CameraRig2d {
             deadzone: Vec2::new(110.0, 68.0),
             smooth_time: 0.18,
@@ -167,6 +173,7 @@ pub(super) fn dress_arena(world: &mut World) -> SystemResult {
         let bounds = CameraBounds2d::new(Vec2::new(-354.0, -212.0), Vec2::new(354.0, 212.0));
         let mut camera = world.entity_mut(camera);
         camera.insert((
+            ArenaCamera,
             rig,
             bounds,
             CameraShake2d::default(),
@@ -180,41 +187,42 @@ pub(super) fn dress_arena(world: &mut World) -> SystemResult {
         } else {
             camera.remove::<CameraTarget2d>();
         }
-    }
-    if switching_sectors {
-        world.resource_mut::<PostProcessSettings>().screen_fade = Some(ScreenFadeSettings {
-            color: BACKGROUND,
-            alpha: 1.0,
-        });
+        if bloom {
+            camera.insert(arena_bloom());
+        }
+        if switching_sectors {
+            camera.insert(ScreenFadeSettings {
+                color: BACKGROUND,
+                alpha: 1.0,
+            });
+        }
     }
     world.insert_resource(effects);
     world.run_system_cached(sync_actors)?;
     Ok(())
 }
 
-pub(super) fn post_process() -> PostProcessSettings {
-    PostProcessSettings {
-        bloom: Some(BloomSettings {
-            threshold: 0.65,
-            intensity: 0.23,
-            radius: 3.0,
-            mode: BloomMode::Classic,
-        }),
-        ..Default::default()
+pub(super) fn arena_bloom() -> BloomSettings {
+    BloomSettings {
+        threshold: 0.65,
+        intensity: 0.23,
+        radius: 3.0,
+        mode: BloomMode::Classic,
     }
 }
 
 pub(super) fn update_fade(
     time: Res<RealTime>,
     active: Option<Res<GameplayActive>>,
-    mut effects: ResMut<PostProcessSettings>,
+    mut cameras: Query<(Entity, &mut ScreenFadeSettings), With<ArenaCamera>>,
+    mut commands: Commands,
 ) {
-    if gameplay_active(active)
-        && let Some(fade) = &mut effects.screen_fade
-    {
-        fade.alpha -= time.delta_seconds() / FADE_SECONDS;
-        if fade.alpha <= 0.0 {
-            effects.screen_fade = None;
+    if gameplay_active(active) {
+        for (camera, mut fade) in &mut cameras {
+            fade.alpha -= time.delta_seconds() / FADE_SECONDS;
+            if fade.alpha <= 0.0 {
+                commands.entity(camera).remove::<ScreenFadeSettings>();
+            }
         }
     }
 }

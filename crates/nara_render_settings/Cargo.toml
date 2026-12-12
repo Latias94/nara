@@ -1,0 +1,17 @@
+[package]
+name = "nara_render_settings"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "GPU-free camera post-processing settings shared by renderers and scene authoring."
+
+[dependencies]
+nara_core.workspace = true
+nara_ecs.workspace = true
+nara_reflect.workspace = true
+serde = { workspace = true, optional = true }
+thiserror.workspace = true
+
+[features]
+serde = ["dep:serde", "nara_core/serde"]

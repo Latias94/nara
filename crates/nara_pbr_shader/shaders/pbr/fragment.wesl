@@ -58,7 +58,9 @@ fn material_coordinates(input: Varyings, surface: SurfaceData, g: MaterialGradie
 }
 
 fn sample_material(map: texture_2d<f32>, filter_sampler: sampler, coord: TextureCoordinates) -> vec4f {
-    return textureSampleGrad(map, filter_sampler, coord.uv, coord.dx, coord.dy);
+    // Explicit gradients retain transformed UVs and remain valid in non-uniform material branches.
+    let bias = exp2(view.environment.w);
+    return textureSampleGrad(map, filter_sampler, coord.uv, coord.dx * bias, coord.dy * bias);
 }
 
 @if(PBR_FULL)

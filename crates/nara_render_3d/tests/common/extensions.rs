@@ -51,17 +51,12 @@ fn request_gpu() -> GpuContext {
 
 fn renderer(gpu: &GpuContext, pass: Gpu3dPass) -> Renderer {
     let mut renderer = Renderer::new(gpu.clone());
-    renderer
-        .passes_mut()
-        .register_view_pass(nara_render_core::ViewPipelineId::RENDER_3D, pass)
-        .unwrap();
+    pass.register(renderer.passes_mut()).unwrap();
     renderer
 }
 
 fn scene_world() -> World {
-    let mut world = World::new();
-    world.insert_resource(HdrSettings::default());
-    world
+    World::new()
 }
 
 fn image_target(width: u32, height: u32) -> RenderImagePacket {

@@ -479,10 +479,6 @@ fn floating_origin_keeps_motion_taa_lit_color_and_live_gpu_particles() {
     let base = Vec3::X * 10_000.0;
     let render = |rebase: bool| {
         let mut fixture = Fixture::new();
-        nara_post_process_3d::register_camera_post_process(
-            &mut fixture.world().non_send_mut::<RenderPassRegistry>(),
-        )
-        .unwrap();
         fixture.observations.borrow_mut().capture_color = true;
         let camera = fixture.camera(MsaaSamples::Off, ORTHO, Transform3d::from_translation(base));
         let world = fixture.world();

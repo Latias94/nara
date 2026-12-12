@@ -6,9 +6,9 @@ use nara::{
     asset::model::{Material3dAsset, Material3dDescriptor, MaterialAlphaMode},
     ecs::{IntoScheduleConfigs, Or, With, Without},
     prelude::*,
-    render_core::{Extent2d, RenderImage2d, RenderImagePacket, RenderTarget, graph::PassId},
+    render_core::{Extent2d, RenderImage2d, RenderImagePacket, RenderTarget},
     render_wgpu::{
-        BloomSettings, Fxaa, PostProcessSettings, PostProcessStage, RenderPassRegistry, Vignette,
+        BloomSettings, FxaaSettings, PostProcessStage, RenderPassRegistry, VignetteSettings,
         post_process::BloomMode,
     },
     render3d::{
@@ -41,6 +41,8 @@ const DISPLAY_LAYER: RenderLayers = RenderLayers::layer(1);
 
 #[derive(Component)]
 pub struct MainCamera;
+
+const BLOOM_INTENSITY: f32 = 0.23;
 
 #[derive(Component)]
 pub struct SecurityCamera;
@@ -202,16 +204,7 @@ pub fn setup_foundry(
         .then(FoundryMaterials::new)
         .transpose()?
         .unzip();
-    app.insert_resource(config)?
-        .insert_resource(PostProcessSettings {
-            bloom: Some(BloomSettings {
-                mode: BloomMode::MipChain,
-                threshold: 1.05,
-                intensity: 0.23,
-                radius: 8.0,
-            }),
-            ..Default::default()
-        })?;
+    app.insert_resource(config)?;
 
     // Wire L2 / L3 / L4 render pipeline extensions on `NonSend<RenderPassRegistry>`.
     {
@@ -239,18 +232,6 @@ pub fn setup_foundry(
             TacticalEdgePostProcess::PASS_ID,
             PostProcessStage::BeforeToneMapping,
             TacticalEdgePostProcess::new(main_target),
-        )?;
-        registry.register_post_process(
-            PassId("foundry.fxaa"),
-            PostProcessStage::AfterToneMapping,
-            Fxaa::default(),
-        )?;
-        registry.register_post_process(
-            PassId("foundry.vignette"),
-            PostProcessStage::AfterToneMapping,
-            Vignette::new(0.28, 0.62)
-                .with_roundness(0.35)
-                .with_target_filter(move |frame| frame.logical_target() == main_target),
         )?;
     }
 
@@ -341,6 +322,18 @@ pub fn setup_foundry(
     let mut main_cam = world.spawn((
         Name::new("FoundryMainCamera"),
         MainCamera,
+        BloomSettings {
+            mode: BloomMode::MipChain,
+            threshold: 1.05,
+            intensity: BLOOM_INTENSITY,
+            radius: 8.0,
+        },
+        FxaaSettings::default(),
+        VignetteSettings {
+            intensity: 0.28,
+            smoothness: 0.62,
+            roundness: 0.35,
+        },
         Camera3d {
             target: main_target,
             projection: Projection3d::Perspective {
@@ -1098,12 +1091,11 @@ fn animate_exhibits(
 fn handle_toggles(
     keys: Res<ButtonInput<KeyCode>>,
     mut config: ResMut<FoundryConfig>,
-    mut post: ResMut<PostProcessSettings>,
     mut hud: ResMut<FoundryHudState>,
-    mut cameras: Query<(&mut Camera3d, &mut GtaoSettings), With<MainCamera>>,
+    mut cameras: Query<(&mut Camera3d, &mut GtaoSettings, &mut BloomSettings), With<MainCamera>>,
 ) {
     let mut dirty = false;
-    if let Ok((mut camera, mut gtao)) = cameras.single_mut() {
+    if let Ok((mut camera, mut gtao, mut bloom)) = cameras.single_mut() {
         for (key, mode) in [
             (KeyCode::Digit1, CameraShading3d::Lit),
             (KeyCode::Digit2, CameraShading3d::Unlit),
@@ -1130,19 +1122,18 @@ fn handle_toggles(
             gtao.intensity = if config.gtao_enabled { 1.0 } else { 0.0 };
             dirty = true;
         }
+        if keys.just_pressed(KeyCode::KeyB) {
+            config.bloom_enabled = !config.bloom_enabled;
+            bloom.intensity = if config.bloom_enabled {
+                BLOOM_INTENSITY
+            } else {
+                0.0
+            };
+            dirty = true;
+        }
     }
     if keys.just_pressed(KeyCode::KeyT) {
         config.edge_scan_enabled = !config.edge_scan_enabled;
-        dirty = true;
-    }
-    if keys.just_pressed(KeyCode::KeyB) {
-        config.bloom_enabled = !config.bloom_enabled;
-        post.bloom = config.bloom_enabled.then_some(BloomSettings {
-            mode: BloomMode::MipChain,
-            threshold: 1.05,
-            intensity: 0.23,
-            radius: 8.0,
-        });
         dirty = true;
     }
     if keys.just_pressed(KeyCode::KeyL) {

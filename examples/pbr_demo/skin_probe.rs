@@ -30,12 +30,12 @@ pub(super) fn verify(renderer: Renderer) -> Result<(), Box<dyn Error>> {
     let world = app.world_mut()?;
     // The renderer already owns the stock passes and the depth probe used by this world.
     world.remove_non_send::<RenderPassRegistry>();
-    world.insert_resource(HdrSettings::default());
     for (index, z, rotation) in [
         (0, 2.0, Quat::IDENTITY),
         (1, -2.0, Quat::from_rotation_y(std::f32::consts::PI)),
     ] {
         world.spawn((
+            HdrSettings::linear(),
             Camera3d {
                 target,
                 viewport: ViewportRect::new(index * VIEW_SIDE, 0, VIEW_SIDE, VIEW_SIDE),

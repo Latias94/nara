@@ -21,10 +21,7 @@ use nara::{
         InputWindowEvent, InputWindowId, MouseWheelUnit, TouchPhase,
     },
     prelude::*,
-    render_wgpu::{
-        PostProcessSettings,
-        desktop::{DesktopPresentation, DesktopPresentedFrame},
-    },
+    render_wgpu::desktop::{DesktopPresentation, DesktopPresentedFrame},
     save::{SaveSlotKey, SaveStore},
     ui::{
         FretAction, Ui, UiActionEvent, UiDocument, UiId, UiValue,
@@ -47,6 +44,7 @@ use super::super::{
     menu::{MenuFlow, MenuOrigin, Screen},
     presented_hud_glyphs,
     settings::{BindDevice, BindingSlot, ControlAction, Settings},
+    world::ArenaEffects,
 };
 use super::{CampaignRun, install_route, presented_game};
 
@@ -319,7 +317,7 @@ impl Verification {
                 )?;
                 require(
                     world.resource::<Settings>().bloom
-                        && world.resource::<PostProcessSettings>().bloom.is_some(),
+                        && camera_effect::<BloomSettings>(world).is_some(),
                     "Bloom was inactive before toggling the setting",
                 )?;
                 if press(world, ui, "bloom", 0.5) {
@@ -331,7 +329,7 @@ impl Verification {
             Step::Rebind => {
                 require(
                     !world.resource::<Settings>().bloom
-                        && world.resource::<PostProcessSettings>().bloom.is_none(),
+                        && camera_effect::<BloomSettings>(world).is_none(),
                     "the Bloom toggle did not disable the live effect",
                 )?;
                 if press(world, ui, "rebind-pause-keyboard", 0.5) {
@@ -614,11 +612,7 @@ impl Verification {
                         && progress.sector_two_best_ms == previous.sector_two_best_ms,
                     "replaying Sector 1 changed the wrong score",
                 )?;
-                if world
-                    .resource::<PostProcessSettings>()
-                    .screen_fade
-                    .is_none()
-                {
+                if camera_effect::<ScreenFadeSettings>(world).is_none() {
                     self.record_steady(presented);
                 }
                 if self.quiet_frames >= 8 {
@@ -689,9 +683,8 @@ fn verify_reopened(world: &mut World, expected: &Settings) -> Result<(), String>
         "persisted window mode was not applied",
     )?;
     verify_mixer(world, expected)?;
-    let effects = world.resource::<PostProcessSettings>();
     require(
-        effects.bloom.is_none(),
+        camera_effect::<BloomSettings>(world).is_none(),
         "persisted bloom state was not applied",
     )?;
     let map = world
@@ -704,6 +697,10 @@ fn verify_reopened(world: &mut World, expected: &Settings) -> Result<(), String>
         }),
         "persisted pause mapping was not applied",
     )
+}
+
+fn camera_effect<C: Component>(world: &World) -> Option<&C> {
+    world.get::<C>(world.get_resource::<ArenaEffects>()?.camera?)
 }
 
 fn verify_mixer(world: &World, settings: &Settings) -> Result<(), String> {

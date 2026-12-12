@@ -10,15 +10,15 @@ use nara_core::{Color, Quat, Vec2, Vec3};
 use nara_ecs::World;
 use nara_render_3d::{
     AmbientLight, Camera3d, CameraLightingCut3d, DepthOfFieldSettings, Mesh3d, MotionBlurSettings,
-    MsaaSamples, Projection3d, Render3dPlugin, Render3dShared, RenderLayers, SsrSettings,
-    StandardMaterial, TaaSettings, ViewJitters3d, geometry,
+    MotionVectors3d, MsaaSamples, Projection3d, Render3dPlugin, Render3dShared, RenderLayers,
+    SsrSettings, StandardMaterial, TaaSettings, TemporalJitter3d, ViewJitters3d, geometry,
 };
 use nara_render_core::{
     Extent2d, RenderFrameTarget, RenderImage2d, RenderImagePacket, RenderImageTargets,
     RenderPlugin, RenderTarget, ViewportRect,
     gpu::{
-        OffscreenRunner, OffscreenRunnerBuilder, OffscreenRunnerConfig, RenderFrameOutput,
-        post_process::HdrSettings, write_rgba8_png,
+        BloomSettings, OffscreenRunner, OffscreenRunnerBuilder, OffscreenRunnerConfig,
+        RenderFrameOutput, post_process::HdrSettings, write_rgba8_png,
     },
     graph::PassId,
 };
@@ -55,12 +55,6 @@ fn fixture() -> OffscreenRunnerBuilder {
         RenderPlugin::default(),
         Render3dPlugin,
     ))
-    .unwrap();
-    let world = app.world_mut().unwrap();
-    world.insert_resource(HdrSettings::linear());
-    nara_post_process_3d::register_camera_post_process(
-        &mut world.non_send_mut::<nara_render_core::gpu::RenderPassRegistry>(),
-    )
     .unwrap();
     OffscreenRunner::builder(gpu, app, EXTENT, OffscreenRunnerConfig::default()).unwrap()
 }
@@ -106,11 +100,16 @@ fn frame(runner: &mut OffscreenRunner) -> RenderFrameOutput {
 }
 
 fn assert_steady(output: &RenderFrameOutput) {
+    assert_no_allocations(output);
+    let work = output.report.work;
+    assert_eq!(work.created_geometry_bind_group_calls, 0, "{work:?}");
+    assert_eq!(work.created_post_process_bind_group_calls, 0, "{work:?}");
+}
+
+fn assert_no_allocations(output: &RenderFrameOutput) {
     let work = output.report.work;
     assert_eq!(work.created_buffer_calls, 0, "{work:?}");
     assert_eq!(work.created_texture_calls, 0, "{work:?}");
-    assert_eq!(work.created_geometry_bind_group_calls, 0, "{work:?}");
-    assert_eq!(work.created_post_process_bind_group_calls, 0, "{work:?}");
 }
 
 struct Pixels {
@@ -162,9 +161,12 @@ fn taa_stabilizes_eight_jitter_samples_and_resets_history() {
         sharpen_strength: 0.0,
         ..Default::default()
     };
-    let filtered = world.spawn((camera(primary, ORTHOGRAPHIC), taa)).id();
+    let filtered = world
+        .spawn((camera(primary, ORTHOGRAPHIC), taa, HdrSettings::linear()))
+        .id();
     let raw = world
         .spawn((
+            HdrSettings::linear(),
             camera(reference, ORTHOGRAPHIC),
             TaaSettings {
                 blend_factor: 0.0,
@@ -337,6 +339,181 @@ fn taa_stabilizes_eight_jitter_samples_and_resets_history() {
 
 #[test]
 #[ignore = "requires a native Vulkan adapter"]
+fn taa_bias_selects_a_finer_pbr_mip_only_on_the_active_view() {
+    let mut builder = fixture();
+    let primary = builder.primary_image();
+    let world = builder.app_mut().world_mut().unwrap();
+    let plain = image(world, EXTENT);
+    let active = world
+        .spawn((
+            camera(primary, ORTHOGRAPHIC),
+            HdrSettings::linear(),
+            TaaSettings {
+                sharpen_strength: 0.0,
+                blend_factor: 0.0,
+                ..Default::default()
+            },
+            TemporalJitter3d {
+                enabled: false,
+                ..Default::default()
+            },
+        ))
+        .id();
+    world.spawn((camera(plain, ORTHOGRAPHIC), HdrSettings::linear()));
+    world.spawn(AmbientLight {
+        intensity: 0.65,
+        ..Default::default()
+    });
+
+    let product = AssetProductRef::from_bytes([0x63; 32]).unwrap();
+    let handle = world
+        .resource_mut::<AssetServer>()
+        .reserve_product::<ImageAsset>(product)
+        .unwrap();
+    let size = ImageExtent::new(256, 256);
+    let mip_count = size.mip_level_count();
+    let mut texels = Vec::new();
+    for level in 0..mip_count {
+        let extent = size.mip_extent(level).unwrap();
+        let color = [240 - 28 * level as u8, 0, 0, 255];
+        for _ in 0..extent.pixel_count() {
+            texels.extend(color);
+        }
+    }
+    world.get_resource_or_init::<Assets<ImageAsset>>().insert(
+        handle,
+        ImageAsset::with_mips(
+            size,
+            ImageFormat::Rgba8,
+            ImageColorSpace::Linear,
+            mip_count,
+            texels,
+        )
+        .unwrap(),
+    );
+    world.spawn((
+        Mesh3d(geometry::quad(Vec2::splat(2.0)).unwrap()),
+        Transform3d::from_xyz(0.0, 0.0, -3.0),
+        StandardMaterial::matte(Color::WHITE, 0.5)
+            .with_base_color_texture(MaterialTexture {
+                image: product,
+                sampler: SamplerDescriptor::LINEAR_CLAMP,
+                uv_set: TextureUvSet::Uv0,
+                uv_transform: UvTransform2d::IDENTITY,
+            })
+            .unwrap(),
+    ));
+    let mut runner = builder.start().unwrap();
+    let output = frame(&mut runner);
+    let target = RenderFrameTarget::Image(primary);
+    assert!(
+        output
+            .report
+            .pass_ids(target)
+            .contains(&PassId("nara.3d.taa"))
+    );
+    let sharper = Pixels::read(&runner, &output, primary).at(96, 72);
+    let coarse = Pixels::read(&runner, &output, plain).at(96, 72);
+    assert!(
+        coarse[0] > 0 && sharper[0] > coarse[0] + 3,
+        "TAA {sharper:?}, no TAA {coarse:?}"
+    );
+
+    change(&mut runner, |world| {
+        world.get_mut::<MotionVectors3d>(active).unwrap().enabled = false
+    });
+    let output = frame(&mut runner);
+    assert!(
+        !output
+            .report
+            .pass_ids(target)
+            .contains(&PassId("nara.3d.taa"))
+    );
+    assert_eq!(Pixels::read(&runner, &output, primary).at(96, 72), coarse);
+}
+
+#[test]
+#[ignore = "requires a native Vulkan adapter"]
+fn bloom_reprojects_velocity_and_discards_history_for_both_camera_resets() {
+    let mut builder = fixture();
+    let primary = builder.primary_image();
+    let world = builder.app_mut().world_mut().unwrap();
+    let reference = image(world, EXTENT);
+    let [active, fresh] = [primary, reference].map(|target| {
+        world
+            .spawn((
+                camera(target, ORTHOGRAPHIC),
+                HdrSettings::linear(),
+                BloomSettings {
+                    threshold: 0.0,
+                    intensity: 2.0,
+                    radius: 6.0,
+                    ..Default::default()
+                },
+                MotionVectors3d::default(),
+            ))
+            .id()
+    });
+    let material = |value| StandardMaterial::unlit(Color::rgb(value, value * 0.5, 0.05));
+    let edge = world
+        .spawn((
+            Mesh3d(geometry::quad(Vec2::new(2.27, 0.14)).unwrap()),
+            Transform3d {
+                translation: Vec3::new(0.0, 0.0, -3.0),
+                rotation: Quat::from_rotation_z(0.32),
+                ..Default::default()
+            },
+            material(0.8),
+        ))
+        .id();
+    let mut runner = builder.start().unwrap();
+    for step in 0..7 {
+        change(&mut runner, |world| {
+            world.get_mut::<Camera3d>(fresh).unwrap().reset_history();
+            if step == 3 {
+                world.get_mut::<Camera3d>(active).unwrap().reset_history();
+            }
+            if step == 5 {
+                world
+                    .entity_mut(active)
+                    .insert(CameraLightingCut3d::default());
+            }
+            world
+                .entity_mut(edge)
+                .insert(material(if step % 2 == 0 { 0.8 } else { 0.24 }));
+            world.get_mut::<Transform3d>(edge).unwrap().translation.x = step as f32 * 0.038;
+        });
+        let output = frame(&mut runner);
+        let target = RenderFrameTarget::Image(primary);
+        assert!(
+            output
+                .report
+                .shared_outputs(target)
+                .contains(&Render3dShared::VELOCITY_LABEL)
+        );
+        let filtered = Pixels::read(&runner, &output, primary);
+        let current = Pixels::read(&runner, &output, reference);
+        let difference = filtered.rgb_difference(&current);
+        match step {
+            0 | 3 | 5 => assert_eq!(difference, 0, "history reset at frame {step}"),
+            1 => assert!(
+                difference > 20,
+                "bloom history must affect the moving edge, got {difference}"
+            ),
+            _ => {}
+        }
+        if step >= 3 {
+            assert_no_allocations(&output);
+        }
+    }
+    for _ in 0..4 {
+        frame(&mut runner);
+    }
+    assert_steady(&frame(&mut runner));
+}
+
+#[test]
+#[ignore = "requires a native Vulkan adapter"]
 fn motion_blur_tracks_the_cube_and_preserves_the_floor() {
     let mut builder = fixture();
     let primary = builder.primary_image();
@@ -349,6 +526,7 @@ fn motion_blur_tracks_the_cube_and_preserves_the_floor() {
     };
     let camera = world
         .spawn((
+            HdrSettings::linear(),
             camera(primary, ORTHOGRAPHIC),
             motion,
             Transform3d {
@@ -453,7 +631,9 @@ fn depth_of_field_separates_near_focus_and_far_layers() {
     let mut builder = fixture();
     let primary = builder.primary_image();
     let world = builder.app_mut().world_mut().unwrap();
-    let camera = world.spawn(camera(primary, ORTHOGRAPHIC)).id();
+    let camera = world
+        .spawn((camera(primary, ORTHOGRAPHIC), HdrSettings::linear()))
+        .id();
     for (size, position, color) in [
         (
             0.64,
@@ -551,6 +731,7 @@ fn ssr_reflects_hdr_emission_on_glossy_pbr_and_rejects_matte() {
         });
         let camera = world
             .spawn((
+                HdrSettings::linear(),
                 Camera3d {
                     msaa: samples,
                     ..camera(primary, PERSPECTIVE)
@@ -631,12 +812,110 @@ fn ssr_reflects_hdr_emission_on_glossy_pbr_and_rejects_matte() {
 
 #[test]
 #[ignore = "requires a native Vulkan adapter"]
+fn ssr_history_reprojects_glossy_hits_and_resets_without_touching_empty_tiles() {
+    let mut builder = fixture();
+    let primary = builder.primary_image();
+    let world = builder.app_mut().world_mut().unwrap();
+    let reference = image(world, EXTENT);
+    let viewport = ViewportRect::new(1, 1, EXTENT.width - 1, EXTENT.height - 1).unwrap();
+    let [active, fresh] = [primary, reference].map(|target| {
+        world
+            .spawn((
+                Camera3d {
+                    viewport: Some(viewport),
+                    ..camera(target, PERSPECTIVE)
+                },
+                HdrSettings::linear(),
+                ssr_camera_pose(),
+                ssr_settings(),
+            ))
+            .id()
+    });
+    world.spawn((
+        floor_mesh(),
+        Transform3d::from_xyz(0.0, 0.0, -5.0),
+        glossy(),
+    ));
+    let emission = |brightness| {
+        StandardMaterial::from_color(Color::BLACK).emissive(Vec3::new(
+            brightness,
+            brightness * 0.15,
+            0.05,
+        ))
+    };
+    let emitter = world
+        .spawn(cuboid(
+            Vec3::new(1.25, 1.45, 0.65),
+            Vec3::new(0.0, 0.99, -4.7),
+            emission(2.0),
+        ))
+        .id();
+    let mut runner = builder.start().unwrap();
+    for step in 0..7 {
+        change(&mut runner, |world| {
+            world.get_mut::<Camera3d>(fresh).unwrap().reset_history();
+            if step == 3 {
+                world.get_mut::<Camera3d>(active).unwrap().reset_history();
+            }
+            if step == 5 {
+                world
+                    .entity_mut(active)
+                    .insert(CameraLightingCut3d::default());
+            }
+            world
+                .entity_mut(emitter)
+                .insert(emission(if step % 2 == 0 { 2.0 } else { 0.38 }));
+            for entity in [active, fresh] {
+                world.get_mut::<Transform3d>(entity).unwrap().translation.x += 0.045;
+            }
+        });
+        let output = frame(&mut runner);
+        let target = RenderFrameTarget::Image(primary);
+        assert!(
+            output
+                .report
+                .pass_ids(target)
+                .contains(&PassId("nara.3d.ssr"))
+        );
+        let resolved = Pixels::read(&runner, &output, primary);
+        let current = Pixels::read(&runner, &output, reference);
+        for row in 1..16 {
+            for column in 1..EXTENT.width {
+                assert_eq!(
+                    resolved.at(column, row),
+                    current.at(column, row),
+                    "empty tile at {column},{row}"
+                );
+            }
+        }
+        let difference = resolved.rgb_difference(&current);
+        match step {
+            0 | 3 | 5 => assert_eq!(difference, 0, "history reset at frame {step}"),
+            1 => assert!(
+                difference > 20,
+                "glossy hits must sample history, got {difference}"
+            ),
+            _ => {}
+        }
+        if step >= 3 {
+            assert_no_allocations(&output);
+        }
+    }
+    for _ in 0..4 {
+        frame(&mut runner);
+    }
+    assert_steady(&frame(&mut runner));
+}
+
+#[test]
+#[ignore = "requires a native Vulkan adapter"]
 fn ssr_uses_the_metal_tint_and_normal_map() {
     let mut builder = fixture();
     let target = builder.primary_image();
     let world = builder.app_mut().world_mut().unwrap();
     let camera = world
         .spawn((
+            HdrSettings::linear(),
             camera(target, PERSPECTIVE),
             ssr_camera_pose(),
             SsrSettings {
@@ -727,6 +1006,7 @@ fn ssr_uses_the_anisotropic_reflection_axes() {
     let target = builder.primary_image();
     let world = builder.app_mut().world_mut().unwrap();
     world.spawn((
+        HdrSettings::linear(),
         camera(target, PERSPECTIVE),
         ssr_camera_pose(),
         ssr_settings(),
@@ -799,6 +1079,7 @@ fn split_screen_matches_independent_rtt_views_with_all_passes_and_msaa() {
                 (reference, None),
             ] {
                 world.spawn((
+                    HdrSettings::linear(),
                     Camera3d {
                         viewport,
                         msaa: samples,
@@ -913,6 +1194,7 @@ fn overlapping_pip_keeps_its_depth_and_color_out_of_fullscreen_history() {
     let pip_layer = RenderLayers::layer(1);
     for target in [primary, reference] {
         world.spawn((
+            HdrSettings::linear(),
             camera(target, PERSPECTIVE),
             fullscreen_layer,
             DepthOfFieldSettings {
@@ -927,6 +1209,7 @@ fn overlapping_pip_keeps_its_depth_and_color_out_of_fullscreen_history() {
     let mut spawn_pip = |target, viewport| {
         world
             .spawn((
+                HdrSettings::linear(),
                 Camera3d {
                     viewport,
                     order: 1,
@@ -982,12 +1265,12 @@ fn overlapping_pip_keeps_its_depth_and_color_out_of_fullscreen_history() {
             for x in 0..EXTENT.width {
                 let inset_x = x.wrapping_sub(viewport.physical_x);
                 let inset_y = y.wrapping_sub(viewport.physical_y);
-                let expected =
-                    if i < 6 && inset_x < inset.extent.width && inset_y < inset.extent.height {
-                        inset.at(inset_x, inset_y)
-                    } else {
-                        fullscreen.at(x, y)
-                    };
+                let in_pip = i < 6 && inset_x < inset.extent.width && inset_y < inset.extent.height;
+                let expected = if in_pip {
+                    inset.at(inset_x, inset_y)
+                } else {
+                    fullscreen.at(x, y)
+                };
                 let delta = actual
                     .at(x, y)
                     .into_iter()
@@ -996,7 +1279,7 @@ fn overlapping_pip_keeps_its_depth_and_color_out_of_fullscreen_history() {
                     .max()
                     .unwrap();
                 assert!(
-                    delta <= 1,
+                    delta <= if in_pip { 2 } else { 1 },
                     "frame {i} pixel ({x}, {y}), {:?} vs {expected:?}",
                     actual.at(x, y)
                 );

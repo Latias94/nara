@@ -2,10 +2,12 @@ use std::sync::Arc;
 
 use nara::{
     ecs::World,
-    render_core::{Extent2d, RenderFramePacket, RenderFrameTarget, ViewDimension, graph::PassId},
+    render_core::{
+        Extent2d, ExtractedView, RenderFramePacket, RenderFrameTarget, ViewDimension, graph::PassId,
+    },
     render_wgpu::{
-        GraphPass, GraphTexture, PooledTextureDescriptor, PostProcessPass, RenderPassContext,
-        WgpuRenderError, begin_color_pass, wgpu,
+        GraphPass, GraphTexture, PooledTextureDescriptor, PostProcessPass, PostProcessViewScope,
+        RenderPassContext, WgpuRenderError, begin_color_pass, wgpu,
     },
     render3d::Render3dShared,
 };
@@ -83,6 +85,14 @@ impl CapturePass {
 }
 
 impl PostProcessPass for CapturePass {
+    fn view_scope(&self, _: &World, frame: &RenderFramePacket) -> PostProcessViewScope {
+        let view = frame
+            .views()
+            .iter()
+            .find(|view| view.dimension() == ViewDimension::ThreeD);
+        PostProcessViewScope::Views(view.map(|view| view.id).into_iter().collect())
+    }
+
     fn required_view_transients(&self) -> &[&'static str] {
         &self.labels
     }
@@ -127,13 +137,8 @@ impl PostProcessPass for CapturePass {
         self.outputs.clear();
     }
 
-    fn prepare(&mut self, world: &World, frame: &RenderFramePacket) {
-        if let Some(som) = &mut self.som
-            && let Some(&view) = frame
-                .views()
-                .iter()
-                .find(|view| view.dimension() == ViewDimension::ThreeD)
-        {
+    fn prepare_view(&mut self, world: &World, _: &RenderFramePacket, view: Option<&ExtractedView>) {
+        if let (Some(som), Some(&view)) = (&mut self.som, view) {
             som.prepare(world, view);
         }
     }

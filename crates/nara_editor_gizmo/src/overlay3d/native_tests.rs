@@ -365,7 +365,7 @@ fn scene_debug_overlays_draw_against_off_and_x4_depth_and_reuse_gpu_storage() {
 fn hdr_grid_has_no_false_horizon_bands_or_nonfinite_pixels() {
     let gpu = gpu();
     let mut world = World::new();
-    world.insert_resource(HdrSettings::default());
+    let camera = world.spawn(HdrSettings::linear()).id();
     let extent = Extent2d::new(144, 112).unwrap();
     let viewport = ViewportRect::new(8, 8, 128, 96).unwrap();
     // The red X axis is behind the camera. The blue Z axis remains visible in the foreground.
@@ -376,6 +376,7 @@ fn hdr_grid_has_no_false_horizon_bands_or_nonfinite_pixels() {
     let clear = Color::rgb(2.0, 0.25, 0.125);
     let (view, input) = scene_input(
         &world,
+        camera,
         extent,
         viewport,
         mapping,
@@ -682,6 +683,7 @@ fn scene(world: &World) -> (ExtractedView, Extent2d, RenderInput) {
     let viewport = ViewportRect::new(8, 8, 128, 96).unwrap();
     let (view, input) = scene_input(
         world,
+        Entity::PLACEHOLDER,
         extent,
         viewport,
         wall_mapping(),
@@ -699,6 +701,7 @@ fn wall_mapping() -> ViewMapping3d {
 
 fn scene_input(
     world: &World,
+    camera_entity: Entity,
     extent: Extent2d,
     viewport: ViewportRect,
     mapping: ViewMapping3d,
@@ -710,7 +713,7 @@ fn scene_input(
         .with_post_process_mode(post_process);
     let view = ExtractedView {
         id: RenderViewId::try_acquire().unwrap(),
-        camera_entity: Entity::PLACEHOLDER,
+        camera_entity,
         target: RenderTarget::Image(image.image()),
         viewport,
         mapping: mapping.into(),

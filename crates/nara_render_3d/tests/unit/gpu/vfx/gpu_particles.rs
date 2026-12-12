@@ -155,9 +155,9 @@ fn gpu_particles_draw_and_bounce_with_off_and_x4_msaa() {
         app.add_plugins((SpatialPlugin, Spatial3dPlugin)).unwrap();
         vfx::install(&mut app).unwrap();
         let world = app.world_mut().unwrap();
-        world.insert_resource(HdrSettings::default());
         let camera = world
             .spawn((
+                HdrSettings::linear(),
                 Camera3d {
                     msaa: samples,
                     ..Default::default()
@@ -167,7 +167,11 @@ fn gpu_particles_draw_and_bounce_with_off_and_x4_msaa() {
             ))
             .id();
         let auxiliary_camera = world
-            .spawn((Camera3d::default(), Transform3d::from_translation(base)))
+            .spawn((
+                HdrSettings::linear(),
+                Camera3d::default(),
+                Transform3d::from_translation(base),
+            ))
             .id();
         let wall = Arc::new(
             MeshAsset::new(
@@ -353,12 +357,12 @@ fn small_cpu_and_gpu_particles_move_and_fade_against_opaque_depth_across_rebases
     app.add_plugins((SpatialPlugin, Spatial3dPlugin)).unwrap();
     vfx::install(&mut app).unwrap();
     let world = app.world_mut().unwrap();
-    world.insert_resource(HdrSettings::default());
     world.resource_mut::<FloatingOriginSettings3d>().enabled = false;
     let base = Vec3::new(4_194_304.0, 0.0, 4_194_304.0);
     let samples = MsaaSamples::Off;
     let camera = world
         .spawn((
+            HdrSettings::linear(),
             Camera3d {
                 msaa: samples,
                 ..Default::default()

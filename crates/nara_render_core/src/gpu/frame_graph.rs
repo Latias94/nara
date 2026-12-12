@@ -11,24 +11,32 @@ use crate::{
 use super::{
     GpuContext, PooledTextureDescriptor, PostProcessStage, RenderInput, RenderPassRegistry,
     RenderTargetView, TextureLease, WgpuImageOutput, WgpuRenderError,
-    post_process::{BloomMode, CompositeDestination, HdrSettings, PostProcessStep, SceneComposite},
+    post_process::{
+        COLOR_GRADING_PASS, CameraPostProcess, FXAA_PASS, PostProcessStep, SceneComposite,
+        VELOCITY_LABEL,
+    },
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum FrameNode {
     Clear(Option<usize>),
+    ClearTransparent,
     View {
         view: usize,
         pipeline: ViewPipelineId,
         step: ViewStepId,
         keys_start: usize,
+        scene: ResourceId,
     },
     ViewOverlay {
         view: usize,
         overlay: usize,
         depth: bool,
     },
-    PostProcess(PostProcessStep),
+    PostProcess {
+        step: PostProcessStep,
+        view: Option<usize>,
+    },
     Effect {
         index: usize,
         view: Option<usize>,
@@ -60,63 +68,68 @@ impl FrameDeclaration {
         gpu: &GpuContext,
         target_format: wgpu::TextureFormat,
         passes: &mut RenderPassRegistry,
-    ) -> Result<(Self, Option<HdrSettings>), WgpuRenderError> {
+    ) -> Result<Self, WgpuRenderError> {
         let packet = frame.packet();
         let target_extent = packet.target().extent();
         let canvas = packet.world_canvas();
         let extent = canvas.map_or(target_extent, |canvas| canvas.extent());
         let candidates = plan_effects(world, packet, extent, gpu, passes);
+        let target_consumers: Vec<_> = candidates
+            .iter()
+            .filter(|effect| effect.view.is_none())
+            .flat_map(|effect| effect.labels.iter().copied())
+            .collect();
         let shared_consumers: Vec<Vec<_>> = (0..packet.views().len())
             .map(|view| {
                 let mut labels: Vec<_> = candidates
                     .iter()
-                    .filter(|effect| {
-                        effect.views.contains(&None) || effect.views.contains(&Some(view))
-                    })
+                    .filter(|effect| effect.applies_to(view))
                     .flat_map(|effect| effect.labels.iter().copied())
                     .collect();
+                if frame.camera_post_process(view).bloom.is_some() {
+                    labels.push(VELOCITY_LABEL);
+                }
                 labels.sort_unstable();
                 labels.dedup();
                 labels
             })
             .collect();
         let needs_hdr = passes.extract_views(world, packet, &shared_consumers);
-        let mut hdr = frame.hdr().or_else(|| {
-            (needs_hdr && packet.post_process_mode() == PostProcessMode::Inherit)
-                .then(HdrSettings::default)
-        });
-        if candidates.iter().any(|effect| effect.labels.is_empty()) {
-            hdr.get_or_insert_with(HdrSettings::default);
-        }
-        let linear_blit = needs_hdr && hdr.is_none();
-        let declare_views = |linear| {
+        let enabled = packet.post_process_mode() == PostProcessMode::Inherit;
+        let wants_composite = frame.has_camera_post_process()
+            || enabled
+                && (needs_hdr
+                    || packet
+                        .views()
+                        .iter()
+                        .any(|view| view.dimension() == crate::ViewDimension::ThreeD));
+        let declare = |linear, candidates: &[EffectCandidate]| {
             declare_views(
                 world,
-                packet,
+                frame,
                 gpu.device(),
                 target_format,
                 linear,
                 passes,
-                (&candidates, &shared_consumers),
+                candidates,
+                &shared_consumers,
+                &target_consumers,
             )
         };
-        let mut views = declare_views(hdr.is_some() || linear_blit)?;
-        let has_effect = |views: &DeclaredViews| {
-            views.has_view_effects
-                || candidates.iter().any(|effect| {
-                    effect.stage != PostProcessStage::AfterView
-                        && effect
-                            .supported_views(&views.shared_transients)
-                            .next()
-                            .is_some()
-                })
-        };
-        if hdr.is_none() && has_effect(&views) {
-            let linear = declare_views(true)?;
-            if has_effect(&linear) {
-                hdr = Some(HdrSettings::default());
-                views = linear;
-            }
+        let mut views = declare(
+            needs_hdr || wants_composite || !candidates.is_empty(),
+            &candidates,
+        )?;
+        let target_effects = candidates
+            .iter()
+            .filter(|effect| effect.view.is_none())
+            .map(|effect| effect.resolve(&views.shared_transients))
+            .collect::<Result<Vec<_>, _>>()?;
+        let has_effects = wants_composite
+            || views.has_scoped_effect
+            || target_effects.iter().any(Option::is_some);
+        if !needs_hdr && !has_effects && !candidates.is_empty() {
+            views = declare(false, &[])?;
         }
         let DeclaredViews {
             mut graph,
@@ -128,30 +141,26 @@ impl FrameDeclaration {
             mut last,
             ..
         } = views;
-        let effects = candidates
-            .iter()
-            .filter(|effect| effect.stage != PostProcessStage::AfterView)
-            .filter_map(|effect| effect.resolve(&shared_transients))
-            .collect::<Result<Vec<_>, _>>()?;
-
-        if hdr.is_some() {
-            let scene_effects = frame.post_process();
-            append_post_process(
-                &mut graph,
-                color,
-                output,
-                extent,
+        if has_effects && color != output {
+            for effect in target_effects.iter().flatten() {
+                let (result, pass) =
+                    append_effect(&mut graph, color, last.as_slice(), effect, None);
+                color = result;
+                last = Some(pass);
+            }
+            last = Some(graph.add_pass(
+                PassId("nara.post.output"),
+                FrameNode::PostProcess {
+                    step: PostProcessStep::Output,
+                    view: None,
+                },
+                &[color],
+                &[output],
                 last.as_slice(),
-                scene_effects
-                    .bloom
-                    .filter(|_| scene_effects.has_bloom())
-                    .map(|bloom| (bloom.mode, bloom.radius)),
-                &effects,
-            );
+            ));
             color = output;
-            last = None;
-        } else if canvas.is_some() || linear_blit {
-            graph.add_pass(
+        } else if !has_effects && (canvas.is_some() || needs_hdr) {
+            last = Some(graph.add_pass(
                 if canvas.is_some() {
                     PassId("nara.canvas")
                 } else {
@@ -161,9 +170,8 @@ impl FrameDeclaration {
                 &[color],
                 &[output],
                 last.as_slice(),
-            );
+            ));
             color = output;
-            last = None;
         }
 
         for (index, id, pass) in passes.screen_overlays() {
@@ -183,16 +191,13 @@ impl FrameDeclaration {
             ));
             color = next;
         }
-        Ok((
-            Self {
-                graph,
-                scene,
-                output,
-                shared_transients,
-                view_keys,
-            },
-            hdr,
-        ))
+        Ok(Self {
+            graph,
+            scene,
+            output,
+            shared_transients,
+            view_keys,
+        })
     }
 
     pub fn compile(self) -> Result<FramePlan, WgpuRenderError> {
@@ -221,18 +226,22 @@ struct DeclaredViews {
     output: ResourceId,
     color: ResourceId,
     last: Option<PassIndex>,
-    has_view_effects: bool,
+    has_scoped_effect: bool,
 }
 
+#[expect(clippy::too_many_arguments)]
 fn declare_views(
     world: &World,
-    packet: &RenderFramePacket,
+    frame: &RenderInput,
     device: &wgpu::Device,
     target_format: wgpu::TextureFormat,
     linear: bool,
     passes: &RenderPassRegistry,
-    (effects, shared_consumers): (&[EffectCandidate], &[Vec<&'static str>]),
+    effects: &[EffectCandidate],
+    shared_consumers: &[Vec<&'static str>],
+    target_consumers: &[&'static str],
 ) -> Result<DeclaredViews, WgpuRenderError> {
+    let packet = frame.packet();
     let canvas = packet.world_canvas();
     let extent = canvas.map_or(packet.target().extent(), |canvas| canvas.extent());
     let scene_format = if linear {
@@ -256,100 +265,151 @@ fn declare_views(
     };
     let mut color = scene;
     let mut last = None;
-    let mut has_view_effects = false;
-    if packet.views().is_empty() {
+    let full_clear = matches!(packet.views(), [view] if !matches!(view.load, ViewLoadOp::Load)
+        && Some(view.viewport) == crate::ViewportRect::from_extent(extent));
+    if packet.views().is_empty() || linear && !full_clear {
         color = graph.next_version(color);
         last = Some(graph.add_pass(
             PassId("nara.clear"),
-            FrameNode::Clear(None),
+            if packet.views().is_empty() {
+                FrameNode::Clear(None)
+            } else {
+                FrameNode::ClearTransparent
+            },
             &[],
             &[color],
             &[],
         ));
     }
     let mut pipeline_view_counts = HashMap::new();
+    let mut has_scoped_effect = false;
     for (index, view) in packet.views().iter().enumerate() {
-        let pipeline = view.pipeline(world);
-        let pipeline_view_index = pipeline_view_counts.entry(pipeline).or_insert(0);
-        let mut view_graph = ViewGraph {
-            graph: &mut graph,
-            shared_transients: &mut shared_transients,
-            shared_consumers: &shared_consumers[index],
-            device,
-            extent,
-            format: scene_format,
-            view: index,
-            pipeline,
-            pipeline_view_index: *pipeline_view_index,
-            keys: &mut view_keys,
-            invalid_bindings: false,
-            color,
-            replaced_scene: false,
-            depth: None,
-            last,
-            has_overlays: passes.view_overlays(view.dimension()).next().is_some(),
-            final_color_reads: Vec::new(),
-        };
-        *pipeline_view_index += 1;
-        if let Some(pass) = passes.view_renderer(pipeline) {
-            pass.plan(&mut view_graph, view)?;
-        } else if pipeline != ViewPipelineId::for_dimension(view.dimension()) {
-            return Err(WgpuRenderError::InvalidTarget(
-                "camera selected an unregistered view pipeline",
-            ));
-        } else if matches!(
-            view.load,
-            ViewLoadOp::Clear(_) | ViewLoadOp::ClearViewport(_)
-        ) {
-            view_graph.clear(matches!(view.load, ViewLoadOp::ClearViewport(_)));
-        }
-        if view_graph.replaced_scene {
-            return Err(WgpuRenderError::InvalidTarget(
-                "view pass replaced scene color with an unrelated resource",
-            ));
-        }
-        for (overlay, id, pass) in passes.view_overlays(view.dimension()) {
-            let scratch = pass.scratch_textures(world, packet, extent, scene_format);
-            view_graph.overlay(overlay, id, &scratch);
-        }
-        for (id, step) in std::mem::take(&mut view_graph.final_color_reads) {
-            view_graph.add_pass(id, step, &[view_graph.scene_color()], &[]);
-        }
-        if view_graph.invalid_bindings {
-            return Err(WgpuRenderError::InvalidTarget(
-                "duplicate texture key in a view pass",
-            ));
-        }
-        color = view_graph.color;
-        last = view_graph.last;
-        for effect in effects.iter().filter(|effect| {
-            effect.stage == PostProcessStage::AfterView && effect.views.contains(&Some(index))
-        }) {
-            let Some(reads) = effect
-                .labels
-                .iter()
-                .map(|label| shared_resource(&shared_transients, label, Some(index)))
-                .collect::<Option<Vec<_>>>()
-            else {
-                continue;
-            };
-            has_view_effects = true;
-            if linear {
-                let effect = effect.resolve_with_reads(vec![Some(index)], reads)?;
-                let (result, composite) = append_effect(
-                    &mut graph,
-                    color,
-                    extent,
+        let settings = frame.camera_post_process(index);
+        let scoped = effects.iter().filter(|effect| effect.view == Some(index));
+        let enabled = packet.post_process_mode() == PostProcessMode::Inherit;
+        let isolated = enabled && linear;
+        let previous = color;
+        let viewport = view.viewport;
+        let replaces_raster = !matches!(view.load, ViewLoadOp::Load)
+            && Some(viewport) == crate::ViewportRect::from_extent(extent);
+        if isolated {
+            if !replaces_raster && matches!(view.load, ViewLoadOp::Clear(_)) {
+                color = graph.next_version(color);
+                last = Some(graph.add_pass(
+                    PassId("nara.view.clear"),
+                    FrameNode::Clear(Some(index)),
+                    &[],
+                    &[color],
                     last.as_slice(),
-                    &effect,
-                    Some(index),
-                );
-                color = result;
-                last = Some(composite);
+                ));
             }
+            let raster = if full_clear {
+                scene
+            } else {
+                graph.transient(
+                    "post.camera",
+                    PooledTextureDescriptor::target(extent, scene_format),
+                )
+            };
+            let seed = !full_clear && !matches!(view.load, ViewLoadOp::Clear(_));
+            if seed {
+                last = Some(graph.add_pass(
+                    PassId("nara.view.layer_clear"),
+                    FrameNode::ClearTransparent,
+                    &[],
+                    &[raster],
+                    last.as_slice(),
+                ));
+            }
+            // Plan against an independent layer. Load still means source-over when the layer
+            // rejoins the display raster, including when camera viewports overlap.
+            let view_graph = declare_one_view(
+                &mut graph,
+                &mut shared_transients,
+                &mut view_keys,
+                &mut pipeline_view_counts,
+                ViewDescription {
+                    world,
+                    packet,
+                    device,
+                    extent,
+                    scene_format,
+                    passes,
+                    index,
+                    view,
+                    shared_consumers: &shared_consumers[index],
+                    target_consumers,
+                    isolated,
+                    color: raster,
+                    last,
+                },
+            )?;
+            let mut chain = PostChain {
+                graph: &mut graph,
+                extent,
+                view: Some(index),
+                color: view_graph.0,
+                last: view_graph.1,
+            };
+            let planned = scoped
+                .map(|effect| effect.resolve(&shared_transients))
+                .collect::<Result<Vec<_>, _>>()?;
+            let planned: Vec<_> = planned.into_iter().flatten().collect();
+            has_scoped_effect |= !planned.is_empty();
+            let direct_output = (replaces_raster && packet.views().len() == 1).then_some(output);
+            chain.camera(
+                settings,
+                &planned,
+                shared_resource(&shared_transients, VELOCITY_LABEL, Some(index)),
+                direct_output,
+            );
+            (color, last) = if replaces_raster {
+                (chain.color, chain.last)
+            } else {
+                let base = if matches!(view.load, ViewLoadOp::Clear(_)) {
+                    color
+                } else {
+                    previous
+                };
+                let merged = chain.graph.next_version(base);
+                let merge = chain.graph.add_pass(
+                    PassId("nara.post.camera_composite"),
+                    FrameNode::PostProcess {
+                        step: PostProcessStep::MergeView {
+                            blend: matches!(view.load, ViewLoadOp::Load),
+                        },
+                        view: Some(index),
+                    },
+                    &[chain.color, base],
+                    &[merged],
+                    chain.last.as_slice(),
+                );
+                (merged, Some(merge))
+            };
+        } else {
+            (color, last) = declare_one_view(
+                &mut graph,
+                &mut shared_transients,
+                &mut view_keys,
+                &mut pipeline_view_counts,
+                ViewDescription {
+                    world,
+                    packet,
+                    device,
+                    extent,
+                    scene_format,
+                    passes,
+                    index,
+                    view,
+                    shared_consumers: &shared_consumers[index],
+                    target_consumers,
+                    isolated,
+                    color,
+                    last,
+                },
+            )?;
         }
     }
-
     Ok(DeclaredViews {
         graph,
         shared_transients,
@@ -358,69 +418,149 @@ fn declare_views(
         output,
         color,
         last,
-        has_view_effects,
+        has_scoped_effect,
     })
+}
+
+struct ViewDescription<'a> {
+    world: &'a World,
+    packet: &'a RenderFramePacket,
+    device: &'a wgpu::Device,
+    extent: Extent2d,
+    scene_format: wgpu::TextureFormat,
+    passes: &'a RenderPassRegistry,
+    index: usize,
+    view: &'a crate::ExtractedView,
+    shared_consumers: &'a [&'static str],
+    target_consumers: &'a [&'static str],
+    isolated: bool,
+    color: ResourceId,
+    last: Option<PassIndex>,
+}
+
+fn declare_one_view(
+    graph: &mut RenderGraph<PooledTextureDescriptor, FrameNode>,
+    shared_transients: &mut Vec<SharedTransient>,
+    view_keys: &mut Vec<GraphResourceKey>,
+    pipeline_view_counts: &mut HashMap<ViewPipelineId, usize>,
+    description: ViewDescription<'_>,
+) -> Result<(ResourceId, Option<PassIndex>), WgpuRenderError> {
+    let ViewDescription {
+        world,
+        packet,
+        device,
+        extent,
+        scene_format,
+        passes,
+        index,
+        view,
+        shared_consumers,
+        target_consumers,
+        isolated,
+        color,
+        last,
+    } = description;
+    let pipeline = view.pipeline(world);
+    let pipeline_view_index = pipeline_view_counts.entry(pipeline).or_insert(0);
+    let mut view_graph = ViewGraph {
+        graph,
+        shared_transients,
+        shared_consumers,
+        target_consumers,
+        isolated,
+        scene: color,
+        device,
+        extent,
+        format: scene_format,
+        view: index,
+        pipeline,
+        pipeline_view_index: *pipeline_view_index,
+        keys: view_keys,
+        invalid_bindings: false,
+        color,
+        replaced_scene: false,
+        depth: None,
+        last,
+        has_overlays: passes.view_overlays(view.dimension()).next().is_some(),
+        final_color_reads: Vec::new(),
+    };
+    *pipeline_view_index += 1;
+    if let Some(pass) = passes.view_renderer(pipeline) {
+        pass.plan(&mut view_graph, view)?;
+    } else if pipeline != ViewPipelineId::for_dimension(view.dimension()) {
+        return Err(WgpuRenderError::InvalidTarget(
+            "camera selected an unregistered view pipeline",
+        ));
+    } else if matches!(
+        view.load,
+        ViewLoadOp::Clear(_) | ViewLoadOp::ClearViewport(_)
+    ) {
+        view_graph.clear(matches!(view.load, ViewLoadOp::ClearViewport(_)));
+    }
+    if view_graph.replaced_scene {
+        return Err(WgpuRenderError::InvalidTarget(
+            "view pass replaced scene color with an unrelated resource",
+        ));
+    }
+    for (overlay, id, pass) in passes.view_overlays(view.dimension()) {
+        let scratch = pass.scratch_textures(world, packet, extent, scene_format);
+        view_graph.overlay(overlay, id, &scratch);
+    }
+    for (id, step) in std::mem::take(&mut view_graph.final_color_reads) {
+        view_graph.add_pass(id, step, &[view_graph.scene_color()], &[]);
+    }
+    if view_graph.invalid_bindings {
+        return Err(WgpuRenderError::InvalidTarget(
+            "duplicate texture key in a view pass",
+        ));
+    }
+    Ok((view_graph.color, view_graph.last))
 }
 
 struct PlannedEffect {
     index: usize,
     id: PassId,
     stage: PostProcessStage,
-    views: Vec<Option<usize>>,
+    output: PooledTextureDescriptor,
     view_reads: Vec<ResourceId>,
     scratch: Vec<PooledTextureDescriptor>,
 }
 
-struct EffectCandidate {
+pub(super) struct EffectCandidate {
     index: usize,
     id: PassId,
     stage: PostProcessStage,
-    views: Vec<Option<usize>>,
-    labels: Vec<&'static str>,
+    output: PooledTextureDescriptor,
+    pub(super) view: Option<usize>,
+    pub(super) labels: Vec<&'static str>,
     scratch: Result<Vec<PooledTextureDescriptor>, WgpuRenderError>,
 }
 
 impl EffectCandidate {
-    fn supported_views<'a>(
-        &'a self,
-        shared: &'a [SharedTransient],
-    ) -> impl Iterator<Item = Option<usize>> + 'a {
-        self.views.iter().copied().filter(|&view| {
-            self.labels
-                .iter()
-                .all(|label| shared_resource(shared, label, view).is_some())
-        })
+    fn applies_to(&self, view: usize) -> bool {
+        self.view.is_none_or(|index| index == view)
     }
 
     fn resolve(
         &self,
         shared: &[SharedTransient],
-    ) -> Option<Result<PlannedEffect, WgpuRenderError>> {
-        let views: Vec<_> = self.supported_views(shared).collect();
-        if views.is_empty() {
-            return None;
-        }
-        let view_reads = self
+    ) -> Result<Option<PlannedEffect>, WgpuRenderError> {
+        let Some(view_reads) = self
             .labels
             .iter()
-            .map(|label| shared_resource(shared, label, None))
-            .collect::<Option<Vec<_>>>()?;
-        Some(self.resolve_with_reads(views, view_reads))
-    }
-
-    fn resolve_with_reads(
-        &self,
-        views: Vec<Option<usize>>,
-        view_reads: Vec<ResourceId>,
-    ) -> Result<PlannedEffect, WgpuRenderError> {
-        Ok(PlannedEffect {
+            .map(|label| shared_resource(shared, label, self.view))
+            .collect()
+        else {
+            return Ok(None);
+        };
+        Ok(Some(PlannedEffect {
             index: self.index,
             id: self.id,
             stage: self.stage,
-            views,
+            output: self.output,
             view_reads,
             scratch: self.scratch.clone()?,
-        })
+        }))
     }
 }
 
@@ -432,14 +572,14 @@ fn shared_resource(
     shared.iter().find_map(|entry| {
         (entry.label == label
             && view.map_or_else(
-                || !entry.writers.is_empty(),
+                || entry.scope.is_none() && !entry.writers.is_empty(),
                 |view| entry.writers.contains(&view),
             ))
         .then_some(entry.resource)
     })
 }
 
-fn plan_effects(
+pub(super) fn plan_effects(
     world: &World,
     packet: &RenderFramePacket,
     extent: Extent2d,
@@ -449,125 +589,198 @@ fn plan_effects(
     if packet.post_process_mode() != PostProcessMode::Inherit {
         return Vec::new();
     }
-    passes
-        .post_processes()
-        .filter_map(|(index, id, stage, pass)| {
-            let scratch = pass.plan_with_gpu(world, packet, extent, gpu).transpose()?;
-            let views: Vec<_> = pass
-                .view_scope(world, packet)
-                .invocations(packet)
-                .filter(|view| stage != PostProcessStage::AfterView || view.is_some())
-                .collect();
-            if views.is_empty() {
-                return None;
+    let sole_view = matches!(packet.views(), [view] if Some(view.viewport) == crate::ViewportRect::from_extent(extent));
+    let output = PooledTextureDescriptor::target(extent, SceneComposite::FORMAT);
+    let mut effects = Vec::new();
+    for (index, id, stage, pass) in passes.post_processes() {
+        let scope = pass.view_scope(world, packet);
+        let per_camera = stage != PostProcessStage::AfterView
+            && matches!(scope, super::PostProcessViewScope::Target)
+            && (sole_view
+                || matches!(
+                    stage,
+                    PostProcessStage::BeforeToneMapping | PostProcessStage::AfterBloom
+                ) && !packet.views().is_empty());
+        let invocations = scope
+            .invocations(packet)
+            .filter(|_| !per_camera)
+            .chain((0..packet.views().len()).filter(|_| per_camera).map(Some));
+        for view in invocations {
+            if stage == PostProcessStage::AfterView && view.is_none() {
+                continue;
             }
-            Some(EffectCandidate {
-                index,
-                id,
-                stage,
-                views,
-                labels: pass.required_view_transients().to_vec(),
-                scratch,
-            })
-        })
-        .collect()
+            let scratch = pass
+                .plan_view_with_gpu(
+                    world,
+                    packet,
+                    output,
+                    gpu,
+                    view.map(|index| &packet.views()[index]),
+                )
+                .transpose();
+            if let Some(scratch) = scratch {
+                effects.push(EffectCandidate {
+                    index,
+                    id,
+                    stage,
+                    output,
+                    view,
+                    labels: pass.required_view_transients().to_vec(),
+                    scratch,
+                });
+            }
+        }
+    }
+    effects.sort_by_key(|effect| effect.stage as u8);
+    effects
 }
 
-fn append_post_process(
-    graph: &mut RenderGraph<PooledTextureDescriptor, FrameNode>,
-    scene: ResourceId,
-    output: ResourceId,
+struct PostChain<'a> {
+    graph: &'a mut RenderGraph<PooledTextureDescriptor, FrameNode>,
     extent: Extent2d,
-    last_view: &[PassIndex],
-    mut bloom: Option<(BloomMode, f32)>,
-    effects: &[PlannedEffect],
-) {
-    let mut scene = append_effects(
-        graph,
-        scene,
-        extent,
-        last_view,
-        effects
-            .iter()
-            .filter(|effect| effect.stage == PostProcessStage::BeforeToneMapping),
-    );
-    let mut after_bloom = effects
-        .iter()
-        .filter(|effect| effect.stage == PostProcessStage::AfterBloom)
-        .peekable();
-    if after_bloom.peek().is_some() {
-        // Keep the fused bloom/tone-map path when no effect needs the intermediate HDR raster.
-        if let Some(bloom) = bloom.take() {
-            scene = SceneComposite::declare_bloom_merge(graph, scene, extent, last_view, bloom);
-        }
-        scene = append_effects(graph, scene, extent, last_view, after_bloom);
-    }
-    let mut after = effects
-        .iter()
-        .filter(|effect| effect.stage == PostProcessStage::AfterToneMapping)
-        .peekable();
-    let (composite, destination) = if after.peek().is_some() {
-        (
-            graph.transient(
-                "post.composite",
-                PooledTextureDescriptor::target(extent, SceneComposite::FORMAT),
-            ),
-            CompositeDestination::Raster,
-        )
-    } else {
-        (output, CompositeDestination::Output)
-    };
-    SceneComposite::declare(
-        graph,
-        scene,
-        composite,
-        extent,
-        last_view,
-        bloom,
-        destination,
-    );
-    if destination == CompositeDestination::Raster {
-        let result = append_effects(graph, composite, extent, &[], after);
-        graph.add_pass(
-            PassId("nara.post.output"),
-            FrameNode::PostProcess(PostProcessStep::Output),
-            &[result],
-            &[output],
-            &[],
+    view: Option<usize>,
+    color: ResourceId,
+    last: Option<PassIndex>,
+}
+
+impl PostChain<'_> {
+    fn append(&mut self, effect: &PlannedEffect) {
+        let (color, pass) = append_effect(
+            self.graph,
+            self.color,
+            self.last.as_slice(),
+            effect,
+            self.view,
         );
+        self.color = color;
+        self.last = Some(pass);
     }
-}
 
-fn append_effects<'a>(
-    graph: &mut RenderGraph<PooledTextureDescriptor, FrameNode>,
-    mut color: ResourceId,
-    extent: Extent2d,
-    mut after: &[PassIndex],
-    effects: impl Iterator<Item = &'a PlannedEffect>,
-) -> ResourceId {
-    for effect in effects {
-        for &view in &effect.views {
-            (color, _) = append_effect(graph, color, extent, after, effect, view);
-            after = &[];
+    fn effects(&mut self, effects: &[PlannedEffect], stages: &[PostProcessStage]) {
+        for effect in effects
+            .iter()
+            .filter(|effect| stages.contains(&effect.stage))
+        {
+            self.append(effect);
         }
     }
-    color
+
+    fn pass(
+        &mut self,
+        id: &'static str,
+        step: PostProcessStep,
+        extra: Option<ResourceId>,
+        output: Option<ResourceId>,
+    ) {
+        let target = output.unwrap_or_else(|| {
+            self.graph.transient(
+                id,
+                PooledTextureDescriptor::target(self.extent, SceneComposite::FORMAT),
+            )
+        });
+        let reads = [self.color, extra.unwrap_or(self.color)];
+        self.last = Some(self.graph.add_pass(
+            PassId(id),
+            FrameNode::PostProcess {
+                step,
+                view: self.view,
+            },
+            &reads[..1 + usize::from(extra.is_some())],
+            &[target],
+            self.last.as_slice(),
+        ));
+        self.color = target;
+    }
+
+    fn camera(
+        &mut self,
+        settings: CameraPostProcess,
+        effects: &[PlannedEffect],
+        velocity: Option<ResourceId>,
+        output: Option<ResourceId>,
+    ) {
+        use PostProcessStage::*;
+        self.effects(effects, &[AfterView, BeforeToneMapping]);
+        let mut bloom = settings.bloom.map(|bloom| {
+            let texture = SceneComposite::declare_bloom(
+                self.graph,
+                self.color,
+                self.extent,
+                self.last.as_slice(),
+                bloom,
+                self.view,
+                velocity,
+            );
+            (bloom.mode, texture)
+        });
+        if effects.iter().any(|effect| effect.stage == AfterBloom) {
+            if let Some((mode, texture)) = bloom.take() {
+                self.pass(
+                    "nara.bloom.composite",
+                    PostProcessStep::MergeBloom(mode),
+                    Some(texture),
+                    None,
+                );
+            }
+            self.effects(effects, &[AfterBloom]);
+        }
+        let (mode, texture) = bloom.unzip();
+        let mut after = effects
+            .iter()
+            .filter(|effect| effect.stage == AfterToneMapping)
+            .peekable();
+        let finish = after.peek().is_none();
+        self.pass(
+            "nara.composite",
+            PostProcessStep::Composite {
+                bloom: mode,
+                finish,
+            },
+            texture,
+            output.filter(|_| finish),
+        );
+        if finish {
+            return;
+        }
+        while after
+            .peek()
+            .is_some_and(|effect| [COLOR_GRADING_PASS, FXAA_PASS].contains(&effect.id))
+        {
+            self.append(after.next().unwrap());
+        }
+        if settings.vignette.is_some() {
+            let direct = after.peek().is_none() && settings.fade.is_none();
+            self.pass(
+                "nara.post.vignette",
+                PostProcessStep::Vignette,
+                None,
+                output.filter(|_| direct),
+            );
+        }
+        for effect in after {
+            self.append(effect);
+        }
+        if settings.fade.is_some() {
+            self.pass("nara.post.fade", PostProcessStep::Fade, None, output);
+        }
+    }
 }
 
 fn append_effect(
     graph: &mut RenderGraph<PooledTextureDescriptor, FrameNode>,
     color: ResourceId,
-    extent: Extent2d,
     after: &[PassIndex],
     effect: &PlannedEffect,
     view: Option<usize>,
 ) -> (ResourceId, PassIndex) {
-    let descriptor = PooledTextureDescriptor::target(extent, SceneComposite::FORMAT);
-    let mut next = graph.transient("post.color", descriptor);
+    let mut next = graph.transient("post.color", effect.output);
     if view.is_some() {
         graph.add_pass(
             PassId("nara.post.scope_seed"),
-            FrameNode::PostProcess(PostProcessStep::Passthrough(None)),
+            FrameNode::PostProcess {
+                step: PostProcessStep::Copy,
+                view: None,
+            },
             &[color],
             &[next],
             after,
@@ -593,19 +806,7 @@ fn append_effect(
         &writes,
         after,
     );
-    if let Some(view) = view {
-        let merged = graph.next_version(color);
-        let composite = graph.add_pass(
-            PassId("nara.post.scope_composite"),
-            FrameNode::PostProcess(PostProcessStep::Passthrough(Some(view))),
-            &[next, color],
-            &[merged],
-            &[],
-        );
-        (merged, composite)
-    } else {
-        (next, pass)
-    }
+    (next, pass)
 }
 
 #[derive(PartialEq, Eq)]
@@ -614,6 +815,7 @@ struct SharedTransient {
     descriptor: PooledTextureDescriptor,
     resource: ResourceId,
     writers: Vec<usize>,
+    scope: Option<usize>,
 }
 
 /// A step within a view pipeline. Independent pipelines can reuse step names.
@@ -670,6 +872,9 @@ pub struct ViewGraph<'a> {
     graph: &'a mut RenderGraph<PooledTextureDescriptor, FrameNode>,
     shared_transients: &'a mut Vec<SharedTransient>,
     shared_consumers: &'a [&'static str],
+    target_consumers: &'a [&'static str],
+    isolated: bool,
+    scene: ResourceId,
     device: &'a wgpu::Device,
     extent: Extent2d,
     format: wgpu::TextureFormat,
@@ -747,11 +952,20 @@ impl ViewGraph<'_> {
         self.shared_consumers.contains(&label)
     }
 
+    fn shared_scope(&self, label: &'static str) -> Option<usize> {
+        (self.isolated
+            && self.shared_consumers.contains(&label)
+            && !self.target_consumers.contains(&label))
+        .then_some(self.view)
+    }
+
     /// Whether a preceding declaration scheduled a writer for the named attachment.
     pub fn has_shared_transient_producer(&self, label: &'static str) -> bool {
-        self.shared_transients
-            .iter()
-            .any(|entry| entry.label == label && !entry.writers.is_empty())
+        self.shared_transients.iter().any(|entry| {
+            entry.label == label
+                && entry.scope == self.shared_scope(label)
+                && !entry.writers.is_empty()
+        })
     }
 
     /// Declares or reuses the attachment with this shared label on the current target.
@@ -768,10 +982,11 @@ impl ViewGraph<'_> {
         descriptor: PooledTextureDescriptor,
     ) -> Result<(GraphTextureHandle, bool), WgpuRenderError> {
         let descriptor = descriptor.normalized();
+        let scope = self.shared_scope(label);
         if let Some(shared) = self
             .shared_transients
             .iter()
-            .find(|shared| shared.label == label)
+            .find(|shared| shared.label == label && shared.scope == scope)
         {
             if shared.descriptor != descriptor {
                 return Err(WgpuRenderError::InvalidTarget(
@@ -792,6 +1007,7 @@ impl ViewGraph<'_> {
             descriptor,
             resource,
             writers: Vec::new(),
+            scope,
         });
         Ok((GraphTextureHandle { resource, key }, true))
     }
@@ -832,6 +1048,7 @@ impl ViewGraph<'_> {
                 pipeline: self.pipeline,
                 step,
                 keys_start,
+                scene: self.scene,
             },
             &reads,
             &writes,
@@ -926,7 +1143,7 @@ impl<'a> GraphBindings<'a> {
         Ok(self.bind(self.plan.declaration.scene)?.target)
     }
 
-    fn bind(self, id: ResourceId) -> Result<GraphTexture<'a>, WgpuRenderError> {
+    pub(super) fn bind(self, id: ResourceId) -> Result<GraphTexture<'a>, WgpuRenderError> {
         if let Some(slot) = self.plan.graph.slot(id) {
             let lease = self.slots.get(slot).ok_or(WgpuRenderError::InvalidTarget(
                 "render graph slot has no texture lease",
@@ -1037,7 +1254,13 @@ impl<'a> GraphPass<'a> {
                     .declaration
                     .shared_transients
                     .iter()
-                    .find(|entry| entry.resource == *resource)
+                    .find(|entry| {
+                        self.bindings
+                            .plan
+                            .declaration
+                            .graph
+                            .same_root(entry.resource, *resource)
+                    })
             })
             .map_or(&[], |entry| entry.writers.as_slice())
     }

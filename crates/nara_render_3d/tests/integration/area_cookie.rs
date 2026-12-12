@@ -75,7 +75,6 @@ impl Fixture {
         let image =
             RenderImagePacket::new(RenderImage2d::allocate_handle().unwrap(), extent).unwrap();
         let mut world = World::new();
-        world.insert_resource(HdrSettings::linear());
         let projection = Projection3d::Orthographic {
             viewport_height: VIEW_HEIGHT,
             near: 0.1,
@@ -83,11 +82,14 @@ impl Fixture {
         };
         let pose = Mat4::from_translation(Vec3::Z * 5.0);
         let camera = world
-            .spawn((Camera3d {
-                projection,
-                msaa: MsaaSamples::Off,
-                ..Default::default()
-            },))
+            .spawn((
+                HdrSettings::linear(),
+                Camera3d {
+                    projection,
+                    msaa: MsaaSamples::Off,
+                    ..Default::default()
+                },
+            ))
             .id();
         let viewport = ViewportRect::from_extent(extent).unwrap();
         let view = ExtractedView {

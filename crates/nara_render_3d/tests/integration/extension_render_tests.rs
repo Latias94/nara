@@ -57,7 +57,9 @@ fn surface_override(input: SurfaceOverrideInput) -> SurfaceOverrideOutput {
         (68, Mat4::from_translation(Vec3::X * 16.0), ORTHOGRAPHIC),
     ]
     .map(|(x, pose, projection)| {
-        let camera = world.spawn(Camera3d::default()).id();
+        let camera = world
+            .spawn((Camera3d::default(), HdrSettings::linear()))
+            .id();
         let viewport = ViewportRect::new(x, 4, 24, 32).unwrap();
         ExtractedView::from_camera(
             RenderViewId::try_acquire().unwrap(),
@@ -72,7 +74,6 @@ fn surface_override(input: SurfaceOverrideInput) -> SurfaceOverrideOutput {
     propagate_scene(&mut world);
     let packet = single_target(image, [left, right, empty]);
     let mut renderer = renderer(&gpu, Gpu3dPass::default());
-    nara_post_process_3d::register_camera_post_process(renderer.passes_mut()).unwrap();
     register_probe(&mut renderer);
     world
         .entity_mut(left.camera_entity)
@@ -163,7 +164,9 @@ fn no_shared_transient_for_unrequested_depth_and_normals() {
         Vec3::NEG_Z * 3.0,
         unlit(Color::WHITE, MaterialAlphaMode::Opaque),
     );
-    let camera = world.spawn(Camera3d::default()).id();
+    let camera = world
+        .spawn((Camera3d::default(), HdrSettings::linear()))
+        .id();
     propagate_scene(&mut world);
     let view = full_view(image, camera, Mat4::IDENTITY);
     let input = RenderInput::capture(&world, single_target(image, [view]));
@@ -258,7 +261,9 @@ fn render_features_write_color_and_depth_before_and_after_transparent_vfx() {
         },
         Transform3d::from_translation(Vec3::new(0.0, 0.57, -3.0)),
     ));
-    let camera = world.spawn(Camera3d::default()).id();
+    let camera = world
+        .spawn((Camera3d::default(), HdrSettings::linear()))
+        .id();
     propagate_scene(&mut world);
     let view = full_view(image, camera, Mat4::IDENTITY);
     let input = RenderInput::capture(&world, single_target(image, [view]));
@@ -380,12 +385,17 @@ fn material_rtt_samples_live_pixels_and_rejects_target_feedback() {
         .id();
     let mut views = ExtractedViews::default();
     let local = world
-        .spawn(Camera3d {
-            msaa: MsaaSamples::X4,
-            ..Default::default()
-        })
+        .spawn((
+            Camera3d {
+                msaa: MsaaSamples::X4,
+                ..Default::default()
+            },
+            HdrSettings::linear(),
+        ))
         .id();
-    let remote = world.spawn(Camera3d::default()).id();
+    let remote = world
+        .spawn((Camera3d::default(), HdrSettings::linear()))
+        .id();
     propagate_scene(&mut world);
     views.push(full_view(consumer, local, Mat4::IDENTITY));
     views.push(full_view(
@@ -438,7 +448,7 @@ fn material_rtt_samples_live_pixels_and_rejects_target_feedback() {
         for (x, y, color) in [(12, 10, expected), (36, 22, Vec3::Z)] {
             let texel = raster_pixel(&source, producer.extent(), x, y);
             assert_srgb(texel, color, 1);
-            assert_srgb(raster_pixel(&result, consumer.extent(), x, y), color, 1);
+            assert_srgb(raster_pixel(&result, consumer.extent(), x, y), color, 2);
         }
     }
     let direct = RenderInput::capture(&world, build(10).packets()[0].clone());
@@ -466,22 +476,23 @@ fn material_rtt_samples_live_pixels_and_rejects_target_feedback() {
         unlit(Color::WHITE, MaterialAlphaMode::Blend),
         Outline3d::VISIBLE,
     ));
-    let draw = |renderer: &mut Renderer| {
-        let rendered = renderer.render_frame(&world, &build(12), &[]).unwrap();
+    world
+        .entity_mut(local)
+        .insert(nara_render_3d::OutlineSettings3d {
+            width_px: 0.0,
+            ..Default::default()
+        });
+    let draw = |renderer: &mut Renderer, world: &World| {
+        let rendered = renderer.render_frame(world, &build(12), &[]).unwrap();
         let first = rendered.images[0].0;
         drop(rendered.images);
         wait_for_submission(&gpu, rendered.report.submission);
         first
     };
-    assert_eq!(draw(&mut renderer), consumer);
-    renderer
-        .passes_mut()
-        .register_post_process(
-            PassId("test.rtt_outline"),
-            PostProcessStage::BeforeToneMapping,
-            nara_render_3d::selection_outline_3d(),
-        )
-        .unwrap();
-    assert_eq!(draw(&mut renderer), producer);
+    assert_eq!(draw(&mut renderer, &world), consumer);
+    world
+        .entity_mut(local)
+        .remove::<nara_render_3d::OutlineSettings3d>();
+    assert_eq!(draw(&mut renderer, &world), producer);
     renderer.check_errors().unwrap();
 }

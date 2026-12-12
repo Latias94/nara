@@ -14,9 +14,9 @@ use super::{
 };
 
 const MAX_IDLE_TEXTURES: usize = 24;
-// A split-screen target and independent render-to-texture views can need separate MSAA
-// surfaces at two extents, including the optional SSR material and environment buffers.
-const MAX_ACTIVE_TEXTURES: usize = 32;
+// Split-screen and independent RTT views can use separate MSAA surfaces at two extents.
+// Keep room for isolated camera layers and their post-processing scratch in the same frame.
+const MAX_ACTIVE_TEXTURES: usize = 40;
 
 /// Cumulative checkout statistics for pooled render targets.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

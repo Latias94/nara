@@ -1,6 +1,7 @@
 struct CameraPost {
     projection: mat4x4f,
     inverse_projection: mat4x4f,
+    view_to_prev_clip: mat4x4f,
     viewport: vec4f,
     bounds: vec4f,
     parameters: vec4f,

@@ -1,37 +1,18 @@
 use std::{collections::HashMap, sync::Arc};
 
 use nara_asset::Handle;
-use nara_ecs::{Resource, World};
+use nara_ecs::World;
 
-use crate::{Color, Extent2d, RenderFramePacket, RenderImage2d, ViewportRect};
+use crate::{
+    Color, Extent2d, ExtractedView, RenderFramePacket, RenderImage2d, RenderViewId, ViewportRect,
+};
 
 use super::{
-    GraphPass, PooledTextureDescriptor, PostProcessPass, PostProcessViewScope, RenderPassContext,
-    SceneComposite, WgpuRenderError,
+    ColorGradingSettings, FxaaSettings, GraphPass, LutDomain, PooledTextureDescriptor,
+    PostProcessPass, PostProcessViewScope, RenderPassContext, SceneComposite, WgpuRenderError,
     pipeline::{BindingCache, FullscreenPipeline, bind_group, binding, buffer_layout},
     scene_effects::{finite_or, unit},
 };
-
-pub(super) type TargetFilter = dyn Fn(&RenderFramePacket) -> bool;
-
-pub(super) fn accepts_target(filter: Option<&TargetFilter>, frame: &RenderFramePacket) -> bool {
-    filter.map_or_else(|| !frame.views().is_empty(), |filter| filter(frame))
-}
-
-macro_rules! target_filter_method {
-    () => {
-        /// Chooses destinations using their logical target and captured views.
-        /// By default the effect runs only on targets with world views.
-        #[must_use]
-        pub fn with_target_filter(
-            mut self,
-            filter: impl Fn(&$crate::RenderFramePacket) -> bool + 'static,
-        ) -> Self {
-            self.filter = Some(Box::new(filter));
-            self
-        }
-    };
-}
 
 macro_rules! view_scope_methods {
     ($description:literal) => {
@@ -49,83 +30,44 @@ macro_rules! view_scope_methods {
     };
 }
 
-pub(super) use {target_filter_method, view_scope_methods};
-
-/// Enables the renderer's stock FXAA pass after tone mapping.
-#[derive(Clone, Copy, Debug, PartialEq, Resource)]
-pub struct FxaaSettings {
-    pub enabled: bool,
-    pub edge_threshold: f32,
-    pub edge_threshold_min: f32,
-    pub max_span_px: f32,
+fn cameras(
+    frame: &RenderFramePacket,
+    active: impl Fn(&ExtractedView) -> bool,
+) -> PostProcessViewScope {
+    PostProcessViewScope::Views(
+        frame
+            .views()
+            .iter()
+            .filter(|view| active(view))
+            .map(|view| view.id)
+            .collect(),
+    )
 }
 
-impl Default for FxaaSettings {
-    fn default() -> Self {
-        Self {
-            enabled: true,
-            edge_threshold: 0.125,
-            edge_threshold_min: 0.0312,
-            max_span_px: 8.0,
-        }
-    }
-}
-
-/// Fast approximate antialiasing over the destination's world raster.
-/// Place this after tone mapping for display-referred edge detection.
 #[derive(Default)]
-pub struct Fxaa {
-    world_settings: bool,
+pub(in crate::gpu) struct Fxaa {
     settings: FxaaSettings,
-    filter: Option<Box<TargetFilter>>,
-    scope: PostProcessViewScope,
     effect: EffectState,
 }
 
-impl Fxaa {
-    pub(in crate::gpu) fn from_world() -> Self {
-        Self {
-            world_settings: true,
-            ..Self::default()
-        }
-    }
-
-    target_filter_method!();
-
-    view_scope_methods!("Restricts filtering to the pixels within each selected world viewport.");
-}
-
 impl PostProcessPass for Fxaa {
-    fn view_scope(&self, _: &World, _: &RenderFramePacket) -> PostProcessViewScope {
-        self.scope.clone()
-    }
-
-    fn plan(
-        &self,
-        world: &World,
-        frame: &RenderFramePacket,
-        _: Extent2d,
-        _: &wgpu::Device,
-    ) -> Result<Option<Vec<PooledTextureDescriptor>>, WgpuRenderError> {
-        Ok((accepts_target(self.filter.as_deref(), frame)
-            && (!self.world_settings
-                || world
-                    .get_resource::<FxaaSettings>()
-                    .is_some_and(|settings| settings.enabled)))
-        .then(Vec::new))
+    fn view_scope(&self, world: &World, frame: &RenderFramePacket) -> PostProcessViewScope {
+        cameras(frame, |view| {
+            world
+                .get::<FxaaSettings>(view.camera_entity)
+                .is_some_and(|settings| settings.enabled)
+        })
     }
 
     fn begin_frame(&mut self) {
         self.effect.begin_frame();
     }
 
-    fn prepare(&mut self, world: &World, _: &RenderFramePacket) {
-        if self.world_settings {
-            self.settings = world
-                .get_resource::<FxaaSettings>()
-                .copied()
-                .unwrap_or_default();
-        }
+    fn prepare_view(&mut self, world: &World, _: &RenderFramePacket, view: Option<&ExtractedView>) {
+        self.settings = view
+            .and_then(|view| world.get::<FxaaSettings>(view.camera_entity))
+            .copied()
+            .unwrap_or_default();
     }
 
     fn record(
@@ -147,8 +89,7 @@ impl PostProcessPass for Fxaa {
                 0.0,
                 0.0,
             ]),
-        );
-        Ok(())
+        )
     }
 
     fn clear_caches(&mut self) {
@@ -156,148 +97,11 @@ impl PostProcessPass for Fxaa {
     }
 }
 
-/// Transfer function of the LUT coordinates and texel values.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum LutDomain {
-    /// Interpolates sRGB-encoded texels in sRGB, then decodes the result to linear light.
-    #[default]
-    Srgb,
-    /// Interpolates linear texels in linear light.
-    Linear,
-}
-
-/// Validated 3D color lookup table with red varying fastest, then green, then blue.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ColorGradingLut {
-    size: u32,
-    texels: Arc<[[u8; 4]]>,
-    pub domain: LutDomain,
-}
-
-impl ColorGradingLut {
-    pub fn new(size: u32, texels: impl Into<Arc<[[u8; 4]]>>) -> Result<Self, WgpuRenderError> {
-        let texels = texels.into();
-        if size < 2 || (size as usize).checked_pow(3) != Some(texels.len()) {
-            return Err(WgpuRenderError::InvalidTarget(
-                "invalid color grading LUT cube",
-            ));
-        }
-        Ok(Self {
-            size,
-            texels,
-            domain: LutDomain::Srgb,
-        })
-    }
-}
-
-/// Optional display-linear grading after tone mapping. Neutral values leave the color unchanged.
-#[derive(Clone, Debug, PartialEq, Resource)]
-pub struct ColorGradingSettings {
-    pub enabled: bool,
-    /// Exposure offset in stops.
-    pub exposure: f32,
-    pub contrast: f32,
-    pub saturation: f32,
-    /// Warmth in `-1..=1`, from cool to warm.
-    pub temperature: f32,
-    /// Tint in `-1..=1`, from green to magenta.
-    pub tint: f32,
-    pub lut: Option<ColorGradingLut>,
-}
-
-impl Default for ColorGradingSettings {
-    fn default() -> Self {
-        Self {
-            enabled: true,
-            exposure: 0.0,
-            contrast: 1.0,
-            saturation: 1.0,
-            temperature: 0.0,
-            tint: 0.0,
-            lut: None,
-        }
-    }
-}
-
-/// Trilinear color grading over an RGB cube in the range from zero to one.
-/// The LUT remaps straight RGB and preserves the source's alpha coverage.
-pub struct ColorGrading {
-    world_settings: bool,
+#[derive(Default)]
+pub(in crate::gpu) struct ColorGrading {
     settings: ColorGradingSettings,
-    lut: Option<GradingLut>,
-    filter: Option<Box<TargetFilter>>,
-    scope: PostProcessViewScope,
+    luts: HashMap<Option<RenderViewId>, (GradingLut, u64)>,
     effect: EffectState,
-}
-
-impl ColorGrading {
-    /// Takes `size³` sRGB RGBA8 texels with red varying fastest, then green, then blue.
-    /// Only the RGB channels of each texel participate in the grade.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the side length is less than two or the texel count differs from
-    /// `size³`. Planning also checks the device's 3D texture size limit.
-    pub fn new(size: u32, texels: impl Into<Box<[[u8; 4]]>>) -> Result<Self, WgpuRenderError> {
-        let texels: Box<[[u8; 4]]> = texels.into();
-        let lut = ColorGradingLut::new(size, texels)?;
-        Ok(Self::from_settings(ColorGradingSettings {
-            lut: Some(lut),
-            ..Default::default()
-        }))
-    }
-
-    fn from_settings(settings: ColorGradingSettings) -> Self {
-        Self {
-            world_settings: false,
-            settings,
-            lut: None,
-            filter: None,
-            scope: PostProcessViewScope::Target,
-            effect: EffectState::default(),
-        }
-    }
-
-    pub(in crate::gpu) fn from_world() -> Self {
-        Self {
-            world_settings: true,
-            ..Self::from_settings(ColorGradingSettings::default())
-        }
-    }
-
-    #[must_use]
-    pub fn with_domain(mut self, domain: LutDomain) -> Self {
-        self.set_domain(domain);
-        self
-    }
-
-    pub fn set_domain(&mut self, domain: LutDomain) {
-        if let Some(lut) = &mut self.settings.lut {
-            lut.domain = domain;
-        }
-    }
-
-    target_filter_method!();
-
-    view_scope_methods!("Restricts the output to selected world viewports.");
-
-    /// Replaces the LUT, reusing its GPU texture whenever the cube size is unchanged.
-    /// Returns an error for the same invalid dimensions as [`Self::new`].
-    pub fn set_lut(
-        &mut self,
-        size: u32,
-        texels: impl Into<Box<[[u8; 4]]>>,
-    ) -> Result<(), WgpuRenderError> {
-        let texels: Box<[[u8; 4]]> = texels.into();
-        let mut lut = ColorGradingLut::new(size, texels)?;
-        lut.domain = self
-            .settings
-            .lut
-            .as_ref()
-            .map_or(LutDomain::default(), |previous| previous.domain);
-        self.settings.lut = Some(lut);
-        Ok(())
-    }
 }
 
 struct GradingLut {
@@ -357,33 +161,26 @@ impl GradingLut {
 }
 
 impl PostProcessPass for ColorGrading {
-    fn view_scope(&self, _: &World, _: &RenderFramePacket) -> PostProcessViewScope {
-        self.scope.clone()
+    fn view_scope(&self, world: &World, frame: &RenderFramePacket) -> PostProcessViewScope {
+        cameras(frame, |view| {
+            world
+                .get::<ColorGradingSettings>(view.camera_entity)
+                .is_some_and(|settings| settings.enabled)
+        })
     }
 
-    fn plan(
+    fn plan_view_with_gpu(
         &self,
         world: &World,
-        frame: &RenderFramePacket,
-        _: Extent2d,
-        device: &wgpu::Device,
+        _: &RenderFramePacket,
+        _: PooledTextureDescriptor,
+        gpu: &super::GpuContext,
+        view: Option<&ExtractedView>,
     ) -> Result<Option<Vec<PooledTextureDescriptor>>, WgpuRenderError> {
-        if !accepts_target(self.filter.as_deref(), frame) {
-            return Ok(None);
-        }
-        let settings = if self.world_settings {
-            world.get_resource::<ColorGradingSettings>()
-        } else {
-            Some(&self.settings)
-        };
-        let Some(settings) = settings.filter(|settings| settings.enabled) else {
-            return Ok(None);
-        };
-        if settings
-            .lut
-            .as_ref()
-            .is_some_and(|lut| lut.size > device.limits().max_texture_dimension_3d)
-        {
+        let lut = view
+            .and_then(|view| world.get::<ColorGradingSettings>(view.camera_entity))
+            .and_then(|settings| settings.lut.as_ref());
+        if lut.is_some_and(|lut| lut.size() > gpu.device().limits().max_texture_dimension_3d) {
             return Err(WgpuRenderError::Capacity("color grading LUT cube"));
         }
         Ok(Some(Vec::new()))
@@ -391,15 +188,15 @@ impl PostProcessPass for ColorGrading {
 
     fn begin_frame(&mut self) {
         self.effect.begin_frame();
+        self.luts
+            .retain(|_, (_, used)| self.effect.frame.saturating_sub(*used) <= 2);
     }
 
-    fn prepare(&mut self, world: &World, _: &RenderFramePacket) {
-        if self.world_settings {
-            self.settings = world
-                .get_resource::<ColorGradingSettings>()
-                .cloned()
-                .unwrap_or_default();
-        }
+    fn prepare_view(&mut self, world: &World, _: &RenderFramePacket, view: Option<&ExtractedView>) {
+        self.settings = view
+            .and_then(|view| world.get::<ColorGradingSettings>(view.camera_entity))
+            .cloned()
+            .unwrap_or_default();
     }
 
     fn record(
@@ -409,19 +206,18 @@ impl PostProcessPass for ColorGrading {
     ) -> Result<(), WgpuRenderError> {
         let source = stock_source(context, pass)?;
         let configured_lut = self.settings.lut.as_ref();
-        let size = configured_lut.map_or(1, |lut| lut.size);
-        if self
-            .lut
-            .as_ref()
-            .is_some_and(|lut| &lut.device != context.device || lut.view.texture().width() != size)
-        {
-            self.lut = None;
+        let extent = configured_lut.map_or(1, |lut| lut.size());
+        let key = configured_lut.and_then(|_| context.active_view_id());
+        let (lut, used) = self
+            .luts
+            .entry(key)
+            .or_insert_with(|| (GradingLut::new(context, extent), self.effect.frame));
+        if &lut.device != context.device || lut.view.texture().width() != extent {
+            *lut = GradingLut::new(context, extent);
         }
-        let lut = self
-            .lut
-            .get_or_insert_with(|| GradingLut::new(context, size));
+        *used = self.effect.frame;
         if let Some(configured) = configured_lut {
-            lut.upload(context, &configured.texels);
+            lut.upload(context, configured.texels());
         }
         let settings = &self.settings;
         self.effect.record(
@@ -440,109 +236,12 @@ impl PostProcessPass for ColorGrading {
                     f32::from(configured_lut.is_some()),
                 ],
             },
-        );
-        Ok(())
+        )
     }
 
     fn clear_caches(&mut self) {
         self.effect = EffectState::default();
-        self.lut = None;
-    }
-}
-
-/// Radially darkens the world raster without changing alpha.
-pub struct Vignette {
-    intensity: f32,
-    smoothness: f32,
-    roundness: f32,
-    filter: Option<Box<TargetFilter>>,
-    scope: PostProcessViewScope,
-    effect: EffectState,
-}
-
-impl Vignette {
-    /// Intensity controls edge darkening and smoothness controls the transition width.
-    /// Both values are clamped to the range from zero to one. Zero intensity skips the pass.
-    #[must_use]
-    pub fn new(intensity: f32, smoothness: f32) -> Self {
-        Self {
-            intensity: unit(intensity),
-            smoothness: unit(smoothness),
-            roundness: 0.0,
-            filter: None,
-            scope: PostProcessViewScope::Target,
-            effect: EffectState::default(),
-        }
-    }
-
-    target_filter_method!();
-
-    view_scope_methods!("Centers and fits the vignette within each selected world viewport.");
-
-    /// Interpolates between a vignette fitted to the effect region and a circle in raster pixels.
-    #[must_use]
-    pub fn with_roundness(mut self, roundness: f32) -> Self {
-        self.set_roundness(roundness);
-        self
-    }
-
-    pub fn set_intensity(&mut self, intensity: f32) {
-        self.intensity = unit(intensity);
-    }
-
-    pub fn set_smoothness(&mut self, smoothness: f32) {
-        self.smoothness = unit(smoothness);
-    }
-
-    pub fn set_roundness(&mut self, roundness: f32) {
-        self.roundness = unit(roundness);
-    }
-}
-
-impl PostProcessPass for Vignette {
-    fn view_scope(&self, _: &World, _: &RenderFramePacket) -> PostProcessViewScope {
-        self.scope.clone()
-    }
-
-    fn plan(
-        &self,
-        _: &World,
-        frame: &RenderFramePacket,
-        _: Extent2d,
-        _: &wgpu::Device,
-    ) -> Result<Option<Vec<PooledTextureDescriptor>>, WgpuRenderError> {
-        Ok((self.intensity > 0.0 && accepts_target(self.filter.as_deref(), frame)).then(Vec::new))
-    }
-
-    fn begin_frame(&mut self) {
-        self.effect.begin_frame();
-    }
-
-    fn record(
-        &mut self,
-        context: &mut RenderPassContext<'_>,
-        pass: GraphPass<'_>,
-    ) -> Result<(), WgpuRenderError> {
-        let source = stock_source(context, pass)?;
-        self.effect.record(
-            context,
-            source,
-            Effect::Vignette([
-                self.intensity,
-                self.smoothness,
-                self.roundness,
-                0.0,
-                0.0,
-                0.0,
-                0.0,
-                0.0,
-            ]),
-        );
-        Ok(())
-    }
-
-    fn clear_caches(&mut self) {
-        self.effect = EffectState::default();
+        self.luts.clear();
     }
 }
 
@@ -552,7 +251,7 @@ enum MaskSource {
     External(Box<MaskProvider>),
     FrameImage(Handle<RenderImage2d>),
     View([&'static str; 1]),
-    ColoredView([&'static str; 1], fn(&World) -> f32),
+    ColoredView([&'static str; 1], fn(&World, &ExtractedView) -> f32),
 }
 
 /// Composites a premultiplied outline along Sobel edges in a supplied selection mask.
@@ -595,10 +294,13 @@ impl SelectionOutline {
         Self::with_source(color, MaskSource::View([label]))
     }
 
-    /// Composites outlines from a premultiplied color mask, sampling the width from the world.
+    /// Composites outlines from a premultiplied color mask, sampling the width from each camera.
     /// A nonpositive width disables the effect.
     #[must_use]
-    pub fn from_colored_view_mask(label: &'static str, width: fn(&World) -> f32) -> Self {
+    pub fn from_colored_view_mask(
+        label: &'static str,
+        width: fn(&World, &ExtractedView) -> f32,
+    ) -> Self {
         Self::with_source(Color::WHITE, MaskSource::ColoredView([label], width))
     }
 
@@ -627,7 +329,18 @@ impl SelectionOutline {
 }
 
 impl PostProcessPass for SelectionOutline {
-    fn view_scope(&self, _: &World, _: &RenderFramePacket) -> PostProcessViewScope {
+    fn view_scope(&self, world: &World, frame: &RenderFramePacket) -> PostProcessViewScope {
+        if let MaskSource::ColoredView(_, width) = self.source {
+            return cameras(frame, |view| {
+                let selected = match &self.scope {
+                    PostProcessViewScope::Target => true,
+                    PostProcessViewScope::Views(ids) => ids.contains(&view.id),
+                };
+                selected
+                    && view.dimension() == crate::ViewDimension::ThreeD
+                    && finite_or(width(world, view), 1.0) > 0.0
+            });
+        }
         self.scope.clone()
     }
 
@@ -647,7 +360,7 @@ impl PostProcessPass for SelectionOutline {
         device: &wgpu::Device,
     ) -> Result<Option<Vec<PooledTextureDescriptor>>, WgpuRenderError> {
         let enabled = match self.source {
-            MaskSource::ColoredView(_, width) => finite_or(width(world), 1.0) > 0.0,
+            MaskSource::ColoredView(..) => true,
             _ => self.color[3] > 0.0,
         };
         if !enabled {
@@ -679,12 +392,19 @@ impl PostProcessPass for SelectionOutline {
         self.effect.begin_frame();
     }
 
-    fn prepare(&mut self, world: &World, frame: &RenderFramePacket) {
+    fn prepare_view(
+        &mut self,
+        world: &World,
+        frame: &RenderFramePacket,
+        view: Option<&ExtractedView>,
+    ) {
         if let MaskSource::External(mask) = &self.source {
             self.mask = mask(world, frame);
         }
-        if let MaskSource::ColoredView(_, width) = self.source {
-            self.width_px = finite_or(width(world), 1.0).clamp(1.0, 8.0);
+        if let MaskSource::ColoredView(_, width) = self.source
+            && let Some(view) = view
+        {
+            self.width_px = finite_or(width(world, view), 1.0).clamp(1.0, 8.0);
         }
     }
 
@@ -739,8 +459,7 @@ impl PostProcessPass for SelectionOutline {
                 ],
                 viewports: viewports.as_ref(),
             },
-        );
-        Ok(())
+        )
     }
 
     fn clear_caches(&mut self) {
@@ -831,7 +550,6 @@ enum Effect<'a> {
         lut: &'a wgpu::TextureView,
         parameters: [f32; 8],
     },
-    Vignette([f32; 8]),
     SelectionOutline {
         mask: &'a wgpu::TextureView,
         parameters: [f32; 8],
@@ -844,7 +562,6 @@ impl Effect<'_> {
         match self {
             Self::Fxaa(_) => ("nara_fxaa", "fs_fxaa"),
             Self::ColorGrading { .. } => ("nara_color_grading", "fs_color_grading"),
-            Self::Vignette(_) => ("nara_vignette", "fs_vignette"),
             Self::SelectionOutline {
                 viewports: Some(_), ..
             } => ("nara_selection_outline_views", "fs_selection_outline_views"),
@@ -863,7 +580,6 @@ impl Effect<'_> {
     fn parameters(&self) -> &[f32; 8] {
         match self {
             Self::Fxaa(parameters)
-            | Self::Vignette(parameters)
             | Self::ColorGrading { parameters, .. }
             | Self::SelectionOutline { parameters, .. } => parameters,
         }
@@ -925,7 +641,7 @@ impl EffectState {
         context: &mut RenderPassContext<'_>,
         source: &wgpu::TextureView,
         effect: Effect<'_>,
-    ) {
+    ) -> Result<(), WgpuRenderError> {
         let device = context.device;
         if self.uses_another_device(device) {
             self.native = None;
@@ -933,12 +649,11 @@ impl EffectState {
         let native = self
             .native
             .get_or_insert_with(|| EffectGpu::new(device, &effect));
-        {
-            let uniform = native
-                .uniform
-                .get_or_insert_with(|| EffectUniform::new(context));
-            uniform.upload(context, *effect.parameters());
-        }
+        let uniform = context.upload_buffer(
+            "nara_post_effect_parameters",
+            wgpu::BufferUsages::UNIFORM,
+            bytemuck::bytes_of(effect.parameters()),
+        )?;
         let viewport_uniform = if effect.uses_viewport() {
             let extent = context.target.extent;
             let bounds = context
@@ -967,6 +682,7 @@ impl EffectState {
         let extra = effect.extra();
         let key = EffectBinding {
             source: source.clone(),
+            uniform: uniform.clone(),
             extra: extra.map(|(_, view)| view.clone()),
             viewports: effect.viewports().cloned(),
             viewport_uniform: viewport_uniform.cloned(),
@@ -979,9 +695,7 @@ impl EffectState {
             if let Some(sampler) = &native.sampler {
                 entries.push(binding(1, Sampler(sampler)));
             }
-            if let Some(uniform) = &native.uniform {
-                entries.push(binding(2, uniform.buffer.as_entire_binding()));
-            }
+            entries.push(binding(2, uniform.as_entire_binding()));
             if let Some((layout, texture)) = extra {
                 entries.push(binding(layout.binding, TextureView(texture)));
             }
@@ -1005,48 +719,23 @@ impl EffectState {
         native.pipeline.draw(&mut pass, &[group]);
         drop(pass);
         context.record_draw_calls(1);
+        Ok(())
     }
 }
 
 #[derive(Clone, Eq, Hash, PartialEq)]
 struct EffectBinding {
     source: wgpu::TextureView,
+    uniform: wgpu::Buffer,
     extra: Option<wgpu::TextureView>,
     viewports: Option<OutlineViewports>,
     viewport_uniform: Option<wgpu::Buffer>,
-}
-
-struct EffectUniform {
-    buffer: wgpu::Buffer,
-    uploaded: Option<[f32; 8]>,
-}
-
-impl EffectUniform {
-    fn new(context: &mut RenderPassContext<'_>) -> Self {
-        Self {
-            buffer: context.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("nara_post_effect_parameters"),
-                size: 32,
-                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            }),
-            uploaded: None,
-        }
-    }
-
-    fn upload(&mut self, context: &mut RenderPassContext<'_>, data: [f32; 8]) {
-        if self.uploaded != Some(data) {
-            context.write_buffer(&self.buffer, 0, bytemuck::bytes_of(&data));
-            self.uploaded = Some(data);
-        }
-    }
 }
 
 struct EffectGpu {
     device: wgpu::Device,
     layout: wgpu::BindGroupLayout,
     sampler: Option<wgpu::Sampler>,
-    uniform: Option<EffectUniform>,
     viewport_uniforms: BindingCache<[u32; 4], wgpu::Buffer>,
     pipeline: FullscreenPipeline,
     bindings: BindingCache<EffectBinding, wgpu::BindGroup>,
@@ -1094,7 +783,6 @@ impl EffectGpu {
             device: device.clone(),
             layout,
             sampler,
-            uniform: None,
             viewport_uniforms: BindingCache(HashMap::new()),
             pipeline: FullscreenPipeline::new(
                 device,

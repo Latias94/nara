@@ -13,7 +13,7 @@ use nara::{
     core::{Affine3A, Vec4},
     ecs::{DetectChangesMut, IntoScheduleConfigs, Without},
     prelude::*,
-    render_wgpu::{BloomSettings, PostProcessSettings, post_process::BloomMode},
+    render_wgpu::{BloomSettings, post_process::BloomMode},
     render3d::{geometry, vfx::VfxSimulationSet},
     world3d::{
         FoliageField3d, Heightfield3dAsset, HeightfieldError, InteractorShape3d,
@@ -215,15 +215,6 @@ pub fn setup(
         cascade_resolution: 2048,
         softness: 1.35,
         ..Default::default()
-    })?
-    .insert_resource(PostProcessSettings {
-        bloom: Some(BloomSettings {
-            mode: BloomMode::MipChain,
-            threshold: 1.5,
-            intensity: 0.14,
-            radius: 6.0,
-        }),
-        ..Default::default()
     })?;
 
     let world = app.world_mut()?;
@@ -376,6 +367,12 @@ fn spawn_atmosphere(
                 ..Default::default()
             },
             TAA,
+            BloomSettings {
+                mode: BloomMode::MipChain,
+                threshold: 1.5,
+                intensity: 0.14,
+                radius: 6.0,
+            },
             DayNightCycle3d {
                 time_of_day_hours: preset.hour(),
                 paused: !interactive,

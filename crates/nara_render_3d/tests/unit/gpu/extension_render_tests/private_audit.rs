@@ -19,7 +19,9 @@ fn blended_rtt_color_and_bindings_survive_reuse_resize_and_eviction() {
     world
         .entity_mut(screen)
         .insert(BaseColorRenderImage(producer.image()));
-    let camera = world.spawn(Camera3d::default()).id();
+    let camera = world
+        .spawn((Camera3d::default(), HdrSettings::linear()))
+        .id();
     let source_camera = world.spawn(Camera3d::default()).id();
     propagate_scene(&mut world);
     let consumer_view = full_view(consumer, camera, Mat4::IDENTITY);
