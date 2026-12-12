@@ -132,7 +132,7 @@ impl RuntimeTimeContinuation {
         let fixed = world
             .get_resource::<FixedTime>()
             .ok_or(RuntimeTimeContinuationRejection::MissingTimeResources)?;
-        if fixed.frame_active {
+        if fixed.active_frame.is_some() {
             return Err(RuntimeTimeContinuationRejection::FrameActive);
         }
         Self::from_clocks(settings, fixed)
@@ -145,7 +145,7 @@ impl RuntimeTimeContinuation {
         let fixed = world
             .get_resource::<FixedTime>()
             .ok_or(RuntimeTimeContinuationRejection::MissingTimeResources)?;
-        if fixed.frame_active {
+        if fixed.active_frame.is_some() {
             return Err(RuntimeTimeContinuationRejection::FrameActive);
         }
         if !self.matches_policy(settings, fixed) {

@@ -158,22 +158,43 @@ impl ReplayLog {
 }
 
 fn time_difference(expected: &RecordedTick, actual: &RecordedTick) -> Option<ReplayDivergence> {
-    let kind = if expected.tick != actual.tick {
-        ReplayDivergenceKind::Tick
+    let (kind, detail) = if expected.tick != actual.tick {
+        (ReplayDivergenceKind::Tick, None)
     } else if expected.delta != actual.delta {
-        ReplayDivergenceKind::Delta
+        (ReplayDivergenceKind::Delta, None)
     } else if expected.same_frame_continuation != actual.same_frame_continuation {
-        let mut difference =
-            ReplayDivergence::at(ReplayDivergenceKind::Delta, Some(expected), Some(actual));
-        difference.detail = Some(ReplayDivergenceDetail::FrameGrouping {
-            expected_continuation: expected.same_frame_continuation,
-            actual_continuation: actual.same_frame_continuation,
-        });
-        return Some(difference);
+        (
+            ReplayDivergenceKind::Delta,
+            Some(ReplayDivergenceDetail::FrameGrouping {
+                expected_continuation: expected.same_frame_continuation,
+                actual_continuation: actual.same_frame_continuation,
+            }),
+        )
     } else {
-        return None;
+        let first = &expected.preceding_empty_frames;
+        let second = &actual.preceding_empty_frames;
+        let index = first
+            .iter()
+            .zip(second)
+            .position(|(a, b)| a != b)
+            .unwrap_or(first.len().min(second.len()));
+        if index == first.len() && index == second.len() {
+            return None;
+        }
+        (
+            ReplayDivergenceKind::Delta,
+            Some(ReplayDivergenceDetail::EmptyFrames {
+                index,
+                expected_count: first.len(),
+                actual_count: second.len(),
+                expected: first.get(index).copied(),
+                actual: second.get(index).copied(),
+            }),
+        )
     };
-    Some(ReplayDivergence::at(kind, Some(expected), Some(actual)))
+    let mut difference = ReplayDivergence::at(kind, Some(expected), Some(actual));
+    difference.detail = detail;
+    Some(difference)
 }
 
 pub(super) fn bit_exact_difference(

@@ -1,6 +1,6 @@
 use super::{
-    FixedInputReplay, Mode, RecordedTick, ReplayCausalEvent, ReplayError, ReplayLog,
-    ReplayMetadata, ReplayQuantity, ReplayTolerancePolicy, ReplayVerification,
+    FixedInputReplay, Mode, RecordedTick, ReplayCausalEvent, ReplayEmptyFrame, ReplayError,
+    ReplayLog, ReplayMetadata, ReplayQuantity, ReplayTolerancePolicy, ReplayVerification,
     ReplayVerificationTier, comparison::compare_quantity,
 };
 
@@ -90,6 +90,13 @@ pub enum ReplayDivergenceDetail {
     FrameGrouping {
         expected_continuation: bool,
         actual_continuation: bool,
+    },
+    EmptyFrames {
+        index: usize,
+        expected_count: usize,
+        actual_count: usize,
+        expected: Option<ReplayEmptyFrame>,
+        actual: Option<ReplayEmptyFrame>,
     },
     CausalEvent {
         expected_index: Option<u32>,

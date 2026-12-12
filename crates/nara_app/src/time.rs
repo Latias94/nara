@@ -136,6 +136,17 @@ pub enum TimeSettingsError {
 pub enum FixedTimeError {
     #[error("an explicit fixed step must advance by a non-zero duration")]
     ZeroStep,
+    #[error("fixed frame resume requires a checkpoint from an in-progress elapsed frame")]
+    NoActiveElapsedFrame,
+    #[error(
+        "fixed frame resume requested {steps} ticks at {step:?}, with {available} ticks at {timestep:?} available"
+    )]
+    InvalidFrameResume {
+        steps: u32,
+        step: Duration,
+        available: u32,
+        timestep: Duration,
+    },
     #[error(
         "fixed catch-up would queue {pending_steps} ticks, exceeding per-frame work {max_steps_per_frame} plus debt limit {max_debt_steps}"
     )]
@@ -294,6 +305,12 @@ pub enum FixedCatchUpPolicy {
     PreserveDebt,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FixedFrame {
+    Elapsed,
+    Exact,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Resource)]
 pub struct FixedTime {
     timestep: Duration,
@@ -308,7 +325,7 @@ pub struct FixedTime {
     steps_this_frame: u32,
     capped_this_frame: bool,
     discarded_this_frame: Duration,
-    frame_active: bool,
+    active_frame: Option<FixedFrame>,
 }
 
 impl Default for FixedTime {
@@ -326,7 +343,7 @@ impl Default for FixedTime {
             steps_this_frame: 0,
             capped_this_frame: false,
             discarded_this_frame: Duration::ZERO,
-            frame_active: false,
+            active_frame: None,
         }
     }
 }
@@ -452,7 +469,7 @@ impl FixedTime {
     }
 
     fn ensure_inactive(&self) -> Result<(), TimeSettingsError> {
-        if self.frame_active {
+        if self.active_frame.is_some() {
             return Err(TimeSettingsError::FixedFrameActive);
         }
         Ok(())
@@ -477,7 +494,7 @@ impl FixedTime {
     }
 
     fn start_frame(&mut self, delta: Duration, enabled: bool) -> Result<u32, FixedTimeError> {
-        self.reset_frame();
+        self.reset_frame(FixedFrame::Elapsed);
         if !enabled {
             return Ok(0);
         }
@@ -505,8 +522,8 @@ impl FixedTime {
         Ok(steps)
     }
 
-    fn reset_frame(&mut self) {
-        self.frame_active = true;
+    fn reset_frame(&mut self, frame: FixedFrame) {
+        self.active_frame = Some(frame);
         self.delta = Duration::ZERO;
         self.steps_this_frame = 0;
         self.capped_this_frame = false;
@@ -534,7 +551,7 @@ impl FixedTime {
                 self.pending = remainder;
             }
         }
-        self.frame_active = false;
+        self.active_frame = None;
     }
 }
 
@@ -566,6 +583,7 @@ pub struct RuntimeFrameStatus {
 pub(crate) enum FrameDrive {
     Elapsed { paused: bool },
     Exact { step: Duration, count: NonZeroU32 },
+    ResumeFixed { step: Duration, count: NonZeroU32 },
     DisplayBoundary { paused: bool },
 }
 
@@ -595,15 +613,18 @@ impl FrameTime {
                 }
                 let steps = count.get();
                 fixed.check_advance(step, steps)?;
-                fixed.reset_frame();
+                fixed.reset_frame(FixedFrame::Exact);
                 (step * steps, steps, false, Some(step))
             }
+            FrameDrive::ResumeFixed { step, count } => {
+                return Self::resume(world, fixed, settings, step, count.get());
+            }
             FrameDrive::DisplayBoundary { paused } => {
-                fixed.reset_frame();
+                fixed.reset_frame(FixedFrame::Elapsed);
                 (Duration::ZERO, 0, paused, None)
             }
             FrameDrive::Elapsed { paused } if paused || settings.paused => {
-                fixed.reset_frame();
+                fixed.reset_frame(FixedFrame::Elapsed);
                 (Duration::ZERO, 0, true, None)
             }
             FrameDrive::Elapsed { .. } => {
@@ -652,6 +673,47 @@ impl FrameTime {
             clamped: exact_step.is_none() && clamped != real_delta,
             paused,
             exact_step,
+        })
+    }
+
+    fn resume(
+        world: &World,
+        fixed: FixedTime,
+        settings: &RuntimeTimeSettings,
+        step: Duration,
+        steps: u32,
+    ) -> Result<Self, TimeFrameError> {
+        if fixed.active_frame != Some(FixedFrame::Elapsed) || fixed.steps_this_frame == 0 {
+            return Err(FixedTimeError::NoActiveElapsedFrame.into());
+        }
+        let remaining_budget = fixed
+            .max_steps_per_frame()
+            .saturating_sub(fixed.steps_this_frame);
+        let available = (fixed.pending.as_nanos() / fixed.timestep.as_nanos())
+            .min(u128::from(remaining_budget)) as u32;
+        if step != fixed.timestep || steps > available {
+            return Err(FixedTimeError::InvalidFrameResume {
+                steps,
+                step,
+                available,
+                timestep: fixed.timestep,
+            }
+            .into());
+        }
+        fixed.check_advance(step, steps)?;
+        let real = *get::<RealTime>(world)?;
+        let virtual_time = *get::<VirtualTime>(world)?;
+        get::<RenderTime>(world)?;
+        get::<RuntimeFrameStatus>(world)?;
+        get::<crate::AppExitRequests>(world)?;
+        Ok(Self {
+            real,
+            virtual_time,
+            fixed,
+            steps,
+            paused: false,
+            clamped: real.delta > settings.max_delta,
+            exact_step: None,
         })
     }
 

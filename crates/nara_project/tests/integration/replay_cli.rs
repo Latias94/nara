@@ -183,6 +183,53 @@ fn compare_distinguishes_time_length_and_provenance() {
 }
 
 #[test]
+fn compare_reports_the_first_empty_display_frame_difference() {
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path();
+    for (expected_frames, actual_frames, expected_frame, actual_frame) in [
+        (json!([]), json!(["active"]), Value::Null, json!("active")),
+        (
+            json!(["active", "paused"]),
+            json!(["paused", "active"]),
+            json!("active"),
+            json!("paused"),
+        ),
+    ] {
+        let mut expected = log();
+        let mut actual = expected.clone();
+        let expected_count = expected_frames.as_array().unwrap().len();
+        let actual_count = actual_frames.as_array().unwrap().len();
+        expected["ticks"][1]["preceding_empty_frames"] = expected_frames;
+        actual["ticks"][1]["preceding_empty_frames"] = actual_frames;
+        write_log(root, "expected.json", &expected);
+        write_log(root, "actual.json", &actual);
+        let report = compare(root, false);
+        assert_eq!(report["status"], "time_mismatch");
+        assert_eq!(report["verified_ticks"], 1);
+        assert_eq!(report["divergence"]["tick"], 2);
+        assert_eq!(
+            report["divergence"]["detail"],
+            json!({
+                "type": "empty_frames",
+                "index": 0,
+                "expected_count": expected_count,
+                "actual_count": actual_count,
+                "expected": expected_frame,
+                "actual": actual_frame,
+            })
+        );
+        assert_eq!(
+            report["diagnostics"][0]["code"],
+            "nara.replay.time_mismatch"
+        );
+        assert_eq!(
+            report["diagnostics"][0]["message"],
+            "Preceding empty display frames differ at tick 2"
+        );
+    }
+}
+
+#[test]
 fn compare_rejects_malformed_and_oversized_logs() {
     let fixture = tempfile::tempdir().unwrap();
     let root = fixture.path();
