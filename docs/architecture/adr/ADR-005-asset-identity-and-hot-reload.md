@@ -18,9 +18,9 @@ the last usable scene when an edit is incomplete or invalid.
   sidecar. Move the source and sidecar together. One canonical table
   (`crates/nara_asset/src/classification.rs`) governs discovery, `ImporterRegistry` lookups,
   direct-source kinds, and Cook raw-authoring guards: longest dot-delimited suffix wins (ignoring
-  ASCII case), explicit registrations win ties, `.po` and `.csv` abort discovery before writing any
-  sidecar unless claimed by an existing `.meta` or registered importer, and bare `.wesl`/`.wgsl`
-  resolve as `nara.shader-lib` companions with ambiguity rejection and exact display-name tracking.
+  ASCII case), explicit registrations win ties, unclaimed `.po` and `.csv` report diagnostics without
+  blocking sidecar generation for other resolvable assets, and bare `.wesl`/`.wgsl` resolve as
+  `nara.shader-lib` companions with ambiguity rejection and exact display-name tracking.
   Existing sidecars retain their IDs and declared importers.
 - `AssetProductRef` pairs a persistent source UUID and product UUID (the primary aliases the source
   UUID). Derive auxiliary UUIDv5 keys from stable intrinsic names or source ordinals. `nara_asset`

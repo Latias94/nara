@@ -63,7 +63,7 @@ pub use events::{
     ButtonTransitionPhase, InputEdge, InputEdgeKind, InputFrame, InputPointerId, InputSeatId,
     InputWindowEvent, InputWindowId, KeyboardContext, MouseButton,
 };
-pub use fixed::FixedInput as FixedActionState;
+pub use fixed::FixedActionState;
 pub use gamepad::{GamepadAxis, GamepadButton, GamepadInput, GamepadInputKind, GamepadLayout};
 pub use keys::KeyCode;
 #[cfg(all(

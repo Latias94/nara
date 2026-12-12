@@ -169,19 +169,19 @@ pub mod prelude {
     pub use crate::debug_draw::{self, DebugDraw2d, DebugDraw3d, DebugDrawPlugin};
     pub use crate::{DefaultPlugins, MinimalPlugins};
     #[cfg(any(feature = "scene-cooked", feature = "render-3d"))]
-    pub use nara_animation::prelude::*;
-    #[cfg(feature = "scene-cooked")]
     pub use nara_animation::timeline::TimelineUpdateSet;
+    #[cfg(any(feature = "scene-cooked", feature = "render-3d"))]
+    pub use nara_animation::{graph::StateTransition as AnimStateTransition, prelude::*};
     pub use nara_app::{
         AddPluginsError, App, AppExit, AppExitRequests, AppRunError, CoreStage,
         CoreStage::{
             Extract as RenderExtract, First, FixedUpdate, Last, PostUpdate, PreUpdate, Update,
         },
-        FixedTime, FixedUpdateSet, NextState, OnEnter, OnExit, Plugin, PluginCategory,
-        PluginDeclaration, PluginError, PluginGroup, PluginId, RealTime, RuntimeInstance,
-        RuntimeState, StartupStage,
+        FixedPreStep, FixedTime, FixedUpdateSet, FrameIntent, FrameIntentSet, NextState, OnEnter,
+        OnExit, Plugin, PluginCategory, PluginDeclaration, PluginError, PluginGroup, PluginId,
+        RealTime, RenderTime, RuntimeInstance, RuntimeState, RuntimeTimeSettings, StartupStage,
         StartupStage::Scene as Startup,
-        State, StateTransition, States, VirtualTime,
+        State, StateTransition, States, VirtualTime, in_state,
     };
     #[cfg(any(
         feature = "runtime-2d",
@@ -199,10 +199,12 @@ pub mod prelude {
     #[cfg(feature = "audio")]
     pub use nara_audio::{builtin_audio_schemas, prelude::*};
     #[cfg(feature = "scene-3d")]
-    pub use nara_core::{Aabb3d, BoundingSphere, Mat4, Quat, Ray3d, spline::Spline3d};
     pub use nara_core::{
-        AssetId, Color, DeterministicRng, InputSeatId, RenderLayerMask, Stopwatch, Timer,
-        TimerMode, Vec2, Vec3, Vec4, spline::Spline2d,
+        Aabb3d, BoundingSphere, IVec3, Mat4, Quat, Ray3d, UVec3, spline::Spline3d,
+    };
+    pub use nara_core::{
+        AssetId, Color, DeterministicRng, IVec2, InputSeatId, RenderLayerMask, Stopwatch, Timer,
+        TimerMode, UVec2, Vec2, Vec3, Vec4, spline::Spline2d,
     };
     pub use nara_ecs::prelude::*;
     #[cfg(feature = "render-3d")]
@@ -211,7 +213,7 @@ pub mod prelude {
     pub use nara_input::prelude::*;
     #[cfg(feature = "replay")]
     pub use nara_input::replay::{
-        FixedInput, FixedInputReplay, FixedInputReplayPlugin, ReplayError, ReplayLog,
+        FixedInputReplay, FixedInputReplayPlugin, ReplayError, ReplayLog,
     };
     #[cfg(any(feature = "nav-2d", feature = "nav-3d"))]
     pub use nara_nav::prelude::*;
@@ -236,13 +238,6 @@ pub mod prelude {
     pub use nara_render_core::material::MaterialParameters;
     #[cfg(any(
         feature = "runtime-2d",
-        feature = "render-3d",
-        feature = "presentation-ui",
-        feature = "render-wgpu"
-    ))]
-    pub use nara_render_core::prelude::*;
-    #[cfg(any(
-        feature = "runtime-2d",
         feature = "presentation-ui",
         feature = "render-wgpu"
     ))]
@@ -250,6 +245,13 @@ pub mod prelude {
         Extent2d, NormalizedViewport, PostProcessMode, RenderImage2d, RenderImagePacket,
         RenderImageTargets, RenderTargetDependency, ViewLoadOp, WorldCanvas, WorldPointer,
     };
+    #[cfg(any(
+        feature = "runtime-2d",
+        feature = "render-3d",
+        feature = "presentation-ui",
+        feature = "render-wgpu"
+    ))]
+    pub use nara_render_core::{ViewportRect, prelude::*};
     #[cfg(any(
         feature = "runtime-2d",
         feature = "render-3d",
@@ -293,6 +295,8 @@ pub mod prelude {
         WorldPartitionCellSource, WorldPartitionGrid, WorldPartitionGridSource,
         WorldPartitionPlugin, WorldPartitionState,
     };
+    #[cfg(feature = "scene-authoring")]
+    pub use nara_scene::{loc::LocaleSettings, table::TableSettings};
     pub use nara_scene::{
         prelude::*,
         spatial::{InheritedVisibility, SpatialSet},
@@ -311,11 +315,15 @@ pub mod prelude {
     pub use nara_ui::UiDebugHudPlugin;
     #[cfg(feature = "runtime-ui")]
     pub use nara_ui::{
-        Ui, UiActionEvent, UiDocument, UiId, UiSafeAreaMode, UiSurfaceMode, WorldUi3d,
-        WorldUiBillboard, WorldUiMount, WorldUiResolution, WorldUiSource, binding::UiBindable,
+        FontFace, Ui, UiActionEvent, UiDocument, UiId, UiSafeAreaMode, UiSurfaceMode, UiValue,
+        WorldUi3d, WorldUiBillboard, WorldUiMount, WorldUiResolution, WorldUiSource,
+        binding::{UiBindable, UiBindingAppExt},
+        parse_blueprint,
     };
     #[cfg(feature = "presentation-ui")]
-    pub use nara_ui::{UiInputSeat, UiInputSeats, UiNavigationRepeatSettings, UiPointerState};
+    pub use nara_ui::{
+        UiInputSeat, UiInputSeats, UiNavigationRepeatSettings, UiPointerState, UiSounds,
+    };
     #[cfg(feature = "runtime-window")]
     pub use nara_window::{
         CursorGrabMode, CursorOptions, FileDropEvent, MonitorInfo, Monitors, PresentMode,

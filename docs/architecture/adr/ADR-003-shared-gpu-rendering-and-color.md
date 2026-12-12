@@ -126,11 +126,12 @@ the stock passes on desktop and WebGPU.
 
 ### Color
 
-Render and composite in linear light. `HdrSettings` selects tone mapping and bloom in either
-dimension. Targets with 3D views default to ACES and multiscale bloom when enabled. Tone-map linear
-`Rgba16Float` intermediates for sRGB presentation and capture. `ColorGrading::new` interpolates
-sRGB cube coordinates and texels as encoded values before decoding the result to linear light.
-Use `LutDomain::Linear` for linear-authored cubes. See [capture verification](ADR-008-agent-tooling-and-verification-contract.md).
+Render and composite in linear light. `HdrSettings` selects tone mapping, while `BloomSettings::mode`
+selects `MipChain` or `Classic` bloom. Targets with 3D views default to AgX tone mapping when
+`HdrSettings` is absent (`HdrSettings::linear()` opts out). Tone-map linear `Rgba16Float`
+intermediates for sRGB presentation and capture. `ColorGrading::new` interpolates sRGB cube coordinates
+and texels as encoded values before decoding the result to linear light. Use `LutDomain::Linear` for
+linear-authored cubes. See [capture verification](ADR-008-agent-tooling-and-verification-contract.md).
 
 ## Consequences & Trade-offs
 

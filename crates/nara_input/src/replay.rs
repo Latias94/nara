@@ -25,7 +25,7 @@ use nara_ecs::{Resource, World};
 #[cfg(test)]
 use crate::{ActionContext, ActionEdge, ActionId, ActionValue, InputSeatId};
 
-pub use crate::fixed::{FixedInput, RecordedActions};
+pub use crate::fixed::{FixedActionState, RecordedActions};
 
 pub use digest::{CanonicalDigest, CanonicalDigestError};
 #[cfg(all(feature = "serde", any(unix, windows)))]

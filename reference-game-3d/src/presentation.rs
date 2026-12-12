@@ -4,9 +4,7 @@ use nara::{
     core::camera::rh::view::look_to_mat4,
     ecs::{bevy_ecs::schedule::common_conditions::on_message, schedule::IntoScheduleConfigs},
     prelude::*,
-    render_wgpu::post_process::{
-        BloomMode, BloomSettings, HdrSettings, PostProcessSettings, ToneMapping,
-    },
+    render_wgpu::post_process::{BloomMode, BloomSettings, HdrSettings, PostProcessSettings},
     render3d::{Fog3d, FogMode3d, GtaoSettings},
 };
 
@@ -66,15 +64,13 @@ pub(crate) fn install_camera(app: &mut App, target: RenderTarget) -> GameResult<
         ..Default::default()
     });
     let environment = vault_environment()?;
-    world.insert_resource(HdrSettings {
-        tone_mapping: ToneMapping::Aces,
-        bloom: BloomMode::MipChain,
-    });
+    world.insert_resource(HdrSettings::aces());
     world.insert_resource(PostProcessSettings {
         bloom: Some(BloomSettings {
             threshold: 1.2,
             intensity: 0.17,
             radius: 5.0,
+            mode: BloomMode::MipChain,
         }),
         ..Default::default()
     });

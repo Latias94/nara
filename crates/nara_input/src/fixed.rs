@@ -18,9 +18,9 @@ pub(crate) const MAX_FIXED_EDGES: usize = 2 * MAX_FIXED_HELD_ACTIONS;
 /// relative motion, and tap pulses accumulate between ticks and are consumed exactly once.
 /// Read [`ActionState`] instead for display-frame input in `Update`.
 #[derive(Debug, Default, Resource)]
-pub struct FixedInput(pub(crate) ActionState);
+pub struct FixedActionState(pub(crate) ActionState);
 
-impl Deref for FixedInput {
+impl Deref for FixedActionState {
     type Target = ActionState;
 
     fn deref(&self) -> &Self::Target {
@@ -28,7 +28,7 @@ impl Deref for FixedInput {
     }
 }
 
-impl FixedInput {
+impl FixedActionState {
     pub(crate) fn capture_live(
         &mut self,
         live: &mut ActionState,
@@ -87,7 +87,7 @@ pub struct RecordedActions {
 pub(crate) fn publish_fixed_actions(
     time: Res<FixedTime>,
     mut live: ResMut<ActionState>,
-    mut fixed: ResMut<FixedInput>,
+    mut fixed: ResMut<FixedActionState>,
     mut buffer: ResMut<ActionBuffer>,
     #[cfg(feature = "replay")] replay: Option<ResMut<FixedInputReplay>>,
 ) -> Result<(), BevyError> {

@@ -13,7 +13,7 @@ mod verification;
 
 use std::{env, error::Error, ffi::OsString, path::PathBuf};
 
-use nara::{prelude::*, ui::UiDebugHudPlugin};
+use nara::prelude::*;
 
 use scene::{Ocean, Preset};
 
@@ -182,7 +182,6 @@ fn main() -> DemoResult {
                     .with_window_size(1440, 810)
                     .without_gamepad(),
             )?;
-            app.add_plugin(UiDebugHudPlugin)?;
             scene::setup(
                 &mut app,
                 RenderTarget::PrimaryWindow,

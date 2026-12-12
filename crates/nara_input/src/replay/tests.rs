@@ -34,7 +34,7 @@ fn fixture() -> App {
     .unwrap();
     app.add_systems(
         CoreStage::FixedUpdate,
-        (|input: Res<FixedInput>, mut score: ResMut<Score>| {
+        (|input: Res<FixedActionState>, mut score: ResMut<Score>| {
             score.0 += u32::from(input.button("fire"));
             score.0 += u32::from(input.just_pressed("fire")) * 10;
         })
@@ -363,7 +363,7 @@ fn fixed_replay_restores_native_vectors_and_incomplete_hold_progress() {
     }
 
     fn vector_and_hold_digest(world: &World) -> Result<ReplayObservation, ReplaySampleError> {
-        let inputs = world.resource::<FixedInput>();
+        let inputs = world.resource::<FixedActionState>();
         let vector = inputs.axis_2d("look");
         let mut digest = [0; 32];
         digest[..4].copy_from_slice(&vector.x.to_le_bytes());
@@ -413,7 +413,7 @@ fn fixed_replay_restores_native_vectors_and_incomplete_hold_progress() {
         }))
         .unwrap();
     recorder.step_fixed(step).unwrap();
-    let input = recorder.world().resource::<FixedInput>();
+    let input = recorder.world().resource::<FixedActionState>();
     assert_eq!(input.axis_2d("look"), Vec2::new(0.75, -0.25));
     assert_eq!(input.trigger_progress("hold"), 0.5);
     recorder.step_fixed(step).unwrap();
@@ -456,16 +456,16 @@ fn catch_up_records_edges_once_per_frame_and_stopping_clears_the_snapshot() {
     let mut playback = fixture();
     edit(&mut playback).start_playback(log, digest).unwrap();
     playback.step_fixed(step).unwrap();
-    let snapshot = playback.world().resource::<FixedInput>();
+    let snapshot = playback.world().resource::<FixedActionState>();
     assert!(snapshot.button("fire"));
     assert!(snapshot.just_pressed("fire"));
 
     playback.world_mut().unwrap().resource_scope(
         |world, mut replay: nara_ecs::Mut<FixedInputReplay>| {
-            replay.stop(&mut world.resource_mut::<FixedInput>());
+            replay.stop(&mut world.resource_mut::<FixedActionState>());
         },
     );
-    let snapshot = playback.world().resource::<FixedInput>();
+    let snapshot = playback.world().resource::<FixedActionState>();
     assert!(!snapshot.button("fire"));
     assert!(snapshot.edges().is_empty());
     assert!(

@@ -75,13 +75,13 @@ class Dev3dFeatureTests(unittest.TestCase):
         with Path("Cargo.toml").open("rb") as manifest:
             features = check_boundaries.tomllib.load(manifest)["features"]
         self.assertEqual(features["dev-2d"], [
-            "desktop-winit", "render-2d", "physics-2d", "nav-2d", "audio",
-            "presentation-ui", "asset-image-import", "shader-wesl",
+            "desktop-winit", "render-2d", "physics-2d", "nav-2d", "audio-device", "gamepad",
+            "scene-cooked", "replay", "presentation-ui", "asset-image-import", "shader-wesl",
             "gpu-timestamps", "debug-hud", "save",
         ])
         self.assertEqual(features["dev-3d"], [
-            "desktop-winit", "world-3d", "physics-3d", "nav-bake", "audio",
-            "presentation-ui", "asset-image-import", "shader-wesl",
+            "desktop-winit", "world-3d", "physics-3d", "nav-bake", "audio-device", "gamepad",
+            "scene-cooked", "replay", "presentation-ui", "asset-image-import", "shader-wesl",
             "gpu-timestamps", "debug-hud", "save",
         ])
         check_boundaries.check_shipping_profile_features(features)
@@ -115,6 +115,9 @@ class Dev2dGraphTests(unittest.TestCase):
         "nara_render_2d": "sprite-render",
         "nara_physics2d": "",
         "nara_nav": "",
+        "nara_audio": "device",
+        "nara_input": "gamepad,replay",
+        "nara_scene": "runtime",
         "nara_save": "",
         "nara_asset": "image-import",
         "nara_ui": "debug-hud,wgpu",
@@ -146,6 +149,9 @@ class Dev3dGraphTests(unittest.TestCase):
         "nara_world_3d": "",
         "nara_physics3d": "",
         "nara_nav": "nav-bake",
+        "nara_audio": "device",
+        "nara_input": "gamepad,replay",
+        "nara_scene": "runtime",
         "nara_save": "",
         "nara_asset": "image-import",
         "nara_ui": "debug-hud,wgpu",

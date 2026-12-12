@@ -282,9 +282,7 @@ pub(crate) fn verify_gpu(source: RuntimeAssetSource) -> GameResult<()> {
                     let pos = world
                         .get::<Transform3d>(run.actors.player)
                         .map(|t| t.translation);
-                    let fwd_fixed = world
-                        .resource::<nara::input::replay::FixedInput>()
-                        .button("move-forward");
+                    let fwd_fixed = world.resource::<FixedActionState>().button("move-forward");
                     let fwd_live = world
                         .resource::<nara::input::ActionState>()
                         .button("move-forward");

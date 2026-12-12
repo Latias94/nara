@@ -14,8 +14,8 @@ use nara::{
         schedule::IntoScheduleConfigs,
     },
     input::{
-        ActionBinding, ActionId, ActionMap, ActionMaps, KeyCode,
-        replay::{FixedInput, ReplayCausalEvent},
+        ActionBinding, ActionId, ActionMap, ActionMaps, FixedActionState, KeyCode,
+        replay::ReplayCausalEvent,
     },
     physics3d::{
         Ccd3d, CharacterConfig3d, CharacterController3d, Collider3d, CollisionEvent,
@@ -446,7 +446,11 @@ fn physics_active(run: Res<Run>) -> bool {
 
 fn advance_run(
     mut commands: Commands,
-    (input, time, mut trace): (Res<FixedInput>, Res<FixedTime>, Option<ResMut<ReplayTrace>>),
+    (input, time, mut trace): (
+        Res<FixedActionState>,
+        Res<FixedTime>,
+        Option<ResMut<ReplayTrace>>,
+    ),
     (physics, controller, cell_rest): (
         Res<PhysicsWorld3d>,
         Res<PlayerController>,

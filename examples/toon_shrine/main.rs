@@ -20,7 +20,6 @@ use std::{env, error::Error, path::PathBuf};
 use nara::{
     prelude::*,
     render_core::{Extent2d, RenderTarget},
-    ui::UiDebugHudPlugin,
 };
 
 use crate::{
@@ -141,7 +140,6 @@ fn main() -> Result<(), Box<dyn Error>> {
                     .with_window_size(1440, 810)
                     .without_gamepad(),
             )?;
-            app.add_plugin(UiDebugHudPlugin)?;
             setup_shrine(
                 &mut app,
                 RenderTarget::PrimaryWindow,

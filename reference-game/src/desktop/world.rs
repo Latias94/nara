@@ -198,6 +198,7 @@ pub(super) fn post_process() -> PostProcessSettings {
             threshold: 0.65,
             intensity: 0.23,
             radius: 3.0,
+            mode: BloomMode::Classic,
         }),
         ..Default::default()
     }

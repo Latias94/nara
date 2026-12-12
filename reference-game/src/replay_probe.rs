@@ -273,7 +273,7 @@ fn play(
     let mut app = app(source)?;
     app.add_systems(
         FixedUpdate,
-        (|input: Res<FixedInput>, mut pilot: ResMut<PilotInput>| pilot.read_actions(&input))
+        (|input: Res<FixedActionState>, mut pilot: ResMut<PilotInput>| pilot.read_actions(&input))
             .in_set(FixedUpdateSet::Prepare),
     )?;
     let start = Instant::now();

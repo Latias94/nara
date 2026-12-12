@@ -44,7 +44,7 @@ Run any showcase interactively (add `-- --verify --out-dir ./shots` for headless
 ```text
 cargo run --release --locked --example archipelago_stress --features "desktop-winit,world-3d,physics-3d,presentation-ui,gpu-timestamps,debug-hud"
 cargo run --release --locked --example painterly_world --features "desktop-winit,world-3d,physics-3d,presentation-ui,gpu-timestamps,debug-hud"
-cargo run --release --locked --example render_foundry --features "desktop-winit,render-3d,presentation-ui,shader-wesl,gpu-timestamps,debug-hud"
+cargo run --release --locked --example render_foundry --features "desktop-winit,world-3d,presentation-ui,shader-wesl,gpu-timestamps,debug-hud"
 cargo run --release --locked --example toon_shrine --features "desktop-winit,render-3d,presentation-ui,gpu-timestamps,debug-hud"
 ```
 
@@ -131,9 +131,9 @@ Choose a tier with `--no-default-features --features <profile>`.
 
 | Tier | Profiles | Use |
 | --- | --- | --- |
-| Development | `dev-2d`, `dev-3d` | Desktop showcase and iteration builds with WESL, live metrics, and GPU timestamps. `dev-3d` includes world rendering. |
-| Full runtime | `full-2d`, `full-3d` | Cooked scenes, Winit, hostless UI, saves, replay, audio, gamepads, and navigation for the selected dimension. `full-3d` also includes terrain, foliage, trees, ocean, clouds, and godrays. |
-| Minimal rendering | `2d`, `3d` | Runtime, input, Rapier, and WGPU rendering for the selected dimension. `3d` includes cooked scene loading. |
+| Development | `dev-2d`, `dev-3d` | Desktop iteration builds with Winit, device audio, gamepads, cooked scenes, replay, hostless UI, PNG import (`ImageAsset::from_png`), WESL, live metrics (`F3`/`F12`), and GPU timestamps. `dev-3d` adds world rendering and `nav-bake`. |
+| Full runtime | `full-2d`, `full-3d` | Lean shipping builds (desktop and WebGPU) with cooked scenes, Winit, hostless UI, saves, replay, audio, gamepads, and navigation—free of PNG/WESL/authoring compilers. `full-3d` also includes terrain, foliage, trees, ocean, clouds, and godrays. |
+| Minimal rendering | `2d`, `3d` | Headless WGPU rendering, input, and Rapier for the selected dimension (no window or audio device; use `dev-*`/`full-*` or add `desktop-winit` to open a window). `3d` includes cooked scene loading. |
 | Simulation | `headless` | App, ECS, assets, spatial state, fixed input, and replay for tests and servers. |
 
 Use `nara::prelude::*` for common game types and `nara::scene::prelude::*` for scene APIs.
@@ -150,23 +150,25 @@ gamepads, and IndexedDB saves.
 | `shader-wesl` | Development and code-first compilation of modular WESL shaders |
 | `nav-2d` | Cooked 2D navigation with `NavMesh2dAsset`, `NavMesh2dQuery`, and `NavAgent2d` |
 | `nav-3d` | Cooked 3D navigation with `NavMeshAsset`, `NavMeshQuery`, and `NavAgent3d` |
-| `nav-bake` | Recast 3D and Spade 2D baking for `.nav.ron` recipes and code-first collider or mesh inputs |
+| `nav-bake` | Recast 3D and Spade 2D baking (`bake_nav_mesh_2d` for grids/rectangles/circles/contours and 3D `.nav.ron` / collider / mesh baking) |
 
 For native gamepads in a standalone Linux game, use
 `DefaultPlugins::new("My Game").with_process_owned_gamepad(true)`. The evdev worker shuts down
 when the process exits. Pass `false` for input without rumble. The same builder works on Windows
 and macOS and selects the browser gamepad provider on Wasm.
 
-Cook accepts sprite hooks in `.2d.wgsl` or `.2d.wesl` and complete post-process shaders in
-`.post.wgsl` or `.post.wesl`. Bare `.wesl` and `.wgsl` files are discovered as `nara.shader-lib`
-shared library modules imported through `package::` (alongside embedded `nara::` helpers) and are
-compiled through entry shaders rather than delivered standalone. Plain `.2d.wgsl` and `.post.wgsl`
-entries accept `settings: ()`, while `.2d.wesl` and `.post.wesl` entries also accept conditional
-flags with `settings: (features: {"FEATURE": true})`. Development source mounts can register
-`render2d::material::register_wesl_importers` and watch entry and module edits. The
-`shader-authoring` feature also exposes `render_core::shader::register_post_process_wesl_importer`
-for projects that only need the `.post.wesl` / `.post.wgsl` importer. The archive stores WGSL. See
-the [shader architecture](docs/architecture/adr/ADR-003-shared-gpu-rendering-and-color.md#shader-modules).
+Cook accepts sprite hooks in `.2d.wgsl` or `.2d.wesl`, 3D material hooks in `.3d.wgsl` or `.3d.wesl`,
+and complete post-process shaders in `.post.wgsl` or `.post.wesl`. Bare `.wesl` and `.wgsl` files are
+discovered as `nara.shader-lib` shared library modules imported through `package::` (alongside embedded
+`nara::` helpers such as `nara::post`) and are compiled through entry shaders rather than delivered
+standalone. Plain `.2d.wgsl`, `.3d.wgsl`, and `.post.wgsl` entries accept `settings: ()`, while
+`.wesl` entries also accept conditional flags with `settings: (features: {"FEATURE": true})`.
+Development source mounts can register `render2d::material::register_wesl_importers` and watch entry
+and module edits. The `shader-authoring` feature also exposes
+`render_core::shader::register_post_process_wesl_importer` for projects that only need the `.post.wesl`
+/ `.post.wgsl` importer. The archive stores WGSL. See the
+[shaders and rendering guide](docs/guides/shaders-and-rendering.md) and
+[shader architecture](docs/architecture/adr/ADR-003-shared-gpu-rendering-and-color.md#shader-modules).
 
 For navigation, add a `.nav.ron` recipe to the delivery assets. The
 [Relay Vault recipe](reference-game-3d/assets/vault.nav.ron) defines agent clearance and static
@@ -195,10 +197,12 @@ it. Run `nara <command> --help` for options and examples. [2D quickstart](docs/g
 `--scene` or an asset with `--asset`. Selectors accept a UUID or an exact project-relative or
 asset-root-relative path. The default build includes Baozi for inspecting and cooking supported models.
 
-`inspect`, `check`, `cook`, `export`, `shot`, and `replay` accept `--json` and write one versioned payload to stdout.
-Progress and build logs go to stderr. Inspection findings appear in `diagnostics` alongside the
-report. Completed inspections return success even when the report contains findings. Failed
-commands return a nonzero exit status with `ok: false` and structured diagnostics.
+`new`, `inspect`, `check`, `schema`, `cook`, `export`, `bake-lighting`, `verify`, `shot`, and `replay`
+accept `--json` and write one versioned payload to stdout. Progress and build logs go to stderr.
+Inspection findings appear in `diagnostics` alongside the report. `nara inspect` exits `0` when no
+error-level diagnostics are reported, `1` when error-level diagnostics or check failures occur, and `2`
+on invalid CLI arguments. Failed commands return a nonzero exit status with `ok: false` and structured
+diagnostics.
 
 Build the optional GPU helper with `cargo build --locked --features tool-shot --bin nara-shot`.
 Use `nara shot <project> --out shot.png --json` to capture the first delivery scene from
@@ -218,7 +222,7 @@ Put repeatable limits in `[verify.budget]` in `nara.toml`.
 
 Use `nara replay compare <expected.json> <actual.json> --json` to locate the first differing tick.
 Metadata differences appear as warnings even when simulation digests agree. Games can implement
-`nara replay <project> --trusted --log <expected.json> --json` by reading the log from
+`nara replay run <project> --trusted --log <expected.json> --json` by reading the log from
 `NARA_REPLAY_LOG` and serializing `FixedInputReplay::verification_report` to `NARA_REPLAY_REPORT_OUT`.
 The game supplies its own digest and provenance and stops after the final tick or first failure.
 

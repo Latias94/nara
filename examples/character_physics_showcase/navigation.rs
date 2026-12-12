@@ -100,9 +100,11 @@ pub(crate) fn install(app: &mut App, deterministic: bool) -> DemoResult {
         vec![[0, 1, 2], [0, 2, 3]],
     )?;
     app.insert_resource(TiledNavMesh3d::from_mesh(config, &mesh)?.with_baker(CourtyardBaker))?;
-    let mut plugin = TiledNavMesh3dPlugin::default().with_deterministic_bakes(deterministic);
-    plugin.obstacle_change_epsilon = 0.035;
-    app.add_plugin(plugin)?;
+    app.insert_resource(TiledNavMeshBakeSettings {
+        deterministic,
+        obstacle_change_epsilon: 0.035,
+        ..Default::default()
+    })?;
     Ok(())
 }
 
@@ -319,7 +321,6 @@ pub(crate) fn spawn(world: &mut World, kit: &Kit) -> DemoResult<Court> {
                     half_extents: BARRIER_HALF,
                 },
                 padding: PADDING,
-                ..Default::default()
             },
         ))
         .id();

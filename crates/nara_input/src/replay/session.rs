@@ -7,8 +7,8 @@ use nara_ecs::{IntoScheduleConfigs, World, bevy_ecs::error::BevyError};
 use crate::{ActionState, INPUT_PLUGIN_ID};
 
 use super::{
-    FixedInput, FixedInputReplay, FixedInputReplayPlugin, Mode, RecordedActions, RecordedTick,
-    ReplayError, ReplayLog, ReplayMetadata, ReplayMetadataError, SimulationObserver,
+    FixedActionState, FixedInputReplay, FixedInputReplayPlugin, Mode, RecordedActions,
+    RecordedTick, ReplayError, ReplayLog, ReplayMetadata, ReplayMetadataError, SimulationObserver,
     comparison::bit_exact_difference,
 };
 
@@ -75,12 +75,12 @@ impl FixedInputReplay {
     }
 
     /// Returns to live mode and immediately clears the supplied fixed input snapshot.
-    /// Pass the [`FixedInput`] resource from the same world as this replay resource.
-    pub fn stop(&mut self, input: &mut FixedInput) {
+    /// Pass the [`FixedActionState`] resource from the same world as this replay resource.
+    pub fn stop(&mut self, input: &mut FixedActionState) {
         self.mode = Mode::Live;
         self.error = None;
         self.causal_divergence = None;
-        *input = FixedInput::default();
+        *input = FixedActionState::default();
     }
 
     #[must_use]
@@ -97,7 +97,7 @@ impl FixedInputReplay {
         &mut self,
         time: &FixedTime,
         live: &mut ActionState,
-        input: &mut FixedInput,
+        input: &mut FixedActionState,
     ) -> Result<(), BevyError> {
         let (Mode::Playing { log, cursor, .. } | Mode::Reproducing { log, cursor, .. }) =
             &self.mode
@@ -164,7 +164,7 @@ fn verify(world: &mut World) -> Result<(), BevyError> {
         }
         match &mut replay.mode {
             Mode::Recording { log, .. } => {
-                let actions = world.resource::<FixedInput>().0.recorded();
+                let actions = world.resource::<FixedActionState>().0.recorded();
                 let continuation = time.steps_this_frame() > 1 && !log.ticks.is_empty();
                 log.push_tick_in_frame(tick, time.delta(), actions, actual, continuation)
                     .map_err(|error| replay.fail(error))?;

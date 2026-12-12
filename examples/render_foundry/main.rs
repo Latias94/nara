@@ -15,7 +15,6 @@ use std::{error::Error, path::PathBuf};
 use nara::{
     prelude::*,
     render_core::{Extent2d, RenderTarget},
-    ui::UiDebugHudPlugin,
 };
 
 enum Mode {
@@ -114,7 +113,6 @@ fn main() -> Result<(), Box<dyn Error>> {
                     .with_window_size(1280, 720)
                     .without_gamepad(),
             )?;
-            app.add_plugin(UiDebugHudPlugin)?;
             scene::setup_foundry(&mut app, RenderTarget::PrimaryWindow, custom_pipeline, true)?;
             app.run()?;
             Ok(())

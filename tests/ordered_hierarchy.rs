@@ -25,7 +25,8 @@ use nara::{
         build_image_render_frame_packet,
         gpu::{
             BloomSettings, GpuContext, PostProcessSettings, RenderFrameOutput, RenderInput,
-            RenderTargetView, Renderer, WgpuNativeWorkStats, WgpuRenderError, wgpu,
+            RenderTargetView, Renderer, WgpuNativeWorkStats, WgpuRenderError,
+            post_process::BloomMode, wgpu,
         },
     },
     ui::{
@@ -476,6 +477,7 @@ fn post_process_leaves_hud_pixels_crisp() {
             threshold: 0.05,
             intensity: 3.0,
             radius: 12.0,
+            mode: BloomMode::Classic,
         }),
         ..Default::default()
     });

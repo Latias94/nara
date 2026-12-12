@@ -33,6 +33,8 @@ pub struct DefaultPlugins {
     window: Option<nara_window::Window>,
     #[cfg(not(all(feature = "desktop-winit", feature = "render-wgpu")))]
     window_requested: bool,
+    #[cfg(feature = "physics-2d")]
+    physics_2d_ppm: Option<f32>,
     gamepad: gamepad_slot::Slot,
 }
 
@@ -54,6 +56,8 @@ impl DefaultPlugins {
             window: Some(nara_window::Window::new(title, Default::default())),
             #[cfg(not(all(feature = "desktop-winit", feature = "render-wgpu")))]
             window_requested: true,
+            #[cfg(feature = "physics-2d")]
+            physics_2d_ppm: None,
             gamepad: gamepad_slot::Slot::default_window(),
         }
     }
@@ -65,6 +69,8 @@ impl DefaultPlugins {
             window: None,
             #[cfg(not(all(feature = "desktop-winit", feature = "render-wgpu")))]
             window_requested: false,
+            #[cfg(feature = "physics-2d")]
+            physics_2d_ppm: None,
             gamepad: gamepad_slot::Slot::none(),
         }
     }
@@ -100,6 +106,21 @@ impl DefaultPlugins {
             self
         }
     }
+
+    /// Sets the pixels-per-meter scale used by 2D physics solver tolerances and default gravity.
+    pub const fn with_physics_2d_ppm(self, pixels_per_meter: f32) -> Self {
+        #[cfg(feature = "physics-2d")]
+        {
+            let mut plugins = self;
+            plugins.physics_2d_ppm = Some(pixels_per_meter);
+            plugins
+        }
+        #[cfg(not(feature = "physics-2d"))]
+        {
+            let _ = pixels_per_meter;
+            self
+        }
+    }
 }
 
 impl PluginGroup for DefaultPlugins {
@@ -114,15 +135,15 @@ impl PluginGroup for DefaultPlugins {
         #[cfg(feature = "scene-cooked")]
         let plugins = plugins
             .add_default::<nara_scene::loc::LocalizationPlugin>()
-            .add_default::<nara_scene::table::DataTablePlugin>()
-            .add_default::<nara_animation::timeline::TimelinePlugin>();
+            .add_default::<nara_scene::table::DataTablePlugin>();
         #[cfg(all(feature = "scene-3d", feature = "scene-cooked"))]
         let plugins =
             plugins.add_default::<bridges::Conditional<nara_scene::WorldPartitionPlugin>>();
         #[cfg(any(feature = "scene-cooked", feature = "render-3d"))]
         let plugins = plugins
             .add_default::<nara_animation::AnimationPlugin>()
-            .add_default::<nara_animation::TweenPlugin>();
+            .add_default::<nara_animation::TweenPlugin>()
+            .add_default::<nara_animation::timeline::TimelinePlugin>();
         #[cfg(feature = "runtime-2d")]
         let plugins = plugins
             .add_default::<nara_render_2d::Camera2dPlugin>()
@@ -139,10 +160,12 @@ impl PluginGroup for DefaultPlugins {
             .add_default::<nara_render_2d::sprite::SpritePropertyAnimationPlugin>();
         #[cfg(feature = "debug-draw")]
         let plugins = plugins.add_default::<nara_render_core::gpu::DebugDrawPlugin>();
-        #[cfg(feature = "debug-hud")]
-        let plugins = plugins.add_default::<crate::debug_draw::DeveloperGeometryPlugin>();
         #[cfg(feature = "runtime-ui")]
         let plugins = plugins.add_default::<nara_ui::UiPlugin>();
+        #[cfg(feature = "debug-hud")]
+        let plugins = plugins
+            .add_default::<crate::debug_draw::DeveloperGeometryPlugin>()
+            .add_default::<nara_ui::UiDebugHudPlugin>();
         #[cfg(feature = "render-3d")]
         let plugins = plugins
             .add_default::<nara_render_3d::Render3dPlugin>()
@@ -161,7 +184,13 @@ impl PluginGroup for DefaultPlugins {
             .add_default::<nara_gameplay_3d::CameraRig3dPlugin>()
             .add_default::<nara_gameplay_3d::RayPick3dPlugin>();
         #[cfg(feature = "physics-2d")]
-        let plugins = plugins.add_default::<nara_physics2d::Physics2dPlugin>();
+        let plugins = {
+            let plugins = plugins.add_default::<nara_physics2d::Physics2dPlugin>();
+            match self.physics_2d_ppm {
+                Some(ppm) => plugins.add(Physics2dScalePlugin(ppm)),
+                None => plugins,
+            }
+        };
         #[cfg(all(feature = "debug-draw", feature = "physics-2d"))]
         let plugins = plugins.add_default::<nara_physics2d::PhysicsDebugDraw2dPlugin>();
         #[cfg(feature = "physics-3d")]
@@ -217,6 +246,33 @@ impl PluginGroup for DefaultPlugins {
         #[cfg(feature = "audio")]
         let plugins = plugins.add_default::<nara_audio::AudioPlugin>();
         plugins
+    }
+}
+
+#[cfg(feature = "physics-2d")]
+struct Physics2dScalePlugin(f32);
+
+#[cfg(feature = "physics-2d")]
+impl nara_app::Plugin for Physics2dScalePlugin {
+    fn declaration() -> &'static nara_app::PluginDeclaration {
+        const DECLARATION: nara_app::PluginDeclaration = nara_app::PluginDeclaration::new(
+            nara_app::PluginId::new("nara.physics2d.scale"),
+            nara_app::PluginCategory::Runtime,
+        )
+        .requires_plugins(&[nara_physics2d::PHYSICS_2D_PLUGIN_ID]);
+        &DECLARATION
+    }
+
+    fn build(&self, app: &mut nara_app::App) -> Result<(), nara_app::PluginError> {
+        let config =
+            nara_physics2d::Physics2dConfig::with_pixels_per_meter(self.0).map_err(|error| {
+                nara_app::PluginError::SetupFailed {
+                    plugin: Self::declaration().id,
+                    message: error.to_string(),
+                }
+            })?;
+        app.insert_resource(config)?;
+        Ok(())
     }
 }
 

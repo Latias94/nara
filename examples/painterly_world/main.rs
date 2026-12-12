@@ -22,7 +22,6 @@ use std::{env, error::Error, num::NonZeroU64, path::PathBuf};
 use nara::{
     prelude::*,
     render_core::{Extent2d, RenderTarget},
-    ui::UiDebugHudPlugin,
 };
 
 use crate::{
@@ -147,7 +146,6 @@ fn main() -> DemoResult<()> {
                     .with_window_size(1440, 810)
                     .without_gamepad(),
             )?;
-            app.add_plugin(UiDebugHudPlugin)?;
             setup_world(
                 &mut app,
                 RenderTarget::PrimaryWindow,

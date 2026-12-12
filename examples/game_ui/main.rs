@@ -67,8 +67,6 @@ fn main() -> ExampleResult<()> {
     if !verify {
         app.add_plugin(nara::input::GamepadPlugin::process_owned(true))?;
     }
-    #[cfg(feature = "debug-hud")]
-    app.add_plugin(nara::ui::UiDebugHudPlugin)?;
 
     let mut document = UiDocument::new(parse_blueprint(include_str!("menu.fret"))?, "Menu")?;
     document.register_font_face(&FontFace::from_bytes(

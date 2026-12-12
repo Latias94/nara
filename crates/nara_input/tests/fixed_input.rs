@@ -10,7 +10,7 @@ use nara_input::{
     InputPlugin, InputPointerId, InputSeatId, KeyCode, MouseAxis, MouseWheelUnit, RadialDeadZone,
     RebindPolicy, TouchPhase,
     replay::{
-        FixedInput, FixedInputReplay, FixedInputReplayPlugin, RecordedActions, ReplayLog,
+        FixedActionState, FixedInputReplay, FixedInputReplayPlugin, RecordedActions, ReplayLog,
         ReplayObservation, ReplaySampleError, run_app_replay,
     },
 };
@@ -99,7 +99,7 @@ fn app_with_map(map: ActionMap) -> App {
     app.init_resource::<Seen>().unwrap();
     app.add_systems(
         CoreStage::FixedUpdate,
-        (|input: Res<FixedInput>, mut seen: ResMut<Seen>| {
+        (|input: Res<FixedActionState>, mut seen: ResMut<Seen>| {
             seen.0.push(TickInput {
                 tapped: input.just_pressed("tap"),
                 released: input.just_released("tap"),
@@ -323,7 +323,7 @@ fn recording_and_both_replay_drivers_round_trip_accumulated_input() {
     assert_eq!(&playback.world().resource::<Seen>().0, expected);
     playback.world_mut().unwrap().resource_scope(
         |world, mut replay: nara_ecs::Mut<FixedInputReplay>| {
-            replay.stop(&mut world.resource_mut::<FixedInput>());
+            replay.stop(&mut world.resource_mut::<FixedActionState>());
         },
     );
     playback.step_fixed(STEP).unwrap();
@@ -455,7 +455,7 @@ fn frame_and_fixed_wheel_use_the_same_arrival_chord() {
     let mut app = app_with_map(ActionMap::from_bindings([wheel]).unwrap());
     app.add_systems(
         CoreStage::FixedUpdate,
-        (|frame: Res<ActionState>, fixed: Res<FixedInput>| {
+        (|frame: Res<ActionState>, fixed: Res<FixedActionState>| {
             assert_eq!(frame.axis("wheel"), 0.25);
             assert_eq!(frame.axis("wheel"), fixed.axis("wheel"));
         })

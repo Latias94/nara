@@ -214,7 +214,15 @@ fn queue_keeps_world_particles_and_both_trail_samples_at_their_parallax_anchors(
             ))
             .id()
     });
-    let trail = world.spawn((ChildOf(layer), Trail2d::default())).id();
+    let trail = world
+        .spawn((
+            ChildOf(layer),
+            Trail2d {
+                min_vertex_distance: 0.5,
+                ..Default::default()
+            },
+        ))
+        .id();
     let mut runtime = start_runtime(app);
     runtime.drive(Duration::from_millis(16)).unwrap();
     runtime

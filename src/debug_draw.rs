@@ -91,6 +91,14 @@ pub fn colliders_2d(draw: &mut DebugDraw2d, physics: &PhysicsWorld2d, color: Col
                 capsule_profile(half_height, radius).map(|p| transform.transform_point2(p)),
                 |from, to| draw.line(from, to, color),
             ),
+            Collider2d::CapsuleX {
+                half_height,
+                radius,
+            } => outline(
+                capsule_profile(half_height, radius)
+                    .map(|p| transform.transform_point2(Vec2::new(p.y, p.x))),
+                |from, to| draw.line(from, to, color),
+            ),
         }
     }
     for collider in physics.compound_colliders() {

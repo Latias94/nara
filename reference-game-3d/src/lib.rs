@@ -201,8 +201,7 @@ fn window_app(source: &RuntimeAssetSource, manifest: Option<PsoManifest>) -> Gam
         DefaultPlugins::new(TITLE)
             .with_window_size(1120, 720)
             .with_process_owned_gamepad(true),
-    )?
-    .add_plugin(nara::ui::UiDebugHudPlugin)?;
+    )?;
     install_game(&mut app, RenderTarget::PrimaryWindow, source, true)?;
     configure_pso_prewarm(app.world_mut()?, manifest, source)?;
     Ok(app)

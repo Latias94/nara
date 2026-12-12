@@ -4,7 +4,7 @@ use nara::{
     asset::model::{Material3dAsset, Material3dDescriptor, MeshAsset, MeshAttributes},
     core::Vec4,
     prelude::*,
-    render_wgpu::post_process::{HdrSettings, ToneMapping},
+    render_wgpu::post_process::HdrSettings,
     render3d::{EnvironmentSettings3d, NotShadowCaster, geometry},
 };
 
@@ -293,10 +293,7 @@ pub(crate) fn build(world: &mut World, kit: &Kit, target: RenderTarget) -> DemoR
         softness: 1.25,
         ..Default::default()
     });
-    world.insert_resource(HdrSettings {
-        tone_mapping: ToneMapping::Aces,
-        ..Default::default()
-    });
+    world.insert_resource(HdrSettings::aces());
 
     desert_floor(world)?;
     kit.solid(

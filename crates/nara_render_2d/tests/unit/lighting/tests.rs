@@ -108,7 +108,13 @@ fn diagonal_misses_leave_room_for_a_blocker_later_in_entity_order() {
         ..Default::default()
     });
     let mut blockers: Vec<_> = (0..=MAX_LIGHT_OCCLUDERS)
-        .map(|_| world.spawn(LightOccluder2d::default()).id())
+        .map(|_| {
+            world
+                .spawn(LightOccluder2d {
+                    half_extents: Vec2::splat(0.5),
+                })
+                .id()
+        })
         .collect();
     blockers.sort_unstable_by_key(|id| id.to_bits());
     let last = blockers.pop().unwrap();
@@ -350,7 +356,9 @@ fn view_lighting_follows_parallax_emitters_and_blockers() {
             ChildOf(layer),
             PointLight2d::default(),
             SpotLight2d::default(),
-            LightOccluder2d::default(),
+            LightOccluder2d {
+                half_extents: Vec2::splat(0.5),
+            },
         ))
         .id();
     spatial_schedule(&mut world).run(&mut world);

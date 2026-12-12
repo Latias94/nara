@@ -3,8 +3,8 @@ use std::{num::NonZeroU32, time::Duration};
 use nara_app::{App, AppRunError, PluginError};
 
 use super::{
-    FixedInput, FixedInputReplay, Mode, RecordedActions, RecordedTick, ReplayError, ReplayLog,
-    ReplayMetadata, ReplayObservation, ReplayVerification, ReplayVerificationReport,
+    FixedActionState, FixedInputReplay, Mode, RecordedActions, RecordedTick, ReplayError,
+    ReplayLog, ReplayMetadata, ReplayObservation, ReplayVerification, ReplayVerificationReport,
     SimulationObserver,
 };
 
@@ -118,7 +118,7 @@ pub fn run_app_replay(
         .with_metadata(metadata)
         .map_err(ReplayError::from)?;
     let world = app.world_mut()?;
-    if !world.contains_resource::<FixedInput>() {
+    if !world.contains_resource::<FixedActionState>() {
         return Err(ReplayAppError::Unavailable);
     }
     let Some(mut replay) = world.get_resource_mut::<FixedInputReplay>() else {
@@ -158,7 +158,7 @@ pub fn run_app_replay(
         world.resource_scope(|world, mut replay: nara_ecs::Mut<FixedInputReplay>| {
             let error = replay.error();
             let mode = std::mem::take(&mut replay.mode);
-            replay.stop(&mut world.resource_mut::<FixedInput>());
+            replay.stop(&mut world.resource_mut::<FixedActionState>());
             (error, mode)
         });
     let Mode::Reproducing {

@@ -297,8 +297,10 @@ mod tests {
         let mut app = App::new();
         app.add_plugins(DefaultPlugins::headless())?;
         register_scene_roles(&mut app)?;
-        let mut campaign = Campaign::default();
-        campaign.sector = sector;
+        let campaign = Campaign {
+            sector,
+            ..Default::default()
+        };
         app.insert_resource(campaign)?;
         install_source_at(&mut app, root, snapshot, sector)?;
         Ok(app)
