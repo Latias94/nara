@@ -17,7 +17,10 @@ use crate::{
 };
 
 type WebSession<T> = Session<T, ResilientWebSaveBackend>;
-type Work<T> = Task<Result<WebSession<T>, SaveError>>;
+struct Work<T> {
+    task: Task<Result<WebSession<T>, SaveError>>,
+    may_write: bool,
+}
 
 /// An IndexedDB slot driven by a single browser-main-thread worker at a time.
 #[derive(Resource)]
@@ -73,10 +76,11 @@ impl<T: Schema + Clone> WebSaveSlot<T> {
         role: Arc<str>,
         backend: Option<ResilientWebSaveBackend>,
     ) -> Work<T> {
-        io_pool().spawn_local(async move {
+        let may_write = config.migration.is_some();
+        let task = io_pool().spawn_local(async move {
             let backend = match backend {
                 Some(backend) => backend,
-                None => ResilientWebSaveBackend::open(config.project_id, &role).await?,
+                None => ResilientWebSaveBackend::open_namespace(config.namespace(), &role).await?,
             };
             let reason = backend.write_unavailable_reason().map(ToString::to_string);
             let mut session = Session::new(&config, SaveStore::with_backend(backend));
@@ -85,7 +89,8 @@ impl<T: Schema + Clone> WebSaveSlot<T> {
                 .advance(ResilientWebSaveBackend::new_operation_id, false)
                 .await;
             Ok(session)
-        })
+        });
+        Work { task, may_write }
     }
 
     /// Observes completed I/O and drives retries. Drive with unscaled frame time.
@@ -93,8 +98,8 @@ impl<T: Schema + Clone> WebSaveSlot<T> {
     /// remain buffered until the worker obtains a valid baseline and can reconcile them.
     pub fn poll(&mut self, real_delta: Duration) {
         self.retry_in = self.retry_in.saturating_sub(real_delta);
-        if let Some(task) = &mut self.task {
-            let Some(result) = block_on(poll_once(task)) else {
+        if let Some(work) = &mut self.task {
+            let Some(result) = block_on(poll_once(&mut work.task)) else {
                 if let Some(deadline) = &mut self.startup
                     && deadline.expired(real_delta)
                 {
@@ -136,8 +141,14 @@ impl<T: Schema + Clone> WebSaveSlot<T> {
         &self.view.status
     }
 
-    pub fn project_id(&self) -> nara_core::DocumentId {
-        self.config.project_id
+    pub fn namespace(&self) -> &str {
+        self.config.namespace()
+    }
+
+    pub fn has_pending_write(&self) -> bool {
+        self.queued.is_some()
+            || self.task.as_ref().is_some_and(|work| work.may_write)
+            || self.idle.as_ref().is_some_and(Session::has_pending_write)
     }
 
     pub fn key(&self) -> &SaveSlotKey {
@@ -216,12 +227,14 @@ impl<T: Schema + Clone> WebSaveSlot<T> {
         if has_write && self.view.status == SaveSlotStatus::Ready {
             self.view.status = SaveSlotStatus::Saving;
         }
-        self.task = Some(io_pool().spawn_local(async move {
+        let may_write = session.has_pending_write() || self.config.migration.is_some();
+        let task = io_pool().spawn_local(async move {
             let _ = session
                 .advance(ResilientWebSaveBackend::new_operation_id, refresh)
                 .await;
             Ok(session)
-        }));
+        });
+        self.task = Some(Work { task, may_write });
     }
 }
 

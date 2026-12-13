@@ -4,29 +4,25 @@ use bevy_ecs::prelude::{Component, Entity};
 use kira::Decibels;
 use nara_core::{Vec2, Vec3};
 use nara_reflect::Schema;
-use nara_scene::spatial::{GlobalTransform2d, GlobalTransform3d, InheritedVisibility};
+use nara_scene::spatial::{GlobalTransform2d, GlobalTransform3d, InheritedVisibility, Transform2d};
 
 use crate::{
     AudioDopplerSettings, AudioMixer, AudioReverbZone3d, AudioVelocity3d, SpatialAudio3d,
     mixer::{SpatialSend, SpatialSendLevels},
 };
 
-/// The world position of a spatial emitter or listener, in scene units.
-#[derive(Component, Clone, Copy, Debug, Default, PartialEq)]
-pub struct AudioPosition2d(pub Vec2);
-
 /// Marks the active 2D listener. If several have finite positions, the lowest entity ID wins.
 #[derive(Component, Clone, Copy, Debug, Default)]
-#[require(AudioPosition2d)]
-pub struct AudioListener;
+#[require(Transform2d)]
+pub struct AudioListener2d;
 
 /// Adds distance attenuation and horizontal panning to an [`AudioPlayer`](crate::AudioPlayer).
 ///
 /// The listener hears full gain inside `min_distance` and silence at `max_distance`.
 /// A spatial player stays silent while it has no valid listener or position.
 #[derive(Component, Clone, Copy, Debug, PartialEq)]
-#[require(AudioPosition2d)]
-pub struct SpatialAudio {
+#[require(Transform2d)]
+pub struct SpatialAudio2d {
     pub min_distance: f32,
     pub max_distance: f32,
 }
@@ -44,7 +40,7 @@ pub enum AttenuationModel {
     Exponential { exponent: f32 },
 }
 
-/// Overrides the response of [`SpatialAudio`] or [`SpatialAudio3d`] on this emitter.
+/// Overrides the response of [`SpatialAudio2d`] or [`SpatialAudio3d`] on this emitter.
 #[derive(Component, Clone, Copy, Debug, Default, PartialEq)]
 pub struct AudioAttenuation {
     pub model: AttenuationModel,
@@ -285,14 +281,15 @@ pub(super) struct ListenerPose2d {
 }
 
 impl ListenerPose2d {
-    pub(super) fn new(
-        global: Option<&GlobalTransform2d>,
-        position: Option<&AudioPosition2d>,
-    ) -> Option<Self> {
-        Some(Self {
-            position: world_position(global, position)?,
-            right: global
-                .and_then(|pose| pose.affine().matrix2.x_axis.try_normalize())
+    pub(super) fn from_pose(pose: GlobalTransform2d) -> Option<Self> {
+        let position = pose.translation();
+        position.is_finite().then_some(Self {
+            position,
+            right: pose
+                .affine()
+                .matrix2
+                .x_axis
+                .try_normalize()
                 .unwrap_or(Vec2::X),
         })
     }
@@ -351,7 +348,7 @@ impl SpatialMix {
     };
 
     pub(super) fn spatial_2d(
-        spatial: SpatialAudio,
+        spatial: SpatialAudio2d,
         attenuation: AudioAttenuation,
         emitter: Option<Vec2>,
         listener: Option<ListenerPose2d>,
@@ -572,16 +569,6 @@ pub(super) fn reverb_sends(zones: &[ResolvedReverbZone], emitter: Vec3) -> Spati
         }
     }
     levels
-}
-
-pub(super) fn world_position(
-    global: Option<&GlobalTransform2d>,
-    position: Option<&AudioPosition2d>,
-) -> Option<Vec2> {
-    global
-        .map(GlobalTransform2d::translation)
-        .or_else(|| position.map(|position| position.0))
-        .filter(|position| position.is_finite())
 }
 
 #[cfg(test)]

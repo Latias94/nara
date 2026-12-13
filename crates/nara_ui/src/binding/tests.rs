@@ -16,6 +16,50 @@ use crate::{UiDocument, UiSurfaceMode};
 
 use super::*;
 
+#[test]
+fn derived_bindings_flatten_nested_generic_fields_and_validate_edits() {
+    #[derive(UiBindable)]
+    struct Panel<T> {
+        #[ui(rename = "sound")]
+        audio: T,
+        #[ui(skip)]
+        cached: std::time::Instant,
+        enabled: bool,
+    }
+
+    #[derive(UiBindable)]
+    struct Audio {
+        volume: u16,
+        title: String,
+    }
+
+    let cached = std::time::Instant::now();
+    let mut panel = Panel {
+        audio: Audio {
+            volume: 10,
+            title: "Before".into(),
+        },
+        cached,
+        enabled: true,
+    };
+    assert_eq!(
+        Panel::<Audio>::ui_fields(),
+        ["sound.volume", "sound.title", "enabled"]
+    );
+    assert_eq!(panel.ui_field("sound.volume"), Some(UiValue::I64(10)));
+    assert_eq!(panel.ui_field("enabled"), Some(UiValue::Bool(true)));
+    assert_eq!(panel.ui_field("audio.volume"), None);
+    assert_eq!(panel.ui_field("cached"), None);
+    assert!(!panel.set_ui_field("sound.volume", &UiValue::I64(-1)));
+    assert!(!panel.set_ui_field("sound.volume", &UiValue::I64(10)));
+    assert!(panel.set_ui_field("sound.volume", &UiValue::I64(20)));
+    assert!(panel.set_ui_field("sound.title", &UiValue::Str("After".into())));
+    assert!(!panel.set_ui_field("enabled.child", &UiValue::Bool(false)));
+    assert_eq!(panel.audio.volume, 20);
+    assert_eq!(panel.audio.title, "After");
+    assert_eq!(panel.cached, cached);
+}
+
 #[derive(Default, Resource)]
 struct Settings {
     volume: i32,

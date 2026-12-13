@@ -730,15 +730,18 @@ impl AudioBus {
             .play(&mut self.track, data, VoiceConfig::default())
     }
 
-    pub(super) fn play_gameplay<D: SoundData>(
+    pub(super) fn play_ecs_stream<D: SoundData>(
         &mut self,
         data: D,
+        clock_mode: AudioClockMode,
+        priority: u8,
     ) -> Result<RoutedVoice<D::Handle>, PlaySoundError<D::Error>> {
         self.voices.play(
             &mut self.track,
             data,
             VoiceConfig {
-                clock_mode: Some(AudioClockMode::Gameplay),
+                clock_mode: Some(clock_mode),
+                priority: Some(priority),
                 ..VoiceConfig::default()
             },
         )

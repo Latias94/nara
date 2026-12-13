@@ -4,8 +4,7 @@ use nara::{
         bevy_ecs::{change_detection::Tick, error::Result as SystemResult},
     },
     input::{ActiveInputDevice, InputDeviceKind},
-    render_core::RenderTarget,
-    ui::{Ui, UiDocument, UiId, UiSurfaceMode, UiValue, parse_blueprint},
+    ui::{Ui, UiDocument, UiId, UiValue, parse_blueprint},
 };
 
 use crate::{
@@ -49,12 +48,7 @@ pub(super) fn setup(world: &mut World) -> SystemResult {
     let id = world
         .get_non_send_mut::<Ui>()
         .ok_or("Night Relay HUD requires UiPlugin")?
-        .mount(
-            document,
-            UiSurfaceMode::ScreenOverlay {
-                target: RenderTarget::PrimaryWindow,
-            },
-        );
+        .mount_overlay(document);
     world.insert_resource(HudState {
         id,
         round: None,

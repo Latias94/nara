@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use nara_app::{App, CoreStage, FixedTime};
+use nara_app::{App, CoreStage, FixedTime, RuntimeTimeSettings};
 use nara_core::Vec2;
 use nara_ecs::{Res, ResMut, Resource};
 use nara_input::prelude::*;
@@ -179,13 +179,35 @@ fn configured_buffer_survives_no_tick_frames_and_expires_in_simulation_time() {
 fn gameplay_builder_compiles_mixed_device_bindings_and_validates_names() {
     let mut map = ActionMapBuilder::gameplay();
     let gameplay = ActionContext::gameplay();
+    let menu = ActionContext::new("menu").unwrap();
+    map.declare_context(menu.clone(), true).unwrap();
     map.wasd("move")
         .unwrap()
-        .gamepad_left_stick(gameplay.clone(), "move")
+        .gamepad_left_stick("move")
         .unwrap()
-        .gamepad_dpad(gameplay.clone(), "move")
+        .gamepad_dpad("move")
         .unwrap()
-        .bind_gamepad_button(gameplay.clone(), "jump", GamepadButton::South)
+        .bind_gamepad_button("jump", GamepadButton::South)
+        .unwrap()
+        .gamepad_right_stick("look")
+        .unwrap()
+        .bind_gamepad_axis("throttle", GamepadAxis::RightZ, AxisDeadZone::NONE, false)
+        .unwrap()
+        .gamepad_left_stick_in(menu.clone(), "navigate")
+        .unwrap()
+        .gamepad_right_stick_in(menu.clone(), "scroll")
+        .unwrap()
+        .gamepad_dpad_in(menu.clone(), "navigate")
+        .unwrap()
+        .bind_gamepad_button_in(menu.clone(), "confirm", GamepadButton::South)
+        .unwrap()
+        .bind_gamepad_axis_in(
+            menu.clone(),
+            "zoom",
+            GamepadAxis::RightZ,
+            AxisDeadZone::NONE,
+            true,
+        )
         .unwrap();
     assert!(matches!(
         map.bind_key("", KeyCode::Space),
@@ -193,7 +215,164 @@ fn gameplay_builder_compiles_mixed_device_bindings_and_validates_names() {
     ));
     let map = map.build().unwrap();
     assert!(map.is_context_enabled(&gameplay));
-    assert_eq!(map.bindings().len(), 10);
+    assert!(
+        map.bindings()[..12]
+            .iter()
+            .all(|binding| binding.context == gameplay)
+    );
+    assert_eq!(map.bindings()[12..].len(), 8);
+    assert!(
+        map.bindings()[12..]
+            .iter()
+            .all(|binding| binding.context == menu)
+    );
+}
+
+fn charging_app(policy: PausePolicy, clock: TriggerClock) -> App {
+    let mut app = App::new();
+    app.add_plugin(InputPlugin).unwrap();
+    let mut map = ActionMapBuilder::gameplay();
+    map.set_pause_policy(&ActionContext::gameplay(), policy)
+        .unwrap()
+        .bind_key("jump", KeyCode::Space)
+        .unwrap()
+        .bind(
+            ActionBinding::key(ActionId::new("charge").unwrap(), KeyCode::KeyH)
+                .with_hold_on(STEP * 3, clock),
+        )
+        .unwrap();
+    app.insert_resource(ActionMaps::new(map.build().unwrap()))
+        .unwrap()
+        .insert_resource(ActionBuffer::default().with_window("jump", STEP * 2))
+        .unwrap();
+    app
+}
+
+fn charge_partially(app: &mut App) {
+    for key in [KeyCode::KeyH, KeyCode::Space] {
+        send(
+            app,
+            InputSeatId::PRIMARY,
+            key,
+            ButtonTransitionPhase::Pressed,
+        );
+    }
+    app.update_with_delta(Duration::ZERO).unwrap();
+    app.update_with_delta(STEP).unwrap();
+}
+
+#[test]
+fn freeze_preserves_partial_charge_and_jump_buffer_across_pause() {
+    for clock in [
+        TriggerClock::Real,
+        TriggerClock::Virtual,
+        TriggerClock::Fixed,
+    ] {
+        let mut app = charging_app(PausePolicy::Freeze, clock);
+        charge_partially(&mut app);
+        assert_eq!(
+            app.world()
+                .resource::<ActionState>()
+                .trigger_progress("charge"),
+            1.0 / 3.0
+        );
+        app.world_mut()
+            .unwrap()
+            .resource_mut::<RuntimeTimeSettings>()
+            .set_paused(true);
+        send(
+            &mut app,
+            InputSeatId::PRIMARY,
+            KeyCode::Space,
+            ButtonTransitionPhase::Released,
+        );
+        assert_eq!(
+            app.update_with_delta(STEP * 10).unwrap().status.fixed_steps,
+            0
+        );
+        let actions = app.world().resource::<ActionState>();
+        assert_eq!(actions.trigger_progress("charge"), 1.0 / 3.0);
+        assert!(!actions.pressed("charge"));
+        assert!(!actions.pressed("jump"));
+
+        app.world_mut()
+            .unwrap()
+            .resource_mut::<RuntimeTimeSettings>()
+            .set_paused(false);
+        app.update_with_delta(STEP).unwrap();
+        let fixed = app.world().resource::<FixedActionState>();
+        assert!(!fixed.just_pressed("jump"));
+        assert!(!fixed.pressed("charge"));
+        assert!(
+            app.world_mut()
+                .unwrap()
+                .resource_mut::<ActionBuffer>()
+                .consume("jump")
+        );
+        app.update_with_delta(STEP).unwrap();
+        assert!(
+            app.world()
+                .resource::<FixedActionState>()
+                .just_pressed("charge")
+        );
+    }
+}
+
+#[test]
+fn pause_can_continue_real_triggers_or_discard_gameplay_input() {
+    for policy in [PausePolicy::Continue, PausePolicy::Discard] {
+        let mut app = charging_app(policy, TriggerClock::Real);
+        charge_partially(&mut app);
+        app.world_mut()
+            .unwrap()
+            .resource_mut::<RuntimeTimeSettings>()
+            .set_paused(true);
+        app.update_with_delta(STEP * 10).unwrap();
+        assert_eq!(
+            app.world().resource::<ActionState>().pressed("charge"),
+            policy == PausePolicy::Continue
+        );
+        app.world_mut()
+            .unwrap()
+            .resource_mut::<RuntimeTimeSettings>()
+            .set_paused(false);
+        app.update_with_delta(STEP).unwrap();
+        assert_eq!(
+            app.world()
+                .resource::<FixedActionState>()
+                .just_pressed("charge"),
+            policy == PausePolicy::Continue
+        );
+        assert_eq!(
+            app.world_mut()
+                .unwrap()
+                .resource_mut::<ActionBuffer>()
+                .consume("jump"),
+            policy == PausePolicy::Continue
+        );
+    }
+}
+
+#[test]
+fn fixed_hold_crosses_threshold_inside_a_catch_up_frame() {
+    let mut app = charging_app(PausePolicy::Freeze, TriggerClock::Fixed);
+    #[derive(Default, Resource)]
+    struct ChargeTicks(Vec<(u64, bool)>);
+    app.init_resource::<ChargeTicks>()
+        .unwrap()
+        .add_systems(
+            CoreStage::FixedUpdate,
+            |time: Res<FixedTime>, input: Res<FixedActionState>, mut ticks: ResMut<ChargeTicks>| {
+                ticks.0.push((time.tick(), input.just_pressed("charge")));
+            },
+        )
+        .unwrap();
+    charge_partially(&mut app);
+    app.update_with_delta(STEP * 3).unwrap();
+    assert_eq!(
+        app.world().resource::<ChargeTicks>().0,
+        [(1, false), (2, false), (3, true), (4, false)]
+    );
 }
 
 #[test]

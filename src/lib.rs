@@ -223,8 +223,8 @@ pub mod prelude {
         Aabb3d, BoundingSphere, IVec3, Mat4, Quat, Ray3d, UVec3, spline::Spline3d,
     };
     pub use nara_core::{
-        AssetId, Color, DeterministicRng, IVec2, InputSeatId, RenderLayerMask, Stopwatch, Timer,
-        TimerMode, UVec2, Vec2, Vec3, Vec4, spline::Spline2d,
+        AssetId, Color, DeterministicRng, DocumentId, IVec2, InputSeatId, RenderLayerMask,
+        Stopwatch, Timer, TimerMode, UVec2, Vec2, Vec3, Vec4, spline::Spline2d,
     };
     pub use nara_ecs::prelude::*;
     #[cfg(feature = "gameplay-3d")]
@@ -333,8 +333,8 @@ pub mod prelude {
     pub use nara_ui::UiDebugHudPlugin;
     #[cfg(feature = "runtime-ui")]
     pub use nara_ui::{
-        FontFace, Ui, UiActionEvent, UiDocument, UiId, UiSafeAreaMode, UiSurfaceMode, UiValue,
-        WorldUi3d, WorldUiBillboard, WorldUiMount, WorldUiResolution, WorldUiSource,
+        FontFace, Ui, UiActionEvent, UiDocument, UiId, UiOverlay, UiSafeAreaMode, UiSurfaceMode,
+        UiValue, WorldUi3d, WorldUiBillboard, WorldUiMount, WorldUiResolution, WorldUiSource,
         binding::{UiBindable, UiBindingAppExt},
         parse_blueprint,
     };

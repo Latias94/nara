@@ -426,7 +426,7 @@ impl DebugHud {
                 let tree = document.tree();
                 let root = document.root();
                 let node = tree.inspect_hit_test(root, point.to_array())?;
-                (node != root).then_some((surface.overlay_order(id), (id, node)))
+                (node != root).then_some((surface.overlay_order(), (id, node)))
             })
             .max_by_key(|(order, _)| *order)
             .map(|(_, hit)| hit)

@@ -199,7 +199,7 @@ impl Definition {
         let mut builder = ActionMapBuilder::new(limits);
         for context in self.contexts {
             builder
-                .declare_context(context.context, context.enabled)
+                .declare_context_with_pause(context.context, context.enabled, context.pause_policy)
                 .map_err(E::custom)?;
         }
         if let Some(slots) = self.slots {

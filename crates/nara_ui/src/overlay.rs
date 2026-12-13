@@ -543,7 +543,7 @@ impl OverlayKind {
         if matches!(self, Self::World) {
             order.sort_unstable_by(|a, b| b.front_to_back(a));
         } else {
-            order.sort_unstable_by_key(|entry| surfaces[&entry.ui].overlay_order(entry.ui));
+            order.sort_unstable_by_key(|entry| surfaces[&entry.ui].overlay_order());
         }
     }
 
@@ -684,14 +684,15 @@ pub(crate) fn window_ime(
     let screen_modal = surfaces
         .iter()
         .filter(|(_, surface)| {
-            matches!(surface.mode, UiSurfaceMode::ScreenOverlay { .. })
+            surface.world.visible
+                && matches!(surface.mode, UiSurfaceMode::ScreenOverlay { .. })
                 && (surface.screen_owner == Some(window)
                     || surface
                         .route_owner
                         .is_some_and(|(owner, _)| owner == window))
                 && surface.has_interactive_modal()
         })
-        .max_by_key(|(id, surface)| surface.overlay_order(**id))
+        .max_by_key(|(_, surface)| surface.overlay_order())
         .map(|(&id, _)| id);
     let id = if let Some(modal_id) = screen_modal {
         surfaces
@@ -709,14 +710,15 @@ pub(crate) fn window_ime(
             surfaces
                 .iter()
                 .filter(|(_, surface)| {
-                    matches!(surface.mode, UiSurfaceMode::ScreenOverlay { .. })
+                    surface.world.visible
+                        && matches!(surface.mode, UiSurfaceMode::ScreenOverlay { .. })
                         && (surface.screen_owner == Some(window)
                             || surface
                                 .route_owner
                                 .is_some_and(|(owner, _)| owner == window))
                         && surface.document.tree().focused().is_some()
                 })
-                .max_by_key(|(id, surface)| surface.overlay_order(**id))
+                .max_by_key(|(_, surface)| surface.overlay_order())
                 .map(|(&id, _)| id)
         })?
     };

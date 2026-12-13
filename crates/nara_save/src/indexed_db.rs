@@ -31,7 +31,7 @@ const PROBE_KEY: &str = "@probe";
 const DB_VERSION: u32 = 1;
 const PROBE_TIMEOUT_MS: i32 = 5_000;
 
-/// Transactional browser storage scoped to a stable project UUID and role.
+/// Transactional browser storage scoped to an application or project namespace and role.
 ///
 /// A completed transaction does not prove cross-session persistence. Browsers can give an
 /// embedded game transient or partitioned storage, so the default capability is `Unknown`.
@@ -45,8 +45,12 @@ pub struct IndexedDbSaveBackend {
 
 impl IndexedDbSaveBackend {
     pub fn new(project: DocumentId, role: &str) -> Result<Self, SaveError> {
+        Self::for_namespace(&project.to_string(), role)
+    }
+
+    pub(super) fn for_namespace(namespace: &str, role: &str) -> Result<Self, SaveError> {
         Ok(Self {
-            database: format!("nara.save.{project}"),
+            database: format!("nara.save.{namespace}"),
             role: SaveSlotKey::new(role)?,
             persistence: SavePersistence::Unknown,
             write_unavailable: None,

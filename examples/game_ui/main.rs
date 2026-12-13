@@ -3,13 +3,8 @@
 use std::error::Error;
 
 use nara::{
-    ecs::bevy_ecs::message::MessageReader,
     prelude::*,
-    ui::{
-        FontFace, Ui, UiActionEvent, UiDocument, UiId, UiSounds, UiSurfaceMode, UiValue,
-        binding::{UiBindable, UiBindingAppExt},
-        parse_blueprint,
-    },
+    ui::{UiSounds, parse_blueprint},
 };
 
 mod verify;
@@ -17,32 +12,10 @@ mod verify;
 type ExampleResult<T> = Result<T, Box<dyn Error>>;
 const CUE: &str = "audio/pickup.wav";
 
-#[derive(Debug, Default, Resource)]
+#[derive(Debug, Default, Resource, UiBindable)]
 struct Menu {
     callsign: String,
     pulses: u32,
-}
-
-impl UiBindable for Menu {
-    const FIELDS: &'static [&'static str] = &["callsign", "pulses"];
-
-    fn ui_field(&self, field: &str) -> Option<UiValue> {
-        match field {
-            "callsign" => Some(UiValue::Str(self.callsign.as_str().into())),
-            "pulses" => Some(UiValue::I64(self.pulses.into())),
-            _ => None,
-        }
-    }
-
-    fn set_ui_field(&mut self, field: &str, value: &UiValue) -> bool {
-        if let ("callsign", UiValue::Str(value)) = (field, value)
-            && self.callsign != value.as_ref()
-        {
-            self.callsign = value.to_string();
-            return true;
-        }
-        false
-    }
 }
 
 #[derive(Resource)]
@@ -74,12 +47,9 @@ fn main() -> ExampleResult<()> {
         0,
     )?);
     let world = app.world_mut()?;
-    let id = world.non_send_mut::<Ui>().mount(
-        document,
-        UiSurfaceMode::ScreenOverlay {
-            target: RenderTarget::PrimaryWindow,
-        },
-    );
+    let overlay = UiOverlay::new(document);
+    let id = overlay.id();
+    world.spawn(overlay);
     let sound = AudioClip::from_bytes(include_bytes!("../assets/pickup.wav"))?;
     world.resource_mut::<UiSounds>().insert(CUE, sound);
     app.insert_resource(MenuDocument(id))?

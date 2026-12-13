@@ -1,4 +1,4 @@
-use std::time::Duration;
+use std::{sync::Arc, time::Duration};
 
 use bevy_ecs::resource::Resource;
 use nara_app::tasks::block_on;
@@ -13,14 +13,14 @@ use crate::{
 /// A typed checkpoint slot using the platform's per-user directory by default.
 #[derive(Resource)]
 pub struct DesktopSaveSlot<T, B = FileSaveBackend> {
-    project_id: nara_core::DocumentId,
+    namespace: Arc<str>,
     session: Session<T, B>,
     retry_in: Duration,
 }
 
 impl<T: Schema + Clone> DesktopSaveSlot<T> {
     pub fn new(config: SaveManagerConfig<T>) -> Result<Self, SaveError> {
-        let store = SaveStore::for_app(&config.project_id.to_string())?;
+        let store = SaveStore::for_app(config.namespace())?;
         Ok(Self::with_store(config, store))
     }
 }
@@ -29,7 +29,7 @@ impl<T: Schema + Clone, B: SaveBackend> DesktopSaveSlot<T, B> {
     /// Observes the slot in a caller-supplied store. Load errors are available via `status()`.
     pub fn with_store(config: SaveManagerConfig<T>, store: SaveStore<B>) -> Self {
         let mut slot = Self {
-            project_id: config.project_id,
+            namespace: Arc::clone(&config.namespace),
             session: Session::new(&config, store),
             retry_in: Duration::ZERO,
         };
@@ -49,8 +49,12 @@ impl<T: Schema + Clone, B: SaveBackend> DesktopSaveSlot<T, B> {
         &self.session.view.status
     }
 
-    pub fn project_id(&self) -> nara_core::DocumentId {
-        self.project_id
+    pub fn namespace(&self) -> &str {
+        &self.namespace
+    }
+
+    pub fn has_pending_write(&self) -> bool {
+        self.session.has_pending_write()
     }
 
     pub fn key(&self) -> &SaveSlotKey {

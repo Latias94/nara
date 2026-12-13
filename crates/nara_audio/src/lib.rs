@@ -10,7 +10,7 @@
 //! PCM WAV, Ogg Vorbis, Ogg Opus, and cooked NAUD clips and a loader for NAMX mixes.
 //! [`AudioClipSource`] resolves a stable clip ID into an ECS player with the same transport as
 //! a player created in code. Spatial audio reads propagated scene transforms. 2D playback also
-//! supports [`AudioPosition2d`] as a fallback.
+//! reads [`nara_scene::spatial::Transform2d`] and follows the propagated hierarchy.
 //! Static clips and mixer buses share the same implementation for desktop and Web Audio output.
 
 mod backend;
@@ -60,8 +60,8 @@ pub use player::{
 pub use plugin::{AUDIO_PLUGIN_ID, AudioPlugin, AudioSpatialSet, builtin_audio_schemas};
 pub use source::AudioClipSource;
 pub use spatial::{
-    AttenuationModel, AudioAttenuation, AudioCone3d, AudioListener, AudioOcclusion,
-    AudioOcclusion3d, AudioPosition2d, SpatialAudio, select_audio_listener_3d,
+    AttenuationModel, AudioAttenuation, AudioCone3d, AudioListener2d, AudioOcclusion,
+    AudioOcclusion3d, SpatialAudio2d, select_audio_listener_3d,
 };
 pub use stream::{
     AudioStream, AudioStreamError, AudioStreamFormat, AudioStreamOptions, AudioStreamPlayback,
@@ -73,13 +73,13 @@ pub mod prelude {
     pub use crate::{
         AttenuationModel, AudioAttenuation, AudioBusId, AudioBusMeter, AudioBusSettings, AudioClip,
         AudioClipBank, AudioClipError, AudioClipSource, AudioClockMode, AudioCodec, AudioCone3d,
-        AudioDopplerSettings, AudioError, AudioFinished, AudioListener, AudioListener3d,
+        AudioDopplerSettings, AudioError, AudioFinished, AudioListener2d, AudioListener3d,
         AudioMixAsset, AudioMixer, AudioOcclusion, AudioOcclusion3d, AudioPlayback, AudioPlayer,
-        AudioPlugin, AudioPosition2d, AudioReverbZone3d, AudioSendId, AudioStream,
-        AudioStreamError, AudioStreamFormat, AudioStreamOptions, AudioStreamPlayback,
-        AudioStreamPlayer, AudioStreamSettings, AudioVelocity3d, BusDucking, BusEffectConfig,
+        AudioPlugin, AudioReverbZone3d, AudioSendId, AudioStream, AudioStreamError,
+        AudioStreamFormat, AudioStreamOptions, AudioStreamPlayback, AudioStreamPlayer,
+        AudioStreamSettings, AudioVelocity3d, BusDucking, BusEffectConfig,
         LookaheadLimiterSettings, OneShot, OneShotOptions, PlaybackState, ReverbSendConfig,
-        SpatialAudio, SpatialAudio3d, StreamPlayback,
+        SpatialAudio2d, SpatialAudio3d, StreamPlayback,
     };
     #[cfg(feature = "authoring")]
     pub use crate::{

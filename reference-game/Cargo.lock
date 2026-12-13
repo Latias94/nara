@@ -2800,12 +2800,23 @@ dependencies = [
  "nara_render_core",
  "nara_render_data",
  "nara_scene",
+ "nara_ui_derive",
  "nara_window",
  "serde",
  "swash",
  "thiserror 2.0.21",
  "ttf-parser",
  "wgpu",
+]
+
+[[package]]
+name = "nara_ui_derive"
+version = "0.1.0"
+dependencies = [
+ "proc-macro-crate",
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
 ]
 
 [[package]]

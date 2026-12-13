@@ -320,17 +320,13 @@ fn mock_stream_wraps_large_seeks_and_uses_the_audio_clock_for_tweens() {
 fn ecs_stream_applies_manual_play_live_controls_and_releases_removed_voices() {
     let mut app = App::new();
     app.add_plugins(AudioPlugin::mock()).unwrap();
-    let player = AudioStreamPlayer {
-        bus: AudioBusId::BGM,
-        autoplay: false,
-        paused: true,
-        ..AudioStreamPlayer::default()
-    };
-    let entity = app
-        .world_mut()
-        .unwrap()
-        .spawn((player.clone(), AudioStreamPlayback::with_stream(opus())))
-        .id();
+    let player = AudioStreamPlayer::from_stream(opus())
+        .with_bus(AudioBusId::BGM)
+        .with_autoplay(false)
+        .with_paused(true)
+        .with_volume(1.0)
+        .with_pitch(1.0);
+    let entity = app.world_mut().unwrap().spawn(player).id();
     let state = |app: &App| {
         app.world()
             .get::<AudioStreamPlayback>(entity)
@@ -410,15 +406,10 @@ fn ecs_stream_applies_manual_play_live_controls_and_releases_removed_voices() {
     app.step_fixed(millis(1)).unwrap();
     assert_eq!(meter(&app), AudioBusMeter::default());
 
-    app.world_mut().unwrap().entity_mut(entity).insert((
-        AudioStreamPlayer {
-            autoplay: true,
-            looping: true,
-            paused: false,
-            ..player
-        },
-        AudioStreamPlayback::with_stream(opus()),
-    ));
+    let music = AudioStreamPlayer::music(opus());
+    assert!(music.looping);
+    assert_eq!(music.bus, AudioBusId::BGM);
+    app.world_mut().unwrap().entity_mut(entity).insert(music);
     step_until(&mut app, |app| meter(app).peak_left > 0.17);
     app.world_mut().unwrap().despawn(entity);
     app.step_fixed(millis(1)).unwrap();
@@ -432,13 +423,7 @@ fn ecs_stream_reports_typed_errors_and_retries_on_manual_play() {
     let entity = app
         .world_mut()
         .unwrap()
-        .spawn((
-            AudioStreamPlayer {
-                bus: AudioBusId::new("missing"),
-                ..AudioStreamPlayer::default()
-            },
-            AudioStreamPlayback::with_stream(opus()),
-        ))
+        .spawn(AudioStreamPlayer::from_stream(opus()).with_bus(AudioBusId::new("missing")))
         .id();
     app.step_fixed(millis(1)).unwrap();
     let playback = app.world().get::<AudioStreamPlayback>(entity).unwrap();
@@ -475,13 +460,7 @@ fn entity_cloning_reuses_the_stream_and_creates_an_independent_voice() {
     let original = app
         .world_mut()
         .unwrap()
-        .spawn((
-            AudioStreamPlayer {
-                paused: true,
-                ..Default::default()
-            },
-            AudioStreamPlayback::with_stream(opus()),
-        ))
+        .spawn(AudioStreamPlayer::from_stream(opus()).with_paused(true))
         .id();
     app.step_fixed(millis(1)).unwrap();
     let world = app.world_mut().unwrap();

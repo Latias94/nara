@@ -129,6 +129,10 @@ impl<T: Schema + Clone, B: SaveBackend> Session<T, B> {
             || (self.store.backend().capabilities().writable && self.queued.is_some())
     }
 
+    pub(super) fn has_pending_write(&self) -> bool {
+        self.queued.is_some() || self.unresolved.is_some()
+    }
+
     pub(super) async fn advance(
         &mut self,
         operation_id: impl FnMut(&B) -> Result<SaveOperationId, SaveError>,

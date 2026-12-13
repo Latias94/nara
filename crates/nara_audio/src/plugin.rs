@@ -15,7 +15,7 @@ use crate::{
     player::{sync_player_clocks, update_gameplay_players, update_realtime_players},
     setup_audio,
     source::{hydrate_audio_sources, restart_recovered_audio_sources},
-    stream::update_stream_players,
+    stream::{sync_stream_clocks, update_gameplay_streams, update_realtime_streams},
 };
 
 pub const AUDIO_PLUGIN_ID: PluginId = PluginId::new("nara.audio");
@@ -38,7 +38,8 @@ pub struct AudioSpatialSet;
 /// `AssetPlugin` first to load these assets synchronously during app setup.
 /// With the `scene-runtime` feature, install `ScenePlugin` first to load scenes containing
 /// authored clip sources during app setup.
-/// `Spatial3dPlugin` propagates poses for 3D audio. Reverb zones use named sends configured on
+/// `SpatialPlugin` and `Spatial3dPlugin` propagate poses for parented 2D and 3D audio.
+/// Reverb zones use named sends configured on
 /// the mixer. [`crate::AudioDopplerSettings`] controls Doppler, and [`AudioOcclusion3d`] applies
 /// the obstruction supplied by gameplay to individual spatial voices.
 #[derive(Clone, Copy, Debug, Default)]
@@ -90,7 +91,10 @@ impl Plugin for AudioPlugin {
         if app.has_plugin(nara_scene::SCENE_PLUGIN_ID) {
             register_clip_source(app)?;
         }
-        app.add_systems(CoreStage::First, (sync_gameplay_pause, sync_player_clocks))?;
+        app.add_systems(
+            CoreStage::First,
+            (sync_gameplay_pause, sync_player_clocks, sync_stream_clocks),
+        )?;
         app.add_systems(
             CoreStage::FixedUpdate,
             (
@@ -98,7 +102,7 @@ impl Plugin for AudioPlugin {
                 advance_gameplay_clock,
                 (
                     update_gameplay_players,
-                    update_stream_players,
+                    update_gameplay_streams,
                     restart_recovered_audio_sources.run_if(resource_exists::<RuntimeAssetSource>),
                 )
                     .chain_ignore_deferred()
@@ -114,6 +118,7 @@ impl Plugin for AudioPlugin {
             (
                 advance_realtime_clock,
                 update_realtime_players.in_set(AudioSpatialSet),
+                update_realtime_streams,
             )
                 .chain(),
         )?;

@@ -4,6 +4,7 @@ use std::{
     cell::{Ref, RefCell, RefMut},
     collections::BTreeMap,
     rc::Rc,
+    sync::atomic::{AtomicU64, Ordering},
 };
 
 use fret_core::{Ray3, UiAction, WorldUiFace, WorldUiHit, WorldUiQuad};
@@ -29,6 +30,13 @@ use crate::{
 /// Identity of a mounted UI document in an app.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct UiId(u64);
+
+impl UiId {
+    pub(crate) fn allocate() -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        Self(NEXT.fetch_add(1, Ordering::Relaxed))
+    }
+}
 
 /// The destination and coordinate space of an authored UI document.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -142,53 +150,68 @@ pub struct UiActionEvent {
 pub struct Ui {
     pub(crate) surfaces: Rc<RefCell<BTreeMap<UiId, Surface>>>,
     pub(crate) world_mounts: BTreeMap<Entity, MountedWorldSurface>,
+    pub(crate) overlay_mounts: BTreeMap<Entity, UiId>,
     #[cfg(feature = "wgpu")]
     pub(crate) detached_routes: RefCell<std::collections::BTreeSet<WindowId>>,
-    next: u64,
+    mount_order: u64,
 }
 
 impl Ui {
     pub fn mount(&mut self, document: UiDocument, mode: UiSurfaceMode) -> UiId {
-        let mut surfaces = self.surfaces.borrow_mut();
-        loop {
-            self.next = self.next.wrapping_add(1);
-            let id = UiId(self.next);
-            if let std::collections::btree_map::Entry::Vacant(entry) = surfaces.entry(id) {
-                entry.insert(Surface {
-                    document,
-                    mode,
-                    overlay_z_order: 0,
-                    safe_area_mode: UiSafeAreaMode::default(),
-                    bound_entity: None,
-                    binding_generation: 0,
-                    world_entity: None,
-                    world: WorldSurfaceSettings::default(),
-                    presented: None,
-                    #[cfg(feature = "wgpu")]
-                    world_presented: BTreeMap::new(),
-                    #[cfg(feature = "wgpu")]
-                    world_images: HashMap::new(),
-                    #[cfg(feature = "wgpu")]
-                    world_focus: None,
-                    #[cfg(feature = "wgpu")]
-                    world_input_revision: 0,
-                    work: UiFrameWork::default(),
-                    asset: None,
-                    reload_error: None,
-                    #[cfg(feature = "wgpu")]
-                    pending_patch: None,
-                    #[cfg(feature = "wgpu")]
-                    routing: Default::default(),
-                    #[cfg(feature = "wgpu")]
-                    route_owner: None,
-                    #[cfg(feature = "wgpu")]
-                    screen_owner: None,
-                    #[cfg(feature = "wgpu")]
-                    ime_client: None,
-                });
-                return id;
-            }
-        }
+        let id = UiId::allocate();
+        self.mount_at(id, document, mode);
+        id
+    }
+
+    /// Mounts a screen overlay on the primary window.
+    pub fn mount_overlay(&mut self, document: UiDocument) -> UiId {
+        self.mount(
+            document,
+            UiSurfaceMode::ScreenOverlay {
+                target: RenderTarget::PrimaryWindow,
+            },
+        )
+    }
+
+    pub(crate) fn mount_at(&mut self, id: UiId, document: UiDocument, mode: UiSurfaceMode) {
+        self.mount_order = self.mount_order.wrapping_add(1);
+        self.surfaces.borrow_mut().insert(
+            id,
+            Surface {
+                document,
+                mode,
+                overlay_z_order: 0,
+                #[cfg(feature = "wgpu")]
+                mount_order: self.mount_order,
+                safe_area_mode: UiSafeAreaMode::default(),
+                bound_entity: None,
+                binding_generation: 0,
+                world_entity: None,
+                world: WorldSurfaceSettings::default(),
+                presented: None,
+                #[cfg(feature = "wgpu")]
+                world_presented: BTreeMap::new(),
+                #[cfg(feature = "wgpu")]
+                world_images: HashMap::new(),
+                #[cfg(feature = "wgpu")]
+                world_focus: None,
+                #[cfg(feature = "wgpu")]
+                world_input_revision: 0,
+                work: UiFrameWork::default(),
+                asset: None,
+                reload_error: None,
+                #[cfg(feature = "wgpu")]
+                pending_patch: None,
+                #[cfg(feature = "wgpu")]
+                routing: Default::default(),
+                #[cfg(feature = "wgpu")]
+                route_owner: None,
+                #[cfg(feature = "wgpu")]
+                screen_owner: None,
+                #[cfg(feature = "wgpu")]
+                ime_client: None,
+            },
+        );
     }
 
     pub fn unmount(&mut self, id: UiId) -> Option<UiDocument> {
@@ -412,6 +435,8 @@ pub(crate) struct Surface {
     pub(crate) document: UiDocument,
     pub(crate) mode: UiSurfaceMode,
     pub(crate) overlay_z_order: i32,
+    #[cfg(feature = "wgpu")]
+    mount_order: u64,
     pub(crate) safe_area_mode: UiSafeAreaMode,
     bound_entity: Option<Option<Entity>>,
     pub(crate) binding_generation: u64,
@@ -476,8 +501,8 @@ impl WorldTargetPresentation {
 
 #[cfg(feature = "wgpu")]
 impl Surface {
-    pub(crate) fn overlay_order(&self, id: UiId) -> (i32, UiId) {
-        (self.overlay_z_order, id)
+    pub(crate) fn overlay_order(&self) -> (i32, u64) {
+        (self.overlay_z_order, self.mount_order)
     }
 
     pub(crate) fn has_interactive_modal(&self) -> bool {

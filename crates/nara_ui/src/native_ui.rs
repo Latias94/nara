@@ -432,7 +432,8 @@ fn route_ui(
             .map(|frame| frame.window)
             .or(surface.screen_owner)
             .filter(|window| {
-                handles.is_none_or(|handles| handles.is_surface_target_active(*window))
+                surface.world.visible
+                    && handles.is_none_or(|handles| handles.is_surface_target_active(*window))
             })
             .zip(seats.pointer_seat(id));
         if owner != surface.route_owner {
@@ -485,7 +486,7 @@ fn route_ui(
     }
     routes
         .order
-        .sort_unstable_by_key(|id| std::cmp::Reverse(surfaces[id].overlay_order(*id)));
+        .sort_unstable_by_key(|id| std::cmp::Reverse(surfaces[id].overlay_order()));
     routes.deferred_from = input.edges().len();
     for index in 0..input.edges().len() {
         if navigation_edge(&input.edges()[index].kind) {

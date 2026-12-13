@@ -23,11 +23,13 @@ use super::{
     sends::{VoiceSendBus, VoiceSendControl, VoiceSendTap},
 };
 
-/// Selects the schedule and playback clock for an ECS clip player.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+/// Selects the schedule and playback clock for an ECS audio player.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, nara_reflect::SchemaValue)]
 pub enum AudioClockMode {
     #[default]
+    #[schema(discriminant = 0)]
     Gameplay,
+    #[schema(discriminant = 1)]
     Realtime,
 }
 

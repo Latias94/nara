@@ -1,9 +1,8 @@
 use std::{sync::Arc, time::Duration};
 
 use bevy_ecs::{
-    entity::{ComponentCloneCtx, SourceComponent},
     lifecycle::HookContext,
-    prelude::{Component, Query, Res, ResMut},
+    prelude::{Changed, Commands, Component, Entity, Query, Res, ResMut},
     world::DeferredWorld,
 };
 use kira::Tween;
@@ -15,7 +14,7 @@ use nara_core::AssetId;
 use nara_reflect::Schema;
 
 use crate::{
-    AudioBusId, AudioError, AudioMixer, PlaybackState,
+    AudioBusId, AudioClockMode, AudioError, AudioMixer, PlaybackState,
     mixer::{validate_pitch, validate_volume},
 };
 
@@ -24,7 +23,7 @@ use super::{
     start_stream,
 };
 
-/// Authored stream selection and controls on the gameplay clock.
+/// Stream selection and controls for a seekable Vorbis or Opus track.
 ///
 /// A newly attached stream applies `autoplay` once. Selecting a different clip or live source
 /// applies `autoplay` again. The bus is selected at start. Call [`AudioStreamPlayback::play`]
@@ -52,6 +51,12 @@ pub struct AudioStreamPlayer {
     pub looping: bool,
     pub paused: bool,
     pub autoplay: bool,
+    pub priority: u8,
+    pub clock_mode: AudioClockMode,
+    pub despawn_on_finish: bool,
+    /// A code-provided source. When present, it takes precedence over `clip`.
+    #[schema(skip)]
+    pub stream: Option<AudioStream>,
 }
 
 impl Default for AudioStreamPlayer {
@@ -64,6 +69,10 @@ impl Default for AudioStreamPlayer {
             looping: false,
             paused: false,
             autoplay: true,
+            priority: 0,
+            clock_mode: AudioClockMode::Gameplay,
+            despawn_on_finish: false,
+            stream: None,
         }
     }
 }
@@ -77,6 +86,86 @@ impl AudioStreamPlayer {
             ..Self::default()
         }
     }
+
+    /// Creates an autoplaying, non-looping SFX stream player.
+    #[must_use]
+    pub fn from_stream(stream: AudioStream) -> Self {
+        Self {
+            stream: Some(stream),
+            ..Self::default()
+        }
+    }
+
+    /// Plays the entire track on the BGM bus and repeats it on completion.
+    #[must_use]
+    pub fn music(stream: AudioStream) -> Self {
+        Self::from_stream(stream)
+            .with_bus(AudioBusId::BGM)
+            .with_looping(true)
+    }
+
+    /// Plays once and despawns when the track finishes.
+    #[must_use]
+    pub fn one_shot(stream: AudioStream) -> Self {
+        Self::from_stream(stream).with_despawn_on_finish(true)
+    }
+
+    /// Sets the linear gain in `0.0..=2.0`.
+    #[must_use]
+    pub fn with_volume(mut self, volume: f32) -> Self {
+        self.volume = volume;
+        self
+    }
+
+    /// Selects the bus for the next playback.
+    #[must_use]
+    pub fn with_bus(mut self, bus: AudioBusId) -> Self {
+        self.bus = bus;
+        self
+    }
+
+    #[must_use]
+    pub fn with_looping(mut self, looping: bool) -> Self {
+        self.looping = looping;
+        self
+    }
+
+    /// Sets the playback rate in `0.25..=4.0`.
+    #[must_use]
+    pub fn with_pitch(mut self, pitch: f32) -> Self {
+        self.pitch = pitch;
+        self
+    }
+
+    #[must_use]
+    pub fn with_paused(mut self, paused: bool) -> Self {
+        self.paused = paused;
+        self
+    }
+
+    #[must_use]
+    pub fn with_autoplay(mut self, autoplay: bool) -> Self {
+        self.autoplay = autoplay;
+        self
+    }
+
+    #[must_use]
+    pub fn with_priority(mut self, priority: u8) -> Self {
+        self.priority = priority;
+        self
+    }
+
+    #[must_use]
+    pub fn with_clock_mode(mut self, clock_mode: AudioClockMode) -> Self {
+        self.clock_mode = clock_mode;
+        self
+    }
+
+    #[must_use]
+    pub fn with_despawn_on_finish(mut self, despawn_on_finish: bool) -> Self {
+        self.despawn_on_finish = despawn_on_finish;
+        self
+    }
 }
 
 fn clear_playback(mut world: DeferredWorld<'_>, context: HookContext) {
@@ -87,12 +176,10 @@ fn clear_playback(mut world: DeferredWorld<'_>, context: HookContext) {
 
 /// Transport and status attached to an [`AudioStreamPlayer`].
 ///
-/// Play and stop are applied on the next fixed update. The last request before the update wins.
+/// Play and stop are applied on the player's next clock update. The last request wins.
 /// Change the player's `paused` field to hold or resume its current voice.
 #[derive(Component, Default)]
-#[component(clone_behavior = Custom(clone_stream_source))]
 pub struct AudioStreamPlayback {
-    stream: Option<AudioStream>,
     asset: Option<StreamAsset>,
     source: Option<Arc<StreamSource>>,
     voice: Option<PlayerVoice>,
@@ -101,30 +188,7 @@ pub struct AudioStreamPlayback {
     error: Option<AudioError>,
 }
 
-fn clone_stream_source(source: &SourceComponent, context: &mut ComponentCloneCtx) {
-    let cloned = source
-        .read::<AudioStreamPlayback>()
-        .and_then(|playback| playback.stream.clone())
-        .map(AudioStreamPlayback::with_stream)
-        .unwrap_or_default();
-    context.write_target_component(cloned);
-}
-
 impl AudioStreamPlayback {
-    /// Supplies an in-memory or file stream for a code-first player.
-    #[must_use]
-    pub fn with_stream(stream: AudioStream) -> Self {
-        Self {
-            stream: Some(stream),
-            ..Self::default()
-        }
-    }
-
-    /// Overrides the authored clip until cleared. A new source applies autoplay again.
-    pub fn set_stream(&mut self, stream: Option<AudioStream>) {
-        self.stream = stream;
-    }
-
     /// Starts from the beginning using the player's current settings.
     pub fn play(&mut self) {
         self.request = Some(Request::Play);
@@ -148,7 +212,7 @@ impl AudioStreamPlayback {
         self.voice.as_ref().map(|voice| voice.playback.position())
     }
 
-    /// Returns the most recent start, transport, or decode failure observed by a fixed update.
+    /// Returns the most recent start, transport, or decode failure.
     #[must_use]
     pub fn error(&self) -> Option<&AudioError> {
         self.error.as_ref()
@@ -171,7 +235,7 @@ impl AudioStreamPlayback {
         mixer: &mut AudioMixer,
         assets: Option<(&RuntimeAssetSource, u64)>,
     ) {
-        let stream = if let Some(stream) = self.stream.clone() {
+        let stream = if let Some(stream) = player.stream.clone() {
             self.asset = None;
             stream
         } else if let Some(clip) = player.clip {
@@ -356,6 +420,8 @@ struct Controls {
     pitch: f32,
     looping: bool,
     paused: bool,
+    priority: u8,
+    clock_mode: AudioClockMode,
 }
 
 impl From<&AudioStreamPlayer> for Controls {
@@ -365,6 +431,8 @@ impl From<&AudioStreamPlayer> for Controls {
             pitch: player.pitch,
             looping: player.looping,
             paused: player.paused,
+            priority: player.priority,
+            clock_mode: player.clock_mode,
         }
     }
 }
@@ -394,7 +462,7 @@ impl PlayerVoice {
         let output = mixer.output();
         let route = mixer.sound_bus(&player.bus)?;
         let playback = start_stream(stream, &player.bus, settings, output, |data| {
-            route.play_gameplay(data)
+            route.play_ecs_stream(data, controls.clock_mode, controls.priority)
         })?;
         Ok(Self { playback, controls })
     }
@@ -420,23 +488,67 @@ impl PlayerVoice {
         if controls.paused != self.controls.paused {
             self.playback.set_paused(controls.paused);
         }
+        if controls.priority != self.controls.priority {
+            self.playback.voice.set_priority(controls.priority);
+        }
+        if controls.clock_mode != self.controls.clock_mode {
+            self.playback.voice.set_clock_mode(controls.clock_mode);
+        }
         self.controls = controls;
         Ok(())
     }
 }
 
-pub(crate) fn update_stream_players(
-    mut mixer: ResMut<AudioMixer>,
-    mut players: Query<(&AudioStreamPlayer, &mut AudioStreamPlayback)>,
-    source: Option<Res<RuntimeAssetSource>>,
-    server: Option<Res<AssetServer>>,
-) {
-    let assets = source.as_deref().zip(
-        server
-            .as_deref()
-            .map(AssetServer::runtime_source_generation),
-    );
-    for (player, mut playback) in &mut players {
-        playback.update(player, &mut mixer, assets);
+#[derive(bevy_ecs::system::SystemParam)]
+pub(crate) struct StreamPlayerUpdate<'w, 's> {
+    commands: Commands<'w, 's>,
+    mixer: ResMut<'w, AudioMixer>,
+    players: Query<
+        'w,
+        's,
+        (
+            Entity,
+            &'static AudioStreamPlayer,
+            &'static mut AudioStreamPlayback,
+        ),
+    >,
+    source: Option<Res<'w, RuntimeAssetSource>>,
+    server: Option<Res<'w, AssetServer>>,
+}
+
+impl StreamPlayerUpdate<'_, '_> {
+    fn run(&mut self, clock_mode: AudioClockMode) {
+        let assets = self.source.as_deref().zip(
+            self.server
+                .as_deref()
+                .map(AssetServer::runtime_source_generation),
+        );
+        for (entity, player, mut playback) in &mut self.players {
+            if player.clock_mode != clock_mode {
+                continue;
+            }
+            playback.update(player, &mut self.mixer, assets);
+            if player.despawn_on_finish && playback.state == PlaybackState::Finished {
+                self.commands.entity(entity).try_despawn();
+            }
+        }
     }
+}
+
+pub(crate) fn sync_stream_clocks(
+    players: Query<(&AudioStreamPlayer, &AudioStreamPlayback), Changed<AudioStreamPlayer>>,
+) {
+    for (player, playback) in &players {
+        if let Some(voice) = &playback.voice {
+            voice.playback.voice.set_clock_mode(player.clock_mode);
+        }
+    }
+}
+
+pub(crate) fn update_gameplay_streams(mut players: StreamPlayerUpdate) {
+    players.run(AudioClockMode::Gameplay);
+}
+
+pub(crate) fn update_realtime_streams(mut players: StreamPlayerUpdate) {
+    players.run(AudioClockMode::Realtime);
 }

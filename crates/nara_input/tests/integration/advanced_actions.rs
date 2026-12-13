@@ -564,18 +564,24 @@ fn native_vectors_use_digital_diagonals_with_radial_gamepad_input() {
 #[cfg(feature = "serde")]
 #[test]
 fn definitions_round_trip_trigger_and_native_axis_bindings() {
-    use nara_input::{ActionMapDefinition, ActionTrigger, ActionValueKind, GamepadButton};
+    use nara_input::{
+        ActionMapDefinition, ActionTrigger, ActionValueKind, GamepadButton, PausePolicy,
+        TriggerClock,
+    };
 
     let mut builder = ActionMapBuilder::new(ActionMapLimits::default());
     builder
-        .declare_context(ActionContext::gameplay(), true)
+        .declare_context_with_pause(ActionContext::gameplay(), true, PausePolicy::Continue)
         .unwrap();
     let bindings = [
         ActionBinding::gamepad_button(action("confirm"), GamepadButton::South).with_chord(&[
             InputBinding::GamepadButton(GamepadButton::LeftShoulder.code()),
         ]),
-        ActionBinding::key(action("evade"), KeyCode::Space)
-            .with_double_tap(Duration::from_millis(250), Duration::from_millis(150)),
+        ActionBinding::key(action("evade"), KeyCode::Space).with_double_tap_on(
+            Duration::from_millis(250),
+            Duration::from_millis(150),
+            TriggerClock::Fixed,
+        ),
         ActionBinding::mouse_motion_axis(action("look-x"), MouseAxis::X),
         ActionBinding::mouse_wheel_axis(action("zoom"), MouseAxis::Y),
     ];
@@ -598,6 +604,11 @@ fn definitions_round_trip_trigger_and_native_axis_bindings() {
     assert!(ron.contains("trigger:DoubleTap"));
     let decoded: ActionMapDefinition = ron::from_str(&ron).unwrap();
     assert_eq!(decoded.bindings(), definition.bindings());
+    assert_eq!(decoded.contexts(), definition.contexts());
+    assert_eq!(
+        decoded.bindings()[1].trigger().clock(),
+        Some(TriggerClock::Fixed)
+    );
     assert_eq!(decoded.bindings()[2].trigger(), &ActionTrigger::Down);
     assert_eq!(
         decoded.value_kind(&action("look"), &ActionContext::gameplay()),
@@ -606,6 +617,7 @@ fn definitions_round_trip_trigger_and_native_axis_bindings() {
     let json = serde_json::to_string(&definition).unwrap();
     let decoded: ActionMapDefinition = serde_json::from_str(&json).unwrap();
     assert_eq!(decoded.bindings(), definition.bindings());
+    assert_eq!(decoded.contexts(), definition.contexts());
 }
 
 #[test]

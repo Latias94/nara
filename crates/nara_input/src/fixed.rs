@@ -4,8 +4,8 @@ use nara_app::FixedTime;
 use nara_ecs::{DetectChangesMut, Res, ResMut, Resource, error::BevyError};
 
 use crate::{
-    ActionBuffer, ActionContext, ActionEdge, ActionId, ActionState, ActionValue, InputSeatId,
-    MAX_ACTION_BINDINGS, MAX_SEAT_ACTION_MAPS,
+    ActionBuffer, ActionContext, ActionEdge, ActionId, ActionMaps, ActionState, ActionValue,
+    InputSeatId, MAX_ACTION_BINDINGS, MAX_SEAT_ACTION_MAPS,
 };
 
 #[cfg(feature = "replay")]
@@ -86,12 +86,14 @@ pub struct RecordedActions {
 
 pub(crate) fn publish_fixed_actions(
     time: Res<FixedTime>,
+    maps: Res<ActionMaps>,
     mut live: ResMut<ActionState>,
     mut fixed: ResMut<FixedActionState>,
     mut buffer: ResMut<ActionBuffer>,
     #[cfg(feature = "replay")] replay: Option<ResMut<FixedInputReplay>>,
 ) -> Result<(), BevyError> {
     let live = live.bypass_change_detection();
+    live.advance_fixed(&maps, time.elapsed());
     #[cfg(feature = "replay")]
     if let Some(mut replay) = replay {
         if replay.take_clear_buffer() {

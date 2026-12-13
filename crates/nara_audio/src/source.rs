@@ -10,7 +10,7 @@ use nara_core::AssetId;
 use nara_reflect::Schema;
 
 use crate::{
-    AudioBusId, AudioClip, AudioError, AudioPlayback, AudioPlayer, SpatialAudio,
+    AudioBusId, AudioClip, AudioError, AudioPlayback, AudioPlayer, SpatialAudio2d,
     mixer::validate_volume,
 };
 
@@ -104,7 +104,7 @@ pub(super) fn hydrate_audio_sources(
                             .get_mut::<AudioPlayback>()
                             .map(|mut playback| std::mem::take(&mut *playback))
                             .unwrap_or_default();
-                        entity.remove::<(AudioPlayer, SpatialAudio)>();
+                        entity.remove::<(AudioPlayer, SpatialAudio2d)>();
                         let error = AudioError::ClipLoadFailed(error.to_string());
                         if same_clip {
                             playback.fail_same_clip_request(error);
@@ -134,12 +134,12 @@ pub(super) fn hydrate_audio_sources(
         player.autoplay = source.autoplay;
         entity.try_insert(player);
         if source.spatial {
-            entity.try_insert_if_new(SpatialAudio {
+            entity.try_insert_if_new(SpatialAudio2d {
                 min_distance: 1.0,
                 max_distance: 10.0,
             });
         } else {
-            entity.try_remove::<SpatialAudio>();
+            entity.try_remove::<SpatialAudio2d>();
         }
     }
 }
@@ -185,7 +185,7 @@ fn remove_audio_source(mut world: DeferredWorld<'_>, context: HookContext) {
         .entity(context.entity)
         .queue_silenced(|mut entity: EntityWorldMut| {
             if !entity.contains::<AudioClipSource>() {
-                entity.remove::<(AudioPlayer, SpatialAudio, AudioClipRequest)>();
+                entity.remove::<(AudioPlayer, SpatialAudio2d, AudioClipRequest)>();
             }
         });
 }

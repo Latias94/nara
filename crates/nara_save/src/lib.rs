@@ -52,8 +52,8 @@ pub mod prelude {
         all(feature = "web-save", target_arch = "wasm32", target_os = "unknown")
     ))]
     pub use crate::manager::{
-        LastWriteWins, ManagedSaveSlot, SaveManager, SaveManagerConfig, SaveMerge, SavePlugin,
-        SaveSlotStatus,
+        LastWriteWins, ManagedSaveSlot, RegisterSaveSlotError, ReplacedSaveSlot, SaveAppExt,
+        SaveManager, SaveManagerConfig, SaveMerge, SavePlugin, SaveSlotStatus,
     };
     #[cfg(any(unix, windows))]
     pub use crate::{FileSaveBackend, manager::DesktopSaveSlot};
@@ -230,6 +230,10 @@ pub enum SaveError {
     InvalidSlot(String),
     #[error("invalid save application ID {0:?}")]
     InvalidAppId(String),
+    #[error("save namespace {actual:?} does not match the manager namespace {expected:?}")]
+    WrongNamespace { expected: String, actual: String },
+    #[error("save slot {0:?} is already registered")]
+    SlotAlreadyRegistered(String),
     #[error("the platform user data directory could not be determined")]
     UserDataDirectoryUnavailable,
     #[error("save at {0} does not exist")]

@@ -6,6 +6,7 @@ use nara_ecs::Resource;
 use crate::{
     ActionBinding, ActionContext, ActionMapBindings, ActionMapBuilder, ActionMapDefinition,
     ActionMapError, ActionMapLimitKind, InputBinding, InputSeatId, MAX_ACTION_CONTEXTS,
+    PausePolicy,
     definition::{RebindPolicy, check_limit},
 };
 
@@ -255,6 +256,19 @@ impl ActionMap {
     #[must_use]
     pub fn is_context_enabled(&self, context: &ActionContext) -> bool {
         self.context_token(context).is_some()
+    }
+
+    #[must_use]
+    pub fn pause_policy(&self, context: &ActionContext) -> Option<PausePolicy> {
+        Some(self.definition().contexts()[self.definition().context_index(context)?].pause_policy)
+    }
+
+    pub(crate) fn binding_pause_policy(&self, index: usize) -> PausePolicy {
+        self.definition()
+            .binding_context_index(index)
+            .map_or(PausePolicy::Freeze, |slot| {
+                self.definition().contexts()[slot].pause_policy
+            })
     }
 
     pub(crate) fn context_token(&self, context: &ActionContext) -> Option<&Arc<()>> {

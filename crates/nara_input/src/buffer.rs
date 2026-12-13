@@ -2,7 +2,7 @@ use std::{collections::BTreeMap, time::Duration};
 
 use nara_ecs::Resource;
 
-use crate::{ActionContext, ActionEdge, ActionPhase, InputSeatId};
+use crate::{ActionContext, ActionEdge, ActionMaps, ActionPhase, InputSeatId, PausePolicy};
 
 /// Single-use action presses retained per seat for a caller-defined interval of simulation time.
 /// [`crate::InputPlugin`] ages it once per fixed tick, then records configured presses from
@@ -78,6 +78,13 @@ impl ActionBuffer {
     /// Discards every pending buffered press across all seats while keeping window definitions.
     pub fn clear(&mut self) {
         self.pending.clear();
+    }
+
+    pub(crate) fn discard_paused(&mut self, maps: &ActionMaps) {
+        let gameplay = ActionContext::gameplay();
+        self.pending.retain(|&seat, _| {
+            maps.get(seat).and_then(|map| map.pause_policy(&gameplay)) != Some(PausePolicy::Discard)
+        });
     }
 
     pub fn consume(&mut self, action: &str) -> bool {

@@ -178,33 +178,28 @@ mod native {
             .world_mut()
             .unwrap()
             .resource_mut::<SaveManager<ProgressV2>>();
-        let current = SaveManagerConfig::new(old.project_id, old.slot.clone()).with_migration(
-            |old: Progress| {
+        let current = SaveManagerConfig::with_namespace(old.namespace.clone(), old.slot.clone())
+            .with_migration(|old: Progress| {
                 Ok(ProgressV2 {
                     level: old.level,
                     discoveries: old.discoveries,
                     intro_complete: true,
                 })
-            },
-        );
+            });
         let other_key = SaveSlotKey::new("slot_two").unwrap();
-        let other = SaveManagerConfig::new(old.project_id, other_key.clone());
-        assert!(
-            manager
-                .insert(ManagedSaveSlot::with_store(
-                    current,
-                    SaveStore::in_dir(directory.path())
-                ))
-                .is_none()
-        );
-        assert!(
-            manager
-                .insert(ManagedSaveSlot::with_store(
-                    other,
-                    SaveStore::in_dir(directory.path())
-                ))
-                .is_none()
-        );
+        let other = SaveManagerConfig::with_namespace(old.namespace.clone(), other_key.clone());
+        manager
+            .try_insert(ManagedSaveSlot::with_store(
+                current,
+                SaveStore::in_dir(directory.path()),
+            ))
+            .unwrap();
+        manager
+            .try_insert(ManagedSaveSlot::with_store(
+                other,
+                SaveStore::in_dir(directory.path()),
+            ))
+            .unwrap();
         let migrated = ProgressV2 {
             level: 3,
             discoveries: 2,
@@ -325,7 +320,7 @@ mod native {
     #[test]
     fn a_redundant_local_checkpoint_still_observes_external_updates() {
         let backend = MemorySaveBackend::default();
-        let config = SaveManagerConfig::new(config().project_id, config().slot);
+        let config = config().with_merge(LastWriteWins);
         let mut slot =
             DesktopSaveSlot::with_store(config.clone(), SaveStore::with_backend(backend.clone()));
         slot.checkpoint(Progress::new(5, 1)).unwrap();
@@ -534,29 +529,120 @@ mod native {
     }
 
     #[test]
-    fn save_manager_open_rejects_mismatched_project_id_on_same_slot() {
+    fn save_manager_rejects_cross_project_same_slot() {
+        reject_foreign_namespace("progress");
+    }
+
+    #[test]
+    fn save_manager_rejects_cross_project_different_slot() {
+        reject_foreign_namespace("other_slot");
+    }
+
+    fn reject_foreign_namespace(foreign_slot: &str) {
         let dir = tempfile::tempdir().unwrap();
         let first = config();
         let second_project: DocumentId = "5a0dc93e-8d9d-4c8d-b2d1-93c8a1f05f11".parse().unwrap();
-        assert_ne!(first.project_id, second_project);
-
         let mut manager = SaveManager::<Progress>::default();
-        manager.insert(ManagedSaveSlot::with_store(
-            first.clone(),
-            SaveStore::in_dir(dir.path()),
-        ));
-
-        let conflicting = SaveManagerConfig::new(second_project, first.slot.clone());
+        manager
+            .try_insert(ManagedSaveSlot::with_store(
+                first.clone(),
+                SaveStore::in_dir(dir.path()),
+            ))
+            .unwrap();
+        let conflicting =
+            SaveManagerConfig::new(second_project, SaveSlotKey::new(foreign_slot).unwrap());
+        let make_slot =
+            || ManagedSaveSlot::with_store(conflicting.clone(), SaveStore::in_dir(dir.path()));
+        assert!(
+            matches!(manager.open(conflicting.clone()), Err(SaveError::WrongNamespace { expected, actual })
+            if expected == first.namespace() && actual == second_project.to_string())
+        );
         assert!(matches!(
-            manager.open(conflicting),
-            Err(SaveError::InvalidAppId(id)) if id == second_project.to_string()
+            manager.try_insert(make_slot()),
+            Err(SaveError::WrongNamespace { .. })
         ));
-
-        let other_slot =
-            SaveManagerConfig::new(second_project, SaveSlotKey::new("other_slot").unwrap());
         assert!(matches!(
-            manager.open(other_slot),
-            Err(SaveError::InvalidAppId(id)) if id == second_project.to_string()
+            manager.replace(make_slot()),
+            Err(SaveError::WrongNamespace { .. })
+        ));
+        assert_eq!(manager.slots.len(), 1);
+        assert_eq!(
+            manager.get("progress").unwrap().namespace(),
+            first.namespace()
+        );
+    }
+
+    #[test]
+    fn same_project_replacement_returns_the_displaced_slot_and_pending_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let blocked = dir.path().join("blocked");
+        std::fs::write(&blocked, b"regular file").unwrap();
+        let mut old = ManagedSaveSlot::with_store(config(), SaveStore::in_dir(&blocked));
+        assert!(old.checkpoint(Progress::new(3, 1)).is_err());
+        let mut manager = SaveManager::default();
+        manager.try_insert(old).unwrap();
+        let make_slot = || ManagedSaveSlot::with_store(config(), SaveStore::in_dir(dir.path()));
+        assert!(
+            matches!(manager.try_insert(make_slot()), Err(SaveError::SlotAlreadyRegistered(name)) if name == "progress")
+        );
+        let previous = manager.replace(make_slot()).unwrap().unwrap();
+        assert!(previous.had_pending_write);
+        assert!(previous.slot.has_pending_write());
+        let new = manager.get_mut("progress").unwrap();
+        assert!(!new.has_pending_write());
+        new.checkpoint(Progress::new(4, 2)).unwrap();
+        assert_eq!(new.snapshot(), Some(&Progress::new(4, 2)));
+    }
+
+    #[test]
+    fn independent_modules_register_each_schema_once() {
+        use bevy_ecs::schedule::Schedules;
+
+        let mut app = App::new();
+        let name = format!("test-{}", SaveOperationId::generate().unwrap().0);
+        let progress = SaveManagerConfig::<Progress>::for_app(&name, "progress").unwrap();
+        app.register_save_slot(progress.clone()).unwrap();
+        app.register_save_slot(progress).unwrap();
+        app.register_save_slot(SaveManagerConfig::<ProgressV2>::for_app(&name, "second").unwrap())
+            .unwrap();
+        app.add_plugin(SavePlugin::default().with_slots::<Progress>())
+            .unwrap();
+        let world = app.world();
+        let schedule = world
+            .resource::<Schedules>()
+            .get(CoreStage::TaskUpdate)
+            .unwrap();
+        assert_eq!(schedule.systems_len(), 2);
+        assert_eq!(world.resource::<SaveManager<Progress>>().slots.len(), 1);
+        assert!(
+            world
+                .resource::<SaveManager<ProgressV2>>()
+                .get("second")
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn portable_app_names_select_a_validated_desktop_directory() {
+        let config = SaveManagerConfig::<Progress>::for_app("My-Game", "slot1").unwrap();
+        assert_eq!(config.namespace(), "my-game");
+        assert_eq!(config.slot.as_str(), "slot1");
+        let store = SaveStore::for_app(config.namespace()).unwrap();
+        assert!(
+            store
+                .backend()
+                .app_directory
+                .as_ref()
+                .unwrap()
+                .ends_with("my-game")
+        );
+        assert!(matches!(
+            SaveManagerConfig::<Progress>::for_app("../game", "slot1"),
+            Err(SaveError::InvalidAppId(_))
+        ));
+        assert!(matches!(
+            SaveManagerConfig::<Progress>::for_app("my-game", "CON"),
+            Err(SaveError::InvalidSlot(_))
         ));
     }
 }

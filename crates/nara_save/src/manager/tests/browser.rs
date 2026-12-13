@@ -46,7 +46,7 @@ pub async fn run_save_session_wasm_tests() {
 )]
 pub async fn run_managed_save_browser_tests() {
     let config = config().with_startup_timeout(Some(Duration::ZERO));
-    let backend = IndexedDbSaveBackend::new(config.project_id, "game").unwrap();
+    let backend = IndexedDbSaveBackend::for_namespace(config.namespace(), "game").unwrap();
     let remote = SaveStore::with_backend(backend);
     remote
         .commit_async(

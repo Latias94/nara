@@ -400,6 +400,7 @@ fn duplicate_context_does_not_overwrite_the_original_declaration() {
         [ActionContextDefinition {
             context: menu,
             enabled: false,
+            pause_policy: nara_input::PausePolicy::Freeze,
         }]
     );
     assert!(definition.bindings().is_empty());
@@ -671,7 +672,11 @@ fn context_declarations_obey_custom_limits_and_the_hard_cap() {
             let context = ActionContext::new(format!("context-{index}")).unwrap();
             let enabled = index % 2 == 0;
             builder.declare_context(context.clone(), enabled).unwrap();
-            expected.push(ActionContextDefinition { context, enabled });
+            expected.push(ActionContextDefinition {
+                context,
+                enabled,
+                pause_policy: Default::default(),
+            });
         }
         assert_eq!(
             builder
@@ -828,6 +833,7 @@ fn custom_identifier_limits_count_utf8_bytes_for_contexts_and_actions() {
         [ActionContextDefinition {
             context,
             enabled: true,
+            pause_policy: nara_input::PausePolicy::Freeze,
         }]
     );
 }

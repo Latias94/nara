@@ -1,0 +1,147 @@
+//! Derives typed Fret bindings without linking the UI runtime into the macro crate.
+
+#![forbid(unsafe_code)]
+
+use std::collections::BTreeSet;
+
+use proc_macro::TokenStream;
+use proc_macro_crate::{FoundCrate, crate_name};
+use proc_macro2::{Span, TokenStream as Tokens};
+use quote::quote;
+use syn::{
+    Data, DeriveInput, Error, Fields, Ident, LitStr, Result, ext::IdentExt, parse_macro_input,
+    parse_quote,
+};
+
+/// Exposes the fields of a named struct as readable and writable UI paths.
+/// Use `#[ui(skip)]` to omit a field or `#[ui(rename = "name")]` to change its path segment.
+/// Nested bindable structs expose dotted paths to their leaves.
+#[proc_macro_derive(UiBindable, attributes(ui))]
+pub fn derive_ui_bindable(input: TokenStream) -> TokenStream {
+    expand(parse_macro_input!(input as DeriveInput))
+        .unwrap_or_else(Error::into_compile_error)
+        .into()
+}
+
+fn expand(input: DeriveInput) -> Result<Tokens> {
+    let ident = input.ident;
+    let Data::Struct(data) = input.data else {
+        return Err(Error::new(
+            ident.span(),
+            "UiBindable requires a named struct",
+        ));
+    };
+    let Fields::Named(fields) = data.fields else {
+        return Err(Error::new(ident.span(), "UiBindable requires named fields"));
+    };
+    let binding = binding_path()?;
+    let mut generics = input.generics;
+    let mut names = Vec::new();
+    let mut members = Vec::new();
+    let mut types = Vec::new();
+    let mut seen = BTreeSet::new();
+    for field in fields.named {
+        let member = field.ident.expect("named field");
+        let mut skip = false;
+        let mut rename = None;
+        for attr in field.attrs.iter().filter(|attr| attr.path().is_ident("ui")) {
+            attr.parse_nested_meta(|meta| {
+                if meta.path.is_ident("skip") && !skip {
+                    skip = true;
+                } else if meta.path.is_ident("rename") && rename.is_none() {
+                    rename = Some(meta.value()?.parse::<LitStr>()?);
+                } else {
+                    return Err(meta.error("expected a single `skip` or `rename = \"name\"`"));
+                }
+                Ok(())
+            })?;
+        }
+        if skip {
+            if let Some(rename) = rename {
+                return Err(Error::new(
+                    rename.span(),
+                    "a skipped field cannot be renamed",
+                ));
+            }
+            continue;
+        }
+        let name =
+            rename.unwrap_or_else(|| LitStr::new(&member.unraw().to_string(), member.span()));
+        let segment = name.value();
+        if segment.is_empty() || segment.contains('.') || segment.chars().any(char::is_whitespace) {
+            return Err(Error::new(
+                name.span(),
+                "expected one nonempty UI path segment",
+            ));
+        }
+        if !seen.insert(segment) {
+            return Err(Error::new(name.span(), "duplicate UI field name"));
+        }
+        let ty = field.ty;
+        generics
+            .make_where_clause()
+            .predicates
+            .push(parse_quote!(#ty: #binding::UiField));
+        names.push(name);
+        members.push(member);
+        types.push(ty);
+    }
+
+    let (impl_generics, ty_generics, where_clause) = generics.split_for_impl();
+    if names.is_empty() {
+        return Ok(quote! {
+            impl #impl_generics #binding::UiBindable for #ident #ty_generics #where_clause {
+                fn ui_field(&self, _: &str) -> ::core::option::Option<#binding::UiValue> {
+                    ::core::option::Option::None
+                }
+            }
+        });
+    }
+    Ok(quote! {
+        impl #impl_generics #binding::UiBindable for #ident #ty_generics #where_clause {
+            const FIELDS: &'static [&'static str] = &[#(#names),*];
+
+            fn ui_fields() -> ::std::vec::Vec<::std::borrow::Cow<'static, str>> {
+                let mut fields = ::std::vec::Vec::new();
+                #(<#types as #binding::UiField>::collect_paths(#names, &mut fields);)*
+                fields
+            }
+
+            fn ui_field(&self, field: &str) -> ::core::option::Option<#binding::UiValue> {
+                let (name, child) = field.split_once('.').unwrap_or((field, ""));
+                match name {
+                    #(#names => #binding::UiField::read(&self.#members, child),)*
+                    _ => ::core::option::Option::None,
+                }
+            }
+
+            fn set_ui_field(&mut self, field: &str, value: &#binding::UiValue) -> bool {
+                let (name, child) = field.split_once('.').unwrap_or((field, ""));
+                match name {
+                    #(#names => #binding::UiField::write(&mut self.#members, child, value),)*
+                    _ => false,
+                }
+            }
+        }
+    })
+}
+
+fn binding_path() -> Result<Tokens> {
+    for package in ["nara_ui", "nara"] {
+        let name = match crate_name(package) {
+            Ok(FoundCrate::Itself) => package.to_owned(),
+            Ok(FoundCrate::Name(name)) => name,
+            Err(_) => continue,
+        };
+        let name = Ident::new(&name, Span::call_site());
+        return Ok(if package == "nara" {
+            quote!(::#name::ui::binding)
+        } else {
+            quote!(::#name::binding)
+        });
+    }
+    Err(Error::new(
+        Span::call_site(),
+        "UiBindable requires nara_ui or nara",
+    ))
+}

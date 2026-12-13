@@ -2,6 +2,7 @@
 
 use std::{
     any::TypeId,
+    borrow::Cow,
     collections::{HashMap, HashSet, VecDeque},
     sync::Arc,
 };
@@ -11,9 +12,7 @@ use fret_core::{
     EditMode, EditPhase, EditSession, NodeId, OccupantId, PathId, SeatId, SurfaceOrigin, UiAction,
     layout::Length, value::VectorChannel,
 };
-use fret_data::{
-    DataStore, PathOrigin, UiValue, ValueKey, frame::PublishedBatch, patch::WriterAuthority,
-};
+use fret_data::{DataStore, PathOrigin, ValueKey, frame::PublishedBatch, patch::WriterAuthority};
 use nara_app::{
     App, CoreStage, FrameCleanup, FrameCleanupSet, FrameExecutionStart, FrameIntent,
     FrameIntentSet, PluginError, RealTime,
@@ -33,14 +32,26 @@ use nara_input::InputSet;
 use crate::{UI_PLUGIN_ID, Ui, UiActionEvent, UiId};
 
 pub use fret_core::TransactionId;
+pub use fret_data::UiValue;
+pub use nara_ui_derive::UiBindable;
+
+#[doc(hidden)]
+pub use field::UiField;
+
+mod field;
 
 /// Opts gameplay fields into projection and committed UI edits.
 ///
 /// Implementations can use [`fret_data::UiValueCodec`] to convert individual typed fields.
 /// Views also retain their own state in Fret, including local paths, focus, and edit drafts.
 pub trait UiBindable {
-    /// Dotted field paths relative to the binding's prefix, such as `audio.volume`.
-    const FIELDS: &'static [&'static str];
+    /// Field declarations relative to the binding's prefix. Derived declarations include groups.
+    const FIELDS: &'static [&'static str] = &[];
+
+    /// Dotted paths to the bindable leaves, such as `audio.volume`.
+    fn ui_fields() -> Vec<Cow<'static, str>> {
+        Self::FIELDS.iter().copied().map(Cow::Borrowed).collect()
+    }
 
     /// Projects a field into the document. `None` publishes [`UiValue::Null`].
     fn ui_field(&self, field: &str) -> Option<UiValue>;
@@ -393,7 +404,7 @@ impl UiBindingAppExt for App {
         ui: UiId,
         prefix: &str,
     ) -> Result<&mut Self, PluginError> {
-        let fields = binding_fields(prefix, R::FIELDS)?;
+        let fields = binding_fields(prefix, R::ui_fields())?;
         install(
             self,
             ui,
@@ -423,7 +434,7 @@ impl UiBindingAppExt for App {
         entity: Entity,
         prefix: &str,
     ) -> Result<&mut Self, PluginError> {
-        let fields = binding_fields(prefix, C::FIELDS)?;
+        let fields = binding_fields(prefix, C::ui_fields())?;
         install(
             self,
             ui,
@@ -462,7 +473,7 @@ fn active_entity(world: &World, target: Option<Entity>) -> Option<Entity> {
 
 struct Field {
     path: Arc<str>,
-    relative: &'static str,
+    relative: Arc<str>,
 }
 
 type Edit = fn(
@@ -512,9 +523,9 @@ struct BoundSource {
     read: fn(&World, Option<Entity>, &str) -> Option<UiValue>,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct BoundEdit {
-    relative: &'static str,
+    relative: Arc<str>,
     source: BoundSource,
 }
 
@@ -571,7 +582,10 @@ struct Bindings {
     cursor: MessageCursor<UiActionEvent>,
 }
 
-fn binding_fields(prefix: &str, names: &[&'static str]) -> Result<Arc<[Field]>, PluginError> {
+fn binding_fields(
+    prefix: &str,
+    names: Vec<Cow<'static, str>>,
+) -> Result<Arc<[Field]>, PluginError> {
     let has_empty_segment = |path: &str| path.split('.').any(str::is_empty);
     if !prefix.is_empty() && has_empty_segment(prefix) {
         return Err(binding_error(format!(
@@ -579,14 +593,20 @@ fn binding_fields(prefix: &str, names: &[&'static str]) -> Result<Arc<[Field]>, 
         )));
     }
     let mut fields = Vec::<Field>::with_capacity(names.len());
-    for &relative in names {
-        if has_empty_segment(relative) || fields.iter().any(|field| field.relative == relative) {
+    for relative in names {
+        let relative = relative.as_ref();
+        if has_empty_segment(relative)
+            || fields
+                .iter()
+                .any(|field| field.relative.as_ref() == relative)
+        {
             return Err(binding_error(format!(
                 "invalid or repeated UI binding field {relative:?}"
             )));
         }
+        let relative: Arc<str> = Arc::from(relative);
         let path = if prefix.is_empty() {
-            Arc::from(relative)
+            Arc::clone(&relative)
         } else {
             Arc::from(format!("{prefix}.{relative}"))
         };
@@ -651,6 +671,7 @@ fn install<M>(
                 FrameCleanup,
                 project
                     .in_set(FrameCleanupSet::Prepare)
+                    .in_set(UiBindingSet)
                     .run_if(is_exact_step),
             )?;
     }
@@ -665,7 +686,7 @@ fn install<M>(
             (
                 Arc::clone(&field.path),
                 BoundEdit {
-                    relative: field.relative,
+                    relative: Arc::clone(&field.relative),
                     source,
                 },
             )
@@ -683,7 +704,7 @@ fn install<M>(
     Ok(app)
 }
 
-fn is_exact_step(time: Res<RealTime>, start: Option<Res<FrameExecutionStart>>) -> bool {
+pub(crate) fn is_exact_step(time: Res<RealTime>, start: Option<Res<FrameExecutionStart>>) -> bool {
     start.is_none_or(|start| start.frame() != time.frame)
 }
 
@@ -746,7 +767,7 @@ fn publish_fields<T: UiBindable>(store: &mut DataStore, fields: &[Field], source
     for field in fields {
         let path = store.path(&field.path);
         if store.origin(path) == Some(PathOrigin::Host) {
-            let value = source.and_then(|source| source.ui_field(field.relative));
+            let value = source.and_then(|source| source.ui_field(&field.relative));
             publish_value(store, path, value);
         }
     }
@@ -877,8 +898,7 @@ fn apply_commits(
         let root_path = store.row_source_path(base);
         let binding = store
             .resolve_path(root_path)
-            .and_then(|name| fields.get(name))
-            .copied();
+            .and_then(|name| fields.get(name));
         let entity = binding.and_then(|binding| binding.source.target.entity(host, event.ui));
         let generation =
             binding.and_then(|binding| binding.source.target.generation(host, event.ui));
@@ -967,6 +987,7 @@ fn apply_commits(
         };
         let (ui, path) = (event.ui, *path);
         let action = event.action.clone();
+        let binding = binding.cloned();
         commands.queue(move |world: &mut World| {
             let stale = world.get_non_send::<Ui>().is_none_or(|host| {
                 generation.is_some_and(|generation| host.binding_generation(ui) != generation)
@@ -976,11 +997,11 @@ fn apply_commits(
                 Err(UiCommitError::MissingSource)
             } else {
                 edit.and_then(|commit| {
-                    let binding = binding.ok_or(UiCommitError::MissingSource)?;
+                    let binding = binding.as_ref().ok_or(UiCommitError::MissingSource)?;
                     (binding.source.edit)(
                         world,
                         entity,
-                        binding.relative,
+                        &binding.relative,
                         &commit,
                         baseline.as_ref().and_then(|edit| edit.vector.as_ref()),
                     )
@@ -989,7 +1010,7 @@ fn apply_commits(
             let readback = binding.and_then(|binding| {
                 let host = world.get_non_send::<Ui>()?;
                 let entity = binding.source.target.entity(host, ui);
-                Some((binding.source.read)(world, entity, binding.relative))
+                Some((binding.source.read)(world, entity, &binding.relative))
             });
             if let Some(mut host) = world.get_non_send_mut::<Ui>()
                 && let Some(mut document) = host.document_mut(ui)

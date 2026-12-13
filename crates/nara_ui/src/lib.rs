@@ -29,7 +29,12 @@ mod overlay;
 #[cfg(feature = "runtime")]
 mod surface;
 #[cfg(feature = "runtime")]
+mod ui_overlay;
+#[cfg(feature = "runtime")]
 mod world_ui;
+
+#[cfg(feature = "runtime")]
+extern crate self as nara_ui;
 
 #[cfg(feature = "debug-hud")]
 pub use debug_hud::UiDebugHudPlugin;
@@ -41,13 +46,9 @@ pub use fret_a11y as a11y;
 pub use fret_base as base;
 #[cfg(feature = "debug-hud")]
 pub use fret_devtools as devtools;
-#[cfg(feature = "fret-assets")]
-pub use {
-    bundle::{FretBundleParseError, load_fret_blueprint},
-    fret_data::{self as data, UiValue, parse_blueprint},
-};
 #[cfg(feature = "runtime")]
 pub use {
+    binding::UiBindable,
     document::UiDocument,
     font::FontFaceLoader,
     fret_core::{self as core, UiAction as FretAction},
@@ -59,7 +60,13 @@ pub use {
     surface::{
         Ui, UiActionEvent, UiFrameWork, UiId, UiPresentation, UiSafeAreaMode, UiSurfaceMode,
     },
+    ui_overlay::UiOverlay,
     world_ui::{WorldUi3d, WorldUiBillboard, WorldUiMount, WorldUiResolution, WorldUiSource},
+};
+#[cfg(feature = "fret-assets")]
+pub use {
+    bundle::{FretBundleParseError, load_fret_blueprint},
+    fret_data::{self as data, UiValue, parse_blueprint},
 };
 #[cfg(feature = "wgpu")]
 pub use {

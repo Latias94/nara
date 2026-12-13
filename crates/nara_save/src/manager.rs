@@ -1,7 +1,7 @@
 //! Typed, game-owned checkpoint slots for desktop and the browser.
 //!
-//! Install [`SavePlugin`] with the save schema types your game uses. Open named slots in each
-//! [`SaveManager<T>`] resource. The plugin polls storage during `CoreStage::TaskUpdate`, including
+//! Register named slots with [`SaveAppExt::register_save_slot`]. Each save schema gets its own
+//! [`SaveManager<T>`] resource. Storage is polled during `CoreStage::TaskUpdate`, including
 //! while gameplay is paused. Read the latest verified `snapshot()` and submit a complete snapshot
 //! with `checkpoint(value)`. Use `status()` for startup and `last_receipt()` for confirmation.
 //! Desktop writes can complete during the call. Browser writes complete after polling.
@@ -13,8 +13,7 @@
 //! use nara_save::prelude::*;
 //!
 //! fn install<T: Schema + Clone>(app: &mut App, config: SaveManagerConfig<T>) -> EcsResult {
-//!     app.add_plugin(SavePlugin::default().with_slots::<T>())?;
-//!     app.world_mut()?.resource_mut::<SaveManager<T>>().open(config)?;
+//!     app.register_save_slot(config)?;
 //!     Ok(())
 //! }
 //! ```
@@ -22,6 +21,7 @@
 use std::{
     any::TypeId,
     collections::{BTreeMap, btree_map::Entry},
+    marker::PhantomData,
     sync::Arc,
     time::Duration,
 };
@@ -33,7 +33,9 @@ use nara_app::{
 use nara_core::DocumentId;
 use nara_reflect::Schema;
 
-use crate::{LoadedSaveSlot, SaveCommitRequest, SaveError, SaveOperationId, SaveSlotKey};
+use crate::{
+    LoadedSaveSlot, SaveCommitRequest, SaveError, SaveOperationId, SaveSlotKey, is_portable_id,
+};
 
 #[cfg(any(unix, windows))]
 mod desktop;
@@ -78,7 +80,7 @@ type PrepareMigration = dyn Fn(LoadedSaveSlot, SaveSlotKey, SaveOperationId) -> 
 
 #[derive(Clone)]
 pub struct SaveManagerConfig<T> {
-    pub project_id: DocumentId,
+    namespace: Arc<str>,
     pub slot: SaveSlotKey,
     /// How long Web startup may block on the initial snapshot. `None` waits for the load.
     pub startup_timeout: Option<Duration>,
@@ -87,9 +89,26 @@ pub struct SaveManagerConfig<T> {
 }
 
 impl<T: Clone> SaveManagerConfig<T> {
+    /// Selects the namespace of an existing project by its durable ID.
     pub fn new(project_id: DocumentId, slot: SaveSlotKey) -> Self {
+        Self::with_namespace(project_id.to_string().into(), slot)
+    }
+
+    /// Uses a portable application name such as `my-game` for the desktop directory and
+    /// browser database. Application names are ASCII and case-insensitive.
+    pub fn for_app(app: &str, slot: &str) -> Result<Self, SaveError> {
+        if app.len() > 246 || !is_portable_id(app, b"_-.") {
+            return Err(SaveError::InvalidAppId(app.to_owned()));
+        }
+        Ok(Self::with_namespace(
+            app.to_ascii_lowercase().into(),
+            SaveSlotKey::new(slot)?,
+        ))
+    }
+
+    fn with_namespace(namespace: Arc<str>, slot: SaveSlotKey) -> Self {
         Self {
-            project_id,
+            namespace,
             slot,
             startup_timeout: Some(Duration::from_secs(5)),
             merge: Arc::new(LastWriteWins),
@@ -117,14 +136,14 @@ impl<T: Schema> SaveManagerConfig<T> {
 /// Multiple named checkpoint slots sharing one save schema and project identity.
 #[derive(Resource)]
 pub struct SaveManager<T> {
-    project_id: Option<DocumentId>,
+    namespace: Option<Arc<str>>,
     slots: BTreeMap<String, ManagedSaveSlot<T>>,
 }
 
 impl<T> Default for SaveManager<T> {
     fn default() -> Self {
         Self {
-            project_id: None,
+            namespace: None,
             slots: BTreeMap::new(),
         }
     }
@@ -132,37 +151,65 @@ impl<T> Default for SaveManager<T> {
 
 impl<T: Schema + Clone> SaveManager<T> {
     /// Opens a new named slot with the platform backend, or returns the already open slot.
-    /// Rejects opening a slot for a different `project_id` on the same manager.
+    /// Each manager is bound to the namespace of its first successful registration.
     pub fn open(
         &mut self,
         config: SaveManagerConfig<T>,
     ) -> Result<&mut ManagedSaveSlot<T>, SaveError> {
-        if let Some(bound) = self.project_id
-            && bound != config.project_id
-        {
-            return Err(SaveError::InvalidAppId(config.project_id.to_string()));
-        }
+        self.check_namespace(config.namespace())?;
         match self.slots.entry(config.slot.as_str().to_owned()) {
-            Entry::Occupied(entry) => {
-                if entry.get().project_id() != config.project_id {
-                    return Err(SaveError::InvalidAppId(config.project_id.to_string()));
-                }
-                self.project_id.get_or_insert(config.project_id);
-                Ok(entry.into_mut())
-            }
+            Entry::Occupied(entry) => Ok(entry.into_mut()),
             Entry::Vacant(entry) => {
-                let project_id = config.project_id;
+                let namespace = Arc::clone(&config.namespace);
                 let slot = ManagedSaveSlot::new(config)?;
-                self.project_id.get_or_insert(project_id);
+                self.namespace.get_or_insert(namespace);
                 Ok(entry.insert(slot))
             }
         }
     }
 
-    /// Registers an explicitly constructed slot with the manager.
-    pub fn insert(&mut self, slot: ManagedSaveSlot<T>) -> Option<ManagedSaveSlot<T>> {
-        self.project_id.get_or_insert(slot.project_id());
-        self.slots.insert(slot.key().as_str().to_owned(), slot)
+    /// Registers an explicitly constructed slot. An occupied name requires [`Self::replace`].
+    pub fn try_insert(&mut self, slot: ManagedSaveSlot<T>) -> Result<(), SaveError> {
+        self.check_namespace(slot.namespace())?;
+        match self.slots.entry(slot.key().as_str().to_owned()) {
+            Entry::Occupied(entry) => Err(SaveError::SlotAlreadyRegistered(entry.key().clone())),
+            Entry::Vacant(entry) => {
+                self.namespace
+                    .get_or_insert_with(|| Arc::from(slot.namespace()));
+                entry.insert(slot);
+                Ok(())
+            }
+        }
+    }
+
+    /// Installs a slot in the same namespace and returns the displaced slot with its pending I/O.
+    /// The caller can keep polling the returned slot to settle any outstanding checkpoint.
+    pub fn replace(
+        &mut self,
+        slot: ManagedSaveSlot<T>,
+    ) -> Result<Option<ReplacedSaveSlot<T>>, SaveError> {
+        self.check_namespace(slot.namespace())?;
+        self.namespace
+            .get_or_insert_with(|| Arc::from(slot.namespace()));
+        Ok(self
+            .slots
+            .insert(slot.key().as_str().to_owned(), slot)
+            .map(|slot| ReplacedSaveSlot {
+                had_pending_write: slot.has_pending_write(),
+                slot,
+            }))
+    }
+
+    fn check_namespace(&self, namespace: &str) -> Result<(), SaveError> {
+        if let Some(bound) = self.namespace.as_deref()
+            && bound != namespace
+        {
+            return Err(SaveError::WrongNamespace {
+                expected: bound.to_owned(),
+                actual: namespace.to_owned(),
+            });
+        }
+        Ok(())
     }
 
     pub fn get(&self, name: &str) -> Option<&ManagedSaveSlot<T>> {
@@ -180,6 +227,59 @@ impl<T: Schema + Clone> SaveManager<T> {
     }
 }
 
+pub struct ReplacedSaveSlot<T> {
+    pub slot: ManagedSaveSlot<T>,
+    /// A write was queued or awaiting confirmation when this slot left the manager.
+    pub had_pending_write: bool,
+}
+
+/// Registers and polls typed save slots from independent game modules.
+pub trait SaveAppExt {
+    /// Opens the slot once and shares one poll system per schema.
+    fn register_save_slot<T: Schema + Clone>(
+        &mut self,
+        config: SaveManagerConfig<T>,
+    ) -> Result<&mut Self, RegisterSaveSlotError>;
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum RegisterSaveSlotError {
+    #[error(transparent)]
+    App(#[from] PluginError),
+    #[error(transparent)]
+    Save(#[from] SaveError),
+}
+
+impl SaveAppExt for App {
+    fn register_save_slot<T: Schema + Clone>(
+        &mut self,
+        config: SaveManagerConfig<T>,
+    ) -> Result<&mut Self, RegisterSaveSlotError> {
+        install_slots::<T>(self)?;
+        self.world_mut()?
+            .resource_mut::<SaveManager<T>>()
+            .open(config)?;
+        Ok(self)
+    }
+}
+
+#[derive(Resource)]
+struct PollsSlots<T>(PhantomData<fn() -> T>);
+
+fn install_slots<T: Schema + Clone>(app: &mut App) -> Result<(), PluginError> {
+    app.init_resource::<SaveManager<T>>()?;
+    if !app.world().contains_resource::<PollsSlots<T>>() {
+        app.add_systems(
+            CoreStage::TaskUpdate,
+            |time: Res<RealTime>, mut manager: ResMut<SaveManager<T>>| {
+                manager.poll(time.delta);
+            },
+        )?;
+        app.insert_resource(PollsSlots::<T>(PhantomData))?;
+    }
+    Ok(())
+}
+
 type InstallSlots = fn(&mut App) -> Result<(), PluginError>;
 
 /// Installs a named [`SaveManager`] and polls it with unscaled time for each configured schema.
@@ -191,16 +291,7 @@ pub struct SavePlugin {
 impl SavePlugin {
     #[must_use]
     pub fn with_slots<T: Schema + Clone>(mut self) -> Self {
-        self.schemas.insert(TypeId::of::<T>(), |app| {
-            app.init_resource::<SaveManager<T>>()?;
-            app.add_systems(
-                CoreStage::TaskUpdate,
-                |time: Res<RealTime>, mut manager: ResMut<SaveManager<T>>| {
-                    manager.poll(time.delta);
-                },
-            )?;
-            Ok(())
-        });
+        self.schemas.insert(TypeId::of::<T>(), install_slots::<T>);
         self
     }
 }
@@ -221,6 +312,10 @@ impl Plugin for SavePlugin {
 }
 
 impl<T> SaveManagerConfig<T> {
+    pub fn namespace(&self) -> &str {
+        &self.namespace
+    }
+
     #[must_use]
     pub fn with_merge(mut self, merge: impl SaveMerge<T>) -> Self {
         self.merge = Arc::new(merge);

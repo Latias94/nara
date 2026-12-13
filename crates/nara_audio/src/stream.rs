@@ -33,8 +33,8 @@ mod native;
 mod player;
 mod transport;
 
-pub(crate) use player::update_stream_players;
 pub use player::{AudioStreamPlayback, AudioStreamPlayer};
+pub(crate) use player::{sync_stream_clocks, update_gameplay_streams, update_realtime_streams};
 
 /// The codec of a seekable Ogg audio stream.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -301,6 +301,9 @@ impl StreamPlayback {
     /// Returns the local transport state combined with the bus and mixer pause gates.
     #[must_use]
     pub fn state(&self) -> PlaybackState {
+        if self.voice.was_stolen() {
+            return PlaybackState::Stopped;
+        }
         match self.voice.handle.state() {
             PlaybackState::Playing | PlaybackState::Paused => {
                 if self.paused || self.voice.is_paused() {

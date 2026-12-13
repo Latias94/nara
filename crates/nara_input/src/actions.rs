@@ -4,14 +4,16 @@ use std::{
     time::Duration,
 };
 
-use nara_app::RealTime;
+use nara_app::{
+    FixedTime, FrameExecutionStart, RealTime, RuntimeFrameStatus, RuntimeTimeSettings, VirtualTime,
+};
 use nara_core::Vec2;
-use nara_ecs::{Res, ResMut, Resource};
+use nara_ecs::{Res, ResMut, Resource, SystemParam};
 
 use crate::{
-    ActionBinding, ActionContext, ActionId, ActionMap, ActionMaps, ActionPhase, ActionTransform,
-    ActionTrigger, ActionValue, ActionValueKind, AxisValue, ButtonTransitionPhase, InputBinding,
-    InputFrame, InputSeatId, RadialDeadZone,
+    ActionBinding, ActionBuffer, ActionContext, ActionId, ActionMap, ActionMaps, ActionPhase,
+    ActionTransform, ActionTrigger, ActionValue, ActionValueKind, AxisValue, ButtonTransitionPhase,
+    InputBinding, InputFrame, InputSeatId, PausePolicy, RadialDeadZone, TriggerClock,
     calibration::pipeline::{CalibratedEdge, CalibratedInput, CalibratedSample},
     control::Control,
     fixed::{MAX_FIXED_EDGES, RecordedActions},
@@ -41,6 +43,7 @@ pub struct ActionState {
     held: BTreeMap<ActionKey, HeldAction>,
     edges: ActionEdges,
     pressed_controls: BTreeSet<(InputSeatId, Control)>,
+    paused_real_time: Duration,
 }
 
 #[derive(Debug, Default)]
@@ -134,6 +137,20 @@ impl PendingFixedInput {
             binding: binding.clone(),
             delta,
         });
+    }
+
+    fn discard_paused(&mut self, maps: &ActionMaps) {
+        self.events.retain(|event| {
+            let (seat, context) = match event {
+                #[cfg(feature = "replay")]
+                PendingEvent::Edge(edge) => (edge.seat, &edge.context),
+                PendingEvent::Continuous { key, .. }
+                | PendingEvent::Relative { key, .. }
+                | PendingEvent::Pulse { key, .. } => (key.seat, &key.context),
+            };
+            maps.get(seat).and_then(|map| map.pause_policy(context)) != Some(PausePolicy::Discard)
+        });
+        self.relative_tail_open = false;
     }
 }
 
@@ -793,7 +810,8 @@ impl Contribution {
     fn set_input(
         &mut self,
         trigger: &ActionTrigger,
-        clock: &RealTime,
+        now: Duration,
+        frame: u64,
         input: ActionValue,
         chord_held: bool,
     ) {
@@ -810,13 +828,11 @@ impl Contribution {
                     ActionValue::neutral(input.kind())
                 }
             }
-            _ => self
-                .timing
-                .sample(trigger, clock.elapsed, self.input, input),
+            _ => self.timing.sample(trigger, now, self.input, input),
         };
-        self.progress = self.timing.progress(trigger, clock.elapsed);
+        self.progress = self.timing.progress(trigger, now);
         self.input = input;
-        self.last_frame = clock.frame;
+        self.last_frame = frame;
     }
 
     fn advance(&mut self, trigger: &ActionTrigger, now: Duration) {
@@ -839,6 +855,62 @@ impl Contribution {
             || self.value.is_active()
             || self.vector != Vec2::ZERO
             || self.timing.waiting_for_second_tap()
+    }
+}
+
+#[derive(SystemParam)]
+pub(crate) struct ActionTime<'w> {
+    real: Res<'w, RealTime>,
+    virtual_time: Res<'w, VirtualTime>,
+    fixed: Res<'w, FixedTime>,
+    status: Res<'w, RuntimeFrameStatus>,
+    settings: Res<'w, RuntimeTimeSettings>,
+    start: Option<Res<'w, FrameExecutionStart>>,
+}
+
+impl ActionTime<'_> {
+    fn clocks(&self, paused_real_time: &mut Duration) -> TriggerTimes {
+        // A paused host frame resolves input during cleanup, when this frame's status is known.
+        // Zero time scale still runs PreUpdate. Exact steps can advance even at zero time scale.
+        let paused = (self.status.frame == self.real.frame && self.status.simulation_paused)
+            || (self
+                .start
+                .as_ref()
+                .is_some_and(|start| start.frame() == self.real.frame)
+                && self.settings.time_scale() == 0.0
+                && self.virtual_time.delta.is_zero());
+        if paused {
+            *paused_real_time = paused_real_time.saturating_add(self.real.delta);
+        }
+        TriggerTimes {
+            frame: self.real.frame,
+            real: self.real.elapsed,
+            unpaused_real: self.real.elapsed.saturating_sub(*paused_real_time),
+            virtual_time: self.virtual_time.elapsed,
+            fixed: self.fixed.elapsed(),
+            paused,
+        }
+    }
+}
+
+struct TriggerTimes {
+    frame: u64,
+    real: Duration,
+    unpaused_real: Duration,
+    virtual_time: Duration,
+    fixed: Duration,
+    paused: bool,
+}
+
+impl TriggerTimes {
+    fn now(&self, trigger: &ActionTrigger, policy: PausePolicy) -> Duration {
+        match trigger.clock() {
+            Some(TriggerClock::Real) if policy == PausePolicy::Continue => self.real,
+            Some(TriggerClock::Real) => self.unpaused_real,
+            Some(TriggerClock::Virtual) => self.virtual_time,
+            Some(TriggerClock::Fixed) => self.fixed,
+            None => Duration::ZERO,
+        }
     }
 }
 
@@ -964,7 +1036,7 @@ impl ActionState {
         control: Control,
         slot: usize,
         delta: Vec2,
-        clock: &RealTime,
+        frame: u64,
     ) {
         let binding = &map.bindings()[slot];
         let value = relative_value(control, binding, delta);
@@ -990,13 +1062,17 @@ impl ActionState {
             .contributions
             .entry(control)
             .or_insert_with(|| Contribution::new(slot, ActionValue::neutral(value.kind())));
-        contribution.set_input(binding.trigger(), clock, value, true);
+        contribution.set_input(binding.trigger(), Duration::ZERO, frame, value, true);
         held.publish(&mut self.edges, &key, Some(control.binding));
     }
 
-    fn advance(&mut self, maps: &ActionMaps, now: Duration) {
+    fn advance(&mut self, maps: &ActionMaps, times: &TriggerTimes) {
         self.held.retain(|key, held| {
-            let Some(map) = maps.get(key.seat).filter(|map| held.matches_map(key, map)) else {
+            let map = maps.get(key.seat).filter(|map| held.matches_map(key, map));
+            let policy = map
+                .and_then(|map| map.pause_policy(&key.context))
+                .unwrap_or_default();
+            let Some(map) = map.filter(|_| !times.paused || policy != PausePolicy::Discard) else {
                 let neutral = ActionValue::neutral(held.value.kind());
                 record(&mut self.edges.frame, key, held.value, neutral, None);
                 if let Some(pending) = &mut self.edges.pending {
@@ -1012,11 +1088,34 @@ impl ActionState {
             };
             held.contributions.retain(|_, contribution| {
                 if let Some(binding) = map.binding_at(contribution.slot) {
-                    contribution.advance(binding.trigger(), now);
+                    contribution.advance(binding.trigger(), times.now(binding.trigger(), policy));
                 }
                 contribution.is_retained()
             });
             held.publish(&mut self.edges, key, None);
+            !held.contributions.is_empty()
+        });
+    }
+
+    pub(crate) fn advance_fixed(&mut self, maps: &ActionMaps, now: Duration) {
+        self.held.retain(|key, held| {
+            let Some(map) = maps.get(key.seat).filter(|map| held.matches_map(key, map)) else {
+                return true;
+            };
+            let mut sampled = false;
+            held.contributions.retain(|_, contribution| {
+                if let Some(binding) = map.binding_at(contribution.slot)
+                    && binding.trigger().clock() == Some(TriggerClock::Fixed)
+                    && !(contribution.pulse && contribution.value.is_active())
+                {
+                    contribution.advance(binding.trigger(), now);
+                    sampled = true;
+                }
+                contribution.is_retained()
+            });
+            if sampled {
+                held.publish(&mut self.edges, key, None);
+            }
             !held.contributions.is_empty()
         });
     }
@@ -1059,7 +1158,7 @@ impl ActionState {
         control: Control,
         sample: CalibratedSample,
         consumed: bool,
-        clock: &RealTime,
+        times: &TriggerTimes,
     ) {
         match sample {
             CalibratedSample::Button(ButtonTransitionPhase::Pressed) if !consumed => {
@@ -1075,6 +1174,10 @@ impl ActionState {
             let Some(context) = map.binding_context_token(slot) else {
                 continue;
             };
+            let policy = map.binding_pause_policy(slot);
+            if times.paused && policy == PausePolicy::Discard {
+                continue;
+            }
             let binding = &map.bindings()[slot];
             let key = ActionKey {
                 seat,
@@ -1113,6 +1216,8 @@ impl ActionState {
             let Some((value, vector)) = sample.value(control, binding, vector) else {
                 continue;
             };
+            let consumed = consumed
+                || (times.paused && policy == PausePolicy::Freeze && binding.trigger().is_timed());
             if consumed {
                 let clear_axis_component = matches!(
                     binding.base_transform(),
@@ -1147,7 +1252,8 @@ impl ActionState {
             }
             contribution.set_input(
                 binding.trigger(),
-                clock,
+                times.now(binding.trigger(), policy),
+                times.frame,
                 value,
                 chord_held(&self.pressed_controls, binding, seat, source),
             );
@@ -1190,13 +1296,21 @@ pub(crate) fn resolve_actions(
     maps: Res<ActionMaps>,
     mut state: ResMut<ActionState>,
     calibrated: Res<CalibratedInput>,
-    clock: Res<RealTime>,
+    time: ActionTime,
+    mut buffer: ResMut<ActionBuffer>,
 ) {
     if frame.resolved {
         return;
     }
     frame.resolved = true;
-    state.advance(&maps, clock.elapsed);
+    let times = time.clocks(&mut state.paused_real_time);
+    state.advance(&maps, &times);
+    if times.paused {
+        if let Some(pending) = &mut state.edges.pending {
+            pending.discard_paused(&maps);
+        }
+        buffer.discard_paused(&maps);
+    }
     let mut relative = BTreeMap::<(InputSeatId, Control, usize), Vec2>::new();
     for edge in &calibrated.edges {
         if !matches!(edge, CalibratedEdge::Relative(..))
@@ -1211,7 +1325,7 @@ pub(crate) fn resolve_actions(
                 sample,
                 consumed,
             } => {
-                state.apply(&maps, seat, control, sample, consumed, &clock);
+                state.apply(&maps, seat, control, sample, consumed, &times);
             }
             CalibratedEdge::Loss(loss) => {
                 state.release(&maps, |seat, control| loss.affects(seat, control));
@@ -1226,7 +1340,9 @@ pub(crate) fn resolve_actions(
                     continue;
                 };
                 for slot in map.binding_indices_for_input(control.binding) {
-                    if map.binding_context_token(slot).is_none() {
+                    if map.binding_context_token(slot).is_none()
+                        || (times.paused && map.binding_pause_policy(slot) == PausePolicy::Discard)
+                    {
                         continue;
                     }
                     let binding = &map.bindings()[slot];
@@ -1254,8 +1370,8 @@ pub(crate) fn resolve_actions(
     }
     for ((seat, control, slot), delta) in relative {
         if let Some(map) = maps.get(seat) {
-            state.publish_relative(map, seat, control, slot, delta, &clock);
+            state.publish_relative(map, seat, control, slot, delta, times.frame);
         }
     }
-    state.expire_relative(clock.frame);
+    state.expire_relative(times.frame);
 }

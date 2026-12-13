@@ -3,13 +3,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use nara::{
-    app::FrameExecutionStart,
-    ecs::{IntoScheduleConfigs, Local, Single, SystemResult},
-    physics2d::{TileCollision2d, TilemapColliderGrid2d, TilemapColliders2d},
-    prelude::*,
-    render_wgpu::desktop::DesktopPresentation,
-};
+use nara::{app::FrameExecutionStart, prelude::*, render_wgpu::desktop::DesktopPresentation};
 
 #[derive(Component)]
 struct Jumper {
@@ -92,9 +86,9 @@ fn setup(world: &mut World) -> SystemResult {
     }
     world.insert_resource(ActionMaps::new(bindings.build()?));
     let mut map = Tilemap::new(Vec2::ONE);
-    let solid = TileCell::new(TileIndex::new(1)).with_color(Color::from_srgb_u8(62, 83, 128, 255));
+    let solid = TileCell::new(TileIndex::new(0)).with_color(Color::from_srgb_u8(62, 83, 128, 255));
     let one_way =
-        TileCell::new(TileIndex::new(2)).with_color(Color::from_srgb_u8(38, 201, 165, 255));
+        TileCell::new(TileIndex::new(1)).with_color(Color::from_srgb_u8(38, 201, 165, 255));
     for (columns, y, tile) in [
         (-12..12, -4, solid),
         (-12..-1, -3, solid),

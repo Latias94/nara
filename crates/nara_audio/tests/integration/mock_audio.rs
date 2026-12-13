@@ -18,17 +18,16 @@ use nara_asset::{
 use nara_audio::{
     AttenuationModel, AudioAttenuation, AudioBusId, AudioBusMeter, AudioClip, AudioClipBank,
     AudioClipError, AudioClipSource, AudioClockMode, AudioCone3d, AudioError, AudioFinished,
-    AudioListener, AudioListener3d, AudioMixer, AudioOcclusion, AudioOcclusion3d, AudioOutput,
-    AudioPlayback, AudioPlayer, AudioPlugin, AudioPosition2d, AudioReverbZone3d, AudioSendId,
-    AudioSpatialSet, BusDucking, OneShotOptions, PlaybackState, ReverbSendConfig, SpatialAudio,
-    SpatialAudio3d, builtin_audio_schemas, cook_audio, select_audio_listener_3d, setup_audio,
-    update_audio_players,
+    AudioListener2d, AudioListener3d, AudioMixer, AudioOcclusion, AudioOcclusion3d, AudioOutput,
+    AudioPlayback, AudioPlayer, AudioPlugin, AudioReverbZone3d, AudioSendId, AudioSpatialSet,
+    BusDucking, OneShotOptions, PlaybackState, ReverbSendConfig, SpatialAudio2d, SpatialAudio3d,
+    builtin_audio_schemas, cook_audio, select_audio_listener_3d, setup_audio, update_audio_players,
 };
 use nara_core::{AssetId, Quat, Vec2, Vec3, vfs::MemoryAssetSource};
 use nara_reflect::{ComponentValue, ComponentValueShape, Schema};
 use nara_scene::spatial::{
-    ChildOf, GlobalTransform2d, GlobalTransform3d, InheritedVisibility, Spatial3dPlugin,
-    SpatialSet, Transform2d, Transform3d,
+    ChildOf, GlobalTransform3d, InheritedVisibility, Spatial3dPlugin, SpatialPlugin, SpatialSet,
+    Transform2d, Transform3d,
 };
 
 const CLIP_ID: &str = "0193a100-1111-7000-8000-000000000001";
@@ -65,7 +64,7 @@ fn authored_sources_hydrate_and_use_the_existing_transport() {
     );
 
     let world = app.world_mut().unwrap();
-    world.spawn(AudioListener);
+    world.spawn(AudioListener2d);
     let autoplay = world
         .spawn((
             AudioClipSource {
@@ -75,7 +74,7 @@ fn authored_sources_hydrate_and_use_the_existing_transport() {
                 spatial: true,
                 ..authored.clone()
             },
-            AudioPosition2d(Vec2::new(5.0, 0.0)),
+            Transform2d::from_xy(5.0, 0.0),
         ))
         .id();
     let manual = world
@@ -91,8 +90,8 @@ fn authored_sources_hydrate_and_use_the_existing_transport() {
     assert_eq!(player.bus, AudioBusId::BGM);
     assert_eq!(player.volume, 0.75);
     assert!(player.looping);
-    assert!(app.world().get::<SpatialAudio>(autoplay).is_some());
-    assert!(app.world().get::<SpatialAudio>(manual).is_none());
+    assert!(app.world().get::<SpatialAudio2d>(autoplay).is_some());
+    assert!(app.world().get::<SpatialAudio2d>(manual).is_none());
     assert_eq!(state(app.world(), autoplay), PlaybackState::WaitingForClip);
     assert_eq!(state(app.world(), manual), PlaybackState::Idle);
 
@@ -120,7 +119,7 @@ fn authored_sources_hydrate_and_use_the_existing_transport() {
         .remove::<AudioClipSource>();
     app.step_fixed(STEP).unwrap();
     assert!(app.world().get::<AudioPlayer>(autoplay).is_none());
-    assert!(app.world().get::<SpatialAudio>(autoplay).is_none());
+    assert!(app.world().get::<SpatialAudio2d>(autoplay).is_none());
     assert_silent(meter(app.world(), &AudioBusId::BGM));
 }
 
@@ -767,7 +766,7 @@ fn moving_listener_and_emitter_change_stereo_levels() {
     let emitter = world
         .spawn((
             AudioPlayer::new(clip),
-            SpatialAudio {
+            SpatialAudio2d {
                 min_distance: 2.0,
                 max_distance: 10.0,
             },
@@ -777,21 +776,21 @@ fn moving_listener_and_emitter_change_stereo_levels() {
     advance(&mut world, &mut schedule, 20);
     assert_silent(meter(&world, &AudioBusId::SFX));
 
-    let listener = world.spawn(AudioListener).id();
+    let listener = world.spawn(AudioListener2d).id();
     schedule.run(&mut world);
     advance(&mut world, &mut schedule, 20);
     let near = meter(&world, &AudioBusId::SFX);
     assert_level(near.peak_left, 0.5);
     assert_level(near.peak_right, 0.5);
 
-    world.get_mut::<AudioPosition2d>(listener).unwrap().0 = Vec2::new(-6.0, 0.0);
+    world.get_mut::<Transform2d>(listener).unwrap().translation = Vec2::new(-6.0, 0.0);
     schedule.run(&mut world);
     advance(&mut world, &mut schedule, 20);
     let farther = meter(&world, &AudioBusId::SFX);
     assert!(farther.peak_left > 0.0 && farther.peak_left < farther.peak_right);
     assert!(farther.peak_right < near.peak_right);
 
-    world.get_mut::<AudioPosition2d>(emitter).unwrap().0 = Vec2::new(12.0, 0.0);
+    world.get_mut::<Transform2d>(emitter).unwrap().translation = Vec2::new(12.0, 0.0);
     schedule.run(&mut world);
     advance(&mut world, &mut schedule, 20);
     assert_silent(meter(&world, &AudioBusId::SFX));
@@ -852,7 +851,7 @@ fn spatial_3d_uses_propagated_positions_and_listener_orientation() {
 
     let world = app.world_mut().unwrap();
     world.entity_mut(listener).remove::<AudioListener3d>();
-    world.spawn(AudioListener);
+    world.spawn(AudioListener2d);
     world.get_mut::<Transform3d>(emitter).unwrap().translation.z = 20.0;
     app.step_fixed(STEP).unwrap();
     app.step_fixed(STEP).unwrap();
@@ -864,15 +863,15 @@ fn spatial_3d_uses_propagated_positions_and_listener_orientation() {
 fn attenuation_curves_reach_the_same_endpoints_and_change_rendered_gain() {
     let (mut world, mut schedule) = runtime();
     let clip = add_tone(&mut world, 300);
-    world.spawn(AudioListener);
+    world.spawn(AudioListener2d);
     let emitter = world
         .spawn((
             AudioPlayer::new(clip),
-            SpatialAudio {
+            SpatialAudio2d {
                 min_distance: 1.0,
                 max_distance: 9.0,
             },
-            AudioPosition2d(Vec2::Y * 5.0),
+            Transform2d::from_xy(0.0, 5.0),
         ))
         .id();
     for (model, expected) in [
@@ -900,37 +899,44 @@ fn attenuation_curves_reach_the_same_endpoints_and_change_rendered_gain() {
 fn rotated_2d_listener_pans_nearby_sounds_using_the_configured_width() {
     use std::f32::consts::FRAC_PI_2;
 
-    let (mut world, mut schedule) = runtime();
-    let clip = add_tone(&mut world, 500);
-    let pose = |rotation| {
-        GlobalTransform2d::from_transform(Transform2d {
-            rotation,
+    let mut app = App::new();
+    app.add_plugins((SpatialPlugin, AudioPlugin::mock()))
+        .unwrap();
+    let world = app.world_mut().unwrap();
+    let clip = add_tone(world, 500);
+    let rig = world
+        .spawn(Transform2d {
+            rotation: FRAC_PI_2,
             ..Default::default()
         })
-    };
-    let listener = world.spawn((AudioListener, pose(FRAC_PI_2))).id();
+        .id();
+    world.spawn((AudioListener2d, ChildOf(rig)));
     world.spawn((
         AudioPlayer::new(clip),
-        SpatialAudio {
+        SpatialAudio2d {
             min_distance: 5.0,
             max_distance: 5_000.0,
         },
-        AudioPosition2d(Vec2::Y * 2.0),
+        Transform2d::from_xy(0.0, 2.0),
         AudioAttenuation {
             pan_width: Some(2.0),
             ..Default::default()
         },
     ));
-    schedule.run(&mut world);
-    advance(&mut world, &mut schedule, 40);
-    let right = meter(&world, &AudioBusId::SFX);
+    app.step_fixed(STEP).unwrap();
+    app.step_fixed(STEP * 2).unwrap();
+    let right = meter(app.world(), &AudioBusId::SFX);
     assert_level(right.peak_left, 0.0);
     assert!(right.peak_right > 0.5);
 
-    world.entity_mut(listener).insert(pose(-FRAC_PI_2));
-    schedule.run(&mut world);
-    advance(&mut world, &mut schedule, 40);
-    let left = meter(&world, &AudioBusId::SFX);
+    app.world_mut()
+        .unwrap()
+        .get_mut::<Transform2d>(rig)
+        .unwrap()
+        .rotation = -FRAC_PI_2;
+    app.step_fixed(STEP).unwrap();
+    app.step_fixed(STEP * 2).unwrap();
+    let left = meter(app.world(), &AudioBusId::SFX);
     assert_level(left.peak_left, right.peak_right);
     assert_level(left.peak_right, 0.0);
 }

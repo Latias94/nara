@@ -27,13 +27,13 @@ fn overwrite_observes_an_existing_slot_once_after_restart() {
         .save(key.as_str(), &Progress { checkpoint: 1 })
         .unwrap();
 
-    let mut reopened = Store::in_dir(dir.path());
+    let reopened = Store::in_dir(dir.path());
     assert!(matches!(
         reopened.save(key.as_str(), &Progress { checkpoint: 2 }),
         Err(SaveError::Conflict { current_revision: Some(current) }) if current == first.revision
     ));
     let second = reopened
-        .overwrite(&key, &Progress { checkpoint: 2 })
+        .overwrite(key.as_str(), &Progress { checkpoint: 2 })
         .unwrap();
     assert_eq!(second.revision.revision, first.revision.revision + 1);
 
@@ -42,7 +42,7 @@ fn overwrite_observes_an_existing_slot_once_after_restart() {
         .save(key.as_str(), &Progress { checkpoint: 3 })
         .unwrap();
     assert!(matches!(
-        reopened.overwrite(&key, &Progress { checkpoint: 4 }),
+        reopened.overwrite(key.as_str(), &Progress { checkpoint: 4 }),
         Err(SaveError::Conflict { current_revision: Some(current) }) if current == third.revision
     ));
     assert_eq!(

@@ -3,6 +3,7 @@ use std::time::Duration;
 use bevy_ecs::{
     lifecycle::HookContext,
     prelude::{Changed, Component, Entity, EntityEvent, Query, Res, ResMut, With, World},
+    query::Has,
     schedule::{IntoScheduleConfigs, Schedules},
     system::{Commands, Local, SystemParam},
     world::DeferredWorld,
@@ -15,13 +16,13 @@ use nara_app::{FixedTime, RealTime, RuntimeFrameStatus, RuntimeTimeSettings};
 use nara_asset::{AssetStates, Assets, Handle, LoadState};
 use nara_scene::{
     WorldOriginRebase, WorldOriginRebaseSet,
-    spatial::{GlobalTransform2d, GlobalTransform3d, InheritedVisibility},
+    spatial::{ChildOf, GlobalTransform2d, GlobalTransform3d, InheritedVisibility, Transform2d},
 };
 
 use crate::{
     AudioAttenuation, AudioBusId, AudioClip, AudioClockMode, AudioCone3d, AudioDopplerSettings,
-    AudioError, AudioListener, AudioListener3d, AudioMixer, AudioOcclusion, AudioOcclusion3d,
-    AudioPosition2d, AudioReverbZone3d, AudioVelocity3d, SpatialAudio, SpatialAudio3d,
+    AudioError, AudioListener2d, AudioListener3d, AudioMixer, AudioOcclusion, AudioOcclusion3d,
+    AudioReverbZone3d, AudioVelocity3d, SpatialAudio2d, SpatialAudio3d,
     mixer::{
         MAX_PITCH, MIN_PITCH, RoutedVoice, SpatialSendLevels, VoiceSettings, decibels, loop_region,
         tween, validate_pitch, validate_volume,
@@ -30,7 +31,7 @@ use crate::{
     spatial::{
         ListenerPose2d, ListenerPose3d, OcclusionLowPass, ResolvedReverbZone, SpatialMix,
         origin::{DopplerHistory, rebase_doppler},
-        resolve_reverb_zones, reverb_sends, world_position,
+        resolve_reverb_zones, reverb_sends,
     },
 };
 
@@ -590,9 +591,8 @@ type PlayerQuery = (
     Entity,
     &'static AudioPlayer,
     &'static mut AudioPlayback,
-    Option<&'static SpatialAudio>,
-    Option<&'static GlobalTransform2d>,
-    Option<&'static AudioPosition2d>,
+    Option<&'static SpatialAudio2d>,
+    Option<PoseQuery2d>,
     Option<&'static SpatialAudio3d>,
     Option<&'static GlobalTransform3d>,
     Option<&'static AudioVelocity3d>,
@@ -602,11 +602,22 @@ type PlayerQuery = (
     Option<&'static AudioOcclusion3d>,
 );
 
-type ListenerQuery2d = (
-    Entity,
-    Option<&'static GlobalTransform2d>,
-    Option<&'static AudioPosition2d>,
+type PoseQuery2d = (
+    &'static Transform2d,
+    &'static GlobalTransform2d,
+    Has<ChildOf>,
 );
+
+fn pose_2d(
+    (local, global, parented): (&Transform2d, &GlobalTransform2d, bool),
+) -> GlobalTransform2d {
+    if parented {
+        *global
+    } else {
+        // Root emitters also work in an audio-only app without a propagation schedule.
+        GlobalTransform2d::from_transform(*local)
+    }
+}
 
 type ListenerQuery3d = (
     Entity,
@@ -626,7 +637,7 @@ pub struct AudioPlayerUpdate<'w, 's> {
     mixer: ResMut<'w, AudioMixer>,
     clips: Res<'w, Assets<AudioClip>>,
     states: Option<Res<'w, AssetStates>>,
-    listeners: Query<'w, 's, ListenerQuery2d, With<AudioListener>>,
+    listeners: Query<'w, 's, (Entity, PoseQuery2d), With<AudioListener2d>>,
     listeners_3d: Query<'w, 's, ListenerQuery3d, With<AudioListener3d>>,
     zones: Query<'w, 's, ReverbZoneQuery>,
     resolved_zones: Local<'s, Vec<ResolvedReverbZone>>,
@@ -674,8 +685,8 @@ impl AudioPlayerUpdate<'_, '_> {
         let listener = self
             .listeners
             .iter()
-            .filter_map(|(entity, global, position)| {
-                ListenerPose2d::new(global, position).map(|pose| (entity, pose))
+            .filter_map(|(entity, transforms)| {
+                ListenerPose2d::from_pose(pose_2d(transforms)).map(|pose| (entity, pose))
             })
             .min_by_key(|(entity, _)| entity.to_bits())
             .map(|(_, pose)| pose);
@@ -711,8 +722,7 @@ impl AudioPlayerUpdate<'_, '_> {
             player,
             mut playback,
             spatial,
-            global,
-            position,
+            transforms,
             spatial_3d,
             global_3d,
             velocity,
@@ -757,7 +767,9 @@ impl AudioPlayerUpdate<'_, '_> {
                         SpatialMix::spatial_2d(
                             *spatial,
                             attenuation,
-                            world_position(global, position),
+                            transforms
+                                .map(|transforms| pose_2d(transforms).translation())
+                                .filter(|position| position.is_finite()),
                             listener,
                         )
                     })

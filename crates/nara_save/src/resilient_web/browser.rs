@@ -102,13 +102,19 @@ impl ResilientWebSaveBackend {
     /// Retry a blocked open after the other connection closes. Reopen to refresh write access.
     /// An incompatible database version or corrupt database metadata fails the open.
     pub async fn open(project: DocumentId, role: &str) -> Result<Self, SaveError> {
-        let backend = IndexedDbSaveBackend::new(project, role)?.probe().await?;
+        Self::open_namespace(&project.to_string(), role).await
+    }
+
+    pub(crate) async fn open_namespace(namespace: &str, role: &str) -> Result<Self, SaveError> {
+        let backend = IndexedDbSaveBackend::for_namespace(namespace, role)?
+            .probe()
+            .await?;
         if backend.capabilities().writable {
             request_persistence();
         }
         let generation = Arc::new(AtomicU64::default());
         let changes =
-            ChangeChannel::open(&format!("nara.save.{project}:{role}"), generation.clone())
+            ChangeChannel::open(&format!("nara.save.{namespace}:{role}"), generation.clone())
                 .map(|channel| Arc::new(SendWrapper::new(channel)));
         Ok(Self {
             selected: Arc::new(LockedBackend::IndexedDb(backend)),
