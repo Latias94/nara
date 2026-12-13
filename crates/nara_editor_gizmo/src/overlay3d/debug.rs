@@ -724,7 +724,12 @@ mod tests {
         );
         let inverse = pose.inverse();
         assert_eq!(primitives.len(), 3 * RING_SEGMENTS);
-        for (ring, normal_axis) in primitives.chunks_exact(RING_SEGMENTS).zip([2, 1, 0]) {
+        for (ring, normal_axis) in primitives
+            .as_chunks::<RING_SEGMENTS>()
+            .0
+            .iter()
+            .zip([2, 1, 0])
+        {
             for (line, next) in ring.iter().zip(ring.iter().cycle().skip(1)) {
                 let OverlayPrimitive3d::Line { from, to, .. } = *line else {
                     panic!("expected a segment on an affine curve");
@@ -825,7 +830,7 @@ mod tests {
                 }
             );
         }
-        for (arc, (plane_axis, sign)) in primitives[6..].chunks_exact(CAP_SEGMENTS).zip([
+        for (arc, (plane_axis, sign)) in primitives[6..].as_chunks::<CAP_SEGMENTS>().0.iter().zip([
             (2, -1.0),
             (2, 1.0),
             (0, -1.0),
@@ -937,7 +942,12 @@ mod tests {
         assert_eq!(selected.len(), 12);
         let collar_center = parent + Vec3::Y * 2.0;
         let mut collar = Vec::new();
-        for (edges, highlighted) in idle.chunks_exact(3).zip(selected.chunks_exact(3)) {
+        for (edges, highlighted) in idle
+            .as_chunks::<3>()
+            .0
+            .iter()
+            .zip(selected.as_chunks::<3>().0.iter())
+        {
             let [
                 OverlayPrimitive3d::Line {
                     from,

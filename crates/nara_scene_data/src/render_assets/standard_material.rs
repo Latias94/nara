@@ -356,12 +356,15 @@ impl StandardMaterial {
 
     fn edit_sanitized(mut self, edit: impl FnOnce(&mut Material3dDescriptor)) -> Self {
         if let Err(error) = self.edit_descriptor(edit) {
+            #[cfg(feature = "runtime")]
             nara_app::diagnostics::emit_diagnostic_to_tracing(&nara_core::Diagnostic {
                 severity: nara_core::DiagnosticSeverity::Warning,
                 code: Some("render3d.material-edit".into()),
                 message: error.to_string(),
                 location: None,
             });
+            #[cfg(not(feature = "runtime"))]
+            let _ = error;
         }
         self
     }

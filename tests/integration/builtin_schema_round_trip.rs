@@ -385,12 +385,11 @@ fn authored_catalog_cooks_and_attaches_runtime_state_before_the_first_update() {
         "status.fret",
         PANEL,
         "nara.fret",
-        r#"
-@fret(1)
-template Status {
-    box { key: "lamp"; width: 12px; height: 12px }
-}
-"#,
+        r#"@fret(1)
+
+export component Status() {
+    frame(key: "lamp", w: 12px, h: 12px)
+}"#,
     );
     write_source(
         &assets,
@@ -1198,13 +1197,15 @@ fn presented_lod_drives_native_world_ui_depth_clicks_and_rtt_picks() {
     world.spawn(window.clone());
     let document = UiDocument::new(
         parse_blueprint(
-            r#"
-@fret(1)
+            r#"@fret(1)
+
 action panel() = "panel"
-template Panel {
-    button { width: 64px; height: 64px; on click => emit panel() }
-}
-"#,
+
+export component Panel() {
+    button(w: 64px, h: 64px) {
+        on click => emit panel()
+    }
+}"#,
         )
         .unwrap(),
         "Panel",

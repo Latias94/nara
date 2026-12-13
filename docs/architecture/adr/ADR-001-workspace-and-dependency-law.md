@@ -15,10 +15,10 @@ dependencies. Shared textures require Cargo to resolve the same WGPU package ide
 
 | Repository | Contract |
 | --- | --- |
-| `nara` | Own the engine, reference games, and workflows. Use Rust Edition 2024 and MSRV `1.97.1`. |
+| `nara` | Own the engine, reference games, and workflows. Use Rust Edition 2024 and MSRV `1.100.0`. |
 | `baozi` | Import GLB, glTF, OBJ, PLY, and STL through the authoring-only `nara_import_baozi`. Use crates.io `baozi = "0.2"`, currently locked to `0.2.2`. |
 | `dockspace` | Use the crates.io `0.1.0` release as the docking session engine. `fret-host` integrates it directly for M15B. |
-| `fret` | Pin every `fret-*` package, including hostless `fret-base`, to `67a3b7a0eb0f47df4bad62a210c814cd2853d947` from `https://github.com/Latias94/fret` across the active lockfiles. |
+| `fret` | Pin every `fret-*` package, including hostless `fret-base`, to `364cc9d56b99ee1f994ab8652cbf97d5542233e4` from `https://github.com/fret-ui/fret` across the active lockfiles. |
 
 Dependencies point inward toward a dimension-independent, GPU- and window-free core. Runtime
 crates own game services. `nara_scene_data` owns scene authoring documents, built-in component
@@ -59,6 +59,7 @@ executable from the `nara_shot` workspace member. See [the workspace map](../ove
 
 Keep editor, project tooling, Open-GPUI, `dockspace`, `fret-host`, `bevy_reflect`, model parsers,
 authoring codecs and watchers, `nara_dev_protocol`, and `tempfile` outside all five shipping profiles.
+Fret's runtime PNG decoder is limited to bitmap font rasterization through `fret-render`.
 Project tooling includes `nara_manifest`, `nara_cook`, `nara_bake_lighting`, `nara_project`, `nara_cli`,
 and `nara_shot`. The headless tooling crates stay free of WGPU and Winit. `nara_manifest` also excludes
 Rapier, Recast, and `nara_audio`. The isolated `nara_cook/2d` graph excludes Rapier 3D, Recast,

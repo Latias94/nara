@@ -271,12 +271,21 @@ mod native {
         let canopy = |bytes: &[u8]| {
             let mut counts = [0; 2];
             for row in bytes
-                .chunks_exact(WIDTH as usize * 4)
+                .as_chunks::<{ WIDTH as usize * 4 }>()
+                .0
+                .iter()
                 .take(HEIGHT as usize / 2)
             {
-                for (panel, pixels) in row.chunks_exact(PANEL_WIDTH as usize * 4).enumerate() {
+                for (panel, pixels) in row
+                    .as_chunks::<{ PANEL_WIDTH as usize * 4 }>()
+                    .0
+                    .iter()
+                    .enumerate()
+                {
                     counts[panel] += pixels
-                        .chunks_exact(4)
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
                         .filter(|rgba| {
                             rgba[1] > rgba[0].saturating_add(13)
                                 && rgba[1] > rgba[2].saturating_add(26)
@@ -328,8 +337,10 @@ mod native {
         let panels_match = |a: &[u8], b: &[u8], panel: usize| {
             let start = panel * PANEL_WIDTH as usize * 4;
             let end = start + PANEL_WIDTH as usize * 4;
-            a.chunks_exact(WIDTH as usize * 4)
-                .zip(b.chunks_exact(WIDTH as usize * 4))
+            a.as_chunks::<{ WIDTH as usize * 4 }>()
+                .0
+                .iter()
+                .zip(b.as_chunks::<{ WIDTH as usize * 4 }>().0)
                 .all(|(a, b)| a[start..end] == b[start..end])
         };
         assert!(panels_match(&still, &left_only, 1));

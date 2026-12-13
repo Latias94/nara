@@ -1912,7 +1912,12 @@ fn alternating_tone_wav(millis: u32) -> Vec<u8> {
 
 fn periodic_tone_wav(millis: u32, period: &[i16]) -> Vec<u8> {
     let mut wav = tone_wav(millis);
-    for (sample, value) in wav[44..].chunks_exact_mut(2).zip(period.iter().cycle()) {
+    for (sample, value) in wav[44..]
+        .as_chunks_mut::<2>()
+        .0
+        .iter_mut()
+        .zip(period.iter().cycle())
+    {
         sample.copy_from_slice(&value.to_le_bytes());
     }
     wav

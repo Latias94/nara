@@ -9,10 +9,12 @@ license.workspace = true
 blake3.workspace = true
 fret-a11y = { workspace = true, optional = true }
 fret-base = { workspace = true, optional = true }
+fret-compiler = { workspace = true, optional = true }
 fret-core = { workspace = true, optional = true }
 fret-data = { workspace = true, optional = true }
 fret-devtools = { workspace = true, optional = true }
 fret-render = { workspace = true, optional = true }
+fret-syntax = { workspace = true, optional = true }
 fret-wgpu = { workspace = true, optional = true }
 naga = { workspace = true, optional = true }
 nara_app = { workspace = true, optional = true }
@@ -46,7 +48,9 @@ fret-authoring = [
     "fret-assets",
     "fret-data/atlas",
     "dep:fret-base",
+    "dep:fret-compiler",
     "dep:fret-render",
+    "dep:fret-syntax",
     "dep:naga",
     "dep:nara_render_core",
     "dep:serde",

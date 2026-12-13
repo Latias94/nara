@@ -90,7 +90,7 @@ impl DevChannelHost {
         const HEX: &[u8; 16] = b"0123456789abcdef";
         let token = self.token.take().ok_or(io::ErrorKind::BrokenPipe)?;
         let mut line = [b'\n'; TOKEN_LINE_BYTES];
-        for (byte, pair) in token.iter().zip(line.chunks_exact_mut(2)) {
+        for (byte, pair) in token.iter().zip(line.as_chunks_mut::<2>().0.iter_mut()) {
             pair[0] = HEX[(byte >> 4) as usize];
             pair[1] = HEX[(byte & 15) as usize];
         }

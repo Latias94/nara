@@ -62,7 +62,12 @@ fn blend_and_external_materials_keep_the_cooked_triangle_order() {
 fn six_material_cube_cooks_one_continuous_collision_volume() {
     let positions = box_vertices(Vec3::ZERO, Vec3::ONE);
     let indices: Vec<_> = BOX_FACES.into_iter().flatten().collect();
-    let primitives: Vec<_> = indices.chunks_exact(6).collect();
+    let primitives: Vec<_> = indices
+        .as_chunks::<6>()
+        .0
+        .iter()
+        .map(<[u32; 6]>::as_slice)
+        .collect();
     let source = glb(&positions, &primitives, "OPAQUE");
     let bundle = import_model(
         &source,

@@ -1,16 +1,21 @@
 //! Project-scoped Fret Cook and development importers.
 
 use std::{
+    cell::RefCell,
     collections::BTreeMap,
     io,
     sync::{Arc, LazyLock},
 };
 
-use fret_data::asset::{
-    AssetBytes, AssetProvider, AssetStatus, AssetUri, LoadOutcome, PackageRoots, load_blueprint,
-};
+use fret_compiler::{CompileOptions, PackageFs, Severity, compile_package_with_contracts};
+use fret_data::asset::AssetUri;
 use fret_data::atlas::ResourceMap;
 use fret_render::Rect;
+use fret_syntax::{
+    BuiltinDirective,
+    ast::{self, AstNode},
+    decode_string_literal,
+};
 use nara_asset::{
     AssetImporter, AssetProductRef, AssetSourcePath, FRET_ATLAS_EXTENSIONS, FRET_ATLAS_IMPORTER,
     FRET_DOCUMENT_EXTENSIONS, FRET_DOCUMENT_IMPORTER, ImportContext, ImportDependencyIo,
@@ -22,6 +27,8 @@ use nara_asset::{
     },
     image::ImageExtent,
 };
+
+use crate::bundle::{MANIFEST_PATH, PROJECT_ROOT, is_document, project_manifest};
 
 mod shader;
 pub use shader::validate_fret_shader;
@@ -45,7 +52,7 @@ impl AssetImporter for DocumentImporter {
 
     fn version(&self) -> &str {
         static VERSION: LazyLock<String> =
-            LazyLock::new(|| format!("nara.fret.v1.67a3b7a0eb.{}", crate::kit::fingerprint()));
+            LazyLock::new(|| format!("nara.fret.v1.364cc9d56b.{}", crate::kit::fingerprint()));
         VERSION.as_str()
     }
 
@@ -65,51 +72,55 @@ impl AssetImporter for DocumentImporter {
         let source = context
             .dependency_io()
             .ok_or(ImportError::NoProjectSource)?;
-        let entry = crate::kit::package_roots()
-            .resolve(source.entry_path())
-            .map_err(ImportError::adapter)?;
-        let entry_path = AssetSourcePath::new(entry.as_str()).map_err(ImportError::adapter)?;
-        let mut provider = SourceDocuments {
-            documents: BTreeMap::from([(entry_path.clone(), Arc::from(bytes))]),
-            source: &source,
-            read_error: None,
-        };
-        let LoadOutcome::Ready(document) =
-            load_blueprint(&mut provider, &entry).map_err(|diagnostic| {
-                match provider.read_error.take() {
-                    Some(source) => ImportError::adapter(DocumentReadError { diagnostic, source }),
-                    None => ImportError::adapter(diagnostic),
-                }
-            })?
-        else {
+        let entry = AssetSourcePath::new(source.entry_path()).map_err(ImportError::adapter)?;
+        if entry.as_str().starts_with("@fret_ui/") {
             return Err(ImportError::adapter(
-                "Fret document dependencies are pending",
+                "@fret_ui/ is reserved for Fret kit packages",
             ));
+        }
+        let package = ProjectPackage {
+            source: &source,
+            manifest: project_manifest(entry.as_str(), true),
+            files: RefCell::new(BTreeMap::from([(entry.clone(), Arc::from(bytes))])),
+            read_error: RefCell::new(None),
         };
-        let module = document
-            .compile(fret_base::CONTROL_TAGS)
-            .map_err(ImportError::adapter)?;
-        let manifest = module.manifest_all().map_err(ImportError::adapter)?;
+        let compiled = compile_package_with_contracts(
+            &package,
+            PROJECT_ROOT,
+            None,
+            &CompileOptions::default(),
+        );
+        if let Some(error) = compiled
+            .diagnostics
+            .iter()
+            .find(|d| d.severity == Severity::Error)
+        {
+            let diagnostic = format!("{}: {}: {}", error.path, error.code, error.message);
+            return Err(match package.read_error.into_inner() {
+                Some(source) => ImportError::adapter(DocumentReadError { diagnostic, source }),
+                None => ImportError::adapter(diagnostic),
+            });
+        }
+        let files = package.files.into_inner();
         let mut resources = BTreeMap::new();
-        for asset in manifest.assets {
-            let uri = asset.name.as_str();
-            // A sprite URI appends a portable path to its cooked atlas source path.
-            let uri = uri
-                .to_ascii_lowercase()
-                .find(".atlas.json/")
-                .map_or(uri, |end| &uri[..end + ".atlas.json".len()]);
-            if provider.documents.contains_key(uri) || resources.contains_key(uri) {
+        let project_assets = compiled.asset_paths.get(PROJECT_ROOT).into_iter().flatten();
+        for path in project_assets.map(String::as_str) {
+            insert_resource(
+                &source,
+                &mut resources,
+                atlas_uri(path).map_or(path, |(atlas, _)| atlas),
+            )?;
+        }
+        for (path, bytes) in &files {
+            if path.as_str().starts_with("@fret_ui/") || !is_document(path.as_str()) {
                 continue;
             }
-            let Some(kind) = referenced_kind(uri)? else {
-                continue;
-            };
-            let path = AssetSourcePath::new(uri).map_err(ImportError::adapter)?;
-            let product = project_product(&source, uri)?;
-            resources.insert(path, FretAssetLink { product, kind });
+            for material in shader_paths(bytes)? {
+                insert_resource(&source, &mut resources, &material)?;
+            }
         }
-        let asset = FretDocumentAsset::new(entry_path, provider.documents, resources)
-            .map_err(ImportError::adapter)?;
+        let asset =
+            FretDocumentAsset::new(entry, files, resources).map_err(ImportError::adapter)?;
         let bytes = asset.encode_cooked().map_err(ImportError::adapter)?;
         Ok(ImportedBundle::primary_only(
             context.source_id(),
@@ -120,68 +131,152 @@ impl AssetImporter for DocumentImporter {
     }
 }
 
-struct SourceDocuments<'a> {
+struct ProjectPackage<'a> {
     source: &'a ImportDependencyIo,
-    documents: BTreeMap<AssetSourcePath, Arc<[u8]>>,
-    read_error: Option<io::Error>,
+    manifest: String,
+    files: RefCell<BTreeMap<AssetSourcePath, Arc<[u8]>>>,
+    read_error: RefCell<Option<io::Error>>,
 }
 
-impl AssetProvider for SourceDocuments<'_> {
-    fn package_roots(&self) -> &PackageRoots {
-        crate::kit::package_roots()
+impl PackageFs for ProjectPackage<'_> {
+    fn list_dir(&self, dir: &str) -> Option<Vec<String>> {
+        let prefix = format!("{dir}/");
+        let mut entries: Vec<_> = crate::kit::FILES
+            .iter()
+            .map(|(path, _)| *path)
+            .chain([MANIFEST_PATH])
+            .filter_map(|path| path.strip_prefix(&prefix)?.split('/').next())
+            .map(str::to_owned)
+            .collect();
+        entries.sort_unstable();
+        entries.dedup();
+        (!entries.is_empty()).then_some(entries)
     }
 
-    fn fetch(&mut self, uri: &str) -> AssetStatus {
-        if let Some(bytes) = self.documents.get(uri) {
-            return ready(bytes);
+    fn read_bytes(&self, path: &str) -> Option<Vec<u8>> {
+        if path == MANIFEST_PATH {
+            return Some(self.manifest.as_bytes().to_vec());
         }
-        if self.documents.len() == MAX_FRET_DOCUMENT_FILES {
-            return AssetStatus::Error("too many imported Fret documents".into());
-        }
-        let path = match AssetSourcePath::new(uri) {
-            Ok(path) => path,
-            Err(error) => return AssetStatus::Error(error.to_string().into()),
+        // Only source modules are placed in the package's `src/` tree. Asset references
+        // and dependency tracking use the project's original asset-root paths.
+        let project_path = if is_document(path) {
+            path.strip_prefix("project/src/")
+        } else {
+            path.strip_prefix("project/")
         };
-        let bytes: Arc<[u8]> = match crate::kit::document(uri) {
-            Some(bytes) => Arc::from(bytes),
-            None => match self.source.read_path(uri, MAX_FRET_DOCUMENT_BYTES) {
-                Ok(bytes) => Arc::from(bytes),
+        let key = AssetSourcePath::new(project_path.unwrap_or(path)).ok()?;
+        let mut files = self.files.borrow_mut();
+        if let Some(bytes) = files.get(&key) {
+            return Some(bytes.to_vec());
+        }
+        if files.len() >= MAX_FRET_DOCUMENT_FILES {
+            return None;
+        }
+        let bytes = if let Some(path) = project_path {
+            if path.starts_with("@fret_ui/") || path.ends_with("fret.lock") {
+                return None;
+            }
+            match self.read_project(path) {
+                Ok(bytes) => bytes,
                 Err(error) => {
-                    let status = if error.kind() == io::ErrorKind::NotFound {
-                        AssetStatus::NotFound
-                    } else {
-                        AssetStatus::Error(error.to_string().into())
-                    };
-                    self.read_error = Some(error);
-                    return status;
+                    self.read_error.borrow_mut().replace(error);
+                    return None;
                 }
-            },
+            }
+        } else {
+            let index = crate::kit::FILES
+                .binary_search_by_key(&path, |(name, _)| *name)
+                .ok()?;
+            crate::kit::FILES[index].1.to_vec()
         };
-        if bytes.len()
-            + self
-                .documents
-                .values()
-                .map(|document| document.len())
-                .sum::<usize>()
+        if bytes.len() + files.values().map(|file| file.len()).sum::<usize>()
             > MAX_FRET_PRODUCT_BYTES
         {
-            return AssetStatus::Error("Fret documents exceed the bundle byte limit".into());
+            return None;
         }
-        let status = ready(&bytes);
-        self.documents.insert(path, bytes);
-        status
-    }
-
-    fn revision(&self, uri: &str) -> Option<u64> {
-        self.documents.contains_key(uri).then_some(1)
+        files.insert(key, Arc::from(bytes.as_slice()));
+        Some(bytes)
     }
 }
 
-fn ready(bytes: &Arc<[u8]>) -> AssetStatus {
-    AssetStatus::Ready {
-        bytes: AssetBytes::Shared(Arc::clone(bytes)),
-        rev: 1,
+impl ProjectPackage<'_> {
+    fn read_project(&self, path: &str) -> io::Result<Vec<u8>> {
+        if let Some((atlas, name)) = atlas_uri(path) {
+            let json = self.source.read_path(atlas, MAX_FRET_DOCUMENT_BYTES)?;
+            let invalid = |error: &dyn std::fmt::Display| {
+                io::Error::new(io::ErrorKind::InvalidData, error.to_string())
+            };
+            let uri = AssetUri::new(atlas).map_err(|error| invalid(&error))?;
+            let atlas =
+                ResourceMap::from_tex_packer(&uri, &json).map_err(|error| invalid(&error))?;
+            let [width, height] = atlas
+                .sprite(name)
+                .ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::NotFound,
+                        format!("missing atlas sprite '{path}'"),
+                    )
+                })?
+                .source_size;
+            // Fret verifies dimensions and identity at link time. The runtime samples the
+            // cooked atlas page and region directly, so the compiler needs only a PNG header.
+            let mut descriptor = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec();
+            descriptor.extend_from_slice(&width.to_be_bytes());
+            descriptor.extend_from_slice(&height.to_be_bytes());
+            descriptor.extend_from_slice(blake3::hash(&json).as_bytes());
+            descriptor.extend_from_slice(path.as_bytes());
+            return Ok(descriptor);
+        }
+        let limit = if is_document(path) {
+            MAX_FRET_DOCUMENT_BYTES
+        } else {
+            MAX_FRET_PRODUCT_BYTES
+        };
+        self.source.read_path(path, limit)
     }
+}
+
+fn atlas_uri(path: &str) -> Option<(&str, &str)> {
+    let end = path.to_ascii_lowercase().find(".atlas.json/")? + ".atlas.json".len();
+    Some((&path[..end], &path[end + 1..]))
+}
+
+fn shader_paths(bytes: &[u8]) -> Result<Vec<String>, ImportError> {
+    let source = std::str::from_utf8(bytes).map_err(ImportError::adapter)?;
+    let parsed = fret_syntax::parse(source);
+    parsed
+        .root()
+        .descendants()
+        .filter_map(ast::DirectiveAttachment::cast)
+        .filter(|directive| directive.builtin() == Some(BuiltinDirective::Material))
+        .map(|directive| {
+            directive
+                .payload()
+                .and_then(|payload| payload.arguments().next())
+                .and_then(|arg| arg.value())
+                .and_then(|expression| ast::LiteralExpr::cast(expression.syntax().clone()))
+                .and_then(|literal| literal.value())
+                .and_then(|literal| decode_string_literal(literal.text()))
+                .ok_or_else(|| {
+                    ImportError::adapter("a cooked @material requires a literal shader path")
+                })
+        })
+        .collect()
+}
+
+fn insert_resource(
+    source: &ImportDependencyIo,
+    resources: &mut BTreeMap<AssetSourcePath, FretAssetLink>,
+    uri: &str,
+) -> Result<(), ImportError> {
+    if let Some(kind) = referenced_kind(uri)? {
+        let path = AssetSourcePath::new(uri).map_err(ImportError::adapter)?;
+        if let std::collections::btree_map::Entry::Vacant(entry) = resources.entry(path) {
+            let product = project_product(source, uri)?;
+            entry.insert(FretAssetLink { product, kind });
+        }
+    }
+    Ok(())
 }
 
 fn referenced_kind(uri: &str) -> Result<Option<NpakEntryKind>, ImportError> {
@@ -294,25 +389,11 @@ fn project_product(source: &ImportDependencyIo, uri: &str) -> Result<AssetProduc
 #[derive(Debug, thiserror::Error)]
 #[error("{diagnostic}")]
 struct DocumentReadError {
-    diagnostic: fret_data::BlueprintError,
+    diagnostic: String,
     #[source]
     source: io::Error,
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn only_ui_shader_suffixes_are_fret_resources() {
-        for path in ["effects/pulse.ui.wgsl", "effects/pulse.UI.WESL"] {
-            assert_eq!(
-                referenced_kind(path).unwrap(),
-                Some(NpakEntryKind::FretShader)
-            );
-        }
-        for path in ["effects/pulse.wgsl", "effects/pulse.wesl"] {
-            assert!(referenced_kind(path).is_err());
-        }
-    }
-}
+#[path = "../tests/unit/authoring.rs"]
+mod tests;

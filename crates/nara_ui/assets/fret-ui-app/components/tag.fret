@@ -1,35 +1,24 @@
 @fret(1)
+import { AppTokens } from "../themes/light.fret"
 
-style (.app-tag) {
-    min-height: 22px
-    align-self: "start"
-    align-items: "center"
-    gap: $(space.xs)
-    padding-start: $(space.sm)
-    padding-end: $(space.sm)
-    bg: $(surface.raised)
-    border-width: 1
-    border-color: $(border.subtle)
-    radius: $(radius.pill)
-    pointer-filter: "ignore-tree"
-}
-style (.app-tag-label) {
-    color: $(text.secondary)
-    font-family: $(font.ui)
-    font-size: $(font.size-sm)
-    font-weight: 500
-    line-height: 18px
-    wrap: false
-}
-export template Tag {
-    param label: String = "Tag"
-    forward root: Props<Layout, Paint, Typography, Motion, A11y>
-    box &tag export @part(root) ...root {
-        class: "app-tag"
+export component Tag(
+    label: String = "Tag",
+    ...root: Props<Layout, Paint, Typography, Motion, A11y>,
+) {
+    row(
+        w: .fit,
+        align_y: .center,
+        gap: $AppTokens.space.xs,
+        pad_x: $AppTokens.space.sm,
+        pad_y: 2px,
+        radius: $AppTokens.radius.xs,
+        bg: $AppTokens.surface.elevated,
+        color: $AppTokens.text.secondary,
+        font_size: $AppTokens.font.size_xs,
+        line_height: $AppTokens.font.line_height,
+        ...root,
+    ) as export part root: Skin<Paint, Typography> {
         slot prefix
-        text &tag_label @part(label) {
-            class: "app-tag-label"
-            value: label
-        }
+        text(label, selectable: false) as export part label: Skin<Paint, Typography>
     }
 }

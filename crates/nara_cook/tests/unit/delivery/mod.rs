@@ -2328,8 +2328,8 @@ fn cook_validates_builtin_render_ui_particle_and_stream_audio_links_for_scenes_a
             "nara.fret",
             br#"
 @fret(1)
-template Hud {
-    box { key: "panel"; width: 8px; height: 8px }
+export component Hud() {
+    frame(key: "panel", w: 8px, h: 8px)
 }
 "#,
         );

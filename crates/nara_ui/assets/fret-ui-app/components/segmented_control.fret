@@ -1,139 +1,85 @@
 @fret(1)
+import { AppTokens } from "../themes/light.fret"
 
-import "select.fret"
-style (.app-segments) {
-    min-width: 0px
-    flex-direction: "column"
+import { AppDensityTokens } from "../themes/comfortable.fret"
+
+import { ChoiceItem } from "./select.fret"
+
+import { FocusSkin } from "./button.fret"
+
+skin SegmentSkin(invalid: Bool = false) {
+    h: clamp($AppDensityTokens.control.height_sm, .fit, 80dp)
+    pad_x: $AppTokens.space.sm
+    pad_y: $AppTokens.space.xs
+    radius: $AppTokens.radius.md - 4px
+    color: $AppTokens.text.primary
+    border: { width: 1px, color: #00000000 }
+    @transition(prop: .bg, duration: 80ms, curve: .ease_out)
+    when .hover && !.disabled { bg: $AppTokens.surface.hover }
+    when .pressed && !.disabled {
+        bg: $AppTokens.surface.pressed
+        @transition(prop: .bg, duration: 0ms, curve: .linear)
+    }
+    when .checked {
+        bg: $AppTokens.surface.raised
+        color: $AppTokens.text.primary
+        border_color: $AppTokens.border.strong
+        box_shadow: { color: $AppTokens.border.strong, spread: 2px, inset: true }
+        when .hover && !.disabled {
+            bg: mix_color($AppTokens.surface.raised, $AppTokens.accent.primary, 0.14)
+        }
+        when .pressed && !.disabled {
+            bg: mix_color($AppTokens.surface.raised, $AppTokens.accent.primary, 0.24)
+        }
+    }
+    when .disabled {
+        color: $AppTokens.text.disabled
+        when .checked { color: $AppTokens.text.secondary }
+        when !.checked { bg: $AppTokens.surface.elevated }
+    }
+    when invalid || .invalid { border_color: $AppTokens.status.danger }
+    ...FocusSkin(invalid: invalid)
 }
-style (.app-segments-track) {
-    align-self: "start"
-    max-width: 100%
-    min-width: 0px
-    padding: $(space.xs) / 2
-    gap: $(space.xs) / 2
-    bg: $(surface.elevated)
-    border-width: 1
-    border-color: $(border.default)
-    radius: $(radius.md)
-}
-style (.app-segments-item) {
-    min-width: 0px
-    min-height: $(control.height-sm)
-    flex-grow: 1
-    align-items: "center"
-    justify-content: "center"
-    padding-start: $(space.sm)
-    padding-end: $(space.sm)
-    bg: alpha($(surface.raised), 0)
-    border-width: 1
-    border-color: alpha($(border.default), 0)
-    radius: $(radius.md) - 3
-    cursor: "pointer"
-    @transition(bg, 80.0ms, "ease-out")
-}
-style (.app-segments-item:hover:not(:disabled)) {
-    bg: ($(env.high-contrast) == true || $(border.strong) == $(text.primary)) ? $(status.info-tint) : $(accent.subtle)
-}
-style (.app-segments-item:active:not(:disabled)) {
-    bg: $(surface.pressed)
-    @transition(bg, 0.0ms, "linear")
-}
-style (.app-segments-item:checked) {
-    bg: mix($(accent.subtle), $(accent.primary), 0.08)
-    border-color: $(border.strong)
-    background-clip: $(surface.clip)
-    box-shadow: $(shadow.control)
-}
-style (.app-segments-item:checked:hover:not(:disabled)) {
-    bg: mix($(accent.subtle), $(accent.primary), 0.10)
-}
-style (.app-segments-item:checked:active:not(:disabled)) {
-    bg: mix($(accent.subtle), $(accent.primary), 0.12)
-    @transition(bg, 0.0ms, "linear")
-}
-style (.app-segments-item:disabled) {
-    bg: alpha($(surface.raised), 0)
-    box-shadow: "none"
-    cursor: "auto"
-}
-style (.app-segments-item:checked:disabled) {
-    bg: $(surface.raised)
-    border-color: $(border.strong)
-}
-style (.app-segments-item:focus-visible:not(:disabled)) {
-    border-color: $(border.focus)
-    box-shadow: "none"
-    z-index: 2
-    ring-width: ($(env.high-contrast) == true || $(border.strong) == $(text.primary)) ? 2 : 3
-    ring-offset: 0
-    ring-color: ($(env.high-contrast) == true || $(border.strong) == $(text.primary)) ? $(border.focus) : alpha($(border.focus), 0.24)
-    @transition(border-color, 0.0ms, "linear")
-}
-style (.app-segments-item:checked:focus-visible:not(:disabled)) {
-    inset-shadow-color: $(accent.primary)
-    inset-shadow-spread: 2px
-}
-style (.app-segments-item:is(:invalid, .invalid, [data-visual-invalid]):focus-visible:not(:disabled)) {
-    border-color: $(status.danger)
-    ring-color: ($(env.high-contrast) == true || $(border.strong) == $(text.primary)) ? $(status.danger) : alpha($(status.danger), 0.24)
-}
-style (.app-segments-caption) {
-    min-width: 0px
-    color: $(text.primary)
-    font-family: $(font.ui)
-    font-size: $(font.size-sm)
-    font-weight: 500
-    text-overflow: "ellipsis"
-    wrap: false
-    text-box-trim: "cap-alphabetic"
-    pointer-filter: "ignore-tree"
-}
-style (.app-segments-caption:disabled) {
-    color: $(text.disabled)
-}
-export template SegmentedControl {
-    param items: List<ChoiceItem>
-    param inout selected: RowKey? = null
-    param label: String = "View"
-    param activation: String = "automatic"
-    param disabled: Bool = false
-    param aria_invalid: Bool = false
+
+export component SegmentedControl(
+    items: List<ChoiceItem>,
+    inout selected: RowKey? = null,
+    label: String = "View",
+    activation: String = "automatic",
+    disabled: Bool = false,
+    aria_invalid: Bool = false,
+    ...root: Props<Layout, Paint, Typography, Motion, A11y>,
+) wraps headless::RadioGroup {
     event change(RowKey)
-    forward root: Props<Layout, Paint, Typography, Motion, A11y>
-    // An explicit value property with on_change requests controlled selection.
-    if ((len(items) ?? 0) > 0) {
-        radio_group &segmented_control @part(root) ...root {
-            class: "app-segments"
-            orientation: "horizontal"
-            activation: activation
-            aria-label: label
-            aria-invalid: aria_invalid
-            value <=>? selected
-            on change(value) => emit self::change(value)
-            disabled: disabled
-            box &segment_track {
-                key: "segment_track"
-                class: "app-segments-track"
-                for item in (items) key (item.id) {
-                    box &segment @part(item) @visual-from(&segmented_control, invalid) @class(invalid, aria_invalid) {
-                        key: "segment"
-                        class: "app-segments-item"
-                        item-key: item.id
-                        disabled: item.disabled == true
-                        labelled-by: "#segment_caption"
-                        aria-invalid: aria_invalid
-                        text &segment_caption {
-                            key: "segment_caption"
-                            class: "app-segments-caption"
-                            value: item.label
-                        }
-                    }
-                }
+    row(
+        w: .fit,
+        pad: $AppTokens.space.xs,
+        gap: 2px,
+        bg: $AppTokens.surface.elevated,
+        radius: $AppTokens.radius.md,
+        ...root,
+        orientation: "horizontal",
+        activation: activation,
+        value <=>? selected,
+        disabled: disabled,
+        aria_invalid: aria_invalid,
+        a11y_label: label,
+    ) as export part root: Skin<Paint> {
+        on change(key: next) => {
+            if let key = next {
+                emit self::change(key)
             }
         }
-    } else {
-        box ...root {
-            display: "none"
+        for item in items key item.id {
+            frame(
+                skin: SegmentSkin(invalid: aria_invalid),
+                item_key: item.id,
+                a11y_label: item.label,
+                disabled: item.disabled,
+                aria_invalid: aria_invalid,
+            ) as export part item: Skin<Paint, Typography> {
+                text(item.label, selectable: false)
+            }
         }
     }
 }

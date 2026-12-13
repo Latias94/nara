@@ -591,7 +591,7 @@ fn extrusion_reserves_uv_space_for_a_short_final_side() {
     ];
     let mesh = extrude(&outline, 1.0).unwrap();
     let uvs = mesh.attributes().tex_coords_0.as_ref().unwrap();
-    for side in uvs[2 * outline.len()..].chunks_exact(4) {
+    for side in uvs[2 * outline.len()..].as_chunks::<4>().0.iter() {
         assert!(side[0].x < side[1].x);
     }
     assert_eq!(uvs.last().unwrap().x, 1.0);

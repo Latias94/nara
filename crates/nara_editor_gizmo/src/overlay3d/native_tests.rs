@@ -1158,8 +1158,8 @@ impl<const BYTES: usize> TextureReadback<BYTES> {
             .get_mapped_range()
             .unwrap()
             .chunks_exact(self.row as usize)
-            .flat_map(|row| row[..width].chunks_exact(BYTES))
-            .map(|pixel| pixel.try_into().unwrap())
+            .flat_map(|row| row[..width].as_chunks::<BYTES>().0.iter())
+            .copied()
             .collect();
         self.buffer.unmap();
         pixels

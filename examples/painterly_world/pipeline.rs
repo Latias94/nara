@@ -254,7 +254,7 @@ impl Uniform {
             .chain(self.lanterns.into_iter().flatten())
             .map(f32::to_bits)
             .chain(self.options);
-        for (bytes, word) in bytes.chunks_exact_mut(4).zip(words) {
+        for (bytes, word) in bytes.as_chunks_mut::<4>().0.iter_mut().zip(words) {
             bytes.copy_from_slice(&word.to_le_bytes());
         }
         bytes

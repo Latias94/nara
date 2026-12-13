@@ -101,13 +101,7 @@ impl Offscreen {
         let (output, work) = self.submit_views(world, self.image, cameras, projection);
         let bytes = readback_rgba8(&self.gpu, output.native_texture().unwrap()).unwrap();
         self.renderer.check_errors().unwrap();
-        (
-            bytes
-                .chunks_exact(4)
-                .map(|rgba| rgba.try_into().unwrap())
-                .collect(),
-            work,
-        )
+        (bytes.as_chunks::<4>().0.to_vec(), work)
     }
 
     fn submit_views<const N: usize>(

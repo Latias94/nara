@@ -221,7 +221,9 @@ fn read_directory_records(
             .filter(|name| !name.is_empty() && name.len().is_multiple_of(size_of::<u16>()))
             .ok_or_else(invalid_directory_record)?;
         let wide: Vec<_> = name
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .map(|unit| u16::from_ne_bytes([unit[0], unit[1]]))
             .collect();
         let dot = u16::from(b'.');

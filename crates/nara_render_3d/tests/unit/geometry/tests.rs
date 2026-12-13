@@ -31,11 +31,10 @@ fn primitives_have_outward_triangles_tangent_frames_and_expected_bounds() {
             assert!(uv.cmpge(Vec2::ZERO).all() && uv.cmple(Vec2::ONE).all());
         }
         let indices: Vec<_> = mesh.indices().iter().map(|index| index as usize).collect();
-        for triangle in indices.chunks_exact(3) {
-            let [a, b, c] = triangle else { unreachable!() };
-            let edge1 = positions[*b] - positions[*a];
-            let edge2 = positions[*c] - positions[*a];
-            let normal = normals[*a] + normals[*b] + normals[*c];
+        for &[a, b, c] in indices.as_chunks::<3>().0 {
+            let edge1 = positions[b] - positions[a];
+            let edge2 = positions[c] - positions[a];
+            let normal = normals[a] + normals[b] + normals[c];
             assert!(edge1.cross(edge2).dot(normal) > 0.0);
         }
     }
@@ -60,7 +59,13 @@ fn rounded_primitives_reject_unusable_inputs_and_duplicate_the_uv_seam() {
     let sphere = sphere(1.0, 8, 8).unwrap();
     assert_eq!(capsule(1.0, 0.0, 8, 4).unwrap(), sphere);
     let uvs = sphere.attributes().tex_coords_0.as_ref().unwrap();
-    for (positions, uvs) in sphere.positions().chunks_exact(9).zip(uvs.chunks_exact(9)) {
+    for (positions, uvs) in sphere
+        .positions()
+        .as_chunks::<9>()
+        .0
+        .iter()
+        .zip(uvs.as_chunks::<9>().0.iter())
+    {
         assert_eq!(positions[0], positions[8]);
         assert_eq!(uvs[0].x, 0.0);
         assert_eq!(uvs[8].x, 1.0);
@@ -105,8 +110,7 @@ fn added_primitives_have_outward_winding_and_uv_aligned_tangent_frames() {
             assert!(uv.cmpge(Vec2::ZERO).all() && uv.cmple(Vec2::ONE).all());
         }
         let indices: Vec<_> = mesh.indices().iter().map(|index| index as usize).collect();
-        for triangle in indices.chunks_exact(3) {
-            let [a, b, c] = <[usize; 3]>::try_from(triangle).unwrap();
+        for &[a, b, c] in indices.as_chunks::<3>().0 {
             let edge1 = positions[b] - positions[a];
             let edge2 = positions[c] - positions[a];
             let normal = normals[a] + normals[b] + normals[c];
@@ -152,7 +156,12 @@ fn torus_wraps_and_icosphere_atlas_preserves_spherical_positions() {
     let torus = torus(3.0, 1.0, 8, 4).unwrap();
     let positions = torus.positions();
     let uvs = torus.attributes().tex_coords_0.as_ref().unwrap();
-    for (ring, uv) in positions.chunks_exact(9).zip(uvs.chunks_exact(9)) {
+    for (ring, uv) in positions
+        .as_chunks::<9>()
+        .0
+        .iter()
+        .zip(uvs.as_chunks::<9>().0.iter())
+    {
         assert_eq!(ring[0], ring[8]);
         assert_eq!(uv[0].x, 0.0);
         assert_eq!(uv[8].x, 1.0);

@@ -419,4 +419,5 @@ impl RouteState {
 }
 
 #[cfg(test)]
+#[path = "../tests/unit/input_route.rs"]
 mod tests;

@@ -322,7 +322,7 @@ fn outline_is_composited_inside_the_letterboxed_world_canvas() {
     .unwrap();
     let (pixels, _) = render_image(&mut renderer, &world, &packet);
 
-    for row in pixels.chunks_exact(80) {
+    for row in pixels.as_chunks::<80>().0.iter() {
         assert_eq!(&row[..8], &[[0, 0, 255, 255]; 8]);
         assert_eq!(&row[72..], &[[0, 0, 255, 255]; 8]);
     }

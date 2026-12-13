@@ -885,4 +885,5 @@ fn pointer_intent(
 }
 
 #[cfg(test)]
+#[path = "../../tests/unit/world_input.rs"]
 mod tests;

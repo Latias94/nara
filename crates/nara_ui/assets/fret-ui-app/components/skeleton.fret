@@ -1,21 +1,19 @@
 @fret(1)
+import { AppTokens } from "../themes/light.fret"
 
-style (.app-skeleton) {
-    min-width: 0px
-    bg: $(surface.elevated)
-    radius: $(radius.sm)
-    pointer-filter: "ignore-tree"
-}
-style (.app-skeleton.round) {
-    radius: $(radius.pill)
-}
-export template Skeleton {
-    param round: Bool = false
-    forward root: Props<Layout, Paint, Typography, Motion, A11y>
-    box &skeleton export @part(root) @class(round, round) ...root {
-        key: "skeleton"
-        class: "app-skeleton"
-        width: 100%
-        height: $(control.height)
-    }
+import { AppDensityTokens } from "../themes/comfortable.fret"
+
+export component Skeleton(
+    round: Bool = false,
+    ...root: Props<Layout, Paint, Typography, Motion, A11y>,
+) {
+    frame(
+        w: 100%,
+        h: $AppDensityTokens.control.height,
+        radius: round ? $AppTokens.radius.pill : $AppTokens.radius.sm,
+        bg: $AppTokens.surface.elevated,
+        ...root,
+        hit: .none,
+        a11y: .decorative,
+    ) as export part root: Skin<Paint>
 }

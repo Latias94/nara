@@ -2,8 +2,9 @@ use nara::ui::{
     UiValue,
     base::{BaseRuntime, ControlEvent, ControlId, ControlInput, WriteOutcome},
     core::{
-        ActiveInputDevice, EditMode, EditPhase, EventKind, InputEvent, InputResponse, KeyCode,
-        Modifiers, NavDirection, NodeId, UiAction, UiTree, input::ControlKeys,
+        ActiveInputDevice, EditMode, EditPhase, EventKind, InputDeviceId, InputEvent,
+        InputResponse, KeyCode, Modifiers, NavDirection, NodeId, UiAction, UiTree,
+        input::ControlKeys,
     },
     data::DataStore,
 };
@@ -22,7 +23,7 @@ pub(super) fn dispatch(
     mut event: InputEvent,
 ) -> InputResponse {
     let action_start = tree.pending_actions().len();
-    let seat = event.seat();
+    let seat = tree.seat_for_input(&event, InputDeviceId::DEFAULT);
     let before = tree.focused_for_seat(seat);
     if before.is_none()
         && tree.window_has_focus(root)

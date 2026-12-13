@@ -1,93 +1,93 @@
 @fret(1)
+import { AppTokens } from "../themes/light.fret"
 
-import "@fret-ui/icons/index.fret" as icons
-style (.app-empty-state) {
-    width: 100%
-    align-items: "center"
-    flex-direction: "column"
-    gap: $(space.sm)
-    padding: $(space.xl)
-    bg: $(surface.raised)
-    border-width: 1
-    border-style: "dashed"
-    border-color: $(border.subtle)
-    radius: $(radius.lg)
-}
-style (.app-empty-state-icon) {
-    width: 36px
-    height: 36px
-    align-items: "center"
-    justify-content: "center"
-    bg: $(surface.elevated)
-    radius: $(radius.md)
-    pointer-filter: "ignore-tree"
-}
-style (.app-empty-state-title) {
-    color: $(text.primary)
-    font-family: $(font.ui)
-    font-size: $(font.size-lg)
-    font-weight: 600
-    text-align: "center"
-}
-style (.app-empty-state-description) {
-    max-width: 320px
-    color: $(text.secondary)
-    font-family: $(font.ui)
-    font-size: $(font.size-md)
-    line-height: 20px
-    text-align: "center"
-}
-style (.app-empty-state-actions) {
-    gap: $(space.sm)
-    justify-content: "center"
-    flex-wrap: "wrap"
-}
-export template EmptyState {
-    param title: String = "No items yet"
-    param description: String = ""
-    param icon: String = $(icons::icon.folder-open)
-    forward root: Props<Layout, Paint, Typography, Motion, A11y>
-    col &empty_state export @part(root) ...root {
-        class: "app-empty-state"
-        role: "status"
-        labelled-by: "#empty_state_title"
-        described-by: "#empty_state_description"
-        if (icon != "") {
-            box &empty_state_icon @part(icon) {
-                class: "app-empty-state-icon"
-                icons::Icon &empty_state_vector(path: icon, size: 20, color: $(text.muted))
+import { AppTextSkin } from "./button.fret"
+
+import { Icon, Icons } from "@fret_ui/icons"
+
+import { Kbd } from "./kbd.fret"
+
+export component EmptyState(
+    title: String = "No items yet",
+    description: String = "",
+    icon: AssetRef<Icon>? = $Icons.folder_open,
+    compact: Bool = false,
+    shortcut: String? = null,
+    show_actions: Bool = true,
+    ...root: Props<Layout, Paint, Typography, Motion, A11y>,
+) {
+    col(
+        w: 100%,
+        pad: compact ? $AppTokens.space.sm : $AppTokens.space.xl,
+        align_x: .center,
+        gap: $AppTokens.space.sm,
+        skin: AppTextSkin,
+        text_style: $AppTokens.font.body,
+        ...root,
+        role: .status,
+        a11y_label: title,
+    ) as export part root: Skin<Paint, Typography> {
+        if let glyph = icon {
+            frame(
+                w: 40px,
+                h: 40px,
+                radius: $AppTokens.radius.md,
+                bg: $AppTokens.surface.elevated,
+                a11y: .decorative,
+            ) as export part icon: Skin<Paint> {
+                Icon(
+                    glyph: glyph,
+                    size: 20px,
+                    color: $AppTokens.text.muted,
+                    anchor: .center,
+                    a11y: .decorative,
+                )
             }
         }
-        text &empty_state_title @part(title) {
-            key: "empty_state_title"
-            class: "app-empty-state-title"
-            value: title
+        text(title, font_weight: 600, color: $AppTokens.text.primary, selectable: false)
+            as export part title: Skin<Paint, Typography>
+        if description != "" {
+            text(
+                description,
+                color: $AppTokens.text.secondary,
+                text_align: .center,
+                selectable: true,
+            ) as export part description: Skin<Paint, Typography>
         }
-        if (description != "") {
-            text &empty_state_description @part(description) {
-                key: "empty_state_description"
-                class: "app-empty-state-description"
-                value: description
-            }
-        }
-        row &empty_state_actions @part(actions) {
-            class: "app-empty-state-actions"
-            display: has_slot("actions") || has_slot("default") ? "flex" : "none"
-            slot actions {
-                slot default
+        if show_actions {
+            row(gap: $AppTokens.space.sm, align_y: .center) as export part actions: Skin<Paint> {
+                slot actions {
+                    slot
+                }
+                if let hint = shortcut {
+                    Kbd(label: hint)
+                }
             }
         }
     }
 }
-export template Empty {
-    param title: String = "No items yet"
-    param description: String = ""
-    param icon: String = $(icons::icon.folder-open)
-    forward root: Props<Layout, Paint, Typography, Motion, A11y>
-    EmptyState(title: title, description: description, icon: icon) ...root {
-        slot actions {
+
+export component Empty(
+    title: String = "No items yet",
+    description: String = "",
+    icon: AssetRef<Icon>? = $Icons.folder_open,
+    compact: Bool = false,
+    shortcut: String? = null,
+    show_actions: Bool = true,
+    ...root: Props<Layout, Paint, Typography, Motion, A11y>,
+) {
+    EmptyState(
+        title: title,
+        description: description,
+        icon: icon,
+        compact: compact,
+        shortcut: shortcut,
+        show_actions: show_actions,
+        ...root,
+    ) {
+        fill actions {
             slot actions {
-                slot default
+                slot
             }
         }
     }

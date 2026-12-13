@@ -3,32 +3,32 @@
 ## Verified Commands
 
 Run from the repository root. Run one Cargo command at a time per `CARGO_TARGET_DIR` and reuse your
-configured, isolated target directory. Use Rust 1.97.1 with Cargo's default multi-core build
+configured, isolated target directory. Use Rust 1.100.0 with Cargo's default multi-core build
 parallelism for local verification (do not throttle builds with `CARGO_BUILD_JOBS=1`).
 `python ci/check_boundaries.py` and the `shared-viewport` check require the sibling Open-GPUI
 checkout until M15B retires it; the other Cargo commands run on a standalone Nara checkout.
 
 ```powershell
-$env:RUSTUP_TOOLCHAIN = '1.97.1'
+$env:RUSTUP_TOOLCHAIN = '1.100.0'
 python ci/check_boundaries.py
-cargo +1.97.1 fmt --all -- --check
-cargo +1.97.1 nextest run --locked
-cargo +1.97.1 nextest run --locked --workspace
-cargo +1.97.1 nextest run --locked -p nara_project --features baozi-importer
-cargo +1.97.1 clippy --workspace --locked --all-features --all-targets -- -D warnings
-cargo +1.97.1 check --locked --target wasm32-unknown-unknown --lib --no-default-features --features full-2d
-cargo +1.97.1 check --locked --target wasm32-unknown-unknown --lib --no-default-features --features full-3d
+cargo +1.100.0 fmt --all -- --check
+cargo +1.100.0 nextest run --locked
+cargo +1.100.0 nextest run --locked --workspace
+cargo +1.100.0 nextest run --locked -p nara_project --features baozi-importer
+cargo +1.100.0 clippy --workspace --locked --all-features --all-targets -- -D warnings
+cargo +1.100.0 check --locked --target wasm32-unknown-unknown --lib --no-default-features --features full-2d
+cargo +1.100.0 check --locked --target wasm32-unknown-unknown --lib --no-default-features --features full-3d
 ```
 
-Bare `cargo +1.97.1 nextest run --locked` runs the default root `nara` facade smoke; pass
+Bare `cargo +1.100.0 nextest run --locked` runs the default root `nara` facade smoke; pass
 `--workspace` or `-p <crate>` (plus optional features such as `baozi-importer` or `--all-features`)
 for owning crates. When workspace dependencies or features change, check the separately locked
 consumers against the same target directory:
 
 ```powershell
-cargo +1.97.1 check --locked --manifest-path reference-game/Cargo.toml --no-default-features --features desktop
-cargo +1.97.1 check --locked --manifest-path reference-game-3d/Cargo.toml --no-default-features --features desktop
-cargo +1.97.1 check --locked --manifest-path examples/shared-viewport/Cargo.toml --all-targets
+cargo +1.100.0 check --locked --manifest-path reference-game/Cargo.toml --no-default-features --features desktop
+cargo +1.100.0 check --locked --manifest-path reference-game-3d/Cargo.toml --no-default-features --features desktop
+cargo +1.100.0 check --locked --manifest-path examples/shared-viewport/Cargo.toml --all-targets
 ```
 
 Check the active milestone's exit gates and record observed results and platform limits.

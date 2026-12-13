@@ -160,7 +160,7 @@ fn validate(
 
 fn next_revision() -> Result<u64, MultiMesh3dInstancesError> {
     static NEXT: AtomicU64 = AtomicU64::new(1);
-    NEXT.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
+    NEXT.try_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
         value.checked_add(1)
     })
     .map_err(|_| MultiMesh3dInstancesError::RevisionExhausted)

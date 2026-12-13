@@ -1,7 +1,7 @@
 use super::{
     Arc, AssetProductRef, AssetSourcePath, BTreeMap, FretAssetError, FretAssetLink,
-    FretDocumentAsset, MAX_FRET_DOCUMENT_BYTES, MAX_FRET_DOCUMENT_FILES, MAX_FRET_LINKS,
-    MAX_FRET_PATH_BYTES, MAX_FRET_PRODUCT_BYTES, NpakEntryKind, check_limit,
+    FretDocumentAsset, MAX_FRET_DOCUMENT_FILES, MAX_FRET_LINKS, MAX_FRET_PATH_BYTES,
+    MAX_FRET_PRODUCT_BYTES, NpakEntryKind, check_limit,
 };
 
 const DOCUMENT_MAGIC: &[u8; 4] = b"NUID";
@@ -15,7 +15,7 @@ impl FretDocumentAsset {
             + 2 * size_of::<u16>()
             + string_bytes(self.entry.as_str())
             + self
-                .documents
+                .files
                 .iter()
                 .map(|(path, data)| string_bytes(path.as_str()) + size_of::<u32>() + data.len())
                 .sum::<usize>()
@@ -29,10 +29,10 @@ impl FretDocumentAsset {
     /// Encodes a cooked UI document (`NUID`).
     pub fn encode_cooked(&self) -> Result<Vec<u8>, FretAssetError> {
         let mut bytes = output(DOCUMENT_MAGIC, self.encoded_len())?;
-        bytes.extend_from_slice(&(self.documents.len() as u16).to_le_bytes());
+        bytes.extend_from_slice(&(self.files.len() as u16).to_le_bytes());
         bytes.extend_from_slice(&(self.resources.len() as u16).to_le_bytes());
         put_string(&mut bytes, self.entry.as_str());
-        for (path, data) in &self.documents {
+        for (path, data) in &self.files {
             put_string(&mut bytes, path.as_str());
             bytes.extend_from_slice(&(data.len() as u32).to_le_bytes());
             bytes.extend_from_slice(data);
@@ -50,18 +50,21 @@ impl FretDocumentAsset {
     /// Decodes a cooked UI document (`NUID`).
     pub fn from_cooked(bytes: &[u8]) -> Result<Self, FretAssetError> {
         let mut reader = Reader::open(bytes, DOCUMENT_MAGIC)?;
-        let document_count = reader.u16()? as usize;
+        let file_count = reader.u16()? as usize;
         let resource_count = reader.u16()? as usize;
-        check_limit(document_count, MAX_FRET_DOCUMENT_FILES, "document count")?;
+        check_limit(
+            file_count,
+            MAX_FRET_DOCUMENT_FILES,
+            "Fret package file count",
+        )?;
         check_limit(resource_count, MAX_FRET_LINKS, "resource count")?;
         let entry = AssetSourcePath::new(reader.string()?)?;
-        let mut documents = BTreeMap::new();
-        for _ in 0..document_count {
+        let mut files = BTreeMap::new();
+        for _ in 0..file_count {
             let path = AssetSourcePath::new(reader.string()?)?;
             let size = reader.u32()? as usize;
-            check_limit(size, MAX_FRET_DOCUMENT_BYTES, "document bytes")?;
             let data = Arc::from(reader.take(size)?);
-            if documents.insert(path.clone(), data).is_some() {
+            if files.insert(path.clone(), data).is_some() {
                 return Err(FretAssetError::DuplicateUri(path));
             }
         }
@@ -79,7 +82,7 @@ impl FretDocumentAsset {
             }
         }
         reader.finish()?;
-        Self::new(entry, documents, resources)
+        Self::new(entry, files, resources)
     }
 }
 

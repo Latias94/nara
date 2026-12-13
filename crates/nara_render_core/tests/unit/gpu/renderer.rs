@@ -235,8 +235,8 @@ fn read_pixels(
         .get_mapped_range()
         .unwrap()
         .chunks_exact(row_stride)
-        .flat_map(|row| row[..extent.width as usize * 4].chunks_exact(4))
-        .map(|pixel| pixel.try_into().unwrap())
+        .flat_map(|row| row[..extent.width as usize * 4].as_chunks::<4>().0.iter())
+        .copied()
         .collect()
 }
 

@@ -97,8 +97,11 @@ fn archive_matches_the_fixed_wire_and_sorts_payloads_by_product_key_bytes() {
     ];
     let path_count_offset = 33 + expected.len() * 68;
     assert_eq!(&bytes[path_count_offset..], &0u32.to_le_bytes());
-    for (row, (source, product, kind, offset, len)) in
-        bytes[33..path_count_offset].chunks_exact(68).zip(expected)
+    for (row, (source, product, kind, offset, len)) in bytes[33..path_count_offset]
+        .as_chunks::<68>()
+        .0
+        .iter()
+        .zip(expected)
     {
         assert_eq!(&row[..16], &source.to_be_bytes());
         assert_eq!(&row[16..32], &product.to_be_bytes());

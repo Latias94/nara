@@ -1,32 +1,40 @@
 @fret(1)
 
-style (.hud) {
-    position: "absolute"
-    inset-start: "safe-start+16"
-    inset-end: "safe-end+16"
-    inset-top: "safe-top+16"
-    pointer-filter: "ignore-self"
+extern readonly hits: Int = "game.wall_hits"
+
+skin HudSkin {
+    hit: .passthrough
 }
 
-style (.hint) {
-    padding: 12px
+skin HintSkin {
+    pad: 12px
     bg: #0e1c2aee
-    border-width: 1
-    border-color: #46647d
-    radius: 8
-    pointer-filter: "ignore-tree"
+    border_width: 1px
+    border_color: #46647d
+    radius: 8px
+    hit: .none
 }
 
-template Hud {
-    box {
-        class: "hud"
-        box {
-            class: "hint"
-            text {
-                value: "WASD  /  Move into the wall to play a sound"
-                font-size: 18px
-                color: #e2f7ff
-            }
+component Hud() {
+    row(
+        skin: HudSkin,
+        inset_start: $view.safe_start + 16px,
+        inset_end: $view.safe_end + 16px,
+        inset_top: $view.safe_top + 16px,
+    ) {
+        row(skin: HintSkin) {
+            text("WASD  /  Move into the wall to play a sound", font_size: 18px, color: #e2f7ff)
         }
     }
+}
+
+export component GameHud() {
+    Hud()
+    text(
+        f"Wall hits {hits}",
+        skin: HintSkin,
+        inset_start: $view.safe_start + 16px,
+        inset_bottom: $view.safe_bottom + 16px,
+        color: #e2f7ff,
+    )
 }

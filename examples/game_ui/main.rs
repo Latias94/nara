@@ -4,13 +4,14 @@ use std::error::Error;
 
 use nara::{
     prelude::*,
-    ui::{UiSounds, parse_blueprint},
+    ui::{UiSounds, data::UiBlueprint},
 };
 
 mod verify;
 
 type ExampleResult<T> = Result<T, Box<dyn Error>>;
-const CUE: &str = "audio/pickup.wav";
+const CUE: &str = "audio/pickup";
+const CUE_BYTES: &[u8] = include_bytes!("../assets/pickup.wav");
 
 #[derive(Debug, Default, Resource, UiBindable)]
 struct Menu {
@@ -41,7 +42,18 @@ fn main() -> ExampleResult<()> {
         app.add_plugin(nara::input::GamepadPlugin::process_owned(true))?;
     }
 
-    let mut document = UiDocument::new(parse_blueprint(include_str!("menu.fret"))?, "Menu")?;
+    let manifest =
+        b"[package]\nname = 'game_ui'\nversion = '1.0.0'\nrole = 'app'\nentry = 'menu.fret'\n";
+    let menu = UiBlueprint::from_package_files(
+        "",
+        [
+            ("fret.toml", manifest.as_slice()),
+            ("menu.fret", include_bytes!("menu.fret").as_slice()),
+            ("audio/pickup.wav", CUE_BYTES),
+        ]
+        .map(|(path, bytes)| (path.to_owned(), bytes.to_vec())),
+    )?;
+    let mut document = UiDocument::new(menu, "Menu")?;
     document.register_font_face(&FontFace::from_bytes(
         include_bytes!("../../reference-game/assets/fonts/NotoSansSC-Callsign.otf").to_vec(),
         0,
@@ -50,7 +62,7 @@ fn main() -> ExampleResult<()> {
     let overlay = UiOverlay::new(document);
     let id = overlay.id();
     world.spawn(overlay);
-    let sound = AudioClip::from_bytes(include_bytes!("../assets/pickup.wav"))?;
+    let sound = AudioClip::from_bytes(CUE_BYTES)?;
     world.resource_mut::<UiSounds>().insert(CUE, sound);
     app.insert_resource(MenuDocument(id))?
         .init_resource::<Menu>()?

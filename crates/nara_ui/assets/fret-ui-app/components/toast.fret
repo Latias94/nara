@@ -1,284 +1,329 @@
 @fret(1)
+import { AppTokens } from "../themes/light.fret"
 
-import "@fret-ui/icons/index.fret" as icons
-import "badge.fret"
-import "button.fret"
-import "overlay_motion.fret"
-@style-facts {
-    tone: StatusTone
-    presentation: String
-    button-variant: ButtonVariant
-}
+import { Icon, Icons } from "@fret_ui/icons"
 
-style (.app-status-tint[tone=success]) { bg: $(status.success-tint) }
-style (.app-status-tint[tone=warning]) { bg: $(status.warning-tint) }
-style (.app-status-tint[tone=danger]) { bg: $(status.danger-tint) }
-style (.app-status-tint[tone=info]) { bg: $(status.info-tint) }
-style (.app-status-ink[tone=success]) { color: $(status.success-ink) }
-style (.app-status-ink[tone=warning]) { color: $(status.warning-ink) }
-style (.app-status-ink[tone=danger]) { color: $(status.danger-ink) }
+import { StatusTone, StatusIcon, status_ink, status_tint, status_border } from "./badge.fret"
 
-export style (.app-toast-panel.app-overlay-surface) {
-    flex-direction: "row"
-    align-items: "start"
-    gap: $(space.sm)
-    padding: $(space.md)
-}
-export style (.app-toast-panel[presentation="embedded"]) {
-    box-shadow: $(shadow.control)
-}
-export style (.app-toast-indicator) {
-    width: $(control.height-xs)
-    height: $(control.height-xs)
-    flex-shrink: 0
-    align-items: "center"
-    justify-content: "center"
-}
-export style (.app-toast-content) {
-    min-width: 0px
-    flex-grow: 1
-    flex-direction: "column"
-    gap: $(space.xs)
-}
-export style (.app-toast-title) {
-    font-family: $(font.ui)
-    font-size: $(font.size-md)
-    font-weight: 600
-    overflow-wrap: "anywhere"
-}
-export style (.app-toast-message) {
-    color: $(text.primary)
-    font-family: $(font.ui)
-    font-size: $(font.size-sm)
-    overflow-wrap: "anywhere"
-}
-style (.app-toast-viewport) {
-    position: "absolute"
-    inset-end: $(space.xl)
-    inset-bottom: $(space.md)
-    width: "min(24rem, calc(100% - 48px))"
-    display: "grid"
-    grid-template-columns: "1fr"
-    row-gap: $(space.xs)
-    padding-bottom: $(space.md)
-    z-index: 20
-    pointer-filter: "ignore-self"
-}
-style (.app-toast-viewport[data-state="expanded"]) {
-    pointer-filter: "pass"
-}
-style (.app-toast-card.app-overlay-surface) {
-    grid-column: 1
-    min-height: 48px
-    flex-direction: "row"
-    align-items: "center"
-    gap: $(space.sm)
-    padding: $(space.sm)
-    padding-start: $(space.md)
-    z-index: 3
-    // A dismissal during the entrance still needs an exit track to hold the grid row.
-    opacity: 0.01
-    @transition(opacity, 120.0ms, "ease-out")
-}
-style (.app-toast-card[data-state="visible"], .app-toast-card[data-state="peek"]) {
-    opacity: 1
-}
-style (.app-toast-card:starting) {
-    opacity: 0.01
-}
-style (.app-toast-card:ending) {
-    opacity: 0
-}
-style (.app-toast-card[data-instant="group"]) {
-    @transition(opacity, 0ms, "linear")
-}
-style (.app-toast-card.app-overlay-surface[data-stack-depth="0"]) {
-    grid-row: 4
-}
-style (.app-toast-card.app-overlay-surface[data-stack-depth="1"]) {
-    grid-row: 3
-}
-style (.app-toast-card.app-overlay-surface[data-stack-depth="2"]) {
-    grid-row: 2
-}
-style (.app-toast-card.app-overlay-surface[data-state="peek"]) {
-    position: "absolute"
-    grid-row: "auto"
-    height: 48px
-    clip-children: true
-    pointer-filter: "ignore-tree"
-}
-style (.app-toast-card.app-overlay-surface[data-state="peek"][data-stack-depth="1"]) {
-    inset-bottom: $(space.md) / 2
-    inset-start: $(space.xs)
-    inset-end: $(space.xs)
-    z-index: 2
-}
-style (.app-toast-card.app-overlay-surface[data-state="peek"][data-stack-depth="2"]) {
-    inset-bottom: 0px
-    inset-start: $(space.sm)
-    inset-end: $(space.sm)
-    z-index: 1
-}
-style (.app-toast-card[data-tone="neutral"]) { bg: $(surface.overlay) }
-style (.app-toast-card[data-tone="info"]) { bg: $(status.info-tint) }
-style (.app-toast-card[data-tone="success"]) { bg: $(status.success-tint) }
-style (.app-toast-card[data-tone="warning"]) { bg: $(status.warning-tint) }
-style (.app-toast-card[data-tone="danger"], .app-toast-card[data-urgent="true"]) {
-    bg: $(status.danger-tint)
-    border-color: $(status.danger-ink)
-}
-style (.app-toast-card-message) {
-    min-width: 0px
-    flex-grow: 1
-    font-family: $(font.ui)
-    font-size: $(font.size-sm)
-    overflow-wrap: "anywhere"
-    max-lines: 4
-    text-overflow: "ellipsis"
-}
-style (.app-toast-card-message[data-tone="neutral"]) { color: $(text.primary) }
-style (.app-toast-card-message[data-tone="info"]) { color: $(status.info-ink) }
-style (.app-toast-card-message[data-tone="success"]) { color: $(status.success-ink) }
-style (.app-toast-card-message[data-tone="warning"]) { color: $(status.warning-ink) }
-style (.app-toast-card-message[data-tone="danger"], .app-toast-card-message[data-urgent="true"]) {
-    color: $(status.danger-ink)
-}
-style (.app-toast-dismiss[button-variant=ghost]) {
-    width: $(control.height-xs)
-    flex-shrink: 0
-    padding-start: 0px
-    padding-end: 0px
-}
-style (.app-toast-expand[button-variant=outline]) {
-    grid-row: 1
-    justify-self: "end"
-}
-template ToastCard {
-    param tone: StatusTone
-    param dismiss_label: String
-    param action_label: String
-    box &toast_card @part(item) @fact(tone, tone) {
-        class: "app-overlay-surface app-toast-card app-status-tint"
-        StatusIcon(tone: tone) export @part(indicator = icon)
-        text &toast_card_message @part(message) @fact(tone, tone) {
-            class: "app-toast-card-message app-status-ink"
-            value: ""
-            selectable: true
+import { Button, AppControl } from "./button.fret"
+
+import { Kbd } from "./kbd.fret"
+
+import { OverlaySurfaceSkin, PopupMotionSkin } from "./overlay_motion.fret"
+
+import { Spinner } from "./progress.fret"
+
+keyframes toast_exit { from { opacity: 1.0 } to { opacity: 0.0 } }
+
+component ToastCard(
+    tone: StatusTone,
+    dismiss_label: String,
+    action_label: String,
+    row_index: Int,
+    ...root: Props<Layout, Paint, Typography, Motion, A11y>,
+) {
+    row(
+        w: 100%,
+        h: clamp(48dp, .fit, .unbounded),
+        grid_row: row_index,
+        skin: OverlaySurfaceSkin,
+        align_y: .center,
+        bg: status_tint(tone),
+        border_color: status_border(tone),
+        opacity: 0.01,
+        ...root,
+    )
+        as export part item: Skin<Paint, Typography>
+        @transition(prop: .opacity, duration: 120ms, curve: .ease_out)
+        @animation(frames: toast_exit, duration: 100ms, track: "toast.exit", phase: .exit) {
+        when .open { opacity: 1.0 }
+        StatusIcon(tone: tone) as export part indicator = icon
+        text(
+            "",
+            w: 1fr,
+            color: status_ink(tone),
+            overflow_wrap: .anywhere,
+            max_lines: 4,
+            selectable: true,
+        ) as export part message: Skin<Paint, Typography>
+        frame(skin: AppControl, a11y_label: action_label)
+            as export part toast_action: Skin<Paint, Typography> {
+            text(action_label, selectable: false)
         }
-        button &toast_action @part(toast-action) @fact(button-variant, outline) {
-            class: "app-button app-button-text app-button-variant-outline app-button-size-xs"
-            label: action_label
+        frame(key: "toast_dismiss", skin: AppControl, a11y_label: dismiss_label)
+            as export part toast_dismiss: Skin<Paint> {
+            Icon(
+                glyph: $Icons.close,
+                size: 14px,
+                color: $AppTokens.text.secondary,
+                a11y: .decorative,
+            )
         }
-        button &toast_dismiss @part(toast-dismiss) @fact(button-variant, ghost) {
-            key: "toast_dismiss"
-            class: "app-button app-button-text app-toast-dismiss app-button-variant-ghost app-button-size-xs"
-            aria-label: dismiss_label
-            icons::Icon(path: $(icons::icon.close), size: 14, color: $(text.secondary)) {
-                root {
-                    pointer-filter: "ignore-tree"
+    }
+}
+
+export component ToastViewport(
+    tone: StatusTone = .Info,
+    dismiss_label: String = "Dismiss notification",
+    action_label: String = "Open",
+    expand_label: String = "Toggle notifications",
+    inout expanded: Bool = false,
+    ...root: Props<Layout, Paint, Typography, Motion, A11y>,
+) wraps headless::ToastViewport {
+    grid(
+        key: "toast_viewport",
+        w: clamp(0dp, 320dp, 100%),
+        cols: [1fr],
+        rows: [.fit, .fit, .fit, .fit],
+        gap: $AppTokens.space.xs,
+        ...root,
+        anchor: .bottom_end,
+        hit: .passthrough,
+        expanded <=>? expanded,
+        queue_capacity: 8,
+        visible_count: 3,
+        peek_size: 6,
+        swipe_motion: true,
+    ) {
+        frame(w: .fit, grid_row: 1, skin: AppControl, self_align_x: .end, a11y_label: expand_label)
+            as export part trigger: Skin<Paint, Typography> {
+            text(expand_label, selectable: false)
+        }
+        for row_index in [4, 3, 2] key row_index {
+            ToastCard(
+                tone: tone,
+                dismiss_label: dismiss_label,
+                action_label: action_label,
+                row_index: row_index,
+            ) as export part item = item {
+                export part message = message
+                export part toast_action = toast_action
+                export part toast_dismiss = toast_dismiss
+            }
+        }
+    }
+}
+
+component ToastPanel(
+    title: String,
+    tone: StatusTone,
+    loading: Bool,
+    ...root: Props<Layout, Paint, Typography, Transform, Motion, A11y>,
+) {
+    event dismiss()
+    row(
+        w: 100%,
+        skin: OverlaySurfaceSkin,
+        bg: status_tint(tone),
+        border_color: status_border(tone),
+        align_y: .start,
+        ...root,
+        role: match tone { .Danger => .alert, _ => .status },
+        a11y_label: title,
+    ) as export part panel: Skin<Paint, Typography> {
+        frame(w: 16px, h: 16px, a11y: .decorative) as export part indicator: Skin<Paint> {
+            if loading {
+                Spinner(size: 16px, label: title)
+            } else {
+                StatusIcon(tone: tone)
+            }
+        }
+        col(w: 1fr, gap: $AppTokens.space.xs) as export part content: Skin<Paint, Typography> {
+            text(title, color: status_ink(tone), font_weight: 600, selectable: false)
+                as export part title: Skin<Paint, Typography>
+            slot body
+        }
+        slot actions
+    }
+}
+
+component ToastDismiss(label: String) {
+    event dismiss()
+    Button(label: label, variant: .Ghost, size: .Icon) as export part close = trigger {
+        on activate => emit self::dismiss()
+        fill prefix {
+            Icon(
+                glyph: $Icons.close,
+                size: 14px,
+                color: $AppTokens.text.secondary,
+                a11y: .decorative,
+            )
+        }
+    }
+}
+
+export component Toast(
+    open: Bool = false,
+    presentation: String = "embedded",
+    placement: String = "above-end",
+    title: String = "Notification",
+    message: String = "",
+    tone: StatusTone = .Info,
+    loading: Bool = false,
+    dismiss_label: String = "Dismiss notification",
+    show_dismiss: Bool = false,
+    ...root: Props<Layout, Paint, Typography, Motion, A11y>,
+) {
+    event dismiss()
+    col &host(w: 100%, ...root)
+        as export part root: Skin<Paint>
+        @portal_host(space: .local, clip: .surface, modal: .surface) {
+        if open {
+            if presentation == "floating" {
+                ToastPanel(
+                    title: title,
+                    tone: tone,
+                    loading: loading,
+                    w: clamp(0dp, 320dp, 100vw),
+                    anchor: placement == "above-start" ? .bottom_start : .bottom_end,
+                    skin: PopupMotionSkin,
+                ) as export part panel = panel @portal(to: &host) {
+                    on dismiss => emit self::dismiss()
+                    export part title = title
+                    export part indicator = indicator
+                    export part content = content
+                    fill body(relay: true) {
+                        slot body {
+                            if message != "" {
+                                text(
+                                    message,
+                                    color: $AppTokens.text.secondary,
+                                    overflow_wrap: .anywhere,
+                                    selectable: true,
+                                ) as export part message: Skin<Paint, Typography>
+                            }
+                        }
+                    }
+                    fill actions(relay: true) {
+                        slot actions {
+                            if show_dismiss {
+                                ToastDismiss(label: dismiss_label) as export part close = close {
+                                    on dismiss => emit self::dismiss()
+                                }
+                            }
+                        }
+                    }
+                }
+            } else {
+                ToastPanel(title: title, tone: tone, loading: loading)
+                    as export part panel = panel {
+                    on dismiss => emit self::dismiss()
+                    export part title = title
+                    export part indicator = indicator
+                    export part content = content
+                    fill body(relay: true) {
+                        slot body {
+                            if message != "" {
+                                text(
+                                    message,
+                                    color: $AppTokens.text.secondary,
+                                    overflow_wrap: .anywhere,
+                                    selectable: true,
+                                ) as export part message: Skin<Paint, Typography>
+                            }
+                        }
+                    }
+                    fill actions(relay: true) {
+                        slot actions {
+                            if show_dismiss {
+                                ToastDismiss(label: dismiss_label) as export part close = close {
+                                    on dismiss => emit self::dismiss()
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
     }
 }
-export template ToastViewport {
-    param tone: StatusTone = info
-    param dismiss_label: String = "Dismiss notification"
-    param action_label: String = "Open"
-    param expand_label: String = "Toggle notifications"
-    forward root: Props<Layout, Paint, Typography, Motion, A11y>
-    toast_viewport &toast_viewport ...root {
-        key: "toast_viewport"
-        class: "app-toast-viewport"
-        queue-capacity: 8
-        visible-count: 3
-        peek-size: 6
-        swipe-motion: true
-        button &toast_expand @part(trigger) @fact(button-variant, outline) {
-            class: "app-button app-button-text app-toast-expand app-button-variant-outline app-button-size-xs"
-            label: expand_label
-        }
-        ToastCard &toast_front(tone: tone, dismiss_label: dismiss_label, action_label: action_label)
-        ToastCard &toast_middle(
-            tone: tone,
-            dismiss_label: dismiss_label,
-            action_label: action_label,
-        )
-        ToastCard &toast_back(tone: tone, dismiss_label: dismiss_label, action_label: action_label)
-    }
-}
-// Pass a queue entry's host key as `payload` to identify it in `on_dismiss`.
-export template Toast {
-    param open: Bool = false
-    param presentation: String = "embedded"
-    param placement: String = "above-end"
-    param title: String = "Notification"
-    param message: String = ""
-    param tone: StatusTone = info
-    param dismiss_label: String = "Dismiss notification"
-    param show_dismiss: Bool = false
+
+export component UndoToast(
+    open: Bool = true,
+    presentation: String = "embedded",
+    placement: String = "above-end",
+    title: String = "Item archived",
+    message: String = "",
+    tone: StatusTone = .Neutral,
+    undo_label: String = "Undo",
+    shortcut: String? = "Ctrl+Z",
+    dismiss_label: String = "Dismiss notification",
+    show_dismiss: Bool = true,
+    remaining: Number? = null,
+    ...root: Props<Layout, Paint, Typography, Motion, A11y>,
+) {
+    event undo()
     event dismiss()
-    forward root: Props<Layout, Paint, Typography, Motion, A11y>
-    col &toast export @part(root) ...root {
-        key: "toast"
-        width: 100%
-        min-width: 0px
-        if (presentation == "floating" || open) {
-            box &toast_panel @fact(tone, tone) @fact(presentation, presentation) @part(panel) @anchor-to(presentation == "floating" ? "#toast" : null) @class(
-                app-overlay-motion,
-                presentation == "floating"
-            ) {
-                key: "toast_panel"
-                class: "app-overlay-surface app-toast-panel app-status-tint"
-                width: presentation == "floating" ? min(320, $(env.vw) - 2 * $(space.lg)) : "100%"
-                role: match (tone) { danger => "alert", _ => "status" }
-                aria-live: match (tone) { danger => "assertive", _ => "polite" }
-                layer: presentation == "floating" ? "persistent" : null
-                open: open
-                placement: placement
-                labelled-by: "#toast_title"
-                described-by: "#toast_message"
-                box &toast_indicator @part(indicator) {
-                    class: "app-toast-indicator"
-                    pointer-filter: "ignore-tree"
-                    StatusIcon(tone: tone)
+    Toast(
+        open: open,
+        presentation: presentation,
+        placement: placement,
+        title: title,
+        message: message,
+        tone: tone,
+        dismiss_label: dismiss_label,
+        ...root,
+    ) {
+        export part root = root
+        export part panel = panel
+        export part title = title
+        export part content = content
+        export part indicator = indicator
+        export part message = message
+        on dismiss => emit self::dismiss()
+        fill body(relay: true) {
+            slot body {
+                if message != "" {
+                    text(
+                        message,
+                        color: $AppTokens.text.secondary,
+                        overflow_wrap: .anywhere,
+                        selectable: true,
+                    )
                 }
-                box &toast_content @part(content) {
-                    class: "app-toast-content"
-                    text &toast_title @part(title) @fact(tone, tone) {
-                        key: "toast_title"
-                        class: "app-toast-title app-status-ink"
-                        value: title
+            }
+        }
+        fill actions {
+            col(gap: $AppTokens.space.xs) {
+                row(gap: $AppTokens.space.xs, align_y: .center) {
+                    Button(label: undo_label, variant: .Outline, size: .Xs) {
+                        on activate => emit self::undo()
+                        fill suffix {
+                            if let hint = shortcut {
+                                Kbd(label: hint)
+                            }
+                        }
                     }
-                    slot body {
-                        if (message != "") {
-                            text &toast_message @part(message) {
-                                key: "toast_message"
-                                class: "app-toast-message"
-                                value: message
-                                selectable: true
+                    if show_dismiss {
+                        Button(label: dismiss_label, variant: .Ghost, size: .Icon) {
+                            on activate => emit self::dismiss()
+                            fill prefix {
+                                Icon(
+                                    glyph: $Icons.close,
+                                    size: 14px,
+                                    color: $AppTokens.text.secondary,
+                                    a11y: .decorative,
+                                )
                             }
                         }
                     }
                 }
-                slot actions {
-                    if (show_dismiss) {
-                        button &toast_dismiss @part(close) @fact(button-variant, ghost) {
-                            key: "toast_dismiss"
-                            class: "app-button app-button-text app-toast-dismiss app-button-variant-ghost app-button-size-xs"
-                            aria-label: dismiss_label
-                            on click => emit self::dismiss()
-                            icons::Icon &toast_close_icon(
-                                path: $(icons::icon.close),
-                                size: 14,
-                                color: $(text.secondary),
-                            ) {
-                                root {
-                                    pointer-filter: "ignore-tree"
-                                }
-                            }
-                        }
+                if let fraction = remaining {
+                    row(
+                        w: 100%,
+                        h: 2px,
+                        radius: $AppTokens.radius.pill,
+                        overflow: .clip,
+                        bg: $AppTokens.border.default,
+                        a11y: .decorative,
+                    ) {
+                        frame(
+                            w: pct(clamp(0.0, fraction, 1.0) * 100.0),
+                            h: 100%,
+                            radius: $AppTokens.radius.pill,
+                            bg: $AppTokens.accent.selection,
+                            a11y: .decorative,
+                        )
                     }
                 }
             }

@@ -1,229 +1,161 @@
 @fret(1)
+import { AppTokens } from "../themes/light.fret"
 
-import "@fret-ui/icons/index.fret" as icons
+import { AppDensityTokens } from "../themes/comfortable.fret"
+
+import { Icons } from "@fret_ui/icons"
+
+import { AppTextSkin, FocusSkin } from "./button.fret"
 
 export struct TabItem {
-    id: RowKey
-    label: String
-    disabled: Bool = false
-    content: String = ""
+    id: RowKey,
+    label: String,
+    disabled: Bool = false,
+    content: String = "",
     closable: Bool = false
 }
 
-style (.app-tabs) {
-    width: 100%
-    min-width: 0px
-    flex-direction: "column"
-    gap: $(space.sm)
+skin TabSkin {
+    h: clamp($AppDensityTokens.control.height_sm, .fit, 80dp)
+    pad_x: $AppTokens.space.sm
+    pad_y: $AppTokens.space.xs
+    gap: $AppTokens.space.xs
+    radius: $AppTokens.radius.xs
+    border: { width: 1px, color: #00000000 }
+    text_style: $AppTokens.font.body
+    font_size: $AppTokens.font.size_sm
+    font_weight: 500
+    color: $AppTokens.text.primary
+    cursor: .pointer
+    @transition(prop: .bg, duration: 80ms, curve: .ease_out)
+    when .selected {
+        bg: $AppTokens.surface.raised
+        border_color: $AppTokens.border.default
+    }
+    when .hover && !.disabled { bg: $AppTokens.surface.hover }
+    when .pressed && !.disabled {
+        bg: $AppTokens.surface.pressed
+        @transition(prop: .bg, duration: 0ms, curve: .linear)
+    }
+    when .active && !.selected && !.disabled && !.pressed {
+        bg: $AppTokens.status.info_tint
+        border_color: $AppTokens.status.info
+        border_style: .dashed
+    }
+    when .disabled { color: $AppTokens.text.disabled; cursor: .auto }
+    ...FocusSkin
 }
-style (.app-tabs[data-orientation="vertical"]) {
-    flex-direction: "row"
-}
-style (.app-tabs-list) {
-    width: 100%
-    min-width: 0px
-    flex-direction: "row"
-    gap: $(space.xs)
-    padding: $(space.xs)
-    bg: $(surface.elevated)
-    border-width: 1
-    border-color: $(border.subtle)
-    radius: $(radius.md)
-}
-style (.app-tabs-list[data-orientation="vertical"]) {
-    width: "auto"
-    flex-direction: "column"
-    flex-shrink: 0
-}
-style (.app-tab) {
-    min-width: 72px
-    min-height: $(control.height-sm)
-    flex-grow: 1
-    flex-shrink: 0
-    padding-start: $(space.sm)
-    padding-end: $(space.sm)
-    gap: $(space.xs)
-    align-items: "center"
-    justify-content: "center"
-    border-width: 1
-    border-color: alpha($(border.default), 0)
-    radius: $(radius.xs)
-    cursor: "pointer"
-    @transition(bg, 80.0ms, "ease-out")
-}
-style (.app-tab:selected) {
-    bg: $(surface.raised)
-    border-color: $(border.default)
-    background-clip: $(surface.clip)
-    box-shadow: $(shadow.control)
-}
-style (.app-tab:hover:not(:disabled)) {
-    bg: ($(env.high-contrast) == true || $(border.strong) == $(text.primary)) ? mix($(surface.elevated), $(accent.primary), 0.055) : $(accent.subtle)
-}
-style (.app-tab:active:not(:disabled)) {
-    bg: ($(env.high-contrast) == true || $(border.strong) == $(text.primary)) ? mix($(surface.elevated), $(accent.primary), 0.085) : $(surface.pressed)
-    @transition(bg, 0.0ms, "linear")
-}
-style (.app-tab:focus-visible) {
-    box-shadow: "none"
-    ring-color: $(border.focus)
-    ring-width: 2
-    ring-offset: 1
-}
-style (.app-tab:disabled) {
-    bg: alpha($(surface.raised), 0)
-    cursor: "auto"
-}
-style (.app-tab[data-orientation="vertical"]) {
-    flex-grow: 0
-}
-style (.app-tab-label) {
-    min-width: 0px
-    color: $(text.primary)
-    font-family: $(font.ui)
-    font-size: $(font.size-sm)
-    font-weight: 500
-    text-box-trim: "cap-alphabetic"
-    text-overflow: "ellipsis"
-    wrap: false
-}
-style (.app-tab-label:disabled) {
-    color: $(text.disabled)
-}
-style (.app-tab-close) {
-    width: 20px
-    height: 20px
-    flex-shrink: 0
-    align-items: "center"
-    justify-content: "center"
-    radius: $(radius.xs)
-    cursor: "pointer"
-    @transition(bg, 80.0ms, "ease-out")
-}
-style (.app-tab-close:hover:not(:disabled)) {
-    bg: $(surface.hover)
-}
-style (.app-tab-close:active:not(:disabled)) {
-    bg: $(surface.pressed)
-    @transition(bg, 0.0ms, "linear")
-}
-style (.app-tab-close:focus-visible) {
-    inset-shadow-color: $(border.focus)
-    inset-shadow-spread: 2px
-}
-style (.app-tab-close:disabled) {
-    cursor: "auto"
-}
-style (.app-tabs-indicator) {
-    position: "absolute"
-    inset-bottom: 0px
-    width: 0px
-    height: 2px
-    bg: $(accent.primary)
-    radius: $(radius.pill)
-    pointer-filter: "ignore-tree"
-}
-style (.app-tabs-indicator[data-orientation="vertical"]) {
-    inset-start: 0px
-    width: 2px
-    height: 0px
-}
-style (.app-tabs-panel) {
-    min-width: 0px
-    flex-grow: 1
-    flex-direction: "column"
-    gap: $(space.xs)
-    padding: $(space.sm)
-}
-style (.app-tabs-panel:focus-visible) {
-    inset-shadow-color: $(border.focus)
-    inset-shadow-spread: 2px
-}
-style (.app-tabs-copy) {
-    color: $(text.secondary)
-    font-family: $(font.ui)
-    font-size: $(font.size-md)
-}
-export template Tabs {
-    param items: List<TabItem>
-    param inout selected: RowKey?
-    param label: String = "Tabs"
-    param indicator_duration: Int = 160
-    param activation: String = "automatic"
-    param orientation: String = "horizontal"
+
+export component Tabs(
+    items: List<TabItem>,
+    inout selected: RowKey? = null,
+    label: String = "Tabs",
+    indicator_duration: Int = 160,
+    activation: String = "automatic",
+    orientation: String = "horizontal",
+    ...root: Props<Layout, Paint, Typography, Motion, A11y>,
+) wraps headless::Tabs {
     event change(RowKey)
     event close(RowKey)
-    forward root: Props<Layout, Paint, Typography, Motion, A11y>
-    if (len(items) > 0 || has_slot("tabs")) {
-        tabs &tabs @part(root) ...root {
-            key: "tabs"
-            class: "app-tabs"
-            activation: activation
-            orientation: orientation
-            on change(key) => emit self::change(key)
-            on close(request) => emit self::close(request.key)
-            value <=>? selected
-            indicator-duration: $(env.reduced-motion) == true ? 0 : indicator_duration
-            scroll_view &tabs_list @part(strip) {
-                key: "tabs_list"
-                class: "app-tabs-list"
-                scroll-axis: orientation
-                focusable: false
-                aria-label: label
+    let vertical = orientation == "vertical"
+    flow(
+        key: "tabs",
+        dir: vertical ? .row : .col,
+        w: 100%,
+        gap: $AppTokens.space.sm,
+        skin: AppTextSkin,
+        ...root,
+        value <=>? selected,
+        activation: activation,
+        orientation: orientation,
+        indicator_duration: $env.prefers_reduced_motion ? 0 : indicator_duration,
+        a11y_label: label,
+    ) as export part root: Skin<Paint> {
+        on close(key: key) => emit self::close(key)
+        on change(key: next) => {
+            if let key = next {
+                emit self::change(key)
+            }
+        }
+        scroll_view(
+            key: "tabs_list",
+            w: vertical ? 160dp : 100%,
+            h: vertical ? 240dp : clamp(0dp, .fit, 80dp),
+            axis: vertical ? .y : .x,
+            pad: $AppTokens.space.xs,
+            bg: $AppTokens.surface.elevated,
+            border: { width: 1px, color: $AppTokens.border.subtle },
+            radius: $AppTokens.radius.md,
+            focusable: false,
+            a11y_label: label,
+        ) as export part strip: Skin<Paint> {
+            flow(
+                w: vertical ? 100% : .fit,
+                h: vertical ? .fit : 100%,
+                dir: vertical ? .col : .row,
+                gap: $AppTokens.space.xs,
+            ) {
                 slot tabs {
-                    for tab in (items) key (tab.id) {
-                        box &tab @part(tab) {
-                            key: "tab"
-                            class: "app-tab"
-                            item-key: tab.id
-                            closable: tab.closable == true
-                            labelled-by: "#tab_label"
-                            disabled: tab.disabled == true
-                            text &tab_label {
-                                key: "tab_label"
-                                class: "app-tab-label"
-                                value: tab.label
-                                pointer-filter: "ignore-tree"
-                            }
-                            if (tab.closable == true) {
-                                button &tab_close @part(close) {
-                                    key: "tab_close"
-                                    class: "app-tab-close"
-                                    item-key: tab.id
-                                    aria-label: "Close"
-                                    icons::Icon(
-                                        path: $(icons::icon.close),
-                                        size: 14,
-                                        color: tab.disabled == true ? $(text.disabled) : $(text.secondary),
-                                    ) {
-                                        root { pointer-filter: "ignore-tree" }
-                                    }
+                    for tab in items key tab.id {
+                        row(
+                            key: "tab",
+                            w: vertical ? 100% : clamp(72px, .fit, .unbounded),
+                            skin: TabSkin,
+                            align_x: .center,
+                            align_y: .center,
+                            item_key: tab.id,
+                            closable: tab.closable,
+                            disabled: tab.disabled,
+                            hit: .opaque,
+                            a11y_label: tab.label,
+                        ) as export part tab: Skin<Paint, Typography> {
+                            text(tab.label, key: "tab_label", selectable: false)
+                            if tab.closable {
+                                frame(
+                                    key: "tab_close",
+                                    w: 24px,
+                                    h: 24px,
+                                    skin: FocusSkin,
+                                    item_key: tab.id,
+                                    a11y_label: f"Close {tab.label}",
+                                ) as export part close: Skin<Paint> {
+                                    when .hover && !.disabled { bg: $AppTokens.surface.hover }
+                                    when .pressed && !.disabled { bg: $AppTokens.surface.pressed }
+                                    icon(
+                                        $Icons.close,
+                                        size: 14px,
+                                        anchor: .center,
+                                        color: $AppTokens.text.secondary,
+                                        a11y: .decorative,
+                                    )
                                 }
                             }
                         }
                     }
                 }
-                box &tabs_indicator @part(indicator) {
-                    class: "app-tabs-indicator"
-                }
-            }
-            for tab in (items) key (tab.id) {
-                box &tabs_panel @part(panel) {
-                    class: "app-tabs-panel"
-                    item-key: tab.id
-                    aria-label: tab.label
-                    slot panel(tab: tab) {
-                        text &tabs_content {
-                            class: "app-tabs-copy"
-                            value: tab.content
-                        }
-                    }
-                }
+                frame(
+                    w: vertical ? 2px : 0px,
+                    h: vertical ? 0px : 2px,
+                    bg: $AppTokens.accent.selection,
+                    a11y: .decorative,
+                    hit: .none,
+                ) as export part indicator: Skin<Paint>
             }
         }
-    } else {
-        box ...root {
-            display: "none"
+        for tab in items key tab.id {
+            col(
+                w: vertical ? 1fr : 100%,
+                gap: $AppTokens.space.sm,
+                item_key: tab.id,
+                a11y_label: tab.label,
+            ) as export part panel: Skin<Paint, Typography> {
+                when .focus_visible {
+                    outline: { width: 2px, offset: -2px, color: $AppTokens.border.focus }
+                }
+                slot panel(tab: tab) {
+                    text(tab.content, selectable: true)
+                }
+            }
         }
     }
 }

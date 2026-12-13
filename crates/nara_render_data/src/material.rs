@@ -59,7 +59,11 @@ impl SpriteMaterialData {
         let mut output = [0; ENCODED_LEN];
         output[..8].copy_from_slice(&HEADER);
         output[8..24].copy_from_slice(self.shader.as_uuid().as_bytes());
-        for (channel, bytes) in self.color.iter().zip(output[24..].chunks_exact_mut(4)) {
+        for (channel, bytes) in self
+            .color
+            .iter()
+            .zip(output[24..].as_chunks_mut::<4>().0.iter_mut())
+        {
             bytes.copy_from_slice(&channel.to_le_bytes());
         }
         output

@@ -347,7 +347,7 @@ mod tests {
         );
         let contacts = drain::<ContactEvent3d>(world);
         assert_eq!(contacts.len(), solids.len() * 3);
-        for ((a, b), transitions) in solids.into_iter().zip(contacts.chunks_exact(3)) {
+        for ((a, b), transitions) in solids.into_iter().zip(contacts.as_chunks::<3>().0.iter()) {
             let start = ContactEvent3d {
                 a,
                 b,
@@ -357,7 +357,7 @@ mod tests {
                 started: true,
             };
             assert_eq!(
-                transitions,
+                *transitions,
                 [
                     start,
                     ContactEvent3d {

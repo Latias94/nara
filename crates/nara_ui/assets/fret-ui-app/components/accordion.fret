@@ -1,233 +1,133 @@
 @fret(1)
+import { AppTokens } from "../themes/light.fret"
 
-import "@fret-ui/icons/index.fret" as icons
+import { Icons } from "@fret_ui/icons"
+
+import { AppControl } from "./button.fret"
 
 export struct AccordionItem {
-    id: RowKey
-    label: String
-    disabled: Bool = false
+    id: RowKey,
+    label: String,
+    disabled: Bool = false,
     content: String = ""
 }
 
-style (.app-accordion) {
-    width: 100%
-    min-width: 0px
-    flex-direction: "column"
-}
-style (.app-accordion-section) {
-    flex-direction: "column"
-    border-bottom-width: 1
-    border-color: $(border.subtle)
-}
-style (.app-accordion-toggle) {
-    width: 100%
-    min-height: $(control.height)
-    min-width: 0px
-    padding-start: $(space.sm)
-    padding-end: $(space.sm)
-    align-items: "center"
-    justify-content: "space-between"
-    gap: $(space.md)
-    radius: $(radius.xs)
-    cursor: "pointer"
-    @transition(bg, 80.0ms, "ease-out")
-}
-style (.app-accordion-toggle:hover:not(:disabled)) {
-    bg: $(surface.hover)
-}
-style (.app-accordion-toggle:active:not(:disabled)) {
-    bg: $(env.high-contrast) == true ? mix($(surface.raised), $(accent.primary), 0.085) : $(surface.pressed)
-    @transition(bg, 0.0ms, "linear")
-}
-style (.app-accordion-toggle:focus-visible) {
-    inset-shadow-color: $(border.focus)
-    inset-shadow-spread: 2px
-}
-style (.app-accordion-toggle:disabled) {
-    cursor: "auto"
-}
-style (.app-accordion-title) {
-    min-width: 0px
-    color: $(text.primary)
-    font-family: $(font.ui)
-    font-size: $(font.size-md)
-    font-weight: 500
-    text-box-trim: "cap-alphabetic"
-    text-overflow: "ellipsis"
-    wrap: false
-}
-style (.app-accordion-title:disabled) {
-    color: $(text.disabled)
-}
-style (.app-accordion-icon) {
-    width: 16px
-    height: 16px
-    flex-shrink: 0
-    pointer-filter: "ignore-tree"
-    rotation: 0deg
-    @transition(rotation, 200ms, "ease-out")
-}
-style (.app-accordion-icon.expanded) {
-    rotation: 180deg
-}
-// The per-section multi-selection projection drives paint effects only.
-style (.app-accordion-icon.multi-glyph) {
-    @transition(opacity, 200ms, "ease-out")
-}
-style (.app-accordion-icon.multi-glyph.expanded) {
-    position: "absolute"
-    inset-top: 0px
-    inset-start: 0px
-    opacity: 0
-}
-style (.app-accordion-icon.multi-glyph.expanded[data-visual-open]) {
-    opacity: 1
-}
-style (.app-accordion-icon.multi-glyph.collapsed[data-visual-open]) {
-    opacity: 0
-}
-style (.app-accordion-body) {
-    flex-direction: "column"
-    gap: $(space.xs)
-    padding: $(space.sm)
-}
-style (.app-accordion-copy) {
-    color: $(text.secondary)
-    font-family: $(font.ui)
-    font-size: $(font.size-md)
-}
-template AppAccordionFrame {
-    param expanded: Value
-    event toggle(Value?)
-    param reveal_duration: Int
-    param multiple: Bool
-    param collapsible: Bool
-    param heading_level: Int
-    forward root: Props<Layout, Paint, Typography, Motion, A11y>
-    accordion &accordion_sections @part(root) ...root {
-        key: "accordion_sections"
-        class: "app-accordion"
-        value: expanded == false ? null : expanded
-        on change(selection) => emit self::toggle(selection)
-        heading-level: heading_level
-        multiple: multiple
-        collapsible: collapsible
-        reveal-duration: ($(env.reduced-motion) == true) ? 0 : reveal_duration
-        slot default(selection: &accordion_sections.value)
-    }
-}
-// The toggle event reports a key in single mode and a list of keys in multiple mode.
-export template Accordion {
-    param items: List<AccordionItem>
-    param expanded: Value = false
-    event toggle(Value?)
-    param reveal_duration: Int = 160
-    param multiple: Bool = false
-    param collapsible: Bool = true
-    param heading_level: Int = 3
-    forward root: Props<Layout, Paint, Typography, Motion, A11y>
-    if (has_slot("sections") ||(len(items) ?? 0) > 0) {
-        AppAccordionFrame(
-            expanded: expanded,
-            multiple: multiple,
-            collapsible: collapsible,
-            reveal_duration: reveal_duration,
-            heading_level: heading_level,
-        ) ...root {
-            on toggle(selection) => emit self::toggle(selection)
-            slot default(selection) {
-                slot sections {
-                    for section in (items) key (section.id) {
-                        box &accordion_section @part(section) {
-                            class: "app-accordion-section"
-                            box &accordion_heading @part(heading) {
-                                box &accordion_toggle @part(trigger) {
-                                    key: "accordion_toggle"
-                                    class: "app-accordion-toggle"
-                                    item-key: section.id
-                                    labelled-by: "#accordion_title"
-                                    disabled: section.disabled == true
-                                    text &accordion_title @part(title) {
-                                        key: "accordion_title"
-                                        class: "app-accordion-title"
-                                        value: section.label
-                                        pointer-filter: "ignore-tree"
-                                    }
-                                    box &accordion_mark @part(indicator) {
-                                        key: "accordion_mark"
-                                        class: "app-accordion-icon"
-                                        let color = section.disabled == true ? $(text.disabled) : $(text.muted)
-                                        if (multiple) {
-                                            box &collapsed_glyph @visual-from(&accordion_toggle, open) {
-                                                key: "accordion_glyph"
-                                                class: "app-accordion-icon multi-glyph collapsed"
-                                                icons::Icon(path: $(icons::icon.chevron-down), color: color)
-                                            }
-                                            box &expanded_glyph @visual-from(&accordion_toggle, open) {
-                                                class: "app-accordion-icon multi-glyph expanded"
-                                                icons::Icon(path: $(icons::icon.chevron-down), color: color)
-                                            }
-                                        } else {
-                                            box &accordion_glyph @class(expanded, selection == section.id) {
-                                                key: "accordion_glyph"
-                                                class: "app-accordion-icon"
-                                                icons::Icon(path: $(icons::icon.chevron-down), color: color)
-                                            }
-                                        }
-                                    }
-                                }
+export component Accordion<T>(
+    items: List<AccordionItem>,
+    inout expanded: T?,
+    reveal_duration: Int = 160,
+    multiple: Bool = false,
+    collapsible: Bool = true,
+    heading_level: Int = 3,
+    ...root: Props<Layout, Paint, Typography, Motion, A11y>,
+) wraps headless::Accordion {
+    event toggle(T?)
+    col(
+        key: "accordion_sections",
+        w: 100%,
+        ...root,
+        value <=>? expanded,
+        multiple: multiple,
+        collapsible: collapsible,
+        heading_level: heading_level,
+        reveal_duration: $env.prefers_reduced_motion ? 0 : reveal_duration,
+    ) as export part root: Skin<Paint> {
+        on change(value) => emit self::toggle(value)
+        slot sections {
+            for section in items key section.id {
+                col(
+                    w: 100%,
+                    gap: $AppTokens.space.xs,
+                    border_bottom: { width: 1px, color: $AppTokens.border.subtle },
+                ) as export part section: Skin<Paint> {
+                    frame(w: 100%, role: .heading) as export part heading: Skin<Paint> {
+                        row &trigger(
+                            key: "accordion_toggle",
+                            w: 100%,
+                            skin: AppControl,
+                            align_y: .center,
+                            hit: .opaque,
+                            item_key: section.id,
+                            disabled: section.disabled,
+                            a11y_label: section.label,
+                        ) as export part trigger: Skin<Paint, Typography> {
+                            text(
+                                section.label,
+                                key: "accordion_title",
+                                w: 1fr,
+                                font_weight: 600,
+                                selectable: false,
+                            ) as export part title: Skin<Paint, Typography>
+                            icon(
+                                $Icons.chevron_down,
+                                key: "accordion_glyph",
+                                size: 16px,
+                                color: $AppTokens.text.muted,
+                                a11y: .decorative,
+                            )
+                                as export part indicator: Skin<Paint>
+                                @visual_from(&trigger, .open)
+                                @transition(prop: .rotate, duration: 120ms, curve: .ease_out) {
+                                when .open { rotate: 180deg }
                             }
-                            box &accordion_body @part(content) {
-                                item-key: section.id
-                                class: "app-accordion-body"
-                                slot content(section: section) {
-                                    text &accordion_content {
-                                        class: "app-accordion-copy"
-                                        value: section.content
-                                    }
-                                }
-                            }
+                        }
+                    }
+                    col(w: 100%, pad: $AppTokens.space.sm, item_key: section.id, overflow: .clip)
+                        as export part content: Skin<Paint, Typography> {
+                        slot content(section: section) {
+                            text(
+                                section.content,
+                                color: $AppTokens.text.secondary,
+                                selectable: true,
+                            )
                         }
                     }
                 }
             }
         }
-    } else {
-        box ...root {
-            display: "none"
-        }
     }
 }
-export template Collapsible {
-    param label: String = "Details"
-    param inout open: Bool
-    param reveal_duration: Int = 160
-    forward root: Props<Layout, Paint, Typography, Motion, A11y>
-    collapsible &collapsible @part(root) ...root {
-        class: "app-accordion"
-        open <=>? open
-        reveal-duration: ($(env.reduced-motion) == true) ? 0 : reveal_duration
-        box &trigger_anchor_1 @part(trigger) {
-            key: "collapsible_toggle"
-            class: "app-accordion-toggle"
-            aria-label: label
+
+export component Collapsible(
+    label: String = "Details",
+    inout open: Bool,
+    reveal_duration: Int = 160,
+    ...root: Props<Layout, Paint, Typography, Motion, A11y>,
+) wraps headless::Collapsible {
+    col(
+        key: "collapsible",
+        w: 100%,
+        gap: $AppTokens.space.xs,
+        ...root,
+        open <=>? open,
+        reveal_duration: $env.prefers_reduced_motion ? 0 : reveal_duration,
+    ) as export part root: Skin<Paint> {
+        row &trigger(
+            key: "collapsible_toggle",
+            w: 100%,
+            skin: AppControl,
+            align_y: .center,
+            hit: .opaque,
+            a11y_label: label,
+        ) as export part trigger: Skin<Paint, Typography> {
             slot trigger {
-                text &collapsible_title {
-                    class: "app-accordion-title"
-                    value: label
-                    pointer-filter: "ignore-tree"
-                }
-                box &collapsible_mark @class(expanded, &collapsible.open == true) {
-                    key: "collapsible_mark"
-                    class: "app-accordion-icon"
-                    icons::Icon(path: $(icons::icon.chevron-down), color: $(text.muted))
+                text(label, w: 1fr, selectable: false)
+                icon(
+                    $Icons.chevron_down,
+                    key: "collapsible_mark",
+                    size: 16px,
+                    color: $AppTokens.text.secondary,
+                    a11y: .decorative,
+                )
+                    @visual_from(&trigger, .open)
+                    @transition(prop: .rotate, duration: 120ms, curve: .ease_out) {
+                    when .open { rotate: 180deg }
                 }
             }
         }
-        box &collapsible_body @part(content) {
-            key: "collapsible_body"
-            class: "app-accordion-body"
-            slot default
+        col(key: "collapsible_body", w: 100%, pad: $AppTokens.space.sm, overflow: .clip)
+            as export part content: Skin<Paint> {
+            slot
         }
     }
 }

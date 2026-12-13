@@ -26,6 +26,7 @@ mod keyboard;
 mod maintenance_wake;
 mod monitors;
 #[cfg(all(test, target_os = "windows"))]
+#[path = "../../tests/unit/winit/native_tests/mod.rs"]
 mod native_tests;
 #[cfg(any(test, target_arch = "wasm32"))]
 mod pointer_lock;
@@ -739,4 +740,5 @@ pub fn convert_mouse_button(button: WinitMouseButton) -> MouseButton {
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
+#[path = "../../tests/unit/winit/session/mod.rs"]
 mod tests;

@@ -336,4 +336,5 @@ fn sync_world_ui(
 }
 
 #[cfg(test)]
+#[path = "../tests/unit/world_ui.rs"]
 mod tests;

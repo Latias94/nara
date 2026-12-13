@@ -142,7 +142,15 @@ macro_rules! camera_pass {
 
 camera_pass!(
     /// Reprojects viewport-local HDR history before tone mapping. The labels are depth and velocity.
-    TaaPass, TaaSettings, |settings| settings.enabled && (bounded(settings.blend_factor, 0.0, 0.99) > 0.0 || bounded(settings.sharpen_strength, 0.0, 1.0) > 0.0), 2, Taa, [depth, velocity], [depth, velocity]
+    TaaPass,
+    TaaSettings,
+    |settings| settings.enabled
+        && (bounded(settings.blend_factor, 0.0, 0.99) > 0.0
+            || bounded(settings.sharpen_strength, 0.0, 1.0) > 0.0),
+    2,
+    Taa,
+    [depth, velocity],
+    [depth, velocity]
 );
 
 impl TaaPass {
@@ -215,7 +223,15 @@ const MIN_TILE_SIZE: u32 = 16;
 
 camera_pass!(
     /// Gathers shutter-weighted motion before tone mapping. The labels are depth and velocity.
-    MotionBlurPass, MotionBlurSettings, |settings| settings.enabled && bounded(settings.shutter_scale, 0.0, 4.0) > 0.0 && bounded(settings.max_blur_px, 0.0, 64.0) >= 0.5, 2, MotionBlur, [depth, velocity], [depth, velocity],
+    MotionBlurPass,
+    MotionBlurSettings,
+    |settings| settings.enabled
+        && bounded(settings.shutter_scale, 0.0, 4.0) > 0.0
+        && bounded(settings.max_blur_px, 0.0, 64.0) >= 0.5,
+    2,
+    MotionBlur,
+    [depth, velocity],
+    [depth, velocity],
     fn plan(
         &self,
         _world: &World,
@@ -223,8 +239,14 @@ camera_pass!(
         extent: Extent2d,
         _device: &wgpu::Device,
     ) -> Result<Option<Vec<PooledTextureDescriptor>>, WgpuRenderError> {
-        let tiles = Extent2d { width: extent.width.div_ceil(MIN_TILE_SIZE), height: extent.height.div_ceil(MIN_TILE_SIZE) };
-        Ok(Some(vec![PooledTextureDescriptor::target(tiles, wgpu::TextureFormat::Rg16Float)]))
+        let tiles = Extent2d {
+            width: extent.width.div_ceil(MIN_TILE_SIZE),
+            height: extent.height.div_ceil(MIN_TILE_SIZE),
+        };
+        Ok(Some(vec![PooledTextureDescriptor::target(
+            tiles,
+            wgpu::TextureFormat::Rg16Float,
+        )]))
     }
 );
 
@@ -285,7 +307,13 @@ impl MotionBlurPass {
 
 camera_pass!(
     /// Gathers near- and far-field HDR bokeh before tone mapping. The label is resolved depth.
-    DepthOfFieldPass, DepthOfFieldSettings, |settings| settings.enabled && bounded(settings.max_blur_px, 0.0, 48.0) >= 0.5, 1, DepthOfField, [depth], [depth]
+    DepthOfFieldPass,
+    DepthOfFieldSettings,
+    |settings| settings.enabled && bounded(settings.max_blur_px, 0.0, 48.0) >= 0.5,
+    1,
+    DepthOfField,
+    [depth],
+    [depth]
 );
 
 impl DepthOfFieldPass {
@@ -319,12 +347,24 @@ impl DepthOfFieldPass {
 camera_pass!(
     /// Replaces environment specular on SSR hits using depth, normal and roughness,
     /// Fresnel and reflection weight, and environment specular with anisotropic spread.
-    SsrPass, SsrSettings, SsrSettings::is_active, 4, Ssr, labels, labels,
+    SsrPass,
+    SsrSettings,
+    SsrSettings::is_active,
+    4,
+    Ssr,
+    labels,
+    labels,
     fn plan_view_with_gpu(
-        &self, _: &World, _: &RenderFramePacket, _: PooledTextureDescriptor, _: &GpuContext,
+        &self,
+        _: &World,
+        _: &RenderFramePacket,
+        _: PooledTextureDescriptor,
+        _: &GpuContext,
         invocation: PostProcessInvocation<'_>,
     ) -> Result<Option<Vec<PooledTextureDescriptor>>, WgpuRenderError> {
-        Ok(invocation.view.map(|view| vec![ssr_storage(view.viewport.extent())]))
+        Ok(invocation
+            .view
+            .map(|view| vec![ssr_storage(view.viewport.extent())]))
     }
 );
 

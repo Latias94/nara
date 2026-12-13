@@ -66,7 +66,7 @@ impl RuntimeBridgeSession {
     pub fn open(world: &mut World, limits: RuntimeBridgeLimits) -> Result<u64, RuntimeBridgeError> {
         static NEXT_SESSION: AtomicU64 = AtomicU64::new(1);
         let session_id = NEXT_SESSION
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |next| {
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |next| {
                 next.checked_add(1)
             })
             .map_err(|_| RuntimeBridgeError::SessionIdsExhausted)?;

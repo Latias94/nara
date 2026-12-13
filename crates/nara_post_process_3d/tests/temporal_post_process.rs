@@ -241,7 +241,9 @@ fn taa_stabilizes_eight_jitter_samples_and_resets_history() {
     assert!(raw_variation > 10_000 && taa_variation * 5 < raw_variation * 4);
     let visible = taa_frames[7]
         .rgba
-        .chunks_exact(4)
+        .as_chunks::<4>()
+        .0
+        .iter()
         .filter(|pixel| pixel[0] > 32)
         .count();
     assert!(

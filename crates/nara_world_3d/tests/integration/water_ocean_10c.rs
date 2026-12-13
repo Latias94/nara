@@ -144,7 +144,12 @@ mod native {
                 .map(|layer| {
                     layer
                         .chunks_exact(self.stride as usize)
-                        .flat_map(|row| row[..self.size.width as usize * 8].chunks_exact(8))
+                        .flat_map(|row| {
+                            row[..self.size.width as usize * 8]
+                                .as_chunks::<8>()
+                                .0
+                                .iter()
+                        })
                         .map(|texel| {
                             std::array::from_fn(|channel| {
                                 decode_half(u16::from_le_bytes([
@@ -277,9 +282,11 @@ mod native {
     impl Frame {
         fn changed(&self, other: &Self, threshold: u16) -> usize {
             self.rgba
-                .chunks_exact(4)
-                .zip(other.rgba.chunks_exact(4))
-                .filter(|(left, right)| rgb_delta(left, right) > threshold)
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(other.rgba.as_chunks::<4>().0.iter())
+                .filter(|&(left, right)| rgb_delta(left, right) > threshold)
                 .count()
         }
 
@@ -541,7 +548,12 @@ mod native {
         shot.eye.x += 2.0;
         shot.target.x += 2.0;
         let panned = sample(&mut test, world, shot, 0.35);
-        for (old, new) in after.chunks_exact(256).zip(panned.chunks_exact(256)) {
+        for (old, new) in after
+            .as_chunks::<256>()
+            .0
+            .iter()
+            .zip(panned.as_chunks::<256>().0.iter())
+        {
             assert!(
                 old[4..]
                     .iter()
@@ -823,8 +835,10 @@ mod native {
         let backlit = test.draw(&mut world, camera, shot, 0.0);
         let green_crests = backlit
             .rgba
-            .chunks_exact(4)
-            .zip(opaque.rgba.chunks_exact(4))
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(opaque.rgba.as_chunks::<4>().0.iter())
             .filter(|(lit, base)| {
                 lit[1] > base[1].saturating_add(22) && lit[0].abs_diff(base[0]) < 16
             })

@@ -1,52 +1,93 @@
 @fret(1)
+import { AppTokens } from "../themes/light.fret"
 
-import "button.fret"
-style (.app-file-dropzone) {
-    min-width: 0px
-    padding: $(space.lg)
-    flex-direction: "column"
-    align-items: "center"
-    gap: $(space.sm)
-    bg: $(surface.elevated)
-    border-width: 1
-    border-color: $(border.default)
-    radius: $(radius.md)
-}
-style (.app-file-dropzone:drag-over) {
-    bg: $(accent.subtle)
-    border-color: $(border.focus)
-}
-style (.app-file-dropzone-label) {
-    color: $(text.secondary)
-    font-family: $(font.ui)
-    font-size: $(font.size-sm)
-}
-export template FileDropzone {
-    param label: String = "Drop files here"
-    param browse_label: String = "Browse files"
-    param disabled: Bool = false
-    param show_browse: Bool = false
+import { Icon, Icons } from "@fret_ui/icons"
+
+import { AppTextSkin, PressButton, FocusSkin } from "./button.fret"
+
+export component FileDropzone(
+    label: String = "Drop files here",
+    hint: String = "",
+    browse_label: String = "Browse files",
+    disabled: Bool = false,
+    invalid: Bool = false,
+    error: String = "",
+    show_icon: Bool = true,
+    show_browse: Bool = false,
+    ...root: Props<Layout, Paint, Typography, Motion, A11y>,
+) {
     event browse()
-    forward root: Props<Layout, Paint, Typography, Motion, A11y>
-    box &file_dropzone export @part(root) ...root {
-        key: "file_dropzone"
-        class: "app-file-dropzone"
-        role: "group"
-        aria-label: label
-        drop-kinds: "external-files"
-        disabled: disabled
-        text &file_dropzone_label @part(label) {
-            class: "app-file-dropzone-label"
-            value: label
-        }
-        if (show_browse) {
-            Button &browse_files(
-                part: "browse",
-                label: browse_label,
-                variant: outline,
-            ) {
-                on activate => emit self::browse()
+    col(w: 100%, gap: $AppTokens.space.sm, skin: AppTextSkin, ...root, disabled: disabled)
+        as export part root: Skin<Paint> {
+        col(
+            key: "file_dropzone",
+            w: 100%,
+            pad: $AppTokens.space.lg,
+            align_x: .center,
+            gap: $AppTokens.space.sm,
+            bg: $AppTokens.surface.elevated,
+            radius: $AppTokens.radius.lg,
+            border: { width: 1px, color: $AppTokens.border.default },
+            border_style: .dashed,
+            skin: FocusSkin,
+            drop_kinds: disabled ? null : "external-files",
+            aria_invalid: invalid || error != "",
+            a11y_label: label,
+        ) as export part target: Skin<Paint> {
+            when .drop_target {
+                bg: $AppTokens.accent.selection_subtle;
+                border_color: $AppTokens.accent.selection;
+                border_style: .solid
             }
+            when .invalid { border_color: $AppTokens.status.danger }
+            when .invalid && .drop_target { bg: $AppTokens.status.danger_tint }
+            if show_icon {
+                Icon(
+                    glyph: $Icons.folder_open,
+                    size: 24px,
+                    color: $AppTokens.text.secondary,
+                    a11y: .decorative,
+                ) as export part icon: Skin<Paint>
+            }
+            text(label, font_weight: 600, selectable: false)
+                as export part label: Skin<Paint, Typography>
+            if hint != "" {
+                text(
+                    hint,
+                    color: $AppTokens.text.secondary,
+                    overflow_wrap: .anywhere,
+                    selectable: true,
+                ) as export part hint: Skin<Paint, Typography>
+            }
+            if error != "" {
+                text(
+                    error,
+                    color: $AppTokens.status.danger_ink,
+                    role: .alert,
+                    overflow_wrap: .anywhere,
+                    selectable: true,
+                ) as export part error: Skin<Paint, Typography>
+            }
+            if show_browse {
+                text &keyboard_hint(
+                    "Press Enter to browse for files.",
+                    key: "file_dropzone_keyboard_hint",
+                    color: $AppTokens.text.secondary,
+                    selectable: false,
+                )
+                PressButton(
+                    label: browse_label,
+                    variant: .Outline,
+                    size: .Sm,
+                    disabled: disabled,
+                    described_by: &keyboard_hint,
+                ) as export part browse = trigger {
+                    on activate => emit self::browse()
+                }
+            }
+        }
+        col(gap: $AppTokens.space.xs) as export part files: Skin<Paint> {
+            slot files
         }
     }
 }

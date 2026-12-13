@@ -13,8 +13,8 @@ use nara::{
         UiActionEvent, UiPlugin,
         core::{
             ActiveInputDevice, ChangeSource, EditMode, EditPhase, InputEvent, KeyCode, KeyStroke,
-            Modifiers, NavDirection, NodeKind, PointerButton, PointerId, PseudoState, SeatId,
-            UiAction, Utf16Range, layout::ViewportMetrics, semantics::SemanticsRole, text::Blob,
+            Modifiers, NavDirection, PointerButton, PointerId, PseudoState, SeatId, UiAction,
+            Utf16Range, layout::ViewportMetrics, semantics::SemanticsRole, text::Blob,
         },
     },
 };
@@ -732,7 +732,8 @@ fn assert_volume(
     let row = tree.parent(node(&document, key)).unwrap();
     let readout_node = tree.children(row).last().copied().unwrap();
     assert!(
-        matches!(tree.kind(readout_node), Some(NodeKind::Text(text)) if text.as_str() == readout)
+        tree.text_content(readout_node)
+            .is_some_and(|text| text.as_str() == readout)
     );
 }
 

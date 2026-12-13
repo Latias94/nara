@@ -32,7 +32,6 @@ wasm-bindgen = { workspace = true, optional = true }
 [target.'cfg(any(unix, windows))'.dependencies]
 getrandom = { workspace = true, optional = true }
 notify = { workspace = true, optional = true }
-tempfile = { workspace = true, optional = true }
 
 [target.'cfg(unix)'.dependencies]
 rustix = { workspace = true, features = ["fs", "std"], optional = true }
@@ -57,7 +56,7 @@ tempfile.workspace = true
 
 [features]
 default = []
-authoring = ["serde", "dep:getrandom", "dep:ron", "dep:rustix", "dep:tempfile", "dep:windows-sys"]
+authoring = ["serde", "dep:getrandom", "dep:ron", "dep:rustix", "dep:windows-sys"]
 cook = ["cooked", "heightfield-import", "mip-bake"]
 cooked = ["dep:js-sys", "dep:lz4_flex", "dep:ruzstd", "dep:wasm-bindgen", "dep:zstd"]
 heightfield-import = ["authoring", "dep:image"]

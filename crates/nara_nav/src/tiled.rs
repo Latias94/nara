@@ -71,7 +71,7 @@ struct TileSlot {
 fn next_version(coord: NavTileCoord) -> Result<u64, NavTileError> {
     static VERSION: AtomicU64 = AtomicU64::new(1);
     VERSION
-        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |version| {
+        .try_update(Ordering::Relaxed, Ordering::Relaxed, |version| {
             version.checked_add(1)
         })
         .map_err(|_| NavTileError::GenerationExhausted(coord))

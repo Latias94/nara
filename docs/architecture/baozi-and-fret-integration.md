@@ -137,13 +137,19 @@ material. PLY validates and skips extra declared elements and list properties.
 
 ## Fret
 
-`presentation-ui` installs the hostless overlay in a normal game. `UiDocument` mounts a named
-template and keeps its retained Fret state. `mount_ui_asset` loads the cooked UI document (`NUID`)
-and its typed resources from an NPAK. During development, enable `ui-authoring` and `asset-watch`,
-register the Fret importers on the project source, and install `ProjectImportWatchPlugin` after
-`AssetPlugin`. A texture such as `texture="ui.atlas.json/panel"` resolves to a sprite region and
-its nine-slice insets in the cooked UI atlas (`NUIA`). Use a portable relative sprite name after
-the atlas path. `ui.wgsl` and `ui.wesl` assets use the Fret custom quad interface.
+`presentation-ui` installs the hostless overlay in a normal game. `UiDocument` mounts an exported
+`@fret(1)` component and retains its state. `mount_ui_asset` loads the admitted Fret package
+(`NUID`) and its typed resources from an NPAK. During development, enable `ui-authoring` and
+`asset-watch`, register the Fret importers on the project source, and install
+`ProjectImportWatchPlugin` after `AssetPlugin`. A sprite with `texture: asset("ui.atlas.json/panel")`
+resolves to a region and its nine-slice insets in the cooked UI atlas (`NUIA`). Use a portable
+relative sprite name after the atlas path. `@material("pulse.ui.wgsl")` and its `.ui.wesl`
+counterpart use the Fret custom quad interface. Project documents can import the bundled App Kit
+from `@fret_ui/app` and its icons from `@fret_ui/icons`.
+
+Development reloads reuse the live node tree when the mount already admits the material bindings
+required by the new revision. Adding a material name admits a new mount, which resets node
+identity, focus, and IME composition. Resource admission must succeed before publication.
 
 [First game](../../examples/first_game.rs)
 [Fret authoring](../../crates/nara_ui/src/authoring.rs)
@@ -153,10 +159,10 @@ the atlas path. `ui.wgsl` and `ui.wesl` assets use the Fret custom quad interfac
 `nara_ui` records into Nara's final render pass using the same device, queue, and encoder.
 Cargo identifies a package by its source as well as its name and version. The old WGPU Git
 pin also lacked the `TextureFormat::is_srgb()` method Fret calls. Nara and the companion
-Open-GPUI integration resolve the crates.io `wgpu 30.0.2` release. One revision pins the five
-hostless Fret crates, including atlas parsing and the shared quad ABI used by Cook.
+Open-GPUI integration resolve the crates.io `wgpu 30.0.2` release. The Fret v1 revision pins the
+compiler, hostless runtime, atlas parser, and shared quad ABI used by Cook.
 [Dependency contract](adr/ADR-001-workspace-and-dependency-law.md)
-[Fret revision](https://github.com/Latias94/fret/commit/5fc52c1ca0cf17fbc6a1a7a0eebf327c96f40724)
+[Fret revision](https://github.com/fret-ui/fret/commit/364cc9d56b99ee1f994ab8652cbf97d5542233e4)
 
 The previous Fret revision uploaded instance data when preparing an unchanged nonempty draw
 list, so the host cached preparation. Fret now tracks the draw-list identity and revision, render
@@ -174,7 +180,7 @@ with an `Always` control and a panel-free capture. It projects the panel's logic
 the active `Camera3d`, casts the pointer ray back to the same panel transform, and dispatches one
 `Ray3D` action. Back-face and out-of-bounds rays are rejected. The desktop HUD records into final
 color and applies the presented window's safe-area insets as logical root padding.
-[GPU probe](../../tests/ordered_hierarchy.rs)
+[GPU probe](../../tests/integration/ordered_hierarchy.rs)
 
 ### Input and IME
 
@@ -201,7 +207,7 @@ commit probes on DX12 and Vulkan. Earlier Apple M4 Metal evidence comes from the
 A test at 2× scale checks the logical bounds of the marked text and the post-commit caret.
 Keyboard shortcuts and control characters stay out of the text field. Windows AltGr remains
 available for text entry. Surface invalidation withdraws both the IME intent and the Fret cursor hint.
-[Document tests](../../crates/nara_ui/src/document/tests.rs)
+[Document tests](../../crates/nara_ui/tests/integration/document.rs)
 
 Fret also exposes a password IME purpose. Nara's `WindowImeState` carries enablement and a
 candidate area, which are sufficient for the example's plain-text callsign field. Native

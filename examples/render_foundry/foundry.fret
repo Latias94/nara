@@ -1,123 +1,150 @@
 @fret(1)
 
 extern readonly mode: String
+
 extern readonly stats: String
+
 extern readonly toggles: String
 
 extern readonly exhibit: String
+
 extern readonly materials: String
+
 extern readonly feed: String
 
-style (.overlay) {
-    position: "absolute"
-    width: 100vw
-    height: 100vh
-    inset-start: 0px
-    inset-top: 0px
-    flex-direction: "column"
-    justify-content: "space-between"
-    align-items: "start"
-    padding-start: "safe-start+16"
-    padding-end: "safe-end+16"
-    padding-top: "safe-top+16"
-    padding-bottom: "safe-bottom+14"
+skin OverlaySkin {
+    w: 100vw
+    h: 100vh
+    inset_start: 0px
+    inset_top: 0px
+    distribute: .space_between
+    align: .start
     gap: 8px
-    pointer-filter: "ignore-self"
+    hit: .passthrough
 }
 
-style (.hud-card) {
-    padding: 12px
+skin HudCardSkin {
+    pad: 12px
     gap: 4px
-    flex-direction: "column"
     bg: #0c1622e6
-    border-width: 1
-    border-color: #356a85
-    radius: 8
-    pointer-filter: "ignore-tree"
+    border_width: 1px
+    border_color: #356a85
+    radius: 8px
+    hit: .none
 }
 
-style (.hud-title) { font-size: 15px; font-weight: 700; color: #7be6ff }
-style (.hud-line) { font-size: 12px; color: #d7eaf6 }
-style (.hud-sub) { font-size: 11px; color: #95b7cc }
+skin HudTitleSkin {
+    font_size: 15px
+    font_weight: 700
+    color: #7be6ff
+}
 
-style (.gallery-title) {
-    position: "absolute"
-    width: 350px
-    inset-start: 276px
-    inset-top: 40px
-    flex-direction: "column"
+skin HudLineSkin {
+    font_size: 12px
+    color: #d7eaf6
+}
+
+skin HudSubSkin {
+    font_size: 11px
+    color: #95b7cc
+}
+
+skin GalleryTitleSkin {
+    w: 350px
+    inset_start: 276px
+    inset_top: 40px
     gap: 3px
-    pointer-filter: "ignore-tree"
+    hit: .none
 }
 
-style (.gallery-wordmark) { font-size: 25px; font-weight: 700; color: #e6f3fc }
-style (.gallery-caption) { font-size: 12px; color: #b5ccd9 }
+skin GalleryWordmarkSkin {
+    font_size: 25px
+    font_weight: 700
+    color: #e6f3fc
+}
 
-style (.hint-bar) {
-    padding: 8px
-    padding-left: 12px
-    padding-right: 12px
+skin GalleryCaptionSkin {
+    font_size: 12px
+    color: #b5ccd9
+}
+
+skin HintBarSkin {
+    pad: 8px
+    pad_start: 12px
+    pad_end: 12px
     bg: #0c1622d9
-    border-width: 1
-    border-color: #2b4d63
-    radius: 6
-    pointer-filter: "ignore-tree"
+    border_width: 1px
+    border_color: #2b4d63
+    radius: 6px
+    hit: .none
 }
 
-style (.terminal) {
-    position: "absolute"
-    width: 100vw
-    height: 100vh
-    inset-start: 0px
-    inset-top: 0px
-    padding: 18px
+skin TerminalSkin {
+    w: 100vw
+    h: 100vh
+    inset_start: 0px
+    inset_top: 0px
+    pad: 18px
     gap: 7px
-    flex-direction: "column"
-    justify-content: "center"
+    distribute: .center
     bg: #08121cf2
-    border-width: 1
-    border-color: #49839a
-    radius: 5
+    border_width: 1px
+    border_color: #49839a
+    radius: 5px
 }
 
-style (.term-header) { font-size: 25px; font-weight: 700; color: #def2fb }
-style (.term-row) { font-size: 14px; color: #98b7cb }
-style (.term-accent) { font-size: 15px; font-weight: 700; color: #ffc77d }
+skin TermHeaderSkin {
+    font_size: 25px
+    font_weight: 700
+    color: #def2fb
+}
 
-template FoundryHud {
-    box {
-        class: "overlay"
-        box {
-            class: "hud-card"
-            text("NARA RENDER FOUNDRY") { class: "hud-title" }
-            text(mode) { class: "hud-line" }
-            text(stats) { class: "hud-line" }
-            text(toggles) { class: "hud-sub" }
+skin TermRowSkin {
+    font_size: 14px
+    color: #98b7cb
+}
+
+skin TermAccentSkin {
+    font_size: 15px
+    font_weight: 700
+    color: #ffc77d
+}
+
+export component FoundryHud() {
+    col(
+        skin: OverlaySkin,
+        pad_start: $view.safe_start + 16px,
+        pad_end: $view.safe_end + 16px,
+        pad_top: $view.safe_top + 16px,
+        pad_bottom: $view.safe_bottom + 14px,
+    ) {
+        col(skin: HudCardSkin) {
+            text("NARA RENDER FOUNDRY", skin: HudTitleSkin)
+            text(mode, skin: HudLineSkin)
+            text(stats, skin: HudLineSkin)
+            text(toggles, skin: HudSubSkin)
         }
-        box {
-            class: "hint-bar"
-            text {
-                class: "hud-sub"
-                value: "WASD/Q/E + RMB Fly   1-5 Shading   M MSAA4x   G GTAO   T EdgeScan   B Bloom   L Orbit Lights   F3 GPU Pass HUD"
-            }
+        row(skin: HintBarSkin) {
+            text(
+                "WASD/Q/E + RMB Fly   1-5 Shading   M MSAA4x   G GTAO   T EdgeScan   B Bloom   L Orbit Lights   F3 GPU Pass HUD",
+                skin: HudSubSkin,
+            )
         }
     }
 }
 
-template GalleryTitle {
-    box {
-        class: "gallery-title"
-        text("NEON FOUNDRY") { class: "gallery-wordmark" }
-        text(toggles) { class: "gallery-caption" }
+export component GalleryTitle() {
+    col(skin: GalleryTitleSkin) {
+        text("NEON FOUNDRY", skin: GalleryWordmarkSkin)
+        text(toggles, skin: GalleryCaptionSkin)
     }
 }
 
-template ReactorTelemetry {
-    box {
-        class: "terminal"
-        text("LIGHT & MATTER") { class: "term-header" }
-        text(exhibit) { class: "term-accent" }
-        text(materials) { class: "term-row" }
-        text(feed) { class: "term-row" }
+export component ReactorTelemetry() {
+    col(skin: TerminalSkin) {
+        text("LIGHT & MATTER", skin: TermHeaderSkin)
+        text(exhibit, skin: TermAccentSkin)
+        text(materials, skin: TermRowSkin)
+        text(feed, skin: TermRowSkin)
     }
 }

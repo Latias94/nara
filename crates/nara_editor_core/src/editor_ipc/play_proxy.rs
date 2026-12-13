@@ -209,7 +209,7 @@ impl PlayProxy {
         }
         static NEXT_EPOCH: AtomicU64 = AtomicU64::new(1);
         let wire_epoch = NEXT_EPOCH
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |next| {
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |next| {
                 next.checked_add(1)
             })
             .map_err(|_| {

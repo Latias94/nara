@@ -220,7 +220,7 @@ impl FileSaveBackend {
             && fault.path == path
             && fault
                 .remaining
-                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |count| {
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |count| {
                     count.checked_sub(1)
                 })
                 .is_ok()

@@ -33,7 +33,7 @@ impl GpuEpoch {
     pub(super) fn next() -> Result<Self, WgpuRenderError> {
         static LATEST: AtomicU64 = AtomicU64::new(0);
         LATEST
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
                 value.checked_add(1)
             })
             .ok()

@@ -342,7 +342,7 @@ fn two_dimensional_stack_reads_view_uniforms_and_runs_in_vector_order() {
         output.native_texture().unwrap(),
         extent,
     );
-    for row in pixels.chunks_exact(16) {
+    for row in pixels.as_chunks::<16>().0.iter() {
         for pixel in &row[8..] {
             assert!(
                 pixel[..3].iter().all(|&channel| channel.abs_diff(99) <= 1),

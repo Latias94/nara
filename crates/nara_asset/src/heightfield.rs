@@ -445,7 +445,7 @@ fn check_sample_count(expected: usize, actual: usize) -> Result<(), HeightfieldE
 
 fn next_revision() -> Result<u64, HeightfieldError> {
     NEXT_REVISION
-        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
+        .try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
         .map_err(|_| HeightfieldError::RevisionExhausted)
 }
 

@@ -21,7 +21,7 @@ fn local_checkout(root: &Path) {
 [package]
 name = "nara"
 edition = "2024"
-rust-version = "1.97.1"
+rust-version = "1.100.0"
 
 [patch.crates-io]
 winit = { path = "vendor/winit" }
@@ -41,7 +41,7 @@ fn starter_uses_the_checkout_winit_patch_and_a_code_first_manifest() {
 
     let cargo: toml::Value =
         toml::from_str(&fs::read_to_string(project.join("Cargo.toml")).unwrap()).unwrap();
-    assert_eq!(cargo["package"]["rust-version"].as_str(), Some("1.97.1"));
+    assert_eq!(cargo["package"]["rust-version"].as_str(), Some("1.100.0"));
     let dependency = &cargo["dependencies"]["nara"];
     let patches = &cargo["patch"]["crates-io"];
     assert_eq!(dependency["path"].as_str(), Some("../engine with spaces"));
@@ -197,7 +197,7 @@ fn starter_3d_uses_the_checkout_winit_patch_and_a_code_first_manifest() {
 
     let read = |path| fs::read_to_string(project.join(path)).unwrap();
     let cargo: toml::Value = toml::from_str(&read("Cargo.toml")).unwrap();
-    assert_eq!(cargo["package"]["rust-version"].as_str(), Some("1.97.1"));
+    assert_eq!(cargo["package"]["rust-version"].as_str(), Some("1.100.0"));
     assert_eq!(cargo["lib"]["name"].as_str(), Some("game_components"));
     let dependencies = cargo["dependencies"].as_table().unwrap();
     assert_eq!(dependencies.len(), 1);

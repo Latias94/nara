@@ -904,7 +904,7 @@ fn spatial_partition_preloads_limits_activation_and_unloads_with_hysteresis() {
         .iter()
         .flat_map(|instance| manager.entities(*instance).unwrap().values().copied())
         .collect();
-    for pair in entities.chunks_exact(2) {
+    for pair in entities.as_chunks::<2>().0.iter() {
         let root = world
             .get::<GlobalTransform3d>(pair[0])
             .unwrap()

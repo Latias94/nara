@@ -644,7 +644,7 @@ fn particle_allocations_on(gpu: &GpuContext) -> Vec<(String, u64, u64)> {
 
 fn cloud(pixels: &[u8]) -> (usize, f32) {
     let (mut count, mut sum_y) = (0, 0);
-    for (i, p) in pixels.chunks_exact(4).enumerate() {
+    for (i, p) in pixels.as_chunks::<4>().0.iter().enumerate() {
         if p[2] > 16 {
             count += 1;
             sum_y += i / WIDTH as usize;

@@ -76,6 +76,12 @@ fn desktop_default_plugins_render_camera_components_without_pass_setup() {
         assert!(passes.contains(&PassId("nara.bloom.extract")));
         assert_eq!(passes.contains(&PassId("nara.3d.taa")), taa);
         let pixels = runner.readback_target(&output, image.image()).unwrap();
-        assert!(pixels.chunks_exact(4).all(|pixel| pixel == color));
+        assert!(
+            pixels
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .all(|pixel| *pixel == color)
+        );
     }
 }

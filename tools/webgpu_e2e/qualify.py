@@ -15,7 +15,7 @@ import time
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parents[1]
 FIXTURES = HERE / "fixtures"
-TOOLCHAIN = "1.97.1"
+TOOLCHAIN = "1.100.0"
 CARGO = ["cargo", f"+{TOOLCHAIN}"]
 SCENARIOS = ("first_game", "multi_wasm", "waves_10b_10e", "wave11")
 

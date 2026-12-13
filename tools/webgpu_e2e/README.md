@@ -1,6 +1,6 @@
 # WebGPU browser qualification
 
-Run from a Nara checkout with Python 3.9+, Node 22+, Rust 1.97.1 with the
+Run from a Nara checkout with Python 3.9+, Node 22+, Rust 1.100.0 with the
 `wasm32-unknown-unknown` target, and the `wasm-bindgen` CLI version in `Cargo.lock`.
 Use Edge, Chrome, or Chromium with hardware WebGPU. The runner checks standard
 install locations and `PATH`. Set `--browser` or `NARA_WEBGPU_BROWSER` to choose

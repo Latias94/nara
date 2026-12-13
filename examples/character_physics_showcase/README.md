@@ -4,7 +4,7 @@ A procedural proving ground for Nara's 3D gameplay systems. The scene builds its
 markings, skinned cloth and audio loop at startup without loading an asset pack.
 
 ```powershell
-cargo +1.97.1 run --locked --example character_physics_showcase --no-default-features --features dev-3d
+cargo +1.100.0 run --locked --example character_physics_showcase --no-default-features --features dev-3d
 ```
 
 | Key | Action |
@@ -26,7 +26,7 @@ playback. The verification run always uses the mock mixer.
 
 ```powershell
 $env:WGPU_BACKEND = 'vulkan'
-cargo +1.97.1 run --locked --example character_physics_showcase --no-default-features --features dev-3d -- --verify
+cargo +1.100.0 run --locked --example character_physics_showcase --no-default-features --features dev-3d -- --verify
 ```
 
 Verification advances one fixed tick per frame. It checks FABRIK tracking and link lengths,

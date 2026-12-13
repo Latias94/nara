@@ -1372,7 +1372,7 @@ fn retry_jobs<'a, 'view>(
 
 fn next_presentation_id() -> Result<NonZeroU64, WgpuRenderError> {
     static NEXT: AtomicU64 = AtomicU64::new(1);
-    NEXT.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
+    NEXT.try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
         .ok()
         .and_then(NonZeroU64::new)
         .ok_or(WgpuRenderError::Capacity("render presentation IDs"))

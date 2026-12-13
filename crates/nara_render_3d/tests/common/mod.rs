@@ -94,8 +94,8 @@ impl ImageReadback {
             .get_mapped_range()
             .unwrap()
             .chunks_exact(self.row as usize)
-            .flat_map(|pixels| pixels[..size.width as usize * 4].chunks_exact(4))
-            .map(|pixel| pixel.try_into().unwrap())
+            .flat_map(|pixels| pixels[..size.width as usize * 4].as_chunks::<4>().0.iter())
+            .copied()
             .collect();
         self.buffer.unmap();
         pixels

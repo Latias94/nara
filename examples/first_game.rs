@@ -19,20 +19,7 @@ fn main() -> Result<(), Box<dyn Error>> {
 }
 
 pub(crate) fn configure(app: &mut App) -> Result<(), Box<dyn Error>> {
-    let hud = parse_blueprint(concat!(
-        include_str!("first_game.fret"),
-        r#"
-extern readonly hits: Int = "game.wall_hits"
-template GameHud {
-    Hud {}
-    text(f"Wall hits {hits}") {
-        position: "absolute"
-        inset-start: "safe-start+16"; inset-bottom: "safe-bottom+16"
-        class: "hint"; color: #e2f7ff
-    }
-}
-"#
-    ))?;
+    let hud = parse_blueprint(include_str!("first_game.fret"))?;
     let overlay = UiOverlay::new(UiDocument::new(hud, "GameHud")?);
     let id = overlay.id();
     let world = app.world_mut()?;
@@ -45,8 +32,10 @@ template GameHud {
     let extent = ImageExtent::new(2, 1);
     let image = ImageAsset::new(extent, ImageFormat::Rgba8, ImageColorSpace::Srgb, pixels)?;
     let texture = add_asset(world, image)?;
-    let sound = AudioClip::from_bytes(include_bytes!("assets/pickup.wav"))?;
-    let sound = add_asset(world, sound)?;
+    let sound = add_asset(
+        world,
+        AudioClip::from_bytes(include_bytes!("assets/pickup.wav"))?,
+    )?;
     let half = Vec2::new(0.5, 1.0);
     let frames = [Vec2::ZERO, Vec2::new(0.5, 0.0)]
         .map(|min| Frame::new(TextureRegion::new(min, half), Duration::from_millis(150)).unwrap());

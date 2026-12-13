@@ -144,7 +144,9 @@ impl Frame {
         self.0
             .as_chunks::<4>()
             .0
-            .chunks_exact(2 * VIEW_WIDTH)
+            .as_chunks::<{ 2 * VIEW_WIDTH }>()
+            .0
+            .iter()
             .skip(rows.start)
             .take(rows.len())
             .flat_map(move |row| &row[columns.clone()])

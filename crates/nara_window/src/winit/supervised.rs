@@ -365,4 +365,5 @@ fn disconnected(error: &io::Error) -> bool {
 }
 
 #[cfg(test)]
+#[path = "../../tests/unit/winit/supervised.rs"]
 mod tests;

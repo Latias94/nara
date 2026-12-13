@@ -39,6 +39,7 @@ const SAMPLE_COUNT: usize = 48;
 const UPDATE_INTERVAL: Duration = Duration::from_millis(125);
 
 #[cfg(test)]
+#[path = "../tests/unit/debug_hud.rs"]
 mod tests;
 
 /// Installs the in-game Fret developer overlays. Both start closed.

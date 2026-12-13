@@ -343,8 +343,10 @@ fn stock_effects_use_split_screen_viewports_for_taps_and_vignette() {
         .draw_with_world(&mut renderer, &world, &reference)
         .0;
     for (split_row, reference_row) in antialiased
-        .chunks_exact(18)
-        .zip(reference_fxaa.chunks_exact(9))
+        .as_chunks::<18>()
+        .0
+        .iter()
+        .zip(reference_fxaa.as_chunks::<9>().0.iter())
     {
         assert_eq!(&split_row[..9], reference_row);
     }
@@ -405,8 +407,10 @@ fn stock_effects_use_split_screen_viewports_for_taps_and_vignette() {
     assert_eq!(reference_vignette[3 * 9 + 4], [255; 4]);
     assert!(reference_vignette[0][0] < 255);
     for (split_row, reference_row) in vignetted
-        .chunks_exact(18)
-        .zip(reference_vignette.chunks_exact(9))
+        .as_chunks::<18>()
+        .0
+        .iter()
+        .zip(reference_vignette.as_chunks::<9>().0.iter())
     {
         assert_eq!(&split_row[..9], reference_row);
         assert_eq!(&split_row[9..], reference_row);
@@ -1731,7 +1735,7 @@ fn outline_reads_a_declared_mask_image_in_the_same_submission() {
         )
     };
     let mask_pixels = read_output(mask_output);
-    for row in mask_pixels.chunks_exact(17) {
+    for row in mask_pixels.as_chunks::<17>().0.iter() {
         assert_eq!(row[..8], [[0, 0, 0, 255]; 8]);
         assert_eq!(row[8..], [[255, 0, 0, 255]; 9]);
     }

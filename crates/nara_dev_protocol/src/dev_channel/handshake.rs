@@ -177,7 +177,7 @@ pub(super) fn read_token(mut input: impl Read) -> io::Result<[u8; TOKEN_BYTES]> 
         return Err(invalid_token());
     }
     let mut token = [0; TOKEN_BYTES];
-    for (byte, pair) in token.iter_mut().zip(line.chunks_exact(2)) {
+    for (byte, pair) in token.iter_mut().zip(line.as_chunks::<2>().0.iter()) {
         *byte = hex(pair[0]).ok_or_else(invalid_token)? << 4
             | hex(pair[1]).ok_or_else(invalid_token)?;
     }

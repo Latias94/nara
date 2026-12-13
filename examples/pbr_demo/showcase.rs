@@ -56,10 +56,22 @@ pub(super) fn studio_camera(
     faces[2].fill([0.38, 0.40, 0.44]);
     faces[3].fill([0.12, 0.10, 0.08]);
     // The camera sees the dark -Z face. Two softboxes on +Z shape the reflections.
-    for row in faces[4].chunks_exact_mut(SIDE).take(25).skip(8) {
+    for row in faces[4]
+        .as_chunks_mut::<SIDE>()
+        .0
+        .iter_mut()
+        .take(25)
+        .skip(8)
+    {
         row[7..25].fill([6.0, 5.1, 4.1]);
     }
-    for row in faces[4].chunks_exact_mut(SIDE).take(52).skip(20) {
+    for row in faces[4]
+        .as_chunks_mut::<SIDE>()
+        .0
+        .iter_mut()
+        .take(52)
+        .skip(20)
+    {
         row[42..54].fill([1.3, 2.6, 5.2]);
     }
     let camera = world
