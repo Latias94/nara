@@ -1,6 +1,6 @@
 //! Post-processing, HDR compositing, and stock effects.
 
-mod bloom;
+pub(super) mod bloom;
 mod custom;
 pub(super) mod effects;
 pub(super) mod pipeline;
@@ -58,6 +58,8 @@ pub const MOTION_VECTORS_DEMAND: &str = "nara.post_process.motion_vectors";
 /// world canvas is magnified and letterboxed only after the full effect chain.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PostProcessStage {
+    /// Runs at a view pipeline's opaque color boundary, before transparent compositing.
+    BeforeTransparent,
     /// Runs once after each selected view and its overlays, before the next view draws.
     /// Requires a view scope and reads attachments produced by that view.
     AfterView,
@@ -75,7 +77,7 @@ pub enum PostProcessStage {
 pub enum PostProcessViewScope {
     /// Applies to every camera at HDR stages. At `AfterToneMapping` it runs once over the
     /// composed destination, or within the camera chain when one camera fills the raster.
-    /// A target without views receives one invocation at stages other than `AfterView`.
+    /// A target without views receives one invocation at stages that support target scope.
     #[default]
     Target,
     /// Run once per matching view in frame order, ignoring absent and duplicate IDs.
@@ -192,6 +194,14 @@ pub trait PostProcessPass: Any {
             height: output.size.height,
         };
         self.plan_with_gpu(world, frame, extent, gpu)
+    }
+
+    /// Declares the ping-pong histories needed by an active invocation.
+    fn history_textures(
+        &self,
+        _view: &crate::ExtractedView,
+    ) -> Vec<(&'static str, PooledTextureDescriptor)> {
+        Vec::new()
     }
 
     /// Ages planning state before dependency discovery, even if the batch fails validation.

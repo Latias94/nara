@@ -10,15 +10,16 @@ use std::collections::HashMap;
 use bytemuck::{Pod, Zeroable};
 use nara_app::VirtualTime;
 use nara_asset::Handle;
-use nara_core::{Mat3, Mat4, Vec2, Vec3};
+use nara_core::{Aabb3d, Mat3, Mat4, Vec2, Vec3};
 use nara_ecs::{Entity, World, bevy_ecs::world::WorldId};
 use nara_render_3d::{RenderFeature3d, RenderFeature3dPrepare, RenderFeature3dView};
 use nara_render_core::{
     ExtractedView, RenderFramePacket, RenderImage2d, RenderTarget, gpu::WgpuRenderError,
 };
 use nara_render_data::world3d::{Gerstner, ocean_time, wave_speed};
-use nara_scene::WorldOriginOffset3d;
+use nara_scene::{WorldOriginOffset3d, WorldWind3d};
 
+use crate::gpu::{Surface, SurfaceFrustum};
 use crate::gpu::{SurfaceExtraction, finite, padded_mat3, rgb};
 use crate::interactors::{
     WorldInteractorSample, WorldInteractorSelection, select_layered_interactors,
@@ -112,7 +113,7 @@ const _: () = {
 struct WaterDraw {
     entity: Entity,
     foam: wgpu::TextureView,
-    foam_layer: u32,
+    foam_layer: Option<u32>,
     bindings: wgpu::BindGroup,
     index: wgpu::Buffer,
     count: u32,
@@ -141,6 +142,7 @@ pub struct WaterFeature3d {
     extraction: SurfaceExtraction<Water3d>,
     foam_pose_path: FoamPosePath,
     foam_poses: Vec<FoamPose>,
+    visible: HashMap<nara_render_core::RenderViewId, VisibleWater>,
     reflections: HashMap<Entity, (Handle<RenderImage2d>, PlanarReflection)>,
     elapsed: f64,
     interactors: Vec<WorldInteractorSample>,
@@ -153,23 +155,29 @@ pub struct WaterFeature3d {
     draws: Vec<WaterDraw>,
 }
 
+struct VisibleWater {
+    surfaces: Vec<usize>,
+    foam_layers: u32,
+}
+
 impl WaterFeature3d {
     /// Current prepared FFT displacement and normal/Jacobian views for an entity.
     /// Layers are ordered swell, mid waves, capillary. XYZ is water-local displacement or
     /// an upward local normal. Alpha is instantaneous whitecap coverage or the Jacobian.
     pub fn ocean_maps(&self, entity: Entity) -> Option<(&wgpu::TextureView, &wgpu::TextureView)> {
         let maps = self.gpu.as_ref()?.oceans.get(&entity)?;
-        maps.updated.then_some((&maps.displacement, &maps.normal))
+        maps.has_recorded_update()
+            .then_some((&maps.displacement, &maps.normal))
     }
 
-    /// Foam prepared for the active view, with one layer per visible water surface.
+    /// Foam history prepared for the active view, when admitted for this surface.
     /// Use during `prepare` or `record` to encode a copy into the same submission.
     /// Red is crest history and green is wake history.
     pub fn foam_history(&self, entity: Entity) -> Option<(&wgpu::TextureView, u32)> {
         self.draws
             .iter()
             .find(|draw| draw.entity == entity)
-            .map(|draw| (&draw.foam, draw.foam_layer))
+            .and_then(|draw| Some((&draw.foam, draw.foam_layer?)))
     }
 }
 
@@ -192,21 +200,35 @@ impl RenderFeature3d for WaterFeature3d {
     }
 
     fn is_active_for_view(&self, view: &ExtractedView) -> bool {
-        self.extraction
-            .view_layers
-            .get(&view.id)
-            .is_some_and(|mask| {
-                self.extraction.surfaces.iter().any(|surface| {
-                    let water = surface.component;
-                    mask.intersects(water.render_layers) && water.has_surface()
-                })
-            })
+        self.visible.contains_key(&view.id)
     }
 
-    fn finish_frame_extraction(&mut self, _submitted: bool) {
-        self.draws.clear();
+    fn declare_history(
+        &self,
+        view: &ExtractedView,
+        graph: &mut nara_render_core::gpu::ViewGraph<'_>,
+    ) {
+        if let Some(water) = self.visible.get(&view.id)
+            && water.foam_layers != 0
+        {
+            graph.history_textures(
+                [(foam::FOAM_LABEL, gpu::foam_descriptor(water.foam_layers))],
+                true,
+            );
+        }
+    }
+
+    fn finish_target(&mut self, frame: &RenderFramePacket, submitted: bool) {
         if let Some(gpu) = &mut self.gpu {
-            gpu.finish_frame();
+            gpu.finish_target(frame, submitted);
+        }
+    }
+
+    fn finish_frame_extraction(&mut self, submitted: bool) {
+        self.draws.clear();
+        self.lighting = None;
+        if let Some(gpu) = &mut self.gpu {
+            gpu.finish_frame(submitted);
         }
     }
 
@@ -232,13 +254,66 @@ impl RenderFeature3d for WaterFeature3d {
         if !self.extraction.surfaces.is_empty() {
             self.interactors.extend(world_interactor_samples(world));
         }
+        let wind = WorldWind3d::from_world(world);
+        self.visible.clear();
+        let mut foam_remaining = gpu::FOAM_LAYERS_PER_SUBMISSION;
+        for view in frames.iter().flat_map(|frame| frame.views()) {
+            let Some(mask) = self.extraction.view_layers.get(&view.id) else {
+                continue;
+            };
+            let frustum = SurfaceFrustum::new(view);
+            let mut surfaces = self
+                .extraction
+                .surfaces
+                .iter()
+                .enumerate()
+                .filter(|(_, surface)| {
+                    mask.intersects(surface.component.render_layers)
+                        && surface.component.has_surface()
+                        && frustum.as_ref().is_none_or(|frustum| {
+                            water_visible(frustum, surface, wind, !self.interactors.is_empty())
+                        })
+                })
+                .collect::<Vec<_>>();
+            // Nearer surfaces get history first. Entity ID breaks equal-distance ties.
+            let eye = view
+                .mapping_3d()
+                .and_then(|map| map.camera_world_position())
+                .unwrap_or(Vec3::ZERO);
+            surfaces.sort_by(|(_, a), (_, b)| {
+                let distance = |surface: &Surface<Water3d>| {
+                    if surface.component.infinite_ocean {
+                        return 0.0;
+                    }
+                    Vec3::from(surface.world_from_local.translation)
+                        .as_dvec3()
+                        .distance_squared(eye.as_dvec3())
+                };
+                distance(a)
+                    .total_cmp(&distance(b))
+                    .then_with(|| a.entity.cmp(&b.entity))
+            });
+            if !surfaces.is_empty() {
+                let foam_layers = surfaces
+                    .len()
+                    .min(gpu::FOAM_LAYERS_PER_VIEW.min(foam_remaining) as usize)
+                    as u32;
+                foam_remaining -= foam_layers;
+                self.visible.insert(
+                    view.id,
+                    VisibleWater {
+                        surfaces: surfaces.into_iter().map(|(index, _)| index).collect(),
+                        foam_layers,
+                    },
+                );
+            }
+        }
         if let Some(gpu) = &mut self.gpu {
             if self.world_id == Some(world.id()) {
-                gpu.retain_oceans(world, frames.first().copied());
+                gpu.begin_frame(world);
             } else {
                 gpu.bindings.clear();
                 gpu.oceans.clear();
-                gpu.recycled_ocean = None;
                 gpu.foam_frames.clear();
             }
         }
@@ -299,11 +374,13 @@ impl RenderFeature3d for WaterFeature3d {
         let seconds = (f64::from(view.temporal.time_seconds) % 2048.0) as f32;
         let delta = view.temporal.delta_seconds.clamp(0.0, 3_600.0);
         let packet = gpu.frame_packet();
-        for (surface, &foam_pose) in self.extraction.surfaces.iter().zip(&self.foam_poses) {
+        let Some(visible) = self.visible.get(&view.view.id) else {
+            return Ok(());
+        };
+        for &index in &visible.surfaces {
+            let surface = &self.extraction.surfaces[index];
+            let foam_pose = self.foam_poses[index];
             let water = surface.component;
-            if !mask.intersects(water.render_layers) || !water.has_surface() {
-                continue;
-            }
             let reflection = self
                 .reflections
                 .get(&surface.entity)
@@ -530,9 +607,19 @@ impl RenderFeature3d for WaterFeature3d {
         let state = self
             .gpu
             .get_or_insert_with(|| WaterGpu::new(gpu, &scene_lighting));
+        for draw in &mut self.pending {
+            if let Some(config) = draw.spectrum
+                && !state.admit_ocean(gpu, draw.entity, config)
+            {
+                // Preserve geometry and shading with the configured Gerstner waves.
+                draw.spectrum = None;
+                draw.uniform.control[0] = 0;
+                draw.foam.layers[2] = 0;
+            }
+        }
         let targets = state.foam_targets(
             gpu,
-            (view.view.id, mask),
+            (view.view.id, mask, visible.foam_layers),
             &mut self.pending,
             view.temporal.reset_geometry,
         )?;
@@ -575,12 +662,19 @@ impl RenderFeature3d for WaterFeature3d {
                 let maps = state.ocean(
                     gpu,
                     draw.entity,
-                    config,
+                    ocean::OceanUniform::new(config, draw.time),
                     (&source, (offset + layout.ocean) as u64),
                 );
                 (maps.displacement.clone(), maps.normal.clone())
             } else {
                 (state.flat_ocean.clone(), state.flat_ocean.clone())
+            };
+            let use_foam = targets.writable
+                && draw.foam.layers[0] < targets.current.texture().depth_or_array_layers();
+            let foam = if use_foam {
+                &targets.current
+            } else {
+                &state.flat_ocean
             };
             let textures = [
                 color.clone(),
@@ -588,13 +682,13 @@ impl RenderFeature3d for WaterFeature3d {
                 draw.reflection.unwrap_or_else(|| color.clone()),
                 displacement,
                 normal,
-                targets.current.clone(),
+                foam.clone(),
                 targets.previous.clone(),
             ];
             let residency = [
                 view.opaque_scene_color_residency,
                 view.opaque_depth_residency,
-                targets.writable.then_some(targets.current_residency),
+                use_foam.then_some(targets.current_residency),
                 targets.previous_residency,
             ];
             let binding = state
@@ -606,7 +700,7 @@ impl RenderFeature3d for WaterFeature3d {
                     WaterBindings::new(gpu.device(), state, &parameters, textures, residency)
                 });
             let wake_offset = (offset + layout.wakes) as u32;
-            if targets.writable {
+            if use_foam {
                 state.foam.update(
                     gpu,
                     &binding.foam,
@@ -620,8 +714,8 @@ impl RenderFeature3d for WaterFeature3d {
             state.bindings.push_back(binding);
             self.draws.push(WaterDraw {
                 entity: draw.entity,
-                foam: targets.current.clone(),
-                foam_layer: draw.foam.layers[0],
+                foam: foam.clone(),
+                foam_layer: use_foam.then_some(draw.uniform.control[1]),
                 bindings,
                 index,
                 count,
@@ -629,6 +723,9 @@ impl RenderFeature3d for WaterFeature3d {
                 ring_count: draw.uniform.control[3],
                 offsets: [offset as u32, wake_offset],
             });
+        }
+        if targets.writable {
+            gpu.mark_history_written(view.view.id, foam::FOAM_LABEL);
         }
         Ok(())
     }
@@ -716,4 +813,92 @@ fn view_normal_matrix(view: &RenderFeature3dView<'_>) -> Mat3 {
     let right = (clip_to_relative.project_point3(Vec3::X + Vec3::Z) - near).normalize_or(Vec3::X);
     let up = (clip_to_relative.project_point3(Vec3::Y + Vec3::Z) - near).normalize_or(Vec3::Y);
     Mat3::from_cols(right, up, right.cross(up)).transpose()
+}
+
+fn water_visible(
+    frustum: &SurfaceFrustum,
+    surface: &Surface<Water3d>,
+    wind: Option<WorldWind3d>,
+    wakes: bool,
+) -> bool {
+    let water = &surface.component;
+    if water.infinite_ocean {
+        return true;
+    }
+    let amplitude = Gerstner::new(water, 0.0).amplitude;
+    let fft = match water.wave_model {
+        WaterWaveModel::Gerstner => 0.0,
+        WaterWaveModel::FftSpectrum(config) => {
+            let config = wind.filter(|_| water.use_world_wind).map_or_else(
+                || config.sanitized(),
+                |wind| config.with_world_wind(wind, surface.local_from_world),
+            );
+            // Leave room for outward rounding when the displacement is stored in RGBA16F.
+            ocean::displacement_limit(config).mul_add(1.001, 0.000_001)
+                * nara_render_data::world3d::CASCADE_COUNT as f32
+        }
+    };
+    let half = Vec3::new(water.size.x * 0.5, 0.0, water.size.y * 0.5)
+        + Vec3::new(
+            (amplitude * 0.5).max(fft),
+            amplitude.max(fft),
+            (amplitude * 0.5).max(fft),
+        );
+    // Kelvin wake amplitude is bounded by 0.3 * 4 per interactor in world units.
+    let wake_margin = if wakes {
+        1.2 * crate::interactors::MAX_WORLD_INTERACTORS as f32
+    } else {
+        0.0
+    };
+    Aabb3d::new(-half, half)
+        .is_none_or(|bounds| frustum.intersects(bounds, surface.world_from_local, wake_margin))
+}
+
+#[cfg(test)]
+mod culling_tests {
+    use nara_core::{Affine3A, Color};
+    use nara_render_3d::Projection3d;
+    use nara_render_core::{RenderViewId, ViewLoadOp, ViewportRect};
+
+    use super::*;
+
+    #[test]
+    fn finite_water_culling_includes_wave_displacement_and_keeps_infinite_oceans() {
+        let viewport = ViewportRect::new(0, 0, 64, 64).unwrap();
+        let view = ExtractedView {
+            id: RenderViewId::try_acquire().unwrap(),
+            camera_entity: Entity::PLACEHOLDER,
+            target: RenderTarget::PrimaryWindow,
+            viewport,
+            mapping: Projection3d::Orthographic {
+                viewport_height: 2.0,
+                near: 0.1,
+                far: 40.0,
+            }
+            .view_mapping(Mat4::IDENTITY, viewport)
+            .unwrap()
+            .into(),
+            order: 0,
+            load: ViewLoadOp::Clear(Color::BLACK),
+        };
+        let frustum = SurfaceFrustum::new(&view).unwrap();
+        let transform = Affine3A::from_translation(Vec3::new(2.2, 0.0, -5.0));
+        let mut surface = Surface {
+            entity: Entity::PLACEHOLDER,
+            component: Water3d {
+                size: Vec2::splat(2.0),
+                wave_amplitude: 0.0,
+                ..Default::default()
+            },
+            world_from_local: transform,
+            local_from_world: transform.inverse(),
+        };
+        assert!(!water_visible(&frustum, &surface, None, false));
+        surface.component.wave_amplitude = 1.0;
+        assert!(water_visible(&frustum, &surface, None, false));
+        surface.world_from_local = Affine3A::from_translation(Vec3::X * 1_000.0);
+        assert!(!water_visible(&frustum, &surface, None, false));
+        surface.component.infinite_ocean = true;
+        assert!(water_visible(&frustum, &surface, None, false));
+    }
 }

@@ -1,4 +1,4 @@
-use nara_render_core::gpu::{GpuAllocation, GpuAllocationId};
+use nara_render_core::gpu::{GpuAllocation, GpuAllocationId, GpuByteBudget, GpuByteReservation};
 use std::{
     collections::{HashMap, hash_map::Entry},
     sync::Arc,
@@ -12,8 +12,8 @@ use bytemuck::{Pod, Zeroable};
 use nara_asset::{
     BlendMode, Handle,
     image::{
-        AddressMode, FilterMode, ImageAsset, ImageContentHash, ImageFormat, MipmapFilterMode,
-        SamplerDescriptor,
+        AddressMode, FilterMode, ImageAsset, ImageColorSpace, ImageContentHash, ImageFormat,
+        MipmapFilterMode, SamplerDescriptor,
     },
     model::{
         AlphaMode, Material3dDescriptor, ShadingModel3d, TextureBinding3d, TextureUvSet,
@@ -47,6 +47,7 @@ const SCALAR_MAPS: [(usize, u32); 10] = [
 ];
 const SCALAR_COUNT: usize = SCALAR_MAPS.len();
 const SCALAR_ATLAS_BINDING: u32 = 10;
+const SCALAR_ATLAS_BYTES: u64 = 192 * 1024 * 1024;
 
 pub(super) fn stock_texture_binding(tier: MaterialLayoutTier, binding: u32) -> bool {
     binding < 2 * tier.material_texture_slots() as u32
@@ -78,9 +79,12 @@ struct ScalarSource {
 }
 
 impl ScalarSource {
-    fn sources(slots: &[SampledSlot; MATERIAL_MAPS]) -> [Self; SCALAR_COUNT] {
-        let mut first_texel = 0;
-        SCALAR_MAPS.map(|(index, _)| {
+    fn sources(
+        slots: &[SampledSlot; MATERIAL_MAPS],
+        layout: &ScalarLayout,
+    ) -> [Self; SCALAR_COUNT] {
+        std::array::from_fn(|map| {
+            let (index, channel) = SCALAR_MAPS[map];
             let slot = &slots[index];
             let (width, height, mip_count) = slot.image.as_ref().map_or((1, 1, 0), |image| {
                 let extent = image.extent();
@@ -92,7 +96,12 @@ impl ScalarSource {
                 AddressMode::Repeat => 1,
                 AddressMode::MirrorRepeat => 2,
             };
-            let source = Self {
+            let (first_texel, packing) = layout.groups[map].map_or((0, 0), |group| {
+                let group = &layout.pages[group];
+                let component = (group.channels & ((1 << channel) - 1)).count_ones();
+                (group.first_word as u32, group.packing() | (component << 4))
+            });
+            Self {
                 width,
                 height,
                 mip_count,
@@ -105,18 +114,122 @@ impl ScalarSource {
                         MipmapFilterMode::Nearest => 0,
                         MipmapFilterMode::Linear => 1,
                         MipmapFilterMode::BaseOnly => 2,
-                    } << 2),
+                    } << 2)
+                    | packing,
                 anisotropy: u32::from(sampler.effective_anisotropy_clamp().get()),
-            };
-            first_texel = source.mips().fold(first_texel, |total, [w, h]| {
-                total.saturating_add(w.saturating_mul(h))
-            });
-            source
+            }
         })
     }
+}
 
-    fn mips(self) -> impl Iterator<Item = [u32; 2]> {
-        (0..self.mip_count).map(move |level| mip_extent([self.width, self.height], level))
+/// Sources with identical pixels share one range, even when samplers or UV transforms differ.
+struct ScalarPage {
+    image: ImageContentHash,
+    slot: usize,
+    extent: [u32; 2],
+    mip_count: u32,
+    channels: u32,
+    wide: bool,
+    first_word: u64,
+}
+
+impl ScalarPage {
+    fn words_per_pixel(&self) -> u32 {
+        self.channels
+            .count_ones()
+            .div_ceil(if self.wide { 2 } else { 4 })
+    }
+
+    fn pixels_per_word(&self) -> u32 {
+        let lanes = if self.wide { 2 } else { 4 };
+        lanes / self.channels.count_ones().next_power_of_two().min(lanes)
+    }
+
+    fn packing(&self) -> u32 {
+        (u32::from(self.wide) << 6) | (self.pixels_per_word() << 7) | (self.words_per_pixel() << 10)
+    }
+
+    fn mips(&self) -> impl Iterator<Item = [u32; 2]> + '_ {
+        (0..self.mip_count).map(|level| mip_extent(self.extent, level))
+    }
+
+    fn row_words(&self, width: u32) -> u32 {
+        width.div_ceil(self.pixels_per_word()) * self.words_per_pixel()
+    }
+}
+
+struct ScalarLayout {
+    groups: [Option<usize>; SCALAR_COUNT],
+    pages: Vec<ScalarPage>,
+    words: u64,
+}
+
+impl ScalarLayout {
+    fn new(slots: &[SampledSlot; MATERIAL_MAPS]) -> Self {
+        let mut pages: Vec<ScalarPage> = Vec::new();
+        let groups = SCALAR_MAPS.map(|(slot, channel)| {
+            let image = slots[slot].image.as_ref()?;
+            let hash = image.content_hash();
+            let index = pages
+                .iter()
+                .position(|page| page.image == hash)
+                .unwrap_or_else(|| {
+                    let extent = image.extent();
+                    pages.push(ScalarPage {
+                        image: hash,
+                        slot,
+                        extent: [extent.width, extent.height],
+                        mip_count: image.mip_level_count(),
+                        channels: 0,
+                        // BC interpolation and the hardware sRGB conversion need more than eight bits.
+                        wide: image.format() != ImageFormat::Rgba8
+                            || image.color_space() != ImageColorSpace::Linear,
+                        first_word: 0,
+                    });
+                    pages.len() - 1
+                });
+            pages[index].channels |= 1 << channel;
+            Some(index)
+        });
+        let mut words = 0;
+        for page in &mut pages {
+            page.first_word = words;
+            words += page
+                .mips()
+                .map(|[w, h]| u64::from(page.row_words(w)) * u64::from(h))
+                .sum::<u64>();
+        }
+        Self {
+            groups,
+            pages,
+            words,
+        }
+    }
+
+    fn allocation(&self, limits: &wgpu::Limits) -> Result<(wgpu::Extent3d, u64), WgpuRenderError> {
+        let limit = u64::from(limits.max_texture_dimension_2d);
+        // Two layers also keep the resource an array on OpenGL.
+        let layers = self.words.div_ceil(limit * limit).max(2);
+        let page = self.words.div_ceil(layers);
+        let width = page.isqrt().max(1);
+        let height = page.div_ceil(width).max(1);
+        let (width, height) = if height > limit {
+            (limit, page.div_ceil(limit))
+        } else {
+            (width, height)
+        };
+        let words = width * height * layers;
+        if words > u64::from(u32::MAX) || layers > u64::from(limits.max_texture_array_layers) {
+            return Err(WgpuRenderError::Capacity("3D packed scalar textures"));
+        }
+        Ok((
+            wgpu::Extent3d {
+                width: width as u32,
+                height: height as u32,
+                depth_or_array_layers: layers as u32,
+            },
+            words * 4,
+        ))
     }
 }
 const MATERIAL_UNLIT: u32 = 1 << 0;
@@ -285,7 +398,7 @@ impl MaterialImages {
                 material.height_scale,
                 material.subsurface_radius,
             ],
-            layer_sources: ScalarSource::sources(&self.slots),
+            layer_sources: ScalarSource::sources(&self.slots, &ScalarLayout::new(&self.slots)),
             uv_transform: std::array::from_fn(|index| {
                 let transform = self.slots[index].transform;
                 let (sin, cos) = transform.rotation.sin_cos();
@@ -318,7 +431,17 @@ pub(super) struct ImageBindings {
     storage: HashMap<blake3::Hash, (wgpu::Buffer, u64)>,
     packer: Option<ScalarPacker>,
     packed: HashMap<ScalarImages, PackedScalars>,
-    pending: HashMap<(ScalarImages, TargetEncoder), PackedScalars>,
+    pending: HashMap<ScalarImages, (TargetEncoder, PackedScalars)>,
+    scalar_budget: GpuByteBudget,
+}
+
+/// GPU backing bytes for FullPbr scalar atlases. `reserved_bytes` includes in-flight replacements.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ScalarAtlasStats {
+    pub limit_bytes: u64,
+    pub reserved_bytes: u64,
+    pub resident_atlases: usize,
+    pub pending_atlases: usize,
 }
 
 #[derive(PartialEq, Eq, Hash)]
@@ -345,6 +468,7 @@ impl ImageBindings {
             packer: None,
             packed: HashMap::new(),
             pending: HashMap::new(),
+            scalar_budget: GpuByteBudget::new(SCALAR_ATLAS_BYTES),
         }
     }
 
@@ -377,8 +501,8 @@ impl ImageBindings {
 
     pub(super) fn finish_target(&mut self, packet: &RenderFramePacket, submitted: bool) {
         let owner = target_encoder(packet);
-        self.pending.retain(|&(images, target), entry| {
-            if target != owner {
+        self.pending.retain(|&images, (target, entry)| {
+            if *target != owner {
                 return true;
             }
             if submitted {
@@ -387,6 +511,49 @@ impl ImageBindings {
             false
         });
         self.prune_packed_groups();
+    }
+
+    pub(super) fn scalar_stats(&self) -> ScalarAtlasStats {
+        ScalarAtlasStats {
+            limit_bytes: self.scalar_budget.limit(),
+            reserved_bytes: self.scalar_budget.used(),
+            resident_atlases: self.packed.len(),
+            pending_atlases: self.pending.len(),
+        }
+    }
+
+    fn reserve_scalar_bytes(
+        &mut self,
+        bytes: u64,
+        frame: u64,
+    ) -> Result<GpuByteReservation, WgpuRenderError> {
+        if bytes <= self.scalar_budget.limit() {
+            loop {
+                if let Some(reservation) = self.scalar_budget.reserve(bytes) {
+                    return Ok(reservation);
+                }
+                let victim = self
+                    .packed
+                    .iter()
+                    .filter(|(_, entry)| entry.used < frame)
+                    .min_by_key(|(images, entry)| {
+                        (
+                            entry.used,
+                            images.map(|hash| hash.map(ImageContentHash::as_bytes)),
+                        )
+                    })
+                    .map(|(&key, _)| key);
+                let Some(victim) = victim else { break };
+                self.packed.remove(&victim);
+                self.prune_packed_groups();
+            }
+        }
+        Err(WgpuRenderError::ByteBudget {
+            resource: "FullPbr scalar atlases",
+            requested: bytes,
+            used: self.scalar_budget.used(),
+            limit: self.scalar_budget.limit(),
+        })
     }
 
     fn prune_packed_groups(&mut self) {
@@ -458,33 +625,35 @@ impl ImageBindings {
                     .map(ImageAsset::content_hash)
             });
             let owner = target_encoder(context.frame);
-            let entry = if let Some(entry) = self.packed.get_mut(&hashes) {
-                entry
+            let entry = if self.packed.contains_key(&hashes) {
+                self.packed.get_mut(&hashes).expect("resident scalar atlas")
             } else {
-                match self.pending.entry((hashes, owner)) {
-                    Entry::Occupied(entry) => entry.into_mut(),
-                    Entry::Vacant(entry) => {
-                        for ((slot, _), hash) in SCALAR_MAPS.into_iter().zip(hashes) {
-                            if hash.is_some() {
-                                Self::cache_view(
-                                    &mut self.views,
-                                    context,
-                                    hash,
-                                    images.slots[slot].image.as_ref(),
-                                )?;
-                            }
-                        }
-                        let source_views =
-                            hashes.map(|hash| hash.and_then(|hash| self.views.get(&Some(hash))));
-                        let atlas = self
-                            .packer
-                            .get_or_insert_with(|| ScalarPacker::new(context.device))
-                            .pack(context, source_views, ScalarSource::sources(&images.slots))?;
-                        entry.insert(atlas)
+                if !self.pending.contains_key(&hashes) {
+                    let layout = ScalarLayout::new(&images.slots);
+                    let (size, bytes) = layout.allocation(&context.device.limits())?;
+                    let reservation = self.reserve_scalar_bytes(bytes, frame)?;
+                    for page in &layout.pages {
+                        Self::cache_view(
+                            &mut self.views,
+                            context,
+                            Some(page.image),
+                            images.slots[page.slot].image.as_ref(),
+                        )?;
                     }
+                    let atlas = self
+                        .packer
+                        .get_or_insert_with(|| ScalarPacker::new(context.device))
+                        .pack(context, &self.views, layout, size, reservation)?;
+                    self.pending.insert(hashes, (owner, atlas));
                 }
+                &mut self
+                    .pending
+                    .get_mut(&hashes)
+                    .expect("staged scalar atlas")
+                    .1
             };
             entry.used = frame;
+            context.retain_for_submission(entry.reservation.clone());
             Some(entry)
         } else {
             None
@@ -609,6 +778,7 @@ struct PackedScalars {
     view: wgpu::TextureView,
     residency: Arc<GpuAllocation>,
     used: u64,
+    reservation: GpuByteReservation,
 }
 
 struct ScalarPacker {
@@ -617,7 +787,7 @@ struct ScalarPacker {
 }
 
 impl ScalarPacker {
-    const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::R32Float;
+    const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::R32Uint;
 
     fn new(device: &wgpu::Device) -> Self {
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -678,39 +848,50 @@ impl ScalarPacker {
     fn pack(
         &self,
         context: &mut RenderPassContext<'_>,
-        views: [Option<&wgpu::TextureView>; SCALAR_COUNT],
-        sources: [ScalarSource; SCALAR_COUNT],
+        views: &HashMap<Option<ImageContentHash>, wgpu::TextureView>,
+        layout: ScalarLayout,
+        size: wgpu::Extent3d,
+        reservation: GpuByteReservation,
     ) -> Result<PackedScalars, WgpuRenderError> {
-        // Linear texel ranges share pages, even when their sources have opposite aspect ratios.
-        let count: u64 = sources
-            .iter()
-            .flat_map(|source| source.mips())
-            .map(|[w, h]| u64::from(w) * u64::from(h))
-            .sum();
-        let limit = u64::from(context.device.limits().max_texture_dimension_2d);
-        if count > u64::from(u32::MAX)
-            || count.div_ceil(limit * limit)
-                > u64::from(context.device.limits().max_texture_array_layers)
-        {
-            return Err(WgpuRenderError::Capacity("3D packed scalar textures"));
+        const PARAM_BYTES: u64 = 32;
+        let alignment =
+            u64::from(context.device.limits().min_uniform_buffer_offset_alignment).max(1);
+        let stride = PARAM_BYTES.div_ceil(alignment) * alignment;
+        let mut dispatches = Vec::new();
+        let mut bytes = Vec::new();
+        for page in &layout.pages {
+            let mut offset = page.first_word as u32;
+            let channels = (0..4)
+                .filter(|&channel| page.channels & (1 << channel) != 0)
+                .enumerate()
+                .map(|(lane, channel)| channel << (2 * lane))
+                .sum::<u32>();
+            for (mip, [width, height]) in page.mips().enumerate() {
+                let row_words = page.row_words(width);
+                let parameters = [
+                    offset,
+                    mip as u32,
+                    width,
+                    height,
+                    row_words,
+                    channels,
+                    page.packing(),
+                    0,
+                ];
+                bytes.extend_from_slice(bytemuck::bytes_of(&parameters));
+                bytes.resize(bytes.len() + (stride - PARAM_BYTES) as usize, 0);
+                dispatches.push((&views[&Some(page.image)], [row_words, height]));
+                offset += row_words * height;
+            }
         }
-        // Two pages also keep the view an array on OpenGL. Padding is under one row per page.
-        let pages = count.div_ceil(limit * limit).max(2);
-        let page_texels = count.div_ceil(pages);
-        let width = page_texels.isqrt().max(1);
-        let height = page_texels.div_ceil(width).max(1);
-        let (width, height) = if height > limit {
-            (limit, page_texels.div_ceil(limit))
-        } else {
-            (width, height)
-        };
+        let parameters = (!bytes.is_empty())
+            .then(|| {
+                context.upload_buffer("nara_pbr_pack_layer", wgpu::BufferUsages::UNIFORM, &bytes)
+            })
+            .transpose()?;
         let texture = context.create_texture(&wgpu::TextureDescriptor {
             label: Some("nara_pbr_scalar_layers"),
-            size: wgpu::Extent3d {
-                width: width as u32,
-                height: height as u32,
-                depth_or_array_layers: pages as u32,
-            },
+            size,
             mip_level_count: 1,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
@@ -722,20 +903,8 @@ impl ScalarPacker {
             dimension: Some(wgpu::TextureViewDimension::D2Array),
             ..Default::default()
         });
-        for ((source, image), channel) in sources
-            .into_iter()
-            .zip(views)
-            .zip(SCALAR_MAPS.map(|(_, channel)| channel))
-        {
-            let Some(image) = image else { continue };
-            let mut offset = source.first_texel;
-            for (mip, [width, height]) in source.mips().enumerate() {
-                let parameters = context.upload_buffer(
-                    "nara_pbr_pack_layer",
-                    wgpu::BufferUsages::UNIFORM,
-                    bytemuck::cast_slice(&[offset, mip as u32, channel, width, height, 0, 0, 0]),
-                )?;
-                offset += width * height;
+        if let Some(parameters) = &parameters {
+            for (index, (image, extent)) in dispatches.into_iter().enumerate() {
                 let bindings = bind_group(
                     context.device,
                     "nara_pbr_pack_layer",
@@ -743,7 +912,14 @@ impl ScalarPacker {
                     &[
                         texture_binding(0, image),
                         texture_binding(1, &view),
-                        binding(2, parameters.as_entire_binding()),
+                        binding(
+                            2,
+                            wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                                buffer: parameters,
+                                offset: index as u64 * stride,
+                                size: wgpu::BufferSize::new(PARAM_BYTES),
+                            }),
+                        ),
                     ],
                 );
                 dispatch_compute(
@@ -752,7 +928,7 @@ impl ScalarPacker {
                     &self.pipeline,
                     &bindings,
                     crate::shader::builtin::dispatch::dispatch_workgroups_2d(
-                        [width, height],
+                        extent,
                         crate::shader::builtin::PBR_PACK_LAYER_PACK_WORKGROUP_SIZE,
                     ),
                 );
@@ -762,6 +938,7 @@ impl ScalarPacker {
             view,
             used: 0,
             residency: Arc::new(GpuAllocation::default()),
+            reservation,
         })
     }
 }

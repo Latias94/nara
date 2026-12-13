@@ -48,7 +48,6 @@ impl DeviceData {
             || record.before_transparent
             || record.transparent
             || record.after_transparent;
-        let wants_scene_color = record.batches.uses_scene_color || record.feature_needs_scene_color;
         let load = match record.view.load {
             ViewLoadOp::ClearViewport(_) => {
                 if record.seed_prior {
@@ -61,9 +60,7 @@ impl DeviceData {
         };
         let mut attachments = ColorAttachments::new(
             graph,
-            record.samples == MsaaSamples::X4
-                && (!later_color || wants_scene_color)
-                && !record.decals,
+            graph.has_write(texture::RESOLVE_COLOR),
             load,
             record.after_opaque,
         )?;
@@ -158,19 +155,28 @@ impl DeviceData {
             record.view,
             feature_base.active_cascades.is_some(),
         )
-        .then(|| self.lightmaps.view(context, true).clone());
+        .then(|| {
+            let (atlas, id) = self.lightmaps.view(context, true);
+            (atlas.clone(), id)
+        });
         let feature_view = if record.after_opaque {
             let mut view =
                 feature_base.build(attachments.color.format, None, None, feature_shadow_map);
             view.light_cookies = cookie_atlas
                 .as_ref()
-                .map(|atlas| record.data.feature_light_cookies(record.view.id, atlas))
+                .map(|(atlas, id)| {
+                    record
+                        .data
+                        .feature_light_cookies(record.view.id, (atlas, *id))
+                })
                 .transpose()?;
             if feature_shadow_map.is_some() {
                 view.shadow_cascades_residency = graph.read(texture::CSM)?.allocation_id;
             }
             if record.gtao {
-                view.ambient_visibility = Some(graph.read(texture::GTAO)?.target.view);
+                let ao = graph.read(texture::GTAO)?;
+                view.ambient_visibility = Some(ao.target.view);
+                view.ambient_visibility_residency = ao.allocation_id;
             }
             Some(view)
         } else {
@@ -232,7 +238,7 @@ impl DeviceData {
             ibl,
             probes,
             shadows: maps.map(wgpu::TextureView::clone),
-            lightmaps: self.lightmaps.view(context, lit).clone(),
+            lightmaps: self.lightmaps.view(context, lit).0.clone(),
             ambient_visibility,
             cloud_shadow,
         })
@@ -252,8 +258,7 @@ impl DeviceData {
             ))?;
         let later_after_scene_color_opaque =
             record.before_transparent || record.transparent || record.after_transparent;
-        let resolves = record.samples == MsaaSamples::X4
-            && (!later_after_scene_color_opaque || record.feature_needs_scene_color);
+        let resolves = graph.has_write(texture::RESOLVE_COLOR);
         let mut attachments = ColorAttachments::new(graph, resolves, wgpu::LoadOp::Load, true)?;
         attachments.preserve_color = later_after_scene_color_opaque;
         let scene_color = (Some(graph.read(texture::OPAQUE_COLOR)?.target.view), None);
@@ -574,6 +579,10 @@ pub(super) fn record_feature_stage(
     view.opaque_scene_color_residency = color.and_then(|texture| texture.allocation_id);
     view.opaque_depth_residency = depth.and_then(|texture| texture.allocation_id);
     view.shadow_cascades_residency = shadow.and_then(|texture| texture.allocation_id);
+    if let Some(ao) = snapshot(texture::GTAO) {
+        view.ambient_visibility = Some(ao.target.view);
+        view.ambient_visibility_residency = ao.allocation_id;
+    }
     view.scene_lighting_group = stage.scene_lighting.map(|(_, group)| group);
     view.light_cookies = stage.light_cookies;
     prepare_features(

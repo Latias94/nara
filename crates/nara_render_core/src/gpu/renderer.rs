@@ -7,6 +7,15 @@ use std::{
     },
 };
 
+/// Availability of a GPU duration for one budget sample.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum GpuTimingState {
+    NotCompiled,
+    Unsupported,
+    Pending,
+    Collected,
+}
+
 use nara_asset::{Handle, RuntimeAssetSource};
 use nara_ecs::World;
 use nara_window::WindowId;
@@ -425,7 +434,7 @@ impl Renderer {
         &self,
         snapshot: &mut nara_app::profiling::RuntimeBudgetSnapshot,
         report: &RenderReport,
-    ) {
+    ) -> GpuTimingState {
         snapshot.gpu_created_buffers = report.work.created_buffer_calls;
         snapshot.gpu_created_textures = report.work.created_texture_calls;
         let (idle_bytes, active) = self.resources.texture_residency();
@@ -433,11 +442,21 @@ impl Renderer {
         snapshot.gpu_active_textures = active as u64;
         snapshot.gpu_frame_ms = None;
         #[cfg(feature = "gpu-timestamps")]
-        if let Some((frame, _)) = self.gpu_timings_for_submission(report.ticket.ticket())
-            && frame.frame_index == snapshot.frame_index
         {
-            snapshot.gpu_frame_ms = Some(frame.duration.as_secs_f64() * 1_000.0);
+            let Some(profiler) = &self.timing else {
+                return GpuTimingState::Unsupported;
+            };
+            if let Some((frame, _)) = profiler.for_submission(report.ticket.ticket())
+                && frame.frame_index == snapshot.frame_index
+            {
+                snapshot.gpu_frame_ms = Some(frame.duration.as_secs_f64() * 1_000.0);
+                GpuTimingState::Collected
+            } else {
+                GpuTimingState::Pending
+            }
         }
+        #[cfg(not(feature = "gpu-timestamps"))]
+        GpuTimingState::NotCompiled
     }
 
     fn discard_caches(&mut self) {
@@ -943,6 +962,12 @@ impl Renderer {
                 plans.push(plan);
             }
             self.resources.textures.check_available(leases.count)?;
+            self.resources.plan_history(
+                context,
+                plans
+                    .iter()
+                    .flat_map(|plan| &plan.frame.declaration.history),
+            )?;
             Ok(plans)
         })();
         let plans = match plans {
@@ -1058,6 +1083,7 @@ impl Renderer {
                     isolate_targets.then(|| self.resources.view_frame_context_3d.clone());
                 let mut target_encoder = isolate_targets
                     .then(|| context.device().create_command_encoder(&Default::default()));
+                let retained_checkpoint = self.resources.retained().len();
                 #[cfg(feature = "gpu-timestamps")]
                 let prior_scopes = recording
                     .timing
@@ -1084,10 +1110,12 @@ impl Renderer {
                 let (world_instances, draw_calls) = match result {
                     Ok(recorded) => recorded,
                     Err(WgpuRenderError::TargetsBusy) if isolate_targets => {
+                        drop(target_encoder.take());
+                        self.resources.retained().truncate(retained_checkpoint);
                         if let Some(prior) = prior_metadata {
                             self.resources.view_frame_context_3d = prior;
                         }
-                        self.resources.discard_view_history(frame.packet().views());
+                        self.resources.discard_target_history(frame.packet());
                         self.passes.finish_unpresented_target(frame.packet(), false);
                         #[cfg(feature = "gpu-timestamps")]
                         {
@@ -1151,7 +1179,7 @@ impl Renderer {
                 }
                 return Err(error);
             }
-            let mut retained = Vec::new();
+            let mut retained = std::mem::take(self.resources.retained());
             if !images.is_empty() {
                 retained.push(Box::new(images.clone()) as Box<dyn Send + Sync>);
             }

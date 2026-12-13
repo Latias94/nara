@@ -14,9 +14,9 @@ use nara_core::{Color, Quat, Vec2, Vec3};
 use nara_ecs::{Entity, World};
 use nara_render_3d::{
     AmbientLight, AtmosphericSky3d, Camera3d, DayNightCycle3d, DayNightMoonLight, DayNightSunLight,
-    DirectionalLight, EnvironmentMap, Gpu3dPass, LightCookie3d, Mesh3d, NotShadowCaster,
-    PointLight, Projection3d, ReflectionProbe3d, Render3dCorePlugin, ShadowConfig3d, Skybox,
-    SpotLight, StandardMaterial, geometry,
+    DirectionalLight, EnvironmentMap, Fog3d, FogMode3d, Gpu3dPass, LightCookie3d, Mesh3d,
+    NotShadowCaster, PointLight, Projection3d, ReflectionProbe3d, Render3dCorePlugin,
+    ShadowConfig3d, Skybox, SpotLight, StandardMaterial, geometry,
 };
 use nara_render_core::{
     Extent2d, ExtractedView, ExtractedViews, MAX_VIEWS_PER_TARGET, PostProcessMode,
@@ -285,6 +285,72 @@ fn homogeneous_fog() -> VolumetricFog3d {
         sky_coupling: 0.0,
         ..Default::default()
     }
+}
+
+#[test]
+#[ignore = "requires a native Vulkan adapter"]
+fn water_refraction_preserves_the_fogged_background_at_unit_transmittance() {
+    let mut world = World::new();
+    let camera = world
+        .spawn((
+            Camera3d::default(),
+            Fog3d {
+                color: Color::rgb(0.12, 0.43, 0.72),
+                mode: FogMode3d::Exponential { density: 0.13 },
+                ..Default::default()
+            },
+        ))
+        .id();
+    for z in -3..=3 {
+        world.spawn((
+            Mesh3d::from_mesh(geometry::plane(Vec2::new(10.0, 1.0)).unwrap()),
+            GlobalTransform3d::from_transform(Transform3d::from_xyz(0.0, -3.0, z as f32)),
+            StandardMaterial::unlit(if z % 2 == 0 {
+                Color::rgb(0.85, 0.19, 0.11)
+            } else {
+                Color::rgb(0.17, 0.38, 0.06)
+            }),
+        ));
+    }
+    let pose = overhead_camera();
+    let projection = Projection3d::Orthographic {
+        viewport_height: 6.0,
+        near: 0.1,
+        far: 40.0,
+    };
+    let mut render = Offscreen::new(160, 112).without_post_processing();
+    let (background, _) = render.render(&world, camera, pose, projection);
+    world.spawn((
+        Water3d {
+            size: Vec2::new(4.0, 4.0),
+            absorption: Vec3::ZERO,
+            refraction_strength: 0.0,
+            ..flat_water()
+        },
+        GlobalTransform3d::from_transform(Transform3d::from_xyz(0.0, 0.0, 0.0)),
+    ));
+    let (through_water, work) = render.render(&world, camera, pose, projection);
+    assert!(
+        work.created_texture_calls > 0,
+        "the render must acquire a visible water surface"
+    );
+    assert!(
+        render.center_pixel(&background)[2] > 120,
+        "the test must exercise visible fog"
+    );
+    let max_error = through_water
+        .iter()
+        .zip(&background)
+        .flat_map(|(left, right)| left.iter().zip(right))
+        .map(|(a, b)| a.abs_diff(*b))
+        .max()
+        .unwrap();
+    assert!(
+        max_error <= 1,
+        "fog changed the unit-transmittance background by {max_error} levels"
+    );
+    render.capture("water-refraction-fog-parity", &through_water);
+    render.capture("water-fogged-background-reference", &background);
 }
 
 #[test]

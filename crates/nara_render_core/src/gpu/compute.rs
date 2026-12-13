@@ -228,7 +228,7 @@ enum BindingKind {
 type ReflectedGroups = BTreeMap<u32, BTreeMap<u32, BindingKind>>;
 
 impl ComputePipelineSpec<'_> {
-    /// Checks WGSL, the selected entry point and the core/device resource limits on the CPU.
+    /// Checks WGSL, workgroup uniformity, the selected entry point and core/device limits on the CPU.
     /// Workgroup dimensions and workgroup storage sizes must be fixed at shader creation.
     pub fn validate(&self, limits: &wgpu::Limits) -> Result<[u32; 3], WgpuRenderError> {
         self.reflect(limits).map(|(size, _)| size)

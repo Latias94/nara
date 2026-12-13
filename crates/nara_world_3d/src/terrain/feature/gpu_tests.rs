@@ -29,6 +29,8 @@ struct ObservedTerrain {
     terrain: TerrainFeature3d,
     cache_cleared_after_extract: bool,
     cascade_round_trip_errors: Vec<f32>,
+    cookie_atlas: Option<nara_render_core::gpu::GpuAllocationId>,
+    atlas_replaced: bool,
 }
 
 struct TerrainProbe(Arc<Mutex<ObservedTerrain>>);
@@ -103,7 +105,27 @@ impl RenderFeature3d for TerrainProbe {
         gpu: &mut RenderFeature3dPrepare<'_, '_>,
         board: &mut nara_render_3d::ViewBlackboard<'_, '_>,
     ) -> Result<(), WgpuRenderError> {
-        self.0.lock().unwrap().terrain.prepare(gpu, board)
+        let mut observed = self.0.lock().unwrap();
+        observed.terrain.prepare(gpu, board)?;
+        if let Some(cookies) = &board.attachments().light_cookies {
+            let atlas = cookies.atlas_residency;
+            if let Some(old) = observed.cookie_atlas.replace(atlas)
+                && old != atlas
+                && !old.is_live()
+            {
+                assert!(
+                    !observed
+                        .terrain
+                        .gpu
+                        .as_ref()
+                        .unwrap()
+                        .lighting
+                        .binds_allocation(old)
+                );
+                observed.atlas_replaced = true;
+            }
+        }
+        Ok(())
     }
 
     fn draw(
@@ -119,6 +141,92 @@ impl RenderFeature3d for TerrainProbe {
         observed.cache_cleared_after_extract = !observed.terrain.textures.is_empty();
         observed.terrain.clear_caches();
     }
+}
+
+#[test]
+#[ignore = "requires a native Vulkan adapter"]
+fn terrain_lighting_releases_bind_groups_when_the_cookie_atlas_is_replaced() {
+    use nara_asset::image::{ImageAsset, ImageColorSpace, ImageExtent, ImageFormat};
+    use nara_render_3d::LightCookie3d;
+
+    let gpu = GpuContext::request(
+        wgpu::Instance::new(wgpu::InstanceDescriptor {
+            backends: wgpu::Backends::VULKAN,
+            ..wgpu::InstanceDescriptor::new_without_display_handle_from_env()
+        }),
+        None,
+    )
+    .unwrap();
+    let observed = Arc::new(Mutex::new(ObservedTerrain::default()));
+    let mut pass = Gpu3dPass::default();
+    pass.register_feature(TerrainProbe(Arc::clone(&observed)));
+    let mut renderer = Renderer::new(gpu.clone());
+    renderer
+        .passes_mut()
+        .register_view_pass(nara_render_core::ViewPipelineId::RENDER_3D, pass)
+        .unwrap();
+    let mut world = World::new();
+    world.spawn((
+        Terrain3d::new(Heightfield3dAsset::flat(9, 9, Vec2::splat(8.0), 0.0).unwrap()),
+        GlobalTransform3d::IDENTITY,
+    ));
+    let camera = world.spawn(Camera3d::default()).id();
+    let light = world
+        .spawn((
+            DirectionalLight {
+                intensity: 2.0,
+                shadows_enabled: false,
+                ..Default::default()
+            },
+            GlobalTransform3d::from_transform(
+                Transform3d::looking_to(Vec3::ZERO, Vec3::NEG_Y, Vec3::NEG_Z).unwrap(),
+            ),
+        ))
+        .id();
+    let extent = Extent2d::new(32, 32).unwrap();
+    let viewport = ViewportRect::from_extent(extent).unwrap();
+    let image = RenderImagePacket::new(RenderImage2d::allocate_handle().unwrap(), extent).unwrap();
+    let eye = Transform3d::from_xyz(0.0, 9.0, 8.0)
+        .try_looking_at(Vec3::ZERO, Vec3::Y)
+        .unwrap();
+    let mut views = ExtractedViews::default();
+    views.push(ExtractedView {
+        id: RenderViewId::try_acquire().unwrap(),
+        camera_entity: camera,
+        target: RenderTarget::Image(image.image()),
+        order: 0,
+        viewport,
+        mapping: Projection3d::Orthographic {
+            viewport_height: 7.0,
+            near: 0.1,
+            far: 30.0,
+        }
+        .view_mapping(eye.affine().into(), viewport)
+        .unwrap()
+        .into(),
+        load: ViewLoadOp::Clear(Color::BLACK),
+    });
+    let generation = RenderFrameSourceGeneration::try_acquire().unwrap();
+    for (stamp, size) in [(0, 4), (1, 64)] {
+        world.entity_mut(light).insert(LightCookie3d::from_image(
+            ImageAsset::new(
+                ImageExtent::new(size, size),
+                ImageFormat::Rgba8,
+                ImageColorSpace::Linear,
+                vec![255; (size * size * 4) as usize],
+            )
+            .unwrap(),
+        ));
+        let packet = build_image_render_frame_packet(generation, stamp, &views, image)
+            .unwrap()
+            .unwrap();
+        let (out, _) = renderer
+            .render_to_image(&world, &RenderInput::capture(&world, packet))
+            .unwrap();
+        readback_rgba8(&gpu, out.native_texture().unwrap()).unwrap();
+        renderer.check_errors().unwrap();
+    }
+    assert!(observed.lock().unwrap().atlas_replaced);
 }
 
 #[test]

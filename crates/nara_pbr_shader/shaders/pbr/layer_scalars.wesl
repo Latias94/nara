@@ -12,19 +12,31 @@ fn scalar_address(pixel: i32, size: i32, mode: u32) -> i32 {
 }
 
 fn scalar_texel(pixel: vec2i, extent: vec2u, start: u32, source: ScalarSource) -> f32 {
-    let x = scalar_address(pixel.x, i32(extent.x), source.address_u);
-    let y = scalar_address(pixel.y, i32(extent.y), source.address_v);
+    let x = u32(scalar_address(pixel.x, i32(extent.x), source.address_u));
+    let y = u32(scalar_address(pixel.y, i32(extent.y), source.address_v));
+    let component = (source.filters >> 4u) & 3u;
+    let wide = (source.filters & 64u) != 0u;
+    let lanes = select(4u, 2u, wide);
+    let pixels = (source.filters >> 7u) & 7u;
+    let words = source.filters >> 10u;
     let atlas = textureDimensions(layer_scalars);
-    let linear = start + u32(y) * extent.x + u32(x);
+    let row_words = (extent.x + pixels - 1u) / pixels * words;
+    let linear = start + y * row_words + x / pixels * words + component / lanes;
     let row = linear / atlas.x;
-    return textureLoad(layer_scalars, vec2i(i32(linear % atlas.x), i32(row % atlas.y)), i32(row / atlas.y), 0).r;
+    let packed = textureLoad(layer_scalars, vec2i(i32(linear % atlas.x), i32(row % atlas.y)), i32(row / atlas.y), 0).r;
+    let lane = x % pixels * (lanes / pixels) + component % lanes;
+    let bits = select(8u, 16u, wide);
+    let mask = (1u << bits) - 1u;
+    return f32((packed >> (bits * lane)) & mask) / f32(mask);
 }
 
 fn scalar_mip(source: ScalarSource, uv: vec2f, level: u32, linear: bool) -> f32 {
     var size = vec2u(source.width, source.height);
     var start = source.first_texel;
+    let pixels = (source.filters >> 7u) & 7u;
+    let words = source.filters >> 10u;
     for (var mip = 0u; mip < level; mip += 1u) {
-        start += size.x * size.y;
+        start += ((size.x + pixels - 1u) / pixels) * words * size.y;
         size = max(size >> vec2u(1), vec2u(1));
     }
     let texel = uv * vec2f(size);
@@ -49,7 +61,7 @@ fn scalar_lod(source: ScalarSource, uv: vec2f, lod: f32) -> f32 {
         return 1.0;
     }
     let linear = (source.filters & select(2u, 1u, lod <= 0.0)) != 0u;
-    let mip_filter = source.filters >> 2u;
+    let mip_filter = (source.filters >> 2u) & 3u;
     let level = clamp(lod, 0.0, f32(source.mip_count - 1u));
     var first = 0u;
     var blend = 0.0;

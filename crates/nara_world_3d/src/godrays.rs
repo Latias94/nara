@@ -32,6 +32,10 @@ struct GodrayUniform {
 }
 
 const LABEL: &str = "nara_volumetric_godrays";
+const HISTORY: [&str; 2] = [
+    "nara.world3d.godrays.history",
+    "nara.world3d.godrays.geometry",
+];
 
 struct GodrayGpu {
     pass: VolumePass,
@@ -63,10 +67,7 @@ impl GodrayGpu {
                 alpha: additive,
             },
             (
-                [
-                    "nara.world3d.godrays.history",
-                    "nara.world3d.godrays.geometry",
-                ],
+                HISTORY,
                 [
                     crate::shader::builtin::GODRAYS_3D_RAYMARCH_WORKGROUP_SIZE,
                     crate::shader::builtin::GODRAYS_3D_RESOLVE_HISTORY_WORKGROUP_SIZE,
@@ -122,6 +123,16 @@ impl RenderFeature3d for VolumetricGodraysFeature3d {
     ) -> Option<nara_render_core::gpu::PooledTextureDescriptor> {
         self.config
             .map(|config| volume_texture(view, config.resolution_scale))
+    }
+
+    fn declare_history(
+        &self,
+        view: &ExtractedView,
+        graph: &mut nara_render_core::gpu::ViewGraph<'_>,
+    ) {
+        if let Some(descriptor) = self.scratch_texture(view) {
+            graph.history_textures(HISTORY.map(|slot| (slot, descriptor)), true);
+        }
     }
 
     fn extract(&mut self, world: &World, frames: &[&RenderFramePacket]) {

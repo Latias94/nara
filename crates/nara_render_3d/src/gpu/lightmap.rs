@@ -1,31 +1,88 @@
-use std::collections::{HashMap, hash_map::Entry};
+use std::collections::HashMap;
 
-use nara_asset::image::{ImageAsset, ImageContentHash, ImageExtent};
-use nara_core::Vec2;
-use nara_render_core::gpu::RenderPassContext;
-use nara_render_data::{CookieAtlasLayout, CookieAtlasLimits, CookieAtlasRegion, CookiePixels};
+use nara_app::diagnostics::emit_diagnostic_to_tracing;
+use nara_asset::image::{ImageAsset, ImageContentHash};
+use nara_core::{Diagnostic, DiagnosticSeverity, Vec2};
+use nara_ecs::Entity;
+use nara_render_core::gpu::{GpuAllocation, GpuAllocationId, RenderPassContext};
+use nara_render_data::{CookieAtlasRegion, CookiePixels};
 
 use crate::{LightmapAtlas3d, LightmapUvSet};
 
-use super::instances::InstanceTable;
+use super::instances::{DrawLightmap, InstanceTable};
+
+mod packing;
 
 // Match pbr/gi.wesl.
 const HAS_LIGHTMAP: u32 = 1;
 const USE_UV1: u32 = 1 << 1;
 const REPLACES_DIFFUSE_IBL: u32 = 1 << 2;
 const LABEL: &str = "nara_3d_lightmap_array";
-// Cap the resident Rgba16Float lightmap array to 256 MiB (8 bytes per texel) so mixed-size
-// atlases cannot trigger multi-gigabyte allocations on ordinary GPUs.
 const MAX_LIGHTMAP_ARRAY_BYTES: u64 = 256 * 1024 * 1024;
 const BYTES_PER_TEXEL: u64 = 8;
 const IDLE_EVICT_FRAMES: u32 = 8;
 const SHRINK_HYSTERESIS_FRAMES: u32 = 60;
 
+/// A baked page or cookie image competing for the shared light atlas.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum LightAtlasSource {
+    Lightmap { generation: u64, layer: u32 },
+    Cookie(ImageContentHash),
+}
+
+impl LightAtlasSource {
+    fn page(map: &DrawLightmap) -> Self {
+        Self::Lightmap {
+            generation: map.atlas.generation(),
+            layer: map.layer.min(map.atlas.layer_count() - 1),
+        }
+    }
+
+    fn order(self) -> (u64, u32, [u8; 32]) {
+        match self {
+            Self::Lightmap { generation, layer } => (generation, layer, [0; 32]),
+            Self::Cookie(hash) => (0, 0, hash.as_bytes()),
+        }
+    }
+}
+
+/// Lighting used when the atlas cannot admit a source.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum LightAtlasFallback {
+    /// The missing baked term contributes zero. Environment and probe diffuse remain disabled.
+    MissingBakedIrradiance,
+    /// The baked term is omitted. The view's ordinary diffuse lighting still applies.
+    OmitBakedContribution,
+    /// The light retains its authored color and intensity without cookie modulation.
+    UnmodulatedLight,
+}
+
+/// A requested source and the fallback used by one affected mesh or light.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LightAtlasDrop {
+    pub source: LightAtlasSource,
+    pub entity: Entity,
+    pub fallback: LightAtlasFallback,
+}
+
+/// Admission across the latest prepared submission, including probe capture views.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct LightAtlasAdmission {
+    pub admitted_sources: usize,
+    pub resident_bytes: u64,
+    pub dropped: Vec<LightAtlasDrop>,
+}
+
 #[derive(Default)]
 pub(super) struct LightmapViews {
     draws: HashMap<usize, bool>,
-    cookie_images: HashMap<ImageContentHash, (bool, u64, ImageAsset)>,
-    cookie_order: Vec<ImageContentHash>,
+    cookies: HashMap<ImageContentHash, CookieRequest>,
+}
+
+struct CookieRequest {
+    priority: (bool, Entity),
+    image: ImageAsset,
+    entities: Vec<Entity>,
 }
 
 impl LightmapViews {
@@ -35,83 +92,44 @@ impl LightmapViews {
 
     pub(super) fn add_cookies<'a>(
         &mut self,
-        cookies: impl Iterator<Item = (u64, &'a ImageAsset)>,
+        cookies: impl Iterator<Item = (Entity, &'a ImageAsset)>,
         camera: bool,
     ) {
-        for (id, image) in cookies {
-            let priority = (!camera, id);
-            let (probe_only, first, _) = self
-                .cookie_images
-                .entry(image.content_hash())
-                .or_insert_with(|| (!camera, id, image.clone()));
-            if priority < (*probe_only, *first) {
-                (*probe_only, *first) = priority;
-            }
+        for (entity, image) in cookies {
+            let request =
+                self.cookies
+                    .entry(image.content_hash())
+                    .or_insert_with(|| CookieRequest {
+                        priority: (!camera, entity),
+                        image: image.clone(),
+                        entities: Vec::new(),
+                    });
+            request.priority = request.priority.min((!camera, entity));
+            request.entities.push(entity);
         }
     }
 
     pub(super) fn clear(&mut self) {
         self.draws.clear();
-        self.cookie_images.clear();
-        self.cookie_order.clear();
+        self.cookies.clear();
     }
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-struct Page {
-    generation: u64,
-    layer: u32,
 }
 
 struct LightmapArray {
     texture: wgpu::Texture,
     view: wgpu::TextureView,
-    pages: Vec<Option<Page>>,
-}
-
-#[derive(Default)]
-struct CookieCache {
-    layout: CookieAtlasLayout,
-    regions: HashMap<ImageContentHash, CookieAtlasRegion>,
-    previous: HashMap<ImageContentHash, CookieAtlasRegion>,
-    pixels: Vec<[u16; 4]>,
-}
-
-impl CookieCache {
-    fn upload(
-        &mut self,
-        context: &mut RenderPassContext<'_>,
-        texture: &wgpu::Texture,
-        views: &LightmapViews,
-        first_layer: u32,
-        replaced: bool,
-    ) {
-        std::mem::swap(&mut self.regions, &mut self.previous);
-        self.regions.clear();
-        for &(key, mut region) in &self.layout.regions {
-            region.layer += first_layer;
-            if replaced || self.previous.get(&key) != Some(&region) {
-                let image = &views.cookie_images[&key].2;
-                if let Some(source) = CookiePixels::new(image) {
-                    upload_cookie(context, texture, region, &source, &mut self.pixels);
-                } else {
-                    continue;
-                }
-            }
-            self.regions.insert(key, region);
-        }
-    }
+    allocation: GpuAllocation,
+    regions: HashMap<LightAtlasSource, CookieAtlasRegion>,
 }
 
 #[derive(Default)]
 pub(super) struct LightmapCache {
     prepared: bool,
     resident: Option<LightmapArray>,
-    fallback: Option<wgpu::TextureView>,
-    page_draws: HashMap<Page, usize>,
-    ordered: Vec<Page>,
-    layers: HashMap<Page, u32>,
-    cookies: CookieCache,
+    fallback: Option<LightmapArray>,
+    regions: HashMap<LightAtlasSource, CookieAtlasRegion>,
+    report: LightAtlasAdmission,
+    cookie_pixels: Vec<[u16; 4]>,
     idle_frames: u32,
     underused_frames: u32,
 }
@@ -121,245 +139,221 @@ impl LightmapCache {
         self.prepared = false;
     }
 
+    pub(super) fn admission(&self) -> &LightAtlasAdmission {
+        &self.report
+    }
+
     pub(super) fn prepare(
         &mut self,
         context: &mut RenderPassContext<'_>,
         instances: &mut InstanceTable,
-        views: &mut LightmapViews,
+        views: &LightmapViews,
     ) {
         if std::mem::replace(&mut self.prepared, true) {
             return;
         }
-        self.page_draws.clear();
-        self.ordered.clear();
-        self.layers.clear();
+        let mut pages = HashMap::new();
         for (&index, &camera) in &views.draws {
-            if let Some(map) = instances
-                .draws
-                .get(index)
-                .and_then(|draw| draw.lightmap.as_ref())
-            {
-                let layer = map.layer.min(map.atlas.layer_count() - 1);
-                let page = Page {
-                    generation: map.atlas.generation(),
-                    layer,
-                };
-                match self.page_draws.entry(page) {
-                    Entry::Vacant(slot) => {
-                        slot.insert(index);
-                        self.ordered.push(page);
-                    }
-                    Entry::Occupied(mut slot) if camera && !views.draws[slot.get()] => {
-                        slot.insert(index);
-                    }
-                    _ => {}
-                }
+            let draw = &instances.draws[index];
+            let map = draw.lightmap.as_ref().expect("requested lightmap");
+            let priority = (!camera, !map.replaces_diffuse_ibl, draw.entity);
+            let page = LightAtlasSource::page(map);
+            let entry = pages.entry(page).or_insert((priority, &map.atlas));
+            if priority < entry.0 {
+                *entry = (priority, &map.atlas);
             }
         }
-        let atlas_at = |draw: usize| {
-            &instances.draws[draw]
-                .lightmap
-                .as_ref()
-                .expect("active lightmap draw")
-                .atlas
-        };
-        let limits = context.device.limits();
-        let mut size = array_size(1, 1, 0);
-        self.ordered
-            .sort_unstable_by_key(|page| (!views.draws[&self.page_draws[page]], *page));
-        self.ordered.retain(|&page| {
-            let atlas = atlas_at(self.page_draws[&page]);
+        let mut requests = Vec::new();
+        for (&page, &((probe, additive, _), atlas)) in &pages {
             let extent = atlas.extent();
-            let next_width = size.width.max(extent.width);
-            let next_height = size.height.max(extent.height);
-            let next_layers = size.depth_or_array_layers + 1;
-            let next_bytes = array_bytes(array_size(next_width, next_height, next_layers));
-            if extent.width.max(extent.height) > limits.max_texture_dimension_2d
-                || next_layers > limits.max_texture_array_layers
-                || next_bytes.is_none_or(|bytes| bytes > MAX_LIGHTMAP_ARRAY_BYTES)
-            {
-                self.page_draws.remove(&page);
-                return false;
-            }
-            size.width = next_width;
-            size.height = next_height;
-            size.depth_or_array_layers = next_layers;
-            true
-        });
-
-        views
-            .cookie_order
-            .extend(views.cookie_images.keys().copied());
-        views.cookie_order.sort_unstable_by_key(|hash| {
-            let (probe_only, id, _) = &views.cookie_images[hash];
-            (*probe_only, *id)
-        });
-        let images = views
-            .cookie_order
-            .iter()
-            .map(|&key| (key, views.cookie_images[&key].2.extent()));
-        self.cookies.layout.pack(
-            images,
-            ImageExtent::new(size.width, size.height),
-            size.depth_or_array_layers,
-            CookieAtlasLimits {
-                max_dimension: limits.max_texture_dimension_2d,
-                max_layers: limits.max_texture_array_layers,
-                max_texels: MAX_LIGHTMAP_ARRAY_BYTES / BYTES_PER_TEXEL,
-            },
-        );
-        size = array_size(
-            self.cookies.layout.extent.width,
-            self.cookies.layout.extent.height,
-            size.depth_or_array_layers + self.cookies.layout.layers,
-        );
-        if size.depth_or_array_layers == 0 {
-            self.underused_frames = 0;
-            self.idle_frames = self.idle_frames.saturating_add(1);
-            if self.idle_frames >= IDLE_EVICT_FRAMES {
-                self.resident = None;
-                self.cookies.regions.clear();
-            }
-        } else {
-            self.idle_frames = 0;
-            let needed_bytes = array_bytes(size).unwrap_or(u64::MAX);
-            let must_grow = self.resident.as_ref().is_none_or(|array| {
-                let current = array.texture.size();
-                size.width > current.width
-                    || size.height > current.height
-                    || size.depth_or_array_layers > current.depth_or_array_layers
-            });
-            let should_shrink = if must_grow {
-                self.underused_frames = 0;
-                false
-            } else if let Some(array) = &self.resident {
-                let current_bytes = array_bytes(array.texture.size()).unwrap_or(0);
-                if needed_bytes.saturating_mul(4) <= current_bytes {
-                    self.underused_frames = self.underused_frames.saturating_add(1);
-                    self.underused_frames >= SHRINK_HYSTERESIS_FRAMES
-                } else {
-                    self.underused_frames = 0;
-                    false
-                }
-            } else {
-                false
-            };
-            let replace = must_grow || should_shrink;
-            if replace {
-                self.underused_frames = 0;
-                let (texture, view) = create_array(context, size);
-                let mut pages = if should_shrink {
-                    vec![None; size.depth_or_array_layers as usize]
-                } else {
-                    let mut prior = self
-                        .resident
-                        .take()
-                        .map_or_else(Vec::new, |array| array.pages);
-                    prior.resize(size.depth_or_array_layers as usize, None);
-                    prior
-                };
-                if !should_shrink {
-                    pages.truncate(size.depth_or_array_layers as usize);
-                }
-                self.resident = Some(LightmapArray {
-                    texture,
-                    view,
-                    pages,
-                });
-            }
-            let array = self.resident.as_mut().expect("resident lightmap array");
-            let first_cookie_layer =
-                array.texture.depth_or_array_layers() - self.cookies.layout.layers;
-            let (pages, cookie_slots) = array.pages.split_at_mut(first_cookie_layer as usize);
-            cookie_slots.fill(None);
-            for (layer, slot) in pages.iter_mut().enumerate() {
-                if let Some(page) = *slot
-                    && self.page_draws.contains_key(&page)
-                {
-                    self.layers.insert(page, layer as u32);
-                } else {
-                    *slot = None;
-                }
-            }
-            let mut free = pages
-                .iter_mut()
-                .enumerate()
-                .filter(|(_, page)| page.is_none());
-            for &page in &self.ordered {
-                let atlas = atlas_at(self.page_draws[&page]);
-                let (slice, upload) = match self.layers.entry(page) {
-                    Entry::Occupied(entry) => (*entry.get(), replace),
-                    Entry::Vacant(entry) => {
-                        let (index, slot) = free.next().expect("array capacity admits all pages");
-                        *slot = Some(page);
-                        (*entry.insert(index as u32), true)
-                    }
-                };
-                if upload {
-                    upload_page(context, &array.texture, atlas, page.layer, slice);
-                }
-            }
-            self.cookies
-                .upload(context, &array.texture, views, first_cookie_layer, replace);
+            requests.push(((probe, u8::from(additive), None), page, extent, extent));
         }
-        let array_size = self
+        for (&hash, cookie) in &views.cookies {
+            let image = cookie.image.extent();
+            requests.push((
+                (cookie.priority.0, 2, Some(cookie.priority.1)),
+                LightAtlasSource::Cookie(hash),
+                image,
+                packing::cookie_footprint(image),
+            ));
+        }
+        requests.sort_unstable_by_key(|&(priority, source, _, size)| {
+            (
+                priority,
+                std::cmp::Reverse(size.pixel_count()),
+                source.order(),
+            )
+        });
+        let limits = context.device.limits();
+        let (size, placements) = packing::pack(
+            &requests
+                .iter()
+                .map(|&(_, _, _, size)| size)
+                .collect::<Vec<_>>(),
+            limits.max_texture_dimension_2d,
+            limits.max_texture_array_layers,
+            MAX_LIGHTMAP_ARRAY_BYTES / BYTES_PER_TEXEL,
+        );
+        self.regions.clear();
+        for ((_, source, image, _), placement) in requests.into_iter().zip(placements) {
+            if let Some((layer, [x, y])) = placement {
+                self.regions.insert(
+                    source,
+                    CookieAtlasRegion {
+                        layer,
+                        rect: [x, y, image.width, image.height],
+                    },
+                );
+            }
+        }
+        self.prepare_array(context, size);
+        if let Some(array) = &mut self.resident {
+            for (&source, &region) in &self.regions {
+                if array.regions.get(&source) == Some(&region) {
+                    continue;
+                }
+                match source {
+                    LightAtlasSource::Lightmap { layer, .. } => {
+                        upload_page(context, &array.texture, pages[&source].1, layer, region);
+                    }
+                    LightAtlasSource::Cookie(hash) => {
+                        let pixels = CookiePixels::new(&views.cookies[&hash].image)
+                            .expect("validated light cookie");
+                        upload_cookie(
+                            context,
+                            &array.texture,
+                            region,
+                            &pixels,
+                            &mut self.cookie_pixels,
+                        );
+                    }
+                }
+            }
+            array.regions.clone_from(&self.regions);
+        }
+        let mut dropped = Vec::new();
+        let size = self
             .resident
             .as_ref()
             .map_or(size, |array| array.texture.size());
-        let texel = Vec2::new(array_size.width as f32, array_size.height as f32).recip();
+        let inv_extent = Vec2::new(size.width as f32, size.height as f32).recip();
         for (slot, (draw, data)) in instances.draws.iter().zip(&mut instances.data).enumerate() {
-            let (uv, meta) = draw
-                .lightmap
-                .as_ref()
-                .and_then(|map| {
-                    let layer = map.layer.min(map.atlas.layer_count() - 1);
-                    let &slice = self.layers.get(&Page {
-                        generation: map.atlas.generation(),
-                        layer,
-                    })?;
-                    // Each page starts at (0, 0) on its slice. Scale the chart into padded array UVs.
-                    let extent = map.atlas.extent();
-                    let page = Vec2::new(extent.width as f32, extent.height as f32) * texel;
+            let (uv, meta) = draw.lightmap.as_ref().map_or_else(Default::default, |map| {
+                let source = LightAtlasSource::page(map);
+                let replaces = u32::from(map.replaces_diffuse_ibl) * REPLACES_DIFFUSE_IBL;
+                if let Some(region) = self.regions.get(&source) {
+                    let [x, y, w, h] = region.rect;
+                    let page = Vec2::new(w as f32, h as f32) * inv_extent;
                     let scale = map.uv_rect.scale * page;
-                    let offset = map.uv_rect.offset * page;
+                    let offset =
+                        map.uv_rect.offset * page + Vec2::new(x as f32, y as f32) * inv_extent;
                     let flags = HAS_LIGHTMAP
                         | (u32::from(map.uv_set == LightmapUvSet::Uv1) * USE_UV1)
-                        | (u32::from(map.replaces_diffuse_ibl) * REPLACES_DIFFUSE_IBL);
-                    Some((
+                        | replaces;
+                    (
                         [scale.x, scale.y, offset.x, offset.y],
-                        [slice, flags, map.intensity.to_bits()],
-                    ))
-                })
-                .unwrap_or_default();
+                        [region.layer, flags, map.intensity.to_bits()],
+                    )
+                } else {
+                    if views.draws.contains_key(&slot) {
+                        dropped.push(LightAtlasDrop {
+                            source,
+                            entity: draw.entity,
+                            fallback: if map.replaces_diffuse_ibl {
+                                LightAtlasFallback::MissingBakedIrradiance
+                            } else {
+                                LightAtlasFallback::OmitBakedContribution
+                            },
+                        });
+                    }
+                    ([0.0; 4], [0, replaces, 0])
+                }
+            });
             if data.lightmap_uv_rect != uv || data.lightmap_meta != meta {
                 data.lightmap_uv_rect = uv;
                 data.lightmap_meta = meta;
                 instances.dirty.insert(slot);
             }
         }
+        for (&hash, cookie) in &views.cookies {
+            let source = LightAtlasSource::Cookie(hash);
+            if !self.regions.contains_key(&source) {
+                dropped.extend(cookie.entities.iter().map(|&entity| LightAtlasDrop {
+                    source,
+                    entity,
+                    fallback: LightAtlasFallback::UnmodulatedLight,
+                }));
+            }
+        }
+        dropped.sort_unstable_by_key(|item| (item.fallback, item.source.order(), item.entity));
+        dropped.dedup();
+        if !dropped.is_empty() && dropped != self.report.dropped {
+            emit_diagnostic_to_tracing(&Diagnostic {
+                severity: DiagnosticSeverity::Warning,
+                code: Some("render3d.light_atlas.admission".into()),
+                message: format!(
+                    "Shared light atlas omitted {} mesh or light bindings. Missing IBL-replacing pages contribute zero diffuse irradiance, additive pages omit their baked term, and lights with missing cookies are unmodulated.",
+                    dropped.len()
+                ),
+                location: None,
+            });
+        }
+        self.report = LightAtlasAdmission {
+            admitted_sources: self.regions.len(),
+            resident_bytes: array_bytes(size),
+            dropped,
+        };
+    }
+
+    fn prepare_array(&mut self, context: &mut RenderPassContext<'_>, size: wgpu::Extent3d) {
+        if size.depth_or_array_layers == 0 {
+            self.underused_frames = 0;
+            self.idle_frames = self.idle_frames.saturating_add(1);
+            if self.idle_frames >= IDLE_EVICT_FRAMES {
+                self.resident = None;
+            }
+            return;
+        }
+        self.idle_frames = 0;
+        let grow = self.resident.as_ref().is_none_or(|array| {
+            let current = array.texture.size();
+            size.width > current.width
+                || size.height > current.height
+                || size.depth_or_array_layers > current.depth_or_array_layers
+        });
+        let underused = self.resident.as_ref().is_some_and(|array| {
+            array_bytes(size).saturating_mul(4) <= array_bytes(array.texture.size())
+        });
+        self.underused_frames = if !grow && underused {
+            self.underused_frames + 1
+        } else {
+            0
+        };
+        if grow || self.underused_frames >= SHRINK_HYSTERESIS_FRAMES {
+            self.resident = Some(create_array(context, size));
+            self.underused_frames = 0;
+        }
     }
 
     pub(super) fn cookie_region(&self, key: ImageContentHash) -> Option<CookieAtlasRegion> {
-        if self.cookies.layout.layers == 0 {
-            return None;
-        }
-        self.cookies.regions.get(&key).copied()
+        self.regions.get(&LightAtlasSource::Cookie(key)).copied()
     }
 
     pub(super) fn view(
         &mut self,
         context: &mut RenderPassContext<'_>,
         lit: bool,
-    ) -> &wgpu::TextureView {
-        if lit
-            && (!self.layers.is_empty() || self.cookies.layout.layers != 0)
+    ) -> (&wgpu::TextureView, GpuAllocationId) {
+        let array = if lit
+            && !self.regions.is_empty()
             && let Some(array) = &self.resident
         {
-            return &array.view;
-        }
-        // WebGPU initializes this texture to black on its first read.
-        self.fallback
-            .get_or_insert_with(|| create_array(context, array_size(1, 1, 1)).1)
+            array
+        } else {
+            self.fallback
+                .get_or_insert_with(|| create_array(context, array_size(1, 1, 1)))
+        };
+        (&array.view, array.allocation.id())
     }
 }
 
@@ -398,11 +392,11 @@ fn upload_cookie(
     });
 }
 
-fn array_bytes(size: wgpu::Extent3d) -> Option<u64> {
+fn array_bytes(size: wgpu::Extent3d) -> u64 {
     u64::from(size.width)
-        .checked_mul(u64::from(size.height))?
-        .checked_mul(u64::from(size.depth_or_array_layers))?
-        .checked_mul(BYTES_PER_TEXEL)
+        * u64::from(size.height)
+        * u64::from(size.depth_or_array_layers)
+        * BYTES_PER_TEXEL
 }
 
 fn array_size(width: u32, height: u32, depth_or_array_layers: u32) -> wgpu::Extent3d {
@@ -413,10 +407,7 @@ fn array_size(width: u32, height: u32, depth_or_array_layers: u32) -> wgpu::Exte
     }
 }
 
-fn create_array(
-    context: &mut RenderPassContext<'_>,
-    size: wgpu::Extent3d,
-) -> (wgpu::Texture, wgpu::TextureView) {
+fn create_array(context: &mut RenderPassContext<'_>, size: wgpu::Extent3d) -> LightmapArray {
     let texture = context.create_texture(&wgpu::TextureDescriptor {
         label: Some(LABEL),
         size,
@@ -431,7 +422,12 @@ fn create_array(
         dimension: Some(wgpu::TextureViewDimension::D2Array),
         ..Default::default()
     });
-    (texture, view)
+    LightmapArray {
+        texture,
+        view,
+        allocation: GpuAllocation::default(),
+        regions: HashMap::new(),
+    }
 }
 
 fn upload_page(
@@ -439,24 +435,24 @@ fn upload_page(
     texture: &wgpu::Texture,
     atlas: &LightmapAtlas3d,
     layer: u32,
-    slice: u32,
+    region: CookieAtlasRegion,
 ) {
-    let extent = atlas.extent();
+    let [x, y, width, height] = region.rect;
     context.write_texture(
         wgpu::TexelCopyTextureInfo {
             texture,
             origin: wgpu::Origin3d {
-                x: 0,
-                y: 0,
-                z: slice,
+                x,
+                y,
+                z: region.layer,
             },
             ..texture.as_image_copy()
         },
         bytemuck::cast_slice(atlas.half_pixels(layer)),
         wgpu::TexelCopyBufferLayout {
-            bytes_per_row: Some(extent.width * 8),
+            bytes_per_row: Some(width * 8),
             ..Default::default()
         },
-        array_size(extent.width, extent.height, 1),
+        array_size(width, height, 1),
     );
 }

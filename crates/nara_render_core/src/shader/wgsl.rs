@@ -38,7 +38,8 @@ pub fn parse(
     })
 }
 
-/// Validates a parsed module with Naga's baseline WebGPU capabilities and fragment uniformity.
+/// Validates a parsed module with Naga's baseline WebGPU capabilities and Nara's
+/// fragment and compute workgroup uniformity checks.
 pub fn validate_wgsl(module: &naga::Module, source: &str) -> Result<ModuleInfo, String> {
     validate(module, source, |_| None)
 }

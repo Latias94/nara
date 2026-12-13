@@ -359,6 +359,7 @@ impl DeviceData {
         );
         let mut data = FrameData {
             buffer,
+            buffer_residency: residency,
             views: HashMap::new(),
             shadow_views: Vec::new(),
             geometry,
@@ -367,7 +368,7 @@ impl DeviceData {
         let ibl = self.ibl.capture_bindings(context)?;
         let probes = self.probe_buffer.empty(context);
         let white = context.white_image()?;
-        let lightmaps = self.lightmaps.view(context, true).clone();
+        let lightmaps = self.lightmaps.view(context, true).0.clone();
         let shadow = self
             .shadow_fallback
             .get_or_insert_with(|| ShadowFallback::new(context));

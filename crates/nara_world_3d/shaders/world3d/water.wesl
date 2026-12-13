@@ -3,7 +3,7 @@ import package::pbr::bindings::{Light, LocalShadowTile, SPOT, ViewData};
 import package::pbr::brdf::{direct_brdf, fresnel};
 import package::pbr::cluster_grid::cluster_cell;
 import package::pbr::cookie_projection::cookie_modulation;
-import package::pbr::fog_profile::apply_fog_with;
+import package::pbr::fog_profile::{fog_path, fog_scattering};
 import package::pbr::fragment::toward_light_relative;
 import package::pbr::irradiance::{IRRADIANCE_TERMS, irradiance_basis};
 import package::pbr::reflection_probe::{
@@ -739,18 +739,28 @@ fn shoreline(xz: vec2f, column: f32, footprint: f32, column_width: f32) -> vec2f
     let uv = pixel * surface.attachment.zw;
     let refracted_uv = clamp(uv + offset * shallow_fade * surface.viewport.zw * surface.attachment.zw,
         surface.scene_bounds.xy, surface.scene_bounds.zw);
-    // The snapshot used the same camera exposure. Convert it back to scene radiance
-    // so it can share the water's fog, lighting, and final exposure.
     let exposure = pbr_view.fog.near_center.w;
-    var refracted = select(deep_radiance, textureLoad(opaque_color, texel, 0).rgb / exposure, behind_water);
+    var fog = pbr_view.fog;
+    if pbr_view.eye.w == 0.0 {
+        let near = pbr_view.clip_to_world * vec4f(0.0, 0.0, 1.0, 1.0);
+        fog.near_center = vec4f(near.xyz / near.w, exposure);
+    }
+    let camera_path = fog_path(input.relative, fog, vec4f(0.0, 0.0, 0.0, pbr_view.eye.w),
+        pbr_view.forward.xyz);
+    let front_scattering = fog_scattering(camera_path, fog) * exposure;
+    let radiance_scale = camera_path.w * exposure;
+    let background = textureLoad(opaque_color, texel, 0).rgb;
+    // The snapshot already includes front scattering and extinction. Remove front
+    // scattering before applying water attenuation and coverage to the transmitted light.
+    var refracted = select(deep_radiance * radiance_scale, background - front_scattering, behind_water);
     if behind_water && surface.optical.x > 0.0 && shallow_fade > 0.0 {
         let candidate = scene_sample(refracted_uv, input.relative, n);
-        refracted = mix(refracted, candidate.rgb / exposure, candidate.a);
+        refracted = mix(refracted, candidate.rgb - front_scattering, candidate.a);
     }
 
     let extinction = exp(-min(path, 1000.0) * surface.absorption.rgb);
     let depth_tint = mix(shallow_radiance, deep_radiance, 1.0 - exp(-column));
-    let transmitted = refracted * extinction + depth_tint * (vec3f(1.0) - extinction);
+    let transmitted = refracted * extinction + depth_tint * radiance_scale * (vec3f(1.0) - extinction);
     let reflected_ray = reflect(-v, n);
     var reflection = water_reflection(reflected_ray, surface.optical.z, pixel, input.relative);
     if surface.optical.w != 0.0 {
@@ -767,13 +777,15 @@ fn shoreline(xz: vec2f, column: f32, footprint: f32, column_width: f32) -> vec2f
         let ssr = screen_reflection(input.relative, reflected_ray, up, n);
         reflection = mix(reflection, ssr.rgb, ssr.a);
     }
-    var color = mix(transmitted, reflection, reflectance) + direct.specular + direct.subsurface;
+    var color = mix(transmitted, reflection * radiance_scale, reflectance)
+        + (direct.specular + direct.subsurface) * radiance_scale;
     let column_width = fwidth(column);
     if surface.foam.w > 0.0 && behind_water && facing > 0.0 {
         let shore = shoreline(input.xz, column, footprint, column_width);
-        color = mix(color + shallow_radiance * (0.13 * shore.y), foam_radiance, shore.x);
+        color = mix(color + shallow_radiance * (0.13 * shore.y * radiance_scale),
+            foam_radiance * radiance_scale, shore.x);
     }
-    color += caustics * extinction * (vec3f(1.0) - reflectance);
+    color += caustics * radiance_scale * extinction * (vec3f(1.0) - reflectance);
     if facing > 0.0 {
         let history_uv = (input.xz - surface.foam_region.xy) * surface.foam_region.zw;
         let margin = min(history_uv, vec2f(1.0) - history_uv);
@@ -783,15 +795,8 @@ fn shoreline(xz: vec2f, column: f32, footprint: f32, column_width: f32) -> vec2f
         let crests = max(0.78 * crest_foam, history.x) * surface.ocean.w;
         let wake_foam = max(0.72 * wake.foam, history.y);
         let foam = (1.0 - (1.0 - crests) * (1.0 - wake_foam)) * (1.0 - horizon);
-        color = mix(color, foam_radiance, foam);
+        color = mix(color, foam_radiance * radiance_scale, foam);
     }
     // The circular rim merges into the already rendered atmosphere, including when fog is off.
-    var fog = pbr_view.fog;
-    if pbr_view.eye.w == 0.0 {
-        let near = pbr_view.clip_to_world * vec4f(0.0, 0.0, 1.0, 1.0);
-        fog.near_center = vec4f(near.xyz / near.w, exposure);
-    }
-    let shaded = apply_fog_with(color, input.relative, fog, vec4f(0.0, 0.0, 0.0, pbr_view.eye.w),
-        pbr_view.forward.xyz);
-    return vec4f(mix(shaded, textureLoad(opaque_color, texel, 0).rgb, horizon), 1.0);
+    return vec4f(mix(color + front_scattering, background, horizon), 1.0);
 }

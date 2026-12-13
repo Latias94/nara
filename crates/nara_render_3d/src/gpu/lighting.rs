@@ -423,6 +423,8 @@ impl ViewLights {
             if let Some(region) = atlas.cookie_region(image.content_hash()) {
                 data[*index].cookie_rect = region.rect;
                 data[*index].cookie_layer = region.layer + 1;
+            } else {
+                data[*index].shadow_filter[3] = 0.0;
             }
         }
     }
@@ -430,13 +432,13 @@ impl ViewLights {
     pub(super) fn visible_cookies(
         &self,
         sees: impl Fn(Vec3, f32) -> bool,
-    ) -> impl Iterator<Item = (u64, &ImageAsset)> {
+    ) -> impl Iterator<Item = (Entity, &ImageAsset)> {
         self.cookies
             .iter()
             .filter_map(move |(index, entity, image)| {
                 let (center, radius) = self.data[*index].sphere();
                 (*index < self.directional_count || sees(center, radius))
-                    .then_some((entity.to_bits(), image))
+                    .then_some((*entity, image))
             })
     }
 

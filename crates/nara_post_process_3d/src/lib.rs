@@ -77,9 +77,9 @@ pub fn register_camera_post_process(
         .register_pipeline_post_process(
             pipeline,
             PassId("nara.3d.ssr"),
-            stage,
+            PostProcessStage::BeforeTransparent,
             SsrPass::new([
-                depth,
+                Render3dShared::SSR_DEPTH_LABEL,
                 Render3dShared::SSR_SURFACE_LABEL,
                 Render3dShared::SSR_F0_LABEL,
                 Render3dShared::SSR_ENVIRONMENT_LABEL,

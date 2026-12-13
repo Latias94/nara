@@ -118,8 +118,7 @@ struct WorldLightingEntry {
     shadow: wgpu::TextureView,
     ao: wgpu::TextureView,
     cloud_shadow: wgpu::TextureView,
-    csm_token: Option<GpuAllocationId>,
-    cloud_token: Option<GpuAllocationId>,
+    residency: [Option<GpuAllocationId>; 5],
     cookies: Option<CookieBindingKey>,
     group: wgpu::BindGroup,
 }
@@ -157,6 +156,7 @@ pub(crate) struct WorldLighting {
     fallback: wgpu::TextureView,
     bindings: VecDeque<WorldLightingEntry>,
     directional_cookies: bool,
+    used: bool,
 }
 
 impl WorldLighting {
@@ -249,7 +249,28 @@ impl WorldLighting {
             fallback,
             bindings: VecDeque::new(),
             directional_cookies,
+            used: false,
         }
+    }
+
+    fn prune_bindings(&mut self) {
+        self.bindings
+            .retain(|entry| entry.residency.iter().flatten().all(|id| id.is_live()));
+    }
+
+    pub(crate) fn finish_frame(&mut self) {
+        if std::mem::take(&mut self.used) {
+            self.prune_bindings();
+        } else {
+            self.bindings.clear();
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn binds_allocation(&self, id: GpuAllocationId) -> bool {
+        self.bindings
+            .iter()
+            .any(|entry| entry.residency.contains(&Some(id)))
     }
 
     pub(crate) fn prepare(
@@ -270,13 +291,7 @@ impl WorldLighting {
             None
         };
         let cookie_key = cookies.map(CookieBindingKey::from);
-        self.bindings.retain(|entry| {
-            entry.csm_token.as_ref().is_none_or(|token| token.is_live())
-                && entry
-                    .cloud_token
-                    .as_ref()
-                    .is_none_or(|token| token.is_live())
-        });
+        self.prune_bindings();
         let shadow = view
             .shadow_cascades
             .map_or(&self.fallback, |csm| csm.shadow_map);
@@ -288,6 +303,13 @@ impl WorldLighting {
             Some((tex, token)) => (tex.clone(), Some(token)),
             None => (gpu.white_image()?, None),
         };
+        let residency = [
+            view.shadow_cascades_residency,
+            view.ambient_visibility_residency,
+            cloud_token,
+            cookies.map(|cookie| cookie.atlas_residency),
+            cookies.map(|cookie| cookie.buffer_residency),
+        ];
         let entry = self
             .bindings
             .iter()
@@ -296,8 +318,7 @@ impl WorldLighting {
                     && entry.ao == ao
                     && entry.cloud_shadow == cloud_shadow
                     && entry.cookies == cookie_key
-                    && entry.csm_token == view.shadow_cascades_residency
-                    && entry.cloud_token == cloud_token
+                    && entry.residency == residency
             })
             .and_then(|index| self.bindings.remove(index))
             .unwrap_or_else(|| {
@@ -330,8 +351,7 @@ impl WorldLighting {
                     shadow: shadow.clone(),
                     ao,
                     cloud_shadow,
-                    csm_token: view.shadow_cascades_residency,
-                    cloud_token,
+                    residency,
                     cookies: cookie_key,
                     group,
                 }
@@ -341,6 +361,7 @@ impl WorldLighting {
             self.bindings.pop_front();
         }
         self.bindings.push_back(entry);
+        self.used = true;
         Ok(group)
     }
 }

@@ -112,6 +112,15 @@ macro_rules! camera_pass {
                 }
             }
 
+            fn history_textures(&self, view: &nara_render_core::ExtractedView) -> Vec<(&'static str, PooledTextureDescriptor)> {
+                let extent = view.viewport.extent();
+                match Kernel::$kernel {
+                    Kernel::Taa => vec![(TAA_HISTORY, PooledTextureDescriptor::target(extent, HDR_SCENE_FORMAT))],
+                    Kernel::Ssr => vec![(SSR_HISTORY, ssr_storage(extent))],
+                    _ => Vec::new(),
+                }
+            }
+
             $($plan)?
 
             fn begin_frame(&mut self) {
@@ -153,6 +162,9 @@ camera_pass!(
     [depth, velocity]
 );
 
+const TAA_HISTORY: &str = "nara.taa.color";
+const SSR_HISTORY: &str = "nara.ssr.virtual_image";
+
 impl TaaPass {
     fn record_view(
         &mut self,
@@ -172,11 +184,13 @@ impl TaaPass {
         let depth = graph.read(1)?.target.view;
         let velocity = graph.read(2)?.target.view;
         let (current, previous, valid) = {
-            let pair = context.acquire_persistent_texture(
+            let [pair] = context.prepare_history_group(
                 id,
-                "nara.taa.color",
-                descriptor,
-                view.temporal.reset_geometry || view.temporal.reset_lighting,
+                [(
+                    TAA_HISTORY,
+                    descriptor,
+                    view.temporal.reset_geometry || view.temporal.reset_lighting,
+                )],
             )?;
             (pair.current.clone(), pair.prev.cloned(), pair.history_valid)
         };
@@ -212,6 +226,7 @@ impl TaaPass {
             (graph.write(0)?.target.view, uniform.scissor()),
             [&current, depth, velocity, scene, scene],
         );
+        context.mark_history_written(id, TAA_HISTORY);
         if valid && (blend > 0.0 || sharpen > 0.0) {
             context.mark_scene_color_dejittered();
         }
@@ -388,11 +403,13 @@ impl SsrPass {
         let distance = bounded(settings.max_distance, 0.0, 1e5);
         let extent = view.viewport.extent();
         let (current, previous, valid) = {
-            let pair = context.acquire_persistent_texture(
+            let [pair] = context.prepare_history_group(
                 id,
-                "nara.ssr.virtual_image",
-                ssr_storage(extent),
-                view.temporal.reset_geometry || view.temporal.reset_lighting,
+                [(
+                    SSR_HISTORY,
+                    ssr_storage(extent),
+                    view.temporal.reset_geometry || view.temporal.reset_lighting,
+                )],
             )?;
             (pair.current.clone(), pair.prev.cloned(), pair.history_valid)
         };
@@ -430,6 +447,7 @@ impl SsrPass {
             (graph.write(0)?.target.view, uniform.scissor()),
             [scene, depth, scene, composite, scene],
         );
+        context.mark_history_written(id, SSR_HISTORY);
         Ok(())
     }
 }

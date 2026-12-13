@@ -48,6 +48,10 @@ struct CloudUniform {
 }
 
 const CLOUD_LABEL: &str = "nara_volumetric_clouds";
+const CLOUD_HISTORY: [&str; 2] = [
+    "nara.world3d.clouds.history",
+    "nara.world3d.clouds.geometry",
+];
 const NOISE_LABEL: &str = "nara_clouds_noise";
 const NOISE_SIZE: u32 = 64;
 const WEATHER_SIZE: u32 = NOISE_SIZE * 2;
@@ -223,10 +227,7 @@ impl CloudGpu {
             shader,
             wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING,
             (
-                [
-                    "nara.world3d.clouds.history",
-                    "nara.world3d.clouds.geometry",
-                ],
+                CLOUD_HISTORY,
                 [
                     crate::shader::builtin::CLOUDS_3D_RAYMARCH_WORKGROUP_SIZE,
                     crate::shader::builtin::CLOUDS_3D_RESOLVE_HISTORY_WORKGROUP_SIZE,
@@ -447,6 +448,16 @@ impl RenderFeature3d for VolumetricCloudsFeature3d {
     ) -> Option<nara_render_core::gpu::PooledTextureDescriptor> {
         self.config
             .map(|config| volume_texture(view, config.resolution_scale))
+    }
+
+    fn declare_history(
+        &self,
+        view: &ExtractedView,
+        graph: &mut nara_render_core::gpu::ViewGraph<'_>,
+    ) {
+        if let Some(descriptor) = self.scratch_texture(view) {
+            graph.history_textures(CLOUD_HISTORY.map(|slot| (slot, descriptor)), true);
+        }
     }
 
     fn texture_descriptor(

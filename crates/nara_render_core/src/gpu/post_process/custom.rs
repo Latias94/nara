@@ -152,6 +152,7 @@ impl CustomPostProcess {
     /// Identifies the stock pass in a frame report.
     pub const fn pass_id(stage: PostProcessStage) -> PassId {
         PassId(match stage {
+            PostProcessStage::BeforeTransparent => "nara.custom_post.before_transparent",
             PostProcessStage::AfterView => "nara.custom_post.after_view",
             PostProcessStage::BeforeToneMapping => "nara.custom_post.before_tone_mapping",
             PostProcessStage::AfterBloom => "nara.custom_post.after_bloom",

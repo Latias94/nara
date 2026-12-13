@@ -96,6 +96,7 @@ impl RenderPassRegistry {
         ]);
         use crate::gpu::post_process::{CustomPostProcess, MaterialPass};
         for stage in [
+            PostProcessStage::BeforeTransparent,
             PostProcessStage::AfterView,
             PostProcessStage::BeforeToneMapping,
             PostProcessStage::AfterBloom,

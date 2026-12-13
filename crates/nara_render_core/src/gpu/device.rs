@@ -410,7 +410,9 @@ impl GpuContext {
     /// Closes the epoch at the owner boundary, cancelling any remaining work and revoking
     /// its leases. A borrowed context leaves destruction of the raw device to its host.
     pub fn retire(&self) -> Result<(), WgpuRenderError> {
-        self.owner()?.close();
+        let owner = self.owner()?;
+        owner.close();
+        drop(owner);
         Ok(())
     }
 

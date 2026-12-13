@@ -40,6 +40,8 @@ impl Render3dShared {
     /// Alpha is zero for background and one for a covered pixel.
     pub const NORMAL_LABEL: &str = nara_render_core::gpu::post_process::NORMAL_LABEL;
 
+    /// Single-sample reverse-Z depth of the opaque raster used by SSR.
+    pub const SSR_DEPTH_LABEL: &str = "3d.ssr.depth";
     /// SSR-only `Rgba16Float` bent normal (view-space XYZ) scaled by one plus the
     /// anisotropic spread. Alpha is the narrow-axis perceptual roughness.
     /// Zero-length normals denote surfaces without SSR. A 4× view uses the closest depth sample.
@@ -418,12 +420,15 @@ impl Default for RenderFeature3dLighting {
 pub struct RenderFeature3dLightCookies<'a> {
     /// Shared lightmap and cookie texture in the stock `texture_2d_array<f32>` layout.
     pub atlas: &'a wgpu::TextureView,
+    pub atlas_residency: GpuAllocationId,
     /// Uniform buffer range in the stock `ViewData` layout. `counts.w` is the directional light
     /// count, and `counts.z` is the one-based cascade caster index (zero when absent).
     pub view: wgpu::BufferBinding<'a>,
     /// Read-only storage buffer range in the stock `array<Light>` layout. The dominant sun is
     /// the first directional light. Cookie projection uses the origin in `ViewData`.
     pub lights: wgpu::BufferBinding<'a>,
+    /// Backing allocation shared by the view and light ranges.
+    pub buffer_residency: GpuAllocationId,
 }
 
 /// Directional cascaded shadow map view and projection parameters for custom 3D render features.
@@ -526,6 +531,7 @@ pub struct RenderFeature3dView<'a> {
     pub shadow_cascades_residency: Option<GpuAllocationId>,
     /// Stock camera visibility, available to opaque feature shading when GTAO runs.
     pub ambient_visibility: Option<&'a wgpu::TextureView>,
+    pub ambient_visibility_residency: Option<GpuAllocationId>,
     /// Sanitized camera fog and linear exposure in the stock WESL `ViewFog` layout.
     pub fog_uniform: [[f32; 4]; 5],
     pub eye: Vec4,
@@ -572,6 +578,24 @@ impl<'a, 'frame> RenderFeature3dPrepare<'a, 'frame> {
             .acquire_persistent_texture(view, slot, descriptor, reset_history)
     }
 
+    /// Prepares all histories in a group before any of its writes are recorded.
+    pub fn prepare_history_group<const N: usize>(
+        &mut self,
+        view: nara_render_core::RenderViewId,
+        requests: [(&'static str, PooledTextureDescriptor, bool); N],
+    ) -> Result<[nara_render_core::gpu::PersistentTexturePair<'_>; N], WgpuRenderError> {
+        self.context.prepare_history_group(view, requests)
+    }
+
+    /// Marks a prepared slot after its write has been recorded.
+    pub fn mark_history_written(
+        &mut self,
+        view: nara_render_core::RenderViewId,
+        slot: &'static str,
+    ) {
+        self.context.mark_history_written(view, slot);
+    }
+
     /// Borrows the pooled transient declared by this feature for its current color stage.
     /// The view handle identifies its physical allocation across submissions.
     pub fn scratch_texture(&self) -> Option<&'a wgpu::TextureView> {
@@ -595,6 +619,11 @@ impl<'a, 'frame> RenderFeature3dPrepare<'a, 'frame> {
     /// Destination packet for the active feature hook.
     pub fn frame_packet(&self) -> &'frame RenderFramePacket {
         self.context.frame
+    }
+
+    /// Keeps a resource alive through verified completion of this target's commands.
+    pub fn retain_for_submission(&mut self, resource: impl Send + Sync + 'static) {
+        self.context.retain_for_submission(resource);
     }
 
     /// Queue writes run before the entire submission. Use [`Self::upload_buffer`] when
@@ -784,6 +813,14 @@ pub trait RenderFeature3d: Send + Sync + 'static {
     /// preparation before sampling it during recording.
     fn scratch_texture(&self, _view: &ExtractedView) -> Option<PooledTextureDescriptor> {
         None
+    }
+
+    /// Declares view histories for submission-wide admission before recording.
+    fn declare_history(
+        &self,
+        _view: &ExtractedView,
+        _graph: &mut nara_render_core::gpu::ViewGraph<'_>,
+    ) {
     }
 
     /// Describes one declared output when it is needed by this view.

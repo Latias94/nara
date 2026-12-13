@@ -12,6 +12,7 @@ struct OceanUniform {
     wind_speed: f32,
     amplitude_scale: f32,
     foam_threshold: f32,
+    displacement_limit: f32,
     bands: array<vec4f, 3>, // Patch size, inclusive k_min, exclusive k_max.
 }
 
@@ -206,7 +207,7 @@ fn pack_ocean_maps(@builtin(global_invocation_id) id: vec3u) {
     let foam = crest_coverage(jacobian, ocean.foam_threshold);
     let normal = unit(cross(vec3f(xz, slope.y, zz), vec3f(xx, slope.x, xz)), vec3f(0.0, 1.0, 0.0));
     textureStore(displacement_map, id.xy, id.z,
-        vec4f(clamp(displacement, vec3f(-65504.0), vec3f(65504.0)), foam));
+        vec4f(clamp(displacement, vec3f(-ocean.displacement_limit), vec3f(ocean.displacement_limit)), foam));
     textureStore(normal_map, id.xy, id.z,
         vec4f(select(-normal, normal, normal.y >= 0.0), clamp(jacobian, -65504.0, 65504.0)));
 }

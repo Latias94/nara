@@ -1,7 +1,7 @@
 use std::{
     collections::{HashMap, HashSet},
     sync::{
-        LazyLock, RwLock,
+        Arc, LazyLock, RwLock,
         atomic::{AtomicU64, Ordering},
     },
 };
@@ -53,6 +53,62 @@ impl Drop for GpuAllocation {
     fn drop(&mut self) {
         LIVE_ALLOCATIONS.write().unwrap().remove(&self.0);
         RETIREMENTS.fetch_add(1, Ordering::Release);
+    }
+}
+
+/// Logical backing bytes reserved by resident allocations and encoded GPU work.
+pub struct GpuByteBudget {
+    limit: u64,
+    used: Arc<AtomicU64>,
+}
+
+impl GpuByteBudget {
+    pub fn new(limit: u64) -> Self {
+        Self {
+            limit,
+            used: Arc::default(),
+        }
+    }
+
+    pub const fn limit(&self) -> u64 {
+        self.limit
+    }
+
+    pub fn used(&self) -> u64 {
+        self.used.load(Ordering::Relaxed)
+    }
+
+    pub fn reserve(&self, bytes: u64) -> Option<GpuByteReservation> {
+        self.used
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
+                used.checked_add(bytes).filter(|&next| next <= self.limit)
+            })
+            .ok()?;
+        Some(GpuByteReservation(Arc::new(ReservedBytes {
+            bytes,
+            used: self.used.clone(),
+        })))
+    }
+}
+
+/// Clones keep one reservation charged until its last owner, including submitted work, releases it.
+#[derive(Clone)]
+pub struct GpuByteReservation(Arc<ReservedBytes>);
+
+impl GpuByteReservation {
+    pub fn bytes(&self) -> u64 {
+        self.0.bytes
+    }
+}
+
+struct ReservedBytes {
+    bytes: u64,
+    used: Arc<AtomicU64>,
+}
+
+impl Drop for ReservedBytes {
+    fn drop(&mut self) {
+        self.used.fetch_sub(self.bytes, Ordering::Relaxed);
     }
 }
 
