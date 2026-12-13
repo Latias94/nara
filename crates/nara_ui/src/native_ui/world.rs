@@ -29,13 +29,37 @@ mod keyboard;
 use keyboard::KeyboardBatch;
 
 #[derive(Default, Resource)]
-pub(super) struct WorldUiRoutes {
+pub(crate) struct WorldUiRoutes {
     seats: (InputSeatId, UiInputSeats),
     active: BTreeMap<(WindowId, InputSeatId, Pointer), Route>,
     stale: BTreeMap<WindowId, RenderPresentationStamp>,
     dirty_cursors: BTreeSet<WindowId>,
     navigation: BTreeMap<(WindowId, InputSeatId), NavigationRoute>,
     ime_windows: BTreeSet<WindowId>,
+    /// Tracks `(effective_focused, last_native_focused)` per window so synthetic
+    /// `InputWindowEvent::Focused` edges stay consistent with `FretOverlay::on_frame_presented`
+    /// even when a headless/Xvfb window never receives native WM focus, while any native
+    /// `Window.focused` transition immediately resynchronizes the effective state.
+    window_focus: HashMap<WindowId, (bool, bool)>,
+}
+
+impl WorldUiRoutes {
+    pub(crate) fn window_focused(&self, window: WindowId, native_focused: bool) -> bool {
+        self.window_focus
+            .get(&window)
+            .map_or(native_focused, |&(effective, last_native)| {
+                if last_native != native_focused {
+                    native_focused
+                } else {
+                    effective
+                }
+            })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn record_synthetic_focus(&mut self, window: WindowId, focused: bool, native: bool) {
+        self.window_focus.insert(window, (focused, native));
+    }
 }
 
 #[derive(SystemParam)]
@@ -56,7 +80,7 @@ pub(super) struct Projection<'w, 's> {
 
 #[derive(Default)]
 struct RouteScratch {
-    focus: HashMap<WindowId, bool>,
+    seen_windows: BTreeSet<WindowId>,
     candidates: Vec<Candidate>,
     keyboard_targets: Vec<UiId>,
 }
@@ -156,6 +180,7 @@ pub(super) fn route_world_ui(
         dirty_cursors,
         navigation,
         ime_windows,
+        window_focus,
     } = &mut *routes;
     let seats = &settings.seats;
     let single = if seats.multiple.seats.is_none() {
@@ -198,11 +223,25 @@ pub(super) fn route_world_ui(
         valid
     });
     let RouteScratch {
-        focus,
+        seen_windows,
         candidates,
         keyboard_targets,
     } = &mut *projection.scratch;
-    focus.clear();
+    seen_windows.clear();
+    for (window, ..) in &windows {
+        seen_windows.insert(window.id);
+        let native = window.focused;
+        window_focus
+            .entry(window.id)
+            .and_modify(|(effective, last_native)| {
+                if *last_native != native {
+                    *effective = native;
+                    *last_native = native;
+                }
+            })
+            .or_insert((native, native));
+    }
+    window_focus.retain(|id, _| seen_windows.contains(id));
     for index in 0..input.edges().len() {
         let screen_continues = if index >= projection.screen.deferred_from {
             projection
@@ -222,7 +261,13 @@ pub(super) fn route_world_ui(
         let window = WindowId::new(edge.window.get());
         if let InputEdgeKind::Window(event) = edge.kind {
             if let InputWindowEvent::Focused(focused) = event {
-                focus.insert(window, focused);
+                let native = windows
+                    .iter()
+                    .any(|(candidate, ..)| candidate.id == window && candidate.focused);
+                window_focus
+                    .entry(window)
+                    .and_modify(|(effective, _)| *effective = focused)
+                    .or_insert((focused, native));
             } else if let Some(stamp) = projection.pointer.presentation_stamp(window) {
                 stale.insert(window, stamp);
             }
@@ -233,7 +278,13 @@ pub(super) fn route_world_ui(
                     | InputWindowEvent::SurfaceRetired
             );
             if lost {
-                focus.insert(window, false);
+                let native = windows
+                    .iter()
+                    .any(|(candidate, ..)| candidate.id == window && candidate.focused);
+                window_focus
+                    .entry(window)
+                    .and_modify(|(effective, _)| *effective = false)
+                    .or_insert((false, native));
                 navigation.retain(|&(owner, _), _| owner != window);
                 blur_presented(&mut surfaces, &mut output, Some(window));
             }
@@ -260,11 +311,15 @@ pub(super) fn route_world_ui(
         if !seats.contains(seat) {
             continue;
         }
-        let focused = *focus.entry(window).or_insert_with(|| {
-            windows
-                .iter()
-                .any(|(candidate, ..)| candidate.id == window && candidate.focused)
-        });
+        let focused = window_focus
+            .entry(window)
+            .or_insert_with(|| {
+                let native = windows
+                    .iter()
+                    .any(|(candidate, ..)| candidate.id == window && candidate.focused);
+                (native, native)
+            })
+            .0;
         let world_stamp = projection
             .pointer
             .presentation_stamp(window)
@@ -389,11 +444,16 @@ pub(super) fn route_world_ui(
         }
     }
     navigation.retain(|&(window, seat), route| {
-        if !*focus.entry(window).or_insert_with(|| {
-            windows
-                .iter()
-                .any(|(candidate, ..)| candidate.id == window && candidate.focused)
-        }) {
+        if !window_focus
+            .entry(window)
+            .or_insert_with(|| {
+                let native = windows
+                    .iter()
+                    .any(|(candidate, ..)| candidate.id == window && candidate.focused);
+                (native, native)
+            })
+            .0
+        {
             return false;
         }
         let world_stamp = projection
@@ -419,7 +479,9 @@ pub(super) fn route_world_ui(
     let mut detached = ui.detached_routes.borrow_mut();
     for (window, mut hint, mut ime, mut client) in &mut windows {
         let window_id = window.id;
-        let focused = focus.get(&window_id).copied().unwrap_or(window.focused);
+        let focused = window_focus
+            .get(&window_id)
+            .map_or(window.focused, |&(effective, _)| effective);
         let world_stamp = projection
             .pointer
             .presentation_stamp(window_id)

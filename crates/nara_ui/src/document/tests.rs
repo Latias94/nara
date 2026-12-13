@@ -108,8 +108,13 @@ template Hud {
     let pointers = [PointerId::Mouse, PointerId::Touch(2)];
     let mut points = [[0.0; 2]; 2];
     for (index, (id, key)) in pointers.into_iter().zip(["first", "second"]).enumerate() {
-        let node = document.tree.find_by_key(document.root(), key).unwrap();
+        let node = document
+            .inner
+            .tree
+            .find_by_key(document.root(), key)
+            .unwrap();
         document
+            .inner
             .tree
             .set_drag_source(node, Some(DragPayload::new(DragKindId(1), index as u64)));
         let point = center(&document, node);
@@ -157,9 +162,10 @@ fn secondary_transfer_reports_its_actual_capture_button() -> Result<(), Blueprin
     let mut document = UiDocument::new(parse_blueprint(SOURCE)?, "Hud")?;
     document.prepare(metrics(), 1.0, 0.0)?;
     let root = document.root();
-    let node = document.tree.find_by_key(root, "pulse").unwrap();
+    let node = document.inner.tree.find_by_key(root, "pulse").unwrap();
     let point = center(&document, node);
     document
+        .inner
         .tree
         .set_drag_source(node, Some(DragPayload::new(DragKindId(1), 1)));
     let key = PointerSequenceKey {
@@ -169,15 +175,18 @@ fn secondary_transfer_reports_its_actual_capture_button() -> Result<(), Blueprin
         sequence: PhysicalSequenceId(1),
     };
     let gesture = document
+        .inner
         .tree
         .begin_pointer_sequence(root, SeatId::PRIMARY, key, point, 1)
         .unwrap();
     document
+        .inner
         .tree
         .register_transfer_drag_candidate(gesture, node, 1, 6.0, false)
         .unwrap();
-    let _ = document.tree.seal_pointer_sequence(gesture);
+    let _ = document.inner.tree.seal_pointer_sequence(gesture);
     let _ = document
+        .inner
         .tree
         .advance_pointer_sequence(key, [point[0] + 24.0, point[1]], 2);
     assert!(document.captures_pointer(PointerId::Mouse));
@@ -185,7 +194,7 @@ fn secondary_transfer_reports_its_actual_capture_button() -> Result<(), Blueprin
         document.mouse_capture_button(),
         Some(PointerButton::Secondary)
     );
-    let _ = document.tree.cancel_pointer_sequence(key);
+    let _ = document.inner.tree.cancel_pointer_sequence(key);
     assert!(!document.captures_pointer(PointerId::Mouse));
     Ok(())
 }
@@ -202,6 +211,7 @@ fn redundant_paint_keeps_the_draw_list_cache_key() -> Result<(), BlueprintError>
     let glyph = document.draw_list().glyphs()[0];
     assert_eq!(
         document
+            .inner
             .text
             .font(glyph.key.font_id)
             .unwrap()
@@ -279,8 +289,12 @@ fn accesskit_projects_and_activates_a_base_button() -> Result<(), BlueprintError
 
     let mut document = UiDocument::new(parse_blueprint(SOURCE)?, "Hud")?;
     document.prepare(metrics(), 1.0, 0.0)?;
-    let button = document.tree.find_by_key(document.root(), "pulse").unwrap();
-    let target = NodeId(document.tree.semantics_id(button));
+    let button = document
+        .inner
+        .tree
+        .find_by_key(document.root(), "pulse")
+        .unwrap();
+    let target = NodeId(document.inner.tree.semantics_id(button));
     let mut accessibility = Accessibility::default();
     accessibility.set_active(true);
     let updates = document.accessibility_updates(
@@ -307,7 +321,7 @@ fn accesskit_projects_and_activates_a_base_button() -> Result<(), BlueprintError
     ));
     assert!(
         matches!(document.drain_actions().as_slice(), [UiAction::Trigger { source, action, .. }]
-        if *source == button && document.data.action_interner().resolve(*action) == Some("hud.pulse"))
+        if *source == button && document.inner.data.action_interner().resolve(*action) == Some("hud.pulse"))
     );
     Ok(())
 }
@@ -336,6 +350,7 @@ template Hud {
     let mut document = UiDocument::new(parse_blueprint(source)?, "Hud")?;
     document.prepare(metrics(), 1.0, 0.0)?;
     let previous = document
+        .inner
         .tree
         .find_by_key(document.root(), "previous")
         .unwrap();
@@ -343,12 +358,13 @@ template Hud {
     let error = document.patch(candidate).unwrap_err();
     assert!(error.to_string().contains("duplicate row key"), "{error}");
     assert_eq!(
-        document.tree.find_by_key(document.root(), "previous"),
+        document.inner.tree.find_by_key(document.root(), "previous"),
         Some(previous)
     );
-    assert_eq!(document.tree.focused(), Some(previous));
+    assert_eq!(document.inner.tree.focused(), Some(previous));
     assert!(
         document
+            .inner
             .tree
             .find_by_key(document.root(), "candidate")
             .is_none()
@@ -384,16 +400,17 @@ template Hud {
     let mut document = UiDocument::new(parse_blueprint(source)?, "Hud")?;
     document.prepare(metrics(), 1.0, 0.0)?;
     let root = document.root();
-    let switch = document.tree.find_by_key(root, "power").unwrap();
-    let trigger = document.tree.find_by_key(root, "trigger").unwrap();
-    let previous = document.tree.find_by_key(root, "previous").unwrap();
-    let control = document.controls.control(switch).unwrap();
+    let switch = document.inner.tree.find_by_key(root, "power").unwrap();
+    let trigger = document.inner.tree.find_by_key(root, "trigger").unwrap();
+    let previous = document.inner.tree.find_by_key(root, "previous").unwrap();
+    let control = document.inner.controls.control(switch).unwrap();
     assert!(
         document
+            .inner
             .controls
             .handle(
-                &mut document.tree,
-                &mut document.data,
+                &mut document.inner.tree,
+                &mut document.inner.data,
                 root,
                 ControlInput {
                     target: trigger,
@@ -406,19 +423,27 @@ template Hud {
     );
     document.publish_actions()?;
     document.set_focus(Some(previous));
-    let before = document.data.snapshot();
+    let before = document.inner.data.snapshot();
     let error = document.patch(candidate).unwrap_err();
     assert!(error.to_string().contains("duplicate row key"), "{error}");
     assert_eq!(document.root(), root);
-    assert_eq!(document.tree.find_by_key(root, "previous"), Some(previous));
-    assert_eq!(document.tree.find_by_key(root, "candidate"), None);
-    assert_eq!(document.tree.focused(), Some(previous));
-    assert_eq!(document.controls.control(switch), Some(control));
     assert_eq!(
-        document.controls.state(control).unwrap().accepted_value(),
+        document.inner.tree.find_by_key(root, "previous"),
+        Some(previous)
+    );
+    assert_eq!(document.inner.tree.find_by_key(root, "candidate"), None);
+    assert_eq!(document.inner.tree.focused(), Some(previous));
+    assert_eq!(document.inner.controls.control(switch), Some(control));
+    assert_eq!(
+        document
+            .inner
+            .controls
+            .state(control)
+            .unwrap()
+            .accepted_value(),
         &UiValue::Bool(true)
     );
-    assert_eq!(document.data.snapshot(), before);
+    assert_eq!(document.inner.data.snapshot(), before);
     Ok(())
 }
 
@@ -430,8 +455,9 @@ template Hud { box { width: width_at_mount } }"#;
     let mut document = UiDocument::new(parse_blueprint(source)?, "Hud")?;
     let environment = SurfaceEnvironment::new(metrics(), 2.0, 2.0);
     document
+        .inner
         .data
-        .set_surface_environment(&document.tree, document.root(), environment);
+        .set_surface_environment(&document.inner.tree, document.root(), environment);
     let copy = document.detached()?;
     assert_eq!(copy.live_environment(), Some(environment));
     Ok(())
@@ -460,14 +486,14 @@ template Hud {
     let mut document = UiDocument::new(parse_blueprint(source)?, "Hud")?;
     document.prepare(metrics(), 1.0, 0.0)?;
     let root = document.root();
-    let button = document.tree.find_by_key(root, "pulse").unwrap();
+    let button = document.inner.tree.find_by_key(root, "pulse").unwrap();
     document.set_focus(Some(button));
     document.dispatch(press(KeyCode::Enter));
-    let show = document.data.path("show");
-    assert!(document.data.set(show, UiValue::Bool(true)));
+    let show = document.inner.data.path("show");
+    assert!(document.inner.data.set(show, UiValue::Bool(true)));
     let error = document.publish_actions().unwrap_err();
     assert!(error.to_string().contains("duplicate row key"), "{error}");
-    assert!(document.data.set(show, UiValue::Bool(false)));
+    assert!(document.inner.data.set(show, UiValue::Bool(false)));
     assert!(
         matches!(document.drain_actions().as_slice(), [UiAction::Trigger { source, .. }] if *source == button)
     );
@@ -489,7 +515,7 @@ fn idle_frame_observes_the_published_draw_list() -> Result<(), BlueprintError> {
     }
     let observer = Arc::new(Observer::default());
     let mut document = UiDocument::new(parse_blueprint(SOURCE)?, "Hud")?;
-    document.tree.set_observer(Some(observer.clone()));
+    document.inner.tree.set_observer(Some(observer.clone()));
     document.prepare(metrics(), 1.0, 0.0)?;
     let revision = document.prepared_revision();
     document.prepare(metrics(), 1.0, 0.0)?;
@@ -530,8 +556,8 @@ fn retrying_an_extraction_does_not_advance_the_clock_twice() -> Result<(), Bluep
             ..stamp
         },
     )?;
-    assert_eq!(document.clock.frame_epoch, 1);
-    assert_eq!(document.clock.monotonic_ns, 250_000_000);
+    assert_eq!(document.inner.clock.frame_epoch, 1);
+    assert_eq!(document.inner.clock.monotonic_ns, 250_000_000);
     document.prepare_render_frame(
         metrics(),
         surface,
@@ -541,8 +567,8 @@ fn retrying_an_extraction_does_not_advance_the_clock_twice() -> Result<(), Bluep
             ..stamp
         },
     )?;
-    assert_eq!(document.clock.frame_epoch, 2);
-    assert_eq!(document.clock.monotonic_ns, 500_000_000);
+    assert_eq!(document.inner.clock.frame_epoch, 2);
+    assert_eq!(document.inner.clock.monotonic_ns, 500_000_000);
     Ok(())
 }
 
@@ -654,7 +680,7 @@ template Hud {
         assert_ne!(glyph.key.glyph_id, 0);
         let id = glyph.key.font_id;
         assert_eq!(
-            document.text.font(id).unwrap().face.data.data(),
+            document.inner.text.font(id).unwrap().face.data.data(),
             CALLSIGN_FONT
         );
         #[cfg(feature = "wgpu")]
@@ -752,13 +778,19 @@ template Hud {
                 [slice.left, slice.right, slice.top, slice.bottom] == [2.0, 3.0, 4.0, 5.0])))
     );
     let node = document
+        .inner
         .tree
         .find_by_key(document.root(), "atlas_panel")
         .unwrap();
-    let kind = document.tree.kind(node).cloned();
-    assert!(document.tree.atlas_region(node).is_some());
+    let kind = document.inner.tree.kind(node).cloned();
+    assert!(document.inner.tree.atlas_region(node).is_some());
     assert_eq!(
-        document.tree.texture_resource(node).unwrap().resolution,
+        document
+            .inner
+            .tree
+            .texture_resource(node)
+            .unwrap()
+            .resolution,
         Some(TextureResolution::Ready(page))
     );
     let key = document.draw_list().cache_key();
@@ -766,7 +798,7 @@ template Hud {
     document.prepare(metrics(), 1.0, 0.0)?;
     assert_eq!(document.draw_list().cache_key(), key);
     assert_eq!(document.prepared_revision(), revision);
-    assert_eq!(document.tree.kind(node), kind.as_ref());
+    assert_eq!(document.inner.tree.kind(node), kind.as_ref());
 
     let regular = TextureId(3);
     assert!(
@@ -775,9 +807,14 @@ template Hud {
             .set_texture_resolution(&uri, TextureResolution::Ready(regular))
     );
     document.prepare(metrics(), 1.0, 0.0)?;
-    assert!(document.tree.atlas_region(node).is_none());
+    assert!(document.inner.tree.atlas_region(node).is_none());
     assert_eq!(
-        document.tree.texture_resource(node).unwrap().resolution,
+        document
+            .inner
+            .tree
+            .texture_resource(node)
+            .unwrap()
+            .resolution,
         Some(TextureResolution::Ready(regular))
     );
     Ok(())
@@ -791,6 +828,7 @@ template Hud {
 }"#;
     let mut document = UiDocument::new(parse_blueprint(source)?, "Hud")?;
     let node = document
+        .inner
         .tree
         .find_by_key(document.root(), "preview")
         .unwrap();
@@ -831,7 +869,7 @@ fn viewport_atlas_fallback_uses_page_texture_and_uv_without_primary_texture()
     let (mut document, node, page) = viewport_with_atlas_fallback()?;
     document.prepare(metrics(), 1.0, 0.0)?;
     assert!(matches!(
-        document.tree.kind(node),
+        document.inner.tree.kind(node),
         Some(NodeKind::Viewport { texture: None, .. })
     ));
     assert!(
@@ -860,14 +898,28 @@ fn atlas_mapping_restores_node_and_resource_when_observer_panics() -> Result<(),
     }
     let (mut document, node, _) = viewport_with_atlas_fallback()?;
     document.prepare(metrics(), 1.0, 0.0)?;
-    let logical = document.tree.kind(node).cloned();
-    let resource = document.tree.texture_resource(node).copied();
-    document.tree.set_observer(Some(Arc::new(PanicObserver)));
-    document.tree.mark_dirty(node, DirtyFlags::PAINT);
+    let logical = document.inner.tree.kind(node).cloned();
+    let resource = document.inner.tree.texture_resource(node).copied();
+    document
+        .inner
+        .tree
+        .set_observer(Some(Arc::new(PanicObserver)));
+    document.inner.tree.mark_dirty(node, DirtyFlags::PAINT);
     assert!(catch_unwind(AssertUnwindSafe(|| document.prepare(metrics(), 1.0, 0.0))).is_err());
-    assert_eq!(document.tree.kind(node), logical.as_ref());
-    assert_eq!(document.tree.texture_resource(node), resource.as_ref());
-    document.tree.set_observer(None);
+    assert_eq!(document.inner.tree.kind(node), logical.as_ref());
+    assert_eq!(
+        document.inner.tree.texture_resource(node),
+        resource.as_ref()
+    );
+    document.inner.tree.set_observer(None);
     document.prepare(metrics(), 1.0, 0.0)?;
     Ok(())
+}
+
+#[test]
+fn ui_document_stays_pointer_sized_on_the_stack() {
+    assert_eq!(
+        std::mem::size_of::<UiDocument>(),
+        std::mem::size_of::<usize>()
+    );
 }

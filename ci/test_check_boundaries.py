@@ -336,7 +336,7 @@ class Dev3dFeatureTests(unittest.TestCase):
         with Path("Cargo.toml").open("rb") as manifest:
             features = check_boundaries.tomllib.load(manifest)["features"]
         self.assertEqual(features["dev-2d"], [
-            "desktop-winit", "render-2d", "physics-2d", "nav-2d", "audio-device", "gamepad",
+            "desktop-winit", "render-2d", "physics-2d", "nav-2d", "nav-bake-2d", "audio-device", "gamepad",
             "scene-cooked", "content", "replay", "presentation-ui", "asset-image-import", "shader-wesl",
             "gpu-timestamps", "debug-hud", "save",
         ])

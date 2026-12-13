@@ -66,7 +66,8 @@ replaceable without changing game systems.
   `bake-3d` adds Recast for Cook and explicit baker users.
 - `nara_audio` owns ECS playback, streams, mixer buses, spatial audio, and meters. Kira remains
   behind that API and supplies a headless mock backend. Native output uses CPAL, with ALSA via
-  `audio-device` on Linux. The full profiles select `audio-pipewire` for PipeWire with ALSA fallback.
+  `audio-device` on Linux. The full profiles keep `audio-device` portable without PipeWire headers,
+  while `audio-pipewire` opts into native PipeWire with ALSA fallback.
   Browser devices use WebAudio.
 
 ## Consequences & Trade-offs

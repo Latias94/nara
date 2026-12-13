@@ -32,6 +32,7 @@ use crate::{
 };
 
 mod world;
+pub(crate) use world::WorldUiRoutes;
 
 pub const SCREEN_UI_PASS: PassId = PassId("fret.ui.screen");
 pub const WORLD_UI_PASS: PassId = PassId("fret.ui.world");

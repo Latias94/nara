@@ -792,12 +792,22 @@ fn project_ime_rect(
 }
 
 fn set_ime(world: &mut World, id: WindowId, (ime, client): (WindowImeState, WindowImeClient)) {
-    if let Some((window, mut current, mut current_client)) = world
+    let native_focused = world
+        .query::<&Window>()
+        .iter(world)
+        .find(|window| window.id == id)
+        .is_some_and(|window| window.focused);
+    let focused = world
+        .get_resource::<crate::native_ui::WorldUiRoutes>()
+        .map_or(native_focused, |routes| {
+            routes.window_focused(id, native_focused)
+        });
+    if let Some((_, mut current, mut current_client)) = world
         .query::<(&Window, &mut WindowImeState, &mut WindowImeClient)>()
         .iter_mut(world)
         .find(|(window, ..)| window.id == id)
     {
-        let (ime, client) = if window.focused {
+        let (ime, client) = if focused {
             (ime, client)
         } else {
             Default::default()

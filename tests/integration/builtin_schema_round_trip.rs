@@ -24,7 +24,9 @@ use nara::{
     },
     render_core::RenderViewId,
     render_data::{
-        FogVolume3d, FoliageField3dSource, Lightmap3dSource, Terrain3dSource, VolumetricClouds3d,
+        BloomSettings, ColorGradingSettings, FogVolume3d, FoliageField3dSource, FxaaSettings,
+        HdrSettings, Lightmap3dSource, MotionVectors3d, OutlineSettings3d, ScreenFadeSettings,
+        SharpenSettings, TemporalJitter3d, Terrain3dSource, VignetteSettings, VolumetricClouds3d,
         VolumetricFog3d, VolumetricGodrays3d, Water3d, WaterFloater3d, WorldInteractor3d,
     },
     render2d::{camera::CameraTracking2d, sprite_render::SpriteRenderPlugin},
@@ -190,6 +192,16 @@ fn every_builtin_has_a_unique_catalog_entry_and_matching_postcard_default() {
         Outline3d,
         ProceduralSky,
         GtaoSettings,
+        HdrSettings,
+        SharpenSettings,
+        BloomSettings,
+        VignetteSettings,
+        ScreenFadeSettings,
+        FxaaSettings,
+        ColorGradingSettings,
+        OutlineSettings3d,
+        MotionVectors3d,
+        TemporalJitter3d,
         DepthOfFieldSettings,
         MotionBlurSettings,
         SsrSettings,
@@ -255,7 +267,7 @@ fn every_builtin_has_a_unique_catalog_entry_and_matching_postcard_default() {
         VehicleInput3d,
         Tags,
     );
-    assert_eq!(ids.len(), 101);
+    assert_eq!(ids.len(), 111);
 
     let collider = check_schema::<SpringCollider3d>(&catalog, runtime);
     assert!(collider.authoring_initial_value().is_none());

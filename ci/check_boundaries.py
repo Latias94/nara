@@ -620,15 +620,15 @@ def check_release_files():
 
 def check_linux_audio():
     target = ("--target", "x86_64-unknown-linux-gnu", "--no-default-features")
-    portable = packages("-p", "nara", *target, "--features", "audio-device")
-    if not {"nara_audio", "cpal", "alsa"} <= portable:
-        raise SystemExit("Linux audio-device must enable CPAL with ALSA")
-    if any(name == "pipewire" or name.startswith("pipewire-") for name in portable):
-        raise SystemExit("Linux audio-device must work without PipeWire")
-    for profile in ("full-2d", "full-3d"):
-        graph = packages("-p", "nara", *target, "--features", profile)
-        if not {"nara_audio", "alsa", "pipewire"} <= graph:
-            raise SystemExit(f"Linux {profile} must include PipeWire and its ALSA fallback")
+    for profile in ("audio-device", "full-2d", "full-3d"):
+        portable = packages("-p", "nara", *target, "--features", profile)
+        if not {"nara_audio", "cpal", "alsa"} <= portable:
+            raise SystemExit(f"Linux {profile} must enable CPAL with ALSA")
+        if any(name == "pipewire" or name.startswith("pipewire-") for name in portable):
+            raise SystemExit(f"Linux {profile} must work without PipeWire")
+    pipewire = packages("-p", "nara", *target, "--features", "audio-pipewire")
+    if not {"nara_audio", "alsa", "pipewire"} <= pipewire:
+        raise SystemExit("Linux audio-pipewire must include PipeWire and its ALSA fallback")
 
 
 if __name__ == "__main__":

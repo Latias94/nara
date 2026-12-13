@@ -1492,15 +1492,28 @@ fn srgb_identity_lut_preserves_dark_tones_and_reuses_texture_on_edit() {
     });
     let (graded, report) = target.draw_with_world(&mut renderer, &world, &input);
     assert_eq!(report.work.issued_texture_write_calls, 1);
+    // The post-process output applies triangular 8-bit sRGB dithering (-1..+1 LSB) on top of
+    // the 16^3 trilinear LUT, so exact integer red steps stay within 1 LSB while fractional
+    // green/blue channels may land up to 2 LSB from the undithered baseline in the extreme tails.
+    let mut extreme_tail_channels = 0usize;
     for (x, (graded, baseline)) in graded.iter().zip(&baseline).enumerate() {
         assert!(graded[0].abs_diff((x % 29 + 4) as u8) <= 1);
-        assert!(
-            graded
-                .iter()
-                .zip(baseline)
-                .all(|(a, b)| a.abs_diff(*b) <= 1)
-        );
+        for (&a, &b) in graded.iter().zip(baseline) {
+            let diff = a.abs_diff(b);
+            assert!(
+                diff <= 2,
+                "pixel {x}: graded={graded:?} baseline={baseline:?}"
+            );
+            if diff == 2 {
+                extreme_tail_channels += 1;
+            }
+        }
     }
+    assert!(
+        extreme_tail_channels <= graded.len() * 4 / 20,
+        "too many dither tails ({extreme_tail_channels}) across {} channels",
+        graded.len() * 4
+    );
     assert!(
         graded[..29]
             .windows(2)

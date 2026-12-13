@@ -963,3 +963,51 @@ fn adapted_image_publication_uses_the_physical_target_and_exact_source_generatio
             .is_none()
     );
 }
+
+#[test]
+fn set_ime_honors_synthetic_window_focus_when_native_window_is_unfocused() {
+    let window = Window {
+        focused: false,
+        resolution: WindowResolution::new(320, 200),
+        ..Default::default()
+    };
+    let mut world = World::new();
+    let entity = world
+        .spawn((
+            window.clone(),
+            WindowImeState::default(),
+            WindowImeClient::default(),
+        ))
+        .id();
+    let desired = WindowImeState {
+        enabled: true,
+        candidate_rect: Some(WindowImeRect::new([12.0, 24.0], [2.0, 18.0])),
+    };
+    let client = WindowImeClient::allocate();
+
+    // Without synthetic focus, an unfocused native window clears IME.
+    set_ime(&mut world, window.id, (desired, client));
+    assert_eq!(
+        world.get::<WindowImeState>(entity),
+        Some(&WindowImeState::default())
+    );
+
+    // With synthetic InputWindowEvent::Focused(true) recorded on WorldUiRoutes, IME is preserved.
+    let mut routes = crate::native_ui::WorldUiRoutes::default();
+    routes.record_synthetic_focus(window.id, true, false);
+    world.insert_resource(routes);
+    set_ime(&mut world, window.id, (desired, client));
+    assert_eq!(world.get::<WindowImeState>(entity), Some(&desired));
+    assert_eq!(world.get::<WindowImeClient>(entity), Some(&client));
+
+    // A native Window.focused transition immediately resynchronizes focus.
+    world
+        .resource_mut::<crate::native_ui::WorldUiRoutes>()
+        .record_synthetic_focus(window.id, true, true);
+    world.get_mut::<Window>(entity).unwrap().focused = false;
+    set_ime(&mut world, window.id, (desired, client));
+    assert_eq!(
+        world.get::<WindowImeState>(entity),
+        Some(&WindowImeState::default())
+    );
+}
