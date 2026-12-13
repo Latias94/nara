@@ -1,4 +1,7 @@
-use super::schedule::texture;
+use super::{
+    schedule::texture,
+    screen_lighting::{INDIRECT_FORMAT as FORMAT, NEUTRAL_INDIRECT},
+};
 use crate::shader::builtin::GTAO;
 use bytemuck::{Pod, Zeroable};
 use nara_core::{Mat4, Vec3};
@@ -7,11 +10,13 @@ use nara_render_core::{
     Extent2d, ExtractedView, RenderViewId, ViewportRect,
     gpu::{
         PooledTextureDescriptor, RenderPassContext, RenderTargetView, ViewPassResources,
-        WgpuRenderError, begin_color_pass, bind_group, buffer_binding, texture_binding,
+        ViewTemporalContext, WgpuRenderError, begin_color_pass, bind_group, buffer_binding,
+        texture_binding,
     },
 };
 
-use crate::{GtaoSettings, ViewJitter3d};
+use crate::{GtaoSettings, Render3dShared, ViewJitter3d};
+use nara_render_data::SsilSettings;
 
 use super::{
     motion::MotionBindings,
@@ -20,7 +25,8 @@ use super::{
     schedule, set_viewport, validate_viewport,
 };
 
-const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::R8Unorm;
+mod history;
+pub(super) use history::history_descriptors;
 pub(super) const NORMAL_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 const EVALUATE: &str = "nara_3d_gtao";
 const BLUR: &str = "nara_3d_gtao_blur";
@@ -39,6 +45,7 @@ pub(super) struct GtaoPipelines {
     evaluate: wgpu::RenderPipeline,
     blur: wgpu::RenderPipeline,
     pending: Option<(RenderViewId, wgpu::Buffer)>,
+    history: history::OpaqueHistory,
 }
 
 impl GtaoPipelines {
@@ -51,6 +58,7 @@ impl GtaoPipelines {
             evaluate: create_pipeline(device, &shader, EVALUATE, "fs_gtao", FORMAT),
             blur: create_pipeline(device, &shader, BLUR, "fs_gtao_blur", FORMAT),
             pending: None,
+            history: history::OpaqueHistory::new(device, &shader),
         }
     }
 
@@ -62,16 +70,45 @@ impl GtaoPipelines {
     pub(super) fn evaluate(
         &mut self,
         context: &mut RenderPassContext<'_>,
-        (view, jitter): (&ExtractedView, ViewJitter3d),
-        settings: GtaoSettings,
-        depth: RenderTargetView<'_>,
-        raw: RenderTargetView<'_>,
+        (view, jitter, temporal): (&ExtractedView, ViewJitter3d, ViewTemporalContext),
+        (ao, ssil): (Option<GtaoSettings>, Option<SsilSettings>),
+        (depth, raw): (RenderTargetView<'_>, RenderTargetView<'_>),
+        neutral: &wgpu::TextureView,
     ) -> Result<(), WgpuRenderError> {
         self.clear_pending();
         validate_attachments(view.viewport, depth, None, raw)?;
-        let uniform = GtaoView::new(view, settings, jitter).ok_or(
-            WgpuRenderError::InvalidTarget("3D GTAO requires a valid camera and active settings"),
-        )?;
+        let mut uniform = GtaoView::for_reconstruction(
+            view,
+            ao.map_or(0.0, |ao| ao.radius),
+            ao.map_or(0.0, |ao| ao.intensity),
+            jitter,
+        )
+        .ok_or(WgpuRenderError::InvalidTarget(
+            "3D screen-space lighting requires a valid camera",
+        ))?;
+        let history = if let Some(settings) = ssil {
+            let history = self.history.previous(context, view, temporal, neutral)?;
+            if history.valid {
+                let previous = Mat4::from_translation(jitter.previous_ndc.extend(0.0))
+                    * temporal.prev_relative_world_to_clip;
+                let delta = (Vec3::from_array(uniform.origin).as_dvec3()
+                    - temporal.prev_origin.as_dvec3())
+                .as_vec3();
+                uniform.relative_to_prev =
+                    (previous * Mat4::from_translation(delta)).to_cols_array_2d();
+                uniform.prev_clip_to_relative = previous.inverse().to_cols_array_2d();
+                uniform.ssil = [
+                    settings.radius,
+                    settings.intensity,
+                    settings.max_radiance,
+                    settings.temporal_blend,
+                ];
+                uniform.bounce_limit = settings.bounce_limit / settings.intensity.max(1.0);
+            }
+            history.views
+        } else {
+            std::array::from_fn(|_| neutral.clone())
+        };
         let uniform = context.upload_buffer(
             "nara_3d_gtao_view",
             wgpu::BufferUsages::UNIFORM,
@@ -82,12 +119,12 @@ impl GtaoPipelines {
             (
                 &self.evaluate,
                 EVALUATE,
-                wgpu::LoadOp::Clear(wgpu::Color::WHITE),
+                wgpu::LoadOp::Clear(NEUTRAL_INDIRECT),
             ),
             view.viewport,
             &uniform,
             depth,
-            None,
+            LightingInput::History(&history),
             raw,
         );
         // The graph records evaluate and then blur before advancing to the next view.
@@ -110,14 +147,26 @@ impl GtaoPipelines {
         validate_attachments(view.viewport, depth, Some(raw), filtered)?;
         record(
             context,
-            (&self.blur, BLUR, wgpu::LoadOp::Clear(wgpu::Color::WHITE)),
+            (&self.blur, BLUR, wgpu::LoadOp::Clear(NEUTRAL_INDIRECT)),
             view.viewport,
             &uniform,
             depth,
-            Some(raw),
+            LightingInput::Raw(raw.view),
             filtered,
         );
         Ok(())
+    }
+
+    pub(super) fn capture(
+        &mut self,
+        context: &mut RenderPassContext<'_>,
+        view: &ExtractedView,
+        pass: ViewPassResources<'_>,
+        normalization: (f32, ViewTemporalContext),
+        neutral: &wgpu::TextureView,
+    ) -> Result<(), WgpuRenderError> {
+        self.history
+            .capture(context, view, pass, normalization, neutral)
     }
 }
 
@@ -216,18 +265,16 @@ struct GtaoView {
     radius: f32,
     padding: [f32; 3],
     world_to_view_normal: [[f32; 4]; 3],
+    relative_to_prev: [[f32; 4]; 4],
+    prev_clip_to_relative: [[f32; 4]; 4],
+    ssil: [f32; 4],
+    origin: [f32; 3],
+    bounce_limit: f32,
 }
 
 const VIEW_SIZE: Option<wgpu::BufferSize> = wgpu::BufferSize::new(size_of::<GtaoView>() as u64);
 
 impl GtaoView {
-    fn new(view: &ExtractedView, settings: GtaoSettings, jitter: ViewJitter3d) -> Option<Self> {
-        if !settings.is_active() {
-            return None;
-        }
-        Self::for_reconstruction(view, settings.radius, settings.intensity, jitter)
-    }
-
     fn for_reconstruction(
         view: &ExtractedView,
         radius: f32,
@@ -264,6 +311,8 @@ impl GtaoView {
                 world_to_view_normal.y_axis.extend(0.0).to_array(),
                 world_to_view_normal.z_axis.extend(0.0).to_array(),
             ],
+            origin: origin.to_array(),
+            ..Self::zeroed()
         })
     }
 }
@@ -287,25 +336,38 @@ fn validate_attachments(
     Ok(())
 }
 
+enum LightingInput<'a> {
+    Raw(&'a wgpu::TextureView),
+    History(&'a [wgpu::TextureView; 3]),
+}
+
 fn record(
     context: &mut RenderPassContext<'_>,
     (pipeline, label, load): (&wgpu::RenderPipeline, &str, wgpu::LoadOp<wgpu::Color>),
     viewport: ViewportRect,
     uniform: &wgpu::Buffer,
     depth: RenderTargetView<'_>,
-    raw: Option<RenderTargetView<'_>>,
+    input: LightingInput<'_>,
     output: RenderTargetView<'_>,
 ) {
-    let entries = [
+    let mut entries = vec![
         buffer_binding(0, uniform, 0, VIEW_SIZE),
         texture_binding(1, depth.view),
-        texture_binding(2, raw.unwrap_or(depth).view),
     ];
+    match input {
+        LightingInput::Raw(raw) => entries.push(texture_binding(2, raw)),
+        LightingInput::History(history) => entries.extend(
+            history
+                .iter()
+                .enumerate()
+                .map(|(i, view)| texture_binding(3 + i as u32, view)),
+        ),
+    }
     let binding = bind_group(
         context.device,
         label,
         &pipeline.get_bind_group_layout(0),
-        &entries[..2 + usize::from(raw.is_some())],
+        &entries,
     );
     {
         let mut pass = begin_color_pass(context.encoder, output.view, label, load);

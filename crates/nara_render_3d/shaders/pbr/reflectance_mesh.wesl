@@ -61,7 +61,7 @@ fn nara_surface_reflectance(input: Varyings, stock: SurfaceData, surface: Surfac
     let lobe = nara_surface_lobe(input, stock, surface, g, front, v);
     let no_v = clamp(dot(n, v), 0.0, 1.0);
     let f0 = clamp(material_f0(surface.base_color.rgb, surface.metallic, stock.transmission.y), vec3f(0.0), vec3f(1.0));
-    let visibility = surface_visibility(input.position.xy, (draw.flags & USES_SCENE_COLOR) == 0u);
+    let visibility = screen_indirect(input.position.xy, (draw.flags & USES_SCENE_COLOR) == 0u).a;
     let weight = surface.ao * specular_occlusion(no_v, visibility, surface.roughness)
         * nara_surface_layer_weight(input, stock, g, front, n, v);
     let transmission = fog_path(input.relative, view.fog, vec4f(0.0, 0.0, 0.0, view.eye.w), view.forward.xyz).w

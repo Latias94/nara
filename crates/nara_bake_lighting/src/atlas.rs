@@ -1,8 +1,8 @@
 use std::collections::{BTreeSet, HashMap};
 
 use nara_asset::{cooked::MAX_NPAK_ENTRY_BYTES, image::ImageExtent};
-use nara_core::{Vec2, Vec3};
-use nara_render_data::{LightmapAtlas3d, RenderLayers};
+use nara_core::{Vec2, Vec4};
+use nara_render_data::{LightmapAtlas3d, LightmapPageLayout, RenderLayers};
 
 use super::{BakeError, environment::Environment, invalid, trace::Tracer};
 
@@ -42,6 +42,7 @@ pub(super) fn bake(
     environments: &HashMap<RenderLayers, Environment>,
     size: u32,
     dry_run: bool,
+    layout: LightmapPageLayout,
     stop: &impl Fn() -> bool,
 ) -> Result<AtlasBake, BakeError> {
     let width = size as usize;
@@ -53,18 +54,47 @@ pub(super) fn bake(
             atlas: None,
         });
     }
-    let mut radiance = vec![Vec3::ZERO; texels.len()];
+    let coefficient_count = if layout.directional { 4 } else { 1 };
+    let mut pages = (0..layout.pages_per_set() as usize)
+        .map(|page| {
+            vec![
+                if page == coefficient_count {
+                    [1.0; 4]
+                } else {
+                    [0.0; 4]
+                };
+                texels.len()
+            ]
+        })
+        .collect::<Vec<_>>();
     for (index, texel) in texels.iter().enumerate() {
         if let Some(texel) = texel {
             let triangle = faces[texel.face].triangle;
             let environment = &environments[&tracer.triangles[triangle].layers];
-            radiance[index] =
-                tracer.irradiance(triangle, texel.bary, index as u64, environment, stop)?;
+            let lighting = tracer.irradiance(
+                triangle,
+                texel.bary,
+                index as u64,
+                environment,
+                &layout,
+                stop,
+            )?;
+            for (page, coefficient) in pages[..coefficient_count]
+                .iter_mut()
+                .zip(lighting.coefficients)
+            {
+                page[index] = coefficient.extend(1.0).to_array();
+            }
+            if let Some(mask) = pages.get_mut(coefficient_count) {
+                mask[index] = lighting.shadowmask;
+            }
         }
     }
-    let pixels = denoise(tracer, faces, width, &texels, &radiance, stop)?;
-    let pixels = dilate(faces, width, &texels, pixels, stop)?;
-    let atlas = LightmapAtlas3d::from_hdr_pixels(ImageExtent::new(size, size), vec![pixels])
+    for page in &mut pages {
+        let pixels = denoise(tracer, faces, width, &texels, page, stop)?;
+        *page = dilate(faces, width, &texels, pixels, stop)?;
+    }
+    let atlas = LightmapAtlas3d::from_gi_pages(ImageExtent::new(size, size), layout, pages)
         .map_err(invalid)?;
     Ok(AtlasBake {
         covered,
@@ -139,10 +169,10 @@ fn denoise(
     faces: &[UvTriangle],
     size: usize,
     texels: &[Option<Texel>],
-    pixels: &[Vec3],
+    pixels: &[[f32; 4]],
     stop: &impl Fn() -> bool,
 ) -> Result<Vec<[f32; 4]>, BakeError> {
-    let mut result = vec![[0.0; 4]; texels.len()];
+    let mut result = pixels.to_vec();
     for (index, texel) in texels.iter().enumerate() {
         if index.is_multiple_of(size) && stop() {
             return Err(BakeError::Interrupted);
@@ -152,7 +182,9 @@ fn denoise(
         };
         let face = &faces[texel.face];
         let normal = tracer.triangles[face.triangle].normal_at(texel.bary);
-        let center = pixels[index];
+        let center = Vec4::from_array(pixels[index]);
+        let mut minimum = center;
+        let mut maximum = center;
         let mut weighted = center;
         let mut total = 1.0;
         for neighbor in neighbors(index, size) {
@@ -164,18 +196,18 @@ fn denoise(
                 continue;
             }
             let other_normal = tracer.triangles[other_face.triangle].normal_at(other.bary);
-            let color = pixels[neighbor];
-            let difference =
-                (color - center).abs().max_element() / (0.04 + center.max_element() * 0.25);
+            let color = Vec4::from_array(pixels[neighbor]);
+            minimum = minimum.min(color);
+            maximum = maximum.max(color);
+            let difference = (color - center).abs().max_element()
+                / (0.04 + center.truncate().abs().max_element() * 0.25);
             let weight =
                 0.25 * normal.dot(other_normal).max(0.0).powi(8) / (1.0 + difference * difference);
             weighted += color * weight;
             total += weight;
         }
-        result[index] = (weighted / total)
-            .min(Vec3::splat(65_504.0))
-            .extend(1.0)
-            .to_array();
+        // The weighted mean remains in the page's original channel range.
+        result[index] = (weighted / total).clamp(minimum, maximum).to_array();
     }
     Ok(result)
 }

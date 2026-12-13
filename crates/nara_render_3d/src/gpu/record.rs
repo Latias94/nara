@@ -219,6 +219,11 @@ impl Gpu3dPass {
             .get(&view.id)
             .ok_or(WgpuRenderError::InvalidTarget("missing 3D view plan"))?;
         let [opaque, before, composite, after] = shared_plan.stages;
+        let has_decals = batches.has_decal_receivers(opaque.active)
+            && self
+                .effects
+                .as_ref()
+                .is_some_and(|effects| effects.has_decals(batches.layers, &batches.frustum));
         let before_transparent = before.active || composite.active;
         let after_transparent = after.active;
         let feature_depth = opaque.depth_prepass
@@ -338,7 +343,18 @@ impl Gpu3dPass {
             active_cascades,
         };
         if step == schedule::SHARED_PREPARE {
-            let feature_view = feature_base.build(context.target.format, None, None, None);
+            let depth = pass
+                .has_read(texture::DEPTH)
+                .then(|| pass.read(texture::DEPTH))
+                .transpose()?;
+            let mut feature_view = feature_base.build(
+                context.target.format,
+                None,
+                depth.map(|read| read.target.view),
+                None,
+            );
+            feature_view.opaque_depth_residency = depth.and_then(|read| read.allocation_id);
+            super::screen_lighting::feature_inputs(&mut feature_view, pass)?;
             let mut gpu = crate::RenderFeature3dPrepare {
                 context,
                 scratch: None,
@@ -459,12 +475,6 @@ impl Gpu3dPass {
                 );
             }
             schedule::GTAO | schedule::GTAO_BLUR => {
-                let ao =
-                    settings
-                        .and_then(|view| view.gtao)
-                        .ok_or(WgpuRenderError::InvalidTarget(
-                            "3D GTAO pass requires camera settings",
-                        ))?;
                 let pipelines = gpu
                     .gtao
                     .get_or_insert_with(|| GtaoPipelines::new(context.device));
@@ -477,7 +487,19 @@ impl Gpu3dPass {
                     })?
                     .target;
                 return if step == schedule::GTAO {
-                    pipelines.evaluate(context, (view, jitter), ao, depth, output)
+                    let fallback = gpu.screen_fallbacks.get_or_insert_with(|| {
+                        crate::ScreenLightingFallbacks::new(context.device, context.queue)
+                    });
+                    pipelines.evaluate(
+                        context,
+                        (view, jitter, temporal),
+                        (
+                            settings.and_then(|settings| settings.gtao),
+                            settings.and_then(|settings| settings.ssil),
+                        ),
+                        (depth, output),
+                        &fallback.indirect,
+                    )
                 } else {
                     pipelines.blur(
                         context,
@@ -487,6 +509,21 @@ impl Gpu3dPass {
                         output,
                     )
                 };
+            }
+            schedule::OPAQUE_HISTORY => {
+                let fallback = gpu.screen_fallbacks.get_or_insert_with(|| {
+                    crate::ScreenLightingFallbacks::new(context.device, context.queue)
+                });
+                let pipelines = gpu
+                    .gtao
+                    .get_or_insert_with(|| GtaoPipelines::new(context.device));
+                return pipelines.capture(
+                    context,
+                    view,
+                    pass,
+                    (feature_base.fog_uniform[4][3], temporal),
+                    &fallback.indirect,
+                );
             }
             schedule::IBL_BAKE => {
                 let scratch = pass
@@ -645,7 +682,7 @@ impl Gpu3dPass {
             after_transparent,
             after_opaque_needs_cascades: opaque.cascades,
             after_opaque: opaque.active,
-            gtao: schedule::needs_gtao(batches, settings, feature_depth),
+            has_decals,
             cloud_shadow,
             surface_replay: ((self.normal_views.contains(&view.id)
                 && batches.shading != crate::CameraShading3d::Wireframe)

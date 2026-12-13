@@ -4,7 +4,7 @@ use std::{
 };
 
 use nara_asset::image::{ImageAsset, SamplerDescriptor};
-use nara_core::{Affine3A, Vec2, Vec3};
+use nara_core::{Affine3A, EntityUuid, Vec2, Vec3};
 use nara_render_data::{AreaLight3d, LightCookie3d, RenderLayers};
 
 use super::texture::{rgb, sample};
@@ -17,6 +17,7 @@ pub(super) struct Light {
     cookie: Option<Cookie>,
     pub(super) layers: RenderLayers,
     pub(super) shadows_enabled: bool,
+    pub(super) uuid: Option<EntityUuid>,
 }
 
 enum LightKind {
@@ -139,6 +140,7 @@ impl Light {
             layers,
             shadows_enabled,
             cookie: None,
+            uuid: None,
         }
     }
 
@@ -169,6 +171,7 @@ impl Light {
             layers,
             shadows_enabled,
             cookie: None,
+            uuid: None,
         }
     }
 
@@ -205,6 +208,7 @@ impl Light {
             layers,
             shadows_enabled: false,
             cookie: None,
+            uuid: None,
         })
     }
 
@@ -285,6 +289,26 @@ impl Light {
             radiance: limit(self.rgb * filter * attenuation),
         })
     }
+}
+
+pub(super) fn shadowmask_lights(lights: &[Light], layers: RenderLayers) -> Vec<EntityUuid> {
+    let mut identities = std::collections::BTreeMap::new();
+    for light in lights {
+        if let Some(uuid) = light.uuid {
+            let eligible = light.shadows_enabled && light.layers.intersects(layers);
+            // Each channel addresses a single runtime emitter. Entities with two emitters
+            // share a UUID and therefore keep their real-time visibility.
+            identities
+                .entry(uuid)
+                .and_modify(|eligible| *eligible = false)
+                .or_insert(eligible);
+        }
+    }
+    identities
+        .into_iter()
+        .filter_map(|(uuid, eligible)| eligible.then_some(uuid))
+        .take(4)
+        .collect()
 }
 
 fn range_window(ratio: f32) -> Option<f32> {

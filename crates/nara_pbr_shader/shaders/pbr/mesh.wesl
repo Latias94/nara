@@ -23,7 +23,7 @@ import package::pbr::fragment::{
 @if(PBR_FULL) import package::pbr::fragment::facing_normal;
 import package::pbr::hooks::SurfaceOverrideOutput;
 @if(MATERIAL_HOOKS) import package::pbr::hooks::{LightingCustomInput, clamp_scene_color_uv, lighting_custom};
-@if(PBR_LIT) import package::pbr::gi::{HAS_LIGHTMAP, diffuse_gi, has_irradiance_probes};
+@if(PBR_LIT) import package::pbr::gi::{HAS_LIGHTMAP, diffuse_gi, has_spatial_irradiance, mixed_shadow_visibility};
 @if(PBR_LIT) import package::pbr::ibl::{brdf_lookup, specular_environment};
 @if(PBR_FULL) import package::pbr::ibl::environment_radiance;
 @if(!CUSTOM_MATERIAL) import package::pbr::ibl::environment;
@@ -56,11 +56,13 @@ fn vs_shadow(base: Vertex, @builtin(vertex_index) vertex_index: u32, @builtin(in
 @if(PBR_LIT && !PBR_TRANSMISSION)
 @group(0) @binding(14) var ambient_visibility: texture_2d<f32>;
 
-@if(PBR_LIT && !PBR_TRANSMISSION)
-fn gtao_visibility(pixel: vec2f) -> f32 {
-    // A white one-pixel image supplies visibility when the camera has no GTAO pass.
-    let maximum = textureDimensions(ambient_visibility) - vec2u(1u);
-    return textureLoad(ambient_visibility, vec2i(min(vec2u(pixel), maximum)), 0).r;
+@if(PBR_LIT)
+@group(0) @binding(25) var sscs_mask: texture_storage_2d<r32float, read>;
+
+@if(PBR_LIT)
+fn contact_visibility(pixel: vec2f) -> f32 {
+    let maximum = textureDimensions(sscs_mask) - vec2u(1u);
+    return textureLoad(sscs_mask, vec2i(min(vec2u(pixel), maximum))).r;
 }
 
 @if(PBR_LIT)
@@ -70,12 +72,13 @@ fn specular_occlusion(no_v: f32, visibility: f32, roughness: f32) -> f32 {
     return clamp(pow(base, exp2(-16.0 * alpha - 1.0)) - 1.0 + visibility, 0.0, 1.0);
 }
 
-fn surface_visibility(pixel: vec2f, opaque_depth: bool) -> f32 {
+fn screen_indirect(pixel: vec2f, opaque_depth: bool) -> vec4f {
     // Resolved opaque depth does not describe translucent surfaces.
     @if(PBR_LIT && !PBR_TRANSMISSION) if opaque_depth {
-        return gtao_visibility(pixel);
+        let maximum = textureDimensions(ambient_visibility) - vec2u(1u);
+        return textureLoad(ambient_visibility, vec2i(min(vec2u(pixel), maximum)), 0);
     }
-    return 1.0;
+    return vec4f(0.0, 0.0, 0.0, 1.0);
 }
 
 fn shade(input: Varyings, raw_uv: vec4f, stock: SurfaceData, surface: SurfaceOverrideOutput, g: MaterialGradients, front: bool, opaque_depth: bool) -> vec3f {
@@ -84,7 +87,7 @@ fn shade(input: Varyings, raw_uv: vec4f, stock: SurfaceData, surface: SurfaceOve
         return surface.base_color.rgb;
     }
     if shading == SHADING_AMBIENT_OCCLUSION {
-        return vec3f(clamp(surface.ao * surface_visibility(input.position.xy, opaque_depth), 0.0, 1.0));
+        return vec3f(clamp(surface.ao * screen_indirect(input.position.xy, opaque_depth).a, 0.0, 1.0));
     }
     if shading == SHADING_NORMALS {
         return clamp(surface.world_normal * 0.5 + vec3f(0.5), vec3f(0.0), vec3f(1.0));
@@ -93,7 +96,7 @@ fn shade(input: Varyings, raw_uv: vec4f, stock: SurfaceData, surface: SurfaceOve
     let v = unit(select(-view.forward.xyz, -input.relative, view.eye.w != 0.0), surface.world_normal);
     @if(PBR_LIT) var shaded = surface.base_color.rgb;
     @if(PBR_LIT) if (stock.flags.w & MATERIAL_UNLIT) == 0u {
-        let lit = shade_lit(input, raw_uv, stock, surface, g, front, v, surface_visibility(input.position.xy, opaque_depth));
+        let lit = shade_lit(input, raw_uv, stock, surface, g, front, v, screen_indirect(input.position.xy, opaque_depth), opaque_depth);
         @if(PBR_TRANSMISSION) return lit;
         @if(!PBR_TRANSMISSION) shaded = lit;
     }
@@ -108,7 +111,8 @@ fn shade(input: Varyings, raw_uv: vec4f, stock: SurfaceData, surface: SurfaceOve
 }
 
 @if(PBR_LIT)
-fn shade_lit(input: Varyings, raw_uv: vec4f, stock: SurfaceData, surface: SurfaceOverrideOutput, g: MaterialGradients, front: bool, v: vec3f, visibility: f32) -> vec3f {
+fn shade_lit(input: Varyings, raw_uv: vec4f, stock: SurfaceData, surface: SurfaceOverrideOutput, g: MaterialGradients, front: bool, v: vec3f, screen: vec4f, opaque_depth: bool) -> vec3f {
+    let visibility = screen.a;
     let geometric = geometric_normal(g);
     let base = surface.base_color.rgb;
     let metal = surface.metallic;
@@ -135,7 +139,7 @@ fn shade_lit(input: Varyings, raw_uv: vec4f, stock: SurfaceData, surface: Surfac
     @if(PBR_FULL) var coat_light = vec3f(0.0);
     let draw = draws[input.draw_index];
     let has_lightmap = (draw.lightmap_meta.y & HAS_LIGHTMAP) != 0u;
-    let has_diffuse = view.counts.y != 0u || has_lightmap || has_irradiance_probes();
+    let has_diffuse = view.counts.y != 0u || has_lightmap || has_spatial_irradiance() || any(screen.rgb > vec3f(0.0));
     let has_specular = view.counts.y != 0u || probe_data.header.reflection_count != 0u;
     var ks = vec3f(0.0);
     var specular_light = vec3f(0.0);
@@ -160,7 +164,7 @@ fn shade_lit(input: Varyings, raw_uv: vec4f, stock: SurfaceData, surface: Surfac
         ks = clamp(f0 * brdf.x + brdf.y, vec3f(0.0), vec3f(1.0));
     }
     if has_diffuse {
-        let irradiance = diffuse_gi(draw, raw_uv.xy, raw_uv.zw, input.world, n);
+        let irradiance = diffuse_gi(draw, raw_uv.xy, raw_uv.zw, input.world, n, input.position.xy) + screen.rgb;
         indirect += irradiance * base * (vec3f(1.0) - ks) * ((1.0 - metal) * (1.0 - transmitted) * visibility);
     }
     indirect += specular_light;
@@ -215,6 +219,10 @@ fn shade_lit(input: Varyings, raw_uv: vec4f, stock: SurfaceData, surface: Surfac
                     visibility = directional_shadow(input.relative, geometric, l.xyz, rotation, light.shadow_filter.xyz, g);
                 } else if light.shadow_base != 0u {
                     visibility = local_shadow(light, input.relative, geometric, l.xyz, rotation, g);
+                }
+                visibility = min(visibility, mixed_shadow_visibility(draw, raw_uv.xy, raw_uv.zw, light.uuid));
+                if view.counts.z == index + 1u && opaque_depth {
+                    visibility *= contact_visibility(input.position.xy);
                 }
                 @if(PBR_FULL && VIEW_CLOUD_SHADOW) if light.kind == DIRECTIONAL
                     && all(abs(light.direction_outer.xyz - view.cloud_shadow_direction.xyz) <= vec3f(1e-5)) {

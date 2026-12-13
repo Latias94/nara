@@ -14,11 +14,13 @@ struct ProbeHeader {
     irradiance_count: u32,
     irradiance_views: u32,
     camera_slots: array<u32, 16>,
+    irradiance_clusters: array<u32, 16>,
+    ambient_cubes: array<u32, 16>,
 };
 
 struct ProbeData {
     header: ProbeHeader,
-    // Reflection records followed by irradiance records. Offsets count vec4 words.
+    // Reflection and irradiance records, diffuse clusters and RGB9E5 grid blocks.
     words: array<vec4u>,
 };
 

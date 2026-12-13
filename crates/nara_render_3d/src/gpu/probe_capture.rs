@@ -364,10 +364,13 @@ impl DeviceData {
             shadow_views: Vec::new(),
             geometry,
             wind: WindBindings::new(context, wind),
+            irradiance_grids: Vec::new(),
         };
         let ibl = self.ibl.capture_bindings(context)?;
         let probes = self.probe_buffer.empty(context);
-        let white = context.white_image()?;
+        let fallback = self.screen_fallbacks.get_or_insert_with(|| {
+            crate::ScreenLightingFallbacks::new(context.device, context.queue)
+        });
         let lightmaps = self.lightmaps.view(context, true).0.clone();
         let shadow = self
             .shadow_fallback
@@ -377,7 +380,8 @@ impl DeviceData {
             probes,
             shadows: [shadow.cascades.clone(), shadow.atlas.clone()],
             lightmaps,
-            ambient_visibility: white,
+            ambient_visibility: fallback.indirect.clone(),
+            contact_shadows: fallback.contact_shadows.clone(),
             cloud_shadow: None,
         };
         for face in faces {

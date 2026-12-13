@@ -19,14 +19,20 @@ use crate::{ReflectionProbe3d, environment_map::RadianceMap, resolve_image_produ
 
 use super::{
     CachedQuery,
+    clusters::{CELLS, ClusterGrid},
     ibl::{CacheKey, IblCache, IblSource, max_slots},
     lighting::visible,
     scene::Scene,
 };
 
+mod ambient;
 mod irradiance;
 
+pub(super) use ambient::{AmbientCube, AmbientExtractor};
 pub(super) use irradiance::{IrradianceExtractor, IrradianceProbe};
+
+const DIFFUSE_CANDIDATES: usize = 8;
+const MAX_PROBE_BYTES: usize = 16 * 1024 * 1024;
 
 pub(super) struct Environments {
     keys: HashSet<CacheKey>,
@@ -138,6 +144,8 @@ pub(super) struct ProbeHeader {
     irradiance_count: u32,
     irradiance_views: u32,
     camera_slots: [u32; MAX_VIEWS_PER_TARGET],
+    irradiance_clusters: [u32; MAX_VIEWS_PER_TARGET],
+    ambient_cubes: [u32; MAX_VIEWS_PER_TARGET],
 }
 
 #[repr(C)]
@@ -168,6 +176,7 @@ pub(super) struct ProbeBuffer {
     bytes: Vec<u8>,
     empty: Option<ProbeBinding>,
     target: Option<ProbeBinding>,
+    candidates: Vec<[u32; DIFFUSE_CANDIDATES]>,
 }
 
 impl ProbeBuffer {
@@ -198,6 +207,7 @@ impl ProbeBuffer {
         context: &mut RenderPassContext<'_>,
         cache: &mut IblCache,
         scene: &Scene,
+        grids: &[(usize, ClusterGrid)],
     ) -> Result<ProbeBinding, WgpuRenderError> {
         const LABEL: &str = "nara_3d_probes";
         const HEADER_SIZE: usize = size_of::<ProbeHeader>();
@@ -211,19 +221,23 @@ impl ProbeBuffer {
         if environments.sources.is_empty()
             && reflection_count == 0
             && scene.irradiance_probes.is_empty()
+            && scene.ambient_cubes.is_empty()
         {
             return Ok(self.empty(context));
         }
         let limits = context.device.limits();
-        let limit = limits
+        let limit = (limits
             .max_storage_buffer_binding_size
-            .min(limits.max_buffer_size) as usize;
+            .min(limits.max_buffer_size) as usize)
+            .min(MAX_PROBE_BYTES);
         let reflection_bytes = reflection_count
             .checked_mul(REFLECTION_STRIDE)
             .filter(|&size| size <= limit.saturating_sub(HEADER_SIZE))
             .ok_or(WgpuRenderError::Capacity("3D reflection probes"))?;
         let irradiance_start = HEADER_SIZE + reflection_bytes;
-        let max_irradiance = (limit - irradiance_start) / IrradianceProbe::STRIDE;
+        let cluster_bytes = size_of::<[u32; DIFFUSE_CANDIDATES]>() * CELLS;
+        let max_irradiance = (limit - irradiance_start).saturating_sub(grids.len() * cluster_bytes)
+            / IrradianceProbe::STRIDE;
         let selected_indices = select_irradiance_probes(&scene.irradiance_probes, max_irradiance);
         let irradiance_count = selected_indices.len();
         let size = (irradiance_start + irradiance_count * IrradianceProbe::STRIDE)
@@ -246,6 +260,7 @@ impl ProbeBuffer {
                 mask | scene.irradiance_probes[index].views()
             }),
             camera_slots: [0; MAX_VIEWS_PER_TARGET],
+            ..ProbeHeader::zeroed()
         };
         for (&id, slot) in scene.view_order.iter().zip(&mut header.camera_slots) {
             if let Some(source) = scene.camera_environment(id) {
@@ -286,11 +301,65 @@ impl ProbeBuffer {
             self.bytes
                 .extend_from_slice(scene.irradiance_probes[index].bytes());
         }
-        self.bytes.resize(size, 0);
+        for (view, grid) in grids {
+            let view_mask = 1 << view;
+            if header.irradiance_views & view_mask == 0 || self.bytes.len() + cluster_bytes > limit
+            {
+                continue;
+            }
+            header.irradiance_clusters[*view] =
+                1 + ((self.bytes.len() - HEADER_SIZE) / WORD_SIZE) as u32;
+            self.candidates.clear();
+            self.candidates.resize(CELLS, [0; DIFFUSE_CANDIDATES]);
+            for (index, &selected) in selected_indices.iter().enumerate() {
+                let probe = &scene.irradiance_probes[selected];
+                if probe.views() & view_mask != 0
+                    && let Some(span) = grid.sphere(probe.bounds.center(), probe.bounds.radius())
+                {
+                    for cell in span.cells() {
+                        if let Some(entry) =
+                            self.candidates[cell].iter_mut().find(|entry| **entry == 0)
+                        {
+                            *entry = index as u32 + 1;
+                        }
+                    }
+                }
+            }
+            self.bytes
+                .extend_from_slice(bytemuck::cast_slice(&self.candidates));
+        }
+        for cube in &scene.ambient_cubes {
+            let input_size =
+                3 * WORD_SIZE + (cube.words.len() * size_of::<u32>()).next_multiple_of(WORD_SIZE);
+            if self.bytes.len() + input_size > limit {
+                continue;
+            }
+            let base = (self.bytes.len() - HEADER_SIZE) / WORD_SIZE;
+            for (i, offset) in header.ambient_cubes.iter_mut().enumerate() {
+                if cube.views & (1 << i) != 0 {
+                    *offset = base as u32 + 1;
+                }
+            }
+            let [x, y, z] = cube.resolution;
+            let words = [x, y, z, 0];
+            self.bytes.extend_from_slice(bytemuck::bytes_of(
+                &cube.bounds.min().extend(0.0).to_array(),
+            ));
+            self.bytes.extend_from_slice(bytemuck::bytes_of(
+                &cube.bounds.max().extend(0.0).to_array(),
+            ));
+            self.bytes.extend_from_slice(bytemuck::bytes_of(&words));
+            self.bytes
+                .extend_from_slice(bytemuck::cast_slice(&cube.words));
+            self.bytes
+                .resize(HEADER_SIZE + (base * WORD_SIZE) + input_size, 0);
+        }
+        self.bytes[..HEADER_SIZE].copy_from_slice(bytemuck::bytes_of(&header));
+        self.bytes.resize(self.bytes.len().max(size), 0);
         let buffer = context.upload_buffer(LABEL, wgpu::BufferUsages::STORAGE, &self.bytes)?;
         let binding = ProbeBinding {
             buffer,
-            size: size as u64,
+            size: self.bytes.len() as u64,
         };
         self.target = Some(binding.clone());
         Ok(binding)

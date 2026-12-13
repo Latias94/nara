@@ -39,9 +39,10 @@ fn world_fog(view: WorldView, shaded: vec3f, world: vec3f) -> vec3f {
 
 @group(1) @binding(0) var world_csm: texture_depth_2d_array;
 @group(1) @binding(1) var world_csm_sampler: sampler_comparison;
-@group(1) @binding(2) var ambient_visibility: texture_2d<f32>;
 @group(1) @binding(3) var world_cloud_shadow: texture_2d<f32>;
 @group(1) @binding(4) var world_cloud_shadow_sampler: sampler;
+@group(1) @binding(14) var ambient_visibility: texture_2d<f32>;
+@group(1) @binding(25) var sscs_mask: texture_storage_2d<r32float, read>;
 
 fn world_cloud_visibility(view: WorldView, world: vec3f, toward_light: vec3f) -> f32 {
     if any(abs(toward_light - view.cloud_shadow_direction.xyz) > vec3f(1e-5)) {
@@ -62,7 +63,9 @@ fn world_visibility(view: WorldView, world: vec3f, normal: vec3f, pixel: vec2f) 
     if view.caster_direction.w == 0.0 {
         return cloud;
     }
-    return cloud * directional_visibility(world_csm, world_csm_sampler, view.csm, world, normal,
+    let max_pixel = textureDimensions(sscs_mask) - vec2u(1u);
+    let contact = textureLoad(sscs_mask, vec2i(min(vec2u(pixel), max_pixel))).r;
+    return contact * cloud * directional_visibility(world_csm, world_csm_sampler, view.csm, world, normal,
         view.caster_direction.xyz, shadow_rotation(pixel), dx, dy, 16u);
 }
 
@@ -73,7 +76,7 @@ fn unshadowed_sun(view: WorldView) -> vec3f {
     return view.sun_radiance.rgb;
 }
 
-fn world_ao(pixel: vec2f) -> f32 {
+fn world_screen_indirect(pixel: vec2f) -> vec4f {
     let max_pixel = textureDimensions(ambient_visibility) - vec2u(1u);
-    return textureLoad(ambient_visibility, vec2i(min(vec2u(pixel), max_pixel)), 0).r;
+    return textureLoad(ambient_visibility, vec2i(min(vec2u(pixel), max_pixel)), 0);
 }

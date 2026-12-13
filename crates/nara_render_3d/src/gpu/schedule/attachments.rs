@@ -5,6 +5,23 @@ use crate::gpu::{
     scene::ViewSettings,
 };
 
+pub(super) fn plan_gtao(
+    graph: &mut ViewGraph<'_>,
+    depth: GraphTextureHandle,
+) -> GraphTextureHandle {
+    let descriptor = gtao::descriptor(graph.extent());
+    let raw = graph.transient(texture::GTAO_RAW, descriptor);
+    let filtered = graph.transient(texture::GTAO, descriptor);
+    graph.add_pass(PassId("3d.gtao"), GTAO, &[depth], &[raw]);
+    graph.add_pass(
+        PassId("3d.gtao_blur"),
+        GTAO_BLUR,
+        &[depth, raw],
+        &[filtered],
+    );
+    filtered
+}
+
 pub(super) fn plan_motion(
     graph: &mut ViewGraph<'_>,
     depth: Option<(GraphTextureHandle, MsaaSamples)>,
@@ -365,5 +382,5 @@ pub(in crate::gpu) fn needs_gtao(
     feature_depth: bool,
 ) -> bool {
     (!batches.opaque().is_empty() || feature_depth)
-        && settings.is_some_and(|view| view.gtao.is_some())
+        && settings.is_some_and(|view| view.gtao.is_some() || view.ssil.is_some())
 }

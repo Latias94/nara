@@ -67,7 +67,9 @@ fn reconstruction_uses_the_captured_projection_and_offset_viewport() {
             intensity: 1.2,
         };
         let jitter = ViewJitter3d::sample(Some(crate::TemporalJitter3d::default()), 1, viewport);
-        let uniform = GtaoView::new(&view, settings, jitter).unwrap();
+        let uniform =
+            GtaoView::for_reconstruction(&view, settings.radius, settings.intensity, jitter)
+                .unwrap();
         assert_eq!(uniform.viewport, [36, 21, 156, 104]);
         assert_eq!(uniform.orthographic_view_intensity[3], settings.intensity);
         assert_eq!(uniform.radius, settings.radius);
@@ -113,11 +115,16 @@ fn shader_uniform_layout_matches_the_ring_upload() {
         std::mem::offset_of!(GtaoView, orthographic_view_intensity),
         std::mem::offset_of!(GtaoView, radius),
         std::mem::offset_of!(GtaoView, world_to_view_normal),
+        std::mem::offset_of!(GtaoView, relative_to_prev),
+        std::mem::offset_of!(GtaoView, prev_clip_to_relative),
+        std::mem::offset_of!(GtaoView, ssil),
+        std::mem::offset_of!(GtaoView, origin),
+        std::mem::offset_of!(GtaoView, bounce_limit),
     ]));
 
     let extent = Extent2d::new(168, 112).unwrap();
     let attachment = descriptor(extent);
-    assert_eq!(attachment.format, wgpu::TextureFormat::R8Unorm);
+    assert_eq!(attachment.format, wgpu::TextureFormat::Rgba16Float);
     assert_eq!(attachment.sample_count, 1);
     assert_eq!((attachment.size.width, attachment.size.height), (168, 112));
     assert!(

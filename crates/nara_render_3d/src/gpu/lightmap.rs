@@ -2,7 +2,7 @@ use std::collections::HashMap;
 
 use nara_app::diagnostics::emit_diagnostic_to_tracing;
 use nara_asset::image::{ImageAsset, ImageContentHash};
-use nara_core::{Diagnostic, DiagnosticSeverity, Vec2};
+use nara_core::{Diagnostic, DiagnosticSeverity, EntityUuid, Vec2};
 use nara_ecs::Entity;
 use nara_render_core::gpu::{GpuAllocation, GpuAllocationId, RenderPassContext};
 use nara_render_data::{CookieAtlasRegion, CookiePixels};
@@ -17,6 +17,8 @@ mod packing;
 const HAS_LIGHTMAP: u32 = 1;
 const USE_UV1: u32 = 1 << 1;
 const REPLACES_DIFFUSE_IBL: u32 = 1 << 2;
+const DIRECTIONAL: u32 = 1 << 3;
+const SHADOWMASK: u32 = 1 << 4;
 const LABEL: &str = "nara_3d_lightmap_array";
 const MAX_LIGHTMAP_ARRAY_BYTES: u64 = 256 * 1024 * 1024;
 const BYTES_PER_TEXEL: u64 = 8;
@@ -34,7 +36,7 @@ impl LightAtlasSource {
     fn page(map: &DrawLightmap) -> Self {
         Self::Lightmap {
             generation: map.atlas.generation(),
-            layer: map.layer.min(map.atlas.layer_count() - 1),
+            layer: map.atlas.first_page(map.layer),
         }
     }
 
@@ -44,6 +46,16 @@ impl LightAtlasSource {
             Self::Cookie(hash) => (0, 0, hash.as_bytes()),
         }
     }
+}
+
+pub(super) fn uuid_words(uuid: EntityUuid) -> [u32; 4] {
+    let bytes = *uuid.as_uuid().as_bytes();
+    bytes
+        .as_chunks::<4>()
+        .0
+        .try_into()
+        .map(|chunks: &[[u8; 4]; 4]| chunks.map(u32::from_le_bytes))
+        .expect("16-byte UUID")
 }
 
 /// Lighting used when the atlas cannot admit a source.
@@ -166,7 +178,15 @@ impl LightmapCache {
         let mut requests = Vec::new();
         for (&page, &((probe, additive, _), atlas)) in &pages {
             let extent = atlas.extent();
-            requests.push(((probe, u8::from(additive), None), page, extent, extent));
+            requests.push((
+                (probe, u8::from(additive), None),
+                page,
+                extent,
+                packing::Footprint {
+                    extent,
+                    layers: atlas.page_layout().pages_per_set(),
+                },
+            ));
         }
         for (&hash, cookie) in &views.cookies {
             let image = cookie.image.extent();
@@ -174,13 +194,16 @@ impl LightmapCache {
                 (cookie.priority.0, 2, Some(cookie.priority.1)),
                 LightAtlasSource::Cookie(hash),
                 image,
-                packing::cookie_footprint(image),
+                packing::Footprint {
+                    extent: packing::cookie_footprint(image),
+                    layers: 1,
+                },
             ));
         }
         requests.sort_unstable_by_key(|&(priority, source, _, size)| {
             (
                 priority,
-                std::cmp::Reverse(size.pixel_count()),
+                std::cmp::Reverse(size.extent.pixel_count() * u64::from(size.layers)),
                 source.order(),
             )
         });
@@ -214,7 +237,19 @@ impl LightmapCache {
                 }
                 match source {
                     LightAtlasSource::Lightmap { layer, .. } => {
-                        upload_page(context, &array.texture, pages[&source].1, layer, region);
+                        let atlas = pages[&source].1;
+                        for relative in 0..atlas.page_layout().pages_per_set() {
+                            upload_page(
+                                context,
+                                &array.texture,
+                                atlas,
+                                layer + relative,
+                                CookieAtlasRegion {
+                                    layer: region.layer + relative,
+                                    ..region
+                                },
+                            );
+                        }
                     }
                     LightAtlasSource::Cookie(hash) => {
                         let pixels = CookiePixels::new(&views.cookies[&hash].image)
@@ -238,7 +273,7 @@ impl LightmapCache {
             .map_or(size, |array| array.texture.size());
         let inv_extent = Vec2::new(size.width as f32, size.height as f32).recip();
         for (slot, (draw, data)) in instances.draws.iter().zip(&mut instances.data).enumerate() {
-            let (uv, meta) = draw.lightmap.as_ref().map_or_else(Default::default, |map| {
+            let (uv, meta, lights) = draw.lightmap.as_ref().map_or_else(Default::default, |map| {
                 let source = LightAtlasSource::page(map);
                 let replaces = u32::from(map.replaces_diffuse_ibl) * REPLACES_DIFFUSE_IBL;
                 if let Some(region) = self.regions.get(&source) {
@@ -247,12 +282,20 @@ impl LightmapCache {
                     let scale = map.uv_rect.scale * page;
                     let offset =
                         map.uv_rect.offset * page + Vec2::new(x as f32, y as f32) * inv_extent;
+                    let layout = map.atlas.page_layout();
                     let flags = HAS_LIGHTMAP
                         | (u32::from(map.uv_set == LightmapUvSet::Uv1) * USE_UV1)
+                        | (u32::from(layout.directional) * DIRECTIONAL)
+                        | (u32::from(!layout.shadowmask_lights.is_empty()) * SHADOWMASK)
                         | replaces;
+                    let mut lights = [[0; 4]; 4];
+                    for (channel, &uuid) in lights.iter_mut().zip(&layout.shadowmask_lights) {
+                        *channel = uuid_words(uuid);
+                    }
                     (
                         [scale.x, scale.y, offset.x, offset.y],
                         [region.layer, flags, map.intensity.to_bits()],
+                        lights,
                     )
                 } else {
                     if views.draws.contains_key(&slot) {
@@ -266,12 +309,16 @@ impl LightmapCache {
                             },
                         });
                     }
-                    ([0.0; 4], [0, replaces, 0])
+                    ([0.0; 4], [0, replaces, 0], [[0; 4]; 4])
                 }
             });
-            if data.lightmap_uv_rect != uv || data.lightmap_meta != meta {
+            if data.lightmap_uv_rect != uv
+                || data.lightmap_meta != meta
+                || data.shadowmask_lights != lights
+            {
                 data.lightmap_uv_rect = uv;
                 data.lightmap_meta = meta;
+                data.shadowmask_lights = lights;
                 instances.dirty.insert(slot);
             }
         }

@@ -3,7 +3,7 @@ import package::core::global_shader_params::GlobalShaderParams;
 import package::core::math::unit;
 import package::world3d::light_cookies::{world_cookie_view, world_directional_radiance};
 import package::world3d::lighting::{
-    WorldView, sky_radiance, to_eye, world_ao, world_cloud_visibility, world_fog,
+    WorldView, sky_radiance, to_eye, world_screen_indirect, world_cloud_visibility, world_fog,
     world_visibility,
 };
 
@@ -196,6 +196,7 @@ fn blade_light(base: vec3f, n: vec3f, facing: vec3f, terrain_normal: vec3f, v: v
         * (radiance.sun * world_cloud_visibility(grass.view, world, grass.view.sun_direction.xyz))
         + blade_light(base, n, facing, input.terrain_normal, v, t, grass.view.caster_direction.xyz) * radiance.caster * visibility;
     let hemisphere = sky_radiance(grass.view, n) * (0.22 + 0.23 * max(n.y, 0.0));
-    let indirect = base * (grass.view.ambient.rgb + hemisphere) * ambient_occlusion;
-    return vec4f(world_fog(grass.view, direct + indirect * world_ao(input.position.xy), world), 1.0);
+    let screen = world_screen_indirect(input.position.xy);
+    let indirect = base * (grass.view.ambient.rgb + hemisphere + screen.rgb) * ambient_occlusion;
+    return vec4f(world_fog(grass.view, direct + indirect * screen.a, world), 1.0);
 }

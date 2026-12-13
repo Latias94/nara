@@ -1,6 +1,7 @@
 use std::cmp::Reverse;
 
 use bytemuck::{Pod, Zeroable};
+use nara_core::BoundingSphere;
 use nara_ecs::{Entity, EntityRef, World};
 use nara_render_data::RenderLayers;
 use nara_scene::spatial::{Frustum, GlobalTransform3d, InheritedVisibility};
@@ -22,6 +23,7 @@ struct IrradianceProbeData {
 
 pub(in crate::gpu) struct IrradianceProbe {
     order: (Reverse<i32>, Entity),
+    pub(in crate::gpu) bounds: BoundingSphere,
     data: IrradianceProbeData,
 }
 
@@ -103,6 +105,7 @@ impl IrradianceExtractor {
             }
             probes.push(IrradianceProbe {
                 order: (Reverse(probe.priority), entity),
+                bounds: volume.bounds,
                 data: IrradianceProbeData {
                     world_to_box: axes,
                     center_blend: volume

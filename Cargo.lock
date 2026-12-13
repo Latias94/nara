@@ -2606,6 +2606,7 @@ dependencies = [
  "nara_core",
  "nara_ecs",
  "nara_editor_core",
+ "nara_gi_3d",
  "nara_input",
  "nara_manifest",
  "nara_nav",
@@ -2935,6 +2936,25 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "windows-sys 0.101.0",
+]
+
+[[package]]
+name = "nara_gi_3d"
+version = "0.1.0"
+dependencies = [
+ "bytemuck",
+ "nara_app",
+ "nara_asset",
+ "nara_core",
+ "nara_ecs",
+ "nara_pbr_shader",
+ "nara_render_3d",
+ "nara_render_core",
+ "nara_render_data",
+ "nara_scene",
+ "nara_shader_build",
+ "nara_world_3d",
+ "wgpu",
 ]
 
 [[package]]

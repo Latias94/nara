@@ -57,6 +57,7 @@ struct Light {
     projector_up: vec4f,
     cookie_rect: vec4u,
     cookie_uv: vec4f,
+    uuid: vec4u,
 };
 
 struct LocalShadowTile {
@@ -79,6 +80,7 @@ struct DrawData {
     // Array slice, UV selection and flags, intensity bits.
     lightmap_meta: vec3u,
     outline_color: u32,
+    shadowmask_lights: array<vec4u, 4>,
     custom: vec4<f32>,
     instance_color: vec4f,
 };

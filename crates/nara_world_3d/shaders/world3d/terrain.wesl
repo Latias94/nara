@@ -2,7 +2,7 @@ import package::core::math::unit;
 import package::pbr::brdf::direct_brdf;
 import package::world3d::light_cookies::{world_cookie_view, world_directional_radiance};
 import package::world3d::lighting::{
-    WorldView, sky_radiance, to_eye, world_ao, world_cloud_visibility, world_fog,
+    WorldView, sky_radiance, to_eye, world_screen_indirect, world_cloud_visibility, world_fog,
     world_visibility,
 };
 
@@ -272,6 +272,7 @@ fn sample_layer(
     let direct = direct_brdf(base, f0, metal, roughness, n, v, surface.view.sun_direction.xyz)
         * (radiance.sun * world_cloud_visibility(surface.view, input.world, surface.view.sun_direction.xyz))
         + direct_brdf(base, f0, metal, roughness, n, v, surface.view.caster_direction.xyz) * radiance.caster * world_visibility(surface.view, input.world, geometric_normal, input.position.xy);
-    let indirect = base * (1.0 - metal) * (surface.view.ambient.rgb + sky_radiance(surface.view, n) * 0.35);
-    return vec4f(world_fog(surface.view, direct + indirect * occlusion * world_ao(input.position.xy), input.world), 1.0);
+    let screen = world_screen_indirect(input.position.xy);
+    let indirect = base * (1.0 - metal) * (surface.view.ambient.rgb + sky_radiance(surface.view, n) * 0.35 + screen.rgb);
+    return vec4f(world_fog(surface.view, direct + indirect * occlusion * screen.a, input.world), 1.0);
 }

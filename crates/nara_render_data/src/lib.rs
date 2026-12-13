@@ -11,6 +11,7 @@ mod canvas_group_2d;
 mod components2d;
 mod components3d;
 pub mod geometry;
+mod gi3d;
 mod gpu_particle_playback;
 mod gpu_particles2d;
 pub mod gpu_particles3d;
@@ -43,6 +44,7 @@ mod world_ui;
 pub use atmosphere3d::{AtmosphericSky3d, DayNightClock, DayNightCycle3d, DayNightSample};
 pub use auto_exposure3d::AutoExposure3d;
 pub use canvas_group_2d::{CanvasBlendMode2d, CanvasGroup2d, ClipMask2d};
+pub use gi3d::{AmbientCubeGrid3d, DdgiCascade3d, DdgiVolume3d, SscsSettings, SsilSettings};
 pub use gpu_particle_playback::{
     GpuParticleDimension, GpuParticlePlayback, GpuParticlePlaybackMode,
 };
@@ -55,7 +57,7 @@ pub use heightfield_sources::{
 };
 pub use lightmap3d::{
     IrradianceProbe3d, IrradianceSh3d, Lightmap3d, Lightmap3dSource, LightmapAtlas3d,
-    LightmapAtlasError, LightmapUvRect, LightmapUvSet,
+    LightmapAtlasError, LightmapPageLayout, LightmapUvRect, LightmapUvSet,
 };
 #[cfg(feature = "runtime")]
 pub use mesh3d::resolve_image_product;
@@ -153,6 +155,10 @@ macro_rules! render_components {
             Outline3d,
             ProceduralSky,
             GtaoSettings,
+            SsilSettings,
+            SscsSettings,
+            DdgiVolume3d,
+            AmbientCubeGrid3d,
             HdrSettings,
             SharpenSettings,
             BloomSettings,

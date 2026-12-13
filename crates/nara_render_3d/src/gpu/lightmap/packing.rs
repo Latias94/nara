@@ -2,6 +2,20 @@ use nara_asset::image::ImageExtent;
 
 type Placement = Option<(u32, [u32; 2])>;
 
+#[derive(Clone, Copy)]
+pub(super) struct Footprint {
+    pub(super) extent: ImageExtent,
+    pub(super) layers: u32,
+}
+
+impl Footprint {
+    fn texels(self) -> u64 {
+        self.extent
+            .pixel_count()
+            .saturating_mul(u64::from(self.layers))
+    }
+}
+
 // Cookie mip tails occupy the bottom or right edge of the rectangle, as in cookie_mip_rect.
 pub(super) fn cookie_footprint(extent: ImageExtent) -> ImageExtent {
     let Some(next) = extent.mip_extent(1) else {
@@ -17,14 +31,16 @@ pub(super) fn cookie_footprint(extent: ImageExtent) -> ImageExtent {
 /// Chooses a rectangle shape within the array budget. Higher-priority items win admission,
 /// and among layouts admitting the same items the smallest backing allocation wins.
 pub(super) fn pack(
-    requests: &[ImageExtent],
+    requests: &[Footprint],
     dimension: u32,
     layers: u32,
     texels: u64,
 ) -> (wgpu::Extent3d, Vec<Placement>) {
     let mut best_size = super::array_size(1, 1, 0);
-    let fits_alone = |size: &&ImageExtent| {
-        size.width.max(size.height) <= dimension && (1..=texels).contains(&size.pixel_count())
+    let fits_alone = |size: &&Footprint| {
+        size.extent.width.max(size.extent.height) <= dimension
+            && size.layers <= layers
+            && (1..=texels).contains(&size.texels())
     };
     let Some(&first) = requests.iter().find(fits_alone) else {
         return (best_size, vec![None; requests.len()]);
@@ -35,9 +51,9 @@ pub(super) fn pack(
             .filter(fits_alone)
             .fold((0, 0, 0u64), |(width, height, area), size| {
                 (
-                    width.max(size.width),
-                    height.max(size.height),
-                    area.saturating_add(size.pixel_count()),
+                    width.max(size.extent.width),
+                    height.max(size.extent.height),
+                    area.saturating_add(size.texels()),
                 )
             });
     let square = area.min(texels).isqrt().max(1) as u32;
@@ -53,8 +69,8 @@ pub(super) fn pack(
         extents.sort_unstable();
         extents
     };
-    let widths = candidates(max_width, first.width);
-    let heights = candidates(max_height, first.height);
+    let widths = candidates(max_width, first.extent.width);
+    let heights = candidates(max_height, first.extent.height);
     let mut best = vec![None; requests.len()];
     let mut best_area = 0;
     for (i, width) in widths.into_iter().enumerate() {
@@ -95,6 +111,7 @@ pub(super) fn pack(
 
 struct Rect {
     layer: u32,
+    layers: u32,
     x: u32,
     y: u32,
     width: u32,
@@ -110,8 +127,9 @@ struct Packer {
 }
 
 impl Packer {
-    fn place(&mut self, size: ImageExtent) -> Placement {
-        let ImageExtent { width, height } = size;
+    fn place(&mut self, footprint: Footprint) -> Placement {
+        let ImageExtent { width, height } = footprint.extent;
+        let layers = footprint.layers;
         if width == 0 || height == 0 || width > self.width || height > self.height {
             return None;
         }
@@ -119,10 +137,12 @@ impl Packer {
             .free
             .iter()
             .enumerate()
-            .filter(|(_, rect)| width <= rect.width && height <= rect.height)
+            .filter(|(_, rect)| {
+                width <= rect.width && height <= rect.height && layers <= rect.layers
+            })
             .min_by_key(|(_, rect)| {
                 (
-                    u64::from(rect.width) * u64::from(rect.height),
+                    u64::from(rect.width) * u64::from(rect.height) * u64::from(rect.layers),
                     rect.layer,
                     rect.y,
                     rect.x,
@@ -131,13 +151,14 @@ impl Packer {
         let rect = if let Some((index, _)) = best {
             self.free.swap_remove(index)
         } else {
-            if self.used == self.capacity {
+            if layers > self.capacity - self.used {
                 return None;
             }
             let layer = self.used;
-            self.used += 1;
+            self.used += layers;
             Rect {
                 layer,
+                layers,
                 x: 0,
                 y: 0,
                 width: self.width,
@@ -146,11 +167,22 @@ impl Packer {
         };
         let Rect {
             layer,
+            layers: available,
             x,
             y,
             width: w,
             height: h,
         } = rect;
+        if available > layers {
+            self.free.push(Rect {
+                layer: layer + layers,
+                layers: available - layers,
+                x,
+                y,
+                width: w,
+                height: h,
+            });
+        }
         let right = w - width;
         let below = h - height;
         // Preserve the longer free dimension when splitting the unused rectangle.
@@ -158,6 +190,7 @@ impl Packer {
         if right != 0 {
             self.free.push(Rect {
                 layer,
+                layers,
                 x: x + width,
                 y,
                 width: right,
@@ -167,6 +200,7 @@ impl Packer {
         if below != 0 {
             self.free.push(Rect {
                 layer,
+                layers,
                 x,
                 y: y + height,
                 width: if split_vertically { width } else { w },
@@ -190,7 +224,12 @@ mod tests {
             small,
             cookie_footprint(small),
         ];
-        let (size, regions) = pack(&requests, 8192, 256, 256 * 1024 * 1024 / 8);
+        let (size, regions) = pack(
+            &requests.map(|extent| Footprint { extent, layers: 1 }),
+            8192,
+            256,
+            256 * 1024 * 1024 / 8,
+        );
         assert!(regions.iter().all(Option::is_some));
         assert_eq!(size.depth_or_array_layers, 1);
         assert!(super::super::array_bytes(size) <= 160 * 1024 * 1024);
@@ -218,7 +257,24 @@ mod tests {
             ImageExtent::new(4, 4),
             ImageExtent::new(4, 4),
         ];
-        let (_, placements) = pack(&requests, 8, 2, 64);
+        let (_, placements) = pack(
+            &requests.map(|extent| Footprint { extent, layers: 1 }),
+            8,
+            2,
+            64,
+        );
         assert_eq!(placements, [Some((0, [0, 0])), None, None]);
+    }
+
+    #[test]
+    fn signed_and_shadowmask_pages_fit_as_one_set_or_leave_room_for_other_requests() {
+        let extent = ImageExtent::new(8, 8);
+        let set = Footprint { extent, layers: 5 };
+        let page = Footprint { extent, layers: 1 };
+        let (_, dropped) = pack(&[set, page], 8, 5, 64 * 4);
+        assert_eq!(dropped, [None, Some((0, [0, 0]))]);
+        let (size, placed) = pack(&[set, set], 16, 5, 64 * 10);
+        assert_eq!(size.depth_or_array_layers, 5);
+        assert!(placed.iter().all(Option::is_some) && placed[0] != placed[1]);
     }
 }

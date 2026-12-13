@@ -4,7 +4,6 @@ use std::{collections::HashMap, mem::size_of, num::NonZeroU64, ops::Range};
 use bytemuck::{Pod, Zeroable};
 use nara_asset::image::{AddressMode, SamplerDescriptor};
 use nara_core::{Aabb3d, Affine3A, Mat4, Vec3, Vec4};
-use nara_ecs::bevy_ecs::world::WorldId;
 use nara_pbr_shader::{CLOUD_SHADOW_BINDING, WIND_NOISE_BINDING, WIND_SAMPLER_BINDING};
 use nara_render_core::{
     RenderViewId,
@@ -22,7 +21,6 @@ use super::{
     clusters::{ClusterGrid, ClusterLists},
     fog::froxel_lut_entry,
     ibl::{IblBindings, IblCache},
-    instances::{DrawData, InstanceTable},
     lighting::{LightData, ViewLights},
     lightmap::LightmapCache,
     local_shadows::{AtlasLayout, LocalShadows, MAX_TILES, TileData},
@@ -34,98 +32,19 @@ use super::{
 };
 
 mod geometry;
+mod instance_buffer;
 pub(super) use geometry::GeometryBindings;
+pub(super) use instance_buffer::InstanceBuffer;
 
 #[path = "probe_capture.rs"]
 pub(super) mod probe_capture;
-
-#[derive(Default)]
-pub(super) struct InstanceBuffer {
-    resident: Option<(WorldId, wgpu::Buffer)>,
-    empty: Option<wgpu::Buffer>,
-}
-
-impl InstanceBuffer {
-    pub(super) fn release_resident(&mut self) -> bool {
-        self.resident.take().is_some()
-    }
-
-    pub(super) fn upload(
-        &mut self,
-        context: &mut RenderPassContext<'_>,
-        table: &mut InstanceTable,
-    ) -> Result<&wgpu::Buffer, WgpuRenderError> {
-        const LABEL: &str = "3D draw buffer";
-        const STRIDE: u64 = size_of::<DrawData>() as u64;
-        let world = table
-            .world()
-            .ok_or(WgpuRenderError::InvalidTarget("missing 3D instance table"))?;
-        let limits = context.device.limits();
-        let max_slots = limits
-            .max_buffer_size
-            .min(limits.max_storage_buffer_binding_size)
-            / STRIDE;
-        let required = table.data.len().max(1) as u64;
-        if required > max_slots {
-            return Err(WgpuRenderError::Capacity(LABEL));
-        }
-        let mut create = |slots| {
-            context.create_buffer(&wgpu::BufferDescriptor {
-                label: Some(LABEL),
-                size: slots * STRIDE,
-                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            })
-        };
-        if table.data.is_empty() {
-            self.resident = None;
-            return Ok(self.empty.get_or_insert_with(|| create(1)));
-        }
-        let replace = self
-            .resident
-            .as_ref()
-            .is_none_or(|(resident_world, buffer)| {
-                *resident_world != world || buffer.size() / STRIDE < required
-            });
-        if replace {
-            let capacity = required.max(64).next_power_of_two().min(max_slots);
-            self.resident = Some((world, create(capacity)));
-        }
-        let (_, buffer) = self.resident.as_ref().expect("resident draw buffer");
-        if replace {
-            let bytes = bytemuck::cast_slice(&table.data);
-            if !bytes.is_empty() {
-                context.write_buffer(buffer, 0, bytes);
-                context.record_draw_data_upload(bytes.len(), table.data.len());
-            }
-        } else {
-            let mut slots = table.dirty.iter().copied().peekable();
-            let mut uploaded = 0;
-            while let Some(start) = slots.next() {
-                let mut end = start + 1;
-                while let Some(slot) = slots.next_if(|&slot| slot <= end + 2) {
-                    end = slot + 1;
-                }
-                let bytes = bytemuck::cast_slice(&table.data[start..end]);
-                context.write_buffer(buffer, start as u64 * STRIDE, bytes);
-                uploaded += bytes.len();
-            }
-            context.record_draw_data_upload(uploaded, table.dirty.len());
-        }
-        table.dirty.clear();
-        Ok(buffer)
-    }
-}
-
-#[cfg(all(test, not(target_family = "wasm")))]
-#[path = "../../tests/unit/gpu/frame_tests.rs"]
-mod tests;
 
 pub(super) struct FrameData {
     buffer: wgpu::Buffer,
     buffer_residency: GpuAllocationId,
     views: HashMap<RenderViewId, ViewBindings>,
     shadow_views: Vec<ShadowCamera>,
+    pub(super) irradiance_grids: Vec<(usize, ClusterGrid)>,
     pub(super) geometry: wgpu::BindGroup,
     pub(super) wind: WindBindings,
 }
@@ -136,6 +55,7 @@ pub(super) struct PbrLightingBindings {
     pub(super) shadows: [wgpu::TextureView; 2],
     pub(super) lightmaps: wgpu::TextureView,
     pub(super) ambient_visibility: wgpu::TextureView,
+    pub(super) contact_shadows: wgpu::TextureView,
     pub(super) cloud_shadow: Option<wgpu::TextureView>,
 }
 
@@ -295,6 +215,7 @@ impl FrameData {
         let shared_atlas = view_draws.shared_atlas_owner(scene, max_dimension);
         let mut lighting_cache = HashMap::new();
         let mut shadow_views = Vec::new();
+        let mut irradiance_grids = Vec::new();
 
         let extent = context
             .frame
@@ -393,24 +314,36 @@ impl FrameData {
             let probes = environments.ready_probes(scene, ibl);
             let has_lights = !local_lights.is_empty();
             let has_probes = probes.clone().next().is_some();
-            let cluster_words = if batches.needs_lighting() && (has_lights || has_probes) {
-                let grid = ClusterGrid::new(camera, view.viewport, jitter);
-                data.cluster = grid.view;
-                let (words, probe_offset) = cluster_lists.pack_view(
-                    has_lights.then(|| {
-                        grid.assign(
-                            lights.directional_count,
-                            local_lights.iter().map(LightData::sphere),
-                        )
-                    }),
-                    has_probes.then(|| grid.assign(0, probes.map(Probe::bounds))),
-                    limits.max_storage_buffer_binding_size,
-                )?;
-                data.reflection_view[1] = probe_offset;
-                append(bytes, bytemuck::cast_slice(words), storage_alignment)?
-            } else {
-                empty_clusters
-            };
+            let has_irradiance = scene
+                .irradiance_probes
+                .iter()
+                .any(|probe| probe.views() & (1 << view_index) != 0);
+            let cluster_words =
+                if batches.needs_lighting() && (has_lights || has_probes || has_irradiance) {
+                    let grid = ClusterGrid::new(camera, view.viewport, jitter);
+                    data.cluster = grid.view;
+                    let (words, probe_offset) = cluster_lists.pack_view(
+                        has_lights.then(|| {
+                            grid.assign(
+                                lights.directional_count,
+                                local_lights.iter().map(LightData::sphere),
+                            )
+                        }),
+                        has_probes.then(|| grid.assign(0, probes.map(Probe::bounds))),
+                        limits.max_storage_buffer_binding_size,
+                    )?;
+                    data.reflection_view[1] = probe_offset;
+                    if has_irradiance {
+                        irradiance_grids.push((view_index, grid));
+                    }
+                    if words.is_empty() {
+                        empty_clusters
+                    } else {
+                        append(bytes, bytemuck::cast_slice(words), storage_alignment)?
+                    }
+                } else {
+                    empty_clusters
+                };
             let first_cascade = if let Some(cascades) = batches.cascades_for(
                 scene,
                 shadows::resolution(scene.shadow_config, context.device),
@@ -497,6 +430,7 @@ impl FrameData {
         );
         Ok(Self {
             buffer,
+            irradiance_grids,
             buffer_residency: residency,
             views,
             shadow_views,
@@ -544,6 +478,7 @@ impl FrameData {
                 view.cluster_words.entry(13, &self.buffer),
                 texture_binding(15, &light.lightmaps),
                 binding(16, light.probes.resource()),
+                texture_binding(25, &light.contact_shadows),
             ]);
             entries.extend(light.ibl.entries());
             if key.pass != PbrViewPass::Transmission {

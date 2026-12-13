@@ -16,6 +16,45 @@ use std::sync::{
 const MAX_LAYERS: usize = 256;
 const MAX_HALF: f32 = 65_504.0;
 
+/// Layout of each lightmap set in a v1 atlas. L0 is followed by the three signed
+/// directional coefficients (X, Y, Z) when present, then the mixed-light visibility page.
+/// Coefficients are pre-scaled by the real SH normalization and cosine kernel.
+#[derive(Clone, Debug, Default, PartialEq, Eq, SchemaValue)]
+pub struct LightmapPageLayout {
+    pub directional: bool,
+    /// Stable scene entity UUIDs in RGBA channel order. Unassigned channels are neutral.
+    pub shadowmask_lights: Vec<EntityUuid>,
+}
+
+impl LightmapPageLayout {
+    pub fn pages_per_set(&self) -> u32 {
+        1 + 3 * u32::from(self.directional) + u32::from(!self.shadowmask_lights.is_empty())
+    }
+
+    fn validate(&self, pages: usize) -> Result<(), LightmapAtlasError> {
+        validate_layer_count(pages)?;
+        if self.shadowmask_lights.len() > 4
+            || self
+                .shadowmask_lights
+                .iter()
+                .enumerate()
+                .any(|(i, uuid)| self.shadowmask_lights[..i].contains(uuid))
+            || !pages.is_multiple_of(self.pages_per_set() as usize)
+        {
+            return Err(LightmapAtlasError::InvalidPageLayout);
+        }
+        Ok(())
+    }
+
+    fn channel_range(&self, page: usize) -> (f32, f32) {
+        match page % self.pages_per_set() as usize {
+            0 => (0.0, MAX_HALF),
+            1..=3 if self.directional => (-MAX_HALF, MAX_HALF),
+            _ => (0.0, 1.0),
+        }
+    }
+}
+
 /// Immutable baked diffuse irradiance pages. Clones share pixels and the GPU cache identity.
 /// RGB stores linear irradiance divided by PI. Pages contain row-major linear RGBA16F texels.
 #[derive(Clone, Component)]
@@ -28,6 +67,8 @@ struct AtlasPixels {
     width: u32,
     height: u32,
     pages: Vec<PackedU16>,
+    #[schema(default)]
+    layout: LightmapPageLayout,
     #[schema(skip)]
     generation: u64,
 }
@@ -51,7 +92,12 @@ impl Schema for LightmapAtlas3d {
             ComponentFieldPath::from_fields(["data"]),
             AtlasPixels::value_shape()?,
         )
-        .with_capabilities(ComponentCapability::SCENE_AUTHORING)
+        .with_capabilities([
+            ComponentCapability::Scene,
+            ComponentCapability::Inspect,
+            ComponentCapability::Edit,
+            ComponentCapability::EntityRef,
+        ])
         .with_default_value(neutral.clone())])
         .with_authoring_initial_value(ComponentValue::map([("data", neutral)]))
         .with_value_validator(|_, value| Self::validate_value(value)))
@@ -84,8 +130,8 @@ impl Schema for LightmapAtlas3d {
             Self::from_pixels(pixels).map_err(atlas_codec_error)
         }
 
-        fn visit_postcard_references(&self, _: &mut dyn FnMut(nara_reflect::PostcardReference)) -> Result<(), ComponentCodecError> {
-            Ok(())
+        fn visit_postcard_references(&self, visit: &mut dyn FnMut(nara_reflect::PostcardReference)) -> Result<(), ComponentCodecError> {
+            nara_reflect::__macro_support::visit_postcard_field_references(&self.data.layout, visit)
         }
     }
 }
@@ -98,6 +144,7 @@ impl Default for LightmapAtlas3d {
                 width: 1,
                 height: 1,
                 pages: vec![PackedU16(vec![0x3c00; 4])],
+                layout: LightmapPageLayout::default(),
                 generation: 0,
             }),
         }
@@ -114,7 +161,12 @@ impl LightmapAtlas3d {
         let pages = data.field("pages")?.as_list().ok_or_else(|| {
             ComponentCodecError::invalid_field("data.pages", "a list of RGBA16F pages")
         })?;
-        validate_layer_count(pages.len()).map_err(atlas_codec_error)?;
+        let layout = data
+            .get("layout")
+            .map(|value| LightmapPageLayout::decode(value, "data.layout"))
+            .transpose()?
+            .unwrap_or_default();
+        layout.validate(pages.len()).map_err(atlas_codec_error)?;
         let expected = channel_count(ImageExtent::new(width, height)).map_err(atlas_codec_error)?;
         for (layer, page) in pages.iter().enumerate() {
             let ComponentValue::PackedU16(channels) = page.as_value() else {
@@ -123,16 +175,16 @@ impl LightmapAtlas3d {
                     "packed RGBA16F channels",
                 ));
             };
-            validate_page(layer, channels, expected).map_err(atlas_codec_error)?;
+            validate_page(layer, channels, expected, &layout).map_err(atlas_codec_error)?;
         }
         Ok(())
     }
 
     fn from_pixels(pixels: AtlasPixels) -> Result<Self, LightmapAtlasError> {
-        validate_layer_count(pixels.pages.len())?;
+        pixels.layout.validate(pixels.pages.len())?;
         let expected = channel_count(ImageExtent::new(pixels.width, pixels.height))?;
         for (layer, page) in pixels.pages.iter().enumerate() {
-            validate_page(layer, &page.0, expected)?;
+            validate_page(layer, &page.0, expected, &pixels.layout)?;
         }
         Self::from_validated(pixels)
     }
@@ -194,7 +246,7 @@ impl LightmapAtlas3d {
                     .collect(),
             ));
         }
-        Self::new(extent, pages)
+        Self::new(extent, pages, LightmapPageLayout::default())
     }
 
     /// Creates an RGBA16F atlas from tightly packed, top-to-bottom linear RGBA pixels.
@@ -202,7 +254,16 @@ impl LightmapAtlas3d {
         extent: ImageExtent,
         layers: Vec<Vec<[f32; 4]>>,
     ) -> Result<Self, LightmapAtlasError> {
-        validate_layer_count(layers.len())?;
+        Self::from_gi_pages(extent, LightmapPageLayout::default(), layers)
+    }
+
+    /// Creates full sets of linear RGBA16F pages with the same extent and page layout.
+    pub fn from_gi_pages(
+        extent: ImageExtent,
+        layout: LightmapPageLayout,
+        layers: Vec<Vec<[f32; 4]>>,
+    ) -> Result<Self, LightmapAtlasError> {
+        layout.validate(layers.len())?;
         let expected = usize::try_from(extent.pixel_count())
             .ok()
             .filter(|&count| count != 0)
@@ -216,23 +277,31 @@ impl LightmapAtlas3d {
                     actual: pixels.len(),
                 });
             }
-            let mut packed = Vec::new();
+            let mut packed = Vec::with_capacity(expected * 4);
+            let (min, max) = layout.channel_range(layer);
             for (texel, rgba) in pixels.into_iter().enumerate() {
-                if !rgba.iter().all(|value| (0.0..=MAX_HALF).contains(value)) {
+                if !rgba.iter().all(|value| (min..=max).contains(value)) {
                     return Err(LightmapAtlasError::InvalidHdrTexel { layer, texel });
                 }
-                packed.extend(rgba.map(positive_half));
+                packed.extend(rgba.map(|value| {
+                    positive_half(value.abs()) | if value < 0.0 { 0x8000 } else { 0 }
+                }));
             }
             pages.push(PackedU16(packed));
         }
-        Self::new(extent, pages)
+        Self::new(extent, pages, layout)
     }
 
-    fn new(extent: ImageExtent, pages: Vec<PackedU16>) -> Result<Self, LightmapAtlasError> {
+    fn new(
+        extent: ImageExtent,
+        pages: Vec<PackedU16>,
+        layout: LightmapPageLayout,
+    ) -> Result<Self, LightmapAtlasError> {
         Self::from_pixels(AtlasPixels {
             width: extent.width,
             height: extent.height,
             pages,
+            layout,
             generation: 0,
         })
     }
@@ -243,6 +312,14 @@ impl LightmapAtlas3d {
     #[must_use]
     pub fn layer_count(&self) -> u32 {
         self.data.pages.len() as u32
+    }
+    pub fn page_layout(&self) -> &LightmapPageLayout {
+        &self.data.layout
+    }
+    /// First physical page of a logical set. Out-of-range sets select the last full set.
+    pub fn first_page(&self, set: u32) -> u32 {
+        let count = self.data.layout.pages_per_set();
+        set.min(self.layer_count() / count - 1) * count
     }
     #[must_use]
     pub fn generation(&self) -> u64 {
@@ -292,8 +369,14 @@ pub enum LightmapAtlasError {
         expected: usize,
         actual: usize,
     },
-    #[error("lightmap texel {texel} on layer {layer} must have finite channels in 0..=65504")]
+    #[error(
+        "lightmap texel {texel} on layer {layer} is outside the finite channel range for its page role"
+    )]
     InvalidHdrTexel { layer: usize, texel: usize },
+    #[error(
+        "lightmap layout requires complete page sets and at most four distinct mixed-light UUIDs"
+    )]
+    InvalidPageLayout,
     #[error("lightmap atlas generations exhausted")]
     GenerationExhausted,
 }
@@ -303,6 +386,7 @@ fn atlas_codec_error(error: LightmapAtlasError) -> ComponentCodecError {
         LightmapAtlasError::InvalidExtent(extent) if extent.width == 0 => "data.width".into(),
         LightmapAtlasError::InvalidExtent(extent) if extent.height == 0 => "data.height".into(),
         LightmapAtlasError::LayerCount(_) => "data.pages".into(),
+        LightmapAtlasError::InvalidPageLayout => "data.layout".into(),
         LightmapAtlasError::ChannelCount { layer, .. }
         | LightmapAtlasError::InvalidHdrTexel { layer, .. } => format!("data.pages[{layer}]"),
         _ => "data".into(),
@@ -323,6 +407,7 @@ fn validate_page(
     layer: usize,
     channels: &[u16],
     expected: usize,
+    layout: &LightmapPageLayout,
 ) -> Result<(), LightmapAtlasError> {
     if channels.len() != expected {
         return Err(LightmapAtlasError::ChannelCount {
@@ -331,7 +416,12 @@ fn validate_page(
             actual: channels.len(),
         });
     }
-    if let Some(index) = channels.iter().position(|&channel| channel > 0x7bff) {
+    let (min, max) = layout.channel_range(layer);
+    let max = positive_half(max);
+    if let Some(index) = channels
+        .iter()
+        .position(|&channel| channel & 0x7fff > max || (min == 0.0 && channel > max))
+    {
         return Err(LightmapAtlasError::InvalidHdrTexel {
             layer,
             texel: index / 4,
@@ -420,7 +510,7 @@ pub enum LightmapUvSet {
 #[derive(Clone, Debug, Component)]
 pub struct Lightmap3d {
     pub atlas: Arc<LightmapAtlas3d>,
-    /// Page index, clamped to the atlas's last page at render time.
+    /// Logical page set index, clamped to the atlas's last set at render time.
     pub layer: u32,
     pub uv_rect: LightmapUvRect,
     pub uv_set: LightmapUvSet,
@@ -450,7 +540,7 @@ impl Lightmap3d {
 pub struct Lightmap3dSource {
     /// Entity carrying `LightmapAtlas3d`. An unbound source contributes no baked light.
     pub atlas: Option<EntityUuid>,
-    /// Page index, clamped to the atlas's last page at render time.
+    /// Logical page set index, clamped to the atlas's last set at render time.
     pub layer: u32,
     pub uv_rect: LightmapUvRect,
     pub uv_set: LightmapUvSet,

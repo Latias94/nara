@@ -92,7 +92,7 @@ def check_core_dependency_boundaries():
     for package in ("nara_dev_protocol", "nara_editor_ipc"):
         check_dependencies(package, headless_tooling_bans, *all_configurations)
     for profile in SHIPPING_PROFILES:
-        extra_opposite = "|nara_post_process_3d|nara_vfx_3d" if profile in ("2d", "full-2d") else ""
+        extra_opposite = "|nara_post_process_3d|nara_vfx_3d|nara_gi_3d" if profile in ("2d", "full-2d") else ""
         check_dependencies(
             "nara", re.compile(rf"{TOOLING_PATTERN}|^(?:tempfile|nara_dev_protocol|nara_editor_ipc{extra_opposite})$"),
             "--no-default-features", "--features", profile, "--target", "all",
@@ -101,14 +101,27 @@ def check_core_dependency_boundaries():
 
 def check_renderer_boundaries():
     for renderer, banned in (
-        ("nara_render_core", "nara_ui|nara_render_2d|nara_render_3d|nara_post_process_3d|nara_vfx_3d"),
-        ("nara_render_2d", "nara_ui|nara_render_3d|nara_post_process_3d|nara_vfx_3d"),
-        ("nara_render_3d", "nara_ui|nara_render_2d|nara_vfx_3d"),
+        ("nara_render_core", "nara_ui|nara_render_2d|nara_render_3d|nara_post_process_3d|nara_vfx_3d|nara_gi_3d"),
+        ("nara_render_2d", "nara_ui|nara_render_3d|nara_post_process_3d|nara_vfx_3d|nara_gi_3d"),
+        ("nara_render_3d", "nara_ui|nara_render_2d|nara_vfx_3d|nara_gi_3d"),
+        ("nara_gi_3d", "nara_ui|nara_render_2d|nara_world_3d|nara_post_process_3d|nara_vfx_3d"),
         ("nara_post_process_3d", "nara_ui|nara_render_2d"),
         ("nara_vfx_3d", "nara_ui|nara_render_2d|nara_post_process_3d|nara_world_3d|winit"),
         ("nara_world_3d", "nara_ui|nara_render_2d|winit"),
     ):
         check_dependencies(renderer, re.compile(rf"^(?:{banned})$"), "--all-features", "--target", "all")
+    for profile in ("full-3d", "dev-3d", "3d,gi-3d"):
+        check_dependencies(
+            "nara", SHIPPING_BANS, "--no-default-features", "--features", profile,
+            edges="normal", required=("nara_gi_3d",),
+        )
+
+
+def check_webgpu_binding_budgets():
+    subprocess.run([
+        "cargo", "test", "--locked", "--lib", "-p", "nara_pbr_shader", "-p", "nara_world_3d",
+        "-p", "nara_gi_3d", "webgpu_core_",
+    ], check=True)
 
 
 def check_vfx_3d_runtime():
@@ -685,6 +698,7 @@ if __name__ == "__main__":
     check_camera_and_picking_boundaries()
     check_vfx_3d_runtime()
     check_pbr_ownership()
+    check_webgpu_binding_budgets()
     check_dev_2d()
     check_dev_3d()
     fret = r"fret(?:[-_]|$)"
@@ -692,12 +706,12 @@ if __name__ == "__main__":
     native_devices = r"cpal|gilrs|objc2-core-haptics|objc2-game-controller|pipewire"
     wasm = ("--target", "wasm32-unknown-unknown")
     profile_bans = {
-        "headless": rf"{export_assets.pattern}|{fret}|^(?:nara_render_.*|nara_world_3d|nara_vfx_3d|nara_nav|nara_window|nara_input|nara_audio|nara_ui|rapier2d|rapier3d|wgpu|winit|{native_devices})$",
+        "headless": rf"{export_assets.pattern}|{fret}|^(?:nara_render_.*|nara_world_3d|nara_vfx_3d|nara_gi_3d|nara_nav|nara_window|nara_input|nara_audio|nara_ui|rapier2d|rapier3d|wgpu|winit|{native_devices})$",
         "nav-2d": SHIPPING_BANS.pattern,
         "nav-3d": SHIPPING_BANS.pattern,
     }
     for profile, other in (("2d", "3d"), ("3d", "2d")):
-        extra_opposite = "|nara_world_3d|nara_pbr_shader|nara_post_process_3d|nara_vfx_3d" if other == "3d" else ""
+        extra_opposite = "|nara_world_3d|nara_pbr_shader|nara_post_process_3d|nara_vfx_3d|nara_gi_3d" if other == "3d" else ""
         opposite = rf"{export_assets.pattern}|^(?:nara_(?:render_|physics){other}|rapier{other}{extra_opposite})$"
         desktop = rf"^(?:winit|nara_ui|nara_audio|nara_nav|{native_devices})$"
         profile_bans[profile] = rf"{opposite}|{desktop}|{fret}"
