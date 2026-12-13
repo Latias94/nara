@@ -179,19 +179,17 @@ fn republished_bundle_patches_both_surfaces_and_preserves_focus() {
         assert_eq!(document.tree().focused(), Some(focus));
         focus
     };
-    fs::write(
-        &file,
-        original
-            .replace(
-                "value: \"RELAY VAULT\"",
-                "key: \"hud-republished\"; value: \"RELAY VAULT\"",
-            )
-            .replace(
-                "value: \"RELAY GATE\"",
-                "key: \"terminal-republished\"; value: \"RELAY GATE\"",
-            ),
-    )
-    .unwrap();
+    let updated_source = original
+        .replace(
+            "text(\"RELAY VAULT\", skin: EyebrowSkin)",
+            "text(\"RELAY VAULT\", key: \"hud-republished\", skin: EyebrowSkin)",
+        )
+        .replace(
+            "text(\"RELAY GATE\", skin: TerminalTitleSkin)",
+            "text(\"RELAY GATE\", key: \"terminal-republished\", skin: TerminalTitleSkin)",
+        );
+    assert_ne!(updated_source, original);
+    fs::write(&file, updated_source).unwrap();
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
         app.update_with_delta(Duration::ZERO).unwrap();

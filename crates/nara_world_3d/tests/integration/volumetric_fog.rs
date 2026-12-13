@@ -650,12 +650,20 @@ mod native {
         assert!(fog.pixel(53, 64)[0] > 100 && fog.pixel(139, 64)[2] > 100);
         assert!(fog.pixel(37, 45)[0] > 80);
         assert_eq!(fog.pixel(160, 42), clear.pixel(160, 42)); // Ellipsoid bounding-box corner.
-        fog.assert_region_equals(&clear, 0..192, 0..27);
-        fog.assert_region_equals(&clear, 86..107, 0..128);
-        fog.assert_region_equals(&clear, 192..384, 0..128);
+        let is_cpu_adapter = render.gpu.adapter().get_info().device_type == wgpu::DeviceType::Cpu;
+        let assert_clean = |actual: &FogFrame, x: Range<u32>, y: Range<u32>| {
+            if is_cpu_adapter {
+                actual.assert_region_within_1lsb(&clear, x, y);
+            } else {
+                actual.assert_region_equals(&clear, x, y);
+            }
+        };
+        assert_clean(&fog, 0..192, 0..27);
+        assert_clean(&fog, 86..107, 0..128);
+        assert_clean(&fog, 192..384, 0..128);
         world.entity_mut(box_id).insert(InheritedVisibility::HIDDEN);
         let hidden = render.draw(&world, &cameras);
-        hidden.assert_region_equals(&clear, 0..90, 0..128);
+        assert_clean(&hidden, 0..90, 0..128);
         world.despawn(ellipsoid_id);
         let inactive = render.draw(&world, &cameras);
         assert_eq!(inactive.fog_passes, 0);
