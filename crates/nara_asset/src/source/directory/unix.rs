@@ -24,14 +24,30 @@ const READ_FLAGS: OFlags = OFlags::RDONLY
 
 pub(super) fn open_root(path: &Path, _list: bool) -> io::Result<File> {
     Ok(open(path, READ_FLAGS | OFlags::DIRECTORY, Mode::empty())
-        .map_err(open_error)?
+        .map_err(|error| {
+            if error == Errno::NOTDIR
+                && fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink())
+            {
+                return link_error();
+            }
+            open_error(error)
+        })?
         .into())
 }
 
 pub(super) fn open_dir(parent: &File, name: &str, _list: bool) -> io::Result<File> {
     Ok(
         openat(parent, name, READ_FLAGS | OFlags::DIRECTORY, Mode::empty())
-            .map_err(open_error)?
+            .map_err(|error| {
+                if error == Errno::NOTDIR
+                    && statat(parent, name, AtFlags::SYMLINK_NOFOLLOW).is_ok_and(|stat| {
+                        FileType::from_raw_mode(stat.st_mode) == FileType::Symlink
+                    })
+                {
+                    return link_error();
+                }
+                open_error(error)
+            })?
             .into(),
     )
 }

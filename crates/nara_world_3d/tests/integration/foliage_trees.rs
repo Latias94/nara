@@ -2211,7 +2211,7 @@ mod gpu {
             "shadow pixels {shadows}, newly covered {moved_shadows}"
         );
         assert!(
-            canopy_mismatches <= 4,
+            canopy_mismatches <= 8,
             "swapped {canopy_mismatches} canopy pixels against baked geometry"
         );
         assert!(

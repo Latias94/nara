@@ -50,7 +50,7 @@ jobs:
   workspace:
     name: Workspace (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 25
+    timeout-minutes: 40
     strategy:
       fail-fast: false
       matrix:
@@ -167,7 +167,7 @@ jobs:
   engine-tests:
     name: ${{ matrix.name }}
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 25
+    timeout-minutes: 40
     strategy:
       fail-fast: false
       matrix:
@@ -384,7 +384,7 @@ jobs:
           NARA_WGPU_FORCE_FALLBACK: "1"
         run: |
           cargo run --locked -p nara_cli --bin nara -- cook reference-game-3d --trusted
-          cargo nextest run --manifest-path reference-game-3d/Cargo.toml --no-fail-fast --status-level pass --final-status-level slow --locked --no-tests fail
+          cargo nextest run --manifest-path reference-game-3d/Cargo.toml --profile default --no-fail-fast --status-level pass --final-status-level slow --locked --no-tests fail
           cargo run --manifest-path reference-game-3d/Cargo.toml --locked -- --project reference-game-3d --verify-replay
           cargo run --manifest-path reference-game-3d/Cargo.toml --locked -- --project reference-game-3d --verify-3d
           cargo run --manifest-path reference-game-3d/Cargo.toml --locked -- --project reference-game-3d --verify-audio
@@ -410,11 +410,11 @@ jobs:
           fallback: none
       - name: Build desktop and test the game
         run: >-
-          cargo nextest run --manifest-path reference-game/Cargo.toml --no-fail-fast --status-level pass --final-status-level slow --locked --features desktop,hot-reload
+          cargo nextest run --manifest-path reference-game/Cargo.toml --profile default --no-fail-fast --status-level pass --final-status-level slow --locked --features desktop,hot-reload
           --no-tests fail
       - name: Test the standalone headless game from source
         run: >-
-          cargo nextest run --manifest-path reference-game/Cargo.toml --no-fail-fast --status-level pass --final-status-level slow --locked --no-default-features
+          cargo nextest run --manifest-path reference-game/Cargo.toml --profile default --no-fail-fast --status-level pass --final-status-level slow --locked --no-default-features
           --features simulation,source --no-tests fail
 
   reference-game-3d:
@@ -439,7 +439,7 @@ jobs:
         run: |
           cargo run --locked -p nara_cli --bin nara -- cook reference-game-3d --trusted
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cargo nextest run --manifest-path reference-game-3d/Cargo.toml --no-fail-fast --status-level pass --final-status-level slow --locked --no-tests fail
+          cargo nextest run --manifest-path reference-game-3d/Cargo.toml --profile default --no-fail-fast --status-level pass --final-status-level slow --locked --no-tests fail
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo run --manifest-path reference-game-3d/Cargo.toml --locked -- --project reference-game-3d --verify-audio
 

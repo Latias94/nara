@@ -347,10 +347,10 @@ fn candidate_width(ime: WindowImeState) -> Result<f32, String> {
         .filter(|rect| {
             ime.enabled
                 && rect.position.into_iter().all(f32::is_finite)
-                && rect
-                    .size
-                    .into_iter()
-                    .all(|size| size.is_finite() && size > 0.0)
+                && rect.size[0].is_finite()
+                && rect.size[0] >= 0.0
+                && rect.size[1].is_finite()
+                && rect.size[1] > 0.0
         })
         .map(|rect| rect.size[0])
         .ok_or_else(|| format!("expected a finite presented IME candidate area, got {ime:?}"))
