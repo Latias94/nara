@@ -163,10 +163,7 @@ impl AssetLoadContext<'_> {
             if self.watches(target) {
                 return self.probe_link(target, edge.expected_kind, true);
             }
-            return self
-                .source
-                .backend()
-                .probe_resident(target, edge.expected_kind);
+            return self.source.require_resident(target, edge.expected_kind);
         }
         let Some(expected) = edge.expected_kind else {
             return Ok(());
@@ -435,7 +432,7 @@ impl AssetLoadContext<'_> {
                 return result;
             }
         }
-        self.source.backend().probe_resident(target, expected)
+        self.source.require_resident(target, expected)
     }
 }
 

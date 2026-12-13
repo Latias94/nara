@@ -10,6 +10,7 @@ mod output;
 
 use std::{
     ffi::{OsStr, OsString},
+    fs::TryLockError,
     io,
     path::Path,
     process::ExitStatus,
@@ -23,6 +24,21 @@ const POLL_INTERVAL: Duration = Duration::from_millis(10);
 const TERMINATE_GRACE: Duration = Duration::from_millis(750);
 const KILL_TIMEOUT: Duration = Duration::from_secs(3);
 const DRAIN_TIMEOUT: Duration = Duration::from_millis(500);
+
+/// Waits for a file lock while honoring the caller's operation deadline or cancellation.
+pub fn wait_for_lock(
+    mut try_lock: impl FnMut() -> Result<(), TryLockError>,
+    mut stop: impl FnMut() -> bool,
+) -> io::Result<bool> {
+    while !stop() {
+        match try_lock() {
+            Ok(()) => return Ok(true),
+            Err(TryLockError::WouldBlock) => thread::sleep(POLL_INTERVAL),
+            Err(TryLockError::Error(error)) => return Err(error),
+        }
+    }
+    Ok(false)
+}
 
 /// The caller's decision to trust the project, its Cargo configuration, and build dependencies.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -104,16 +120,51 @@ pub fn capture_stdout_with_timeout(
     }
 }
 
+#[derive(Debug, thiserror::Error)]
+pub enum ToolWaitError {
+    #[error("helper was cancelled")]
+    Cancelled,
+    #[error("helper exceeded its time limit")]
+    TimedOut,
+    #[error(transparent)]
+    Io(#[from] io::Error),
+}
+
 pub fn run_tool_with_env(
     directory: &Path,
     executable: &Path,
     arguments: &[OsString],
     environment: &[(&str, &OsStr)],
-    stop: impl FnMut() -> bool,
+    timeout: Duration,
+    mut stop: impl FnMut() -> bool,
     mut emit: impl FnMut(OutputLine),
-) -> io::Result<ExitStatus> {
-    SupervisedProcess::spawn_with_stdin(directory, executable, arguments, environment, |_| Ok(()))?
-        .wait(stop, &mut emit)
+) -> Result<ExitStatus, ToolWaitError> {
+    if stop() {
+        return Err(ToolWaitError::Cancelled);
+    }
+    if timeout.is_zero() {
+        return Err(ToolWaitError::TimedOut);
+    }
+    let started = Instant::now();
+    let mut interruption = None;
+    let result =
+        SupervisedProcess::spawn_with_stdin(directory, executable, arguments, environment, |_| {
+            Ok(())
+        })?
+        .wait(
+            || {
+                if interruption.is_none() {
+                    if stop() {
+                        interruption = Some(ToolWaitError::Cancelled);
+                    } else if started.elapsed() >= timeout {
+                        interruption = Some(ToolWaitError::TimedOut);
+                    }
+                }
+                interruption.is_some()
+            },
+            &mut emit,
+        );
+    interruption.map_or_else(|| result.map_err(ToolWaitError::Io), Err)
 }
 
 pub fn run_tool(

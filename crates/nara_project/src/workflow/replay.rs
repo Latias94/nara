@@ -25,9 +25,13 @@ use super::{
 };
 use crate::play::{BuildEvent, BuildRequest, OutputLine, ProjectTrust, build_interruptible};
 
-use nara_cook::{cargo::program_path, process::run_tool_with_env};
+use nara_cook::{
+    cargo::program_path,
+    process::{ToolWaitError, run_tool_with_env},
+};
 
 const MAX_JSON_BYTES: u64 = MAX_REPLAY_JSON_BYTES as u64;
+const PROBE_TIMEOUT: Duration = Duration::from_secs(120);
 
 #[derive(Debug, Serialize)]
 pub struct ReplayOutcome {
@@ -363,16 +367,18 @@ fn run_probe(
             (NARA_REPLAY_REPORT_ENV, report_path.as_os_str()),
             (NARA_REPLAY_VERIFICATION_ENV, OsStr::new(&rules)),
         ],
+        PROBE_TIMEOUT,
         &mut stop,
         output,
     )
-    .map_err(io_error)?;
-    if stop() {
-        return Err(cancelled().into());
-    }
+    .map_err(|error| probe_error(error, "nara.replay.probe_failed"))?;
     let report: ReplayVerificationReport = read_json(&report_path).map_err(|error| {
         Diagnostic::error(
-            "nara.replay.invalid_report",
+            if status.success() {
+                "nara.replay.invalid_report"
+            } else {
+                "nara.replay.probe_failed"
+            },
             "replay",
             format!(
                 "Probe exited with {status} and did not produce a valid replay report: {error}"
@@ -388,6 +394,16 @@ fn run_probe(
         .into());
     }
     Ok((report, status))
+}
+
+fn probe_error(error: ToolWaitError, failure_code: &str) -> Diagnostic {
+    match error {
+        ToolWaitError::Cancelled => cancelled(),
+        ToolWaitError::TimedOut => {
+            Diagnostic::error("nara.replay.probe_timeout", "replay", error.to_string())
+        }
+        ToolWaitError::Io(error) => Diagnostic::error(failure_code, "replay", error.to_string()),
+    }
 }
 
 fn run_wasm_probe(
@@ -429,29 +445,16 @@ fn run_wasm_probe(
         .map_err(io_error)?;
     let start = Instant::now();
     let mut run = |tool: &Path, arguments: &[OsString]| -> Result<ExitStatus, Box<Diagnostic>> {
-        let mut expired = false;
         let status = run_tool_with_env(
             &directory,
             tool,
             arguments,
             &[],
-            || {
-                expired |= start.elapsed() >= Duration::from_secs(120);
-                stop() || expired
-            },
+            PROBE_TIMEOUT.saturating_sub(start.elapsed()),
+            &mut stop,
             &mut output,
         )
-        .map_err(io_error)?;
-        if stop() {
-            return Err(cancelled().into());
-        }
-        if expired {
-            return Err(io_error(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "Wasm replay exceeded 120 seconds",
-            ))
-            .into());
-        }
+        .map_err(|error| probe_error(error, "nara.replay.wasm_runner_failed"))?;
         if !status.success() {
             let tool = tool.file_stem().unwrap_or_default().to_string_lossy();
             return Err(io_error(io::Error::other(format!("{tool} exited with {status}"))).into());

@@ -58,19 +58,25 @@ pub(super) fn dispatch_scene_picks(
         return;
     }
     routes.0.retain(|(window, _, _), track| {
-        if pointer.frame_index(*window).is_none() {
-            track.cancel(None, &mut events);
-            return false;
-        }
         let present = |pick: PointerPick3d| {
-            entities.contains_spawned(pick.hit.entity)
-                && cameras.contains(pick.camera)
-                && pointer.is_3d_view_presented(*window, pick.view)
+            cameras.contains(pick.camera) && pointer.is_3d_view_presented(*window, pick.view)
         };
-        if track.hover.is_some_and(|pick| !present(pick)) {
+        track.presses.retain(|&button, press| {
+            if !entities.contains_spawned(press.last_hit.hit.entity) {
+                return false;
+            }
+            if present(press.last_hit) {
+                return true;
+            }
+            press.cancel(button, None, &mut events);
+            false
+        });
+        if track
+            .hover
+            .is_some_and(|pick| !entities.contains_spawned(pick.hit.entity) || !present(pick))
+        {
             track.set_hover(None, &mut events);
         }
-        track.presses.retain(|_, press| present(press.last_hit));
         track.live()
     });
     for (index, edge) in input.edges().iter().enumerate() {
@@ -180,13 +186,7 @@ impl PointerTrack {
 
     fn cancel(&mut self, position: Option<Vec2>, events: &mut Picks) {
         for (button, press) in std::mem::take(&mut self.presses) {
-            events.write(PointerPickEvent3d::Cancel {
-                pick: PointerPick3d {
-                    logical_position: position.unwrap_or(press.previous),
-                    ..press.last_hit
-                },
-                button,
-            });
+            press.cancel(button, position, events);
         }
         self.set_hover(None, events);
     }
@@ -240,6 +240,18 @@ impl PointerTrack {
         {
             events.write(PointerPickEvent3d::Click { pick, button });
         }
+    }
+}
+
+impl Press {
+    fn cancel(&self, button: MouseButton, position: Option<Vec2>, events: &mut Picks) {
+        events.write(PointerPickEvent3d::Cancel {
+            pick: PointerPick3d {
+                logical_position: position.unwrap_or(self.previous),
+                ..self.last_hit
+            },
+            button,
+        });
     }
 }
 

@@ -2,7 +2,10 @@ use std::{collections::HashMap, marker::PhantomData, sync::Arc};
 
 use nara_ecs::{Mut, World};
 
-use crate::{AssetError, AssetServer, AssetSlotRevision, AssetStates, Assets, LoadState};
+use crate::{
+    AssetError, AssetProductRef, AssetServer, AssetSlotRevision, AssetStates, Assets, LoadState,
+    NpakEntryKind,
+};
 
 use super::{Asset, AssetResolution, AssetResolutionState, AssetSlot, Handle};
 
@@ -99,6 +102,44 @@ impl<T: Asset> AssetResolver<T> {
         slot: &AssetSlot<T>,
     ) -> Result<Option<Handle<T>>, AssetError> {
         Self::request_in_world(world, slot, false, false)
+    }
+
+    /// Validates every outstanding link before queuing any bytes from the batch. When adopting a
+    /// new binding, validate its whole identity, including links with an existing publication.
+    pub fn request_linked_batch(
+        world: &mut World,
+        references: &[AssetProductRef],
+        kind: NpakEntryKind,
+        validate_all: bool,
+    ) -> Result<Vec<Handle<T>>, (AssetProductRef, AssetError)> {
+        let Some(&first) = references.first() else {
+            return Ok(Vec::new());
+        };
+        world
+            .try_resource_scope(|world: &mut World, mut server: Mut<AssetServer>| {
+                let assets = world.get_resource::<Assets<T>>();
+                let states = world.get_resource::<AssetStates>();
+                let mut requests = Vec::with_capacity(references.len());
+                for &reference in references {
+                    let status = server.product_request_status(reference, assets, states, false);
+                    if validate_all || status.is_err() {
+                        server
+                            .validate_pending_link::<T>(reference, kind)
+                            .map_err(|error| (reference, error))?;
+                    }
+                    requests.push((reference, status));
+                }
+                requests
+                    .into_iter()
+                    .map(|(reference, status)| match status {
+                        Ok(handle) => Ok(handle),
+                        Err(retry) => server
+                            .enqueue_validated_product::<T>(reference, retry)
+                            .map_err(|error| (reference, error)),
+                    })
+                    .collect()
+            })
+            .unwrap_or(Err((first, AssetError::MissingRuntimeSource)))
     }
 
     fn request_in_world(

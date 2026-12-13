@@ -1,10 +1,8 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
-    fs::{self, File, TryLockError},
+    fs::{self, File},
     io::{self, Read, Seek, Write},
     path::Path,
-    thread,
-    time::Duration,
 };
 
 use nara_asset::{
@@ -17,6 +15,8 @@ use nara_asset::{
 };
 use nara_core::AssetId;
 use nara_scene::cooked::boot::{BOOT_INDEX_PRODUCT, boot_index_entry, encode_boot_index};
+
+use crate::process::wait_for_lock;
 
 use super::{
     DeliveryError, GAME_ARCHIVE, PSO_MANIFEST, PSO_MANIFEST_COOKED, SegmentedDeliveryReport,
@@ -235,13 +235,8 @@ pub(super) fn cook(
     let project = SourceDirectory::open_root(project)?;
     let state = project.ensure_dir(super::PROJECT_STATE)?;
     let lock = state.lock_file(COOK_LOCK)?;
-    loop {
-        check_stop(stop)?;
-        match lock.try_lock() {
-            Ok(()) => break,
-            Err(TryLockError::WouldBlock) => thread::sleep(Duration::from_millis(10)),
-            Err(TryLockError::Error(error)) => return Err(error.into()),
-        }
+    if !wait_for_lock(|| lock.try_lock(), &mut *stop)? {
+        return Err(DeliveryError::Interrupted);
     }
     check_stop(stop)?;
     recover(&state)?;
@@ -304,9 +299,19 @@ pub fn with_cook_snapshot<T>(
     project: &Path,
     read: impl FnOnce(&SourceDirectory) -> io::Result<T>,
 ) -> io::Result<T> {
+    read_snapshot(project, || false, read)
+}
+
+pub(super) fn read_snapshot<T>(
+    project: &Path,
+    mut stop: impl FnMut() -> bool,
+    read: impl FnOnce(&SourceDirectory) -> io::Result<T>,
+) -> io::Result<T> {
     let state = SourceDirectory::open_root(project)?.open_dir(super::PROJECT_STATE)?;
     let lock = state.open_file(COOK_LOCK)?;
-    lock.lock_shared()?;
+    if !wait_for_lock(|| lock.try_lock_shared(), &mut stop)? || stop() {
+        return Err(io::ErrorKind::Interrupted.into());
+    }
     if optional(state.open_file(PENDING_COOK))?.is_some() {
         return Err(io::Error::other("an interrupted Cook needs recovery"));
     }

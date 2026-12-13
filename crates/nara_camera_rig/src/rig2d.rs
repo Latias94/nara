@@ -8,6 +8,7 @@ pub use settings::{CameraBounds2d, CameraFraming2d, CameraRig2d, CameraShake2d};
 pub use tracking::{CameraShake2dState, CameraTarget2d, CameraTargetGroup2d, CameraTracking2d};
 pub use virtual_camera::{CameraBrain2d, VirtualCamera2d};
 
+use nara_animation::timeline::TimelineUpdateSet;
 use nara_app::{
     App, CoreStage, FixedTime, FixedUpdateSet, Plugin, PluginCategory, PluginDeclaration,
     PluginError, PluginId, VirtualTime,
@@ -69,7 +70,7 @@ impl Plugin for CameraRig2dPlugin {
             CoreStage::Extract,
             (
                 tracking::ensure_rig_state,
-                queue_timeline_cuts,
+                queue_timeline_cuts::<false>,
                 advance_frame_controls,
                 prepare_overrides,
             )
@@ -78,10 +79,12 @@ impl Plugin for CameraRig2dPlugin {
         )?
         .add_systems(
             CoreStage::FixedUpdate,
-            advance_fixed_controls
+            (
+                queue_timeline_cuts::<true>.after(TimelineUpdateSet::Commit),
+                advance_fixed_controls.run_if(exact_step),
+            )
                 .in_set(FixedUpdateSet::Finalize)
-                .after(SpatialSet::AfterFixed)
-                .run_if(exact_step),
+                .after(SpatialSet::AfterFixed),
         )?;
         self.finish(app)
     }

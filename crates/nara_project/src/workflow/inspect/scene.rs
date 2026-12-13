@@ -65,6 +65,12 @@ pub struct PrefabExpansion {
 pub fn inspect_scene(project_dir: &Path, target: &str) -> Result<SceneInspection, InspectError> {
     let index = Inspection::open(project_dir)?;
     let asset = index.resolve(target)?;
+    let asset = if asset.meta().importer() == nara_asset::BAKED_SCENE_IMPORTER {
+        let selected = index.select_scene(asset)?;
+        index.resolve_scoped(&selected.authored_asset.to_string())?
+    } else {
+        asset
+    };
     let mut diagnostics = index.diagnostics();
     let catalog = match inspection_catalog(project_dir, &mut diagnostics) {
         Ok(catalog) => catalog,

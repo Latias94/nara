@@ -589,7 +589,7 @@ impl App {
     }
 
     pub fn update_with_delta(&mut self, delta: Duration) -> Result<AppFrameOutcome, AppRunError> {
-        self.drive_headless(delta, FrameDrive::Elapsed { paused: false })
+        self.drive_headless(delta, FrameDrive::Elapsed { paused: false }, true)
     }
 
     /// Runs a display frame with zero elapsed time and preserves any fixed-step debt.
@@ -598,7 +598,7 @@ impl App {
         &mut self,
         paused: bool,
     ) -> Result<AppFrameOutcome, AppRunError> {
-        self.drive_headless(Duration::ZERO, FrameDrive::DisplayBoundary { paused })
+        self.drive_headless(Duration::ZERO, FrameDrive::DisplayBoundary { paused }, true)
     }
 
     /// Runs one fixed tick with service polling, intent, state transitions, and frame cleanup.
@@ -620,6 +620,47 @@ impl App {
         delta: Duration,
         steps: NonZeroU32,
     ) -> Result<AppFrameOutcome, AppRunError> {
+        self.drive_fixed_batch(delta, steps, true)
+    }
+
+    /// Runs a fixed simulation tick with already committed world state and inputs.
+    /// Live service updates are reserved for [`Self::step_fixed`] and display frames.
+    pub fn step_fixed_simulation(
+        &mut self,
+        delta: Duration,
+    ) -> Result<AppFrameOutcome, AppRunError> {
+        self.step_fixed_simulation_batch(delta, NonZeroU32::MIN)
+    }
+
+    /// Re-simulates an exact batch without polling tasks, publishing asynchronous service
+    /// completions, or driving managed saves. Frame-scoped intent, transitions, and cleanup
+    /// keep their recorded cadence. Apply any recorded service effects at their effective tick.
+    pub fn step_fixed_simulation_batch(
+        &mut self,
+        delta: Duration,
+        steps: NonZeroU32,
+    ) -> Result<AppFrameOutcome, AppRunError> {
+        self.drive_fixed_batch(delta, steps, false)
+    }
+
+    /// Reproduces an empty frame boundary with zero elapsed time and no live services.
+    pub fn advance_simulation_frame_boundary(
+        &mut self,
+        paused: bool,
+    ) -> Result<AppFrameOutcome, AppRunError> {
+        self.drive_headless(
+            Duration::ZERO,
+            FrameDrive::DisplayBoundary { paused },
+            false,
+        )
+    }
+
+    fn drive_fixed_batch(
+        &mut self,
+        delta: Duration,
+        steps: NonZeroU32,
+        poll_services: bool,
+    ) -> Result<AppFrameOutcome, AppRunError> {
         if delta.is_zero() {
             return Err(FixedTimeError::ZeroStep.into());
         }
@@ -629,6 +670,7 @@ impl App {
                 step: delta,
                 count: steps,
             },
+            poll_services,
         )
     }
 
@@ -662,7 +704,7 @@ impl App {
         if starting {
             time = time::FrameTime::resume(&self.world, delta, steps)?;
         }
-        self.run_planned_frame(time, Instant::now())
+        self.run_planned_frame(time, Instant::now(), false)
             .map_err(|error| {
                 AppRunError::managed_runtime_fault(&self.reporter.record(RuntimeFault::app(error)))
             })
@@ -672,11 +714,13 @@ impl App {
         &mut self,
         delta: Duration,
         drive: FrameDrive,
+        poll_services: bool,
     ) -> Result<AppFrameOutcome, AppRunError> {
         self.start()?;
-        self.run_frame(delta, drive).map_err(|error| {
-            AppRunError::managed_runtime_fault(&self.reporter.record(RuntimeFault::app(error)))
-        })
+        self.run_frame(delta, drive, poll_services)
+            .map_err(|error| {
+                AppRunError::managed_runtime_fault(&self.reporter.record(RuntimeFault::app(error)))
+            })
     }
 
     pub const fn world(&self) -> &World {
@@ -1235,18 +1279,20 @@ impl App {
         &mut self,
         delta: Duration,
         drive: FrameDrive,
+        poll_services: bool,
     ) -> Result<AppFrameOutcome, AppRunError> {
         self.check_health()
             .map_err(|fault| AppRunError::managed_runtime_fault(&fault))?;
         let started_at = Instant::now();
         let time = time::FrameTime::plan(&self.world, delta, drive)?;
-        self.run_planned_frame(time, started_at)
+        self.run_planned_frame(time, started_at, poll_services)
     }
 
     fn run_planned_frame(
         &mut self,
         mut time: time::FrameTime,
         started_at: Instant,
+        poll_services: bool,
     ) -> Result<AppFrameOutcome, AppRunError> {
         time.start(&mut self.world, started_at);
         #[cfg(feature = "profiling")]
@@ -1254,10 +1300,13 @@ impl App {
         let status = if time.resuming {
             self.run_fixed_ticks(&mut time, false)?
         } else if time.is_exact() {
-            if let Err(error) = self
-                .poll_headless_services()
-                .and_then(|()| self.frame_schedule(FrameIntent))
-            {
+            let intent = (|| {
+                if poll_services {
+                    self.frame_schedule(CoreStage::TaskUpdate)?;
+                }
+                self.frame_schedule(FrameIntent)
+            })();
+            if let Err(error) = intent {
                 let _ = time.settle(&mut self.world);
                 return Err(error);
             }
@@ -1265,6 +1314,9 @@ impl App {
         } else {
             let mut status = RuntimeFrameStatus::default();
             for stage in CoreStage::ALL {
+                if !poll_services && stage == CoreStage::TaskUpdate {
+                    continue;
+                }
                 if stage == CoreStage::FixedUpdate {
                     status = self.run_fixed_ticks(&mut time, true)?;
                 } else if !time.paused || stage.runs_while_paused() {
@@ -1284,10 +1336,6 @@ impl App {
         self.check_health()
             .map_err(|fault| AppRunError::managed_runtime_fault(&fault))?;
         Ok(AppFrameOutcome { exit, status })
-    }
-
-    fn poll_headless_services(&mut self) -> Result<(), AppRunError> {
-        self.frame_schedule(CoreStage::TaskUpdate)
     }
 
     fn run_fixed_ticks(

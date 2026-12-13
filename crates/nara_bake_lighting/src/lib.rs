@@ -4,11 +4,14 @@
 
 use std::{
     collections::{BTreeSet, HashMap},
+    io,
     path::{Path, PathBuf},
     time::Instant,
 };
 
-use nara_asset::{AssetProductRef, SCENE_IMPORTER, cooked::MAX_NPAK_ENTRY_BYTES};
+use nara_asset::{
+    AssetProductRef, SCENE_IMPORTER, cooked::MAX_NPAK_ENTRY_BYTES, source::LinkedSourceEntry,
+};
 use nara_core::{AssetId, EntityUuid};
 use nara_reflect::{ComponentSchemaCatalog, ComponentTypeId, Schema};
 use nara_render_data::{LightCookie3d, LightmapAtlas3d, RenderLayers};
@@ -21,7 +24,7 @@ use serde::Serialize;
 
 use nara_cook::{
     delivery::DeliveryError,
-    diagnostics::{DIAGNOSTICS_SCHEMA_VERSION, Diagnostic, diagnostics_ok},
+    diagnostics::{DIAGNOSTICS_SCHEMA_VERSION, Diagnostic, FailureKind, diagnostics_ok},
     project::read_manifest_config,
     source::{
         IndexedAsset, InspectError, Inspection, inspection_catalog, load_prefab,
@@ -84,6 +87,19 @@ pub struct BakeLightingReport {
     pub diagnostics: Vec<Diagnostic>,
 }
 
+impl BakeLightingReport {
+    pub fn exit_code(&self) -> u8 {
+        if self
+            .diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.code == "nara.bake_lighting.io")
+        {
+            return 2;
+        }
+        FailureKind::from_diagnostics(&self.diagnostics).map_or(0, FailureKind::exit_code)
+    }
+}
+
 #[derive(Debug, Serialize)]
 pub struct BakedLightingScene {
     pub scene: String,
@@ -104,6 +120,13 @@ enum BakeError {
     Interrupted,
     #[error("{0}")]
     Invalid(String),
+    #[error("could not {operation} '{}': {source}", path.display())]
+    Io {
+        operation: &'static str,
+        path: PathBuf,
+        #[source]
+        source: io::Error,
+    },
     #[error(transparent)]
     Inspect(#[from] InspectError),
     #[error(transparent)]
@@ -123,6 +146,24 @@ enum BakeError {
 
 fn invalid(error: impl std::fmt::Display) -> BakeError {
     BakeError::Invalid(error.to_string())
+}
+
+fn io_at<'a>(path: &'a Path, operation: &'static str) -> impl FnOnce(io::Error) -> BakeError + 'a {
+    move |source| {
+        let forbidden_link = source
+            .get_ref()
+            .is_some_and(|error| error.is::<LinkedSourceEntry>());
+        let error = BakeError::Io {
+            operation,
+            path: path.to_owned(),
+            source,
+        };
+        if forbidden_link {
+            invalid(error)
+        } else {
+            error
+        }
+    }
 }
 
 /// Bakes scene copies with runtime `LightmapAtlas3d` and `IrradianceProbe3d` components.
@@ -160,11 +201,9 @@ pub fn bake_project_lighting(
             ));
         }
         Err(BakeError::Inspect(error)) => report.diagnostics.extend_from_slice(error.diagnostics()),
-        Err(error) => report.diagnostics.push(Diagnostic::error(
-            "nara.bake_lighting.failed",
-            "lighting",
-            error.to_string(),
-        )),
+        Err(error) => report
+            .diagnostics
+            .push(bake_diagnostic(error, "nara.bake_lighting.failed")),
     }
     report.diagnostics.sort_unstable();
     report.diagnostics.dedup();
@@ -182,12 +221,17 @@ fn bake(
     if options.samples == 0 {
         return Err(invalid("lighting bake requires at least one sample"));
     }
-    let project = project.canonicalize().map_err(invalid)?;
+    if stop() {
+        return Err(BakeError::Interrupted);
+    }
+    let project = project
+        .canonicalize()
+        .map_err(io_at(project, "resolve the project directory"))?;
     let manifest = read_manifest_config(&project)
         .map_err(|error| InspectError::from(Diagnostic::from(&error)))?;
     // Keep the UUID check and publication in the same project-wide bake transaction.
     let _lock = (!options.dry_run)
-        .then(|| output::lock(&project))
+        .then(|| output::lock(&project, stop))
         .transpose()?;
     let index = Inspection::scan(&project, &manifest)?;
     if options.scene.is_none() {
@@ -197,7 +241,7 @@ fn bake(
         let path = Path::new(selector);
         let selector = if path.is_absolute() {
             path.canonicalize()
-                .map_err(invalid)?
+                .map_err(io_at(path, "resolve the scene path"))?
                 .strip_prefix(&project)
                 .map_err(invalid)?
                 .to_string_lossy()
@@ -228,12 +272,15 @@ fn bake(
         return Err(invalid("no authored scenes are available to bake"));
     }
     let catalog = inspection_catalog(&project, &mut report.diagnostics)?;
-    let mut products = input::Products::new(&index, &project);
+    let mut products = input::Products::new(&index, &project, stop);
     let mut authored = Vec::with_capacity(assets.len());
     for asset in assets {
-        match output::authored_scene(&index, asset) {
+        match index
+            .select_scene(asset)
+            .and_then(|scene| index.resolve_scoped(&scene.authored_asset.to_string()))
+        {
             Ok(asset) => authored.push(asset),
-            Err(error) => report.diagnostics.push(asset.locate(scene_error(error))),
+            Err(error) => report.diagnostics.extend_from_slice(error.diagnostics()),
         }
     }
     authored.sort_unstable_by_key(|asset| asset.id());
@@ -284,7 +331,9 @@ fn bake(
             Ok(scene) => scene,
             Err(BakeError::Interrupted) => return Err(BakeError::Interrupted),
             Err(error) => {
-                report.diagnostics.push(asset.locate(scene_error(error)));
+                report
+                    .diagnostics
+                    .push(asset.locate(bake_diagnostic(error, "nara.bake_lighting.scene")));
                 continue;
             }
         };
@@ -292,11 +341,19 @@ fn bake(
         report.atlas_texel_coverage += scene.atlas_texel_coverage;
         report.scenes.push(scene);
     }
-    Ok(())
+    if stop() {
+        Err(BakeError::Interrupted)
+    } else {
+        Ok(())
+    }
 }
 
-fn scene_error(error: BakeError) -> Diagnostic {
+fn bake_diagnostic(error: BakeError, fallback: &str) -> Diagnostic {
     match error {
+        BakeError::Io { ref path, .. } => {
+            Diagnostic::error("nara.bake_lighting.io", "lighting", error.to_string())
+                .at_path(path.to_string_lossy())
+        }
         BakeError::Archive(error) => Diagnostic::from(&error),
         BakeError::UncoveredLightLayers { entity, .. } => {
             let mut diagnostic = Diagnostic::error(
@@ -307,7 +364,7 @@ fn scene_error(error: BakeError) -> Diagnostic {
             diagnostic.entity_id = Some(entity);
             diagnostic
         }
-        _ => Diagnostic::error("nara.bake_lighting.scene", "lighting", error.to_string()),
+        _ => Diagnostic::error(fallback, "lighting", error.to_string()),
     }
 }
 

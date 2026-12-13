@@ -196,6 +196,8 @@ pub trait SaveBackend {
 
     /// Looks up a recent receipt by ID. Absence is inconclusive after eviction, a storage wipe,
     /// or while the original operation is still in flight.
+    /// Return `ReceiptPresentButUnconfirmed` when the receipt exists but its durability cannot
+    /// yet be confirmed.
     fn inspect_operation<'a>(
         &'a self,
         key: &'a SaveSlotKey,
@@ -264,6 +266,8 @@ pub enum SaveError {
     VersionChange,
     #[error("outcome of save operation {operation_id:?} is indeterminate")]
     Indeterminate { operation_id: SaveOperationId },
+    #[error("receipt for save operation {operation_id:?} is present but unconfirmed")]
+    ReceiptPresentButUnconfirmed { operation_id: SaveOperationId },
     #[cfg(any(unix, windows))]
     #[error("save path {} has an unexpected filesystem entry", .0.display())]
     UnsafePath(PathBuf),

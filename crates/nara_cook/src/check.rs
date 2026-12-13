@@ -2,10 +2,7 @@ use std::path::Path;
 
 use crate::{
     diagnostics::{Diagnostic, DiagnosticSeverity},
-    project::{
-        CargoPackage, ProjectCheckError, asset_scan_options, read_manifest_config,
-        resolve_delivery_asset,
-    },
+    project::{CargoPackage, ProjectCheckError, read_manifest_config, resolve_delivery_asset},
     source::IndexedAsset,
 };
 use nara_asset::source::ProjectAssetSource;
@@ -38,7 +35,7 @@ pub fn check_project_with_options(
     let root = AssetSourcePath::new(manifest.paths.assets.as_str())
         .map_err(|_| ProjectCheckError::AssetDirectory(manifest.paths.assets.clone()))?;
     let roots = std::slice::from_ref(&root);
-    let scan_options = asset_scan_options(&manifest.paths);
+    let scan_options = (&manifest.paths).into();
     let source = DirAssetSource::new(project_dir).map_err(|source| AssetScanError::Io {
         operation: "open project directory",
         path: project_dir.to_owned(),

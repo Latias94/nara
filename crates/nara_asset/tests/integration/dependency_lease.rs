@@ -128,8 +128,239 @@ mod runtime {
         load_asset_product_sync, prepare_asset_product, reload_asset_product_sync,
         source::{MemoryAssetSource, asset_product_path},
     };
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
 
     use nara_ecs::{Resource, World};
+
+    #[test]
+    fn cold_refresh_keeps_publication_until_a_candidate_commits() {
+        use nara_asset::{
+            AssetResidency, AssetResolutionState, AssetResolver, AssetSlot, LoadState,
+        };
+
+        let owner = product(1);
+        let old_dependency = product(2);
+        let new_dependency =
+            AssetProductRef::named(old_dependency.source_id(), "variation").unwrap();
+        struct Backend {
+            owner: AssetProductRef,
+            dependency: AssetProductRef,
+            stage: Arc<AtomicUsize>,
+            probes: Arc<AtomicUsize>,
+            reads: Arc<AtomicUsize>,
+        }
+        impl RuntimeAssetBackend for Backend {
+            fn mode(&self) -> RuntimeAssetMode {
+                RuntimeAssetMode::Cooked
+            }
+
+            fn read_asset(
+                &self,
+                id: nara_core::AssetId,
+                kind: Option<NpakEntryKind>,
+            ) -> Result<Vec<u8>, AssetLoadError> {
+                self.read_product(AssetProductRef::primary(id), kind)
+                    .map(|payload| payload.bytes)
+            }
+
+            fn read_product(
+                &self,
+                reference: AssetProductRef,
+                _: Option<NpakEntryKind>,
+            ) -> Result<RuntimeAssetPayload, AssetLoadError> {
+                let stage = self.stage.load(Ordering::Acquire);
+                let bytes = if reference == self.owner {
+                    self.reads.fetch_add(1, Ordering::Relaxed);
+                    vec![stage as u8]
+                } else if reference == self.dependency && stage == 1 {
+                    return Err(AssetLoadError::NotResident { reference });
+                } else if reference == self.dependency {
+                    vec![9]
+                } else {
+                    return Err(AssetLoadError::NotFound { reference });
+                };
+                Ok(RuntimeAssetPayload::new(bytes, self.mode()))
+            }
+
+            fn residency_generation(&self) -> Option<u64> {
+                Some(self.stage.load(Ordering::Acquire) as u64)
+            }
+
+            fn probe_resident(
+                &self,
+                reference: AssetProductRef,
+                _: Option<NpakEntryKind>,
+            ) -> Result<(), AssetLoadError> {
+                self.probes.fetch_add(1, Ordering::Relaxed);
+                if reference != self.dependency && reference != self.owner {
+                    return Err(AssetLoadError::NotFound { reference });
+                }
+                if reference == self.dependency && self.stage.load(Ordering::Acquire) == 1 {
+                    return Err(AssetLoadError::NotResident { reference });
+                }
+                Ok(())
+            }
+        }
+
+        struct RefreshLoader {
+            old: AssetProductRef,
+            new: AssetProductRef,
+        }
+        impl AssetLoader for RefreshLoader {
+            type Asset = u8;
+            type Error = AssetLoadError;
+
+            fn cooked_kind(&self) -> Option<NpakEntryKind> {
+                Some(NpakEntryKind::Raw)
+            }
+
+            fn load(
+                &self,
+                bytes: &[u8],
+                context: &mut AssetLoadContext<'_>,
+            ) -> Result<u8, AssetLoadError> {
+                if bytes == [0] {
+                    context.record_dependency(AssetDependencyEdge::new(
+                        self.old,
+                        None,
+                        AssetDependencyKind::Hard,
+                    ));
+                    return Ok(7);
+                }
+                let dependency = context.read_product_dependency(self.new, None)?;
+                if bytes == [2] {
+                    return Err(std::io::Error::other("bad refresh candidate").into());
+                }
+                Ok(dependency[0])
+            }
+        }
+
+        let stage = Arc::new(AtomicUsize::new(0));
+        let reads = Arc::new(AtomicUsize::new(0));
+        let probes = Arc::new(AtomicUsize::new(0));
+        let mut app = App::new();
+        app.add_plugin(AssetPlugin)
+            .unwrap()
+            .register_asset_loader(RefreshLoader {
+                old: old_dependency,
+                new: new_dependency,
+            })
+            .unwrap()
+            .set_asset_source(RuntimeAssetSource::new(Backend {
+                owner,
+                dependency: new_dependency,
+                stage: stage.clone(),
+                reads: reads.clone(),
+                probes: probes.clone(),
+            }))
+            .unwrap();
+        let handle = load_asset_product_sync::<u8>(app.world_mut().unwrap(), owner).unwrap();
+        let slot = AssetSlot::Product(owner);
+        let first_revision = app.world().resource::<Assets<u8>>().slot_revision(handle);
+        let first_version = app
+            .world()
+            .resource::<AssetStates>()
+            .version(handle.id())
+            .unwrap();
+        let assert_publication = |app: &App, state, value, dependency| {
+            let resolution = AssetResolver::resolve(app.world(), Some(&slot));
+            assert_eq!(resolution.handle, Some(handle));
+            assert_eq!(resolution.state, state);
+            assert_eq!(resolution.value, Some(&value));
+            assert_eq!(
+                app.world()
+                    .resource::<AssetStates>()
+                    .state(handle.id())
+                    .unwrap()
+                    .dependencies(),
+                [dependency]
+            );
+            assert_eq!(
+                app.world()
+                    .resource::<AssetServer>()
+                    .dependency_graph()
+                    .dependencies_of(owner)[0]
+                    .target,
+                dependency
+            );
+        };
+        assert_publication(&app, AssetResolutionState::Ready, 7, old_dependency);
+
+        stage.store(1, Ordering::Release);
+        assert!(
+            matches!(reload_asset_product_sync::<u8>(app.world_mut().unwrap(), owner),
+            Err(AssetLoadError::NotResident { reference }) if reference == new_dependency)
+        );
+        for _ in 0..4 {
+            let source = app.world().resource::<RuntimeAssetSource>();
+            assert!(
+                matches!(source.residency(new_dependency, None), AssetResidency::Cold(reference) if reference == new_dependency)
+            );
+            assert!(!source.is_resident(new_dependency, None));
+            assert_eq!(
+                AssetResolver::request(app.world_mut().unwrap(), &slot).unwrap(),
+                Some(handle)
+            );
+            app.step_fixed(std::time::Duration::from_millis(10))
+                .unwrap();
+            assert_publication(&app, AssetResolutionState::Stale, 7, old_dependency);
+        }
+        assert_eq!(probes.load(Ordering::Relaxed), 1);
+        assert_eq!(reads.load(Ordering::Relaxed), 2);
+
+        let drive = |app: &mut App, ready: fn(&LoadState) -> bool| {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            loop {
+                app.step_fixed(std::time::Duration::from_millis(10))
+                    .unwrap();
+                if ready(
+                    app.world()
+                        .resource::<AssetStates>()
+                        .state(handle.id())
+                        .unwrap()
+                        .load_state(),
+                ) {
+                    break;
+                }
+                assert!(std::time::Instant::now() < deadline);
+                std::thread::yield_now();
+            }
+        };
+        stage.store(2, Ordering::Release);
+        AssetResolver::request(app.world_mut().unwrap(), &slot).unwrap();
+        drive(&mut app, |state| matches!(state, LoadState::Failed { .. }));
+        assert_publication(&app, AssetResolutionState::Stale, 7, old_dependency);
+        assert_eq!(
+            app.world().resource::<Assets<u8>>().slot_revision(handle),
+            first_revision
+        );
+        assert_eq!(
+            app.world().resource::<AssetStates>().version(handle.id()),
+            Some(first_version)
+        );
+        assert_eq!(probes.load(Ordering::Relaxed), 2);
+        assert_eq!(reads.load(Ordering::Relaxed), 3);
+
+        stage.store(3, Ordering::Release);
+        AssetResolver::retry(app.world_mut().unwrap(), &slot).unwrap();
+        drive(&mut app, |state| matches!(state, LoadState::Loaded));
+        assert_publication(&app, AssetResolutionState::Ready, 9, new_dependency);
+        assert_ne!(
+            app.world().resource::<Assets<u8>>().slot_revision(handle),
+            first_revision
+        );
+        assert!(
+            app.world()
+                .resource::<AssetStates>()
+                .version(handle.id())
+                .unwrap()
+                > first_version
+        );
+        assert_eq!(reads.load(Ordering::Relaxed), 4);
+    }
 
     struct PayloadBackend {
         owner: AssetProductRef,

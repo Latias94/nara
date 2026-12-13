@@ -1,6 +1,7 @@
 use std::{
     path::{Path, PathBuf},
-    time::{Duration, Instant},
+    sync::atomic::AtomicBool,
+    time::Duration,
 };
 
 use nara_bake_lighting::{BakeLightingOptions, bake_project_lighting};
@@ -9,7 +10,7 @@ use nara_dev_protocol::visual_verification::CaptureSettings;
 use serde::Deserialize;
 use serde_json::json;
 
-use super::{ToolOutput, log_build, log_output};
+use super::{Tool, ToolControl, ToolOutput, log_build, log_output};
 use crate::{
     play::{BuildEvent, ProjectTrust},
     workflow::{
@@ -18,29 +19,21 @@ use crate::{
     },
 };
 
-pub(super) fn bake_lighting(project: &Path, options: BakeLightingOptions) -> ToolOutput {
-    let started = Instant::now();
-    let report = bake_project_lighting(project, &options, || {
-        started.elapsed() >= Duration::from_secs(300)
-    });
+pub(super) fn bake_lighting(
+    project: &Path,
+    options: BakeLightingOptions,
+    control: &ToolControl<'_>,
+) -> ToolOutput {
+    let report = bake_project_lighting(project, &options, || control.stop());
     ToolOutput::report(&report, &report.diagnostics)
 }
 
-pub(super) fn cook(project: &Path) -> ToolOutput {
-    cook_with_timeout(project, Duration::from_secs(300))
-}
-
-fn cook_with_timeout(project: &Path, timeout: Duration) -> ToolOutput {
+pub(super) fn cook(project: &Path, control: &ToolControl<'_>) -> ToolOutput {
     let mut diagnostics = Vec::new();
-    let started = Instant::now();
-    let mut expired = false;
     let result = cook_project(
         project,
         ProjectTrust::Trusted,
-        || {
-            expired |= started.elapsed() >= timeout;
-            expired
-        },
+        || control.stop(),
         |event| {
             if let BuildEvent::Diagnostic { diagnostic, .. } = &event {
                 collect_build_diagnostics(diagnostic, &mut diagnostics);
@@ -51,15 +44,7 @@ fn cook_with_timeout(project: &Path, timeout: Duration) -> ToolOutput {
     let report = match result {
         Ok(report) => report,
         Err(error) => {
-            diagnostics.push(if expired {
-                Diagnostic::error(
-                    "nara.mcp.cook_timeout",
-                    "cook",
-                    format!("Cook exceeded its {timeout:?} time limit"),
-                )
-            } else {
-                Diagnostic::from(&error)
-            });
+            diagnostics.push(Diagnostic::from(&error));
             diagnostics.sort_unstable();
             diagnostics.dedup();
             return ToolOutput::from_diagnostics(&diagnostics);
@@ -181,11 +166,13 @@ fn text(value: Option<impl ToString>) -> Option<String> {
     value.map(|value| value.to_string())
 }
 
-pub(super) fn shot(project: &Path, args: ShotArgs) -> ToolOutput {
+pub(super) fn shot(project: &Path, args: ShotArgs, cancelled: &AtomicBool) -> ToolOutput {
     match args.options(project) {
         Ok(options) => {
-            let report = capture_project(project, &options, || false, log_build, log_output);
-            ToolOutput::report(&report, &report.diagnostics)
+            let control = ToolControl::new(cancelled, options.timeout);
+            let report =
+                capture_project(project, &options, || control.stop(), log_build, log_output);
+            control.finish(Tool::Shot, ToolOutput::report(&report, &report.diagnostics))
         }
         Err(error) => ToolOutput::invalid(error),
     }

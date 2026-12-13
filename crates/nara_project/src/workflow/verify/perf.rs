@@ -104,7 +104,7 @@ pub(super) fn run(
         ..PerfReport::default()
     };
     #[cfg(feature = "delivery")]
-    match archive_metrics(project) {
+    match archive_metrics(project, &mut *stop) {
         Ok(archive) => {
             if let Some((bytes, products)) = archive {
                 metrics.archive_bytes = Some(bytes);
@@ -172,8 +172,11 @@ pub(super) fn run(
 }
 
 #[cfg(feature = "delivery")]
-fn archive_metrics(project: &Path) -> Result<Option<(u64, u64)>, String> {
-    let file = match nara_cook::delivery::open_project_archive(project) {
+fn archive_metrics(
+    project: &Path,
+    stop: impl FnMut() -> bool,
+) -> Result<Option<(u64, u64)>, String> {
+    let file = match nara_cook::delivery::open_project_archive_interruptible(project, stop) {
         Ok(file) => file,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error.to_string()),

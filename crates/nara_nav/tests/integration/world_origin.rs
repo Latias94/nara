@@ -247,7 +247,11 @@ fn replacements_use_the_existing_offset_before_frame_and_fixed_consumers() {
     let mut app = App::new();
     app.add_plugins((Spatial3dPlugin, TiledNavMesh3dPlugin::default()))
         .unwrap();
-    let mut fixed_grid = Some(TiledNavMesh3d::from_mesh(config, &mesh).unwrap());
+    let mut replacement = TiledNavMesh3d::from_mesh(config, &mesh).unwrap();
+    let tile = NavMeshTile3d::new(rectangle(config.tile_bounds(TILE).unwrap(), shift.y));
+    replacement.insert_tile(TILE, tile).unwrap();
+    let fixed_generation = replacement.tile_generation(TILE);
+    let mut fixed_grid = Some(replacement);
     let fixed_mesh = Arc::clone(&mesh);
     app.add_systems(
         CoreStage::FixedUpdate,
@@ -298,6 +302,7 @@ fn replacements_use_the_existing_offset_before_frame_and_fixed_consumers() {
         ))
         .id();
     app.step_fixed(Duration::from_millis(16)).unwrap();
+    assert_eq!(current_grid(&app).tile_generation(TILE), fixed_generation);
     assert_ne!(current_grid(&app).tile_generation(TILE), frame_generation);
     assert!(app.world().get::<NavAgent3d>(walker).unwrap().has_path());
     assert!(

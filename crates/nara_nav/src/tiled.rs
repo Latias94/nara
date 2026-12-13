@@ -1,9 +1,6 @@
 use std::{
     collections::{BTreeMap, HashMap, VecDeque},
-    sync::{
-        Arc,
-        atomic::{AtomicU64, Ordering},
-    },
+    sync::Arc,
 };
 
 use glam::{DVec3, Vec3Swizzles};
@@ -58,6 +55,7 @@ pub struct TiledNavMesh3d {
     filter: NavQueryFilter,
     identity: Arc<()>,
     filter_revision: Arc<()>,
+    tile_revision: u64,
     surface_revision: u64,
     surface_changes: VecDeque<(u64, NavTileCoord)>,
 }
@@ -66,15 +64,6 @@ pub struct TiledNavMesh3d {
 struct TileSlot {
     epoch: u64,
     loaded: bool,
-}
-
-fn next_version(coord: NavTileCoord) -> Result<u64, NavTileError> {
-    static VERSION: AtomicU64 = AtomicU64::new(1);
-    VERSION
-        .try_update(Ordering::Relaxed, Ordering::Relaxed, |version| {
-            version.checked_add(1)
-        })
-        .map_err(|_| NavTileError::GenerationExhausted(coord))
 }
 
 impl Default for TiledNavMesh3d {
@@ -123,6 +112,7 @@ impl TiledNavMesh3d {
             filter: NavQueryFilter::default(),
             identity: Arc::new(()),
             filter_revision: Arc::new(()),
+            tile_revision: 0,
             surface_revision: 0,
             surface_changes: VecDeque::new(),
         }
@@ -172,7 +162,7 @@ impl TiledNavMesh3d {
         coord: NavTileCoord,
         tile: NavMeshTile3d,
     ) -> Result<Option<NavMeshTile3d>, NavTileError> {
-        let epoch = next_version(coord)?;
+        let epoch = self.next_tile_revision(coord)?;
         let previous = self.publish(coord, Some(tile), -self.source_to_local, epoch, 0)?;
         self.dirty.cancel(coord, self.source_config);
         self.set_slot(
@@ -308,7 +298,7 @@ impl TiledNavMesh3d {
         coord: NavTileCoord,
         footprint: Option<SourceBounds>,
     ) -> Result<u64, NavTileError> {
-        let generation = next_version(coord)?;
+        let generation = self.next_tile_revision(coord)?;
         let epoch = if let Some(slot) = self.slots.get(&coord) {
             slot.epoch
         } else {
@@ -324,6 +314,14 @@ impl TiledNavMesh3d {
         self.dirty
             .mark(coord, self.source_config, epoch, generation, footprint);
         Ok(generation)
+    }
+
+    fn next_tile_revision(&mut self, coord: NavTileCoord) -> Result<u64, NavTileError> {
+        self.tile_revision = self
+            .tile_revision
+            .checked_add(1)
+            .ok_or(NavTileError::GenerationExhausted(coord))?;
+        Ok(self.tile_revision)
     }
 
     fn slot_matches(&self, coord: NavTileCoord, entry: PendingTile) -> bool {
@@ -459,5 +457,27 @@ impl TiledNavMesh3d {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tile_revisions_are_independent_of_other_grids() {
+        let mut first = TiledNavMesh3d::default();
+        let mut second = TiledNavMesh3d::default();
+        let tile = NavTileCoord::new(0, 0);
+        let second_tile = NavTileCoord::new(1, 0);
+        assert_eq!(
+            first.mark_dirty(tile).unwrap(),
+            second.mark_dirty(tile).unwrap()
+        );
+        let next = first.mark_dirty(tile).unwrap();
+        assert!(next > second.dirty_tiles().desired_generation(tile).unwrap());
+        assert_eq!(second.mark_dirty(tile).unwrap(), next);
+        first.mark_dirty(second_tile).unwrap();
+        assert_eq!(second.mark_dirty(tile).unwrap(), next + 1);
     }
 }

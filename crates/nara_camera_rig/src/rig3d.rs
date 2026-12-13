@@ -19,12 +19,13 @@ pub use spring_arm::SpringArmCollision3d;
 pub use spring_arm::SpringArmState3d;
 use virtual_camera::{
     CameraBlendTiming3d, advance_camera_frame, discard_brain_timing, publish_brain_poses,
-    rebase_brain, rebase_brain_poses, resample_active_brains, restore_brain_poses,
+    queue_fixed_timeline_cuts, rebase_brain, rebase_brain_poses, resample_active_brains,
+    restore_brain_poses,
 };
 
 use std::{collections::HashMap, f32::consts::FRAC_PI_2};
 
-use nara_animation::{PoseEntity3d, PosePostProcessSet};
+use nara_animation::{PoseEntity3d, PosePostProcessSet, timeline::TimelineUpdateSet};
 use nara_app::{
     App, CoreStage, FixedTime, FixedUpdateSet, Plugin, PluginCategory, PluginDeclaration,
     PluginError, PluginId, RealTime, VirtualTime,
@@ -137,6 +138,7 @@ impl Plugin for CameraRig3dPlugin {
                         .run_if(exact_step)
                         .run_if(has_rigs_or_leases),
                     (
+                        queue_fixed_timeline_cuts.after(TimelineUpdateSet::Commit),
                         resample_active_brains,
                         publish_brain_poses,
                         propagate_directed_poses,

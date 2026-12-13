@@ -62,7 +62,8 @@ impl SpatialScene {
                 &entry
             }
         };
-        let asset = index.resolve_scoped(selector)?;
+        let selected = index.resolve_scene(selector)?;
+        let asset = index.resolve_scoped(&selected.authored_asset.to_string())?;
         let mut diagnostics = index.path_diagnostics(asset.record().path());
         let catalog = match inspection_catalog(project_dir, &mut diagnostics) {
             Ok(catalog) => catalog,

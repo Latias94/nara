@@ -144,7 +144,13 @@ suffix_table! {
 /// Unmatched paths have no rule and can use the raw importer.
 #[must_use]
 pub fn classify_authoring_suffix(path: &AssetSourcePath) -> Option<SuffixClassification<'static>> {
-    dot_suffixes(path.as_str()).find_map(|candidate| {
+    classify_authoring_filename(path.as_str())
+}
+
+/// Applies the same suffix table to a filename or slash-separated path.
+#[must_use]
+pub fn classify_authoring_filename(filename: &str) -> Option<SuffixClassification<'static>> {
+    dot_suffixes(filename).find_map(|candidate| {
         RULES.iter().find_map(|rule| match rule {
             SuffixRule::Importer {
                 id,

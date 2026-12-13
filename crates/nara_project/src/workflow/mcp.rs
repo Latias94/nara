@@ -5,10 +5,17 @@ mod rpc;
 mod tools;
 
 use std::{
-    collections::BTreeMap,
+    cell::Cell,
+    collections::{BTreeMap, HashMap},
     hash::{DefaultHasher, Hash, Hasher},
-    io::{self, BufRead, Write},
+    io::{self, BufRead, BufReader, Write},
     path::Path,
+    sync::{
+        Arc, Weak,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
+    thread,
     time::{Duration, Instant},
 };
 
@@ -19,6 +26,7 @@ use self::{
     rpc::{Call, RpcError},
     tools::{Tool, ToolOutput},
 };
+use super::diagnostics::Diagnostic;
 
 /// Process-level grants. Tool arguments cannot change either grant.
 #[derive(Clone, Copy, Debug, Default)]
@@ -35,7 +43,7 @@ pub fn serve(project: &Path, options: &McpOptions) -> io::Result<()> {
         project,
         options,
         None,
-        io::stdin().lock(),
+        BufReader::new(io::stdin()),
         io::stdout().lock(),
     )
 }
@@ -48,7 +56,7 @@ pub fn serve_io(
     project: &Path,
     options: &McpOptions,
     editor_ipc_dir: Option<&Path>,
-    mut input: impl BufRead,
+    input: impl BufRead + Send + 'static,
     mut output: impl Write,
 ) -> io::Result<()> {
     if options.editor_ipc && !options.trusted {
@@ -64,6 +72,25 @@ pub fn serve_io(
         lifecycle: Lifecycle::New,
         cooldowns: BTreeMap::new(),
     };
+    let (send, receive) = mpsc::sync_channel(16);
+    let reader = thread::Builder::new()
+        .name("nara-mcp-input".into())
+        .spawn(move || read_calls(input, send))?;
+    for (call, cancelled) in receive {
+        match call {
+            Ok(call) => session.handle(call, &cancelled, &mut output)?,
+            Err(error) => rpc::send_error(&mut output, &Value::Null, error)?,
+        }
+    }
+    reader
+        .join()
+        .map_err(|_| io::Error::other("MCP input reader panicked"))?
+}
+
+type IncomingCall = (Result<Call, RpcError>, Arc<AtomicBool>);
+
+fn read_calls(mut input: impl BufRead, send: mpsc::SyncSender<IncomingCall>) -> io::Result<()> {
+    let mut pending = HashMap::<Value, Weak<AtomicBool>>::new();
     let mut line = Vec::new();
     while let Some(fits) = rpc::read_line(&mut input, &mut line)? {
         let call = if fits {
@@ -73,12 +100,97 @@ pub fn serve_io(
         } else {
             Err(RpcError::new(-32600, "Request too large"))
         };
-        match call {
-            Ok(call) => session.handle(call, &mut output)?,
-            Err(error) => rpc::send_error(&mut output, &Value::Null, error)?,
+        let cancelled = Arc::new(AtomicBool::new(false));
+        if let Ok(call) = &call {
+            if call.id.is_none() && call.method == "notifications/cancelled" {
+                if let Some(flag) = call
+                    .params
+                    .as_ref()
+                    .and_then(|params| params.get("requestId"))
+                    .and_then(|id| pending.get(id))
+                    .and_then(Weak::upgrade)
+                {
+                    flag.store(true, Ordering::Relaxed);
+                }
+                continue;
+            }
+            if call.method == "tools/call"
+                && let Some(id) = &call.id
+            {
+                pending.retain(|_, flag| flag.strong_count() > 0);
+                pending.insert(id.clone(), Arc::downgrade(&cancelled));
+            }
+        }
+        if send.send((call, cancelled)).is_err() {
+            break;
         }
     }
     Ok(())
+}
+
+const TOOL_TIMEOUT: Duration = Duration::from_secs(300);
+
+#[derive(Clone, Copy)]
+enum ToolInterruption {
+    Cancelled,
+    TimedOut,
+}
+
+struct ToolControl<'a> {
+    cancelled: &'a AtomicBool,
+    deadline: Instant,
+    timeout: Duration,
+    interruption: Cell<Option<ToolInterruption>>,
+}
+
+impl<'a> ToolControl<'a> {
+    fn new(cancelled: &'a AtomicBool, timeout: Duration) -> Self {
+        Self {
+            cancelled,
+            timeout,
+            deadline: Instant::now() + timeout,
+            interruption: Cell::new(None),
+        }
+    }
+
+    fn stop(&self) -> bool {
+        if self.interruption.get().is_none() {
+            if self.cancelled.load(Ordering::Relaxed) {
+                self.interruption.set(Some(ToolInterruption::Cancelled));
+            } else if Instant::now() >= self.deadline {
+                self.interruption.set(Some(ToolInterruption::TimedOut));
+            }
+        }
+        self.interruption.get().is_some()
+    }
+
+    fn finish(&self, tool: Tool, mut output: ToolOutput) -> ToolOutput {
+        let Some(reason) = self.interruption.get() else {
+            return output;
+        };
+        let diagnostic = match reason {
+            ToolInterruption::Cancelled => Diagnostic::error(
+                "nara.mcp.cancelled",
+                "mcp",
+                format!("{} was cancelled", tool.name()),
+            ),
+            ToolInterruption::TimedOut => Diagnostic::error(
+                if matches!(tool, Tool::Cook) {
+                    "nara.mcp.cook_timeout"
+                } else {
+                    "nara.mcp.timeout"
+                },
+                "mcp",
+                format!("{} exceeded its {:?} time limit", tool.name(), self.timeout),
+            ),
+        };
+        output.ok = false;
+        output.value["ok"] = json!(false);
+        if let Some(diagnostics) = output.value["diagnostics"].as_array_mut() {
+            diagnostics.insert(0, json!(diagnostic));
+        }
+        output
+    }
 }
 
 #[derive(PartialEq, Eq)]
@@ -127,7 +239,12 @@ const PROTOCOL_VERSION: &str = "2025-11-25";
 mod tests;
 
 impl Session<'_> {
-    fn handle(&mut self, call: Call, output: &mut impl Write) -> io::Result<()> {
+    fn handle(
+        &mut self,
+        call: Call,
+        cancelled: &AtomicBool,
+        output: &mut impl Write,
+    ) -> io::Result<()> {
         let Call { id, method, params } = call;
         if params
             .as_ref()
@@ -158,7 +275,8 @@ impl Session<'_> {
             })),
             "tools/call" => match ToolCall::parse(params) {
                 Ok(call) => {
-                    let result = self.call_tool(call.tool, call.arguments);
+                    let control = ToolControl::new(cancelled, TOOL_TIMEOUT);
+                    let result = self.call_tool(call.tool, call.arguments, &control);
                     return rpc::send_tool(output, &id, call.tool, &result);
                 }
                 Err(error) => Err(error),
@@ -193,7 +311,7 @@ impl Session<'_> {
         }))
     }
 
-    fn call_tool(&mut self, tool: Tool, arguments: Value) -> ToolOutput {
+    fn call_tool(&mut self, tool: Tool, arguments: Value, control: &ToolControl<'_>) -> ToolOutput {
         if let Some(denial) = tool.access_denial(self.options) {
             return denial;
         }
@@ -219,7 +337,9 @@ impl Session<'_> {
             self.editor_ipc_dir,
             self.options.trusted,
             arguments,
+            control,
         );
+        let result = control.finish(tool, result);
         if result.infrastructure_failure() {
             self.cooldowns.insert(
                 name,

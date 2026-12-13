@@ -83,7 +83,9 @@ pub(crate) use project::{ReadMetaError, open_indexed_source, read_bounded, read_
 #[cfg(all(feature = "authoring", any(unix, windows)))]
 pub(crate) mod directory;
 #[cfg(all(feature = "authoring", any(unix, windows)))]
-pub use directory::{SourceDirectory, SourceDirectoryEntry, StagedSourceFile, same_file};
+pub use directory::{
+    LinkedSourceEntry, SourceDirectory, SourceDirectoryEntry, StagedSourceFile, same_file,
+};
 
 #[cfg(feature = "runtime")]
 mod runtime;
@@ -98,7 +100,8 @@ pub(crate) use runtime::ProjectCatalogueUpdate;
 pub(crate) use runtime::ProjectInput;
 #[cfg(feature = "runtime")]
 pub use runtime::{
-    GpuStagingLease, RuntimeAssetBackend, RuntimeAssetMode, RuntimeAssetPayload, RuntimeAssetSource,
+    AssetResidency, GpuStagingLease, RuntimeAssetBackend, RuntimeAssetMode, RuntimeAssetPayload,
+    RuntimeAssetSource,
 };
 #[cfg(all(feature = "runtime", feature = "cooked"))]
 pub use runtime::{

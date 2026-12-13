@@ -105,7 +105,7 @@ pub fn entry_scene(
     let entry = entry.ok_or(NpakError::InvalidHeader(
         "no [delivery].scenes[0] in the boot index",
     ))?;
-    backend.probe_resident(entry, Some(NpakEntryKind::Scene))?;
+    source.require_resident(entry, Some(NpakEntryKind::Scene))?;
     Ok(entry)
 }
 

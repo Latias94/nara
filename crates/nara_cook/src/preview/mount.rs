@@ -6,7 +6,7 @@ use std::{
 
 use nara_asset::{
     AssetLoadError, AssetPathError, AssetProductRef, ImportError, NpakEntryKind, PREFAB_IMPORTER,
-    RuntimeAssetSource, SCENE_IMPORTER,
+    RuntimeAssetSource,
 };
 use nara_core::AssetId;
 use nara_manifest::{ProjectManifest, ProjectPaths};
@@ -17,11 +17,10 @@ use nara_scene::{
 };
 use thiserror::Error;
 
+use crate::source::{InspectError, Inspection};
+
 use super::{project_preview_importers, project_scene_schemas};
-use crate::project::{
-    ProjectCheckError, asset_scan_options, delivery_source_index, read_manifest_config,
-    read_project_paths, resolve_delivery_asset,
-};
+use crate::project::{ProjectCheckError, read_manifest_config, read_project_paths};
 
 #[derive(Debug, Error)]
 pub enum PreviewMountError {
@@ -41,8 +40,8 @@ pub enum PreviewMountError {
     Document(#[from] SceneDocumentError),
     #[error(transparent)]
     Cook(#[from] CookSceneError),
-    #[error("entry scene '{0}' does not have a registered nara.scene sidecar")]
-    EntryScene(String),
+    #[error(transparent)]
+    EntryScene(#[from] InspectError),
     #[error("declare the entry scene as [delivery].scenes[0] in nara.toml")]
     MissingEntryScene,
     #[error("could not find nara.toml and its configured asset directory; set NARA_PROJECT_ROOT")]
@@ -80,7 +79,7 @@ fn mount_source(
             project,
             &paths.assets,
             project_preview_importers(schemas)?,
-            asset_scan_options(paths),
+            paths.into(),
         )?,
     )
 }
@@ -94,16 +93,8 @@ fn resolve_entry_scene(
         .as_ref()
         .and_then(|delivery| delivery.entry_scene())
         .ok_or(PreviewMountError::MissingEntryScene)?;
-    let (database, scope) = delivery_source_index(project, &manifest.paths)?;
-    let id = resolve_delivery_asset(&database, &scope, "scenes", entry)?;
-    if !database
-        .record_for_stable_id(id)
-        .and_then(|record| record.meta())
-        .is_some_and(|meta| meta.importer() == SCENE_IMPORTER)
-    {
-        return Err(PreviewMountError::EntryScene(entry.to_string()));
-    }
-    Ok(id)
+    let inspection = Inspection::scan(project, manifest)?;
+    Ok(inspection.resolve_scene(&entry.to_string())?.authored_asset)
 }
 
 /// Overlays a cooked editor snapshot on the regular source mount without writing authored files.
@@ -119,7 +110,7 @@ pub fn mount_scene_snapshot(
     let authored = RuntimeAssetSource::from_project_dir_with_scan_options(
         project,
         &paths.assets,
-        asset_scan_options(paths),
+        paths.into(),
     )?;
     let backend = authored.backend();
     let catalog = project_scene_schemas(schemas)?;

@@ -64,9 +64,14 @@ pub fn project_archive(project: &Path) -> PathBuf {
 }
 
 pub fn open_project_archive(project: &Path) -> std::io::Result<std::fs::File> {
-    nara_asset::source::SourceDirectory::open_root(project)?
-        .open_dir(PROJECT_STATE)?
-        .open_file(GAME_ARCHIVE)
+    with_cook_snapshot(project, |state| state.open_file(GAME_ARCHIVE))
+}
+
+pub fn open_project_archive_interruptible(
+    project: &Path,
+    stop: impl FnMut() -> bool,
+) -> io::Result<std::fs::File> {
+    segments::read_snapshot(project, stop, |state| state.open_file(GAME_ARCHIVE))
 }
 
 /// Verifies the Cook receipt and returns the same open archive for product reads.
@@ -74,10 +79,26 @@ pub fn verify_bake_archive(
     project: &Path,
     asset_root: &Path,
 ) -> Result<NpakArchive, DeliveryError> {
-    let file = with_cook_snapshot(project, |state| {
-        freshness::verify(project, asset_root, state)
-    })
-    .map_err(DeliveryError::RecookRequired)?;
+    verify_bake_archive_interruptible(project, asset_root, || false)
+}
+
+pub fn verify_bake_archive_interruptible(
+    project: &Path,
+    asset_root: &Path,
+    mut stop: impl FnMut() -> bool,
+) -> Result<NpakArchive, DeliveryError> {
+    let (receipt, archive) =
+        segments::read_snapshot(project, &mut stop, freshness::open).map_err(|error| {
+            if error.kind() == io::ErrorKind::Interrupted {
+                DeliveryError::Interrupted
+            } else {
+                DeliveryError::RecookRequired(error)
+            }
+        })?;
+    check_stop(&mut stop)?;
+    let file = freshness::verify(project, asset_root, receipt, archive)
+        .map_err(DeliveryError::RecookRequired)?;
+    check_stop(&mut stop)?;
     NpakArchive::from_file(file).map_err(DeliveryError::Archive)
 }
 

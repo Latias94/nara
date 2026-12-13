@@ -28,11 +28,7 @@ mod gpu_profiling_api;
 mod ordered_hierarchy;
 #[cfg(feature = "runtime-core")]
 mod plugins;
-#[cfg(all(
-    feature = "scene-cooked",
-    feature = "physics-2d",
-    not(target_family = "wasm")
-))]
+#[cfg(all(feature = "runtime-core", not(target_family = "wasm")))]
 mod scene_physics;
 #[cfg(feature = "shader-wesl")]
 mod shader_wesl_profile;

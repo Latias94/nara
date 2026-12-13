@@ -48,7 +48,7 @@ fn open_authored_assets(
         nara::asset::RuntimeAssetSource::from_project_dir_with_scan_options(
             root,
             &paths.assets,
-            nara_cook::project::asset_scan_options(&paths),
+            (&paths).into(),
         )?,
     )
 }

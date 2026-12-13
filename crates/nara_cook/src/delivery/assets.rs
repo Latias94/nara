@@ -59,7 +59,7 @@ use super::{
     check_stop,
 };
 use crate::preview::document_links;
-use crate::project::{asset_scan_options, resolve_delivery_asset};
+use crate::project::resolve_delivery_asset;
 use crate::schema::scene_schemas;
 use nara_manifest::{DeliveryAsset, ProjectDelivery, ProjectPaths};
 
@@ -104,6 +104,7 @@ pub(super) struct Cooker {
     database: ProjectAssetDatabase,
     scope: AssetPathScope,
     catalog: ComponentSchemaCatalog,
+    catalog_fingerprint: nara_reflect::CatalogFingerprint,
     cache: Option<ImportCache>,
     importers: ImporterRegistry,
     platform: String,
@@ -206,7 +207,7 @@ impl Cooker {
         let scan = ProjectAssetDatabase::scan_read_only_with_options(
             &source,
             std::slice::from_ref(&root),
-            &asset_scan_options(paths),
+            &paths.into(),
         )?;
         // Unindexed files outside the delivery closure need no sidecars. A referenced source
         // must still resolve through the asset database. Collisions and bad sidecars are errors.
@@ -230,6 +231,7 @@ impl Cooker {
             source,
             database: scan.database,
             scope: AssetPathScope::under(root),
+            catalog_fingerprint: catalog.fingerprint(),
             catalog,
             cache,
             importers,
@@ -249,7 +251,24 @@ impl Cooker {
                 .map(|asset| resolve_delivery_asset(&self.database, &self.scope, field, asset))
                 .collect::<Result<Vec<_>, _>>()
         };
-        let scenes = resolve("scenes", &profile.scenes)?;
+        let scenes = resolve("scenes", &profile.scenes)?
+            .into_iter()
+            .map(|id| {
+                let source = self.asset(id)?;
+                // Custom importers select their product kind when they run.
+                if !matches!(
+                    source.meta.importer(),
+                    SCENE_IMPORTER | BAKED_SCENE_IMPORTER
+                ) {
+                    return Ok(id);
+                }
+                let asset = crate::source::IndexedAsset::new(source.record)
+                    .ok_or(DeliveryError::MissingAsset(id))?;
+                crate::source::resolve_scene_selection(&self.database, asset)
+                    .map(|selection| selection.delivery_product.source_id())
+                    .map_err(|error| source.error(error))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
         let boot_assets = resolve("boot_assets", &profile.boot_assets)?;
         let mut assets = resolve("assets", &profile.assets)?;
         assets.extend(&boot_assets);
@@ -1042,7 +1061,7 @@ impl Cooker {
         prefab_inputs: BTreeMap<AssetId, blake3::Hash>,
     ) -> String {
         let mut fingerprint = blake3::Hasher::new();
-        fingerprint.update(self.catalog.fingerprint().as_bytes());
+        fingerprint.update(self.catalog_fingerprint.as_bytes());
         for (id, hash) in prefab_inputs {
             fingerprint.update(id.as_uuid().as_bytes());
             fingerprint.update(hash.as_bytes());

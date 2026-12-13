@@ -37,7 +37,7 @@ mod reload;
 #[path = "../../tests/unit/animation/graph/playback/tests.rs"]
 mod tests;
 
-use assets::{Candidate, ClipRequests, request_clips, resolve_graph};
+use assets::{Candidate, request_clips, resolve_graph};
 use evaluate::{Evaluation, Influence};
 use reload::{DeadBlend, Snapshot};
 
@@ -56,7 +56,6 @@ pub struct AnimationGraphPlayer {
     sampling: bool,
     runtime: Option<Playback>,
     candidate: Option<Candidate>,
-    clip_requests: ClipRequests,
     snapshot: Snapshot,
     dead_blend: Option<DeadBlend>,
     hot_reload_blend_duration: Duration,
@@ -78,7 +77,6 @@ impl AnimationGraphPlayer {
             sampling: false,
             runtime: None,
             candidate: None,
-            clip_requests: ClipRequests::new(),
             snapshot: Snapshot::new(),
             dead_blend: None,
             hot_reload_blend_duration: Duration::from_millis(150),
@@ -104,7 +102,6 @@ impl AnimationGraphPlayer {
     pub fn restart(&mut self) {
         self.runtime = None;
         self.candidate = None;
-        self.clip_requests.clear();
         self.snapshot = Snapshot::new();
         self.dead_blend = None;
         self.playing = true;
@@ -698,12 +695,7 @@ fn prepare_tick(
     scratch: &mut TickScratch,
     delta: Duration,
 ) -> Result<PreparedTick, EvalError> {
-    let candidate = resolve_graph(world, entity).and_then(|candidate| {
-        if let Some(asset) = &candidate {
-            request_clips(world, entity, asset)?;
-        }
-        Ok(candidate)
-    });
+    let candidate = resolve_graph(world, entity);
     let player = world
         .get::<AnimationGraphPlayer>(entity)
         .ok_or(EvalError::Pending)?;
@@ -748,7 +740,7 @@ fn prepare_current(
         .ok_or(EvalError::Pending)?
         .asset
         .clone();
-    let preload = request_clips(world, entity, &asset);
+    let preload = request_clips(world, &asset);
     let player = world
         .get::<AnimationGraphPlayer>(entity)
         .ok_or(EvalError::Pending)?;

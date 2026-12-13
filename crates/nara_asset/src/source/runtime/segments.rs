@@ -344,6 +344,7 @@ impl SegmentSink {
             let flight = storage.inflight.remove(&self.segment).unwrap();
             let result = verified.map(|resident| {
                 storage.resident.insert(self.segment, resident);
+                storage.residency_generation = storage.residency_generation.wrapping_add(1);
             });
             (flight, result)
         };
@@ -472,6 +473,7 @@ struct ResidentSegment {
 struct Storage {
     inflight: BTreeMap<SegmentId, Flight>,
     resident: BTreeMap<SegmentId, ResidentSegment>,
+    residency_generation: u64,
     leases: Vec<Weak<AssetLeaseRegistry>>,
 }
 
@@ -644,7 +646,11 @@ impl SegmentedAssetBackend {
             {
                 return false;
             }
-            storage.resident.remove(&id)
+            let removed = storage.resident.remove(&id);
+            if removed.is_some() {
+                storage.residency_generation = storage.residency_generation.wrapping_add(1);
+            }
+            removed
         };
         removed.is_some()
     }
@@ -896,6 +902,16 @@ impl RuntimeAssetBackend for SegmentedAssetBackend {
                 RuntimeAssetMode::Cooked,
             ))
         })
+    }
+
+    fn residency_generation(&self) -> Option<u64> {
+        Some(
+            self.0
+                .storage
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .residency_generation,
+        )
     }
 
     fn probe_resident(

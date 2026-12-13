@@ -14,7 +14,7 @@ use std::{
 
 use nara_asset::cooked::NpakArchive;
 use nara_cook::{
-    delivery::{cook_capture_archive, open_project_archive, project_archive},
+    delivery::{cook_capture_archive, open_project_archive_interruptible, project_archive},
     process::capture_stdout_with_timeout,
 };
 use nara_dev_protocol::visual_verification::{
@@ -98,6 +98,7 @@ pub fn capture_project(
             project,
             &manifest,
             options.scene.as_deref(),
+            matches!(options.archive, ArchiveSelection::Explicit(_)),
             &mut diagnostics,
         )
         .map_err(|error| error.diagnostics().to_vec())?;
@@ -107,8 +108,11 @@ pub fn capture_project(
         let (archive, existing_archive) = match &options.archive {
             ArchiveSelection::Existing => {
                 let archive = project_archive(project);
-                let file = match open_project_archive(project) {
+                let file = match open_project_archive_interruptible(project, &mut stop) {
                     Ok(file) => file,
+                    Err(error) if error.kind() == io::ErrorKind::Interrupted => {
+                        return Err(vec![cancelled()]);
+                    }
                     Err(error) => {
                         let (code, message) = if error.kind() == io::ErrorKind::NotFound {
                             (

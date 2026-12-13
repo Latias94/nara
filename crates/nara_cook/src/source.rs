@@ -8,22 +8,23 @@ use std::{
 };
 
 use nara_asset::{
-    AssetMeta, AssetRecord, AssetScanError, AssetScanReport, AssetSourcePath, PREFAB_IMPORTER,
-    ProjectAssetDatabase, SCENE_IMPORTER, source::ProjectAssetSource,
+    AssetMeta, AssetPathScope, AssetProductRef, AssetRecord, AssetScanError, AssetScanReport,
+    AssetSourcePath, BAKED_SCENE_IMPORTER, PREFAB_IMPORTER, ProjectAssetDatabase, SCENE_IMPORTER,
+    source::ProjectAssetSource,
 };
 #[cfg(feature = "baozi-importer")]
-use nara_asset::{AssetPathScope, ImportContext, ImportDependencyIo, MODEL_IMPORTER};
+use nara_asset::{ImportContext, ImportDependencyIo, MODEL_IMPORTER};
 use nara_core::{AssetId, vfs::DirAssetSource};
 #[cfg(feature = "baozi-importer")]
 use nara_import_baozi::{BaoziImportSettings, ModelImportReport, ModelImportWarning};
-use nara_manifest::ProjectManifest;
+use nara_manifest::{DeliveryAsset, ProjectManifest};
 use nara_reflect::{ComponentSchema, ComponentSchemaCatalog};
 use nara_scene::authoring::SceneDocument;
 use thiserror::Error;
 
 use crate::{
     diagnostics::Diagnostic,
-    project::{ProjectCheckError, asset_scan_options, read_manifest_config},
+    project::{AssetSelection, ProjectCheckError, read_manifest_config, select_asset},
     schema::{SCHEMA_CACHE_PATH, builtin_scene_catalog, read_schema_cache, scene_schema_refs},
 };
 
@@ -103,7 +104,7 @@ impl Inspection {
         let scan = ProjectAssetDatabase::scan_read_only_with_options(
             &directory,
             std::slice::from_ref(&asset_root),
-            &asset_scan_options(&manifest.paths),
+            &(&manifest.paths).into(),
         )
         .map_err(|error| Diagnostic::from(&error))?;
         Ok(Self {
@@ -135,55 +136,71 @@ impl Inspection {
         target: &str,
         include_unrelated: bool,
     ) -> Result<IndexedAsset<'_>, InspectError> {
+        let selector = target.parse::<DeliveryAsset>().map_err(|error| {
+            Diagnostic::error("nara.inspect.invalid_target", "assets", error.to_string())
+                .at_path(target)
+        })?;
+        let scope = AssetPathScope::under(self.asset_root.clone());
+        let selection = select_asset(&self.scan.database, &scope, &selector);
         let mut missing = Diagnostic::error(
             "nara.inspect.asset_not_found",
             "assets",
             format!("no unambiguous asset matches {target:?}"),
         );
-        if let Ok(id) = target.parse() {
-            if let Some(asset) = self
-                .record_for_id(id)
-                .and_then(|row| self.indexed_asset(row))
-            {
-                return Ok(asset);
+        match selection {
+            AssetSelection::Unique(record) => {
+                if let Some(asset) = self.indexed_asset(record) {
+                    return Ok(asset);
+                }
             }
-            missing.asset_id = Some(id);
-            let context = if include_unrelated {
-                self.diagnostics()
-            } else {
+            AssetSelection::Ambiguous { root, scoped } => {
+                return Err(Diagnostic::error(
+                    "nara.manifest.ambiguous_delivery_path",
+                    "assets",
+                    format!(
+                        "path '{target}' matches '{}' ({}) and '{}' ({}). Use the intended UUID",
+                        root.path(),
+                        root.stable_id(),
+                        scoped.path(),
+                        scoped.stable_id()
+                    ),
+                )
+                .at_path(target)
+                .into());
+            }
+            AssetSelection::Missing => {}
+        }
+        let context = match selector {
+            DeliveryAsset::Id(id) => {
+                missing.asset_id = Some(id);
                 self.diagnostics()
                     .into_iter()
-                    .filter(|diagnostic| diagnostic.asset_id == Some(id))
+                    .filter(|diagnostic| include_unrelated || diagnostic.asset_id == Some(id))
                     .collect()
-            };
-            return Err(InspectError::from(missing).with_context(context));
-        }
-        let path = AssetSourcePath::new(target).map_err(|error| {
-            Diagnostic::error("nara.inspect.invalid_target", "assets", error.to_string())
-                .at_path(target)
-        })?;
-        let relative = self.asset_root.joined(&path);
-        let paths = [&path, &relative];
-        if let Some(asset) = paths.iter().find_map(|path| {
-            self.scan
-                .database
-                .record_for_path(path)
-                .and_then(|row| self.indexed_asset(row))
-        }) {
-            return Ok(asset);
-        }
-        let context = if include_unrelated {
-            self.diagnostics()
-        } else {
-            let mut matches: Vec<_> = paths
-                .into_iter()
-                .flat_map(|path| self.path_diagnostics(path))
-                .collect();
-            matches.sort_unstable();
-            matches.dedup();
-            matches
+            }
+            DeliveryAsset::Path(path) => {
+                missing = missing.at_path(target);
+                if include_unrelated {
+                    self.diagnostics()
+                } else {
+                    let mut diagnostics = self.path_diagnostics(&path);
+                    diagnostics.extend(self.path_diagnostics(&self.asset_root.joined(&path)));
+                    diagnostics.sort_unstable();
+                    diagnostics.dedup();
+                    diagnostics
+                }
+            }
         };
-        Err(InspectError::from(missing.at_path(target)).with_context(context))
+        Err(InspectError::from(missing).with_context(context))
+    }
+
+    /// Resolves both products of a scene selection from the same indexed snapshot.
+    pub fn select_scene(&self, asset: IndexedAsset<'_>) -> Result<SceneSelection, InspectError> {
+        resolve_scene_selection(&self.scan.database, asset)
+    }
+
+    pub fn resolve_scene(&self, target: &str) -> Result<SceneSelection, InspectError> {
+        self.select_scene(self.resolve_scoped(target)?)
     }
 
     pub fn diagnostics(&self) -> Vec<Diagnostic> {
@@ -282,6 +299,91 @@ impl<'a> IndexedAsset<'a> {
         }
         Ok(bytes)
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SceneProvenance {
+    Authored,
+    Baked,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SceneSelection {
+    pub delivery_product: AssetProductRef,
+    pub authored_asset: AssetId,
+    pub provenance: SceneProvenance,
+}
+
+#[derive(serde::Deserialize)]
+struct BakedSceneSettings {
+    authored_scene: AssetId,
+}
+
+pub fn baked_scene_id(authored: AssetId) -> Option<AssetId> {
+    let reference = AssetProductRef::named(authored, "nara.bake-lighting.scene")?;
+    AssetId::try_from_uuid(reference.product().as_subproduct()?).ok()
+}
+
+/// Reads the baked scene sidecar and verifies the derived identity of its published scene.
+pub fn baked_scene_provenance(meta: &AssetMeta, baked: AssetId) -> Result<AssetId, String> {
+    if meta.importer() != BAKED_SCENE_IMPORTER || meta.id() != baked {
+        return Err(format!("asset UUID {baked} belongs to a different source"));
+    }
+    let authored = meta
+        .settings::<BakedSceneSettings>()
+        .map_err(|error| error.to_string())?
+        .authored_scene;
+    if baked_scene_id(authored) != Some(baked) {
+        return Err(format!(
+            "invalid authored scene identity {authored} for baked scene {baked}"
+        ));
+    }
+    Ok(authored)
+}
+
+pub fn resolve_scene_selection(
+    database: &ProjectAssetDatabase,
+    asset: IndexedAsset<'_>,
+) -> Result<SceneSelection, InspectError> {
+    let delivery_product = AssetProductRef::primary(asset.id());
+    let (authored_asset, provenance) = match asset.meta().importer() {
+        SCENE_IMPORTER => (asset.id(), SceneProvenance::Authored),
+        BAKED_SCENE_IMPORTER => {
+            let invalid = |message| {
+                asset.locate(Diagnostic::error(
+                    "nara.scene.baked_provenance",
+                    "scene",
+                    message,
+                ))
+            };
+            let authored = baked_scene_provenance(asset.meta(), asset.id()).map_err(invalid)?;
+            if database
+                .record_for_stable_id(authored)
+                .and_then(AssetRecord::meta)
+                .is_none_or(|meta| meta.importer() != SCENE_IMPORTER)
+            {
+                return Err(invalid(format!(
+                    "baked scene refers to missing or invalid authored scene {authored}"
+                ))
+                .into());
+            }
+            (authored, SceneProvenance::Baked)
+        }
+        importer => {
+            return Err(asset
+                .locate(Diagnostic::error(
+                    "nara.scene.wrong_importer",
+                    "scene",
+                    format!("expected an authored or baked scene, found importer {importer:?}"),
+                ))
+                .into());
+        }
+    };
+    Ok(SceneSelection {
+        delivery_product,
+        authored_asset,
+        provenance,
+    })
 }
 
 pub fn cached_schema(

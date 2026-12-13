@@ -410,7 +410,7 @@ fn execute(command: Command) -> Result<ExitCode, Box<dyn Error>> {
                     )?;
                 }
             }
-            return Ok(exit_code(failure));
+            return Ok(ExitCode::from(report.exit_code()));
         }
         #[cfg(feature = "delivery")]
         Command::Shot {

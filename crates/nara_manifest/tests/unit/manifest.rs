@@ -3,6 +3,26 @@ use super::*;
 const PROJECT: &str = "[project]\nname = 'Fixture'\nversion = '0.1.0'\n";
 
 #[test]
+fn manifest_reader_enforces_one_byte_budget_and_locates_parse_errors() {
+    let mut text = format!("{PROJECT}#");
+    let limit = MANIFEST_BYTE_LIMIT as usize;
+    text.extend(std::iter::repeat_n('x', limit - text.len()));
+    let parsed: ProjectManifest = read_toml(text.as_bytes()).unwrap();
+    assert_eq!(parsed.project.name, "Fixture");
+    text.push('x');
+    assert!(matches!(read_toml::<ProjectManifest>(text.as_bytes()),
+        Err(ManifestReadError::Read(error)) if error.kind() == io::ErrorKind::FileTooLarge));
+    let invalid = format!("{PROJECT}[paths]\nassets = 42\n");
+    assert!(matches!(
+        read_toml::<ProjectManifest>(invalid.as_bytes()),
+        Err(ManifestReadError::Parse {
+            line_column: Some((5, 10)),
+            ..
+        })
+    ));
+}
+
+#[test]
 fn named_bitmasks_validate_indices_and_have_independent_label_namespaces() {
     let source = format!(
         "{PROJECT}[bitmasks.render_layers]\n63 = 'Actors'\n0 = 'Default'\n[bitmasks.collision_layers]\n31 = 'Actors'\n"

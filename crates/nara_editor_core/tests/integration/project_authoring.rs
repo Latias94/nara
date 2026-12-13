@@ -129,6 +129,10 @@ fn mixed_case_authoring_suffixes_open_and_save_with_the_correct_wrappers() {
     let prefab = VfsPath::new("piece.PrEfAb.RoN").unwrap();
     assert_eq!(AssetKind::of(&scene), AssetKind::Scene);
     assert_eq!(AssetKind::of(&prefab), AssetKind::Prefab);
+    assert_eq!(
+        AssetKind::of(&VfsPath::new("albedo.KTX2").unwrap()),
+        AssetKind::Image
+    );
     document(1).write(assets.join(scene.as_str())).unwrap();
     document(2).write(assets.join(prefab.as_str())).unwrap();
     let mut project = EditorProject::open(directory.path()).unwrap();
@@ -332,6 +336,79 @@ fn a_configured_entry_id_must_resolve_to_a_scene() {
             Err(ProjectError::InvalidEntryScene(invalid)) if invalid == id
         ));
     }
+}
+
+#[test]
+fn project_ignore_applies_to_discovery_rescans_prefab_validation_and_moves() {
+    let directory = project();
+    let root = directory.path();
+    fs::write(
+        root.join("nara.toml"),
+        "[project]\nname = 'Test'\nversion = '0.1.0'\n[paths]\nignore = ['assets/ignored/**']\n",
+    )
+    .unwrap();
+    let assets = root.join("assets");
+    let ignored = assets.join("ignored");
+    fs::create_dir(&ignored).unwrap();
+    fs::write(ignored.join("loose.png"), []).unwrap();
+
+    let scene_id = "01951a29-2e18-7000-9000-000000000001".parse().unwrap();
+    let prefab_id = "01951a29-2e18-7000-9000-000000000002".parse().unwrap();
+    let ignored_id = "01951a29-2e18-7000-9000-000000000003".parse().unwrap();
+    let scene = document(1);
+    let prefab = document(2);
+    let original = assets.join("first.scene.ron");
+    let prefab_path = assets.join("piece.prefab.ron");
+    let invalid = ignored.join("invalid.scene.ron");
+    scene.write(&original).unwrap();
+    sidecar(&original, scene_id, "nara.scene");
+    prefab.write(&prefab_path).unwrap();
+    sidecar(&prefab_path, prefab_id, "nara.prefab");
+    fs::write(&invalid, "invalid scene").unwrap();
+    sidecar(&invalid, ignored_id, "nara.scene");
+
+    let assert_inventory = |project: &EditorProject| {
+        let database = project.asset_database();
+        assert_eq!(database.records().count(), 2);
+        assert!(database.record_for_stable_id(scene_id).is_some());
+        assert!(database.record_for_stable_id(prefab_id).is_some());
+        assert!(database.record_for_stable_id(ignored_id).is_none());
+        assert!(!ignored.join("loose.png.meta").exists());
+    };
+    let mut project = EditorProject::open(root).unwrap();
+    assert_inventory(&project);
+    project.refresh_assets().unwrap();
+    assert_inventory(&project);
+    project.rescan_assets().unwrap();
+    assert_inventory(&project);
+    let mut edited = prefab.clone();
+    edited.entities[0].name = "Edited prefab".into();
+    project
+        .write_prefab(
+            prefab_id,
+            &edited,
+            &BTreeMap::from([(prefab_id, prefab)]),
+            &ComponentSchemaCatalog::default(),
+        )
+        .unwrap();
+    assert_eq!(SceneDocument::read(prefab_path).unwrap(), edited);
+
+    let moved = assets.join("moved.scene.ron");
+    fs::rename(&original, &moved).unwrap();
+    fs::rename(
+        assets.join("first.scene.ron.meta"),
+        assets.join("moved.scene.ron.meta"),
+    )
+    .unwrap();
+    let ignored_duplicate = ignored.join("duplicate.scene.ron");
+    scene.write(&ignored_duplicate).unwrap();
+    sidecar(&ignored_duplicate, scene_id, "nara.scene");
+    assert_eq!(
+        project.document_save_path(scene_id, scene.id).unwrap(),
+        moved.canonicalize().unwrap()
+    );
+    assert_inventory(&project);
+    assert_eq!(fs::read_to_string(invalid).unwrap(), "invalid scene");
 }
 
 #[test]

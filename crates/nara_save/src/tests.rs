@@ -726,6 +726,38 @@ fn blocking_write_recovers_its_pending_receipt_before_next_commit() {
 }
 
 #[test]
+fn blocked_slot_does_not_hold_other_slots_baselines() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = Store::in_dir(temp.path());
+    store.save("slow", &Progress { checkpoint: 1 }).unwrap();
+    let first = store.save("fast", &Progress { checkpoint: 2 }).unwrap();
+
+    let mut backend = store.backend().clone();
+    let pause = FilePause::new(slot_path(&store, "slow", ".slot.nsav"), 1);
+    backend.read_pause = Some(pause.clone());
+    let store = Store::with_backend(backend);
+    let (send, receive) = std::sync::mpsc::channel();
+    thread::scope(|scope| {
+        let slow = scope.spawn(|| store.load::<Progress>("slow"));
+        pause.wait_until_paused();
+        let store = &store;
+        let fast = scope.spawn(move || {
+            let before = store.load::<Progress>("fast").unwrap();
+            let receipt = store.save("fast", &Progress { checkpoint: 3 }).unwrap();
+            send.send((before, receipt)).unwrap();
+        });
+        let completed_while_blocked = receive.recv_timeout(Duration::from_secs(5));
+        pause.resume();
+        fast.join().unwrap();
+        let (before, receipt) = completed_while_blocked.unwrap();
+        assert_eq!(before.checkpoint, 2);
+        assert_eq!(receipt.revision.revision, first.revision.revision + 1);
+        assert_eq!(slow.join().unwrap().unwrap().checkpoint, 1);
+        assert_eq!(store.load::<Progress>("fast").unwrap().checkpoint, 3);
+    });
+}
+
+#[test]
 fn reader_reopens_a_regular_file_replaced_during_identity_check() {
     let temp = tempfile::tempdir().unwrap();
     let store = Store::in_dir(temp.path());

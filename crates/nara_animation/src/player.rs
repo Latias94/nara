@@ -5,10 +5,10 @@ use nara_app::{
     PluginError, PluginId, SimClock,
 };
 use nara_asset::{
-    ASSET_PLUGIN_ID, AssetError, AssetLoadSet, AssetProductRef, AssetServer, AssetSlotRevision,
-    AssetStates, AssetVersion, Assets, Handle,
+    ASSET_PLUGIN_ID, AssetError, AssetLoadSet, AssetProductRef, AssetResolver, AssetServer,
+    AssetSlot, AssetSlotRevision, AssetStates, Assets, Handle,
 };
-use nara_core::{AssetId, EntityUuid};
+use nara_core::EntityUuid;
 use nara_ecs::{
     Commands, Component, DetectChangesMut, Entity, EntityWorldMut, IntoScheduleConfigs, Local,
     Message, Or, Query, QueryState, Res, ResMut, SystemSet, With, Without, World,
@@ -361,10 +361,6 @@ impl Plugin for AnimationPlugin {
 
 #[derive(Component)]
 struct AnimationRequest {
-    id: AssetId,
-    generation: u64,
-    handle: Option<Handle<PropertyAnimationClip>>,
-    requested_version: Option<AssetVersion>,
     applied_clip: Option<Handle<PropertyAnimationClip>>,
 }
 
@@ -387,7 +383,6 @@ fn hydrate_players(
     states: Res<AssetStates>,
     mut sources: AuthoredPlayers,
 ) {
-    let generation = server.runtime_source_generation();
     for (entity, source, mut cached, player) in &mut sources {
         let Some(source) = source else {
             commands
@@ -406,64 +401,34 @@ fn hydrate_players(
                 });
             continue;
         };
-        let new_request = cached.is_none();
         let mut next = None;
         let request = cached
             .as_mut()
             .map(|cached| cached.bypass_change_detection())
-            .unwrap_or_else(|| {
-                next.insert(AnimationRequest {
-                    id: source.clip,
-                    generation,
-                    handle: None,
-                    requested_version: None,
-                    applied_clip: None,
-                })
-            });
-        let same_id = request.id == source.clip;
-        let resident = same_id
-            && request
-                .handle
-                .is_some_and(|handle| assets.get(handle).is_some());
-        let evicted_version = request
-            .handle
-            .and_then(|handle| states.missing_asset_load_version(handle.id()));
-        // Both schedules can see an eviction before TaskUpdate consumes the first request.
-        let refresh = !resident
-            && (!same_id
-                || request.generation != generation
-                || evicted_version
-                    .is_some_and(|version| request.requested_version != Some(version)));
-        // A new request starts with no handle and no prior load attempt.
-        if refresh || new_request {
-            request.handle = resident_clip(&server, &assets, source.clip).or_else(|| match server
-                .load_id(source.clip)
-            {
-                Ok(handle) => Some(handle),
-                Err(AssetError::MissingRuntimeSource) => None,
-                Err(error) => {
-                    commands.queue_handled(
-                        move |_: &mut World| -> Result<(), BevyError> {
-                            Err(BevyError::warning(format!(
-                                "animation source on {entity} could not load its clip: {error}"
-                            )))
-                        },
-                        warn,
-                    );
-                    None
-                }
-            });
-            request.id = source.clip;
-            request.requested_version = request
-                .handle
-                .and_then(|handle| states.missing_asset_load_version(handle.id()));
-        }
-        request.generation = generation;
-        if let Some(handle) = request
-            .handle
-            .filter(|&handle| assets.get(handle).is_some())
-        {
-            request.requested_version = None;
+            .unwrap_or_else(|| next.insert(AnimationRequest { applied_clip: None }));
+        let slot = AssetSlot::Product(AssetProductRef::primary(source.clip));
+        let handle = match AssetResolver::request_from(
+            &slot,
+            &mut server,
+            Some(&states),
+            Some(&assets),
+            false,
+        ) {
+            Ok(handle) => handle,
+            Err(AssetError::MissingRuntimeSource) => None,
+            Err(error) => {
+                commands.queue_handled(
+                    move |_: &mut World| -> Result<(), BevyError> {
+                        Err(BevyError::warning(format!(
+                            "animation source on {entity} could not load its clip: {error}"
+                        )))
+                    },
+                    warn,
+                );
+                None
+            }
+        };
+        if let Some(handle) = handle.filter(|&handle| assets.get(handle).is_some()) {
             let revision = assets.slot_revision(handle);
             if let Some(mut player) = player {
                 if request.applied_clip != Some(handle) {
@@ -488,17 +453,6 @@ fn hydrate_players(
             commands.entity(entity).try_insert(next);
         }
     }
-}
-
-fn resident_clip(
-    server: &AssetServer,
-    assets: &Assets<PropertyAnimationClip>,
-    id: AssetId,
-) -> Option<Handle<PropertyAnimationClip>> {
-    let product = AssetProductRef::primary(id);
-    server
-        .get_product_handle(product)
-        .filter(|&handle| assets.get(handle).is_some())
 }
 
 type ActivePlayers = QueryState<Entity, (With<AnimationPlayer>, Without<AnimationGraphPlayer>)>;
