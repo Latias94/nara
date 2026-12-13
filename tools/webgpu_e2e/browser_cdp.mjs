@@ -200,6 +200,7 @@ async function until(read, accept, label, seconds = 90) {
 function launch(executable, profile, overrides, stderrFile) {
   const windows = process.platform === "win32";
   const flags = ["--headless=new", "--no-first-run", "--no-default-browser-check",
+    "--disable-crash-reporter", "--disable-background-networking",
     `--window-size=${WIDTH},${HEIGHT}`, `--user-data-dir=${profile}`, "--remote-debugging-port=0"];
   if (!overrides.browserSandbox) flags.push("--no-sandbox");
   if (overrides.gpuSandboxDisabled) flags.push("--disable-gpu-sandbox");

@@ -358,10 +358,10 @@ jobs:
         run: |
           cargo run --locked -p nara_cli --bin nara -- cook reference-game-3d --trusted
           cargo nextest run --manifest-path reference-game-3d/Cargo.toml --locked --no-tests fail
-          cargo run --manifest-path reference-game-3d/Cargo.toml --locked -- --verify-replay
-          cargo run --manifest-path reference-game-3d/Cargo.toml --locked -- --verify-3d
-          cargo run --manifest-path reference-game-3d/Cargo.toml --locked -- --verify-audio
-          xvfb-run -a cargo run --manifest-path reference-game-3d/Cargo.toml --locked -- --verify-window
+          cargo run --manifest-path reference-game-3d/Cargo.toml --locked -- --project reference-game-3d --verify-replay
+          cargo run --manifest-path reference-game-3d/Cargo.toml --locked -- --project reference-game-3d --verify-3d
+          cargo run --manifest-path reference-game-3d/Cargo.toml --locked -- --project reference-game-3d --verify-audio
+          xvfb-run -a cargo run --manifest-path reference-game-3d/Cargo.toml --locked -- --project reference-game-3d --verify-window
 
   reference-game:
     name: Reference game
@@ -414,7 +414,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo nextest run --manifest-path reference-game-3d/Cargo.toml --locked --no-tests fail
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cargo run --manifest-path reference-game-3d/Cargo.toml --locked -- --verify-audio
+          cargo run --manifest-path reference-game-3d/Cargo.toml --locked -- --project reference-game-3d --verify-audio
 
   wasm-core:
     name: Wasm core

@@ -5,6 +5,10 @@
 [test-groups.gpu]
 max-threads = 2
 
+[profile.default]
+# Terminate hung GPU/IPC/async tests instead of stalling local or CI runs indefinitely.
+slow-timeout = { period = "60s", terminate-after = 4 }
+
 [[profile.default.overrides]]
 filter = """
   (package(nara_render_3d) & ((kind(test) & binary(=integration)) | test(/gpu::/)))
