@@ -8,7 +8,7 @@ use nara_ecs::{
 use nara_physics3d::{
     MassProperties3d, Physics3dSet, PhysicsWorld3d, RigidBody3d, StepForce3d, Velocity3d,
 };
-use nara_render_data::WorldWind3d;
+use nara_scene::WorldWind3d;
 use nara_scene::spatial::{GlobalTransform3d, propagate_spatial_3d};
 
 use crate::{WORLD_3D_SIMULATION_PLUGIN_ID, Water3d, WaterFloater3d, WaterSurfaceSample};

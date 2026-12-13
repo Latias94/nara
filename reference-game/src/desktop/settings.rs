@@ -2,11 +2,11 @@ use std::sync::Arc;
 
 use nara::{
     audio::AudioBusId,
+    camera_rig::{CameraShake2d, CameraShake2dState},
     ecs::bevy_ecs::{error::Result as SystemResult, message::Messages, query::With},
     input::InputSeatId,
     prelude::{ActionMaps, AudioMixer, Entity, GamepadRumble, RealTime, Resource, World},
     render_wgpu::BloomSettings,
-    render2d::camera::{CameraShake2d, CameraShake2dState},
     save::prelude::*,
     window::{PrimaryWindowId, Window, WindowId, WindowMode},
 };

@@ -126,6 +126,24 @@ impl PhysicsWorld2d {
         Ok(hits)
     }
 
+    /// Returns colliders containing a world point in stable UUID or entity order.
+    pub fn colliders_at_point(
+        &self,
+        point: Vec2,
+        filter: PhysicsQueryFilter2d,
+    ) -> Result<Vec<Entity>, PhysicsError2d> {
+        if !point.is_finite() {
+            return Err(PhysicsError2d::InvalidQueryPoint);
+        }
+        let mut hits: Vec<_> = self
+            .queries(filter)
+            .intersect_point(native_vector(point))
+            .filter_map(|(handle, _)| self.collider_entity(handle))
+            .collect();
+        hits.sort_unstable_by(|a, b| self.compare_hits(0.0, *a, 0.0, *b));
+        Ok(hits)
+    }
+
     /// Projects onto the nearest collider, breaking ties as in [`Self::cast_ray`].
     /// With `solid`, interior points project to themselves.
     pub fn project_point(

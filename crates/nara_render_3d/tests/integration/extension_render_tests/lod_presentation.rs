@@ -77,7 +77,7 @@ fn presented_meshes_keep_each_submission_transform_layers_and_depth_behavior() {
     use nara_render_data::RenderLayers;
     use nara_window::{Window, WindowResolution};
 
-    use nara_gameplay_3d::{Pickable3d, RayPick3d, picking::RayPickQuery3d};
+    use nara_picking::{Pickable3d, RayPick3d, RayPickQuery3d};
     use nara_render_3d::PresentedMeshes3d;
 
     let gpu = request_gpu();

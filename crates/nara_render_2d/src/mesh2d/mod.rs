@@ -14,9 +14,11 @@ pub use nara_render_data::{Bone2d, MeshSkin2d, Skeleton2d, SkeletonEntity2d, Ski
 
 #[cfg(all(feature = "sprite-render", feature = "wgpu"))]
 pub(crate) mod extract;
+pub(crate) mod geometry_hit;
 #[cfg(feature = "image-runtime")]
 pub(crate) mod hydration;
-pub(crate) mod skin;
+pub use geometry_hit::mesh_contains_point;
+pub mod skin;
 #[cfg(feature = "image-runtime")]
 pub use hydration::{
     MESH_2D_SOURCE_HYDRATION_PLUGIN_ID, Mesh2dSourceHydrationPlugin, Mesh2dSourceHydrationSet,
@@ -80,10 +82,7 @@ impl Mesh2d {
         self
     }
 
-    pub(crate) fn painter_order(
-        &self,
-        global: &GlobalTransform2d,
-    ) -> Option<crate::sprite::PainterOrder> {
+    pub fn painter_order(&self, global: &GlobalTransform2d) -> Option<crate::sprite::PainterOrder> {
         let z = global.z() + self.z_order;
         z.is_finite().then_some(crate::sprite::PainterOrder {
             layer: self.layer,
@@ -97,7 +96,7 @@ impl Mesh2d {
         [self.tint.r, self.tint.g, self.tint.b, self.tint.a]
     }
 
-    pub(crate) fn tint_is_finite(&self) -> bool {
+    pub fn tint_is_finite(&self) -> bool {
         self.tint_channels().iter().all(|value| value.is_finite())
     }
 }

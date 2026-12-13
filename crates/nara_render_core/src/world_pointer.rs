@@ -83,6 +83,43 @@ impl WorldPointer<'_, '_> {
             .window_to_world(logical_position, |view| view.id == view_id)
     }
 
+    /// The topmost presented view covering a logical window position, across dimensions.
+    #[must_use]
+    pub fn view_at(&self, window: WindowId, logical_position: Vec2) -> Option<RenderViewId> {
+        let frame = self.presented_in(window)?;
+        let point = frame.raster_point(logical_position)?;
+        frame
+            .pickable_views()
+            .rev()
+            .find(|view| contains_raster(view, point))
+            .map(|view| view.id)
+    }
+
+    /// Whether this view still belongs to the window's current presentation.
+    #[must_use]
+    pub fn is_view_presented(&self, window: WindowId, view: RenderViewId) -> bool {
+        self.presented_in(window)
+            .is_some_and(|frame| frame.pickable_views().any(|candidate| candidate.id == view))
+    }
+
+    /// Projects a logical motion through the presented orthographic view, including canvas scaling.
+    #[must_use]
+    pub fn world_delta_2d(
+        &self,
+        window: WindowId,
+        view: RenderViewId,
+        delta: Vec2,
+    ) -> Option<Vec2> {
+        let frame = self.presented_in(window)?;
+        let view = frame
+            .pickable_views()
+            .find(|candidate| candidate.id == view)?;
+        let start = view.viewport_to_world(frame.raster_point_unclipped(Vec2::ZERO)?)?;
+        let end = view.viewport_to_world(frame.raster_point_unclipped(delta)?)?;
+        let motion = end - start;
+        motion.is_finite().then_some(motion)
+    }
+
     /// Projects a logical window point through the last drawn 2D view covering that point.
     #[must_use]
     pub fn point_2d(&self, window: WindowId, logical_position: Vec2) -> Option<PresentedPoint2d> {

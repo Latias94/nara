@@ -170,8 +170,8 @@ fn paused_extract_rebuilds_developer_layers_from_propagated_transforms() {
         .id();
     #[cfg(feature = "render-3d")]
     {
+        use nara_animation::MeshSkin3d;
         use nara_asset::model::{SkeletonAsset, SkeletonJoint};
-        use nara_render_3d::MeshSkin3d;
         use nara_scene::spatial::ChildOf;
         use std::sync::Arc;
 

@@ -1,6 +1,7 @@
 use nara_app::App;
 use nara_asset::AssetPlugin;
-use nara_render_3d::{Render3dCorePlugin, WorldWind3d};
+use nara_render_3d::Render3dCorePlugin;
+use nara_scene::WorldWind3d;
 use nara_scene::spatial::Spatial3dPlugin;
 
 #[test]

@@ -287,10 +287,10 @@ mod native {
         app.step_fixed(FixedTime::DEFAULT_TIMESTEP).unwrap();
     }
 
-    #[cfg(feature = "gameplay-3d")]
+    #[cfg(feature = "animation-3d")]
     #[test]
     fn gameplay_facade_exposes_the_fixed_animation_clock() {
-        use nara::{animation, gameplay3d::AnimationRetargetClock, prelude::SimClock};
+        use nara::{animation, animation::AnimationRetargetClock, prelude::SimClock};
 
         let clock = AnimationRetargetClock(animation::SimClock::Fixed);
         assert_eq!(clock.0, SimClock::Fixed);
@@ -325,8 +325,9 @@ mod native {
         use super::*;
         use nara::{
             app::{Plugin, PluginGroup},
+            audio::AudioOcclusion3dPlugin,
             audio::{AUDIO_PLUGIN_ID, AudioPlugin},
-            gameplay3d::{AudioOcclusion3dPlugin, Ragdoll3dPlugin},
+            physics3d::ragdoll::Ragdoll3dPlugin,
             physics3d::{PHYSICS_3D_PLUGIN_ID, Physics3dPlugin},
             scene::{SCENE_PLUGIN_ID, WorldPartitionGrid, WorldPartitionPlugin},
         };
@@ -427,7 +428,7 @@ mod native {
 
         #[test]
         fn active_bridges_build_after_their_prerequisites() {
-            use nara::gameplay3d::RagdollBodies3d;
+            use nara::physics3d::ragdoll::RagdollBodies3d;
 
             let mut app = App::new();
             app.add_plugins(DefaultPlugins::headless()).unwrap();
@@ -458,16 +459,16 @@ mod native {
 
     #[cfg(all(
         feature = "headless",
-        feature = "physics-3d",
-        feature = "gameplay-3d",
+        feature = "ragdoll",
         feature = "world-3d-sim",
         not(feature = "render-wgpu")
     ))]
     #[test]
     fn headless_3d_simulation_profile_steps_world_physics_and_gameplay_without_gpu() {
         use nara::{
+            animation::{AnimationRetargetPlugin, PosePostProcessPlugin},
             app::Plugin,
-            gameplay3d::{AnimationRetargetPlugin, PosePostProcessPlugin, Ragdoll3dPlugin},
+            physics3d::ragdoll::Ragdoll3dPlugin,
             physics3d::{Collider3d, Physics3dPlugin, RigidBody3d},
             scene::spatial::Transform3d,
             world3d::{Water3d, WaterFloater3d, World3dSimulationPlugin},

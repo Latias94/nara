@@ -9,11 +9,12 @@ use nara_scene::spatial::{ChildOf, GlobalTransform2d, SpatialPlugin, Transform2d
 use nara_window::{PrimaryWindowId, Window, WindowId, WindowResolution};
 
 use crate::{
-    Camera2d, Camera2dPlugin, RayPick2d,
+    Camera2d, Camera2dPlugin,
     sprite::Sprite,
     sprite_render::SpriteRenderPlugin,
     tilemap::{TileCell, TileCoord, TileIndex, Tilemap},
 };
+use nara_picking::RayPick2d;
 
 use super::*;
 
@@ -317,8 +318,7 @@ fn parallax_probe(mut harness: NativeSceneTest, projection: Projection, label: &
         SpriteRenderPlugin,
     ))
     .unwrap();
-    #[cfg(feature = "picking-input")]
-    app.add_plugins((nara_input::InputPlugin, crate::RayPick2dPlugin))
+    app.add_plugins((nara_input::InputPlugin, nara_picking::RayPick2dPlugin))
         .unwrap();
 
     let window = Window::new("parallax", WindowResolution::new(8, 4));
@@ -544,7 +544,6 @@ fn parallax_probe(mut harness: NativeSceneTest, projection: Projection, label: &
     app.update_with_delta(Duration::ZERO).unwrap();
     for (view, point) in split.views().iter().zip(points) {
         let world = app.world();
-        assert!(RayPick2d::pick_pointer(world, view, point).is_none());
         assert_eq!(
             RayPick2d::pick_presented_pointer(
                 world,
@@ -558,7 +557,6 @@ fn parallax_probe(mut harness: NativeSceneTest, projection: Projection, label: &
             sprite
         );
     }
-    #[cfg(feature = "picking-input")]
     assert_plugin_picks(&mut app, &split, points, sprite);
 }
 
@@ -628,7 +626,6 @@ fn dump_pixels(
     }
 }
 
-#[cfg(feature = "picking-input")]
 fn assert_plugin_picks(
     app: &mut App,
     split: &RenderFramePacket,
@@ -666,7 +663,7 @@ fn assert_plugin_picks(
     let hits: Vec<_> = app
         .world_mut()
         .unwrap()
-        .resource_mut::<Messages<crate::PointerPickEvent2d>>()
+        .resource_mut::<Messages<nara_picking::PointerPickEvent2d>>()
         .drain()
         .collect();
     assert_eq!(hits.len(), 2);

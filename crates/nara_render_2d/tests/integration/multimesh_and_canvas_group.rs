@@ -8,9 +8,10 @@ use nara_app::App;
 use nara_asset::{AssetPlugin, Handle, add_asset};
 use nara_core::{Color, Vec2};
 use nara_ecs::{Entity, World, bevy_ecs::entity_disabling::Disabled};
+use nara_picking::RayPick2d;
 use nara_render_2d::{
     Camera2d, Camera2dPlugin, CanvasBlendMode2d, CanvasGroup2d, ClipMask2d, MultiMesh2d,
-    MultiMesh2dInstance, MultiMesh2dInstances, Pickable2d, RayPick2d, RenderLayers,
+    MultiMesh2dInstance, MultiMesh2dInstances, Pickable2d, RenderLayers,
     lighting::{LightOccluder2d, LightShadow2d, Lighting2d, PointLight2d, Unlit2d},
     material::AlphaMode,
     sprite::{Sprite, TextureRegion},

@@ -1,9 +1,13 @@
 use crate::{
-    camera::{CameraRig2d, CameraRig2dPlugin, ParallaxLayer2d, parallax::world_placement},
+    camera::{
+        Camera2dExtractSet, CameraShotOverrides2d, CameraViews2d, ParallaxLayer2d,
+        parallax::world_placement,
+    },
     lighting::Unlit2d,
 };
 
 use super::*;
+use nara_ecs::{Res, ResMut};
 
 #[test]
 fn chunk_geometry_is_invalidated_by_cell_instance_atlas_and_transform_changes() {
@@ -209,18 +213,23 @@ fn chunks_preserve_authored_ties_and_sprite_interleaving_when_lighting_changes()
 #[test]
 fn chunk_visibility_uses_parallax_in_the_snapped_affine_view() {
     let mut app = sprite_app();
-    app.add_plugin(CameraRig2dPlugin).unwrap();
+    let pose = Transform2d::from_xy(0.49, -0.49)
+        .with_rotation(0.4)
+        .with_scale(Vec2::new(-1.25, 0.75));
+    let mut snapped = pose.affine();
+    snapped.translation = snapped.translation.round();
+    app.add_systems(
+        CoreStage::Extract,
+        (move |views: Res<CameraViews2d>, mut overrides: ResMut<CameraShotOverrides2d>| {
+            let view = views.iter().next().unwrap();
+            let shot = ViewMapping2d::orthographic(snapped.into(), 8.0, view.viewport).unwrap();
+            overrides.insert(view.camera_entity, shot);
+        })
+        .in_set(Camera2dExtractSet::PrepareOverrides),
+    )
+    .unwrap();
     let world = app.world_mut().unwrap();
-    world.spawn((
-        camera(8.0),
-        CameraRig2d {
-            pixel_snap: Some(1.0),
-            ..Default::default()
-        },
-        Transform2d::from_xy(0.49, -0.49)
-            .with_rotation(0.4)
-            .with_scale(Vec2::new(-1.25, 0.75)),
-    ));
+    world.spawn((camera(8.0), pose));
     let parent = world
         .spawn(
             Transform2d::IDENTITY

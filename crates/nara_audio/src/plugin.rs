@@ -143,7 +143,12 @@ impl Plugin for AudioPlugin {
 
 macro_rules! audio_components {
     ($visit:ident) => {
-        $visit!(AudioStreamPlayer, AudioOcclusion, AudioOcclusion3d)
+        $visit!(
+            AudioStreamPlayer,
+            AudioOcclusion,
+            AudioOcclusion3d,
+            crate::AudioOcclusionProbe3d
+        )
     };
 }
 

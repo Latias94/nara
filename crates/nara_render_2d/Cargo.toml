@@ -14,7 +14,6 @@ nara_app = { workspace = true, optional = true }
 nara_asset.workspace = true
 nara_core.workspace = true
 nara_ecs = { workspace = true, optional = true }
-nara_input = { workspace = true, optional = true }
 nara_render_core.workspace = true
 nara_render_data.workspace = true
 nara_scene = { workspace = true, optional = true }
@@ -24,6 +23,8 @@ thiserror.workspace = true
 wgpu = { workspace = true, optional = true }
 
 [dev-dependencies]
+nara_camera_rig = { workspace = true, features = ["2d"] }
+nara_picking = { workspace = true, features = ["2d"] }
 nara_animation = { workspace = true, features = ["runtime"] }
 nara_shader_build.workspace = true
 naga.workspace = true
@@ -65,7 +66,6 @@ material = ["image", "dep:naga", "dep:nara_ecs", "nara_render_core/material"]
 material-authoring = ["material", "nara_render_data/authoring", "nara_asset/authoring", "nara_render_core/authoring"]
 shader-wesl = ["material", "nara_render_core/shader-wesl"]
 sprites = ["runtime", "image", "material"]
-picking-input = ["sprites", "dep:nara_input"]
 tiles = ["runtime", "image", "material"]
 animation = ["sprites"]
 animation-authoring = ["animation", "nara_render_data/authoring"]

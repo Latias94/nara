@@ -21,8 +21,33 @@ pub use nara_scene_data::spline;
 pub use spline::{Spline2d, Spline3d};
 pub mod spatial {
     pub use nara_scene_data::spatial::*;
+
+    use nara_ecs::{Entity, World};
+
+    /// Writes the leaf-to-root entity path, including transformless parents.
+    /// Returns false for a missing entity or a hierarchy cycle.
+    pub fn hierarchy_into(world: &World, entity: Entity, path: &mut Vec<Entity>) -> bool {
+        path.clear();
+        let parent = |entity| world.get::<ChildOf>(entity).map(ChildOf::parent);
+        let mut cursor = Some(entity);
+        let mut ahead = cursor;
+        while let Some(entity) = cursor {
+            if world.get_entity(entity).is_err() {
+                return false;
+            }
+            path.push(entity);
+            cursor = parent(entity);
+            ahead = ahead.and_then(parent).and_then(parent);
+            if cursor.is_some() && cursor == ahead {
+                return false;
+            }
+        }
+        true
+    }
 }
-pub use spatial::{FloatingOrigin3d, FloatingOriginSettings3d, WorldOriginOffset3d};
+pub use spatial::{
+    FloatingOrigin3d, FloatingOriginSettings3d, WorldOriginOffset3d, wind3d::WorldWind3d,
+};
 pub use spatial::{
     SpatialRoots3d, WorldOriginRebase, WorldOriginRebaseEvent, WorldOriginRebasePoses3d,
     WorldOriginRebaseSet,
@@ -46,14 +71,14 @@ pub use runtime::{
     LiveEntityAddress, PrefabAsset, PrefabAssetLoader, PrefabCommandsExt, PrefabInstantiateOptions,
     PrefabMember, PrefabOrigin, PrefabParentUnloadPolicy, PrefabReady, PrefabSpawnOutcome,
     RegisterSceneComponent, SCENE_PLUGIN_ID, SceneAsset, SceneAssetError, SceneAssetLoader,
-    SceneDependencyKinds, SceneError, SceneEvent, SceneInstanceId, SceneInstantiateOptions,
-    SceneLoadProgress, SceneLoadState, SceneManager, SceneMember, ScenePlugin, ScenePreloadId,
-    SceneRegistry, SceneSpawnOptions, SceneSpawnOutcome, SceneTransition, SceneTransitionClock,
-    SceneTransitionEvent, SceneTransitionKind, SceneTransitionPhase, SceneTransitionRequest,
-    SceneUpdateSet, bridge, instantiate_prefab_asset_sync, instantiate_prefab_sync,
-    instantiate_scene_asset_sync, instantiate_scene_sync, load_scene_path,
-    register_optional_scene_dependencies, register_scene_dependency_kinds,
-    register_scene_dependency_validator, switch_scene_asset_sync,
+    SceneDependencyKinds, SceneEntityRef, SceneError, SceneEvent, SceneInstanceId,
+    SceneInstantiateOptions, SceneLoadProgress, SceneLoadState, SceneManager, SceneMember,
+    ScenePlugin, ScenePreloadId, SceneRegistry, SceneSpawnOptions, SceneSpawnOutcome,
+    SceneTransition, SceneTransitionClock, SceneTransitionEvent, SceneTransitionKind,
+    SceneTransitionPhase, SceneTransitionRequest, SceneUpdateSet, bridge,
+    instantiate_prefab_asset_sync, instantiate_prefab_sync, instantiate_scene_asset_sync,
+    instantiate_scene_sync, load_scene_path, register_optional_scene_dependencies,
+    register_scene_dependency_kinds, register_scene_dependency_validator, switch_scene_asset_sync,
     switch_scene_asset_sync_with_options, switch_scene_path, switch_scene_path_sync,
     switch_scene_sync,
 };
@@ -74,9 +99,9 @@ pub mod prelude {
     pub use crate::{DespawnAfter, EntityIdentity, Name, SpatialDiscontinuity, Tags, Visibility};
     #[cfg(feature = "runtime")]
     pub use crate::{
-        PrefabAsset, RegisterSceneComponent, SceneAsset, SceneError, SceneEvent, SceneInstanceId,
-        SceneManager, SceneMember, ScenePlugin, load_scene_path, switch_scene_path,
-        switch_scene_path_sync, switch_scene_sync,
+        PrefabAsset, RegisterSceneComponent, SceneAsset, SceneEntityRef, SceneError, SceneEvent,
+        SceneInstanceId, SceneManager, SceneMember, ScenePlugin, load_scene_path,
+        switch_scene_path, switch_scene_path_sync, switch_scene_sync,
     };
     #[cfg(all(feature = "hot-reload", any(unix, windows)))]
     pub use crate::{SceneHotReloadEvent, SceneHotReloadPlugin};

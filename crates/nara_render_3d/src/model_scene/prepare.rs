@@ -19,14 +19,14 @@ use nara_scene::{
     spatial::{ChildOf, MorphWeights3d, Transform3d},
 };
 
+use nara_animation::{MeshSkin3d, ModelInstance3d};
+
 use crate::{
-    Camera3d, DirectionalLight, Mesh3d, MeshSkin3d, PointLight, Projection3d, SpotLight,
-    StandardMaterial,
+    Camera3d, DirectionalLight, Mesh3d, PointLight, Projection3d, SpotLight, StandardMaterial,
 };
 
 use super::{
-    ModelAnimations, ModelInstance3d, ModelMorphWeights, ModelNode3d, ModelScene3d,
-    ModelSceneError,
+    ModelAnimations, ModelMorphWeights, ModelNode3d, ModelScene3d, ModelSceneError,
     assets::{linked_handle, share, value},
 };
 
@@ -86,7 +86,7 @@ impl PreparedModel {
             let skin = if let Some(skin) = &row.skin {
                 let skeleton = resident_link(world, &mut skeletons, skin.skeleton)?;
                 if skeleton.joints().len() != skin.joints.len() {
-                    return Err(crate::MeshSkinError::JointCount {
+                    return Err(nara_animation::MeshSkinError::JointCount {
                         expected: skeleton.joints().len(),
                         actual: skin.joints.len(),
                     }

@@ -13,8 +13,7 @@ use nara_scene::spatial::GlobalTransform2d;
 use crate::{
     camera::{CameraLayers2d, parallax::ParallaxScratch},
     mesh2d::extract::{ExtractedMesh2d, ExtractedMeshes2d},
-    picking::hierarchy_root,
-    sprite::{PainterOrder, Sprite, sanitize_normal_scale},
+    sprite::{PainterOrder, Sprite, painter_hierarchy_root, sanitize_normal_scale},
     sprite_render::{
         NormalMapState, PreparedTexture2d,
         batching::{QueuedSpriteItems, SpriteBatch, SpriteBatchKind, SpriteBatches},
@@ -316,7 +315,7 @@ impl GeometryQueue {
                 });
             }
             queued.draws.sort_by(|left, right| {
-                left.order.cmp(&right.order).then_with(|| {
+                left.order.compare(&right.order).then_with(|| {
                     hierarchy
                         .order(left.entity)
                         .cmp(hierarchy.order(right.entity))
@@ -377,7 +376,7 @@ impl GeometryQueue {
                     |items| painter_order(&items[instance]),
                 );
                 while let Some(mesh) = meshes.get_mut(*cursor) {
-                    let mut compare = mesh.order.cmp(&order);
+                    let mut compare = mesh.order.compare(&order);
                     if compare.is_eq()
                         && let Some(entity) = entity
                     {
@@ -512,7 +511,7 @@ impl HierarchyOrders {
                 self.paths.push((0, Vec::new()));
             }
             let (root, path) = &mut self.paths[index];
-            *root = hierarchy_root(world, entity, path);
+            *root = painter_hierarchy_root(world, entity, path);
             entry.insert(index);
         }
     }

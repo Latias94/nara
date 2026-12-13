@@ -236,30 +236,32 @@ def check_headless_physics_2d():
 
 
 def check_headless_3d_simulation():
-    check_dependencies(
-        "nara",
-        re.compile(r"^(?:wgpu|winit|nara_render_3d|nara_render_core|nara_render_2d|nara_window|nara_input)$"),
-        "--no-default-features", "--features", "headless,physics-3d,gameplay-3d,world-3d-sim", "--target", "all",
-        required=("nara_physics3d", "nara_gameplay_3d", "nara_world_3d"),
+    presentation = re.compile(
+        r"^(?:wgpu|winit|nara_pbr_shader|nara_render_3d|nara_render_core|nara_render_2d|nara_window|nara_input)$"
     )
+    for profile, required in (
+        ("headless,physics-3d", ("nara_physics3d",)),
+        ("headless,ragdoll,world-3d-sim", ("nara_physics3d", "nara_animation", "nara_world_3d")),
+    ):
+        check_dependencies(
+            "nara", presentation, "--no-default-features", "--features", profile, "--target", "all",
+            required=required,
+        )
     check_dependencies(
-        "nara_world_3d",
-        re.compile(r"^(?:wgpu|winit|nara_render_3d|nara_render_core|nara_render_2d|nara_window|nara_input)$"),
-        "--no-default-features", "--features", "physics", "--target", "all",
+        "nara_world_3d", presentation, "--no-default-features", "--features", "physics", "--target", "all",
     )
 
 
-def check_headless_3d_interaction():
+def check_camera_and_picking_boundaries():
     no_renderer_backend = re.compile(r"^(?:wgpu|winit|nara_pbr_shader)$")
-    check_dependencies(
-        "nara", no_renderer_backend,
-        "--no-default-features", "--features", "headless,gameplay-3d,runtime-input", "--target", "all",
-        required=("nara_gameplay_3d", "nara_render_3d", "nara_input"),
-    )
-    check_dependencies(
-        "nara_gameplay_3d", no_renderer_backend, "--all-features", "--target", "all",
-        required=("nara_render_3d",),
-    )
+    for dimension in ("2d", "3d"):
+        check_dependencies(
+            "nara", no_renderer_backend,
+            "--no-default-features", "--features", f"headless,camera-rig-{dimension},picking-{dimension}",
+            "--target", "all", required=("nara_camera_rig", "nara_picking", f"nara_render_{dimension}", "nara_input"),
+        )
+    for package in ("nara_camera_rig", "nara_picking"):
+        check_dependencies(package, no_renderer_backend, "--all-features", "--target", "all", edges="normal,build,dev")
     check_dependencies(
         "nara_render_3d", no_renderer_backend,
         "--no-default-features", "--features", "runtime", "--target", "all",
@@ -637,7 +639,7 @@ if __name__ == "__main__":
     check_navigation_boundaries()
     check_headless_physics_2d()
     check_headless_3d_simulation()
-    check_headless_3d_interaction()
+    check_camera_and_picking_boundaries()
     check_pbr_ownership()
     check_dev_2d()
     check_dev_3d()
@@ -716,7 +718,7 @@ if __name__ == "__main__":
         "nara", re.compile(r"^nara_input$"),
         "--no-default-features", "--features", "render-3d",
     )
-    check_dependencies("nara_render_3d", re.compile(r"^(nara_input|nara_physics3d|nara_gameplay_3d)$"), "--all-features")
+    check_dependencies("nara_render_3d", re.compile(r"^(nara_input|nara_physics3d|nara_camera_rig|nara_picking)$"), "--all-features")
     check_dependencies(
         "nara", SHIPPING_BANS,
         "--no-default-features", "--features",
@@ -731,7 +733,7 @@ if __name__ == "__main__":
         "--features", "desktop",
     )
     check_fret_authoring()
-    check_dependencies("nara_animation", re.compile(r"^(?:wgpu|winit)$"), "--all-features", "--target", "all")
+    check_dependencies("nara_animation", re.compile(r"^(?:wgpu|winit|nara_render_data)$"), "--all-features", "--target", "all")
     check_dependencies("nara_scene_data", re.compile(r"^(?:nara_animation|spade|wgpu|winit)$"), "--all-features", "--target", "all")
     check_dependencies("nara_shader_build", re.compile(r"^(?:wgpu|winit|nara_ecs|bevy_ecs)$"), "--all-features")
     check_dependencies("nara_import_baozi", re.compile(rf"{EDITOR_PACKAGE_PATTERN}|^(?:wgpu|winit)$"))

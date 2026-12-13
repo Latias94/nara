@@ -8,6 +8,7 @@ mod origin;
 mod plugin;
 mod propagation;
 mod transform3d;
+pub mod wind3d;
 
 pub use audio3d::{
     AudioDopplerSettings, AudioListener3d, AudioReverbZone3d, AudioVelocity3d, SpatialAudio3d,

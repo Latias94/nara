@@ -1,7 +1,7 @@
 use nara_render_core::gpu::{GpuAllocation, GpuAllocationId};
 use nara_render_core::gpu::{GpuEpoch, RenderPassContext};
-pub use nara_render_data::WorldWind3d;
-use nara_render_data::wind3d::{SIZE, texel};
+use nara_scene::WorldWind3d;
+use nara_scene::spatial::wind3d::{SIZE, texel};
 
 /// Borrowed global wind field and the residency token for its sampled texture.
 #[derive(Clone, Debug)]

@@ -1,17 +1,95 @@
 use std::f32::consts::FRAC_PI_2;
 
+use nara_picking::RayPick2d;
+use nara_picking::pick_2d;
 use nara_render_2d::{
-    Pickable2d, RayPick2d, Trail2d, Trail2dState,
+    Pickable2d, Trail2d, Trail2dState,
     lighting::{PointLight2d, SpotLight2d, Unlit2d, capture_view_lighting_2d},
     particles::{
         ParticleClock2d, ParticleEmitter2d, ParticleEmitterConfig, ParticleEmitterState2d,
         ParticlePlugin,
     },
-    pick_2d,
     sprite::SpriteAnchor,
 };
 
 use super::*;
+
+#[test]
+fn nested_parallax_picks_follow_each_view_and_the_latest_scene() {
+    use nara_render_2d::camera::ParallaxLayer2d;
+
+    let mut app = sprite_app();
+    let world = app.world_mut().unwrap();
+    for center in [10.0, -20.0] {
+        world.spawn((
+            Camera2d {
+                target: RenderTarget::Image(RenderImage2d::allocate_handle().unwrap()),
+                viewport: ViewportRect::new(0, 0, 100, 100),
+                viewport_height: 100.0,
+                ..Default::default()
+            },
+            Transform2d::from_xy(center, 0.0),
+        ));
+    }
+    let outer = world
+        .spawn((
+            ParallaxLayer2d {
+                offset: Vec2::X * 3.0,
+                factor: Vec2::splat(0.5),
+            },
+            Transform2d::from_xy(100.0, 200.0),
+        ))
+        .id();
+    let inner = world
+        .spawn((
+            ParallaxLayer2d {
+                offset: Vec2::NEG_X,
+                factor: Vec2::splat(0.25),
+            },
+            ChildOf(outer),
+        ))
+        .id();
+    let sprite = world
+        .spawn((
+            Sprite::from_color(Vec2::splat(2.0), Color::WHITE),
+            Transform2d::from_xy(1.0, 0.0),
+            ChildOf(inner),
+            Pickable2d,
+        ))
+        .id();
+    app.update_with_delta(Duration::ZERO).unwrap();
+    let hits = app
+        .world()
+        .resource::<ExtractedViews>()
+        .as_slice()
+        .iter()
+        .map(|&view| {
+            let center = view.mapping_2d().unwrap().clip_to_world(Vec2::ZERO);
+            let point = view
+                .world_to_viewport(Vec2::X * 3.0 + 0.75 * center)
+                .unwrap();
+            assert_eq!(
+                RayPick2d::pick_pointer(app.world(), &view, point)
+                    .unwrap()
+                    .entity,
+                sprite
+            );
+            assert!(RayPick2d::pick_pointer(app.world(), &view, point + Vec2::X * 10.0).is_none());
+            (view, point)
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(hits.len(), 2);
+    app.world_mut()
+        .unwrap()
+        .get_mut::<ParallaxLayer2d>(inner)
+        .unwrap()
+        .offset
+        .x += 5.0;
+    app.update_with_delta(Duration::ZERO).unwrap();
+    for (view, point) in hits {
+        assert!(RayPick2d::pick_pointer(app.world(), &view, point).is_none());
+    }
+}
 
 fn offscreen_camera() -> Camera2d {
     Camera2d {

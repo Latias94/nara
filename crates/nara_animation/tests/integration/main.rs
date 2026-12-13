@@ -10,10 +10,20 @@ mod animation_player;
 mod animation_runtime;
 #[cfg(all(feature = "runtime", feature = "cook"))]
 mod animation_transactions;
+#[cfg(all(feature = "runtime", feature = "skeletal-3d", feature = "cook"))]
+mod authored_pose;
+#[cfg(all(feature = "runtime", feature = "skeletal-3d"))]
+mod chain_pose;
+#[cfg(all(feature = "runtime", feature = "skeletal-3d"))]
+mod pose_ik;
 #[cfg(any(feature = "authoring", feature = "cooked"))]
 mod property_animation_clip;
+#[cfg(all(feature = "runtime", feature = "skeletal-3d"))]
+mod retarget;
 #[cfg(all(feature = "runtime", feature = "cook"))]
 mod runtime_prefab;
+#[cfg(feature = "skeletal-3d")]
+mod skin3d;
 #[cfg(any(feature = "authoring", feature = "cooked"))]
 mod timeline;
 #[cfg(feature = "runtime")]

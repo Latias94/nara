@@ -101,6 +101,12 @@ impl<C: Component> Default for CameraViewIdentity<C> {
 }
 
 impl<C: Component> CameraViewIdentity<C> {
+    /// The ID assigned on the camera's first eligible extraction.
+    #[must_use]
+    pub const fn id(&self) -> Option<RenderViewId> {
+        self.0
+    }
+
     /// Reuses the camera's ID or acquires one for its first eligible extraction.
     pub fn acquire(mut identity: Mut<'_, Self>) -> Option<RenderViewId> {
         if let Some(id) = identity.0 {
@@ -683,3 +689,11 @@ impl ExtractedViews {
 #[cfg(test)]
 #[path = "../tests/unit/view.rs"]
 mod tests;
+
+/// Tests half-open bounds in target raster pixels.
+pub fn viewport_contains_pixel(viewport: ViewportRect, screen_position: Vec2) -> bool {
+    let x = f64::from(screen_position.x) - f64::from(viewport.physical_x);
+    let y = f64::from(screen_position.y) - f64::from(viewport.physical_y);
+    (0.0..f64::from(viewport.physical_width)).contains(&x)
+        && (0.0..f64::from(viewport.physical_height)).contains(&y)
+}

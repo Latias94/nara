@@ -364,6 +364,12 @@ impl Default for FixedTime {
 }
 
 impl FixedTime {
+    /// Whether the current frame is driven by explicit headless steps.
+    #[must_use]
+    pub const fn is_exact_frame(&self) -> bool {
+        matches!(self.active_frame, Some(FixedFrame::Exact { .. }))
+    }
+
     pub const DEFAULT_TIMESTEP: Duration = Duration::from_nanos(16_666_667);
     pub const DEFAULT_MAX_STEPS_PER_FRAME: u32 = 5;
     pub const DEFAULT_MAX_DEBT_STEPS: u32 = 120;

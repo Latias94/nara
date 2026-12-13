@@ -42,7 +42,7 @@ pub(crate) use crate::sprite_render::types::{
     PreparedTexture2d, QueuedSpriteItem, QueuedSpriteItems, SpriteBatch, SpriteBatchKind,
     SpriteBatches, SpriteInstance, SpriteMaterialKey, TextureUvRect,
 };
-use crate::{picking::PointerPickEvent2d, trail::record_trails};
+use crate::trail::record_trails;
 
 /// Read-only packet and geometry integration used by the first-party backend and Editor.
 #[doc(hidden)]
@@ -84,7 +84,6 @@ impl Plugin for SpriteRenderPlugin {
         app.init_resource::<QueuedSpriteItems>()?;
         app.insert_resource(SpriteBatches::new())?;
         app.init_resource::<SpriteRenderStats>()?;
-        app.add_message::<PointerPickEvent2d>()?;
         app.add_systems(
             CoreStage::Extract,
             (extract::request_textures, record_trails, extract_sprites)
@@ -102,7 +101,7 @@ impl Plugin for SpriteRenderPlugin {
                 CoreStage::Extract,
                 subtrees::extract_subtrees.after(RenderExtractSet::Views),
             )?;
-            app.init_resource::<crate::sprite_render::presentation::PresentedSpritePicks2d>()?;
+            app.init_resource::<nara_render_core::PresentedSpritePicks2d>()?;
             app.init_resource::<crate::lighting::LightingDiagnostics2d>()?;
             app.init_resource::<crate::gpu::MaterialDrawDiagnostics2d>()?;
             let world = app.world_mut()?;

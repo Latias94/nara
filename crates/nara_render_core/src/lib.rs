@@ -24,6 +24,8 @@ mod presentation;
 #[cfg(feature = "runtime")]
 mod presented_meshes;
 #[cfg(feature = "runtime")]
+mod presented_sprites;
+#[cfg(feature = "runtime")]
 mod runtime;
 pub mod shader;
 mod target;
@@ -91,6 +93,10 @@ pub use prepare::{
 pub use presentation::{DisplayMapping2d, DisplayRect, DisplaySampling, DisplayScale};
 #[cfg(feature = "runtime")]
 pub use presented_meshes::{PresentedMeshDraw, PresentedMeshes3d, TargetMeshes, ViewDraws};
+#[cfg(feature = "runtime")]
+pub use presented_sprites::{
+    PresentedSpriteGeometry2d, PresentedSpriteHit2d, PresentedSpritePicks2d, SpritePickPosition2d,
+};
 #[cfg(feature = "runtime")]
 pub use runtime::{ClearColor, RENDER_PLUGIN_DECLARATION, RENDER_PLUGIN_ID, RenderPlugin, plugin};
 pub use target::{

@@ -106,11 +106,11 @@ jobs:
         shell: bash
         run: |
           set -e
-          for profile in headless 2d 3d full-2d full-3d headless,physics-2d headless,physics-3d,gameplay-3d,world-3d-sim; do
+          for profile in headless 2d 3d full-2d full-3d headless,physics-2d headless,ragdoll,world-3d-sim; do
             cargo test --locked -p nara --test runtime_profiles --no-default-features --features "$profile"
           done
           cargo test --locked -p nara --test integration --no-default-features --features headless,physics-2d,scene-cooked scene_physics::
-          cargo test --locked -p nara --test runtime_profiles --no-default-features --features headless,gameplay-3d,supervised-play
+          cargo test --locked -p nara --test runtime_profiles --no-default-features --features headless,animation-3d,supervised-play
       - name: Check the standalone platformer example
         run: >-
           cargo check --locked -p nara --example platformer_demo --no-default-features
@@ -271,10 +271,10 @@ jobs:
       - name: Test WGPU code without an adapter
         if: matrix.suite == 'render'
         run: >-
-          cargo nextest run --locked -p nara -p nara_render_core -p nara_render_2d -p nara_render_3d -p nara_gameplay_3d -p nara_ui --lib --tests
+          cargo nextest run --locked -p nara -p nara_render_core -p nara_render_2d -p nara_render_3d -p nara_camera_rig -p nara_picking -p nara_ui --lib --tests
           --features nara_render_core/winit,nara_render_core/debug-draw,nara_render_2d/wgpu,nara_render_2d/sprite-render,nara_ui/wgpu
-          --features nara/debug-hud,nara/nav-3d,nara/render-3d,nara/physics-2d,nara/physics-3d,nara/presentation-2d,nara_gameplay_3d/interaction,nara_gameplay_3d/physics,nara_render_3d/shader-wesl
-          -E 'package(nara_render_3d) | package(nara_gameplay_3d) | package(nara_ui) | test(/^(debug_draw|gpu)::/)' --no-tests fail --no-fail-fast
+          --features nara/debug-hud,nara/nav-3d,nara/render-3d,nara/physics-2d,nara/physics-3d,nara/presentation-2d,nara/camera-rig-3d,nara/camera-rig-2d,nara/picking-3d,nara/picking-2d,nara_render_3d/shader-wesl
+          -E 'package(nara_render_3d) | package(nara_camera_rig) | package(nara_picking) | package(nara_ui) | test(/^(debug_draw|gpu)::/)' --no-tests fail --no-fail-fast
       - name: Test offscreen WGPU passes on software Vulkan
         if: matrix.suite == 'render'
         env:

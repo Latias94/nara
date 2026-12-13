@@ -21,6 +21,7 @@ use crate::{
 };
 use nara::{
     MinimalPlugins,
+    animation::PosePostProcessPlugin,
     animation::{AnimationPlugin, TweenPlugin},
     app::{
         AddPluginsError, App, AppRunError, CoreStage, FixedTime, PluginError, RuntimeTimeSettings,
@@ -36,8 +37,8 @@ use nara::{
         set_runtime_asset_source,
         source::asset_product_path,
     },
+    camera_rig::{CameraRig2dPlugin, CameraRig3dPlugin},
     ecs::{Entity, IntoScheduleConfigs, World, bevy_ecs::query::With},
-    gameplay3d::{CameraRig3dPlugin, PosePostProcessPlugin},
     render_core::{
         Extent2d, ExtractedViews, RenderFramePacketError, RenderFrameSourceGeneration,
         RenderFrameTarget, RenderImage2d, RenderImagePacket, RenderImageTargets, RenderPlugin,
@@ -52,7 +53,6 @@ use nara::{
     render2d::{
         Camera2dPlugin,
         animation::SpriteAnimationPlugin,
-        camera::CameraRig2dPlugin,
         particles::ParticlePlugin,
         sprite::{SpritePropertyAnimationPlugin, SpriteSourceHydrationPlugin},
         sprite_render::SpriteRenderPlugin,
@@ -711,8 +711,9 @@ mod tests {
     use super::*;
     use crate::wire::CaptureCameraPose;
     use nara::{
+        animation::{BoneSocket, BoneSocketTarget},
+        camera_rig::{CameraBrain3d, VirtualCamera3d},
         core::{Quat, Vec3},
-        gameplay3d::{BoneSocket, BoneSocketTarget, CameraBrain3d, VirtualCamera3d},
         scene::{
             Name,
             components::Camera3dSource,

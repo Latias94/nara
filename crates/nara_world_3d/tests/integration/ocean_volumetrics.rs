@@ -148,8 +148,7 @@ mod native {
     use nara_ecs::{Entity, World};
     use nara_render_3d::{
         Camera3d, CameraCut3d, DirectionalLight, Gpu3dPass, Mesh3d, MsaaSamples, NotShadowCaster,
-        Projection3d, ShadowConfig3d, StandardMaterial, TemporalJitter3d, WorldWind3d, geometry,
-        halton_2_3,
+        Projection3d, ShadowConfig3d, StandardMaterial, TemporalJitter3d, geometry, halton_2_3,
     };
     use nara_render_core::{
         Extent2d, ExtractedView, ExtractedViews, RenderFrameSourceGeneration, RenderImage2d,
@@ -157,6 +156,7 @@ mod native {
         build_image_render_frame_packet,
         gpu::{GpuContext, RenderInput, Renderer, WgpuNativeWorkStats},
     };
+    use nara_scene::WorldWind3d;
     use nara_scene::spatial::{GlobalTransform3d, Transform3d};
     use nara_world_3d::install_world_3d_features;
 

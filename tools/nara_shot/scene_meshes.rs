@@ -4,6 +4,8 @@ use std::{
     sync::Arc,
 };
 
+use nara::animation::ModelInstance3d;
+
 use nara::{
     asset::{
         AssetResolver, AssetSnapshots, Assets, Handle,
@@ -21,7 +23,7 @@ use nara::{
     },
     render3d::{
         Camera3d, CameraShading3d, Gpu3dPass, LodGroup3d, Material3d, MaterialBindingError, Mesh3d,
-        ModelInstance3d, ModelScene3d, RenderLayers, StandardMaterial,
+        ModelScene3d, RenderLayers, StandardMaterial,
     },
     scene::{
         SceneManager,

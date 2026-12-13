@@ -594,7 +594,7 @@ mod gpu {
     use nara_render_3d::{
         AmbientLight, Camera3d, DirectionalLight, Gpu3dPass, Material3d, Mesh3d, MsaaSamples,
         NotShadowCaster, ProjectedLightMask, Projection3d, Render3dCorePlugin, RenderFeature3d,
-        RenderFeature3dPrepare, ShadowConfig3d, StandardMaterial, WorldWind3d,
+        RenderFeature3dPrepare, ShadowConfig3d, StandardMaterial,
     };
     use nara_render_core::{
         Extent2d, ExtractedView, ExtractedViews, RenderFrameBuilder, RenderFrameSourceGeneration,
@@ -606,6 +606,7 @@ mod gpu {
         },
     };
     use nara_render_data::{MaterialInstanceData3d, RenderLayers};
+    use nara_scene::WorldWind3d;
     use nara_scene::spatial::{GlobalTransform3d, Spatial3dPlugin, Transform3d};
     use nara_world_3d::{
         FoliageField3d, FoliageField3dSource, GeneratedTreeLods, Heightfield3dAsset,
@@ -2191,7 +2192,7 @@ mod gpu {
     }
 
     fn sample_wind_field(wind: WorldWind3d, world_xz: Vec2, time: f32) -> [f32; 4] {
-        use nara_render_data::wind3d::{SIZE, texel};
+        use nara_scene::spatial::wind3d::{SIZE, texel};
 
         let wind = wind.sanitized();
         let uv = (world_xz.as_dvec2()

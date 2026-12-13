@@ -1,22 +1,14 @@
-use std::{
-    collections::HashMap,
-    ops::Range,
-    sync::{RwLock, Weak},
-};
+use std::{collections::HashMap, ops::Range, sync::Weak};
 
 use nara_core::{Affine2, Vec2};
-use nara_ecs::{Entity, Resource, bevy_ecs::entity::Entities};
+use nara_ecs::{Entity, bevy_ecs::entity::Entities};
 use nara_render_core::{
-    ExtractedView, RenderFramePacket, RenderImageRegistration, RenderPresentationStamp,
-    RenderTarget, RenderViewId, ViewLoadOp, ViewMapping2d, WorldCanvasFrame,
-    viewport_physical_to_clip,
+    ExtractedView, PresentedSpriteGeometry2d, PresentedSpriteHit2d, RenderFramePacket,
+    RenderImageRegistration, RenderViewId, SpritePickPosition2d, ViewLoadOp, ViewMapping2d,
+    WorldCanvasFrame, view::viewport_contains_pixel, viewport_physical_to_clip,
 };
 
-use crate::{
-    mesh_picking,
-    mesh2d::{Mesh2dAsset, skin::SkinPalette},
-    picking::{PointerPickEvent2d, in_viewport},
-};
+use crate::mesh2d::{Mesh2dAsset, mesh_contains_point, skin::SkinPalette};
 use nara_render_data::RenderLayers;
 
 use super::{
@@ -91,7 +83,7 @@ impl PresentedPick2d {
                     mapping.world_to_clip(mesh.affine.translation),
                 );
                 layers.intersects(mesh.layers)
-                    && mesh_picking::hit(&mesh.geometry, affine, clip, mesh.palette.as_deref())
+                    && mesh_contains_point(&mesh.geometry, affine, clip, mesh.palette.as_deref())
             }
         }
     }
@@ -136,7 +128,6 @@ impl PresentedDraws2d {
 pub(crate) type PickLiveness = dyn Fn() -> bool + Send + Sync;
 
 pub(crate) struct PresentedTarget2d {
-    stamp: RenderPresentationStamp,
     registration: Option<RenderImageRegistration>,
     producer_live: Option<Weak<PickLiveness>>,
     canvas: Option<WorldCanvasFrame>,
@@ -165,7 +156,6 @@ impl PresentedTarget2d {
             })
             .collect();
         Self {
-            stamp: frame.presentation_stamp(),
             registration: frame.image_registration().cloned(),
             producer_live: None,
             canvas: frame.world_canvas(),
@@ -188,79 +178,7 @@ impl PresentedTarget2d {
     }
 }
 
-#[derive(Default, Resource)]
-pub(crate) struct PresentedSpritePicks2d(RwLock<HashMap<RenderTarget, PresentedTarget2d>>);
-
-impl PresentedSpritePicks2d {
-    pub(crate) fn publish(&self, frame: &RenderFramePacket, capture: Option<PresentedTarget2d>) {
-        let Ok(mut targets) = self.0.write() else {
-            return;
-        };
-        targets.retain(|_, value| value.is_live());
-        let target = frame.target().logical_id();
-        if let Some(capture) = capture {
-            targets.insert(target, capture);
-        } else {
-            targets.remove(&target);
-        }
-    }
-
-    pub(crate) fn invalidate(&self, target: RenderTarget, stamp: Option<RenderPresentationStamp>) {
-        if let Ok(mut targets) = self.0.write()
-            && stamp.is_none_or(|stamp| {
-                targets
-                    .get(&target)
-                    .is_some_and(|entry| entry.stamp == stamp)
-            })
-        {
-            targets.remove(&target);
-        }
-    }
-
-    pub(crate) fn clear(&self) {
-        if let Ok(mut targets) = self.0.write() {
-            targets.clear();
-        }
-    }
-
-    pub(crate) fn pick_target_pixel(
-        &self,
-        target: RenderTarget,
-        stamp: RenderPresentationStamp,
-        view: RenderViewId,
-        position: Vec2,
-        entities: &Entities,
-    ) -> Option<PointerPickEvent2d> {
-        let targets = self.0.read().ok()?;
-        let presented = targets.get(&target).filter(|entry| entry.matches(stamp))?;
-        let raster_position = if let Some(canvas) = presented.canvas {
-            let mapping = canvas.mapping();
-            let logical = position / mapping.pixels_per_point();
-            Vec2::from_array(mapping.panel_to_target(logical.to_array())?)
-        } else {
-            position
-        };
-        presented.pick(view, raster_position, position, entities)
-    }
-
-    #[cfg(feature = "picking-input")]
-    pub(crate) fn pick_raster(
-        &self,
-        target: RenderTarget,
-        stamp: RenderPresentationStamp,
-        view: RenderViewId,
-        screen_position: Vec2,
-        entities: &Entities,
-    ) -> Option<PointerPickEvent2d> {
-        let targets = self.0.read().ok()?;
-        let target = targets
-            .get(&target)
-            .filter(|target| target.matches(stamp))?;
-        target.pick(view, screen_position, screen_position, entities)
-    }
-}
-
-impl PresentedTarget2d {
+impl PresentedSpriteGeometry2d for PresentedTarget2d {
     fn is_live(&self) -> bool {
         self.registration
             .as_ref()
@@ -271,27 +189,38 @@ impl PresentedTarget2d {
                 .is_none_or(|live| live.upgrade().is_some_and(|live| live()))
     }
 
-    fn matches(&self, stamp: RenderPresentationStamp) -> bool {
-        self.stamp == stamp && self.is_live()
-    }
-
     fn pick(
         &self,
         view: RenderViewId,
-        raster_position: Vec2,
-        screen_position: Vec2,
+        position: SpritePickPosition2d,
         entities: &Entities,
-    ) -> Option<PointerPickEvent2d> {
+    ) -> Option<PresentedSpriteHit2d> {
+        let (raster_position, screen_position) = match position {
+            SpritePickPosition2d::Raster(position) => (position, position),
+            SpritePickPosition2d::Target(position) => {
+                let raster = if let Some(canvas) = self.canvas {
+                    let mapping = canvas.mapping();
+                    let logical = position / mapping.pixels_per_point();
+                    Vec2::from_array(mapping.panel_to_target(logical.to_array())?)
+                } else {
+                    position
+                };
+                (raster, position)
+            }
+        };
         let presented = self.views.get(&view)?;
-        in_viewport(&presented.view, raster_position)?;
+        if !viewport_contains_pixel(presented.view.viewport, raster_position) {
+            return None;
+        }
         let clip = viewport_physical_to_clip(presented.view.viewport, raster_position)?;
         let mapping = presented.view.mapping_2d()?;
         let world_position = mapping.clip_to_world(clip);
         let pixel_center = raster_position.floor() + Vec2::splat(0.5);
         let entity = presented.draws.topmost(pixel_center, |pick| {
-            entities.contains(pick.entity()) && pick.contains(clip, mapping, presented.layers)
+            entities.contains_spawned(pick.entity())
+                && pick.contains(clip, mapping, presented.layers)
         })?;
-        Some(PointerPickEvent2d {
+        Some(PresentedSpriteHit2d {
             entity,
             camera: presented.view.camera_entity,
             view,

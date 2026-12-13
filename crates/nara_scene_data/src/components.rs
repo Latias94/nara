@@ -374,6 +374,7 @@ macro_rules! builtin_components {
             AudioReverbZone3d => initial,
             AudioVelocity3d => initial,
             SpatialAudio3d => initial,
+            crate::spatial::wind3d::WorldWind3d => initial,
         }
     };
 }

@@ -73,6 +73,11 @@ pub use vehicle::{RaycastVehicle3d, VehicleInput3d, VehicleWheel3d, VehicleWheel
 
 /// Common components, queries, and events for fixed-step 3D physics.
 pub mod prelude {
+    #[cfg(feature = "ragdoll")]
+    pub use crate::ragdoll::{
+        PhysicalBone3d, PhysicalBoneJoint3d, PhysicalBoneShape3d, Ragdoll3d, Ragdoll3dPlugin,
+        Ragdoll3dSet, RagdollBodies3d, RagdollMode,
+    };
     pub use crate::{
         Buoyancy3d, Ccd3d, CharacterAutostep3d, CharacterConfig3d, CharacterController3d,
         CharacterMotor3d, CharacterMovement3d, CharacterState3d, Collider3d, ColliderGeometry3d,
@@ -440,3 +445,11 @@ fn native_vector(vector: Vec3) -> Vector {
 fn scene_vector(vector: Vector) -> Vec3 {
     Vec3::new(vector.x, vector.y, vector.z)
 }
+
+#[cfg(feature = "ragdoll")]
+pub mod ragdoll;
+#[cfg(feature = "ragdoll")]
+pub use ragdoll::{
+    PhysicalBone3d, PhysicalBoneJoint3d, PhysicalBoneShape3d, RAGDOLL_3D_PLUGIN_ID, Ragdoll3d,
+    Ragdoll3dPlugin, Ragdoll3dSet, RagdollBodies3d, RagdollMode,
+};

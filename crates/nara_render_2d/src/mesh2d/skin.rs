@@ -9,10 +9,10 @@ use nara_scene::{SceneManager, SceneMember, spatial::GlobalTransform2d};
 
 use super::{Bone2d, Mesh2dAsset, MeshSkin2d, Skeleton2d, SkeletonEntity2d};
 
-pub(crate) type SkinPalette = Arc<[Affine2]>;
+pub type SkinPalette = Arc<[Affine2]>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
-pub(crate) enum SkinError {
+pub enum SkinError {
     #[error("weighted mesh requires MeshSkin2d")]
     MissingSkin,
     #[error("the skin's Skeleton2d is missing or could not be resolved")]
@@ -37,7 +37,7 @@ type RigComponents<'a> = (
 
 type RigFilter = Allow<Disabled>;
 
-pub(crate) fn world_palette(
+pub fn world_palette(
     world: &World,
 ) -> impl Fn(Entity, Affine2, &Mesh2dAsset) -> Option<SkinPalette> + '_ {
     let entities = world.try_query_filtered::<EntityRef, RigFilter>();
@@ -57,22 +57,14 @@ pub(crate) fn world_palette(
     }
 }
 
-#[cfg(any(
-    feature = "picking-input",
-    all(feature = "sprite-render", feature = "wgpu")
-))]
 #[derive(nara_ecs::SystemParam)]
-pub(crate) struct SkinScene<'w, 's> {
+pub struct SkinScene<'w, 's> {
     entities: nara_ecs::Query<'w, 's, RigComponents<'static>, RigFilter>,
     scenes: Option<nara_ecs::Res<'w, SceneManager>>,
 }
 
-#[cfg(any(
-    feature = "picking-input",
-    all(feature = "sprite-render", feature = "wgpu")
-))]
 impl SkinScene<'_, '_> {
-    pub(crate) fn palette(
+    pub fn palette(
         &self,
         owner: Entity,
         host: Affine2,

@@ -8,7 +8,9 @@ description = "Fixed-step 3D physics and spatial queries for Nara games."
 
 [dependencies]
 bevy_ecs.workspace = true
+nara_animation = { workspace = true, optional = true, features = ["runtime", "skeletal-3d"] }
 nara_app.workspace = true
+nara_ecs = { workspace = true, optional = true }
 nara_asset = { workspace = true, features = ["runtime", "cooked"] }
 nara_core.workspace = true
 nara_physics.workspace = true
@@ -22,5 +24,6 @@ thiserror.workspace = true
 nara_input = { workspace = true, features = ["replay"] }
 
 [features]
+ragdoll = ["dep:nara_animation", "dep:nara_ecs"]
 debug-draw = ["dep:nara_render_core"]
 scene-runtime = ["nara_scene/runtime"]

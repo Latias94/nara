@@ -28,7 +28,8 @@ use nara_scene::{
     spatial::{MorphWeights3d, Spatial3dPlugin, SpatialPlugin},
 };
 
-use crate::{Camera3d, Mesh3d, MeshSkin3d, PointLight, Render3dCorePlugin, StandardMaterial};
+use crate::{Camera3d, Mesh3d, PointLight, Render3dCorePlugin, StandardMaterial};
+use nara_animation::MeshSkin3d;
 
 use super::*;
 
@@ -354,7 +355,7 @@ fn invalid_replacement_preserves_the_live_hierarchy_and_unmount_reclaims_owned_c
     assert!(matches!(
         world.get::<ModelSceneFailure>(root),
         Some(ModelSceneFailure(ModelSceneError::Skin(
-            crate::MeshSkinError::JointCount {
+            nara_animation::MeshSkinError::JointCount {
                 expected: 2,
                 actual: 1
             }

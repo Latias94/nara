@@ -193,9 +193,9 @@ fn spring_arm_excludes_model_primitives_and_the_owning_capsule_but_hits_the_scen
     use nara_input::InputPlugin;
     use nara_physics3d::{Collider3d, Physics3dPlugin, PhysicsPose3d, PhysicsWorld3d};
 
-    use nara_gameplay_3d::{CameraRig3dPlugin, CameraTarget3d, SpringArmCollision3d};
+    use nara_camera_rig::{CameraRig3dPlugin, CameraTarget3d, SpringArmCollision3d};
 
-    use nara_render_data::{SpringArm3d, SpringArmSweep3d};
+    use nara_camera_rig::{SpringArm3d, SpringArmSweep3d};
     let (reference, source) = test_model();
     let mut app = model_app(source);
     app.add_plugins((InputPlugin, Physics3dPlugin, CameraRig3dPlugin))

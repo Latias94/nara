@@ -5,7 +5,7 @@ use nara_core::{Color, Vec2, Vec3};
 use nara_ecs::{Entity, World};
 use nara_render_3d::{
     AtmosphericSky3d, Camera3d, DirectionalLight, Gpu3dPass, Mesh3d, Projection3d, ShadowConfig3d,
-    StandardMaterial, WorldWind3d, geometry,
+    StandardMaterial, geometry,
 };
 use nara_render_core::{
     Extent2d, ExtractedView, ExtractedViews, PostProcessMode, RenderFrameSourceGeneration,
@@ -15,6 +15,7 @@ use nara_render_core::{
         GpuContext, RenderInput, Renderer, WgpuNativeWorkStats, readback_rgba8, write_rgba8_png,
     },
 };
+use nara_scene::WorldWind3d;
 use nara_scene::spatial::{GlobalTransform3d, Transform3d};
 use nara_world_3d::{VolumetricClouds3d, VolumetricGodrays3d, install_world_3d_features};
 

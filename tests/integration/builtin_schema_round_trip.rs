@@ -8,6 +8,7 @@ use std::{
 
 use nara::{
     MinimalPlugins,
+    animation::{RetargetRootMotion, RetargetTwist},
     asset::{
         AssetProductRef, NpakEntryKind, RuntimeAssetMode,
         cooked::NpakArchive,
@@ -15,7 +16,6 @@ use nara::{
         source::{MemoryAssetSource, asset_id_path},
     },
     audio::PlaybackState,
-    gameplay3d::{RetargetRootMotion, RetargetTwist},
     prelude::*,
     reflect::{
         BitmaskPatch, ComponentCapability, ComponentFieldPath, ComponentSchema,
@@ -29,7 +29,7 @@ use nara::{
         SharpenSettings, TemporalJitter3d, Terrain3dSource, VignetteSettings, VolumetricClouds3d,
         VolumetricFog3d, VolumetricGodrays3d, Water3d, WaterFloater3d, WorldInteractor3d,
     },
-    render2d::{camera::CameraTracking2d, sprite_render::SpriteRenderPlugin},
+    render2d::sprite_render::SpriteRenderPlugin,
     render3d::{LodSettings3d, ShadowLodPolicy},
     scene::{
         authoring::{SceneComponent, SceneDocument, SceneEntity, builtin_component_schemas},
@@ -44,6 +44,8 @@ use nara_editor_core::{
     InspectorPatch,
 };
 use nara_manifest::ProjectManifest;
+
+mod render_and_gameplay;
 
 const SCENE: &str = "ab700000-6231-7000-8000-000000000001";
 const LEFT: &str = "ab700000-6231-7000-8000-000000000002";
@@ -181,6 +183,8 @@ fn every_builtin_has_a_unique_catalog_entry_and_matching_postcard_default() {
         CameraFraming2d,
         CameraRig2d,
         CameraShake2d,
+        CameraBrain2d,
+        VirtualCamera2d,
         CameraShake3d,
         ParticleEmitter2d,
         GpuParticleEmitter2d,
@@ -215,7 +219,6 @@ fn every_builtin_has_a_unique_catalog_entry_and_matching_postcard_default() {
         AtmosphericSky3d,
         DayNightCycle3d,
         AutoExposure3d,
-        WorldWind3d,
         GpuParticleEmitter3d,
         Water3d,
         VolumetricClouds3d,
@@ -267,7 +270,7 @@ fn every_builtin_has_a_unique_catalog_entry_and_matching_postcard_default() {
         VehicleInput3d,
         Tags,
     );
-    assert_eq!(ids.len(), 111);
+    assert_eq!(ids.len(), 112);
 
     let scene_schemas = builtin_component_schemas().unwrap();
     for schema in catalog.components().iter().chain(&scene_schemas) {
@@ -653,7 +656,13 @@ fn authored_gameplay_schemas_round_trip_through_cook() {
     fs::write(assets.join("example.scene.ron"), ron).unwrap();
 
     let mut app = App::new();
-    app.add_plugins(MinimalPlugins).unwrap();
+    app.add_plugins((
+        MinimalPlugins,
+        PosePostProcessPlugin,
+        AnimationRetargetPlugin,
+        AudioPlugin::mock(),
+    ))
+    .unwrap();
     let instance = spawn_scene(&mut app, cooked_source(temp.path()));
     let rig = entity(&app, instance, LEFT);
     let tip = entity(&app, instance, RIGHT);
@@ -1039,7 +1048,7 @@ fn cooked_lod_fixture() -> (App, Entity, Arc<MeshAsset>) {
 fn cooked_unbounded_lod_draws_the_cooked_mesh_in_a_far_view() {
     use nara::{
         ecs::bevy_ecs::system::SystemState,
-        gameplay3d::picking::RayPickQuery3d,
+        picking::RayPickQuery3d,
         render_core::{
             Extent2d, ExtractedView, ExtractedViews, PostProcessMode, PresentedRay3d,
             RenderFrameSourceGeneration, RenderImage2d, RenderImagePacket, ViewportRect,
@@ -1157,11 +1166,11 @@ fn presented_lod_drives_native_world_ui_depth_clicks_and_rtt_picks() {
             model::{AlphaMode, Material3dAsset, Material3dDescriptor},
         },
         ecs::bevy_ecs::{message::Messages, system::SystemState},
-        gameplay3d::picking::RayPickQuery3d,
         input::{
             ButtonTransitionPhase, InputEdge, InputEdgeKind, InputPointerId, InputSeatId,
             InputWindowId,
         },
+        picking::RayPickQuery3d,
         render_core::{
             Extent2d, ExtractedView, ExtractedViews, PostProcessMode, PresentedRay3d,
             RenderFrameBuilder, RenderFrameSourceGeneration, RenderImage2d, RenderImagePacket,

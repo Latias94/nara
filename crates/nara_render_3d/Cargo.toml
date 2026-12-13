@@ -8,7 +8,7 @@ links = "nara_render_3d_shaders"
 
 [dependencies]
 bitflags = { version = "2", optional = true }
-nara_animation = { workspace = true, features = ["runtime"], optional = true }
+nara_animation = { workspace = true, features = ["runtime", "skeletal-3d"], optional = true }
 bytemuck = { workspace = true, optional = true }
 blake3 = { workspace = true, optional = true }
 naga = { workspace = true, optional = true }
@@ -44,7 +44,8 @@ debug-draw = ["nara_render_core?/debug-draw"]
 shader-wesl = ["nara_pbr_shader?/shader-wesl"]
 
 [dev-dependencies]
-nara_gameplay_3d = { workspace = true, features = ["interaction", "physics"] }
+nara_camera_rig = { workspace = true, features = ["physics-3d"] }
+nara_picking = { workspace = true, features = ["physics-3d"] }
 nara_input.workspace = true
 nara_physics3d.workspace = true
 nara_post_process_3d.workspace = true

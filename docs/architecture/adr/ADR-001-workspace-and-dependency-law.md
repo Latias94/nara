@@ -27,10 +27,11 @@ schemas, and spatial propagation. `nara_content` owns localization and typed gam
 `nara::content` and `nara::save`. `nara_render_data` owns GPU- and window-free rendering authoring
 components and schemas strictly one-way above `nara_scene` so 2D/3D/UI renderers and headless Cook
 share exact component identities. The native shell connects the UI-framework-independent
-`nara_editor_core` to those services. `nara_gameplay_3d` owns camera rigs, picking, and pose
-processing with GPU-free camera and presented-mesh data from `nara_render_core`. Its graph is
-free of `nara_render_3d`, `wgpu`, and `winit`. `nara_render_3d` stays independent of input,
-physics, and gameplay middleware.
+`nara_editor_core` to those services. `nara_animation` owns skeletal poses, retargeting, and skin
+bindings and depends inward on scene services. `nara_camera_rig` and `nara_picking` own paired 2D
+and 3D features. They use CPU camera and presentation contracts. `nara_physics3d/ragdoll` owns
+physical skeletons, and `nara_audio/occlusion-3d` samples the committed collision world.
+The 3D renderer's production graph excludes input, Rapier, camera rigs, and picking.
 
 `nara_core::source` owns `AssetId`, source paths, and product references. `nara_reflect` uses
 those values directly and owns native Schema field access independently of `nara_asset`.
@@ -108,7 +109,9 @@ Maintain one active roadmap. Target cold CI under 15 minutes and warm CI under 3
   Across all targets, `nara_reflect` excludes `nara_asset`, `nara_scene` excludes `nara_save` and
   `nara_content`, and all five shipping profiles exclude `tempfile` and `nara_dev_protocol`.
   `headless,physics-2d` excludes `nara_input`, `nara_window`, `nara_render_2d`, `wgpu`, and `winit`.
-  `nara_gameplay_3d` excludes the 3D renderer, WGPU, and Winit across all features and targets.
+  `headless,physics-3d` and `headless,ragdoll,world-3d-sim` preserve the same isolation.
+  Both `nara_camera_rig` and `nara_picking` exclude WGPU, Winit, and `nara_pbr_shader` across
+  all features and targets. `nara_animation` excludes `nara_render_data` in every configuration.
   `nara_render_data` stays free of renderer and native-device crates. Editor core and gizmo stay
   free of native UI frameworks and Dockspace. The script also rejects retired Rust patterns,
   raw `.wgsl` files under `crates/`, machine-local paths in release docs, missing MIT or Apache

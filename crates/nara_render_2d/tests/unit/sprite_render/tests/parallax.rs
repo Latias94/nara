@@ -1,6 +1,5 @@
-use crate::{RayPick2d, camera::ParallaxLayer2d};
+use crate::camera::ParallaxLayer2d;
 use nara_render_core::runtime_integration::ViewEntityTransform2d;
-use nara_render_data::Pickable2d;
 
 use super::*;
 
@@ -45,7 +44,6 @@ fn parallax_views_inherit_nested_offsets_and_reuse_authored_tile_geometry() {
             Sprite::from_color(Vec2::splat(2.0), Color::WHITE).with_y_sort_anchor(Vec2::Y),
             ChildOf(inner_entity),
             local,
-            Pickable2d,
         ))
         .id();
     let mut map = Tilemap::new(Vec2::splat(2.0));
@@ -106,15 +104,6 @@ fn parallax_views_inherit_nested_offsets_and_reuse_authored_tile_geometry() {
                         .abs()
                         < 1e-5
                 );
-                let point = view.world_to_viewport(sprite_center).unwrap();
-                assert_eq!(
-                    RayPick2d::pick_pointer(world, view, point).unwrap().entity,
-                    sprite
-                );
-                assert!(
-                    RayPick2d::pick_pointer(world, view, point + Vec2::new(10.0, 0.0)).is_none()
-                );
-
                 let tile_item = queued
                     .iter()
                     .find(|item| item.view_index == index && item.entity == tilemap)

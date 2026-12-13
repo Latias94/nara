@@ -3,10 +3,11 @@ use std::sync::Mutex;
 
 use nara_render_3d::{
     DirectionalLight, IrradianceProbe3d, Material3d, Material3dOptions, PointLight,
-    ProjectedLightMask, WorldWind3d,
+    ProjectedLightMask,
 };
 use nara_render_core::gpu::PooledTextureDescriptor;
 use nara_render_data::RenderLayers;
+use nara_scene::WorldWind3d;
 
 use super::*;
 

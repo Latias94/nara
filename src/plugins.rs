@@ -3,7 +3,8 @@ use nara_app::{Plugin, PluginGroup, PluginGroupBuilder};
     feature = "debug-hud",
     all(feature = "scene-3d", feature = "scene-cooked"),
     all(feature = "runtime-2d", feature = "scene-cooked"),
-    all(feature = "gameplay-3d", feature = "physics-3d")
+    feature = "ragdoll",
+    feature = "audio-occlusion-3d"
 ))]
 use nara_app::{PluginDefinition, PluginId};
 
@@ -23,7 +24,8 @@ impl PluginGroup for MinimalPlugins {
         let plugins = plugins.add_default::<nara_scene::ScenePlugin>();
         #[cfg(any(
             feature = "runtime-2d",
-            feature = "gameplay-3d",
+            feature = "camera-rig-3d",
+            feature = "picking-3d",
             feature = "world-3d-sim",
             feature = "render-3d",
             feature = "runtime-ui"
@@ -156,7 +158,7 @@ impl PluginGroup for DefaultPlugins {
         #[cfg(all(feature = "scene-3d", feature = "scene-cooked"))]
         let plugins =
             plugins.add_definition(optional_default::<nara_scene::WorldPartitionPlugin>());
-        #[cfg(any(feature = "scene-cooked", feature = "gameplay-3d"))]
+        #[cfg(any(feature = "scene-cooked", feature = "animation-3d"))]
         let plugins = plugins
             .add_default::<nara_animation::AnimationPlugin>()
             .add_default::<nara_animation::TweenPlugin>()
@@ -164,11 +166,13 @@ impl PluginGroup for DefaultPlugins {
         #[cfg(feature = "runtime-2d")]
         let plugins = plugins
             .add_default::<nara_render_2d::Camera2dPlugin>()
-            .add_default::<nara_render_2d::camera::CameraRig2dPlugin>()
             .add_default::<nara_render_2d::animation::SpriteAnimationPlugin>()
             .add_default::<nara_render_2d::mesh2d::Mesh2dPlugin>()
-            .add_default::<nara_render_2d::particles::ParticlePlugin>()
-            .add_default::<nara_render_2d::RayPick2dPlugin>();
+            .add_default::<nara_render_2d::particles::ParticlePlugin>();
+        #[cfg(feature = "camera-rig-2d")]
+        let plugins = plugins.add_default::<nara_camera_rig::CameraRig2dPlugin>();
+        #[cfg(feature = "picking-2d")]
+        let plugins = plugins.add_default::<nara_picking::RayPick2dPlugin>();
         #[cfg(all(feature = "runtime-2d", feature = "scene-cooked"))]
         let plugins = plugins
             .add_default::<nara_render_2d::mesh2d::Mesh2dSourceHydrationPlugin>()
@@ -187,24 +191,24 @@ impl PluginGroup for DefaultPlugins {
             .add_definition(optional_default::<nara_ui::UiDebugHudPlugin>());
         #[cfg(feature = "render-3d")]
         let plugins = plugins.add_group(crate::render3d::Render3dPlugin);
-        #[cfg(feature = "gameplay-3d")]
+        #[cfg(feature = "animation-3d")]
         let plugins = plugins
-            .add_default::<nara_gameplay_3d::PosePostProcessPlugin>()
-            .add_default::<nara_gameplay_3d::AnimationRetargetPlugin>();
-        #[cfg(all(feature = "gameplay-3d", feature = "physics-3d"))]
+            .add_default::<nara_animation::PosePostProcessPlugin>()
+            .add_default::<nara_animation::AnimationRetargetPlugin>();
+        #[cfg(feature = "ragdoll")]
         let plugins =
-            plugins.add_definition(optional_default::<nara_gameplay_3d::Ragdoll3dPlugin>());
-        #[cfg(all(feature = "gameplay-3d", feature = "physics-3d", feature = "audio"))]
+            plugins.add_definition(optional_default::<nara_physics3d::ragdoll::Ragdoll3dPlugin>());
+        #[cfg(feature = "audio-occlusion-3d")]
         let plugins =
-            plugins.add_definition(optional_default::<nara_gameplay_3d::AudioOcclusion3dPlugin>());
+            plugins.add_definition(optional_default::<nara_audio::AudioOcclusion3dPlugin>());
         #[cfg(feature = "world-3d-sim")]
         let plugins = plugins.add_default::<nara_world_3d::World3dSimulationPlugin>();
         #[cfg(feature = "world-3d")]
         let plugins = plugins.add_default::<nara_world_3d::World3dRenderPlugin>();
-        #[cfg(all(feature = "render-3d", feature = "runtime-input"))]
-        let plugins = plugins
-            .add_default::<nara_gameplay_3d::CameraRig3dPlugin>()
-            .add_default::<nara_gameplay_3d::RayPick3dPlugin>();
+        #[cfg(feature = "camera-rig-3d")]
+        let plugins = plugins.add_default::<nara_camera_rig::CameraRig3dPlugin>();
+        #[cfg(feature = "picking-3d")]
+        let plugins = plugins.add_default::<nara_picking::RayPick3dPlugin>();
         #[cfg(feature = "physics-2d")]
         let plugins = {
             let plugins = plugins.add_default::<nara_physics2d::Physics2dPlugin>();
@@ -275,7 +279,8 @@ impl PluginGroup for DefaultPlugins {
     feature = "debug-hud",
     all(feature = "scene-3d", feature = "scene-cooked"),
     all(feature = "runtime-2d", feature = "scene-cooked"),
-    all(feature = "gameplay-3d", feature = "physics-3d")
+    feature = "ragdoll",
+    feature = "audio-occlusion-3d"
 ))]
 fn optional_default<P: Plugin + Default>() -> PluginDefinition {
     let prerequisites: &'static [PluginId] = P::declaration().requires_plugins;

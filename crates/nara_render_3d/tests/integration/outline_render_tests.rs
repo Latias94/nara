@@ -31,8 +31,9 @@ use nara_scene::spatial::{
 };
 use nara_window::{Window, WindowResolution};
 
+use nara_animation::MeshSkin3d;
 use nara_render_3d::{
-    Camera3d, Gpu3dPass, Mesh3d, MeshSkin3d, ModelScene3d, MsaaSamples, Outline3d, Projection3d,
+    Camera3d, Gpu3dPass, Mesh3d, ModelScene3d, MsaaSamples, Outline3d, Projection3d,
     Render3dCorePlugin, RenderLayers, SELECTION_OUTLINE_3D_PASS_ID, SkinnedMesh, Skybox,
     StandardMaterial,
 };

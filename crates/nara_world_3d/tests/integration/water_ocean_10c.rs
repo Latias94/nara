@@ -54,7 +54,7 @@ mod native {
     use nara_render_3d::{
         Camera3d, CameraCut3d, DirectionalLight, Fog3d, FogMode3d, Gpu3dPass,
         GpuParticleSpawnShape3d, Mesh3d, MsaaSamples, Projection3d, Render3dCorePlugin,
-        RenderFeature3d, RenderFeature3dPrepare, StandardMaterial, WorldWind3d, geometry,
+        RenderFeature3d, RenderFeature3dPrepare, StandardMaterial, geometry,
     };
     use nara_render_core::{
         CapturedRenderTime, Extent2d, ExtractedView, ExtractedViews, PostProcessMode,
@@ -65,6 +65,7 @@ mod native {
             readback_rgba8, write_rgba8_png,
         },
     };
+    use nara_scene::WorldWind3d;
     use nara_scene::{
         FloatingOrigin3d, FloatingOriginSettings3d, WorldOriginOffset3d,
         spatial::{GlobalTransform3d, Spatial3dPlugin, SpatialPlugin, Transform3d},

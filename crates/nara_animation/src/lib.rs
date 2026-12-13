@@ -6,11 +6,60 @@ extern crate self as nara_animation;
 mod clip;
 #[cfg(any(feature = "authoring", feature = "cooked"))]
 pub mod graph;
+#[cfg(feature = "skeletal-3d")]
+mod model_instance;
 #[cfg(feature = "runtime")]
 mod player;
+#[cfg(all(feature = "runtime", feature = "skeletal-3d"))]
+pub mod pose;
+#[cfg(feature = "skeletal-3d")]
+mod pose3d;
+#[cfg(all(feature = "runtime", feature = "skeletal-3d"))]
+pub mod retarget;
+#[cfg(feature = "skeletal-3d")]
+pub mod retarget3d;
+#[cfg(feature = "skeletal-3d")]
+mod skin3d;
 #[cfg(feature = "runtime")]
 mod targets;
 pub mod timeline;
+#[cfg(feature = "skeletal-3d")]
+pub use model_instance::ModelInstance3d;
+#[cfg(all(feature = "runtime", feature = "skeletal-3d"))]
+pub use pose::{POSE_POST_PROCESS_PLUGIN_ID, PosePostProcessPlugin, PosePostProcessSet};
+#[cfg(feature = "skeletal-3d")]
+pub use pose3d::{
+    BoneSocket, BoneSocketTarget, FabrikIk3d, IkPole3d, LookAtIk3d, PoseEntity3d, SpringBone3d,
+    SpringCollider3d, TwoBoneIk3d,
+};
+#[cfg(all(feature = "runtime", feature = "skeletal-3d"))]
+pub use retarget::{
+    ANIMATION_RETARGET_PLUGIN_ID, AnimationRetarget3d, AnimationRetargetBindFailed,
+    AnimationRetargetClock, AnimationRetargetError, AnimationRetargetPlugin, AnimationRetargetSet,
+    AnimationRetargetSource, BoundAnimationRetargetMap, SkeletalAnimationClip,
+};
+#[cfg(feature = "skeletal-3d")]
+pub use retarget3d::{
+    AnimationRetargetMap, BoneRetargetRule, HumanoidBone, RetargetRootMotion, RetargetTwist,
+};
+#[cfg(feature = "skeletal-3d")]
+pub use skin3d::{MeshSkin3d, MeshSkinError};
+
+/// The authored skeleton and procedural pose component schemas.
+#[cfg(feature = "skeletal-3d")]
+pub fn builtin_pose_schemas()
+-> Result<Vec<nara_reflect::ComponentSchema>, nara_reflect::ComponentCodecError> {
+    use nara_reflect::Schema;
+    Ok(vec![
+        TwoBoneIk3d::type_schema()?,
+        LookAtIk3d::type_schema()?,
+        BoneSocket::type_schema()?,
+        FabrikIk3d::type_schema()?,
+        SpringBone3d::type_schema()?,
+        SpringCollider3d::type_schema()?,
+        AnimationRetargetMap::type_schema()?,
+    ])
+}
 #[cfg(feature = "runtime")]
 mod tween;
 
@@ -55,6 +104,19 @@ pub mod prelude {
             TimelineCameraCutEvent, TimelineFinished, TimelineLoopMode, TimelinePlaybackState,
             TimelinePlayer, TimelinePlugin, TimelineSignalEvent, TimelineUpdateSet,
         },
+    };
+    #[cfg(all(feature = "runtime", feature = "skeletal-3d"))]
+    pub use crate::{
+        AnimationRetarget3d, AnimationRetargetBindFailed, AnimationRetargetClock,
+        AnimationRetargetError, AnimationRetargetPlugin, AnimationRetargetSet,
+        AnimationRetargetSource, PosePostProcessPlugin, PosePostProcessSet, SkeletalAnimationClip,
+    };
+    #[cfg(feature = "skeletal-3d")]
+    pub use crate::{
+        AnimationRetargetMap, BoneRetargetRule, BoneSocket, BoneSocketTarget, FabrikIk3d,
+        HumanoidBone, IkPole3d, LookAtIk3d, MeshSkin3d, MeshSkinError, ModelInstance3d,
+        PoseEntity3d, RetargetRootMotion, RetargetTwist, SpringBone3d, SpringCollider3d,
+        TwoBoneIk3d,
     };
     #[cfg(any(feature = "authoring", feature = "cooked"))]
     pub use crate::{

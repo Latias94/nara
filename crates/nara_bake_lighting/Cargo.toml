@@ -11,6 +11,7 @@ baozi-importer = ["nara_cook/baozi-importer"]
 
 [target.'cfg(any(target_os = "linux", target_os = "macos", windows))'.dependencies]
 blake3.workspace = true
+nara_animation = { workspace = true, features = ["skeletal-3d"] }
 nara_asset = { workspace = true, features = ["cook"] }
 nara_cook = { workspace = true, features = ["3d"] }
 nara_core.workspace = true

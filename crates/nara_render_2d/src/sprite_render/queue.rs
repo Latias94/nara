@@ -309,7 +309,7 @@ impl super::types::CanvasQueueOrder {
             self.first
                 .entry((view, entity))
                 .and_modify(|first| {
-                    if order.cmp(first).is_lt() {
+                    if order.compare(first).is_lt() {
                         *first = order;
                     }
                 })
@@ -620,7 +620,7 @@ pub fn build_sprite_batches(items: &[QueuedSpriteItem]) -> Vec<SpriteBatch> {
 pub fn compare_queued_sprite_items(left: &QueuedSpriteItem, right: &QueuedSpriteItem) -> Ordering {
     (left.view_order, left.view_index)
         .cmp(&(right.view_order, right.view_index))
-        .then_with(|| painter_order(left).cmp(&painter_order(right)))
+        .then_with(|| painter_order(left).compare(&painter_order(right)))
         .then_with(|| left.source_order.cmp(&right.source_order))
 }
 
