@@ -227,7 +227,29 @@ fn postcard_round_trips_single_multi_and_mixed_frame_logs() {
         log.validate().unwrap();
         let mut storage = [0; 4096];
         let encoded = postcard::to_slice(&log, &mut storage).unwrap();
-        let (decoded, trailing) = postcard::take_from_bytes::<ReplayLog>(encoded).unwrap();
+        let ticks: Vec<_> = log
+            .ticks()
+            .iter()
+            .map(|tick| {
+                (
+                    tick.tick,
+                    tick.delta,
+                    tick.digest,
+                    &tick.sample,
+                    (
+                        tick.actions.held(),
+                        tick.actions.edges(),
+                        tick.actions.progress(),
+                    ),
+                    tick.same_frame_continuation,
+                    &tick.preceding_empty_frames,
+                )
+            })
+            .collect();
+        let mut fixture = [0; 4096];
+        let fixture = postcard::to_slice(&(ticks, log.metadata()), &mut fixture).unwrap();
+        assert_eq!(encoded, fixture);
+        let (decoded, trailing) = postcard::take_from_bytes::<ReplayLog>(fixture).unwrap();
         assert_eq!(decoded, log);
         assert!(trailing.is_empty());
     }
@@ -570,6 +592,7 @@ fn replay_rejects_duplicate_held_keys_without_replacing_the_current_session() {
             same_frame_continuation: false,
             preceding_empty_frames: Vec::new(),
             actions: RecordedActions {
+                continuous: None,
                 progress: Vec::new(),
                 held: vec![
                     key.clone(),
@@ -625,6 +648,7 @@ fn replay_rejects_a_tick_with_more_than_the_edge_limit() {
             same_frame_continuation: false,
             preceding_empty_frames: Vec::new(),
             actions: RecordedActions {
+                continuous: None,
                 progress: Vec::new(),
                 held: Vec::new(),
                 edges: vec![edge; ReplayLog::MAX_EDGES_PER_TICK + 1],

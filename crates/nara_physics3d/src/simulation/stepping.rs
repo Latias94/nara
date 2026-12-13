@@ -9,7 +9,7 @@ use bevy_ecs::{
 };
 use nara_app::{FixedTime, SpatialDiscontinuity};
 use nara_physics::PhysicsInterpolationSettings;
-use nara_scene::spatial::Transform3d;
+use nara_scene::{EntityOrderKey, spatial::Transform3d};
 use rapier3d::prelude::RigidBodyType;
 
 use crate::{
@@ -26,6 +26,7 @@ use super::{
     dirty::DirtyBodies,
     events::RapierEvents,
     hierarchy::SpatialAncestors,
+    registration_order,
 };
 
 pub(crate) fn step_physics(
@@ -120,6 +121,7 @@ pub(crate) fn step_physics(
             }
         }
     }
+    physics.reconcile_ecs = false;
     let entries = &physics.bodies;
     physics
         .joints
@@ -180,7 +182,12 @@ pub(crate) fn write_back_dynamic_state(
     }));
     writeback.extend(awake.iter().copied());
     writeback.extend(velocity_kinematics.iter().copied());
-    writeback.sort_unstable_by_key(|entity| (entity.index_u32(), entity.to_bits()));
+    writeback.sort_unstable_by_key(|&entity| {
+        let order = bodies
+            .get(&entity)
+            .map_or(EntityOrderKey::Runtime(entity), |entry| entry.order);
+        registration_order(order)
+    });
     writeback.dedup();
     #[cfg(test)]
     let mut written = 0;

@@ -8,6 +8,7 @@ use nara_scene::spatial::Transform3d;
 use super::PhysicsWorld3d;
 use crate::{PhysicsPose3d, Teleport3d, normalize_rotation};
 
+#[derive(Clone)]
 pub(super) struct PreviousPhysicsPose3d {
     previous: PhysicsPose3d,
     pub(super) current: PhysicsPose3d,

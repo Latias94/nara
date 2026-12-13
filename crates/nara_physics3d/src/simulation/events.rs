@@ -62,7 +62,7 @@ impl ContactGeometry {
 }
 
 impl PhysicsWorld3d {
-    /// Returns active solid contacts and sensor overlaps in entity order.
+    /// Returns active solid contacts and sensor overlaps in identity order.
     pub fn contacts_with(&self, entity: Entity) -> Vec<ContactPair<Vec3>> {
         let Some(collider) = self
             .bodies
@@ -91,7 +91,13 @@ impl PhysicsWorld3d {
                 self.contact_pair(first, second, true, geometry)
             });
         let mut contacts: Vec<_> = solids.chain(sensors).collect();
-        contacts.sort_unstable_by_key(|pair| (pair.a, pair.b, pair.is_sensor));
+        contacts.sort_unstable_by_key(|pair| {
+            (
+                self.entity_order(pair.a),
+                self.entity_order(pair.b),
+                pair.is_sensor,
+            )
+        });
         contacts
     }
 
@@ -103,11 +109,12 @@ impl PhysicsWorld3d {
         geometry: ContactGeometry,
     ) -> Option<ContactPair<Vec3>> {
         let (a, b) = (self.collider_entity(first)?, self.collider_entity(second)?);
+        let forward = self.entity_order(a) <= self.entity_order(b);
         Some(ContactPair {
-            a: a.min(b),
-            b: a.max(b),
+            a: if forward { a } else { b },
+            b: if forward { b } else { a },
             point: geometry.point,
-            normal: if a <= b {
+            normal: if forward {
                 geometry.normal
             } else {
                 -geometry.normal
@@ -197,7 +204,7 @@ impl RapierEvents {
                 continue;
             };
             let (a, b) = (pair.a, pair.b);
-            let key = (a, b, is_sensor);
+            let key = (a.min(b), a.max(b), is_sensor);
             let started = event.started();
             if started {
                 physics.active_contacts.insert(key, pair);
@@ -221,24 +228,30 @@ impl RapierEvents {
         self.contacts.append(&mut physics.pending_rebase_contacts);
         self.collect_contacts(physics);
         // CCD may emit several transitions for a pair in one tick. Keep their temporal order.
-        self.contacts.sort_by_key(|(pair, _)| (pair.a, pair.b));
+        self.contacts
+            .sort_by_key(|(pair, _)| (physics.entity_order(pair.a), physics.entity_order(pair.b)));
         messages.write_contacts(self.contacts.drain(..));
 
         self.forces
             .extend(self.contact_force_recv.try_iter().filter_map(|force| {
                 let a = physics.collider_entity(force.collider1)?;
                 let b = physics.collider_entity(force.collider2)?;
-                let sign = if a <= b { 1.0 } else { -1.0 };
+                let (a, b, sign) = if physics.entity_order(a) <= physics.entity_order(b) {
+                    (a, b, 1.0)
+                } else {
+                    (b, a, -1.0)
+                };
                 Some(ContactForceEvent3d {
-                    a: a.min(b),
-                    b: a.max(b),
+                    a,
+                    b,
                     total_force: scene_vector(force.total_force) * sign,
                     total_force_magnitude: force.total_force_magnitude,
                     max_force_direction: scene_vector(force.max_force_direction) * sign,
                     max_force_magnitude: force.max_force_magnitude,
                 })
             }));
-        self.forces.sort_by_key(|event| (event.a, event.b));
+        self.forces
+            .sort_by_key(|event| (physics.entity_order(event.a), physics.entity_order(event.b)));
         messages.forces.write_batch(self.forces.drain(..));
     }
 }

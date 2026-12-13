@@ -9,6 +9,7 @@ use nara_scene::spatial::Transform2d;
 use super::PhysicsWorld2d;
 use crate::{PhysicsPose2d, Teleport2d};
 
+#[derive(Clone)]
 pub(super) struct PreviousPhysicsPose2d {
     previous: PhysicsPose2d,
     pub(super) current: PhysicsPose2d,

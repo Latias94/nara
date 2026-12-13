@@ -19,6 +19,8 @@ use crate::{
 };
 
 mod areas;
+mod checkpoint;
+pub use checkpoint::PhysicsCheckpoint3d;
 mod bodies;
 mod dirty;
 mod events;
@@ -37,6 +39,15 @@ use interpolation::PreviousPhysicsPose3d;
 pub(crate) use interpolation::{interpolate_physics_transforms, restore_physics_transforms};
 pub(crate) use origin::rebase_physics;
 pub(super) use stepping::{step_physics, write_back_dynamic_state};
+
+// Keep the solver's runtime fallback in ECS index order, including slot reuse.
+pub(super) fn registration_order(key: EntityOrderKey) -> (Option<u32>, EntityOrderKey) {
+    let index = match key {
+        EntityOrderKey::Authored(_) => None,
+        EntityOrderKey::Runtime(entity) => Some(entity.index_u32()),
+    };
+    (index, key)
+}
 
 /// The latest committed fixed-step physics state.
 ///
@@ -57,6 +68,7 @@ pub struct PhysicsWorld3d {
     errors: EntityHashMap<PhysicsError3d>,
     joints: JointState,
     initialized: bool,
+    reconcile_ecs: bool,
     awake: Vec<Entity>,
     velocity_kinematics: EntityHashSet,
     writeback: Vec<Entity>,
@@ -237,7 +249,9 @@ impl PhysicsWorld3d {
     }
 
     pub(super) fn entity_order(&self, entity: Entity) -> EntityOrderKey {
-        self.bodies[&entity].order
+        self.bodies
+            .get(&entity)
+            .map_or(EntityOrderKey::Runtime(entity), |entry| entry.order)
     }
 
     pub(super) fn body_handle(&self, entity: Entity) -> Option<RigidBodyHandle> {
@@ -258,6 +272,7 @@ impl PhysicsWorld3d {
     }
 }
 
+#[derive(Clone)]
 struct BodyEntry {
     handle: RigidBodyHandle,
     collider: Option<BodyCollider>,
@@ -272,14 +287,17 @@ struct BodyEntry {
     sleeping: Option<Sleeping3d>,
 }
 
+#[derive(Clone)]
 struct BodyCollider {
     spec: ColliderSpec,
     handle: ColliderHandle,
     mesh_residual: Option<Mat3>,
+    mesh_source: Option<nara_scene::components::MeshCollider3d>,
     base_offset: Pose,
     mass: Option<MassProperties3d>,
 }
 
+#[derive(Clone)]
 enum ColliderSpec {
     Primitive(Collider3d),
     Compound(CompoundCollider3d),

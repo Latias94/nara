@@ -326,7 +326,7 @@ impl PhysicsWorld3d {
             .then_with(|| self.entity_order(a).cmp(&self.entity_order(b)))
     }
 
-    /// Returns the colliders intersecting a shape, in entity order.
+    /// Returns the colliders intersecting a shape, in identity order.
     pub fn overlap_shape(
         &self,
         shape: &Collider3d,
@@ -342,7 +342,7 @@ impl PhysicsWorld3d {
                 .filter_map(|(handle, _)| self.collider_entity(handle))
                 .collect()
         });
-        entities.sort_unstable();
+        entities.sort_unstable_by_key(|&entity| self.entity_order(entity));
         Ok(entities)
     }
 

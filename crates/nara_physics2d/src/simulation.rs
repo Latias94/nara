@@ -40,9 +40,14 @@ use crate::{
 };
 
 mod areas;
+mod checkpoint;
+pub use checkpoint::PhysicsCheckpoint2d;
 mod events;
+mod stepping;
+pub(crate) use stepping::{step_physics, write_back_dynamic_state};
 
 use areas::{AreaInputs, AreaState};
+use stepping::registration_order;
 mod interpolation;
 
 use crate::events::PhysicsMessages2d;
@@ -97,6 +102,15 @@ pub(super) fn configure_world(
     mut physics: ResMut<PhysicsWorld2d>,
     mut watch: Local<WorldConfigWatch>,
 ) {
+    let same_world = std::ptr::eq(watch.world.as_ptr(), Arc::as_ptr(&physics.identity));
+    if physics.configured {
+        watch.active = Some(Physics2dConfig {
+            pixels_per_meter: physics.pixels_per_meter(),
+        });
+    } else if same_world {
+        // A checkpoint before the first step can select a different initial scale on replay.
+        watch.active = None;
+    }
     let running = watch.active.is_some();
     let active = *watch.active.get_or_insert(*config);
     if active != *config && !watch.warned_scale {
@@ -106,8 +120,8 @@ pub(super) fn configure_world(
             "Ignored a 2D physics scale change after simulation started",
         );
     }
-    if !std::ptr::eq(watch.world.as_ptr(), Arc::as_ptr(&physics.identity)) {
-        if running && !watch.warned_replacement {
+    if !physics.configured || !same_world {
+        if running && !same_world && !watch.warned_replacement {
             watch.warned_replacement = true;
             warn_config(
                 "physics2d.world-replaced",
@@ -115,6 +129,7 @@ pub(super) fn configure_world(
             );
         }
         watch.world = Arc::downgrade(&physics.identity);
+        physics.configured = true;
         physics.native.integration_parameters.length_unit = active.pixels_per_meter();
         if !physics.custom_gravity {
             physics.native.gravity =
@@ -140,6 +155,7 @@ fn warn_config(code: &str, message: &str) {
 pub struct PhysicsWorld2d {
     pub(super) native: PhysicsWorld,
     identity: Arc<()>,
+    configured: bool,
     custom_gravity: bool,
     areas: AreaState,
     pub(super) one_way: OneWayState,
@@ -278,7 +294,9 @@ impl PhysicsWorld2d {
     }
 
     pub(super) fn entity_order(&self, entity: Entity) -> EntityOrderKey {
-        self.bodies[&entity].order
+        self.bodies
+            .get(&entity)
+            .map_or(EntityOrderKey::Runtime(entity), |entry| entry.order)
     }
 
     pub(super) fn body_handle(&self, entity: Entity) -> Option<RigidBodyHandle> {
@@ -495,33 +513,38 @@ impl PhysicsWorld2d {
 
     fn synchronize_joints(
         &mut self,
-        joints: &Query<(Entity, &Joint2d)>,
+        joints: &Query<(Entity, &Joint2d, Option<&EntityIdentity>)>,
         ordered: &mut Vec<Entity>,
     ) {
         self.joint_errors.clear();
         ordered.extend(self.joints.keys().filter(|&&owner| !joints.contains(owner)));
-        ordered.sort_unstable_by_key(entity_order);
+        ordered.sort_unstable_by_key(|owner| registration_order(self.joints[owner].order));
         for owner in ordered.drain(..) {
             if let Some(entry) = self.joints.remove(&owner) {
                 entry.retire(&mut self.native);
             }
         }
 
-        ordered.extend(joints.iter().map(|(owner, _)| owner));
-        ordered.sort_unstable_by_key(entity_order);
+        ordered.extend(joints.iter().map(|(owner, _, _)| owner));
+        let order =
+            |owner| EntityOrderKey::new(owner, joints.get(owner).ok().and_then(|(_, _, id)| id));
+        ordered.sort_unstable_by_key(|&owner| registration_order(order(owner)));
         for owner in ordered.drain(..) {
-            let Ok((_, &joint)) = joints.get(owner) else {
+            let Ok((_, &joint, identity)) = joints.get(owner) else {
                 continue;
             };
-            if self.joints.get(&owner).is_some_and(|entry| {
-                entry.spec == joint && self.native.impulse_joints.contains(entry.handle)
-            }) {
+            let order = EntityOrderKey::new(owner, identity);
+            if let Some(entry) = self.joints.get_mut(&owner)
+                && entry.spec == joint
+                && self.native.impulse_joints.contains(entry.handle)
+            {
+                entry.order = order;
                 continue;
             }
             if let Some(entry) = self.joints.remove(&owner) {
                 entry.retire(&mut self.native);
             }
-            match self.insert_joint(joint) {
+            match self.insert_joint(joint, order) {
                 Ok(entry) => {
                     self.joints.insert(owner, entry);
                 }
@@ -532,7 +555,11 @@ impl PhysicsWorld2d {
         }
     }
 
-    fn insert_joint(&mut self, joint: Joint2d) -> Result<JointEntry, PhysicsError2d> {
+    fn insert_joint(
+        &mut self,
+        joint: Joint2d,
+        order: EntityOrderKey,
+    ) -> Result<JointEntry, PhysicsError2d> {
         if joint.first == joint.second {
             return Err(PhysicsError2d::JointSameBody);
         }
@@ -551,6 +578,7 @@ impl PhysicsWorld2d {
         Ok(JointEntry {
             spec: joint,
             handle,
+            order,
         })
     }
 
@@ -571,7 +599,9 @@ impl PhysicsWorld2d {
     }
 }
 
+#[derive(Clone)]
 struct JointEntry {
+    order: EntityOrderKey,
     spec: Joint2d,
     handle: ImpulseJointHandle,
 }
@@ -608,6 +638,7 @@ fn refresh_contacts(collider: &mut rapier2d::prelude::Collider) {
     collider.set_collision_groups(groups);
 }
 
+#[derive(Clone)]
 struct BodyEntry {
     handle: RigidBodyHandle,
     collider: Option<BodyCollider>,
@@ -624,12 +655,14 @@ impl BodyEntry {
     }
 }
 
+#[derive(Clone)]
 struct BodyCollider {
     spec: ColliderSpec,
     handle: ColliderHandle,
     mass: Option<MassProperties2d>,
 }
 
+#[derive(Clone)]
 enum ColliderSpec {
     Primitive(Collider2d),
     Extended(ColliderShape2d),
@@ -737,10 +770,6 @@ type BodyFilter = Or<(
     With<CompoundCollider2d>,
 )>;
 
-fn entity_order(entity: &Entity) -> (u32, u64) {
-    (entity.index_u32(), entity.to_bits())
-}
-
 pub(super) fn warn_rejection(entity: Entity, kind: &str, error: PhysicsError2d) {
     emit_diagnostic_to_tracing(&Diagnostic {
         severity: DiagnosticSeverity::Warning,
@@ -757,161 +786,6 @@ impl RejectionWarnings {
     pub(super) fn report(&mut self, entity: Entity, kind: &str, error: PhysicsError2d) {
         if self.0.insert(entity) {
             warn_rejection(entity, kind, error);
-        }
-    }
-}
-
-pub(super) fn step_physics(
-    (time, settings): (Res<FixedTime>, Res<PhysicsInterpolationSettings>),
-    mut physics: ResMut<PhysicsWorld2d>,
-    (bodies, area_inputs, mut drop_throughs): (
-        Query<BodyInput, BodyFilter>,
-        AreaInputs,
-        Query<(Entity, &mut OneWayPassThrough2d)>,
-    ),
-    joints: Query<(Entity, &Joint2d)>,
-    mut messages: PhysicsMessages2d<'_>,
-    mut commands: Commands,
-    (mut events, mut ordered, mut warnings, entities): (
-        Local<RapierEvents>,
-        Local<Vec<Entity>>,
-        Local<RejectionWarnings>,
-        &Entities,
-    ),
-) {
-    let physics = &mut *physics;
-    physics.errors.clear();
-    ordered.extend(
-        physics
-            .bodies
-            .keys()
-            .filter(|&&entity| !bodies.contains(entity)),
-    );
-    ordered.sort_unstable_by_key(entity_order);
-    for entity in ordered.drain(..) {
-        physics.retire_body(entity);
-    }
-    ordered.extend(bodies.iter().map(|input| input.entity));
-    ordered.sort_unstable_by_key(entity_order);
-    for entity in ordered.drain(..) {
-        let Ok(input) = bodies.get(entity) else {
-            continue;
-        };
-        let teleport = input.teleport;
-        match physics.synchronize(input, settings.default_mode) {
-            Ok(consumed) => {
-                if teleport {
-                    commands.entity(entity).remove::<Teleport2d>();
-                }
-                if consumed.center {
-                    commands.entity(entity).insert(ExternalImpulse2d::default());
-                }
-                if consumed.at_point {
-                    commands
-                        .entity(entity)
-                        .insert(ExternalImpulseAtPoint2d::default());
-                }
-            }
-            Err(error) => {
-                physics.retire_body(entity);
-                physics.errors.insert(entity, error);
-            }
-        }
-    }
-
-    physics.synchronize_joints(&joints, &mut ordered);
-    let dt = time.delta().as_secs_f32();
-    let passes: BTreeMap<_, _> = drop_throughs
-        .iter()
-        .filter(|(_, pass)| pass.requested())
-        .collect();
-    if physics.one_way.has_surfaces() {
-        for &entity in passes.keys() {
-            if let Some(handle) = physics.body_handle(entity) {
-                let body = &mut physics.native.bodies[handle];
-                if body.is_dynamic() && body.is_sleeping() {
-                    body.wake_up(true);
-                }
-            }
-        }
-    }
-    let areas = physics.active_areas(&area_inputs);
-    physics.apply_areas(&areas, &mut messages.areas);
-    physics.step_native(dt, &passes, events.handler());
-    physics.areas.restore_authored(&mut physics.native);
-    if !areas.is_empty() {
-        physics.finish_areas(&areas, &mut messages.areas);
-    }
-    let passages = physics.one_way.finish_step(&physics.native, entities);
-    for (entity, mut pass) in &mut drop_throughs {
-        if !pass.remaining_seconds.is_finite() {
-            physics
-                .errors
-                .entry(entity)
-                .or_insert(PhysicsError2d::InvalidOneWayPassThrough);
-            pass.remaining_seconds = 0.0;
-        }
-        let remaining = (pass.remaining_seconds - dt).max(0.0);
-        if pass.remaining_seconds != remaining {
-            pass.remaining_seconds = remaining;
-        }
-        if pass
-            .ignored_platforms
-            .iter()
-            .any(|&platform| passages.ended(entity, platform))
-        {
-            pass.ignored_platforms
-                .retain(|&platform| !passages.ended(entity, platform));
-        }
-    }
-    warnings
-        .0
-        .retain(|entity| physics.body_error(*entity).is_some());
-    for (&entity, &error) in &physics.errors {
-        warnings.report(entity, "body input", error);
-    }
-    for (&entity, &error) in &physics.areas.errors {
-        if !physics.errors.contains_key(&entity) {
-            warnings.report(entity, "area input", error);
-        }
-    }
-    events.publish(physics, &mut messages);
-    physics.forget_removed_colliders();
-}
-
-pub(super) fn write_back_dynamic_state(
-    time: Res<FixedTime>,
-    mut physics: ResMut<PhysicsWorld2d>,
-    mut state: Query<(&mut Transform2d, Option<&mut Velocity2d>), With<RigidBody2d>>,
-) {
-    let physics = &mut *physics;
-    physics.moving_bodies.clear();
-    for (&entity, entry) in &mut physics.bodies {
-        let body = &physics.native.bodies[entry.handle];
-        if !body.is_fixed()
-            && let Ok((mut transform, velocity)) = state.get_mut(entity)
-        {
-            let local = PhysicsPose2d::from_transform(&transform);
-            let pose = if body.body_type() != RigidBodyType::KinematicPositionBased {
-                let pose = PhysicsPose2d::from_native(body.position());
-                if local != pose {
-                    pose.write_transform(&mut transform);
-                }
-                if body.is_dynamic()
-                    && let Some(mut velocity) = velocity
-                {
-                    let result = Velocity2d::from_native(body);
-                    if *velocity != result {
-                        *velocity = result;
-                    }
-                }
-                pose
-            } else {
-                local
-            };
-            if entry.pose.commit(pose, time.tick()) {
-                physics.moving_bodies.push(entity);
-            }
         }
     }
 }

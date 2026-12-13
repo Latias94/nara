@@ -8,7 +8,10 @@ use bevy_ecs::{
 };
 use nara_app::FixedTime;
 use nara_core::Vec3;
-use nara_scene::spatial::{ChildOf, Transform3d};
+use nara_scene::{
+    EntityIdentity, EntityOrderKey,
+    spatial::{ChildOf, Transform3d},
+};
 
 use crate::{
     CharacterConfig3d, CharacterController3d, CharacterMovement3d, Collider3d, ColliderOffset3d,
@@ -101,16 +104,20 @@ pub(super) struct DerivedController {
 pub(super) fn drive_characters(
     time: Res<FixedTime>,
     mut physics: ResMut<PhysicsWorld3d>,
-    entities: Query<Entity, bevy_ecs::query::With<CharacterMotor3d>>,
+    entities: Query<(Entity, Option<&EntityIdentity>), bevy_ecs::query::With<CharacterMotor3d>>,
     mut characters: Query<MotorInput>,
     owners: Query<&PhysicsBodyOwner3d>,
-    mut ordered: Local<Vec<Entity>>,
+    mut ordered: Local<Vec<(EntityOrderKey, Entity)>>,
     mut derived: Local<EntityHashMap<DerivedController>>,
 ) {
     derived.retain(|&entity, _| entities.contains(entity));
-    ordered.extend(entities.iter());
+    ordered.extend(
+        entities
+            .iter()
+            .map(|(entity, identity)| (EntityOrderKey::new(entity, identity), entity)),
+    );
     ordered.sort_unstable();
-    for entity in ordered.drain(..) {
+    for (_, entity) in ordered.drain(..) {
         let Ok(mut input) = characters.get_mut(entity) else {
             continue;
         };

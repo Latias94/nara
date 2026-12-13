@@ -1,0 +1,256 @@
+use std::{
+    collections::{BTreeMap, BTreeSet, VecDeque},
+    num::NonZeroUsize,
+    sync::Arc,
+};
+
+use crate::{
+    NetComponentId, NetDecodeLimits, NetEntityId, NetError, NetGeneration, NetHandshake,
+    NetMessage, NetPacket, NetSessionId, NetTick,
+    codec::{check_message, check_packet_size, decode_packet},
+    protocol::cap,
+};
+
+use super::{
+    NetDelta, NetEntityKey, NetEntitySnapshot, ReplicationRegistry,
+    snapshot::{Replica, ReplicaState},
+};
+
+pub struct ClientReplicator {
+    pub(super) registry: Arc<ReplicationRegistry>,
+    pub(super) limits: NetDecodeLimits,
+    handshake: NetHandshake,
+    ready: bool,
+    history: VecDeque<(NetTick, ReplicaState)>,
+    history_size: NonZeroUsize,
+    generations: BTreeMap<NetEntityId, NetGeneration>,
+}
+
+pub(super) struct PreparedReplica {
+    tick: NetTick,
+    pub(super) state: ReplicaState,
+    generations: BTreeMap<NetEntityId, NetGeneration>,
+}
+
+impl ClientReplicator {
+    pub fn new(
+        session: NetSessionId,
+        registry: Arc<ReplicationRegistry>,
+        limits: NetDecodeLimits,
+        history_size: NonZeroUsize,
+    ) -> Self {
+        Self {
+            handshake: registry.handshake(session),
+            registry,
+            limits,
+            ready: false,
+            history: VecDeque::new(),
+            history_size,
+            generations: BTreeMap::new(),
+        }
+    }
+
+    pub const fn handshake(&self) -> NetHandshake {
+        self.handshake
+    }
+
+    pub fn accept_handshake(&mut self, peer: &NetHandshake) -> Result<(), NetError> {
+        self.handshake.verify(peer)?;
+        self.ready = true;
+        Ok(())
+    }
+
+    pub fn server_tick(&self) -> Option<NetTick> {
+        self.history.back().map(|(tick, _)| *tick)
+    }
+
+    pub fn entity(&self, id: NetEntityId) -> Option<NetEntitySnapshot> {
+        self.current()?.get(&id).map(|entry| entry.row(id))
+    }
+
+    pub(super) fn current(&self) -> Option<&ReplicaState> {
+        self.history.back().map(|(_, state)| state)
+    }
+
+    /// Applies a validated snapshot or delta and returns the acknowledgement to send back.
+    pub fn receive(&mut self, bytes: &[u8]) -> Result<NetPacket, NetError> {
+        let packet = decode_packet(bytes, &self.limits)?;
+        self.apply(&packet)
+    }
+
+    pub fn apply(&mut self, packet: &NetPacket) -> Result<NetPacket, NetError> {
+        let staged = self.prepare(packet)?;
+        Ok(self.commit(staged))
+    }
+
+    pub(super) fn prepare(&self, packet: &NetPacket) -> Result<PreparedReplica, NetError> {
+        if !self.ready {
+            return Err(NetError::HandshakeRequired);
+        }
+        self.handshake.check_session(packet.session_id)?;
+        check_message(packet, &self.limits)?;
+        check_packet_size(packet, &self.limits)?;
+        let tick = match &packet.message {
+            NetMessage::Snapshot(snapshot) => snapshot.server_tick,
+            NetMessage::Delta(delta) => delta.server_tick,
+            _ => {
+                return Err(NetError::Malformed(
+                    "expected a replication snapshot or delta",
+                ));
+            }
+        };
+        if let Some(current) = self.server_tick().filter(|current| tick <= *current) {
+            return Err(NetError::StalePacket {
+                received: tick,
+                current,
+            });
+        }
+        let state = match &packet.message {
+            NetMessage::Snapshot(snapshot) => {
+                build_state(snapshot.entities.iter(), &self.registry, &self.limits)?
+            }
+            NetMessage::Delta(delta) => {
+                let (_, base) = self
+                    .history
+                    .iter()
+                    .find(|(tick, _)| *tick == delta.baseline_tick)
+                    .ok_or(NetError::MissingBaseline(delta.baseline_tick))?;
+                self.expand_delta(base, delta)?
+            }
+            _ => unreachable!(),
+        };
+        let generations = checked_generations(&self.generations, &state, &self.limits)?;
+        Ok(PreparedReplica {
+            tick,
+            state,
+            generations,
+        })
+    }
+
+    pub(super) fn commit(&mut self, staged: PreparedReplica) -> NetPacket {
+        self.generations = staged.generations;
+        self.history.push_back((staged.tick, staged.state));
+        if self.history.len() > self.history_size.get() {
+            self.history.pop_front();
+        }
+        NetPacket {
+            session_id: self.handshake.session_id,
+            message: NetMessage::Ack(staged.tick),
+        }
+    }
+
+    fn expand_delta(
+        &self,
+        base: &ReplicaState,
+        delta: &NetDelta,
+    ) -> Result<ReplicaState, NetError> {
+        let mut state = base.clone();
+        for &key in &delta.despawns {
+            get_row(&mut state, key)?;
+            state.remove(&key.id);
+        }
+        let spawns = build_state(delta.spawns.iter(), &self.registry, &self.limits)?;
+        for (&id, spawn) in &spawns {
+            if state.contains_key(&id) {
+                return Err(NetError::InvalidEntity { id });
+            }
+            if base
+                .get(&id)
+                .is_some_and(|old| spawn.generation <= old.generation)
+            {
+                return Err(spawn.key(id).generation_error());
+            }
+        }
+        let updates = build_state(delta.updates.iter(), &self.registry, &self.limits)?;
+        let mut removed = BTreeSet::new();
+        for removal in &delta.removals {
+            let id = removal.entity.id;
+            let component = removal.component_id;
+            self.registry.entry(component)?;
+            if !removed.insert((id, component))
+                || updates
+                    .get(&id)
+                    .is_some_and(|row| row.components.contains_key(&component))
+            {
+                return Err(NetError::DuplicateComponent(component));
+            }
+            let row = get_row(&mut state, removal.entity)?;
+            if row.components.remove(&component).is_none() {
+                return Err(NetError::Malformed(
+                    "component removal targets an absent component",
+                ));
+            }
+        }
+        for (id, update) in updates {
+            let row = get_row(&mut state, update.key(id))?;
+            row.components.extend(update.components);
+            cap(
+                "components per resulting entity",
+                row.components.len(),
+                self.limits.max_components_per_entity,
+            )?;
+        }
+        state.extend(spawns);
+        cap("resulting entities", state.len(), self.limits.max_entities)?;
+        Ok(state)
+    }
+}
+
+fn get_row(state: &mut ReplicaState, key: NetEntityKey) -> Result<&mut Replica, NetError> {
+    let row = state
+        .get_mut(&key.id)
+        .ok_or(NetError::InvalidEntity { id: key.id })?;
+    if row.generation != key.generation {
+        return Err(key.generation_error());
+    }
+    Ok(row)
+}
+
+pub(super) fn build_state<'a>(
+    rows: impl IntoIterator<Item = &'a NetEntitySnapshot>,
+    registry: &ReplicationRegistry,
+    limits: &NetDecodeLimits,
+) -> Result<ReplicaState, NetError> {
+    let mut state = BTreeMap::new();
+    for row in rows {
+        row.check_limits(limits)?;
+        if state.contains_key(&row.entity.id) {
+            return Err(NetError::InvalidEntity { id: row.entity.id });
+        }
+        let mut components = BTreeMap::<NetComponentId, Vec<u8>>::new();
+        for payload in &row.components {
+            let bytes = registry.canonical_bytes(payload, limits)?;
+            if components.insert(payload.component_id, bytes).is_some() {
+                return Err(NetError::DuplicateComponent(payload.component_id));
+            }
+        }
+        state.insert(
+            row.entity.id,
+            Replica {
+                generation: row.entity.generation,
+                components,
+            },
+        );
+        cap("visible entities", state.len(), limits.max_entities)?;
+    }
+    Ok(state)
+}
+
+pub(super) fn checked_generations(
+    known: &BTreeMap<NetEntityId, NetGeneration>,
+    state: &ReplicaState,
+    limits: &NetDecodeLimits,
+) -> Result<BTreeMap<NetEntityId, NetGeneration>, NetError> {
+    let mut next = known.clone();
+    for (&id, row) in state {
+        if next
+            .get(&id)
+            .is_some_and(|&previous| row.generation < previous)
+        {
+            return Err(row.key(id).generation_error());
+        }
+        next.insert(id, row.generation);
+        cap("session entity IDs", next.len(), limits.max_known_entities)?;
+    }
+    Ok(next)
+}

@@ -4,7 +4,7 @@ use nara_app::{
 };
 use nara_ecs::{IntoScheduleConfigs, Res, ResMut, World, error::BevyError};
 
-use crate::{ActionBuffer, ActionState, INPUT_PLUGIN_ID};
+use crate::{ActionBuffer, ActionState, FixedInputOverride, INPUT_PLUGIN_ID};
 
 use super::{
     FixedActionState, FixedInputReplay, FixedInputReplayPlugin, Mode, RecordedActions,
@@ -157,7 +157,7 @@ impl FixedInputReplay {
         if let Err(error) = entry.check_clock(tick, time.delta()) {
             return Err(self.fail(error));
         }
-        input.0.load_recorded(&entry.actions);
+        input.restore(&entry.actions);
         Ok(())
     }
 }
@@ -223,6 +223,12 @@ fn verify(world: &mut World) -> Result<(), BevyError> {
     };
     let time = *world.resource::<FixedTime>();
     let tick = time.tick();
+    if world
+        .get_resource::<FixedInputOverride>()
+        .is_some_and(|source| source.tick() == tick)
+    {
+        return Ok(());
+    }
     let actual = observe(world).map_err(|source| ReplayError::InvalidSample { tick, source });
     world.resource_scope(|world, mut replay: nara_ecs::Mut<FixedInputReplay>| {
         let actual = actual.map_err(|error| replay.fail(error))?;
@@ -237,7 +243,7 @@ fn verify(world: &mut World) -> Result<(), BevyError> {
             Mode::Recording {
                 log, empty_frames, ..
             } => {
-                let actions = world.resource::<FixedActionState>().0.recorded();
+                let actions = world.resource::<FixedActionState>().recorded();
                 log.push_tick_in_frame(
                     tick,
                     time.delta(),
