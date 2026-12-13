@@ -2,7 +2,7 @@
 
 use std::{cmp::Ordering, collections::BTreeMap, ops::BitOr, sync::LazyLock};
 
-use nara_asset::{AssetProductRef, BlendMode, model::MeshTopology};
+use nara_asset::{AlphaMode, AssetProductRef, BlendMode, model::MeshTopology};
 
 use super::MaterialLayoutTier;
 use crate::builtin::{PBR, PBR_FALLBACK_LEAN, PBR_FALLBACK_UNLIT};
@@ -20,13 +20,33 @@ pub const PSO_MANIFEST_COOKED: &str = "pso_manifest.npso";
 const MAX_ENTRIES: usize = 16_384;
 const VERSION: u32 = 1;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+/// Material coverage used as a pipeline key. Mask thresholds are per draw.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[cfg_attr(feature = "authoring", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(feature = "authoring", serde(rename_all = "snake_case"))]
 pub enum PsoAlphaMode {
     Opaque,
     Mask,
     Blend(BlendMode),
+}
+
+impl PsoAlphaMode {
+    pub const fn blend(self) -> Option<BlendMode> {
+        match self {
+            Self::Blend(mode) => Some(mode),
+            Self::Opaque | Self::Mask => None,
+        }
+    }
+}
+
+impl From<AlphaMode> for PsoAlphaMode {
+    fn from(mode: AlphaMode) -> Self {
+        match mode {
+            AlphaMode::Opaque => Self::Opaque,
+            AlphaMode::Mask { .. } => Self::Mask,
+            AlphaMode::Blend(mode) => Self::Blend(mode),
+        }
+    }
 }
 
 /// Render passes that can use a logical pipeline variant.

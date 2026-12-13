@@ -11,6 +11,7 @@ use nara_pbr_shader::builtin::{
 };
 use nara_pbr_shader::{
     CompiledMaterial3d, Material3dBindingKind, Material3dResourceLayout, MaterialLayoutTier,
+    PsoAlphaMode,
 };
 use nara_render_core::gpu::{
     RenderPipelineCache, WgpuRenderError, sampler_layout_entry, texture_layout_entry,
@@ -23,7 +24,7 @@ use super::{
     batch::DrawLayer,
     ibl::VIEW_LAYOUT_ENTRIES,
     instances::DrawData,
-    material::{Alpha, SurfaceData, TEXTURE_SLOTS, stock_texture_binding},
+    material::{SurfaceData, TEXTURE_SLOTS, stock_texture_binding},
     reflections::ProbeBufferLayout,
     scene::ViewData,
 };
@@ -36,7 +37,7 @@ pub(super) use nara_render_core::gpu::{RasterPipeline, depth_state};
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) struct MeshPipeline {
     pub(super) topology: wgpu::PrimitiveTopology,
-    pub(super) alpha: Alpha,
+    pub(super) alpha: PsoAlphaMode,
     pub(super) dithered: bool,
     pub(super) double_sided: bool,
     pub(super) reflected: bool,
@@ -44,7 +45,7 @@ pub(super) struct MeshPipeline {
 }
 
 impl MeshPipeline {
-    pub(super) fn for_draw(draw: &super::instances::Draw, alpha: Alpha) -> Self {
+    pub(super) fn for_draw(draw: &super::instances::Draw, alpha: PsoAlphaMode) -> Self {
         Self {
             alpha,
             dithered: draw.dithered,
@@ -69,7 +70,7 @@ impl MeshPipeline {
                 wgpu::PrimitiveTopology::TriangleList => wgpu::PrimitiveTopology::LineList,
                 other => other,
             },
-            alpha: Alpha::Opaque,
+            alpha: PsoAlphaMode::Opaque,
             double_sided: true,
             reflected: false,
             indirect: false,
@@ -193,9 +194,9 @@ impl PassPipeline {
             || hooks.surface_override
                 && match self {
                     Self::Depth(key, ..) | Self::Motion(key, ..) | Self::Shadow(key) => {
-                        key.alpha == Alpha::Mask
+                        key.alpha == PsoAlphaMode::Mask
                     }
-                    Self::Outline(key, ..) => key.alpha != Alpha::Opaque,
+                    Self::Outline(key, ..) => key.alpha != PsoAlphaMode::Opaque,
                     _ => false,
                 }
     }

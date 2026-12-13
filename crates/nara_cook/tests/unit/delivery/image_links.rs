@@ -63,7 +63,7 @@ fn cook_rejects_heightfield_subproducts_in_every_terrain_texture_slot() {
         for (field, layer) in cases {
             for index in 0..4 {
                 let mut terrain = Terrain3dSource::default();
-                terrain.layers[index] = layer;
+                terrain.settings.layers[index] = layer;
                 let result = cook_fixture(project.path(), prefab, |entity| {
                     entity.set(&terrain).unwrap()
                 });
@@ -99,12 +99,12 @@ fn cook_rejects_audio_subproducts_in_both_multimesh_image_slots() {
         for mesh in [
             MultiMesh2d {
                 texture: Some(audio.into()),
-                normal_map_source: Some(subproduct(MULTI_NORMAL)),
+                normal_map: Some(subproduct(MULTI_NORMAL).into()),
                 ..Default::default()
             },
             MultiMesh2d {
                 texture: Some(subproduct(MULTI_TEXTURE).into()),
-                normal_map_source: Some(audio),
+                normal_map: Some(audio.into()),
                 ..Default::default()
             },
         ] {
@@ -126,7 +126,9 @@ fn cook_rejects_audio_subproducts_in_both_multimesh_image_slots() {
 #[test]
 fn cook_packs_exact_terrain_sprite_and_multimesh_image_subproducts() {
     let mut terrain = Terrain3dSource::default();
-    for (layer, [color, normal, roughness_ao]) in terrain.layers.iter_mut().zip(LAYER_IMAGES) {
+    for (layer, [color, normal, roughness_ao]) in
+        terrain.settings.layers.iter_mut().zip(LAYER_IMAGES)
+    {
         layer.base_color_texture = Some(subproduct(color));
         layer.normal_texture = Some(subproduct(normal));
         layer.roughness_ao_texture = Some(subproduct(roughness_ao));
@@ -137,7 +139,7 @@ fn cook_packs_exact_terrain_sprite_and_multimesh_image_subproducts() {
     };
     let mesh = MultiMesh2d {
         texture: Some(subproduct(MULTI_TEXTURE).into()),
-        normal_map_source: Some(subproduct(MULTI_NORMAL)),
+        normal_map: Some(subproduct(MULTI_NORMAL).into()),
         ..Default::default()
     };
     let mut expected: Vec<_> = LAYER_IMAGES

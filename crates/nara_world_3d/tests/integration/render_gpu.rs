@@ -165,22 +165,22 @@ fn terrain_clipmap_renders_splat_layers_without_seam_gaps_under_off_and_x4_msaa(
     .unwrap();
 
     let mut terrain = Terrain3d::new(Arc::new(field));
-    terrain.layers[0] = TerrainLayer3d {
+    terrain.settings.layers[0] = TerrainLayer3d {
         base_color: Color::rgb(0.85, 0.12, 0.10),
         roughness: 0.9,
         metallic: 0.0,
         uv_scale: 0.0,
         ..Default::default()
     };
-    terrain.layers[1] = TerrainLayer3d {
+    terrain.settings.layers[1] = TerrainLayer3d {
         base_color: Color::rgb(0.10, 0.85, 0.14),
         roughness: 0.9,
         metallic: 0.0,
         uv_scale: 0.0,
         ..Default::default()
     };
-    terrain.lod_rings = 3;
-    terrain.ring_grid_resolution = 16;
+    terrain.settings.lod_rings = 3;
+    terrain.settings.ring_grid_resolution = 16;
 
     let terrain_entity = world
         .spawn((terrain, Transform3d::IDENTITY, GlobalTransform3d::IDENTITY))
@@ -227,6 +227,7 @@ fn terrain_clipmap_renders_splat_layers_without_seam_gaps_under_off_and_x4_msaa(
         world
             .get_mut::<Terrain3d>(terrain_entity)
             .unwrap()
+            .settings
             .skirt_depth = skirt_depth;
         let (pixels, _) = render_readback(
             &gpu,
@@ -314,7 +315,7 @@ fn water_renders_depth_absorption_contact_foam_and_planar_reflection() {
     let field =
         Heightfield3dAsset::from_fn(33, 33, Vec2::new(24.0, 24.0), 1.0, |_x, z| -0.45 * z).unwrap();
     let mut terrain = Terrain3d::new(Arc::new(field));
-    terrain.layers[0] = TerrainLayer3d {
+    terrain.settings.layers[0] = TerrainLayer3d {
         base_color: Color::rgb(0.85, 0.75, 0.35),
         roughness: 0.9,
         metallic: 0.0,
@@ -675,8 +676,8 @@ fn terrain_casts_directional_shadow_onto_a_stock_receiver() {
     let mut terrain = Terrain3d::new(Arc::new(
         Heightfield3dAsset::flat(17, 17, Vec2::splat(2.5), 2.5).unwrap(),
     ));
-    terrain.ring_grid_resolution = 16;
-    terrain.skirt_depth = 0.0;
+    terrain.settings.ring_grid_resolution = 16;
+    terrain.settings.skirt_depth = 0.0;
     world.spawn((terrain, Transform3d::IDENTITY, GlobalTransform3d::IDENTITY));
     let camera = world
         .spawn((Camera3d::default(), GtaoSettings::default()))

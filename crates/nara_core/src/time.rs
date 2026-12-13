@@ -88,7 +88,11 @@ impl Timer {
                         let elapsed_nanos = self.elapsed.as_nanos();
                         let completions = elapsed_nanos / dur_nanos;
                         let remainder = elapsed_nanos % dur_nanos;
-                        self.elapsed = Duration::from_nanos(remainder as u64);
+                        const NANOS_PER_SECOND: u128 = 1_000_000_000;
+                        self.elapsed = Duration::new(
+                            (remainder / NANOS_PER_SECOND) as u64,
+                            (remainder % NANOS_PER_SECOND) as u32,
+                        );
                         self.finished = true;
                         self.times_finished_this_tick =
                             completions.min(u128::from(u32::MAX)) as u32;
@@ -328,6 +332,20 @@ mod tests {
         timer.tick(Duration::from_millis(16));
         assert!(timer.just_finished());
         assert_eq!(timer.times_finished_this_tick(), 1);
+    }
+
+    #[test]
+    fn repeating_timer_preserves_remainders_larger_than_u64_nanoseconds() {
+        let period = Duration::from_secs(u64::MAX / 2);
+        let remainder = period - Duration::from_nanos(1);
+        let mut timer = Timer::new(period, TimerMode::Repeating);
+        timer.tick(period + remainder);
+        assert_eq!(timer.times_finished_this_tick(), 1);
+        assert_eq!(timer.elapsed(), remainder);
+        assert_eq!(timer.remaining(), Duration::from_nanos(1));
+        timer.tick(Duration::from_nanos(1));
+        assert_eq!(timer.times_finished_this_tick(), 1);
+        assert_eq!(timer.elapsed(), Duration::ZERO);
     }
 
     #[test]

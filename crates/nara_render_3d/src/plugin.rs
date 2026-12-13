@@ -81,6 +81,7 @@ impl Plugin for Render3dCorePlugin {
         app.init_resource::<ShadowConfig3d>()?;
         app.init_resource::<GpuDrivenConfig>()?;
         app.init_resource::<ViewJitters3d>()?;
+        app.init_resource::<crate::gpu::lighting::CookieWarnings>()?;
         let world = app.world_mut()?;
         let jitters = world.resource::<ViewJitters3d>().clone();
         world.init_non_send::<RenderPassRegistry>();

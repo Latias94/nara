@@ -1,7 +1,7 @@
 use std::mem::offset_of;
 
 use nara_asset::{
-    allocate_anonymous_handle,
+    Assets, allocate_anonymous_handle,
     image::{ImageColorSpace, ImageExtent, ImageFormat},
 };
 use nara_core::{Color, Quat, Vec2, Vec3};
@@ -428,7 +428,9 @@ fn texture_runs_keep_visible_blend_order_and_share_identical_content() {
                 ..Default::default()
             },
             layers,
-            DecalMaterial3d { texture: image },
+            DecalMaterial3d {
+                texture: image.map(Into::into),
+            },
         ));
     }
 

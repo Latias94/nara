@@ -595,6 +595,89 @@ fn deferred_model_requests_all_known_products_before_publishing_any_children() {
 }
 
 #[test]
+fn a_cold_child_mesh_wakes_the_model_snapshot_when_resident() {
+    use nara_asset::{
+        AssetLoadError, AssetStates, LoadState, RuntimeAssetBackend, RuntimeAssetPayload,
+    };
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct StagedMesh {
+        source: RuntimeAssetSource,
+        mesh: AssetProductRef,
+        prefetched: Arc<AtomicBool>,
+    }
+
+    impl RuntimeAssetBackend for StagedMesh {
+        fn mode(&self) -> RuntimeAssetMode {
+            RuntimeAssetMode::Cooked
+        }
+
+        fn read_asset(
+            &self,
+            id: AssetId,
+            kind: Option<NpakEntryKind>,
+        ) -> Result<Vec<u8>, AssetLoadError> {
+            self.source.backend().read_asset(id, kind)
+        }
+
+        fn read_product(
+            &self,
+            reference: AssetProductRef,
+            kind: Option<NpakEntryKind>,
+        ) -> Result<RuntimeAssetPayload, AssetLoadError> {
+            self.probe_resident(reference, kind)?;
+            self.source.backend().read_product(reference, kind)
+        }
+
+        fn probe_resident(
+            &self,
+            reference: AssetProductRef,
+            kind: Option<NpakEntryKind>,
+        ) -> Result<(), AssetLoadError> {
+            if reference == self.mesh && !self.prefetched.load(Ordering::Relaxed) {
+                return Err(AssetLoadError::NotResident { reference });
+            }
+            self.source.backend().probe_resident(reference, kind)
+        }
+    }
+
+    let (reference, source) = test_model();
+    let mesh = AssetProductRef::named(reference.source_id(), "mesh").unwrap();
+    let prefetched = Arc::new(AtomicBool::new(false));
+    let mut app = model_app(RuntimeAssetSource::new(StagedMesh {
+        source,
+        mesh,
+        prefetched: prefetched.clone(),
+    }));
+    let world = app.world_mut().unwrap();
+    let model = nara_asset::load_asset_product_sync::<ModelAsset>(world, reference).unwrap();
+    let entity = world.spawn(ModelScene3d::new(model)).id();
+    update_until(&mut app, |world| {
+        let Some(handle) = world
+            .resource::<AssetServer>()
+            .get_product_handle::<MeshAsset>(mesh)
+        else {
+            return false;
+        };
+        world
+            .resource::<AssetStates>()
+            .state(handle.id())
+            .is_some_and(|state| state.load_state() == &LoadState::NotResident { reference: mesh })
+    });
+    for _ in 0..3 {
+        app.update_with_delta(Duration::ZERO).unwrap();
+        assert!(app.world().get::<ModelInstance3d>(entity).is_none());
+        assert!(app.world().get::<ModelSceneFailure>(entity).is_none());
+    }
+
+    prefetched.store(true, Ordering::Relaxed);
+    update_until(&mut app, |world| {
+        world.get::<ModelInstance3d>(entity).is_some()
+    });
+    assert!(app.world().get::<ModelSceneFailure>(entity).is_none());
+}
+
+#[test]
 fn pending_override_waits_and_recovers_from_failure_and_direct_asset_edits() {
     let (reference, source) = test_model();
     let mut app = model_app(source);

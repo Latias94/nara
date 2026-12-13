@@ -64,7 +64,7 @@ impl Playback {
     pub(super) fn enqueue(
         &mut self,
         time: VirtualTime,
-        settings: GpuParticleEmitter2d,
+        settings: &GpuParticleEmitter2d,
         affine: Affine2,
         burst: u32,
     ) {

@@ -369,7 +369,7 @@ fn add_layered_effects(world: &mut World, layer: RenderLayers) -> [Entity; 2] {
         velocity_spread: Vec3::ZERO,
         size: LifetimeCurve::constant(0.6),
         color: LifetimeCurve::constant(Color::WHITE),
-        texture: Some(atlas),
+        texture: Some(atlas.into()),
         ..Default::default()
     });
     flipbook.flipbook = Some((2, 1));

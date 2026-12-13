@@ -211,7 +211,7 @@ fn spawn_arm(
                 ..Mesh2d::new(mesh)
             },
             MeshSkin2d {
-                normal_map: Some(normal),
+                normal_map: Some(normal.into()),
                 ..Default::default()
             },
             Transform2d::from_translation(origin),
@@ -393,7 +393,7 @@ fn translation_shear_rebuilds_normal_basis_with_mirrored_and_degenerate_uvs() {
         .spawn((
             Mesh2d::new(standard),
             MeshSkin2d {
-                normal_map: Some(along_u),
+                normal_map: Some(along_u.into()),
                 ..Default::default()
             },
             Skeleton2d {
@@ -421,7 +421,7 @@ fn translation_shear_rebuilds_normal_basis_with_mirrored_and_degenerate_uvs() {
     ] {
         edit(&mut runner, |world| {
             world.get_mut::<Mesh2d>(host).unwrap().mesh = mesh;
-            world.get_mut::<MeshSkin2d>(host).unwrap().normal_map = Some(normal);
+            world.get_mut::<MeshSkin2d>(host).unwrap().normal_map = Some(normal.into());
             world.get_mut::<Transform2d>(light).unwrap().translation = sample + light_offset;
         });
         runner.warm_up_again(1);
@@ -554,7 +554,7 @@ fn skinned_strip_bends_picks_and_rotates_normals_within_a_canvas_group() {
     drop(bent);
 
     edit(&mut runner, |world| {
-        world.get_mut::<MeshSkin2d>(arm).unwrap().normal_map = Some(reversed);
+        world.get_mut::<MeshSkin2d>(arm).unwrap().normal_map = Some(reversed.into());
     });
     runner.warm_up_again(1);
     let away = runner.step(STEP).unwrap();
@@ -570,7 +570,7 @@ fn skinned_strip_bends_picks_and_rotates_normals_within_a_canvas_group() {
 
     let mut blocker = None;
     edit(&mut runner, |world| {
-        world.get_mut::<MeshSkin2d>(arm).unwrap().normal_map = Some(normal);
+        world.get_mut::<MeshSkin2d>(arm).unwrap().normal_map = Some(normal.into());
         blocker = Some(
             world
                 .spawn((
@@ -684,7 +684,9 @@ fn gpu_particle_burst_advects_over_ten_thousand_particles_without_steady_allocat
         seed: 511,
         ..Default::default()
     };
-    let entity = world.spawn((emitter, Transform2d::from_xy(0.0, 2.0))).id();
+    let entity = world
+        .spawn((emitter.clone(), Transform2d::from_xy(0.0, 2.0)))
+        .id();
     let dt = Duration::from_millis(40);
     let mut runner = runner(app, target);
     let stopped = runner.step_frames(3, Duration::ZERO).unwrap();
@@ -879,12 +881,12 @@ fn gpu_particles_obey_view_layers_canvas_clip_and_painter_order() {
     let local = world
         .spawn((
             GpuParticleEmitter2d {
-                texture: Some(atlas),
+                texture: Some(atlas.into()),
                 uv_rect: TextureRegion::new(Vec2::new(0.06, 0.0), Vec2::new(0.38, 1.0)),
                 local_space: true,
                 layer: 1,
                 layers: RenderLayerMask::layer(2),
-                ..single
+                ..single.clone()
             },
             ChildOf(group),
             RenderLayers::layer(0),

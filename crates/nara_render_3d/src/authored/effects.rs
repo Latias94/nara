@@ -1,5 +1,5 @@
 use nara_asset::{
-    AssetProductRef, AssetSlotRevision, Assets, Handle, image::ImageAsset, model::MeshAsset,
+    AssetSlot, AssetSlotRevision, Assets, Handle, image::ImageAsset, model::MeshAsset,
 };
 use nara_ecs::{
     Component, Entity, World,
@@ -9,17 +9,17 @@ use nara_scene::components::{
     Billboard3dSource, Decal3dSource, ParticleEmitter3dSource, Trail3dSource,
 };
 
-use super::{resident_handle, share};
+use super::{request_slots, resident_handle, share};
 use crate::vfx::{
-    Billboard3d, BillboardAlignment3d, Decal3d, DecalCoverage3d, LifetimeCurve, ParticleEmitter3d,
-    ParticleSettings3d, ParticleShape3d, Trail3d, TrailSettings3d,
+    Billboard3d, BillboardAlignment3d, Decal3d, DecalCoverage3d, DecalMaterial3d, LifetimeCurve,
+    ParticleEmitter3d, ParticleSettings3d, ParticleShape3d, Trail3d, TrailSettings3d,
 };
 
 pub(super) fn hydrate(world: &mut World) {
     sync_effect(
         world,
         no_dependency,
-        |world, source: Billboard3dSource, ()| {
+        |_, source: Billboard3dSource, ()| {
             Some(Billboard3d {
                 alignment: if source.y_axis {
                     BillboardAlignment3d::YAxis
@@ -28,7 +28,7 @@ pub(super) fn hydrate(world: &mut World) {
                 },
                 size: source.size,
                 color: source.color,
-                texture: request_texture(world, source.texture).map(Into::into),
+                texture: source.texture.map(Into::into),
                 soft_depth: source.soft_depth,
             })
         },
@@ -74,7 +74,7 @@ pub(super) fn hydrate(world: &mut World) {
                 drag: source.drag,
                 size: LifetimeCurve::linear(source.start_size, source.end_size),
                 color: LifetimeCurve::linear(source.start_color, source.end_color),
-                texture: request_texture(world, source.texture),
+                texture: source.texture.map(Into::into),
                 soft_depth: source.soft_depth,
                 max_particles: source.max_particles as usize,
                 seed: source.seed,
@@ -85,20 +85,50 @@ pub(super) fn hydrate(world: &mut World) {
     sync_effect(
         world,
         no_dependency,
-        |world, source: Trail3dSource, ()| {
+        |_, source: Trail3dSource, ()| {
             Some(Trail3d::new(TrailSettings3d {
                 emitting: source.emitting,
                 lifetime: source.lifetime,
                 min_distance: source.min_distance,
                 width: LifetimeCurve::linear(source.start_width, source.end_width),
                 color: LifetimeCurve::linear(source.start_color, source.end_color),
-                texture: request_texture(world, source.texture),
+                texture: source.texture.map(Into::into),
                 soft_depth: source.soft_depth,
                 max_points: source.max_points as usize,
             }))
         },
         |live, next| live.settings = next.settings,
     );
+    request_textures(world);
+}
+
+fn request_textures(world: &mut World) {
+    let mut textures = Vec::<AssetSlot<ImageAsset>>::new();
+    textures.extend(
+        world
+            .query::<&Billboard3d>()
+            .iter(world)
+            .filter_map(|effect| effect.texture.clone()),
+    );
+    textures.extend(
+        world
+            .query::<&ParticleEmitter3d>()
+            .iter(world)
+            .filter_map(|effect| effect.settings.texture.clone()),
+    );
+    textures.extend(
+        world
+            .query::<&Trail3d>()
+            .iter(world)
+            .filter_map(|effect| effect.settings.texture.clone()),
+    );
+    textures.extend(
+        world
+            .query::<&DecalMaterial3d>()
+            .iter(world)
+            .filter_map(|effect| effect.texture.clone()),
+    );
+    request_slots(world, textures);
 }
 
 fn no_dependency<S>(_: &mut World, _: S) -> Option<()> {
@@ -116,13 +146,6 @@ fn mesh_dependency(world: &mut World, source: ParticleEmitter3dSource) -> Option
         .get_resource::<Assets<MeshAsset>>()?
         .slot_revision(handle);
     Some(Some((handle, revision)))
-}
-
-fn request_texture(world: &mut World, texture: Option<AssetProductRef>) -> Option<AssetProductRef> {
-    if let Some(reference) = texture {
-        resident_handle::<ImageAsset>(world, reference);
-    }
-    texture
 }
 
 #[derive(Component)]

@@ -1,10 +1,14 @@
-use nara_asset::{AssetProductRef, Handle, image::ImageAsset};
+use nara_asset::{AssetSlot, image::ImageAsset};
 use nara_core::{Color, RenderLayerMask, Vec2};
-use nara_ecs::Component;
+use nara_ecs::{
+    Component,
+    bevy_ecs::{lifecycle::HookContext, world::DeferredWorld},
+};
 use nara_reflect::{Schema, SchemaValue};
 use nara_scene::spatial::Transform2d;
 
-use crate::{AlphaMode, TextureRegion};
+use crate::gpu_particle_playback::sync_attached_emitters;
+use crate::{AlphaMode, GpuParticleDimension, GpuParticlePlayback, TextureRegion};
 
 pub const MAX_GPU_PARTICLES_PER_EMITTER_2D: u32 = 131_072;
 
@@ -23,7 +27,7 @@ pub enum GpuParticleSpawnShape2d {
 }
 
 /// An unlit GPU particle system. Particle sizes and speeds are in 2D world units.
-#[derive(Debug, Clone, Copy, PartialEq, Component, Schema)]
+#[derive(Debug, Clone, PartialEq, Component, Schema)]
 #[schema(
     id = "nara.GpuParticleEmitter2d",
     version = 1,
@@ -31,7 +35,8 @@ pub enum GpuParticleSpawnShape2d {
     default,
     authoring_initial
 )]
-#[require(Transform2d)]
+#[require(Transform2d, GpuParticlePlayback)]
+#[component(on_add = sync_attached_emitters, on_remove = detach_playback)]
 pub struct GpuParticleEmitter2d {
     pub max_particles: u32,
     pub emission_rate: f32,
@@ -55,10 +60,7 @@ pub struct GpuParticleEmitter2d {
     pub start_color: Color,
     pub end_color: Color,
     pub shape: GpuParticleSpawnShape2d,
-    /// Durable scene reference used when there is no explicit texture handle.
-    pub texture_source: Option<AssetProductRef>,
-    #[schema(skip)]
-    pub texture: Option<Handle<ImageAsset>>,
+    pub texture: Option<AssetSlot<ImageAsset>>,
     pub uv_rect: TextureRegion,
     pub alpha_mode: AlphaMode,
     /// Primary painter order before the world Z and `z_order` offset.
@@ -72,6 +74,10 @@ pub struct GpuParticleEmitter2d {
     /// Simulate and draw in emitter space, including gravity and particle size.
     /// World-space particles inherit the authored affine transform at birth, independent of view parallax.
     pub local_space: bool,
+}
+
+fn detach_playback(world: DeferredWorld<'_>, context: HookContext) {
+    GpuParticleDimension::TwoD.detach(world, context.entity);
 }
 
 impl Default for GpuParticleEmitter2d {
@@ -96,7 +102,6 @@ impl Default for GpuParticleEmitter2d {
             start_color: Color::WHITE,
             end_color: Color::rgba(1.0, 1.0, 1.0, 0.0),
             shape: GpuParticleSpawnShape2d::Point,
-            texture_source: None,
             texture: None,
             uv_rect: TextureRegion::FULL,
             alpha_mode: AlphaMode::Blend(nara_asset::BlendMode::Straight),

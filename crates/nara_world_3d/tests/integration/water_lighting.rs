@@ -344,17 +344,17 @@ fn directional_cookie_projection_matches_mesh_water_froxel_terrain_and_grass() {
             "froxel" => world.spawn(homogeneous_fog()),
             "terrain" => {
                 let mut terrain = Terrain3d::new(field.clone());
-                terrain.layers[0].base_color = Color::WHITE;
+                terrain.settings.layers[0].base_color = Color::WHITE;
                 world.spawn((terrain, GlobalTransform3d::IDENTITY))
             }
             "grass" => {
                 let mut grass = FoliageField3d::new(field.clone());
-                grass.wind_strength = 0.0;
-                grass.blade_width = 0.18;
-                grass.root_color = Color::WHITE;
-                grass.tip_color = Color::WHITE;
-                grass.dry_tip_color = Color::WHITE;
-                grass.subsurface_color = Color::WHITE;
+                grass.settings.wind_strength = 0.0;
+                grass.settings.blade_width = 0.18;
+                grass.settings.root_color = Color::WHITE;
+                grass.settings.tip_color = Color::WHITE;
+                grass.settings.dry_tip_color = Color::WHITE;
+                grass.settings.subsurface_color = Color::WHITE;
                 world.spawn((
                     grass,
                     GlobalTransform3d::from_transform(Transform3d::from_translation(Vec3::Y * 0.8)),
@@ -1273,8 +1273,8 @@ fn textured_cliff_reflects_in_physically_lit_water() {
         })
         .unwrap(),
     );
-    terrain.layers[0].base_color = Color::rgb(0.42, 0.29, 0.16);
-    terrain.layers[1] = TerrainLayer3d {
+    terrain.settings.layers[0].base_color = Color::rgb(0.42, 0.29, 0.16);
+    terrain.settings.layers[1] = TerrainLayer3d {
         base_color: Color::WHITE,
         base_color_texture: Some(cliff_texture(&mut world, 1, ImageColorSpace::Srgb)),
         normal_texture: Some(cliff_texture(&mut world, 2, ImageColorSpace::Linear)),
@@ -1282,10 +1282,10 @@ fn textured_cliff_reflects_in_physically_lit_water() {
         uv_scale: 0.23,
         ..Default::default()
     };
-    terrain.slope_layer = Some(1);
-    terrain.slope_start = 0.12;
-    terrain.slope_end = 0.36;
-    terrain.ring_grid_resolution = 128;
+    terrain.settings.slope_layer = Some(1);
+    terrain.settings.slope_start = 0.12;
+    terrain.settings.slope_end = 0.36;
+    terrain.settings.ring_grid_resolution = 128;
     world.spawn((terrain, GlobalTransform3d::IDENTITY));
     let water = world
         .spawn((

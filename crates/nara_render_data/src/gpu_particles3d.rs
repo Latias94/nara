@@ -1,6 +1,11 @@
-use crate::GpuParticlePlayback;
+use crate::{
+    GpuParticleDimension, GpuParticlePlayback, gpu_particle_playback::sync_attached_emitters,
+};
 use nara_core::{Color, Vec2, Vec3};
-use nara_ecs::{Component, Entity};
+use nara_ecs::{
+    Component, Entity,
+    bevy_ecs::{lifecycle::HookContext, world::DeferredWorld},
+};
 use nara_reflect::{Schema, SchemaValue};
 use nara_scene::spatial::Transform3d;
 #[cfg(feature = "runtime")]
@@ -49,6 +54,7 @@ pub enum GpuParticleSpawnShape3d {
     authoring_initial
 )]
 #[require(Transform3d, GpuParticleSpawnClock, GpuParticlePlayback)]
+#[component(on_add = sync_attached_emitters, on_remove = detach_playback)]
 pub struct GpuParticleEmitter3d {
     pub max_particles: u32,
     pub spawn_rate: f32,
@@ -77,6 +83,10 @@ pub struct GpuParticleEmitter3d {
     pub collision_friction: f32,
     /// Fade distance in world units at intersections with opaque surfaces.
     pub soft_depth: f32,
+}
+
+fn detach_playback(world: DeferredWorld<'_>, context: HookContext) {
+    GpuParticleDimension::ThreeD.detach(world, context.entity);
 }
 
 impl Default for GpuParticleEmitter3d {
@@ -137,9 +147,10 @@ pub fn advance(
     )>,
 ) {
     for (emitter, mut playback, mut clock) in &mut emitters {
-        if clock.identity.as_ptr() != Arc::as_ptr(playback.generation()) {
+        let generation = playback.generation(GpuParticleDimension::ThreeD);
+        if clock.identity.as_ptr() != Arc::as_ptr(generation) {
             *clock = GpuParticleSpawnClock {
-                identity: Arc::downgrade(playback.generation()),
+                identity: Arc::downgrade(generation),
                 ..Default::default()
             };
         }
@@ -169,7 +180,7 @@ pub fn advance(
         clock.started = true;
         clock.current = (emissions.floor() as u32)
             .saturating_add(initial)
-            .saturating_add(playback.take_burst())
+            .saturating_add(playback.take_burst(GpuParticleDimension::ThreeD))
             .min(capacity);
         clock.total = clock.total.wrapping_add(clock.current);
     }

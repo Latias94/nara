@@ -127,8 +127,20 @@ fn gpu_particle_shader_and_storage_layouts_agree() {
                 if u64::from(*stride) == PARTICLE_STRIDE)
         );
     }
-    assert!(matches!(layout(3), naga::TypeInner::Struct { span, .. }
-        if u64::from(*span) == INDIRECT_BYTES));
+    let naga::TypeInner::Struct { members, span } = layout(3) else {
+        panic!("GPU particle indirect state must be a struct");
+    };
+    assert_eq!(u64::from(*span), INDIRECT_BYTES);
+    assert_eq!(
+        u64::from(
+            members
+                .iter()
+                .find(|member| member.name.as_deref() == Some("emitted"))
+                .unwrap()
+                .offset
+        ),
+        EMITTED_OFFSET
+    );
 }
 
 #[test]
@@ -275,8 +287,22 @@ fn gpu_particles_draw_and_bounce_with_off_and_x4_msaa() {
         });
         views.push(main_view);
         let generation = RenderFrameSourceGeneration::try_acquire().unwrap();
-        for frame in 0..9 {
+        for frame in 0..11 {
             if frame == 8 {
+                app.world_mut()
+                    .unwrap()
+                    .get_mut::<GpuParticleEmitter3d>(bounce)
+                    .unwrap()
+                    .max_particles *= 2;
+            }
+            if frame == 9 {
+                app.world_mut()
+                    .unwrap()
+                    .get_mut::<GpuParticlePlayback>(bounce)
+                    .unwrap()
+                    .burst(1);
+            }
+            if frame == 10 {
                 let world = app.world_mut().unwrap();
                 world.despawn(bounce);
                 world.despawn(through);
@@ -311,7 +337,7 @@ fn gpu_particles_draw_and_bounce_with_off_and_x4_msaa() {
                     "{samples:?} frame {frame}"
                 );
             }
-            if matches!(frame, 0 | 7 | 8) {
+            if matches!(frame, 0 | 7 | 8 | 9 | 10) {
                 let (_, main) = output
                     .images
                     .iter()
@@ -322,7 +348,7 @@ fn gpu_particles_draw_and_bounce_with_off_and_x4_msaa() {
                 let through_px = pixels[32 * 64 + 48];
                 assert_eq!(
                     bounce_px[0] > 200,
-                    frame != 8,
+                    matches!(frame, 0 | 7 | 9),
                     "bounce {samples:?} base {base:?} frame {frame} px={bounce_px:?} through={through_px:?}"
                 );
                 assert_eq!(

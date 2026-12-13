@@ -270,7 +270,8 @@ impl NativeScene {
             mesh.mesh.alpha_mode,
             Projection::MultiMesh,
             mesh.unlit || lighting.normal_mapped_multi(mesh),
-        );
+        )
+        .with_texture(mesh.texture.as_ref());
         key.normal_mapped = lighting.normal_mapped_multi(mesh);
         key.flat_lit = lighting.forward() && !mesh.unlit && !key.normal_mapped;
         key.stencil = lighting.stencil;

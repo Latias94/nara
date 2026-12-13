@@ -1,4 +1,4 @@
-use nara_asset::{Handle, image::ImageAsset};
+use nara_asset::{AssetSlot, image::ImageAsset};
 use nara_core::{Color, Vec3};
 use nara_ecs::Component;
 use nara_scene::spatial::Transform3d;
@@ -60,18 +60,18 @@ impl Default for Decal3d {
 }
 
 /// Optional texture on a [`Decal3d`] entity. The decal's color tints the texels.
-#[derive(Clone, Copy, Debug, Default, Component)]
+#[derive(Clone, Debug, Default, Component)]
 pub struct DecalMaterial3d {
     /// A resident image sampled across the projector's local XY plane. U increases with X and
     /// V increases toward local -Y. An absent or unavailable image uses a white texel.
-    pub texture: Option<Handle<ImageAsset>>,
+    pub texture: Option<AssetSlot<ImageAsset>>,
 }
 
 impl DecalMaterial3d {
     #[must_use]
-    pub const fn from_image(image: Handle<ImageAsset>) -> Self {
+    pub fn from_image(image: impl Into<AssetSlot<ImageAsset>>) -> Self {
         Self {
-            texture: Some(image),
+            texture: Some(image.into()),
         }
     }
 }

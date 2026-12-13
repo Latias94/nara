@@ -38,7 +38,7 @@ mod gpu_driven;
 mod gtao;
 mod ibl;
 mod instances;
-mod lighting;
+pub(crate) mod lighting;
 mod lightmap;
 mod local_shadows;
 mod lod;
@@ -248,7 +248,7 @@ impl Gpu3dPass {
             PBR_VIEW_LEAN, PBR_VIEW_LEAN_WIND, PBR_VIEW_UNLIT, PBR_VIEW_UNLIT_WIND,
         };
         let mut fingerprint = blake3::Hasher::new();
-        fingerprint.update(b"nara.pso.3d.v2");
+        fingerprint.update(b"nara.pso.3d.v1");
         for source in [
             PBR,
             PBR_NO_CLOUD,

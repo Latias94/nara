@@ -56,6 +56,15 @@ pub struct Heightfield3dAsset {
     splat_weights: Option<Arc<[[u8; 4]]>>,
 }
 
+impl PartialEq for Heightfield3dAsset {
+    fn eq(&self, other: &Self) -> bool {
+        // A generation identifies immutable sample data, including the splat weights.
+        self.generation == other.generation
+    }
+}
+
+impl Eq for Heightfield3dAsset {}
+
 impl Heightfield3dAsset {
     pub fn new(
         rows: usize,

@@ -311,7 +311,7 @@ impl RenderFeature3d for TerrainFeature3d {
             self.extraction
                 .surfaces
                 .iter()
-                .map(|surface| TerrainTextures::capture(world, &surface.component.layers)),
+                .map(|surface| TerrainTextures::capture(world, &surface.component.splat_layers())),
         );
         if let Some(gpu) = &mut self.gpu {
             gpu.begin_submission(self.submission);
@@ -331,7 +331,7 @@ impl RenderFeature3d for TerrainFeature3d {
                 self.extraction
                     .surfaces
                     .iter()
-                    .any(|surface| mask.intersects(surface.component.render_layers))
+                    .any(|surface| mask.intersects(surface.component.settings.render_layers))
             })
     }
 
@@ -343,7 +343,7 @@ impl RenderFeature3d for TerrainFeature3d {
             .extraction
             .surfaces
             .iter()
-            .filter(|surface| mask.intersects(surface.component.render_layers))
+            .filter(|surface| mask.intersects(surface.component.settings.render_layers))
         {
             let terrain = &surface.component;
             let field = &terrain.heightfield;
@@ -352,7 +352,7 @@ impl RenderFeature3d for TerrainFeature3d {
             if let Some(bounds) = Aabb3d::new(
                 Vec3::new(
                     -half.x,
-                    low - finite(terrain.skirt_depth, 1.0).max(0.0),
+                    low - finite(terrain.settings.skirt_depth, 1.0).max(0.0),
                     -half.y,
                 ),
                 Vec3::new(half.x, high, half.y),
@@ -465,7 +465,7 @@ impl TerrainFeature3d {
             .iter()
             .enumerate()
             .filter_map(|(index, surface)| {
-                if !mask.intersects(surface.component.render_layers) {
+                if !mask.intersects(surface.component.settings.render_layers) {
                     return None;
                 }
                 let local_eye = surface.local_eye(view.raster_origin());
@@ -490,14 +490,15 @@ impl TerrainFeature3d {
         for (index, surface, local_eye) in surfaces {
             let terrain = &surface.component;
             let field = &terrain.heightfield;
-            let resolution = ring_resolution(terrain.ring_grid_resolution);
-            let count = effective_ring_count(field, resolution, terrain.lod_rings);
+            let resolution = ring_resolution(terrain.settings.ring_grid_resolution);
+            let count = effective_ring_count(field, resolution, terrain.settings.lod_rings);
             let slope = terrain
+                .settings
                 .slope_layer
                 .filter(|&layer| layer < 4)
                 .map_or(-1.0, f32::from);
-            let start = finite(terrain.slope_start, 0.15).clamp(0.0, 1.0);
-            let end = finite(terrain.slope_end, 0.45).clamp(start, 1.0);
+            let start = finite(terrain.settings.slope_start, 0.15).clamp(0.0, 1.0);
+            let end = finite(terrain.settings.slope_end, 0.45).clamp(start, 1.0);
             let (textures, texture_masks) = state
                 .textures
                 .views(gpu, shade.then_some(&self.textures[index]))?;
@@ -521,7 +522,7 @@ impl TerrainFeature3d {
                     field.size().x,
                     field.size().y,
                     field.height_scale(),
-                    finite(terrain.skirt_depth, 1.0).max(0.0),
+                    finite(terrain.settings.skirt_depth, 1.0).max(0.0),
                 ],
                 slope: [
                     slope,
@@ -530,7 +531,7 @@ impl TerrainFeature3d {
                     f32::from(field.splat_weights().is_some()),
                 ],
                 rings: ring_transforms(field, local_eye, count),
-                layers: terrain.layers.map(LayerUniform::new),
+                layers: terrain.splat_layers().map(LayerUniform::new),
                 texture_masks,
             };
             let offset = self.bytes.len().next_multiple_of(alignment);
@@ -551,13 +552,13 @@ impl TerrainFeature3d {
         self.pipeline = Some(state.pipeline.pipeline(gpu.device(), TERRAIN_LABEL, key));
         for draw in self.pending.drain(..) {
             let terrain = &self.extraction.surfaces[draw.surface_index].component;
-            let grid = state.grid(gpu, ring_resolution(terrain.ring_grid_resolution))?;
+            let grid = state.grid(gpu, ring_resolution(terrain.settings.ring_grid_resolution))?;
             let (heights, splats) = self.heightfield_buffers.get(gpu, &terrain.heightfield)?;
             let index_buffer = grid.indices.clone();
-            let total_indices = if terrain.skirt_depth > 0.0 {
+            let total_indices = if terrain.settings.skirt_depth > 0.0 {
                 grid.total_indices
             } else {
-                grid.total_indices - ring_resolution(terrain.ring_grid_resolution) * 24
+                grid.total_indices - ring_resolution(terrain.settings.ring_grid_resolution) * 24
             };
             let center_indices = grid.center_indices;
             let bindings = state.bind(

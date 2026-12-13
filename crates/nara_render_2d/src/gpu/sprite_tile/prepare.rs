@@ -415,7 +415,8 @@ impl NativeScene {
             batch.material.alpha_mode,
             self.tile_projection.for_batch(batch),
             batch.unlit || normal_mapped,
-        );
+        )
+        .with_texture(batch.image.as_ref());
         key.normal_mapped = normal_mapped;
         key.flat_lit = lighting.forward() && !batch.unlit && !normal_mapped;
         key.stencil = lighting.stencil;

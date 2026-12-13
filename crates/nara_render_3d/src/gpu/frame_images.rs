@@ -1,11 +1,12 @@
 use nara_asset::Handle;
 use nara_core::Affine3A;
+use nara_pbr_shader::PsoAlphaMode;
 use nara_render_core::{RenderImage2d, gpu::WgpuRenderError};
 use nara_scene::spatial::Frustum;
 
 use crate::CameraShading3d;
 
-use super::{ViewDraws, instances::Material, material::Alpha, scene::Scene, shadows};
+use super::{ViewDraws, instances::Material, scene::Scene, shadows};
 
 fn custom_targets(material: &Material) -> impl Iterator<Item = Handle<RenderImage2d>> {
     material
@@ -29,7 +30,7 @@ pub(super) fn declare(
                 .instances
                 .materials
                 .get(scene.instances.draws[batch.draw].material);
-            if !wireframe || material.alpha == Alpha::Mask {
+            if !wireframe || material.alpha == PsoAlphaMode::Mask {
                 material.images.targets().for_each(&mut *read);
             }
             custom_targets(material).for_each(&mut *read);
@@ -56,7 +57,7 @@ pub(super) fn declare(
             .iter()
             .flatten()
             .any(|material| {
-                (material.alpha == Alpha::Mask && material.images.targets().next().is_some())
+                (material.alpha == PsoAlphaMode::Mask && material.images.targets().next().is_some())
                     || custom_targets(material).next().is_some()
             })
     {
@@ -81,7 +82,7 @@ pub(super) fn declare(
         let targets = material
             .images
             .targets()
-            .filter(|_| material.alpha == Alpha::Mask);
+            .filter(|_| material.alpha == PsoAlphaMode::Mask);
         let custom = custom_targets(material);
         if (targets.clone().next().is_some() || custom_targets(material).next().is_some())
             && shadows::casts_shadow(scene, draw)

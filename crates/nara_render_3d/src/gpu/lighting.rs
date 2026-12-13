@@ -1,16 +1,16 @@
 use std::{
-    collections::{HashMap, hash_map::Entry},
     f32::consts::{FRAC_PI_2, FRAC_PI_4},
+    sync::{Mutex, PoisonError},
 };
 
 use bytemuck::{Pod, Zeroable};
 use nara_app::diagnostics::emit_diagnostic_to_tracing;
-use nara_asset::image::{ImageAsset, ImageFlags, ImageFormat};
-use nara_core::{Color, Diagnostic, DiagnosticSeverity, Vec3, Vec4};
-use nara_ecs::{
-    Entity, EntityRef, World,
-    bevy_ecs::{entity::EntityHashSet, world::WorldId},
+use nara_asset::{
+    AssetResolver,
+    image::{ImageAsset, ImageFlags, ImageFormat},
 };
+use nara_core::{Color, Diagnostic, DiagnosticSeverity, Vec3, Vec4};
+use nara_ecs::{Entity, EntityRef, Resource, World, bevy_ecs::entity::EntityHashSet};
 use nara_render_data::{AreaLight3d, LightCookie3d, RenderLayers};
 use nara_scene::spatial::{GlobalTransform3d, InheritedVisibility};
 
@@ -115,7 +115,6 @@ impl LightData {
 
 #[derive(Default)]
 pub(super) struct SceneLights {
-    pub(super) cookie_warnings: CookieWarnings,
     ambient_query: CachedQuery<(EntityRef<'static>, &'static AmbientLight)>,
     directional_query: CachedQuery<LightQuery<DirectionalLight>>,
     point_query: CachedQuery<LightQuery<PointLight>>,
@@ -126,28 +125,15 @@ pub(super) struct SceneLights {
     local: Vec<CapturedLight>,
 }
 
-#[derive(Default)]
-pub(super) struct CookieWarnings {
-    entities: HashMap<WorldId, EntityHashSet>,
-}
+#[derive(Default, Resource)]
+pub(crate) struct CookieWarnings(Mutex<EntityHashSet>);
 
 impl CookieWarnings {
-    fn capture(&mut self, world: &World) {
-        if let Entry::Occupied(mut entries) = self.entities.entry(world.id()) {
-            entries
-                .get_mut()
-                .retain(|&entity| world.get_entity(entity).is_ok());
-            if entries.get().is_empty() {
-                entries.remove();
-            }
-        }
-    }
-
     fn resolve<'a>(
-        &mut self,
         entity: Entity,
         cookie: &'a LightCookie3d,
         world: &'a World,
+        warned: Option<&mut EntityHashSet>,
     ) -> Option<&'a ImageAsset> {
         if !(cookie.intensity > 0.0 && cookie.intensity <= 1.0)
             || !cookie.uv_scale.is_finite()
@@ -155,18 +141,11 @@ impl CookieWarnings {
         {
             return None;
         }
-        cookie
-            .texture
-            .as_ref()?
-            .resolve(world)
-            .filter(|image| self.accepts(world.id(), entity, image))
-    }
-
-    fn accepts(&mut self, world: WorldId, entity: Entity, image: &ImageAsset) -> bool {
+        let image = AssetResolver::resolve(world, cookie.texture.as_ref()).value?;
         if image.format() == ImageFormat::Rgba8 && !image.flags().contains(ImageFlags::NORMAL_MAP) {
-            return true;
+            return Some(image);
         }
-        if self.entities.entry(world).or_default().insert(entity) {
+        if warned.is_none_or(|entities| entities.insert(entity)) {
             emit_diagnostic_to_tracing(&Diagnostic {
                 severity: DiagnosticSeverity::Warning,
                 code: Some("render3d.light_cookie.image_format".into()),
@@ -178,7 +157,7 @@ impl CookieWarnings {
                 location: None,
             });
         }
-        false
+        None
     }
 }
 
@@ -196,12 +175,12 @@ impl CapturedLight {
         entity: &EntityRef<'_>,
         transform: &GlobalTransform3d,
         world: &World,
-        warnings: &mut CookieWarnings,
+        warnings: Option<&mut EntityHashSet>,
     ) -> Self {
         let Some(cookie) = entity.get::<LightCookie3d>() else {
             return self;
         };
-        let Some(image) = warnings.resolve(entity.id(), cookie, world) else {
+        let Some(image) = CookieWarnings::resolve(entity.id(), cookie, world, warnings) else {
             return self;
         };
         let Some([right, up, forward]) = LightCookie3d::projector_axes(transform) else {
@@ -246,7 +225,11 @@ type LightQuery<L> = (EntityRef<'static>, &'static L, &'static GlobalTransform3d
 
 impl SceneLights {
     pub(super) fn capture(&mut self, world: &World, config: ShadowConfig3d) {
-        self.cookie_warnings.capture(world);
+        let mut warned = world.get_resource::<CookieWarnings>().map(|warnings| {
+            let mut entities = warnings.0.lock().unwrap_or_else(PoisonError::into_inner);
+            entities.retain(|&entity| world.get::<LightCookie3d>(entity).is_some());
+            entities
+        });
         self.ambient.clear();
         self.directional.clear();
         self.local.clear();
@@ -279,7 +262,7 @@ impl SceneLights {
                     &entity,
                     transform,
                     world,
-                    &mut self.cookie_warnings,
+                    warned.as_deref_mut(),
                 ));
             }
         }
@@ -309,7 +292,7 @@ impl SceneLights {
                     &entity,
                     transform,
                     world,
-                    &mut self.cookie_warnings,
+                    warned.as_deref_mut(),
                 ));
             }
         }
@@ -343,7 +326,7 @@ impl SceneLights {
                     &entity,
                     transform,
                     world,
-                    &mut self.cookie_warnings,
+                    warned.as_deref_mut(),
                 ));
             }
         }

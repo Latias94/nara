@@ -17,6 +17,7 @@ fn incompatible_cookie_records_one_warning_per_live_entity_in_each_world() {
     .unwrap();
     let [(mut a, light_a), (mut b, light_b)] = [(); 2].map(|()| {
         let mut world = World::new();
+        world.init_resource::<CookieWarnings>();
         let light = world
             .spawn((
                 DirectionalLight::default(),
@@ -31,15 +32,16 @@ fn incompatible_cookie_records_one_warning_per_live_entity_in_each_world() {
         assert_eq!(lights.directional.len(), 1);
         assert!(lights.directional[0].cookie.is_none());
     }
-    assert_eq!(lights.cookie_warnings.entities[&a.id()].len(), 1);
-    assert_eq!(lights.cookie_warnings.entities[&b.id()].len(), 1);
+    let warned = |world: &World| world.resource::<CookieWarnings>().0.lock().unwrap().clone();
+    assert!(warned(&a).contains(&light_a));
+    assert!(warned(&b).contains(&light_b));
     a.despawn(light_a);
     lights.capture(&a, ShadowConfig3d::default());
-    assert!(!lights.cookie_warnings.entities.contains_key(&a.id()));
-    assert!(lights.cookie_warnings.entities[&b.id()].contains(&light_b));
+    assert!(warned(&a).is_empty());
+    assert!(warned(&b).contains(&light_b));
     b.despawn(light_b);
     lights.capture(&b, ShadowConfig3d::default());
-    assert!(lights.cookie_warnings.entities.is_empty());
+    assert!(warned(&b).is_empty());
 }
 
 #[test]

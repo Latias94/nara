@@ -44,8 +44,8 @@ use nara_pbr_shader::{
 use nara_render_core::gpu::{PersistentPipelineCache, RenderViewPass};
 
 use crate::{
-    DirectionalLight, LodGroup3dHandles, LodLevel3dHandles, LodSettings3d, Material3d,
-    Material3dOptions, Material3dShaderAsset, MaterialLayoutTier, PsoPrewarmTarget,
+    DirectionalLight, LodGroup3d, LodLevel3d, LodSettings3d, Material3d, Material3dOptions,
+    Material3dShaderAsset, MaterialLayoutTier, PsoPrewarmTarget,
 };
 
 use super::*;
@@ -642,15 +642,16 @@ fn pso_manifest_prewarms_stock_and_cooked_materials_for_real_draws() {
             scale: Vec3::new(-1.0, 1.0, 1.0),
             ..Default::default()
         },
-        LodGroup3dHandles(
-            [3.0, f32::INFINITY]
-                .map(|max_distance| LodLevel3dHandles {
+        LodGroup3d {
+            levels: [Some(3.0), None]
+                .map(|max_distance| LodLevel3d {
                     max_distance,
                     mesh: handle.into(),
                     material: None,
                 })
                 .to_vec(),
-        ),
+            ..Default::default()
+        },
         LodSettings3d {
             transition_width: 2.0,
             ..Default::default()

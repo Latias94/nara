@@ -3,6 +3,27 @@ use crate::model::MeshAttributes;
 use nara_core::{Vec2, Vec3};
 
 #[test]
+fn rejects_additive_blending() {
+    let mesh = MeshAsset::from_streams(
+        vec![Vec3::ZERO, Vec3::X, Vec3::Y],
+        Indices::U16(vec![0, 1, 2]),
+        MeshAttributes::default(),
+        MeshTopology::TriangleList,
+        Vec::new(),
+    )
+    .unwrap();
+    let material = GlbExportMaterial {
+        name: "glow",
+        alpha_mode: AlphaMode::Blend(BlendMode::Additive),
+        ..Default::default()
+    };
+    assert!(matches!(
+        export_mesh_to_glb(&mesh, &material),
+        Err(GlbExportError::AdditiveBlending(name)) if name == "glow"
+    ));
+}
+
+#[test]
 fn rejects_texcoord1_without_texcoord0() {
     let mesh = MeshAsset::from_streams(
         vec![

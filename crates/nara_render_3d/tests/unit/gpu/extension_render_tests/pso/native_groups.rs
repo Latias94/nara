@@ -14,10 +14,7 @@ use nara_render_core::gpu::GpuContext;
 use super::*;
 use crate::{
     MsaaSamples, PsoPrewarmTarget,
-    gpu::{
-        material::Alpha,
-        pipeline::{DrawLayer, MeshPipeline},
-    },
+    gpu::pipeline::{DrawLayer, MeshPipeline},
 };
 
 fn request_gpu() -> GpuContext {
@@ -42,7 +39,7 @@ fn mesh_variant(format: wgpu::TextureFormat, reflected: bool) -> PassPipeline {
     PassPipeline::Mesh(
         MeshPipeline {
             topology: wgpu::PrimitiveTopology::TriangleList,
-            alpha: Alpha::Opaque,
+            alpha: PsoAlphaMode::Opaque,
             dithered: false,
             double_sided: false,
             reflected,

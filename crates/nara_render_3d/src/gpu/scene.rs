@@ -188,32 +188,31 @@ impl Background {
         let hdr = runtime_environment
             .and_then(EnvironmentMap::radiance)
             .cloned();
-        let sky = world.get::<Skybox>(camera).cloned();
+        let sky = world.get::<Skybox>(camera);
         let procedural = world.get::<ProceduralSky>(camera).copied();
         let environment = world.get::<EnvironmentMapSource>(camera);
-        (sky.is_some() || procedural.is_some() || hdr.is_some() || environment.is_some()).then(
-            || {
-                let sky = sky.unwrap_or_default();
-                let image = if hdr.is_none() {
-                    runtime_environment
-                        .and_then(|map| map.image(world))
-                        .or_else(|| {
-                            environment
-                                .and_then(|source| resolve_image_product(world, source.image))
-                        })
-                        .or_else(|| sky.image.as_ref().and_then(|image| image.resolve(world)))
-                        .cloned()
-                } else {
-                    None
-                };
-                Self::Skybox {
-                    color: sky.color,
-                    image,
-                    procedural: procedural.or(sky.procedural),
-                    hdr,
-                }
-            },
-        )
+        let image = if hdr.is_none() {
+            runtime_environment
+                .and_then(|map| map.image(world))
+                .or_else(|| {
+                    environment.and_then(|source| resolve_image_product(world, source.image))
+                })
+                .or_else(|| sky?.image.as_ref()?.resolve(world))
+                .cloned()
+        } else {
+            None
+        };
+        (sky.is_some()
+            || procedural.is_some()
+            || hdr.is_some()
+            || image.is_some()
+            || environment.is_some())
+        .then(|| Self::Skybox {
+            color: sky.map_or_else(|| Skybox::default().color, |sky| sky.color),
+            image,
+            procedural: procedural.or_else(|| sky?.procedural),
+            hdr,
+        })
     }
 
     pub(super) fn is_opaque(&self) -> bool {
@@ -244,10 +243,8 @@ impl Background {
 
 impl Scene {
     pub(super) fn reset(&mut self, instances: InstanceTable) {
-        let cookie_warnings = std::mem::take(&mut self.light_scene.cookie_warnings);
         *self = Self::default();
         self.instances = instances;
-        self.light_scene.cookie_warnings = cookie_warnings;
     }
 
     pub(super) fn capture(

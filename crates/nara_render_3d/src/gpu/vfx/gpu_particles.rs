@@ -12,7 +12,9 @@ use nara_render_core::{
     ExtractedView, RenderFramePacket, RenderTarget, RenderViewId, ViewDimension,
     gpu::WgpuRenderError,
 };
-use nara_render_data::{GpuParticlePlayback, GpuParticlePlaybackMode, RenderLayers};
+use nara_render_data::{
+    GpuParticleDimension, GpuParticlePlayback, GpuParticlePlaybackMode, RenderLayers,
+};
 use nara_scene::spatial::{GlobalTransform3d, InheritedVisibility};
 
 use crate::{
@@ -34,12 +36,10 @@ use super::{
 };
 
 const LABEL: &str = "nara_gpu_particles_3d";
-use crate::shader::builtin::{
-    GPU_PARTICLES_CS_BEGIN_WORKGROUP_SIZE, GPU_PARTICLES_CS_PREFIX_DEAD_WORKGROUP_SIZE,
-    GPU_PARTICLES_CS_RANK_DEAD_WORKGROUP_SIZE, GPU_PARTICLES_CS_SIMULATE_WORKGROUP_SIZE, dispatch,
-};
+use crate::shader::builtin::{GPU_PARTICLES_CS_RANK_DEAD_WORKGROUP_SIZE, dispatch};
 const PARTICLE_STRIDE: u64 = 80;
 const INDIRECT_BYTES: u64 = 40;
+const EMITTED_OFFSET: u64 = 5 * size_of::<u32>() as u64;
 
 type EmitterQuery = (
     EntityRef<'static>,
@@ -99,7 +99,17 @@ impl RenderFeature3d for GpuParticles {
     }
 
     fn finish_target(&mut self, frame: &RenderFramePacket, submitted: bool) {
-        if !submitted {
+        if submitted {
+            if let Some(gpu) = &mut self.gpu {
+                for (entity, target) in &self.simulations {
+                    if *target == frame.temporal_target()
+                        && let Some(state) = gpu.emitters.get_mut(entity)
+                    {
+                        state.previous_indirect = None;
+                    }
+                }
+            }
+        } else {
             self.simulations
                 .retain(|_, target| *target != frame.temporal_target());
         }
@@ -140,7 +150,7 @@ impl RenderFeature3d for GpuParticles {
                     settings: *settings,
                     transform: *transform,
                     clock: clock.clone(),
-                    identity: Arc::clone(playback.generation()),
+                    identity: Arc::clone(playback.generation(GpuParticleDimension::ThreeD)),
                     playing: playback.is_playing(),
                     collision_view: settings.collision_camera.and_then(|camera| {
                         let layers = layers.copied().unwrap_or_default();
@@ -171,12 +181,16 @@ impl RenderFeature3d for GpuParticles {
                             .as_ref()
                             .is_none_or(|token| token.is_live())
                 });
-                world
-                    .get::<GpuParticleEmitter3d>(entity)
-                    .is_some_and(|settings| settings.capacity() > 0)
+                world.get::<GpuParticleEmitter3d>(entity).is_some()
                     && world
                         .get::<GpuParticlePlayback>(entity)
-                        .is_some_and(|playback| playback.mode() != GpuParticlePlaybackMode::Stopped)
+                        .is_some_and(|playback| {
+                            playback.mode() != GpuParticlePlaybackMode::Stopped
+                                && Arc::ptr_eq(
+                                    &state.identity,
+                                    playback.generation(GpuParticleDimension::ThreeD),
+                                )
+                        })
             });
         }
     }
@@ -223,11 +237,7 @@ impl RenderFeature3d for GpuParticles {
                 capacity,
                 GPU_PARTICLES_CS_RANK_DEAD_WORKGROUP_SIZE,
             )[0];
-            let simulate = dispatch::dispatch_workgroups_1d(
-                capacity,
-                GPU_PARTICLES_CS_SIMULATE_WORKGROUP_SIZE,
-            );
-            if groups.max(simulate[0]) > device.limits().max_compute_workgroups_per_dimension {
+            if groups > device.limits().max_compute_workgroups_per_dimension {
                 return Err(WgpuRenderError::Capacity(
                     "GPU particle emitter capacity exceeds device max_compute_workgroups_per_dimension",
                 ));
@@ -235,8 +245,13 @@ impl RenderFeature3d for GpuParticles {
             let state = gpu.emitters.entry(emitter.entity).or_insert_with(|| {
                 EmitterGpu::new(context, capacity, Arc::clone(&emitter.identity))
             });
-            if state.capacity != capacity || !Arc::ptr_eq(&state.identity, &emitter.identity) {
+            if state.capacity != capacity {
+                let previous = state
+                    .previous_indirect
+                    .take()
+                    .unwrap_or_else(|| state.storage.indirect.clone());
                 *state = EmitterGpu::new(context, capacity, Arc::clone(&emitter.identity));
+                state.previous_indirect = Some(previous);
             }
             let binding = state
                 .views
@@ -284,22 +299,27 @@ impl RenderFeature3d for GpuParticles {
                 && emitter.collision_view.is_none_or(|id| id == view.view.id)
                 && claim_simulation(&mut self.simulations, emitter.entity, view.temporal.target)
             {
+                if let Some(previous) = &state.previous_indirect {
+                    context.encoder().copy_buffer_to_buffer(
+                        previous,
+                        EMITTED_OFFSET,
+                        &state.storage.indirect,
+                        EMITTED_OFFSET,
+                        size_of::<u32>() as u64,
+                    );
+                }
                 let mut compute = context.begin_compute_pass(&wgpu::ComputePassDescriptor {
                     label: Some(LABEL),
                     timestamp_writes: None,
                 });
                 compute.set_bind_group(0, &binding.compute, &[]);
-                for (pipeline, [x, y, z]) in gpu.compute.iter().zip([
-                    dispatch::dispatch_workgroups_1d(1, GPU_PARTICLES_CS_BEGIN_WORKGROUP_SIZE),
-                    [groups, 1, 1],
-                    dispatch::dispatch_workgroups_1d(
-                        1,
-                        GPU_PARTICLES_CS_PREFIX_DEAD_WORKGROUP_SIZE,
-                    ),
-                    simulate,
-                ]) {
+                for (pipeline, count) in gpu
+                    .compute
+                    .iter()
+                    .zip([1, groups, 1, groups, groups, 1, groups])
+                {
                     compute.set_pipeline(pipeline);
-                    compute.dispatch_workgroups(x, y, z);
+                    compute.dispatch_workgroups(count, 1, 1);
                 }
             }
             let key = DrawKey {
@@ -361,7 +381,7 @@ struct DeviceParticles {
     shader: wgpu::ShaderModule,
     compute_layout: wgpu::BindGroupLayout,
     draw_layout: wgpu::BindGroupLayout,
-    compute: [wgpu::ComputePipeline; 4],
+    compute: [wgpu::ComputePipeline; 7],
     draws: HashMap<DrawKey, wgpu::RenderPipeline>,
     emitters: HashMap<Entity, EmitterGpu>,
     empty_froxel_lut: wgpu::TextureView,
@@ -419,7 +439,16 @@ impl DeviceParticles {
             ],
         });
         let layout = pipeline_layout(device, &compute_layout);
-        let compute = ["cs_begin", "cs_rank_dead", "cs_prefix_dead", "cs_simulate"].map(|entry| {
+        let compute = [
+            "cs_begin",
+            "cs_rank_dead",
+            "cs_prefix_dead",
+            "cs_simulate",
+            "cs_rank_alive",
+            "cs_prefix_alive",
+            "cs_scatter_alive",
+        ]
+        .map(|entry| {
             device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
                 label: Some(LABEL),
                 layout: Some(&layout),
@@ -492,6 +521,8 @@ struct EmitterGpu {
     capacity: u32,
     identity: Arc<()>,
     storage: Storage,
+    // Keep the last submitted emission count until the new pool submits a simulation.
+    previous_indirect: Option<wgpu::Buffer>,
     views: HashMap<RenderViewId, ViewBinding>,
 }
 
@@ -514,13 +545,17 @@ impl EmitterGpu {
             capacity,
             identity,
             views: HashMap::new(),
+            previous_indirect: None,
             storage: Storage {
                 particles: buffer(context, slots * PARTICLE_STRIDE, storage),
                 alive: buffer(context, slots * 4, storage),
                 indirect: buffer(
                     context,
                     INDIRECT_BYTES,
-                    storage | wgpu::BufferUsages::INDIRECT,
+                    storage
+                        | wgpu::BufferUsages::INDIRECT
+                        | wgpu::BufferUsages::COPY_SRC
+                        | wgpu::BufferUsages::COPY_DST,
                 ),
                 ranks: buffer(context, (slots + groups) * 4, storage),
             },

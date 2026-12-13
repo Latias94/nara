@@ -16,7 +16,7 @@ mod scene_color_graph;
 fn target_only_planning_extracts_material_edits_at_the_same_world_tick() {
     use nara_render_core::gpu::RenderViewPass;
 
-    use super::material::Alpha;
+    use nara_pbr_shader::PsoAlphaMode;
 
     let mut world = scene_world();
     let image = image_target(32, 32);
@@ -37,7 +37,7 @@ fn target_only_planning_extracts_material_edits_at_the_same_world_tick() {
         let instances = &pass.scene.instances;
         instances.materials.get(instances.draws[0].material).alpha
     };
-    assert!(alpha(&pass) == Alpha::Opaque);
+    assert!(alpha(&pass) == PsoAlphaMode::Opaque);
 
     let tick = world.read_change_tick();
     world
@@ -47,7 +47,7 @@ fn target_only_planning_extracts_material_edits_at_the_same_world_tick() {
     pass.finish_frame_extraction(false);
     pass.begin_frame(&world, &[&packet]);
     pass.extract(&world, &packet, &|_, _| false);
-    assert!(alpha(&pass) == Alpha::Mask);
+    assert!(alpha(&pass) == PsoAlphaMode::Mask);
 }
 
 #[test]
@@ -56,9 +56,7 @@ fn target_only_wrapper_preserves_multi_target_materials_and_lods() {
     use nara_asset::Assets;
     use nara_render_core::gpu::{RenderViewPass, ViewGraph};
 
-    use crate::{
-        LodGroup3dHandles, LodLevel3dHandles, Material3d, Material3dOptions, MaterialLayoutTier,
-    };
+    use crate::{LodGroup3d, LodLevel3d, Material3d, Material3dOptions, MaterialLayoutTier};
 
     struct TargetOnlyWrapper(Gpu3dPass);
 
@@ -149,18 +147,21 @@ fn target_only_wrapper_preserves_multi_target_materials_and_lods() {
     world.insert_resource(server);
     world.insert_resource(meshes);
     world.spawn((
-        LodGroup3dHandles(vec![
-            LodLevel3dHandles {
-                max_distance: 6.0,
-                mesh: close_handle.into(),
-                material: None,
-            },
-            LodLevel3dHandles {
-                max_distance: 50.0,
-                mesh: far_handle.into(),
-                material: None,
-            },
-        ]),
+        LodGroup3d {
+            levels: vec![
+                LodLevel3d {
+                    max_distance: Some(6.0),
+                    mesh: close_handle.into(),
+                    material: None,
+                },
+                LodLevel3d {
+                    max_distance: Some(50.0),
+                    mesh: far_handle.into(),
+                    material: None,
+                },
+            ],
+            ..Default::default()
+        },
         unlit(Color::WHITE, AlphaMode::Opaque),
         green_hook,
         Transform3d::IDENTITY,

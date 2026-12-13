@@ -26,7 +26,7 @@ pub(crate) fn install_images(app: &mut App) -> Result<(), PluginError> {
     nara_scene::register_scene_dependency_validator(
         app,
         |world, entity, source: &Terrain3dSource| {
-            for (index, layer) in source.layers.iter().enumerate() {
+            for (index, layer) in source.settings.layers.iter().enumerate() {
                 let fields = [
                     "base_color_texture",
                     "normal_texture",
@@ -74,7 +74,7 @@ fn request_images(world: &mut World, mut requests: Local<ImageRequests>) {
         world
             .query::<&Terrain3d>()
             .iter(world)
-            .flat_map(|terrain| terrain.layers.iter())
+            .flat_map(|terrain| terrain.settings.layers.iter())
             .flat_map(layer_texture_refs)
             .flatten(),
     );

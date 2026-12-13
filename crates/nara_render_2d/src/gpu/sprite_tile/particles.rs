@@ -15,17 +15,16 @@ use nara_ecs::{
 use nara_render_core::{
     RenderFramePacket, RenderPresentationStamp, RenderTarget, ViewMapping2d,
     gpu::{ComputeShader, GpuContext, RenderPassContext, WgpuRenderError},
-    image::PreparedImageSnapshot,
+    image::PreparedImageResource,
     runtime_integration::RenderExtractSet,
 };
 pub use nara_render_data::GpuParticlePlayback;
-use nara_render_data::{GpuParticleEmitter2d, GpuParticlePlaybackMode, RenderLayers};
+use nara_render_data::{
+    GpuParticleDimension, GpuParticleEmitter2d, GpuParticlePlaybackMode, RenderLayers,
+};
 use nara_scene::spatial::{GlobalTransform2d, InheritedVisibility};
 
-use crate::{
-    material::SamplerDescriptor,
-    sprite_render::{SPRITE_RENDER_PLUGIN_ID, subtrees::SubtreeAssets},
-};
+use crate::{material::SamplerDescriptor, sprite_render::subtrees::SubtreeAssets};
 
 use super::{
     Draw, DrawGeometry, DrawPipelineKey, DrawSource, NativeScene, Projection, ViewLighting,
@@ -38,10 +37,6 @@ mod playback;
 use playback::{Playback, RecordedSteps};
 
 pub(crate) fn install(app: &mut App) -> Result<(), PluginError> {
-    crate::register_resetting_state::<GpuParticleEmitter2d, GpuParticlePlayback>(
-        app,
-        SPRITE_RENDER_PLUGIN_ID,
-    )?;
     app.world_mut()?.init_non_send::<ParticleExtraction>();
     app.add_systems(
         CoreStage::Extract,
@@ -108,7 +103,7 @@ struct EmitterSlot<T> {
 
 impl<T> EmitterSlot<T> {
     fn matches(&self, value: &GpuParticleEmitter2d, state: &GpuParticlePlayback) -> bool {
-        self.reset.as_ptr() == Arc::as_ptr(state.generation())
+        self.reset.as_ptr() == Arc::as_ptr(state.generation(GpuParticleDimension::TwoD))
             && self.capacity == value.capacity()
             && self.local_space == value.local_space
     }
@@ -124,7 +119,7 @@ impl<T> EmitterSlot<T> {
             Entry::Occupied(entry) if entry.get().matches(settings, state) => entry.into_mut(),
             entry => entry
                 .insert_entry(Self {
-                    reset: Arc::downgrade(state.generation()),
+                    reset: Arc::downgrade(state.generation(GpuParticleDimension::TwoD)),
                     capacity: settings.capacity(),
                     local_space: settings.local_space,
                     value: create(),
@@ -150,7 +145,7 @@ pub(super) struct ExtractedEmitter {
     pub(super) z: f32,
     pub(super) layers: RenderLayers,
     /// None while hidden, clipped by an invalid region, or waiting for a texture.
-    pub(super) image: Option<Option<PreparedImageSnapshot>>,
+    pub(super) image: Option<Option<PreparedImageResource>>,
     playback: EmitterPlayback,
     gpu: Rc<EmitterGpu>,
 }
@@ -190,7 +185,7 @@ fn prepare_emitters(
     if step.is_some() {
         for (entity, settings, mut state, global, ..) in &mut emitters {
             if state.is_playing() && settings.capacity() != 0 && global.affine().is_finite() {
-                let count = state.take_burst();
+                let count = state.take_burst(GpuParticleDimension::TwoD);
                 if count != 0 {
                     bursts.insert(entity, count);
                 }
@@ -209,7 +204,7 @@ fn prepare_emitters(
                 EmitterSlot::get_or_insert(startup, entity, settings, state, Playback::default)
                     .enqueue(
                         time,
-                        *settings,
+                        settings,
                         affine,
                         bursts.get(&entity).copied().unwrap_or(0),
                     );
@@ -294,7 +289,7 @@ impl DeviceParticles {
             if let Some(time) = step.filter(|_| state.is_playing()) {
                 slot.playback.borrow_mut().enqueue(
                     time,
-                    *settings,
+                    settings,
                     affine,
                     bursts.get(&entity).copied().unwrap_or(0),
                 );
@@ -326,11 +321,11 @@ impl DeviceParticles {
             let image = (visibility.is_none_or(|visibility| visibility.get())
                 && z.is_finite()
                 && settings.uv_rect.is_valid_uv())
-            .then(|| assets.image(settings.texture, settings.texture_source))
+            .then(|| assets.image(settings.texture.as_ref()))
             .flatten();
             self.emitters.push(ExtractedEmitter {
                 entity,
-                settings: *settings,
+                settings: settings.clone(),
                 playing: state.is_playing(),
                 affine,
                 z,
@@ -464,7 +459,7 @@ impl ParticleViewUniform {
         mapping: ViewMapping2d,
         presented_origin: Option<Vec2>,
     ) -> Option<Self> {
-        let settings = emitter.settings;
+        let settings = &emitter.settings;
         let camera = mapping.clip_to_world(Vec2::ZERO);
         let (affine, origin, camera) = if settings.local_space {
             let relative = presented_origin

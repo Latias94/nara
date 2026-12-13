@@ -1,6 +1,6 @@
 use nara_asset::{Assets, Handle, allocate_anonymous_handle};
 
-use nara_render_3d::{LodGroup3dHandles, LodLevel3dHandles};
+use nara_render_3d::{LodGroup3d, LodLevel3d};
 
 use super::*;
 
@@ -25,8 +25,8 @@ fn band(
     half: Vec2,
     z: f32,
     color: Color,
-    max_distance: f32,
-) -> LodLevel3dHandles {
+    max_distance: Option<f32>,
+) -> LodLevel3d {
     let mesh = quad(half);
     let mesh = MeshAsset::new(
         mesh.0
@@ -43,7 +43,7 @@ fn band(
         },
     )
     .unwrap();
-    LodLevel3dHandles {
+    LodLevel3d {
         max_distance,
         mesh: asset(world, mesh).into(),
         material: Some(unlit(color, AlphaMode::Opaque).0),
@@ -132,10 +132,13 @@ fn presented_meshes_keep_each_submission_transform_layers_and_depth_behavior() {
             Pickable3d::Triangles,
         ))
         .id();
-    let level = band(&mut world, Vec2::splat(0.4), 0.0, FAR_COLOR, f32::INFINITY);
+    let level = band(&mut world, Vec2::splat(0.4), 0.0, FAR_COLOR, None);
     let lod = world
         .spawn((
-            LodGroup3dHandles(vec![level]),
+            LodGroup3d {
+                levels: vec![level],
+                ..Default::default()
+            },
             Transform3d::from_translation(Vec3::X),
             layers,
             Pickable3d::Triangles,

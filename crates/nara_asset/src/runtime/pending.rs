@@ -65,11 +65,17 @@ impl AssetServer {
         self.enqueue_product(reference, true, false)
     }
 
-    pub(crate) fn retry_failed_product<T: Asset>(
-        &mut self,
-        reference: AssetProductRef,
-    ) -> Result<Handle<T>, AssetError> {
-        self.enqueue_product(reference, true, true)
+    /// Whether a decode deferred on a cold source product can now make progress.
+    #[must_use]
+    pub fn can_resume_deferred_load(&self, state: &LoadState) -> bool {
+        state.deferred_product().is_some_and(|reference| {
+            self.runtime.source.as_ref().is_some_and(|source| {
+                !matches!(
+                    source.backend().probe_resident(reference, None),
+                    Err(AssetLoadError::NotResident { .. })
+                )
+            })
+        })
     }
 
     /// Gets the product handle, requesting it when the handle is only reserved or was removed.
@@ -80,16 +86,46 @@ impl AssetServer {
         assets: Option<&Assets<T>>,
         states: Option<&AssetStates>,
     ) -> Result<Handle<T>, AssetError> {
-        if let Some(handle) = self.get_product_handle(reference)
-            && (assets.is_some_and(|assets| assets.get(handle).is_some())
-                || self.runtime.requests.contains_key(&handle.id())
-                || states
-                    .and_then(|states| states.state(handle.id()))
-                    .is_some_and(|state| !matches!(state.load_state(), LoadState::Removed)))
-        {
-            return Ok(handle);
+        self.request_product(reference, assets, states, true, false)
+    }
+
+    pub(crate) fn request_product<T: Asset>(
+        &mut self,
+        reference: AssetProductRef,
+        assets: Option<&Assets<T>>,
+        states: Option<&AssetStates>,
+        check_kind: bool,
+        retry_failed: bool,
+    ) -> Result<Handle<T>, AssetError> {
+        let mut retry_failed = retry_failed;
+        if let Some(handle) = self.get_product_handle(reference) {
+            let id = handle.id();
+            let state = states.and_then(|states| states.state(id));
+            let lost_value = assets.is_some_and(|assets| assets.get(handle).is_none());
+            let published = state.is_some_and(|state| state.usable_version().is_some());
+            retry_failed |= lost_value && published;
+            if self.runtime.requests.get(&id).is_some_and(|request| {
+                (!retry_failed || request.retry_failed)
+                    && states
+                        .is_none_or(|states| states.request_is_current(id, request.requested_at))
+            }) {
+                return Ok(handle);
+            }
+            let settled = match state.map(|state| state.load_state()) {
+                Some(LoadState::Loading) => true,
+                Some(LoadState::Failed { .. }) => !retry_failed,
+                Some(state @ LoadState::NotResident { .. }) => {
+                    !self.can_resume_deferred_load(state)
+                }
+                Some(LoadState::Loaded) => !lost_value,
+                Some(LoadState::Removed) => false,
+                None => assets.is_some_and(|assets| assets.get(handle).is_some()),
+            };
+            if settled {
+                return Ok(handle);
+            }
         }
-        self.load_product(reference)
+        self.enqueue_product(reference, check_kind, retry_failed)
     }
 
     /// Queues an exact, typed link from an already decoded asset. The loader verifies the kind
@@ -294,6 +330,18 @@ pub(super) fn already_settled(
     let Some(state) = world.resource::<AssetStates>().state(request.handle) else {
         return Ok(false);
     };
+    if let LoadState::NotResident { reference } = state.load_state() {
+        return if world
+            .resource::<AssetServer>()
+            .can_resume_deferred_load(state.load_state())
+        {
+            Ok(false)
+        } else {
+            Err(AssetLoadError::NotResident {
+                reference: *reference,
+            })
+        };
+    }
     if request.retry_failed && matches!(state.load_state(), LoadState::Failed { .. }) {
         return Ok(false);
     }

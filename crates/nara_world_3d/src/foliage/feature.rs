@@ -51,12 +51,16 @@ struct TerrainClipmap {
 
 impl From<&Terrain3d> for TerrainClipmap {
     fn from(terrain: &Terrain3d) -> Self {
-        let resolution = ring_resolution(terrain.ring_grid_resolution);
+        let resolution = ring_resolution(terrain.settings.ring_grid_resolution);
         Self {
             heightfield: Arc::clone(&terrain.heightfield),
             resolution,
-            rings: effective_ring_count(&terrain.heightfield, resolution, terrain.lod_rings),
-            layers: terrain.render_layers,
+            rings: effective_ring_count(
+                &terrain.heightfield,
+                resolution,
+                terrain.settings.lod_rings,
+            ),
+            layers: terrain.settings.render_layers,
         }
     }
 }
@@ -170,7 +174,7 @@ impl RenderFeature3d for FoliageFeature3d {
         if let Some((_, query)) = &self.query {
             self.fields.extend(query.iter_manual(world).filter_map(
                 |(entity, field, transform, visibility)| {
-                    if !field.enabled || !visibility.get() {
+                    if !field.settings.enabled || !visibility.get() {
                         return None;
                     }
                     let terrain = self.terrains.as_ref().and_then(|(_, query)| {

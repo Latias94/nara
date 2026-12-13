@@ -194,7 +194,7 @@ pub struct Mesh2dSource {
     pub texture: Option<AssetProductRef>,
     #[schema(default = Color::WHITE)]
     pub tint: Color,
-    #[schema(default)]
+    #[schema(default = AlphaMode::Blend(nara_asset::BlendMode::Straight))]
     pub alpha_mode: AlphaMode,
     /// Added to the entity's world Z for painter ordering.
     #[schema(default)]
@@ -303,4 +303,32 @@ fn validate_geometry(
         }
     }
     Ok((bounds_min, bounds_max))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nara_reflect::ComponentValue;
+
+    #[test]
+    fn omitted_alpha_mode_round_trips_as_straight_blend() {
+        let alpha_mode = AlphaMode::Blend(nara_asset::BlendMode::Straight);
+        let mesh = Mesh2dSource {
+            mesh: AssetProductRef::primary("0193f990-1111-7000-8001-000000000001".parse().unwrap()),
+            texture: None,
+            tint: Color::WHITE,
+            alpha_mode,
+            z_order: 0.0,
+        };
+        let ComponentValue::Map(mut fields) = mesh.encode_component().unwrap() else {
+            panic!("mesh schema must encode a record");
+        };
+        fields.remove("alpha_mode");
+        let mesh = Mesh2dSource::decode_component((&ComponentValue::Map(fields)).into()).unwrap();
+        assert_eq!(mesh.alpha_mode, alpha_mode);
+        assert_eq!(
+            Mesh2dSource::decode_postcard(&mesh.encode_postcard().unwrap()).unwrap(),
+            mesh
+        );
+    }
 }

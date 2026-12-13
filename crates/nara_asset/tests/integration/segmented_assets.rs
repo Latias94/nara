@@ -267,7 +267,45 @@ fn chunk_copy_can_read_and_cancel_its_own_flight() {
 }
 
 #[test]
-fn nested_not_resident_is_retryable_on_the_same_parent_handle() {
+fn cold_parent_load_waits_for_residency_and_reuses_the_same_handle() {
+    use std::{
+        sync::{Arc, atomic::AtomicUsize},
+        time::{Duration, Instant},
+    };
+
+    use nara_asset::{AssetProductRef, AssetResolver, AssetSlot};
+    use nara_core::AssetId;
+
+    struct CountingBackend {
+        backend: SegmentedAssetBackend,
+        reads: Arc<AtomicUsize>,
+    }
+
+    impl RuntimeAssetBackend for CountingBackend {
+        fn mode(&self) -> RuntimeAssetMode {
+            RuntimeAssetMode::Cooked
+        }
+
+        fn read_asset(
+            &self,
+            id: AssetId,
+            expected: Option<NpakEntryKind>,
+        ) -> Result<Vec<u8>, AssetLoadError> {
+            if id == key(1).source_id() {
+                self.reads.fetch_add(1, Ordering::Relaxed);
+            }
+            self.backend.read_asset(id, expected)
+        }
+
+        fn probe_resident(
+            &self,
+            reference: AssetProductRef,
+            expected: Option<NpakEntryKind>,
+        ) -> Result<(), AssetLoadError> {
+            self.backend.probe_resident(reference, expected)
+        }
+    }
+
     struct Parent(Vec<u8>);
     struct ParentLoader;
     #[derive(Debug, thiserror::Error)]
@@ -310,12 +348,16 @@ fn nested_not_resident_is_retryable_on_the_same_parent_handle() {
         assert_eq!(poll(request.as_mut()), Poll::Ready(Ok(())));
     };
     fetch(SegmentId::BOOT, &boot);
+    let reads = Arc::new(AtomicUsize::new(0));
     let mut app = App::new();
     app.add_plugin(AssetPlugin)
         .unwrap()
         .register_asset_loader(ParentLoader)
         .unwrap()
-        .set_asset_source(RuntimeAssetSource::new(backend.clone()))
+        .set_asset_source(RuntimeAssetSource::new(CountingBackend {
+            backend: backend.clone(),
+            reads: reads.clone(),
+        }))
         .unwrap();
     let world = app.world_mut().unwrap();
     assert!(
@@ -325,23 +367,61 @@ fn nested_not_resident_is_retryable_on_the_same_parent_handle() {
     let before = world
         .resource::<AssetServer>()
         .get_product_handle::<Parent>(key(1))
-        .unwrap()
-        .id();
+        .unwrap();
     assert_eq!(
         world
             .resource::<AssetStates>()
-            .state(before)
+            .state(before.id())
             .unwrap()
             .load_state(),
         &LoadState::NotResident { reference: key(2) }
     );
+
+    let request = |app: &mut App| {
+        let world = app.world_mut().unwrap();
+        for slot in [AssetSlot::Handle(before), AssetSlot::Product(key(1))] {
+            assert_eq!(AssetResolver::request(world, &slot).unwrap(), Some(before));
+        }
+    };
+    for _ in 0..8 {
+        request(&mut app);
+        app.update().unwrap();
+        assert_eq!(
+            app.world()
+                .resource::<AssetStates>()
+                .state(before.id())
+                .unwrap()
+                .load_state(),
+            &LoadState::NotResident { reference: key(2) }
+        );
+    }
+    assert_eq!(reads.load(Ordering::Relaxed), 1);
+
     fetch(LATER, &later);
-    let loaded = load_asset_sync::<Parent>(world, key(1).source_id()).unwrap();
-    assert_eq!(loaded.id(), before);
-    assert_eq!(
-        world.resource::<Assets<Parent>>().get(loaded).unwrap().0,
-        LATER_BYTES
-    );
+    let publish = |app: &mut App| {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            request(app);
+            app.update().unwrap();
+            if let Some(parent) = app.world().resource::<Assets<Parent>>().get(before) {
+                assert_eq!(parent.0, LATER_BYTES);
+                break;
+            }
+            assert!(Instant::now() < deadline, "parent did not publish");
+            std::thread::yield_now();
+        }
+    };
+    publish(&mut app);
+    request(&mut app);
+    app.update().unwrap();
+    assert_eq!(reads.load(Ordering::Relaxed), 2);
+
+    app.world_mut()
+        .unwrap()
+        .resource_mut::<Assets<Parent>>()
+        .remove(before);
+    publish(&mut app);
+    assert_eq!(reads.load(Ordering::Relaxed), 3);
 }
 
 #[test]

@@ -163,14 +163,14 @@ fn cliff() -> Terrain3d {
             .with_splat_weights(splats)
             .unwrap();
     let mut terrain = Terrain3d::new(field);
-    terrain.skirt_depth = 0.0;
-    terrain.layers[0] = TerrainLayer3d {
+    terrain.settings.skirt_depth = 0.0;
+    terrain.settings.layers[0] = TerrainLayer3d {
         base_color: Color::rgb(0.2, 0.3, 0.15),
         uv_scale: 0.0,
         ..Default::default()
     };
-    terrain.layers[3].base_color = Color::WHITE;
-    terrain.layers[3].uv_scale = 0.25;
+    terrain.settings.layers[3].base_color = Color::WHITE;
+    terrain.settings.layers[3].uv_scale = 0.25;
     terrain
 }
 
@@ -193,9 +193,9 @@ fn steep_terrain_uses_triplanar_albedo_normal_and_roughness_ao_arrays() {
     let (normal, normal_handle) = install_image(&mut world, 2);
     let (roughness_ao, roughness_ao_handle) = install_image(&mut world, 3);
     let mut terrain = cliff();
-    terrain.layers[3].base_color_texture = Some(albedo);
-    terrain.layers[3].normal_texture = Some(normal);
-    terrain.layers[3].roughness_ao_texture = Some(roughness_ao);
+    terrain.settings.layers[3].base_color_texture = Some(albedo);
+    terrain.settings.layers[3].normal_texture = Some(normal);
+    terrain.settings.layers[3].roughness_ao_texture = Some(roughness_ao);
     let terrain = world
         .spawn((terrain, Transform3d::IDENTITY, GlobalTransform3d::IDENTITY))
         .id();
@@ -257,7 +257,7 @@ fn steep_terrain_uses_triplanar_albedo_normal_and_roughness_ao_arrays() {
     let (triplanar, _) = probe.render(&world);
     let upper = probe.pixel(&triplanar, 1.0, 1.0);
     let lower = probe.pixel(&triplanar, -1.0, 1.0);
-    world.get_mut::<Terrain3d>(terrain).unwrap().layers[3].triplanar_slope_threshold = 1.0;
+    world.get_mut::<Terrain3d>(terrain).unwrap().settings.layers[3].triplanar_slope_threshold = 1.0;
     let (top_down, _) = probe.render(&world);
     let top_upper = probe.pixel(&top_down, 1.0, 1.0);
     let top_lower = probe.pixel(&top_down, -1.0, 1.0);
@@ -285,7 +285,8 @@ fn steep_terrain_uses_triplanar_albedo_normal_and_roughness_ao_arrays() {
         probe.pixel(&triplanar, 1.0, -1.0),
         "untextured splat slice should retain its tint"
     );
-    world.get_mut::<Terrain3d>(terrain).unwrap().layers[3].triplanar_slope_threshold = 0.35;
+    world.get_mut::<Terrain3d>(terrain).unwrap().settings.layers[3].triplanar_slope_threshold =
+        0.35;
 
     set_texel(&mut world, roughness_ao_handle, [255, 38, 255, 255]);
     let (occluded, _) = probe.render(&world);
@@ -326,7 +327,7 @@ fn steep_terrain_uses_triplanar_albedo_normal_and_roughness_ao_arrays() {
     world
         .resource_mut::<Assets<ImageAsset>>()
         .remove(normal_handle);
-    world.get_mut::<Terrain3d>(terrain).unwrap().layers[3].metallic = 1.0;
+    world.get_mut::<Terrain3d>(terrain).unwrap().settings.layers[3].metallic = 1.0;
     let n = Vec3::new(-6.0, 1.0, 0.0).normalize();
     let light_position = 2.0 * n.dot(Vec3::NEG_X) * n - Vec3::NEG_X;
     let specular_pose = Transform3d::from_translation(light_position)
@@ -406,7 +407,7 @@ fn terrain_array_retries_under_the_segmented_staging_budget() {
     });
     let (albedo, handle) = install_image(&mut world, 4);
     let mut terrain = cliff();
-    terrain.layers[3].base_color_texture = Some(albedo);
+    terrain.settings.layers[3].base_color_texture = Some(albedo);
     world.spawn((terrain, Transform3d::IDENTITY, GlobalTransform3d::IDENTITY));
     let pose = Transform3d::from_translation(Vec3::NEG_X * 16.0)
         .try_looking_at(Vec3::ZERO, Vec3::Y)
@@ -490,7 +491,7 @@ fn terrain_normal_detail_keeps_its_slope_under_non_uniform_and_mirrored_scale() 
     let (normal, handle) = install_image(&mut world, 5);
     let mut terrain =
         Terrain3d::new(Heightfield3dAsset::flat(SAMPLES, SAMPLES, Vec2::splat(8.0), 0.0).unwrap());
-    terrain.layers[0] = TerrainLayer3d {
+    terrain.settings.layers[0] = TerrainLayer3d {
         base_color: Color::rgb(0.55, 0.55, 0.55),
         normal_texture: Some(normal),
         uv_scale: 0.0,

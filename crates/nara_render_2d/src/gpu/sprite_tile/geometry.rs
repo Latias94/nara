@@ -85,10 +85,8 @@ impl NormalQuadInstance {
 
 pub(super) fn normal_encoding(map: &NormalMapState) -> u32 {
     match map {
-        NormalMapState::Ready(image) if image.resource().format() == ImageFormat::Bc5 => 1,
-        NormalMapState::Ready(image) if image.resource().color_space() == ImageColorSpace::Srgb => {
-            2
-        }
+        NormalMapState::Ready(image) if image.format() == ImageFormat::Bc5 => 1,
+        NormalMapState::Ready(image) if image.color_space() == ImageColorSpace::Srgb => 2,
         _ => 0,
     }
 }

@@ -6,9 +6,22 @@
 
 /// Cross-platform bit-exact deterministic PRNG (`Xoshiro256++` seeded via `SplitMix64`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
 pub struct DeterministicRng {
     state: [u64; 4],
+}
+
+#[cfg(feature = "serde")]
+impl<'de> serde::Deserialize<'de> for DeterministicRng {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(serde::Deserialize)]
+        #[serde(rename = "DeterministicRng")]
+        struct WireState {
+            state: [u64; 4],
+        }
+
+        WireState::deserialize(deserializer).map(|wire| Self::from_state(wire.state))
+    }
 }
 
 impl DeterministicRng {
@@ -141,7 +154,9 @@ impl DeterministicRng {
         if !min.is_finite() || !max.is_finite() || max <= min {
             return min;
         }
-        min + (max - min) * self.next_f32_unit()
+        let span = f64::from(max) - f64::from(min);
+        let sample = f64::from(min) + span * f64::from(self.next_f32_unit());
+        (sample as f32).min(max.next_down())
     }
 
     /// Returns `true` with probability `probability` clamped to `[0.0, 1.0]`.
@@ -264,5 +279,30 @@ mod tests {
         assert!(!rng.chance(f32::NAN));
         assert!(rng.chance(1.0));
         assert_eq!(rng.choose::<u32>(&[]), None);
+    }
+
+    #[cfg(feature = "serde")]
+    #[test]
+    fn deserialization_preserves_wire_state_and_remaps_zero() {
+        let mut restored: DeterministicRng =
+            serde_json::from_str(r#"{"state":[0,0,0,0]}"#).unwrap();
+        let mut seeded = DeterministicRng::from_seed(0);
+        assert_eq!(restored, seeded);
+        assert_eq!(restored.next_u32_bounded(3), seeded.next_u32_bounded(3));
+
+        let wire = r#"{"state":[1,2,3,4]}"#;
+        let restored: DeterministicRng = serde_json::from_str(wire).unwrap();
+        assert_eq!(restored.state(), [1, 2, 3, 4]);
+        assert_eq!(serde_json::to_string(&restored).unwrap(), wire);
+    }
+
+    #[test]
+    fn float_ranges_preserve_finiteness_and_exclude_the_upper_bound() {
+        let mut rng = DeterministicRng::from_seed(999);
+        let next = 1.0_f32.next_up();
+        for _ in 0..256 {
+            assert!((-f32::MAX..f32::MAX).contains(&rng.range_f32(-f32::MAX, f32::MAX)));
+            assert_eq!(rng.range_f32(1.0, next), 1.0);
+        }
     }
 }

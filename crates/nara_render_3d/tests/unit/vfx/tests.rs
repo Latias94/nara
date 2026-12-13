@@ -32,6 +32,156 @@ fn relative_position(position: [f64; 3], origin: Vec3) -> Vec3 {
 }
 
 #[test]
+fn deferred_texture_recovers_for_live_particles_and_trails_without_resetting_them() {
+    use nara_asset::{
+        AssetAppExt, AssetLoadError, AssetPlugin, AssetProductRef, AssetServer, AssetStates,
+        LoadState, NpakEntryKind, RuntimeAssetBackend, RuntimeAssetMode, RuntimeAssetSource,
+        image::{ImageColorSpace, ImageExtent, ImageFormat},
+    };
+    use nara_core::AssetId;
+    use nara_scene::components::{ParticleEmitter3dSource, Trail3dSource};
+    use std::{
+        sync::atomic::{AtomicBool, AtomicUsize, Ordering},
+        time::Instant,
+    };
+
+    #[derive(Clone)]
+    struct ColdImage(Arc<StagedImage>);
+
+    struct StagedImage {
+        ready: AtomicBool,
+        reads: AtomicUsize,
+        bytes: Vec<u8>,
+    }
+
+    impl RuntimeAssetBackend for ColdImage {
+        fn mode(&self) -> RuntimeAssetMode {
+            RuntimeAssetMode::Cooked
+        }
+
+        fn read_asset(
+            &self,
+            id: AssetId,
+            _: Option<NpakEntryKind>,
+        ) -> Result<Vec<u8>, AssetLoadError> {
+            self.0.reads.fetch_add(1, Ordering::Relaxed);
+            self.probe_resident(AssetProductRef::primary(id), None)?;
+            Ok(self.0.bytes.clone())
+        }
+
+        fn probe_resident(
+            &self,
+            reference: AssetProductRef,
+            _: Option<NpakEntryKind>,
+        ) -> Result<(), AssetLoadError> {
+            self.0
+                .ready
+                .load(Ordering::Relaxed)
+                .then_some(())
+                .ok_or(AssetLoadError::NotResident { reference })
+        }
+    }
+
+    let mut app = App::new();
+    app.add_plugins((
+        AssetPlugin,
+        nara_asset::image::ImagePlugin,
+        Spatial3dPlugin,
+        crate::Render3dCorePlugin,
+    ))
+    .unwrap();
+    let pixels = ImageAsset::new(
+        ImageExtent::new(1, 1),
+        ImageFormat::Rgba8,
+        ImageColorSpace::Linear,
+        vec![0, 255, 0, 255],
+    )
+    .unwrap();
+    let backend = Arc::new(StagedImage {
+        ready: AtomicBool::new(false),
+        reads: AtomicUsize::new(0),
+        bytes: pixels.encode_cooked().unwrap(),
+    });
+    app.set_asset_source(RuntimeAssetSource::new(ColdImage(backend.clone())))
+        .unwrap();
+    let texture = AssetProductRef::primary("ed887534-027e-4735-a0ff-871c4aeefab2".parse().unwrap());
+    let world = app.world_mut().unwrap();
+    let handle = world
+        .resource_mut::<AssetServer>()
+        .reserve_product::<ImageAsset>(texture)
+        .unwrap();
+    let effect = world
+        .spawn((
+            ParticleEmitter3dSource {
+                texture: Some(texture),
+                rate: 0.0,
+                ..Default::default()
+            },
+            Trail3dSource {
+                texture: Some(texture),
+                ..Default::default()
+            },
+        ))
+        .id();
+    world.spawn(Billboard3d::default().with_image(handle));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !app
+        .world()
+        .resource::<AssetStates>()
+        .state(handle.id())
+        .is_some_and(|state| state.load_state() == &LoadState::NotResident { reference: texture })
+    {
+        app.update_with_delta(Duration::ZERO).unwrap();
+        assert!(Instant::now() < deadline, "the texture load must defer");
+        std::thread::yield_now();
+    }
+
+    let world = app.world_mut().unwrap();
+    let mut emitter = world.get_mut::<ParticleEmitter3d>(effect).unwrap();
+    emitter.burst(3);
+    emitter.advance(Affine3A::IDENTITY, 0.0);
+    let mut trail = world.get_mut::<Trail3d>(effect).unwrap();
+    trail.advance(Vec3::ZERO, 0.0);
+    trail.advance(Vec3::X, 0.0);
+    assert_eq!(trail.point_count(), 2);
+    *world.get_mut::<Transform3d>(effect).unwrap() = Transform3d::from_translation(Vec3::X);
+    let mut scene = VfxScene::default();
+    scene.capture(world, RenderLayers::DEFAULT);
+    assert!(scene.styles.len() >= 3 && scene.styles.iter().all(|style| style.image.is_none()));
+    assert_eq!(backend.reads.load(Ordering::Relaxed), 1);
+
+    backend.ready.store(true, Ordering::Relaxed);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        app.update_with_delta(Duration::ZERO).unwrap();
+        scene.capture(app.world(), RenderLayers::DEFAULT);
+        if scene.styles.len() >= 3
+            && scene
+                .styles
+                .iter()
+                .all(|style| style.image.as_ref() == Some(&pixels))
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the live VFX must capture the published texture"
+        );
+        std::thread::yield_now();
+    }
+    let world = app.world();
+    assert_eq!(
+        world
+            .get::<ParticleEmitter3d>(effect)
+            .unwrap()
+            .particle_count(),
+        3
+    );
+    assert_eq!(world.get::<Trail3d>(effect).unwrap().point_count(), 2);
+    assert_eq!(backend.reads.load(Ordering::Relaxed), 2);
+}
+
+#[test]
 fn bursts_limit_live_particles_and_retire_expired_state() {
     let mut emitter = emitter();
     emitter.settings.max_particles = 2;
@@ -458,7 +608,7 @@ fn capture_admits_live_effects_only_on_active_layers() {
     emitter.burst(1);
     emitter.advance(Affine3A::IDENTITY, 0.0);
     world.spawn((emitter, particles, additive));
-    let mut ribbon = Ribbon3d::default();
+    let mut ribbon = Trail3d::default();
     ribbon.advance(Vec3::ZERO, 0.0);
     ribbon.advance(Vec3::X, 0.1);
     world.spawn((ribbon, ribbons, additive));

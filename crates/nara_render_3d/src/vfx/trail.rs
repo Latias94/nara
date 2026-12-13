@@ -1,6 +1,6 @@
 use std::collections::VecDeque;
 
-use nara_asset::AssetProductRef;
+use nara_asset::{AssetSlot, image::ImageAsset};
 use nara_core::{Color, Vec3};
 use nara_ecs::Component;
 use nara_scene::spatial::Transform3d;
@@ -23,7 +23,7 @@ pub struct TrailSettings3d {
     /// Linear tint and opacity over normalized point age, from head to tail.
     pub color: LifetimeCurve<Color>,
     /// Optional resident image product. U runs across the strip and V runs from head to tail.
-    pub texture: Option<AssetProductRef>,
+    pub texture: Option<AssetSlot<ImageAsset>>,
     /// Intersection fade distance in world units. Zero uses a hard depth test.
     pub soft_depth: f32,
     /// The sample limit, clamped to [`MAX_POINTS_PER_TRAIL`].
@@ -53,9 +53,6 @@ pub struct Trail3d {
     points: VecDeque<TrailPoint>,
     recording: bool,
 }
-
-/// A camera-facing ribbon along the entity's sampled motion.
-pub type Ribbon3d = Trail3d;
 
 impl Trail3d {
     #[must_use]

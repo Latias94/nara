@@ -7,6 +7,7 @@ use crate::shader::builtin::{
     SKIN_NORMAL_VERTEX_2D, SKIN_VERTEX_2D, SPRITE_QUAD, SPRITE_QUAD_FORWARD, SPRITE_QUAD_NORMAL,
     SPRITE_QUAD_SKIN_NORMAL, TILE_VERTEX_IMMEDIATE, TILE_VERTEX_UNIFORM, TRAIL_VERTEX_2D,
 };
+use crate::sprite_render::PreparedTexture2d;
 use crate::sprite_render::batching::{SpriteBatch, SpriteBatchKind};
 use nara_render_core::gpu::{
     GpuContext, GpuEpoch, RenderPipelineCache, WgpuRenderError, texture_layout_entry,
@@ -91,6 +92,7 @@ pub(super) struct DrawPipelineKey {
     pub(super) normal_mapped: bool,
     pub(super) flat_lit: bool,
     pub(super) stencil: bool,
+    pub(super) premultiplied_texture: bool,
 }
 
 impl DrawPipelineKey {
@@ -112,7 +114,13 @@ impl DrawPipelineKey {
             normal_mapped: false,
             flat_lit: false,
             stencil: false,
+            premultiplied_texture: false,
         }
+    }
+
+    pub(super) fn with_texture(mut self, texture: Option<&PreparedTexture2d>) -> Self {
+        self.premultiplied_texture = matches!(texture, Some(PreparedTexture2d::RenderTarget(_)));
+        self
     }
 
     fn targets(self) -> (DrawTarget, Option<DrawTarget>) {
@@ -163,6 +171,7 @@ struct PipelineKey {
     projection: Projection,
     normal_mapped: bool,
     stencil: bool,
+    premultiplied_texture: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -175,7 +184,10 @@ struct CustomPipelineKey {
 impl CustomPipelineKey {
     fn new(draw: DrawPipelineKey, material: &Material2dGeneration) -> Self {
         Self {
-            draw,
+            draw: DrawPipelineKey {
+                premultiplied_texture: false,
+                ..draw
+            },
             shader: material.shader().digest(),
             bindings: material.declaration().binding_digest(),
         }
@@ -290,6 +302,7 @@ impl Pipelines {
                             projection: draw.projection,
                             normal_mapped: draw.normal_mapped,
                             stencil: draw.stencil,
+                            premultiplied_texture: false,
                         },
                         &pipeline_layout,
                         &shader,
@@ -413,6 +426,7 @@ impl Pipelines {
                 projection: draw.projection,
                 normal_mapped: draw.normal_mapped,
                 stencil: draw.stencil,
+                premultiplied_texture: draw.premultiplied_texture,
             };
             entries
                 .get_or_try_create((key, draw.flat_lit), frame, |device| {
@@ -599,6 +613,15 @@ fn create_pipeline(
         AlphaMode::Mask { cutoff } => Some(("nara_alpha_cutoff", f64::from(cutoff))),
         _ => None,
     };
+    let mut constants = [("", 0.0); 2];
+    let mut constant_count = 0;
+    for constant in mask.into_iter().chain(
+        key.premultiplied_texture
+            .then_some(("nara_premultiplied_texture", 1.0)),
+    ) {
+        constants[constant_count] = constant;
+        constant_count += 1;
+    }
     let quad_buffer = [Some(if key.normal_mapped {
         normal_vertex_layout()
     } else {
@@ -643,12 +666,12 @@ fn create_pipeline(
                 },
             ),
             compilation_options: wgpu::PipelineCompilationOptions {
-                constants: mask.as_slice(),
+                constants: &constants[..constant_count],
                 ..Default::default()
             },
             targets: &[Some(wgpu::ColorTargetState {
                 format: key.target.format,
-                blend: blend_state(key.alpha, key.target),
+                blend: blend_state(key.alpha, key.target, key.premultiplied_texture),
                 write_mask: wgpu::ColorWrites::ALL,
             })],
         }),
@@ -657,13 +680,20 @@ fn create_pipeline(
     })
 }
 
-fn blend_state(alpha: AlphaMode, target: DrawTarget) -> Option<wgpu::BlendState> {
+fn blend_state(
+    alpha: AlphaMode,
+    target: DrawTarget,
+    premultiplied_texture: bool,
+) -> Option<wgpu::BlendState> {
     use wgpu::{BlendFactor, BlendState};
 
     let mut blend = match alpha {
         AlphaMode::Opaque | AlphaMode::Mask { .. } => BlendState::REPLACE,
         AlphaMode::Blend(mode) => nara_render_core::gpu::material_blend_state(mode),
     };
+    if premultiplied_texture && alpha.is_blended() {
+        blend.color.src_factor = BlendFactor::One;
+    }
     if target.coverage_only {
         blend.color.src_factor = BlendFactor::Zero;
     }

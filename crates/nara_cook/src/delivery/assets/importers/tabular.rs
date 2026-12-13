@@ -7,7 +7,7 @@ pub(super) fn register(importers: &mut ImporterRegistry) -> Result<(), ImportErr
     // Tabular formats need an explicit sidecar to select the document role and settings.
     importers.register_limited_path_independent_adapter(
         TabularFormat::TableCsv.importer(),
-        "nara.csv-table.ntbl.v2",
+        "nara.csv-table.ntbl.v1",
         TabularFormat::TableCsv.source_limit(),
         |bytes, context| {
             let table = parse_table(bytes, context.meta())?.into_table();
@@ -22,12 +22,12 @@ pub(super) fn register(importers: &mut ImporterRegistry) -> Result<(), ImportErr
     for (format, version, parse) in [
         (
             TabularFormat::LocaleCsv,
-            "nara.csv-loc.nloc.v2",
+            "nara.csv-loc.nloc.v1",
             loc::parse_csv_localization as LocaleParser,
         ),
         (
             TabularFormat::LocalePo,
-            "nara.po-loc.nloc.v2",
+            "nara.po-loc.nloc.v1",
             loc::parse_po_localization as LocaleParser,
         ),
     ] {

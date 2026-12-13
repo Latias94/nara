@@ -163,12 +163,13 @@ mod native {
                 for column in x.clone() {
                     let actual = self.pixel(column, row);
                     let expected = other.pixel(column, row);
-                    for channel in 0..4 {
+                    for channel in 0..3 {
                         assert!(
                             actual[channel].abs_diff(expected[channel]) <= 1,
                             "({column}, {row}) channel {channel}: left {actual:?} vs right {expected:?}"
                         );
                     }
+                    assert_eq!(actual[3], expected[3], "({column}, {row}) alpha");
                 }
             }
         }
@@ -800,18 +801,20 @@ mod native {
             for _ in 0..4 {
                 render.draw(&world, &cameras);
             }
-            let is_cpu_msaa = msaa == MsaaSamples::X4
-                && render.gpu.adapter().get_info().device_type == wgpu::DeviceType::Cpu;
+            let is_cpu_adapter =
+                render.gpu.adapter().get_info().device_type == wgpu::DeviceType::Cpu;
             let mut steady_baseline: Option<FogFrame> = None;
             for frame in 0..8 {
                 let fog = render.draw(&world, &cameras);
                 assert_eq!(fog.work.created_buffer_calls, 0, "{msaa:?} frame {frame}");
                 assert_eq!(fog.work.created_texture_calls, 0, "{msaa:?} frame {frame}");
                 assert_eq!(fog.fog_passes, 1);
-                if is_cpu_msaa {
-                    // Splitting the 4x MSAA sRGB resolve from the opaque pass into LoadOp::Load
-                    // OpaqueComposite introduces a 1-LSB sRGB round-trip drift on Mesa llvmpipe
-                    // even when zero-fog pixels discard; steady fog frames remain bit-exact.
+                if is_cpu_adapter {
+                    // On Mesa llvmpipe, opening the LoadOp::Load + StoreOp::Store OpaqueComposite
+                    // pass on a 64x64 tile that also contains fogged background pixels flushes the
+                    // whole Rgba8UnormSrgb tile back through linear->sRGB (1-LSB RGB round-trip
+                    // drift even when zero-fog slab pixels discard). Alpha and steady fog frames
+                    // remain bit-exact, and hardware GPUs stay bit-exact against clear.
                     fog.assert_region_within_1lsb(&clear, 116..140, 63..81);
                     if let Some(baseline) = &steady_baseline {
                         fog.assert_region_equals(baseline, 116..140, 63..81);

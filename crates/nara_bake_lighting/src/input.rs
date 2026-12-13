@@ -175,7 +175,7 @@ impl<'a> Products<'a> {
         let Some(reference) = component
             .texture
             .as_ref()
-            .and_then(nara_asset::TextureRef::product_ref)
+            .and_then(nara_asset::AssetSlot::product_ref)
             .filter(|_| component.intensity > 0.0)
         else {
             return Ok(None);

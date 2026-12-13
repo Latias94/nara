@@ -128,9 +128,8 @@ fn wave_11d_2d_rigs_and_emitters_round_trip_through_scene_cook() {
     )));
     round_trip(MeshSkin2d {
         skeleton: Some(entity(5).into()),
-        normal_map_source: Some(AssetProductRef::primary(heightfield())),
+        normal_map: Some(AssetProductRef::primary(heightfield()).into()),
         normal_scale: 0.75,
-        ..Default::default()
     });
     round_trip(GpuParticleEmitter2d {
         max_particles: 65_001,
@@ -140,7 +139,7 @@ fn wave_11d_2d_rigs_and_emitters_round_trip_through_scene_cook() {
         },
         seed: 99,
         layers: RenderLayerMask::layer(63),
-        texture_source: Some(AssetProductRef::primary(heightfield())),
+        texture: Some(AssetProductRef::primary(heightfield()).into()),
         layer: -3,
         local_space: true,
         ..Default::default()
@@ -158,7 +157,10 @@ fn colored_outline_and_uuid_camera_targets_round_trip_through_scene_cook() {
 fn terrain_source_requires_four_splat_layers() {
     for count in [0, 3, 5] {
         let source = Terrain3dSource {
-            layers: vec![TerrainLayer3d::default(); count],
+            settings: TerrainSettings3d {
+                layers: vec![TerrainLayer3d::default(); count],
+                ..Default::default()
+            },
             ..Default::default()
         };
         assert!(source.encode_component().is_err());
@@ -542,36 +544,40 @@ schema_test!(
     terrain_source,
     Terrain3dSource {
         heightfield: Some(AssetProductRef::primary(heightfield())),
-        layers: vec![
-            TerrainLayer3d {
-                roughness: 0.3,
-                base_color_texture: Some(
-                    AssetProductRef::named(heightfield(), "base-color").unwrap()
-                ),
-                normal_texture: Some(AssetProductRef::named(heightfield(), "normal").unwrap()),
-                roughness_ao_texture: Some(
-                    AssetProductRef::named(heightfield(), "roughness-ao").unwrap()
-                ),
-                uv_scale: 0.4,
-                triplanar_blend_sharpness: 6.0,
-                ..Default::default()
-            };
-            4
-        ],
-        slope_layer: Some(2),
-        lod_rings: 6,
-        render_layers: RenderLayers::layer(7),
-        ..Default::default()
+        settings: TerrainSettings3d {
+            layers: vec![
+                TerrainLayer3d {
+                    roughness: 0.3,
+                    base_color_texture: Some(
+                        AssetProductRef::named(heightfield(), "base-color").unwrap()
+                    ),
+                    normal_texture: Some(AssetProductRef::named(heightfield(), "normal").unwrap()),
+                    roughness_ao_texture: Some(
+                        AssetProductRef::named(heightfield(), "roughness-ao").unwrap()
+                    ),
+                    uv_scale: 0.4,
+                    triplanar_blend_sharpness: 6.0,
+                    ..Default::default()
+                };
+                4
+            ],
+            slope_layer: Some(2),
+            lod_rings: 6,
+            render_layers: RenderLayers::layer(7),
+            ..Default::default()
+        },
     }
 );
 schema_test!(
     foliage_source,
     FoliageField3dSource {
         heightfield: Some(AssetProductRef::primary(heightfield())),
-        splat_channel: Some(2),
-        seed: 221,
-        wind_direction: Vec2::X,
-        max_blades: 505,
-        ..Default::default()
+        settings: FoliageSettings3d {
+            splat_channel: Some(2),
+            seed: 221,
+            wind_direction: Vec2::X,
+            max_blades: 505,
+            ..Default::default()
+        },
     }
 );

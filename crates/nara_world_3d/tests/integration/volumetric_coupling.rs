@@ -458,11 +458,11 @@ fn world_features_preserve_surface_and_volume_history_at_fifty_kilometres() {
         .unwrap(),
     );
     let mut terrain = Terrain3d::new(Arc::clone(&ground));
-    terrain.layers[0].base_color = Color::rgb(0.28, 0.19, 0.09);
+    terrain.settings.layers[0].base_color = Color::rgb(0.28, 0.19, 0.09);
     let mut grass = FoliageField3d::new(ground);
-    grass.min_elevation = base.y + 0.3;
-    grass.spacing = 0.5;
-    grass.view_distance = 55.0;
+    grass.settings.min_elevation = base.y + 0.3;
+    grass.settings.spacing = 0.5;
+    grass.settings.view_distance = 55.0;
     world.spawn((
         terrain,
         grass,

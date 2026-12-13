@@ -54,7 +54,7 @@ impl Default for TerrainLayer3d {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Component, Schema)]
+#[derive(Clone, Debug, PartialEq, Component, Schema, Default)]
 #[schema(
     id = "nara.Terrain3dSource",
     version = 1,
@@ -66,6 +66,12 @@ impl Default for TerrainLayer3d {
 #[require(Transform3d)]
 pub struct Terrain3dSource {
     pub heightfield: Option<AssetProductRef>,
+    #[schema(default)]
+    pub settings: TerrainSettings3d,
+}
+
+#[derive(Clone, Debug, PartialEq, SchemaValue)]
+pub struct TerrainSettings3d {
     /// Exactly four material layers, in heightfield splat channel order.
     pub layers: Vec<TerrainLayer3d>,
     pub slope_layer: Option<u8>,
@@ -83,9 +89,9 @@ pub struct Terrain3dSource {
 
 impl Terrain3dSource {
     pub fn validate(&self) -> Result<(), ComponentCodecError> {
-        if self.layers.len() != 4 {
+        if self.settings.layers.len() != 4 {
             return Err(ComponentCodecError::invalid_field(
-                "layers",
+                "settings.layers",
                 "four terrain layers",
             ));
         }
@@ -93,10 +99,9 @@ impl Terrain3dSource {
     }
 }
 
-impl Default for Terrain3dSource {
+impl Default for TerrainSettings3d {
     fn default() -> Self {
         Self {
-            heightfield: None,
             layers: vec![TerrainLayer3d::default(); 4],
             slope_layer: None,
             slope_start: 0.15,
@@ -109,7 +114,7 @@ impl Default for Terrain3dSource {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Component, Schema)]
+#[derive(Clone, Debug, PartialEq, Component, Schema, Default)]
 #[schema(
     id = "nara.FoliageField3dSource",
     version = 1,
@@ -120,6 +125,12 @@ impl Default for Terrain3dSource {
 #[require(Transform3d)]
 pub struct FoliageField3dSource {
     pub heightfield: Option<AssetProductRef>,
+    #[schema(default)]
+    pub settings: FoliageSettings3d,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, SchemaValue)]
+pub struct FoliageSettings3d {
     /// Maximum visible blades per view, clamped to `1..=524_288`.
     pub max_blades: u32,
     pub view_distance: f32,
@@ -152,10 +163,9 @@ pub struct FoliageField3dSource {
     pub enabled: bool,
 }
 
-impl Default for FoliageField3dSource {
+impl Default for FoliageSettings3d {
     fn default() -> Self {
         Self {
-            heightfield: None,
             max_blades: 262_144,
             view_distance: 85.0,
             lod_distance: 35.0,

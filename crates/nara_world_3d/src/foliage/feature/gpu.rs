@@ -80,9 +80,11 @@ impl FoliageUniform {
         let field = &surface.component;
         let splats = &field.heightfield;
         let terrain = clipmap.map_or(splats, |clipmap| &clipmap.heightfield);
-        let distance = finite(field.view_distance, 85.0).clamp(0.1, 100_000.0);
+        let distance = finite(field.settings.view_distance, 85.0).clamp(0.1, 100_000.0);
         // At most 1024 cells per axis, including the partial cells at both ends.
-        let spacing = finite(field.spacing, 0.30).max(0.01).max(distance / 511.0);
+        let spacing = finite(field.settings.spacing, 0.30)
+            .max(0.01)
+            .max(distance / 511.0);
         let camera = view.raster_origin();
         let world_camera = view.temporal.world_position_f64(camera);
         let transform = surface.world_from_local;
@@ -122,18 +124,22 @@ impl FoliageUniform {
         });
         let [x_bits, z_bits] =
             [x.count, z.count].map(|count| count.next_power_of_two().trailing_zeros());
-        let direction = field.wind_direction.try_normalize().unwrap_or(Vec2::X);
-        let frequency = finite(field.wind_gust_scale, 0.42).clamp(0.0, 16.0);
+        let direction = field
+            .settings
+            .wind_direction
+            .try_normalize()
+            .unwrap_or(Vec2::X);
+        let frequency = finite(field.settings.wind_gust_scale, 0.42).clamp(0.0, 16.0);
         let gust_direction = direction * 0.63 + Vec2::new(-direction.y, direction.x) * 0.84;
         let spatial_phase = |axis: Vec2| {
             (f64::from(axis.x) * world_camera.x + f64::from(axis.y) * world_camera.z)
                 * f64::from(frequency)
         };
-        let phase = f64::from(finite(field.wind_speed, 1.8)) * elapsed;
+        let phase = f64::from(finite(field.settings.wind_speed, 1.8)) * elapsed;
         let rolling = (phase - spatial_phase(direction)).rem_euclid(std::f64::consts::TAU) as f32;
         let gust =
             (phase * 0.61 - spatial_phase(gust_direction)).rem_euclid(std::f64::consts::TAU) as f32;
-        let globals = if field.use_world_wind {
+        let globals = if field.settings.use_world_wind {
             nara_render_data::GlobalShaderParams::new(
                 wind_field.params,
                 wind_field.time_seconds,
@@ -142,7 +148,7 @@ impl FoliageUniform {
         } else {
             Default::default()
         };
-        let minimum_height = finite(field.blade_height_min, 0.38).clamp(0.01, 64.0);
+        let minimum_height = finite(field.settings.blade_height_min, 0.38).clamp(0.01, 64.0);
 
         let [row_x, row_y, row_z, row_w] = view
             .raster_relative_world_to_clip
@@ -200,14 +206,14 @@ impl FoliageUniform {
             field: [
                 terrain.columns() as u32,
                 terrain.rows() as u32,
-                field.seed,
-                field.splat_channel.map_or(4, u32::from),
+                field.settings.seed,
+                field.settings.splat_channel.map_or(4, u32::from),
             ],
             terrain: [
                 size.x,
                 size.y,
                 terrain.height_scale(),
-                (f64::from(finite(field.min_elevation, 0.35))
+                (f64::from(finite(field.settings.min_elevation, 0.35))
                     - view.temporal.world_origin_offset[1]) as f32,
             ],
             splat_grid: [
@@ -221,31 +227,35 @@ impl FoliageUniform {
             morph_bands: [0.50, 0.72, 0.75, 1.0],
             rings,
             limits: [
-                finite(field.max_slope_cos, 0.78).clamp(0.0, 1.0),
-                finite(field.splat_threshold, 0.25).clamp(0.0, 1.0),
+                finite(field.settings.max_slope_cos, 0.78).clamp(0.0, 1.0),
+                finite(field.settings.splat_threshold, 0.25).clamp(0.0, 1.0),
                 distance,
-                finite(field.lod_distance, 35.0).clamp(0.0, distance * 0.99),
+                finite(field.settings.lod_distance, 35.0).clamp(0.0, distance * 0.99),
             ],
             blade: [
-                finite(field.blade_width, 0.07).clamp(0.002, 16.0),
+                finite(field.settings.blade_width, 0.07).clamp(0.002, 16.0),
                 minimum_height,
-                finite(field.blade_height_max, 0.85).clamp(minimum_height, 64.0),
-                field.max_blades.clamp(1, MAX_BLADES).min(device_capacity) as f32,
+                finite(field.settings.blade_height_max, 0.85).clamp(minimum_height, 64.0),
+                field
+                    .settings
+                    .max_blades
+                    .clamp(1, MAX_BLADES)
+                    .min(device_capacity) as f32,
             ],
             wind: [
                 direction.x,
                 direction.y,
-                finite(field.wind_strength, 0.30).clamp(0.0, 1.5),
+                finite(field.settings.wind_strength, 0.30).clamp(0.0, 1.5),
                 frequency,
             ],
             globals,
             interactors: [0; 4],
             phases: [rolling, gust, pixel_x, pixel_y],
             colors: [
-                field.root_color,
-                field.tip_color,
-                field.dry_tip_color,
-                field.subsurface_color,
+                field.settings.root_color,
+                field.settings.tip_color,
+                field.settings.dry_tip_color,
+                field.settings.subsurface_color,
             ]
             .map(|color| rgb(color).extend(0.0).to_array()),
         })

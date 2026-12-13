@@ -882,16 +882,16 @@ mod gpu {
         .unwrap();
         let field = Arc::new(source.clone().with_splat_weights(weights).unwrap());
         let mut terrain = Terrain3d::new(Arc::clone(&field));
-        for layer in &mut terrain.layers {
+        for layer in &mut terrain.settings.layers {
             layer.base_color = Color::rgb(0.33, 0.155, 0.065);
             layer.uv_scale = 0.2;
         }
         let mut grass = FoliageField3d::new(field);
-        grass.max_blades = 200_000;
-        grass.splat_channel = Some(1);
+        grass.settings.max_blades = 200_000;
+        grass.settings.splat_channel = Some(1);
         // Keep the meadow's blades visible after resolving this wide, low-resolution view.
-        grass.spacing = 0.21;
-        grass.blade_width = 0.11;
+        grass.settings.spacing = 0.21;
+        grass.settings.blade_width = 0.11;
         let transform = Transform3d::from_translation(Vec3::new(0.4, 0.2, 0.0));
         let world_from_local = GlobalTransform3d::from_transform(transform);
         let landscape = world
@@ -1004,10 +1004,10 @@ mod gpu {
         let original = FoliageField3d::new(field);
         let mut red_grass = original.clone();
         let rose = Color::rgb(0.65, 0.025, 0.11);
-        red_grass.root_color = rose;
-        red_grass.tip_color = rose;
-        red_grass.dry_tip_color = rose;
-        red_grass.subsurface_color = rose;
+        red_grass.settings.root_color = rose;
+        red_grass.settings.tip_color = rose;
+        red_grass.settings.dry_tip_color = rose;
+        red_grass.settings.subsurface_color = rose;
         let green_layer = RenderLayers::layer(0);
         let red_layer = RenderLayers::layer(1);
         world.spawn((original, green_layer));
@@ -1090,16 +1090,16 @@ mod gpu {
             .unwrap(),
         );
         let mut terrain = Terrain3d::new(Arc::clone(&field));
-        terrain.ring_grid_resolution = 16;
-        terrain.lod_rings = 2;
-        for layer in &mut terrain.layers {
+        terrain.settings.ring_grid_resolution = 16;
+        terrain.settings.lod_rings = 2;
+        for layer in &mut terrain.settings.layers {
             layer.base_color = Color::rgb(0.33, 0.155, 0.065);
         }
         let mut grass = FoliageField3d::new(field);
-        grass.min_elevation = 1.18;
-        grass.spacing = 0.13;
-        grass.blade_width = 0.13;
-        grass.wind_strength = 0.0;
+        grass.settings.min_elevation = 1.18;
+        grass.settings.spacing = 0.13;
+        grass.settings.blade_width = 0.13;
+        grass.settings.wind_strength = 0.0;
         let ground = world.spawn((terrain.clone(), grass)).id();
         let camera = world
             .spawn((
@@ -1159,9 +1159,9 @@ mod gpu {
         let mut world = scene();
         let field = Arc::new(Heightfield3dAsset::flat(9, 9, Vec2::splat(16.0), 1.0).unwrap());
         let mut grass = FoliageField3d::new(field);
-        grass.max_blades = 32;
-        grass.spacing = 0.15;
-        grass.blade_width = 0.13;
+        grass.settings.max_blades = 32;
+        grass.settings.spacing = 0.15;
+        grass.settings.blade_width = 0.13;
         let field = world.spawn(grass).id();
         let camera = world
             .spawn((Camera3d::default(), HdrSettings::linear()))
@@ -1201,7 +1201,11 @@ mod gpu {
                 "a stationary view selected different blades"
             );
         }
-        world.get_mut::<FoliageField3d>(field).unwrap().max_blades = 8_192;
+        world
+            .get_mut::<FoliageField3d>(field)
+            .unwrap()
+            .settings
+            .max_blades = 8_192;
         let (frames, _) = capture.draw(&world, &[image], &[front]);
         let uncapped = frames[0]
             .iter()
@@ -1221,11 +1225,11 @@ mod gpu {
         let mut world = scene();
         let field = Arc::new(Heightfield3dAsset::flat(9, 9, Vec2::splat(1.9), 0.5).unwrap());
         let mut grass = FoliageField3d::new(field);
-        grass.view_distance = 3.5;
-        grass.spacing = 0.01;
-        grass.blade_width = 0.006;
-        grass.blade_height_min = 0.055;
-        grass.blade_height_max = 0.10;
+        grass.settings.view_distance = 3.5;
+        grass.settings.spacing = 0.01;
+        grass.settings.blade_width = 0.006;
+        grass.settings.blade_height_min = 0.055;
+        grass.settings.blade_height_max = 0.10;
         let field = world.spawn(grass).id();
         let camera = world
             .spawn((Camera3d::default(), HdrSettings::linear()))
@@ -1277,7 +1281,7 @@ mod gpu {
         let mut world = scene();
         let field = Arc::new(Heightfield3dAsset::flat(9, 9, Vec2::splat(10.0), 1.0).unwrap());
         let mut grass = FoliageField3d::new(field);
-        grass.max_blades = 4_096;
+        grass.settings.max_blades = 4_096;
         let field = world.spawn(grass).id();
         let camera = world
             .spawn((Camera3d::default(), HdrSettings::linear()))
@@ -1301,7 +1305,11 @@ mod gpu {
                 .created_buffer_calls
         };
         assert_eq!(buffers(&world), 0);
-        world.get_mut::<FoliageField3d>(field).unwrap().max_blades = 32;
+        world
+            .get_mut::<FoliageField3d>(field)
+            .unwrap()
+            .settings
+            .max_blades = 32;
         for _ in 0..60 {
             assert_eq!(buffers(&world), 0);
         }
@@ -1311,11 +1319,19 @@ mod gpu {
             "replace only the oversized blade buffer"
         );
         assert_eq!(buffers(&world), 0);
-        world.get_mut::<FoliageField3d>(field).unwrap().enabled = false;
+        world
+            .get_mut::<FoliageField3d>(field)
+            .unwrap()
+            .settings
+            .enabled = false;
         for _ in 0..61 {
             assert_eq!(buffers(&world), 0);
         }
-        world.get_mut::<FoliageField3d>(field).unwrap().enabled = true;
+        world
+            .get_mut::<FoliageField3d>(field)
+            .unwrap()
+            .settings
+            .enabled = true;
         assert!(buffers(&world) >= 3, "rebuild the expired slot on return");
         assert_eq!(buffers(&world), 0);
     }
@@ -1327,7 +1343,7 @@ mod gpu {
         let mut world = scene();
         let field = Arc::new(Heightfield3dAsset::flat(2, 2, Vec2::splat(8.0), 1.0).unwrap());
         let mut grass = FoliageField3d::new(field);
-        grass.max_blades = 1024;
+        grass.settings.max_blades = 1024;
         world.spawn(grass);
         let camera = world
             .spawn((Camera3d::default(), HdrSettings::linear()))
@@ -1457,16 +1473,16 @@ mod gpu {
         let mut world = scene();
         let field = Arc::new(Heightfield3dAsset::flat(2, 2, Vec2::new(0.70, 0.65), 1.0).unwrap());
         let mut grass = FoliageField3d::new(field);
-        grass.max_blades = 1;
-        grass.spacing = 0.35;
-        grass.blade_width = 0.28;
-        grass.blade_height_min = 1.15;
-        grass.blade_height_max = 1.15;
-        grass.wind_strength = 0.58;
+        grass.settings.max_blades = 1;
+        grass.settings.spacing = 0.35;
+        grass.settings.blade_width = 0.28;
+        grass.settings.blade_height_min = 1.15;
+        grass.settings.blade_height_max = 1.15;
+        grass.settings.wind_strength = 0.58;
         let green_color = Color::rgb(0.025, 0.33, 0.02);
-        grass.root_color = green_color;
-        grass.tip_color = green_color;
-        grass.dry_tip_color = green_color;
+        grass.settings.root_color = green_color;
+        grass.settings.tip_color = green_color;
+        grass.settings.dry_tip_color = green_color;
         let patches = [-1.35, 0.0, 1.35];
         let fields = patches.map(|x| {
             let pose = GlobalTransform3d::from_transform(Transform3d::from_xyz(x, 0.0, 0.0));
@@ -1533,9 +1549,12 @@ mod gpu {
             let mut shifts = [0.0; 3];
             for (i, x) in patches.into_iter().enumerate() {
                 let velocity = wind.sample_wind(Vec2::new(roots[i], 0.0), time);
-                let expected =
-                    height * height * grass.blade_height_min * grass.wind_strength * velocity.x
-                        / (2.0 + velocity.length());
+                let expected = height
+                    * height
+                    * grass.settings.blade_height_min
+                    * grass.settings.wind_strength
+                    * velocity.x
+                    / (2.0 + velocity.length());
                 shifts[i] = centerline(pixels, x, height) - rest[i];
                 assert!(
                     (shifts[i] - expected).abs() < 0.07,
@@ -1561,9 +1580,9 @@ mod gpu {
 
         for entity in fields {
             let mut grass = world.get_mut::<FoliageField3d>(entity).unwrap();
-            grass.use_world_wind = false;
-            grass.wind_direction = -Vec2::X;
-            grass.wind_gust_scale = 0.0;
+            grass.settings.use_world_wind = false;
+            grass.settings.wind_direction = -Vec2::X;
+            grass.settings.wind_gust_scale = 0.0;
         }
         world.resource_mut::<VirtualTime>().elapsed = Duration::ZERO;
         let (local, report) = capture.draw(&world, &[image], &[view]);
@@ -1612,17 +1631,21 @@ mod gpu {
         let terrain = world
             .spawn(Terrain3dSource {
                 heightfield: Some(product),
-                ring_grid_resolution: 16,
-                ..Default::default()
+                settings: nara_render_data::TerrainSettings3d {
+                    ring_grid_resolution: 16,
+                    ..Default::default()
+                },
             })
             .id();
         let foliage = [0, 1].map(|seed| {
             world
                 .spawn(FoliageField3dSource {
                     heightfield: Some(product),
-                    max_blades: 1024,
-                    seed,
-                    ..Default::default()
+                    settings: nara_render_data::FoliageSettings3d {
+                        max_blades: 1024,
+                        seed,
+                        ..Default::default()
+                    },
                 })
                 .id()
         });
@@ -1657,8 +1680,8 @@ mod gpu {
             .unwrap()
             .get_mut::<FoliageField3dSource>(foliage[0])
             .unwrap();
-        source.seed = 42;
-        source.tip_color = Color::rgb(0.15, 0.42, 0.07);
+        source.settings.seed = 42;
+        source.settings.tip_color = Color::rgb(0.15, 0.42, 0.07);
         app.update().unwrap();
         assert_eq!(
             app.world()
@@ -1726,11 +1749,11 @@ mod gpu {
         let mut capture = Capture::new(560, 288);
         let map = Arc::new(Heightfield3dAsset::flat(2, 2, Vec2::new(2.6, 1.3), 1.0).unwrap());
         let mut grass = FoliageField3d::new(map);
-        grass.spacing = 0.135;
-        grass.wind_strength = 0.0;
-        grass.blade_width = 0.082;
-        grass.blade_height_min = 0.95;
-        grass.blade_height_max = 1.10;
+        grass.settings.spacing = 0.135;
+        grass.settings.wind_strength = 0.0;
+        grass.settings.blade_width = 0.082;
+        grass.settings.blade_height_min = 0.95;
+        grass.settings.blade_height_max = 1.10;
         for x in [-1.6, 1.6] {
             world.spawn((grass.clone(), Transform3d::from_xyz(x, 0.0, 0.0)));
         }
@@ -1939,7 +1962,7 @@ mod gpu {
         });
         let field = Arc::new(Heightfield3dAsset::flat(2, 2, Vec2::splat(9.0), 1.0).unwrap());
         let mut grass = FoliageField3d::new(field);
-        grass.wind_strength = 0.0;
+        grass.settings.wind_strength = 0.0;
         world.spawn(grass);
         let camera = world
             .spawn((Camera3d::default(), HdrSettings::linear()))

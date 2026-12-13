@@ -17,8 +17,8 @@ use nara_asset::{
 use nara_core::{Affine3A, Color, Vec2, Vec3};
 use nara_ecs::World;
 use nara_render_3d::{
-    Camera3d, EnvironmentMap, LodGroup3dHandles, LodLevel3dHandles, Mesh3d, MultiMesh3d,
-    MultiMesh3dInstance, MultiMesh3dInstances, NotShadowCaster, Projection3d, ReflectionCapture3d,
+    Camera3d, EnvironmentMap, LodGroup3d, LodLevel3d, Mesh3d, MultiMesh3d, MultiMesh3dInstance,
+    MultiMesh3dInstances, NotShadowCaster, Projection3d, ReflectionCapture3d,
     ReflectionCaptureMode, ReflectionProbe3d, Render3dCorePlugin, RenderLayers, SsrSettings,
     StandardMaterial, TaaSettings, geometry,
 };
@@ -481,11 +481,14 @@ fn capture_selects_probe_only_lod_and_batches_visible_multimeshes() {
         .insert(mesh, (*box_mesh).clone());
     let lod_material = emissive(Vec3::X).0;
     world.spawn((
-        LodGroup3dHandles(vec![LodLevel3dHandles {
-            max_distance: 3.25,
-            mesh: mesh.into(),
-            material: Some(lod_material),
-        }]),
+        LodGroup3d {
+            levels: vec![LodLevel3d {
+                max_distance: Some(3.25),
+                mesh: mesh.into(),
+                material: Some(lod_material),
+            }],
+            ..Default::default()
+        },
         CAPTURE_LAYER,
         NotShadowCaster,
         Transform3d::from_translation(Vec3::new(0.0, 0.0, 3.0)),

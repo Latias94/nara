@@ -14,7 +14,7 @@ use nara_scene::spatial::GlobalTransform3d;
 use nara_window::{PrimaryWindowId, WindowId};
 
 use crate::{
-    LodGroup3d, LodGroup3dHandles, LodSettings3d, LodState, NotShadowCaster, ShadowLodPolicy,
+    LodGroup3d, LodSettings3d, LodState, NotShadowCaster, ShadowLodPolicy,
     lod::{Band, LodDraw, LodSnapshots, Selection, capture_bands, select, transition},
 };
 
@@ -125,7 +125,7 @@ impl DrawRequest {
 
 #[derive(Clone, Copy)]
 struct ViewSelection {
-    config: (Tick, Option<Tick>, u32),
+    config: (Tick, u32),
     camera: Option<Entity>,
     applied: Selection,
     filtered_distance: Option<f32>,
@@ -225,26 +225,19 @@ impl LodFrame {
         transform: &GlobalTransform3d,
         layers: RenderLayers,
     ) {
-        let handles = entity.get_ref::<LodGroup3dHandles>();
-        capture_bands(&mut self.bands, &group, handles.as_deref());
+        capture_bands(&mut self.bands, &group);
         self.assets.clear();
         self.requests.clear();
-        if let Some(handles) = &handles {
-            for level in &handles.0 {
-                let draw = self
-                    .snapshots
-                    .resolve(world, &level.mesh, level.material.as_ref());
-                self.assets.push(draw);
-            }
-        } else if let Some(state) = entity.get::<LodState>() {
-            self.assets.extend(
-                group
-                    .levels
-                    .iter()
-                    .enumerate()
-                    .map(|(index, level)| state.draw(index, level).cloned()),
-            );
-        }
+        let state = entity.get::<LodState>();
+        self.assets
+            .extend(group.levels.iter().enumerate().map(|(index, level)| {
+                state
+                    .and_then(|state| state.draw(index, level).cloned())
+                    .or_else(|| {
+                        self.snapshots
+                            .resolve(world, &level.mesh, level.material.as_ref())
+                    })
+            }));
 
         let settings = entity.get::<LodSettings3d>().copied().unwrap_or_default();
         let transition_width = if settings.transition_width.is_finite() {
@@ -252,11 +245,7 @@ impl LodFrame {
         } else {
             0.0
         };
-        let config = (
-            group.last_changed(),
-            handles.as_ref().map(DetectChanges::last_changed),
-            transition_width.to_bits(),
-        );
+        let config = (group.last_changed(), transition_width.to_bits());
         let margin = if group.hysteresis.is_finite() {
             group.hysteresis.max(0.0)
         } else {

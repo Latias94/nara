@@ -679,7 +679,7 @@ fn resolve_sprite_material<'a>(
             Some(handle) => extracted
                 .image(handle)
                 .map_or(NormalMapState::Pending, |snapshot| {
-                    NormalMapState::Ready(snapshot.clone())
+                    NormalMapState::Ready(snapshot.resource().clone())
                 }),
         },
         extension,

@@ -1,5 +1,6 @@
 use nara_asset::{
-    AssetDependencyEdge, AssetDependencyKind, AssetProductRef, AssetReferenceDemand, NpakEntryKind,
+    AssetDependencyEdge, AssetDependencyKind, AssetProductRef, AssetReferenceDemand, AssetSlot,
+    NpakEntryKind,
 };
 use nara_audio::AudioClipSource;
 use nara_render_data::{ColorGradingSettings, GpuParticleEmitter2d, MeshSkin2d};
@@ -69,9 +70,9 @@ pub(crate) fn visit_component_links(
         row.get::<ColorGradingSettings>()
             .and_then(ColorGradingSettings::lut_product),
         row.get::<MeshSkin2d>()
-            .and_then(|skin| skin.normal_map_source),
+            .and_then(|skin| skin.normal_map.as_ref()?.product_ref()),
         row.get::<GpuParticleEmitter2d>()
-            .and_then(|emitter| emitter.texture_source),
+            .and_then(|emitter| emitter.texture.as_ref().and_then(AssetSlot::product_ref)),
     ]
     .into_iter()
     .flatten()

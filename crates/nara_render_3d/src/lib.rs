@@ -95,10 +95,7 @@ pub use gpu::{
 #[cfg(feature = "wgpu")]
 pub use lightmap::*;
 #[cfg(feature = "wgpu")]
-pub use lod::{
-    LodGroup3d, LodGroup3dHandles, LodLevel3d, LodLevel3dHandles, LodSettings3d, LodState,
-    ShadowLodPolicy,
-};
+pub use lod::{LodGroup3d, LodLevel3d, LodSettings3d, LodState, ShadowLodPolicy};
 #[cfg(feature = "wgpu")]
 pub use material::{
     MATERIAL_3D_HOOK_ABI_VERSION, Material3d, Material3dOptions, Material3dResourceLayout,
@@ -152,8 +149,8 @@ pub mod prelude {
         Billboard3d, BillboardAlignment3d, Decal3d, DecalCoverage3d, DecalMaterial3d,
         EmissionShape3d, GpuParticleEmitter3d, GpuParticlePlayback, GpuParticlePlaybackMode,
         GpuParticleSpawnShape3d, LifetimeCurve, NotDecalReceiver, ParticleEmitter3d,
-        ParticleSettings3d, ParticleShape3d, Ribbon3d, Trail3d, TrailSettings3d, VfxBlend3d,
-        VfxBlendMode, VfxSimulationSet,
+        ParticleSettings3d, ParticleShape3d, Trail3d, TrailSettings3d, VfxBlend3d, VfxBlendMode,
+        VfxSimulationSet,
     };
     #[cfg(feature = "wgpu")]
     pub use crate::{
@@ -161,15 +158,14 @@ pub mod prelude {
         DayNightCycle3d, DayNightMoonLight, DayNightSample, DayNightSunLight, DirectionalLight,
         EnvironmentMap, EnvironmentSettings3d, FeatureDescriptor, FeatureFlags, Fog3d, FogMode3d,
         GtaoSettings, IrradianceProbe3d, IrradianceSh3d, LightCookie3d, Lightmap3d,
-        Lightmap3dSource, LightmapAtlas3d, LightmapUvRect, LightmapUvSet, LodGroup3d,
-        LodGroup3dHandles, LodLevel3d, LodLevel3dHandles, LodSettings3d, LodState, Material3d,
-        Material3dOptions, Material3dShaderAsset, MaterialInstanceData3d, MaterialLayoutTier,
-        Mesh3d, MeshColliderMode, ModelAnimations, ModelNode3d, ModelScene3d, ModelSceneOverrides,
-        MorphTargetNames3d, MotionVectors3d, MultiMesh3d, MultiMesh3dInstance,
-        MultiMesh3dInstances, NotShadowCaster, NotShadowReceiver, Outline3d, PointLight,
-        ProceduralSky, ProjectedLightMask, ReflectionCapture3d, ReflectionCaptureMode,
-        ReflectionProbe3d, Render3dCorePlugin, Render3dShared, RenderFeature3d,
-        RenderFeature3dAppExt, RenderFeature3dCascades, RenderFeature3dLighting,
+        Lightmap3dSource, LightmapAtlas3d, LightmapUvRect, LightmapUvSet, LodGroup3d, LodLevel3d,
+        LodSettings3d, LodState, Material3d, Material3dOptions, Material3dShaderAsset,
+        MaterialInstanceData3d, MaterialLayoutTier, Mesh3d, MeshColliderMode, ModelAnimations,
+        ModelNode3d, ModelScene3d, ModelSceneOverrides, MorphTargetNames3d, MotionVectors3d,
+        MultiMesh3d, MultiMesh3dInstance, MultiMesh3dInstances, NotShadowCaster, NotShadowReceiver,
+        Outline3d, PointLight, ProceduralSky, ProjectedLightMask, ReflectionCapture3d,
+        ReflectionCaptureMode, ReflectionProbe3d, Render3dCorePlugin, Render3dShared,
+        RenderFeature3d, RenderFeature3dAppExt, RenderFeature3dCascades, RenderFeature3dLighting,
         RenderFeature3dPrepare, RenderFeature3dStage, RenderFeature3dView, RenderLayers,
         SELECTION_OUTLINE_3D_PASS_ID, ShadowBias3d, ShadowConfig3d, ShadowLodPolicy, SkinnedMesh,
         Skybox, SpotLight, TemporalJitter3d, TextureRef, ViewBlackboard, ViewFrameContext3d,

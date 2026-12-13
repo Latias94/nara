@@ -5,13 +5,13 @@ use std::{
 
 use nara_asset::AssetProductRef;
 use nara_pbr_shader::{
-    CompiledMaterial3d, Material3dShaderAsset, PsoAlphaMode, PsoManifest, PsoManifestEntry,
-    PsoPassMask, stock_shader_digest,
+    CompiledMaterial3d, Material3dShaderAsset, PsoManifest, PsoManifestEntry, PsoPassMask,
+    stock_shader_digest,
 };
 
 use super::{
-    Alpha, DrawLayer, DrawPass, MaterialPipelineKey, MeshPipeline, MsaaSamples, PassPipeline,
-    PipelineKey, Pipelines, groups::GroupShader,
+    DrawLayer, DrawPass, MaterialPipelineKey, MeshPipeline, MsaaSamples, PassPipeline, PipelineKey,
+    Pipelines, groups::GroupShader,
 };
 
 /// Color attachments and MSAA modes the host plans to render.
@@ -164,11 +164,7 @@ fn expand(
 ) -> HashSet<PassPipeline> {
     let mesh = MeshPipeline {
         topology: MeshPipeline::topology(entry.topology),
-        alpha: match entry.alpha {
-            PsoAlphaMode::Opaque => Alpha::Opaque,
-            PsoAlphaMode::Mask => Alpha::Mask,
-            PsoAlphaMode::Blend(mode) => Alpha::Blend(mode),
-        },
+        alpha: entry.alpha,
         dithered: false,
         reflected: false,
         double_sided: entry.double_sided,

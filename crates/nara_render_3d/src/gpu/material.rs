@@ -143,32 +143,6 @@ pub(super) struct SurfaceData {
     layer_sources: [ScalarSource; SCALAR_COUNT],
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
-pub(super) enum Alpha {
-    Opaque,
-    Mask,
-    Blend(BlendMode),
-}
-
-impl Alpha {
-    pub(super) const fn blend(self) -> Option<BlendMode> {
-        match self {
-            Self::Blend(mode) => Some(mode),
-            _ => None,
-        }
-    }
-}
-
-impl From<AlphaMode> for Alpha {
-    fn from(mode: AlphaMode) -> Self {
-        match mode {
-            AlphaMode::Opaque => Self::Opaque,
-            AlphaMode::Mask { .. } => Self::Mask,
-            AlphaMode::Blend(mode) => Self::Blend(mode),
-        }
-    }
-}
-
 #[derive(Default)]
 pub(super) struct MaterialImages {
     slots: [SampledSlot; MATERIAL_MAPS],

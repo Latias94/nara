@@ -6,7 +6,7 @@ use std::{
     },
 };
 
-use nara_asset::{AssetProductRef, Handle, image::ImageAsset};
+use nara_asset::{AssetSlot, image::ImageAsset};
 use nara_core::{Color, Vec2, Vec4};
 use nara_ecs::Component;
 use nara_reflect::{
@@ -299,11 +299,8 @@ pub struct MultiMesh2d {
     pub size: Vec2,
     #[schema(default)]
     pub texture: Option<TextureRef>,
-    #[schema(skip)]
-    pub normal_map: Option<Handle<ImageAsset>>,
-    /// Durable scene reference used when there is no explicit normal map handle.
     #[schema(default)]
-    pub normal_map_source: Option<AssetProductRef>,
+    pub normal_map: Option<AssetSlot<ImageAsset>>,
     #[schema(default = 1.0)]
     pub normal_scale: f32,
     #[schema(default)]
@@ -311,7 +308,7 @@ pub struct MultiMesh2d {
     /// Added to the entity's world Z for painter ordering.
     #[schema(default)]
     pub z_order: f32,
-    #[schema(default)]
+    #[schema(default = AlphaMode::Blend(nara_asset::BlendMode::Straight))]
     pub alpha_mode: AlphaMode,
     #[schema(default = true)]
     pub lit: bool,
@@ -325,7 +322,6 @@ impl Default for MultiMesh2d {
             size: Vec2::splat(32.0),
             texture: None,
             normal_map: None,
-            normal_map_source: None,
             normal_scale: 1.0,
             layer: 0,
             z_order: 0.0,
@@ -350,5 +346,29 @@ impl MultiMesh2d {
     pub const fn rect(mut self, size: Vec2) -> Self {
         self.size = size;
         self
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nara_reflect::ComponentValue;
+
+    #[test]
+    fn omitted_alpha_mode_round_trips_as_straight_blend() {
+        let ComponentValue::Map(mut fields) = MultiMesh2d::default().encode_component().unwrap()
+        else {
+            panic!("multi-mesh schema must encode a record");
+        };
+        fields.remove("alpha_mode");
+        let mesh = MultiMesh2d::decode_component((&ComponentValue::Map(fields)).into()).unwrap();
+        assert_eq!(
+            mesh.alpha_mode,
+            AlphaMode::Blend(nara_asset::BlendMode::Straight)
+        );
+        assert_eq!(
+            MultiMesh2d::decode_postcard(&mesh.encode_postcard().unwrap()).unwrap(),
+            mesh
+        );
     }
 }

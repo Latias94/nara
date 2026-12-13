@@ -73,13 +73,17 @@ fn source_hydration_tracks_residency_settings_revision_and_removal() {
         .spawn((
             Terrain3dSource {
                 heightfield: Some(reference),
-                lod_rings: 5,
-                ..Default::default()
+                settings: nara_render_data::TerrainSettings3d {
+                    lod_rings: 5,
+                    ..Default::default()
+                },
             },
             FoliageField3dSource {
                 heightfield: Some(reference),
-                seed: 42,
-                ..Default::default()
+                settings: nara_render_data::FoliageSettings3d {
+                    seed: 42,
+                    ..Default::default()
+                },
             },
         ))
         .id();
@@ -94,11 +98,11 @@ fn source_hydration_tracks_residency_settings_revision_and_removal() {
         .insert(handle, asset);
     app.update().unwrap();
     let terrain = app.world().get::<Terrain3d>(entity).unwrap();
-    assert_eq!(terrain.lod_rings, 5);
+    assert_eq!(terrain.settings.lod_rings, 5);
     assert_eq!(terrain.heightfield.generation(), revision);
     let resident = terrain.heightfield.clone();
     let foliage = app.world().get::<FoliageField3d>(entity).unwrap();
-    assert_eq!(foliage.seed, 42);
+    assert_eq!(foliage.settings.seed, 42);
     assert_eq!(foliage.heightfield.generation(), revision);
     app.update().unwrap();
     assert!(Arc::ptr_eq(
@@ -109,15 +113,31 @@ fn source_hydration_tracks_residency_settings_revision_and_removal() {
         .unwrap()
         .get_mut::<Terrain3dSource>(entity)
         .unwrap()
+        .settings
         .lod_rings = 3;
     app.world_mut()
         .unwrap()
         .get_mut::<FoliageField3dSource>(entity)
         .unwrap()
+        .settings
         .seed = 77;
     app.update().unwrap();
-    assert_eq!(app.world().get::<Terrain3d>(entity).unwrap().lod_rings, 3);
-    assert_eq!(app.world().get::<FoliageField3d>(entity).unwrap().seed, 77);
+    assert_eq!(
+        app.world()
+            .get::<Terrain3d>(entity)
+            .unwrap()
+            .settings
+            .lod_rings,
+        3
+    );
+    assert_eq!(
+        app.world()
+            .get::<FoliageField3d>(entity)
+            .unwrap()
+            .settings
+            .seed,
+        77
+    );
     let replacement = Heightfield3dAsset::flat(3, 4, Vec2::splat(12.0), 4.0).unwrap();
     let revision = replacement.generation();
     app.world_mut()
@@ -209,12 +229,12 @@ fn authored_terrain_requests_and_publishes_layer_images() {
         heightfield: Some(heightfield),
         ..Default::default()
     };
-    source.layers[3].base_color_texture = Some(image);
+    source.settings.layers[3].base_color_texture = Some(image);
     let terrain = world.spawn(source).id();
     assert!(resolve_image_product(world, image).is_none());
     app.update().unwrap();
     let runtime = app.world().entity(terrain).get_ref::<Terrain3d>().unwrap();
-    assert_eq!(runtime.layers[3].base_color_texture, Some(image));
+    assert_eq!(runtime.settings.layers[3].base_color_texture, Some(image));
     let hydration_tick = runtime.last_changed();
 
     let deadline = std::time::Instant::now() + Duration::from_secs(2);
@@ -372,12 +392,12 @@ fn authored_fields_share_the_gpu_heightfield_key_across_appearance_edits() {
         .unwrap()
         .get_mut::<FoliageField3dSource>(first)
         .unwrap();
-    source.seed = 23;
-    source.tip_color = nara_core::Color::WHITE;
+    source.settings.seed = 23;
+    source.settings.tip_color = nara_core::Color::WHITE;
     app.update().unwrap();
     let foliage = app.world().get::<FoliageField3d>(first).unwrap();
-    assert_eq!(foliage.seed, 23);
-    assert_eq!(foliage.tip_color, nara_core::Color::WHITE);
+    assert_eq!(foliage.settings.seed, 23);
+    assert_eq!(foliage.settings.tip_color, nara_core::Color::WHITE);
     assert!(Arc::ptr_eq(&resident, &foliage.heightfield));
 }
 
@@ -411,17 +431,19 @@ fn unchanged_nan_fields_do_not_reinsert_runtime_components() {
     world
         .get_mut::<Terrain3dSource>(entity)
         .unwrap()
+        .settings
         .skirt_depth = f32::NAN;
     world
         .get_mut::<FoliageField3dSource>(entity)
         .unwrap()
+        .settings
         .spacing = f32::NAN;
     app.update().unwrap();
     let row = app.world().entity(entity);
     let terrain = row.get_ref::<Terrain3d>().unwrap();
     let foliage = row.get_ref::<FoliageField3d>().unwrap();
-    assert!(terrain.skirt_depth.is_nan());
-    assert!(foliage.spacing.is_nan());
+    assert!(terrain.settings.skirt_depth.is_nan());
+    assert!(foliage.settings.spacing.is_nan());
     let ticks = (terrain.last_changed(), foliage.last_changed());
     for _ in 0..2 {
         app.update().unwrap();

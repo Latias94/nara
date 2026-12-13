@@ -84,15 +84,11 @@ fn extract(
                 return None;
             }
             let image = images.texture(mesh.texture.as_ref())?;
-            let (normal, normal_scale) = skin.filter(|_| palette.is_some() && !unlit).map_or(
-                (NormalMapState::Absent, 1.0),
-                |skin| {
-                    (
-                        images.normal(skin.normal_map, skin.normal_map_source),
-                        skin.normal_scale,
-                    )
-                },
-            );
+            let (normal, normal_scale) = skin
+                .filter(|_| palette.is_some() && !unlit)
+                .map_or((NormalMapState::Absent, 1.0), |skin| {
+                    (images.normal(skin.normal_map.as_ref()), skin.normal_scale)
+                });
             Some(ExtractedMesh2d {
                 entity,
                 instance: mesh.clone(),

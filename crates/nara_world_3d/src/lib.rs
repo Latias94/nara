@@ -42,9 +42,10 @@ pub use interactors::{
 pub use nara_asset::{Heightfield3dAsset, Heightfield3dLoader, HeightfieldError};
 pub use nara_render_data::{
     DepthOfFieldSettings, FogGridDimensions, FogVolume3d, FogVolumeBlend3d, FogVolumeShape3d,
-    FoliageField3dSource, MotionBlurSettings, OceanSpectrumConfig, SsrSettings, TaaSettings,
-    Terrain3dSource, TerrainLayer3d, VolumetricClouds3d, VolumetricFog3d, VolumetricGodrays3d,
-    Water3d, WaterFloater3d, WaterSurfaceSample, WaterWaveModel,
+    FoliageField3dSource, FoliageSettings3d, MotionBlurSettings, OceanSpectrumConfig, SsrSettings,
+    TaaSettings, Terrain3dSource, TerrainLayer3d, TerrainSettings3d, VolumetricClouds3d,
+    VolumetricFog3d, VolumetricGodrays3d, Water3d, WaterFloater3d, WaterSurfaceSample,
+    WaterWaveModel,
 };
 pub use terrain::Terrain3d;
 #[cfg(feature = "render")]
@@ -64,12 +65,12 @@ pub mod prelude {
     pub use crate::TerrainCollider3d;
     pub use crate::{
         FogGridDimensions, FogVolume3d, FogVolumeBlend3d, FogVolumeShape3d, FoliageField3d,
-        FoliageField3dSource, GeneratedTreeLods, Heightfield3dAsset, Heightfield3dLoader,
-        HeightfieldError, InteractorShape3d, OceanSpectrumConfig, ProceduralTree3d, Terrain3d,
-        Terrain3dSource, TerrainLayer3d, TreeGenerationError, TreeParams, TreePreset,
-        VolumetricClouds3d, VolumetricFog3d, VolumetricGodrays3d, Water3d, WaterFloater3d,
-        WaterSurfaceSample, WaterWaveModel, World3dSimulationPlugin, WorldInteractor3d,
-        WorldInteractorState3d,
+        FoliageField3dSource, FoliageSettings3d, GeneratedTreeLods, Heightfield3dAsset,
+        Heightfield3dLoader, HeightfieldError, InteractorShape3d, OceanSpectrumConfig,
+        ProceduralTree3d, Terrain3d, Terrain3dSource, TerrainLayer3d, TerrainSettings3d,
+        TreeGenerationError, TreeParams, TreePreset, VolumetricClouds3d, VolumetricFog3d,
+        VolumetricGodrays3d, Water3d, WaterFloater3d, WaterSurfaceSample, WaterWaveModel,
+        World3dSimulationPlugin, WorldInteractor3d, WorldInteractorState3d,
     };
     #[cfg(feature = "render")]
     pub use crate::{

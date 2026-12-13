@@ -84,18 +84,27 @@ impl<T: Asset> AssetResolver<T> {
         world: &mut World,
         slot: &AssetSlot<T>,
     ) -> Result<Option<Handle<T>>, AssetError> {
-        Self::request_with_retry(world, slot, false)
+        Self::request_in_world(world, slot, true, false)
     }
 
     /// Requests the product again after a load error. A failed refresh continues to expose
     /// its previously published value until a new candidate commits.
     pub fn retry(world: &mut World, slot: &AssetSlot<T>) -> Result<Option<Handle<T>>, AssetError> {
-        Self::request_with_retry(world, slot, true)
+        Self::request_in_world(world, slot, true, true)
     }
 
-    fn request_with_retry(
+    /// Requests a slot from a decoded typed link. Kind validation still occurs in the loader.
+    pub fn request_linked(
         world: &mut World,
         slot: &AssetSlot<T>,
+    ) -> Result<Option<Handle<T>>, AssetError> {
+        Self::request_in_world(world, slot, false, false)
+    }
+
+    fn request_in_world(
+        world: &mut World,
+        slot: &AssetSlot<T>,
+        check_kind: bool,
         retry: bool,
     ) -> Result<Option<Handle<T>>, AssetError> {
         match slot {
@@ -112,11 +121,12 @@ impl<T: Asset> AssetResolver<T> {
         }
         world
             .try_resource_scope(|world: &mut World, mut server: Mut<AssetServer>| {
-                Self::request_from(
+                Self::request_from_resources(
                     slot,
                     &mut server,
                     world.get_resource::<AssetStates>(),
                     world.get_resource::<Assets<T>>(),
+                    check_kind,
                     retry,
                 )
             })
@@ -131,32 +141,38 @@ impl<T: Asset> AssetResolver<T> {
         assets: Option<&Assets<T>>,
         retry_failed: bool,
     ) -> Result<Option<Handle<T>>, AssetError> {
-        let (reference, handle) = match slot {
-            AssetSlot::Product(reference) => (*reference, server.get_product_handle(*reference)),
-            AssetSlot::Handle(handle) => match server.product(handle.id()) {
-                Some(reference) => (reference, Some(*handle)),
-                None => return Ok(Some(*handle)),
-            },
-            AssetSlot::Inline(_) => return Ok(None),
+        Self::request_from_resources(slot, server, states, assets, true, retry_failed)
+    }
+
+    fn request_from_resources(
+        slot: &AssetSlot<T>,
+        server: &mut AssetServer,
+        states: Option<&AssetStates>,
+        assets: Option<&Assets<T>>,
+        check_kind: bool,
+        retry_failed: bool,
+    ) -> Result<Option<Handle<T>>, AssetError> {
+        let Some(reference) = Self::product_reference(slot, server) else {
+            return Ok(match slot {
+                AssetSlot::Handle(handle) => Some(*handle),
+                _ => None,
+            });
         };
-        if let Some(handle) = handle {
-            let state = states.and_then(|states| states.state(handle.id()));
-            let failed =
-                state.is_some_and(|state| matches!(state.load_state(), LoadState::Failed { .. }));
-            let needs_residency = assets.is_some_and(|assets| assets.get(handle).is_none())
-                && state.is_some()
-                && states
-                    .is_some_and(|states| states.missing_asset_load_version(handle.id()).is_some());
-            if failed && (retry_failed || needs_residency) {
-                return server.retry_failed_product(reference).map(Some);
-            }
-            if needs_residency {
-                return server.load_product(reference).map(Some);
-            }
-        }
         server
-            .get_or_load_product(reference, assets, states)
+            .request_product(reference, assets, states, check_kind, retry_failed)
             .map(Some)
+    }
+
+    /// Finds the source product of a product slot or a product-backed handle.
+    pub fn product_reference(
+        slot: &AssetSlot<T>,
+        server: &AssetServer,
+    ) -> Option<crate::AssetProductRef> {
+        match slot {
+            AssetSlot::Product(reference) => Some(*reference),
+            AssetSlot::Handle(handle) => server.product(handle.id()),
+            AssetSlot::Inline(_) => None,
+        }
     }
 }
 

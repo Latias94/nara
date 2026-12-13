@@ -382,7 +382,7 @@ fn ground(field: &Heightfield3dAsset, x: f32, z: f32) -> Vec3 {
 
 fn spawn_landscape(world: &mut World, field: &Arc<Heightfield3dAsset>) {
     let mut terrain = Terrain3d::new(field.clone());
-    terrain.layers = [
+    terrain.settings.layers = [
         (0xc9ac7d, 2.1),
         (0x4f982c, 1.1),
         (0x659839, 1.5),
@@ -392,12 +392,13 @@ fn spawn_landscape(world: &mut World, field: &Arc<Heightfield3dAsset>) {
         base_color: srgb(hex),
         uv_scale,
         ..Default::default()
-    });
-    terrain.slope_layer = Some(3);
-    terrain.slope_start = 0.07;
-    terrain.slope_end = 0.26;
-    terrain.lod_rings = 5;
-    terrain.ring_grid_resolution = 96;
+    })
+    .to_vec();
+    terrain.settings.slope_layer = Some(3);
+    terrain.settings.slope_start = 0.07;
+    terrain.settings.slope_end = 0.26;
+    terrain.settings.lod_rings = 5;
+    terrain.settings.ring_grid_resolution = 96;
     let terrain = world
         .spawn((
             Name::new("Terraced heightfield"),
@@ -407,24 +408,24 @@ fn spawn_landscape(world: &mut World, field: &Arc<Heightfield3dAsset>) {
         .id();
 
     let mut grass = FoliageField3d::new(field.clone()).with_terrain(terrain);
-    grass.splat_channel = Some(1);
-    grass.splat_threshold = 0.29;
-    grass.max_blades = 190_000;
-    grass.spacing = 0.29;
-    grass.view_distance = 74.0;
-    grass.lod_distance = 31.0;
-    grass.min_elevation = WATER_LEVEL + 0.05;
-    grass.max_slope_cos = 0.75;
-    grass.blade_width = 0.051;
-    grass.blade_height_min = 0.16;
-    grass.blade_height_max = 0.54;
-    grass.root_color = srgb(0x42782a);
-    grass.tip_color = srgb(0xa2d64a);
-    grass.dry_tip_color = srgb(0xe0cc66);
-    grass.subsurface_color = srgb(0xcfe15e);
-    grass.use_world_wind = true;
-    grass.wind_strength = 0.36;
-    grass.seed = 8_619;
+    grass.settings.splat_channel = Some(1);
+    grass.settings.splat_threshold = 0.29;
+    grass.settings.max_blades = 190_000;
+    grass.settings.spacing = 0.29;
+    grass.settings.view_distance = 74.0;
+    grass.settings.lod_distance = 31.0;
+    grass.settings.min_elevation = WATER_LEVEL + 0.05;
+    grass.settings.max_slope_cos = 0.75;
+    grass.settings.blade_width = 0.051;
+    grass.settings.blade_height_min = 0.16;
+    grass.settings.blade_height_max = 0.54;
+    grass.settings.root_color = srgb(0x42782a);
+    grass.settings.tip_color = srgb(0xa2d64a);
+    grass.settings.dry_tip_color = srgb(0xe0cc66);
+    grass.settings.subsurface_color = srgb(0xcfe15e);
+    grass.settings.use_world_wind = true;
+    grass.settings.wind_strength = 0.36;
+    grass.settings.seed = 8_619;
     world.spawn((Name::new("Wind-swept spring grass"), grass));
 
     world.spawn((

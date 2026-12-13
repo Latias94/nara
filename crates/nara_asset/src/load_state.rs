@@ -50,6 +50,17 @@ pub enum LoadState {
     Removed,
 }
 
+impl LoadState {
+    /// The exact product whose source bytes were missing during the last decode.
+    #[must_use]
+    pub const fn deferred_product(&self) -> Option<crate::AssetProductRef> {
+        match self {
+            Self::NotResident { reference } => Some(*reference),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AssetState {
     version: AssetVersion,

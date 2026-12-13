@@ -1237,7 +1237,7 @@ fn record_component_links(
                 .push((owner, heightfield, NpakEntryKind::Heightfield, true));
         }
         if let Some(terrain) = terrain {
-            for layer in &terrain.layers {
+            for layer in &terrain.settings.layers {
                 for texture in [
                     layer.base_color_texture,
                     layer.normal_texture,
@@ -1367,7 +1367,9 @@ fn record_component_links(
                 mesh.texture
                     .as_ref()
                     .and_then(nara_asset::TextureRef::product_ref),
-                mesh.normal_map_source,
+                mesh.normal_map
+                    .as_ref()
+                    .and_then(nara_asset::AssetSlot::product_ref),
             ]
             .into_iter()
             .flatten()
