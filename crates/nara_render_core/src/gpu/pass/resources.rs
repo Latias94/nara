@@ -1,6 +1,6 @@
 use crate::gpu::GpuAllocationId;
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     sync::Arc,
 };
 
@@ -20,6 +20,13 @@ use crate::gpu::{
 };
 
 const HISTORY_IDLE_FRAMES: u64 = 4;
+const MAX_HISTORY_PAIRS: usize = 64;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(in crate::gpu) struct HistoryGroup {
+    pub requests: Vec<(PersistentTextureKey, PooledTextureDescriptor)>,
+    pub optional: bool,
+}
 
 fn frame_texture_cache(backend: wgpu::Backend) -> TextureCache {
     // WebGPU completion is asynchronous. Leave room for a second full frame while the
@@ -55,6 +62,7 @@ struct PersistentTextures {
     current: usize,
     temporal_generation: u64,
     last_written: u64,
+    written: bool,
 }
 
 impl PersistentTextures {
@@ -271,9 +279,12 @@ pub struct GpuFrameResources {
     pub(in crate::gpu) textures: TextureCache,
     persistent_textures: TextureCache,
     transients: Vec<Arc<TextureLease>>,
+    retained: Vec<Box<dyn Send + Sync>>,
     committed_frames: u64,
     persistent: HashMap<PersistentTextureKey, PersistentTextures>,
     pending_persistent: HashMap<PersistentTextureKey, PersistentTextures>,
+    planned_history: HashMap<PersistentTextureKey, PooledTextureDescriptor>,
+    skipped_history: HashSet<PersistentTextureKey>,
     temporal: HashMap<RenderViewId, TemporalState>,
     pending_temporal: HashMap<RenderViewId, TemporalState>,
     in_flight_history: VecDeque<(u64, GpuSubmission)>,
@@ -292,11 +303,14 @@ impl GpuFrameResources {
             frame: 0,
             view_frame_context_3d: HashMap::new(),
             textures: frame_texture_cache(context.adapter().get_info().backend),
-            persistent_textures: TextureCache::with_max_active(128),
+            persistent_textures: TextureCache::with_max_active(2 * MAX_HISTORY_PAIRS),
             transients: Vec::new(),
+            retained: Vec::new(),
             committed_frames: 0,
             persistent: HashMap::new(),
             pending_persistent: HashMap::new(),
+            planned_history: HashMap::new(),
+            skipped_history: HashSet::new(),
             temporal: HashMap::new(),
             pending_temporal: HashMap::new(),
             in_flight_history: VecDeque::new(),
@@ -312,6 +326,7 @@ impl GpuFrameResources {
         self.view_exposure.clear();
         self.pending_temporal.clear();
         self.pending_persistent.clear();
+        self.retained.clear();
         self.frame = self.frame.saturating_add(1);
         self.images
             .retain(|_, used_at| self.frame.saturating_sub(used_at) <= 3);
@@ -385,10 +400,15 @@ impl GpuFrameResources {
         );
     }
 
-    pub(in crate::gpu) fn discard_view_history(&mut self, views: &[crate::ExtractedView]) {
+    pub(in crate::gpu) fn retained(&mut self) -> &mut Vec<Box<dyn Send + Sync>> {
+        &mut self.retained
+    }
+
+    pub(in crate::gpu) fn discard_target_history(&mut self, frame: &crate::RenderFramePacket) {
+        let target = frame.temporal_target();
         self.pending_persistent
-            .retain(|key, _| !views.iter().any(|view| view.id == key.view));
-        for view in views {
+            .retain(|key, _| key.target != target);
+        for view in frame.views() {
             self.pending_temporal.remove(&view.id);
             self.view_exposure.remove(&view.id);
         }
@@ -422,7 +442,10 @@ impl GpuFrameResources {
             }
         }
         self.transients.clear();
+        self.retained.clear();
         self.finish_history(submission);
+        self.planned_history.clear();
+        self.skipped_history.clear();
     }
 
     pub(in crate::gpu) fn settle_in_flight_history(&mut self) -> bool {
@@ -467,6 +490,9 @@ impl GpuFrameResources {
         }
         self.committed_frames = sequence;
         for (key, mut entry) in self.pending_persistent.drain() {
+            if !entry.written {
+                continue;
+            }
             entry.current = 1 - entry.current;
             entry.last_written = sequence;
             self.persistent.insert(key, entry);
@@ -478,55 +504,227 @@ impl GpuFrameResources {
             .retain(|_, entry| sequence - entry.sample.submission_sequence <= HISTORY_IDLE_FRAMES);
     }
 
-    fn reclaim_inactive_persistent(&mut self, replacing: PersistentTextureKey) -> bool {
-        let in_flight = self.in_flight_history.front();
-        let victim = self
-            .persistent
-            .iter()
-            .filter(|&(&key, entry)| {
-                !self.pending_persistent.contains_key(&key)
-                    && in_flight.is_none_or(|(sequence, _)| entry.last_written < *sequence)
-            })
-            .min_by_key(|&(&key, entry)| (key != replacing, entry.last_written))
-            .map(|(&key, _)| key);
-        let Some(entry) = victim.and_then(|key| self.persistent.remove(&key)) else {
-            return false;
-        };
-        entry.discard();
-        true
-    }
-
-    fn acquire_persistent_pair(
+    /// Plans the union of declared histories before any target records commands.
+    pub(in crate::gpu) fn plan_history<'a>(
         &mut self,
         gpu: &GpuContext,
-        key: PersistentTextureKey,
-        descriptor: PooledTextureDescriptor,
-        work: &mut WgpuNativeWorkStats,
-    ) -> Result<[Arc<TextureLease>; 2], WgpuRenderError> {
-        descriptor.validate_on(gpu)?;
-        loop {
-            match self.persistent_textures.check_available(2) {
-                Err(WgpuRenderError::TargetsBusy) if self.reclaim_inactive_persistent(key) => {}
-                result => {
-                    result?;
-                    break;
+        groups: impl Iterator<Item = &'a HistoryGroup> + Clone,
+    ) -> Result<(), WgpuRenderError> {
+        self.settle_in_flight_history();
+        self.planned_history.clear();
+        self.skipped_history.clear();
+        for group in groups.clone().filter(|group| !group.optional) {
+            for &(key, descriptor) in &group.requests {
+                let descriptor = descriptor.normalized();
+                descriptor.validate_on(gpu)?;
+                if self
+                    .planned_history
+                    .insert(key, descriptor)
+                    .is_some_and(|previous| previous != descriptor)
+                {
+                    return Err(WgpuRenderError::InvalidTarget(
+                        "conflicting graph history descriptors",
+                    ));
                 }
             }
         }
-        let first = self.persistent_textures.acquire(gpu, descriptor, work)?;
-        match self.persistent_textures.acquire(gpu, descriptor, work) {
-            Ok(second) => Ok([first, second]),
-            Err(error) => {
-                first.discard();
-                Err(error)
+        Self::check_history_capacity(self.planned_history.len())?;
+        self.check_history_pressure(&self.planned_history)?;
+        for group in groups.filter(|group| group.optional) {
+            let mut candidate = self.planned_history.clone();
+            for &(key, descriptor) in &group.requests {
+                let descriptor = descriptor.normalized();
+                if candidate
+                    .insert(key, descriptor)
+                    .is_some_and(|previous| previous != descriptor)
+                {
+                    return Err(WgpuRenderError::InvalidTarget(
+                        "conflicting graph history descriptors",
+                    ));
+                }
+            }
+            if Self::check_history_capacity(candidate.len()).is_ok()
+                && group
+                    .requests
+                    .iter()
+                    .all(|(_, desc)| desc.normalized().validate_on(gpu).is_ok())
+                && self.check_history_pressure(&candidate).is_ok()
+            {
+                self.planned_history = candidate;
+            } else {
+                self.skipped_history
+                    .extend(group.requests.iter().map(|(key, _)| *key));
             }
         }
+        self.skipped_history
+            .retain(|key| !self.planned_history.contains_key(key));
+        Ok(())
     }
 
-    /// Acquires an exclusive writable history slot for the calling frame's encoder.
-    /// Encode writes into `current` before submitting. Queue writes bypass frame rollback.
-    /// Prepare the view's temporal camera first. Multiple passes may reacquire the same slot
-    /// with an identical descriptor.
+    fn check_history_capacity(pairs: usize) -> Result<(), WgpuRenderError> {
+        if pairs > MAX_HISTORY_PAIRS {
+            return Err(WgpuRenderError::Capacity(
+                "render submission history texture pairs",
+            ));
+        }
+        Ok(())
+    }
+
+    fn history_slots_needed(
+        &self,
+        requests: &HashMap<PersistentTextureKey, PooledTextureDescriptor>,
+    ) -> usize {
+        2 * requests
+            .iter()
+            .filter(|(key, descriptor)| {
+                !self.pending_persistent.contains_key(key)
+                    && self
+                        .persistent
+                        .get(key)
+                        .is_none_or(|entry| entry.textures[0].descriptor() != **descriptor)
+            })
+            .count()
+    }
+
+    fn history_victims(
+        &self,
+        requests: &HashMap<PersistentTextureKey, PooledTextureDescriptor>,
+    ) -> Vec<PersistentTextureKey> {
+        let frontier = self
+            .in_flight_history
+            .front()
+            .map(|(sequence, _)| *sequence);
+        let mut victims: Vec<_> = self
+            .persistent
+            .iter()
+            .filter(|(key, entry)| {
+                !self.pending_persistent.contains_key(key)
+                    && entry
+                        .textures
+                        .iter()
+                        .all(|lease| Arc::strong_count(lease) == 1)
+                    && frontier.is_none_or(|sequence| entry.last_written < sequence)
+                    && requests
+                        .get(key)
+                        .is_none_or(|descriptor| entry.textures[0].descriptor() != *descriptor)
+            })
+            .map(|(&key, entry)| (key, entry.last_written))
+            .collect();
+        victims.sort_by_key(|(key, written)| {
+            (!requests.contains_key(key), *written, key.view, key.slot)
+        });
+        victims.into_iter().map(|(key, _)| key).collect()
+    }
+
+    fn check_history_pressure(
+        &self,
+        requests: &HashMap<PersistentTextureKey, PooledTextureDescriptor>,
+    ) -> Result<(), WgpuRenderError> {
+        let needed = self.history_slots_needed(requests);
+        self.persistent_textures
+            .check_available(needed.saturating_sub(2 * self.history_victims(requests).len()))
+    }
+
+    pub(super) fn prepare_history_group(
+        &mut self,
+        gpu: &GpuContext,
+        work: &mut WgpuNativeWorkStats,
+        requests: &[(PersistentTextureKey, PooledTextureDescriptor, bool)],
+    ) -> Result<(), WgpuRenderError> {
+        self.settle_in_flight_history();
+        let mut combined = self.planned_history.clone();
+        combined.extend(
+            self.pending_persistent
+                .iter()
+                .map(|(&key, entry)| (key, entry.textures[0].descriptor())),
+        );
+        for &(key, descriptor, reset) in requests {
+            let descriptor = descriptor.normalized();
+            if self.skipped_history.contains(&key) {
+                return Err(WgpuRenderError::TargetsBusy);
+            }
+            descriptor.validate_on(gpu)?;
+            if combined
+                .insert(key, descriptor)
+                .is_some_and(|previous| previous != descriptor)
+                || self.pending_persistent.get(&key).is_some_and(|entry| {
+                    entry.temporal_generation != self.temporal_generation(key)
+                        || reset && entry.last_written != 0
+                })
+            {
+                return Err(WgpuRenderError::InvalidTarget(
+                    "conflicting persistent texture requests in one frame",
+                ));
+            }
+        }
+        Self::check_history_capacity(combined.len())?;
+        // Check the whole group and protect history for the remaining planned views.
+        self.check_history_pressure(&combined)?;
+        let needed = self.history_slots_needed(&combined);
+        for key in self.history_victims(&combined) {
+            if self.persistent_textures.check_available(needed).is_ok() {
+                break;
+            }
+            self.persistent
+                .remove(&key)
+                .expect("eviction candidate")
+                .discard();
+        }
+        self.persistent_textures.check_available(needed)?;
+        let mut staged = Vec::with_capacity(requests.len());
+        for &(key, descriptor, reset) in requests {
+            if self.pending_persistent.contains_key(&key)
+                || staged.iter().any(|(existing, _)| *existing == key)
+            {
+                continue;
+            }
+            let descriptor = descriptor.normalized();
+            let temporal_generation = self.temporal_generation(key);
+            let mut entry = if let Some(resident) = self
+                .persistent
+                .get(&key)
+                .filter(|entry| entry.textures[0].descriptor() == descriptor)
+            {
+                resident.clone()
+            } else {
+                PersistentTextures {
+                    textures: [
+                        self.persistent_textures.acquire(gpu, descriptor, work)?,
+                        self.persistent_textures.acquire(gpu, descriptor, work)?,
+                    ],
+                    current: 0,
+                    temporal_generation,
+                    last_written: 0,
+                    written: false,
+                }
+            };
+            if reset || entry.temporal_generation != temporal_generation {
+                entry.last_written = 0;
+                entry.temporal_generation = temporal_generation;
+            }
+            entry.written = false;
+            staged.push((key, entry));
+        }
+        self.pending_persistent.extend(staged);
+        Ok(())
+    }
+
+    fn temporal_generation(&self, key: PersistentTextureKey) -> u64 {
+        self.pending_temporal
+            .get(&key.view)
+            .filter(|state| state.sample.target == key.target)
+            .map_or(0, |state| state.reset_generation)
+    }
+
+    pub(super) fn mark_persistent_written(&mut self, key: PersistentTextureKey) {
+        self.pending_persistent
+            .get_mut(&key)
+            .expect("prepared history slot")
+            .written = true;
+    }
+
+    /// Acquires a writable slot for a producer that always encodes its history write.
+    /// Multiple passes may reacquire the same slot with an identical descriptor.
     pub fn acquire_persistent_texture(
         &mut self,
         gpu: &GpuContext,
@@ -535,61 +733,23 @@ impl GpuFrameResources {
         descriptor: PooledTextureDescriptor,
         reset_history: bool,
     ) -> Result<PersistentTexturePair<'_>, WgpuRenderError> {
-        self.settle_in_flight_history();
-        let descriptor = descriptor.normalized();
-        let current_temporal_gen = self
-            .pending_temporal
-            .get(&key.view)
-            .filter(|state| state.sample.target == key.target)
-            .map_or(0, |state| state.reset_generation);
-        let last_committed = self.committed_frames;
-        if let Some(slot) = self.pending_persistent.get(&key) {
-            if slot.textures[0].descriptor() != descriptor
-                || slot.temporal_generation != current_temporal_gen
-                || (reset_history && slot.last_written != 0)
-            {
-                return Err(WgpuRenderError::InvalidTarget(
-                    "conflicting persistent texture requests in one frame",
-                ));
-            }
-        } else {
-            let committed = self
-                .persistent
-                .get(&key)
-                .filter(|slot| slot.textures[0].descriptor() == descriptor);
-            let slot = if let Some(committed) = committed {
-                let mut slot = committed.clone();
-                // Queue order preserves the ping-pong pair. A cut invalidates its contents only.
-                if reset_history || slot.temporal_generation != current_temporal_gen {
-                    slot.last_written = 0;
-                    slot.temporal_generation = current_temporal_gen;
-                }
-                slot
-            } else {
-                let textures = self.acquire_persistent_pair(gpu, key, descriptor, work)?;
-                PersistentTextures {
-                    textures,
-                    current: 0,
-                    temporal_generation: current_temporal_gen,
-                    last_written: 0,
-                }
-            };
-            self.pending_persistent.insert(key, slot);
-        }
-        let entry = self
-            .pending_persistent
-            .get(&key)
-            .expect("inserted pending slot exists");
-        let prev = (entry.last_written != 0 && entry.last_written == last_committed)
+        self.prepare_history_group(gpu, work, &[(key, descriptor, reset_history)])?;
+        self.mark_persistent_written(key);
+        Ok(self.persistent_pair(key))
+    }
+
+    pub(super) fn persistent_pair(&self, key: PersistentTextureKey) -> PersistentTexturePair<'_> {
+        let entry = &self.pending_persistent[&key];
+        let prev = (entry.last_written != 0 && entry.last_written == self.committed_frames)
             .then(|| &entry.textures[1 - entry.current]);
         let current = &entry.textures[entry.current];
-        Ok(PersistentTexturePair {
+        PersistentTexturePair {
             prev: prev.map(|lease| lease.target().view),
             current: current.target().view,
             prev_residency: prev.map(|lease| lease.allocation_id()),
             current_residency: current.allocation_id(),
             history_valid: prev.is_some(),
-        })
+        }
     }
 
     pub(super) fn prepare_temporal(

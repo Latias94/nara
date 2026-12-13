@@ -42,6 +42,108 @@ fn check((module, info): &(Module, ModuleInfo)) -> Result<(), UniformityError> {
     validate(module, info)
 }
 
+fn compute(helpers: &str, body: &str) -> String {
+    format!(
+        "{RESOURCES}
+        @group(0) @binding(1) var<storage, read_write> writable: array<u32>;
+        var<workgroup> shared_values: array<u32, 8>;
+        struct ComputeInput {{
+            @builtin(workgroup_id) group: vec3u,
+            @builtin(local_invocation_index) lane: u32,
+        }}
+        {helpers}
+        @compute @workgroup_size(8) fn run(input: ComputeInput,
+            @builtin(num_workgroups) count: vec3u,
+            @builtin(global_invocation_id) global: vec3u,
+            @builtin(local_invocation_id) local: vec3u) {{ {body} }}"
+    )
+}
+
+#[test]
+fn compute_group_inputs_and_uniform_loads_control_barriers() {
+    let source = compute(
+        "fn reduce(input: ComputeInput, count: vec3u) {
+             if input.group.x < count.x && view.flags.x != 0u && settings[0] >= 0.0 {
+                 if input.lane == 0u { shared_values[0] = 1u; }
+                 let value = workgroupUniformLoad(&shared_values[input.group.y % 8u]);
+                 if value != 0u { workgroupBarrier(); storageBarrier(); }
+             }
+         }",
+        "reduce(input, count);",
+    );
+    check(&module(&source)).unwrap();
+}
+
+#[test]
+fn compute_barriers_reject_varying_control_and_pointer_operands() {
+    for test in [
+        "input.lane",
+        "global.x",
+        "local.x",
+        "writable[0]",
+        "shared_values[0]",
+    ] {
+        for operation in [
+            "workgroupBarrier()",
+            "storageBarrier()",
+            "workgroupUniformLoad(&shared_values[0])",
+        ] {
+            let body = if operation.starts_with("workgroupUniformLoad") {
+                format!("if {test} == 0u {{ let _value = {operation}; }}")
+            } else {
+                format!("if {test} == 0u {{ {operation}; }}")
+            };
+            reject(&compute("", &body), operation.split('(').next().unwrap());
+        }
+    }
+    let source = compute(
+        "",
+        "let _value = workgroupUniformLoad(&shared_values[input.lane]);",
+    );
+    let error = check(&module(&source)).unwrap_err();
+    assert!(error.to_string().contains("uniform pointer"), "{error}");
+}
+
+#[test]
+fn compute_texture_barrier_checks_control_flow() {
+    let source = compute("", "if input.lane == 0u { textureBarrier(); }");
+    let error = check(&module(&source)).unwrap_err();
+    assert!(error.to_string().contains("textureBarrier"), "{error}");
+    check(&module(&compute("", "textureBarrier();"))).unwrap();
+}
+
+#[test]
+fn compute_reconvergence_and_loop_exit_uniformity() {
+    let helper = "fn synchronize(flag: bool) { if flag { workgroupBarrier(); } }
+                  fn exits(flag: bool) { if flag { return; } }";
+    check(&module(&compute(
+        helper,
+        "
+        if input.lane == 0u { shared_values[0] = 1u; }
+        exits(input.lane == 0u);
+        for (var i = 0u; i < input.lane; i++) { shared_values[input.lane] = i; }
+        synchronize(input.group.x < count.x);
+        workgroupBarrier();
+    ",
+    )))
+    .unwrap();
+    for body in [
+        "synchronize(input.lane == 0u);",
+        "if input.lane == 0u { synchronize(true); }",
+        "if input.lane == 0u { return; } workgroupBarrier();",
+        "loop { workgroupBarrier(); continuing { break if input.lane == 0u; } }",
+        "loop { if input.lane == 0u { break; } storageBarrier(); break; }",
+        "loop { if input.lane == 0u { continue; } workgroupBarrier(); break; }",
+    ] {
+        let source = compute(helper, body);
+        let error = check(&module(&source)).expect_err(body);
+        assert!(
+            error.to_string().contains("uniform workgroup control flow"),
+            "{error}"
+        );
+    }
+}
+
 fn reject(source: &str, operation: &str) {
     let error = check(&module(source)).expect_err(source);
     assert!(error.to_string().contains(operation), "{error}");

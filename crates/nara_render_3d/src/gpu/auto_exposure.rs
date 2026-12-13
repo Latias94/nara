@@ -150,24 +150,9 @@ impl Exposure {
         settings: AutoExposure3d,
     ) -> Result<(), WgpuRenderError> {
         let viewport = view.viewport;
-        let descriptor = PooledTextureDescriptor {
-            usage: wgpu::TextureUsages::TEXTURE_BINDING
-                | wgpu::TextureUsages::STORAGE_BINDING
-                | wgpu::TextureUsages::COPY_SRC,
-            ..PooledTextureDescriptor::target(
-                Extent2d {
-                    width: 1,
-                    height: 1,
-                },
-                wgpu::TextureFormat::Rgba32Float,
-            )
-        };
-        let pair = context.acquire_persistent_texture(
-            view.id,
-            "nara.3d.exposure",
-            descriptor,
-            temporal.reset_lighting,
-        )?;
+        let (slot, descriptor) = history_texture();
+        let [pair] = context
+            .prepare_history_group(view.id, [(slot, descriptor, temporal.reset_lighting)])?;
         let (previous, current, valid) =
             (pair.prev.cloned(), pair.current.clone(), pair.history_valid);
         let histogram = self.histogram.get_or_insert_with(|| {
@@ -231,9 +216,28 @@ impl Exposure {
             pass.set_bind_group(0, &group, &[]);
             pass.dispatch_workgroups(x, y, z);
         }
+        context.mark_history_written(view.id, slot);
         context.publish_view_exposure(view.id, current);
         Ok(())
     }
+}
+
+pub(super) fn history_texture() -> (&'static str, PooledTextureDescriptor) {
+    (
+        "nara.3d.exposure",
+        PooledTextureDescriptor {
+            usage: wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::STORAGE_BINDING
+                | wgpu::TextureUsages::COPY_SRC,
+            ..PooledTextureDescriptor::target(
+                Extent2d {
+                    width: 1,
+                    height: 1,
+                },
+                wgpu::TextureFormat::Rgba32Float,
+            )
+        },
+    )
 }
 
 #[cfg(all(test, not(target_family = "wasm")))]

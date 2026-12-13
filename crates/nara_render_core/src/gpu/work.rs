@@ -236,6 +236,7 @@ type RetiredResource = Box<dyn Send + Sync>;
 
 #[derive(Default)]
 struct DeferredRetirement {
+    #[cfg(not(all(target_arch = "wasm32", not(feature = "winit"))))]
     closed: bool,
     resources: Vec<RetiredResource>,
 }
@@ -364,6 +365,12 @@ impl CallbackIngress {
         }
     }
 
+    #[cfg(all(target_arch = "wasm32", not(feature = "winit")))]
+    pub(super) fn retire_resource(&self, resource: RetiredResource) {
+        retire_on_worker(resource);
+    }
+
+    #[cfg(not(all(target_arch = "wasm32", not(feature = "winit"))))]
     pub(super) fn retire_resource(&self, resource: RetiredResource) {
         let mut retired = lock(&self.retired);
         if retired.closed {
@@ -376,7 +383,12 @@ impl CallbackIngress {
 
     fn take_retired(&self, close: bool) -> Vec<RetiredResource> {
         let mut retired = lock(&self.retired);
-        retired.closed |= close;
+        #[cfg(not(all(target_arch = "wasm32", not(feature = "winit"))))]
+        {
+            retired.closed |= close;
+        }
+        #[cfg(all(target_arch = "wasm32", not(feature = "winit")))]
+        let _ = close;
         std::mem::take(&mut retired.resources)
     }
 }
@@ -398,12 +410,56 @@ pub(super) fn retire_on_worker<T: 'static>(resource: T) {
 
 #[cfg(all(target_arch = "wasm32", not(feature = "winit")))]
 pub(super) fn retire_on_worker<T: 'static>(resource: T) {
-    BROWSER_RETIRED.with_borrow_mut(|retired| retired.push(Box::new(resource)));
+    browser_retirement::defer(resource);
 }
 
-#[cfg(all(target_arch = "wasm32", not(feature = "winit")))]
-thread_local! {
-    static BROWSER_RETIRED: std::cell::RefCell<Vec<Box<dyn std::any::Any>>> = Default::default();
+// No-winit hosts use synchronous owner boundaries. Drain at the outermost boundary exit,
+// including close and device loss, and immediately when a lease outlives every boundary.
+// Ingress callbacks only deliver events. GPU resources are dropped outside owner locks.
+#[cfg(any(test, all(target_arch = "wasm32", not(feature = "winit"))))]
+mod browser_retirement {
+    use std::cell::{Cell, RefCell};
+
+    thread_local! {
+        static OWNERS: Cell<usize> = const { Cell::new(0) };
+        static RETIRED: RefCell<Vec<Box<dyn std::any::Any>>> = const { RefCell::new(Vec::new()) };
+    }
+
+    pub(super) fn enter() {
+        OWNERS.set(OWNERS.get() + 1);
+    }
+
+    pub(super) fn leave() {
+        OWNERS.set(OWNERS.get() - 1);
+        if OWNERS.get() == 0 {
+            drop(RETIRED.with_borrow_mut(std::mem::take));
+        }
+    }
+
+    pub(super) fn defer<T: 'static>(resource: T) {
+        if OWNERS.get() == 0 {
+            drop(resource);
+        } else {
+            RETIRED.with_borrow_mut(|retired| retired.push(Box::new(resource)));
+        }
+    }
+
+    #[test]
+    fn releases_nested_owner_and_late_drop_resources_without_collect() {
+        use std::rc::Rc;
+        for _ in 0..3 {
+            let resource = Rc::new(());
+            enter();
+            enter();
+            defer(resource.clone());
+            leave();
+            assert_eq!(Rc::strong_count(&resource), 2);
+            leave();
+            assert_eq!(Rc::strong_count(&resource), 1);
+            defer(resource.clone());
+            assert_eq!(Rc::strong_count(&resource), 1);
+        }
+    }
 }
 
 struct PendingSubmission {
@@ -434,8 +490,13 @@ struct PendingWork {
 
 impl PendingWork {
     fn cancel(&mut self) {
-        for (_, submission) in std::mem::take(&mut self.submissions) {
+        let submissions = std::mem::take(&mut self.submissions);
+        for submission in submissions.values() {
             submission.result.settle(GpuWorkStatus::Cancelled);
+        }
+        #[cfg(all(target_arch = "wasm32", not(feature = "winit")))]
+        if !submissions.is_empty() {
+            retire_on_worker(submissions);
         }
         for (_, map) in std::mem::take(&mut self.maps) {
             map.result.settle(GpuWorkStatus::Cancelled);
@@ -524,6 +585,8 @@ impl GpuCallbackHub {
         if self.owner_active.swap(true, Ordering::AcqRel) {
             return Err(WgpuRenderError::GpuBoundaryBusy);
         }
+        #[cfg(all(target_arch = "wasm32", not(feature = "winit")))]
+        browser_retirement::enter();
         Ok(GpuBoundary(self))
     }
 
@@ -763,8 +826,6 @@ impl GpuBoundary<'_> {
         }
         self.settle_maps().inspect_err(|_| self.cancel())?;
         drop(self.0.ingress.take_retired(false));
-        #[cfg(all(target_arch = "wasm32", not(feature = "winit")))]
-        drop(BROWSER_RETIRED.with_borrow_mut(std::mem::take));
         Ok(())
     }
 
@@ -877,6 +938,8 @@ impl Drop for SurfaceImageLease {
 impl Drop for GpuBoundary<'_> {
     fn drop(&mut self) {
         self.0.owner_active.store(false, Ordering::Release);
+        #[cfg(all(target_arch = "wasm32", not(feature = "winit")))]
+        browser_retirement::leave();
     }
 }
 

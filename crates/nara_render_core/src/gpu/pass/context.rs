@@ -94,6 +94,12 @@ impl<'a> RenderPassContext<'a> {
         self.gpu
     }
 
+    /// Keeps a resource or accounting reservation alive while the current commands are in flight.
+    /// Discarding the target also releases its retentions.
+    pub fn retain_for_submission(&mut self, resource: impl Send + Sync + 'static) {
+        self.resources.retained().push(Box::new(resource));
+    }
+
     #[cfg(feature = "gpu-timestamps")]
     pub(in crate::gpu) fn set_recorders(
         &mut self,
@@ -337,6 +343,8 @@ impl<'a> RenderPassContext<'a> {
     }
 
     /// Acquires this view's last submitted history and its writable destination.
+    /// The caller must encode the write before returning success. For conditional writes,
+    /// use [`Self::prepare_history_group`] and mark each slot after encoding its write.
     pub fn acquire_persistent_texture(
         &mut self,
         view: RenderViewId,
@@ -355,6 +363,32 @@ impl<'a> RenderPassContext<'a> {
             descriptor,
             reset_history,
         )
+    }
+
+    /// Reserves a group atomically. Mark written slots after encoding their GPU writes.
+    pub fn prepare_history_group<const N: usize>(
+        &mut self,
+        view: RenderViewId,
+        requests: [(&'static str, super::super::PooledTextureDescriptor, bool); N],
+    ) -> Result<[PersistentTexturePair<'_>; N], WgpuRenderError> {
+        let requests = requests
+            .map(|(slot, descriptor, reset)| (self.history_key(view, slot), descriptor, reset));
+        self.resources
+            .prepare_history_group(self.gpu, self.work, &requests)?;
+        Ok(requests.map(|(key, _, _)| self.resources.persistent_pair(key)))
+    }
+
+    pub fn mark_history_written(&mut self, view: RenderViewId, slot: &'static str) {
+        self.resources
+            .mark_persistent_written(self.history_key(view, slot));
+    }
+
+    fn history_key(&self, view: RenderViewId, slot: &'static str) -> PersistentTextureKey {
+        PersistentTextureKey {
+            view,
+            slot,
+            target: self.frame.temporal_target(),
+        }
     }
 
     /// Stages camera state that becomes visible to the next frame at submission.

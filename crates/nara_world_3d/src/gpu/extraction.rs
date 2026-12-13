@@ -1,14 +1,14 @@
 use std::collections::HashMap;
 
 use nara_app::VirtualTime;
-use nara_core::{Affine3A, Mat3, Vec3};
+use nara_core::{Aabb3d, Affine3A, Mat3, Vec3};
 use nara_ecs::{
     Component, Entity, World,
     bevy_ecs::{query::QueryState, world::WorldId},
 };
-use nara_render_core::{RenderFramePacket, ViewDimension};
+use nara_render_core::{ExtractedView, RenderFramePacket, ViewDimension};
 use nara_render_data::RenderLayers;
-use nara_scene::spatial::{GlobalTransform3d, InheritedVisibility};
+use nara_scene::spatial::{Frustum, GlobalTransform3d, InheritedVisibility};
 
 pub(crate) struct Surface<T> {
     pub(crate) entity: Entity,
@@ -136,4 +136,35 @@ pub(crate) fn virtual_elapsed(world: &World, frames: &[&RenderFramePacket]) -> f
         .map(|time| time.virtual_time())
         .or_else(|| world.get_resource::<VirtualTime>().copied())
         .map_or(0.0, |time| time.elapsed_seconds())
+}
+
+/// Frame-local culling uses camera-relative coordinates to preserve small bounds at large origins.
+pub(crate) struct SurfaceFrustum {
+    clip: Frustum,
+    origin: Vec3,
+}
+
+impl SurfaceFrustum {
+    pub(crate) fn new(view: &ExtractedView) -> Option<Self> {
+        let mapping = view.mapping_3d()?;
+        let (matrix, origin) = mapping
+            .relative_world_to_clip_matrix()
+            .zip(mapping.camera_world_position())
+            .unwrap_or_else(|| (mapping.world_to_clip_matrix(), Vec3::ZERO));
+        Some(Self {
+            clip: Frustum::from_clip_matrix(matrix)?,
+            origin,
+        })
+    }
+
+    pub(crate) fn intersects(&self, bounds: Aabb3d, mut transform: Affine3A, margin: f32) -> bool {
+        transform.translation = (Vec3::from(transform.translation) - self.origin).into();
+        bounds
+            .transformed(transform)
+            .and_then(|bounds| {
+                let margin = Vec3::splat(margin);
+                Aabb3d::new(bounds.min() - margin, bounds.max() + margin)
+            })
+            .is_none_or(|bounds| self.clip.intersects_aabb(bounds))
+    }
 }

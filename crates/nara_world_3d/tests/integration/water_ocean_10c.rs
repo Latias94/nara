@@ -47,6 +47,7 @@ mod native {
     use nara_app::{App, RealTime, RenderTime, RuntimeTimeSettings, VirtualTime};
     use nara_asset::{
         AssetPlugin,
+        image::{ImageAsset, ImageColorSpace, ImageExtent, ImageFormat},
         model::{Material3dAsset, Material3dDescriptor, ShadingModel3d},
     };
     use nara_core::{Color, Quat};
@@ -58,12 +59,14 @@ mod native {
     };
     use nara_render_core::{
         CapturedRenderTime, Extent2d, ExtractedView, ExtractedViews, PostProcessMode,
-        RenderFramePacket, RenderFrameSourceGeneration, RenderImage2d, RenderImagePacket,
-        RenderTarget, RenderViewId, ViewLoadOp, ViewportRect, build_image_render_frame_packet,
+        RenderFrameBuilder, RenderFramePacket, RenderFrameSourceGeneration, RenderImage2d,
+        RenderImagePacket, RenderTarget, RenderViewId, ViewLoadOp, ViewportRect,
+        build_image_render_frame_packet,
         gpu::{
-            GpuContext, RenderInput, Renderer, WgpuNativeWorkStats, WgpuRenderError, poll_gpu,
-            readback_rgba8, write_rgba8_png,
+            GpuContext, GpuDeviceErrors, RenderInput, RenderPass, RenderPassContext, Renderer,
+            WgpuNativeWorkStats, WgpuRenderError, poll_gpu, readback_rgba8, write_rgba8_png,
         },
+        graph::PassId,
     };
     use nara_scene::WorldWind3d;
     use nara_scene::{
@@ -181,6 +184,11 @@ mod native {
     #[derive(Default)]
     struct Capture {
         requested: Option<Entity>,
+        every_target: Option<Entity>,
+        ocean_targets: Vec<RenderTarget>,
+        check_residency: Vec<Entity>,
+        resident_foam: Vec<Entity>,
+        resident_oceans: Vec<Entity>,
         ocean: Option<[HalfReadback; 2]>,
         foam: Option<HalfReadback>,
     }
@@ -212,6 +220,22 @@ mod native {
             self.water.is_active_for_view(view)
         }
 
+        fn declare_history(
+            &self,
+            view: &ExtractedView,
+            graph: &mut nara_render_core::gpu::ViewGraph<'_>,
+        ) {
+            self.water.declare_history(view, graph);
+        }
+
+        fn finish_target(&mut self, frame: &RenderFramePacket, submitted: bool) {
+            self.water.finish_target(frame, submitted);
+        }
+
+        fn finish_frame_extraction(&mut self, submitted: bool) {
+            self.water.finish_frame_extraction(submitted);
+        }
+
         fn prepare(
             &mut self,
             gpu: &mut RenderFeature3dPrepare<'_, '_>,
@@ -219,7 +243,12 @@ mod native {
         ) -> Result<(), WgpuRenderError> {
             self.water.prepare(gpu, board)?;
             let mut capture = self.capture.lock().unwrap();
-            if let Some(entity) = capture.requested.take() {
+            if let Some(entity) = capture.requested.take().or(capture.every_target) {
+                if capture.every_target.is_some() {
+                    capture
+                        .ocean_targets
+                        .push(gpu.frame_packet().logical_target());
+                }
                 capture.ocean = self.water.ocean_maps(entity).map(|(displacement, normal)| {
                     [displacement, normal].map(|map| {
                         let texture = map.texture();
@@ -231,6 +260,18 @@ mod native {
                 assert_eq!((map.texture().width(), map.texture().height()), (256, 256));
                 capture.foam = Some(HalfReadback::copy(gpu, map.texture(), layer..layer + 1));
             }
+            capture.resident_foam = capture
+                .check_residency
+                .iter()
+                .copied()
+                .filter(|&id| self.water.foam_history(id).is_some())
+                .collect();
+            capture.resident_oceans = capture
+                .check_residency
+                .iter()
+                .copied()
+                .filter(|&id| self.water.ocean_maps(id).is_some())
+                .collect();
             Ok(())
         }
 
@@ -332,6 +373,10 @@ mod native {
                 None,
             )
             .unwrap();
+            Self::with_gpu(gpu)
+        }
+
+        fn with_gpu(gpu: GpuContext) -> Self {
             let adapter = gpu.adapter().get_info();
             assert_eq!(adapter.backend, wgpu::Backend::Vulkan);
             eprintln!("{} ({:?})", adapter.name, adapter.backend);
@@ -455,6 +500,212 @@ mod native {
         ))
         .unwrap();
         app
+    }
+
+    fn gpu_without_bc() -> GpuContext {
+        use std::{
+            future::Future,
+            pin::pin,
+            task::{Context, Poll, Waker},
+        };
+        struct Errors;
+        impl GpuDeviceErrors for Errors {
+            fn observe_error(&self, _: &mut u64) -> Option<String> {
+                None
+            }
+            fn on_device_lost(&self, _: &Arc<dyn Fn() + Send + Sync>) {}
+        }
+        fn ready<T>(future: impl Future<Output = T>) -> T {
+            let Poll::Ready(output) = pin!(future).poll(&mut Context::from_waker(Waker::noop()))
+            else {
+                panic!("native adapter request must complete synchronously");
+            };
+            output
+        }
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+            backends: wgpu::Backends::VULKAN,
+            ..wgpu::InstanceDescriptor::new_without_display_handle_from_env()
+        });
+        let adapter = ready(instance.request_adapter(&Default::default())).unwrap();
+        let (device, queue) = ready(adapter.request_device(&Default::default())).unwrap();
+        assert!(
+            !device
+                .features()
+                .contains(wgpu::Features::TEXTURE_COMPRESSION_BC)
+        );
+        GpuContext::from_shared(instance, adapter, device, queue, Arc::new(Errors))
+    }
+
+    #[test]
+    #[ignore = "requires a native Vulkan adapter"]
+    fn water_ocean_reencodes_after_no_bc_upload_rolls_back_first_target() {
+        struct LateUpload(RenderTarget, ImageAsset);
+        impl RenderPass for LateUpload {
+            fn execute(
+                &mut self,
+                context: &mut RenderPassContext<'_>,
+            ) -> Result<(), WgpuRenderError> {
+                if context.frame.logical_target() == self.0 {
+                    let result = context.sampled_image(&self.1);
+                    assert!(
+                        matches!(result, Err(WgpuRenderError::TargetsBusy)),
+                        "{result:?}"
+                    );
+                    result?;
+                }
+                Ok(())
+            }
+        }
+        let mut test = Harness::with_gpu(gpu_without_bc());
+        let mut world = World::new();
+        let fft = OceanSpectrumConfig {
+            resolution: 64,
+            amplitude_scale: 2.5,
+            ..Default::default()
+        };
+        let water = world
+            .spawn((
+                Water3d {
+                    size: Vec2::splat(25.0),
+                    wave_model: WaterWaveModel::FftSpectrum(fft),
+                    ..Default::default()
+                },
+                GlobalTransform3d::IDENTITY,
+            ))
+            .id();
+        test.capture.lock().unwrap().every_target = Some(water);
+        let sibling = RenderImagePacket::new(
+            RenderImage2d::allocate_handle().unwrap(),
+            test.image.extent(),
+        )
+        .unwrap()
+        .with_post_process_mode(PostProcessMode::Disabled);
+        // The BC4 fallback has a 4 MiB decoded upload budget per frame.
+        let extent = ImageExtent::new(2048, 2052);
+        let compressed = ImageAsset::new(
+            extent,
+            ImageFormat::Bc4,
+            ImageColorSpace::Linear,
+            vec![0; (extent.pixel_count() / 2) as usize],
+        )
+        .unwrap();
+        test.renderer
+            .passes_mut()
+            .register_overlay(
+                PassId("test.water.late_upload"),
+                LateUpload(RenderTarget::Image(test.image.image()), compressed),
+            )
+            .unwrap();
+        let shot = Shot::new(Vec3::new(0.0, 9.0, 25.0), Vec3::ZERO);
+        let viewport = test.viewport();
+        let mut views = ExtractedViews::default();
+        for image in [test.image, sibling] {
+            views.push(ExtractedView {
+                id: RenderViewId::try_acquire().unwrap(),
+                camera_entity: world.spawn(Camera3d::default()).id(),
+                target: RenderTarget::Image(image.image()),
+                viewport,
+                mapping: shot.mapping(viewport).into(),
+                order: 0,
+                load: ViewLoadOp::Clear(shot.clear),
+            });
+        }
+        let mut frames = RenderFrameBuilder::new(test.generation, 0, &views);
+        frames.add_image(test.image);
+        frames.add_image(sibling);
+        let output = test
+            .renderer
+            .render_frame(&world, &frames.build().unwrap(), &[])
+            .unwrap();
+        assert_eq!(output.images.len(), 1);
+        assert_eq!(output.images[0].0, sibling);
+        let capture = test.take_capture();
+        assert_eq!(
+            capture.ocean_targets,
+            [
+                RenderTarget::Image(test.image.image()),
+                RenderTarget::Image(sibling.image())
+            ]
+        );
+        let [displacement, normals] = capture.ocean.expect("sibling encoded water");
+        assert!(
+            displacement.read(&test.gpu)[0]
+                .iter()
+                .any(|pixel| pixel[1].abs() > 0.02)
+        );
+        assert!(
+            normals.read(&test.gpu)[0]
+                .iter()
+                .all(|pixel| pixel[1].is_finite() && pixel[1] > 0.0)
+        );
+        test.renderer.check_errors().unwrap();
+    }
+
+    #[test]
+    #[ignore = "requires a native Vulkan adapter"]
+    fn water_ocean_culls_finite_surfaces_and_caps_foam_without_dropping_draws() {
+        let mut test = Harness::new();
+        let mut world = World::new();
+        let camera = world.spawn(Camera3d::default()).id();
+        let shot = Shot::new(Vec3::new(0.0, 11.0, 20.0), Vec3::ZERO);
+        let config = Water3d {
+            size: Vec2::splat(4.0),
+            subdivisions: 4,
+            ..Default::default()
+        };
+        test.draw(&mut world, camera, shot, 0.0);
+        let empty = test.draw(&mut world, camera, shot, 0.0);
+        let distant = world
+            .spawn((
+                Water3d {
+                    wave_model: WaterWaveModel::FftSpectrum(OceanSpectrumConfig::default()),
+                    ..config
+                },
+                GlobalTransform3d::from_transform(Transform3d::from_xyz(20_000.0, 0.0, 0.0)),
+            ))
+            .id();
+        let culled = test.draw(&mut world, camera, shot, 0.0);
+        assert_eq!(empty.rgba, culled.rgba);
+        assert_eq!(
+            empty.work.created_buffer_calls,
+            culled.work.created_buffer_calls
+        );
+        assert_eq!(
+            empty.work.created_texture_calls,
+            culled.work.created_texture_calls
+        );
+        let mut entities = vec![distant];
+        for n in 0..17 {
+            entities.push(
+                world
+                    .spawn((
+                        config,
+                        GlobalTransform3d::from_transform(Transform3d::from_xyz(
+                            (n % 5) as f32 * 2.5 - 5.0,
+                            0.0,
+                            (n / 5) as f32 * 2.5 - 3.0,
+                        )),
+                    ))
+                    .id(),
+            );
+        }
+        test.capture.lock().unwrap().check_residency = entities.clone();
+        let drawn = test.draw(&mut world, camera, shot, 0.0);
+        let capture = test.take_capture();
+        assert!(capture.resident_oceans.is_empty());
+        assert_eq!(capture.resident_foam.len(), 16);
+        assert!(drawn.changed(&empty, 24) > 1_000);
+        let unadmitted = entities[1..]
+            .iter()
+            .find(|entity| !capture.resident_foam.contains(entity))
+            .copied()
+            .unwrap();
+        assert!(world.despawn(unadmitted));
+        let without_unadmitted = test.draw(&mut world, camera, shot, 0.0);
+        assert!(
+            drawn.changed(&without_unadmitted, 24) > 20,
+            "water without foam history remains visible"
+        );
     }
 
     #[test]

@@ -70,11 +70,15 @@ fn fog_path(world: vec3f, fog: ViewFog, eye: vec4f, forward: vec3f) -> vec4f {
     return vec4f(direction, 1.0 - amount);
 }
 
-fn apply_fog_with(shaded: vec3f, world: vec3f, fog: ViewFog, eye: vec4f, forward: vec3f) -> vec3f {
-    let path = fog_path(world, fog, eye, forward);
+fn fog_scattering(path: vec4f, fog: ViewFog) -> vec3f {
     let toward_sun = clamp(dot(path.xyz, fog.sun_direction.xyz), 0.0, 1.0);
     let aligned = toward_sun * toward_sun;
     let lobe = aligned * aligned;
     let in_scattering = fog.sun_color.rgb * (lobe * lobe);
-    return mix(shaded, fog.color_mode.rgb + in_scattering, 1.0 - path.w) * fog.near_center.w;
+    return (fog.color_mode.rgb + in_scattering) * (1.0 - path.w);
+}
+
+fn apply_fog_with(shaded: vec3f, world: vec3f, fog: ViewFog, eye: vec4f, forward: vec3f) -> vec3f {
+    let path = fog_path(world, fog, eye, forward);
+    return (shaded * path.w + fog_scattering(path, fog)) * fog.near_center.w;
 }

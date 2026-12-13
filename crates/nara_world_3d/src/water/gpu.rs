@@ -1,19 +1,18 @@
-use nara_render_core::gpu::GpuAllocationId;
+use nara_render_core::gpu::{GpuAllocationId, GpuByteBudget};
 use std::collections::{HashMap, VecDeque};
 
 use nara_ecs::{Entity, World};
 use nara_render_3d::{RenderFeature3dPrepare, RenderFeature3dView};
 use nara_render_core::{
-    Extent2d, RenderFramePacket, RenderFrameSourceGeneration, RenderViewId,
+    Extent2d, RenderFramePacket, RenderViewId,
     gpu::{PooledTextureDescriptor, WgpuRenderError},
 };
 use nara_render_data::RenderLayers;
 
 use crate::{
     gpu::{
-        GpuInitialization, PipelineKey, WorldLighting, grid_cell, hdr_storage_image,
-        immutable_buffer, sampler_entry, sampler_layout, shader_module, texture_entry,
-        texture_layout, uniform_entry,
+        PipelineKey, WorldLighting, grid_cell, hdr_storage_image, immutable_buffer, sampler_entry,
+        sampler_layout, shader_module, texture_entry, texture_layout, uniform_entry,
     },
     interactors::{GpuWorldInteractor3d, MAX_WORLD_INTERACTORS},
     shader::builtin::WATER_3D,
@@ -27,6 +26,9 @@ use super::{
 
 const WATER_LABEL: &str = "nara_water3d";
 const WATER_GRID_CACHE_BYTES: u64 = 8 * 1024 * 1024;
+const OCEAN_BUDGET_BYTES: u64 = 96 * 1024 * 1024;
+pub(super) const FOAM_LAYERS_PER_VIEW: u32 = 16;
+pub(super) const FOAM_LAYERS_PER_SUBMISSION: u32 = 64;
 const WAKE_BYTES: usize = MAX_WORLD_INTERACTORS * size_of::<GpuWorldInteractor3d>();
 
 const _: () = {
@@ -231,12 +233,6 @@ impl WaterGrid {
     }
 }
 
-pub(super) struct RecycledOcean {
-    entity: Entity,
-    maps: OceanMaps,
-    frame: (RenderFrameSourceGeneration, u64),
-}
-
 pub(super) struct FoamTargets {
     pub(super) current: wgpu::TextureView,
     pub(super) previous: wgpu::TextureView,
@@ -272,7 +268,8 @@ pub(super) struct WaterGpu {
     grids: WaterGridCache<WaterGrid>,
     ocean_compute: Option<OceanCompute>,
     pub(super) oceans: HashMap<Entity, OceanMaps>,
-    pub(super) recycled_ocean: Option<RecycledOcean>,
+    ocean_budget: GpuByteBudget,
+    frame: u64,
     pub(super) foam: FoamCompute,
     pub(super) foam_frames: Vec<FoamFrame>,
 }
@@ -364,7 +361,8 @@ impl WaterGpu {
             grids: WaterGridCache::new(WATER_GRID_CACHE_BYTES),
             ocean_compute: None,
             oceans: HashMap::new(),
-            recycled_ocean: None,
+            ocean_budget: GpuByteBudget::new(OCEAN_BUDGET_BYTES),
+            frame: 0,
             foam: FoamCompute::new(device),
             foam_frames: Vec::new(),
         }
@@ -445,37 +443,29 @@ impl WaterGpu {
         Ok((source, destination.clone()))
     }
 
-    pub(super) fn retain_oceans(&mut self, world: &World, frame: Option<&RenderFramePacket>) {
-        let uses_fft = |entity| {
-            world
-                .get::<Water3d>(entity)
-                .is_some_and(|water| matches!(water.wave_model, WaterWaveModel::FftSpectrum(_)))
-        };
-        let frame = frame.map(|frame| (frame.source_generation(), frame.frame_index()));
-        self.recycled_ocean = self.recycled_ocean.take().filter(|slot| {
-            world.get::<Water3d>(slot.entity).is_some()
-                && (Some(slot.frame) == frame || uses_fft(slot.entity))
+    pub(super) fn begin_frame(&mut self, world: &World) {
+        self.frame = self.frame.saturating_add(1);
+        let before = self.oceans.len();
+        self.oceans.retain(|&entity, _| {
+            world.get_entity(entity).is_ok_and(|entity| {
+                !entity.contains::<nara_ecs::bevy_ecs::entity_disabling::Disabled>()
+                    && entity
+                        .get::<nara_scene::spatial::InheritedVisibility>()
+                        .is_some_and(|v| v.get())
+                    && entity.get::<Water3d>().is_some_and(|water| {
+                        water.has_surface()
+                            && matches!(water.wave_model, WaterWaveModel::FftSpectrum(_))
+                    })
+            })
         });
-        let mut obsolete = self.oceans.extract_if(|entity, _| !uses_fft(*entity));
-        if let Some(first) = obsolete.next() {
+        if before != self.oceans.len() {
             self.bindings.clear();
-            self.recycled_ocean = std::iter::once(first)
-                .chain(obsolete)
-                .filter(|(entity, _)| world.get::<Water3d>(*entity).is_some())
-                .min_by_key(|(entity, _)| *entity)
-                .zip(frame)
-                .map(|((entity, mut maps), frame)| {
-                    maps.spectrum = None;
-                    maps.initialization = GpuInitialization::default();
-                    RecycledOcean {
-                        entity,
-                        maps,
-                        frame,
-                    }
-                });
         }
+    }
+
+    pub(super) fn finish_target(&mut self, frame: &RenderFramePacket, submitted: bool) {
         for maps in self.oceans.values_mut() {
-            maps.updated = false;
+            maps.finish_target(frame, submitted);
         }
     }
 
@@ -487,20 +477,23 @@ impl WaterGpu {
         self.grids.get_or_create(key, || WaterGrid::new(gpu, key))
     }
 
-    pub(super) fn finish_frame(&mut self) {
+    pub(super) fn finish_frame(&mut self, submitted: bool) {
         self.grids.finish_frame();
+        self.lighting.finish_frame();
+        // Successful targets are published by finish_target after extraction settles.
+        if !submitted {
+            for maps in self.oceans.values_mut() {
+                maps.discard_unsubmitted();
+            }
+        }
     }
 
-    pub(super) fn ocean(
+    pub(super) fn admit_ocean(
         &mut self,
         gpu: &mut RenderFeature3dPrepare<'_, '_>,
         entity: Entity,
         config: OceanSpectrumConfig,
-        parameters: (&wgpu::Buffer, u64),
-    ) -> &OceanMaps {
-        let compute = self
-            .ocean_compute
-            .get_or_insert_with(|| OceanCompute::new(gpu.device()));
+    ) -> bool {
         if self
             .oceans
             .get(&entity)
@@ -509,56 +502,93 @@ impl WaterGpu {
             self.oceans.remove(&entity);
             self.bindings.clear();
         }
-        let maps = self.oceans.entry(entity).or_insert_with(|| {
-            if self
-                .recycled_ocean
-                .as_ref()
-                .is_some_and(|slot| slot.entity == entity)
-                && let Some(RecycledOcean { mut maps, .. }) = self.recycled_ocean.take()
-                && maps.resolution == config.resolution
-            {
-                maps.updated = false;
-                return maps;
-            }
-            OceanMaps::new(gpu, compute, config.resolution)
-        });
-        if !maps.updated {
-            maps.update(gpu, compute, config, parameters);
-            maps.updated = true;
+        if !self.oceans.contains_key(&entity) {
+            let bytes = OceanMaps::bytes(config.resolution);
+            let reservation = loop {
+                if let Some(reservation) = self.ocean_budget.reserve(bytes) {
+                    break reservation;
+                }
+                let victim = self
+                    .oceans
+                    .iter()
+                    .filter(|(_, maps)| maps.last_use < self.frame)
+                    .min_by_key(|(entity, maps)| (maps.last_use, **entity))
+                    .map(|(&entity, _)| entity);
+                let Some(victim) = victim else {
+                    return false;
+                };
+                self.oceans.remove(&victim);
+                self.bindings.clear();
+            };
+            let compute = self
+                .ocean_compute
+                .get_or_insert_with(|| OceanCompute::new(gpu.device()));
+            self.oceans.insert(
+                entity,
+                OceanMaps::new(gpu, compute, config.resolution, reservation),
+            );
         }
+        let maps = self.oceans.get_mut(&entity).expect("admitted ocean");
+        maps.last_use = self.frame;
+        true
+    }
+
+    pub(super) fn ocean(
+        &mut self,
+        gpu: &mut RenderFeature3dPrepare<'_, '_>,
+        entity: Entity,
+        uniform: OceanUniform,
+        parameters: (&wgpu::Buffer, u64),
+    ) -> &OceanMaps {
+        let maps = self.oceans.get_mut(&entity).expect("admitted ocean");
+        gpu.retain_for_submission(maps.reservation.clone());
+        maps.update(
+            gpu,
+            self.ocean_compute
+                .as_ref()
+                .expect("ocean compute pipelines"),
+            uniform,
+            parameters,
+        );
         maps
     }
 
     pub(super) fn foam_targets(
         &mut self,
         gpu: &mut RenderFeature3dPrepare<'_, '_>,
-        (view, view_mask): (RenderViewId, RenderLayers),
+        (view, view_mask, layers): (RenderViewId, RenderLayers, u32),
         pending: &mut [PendingWater],
         reset_geometry: bool,
     ) -> Result<FoamTargets, WgpuRenderError> {
-        let extent = Extent2d {
-            width: FOAM_SIZE,
-            height: FOAM_SIZE,
+        for (index, draw) in pending.iter_mut().enumerate() {
+            let layer = (index as u32).min(layers);
+            draw.foam.layers[0] = layer;
+            draw.uniform.control[1] = if layer < layers { layer } else { 0 };
+        }
+        let fallback = || FoamTargets {
+            current: self.flat_ocean.clone(),
+            previous: self.flat_ocean.clone(),
+            current_residency: GpuAllocationId::UNTRACKED,
+            previous_residency: None,
+            writable: false,
         };
-        let mut descriptor = PooledTextureDescriptor::target(extent, OCEAN_FORMAT);
-        descriptor.size.depth_or_array_layers = u32::try_from(pending.len())
-            .map_err(|_| WgpuRenderError::Capacity("water foam layers"))?;
-        descriptor.view_dimension = Some(ARRAY_VIEW);
-        descriptor.usage = OCEAN_TEXTURE_USAGE | wgpu::TextureUsages::COPY_SRC;
-        let pair =
-            match gpu.acquire_persistent_texture(view, FOAM_LABEL, descriptor, reset_geometry) {
-                Ok(pair) => pair,
-                Err(WgpuRenderError::TargetsBusy) => {
-                    return Ok(FoamTargets {
-                        current: self.flat_ocean.clone(),
-                        previous: self.flat_ocean.clone(),
-                        current_residency: GpuAllocationId::UNTRACKED,
-                        previous_residency: None,
-                        writable: false,
-                    });
+        if layers == 0 {
+            return Ok(fallback());
+        }
+        let pending = &mut pending[..layers as usize];
+        let [pair] = match gpu.prepare_history_group(
+            view,
+            [(FOAM_LABEL, foam_descriptor(layers), reset_geometry)],
+        ) {
+            Ok(pairs) => pairs,
+            Err(WgpuRenderError::TargetsBusy) => {
+                for draw in pending.iter_mut() {
+                    draw.uniform.control[1] = 0;
                 }
-                Err(error) => return Err(error),
-            };
+                return Ok(fallback());
+            }
+            Err(error) => return Err(error),
+        };
         let targets = FoamTargets {
             current: pair.current.clone(),
             previous: pair
@@ -617,6 +647,18 @@ impl WaterGpu {
         }));
         Ok(targets)
     }
+}
+
+pub(super) fn foam_descriptor(layers: u32) -> PooledTextureDescriptor {
+    let extent = Extent2d {
+        width: FOAM_SIZE,
+        height: FOAM_SIZE,
+    };
+    let mut descriptor = PooledTextureDescriptor::target(extent, OCEAN_FORMAT);
+    descriptor.size.depth_or_array_layers = layers;
+    descriptor.view_dimension = Some(ARRAY_VIEW);
+    descriptor.usage = OCEAN_TEXTURE_USAGE | wgpu::TextureUsages::COPY_SRC;
+    descriptor
 }
 
 pub(super) struct WaterBindings {

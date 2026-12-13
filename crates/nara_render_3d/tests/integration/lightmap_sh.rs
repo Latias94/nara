@@ -134,8 +134,9 @@ mod gpu_tests {
     use nara_core::Mat4;
     use nara_ecs::World;
     use nara_render_3d::{
-        Camera3d, DirectionalLight, EnvironmentMap, Gpu3dPass, IrradianceProbe3d, Lightmap3d,
-        LightmapUvSet, Mesh3d, Projection3d, StandardMaterial,
+        Camera3d, DirectionalLight, EnvironmentMap, Gpu3dPass, IrradianceProbe3d,
+        LightAtlasFallback, LightAtlasSource, Lightmap3d, LightmapUvSet, Mesh3d, Projection3d,
+        StandardMaterial,
     };
     use nara_render_core::{
         Extent2d, ExtractedView, ExtractedViews, RenderFrameSourceGeneration, RenderImage2d,
@@ -311,7 +312,7 @@ mod gpu_tests {
 
         let mut world = World::new();
 
-        // 2-layer HDR atlas: layer 0 has red left half + green right half; layer 1 is pure blue.
+        // Mixed-size HDR pages share the array. The larger page has two charts.
         let extent_atlas = ImageExtent::new(4, 2);
         let mut layer0 = Vec::with_capacity(8);
         for _y in 0..2 {
@@ -323,9 +324,14 @@ mod gpu_tests {
                 }
             }
         }
-        let layer1 = vec![[0.0, 0.0, 0.8, 1.0]; 8];
-        let atlas =
-            Arc::new(LightmapAtlas3d::from_hdr_pixels(extent_atlas, vec![layer0, layer1]).unwrap());
+        let atlas = Arc::new(LightmapAtlas3d::from_hdr_pixels(extent_atlas, vec![layer0]).unwrap());
+        let blue_page = Arc::new(
+            LightmapAtlas3d::from_hdr_pixels(
+                ImageExtent::new(2, 1),
+                vec![vec![[0.0, 0.0, 0.8, 1.0]; 2]],
+            )
+            .unwrap(),
+        );
 
         let quad = unit_quad_with_uv1(1.0);
         let mat = white_diffuse_material();
@@ -335,16 +341,18 @@ mod gpu_tests {
         lm_left.uv_rect = LightmapUvRect::new(Vec2::new(0.5, 0.0), Vec2::new(0.5, 1.0)).unwrap();
         lm_left.uv_set = LightmapUvSet::Uv1;
         lm_left.replaces_diffuse_ibl = true;
-        world.spawn((
-            quad.clone(),
-            mat.clone(),
-            lm_left,
-            GlobalTransform3d::from_transform(Transform3d::from_xyz(-1.0, 0.0, 0.0)),
-            InheritedVisibility::VISIBLE,
-        ));
+        let left_mesh = world
+            .spawn((
+                quad.clone(),
+                mat.clone(),
+                lm_left,
+                GlobalTransform3d::from_transform(Transform3d::from_xyz(-1.0, 0.0, 0.0)),
+                InheritedVisibility::VISIBLE,
+            ))
+            .id();
 
-        // Center mesh (0.0, 0): Layer 1 (blue!), replaces_diffuse_ibl = true.
-        let lm_center = Lightmap3d::new(Arc::clone(&atlas), 1);
+        // Center mesh (0.0, 0): a smaller blue page, also replacing diffuse IBL.
+        let lm_center = Lightmap3d::new(blue_page, 0);
         world.spawn((
             quad.clone(),
             mat.clone(),
@@ -471,5 +479,79 @@ mod gpu_tests {
             right[0] > 100 && right[1] > 100 && right[2] < 50,
             "expected high-priority yellow SH probe on +Z facing quad, got {right:?}"
         );
+        let report = renderer
+            .passes_mut()
+            .view_pass_mut::<Gpu3dPass>(nara_render_core::ViewPipelineId::RENDER_3D)
+            .unwrap()
+            .light_atlas_admission()
+            .unwrap();
+        assert_eq!(report.admitted_sources, 2);
+        assert!(report.dropped.is_empty());
+
+        let width = limits.max_texture_dimension_2d + 1;
+        let oversized = Arc::new(
+            LightmapAtlas3d::from_hdr_pixels(
+                ImageExtent::new(width, 1),
+                vec![vec![[0.0, 1.0, 0.0, 1.0]; width as usize]],
+            )
+            .unwrap(),
+        );
+        let generation_id = oversized.generation();
+        world
+            .entity_mut(left_mesh)
+            .insert(Lightmap3d::new(oversized, 0));
+        let (missing, _) = render_pixels(
+            &gpu,
+            &mut renderer,
+            &world,
+            FrameReq {
+                image,
+                view_id,
+                generation,
+                frame_index: 3,
+                camera,
+                pose,
+            },
+        );
+        let report = renderer
+            .passes_mut()
+            .view_pass_mut::<Gpu3dPass>(nara_render_core::ViewPipelineId::RENDER_3D)
+            .unwrap()
+            .light_atlas_admission()
+            .unwrap();
+        assert_eq!(report.admitted_sources, 1);
+        assert_eq!(
+            report.dropped,
+            [nara_render_3d::LightAtlasDrop {
+                source: LightAtlasSource::Lightmap {
+                    generation: generation_id,
+                    layer: 0
+                },
+                entity: left_mesh,
+                fallback: LightAtlasFallback::MissingBakedIrradiance,
+            }]
+        );
+        world.entity_mut(left_mesh).remove::<Lightmap3d>();
+        let (unbaked, _) = render_pixels(
+            &gpu,
+            &mut renderer,
+            &world,
+            FrameReq {
+                image,
+                view_id,
+                generation,
+                frame_index: 4,
+                camera,
+                pose,
+            },
+        );
+        let left_px = 16 * 96 + 32;
+        assert!(
+            unbaked[left_px][0] > missing[left_px][0].saturating_add(40),
+            "missing={:?}, environment={:?}",
+            missing[left_px],
+            unbaked[left_px]
+        );
+        assert_eq!(missing[16 * 96 + 48], center);
     }
 }

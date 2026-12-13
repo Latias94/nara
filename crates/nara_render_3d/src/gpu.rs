@@ -62,9 +62,11 @@ pub use gpu_driven::GpuDrivenConfig;
 use gpu_driven::{GpuDriven, IndirectView};
 use gtao::GtaoPipelines;
 use ibl::IblCache;
+pub use lightmap::{LightAtlasAdmission, LightAtlasDrop, LightAtlasFallback, LightAtlasSource};
 use lightmap::{LightmapCache, LightmapViews};
 use lod::LodViews;
 use material::ImageBindings;
+pub use material::ScalarAtlasStats;
 use nara_render_core::gpu::MsaaPipelines;
 use nara_render_core::gpu::mesh_asset::{MeshPool, Vertex};
 pub use nara_render_core::gpu::{GpuDrivenMode, GpuDrivenStats};
@@ -118,6 +120,16 @@ pub struct Gpu3dPass {
 }
 
 impl Gpu3dPass {
+    /// Returns the last lightmap and light-cookie admission report on the active device.
+    pub fn light_atlas_admission(&self) -> Option<&LightAtlasAdmission> {
+        self.gpu.as_ref().map(|gpu| gpu.lightmaps.admission())
+    }
+
+    /// Returns scalar atlas residency on the current device, including pending and in-flight work.
+    pub fn scalar_atlas_stats(&self) -> Option<ScalarAtlasStats> {
+        self.gpu.as_ref().map(|gpu| gpu.images.scalar_stats())
+    }
+
     pub(crate) fn with_view_jitters(view_jitters: ViewJitters3d) -> Self {
         Self {
             view_jitters,
@@ -449,6 +461,7 @@ impl<'a> FeatureViewBase<'a> {
             opaque_depth_residency: None,
             shadow_cascades_residency: None,
             ambient_visibility: None,
+            ambient_visibility_residency: None,
             fog_uniform: self.fog_uniform,
             eye: self.camera.eye,
             forward: self.camera.forward,
@@ -468,11 +481,9 @@ struct ViewRecord<'a> {
     view: &'a ExtractedView,
     background: Option<&'a Background>,
     samples: MsaaSamples,
-    decals: bool,
     before_transparent: bool,
     transparent: bool,
     after_transparent: bool,
-    feature_needs_scene_color: bool,
     after_opaque_needs_cascades: bool,
     after_opaque: bool,
     gtao: bool,

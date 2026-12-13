@@ -471,6 +471,7 @@ impl RenderViewPass for Gpu3dPass {
             .get(&view.id)
             .is_some_and(|settings| settings.auto_exposure.is_some())
         {
+            graph.history_textures([super::auto_exposure::history_texture()], false);
             graph.read_final_color(
                 nara_render_core::graph::PassId("nara.3d.auto_exposure"),
                 schedule::AUTO_EXPOSURE,

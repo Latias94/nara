@@ -92,6 +92,10 @@ fn diffuse_gi(draw: DrawData, uv0: vec2f, uv1: vec2f, world: vec3f, normal: vec3
         }
         return baked;
     }
+    // Admission can omit the page while preserving its replacement of the diffuse environment.
+    if (flags & REPLACES_DIFFUSE_IBL) != 0u {
+        return vec3f(0.0);
+    }
     if has_irradiance_probes() {
         return local_irradiance(world, normal);
     }

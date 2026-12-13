@@ -482,6 +482,53 @@ fn spotlight_penumbra_and_flat_sprites_survive_normal_lighting() {
     probe.runtime.finish().unwrap();
 }
 
+#[test]
+#[ignore = "requires a native Vulkan adapter"]
+fn soft_shadow_checks_the_tail_past_a_long_parallel_wall() {
+    let (mut app, image) = fixture();
+    let world = app.world_mut().unwrap();
+    let ray_y = -0.5 / PIXELS_PER_UNIT;
+    world.spawn(Sprite::from_color(
+        Vec2::splat(12.0),
+        Color::rgb(0.4, 0.4, 0.4),
+    ));
+    world.spawn((
+        PointLight2d {
+            radius: 14.0,
+            intensity: 4.0,
+            ..Default::default()
+        },
+        LightShadow2d {
+            source_radius: 0.07,
+            ..Default::default()
+        },
+        Transform2d::from_xy(-4.2, ray_y),
+    ));
+    // Adjacent cells keep distance stepping near its minimum over most of the 168-pixel ray.
+    world.spawn((
+        LightOccluder2d {
+            half_extents: Vec2::new(4.0, 0.045),
+        },
+        Transform2d::from_xy(0.0, ray_y + 0.15),
+    ));
+    let mut probe = Probe::new(app, image);
+    let open = red(&probe.frame().0, 4.2, ray_y);
+    probe.edit(|world| {
+        world.spawn((
+            LightOccluder2d {
+                half_extents: Vec2::new(0.09, 0.12),
+            },
+            Transform2d::from_xy(-3.65, ray_y),
+        ));
+    });
+    let shadow = red(&probe.frame().0, 4.2, ray_y);
+    assert!(
+        open.saturating_sub(shadow) >= 25,
+        "far blocker should extinguish the tail, open={open}, blocked={shadow}"
+    );
+    probe.runtime.finish().unwrap();
+}
+
 #[derive(MaterialParameters)]
 #[material(crate = nara_render_2d::material)]
 struct OverlayParameters {

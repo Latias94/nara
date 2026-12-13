@@ -181,7 +181,7 @@ struct ShadowView {
 @if(PBR_LIT)
 @group(2) @binding(9) var emissive_sampler: sampler;
 @if(PBR_FULL)
-@group(2) @binding(10) var layer_scalars: texture_2d_array<f32>;
+@group(2) @binding(10) var layer_scalars: texture_2d_array<u32>;
 @if(PBR_FULL)
 @group(2) @binding(14) var coat_normal_image: texture_2d<f32>;
 @if(PBR_FULL)

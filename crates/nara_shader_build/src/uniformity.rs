@@ -1,11 +1,11 @@
-//! Fragment control-flow checks for the operations that require uniform execution in WebGPU.
+//! Fragment and compute control-flow checks for operations that require uniform execution.
 
 use std::{collections::HashMap, error::Error, fmt};
 
 use naga::{
-    AddressSpace, Block, DerivativeAxis, DerivativeControl, Expression, Function, GatherMode,
-    Handle, ImageClass, ImageQuery, Module, SampleLevel, ShaderStage, Span, Statement,
-    StorageAccess, SwitchCase, TypeInner,
+    AddressSpace, Barrier, Binding, Block, BuiltIn, DerivativeAxis, DerivativeControl, Expression,
+    Function, GatherMode, Handle, ImageClass, ImageQuery, Module, SampleLevel, ShaderStage, Span,
+    Statement, StorageAccess, SwitchCase, TypeInner,
     diagnostic_filter::{FilterableTriggeringRule, Severity, StandardFilterableTriggeringRule},
     valid::{FunctionInfo, ModuleInfo},
 };
@@ -20,10 +20,11 @@ pub struct UniformityError {
 #[derive(Debug)]
 enum ErrorKind {
     ControlFlow {
+        scope: &'static str,
         operation: &'static str,
         remedy: &'static str,
     },
-    SubgroupOperand {
+    Operand {
         operation: &'static str,
         operand: &'static str,
     },
@@ -48,13 +49,17 @@ impl UniformityError {
 impl fmt::Display for UniformityError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self.kind {
-            ErrorKind::ControlFlow { operation, remedy } => {
+            ErrorKind::ControlFlow {
+                scope,
+                operation,
+                remedy,
+            } => {
                 write!(
                     f,
-                    "{operation} requires uniform fragment control flow. {remedy}"
+                    "{operation} requires uniform {scope} control flow. {remedy}"
                 )
             }
-            ErrorKind::SubgroupOperand { operation, operand } => {
+            ErrorKind::Operand { operation, operand } => {
                 write!(f, "{operation} requires a uniform {operand} argument.")
             }
             ErrorKind::AnalysisLimit => f.write_str("shader uniformity analysis limit exceeded"),
@@ -69,7 +74,7 @@ impl Error for UniformityError {}
 const MAX_ANALYSIS_WORK: usize = 262_144;
 const MAX_ANALYSIS_DEPTH: usize = 128;
 
-/// Checks fragment entry points and all helpers using Naga's analysis of this module.
+/// Checks fragment and compute entry points and all helpers using Naga's analysis of this module.
 ///
 /// Uncalled helpers start with uniform arguments so they can be checked for violations
 /// independent of their callers. Called helpers use the incoming control and value facts.
@@ -84,14 +89,32 @@ pub fn validate(module: &Module, info: &ModuleInfo) -> Result<(), UniformityErro
         depth: 0,
     };
     for (index, entry) in module.entry_points.iter().enumerate() {
-        if entry.stage == ShaderStage::Fragment {
-            let arguments = vec![
-                Argument {
-                    value: Uniformity::NonUniform,
-                    pointee: None,
-                };
-                entry.function.arguments.len()
-            ];
+        if matches!(entry.stage, ShaderStage::Fragment | ShaderStage::Compute) {
+            let arguments = entry
+                .function
+                .arguments
+                .iter()
+                .map(|argument| {
+                    let compute = entry.stage == ShaderStage::Compute;
+                    let (uniform, input) = match &module.types[argument.ty].inner {
+                        TypeInner::Struct { members, .. } if compute => (
+                            members
+                                .iter()
+                                .all(|member| is_workgroup_input(member.binding.as_ref())),
+                            Some(argument.ty),
+                        ),
+                        _ => (
+                            compute && is_workgroup_input(argument.binding.as_ref()),
+                            None,
+                        ),
+                    };
+                    Argument {
+                        value: Uniformity::from_control(uniform),
+                        pointee: None,
+                        input,
+                    }
+                })
+                .collect::<Vec<_>>();
             analyzer.run(
                 &entry.function,
                 info.get_entry_point(index),
@@ -129,6 +152,7 @@ pub fn validate(module: &Module, info: &ModuleInfo) -> Result<(), UniformityErro
                     Argument {
                         value: Uniformity::Uniform,
                         pointee,
+                        input: None,
                     }
                 })
                 .collect();
@@ -144,6 +168,15 @@ pub fn validate(module: &Module, info: &ModuleInfo) -> Result<(), UniformityErro
         }
     }
     Ok(())
+}
+
+fn is_workgroup_input(binding: Option<&Binding>) -> bool {
+    matches!(
+        binding,
+        Some(Binding::BuiltIn(
+            BuiltIn::WorkGroupId | BuiltIn::NumWorkGroups
+        ))
+    )
 }
 
 fn derivative_filters(module: &Module) -> Vec<bool> {
@@ -294,6 +327,8 @@ enum Pointee {
 struct Argument {
     value: Uniformity,
     pointee: Option<Pointee>,
+    /// Entry-point struct whose individual builtin bindings are known.
+    input: Option<Handle<naga::Type>>,
 }
 
 #[derive(Eq, Hash, PartialEq)]
@@ -516,11 +551,28 @@ impl Frame<'_, '_> {
                 arguments,
                 result,
             } => return self.call(state, *function, arguments, *result, span),
-            Statement::ControlBarrier(_) | Statement::MemoryBarrier(_) => {
-                require_uniform(&state, span, "a barrier", HOIST)?;
+            Statement::ControlBarrier(flags) | Statement::MemoryBarrier(flags) => {
+                let operation = match *flags {
+                    Barrier::WORK_GROUP => "workgroupBarrier",
+                    Barrier::STORAGE => "storageBarrier",
+                    Barrier::TEXTURE => "textureBarrier",
+                    Barrier::SUB_GROUP => "subgroupBarrier",
+                    _ => "a barrier",
+                };
+                require_uniform_scope(&state, span, "workgroup", operation, HOIST)?;
             }
-            Statement::WorkGroupUniformLoad { .. } => {
-                require_uniform(&state, span, "workgroupUniformLoad", HOIST)?;
+            Statement::WorkGroupUniformLoad { pointer, .. } => {
+                const OPERATION: &str = "workgroupUniformLoad";
+                require_uniform_scope(&state, span, "workgroup", OPERATION, HOIST)?;
+                if self.value(*pointer) == Uniformity::NonUniform {
+                    return Err(UniformityError {
+                        span,
+                        kind: ErrorKind::Operand {
+                            operation: OPERATION,
+                            operand: "pointer",
+                        },
+                    });
+                }
             }
             Statement::SubgroupBallot { .. } => {
                 require_uniform(&state, span, "subgroupBallot", HOIST)?;
@@ -542,7 +594,7 @@ impl Frame<'_, '_> {
                 {
                     return Err(UniformityError {
                         span,
-                        kind: ErrorKind::SubgroupOperand { operation, operand },
+                        kind: ErrorKind::Operand { operation, operand },
                     });
                 }
             }
@@ -662,6 +714,7 @@ impl Frame<'_, '_> {
                 Argument {
                     value: self.value(value),
                     pointee,
+                    input: self.input_struct(value),
                 }
             })
             .collect();
@@ -736,6 +789,13 @@ impl Frame<'_, '_> {
         }
     }
 
+    fn input_struct(&self, handle: Handle<Expression>) -> Option<Handle<naga::Type>> {
+        match self.function.expressions[handle] {
+            Expression::FunctionArgument(index) => self.arguments[index as usize].input,
+            _ => None,
+        }
+    }
+
     fn operands(&self, handles: impl IntoIterator<Item = Handle<Expression>>) -> Uniformity {
         handles
             .into_iter()
@@ -767,8 +827,16 @@ impl Frame<'_, '_> {
             | E::SubgroupOperationResult { .. } => self.value(handle),
             E::Compose { ref components, .. } => self.operands(components.iter().copied()),
             E::Access { base, index } => self.operands([base, index]),
-            E::AccessIndex { base, .. }
-            | E::Splat { value: base, .. }
+            E::AccessIndex { base, index } => self.input_struct(base).map_or_else(
+                || self.value(base),
+                |ty| match &self.analyzer.module.types[ty].inner {
+                    TypeInner::Struct { members, .. } => Uniformity::from_control(
+                        is_workgroup_input(members[index as usize].binding.as_ref()),
+                    ),
+                    _ => unreachable!(),
+                },
+            ),
+            E::Splat { value: base, .. }
             | E::Swizzle { vector: base, .. }
             | E::ArrayLength(base)
             | E::Unary { expr: base, .. }
@@ -899,12 +967,26 @@ fn require_uniform(
     operation: &'static str,
     remedy: &'static str,
 ) -> Result<(), UniformityError> {
+    require_uniform_scope(state, span, "fragment", operation, remedy)
+}
+
+fn require_uniform_scope(
+    state: &State,
+    span: Span,
+    scope: &'static str,
+    operation: &'static str,
+    remedy: &'static str,
+) -> Result<(), UniformityError> {
     if state.uniform {
         Ok(())
     } else {
         Err(UniformityError {
             span,
-            kind: ErrorKind::ControlFlow { operation, remedy },
+            kind: ErrorKind::ControlFlow {
+                scope,
+                operation,
+                remedy,
+            },
         })
     }
 }

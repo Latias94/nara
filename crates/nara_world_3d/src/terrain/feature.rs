@@ -283,6 +283,13 @@ impl TerrainFeature3d {
 }
 
 impl RenderFeature3d for TerrainFeature3d {
+    fn finish_frame_extraction(&mut self, _submitted: bool) {
+        self.lighting = None;
+        if let Some(gpu) = &mut self.gpu {
+            gpu.lighting.finish_frame();
+        }
+    }
+
     fn descriptor(&self) -> nara_render_3d::FeatureDescriptor {
         nara_render_3d::FeatureDescriptor {
             flags: nara_render_3d::FeatureFlags::DIRECTIONAL_COOKIES

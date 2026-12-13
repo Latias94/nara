@@ -410,29 +410,19 @@ impl VolumePass {
         ))?;
         let raw_residency = gpu.scratch_residency();
         let descriptor = volume_descriptor(input.extent);
-        let mut acquire = |slot, reset| match gpu.acquire_persistent_texture(
-            view.view.id,
-            slot,
-            descriptor,
-            reset,
+        let id = view.view.id;
+        let pairs = match gpu.prepare_history_group(
+            id,
+            [
+                (self.history_slot, descriptor, view.temporal.reset_lighting),
+                (self.geometry_slot, descriptor, view.temporal.reset_geometry),
+            ],
         ) {
-            Ok(pair) => Ok(Some((
-                pair.current.clone(),
-                pair.prev.cloned(),
-                pair.current_residency,
-                pair.prev_residency,
-                pair.history_valid,
-            ))),
-            Err(WgpuRenderError::TargetsBusy) => Ok(None),
-            Err(error) => Err(error),
+            Ok(pairs) => Some(pairs),
+            Err(WgpuRenderError::TargetsBusy) => None,
+            Err(error) => return Err(error),
         };
-        let color_pair = acquire(self.history_slot, view.temporal.reset_lighting)?;
-        let geometry_pair = if color_pair.is_some() {
-            acquire(self.geometry_slot, view.temporal.reset_geometry)?
-        } else {
-            None
-        };
-        let temporal_active = color_pair.is_some() && geometry_pair.is_some();
+        let temporal_active = pairs.is_some();
         let (
             current,
             previous,
@@ -443,20 +433,17 @@ impl VolumePass {
             geometry_token,
             prev_geometry_token,
             history_valid,
-        ) = match (color_pair, geometry_pair) {
-            (
-                Some((current, previous, current_token, previous_token, color_valid)),
-                Some((geometry, prev_geometry, geometry_token, prev_geometry_token, geo_valid)),
-            ) => (
-                current,
-                previous,
-                Some(current_token),
-                previous_token,
-                geometry,
-                prev_geometry,
-                Some(geometry_token),
-                prev_geometry_token,
-                color_valid && geo_valid && !view.temporal.reset_lighting,
+        ) = match pairs {
+            Some([color, geometry]) => (
+                color.current.clone(),
+                color.prev.cloned(),
+                Some(color.current_residency),
+                color.prev_residency,
+                geometry.current.clone(),
+                geometry.prev.cloned(),
+                Some(geometry.current_residency),
+                geometry.prev_residency,
+                color.history_valid && geometry.history_valid && !view.temporal.reset_lighting,
             ),
             _ => (
                 raw.clone(),
@@ -581,6 +568,8 @@ impl VolumePass {
         dispatch(gpu, &self.raymarch, &bindings.raymarch, self.workgroups[0]);
         if let Some(resolve_group) = &bindings.resolve {
             dispatch(gpu, &self.resolve, resolve_group, self.workgroups[1]);
+            gpu.mark_history_written(id, self.history_slot);
+            gpu.mark_history_written(id, self.geometry_slot);
         }
         const MAX_BINDINGS: usize = 64;
         if self.bindings.len() == MAX_BINDINGS {

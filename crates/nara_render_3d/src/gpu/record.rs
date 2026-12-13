@@ -219,19 +219,12 @@ impl Gpu3dPass {
             .get(&view.id)
             .ok_or(WgpuRenderError::InvalidTarget("missing 3D view plan"))?;
         let [opaque, before, composite, after] = shared_plan.stages;
-        let decals = batches.has_decal_receivers(opaque.active)
-            && self
-                .effects
-                .as_ref()
-                .is_some_and(|effects| effects.has_decals(batches.layers, &batches.frustum));
         let before_transparent = before.active || composite.active;
         let after_transparent = after.active;
         let feature_depth = opaque.depth_prepass
             || before.depth_prepass
             || composite.depth_prepass
             || after.depth_prepass;
-        let feature_needs_scene_color = before.scene_color || after.scene_color;
-        let wants_scene_color = batches.uses_scene_color || feature_needs_scene_color;
         let continues_color = !batches.scene_color_opaque().is_empty()
             || before_transparent
             || transparent
@@ -270,7 +263,8 @@ impl Gpu3dPass {
             return gpu.motion.resolve(context, view, pass, self.frame);
         }
         if step == schedule::DECALS {
-            let resolve = (samples == MsaaSamples::X4 && (!continues_color || wants_scene_color))
+            let resolve = pass
+                .has_write(texture::RESOLVE_COLOR)
                 .then(|| pass.write(texture::RESOLVE_COLOR))
                 .transpose()?
                 .map(|output| output.target);
@@ -646,11 +640,9 @@ impl Gpu3dPass {
             view,
             background,
             samples,
-            decals,
             before_transparent,
             transparent,
             after_transparent,
-            feature_needs_scene_color,
             after_opaque_needs_cascades: opaque.cascades,
             after_opaque: opaque.active,
             gtao: schedule::needs_gtao(batches, settings, feature_depth),

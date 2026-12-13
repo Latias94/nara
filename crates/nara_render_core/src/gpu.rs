@@ -55,7 +55,9 @@ mod texture_cache;
 mod timing;
 mod work;
 
-pub use allocation::{GpuAllocation, GpuAllocationId, ResidencyBindGroupCache};
+pub use allocation::{
+    GpuAllocation, GpuAllocationId, GpuByteBudget, GpuByteReservation, ResidencyBindGroupCache,
+};
 pub use cache::{
     GpuImageCache, GpuMesh, GpuMeshCache, GpuMeshIndexBuffer, GpuMeshUpload, RenderPipelineCache,
     SamplerCache,
@@ -113,7 +115,7 @@ pub use post_process::{
 pub use readback::{ReadbackError, encode_rgba8_png};
 #[cfg(not(target_family = "wasm"))]
 pub use readback::{TextureReadback, poll_gpu, readback_rgba8, write_rgba8_png};
-pub use renderer::{RenderFrameOutput, RenderInput, RenderReport, Renderer};
+pub use renderer::{GpuTimingState, RenderFrameOutput, RenderInput, RenderReport, Renderer};
 pub use scene_color_mips::SceneColorMips;
 #[cfg(all(
     feature = "winit",

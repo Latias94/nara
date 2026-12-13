@@ -143,6 +143,12 @@ fn upsample_weight(depth: f32, fine_mip: u32) -> f64 {
     f64::from(0.5 * (depth - fine_mip as f32).min(1.0))
 }
 
+const HISTORY: &str = "nara.bloom.extract";
+
+pub(in crate::gpu) fn history_texture(extent: Extent2d) -> (&'static str, PooledTextureDescriptor) {
+    (HISTORY, classic_descriptor(bloom_extent(extent)))
+}
+
 #[derive(Default)]
 pub(super) struct BloomPipelines {
     extract: [Option<FullscreenPipeline>; 2],
@@ -189,13 +195,11 @@ impl BloomPipelines {
                 if let Some(id) = context.active_view_id()
                     && let Some(metadata) = context.view_frame_context_3d(id).copied()
                 {
-                    let history = context.acquire_persistent_texture(
-                        id,
-                        "nara.bloom.extract",
-                        classic_descriptor(bloom_extent(extent)),
-                        metadata.temporal.reset_lighting
-                            || context.scene_color_sampling_changed(id),
-                    )?;
+                    let (_, descriptor) = history_texture(extent);
+                    let reset = metadata.temporal.reset_lighting
+                        || context.scene_color_sampling_changed(id);
+                    let [history] =
+                        context.prepare_history_group(id, [(HISTORY, descriptor, reset)])?;
                     let current = history.current.clone();
                     let previous = history.prev.cloned();
                     let mut values = settings.values;
@@ -253,6 +257,8 @@ impl BloomPipelines {
                         pass.set_bind_group(index as u32, group, &[]);
                     }
                     pass.draw(0..3, 0..1);
+                    drop(pass);
+                    context.mark_history_written(id, HISTORY);
                 } else {
                     let karis = mode == BloomMode::MipChain;
                     let pipeline = self.extract[usize::from(karis)].get_or_insert_with(|| {

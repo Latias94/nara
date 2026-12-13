@@ -9,8 +9,10 @@ use crate::{
 };
 
 use super::{
-    GpuContext, PooledTextureDescriptor, PostProcessInvocation, PostProcessStage, RenderInput,
-    RenderPassRegistry, RenderTargetView, TextureLease, WgpuImageOutput, WgpuRenderError,
+    GpuContext, PersistentTextureKey, PooledTextureDescriptor, PostProcessInvocation,
+    PostProcessStage, RenderInput, RenderPassRegistry, RenderTargetView, TextureLease,
+    WgpuImageOutput, WgpuRenderError,
+    pass::HistoryGroup,
     post_process::{
         COLOR_GRADING_PASS, CameraPostProcess, FXAA_PASS, PostProcessStep, SceneComposite,
         VELOCITY_LABEL,
@@ -53,6 +55,7 @@ pub(super) struct FrameDeclaration {
     output: ResourceId,
     shared_transients: Vec<SharedTransient>,
     view_keys: Vec<GraphResourceKey>,
+    pub(super) history: Vec<HistoryGroup>,
 }
 
 pub(super) struct FramePlan {
@@ -136,6 +139,7 @@ impl FrameDeclaration {
             mut graph,
             shared_transients,
             view_keys,
+            history,
             scene,
             output,
             mut color,
@@ -198,6 +202,7 @@ impl FrameDeclaration {
             output,
             shared_transients,
             view_keys,
+            history,
         })
     }
 
@@ -227,6 +232,7 @@ struct DeclaredViews {
     output: ResourceId,
     color: ResourceId,
     last: Option<PassIndex>,
+    history: Vec<HistoryGroup>,
     has_scoped_effect: bool,
 }
 
@@ -255,6 +261,7 @@ fn declare_views(
     let mut graph = RenderGraph::new();
     let mut shared_transients = Vec::new();
     let mut view_keys = Vec::new();
+    let mut history = Vec::new();
     let output = graph.import("target.color");
     let scene = if linear || canvas.is_some() {
         graph.transient(
@@ -340,6 +347,8 @@ fn declare_views(
                     view,
                     shared_consumers: &shared_consumers[index],
                     target_consumers,
+                    effects,
+                    history: &mut history,
                     isolated,
                     color: raster,
                     last,
@@ -353,10 +362,27 @@ fn declare_views(
                 last: view_graph.1,
             };
             let planned = scoped
-                .map(|effect| effect.resolve(&shared_transients))
+                .filter(|effect| effect.stage != PostProcessStage::BeforeTransparent)
+                .map(|effect| {
+                    let planned = effect.resolve(&shared_transients)?;
+                    if planned.is_some() {
+                        history.extend(effect.history.clone());
+                    }
+                    Ok::<_, WgpuRenderError>(planned)
+                })
                 .collect::<Result<Vec<_>, _>>()?;
             let planned: Vec<_> = planned.into_iter().flatten().collect();
             has_scoped_effect |= !planned.is_empty();
+            if settings.bloom.is_some() && view.dimension() == crate::ViewDimension::ThreeD {
+                history.push(history_group(
+                    packet,
+                    view.id,
+                    [super::post_process::bloom::history_texture(
+                        viewport.extent(),
+                    )],
+                    false,
+                ));
+            }
             let direct_output = (replaces_raster && packet.views().len() == 1).then_some(output);
             chain.camera(
                 settings,
@@ -405,6 +431,8 @@ fn declare_views(
                     view,
                     shared_consumers: &shared_consumers[index],
                     target_consumers,
+                    effects,
+                    history: &mut history,
                     isolated,
                     color,
                     last,
@@ -421,6 +449,7 @@ fn declare_views(
         color,
         last,
         has_scoped_effect,
+        history,
     })
 }
 
@@ -435,6 +464,8 @@ struct ViewDescription<'a> {
     view: &'a crate::ExtractedView,
     shared_consumers: &'a [&'static str],
     target_consumers: &'a [&'static str],
+    effects: &'a [EffectCandidate],
+    history: &'a mut Vec<HistoryGroup>,
     isolated: bool,
     color: ResourceId,
     last: Option<PassIndex>,
@@ -458,6 +489,8 @@ fn declare_one_view(
         view,
         shared_consumers,
         target_consumers,
+        effects,
+        history,
         isolated,
         color,
         last,
@@ -469,6 +502,9 @@ fn declare_one_view(
         shared_transients,
         shared_consumers,
         target_consumers,
+        effects,
+        history,
+        packet,
         isolated,
         scene: color,
         device,
@@ -538,6 +574,7 @@ pub(super) struct EffectCandidate {
     pub(super) view: Option<usize>,
     pub(super) labels: Vec<&'static str>,
     view_demands: &'static [&'static str],
+    history: Option<HistoryGroup>,
     scratch: Result<Vec<PooledTextureDescriptor>, WgpuRenderError>,
 }
 
@@ -550,13 +587,15 @@ impl EffectCandidate {
         &self,
         shared: &[SharedTransient],
     ) -> Result<Option<PlannedEffect>, WgpuRenderError> {
+        self.resolve_reads(|label| shared_resource(shared, label, self.view))
+    }
+
+    fn resolve_reads(
+        &self,
+        mut resolve: impl FnMut(&str) -> Option<ResourceId>,
+    ) -> Result<Option<PlannedEffect>, WgpuRenderError> {
         let scratch = self.scratch.clone()?;
-        let Some(view_reads) = self
-            .labels
-            .iter()
-            .map(|label| shared_resource(shared, label, self.view))
-            .collect()
-        else {
+        let Some(view_reads) = self.labels.iter().map(|label| resolve(label)).collect() else {
             return Ok(None);
         };
         Ok(Some(PlannedEffect {
@@ -614,7 +653,11 @@ pub(super) fn plan_effects(
             .filter(|_| !per_camera)
             .chain((0..packet.views().len()).filter(|_| per_camera).map(Some));
         for view in invocations {
-            if stage == PostProcessStage::AfterView && view.is_none() {
+            if matches!(
+                stage,
+                PostProcessStage::AfterView | PostProcessStage::BeforeTransparent
+            ) && view.is_none()
+            {
                 continue;
             }
             if let Some(pipeline) = pipeline
@@ -650,6 +693,11 @@ pub(super) fn plan_effects(
                         } else {
                             &[]
                         },
+                        history: extracted.and_then(|view| {
+                            let requests = pass.history_textures(view);
+                            (!requests.is_empty())
+                                .then(|| history_group(packet, view.id, requests, false))
+                        }),
                         scratch,
                     });
                 }
@@ -900,6 +948,9 @@ pub struct ViewGraph<'a> {
     shared_transients: &'a mut Vec<SharedTransient>,
     shared_consumers: &'a [&'static str],
     target_consumers: &'a [&'static str],
+    effects: &'a [EffectCandidate],
+    history: &'a mut Vec<HistoryGroup>,
+    packet: &'a RenderFramePacket,
     isolated: bool,
     scene: ResourceId,
     device: &'a wgpu::Device,
@@ -918,7 +969,75 @@ pub struct ViewGraph<'a> {
     final_color_reads: Vec<(PassId, ViewStepId)>,
 }
 
+fn history_group(
+    packet: &RenderFramePacket,
+    view: crate::RenderViewId,
+    requests: impl IntoIterator<Item = (&'static str, PooledTextureDescriptor)>,
+    optional: bool,
+) -> HistoryGroup {
+    let target = packet.temporal_target();
+    HistoryGroup {
+        requests: requests
+            .into_iter()
+            .map(|(slot, descriptor)| (PersistentTextureKey { view, slot, target }, descriptor))
+            .collect(),
+        optional,
+    }
+}
+
 impl ViewGraph<'_> {
+    /// Declares a group of ping-pong histories required by this view's nodes.
+    /// Optional groups are admitted together and may fall back without temporal accumulation.
+    pub fn history_textures(
+        &mut self,
+        requests: impl IntoIterator<Item = (&'static str, PooledTextureDescriptor)>,
+        optional: bool,
+    ) {
+        self.history.push(history_group(
+            self.packet,
+            self.packet.views()[self.view].id,
+            requests,
+            optional,
+        ));
+    }
+
+    /// Runs camera effects that consume the opaque raster before transparent geometry.
+    pub fn process_opaque_color(
+        &mut self,
+        color: GraphTextureHandle,
+        reads: &[(&str, GraphTextureHandle)],
+    ) -> Result<GraphTextureHandle, WgpuRenderError> {
+        let mut result = color;
+        for candidate in self.effects.iter().filter(|effect| {
+            effect.view == Some(self.view) && effect.stage == PostProcessStage::BeforeTransparent
+        }) {
+            let Some(effect) = candidate.resolve_reads(|label| {
+                reads
+                    .iter()
+                    .find(|(name, _)| *name == label)
+                    .map(|(_, handle)| handle.resource)
+                    .or_else(|| shared_resource(self.shared_transients, label, Some(self.view)))
+            })?
+            else {
+                continue;
+            };
+            self.history.extend(candidate.history.clone());
+            let (resource, pass) = append_effect(
+                self.graph,
+                result.resource,
+                self.last.as_slice(),
+                &effect,
+                Some(self.view),
+            );
+            self.last = Some(pass);
+            result = GraphTextureHandle {
+                resource,
+                key: color.key,
+            };
+        }
+        Ok(result)
+    }
+
     pub const fn device(&self) -> &wgpu::Device {
         self.device
     }

@@ -14,6 +14,13 @@ pub enum WgpuRenderError {
     InvalidTarget(&'static str),
     #[error("render resource exceeds capacity: {0}")]
     Capacity(&'static str),
+    #[error("{resource} needs {requested} bytes with {used} of {limit} bytes already reserved")]
+    ByteBudget {
+        resource: &'static str,
+        requested: u64,
+        used: u64,
+        limit: u64,
+    },
     #[error("all pooled render targets are still in use")]
     TargetsBusy,
     #[error("WGPU validation failed: {0}")]

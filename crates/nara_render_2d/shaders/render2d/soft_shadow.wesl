@@ -1,7 +1,7 @@
 const MAX_MARCH_STEPS = 96u;
 
 // Visit the remaining cells in ray order when distance stepping reaches its budget.
-fn hard_shadow_tail(field: texture_2d<f32>, extent: vec2<i32>, start: vec2<f32>, velocity: vec2<f32>, remaining: f32, uncertainty: f32) -> f32 {
+fn shadow_tail(field: texture_2d<f32>, extent: vec2<i32>, start: vec2<f32>, velocity: vec2<f32>, remaining: f32, uncertainty: f32) -> f32 {
     var cell = vec2<i32>(floor(start));
     let direction = vec2<i32>(sign(velocity));
     let boundary = vec2<f32>(cell + max(direction, vec2(0)));
@@ -67,9 +67,6 @@ fn soft_shadow(field: texture_2d<f32>, grid: vec4<f32>, active_extent: vec2<u32>
         }
         travelled = min(ray_length, travelled + max(min_step, distance * 0.8));
     }
-    if source_radius == 0.0 {
-        let start = (world + ray * travelled - grid.xy) / texel;
-        return hard_shadow_tail(field, extent, start, ray / texel, ray_length - travelled, uncertainty);
-    }
-    return visibility;
+    let start = (world + ray * travelled - grid.xy) / texel;
+    return visibility * shadow_tail(field, extent, start, ray / texel, ray_length - travelled, uncertainty);
 }

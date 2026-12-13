@@ -295,7 +295,7 @@ impl Pipelines {
             if tier == MaterialLayoutTier::FullPbr {
                 entries.retain(|entry| stock_texture_binding(tier, entry.binding));
                 entries[10].ty = wgpu::BindingType::Texture {
-                    sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                    sample_type: wgpu::TextureSampleType::Uint,
                     view_dimension: wgpu::TextureViewDimension::D2Array,
                     multisampled: false,
                 };

@@ -6,7 +6,9 @@ mod volume;
 
 use nara_core::Mat3;
 
-pub(crate) use extraction::{ComponentQuery, Surface, SurfaceExtraction, virtual_elapsed};
+pub(crate) use extraction::{
+    ComponentQuery, Surface, SurfaceExtraction, SurfaceFrustum, virtual_elapsed,
+};
 pub(crate) use lighting::{
     CascadeUniform, ViewUniform, WorldLighting, bounded_celestial_radiance, rgb, shadow_view,
 };

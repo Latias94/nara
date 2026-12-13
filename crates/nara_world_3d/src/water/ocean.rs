@@ -1,12 +1,14 @@
 use bytemuck::{Pod, Zeroable};
-use nara_core::Vec2;
 use nara_render_3d::RenderFeature3dPrepare;
+use nara_render_core::{
+    RenderFramePacket, RenderPresentationStamp, RenderTarget, gpu::GpuByteReservation,
+};
 use nara_render_data::world3d::CASCADE_COUNT;
 
 use crate::{
     gpu::{
-        GpuInitialization, buffer_layout, compute_pipeline, shader_module, texture_entry,
-        uniform_buffer, uniform_entry,
+        buffer_layout, compute_pipeline, shader_module, texture_entry, uniform_buffer,
+        uniform_entry,
     },
     shader::builtin::FFT_OCEAN_3D,
 };
@@ -52,7 +54,7 @@ fn storage_entry(binding: u32, buffer: &wgpu::Buffer) -> wgpu::BindGroupEntry<'_
 }
 
 #[repr(C)]
-#[derive(Clone, Copy, Pod, Zeroable)]
+#[derive(Clone, Copy, PartialEq, Pod, Zeroable)]
 pub(super) struct OceanUniform {
     resolution: u32,
     seed: u32,
@@ -62,7 +64,8 @@ pub(super) struct OceanUniform {
     wind_speed: f32,
     amplitude_scale: f32,
     foam_threshold: f32,
-    padding: [f32; 3],
+    displacement_limit: f32,
+    padding: [f32; 2],
     bands: [[f32; 4]; CASCADE_COUNT as usize],
 }
 
@@ -78,7 +81,7 @@ const _: () = {
     assert!(offset_of!(OceanUniform, wind_speed) == 24);
     assert!(offset_of!(OceanUniform, amplitude_scale) == 28);
     assert!(offset_of!(OceanUniform, foam_threshold) == 32);
-    assert!(offset_of!(OceanUniform, padding) == 36);
+    assert!(offset_of!(OceanUniform, displacement_limit) == 36);
     assert!(offset_of!(OceanUniform, bands) == 48);
 };
 
@@ -93,7 +96,8 @@ impl OceanUniform {
             wind_speed: config.wind_speed,
             amplitude_scale: config.amplitude_scale,
             foam_threshold: config.foam_threshold,
-            padding: [0.0; 3],
+            displacement_limit: displacement_limit(config),
+            padding: [0.0; 2],
             bands: config.bands(),
         }
     }
@@ -143,22 +147,45 @@ impl OceanCompute {
     }
 }
 
+// Bound each cascade's sampled displacement in local units. The envelope grows
+// quadratically with wind speed and includes the horizontal choppiness multiplier.
+pub(super) fn displacement_limit(config: OceanSpectrumConfig) -> f32 {
+    (0.08
+        * config.wind_speed
+        * config.wind_speed
+        * config.amplitude_scale
+        * config.choppiness.max(1.0))
+    .min(65504.0)
+}
+
+fn target_key(frame: &RenderFramePacket) -> (RenderTarget, RenderPresentationStamp) {
+    (frame.target().logical_id(), frame.presentation_stamp())
+}
+
 pub(super) struct OceanMaps {
     pub(super) resolution: u32,
     pub(super) displacement: wgpu::TextureView,
     pub(super) normal: wgpu::TextureView,
     uniform: wgpu::Buffer,
     bindings: wgpu::BindGroup,
-    pub(super) spectrum: Option<(u32, f32, f32, Vec2)>,
-    pub(super) initialization: GpuInitialization,
-    pub(super) updated: bool,
+    pub(super) reservation: GpuByteReservation,
+    pub(super) last_use: u64,
+    committed: Option<OceanUniform>,
+    staged: Vec<((RenderTarget, RenderPresentationStamp), OceanUniform)>,
 }
 
 impl OceanMaps {
+    pub(super) fn bytes(resolution: u32) -> u64 {
+        // Spectrum and coefficient buffers, two RGBA16F arrays, and the uniform.
+        u64::from(CASCADE_COUNT * resolution * resolution) * (16 + 32 + 8 + 8)
+            + size_of::<OceanUniform>() as u64
+    }
+
     pub(super) fn new(
         gpu: &mut RenderFeature3dPrepare<'_, '_>,
         compute: &OceanCompute,
         resolution: u32,
+        reservation: GpuByteReservation,
     ) -> Self {
         let displacement = ocean_array(
             gpu,
@@ -195,19 +222,49 @@ impl OceanMaps {
             normal,
             uniform,
             bindings,
-            spectrum: None,
-            initialization: GpuInitialization::default(),
-            updated: false,
+            reservation,
+            last_use: 0,
+            committed: None,
+            staged: Vec::new(),
         }
+    }
+
+    pub(super) fn finish_target(&mut self, frame: &RenderFramePacket, submitted: bool) {
+        let key = target_key(frame);
+        self.staged.retain(|(owner, values)| {
+            if *owner != key {
+                return true;
+            }
+            if submitted {
+                self.committed = Some(*values);
+            }
+            false
+        });
+    }
+
+    pub(super) fn has_recorded_update(&self) -> bool {
+        self.committed.is_some() || !self.staged.is_empty()
+    }
+
+    pub(super) fn discard_unsubmitted(&mut self) {
+        self.staged.clear();
     }
 
     pub(super) fn update(
         &mut self,
         gpu: &mut RenderFeature3dPrepare<'_, '_>,
         compute: &OceanCompute,
-        config: OceanSpectrumConfig,
+        values: OceanUniform,
         (source, offset): (&wgpu::Buffer, u64),
     ) {
+        let prior = self
+            .staged
+            .last()
+            .map(|(_, values)| *values)
+            .or(self.committed);
+        if prior == Some(values) {
+            return;
+        }
         gpu.encoder().copy_buffer_to_buffer(
             source,
             offset,
@@ -215,22 +272,21 @@ impl OceanMaps {
             0,
             size_of::<OceanUniform>() as u64,
         );
-        let spectrum = (
-            config.seed,
-            config.patch_size,
-            config.wind_speed,
-            config.wind_direction,
-        );
-        if self.spectrum != Some(spectrum) {
-            self.spectrum = Some(spectrum);
-            self.initialization = GpuInitialization::default();
-        }
+        // The immediately preceding producer is either committed or belongs to this
+        // target or an earlier retained encoder. Target rollback removes only its own writes.
+        let initialize = prior.is_none_or(|prior| {
+            prior.seed != values.seed
+                || prior.bands != values.bands
+                || prior.wind_speed != values.wind_speed
+                || prior.wind_direction != values.wind_direction
+        });
+        self.staged.push((target_key(gpu.frame_packet()), values));
         use crate::shader::builtin::{
             FFT_OCEAN_3D_EVOLVE_SPECTRUM_WORKGROUP_SIZE, FFT_OCEAN_3D_INIT_H0_WORKGROUP_SIZE,
             FFT_OCEAN_3D_PACK_OCEAN_MAPS_WORKGROUP_SIZE, dispatch,
         };
         let extent = [self.resolution, self.resolution, CASCADE_COUNT];
-        self.initialization.run(gpu, |gpu| {
+        if initialize {
             let mut pass = gpu.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("nara_ocean_init"),
                 timestamp_writes: None,
@@ -240,7 +296,7 @@ impl OceanMaps {
             let [x, y, z] =
                 dispatch::dispatch_workgroups_3d(extent, FFT_OCEAN_3D_INIT_H0_WORKGROUP_SIZE);
             pass.dispatch_workgroups(x, y, z);
-        });
+        }
         let mut pass = gpu.begin_compute_pass(&wgpu::ComputePassDescriptor {
             label: Some(OCEAN_LABEL),
             timestamp_writes: None,

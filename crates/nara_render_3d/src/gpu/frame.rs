@@ -123,6 +123,7 @@ mod tests;
 
 pub(super) struct FrameData {
     buffer: wgpu::Buffer,
+    buffer_residency: GpuAllocationId,
     views: HashMap<RenderViewId, ViewBindings>,
     shadow_views: Vec<ShadowCamera>,
     pub(super) geometry: wgpu::BindGroup,
@@ -496,6 +497,7 @@ impl FrameData {
         );
         Ok(Self {
             buffer,
+            buffer_residency: residency,
             views,
             shadow_views,
             geometry,
@@ -506,13 +508,15 @@ impl FrameData {
     pub(super) fn feature_light_cookies<'a>(
         &'a self,
         id: RenderViewId,
-        atlas: &'a wgpu::TextureView,
+        (atlas, atlas_residency): (&'a wgpu::TextureView, GpuAllocationId),
     ) -> Result<crate::RenderFeature3dLightCookies<'a>, WgpuRenderError> {
         let view = self.view_bindings(id)?;
         Ok(crate::RenderFeature3dLightCookies {
             atlas,
+            atlas_residency,
             view: view.main.buffer(&self.buffer),
             lights: view.lighting.data.buffer(&self.buffer),
+            buffer_residency: self.buffer_residency,
         })
     }
 

@@ -87,8 +87,9 @@ pub const RENDER_3D_CORE_PLUGIN_ID: nara_app::PluginId =
 pub use gpu::read_pso_manifest;
 #[cfg(feature = "wgpu")]
 pub use gpu::{
-    CameraGeometry3d, Gpu3dPass, GpuDrivenConfig, GpuDrivenMode, GpuDrivenStats, PsoPrewarmReport,
-    PsoPrewarmTarget, configure_pso_prewarm,
+    CameraGeometry3d, Gpu3dPass, GpuDrivenConfig, GpuDrivenMode, GpuDrivenStats,
+    LightAtlasAdmission, LightAtlasDrop, LightAtlasFallback, LightAtlasSource, PsoPrewarmReport,
+    PsoPrewarmTarget, ScalarAtlasStats, configure_pso_prewarm,
 };
 #[cfg(feature = "wgpu")]
 pub use gpu::{clusters, fog as view_fog};

@@ -60,7 +60,7 @@ fn water_and_fft_shader_buffer_layouts_match_rust() {
         &fft,
         0,
         size_of::<super::ocean::OceanUniform>(),
-        &[0, 4, 8, 12, 16, 24, 28, 32, 48],
+        &[0, 4, 8, 12, 16, 24, 28, 32, 36, 48],
     );
     check(
         &fft,

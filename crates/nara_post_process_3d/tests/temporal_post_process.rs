@@ -2,9 +2,12 @@
 
 use nara_app::{App, FixedTime};
 use nara_asset::{
-    AssetPlugin, AssetProductRef, AssetServer, Assets,
+    AssetPlugin, AssetProductRef, AssetServer, Assets, BlendMode,
     image::{ImageAsset, ImageColorSpace, ImageExtent, ImageFormat, SamplerDescriptor},
-    model::{Material3dAsset, Material3dDescriptor, TextureBinding3d, TextureUvSet, UvTransform2d},
+    model::{
+        AlphaMode, Material3dAsset, Material3dDescriptor, ShadingModel3d, TextureBinding3d,
+        TextureUvSet, UvTransform2d,
+    },
 };
 use nara_core::{Color, Quat, Vec2, Vec3};
 use nara_ecs::World;
@@ -1134,6 +1137,98 @@ fn ssr_settings() -> SsrSettings {
         max_steps: 96,
         thickness: 0.24,
         ..Default::default()
+    }
+}
+
+#[test]
+#[ignore = "requires a native Vulkan adapter"]
+fn ssr_behind_transparent_foreground_scales_with_transmittance() {
+    let mut builder = fixture();
+    let primary = builder.primary_image();
+    let world = builder.app_mut().world_mut().unwrap();
+    let reference = image(world, EXTENT);
+    let pose = ssr_camera_pose();
+    world.spawn((
+        camera(primary, PERSPECTIVE),
+        pose,
+        HdrSettings::linear(),
+        ssr_settings(),
+    ));
+    world.spawn((camera(reference, PERSPECTIVE), pose, HdrSettings::linear()));
+    world.spawn(AmbientLight {
+        intensity: 0.075,
+        ..Default::default()
+    });
+    world.spawn((
+        floor_mesh(),
+        Transform3d::from_translation(Vec3::new(0.0, 0.0, -5.0)),
+        glossy(),
+    ));
+    world.spawn(cuboid(
+        Vec3::new(1.25, 1.45, 0.65),
+        Vec3::new(0.0, 0.99, -4.7),
+        StandardMaterial::from_color(Color::BLACK).emissive(Vec3::new(0.9, 0.25, 0.05)),
+    ));
+    let material = |alpha| {
+        StandardMaterial::from_asset(std::sync::Arc::new(
+            Material3dAsset::new(Material3dDescriptor {
+                shading_model: ShadingModel3d::Unlit,
+                alpha_mode: AlphaMode::Blend(BlendMode::Premultiplied),
+                base_color: Color::rgba(0.06, 0.32, 0.42, alpha),
+                ..Default::default()
+            })
+            .unwrap(),
+        ))
+    };
+    // A screen-facing translucent panel covers the left half of the reflection.
+    let position = pose.translation + pose.rotation * Vec3::new(-0.28, 0.0, -0.6);
+    let foreground = world
+        .spawn(cuboid(
+            Vec3::new(0.57, 0.72, 0.002),
+            position,
+            material(0.0),
+        ))
+        .id();
+    world.get_mut::<Transform3d>(foreground).unwrap().rotation = pose.rotation;
+    let mut runner = builder.start().unwrap();
+    let linear_red = |pixel: [u8; 4]| Color::from_srgb_u8(pixel[0], 0, 0, 255).r;
+    let difference = |a: &Pixels, b: &Pixels, x, y| linear_red(a.at(x, y)) - linear_red(b.at(x, y));
+    let baseline = frame(&mut runner);
+    let on = Pixels::read(&runner, &baseline, primary);
+    let off = Pixels::read(&runner, &baseline, reference);
+    let probes: Vec<_> = (80..137)
+        .flat_map(|y| (60..91).map(move |x| (x, y)))
+        .filter(|&(x, y)| difference(&on, &off, x, y) > 0.08 && on.at(x, y)[0] < 242)
+        .collect();
+    assert!(
+        probes.len() > 25,
+        "test requires visible background reflections under the panel"
+    );
+    let sum = |on: &Pixels, off: &Pixels| {
+        probes
+            .iter()
+            .map(|&(x, y)| difference(on, off, x, y))
+            .sum::<f32>()
+    };
+    let strength = sum(&on, &off);
+    for alpha in [0.25, 0.5, 0.75, 1.0] {
+        change(&mut runner, |world| {
+            *world.get_mut::<StandardMaterial>(foreground).unwrap() = material(alpha)
+        });
+        let output = frame(&mut runner);
+        let on = Pixels::read(&runner, &output, primary);
+        let off = Pixels::read(&runner, &output, reference);
+        let transmittance = sum(&on, &off) / strength;
+        assert!(
+            (transmittance - (1.0 - alpha)).abs() < 0.04,
+            "alpha={alpha}, SSR transmittance={transmittance}"
+        );
+        if alpha == 0.5 {
+            on.capture("ssr-transparent-foreground");
+        }
+        if alpha == 1.0 {
+            assert!(probes.iter().all(|&(x, y)| on.at(x, y) == off.at(x, y)));
+        }
     }
 }
 

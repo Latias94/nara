@@ -152,6 +152,11 @@ pub(super) fn plan(
     renderer.plan_lightmaps(batches, directional_cookies);
     let feature_stages = renderer.feature_stages();
     let shared_plan = SharedPlan::new(feature_stages, view, has_csm)?;
+    for feature in feature_stages.into_iter().flatten() {
+        if feature_active(feature.as_ref(), view, has_csm) {
+            feature.declare_history(view, graph);
+        }
+    }
     let [opaque, before, composite, after] = shared_plan.stages;
     let needs_gtao = needs_gtao(
         batches,
@@ -171,14 +176,14 @@ pub(super) fn plan(
     let wants_scene_color = batches.uses_scene_color || feature_needs_scene_color;
     let scene_color_opaque = !batches.scene_color_opaque().is_empty();
     let transmission_depth = batches.transmission_writes_depth();
-    let continues_color =
-        scene_color_opaque || before_transparent || transparent || after_transparent;
     let keep_depth = graph.has_view_overlays();
     let publish_depth = graph.has_shared_transient_consumer(Render3dShared::DEPTH_LABEL);
     let publish_normal = graph.has_shared_transient_consumer(Render3dShared::NORMAL_LABEL);
     let reflectance = graph.has_shared_transient_consumer(Render3dShared::SSR_SURFACE_LABEL)
         && settings.is_some_and(|settings| settings.ssr)
         && !batches.all_opaque().is_empty();
+    let after_ssr = before_transparent || transparent || after_transparent;
+    let continues_color = scene_color_opaque || reflectance || after_ssr;
     let shading_normals = publish_normal
         && batches.shading != crate::CameraShading3d::Wireframe
         && !batches.all_opaque().is_empty();
@@ -333,6 +338,7 @@ pub(super) fn plan(
             || transparency_effects
             || feature_needs_opaque_depth
             || composite.active
+            || reflectance
             || publish_depth
             || publish_normal
             || motion,
@@ -402,12 +408,14 @@ pub(super) fn plan(
         )
     };
 
-    let scene_color_copy = (wants_scene_color && continues_color).then(|| {
-        graph.transient(
-            texture::OPAQUE_COLOR,
-            PooledTextureDescriptor::target(extent, graph.format()),
-        )
-    });
+    let scene_color_copy = ((wants_scene_color && continues_color)
+        || (reflectance && multisampled && !scene_color_opaque))
+        .then(|| {
+            graph.transient(
+                texture::OPAQUE_COLOR,
+                PooledTextureDescriptor::target(extent, graph.format()),
+            )
+        });
     let snapshot_resolve = scene_color_copy.filter(|_| multisampled);
     if !shared_plan.order.is_empty() {
         let (reads, writes) = shared_plan.bindings(SHARED_PREPARE, &shared);
@@ -501,10 +509,11 @@ pub(super) fn plan(
         ))?;
         let color = graph.next_version(mesh_color);
         let next_depth = graph.next_version(raster_depth);
-        let later_after_scene_color_opaque = before_transparent || transparent || after_transparent;
+        let later_after_scene_color_opaque = reflectance || after_ssr;
         let resolves_final = multisampled && !later_after_scene_color_opaque;
-        let post_opaque_copy =
-            (later_after_scene_color_opaque && feature_needs_scene_color).then(|| {
+        let post_opaque_copy = ((after_ssr && feature_needs_scene_color)
+            || (multisampled && reflectance))
+            .then(|| {
                 graph.transient(
                     texture::OPAQUE_COLOR,
                     PooledTextureDescriptor::target(extent, graph.format()),
@@ -572,6 +581,70 @@ pub(super) fn plan(
     };
     if !transmission_depth {
         outlines(graph, raster_depth)?;
+    }
+    let mut materials = renderer.material_requests.borrow_mut();
+    let cloud = shared_plan
+        .metadata
+        .get::<crate::ProjectedLightMask>()
+        .is_some();
+    let opaque_snapshot = scene_color_copy.filter(|_| scene_color_opaque);
+    if reflectance {
+        let reads = std::iter::once(raster_depth)
+            .chain(opaque_snapshot)
+            .chain(lighting_inputs.into_iter().flatten())
+            .chain(shared_plan.bindings(REFLECTANCE, &shared).0);
+        plan_reflectance(graph, raster_depth, samples, reads)?;
+        materials.capture_opaque_replay(
+            &renderer.scene,
+            batches,
+            DrawPass::SurfaceReplay(samples, SurfaceReplay::Reflectance),
+            cloud,
+            &renderer.draws.instances,
+        );
+        let (opaque_color, depth) = if multisampled {
+            (
+                feature_scene_color.expect("planned opaque resolve"),
+                plan_depth_resolve(graph, raster_depth, true, false, false)?,
+            )
+        } else {
+            (mesh_color, raster_depth)
+        };
+        let color = graph
+            .process_opaque_color(opaque_color, &[(Render3dShared::SSR_DEPTH_LABEL, depth)])?;
+        if multisampled && after_ssr {
+            let seeded = graph.transient(
+                texture::COLOR,
+                multisampled_color_descriptor(extent, graph.format(), 4),
+            );
+            graph.add_pass(
+                PassId("3d.ssr_msaa_seed"),
+                MSAA_SEED,
+                &[color.with_key(texture::COPY_SOURCE)],
+                &[seeded.with_key(texture::COPY_DESTINATION)],
+            );
+            mesh_color = seeded;
+        } else if multisampled || color != opaque_color {
+            // Preserve the scene attachment's lineage for overlays and later views.
+            let destination = graph.next_version(if multisampled {
+                prior_scene
+            } else {
+                mesh_color
+            });
+            graph.add_pass(
+                PassId("3d.ssr_scene_color"),
+                SCENE_COLOR_COPY,
+                &[color.with_key(texture::COPY_SOURCE)],
+                &[destination.with_key(texture::COPY_DESTINATION)],
+            );
+            mesh_color = destination;
+            scene_color = destination;
+        } else {
+            mesh_color = color;
+            scene_color = color;
+        }
+        if feature_needs_scene_color && (multisampled || color != opaque_color) {
+            feature_scene_color = Some(color.with_key(texture::OPAQUE_COLOR));
+        }
     }
     let plan_feature_layer =
         |graph: &mut ViewGraph<'_>,
@@ -737,28 +810,12 @@ pub(super) fn plan(
     if keep_depth {
         graph.set_view_depth(final_depth);
     }
-    let mut materials = renderer.material_requests.borrow_mut();
-    let cloud = shared_plan
-        .metadata
-        .get::<crate::ProjectedLightMask>()
-        .is_some();
-    let opaque_snapshot = scene_color_copy.filter(|_| scene_color_opaque);
     let replay_reads = |step| {
         std::iter::once(raster_depth)
             .chain(opaque_snapshot)
             .chain(lighting_inputs.into_iter().flatten())
             .chain(shared_plan.bindings(step, &shared).0)
     };
-    if reflectance {
-        plan_reflectance(graph, raster_depth, samples, replay_reads(REFLECTANCE))?;
-        materials.capture_opaque_replay(
-            &renderer.scene,
-            batches,
-            DrawPass::SurfaceReplay(samples, SurfaceReplay::Reflectance),
-            cloud,
-            &renderer.draws.instances,
-        );
-    }
     if publish_normal {
         let normals = plan_normals(graph, final_depth, preserves_outside)?;
         if shading_normals {
