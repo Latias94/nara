@@ -1,0 +1,594 @@
+use std::mem::offset_of;
+
+use nara_asset::{
+    Assets, allocate_anonymous_handle,
+    image::{ImageColorSpace, ImageExtent, ImageFormat},
+};
+use nara_core::{Color, Quat, Vec2, Vec3};
+use nara_ecs::Schedule;
+use nara_render_core::{RenderTarget, RenderViewId, ViewLoadOp, ViewportRect};
+use nara_scene::spatial::{Transform3d, propagate_spatial_3d, register_spatial_3d};
+
+use nara_render_3d::Projection3d;
+
+use super::*;
+
+#[test]
+fn capture_filters_hidden_and_invalid_decals_and_sorts_blend_order() {
+    let mut world = World::new();
+    let foreground = Decal3d {
+        order: 4,
+        ..Default::default()
+    };
+    let first = world.spawn(foreground).id();
+    let last = world.spawn(foreground).id();
+    let background = world.spawn(Decal3d::default()).id();
+    world.spawn((foreground, InheritedVisibility::HIDDEN));
+    world.spawn(Decal3d {
+        half_extents: Vec3::ZERO,
+        ..foreground
+    });
+    world.spawn(Decal3d {
+        color: Color::TRANSPARENT,
+        ..foreground
+    });
+    world.spawn(Decal3d {
+        coverage: DecalCoverage3d::Box { feather: f32::NAN },
+        ..foreground
+    });
+
+    let mut scene = DecalScene::default();
+    let frustum = frustum_at(0.0);
+    scene.capture(&world, std::iter::once((RenderLayers::DEFAULT, frustum)));
+    let mut ties = [first.to_bits(), last.to_bits()];
+    ties.sort_unstable();
+    assert!(scene.items.iter().map(|item| item.order).eq([
+        (0, background.to_bits()),
+        (4, ties[0]),
+        (4, ties[1]),
+    ]));
+    scene.capture(
+        &World::new(),
+        std::iter::once((RenderLayers::DEFAULT, frustum)),
+    );
+    assert!(!scene.has_for_view(RenderLayers::DEFAULT, &frustum));
+}
+
+#[test]
+fn capture_requires_layers_and_frustum_of_the_same_view() {
+    let mut world = World::new();
+    let layer = RenderLayers::layer(3);
+    let near = world.spawn(Decal3d::default()).id();
+    let far = world
+        .spawn((
+            Decal3d::default(),
+            layer,
+            Transform3d::from_translation(Vec3::X * 4.0),
+        ))
+        .id();
+    world.spawn((Decal3d::default(), layer));
+    world.spawn((Decal3d::default(), RenderLayers::NONE));
+    register_spatial_3d(&mut world);
+    let mut spatial = Schedule::default();
+    spatial.add_systems(propagate_spatial_3d);
+    spatial.run(&mut world);
+
+    let mut scene = DecalScene::default();
+    let origin = frustum_at(0.0);
+    let shifted = frustum_at(4.0);
+    scene.capture(
+        &world,
+        [(RenderLayers::DEFAULT, origin), (layer, shifted)].into_iter(),
+    );
+    assert_eq!(scene.items.len(), 2);
+    assert!(
+        scene
+            .items
+            .iter()
+            .any(|decal| decal.order.1 == near.to_bits())
+    );
+    assert!(
+        scene
+            .items
+            .iter()
+            .any(|decal| decal.order.1 == far.to_bits())
+    );
+    assert!(scene.has_for_view(RenderLayers::DEFAULT, &origin));
+    assert!(scene.has_for_view(layer, &shifted));
+    assert!(!scene.has_for_view(layer, &origin));
+    assert!(!scene.has_for_view(RenderLayers::DEFAULT, &shifted));
+}
+
+#[test]
+fn view_upload_applies_the_limit_after_frustum_culling_and_ordering() {
+    let mut world = World::new();
+    register_spatial_3d(&mut world);
+    for _ in 0..Decal3d::MAX_PER_FRAME {
+        world.spawn((
+            Decal3d {
+                order: -2,
+                ..Default::default()
+            },
+            Transform3d::from_translation(Vec3::X * 4.0),
+        ));
+    }
+    let mut expected: Vec<_> = (0..=Decal3d::MAX_PER_FRAME)
+        .map(|index| {
+            let red = index as f32 / Decal3d::MAX_PER_FRAME as f32;
+            let order = if index == Decal3d::MAX_PER_FRAME {
+                -1
+            } else {
+                0
+            };
+            let entity = world
+                .spawn(Decal3d {
+                    color: Color::rgb(red, 0.0, 0.0),
+                    order,
+                    ..Default::default()
+                })
+                .id();
+            ((order, entity.to_bits()), red)
+        })
+        .collect();
+    expected.sort_unstable_by_key(|&(order, _)| order);
+    expected.truncate(Decal3d::MAX_PER_FRAME);
+
+    let mut spatial = Schedule::default();
+    spatial.add_systems(propagate_spatial_3d);
+    spatial.run(&mut world);
+    let mut scene = DecalScene::default();
+    let view = orthographic_view_at(0.0);
+    scene.capture(
+        &world,
+        [0.0, 4.0]
+            .into_iter()
+            .map(|x| (RenderLayers::DEFAULT, frustum_at(x))),
+    );
+    let mut gpu = GpuDecals::default();
+    let layout = gpu
+        .prepare(
+            &scene,
+            (
+                &view,
+                RenderLayers::DEFAULT,
+                nara_render_3d::ViewJitter3d::default(),
+            ),
+            ViewFog::default(),
+            false,
+            &wgpu::Limits::default(),
+        )
+        .unwrap()
+        .unwrap();
+    let uploaded = gpu.bytes[layout.decals]
+        .chunks_exact(size_of::<DecalData>())
+        .map(bytemuck::pod_read_unaligned::<DecalData>);
+    assert!(
+        uploaded
+            .map(|data| data.color[0])
+            .eq(expected.into_iter().map(|(_, red)| red))
+    );
+
+    scene.capture(&world, std::iter::empty());
+    assert!(!scene.has_for_view(RenderLayers::ALL, &frustum_at(0.0)));
+}
+
+#[test]
+fn each_view_uploads_its_own_decal_budget() {
+    let mut world = World::new();
+    let layer_a = RenderLayers::DEFAULT;
+    let layer_b = RenderLayers::layer(3);
+    for order in 0..130 {
+        world.spawn((
+            Decal3d {
+                order,
+                ..Default::default()
+            },
+            layer_a,
+        ));
+    }
+    let accent = [0.25, 0.5, 0.75, 1.0];
+    world.spawn((
+        Decal3d {
+            color: Color::rgba(accent[0], accent[1], accent[2], accent[3]),
+            order: 130,
+            ..Default::default()
+        },
+        layer_b,
+    ));
+    let mut scene = DecalScene::default();
+    let frustum = frustum_at(0.0);
+    scene.capture(&world, [(layer_a, frustum), (layer_b, frustum)].into_iter());
+    assert!(scene.has_for_view(layer_b, &frustum));
+
+    let mut gpu = GpuDecals::default();
+    let limits = wgpu::Limits::default();
+    for (layers, count) in [(layer_a, Decal3d::MAX_PER_FRAME), (layer_b, 1)] {
+        let view = orthographic_view_at(0.0);
+        let layout = gpu
+            .prepare(
+                &scene,
+                (&view, layers, nara_render_3d::ViewJitter3d::default()),
+                ViewFog::default(),
+                false,
+                &limits,
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(layout.decals.len(), count * size_of::<DecalData>());
+        if layers == layer_b {
+            let uploaded: DecalData = bytemuck::pod_read_unaligned(&gpu.bytes[layout.decals]);
+            assert_eq!(uploaded.color, accent);
+        }
+    }
+}
+
+fn orthographic_view_at(x: f32) -> ExtractedView {
+    let viewport = ViewportRect::new(0, 0, 32, 32).unwrap();
+    ExtractedView {
+        id: RenderViewId::try_acquire().unwrap(),
+        camera_entity: Entity::PLACEHOLDER,
+        target: RenderTarget::PrimaryWindow,
+        viewport,
+        mapping: Projection3d::Orthographic {
+            viewport_height: 2.0,
+            near: 0.1,
+            far: 10.0,
+        }
+        .view_mapping(Mat4::from_translation(Vec3::new(x, 0.0, 2.0)), viewport)
+        .unwrap()
+        .into(),
+        order: 0,
+        load: ViewLoadOp::Load,
+    }
+}
+
+fn frustum_at(x: f32) -> Frustum {
+    let view = orthographic_view_at(x);
+    Frustum::from_clip_matrix(view.mapping_3d().unwrap().world_to_clip_matrix()).unwrap()
+}
+
+#[test]
+fn affine_projector_contains_all_corners_after_rotation_scale_and_shear() {
+    let parent = Mat4::from_scale_rotation_translation(
+        Vec3::new(3.0, 0.75, -1.5),
+        Quat::from_rotation_x(0.41),
+        Vec3::new(4.0, 0.25, -8.0),
+    );
+    let transform = parent * Mat4::from_quat(Quat::from_rotation_y(0.61));
+    let settings = Decal3d {
+        half_extents: Vec3::new(0.4, 0.7, 0.22),
+        ..Default::default()
+    };
+    let projector = |transform| {
+        Decal::new(
+            Entity::PLACEHOLDER,
+            settings,
+            transform,
+            RenderLayers::DEFAULT,
+        )
+    };
+    let decal = projector(transform).unwrap();
+    let [x_axis, y_axis, z_axis] = decal
+        .data
+        .local_from_center
+        .map(|col| Vec3::from_slice(&col));
+    let inverse = Mat3::from_cols(x_axis, y_axis, z_axis);
+    for x in [-1.0, 1.0] {
+        for y in [-1.0, 1.0] {
+            for z in [-1.0, 1.0] {
+                let local = Vec3::new(x, y, z);
+                let world = transform.transform_point3(local * settings.half_extents);
+                let offset = world - decal.bounds.center();
+                assert!((inverse * offset).abs_diff_eq(local, 1e-5));
+                assert!(offset.length() <= decal.bounds.radius() + 1e-6);
+            }
+        }
+    }
+    let singular = transform * Mat4::from_scale(Vec3::new(1.0, 1.0, 0.0));
+    assert!(projector(singular).is_none());
+    let extreme = Mat4::from_scale(Vec3::new(1.0, 1.0, f32::MIN_POSITIVE / 16.0));
+    assert!(projector(extreme).is_none());
+    let overflow = Mat4::from_scale(Vec3::splat(1.0e14));
+    assert!(projector(overflow).is_none());
+}
+
+#[test]
+fn view_upload_reconstructs_reverse_z_and_bins_only_overlapping_decals() {
+    let viewport = ViewportRect::new(13, 17, 160, 90).unwrap();
+    let world_from_camera =
+        Mat4::from_rotation_translation(Quat::from_rotation_y(0.42), Vec3::new(3.0, -1.0, 8.0));
+    let point = world_from_camera.transform_point3(Vec3::new(0.15, -0.12, -2.8));
+    let settings = Decal3d {
+        half_extents: Vec3::splat(0.12),
+        ..Default::default()
+    };
+    let projector = |point, order, color, layers| {
+        Decal::new(
+            Entity::PLACEHOLDER,
+            Decal3d {
+                order,
+                color,
+                ..settings
+            },
+            Mat4::from_translation(point),
+            layers,
+        )
+        .unwrap()
+    };
+    let scene = DecalScene {
+        items: vec![
+            projector(point, -9, Color::BLACK, RenderLayers::DEFAULT),
+            projector(
+                world_from_camera.transform_point3(Vec3::Z),
+                0,
+                Color::BLACK,
+                RenderLayers::DEFAULT,
+            ),
+            projector(point, 1, Color::WHITE, RenderLayers::layer(3)),
+            projector(point, 2, Color::WHITE, RenderLayers::DEFAULT),
+        ],
+        ..Default::default()
+    };
+    let mut gpu = GpuDecals::default();
+    let limits = wgpu::Limits::default();
+    for (projection, has_excluded_depth) in [
+        (Projection3d::default(), false),
+        (
+            Projection3d::Orthographic {
+                viewport_height: 3.0,
+                near: 0.2,
+                far: 18.0,
+            },
+            true,
+        ),
+    ] {
+        let view = ExtractedView {
+            id: RenderViewId::try_acquire().unwrap(),
+            camera_entity: Entity::PLACEHOLDER,
+            target: RenderTarget::PrimaryWindow,
+            viewport,
+            mapping: projection
+                .view_mapping(world_from_camera, viewport)
+                .unwrap()
+                .into(),
+            order: 0,
+            load: ViewLoadOp::Load,
+        };
+        let layout = gpu
+            .prepare(
+                &scene,
+                (
+                    &view,
+                    RenderLayers::DEFAULT,
+                    nara_render_3d::ViewJitter3d::default(),
+                ),
+                ViewFog::default(),
+                has_excluded_depth,
+                &limits,
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(gpu.data.len(), 2);
+        assert_eq!(gpu.runs.len(), 1);
+        let clusters = gpu.runs[0].clusters.clone();
+        let alignment = limits.min_storage_buffer_offset_alignment as usize;
+        assert!(layout.decals.start.is_multiple_of(alignment));
+        assert!(clusters.start.is_multiple_of(alignment));
+        let records: [DecalData; 2] = bytemuck::pod_read_unaligned(&gpu.bytes[layout.decals]);
+        assert_eq!(records[0].color, [0.0, 0.0, 0.0, 1.0]);
+        assert_eq!(records[1].color, [1.0, 1.0, 1.0, 1.0]);
+
+        let uniform: DecalView = bytemuck::pod_read_unaligned(&gpu.bytes[layout.view]);
+        assert_eq!(uniform.has_excluded_depth, u32::from(has_excluded_depth));
+        let raster = view.world_to_viewport_3d(point).unwrap();
+        let [x, y, width, height] = uniform.viewport.map(|value| value as f32);
+        let uv = (raster.truncate() - Vec2::new(x, y)) / Vec2::new(width, height);
+        let ndc = uv * Vec2::new(2.0, -2.0) + Vec2::new(-1.0, 1.0);
+        let world =
+            Mat4::from_cols_array_2d(&uniform.clip_to_relative) * ndc.extend(raster.z).extend(1.0);
+        let world = world.truncate() / world.w + uniform.fog_camera.origin();
+        assert!(point.abs_diff_eq(world, 2e-5));
+
+        let words: Vec<u32> = gpu.bytes[clusters]
+            .chunks_exact(4)
+            .map(bytemuck::pod_read_unaligned)
+            .collect();
+        let header = words[0] as usize;
+        assert_eq!(header, 16 * 9 * 24 + 1);
+        let nonempty = words[..header].windows(2).filter(|run| run[0] != run[1]);
+        assert!(nonempty.clone().count() > 0);
+        assert!(nonempty.clone().count() < header - 1);
+        for run in nonempty {
+            assert_eq!(&words[run[0] as usize..run[1] as usize], &[0, 1]);
+        }
+    }
+}
+
+#[test]
+fn texture_runs_keep_visible_blend_order_and_share_identical_content() {
+    let mut world = World::new();
+    let texture = allocate_anonymous_handle::<ImageAsset>().unwrap();
+    let alias = allocate_anonymous_handle::<ImageAsset>().unwrap();
+    let missing = allocate_anonymous_handle::<ImageAsset>().unwrap();
+    let pixel = ImageAsset::new(
+        ImageExtent::new(1, 1),
+        ImageFormat::Rgba8,
+        ImageColorSpace::Linear,
+        vec![255, 0, 0, 255],
+    )
+    .unwrap();
+    let mut images = world.get_resource_or_init::<Assets<ImageAsset>>();
+    images.insert(texture, pixel.clone());
+    images.insert(alias, pixel);
+    for (order, (layers, image)) in [
+        (RenderLayers::DEFAULT, Some(texture)),
+        (RenderLayers::layer(3), None),
+        (RenderLayers::DEFAULT, Some(alias)),
+        (RenderLayers::DEFAULT, Some(missing)),
+        (RenderLayers::DEFAULT, Some(texture)),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        world.spawn((
+            Decal3d {
+                order: order as i32,
+                ..Default::default()
+            },
+            layers,
+            DecalMaterial3d {
+                texture: image.map(Into::into),
+            },
+        ));
+    }
+
+    let frustum = frustum_at(0.0);
+    let mut scene = DecalScene::default();
+    scene.capture(&world, std::iter::once((RenderLayers::ALL, frustum)));
+    let viewport = ViewportRect::new(0, 0, 32, 32).unwrap();
+    let view = ExtractedView {
+        id: RenderViewId::try_acquire().unwrap(),
+        camera_entity: Entity::PLACEHOLDER,
+        target: RenderTarget::PrimaryWindow,
+        viewport,
+        mapping: Projection3d::default()
+            .view_mapping(Mat4::from_translation(Vec3::Z * 2.0), viewport)
+            .unwrap()
+            .into(),
+        order: 0,
+        load: ViewLoadOp::Load,
+    };
+    let mut gpu = GpuDecals::default();
+    assert!(
+        gpu.prepare(
+            &scene,
+            (
+                &view,
+                RenderLayers::DEFAULT,
+                nara_render_3d::ViewJitter3d::default()
+            ),
+            ViewFog::default(),
+            false,
+            &wgpu::Limits::default(),
+        )
+        .unwrap()
+        .is_some()
+    );
+    assert!(gpu.data.iter().map(|data| data.textured).eq([1, 1, 0, 1]));
+    assert_eq!(gpu.runs.len(), 3);
+    for (run, expected) in gpu.runs.iter().zip([&[0, 1][..], &[2], &[3]]) {
+        let words: Vec<u32> = gpu.bytes[run.clusters.clone()]
+            .chunks_exact(4)
+            .map(bytemuck::pod_read_unaligned)
+            .collect();
+        let matches = words[..words[0] as usize]
+            .windows(2)
+            .filter(|window| window[0] != window[1]);
+        assert!(matches.clone().count() > 0);
+        for window in matches {
+            assert_eq!(&words[window[0] as usize..window[1] as usize], expected);
+        }
+    }
+}
+
+#[test]
+fn shader_bindings_match_the_packed_view_and_decal_records() {
+    check_shader_bindings(DECALS, false);
+    check_shader_bindings(DECALS_MSAA, true);
+}
+
+fn check_shader_bindings(wgsl: &str, multisampled: bool) {
+    let module = naga::front::wgsl::parse_str(wgsl).unwrap();
+    assert_eq!(module.global_variables.len(), 7);
+    let binding = |index| {
+        module
+            .global_variables
+            .iter()
+            .find_map(|(_, var)| {
+                var.binding
+                    .as_ref()
+                    .is_some_and(|binding| binding.group == 0 && binding.binding == index)
+                    .then_some(var)
+            })
+            .unwrap()
+    };
+    let check_struct = |ty: naga::Handle<naga::Type>, size, offsets: &[usize]| {
+        let naga::TypeInner::Struct { members, span } = &module.types[ty].inner else {
+            panic!("decal records must be WGSL structs");
+        };
+        assert_eq!(*span as usize, size);
+        assert!(
+            members
+                .iter()
+                .map(|member| member.offset as usize)
+                .eq(offsets.iter().copied())
+        );
+    };
+    let uniform = binding(0);
+    assert_eq!(uniform.space, naga::AddressSpace::Uniform);
+    check_struct(
+        uniform.ty,
+        size_of::<DecalView>(),
+        &[
+            offset_of!(DecalView, clip_to_relative),
+            offset_of!(DecalView, viewport),
+            offset_of!(DecalView, cluster),
+            offset_of!(DecalView, fog_camera),
+            offset_of!(DecalView, has_excluded_depth),
+        ],
+    );
+    for index in [1, 4] {
+        assert!(matches!(
+            module.types[binding(index).ty].inner,
+            naga::TypeInner::Image {
+                dim: naga::ImageDimension::D2,
+                arrayed: false,
+                class: naga::ImageClass::Depth { multi },
+            } if multi == multisampled
+        ));
+    }
+    let records = binding(2);
+    assert_eq!(
+        records.space,
+        naga::AddressSpace::Storage {
+            access: naga::StorageAccess::LOAD
+        }
+    );
+    let naga::TypeInner::Array { base, stride, .. } = module.types[records.ty].inner else {
+        panic!("decal records must be in a WGSL array");
+    };
+    assert_eq!(stride as usize, size_of::<DecalData>());
+    check_struct(
+        base,
+        size_of::<DecalData>(),
+        &[
+            offset_of!(DecalData, local_from_center),
+            offset_of!(DecalData, center),
+            offset_of!(DecalData, color),
+            offset_of!(DecalData, feather),
+            offset_of!(DecalData, elliptical),
+            offset_of!(DecalData, textured),
+        ],
+    );
+    let indices = binding(3);
+    assert_eq!(indices.space, records.space);
+    assert!(matches!(
+        module.types[indices.ty].inner,
+        naga::TypeInner::Array { stride: 4, .. }
+    ));
+    assert!(matches!(
+        module.types[binding(5).ty].inner,
+        naga::TypeInner::Image {
+            dim: naga::ImageDimension::D2,
+            arrayed: false,
+            class: naga::ImageClass::Sampled {
+                kind: naga::ScalarKind::Float,
+                multi: false,
+            },
+        }
+    ));
+    assert!(matches!(
+        module.types[binding(6).ty].inner,
+        naga::TypeInner::Sampler { comparison: false }
+    ));
+}

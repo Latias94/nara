@@ -601,4 +601,5 @@ impl AssetServer {
 }
 
 #[cfg(test)]
+#[path = "../tests/unit/asset_server.rs"]
 mod tests;

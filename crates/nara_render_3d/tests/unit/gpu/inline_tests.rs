@@ -1,4 +1,7 @@
-use nara_render_core::{RenderFramePacket, RenderImage2d, gpu::RenderViewPass};
+use nara_ecs::World;
+use nara_render_core::{
+    Extent2d, RenderFramePacket, RenderImage2d, ViewportRect, gpu::RenderViewPass,
+};
 
 use super::*;
 use crate::RenderFeature3dStage;
@@ -141,13 +144,17 @@ fn prepare_extracts_ecs_state_for_both_feature_stages() {
 
     struct ExtractingFeature {
         stage: RenderFeature3dStage,
+        flags: FeatureFlags,
         observed: Arc<AtomicU32>,
         multiplier: u32,
     }
 
     impl RenderFeature3d for ExtractingFeature {
         fn descriptor(&self) -> crate::FeatureDescriptor {
-            crate::FeatureDescriptor::new(self.stage)
+            crate::FeatureDescriptor {
+                flags: self.flags,
+                ..crate::FeatureDescriptor::new(self.stage)
+            }
         }
 
         fn extract(&mut self, world: &World, _: &[&RenderFramePacket]) {
@@ -172,13 +179,21 @@ fn prepare_extracts_ecs_state_for_both_feature_stages() {
     let mut pass = Gpu3dPass::default();
     pass.register_feature(ExtractingFeature {
         stage: RenderFeature3dStage::AfterOpaque,
+        flags: FeatureFlags::empty(),
         observed: Arc::clone(&after_opaque),
         multiplier: 3,
     });
     pass.register_feature(ExtractingFeature {
         stage: RenderFeature3dStage::AfterTransparent,
+        flags: FeatureFlags::LATE_DRAW,
         observed: Arc::clone(&after_transparent),
         multiplier: 7,
+    });
+    pass.register_feature(ExtractingFeature {
+        stage: RenderFeature3dStage::AfterTransparent,
+        flags: FeatureFlags::empty(),
+        observed: Arc::clone(&after_transparent),
+        multiplier: 5,
     });
 
     let mut world = World::new();

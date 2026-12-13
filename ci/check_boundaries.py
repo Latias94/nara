@@ -92,7 +92,7 @@ def check_core_dependency_boundaries():
     for package in ("nara_dev_protocol", "nara_editor_ipc"):
         check_dependencies(package, headless_tooling_bans, *all_configurations)
     for profile in SHIPPING_PROFILES:
-        extra_opposite = "|nara_post_process_3d" if profile in ("2d", "full-2d") else ""
+        extra_opposite = "|nara_post_process_3d|nara_vfx_3d" if profile in ("2d", "full-2d") else ""
         check_dependencies(
             "nara", re.compile(rf"{TOOLING_PATTERN}|^(?:tempfile|nara_dev_protocol|nara_editor_ipc{extra_opposite})$"),
             "--no-default-features", "--features", profile, "--target", "all",
@@ -101,13 +101,23 @@ def check_core_dependency_boundaries():
 
 def check_renderer_boundaries():
     for renderer, banned in (
-        ("nara_render_core", "nara_ui|nara_render_2d|nara_render_3d|nara_post_process_3d"),
-        ("nara_render_2d", "nara_ui|nara_render_3d|nara_post_process_3d"),
-        ("nara_render_3d", "nara_ui|nara_render_2d"),
+        ("nara_render_core", "nara_ui|nara_render_2d|nara_render_3d|nara_post_process_3d|nara_vfx_3d"),
+        ("nara_render_2d", "nara_ui|nara_render_3d|nara_post_process_3d|nara_vfx_3d"),
+        ("nara_render_3d", "nara_ui|nara_render_2d|nara_vfx_3d"),
         ("nara_post_process_3d", "nara_ui|nara_render_2d"),
+        ("nara_vfx_3d", "nara_ui|nara_render_2d|nara_post_process_3d|nara_world_3d|winit"),
         ("nara_world_3d", "nara_ui|nara_render_2d|winit"),
     ):
         check_dependencies(renderer, re.compile(rf"^(?:{banned})$"), "--all-features", "--target", "all")
+
+
+def check_vfx_3d_runtime():
+    renderer = r"^(?:wgpu|winit|nara_pbr_shader|nara_render_core|nara_render_3d|nara_shader_build)$"
+    check_dependencies(
+        "nara_vfx_3d", re.compile(rf"{renderer}|{RUNTIME_WESL.pattern}"),
+        "--no-default-features", "--features", "runtime", "--target", "all",
+        required=("nara_app", "nara_render_data", "nara_scene"),
+    )
 
 
 def check_tooling_boundaries():
@@ -189,7 +199,7 @@ def check_dev_2d():
     check_dev_profile("dev-2d", {
         "nara_render_2d": {"sprite-render"},
         "nara_physics2d": set(),
-        "nara_nav": {"2d"},
+        "nara_nav": {"2d", "bake-2d"},
         "nara_audio": {"device"},
         "nara_input": {"gamepad", "replay"},
         "nara_scene": {"runtime"},
@@ -207,6 +217,7 @@ def check_dev_3d():
         check_shipping_profile_features(tomllib.load(manifest)["features"])
     check_dev_profile("dev-3d", {
         "nara_world_3d": set(),
+        "nara_vfx_3d": {"runtime", "wgpu"},
         "nara_physics3d": set(),
         "nara_nav": {"3d", "bake-3d"},
         "nara_audio": {"device"},
@@ -336,9 +347,17 @@ def check_play_graph(graph, arguments, *, development=False):
     }
     if authoring and not development:
         raise SystemExit(f"Unexpected authoring features for {' '.join(arguments)}: {sorted(authoring)}")
-    if "--features" in arguments and arguments[arguments.index("--features") + 1] in ("2d", "full-2d"):
-        if "nara_pbr_shader" in graph:
-            raise SystemExit(f"Unexpected 3D material shaders for {' '.join(arguments)}")
+    if not development:
+        debug = found & {"nara_ui/debug-hud", "nara_render_core/debug-draw", "nara_render_core/gpu-timestamps"}
+        if debug:
+            raise SystemExit(f"Unexpected debug features for {' '.join(arguments)}: {sorted(debug)}")
+    if "--features" in arguments:
+        profile = arguments[arguments.index("--features") + 1]
+        if profile in ("2d", "full-2d"):
+            if "nara_pbr_shader" in graph:
+                raise SystemExit(f"Unexpected 3D material shaders for {' '.join(arguments)}")
+            if "nara_vfx_3d" in graph:
+                raise SystemExit(f"Unexpected 3D VFX for {' '.join(arguments)}")
     play = found & {"nara_window/supervised-play"}
     if "nara_dev_protocol" in graph:
         play.add("nara_dev_protocol")
@@ -366,6 +385,8 @@ def check_shipping_profile_selection(profile, forbidden, *target):
                 )
         raise SystemExit(f"Default members differ from -p nara for {' '.join(options)}: "
                          + "; ".join(differences))
+    if profile in ("3d", "full-3d") and not {"runtime", "wgpu"} <= default.get("nara_vfx_3d", set()):
+        raise SystemExit(f"nara {profile} must include 3D VFX simulation and rendering")
 
 
 def tool_commands(root):
@@ -654,6 +675,7 @@ if __name__ == "__main__":
     check_headless_physics_2d()
     check_headless_3d_simulation()
     check_camera_and_picking_boundaries()
+    check_vfx_3d_runtime()
     check_pbr_ownership()
     check_dev_2d()
     check_dev_3d()
@@ -662,12 +684,12 @@ if __name__ == "__main__":
     native_devices = r"cpal|gilrs|objc2-core-haptics|objc2-game-controller|pipewire"
     wasm = ("--target", "wasm32-unknown-unknown")
     profile_bans = {
-        "headless": rf"{export_assets.pattern}|{fret}|^(?:nara_render_.*|nara_world_3d|nara_nav|nara_window|nara_input|nara_audio|nara_ui|rapier2d|rapier3d|wgpu|winit|{native_devices})$",
+        "headless": rf"{export_assets.pattern}|{fret}|^(?:nara_render_.*|nara_world_3d|nara_vfx_3d|nara_nav|nara_window|nara_input|nara_audio|nara_ui|rapier2d|rapier3d|wgpu|winit|{native_devices})$",
         "nav-2d": SHIPPING_BANS.pattern,
         "nav-3d": SHIPPING_BANS.pattern,
     }
     for profile, other in (("2d", "3d"), ("3d", "2d")):
-        extra_opposite = "|nara_world_3d|nara_pbr_shader|nara_post_process_3d" if other == "3d" else ""
+        extra_opposite = "|nara_world_3d|nara_pbr_shader|nara_post_process_3d|nara_vfx_3d" if other == "3d" else ""
         opposite = rf"{export_assets.pattern}|^(?:nara_(?:render_|physics){other}|rapier{other}{extra_opposite})$"
         desktop = rf"^(?:winit|nara_ui|nara_audio|nara_nav|{native_devices})$"
         profile_bans[profile] = rf"{opposite}|{desktop}|{fret}"
@@ -730,7 +752,7 @@ if __name__ == "__main__":
         )
     check_dependencies(
         "nara", re.compile(r"^nara_input$"),
-        "--no-default-features", "--features", "render-3d",
+        "--no-default-features", "--features", "render-3d", required=("nara_vfx_3d",),
     )
     check_dependencies("nara_render_3d", re.compile(r"^(nara_input|nara_physics3d|nara_camera_rig|nara_picking)$"), "--all-features")
     check_dependencies(

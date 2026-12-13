@@ -1330,9 +1330,12 @@ template Panel {
                     material,
                     override_material(AlphaMode::Blend(nara::asset::BlendMode::Premultiplied)),
                 );
+                // Refresh the resident LOD material during extraction before presenting it.
+                app.update_with_delta(Duration::ZERO).unwrap();
             }
             _ => {}
         }
+        let world = app.world_mut().unwrap();
         let output = renderer
             .render_frame(world, &frame, &[(window.id, target)])
             .unwrap();

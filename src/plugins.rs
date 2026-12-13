@@ -230,39 +230,28 @@ impl PluginGroup for DefaultPlugins {
             .add_default::<nara_nav::Nav3dPlugin>()
             .add_default::<nara_nav::TiledNavMesh3dPlugin>();
 
-        #[cfg(all(
-            feature = "desktop-winit",
-            feature = "render-wgpu",
-            any(
-                all(target_arch = "wasm32", target_os = "unknown"),
-                target_os = "windows",
-                target_os = "macos",
-                target_os = "linux",
-                target_os = "freebsd",
-                target_os = "dragonfly",
-                target_os = "netbsd",
-                target_os = "openbsd"
-            )
-        ))]
-        if let Some(window) = self.window {
-            let plugins = self.gamepad.install(plugins);
-            #[cfg(all(feature = "audio", not(feature = "audio-device")))]
-            let plugins = plugins.add_default::<nara_audio::AudioPlugin>();
-            #[cfg(feature = "audio-device")]
-            let plugins = plugins.add_definition(nara_app::PluginDefinition::infallible(
-                nara_app::PluginDefinitionId::new("nara.audio.default-device", 1),
-                [],
-                nara_audio::AudioPlugin::device,
-            ));
-            let plugins = plugins
-                .add_definition(nara_window::plugin(Some(window)))
-                .add_default::<nara_render_core::RenderPlugin>()
-                .add_default::<nara_render_core::gpu::desktop::DesktopPresentationPlugin>();
-            #[cfg(feature = "presentation-2d")]
-            let plugins = plugins
-                .add_default::<nara_render_core::image::ImagePreparePlugin>()
-                .add_default::<nara_render_2d::sprite_render::SpriteRenderPlugin>();
-            return plugins;
+        cfg_desktop_os! { [all(target_arch = "wasm32", target_os = "unknown")]
+            #[cfg(all(feature = "desktop-winit", feature = "render-wgpu"))]
+            if let Some(window) = self.window {
+                let plugins = self.gamepad.install(plugins);
+                #[cfg(all(feature = "audio", not(feature = "audio-device")))]
+                let plugins = plugins.add_default::<nara_audio::AudioPlugin>();
+                #[cfg(feature = "audio-device")]
+                let plugins = plugins.add_definition(nara_app::PluginDefinition::infallible(
+                    nara_app::PluginDefinitionId::new("nara.audio.default-device", 1),
+                    [],
+                    nara_audio::AudioPlugin::device,
+                ));
+                let plugins = plugins
+                    .add_definition(nara_window::plugin(Some(window)))
+                    .add_default::<nara_render_core::RenderPlugin>()
+                    .add_default::<nara_render_core::gpu::desktop::DesktopPresentationPlugin>();
+                #[cfg(feature = "presentation-2d")]
+                let plugins = plugins
+                    .add_default::<nara_render_core::image::ImagePreparePlugin>()
+                    .add_default::<nara_render_2d::sprite_render::SpriteRenderPlugin>();
+                return plugins;
+            }
         }
         #[cfg(not(all(feature = "desktop-winit", feature = "render-wgpu")))]
         if self.window_requested {
@@ -401,25 +390,14 @@ mod gamepad_slot {
         pub(super) const fn process_owned(_force_feedback: bool) -> Self {
             Self
         }
-        #[cfg(all(
-            feature = "desktop-winit",
-            feature = "render-wgpu",
-            any(
-                all(target_arch = "wasm32", target_os = "unknown"),
-                target_os = "windows",
-                target_os = "macos",
-                target_os = "linux",
-                target_os = "freebsd",
-                target_os = "dragonfly",
-                target_os = "netbsd",
-                target_os = "openbsd"
-            )
-        ))]
-        pub(super) fn install(
-            self,
-            plugins: nara_app::PluginGroupBuilder,
-        ) -> nara_app::PluginGroupBuilder {
-            plugins
+        cfg_desktop_os! { [all(target_arch = "wasm32", target_os = "unknown")]
+            #[cfg(all(feature = "desktop-winit", feature = "render-wgpu"))]
+            pub(super) fn install(
+                self,
+                plugins: nara_app::PluginGroupBuilder,
+            ) -> nara_app::PluginGroupBuilder {
+                plugins
+            }
         }
     }
 }

@@ -1,37 +1,28 @@
 use std::{cell::RefCell, collections::HashMap, task::Waker};
 
 use crate::{
-    MsaaSamples, RenderFeature3d, RenderFeature3dView, ViewJitters3d,
-    vfx::{Billboard3d, ParticleEmitter3d, Trail3d, VfxScene},
+    FeatureFlags, MsaaSamples, RenderEffects3d, RenderFeature3d, RenderFeature3dView, ViewJitters3d,
 };
 use nara_asset::AssetProductRef;
-use nara_ecs::{
-    Entity, EntityRef, World,
-    bevy_ecs::{
-        query::{QueryState, ReadOnlyQueryData},
-        world::WorldId,
-    },
-};
+use nara_ecs::{CachedQuery, Entity};
 use nara_pbr_shader::{Material3dShaderAsset, PsoManifest};
 use nara_render_core::{
-    Extent2d, ExtractedView, RenderTarget, RenderViewId, ViewLoadOp, ViewportRect,
+    ExtractedView, RenderTarget, RenderViewId, ViewLoadOp,
     gpu::{
         GpuContext, GpuEpoch, PersistentPipelineCache, WgpuRenderError, begin_depth_pass_with_load,
-        premultiplied_clear_color, set_viewport,
+        premultiplied_clear_color, set_viewport, validate_viewport,
     },
 };
-use nara_scene::spatial::GlobalTransform3d;
 
 mod auto_exposure;
 mod batch;
-mod clusters;
+pub mod clusters;
 mod custom_bindings;
-mod decals;
 mod draw;
 #[cfg(all(test, not(target_family = "wasm")))]
 #[path = "../tests/unit/gpu/extension_render_tests.rs"]
 mod extension_render_tests;
-mod fog;
+pub mod fog;
 mod frame;
 mod frame_images;
 mod gpu_driven;
@@ -60,13 +51,11 @@ mod scene;
 mod schedule;
 mod shadow_pass;
 mod shadows;
-mod vfx;
 mod view_pass;
 
 use batch::{ViewBatches, ViewDraws};
 use clusters::ClusterLists;
 use custom_bindings::CustomBindings;
-use decals::{DecalScene, GpuDecals};
 use draw::{DrawCommand, DrawPass};
 use frame::{FrameData, GeometryBindings, InstanceBuffer};
 pub use gpu_driven::GpuDrivenConfig;
@@ -87,45 +76,10 @@ pub use pso_delivery::configure_pso_prewarm;
 pub use pso_delivery::read_pso_manifest;
 use raster::{ColorBindings, ShadowFallback};
 use reflections::ProbeBuffer;
+pub use scene::CameraGeometry3d;
 use scene::{Background, Scene};
 use shadow_pass::ShadowCommand;
-use vfx::GpuVfx;
 use view_pass::TargetCaptures;
-
-pub(crate) struct CachedQuery<D: ReadOnlyQueryData>(Option<(WorldId, QueryState<D>)>);
-
-impl<D: ReadOnlyQueryData> Default for CachedQuery<D> {
-    fn default() -> Self {
-        Self(None)
-    }
-}
-
-impl<D: ReadOnlyQueryData> CachedQuery<D> {
-    pub(crate) fn iter<'w, 's>(
-        &'s mut self,
-        world: &'w World,
-    ) -> impl Iterator<Item = D::Item<'w, 's>> {
-        let id = world.id();
-        match &mut self.0 {
-            Some((cached, state)) if *cached == id => state.update_archetypes(world),
-            slot => *slot = QueryState::try_new(world).map(|state| (id, state)),
-        }
-        self.0
-            .iter()
-            .flat_map(move |(_, state)| state.iter_manual(world))
-    }
-}
-
-#[derive(Default)]
-pub(crate) struct VfxQueries {
-    pub(crate) billboards: CachedQuery<(
-        EntityRef<'static>,
-        &'static Billboard3d,
-        &'static GlobalTransform3d,
-    )>,
-    pub(crate) emitters: CachedQuery<(EntityRef<'static>, &'static ParticleEmitter3d)>,
-    pub(crate) trails: CachedQuery<(EntityRef<'static>, &'static Trail3d)>,
-}
 
 /// Native metallic-roughness rendering for the host's ordered 3D views.
 #[derive(Default)]
@@ -143,12 +97,7 @@ pub struct Gpu3dPass {
     mesh_presentation: presentation::MeshPresentation,
     target_captures: TargetCaptures,
     scene: Scene,
-    vfx_scene: VfxScene,
-    vfx_queries: VfxQueries,
-    decal_scene: DecalScene,
-    vfx: GpuVfx,
-    gpu_particles_installed: bool,
-    decals: GpuDecals,
+    effects: Option<Box<dyn RenderEffects3d>>,
     draws: ViewDraws,
     light_clusters: ClusterLists,
     upload_bytes: Vec<u8>,
@@ -329,11 +278,44 @@ impl Gpu3dPass {
         })
     }
 
-    /// Adds a feature in registration order within its stage, for every 3D view.
+    /// Adds a feature for every 3D view. Ordinary and [`FeatureFlags::LATE_DRAW`] features
+    /// each run in registration order, with the ordinary features first within the stage.
     /// Use [`crate::RenderFeature3dAppExt::add_render_feature_3d`] from an app plugin.
     /// A custom host can configure its pass before registration.
     pub fn register_feature(&mut self, feature: impl RenderFeature3d) {
-        self.features[feature.descriptor().stage as usize].push(Box::new(feature));
+        let descriptor = feature.descriptor();
+        let features = &mut self.features[descriptor.stage as usize];
+        let index = if descriptor.flags.contains(FeatureFlags::LATE_DRAW) {
+            features.len()
+        } else {
+            features.partition_point(|feature| {
+                !feature.descriptor().flags.contains(FeatureFlags::LATE_DRAW)
+            })
+        };
+        features.insert(index, Box::new(feature));
+    }
+
+    /// Supplies the projections and depth-sorted draws for this pipeline.
+    pub fn set_effects(&mut self, effects: impl RenderEffects3d) {
+        self.effects = Some(Box::new(effects));
+    }
+
+    fn has_decals(&self, batches: &ViewBatches, after_opaque: bool) -> bool {
+        batches.has_decal_receivers(after_opaque)
+            && self
+                .effects
+                .as_ref()
+                .is_some_and(|effects| effects.has_decals(batches.layers, &batches.frustum))
+    }
+
+    fn has_transparency(&self, batches: &ViewBatches) -> bool {
+        !batches.transparent().is_empty() || self.has_transparency_effects(batches)
+    }
+
+    fn has_transparency_effects(&self, batches: &ViewBatches) -> bool {
+        self.effects
+            .as_ref()
+            .is_some_and(|effects| effects.has_transparency(batches.layers))
     }
 
     fn feature_stages(&self) -> [&[Box<dyn RenderFeature3d>]; 4] {
@@ -349,20 +331,6 @@ impl Gpu3dPass {
             feature.clear_caches();
         }
     }
-}
-
-fn validate_viewport(viewport: ViewportRect, extent: Extent2d) -> Result<(), WgpuRenderError> {
-    if viewport.extent().is_empty()
-        || u64::from(viewport.physical_x) + u64::from(viewport.physical_width)
-            > u64::from(extent.width)
-        || u64::from(viewport.physical_y) + u64::from(viewport.physical_height)
-            > u64::from(extent.height)
-    {
-        return Err(WgpuRenderError::InvalidTarget(
-            "3D viewport is empty or outside its attachment",
-        ));
-    }
-    Ok(())
 }
 
 struct DeviceData {

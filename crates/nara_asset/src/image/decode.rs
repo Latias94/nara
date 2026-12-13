@@ -64,4 +64,5 @@ impl ImageAsset {
 }
 
 #[cfg(test)]
+#[path = "../../tests/unit/image_decode.rs"]
 mod tests;

@@ -263,3 +263,21 @@ pub const fn material_blend_state(mode: nara_asset::BlendMode) -> wgpu::BlendSta
         },
     }
 }
+
+/// Validates a nonempty physical viewport against its attachment extent.
+pub fn validate_viewport(
+    viewport: crate::ViewportRect,
+    extent: crate::Extent2d,
+) -> Result<(), super::WgpuRenderError> {
+    if viewport.extent().is_empty()
+        || u64::from(viewport.physical_x) + u64::from(viewport.physical_width)
+            > u64::from(extent.width)
+        || u64::from(viewport.physical_y) + u64::from(viewport.physical_height)
+            > u64::from(extent.height)
+    {
+        return Err(super::WgpuRenderError::InvalidTarget(
+            "viewport is empty or outside its attachment",
+        ));
+    }
+    Ok(())
+}

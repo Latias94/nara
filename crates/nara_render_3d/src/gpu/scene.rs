@@ -687,17 +687,19 @@ pub(super) fn skinned_bounds(bounds: Aabb3d, model: Affine3A, palette: &[Mat4]) 
     Aabb3d::new(min, max)
 }
 
+/// Geometry of a reverse-Z view for depth sorting, projection, and clustered culling.
 #[derive(Clone, Copy)]
-pub(super) struct Camera {
-    pub(super) mapping: ViewMapping3d,
-    pub(super) eye: Vec4,
-    pub(super) forward: Vec3,
-    pub(super) near_center: Vec3,
-    pub(super) depth_axis: Vec3,
+pub struct CameraGeometry3d {
+    pub mapping: ViewMapping3d,
+    pub eye: Vec4,
+    pub forward: Vec3,
+    pub near_center: Vec3,
+    pub depth_axis: Vec3,
 }
 
-impl Camera {
-    pub(super) fn new(mapping: ViewMapping3d) -> Option<Self> {
+impl CameraGeometry3d {
+    /// Derives the camera axes and near-plane center from the extracted mapping.
+    pub fn new(mapping: ViewMapping3d) -> Option<Self> {
         let clip_to_world = mapping.clip_to_world_matrix();
         // At eye depth a perspective camera has clip W=0, whereas an orthographic
         // camera has constant clip W and maps this homogeneous point to a direction.
@@ -719,7 +721,8 @@ impl Camera {
         })
     }
 
-    pub(super) fn relative_clip(self, origin: Vec3) -> Mat4 {
+    /// Projects coordinates measured from a supplied world-space origin.
+    pub fn relative_clip(self, origin: Vec3) -> Mat4 {
         if self.mapping.camera_world_position() == Some(origin)
             && let Some(relative) = self.mapping.relative_world_to_clip_matrix()
         {
@@ -750,7 +753,8 @@ impl Camera {
 
     pub(super) fn post_projection(self, settings: Option<&ViewSettings>) -> Mat4 {
         self.mapping.view_to_clip_matrix().unwrap_or_else(|| {
-            let origin = self.relative_origin(settings);
+            let origin =
+                self.relative_origin(settings.and_then(|settings| settings.camera_position));
             self.relative_clip(origin) * Mat4::from_mat3(self.world_to_view_normal().transpose())
         })
     }
@@ -764,7 +768,7 @@ impl Camera {
     ) -> nara_render_core::gpu::ViewTemporalContext {
         // The temporal discontinuity check needs the stable camera projection.
         let world_to_clip = self.mapping.world_to_clip_matrix();
-        let origin = self.relative_origin(settings);
+        let origin = self.relative_origin(settings.and_then(|settings| settings.camera_position));
         let relative_world_to_clip = self.relative_clip(origin);
         context.prepare_view_temporal(
             view.id,
@@ -785,25 +789,26 @@ impl Camera {
         )
     }
 
-    pub(super) fn distance(self, world: Vec3) -> f32 {
+    /// Signed depth from the near plane, in world units.
+    pub fn distance(self, world: Vec3) -> f32 {
         (world - self.near_center).dot(self.depth_axis)
     }
 
     /// World-space origin used as the camera-relative coordinate basis for this view.
     /// Always prefers the exact captured `ViewMapping3d::camera_world_position` (including shot
     /// overrides and local offsets) so `relative_clip` matches the origin-free projection.
-    pub(super) fn relative_origin(self, settings: Option<&ViewSettings>) -> Vec3 {
+    pub fn relative_origin(self, orthographic_origin: Option<Vec3>) -> Vec3 {
         self.mapping.camera_world_position().unwrap_or_else(|| {
             if self.eye.w != 0.0 {
                 self.eye.truncate()
             } else {
-                settings
-                    .and_then(|settings| settings.camera_position)
-                    .unwrap_or(self.near_center)
+                orthographic_origin.unwrap_or(self.near_center)
             }
         })
     }
 }
+
+pub(super) use CameraGeometry3d as Camera;
 
 #[cfg(test)]
 #[path = "../../tests/unit/gpu/scene/inline_tests.rs"]

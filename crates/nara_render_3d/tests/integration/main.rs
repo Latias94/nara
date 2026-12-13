@@ -7,8 +7,6 @@ mod authored_wind;
 #[cfg(not(target_family = "wasm"))]
 #[path = "../common/mod.rs"]
 mod common;
-#[cfg(not(target_family = "wasm"))]
-mod decal_render_tests;
 #[cfg(not(target_arch = "wasm32"))]
 mod dynamic_reflection_probe;
 #[cfg(not(target_family = "wasm"))]

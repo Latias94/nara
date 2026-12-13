@@ -10,3 +10,5 @@ mod generated_play;
 mod inspection;
 #[cfg(feature = "workflow")]
 mod spatial_inspection;
+#[cfg(feature = "workflow")]
+mod starter;

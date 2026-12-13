@@ -1,4 +1,4 @@
-import package::core::math::PI;
+import package::core::scattering::henyey_greenstein;
 import package::pbr::bindings::{DIRECTIONAL, lights, view};
 import package::pbr::clusters::{cluster_lights, clustered_light_index};
 import package::pbr::cookie_projection::cookie_modulation;
@@ -16,11 +16,6 @@ import package::world3d::froxel_grid::{
 @group(1) @binding(1) var medium: texture_3d<f32>;
 @group(1) @binding(2) var cloud_map: texture_2d<f32>;
 @group(1) @binding(3) var cloud_sampler: sampler;
-
-fn henyey_greenstein(cosine: f32, g: f32) -> f32 {
-    let denominator = 1.0 + g * g - 2.0 * g * clamp(cosine, -1.0, 1.0);
-    return (1.0 - g * g) / (4.0 * PI * denominator * sqrt(denominator));
-}
 
 @vertex fn vs_main(@builtin(vertex_index) index: u32) -> @builtin(position) vec4f {
     return vec4f(fullscreen_position(index), 0.0, 1.0);

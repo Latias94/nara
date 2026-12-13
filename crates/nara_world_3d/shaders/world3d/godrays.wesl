@@ -1,8 +1,9 @@
+import package::core::scattering::henyey_greenstein;
 import package::pbr::view_lighting::{DirectionalCascades, directional_visibility};
 import package::post::fullscreen::fullscreen_position;
 import package::world3d::clouds::{
     VolumeView, VolumeWind, volume_wind_offset, volume_texel, volume_ray, volume_end, volume_jitter, volume_geometry,
-    henyey_greenstein, upsample_volume, volume_fog_transmission, reproject_volume,
+    upsample_volume, volume_fog_transmission, reproject_volume,
 };
 import package::world3d::clouds_noise::value_noise_3d;
 

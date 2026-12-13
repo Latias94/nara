@@ -7,19 +7,26 @@ mod shaders_and_rendering_guide {}
 #[cfg(feature = "debug-draw")]
 pub mod debug_draw;
 
-#[cfg(all(
-    feature = "supervised-play",
-    any(
-        target_os = "windows",
-        target_os = "macos",
-        target_os = "linux",
-        target_os = "freebsd",
-        target_os = "dragonfly",
-        target_os = "netbsd",
-        target_os = "openbsd"
-    )
-))]
-pub use live_bridge_plugin::LiveBridgePlugin;
+macro_rules! cfg_desktop_os {
+    ([$($extra:meta),*] $($body:tt)+) => {
+        #[cfg(any(
+            windows,
+            target_os = "macos",
+            target_os = "linux",
+            target_os = "freebsd",
+            target_os = "dragonfly",
+            target_os = "netbsd",
+            target_os = "openbsd",
+            $($extra),*
+        ))]
+        $($body)+
+    };
+}
+
+cfg_desktop_os! { []
+    #[cfg(feature = "supervised-play")]
+    pub use live_bridge_plugin::LiveBridgePlugin;
+}
 #[cfg(all(feature = "asset-watch", any(unix, windows)))]
 pub use nara_asset::watch as asset_watch;
 #[cfg(feature = "audio")]
@@ -81,83 +88,23 @@ pub use nara_render_data as render_data;
 pub use nara_save as save;
 #[cfg(feature = "runtime-ui")]
 pub use nara_ui as ui;
+#[cfg(feature = "render-3d")]
+pub use nara_vfx_3d as vfx3d;
 #[cfg(feature = "runtime-window")]
 pub use nara_window as window;
-#[cfg(all(
-    feature = "desktop-winit",
-    any(
-        all(target_arch = "wasm32", target_os = "unknown"),
-        target_os = "windows",
-        target_os = "macos",
-        target_os = "linux",
-        target_os = "freebsd",
-        target_os = "dragonfly",
-        target_os = "netbsd",
-        target_os = "openbsd"
-    )
-))]
-pub use nara_window::winit;
+cfg_desktop_os! { [all(target_arch = "wasm32", target_os = "unknown")]
+    #[cfg(feature = "desktop-winit")]
+    pub use nara_window::winit;
+}
 #[cfg(feature = "world-3d-sim")]
 pub use nara_world_3d as world3d;
 #[cfg(feature = "gpu-timestamps")]
 pub use render_wgpu::{GpuScopeKind, GpuScopeTimings, GpuTimingScope, MAX_PROFILED_SCOPES};
-#[cfg(all(
-    feature = "supervised-play",
-    any(
-        target_os = "windows",
-        target_os = "macos",
-        target_os = "linux",
-        target_os = "freebsd",
-        target_os = "dragonfly",
-        target_os = "netbsd",
-        target_os = "openbsd"
-    )
-))]
-mod live_bridge_plugin {
-    use nara_scene::bridge::{
-        RuntimeBridgeLimits, RuntimeBridgeSession,
-        live::{
-            LiveReceiptLimits, LiveSampleStamp, SamplePhase, execute_live_bridge_json_observed,
-            execute_live_bridge_postcard_observed, observe_live_startup,
-        },
-    };
-    use nara_window::winit::supervised::{
-        DevFrameEncoding, LiveBridgePlugin as WindowLiveBridgePlugin, LiveSamplePhase,
-    };
-
-    /// Scene-backed Live Play bridge for a native supervised runner. Grants are game-owned.
-    #[allow(non_upper_case_globals)]
-    pub const LiveBridgePlugin: WindowLiveBridgePlugin = WindowLiveBridgePlugin::new(
-        |world, epoch| {
-            Ok(RuntimeBridgeSession::open_live(
-                world,
-                epoch,
-                RuntimeBridgeLimits::default(),
-                LiveReceiptLimits::default(),
-            )?)
-        },
-        |world, boundary, encoding, bytes| {
-            let stamp = LiveSampleStamp {
-                session_epoch: boundary.session_epoch,
-                control_gen: boundary.control_gen,
-                fixed_tick: boundary.fixed_tick,
-                sample_phase: match boundary.sample_phase {
-                    LiveSamplePhase::PreFixed => SamplePhase::PreFixed,
-                    LiveSamplePhase::PostFixed => SamplePhase::PostFixed,
-                    LiveSamplePhase::Paused => SamplePhase::Paused,
-                    LiveSamplePhase::PostPresent => SamplePhase::PostPresent,
-                },
-            };
-            Ok(match encoding {
-                DevFrameEncoding::Json => execute_live_bridge_json_observed(world, stamp, bytes)?,
-                DevFrameEncoding::Binary => {
-                    execute_live_bridge_postcard_observed(world, stamp, bytes)?
-                }
-            })
-        },
-    )
-    .with_observer(observe_live_startup);
+cfg_desktop_os! { []
+    #[cfg(feature = "supervised-play")]
+    mod live_bridge_plugin;
 }
+
 #[cfg(feature = "runtime-core")]
 pub use {
     nara_app::{self as app, tasks},
@@ -236,10 +183,11 @@ pub mod prelude {
     #[cfg(all(feature = "content", feature = "scene-authoring"))]
     pub use nara_content::{loc::LocaleSettings, table::TableSettings};
     #[cfg(feature = "scene-3d")]
-    pub use nara_core::{Aabb3d, BoundingSphere, IVec3, Mat4, Quat, Ray3d, UVec3};
+    pub use nara_core::{Aabb3d, BoundingSphere, Ray3d};
     pub use nara_core::{
-        AssetId, Color, DeterministicRng, DocumentId, IVec2, InputSeatId, LinearRgb,
-        RenderLayerMask, Stopwatch, Timer, TimerMode, UVec2, Vec2, Vec3, Vec4,
+        AssetId, Color, DeterministicRng, DocumentId, Extent2d, IVec2, IVec3, InputSeatId,
+        LinearRgb, Mat4, Quat, RenderLayerMask, Stopwatch, Timer, TimerMode, UVec2, UVec3, Vec2,
+        Vec3, Vec4,
     };
     pub use nara_ecs::prelude::*;
     #[cfg(feature = "runtime-input")]
@@ -279,8 +227,8 @@ pub mod prelude {
         feature = "render-wgpu"
     ))]
     pub use nara_render_core::{
-        Extent2d, NormalizedViewport, PostProcessMode, RenderImage2d, RenderImagePacket,
-        RenderImageTargets, RenderTargetDependency, ViewLoadOp, WorldCanvas, WorldPointer,
+        NormalizedViewport, PostProcessMode, RenderImage2d, RenderImagePacket, RenderImageTargets,
+        RenderTargetDependency, ViewLoadOp, WorldCanvas, WorldPointer,
     };
     #[cfg(any(
         feature = "runtime-2d",
@@ -341,16 +289,6 @@ pub mod prelude {
         WorldPartitionCellSource, WorldPartitionGrid, WorldPartitionGridSource,
         WorldPartitionPlugin, WorldPartitionState,
     };
-    #[cfg(all(
-        feature = "runtime-ui",
-        not(any(
-            feature = "runtime-2d",
-            feature = "render-3d",
-            feature = "presentation-ui",
-            feature = "render-wgpu"
-        ))
-    ))]
-    pub use nara_ui::Extent2d;
     #[cfg(feature = "debug-hud")]
     pub use nara_ui::UiDebugHudPlugin;
     #[cfg(feature = "runtime-ui")]
@@ -364,6 +302,8 @@ pub mod prelude {
     pub use nara_ui::{
         UiInputSeat, UiInputSeats, UiNavigationRepeatSettings, UiPointerState, UiSounds,
     };
+    #[cfg(feature = "render-3d")]
+    pub use nara_vfx_3d::prelude::*;
     #[cfg(feature = "runtime-window")]
     pub use nara_window::{
         CursorGrabMode, CursorOptions, FileDropEvent, MonitorInfo, Monitors, PresentMode,

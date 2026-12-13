@@ -944,4 +944,5 @@ impl RuntimeAssetBackend for SegmentedAssetBackend {
 }
 
 #[cfg(test)]
+#[path = "../../../tests/unit/segment_accounting.rs"]
 mod tests;

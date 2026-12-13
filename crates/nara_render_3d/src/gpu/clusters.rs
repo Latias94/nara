@@ -16,16 +16,18 @@ const CELLS: usize = COLUMNS * ROWS * SLICES;
 const HEADER_WORDS: usize = CELLS + 1;
 const ROUNDING_SLACK: f64 = 2.0e-6;
 
+/// Uniform layout consumed by the stock `Cluster` shader helpers.
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
-pub(super) struct ClusterView {
+pub struct ClusterView {
     pixels: [f32; 4],
     near: [f32; 4],
     depth: [f32; 4],
 }
 
-pub(super) struct ClusterGrid {
-    pub(super) view: ClusterView,
+/// Partitions a raster viewport into frustum strips and logarithmic depth slices.
+pub struct ClusterGrid {
+    pub view: ClusterView,
     camera: Camera,
     finite_span: Option<f64>,
     columns: [[f64; 4]; COLUMNS + 1],
@@ -33,7 +35,11 @@ pub(super) struct ClusterGrid {
 }
 
 impl ClusterGrid {
-    pub(super) fn new(camera: Camera, viewport: ViewportRect, jitter: ViewJitter3d) -> Self {
+    pub fn new(
+        camera: crate::CameraGeometry3d,
+        viewport: ViewportRect,
+        jitter: ViewJitter3d,
+    ) -> Self {
         let clip = jitter.raster_clip(camera.mapping.world_to_clip_matrix());
         let axis = camera.depth_axis.as_dvec3();
         // Reverse-Z reaches its far plane at clip.z = 0. For an infinite projection,
@@ -79,7 +85,8 @@ impl ClusterGrid {
         }
     }
 
-    pub(super) fn sphere(&self, center: Vec3, radius: f32) -> Option<ClusterSpan> {
+    /// Finds the cells overlapped by a world-space bounding sphere.
+    pub fn sphere(&self, center: Vec3, radius: f32) -> Option<ClusterSpan> {
         let center = center.as_dvec3();
         let radius = f64::from(radius);
         let near_center = self.camera.near_center.as_dvec3();
@@ -160,7 +167,8 @@ fn overlap(planes: &[[f64; 4]], center: [f64; 3], radius: f64) -> Option<Range<u
     (first <= last).then_some(first..last + 1)
 }
 
-pub(super) struct ClusterSpan {
+/// Rectangular interval of cells covered by an admitted primitive.
+pub struct ClusterSpan {
     columns: Range<usize>,
     rows: Range<usize>,
     slices: Range<usize>,
@@ -177,8 +185,9 @@ impl ClusterSpan {
     }
 }
 
+/// Packs each cell's primitive indices in insertion order.
 #[derive(Default)]
-pub(super) struct ClusterLists {
+pub struct ClusterLists {
     words: Vec<u32>,
     spans: Vec<(u32, ClusterSpan)>,
 }
@@ -186,7 +195,8 @@ pub(super) struct ClusterLists {
 impl ClusterLists {
     const CAPACITY: WgpuRenderError = WgpuRenderError::Capacity("3D cluster lists");
 
-    pub(super) fn pack(
+    /// Returns the cell offset table followed by each cell's list of indices.
+    pub fn pack(
         &mut self,
         entries: impl Iterator<Item = (u32, ClusterSpan)>,
         max_binding_bytes: u64,

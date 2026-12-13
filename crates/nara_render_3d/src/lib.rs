@@ -42,6 +42,8 @@ mod presented_meshes;
 #[cfg(feature = "wgpu")]
 mod reflection_probe;
 #[cfg(feature = "wgpu")]
+mod render_effects;
+#[cfg(feature = "wgpu")]
 mod render_feature;
 #[cfg(feature = "wgpu")]
 mod shadow;
@@ -49,12 +51,6 @@ mod shadow;
 mod skin;
 #[cfg(feature = "wgpu")]
 mod sky;
-#[cfg(feature = "wgpu")]
-pub mod vfx;
-#[cfg(feature = "wgpu")]
-pub use vfx::{
-    GpuParticleEmitter3d, GpuParticlePlayback, GpuParticlePlaybackMode, GpuParticleSpawnShape3d,
-};
 #[cfg(feature = "wgpu")]
 mod wind;
 
@@ -91,9 +87,11 @@ pub const RENDER_3D_CORE_PLUGIN_ID: nara_app::PluginId =
 pub use gpu::read_pso_manifest;
 #[cfg(feature = "wgpu")]
 pub use gpu::{
-    Gpu3dPass, GpuDrivenConfig, GpuDrivenMode, GpuDrivenStats, PsoPrewarmReport, PsoPrewarmTarget,
-    configure_pso_prewarm,
+    CameraGeometry3d, Gpu3dPass, GpuDrivenConfig, GpuDrivenMode, GpuDrivenStats, PsoPrewarmReport,
+    PsoPrewarmTarget, configure_pso_prewarm,
 };
+#[cfg(feature = "wgpu")]
+pub use gpu::{clusters, fog as view_fog};
 #[cfg(feature = "wgpu")]
 pub use lightmap::*;
 #[cfg(feature = "wgpu")]
@@ -128,6 +126,8 @@ pub use plugin::{Render3dCorePlugin, SELECTION_OUTLINE_3D_PASS_ID, selection_out
 #[cfg(feature = "wgpu")]
 pub use reflection_probe::ReflectionProbe3d;
 #[cfg(feature = "wgpu")]
+pub use render_effects::{DecalTargets3d, EffectView3d, RenderEffects3d, SortedTransparency3d};
+#[cfg(feature = "wgpu")]
 pub use render_feature::{
     AtmosphereLut, FeatureDescriptor, FeatureFlags, FeatureHook, FeatureLocation,
     FeatureTextureError, FeatureTextureErrorKind, FeatureTextureRead, FeatureTextureWrite,
@@ -146,14 +146,6 @@ pub use sky::{
 
 /// Common cameras, meshes, materials, lighting, and world-space effects for 3D scenes.
 pub mod prelude {
-    #[cfg(feature = "wgpu")]
-    pub use crate::vfx::{
-        Billboard3d, BillboardAlignment3d, Decal3d, DecalCoverage3d, DecalMaterial3d,
-        EmissionShape3d, GpuParticleEmitter3d, GpuParticlePlayback, GpuParticlePlaybackMode,
-        GpuParticleSpawnShape3d, LifetimeCurve, NotDecalReceiver, ParticleEmitter3d,
-        ParticleSettings3d, ParticleShape3d, Trail3d, TrailSettings3d, VfxBlend3d, VfxBlendMode,
-        VfxSimulationSet,
-    };
     #[cfg(feature = "wgpu")]
     pub use crate::{
         AmbientLight, AreaLight3d, AtmosphereLut, AtmosphericSky3d, AutoExposure3d,

@@ -38,6 +38,9 @@ mod authoring {
     };
 }
 
+mod cached_query;
+pub use cached_query::CachedQuery;
+
 pub use prelude::*;
 
 /// The return type of a fallible system or command.

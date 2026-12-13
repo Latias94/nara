@@ -28,6 +28,3 @@ pub use nara_cook::{
 pub use starter::{
     DESKTOP_FEATURE, StarterError, StarterTemplate, create_project, create_project_with_template,
 };
-
-#[cfg(test)]
-mod tests;

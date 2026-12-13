@@ -549,7 +549,12 @@ impl ViewBatches {
             .get_or_init(|| {
                 LocalShadows::new(
                     scene.lighting(self.layers),
-                    self.camera.relative_origin(scene.views.get(&id)),
+                    self.camera.relative_origin(
+                        scene
+                            .views
+                            .get(&id)
+                            .and_then(|settings| settings.camera_position),
+                    ),
                     scene.shadow_config,
                     max_dimension,
                 )

@@ -14,6 +14,12 @@ pub mod geometry;
 mod gpu_particle_playback;
 mod gpu_particles2d;
 pub mod gpu_particles3d;
+
+#[cfg(feature = "runtime")]
+/// Suppresses decal projection onto the visible opaque or alpha-masked fragments of a mesh.
+#[derive(Clone, Copy, Debug, Default, nara_ecs::Component)]
+pub struct NotDecalReceiver;
+
 mod heightfield_sources;
 mod layers;
 mod lighting2d;

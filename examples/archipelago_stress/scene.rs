@@ -14,7 +14,7 @@ use nara::{
     ecs::{DetectChangesMut, IntoScheduleConfigs, Without},
     prelude::*,
     render_wgpu::{BloomSettings, post_process::BloomMode},
-    render3d::{geometry, vfx::VfxSimulationSet},
+    render3d::geometry,
     world3d::{
         FoliageField3d, Heightfield3dAsset, HeightfieldError, InteractorShape3d,
         OceanSpectrumConfig, ProceduralTree3d, Terrain3d, TerrainCollider3d, TerrainLayer3d,

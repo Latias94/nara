@@ -1,4 +1,5 @@
 use crate::common;
+use nara_vfx_3d::{Billboard3d, install_vfx_3d};
 include!("../common/extensions.rs");
 
 mod audit;
@@ -282,7 +283,9 @@ fn render_features_write_color_and_depth_before_and_after_transparent_vfx() {
             [view],
         ),
     );
-    let mut renderer = renderer(&gpu, Gpu3dPass::default());
+    let mut pass = Gpu3dPass::default();
+    install_vfx_3d(&mut pass);
+    let mut renderer = renderer(&gpu, pass);
     let pass = renderer
         .passes_mut()
         .view_pass_mut::<Gpu3dPass>(nara_render_core::ViewPipelineId::RENDER_3D)

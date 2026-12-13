@@ -297,4 +297,5 @@ fn write_dev_bootstrap(host: &mut DevChannelHost, writer: impl io::Write) -> io:
 }
 
 #[cfg(test)]
+#[path = "../tests/unit/play_process.rs"]
 mod tests;

@@ -10,6 +10,8 @@ mod physics;
 #[cfg(all(feature = "render", not(target_family = "wasm")))]
 mod render_gpu;
 #[cfg(all(feature = "render", not(target_family = "wasm")))]
+mod shared_shader_math;
+#[cfg(all(feature = "render", not(target_family = "wasm")))]
 mod terrain_textures;
 #[cfg(all(feature = "render", not(target_family = "wasm")))]
 mod volumetric_coupling;

@@ -1,0 +1,135 @@
+use std::{path::Path, time::Duration};
+
+use naga::valid::{Capabilities, ValidationFlags, Validator};
+use nara_render_core::gpu::{
+    ComputeBindGroup, ComputeBinding, ComputeBuffer, ComputePassSpec, ComputePipelineSpec,
+    GpuComputeGraph, OffscreenRunner, readback_compute_buffer,
+};
+use nara_shader_build::{build::MultiRootResolver, lowering};
+
+fn compiled_math() -> String {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let resolver = MultiRootResolver::new([
+        root.join("tests/integration/shaders"),
+        root.join("../nara_render_core/shaders"),
+        root.join("../nara_pbr_shader/shaders"),
+    ]);
+    let compiled = wesl::compile(
+        &"package::shared_math".parse().unwrap(),
+        &wesl::CompileOptions {
+            validate: false,
+            strip: true,
+            mangler: wesl::ManglerKind::None,
+            ..Default::default()
+        },
+        &resolver,
+    )
+    .unwrap();
+    lowering::emit(&compiled.syntax, |_, _, _| {})
+}
+
+#[test]
+fn shared_shader_math_declares_no_resource_bindings() {
+    let source = compiled_math();
+    let module = naga::front::wgsl::parse_str(&source).unwrap();
+    Validator::new(ValidationFlags::all(), Capabilities::empty())
+        .validate(&module)
+        .unwrap();
+    let bindings: Vec<_> = module
+        .global_variables
+        .iter()
+        .filter_map(|(_, var)| var.binding.as_ref())
+        .map(|binding| (binding.group, binding.binding))
+        .collect();
+    assert_eq!(bindings, [(0, 0)]);
+    assert_eq!(module.entry_points[0].workgroup_size, [64, 1, 1]);
+}
+
+#[test]
+#[ignore = "requires a native Vulkan adapter"]
+fn shared_shader_math_matches_scalar_references() {
+    const LANES: usize = 64;
+    const COSINES: [f64; 8] = [-1.01, -1.0, -0.75, -0.25, 0.25, 0.75, 1.0, 1.01];
+    const ANISOTROPIES: [f64; 8] = [-1.1, -0.85, -0.45, 0.0, 0.45, 0.85, 0.98, 1.1];
+    let gpu = OffscreenRunner::request_gpu(Some(wgpu::Backends::VULKAN), None).unwrap();
+    let source = compiled_math();
+    let pipeline = ComputePipelineSpec {
+        label: "shared shader math",
+        source: &source,
+        entry_point: "main",
+    }
+    .compile(&gpu)
+    .unwrap();
+    let buffer = ComputeBuffer::new(
+        &gpu,
+        "shared shader math results",
+        ((2 * LANES + 1) * size_of::<[u32; 4]>()) as u64,
+        wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+    )
+    .unwrap();
+    let mut graph = GpuComputeGraph::new();
+    graph
+        .add_pass(
+            &gpu,
+            ComputePassSpec {
+                label: "evaluate shared shader math",
+                pipeline: &pipeline,
+                workgroups: [1, 1, 1],
+                bind_groups: &[ComputeBindGroup {
+                    group: 0,
+                    bindings: &[ComputeBinding::StorageBuffer {
+                        binding: 0,
+                        buffer: &buffer,
+                        read_only: false,
+                    }],
+                }],
+            },
+        )
+        .unwrap();
+    graph.submit(&gpu).unwrap();
+    let bytes = readback_compute_buffer(&gpu, &buffer, Duration::from_secs(10)).unwrap();
+    let rows: Vec<[u32; 4]> = bytes
+        .chunks_exact(16)
+        .map(bytemuck::pod_read_unaligned)
+        .collect();
+
+    let mut prefix = 0;
+    for lane in 0..LANES {
+        prefix += u32::from(lane < 51 && lane % 3 != 1);
+        let [sum, first, second, phase] = rows[lane];
+        assert_eq!(sum, prefix, "lane {lane}");
+        let mut seed = 0xd523c251 ^ lane as u32;
+        assert_eq!(first, particle_random(&mut seed).to_bits(), "lane {lane}");
+        assert_eq!(second, particle_random(&mut seed).to_bits(), "lane {lane}");
+        let g = ANISOTROPIES[lane / 8].clamp(-0.99, 0.99);
+        let cosine = COSINES[lane % 8].clamp(-1.0, 1.0);
+        let factor = (1.0 + g * g - 2.0 * g * cosine).max(0.001);
+        let expected_phase = (1.0 - g * g) / (4.0 * std::f64::consts::PI * factor.powf(1.5));
+        let phase = f64::from(f32::from_bits(phase));
+        assert!(
+            (phase - expected_phase).abs() < 1e-5 + expected_phase * 4e-4,
+            "lane {lane}: {phase} vs {expected_phase}"
+        );
+
+        let [pbr, water, hard_edge, layer] = rows[LANES + lane];
+        let x = (lane as f32 - 32.0).abs() / 16.0;
+        let edge = 1.0 - x.max(0.5);
+        let t = (2.0 * edge).clamp(0.0, 1.0);
+        assert!(
+            (f32::from_bits(pbr) - t * t * (3.0 - 2.0 * t)).abs() < 1e-6,
+            "lane {lane}"
+        );
+        assert_eq!(pbr, water, "lane {lane}");
+        assert_eq!(f32::from_bits(hard_edge), f32::from(u8::from(edge > 0.0)));
+        assert_eq!(layer, 7);
+    }
+    let [x, y, z, _] = rows[2 * LANES].map(f32::from_bits);
+    let expected = nara_core::Vec3::new(1.75, 0.5, -0.125).normalize();
+    assert!(nara_core::Vec3::new(x, y, z).abs_diff_eq(expected, 1e-6));
+}
+
+fn particle_random(seed: &mut u32) -> f32 {
+    *seed = seed.wrapping_mul(747_796_405).wrapping_add(2_891_336_453);
+    let word = ((*seed >> ((*seed >> 28) + 4)) ^ *seed).wrapping_mul(277_803_737);
+    (((word >> 22) ^ word) >> 8) as f32 / 16_777_216.0
+}

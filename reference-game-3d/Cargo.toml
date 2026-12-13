@@ -12,8 +12,9 @@ resolver = "3"
 
 [features]
 default = ["desktop", "editor-play"]
-desktop = ["nara/audio-device", "nara/debug-hud", "nara/gamepad", "nara/web-save"]
+desktop = ["nara/full-3d"]
 web = ["desktop"]
+debug-hud = ["desktop", "nara/debug-hud"]
 source = [
     "desktop",
     "dep:nara_cook",
@@ -41,15 +42,7 @@ editor-play = [
 
 [dependencies]
 bytemuck = "1"
-nara = { path = "..", default-features = false, features = [
-    "3d",
-    "audio-occlusion-3d",
-    "desktop-winit",
-    "nav-3d",
-    "presentation-ui",
-    "replay",
-    "scene-cooked",
-] }
+nara = { path = "..", default-features = false }
 
 [target.'cfg(any(unix, windows))'.dependencies]
 nara_asset = { path = "../crates/nara_asset", optional = true, features = ["cook"] }

@@ -7,10 +7,7 @@ use nara::{
         bevy_ecs::{message::MessageReader, system::RunSystemOnce},
     },
     prelude::*,
-    render3d::{
-        geometry,
-        vfx::{DecalCoverage3d, LifetimeCurve, ParticleSettings3d, ParticleShape3d},
-    },
+    render3d::geometry,
     scene::spatial::propagate_spatial_3d,
 };
 

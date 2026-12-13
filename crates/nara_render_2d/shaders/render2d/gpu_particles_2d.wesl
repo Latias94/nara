@@ -1,3 +1,4 @@
+import package::core::particle_math::{PARTICLE_GROUP_SIZE, particle_prefix_sum, particle_random};
 import package::render2d::atlas::atlas_texel_centers;
 
 override nara_alpha_cutoff: f32 = -1.0;
@@ -38,9 +39,8 @@ struct DrawIndirectArgs {
 @group(0) @binding(3) var<storage, read_write> args: DrawIndirectArgs;
 @group(0) @binding(4) var<storage, read_write> dead_ranks: array<u32>;
 
-var<workgroup> scan: array<u32, 64>;
 
-@compute @workgroup_size(64)
+@compute @workgroup_size(PARTICLE_GROUP_SIZE)
 fn cs_advance(
     @builtin(global_invocation_id) id: vec3u,
     @builtin(workgroup_id) group: vec3u,
@@ -66,16 +66,9 @@ fn cs_advance(
     }
 
     // Rank expired slots in index order so scheduling cannot change which slots respawn.
-    scan[lane] = dead;
-    for (var stride = 1u; stride < 64u; stride <<= 1u) {
-        workgroupBarrier();
-        var previous = 0u;
-        if lane >= stride { previous = scan[lane - stride]; }
-        workgroupBarrier();
-        scan[lane] += previous;
-    }
-    if id.x < sim.counts.x { dead_ranks[id.x] = scan[lane] - dead; }
-    if lane == 63u { dead_ranks[sim.counts.x + group.x] = scan[lane]; }
+    let inclusive = particle_prefix_sum(lane, dead);
+    if id.x < sim.counts.x { dead_ranks[id.x] = inclusive - dead; }
+    if lane == PARTICLE_GROUP_SIZE - 1u { dead_ranks[sim.counts.x + group.x] = inclusive; }
 }
 
 @compute @workgroup_size(1)
@@ -100,16 +93,10 @@ fn cs_plan() {
     atomicStore(&args.instance_count, 0u);
 }
 
-fn random(seed: ptr<function, u32>) -> f32 {
-    *seed = *seed * 747796405u + 2891336453u;
-    let word = ((*seed >> ((*seed >> 28u) + 4u)) ^ *seed) * 277803737u;
-    return f32(((word >> 22u) ^ word) >> 8u) * (1.0 / 16777216.0);
-}
-
 fn spawn(birth: u32) -> Particle {
     var seed = sim.counts.z ^ (birth * 277803737u);
-    let a = random(&seed);
-    let b = random(&seed);
+    let a = particle_random(&seed);
+    let b = particle_random(&seed);
     let extents = sim.origin_shape.zw;
     var offset = vec2f(0.0);
     switch sim.modes.x {
@@ -122,10 +109,10 @@ fn spawn(birth: u32) -> Particle {
         case 4u: { offset.x = (a * 2.0 - 1.0) * extents.x; }
         default: {}
     }
-    let angle = sim.direction_forces.x + (random(&seed) - 0.5) * sim.direction_forces.y;
-    let speed = mix(sim.speed_lifetime.x, sim.speed_lifetime.y, random(&seed));
+    let angle = sim.direction_forces.x + (particle_random(&seed) - 0.5) * sim.direction_forces.y;
+    let speed = mix(sim.speed_lifetime.x, sim.speed_lifetime.y, particle_random(&seed));
     let lifetime = clamp(
-        mix(sim.speed_lifetime.z, sim.speed_lifetime.w, random(&seed)),
+        mix(sim.speed_lifetime.z, sim.speed_lifetime.w, particle_random(&seed)),
         sim.speed_lifetime.z, sim.speed_lifetime.w,
     );
     let axes = mat2x2f(sim.spawn_axes.xy, sim.spawn_axes.zw);
@@ -133,7 +120,7 @@ fn spawn(birth: u32) -> Particle {
     return Particle(axes * offset, axes * (vec2f(cos(angle), sin(angle)) * speed), origin, 0.0, lifetime);
 }
 
-@compute @workgroup_size(64)
+@compute @workgroup_size(PARTICLE_GROUP_SIZE)
 fn cs_compact(@builtin(global_invocation_id) id: vec3u, @builtin(workgroup_id) group: vec3u) {
     if id.x >= sim.counts.x { return; }
     let dead_before = dead_ranks[sim.counts.x + group.x] + dead_ranks[id.x];

@@ -359,15 +359,6 @@ pub(super) const fn depth_descriptor(
     }
 }
 
-pub(in crate::gpu) fn has_decals(
-    decals: &crate::gpu::decals::DecalScene,
-    batches: &ViewBatches,
-    after_opaque: bool,
-) -> bool {
-    batches.has_decal_receivers(after_opaque)
-        && decals.has_for_view(batches.layers, &batches.frustum)
-}
-
 pub(in crate::gpu) fn needs_gtao(
     batches: &ViewBatches,
     settings: Option<&ViewSettings>,

@@ -1,0 +1,37 @@
+[package]
+name = "nara_vfx_3d"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+bytemuck = { workspace = true, optional = true }
+nara_animation = { workspace = true, features = ["runtime", "skeletal-3d"], optional = true }
+nara_app = { workspace = true, optional = true }
+nara_asset = { workspace = true, features = ["runtime", "cooked"], optional = true }
+nara_core = { workspace = true, optional = true }
+nara_ecs = { workspace = true, optional = true }
+nara_pbr_shader = { workspace = true, optional = true }
+nara_render_3d = { workspace = true, features = ["wgpu"], optional = true }
+nara_render_core = { workspace = true, features = ["wgpu"], optional = true }
+nara_render_data = { workspace = true, features = ["runtime"], optional = true }
+nara_scene = { workspace = true, features = ["runtime"], optional = true }
+thiserror = { workspace = true, optional = true }
+wgpu = { workspace = true, optional = true }
+
+[features]
+default = ["runtime"]
+runtime = [
+    "dep:nara_animation", "dep:nara_app", "dep:nara_asset", "dep:nara_core", "dep:nara_ecs",
+    "dep:nara_render_data", "dep:nara_scene", "dep:thiserror",
+]
+wgpu = [
+    "runtime", "dep:bytemuck", "dep:nara_pbr_shader", "dep:nara_render_3d", "dep:nara_render_core",
+    "dep:nara_shader_build", "dep:wgpu",
+]
+
+[dev-dependencies]
+naga.workspace = true
+
+[build-dependencies]
+nara_shader_build = { workspace = true, features = ["wesl"], optional = true }

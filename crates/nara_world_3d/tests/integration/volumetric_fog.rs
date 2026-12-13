@@ -102,9 +102,9 @@ mod native {
     use nara_core::{Color, Quat, Vec2};
     use nara_ecs::{Entity, World};
     use nara_render_3d::{
-        Camera3d, CameraCut3d, DirectionalLight, Gpu3dPass, GpuParticleEmitter3d, Mesh3d,
-        MsaaSamples, NotShadowCaster, PointLight, Projection3d, Render3dCorePlugin, ShadowConfig3d,
-        SpotLight, StandardMaterial, TemporalJitter3d, geometry,
+        Camera3d, CameraCut3d, DirectionalLight, Gpu3dPass, Mesh3d, MsaaSamples, NotShadowCaster,
+        PointLight, Projection3d, Render3dCorePlugin, ShadowConfig3d, SpotLight, StandardMaterial,
+        TemporalJitter3d, geometry,
     };
     use nara_render_core::{
         Extent2d, ExtractedView, ExtractedViews, PostProcessMode, RenderFrameBuilder,
@@ -120,6 +120,7 @@ mod native {
     use nara_scene::spatial::{
         GlobalTransform3d, InheritedVisibility, Spatial3dPlugin, SpatialPlugin, Transform3d,
     };
+    use nara_vfx_3d::{GpuParticleEmitter3d, Vfx3dSimulationPlugin, install_vfx_3d};
     use nara_world_3d::{VolumetricClouds3d, install_world_3d_features};
 
     use super::*;
@@ -234,6 +235,7 @@ mod native {
             eprintln!("Froxel fog adapter: {} ({:?})", info.name, info.backend);
             let mut renderer = Renderer::new(gpu.clone());
             let mut pass = Gpu3dPass::default();
+            install_vfx_3d(&mut pass);
             install_world_3d_features(&mut pass);
             renderer
                 .passes_mut()
@@ -848,6 +850,7 @@ mod native {
                 Spatial3dPlugin,
                 RenderPlugin::default(),
                 Render3dCorePlugin,
+                Vfx3dSimulationPlugin,
             ))
             .unwrap();
             let world = app.world_mut().unwrap();

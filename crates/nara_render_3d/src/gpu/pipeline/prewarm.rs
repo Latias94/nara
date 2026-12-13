@@ -163,7 +163,7 @@ fn expand(
     transmission: bool,
 ) -> HashSet<PassPipeline> {
     let mesh = MeshPipeline {
-        topology: MeshPipeline::topology(entry.topology),
+        topology: nara_render_core::gpu::mesh_asset::primitive_topology(entry.topology),
         alpha: entry.alpha,
         dithered: false,
         reflected: false,

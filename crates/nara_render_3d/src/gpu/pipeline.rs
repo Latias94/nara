@@ -3,7 +3,6 @@ use std::cell::Cell;
 use std::{borrow::Cow, cell::OnceCell, collections::HashMap, mem::size_of, task::Waker};
 
 use crate::shader::builtin::ATMOSPHERIC_SKY;
-use nara_asset::model::MeshTopology;
 use nara_ecs::Entity;
 use nara_pbr_shader::builtin::{
     PBR, PBR_FALLBACK_FULL, PBR_FALLBACK_FULL_NO_CLOUD, PBR_FALLBACK_LEAN, PBR_FALLBACK_UNLIT,
@@ -13,6 +12,7 @@ use nara_pbr_shader::{
     CompiledMaterial3d, Material3dBindingKind, Material3dResourceLayout, MaterialLayoutTier,
     PsoAlphaMode,
 };
+use nara_render_core::gpu::mesh_asset::primitive_topology;
 use nara_render_core::gpu::{
     RenderPipelineCache, WgpuRenderError, sampler_layout_entry, texture_layout_entry,
 };
@@ -52,15 +52,7 @@ impl MeshPipeline {
             double_sided: draw.double_sided,
             reflected: draw.reflected,
             indirect: false,
-            topology: Self::topology(draw.mesh.0.topology()),
-        }
-    }
-
-    pub(super) fn topology(topology: MeshTopology) -> wgpu::PrimitiveTopology {
-        match topology {
-            MeshTopology::TriangleList => wgpu::PrimitiveTopology::TriangleList,
-            MeshTopology::LineList => wgpu::PrimitiveTopology::LineList,
-            MeshTopology::PointList => wgpu::PrimitiveTopology::PointList,
+            topology: primitive_topology(draw.mesh.0.topology()),
         }
     }
 

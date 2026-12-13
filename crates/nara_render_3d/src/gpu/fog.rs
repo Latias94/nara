@@ -3,9 +3,8 @@ use nara_core::{Color, Vec3};
 
 use crate::{Fog3d, FogMode3d};
 
-use super::scene::Camera;
-
-pub(super) fn froxel_lut_layout(binding: u32) -> wgpu::BindGroupLayoutEntry {
+/// Layout entry for a read-only atmospheric scattering LUT.
+pub fn froxel_lut_layout(binding: u32) -> wgpu::BindGroupLayoutEntry {
     // The full PBR tier can use all sampled texture slots. Use a read-only storage
     // texture with explicit filtering so existing custom material layouts still fit.
     wgpu::BindGroupLayoutEntry {
@@ -20,7 +19,8 @@ pub(super) fn froxel_lut_layout(binding: u32) -> wgpu::BindGroupLayoutEntry {
     }
 }
 
-pub(super) fn empty_froxel_lut(device: &wgpu::Device) -> wgpu::TextureView {
+/// Creates the zero-scattering fallback for a view without a volume.
+pub fn empty_froxel_lut(device: &wgpu::Device) -> wgpu::TextureView {
     device
         .create_texture(&wgpu::TextureDescriptor {
             label: Some("nara_3d_empty_froxel_lut"),
@@ -39,23 +39,25 @@ pub(super) fn empty_froxel_lut(device: &wgpu::Device) -> wgpu::TextureView {
         .create_view(&Default::default())
 }
 
-pub(super) fn froxel_lut_entry(binding: u32, view: &wgpu::TextureView) -> wgpu::BindGroupEntry<'_> {
+/// Binds a scattering volume to the layout from [`froxel_lut_layout`].
+pub fn froxel_lut_entry(binding: u32, view: &wgpu::TextureView) -> wgpu::BindGroupEntry<'_> {
     wgpu::BindGroupEntry {
         binding,
         resource: wgpu::BindingResource::TextureView(view),
     }
 }
 
+/// Camera ray and analytic fog in the stock WESL uniform layout.
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
-pub(super) struct FogCamera {
+pub struct FogCamera {
     eye: [f32; 4],
     forward: [f32; 4],
     settings: ViewFog,
 }
 
 impl FogCamera {
-    pub(super) fn new(camera: Camera, settings: ViewFog) -> Self {
+    pub fn new(camera: crate::CameraGeometry3d, settings: ViewFog) -> Self {
         // Orthographic reconstruction is relative to the near plane. The fourth component
         // still distinguishes orthographic rays from perspective rays starting at the eye.
         let origin = if camera.eye.w == 0.0 {
@@ -70,14 +72,15 @@ impl FogCamera {
         }
     }
 
-    pub(super) fn origin(&self) -> Vec3 {
+    pub fn origin(&self) -> Vec3 {
         Vec3::from_slice(&self.eye)
     }
 }
 
+/// Sanitized analytic fog and exposure for the stock WESL `ViewFog` layout.
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
-pub(super) struct ViewFog {
+pub struct ViewFog {
     color_mode: [f32; 4],
     profile: [f32; 4],
     sun_color: [f32; 4],
@@ -129,7 +132,7 @@ impl ViewFog {
         }
     }
 
-    pub(super) fn relative_to(mut self, origin: Vec3) -> Self {
+    pub fn relative_to(mut self, origin: Vec3) -> Self {
         self.profile[0] -= origin.y;
         for (coordinate, offset) in self.near_center.iter_mut().zip(origin.to_array()) {
             *coordinate -= offset;

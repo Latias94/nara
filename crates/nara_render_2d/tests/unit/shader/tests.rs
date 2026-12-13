@@ -63,6 +63,19 @@ fn builtin_entry_points_survive_lowering() {
             &[(Vertex, "vs_main")],
         ),
         (
+            "GPU_PARTICLES_2D",
+            GPU_PARTICLES_2D,
+            Capabilities::empty(),
+            &[
+                (Compute, "cs_advance"),
+                (Compute, "cs_plan"),
+                (Compute, "cs_compact"),
+                (Vertex, "vs_particle"),
+                (Fragment, "fs_opaque"),
+                (Fragment, "fs_main"),
+            ],
+        ),
+        (
             "SPRITE_QUAD",
             SPRITE_QUAD,
             Capabilities::empty(),

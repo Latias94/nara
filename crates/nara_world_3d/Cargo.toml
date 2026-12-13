@@ -26,8 +26,10 @@ physics = ["dep:nara_physics3d"]
 render = ["dep:bytemuck", "dep:nara_pbr_shader", "dep:nara_render_3d", "dep:nara_render_core", "dep:nara_shader_build", "dep:wgpu"]
 
 [dev-dependencies]
+nara_vfx_3d = { workspace = true, features = ["wgpu"] }
 naga.workspace = true
-nara_shader_build.workspace = true
+nara_shader_build = { workspace = true, features = ["wesl"] }
+wesl.workspace = true
 
 [build-dependencies]
 nara_shader_build = { workspace = true, optional = true, features = ["wesl"] }
