@@ -293,7 +293,7 @@ fn post_process_asset_replacements_keep_rendering_last_good_until_the_fixed_pso_
         RenderTarget, RenderViewId, ViewLoadOp, ViewMapping2d, ViewportRect,
         build_image_render_frame_packet,
         gpu::{
-            CustomPostProcess, GpuContext, PostProcessStage, RenderInput, Renderer, readback_rgba8,
+            CustomPostProcess, PostProcessStage, RenderInput, Renderer, readback_rgba8,
             write_rgba8_png,
         },
         material::MaterialParameters,
@@ -359,9 +359,7 @@ fn post_process_asset_replacements_keep_rendering_last_good_until_the_fixed_pso_
     let packet = build_image_render_frame_packet(runtime.generation().into(), 1, &views, image)
         .unwrap()
         .unwrap();
-    let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle_from_env();
-    descriptor.backends = wgpu::Backends::VULKAN;
-    let gpu = GpuContext::request(wgpu::Instance::new(descriptor), None).unwrap();
+    let gpu = crate::gpu::shared_gpu(Some(wgpu::Backends::VULKAN));
     assert_eq!(gpu.adapter().get_info().backend, wgpu::Backend::Vulkan);
     let mut renderer = Renderer::new(gpu);
     let draw = |renderer: &mut Renderer, runtime: &RuntimeInstance| {

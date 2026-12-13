@@ -77,36 +77,32 @@ mod native {
         Color, Extent2d, ExtractedView, ExtractedViews, RenderFrameBuilder, RenderFrameTarget,
         RenderImage2d, RenderImagePacket, ViewLoadOp, ViewMapping2d, ViewportRect,
         gpu::{
-            GpuDeviceErrors, RenderInput, RenderPass, RenderPassContext, RenderReport,
-            RenderViewPass, Renderer, ViewGraph,
+            RenderInput, RenderPass, RenderPassContext, RenderReport, RenderViewPass, Renderer,
+            ViewGraph,
         },
     };
     use nara_ecs::World;
     use std::{cell::Cell, rc::Rc};
 
+    use crate::prepare_tests::gpu::wait_for_submission;
+
     const PROFILED_PASS: PassId = PassId("test.profiled_view");
 
-    struct TestDeviceErrors;
-
-    impl GpuDeviceErrors for TestDeviceErrors {
-        fn observe_error(&self, _cursor: &mut u64) -> Option<String> {
-            None
-        }
-
-        fn on_device_lost(&self, _observer: &Arc<dyn Fn() + Send + Sync>) {}
-    }
-
     fn gpu(features: wgpu::Features) -> GpuContext {
-        let instance =
-            wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
-        let adapter = pollster::block_on(instance.request_adapter(&Default::default())).unwrap();
-        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-            required_features: features,
-            ..Default::default()
-        }))
-        .unwrap();
-        assert_eq!(device.features(), features);
-        GpuContext::from_shared(instance, adapter, device, queue, Arc::new(TestDeviceErrors))
+        use crate::prepare_tests::{
+            gpu::{instance_descriptor, request_shared_gpu},
+            gpu_fixtures::no_bc_gpu,
+        };
+
+        let gpu = if features.is_empty() {
+            no_bc_gpu()
+        } else {
+            request_shared_gpu(instance_descriptor(None), Some(features))
+                .unwrap()
+                .context()
+        };
+        assert_eq!(gpu.device().features(), features);
+        gpu
     }
 
     fn image() -> RenderImagePacket {
@@ -118,16 +114,8 @@ mod native {
     }
 
     fn wait(renderer: &mut Renderer, report: &RenderReport) {
-        renderer
-            .context()
-            .device()
-            .poll(wgpu::PollType::Wait {
-                submission_index: Some(report.submission.clone()),
-                timeout: Some(Duration::from_secs(5)),
-            })
-            .unwrap();
+        wait_for_submission(renderer.context(), &report.ticket, Duration::from_secs(5));
         renderer.poll_gpu().unwrap();
-        assert_eq!(report.ticket.status(), GpuWorkStatus::Complete);
     }
 
     struct TimedView {
@@ -453,26 +441,23 @@ mod native {
             let mut encoder = context.device().create_command_encoder(&Default::default());
             recording.buffer(&mut encoder);
             pool.resolve(&recording, &mut encoder);
-            let (submission, index) = context
+            let (submission, _) = context
                 .submit_owned(&owner, [encoder.finish()], Vec::new())
                 .unwrap();
             pool.submit(recording, &context, &owner, &submission);
-            submissions.push((submission.ticket(), index));
+            submissions.push(submission);
         }
         assert!(pool.begin(epoch).is_none());
         drop(owner);
-        context
-            .device()
-            .poll(wgpu::PollType::Wait {
-                submission_index: Some(submissions.last().unwrap().1.clone()),
-                timeout: Some(Duration::from_secs(5)),
-            })
-            .unwrap();
-        context.poll().unwrap();
+        wait_for_submission(
+            &context,
+            submissions.last().unwrap(),
+            Duration::from_secs(5),
+        );
         pool.collect(epoch);
-        for (ticket, _) in submissions {
+        for submission in submissions {
             assert_eq!(
-                pool.for_submission(ticket).unwrap(),
+                pool.for_submission(submission.ticket()).unwrap(),
                 &[0; GPU_COUNTER_COUNT]
             );
         }

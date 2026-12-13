@@ -6,16 +6,17 @@ const TEST_TIMEOUT: Duration = Duration::from_secs(5);
 fn wait_for_frame(
     mut poll: impl FnMut() -> io::Result<Option<DevChannelFrame>>,
 ) -> DevChannelFrame {
-    let start = Instant::now();
+    let deadline = Instant::now() + TEST_TIMEOUT;
     loop {
         if let Some(frame) = poll().unwrap() {
             return frame;
         }
         assert!(
-            start.elapsed() < TEST_TIMEOUT,
+            Instant::now() < deadline,
             "no development channel frame arrived"
         );
-        thread::sleep(POLL_INTERVAL);
+        // The multiplexed endpoint exposes a nonblocking poll across its three lanes.
+        thread::park_timeout(Duration::from_millis(1));
     }
 }
 
@@ -171,19 +172,18 @@ fn control_telemetry_and_plugin_requests_share_one_connection() {
 
     let sender = game_sender.clone();
     drop(host);
-    let start = Instant::now();
-    loop {
-        match client.try_recv() {
-            Err(error) if error.kind() == io::ErrorKind::BrokenPipe => break,
-            Ok(None) => {}
-            result => panic!("unexpected frame after host closed: {result:?}"),
-        }
-        assert!(
-            start.elapsed() < TEST_TIMEOUT,
-            "client did not detect disconnect"
-        );
-        thread::sleep(POLL_INTERVAL);
-    }
+    // The reader drops the lane senders after it publishes the socket error.
+    assert!(matches!(
+        client
+            .incoming
+            .get(Lane::Control)
+            .recv_timeout(TEST_TIMEOUT),
+        Err(mpsc::RecvTimeoutError::Disconnected)
+    ));
+    assert_eq!(
+        client.try_recv().unwrap_err().kind(),
+        io::ErrorKind::BrokenPipe
+    );
     drop(client);
     assert_eq!(
         sender
@@ -214,15 +214,12 @@ fn endpoints_reject_invalid_bootstraps_and_frame_lengths() {
         write
             .write_all(format!("{}{line_ending}", "aB".repeat(TOKEN_BYTES)).as_bytes())
             .unwrap();
-        let worker = thread::spawn(move || read_token(&mut read));
-        let deadline = Instant::now() + TEST_TIMEOUT;
-        while !worker.is_finished() && Instant::now() < deadline {
-            thread::sleep(POLL_INTERVAL);
-        }
-        let finished_with_open_pipe = worker.is_finished();
+        let (notify, finished) = mpsc::channel();
+        let worker = thread::spawn(move || notify.send(read_token(&mut read)).unwrap());
+        let read_with_open_pipe = finished.recv_timeout(TEST_TIMEOUT);
         drop(write);
-        assert_eq!(worker.join().unwrap().unwrap(), [0xab; TOKEN_BYTES]);
-        assert!(finished_with_open_pipe);
+        worker.join().unwrap();
+        assert_eq!(read_with_open_pipe.unwrap().unwrap(), [0xab; TOKEN_BYTES]);
     }
 
     let mut frame =

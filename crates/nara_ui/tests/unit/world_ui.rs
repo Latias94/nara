@@ -201,6 +201,20 @@ fn document_mount_requeues_after_its_staged_image_is_prefetched() {
             })
         }
 
+        fn probe_resident(
+            &self,
+            reference: AssetProductRef,
+            _: Option<NpakEntryKind>,
+        ) -> Result<(), AssetLoadError> {
+            if reference == AssetProductRef::primary(self.document)
+                || (reference == AssetProductRef::primary(self.image)
+                    && self.resident.load(Ordering::Relaxed))
+            {
+                return Ok(());
+            }
+            Err(AssetLoadError::NotResident { reference })
+        }
+
         fn request<'a>(
             &'a self,
             reference: AssetProductRef,

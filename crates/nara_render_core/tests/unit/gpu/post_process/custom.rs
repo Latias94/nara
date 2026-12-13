@@ -69,7 +69,7 @@ fn failed_plans_age_without_recording_and_have_a_hard_capacity() {
     };
     use nara_core::{Color, Mat4};
 
-    let gpu = crate::gpu::OffscreenRunner::request_gpu(Some(wgpu::Backends::VULKAN), None).unwrap();
+    let gpu = crate::prepare_tests::gpu::shared_gpu(Some(wgpu::Backends::VULKAN));
     let mut pass = MaterialPass::custom(PostProcessStage::AfterView);
     let mut world = World::new();
     let shader = nara_asset::allocate_anonymous_handle().unwrap();

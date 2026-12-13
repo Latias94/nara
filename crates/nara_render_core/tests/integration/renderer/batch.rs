@@ -360,8 +360,7 @@ fn one_submission_samples_an_earlier_image_and_reuses_transient_slots() {
     assert!(consumer.ticket().serial > recorded.producer().unwrap().ticket().serial);
     drop(recorded);
     drop(cold);
-    wait(device, None);
-    context.poll().unwrap();
+    crate::gpu::wait_for_submission(&context, &consumer, Duration::from_secs(10));
     assert_eq!(
         consumer.status(),
         nara_render_core::gpu::GpuWorkStatus::Complete

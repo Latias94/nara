@@ -58,7 +58,10 @@ fn catalogue_scans_and_watch_remount_errors_allow_runtime_loads_to_progress() {
         NpakEntryKind,
     };
 
-    struct Bytes(Arc<AtomicUsize>);
+    struct Bytes {
+        reads: Arc<AtomicUsize>,
+        test_thread: std::thread::Thread,
+    }
 
     impl AssetLoader for Bytes {
         type Asset = Vec<u8>;
@@ -70,9 +73,11 @@ fn catalogue_scans_and_watch_remount_errors_allow_runtime_loads_to_progress() {
 
         fn load(&self, bytes: &[u8], _: &mut AssetLoadContext<'_>) -> Result<Vec<u8>, Self::Error> {
             if bytes == b"in flight" {
-                self.0.fetch_add(1, Ordering::Relaxed);
+                self.reads.fetch_add(1, Ordering::Relaxed);
             }
-            Ok(bytes.to_vec())
+            let decoded = bytes.to_vec();
+            self.test_thread.unpark();
+            Ok(decoded)
         }
     }
 
@@ -110,8 +115,11 @@ fn catalogue_scans_and_watch_remount_errors_allow_runtime_loads_to_progress() {
     let mut app = App::new();
     app.add_plugin(AssetPlugin).unwrap();
     app.set_asset_source(source.clone()).unwrap();
-    app.register_asset_loader(Bytes(Arc::clone(&reads)))
-        .unwrap();
+    app.register_asset_loader(Bytes {
+        reads: Arc::clone(&reads),
+        test_thread: std::thread::current(),
+    })
+    .unwrap();
     app.add_plugin(ProjectImportWatchPlugin).unwrap();
     let request = |app: &mut App, id| {
         app.world_mut()
@@ -152,7 +160,8 @@ fn catalogue_scans_and_watch_remount_errors_allow_runtime_loads_to_progress() {
             Instant::now() < deadline,
             "override loads waited on the catalogue scan"
         );
-        std::thread::sleep(Duration::from_millis(1));
+        // The loader wakes this thread. Publication still needs an app update after it returns.
+        std::thread::park_timeout(Duration::from_millis(1));
     }
     assert_eq!(reads.load(Ordering::Relaxed), 1);
 
@@ -174,7 +183,7 @@ fn catalogue_scans_and_watch_remount_errors_allow_runtime_loads_to_progress() {
             Instant::now() < deadline,
             "the watch remount error blocked an available load"
         );
-        std::thread::sleep(Duration::from_millis(1));
+        std::thread::park_timeout(Duration::from_millis(1));
     }
 }
 
@@ -196,6 +205,7 @@ fn an_in_flight_reload_publishes_during_continuous_unrelated_notifications() {
     struct Blocking {
         started: mpsc::Sender<()>,
         release: Mutex<mpsc::Receiver<()>>,
+        test_thread: thread::Thread,
     }
     impl AssetLoader for Blocking {
         type Asset = Vec<u8>;
@@ -213,6 +223,7 @@ fn an_in_flight_reload_publishes_during_continuous_unrelated_notifications() {
                     .unwrap()
                     .recv_timeout(Duration::from_secs(5))
                     .map_err(io::Error::other)?;
+                self.test_thread.unpark();
             }
             Ok(bytes.to_vec())
         }
@@ -244,16 +255,22 @@ fn an_in_flight_reload_publishes_during_continuous_unrelated_notifications() {
     app.register_asset_loader(Blocking {
         started,
         release: Mutex::new(release),
+        test_thread: thread::current(),
     })
     .unwrap();
     app.add_plugin(ProjectImportWatchPlugin).unwrap();
     let handle = load_asset_sync::<Vec<u8>>(app.world_mut().unwrap(), owner).unwrap();
     fs::write(assets.join("owner.bin"), b"new").unwrap();
     let deadline = Instant::now() + Duration::from_secs(5);
-    while pending.try_recv().is_err() {
+    loop {
         app.update_with_delta(Duration::ZERO).unwrap();
-        assert!(Instant::now() < deadline, "reload worker did not start");
-        thread::sleep(Duration::from_millis(1));
+        match pending.recv_timeout(Duration::from_millis(1)) {
+            Ok(()) => break,
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                assert!(Instant::now() < deadline, "reload worker did not start");
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => panic!("reload worker disconnected"),
+        }
     }
 
     let noise = |app: &App, age: Duration| {
@@ -297,7 +314,7 @@ fn an_in_flight_reload_publishes_during_continuous_unrelated_notifications() {
             pending.try_recv().is_err(),
             "unrelated events restarted the owner worker"
         );
-        thread::sleep(Duration::from_millis(1));
+        thread::park_timeout(Duration::from_millis(1));
     }
     assert!(pending.try_recv().is_err());
 }

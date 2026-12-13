@@ -11,4 +11,11 @@ mod runtime;
 mod shader_post_process;
 #[cfg(feature = "shader-wesl")]
 mod shader_wesl;
+#[cfg(feature = "runtime")]
 mod viewport_review;
+#[cfg(all(feature = "wgpu", not(target_family = "wasm")))]
+use nara_render_core as render_core;
+
+#[cfg(all(feature = "wgpu", not(target_family = "wasm")))]
+#[path = "../support/gpu.rs"]
+mod gpu;

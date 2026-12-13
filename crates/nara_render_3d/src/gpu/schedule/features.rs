@@ -249,10 +249,7 @@ impl SharedPlan {
                     SCENE_COLOR_OPAQUE | TRANSPARENT | SHADING_NORMALS | REFLECTANCE
                 ))
             || key == crate::AtmosphereLut::TEXTURE
-                && matches!(
-                    step,
-                    TRANSPARENT | AFTER_TRANSPARENT | SHADING_NORMALS | REFLECTANCE
-                )
+                && matches!(step, TRANSPARENT | AFTER_TRANSPARENT | SHADING_NORMALS)
     }
 }
 

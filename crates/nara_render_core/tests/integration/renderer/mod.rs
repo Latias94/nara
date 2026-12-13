@@ -100,13 +100,7 @@ fn fallback_viewport_clear_preserves_pixels_from_an_earlier_view() {
 }
 
 fn gpu() -> Renderer {
-    Renderer::new(
-        GpuContext::request(
-            wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env()),
-            None,
-        )
-        .unwrap(),
-    )
+    Renderer::new(crate::gpu::shared_gpu(None))
 }
 
 #[cfg(feature = "debug-draw")]
@@ -186,7 +180,7 @@ fn native_gpu_timing_carries_the_completed_frame_identity() {
     }
     let (_, input, _) = frame(false);
     let (_, report) = renderer.render_to_image(&World::new(), &input).unwrap();
-    wait(renderer.context().device(), Some(report.submission));
+    crate::gpu::wait_for_submission(renderer.context(), &report.ticket, Duration::from_secs(5));
     renderer.poll_gpu().unwrap();
     let timing = renderer.latest_gpu_timing().unwrap();
     assert_eq!(timing.source, input.packet().source_generation());
@@ -205,7 +199,7 @@ fn diagnostics_report_compiled_passes_and_supported_timestamp_samples() {
     diagnostics.set_enabled(true);
     world.insert_resource(diagnostics);
     let (_, report) = renderer.render_to_image(&world, &input).unwrap();
-    wait(renderer.context().device(), Some(report.submission.clone()));
+    crate::gpu::wait_for_submission(renderer.context(), &report.ticket, Duration::from_secs(5));
     renderer.poll_gpu().unwrap();
 
     let mut diagnostics = world.resource_mut::<nara_render_core::gpu::RenderDiagnostics>();
@@ -466,7 +460,7 @@ fn direct_and_leased_targets_share_canvas_alpha_and_editor_overlay() {
 #[test]
 #[ignore = "requires a native WGPU adapter"]
 fn output_waits_for_both_queue_and_import_owner_then_reuses_texture() {
-    let mut renderer = gpu();
+    let mut renderer = Renderer::new(crate::gpu::isolated_gpu(None, Default::default()));
     let context = renderer.context().clone();
     let (_, input, extent) = frame(false);
     let (early, early_report) = renderer.render_to_image(&World::new(), &input).unwrap();
@@ -533,7 +527,7 @@ impl RenderPass for UploadTrackingOverlay {
 #[test]
 #[ignore = "requires a native WGPU adapter"]
 fn editor_overlay_reuses_uploaded_buffers_and_clears_caches_on_device_loss() {
-    let mut renderer = gpu();
+    let mut renderer = Renderer::new(crate::gpu::isolated_gpu(None, Default::default()));
     let context = renderer.context().clone();
     let (_, input, _) = frame(false);
     let clears = Arc::new(AtomicUsize::new(0));
@@ -1005,7 +999,7 @@ fn a_rejected_late_overlay_aborts_once_and_discards_view_attachments() {
     let (_, input, _) = frame(false);
     let mut world = World::new();
     let first = renderer.render_to_image(&world, &input).unwrap();
-    wait(renderer.context().device(), Some(first.1.submission));
+    crate::gpu::wait_for_submission(renderer.context(), &first.1.ticket, Duration::from_secs(5));
     drop(first.0);
     let lifecycle = Rc::new(Lifecycle::default());
     lifecycle.reject.set(true);
@@ -1027,7 +1021,7 @@ fn a_rejected_late_overlay_aborts_once_and_discards_view_attachments() {
     assert_eq!(retry.work.created_texture_calls, 2);
     assert_eq!((lifecycle.begins.get(), lifecycle.aborts.get()), (2, 1));
     drop(output);
-    wait(renderer.context().device(), Some(retry.submission));
+    crate::gpu::wait_for_submission(renderer.context(), &retry.ticket, Duration::from_secs(5));
     let (_, warm) = renderer.render_to_image(&world, &input).unwrap();
     assert_eq!(warm.work.created_texture_calls, 0);
 }

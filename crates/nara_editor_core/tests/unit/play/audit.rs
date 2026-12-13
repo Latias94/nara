@@ -12,11 +12,10 @@ fn launch_ready() -> (PlayModeSession, std::path::PathBuf) {
 }
 
 fn wait_for_marker(path: &Path, name: &str) {
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while !path.with_file_name(name).is_file() {
-        assert!(Instant::now() < deadline, "missing helper marker {name}");
-        thread::sleep(Duration::from_millis(5));
-    }
+    let marker = path.with_file_name(name);
+    poll_until(&format!("missing helper marker {name}"), || {
+        marker.is_file().then_some(())
+    });
 }
 
 fn variant(sample: &LiveFieldSample, path: &str, value: f64) -> LiveFieldSample {
@@ -224,22 +223,11 @@ fn stop_and_poll_classify_late_shutdown_ack_disconnect_and_crash_consistently() 
         vec![],
     ))
     .unwrap();
-    let deadline = Instant::now() + Duration::from_secs(5);
-    loop {
-        match play.poll_channel_frames(|_| {}) {
-            Err(PlayError::ChannelDisconnected) => break,
-            Ok(()) => {}
-            result => panic!("unexpected disconnect result {result:?}"),
-        }
-        assert!(Instant::now() < deadline);
-        thread::sleep(Duration::from_millis(5));
-    }
+    wait_for_disconnect(&mut play);
     fs::write(path.with_file_name(ALLOW_EXIT), []).unwrap();
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while !play.process.leader_exited().unwrap() {
-        assert!(Instant::now() < deadline);
-        thread::sleep(Duration::from_millis(5));
-    }
+    poll_until("the leader did not exit", || {
+        play.process.leader_exited().unwrap().then_some(())
+    });
     assert!(play.stop(|_| {}).unwrap().success());
     assert!(play.post_play_review().unwrap().ended_unexpectedly);
 }
@@ -394,26 +382,8 @@ fn collect_reply(
     play: &mut PlayModeSession,
     ticket: LiveRequestTicket,
 ) -> Result<LiveReply, LiveRequestError> {
-    let deadline = Instant::now() + Duration::from_secs(5);
-    loop {
+    poll_until("the game did not complete the live request", || {
         play.poll(|_| {}).unwrap();
-        if let Some(reply) = play.take_live_reply(ticket) {
-            return reply;
-        }
-        assert!(Instant::now() < deadline);
-        thread::sleep(Duration::from_millis(5));
-    }
-}
-
-fn poll_exit(play: &mut PlayModeSession) -> ExitStatus {
-    let deadline = Instant::now() + Duration::from_secs(5);
-    loop {
-        match play.poll(|_| {}) {
-            Ok(PlayState::Exited(status)) => return status,
-            Ok(_) | Err(PlayError::ChannelDisconnected) => {}
-            result => panic!("unexpected exit result {result:?}"),
-        }
-        assert!(Instant::now() < deadline);
-        thread::sleep(Duration::from_millis(5));
-    }
+        play.take_live_reply(ticket)
+    })
 }

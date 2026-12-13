@@ -10,11 +10,7 @@ use crate::{
 #[test]
 #[ignore = "requires a native WGPU adapter"]
 fn view_3d_metadata_is_isolated_by_view_and_cleared_between_submissions() {
-    let gpu = GpuContext::request(
-        wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env()),
-        None,
-    )
-    .unwrap();
+    let gpu = crate::prepare_tests::gpu::shared_gpu(None);
     let extent = Extent2d::new(4, 4).unwrap();
     let viewport = ViewportRect::from_extent(extent).unwrap();
     let image = RenderImage2d::allocate_handle().unwrap();

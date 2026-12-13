@@ -2,9 +2,10 @@ use std::{
     env,
     ffi::OsString,
     fs,
-    io::{self, Write as _},
+    io::{self, BufRead as _, BufReader, Write as _},
     path::Path,
     process::{Command, Stdio},
+    sync::mpsc,
     thread,
     time::{Duration, Instant},
 };
@@ -16,7 +17,7 @@ use nara_cook::process::capture_stdout_with_timeout;
 use super::*;
 
 const TEST_TIMEOUT: Duration = Duration::from_secs(10);
-const POLL_INTERVAL: Duration = Duration::from_millis(10);
+const POLL_INTERVAL: Duration = Duration::from_millis(1);
 const MODE_FILE: &str = "play-mode";
 const READY_FILE: &str = "descendant-ready";
 const EXIT_FILE: &str = "exit-now";
@@ -80,13 +81,10 @@ fn controlled_launch_preserves_child_startup_errors_when_stdin_closes() {
     .unwrap();
     let mut output = Vec::new();
     let deadline = Instant::now() + TEST_TIMEOUT;
-    let status = loop {
-        if let Some(status) = process.poll(|line| output.push(line)).unwrap() {
-            break status;
-        }
-        assert!(Instant::now() < deadline);
-        thread::sleep(POLL_INTERVAL);
-    };
+    let status = process
+        .wait_interruptible(|| Instant::now() >= deadline, |line| output.push(line))
+        .unwrap();
+    assert!(Instant::now() < deadline, "startup helper did not exit");
     assert_eq!(status.code(), Some(42));
     assert_eq!(
         process.channel_state(),
@@ -217,11 +215,7 @@ fn dropping_the_owner_terminates_the_contained_tree() {
     );
     #[cfg(windows)]
     project.0.close().unwrap();
-    let deadline = Instant::now() + TEST_TIMEOUT;
-    while descendant.active() {
-        assert!(Instant::now() < deadline, "drop left an active process");
-        thread::sleep(POLL_INTERVAL);
-    }
+    assert!(descendant.wait_for_exit(), "drop left an active process");
     #[cfg(unix)]
     assert_reaped(leader);
 }
@@ -280,19 +274,32 @@ fn tree_helper() {
             .open("snapshot-lock")
             .unwrap()
     };
-    let descendant = Command::new(env::current_exe().unwrap())
+    // This private readiness pipe does not inherit either of Play's output pipes.
+    let mut descendant = Command::new(env::current_exe().unwrap())
         .args(helper_arguments("descendant_helper"))
         .stdin(Stdio::null())
-        .stdout(Stdio::null())
+        .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
         .unwrap();
-    let deadline = Instant::now() + TEST_TIMEOUT;
-    let expected = descendant.id().to_string();
-    while !fs::read_to_string(READY_FILE).is_ok_and(|ready| ready == expected) {
-        assert!(Instant::now() < deadline, "descendant did not start");
-        thread::sleep(POLL_INTERVAL);
-    }
+    let stdout = descendant.stdout.take().unwrap();
+    let (ready, started) = mpsc::channel();
+    let reader = thread::spawn(move || {
+        let result = BufReader::new(stdout).lines().find(|line| {
+            line.as_ref()
+                .map_or(true, |line| line.starts_with("descendant ready "))
+        });
+        let _ = ready.send(result);
+    });
+    assert_eq!(
+        started
+            .recv_timeout(TEST_TIMEOUT)
+            .expect("descendant did not start")
+            .unwrap()
+            .unwrap(),
+        format!("descendant ready {}", descendant.id())
+    );
+    reader.join().unwrap();
     let mut stderr = io::stderr().lock();
     write!(stderr, "project mode: {mode}\r\nfinal tail").unwrap();
     stderr.flush().unwrap();
@@ -308,9 +315,9 @@ fn tree_helper() {
         .unwrap();
         stderr.flush().unwrap();
         let _ = io::stdout().write_all(&[b'x'; 16 * 1024]);
-        thread::sleep(Duration::from_secs(30));
+        hold_for_supervisor();
     } else if mode == "hold" {
-        thread::sleep(Duration::from_secs(30));
+        hold_for_supervisor();
     } else {
         let deadline = Instant::now() + TEST_TIMEOUT;
         while !Path::new(EXIT_FILE).is_file() {
@@ -318,7 +325,7 @@ fn tree_helper() {
                 Instant::now() < deadline,
                 "parent did not request natural exit"
             );
-            thread::sleep(POLL_INTERVAL);
+            thread::park_timeout(POLL_INTERVAL);
         }
     }
 }
@@ -344,6 +351,14 @@ fn descendant_helper() {
         );
     }
     fs::write(READY_FILE, std::process::id().to_string()).unwrap();
+    // Libtest can leave the test name on stdout without a newline.
+    println!("\ndescendant ready {}", std::process::id());
+    io::stdout().flush().unwrap();
+    hold_for_supervisor();
+}
+
+fn hold_for_supervisor() {
+    // Simulate a child that stays alive until the supervisor terminates it.
     thread::sleep(Duration::from_secs(30));
 }
 
@@ -374,7 +389,7 @@ fn observe_tree(process: &mut PlayProcess) -> ((u32, u32), Vec<OutputLine>) {
             status.is_none() && Instant::now() < deadline,
             "tree helper did not start: {output:?}"
         );
-        thread::sleep(POLL_INTERVAL);
+        thread::park_timeout(POLL_INTERVAL);
     }
 }
 
@@ -405,6 +420,14 @@ impl ProcessProbe {
         assert!(result == WAIT_OBJECT_0 || result == WAIT_TIMEOUT);
         result == WAIT_TIMEOUT
     }
+
+    fn wait_for_exit(&self) -> bool {
+        let millis = u32::try_from(TEST_TIMEOUT.as_millis()).unwrap();
+        // SAFETY: The probe owns a valid synchronization handle.
+        let result = unsafe { WaitForSingleObject(self.0.as_raw_handle(), millis) };
+        assert!(result == WAIT_OBJECT_0 || result == WAIT_TIMEOUT);
+        result == WAIT_OBJECT_0
+    }
 }
 
 #[cfg(unix)]
@@ -414,6 +437,17 @@ struct ProcessProbe(u32);
 impl ProcessProbe {
     fn open(pid: u32) -> Self {
         Self(pid)
+    }
+
+    fn wait_for_exit(&self) -> bool {
+        let deadline = Instant::now() + TEST_TIMEOUT;
+        while self.active() {
+            if Instant::now() >= deadline {
+                return false;
+            }
+            thread::park_timeout(POLL_INTERVAL);
+        }
+        true
     }
 
     #[cfg(target_os = "linux")]

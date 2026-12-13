@@ -1,40 +1,95 @@
-# Limit concurrent GPU / Vulkan / pixel test processes so 24-core machines do not
-# spawn dozens of simultaneous wgpu/Vulkan devices and overwhelm driver runlists
-# or GPU memory. Pure CPU unit tests continue running at full concurrency.
-
+# Limit concurrent access to scarce resources while leaving CPU tests at full concurrency.
 [test-groups.gpu]
 max-threads = 2
 
+[test-groups.gpu-sw]
+max-threads = 1
+
+[test-groups.desktop]
+max-threads = 1
+
+[test-groups.heavy-compile]
+max-threads = 1
+
 [profile.default]
-# Terminate hung GPU/IPC/async tests instead of stalling local or CI runs indefinitely.
 slow-timeout = { period = "60s", terminate-after = 4 }
 
+# Serialize GPU-heavy workspace binaries without throttling CPU-only tests.
 [[profile.default.overrides]]
-filter = """
-  (package(nara_render_3d) & ((kind(test) & binary(=integration)) | test(/gpu::/)))
-  | (package(nara_vfx_3d) & ((kind(test) & binary(=integration)) | test(/^gpu::/)))
-  | (package(nara_world_3d) & (
-      (kind(test) & binary(=integration))
-      | test(/gpu/)
-      | test(=trees::wind_render_tests::procedural_tree_sway_and_cascade_shadow_survive_large_world_coordinates)))
-  | (package(nara_render_core) & (
-      (binary(=integration) & test(/^(renderer|compute_graph|offscreen_runner|shader_post_process)::/))
-      | test(/gpu::/)
-      | test(=material::material3d::tests::coverage_clamps_finite_values_and_replaces_non_finite_values)))
-  | (package(nara_render_2d) & (
-      (binary(=integration) & test(/^(multimesh_and_canvas_group|normal_map_lighting|skeleton2d_and_gpu_particles|sprite_render)::/))
-      | test(/gpu::/)
-      | test(=material::shader_import::tests::authored_post_process_hot_reloads_in_the_stock_chain_and_reuses_gpu_resources)))
-  | (package(nara_post_process_3d) & binary(=temporal_post_process))
-  | (package(nara_ui) & (test(/overlay::/) | test(=mounted_asset::tests::one_bundle_revision_remains_pending_until_all_image_strips_are_ready)))
-  | (package(nara_editor_gizmo) & test(/native_tests/))
-  | (package(nara) & (
-      (binary(=integration) & test(/^(scene_physics|ordered_hierarchy|camera_post_process)::/))
-      | (binary(=integration) & (
-          test(=builtin_schema_round_trip::cooked_unbounded_lod_draws_the_cooked_mesh_in_a_far_view)
-          | test(=builtin_schema_round_trip::presented_lod_drives_native_world_ui_depth_clicks_and_rtt_picks)))
-      | test(/gpu/)))
-  | (package(nara_shot) & test(/^smoke::/))
-  | test(/pixel/)
-"""
+filter = '''
+  (binary_id(/^nara_render_(2d|3d|core)$/) & test(/^gpu::/))
+  | (binary_id(=nara_render_core::integration) & test(/^(compute_graph|offscreen_runner|renderer|shader_post_process)::/))
+  | binary_id(=nara_render_core::history_capacity)
+  | (binary_id(=nara_render_2d::integration) & test(/^(multimesh_and_canvas_group|normal_map_lighting|skeleton2d_and_gpu_particles)::/))
+  | (binary_id(=nara_render_2d) & test(=material::shader_import::tests::authored_post_process_hot_reloads_in_the_stock_chain_and_reuses_gpu_resources))
+  | (binary_id(=nara_render_3d::integration) & test(/^(area_cookie|atmospheric_sky|dynamic_reflection_probe|extension_render_tests|gtao_render_tests|lightmap_sh|low_light_exposure|material_coverage|material_shader_hot_reload|motion_vectors|outline_render_tests|pbr_tier2|presented_meshes|procedural_geometry|shading_render_tests|transmissive_shadows)::/))
+  | (binary_id(=nara_vfx_3d) & test(/^gpu::/))
+  | binary_id(=nara_vfx_3d::integration)
+  | (binary_id(=nara_world_3d) & test(/^(terrain::feature::gpu_tests|trees::wind_render_tests)::/))
+  | (binary_id(=nara_world_3d::integration) & test(/^(foliage_trees|interactors|ocean_volumetrics|render_gpu|shared_shader_math|terrain_textures|volumetric_coupling|volumetric_fog|water_lighting|water_ocean_10c)::/))
+  | binary_id(=nara_post_process_3d::temporal_post_process)
+  | (binary_id(=nara_ui) & test(/^(mounted_asset::tests::one_bundle_revision_remains_pending_until_all_image_strips_are_ready$|overlay::(resources::tests::texture_transaction_|tests::(begin_frame_evicts_|multiview::|scaled_backdrop_admission_|screen_overlay_submits_|shrunk_view_count_)))/))
+  | (binary_id(=nara_editor_gizmo) & test(/^(overlay3d::)?native_tests::/))
+  | (binary_id(=nara_shot::bin/nara-shot) & test(/^smoke::/))
+  | (binary_id(=nara::integration) & test(/^(camera_post_process::|ordered_hierarchy::|scene_physics::gpu::|builtin_schema_round_trip::(cooked_unbounded_lod_draws_the_cooked_mesh_in_a_far_view|presented_lod_drives_native_world_ui_depth_clicks_and_rtt_picks)$)/))
+'''
 test-group = "gpu"
+
+[[profile.default.overrides]]
+filter = '''
+  (binary_id(=nara_window) & test(/^winit::(window_mode::)?native_tests::/))
+  | (binary_id(=nara_ui) & test(=overlay::tests::set_ime_honors_synthetic_window_focus_when_native_window_is_unfocused))
+'''
+test-group = "desktop"
+
+# Keep the fast profile's exclusion in sync with the nested Cargo tests here.
+[[profile.default.overrides]]
+filter = '''
+  (binary_id(=nara_cli::integration) & test(/^(workflow_cli::(dev_runs_with_source_features_and_force_export_bypasses_a_warm_cache|locked_export_requires_a_lockfile_and_only_unlocked_creates_it|web_export_rejects_missing_startup_before_publishing)|replay_cli::(trusted_fixture_verifies_and_reports_a_live_tick_three_divergence|trusted_wasm_replay_steps_both_physics_dimensions_and_compares_on_the_host))$/))
+  | (binary_id(=nara_cook::integration) & test(=baozi_delivery::extended::export_loads_advanced_gltf_products_outside_the_project))
+  | (binary_id(=nara_project::integration) & test(/^generated_play::/))
+'''
+test-group = "heavy-compile"
+slow-timeout = { period = "120s", terminate-after = 5 }
+
+[profile.fast]
+inherits = "default"
+slow-timeout = { period = "20s", terminate-after = 4 }
+default-filter = '''
+  not (
+    (binary_id(=nara_cli::integration) & test(/^(workflow_cli::(dev_runs_with_source_features_and_force_export_bypasses_a_warm_cache|locked_export_requires_a_lockfile_and_only_unlocked_creates_it|web_export_rejects_missing_startup_before_publishing)|replay_cli::(trusted_fixture_verifies_and_reports_a_live_tick_three_divergence|trusted_wasm_replay_steps_both_physics_dimensions_and_compares_on_the_host))$/))
+    | (binary_id(=nara_cook::integration) & test(=baozi_delivery::extended::export_loads_advanced_gltf_products_outside_the_project))
+    | (binary_id(=nara_project::integration) & test(/^generated_play::/))
+  )
+'''
+
+[profile.ci]
+inherits = "default"
+fail-fast = false
+status-level = "pass"
+final-status-level = "slow"
+slow-timeout = { period = "90s", terminate-after = 4 }
+
+[profile.ci-sw-gpu]
+inherits = "ci"
+
+# Use the same GPU selection as the default profile, serialized for software Vulkan.
+[[profile.ci-sw-gpu.overrides]]
+filter = '''
+  (binary_id(/^nara_render_(2d|3d|core)$/) & test(/^gpu::/))
+  | (binary_id(=nara_render_core::integration) & test(/^(compute_graph|offscreen_runner|renderer|shader_post_process)::/))
+  | binary_id(=nara_render_core::history_capacity)
+  | (binary_id(=nara_render_2d::integration) & test(/^(multimesh_and_canvas_group|normal_map_lighting|skeleton2d_and_gpu_particles)::/))
+  | (binary_id(=nara_render_2d) & test(=material::shader_import::tests::authored_post_process_hot_reloads_in_the_stock_chain_and_reuses_gpu_resources))
+  | (binary_id(=nara_render_3d::integration) & test(/^(area_cookie|atmospheric_sky|dynamic_reflection_probe|extension_render_tests|gtao_render_tests|lightmap_sh|low_light_exposure|material_coverage|material_shader_hot_reload|motion_vectors|outline_render_tests|pbr_tier2|presented_meshes|procedural_geometry|shading_render_tests|transmissive_shadows)::/))
+  | (binary_id(=nara_vfx_3d) & test(/^gpu::/))
+  | binary_id(=nara_vfx_3d::integration)
+  | (binary_id(=nara_world_3d) & test(/^(terrain::feature::gpu_tests|trees::wind_render_tests)::/))
+  | (binary_id(=nara_world_3d::integration) & test(/^(foliage_trees|interactors|ocean_volumetrics|render_gpu|shared_shader_math|terrain_textures|volumetric_coupling|volumetric_fog|water_lighting|water_ocean_10c)::/))
+  | binary_id(=nara_post_process_3d::temporal_post_process)
+  | (binary_id(=nara_ui) & test(/^(mounted_asset::tests::one_bundle_revision_remains_pending_until_all_image_strips_are_ready$|overlay::(resources::tests::texture_transaction_|tests::(begin_frame_evicts_|multiview::|scaled_backdrop_admission_|screen_overlay_submits_|shrunk_view_count_)))/))
+  | (binary_id(=nara_editor_gizmo) & test(/^(overlay3d::)?native_tests::/))
+  | (binary_id(=nara_shot::bin/nara-shot) & test(/^smoke::/))
+  | (binary_id(=nara::integration) & test(/^(camera_post_process::|ordered_hierarchy::|scene_physics::gpu::|builtin_schema_round_trip::(cooked_unbounded_lod_draws_the_cooked_mesh_in_a_far_view|presented_lod_drives_native_world_ui_depth_clicks_and_rtt_picks)$)/))
+'''
+test-group = "gpu-sw"

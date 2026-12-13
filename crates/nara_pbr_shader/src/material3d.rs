@@ -32,7 +32,7 @@ pub use cooked::{Material3dShaderAsset, Material3dShaderAssetError};
 
 /// ABI version for the exported hook functions and GPU bindings. The cooked loader
 /// separately requires the exact current shader base, including the hook input definitions.
-pub const MATERIAL_3D_HOOK_ABI_VERSION: u32 = 2;
+pub const MATERIAL_3D_HOOK_ABI_VERSION: u32 = 1;
 pub const CLOUD_SHADOW_BINDING: u32 = 17;
 pub const WIND_NOISE_BINDING: u32 = 23;
 pub const WIND_SAMPLER_BINDING: u32 = 24;

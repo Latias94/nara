@@ -258,11 +258,7 @@ fn byte_estimate_counts_whole_blocks_across_mips_layers_and_samples() {
 
 #[cfg(not(target_family = "wasm"))]
 fn gpu() -> GpuContext {
-    GpuContext::request(
-        wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env()),
-        None,
-    )
-    .unwrap()
+    crate::prepare_tests::gpu::shared_gpu(None)
 }
 
 #[cfg(not(target_family = "wasm"))]
@@ -274,15 +270,13 @@ fn multisampling_uses_enabled_adapter_specific_sample_counts() {
     if !default_context.adapter().features().contains(feature) {
         return;
     }
-    let context = GpuContext::request_with_requirements(
-        default_context.instance().clone(),
+    let context = crate::prepare_tests::gpu::isolated_gpu(
         None,
         super::super::GpuDeviceRequirements {
             required_features: feature,
             ..Default::default()
         },
-    )
-    .unwrap();
+    );
     let target = target();
     let flags = context
         .adapter()

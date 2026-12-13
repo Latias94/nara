@@ -790,8 +790,7 @@ fn custom_post_process_checks_binding_capacity_before_creating_a_candidate() {
         @fragment fn fs_main(@builtin(position) p: vec4f) -> @location(0) vec4f {
             return vec4f(1.0, 0.0, 0.0, 1.0);
         }";
-    let gpu = GpuContext::request_with_requirements(
-        wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env()),
+    let gpu = crate::gpu::isolated_gpu(
         None,
         GpuDeviceRequirements {
             required_limits: wgpu::Limits {
@@ -800,8 +799,7 @@ fn custom_post_process_checks_binding_capacity_before_creating_a_candidate() {
             },
             ..Default::default()
         },
-    )
-    .unwrap();
+    );
     let extent = Extent2d::new(1, 1).unwrap();
     let mut world = World::new();
     let handle = allocate_anonymous_handle().unwrap();

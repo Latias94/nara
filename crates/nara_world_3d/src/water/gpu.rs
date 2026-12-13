@@ -19,7 +19,7 @@ use crate::{
 };
 
 use super::{
-    OceanSpectrumConfig, PendingWater, Water3d, WaterUniform, WaterWaveModel,
+    OceanSpectrumConfig, PendingWater, Water3d, WaterUniform,
     foam::{FOAM_LABEL, FOAM_SIZE, FoamCompute, FoamPose, FoamUniform, relative_region},
     ocean::{OceanCompute, OceanMaps, OceanUniform},
 };
@@ -27,6 +27,7 @@ use super::{
 const WATER_LABEL: &str = "nara_water3d";
 const WATER_GRID_CACHE_BYTES: u64 = 8 * 1024 * 1024;
 const OCEAN_BUDGET_BYTES: u64 = 96 * 1024 * 1024;
+const OCEAN_IDLE_FRAMES: u64 = 60;
 pub(super) const FOAM_LAYERS_PER_VIEW: u32 = 16;
 pub(super) const FOAM_LAYERS_PER_SUBMISSION: u32 = 64;
 const WAKE_BYTES: usize = MAX_WORLD_INTERACTORS * size_of::<GpuWorldInteractor3d>();
@@ -446,16 +447,10 @@ impl WaterGpu {
     pub(super) fn begin_frame(&mut self, world: &World) {
         self.frame = self.frame.saturating_add(1);
         let before = self.oceans.len();
-        self.oceans.retain(|&entity, _| {
+        self.oceans.retain(|&entity, maps| {
             world.get_entity(entity).is_ok_and(|entity| {
-                !entity.contains::<nara_ecs::bevy_ecs::entity_disabling::Disabled>()
-                    && entity
-                        .get::<nara_scene::spatial::InheritedVisibility>()
-                        .is_some_and(|v| v.get())
-                    && entity.get::<Water3d>().is_some_and(|water| {
-                        water.has_surface()
-                            && matches!(water.wave_model, WaterWaveModel::FftSpectrum(_))
-                    })
+                entity.get::<Water3d>().is_some_and(Water3d::has_surface)
+                    && self.frame.saturating_sub(maps.last_use) <= OCEAN_IDLE_FRAMES
             })
         });
         if before != self.oceans.len() {

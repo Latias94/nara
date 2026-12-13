@@ -1,4 +1,9 @@
-use std::{cell::Cell, rc::Rc, time::Duration};
+use std::{
+    cell::Cell,
+    rc::Rc,
+    sync::{Mutex, MutexGuard, OnceLock},
+    time::Duration,
+};
 
 #[cfg(feature = "render-diagnostics")]
 use nara_app::profiling::ChromeTraceRecorder;
@@ -10,20 +15,28 @@ use nara_render_core::{
     Extent2d, RenderFrameTarget, RenderImage2d, RenderImagePacket, RenderImageTargets,
     RenderPlugin, RenderTarget, RenderTargetDependency, RenderViewId,
     gpu::{
-        GpuContext, GpuDeviceRequirements, GpuWorkStatus, OffscreenDurationSummary,
-        OffscreenRunner, OffscreenRunnerConfig, OffscreenRunnerError, PooledTextureDescriptor,
-        RenderPass, RenderPassContext, RenderPassRegistry, TextureCache, WgpuImageOutput,
-        WgpuRenderError, begin_color_pass, wgpu,
+        GpuContext, GpuWorkStatus, OffscreenDurationSummary, OffscreenRunner,
+        OffscreenRunnerConfig, OffscreenRunnerError, PooledTextureDescriptor, RenderPass,
+        RenderPassContext, RenderPassRegistry, TextureCache, WgpuImageOutput, WgpuRenderError,
+        begin_color_pass, wgpu,
     },
     graph::PassId,
 };
 
-fn vulkan_gpu() -> GpuContext {
-    OffscreenRunner::request_gpu(
-        Some(wgpu::Backends::VULKAN),
-        Some(GpuDeviceRequirements::default()),
-    )
-    .unwrap()
+use crate::gpu::{SharedGpu, instance_descriptor, request_shared_gpu};
+
+fn vulkan_gpu() -> (MutexGuard<'static, SharedGpu>, GpuContext) {
+    static GPU: OnceLock<Mutex<SharedGpu>> = OnceLock::new();
+    // The runner tests assert synchronous submission completion and immediate texture reuse.
+    let guard = GPU
+        .get_or_init(|| {
+            let descriptor = instance_descriptor(Some(wgpu::Backends::VULKAN));
+            Mutex::new(request_shared_gpu(descriptor, None).unwrap())
+        })
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let gpu = guard.context();
+    (guard, gpu)
 }
 
 #[test]
@@ -43,7 +56,7 @@ fn timing_summary_uses_median_and_nearest_rank() {
 #[test]
 #[ignore = "requires a native Vulkan adapter"]
 fn vulkan_runner_orders_targets_and_checks_steady_frames() {
-    let gpu = vulkan_gpu();
+    let (_gpu_lease, gpu) = vulkan_gpu();
     #[cfg(feature = "gpu-timestamps")]
     {
         let timestamp_features =
@@ -84,14 +97,14 @@ fn vulkan_runner_adopts_startup_and_frame_boundary_registrations() {
     })
     .unwrap();
     let extent = Extent2d::new(8, 8).unwrap();
-    let mut runner =
-        OffscreenRunner::builder(vulkan_gpu(), app, extent, OffscreenRunnerConfig::default())
-            .unwrap()
-            .start_with(|_, world| -> Result<(), OffscreenRunnerError> {
-                assert!(world.get_non_send::<RenderPassRegistry>().is_none());
-                Ok(())
-            })
-            .unwrap();
+    let (_gpu_lease, gpu) = vulkan_gpu();
+    let mut runner = OffscreenRunner::builder(gpu, app, extent, OffscreenRunnerConfig::default())
+        .unwrap()
+        .start_with(|_, world| -> Result<(), OffscreenRunnerError> {
+            assert!(world.get_non_send::<RenderPassRegistry>().is_none());
+            Ok(())
+        })
+        .unwrap();
     let first = runner.step(FixedTime::DEFAULT_TIMESTEP).unwrap();
     assert_eq!(
         runner.readback_primary(&first).unwrap(),
@@ -120,41 +133,14 @@ fn vulkan_runner_adopts_startup_and_frame_boundary_registrations() {
 #[test]
 #[ignore = "requires a native Vulkan adapter with timestamp queries"]
 fn vulkan_runner_profiles_graph_nodes_with_pass_timestamp_writes() {
-    use std::sync::Arc;
-
-    use nara_render_core::gpu::GpuDeviceErrors;
-
-    struct DeviceErrors;
-
-    impl GpuDeviceErrors for DeviceErrors {
-        fn observe_error(&self, _: &mut u64) -> Option<String> {
-            None
-        }
-
-        fn on_device_lost(&self, _: &Arc<dyn Fn() + Send + Sync>) {}
-    }
-
-    let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle_from_env();
-    descriptor.backends = wgpu::Backends::VULKAN;
-    let instance = wgpu::Instance::new(descriptor);
-    let adapter = pollster::block_on(instance.request_adapter(&Default::default())).unwrap();
-    let required_features = wgpu::Features::TIMESTAMP_QUERY;
-    if !adapter.features().contains(required_features) {
+    let features = wgpu::Features::TIMESTAMP_QUERY;
+    let descriptor = instance_descriptor(Some(wgpu::Backends::VULKAN));
+    let Some(gpu) = request_shared_gpu(descriptor, Some(features)) else {
         return;
-    }
-    let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-        required_features,
-        ..Default::default()
-    }))
-    .unwrap();
-    assert_eq!(device.features(), required_features);
-    check_offscreen_runner(GpuContext::from_shared(
-        instance,
-        adapter,
-        device,
-        queue,
-        Arc::new(DeviceErrors),
-    ));
+    };
+    let gpu = gpu.context();
+    assert_eq!(gpu.device().features(), features);
+    check_offscreen_runner(gpu);
 }
 
 fn check_offscreen_runner(gpu: GpuContext) {
@@ -506,8 +492,9 @@ fn vulkan_budget_counts_active_and_idle_history_textures() {
 
     let mut app = App::new();
     app.add_plugins(RenderPlugin::default()).unwrap();
+    let (_gpu_lease, gpu) = vulkan_gpu();
     let mut runner = OffscreenRunner::builder(
-        vulkan_gpu(),
+        gpu,
         app,
         Extent2d::new(8, 8).unwrap(),
         OffscreenRunnerConfig::default(),
@@ -579,11 +566,11 @@ fn vulkan_step_rejects_exit_and_stop_without_submitting_stale_extraction() {
     let mut app = App::new();
     app.add_plugins(RenderPlugin::default()).unwrap();
     let config = OffscreenRunnerConfig::default().with_collect_timings(false);
-    let mut runner =
-        OffscreenRunner::builder(vulkan_gpu(), app, Extent2d::new(8, 8).unwrap(), config)
-            .unwrap()
-            .start()
-            .unwrap();
+    let (_gpu_lease, gpu) = vulkan_gpu();
+    let mut runner = OffscreenRunner::builder(gpu, app, Extent2d::new(8, 8).unwrap(), config)
+        .unwrap()
+        .start()
+        .unwrap();
     let step = FixedTime::DEFAULT_TIMESTEP;
     runner.step(step).unwrap();
     assert_eq!(runner.timing_summary(), Default::default());
@@ -649,11 +636,11 @@ fn vulkan_last_frame_fails_when_diagnostics_publication_faults() {
         diagnostics: true,
         ..Default::default()
     };
-    let mut runner =
-        OffscreenRunner::builder(vulkan_gpu(), app, Extent2d::new(8, 8).unwrap(), config)
-            .unwrap()
-            .start()
-            .unwrap();
+    let (_gpu_lease, gpu) = vulkan_gpu();
+    let mut runner = OffscreenRunner::builder(gpu, app, Extent2d::new(8, 8).unwrap(), config)
+        .unwrap()
+        .start()
+        .unwrap();
     let step = FixedTime::DEFAULT_TIMESTEP;
     runner.step(step).unwrap();
     let before = runner.timing_summary();

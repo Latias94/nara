@@ -3,14 +3,7 @@ use super::*;
 #[test]
 #[ignore = "requires a native Vulkan adapter"]
 fn webgpu_frame_texture_pool_holds_two_frames_until_leases_return() {
-    let gpu = GpuContext::request(
-        wgpu::Instance::new(wgpu::InstanceDescriptor {
-            backends: wgpu::Backends::VULKAN,
-            ..wgpu::InstanceDescriptor::new_without_display_handle_from_env()
-        }),
-        None,
-    )
-    .unwrap();
+    let gpu = crate::prepare_tests::gpu::shared_gpu(Some(wgpu::Backends::VULKAN));
     let cache = frame_texture_cache(wgpu::Backend::BrowserWebGpu);
     let descriptor = PooledTextureDescriptor::target(
         Extent2d::new(4, 4).unwrap(),

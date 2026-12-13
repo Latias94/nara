@@ -1,13 +1,8 @@
 use super::*;
-use crate::gpu::GpuWorkStatus;
-
-fn context() -> GpuContext {
-    GpuContext::request(
-        wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env()),
-        None,
-    )
-    .unwrap()
-}
+use crate::prepare_tests::{
+    gpu::{isolated_gpu, shared_gpu, wait_for_submission},
+    gpu_fixtures::lock_error_scopes,
+};
 
 #[test]
 fn browser_preserves_supported_requirements_and_rejects_unavailable_ones() {
@@ -50,8 +45,8 @@ fn browser_preserves_supported_requirements_and_rejects_unavailable_ones() {
 #[test]
 #[ignore = "requires a native WGPU adapter"]
 fn independent_instances_have_distinct_bindings_and_reject_old_map_buffers() {
-    let first = context();
-    let second = context();
+    let first = isolated_gpu(None, Default::default());
+    let second = shared_gpu(None);
     assert!(!Arc::ptr_eq(&first.binding, &second.binding));
     assert!(!std::ptr::eq(first.callbacks(), second.callbacks()));
     assert!(second.epoch() > first.epoch());
@@ -74,7 +69,8 @@ fn independent_instances_have_distinct_bindings_and_reject_old_map_buffers() {
 #[test]
 #[ignore = "requires a native WGPU adapter"]
 fn rejected_submit_surfaces_under_a_caller_scope_and_leaves_no_ticket_hole() {
-    let gpu = context();
+    let _scopes = lock_error_scopes();
+    let gpu = shared_gpu(None);
     let buffer = gpu.create_map_buffer(&wgpu::BufferDescriptor {
         label: None,
         size: 4,
@@ -93,14 +89,7 @@ fn rejected_submit_surfaces_under_a_caller_scope_and_leaves_no_ticket_hole() {
     assert!(pollster::block_on(outer.pop()).is_none());
     assert!(!gpu.callbacks().has_pending_work());
     let owner = gpu.owner().unwrap();
-    let (next, raw) = gpu.submit_owned(&owner, [], Vec::new()).unwrap();
+    let (next, _) = gpu.submit_owned(&owner, [], Vec::new()).unwrap();
     drop(owner);
-    gpu.device()
-        .poll(wgpu::PollType::Wait {
-            submission_index: Some(raw),
-            timeout: Some(std::time::Duration::from_secs(2)),
-        })
-        .unwrap();
-    gpu.poll().unwrap();
-    assert_eq!(next.status(), GpuWorkStatus::Complete);
+    wait_for_submission(&gpu, &next, std::time::Duration::from_secs(2));
 }

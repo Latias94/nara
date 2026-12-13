@@ -14,8 +14,8 @@ use std::{
 use nara_app::App;
 use nara_asset::{
     AssetAppExt, AssetImporter, AssetPlugin, AssetProductRef, AssetStates, Assets, ImportContext,
-    ImportError, ImportedBundle, ImporterRegistry, LoadState, NpakEntryKind, RuntimeAssetMode,
-    RuntimeAssetPayload, RuntimeAssetSource,
+    ImportError, ImportedBundle, ImporterRegistry, LoadState, NpakEntryKind,
+    ProjectReloadValidation, RuntimeAssetMode, RuntimeAssetPayload, RuntimeAssetSource,
     cook::host_import_target,
     image::{ImageAsset, ImageFormat},
     load_asset_sync,
@@ -25,6 +25,7 @@ use nara_cook::{
     delivery::{DeliveryError, DeliveryReport, cook_project, default_importers},
     process::ProjectTrust,
 };
+use nara_ecs::Resource;
 use nara_render_core::shader::{PostProcessShaderAsset, PostProcessShaderLoader};
 
 const PILOT: &str = "0193f300-657f-7000-8000-000000000001";
@@ -279,6 +280,9 @@ fn cook_keeps_products_when_cache_publication_is_unavailable() {
 
 #[test]
 fn warm_cache_overlays_keep_observing_wesl_companion_edits() {
+    #[derive(Default, Resource)]
+    struct ReloadBatches(usize);
+
     let fixture = fixture();
     cook(fixture.path());
     let (importers, calls) = counted_importers();
@@ -295,6 +299,15 @@ fn warm_cache_overlays_keep_observing_wesl_companion_edits() {
     app.set_asset_source(source).unwrap();
     app.register_asset_loader(PostProcessShaderLoader).unwrap();
     app.add_plugin(ProjectImportWatchPlugin).unwrap();
+    app.init_resource::<ReloadBatches>().unwrap();
+    app.insert_resource(ProjectReloadValidation::new(
+        |_| Vec::new(),
+        |world, _| {
+            world.resource_mut::<ReloadBatches>().0 += 1;
+            Ok(None)
+        },
+    ))
+    .unwrap();
     let shader = load_asset_sync::<PostProcessShaderAsset>(
         app.world_mut().unwrap(),
         SHADER.parse().unwrap(),
@@ -329,13 +342,18 @@ fn warm_cache_overlays_keep_observing_wesl_companion_edits() {
     .into_iter()
     .enumerate()
     {
+        let batches = app.world().resource::<ReloadBatches>().0;
         fs::write(assets.join(path), source).unwrap();
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while calls.load(Ordering::Relaxed) < index + 1 || !contains(&app, expected) {
-            app.update().unwrap();
-            assert!(Instant::now() < deadline, "{path} did not reload");
-            thread::sleep(Duration::from_millis(10));
-        }
+        super::update_until(
+            &mut app,
+            None,
+            Duration::from_secs(5),
+            &format!("{path} did not reload"),
+            |app| {
+                // A sidecar edit can revalidate the resident shader without changing its WGSL.
+                app.world().resource::<ReloadBatches>().0 > batches && contains(app, expected)
+            },
+        );
         assert_eq!(calls.load(Ordering::Relaxed), index + 1);
     }
 
@@ -351,35 +369,33 @@ fn warm_cache_overlays_keep_observing_wesl_companion_edits() {
             .load_state()
             .clone()
     };
-    let deadline = Instant::now() + Duration::from_secs(5);
-    loop {
-        app.update().unwrap();
-        if let LoadState::Failed { message } = load_state(&app) {
+    super::update_until(
+        &mut app,
+        None,
+        Duration::from_secs(5),
+        "new companion did not invalidate the warm import",
+        |app| {
+            let LoadState::Failed { message } = load_state(app) else {
+                return false;
+            };
             assert!(
                 message.contains("ambiguous module 'tuning': matches tuning.wesl, tuning.wgsl"),
                 "{message}"
             );
-            break;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "new companion did not invalidate the warm import"
-        );
-        thread::sleep(Duration::from_millis(10));
-    }
+            true
+        },
+    );
     assert!(contains(&app, "0.125"));
 
     fs::remove_file(sidecar).unwrap();
     fs::remove_file(sibling).unwrap();
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while load_state(&app) != LoadState::Loaded {
-        app.update().unwrap();
-        assert!(
-            Instant::now() < deadline,
-            "removed companion did not restore the import"
-        );
-        thread::sleep(Duration::from_millis(10));
-    }
+    super::update_until(
+        &mut app,
+        None,
+        Duration::from_secs(5),
+        "removed companion did not restore the import",
+        |app| load_state(app) == LoadState::Loaded,
+    );
     assert!(contains(&app, "0.125"));
 }
 

@@ -1,6 +1,6 @@
 use std::time::Duration;
 #[cfg(any(feature = "device", feature = "cooked"))]
-use std::{thread, time::Instant};
+use std::time::Instant;
 
 use nara_app::{App, RuntimeTimeSettings};
 use nara_audio::prelude::{
@@ -27,37 +27,48 @@ fn native_device_advances_streams_and_honors_bus_pause() {
     let mut playback = mixer
         .play_stream(&opus(), &AudioBusId::BGM, settings)
         .unwrap();
-    let deadline = Instant::now() + Duration::from_secs(3);
-    loop {
+    wait_for_device("device did not render the stream", || {
         let meter = bgm_meter(&mixer);
-        if meter.peak_left.max(meter.peak_right) > 0.002 {
-            break;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "device did not render the stream"
-        );
-        thread::sleep(millis(5));
-    }
+        meter.peak_left.max(meter.peak_right) > 0.002
+    });
 
     mixer.pause_bus(&AudioBusId::BGM).unwrap();
-    thread::sleep(millis(150));
+    wait_for_device("the BGM callback did not publish silence", || {
+        bgm_meter(&mixer) == AudioBusMeter::default()
+    });
     let paused_at = playback.position();
-    thread::sleep(millis(150));
+    // Finishing playback on a separate bus confirms native callbacks continued during the pause.
+    let witness = mixer
+        .play_stream(
+            &opus(),
+            &AudioBusId::SFX,
+            AudioStreamSettings {
+                volume: 0.08,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    wait_for_device("device stopped rendering while BGM was paused", || {
+        witness.state() == PlaybackState::Finished
+    });
     assert_eq!(playback.position(), paused_at);
     assert_eq!(bgm_meter(&mixer), AudioBusMeter::default());
 
     mixer.resume_bus(&AudioBusId::BGM).unwrap();
-    let deadline = Instant::now() + Duration::from_secs(3);
-    while playback.position() == paused_at {
-        assert!(
-            Instant::now() < deadline,
-            "device did not resume the stream"
-        );
-        thread::sleep(millis(5));
-    }
+    wait_for_device("device did not resume the stream", || {
+        playback.position() != paused_at
+    });
     playback.stop(Duration::ZERO);
     assert!(playback.take_error().is_none());
+}
+
+#[cfg(feature = "device")]
+fn wait_for_device(description: &str, mut ready: impl FnMut() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while !ready() {
+        assert!(Instant::now() < deadline, "{description}");
+        std::thread::park_timeout(millis(1));
+    }
 }
 
 #[test]
@@ -497,12 +508,14 @@ fn standalone_audio_plugin_requests_nonresident_cooked_audio() {
     use std::sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
+        mpsc,
     };
 
     struct DelayedAudio {
         id: AssetId,
         cooked: Vec<u8>,
         requested: Arc<AtomicBool>,
+        request_completed: mpsc::Sender<()>,
     }
 
     impl RuntimeAssetBackend for DelayedAudio {
@@ -535,6 +548,7 @@ fn standalone_audio_plugin_requests_nonresident_cooked_audio() {
                 assert_eq!(reference, AssetProductRef::primary(self.id));
                 assert!(!cancel.is_cancelled());
                 self.requested.store(true, Ordering::Release);
+                self.request_completed.send(()).unwrap();
                 Ok(())
             })
         }
@@ -542,6 +556,7 @@ fn standalone_audio_plugin_requests_nonresident_cooked_audio() {
 
     let id = "bb981dea-4da9-4d81-8d02-0c70f3ea9a59".parse().unwrap();
     let requested = Arc::new(AtomicBool::new(false));
+    let (request_completed, completed) = mpsc::channel();
     let cooked =
         nara_audio::cook_audio(&hex_bytes(include_str!("../fixtures/tone.ogg.hex"))).unwrap();
     let mut app = App::new();
@@ -551,6 +566,7 @@ fn standalone_audio_plugin_requests_nonresident_cooked_audio() {
             id,
             cooked,
             requested: requested.clone(),
+            request_completed,
         }))
         .unwrap();
     let original = app
@@ -562,6 +578,10 @@ fn standalone_audio_plugin_requests_nonresident_cooked_audio() {
         })
         .id();
     let deadline = Instant::now() + Duration::from_secs(2);
+    app.step_fixed(millis(1)).unwrap();
+    completed
+        .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+        .expect("the asset backend did not complete the request");
     loop {
         let playback = app.world().get::<AudioStreamPlayback>(original).unwrap();
         assert!(playback.error().is_none(), "{:?}", playback.error());
@@ -572,8 +592,8 @@ fn standalone_audio_plugin_requests_nonresident_cooked_audio() {
             Instant::now() < deadline,
             "cooked audio request did not complete"
         );
-        thread::sleep(millis(1));
         app.step_fixed(millis(1)).unwrap();
+        std::thread::yield_now();
     }
     assert!(requested.load(Ordering::Acquire));
 }

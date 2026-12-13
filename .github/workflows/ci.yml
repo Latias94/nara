@@ -5,7 +5,6 @@ name: CI
   push:
     branches:
       - main
-      - refactor/v2-clean-architecture
     tags: ['v*']
   workflow_dispatch:
     inputs:
@@ -28,6 +27,7 @@ env:
   CARGO_INCREMENTAL: "0"
   CARGO_PROFILE_DEV_DEBUG: "0"
   CARGO_PROFILE_TEST_DEBUG: "0"
+  NEXTEST_PROFILE: ci
 
 jobs:
   fmt:
@@ -93,9 +93,9 @@ jobs:
       - name: Test dependency boundary checks
         if: runner.os == 'Linux'
         run: python -m unittest ci.test_check_boundaries
-      - name: Test Web Export bootstrap
+      - name: Test Web Export bootstrap and WebGPU telemetry
         if: runner.os == 'Linux'
-        run: node --test crates/nara_cook/src/delivery/web/boot.test.mjs
+        run: node --test crates/nara_cook/src/delivery/web/boot.test.mjs tools/webgpu_e2e/telemetry.test.mjs
       - name: Check 2D-only Cook
         run: cargo check --locked -p nara_cook --no-default-features --features 2d
       - name: Check the standalone shared viewport
@@ -184,6 +184,25 @@ jobs:
             os: ubuntu-latest
             suite: render
             cache-workspace: . -> target
+          - name: Temporal post-process (software Vulkan)
+            os: ubuntu-latest
+            suite: temporal-gpu
+            cache-workspace: . -> target
+          - name: World geometry and vegetation (software Vulkan)
+            os: ubuntu-latest
+            suite: world-gpu
+            world-filter: 'test(/^(foliage_trees|interactors|render_gpu|terrain_textures|terrain::feature::gpu_tests|trees::wind_render_tests)::/)'
+            cache-workspace: . -> target
+          - name: World water and ocean (software Vulkan)
+            os: ubuntu-latest
+            suite: world-gpu
+            world-filter: 'test(/^(water_lighting|water_ocean_10c)::/)'
+            cache-workspace: . -> target
+          - name: World volumetrics (software Vulkan)
+            os: ubuntu-latest
+            suite: world-gpu
+            world-filter: 'test(/^(ocean_volumetrics|shared_shader_math|volumetric_coupling|volumetric_fog)::/)'
+            cache-workspace: . -> target
           - name: Overlay tests (software Vulkan)
             os: ubuntu-latest
             suite: overlays
@@ -222,7 +241,7 @@ jobs:
         run: >-
           cargo nextest run --locked --workspace --exclude nara_render_3d --exclude nara_editor_gizmo --exclude nara_shot --lib --bins --tests
           --features nara/headless,nara/desktop-winit,nara/gamepad,nara/parallel-executor,nara/physics-2d,nara/physics-3d,nara/profiling,nara/render-wgpu,nara/scene-cook,nara/shader-wesl
-          --features nara_asset/hot-reload,nara_audio/scene-runtime,nara_input/serde,nara_nav/bake-2d,nara_nav/bake-3d,nara_physics2d/debug-draw,nara_physics3d/debug-draw,nara_project/baozi-importer
+          --features nara_asset/hot-reload,nara_audio/scene-runtime,nara_audio/occlusion-3d,nara_input/serde,nara_nav/bake-2d,nara_nav/bake-3d,nara_physics2d/debug-draw,nara_physics3d/debug-draw,nara_project/baozi-importer
           --features nara/runtime-2d,nara/save,nara_render_2d/sprite-render,nara_scene/postcard,nara_scene/serde,nara_ui/fret-authoring
           -E 'not (binary_id(=nara::integration) & test(/^ordered_hierarchy::/))' --no-tests fail --no-fail-fast
       - name: Test headless scene physics without renderer dependencies
@@ -260,7 +279,7 @@ jobs:
         env:
           WGPU_BACKEND: vulkan
           NARA_WGPU_FORCE_FALLBACK: "1"
-        run: cargo nextest run --locked -p nara_shot --run-ignored only --no-tests fail
+        run: cargo nextest run --locked --profile ci-sw-gpu -p nara_shot --run-ignored only --no-tests fail
       - name: Test audio device startup fallback
         if: matrix.suite == 'core'
         run: >-
@@ -272,38 +291,46 @@ jobs:
       - name: Test WGPU code without an adapter
         if: matrix.suite == 'render'
         run: >-
-          cargo nextest run --locked -p nara -p nara_render_core -p nara_render_2d -p nara_render_3d -p nara_camera_rig -p nara_picking -p nara_ui --lib --tests
+          cargo nextest run --locked -p nara -p nara_render_core -p nara_render_2d -p nara_render_3d -p nara_vfx_3d -p nara_camera_rig -p nara_picking -p nara_ui --lib --tests
           --features nara_render_core/winit,nara_render_core/debug-draw,nara_render_2d/wgpu,nara_render_2d/sprite-render,nara_ui/wgpu
           --features nara/debug-hud,nara/nav-3d,nara/render-3d,nara/physics-2d,nara/physics-3d,nara/presentation-2d,nara/camera-rig-3d,nara/camera-rig-2d,nara/picking-3d,nara/picking-2d,nara_render_3d/shader-wesl
-          -E 'package(nara_render_3d) | package(nara_camera_rig) | package(nara_picking) | package(nara_ui) | test(/^(debug_draw|gpu)::/)' --no-tests fail --no-fail-fast
+          -E 'package(nara_render_3d) | package(nara_vfx_3d) | package(nara_camera_rig) | package(nara_picking) | package(nara_ui) | test(/^(debug_draw|gpu)::/)' --no-tests fail
       - name: Test offscreen WGPU passes on software Vulkan
         if: matrix.suite == 'render'
         env:
           WGPU_BACKEND: vulkan
           NARA_WGPU_FORCE_FALLBACK: "1"
         run: >-
-          cargo nextest run --locked -p nara -p nara_render_core -p nara_render_2d -p nara_render_3d --lib --tests
+          cargo nextest run --locked --profile ci-sw-gpu -p nara -p nara_render_core -p nara_render_2d -p nara_render_3d -p nara_vfx_3d --lib --tests
           --features nara/render-wgpu,nara/presentation-ui,nara/presentation-2d,nara/render-3d,nara/desktop-winit --run-ignored only
           --features nara/asset-cooked,nara/physics-2d,nara/scene-cook
           --features nara/debug-hud,nara_render_2d/material-authoring,nara_render_2d/shader-wesl
-          --no-tests fail --no-fail-fast --test-threads 1
-      - name: Test volumetric fog on software Vulkan
+          --no-tests fail
+      - name: Test temporal post-process on software Vulkan
+        if: matrix.suite == 'temporal-gpu'
+        env:
+          WGPU_BACKEND: vulkan
+          NARA_WGPU_FORCE_FALLBACK: "1"
+        run: >-
+          cargo nextest run --locked --profile ci-sw-gpu -p nara_post_process_3d
+          --test temporal_post_process --run-ignored only --no-tests fail
+      - name: Test world rendering on software Vulkan
+        if: matrix.suite == 'world-gpu'
+        env:
+          WGPU_BACKEND: vulkan
+          NARA_WGPU_FORCE_FALLBACK: "1"
+          NARA_WORLD_GPU_FILTER: ${{ matrix.world-filter }}
+        run: >-
+          cargo nextest run --locked --profile ci-sw-gpu -p nara_world_3d
+          -E "$NARA_WORLD_GPU_FILTER" --run-ignored only --no-tests fail
+      - name: Test WGPU UI on software Vulkan
         if: matrix.suite == 'render'
         env:
           WGPU_BACKEND: vulkan
           NARA_WGPU_FORCE_FALLBACK: "1"
         run: >-
-          cargo nextest run --locked -p nara_world_3d -E 'binary(=integration) & test(/^volumetric_fog::/)'
-          --run-ignored only --no-tests fail --no-fail-fast --test-threads 1
-      - name: Test world UI in split-screen and RTT on software Vulkan
-        if: matrix.suite == 'render'
-        env:
-          WGPU_BACKEND: vulkan
-          NARA_WGPU_FORCE_FALLBACK: "1"
-        run: >-
-          cargo nextest run --locked -p nara_ui --features wgpu --run-ignored only
-          -E 'test(split_screen_and_rtt_present_each_world_ui_billboard_and_reuse_gpu_resources)'
-          --no-tests fail --test-threads 1
+          cargo nextest run --locked --profile ci-sw-gpu -p nara_ui --features wgpu
+          --run-ignored only --no-tests fail
       - name: Test cooked LOD rendering and picking on software Vulkan
         if: matrix.suite == 'render'
         env:
@@ -312,9 +339,9 @@ jobs:
         run: |
           for test in cooked_unbounded_lod_draws_the_cooked_mesh_in_a_far_view \
                       presented_lod_drives_native_world_ui_depth_clicks_and_rtt_picks; do
-            cargo nextest run --locked -p nara \
+            cargo nextest run --locked --profile ci-sw-gpu -p nara \
               --features scene-cook,presentation-2d,presentation-ui,render-3d,physics-2d,physics-3d,audio-occlusion-3d,camera-rig-2d,camera-rig-3d,picking-3d \
-              --run-ignored only -E "binary(=integration) & test(=builtin_schema_round_trip::$test)" --no-tests fail --test-threads 1
+              --run-ignored only -E "binary(=integration) & test(=builtin_schema_round_trip::$test)" --no-tests fail
           done
       - name: Cook and verify mixed 2D and 3D rendering on software Vulkan
         if: matrix.suite == 'render'
@@ -341,8 +368,7 @@ jobs:
           WGPU_BACKEND: vulkan
           NARA_WGPU_FORCE_FALLBACK: "1"
         run: >-
-          cargo nextest run --locked -p nara_editor_gizmo --run-ignored all
-          --no-tests fail --no-fail-fast --test-threads 1
+          cargo nextest run --locked --profile ci-sw-gpu -p nara_editor_gizmo --run-ignored all --no-tests fail
       - name: Present the game menu and developer overlays on software Vulkan
         if: matrix.suite == 'overlays'
         env:
@@ -358,7 +384,7 @@ jobs:
           NARA_WGPU_FORCE_FALLBACK: "1"
         run: |
           cargo run --locked -p nara_cli --bin nara -- cook reference-game-3d --trusted
-          cargo nextest run --manifest-path reference-game-3d/Cargo.toml --locked --no-tests fail
+          cargo nextest run --manifest-path reference-game-3d/Cargo.toml --no-fail-fast --status-level pass --final-status-level slow --locked --no-tests fail
           cargo run --manifest-path reference-game-3d/Cargo.toml --locked -- --project reference-game-3d --verify-replay
           cargo run --manifest-path reference-game-3d/Cargo.toml --locked -- --project reference-game-3d --verify-3d
           cargo run --manifest-path reference-game-3d/Cargo.toml --locked -- --project reference-game-3d --verify-audio
@@ -384,11 +410,11 @@ jobs:
           fallback: none
       - name: Build desktop and test the game
         run: >-
-          cargo nextest run --manifest-path reference-game/Cargo.toml --locked --features desktop,hot-reload
+          cargo nextest run --manifest-path reference-game/Cargo.toml --no-fail-fast --status-level pass --final-status-level slow --locked --features desktop,hot-reload
           --no-tests fail
       - name: Test the standalone headless game from source
         run: >-
-          cargo nextest run --manifest-path reference-game/Cargo.toml --locked --no-default-features
+          cargo nextest run --manifest-path reference-game/Cargo.toml --no-fail-fast --status-level pass --final-status-level slow --locked --no-default-features
           --features simulation,source --no-tests fail
 
   reference-game-3d:
@@ -413,7 +439,7 @@ jobs:
         run: |
           cargo run --locked -p nara_cli --bin nara -- cook reference-game-3d --trusted
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cargo nextest run --manifest-path reference-game-3d/Cargo.toml --locked --no-tests fail
+          cargo nextest run --manifest-path reference-game-3d/Cargo.toml --no-fail-fast --status-level pass --final-status-level slow --locked --no-tests fail
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo run --manifest-path reference-game-3d/Cargo.toml --locked -- --project reference-game-3d --verify-audio
 
@@ -475,9 +501,10 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install --yes --no-install-recommends binaryen libasound2-dev libudev-dev pkg-config
-          cargo install --locked --version 0.2.130 wasm-bindgen-cli
-          cargo install --locked --version 0.8.0 twiggy
           wasm-opt --version
+      - uses: taiki-e/install-action@43aecc8d72668fbcfe75c31400bc4f890f1c5853 # v2.83.2
+        with:
+          tool: wasm-bindgen-cli@0.2.130,twiggy@0.8.0
       - uses: taiki-e/install-action@43aecc8d72668fbcfe75c31400bc4f890f1c5853 # v2.83.2
         if: matrix.project == 'reference-game'
         with:
