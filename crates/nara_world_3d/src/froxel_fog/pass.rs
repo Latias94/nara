@@ -498,24 +498,31 @@ impl FogParameters {
                     as f32,
                 settings.extinction_scale,
             ],
-            albedo_phase: settings.albedo.extend(settings.anisotropy).to_array(),
+            albedo_phase: settings
+                .albedo
+                .to_vec3()
+                .extend(settings.anisotropy)
+                .to_array(),
             ambient_sky: settings
                 .ambient_inscatter
+                .to_vec3()
                 .extend(settings.sky_coupling)
                 .to_array(),
             sky_horizon: view
                 .lighting
                 .sky_horizon
+                .to_vec3()
                 .map(|value| finite(value, 0.0).max(0.0))
                 .extend(0.0)
                 .to_array(),
             sky_zenith: view
                 .lighting
                 .sky_zenith
+                .to_vec3()
                 .map(|value| finite(value, 0.0).max(0.0))
                 .extend(0.0)
                 .to_array(),
-            emissive: settings.emissive_color.extend(0.0).to_array(),
+            emissive: settings.emissive_color.to_vec3().extend(0.0).to_array(),
             temporal: [
                 jitter,
                 previous.map_or(0.5, |sample| sample.jitter),

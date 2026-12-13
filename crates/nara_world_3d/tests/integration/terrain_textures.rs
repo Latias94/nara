@@ -199,7 +199,9 @@ fn steep_terrain_uses_triplanar_albedo_normal_and_roughness_ao_arrays() {
     let terrain = world
         .spawn((terrain, Transform3d::IDENTITY, GlobalTransform3d::IDENTITY))
         .id();
-    let pose = Transform3d::looking_at(Vec3::NEG_X * 16.0, Vec3::ZERO, Vec3::Y).unwrap();
+    let pose = Transform3d::from_translation(Vec3::NEG_X * 16.0)
+        .try_looking_at(Vec3::ZERO, Vec3::Y)
+        .unwrap();
     let mut probe = Probe::new(camera, pose);
     let (fallback, _) = probe.render(&world);
     let fallback_pixel = probe.pixel(&fallback, 1.0, 1.0);
@@ -295,7 +297,9 @@ fn steep_terrain_uses_triplanar_albedo_normal_and_roughness_ao_arrays() {
     set_texel(&mut world, roughness_ao_handle, [255; 4]);
     world.get_mut::<AmbientLight>(ambient).unwrap().intensity = 0.0;
 
-    let light_pose = Transform3d::looking_at(Vec3::Y, Vec3::ZERO, Vec3::NEG_Z).unwrap();
+    let light_pose = Transform3d::from_translation(Vec3::Y)
+        .try_looking_at(Vec3::ZERO, Vec3::NEG_Z)
+        .unwrap();
     let light = world
         .spawn((
             DirectionalLight {
@@ -325,7 +329,9 @@ fn steep_terrain_uses_triplanar_albedo_normal_and_roughness_ao_arrays() {
     world.get_mut::<Terrain3d>(terrain).unwrap().layers[3].metallic = 1.0;
     let n = Vec3::new(-6.0, 1.0, 0.0).normalize();
     let light_position = 2.0 * n.dot(Vec3::NEG_X) * n - Vec3::NEG_X;
-    let specular_pose = Transform3d::looking_at(light_position, Vec3::ZERO, Vec3::Y).unwrap();
+    let specular_pose = Transform3d::from_translation(light_position)
+        .try_looking_at(Vec3::ZERO, Vec3::Y)
+        .unwrap();
     *world.get_mut::<GlobalTransform3d>(light).unwrap() =
         GlobalTransform3d::from_transform(specular_pose);
     world.get_mut::<DirectionalLight>(light).unwrap().intensity = 0.75;
@@ -402,7 +408,9 @@ fn terrain_array_retries_under_the_segmented_staging_budget() {
     let mut terrain = cliff();
     terrain.layers[3].base_color_texture = Some(albedo);
     world.spawn((terrain, Transform3d::IDENTITY, GlobalTransform3d::IDENTITY));
-    let pose = Transform3d::looking_at(Vec3::NEG_X * 16.0, Vec3::ZERO, Vec3::Y).unwrap();
+    let pose = Transform3d::from_translation(Vec3::NEG_X * 16.0)
+        .try_looking_at(Vec3::ZERO, Vec3::Y)
+        .unwrap();
     let mut probe = Probe::new(camera, pose);
     probe.gpu.callbacks().set_wake_hook(Some(Arc::new(|| {})));
     let (untextured, _) = probe.render(&world);
@@ -465,7 +473,9 @@ fn terrain_normal_detail_keeps_its_slope_under_non_uniform_and_mirrored_scale() 
     });
     let sun_pose = |sign| {
         let toward_sun = Vec3::new(0.9 * sign, 0.25, -0.45);
-        Transform3d::looking_at(toward_sun, Vec3::ZERO, Vec3::Y).unwrap()
+        Transform3d::from_translation(toward_sun)
+            .try_looking_at(Vec3::ZERO, Vec3::Y)
+            .unwrap()
     };
     let light = world
         .spawn((
@@ -489,7 +499,9 @@ fn terrain_normal_detail_keeps_its_slope_under_non_uniform_and_mirrored_scale() 
     let entity = world
         .spawn((terrain, Transform3d::IDENTITY, GlobalTransform3d::IDENTITY))
         .id();
-    let pose = Transform3d::looking_at(Vec3::new(0.0, 8.0, 12.0), Vec3::ZERO, Vec3::Y).unwrap();
+    let pose = Transform3d::from_translation(Vec3::new(0.0, 8.0, 12.0))
+        .try_looking_at(Vec3::ZERO, Vec3::Y)
+        .unwrap();
     let mut probe = Probe::new(camera, pose);
     let (flat, _) = probe.render(&world);
     let geometric = probe.pixel(&flat, 0.0, 0.0);

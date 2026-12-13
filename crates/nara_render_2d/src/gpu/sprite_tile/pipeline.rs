@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::task::{Poll, Waker};
 
-use crate::material::{AlphaMode2d, Material2dDeclaration, Material2dGeneration};
+use crate::material::{AlphaMode, Material2dDeclaration, Material2dGeneration};
 use crate::shader::builtin::{
     GPU_PARTICLES_2D, MESH_VERTEX_2D, MULTI_MESH_NORMAL_VERTEX, MULTI_MESH_VERTEX,
     SKIN_NORMAL_VERTEX_2D, SKIN_VERTEX_2D, SPRITE_QUAD, SPRITE_QUAD_FORWARD, SPRITE_QUAD_NORMAL,
@@ -86,7 +86,7 @@ pub(super) struct DrawPipelineKey {
     // For additive draws in a lit view, identifies whether the alpha-preserving
     // RGB-coverage replay uses the color pipeline or the coverage-only pipeline.
     pub(super) preserve_additive_alpha: Option<bool>,
-    pub(super) alpha: AlphaMode2d,
+    pub(super) alpha: AlphaMode,
     pub(super) projection: Projection,
     pub(super) normal_mapped: bool,
     pub(super) flat_lit: bool,
@@ -96,15 +96,17 @@ pub(super) struct DrawPipelineKey {
 impl DrawPipelineKey {
     pub(super) fn new(
         (format, mixed, split_alpha): (wgpu::TextureFormat, bool, bool),
-        alpha: AlphaMode2d,
+        alpha: AlphaMode,
         projection: Projection,
         unlit: bool,
     ) -> Self {
+        let alpha = sanitize_alpha_cutoff(alpha);
         Self {
             format,
             mixed,
-            preserve_additive_alpha: (split_alpha && alpha == AlphaMode2d::Additive)
-                .then_some(unlit),
+            preserve_additive_alpha: (split_alpha
+                && alpha == AlphaMode::Blend(nara_asset::BlendMode::Additive))
+            .then_some(unlit),
             alpha,
             projection,
             normal_mapped: false,
@@ -129,10 +131,35 @@ impl DrawPipelineKey {
     }
 }
 
+fn sanitize_alpha_cutoff(alpha: AlphaMode) -> AlphaMode {
+    let AlphaMode::Mask { cutoff } = alpha else {
+        return alpha;
+    };
+    if (0.0..=1.0).contains(&cutoff) {
+        return alpha;
+    }
+    static WARN: std::sync::Once = std::sync::Once::new();
+    WARN.call_once(|| {
+        nara_app::diagnostics::emit_diagnostic_to_tracing(&nara_core::Diagnostic {
+            severity: nara_core::DiagnosticSeverity::Warning,
+            code: Some("render2d.alpha-cutoff".into()),
+            message: format!("Clamping out-of-range alpha mask cutoff {cutoff} to [0, 1]"),
+            location: None,
+        });
+    });
+    AlphaMode::Mask {
+        cutoff: if cutoff.is_nan() {
+            0.5
+        } else {
+            cutoff.clamp(0.0, 1.0)
+        },
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 struct PipelineKey {
     target: DrawTarget,
-    alpha: AlphaMode2d,
+    alpha: AlphaMode,
     projection: Projection,
     normal_mapped: bool,
     stencil: bool,
@@ -568,6 +595,10 @@ fn create_pipeline(
     shader: &wgpu::ShaderModule,
     vertex: Option<&wgpu::ShaderModule>,
 ) -> wgpu::RenderPipeline {
+    let mask = match key.alpha {
+        AlphaMode::Mask { cutoff } => Some(("nara_alpha_cutoff", f64::from(cutoff))),
+        _ => None,
+    };
     let quad_buffer = [Some(if key.normal_mapped {
         normal_vertex_layout()
     } else {
@@ -605,13 +636,16 @@ fn create_pipeline(
             module: shader,
             entry_point: Some(
                 match (key.normal_mapped && key.target.coverage_only, key.alpha) {
-                    (true, AlphaMode2d::Opaque) => "fs_coverage_opaque",
+                    (true, AlphaMode::Opaque) => "fs_coverage_opaque",
                     (true, _) => "fs_coverage_main",
-                    (false, AlphaMode2d::Opaque) => "fs_opaque",
+                    (false, AlphaMode::Opaque) => "fs_opaque",
                     (false, _) => "fs_main",
                 },
             ),
-            compilation_options: Default::default(),
+            compilation_options: wgpu::PipelineCompilationOptions {
+                constants: mask.as_slice(),
+                ..Default::default()
+            },
             targets: &[Some(wgpu::ColorTargetState {
                 format: key.target.format,
                 blend: blend_state(key.alpha, key.target),
@@ -623,20 +657,12 @@ fn create_pipeline(
     })
 }
 
-fn blend_state(alpha: AlphaMode2d, target: DrawTarget) -> Option<wgpu::BlendState> {
-    use wgpu::{BlendComponent, BlendFactor, BlendOperation, BlendState};
+fn blend_state(alpha: AlphaMode, target: DrawTarget) -> Option<wgpu::BlendState> {
+    use wgpu::{BlendFactor, BlendState};
 
     let mut blend = match alpha {
-        AlphaMode2d::Opaque => BlendState::REPLACE,
-        AlphaMode2d::Blend => BlendState::ALPHA_BLENDING,
-        AlphaMode2d::Additive => BlendState {
-            color: BlendComponent {
-                src_factor: BlendFactor::SrcAlpha,
-                dst_factor: BlendFactor::One,
-                operation: BlendOperation::Add,
-            },
-            alpha: BlendComponent::OVER,
-        },
+        AlphaMode::Opaque | AlphaMode::Mask { .. } => BlendState::REPLACE,
+        AlphaMode::Blend(mode) => nara_render_core::gpu::material_blend_state(mode),
     };
     if target.coverage_only {
         blend.color.src_factor = BlendFactor::Zero;
@@ -645,7 +671,7 @@ fn blend_state(alpha: AlphaMode2d, target: DrawTarget) -> Option<wgpu::BlendStat
         blend.alpha.src_factor = BlendFactor::Zero;
         blend.alpha.dst_factor = BlendFactor::One;
     }
-    (target.coverage_only || alpha != AlphaMode2d::Opaque).then_some(blend)
+    (target.coverage_only || alpha.is_blended()).then_some(blend)
 }
 
 fn create_tile_vertex(device: &wgpu::Device, projection: Projection) -> wgpu::ShaderModule {

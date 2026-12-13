@@ -112,7 +112,7 @@ impl Fixture {
             Vec3::new(1.9, 1.9, 0.0),
             Vec3::new(-1.9, 1.9, 0.0),
         ];
-        let mesh = Mesh3d(Arc::new(
+        let mesh = Mesh3d::from_mesh(Arc::new(
             MeshAsset::new(positions, vec![0, 1, 2, 0, 2, 3], attrs).unwrap(),
         ));
         let receiver = world
@@ -156,7 +156,7 @@ impl Fixture {
 }
 
 fn material(base_color: Color, metallic: f32, roughness: f32) -> StandardMaterial {
-    StandardMaterial(Arc::new(
+    StandardMaterial::from_asset(Arc::new(
         Material3dAsset::new(Material3dDescriptor {
             base_color,
             metallic,
@@ -225,7 +225,7 @@ fn visible_camera_lightmap_keeps_priority_over_idle_and_scheduled_probe_pages() 
         .world
         .entity_mut(fixture.receiver)
         .insert(Lightmap3d::new(Arc::new(small), 0));
-    let sky = EnvironmentMap::cubemap(1, std::array::from_fn(|_| vec![[0.0; 3]])).unwrap();
+    let sky = EnvironmentMap::try_cubemap(1, std::array::from_fn(|_| vec![[0.0; 3]])).unwrap();
     let mut capture = ReflectionCapture3d::new(ReflectionCaptureMode::OnDemand);
     capture.capture_layers = probe_layer;
     capture.resolution = 16;
@@ -254,7 +254,7 @@ fn visible_camera_lightmap_keeps_priority_over_idle_and_scheduled_probe_pages() 
         Arc::new(LightmapAtlas3d::from_images(vec![giant_image.clone(), giant_image]).unwrap());
     for layer in [0, 1] {
         fixture.world.spawn((
-            Mesh3d(geometry::quad(Vec2::ONE).unwrap()),
+            Mesh3d::from_mesh(geometry::quad(Vec2::ONE).unwrap()),
             material(Color::WHITE, 0.0, 1.0),
             Lightmap3d::new(Arc::clone(&giant), layer),
             probe_layer,
@@ -612,8 +612,8 @@ fn clearcoat_area_highlight_survives_an_out_of_range_base_lobe() {
         base_color: Color::BLACK,
         metallic: 1.0,
         roughness: 0.18,
-        normal_texture: Some(nara_asset::model::MaterialTexture {
-            image,
+        normal_texture: Some(nara_asset::model::TextureBinding3d {
+            texture: image.into(),
             sampler: nara_asset::image::SamplerDescriptor::NEAREST_CLAMP,
             uv_set: nara_asset::model::TextureUvSet::Uv0,
             uv_transform: nara_asset::model::UvTransform2d::IDENTITY,
@@ -625,7 +625,7 @@ fn clearcoat_area_highlight_survives_an_out_of_range_base_lobe() {
         fixture
             .world
             .entity_mut(fixture.receiver)
-            .insert(StandardMaterial(Arc::new(
+            .insert(StandardMaterial::from_asset(Arc::new(
                 Material3dAsset::new(Material3dDescriptor {
                     clearcoat_factor,
                     ..base.clone()

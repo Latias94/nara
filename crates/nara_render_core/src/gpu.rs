@@ -71,7 +71,8 @@ pub use debug::{DebugDrawDeveloperSet, DebugDrawLayers, DebugDrawPlugin, Develop
 pub use descriptor::{
     RasterPipeline, begin_depth_pass_with_load, begin_raster_pass, bind_group, binding,
     buffer_binding, color_attachment, compute_pipeline, depth_attachment, depth_state,
-    dispatch_compute, sampled_texture_layout, sampler_binding, set_viewport, texture_binding,
+    dispatch_compute, material_blend_state, sampled_texture_layout, sampler_binding, set_viewport,
+    texture_binding,
 };
 pub use device::{
     GpuContext, GpuDeviceErrors, GpuDeviceRequirements, GpuMapBuffer, SharedGpuErrorObserver,

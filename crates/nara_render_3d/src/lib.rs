@@ -47,17 +47,17 @@ mod shadow;
 mod skin;
 #[cfg(feature = "wgpu")]
 mod sky;
-#[cfg(feature = "runtime")]
-mod standard_material;
 #[cfg(feature = "wgpu")]
 pub mod vfx;
 #[cfg(feature = "wgpu")]
-pub use vfx::{GpuParticleEmitter3d, GpuParticleSpawnShape3d};
+pub use vfx::{
+    GpuParticleEmitter3d, GpuParticlePlayback, GpuParticlePlaybackMode, GpuParticleSpawnShape3d,
+};
 #[cfg(feature = "wgpu")]
 mod wind;
 
 #[cfg(feature = "wgpu")]
-pub use wind::{WindField3d, WorldWind3d, WorldWindState3d};
+pub use wind::{WindField3d, WorldWind3d};
 
 #[cfg(feature = "wgpu")]
 mod auto_exposure;
@@ -81,7 +81,7 @@ pub use nara_asset::model::{Material3dAsset, Material3dDescriptor};
 #[cfg(feature = "runtime")]
 pub use nara_render_core::{PresentedMeshDraw, PresentedMeshes3d, TargetMeshes, ViewDraws};
 #[cfg(feature = "runtime")]
-pub use standard_material::{BaseColorRenderImage, StandardMaterial};
+pub use nara_render_data::{AlphaMode, BlendMode, StandardMaterial, TextureRef};
 #[cfg(feature = "runtime")]
 pub const RENDER_3D_CORE_PLUGIN_ID: nara_app::PluginId =
     nara_app::PluginId::new("nara.render.3d.core");
@@ -101,8 +101,9 @@ pub use lod::{
 };
 #[cfg(feature = "wgpu")]
 pub use material::{
-    MATERIAL_3D_HOOK_ABI_VERSION, Material3d, Material3dOptions, Material3dResourceError,
-    Material3dResourceLayout, Material3dShaderAsset, Material3dShaderError, MaterialLayoutTier,
+    MATERIAL_3D_HOOK_ABI_VERSION, Material3d, Material3dOptions, Material3dResourceLayout,
+    Material3dShaderAsset, MaterialBindingError, MaterialBindings, MaterialBuildError,
+    MaterialExtension, MaterialLayoutTier, ShaderCompileError,
 };
 #[cfg(feature = "wgpu")]
 pub use model_scene::{
@@ -151,16 +152,17 @@ pub mod prelude {
     #[cfg(feature = "wgpu")]
     pub use crate::vfx::{
         Billboard3d, BillboardAlignment3d, Decal3d, DecalCoverage3d, DecalMaterial3d,
-        EmissionShape3d, GpuParticleEmitter3d, GpuParticleSpawnShape3d, LifetimeCurve,
-        NotDecalReceiver, ParticleEmitter3d, ParticleSettings3d, ParticleShape3d, Ribbon3d,
-        Trail3d, TrailSettings3d, VfxBlend3d, VfxBlendMode, VfxSimulationSet,
+        EmissionShape3d, GpuParticleEmitter3d, GpuParticlePlayback, GpuParticlePlaybackMode,
+        GpuParticleSpawnShape3d, LifetimeCurve, NotDecalReceiver, ParticleEmitter3d,
+        ParticleSettings3d, ParticleShape3d, Ribbon3d, Trail3d, TrailSettings3d, VfxBlend3d,
+        VfxBlendMode, VfxSimulationSet,
     };
     #[cfg(feature = "wgpu")]
     pub use crate::{
         AmbientLight, AreaLight3d, AtmosphereLut, AtmosphericSky3d, AutoExposure3d,
         DayNightCycle3d, DayNightMoonLight, DayNightSample, DayNightSunLight, DirectionalLight,
         EnvironmentMap, EnvironmentSettings3d, FeatureDescriptor, FeatureFlags, Fog3d, FogMode3d,
-        GtaoSettings, ImageRef3d, IrradianceProbe3d, IrradianceSh3d, LightCookie3d, Lightmap3d,
+        GtaoSettings, IrradianceProbe3d, IrradianceSh3d, LightCookie3d, Lightmap3d,
         Lightmap3dSource, LightmapAtlas3d, LightmapUvRect, LightmapUvSet, LodGroup3d,
         LodGroup3dHandles, LodLevel3d, LodLevel3dHandles, LodSettings3d, LodState, Material3d,
         Material3dOptions, Material3dShaderAsset, MaterialInstanceData3d, MaterialLayoutTier,
@@ -172,15 +174,14 @@ pub mod prelude {
         RenderFeature3dAppExt, RenderFeature3dCascades, RenderFeature3dLighting,
         RenderFeature3dPrepare, RenderFeature3dStage, RenderFeature3dView, RenderLayers,
         SELECTION_OUTLINE_3D_PASS_ID, ShadowBias3d, ShadowConfig3d, ShadowLodPolicy, SkinnedMesh,
-        Skybox, SpotLight, TemporalJitter3d, ViewBlackboard, ViewFrameContext3d, ViewMetadata,
-        ViewTemporalContext, WindField3d, WorldWind3d, WorldWindState3d, geometry,
-        set_weight_by_name,
+        Skybox, SpotLight, TemporalJitter3d, TextureRef, ViewBlackboard, ViewFrameContext3d,
+        ViewMetadata, ViewTemporalContext, WindField3d, WorldWind3d, geometry, set_weight_by_name,
     };
     #[cfg(feature = "runtime")]
     pub use crate::{
-        BaseColorRenderImage, Camera3d, CameraCut3d, CameraLightingCut3d, CameraShading3d,
-        DepthOfFieldSettings, Material3dAsset, Material3dDescriptor, MotionBlurSettings,
-        MsaaSamples, OutlineSettings3d, Projection3d, SsrSettings, StandardMaterial, TaaSettings,
+        Camera3d, CameraCut3d, CameraLightingCut3d, CameraShading3d, DepthOfFieldSettings,
+        Material3dAsset, Material3dDescriptor, MotionBlurSettings, MsaaSamples, OutlineSettings3d,
+        Projection3d, SsrSettings, StandardMaterial, TaaSettings,
     };
     #[cfg(feature = "wgpu")]
     pub use nara_render_core::prelude::{

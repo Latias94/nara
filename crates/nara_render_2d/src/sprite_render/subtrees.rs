@@ -1,6 +1,8 @@
 use std::collections::HashMap;
 
-use nara_asset::{AssetLoadSet, AssetProductRef, AssetServer, AssetStates, Assets, Handle};
+use nara_asset::{
+    AssetLoadSet, AssetProductRef, AssetServer, AssetSlot, AssetStates, Assets, Handle,
+};
 use nara_ecs::{
     Commands, Entity, Has, IntoScheduleConfigs, Local, Or, Query, Res, ResMut, Resource,
     SystemParam, With,
@@ -14,18 +16,23 @@ use nara_scene::{
     spatial::{GlobalTransform2d, InheritedVisibility},
 };
 
-use nara_render_core::image::{ImageAsset, PreparedImageSnapshot};
+use nara_render_core::image::{ImageAsset, PreparedImageResource, PreparedImageSnapshot};
+use nara_render_data::TextureRef;
 
-use crate::mesh2d::hydration::{AssetRequest, ready_product};
+use crate::mesh2d::{
+    Mesh2d, Mesh2dSourceHydrationSet,
+    hydration::{AssetRequest, ready_product},
+};
 
-use super::NormalMapState;
+use super::{NormalMapState, PreparedTexture2d};
 
 pub(super) fn install(app: &mut nara_app::App) -> Result<(), nara_app::PluginError> {
     app.init_resource::<ExtractedSubtrees>()?.add_systems(
         nara_app::CoreStage::TaskUpdate,
         request_draw_images
             .after(AssetLoadSet::Publish)
-            .after(SceneUpdateSet),
+            .after(SceneUpdateSet)
+            .after(Mesh2dSourceHydrationSet),
     )?;
     Ok(())
 }
@@ -38,7 +45,8 @@ struct ImageRequest {
 
 #[derive(SystemParam)]
 struct DrawImageSources<'w, 's> {
-    meshes: Query<'w, 's, (Entity, &'static MultiMesh2d)>,
+    meshes: Query<'w, 's, (Entity, &'static Mesh2d)>,
+    multi_meshes: Query<'w, 's, (Entity, &'static MultiMesh2d)>,
     skins: Query<'w, 's, (Entity, &'static MeshSkin2d)>,
     emitters: Query<'w, 's, (Entity, &'static GpuParticleEmitter2d)>,
 }
@@ -54,9 +62,20 @@ fn request_draw_images(
     let (Some(mut server), Some(images), Some(states)) = (server, images, states) else {
         return;
     };
-    let mesh_requests = sources.meshes.iter().flat_map(|(entity, mesh)| {
+    let mesh_requests = sources.meshes.iter().map(|(entity, mesh)| {
+        (
+            entity,
+            None,
+            mesh.texture.as_ref().and_then(TextureRef::product_ref),
+        )
+    });
+    let multi_mesh_requests = sources.multi_meshes.iter().flat_map(|(entity, mesh)| {
         [
-            (entity, mesh.texture, mesh.texture_source),
+            (
+                entity,
+                None,
+                mesh.texture.as_ref().and_then(TextureRef::product_ref),
+            ),
             (entity, mesh.normal_map, mesh.normal_map_source),
         ]
     });
@@ -68,7 +87,11 @@ fn request_draw_images(
         .emitters
         .iter()
         .map(|(entity, emitter)| (entity, emitter.texture, emitter.texture_source));
-    for (entity, handle, reference) in mesh_requests.chain(skin_requests).chain(particle_requests) {
+    for (entity, handle, reference) in mesh_requests
+        .chain(multi_mesh_requests)
+        .chain(skin_requests)
+        .chain(particle_requests)
+    {
         let (None, Some(reference)) = (handle, reference) else {
             continue;
         };
@@ -94,7 +117,7 @@ pub(crate) struct ExtractedMultiMesh2d {
     pub global: GlobalTransform2d,
     pub layers: RenderLayers,
     pub unlit: bool,
-    pub texture: Option<PreparedImageSnapshot>,
+    pub texture: Option<PreparedTexture2d>,
     pub normal: NormalMapState,
 }
 
@@ -132,6 +155,27 @@ pub(crate) struct SubtreeAssets<'w> {
 }
 
 impl SubtreeAssets<'_> {
+    pub(crate) fn texture(
+        &self,
+        texture: Option<&TextureRef>,
+    ) -> Option<Option<PreparedTexture2d>> {
+        let Some(texture) = texture else {
+            return Some(None);
+        };
+        Some(Some(match texture {
+            TextureRef::Image(AssetSlot::Product(product)) => {
+                PreparedTexture2d::Product(*product, self.image(None, Some(*product))??)
+            }
+            TextureRef::Image(AssetSlot::Handle(handle)) => {
+                PreparedTexture2d::Image(self.image(Some(*handle), None)??)
+            }
+            TextureRef::Image(AssetSlot::Inline(image)) => {
+                PreparedTexture2d::Inline(PreparedImageResource::from_image(image))
+            }
+            TextureRef::RenderTarget(handle) => PreparedTexture2d::RenderTarget(*handle),
+        }))
+    }
+
     pub(crate) fn image(
         &self,
         handle: Option<Handle<ImageAsset>>,
@@ -169,14 +213,14 @@ pub(super) fn extract_subtrees(
     extracted.multi_meshes.clear();
     for (entity, mesh, global, visibility, layers, unlit) in &meshes {
         if visibility.is_some_and(|visibility| !visibility.get())
-            || mesh.instances.as_slice().is_empty()
+            || mesh.visible_instances().is_empty()
             || !mesh.size.is_finite()
             || mesh.size.cmpeq(nara_core::Vec2::ZERO).any()
             || !mesh.z_order.is_finite()
         {
             continue;
         }
-        let Some(texture) = assets.image(mesh.texture, mesh.texture_source) else {
+        let Some(texture) = assets.texture(mesh.texture.as_ref()) else {
             continue;
         };
         let unlit = unlit || !mesh.lit;

@@ -1,23 +1,49 @@
 use std::sync::Arc;
 
-use nara_asset::model::{
-    Material3dAsset, Material3dAssetError, Material3dDescriptor, MaterialAlphaMode,
-    MaterialTexture, ShadingModel3d,
+use nara_asset::{
+    AlphaMode, AssetProductRef, AssetSlot, Handle,
+    model::{
+        Material3dAsset, Material3dAssetError, Material3dDescriptor, ShadingModel3d,
+        TextureBinding3d,
+    },
 };
-use nara_core::{Color, Vec2, Vec3};
+use nara_core::{Color, LinearRgb, Vec2};
 use nara_ecs::Component;
-
-use nara_render_core::RenderImage2d;
+use nara_reflect::Schema;
 
 /// A shared metallic-roughness material for a mesh instance.
 ///
 /// Fluent factor edits sanitize inputs and reuse the asset allocation when uniquely owned.
 /// Texture edits replace nonfinite UV transform components with their identity values.
 /// Fallible edits return validation errors for invalid inputs.
-#[derive(Debug, Default, Clone, Component)]
-pub struct StandardMaterial(pub Arc<Material3dAsset>);
+#[derive(Debug, Clone, PartialEq, Eq, Component, Schema)]
+#[schema(
+    id = "nara.StandardMaterial",
+    version = 1,
+    alias = "Standard Material",
+    transparent
+)]
+pub struct StandardMaterial(pub AssetSlot<Material3dAsset>);
+
+impl Default for StandardMaterial {
+    fn default() -> Self {
+        Self::from_asset(Material3dAsset::default())
+    }
+}
 
 impl StandardMaterial {
+    pub fn from_asset(asset: impl Into<Arc<Material3dAsset>>) -> Self {
+        Self(AssetSlot::inline(asset))
+    }
+
+    pub const fn product(reference: AssetProductRef) -> Self {
+        Self(AssetSlot::product(reference))
+    }
+
+    pub const fn handle(handle: Handle<Material3dAsset>) -> Self {
+        Self(AssetSlot::handle(handle))
+    }
+
     /// Creates a material with the given linear RGBA color and default PBR factors.
     #[must_use]
     pub fn from_color(color: Color) -> Self {
@@ -68,21 +94,17 @@ impl StandardMaterial {
 
     /// Sets linear RGB emission, including HDR values. Negative or nonfinite channels become zero.
     #[must_use]
-    pub fn emissive(self, emissive: Vec3) -> Self {
+    pub fn emissive(self, emissive: impl Into<LinearRgb>) -> Self {
         self.edit_sanitized(|descriptor| {
-            descriptor.emissive = Vec3::new(
-                nonnegative_factor(emissive.x),
-                nonnegative_factor(emissive.y),
-                nonnegative_factor(emissive.z),
-            );
+            descriptor.emissive = emissive.into().map(nonnegative_factor);
         })
     }
 
     /// Sets alpha handling. Negative or nonfinite mask cutoffs become zero.
     #[must_use]
-    pub fn alpha_mode(self, alpha_mode: MaterialAlphaMode) -> Self {
+    pub fn alpha_mode(self, alpha_mode: AlphaMode) -> Self {
         let alpha_mode = match alpha_mode {
-            MaterialAlphaMode::Mask { cutoff } => MaterialAlphaMode::Mask {
+            AlphaMode::Mask { cutoff } => AlphaMode::Mask {
                 cutoff: nonnegative_factor(cutoff),
             },
             mode => mode,
@@ -132,7 +154,7 @@ impl StandardMaterial {
     #[must_use]
     pub fn sheen(self, color: Color, roughness: f32) -> Self {
         self.edit_sanitized(|descriptor| {
-            descriptor.sheen_color = unit_rgb(Vec3::new(color.r, color.g, color.b), 0.0);
+            descriptor.sheen_color = unit_rgb(color.into(), 0.0);
             descriptor.sheen_roughness = unit_factor(roughness, 0.0);
         })
     }
@@ -166,9 +188,9 @@ impl StandardMaterial {
     /// Sets the linear RGB transmission at the given world-space distance.
     /// Nonpositive distances and NaN use infinity, which disables absorption.
     #[must_use]
-    pub fn attenuation(self, color: Vec3, distance: f32) -> Self {
+    pub fn attenuation(self, color: impl Into<LinearRgb>, distance: f32) -> Self {
         self.edit_sanitized(|descriptor| {
-            descriptor.attenuation_color = unit_rgb(color, 1.0);
+            descriptor.attenuation_color = unit_rgb(color.into(), 1.0);
             descriptor.attenuation_distance = if distance > 0.0 {
                 distance
             } else {
@@ -200,7 +222,7 @@ impl StandardMaterial {
 
     /// Sets the base-color texture. `None` clears the slot.
     #[must_use]
-    pub fn base_color_texture(self, texture: impl Into<Option<MaterialTexture>>) -> Self {
+    pub fn base_color_texture(self, texture: impl Into<Option<TextureBinding3d>>) -> Self {
         self.edit_sanitized(|descriptor| {
             descriptor.base_color_texture = sanitized_texture(texture.into());
         })
@@ -208,7 +230,7 @@ impl StandardMaterial {
 
     /// Sets the metallic-roughness texture. `None` clears the slot.
     #[must_use]
-    pub fn metallic_roughness_texture(self, texture: impl Into<Option<MaterialTexture>>) -> Self {
+    pub fn metallic_roughness_texture(self, texture: impl Into<Option<TextureBinding3d>>) -> Self {
         self.edit_sanitized(|descriptor| {
             descriptor.metallic_roughness_texture = sanitized_texture(texture.into());
         })
@@ -216,7 +238,7 @@ impl StandardMaterial {
 
     /// Sets the normal map. `None` clears the slot.
     #[must_use]
-    pub fn normal_map(self, texture: impl Into<Option<MaterialTexture>>) -> Self {
+    pub fn normal_map(self, texture: impl Into<Option<TextureBinding3d>>) -> Self {
         self.edit_sanitized(|descriptor| {
             descriptor.normal_texture = sanitized_texture(texture.into());
         })
@@ -224,7 +246,7 @@ impl StandardMaterial {
 
     /// Sets the occlusion texture. `None` clears the slot.
     #[must_use]
-    pub fn occlusion_texture(self, texture: impl Into<Option<MaterialTexture>>) -> Self {
+    pub fn occlusion_texture(self, texture: impl Into<Option<TextureBinding3d>>) -> Self {
         self.edit_sanitized(|descriptor| {
             descriptor.occlusion_texture = sanitized_texture(texture.into());
         })
@@ -232,7 +254,7 @@ impl StandardMaterial {
 
     /// Sets the emissive texture. `None` clears the slot.
     #[must_use]
-    pub fn emissive_texture(self, texture: impl Into<Option<MaterialTexture>>) -> Self {
+    pub fn emissive_texture(self, texture: impl Into<Option<TextureBinding3d>>) -> Self {
         self.edit_sanitized(|descriptor| {
             descriptor.emissive_texture = sanitized_texture(texture.into());
         })
@@ -251,14 +273,14 @@ impl StandardMaterial {
     }
 
     /// Sets the linear RGB emission, including values above one for HDR.
-    pub fn with_emissive(self, emissive: Vec3) -> Result<Self, Material3dAssetError> {
-        self.try_with_descriptor(|descriptor| descriptor.emissive = emissive)
+    pub fn with_emissive(
+        self,
+        emissive: impl Into<LinearRgb>,
+    ) -> Result<Self, Material3dAssetError> {
+        self.try_with_descriptor(|descriptor| descriptor.emissive = emissive.into())
     }
 
-    pub fn with_alpha_mode(
-        self,
-        alpha_mode: MaterialAlphaMode,
-    ) -> Result<Self, Material3dAssetError> {
+    pub fn with_alpha_mode(self, alpha_mode: AlphaMode) -> Result<Self, Material3dAssetError> {
         self.try_with_descriptor(|descriptor| descriptor.alpha_mode = alpha_mode)
     }
 
@@ -279,14 +301,14 @@ impl StandardMaterial {
     /// Sets the base-color image and its sampling parameters. `None` clears the slot.
     pub fn with_base_color_texture(
         self,
-        texture: impl Into<Option<MaterialTexture>>,
+        texture: impl Into<Option<TextureBinding3d>>,
     ) -> Result<Self, Material3dAssetError> {
         self.try_with_descriptor(|descriptor| descriptor.base_color_texture = texture.into())
     }
 
     pub fn with_metallic_roughness_texture(
         self,
-        texture: impl Into<Option<MaterialTexture>>,
+        texture: impl Into<Option<TextureBinding3d>>,
     ) -> Result<Self, Material3dAssetError> {
         self.try_with_descriptor(|descriptor| {
             descriptor.metallic_roughness_texture = texture.into()
@@ -296,7 +318,7 @@ impl StandardMaterial {
     /// Sets the normal map and its sampling parameters. `None` clears the slot.
     pub fn with_normal_map(
         self,
-        texture: impl Into<Option<MaterialTexture>>,
+        texture: impl Into<Option<TextureBinding3d>>,
     ) -> Result<Self, Material3dAssetError> {
         self.try_with_descriptor(|descriptor| descriptor.normal_texture = texture.into())
     }
@@ -307,7 +329,7 @@ impl StandardMaterial {
 
     pub fn with_occlusion_texture(
         self,
-        texture: impl Into<Option<MaterialTexture>>,
+        texture: impl Into<Option<TextureBinding3d>>,
     ) -> Result<Self, Material3dAssetError> {
         self.try_with_descriptor(|descriptor| descriptor.occlusion_texture = texture.into())
     }
@@ -318,23 +340,9 @@ impl StandardMaterial {
 
     pub fn with_emissive_texture(
         self,
-        texture: impl Into<Option<MaterialTexture>>,
+        texture: impl Into<Option<TextureBinding3d>>,
     ) -> Result<Self, Material3dAssetError> {
         self.try_with_descriptor(|descriptor| descriptor.emissive_texture = texture.into())
-    }
-
-    /// Bundles this material with a live base-color image override for a mesh entity.
-    pub fn with_base_color_render_image(
-        self,
-        image: nara_asset::Handle<RenderImage2d>,
-    ) -> (Self, BaseColorRenderImage) {
-        (self, BaseColorRenderImage(image))
-    }
-
-    /// Edits the descriptor in one operation. An invalid edit retains the original material.
-    #[must_use]
-    pub fn with_descriptor(self, edit: impl FnOnce(&mut Material3dDescriptor)) -> Self {
-        self.edit_sanitized(edit)
     }
 
     /// Edits and validates the full descriptor, returning the asset validation error on failure.
@@ -347,8 +355,14 @@ impl StandardMaterial {
     }
 
     fn edit_sanitized(mut self, edit: impl FnOnce(&mut Material3dDescriptor)) -> Self {
-        // Keep the previous valid asset if the validator ever rejects a sanitized edit.
-        let _ = self.edit_descriptor(edit);
+        if let Err(error) = self.edit_descriptor(edit) {
+            nara_app::diagnostics::emit_diagnostic_to_tracing(&nara_core::Diagnostic {
+                severity: nara_core::DiagnosticSeverity::Warning,
+                code: Some("render3d.material-edit".into()),
+                message: error.to_string(),
+                location: None,
+            });
+        }
         self
     }
 
@@ -356,13 +370,16 @@ impl StandardMaterial {
         &mut self,
         edit: impl FnOnce(&mut Material3dDescriptor),
     ) -> Result<(), Material3dAssetError> {
-        let mut descriptor = self.0.descriptor().clone();
+        let AssetSlot::Inline(current) = &mut self.0 else {
+            return Err(Material3dAssetError::ReferencedMaterial);
+        };
+        let mut descriptor = current.descriptor().clone();
         edit(&mut descriptor);
         let material = Material3dAsset::new(descriptor)?;
-        if let Some(current) = Arc::get_mut(&mut self.0) {
-            *current = material;
+        if let Some(unique) = Arc::get_mut(current) {
+            *unique = material;
         } else {
-            self.0 = Arc::new(material);
+            *current = Arc::new(material);
         }
         Ok(())
     }
@@ -376,12 +393,8 @@ fn unit_factor(value: f32, nan_default: f32) -> f32 {
     }
 }
 
-fn unit_rgb(color: Vec3, nan_default: f32) -> Vec3 {
-    Vec3::new(
-        unit_factor(color.x, nan_default),
-        unit_factor(color.y, nan_default),
-        unit_factor(color.z, nan_default),
-    )
+fn unit_rgb(color: LinearRgb, nan_default: f32) -> LinearRgb {
+    color.map(|channel| unit_factor(channel, nan_default))
 }
 
 fn nonnegative_factor(value: f32) -> f32 {
@@ -396,7 +409,7 @@ fn finite_or(value: f32, fallback: f32) -> f32 {
     if value.is_finite() { value } else { fallback }
 }
 
-fn sanitized_texture(texture: Option<MaterialTexture>) -> Option<MaterialTexture> {
+fn sanitized_texture(texture: Option<TextureBinding3d>) -> Option<TextureBinding3d> {
     texture.map(|mut texture| {
         let uv = &mut texture.uv_transform;
         uv.offset = Vec2::new(finite_or(uv.offset.x, 0.0), finite_or(uv.offset.y, 0.0));
@@ -405,13 +418,3 @@ fn sanitized_texture(texture: Option<MaterialTexture>) -> Option<MaterialTexture
         texture
     })
 }
-
-/// Runtime base-color texture override on a mesh's [`StandardMaterial`].
-///
-/// Register the producer as an image target in the same render frame. Visible draws declare
-/// the image read automatically, and the target scheduler rejects feedback cycles. The image
-/// uses the base-color slot's sampler and UV mapping, or their defaults for an untextured asset.
-/// The handle belongs to the mesh instance. Scene and cooked material formats store asset textures.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Component)]
-#[require(StandardMaterial)]
-pub struct BaseColorRenderImage(pub nara_asset::Handle<RenderImage2d>);

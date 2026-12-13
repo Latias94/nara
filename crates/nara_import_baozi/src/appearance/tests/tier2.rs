@@ -35,27 +35,39 @@ fn glb_maps_tier2_materials_and_color_0_with_per_primitive_variants() {
     assert_eq!(descriptor.ior, 1.7);
     assert_eq!(descriptor.thickness_factor, 0.375);
     assert_eq!(descriptor.attenuation_distance, 6.0);
-    assert_eq!(descriptor.attenuation_color, Vec3::new(0.25, 0.5, 0.75));
+    assert_eq!(
+        descriptor.attenuation_color,
+        nara_core::LinearRgb::new(0.25, 0.5, 0.75)
+    );
     assert_eq!(descriptor.anisotropy_strength, 0.5);
     assert_eq!(descriptor.anisotropy_rotation, -0.25);
     assert_eq!(descriptor.height_scale, 0.125);
     assert_eq!(descriptor.subsurface_factor, 0.0);
     for texture in [
-        descriptor.transmission_texture,
-        descriptor.thickness_texture,
-        descriptor.anisotropy_texture,
+        descriptor.transmission_texture.as_ref(),
+        descriptor.thickness_texture.as_ref(),
+        descriptor.anisotropy_texture.as_ref(),
     ] {
         let texture = texture.unwrap();
         assert_eq!(texture.uv_set, TextureUvSet::Uv0);
-        let image = bundle.get(texture.image).unwrap();
+        let image = bundle.get(texture.texture.product_ref().unwrap()).unwrap();
         assert_eq!(image.kind, NpakEntryKind::Image);
         assert_eq!(
             ImageAsset::from_cooked(&image.bytes).unwrap().color_space(),
             ImageColorSpace::Linear
         );
     }
-    let height = descriptor.height_texture.unwrap();
-    assert_ne!(height.image, descriptor.transmission_texture.unwrap().image);
+    let height = descriptor.height_texture.as_ref().unwrap();
+    assert_ne!(
+        height.texture.product_ref().unwrap(),
+        descriptor
+            .transmission_texture
+            .as_ref()
+            .unwrap()
+            .texture
+            .product_ref()
+            .unwrap()
+    );
     assert_eq!(height.uv_set, TextureUvSet::Uv1);
     assert_eq!(height.uv_transform.offset, Vec2::new(0.25, 0.5));
     assert_eq!(height.uv_transform.scale, Vec2::splat(0.5));

@@ -6,7 +6,7 @@ use nara_ecs::Component;
 use nara_reflect::{ComponentCodecError, Schema, SchemaValue};
 use nara_scene::spatial::Transform2d;
 
-use crate::{AlphaMode2d, TextureRegion};
+use crate::{AlphaMode, TextureRegion};
 
 /// The authored settings of a particle emitter. Live particles are kept separately.
 #[derive(Debug, Default, Clone, PartialEq, Component, Schema)]
@@ -86,7 +86,7 @@ impl ParticleEmitter2d {
         self.config.sort_key = sort_key;
     }
 
-    pub fn set_alpha_mode(&mut self, alpha_mode: AlphaMode2d) {
+    pub fn set_alpha_mode(&mut self, alpha_mode: AlphaMode) {
         self.config.alpha_mode = alpha_mode;
     }
 }
@@ -216,7 +216,7 @@ pub struct ParticleEmitterConfig {
     pub texture: Option<AssetProductRef>,
     /// Normalized UV region for atlas-backed quads. `None` uses the whole image.
     pub texture_region: Option<TextureRegion>,
-    pub alpha_mode: AlphaMode2d,
+    pub alpha_mode: AlphaMode,
     /// Local particles follow the emitter's current transform. World particles inherit the
     /// emitter's transform at birth and then move independently in world space.
     pub local_space: bool,
@@ -248,7 +248,7 @@ impl Default for ParticleEmitterConfig {
             color_stops: None,
             texture: None,
             texture_region: None,
-            alpha_mode: AlphaMode2d::Blend,
+            alpha_mode: AlphaMode::Blend(nara_asset::BlendMode::Straight),
             local_space: false,
             seed: 0,
             layer: 0,

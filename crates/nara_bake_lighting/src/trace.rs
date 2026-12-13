@@ -5,7 +5,7 @@ use std::{
 
 use nara_asset::{
     image::{ImageAsset, SamplerDescriptor},
-    model::{MaterialAlphaMode, TextureUvSet, UvTransform2d},
+    model::{AlphaMode, TextureUvSet, UvTransform2d},
 };
 use nara_core::{Vec2, Vec3, Vec4};
 use nara_render_data::{IrradianceSh3d, RenderLayers};
@@ -24,7 +24,7 @@ pub(super) struct Triangle {
     pub(super) normal: Vec3,
     pub(super) albedo: Vec3,
     pub(super) emissive: Vec3,
-    pub(super) alpha_mode: MaterialAlphaMode,
+    pub(super) alpha_mode: AlphaMode,
     pub(super) double_sided: bool,
     pub(super) layers: RenderLayers,
     pub(super) casts_shadows: bool,
@@ -105,9 +105,9 @@ impl Triangle {
 
     fn ray_is_blocked(&self, bary: Vec2) -> bool {
         match self.alpha_mode {
-            MaterialAlphaMode::Blend => false,
-            MaterialAlphaMode::Mask { cutoff } => self.opacity_at(bary) >= cutoff,
-            MaterialAlphaMode::Opaque => true,
+            AlphaMode::Blend(_) => false,
+            AlphaMode::Mask { cutoff } => self.opacity_at(bary) >= cutoff,
+            AlphaMode::Opaque => true,
         }
     }
 

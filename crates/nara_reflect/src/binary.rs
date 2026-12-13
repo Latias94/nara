@@ -12,7 +12,7 @@ use std::{
 use nara_core::source::{AssetProductRef, AssetRef, AssetReferenceDemand, ImportedProductId};
 use nara_core::{
     Aabb3d, Affine3A, AssetId, BoundingSphere, CollisionLayerMask, Color, EntityUuid, IVec3,
-    InputSeatId, Mat3, Mat4, Quat, Ray3d, RenderLayerMask, UVec3, Vec2, Vec3, Vec4,
+    InputSeatId, LinearRgb, Mat3, Mat4, Quat, Ray3d, RenderLayerMask, UVec3, Vec2, Vec3, Vec4,
 };
 use serde::{
     Deserialize, Deserializer, Serialize, Serializer,
@@ -605,6 +605,7 @@ math_field!(Vec2, new, 2, x, y);
 math_field!(Vec3, new, 3, x, y, z);
 math_field!(Vec4, new, 4, x, y, z, w);
 math_field!(Color, rgba, 4, r, g, b, a);
+math_field!(LinearRgb, new, 3, r, g, b);
 math_field!(IVec3, new, 3, x, y, z);
 math_field!(UVec3, new, 3, x, y, z);
 math_field!(Quat, from_xyzw, 4, x, y, z, w);

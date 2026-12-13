@@ -4,9 +4,9 @@ use nara_core::{AssetId, Vec4};
 use nara_render_data::{SpriteMaterialCodecError, SpriteMaterialData};
 
 use super::{
-    AlphaMode2d, Material2dBinding, Material2dDeclaration, Material2dGeneration,
+    AlphaMode, Material2dBinding, Material2dDeclaration, Material2dGeneration,
     MaterialDeclarationError, MaterialParameterKind, MaterialParameterLayout,
-    MaterialParameterValue, MaterialUniformField, MaterialUpdateError,
+    MaterialParameterValue, MaterialUniformField,
 };
 
 /// A stock sprite material descriptor that can be bound to a validated shader generation.
@@ -90,7 +90,7 @@ fn sprite_material_declaration() -> Result<Material2dDeclaration, MaterialDeclar
     Material2dDeclaration::new(
         "nara.sprite-material",
         1,
-        AlphaMode2d::Blend,
+        AlphaMode::Blend(nara_asset::BlendMode::Straight),
         layout,
         Vec::new(),
     )
@@ -103,7 +103,9 @@ pub enum SpriteMaterialAssetError {
     #[error(transparent)]
     Declaration(#[from] MaterialDeclarationError),
     #[error(transparent)]
-    Material(#[from] MaterialUpdateError),
+    Shader(#[from] super::ShaderCompileError),
+    #[error(transparent)]
+    Binding(#[from] super::MaterialBindingError),
 }
 
 #[cfg(all(test, feature = "material-authoring"))]

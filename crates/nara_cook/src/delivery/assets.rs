@@ -48,7 +48,7 @@ use nara_scene::{
         SceneDocument, TilemapSource,
         prefab::{PrefabError, PrefabOverrideError, expand_prefabs},
     },
-    components::{Mesh3dSource, ModelScene3dSource, SpriteAnimatorSource, StandardMaterialSource},
+    components::{Mesh3d, ModelScene3dSource, SpriteAnimatorSource, StandardMaterial},
     cook::{CookSceneError, PrefabCook, cook_flattened_scene},
     cooked::{CookedPrefab, CookedRegistry, CookedScene, PreparedScene, UnknownComponentPolicy},
 };
@@ -1252,25 +1252,40 @@ fn record_component_links(
             }
         }
         let material = row
-            .get::<StandardMaterialSource>()
-            .map(|source| source.material);
-        if let Some(mesh) = row.get::<Mesh3dSource>() {
-            links.record_draw(owner, mesh.mesh, material);
+            .get::<StandardMaterial>()
+            .and_then(|source| source.0.product_ref());
+        if let Some(mesh) = row.get::<Mesh3d>().and_then(|mesh| mesh.0.product_ref()) {
+            links.record_draw(owner, mesh, material);
         }
         if let Some(multi) = row.get::<MultiMesh3d>() {
-            if let Some(mesh) = multi.mesh_source {
+            if let Some(mesh) = multi.mesh.product_ref() {
                 links
                     .product_kinds
                     .push((owner, mesh, NpakEntryKind::Mesh, true));
-                links.record_draw(owner, mesh, multi.material_source.or(material));
+                links.record_draw(
+                    owner,
+                    mesh,
+                    multi
+                        .material
+                        .as_ref()
+                        .and_then(nara_asset::AssetSlot::product_ref)
+                        .or(material),
+                );
             }
-            if let Some(material) = multi.material_source {
+            if let Some(material) = multi
+                .material
+                .as_ref()
+                .and_then(nara_asset::AssetSlot::product_ref)
+            {
                 links
                     .product_kinds
                     .push((owner, material, NpakEntryKind::Material3d, true));
             }
         }
-        if let Some(image) = row.get::<LightCookie3d>().and_then(|cookie| cookie.image) {
+        if let Some(image) = row
+            .get::<LightCookie3d>()
+            .and_then(|cookie| cookie.texture.as_ref()?.product_ref())
+        {
             links
                 .product_kinds
                 .push((owner, image, NpakEntryKind::Image, true));
@@ -1303,11 +1318,17 @@ fn record_component_links(
         }
         if let Some(lod) = row.get::<LodGroup3d>() {
             for level in &lod.levels {
-                links.record_draw(owner, level.mesh, level.material.or(material));
-                links
-                    .product_kinds
-                    .push((owner, level.mesh, NpakEntryKind::Mesh, true));
-                if let Some(material) = level.material {
+                let override_material = level
+                    .material
+                    .as_ref()
+                    .and_then(nara_asset::AssetSlot::product_ref);
+                if let Some(mesh) = level.mesh.product_ref() {
+                    links.record_draw(owner, mesh, override_material.or(material));
+                    links
+                        .product_kinds
+                        .push((owner, mesh, NpakEntryKind::Mesh, true));
+                }
+                if let Some(material) = override_material {
                     links
                         .product_kinds
                         .push((owner, material, NpakEntryKind::Material3d, true));
@@ -1341,9 +1362,14 @@ fn record_component_links(
             }
         }
         if let Some(mesh) = row.get::<MultiMesh2d>() {
-            for image in [mesh.texture_source, mesh.normal_map_source]
-                .into_iter()
-                .flatten()
+            for image in [
+                mesh.texture
+                    .as_ref()
+                    .and_then(nara_asset::TextureRef::product_ref),
+                mesh.normal_map_source,
+            ]
+            .into_iter()
+            .flatten()
             {
                 links
                     .product_kinds

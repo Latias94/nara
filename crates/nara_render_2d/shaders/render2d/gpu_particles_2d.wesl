@@ -1,5 +1,7 @@
 import package::render2d::atlas::atlas_texel_centers;
 
+override nara_alpha_cutoff: f32 = -1.0;
+
 struct Particle {
     displacement: vec2f,
     velocity: vec2f,
@@ -85,7 +87,7 @@ fn cs_plan() {
         dead_ranks[index] = free;
         free += count;
     }
-    var wanted = select(0u, sim.counts.w, args.started == 0u);
+    var wanted = sim.modes.z + select(0u, sim.counts.w, args.started == 0u);
     if sim.modes.y == 0u {
         let emissions = sim.emission.x * sim.gravity_drag_dt.w + args.remainder;
         args.remainder = fract(emissions);
@@ -209,5 +211,12 @@ fn fs_opaque(input: ParticleOutput) -> @location(0) vec4f {
 
 @fragment
 fn fs_main(input: ParticleOutput) -> @location(0) vec4f {
-    return sample_particle(input) * input.color;
+    let color = sample_particle(input) * input.color;
+    if nara_alpha_cutoff >= 0.0 {
+        if color.a < nara_alpha_cutoff {
+            discard;
+        }
+        return vec4f(color.rgb, 1.0);
+    }
+    return color;
 }

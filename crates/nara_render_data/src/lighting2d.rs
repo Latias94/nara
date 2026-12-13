@@ -193,6 +193,16 @@ pub struct LightOccluder2d {
     pub half_extents: Vec2,
 }
 
+impl LightOccluder2d {
+    /// Creates a centered blocker from its full local size.
+    #[must_use]
+    pub fn rect(size: Vec2) -> Self {
+        Self {
+            half_extents: size * 0.5,
+        }
+    }
+}
+
 impl Default for LightOccluder2d {
     fn default() -> Self {
         Self {

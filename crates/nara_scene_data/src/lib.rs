@@ -12,7 +12,10 @@ mod lifecycle;
 mod name;
 #[cfg(any(feature = "authoring", feature = "cooked"))]
 pub mod prefab_identity;
+#[cfg(feature = "schema")]
+pub mod render_assets;
 pub mod spatial;
+pub mod spline;
 
 #[cfg(any(feature = "authoring", feature = "cooked"))]
 pub use animation_targets::AnimationTargetBindings;

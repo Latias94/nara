@@ -2285,8 +2285,8 @@ fn cook_validates_builtin_render_ui_particle_and_stream_audio_links_for_scenes_a
     let valid_lod = LodGroup3d {
         levels: vec![LodLevel3d {
             max_distance: Some(15.0),
-            mesh: mesh_ref,
-            material: Some(material3d_ref),
+            mesh: mesh_ref.into(),
+            material: Some(material3d_ref.into()),
         }],
         hysteresis: 0.5,
     };
@@ -2429,7 +2429,7 @@ template Hud {
         row.set(&LodGroup3d {
             levels: vec![LodLevel3d {
                 max_distance: Some(10.0),
-                mesh: png_ref,
+                mesh: png_ref.into(),
                 material: None,
             }],
             hysteresis: 0.0,
@@ -2451,8 +2451,8 @@ template Hud {
         row.set(&LodGroup3d {
             levels: vec![LodLevel3d {
                 max_distance: Some(10.0),
-                mesh: mesh_ref,
-                material: Some(png_ref),
+                mesh: mesh_ref.into(),
+                material: Some(png_ref.into()),
             }],
             hysteresis: 0.0,
         })
@@ -2869,7 +2869,7 @@ fn wave7_tileset_rules_mesh2d_nav2d_and_timeline_cook_and_pack_end_to_end() {
             mesh: AssetProductRef::primary(MESH2D_ID.parse().unwrap()),
             texture: Some(AssetProductRef::primary(ATLAS_ID.parse().unwrap())),
             tint: nara_core::Color::WHITE,
-            alpha_mode: nara_render_data::AlphaMode2d::Blend,
+            alpha_mode: nara_render_data::AlphaMode::Blend(nara_asset::BlendMode::Straight),
             z_order: 0.0,
         })
         .unwrap();

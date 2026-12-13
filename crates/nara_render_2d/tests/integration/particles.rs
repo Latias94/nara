@@ -6,7 +6,7 @@ use nara_core::{Color, Vec2};
 use nara_ecs::schedule::IntoScheduleConfigs;
 use nara_ecs::{Entity, Query, Res};
 use nara_render_2d::camera::ParallaxLayer2d;
-use nara_render_2d::material::AlphaMode2d;
+use nara_render_2d::material::AlphaMode;
 use nara_render_2d::particles::{
     EmissionShape2d, ParticleClock2d, ParticleEmitter2d, ParticleEmitterConfig,
     ParticleEmitterError, ParticleEmitterState2d, ParticlePlugin, ParticleRenderInstance,
@@ -459,7 +459,7 @@ fn local_quads_follow_current_hierarchy_and_world_quads_keep_their_birth_transfo
             Color::rgba(0.75, 1.5, 0.5, 0.0),
         ]
         .into(),
-        alpha_mode: AlphaMode2d::Additive,
+        alpha_mode: AlphaMode::Blend(nara_asset::BlendMode::Additive),
         layer: -2,
         sort_key: 6,
         ..Default::default()
@@ -562,7 +562,10 @@ fn local_quads_follow_current_hierarchy_and_world_quads_keep_their_birth_transfo
     for particle in [world[0], local[0]] {
         assert_eq!(particle.color, Color::rgba(0.5, 1.0, 0.75, 0.5));
         assert_eq!(particle.texture, Some(texture));
-        assert_eq!(particle.alpha_mode, AlphaMode2d::Additive);
+        assert_eq!(
+            particle.alpha_mode,
+            AlphaMode::Blend(nara_asset::BlendMode::Additive)
+        );
         assert_eq!((particle.layer, particle.sort_key), (-2, 6));
     }
     for particle in [world[1], local[1]] {
@@ -760,7 +763,7 @@ fn runtime_controls_freeze_live_particles_and_apply_settings_transactionally() {
         emitter.set_texture_region(Some(region)).unwrap();
         emitter.set_layer(5);
         emitter.set_sort_key(-2);
-        emitter.set_alpha_mode(AlphaMode2d::Additive);
+        emitter.set_alpha_mode(AlphaMode::Blend(nara_asset::BlendMode::Additive));
 
         let prior = emitter.config().clone();
         assert!(matches!(
@@ -809,7 +812,7 @@ fn runtime_controls_freeze_live_particles_and_apply_settings_transactionally() {
         );
         assert_eq!(
             (instance.layer, instance.sort_key, instance.alpha_mode),
-            (5, -2, AlphaMode2d::Additive)
+            (5, -2, AlphaMode::Blend(nara_asset::BlendMode::Additive))
         );
     }
     app.world_mut()

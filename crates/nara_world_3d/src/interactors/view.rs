@@ -7,7 +7,7 @@ use nara_render_3d::RenderFeature3dPrepare;
 use nara_render_core::ExtractedView;
 use nara_render_data::RenderLayers;
 
-use super::{GpuWorldInteractor3d, MAX_WORLD_INTERACTORS, WorldInteractorSample, shift_position};
+use super::{GpuWorldInteractor3d, MAX_WORLD_INTERACTORS, WorldInteractorSample};
 
 /// Rows prepared for one view and consumer, in shader iteration order.
 pub struct WorldInteractorSelection {
@@ -31,9 +31,9 @@ impl WorldInteractorSelection {
     }
 
     pub(crate) fn relative_to(mut self, origin: Vec3) -> Self {
-        let origin = origin.as_dvec3().to_array();
+        let origin = origin.as_dvec3();
         for row in &mut self.rows[..self.len] {
-            let center = shift_position(Vec3::from_slice(&row.position_radius), origin);
+            let center = (Vec3::from_slice(&row.position_radius).as_dvec3() - origin).as_vec3();
             row.position_radius[..3].copy_from_slice(&center.to_array());
         }
         self

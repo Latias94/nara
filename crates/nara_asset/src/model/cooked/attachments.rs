@@ -1,4 +1,4 @@
-use nara_core::Vec3;
+use nara_core::{LinearRgb, Vec3};
 
 use crate::model::{
     ModelCamera, ModelCameraProjection, ModelLight, ModelLightKind, ModelLocalAxes,
@@ -105,7 +105,7 @@ pub(super) fn write_light(
 pub(super) fn read_light(reader: &mut Reader<'_>) -> Result<ModelLight, CookedModelAssetError> {
     let name = reader.optional(Reader::name)?;
     let local_axes = read_axes(reader)?;
-    let color = Vec3::from_array(reader.floats()?);
+    let color = LinearRgb::from(reader.floats::<3>()?);
     let intensity = reader.float()?;
     let kind = match reader.array()? {
         [0] => ModelLightKind::Directional,

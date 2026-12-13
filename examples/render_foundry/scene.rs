@@ -3,7 +3,7 @@
 use std::{error::Error, f32::consts::TAU, sync::Arc};
 
 use nara::{
-    asset::model::{Material3dAsset, Material3dDescriptor, MaterialAlphaMode},
+    asset::model::{AlphaMode, Material3dAsset, Material3dDescriptor},
     ecs::{IntoScheduleConfigs, Or, With, Without},
     prelude::*,
     render_core::{Extent2d, RenderImage2d, RenderImagePacket, RenderTarget},
@@ -163,27 +163,13 @@ fn make_environment_cubemap(warm: bool) -> Result<EnvironmentMap, Box<dyn Error>
     }
     // -Y dark industrial floor bounce
     faces[3].fill([0.04, 0.05, 0.065]);
-    Ok(EnvironmentMap::cubemap(SIDE as u32, faces)?)
-}
-
-fn look_at_transform(eye: Vec3, target: Vec3) -> Transform3d {
-    let forward = (target - eye).normalize_or(Vec3::NEG_Z);
-    let right = forward.cross(Vec3::Y).normalize_or(Vec3::X);
-    let up = right.cross(forward).normalize_or(Vec3::Y);
-    let rotation = Quat::from_mat3(&nara::core::Mat3::from_cols(right, up, -forward));
-    Transform3d {
-        translation: eye,
-        rotation,
-        scale: Vec3::ONE,
-    }
+    Ok(EnvironmentMap::try_cubemap(SIDE as u32, faces)?)
 }
 
 fn security_camera_transform(t: f32) -> Transform3d {
     let sway = (t * 0.56).sin();
-    look_at_transform(
-        Vec3::new(6.20 + sway * 0.11, 3.22 + sway * 0.05, 6.18),
-        Vec3::new(1.70, 1.37, -0.44),
-    )
+    Transform3d::from_translation(Vec3::new(6.20 + sway * 0.11, 3.22 + sway * 0.05, 6.18))
+        .looking_at(Vec3::new(1.70, 1.37, -0.44), Vec3::Y)
 }
 
 /// Builds Neon Foundry with the stock extensions or the custom Toon pipeline and mounts Fret UI.
@@ -281,11 +267,11 @@ pub fn setup_foundry(
         .emissive(Vec3::new(0.7, 2.5, 3.5));
     let shield_mat = StandardMaterial::matte(Color::rgba(0.14, 0.72, 1.0, 0.16), 0.12)
         .emissive(Vec3::new(0.05, 0.35, 0.55))
-        .alpha_mode(MaterialAlphaMode::Blend)
+        .alpha_mode(AlphaMode::Blend(nara::asset::BlendMode::Premultiplied))
         .double_sided(true);
 
     let mut gallery_materials = [
-        StandardMaterial(Arc::new(Material3dAsset::new(Material3dDescriptor {
+        StandardMaterial::from_asset(Arc::new(Material3dAsset::new(Material3dDescriptor {
             base_color: Color::rgb(0.84, 0.12, 0.14),
             metallic: 0.15,
             roughness: 0.36,
@@ -293,11 +279,11 @@ pub fn setup_foundry(
             clearcoat_roughness: 0.06,
             ..Default::default()
         })?)),
-        StandardMaterial(Arc::new(Material3dAsset::new(Material3dDescriptor {
+        StandardMaterial::from_asset(Arc::new(Material3dAsset::new(Material3dDescriptor {
             base_color: Color::rgb(0.16, 0.22, 0.44),
             metallic: 0.0,
             roughness: 0.72,
-            sheen_color: Vec3::new(0.75, 0.88, 1.0),
+            sheen_color: nara::core::LinearRgb::new(0.75, 0.88, 1.0),
             sheen_roughness: 0.35,
             ..Default::default()
         })?)),
@@ -317,8 +303,8 @@ pub fn setup_foundry(
     let world = app.world_mut()?;
 
     // Main camera (framed architectural perspective).
-    let main_cam_transform =
-        look_at_transform(Vec3::new(0.0, 4.27, 11.35), Vec3::new(0.04, 2.11, -0.38));
+    let main_cam_transform = Transform3d::from_translation(Vec3::new(0.0, 4.27, 11.35))
+        .looking_at(Vec3::new(0.04, 2.11, -0.38), Vec3::Y);
     let mut main_cam = world.spawn((
         Name::new("FoundryMainCamera"),
         MainCamera,
@@ -379,7 +365,7 @@ pub fn setup_foundry(
     }
     let main_camera = main_cam.id();
 
-    // Secondary Security Camera targeting the same-frame RTT image (`BaseColorRenderImage`).
+    // Secondary Security Camera targeting the same-frame RTT image.
     if !custom_pipeline {
         world.spawn((
             Name::new("SecurityRttCamera"),
@@ -402,13 +388,13 @@ pub fn setup_foundry(
     // Architecture: floor, back bulkhead, overhead beams, 6 industrial ribs with glowing strips.
     world.spawn((
         Name::new("FoundryFloor"),
-        Mesh3d(floor_mesh),
+        Mesh3d::from_mesh(floor_mesh),
         floor_mat,
         Transform3d::from_xyz(0.0, if custom_pipeline { 0.0 } else { -0.045 }, 0.0),
     ));
     world.spawn((
         Name::new("BackBulkhead"),
-        Mesh3d(wall_mesh),
+        Mesh3d::from_mesh(wall_mesh),
         wall_mat.clone(),
         Transform3d::from_translation(Vec3::new(0.0, 4.5, -7.2)),
     ));
@@ -416,7 +402,7 @@ pub fn setup_foundry(
     for x in [-7.90, 7.90] {
         world.spawn((
             Name::new("SideBulkhead"),
-            Mesh3d(side_wall.clone()),
+            Mesh3d::from_mesh(side_wall.clone()),
             wall_mat.clone(),
             Transform3d::from_translation(Vec3::new(x, 4.30, 0.65)),
         ));
@@ -424,21 +410,21 @@ pub fn setup_foundry(
     for z in [-4.5_f32, 0.0, 4.5] {
         world.spawn((
             Name::new("OverheadBeam"),
-            Mesh3d(Arc::clone(&beam_mesh)),
+            Mesh3d::from_mesh(Arc::clone(&beam_mesh)),
             pillar_mat.clone(),
             Transform3d::from_translation(Vec3::new(0.0, 7.3, z)),
         ));
         for (side_idx, x) in [-7.2_f32, 7.2].into_iter().enumerate() {
             world.spawn((
                 Name::new("FoundryPillar"),
-                Mesh3d(Arc::clone(&pillar_mesh)),
+                Mesh3d::from_mesh(Arc::clone(&pillar_mesh)),
                 pillar_mat.clone(),
                 Transform3d::from_translation(Vec3::new(x, 3.8, z)),
             ));
             let trim_x = x + if side_idx == 0 { 0.45 } else { -0.45 };
             world.spawn((
                 Name::new("PillarTrim"),
-                Mesh3d(Arc::clone(&trim_mesh)),
+                Mesh3d::from_mesh(Arc::clone(&trim_mesh)),
                 if side_idx == 0 {
                     cyan_trim_mat.clone()
                 } else {
@@ -480,7 +466,7 @@ pub fn setup_foundry(
         ] {
             world.spawn((
                 Name::new(name),
-                Mesh3d(mesh.clone()),
+                Mesh3d::from_mesh(mesh.clone()),
                 material.clone(),
                 Transform3d::from_translation(position),
             ));
@@ -495,7 +481,7 @@ pub fn setup_foundry(
         for z in [-3.5, -1.55, 0.40, 2.35, 4.30] {
             world.spawn((
                 Name::new("RunwayLight"),
-                Mesh3d(lane_mesh.clone()),
+                Mesh3d::from_mesh(lane_mesh.clone()),
                 lane_mat.clone(),
                 Transform3d::from_translation(Vec3::new(x, 0.012, z)),
             ));
@@ -505,20 +491,20 @@ pub fn setup_foundry(
     // Reactor station and the production-only material exhibits.
     world.spawn((
         Name::new("ReactorPedestal"),
-        Mesh3d(pedestal_mesh),
+        Mesh3d::from_mesh(pedestal_mesh),
         pedestal_mat.clone(),
         Transform3d::from_translation(Vec3::new(0.0, 0.25, 0.0)),
     ));
     world.spawn((
         Name::new("ReactorSupport"),
-        Mesh3d(geometry::cylinder(0.71, 0.62, 10)?),
+        Mesh3d::from_mesh(geometry::cylinder(0.71, 0.62, 10)?),
         pedestal_mat,
         Transform3d::from_translation(Vec3::new(0.0, 0.80, 0.0)),
     ));
     world.spawn((
         Name::new("ReactorCradle"),
         ReactorCradle,
-        Mesh3d(reactor_torus),
+        Mesh3d::from_mesh(reactor_torus),
         amber_trim_mat.clone(),
         Transform3d {
             translation: REACTOR_CENTER,
@@ -531,14 +517,14 @@ pub fn setup_foundry(
         spawn_lod_beacons(world, &pillar_mat)?;
         world.spawn((
             Name::new("TranslucentContainmentField"),
-            Mesh3d(translucent_shield),
+            Mesh3d::from_mesh(translucent_shield),
             shield_mat,
             Transform3d::from_translation(Vec3::new(0.0, 0.62, 0.0)),
         ));
     } else {
         world.spawn((
             Name::new("ToonReactorCore"),
-            Mesh3d(geometry::sphere(1.13, 48, 32)?),
+            Mesh3d::from_mesh(geometry::sphere(1.13, 48, 32)?),
             StandardMaterial::from_color(Color::rgb(0.10, 0.37, 0.56))
                 .metallic(0.78)
                 .roughness(0.18)
@@ -568,13 +554,13 @@ pub fn setup_foundry(
     for (pos, material) in gallery_positions.into_iter().zip(gallery_materials) {
         world.spawn((
             Name::new("GalleryPedestal"),
-            Mesh3d(Arc::clone(&gallery_base)),
+            Mesh3d::from_mesh(Arc::clone(&gallery_base)),
             pillar_mat.clone(),
             Transform3d::from_translation(Vec3::new(pos.x, 0.175, pos.z)),
         ));
         world.spawn((
             Name::new("GallerySphere"),
-            Mesh3d(Arc::clone(&gallery_sphere)),
+            Mesh3d::from_mesh(Arc::clone(&gallery_sphere)),
             material,
             Transform3d::from_translation(pos),
         ));
@@ -585,7 +571,7 @@ pub fn setup_foundry(
     let monitor_rot = Quat::from_rotation_y(-0.34);
     world.spawn((
         Name::new("SecurityMonitorBezel"),
-        Mesh3d(screen_bezel),
+        Mesh3d::from_mesh(screen_bezel),
         bezel_mat.clone(),
         DISPLAY_LAYER,
         Transform3d {
@@ -599,21 +585,23 @@ pub fn setup_foundry(
     } else {
         Color::WHITE
     });
-    let mut display = world.spawn((
+    let monitor_material = if custom_pipeline {
+        monitor_material
+    } else {
+        monitor_material.base_color_texture(TextureRef::render_target(rtt_packet.image()))
+    };
+    world.spawn((
         Name::new("SecurityMonitorDisplay"),
-        Mesh3d(screen_quad),
+        Mesh3d::from_mesh(screen_quad),
         monitor_material,
         DISPLAY_LAYER,
         Transform3d::from_translation(monitor_pos).with_rotation(monitor_rot),
     ));
-    if !custom_pipeline {
-        display.insert(BaseColorRenderImage(rtt_packet.image()));
-    }
     let status_lamp = geometry::cuboid(Vec3::new(0.075, 0.026, 0.030))?;
     for x in [1.43, 1.58, 1.73] {
         world.spawn((
             Name::new("SecurityMonitorStatusLamp"),
-            Mesh3d(status_lamp.clone()),
+            Mesh3d::from_mesh(status_lamp.clone()),
             cyan_trim_mat.clone(),
             DISPLAY_LAYER,
             Transform3d::from_translation(monitor_pos + monitor_rot * Vec3::new(x, -1.135, 0.0))
@@ -652,7 +640,7 @@ pub fn setup_foundry(
             intensity: 1.9,
             shadows_enabled: true,
         },
-        look_at_transform(Vec3::new(-6.0, 11.0, 8.0), Vec3::ZERO),
+        Transform3d::from_translation(Vec3::new(-6.0, 11.0, 8.0)).looking_at(Vec3::ZERO, Vec3::Y),
     ));
 
     let spot_specs = [
@@ -692,7 +680,7 @@ pub fn setup_foundry(
                 outer_angle: 0.56,
                 shadows_enabled: true,
             },
-            look_at_transform(pos, aim),
+            Transform3d::from_translation(pos).looking_at(aim, Vec3::Y),
         ));
     }
 
@@ -870,7 +858,7 @@ pub fn setup_foundry(
                 speed,
                 phase,
             },
-            Mesh3d(Arc::clone(&drone_mesh)),
+            Mesh3d::from_mesh(Arc::clone(&drone_mesh)),
             drone_mat.clone(),
             Ribbon3d::new(TrailSettings3d {
                 emitting: true,
@@ -923,7 +911,7 @@ pub fn setup_foundry(
     ));
     world.spawn((
         Name::new("ReactorTelemetryHousing"),
-        Mesh3d(geometry::cuboid(
+        Mesh3d::from_mesh(geometry::cuboid(
             (terminal_size + Vec2::splat(0.11)).extend(0.20),
         )?),
         bezel_mat,

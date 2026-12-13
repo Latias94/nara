@@ -395,7 +395,7 @@ impl RenderViewPass for ToonCustomPipeline {
 
         for (mesh, transform, material, vis) in world.iter_entities().filter_map(|e| {
             Some((
-                e.get::<Mesh3d>()?,
+                e.get::<Mesh3d>()?.0.inline_asset()?,
                 e.get::<GlobalTransform3d>()?,
                 e.get::<StandardMaterial>(),
                 e.get::<InheritedVisibility>(),
@@ -406,9 +406,12 @@ impl RenderViewPass for ToonCustomPipeline {
             }
             let model = Mat4::from(transform.affine());
             let normal_matrix = model.inverse().transpose();
-            let (base, emissive) =
-                material.map_or(([0.65, 0.72, 0.80, 1.0], [0.0, 0.0, 0.0, 0.0]), |m| {
-                    let d = m.0.descriptor();
+            let (base, emissive) = material
+                .and_then(|material| {
+                    nara::asset::AssetResolver::resolve(world, Some(&material.0)).value
+                })
+                .map_or(([0.65, 0.72, 0.80, 1.0], [0.0, 0.0, 0.0, 0.0]), |m| {
+                    let d = m.descriptor();
                     (
                         [
                             d.base_color.r,
@@ -416,11 +419,11 @@ impl RenderViewPass for ToonCustomPipeline {
                             d.base_color.b,
                             d.base_color.a,
                         ],
-                        [d.emissive.x, d.emissive.y, d.emissive.z, 0.0],
+                        d.emissive.to_vec3().extend(0.0).to_array(),
                     )
                 });
             self.draws.push(CapturedDraw {
-                mesh: Arc::clone(&mesh.0),
+                mesh: Arc::clone(mesh),
                 record: ToonDrawRecord {
                     model: model.to_cols_array_2d(),
                     normal_matrix: normal_matrix.to_cols_array_2d(),

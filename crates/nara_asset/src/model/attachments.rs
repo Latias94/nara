@@ -1,6 +1,6 @@
 use std::f32::consts::{FRAC_PI_2, PI};
 
-use nara_core::{Affine3A, Mat3, Quat, Vec3, try_decompose_affine_trs};
+use nara_core::{Affine3A, LinearRgb, Mat3, Quat, Vec3, try_decompose_affine_trs};
 
 use super::ModelAssetError;
 
@@ -97,7 +97,7 @@ pub struct ModelLight {
     pub name: Option<String>,
     pub local_axes: ModelLocalAxes,
     /// Linear RGB multiplier. Components may exceed one.
-    pub color: Vec3,
+    pub color: LinearRgb,
     /// Illuminance in lux for directional lights, luminous intensity in candela otherwise.
     pub intensity: f32,
     pub kind: ModelLightKind,
@@ -124,7 +124,7 @@ impl ModelLight {
             return Err(ModelAssetError::InvalidLightAxes { index });
         }
         if !self.color.is_finite()
-            || self.color.min_element() < 0.0
+            || self.color.to_vec3().min_element() < 0.0
             || !self.intensity.is_finite()
             || self.intensity < 0.0
         {

@@ -27,7 +27,7 @@ use nara_scene::{
     SceneError, SceneEvent, SceneInstanceId, SceneLoadProgress, SceneLoadState, SceneManager,
     SceneMember, ScenePlugin, ScenePreloadId, SceneRegistry, SceneSpawnOptions, SceneUpdateSet,
     authoring::{SceneDocument, SceneEntity, SpriteSource},
-    components::{Mesh3dSource, SceneAssetLinks},
+    components::{Mesh3d, SceneAssetLinks},
     cook::{cook_flattened_scene, cook_scene},
     cooked::{CookedSceneError, UnknownComponentPolicy},
     load_scene_path, register_scene_dependency_kinds, switch_scene_asset_sync,
@@ -109,9 +109,7 @@ fn headless_scene_uses_registered_dependency_validation() {
         })
         .unwrap();
     document.entities[0]
-        .set(&Mesh3dSource {
-            mesh: AssetProductRef::primary(reference),
-        })
+        .set(&Mesh3d::product(AssetProductRef::primary(reference)))
         .unwrap();
     let first = FIRST.parse().unwrap();
     let second = SECOND.parse().unwrap();

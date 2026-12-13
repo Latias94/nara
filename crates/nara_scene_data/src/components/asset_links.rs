@@ -2,9 +2,9 @@ use nara_asset::{AssetProductRef, NpakEntryKind, convex_hull::convex_collision_k
 use nara_reflect::Schema;
 
 use super::{
-    AnimationSource, Billboard3dSource, Collider3dSource, EnvironmentMapSource, Mesh3dSource,
+    AnimationSource, Billboard3dSource, Collider3dSource, EnvironmentMapSource, Mesh3d,
     ModelScene3dSource, ParticleEmitter3dSource, ReflectionProbe3dSource, SkyboxSource,
-    SpriteAnimatorSource, SpriteSource, StandardMaterialSource, TilemapSource, Trail3dSource,
+    SpriteAnimatorSource, SpriteSource, StandardMaterial, TilemapSource, Trail3dSource,
 };
 
 /// Receives the field, exact product reference, and expected kind of a dependency.
@@ -44,8 +44,8 @@ asset_links!(SpriteAnimatorSource, source, set: Some(AssetProductRef::primary(so
 asset_links!(SkyboxSource, source, image: source.image => Image);
 asset_links!(EnvironmentMapSource, source, image: Some(source.image) => Image);
 asset_links!(ReflectionProbe3dSource, source, image: Some(source.image) => Image);
-asset_links!(Mesh3dSource, source, mesh: Some(source.mesh) => Mesh);
-asset_links!(StandardMaterialSource, source, material: Some(source.material) => Material3d);
+asset_links!(Mesh3d, source, value: source.0.product_ref() => Mesh);
+asset_links!(StandardMaterial, source, value: source.0.product_ref() => Material3d);
 asset_links!(ModelScene3dSource, source,
     model: Some(source.model) => Model,
     material: source.material => Material3d,
@@ -66,8 +66,8 @@ pub struct Links3d<'a> {
     pub skybox: Option<&'a SkyboxSource>,
     pub environment: Option<&'a EnvironmentMapSource>,
     pub probe: Option<&'a ReflectionProbe3dSource>,
-    pub mesh: Option<&'a Mesh3dSource>,
-    pub material: Option<&'a StandardMaterialSource>,
+    pub mesh: Option<&'a Mesh3d>,
+    pub material: Option<&'a StandardMaterial>,
     pub model: Option<&'a ModelScene3dSource>,
     pub collider: Option<&'a Collider3dSource>,
     pub billboard: Option<&'a Billboard3dSource>,

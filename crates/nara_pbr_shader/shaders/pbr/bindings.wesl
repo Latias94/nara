@@ -1,3 +1,4 @@
+import package::core::global_shader_params::GlobalShaderParams;
 import package::pbr::cluster_grid::ClusterView;
 import package::pbr::fog_profile::ViewFog;
 
@@ -29,12 +30,8 @@ struct ViewData {
     prev_world_to_clip: mat4x4<f32>,
     temporal: vec4<f32>,
     camera_world_origin: vec4<f32>,
-    // --- Wave 10B-2: WorldWind3d & Cloud Shadow ---
-    wind_params: vec4<f32>,
-    wind_motion: vec4<f32>,
+    globals: GlobalShaderParams,
     cloud_shadow_bounds: vec4<f32>,
-    // Periodic wind UV at the camera origin, wrapped on the CPU in f64.
-    wind_uv_origin: vec4f,
     cloud_shadow_direction: vec4f,
 };
 
@@ -123,6 +120,7 @@ struct SurfaceData {
 const MATERIAL_UNLIT: u32 = 1u;
 const BASE_COLOR_PREMULTIPLIED: u32 = 2u;
 const USE_VERTEX_COLORS: u32 = 4u;
+const STRAIGHT_BLEND_OUTPUT: u32 = 8u;
 
 @group(0) @binding(0) var<uniform> view: ViewData;
 @if(PBR_LIT)

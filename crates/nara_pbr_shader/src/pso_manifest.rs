@@ -2,7 +2,7 @@
 
 use std::{cmp::Ordering, collections::BTreeMap, ops::BitOr, sync::LazyLock};
 
-use nara_asset::{AssetProductRef, model::MeshTopology};
+use nara_asset::{AssetProductRef, BlendMode, model::MeshTopology};
 
 use super::MaterialLayoutTier;
 use crate::builtin::{PBR, PBR_FALLBACK_LEAN, PBR_FALLBACK_UNLIT};
@@ -23,11 +23,10 @@ const VERSION: u32 = 1;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 #[cfg_attr(feature = "authoring", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(feature = "authoring", serde(rename_all = "snake_case"))]
-#[repr(u8)]
 pub enum PsoAlphaMode {
     Opaque,
     Mask,
-    Blend,
+    Blend(BlendMode),
 }
 
 /// Render passes that can use a logical pipeline variant.

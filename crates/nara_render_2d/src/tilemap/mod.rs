@@ -6,11 +6,10 @@ mod terrain;
 
 use std::{collections::BTreeMap, sync::Arc};
 
-use crate::material::{AlphaMode2d, SamplerDescriptor};
+use crate::material::{AlphaMode, SamplerDescriptor};
 use nara_asset::Handle;
 use nara_core::{Color, Vec2};
 use nara_ecs::Component;
-use nara_render_core::image::ImageAsset;
 use nara_scene::spatial::{GlobalTransform2d, Transform2d};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
@@ -207,7 +206,7 @@ impl TileSet {
     }
 
     #[must_use]
-    pub fn from_image(image: Handle<ImageAsset>, atlas: TileAtlasLayout) -> Self {
+    pub fn from_image(image: impl Into<nara_asset::TextureRef>, atlas: TileAtlasLayout) -> Self {
         Self {
             tile_size: atlas.tile_size,
             material: TileSetMaterial::from_image(image),
@@ -216,9 +215,13 @@ impl TileSet {
     }
 
     #[must_use]
-    pub fn with_image(mut self, image: Handle<ImageAsset>, atlas: TileAtlasLayout) -> Self {
+    pub fn with_image(
+        mut self,
+        image: impl Into<nara_asset::TextureRef>,
+        atlas: TileAtlasLayout,
+    ) -> Self {
         self.tile_size = atlas.tile_size;
-        self.material.image = Some(image);
+        self.material.texture = Some(image.into());
         self.atlas = Some(atlas);
         self
     }
@@ -230,7 +233,7 @@ impl TileSet {
     }
 
     #[must_use]
-    pub fn with_alpha_mode(mut self, alpha_mode: AlphaMode2d) -> Self {
+    pub fn with_alpha_mode(mut self, alpha_mode: AlphaMode) -> Self {
         self.material.alpha_mode = alpha_mode;
         self
     }
@@ -243,7 +246,7 @@ impl TileSet {
 
     #[must_use]
     pub fn normalized_region(&self, tile: TileIndex) -> Option<TileAtlasRegion> {
-        let _image = self.material.image?;
+        self.material.texture.as_ref()?;
         self.atlas?.normalized_region(tile)
     }
 
@@ -253,8 +256,8 @@ impl TileSet {
     }
 
     #[must_use]
-    pub const fn material(&self) -> TileSetMaterial {
-        self.material
+    pub const fn material(&self) -> &TileSetMaterial {
+        &self.material
     }
 
     #[must_use]

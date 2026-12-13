@@ -3,7 +3,7 @@ use std::sync::Arc;
 use nara_asset::{image::ImageAsset, model::MeshAsset};
 use nara_core::{Quat, Vec2, Vec3};
 use nara_ecs::{EntityRef, World};
-use nara_render_data::{ImageRef3d, RenderLayers};
+use nara_render_data::{RenderLayers, TextureRef};
 use nara_scene::spatial::{GlobalTransform3d, InheritedVisibility};
 
 use crate::gpu::VfxQueries;
@@ -138,8 +138,13 @@ impl VfxScene {
                 style: self.styles.len(),
                 uv_rect: FULL_UV_RECT,
             });
-            self.styles
-                .push(style(world, billboard.texture, None, entity, entity_layers));
+            self.styles.push(style(
+                world,
+                billboard.texture.clone(),
+                None,
+                entity,
+                entity_layers,
+            ));
         }
     }
 
@@ -297,13 +302,14 @@ fn scaled_length(axis: Vec3, length: f32) -> f32 {
 
 fn style(
     world: &World,
-    texture: Option<ImageRef3d>,
+    texture: Option<TextureRef>,
     mesh: Option<Arc<MeshAsset>>,
     entity: EntityRef<'_>,
     layers: RenderLayers,
 ) -> VfxStyle {
     VfxStyle {
         image: texture
+            .as_ref()
             .and_then(|reference| reference.resolve(world))
             .cloned(),
         mesh,

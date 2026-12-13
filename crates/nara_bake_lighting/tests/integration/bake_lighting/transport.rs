@@ -1,8 +1,6 @@
 use nara_asset::{
     image::SamplerDescriptor,
-    model::{
-        Indices, MaterialAlphaMode, MaterialTexture, MeshTopology, SubMeshRange, TextureUvSet,
-    },
+    model::{AlphaMode, Indices, MeshTopology, SubMeshRange, TextureBinding3d, TextureUvSet},
 };
 use nara_core::Affine3A;
 use nara_reflect::{ComponentTypeId, Schema};
@@ -38,8 +36,12 @@ fn static_light_cookies_filter_lightmaps_and_probes() {
                         Visibility::Hidden
                     })
                     .unwrap();
-                    row.set(&Transform3d::looking_at(Vec3::Y * 2.0, Vec3::ZERO, Vec3::Z).unwrap())
-                        .unwrap();
+                    row.set(
+                        &Transform3d::from_translation(Vec3::Y * 2.0)
+                            .try_looking_at(Vec3::ZERO, Vec3::Z)
+                            .unwrap(),
+                    )
+                    .unwrap();
                     row.set(&LightCookie3d {
                         intensity,
                         ..LightCookie3d::from_asset(primary(21))
@@ -80,11 +82,8 @@ fn static_light_cookies_filter_lightmaps_and_probes() {
     material(root, 13, Material3dDescriptor::default());
     edit_scene(&scene_path, |scene| {
         let mut card = SceneEntity::new(entity(3), "Bounce card");
-        card.set(&Mesh3dSource { mesh: primary(3) }).unwrap();
-        card.set(&StandardMaterialSource {
-            material: primary(13),
-        })
-        .unwrap();
+        card.set(&Mesh3d::product(primary(3))).unwrap();
+        card.set(&StandardMaterial::product(primary(13))).unwrap();
         scene.entities.push(card);
         let sun = scene
             .entities
@@ -92,8 +91,12 @@ fn static_light_cookies_filter_lightmaps_and_probes() {
             .find(|row| row.id == entity(6))
             .unwrap();
         sun.set(&Visibility::Visible).unwrap();
-        sun.set(&Transform3d::looking_at(-Vec3::Y, Vec3::ZERO, Vec3::Z).unwrap())
-            .unwrap();
+        sun.set(
+            &Transform3d::from_translation(-Vec3::Y)
+                .try_looking_at(Vec3::ZERO, Vec3::Z)
+                .unwrap(),
+        )
+        .unwrap();
         sun.set(&DirectionalLight {
             intensity: std::f32::consts::PI,
             shadows_enabled: false,
@@ -145,12 +148,11 @@ fn multimesh_walls_cast_shadows_only_for_visible_instances() {
                 .find(|row| row.id == entity(3))
                 .unwrap();
             wall.components
-                .remove(&ComponentTypeId::new(Mesh3dSource::COMPONENT_ID));
+                .remove(&ComponentTypeId::new(Mesh3d::COMPONENT_ID));
             wall.set(&Transform3d::from_translation(Vec3::new(2.0, 1.0, 0.0)))
                 .unwrap();
-            let mut multi = MultiMesh3d::default();
-            multi.mesh_source = Some(primary(3));
-            multi.material_source = Some(primary(13));
+            let mut multi = MultiMesh3d::new(primary(3), Default::default());
+            multi.material = Some(primary(13).into());
             multi.cast_shadows = cast_shadows;
             multi.visible_count = Some(visible_count);
             multi.instances = MultiMesh3dInstances::new(vec![
@@ -194,8 +196,12 @@ fn rectangular_lights_bake_direct_and_bounced_light_into_atlases_and_sh() {
             .unwrap();
         area.components
             .remove(&ComponentTypeId::new(DirectionalLight::COMPONENT_ID));
-        area.set(&Transform3d::looking_at(Vec3::Y * 0.25, Vec3::Y, Vec3::Z).unwrap())
-            .unwrap();
+        area.set(
+            &Transform3d::from_translation(Vec3::Y * 0.25)
+                .try_looking_at(Vec3::Y, Vec3::Z)
+                .unwrap(),
+        )
+        .unwrap();
         area.set(&AreaLight3d {
             intensity: 16.0,
             width: 2.0,
@@ -301,7 +307,7 @@ fn alpha_cutout_shadows_sample_the_material_uvs() {
         root,
         13,
         Material3dDescriptor {
-            alpha_mode: MaterialAlphaMode::Mask { cutoff: 0.5 },
+            alpha_mode: AlphaMode::Mask { cutoff: 0.5 },
             base_color_texture: Some(texture(21)),
             ..Default::default()
         },
@@ -328,8 +334,12 @@ fn bounce_rays_sample_both_textures_and_ignore_a_single_sided_backface() {
             .iter_mut()
             .find(|row| row.id == entity(6))
             .unwrap();
-        sun.set(&Transform3d::looking_at(-Vec3::Y, Vec3::ZERO, Vec3::Z).unwrap())
-            .unwrap();
+        sun.set(
+            &Transform3d::from_translation(-Vec3::Y)
+                .try_looking_at(Vec3::ZERO, Vec3::Z)
+                .unwrap(),
+        )
+        .unwrap();
         sun.set(&DirectionalLight {
             color: Color::WHITE,
             intensity: std::f32::consts::PI,
@@ -352,7 +362,7 @@ fn bounce_rays_sample_both_textures_and_ignore_a_single_sided_backface() {
         root,
         13,
         Material3dDescriptor {
-            emissive: Vec3::splat(2.0),
+            emissive: nara_core::LinearRgb::splat(2.0),
             emissive_texture: Some(texture(22)),
             base_color_texture: Some(texture(21)),
             ..Default::default()
@@ -488,8 +498,12 @@ fn direct_fixture(root: &Path) {
             .iter_mut()
             .find(|row| row.id == entity(6))
             .unwrap();
-        sun.set(&Transform3d::looking_at(Vec3::Y, Vec3::ZERO, Vec3::Z).unwrap())
-            .unwrap();
+        sun.set(
+            &Transform3d::from_translation(Vec3::Y)
+                .try_looking_at(Vec3::ZERO, Vec3::Z)
+                .unwrap(),
+        )
+        .unwrap();
         sun.set(&DirectionalLight {
             color: Color::WHITE,
             intensity: 1.0,
@@ -504,9 +518,9 @@ fn material(root: &Path, id: u8, material: Material3dDescriptor) {
     write_product(root, "material", id, &material.encode_cooked().unwrap());
 }
 
-fn texture(id: u8) -> MaterialTexture {
-    MaterialTexture {
-        image: primary(id),
+fn texture(id: u8) -> TextureBinding3d {
+    TextureBinding3d {
+        texture: primary(id).into(),
         sampler: SamplerDescriptor::NEAREST_CLAMP,
         uv_set: TextureUvSet::Uv0,
         uv_transform: Default::default(),

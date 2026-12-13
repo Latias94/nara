@@ -21,7 +21,7 @@ use canvas::CanvasViews;
 pub use canvas::MAX_CANVAS_GROUP_DEPTH;
 use draw::{Draw, DrawGeometry, DrawSource};
 use meshes::GeometryQueue;
-pub use particles::GpuParticleEmitterState2d;
+pub use particles::GpuParticlePlayback;
 pub(crate) use particles::install as install_gpu_particles;
 use particles::{ParticleDevice, SimulationFrame};
 use pipeline::{DrawPipelineKey, DrawPipelines, Projection};
@@ -68,6 +68,7 @@ pub struct SpriteTilePass {
     particle_device: ParticleDevice,
     particle_simulation: SimulationFrame,
     particle_time: VirtualTime,
+    globals: nara_render_data::GlobalShaderParams,
     particle_error: Option<WgpuRenderError>,
     canvas: CanvasViews,
     uniform_bytes: Vec<u8>,
@@ -89,6 +90,7 @@ struct TargetCapture {
     sprites: SpriteBatches,
     auxiliary: GeometryQueue,
     particle_time: VirtualTime,
+    globals: nara_render_data::GlobalShaderParams,
     particle_error: Option<WgpuRenderError>,
     canvas: CanvasViews,
     custom_batches: Vec<Vec<usize>>,
@@ -104,6 +106,7 @@ impl TargetCapture {
         swap(&mut self.sprites, &mut pass.sprites);
         swap(&mut self.auxiliary, &mut pass.auxiliary);
         swap(&mut self.particle_time, &mut pass.particle_time);
+        swap(&mut self.globals, &mut pass.globals);
         swap(&mut self.particle_error, &mut pass.particle_error);
         swap(&mut self.canvas, &mut pass.canvas);
         swap(&mut self.custom_batches, &mut pass.custom_batches);

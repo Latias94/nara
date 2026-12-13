@@ -19,7 +19,7 @@ use nara_asset::{
         CookedImageError, ImageAsset, ImageAssetCreateError, ImageColorSpace, ImageExtent,
         ImageFormat, ImageMipFilter,
     },
-    model::{Material3dDescriptor, MaterialAlphaMode},
+    model::{AlphaMode, Material3dDescriptor},
 };
 
 use super::ConversionError;
@@ -65,7 +65,7 @@ impl ImageProfile {
         if format == "gltf"
             && role == TextureRole::BaseColor
             && color_space == ImageColorSpace::Srgb
-            && let MaterialAlphaMode::Mask { cutoff } = material.alpha_mode
+            && let AlphaMode::Mask { cutoff } = material.alpha_mode
         {
             // Match the shader's inclusive test and multiplication order for constant vertex alpha.
             // A cutoff that no texel can pass requires no coverage adjustment.

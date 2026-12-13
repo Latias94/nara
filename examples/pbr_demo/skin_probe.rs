@@ -4,8 +4,8 @@ use nara::{
     asset::{
         AssetProductRef,
         model::{
-            MaterialTexture, MeshAsset, MeshAttributes, SkeletonAsset, SkeletonJoint, TextureUvSet,
-            VertexSkin,
+            MeshAsset, MeshAttributes, SkeletonAsset, SkeletonJoint, TextureBinding3d,
+            TextureUvSet, VertexSkin,
         },
     },
     core::{Affine3A, Vec4},
@@ -68,8 +68,8 @@ pub(super) fn verify(renderer: Renderer) -> Result<(), Box<dyn Error>> {
             NORMAL_TEXEL.to_vec(),
         )?,
     );
-    let material = StandardMaterial::default().normal_map(MaterialTexture {
-        image: normal_map,
+    let material = StandardMaterial::default().normal_map(TextureBinding3d {
+        texture: (normal_map).into(),
         sampler: Default::default(),
         uv_set: TextureUvSet::Uv0,
         uv_transform: Default::default(),
@@ -137,7 +137,7 @@ pub(super) fn verify(renderer: Renderer) -> Result<(), Box<dyn Error>> {
         "fn lighting_custom(input: LightingCustomInput) -> vec3f { return input.world_normal * 0.5 + vec3f(0.5); }",
     )?;
     let sample = world
-        .spawn((Mesh3d(mesh), materials[0].clone(), visualize))
+        .spawn((Mesh3d::from_mesh(mesh), materials[0].clone(), visualize))
         .id();
     let joints = CENTERS.map(|center| {
         world
@@ -202,7 +202,7 @@ pub(super) fn verify(renderer: Renderer) -> Result<(), Box<dyn Error>> {
         scope.with_world_mut(|world| {
             world
                 .entity_mut(sample)
-                .insert((Mesh3d(blended_mesh), materials[0].clone()));
+                .insert((Mesh3d::from_mesh(blended_mesh), materials[0].clone()));
         })
     })?;
     for world_sign in [1.0, -1.0] {

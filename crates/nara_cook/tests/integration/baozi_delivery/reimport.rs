@@ -128,8 +128,8 @@ fn write_scene(
                 id:"a3f0ba10-0100-7000-8000-000000000202",
                 name:"Panel",
                 components:{{
-                    "nara.Mesh3dSource":(mesh:"product:{mesh}"),
-                    "nara.StandardMaterialSource":(material:"product:{paint}"),
+                    "nara.Mesh3d": "product:{mesh}",
+                    "nara.StandardMaterial": "product:{paint}",
                     "fixture.Playback":(skin:"product:{rig}",clip:"product:{lift}",mesh:"product:{skinned_mesh}"),
                 }},
             )])"#,
@@ -149,7 +149,13 @@ fn verify_archive(archive: &Path, [paint, mesh, skinned_mesh, rig, lift]: [Asset
     assert_eq!((descriptor.metallic, descriptor.roughness), (0.5, 0.75));
     let albedo_ref =
         AssetProductRef::named(paint.source_id(), "image:srgb:name:albedo.png").unwrap();
-    let base_image_ref = descriptor.base_color_texture.unwrap().image;
+    let base_image_ref = descriptor
+        .base_color_texture
+        .as_ref()
+        .unwrap()
+        .texture
+        .product_ref()
+        .unwrap();
     assert_eq!(base_image_ref, albedo_ref);
     let image = load(&source, base_image_ref, ImageAssetLoader);
     assert_pixel(image.value(), ImageColorSpace::Srgb, ALBEDO);

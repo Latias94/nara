@@ -18,11 +18,13 @@ use crate::{
 fn clustered_lighting_matches_brute_force_with_128_and_512_local_lights() {
     let mut world = World::new();
     let ground = world
-        .spawn(Mesh3d(geometry::plane(Vec2::splat(36.0)).unwrap()))
+        .spawn(Mesh3d::from_mesh(
+            geometry::plane(Vec2::splat(36.0)).unwrap(),
+        ))
         .id();
     let tower = world
         .spawn((
-            Mesh3d(geometry::cuboid(Vec3::new(2.0, 4.0, 2.0)).unwrap()),
+            Mesh3d::from_mesh(geometry::cuboid(Vec3::new(2.0, 4.0, 2.0)).unwrap()),
             Transform3d::from_translation(Vec3::new(2.0, 2.0, -2.0)),
         ))
         .id();

@@ -93,11 +93,20 @@ fn packed_view_matches_every_naga_member_offset_and_exact_span() {
         ("virtual_frame", offset_of!(WgpuViewUniform, virtual_frame)),
         ("fixed_steps", offset_of!(WgpuViewUniform, fixed_steps)),
         ("_reserved2", offset_of!(WgpuViewUniform, _reserved2)),
+        ("globals", offset_of!(WgpuViewUniform, globals)),
     ];
     assert_eq!(members.len(), offsets.len());
     assert_eq!(u64::from(*span), VIEW_UNIFORM_BYTES);
     assert_eq!(size_of::<WgpuViewUniform>() as u64, VIEW_UNIFORM_BYTES);
     assert_eq!(align_of::<WgpuViewUniform>(), 16);
+    let naga::TypeInner::Struct { span, .. } = &module.types[members.last().unwrap().ty].inner
+    else {
+        panic!("GlobalShaderParams needs a structure layout");
+    };
+    assert_eq!(
+        *span as usize,
+        size_of::<nara_render_data::GlobalShaderParams>()
+    );
     for (member, (name, offset)) in members.iter().zip(offsets) {
         assert_eq!(member.name.as_deref(), Some(name));
         assert_eq!(member.offset as usize, offset, "{name}");

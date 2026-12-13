@@ -1,24 +1,13 @@
 use nara_render_core::gpu::{GpuAllocation, GpuAllocationId};
 use nara_render_core::gpu::{GpuEpoch, RenderPassContext};
+pub use nara_render_data::WorldWind3d;
 use nara_render_data::wind3d::{SIZE, texel};
-pub use nara_render_data::{WorldWind3d, WorldWindState3d};
-
-pub(crate) fn vertex_wind_phase([x, _, z]: [f64; 3], params: WorldWind3d, time: f32) -> [f32; 4] {
-    let advection = params.direction.as_dvec2() * (f64::from(params.speed) * f64::from(time));
-    let scale = f64::from(params.noise_scale);
-    [
-        ((x - advection.x) / scale).rem_euclid(1.0) as f32,
-        ((z - advection.y) / scale).rem_euclid(1.0) as f32,
-        0.0,
-        0.0,
-    ]
-}
 
 /// Borrowed global wind field and the residency token for its sampled texture.
 #[derive(Clone, Debug)]
 pub struct WindField3d {
     pub params: WorldWind3d,
-    /// True when the world provides an authored [`WorldWind3d`] component or [`WorldWindState3d`].
+    /// True when the world provides an active [`WorldWind3d`] component.
     pub authored: bool,
     pub time_seconds: f32,
     /// RGBA8 UNORM channels contain rolling gust, fine gust, and XZ curl.

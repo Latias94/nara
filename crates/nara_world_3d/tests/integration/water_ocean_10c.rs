@@ -54,8 +54,7 @@ mod native {
     use nara_render_3d::{
         Camera3d, CameraCut3d, DirectionalLight, Fog3d, FogMode3d, Gpu3dPass,
         GpuParticleSpawnShape3d, Mesh3d, MsaaSamples, Projection3d, Render3dCorePlugin,
-        RenderFeature3d, RenderFeature3dPrepare, StandardMaterial, WorldWind3d, WorldWindState3d,
-        geometry,
+        RenderFeature3d, RenderFeature3dPrepare, StandardMaterial, WorldWind3d, geometry,
     };
     use nara_render_core::{
         CapturedRenderTime, Extent2d, ExtractedView, ExtractedViews, PostProcessMode,
@@ -260,7 +259,9 @@ mod native {
         }
 
         fn mapping(self, viewport: ViewportRect) -> nara_render_core::ViewMapping3d {
-            let pose = Transform3d::looking_at(self.eye, self.target, Vec3::Y).unwrap();
+            let pose = Transform3d::from_translation(self.eye)
+                .try_looking_at(self.target, Vec3::Y)
+                .unwrap();
             self.projection
                 .view_mapping(pose.affine().into(), viewport)
                 .unwrap()
@@ -358,7 +359,9 @@ mod native {
         }
 
         fn draw(&mut self, world: &mut World, camera: Entity, shot: Shot, seconds: f32) -> Frame {
-            let pose = Transform3d::looking_at(shot.eye, shot.target, Vec3::Y).unwrap();
+            let pose = Transform3d::from_translation(shot.eye)
+                .try_looking_at(shot.target, Vec3::Y)
+                .unwrap();
             world
                 .entity_mut(camera)
                 .insert(GlobalTransform3d::from_transform(pose));
@@ -414,7 +417,9 @@ mod native {
     }
 
     fn sun(world: &mut World, position: Vec3, intensity: f32) -> Entity {
-        let transform = Transform3d::looking_at(position, Vec3::ZERO, Vec3::Y).unwrap();
+        let transform = Transform3d::from_translation(position)
+            .try_looking_at(Vec3::ZERO, Vec3::Y)
+            .unwrap();
         world
             .spawn((
                 DirectionalLight {
@@ -569,7 +574,7 @@ mod native {
             speed: 0.0,
             ..Default::default()
         };
-        world.insert_resource(WorldWindState3d(wind));
+        let wind_entity = world.spawn(wind).id();
         let water = world
             .spawn((
                 Water3d {
@@ -599,7 +604,7 @@ mod native {
                 .all(|texel| texel[1] == 0.0)
         );
 
-        world.resource_mut::<WorldWindState3d>().0.speed = 14.0;
+        world.get_mut::<WorldWind3d>(wind_entity).unwrap().speed = 14.0;
         test.measure(water);
         let windy = test.draw(&mut world, camera, shot, 0.0);
         let [displacement, normal] = test.take_capture().ocean.unwrap();
@@ -844,8 +849,8 @@ mod native {
         })
         .unwrap();
         world.spawn((
-            Mesh3d(geometry::cuboid(Vec3::new(25.0, 0.4, 29.0)).unwrap()),
-            StandardMaterial(Arc::new(sand)),
+            Mesh3d::from_mesh(geometry::cuboid(Vec3::new(25.0, 0.4, 29.0)).unwrap()),
+            StandardMaterial::from_asset(Arc::new(sand)),
             GlobalTransform3d::from_transform(beach),
         ));
         {

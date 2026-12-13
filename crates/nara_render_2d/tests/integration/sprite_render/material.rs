@@ -17,8 +17,11 @@ fn offscreen_multitexture_extraction_preserves_diagnostics_with_two_or_zero_view
         .bind(
             &parameters,
             BTreeMap::from([
-                ("accent".to_owned(), accent),
-                ("palette".to_owned(), palette),
+                ("accent".to_owned(), nara_asset::TextureRef::handle(accent)),
+                (
+                    "palette".to_owned(),
+                    nara_asset::TextureRef::handle(palette),
+                ),
             ]),
         )
         .unwrap();
@@ -26,8 +29,11 @@ fn offscreen_multitexture_extraction_preserves_diagnostics_with_two_or_zero_view
         .bind(
             &parameters,
             BTreeMap::from([
-                ("accent".to_owned(), accent),
-                ("palette".to_owned(), missing),
+                ("accent".to_owned(), nara_asset::TextureRef::handle(accent)),
+                (
+                    "palette".to_owned(),
+                    nara_asset::TextureRef::handle(missing),
+                ),
             ]),
         )
         .unwrap();
@@ -35,8 +41,11 @@ fn offscreen_multitexture_extraction_preserves_diagnostics_with_two_or_zero_view
         .bind(
             &parameters,
             BTreeMap::from([
-                ("accent".to_owned(), missing),
-                ("palette".to_owned(), missing),
+                ("accent".to_owned(), nara_asset::TextureRef::handle(missing)),
+                (
+                    "palette".to_owned(),
+                    nara_asset::TextureRef::handle(missing),
+                ),
             ]),
         )
         .unwrap();
@@ -122,7 +131,10 @@ fn offscreen_multitexture_extraction_preserves_diagnostics_with_two_or_zero_view
         assert_eq!(captured.binding, binding);
         assert_eq!(
             captured.textures,
-            vec![(1, palette_snapshot.clone()), (3, accent_snapshot.clone())]
+            vec![
+                (1, PreparedTexture2d::Image(palette_snapshot.clone())),
+                (3, PreparedTexture2d::Image(accent_snapshot.clone()))
+            ]
         );
         assert!(Arc::ptr_eq(
             extracted[2].material_extension.as_ref().unwrap(),
@@ -164,7 +176,10 @@ fn sliced_draw_keeps_one_image_generation_when_prepare_publishes_replacements() 
                 z: 0.0,
                 w: 0.0,
             },
-            BTreeMap::from([("palette".to_owned(), base), ("accent".to_owned(), accent)]),
+            BTreeMap::from([
+                ("palette".to_owned(), nara_asset::TextureRef::handle(base)),
+                ("accent".to_owned(), nara_asset::TextureRef::handle(accent)),
+            ]),
         )
         .unwrap();
     let image = |size: u32, value: u8| {
@@ -239,10 +254,16 @@ fn sliced_draw_keeps_one_image_generation_when_prepare_publishes_replacements() 
             batch.instances[0].uv,
             TextureUvRect::new(Vec2::ZERO, Vec2::splat(border))
         );
-        assert_eq!(batch.image.as_ref(), Some(&base));
+        assert_eq!(
+            batch.image.as_ref().and_then(|texture| texture.asset()),
+            Some(&base)
+        );
         assert_eq!(
             batch.material_extension.as_ref().unwrap().textures,
-            vec![(1, base), (3, accent)]
+            vec![
+                (1, PreparedTexture2d::Image(base)),
+                (3, PreparedTexture2d::Image(accent))
+            ]
         );
     }
     runtime.finish().unwrap();
@@ -255,7 +276,7 @@ fn multitexture_materials(id: &str) -> Material2dLibrary {
             Material2dDeclaration::from_parameters::<PaletteParameters>(
                 id,
                 1,
-                AlphaMode2d::Opaque,
+                AlphaMode::Opaque,
                 vec![
                     MaterialTextureDeclaration::new("accent", "accent_texture", 3).unwrap(),
                     MaterialTextureDeclaration::new("palette", "material_texture", 1).unwrap(),

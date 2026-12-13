@@ -245,3 +245,21 @@ pub fn dispatch_compute(
     pass.set_bind_group(0, group, &[]);
     pass.dispatch_workgroups(width, height, depth);
 }
+/// Composites fragment output using the material's declared alpha representation.
+pub const fn material_blend_state(mode: nara_asset::BlendMode) -> wgpu::BlendState {
+    use nara_asset::BlendMode;
+    use wgpu::{BlendComponent, BlendFactor, BlendOperation, BlendState};
+
+    match mode {
+        BlendMode::Straight => BlendState::ALPHA_BLENDING,
+        BlendMode::Premultiplied => BlendState::PREMULTIPLIED_ALPHA_BLENDING,
+        BlendMode::Additive => BlendState {
+            color: BlendComponent {
+                src_factor: BlendFactor::SrcAlpha,
+                dst_factor: BlendFactor::One,
+                operation: BlendOperation::Add,
+            },
+            alpha: BlendComponent::OVER,
+        },
+    }
+}

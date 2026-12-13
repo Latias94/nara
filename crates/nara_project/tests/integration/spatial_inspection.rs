@@ -650,8 +650,10 @@ fn digest_unions_world_bounds_of_visible_multimesh_instances() {
         .unwrap();
     let host_id = host.id;
 
-    let mut multi = MultiMesh3d::default();
-    multi.mesh_source = Some(AssetProductRef::named(AUX.parse().unwrap(), "mesh:obj:0:0").unwrap());
+    let mut multi = MultiMesh3d::new(
+        AssetProductRef::named(AUX.parse().unwrap(), "mesh:obj:0:0").unwrap(),
+        Default::default(),
+    );
     multi.instances = MultiMesh3dInstances::new(vec![
         MultiMesh3dInstance {
             transform: Affine3A::from_scale_rotation_translation(

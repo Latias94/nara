@@ -5,7 +5,7 @@ use std::{error::Error, f32::consts::FRAC_PI_2, sync::Arc};
 use nara::{
     asset::{
         add_asset,
-        model::{MaterialAlphaMode, MeshAsset, MeshAssetError, MeshAttributes},
+        model::{AlphaMode, MeshAsset, MeshAssetError, MeshAttributes},
     },
     prelude::*,
     render3d::{LodSettings3d, ShadowLodPolicy, geometry},
@@ -32,7 +32,7 @@ pub fn spawn_material_exhibits(
     } = materials;
     world.spawn((
         Name::new("HeroReactorCore"),
-        Mesh3d(geometry::sphere(1.13, 80, 48)?),
+        Mesh3d::from_mesh(geometry::sphere(1.13, 80, 48)?),
         StandardMaterial::from_color(Color::rgb(0.12, 0.24, 0.32))
             .metallic(0.78)
             .roughness(0.25),
@@ -45,7 +45,7 @@ pub fn spawn_material_exhibits(
     let guard = StandardMaterial::from_color(Color::rgb(0.055, 0.29, 0.34))
         .metallic(0.58)
         .roughness(0.36)
-        .alpha_mode(MaterialAlphaMode::Mask {
+        .alpha_mode(AlphaMode::Mask {
             cutoff: CONTAINMENT_CUTOFF,
         })
         .double_sided(true);
@@ -55,7 +55,7 @@ pub fn spawn_material_exhibits(
     ] {
         world.spawn((
             Name::new(name),
-            Mesh3d(containment_mesh(start, end)?),
+            Mesh3d::from_mesh(containment_mesh(start, end)?),
             guard.clone(),
             containment.clone(),
             Outline3d::VISIBLE,
@@ -66,7 +66,7 @@ pub fn spawn_material_exhibits(
     let lens_position = Vec3::new(-3.24, 1.28, -2.75);
     world.spawn((
         Name::new("OpaquePlasmaPrism"),
-        Mesh3d(prism_mesh()?),
+        Mesh3d::from_mesh(prism_mesh()?),
         StandardMaterial::from_color(Color::rgb(0.12, 0.34, 0.56))
             .metallic(0.21)
             .roughness(0.15),
@@ -78,7 +78,7 @@ pub fn spawn_material_exhibits(
     ));
     world.spawn((
         Name::new("PrismSocket"),
-        Mesh3d(geometry::cylinder(0.60, 0.45, 8)?),
+        Mesh3d::from_mesh(geometry::cylinder(0.60, 0.45, 8)?),
         chassis.clone(),
         Transform3d::from_translation(Vec3::new(lens_position.x, 0.225, lens_position.z)),
     ));
@@ -88,7 +88,7 @@ pub fn spawn_material_exhibits(
         .with_rotation(Quat::from_rotation_y(0.21));
     world.spawn((
         Name::new("ArrayDiagnosticDisplay"),
-        Mesh3d(geometry::quad(diagnostic_size)?),
+        Mesh3d::from_mesh(geometry::quad(diagnostic_size)?),
         StandardMaterial::from_color(Color::rgb(0.012, 0.019, 0.028))
             .metallic(0.28)
             .roughness(0.44),
@@ -98,7 +98,7 @@ pub fn spawn_material_exhibits(
     ));
     world.spawn((
         Name::new("ArrayDiagnosticHousing"),
-        Mesh3d(geometry::cuboid(
+        Mesh3d::from_mesh(geometry::cuboid(
             (diagnostic_size + Vec2::splat(0.15)).extend(0.20),
         )?),
         chassis.clone(),
@@ -112,7 +112,7 @@ pub fn spawn_material_exhibits(
         .with_rotation(Quat::from_rotation_y(-0.22));
     world.spawn((
         Name::new("StorageHarmonicColumns"),
-        Mesh3d(harmonic_columns()?),
+        Mesh3d::from_mesh(harmonic_columns()?),
         StandardMaterial::matte(Color::rgb(0.022, 0.032, 0.067), 0.60),
         harmonics,
         NotShadowCaster,
@@ -120,7 +120,7 @@ pub fn spawn_material_exhibits(
     ));
     world.spawn((
         Name::new("HarmonicRail"),
-        Mesh3d(geometry::cuboid(Vec3::new(2.32, 0.26, 0.50))?),
+        Mesh3d::from_mesh(geometry::cuboid(Vec3::new(2.32, 0.26, 0.50))?),
         chassis.clone(),
         Transform3d {
             translation: meter.translation - Vec3::Y * 0.86,
@@ -131,7 +131,7 @@ pub fn spawn_material_exhibits(
     for x in [-0.83, 0.83] {
         world.spawn((
             Name::new("HarmonicRailFoot"),
-            Mesh3d(foot.clone()),
+            Mesh3d::from_mesh(foot.clone()),
             chassis.clone(),
             Transform3d {
                 translation: meter.translation + meter.rotation * Vec3::new(x, -1.16, 0.0),
@@ -173,14 +173,14 @@ pub fn spawn_lod_beacons(
     .map(|(max_distance, mesh, color, emissive)| {
         Ok::<_, Box<dyn Error>>(LodLevel3dHandles {
             max_distance,
-            mesh: add_asset(world, (*mesh).clone())?,
-            material: Some(add_asset(
-                world,
+            mesh: add_asset(world, (*mesh).clone())?.into(),
+            material: Some(
                 StandardMaterial::from_color(color)
                     .metallic(0.61)
                     .roughness(0.34)
-                    .emissive(emissive),
-            )?),
+                    .emissive(emissive)
+                    .0,
+            ),
         })
     })
     .collect::<Result<Vec<_>, _>>()?;
@@ -193,7 +193,7 @@ pub fn spawn_lod_beacons(
     ] {
         world.spawn((
             Name::new(name),
-            Mesh3d(far.clone()),
+            Mesh3d::from_mesh(far.clone()),
             chassis.clone(),
             LodGroup3d {
                 hysteresis: 0.15,
@@ -208,13 +208,13 @@ pub fn spawn_lod_beacons(
         ));
         world.spawn((
             Name::new("BeaconSocket"),
-            Mesh3d(socket.clone()),
+            Mesh3d::from_mesh(socket.clone()),
             chassis.clone(),
             Transform3d::from_translation(Vec3::new(position.x, 0.39, position.z)),
         ));
         world.spawn((
             Name::new("BeaconStem"),
-            Mesh3d(stem.clone()),
+            Mesh3d::from_mesh(stem.clone()),
             chassis.clone(),
             Transform3d::from_translation(Vec3::new(position.x, 0.95, position.z)),
         ));

@@ -8,6 +8,8 @@ mod cubic;
 mod curve;
 mod frames;
 mod planar;
+#[cfg(feature = "schema")]
+mod schema;
 mod spatial;
 
 pub use planar::{BezierKnot2d, ClosestSplinePoint2d, Spline2d, SplineDef2d, SplineSample2d};
@@ -15,11 +17,15 @@ pub use spatial::{BezierKnot3d, ClosestSplinePoint3d, Spline3d, SplineDef3d, Spl
 
 /// Parameter spacing used to compute Catmull–Rom knot tangents.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "schema", derive(nara_reflect::SchemaValue))]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum CatmullRomKind {
     #[default]
+    #[cfg_attr(feature = "schema", schema(discriminant = 0))]
     Centripetal,
+    #[cfg_attr(feature = "schema", schema(discriminant = 1))]
     Uniform,
+    #[cfg_attr(feature = "schema", schema(discriminant = 2))]
     Chordal,
 }
 

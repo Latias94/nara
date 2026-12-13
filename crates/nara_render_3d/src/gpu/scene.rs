@@ -12,7 +12,7 @@ use nara_render_core::{
     Extent2d, ExtractedView, MAX_VIEWS_PER_TARGET, RenderFramePacket, RenderViewId, ViewLoadOp,
     ViewMapping3d, ViewportRect,
 };
-use nara_render_data::RenderLayers;
+use nara_render_data::{GlobalShaderParams, RenderLayers};
 use nara_scene::{
     components::EnvironmentMapSource,
     spatial::{Children, GlobalTransform3d, WorldOriginOffset3d},
@@ -21,6 +21,7 @@ use nara_scene::{
 use crate::{
     Camera3d, CameraShading3d, EnvironmentMap, EnvironmentSettings3d, Fog3d, GtaoSettings,
     ModelNode3d, ModelScene3d, MsaaSamples, Outline3d, ProceduralSky, ShadowConfig3d, Skybox,
+    environment_map::RadianceMap,
     resolve_image_product,
     sky::{environment_intensity, scale_atmosphere_radiance},
 };
@@ -74,11 +75,8 @@ pub(super) struct ViewData {
     pub(super) prev_world_to_clip: Matrix,
     pub(super) temporal: [f32; 4],
     pub(super) camera_world_origin: [f32; 4],
-    // --- Wave 10B-2: WorldWind3d & Cloud Shadow ---
-    pub(super) wind_params: [f32; 4],
-    pub(super) wind_motion: [f32; 4],
+    pub(super) globals: GlobalShaderParams,
     pub(super) cloud_shadow_bounds: [f32; 4],
-    pub(super) wind_uv_origin: [f32; 4],
     pub(super) cloud_shadow_direction: [f32; 4],
 }
 
@@ -173,7 +171,7 @@ pub(super) enum Background {
         color: Color,
         image: Option<ImageAsset>,
         procedural: Option<ProceduralSky>,
-        hdr: Option<EnvironmentMap>,
+        hdr: Option<RadianceMap>,
     },
 }
 
@@ -186,17 +184,24 @@ impl Background {
                 &sky,
             )));
         }
-        let hdr = world.get::<EnvironmentMap>(camera).cloned();
-        let sky = world.get::<Skybox>(camera).copied();
+        let runtime_environment = world.get::<EnvironmentMap>(camera);
+        let hdr = runtime_environment
+            .and_then(EnvironmentMap::radiance)
+            .cloned();
+        let sky = world.get::<Skybox>(camera).cloned();
         let procedural = world.get::<ProceduralSky>(camera).copied();
         let environment = world.get::<EnvironmentMapSource>(camera);
         (sky.is_some() || procedural.is_some() || hdr.is_some() || environment.is_some()).then(
             || {
                 let sky = sky.unwrap_or_default();
                 let image = if hdr.is_none() {
-                    environment
-                        .and_then(|source| resolve_image_product(world, source.image))
-                        .or_else(|| sky.image.and_then(|image| image.resolve(world)))
+                    runtime_environment
+                        .and_then(|map| map.image(world))
+                        .or_else(|| {
+                            environment
+                                .and_then(|source| resolve_image_product(world, source.image))
+                        })
+                        .or_else(|| sky.image.as_ref().and_then(|image| image.resolve(world)))
                         .cloned()
                 } else {
                     None
@@ -499,10 +504,10 @@ impl Scene {
         };
         crate::RenderFeature3dLighting {
             sun_direction,
-            sun_radiance,
-            ambient_color: lights.ambient,
-            sky_horizon,
-            sky_zenith,
+            sun_radiance: sun_radiance.into(),
+            ambient_color: lights.ambient.into(),
+            sky_horizon: sky_horizon.into(),
+            sky_zenith: sky_zenith.into(),
             fog: settings.and_then(|view| view.fog),
         }
     }

@@ -82,7 +82,7 @@ fn road_strip(
         },
     )?;
     let mut entity = world.spawn((
-        Mesh3d(Arc::new(mesh)),
+        Mesh3d::from_mesh(Arc::new(mesh)),
         finish.material(),
         Transform3d::IDENTITY,
     ));

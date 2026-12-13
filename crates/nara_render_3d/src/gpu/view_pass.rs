@@ -16,7 +16,7 @@ use nara_render_core::{
 };
 use nara_render_data::RenderLayers;
 
-use crate::{LodGroup3d, Mesh3d, Render3dShared, RenderFeature3dStage, vfx::VfxScene};
+use crate::{Render3dShared, RenderFeature3dStage, vfx::VfxScene};
 
 use super::{
     DecalScene, Gpu3dPass, GpuDriven, GpuDrivenConfig, InstanceBuffer, MaterialRequests, MeshPool,
@@ -453,13 +453,6 @@ impl RenderViewPass for Gpu3dPass {
         has_consumer: &dyn Fn(&'static str) -> bool,
         read: &mut dyn FnMut(Handle<RenderImage2d>),
     ) -> Result<(), WgpuRenderError> {
-        if !self.frame_images.iter(world).any(|(entity, _)| {
-            entity.contains::<Mesh3d>()
-                || entity.contains::<LodGroup3d>()
-                || entity.contains::<crate::MultiMesh3d>()
-        }) {
-            return Ok(());
-        }
         self.capture_draws(world, frame, has_consumer(crate::Outline3d::MASK_LABEL));
         frame_images::declare(&self.scene, &self.draws, device, read)
     }

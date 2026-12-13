@@ -17,11 +17,11 @@ use nara_asset::{
     AssetProductRef, ImportContext, ImportError, ImportedProduct, NpakEntryKind,
     image::{AddressMode, FilterMode, ImageColorSpace, MipmapFilterMode, SamplerDescriptor},
     model::{
-        Material3dAsset, Material3dDescriptor, MaterialAlphaMode, MaterialTexture, ShadingModel3d,
-        TextureUvSet, UvTransform2d,
+        AlphaMode as NaraAlphaMode, Material3dAsset, Material3dDescriptor, ShadingModel3d,
+        TextureBinding3d, TextureUvSet, UvTransform2d,
     },
 };
-use nara_core::{Color, Vec2, Vec3};
+use nara_core::{Color, LinearRgb, Vec2};
 
 use super::{BaoziImportSettings, ModelImportWarning, settings::is_slot_label};
 
@@ -215,8 +215,8 @@ pub(super) fn encode(
                 ));
             }
             let sampler = texture.sampler.map(|id| &scene[id]);
-            *slot = Some(MaterialTexture {
-                image,
+            *slot = Some(TextureBinding3d {
+                texture: image.into(),
                 sampler: sampler_descriptor(sampler).map_err(texture_error)?,
                 uv_set,
                 uv_transform,
@@ -281,7 +281,7 @@ pub(super) fn encode(
         ) {
             let mut variant = descriptor.clone();
             if let (Some(texture), Some(image)) = (&mut variant.base_color_texture, image) {
-                texture.image = image;
+                texture.texture = image.into();
             }
             if color_usage.contains(&reference) {
                 let colored_ref =
@@ -459,9 +459,11 @@ fn material_descriptor(
         _ => return Err(MaterialIssue::Invalid("unsupported shading model")),
     };
     let alpha_mode = match material.alpha_mode {
-        AlphaMode::Opaque => MaterialAlphaMode::Opaque,
-        AlphaMode::Mask { cutoff } => MaterialAlphaMode::Mask { cutoff },
-        AlphaMode::Blend(BlendMode::Alpha) => MaterialAlphaMode::Blend,
+        AlphaMode::Opaque => NaraAlphaMode::Opaque,
+        AlphaMode::Mask { cutoff } => NaraAlphaMode::Mask { cutoff },
+        AlphaMode::Blend(BlendMode::Alpha) => {
+            NaraAlphaMode::Blend(nara_asset::BlendMode::Premultiplied)
+        }
         _ => return Err(MaterialIssue::Invalid("unsupported alpha mode")),
     };
     let [r, g, b, a] = base_color;
@@ -483,7 +485,7 @@ fn material_descriptor(
         descriptor.clearcoat_roughness = clearcoat.roughness;
     }
     if let Some(sheen) = material.sheen {
-        descriptor.sheen_color = Vec3::from_array(sheen.color);
+        descriptor.sheen_color = sheen.color.into();
         descriptor.sheen_roughness = sheen.roughness;
     }
     if let Some(transmission) = material.transmission {
@@ -495,7 +497,7 @@ fn material_descriptor(
     if let Some(volume) = material.volume {
         descriptor.thickness_factor = volume.thickness;
         descriptor.attenuation_distance = volume.attenuation_distance.unwrap_or(f32::INFINITY);
-        descriptor.attenuation_color = Vec3::from_array(volume.attenuation_color);
+        descriptor.attenuation_color = volume.attenuation_color.into();
     }
     if let Some(anisotropy) = material.anisotropy {
         descriptor.anisotropy_strength = anisotropy.strength;
@@ -505,7 +507,7 @@ fn material_descriptor(
     Ok(descriptor)
 }
 
-fn emissive(material: &Material, texture_strength: f32) -> Result<Vec3, &'static str> {
+fn emissive(material: &Material, texture_strength: f32) -> Result<LinearRgb, &'static str> {
     let strength = f64::from(material.emissive_strength) * f64::from(texture_strength);
     let narrowed = material
         .emissive
@@ -513,7 +515,7 @@ fn emissive(material: &Material, texture_strength: f32) -> Result<Vec3, &'static
     if narrowed.iter().any(|value| !value.is_finite()) {
         return Err("effective emissive factor exceeds the f32 range");
     }
-    Ok(Vec3::from_array(narrowed))
+    Ok(narrowed.into())
 }
 
 fn texture_options(

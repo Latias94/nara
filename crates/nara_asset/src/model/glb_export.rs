@@ -3,7 +3,7 @@
 use nara_core::Color;
 use std::fmt::Write;
 
-use super::{Indices, MaterialAlphaMode, MeshAsset, MeshTopology, SubMeshRange, in_unit_interval};
+use super::{AlphaMode, Indices, MeshAsset, MeshTopology, SubMeshRange, in_unit_interval};
 
 /// Base color image, in sRGB with linear alpha.
 #[derive(Clone, Copy, Debug)]
@@ -52,7 +52,7 @@ pub struct GlbExportMaterial<'a> {
     pub metallic: f32,
     pub roughness: f32,
     pub double_sided: bool,
-    pub alpha_mode: MaterialAlphaMode,
+    pub alpha_mode: AlphaMode,
     pub base_color_texture: Option<GlbExportTexture<'a>>,
     pub base_color_sampler: Option<GlbExportSampler>,
     pub normal_texture: Option<GlbExportTexture<'a>>,
@@ -68,7 +68,7 @@ impl Default for GlbExportMaterial<'_> {
             metallic: 0.0,
             roughness: 1.0,
             double_sided: false,
-            alpha_mode: MaterialAlphaMode::Opaque,
+            alpha_mode: AlphaMode::Opaque,
             base_color_texture: None,
             base_color_sampler: None,
             normal_texture: None,
@@ -323,9 +323,9 @@ fn material_json(
         pbr.push(("baseColorTexture", object([("index", index.to_string())])));
     }
     let mode = match material.alpha_mode {
-        MaterialAlphaMode::Opaque => "OPAQUE",
-        MaterialAlphaMode::Mask { .. } => "MASK",
-        MaterialAlphaMode::Blend => "BLEND",
+        AlphaMode::Opaque => "OPAQUE",
+        AlphaMode::Mask { .. } => "MASK",
+        AlphaMode::Blend(_) => "BLEND",
     };
     let mut value = vec![
         ("name", string(material.name)),
@@ -342,7 +342,7 @@ fn material_json(
             ]),
         ));
     }
-    if let MaterialAlphaMode::Mask { cutoff } = material.alpha_mode {
+    if let AlphaMode::Mask { cutoff } = material.alpha_mode {
         if !in_unit_interval(cutoff) {
             return Err(GlbExportError::InvalidMaterial(material.name.into()));
         }

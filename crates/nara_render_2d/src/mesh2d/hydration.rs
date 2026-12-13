@@ -1,5 +1,8 @@
 use nara_app::{App, CoreStage, Plugin, PluginCategory, PluginDeclaration, PluginError, PluginId};
-use nara_asset::{Asset, AssetLoadSet, AssetProductRef, AssetServer, AssetStates, Assets, Handle};
+use nara_asset::{
+    Asset, AssetLoadSet, AssetProductRef, AssetResolver, AssetServer, AssetSlot, AssetStates,
+    Assets, Handle,
+};
 use nara_ecs::{
     Commands, Component, DetectChangesMut, Entity, EntityCommands, EntityWorldMut, Or, Query, Res,
     ResMut, With, World,
@@ -81,7 +84,7 @@ fn hydrate(
         let Some(source) = source else {
             if let Some(tracked) = tracked {
                 if tracked.created
-                    && let Some(applied) = tracked.applied
+                    && let Some(applied) = tracked.applied.clone()
                 {
                     commands.queue_silenced(move |mut entity: EntityWorldMut| {
                         if entity.get::<Mesh2d>() == Some(&applied) {
@@ -120,20 +123,20 @@ fn hydrate(
         if let (Some(mesh), Some(texture)) = (mesh, texture) {
             let next = Mesh2d {
                 mesh,
-                texture,
+                texture: texture.map(Into::into),
                 tint: source.tint,
                 alpha_mode: source.alpha_mode,
                 z_order: source.z_order,
                 ..Mesh2d::new(mesh)
             };
             if let Some(mut runtime) = runtime {
-                if let Some(previous) = state.applied {
-                    let mut merged = *runtime;
+                if let Some(previous) = &state.applied {
+                    let mut merged = runtime.clone();
                     if merged.mesh == previous.mesh {
                         merged.mesh = next.mesh;
                     }
                     if merged.texture == previous.texture {
-                        merged.texture = next.texture;
+                        merged.texture.clone_from(&next.texture);
                     }
                     if merged.tint == previous.tint {
                         merged.tint = next.tint;
@@ -148,7 +151,7 @@ fn hydrate(
                 }
             } else {
                 state.created = true;
-                commands.try_insert_if_new(next);
+                commands.try_insert_if_new(next.clone());
             }
             state.applied = Some(next);
         }
@@ -185,18 +188,15 @@ pub(crate) fn ready_product<T: Asset>(
             return None;
         }
     }
-    // A published slot can be evicted without changing its load state, and a deferred
-    // remote product can become resident after prefetch. Explicitly requeue either case.
-    let reload = server.get_product_handle(reference).is_some_and(|handle| {
-        assets.get(handle).is_none() && states.missing_asset_load_version(handle.id()).is_some()
-    });
-    let requested = if reload {
-        server.load_product(reference)
-    } else {
-        server.get_or_load_product(reference, Some(assets), Some(states))
-    };
+    let requested = AssetResolver::request_from(
+        &AssetSlot::product(reference),
+        server,
+        Some(states),
+        Some(assets),
+        false,
+    );
     let handle = match requested {
-        Ok(handle) => Some(handle),
+        Ok(handle) => handle,
         Err(nara_asset::AssetError::MissingRuntimeSource) => None,
         Err(error) => {
             let entity = commands.id();

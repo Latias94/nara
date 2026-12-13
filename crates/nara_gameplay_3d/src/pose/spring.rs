@@ -9,7 +9,7 @@ use nara_ecs::{
     Entity, Local, QueryState, World,
     bevy_ecs::{entity::EntityHashMap, lifecycle::RemovedComponentReader},
 };
-use nara_render_data::{SpringBone3d, SpringCollider3d, WorldWind3d, WorldWindState3d};
+use nara_render_data::{SpringBone3d, SpringCollider3d, WorldWind3d};
 use nara_scene::spatial::{ChildOf, GlobalTransform3d, Transform3d};
 
 use super::{
@@ -371,13 +371,7 @@ pub(super) fn solve(
         // Subdivide large render steps and bound catch-up after a hitch for this presentation pass.
         dt: time.delta_seconds().min(1.0 / 15.0),
         time: time.elapsed_seconds() as f32,
-        wind: WorldWind3d::select(wind.iter(world))
-            .or_else(|| {
-                world
-                    .get_resource::<WorldWindState3d>()
-                    .map(|state| state.0)
-            })
-            .map(SpringWind::new),
+        wind: WorldWind3d::select(wind.iter(world)).map(SpringWind::new),
         colliders: &work.colliders,
     };
 

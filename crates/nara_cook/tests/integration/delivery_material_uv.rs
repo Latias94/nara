@@ -8,8 +8,8 @@ use nara_asset::{
     cooked::{AssetBuildManifest, SegmentId},
     image::{ImageAsset, ImageColorSpace, ImageExtent, ImageFormat, SamplerDescriptor},
     model::{
-        Material3dAsset, Material3dDescriptor, MaterialTexture, MeshAsset, MeshAttributes,
-        ModelAsset, ModelNode, ModelPrimitive, TextureUvSet,
+        Material3dAsset, Material3dDescriptor, MeshAsset, MeshAttributes, ModelAsset, ModelNode,
+        ModelPrimitive, TextureBinding3d, TextureUvSet,
     },
 };
 use nara_cook::{
@@ -25,7 +25,7 @@ use nara_render_data::{
 };
 use nara_scene::{
     authoring::{SceneDocument, SceneEntity},
-    components::{Collider3dSource, Mesh3dSource, ModelScene3dSource, StandardMaterialSource},
+    components::{Collider3dSource, Mesh3d, ModelScene3dSource, StandardMaterial},
     cook::cook_flattened_scene,
     cooked::CookedScene,
 };
@@ -47,8 +47,8 @@ fn scene_draws_validate_direct_lod_and_model_override_uv_sets() {
     let plain = named(model, "plain");
     let image = primary(IMAGE);
     let descriptor = Material3dDescriptor {
-        height_texture: Some(MaterialTexture {
-            image,
+        height_texture: Some(TextureBinding3d {
+            texture: image.into(),
             sampler: SamplerDescriptor::LINEAR_CLAMP,
             uv_set: TextureUvSet::Uv1,
             uv_transform: Default::default(),
@@ -107,8 +107,8 @@ fn scene_draws_validate_direct_lod_and_model_override_uv_sets() {
     };
     let draw = |mesh, material| {
         let mut row = row();
-        row.set(&Mesh3dSource { mesh }).unwrap();
-        row.set(&StandardMaterialSource { material }).unwrap();
+        row.set(&Mesh3d::product(mesh)).unwrap();
+        row.set(&StandardMaterial::product(material)).unwrap();
         row
     };
 
@@ -116,9 +116,8 @@ fn scene_draws_validate_direct_lod_and_model_override_uv_sets() {
     check(draw(with_uv, textured), false);
     for (mesh, needs_uv1) in [(without_uv, true), (with_uv, false)] {
         let mut row = row();
-        let mut multi = MultiMesh3d::default();
-        multi.mesh_source = Some(mesh);
-        multi.material_source = Some(textured);
+        let mut multi = MultiMesh3d::new(mesh, Default::default());
+        multi.material = Some(textured.into());
         row.set(&multi).unwrap();
         check(row, needs_uv1);
     }
@@ -130,8 +129,8 @@ fn scene_draws_validate_direct_lod_and_model_override_uv_sets() {
         let mut row = draw(with_uv, base);
         row.set(&LodGroup3d {
             levels: vec![LodLevel3d {
-                mesh: without_uv,
-                material: level,
+                mesh: without_uv.into(),
+                material: level.map(Into::into),
                 max_distance: None,
             }],
             ..Default::default()
@@ -163,20 +162,32 @@ fn delivery_checks_multimesh_and_light_cookie_product_kinds() {
         "1",
         ImportedBundle::primary_only(wrong.source_id(), NpakEntryKind::Raw, vec![0], vec![]),
     );
+    let valid_mesh = primary(MODEL);
+    add_bundle(
+        root,
+        &mut importers,
+        "valid",
+        "1",
+        ImportedBundle::new(mesh_product(valid_mesh, false), vec![]).unwrap(),
+    );
     for expected in [
         NpakEntryKind::Mesh,
         NpakEntryKind::Material3d,
         NpakEntryKind::Image,
     ] {
         let mut row = row();
-        let mut multi = MultiMesh3d::default();
         match expected {
-            NpakEntryKind::Mesh => multi.mesh_source = Some(wrong),
-            NpakEntryKind::Material3d => multi.material_source = Some(wrong),
+            NpakEntryKind::Mesh => row
+                .set(&MultiMesh3d::new(wrong, Default::default()))
+                .unwrap(),
+            NpakEntryKind::Material3d => {
+                let mut multi = MultiMesh3d::new(valid_mesh, Default::default());
+                multi.material = Some(wrong.into());
+                row.set(&multi).unwrap();
+            }
             NpakEntryKind::Image => row.set(&LightCookie3d::from_asset(wrong)).unwrap(),
             _ => unreachable!(),
         }
-        row.set(&multi).unwrap();
         write_scene(root, row);
         let error = cook(root, importers.clone()).unwrap_err();
         assert!(
@@ -217,12 +228,10 @@ fn delivery_generates_distinct_stock_transmission_pso() {
         .unwrap(),
     );
     let mut row = row();
-    row.set(&Mesh3dSource { mesh }).unwrap();
-    row.set(&StandardMaterialSource { material: glass })
-        .unwrap();
-    let mut multi = MultiMesh3d::default();
-    multi.mesh_source = Some(mesh);
-    multi.material_source = Some(opaque);
+    row.set(&Mesh3d::product(mesh)).unwrap();
+    row.set(&StandardMaterial::product(glass)).unwrap();
+    let mut multi = MultiMesh3d::new(mesh, Default::default());
+    multi.material = Some(opaque.into());
     row.set(&multi).unwrap();
     write_scene(root, row);
     let report = cook(root, importers).unwrap();

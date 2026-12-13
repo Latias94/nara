@@ -117,7 +117,7 @@ pub struct MaterialDrawDiagnostic2d {
     pub error: WgpuRenderError,
     pub stage: MaterialDrawStage2d,
     pub format: wgpu::TextureFormat,
-    pub alpha: crate::material::AlphaMode2d,
+    pub alpha: crate::material::AlphaMode,
     pub mixed: bool,
 }
 
@@ -343,8 +343,9 @@ impl NativeScene {
             let (ready, skip_stock) = self.prepare_candidate(ctx, batch, capture, raster, waker)?;
             let view = &packet.views()[view_index];
             let slot = |instance| owners.slot(batch, index, instance, view, raster);
+            let frame_local = batch.frame_images().next().is_some();
             if let Some(ready) = ready {
-                if owners.entities.contains_key(&index) {
+                if !frame_local && owners.entities.contains_key(&index) {
                     for instance in 0..batch.instances.len() {
                         if let Some(slot) = slot(instance) {
                             self.materials
@@ -352,7 +353,7 @@ impl NativeScene {
                                 .insert(slot, (Rc::clone(&ready), self.frame));
                         }
                     }
-                } else if let Some(slot) = slot(0) {
+                } else if !frame_local && let Some(slot) = slot(0) {
                     self.materials
                         .0
                         .insert(slot, (Rc::clone(&ready), self.frame));
@@ -366,6 +367,9 @@ impl NativeScene {
                 continue;
             }
             let mut previous = |instance| {
+                if frame_local {
+                    return None;
+                }
                 let (active, used) = self.materials.0.get_mut(&slot(instance)?)?;
                 (family(&active.capture.binding) == family(&capture.binding)).then(|| {
                     *used = self.frame;
@@ -435,7 +439,7 @@ impl NativeScene {
                 None
             }
         };
-        let texture = match self.textures.bind(
+        let texture = match self.textures.bind_texture(
             ctx,
             batch.image.as_ref(),
             batch.material.sampler,
@@ -468,7 +472,7 @@ impl NativeScene {
                 .textures
                 .iter()
                 .map(|(binding, image)| {
-                    SpriteTextureCache::view(ctx, image).map(|view| (*binding, view))
+                    SpriteTextureCache::texture_view(ctx, image).map(|view| (*binding, view))
                 })
                 .collect::<Result<_, _>>()?;
             Ok(BoundMaterial {
@@ -476,7 +480,7 @@ impl NativeScene {
                 capture: Arc::clone(capture),
                 texture,
                 views,
-                image_extent: batch.image.as_ref().map(|image| image.resource().extent()),
+                image_extent: batch.image.as_ref().and_then(|image| image.extent()),
             })
         })();
         match resources {

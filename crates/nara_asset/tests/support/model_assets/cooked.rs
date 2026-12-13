@@ -276,7 +276,7 @@ fn nskl_round_trips_in_palette_order_and_rejects_bad_joint_rows() {
 fn nmat_round_trips_material_slots_and_alpha_modes() {
     let opaque = Material3dAsset::default();
     let blend = Material3dAsset::new(Material3dDescriptor {
-        alpha_mode: MaterialAlphaMode::Blend,
+        alpha_mode: AlphaMode::Blend(nara_asset::BlendMode::Premultiplied),
         ..Material3dDescriptor::default()
     })
     .unwrap();

@@ -1,6 +1,6 @@
 use super::*;
 use crate::{
-    material::{AlphaMode2d, SamplerDescriptor},
+    material::{AlphaMode, SamplerDescriptor},
     sprite_render::batching::{NormalMapState, SpriteInstance, SpriteMaterialKey},
 };
 use nara_core::{Color, Vec2};
@@ -18,7 +18,7 @@ fn fallback_large_split_copies_only_each_selected_instance() {
         sort_key: 0,
         material: SpriteMaterialKey {
             sampler: SamplerDescriptor::NEAREST_CLAMP,
-            alpha_mode: AlphaMode2d::Blend,
+            alpha_mode: AlphaMode::Blend(nara_asset::BlendMode::Straight),
         },
         image: None,
         normal_map: NormalMapState::Absent,

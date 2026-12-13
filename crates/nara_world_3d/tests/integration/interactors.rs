@@ -239,9 +239,9 @@ mod native {
         for (panel, x) in [0.0, right_x].into_iter().enumerate() {
             let layers = RenderLayers::layer(panel as u8);
             world.spawn((grass.clone(), Transform3d::from_xyz(x, 0.0, 0.0), layers));
-            let pose =
-                Transform3d::looking_at(Vec3::new(x, 2.7, 7.0), Vec3::new(x, 1.45, 0.0), Vec3::Y)
-                    .unwrap();
+            let pose = Transform3d::from_translation(Vec3::new(x, 2.7, 7.0))
+                .try_looking_at(Vec3::new(x, 1.45, 0.0), Vec3::Y)
+                .unwrap();
             let camera = world.spawn((Camera3d::default(), pose, layers)).id();
             let viewport =
                 ViewportRect::new(panel as u32 * PANEL_WIDTH, 0, PANEL_WIDTH, HEIGHT).unwrap();

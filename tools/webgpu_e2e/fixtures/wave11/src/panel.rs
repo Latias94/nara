@@ -38,7 +38,7 @@ pub(super) fn populate(world: &mut World) -> Result<(), Box<dyn Error>> {
     world.spawn((
         GpuParticleEmitter2d {
             max_particles: 512,
-            burst_count: 42,
+            initial_burst: 42,
             emission_rate: 245.0,
             lifetime_min: 1.15,
             lifetime_max: 1.8,
@@ -71,7 +71,7 @@ fn plate(
     (width, height): (f32, f32),
     rgba: [f32; 4],
 ) -> Result<(), Box<dyn Error>> {
-    let mesh = add_asset(world, Mesh2dAsset::quad(Vec2::new(width, height), rgba)?)?;
+    let mesh = add_asset(world, Mesh2dAsset::try_rect(Vec2::new(width, height), rgba)?)?;
     world.spawn((Mesh2d::new(mesh), Transform2d::from_xy(x, y).with_z(1.0)));
     Ok(())
 }
@@ -121,7 +121,7 @@ fn ribbon(world: &mut World) -> Result<(), Box<dyn Error>> {
     let ribbon = world
         .spawn((
             Mesh2d {
-                alpha_mode: AlphaMode2d::Opaque,
+                alpha_mode: AlphaMode::Opaque,
                 ..Mesh2d::new(mesh)
             },
             MeshSkin2d::default(),

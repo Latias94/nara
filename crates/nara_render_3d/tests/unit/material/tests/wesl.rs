@@ -1,6 +1,6 @@
 use nara_render_core::shader::WeslSource;
 
-use super::{CompileError, Material3d, Material3dShaderError, TYPED, Tint, parameters, parse_wgsl};
+use super::{Material3d, ShaderCompileError, TYPED, Tint, parameters, parse_wgsl};
 
 const ENTRY: &str = "materials/finish.3d.wesl";
 const HELPER_PATH: &str = "materials/helper.wesl";
@@ -99,12 +99,7 @@ fn color(value: vec3f) -> vec3f {
         .to_owned())
     });
     assert!(
-        matches!(
-            result,
-            Err(Material3dShaderError::Shader(
-                CompileError::FragmentDiscard { .. }
-            ))
-        ),
+        matches!(result, Err(ShaderCompileError::FragmentDiscard { .. })),
         "{result:?}"
     );
 }

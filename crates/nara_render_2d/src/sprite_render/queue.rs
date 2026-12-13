@@ -2,13 +2,13 @@ use std::{cmp::Ordering, collections::HashMap, sync::Arc};
 
 use crate::{
     camera::CameraLayers2d,
-    material::AlphaMode2d,
+    material::AlphaMode,
     sprite::{PainterOrder, SpriteMaterial},
 };
 use nara_asset::Handle;
 use nara_core::{Color, Vec2};
 use nara_ecs::{Entity, Local, Query, Res, ResMut, SystemParam};
-use nara_render_core::image::{ImageAsset, PreparedImageSnapshot};
+use nara_render_core::image::ImageAsset;
 use nara_render_core::{ExtractedView, ExtractedViews, RenderViewId, ViewMapping2d};
 use nara_render_data::RenderLayers;
 
@@ -17,9 +17,9 @@ use crate::camera::parallax::{ParallaxPlacement, ParallaxScene};
 use super::tile_chunks::TileChunkGeometry;
 
 use crate::sprite_render::{
-    ExtractedSprite, ExtractedSprites, NormalMapState, PreparedMaterial2d, QueuedSpriteItem,
-    QueuedSpriteItems, SpriteBatch, SpriteBatchKind, SpriteBatches, SpriteInstance,
-    SpriteMaterialKey, SpriteRenderStats, SpriteTileChunk, TextureUvRect,
+    ExtractedSprite, ExtractedSprites, NormalMapState, PreparedMaterial2d, PreparedTexture2d,
+    QueuedSpriteItem, QueuedSpriteItems, SpriteBatch, SpriteBatchKind, SpriteBatches,
+    SpriteInstance, SpriteMaterialKey, SpriteRenderStats, SpriteTileChunk, TextureUvRect,
 };
 
 #[derive(SystemParam)]
@@ -133,7 +133,7 @@ fn queue_for_views(
         }
         let Some(material) = resolve_sprite_material(
             extracted,
-            sprite.material,
+            &sprite.material,
             sprite.normal_map,
             sprite.material_extension.as_ref(),
             1,
@@ -174,7 +174,7 @@ fn queue_for_views(
         }
         let Some(material) = resolve_sprite_material(
             extracted,
-            map.material,
+            &map.material,
             None,
             map.material_extension.as_ref(),
             valid,
@@ -267,7 +267,7 @@ fn queue_item(
         sort_key: sprite.sort_key,
         world_sort_y: sprite_sort_y(sprite, placement),
         material: material.key,
-        image: material.image.cloned(),
+        image: material.image.clone(),
         normal_map: material.normal_map.clone(),
         material_extension: material.extension.cloned(),
         source_order: sprite.source_order,
@@ -639,23 +639,23 @@ fn saturating_u32(value: usize) -> u32 {
 
 struct ResolvedMaterial<'a> {
     key: SpriteMaterialKey,
-    image: Option<&'a PreparedImageSnapshot>,
+    image: Option<PreparedTexture2d>,
     normal_map: NormalMapState,
     extension: Option<&'a Arc<PreparedMaterial2d>>,
 }
 
 fn resolve_sprite_material<'a>(
     extracted: &'a ExtractedSprites,
-    value: SpriteMaterial,
+    value: &SpriteMaterial,
     normal_map: Option<Handle<ImageAsset>>,
     extension: Option<&'a Arc<PreparedMaterial2d>>,
     draws: usize,
     stats: &mut SpriteRenderStats,
 ) -> Option<ResolvedMaterial<'a>> {
-    let image = match value.image {
+    let image = match &value.texture {
         None => None,
-        Some(handle) => {
-            let Some(snapshot) = extracted.image(handle) else {
+        Some(texture) => {
+            let Some(snapshot) = extracted.texture(texture) else {
                 stats.unprepared_textures = stats
                     .unprepared_textures
                     .saturating_add(saturating_u32(draws));
@@ -667,7 +667,7 @@ fn resolve_sprite_material<'a>(
     let mut key = SpriteMaterialKey::from_material(value);
     // An explicit additive sprite uses the bound shader with its own blend policy.
     if let Some(extension) = extension
-        && key.alpha_mode != AlphaMode2d::Additive
+        && key.alpha_mode != AlphaMode::Blend(nara_asset::BlendMode::Additive)
     {
         key.alpha_mode = extension.binding.generation().declaration().alpha_mode();
     }

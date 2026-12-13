@@ -6,9 +6,9 @@ mod geometry;
 pub mod identity;
 mod layers;
 pub mod limits;
+mod linear_rgb;
 pub mod rng;
 pub mod source;
-pub mod spline;
 pub mod time;
 pub mod vfs;
 pub mod viewport;
@@ -21,6 +21,7 @@ pub use glam::{Affine2, Affine3A, IVec2, IVec3, Mat3, Mat4, Quat, UVec2, UVec3, 
 pub use identity::{DocumentId, EntityUuid, UuidIdError};
 pub use layers::{CollisionLayerMask, RenderLayerMask};
 pub use limits::{ByteLimit, DepthLimit, ItemLimit, TimeLimit};
+pub use linear_rgb::LinearRgb;
 pub use rng::DeterministicRng;
 pub use source::{AssetId, SourceUniverseId, SourceUniverseIdError};
 pub use time::{Stopwatch, Timer, TimerMode};

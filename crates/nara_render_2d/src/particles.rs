@@ -26,7 +26,7 @@ use nara_scene::spatial::{ChildOf, GlobalTransform2d, SPATIAL_PLUGIN_ID, Spatial
 
 use crate::{
     camera::{Camera2d, ParallaxLayer2d},
-    material::AlphaMode2d,
+    material::AlphaMode,
     sprite::TextureRegion,
 };
 
@@ -46,7 +46,7 @@ pub struct ParticleRenderInstance {
     pub color: Color,
     pub texture: Option<Handle<ImageAsset>>,
     pub texture_region: Option<TextureRegion>,
-    pub alpha_mode: AlphaMode2d,
+    pub alpha_mode: AlphaMode,
     pub layer: i32,
     pub sort_key: i32,
     parallax_anchor: Option<ParallaxAnchor2d>,

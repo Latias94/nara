@@ -2,23 +2,22 @@ use std::sync::Arc;
 
 use nara_app::{App, CoreStage, PluginError};
 use nara_asset::{
-    Assets, Handle,
-    image::ImageAsset,
+    AssetResolver, AssetSlot, AssetSnapshots,
     model::{Material3dAsset, MeshAsset},
 };
 use nara_ecs::{Component, Entity, IntoScheduleConfigs, Local, Or, QueryState, With, World};
 use nara_render_core::runtime_integration::RenderExtractSet;
 
-use crate::{StandardMaterial, authored::resident_handle, model_scene::share};
+use crate::authored::request_material_products;
 
 pub use nara_render_data::{LodGroup3d, LodLevel3d, LodSettings3d, ShadowLodPolicy};
 
 /// A distance band for assets already held by a code-first game.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct LodLevel3dHandles {
     pub max_distance: f32,
-    pub mesh: Handle<MeshAsset>,
-    pub material: Option<Handle<StandardMaterial>>,
+    pub mesh: AssetSlot<MeshAsset>,
+    pub material: Option<AssetSlot<Material3dAsset>>,
 }
 
 /// Supplies code-first levels for the associated [`LodGroup3d`].
@@ -37,7 +36,7 @@ pub struct LodState {
 #[derive(Clone)]
 pub(crate) struct LodDraw {
     pub(crate) mesh: Arc<MeshAsset>,
-    pub(crate) material: Option<StandardMaterial>,
+    pub(crate) material: Option<Arc<Material3dAsset>>,
 }
 
 impl LodState {
@@ -48,9 +47,9 @@ impl LodState {
         Some(&draw.mesh)
     }
 
-    pub(crate) fn draw(&self, index: usize, level: LodLevel3d) -> Option<&LodDraw> {
+    pub(crate) fn draw(&self, index: usize, level: &LodLevel3d) -> Option<&LodDraw> {
         let (source, draw) = self.levels.get(index)?.as_ref()?;
-        (*source == level).then_some(draw)
+        (source == level).then_some(draw)
     }
 }
 
@@ -176,11 +175,10 @@ pub(crate) fn install(app: &mut App) -> Result<(), PluginError> {
             plugin: crate::RENDER_3D_CORE_PLUGIN_ID,
             message: "LodGroup3d already has a removal hook".into(),
         })?;
-    app.init_resource::<Assets<StandardMaterial>>()?
-        .add_systems(
-            CoreStage::Extract,
-            hydrate_lod_products.before(RenderExtractSet::Views),
-        )?;
+    app.add_systems(
+        CoreStage::Extract,
+        hydrate_lod_products.before(RenderExtractSet::Views),
+    )?;
     Ok(())
 }
 
@@ -191,15 +189,24 @@ fn hydrate_lod_products(
     world: &mut World,
     groups: &mut LodEntities,
     mut entities: Local<Vec<Entity>>,
+    mut snapshots: Local<LodSnapshots>,
 ) {
     entities.extend(groups.iter(world));
     for entity in entities.drain(..) {
-        let Some(group) = world.get::<LodGroup3d>(entity) else {
+        if world.get::<LodGroup3d>(entity).is_none() {
             world
                 .entity_mut(entity)
                 .remove::<(LodState, LodGroup3dHandles)>();
             continue;
-        };
+        }
+        if let Some(handles) = world.get::<LodGroup3dHandles>(entity) {
+            let levels = handles.0.clone();
+            for level in &levels {
+                let _ = AssetResolver::request(world, &level.mesh);
+            }
+            request_material_products(world, levels.into_iter().filter_map(|level| level.material));
+        }
+        let group = world.get::<LodGroup3d>(entity).expect("retained LOD group");
         if world.get::<LodGroup3dHandles>(entity).is_some() || group.levels.is_empty() {
             if world
                 .get::<LodState>(entity)
@@ -209,11 +216,21 @@ fn hydrate_lod_products(
             }
             continue;
         }
-        let levels = group
-            .levels
-            .clone()
+        let levels = group.levels.clone();
+        for level in &levels {
+            let _ = AssetResolver::request(world, &level.mesh);
+        }
+        request_material_products(
+            world,
+            levels.iter().filter_map(|level| level.material.clone()),
+        );
+        let levels = levels
             .into_iter()
-            .map(|level| authored_draw(world, level).map(|draw| (level, draw)))
+            .map(|level| {
+                snapshots
+                    .resolve(world, &level.mesh, level.material.as_ref())
+                    .map(|draw| (level, draw))
+            })
             .collect::<Vec<_>>();
         if world.get::<LodState>(entity).is_some_and(|state| {
             state.levels.len() == levels.len()
@@ -222,7 +239,7 @@ fn hydrate_lod_products(
                         a_ref == b_ref
                             && Arc::ptr_eq(&a.mesh, &b.mesh)
                             && match (&a.material, &b.material) {
-                                (Some(a), Some(b)) => Arc::ptr_eq(&a.0, &b.0),
+                                (Some(a), Some(b)) => Arc::ptr_eq(a, b),
                                 (None, None) => true,
                                 _ => false,
                             }
@@ -235,26 +252,39 @@ fn hydrate_lod_products(
         }
         world.entity_mut(entity).insert(LodState { levels });
     }
+    snapshots.prune();
 }
 
-fn authored_draw(world: &mut World, level: LodLevel3d) -> Option<LodDraw> {
-    let mesh = resident_handle::<MeshAsset>(world, level.mesh);
-    let material = level.material.map(|reference| {
-        let handle = resident_handle::<Material3dAsset>(world, reference)?;
-        let material = share(world, handle).ok()?;
-        for (image, _) in material.dependencies() {
-            resident_handle::<ImageAsset>(world, image);
-        }
-        Some(StandardMaterial(material))
-    });
-    let material = match material {
-        Some(material) => Some(material?),
-        None => None,
-    };
-    Some(LodDraw {
-        mesh: share(world, mesh?).ok()?,
-        material,
-    })
+#[derive(Default)]
+pub(crate) struct LodSnapshots {
+    meshes: AssetSnapshots<MeshAsset>,
+    materials: AssetSnapshots<Material3dAsset>,
+}
+
+impl LodSnapshots {
+    pub(crate) fn resolve(
+        &mut self,
+        world: &World,
+        mesh: &AssetSlot<MeshAsset>,
+        material: Option<&AssetSlot<Material3dAsset>>,
+    ) -> Option<LodDraw> {
+        let mesh = self.meshes.resolve(world, mesh)?;
+        let material = match material {
+            Some(material) => Some(self.materials.resolve(world, material)?),
+            None => None,
+        };
+        Some(LodDraw { mesh, material })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.meshes.is_empty() && self.materials.is_empty()
+    }
+
+    pub(crate) fn prune(&mut self) {
+        self.meshes.prune();
+        self.materials.prune();
+    }
 }
 
 #[cfg(test)]

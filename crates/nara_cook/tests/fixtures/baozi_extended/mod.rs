@@ -4,7 +4,7 @@ use nara_asset::model::{
     ModelCameraProjection, ModelLightKind, MorphDelta3d, ShadingModel3d, TextureUvSet,
 };
 use nara_cook::delivery::{ExportTarget, export_project_for_target};
-use nara_core::Vec2;
+use nara_core::{LinearRgb, Vec2};
 use nara_reflect::ComponentFieldPathSegment;
 
 use super::*;
@@ -112,7 +112,13 @@ fn obj_multi_library_cook_tracks_only_the_inputs_used_by_diffuse_conversion() {
     assert_eq!(paint.base_color, Color::rgb(0.0, 1.0, 0.0));
     let image = load(
         &source,
-        paint.base_color_texture.unwrap().image,
+        paint
+            .base_color_texture
+            .as_ref()
+            .unwrap()
+            .texture
+            .product_ref()
+            .unwrap(),
         ImageAssetLoader,
     );
     assert_pixel(image.value(), ImageColorSpace::Srgb, [64, 128, 240, 192]);
@@ -373,13 +379,13 @@ fn check_attachments(model: &ModelAsset) {
             "Sun",
             ModelLightKind::Directional,
             2.0,
-            Vec3::new(1.0, 0.75, 0.5),
+            LinearRgb::new(1.0, 0.75, 0.5),
         ),
         (
             "Point",
             ModelLightKind::Point { range: Some(6.0) },
             16.0,
-            Vec3::new(0.25, 0.5, 1.0),
+            LinearRgb::new(0.25, 0.5, 1.0),
         ),
         (
             "Spot",
@@ -389,7 +395,7 @@ fn check_attachments(model: &ModelAsset) {
                 outer_angle: 0.5,
             },
             32.0,
-            Vec3::new(0.5, 1.0, 0.25),
+            LinearRgb::new(0.5, 1.0, 0.25),
         ),
     ] {
         let light = node(model, name).light.as_ref().unwrap();
@@ -414,7 +420,10 @@ fn check_materials(source: &RuntimeAssetSource, model: &ModelAsset) {
     let unlit = material("UnlitSample");
     let unlit = unlit.value().descriptor();
     assert_eq!(layered.shading_model, ShadingModel3d::Pbr);
-    assert_eq!(layered.emissive, Vec3::new(0.875, 1.75, 2.625));
+    assert_eq!(
+        layered.emissive,
+        nara_core::LinearRgb::new(0.875, 1.75, 2.625)
+    );
     assert_eq!(
         (
             layered.clearcoat_factor,
@@ -423,22 +432,25 @@ fn check_materials(source: &RuntimeAssetSource, model: &ModelAsset) {
         ),
         (0.625, 0.375, 0.5)
     );
-    assert_eq!(layered.sheen_color, Vec3::new(0.125, 0.375, 0.625));
+    assert_eq!(
+        layered.sheen_color,
+        nara_core::LinearRgb::new(0.125, 0.375, 0.625)
+    );
     assert_eq!(layered.sheen_roughness, 0.5);
     assert_eq!(unlit.shading_model, ShadingModel3d::Unlit);
     assert_eq!(unlit.base_color, Color::rgba(0.375, 0.625, 0.875, 1.0));
     for (index, (slot, set_1)) in [
-        (layered.base_color_texture, true),
-        (layered.metallic_roughness_texture, false),
-        (layered.normal_texture, false),
-        (layered.occlusion_texture, true),
-        (layered.emissive_texture, true),
-        (layered.clearcoat_texture, false),
-        (layered.clearcoat_roughness_texture, true),
-        (layered.clearcoat_normal_texture, false),
-        (layered.sheen_color_texture, true),
-        (layered.sheen_roughness_texture, false),
-        (unlit.base_color_texture, true),
+        (layered.base_color_texture.as_ref(), true),
+        (layered.metallic_roughness_texture.as_ref(), false),
+        (layered.normal_texture.as_ref(), false),
+        (layered.occlusion_texture.as_ref(), true),
+        (layered.emissive_texture.as_ref(), true),
+        (layered.clearcoat_texture.as_ref(), false),
+        (layered.clearcoat_roughness_texture.as_ref(), true),
+        (layered.clearcoat_normal_texture.as_ref(), false),
+        (layered.sheen_color_texture.as_ref(), true),
+        (layered.sheen_roughness_texture.as_ref(), false),
+        (unlit.base_color_texture.as_ref(), true),
     ]
     .into_iter()
     .enumerate()
@@ -462,7 +474,11 @@ fn check_materials(source: &RuntimeAssetSource, model: &ModelAsset) {
             slot.uv_transform.rotation,
             if index % 2 == 0 { -i / 32.0 } else { i / 32.0 }
         );
-        let image = load(source, slot.image, ImageAssetLoader);
+        let image = load(
+            source,
+            slot.texture.product_ref().unwrap(),
+            ImageAssetLoader,
+        );
         let color = if matches!(index, 0 | 4 | 8 | 10) {
             ImageColorSpace::Srgb
         } else {

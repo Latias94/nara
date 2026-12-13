@@ -49,7 +49,8 @@ impl TileChunkCache {
         affine: Affine2,
         tileset: Option<&TileSet>,
     ) -> Arc<TilemapChunks> {
-        let material = tileset.map_or_else(SpriteMaterial::default, TileSet::material);
+        let default = SpriteMaterial::default();
+        let material = tileset.map_or(&default, TileSet::material);
         let atlas = tileset
             .and_then(TileSet::atlas)
             .filter(|layout| layout.is_valid());
@@ -66,7 +67,7 @@ impl TileChunkCache {
                 material.tint.a,
             ]
             .map(f32::to_bits),
-            textured: material.image.is_some(),
+            textured: material.texture.is_some(),
             atlas,
         };
         let previous = self.maps.get(&entity);
@@ -224,7 +225,7 @@ impl ExtractedTilemap {
                 coord: cell.coord,
                 tile: cell.tile,
             },
-            material: self.material,
+            material: self.material.clone(),
             normal_map: None,
             material_extension: self.material_extension.clone(),
             texture_region: instance.uv,
@@ -268,7 +269,7 @@ impl TileChunkGeometry {
         change: DirtyTileChunk,
         map: &Tilemap,
         affine: Affine2,
-        material: SpriteMaterial,
+        material: &SpriteMaterial,
         atlas: Option<TileAtlasLayout>,
         old_geometry: Option<&Arc<[SpriteInstance]>>,
     ) -> Self {
@@ -289,7 +290,7 @@ impl TileChunkGeometry {
         let mut tiles = Vec::new();
         let mut cached_region = None;
         for (coord, cell) in map.cells_in_chunk(change.coord) {
-            let uv = if material.image.is_some() {
+            let uv = if material.texture.is_some() {
                 let region = match cached_region {
                     Some((tile, region)) if tile == cell.tile => region,
                     _ => {

@@ -6,9 +6,9 @@ use nara_asset::{
     AssetPlugin, AssetProductRef, AssetServer, Assets,
     image::{ImageAsset, ImageColorSpace, ImageExtent, ImageFormat, SamplerDescriptor},
     model::{
-        Material3dAsset, Material3dDescriptor, MaterialAlphaMode, MaterialTexture, MeshAsset,
-        MeshAttributes, MeshMorphTarget, ModelAsset, MorphDelta3d, ShadingModel3d, SkeletonAsset,
-        SkeletonJoint, TextureUvSet, UvTransform2d, VertexSkin,
+        AlphaMode, Material3dAsset, Material3dDescriptor, MeshAsset, MeshAttributes,
+        MeshMorphTarget, ModelAsset, MorphDelta3d, ShadingModel3d, SkeletonAsset, SkeletonJoint,
+        TextureBinding3d, TextureUvSet, UvTransform2d, VertexSkin,
     },
 };
 use nara_core::{Affine3A, Color, Mat4, Vec2, Vec3};
@@ -258,7 +258,7 @@ fn blended_outline_uses_fractional_and_zero_material_alpha() {
         unlit(
             Color::rgba(0.0, 1.0, 0.0, 0.5),
             Some(texture),
-            MaterialAlphaMode::Blend,
+            AlphaMode::Blend(nara_asset::BlendMode::Premultiplied),
         ),
         Outline3d::VISIBLE,
     ));
@@ -810,7 +810,7 @@ fn populate_scene(world: &mut World) -> (Entity, Entity, MeshSkin3d) {
         .reserve_anonymous::<ModelAsset>()
         .unwrap();
     let model = world.spawn(ModelScene3d::new(model)).id();
-    let texture = MaterialTexture {
+    let texture = TextureBinding3d {
         uv_transform: UvTransform2d {
             offset: Vec2::X,
             scale: Vec2::new(-1.0, 1.0),
@@ -846,7 +846,7 @@ fn populate_scene(world: &mut World) -> (Entity, Entity, MeshSkin3d) {
             ..Default::default()
         },
     );
-    let mesh = (*masked.0)
+    let mesh = (**masked.0.inline_asset().unwrap())
         .clone()
         .with_morph_targets(
             vec![MeshMorphTarget {
@@ -859,11 +859,11 @@ fn populate_scene(world: &mut World) -> (Entity, Entity, MeshSkin3d) {
     let joint_position = Vec3::new(0.75, -0.20, 0.0);
     let masked = world
         .spawn((
-            Mesh3d(Arc::new(mesh)),
+            Mesh3d::from_mesh(Arc::new(mesh)),
             unlit(
                 Color::rgb(0.0, 0.0, 1.0),
                 Some(texture),
-                MaterialAlphaMode::Mask { cutoff: 0.5 },
+                AlphaMode::Mask { cutoff: 0.5 },
             ),
             SkinnedMesh::new(vec![Mat4::from_translation(joint_position)]).unwrap(),
             MorphWeights3d { weights: vec![1.0] },
@@ -894,7 +894,7 @@ fn propagate_scene(world: &mut World) {
     spatial.run(world);
 }
 
-fn half_coverage_texture(world: &mut World) -> MaterialTexture {
+fn half_coverage_texture(world: &mut World) -> TextureBinding3d {
     let image = AssetProductRef::from_bytes([1; 32]).unwrap();
     let handle = world
         .get_resource_or_init::<AssetServer>()
@@ -910,8 +910,8 @@ fn half_coverage_texture(world: &mut World) -> MaterialTexture {
         )
         .unwrap(),
     );
-    MaterialTexture {
-        image,
+    TextureBinding3d {
+        texture: image.into(),
         sampler: SamplerDescriptor::NEAREST_CLAMP,
         uv_set: TextureUvSet::Uv0,
         uv_transform: UvTransform2d::IDENTITY,
@@ -921,7 +921,7 @@ fn half_coverage_texture(world: &mut World) -> MaterialTexture {
 fn solid_quad(min: Vec3, max: Vec3, color: Color) -> (Mesh3d, StandardMaterial) {
     (
         quad(min, max, MeshAttributes::default()),
-        unlit(color, None, MaterialAlphaMode::Opaque),
+        unlit(color, None, AlphaMode::Opaque),
     )
 }
 
@@ -937,15 +937,15 @@ fn quad(min: Vec3, max: Vec3, attributes: MeshAttributes) -> Mesh3d {
         attributes,
     )
     .unwrap();
-    Mesh3d(Arc::new(mesh))
+    Mesh3d::from_mesh(Arc::new(mesh))
 }
 
 fn unlit(
     base_color: Color,
-    base_color_texture: Option<MaterialTexture>,
-    alpha_mode: MaterialAlphaMode,
+    base_color_texture: Option<TextureBinding3d>,
+    alpha_mode: AlphaMode,
 ) -> StandardMaterial {
-    StandardMaterial(Arc::new(
+    StandardMaterial::from_asset(Arc::new(
         Material3dAsset::new(Material3dDescriptor {
             shading_model: ShadingModel3d::Unlit,
             base_color,

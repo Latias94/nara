@@ -1053,7 +1053,7 @@ fn delivery_json_preserves_missing_product_and_owner_coordinates() {
         &format!(
             r#"Scene(version: 1, id: "{SCENE}", entities: [(
                 id: "0193f300-657f-7000-8000-000000000103", name: "Mesh",
-                components: {{"nara.Mesh3dSource": (mesh: "product:{reference}")}},
+                components: {{"nara.Mesh3d": "product:{reference}"}},
             )])"#
         ),
     );

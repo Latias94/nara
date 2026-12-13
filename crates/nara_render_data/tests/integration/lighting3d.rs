@@ -57,27 +57,34 @@ fn schemas_round_trip_authoring_and_skip_runtime_image_sources() {
     );
 
     let cookie = LightCookie3d {
-        image: Some(AssetProductRef::from_bytes([9; 32]).unwrap()),
+        texture: Some(AssetProductRef::from_bytes([9; 32]).unwrap().into()),
         directional_tile_size: Vec2::new(2.0, 3.0),
         uv_scale: Vec2::new(-1.0, 0.5),
         uv_offset: Vec2::new(0.25, -0.125),
         intensity: 0.75,
-        image_handle: Some(allocate_anonymous_handle().unwrap()),
-        texture: Some(image(
-            ImageExtent::new(1, 1),
-            ImageColorSpace::Linear,
-            [255; 4],
-        )),
     };
     let encoded = cookie.encode_component().unwrap();
     assert_eq!(
         LightCookie3d::decode_component((&encoded).into()).unwrap(),
-        LightCookie3d {
-            image_handle: None,
-            texture: None,
-            ..cookie
-        }
+        cookie
     );
+    for texture in [
+        nara_asset::TextureRef::handle(allocate_anonymous_handle().unwrap()),
+        nara_asset::TextureRef::inline(image(
+            ImageExtent::new(1, 1),
+            ImageColorSpace::Linear,
+            [255; 4],
+        )),
+    ] {
+        assert!(
+            LightCookie3d {
+                texture: Some(texture),
+                ..cookie.clone()
+            }
+            .encode_component()
+            .is_err()
+        );
+    }
 
     let area = AreaLight3d {
         color: Color::rgb(1.0, 0.5, 0.25),
@@ -299,7 +306,7 @@ fn cookie_resolution_follows_asset_replacement_and_runtime_source_precedence() {
         LightCookie3d::from_handle(handle).resolve(&world),
         Some(&replacement)
     );
-    cookie.texture = Some(first.clone());
+    cookie.texture = Some(first.clone().into());
     assert_eq!(cookie.resolve(&world), Some(&first));
     cookie.intensity = 0.0;
     assert!(cookie.resolve(&world).is_none());

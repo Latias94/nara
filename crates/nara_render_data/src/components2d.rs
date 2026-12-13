@@ -3,7 +3,7 @@ use nara_ecs::Component;
 use nara_reflect::{ComponentCodecError, Schema};
 use nara_scene::spatial::Transform2d;
 
-use crate::AlphaMode2d;
+use crate::AlphaMode;
 
 /// Includes a sprite in point and pointer picking.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Component, Schema)]
@@ -48,7 +48,7 @@ pub struct Trail2d {
     pub width_end: f32,
     pub color_start: Color,
     pub color_end: Color,
-    pub alpha_mode: AlphaMode2d,
+    pub alpha_mode: AlphaMode,
     pub layer: i32,
     /// Turning emission off ages the current strip. Resuming begins a new strip.
     pub emitting: bool,
@@ -63,7 +63,7 @@ impl Default for Trail2d {
             width_end: 0.0,
             color_start: Color::WHITE,
             color_end: Color::WHITE.with_alpha(0.0),
-            alpha_mode: AlphaMode2d::Blend,
+            alpha_mode: AlphaMode::Blend(nara_asset::BlendMode::Straight),
             layer: 0,
             emitting: true,
         }
@@ -98,7 +98,7 @@ impl Trail2d {
     }
 
     #[must_use]
-    pub const fn with_alpha_mode(mut self, alpha_mode: AlphaMode2d) -> Self {
+    pub const fn with_alpha_mode(mut self, alpha_mode: AlphaMode) -> Self {
         self.alpha_mode = alpha_mode;
         self
     }

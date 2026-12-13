@@ -52,7 +52,8 @@ pub(super) fn verify(
     let texture_products = world
         .query::<&StandardMaterial>()
         .iter(world)
-        .flat_map(|material| material.0.dependencies().map(|(image, _)| image))
+        .filter_map(|material| nara::asset::AssetResolver::resolve(world, Some(&material.0)).value)
+        .flat_map(|material| material.dependencies().map(|(image, _)| image))
         .collect::<HashSet<_>>()
         .len();
     let mut runner = builder.start()?;
@@ -160,8 +161,9 @@ fn setup(
     let mut min = Vec3::splat(f32::INFINITY);
     let mut max = Vec3::splat(f32::NEG_INFINITY);
     for (mesh, global) in world.query::<(&Mesh3d, &GlobalTransform3d)>().iter(world) {
-        let bounds = mesh
-            .0
+        let bounds = nara::asset::AssetResolver::resolve(world, Some(&mesh.0))
+            .value
+            .ok_or("model mesh is not resident")?
             .bounds()
             .transformed(view_from_world * global.affine())
             .ok_or("model mesh has invalid world bounds")?;

@@ -1,9 +1,9 @@
 use std::f32::consts::TAU;
 
-use nara_core::spline::{
+use nara_core::{Vec2, Vec3};
+use nara_scene::spline::{
     BezierKnot2d, BezierKnot3d, CatmullRomKind, Spline2d, Spline3d, SplineError, SplineFrame3d,
 };
-use nara_core::{Vec2, Vec3};
 
 fn near(actual: f32, expected: f32, tolerance: f32) {
     assert!(
@@ -25,12 +25,12 @@ fn circle(radius: f32) -> Spline2d {
             handle_out: position + handle,
         }
     });
-    Spline2d::bezier(knots, true).unwrap()
+    Spline2d::try_bezier(knots, true).unwrap()
 }
 
 fn cubic_2d(points: [Vec2; 4]) -> Spline2d {
     let [a, b, c, d] = points;
-    Spline2d::bezier(
+    Spline2d::try_bezier(
         [
             BezierKnot2d {
                 position: a,
@@ -50,7 +50,7 @@ fn cubic_2d(points: [Vec2; 4]) -> Spline2d {
 
 fn cubic_3d(points: [Vec3; 4]) -> Spline3d {
     let [a, b, c, d] = points;
-    Spline3d::bezier(
+    Spline3d::try_bezier(
         [
             BezierKnot3d {
                 position: a,
@@ -80,7 +80,7 @@ fn straight_lines_have_exact_geometry_and_parameter_scaling() {
         CatmullRomKind::Uniform,
         CatmullRomKind::Chordal,
     ] {
-        let line = Spline2d::catmull_rom(points, kind, false).unwrap();
+        let line = Spline2d::try_catmull_rom(points, kind, false).unwrap();
         assert!(!line.is_closed());
         assert_eq!(line.segment_count(), 2);
         assert_eq!(line.total_length(), 10.0);
@@ -105,13 +105,13 @@ fn straight_lines_have_exact_geometry_and_parameter_scaling() {
         assert_eq!(frame.normal, Vec2::new(-0.8, 0.6));
     }
 
-    let line = Spline3d::catmull_rom(
+    let line = Spline3d::try_catmull_rom(
         [Vec3::ZERO, Vec3::Z * 7.0],
         CatmullRomKind::default(),
         false,
     )
     .unwrap()
-    .with_up_hint(Vec3::Z)
+    .try_with_up_hint(Vec3::Z)
     .unwrap();
     assert_eq!(line.total_length(), 7.0);
     assert_eq!(line.sample_position(0.5), Vec3::Z * 3.5);
@@ -133,7 +133,7 @@ fn catmull_rom_kinds_match_the_nonuniform_reference_curve() {
         (CatmullRomKind::Centripetal, 0.5),
         (CatmullRomKind::Chordal, 1.0),
     ] {
-        let spline = Spline2d::catmull_rom(points, kind, false).unwrap();
+        let spline = Spline2d::try_catmull_rom(points, kind, false).unwrap();
         let knot_times = points
             .windows(2)
             .scan(0.0, |time, pair| {
@@ -161,7 +161,7 @@ fn catmull_rom_kinds_match_the_nonuniform_reference_curve() {
 #[test]
 fn centripetal_spline_preserves_tangents_at_a_high_contrast_knot() {
     let small = Vec2::new(1.0, 1.0e-18);
-    let spline = Spline2d::catmull_rom(
+    let spline = Spline2d::try_catmull_rom(
         [small, Vec2::X, Vec2::ZERO],
         CatmullRomKind::Centripetal,
         false,
@@ -173,7 +173,7 @@ fn centripetal_spline_preserves_tangents_at_a_high_contrast_knot() {
     near(at.distance(Vec2::splat(-1.0).normalize()), 0.0, 1.0e-6);
 
     assert!(matches!(
-        Spline2d::catmull_rom(
+        Spline2d::try_catmull_rom(
             [Vec2::ZERO, Vec2::X, small],
             CatmullRomKind::Centripetal,
             false,
@@ -192,7 +192,7 @@ fn arc_length_rejects_a_segment_too_short_to_advance_the_total() {
             handle_out: position,
         });
         assert!(matches!(
-            Spline2d::bezier(knots, false),
+            Spline2d::try_bezier(knots, false),
             Err(SplineError::OutOfRange)
         ));
     }
@@ -202,7 +202,7 @@ fn arc_length_rejects_a_segment_too_short_to_advance_the_total() {
 fn distance_frame_keeps_the_incoming_tangent_when_t_rounds_to_the_corner() {
     let corner = Vec2::new(3.0, 0.0);
     let end = corner + 3.0 * Vec2::Y;
-    let spline = Spline2d::bezier(
+    let spline = Spline2d::try_bezier(
         [
             BezierKnot2d {
                 position: Vec2::ZERO,
@@ -369,7 +369,7 @@ fn parallel_transport_stays_smooth_across_an_inflection_and_up_hint_seeds_the_no
         Vec3::new(2.0, 1.0, 0.0),
     ]);
     assert_eq!(spline.sample_acceleration(0.5), Vec3::ZERO);
-    let seeded = spline.clone().with_up_hint(Vec3::Z).unwrap();
+    let seeded = spline.clone().try_with_up_hint(Vec3::Z).unwrap();
     assert_eq!(seeded.sample_frame(0.0).normal, Vec3::Z);
     let mut previous = spline.sample_frame(0.0);
     for i in 1..=1000 {
@@ -391,7 +391,7 @@ fn parallel_transport_stays_continuous_across_a_nearly_returning_chord() {
         Vec3::new(7.0 / 8.0, -1.0, 2.0 * eps),
         Vec3::new(45.0 / 16.0, 45.0, 3.0 * eps),
     ])
-    .with_up_hint(Vec3::Z)
+    .try_with_up_hint(Vec3::Z)
     .unwrap();
     let t = 1.0_f32 / 16.0;
     let before = spline.sample_frame(t.next_down());
@@ -412,7 +412,7 @@ fn closed_nonplanar_frames_distribute_twist_and_match_at_the_seam() {
             0.4 * t.sin() + 0.5 * (2.0 * t).sin() + 0.3 * (3.0 * t).cos(),
         )
     });
-    let spline = Spline3d::catmull_rom(points, CatmullRomKind::Chordal, true).unwrap();
+    let spline = Spline3d::try_catmull_rom(points, CatmullRomKind::Chordal, true).unwrap();
     let start = spline.sample_frame(0.0);
     assert_eq!(start, spline.sample_frame(1.0));
     assert_eq!(spline.sample_at_distance(spline.total_length()), points[0]);
@@ -452,9 +452,9 @@ fn bezier_loop_distributes_its_residual_transport_twist_by_arc_length() {
             handle_out: position + handle,
         }
     });
-    let closed = Spline3d::bezier(knots, true).unwrap();
+    let closed = Spline3d::try_bezier(knots, true).unwrap();
     let unwrapped_knots: Vec<_> = knots.into_iter().chain([knots[0]]).collect();
-    let open = Spline3d::bezier(unwrapped_knots, false).unwrap();
+    let open = Spline3d::try_bezier(unwrapped_knots, false).unwrap();
     let signed_angle =
         |from: Vec3, to: Vec3, axis: Vec3| axis.dot(from.cross(to)).atan2(from.dot(to));
     let end = open.sample_frame(1.0);
@@ -525,9 +525,9 @@ fn closest_points_match_or_improve_a_dense_scan_and_report_arc_length() {
 #[test]
 fn closest_points_resolve_small_offsets_from_distant_queries() {
     let planar =
-        Spline2d::catmull_rom([Vec2::ZERO, Vec2::X], CatmullRomKind::default(), false).unwrap();
+        Spline2d::try_catmull_rom([Vec2::ZERO, Vec2::X], CatmullRomKind::default(), false).unwrap();
     let spatial =
-        Spline3d::catmull_rom([Vec3::ZERO, Vec3::X], CatmullRomKind::default(), false).unwrap();
+        Spline3d::try_catmull_rom([Vec3::ZERO, Vec3::X], CatmullRomKind::default(), false).unwrap();
     for x in [1.0, 0.37] {
         let query = Vec2::new(x, 1.0e8);
         let nearest = planar.closest_point(query);
@@ -571,11 +571,11 @@ fn adaptive_polyline_respects_chord_error_even_when_the_midpoint_is_on_the_chord
 #[test]
 fn validates_points_handles_degenerate_segments_and_extreme_values() {
     assert!(matches!(
-        Spline2d::catmull_rom([], CatmullRomKind::default(), false),
+        Spline2d::try_catmull_rom([], CatmullRomKind::default(), false),
         Err(SplineError::InsufficientPoints { .. })
     ));
     assert!(matches!(
-        Spline2d::catmull_rom(
+        Spline2d::try_catmull_rom(
             [Vec2::X, Vec2::Y, Vec2::X, Vec2::Y],
             CatmullRomKind::Uniform,
             true
@@ -584,14 +584,14 @@ fn validates_points_handles_degenerate_segments_and_extreme_values() {
     ));
     for kind in [CatmullRomKind::Centripetal, CatmullRomKind::Chordal] {
         assert!(matches!(
-            Spline2d::catmull_rom([Vec2::ZERO, Vec2::X, Vec2::X], kind, false),
+            Spline2d::try_catmull_rom([Vec2::ZERO, Vec2::X, Vec2::X], kind, false),
             Err(SplineError::DuplicateConsecutivePoints {
                 first: 1,
                 second: 2
             })
         ));
         assert!(matches!(
-            Spline2d::catmull_rom([Vec2::ZERO, Vec2::X, Vec2::Y, Vec2::ZERO], kind, true),
+            Spline2d::try_catmull_rom([Vec2::ZERO, Vec2::X, Vec2::Y, Vec2::ZERO], kind, true),
             Err(SplineError::DuplicateConsecutivePoints {
                 first: 3,
                 second: 0
@@ -599,7 +599,7 @@ fn validates_points_handles_degenerate_segments_and_extreme_values() {
         ));
     }
     assert!(matches!(
-        Spline3d::catmull_rom(
+        Spline3d::try_catmull_rom(
             [Vec3::X, Vec3::splat(f32::INFINITY)],
             CatmullRomKind::default(),
             false
@@ -607,7 +607,7 @@ fn validates_points_handles_degenerate_segments_and_extreme_values() {
         Err(SplineError::NonFinitePoint { index: 1 })
     ));
     assert!(matches!(
-        Spline2d::catmull_rom(
+        Spline2d::try_catmull_rom(
             [Vec2::splat(-f32::MAX), Vec2::splat(f32::MAX)],
             CatmullRomKind::default(),
             false
@@ -621,11 +621,11 @@ fn validates_points_handles_degenerate_segments_and_extreme_values() {
         handle_out: Vec3::X,
     };
     assert!(matches!(
-        Spline3d::bezier([knot], false),
+        Spline3d::try_bezier([knot], false),
         Err(SplineError::InsufficientPoints { .. })
     ));
     assert!(matches!(
-        Spline3d::bezier([knot, knot], false),
+        Spline3d::try_bezier([knot, knot], false),
         Err(SplineError::ZeroLengthSegment { segment: 0 })
     ));
     let bad = BezierKnot3d {
@@ -633,13 +633,13 @@ fn validates_points_handles_degenerate_segments_and_extreme_values() {
         ..knot
     };
     assert!(matches!(
-        Spline3d::bezier([knot, bad], false),
+        Spline3d::try_bezier([knot, bad], false),
         Err(SplineError::NonFinitePoint { index: 1 })
     ));
     let spline =
-        Spline3d::catmull_rom([Vec3::ZERO, Vec3::X], CatmullRomKind::default(), false).unwrap();
+        Spline3d::try_catmull_rom([Vec3::ZERO, Vec3::X], CatmullRomKind::default(), false).unwrap();
     assert!(matches!(
-        spline.with_up_hint(Vec3::NAN),
+        spline.try_with_up_hint(Vec3::NAN),
         Err(SplineError::NonFiniteUpHint)
     ));
 }
@@ -647,7 +647,7 @@ fn validates_points_handles_degenerate_segments_and_extreme_values() {
 #[cfg(feature = "serde")]
 #[test]
 fn serde_round_trips_definitions_and_validates_during_deserialization() {
-    use nara_core::spline::{SplineDef2d, SplineDef3d};
+    use nara_scene::spline::{SplineDef2d, SplineDef3d};
 
     let circle = circle(2.0);
     let encoded = ron::to_string(&circle).unwrap();
@@ -659,9 +659,9 @@ fn serde_round_trips_definitions_and_validates_during_deserialization() {
         circle.sample_at_distance_frame(2.0)
     );
 
-    let line = Spline3d::catmull_rom([Vec3::ZERO, Vec3::X], CatmullRomKind::default(), false)
+    let line = Spline3d::try_catmull_rom([Vec3::ZERO, Vec3::X], CatmullRomKind::default(), false)
         .unwrap()
-        .with_up_hint(Vec3::Z)
+        .try_with_up_hint(Vec3::Z)
         .unwrap();
     let encoded = serde_json::to_string(&line).unwrap();
     let decoded: Spline3d = serde_json::from_str(&encoded).unwrap();

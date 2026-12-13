@@ -558,13 +558,13 @@ fn world_ui_uses_reverse_z_depth_beneath_the_screen_hud() {
     let material = Material3dAsset::new(Material3dDescriptor {
         base_color: Color::BLACK,
         metallic: 1.0,
-        emissive: Vec3::X,
+        emissive: nara::core::LinearRgb::new(1.0, 0.0, 0.0),
         ..Default::default()
     })
     .unwrap();
     world.spawn((
-        Mesh3d(geometry::cuboid(Vec3::new(2.0, 1.0, 0.25)).unwrap()),
-        StandardMaterial(Arc::new(material)),
+        Mesh3d::from_mesh(geometry::cuboid(Vec3::new(2.0, 1.0, 0.25)).unwrap()),
+        StandardMaterial::from_asset(Arc::new(material)),
         GlobalTransform3d::IDENTITY,
         InheritedVisibility::VISIBLE,
     ));

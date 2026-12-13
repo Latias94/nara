@@ -212,8 +212,8 @@ impl PreparedModel {
                     mesh: Arc::clone(&mesh),
                 });
                 let mut primitive = world.spawn((
-                    Mesh3d(mesh),
-                    StandardMaterial(material),
+                    Mesh3d::from_mesh(mesh),
+                    StandardMaterial::from_asset(material),
                     Transform3d::IDENTITY,
                     ChildOf(entity),
                 ));

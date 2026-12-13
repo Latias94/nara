@@ -13,9 +13,9 @@ use nara_asset::{
     AssetProductRef, ImportContext, ImportError, ImportedBundle, ImportedProduct, NpakEntryKind,
     image::{ImageAsset, ImageColorSpace, ImageExtent, ImageFormat, SamplerDescriptor},
     model::{
-        Material3dAsset, Material3dDescriptor, MaterialTexture, MeshAsset, MeshAttributes,
-        ModelAsset, ModelNode, ModelPrimitive, ModelSkin, SkeletonAsset, SkeletonJoint,
-        TextureUvSet, VertexSkin,
+        Material3dAsset, Material3dDescriptor, MeshAsset, MeshAttributes, ModelAsset, ModelNode,
+        ModelPrimitive, ModelSkin, SkeletonAsset, SkeletonJoint, TextureBinding3d, TextureUvSet,
+        VertexSkin,
     },
 };
 use nara_cook::cargo::BuildEvent;
@@ -216,15 +216,15 @@ fn import_quad(bytes: &[u8], context: &ImportContext<'_>) -> Result<ImportedBund
         quad.color.to_vec(),
     )
     .map_err(ImportError::adapter)?;
-    let texture = MaterialTexture {
-        image: image_ref,
+    let texture = TextureBinding3d {
+        texture: (image_ref).into(),
         sampler: SamplerDescriptor::NEAREST_CLAMP,
         uv_set: TextureUvSet::Uv0,
         uv_transform: Default::default(),
     };
     let material = Material3dAsset::new(Material3dDescriptor {
-        emissive: Vec3::splat(1.6),
-        base_color_texture: Some(texture),
+        emissive: nara_core::LinearRgb::splat(1.6),
+        base_color_texture: Some(texture.clone()),
         emissive_texture: Some(texture),
         double_sided: true,
         ..Default::default()

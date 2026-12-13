@@ -4,13 +4,12 @@ use nara_app::{App, Plugin, PluginCategory, PluginDeclaration, PluginError, Plug
 use nara_asset::{ASSET_PLUGIN_ID, AssetAppExt, Handle};
 use nara_core::Color;
 use nara_ecs::Component;
-use nara_render_core::image::ImageAsset;
 use nara_scene::spatial::{GlobalTransform2d, Transform2d};
 
-use nara_render_data::AlphaMode2d;
 pub use nara_render_data::mesh2d::{
     Mesh2dAsset, Mesh2dError, Mesh2dLoader, Mesh2dSource, Mesh2dVertex,
 };
+use nara_render_data::{AlphaMode, TextureRef};
 pub use nara_render_data::{Bone2d, MeshSkin2d, Skeleton2d, SkeletonEntity2d, SkinWeight2d};
 
 #[cfg(all(feature = "sprite-render", feature = "wgpu"))]
@@ -25,13 +24,13 @@ pub use hydration::{
 
 /// An indexed mesh instance. Add `Mesh2dSourceHydrationPlugin` for authored scenes when
 /// `image-runtime` is enabled.
-#[derive(Debug, Clone, Copy, PartialEq, Component)]
+#[derive(Debug, Clone, PartialEq, Component)]
 #[require(Transform2d)]
 pub struct Mesh2d {
     pub mesh: Handle<Mesh2dAsset>,
-    pub texture: Option<Handle<ImageAsset>>,
+    pub texture: Option<TextureRef>,
     pub tint: Color,
-    pub alpha_mode: AlphaMode2d,
+    pub alpha_mode: AlphaMode,
     /// Primary painter order before the world Z and `z_order` offset.
     pub layer: i32,
     /// Added to the entity's world Z for painter ordering.
@@ -45,15 +44,15 @@ impl Mesh2d {
             mesh,
             texture: None,
             tint: Color::WHITE,
-            alpha_mode: AlphaMode2d::Blend,
+            alpha_mode: AlphaMode::Blend(nara_asset::BlendMode::Straight),
             layer: 0,
             z_order: 0.0,
         }
     }
 
     #[must_use]
-    pub const fn with_texture(mut self, texture: Handle<ImageAsset>) -> Self {
-        self.texture = Some(texture);
+    pub fn with_texture(mut self, texture: impl Into<TextureRef>) -> Self {
+        self.texture = Some(texture.into());
         self
     }
 
@@ -64,7 +63,7 @@ impl Mesh2d {
     }
 
     #[must_use]
-    pub const fn with_alpha_mode(mut self, alpha_mode: AlphaMode2d) -> Self {
+    pub const fn with_alpha_mode(mut self, alpha_mode: AlphaMode) -> Self {
         self.alpha_mode = alpha_mode;
         self
     }
@@ -94,11 +93,11 @@ impl Mesh2d {
         })
     }
 
-    pub(crate) const fn tint_channels(self) -> [f32; 4] {
+    pub(crate) const fn tint_channels(&self) -> [f32; 4] {
         [self.tint.r, self.tint.g, self.tint.b, self.tint.a]
     }
 
-    pub(crate) fn tint_is_finite(self) -> bool {
+    pub(crate) fn tint_is_finite(&self) -> bool {
         self.tint_channels().iter().all(|value| value.is_finite())
     }
 }

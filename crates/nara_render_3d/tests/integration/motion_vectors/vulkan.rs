@@ -463,7 +463,7 @@ fn assert_velocity(actual: Vec2, expected: Vec2, viewport: ViewportRect) {
 fn spawn_mesh(world: &mut World, mesh: Arc<MeshAsset>, position: Vec3) -> Entity {
     world
         .spawn((
-            Mesh3d(mesh),
+            Mesh3d::from_mesh(mesh),
             Transform3d::from_translation(position),
             StandardMaterial::default(),
         ))
@@ -523,7 +523,7 @@ fn floating_origin_keeps_motion_taa_lit_color_and_live_gpu_particles() {
             GpuParticleEmitter3d {
                 max_particles: 16,
                 spawn_rate: 0.0,
-                burst_queue: 1,
+                initial_burst: 1,
                 lifetime_range: Vec2::splat(10.0),
                 initial_velocity: Vec3::ZERO,
                 velocity_spread: Vec3::ZERO,

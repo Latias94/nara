@@ -3,8 +3,7 @@ use std::{cell::OnceCell, collections::HashMap, ops::Range};
 
 use nara_ecs::Entity;
 use nara_render_core::{
-    ExtractedView, RenderFramePacket, RenderImage2d, RenderTarget, RenderViewId,
-    gpu::WgpuRenderError,
+    ExtractedView, RenderFramePacket, RenderTarget, RenderViewId, gpu::WgpuRenderError,
 };
 
 use nara_render_data::RenderLayers;
@@ -36,7 +35,7 @@ pub(super) enum DrawLayer {
 impl DrawLayer {
     pub(super) fn new(alpha: Alpha, scene_color: bool, wireframe: bool) -> Self {
         match alpha {
-            Alpha::Blend => Self::Transparent,
+            Alpha::Blend(_) => Self::Transparent,
             _ if scene_color && !wireframe => Self::SceneColorOpaque,
             _ => Self::Opaque,
         }

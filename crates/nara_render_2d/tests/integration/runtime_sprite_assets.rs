@@ -154,7 +154,7 @@ mod loader {
         app.update_with_delta(Duration::ZERO).unwrap();
         app.world_mut().unwrap().spawn(MultiMesh2d {
             instances: MultiMesh2dInstances::new(vec![MultiMesh2dInstance::default()]).unwrap(),
-            texture_source: Some(refs[0]),
+            texture: Some(refs[0].into()),
             normal_map_source: Some(refs[1]),
             ..Default::default()
         });
@@ -285,8 +285,12 @@ mod hydration {
     }
 
     fn image_red(world: &World, entity: Entity) -> Option<u8> {
-        let handle = world.get::<Sprite>(entity)?.material.image?;
-        let image = world.resource::<Assets<ImageAsset>>().get(handle)?;
+        let Some(nara_asset::TextureRef::Image(nara_asset::AssetSlot::Handle(handle))) =
+            world.get::<Sprite>(entity)?.material.texture.as_ref()
+        else {
+            return None;
+        };
+        let image = world.resource::<Assets<ImageAsset>>().get(*handle)?;
         Some(image.pixels()[0])
     }
 
@@ -359,7 +363,7 @@ mod hydration {
         );
         assert_eq!(sprite.size, source().size);
         assert_eq!(sprite.material.tint, Color::BLACK);
-        assert_eq!(sprite.material.image, None);
+        assert_eq!(sprite.material.texture, None);
         drive_until(&mut app, |world| {
             image_red(world, entity) == Some(17) && bound_red(world, entity) == Some(0.25)
         });
@@ -467,7 +471,11 @@ mod hydration {
         world
             .entity_mut(overridden)
             .insert(override_binding.clone());
-        world.get_mut::<Sprite>(overridden).unwrap().material.image = Some(handle);
+        world
+            .get_mut::<Sprite>(overridden)
+            .unwrap()
+            .material
+            .texture = Some(nara_asset::TextureRef::handle(handle));
         *world.get_mut::<SpriteSource>(overridden).unwrap() = SpriteSource::default();
         world.entity_mut(manual).remove::<SpriteSource>();
         world.entity_mut(generated).remove::<SpriteSource>();

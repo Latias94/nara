@@ -7,15 +7,15 @@ use nara_ecs::{Entity, World, schedule::IntoScheduleConfigs};
 use nara_render_2d::{
     Camera2d, Camera2dPlugin,
     material::{
-        AlphaMode2d, Material2dDeclaration, Material2dLibrary, MaterialParameters,
+        AlphaMode, Material2dDeclaration, Material2dLibrary, MaterialParameters,
         MaterialTextureDeclaration, SamplerDescriptor,
     },
     sprite::{Sprite, TextureRegion},
     sprite_render::{
         SpriteRenderPlugin, SpriteRenderStats,
         batching::{
-            ExtractedSpriteKind, ExtractedSprites, QueuedSpriteItems, SpriteBatchKind,
-            SpriteBatches, TextureUvRect,
+            ExtractedSpriteKind, ExtractedSprites, PreparedTexture2d, QueuedSpriteItems,
+            SpriteBatchKind, SpriteBatches, TextureUvRect,
         },
     },
     tilemap::{TileAtlasLayout, TileCell, TileCoord, TileIndex, TileSet, Tilemap},
@@ -58,7 +58,7 @@ struct PaletteParameters {
     w: f32,
 }
 
-fn palette_materials(id: &str, alpha_mode: AlphaMode2d) -> Material2dLibrary {
+fn palette_materials(id: &str, alpha_mode: AlphaMode) -> Material2dLibrary {
     let mut materials = Material2dLibrary::default();
     materials
         .declare(
@@ -654,7 +654,7 @@ fn queueing_records_missing_prepared_texture_snapshot() {
         .expect("app should allow world mutation")
         .spawn((
             Sprite::from_image(
-                nara_asset::allocate_anonymous_handle().unwrap(),
+                nara_asset::allocate_anonymous_handle::<ImageAsset>().unwrap(),
                 Vec2::new(10.0, 10.0),
             ),
             Transform2d::default(),
@@ -672,7 +672,7 @@ fn queueing_records_missing_prepared_texture_snapshot() {
 
 #[test]
 fn queueing_uses_prepared_image_resource_keys_and_uvs() {
-    let image = nara_asset::allocate_anonymous_handle().unwrap();
+    let image = nara_asset::allocate_anonymous_handle::<ImageAsset>().unwrap();
     let mut app = sprite_app();
     insert_loaded_image(&mut app, image);
     app.world_mut()
@@ -700,10 +700,11 @@ fn queueing_uses_prepared_image_resource_keys_and_uvs() {
     let stats = runtime.world().resource::<SpriteRenderStats>();
     assert_eq!(queued.len(), 1);
     assert_eq!(
-        queued.as_slice()[0]
-            .image
-            .as_ref()
-            .map(|snapshot| snapshot.identity().key()),
+        queued.as_slice()[0].image.as_ref().map(|texture| texture
+            .asset()
+            .unwrap()
+            .identity()
+            .key()),
         Some(image_resource_key(image))
     );
     assert_eq!(
@@ -712,10 +713,11 @@ fn queueing_uses_prepared_image_resource_keys_and_uvs() {
     );
     assert_eq!(batches.len(), 1);
     assert_eq!(
-        batches.as_slice()[0]
-            .image
-            .as_ref()
-            .map(|snapshot| snapshot.identity().key()),
+        batches.as_slice()[0].image.as_ref().map(|texture| texture
+            .asset()
+            .unwrap()
+            .identity()
+            .key()),
         Some(image_resource_key(image))
     );
     assert_eq!(stats.unprepared_textures, 0);
@@ -724,15 +726,27 @@ fn queueing_uses_prepared_image_resource_keys_and_uvs() {
         .resource::<PreparedImages>()
         .get(image_resource_key(image))
         .unwrap();
-    assert_eq!(queued.as_slice()[0].image.as_ref(), Some(prepared));
-    assert_eq!(batches.as_slice()[0].image.as_ref(), Some(prepared));
+    assert_eq!(
+        queued.as_slice()[0]
+            .image
+            .as_ref()
+            .and_then(|texture| texture.asset()),
+        Some(prepared)
+    );
+    assert_eq!(
+        batches.as_slice()[0]
+            .image
+            .as_ref()
+            .and_then(|texture| texture.asset()),
+        Some(prepared)
+    );
     runtime.finish().unwrap();
 }
 
 #[test]
 fn custom_material_captures_second_texture_and_preserves_stock_order() {
     let texture = nara_asset::allocate_anonymous_handle().unwrap();
-    let materials = palette_materials("test.palette", AlphaMode2d::Opaque);
+    let materials = palette_materials("test.palette", AlphaMode::Opaque);
     let material = materials
         .current("test.palette")
         .unwrap()
@@ -743,7 +757,10 @@ fn custom_material_captures_second_texture_and_preserves_stock_order() {
                 z: 0.0,
                 w: 0.0,
             },
-            BTreeMap::from([("palette".to_owned(), texture)]),
+            BTreeMap::from([(
+                "palette".to_owned(),
+                nara_asset::TextureRef::handle(texture),
+            )]),
         )
         .unwrap();
     let mut app = sprite_app();
@@ -808,18 +825,24 @@ fn custom_material_captures_second_texture_and_preserves_stock_order() {
         assert_eq!(extension.textures.len(), 1);
         assert_eq!(extension.textures[0].0, 1);
         assert_eq!(
-            extension.textures[0].1.identity().key(),
+            extension.textures[0].1.asset().unwrap().identity().key(),
             image_resource_key(texture)
         );
-        assert_eq!(extension.textures[0].1.resource().pixels(), &[255; 16]);
-        assert_eq!(item.material.alpha_mode, AlphaMode2d::Opaque);
+        assert_eq!(
+            extension.textures[0].1.asset().unwrap().resource().pixels(),
+            &[255; 16]
+        );
+        assert_eq!(item.material.alpha_mode, AlphaMode::Opaque);
     }
     assert_eq!(batches.total_instances(), 3);
 }
 
 #[test]
 fn missing_custom_material_texture_skips_only_that_item() {
-    let materials = palette_materials("test.palette", AlphaMode2d::Blend);
+    let materials = palette_materials(
+        "test.palette",
+        AlphaMode::Blend(nara_asset::BlendMode::Straight),
+    );
     let material = materials
         .current("test.palette")
         .unwrap()
@@ -832,7 +855,7 @@ fn missing_custom_material_texture_skips_only_that_item() {
             },
             BTreeMap::from([(
                 "palette".to_owned(),
-                nara_asset::allocate_anonymous_handle().unwrap(),
+                nara_asset::TextureRef::handle(nara_asset::allocate_anonymous_handle().unwrap()),
             )]),
         )
         .unwrap();
@@ -886,7 +909,7 @@ fn missing_custom_material_texture_skips_only_that_item() {
 
 #[test]
 fn same_image_with_different_samplers_splits_batches() {
-    let image = nara_asset::allocate_anonymous_handle().unwrap();
+    let image = nara_asset::allocate_anonymous_handle::<ImageAsset>().unwrap();
     let mut app = sprite_app();
     insert_loaded_image(&mut app, image);
     app.world_mut()
@@ -918,17 +941,19 @@ fn same_image_with_different_samplers_splits_batches() {
     let batches = runtime.world().resource::<SpriteBatches>();
     assert_eq!(batches.len(), 2);
     assert_eq!(
-        batches.as_slice()[0]
-            .image
-            .as_ref()
-            .map(|snapshot| snapshot.identity().key()),
+        batches.as_slice()[0].image.as_ref().map(|texture| texture
+            .asset()
+            .unwrap()
+            .identity()
+            .key()),
         Some(image_resource_key(image))
     );
     assert_eq!(
-        batches.as_slice()[1]
-            .image
-            .as_ref()
-            .map(|snapshot| snapshot.identity().key()),
+        batches.as_slice()[1].image.as_ref().map(|texture| texture
+            .asset()
+            .unwrap()
+            .identity()
+            .key()),
         Some(image_resource_key(image))
     );
     assert_ne!(
@@ -980,7 +1005,7 @@ fn app_pipeline_extracts_tilemaps_into_batches() {
 #[test]
 fn tilemap_extraction_applies_tileset_image_and_atlas_uvs() {
     let tileset = nara_asset::allocate_anonymous_handle().unwrap();
-    let image = nara_asset::allocate_anonymous_handle().unwrap();
+    let image = nara_asset::allocate_anonymous_handle::<ImageAsset>().unwrap();
     let mut tilesets = Assets::<TileSet>::default();
     tilesets.insert(
         tileset,
@@ -1002,7 +1027,10 @@ fn tilemap_extraction_applies_tileset_image_and_atlas_uvs() {
 
     let extracted = runtime.world().resource::<ExtractedSprites>();
     assert_eq!(extracted.len(), 1);
-    assert_eq!(extracted.as_slice()[0].material.image, Some(image));
+    assert_eq!(
+        extracted.as_slice()[0].material.texture,
+        Some(nara_asset::TextureRef::handle(image))
+    );
     assert_eq!(
         extracted.as_slice()[0].texture_region,
         TextureUvRect::new(Vec2::new(0.25, 0.5), Vec2::new(0.25, 0.5))
@@ -1059,7 +1087,7 @@ fn a_missing_tileset_handle_does_not_render_its_cells_as_white_quads() {
 #[test]
 fn tilemap_extraction_skips_out_of_range_atlas_tiles() {
     let tileset = nara_asset::allocate_anonymous_handle().unwrap();
-    let image = nara_asset::allocate_anonymous_handle().unwrap();
+    let image = nara_asset::allocate_anonymous_handle::<ImageAsset>().unwrap();
     let mut tilesets = Assets::<TileSet>::default();
     tilesets.insert(
         tileset,

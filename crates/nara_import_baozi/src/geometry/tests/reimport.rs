@@ -164,8 +164,11 @@ fn sidecar_remaps_material_and_texture_without_baking_the_replaced_image() {
             .unwrap()
             .descriptor()
             .base_color_texture
+            .as_ref()
             .unwrap()
-            .image,
+            .texture
+            .product_ref()
+            .unwrap(),
         image_ref
     );
     assert!(report.bundle.primary().dependencies.contains(&material_ref));
@@ -308,7 +311,14 @@ fn blender_reexport_preserves_every_named_product_node_and_animation_target() {
             let material =
                 Material3dAsset::from_cooked(&bundle.get(reference).unwrap().bytes).unwrap();
             assert_eq!(
-                material.descriptor().base_color_texture.unwrap().image,
+                material
+                    .descriptor()
+                    .base_color_texture
+                    .as_ref()
+                    .unwrap()
+                    .texture
+                    .product_ref()
+                    .unwrap(),
                 albedo
             );
         }

@@ -17,6 +17,7 @@ mod mesh;
 mod runtime_loader;
 mod skeleton;
 
+pub use crate::AlphaMode;
 pub use attachments::{
     ModelCamera, ModelCameraProjection, ModelLight, ModelLightKind, ModelLocalAxes,
 };
@@ -29,8 +30,8 @@ pub use glb_export::{
     export_mesh_to_glb, export_scene_to_glb,
 };
 pub use material::{
-    Material3dAsset, Material3dAssetError, Material3dDescriptor, MaterialAlphaMode,
-    MaterialTexture, ShadingModel3d, TextureUvSet, UvTransform2d,
+    Material3dAsset, Material3dAssetError, Material3dDescriptor, ShadingModel3d, TextureBinding3d,
+    TextureUvSet, UvTransform2d,
 };
 pub use mesh::{
     Indices, MeshAsset, MeshAssetError, MeshAttributes, MeshMorphTarget, MeshTopology,

@@ -185,7 +185,7 @@ fn material_surface(input: Varyings, raw_uv: vec4f, stock: SurfaceData, g: Mater
 
     @if(MATERIAL_HOOKS) var surface = surface_override(SurfaceOverrideInput(
         input.world, normal, geometric, raw_uv.xy, raw_uv.zw, input.color, base, metal, rough, ao, emissive, cutoff, front,
-        view.wind_motion.z, draws[input.draw_index].custom,
+        view.globals.wind_motion.z, draws[input.draw_index].custom,
     ));
     @if(!MATERIAL_HOOKS) var surface = SurfaceOverrideOutput(base, normal, metal, rough, ao, emissive, cutoff);
     surface.base_color.a = coverage_value(surface.base_color.a, 0.0);

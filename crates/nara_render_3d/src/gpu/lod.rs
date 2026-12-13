@@ -1,9 +1,5 @@
-use std::{
-    collections::{HashMap, HashSet, hash_map::Entry},
-    sync::Arc,
-};
+use std::collections::{HashMap, HashSet};
 
-use nara_asset::{AssetSlotRevision, Assets, Handle, model::MeshAsset};
 use nara_core::Vec3;
 use nara_ecs::{
     Entity, World,
@@ -19,8 +15,7 @@ use nara_window::{PrimaryWindowId, WindowId};
 
 use crate::{
     LodGroup3d, LodGroup3dHandles, LodSettings3d, LodState, NotShadowCaster, ShadowLodPolicy,
-    StandardMaterial,
-    lod::{Band, LodDraw, Selection, capture_bands, select, transition},
+    lod::{Band, LodDraw, LodSnapshots, Selection, capture_bands, select, transition},
 };
 
 use super::{reflections::CaptureRequest, scene::Camera};
@@ -139,17 +134,11 @@ struct ViewSelection {
     seen: u64,
 }
 
-struct MeshSnapshot {
-    revision: AssetSlotRevision,
-    mesh: Arc<MeshAsset>,
-    seen: u64,
-}
-
 #[derive(Default)]
 pub(super) struct LodFrame {
     selections: HashMap<(RenderTarget, RenderViewId, Entity), ViewSelection>,
     probe_selections: HashMap<(Entity, Entity), Variant>,
-    mesh_snapshots: HashMap<Handle<MeshAsset>, MeshSnapshot>,
+    snapshots: LodSnapshots,
     extraction: u64,
     bands: Vec<Band>,
     assets: Vec<Option<LodDraw>>,
@@ -198,8 +187,7 @@ impl LodFrame {
         self.selections.retain(|&(target, _, _), state| {
             state.seen == self.extraction || (!views.complete && !views.targets.contains(&target))
         });
-        self.mesh_snapshots
-            .retain(|_, snapshot| snapshot.seen == self.extraction);
+        self.snapshots.prune();
         self.assets.clear();
         self.requests.clear();
     }
@@ -243,37 +231,9 @@ impl LodFrame {
         self.requests.clear();
         if let Some(handles) = &handles {
             for level in &handles.0 {
-                let draw = (|| {
-                    let material = match level.material {
-                        Some(handle) => Some(
-                            world
-                                .get_resource::<Assets<StandardMaterial>>()?
-                                .get(handle)?
-                                .clone(),
-                        ),
-                        None => None,
-                    };
-                    let assets = world.get_resource::<Assets<MeshAsset>>()?;
-                    let asset = assets.get(level.mesh)?;
-                    let revision = assets.slot_revision(level.mesh);
-                    let snapshot = match self.mesh_snapshots.entry(level.mesh) {
-                        Entry::Occupied(entry) if entry.get().revision == revision => {
-                            entry.into_mut()
-                        }
-                        entry => entry
-                            .insert_entry(MeshSnapshot {
-                                revision,
-                                mesh: Arc::new(asset.clone()),
-                                seen: self.extraction,
-                            })
-                            .into_mut(),
-                    };
-                    snapshot.seen = self.extraction;
-                    Some(LodDraw {
-                        mesh: Arc::clone(&snapshot.mesh),
-                        material,
-                    })
-                })();
+                let draw = self
+                    .snapshots
+                    .resolve(world, &level.mesh, level.material.as_ref());
                 self.assets.push(draw);
             }
         } else if let Some(state) = entity.get::<LodState>() {
@@ -282,7 +242,7 @@ impl LodFrame {
                     .levels
                     .iter()
                     .enumerate()
-                    .map(|(index, &level)| state.draw(index, level).cloned()),
+                    .map(|(index, level)| state.draw(index, level).cloned()),
             );
         }
 

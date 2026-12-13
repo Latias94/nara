@@ -7,6 +7,7 @@ license.workspace = true
 description = "GPU-free camera post-processing settings shared by renderers and scene authoring."
 
 [dependencies]
+nara_asset = { workspace = true, features = ["reflect"] }
 nara_core.workspace = true
 nara_ecs.workspace = true
 nara_reflect.workspace = true

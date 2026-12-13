@@ -6,7 +6,7 @@ use nara_pbr_shader::CompiledMaterial3d;
 use nara_render_core::shader::ShaderAssetFailure;
 
 use super::{
-    Material3d, Material3dShaderAsset, Material3dShaderError, MaterialParameterValues,
+    Material3d, Material3dShaderAsset, MaterialBindingError, MaterialParameterValues,
     MaterialParameters, matching_parameters, next_material_gen,
 };
 
@@ -26,7 +26,7 @@ impl Material3d {
     pub fn from_live_asset(
         handle: Handle<Material3dShaderAsset>,
         assets: &Assets<Material3dShaderAsset>,
-    ) -> Result<Self, Material3dShaderError> {
+    ) -> Result<Self, MaterialBindingError> {
         Self::bind_live(handle, assets, |asset| Ok(Self::from_cooked(asset)))
     }
 
@@ -35,7 +35,7 @@ impl Material3d {
         handle: Handle<Material3dShaderAsset>,
         assets: &Assets<Material3dShaderAsset>,
         values: MaterialParameterValues,
-    ) -> Result<Self, Material3dShaderError> {
+    ) -> Result<Self, MaterialBindingError> {
         Self::bind_live(handle, assets, |asset| {
             Self::from_cooked_with_values(asset, values)
         })
@@ -46,7 +46,7 @@ impl Material3d {
         handle: Handle<Material3dShaderAsset>,
         assets: &Assets<Material3dShaderAsset>,
         parameters: &T,
-    ) -> Result<Self, Material3dShaderError> {
+    ) -> Result<Self, MaterialBindingError> {
         Self::bind_live(handle, assets, |asset| {
             Self::from_cooked_parameters(asset, parameters)
         })
@@ -55,11 +55,11 @@ impl Material3d {
     fn bind_live(
         handle: ShaderHandle,
         assets: &ShaderAssets,
-        create: impl FnOnce(&Material3dShaderAsset) -> Result<Self, Material3dShaderError>,
-    ) -> Result<Self, Material3dShaderError> {
+        create: impl FnOnce(&Material3dShaderAsset) -> Result<Self, MaterialBindingError>,
+    ) -> Result<Self, MaterialBindingError> {
         let asset = assets
             .get(handle)
-            .ok_or(Material3dShaderError::ShaderNotResident(handle.id()))?;
+            .ok_or(MaterialBindingError::ShaderNotResident(handle.id()))?;
         let mut material = create(asset)?;
         material.live_shader = Some(LiveShader {
             handle,
@@ -85,14 +85,14 @@ impl Material3d {
         &self.shader
     }
 
-    pub(crate) fn validate_live_parameters(&self) -> Result<(), Material3dShaderError> {
+    pub(crate) fn validate_live_parameters(&self) -> Result<(), MaterialBindingError> {
         if self.live_shader.is_some()
             && let Some(uniform) = &self.uniform
             && !self.shader.parameter_layout().is_some_and(|reflected| {
                 matching_parameters(&self.shader, reflected, &uniform.layout)
             })
         {
-            return Err(Material3dShaderError::ParameterLayout);
+            return Err(MaterialBindingError::ParameterLayout);
         }
         Ok(())
     }

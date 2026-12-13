@@ -1,11 +1,15 @@
 use glam::{DVec3, Mat3, Quat, Vec3};
+use nara_ecs::Component;
 
-use crate::Aabb3d;
+use nara_core::Aabb3d;
+
+use crate::spatial::Transform3d;
 
 use super::{CatmullRomKind, SplineError, curve::Curve, frames::TransportFrames, impl_sampling};
 
 /// A knot with absolute control points for the incoming and outgoing cubic segments.
 #[derive(Debug, Clone, Copy, PartialEq)]
+#[cfg_attr(feature = "schema", derive(nara_reflect::SchemaValue))]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct BezierKnot3d {
     pub position: Vec3,
@@ -14,8 +18,10 @@ pub struct BezierKnot3d {
 }
 
 #[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "schema", derive(nara_reflect::SchemaValue))]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum SplineDef3d {
+    #[cfg_attr(feature = "schema", schema(discriminant = 0))]
     CatmullRom {
         points: Vec<Vec3>,
         #[cfg_attr(feature = "serde", serde(default))]
@@ -25,6 +31,7 @@ pub enum SplineDef3d {
         #[cfg_attr(feature = "serde", serde(default))]
         up_hint: Option<Vec3>,
     },
+    #[cfg_attr(feature = "schema", schema(discriminant = 1))]
     Bezier {
         knots: Vec<BezierKnot3d>,
         #[cfg_attr(feature = "serde", serde(default))]
@@ -56,7 +63,8 @@ pub struct ClosestSplinePoint3d {
 }
 
 /// A validated piecewise cubic curve and its parallel-transport frames.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Component)]
+#[require(Transform3d)]
 #[cfg_attr(
     feature = "serde",
     derive(serde::Deserialize),
@@ -68,9 +76,22 @@ pub struct Spline3d {
     frames: TransportFrames,
 }
 
+impl Default for Spline3d {
+    fn default() -> Self {
+        Self::try_catmull_rom([Vec3::ZERO, Vec3::X], CatmullRomKind::default(), false)
+            .expect("the default spline is a unit line")
+    }
+}
+
+impl PartialEq for Spline3d {
+    fn eq(&self, other: &Self) -> bool {
+        self.definition == other.definition
+    }
+}
+
 impl Spline3d {
     /// Builds a Catmull–Rom spline. Open endpoints use the tangent of their adjacent chord.
-    pub fn catmull_rom(
+    pub fn try_catmull_rom(
         points: impl AsRef<[Vec3]>,
         kind: CatmullRomKind,
         closed: bool,
@@ -84,7 +105,10 @@ impl Spline3d {
     }
 
     /// Joins each knot to the next, adding a final segment back to the first knot when closed.
-    pub fn bezier(knots: impl AsRef<[BezierKnot3d]>, closed: bool) -> Result<Self, SplineError> {
+    pub fn try_bezier(
+        knots: impl AsRef<[BezierKnot3d]>,
+        closed: bool,
+    ) -> Result<Self, SplineError> {
         Self::try_from(SplineDef3d::Bezier {
             knots: knots.as_ref().to_vec(),
             closed,
@@ -99,7 +123,7 @@ impl Spline3d {
 
     /// Seeds the initial normal with the projected up hint and rebuilds the frames. The
     /// default hint is +Y. Parallel and zero hints use a deterministic perpendicular axis.
-    pub fn with_up_hint(mut self, hint: Vec3) -> Result<Self, SplineError> {
+    pub fn try_with_up_hint(mut self, hint: Vec3) -> Result<Self, SplineError> {
         let wide = validate_up_hint(Some(hint))?;
         match &mut self.definition {
             SplineDef3d::CatmullRom { up_hint, .. } | SplineDef3d::Bezier { up_hint, .. } => {

@@ -20,19 +20,19 @@ fn scene_color_samples_opaque_at_both_sample_counts() {
         &mut world,
         Vec2::splat(0.95),
         Vec3::NEG_Z * 5.0,
-        unlit(Color::rgb(0.0, 1.0, 0.0), MaterialAlphaMode::Opaque),
+        unlit(Color::rgb(0.0, 1.0, 0.0), AlphaMode::Opaque),
     );
     let refractor = spawn_quad(
         &mut world,
         Vec2::splat(0.7),
         Vec3::NEG_Z * 4.0,
-        unlit(Color::WHITE, MaterialAlphaMode::Opaque),
+        unlit(Color::WHITE, AlphaMode::Opaque),
     );
     spawn_quad(
         &mut world,
         Vec2::splat(0.15),
         Vec3::NEG_Z * 3.0,
-        unlit(Color::rgb(0.0, 0.0, 1.0), MaterialAlphaMode::Opaque),
+        unlit(Color::rgb(0.0, 0.0, 1.0), AlphaMode::Opaque),
     );
     let camera = world
         .spawn((Camera3d::default(), HdrSettings::linear()))
@@ -48,12 +48,12 @@ fn scene_color_samples_opaque_at_both_sample_counts() {
     )
     .unwrap();
     let passes = [
-        (MaterialLayoutTier::FullPbr, MaterialAlphaMode::Opaque),
+        (MaterialLayoutTier::FullPbr, AlphaMode::Opaque),
+        (MaterialLayoutTier::LeanPbr, AlphaMode::Mask { cutoff: 0.5 }),
         (
-            MaterialLayoutTier::LeanPbr,
-            MaterialAlphaMode::Mask { cutoff: 0.5 },
+            MaterialLayoutTier::UnlitCustom,
+            AlphaMode::Blend(nara_asset::BlendMode::Premultiplied),
         ),
-        (MaterialLayoutTier::UnlitCustom, MaterialAlphaMode::Blend),
     ];
     for samples in SAMPLE_MODES {
         world.get_mut::<Camera3d>(camera).unwrap().msaa = samples;
@@ -165,14 +165,14 @@ fn scene_color_includes_decals_and_clamps_to_the_active_viewport() {
         &mut world,
         Vec2::splat(1.1),
         Vec3::NEG_Z * 5.0,
-        unlit(Color::rgb(1.0, 0.0, 0.0), MaterialAlphaMode::Opaque),
+        unlit(Color::rgb(1.0, 0.0, 0.0), AlphaMode::Opaque),
     );
     world.entity_mut(red).insert(left_layer);
     spawn_quad(
         &mut world,
         Vec2::splat(1.1),
         Vec3::NEG_Z * 5.0,
-        unlit(Color::rgb(0.0, 1.0, 0.0), MaterialAlphaMode::Opaque),
+        unlit(Color::rgb(0.0, 1.0, 0.0), AlphaMode::Opaque),
     );
     world.spawn((
         Decal3d {
@@ -318,7 +318,7 @@ fn surface_override(input: SurfaceOverrideInput) -> SurfaceOverrideOutput {{
         .spawn((
             quad(Vec2::splat(0.8)),
             opaque.clone(),
-            unlit(Color::rgb(1.0, 0.0, 0.0), MaterialAlphaMode::Opaque),
+            unlit(Color::rgb(1.0, 0.0, 0.0), AlphaMode::Opaque),
             Outline3d::VISIBLE,
             plane(3.0, 0.0),
         ))
@@ -329,7 +329,7 @@ fn surface_override(input: SurfaceOverrideInput) -> SurfaceOverrideOutput {{
         world.entity_mut(front).insert((
             opaque.clone(),
             plane(3.0, 0.0),
-            unlit(Color::rgb(1.0, 0.0, 0.0), MaterialAlphaMode::Opaque),
+            unlit(Color::rgb(1.0, 0.0, 0.0), AlphaMode::Opaque),
         ));
         propagate_scene(&mut world);
         let render = |renderer: &mut Renderer, world: &World, packet: &RenderFramePacket, name| {
@@ -362,7 +362,7 @@ fn surface_override(input: SurfaceOverrideInput) -> SurfaceOverrideOutput {{
             .spawn((
                 quad(Vec2::splat(0.8)),
                 opaque.clone(),
-                unlit(Color::rgb(0.0, 1.0, 0.0), MaterialAlphaMode::Opaque),
+                unlit(Color::rgb(0.0, 1.0, 0.0), AlphaMode::Opaque),
                 plane(3.08, -0.55),
             ))
             .id();
@@ -394,10 +394,7 @@ fn surface_override(input: SurfaceOverrideInput) -> SurfaceOverrideOutput {{
         world.entity_mut(front).insert((
             masked.clone(),
             plane(3.0, 0.0),
-            unlit(
-                Color::rgb(0.0, 0.0, 1.0),
-                MaterialAlphaMode::Mask { cutoff: 0.5 },
-            ),
+            unlit(Color::rgb(0.0, 0.0, 1.0), AlphaMode::Mask { cutoff: 0.5 }),
         ));
         propagate_scene(&mut world);
         let mask = render(&mut probe, &world, &only, "scene-color-mask-depth-outline");

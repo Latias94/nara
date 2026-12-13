@@ -30,6 +30,8 @@ fn band(
     let mesh = quad(half);
     let mesh = MeshAsset::new(
         mesh.0
+            .inline_asset()
+            .unwrap()
             .positions()
             .iter()
             .map(|position| *position + Vec3::Z * z)
@@ -43,8 +45,8 @@ fn band(
     .unwrap();
     LodLevel3dHandles {
         max_distance,
-        mesh: asset(world, mesh),
-        material: Some(asset(world, unlit(color, MaterialAlphaMode::Opaque))),
+        mesh: asset(world, mesh).into(),
+        material: Some(unlit(color, AlphaMode::Opaque).0),
     }
 }
 
@@ -126,7 +128,7 @@ fn presented_meshes_keep_each_submission_transform_layers_and_depth_behavior() {
         .spawn((
             quad(Vec2::splat(0.4)),
             Transform3d::from_translation(Vec3::NEG_X),
-            unlit(NEAR_COLOR, MaterialAlphaMode::Opaque),
+            unlit(NEAR_COLOR, AlphaMode::Opaque),
             Pickable3d::Triangles,
         ))
         .id();
@@ -167,9 +169,10 @@ fn presented_meshes_keep_each_submission_transform_layers_and_depth_behavior() {
         .unwrap()
         .translation
         .z = -1.0;
-    world
-        .entity_mut(ordinary)
-        .insert(unlit(NEAR_COLOR, MaterialAlphaMode::Blend));
+    world.entity_mut(ordinary).insert(unlit(
+        NEAR_COLOR,
+        AlphaMode::Blend(nara_asset::BlendMode::Premultiplied),
+    ));
     world.get_mut::<Transform3d>(lod).unwrap().translation.z = -2.0;
     propagate_scene(&mut world);
     let second = submit_window(&mut renderer, &world, 2);

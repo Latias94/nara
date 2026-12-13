@@ -34,6 +34,8 @@ fn band(
     let mesh = quad(half);
     let mesh = MeshAsset::new(
         mesh.0
+            .inline_asset()
+            .unwrap()
             .positions()
             .iter()
             .map(|position| *position + Vec3::Z * z)
@@ -47,8 +49,8 @@ fn band(
     .unwrap();
     LodLevel3dHandles {
         max_distance,
-        mesh: asset(world, mesh),
-        material: Some(asset(world, unlit(color, MaterialAlphaMode::Opaque))),
+        mesh: asset(world, mesh).into(),
+        material: Some(unlit(color, AlphaMode::Opaque).0),
     }
 }
 
@@ -100,7 +102,7 @@ fn lod_multiview_renders_distinct_bounds_and_shares_the_shadow_policy() {
     let authored = StandardMaterial::default();
     let entity = world
         .spawn((
-            Mesh3d(Arc::clone(&original)),
+            Mesh3d::from_mesh(Arc::clone(&original)),
             authored.clone(),
             Transform3d::IDENTITY,
             LodGroup3dHandles(vec![near, far, middle]),
@@ -247,12 +249,22 @@ fn lod_multiview_renders_distinct_bounds_and_shares_the_shadow_policy() {
         }
     }
     assert!(Arc::ptr_eq(
-        &world.get::<Mesh3d>(entity).unwrap().0,
+        world
+            .get::<Mesh3d>(entity)
+            .unwrap()
+            .0
+            .inline_asset()
+            .unwrap(),
         &original
     ));
     assert!(Arc::ptr_eq(
-        &world.get::<StandardMaterial>(entity).unwrap().0,
-        &authored.0
+        world
+            .get::<StandardMaterial>(entity)
+            .unwrap()
+            .0
+            .inline_asset()
+            .unwrap(),
+        authored.0.inline_asset().unwrap()
     ));
     renderer.check_errors().unwrap();
 }

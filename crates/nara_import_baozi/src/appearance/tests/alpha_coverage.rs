@@ -4,6 +4,7 @@ use nara_asset::model::{
     GlbExportMaterial, GlbExportTexture, Indices, MeshAttributes, MeshTopology, SubMeshRange,
     export_mesh_to_glb,
 };
+use nara_core::Vec3;
 
 const MATERIALS: [&str; 7] = [
     r#"{"name":"Default","alphaMode":"MASK","pbrMetallicRoughness":{"baseColorTexture":{"index":0}},"emissiveTexture":{"index":1},"emissiveFactor":[1,1,1]}"#,
@@ -155,8 +156,11 @@ fn gltf_masks_share_quantized_effective_cutoffs_and_preserve_coverage() {
                 material(&products, &ctx, name)
                     .descriptor()
                     .base_color_texture
+                    .as_ref()
                     .unwrap()
-                    .image,
+                    .texture
+                    .product_ref()
+                    .unwrap(),
                 reference,
                 "{name}",
             );
@@ -164,12 +168,19 @@ fn gltf_masks_share_quantized_effective_cutoffs_and_preserve_coverage() {
     }
     let default = material(&products, &ctx, "Default");
     assert_eq!(
-        default.descriptor().emissive_texture.unwrap().image,
+        default
+            .descriptor()
+            .emissive_texture
+            .as_ref()
+            .unwrap()
+            .texture
+            .product_ref()
+            .unwrap(),
         regular
     );
     assert_eq!(
         default.descriptor().alpha_mode,
-        MaterialAlphaMode::Mask { cutoff: 0.5 }
+        nara_asset::AlphaMode::Mask { cutoff: 0.5 }
     );
     let color = image(&products, regular);
     for (reference, cutoff) in [(masked, 0.5), (higher, 0.75)] {
@@ -222,8 +233,11 @@ fn gltf_mask_override_slots_use_canonical_quantized_keys() {
             material(&products, &ctx, name)
                 .descriptor()
                 .base_color_texture
+                .as_ref()
                 .unwrap()
-                .image,
+                .texture
+                .product_ref()
+                .unwrap(),
             target
         );
     }
@@ -274,7 +288,7 @@ fn import_mask_primitives(ctx: &ImportContext<'_>, alphas: &[[f32; 3]]) -> Model
         &GlbExportMaterial {
             name: "Leaves",
             base_color: Color::rgba(1.0, 1.0, 1.0, 0.5),
-            alpha_mode: MaterialAlphaMode::Mask { cutoff: 0.25 },
+            alpha_mode: nara_asset::AlphaMode::Mask { cutoff: 0.25 },
             base_color_texture: Some(GlbExportTexture::Rgba8 {
                 width: 2,
                 height: 2,
@@ -323,13 +337,20 @@ fn indexed_primitives_share_material_variants_by_quantized_effective_vertex_alph
         let material = Material3dAsset::from_cooked(&product.bytes).unwrap();
         assert!(material.descriptor().use_vertex_colors);
         assert_eq!(
-            material.descriptor().base_color_texture.unwrap().image,
+            material
+                .descriptor()
+                .base_color_texture
+                .as_ref()
+                .unwrap()
+                .texture
+                .product_ref()
+                .unwrap(),
             image
         );
         assert_eq!(material.descriptor().base_color.a, 0.5);
         assert_eq!(
             material.descriptor().alpha_mode,
-            MaterialAlphaMode::Mask { cutoff: 0.25 }
+            nara_asset::AlphaMode::Mask { cutoff: 0.25 }
         );
     }
 }

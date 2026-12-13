@@ -1,14 +1,13 @@
-use crate::material::{AlphaMode2d, SamplerDescriptor};
-use nara_asset::Handle;
+use crate::material::{AlphaMode, SamplerDescriptor};
+use nara_asset::TextureRef;
 use nara_core::Color;
-use nara_render_core::image::ImageAsset;
 
 /// Image and blend settings shared by sprites and tilesets.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct SpriteMaterial {
-    pub image: Option<Handle<ImageAsset>>,
+    pub texture: Option<TextureRef>,
     pub sampler: SamplerDescriptor,
-    pub alpha_mode: AlphaMode2d,
+    pub alpha_mode: AlphaMode,
     pub tint: Color,
 }
 
@@ -16,17 +15,17 @@ impl SpriteMaterial {
     #[must_use]
     pub fn from_color(tint: Color) -> Self {
         Self {
-            image: None,
+            texture: None,
             sampler: SamplerDescriptor::default(),
-            alpha_mode: AlphaMode2d::Blend,
+            alpha_mode: AlphaMode::Blend(nara_asset::BlendMode::Straight),
             tint,
         }
     }
 
     #[must_use]
-    pub fn from_image(image: Handle<ImageAsset>) -> Self {
+    pub fn from_image(image: impl Into<TextureRef>) -> Self {
         Self {
-            image: Some(image),
+            texture: Some(image.into()),
             ..Self::default()
         }
     }
@@ -38,7 +37,7 @@ impl SpriteMaterial {
     }
 
     #[must_use]
-    pub const fn with_alpha_mode(mut self, alpha_mode: AlphaMode2d) -> Self {
+    pub const fn with_alpha_mode(mut self, alpha_mode: AlphaMode) -> Self {
         self.alpha_mode = alpha_mode;
         self
     }

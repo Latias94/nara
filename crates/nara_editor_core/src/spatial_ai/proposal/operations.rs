@@ -409,7 +409,7 @@ pub(super) fn geometry_changed(before: &SceneEntity, after: &SceneEntity) -> boo
                 | "nara.RigidBody3d"
                 | "nara.SpriteSource"
                 | "nara.TilemapSource"
-                | "nara.Mesh3dSource"
+                | "nara.Mesh3d"
                 | "nara.ModelScene3dSource"
         ) || component.as_str().rsplit('.').next().is_some_and(|name| {
             name.starts_with("Nav") || name.contains("Collider") || name.contains("Mesh")

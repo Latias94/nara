@@ -131,7 +131,7 @@ fn compile(
     source: &str,
     options: Material3dOptions,
     layout: Option<&MaterialParameterLayout>,
-) -> Result<Material3dShaderAsset, nara::pbr_shader::Material3dShaderError> {
+) -> Result<Material3dShaderAsset, nara::pbr_shader::ShaderCompileError> {
     let shader =
         compile_material_3d_wesl(WeslSource::new(path, source), layout, options, |path, _| {
             if path == "materials/plasma_palette.wesl" {

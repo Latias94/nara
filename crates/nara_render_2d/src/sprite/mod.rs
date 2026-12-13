@@ -3,7 +3,7 @@
 use std::cmp::Ordering;
 
 // Bevy derives resolve this path; Nara's ECS facade remains the actual dependency.
-use crate::material::{AlphaMode2d, SamplerDescriptor};
+use crate::material::{AlphaMode, SamplerDescriptor};
 use nara_asset::Handle;
 use nara_core::{Color, Vec2};
 use nara_ecs::Component;
@@ -74,6 +74,13 @@ impl Default for Sprite {
 }
 
 impl Sprite {
+    /// Sets the full sprite size in local scene units.
+    #[must_use]
+    pub const fn rect(mut self, size: Vec2) -> Self {
+        self.size = size;
+        self
+    }
+
     #[must_use]
     pub fn from_color(size: Vec2, color: Color) -> Self {
         Self {
@@ -85,9 +92,9 @@ impl Sprite {
 
     /// Creates a centered sprite that maps the whole image to `size` scene units.
     #[must_use]
-    pub fn from_image(handle: Handle<ImageAsset>, size: Vec2) -> Self {
+    pub fn from_image(texture: impl Into<nara_asset::TextureRef>, size: Vec2) -> Self {
         Self {
-            material: SpriteMaterial::from_image(handle),
+            material: SpriteMaterial::from_image(texture),
             size,
             ..Self::default()
         }
@@ -149,7 +156,7 @@ impl Sprite {
     }
 
     #[must_use]
-    pub const fn with_alpha_mode(mut self, alpha_mode: AlphaMode2d) -> Self {
+    pub const fn with_alpha_mode(mut self, alpha_mode: AlphaMode) -> Self {
         self.material.alpha_mode = alpha_mode;
         self
     }

@@ -3,7 +3,10 @@ use nara_core::Mat3;
 
 #[test]
 fn each_view_keeps_its_order_while_offscreen_material_diagnostics_run_once() {
-    let materials = palette_materials("test.visibility-material", AlphaMode2d::Blend);
+    let materials = palette_materials(
+        "test.visibility-material",
+        AlphaMode::Blend(nara_asset::BlendMode::Straight),
+    );
     let missing = nara_asset::allocate_anonymous_handle().unwrap();
     let binding = materials
         .current("test.visibility-material")
@@ -15,7 +18,10 @@ fn each_view_keeps_its_order_while_offscreen_material_diagnostics_run_once() {
                 z: 0.0,
                 w: 0.0,
             },
-            BTreeMap::from([("palette".to_owned(), missing)]),
+            BTreeMap::from([(
+                "palette".to_owned(),
+                nara_asset::TextureRef::handle(missing),
+            )]),
         )
         .unwrap();
     let mut app = sprite_app();

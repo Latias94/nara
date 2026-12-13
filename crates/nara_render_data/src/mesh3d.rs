@@ -1,45 +1,14 @@
 //! ECS instances of validated assets, lights, and mesh-local skinning poses.
 
-use std::sync::Arc;
-
-use nara_asset::{
-    AssetProductRef, Handle,
-    image::ImageAsset,
-    model::{MAX_SKELETON_JOINTS, MeshAsset},
-};
+use nara_asset::{TextureRef, model::MAX_SKELETON_JOINTS};
 use nara_core::{Color, Mat4, Vec4};
 use nara_ecs::Component;
-use nara_scene::spatial::{MorphWeights3d, Transform3d};
+use nara_scene::spatial::MorphWeights3d;
 #[cfg(feature = "runtime")]
 use {
-    nara_asset::{AssetServer, AssetStates, Assets},
+    nara_asset::{AssetProductRef, AssetServer, AssetStates, Assets, image::ImageAsset},
     nara_ecs::World,
 };
-
-/// An instance of a shared mesh asset.
-#[derive(Debug, Clone, Component)]
-#[require(Transform3d)]
-pub struct Mesh3d(pub Arc<MeshAsset>);
-
-impl Mesh3d {
-    /// Accepts owned geometry or an existing shared mesh without copying its buffers.
-    #[must_use]
-    pub fn from_mesh(mesh: impl Into<Arc<MeshAsset>>) -> Self {
-        Self(mesh.into())
-    }
-}
-
-impl From<MeshAsset> for Mesh3d {
-    fn from(mesh: MeshAsset) -> Self {
-        Self::from_mesh(mesh)
-    }
-}
-
-impl From<Arc<MeshAsset>> for Mesh3d {
-    fn from(mesh: Arc<MeshAsset>) -> Self {
-        Self(mesh)
-    }
-}
 
 use crate::ProceduralSky;
 
@@ -122,60 +91,21 @@ pub fn resolve_image_product(world: &World, reference: AssetProductRef) -> Optio
     world.get_resource::<Assets<ImageAsset>>()?.get(handle)
 }
 
-/// A texture bound by code or by a cooked product reference.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ImageRef3d {
-    Handle(Handle<ImageAsset>),
-    Product(AssetProductRef),
-}
-
-impl From<Handle<ImageAsset>> for ImageRef3d {
-    fn from(handle: Handle<ImageAsset>) -> Self {
-        Self::Handle(handle)
-    }
-}
-
-impl From<AssetProductRef> for ImageRef3d {
-    fn from(product: AssetProductRef) -> Self {
-        Self::Product(product)
-    }
-}
-
-#[cfg(feature = "runtime")]
-impl ImageRef3d {
-    /// Looks up a resident image without starting a load.
-    #[must_use]
-    pub fn resolve(self, world: &World) -> Option<&ImageAsset> {
-        match self {
-            Self::Handle(handle) => {
-                if let Some(state) = world
-                    .get_resource::<AssetStates>()
-                    .and_then(|states| states.state(handle.id()))
-                {
-                    state.usable_version()?;
-                }
-                world.get_resource::<Assets<ImageAsset>>()?.get(handle)
-            }
-            Self::Product(product) => resolve_image_product(world, product),
-        }
-    }
-}
-
 /// Background for the camera on the same entity.
 /// Uses the resident image first, then the procedural gradient, then the solid color.
-#[derive(Debug, Clone, Copy, PartialEq, Component)]
+#[derive(Debug, Clone, PartialEq, Component)]
 pub struct Skybox {
     /// Solid background when no resident image or procedural gradient is available.
     pub color: Color,
     /// An optional equirectangular image.
-    pub image: Option<ImageRef3d>,
+    pub image: Option<TextureRef>,
     /// Gradient background used when the image is absent or unavailable.
     pub procedural: Option<ProceduralSky>,
 }
 
 impl Skybox {
     #[must_use]
-    pub fn from_image(image: impl Into<ImageRef3d>) -> Self {
+    pub fn from_image(image: impl Into<TextureRef>) -> Self {
         Self {
             image: Some(image.into()),
             ..Self::default()

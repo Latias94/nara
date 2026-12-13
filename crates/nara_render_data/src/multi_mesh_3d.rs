@@ -7,7 +7,7 @@ use std::{
 };
 
 use nara_asset::{
-    AssetProductRef, Handle,
+    AssetSlot,
     model::{Material3dAsset, MeshAsset},
 };
 use nara_core::{Aabb3d, Affine3A, RenderLayerMask, Vec4};
@@ -201,24 +201,11 @@ nara_reflect::__schema_postcard_methods! {
 /// Attach a `StandardMaterial` or custom `Material3d` to use the renderer's usual material interface.
 #[derive(Clone, Debug, PartialEq, Component, Schema)]
 #[require(Transform3d)]
-#[schema(
-    id = "nara.MultiMesh3d",
-    version = 1,
-    group = "Rendering",
-    default,
-    authoring_initial
-)]
+#[schema(id = "nara.MultiMesh3d", version = 1, group = "Rendering")]
 pub struct MultiMesh3d {
-    #[schema(skip)]
-    pub shared_mesh: Option<std::sync::Arc<MeshAsset>>,
-    #[schema(skip)]
-    pub mesh: Option<Handle<MeshAsset>>,
-    #[schema(skip)]
-    pub material: Option<Handle<Material3dAsset>>,
+    pub mesh: AssetSlot<MeshAsset>,
     #[schema(default)]
-    pub mesh_source: Option<AssetProductRef>,
-    #[schema(default)]
-    pub material_source: Option<AssetProductRef>,
+    pub material: Option<AssetSlot<Material3dAsset>>,
     #[schema(default)]
     pub instances: MultiMesh3dInstances,
     /// Limits drawing and shadow casting to a prefix of the dense records.
@@ -241,19 +228,20 @@ impl MultiMesh3d {
         mesh: impl Into<std::sync::Arc<MeshAsset>>,
         instances: MultiMesh3dInstances,
     ) -> Self {
-        Self {
-            shared_mesh: Some(mesh.into()),
-            instances,
-            ..Self::default()
-        }
+        Self::new(AssetSlot::inline(mesh), instances)
     }
 
     #[must_use]
-    pub fn new(mesh: Handle<MeshAsset>, instances: MultiMesh3dInstances) -> Self {
+    pub fn new(mesh: impl Into<AssetSlot<MeshAsset>>, instances: MultiMesh3dInstances) -> Self {
         Self {
-            mesh: Some(mesh),
+            mesh: mesh.into(),
             instances,
-            ..Self::default()
+            material: None,
+            visible_count: None,
+            cast_shadows: true,
+            receive_shadows: true,
+            layers: RenderLayerMask::DEFAULT,
+            motion_revision: 0,
         }
     }
 
@@ -274,23 +262,5 @@ impl MultiMesh3d {
     #[must_use]
     pub const fn motion_revision(&self) -> u64 {
         self.motion_revision
-    }
-}
-
-impl Default for MultiMesh3d {
-    fn default() -> Self {
-        Self {
-            shared_mesh: None,
-            mesh: None,
-            material: None,
-            mesh_source: None,
-            material_source: None,
-            instances: MultiMesh3dInstances::default(),
-            visible_count: None,
-            cast_shadows: true,
-            receive_shadows: true,
-            layers: RenderLayerMask::DEFAULT,
-            motion_revision: 0,
-        }
     }
 }

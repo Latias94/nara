@@ -20,7 +20,8 @@ use crate::{
 use super::*;
 
 fn probe() -> ReflectionProbe3d {
-    let environment = EnvironmentMap::cubemap(1, std::array::from_fn(|_| vec![[0.0; 3]])).unwrap();
+    let environment =
+        EnvironmentMap::try_cubemap(1, std::array::from_fn(|_| vec![[0.0; 3]])).unwrap();
     ReflectionProbe3d::new(environment, Vec3::ONE)
 }
 
@@ -84,7 +85,7 @@ fn completed_capture_releases_faces_and_offscreen_lru_captures_again() {
     amortized.resolution = capture.resolution;
     let [oldest, newest] = [(-20.0, amortized), (20.0, capture)].map(|(x, settings)| {
         world.spawn((
-            Mesh3d(geometry::cuboid(Vec3::splat(0.5)).unwrap()),
+            Mesh3d::from_mesh(geometry::cuboid(Vec3::splat(0.5)).unwrap()),
             StandardMaterial::metal(Color::WHITE, 0.1),
             Transform3d::from_translation(Vec3::X * x),
         ));

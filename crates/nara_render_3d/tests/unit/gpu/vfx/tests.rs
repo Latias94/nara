@@ -5,8 +5,7 @@ use nara_asset::{
     AssetProductRef, AssetServer, Assets,
     image::{ImageAsset, ImageColorSpace, ImageExtent, ImageFormat},
     model::{
-        Material3dAsset, Material3dDescriptor, MaterialAlphaMode, MeshAsset, MeshAttributes,
-        ShadingModel3d,
+        AlphaMode, Material3dAsset, Material3dDescriptor, MeshAsset, MeshAttributes, ShadingModel3d,
     },
 };
 use nara_core::{Color, Mat4, Quat, Vec2, Vec3};
@@ -147,14 +146,14 @@ fn vfx_uses_matching_depth_samples_and_sorts_with_translucent_meshes() {
     let world = app.world_mut().unwrap();
     let glass = Material3dAsset::new(Material3dDescriptor {
         base_color: Color::rgba(0.0, 0.0, 1.0, 0.5),
-        alpha_mode: MaterialAlphaMode::Blend,
+        alpha_mode: AlphaMode::Blend(nara_asset::BlendMode::Premultiplied),
         shading_model: ShadingModel3d::Unlit,
         ..Default::default()
     })
     .unwrap();
     world.spawn((
-        Mesh3d(rectangle(Vec2::new(-1.5, -0.5), Vec2::new(1.5, 0.5), -2.0)),
-        StandardMaterial(Arc::new(glass)),
+        Mesh3d::from_mesh(rectangle(Vec2::new(-1.5, -0.5), Vec2::new(1.5, 0.5), -2.0)),
+        StandardMaterial::from_asset(Arc::new(glass)),
     ));
     for (x, z) in [(-0.75, -2.25), (0.75, -1.75)] {
         world.spawn((
@@ -470,8 +469,8 @@ fn add_occluder(world: &mut World) -> Entity {
     .unwrap();
     world
         .spawn((
-            Mesh3d(rectangle(Vec2::new(-2.0, -1.0), Vec2::new(0.0, 1.0), -2.0)),
-            StandardMaterial(Arc::new(material)),
+            Mesh3d::from_mesh(rectangle(Vec2::new(-2.0, -1.0), Vec2::new(0.0, 1.0), -2.0)),
+            StandardMaterial::from_asset(Arc::new(material)),
         ))
         .id()
 }

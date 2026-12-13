@@ -2,7 +2,7 @@ use nara_asset::{
     AssetDependencyEdge, AssetDependencyKind, AssetProductRef, AssetReferenceDemand, NpakEntryKind,
 };
 use nara_audio::AudioClipSource;
-use nara_render_data::{GpuParticleEmitter2d, MeshSkin2d};
+use nara_render_data::{ColorGradingSettings, GpuParticleEmitter2d, MeshSkin2d};
 use nara_scene::{
     StreamingVolume3d, WorldPartitionGridSource,
     components::{
@@ -20,6 +20,7 @@ pub(crate) fn registry() -> Result<CookedRegistry, CookedSceneError> {
     registry
         .register_builtins()?
         .register::<AudioClipSource>()?
+        .register::<ColorGradingSettings>()?
         .register::<MeshSkin2d>()?
         .register::<GpuParticleEmitter2d>()?;
     Ok(registry)
@@ -65,6 +66,8 @@ pub(crate) fn visit_component_links(
         );
     }
     for image in [
+        row.get::<ColorGradingSettings>()
+            .and_then(ColorGradingSettings::lut_product),
         row.get::<MeshSkin2d>()
             .and_then(|skin| skin.normal_map_source),
         row.get::<GpuParticleEmitter2d>()

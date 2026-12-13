@@ -22,9 +22,8 @@ pub use import::register_material_3d_wesl_importer;
 pub use material3d::{
     CLOUD_SHADOW_BINDING, CompiledMaterial3d, MATERIAL_3D_HOOK_ABI_VERSION, Material3dBinding,
     Material3dBindingKind, Material3dHooks, Material3dOptions, Material3dResourceLayout,
-    Material3dShaderAsset, Material3dShaderAssetError, Material3dShaderError,
-    Material3dViewResources, MaterialLayoutTier, WIND_NOISE_BINDING, WIND_SAMPLER_BINDING,
-    compile_material_3d,
+    Material3dShaderAsset, Material3dShaderAssetError, Material3dViewResources, MaterialLayoutTier,
+    ShaderCompileError, WIND_NOISE_BINDING, WIND_SAMPLER_BINDING, compile_material_3d,
 };
 #[cfg(feature = "shader-wesl")]
 pub use material3d::{compile_material_3d_lowered, compile_material_3d_wesl};

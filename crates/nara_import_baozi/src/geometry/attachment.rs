@@ -79,7 +79,7 @@ pub(super) fn light(scene: &Scene, ids: &[LightId]) -> Result<Option<ModelLight>
     Ok(Some(ModelLight {
         name: light.name.clone(),
         local_axes: axes(light.local_axes),
-        color: Vec3::from_array(light.color),
+        color: light.color.into(),
         intensity: light.intensity,
         kind,
     }))

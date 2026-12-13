@@ -2,8 +2,7 @@ use nara_asset::{
     AssetProductRef, AssetServer, Assets,
     image::ImageAsset,
     model::{
-        Material3dAssetError, Material3dDescriptor, MaterialAlphaMode, MaterialTexture,
-        ShadingModel3d,
+        AlphaMode, Material3dAssetError, Material3dDescriptor, ShadingModel3d, TextureBinding3d,
     },
 };
 use nara_asset::{
@@ -21,8 +20,9 @@ use crate::StandardMaterial;
 fn material_builders_validate_and_keep_the_original_asset() -> Result<(), Material3dAssetError> {
     let original = StandardMaterial::default();
     let color = Color::rgb(0.2, 0.5, 0.8);
-    let texture = MaterialTexture {
-        image: AssetProductRef::primary("00000000-0000-0000-0000-000000000001".parse().unwrap()),
+    let texture = TextureBinding3d {
+        texture: AssetProductRef::primary("00000000-0000-0000-0000-000000000001".parse().unwrap())
+            .into(),
         sampler: Default::default(),
         uv_set: TextureUvSet::Uv1,
         uv_transform: UvTransform2d::IDENTITY,
@@ -33,20 +33,20 @@ fn material_builders_validate_and_keep_the_original_asset() -> Result<(), Materi
         .with_metallic(0.5)?
         .with_roughness(0.25)?
         .with_emissive(Vec3::splat(4.0))?
-        .with_alpha_mode(MaterialAlphaMode::Blend)?
-        .with_base_color_texture(texture)?
-        .with_normal_map(texture)?
+        .with_alpha_mode(AlphaMode::Blend(nara_asset::BlendMode::Premultiplied))?
+        .with_base_color_texture(texture.clone())?
+        .with_normal_map(texture.clone())?
         .with_double_sided(true)?
         .with_unlit(true)?;
     assert_eq!(
-        material.0.descriptor(),
+        material.0.inline_asset().unwrap().descriptor(),
         &Material3dDescriptor {
             base_color: color,
             metallic: 0.5,
             roughness: 0.25,
-            emissive: Vec3::splat(4.0),
-            alpha_mode: MaterialAlphaMode::Blend,
-            base_color_texture: Some(texture),
+            emissive: nara_core::LinearRgb::splat(4.0),
+            alpha_mode: AlphaMode::Blend(nara_asset::BlendMode::Premultiplied),
+            base_color_texture: Some(texture.clone()),
             normal_texture: Some(texture),
             double_sided: true,
             shading_model: ShadingModel3d::Unlit,
@@ -54,13 +54,27 @@ fn material_builders_validate_and_keep_the_original_asset() -> Result<(), Materi
         }
     );
     let changed = material.with_normal_map(None)?.with_unlit(false)?;
-    assert_eq!(changed.0.descriptor().normal_texture, None);
-    assert_eq!(changed.0.descriptor().shading_model, ShadingModel3d::Pbr);
+    assert_eq!(
+        changed
+            .0
+            .inline_asset()
+            .unwrap()
+            .descriptor()
+            .normal_texture,
+        None
+    );
+    assert_eq!(
+        changed.0.inline_asset().unwrap().descriptor().shading_model,
+        ShadingModel3d::Pbr
+    );
     assert!(matches!(
         original.clone().with_roughness(f32::NAN),
         Err(Material3dAssetError::InvalidFactor("roughness"))
     ));
-    assert_eq!(original.0.descriptor(), &Material3dDescriptor::default());
+    assert_eq!(
+        original.0.inline_asset().unwrap().descriptor(),
+        &Material3dDescriptor::default()
+    );
     Ok(())
 }
 

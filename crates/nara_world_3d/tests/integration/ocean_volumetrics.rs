@@ -148,8 +148,8 @@ mod native {
     use nara_ecs::{Entity, World};
     use nara_render_3d::{
         Camera3d, CameraCut3d, DirectionalLight, Gpu3dPass, Mesh3d, MsaaSamples, NotShadowCaster,
-        Projection3d, ShadowConfig3d, StandardMaterial, TemporalJitter3d, WorldWind3d,
-        WorldWindState3d, geometry, halton_2_3,
+        Projection3d, ShadowConfig3d, StandardMaterial, TemporalJitter3d, WorldWind3d, geometry,
+        halton_2_3,
     };
     use nara_render_core::{
         Extent2d, ExtractedView, ExtractedViews, RenderFrameSourceGeneration, RenderImage2d,
@@ -344,14 +344,17 @@ mod native {
     }
 
     fn camera_pose(position: Vec3, target: Vec3) -> Mat4 {
-        Transform3d::looking_at(position, target, Vec3::Y)
+        Transform3d::from_translation(position)
+            .try_looking_at(target, Vec3::Y)
             .unwrap()
             .affine()
             .into()
     }
 
     fn sun(world: &mut World, position: Vec3, intensity: f32, shadows_enabled: bool) -> Entity {
-        let transform = Transform3d::looking_at(position, Vec3::ZERO, Vec3::Z).unwrap();
+        let transform = Transform3d::from_translation(position)
+            .try_looking_at(Vec3::ZERO, Vec3::Z)
+            .unwrap();
         world
             .spawn((
                 DirectionalLight {
@@ -374,8 +377,8 @@ mod native {
         .unwrap();
         world
             .spawn((
-                Mesh3d(geometry::cuboid(size).unwrap()),
-                StandardMaterial(Arc::new(material)),
+                Mesh3d::from_mesh(geometry::cuboid(size).unwrap()),
+                StandardMaterial::from_asset(Arc::new(material)),
                 transform,
                 GlobalTransform3d::from_transform(transform),
             ))
@@ -794,7 +797,7 @@ mod native {
         sun(&mut world, Vec3::new(4.0, 11.0, -3.0), 2.5, false);
         let pose = Transform3d::from_translation(Vec3::NEG_Y * 0.5);
         world.spawn((
-            Mesh3d(geometry::cuboid(Vec3::new(120.0, 1.0, 120.0)).unwrap()),
+            Mesh3d::from_mesh(geometry::cuboid(Vec3::new(120.0, 1.0, 120.0)).unwrap()),
             StandardMaterial::default(),
             pose,
             GlobalTransform3d::from_transform(pose),
@@ -863,7 +866,9 @@ mod native {
                 Vec3::new(-3.0, 12.0, 0.0),
             ),
         ] {
-            let transform = Transform3d::looking_at(position, Vec3::ZERO, Vec3::Z).unwrap();
+            let transform = Transform3d::from_translation(position)
+                .try_looking_at(Vec3::ZERO, Vec3::Z)
+                .unwrap();
             world.entity_mut(entity).insert((
                 DirectionalLight {
                     color,
@@ -880,7 +885,7 @@ mod native {
         });
         let mesh_pose = Transform3d::from_xyz(-3.0, -0.5, 0.0);
         world.spawn((
-            Mesh3d(geometry::cuboid(Vec3::new(5.6, 1.0, 8.0)).unwrap()),
+            Mesh3d::from_mesh(geometry::cuboid(Vec3::new(5.6, 1.0, 8.0)).unwrap()),
             StandardMaterial::default(),
             mesh_pose,
             GlobalTransform3d::from_transform(mesh_pose),
@@ -1101,11 +1106,11 @@ mod native {
         let mut test = RenderTest::new(129, 97);
         let mut world = World::new();
         world.insert_resource(VirtualTime::default());
-        world.insert_resource(WorldWindState3d(WorldWind3d {
+        world.spawn(WorldWind3d {
             direction: Vec2::new(1.0, 0.3),
             speed: 9.0,
             ..Default::default()
-        }));
+        });
         world.insert_resource(ShadowConfig3d {
             cascade_resolution: 256,
             shadow_distance: 65.0,

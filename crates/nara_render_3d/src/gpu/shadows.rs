@@ -1,5 +1,7 @@
 use nara_asset::model::MeshTopology;
-use nara_core::{Aabb3d, Affine3A, Mat4, Vec2, Vec3, Vec4, camera::rh::view::look_to_mat4};
+use nara_core::{
+    Aabb3d, Affine3A, LinearRgb, Mat4, Vec2, Vec3, Vec4, camera::rh::view::look_to_mat4,
+};
 use nara_render_core::{Extent2d, ViewMapping3d, gpu::PooledTextureDescriptor};
 use nara_render_data::RenderLayers;
 use nara_scene::spatial::Frustum;
@@ -28,7 +30,7 @@ pub(super) struct Cascades {
     inverse_depth_spans: [f32; CASCADE_COUNT],
     light: usize,
     light_direction: Vec3,
-    light_radiance: Vec3,
+    light_radiance: LinearRgb,
     filter: Vec3,
     overlap: f32,
 }
@@ -162,7 +164,7 @@ impl Cascades {
             inverse_depth_spans,
             light,
             light_direction,
-            light_radiance: Vec3::from_array(lighting.data[light].radiance),
+            light_radiance: lighting.data[light].radiance.into(),
             filter: Vec3::new(depth_bias, normal_bias, softness),
             overlap: config.cascade_overlap,
         })
@@ -223,7 +225,13 @@ pub(super) fn coverage_alpha(alpha: Alpha, stock_transmission: bool) -> Alpha {
 
 pub(super) fn casts_shadow(scene: &Scene, draw: &Draw) -> bool {
     !draw.no_shadow_caster
-        && scene.instances.materials.get(draw.material).alpha != Alpha::Blend
+        && scene
+            .instances
+            .materials
+            .get(draw.material)
+            .alpha
+            .blend()
+            .is_none()
         && draw.mesh.0.topology() == MeshTopology::TriangleList
 }
 

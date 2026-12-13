@@ -27,7 +27,7 @@ fn volumetric_fog_replaces_nonfinite_settings_and_clamps_limits() {
         base_density: f32::INFINITY,
         height_falloff: f32::NAN,
         base_height: f32::NEG_INFINITY,
-        albedo: Vec3::new(-1.0, f32::NAN, 2.0),
+        albedo: nara_core::LinearRgb::new(-1.0, f32::NAN, 2.0),
         anisotropy: 4.0,
         max_distance: f32::INFINITY,
         near_plane: 0.0,
@@ -35,7 +35,7 @@ fn volumetric_fog_replaces_nonfinite_settings_and_clamps_limits() {
         temporal_blend: 1.0,
         grid_dimensions: nara_world_3d::FogGridDimensions([u32::MAX; 3]),
         extinction_scale: f32::NAN,
-        emissive_color: Vec3::new(-1.0, f32::INFINITY, 3.0),
+        emissive_color: nara_core::LinearRgb::new(-1.0, f32::INFINITY, 3.0),
         sky_coupling: -1.0,
         ..defaults
     }
@@ -44,7 +44,10 @@ fn volumetric_fog_replaces_nonfinite_settings_and_clamps_limits() {
     assert_eq!(fog.base_density, defaults.base_density);
     assert_eq!(fog.height_falloff, defaults.height_falloff);
     assert_eq!(fog.base_height, defaults.base_height);
-    assert_eq!(fog.albedo, Vec3::new(0.0, defaults.albedo.y, 1.0));
+    assert_eq!(
+        fog.albedo,
+        nara_core::LinearRgb::new(0.0, defaults.albedo.g, 1.0)
+    );
     assert_eq!(fog.anisotropy, 0.9);
     assert_eq!(fog.max_distance, defaults.max_distance);
     assert!(fog.near_plane > 0.0);
@@ -58,7 +61,7 @@ fn volumetric_fog_replaces_nonfinite_settings_and_clamps_limits() {
     );
     assert!(fog.grid_dimensions.0.into_iter().product::<u32>() <= 1_048_576);
     assert_eq!(fog.extinction_scale, defaults.extinction_scale);
-    assert_eq!(fog.emissive_color, Vec3::new(0.0, 0.0, 3.0));
+    assert_eq!(fog.emissive_color, nara_core::LinearRgb::new(0.0, 0.0, 3.0));
     assert_eq!(fog.sky_coupling, 0.0);
 }
 
@@ -69,8 +72,8 @@ fn fog_volume_sanitizes_shapes_scattering_and_anisotropy() {
         shape: FogVolumeShape3d::Ellipsoid,
         half_extents: Vec3::new(-2.0, f32::NAN, f32::INFINITY),
         density: f32::INFINITY,
-        albedo: Vec3::new(-1.0, 0.5, 2.0),
-        emissive: Vec3::new(1.0, -1.0, f32::NAN),
+        albedo: nara_core::LinearRgb::new(-1.0, 0.5, 2.0),
+        emissive: nara_core::LinearRgb::new(1.0, -1.0, f32::NAN),
         edge_falloff: 2.0,
         blend_mode: FogVolumeBlend3d::Max,
         anisotropy_override: Some(-2.0),
@@ -82,8 +85,8 @@ fn fog_volume_sanitizes_shapes_scattering_and_anisotropy() {
     assert_eq!(volume.half_extents.y, defaults.half_extents.y);
     assert_eq!(volume.half_extents.z, defaults.half_extents.z);
     assert_eq!(volume.density, defaults.density);
-    assert_eq!(volume.albedo, Vec3::new(0.0, 0.5, 1.0));
-    assert_eq!(volume.emissive, Vec3::new(1.0, 0.0, 0.0));
+    assert_eq!(volume.albedo, nara_core::LinearRgb::new(0.0, 0.5, 1.0));
+    assert_eq!(volume.emissive, nara_core::LinearRgb::new(1.0, 0.0, 0.0));
     assert_eq!(volume.edge_falloff, 1.0);
     assert_eq!(volume.blend_mode, FogVolumeBlend3d::Max);
     assert_eq!(volume.anisotropy_override, Some(-0.9));
@@ -95,9 +98,7 @@ mod native {
 
     use nara_app::{App, FixedTime};
     use nara_asset::AssetPlugin;
-    use nara_asset::model::{
-        Material3dAsset, Material3dDescriptor, MaterialAlphaMode, ShadingModel3d,
-    };
+    use nara_asset::model::{AlphaMode, Material3dAsset, Material3dDescriptor, ShadingModel3d};
     use nara_core::{Color, Quat, Vec2};
     use nara_ecs::{Entity, World};
     use nara_render_3d::{
@@ -171,11 +172,10 @@ mod native {
                     count += 1;
                 }
             }
-            for c in 0..3 {
+            for (c, sum) in sum_diff.into_iter().enumerate() {
                 assert!(
-                    sum_diff[c] * 2 <= count,
-                    "region channel {c} mean drift exceeded 0.5 LSB: {} / {count}",
-                    sum_diff[c]
+                    sum * 2 <= count,
+                    "region channel {c} mean drift exceeded 0.5 LSB: {sum} / {count}"
                 );
             }
         }
@@ -335,7 +335,7 @@ mod native {
         let transform = Transform3d::from_translation(position);
         world
             .spawn((
-                Mesh3d(geometry::cuboid(size).unwrap()),
+                Mesh3d::from_mesh(geometry::cuboid(size).unwrap()),
                 StandardMaterial::unlit(Color::rgb(0.035, 0.05, 0.075)),
                 transform,
                 GlobalTransform3d::from_transform(transform),
@@ -358,8 +358,8 @@ mod native {
         VolumetricFog3d {
             base_density: 0.07,
             height_falloff: 0.16,
-            albedo: Vec3::ONE,
-            ambient_inscatter: Vec3::ZERO,
+            albedo: nara_core::LinearRgb::WHITE,
+            ambient_inscatter: nara_core::LinearRgb::BLACK,
             anisotropy: 0.0,
             max_distance: 32.0,
             temporal_blend: 0.0,
@@ -399,8 +399,8 @@ mod native {
             FogVolume3d {
                 half_extents: Vec3::splat(10.0),
                 density: 0.4,
-                albedo: Vec3::ZERO,
-                emissive: Vec3::X,
+                albedo: nara_core::LinearRgb::BLACK,
+                emissive: nara_core::LinearRgb::new(1.0, 0.0, 0.0),
                 edge_falloff: 0.0,
                 ..Default::default()
             },
@@ -409,7 +409,7 @@ mod native {
         );
         let initial = render.draw(&world, &cameras).pixel(32, 32);
         assert!(initial[0] > 180 && initial[1] < 25, "{initial:?}");
-        world.get_mut::<FogVolume3d>(medium).unwrap().emissive = Vec3::Y;
+        world.get_mut::<FogVolume3d>(medium).unwrap().emissive = Vec3::Y.into();
 
         let reject = PassId("test.reject_fog");
         render
@@ -607,7 +607,7 @@ mod native {
             FogVolume3d {
                 half_extents: Vec3::new(0.83, 0.98, 0.9),
                 density: 0.55,
-                emissive: Vec3::new(0.75, 0.14, 0.03),
+                emissive: nara_core::LinearRgb::new(0.75, 0.14, 0.03),
                 edge_falloff: 0.07,
                 ..Default::default()
             },
@@ -620,7 +620,7 @@ mod native {
                 shape: FogVolumeShape3d::Ellipsoid,
                 half_extents: Vec3::new(0.89, 0.77, 1.17),
                 density: 0.58,
-                emissive: Vec3::new(0.025, 0.55, 0.69),
+                emissive: nara_core::LinearRgb::new(0.025, 0.55, 0.69),
                 edge_falloff: 0.18,
                 ..Default::default()
             },
@@ -637,7 +637,7 @@ mod native {
                 &mut world,
                 FogVolume3d {
                     half_extents: Vec3::splat(3.0),
-                    emissive: Vec3::ONE,
+                    emissive: nara_core::LinearRgb::WHITE,
                     ..Default::default()
                 },
                 Transform3d::from_translation(position),
@@ -704,7 +704,7 @@ mod native {
                     FogVolume3d {
                         half_extents: Vec3::splat(24.0),
                         density: 0.15,
-                        emissive,
+                        emissive: emissive.into(),
                         ..Default::default()
                     },
                     Transform3d::from_xyz(0.0, 0.0, -8.0),
@@ -723,7 +723,7 @@ mod native {
         assert!(initial.pixel(80, 64)[0] > initial.pixel(80, 64)[2] + 60);
         assert!(initial.pixel(240, 64)[2] > initial.pixel(240, 64)[0] + 60);
 
-        world.get_mut::<FogVolume3d>(left).unwrap().emissive.x = 0.12;
+        world.get_mut::<FogVolume3d>(left).unwrap().emissive.r = 0.12;
         cameras[0].pose.translation.x += 1.6;
         let moved = render.draw(&world, &cameras);
         let overlap = moved.channel(60..100, 50..77, 0);
@@ -747,7 +747,7 @@ mod native {
         }
         assert!(overlap - last > 30.0 && last - uncovered < 24.0);
 
-        world.get_mut::<FogVolume3d>(left).unwrap().emissive.x = 0.4;
+        world.get_mut::<FogVolume3d>(left).unwrap().emissive.r = 0.4;
         world
             .entity_mut(cameras[0].camera)
             .insert(CameraCut3d::default());
@@ -757,11 +757,11 @@ mod native {
         assert!((cut.channel(60..100, 50..77, 0) - cut.channel(148..158, 50..77, 0)).abs() < 1.0);
         cut.assert_region_equals(&initial, 180..310, 30..100);
 
-        world.get_mut::<FogVolume3d>(left).unwrap().emissive.x = 0.12;
+        world.get_mut::<FogVolume3d>(left).unwrap().emissive.r = 0.12;
         render.image = FogRenderTest::image(render.image.image(), 352, 128);
         let resized = render.draw(&world, &cameras);
         assert!((resized.channel(60..100, 50..77, 0) - uncovered).abs() < 2.0);
-        world.get_mut::<FogVolume3d>(left).unwrap().emissive.x = 0.4;
+        world.get_mut::<FogVolume3d>(left).unwrap().emissive.r = 0.4;
         render.image = FogRenderTest::image(RenderImage2d::allocate_handle().unwrap(), 352, 128);
         let switched = render.draw(&world, &cameras);
         assert!(
@@ -797,7 +797,7 @@ mod native {
                 FogVolume3d {
                     half_extents: Vec3::new(3.1, 1.45, 2.2),
                     density: 0.4,
-                    emissive: Vec3::new(0.18, 0.57, 0.92),
+                    emissive: nara_core::LinearRgb::new(0.18, 0.57, 0.92),
                     edge_falloff: 0.35,
                     ..Default::default()
                 },
@@ -846,21 +846,21 @@ mod native {
             );
             let material = Material3dAsset::new(Material3dDescriptor {
                 base_color: Color::rgba(0.0, 1.0, 0.0, 0.96),
-                alpha_mode: MaterialAlphaMode::Blend,
+                alpha_mode: AlphaMode::Blend(nara_asset::BlendMode::Premultiplied),
                 shading_model: ShadingModel3d::Unlit,
                 ..Default::default()
             })
             .unwrap();
             world.spawn((
-                Mesh3d(geometry::cuboid(Vec3::new(0.9, 0.9, 0.035)).unwrap()),
-                StandardMaterial(std::sync::Arc::new(material)),
+                Mesh3d::from_mesh(geometry::cuboid(Vec3::new(0.9, 0.9, 0.035)).unwrap()),
+                StandardMaterial::from_asset(std::sync::Arc::new(material)),
                 Transform3d::from_xyz(-1.0, 0.0, -1.4),
             ));
             world.spawn((
                 GpuParticleEmitter3d {
                     max_particles: 1,
                     spawn_rate: 0.0,
-                    burst_queue: 1,
+                    initial_burst: 1,
                     lifetime_range: Vec2::splat(4.0),
                     initial_velocity: Vec3::ZERO,
                     velocity_spread: Vec3::ZERO,
@@ -870,7 +870,6 @@ mod native {
                     end_size: 1.0,
                     start_color: Color::rgb(0.0, 0.0, 1.0),
                     end_color: Color::rgb(0.0, 0.0, 1.0),
-                    depth_collision: false,
                     soft_depth: 0.0,
                     ..Default::default()
                 },
@@ -885,7 +884,7 @@ mod native {
                 FogVolume3d {
                     half_extents: Vec3::new(2.8, 1.7, 2.0),
                     density: 0.8,
-                    emissive: Vec3::new(0.7, 0.0, 0.0),
+                    emissive: nara_core::LinearRgb::new(0.7, 0.0, 0.0),
                     edge_falloff: 0.0,
                     ..Default::default()
                 },
@@ -935,8 +934,8 @@ mod native {
                     max_distance: 20.0,
                     base_density: 0.3,
                     height_falloff: 0.0,
-                    ambient_inscatter: Vec3::ZERO,
-                    emissive_color: Vec3::new(0.8, 0.15, 0.04),
+                    ambient_inscatter: nara_core::LinearRgb::BLACK,
+                    emissive_color: nara_core::LinearRgb::new(0.8, 0.15, 0.04),
                     sky_coupling: 0.0,
                     temporal_blend: 0.0,
                     grid_dimensions: nara_world_3d::FogGridDimensions([8, 8, 1]),

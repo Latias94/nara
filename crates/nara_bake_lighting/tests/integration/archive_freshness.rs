@@ -15,7 +15,7 @@ use nara_core::{Vec2, Vec3};
 use nara_render_data::{Lightmap3dSource, LightmapUvRect};
 use nara_scene::{
     authoring::{SceneDocument, SceneEntity, builtin_component_schemas},
-    components::Mesh3dSource,
+    components::Mesh3d,
     spatial::Transform3d,
 };
 
@@ -59,9 +59,9 @@ fn fixture() -> tempfile::TempDir {
     let mut scene = SceneDocument::new(SCENE.parse().unwrap());
     let mut row = SceneEntity::new(ENTITY.parse().unwrap(), "Receiver");
     row.set(&Transform3d::default()).unwrap();
-    row.set(&Mesh3dSource {
-        mesh: AssetProductRef::primary(MESH.parse().unwrap()),
-    })
+    row.set(&Mesh3d::product(AssetProductRef::primary(
+        MESH.parse().unwrap(),
+    )))
     .unwrap();
     row.set(&Lightmap3dSource {
         uv_rect: LightmapUvRect::new(Vec2::splat(0.125), Vec2::splat(0.75)).unwrap(),

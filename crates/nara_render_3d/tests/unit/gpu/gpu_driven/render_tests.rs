@@ -4,8 +4,8 @@ use nara_asset::{
     AssetProductRef, AssetServer, Assets,
     image::{ImageAsset, ImageColorSpace, ImageExtent, ImageFormat, SamplerDescriptor},
     model::{
-        Indices, Material3dAsset, Material3dDescriptor, MaterialAlphaMode, MaterialTexture,
-        MeshAsset, MeshTopology, ShadingModel3d, SubMeshRange, TextureUvSet, UvTransform2d,
+        AlphaMode, Indices, Material3dAsset, Material3dDescriptor, MeshAsset, MeshTopology,
+        ShadingModel3d, SubMeshRange, TextureBinding3d, TextureUvSet, UvTransform2d,
     },
 };
 use nara_core::{Affine3A, Color, Mat4, Vec2, Vec3, Vec4};
@@ -172,17 +172,17 @@ fn gpu_driven_opaque_and_masked_match_cpu_direct_at_1x_and_4x() {
     let front = Vec3::new(-1.25, 0.0, -3.75);
     spawn_quad(&mut world, Vec2::new(5.4, 3.6), Vec3::NEG_Z * 5.0, GREEN);
     world.spawn((
-        Mesh3d(geometry::cuboid(Vec3::new(1.8, 1.7, 0.5)).unwrap()),
+        Mesh3d::from_mesh(geometry::cuboid(Vec3::new(1.8, 1.7, 0.5)).unwrap()),
         Transform3d::from_translation(front),
         unlit(RED),
     ));
     let mask = unlit(BLUE)
-        .with_alpha_mode(MaterialAlphaMode::Mask { cutoff: 0.5 })
+        .with_alpha_mode(AlphaMode::Mask { cutoff: 0.5 })
         .unwrap()
         .with_base_color_texture(half_mask(&mut world))
         .unwrap();
     world.spawn((
-        Mesh3d(geometry::quad(Vec2::new(2.1, 2.0)).unwrap()),
+        Mesh3d::from_mesh(geometry::quad(Vec2::new(2.1, 2.0)).unwrap()),
         Transform3d::from_translation(Vec3::new(1.05, 0.0, -2.0)),
         mask,
     ));
@@ -453,18 +453,18 @@ fn gpu_driven_off_frustum_pbr_does_not_create_rtt_shadow_feedback() {
     let offscreen = Vec3::new(12.0, 0.0, -3.0);
     let pbr = world
         .spawn((
-            Mesh3d(geometry::quad(Vec2::ONE).unwrap()),
+            Mesh3d::from_mesh(geometry::quad(Vec2::ONE).unwrap()),
             Transform3d::from_translation(offscreen),
             StandardMaterial::default(),
         ))
         .id();
     world.spawn((
-        Mesh3d(geometry::quad(Vec2::ONE).unwrap()),
+        Mesh3d::from_mesh(geometry::quad(Vec2::ONE).unwrap()),
         Transform3d::from_translation(offscreen - Vec3::Z),
         unlit([255; 3])
-            .with_alpha_mode(MaterialAlphaMode::Mask { cutoff: 0.5 })
-            .unwrap(),
-        crate::BaseColorRenderImage(image.image()),
+            .with_alpha_mode(AlphaMode::Mask { cutoff: 0.5 })
+            .unwrap()
+            .base_color_texture(nara_asset::TextureRef::render_target(image.image())),
     ));
     world.spawn((
         SpotLight {
@@ -510,7 +510,7 @@ fn gpu_driven_compacts_shared_instances_and_preserves_coplanar_batch_order() {
     let mut world = World::new();
     let view = spawn_view(&mut world, image);
     let quad = geometry::quad(Vec2::splat(1.65)).unwrap();
-    let mesh = Mesh3d(Arc::new(
+    let mesh = Mesh3d::from_mesh(Arc::new(
         MeshAsset::from_streams(
             quad.positions().to_vec(),
             Indices::U16(quad.indices().iter().map(|index| index as u16).collect()),
@@ -663,7 +663,7 @@ fn spawn_occlusion_scene(world: &mut World) -> Entity {
 fn spawn_quad(world: &mut World, size: Vec2, position: Vec3, color: [u8; 3]) -> Entity {
     world
         .spawn((
-            Mesh3d(geometry::quad(size).unwrap()),
+            Mesh3d::from_mesh(geometry::quad(size).unwrap()),
             Transform3d::from_translation(position),
             unlit(color),
         ))
@@ -671,7 +671,7 @@ fn spawn_quad(world: &mut World, size: Vec2, position: Vec3, color: [u8; 3]) -> 
 }
 
 fn unlit([red, green, blue]: [u8; 3]) -> StandardMaterial {
-    StandardMaterial(Arc::new(
+    StandardMaterial::from_asset(Arc::new(
         Material3dAsset::new(Material3dDescriptor {
             base_color: Color::from_srgb_u8(red, green, blue, 255),
             shading_model: ShadingModel3d::Unlit,
@@ -681,7 +681,7 @@ fn unlit([red, green, blue]: [u8; 3]) -> StandardMaterial {
     ))
 }
 
-fn half_mask(world: &mut World) -> MaterialTexture {
+fn half_mask(world: &mut World) -> TextureBinding3d {
     let image = AssetProductRef::from_bytes([0x5a; 32]).unwrap();
     let handle = world
         .get_resource_or_init::<AssetServer>()
@@ -697,8 +697,8 @@ fn half_mask(world: &mut World) -> MaterialTexture {
         )
         .unwrap(),
     );
-    MaterialTexture {
-        image,
+    TextureBinding3d {
+        texture: image.into(),
         sampler: SamplerDescriptor::NEAREST_CLAMP,
         uv_set: TextureUvSet::Uv0,
         uv_transform: UvTransform2d::IDENTITY,

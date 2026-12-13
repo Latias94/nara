@@ -1,5 +1,4 @@
 use crate::gpu::shadows::casts_shadow;
-use nara_asset::Handle;
 use std::{collections::HashSet, sync::Arc};
 
 use super::*;
@@ -7,7 +6,7 @@ use super::*;
 #[derive(PartialEq, Eq, Hash)]
 pub(super) struct BatchKey {
     pub(super) mesh: usize,
-    pub(super) surface: (Option<usize>, Option<Handle<RenderImage2d>>),
+    pub(super) surface: Option<usize>,
     pub(super) material: FrameMaterial,
     pub(super) layer: DrawLayer,
     pub(super) double_sided: bool,
@@ -92,7 +91,7 @@ impl BatchScratch {
                 && layer == DrawLayer::Opaque
                 && material.custom.is_none()
                 // Frame-image reads must be proven visible while planning target dependencies.
-                && material.images.render_image.is_none()
+                && material.images.targets().next().is_none()
                 && draw.bounds.is_some()
                 && (already_admitted || index_ranges(mesh).count() <= arguments);
             let indirect = if already_admitted && indirect {

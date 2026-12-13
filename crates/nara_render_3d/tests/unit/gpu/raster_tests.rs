@@ -1,7 +1,7 @@
 use std::{f32::consts::FRAC_PI_2, sync::Arc, time::Duration};
 
 use nara_asset::model::{
-    Material3dAsset, Material3dDescriptor, MaterialAlphaMode, MeshAsset, MeshAttributes, VertexSkin,
+    AlphaMode, Material3dAsset, Material3dDescriptor, MeshAsset, MeshAttributes, VertexSkin,
 };
 use nara_core::{Color, Mat4, Vec3, Vec4};
 use nara_ecs::World;
@@ -28,16 +28,26 @@ use super::{DEPTH_FORMAT, MsaaSamples};
 #[ignore = "requires a native WGPU adapter"]
 fn prepass_matches_skinned_mask_coverage_and_resolves_ordered_transparency() {
     let mut world = World::new();
-    add_quad(&mut world, 0.6, MaterialAlphaMode::Blend, Vec3::ONE);
-    add_quad(&mut world, -0.2, MaterialAlphaMode::Blend, Vec3::Y);
     add_quad(
         &mut world,
-        0.8,
-        MaterialAlphaMode::Mask { cutoff: 0.5 },
+        0.6,
+        AlphaMode::Blend(nara_asset::BlendMode::Premultiplied),
+        Vec3::ONE,
+    );
+    add_quad(
+        &mut world,
+        -0.2,
+        AlphaMode::Blend(nara_asset::BlendMode::Premultiplied),
         Vec3::Y,
     );
-    add_quad(&mut world, 0.4, MaterialAlphaMode::Blend, Vec3::X);
-    add_quad(&mut world, 0.0, MaterialAlphaMode::Opaque, Vec3::Z);
+    add_quad(&mut world, 0.8, AlphaMode::Mask { cutoff: 0.5 }, Vec3::Y);
+    add_quad(
+        &mut world,
+        0.4,
+        AlphaMode::Blend(nara_asset::BlendMode::Premultiplied),
+        Vec3::X,
+    );
+    add_quad(&mut world, 0.0, AlphaMode::Opaque, Vec3::Z);
 
     let extent = Extent2d::new(32, 16).unwrap();
     let image = RenderImagePacket::new(RenderImage2d::allocate_handle().unwrap(), extent).unwrap();
@@ -296,8 +306,8 @@ impl RenderPass for DepthOverlay {
     }
 }
 
-fn add_quad(world: &mut World, depth: f32, alpha: MaterialAlphaMode, color: Vec3) {
-    let masked = matches!(alpha, MaterialAlphaMode::Mask { .. });
+fn add_quad(world: &mut World, depth: f32, alpha: AlphaMode, color: Vec3) {
+    let masked = matches!(alpha, AlphaMode::Mask { .. });
     let offset = if masked { Vec3::NEG_X } else { Vec3::ZERO };
     let mesh = MeshAsset::new(
         [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)]
@@ -322,20 +332,11 @@ fn add_quad(world: &mut World, depth: f32, alpha: MaterialAlphaMode, color: Vec3
     let material = Material3dAsset::new(Material3dDescriptor {
         use_vertex_colors: masked,
         alpha_mode: if masked {
-            MaterialAlphaMode::Mask { cutoff: 0.0 }
+            AlphaMode::Mask { cutoff: 0.0 }
         } else {
             alpha
         },
-        base_color: Color::rgba(
-            1.0,
-            1.0,
-            1.0,
-            if alpha == MaterialAlphaMode::Blend {
-                0.5
-            } else {
-                1.0
-            },
-        ),
+        base_color: Color::rgba(1.0, 1.0, 1.0, if alpha.is_blended() { 0.5 } else { 1.0 }),
         ..Default::default()
     })
     .unwrap();
@@ -343,7 +344,7 @@ fn add_quad(world: &mut World, depth: f32, alpha: MaterialAlphaMode, color: Vec3
     let lighting = format!(
         "fn lighting_custom(input: LightingCustomInput) -> vec3f {{ return vec3f({red:.1}, {green:.1}, {blue:.1}); }}"
     );
-    let shader = if let MaterialAlphaMode::Mask { cutoff } = alpha {
+    let shader = if let AlphaMode::Mask { cutoff } = alpha {
         let hooks = r#"
 struct MaterialParameters { cutoff: f32 }
 @group(3) @binding(0) var<uniform> material_parameters: MaterialParameters;
@@ -379,8 +380,8 @@ fn surface_override(input: SurfaceOverrideInput) -> SurfaceOverrideOutput {
         Material3d::from_wgsl(&lighting).unwrap()
     };
     let mut entity = world.spawn((
-        Mesh3d(Arc::new(mesh)),
-        StandardMaterial(Arc::new(material)),
+        Mesh3d::from_mesh(Arc::new(mesh)),
+        StandardMaterial::from_asset(Arc::new(material)),
         shader,
         GlobalTransform3d::IDENTITY,
         InheritedVisibility::VISIBLE,
@@ -778,8 +779,8 @@ fn fs_main() -> @location(0) vec4f {
     }
 
     let mut world = World::new();
-    let cube = Mesh3d(geometry::cuboid(Vec3::ONE).unwrap());
-    let mat = StandardMaterial(Arc::new(
+    let cube = Mesh3d::from_mesh(geometry::cuboid(Vec3::ONE).unwrap());
+    let mat = StandardMaterial::from_asset(Arc::new(
         Material3dAsset::new(Material3dDescriptor::default()).unwrap(),
     ));
     world.spawn((
@@ -795,7 +796,9 @@ fn fs_main() -> @location(0) vec4f {
             shadows_enabled: true,
         },
         GlobalTransform3d::from_transform(
-            Transform3d::looking_at(Vec3::new(3.0, 6.0, 3.0), Vec3::ZERO, Vec3::Y).unwrap(),
+            Transform3d::from_translation(Vec3::new(3.0, 6.0, 3.0))
+                .try_looking_at(Vec3::ZERO, Vec3::Y)
+                .unwrap(),
         ),
     ));
     let camera = world
@@ -809,7 +812,8 @@ fn fs_main() -> @location(0) vec4f {
         near: 0.1,
         far: Some(50.0),
     };
-    let pose = Transform3d::looking_at(Vec3::new(0.0, 2.0, 5.0), Vec3::ZERO, Vec3::Y)
+    let pose = Transform3d::from_translation(Vec3::new(0.0, 2.0, 5.0))
+        .try_looking_at(Vec3::ZERO, Vec3::Y)
         .unwrap()
         .affine()
         .into();

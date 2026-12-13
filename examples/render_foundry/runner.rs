@@ -358,7 +358,7 @@ fn verify_gallery(
         gallery.crystal,
         "foundry_refraction_off.png",
         |glass: StandardMaterial| {
-            let mut descriptor = glass.0.descriptor().clone();
+            let mut descriptor = glass.0.inline_asset().unwrap().descriptor().clone();
             descriptor.ior = 1.0;
             material(descriptor)
         },
@@ -369,7 +369,7 @@ fn verify_gallery(
         gallery.crystal,
         "crystal absorption off",
         |glass: StandardMaterial| {
-            let mut descriptor = glass.0.descriptor().clone();
+            let mut descriptor = glass.0.inline_asset().unwrap().descriptor().clone();
             descriptor.attenuation_distance = f32::INFINITY;
             material(descriptor)
         },
@@ -420,7 +420,7 @@ fn verify_gallery(
         gallery.crystal,
         "shield blend without crystal transmission",
         |glass: StandardMaterial| {
-            let mut descriptor = glass.0.descriptor().clone();
+            let mut descriptor = glass.0.inline_asset().unwrap().descriptor().clone();
             descriptor.transmission_factor = 0.0;
             material(descriptor)
         },

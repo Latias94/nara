@@ -228,12 +228,10 @@ pub mod prelude {
     #[cfg(all(feature = "content", feature = "scene-authoring"))]
     pub use nara_content::{loc::LocaleSettings, table::TableSettings};
     #[cfg(feature = "scene-3d")]
+    pub use nara_core::{Aabb3d, BoundingSphere, IVec3, Mat4, Quat, Ray3d, UVec3};
     pub use nara_core::{
-        Aabb3d, BoundingSphere, IVec3, Mat4, Quat, Ray3d, UVec3, spline::Spline3d,
-    };
-    pub use nara_core::{
-        AssetId, Color, DeterministicRng, DocumentId, IVec2, InputSeatId, RenderLayerMask,
-        Stopwatch, Timer, TimerMode, UVec2, Vec2, Vec3, Vec4, spline::Spline2d,
+        AssetId, Color, DeterministicRng, DocumentId, IVec2, InputSeatId, LinearRgb,
+        RenderLayerMask, Stopwatch, Timer, TimerMode, UVec2, Vec2, Vec3, Vec4,
     };
     pub use nara_ecs::prelude::*;
     #[cfg(feature = "gameplay-3d")]
@@ -292,7 +290,7 @@ pub mod prelude {
         feature = "presentation-ui",
         feature = "render-wgpu"
     ))]
-    pub use nara_render_data::{AlphaMode2d, RenderLayers, builtin_render_data_schemas};
+    pub use nara_render_data::{AlphaMode, RenderLayers, builtin_render_data_schemas};
     #[cfg(any(
         feature = "runtime-2d",
         feature = "gameplay-3d",
@@ -307,8 +305,8 @@ pub mod prelude {
     pub use nara_save::prelude::*;
     #[cfg(feature = "scene-3d")]
     pub use nara_scene::{
-        FloatingOrigin3d, FloatingOriginSettings3d, WorldOriginOffset3d, WorldOriginRebase,
-        WorldOriginRebaseEvent, WorldOriginRebaseSet,
+        FloatingOrigin3d, FloatingOriginSettings3d, Spline3d, WorldOriginOffset3d,
+        WorldOriginRebase, WorldOriginRebaseEvent, WorldOriginRebaseSet,
         spatial::{Frustum, MorphWeights3d, ViewVisibility},
     };
     #[cfg(feature = "scene-cooked")]
@@ -322,15 +320,16 @@ pub mod prelude {
         instantiate_prefab_asset_sync, instantiate_prefab_sync, instantiate_scene_asset_sync,
         instantiate_scene_sync, switch_scene_asset_sync,
     };
+    pub use nara_scene::{
+        Spline2d,
+        prelude::*,
+        spatial::{InheritedVisibility, SpatialSet},
+    };
     #[cfg(all(feature = "scene-3d", feature = "scene-cooked"))]
     pub use nara_scene::{
         StreamingSource3d, StreamingVolume3d, StreamingVolumeShape3d, WorldPartitionCell,
         WorldPartitionCellSource, WorldPartitionGrid, WorldPartitionGridSource,
         WorldPartitionPlugin, WorldPartitionState,
-    };
-    pub use nara_scene::{
-        prelude::*,
-        spatial::{InheritedVisibility, SpatialSet},
     };
     #[cfg(all(
         feature = "runtime-ui",

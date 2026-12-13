@@ -9,7 +9,7 @@ use nara_ecs::{
         query::{AnyOf, FilteredAccess, QueryBuilder},
     },
 };
-use nara_render_data::ImageRef3d;
+use nara_render_data::TextureRef;
 use nara_scene::{
     WorldOriginRebase, WorldOriginRebaseEvent, WorldOriginRebaseSet,
     spatial::{GlobalTransform3d, SpatialSet, Transform3d},
@@ -42,7 +42,7 @@ pub(crate) const FULL_UV_RECT: [f32; 4] = [0.0, 0.0, 1.0, 1.0];
 pub const MAX_VFX_INSTANCES_PER_FRAME: usize = 65_536;
 
 /// How an effect composites its linear color into the scene.
-pub use nara_render_data::VfxBlendMode;
+pub use nara_render_data::{GpuParticlePlayback, GpuParticlePlaybackMode, VfxBlendMode};
 
 /// Blend override for particles, billboards, and trails on this entity.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Component)]
@@ -59,7 +59,7 @@ pub enum BillboardAlignment3d {
 }
 
 /// A textured world-space quad centered at the entity's world position.
-#[derive(Clone, Copy, Debug, Component)]
+#[derive(Clone, Debug, Component)]
 #[require(Transform3d)]
 pub struct Billboard3d {
     pub alignment: BillboardAlignment3d,
@@ -68,14 +68,14 @@ pub struct Billboard3d {
     /// Linear tint with straight alpha.
     pub color: Color,
     /// Optional resident image. The renderer uses white while it is unavailable.
-    pub texture: Option<ImageRef3d>,
+    pub texture: Option<TextureRef>,
     /// Distance in world units over which the quad fades near opaque geometry. Zero uses a hard test.
     pub soft_depth: f32,
 }
 
 impl Billboard3d {
     #[must_use]
-    pub fn with_image(mut self, image: impl Into<ImageRef3d>) -> Self {
+    pub fn with_image(mut self, image: impl Into<TextureRef>) -> Self {
         self.texture = Some(image.into());
         self
     }
@@ -97,6 +97,17 @@ impl Default for Billboard3d {
 pub use nara_render_data::VfxSimulationSet;
 
 pub(crate) fn install(app: &mut App) -> Result<(), PluginError> {
+    app.world_mut()?
+        .register_component_hooks::<GpuParticleEmitter3d>()
+        .try_on_remove(|mut world, context| {
+            if let Some(mut playback) = world.get_mut::<GpuParticlePlayback>(context.entity) {
+                *playback = GpuParticlePlayback::default();
+            }
+        })
+        .ok_or_else(|| PluginError::SetupFailed {
+            plugin: crate::RENDER_3D_CORE_PLUGIN_ID,
+            message: "GPU particle emitter already has a removal hook".into(),
+        })?;
     app.add_systems(WorldOriginRebase, rebase_vfx.in_set(WorldOriginRebaseSet))?
         .add_systems(
             CoreStage::PostUpdate,

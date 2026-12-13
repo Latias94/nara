@@ -1,8 +1,8 @@
 use nara_asset::{
     Assets, allocate_anonymous_handle,
     model::{
-        Material3dDescriptor, MaterialAlphaMode, MeshAsset, MeshAttributes, MeshMorphTarget,
-        MorphDelta3d, SkeletonAsset, SkeletonJoint, VertexSkin,
+        AlphaMode, Material3dDescriptor, MeshAsset, MeshAttributes, MeshMorphTarget, MorphDelta3d,
+        SkeletonAsset, SkeletonJoint, VertexSkin,
     },
 };
 use nara_ecs::Schedule;
@@ -12,8 +12,7 @@ use nara_render_data::{MultiMesh3d, MultiMesh3dInstances};
 use nara_scene::spatial::{Transform3d, propagate_spatial_3d, register_spatial_3d};
 
 use crate::{
-    BaseColorRenderImage, StandardMaterial, gpu::material::Alpha, material::MaterialParameters,
-    model_scene::share,
+    StandardMaterial, gpu::material::Alpha, material::MaterialParameters, model_scene::share,
 };
 
 use super::*;
@@ -51,7 +50,7 @@ fn refresh(table: &mut InstanceTable, world: &World) -> Vec<usize> {
 #[test]
 fn removing_draws_repairs_dense_slots_and_preserves_extraction_order() {
     let mut world = World::new();
-    let mesh = Mesh3d(Arc::new(triangle(MeshAttributes::default())));
+    let mesh = Mesh3d::from_mesh(Arc::new(triangle(MeshAttributes::default())));
     let [first, middle, last] = std::array::from_fn(|index| {
         world
             .spawn((
@@ -103,14 +102,17 @@ fn removing_draws_repairs_dense_slots_and_preserves_extraction_order() {
 #[test]
 fn bulk_material_replacement_reuses_slots_and_compacts_remaining_holes() {
     let mut world = World::new();
-    let mesh = Mesh3d(Arc::new(triangle(MeshAttributes::default())));
+    let mesh = Mesh3d::from_mesh(Arc::new(triangle(MeshAttributes::default())));
     let mut spawn = |color: u32| {
         let material = Material3dAsset::new(Material3dDescriptor {
             base_color: nara_core::Color::rgb(color as f32 / 512.0, 0.0, 0.0),
             ..Default::default()
         })
         .unwrap();
-        (mesh.clone(), StandardMaterial(Arc::new(material)))
+        (
+            mesh.clone(),
+            StandardMaterial::from_asset(Arc::new(material)),
+        )
     };
     let first: Vec<_> = world.spawn_batch((0..256).map(&mut spawn)).collect();
     let survivor = world.spawn(spawn(256)).id();
@@ -140,7 +142,12 @@ fn bulk_material_replacement_reuses_slots_and_compacts_remaining_holes() {
         assert_eq!(draw.material, table.data[slot].surface_index as usize);
         assert!(Arc::ptr_eq(
             material.source.as_ref().unwrap(),
-            &world.get::<StandardMaterial>(draw.entity).unwrap().0
+            world
+                .get::<StandardMaterial>(draw.entity)
+                .unwrap()
+                .0
+                .inline_asset()
+                .unwrap()
         ));
     }
     assert!(refresh(&mut table, &world).is_empty());
@@ -150,7 +157,9 @@ fn bulk_material_replacement_reuses_slots_and_compacts_remaining_holes() {
 fn mesh_and_transform_edits_survive_the_change_detection_age_limit() {
     let mut world = World::new();
     let entity = world
-        .spawn(Mesh3d(Arc::new(triangle(MeshAttributes::default()))))
+        .spawn(Mesh3d::from_mesh(Arc::new(triangle(
+            MeshAttributes::default(),
+        ))))
         .id();
     let mut table = InstanceTable::default();
     refresh(&mut table, &world);
@@ -164,7 +173,7 @@ fn mesh_and_transform_edits_survive_the_change_detection_age_limit() {
     table.stamp = Some((world.id(), since));
     let replacement = Arc::new(triangle(MeshAttributes::default()));
     let mut mesh = world.get_mut::<Mesh3d>(entity).unwrap();
-    mesh.0 = replacement.clone();
+    mesh.0 = replacement.clone().into();
     mesh.set_last_changed(edit_tick);
     world
         .get_mut::<GlobalTransform3d>(entity)
@@ -191,8 +200,8 @@ fn material_residency_tracks_asset_revisions_uniforms_and_image_overrides() {
     world
         .resource_mut::<Assets<Material3dAsset>>()
         .insert(material, Material3dAsset::default());
-    let standard = StandardMaterial(share(&mut world, material).unwrap());
-    let mesh = Mesh3d(Arc::new(triangle(MeshAttributes::default())));
+    let standard = StandardMaterial::from_asset(share(&mut world, material).unwrap());
+    let mesh = Mesh3d::from_mesh(Arc::new(triangle(MeshAttributes::default())));
     let first = world.spawn((mesh.clone(), standard.clone())).id();
     let second = world.spawn((mesh, standard)).id();
     let mut table = InstanceTable::default();
@@ -203,24 +212,31 @@ fn material_residency_tracks_asset_revisions_uniforms_and_image_overrides() {
         .resource_mut::<Assets<Material3dAsset>>()
         .get_mut(material)
         .unwrap() = Material3dAsset::new(Material3dDescriptor {
-        alpha_mode: MaterialAlphaMode::Blend,
+        alpha_mode: AlphaMode::Blend(nara_asset::BlendMode::Premultiplied),
         ..Default::default()
     })
     .unwrap();
-    let standard = StandardMaterial(share(&mut world, material).unwrap());
+    let standard = StandardMaterial::from_asset(share(&mut world, material).unwrap());
     world.entity_mut(second).insert(standard);
     assert_eq!(refresh(&mut table, &world), [1]);
     assert!(table.materials.get(table.draws[0].material).alpha == Alpha::Opaque);
-    assert!(table.materials.get(table.draws[1].material).alpha == Alpha::Blend);
+    assert!(
+        table.materials.get(table.draws[1].material).alpha
+            == Alpha::Blend(nara_asset::BlendMode::Premultiplied)
+    );
 
     let image = RenderImage2d::allocate_handle().unwrap();
     let shader = Material3d::from_parameters(
         "fn lighting_custom(input: LightingCustomInput) -> vec3f { return vec3f(material_parameters.value); }",
         &Tint { value: 0.5 },
     ).unwrap();
-    world
-        .entity_mut(second)
-        .insert((BaseColorRenderImage(image), shader));
+    let standard = world.get::<StandardMaterial>(second).unwrap().clone();
+    world.entity_mut(second).insert((
+        standard
+            .clone()
+            .base_color_texture(nara_asset::TextureRef::render_target(image)),
+        shader,
+    ));
     assert!(refresh(&mut table, &world).is_empty());
     let initial_uniform = table
         .materials
@@ -241,16 +257,17 @@ fn material_residency_tracks_asset_revisions_uniforms_and_image_overrides() {
         retained.custom.as_ref().unwrap().uniform_data(),
         initial_uniform.as_ref()
     );
-    assert_eq!(retained.images.render_image, Some(image));
+    assert_eq!(retained.images.targets().collect::<Vec<_>>(), [image]);
     world
         .entity_mut(second)
-        .remove::<(BaseColorRenderImage, Material3d)>();
+        .remove::<Material3d>()
+        .insert(standard);
     assert!(refresh(&mut table, &world).is_empty());
     let retained = table.materials.get(table.draws[1].material);
-    assert!(retained.custom.is_none() && retained.images.render_image.is_none());
+    assert!(retained.custom.is_none() && retained.images.targets().next().is_none());
 
     let replacement = Arc::new(triangle(MeshAttributes::default()));
-    world.get_mut::<Mesh3d>(first).unwrap().0 = replacement.clone();
+    world.get_mut::<Mesh3d>(first).unwrap().0 = replacement.clone().into();
     assert!(refresh(&mut table, &world).is_empty());
     assert!(Arc::ptr_eq(&table.draws[0].mesh.0, &replacement));
     assert!(refresh(&mut table, &world).is_empty());
@@ -259,7 +276,9 @@ fn material_residency_tracks_asset_revisions_uniforms_and_image_overrides() {
 #[test]
 fn joint_and_morph_value_edits_update_payloads_without_dirtying_draw_data() {
     let mut world = World::new();
-    world.spawn(Mesh3d(Arc::new(triangle(MeshAttributes::default()))));
+    world.spawn(Mesh3d::from_mesh(Arc::new(triangle(
+        MeshAttributes::default(),
+    ))));
     let joint = world.spawn(Transform3d::default()).id();
     let source = world
         .spawn(MorphWeights3d {
@@ -295,7 +314,7 @@ fn joint_and_morph_value_edits_update_payloads_without_dirtying_draw_data() {
     let released = Arc::downgrade(&mesh);
     let entity = world
         .spawn((
-            Mesh3d(mesh),
+            Mesh3d::from_mesh(mesh),
             MeshSkin3d::new(Arc::new(skeleton), vec![joint]).unwrap(),
             ModelMorphWeights(source),
         ))
@@ -510,7 +529,7 @@ fn vertex_displace(input: VertexDisplaceInput) -> VertexDisplacement {
     let translation = Vec3::new(5.0, -2.0, 4.0);
     let entity = world
         .spawn((
-            Mesh3d(Arc::new(triangle(MeshAttributes::default()))),
+            Mesh3d::from_mesh(Arc::new(triangle(MeshAttributes::default()))),
             Transform3d::from_translation(translation),
         ))
         .id();

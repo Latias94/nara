@@ -3,7 +3,7 @@ use std::{
     sync::{Arc, RwLock},
 };
 
-use nara_asset::model::{MaterialAlphaMode, MeshAsset};
+use nara_asset::model::{AlphaMode, MeshAsset};
 use nara_core::{Affine3A, RenderLayerMask, Vec2};
 use nara_ecs::{Entity, Resource};
 
@@ -15,7 +15,7 @@ pub struct PresentedMeshDraw {
     mesh: Arc<MeshAsset>,
     transform: Affine3A,
     layers: RenderLayerMask,
-    alpha: MaterialAlphaMode,
+    alpha: AlphaMode,
     double_sided: bool,
     fade: f32,
 }
@@ -26,7 +26,7 @@ impl PresentedMeshDraw {
         mesh: Arc<MeshAsset>,
         transform: Affine3A,
         layers: impl Into<RenderLayerMask>,
-        alpha: MaterialAlphaMode,
+        alpha: AlphaMode,
         double_sided: bool,
         fade: f32,
     ) -> Self {
@@ -53,7 +53,7 @@ impl PresentedMeshDraw {
     pub fn layers(&self) -> RenderLayerMask {
         self.layers
     }
-    pub fn alpha(&self) -> MaterialAlphaMode {
+    pub fn alpha(&self) -> AlphaMode {
         self.alpha
     }
     pub fn double_sided(&self) -> bool {

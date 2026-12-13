@@ -6,8 +6,7 @@ use nara_render_data::MultiMesh3d;
 use nara_scene::{
     authoring::{SceneEntity, SpatialSnapshotEntity, SpatialUnresolvedPrefab},
     components::{
-        Camera2dSource, Camera3dSource, Mesh3dSource, ModelScene3dSource, SpriteSource,
-        TilemapSource,
+        Camera2dSource, Camera3dSource, Mesh3d, ModelScene3dSource, SpriteSource, TilemapSource,
     },
     spatial::{Transform2d, Transform3d},
 };
@@ -139,7 +138,7 @@ pub fn inspect_spatial_digest(
                         id.as_str(),
                         Transform3d::COMPONENT_ID
                             | Camera3dSource::COMPONENT_ID
-                            | Mesh3dSource::COMPONENT_ID
+                            | Mesh3d::COMPONENT_ID
                             | MultiMesh3d::COMPONENT_ID
                     )
                 })
@@ -273,20 +272,26 @@ fn solid_render_bounds(
     diagnostics: &mut Vec<Diagnostic>,
 ) -> Option<SpatialBoundsHint<[f32; 3]>> {
     let mut bounds = None;
-    if let Some(source) = row.typed::<Mesh3dSource>().ok().flatten() {
+    if let Some(source) = row
+        .typed::<Mesh3d>()
+        .ok()
+        .flatten()
+        .and_then(|mesh| mesh.0.product_ref())
+    {
         match meshes
-            .mesh(source.mesh)
+            .mesh(source)
             .map_err(|error| error.to_string())
             .and_then(|mesh| transformed_bounds(mesh.bounds(), frame.affine))
         {
             Ok(mesh) => include(&mut bounds, mesh.min().to_array(), mesh.max().to_array()),
-            Err(error) => bounds_diagnostic::<Mesh3dSource>(scene, row.id, diagnostics, error),
+            Err(error) => bounds_diagnostic::<Mesh3d>(scene, row.id, diagnostics, error),
         }
     }
     if let Some(multi) = row.typed::<MultiMesh3d>().ok().flatten() {
         let instances = multi.visible_instances();
         let mesh_bounds = multi
-            .mesh_source
+            .mesh
+            .product_ref()
             .filter(|_| instances.iter().any(|instance| instance.bounds.is_none()))
             .and_then(|source| match meshes.mesh(source) {
                 Ok(mesh) => Some(mesh.bounds()),

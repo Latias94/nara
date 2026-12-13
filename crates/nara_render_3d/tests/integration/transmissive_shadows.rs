@@ -6,8 +6,8 @@ use nara_asset::{
         AddressMode, ImageAsset, ImageColorSpace, ImageExtent, ImageFormat, SamplerDescriptor,
     },
     model::{
-        Material3dAsset, Material3dDescriptor, MaterialAlphaMode, MaterialTexture, MeshAsset,
-        MeshAttributes, TextureUvSet, UvTransform2d,
+        AlphaMode, Material3dAsset, Material3dDescriptor, MeshAsset, MeshAttributes,
+        TextureBinding3d, TextureUvSet, UvTransform2d,
     },
 };
 use nara_core::{Color, Mat4, Quat, Vec2, Vec3};
@@ -157,7 +157,7 @@ impl Fixture {
             load: ViewLoadOp::Clear(Color::BLACK),
         };
         world.spawn((
-            Mesh3d(geometry::quad(Vec2::splat(6.0)).unwrap()),
+            Mesh3d::from_mesh(geometry::quad(Vec2::splat(6.0)).unwrap()),
             global(WALL_CENTER, Quat::IDENTITY),
             InheritedVisibility::VISIBLE,
             NotShadowCaster,
@@ -165,7 +165,7 @@ impl Fixture {
         let uv0 = vec![Vec2::Y, Vec2::ONE, Vec2::X, Vec2::ZERO];
         let caster = world
             .spawn((
-                Mesh3d(Arc::new(
+                Mesh3d::from_mesh(Arc::new(
                     MeshAsset::new(
                         vec![
                             (-CASTER_HALF).extend(0.0),
@@ -202,7 +202,7 @@ impl Fixture {
         }
     }
 
-    fn texture(&mut self, id: u8, width: u32, height: u32, texels: &[[u8; 4]]) -> MaterialTexture {
+    fn texture(&mut self, id: u8, width: u32, height: u32, texels: &[[u8; 4]]) -> TextureBinding3d {
         let image = AssetProductRef::from_bytes([id; 32]).unwrap();
         let handle = self
             .world
@@ -219,8 +219,8 @@ impl Fixture {
         self.world
             .get_resource_or_init::<Assets<ImageAsset>>()
             .insert(handle, asset);
-        MaterialTexture {
-            image,
+        TextureBinding3d {
+            texture: image.into(),
             sampler: SamplerDescriptor::NEAREST_CLAMP,
             uv_set: TextureUvSet::Uv0,
             uv_transform: UvTransform2d::IDENTITY,
@@ -229,7 +229,7 @@ impl Fixture {
 
     fn render(&mut self, material: Material3dDescriptor, casts: bool, yaw: f32) -> Vec<[u8; 4]> {
         let mut caster = self.world.entity_mut(self.caster);
-        caster.insert(StandardMaterial(Arc::new(
+        caster.insert(StandardMaterial::from_asset(Arc::new(
             Material3dAsset::new(material).unwrap(),
         )));
         if casts {
@@ -346,9 +346,9 @@ fn shared_local_shadow_coverage_is_independent_of_taa_camera_order() {
             .unwrap(),
         );
     let material = Material3dDescriptor {
-        alpha_mode: MaterialAlphaMode::Mask { cutoff: 0.5 },
-        base_color_texture: Some(MaterialTexture {
-            image: product,
+        alpha_mode: AlphaMode::Mask { cutoff: 0.5 },
+        base_color_texture: Some(TextureBinding3d {
+            texture: (product).into(),
             sampler: SamplerDescriptor::LINEAR_CLAMP,
             uv_set: TextureUvSet::Uv0,
             uv_transform: UvTransform2d::IDENTITY,
@@ -358,7 +358,7 @@ fn shared_local_shadow_coverage_is_independent_of_taa_camera_order() {
     fixture
         .world
         .entity_mut(fixture.caster)
-        .insert(StandardMaterial(Arc::new(
+        .insert(StandardMaterial::from_asset(Arc::new(
             Material3dAsset::new(material).unwrap(),
         )));
     let extent = Extent2d::new(SIDE * 2, SIDE).unwrap();
@@ -465,7 +465,7 @@ fn transmissive_casters_preserve_alpha_holes_and_textured_blockers() {
     };
     let masked = Material3dDescriptor {
         base_color_texture: Some(base),
-        alpha_mode: MaterialAlphaMode::Mask { cutoff: 0.5 },
+        alpha_mode: AlphaMode::Mask { cutoff: 0.5 },
         ..patterned.clone()
     };
     for light in LIGHTS {
@@ -513,8 +513,8 @@ fn shadow_parallax_tracks_the_light_ray_when_the_camera_turns() {
     let coverage = fixture.texture(1, 2, 1, &[[255, 255, 255, 0], [0, 255, 255, 255]]);
     let height = fixture.texture(2, 1, 1, &[[0, 255, 255, 255]]);
     let flat = Material3dDescriptor {
-        alpha_mode: MaterialAlphaMode::Mask { cutoff: 0.5 },
-        base_color_texture: Some(coverage),
+        alpha_mode: AlphaMode::Mask { cutoff: 0.5 },
+        base_color_texture: Some(coverage.clone()),
         ..Default::default()
     };
     let glass = Material3dDescriptor {
@@ -533,7 +533,7 @@ fn shadow_parallax_tracks_the_light_ray_when_the_camera_turns() {
         ] {
             let parallax = Material3dDescriptor {
                 height_scale: 0.4,
-                height_texture: Some(height),
+                height_texture: Some(height.clone()),
                 ..flat.clone()
             };
             for yaw in [0.0, 0.45] {

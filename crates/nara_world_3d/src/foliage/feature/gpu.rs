@@ -59,8 +59,7 @@ pub(super) struct FoliageUniform {
     limits: [f32; 4],
     blade: [f32; 4],
     wind: [f32; 4],
-    world_wind: [f32; 4],
-    wind_tile: [f32; 4],
+    globals: nara_render_data::GlobalShaderParams,
     interactors: [u32; 4],
     phases: [f32; 4],
     colors: [[f32; 4]; 4],
@@ -134,30 +133,14 @@ impl FoliageUniform {
         let rolling = (phase - spatial_phase(direction)).rem_euclid(std::f64::consts::TAU) as f32;
         let gust =
             (phase * 0.61 - spatial_phase(gust_direction)).rem_euclid(std::f64::consts::TAU) as f32;
-        let (world_wind, wind_tile) = if field.use_world_wind {
-            let wind = wind_field.params;
-            let time = f64::from(wind_field.time_seconds);
-            let uv = (view.temporal.world_xz_f64(camera)
-                - wind.direction.as_dvec2() * (f64::from(wind.speed) * time))
-                / f64::from(wind.noise_scale);
-            let phase = (time * f64::from(wind.gust_frequency)).rem_euclid(1.0) as f32
-                * std::f32::consts::TAU;
-            (
-                [
-                    wind.direction.x,
-                    wind.direction.y,
-                    wind.speed,
-                    wind.turbulence,
-                ],
-                [
-                    uv.x.rem_euclid(1.0) as f32,
-                    uv.y.rem_euclid(1.0) as f32,
-                    wind.noise_scale.recip(),
-                    wind.gust_strength * phase.cos(),
-                ],
+        let globals = if field.use_world_wind {
+            nara_render_data::GlobalShaderParams::new(
+                wind_field.params,
+                wind_field.time_seconds,
+                world_camera.to_array(),
             )
         } else {
-            ([0.0; 4], [0.0; 4])
+            Default::default()
         };
         let minimum_height = finite(field.blade_height_min, 0.38).clamp(0.01, 64.0);
 
@@ -255,8 +238,7 @@ impl FoliageUniform {
                 finite(field.wind_strength, 0.30).clamp(0.0, 1.5),
                 frequency,
             ],
-            world_wind,
-            wind_tile,
+            globals,
             interactors: [0; 4],
             phases: [rolling, gust, pixel_x, pixel_y],
             colors: [

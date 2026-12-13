@@ -152,6 +152,7 @@ fn every_builtin_has_a_unique_catalog_entry_and_matching_postcard_default() {
             assert_eq!(ids, BTreeSet::from([
                 $(<$component>::COMPONENT_ID,)+
                 Mesh2dSource::COMPONENT_ID,
+                MultiMesh3d::COMPONENT_ID,
                 SpringCollider3d::COMPONENT_ID,
                 VehicleWheelState3d::COMPONENT_ID,
             ]));
@@ -162,7 +163,6 @@ fn every_builtin_has_a_unique_catalog_entry_and_matching_postcard_default() {
         CanvasGroup2d,
         ClipMask2d,
         MultiMesh2d,
-        MultiMesh3d,
         AreaLight3d,
         LightCookie3d,
         ReflectionCapture3d,
@@ -269,6 +269,34 @@ fn every_builtin_has_a_unique_catalog_entry_and_matching_postcard_default() {
     );
     assert_eq!(ids.len(), 111);
 
+    let scene_schemas = builtin_component_schemas().unwrap();
+    for schema in catalog.components().iter().chain(&scene_schemas) {
+        assert_eq!(schema.version().0, 1, "{}", schema.id());
+    }
+    let scene_schema = |id| {
+        scene_schemas
+            .iter()
+            .find(|schema| schema.id().as_str() == id)
+    };
+    assert!(scene_schema("nara.Mesh3dSource").is_none());
+    assert!(scene_schema("nara.StandardMaterialSource").is_none());
+    let product = AssetProductRef::primary(MESH.parse().unwrap());
+    check_postcard(
+        scene_schema(Mesh3d::COMPONENT_ID).unwrap(),
+        Mesh3d::product(product),
+    );
+    check_postcard(
+        scene_schema(StandardMaterial::COMPONENT_ID).unwrap(),
+        StandardMaterial::product(product),
+    );
+    assert!(StandardMaterial::default().encode_postcard().is_err());
+
+    let multi = check_schema::<MultiMesh3d>(&catalog, runtime);
+    assert!(multi.authoring_initial_value().is_none());
+    let mut native = MultiMesh3d::new(product, Default::default());
+    native.material = Some(product.into());
+    check_postcard(&multi, native);
+
     let collider = check_schema::<SpringCollider3d>(&catalog, runtime);
     assert!(collider.authoring_initial_value().is_none());
     check_postcard(
@@ -287,7 +315,7 @@ fn every_builtin_has_a_unique_catalog_entry_and_matching_postcard_default() {
             mesh: AssetProductRef::primary(MESH.parse().unwrap()),
             texture: None,
             tint: Color::WHITE,
-            alpha_mode: AlphaMode2d::default(),
+            alpha_mode: AlphaMode::default(),
             z_order: 0.0,
         },
     );
@@ -901,7 +929,12 @@ fn cooked_lod_loads_unbounded_band_without_replacing_the_authored_draw() {
         .remove::<LodGroup3d>();
     app.update_with_delta(Duration::ZERO).unwrap();
     assert!(Arc::ptr_eq(
-        &app.world().get::<Mesh3d>(root).unwrap().0,
+        app.world()
+            .get::<Mesh3d>(root)
+            .unwrap()
+            .0
+            .inline_asset()
+            .unwrap(),
         &original
     ));
     assert!(app.world().get::<LodState>(root).is_none());
@@ -914,7 +947,7 @@ fn cooked_lod_fixture() -> (App, Entity, Arc<MeshAsset>) {
     let group = LodGroup3d {
         levels: vec![LodLevel3d {
             max_distance: None,
-            mesh: AssetProductRef::primary(mesh_id),
+            mesh: AssetProductRef::primary(mesh_id).into(),
             material: None,
         }],
         hysteresis: 0.5,
@@ -969,7 +1002,9 @@ fn cooked_lod_fixture() -> (App, Entity, Arc<MeshAsset>) {
     assert!(app.world().get::<LodState>(root).is_some());
     let original = Arc::new(mesh(1.0));
     let world = app.world_mut().unwrap();
-    world.entity_mut(root).insert(Mesh3d(Arc::clone(&original)));
+    world
+        .entity_mut(root)
+        .insert(Mesh3d::from_mesh(Arc::clone(&original)));
     world.spawn((
         Camera3d::default(),
         Transform3d::from_translation(Vec3::X * 10_000.0),
@@ -978,7 +1013,12 @@ fn cooked_lod_fixture() -> (App, Entity, Arc<MeshAsset>) {
     loop {
         app.update_with_delta(Duration::ZERO).unwrap();
         assert!(Arc::ptr_eq(
-            &app.world().get::<Mesh3d>(root).unwrap().0,
+            app.world()
+                .get::<Mesh3d>(root)
+                .unwrap()
+                .0
+                .inline_asset()
+                .unwrap(),
             &original
         ));
         if let Some(resident) = app.world().get::<LodState>(root).unwrap().resident_mesh(0) {
@@ -1076,7 +1116,12 @@ fn cooked_unbounded_lod_draws_the_cooked_mesh_in_a_far_view() {
         entity
     );
     assert!(Arc::ptr_eq(
-        &world.get::<Mesh3d>(entity).unwrap().0,
+        world
+            .get::<Mesh3d>(entity)
+            .unwrap()
+            .0
+            .inline_asset()
+            .unwrap(),
         &authored
     ));
     renderer.check_errors().unwrap();
@@ -1109,7 +1154,7 @@ fn presented_lod_drives_native_world_ui_depth_clicks_and_rtt_picks() {
     use nara::{
         asset::{
             Assets, allocate_anonymous_handle,
-            model::{Material3dAsset, Material3dDescriptor, MaterialAlphaMode},
+            model::{AlphaMode, Material3dAsset, Material3dDescriptor},
         },
         ecs::bevy_ecs::{message::Messages, system::SystemState},
         gameplay3d::picking::RayPickQuery3d,
@@ -1174,27 +1219,25 @@ template Panel {
         .get_resource_or_init::<Assets<MeshAsset>>()
         .insert(mesh, (*cube).clone());
     let override_material = |alpha_mode| {
-        StandardMaterial(Arc::new(
-            Material3dAsset::new(Material3dDescriptor {
-                base_color: Color::WHITE.with_alpha(0.5),
-                alpha_mode,
-                ..Default::default()
-            })
-            .unwrap(),
-        ))
+        Material3dAsset::new(Material3dDescriptor {
+            base_color: Color::WHITE.with_alpha(0.5),
+            alpha_mode,
+            ..Default::default()
+        })
+        .unwrap()
     };
     world
-        .get_resource_or_init::<Assets<StandardMaterial>>()
-        .insert(material, override_material(MaterialAlphaMode::Opaque));
+        .get_resource_or_init::<Assets<Material3dAsset>>()
+        .insert(material, override_material(AlphaMode::Opaque));
     let model = world
         .spawn((
-            Mesh3d(Arc::clone(&cube)),
+            Mesh3d::from_mesh(Arc::clone(&cube)),
             Pickable3d::Triangles,
             Transform3d::IDENTITY,
             LodGroup3dHandles(vec![LodLevel3dHandles {
                 max_distance: 5.0,
-                mesh,
-                material: Some(material),
+                mesh: mesh.into(),
+                material: Some(material.into()),
             }]),
         ))
         .id();
@@ -1271,9 +1314,10 @@ template Panel {
                 world.entity_mut(model).remove::<Mesh3d>();
             }
             2 => {
-                world
-                    .resource_mut::<Assets<StandardMaterial>>()
-                    .insert(material, override_material(MaterialAlphaMode::Blend));
+                world.resource_mut::<Assets<Material3dAsset>>().insert(
+                    material,
+                    override_material(AlphaMode::Blend(nara::asset::BlendMode::Premultiplied)),
+                );
             }
             _ => {}
         }
@@ -1814,7 +1858,7 @@ fn component_validators_apply_to_set_field_batched_animation_and_invalid_geometr
     let initial_lod = LodGroup3d {
         levels: vec![LodLevel3d {
             max_distance: Some(10.0),
-            mesh: AssetProductRef::primary(MESH.parse().unwrap()),
+            mesh: AssetProductRef::primary(MESH.parse().unwrap()).into(),
             material: None,
         }],
         hysteresis: 0.0,

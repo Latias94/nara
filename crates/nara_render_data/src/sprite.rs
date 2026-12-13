@@ -1,20 +1,6 @@
 use nara_core::Vec2;
 use nara_reflect::SchemaValue;
 
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, SchemaValue)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-#[cfg_attr(feature = "serde", serde(rename_all = "snake_case"))]
-pub enum AlphaMode2d {
-    #[schema(discriminant = 0)]
-    Opaque,
-    #[default]
-    #[schema(discriminant = 1)]
-    Blend,
-    /// Adds source RGB weighted by its alpha. Target alpha uses source-over coverage.
-    #[schema(discriminant = 2)]
-    Additive,
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, SchemaValue)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct TextureRegion {
@@ -74,7 +60,19 @@ pub struct SpriteAnchor {
 }
 
 impl SpriteAnchor {
-    pub const CENTER: Self = Self {
-        normalized: Vec2::ZERO,
-    };
+    pub const TOP_LEFT: Self = Self::new(-0.5, 0.5);
+    pub const TOP_CENTER: Self = Self::new(0.0, 0.5);
+    pub const TOP_RIGHT: Self = Self::new(0.5, 0.5);
+    pub const CENTER_LEFT: Self = Self::new(-0.5, 0.0);
+    pub const CENTER: Self = Self::new(0.0, 0.0);
+    pub const CENTER_RIGHT: Self = Self::new(0.5, 0.0);
+    pub const BOTTOM_LEFT: Self = Self::new(-0.5, -0.5);
+    pub const BOTTOM_CENTER: Self = Self::new(0.0, -0.5);
+    pub const BOTTOM_RIGHT: Self = Self::new(0.5, -0.5);
+
+    const fn new(x: f32, y: f32) -> Self {
+        Self {
+            normalized: Vec2::new(x, y),
+        }
+    }
 }

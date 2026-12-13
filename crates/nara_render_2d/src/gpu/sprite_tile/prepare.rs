@@ -185,7 +185,7 @@ impl SpriteTilePass {
             uniform_bytes,
             &mut geometry,
             views,
-            packet.captured_time(),
+            (packet.captured_time(), self.globals),
             native.tile_projection,
             alignment,
         )?;
@@ -458,7 +458,7 @@ impl NativeScene {
             let pipelines =
                 self.pipelines
                     .stock(ctx.device, &self.textures.layout, key, self.frame)?;
-            let texture = self.textures.bind(
+            let texture = self.textures.bind_texture(
                 ctx,
                 batch.image.as_ref(),
                 batch.material.sampler,
@@ -495,7 +495,10 @@ pub(super) fn pack_uniforms(
     bytes: &mut Vec<u8>,
     geometry: &mut FrameGeometry<'_>,
     views: &[ExtractedView],
-    time: Option<CapturedRenderTime>,
+    (time, globals): (
+        Option<CapturedRenderTime>,
+        nara_render_data::GlobalShaderParams,
+    ),
     tile_projection: Projection,
     alignment: u32,
 ) -> Result<(), WgpuRenderError> {
@@ -517,9 +520,15 @@ pub(super) fn pack_uniforms(
                     let key = translation.to_array().map(f32::to_bits);
                     let offset = match shifted_views.entry(key) {
                         std::collections::hash_map::Entry::Occupied(entry) => *entry.get(),
-                        std::collections::hash_map::Entry::Vacant(entry) => *entry.insert(
-                            append_view_uniform(bytes, alignment, view, time, translation)?,
-                        ),
+                        std::collections::hash_map::Entry::Vacant(entry) => {
+                            *entry.insert(append_view_uniform(
+                                bytes,
+                                alignment,
+                                view,
+                                (time, globals),
+                                translation,
+                            )?)
+                        }
                     };
                     draw.shifted_view_offset = Some(offset);
                 } else if geometry.uniform_offset.is_none() {
@@ -527,7 +536,7 @@ pub(super) fn pack_uniforms(
                         bytes,
                         alignment,
                         view,
-                        time,
+                        (time, globals),
                         Vec2::ZERO,
                     )?);
                 }
@@ -552,12 +561,16 @@ fn append_view_uniform(
     bytes: &mut Vec<u8>,
     alignment: usize,
     view: &ExtractedView,
-    time: Option<CapturedRenderTime>,
+    (time, globals): (
+        Option<CapturedRenderTime>,
+        nara_render_data::GlobalShaderParams,
+    ),
     world_translation: Vec2,
 ) -> Result<u64, WgpuRenderError> {
     let mut uniform = WgpuViewUniform::capture(view, time).ok_or(
         WgpuRenderError::InvalidTarget("a scene batch requires a 2D view"),
     )?;
+    uniform.globals = globals;
     if world_translation != Vec2::ZERO
         && let Some(mapping) = view.mapping_2d()
     {

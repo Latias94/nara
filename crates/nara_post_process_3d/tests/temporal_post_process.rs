@@ -4,7 +4,7 @@ use nara_app::{App, FixedTime};
 use nara_asset::{
     AssetPlugin, AssetProductRef, AssetServer, Assets,
     image::{ImageAsset, ImageColorSpace, ImageExtent, ImageFormat, SamplerDescriptor},
-    model::{Material3dAsset, Material3dDescriptor, MaterialTexture, TextureUvSet, UvTransform2d},
+    model::{Material3dAsset, Material3dDescriptor, TextureBinding3d, TextureUvSet, UvTransform2d},
 };
 use nara_core::{Color, Quat, Vec2, Vec3};
 use nara_ecs::World;
@@ -82,7 +82,7 @@ fn cuboid(
     material: StandardMaterial,
 ) -> (Mesh3d, Transform3d, StandardMaterial) {
     (
-        Mesh3d(geometry::cuboid(size).unwrap()),
+        Mesh3d::from_mesh(geometry::cuboid(size).unwrap()),
         Transform3d::from_translation(translation),
         material,
     )
@@ -390,11 +390,11 @@ fn taa_bias_selects_a_finer_pbr_mip_only_on_the_active_view() {
         .unwrap(),
     );
     world.spawn((
-        Mesh3d(geometry::quad(Vec2::splat(2.0)).unwrap()),
+        Mesh3d::from_mesh(geometry::quad(Vec2::splat(2.0)).unwrap()),
         Transform3d::from_xyz(0.0, 0.0, -3.0),
         StandardMaterial::matte(Color::WHITE, 0.5)
-            .with_base_color_texture(MaterialTexture {
-                image: product,
+            .with_base_color_texture(TextureBinding3d {
+                texture: (product).into(),
                 sampler: SamplerDescriptor::LINEAR_CLAMP,
                 uv_set: TextureUvSet::Uv0,
                 uv_transform: UvTransform2d::IDENTITY,
@@ -876,7 +876,7 @@ fn bloom_reprojects_velocity_and_discards_history_for_both_camera_resets() {
     let material = |value| StandardMaterial::unlit(Color::rgb(value, value * 0.5, 0.05));
     let edge = world
         .spawn((
-            Mesh3d(geometry::quad(Vec2::new(2.27, 0.14)).unwrap()),
+            Mesh3d::from_mesh(geometry::quad(Vec2::new(2.27, 0.14)).unwrap()),
             Transform3d {
                 translation: Vec3::new(0.0, 0.0, -3.0),
                 rotation: Quat::from_rotation_z(0.32),
@@ -962,7 +962,7 @@ fn motion_blur_tracks_the_cube_and_preserves_the_floor() {
         ))
         .id();
     world.spawn((
-        Mesh3d(geometry::plane(Vec2::new(12.0, 12.0)).unwrap()),
+        Mesh3d::from_mesh(geometry::plane(Vec2::new(12.0, 12.0)).unwrap()),
         Transform3d::from_translation(Vec3::new(0.0, -1.15, -5.0)),
         StandardMaterial::unlit(Color::rgb(0.03, 0.08, 0.17)),
     ));
@@ -1113,16 +1113,13 @@ fn depth_of_field_separates_near_focus_and_far_layers() {
 }
 
 fn ssr_camera_pose() -> Transform3d {
-    Transform3d::looking_at(
-        Vec3::new(0.0, 2.6, 1.0),
-        Vec3::new(0.0, 0.58, -4.3),
-        Vec3::Y,
-    )
-    .unwrap()
+    Transform3d::from_translation(Vec3::new(0.0, 2.6, 1.0))
+        .try_looking_at(Vec3::new(0.0, 0.58, -4.3), Vec3::Y)
+        .unwrap()
 }
 
 fn floor_mesh() -> Mesh3d {
-    Mesh3d(geometry::plane(Vec2::new(12.0, 14.0)).unwrap())
+    Mesh3d::from_mesh(geometry::plane(Vec2::new(12.0, 14.0)).unwrap())
 }
 
 fn glossy() -> StandardMaterial {
@@ -1373,8 +1370,8 @@ fn ssr_uses_the_metal_tint_and_normal_map() {
         .unwrap(),
     );
     let bumped = metal
-        .with_normal_map(MaterialTexture {
-            image,
+        .with_normal_map(TextureBinding3d {
+            texture: image.into(),
             sampler: SamplerDescriptor::NEAREST_CLAMP,
             uv_set: TextureUvSet::Uv0,
             uv_transform: UvTransform2d::IDENTITY,
@@ -1445,7 +1442,7 @@ fn ssr_uses_the_anisotropic_reflection_axes() {
             change(&mut runner, |world| {
                 world
                     .entity_mut(floor)
-                    .insert(StandardMaterial(std::sync::Arc::new(
+                    .insert(StandardMaterial::from_asset(std::sync::Arc::new(
                         Material3dAsset::new(Material3dDescriptor {
                             base_color: Color::WHITE,
                             metallic: 1.0,

@@ -130,7 +130,7 @@ fn stl_default_preserves_object_and_facet_colors() {
             material.descriptor(),
             &Material3dDescriptor {
                 base_color,
-                alpha_mode: MaterialAlphaMode::Blend,
+                alpha_mode: nara_asset::AlphaMode::Blend(nara_asset::BlendMode::Premultiplied),
                 use_vertex_colors: facet_colors,
                 ..Default::default()
             }
@@ -280,23 +280,26 @@ fn gltf_bakes_by_texture_use_and_preserves_the_five_slots() {
     let d = material.descriptor();
     assert_eq!(d.base_color, Color::rgba(0.25, 0.5, 0.75, 0.5));
     assert_eq!((d.metallic, d.roughness), (0.75, 0.25));
-    assert_eq!(d.emissive, Vec3::new(0.5, 1.0, 2.0));
+    assert_eq!(d.emissive, nara_core::LinearRgb::new(0.5, 1.0, 2.0));
     assert_eq!((d.normal_scale, d.occlusion_strength), (0.5, 0.25));
-    assert_eq!(d.alpha_mode, MaterialAlphaMode::Mask { cutoff: 0.375 });
+    assert_eq!(d.alpha_mode, nara_asset::AlphaMode::Mask { cutoff: 0.375 });
     assert!(d.double_sided);
 
-    let base = d.base_color_texture.unwrap();
-    let mr = d.metallic_roughness_texture.unwrap();
-    let normal = d.normal_texture.unwrap();
-    let emissive = d.emissive_texture.unwrap();
-    assert_ne!(base.image, emissive.image);
+    let base = d.base_color_texture.as_ref().unwrap();
+    let mr = d.metallic_roughness_texture.as_ref().unwrap();
+    let normal = d.normal_texture.as_ref().unwrap();
+    let emissive = d.emissive_texture.as_ref().unwrap();
+    assert_ne!(
+        base.texture.product_ref().unwrap(),
+        emissive.texture.product_ref().unwrap()
+    );
     assert_eq!(
-        base.image,
+        base.texture.product_ref().unwrap(),
         ctx.named_subproduct("image:srgb-mask-192:uri:shared.png")
             .unwrap()
     );
     assert_eq!(
-        emissive.image,
+        emissive.texture.product_ref().unwrap(),
         ctx.named_subproduct("image:srgb:uri:shared.png").unwrap()
     );
     assert_eq!(base.uv_set, TextureUvSet::Uv0);
@@ -316,12 +319,33 @@ fn gltf_bakes_by_texture_use_and_preserves_the_five_slots() {
     );
     assert_eq!(product(selected).dependencies.len(), 5);
     for (image_ref, color, format) in [
-        (base.image, ImageColorSpace::Srgb, ImageFormat::Rgba8),
-        (emissive.image, ImageColorSpace::Srgb, ImageFormat::Bc7),
-        (mr.image, ImageColorSpace::Linear, ImageFormat::Bc7),
-        (normal.image, ImageColorSpace::Linear, ImageFormat::Bc5),
         (
-            d.occlusion_texture.unwrap().image,
+            base.texture.product_ref().unwrap(),
+            ImageColorSpace::Srgb,
+            ImageFormat::Rgba8,
+        ),
+        (
+            emissive.texture.product_ref().unwrap(),
+            ImageColorSpace::Srgb,
+            ImageFormat::Bc7,
+        ),
+        (
+            mr.texture.product_ref().unwrap(),
+            ImageColorSpace::Linear,
+            ImageFormat::Bc7,
+        ),
+        (
+            normal.texture.product_ref().unwrap(),
+            ImageColorSpace::Linear,
+            ImageFormat::Bc5,
+        ),
+        (
+            d.occlusion_texture
+                .as_ref()
+                .unwrap()
+                .texture
+                .product_ref()
+                .unwrap(),
             ImageColorSpace::Linear,
             ImageFormat::Bc4,
         ),
@@ -452,7 +476,14 @@ fn gltf_unnamed_external_uri_image_survives_decoy_prepend_and_rejects_duplicate_
             .unwrap()
             .bytes;
         let material = Material3dAsset::from_cooked(material_bytes).unwrap();
-        material.descriptor().base_color_texture.unwrap().image
+        material
+            .descriptor()
+            .base_color_texture
+            .as_ref()
+            .unwrap()
+            .texture
+            .product_ref()
+            .unwrap()
     };
 
     let original = encode_gltf(r#"{"uri": "albedo.png"}"#, r#"{"source": 0}"#, 0);
@@ -511,6 +542,7 @@ fn gltf_cooks_authored_texture_rotation_in_top_left_uv_space() {
     let transform = material
         .descriptor()
         .base_color_texture
+        .as_ref()
         .unwrap()
         .uv_transform;
     assert_eq!(
@@ -557,7 +589,7 @@ fn emissive_components_can_round_to_zero_but_cannot_overflow() {
     let tiny = f32::from_bits(1);
     assert_eq!(
         emissive(material, tiny).unwrap(),
-        Vec3::new(0.0, tiny, 2.0 * tiny)
+        nara_core::LinearRgb::new(0.0, tiny, 2.0 * tiny)
     );
     assert_eq!(
         emissive(material, f32::MAX),
@@ -593,13 +625,16 @@ fn obj_uses_rough_diffuse_and_the_mtl_qualified_image() {
     let d = material.descriptor();
     assert_eq!(d.base_color, Color::rgba(0.25, 0.5, 0.75, 0.5));
     assert_eq!((d.metallic, d.roughness), (0.0, 1.0));
-    assert_eq!(d.emissive, Vec3::new(0.25, 0.0, 0.0));
-    assert_eq!(d.alpha_mode, MaterialAlphaMode::Blend);
-    let texture = d.base_color_texture.unwrap();
+    assert_eq!(d.emissive, nara_core::LinearRgb::new(0.25, 0.0, 0.0));
+    assert_eq!(
+        d.alpha_mode,
+        nara_asset::AlphaMode::Blend(nara_asset::BlendMode::Premultiplied)
+    );
+    let texture = d.base_color_texture.as_ref().unwrap();
     assert_eq!(texture.sampler.address_mode_u, AddressMode::Repeat);
     let image = products
         .iter()
-        .find(|product| product.reference == texture.image)
+        .find(|product| product.reference == texture.texture.product_ref().unwrap())
         .unwrap();
     let image = ImageAsset::from_cooked(&image.bytes).unwrap();
     assert_eq!(image.color_space(), ImageColorSpace::Srgb);

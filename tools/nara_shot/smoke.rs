@@ -12,8 +12,7 @@ use nara::{
         cooked::{NpakCompression, NpakInput, encode_npak},
         image::{ImageAsset, ImageColorSpace, ImageExtent, ImageFormat},
         model::{
-            Material3dAsset, Material3dDescriptor, MaterialAlphaMode, ModelAsset, ModelNode,
-            ModelPrimitive,
+            AlphaMode, Material3dAsset, Material3dDescriptor, ModelAsset, ModelNode, ModelPrimitive,
         },
     },
     core::{Affine3A, AssetId, Color, Quat, Vec2, Vec3},
@@ -26,8 +25,7 @@ use nara::{
         SceneError,
         authoring::{SceneDocument, SceneEntity},
         components::{
-            Camera3dSource, Mesh3dSource, Projection3dSource, ReflectionProbe3dSource,
-            StandardMaterialSource,
+            Camera3dSource, Mesh3d, Projection3dSource, ReflectionProbe3dSource, StandardMaterial,
         },
         cook::cook_flattened_scene,
         spatial::Transform3d,
@@ -164,7 +162,7 @@ fn captures_authored_lightmaps_on_meshes_and_model_ancestors() {
         }}),
         (id: "{FIRST_QUAD}", name: "Direct", components: {{
             "nara.Transform3d": (translation: (-1.0, 0.0, 0.0)),
-            "nara.Mesh3dSource": (mesh: "{MESH_ID}"),
+            "nara.Mesh3d": "{MESH_ID}",
             "nara.Lightmap3dSource": (atlas: "{ATLAS}", uv_set: {{ "Uv0": () }}),
         }}),
         (id: "{SECOND_QUAD}", name: "Inherited", components: {{
@@ -249,7 +247,7 @@ fn write_archive(path: &Path) {
         .encode_cooked()
         .unwrap();
     let mask = Material3dAsset::new(Material3dDescriptor {
-        alpha_mode: MaterialAlphaMode::Mask { cutoff: 0.5 },
+        alpha_mode: AlphaMode::Mask { cutoff: 0.5 },
         ..Default::default()
     })
     .unwrap()
@@ -266,8 +264,12 @@ fn write_archive(path: &Path) {
             ..Default::default()
         })
         .unwrap();
-        row.set(&Transform3d::looking_at(eye, Vec3::ZERO, Vec3::Y).unwrap())
-            .unwrap();
+        row.set(
+            &Transform3d::from_translation(eye)
+                .try_looking_at(Vec3::ZERO, Vec3::Y)
+                .unwrap(),
+        )
+        .unwrap();
         if id == DETAIL_CAMERA {
             row.set(&RenderLayers::DEFAULT.with(1)).unwrap();
         }
@@ -282,16 +284,14 @@ fn write_archive(path: &Path) {
         let mut row = SceneEntity::new(id.parse().unwrap(), "Quad");
         row.set(&Transform3d::from_translation(translation))
             .unwrap();
-        row.set(&Mesh3dSource {
-            mesh: AssetProductRef::primary(mesh_id),
-        })
-        .unwrap();
+        row.set(&Mesh3d::product(AssetProductRef::primary(mesh_id)))
+            .unwrap();
         if id == DETAIL_QUAD {
             row.set(&RenderLayers::layer(1)).unwrap();
         } else if id == MASKED_QUAD {
-            row.set(&StandardMaterialSource {
-                material: AssetProductRef::primary(MASKED_MATERIAL.parse().unwrap()),
-            })
+            row.set(&StandardMaterial::product(AssetProductRef::primary(
+                MASKED_MATERIAL.parse().unwrap(),
+            )))
             .unwrap();
         }
         scene.entities.push(row);
@@ -586,14 +586,10 @@ fn missing_material_probe_preserves_taa_and_dynamic_reflection_lods() {
     let mut mirror = SceneEntity::new(FIRST_QUAD.parse().unwrap(), "Chrome receiver");
     mirror.set(&Transform3d::default()).unwrap();
     mirror
-        .set(&Mesh3dSource {
-            mesh: AssetProductRef::primary(mesh),
-        })
+        .set(&Mesh3d::product(AssetProductRef::primary(mesh)))
         .unwrap();
     mirror
-        .set(&StandardMaterialSource {
-            material: AssetProductRef::primary(chrome),
-        })
+        .set(&StandardMaterial::product(AssetProductRef::primary(chrome)))
         .unwrap();
 
     let capture_layers = RenderLayers::layer(5);
@@ -606,8 +602,8 @@ fn missing_material_probe_preserves_taa_and_dynamic_reflection_lods() {
         .set(&LodGroup3d {
             levels: vec![LodLevel3d {
                 max_distance: Some(3.25),
-                mesh: AssetProductRef::primary(emitter_mesh),
-                material: Some(AssetProductRef::primary(emissive)),
+                mesh: AssetProductRef::primary(emitter_mesh).into(),
+                material: Some(AssetProductRef::primary(emissive).into()),
             }],
             ..Default::default()
         })
@@ -657,7 +653,7 @@ fn missing_material_probe_preserves_taa_and_dynamic_reflection_lods() {
     .unwrap();
     let emitter_material = Material3dAsset::new(Material3dDescriptor {
         base_color: Color::BLACK,
-        emissive: 4.0 * Vec3::X,
+        emissive: nara::core::LinearRgb::new(4.0, 0.0, 0.0),
         ..Default::default()
     })
     .unwrap()
@@ -787,9 +783,7 @@ fn entity_id_matches_sloped_scene_depth_through_a_halton_cycle() {
         .set(&Transform3d::default().with_rotation(Quat::from_rotation_y(0.7)))
         .unwrap();
     plane
-        .set(&Mesh3dSource {
-            mesh: AssetProductRef::primary(mesh_id),
-        })
+        .set(&Mesh3d::product(AssetProductRef::primary(mesh_id)))
         .unwrap();
     scene.entities.push(plane);
     let (folder, _cleanup) = smoke_output("nara-jittered-entity-id-");

@@ -194,13 +194,6 @@ impl MultiMeshBuffers {
                 "2D mesh instance buffer exceeds device limits",
             ));
         }
-        self.staging.clear();
-        self.staging
-            .try_reserve(count as usize)
-            .map_err(|_| WgpuRenderError::Capacity("2D mesh instance staging"))?;
-        self.staging
-            .extend(instances.as_slice().iter().map(Instance::from));
-        let bytes = bytemuck::cast_slice(&self.staging);
         // A submitted draw can outlive CPU extraction. Recycle this owner's previous
         // buffer only after every CPU copy of that revision is gone and this submission
         // has no reference to it. Other owners can render the same resident revision.
@@ -213,21 +206,40 @@ impl MultiMeshBuffers {
                     resident.last_used != frame && resident.revision.strong_count() == 0
                 })
             })
-            .and_then(|previous| self.revisions.remove(&previous));
-        let buffer = if let Some(resident) = previous
-            && resident.buffer.size() >= bytes.len() as u64
+            .and_then(|previous| {
+                self.revisions
+                    .remove(&previous)
+                    .map(|resident| (previous, resident))
+            });
+        let (buffer, range) = if let Some((previous, resident)) = previous
+            && resident.buffer.size() >= count * stride
         {
-            resident.buffer
+            (resident.buffer, instances.dirty_range_since(previous))
         } else {
-            ctx.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("nara_multi_mesh_2d_instances"),
-                size: count.next_power_of_two().min(limit) * stride,
-                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            })
+            (
+                ctx.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("nara_multi_mesh_2d_instances"),
+                    size: count.next_power_of_two().min(limit) * stride,
+                    usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                }),
+                0..count as usize,
+            )
         };
-        ctx.write_buffer(&buffer, 0, bytes);
-        ctx.record_draw_data_upload(bytes.len(), count as usize);
+        self.staging.clear();
+        self.staging
+            .try_reserve(range.len())
+            .map_err(|_| WgpuRenderError::Capacity("2D mesh instance staging"))?;
+        self.staging.extend(
+            instances.as_slice()[range.clone()]
+                .iter()
+                .map(Instance::from),
+        );
+        let bytes = bytemuck::cast_slice(&self.staging);
+        if !range.is_empty() {
+            ctx.write_buffer(&buffer, range.start as u64 * stride, bytes);
+            ctx.record_draw_data_upload(bytes.len(), range.len());
+        }
         self.owners.insert(owner, (revision, frame));
         self.revisions.insert(
             revision,
@@ -265,7 +277,7 @@ impl NativeScene {
         let DrawPipelines { color, coverage } =
             self.pipelines
                 .stock(ctx.device, &self.textures.layout, key, self.frame)?;
-        let texture = self.textures.bind(
+        let texture = self.textures.bind_texture(
             ctx,
             mesh.texture.as_ref(),
             SamplerDescriptor::LINEAR_CLAMP,
@@ -298,7 +310,7 @@ impl NativeScene {
             unlit: mesh.unlit || key.normal_mapped,
             projection: Projection::MultiMesh,
             geometry: super::DrawGeometry::Quads(buffer),
-            instances: 0..mesh.mesh.instances.as_slice().len() as u32,
+            instances: 0..mesh.mesh.visible_instances().len() as u32,
             texture,
             material: None,
             normal_map,

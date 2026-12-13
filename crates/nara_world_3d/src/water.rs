@@ -482,8 +482,8 @@ impl RenderFeature3d for WaterFeature3d {
                     0.0,
                     0.0,
                 ],
-                sky_horizon: view.lighting.sky_horizon.extend(0.0).to_array(),
-                sky_zenith: view.lighting.sky_zenith.extend(0.0).to_array(),
+                sky_horizon: view.lighting.sky_horizon.to_vec3().extend(0.0).to_array(),
+                sky_zenith: view.lighting.sky_zenith.to_vec3().extend(0.0).to_array(),
                 cloud_shadow_bounds,
                 cloud_shadow_direction,
             };

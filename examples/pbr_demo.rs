@@ -180,7 +180,7 @@ fn setup_scene(
     ));
     let cube = world.spawn((
         Name::new(model.name.clone()),
-        Mesh3d(Arc::clone(&model.mesh)),
+        Mesh3d::from_mesh(Arc::clone(&model.mesh)),
         model.material.clone(),
         Material3d::from_wgsl("fn lighting_custom(input: LightingCustomInput) -> vec3f { return input.shaded_color * vec3f(0.95, 1.1, 1.0); }")?,
         Transform3d::default(),
@@ -190,7 +190,7 @@ fn setup_scene(
         .entity_mut(cube)
         .insert(MeshSkin3d::new(Arc::clone(&model.skeleton), vec![joint])?);
     world.spawn((
-        Mesh3d(geometry::plane(Vec2::splat(8.0))?),
+        Mesh3d::from_mesh(geometry::plane(Vec2::splat(8.0))?),
         StandardMaterial::matte(Color::rgb(0.36, 0.37, 0.34), 0.7),
         Transform3d::from_translation(-0.65 * Vec3::Y),
     ));

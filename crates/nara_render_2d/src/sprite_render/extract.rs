@@ -6,7 +6,7 @@ use crate::particles::{ParticleEmitter2d, ParticleEmitterState2d};
 use crate::sprite::{NineSlice, Sprite, SpriteMaterial, SpriteScaleMode, sanitize_normal_scale};
 use crate::tilemap::{TileSet, Tilemap};
 use crate::trail::{Trail2d, Trail2dState};
-use nara_asset::{AssetStates, Assets, Handle};
+use nara_asset::{AssetServer, AssetStates, Assets, Handle, TextureRef};
 use nara_core::Vec2;
 use nara_ecs::{
     Entity, Has, Or, Query, Res, ResMut, Resource, SystemParam, With,
@@ -24,8 +24,8 @@ use nara_scene::spatial::{ChildOf, Children, GlobalTransform2d, InheritedVisibil
 
 use super::tile_chunks::{ExtractedTilemap, TileChunkCache};
 use crate::sprite_render::{
-    ExtractedSprite, ExtractedSpriteKind, ExtractedSprites, PreparedMaterial2d, SpriteInstance,
-    SpriteRenderStats, TextureUvRect,
+    ExtractedSprite, ExtractedSpriteKind, ExtractedSprites, PreparedMaterial2d, PreparedTexture2d,
+    SpriteInstance, SpriteRenderStats, TextureUvRect,
 };
 
 #[derive(Debug, Default, Resource)]
@@ -81,8 +81,43 @@ type SourceHierarchy<'w, 's> = Query<
     Allow<Disabled>,
 >;
 
+pub(super) fn request_textures(
+    world: &mut nara_ecs::World,
+    mut pending: nara_ecs::Local<std::collections::BTreeSet<nara_asset::AssetProductRef>>,
+) {
+    pending.clear();
+    let mut note = |texture: &TextureRef| {
+        pending.extend(texture.product_ref());
+    };
+    for sprite in world.query::<&Sprite>().iter(world) {
+        sprite.material.texture.iter().for_each(&mut note);
+    }
+    for binding in world.query::<&Material2dBinding>().iter(world) {
+        binding.textures().values().for_each(&mut note);
+    }
+    let mut tilemaps = world.query::<&Tilemap>();
+    let tilesets = world.get_resource::<Assets<TileSet>>();
+    for map in tilemaps.iter(world) {
+        let tileset = map
+            .tileset
+            .and_then(|handle| tilesets?.get(handle))
+            .or_else(|| map.authored_tileset());
+        tileset
+            .and_then(|tileset| tileset.material().texture.as_ref())
+            .into_iter()
+            .for_each(&mut note);
+    }
+    for &product in pending.iter() {
+        let _ = nara_asset::AssetResolver::<ImageAsset>::request(
+            world,
+            &nara_asset::AssetSlot::product(product),
+        );
+    }
+}
+
 #[derive(SystemParam)]
 pub(crate) struct SpriteAssets<'w> {
+    server: Option<Res<'w, AssetServer>>,
     tilesets: Option<Res<'w, Assets<TileSet>>>,
     states: Option<Res<'w, AssetStates>>,
     images: Option<Res<'w, Assets<ImageAsset>>>,
@@ -200,7 +235,9 @@ pub(crate) fn extract_sprites(
         let mut material = None;
         if let Some(binding) = binding.filter(|_| sprite.is_some() || tilemap.is_some()) {
             let Ok(captured) = capture_material(binding.clone(), |handle| {
-                scratch.sprites.pin_image(handle, capture_image).cloned()
+                scratch
+                    .sprites
+                    .pin_texture(handle, assets.server.as_deref(), capture_image)
             }) else {
                 scratch.stats.unprepared_textures =
                     scratch.stats.unprepared_textures.saturating_add(1);
@@ -216,11 +253,11 @@ pub(crate) fn extract_sprites(
             if let Some(handle) = extracted.normal_map {
                 scratch.sprites.pin_image(handle, capture_image);
             }
-            let extent = sprite.material.image.and_then(|handle| {
+            let extent = sprite.material.texture.as_ref().and_then(|texture| {
                 scratch
                     .sprites
-                    .pin_image(handle, capture_image)
-                    .map(|image| image.resource().extent())
+                    .pin_texture(texture, assets.server.as_deref(), capture_image)?
+                    .extent()
             });
             if let SpriteScaleMode::Sliced(borders) = sprite.scale_mode
                 && let Some(extent) = extent
@@ -258,11 +295,15 @@ pub(crate) fn extract_sprites(
         let chunks = scratch
             .tile_chunks
             .capture(entity, tilemap, global.affine(), tileset);
-        let value = tileset.map_or_else(SpriteMaterial::default, TileSet::material);
+        let value = tileset.map_or_else(SpriteMaterial::default, |tileset| {
+            tileset.material().clone()
+        });
         if chunks.cell_count > chunks.invalid_texture_regions
-            && let Some(handle) = value.image
+            && let Some(texture) = &value.texture
         {
-            scratch.sprites.pin_image(handle, capture_image);
+            scratch
+                .sprites
+                .pin_texture(texture, assets.server.as_deref(), capture_image);
         }
         let first_sprite = scratch.sprites.len() as u64;
         scratch.stats.invalid_tile_regions = scratch
@@ -317,12 +358,12 @@ pub(crate) fn retains_tile_geometry(
 
 fn capture_material(
     binding: Material2dBinding,
-    mut capture: impl FnMut(Handle<ImageAsset>) -> Option<PreparedImageSnapshot>,
+    mut capture: impl FnMut(&TextureRef) -> Option<PreparedTexture2d>,
 ) -> Result<Arc<PreparedMaterial2d>, ()> {
     let declaration = binding.generation().declaration();
     let mut textures = Vec::with_capacity(declaration.textures().len());
     for field in declaration.textures() {
-        let handle = *binding.textures().get(field.id()).ok_or(())?;
+        let handle = binding.textures().get(field.id()).ok_or(())?;
         textures.push((field.binding(), capture(handle).ok_or(())?));
     }
     textures.sort_unstable_by_key(|(binding, _)| *binding);
@@ -354,7 +395,7 @@ fn extract_particles(
             source_order: scratch.sprites.len() as u64,
             kind: ExtractedSpriteKind::Sprite,
             material: SpriteMaterial {
-                image: particle.texture,
+                texture: particle.texture.map(TextureRef::handle),
                 alpha_mode: particle.alpha_mode,
                 ..SpriteMaterial::from_color(particle.color)
             },
@@ -463,7 +504,7 @@ fn extract_sprite(
         unlit: style.unlit,
         source_order,
         kind: ExtractedSpriteKind::Sprite,
-        material: sprite.material,
+        material: sprite.material.clone(),
         normal_map,
         material_extension: None,
         texture_region: sprite

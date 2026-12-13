@@ -33,7 +33,7 @@ use nara_core::{Color, Quat, Vec3};
 use nara_reflect::ComponentRegistryPlugin;
 use nara_scene::{
     SceneAssetLoader, SceneDependencyKinds, SceneManager, ScenePlugin,
-    components::{Mesh3dSource, ModelScene3dSource, PointLight, SceneAssetLinks, Transform3d},
+    components::{Mesh3d, ModelScene3dSource, PointLight, SceneAssetLinks, Transform3d},
     cooked::CookedScene,
     switch_scene_asset_sync, switch_scene_sync,
 };
@@ -194,7 +194,7 @@ fn cooks_3d_prefab_products_and_reloads_saved_scene_data_atomically() {
 
     let bad = prefab.replace(
         "\"nara.PointLight\"",
-        &format!(r#""nara.Mesh3dSource": (mesh: "{glb}"), "nara.PointLight""#),
+        &format!(r#""nara.Mesh3d": "{glb}", "nara.PointLight""#),
     );
     fs::write(&prefab_path, &bad).unwrap();
     update_until(&mut app, "3D prefab edit notification", |_| {
@@ -202,7 +202,7 @@ fn cooks_3d_prefab_products_and_reloads_saved_scene_data_atomically() {
     });
     let mut kinds = SceneDependencyKinds::default();
     kinds
-        .register(Mesh3dSource::visit_asset_links)
+        .register(Mesh3d::visit_asset_links)
         .register(ModelScene3dSource::visit_asset_links);
     let loader = SceneAssetLoader::default().with_dependency_kinds(kinds);
     let conflict = prepare_asset_product(&source, scene, &loader)
@@ -228,7 +228,7 @@ fn cooks_3d_prefab_products_and_reloads_saved_scene_data_atomically() {
 
     let wrong_kind = prefab.replace(
         &format!(r#""nara.ModelScene3dSource": (model: "{glb}"),"#),
-        &format!(r#""nara.Mesh3dSource": (mesh: "{glb}"),"#),
+        &format!(r#""nara.Mesh3d": "{glb}","#),
     );
     fs::write(&prefab_path, &wrong_kind).unwrap();
     update_until(&mut app, "3D prefab wrong-kind edit notification", |_| {
@@ -255,8 +255,8 @@ fn cooks_3d_prefab_products_and_reloads_saved_scene_data_atomically() {
     fs::write(
         &prefab_path,
         bad.replace(
-            &format!(r#"mesh: "{glb}""#),
-            &format!(r#"mesh: "{mesh_text}""#),
+            &format!(r#""nara.Mesh3d": "{glb}""#),
+            &format!(r#""nara.Mesh3d": "{mesh_text}""#),
         )
         .replace("6.0", "8.0"),
     )
@@ -275,7 +275,15 @@ fn cooks_3d_prefab_products_and_reloads_saved_scene_data_atomically() {
     assert!(world.get_entity(entity).is_err());
     let entity = world.resource::<SceneManager>().entities(next).unwrap()[&authored];
     assert_eq!(world.get::<PointLight>(entity).unwrap().intensity, 8.0);
-    assert_eq!(world.get::<Mesh3dSource>(entity).unwrap().mesh, mesh);
+    assert_eq!(
+        world
+            .get::<Mesh3d>(entity)
+            .unwrap()
+            .0
+            .product_ref()
+            .unwrap(),
+        mesh
+    );
     assert!(
         NpakArchive::from_bytes(fs::read(cook(root).archive).unwrap())
             .unwrap()
@@ -506,7 +514,15 @@ fn check_models(source: &RuntimeAssetSource) -> (GltfProducts, ObjProducts) {
     assert!(obj.value().nodes().iter().all(|node| node.skin.is_none()));
     let material = primitive.material.unwrap();
     let paint = load(source, material, Material3dAssetLoader);
-    let albedo = paint.value().descriptor().base_color_texture.unwrap().image;
+    let albedo = paint
+        .value()
+        .descriptor()
+        .base_color_texture
+        .as_ref()
+        .unwrap()
+        .texture
+        .product_ref()
+        .unwrap();
     assert_diffuse(paint.value(), fixture::OBJ_DIFFUSE, albedo);
     assert_pixel(
         load(source, albedo, ImageAssetLoader).value(),
@@ -607,16 +623,34 @@ fn check_rigged_model(source: &RuntimeAssetSource, id: &str) -> GltfProducts {
     let material = load(source, primitive.material.unwrap(), Material3dAssetLoader);
     let paint = material.value().descriptor();
     assert_eq!((paint.metallic, paint.roughness), (0.5, 0.75));
-    let albedo = paint.base_color_texture.unwrap().image;
+    let albedo = paint
+        .base_color_texture
+        .as_ref()
+        .unwrap()
+        .texture
+        .product_ref()
+        .unwrap();
     for (reference, color, pixels) in [
         (albedo, ImageColorSpace::Srgb, ALBEDO),
         (
-            paint.normal_texture.unwrap().image,
+            paint
+                .normal_texture
+                .as_ref()
+                .unwrap()
+                .texture
+                .product_ref()
+                .unwrap(),
             ImageColorSpace::Linear,
             [128, 190, 238, 255],
         ),
         (
-            paint.metallic_roughness_texture.unwrap().image,
+            paint
+                .metallic_roughness_texture
+                .as_ref()
+                .unwrap()
+                .texture
+                .product_ref()
+                .unwrap(),
             ImageColorSpace::Linear,
             [255, 154, 35, 255],
         ),
@@ -691,7 +725,16 @@ fn track<'a>(clip: &'a PropertyAnimationClip, field: &str) -> &'a PropertyTrack 
 fn assert_diffuse(material: &Material3dAsset, [r, g, b]: [f32; 3], albedo: AssetProductRef) {
     let paint = material.descriptor();
     assert_eq!(paint.base_color, Color::rgb(r, g, b));
-    assert_eq!(paint.base_color_texture.unwrap().image, albedo);
+    assert_eq!(
+        paint
+            .base_color_texture
+            .as_ref()
+            .unwrap()
+            .texture
+            .product_ref()
+            .unwrap(),
+        albedo
+    );
 }
 
 fn assert_pixel(image: &ImageAsset, color: ImageColorSpace, pixels: [u8; 4]) {

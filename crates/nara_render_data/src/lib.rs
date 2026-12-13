@@ -14,6 +14,7 @@ mod canvas_group_2d;
 mod components2d;
 mod components3d;
 pub mod geometry;
+mod gpu_particle_playback;
 mod gpu_particles2d;
 pub mod gpu_particles3d;
 mod heightfield_sources;
@@ -47,6 +48,7 @@ pub use audio_occlusion3d::AudioOcclusionProbe3d;
 pub use auto_exposure3d::AutoExposure3d;
 pub use camera_blend::CameraBlendState;
 pub use canvas_group_2d::{CanvasBlendMode2d, CanvasGroup2d, ClipMask2d};
+pub use gpu_particle_playback::{GpuParticlePlayback, GpuParticlePlaybackMode};
 pub use gpu_particles2d::{
     GpuParticleEmitter2d, GpuParticleSpawnShape2d, MAX_GPU_PARTICLES_PER_EMITTER_2D,
 };
@@ -59,8 +61,8 @@ pub use lightmap3d::{
 #[cfg(feature = "runtime")]
 pub use mesh3d::resolve_image_product;
 pub use mesh3d::{
-    ImageRef3d, Mesh3d, MorphTargetNames3d, MorphWeightByNameError, SkinnedMesh, SkinnedMeshError,
-    Skybox, set_weight_by_name,
+    MorphTargetNames3d, MorphWeightByNameError, SkinnedMesh, SkinnedMeshError, Skybox,
+    set_weight_by_name,
 };
 pub use model_instance::ModelInstance3d;
 pub use multi_mesh_2d::{
@@ -69,11 +71,13 @@ pub use multi_mesh_2d::{
 pub use multi_mesh_3d::{
     MultiMesh3d, MultiMesh3dInstance, MultiMesh3dInstances, MultiMesh3dInstancesError,
 };
+pub use nara_asset::{AlphaMode, BlendMode, RenderImage2d, TextureRef};
 pub use nara_render_settings::{
     BloomMode, BloomSettings, ColorGradingLut, ColorGradingLutError, ColorGradingSettings,
     FxaaSettings, HdrSettings, LutDomain, OutlineSettings3d, ScreenFadeSettings, SharpenSettings,
     ToneMapping, VignetteSettings,
 };
+pub use nara_scene::render_assets::{Mesh3d, StandardMaterial};
 pub use pose3d::{
     BoneSocket, BoneSocketTarget, FabrikIk3d, IkPole3d, LookAtIk3d, PoseEntity3d, SpringBone3d,
     SpringCollider3d, TwoBoneIk3d,
@@ -120,9 +124,11 @@ pub use particles::{
     ParticleColorStop2d, ParticleEmitter2d, ParticleEmitterConfig, ParticleEmitterError,
     ParticleRange2d, ParticleSizeRamp2d, ParticleSizeStop2d,
 };
-pub use sprite::{AlphaMode2d, SpriteAnchor, TextureRegion};
+pub use sprite::{SpriteAnchor, TextureRegion};
 pub use virtual_camera3d::{CameraBrain3d, VirtualCamera3d};
-pub use wind3d::{WorldWind3d, WorldWindState3d};
+pub use wind3d::WorldWind3d;
+mod global_shader_params;
+pub use global_shader_params::GlobalShaderParams;
 pub use world_ui::{WorldUi3d, WorldUiBillboard, WorldUiResolution, WorldUiSource};
 pub use world3d::{
     InteractorShape3d, OceanSpectrumConfig, VolumetricClouds3d, VolumetricGodrays3d, Water3d,
@@ -238,6 +244,12 @@ pub fn register_render_data_schemas(
         ($($component:ty,)*) => {{ $(register_builtin_scene_component::<$component>(app)?;)* }};
     }
     render_components!(register);
+    nara_scene::register_scene_dependency_kinds(app, |settings: &ColorGradingSettings, visit| {
+        if let Some(product) = settings.lut_product() {
+            visit("lut", product, nara_asset::NpakEntryKind::Image);
+        }
+    })
+    .map_err(nara_scene::SceneError::from)?;
     Ok(())
 }
 

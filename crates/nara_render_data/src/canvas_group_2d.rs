@@ -109,8 +109,9 @@ impl Default for ClipMask2d {
 }
 
 impl ClipMask2d {
+    /// Sets the full rectangle size in local scene units.
     #[must_use]
-    pub const fn with_size(mut self, size: Vec2) -> Self {
+    pub const fn rect(mut self, size: Vec2) -> Self {
         self.size = size;
         self
     }

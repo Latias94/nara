@@ -12,7 +12,7 @@ use nara_render_2d::{
     Camera2d, Camera2dPlugin, CanvasBlendMode2d, CanvasGroup2d, ClipMask2d, MultiMesh2d,
     MultiMesh2dInstance, MultiMesh2dInstances, Pickable2d, RayPick2d, RenderLayers,
     lighting::{LightOccluder2d, LightShadow2d, Lighting2d, PointLight2d, Unlit2d},
-    material::AlphaMode2d,
+    material::AlphaMode,
     sprite::{Sprite, TextureRegion},
     sprite_render::SpriteRenderPlugin,
 };
@@ -204,7 +204,7 @@ fn multimesh_50k_instances_reuse_the_upload_and_geometric_capacity() {
     let entity = world
         .spawn(MultiMesh2d {
             instances: MultiMesh2dInstances::new(instances.clone()).unwrap(),
-            alpha_mode: AlphaMode2d::Opaque,
+            alpha_mode: AlphaMode::Opaque,
             lit: false,
             ..Default::default()
         })
@@ -291,6 +291,55 @@ fn multimesh_50k_instances_reuse_the_upload_and_geometric_capacity() {
         [255, 0, 0, 255]
     );
     drop(visible_again);
+
+    edit(&mut runner, |world| {
+        world
+            .get_mut::<MultiMesh2d>(entity)
+            .unwrap()
+            .instances
+            .set_range(
+                50_000,
+                &[MultiMesh2dInstance {
+                    translation: Vec2::new(0.5, -0.5),
+                    color: Color::WHITE,
+                    ..Default::default()
+                }],
+            )
+            .unwrap();
+    });
+    let edited = runner.step(STEP).unwrap();
+    assert_eq!(edited.report.work.dirty_draw_slots, 1);
+    assert_eq!(edited.report.work.draw_data_uploaded_bytes, 72);
+    assert_eq!(
+        pixel(
+            &runner.readback_primary(&edited).unwrap(),
+            WIDTH / 2,
+            HEIGHT / 2
+        ),
+        [255; 4]
+    );
+    drop(edited);
+
+    edit(&mut runner, |world| {
+        world.get_mut::<MultiMesh2d>(entity).unwrap().visible_count = Some(50_000);
+    });
+    let limited = runner.step(STEP).unwrap();
+    assert_eq!(
+        limited
+            .report
+            .world_instances(RenderFrameTarget::Image(packet)),
+        50_000
+    );
+    assert_eq!(limited.report.work.draw_data_uploaded_bytes, 0);
+    assert_eq!(
+        pixel(
+            &runner.readback_primary(&limited).unwrap(),
+            WIDTH / 2,
+            HEIGHT / 2
+        ),
+        [0, 0, 255, 255]
+    );
+    drop(limited);
     runner.renderer_mut().check_errors().unwrap();
     runner.finish().unwrap();
 }
@@ -324,7 +373,7 @@ fn multimesh_grid_preserves_per_instance_transform_color_and_uv() {
     let mesh = MultiMesh2d {
         instances: MultiMesh2dInstances::new(Vec::from(instances)).unwrap(),
         size: Vec2::new(2.0, 0.5),
-        texture: Some(atlas),
+        texture: Some(atlas.into()),
         ..Default::default()
     };
     world.spawn((mesh.clone(), Transform2d::from_xy(0.5, -0.25)));

@@ -146,9 +146,9 @@ impl ViewFog {
         self
     }
 
-    pub(super) fn metadata_fields(&self) -> (Vec3, nara_core::Vec4, u32) {
+    pub(super) fn metadata_fields(&self) -> (nara_core::LinearRgb, nara_core::Vec4, u32) {
         (
-            Vec3::new(self.color_mode[0], self.color_mode[1], self.color_mode[2]),
+            nara_core::LinearRgb::new(self.color_mode[0], self.color_mode[1], self.color_mode[2]),
             nara_core::Vec4::from_array(self.profile),
             self.color_mode[3] as u32,
         )

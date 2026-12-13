@@ -1,5 +1,8 @@
 use nara_render_core::gpu::GpuAllocationId;
-use std::collections::{HashMap, hash_map::Entry};
+use std::{
+    collections::{HashMap, hash_map::Entry},
+    sync::Arc,
+};
 
 use bytemuck::{Pod, Zeroable};
 use nara_app::VirtualTime;
@@ -9,7 +12,7 @@ use nara_render_core::{
     ExtractedView, RenderFramePacket, RenderTarget, RenderViewId, ViewDimension,
     gpu::WgpuRenderError,
 };
-use nara_render_data::RenderLayers;
+use nara_render_data::{GpuParticlePlayback, GpuParticlePlaybackMode, RenderLayers};
 use nara_scene::spatial::{GlobalTransform3d, InheritedVisibility};
 
 use crate::{
@@ -42,6 +45,7 @@ type EmitterQuery = (
     EntityRef<'static>,
     &'static GpuParticleEmitter3d,
     &'static GpuParticleSpawnClock,
+    &'static GpuParticlePlayback,
     &'static GlobalTransform3d,
 );
 
@@ -63,6 +67,9 @@ struct Emitter {
     settings: GpuParticleEmitter3d,
     transform: GlobalTransform3d,
     clock: GpuParticleSpawnClock,
+    identity: Arc<()>,
+    playing: bool,
+    collision_view: Option<RenderViewId>,
     layers: RenderLayers,
 }
 
@@ -121,10 +128,10 @@ impl RenderFeature3d for GpuParticles {
         );
         self.emitters.clear();
         self.emitters.extend(self.query.iter(world).filter_map(
-            |(entity, settings, clock, transform)| {
+            |(entity, settings, clock, playback, transform)| {
                 let visibility = entity.get::<InheritedVisibility>();
                 let layers = entity.get::<RenderLayers>();
-                (settings.enabled
+                (playback.mode() != GpuParticlePlaybackMode::Stopped
                     && settings.capacity() > 0
                     && visibility.is_none_or(|visibility| visibility.get())
                     && transform.affine().is_finite())
@@ -132,7 +139,24 @@ impl RenderFeature3d for GpuParticles {
                     entity: entity.id(),
                     settings: *settings,
                     transform: *transform,
-                    clock: *clock,
+                    clock: clock.clone(),
+                    identity: Arc::clone(playback.generation()),
+                    playing: playback.is_playing(),
+                    collision_view: settings.collision_camera.and_then(|camera| {
+                        let layers = layers.copied().unwrap_or_default();
+                        frames
+                            .iter()
+                            .flat_map(|frame| frame.views())
+                            .filter(|view| {
+                                view.camera_entity == camera
+                                    && self
+                                        .layers
+                                        .get(&view.id)
+                                        .is_some_and(|view_layers| view_layers.intersects(layers))
+                            })
+                            .map(|view| view.id)
+                            .min()
+                    }),
                     layers: layers.copied().unwrap_or_default(),
                 })
             },
@@ -149,7 +173,10 @@ impl RenderFeature3d for GpuParticles {
                 });
                 world
                     .get::<GpuParticleEmitter3d>(entity)
-                    .is_some_and(|settings| settings.enabled && settings.capacity() > 0)
+                    .is_some_and(|settings| settings.capacity() > 0)
+                    && world
+                        .get::<GpuParticlePlayback>(entity)
+                        .is_some_and(|playback| playback.mode() != GpuParticlePlaybackMode::Stopped)
             });
         }
     }
@@ -205,12 +232,11 @@ impl RenderFeature3d for GpuParticles {
                     "GPU particle emitter capacity exceeds device max_compute_workgroups_per_dimension",
                 ));
             }
-            let state = gpu
-                .emitters
-                .entry(emitter.entity)
-                .or_insert_with(|| EmitterGpu::new(context, capacity));
-            if state.capacity != capacity {
-                *state = EmitterGpu::new(context, capacity);
+            let state = gpu.emitters.entry(emitter.entity).or_insert_with(|| {
+                EmitterGpu::new(context, capacity, Arc::clone(&emitter.identity))
+            });
+            if state.capacity != capacity || !Arc::ptr_eq(&state.identity, &emitter.identity) {
+                *state = EmitterGpu::new(context, capacity, Arc::clone(&emitter.identity));
             }
             let binding = state
                 .views
@@ -253,9 +279,11 @@ impl RenderFeature3d for GpuParticles {
                 .map_or([0.0; 4], |lut| lut.range);
             let params = Params::new(view, emitter, self.time, range);
             context.write_buffer(&binding.uniform, 0, bytemuck::bytes_of(&params));
-            // The first recorded eligible view simulates for the submission. A later view
-            // can take over if the commands for this destination are discarded.
-            if claim_simulation(&mut self.simulations, emitter.entity, view.temporal.target) {
+            if emitter.playing
+                && emitter.clock.delta_seconds > 0.0
+                && emitter.collision_view.is_none_or(|id| id == view.view.id)
+                && claim_simulation(&mut self.simulations, emitter.entity, view.temporal.target)
+            {
                 let mut compute = context.begin_compute_pass(&wgpu::ComputePassDescriptor {
                     label: Some(LABEL),
                     timestamp_writes: None,
@@ -462,6 +490,7 @@ impl DrawKey {
 
 struct EmitterGpu {
     capacity: u32,
+    identity: Arc<()>,
     storage: Storage,
     views: HashMap<RenderViewId, ViewBinding>,
 }
@@ -474,7 +503,7 @@ struct Storage {
 }
 
 impl EmitterGpu {
-    fn new(context: &mut RenderFeature3dPrepare<'_, '_>, capacity: u32) -> Self {
+    fn new(context: &mut RenderFeature3dPrepare<'_, '_>, capacity: u32, identity: Arc<()>) -> Self {
         let storage = wgpu::BufferUsages::STORAGE;
         let slots = u64::from(capacity);
         let groups = u64::from(
@@ -483,6 +512,7 @@ impl EmitterGpu {
         );
         Self {
             capacity,
+            identity,
             views: HashMap::new(),
             storage: Storage {
                 particles: buffer(context, slots * PARTICLE_STRIDE, storage),
@@ -688,14 +718,14 @@ impl Params {
             start_color: visible_color(settings.start_color).map(|value| value.min(65_504.0)),
             end_color: visible_color(settings.end_color).map(|value| value.min(65_504.0)),
             collision: [
-                f32::from(settings.depth_collision),
+                f32::from(emitter.collision_view == Some(view.view.id)),
                 nonnegative(settings.restitution).min(1.0),
                 nonnegative(settings.collision_friction).min(1.0),
                 nonnegative(settings.soft_depth),
             ],
             time_wind: [
-                time.delta_seconds().min(0.25),
-                time.elapsed_seconds().rem_euclid(65536.0) as f32,
+                emitter.clock.delta_seconds.min(0.25),
+                emitter.clock.elapsed_seconds.rem_euclid(65536.0) as f32,
                 nonnegative(settings.wind_influence).min(1.0e5),
                 view.fog_uniform[4][3],
             ],

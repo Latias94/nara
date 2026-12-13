@@ -1,7 +1,7 @@
 use std::{cell::RefCell, rc::Rc, sync::Arc};
 
 use nara_asset::model::{
-    Material3dAsset, Material3dDescriptor, MaterialAlphaMode, MeshAsset, MeshAttributes,
+    AlphaMode, Material3dAsset, Material3dDescriptor, MeshAsset, MeshAttributes,
 };
 use nara_core::{Mat4, Quat, Vec2, Vec3};
 use nara_ecs::{Schedule, World};
@@ -114,7 +114,7 @@ fn two_camera_targets_share_one_ibl_bake_and_one_sampled_local_shadow_atlas() {
     }
 
     let mut world = World::new();
-    let material = StandardMaterial(Arc::new(
+    let material = StandardMaterial::from_asset(Arc::new(
         Material3dAsset::new(Material3dDescriptor {
             base_color: Color::rgb(0.65, 0.65, 0.65),
             ..Default::default()
@@ -122,20 +122,20 @@ fn two_camera_targets_share_one_ibl_bake_and_one_sampled_local_shadow_atlas() {
         .unwrap(),
     ));
     world.spawn((
-        Mesh3d(geometry::plane(Vec2::splat(10.0)).unwrap()),
+        Mesh3d::from_mesh(geometry::plane(Vec2::splat(10.0)).unwrap()),
         material.clone(),
     ));
     world.spawn((
-        Mesh3d(geometry::cuboid(Vec3::new(0.9, 1.6, 0.9)).unwrap()),
+        Mesh3d::from_mesh(geometry::cuboid(Vec3::new(0.9, 1.6, 0.9)).unwrap()),
         material.clone(),
         Transform3d::from_translation(Vec3::Y * 0.8),
     ));
-    let mut transparent = material.0.descriptor().clone();
-    transparent.alpha_mode = MaterialAlphaMode::Blend;
+    let mut transparent = material.0.inline_asset().unwrap().descriptor().clone();
+    transparent.alpha_mode = AlphaMode::Blend(nara_asset::BlendMode::Premultiplied);
     transparent.base_color.a = 0.2;
     world.spawn((
-        Mesh3d(geometry::cuboid(Vec3::splat(0.4)).unwrap()),
-        StandardMaterial(Arc::new(Material3dAsset::new(transparent).unwrap())),
+        Mesh3d::from_mesh(geometry::cuboid(Vec3::splat(0.4)).unwrap()),
+        StandardMaterial::from_asset(Arc::new(Material3dAsset::new(transparent).unwrap())),
         Transform3d::from_translation(Vec3::new(1.5, 0.5, 0.0)),
     ));
     let light = world
@@ -231,7 +231,7 @@ fn two_camera_targets_share_one_ibl_bake_and_one_sampled_local_shadow_atlas() {
     for view in views.as_slice() {
         world
             .entity_mut(view.camera_entity)
-            .insert(EnvironmentMap::equirectangular(2, 1, vec![[0.05; 3]; 2]).unwrap());
+            .insert(EnvironmentMap::try_equirectangular(2, 1, vec![[0.05; 3]; 2]).unwrap());
     }
 
     let cold = renderer.render_frame(&world, &frame, &[]).unwrap();
@@ -325,13 +325,13 @@ fn white_hdr_environment_conserves_dielectric_energy_at_grazing_angles() {
     let mut world = World::new();
     let camera_entity = world
         .spawn((
-            EnvironmentMap::equirectangular(2, 1, vec![[1.0; 3]; 2]).unwrap(),
+            EnvironmentMap::try_equirectangular(2, 1, vec![[1.0; 3]; 2]).unwrap(),
             HdrSettings::linear(),
         ))
         .id();
     world.spawn((
-        Mesh3d(mesh),
-        StandardMaterial(Arc::new(
+        Mesh3d::from_mesh(mesh),
+        StandardMaterial::from_asset(Arc::new(
             Material3dAsset::new(Material3dDescriptor {
                 roughness: 0.05,
                 ..Default::default()
@@ -419,12 +419,12 @@ fn environment_settings_rotate_and_scale_the_sky_and_mirror_without_rebaking() {
         .spawn((
             HdrSettings::linear(),
             Camera3d::default(),
-            EnvironmentMap::cubemap(4, faces.map(|color| vec![color; 16])).unwrap(),
+            EnvironmentMap::try_cubemap(4, faces.map(|color| vec![color; 16])).unwrap(),
         ))
         .id();
     world.spawn((
-        Mesh3d(geometry::quad(Vec2::splat(1.0)).unwrap()),
-        StandardMaterial(Arc::new(
+        Mesh3d::from_mesh(geometry::quad(Vec2::splat(1.0)).unwrap()),
+        StandardMaterial::from_asset(Arc::new(
             Material3dAsset::new(Material3dDescriptor {
                 metallic: 1.0,
                 roughness: 0.05,
@@ -531,7 +531,7 @@ fn distance_height_and_sun_fog_render_in_linear_light_without_steady_allocations
         .id();
     let quad = world
         .spawn((
-            Mesh3d(geometry::quad(Vec2::splat(2.0)).unwrap()),
+            Mesh3d::from_mesh(geometry::quad(Vec2::splat(2.0)).unwrap()),
             Material3d::from_wgsl(
                 "fn lighting_custom(input: LightingCustomInput) -> vec3f { return vec3f(0.0); }",
             )
@@ -668,7 +668,7 @@ fn imported_material_layers_and_uv1_transform_change_pixels_and_preserve_mask_co
     use nara_asset::{
         AssetProductRef, AssetServer, Assets,
         image::{ImageAsset, ImageColorSpace, ImageExtent, ImageFormat, SamplerDescriptor},
-        model::{MaterialTexture, ShadingModel3d, TextureUvSet, UvTransform2d},
+        model::{ShadingModel3d, TextureBinding3d, TextureUvSet, UvTransform2d},
     };
     use nara_render_core::gpu::GpuDeviceRequirements;
 
@@ -683,7 +683,7 @@ fn imported_material_layers_and_uv1_transform_change_pixels_and_preserve_mask_co
         .id();
     let uv0 = [Vec2::Y, Vec2::ONE, Vec2::X, Vec2::ZERO];
     let mesh = |normal| {
-        Mesh3d(Arc::new(
+        Mesh3d::from_mesh(Arc::new(
             MeshAsset::new(
                 vec![
                     Vec3::new(-1.0, -1.0, 0.0),
@@ -718,8 +718,8 @@ fn imported_material_layers_and_uv1_transform_change_pixels_and_preserve_mask_co
             handle,
             ImageAsset::new(extent, ImageFormat::Rgba8, ImageColorSpace::Linear, pixels).unwrap(),
         );
-        MaterialTexture {
-            image: reference,
+        TextureBinding3d {
+            texture: (reference).into(),
             sampler: SamplerDescriptor::NEAREST_CLAMP,
             uv_set: TextureUvSet::Uv0,
             uv_transform: UvTransform2d::IDENTITY,
@@ -790,7 +790,7 @@ fn imported_material_layers_and_uv1_transform_change_pixels_and_preserve_mask_co
         let material = Material3dAsset::from_cooked(&cooked).unwrap();
         world
             .entity_mut(quad)
-            .insert(StandardMaterial(Arc::new(material)));
+            .insert(StandardMaterial::from_asset(Arc::new(material)));
         frame_index += 1;
         let packet = build_image_render_frame_packet(generation, frame_index, &views, image)
             .unwrap()
@@ -803,7 +803,7 @@ fn imported_material_layers_and_uv1_transform_change_pixels_and_preserve_mask_co
 
     let unlit = Material3dDescriptor {
         shading_model: ShadingModel3d::Unlit,
-        base_color_texture: Some(MaterialTexture {
+        base_color_texture: Some(TextureBinding3d {
             uv_set: TextureUvSet::Uv1,
             uv_transform: UvTransform2d {
                 rotation: std::f32::consts::FRAC_PI_2,
@@ -812,7 +812,7 @@ fn imported_material_layers_and_uv1_transform_change_pixels_and_preserve_mask_co
             },
             ..albedo
         }),
-        alpha_mode: MaterialAlphaMode::Mask { cutoff: 0.5 },
+        alpha_mode: AlphaMode::Mask { cutoff: 0.5 },
         ..Default::default()
     };
     let (pixels, _) = render(&mut world, unlit.clone());
@@ -837,8 +837,8 @@ fn imported_material_layers_and_uv1_transform_change_pixels_and_preserve_mask_co
     let coat = Material3dDescriptor {
         clearcoat_factor: 1.0,
         clearcoat_roughness: 0.9,
-        clearcoat_texture: Some(factors),
-        clearcoat_roughness_texture: Some(factors),
+        clearcoat_texture: Some(factors.clone()),
+        clearcoat_roughness_texture: Some(factors.clone()),
         ..black.clone()
     };
     let (gloss, _) = render(&mut world, coat.clone());
@@ -867,7 +867,7 @@ fn imported_material_layers_and_uv1_transform_change_pixels_and_preserve_mask_co
         .insert(mesh(Vec3::new(0.96, 0.0, 0.28)));
     let (base, _) = render(&mut world, black.clone());
     let cloth = Material3dDescriptor {
-        sheen_color: Vec3::new(0.8, 0.04, 0.02),
+        sheen_color: nara_core::LinearRgb::new(0.8, 0.04, 0.02),
         sheen_roughness: 0.72,
         sheen_roughness_texture: Some(factors),
         ..black
@@ -887,7 +887,7 @@ fn imported_material_layers_and_uv1_transform_change_pixels_and_preserve_mask_co
 
     let white = Material3dDescriptor::default();
     let fabric = Material3dDescriptor {
-        sheen_color: Vec3::X,
+        sheen_color: nara_core::LinearRgb::new(1.0, 0.0, 0.0),
         sheen_roughness: 1.0,
         ..white.clone()
     };
@@ -906,7 +906,7 @@ fn imported_material_layers_and_uv1_transform_change_pixels_and_preserve_mask_co
         Material3dDescriptor {
             base_color: Color::BLACK,
             metallic: 1.0,
-            sheen_color: Vec3::X,
+            sheen_color: nara_core::LinearRgb::new(1.0, 0.0, 0.0),
             sheen_roughness: 0.07,
             ..white.clone()
         },
@@ -938,7 +938,7 @@ fn imported_material_layers_and_uv1_transform_change_pixels_and_preserve_mask_co
 
     let blue = Color::rgb(0.0, 0.0, 1.25);
     let blue_environment =
-        EnvironmentMap::equirectangular(2, 1, vec![[blue.r, blue.g, blue.b]; 2]).unwrap();
+        EnvironmentMap::try_equirectangular(2, 1, vec![[blue.r, blue.g, blue.b]; 2]).unwrap();
     let probe = world
         .spawn((
             ReflectionProbe3d::new(blue_environment.clone(), Vec3::splat(0.3)),
@@ -1055,7 +1055,7 @@ fn dense_and_sparse_morphs_match_baked_geometry_in_depth_color_and_shadows() {
             .normalize()
             .extend(tangent.w);
     }
-    let baked = Mesh3d(Arc::new(
+    let baked = Mesh3d::from_mesh(Arc::new(
         MeshAsset::new(positions, indices, attributes).unwrap(),
     ));
 
@@ -1068,14 +1068,16 @@ fn dense_and_sparse_morphs_match_baked_geometry_in_depth_color_and_shadows() {
         .id();
     let caster = world
         .spawn((
-            Mesh3d(Arc::new(morph)),
+            Mesh3d::from_mesh(Arc::new(morph)),
             crate::SkinnedMesh::new(vec![Mat4::from_translation(Vec3::Y * 0.25)]).unwrap(),
             Transform3d::from_translation(Vec3::Y),
             crate::model_scene::ModelMorphWeights(parent),
             ChildOf(parent),
         ))
         .id();
-    world.spawn(Mesh3d(geometry::plane(Vec2::splat(8.0)).unwrap()));
+    world.spawn(Mesh3d::from_mesh(
+        geometry::plane(Vec2::splat(8.0)).unwrap(),
+    ));
     let light = world
         .spawn((
             DirectionalLight {

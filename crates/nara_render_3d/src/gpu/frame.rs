@@ -433,23 +433,10 @@ impl FrameData {
             } else {
                 None
             };
-            let (params, time) = (wind.params, temporal.time_seconds);
-            data.wind_params = [
-                params.direction.x,
-                params.direction.y,
-                params.speed,
-                params.gust_strength,
-            ];
-            data.wind_motion = [
-                params.gust_frequency,
-                params.noise_scale,
-                time,
-                params.turbulence,
-            ];
-            data.wind_uv_origin = crate::wind::vertex_wind_phase(
+            data.globals = nara_render_data::GlobalShaderParams::new(
+                wind.params,
+                temporal.time_seconds,
                 temporal.world_position_f64(origin).to_array(),
-                params,
-                time,
             );
             if let Some(projection) = extensions(view)
                 .and_then(|board| board.get::<crate::ProjectedLightMask>())

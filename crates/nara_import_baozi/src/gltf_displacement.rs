@@ -13,7 +13,6 @@ use baozi::{
     scene::{Material, MetadataValue, TextureChannelSwizzle, TextureRole},
 };
 use nara_asset::{ImportDependencyIo, model::Material3dDescriptor};
-use nara_core::Vec3;
 
 use super::{
     BaoziImportSettings,
@@ -289,7 +288,7 @@ pub(super) fn apply_subsurface(material: &Material, descriptor: &mut Material3dD
         descriptor.subsurface_factor = *factor as f32;
     }
     if let Some(MetadataValue::Vec3(color)) = fields.get("subsurfaceColorFactor") {
-        descriptor.subsurface_color = Vec3::from_array(*color);
+        descriptor.subsurface_color = (*color).into();
     }
     if let Some(MetadataValue::Float(radius)) = fields.get("subsurfaceRadius") {
         descriptor.subsurface_radius = *radius as f32;

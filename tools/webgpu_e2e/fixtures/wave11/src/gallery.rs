@@ -49,11 +49,7 @@ pub(super) fn populate(world: &mut World) -> Result<(), Box<dyn Error>> {
                 near: 0.1,
                 far: None,
             }),
-        Transform3d::looking_at(
-            origin + Vec3::new(0.0, 3.4, 11.5),
-            origin + Vec3::new(0.0, 2.25, 0.0),
-            Vec3::Y,
-        )
+        Transform3d::from_translation(origin + Vec3::new(0.0, 3.4, 11.5)).try_looking_at(origin + Vec3::new(0.0, 2.25, 0.0), Vec3::Y)
         .ok_or("invalid gallery camera")?,
         FloatingOrigin3d,
         MotionVectors3d { enabled: true },
@@ -73,7 +69,7 @@ pub(super) fn populate(world: &mut World) -> Result<(), Box<dyn Error>> {
         transmission_factor: 1.0,
         thickness_factor: 1.25,
         roughness: 0.07,
-        attenuation_color: Vec3::new(0.72, 0.94, 0.96),
+        attenuation_color: nara::core::LinearRgb::new(0.72, 0.94, 0.96),
         attenuation_distance: 4.5,
         ..Default::default()
     };
@@ -84,7 +80,7 @@ pub(super) fn populate(world: &mut World) -> Result<(), Box<dyn Error>> {
     let refracting = material(Material3dDescriptor { ior: 1.55, ..glass })?;
     let crystal = world
         .spawn((
-            Mesh3d(crystal_mesh()?),
+            Mesh3d::from_mesh(crystal_mesh()?),
             refracting.clone(),
             Transform3d::from_xyz(0.0, 2.55, 0.65).with_rotation(Quat::from_rotation_y(0.21)),
             ChildOf(root),
@@ -100,7 +96,7 @@ pub(super) fn populate(world: &mut World) -> Result<(), Box<dyn Error>> {
 }
 
 fn material(desc: Material3dDescriptor) -> Result<StandardMaterial, Box<dyn Error>> {
-    Ok(StandardMaterial(Arc::new(Material3dAsset::new(desc)?)))
+    Ok(StandardMaterial::from_asset(Arc::new(Material3dAsset::new(desc)?)))
 }
 
 fn stage(world: &mut World, root: Entity) -> Result<Entity, Box<dyn Error>> {
@@ -117,7 +113,7 @@ fn stage(world: &mut World, root: Entity) -> Result<Entity, Box<dyn Error>> {
     let pearl = StandardMaterial::unlit(Color::rgb(0.58, 0.84, 1.0));
     let mut cube = |mat: &StandardMaterial, position: Vec3, scale: Vec3| {
         world.spawn((
-            Mesh3d(Arc::clone(&block)),
+            Mesh3d::from_mesh(Arc::clone(&block)),
             mat.clone(),
             Transform3d {
                 scale,
@@ -168,7 +164,7 @@ fn stage(world: &mut World, root: Entity) -> Result<Entity, Box<dyn Error>> {
         (1.55, 0.51, 0.20, &metal),
     ] {
         world.spawn((
-            Mesh3d(geometry::cylinder(radius, thick, 32)?),
+            Mesh3d::from_mesh(geometry::cylinder(radius, thick, 32)?),
             mat.clone(),
             Transform3d::from_xyz(0.0, y, 0.65),
             ChildOf(root),
@@ -206,7 +202,7 @@ fn stage(world: &mut World, root: Entity) -> Result<Entity, Box<dyn Error>> {
     world.spawn((pillars, Transform3d::IDENTITY, ChildOf(root)));
     Ok(world
         .spawn((
-            Mesh3d(block),
+            Mesh3d::from_mesh(block),
             amber,
             Transform3d {
                 scale: Vec3::new(0.10, 0.88, 0.11),
@@ -245,7 +241,7 @@ fn lights_and_fog(world: &mut World, root: Entity) -> Result<(), Box<dyn Error>>
             intensity: 0.8,
             ..LightCookie3d::from_image(cookie)
         },
-        Transform3d::looking_at(Vec3::new(-4.0, 7.0, 3.0), Vec3::ZERO, Vec3::Y)
+        Transform3d::from_translation(Vec3::new(-4.0, 7.0, 3.0)).try_looking_at(Vec3::ZERO, Vec3::Y)
             .ok_or("invalid sun pose")?,
         ChildOf(root),
     ));
@@ -272,7 +268,7 @@ fn lights_and_fog(world: &mut World, root: Entity) -> Result<(), Box<dyn Error>>
             range: 13.0,
             ..Default::default()
         },
-        Transform3d::looking_at(Vec3::new(4.2, 4.2, 1.0), Vec3::new(0.0, 1.0, 0.65), Vec3::Y)
+        Transform3d::from_translation(Vec3::new(4.2, 4.2, 1.0)).try_looking_at(Vec3::new(0.0, 1.0, 0.65), Vec3::Y)
             .ok_or("invalid area light pose")?,
         ChildOf(root),
     ));
@@ -290,7 +286,7 @@ fn lights_and_fog(world: &mut World, root: Entity) -> Result<(), Box<dyn Error>>
             shape: FogVolumeShape3d::Ellipsoid,
             half_extents: Vec3::new(3.1, 1.3, 3.25),
             density: 0.26,
-            albedo: Vec3::new(0.45, 0.76, 1.0),
+            albedo: nara::core::LinearRgb::new(0.45, 0.76, 1.0),
             edge_falloff: 0.78,
             ..Default::default()
         },

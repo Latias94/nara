@@ -55,6 +55,8 @@ fn custom_hooks_align_depth_shadow_outline_and_msaa_coverage() {
     let mesh = quad(Vec2::new(0.5, 16.5 / 64.0));
     let original_bounds = mesh
         .0
+        .inline_asset()
+        .unwrap()
         .bounds()
         .transformed(Affine3A::from_translation(original_center))
         .unwrap();
@@ -81,10 +83,7 @@ fn custom_hooks_align_depth_shadow_outline_and_msaa_coverage() {
             .spawn((
                 mesh.clone(),
                 Transform3d::from_translation(original_center + Vec3::X * offset),
-                unlit(
-                    Color::rgb(0.0, 1.0, 0.0),
-                    MaterialAlphaMode::Mask { cutoff: 0.875 },
-                ),
+                unlit(Color::rgb(0.0, 1.0, 0.0), AlphaMode::Mask { cutoff: 0.875 }),
                 MaterialInstanceData3d(Vec4::new(displacement, 2.0, 0.0, 0.0)),
                 Outline3d::VISIBLE,
             ))
@@ -251,17 +250,17 @@ fn lighting_custom(input: LightingCustomInput) -> vec3f {
 #[test]
 #[ignore = "requires a native WGPU adapter"]
 fn local_shadow_displacement_uses_the_same_wind_and_instance_inputs() {
-    use nara_render_3d::{PointLight, WorldWind3d, WorldWindState3d};
+    use nara_render_3d::{PointLight, WorldWind3d};
 
     let gpu = request_gpu();
     let image = image_target(128, 128).with_post_process_mode(PostProcessMode::Disabled);
     let readback = ImageReadback::new(&gpu, image.extent());
     let mut world = scene_world();
-    world.insert_resource(WorldWindState3d(WorldWind3d {
+    world.spawn(WorldWind3d {
         direction: Vec2::X,
         speed: 4.0,
         ..Default::default()
-    }));
+    });
     world.insert_resource(ShadowConfig3d {
         cascade_resolution: 512,
         ..Default::default()
@@ -305,7 +304,7 @@ fn vertex_displace(input: VertexDisplaceInput) -> VertexDisplacement {
         .spawn((
             quad(Vec2::splat(0.20)),
             Transform3d::from_translation(center),
-            unlit(Color::rgb(0.0, 1.0, 0.0), MaterialAlphaMode::Opaque),
+            unlit(Color::rgb(0.0, 1.0, 0.0), AlphaMode::Opaque),
             MaterialInstanceData3d(offset.extend(0.0)),
             shader,
         ))

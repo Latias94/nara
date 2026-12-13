@@ -53,7 +53,10 @@ fn sprite_source_applies_visuals_without_clobbering_runtime_overrides() {
     let sprite = app.world().get::<Sprite>(managed).unwrap();
     assert!(sprite.flip_x);
     assert!(!sprite.flip_y);
-    assert_eq!(sprite.material.alpha_mode, AlphaMode2d::Additive);
+    assert_eq!(
+        sprite.material.alpha_mode,
+        AlphaMode::Blend(nara_asset::BlendMode::Additive)
+    );
     assert_eq!(
         sprite.scale_mode,
         SpriteScaleMode::Sliced(NineSlice::new(1.0, 2.0, 0.0, 0.0))
@@ -64,7 +67,7 @@ fn sprite_source_applies_visuals_without_clobbering_runtime_overrides() {
     let mut sprite = world.get_mut::<Sprite>(overridden).unwrap();
     sprite.flip_x = false;
     sprite.scale_mode = override_mode;
-    sprite.material.alpha_mode = AlphaMode2d::Opaque;
+    sprite.material.alpha_mode = AlphaMode::Opaque;
     world.entity_mut(managed).insert(SpriteSource {
         flip_y: true,
         ..SpriteSource::default()
@@ -80,12 +83,15 @@ fn sprite_source_applies_visuals_without_clobbering_runtime_overrides() {
     assert!(!sprite.flip_x);
     assert!(sprite.flip_y);
     assert_eq!(sprite.scale_mode, SpriteScaleMode::Stretch);
-    assert_eq!(sprite.material.alpha_mode, AlphaMode2d::Blend);
+    assert_eq!(
+        sprite.material.alpha_mode,
+        AlphaMode::Blend(nara_asset::BlendMode::Straight)
+    );
     let sprite = app.world().get::<Sprite>(overridden).unwrap();
     assert!(!sprite.flip_x);
     assert!(sprite.flip_y);
     assert_eq!(sprite.scale_mode, override_mode);
-    assert_eq!(sprite.material.alpha_mode, AlphaMode2d::Opaque);
+    assert_eq!(sprite.material.alpha_mode, AlphaMode::Opaque);
 
     let world = app.world_mut().unwrap();
     world.entity_mut(managed).remove::<SpriteSource>();
@@ -122,7 +128,7 @@ fn sprite_image_recovers_from_request_and_decode_failures_after_remounts() {
     assert_eq!(kind_checks.load(Ordering::Relaxed), 1);
     assert!(app.world().get::<Sprite>(unaffected).is_some());
     assert_eq!(
-        app.world().get::<Sprite>(entity).unwrap().material.image,
+        app.world().get::<Sprite>(entity).unwrap().material.texture,
         None
     );
 
@@ -164,7 +170,9 @@ fn sprite_image_recovers_from_request_and_decode_failures_after_remounts() {
     ))
     .unwrap();
     let deadline = Instant::now() + Duration::from_secs(5);
-    while app.world().get::<Sprite>(entity).unwrap().material.image != Some(handle) {
+    while app.world().get::<Sprite>(entity).unwrap().material.texture
+        != Some(nara_asset::TextureRef::handle(handle))
+    {
         assert!(
             Instant::now() < deadline,
             "the remounted image did not hydrate"
@@ -205,7 +213,7 @@ fn sprite_image_recovers_from_request_and_decode_failures_after_remounts() {
         std::thread::yield_now();
     }
     assert_eq!(
-        app.world().get::<Sprite>(entity).unwrap().material.image,
-        Some(handle)
+        app.world().get::<Sprite>(entity).unwrap().material.texture,
+        Some(nara_asset::TextureRef::handle(handle))
     );
 }

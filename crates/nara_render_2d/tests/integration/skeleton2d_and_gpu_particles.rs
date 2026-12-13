@@ -6,12 +6,12 @@ use nara_core::{Affine2, Color, RenderLayerMask, Vec2};
 use nara_ecs::{Component, Entity, World, bevy_ecs::entity_disabling::Disabled};
 use nara_render_2d::{
     Bone2d, Camera2d, Camera2dPlugin, CanvasGroup2d, ClipMask2d, GpuParticleEmitter2d,
-    GpuParticleEmitterState2d, GpuParticleSpawnShape2d, MeshSkin2d, Pickable2d, RayPick2d,
-    RenderLayers, Skeleton2d, SkinWeight2d,
+    GpuParticlePlayback, GpuParticleSpawnShape2d, MeshSkin2d, Pickable2d, RayPick2d, RenderLayers,
+    Skeleton2d, SkinWeight2d,
     camera::ParallaxLayer2d,
     gpu::SpriteTilePass,
     lighting::{LightOccluder2d, LightShadow2d, Lighting2d, PointLight2d, SpotLight2d},
-    material::AlphaMode2d,
+    material::AlphaMode,
     mesh2d::{Mesh2d, Mesh2dAsset, Mesh2dPlugin, Mesh2dVertex},
     pick_mesh_2d,
     sprite::{Sprite, TextureRegion},
@@ -207,7 +207,7 @@ fn spawn_arm(
     let host = world
         .spawn((
             Mesh2d {
-                alpha_mode: AlphaMode2d::Opaque,
+                alpha_mode: AlphaMode::Opaque,
                 ..Mesh2d::new(mesh)
             },
             MeshSkin2d {
@@ -661,7 +661,7 @@ fn gpu_particle_burst_advects_over_ten_thousand_particles_without_steady_allocat
     world.spawn(camera(target, Color::BLACK));
     let emitter = GpuParticleEmitter2d {
         max_particles: 50_003,
-        burst_count: 14_321,
+        initial_burst: 14_321,
         one_shot: true,
         emission_rate: 50_000.0,
         lifetime_min: 0.62,
@@ -706,7 +706,7 @@ fn gpu_particle_burst_advects_over_ten_thousand_particles_without_steady_allocat
     let (count, start_y) = cloud(&initial);
     // At birth a quad is one pixel wide, so distinct covered samples give a lower bound on births.
     assert!(
-        (10_001..=emitter.burst_count as usize).contains(&count),
+        (10_001..=emitter.initial_burst as usize).contains(&count),
         "burst covers {count} pixels"
     );
     drop(birth);
@@ -735,9 +735,9 @@ fn gpu_particle_burst_advects_over_ten_thousand_particles_without_steady_allocat
     drop(paused);
     edit(&mut runner, |world| {
         world
-            .get_mut::<GpuParticleEmitter2d>(entity)
+            .get_mut::<GpuParticlePlayback>(entity)
             .unwrap()
-            .playing = false
+            .pause()
     });
     let paused = runner.step_frames(3, dt).unwrap();
     assert_eq!(runner.readback_primary(&paused).unwrap(), fallen);
@@ -750,10 +750,7 @@ fn gpu_particle_burst_advects_over_ten_thousand_particles_without_steady_allocat
     assert_eq!(particle_allocations(&runner), allocations);
     drop(reseeded);
     edit(&mut runner, |world| {
-        world
-            .get_mut::<GpuParticleEmitter2d>(entity)
-            .unwrap()
-            .playing = true;
+        world.get_mut::<GpuParticlePlayback>(entity).unwrap().play();
         world.entity_mut(entity).insert(Disabled);
     });
     let disabled = runner.step_frames(9, dt).unwrap();
@@ -763,19 +760,16 @@ fn gpu_particle_burst_advects_over_ten_thousand_particles_without_steady_allocat
     edit(&mut runner, |world| {
         world.entity_mut(entity).remove::<Disabled>();
         world
-            .get_mut::<GpuParticleEmitter2d>(entity)
+            .get_mut::<GpuParticlePlayback>(entity)
             .unwrap()
-            .playing = false;
+            .pause();
     });
     let enabled = runner.step(dt).unwrap();
     assert_eq!(runner.readback_primary(&enabled).unwrap(), fallen);
     assert_eq!(particle_allocations(&runner), allocations);
     drop(enabled);
     edit(&mut runner, |world| {
-        world
-            .get_mut::<GpuParticleEmitter2d>(entity)
-            .unwrap()
-            .playing = true
+        world.get_mut::<GpuParticlePlayback>(entity).unwrap().play()
     });
     let resumed = runner.step(dt).unwrap();
     assert_ne!(runner.readback_primary(&resumed).unwrap(), empty);
@@ -794,9 +788,9 @@ fn gpu_particle_burst_advects_over_ten_thousand_particles_without_steady_allocat
     edit(&mut runner, |world| {
         world.get_mut::<GpuParticleEmitter2d>(entity).unwrap().seed = emitter.seed;
         world
-            .get_mut::<GpuParticleEmitterState2d>(entity)
+            .get_mut::<GpuParticlePlayback>(entity)
             .unwrap()
-            .reset()
+            .restart()
     });
     runner.warm_up_again(1);
     let restarted = runner.step(dt).unwrap();
@@ -869,7 +863,7 @@ fn gpu_particles_obey_view_layers_canvas_clip_and_painter_order() {
         .id();
     let single = GpuParticleEmitter2d {
         max_particles: 1,
-        burst_count: 1,
+        initial_burst: 1,
         one_shot: true,
         lifetime_min: 1.0,
         lifetime_max: 1.0,
@@ -915,7 +909,7 @@ fn gpu_particles_obey_view_layers_canvas_clip_and_painter_order() {
                 start_color: Color::rgba(0.0, 0.0, 1.0, 0.5),
                 end_color: Color::rgba(0.0, 0.0, 1.0, 0.2),
                 z_order: 1.0,
-                alpha_mode: AlphaMode2d::Additive,
+                alpha_mode: AlphaMode::Blend(nara_asset::BlendMode::Additive),
                 layers: RenderLayerMask::layer(1),
                 ..single
             },
@@ -1008,7 +1002,7 @@ fn gpu_particles_obey_view_layers_canvas_clip_and_painter_order() {
 fn single_particle() -> GpuParticleEmitter2d {
     GpuParticleEmitter2d {
         max_particles: 1,
-        burst_count: 1,
+        initial_burst: 1,
         one_shot: true,
         lifetime_min: 1.0,
         lifetime_max: 1.0,
@@ -1021,7 +1015,7 @@ fn single_particle() -> GpuParticleEmitter2d {
         end_size: 0.17,
         start_color: Color::WHITE,
         end_color: Color::WHITE,
-        alpha_mode: AlphaMode2d::Opaque,
+        alpha_mode: AlphaMode::Opaque,
         ..Default::default()
     }
 }
@@ -1048,7 +1042,7 @@ fn gpu_particles_replay_unsubmitted_steps_including_cold_start_and_rejected_enco
     world.spawn((
         GpuParticleEmitter2d {
             max_particles: 8,
-            burst_count: 0,
+            initial_burst: 0,
             one_shot: false,
             emission_rate: 4.0,
             lifetime_min: 0.55,
@@ -1253,7 +1247,7 @@ fn gpu_particles_share_fractional_emission_and_time_across_raster_targets() {
         end_size: 0.17,
         start_color: Color::WHITE,
         end_color: Color::WHITE,
-        alpha_mode: AlphaMode2d::Opaque,
+        alpha_mode: AlphaMode::Opaque,
         ..Default::default()
     });
     let mut runner = runner(app, target);

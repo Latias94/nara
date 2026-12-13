@@ -601,7 +601,10 @@ fn resized_actors_keep_their_geometry_on_restart_and_the_pedestal_stays_visible(
             ),
         ] {
             assert_visual(world, entity, center);
-            let mesh = &world.get::<Mesh3d>(entity).unwrap().0;
+            let slot = &world.get::<Mesh3d>(entity).unwrap().0;
+            let mesh = nara::asset::AssetResolver::resolve(world, Some(slot))
+                .value
+                .unwrap();
             assert!(mesh.bounds().half_extents().abs_diff_eq(extents, 1e-4));
             let collider = physics
                 .colliders()

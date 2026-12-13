@@ -4,7 +4,7 @@ use nara_render_core::material::shader::MAX_DIAGNOSTIC_BYTES;
 
 use super::*;
 use crate::material::{
-    AlphaMode2d, MaterialParameterLayout, MaterialTextureDeclaration, MaterialUniformField,
+    AlphaMode, MaterialParameterLayout, MaterialTextureDeclaration, MaterialUniformField,
 };
 
 const PASS_THROUGH: &str = r#"
@@ -26,17 +26,17 @@ fn material_fragment(sampled: vec4f, tint: vec4f, uv: vec2f) -> vec4f {
 }
 ";
     for alpha in [
-        AlphaMode2d::Opaque,
-        AlphaMode2d::Blend,
-        AlphaMode2d::Additive,
+        AlphaMode::Opaque,
+        AlphaMode::Blend(nara_asset::BlendMode::Straight),
+        AlphaMode::Blend(nara_asset::BlendMode::Additive),
     ] {
         let declaration =
             Material2dDeclaration::new("shader.cutout", 1, alpha, tint_layout(), Vec::new())
                 .unwrap();
         let result = MaterialShaderArtifact::compile(&declaration, source);
-        if alpha == AlphaMode2d::Opaque {
+        if alpha == AlphaMode::Opaque {
             assert!(
-                matches!(result, Err(MaterialShaderError::Interface(message)) if message.contains("raster coverage"))
+                matches!(result, Err(ShaderCompileError::Interface(message)) if message.contains("raster coverage"))
             );
         } else {
             result.unwrap();
@@ -67,7 +67,14 @@ fn declaration(
     layout: MaterialParameterLayout,
     textures: Vec<MaterialTextureDeclaration>,
 ) -> Material2dDeclaration {
-    Material2dDeclaration::new("shader.tests", 1, AlphaMode2d::Blend, layout, textures).unwrap()
+    Material2dDeclaration::new(
+        "shader.tests",
+        1,
+        AlphaMode::Blend(nara_asset::BlendMode::Straight),
+        layout,
+        textures,
+    )
+    .unwrap()
 }
 
 fn tint_layout() -> MaterialParameterLayout {
@@ -153,7 +160,7 @@ mod wesl {
     use nara_render_core::shader::{WeslSource, lower_wesl};
 
     use super::*;
-    use crate::material::{Material2dGeneration, MaterialUpdateError};
+    use crate::material::Material2dGeneration;
 
     const ROOT: &str = r#"
 import package::materials::tone::adjust;
@@ -219,12 +226,7 @@ fn adjust(color: vec4<f32>, elapsed: f32) -> vec4<f32> {
             |path, _| panic!("unexpected import {path}"),
         );
 
-        assert!(matches!(
-            result,
-            Err(MaterialUpdateError::Shader(MaterialShaderError::Interface(
-                _
-            )))
-        ));
+        assert!(matches!(result, Err(ShaderCompileError::Interface(_))));
     }
 }
 
@@ -309,7 +311,7 @@ fn stock_view_has_the_exact_naga_uniform_layout_and_period_constant() {
     let TypeInner::Struct { members, span } = &module.types[view.ty].inner else {
         panic!("NaraView must be a struct");
     };
-    assert_eq!(*span, 224);
+    assert_eq!(*span, 272);
     assert_eq!(*span, __STOCK_VIEW_UNIFORM_BYTES);
     let observed: Vec<_> = members
         .iter()
@@ -345,11 +347,12 @@ fn stock_view_has_the_exact_naga_uniform_layout_and_period_constant() {
             ("virtual_frame", 208),
             ("fixed_steps", 216),
             ("_reserved2", 220),
+            ("globals", 224),
         ]
     );
     let mut layouter = naga::proc::Layouter::default();
     layouter.update(module.to_ctx()).unwrap();
-    assert_eq!(layouter[view.ty].size, 224);
+    assert_eq!(layouter[view.ty].size, 272);
     assert_eq!(layouter[view.ty].alignment, naga::proc::Alignment::SIXTEEN);
     for member in &members[..2] {
         assert_eq!(
@@ -379,7 +382,7 @@ fn stock_view_has_the_exact_naga_uniform_layout_and_period_constant() {
             TypeInner::Scalar(Scalar::F32)
         );
     }
-    for member in members[12..15].iter().chain(&members[22..]) {
+    for member in members[12..15].iter().chain(&members[22..24]) {
         assert_eq!(
             module.types[member.ty].inner,
             TypeInner::Scalar(Scalar::U32)
@@ -391,6 +394,33 @@ fn stock_view_has_the_exact_naga_uniform_layout_and_period_constant() {
             TypeInner::Vector {
                 size: VectorSize::Bi,
                 scalar: Scalar::U32,
+            }
+        );
+    }
+    let globals = members[24].ty;
+    assert_eq!(
+        module.types[globals].name.as_deref(),
+        Some("GlobalShaderParams")
+    );
+    let TypeInner::Struct { members, span } = &module.types[globals].inner else {
+        panic!("GlobalShaderParams must be a struct");
+    };
+    assert_eq!(*span, 48);
+    assert_eq!(layouter[globals].size, 48);
+    assert_eq!(layouter[globals].alignment, naga::proc::Alignment::SIXTEEN);
+    assert_eq!(members.len(), 3);
+    for (member, (name, offset)) in
+        members
+            .iter()
+            .zip([("wind", 0), ("wind_motion", 16), ("wind_tile", 32)])
+    {
+        assert_eq!(member.name.as_deref(), Some(name));
+        assert_eq!(member.offset, offset);
+        assert_eq!(
+            module.types[member.ty].inner,
+            TypeInner::Vector {
+                size: VectorSize::Quad,
+                scalar: Scalar::F32,
             }
         );
     }
@@ -495,7 +525,7 @@ fn rejects_compiler_observed_view_name_type_and_layout_mismatches() {
         assert!(
             matches!(
                 validate_interface(&declaration, &module),
-                Err(MaterialShaderError::Interface(_))
+                Err(ShaderCompileError::Interface(_))
             ),
             "{replacement}"
         );
@@ -617,12 +647,12 @@ fn reports_real_parse_and_validation_failures() {
     let declaration = tint_declaration();
     assert!(matches!(
         MaterialShaderArtifact::compile(&declaration, "fn material_fragment("),
-        Err(MaterialShaderError::Parse(_))
+        Err(ShaderCompileError::Parse(_))
     ));
     let source = format!("{PASS_THROUGH}\nfn invalid_return() -> f32 {{}}\n");
     assert!(matches!(
         MaterialShaderArtifact::compile(&declaration, &source),
-        Err(MaterialShaderError::Validation(_))
+        Err(ShaderCompileError::Validation(_))
     ));
 }
 
@@ -646,7 +676,7 @@ fn rejects_undeclared_resources_even_when_unused() {
         assert!(
             matches!(
                 MaterialShaderArtifact::compile(&declaration, &source),
-                Err(MaterialShaderError::Interface(_))
+                Err(ShaderCompileError::Interface(_))
             ),
             "{resource}"
         );
@@ -661,7 +691,7 @@ fn rejects_extra_entry_points_and_stock_replacement() {
     );
     assert!(matches!(
         MaterialShaderArtifact::compile(&declaration, &extra),
-        Err(MaterialShaderError::Interface(_))
+        Err(ShaderCompileError::Interface(_))
     ));
     let replacement = format!("{PASS_THROUGH}\n@vertex fn vs_main() {{}}\n");
     assert!(MaterialShaderArtifact::compile(&declaration, &replacement).is_err());
@@ -686,7 +716,7 @@ fn material_fragment(sampled: vec4<f32>, tint: vec4<f32>, uv: vec2<f32>) -> vec4
         let source = format!("{PASS_THROUGH}\n{extra}\n");
         assert!(matches!(
             MaterialShaderArtifact::compile(&declaration, &source),
-            Err(MaterialShaderError::Interface(_))
+            Err(ShaderCompileError::Interface(_))
         ));
     }
 }
@@ -713,7 +743,7 @@ fn checks_the_complete_compiler_observed_texture_type() {
         assert!(
             matches!(
                 validate_interface(&declaration, &module),
-                Err(MaterialShaderError::Interface(_))
+                Err(ShaderCompileError::Interface(_))
             ),
             "{wrong_type}"
         );
@@ -734,7 +764,7 @@ fn rejects_a_declared_offset_that_differs_from_the_actual_uniform() {
         MaterialShaderArtifact::compile(&declaration(layout, vec![]), PASS_THROUGH).unwrap_err();
     assert!(matches!(
         error,
-        MaterialShaderError::Interface(message) if message.contains("offset")
+        ShaderCompileError::Interface(message) if message.contains("offset")
     ));
 }
 
@@ -745,7 +775,7 @@ fn rejects_a_declared_span_that_differs_from_the_actual_uniform() {
         MaterialShaderArtifact::compile(&declaration(layout, vec![]), PASS_THROUGH).unwrap_err();
     assert!(matches!(
         error,
-        MaterialShaderError::Interface(message) if message.contains("span")
+        ShaderCompileError::Interface(message) if message.contains("span")
     ));
 }
 
@@ -770,7 +800,7 @@ fn matches_same_type_members_by_their_explicit_names_and_offsets() {
             .replace("    first: f32,\n    second: f32,", replacement);
         assert!(matches!(
             validate_interface(&declaration, &validated_module(&altered)),
-            Err(MaterialShaderError::Interface(_))
+            Err(ShaderCompileError::Interface(_))
         ));
     }
 }
@@ -863,12 +893,12 @@ fn bounds_supplied_and_assembled_source_before_assembly_allocation() {
     let declaration = tint_declaration();
     assert_eq!(
         MaterialShaderArtifact::compile(&declaration, " \r\n\t"),
-        Err(MaterialShaderError::EmptySource)
+        Err(ShaderCompileError::EmptySource)
     );
     let oversized = " ".repeat(MAX_SOURCE_BYTES + 1);
     assert!(matches!(
         MaterialShaderArtifact::compile(&declaration, &oversized),
-        Err(MaterialShaderError::SourceLimit(_))
+        Err(ShaderCompileError::SourceLimit(_))
     ));
     let mut counter = SourceByteCount::new(MAX_SOURCE_BYTES);
     write_shader(
@@ -886,7 +916,7 @@ fn bounds_supplied_and_assembled_source_before_assembly_allocation() {
     assert!(source.len() < MAX_SOURCE_BYTES);
     assert!(matches!(
         MaterialShaderArtifact::compile(&declaration, &source),
-        Err(MaterialShaderError::SourceLimit(_))
+        Err(ShaderCompileError::SourceLimit(_))
     ));
 }
 
@@ -894,7 +924,7 @@ fn bounds_supplied_and_assembled_source_before_assembly_allocation() {
 fn compiler_diagnostics_are_bounded() {
     let source = format!("fn material_fragment {} {{}}", "a".repeat(32_768));
     let error = MaterialShaderArtifact::compile(&tint_declaration(), &source).unwrap_err();
-    let MaterialShaderError::Parse(diagnostic) = error else {
+    let ShaderCompileError::Parse(diagnostic) = error else {
         panic!("expected a real Naga parse error");
     };
     assert!(!diagnostic.is_empty());

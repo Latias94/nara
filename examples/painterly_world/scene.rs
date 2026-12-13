@@ -9,7 +9,7 @@ use std::{
 use nara::{
     app::RuntimeTimeSettings,
     asset::model::{MeshAsset, MeshAttributes},
-    core::{Mat3, spline::CatmullRomKind},
+    core::Mat3,
     ecs::Without,
     prelude::*,
     render_wgpu::{
@@ -17,7 +17,7 @@ use nara::{
         post_process::{BloomMode, BloomSettings},
     },
     render3d::geometry,
-    scene::spatial::ChildOf,
+    scene::{spatial::ChildOf, spline::CatmullRomKind},
     world3d::TerrainCollider3d,
 };
 
@@ -192,7 +192,7 @@ fn spawn_atmosphere(
             msaa: MsaaSamples::Off,
             ..Default::default()
         },
-        look_at(Vec3::new(10.8, 7.7, 18.6), Vec3::new(-0.8, 4.0, -12.2)),
+        Transform3d::from_xyz(10.8, 7.7, 18.6).looking_at(Vec3::new(-0.8, 4.0, -12.2), Vec3::Y),
         GtaoSettings::default(),
         AutoExposure3d {
             exposure_compensation_ev: 0.55,
@@ -250,17 +250,6 @@ fn spawn_atmosphere(
         max_distance: 125.0,
         ..Default::default()
     });
-}
-
-fn look_at(eye: Vec3, target: Vec3) -> Transform3d {
-    let forward = (target - eye).normalize();
-    let right = forward.cross(Vec3::Y).normalize();
-    let up = right.cross(forward);
-    Transform3d {
-        translation: eye,
-        rotation: Quat::from_mat3(&Mat3::from_cols(right, up, -forward)),
-        scale: Vec3::ONE,
-    }
 }
 
 fn handle_keys(
@@ -644,7 +633,7 @@ impl<'a> Group<'a> {
         self.world
             .spawn((
                 ChildOf(self.parent),
-                Mesh3d(mesh),
+                Mesh3d::from_mesh(mesh),
                 material.clone(),
                 transform,
             ))
@@ -1234,7 +1223,7 @@ fn power_lines(
                         - (0.5 * length / catenary_scale).cosh());
                 a.lerp(b, t) + Vec3::Y * y
             });
-            let spline = Spline3d::catmull_rom(points, CatmullRomKind::Centripetal, false)?;
+            let spline = Spline3d::try_catmull_rom(points, CatmullRomKind::Centripetal, false)?;
             let cable = cable_mesh(&spline)?;
             utility.mesh(Arc::new(cable), &palette.rubber, Transform3d::default());
         }
@@ -1389,7 +1378,7 @@ fn build_cyclist(
         (17.0, 0.35),
     ];
     let points = lane.map(|(z, offset)| ground(&field, lane_x(z) + offset, z));
-    let route = Spline3d::catmull_rom(points, CatmullRomKind::Centripetal, true)?;
+    let route = Spline3d::try_catmull_rom(points, CatmullRomKind::Centripetal, true)?;
     let cyclist = Cyclist { route, field };
     let transform = cyclist.pose(0.0);
     let mut bike = Group::new(

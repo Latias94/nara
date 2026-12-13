@@ -68,25 +68,25 @@ impl CloudUniform {
         let origin = VolumeView::origin(view);
         let altitude = view.temporal.world_position_f64(origin).y as f32;
         let lighting = view.lighting;
-        let sky_irradiance =
-            lighting.ambient_color * 0.45 + lighting.sky_zenith.lerp(lighting.sky_horizon, 0.20);
+        let sky_irradiance = (lighting.ambient_color * 0.45
+            + lighting.sky_zenith.lerp(lighting.sky_horizon, 0.20))
+        .to_vec3();
+        let direct = lighting.sun_radiance.to_vec3();
         let direction = -lighting.sun_direction;
-        let (sun_direction, sun_radiance, moon_direction, moon_radiance) = atmosphere.map_or(
-            (direction, lighting.sun_radiance, Vec3::ZERO, Vec3::ZERO),
-            |sky| {
+        let (sun_direction, sun_radiance, moon_direction, moon_radiance) =
+            atmosphere.map_or((direction, direct, Vec3::ZERO, Vec3::ZERO), |sky| {
                 let mut sun = rgb(sky.sun_color) * sky.sun_intensity;
                 let mut moon = rgb(sky.moon_color) * sky.moon_intensity;
-                if lighting.sun_radiance.max_element() > 0.0 {
+                if direct.max_element() > 0.0 {
                     // Respect the active light's radiance up to the sky's local illumination.
                     if direction.dot(sky.sun_direction) >= direction.dot(sky.moon_direction) {
-                        sun = bounded_celestial_radiance(sun, lighting.sun_radiance);
+                        sun = bounded_celestial_radiance(sun, direct);
                     } else {
-                        moon = bounded_celestial_radiance(moon, lighting.sun_radiance);
+                        moon = bounded_celestial_radiance(moon, direct);
                     }
                 }
                 (sky.sun_direction, sun, sky.moon_direction, moon)
-            },
-        );
+            });
         let tangent = |height: f32| (height * (2.0 * clouds.planet_radius + height)).sqrt();
         let top = (clouds.base_altitude + clouds.layer_thickness).max(0.0);
         let distance = (1.25 * (tangent(altitude.max(0.0)) + tangent(top))).max(20_000.0);

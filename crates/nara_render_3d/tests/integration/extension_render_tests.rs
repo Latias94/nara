@@ -167,7 +167,7 @@ fn no_shared_transient_for_unrequested_depth_and_normals() {
         &mut world,
         Vec2::splat(0.9),
         Vec3::NEG_Z * 3.0,
-        unlit(Color::WHITE, MaterialAlphaMode::Opaque),
+        unlit(Color::WHITE, AlphaMode::Opaque),
     );
     let camera = world
         .spawn((Camera3d::default(), HdrSettings::linear()))
@@ -250,13 +250,16 @@ fn render_features_write_color_and_depth_before_and_after_transparent_vfx() {
         &mut world,
         Vec2::new(1.4, 0.95),
         Vec3::NEG_Z * 6.0,
-        unlit(Color::rgb(0.0, 0.0, 1.0), MaterialAlphaMode::Opaque),
+        unlit(Color::rgb(0.0, 0.0, 1.0), AlphaMode::Opaque),
     );
     spawn_quad(
         &mut world,
         Vec2::new(1.4, 0.95),
         Vec3::NEG_Z * 4.0,
-        unlit(Color::rgb(0.0, 1.0, 0.0), MaterialAlphaMode::Blend),
+        unlit(
+            Color::rgb(0.0, 1.0, 0.0),
+            AlphaMode::Blend(nara_asset::BlendMode::Premultiplied),
+        ),
     );
     world.spawn((
         Billboard3d {
@@ -378,14 +381,14 @@ fn material_rtt_samples_live_pixels_and_rejects_target_feedback() {
         &mut world,
         Vec2::new(0.62, 0.95),
         producer_position + Vec3::new(0.67, 0.0, -3.0),
-        unlit(Color::rgb(0.0, 0.0, 1.0), MaterialAlphaMode::Opaque),
+        unlit(Color::rgb(0.0, 0.0, 1.0), AlphaMode::Opaque),
     );
     let screen = world
         .spawn((
             quad(Vec2::new(1.5, 1.0)),
             Transform3d::from_translation(Vec3::NEG_Z * 3.0),
-            unlit(Color::WHITE, MaterialAlphaMode::Mask { cutoff: 0.5 })
-                .with_base_color_render_image(producer.image()),
+            unlit(Color::WHITE, AlphaMode::Mask { cutoff: 0.5 })
+                .base_color_texture(nara_asset::TextureRef::render_target(producer.image())),
         ))
         .id();
     let mut views = ExtractedViews::default();
@@ -424,7 +427,7 @@ fn material_rtt_samples_live_pixels_and_rejects_target_feedback() {
         let (color, expected) = colors[frame as usize % colors.len()];
         world
             .entity_mut(foreground)
-            .insert(unlit(color, MaterialAlphaMode::Opaque));
+            .insert(unlit(color, AlphaMode::Opaque));
         let frame_packet = build(frame);
         assert_eq!(
             frame_packet.packets()[0].target().logical_id(),
@@ -460,16 +463,17 @@ fn material_rtt_samples_live_pixels_and_rejects_target_feedback() {
     assert!(matches!(renderer.render_to_image(&world, &direct),
         Err(WgpuRenderError::Frame(RenderFramePacketError::MissingTarget { target })) if target == RenderTarget::Image(producer.image())));
 
-    world
-        .entity_mut(foreground)
-        .insert(BaseColorRenderImage(consumer.image()));
+    let foreground_material = world.get::<StandardMaterial>(foreground).unwrap().clone();
+    world.entity_mut(foreground).insert(
+        foreground_material
+            .clone()
+            .base_color_texture(nara_asset::TextureRef::render_target(consumer.image())),
+    );
     let frame = build(11);
     assert!(matches!(renderer.render_frame(&world, &frame, &[]),
         Err(WgpuRenderError::Frame(RenderFramePacketError::TargetCycle { targets }))
             if targets.contains(&RenderTarget::Image(producer.image())) && targets.contains(&RenderTarget::Image(consumer.image()))));
-    world
-        .entity_mut(foreground)
-        .remove::<BaseColorRenderImage>();
+    world.entity_mut(foreground).insert(foreground_material);
     let rendered = renderer.render_frame(&world, &frame, &[]).unwrap();
     assert_allocation_free(&rendered.report);
     assert_eq!(rendered.report.work.draw_data_uploaded_bytes, 0);
@@ -478,7 +482,11 @@ fn material_rtt_samples_live_pixels_and_rejects_target_feedback() {
     // A wireframe material samples alpha only when its translucent outline is requested.
     world.get_mut::<Camera3d>(local).unwrap().shading = CameraShading3d::Wireframe;
     world.entity_mut(screen).insert((
-        unlit(Color::WHITE, MaterialAlphaMode::Blend),
+        unlit(
+            Color::WHITE,
+            AlphaMode::Blend(nara_asset::BlendMode::Premultiplied),
+        )
+        .base_color_texture(nara_asset::TextureRef::render_target(producer.image())),
         Outline3d::VISIBLE,
     ));
     world

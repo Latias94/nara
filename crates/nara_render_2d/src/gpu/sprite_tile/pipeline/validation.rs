@@ -21,9 +21,7 @@ pub(in super::super) fn validate_capture(
                 .get(texture.id())
                 .is_some_and(|handle| {
                     material.textures.iter().any(|(binding, image)| {
-                        *binding == texture.binding()
-                            && image.identity().key()
-                                == nara_render_core::image::image_resource_key(*handle)
+                        *binding == texture.binding() && image.matches_ref(handle)
                     })
                 })
         });

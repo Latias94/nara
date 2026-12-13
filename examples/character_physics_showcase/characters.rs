@@ -468,16 +468,17 @@ fn attach_ribbon(
         },
     )?;
     mesh.validate_skin(&skeleton)?;
-    let fabric = StandardMaterial(Arc::new(Material3dAsset::new(Material3dDescriptor {
-        roughness: 0.83,
-        double_sided: true,
-        use_vertex_colors: true,
-        ..Default::default()
-    })?));
+    let fabric =
+        StandardMaterial::from_asset(Arc::new(Material3dAsset::new(Material3dDescriptor {
+            roughness: 0.83,
+            double_sided: true,
+            use_vertex_colors: true,
+            ..Default::default()
+        })?));
     Ok(world
         .spawn((
             Name::new("Skinned spring-bone scarf"),
-            Mesh3d(Arc::new(mesh)),
+            Mesh3d::from_mesh(Arc::new(mesh)),
             MeshSkin3d::new(skeleton, joints)?,
             fabric,
             Transform3d::IDENTITY,

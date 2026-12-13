@@ -335,31 +335,6 @@ pub struct ReflectionProbe3dSource {
     pub priority: i32,
 }
 
-/// An exact mesh product, including meshes imported as auxiliary products of a model.
-#[derive(Component, Schema, Debug, Clone, Copy, PartialEq, Eq)]
-#[require(Transform3d)]
-#[schema(
-    crate = "nara_reflect",
-    id = "nara.Mesh3dSource",
-    version = 1,
-    alias = "Mesh 3D"
-)]
-pub struct Mesh3dSource {
-    pub mesh: AssetProductRef,
-}
-
-/// An exact cooked material product for a `Mesh3dSource`.
-#[derive(Component, Schema, Debug, Clone, Copy, PartialEq, Eq)]
-#[schema(
-    crate = "nara_reflect",
-    id = "nara.StandardMaterialSource",
-    version = 1,
-    alias = "Standard Material"
-)]
-pub struct StandardMaterialSource {
-    pub material: AssetProductRef,
-}
-
 /// Instantiates a model and its linked products beneath this entity.
 #[derive(Component, Schema, Debug, Clone, PartialEq, Eq)]
 #[require(Transform3d)]

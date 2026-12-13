@@ -5,7 +5,7 @@ use nara_asset::{
     image::{
         AddressMode, ImageAsset, ImageColorSpace, ImageExtent, ImageFormat, SamplerDescriptor,
     },
-    model::{MaterialTexture, TextureUvSet, UvTransform2d},
+    model::{TextureBinding3d, TextureUvSet, UvTransform2d},
 };
 use nara_render_core::gpu::GpuDeviceRequirements;
 
@@ -62,7 +62,7 @@ fn webgpu_default_limits_fullest_binding_combinations() {
             &mut world,
             Vec2::splat(1.0),
             Vec3::new(x, 0.0, -4.6),
-            unlit(Color::rgb(0.0, green, 0.0), MaterialAlphaMode::Opaque),
+            unlit(Color::rgb(0.0, green, 0.0), AlphaMode::Opaque),
         );
         world.entity_mut(background).insert(NotShadowCaster);
     }
@@ -72,7 +72,7 @@ fn webgpu_default_limits_fullest_binding_combinations() {
         &mut world,
         Vec2::new(0.52, 0.10),
         Vec3::new(0.0, -0.82, -3.55),
-        unlit(Color::BLACK, MaterialAlphaMode::Opaque),
+        unlit(Color::BLACK, AlphaMode::Opaque),
     );
     let surface = world
         .spawn((
@@ -111,7 +111,7 @@ fn webgpu_default_limits_fullest_binding_combinations() {
             },
         ))
         .id();
-    let environment = EnvironmentMap::equirectangular(2, 1, vec![[0.22, 0.0, 0.3]; 2]).unwrap();
+    let environment = EnvironmentMap::try_equirectangular(2, 1, vec![[0.22, 0.0, 0.3]; 2]).unwrap();
     let ao = GtaoSettings {
         radius: 1.6,
         intensity: 1.0,
@@ -146,7 +146,7 @@ fn webgpu_default_limits_fullest_binding_combinations() {
         );
         world
             .entity_mut(surface)
-            .insert((stock_material(tier, maps), custom));
+            .insert((stock_material(tier, maps.clone()), custom));
         for samples in SAMPLE_MODES {
             world.get_mut::<Camera3d>(camera).unwrap().msaa = samples;
             let mut render = |world: &World, name: &str| {
@@ -251,7 +251,7 @@ fn assert_binding_row(
     }
 }
 
-fn stock_texture(world: &mut World, index: usize) -> MaterialTexture {
+fn stock_texture(world: &mut World, index: usize) -> TextureBinding3d {
     let image = AssetProductRef::from_bytes([index as u8 + 1; 32]).unwrap();
     let handle = world
         .get_resource_or_init::<AssetServer>()
@@ -260,15 +260,15 @@ fn stock_texture(world: &mut World, index: usize) -> MaterialTexture {
     world
         .get_resource_or_init::<Assets<ImageAsset>>()
         .insert(handle, linear_image(STOCK_MAPS[index].2.to_vec()));
-    MaterialTexture {
-        image,
+    TextureBinding3d {
+        texture: image.into(),
         sampler: SamplerDescriptor::NEAREST_CLAMP,
         uv_set: TextureUvSet::Uv0,
         uv_transform: UvTransform2d::IDENTITY,
     }
 }
 
-fn stock_material(tier: MaterialLayoutTier, maps: [MaterialTexture; 10]) -> StandardMaterial {
+fn stock_material(tier: MaterialLayoutTier, maps: [TextureBinding3d; 10]) -> StandardMaterial {
     let [
         base,
         metal_rough,
@@ -283,14 +283,14 @@ fn stock_material(tier: MaterialLayoutTier, maps: [MaterialTexture; 10]) -> Stan
     ] = maps;
     let lit = tier != MaterialLayoutTier::UnlitCustom;
     let full = tier == MaterialLayoutTier::FullPbr;
-    StandardMaterial(Arc::new(
+    StandardMaterial::from_asset(Arc::new(
         Material3dAsset::new(Material3dDescriptor {
             metallic: 0.8,
             roughness: 0.9,
-            emissive: Vec3::new(0.04, 0.08, 0.04),
+            emissive: nara_core::LinearRgb::new(0.04, 0.08, 0.04),
             clearcoat_factor: 0.65,
             clearcoat_roughness: 0.7,
-            sheen_color: Vec3::splat(0.4),
+            sheen_color: nara_core::LinearRgb::splat(0.4),
             sheen_roughness: 0.6,
             base_color_texture: Some(base),
             metallic_roughness_texture: lit.then_some(metal_rough),
@@ -476,7 +476,7 @@ fn custom_material(
     for index in 0..extra_maps {
         let binding = 6 + 2 * index as u32;
         material
-            .set_custom_image(binding, two_texels(extra_texel(index), 255))
+            .set_custom_texture(binding, two_texels(extra_texel(index), 255))
             .unwrap();
         material
             .set_custom_sampler(binding + 1, SamplerDescriptor::NEAREST_CLAMP)

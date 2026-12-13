@@ -89,8 +89,12 @@ fn direct_and_ambient_are_opt_in_and_probe_matches_the_surface() {
             .iter_mut()
             .find(|row| row.id == entity(6))
             .unwrap();
-        sun.set(&Transform3d::looking_at(Vec3::Y, Vec3::ZERO, Vec3::Z).unwrap())
-            .unwrap();
+        sun.set(
+            &Transform3d::from_translation(Vec3::Y)
+                .try_looking_at(Vec3::ZERO, Vec3::Z)
+                .unwrap(),
+        )
+        .unwrap();
         sun.set(&DirectionalLight {
             color: Color::WHITE,
             intensity: 1.0,
@@ -375,8 +379,8 @@ fn repeated_model_draws_have_distinct_atlases_and_skipped_draws_have_no_binding(
     );
     let mut atlases = BTreeSet::new();
     for row in prepared.rows() {
-        if let Some(mesh) = row.get::<Mesh3dSource>() {
-            if mesh.mesh == primitive.mesh {
+        if let Some(mesh) = row.get::<Mesh3d>() {
+            if mesh.0.product_ref() == Some(primitive.mesh) {
                 let atlas = row.get::<Lightmap3dSource>().unwrap().atlas.unwrap();
                 assert_ne!(atlas, entity(24));
                 assert!(atlases.insert(atlas));

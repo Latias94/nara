@@ -113,7 +113,8 @@ impl FogExtraction {
                 .sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
             self.volume_candidates.truncate(MAX_FOG_VOLUMES);
             let has_global_fog = settings.base_density > 0.0
-                && (settings.extinction_scale > 0.0 || settings.emissive_color.max_element() > 0.0);
+                && (settings.extinction_scale > 0.0
+                    || settings.emissive_color.to_vec3().max_element() > 0.0);
             let has_local_fog = self.volume_candidates.iter().any(|(_, _, volume)| {
                 volume.albedo_density[3] > 0.0
                     && (settings.extinction_scale > 0.0
@@ -247,8 +248,12 @@ impl ViewBounds {
             surface.entity,
             GpuFogVolume {
                 relative_to_unit: relative_to_unit.to_cols_array_2d(),
-                albedo_density: volume.albedo.extend(volume.density).to_array(),
-                emissive_edge: volume.emissive.extend(volume.edge_falloff).to_array(),
+                albedo_density: volume.albedo.to_vec3().extend(volume.density).to_array(),
+                emissive_edge: volume
+                    .emissive
+                    .to_vec3()
+                    .extend(volume.edge_falloff)
+                    .to_array(),
                 shape_blend_phase: [
                     volume.shape as u32 as f32,
                     volume.blend_mode as u32 as f32,

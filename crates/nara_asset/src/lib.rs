@@ -1,5 +1,7 @@
 //! Typed asset handles and stores, code-first loading, and authored asset references.
 
+mod alpha;
+mod asset_slot;
 mod assets;
 mod classification;
 pub mod convex_hull;
@@ -34,6 +36,7 @@ mod runtime;
 mod scan;
 mod server;
 pub mod source;
+mod texture_ref;
 pub mod tilemap;
 /// Browser binding tools used by segmented game entry points.
 #[cfg(all(feature = "cooked", target_arch = "wasm32", target_os = "unknown"))]
@@ -44,6 +47,10 @@ pub mod web {
 #[cfg(all(feature = "hot-reload", any(unix, windows)))]
 pub mod watch;
 
+pub use alpha::{AlphaMode, BlendMode};
+pub use asset_slot::{AssetResolution, AssetResolutionState, AssetSlot};
+#[cfg(feature = "runtime")]
+pub use asset_slot::{AssetResolver, AssetSnapshots};
 pub use assets::{Asset, AssetSlotRevision, Assets, Handle, allocate_anonymous_handle};
 pub use classification::*;
 pub use database::{
@@ -111,6 +118,7 @@ pub use source::{
     SegmentError, SegmentGet, SegmentHttpResponse, SegmentMemory, SegmentSink, SegmentTransport,
     SegmentedAssetBackend,
 };
+pub use texture_ref::{RenderImage2d, TextureRef};
 
 /// Common asset types and the loading and authoring APIs enabled by the selected features.
 pub mod prelude {

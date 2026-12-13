@@ -4,19 +4,19 @@ use nara_asset::{
     AssetProductRef,
     image::{AddressMode, SamplerDescriptor},
     model::{
-        Material3dAsset, Material3dAssetError, Material3dDescriptor, MaterialAlphaMode,
-        MaterialTexture, ShadingModel3d, TextureUvSet, UvTransform2d,
+        AlphaMode, Material3dAsset, Material3dAssetError, Material3dDescriptor, ShadingModel3d,
+        TextureBinding3d, TextureUvSet, UvTransform2d,
     },
 };
 use nara_core::{Color, Vec2, Vec3};
 use nara_render_3d::StandardMaterial;
 
-fn texture(slot: u8) -> MaterialTexture {
+fn texture(slot: u8) -> TextureBinding3d {
     let mut product = [0; 32];
     product[15] = 1;
     product[31] = slot;
-    MaterialTexture {
-        image: AssetProductRef::from_bytes(product).unwrap(),
+    TextureBinding3d {
+        texture: AssetProductRef::from_bytes(product).unwrap().into(),
         sampler: SamplerDescriptor {
             address_mode_u: AddressMode::Repeat,
             ..SamplerDescriptor::NEAREST_CLAMP
@@ -37,9 +37,20 @@ fn constructors_sanitize_color_and_set_preset_factors() {
         base_color: Color::rgba(0.0, 1.0, 1.0, 0.625),
         ..Material3dDescriptor::default()
     };
-    assert_eq!(StandardMaterial::from_color(color).0.descriptor(), &colored);
     assert_eq!(
-        StandardMaterial::matte(color, -2.0).0.descriptor(),
+        StandardMaterial::from_color(color)
+            .0
+            .inline_asset()
+            .unwrap()
+            .descriptor(),
+        &colored
+    );
+    assert_eq!(
+        StandardMaterial::matte(color, -2.0)
+            .0
+            .inline_asset()
+            .unwrap()
+            .descriptor(),
         &Material3dDescriptor {
             metallic: 0.0,
             roughness: 0.0,
@@ -47,7 +58,11 @@ fn constructors_sanitize_color_and_set_preset_factors() {
         }
     );
     assert_eq!(
-        StandardMaterial::metal(color, 0.375).0.descriptor(),
+        StandardMaterial::metal(color, 0.375)
+            .0
+            .inline_asset()
+            .unwrap()
+            .descriptor(),
         &Material3dDescriptor {
             metallic: 1.0,
             roughness: 0.375,
@@ -55,7 +70,11 @@ fn constructors_sanitize_color_and_set_preset_factors() {
         }
     );
     assert_eq!(
-        StandardMaterial::unlit(color).0.descriptor(),
+        StandardMaterial::unlit(color)
+            .0
+            .inline_asset()
+            .unwrap()
+            .descriptor(),
         &Material3dDescriptor {
             shading_model: ShadingModel3d::Unlit,
             ..colored
@@ -85,7 +104,7 @@ fn unit_factors_clamp_and_use_defaults_for_nan() {
             .roughness(input)
             .metallic(input)
             .occlusion_strength(input);
-        let descriptor = material.0.descriptor();
+        let descriptor = material.0.inline_asset().unwrap().descriptor();
         assert_eq!(
             descriptor.base_color,
             Color::rgba(expected, expected, expected, expected)
@@ -112,16 +131,16 @@ fn emission_normal_scale_and_cutoff_follow_their_distinct_domains() {
             .clone()
             .emissive(Vec3::new(input, 8.0, input))
             .normal_scale(input)
-            .alpha_mode(MaterialAlphaMode::Mask { cutoff: input });
-        let descriptor = material.0.descriptor();
+            .alpha_mode(AlphaMode::Mask { cutoff: input });
+        let descriptor = material.0.inline_asset().unwrap().descriptor();
         assert_eq!(
             descriptor.emissive,
-            Vec3::new(expected_nonnegative, 8.0, expected_nonnegative)
+            nara_core::LinearRgb::new(expected_nonnegative, 8.0, expected_nonnegative)
         );
         assert_eq!(descriptor.normal_scale, expected_normal_scale);
         assert_eq!(
             descriptor.alpha_mode,
-            MaterialAlphaMode::Mask {
+            AlphaMode::Mask {
                 cutoff: expected_nonnegative
             }
         );
@@ -130,7 +149,7 @@ fn emission_normal_scale_and_cutoff_follow_their_distinct_domains() {
 
 #[test]
 fn texture_edits_sanitize_uv_components_and_clear_each_slot() {
-    let first = MaterialTexture {
+    let first = TextureBinding3d {
         uv_transform: UvTransform2d {
             offset: Vec2::new(f32::NAN, -2.0),
             scale: Vec2::new(-3.0, f32::INFINITY),
@@ -138,7 +157,7 @@ fn texture_edits_sanitize_uv_components_and_clear_each_slot() {
         },
         ..texture(1)
     };
-    let second = MaterialTexture {
+    let second = TextureBinding3d {
         uv_transform: UvTransform2d {
             offset: Vec2::new(0.25, f32::NEG_INFINITY),
             scale: Vec2::new(f32::NAN, 0.0),
@@ -146,34 +165,34 @@ fn texture_edits_sanitize_uv_components_and_clear_each_slot() {
         },
         ..texture(2)
     };
-    let first_sanitized = Some(MaterialTexture {
+    let first_sanitized = Some(TextureBinding3d {
         uv_transform: UvTransform2d {
             offset: Vec2::new(0.0, -2.0),
             scale: Vec2::new(-3.0, 1.0),
             rotation: 0.0,
         },
-        ..first
+        ..first.clone()
     });
-    let second_sanitized = Some(MaterialTexture {
+    let second_sanitized = Some(TextureBinding3d {
         uv_transform: UvTransform2d {
             offset: Vec2::new(0.25, 0.0),
             scale: Vec2::new(1.0, 0.0),
             rotation: -0.125,
         },
-        ..second
+        ..second.clone()
     });
     let material = StandardMaterial::default()
-        .base_color_texture(first)
-        .metallic_roughness_texture(Some(second))
-        .normal_map(first)
+        .base_color_texture(first.clone())
+        .metallic_roughness_texture(Some(second.clone()))
+        .normal_map(first.clone())
         .occlusion_texture(second)
-        .emissive_texture(first);
+        .emissive_texture(first.clone());
     assert_eq!(
-        material.0.descriptor(),
+        material.0.inline_asset().unwrap().descriptor(),
         &Material3dDescriptor {
-            base_color_texture: first_sanitized,
-            metallic_roughness_texture: second_sanitized,
-            normal_texture: first_sanitized,
+            base_color_texture: first_sanitized.clone(),
+            metallic_roughness_texture: second_sanitized.clone(),
+            normal_texture: first_sanitized.clone(),
             occlusion_texture: second_sanitized,
             emissive_texture: first_sanitized,
             ..Material3dDescriptor::default()
@@ -186,7 +205,14 @@ fn texture_edits_sanitize_uv_components_and_clear_each_slot() {
         .normal_map(None)
         .occlusion_texture(None)
         .emissive_texture(None);
-    assert_eq!(cleared.0, StandardMaterial::default().0);
+    assert_eq!(
+        cleared.0.inline_asset().unwrap().descriptor(),
+        StandardMaterial::default()
+            .0
+            .inline_asset()
+            .unwrap()
+            .descriptor()
+    );
 
     assert!(matches!(
         StandardMaterial::default().with_normal_map(first),
@@ -200,14 +226,14 @@ fn fluent_edits_match_validated_edits_on_valid_inputs() {
         clearcoat_factor: 0.625,
         clearcoat_normal_scale: -0.5,
         clearcoat_normal_texture: Some(texture(6)),
-        sheen_color: Vec3::new(0.125, 0.25, 0.375),
+        sheen_color: nara_core::LinearRgb::new(0.125, 0.25, 0.375),
         ..Material3dDescriptor::default()
     })
     .unwrap();
-    let material = StandardMaterial(Arc::new(asset));
+    let material = StandardMaterial::from_asset(Arc::new(asset));
     let color = Color::rgba(0.125, 0.25, 0.75, 0.875);
     let emission = Vec3::new(0.5, 2.0, 8.0);
-    let alpha = MaterialAlphaMode::Mask { cutoff: 1.5 };
+    let alpha = AlphaMode::Mask { cutoff: 1.5 };
     let fluent = material
         .clone()
         .base_color(color)
@@ -253,22 +279,29 @@ fn fluent_edits_match_validated_edits_on_valid_inputs() {
         .unwrap()
         .with_emissive_texture(texture(5))
         .unwrap();
-    assert_eq!(fluent.0, validated.0);
+    assert_eq!(
+        fluent.0.inline_asset().unwrap(),
+        validated.0.inline_asset().unwrap()
+    );
 
     assert_eq!(
         fluent
-            .alpha_mode(MaterialAlphaMode::Blend)
+            .alpha_mode(AlphaMode::Blend(nara_asset::BlendMode::Premultiplied))
             .shading_model(ShadingModel3d::Pbr)
             .double_sided(false)
-            .0,
+            .0
+            .inline_asset()
+            .unwrap(),
         validated
-            .with_alpha_mode(MaterialAlphaMode::Blend)
+            .with_alpha_mode(AlphaMode::Blend(nara_asset::BlendMode::Premultiplied))
             .unwrap()
             .with_unlit(false)
             .unwrap()
             .with_double_sided(false)
             .unwrap()
             .0
+            .inline_asset()
+            .unwrap()
     );
 }
 
@@ -279,7 +312,7 @@ fn validated_edits_still_return_factor_errors() {
         Err(Material3dAssetError::InvalidFactor("roughness"))
     ));
     assert!(matches!(
-        StandardMaterial::default().with_alpha_mode(MaterialAlphaMode::Mask { cutoff: -0.5 }),
+        StandardMaterial::default().with_alpha_mode(AlphaMode::Mask { cutoff: -0.5 }),
         Err(Material3dAssetError::InvalidFactor("alpha cutoff"))
     ));
     assert!(matches!(
@@ -292,16 +325,39 @@ fn validated_edits_still_return_factor_errors() {
 fn fluent_edits_copy_shared_assets_and_reuse_unique_allocations() {
     let original = StandardMaterial::matte(Color::WHITE, 0.75).normal_map(texture(3));
     let edited = original.clone().roughness(0.25);
-    assert!(!Arc::ptr_eq(&original.0, &edited.0));
-    assert_eq!(original.0.descriptor().roughness, 0.75);
-    assert_eq!(edited.0.descriptor().roughness, 0.25);
-    assert_eq!(edited.0.descriptor().normal_texture, Some(texture(3)));
+    assert!(!Arc::ptr_eq(
+        original.0.inline_asset().unwrap(),
+        edited.0.inline_asset().unwrap()
+    ));
+    assert_eq!(
+        original.0.inline_asset().unwrap().descriptor().roughness,
+        0.75
+    );
+    assert_eq!(
+        edited.0.inline_asset().unwrap().descriptor().roughness,
+        0.25
+    );
+    assert_eq!(
+        edited.0.inline_asset().unwrap().descriptor().normal_texture,
+        Some(texture(3))
+    );
 
-    let allocation = Arc::as_ptr(&edited.0);
+    let allocation = Arc::as_ptr(edited.0.inline_asset().unwrap());
     let edited = edited.normal_map(None);
-    assert_eq!(Arc::as_ptr(&edited.0), allocation);
-    assert_eq!(edited.0.descriptor().normal_texture, None);
-    assert_eq!(original.0.descriptor().normal_texture, Some(texture(3)));
+    assert_eq!(Arc::as_ptr(edited.0.inline_asset().unwrap()), allocation);
+    assert_eq!(
+        edited.0.inline_asset().unwrap().descriptor().normal_texture,
+        None
+    );
+    assert_eq!(
+        original
+            .0
+            .inline_asset()
+            .unwrap()
+            .descriptor()
+            .normal_texture,
+        Some(texture(3))
+    );
 }
 
 #[test]
@@ -317,19 +373,20 @@ fn tier_two_builders_and_descriptor_edit_share_one_validated_asset() {
         .subsurface(0.375)
         .anisotropy(0.5, -0.25)
         .use_vertex_colors(true)
-        .with_descriptor(|descriptor| descriptor.subsurface_radius = 2.0);
+        .try_with_descriptor(|descriptor| descriptor.subsurface_radius = 2.0)
+        .unwrap();
     assert_eq!(
-        *material.0.descriptor(),
+        *material.0.inline_asset().unwrap().descriptor(),
         Material3dDescriptor {
             clearcoat_factor: 1.0,
             clearcoat_roughness: 0.25,
-            sheen_color: Vec3::new(0.5, 0.25, 0.0),
+            sheen_color: nara_core::LinearRgb::new(0.5, 0.25, 0.0),
             sheen_roughness: 0.75,
             transmission_factor: 0.625,
             ior: 1.33,
             thickness_factor: 0.5,
             attenuation_distance: 4.0,
-            attenuation_color: Vec3::new(0.5, 1.0, 1.0),
+            attenuation_color: nara_core::LinearRgb::new(0.5, 1.0, 1.0),
             subsurface_factor: 0.375,
             subsurface_radius: 2.0,
             anisotropy_strength: 0.5,
@@ -338,9 +395,26 @@ fn tier_two_builders_and_descriptor_edit_share_one_validated_asset() {
             ..Default::default()
         }
     );
-    let updated = material.clone().with_descriptor(|descriptor| {
-        descriptor.thickness_factor = 0.25;
-        descriptor.attenuation_distance = 0.0;
-    });
-    assert!(Arc::ptr_eq(&material.0, &updated.0));
+    let original = material.clone();
+    let error = material
+        .clone()
+        .try_with_descriptor(|descriptor| {
+            descriptor.thickness_factor = 0.25;
+            descriptor.attenuation_distance = 0.0;
+        })
+        .unwrap_err();
+    assert!(matches!(
+        error,
+        Material3dAssetError::InvalidFactor("attenuation distance")
+    ));
+    assert_eq!(material.0, original.0);
+    assert_eq!(
+        material
+            .0
+            .inline_asset()
+            .unwrap()
+            .descriptor()
+            .thickness_factor,
+        0.5
+    );
 }

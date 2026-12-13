@@ -29,7 +29,7 @@ fn native_mesh_uses_sprite_painter_order_texture_and_revision_cache() {
     ));
     world.resource_mut::<Assets<Mesh2dAsset>>().insert(
         geometry,
-        Mesh2dAsset::quad(size, [0.0, 1.0, 0.0, 0.5]).unwrap(),
+        Mesh2dAsset::try_rect(size, [0.0, 1.0, 0.0, 0.5]).unwrap(),
     );
     let mut images = Assets::default();
     let mut states = AssetStates::default();
@@ -44,7 +44,7 @@ fn native_mesh_uses_sprite_painter_order_texture_and_revision_cache() {
     world.insert_resource(states);
     world.spawn((
         Mesh2d {
-            texture: Some(texture),
+            texture: Some(texture.into()),
             tint: Color::rgba(1.0, 0.5, 1.0, 1.0),
             ..Mesh2d::new(geometry)
         },
@@ -77,7 +77,7 @@ fn native_mesh_uses_sprite_painter_order_texture_and_revision_cache() {
         .apply_command(move |world: &mut World| {
             world.resource_mut::<Assets<Mesh2dAsset>>().insert(
                 geometry,
-                Mesh2dAsset::quad(size, [0.0, 0.0, 1.0, 1.0]).unwrap(),
+                Mesh2dAsset::try_rect(size, [0.0, 0.0, 1.0, 1.0]).unwrap(),
             );
         })
         .unwrap();
@@ -89,6 +89,92 @@ fn native_mesh_uses_sprite_painter_order_texture_and_revision_cache() {
     let (_, warm) = harness.draw(&frame);
     assert_no_native_creates(warm);
     runtime.finish().unwrap();
+}
+
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+fn native_meshes_read_each_render_target_before_the_window_draw() {
+    use crate::{Camera2d, Camera2dPlugin, sprite_render::SpriteRenderPlugin};
+    use nara_app::App;
+    use nara_render_core::{
+        RenderFrameBuilder, RenderImageTargets, RenderPlugin, image::ImagePreparePlugin,
+    };
+    use nara_render_data::{MultiMesh2d, MultiMesh2dInstance, MultiMesh2dInstances, RenderLayers};
+    use nara_scene::spatial::SpatialPlugin;
+    use nara_window::{PrimaryWindowId, Window, WindowResolution};
+
+    let mut harness = NativeSceneTest::new();
+    let mut app = App::new();
+    app.add_plugins((
+        SpatialPlugin,
+        AssetPlugin,
+        ImagePlugin,
+        RenderPlugin::default(),
+        Camera2dPlugin,
+        ImagePreparePlugin,
+        Mesh2dPlugin,
+        SpriteRenderPlugin,
+    ))
+    .unwrap();
+    let window = Window::new("mesh render targets", WindowResolution::new(8, 4));
+    let world = app.world_mut().unwrap();
+    world.spawn(window.clone());
+    world.insert_resource(PrimaryWindowId(window.id));
+    world.spawn((
+        Camera2d::default().with_viewport_height(4.0),
+        Transform2d::IDENTITY,
+    ));
+    let extent = harness.packet_target.extent();
+    let image = RenderImagePacket::new(RenderImage2d::allocate_handle().unwrap(), extent).unwrap();
+    for (packet, color) in [(harness.packet_target, Color::RED), (image, Color::GREEN)] {
+        world.resource_mut::<RenderImageTargets>().insert(packet);
+        world.spawn((
+            Camera2d::default()
+                .with_target(RenderTarget::Image(packet.image()))
+                .with_clear_color(color),
+            RenderLayers::NONE,
+            Transform2d::IDENTITY,
+        ));
+    }
+    let size = Vec2::splat(4.0);
+    let mesh =
+        nara_asset::add_asset(world, Mesh2dAsset::try_rect(size, Color::WHITE).unwrap()).unwrap();
+    world.spawn((
+        Mesh2d::new(mesh).with_texture(harness.packet_target.image()),
+        Transform2d::from_xy(-2.0, 0.0),
+    ));
+    world.spawn((
+        MultiMesh2d {
+            instances: MultiMesh2dInstances::new(vec![MultiMesh2dInstance::default()]).unwrap(),
+            texture: Some(image.image().into()),
+            ..MultiMesh2d::default().rect(size)
+        },
+        Transform2d::from_xy(2.0, 0.0),
+    ));
+
+    app.update_with_delta(Duration::ZERO).unwrap();
+    let world = app.world();
+    let mut builder =
+        RenderFrameBuilder::new(harness.source, 1, world.resource::<ExtractedViews>());
+    builder.primary_window(Some(window.id));
+    builder.add_window(&window, false);
+    builder.add_image_targets(world.resource::<RenderImageTargets>());
+    let frame = builder.build().unwrap();
+    let attachment = RenderTargetView {
+        view: &harness.view,
+        format: NativeSceneTest::FORMAT,
+        extent,
+    };
+    let output = harness
+        .renderer
+        .render_frame(world, &frame, &[(window.id, attachment)])
+        .unwrap();
+    assert_eq!(output.images.len(), 2);
+    for row in harness.read_pixels(&harness.target) {
+        assert_eq!(row[..4], [RED; 4]);
+        assert_eq!(row[4..], [GREEN; 4]);
+    }
+    harness.renderer.check_errors().unwrap();
 }
 
 #[cfg(feature = "picking-input")]
@@ -173,7 +259,7 @@ fn presented_pointer_presses_follow_interleaved_mesh_and_sprite_draws() {
     let mesh = world
         .spawn((
             Mesh2d {
-                alpha_mode: AlphaMode2d::Opaque,
+                alpha_mode: AlphaMode::Opaque,
                 ..Mesh2d::new(geometry)
             },
             Transform2d::IDENTITY,
@@ -222,9 +308,10 @@ fn presented_pointer_presses_follow_interleaved_mesh_and_sprite_draws() {
         (Vec2::new(5.5, 3.5), top),
     ];
     // The submitted mesh geometry remains authoritative after an asset and pose edit.
-    world
-        .resource_mut::<Assets<Mesh2dAsset>>()
-        .insert(geometry, Mesh2dAsset::quad(Vec2::ONE, [1.0; 4]).unwrap());
+    world.resource_mut::<Assets<Mesh2dAsset>>().insert(
+        geometry,
+        Mesh2dAsset::try_rect(Vec2::ONE, [1.0; 4]).unwrap(),
+    );
     *world.get_mut::<Transform2d>(mesh).unwrap() = Transform2d::from_xy(100.0, 100.0);
     for (position, entity) in checks {
         assert_eq!(

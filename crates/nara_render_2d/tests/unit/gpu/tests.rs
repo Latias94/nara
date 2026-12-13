@@ -17,7 +17,7 @@ use crate::{
         LightOccluder2d, LightOccluderShape2d, LightShadow2d, Lighting2d, LightingDefaults2d,
         LightingDiagnostics2d, MAX_LIGHTS_2D, PointLight2d, SpotLight2d, Unlit2d,
     },
-    material::AlphaMode2d,
+    material::AlphaMode,
     sprite::Sprite,
     sprite_render::SpriteRenderPlugin,
 };
@@ -152,7 +152,7 @@ fn spotlight_unlit_overlap_and_trail_render_in_painter_order() {
     world.spawn((
         Sprite::from_color(Vec2::new(3.5, 2.0), cyan)
             .with_layer(1)
-            .with_alpha_mode(AlphaMode2d::Opaque),
+            .with_alpha_mode(AlphaMode::Opaque),
         Unlit2d,
         Transform2d::from_xy(-3.0, -2.5),
     ));
@@ -163,7 +163,7 @@ fn spotlight_unlit_overlap_and_trail_render_in_painter_order() {
     world.spawn((
         Sprite::from_color(Vec2::new(1.5, 0.75), Color::rgba(0.8, 0.1, 0.0, 0.5))
             .with_layer(3)
-            .with_alpha_mode(AlphaMode2d::Additive),
+            .with_alpha_mode(AlphaMode::Blend(nara_asset::BlendMode::Additive)),
         Transform2d::from_xy(-4.0, -2.5),
     ));
     let trail = Trail2d {
@@ -673,7 +673,7 @@ fn lit_additive_preserves_blue_with_clear_load_and_mixed_layers() {
         world.spawn(
             Sprite::from_color(Vec2::splat(22.0), Color::rgba(1.0, 0.0, 0.0, 0.5))
                 .with_layer(1)
-                .with_alpha_mode(AlphaMode2d::Additive),
+                .with_alpha_mode(AlphaMode::Blend(nara_asset::BlendMode::Additive)),
         );
         let mut runtime = RuntimeInstance::start(app).unwrap();
         let (pixels, _) = frame_pixels(&mut runtime, &mut renderer, image, 1);

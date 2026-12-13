@@ -25,7 +25,13 @@ fn main() -> Result<(), Box<dyn Error>> {
         write_public_helpers(
             &shaders,
             &out,
-            &["core::color", "core::math", "post", "post::fullscreen"],
+            &[
+                "core::color",
+                "core::math",
+                "core::global_shader_params",
+                "post",
+                "post::fullscreen",
+            ],
         )?;
     }
     Ok(())

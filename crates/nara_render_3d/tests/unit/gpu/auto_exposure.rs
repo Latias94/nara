@@ -105,7 +105,7 @@ fn camera_relative_sub_ulp_triangle_preserves_coverage_depth_and_lighting() {
         .unwrap(),
     );
     let material = |base_color| {
-        StandardMaterial(Arc::new(
+        StandardMaterial::from_asset(Arc::new(
             Material3dAsset::new(Material3dDescriptor {
                 base_color,
                 roughness: 1.0,
@@ -136,7 +136,7 @@ fn camera_relative_sub_ulp_triangle_preserves_coverage_depth_and_lighting() {
             (0.28125, Color::rgb(0.01, 0.7, 0.02)),
         ] {
             world.spawn((
-                Mesh3d(Arc::clone(&mesh)),
+                Mesh3d::from_mesh(Arc::clone(&mesh)),
                 material(color),
                 Transform3d::from_translation(origin - Vec3::Z * depth),
             ));

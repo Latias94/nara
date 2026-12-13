@@ -1,8 +1,8 @@
 use nara_asset::{
     AssetMeta, AssetSourcePath, ImportContext,
     model::{
-        GlbExportMaterial, GlbExportTexture, Indices, Material3dAsset, MaterialAlphaMode,
-        MeshAsset, MeshAttributes, MeshTopology, ModelAsset, export_mesh_to_glb,
+        AlphaMode, GlbExportMaterial, GlbExportTexture, Indices, Material3dAsset, MeshAsset,
+        MeshAttributes, MeshTopology, ModelAsset, export_mesh_to_glb,
     },
 };
 use nara_core::{Color, Vec2, Vec3, Vec4};
@@ -27,7 +27,7 @@ fn glb_round_trip_preserves_geometry_material_and_embedded_pixels() {
         base_color: Color::rgba(0.25, 0.5, 0.75, 0.8),
         metallic: 0.2,
         roughness: 0.7,
-        alpha_mode: MaterialAlphaMode::Mask { cutoff: 0.37 },
+        alpha_mode: AlphaMode::Mask { cutoff: 0.37 },
         double_sided: true,
         base_color_texture: Some(GlbExportTexture::Rgba8 {
             width: 1,

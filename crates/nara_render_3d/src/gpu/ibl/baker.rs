@@ -267,7 +267,7 @@ impl BakePass {
 
 fn upload_hdr(
     context: &mut RenderPassContext<'_>,
-    map: &EnvironmentMap,
+    map: &RadianceMap,
 ) -> Result<wgpu::TextureView, WgpuRenderError> {
     let extent = map.extent();
     let layers = map.layers();

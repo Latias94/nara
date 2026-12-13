@@ -3,7 +3,7 @@ use std::{collections::BTreeMap, sync::Arc, time::Duration};
 
 use crate::Camera2d;
 use crate::material::{
-    AlphaMode2d, Material2dDeclaration, Material2dLibrary, MaterialParameters,
+    AlphaMode, Material2dDeclaration, Material2dLibrary, MaterialParameters,
     MaterialTextureDeclaration, SamplerDescriptor,
 };
 use crate::sprite::{Sprite, SpriteMaterial};
@@ -51,7 +51,7 @@ struct PaletteParameters {
     w: f32,
 }
 
-fn palette_materials(id: &str, alpha_mode: AlphaMode2d) -> Material2dLibrary {
+fn palette_materials(id: &str, alpha_mode: AlphaMode) -> Material2dLibrary {
     let mut materials = Material2dLibrary::default();
     materials
         .declare(
@@ -204,7 +204,7 @@ fn queued_image_snapshots_survive_successor_publication_and_cache_removal() {
     let mut events = AssetEvents::default();
     let mut world = World::new();
     let mut sprite = placeholder_extracted_sprite();
-    sprite.material.image = Some(handle);
+    sprite.material.texture = Some(nara_asset::TextureRef::handle(handle));
     let mut views = ExtractedViews::default();
     views.push(test_view());
     world.insert_resource(views);
@@ -237,13 +237,20 @@ fn queued_image_snapshots_survive_successor_publication_and_cache_removal() {
         assert_eq!(
             world.resource::<QueuedSpriteItems>().as_slice()[0]
                 .image
-                .as_ref(),
+                .as_ref()
+                .and_then(|texture| texture.asset()),
             Some(&snapshot)
         );
         assert_eq!(world.resource::<SpriteRenderStats>().unprepared_textures, 0);
         let batches = world.resource::<SpriteBatches>().clone();
         assert_eq!(batches.len(), 1);
-        assert_eq!(batches.as_slice()[0].image.as_ref(), Some(&snapshot));
+        assert_eq!(
+            batches.as_slice()[0]
+                .image
+                .as_ref()
+                .and_then(|texture| texture.asset()),
+            Some(&snapshot)
+        );
         batches
     });
 
@@ -262,8 +269,8 @@ fn queued_image_snapshots_survive_successor_publication_and_cache_removal() {
     assert_eq!(*world.resource::<SpriteBatches>(), new);
     assert_eq!(world.resource::<SpriteRenderStats>().unprepared_textures, 0);
 
-    let old = old.as_slice()[0].image.as_ref().unwrap();
-    let new = new.as_slice()[0].image.as_ref().unwrap();
+    let old = old.as_slice()[0].image.as_ref().unwrap().asset().unwrap();
+    let new = new.as_slice()[0].image.as_ref().unwrap().asset().unwrap();
     assert_eq!(old.identity().key(), new.identity().key());
     assert_ne!(
         old.identity().asset_version(),
@@ -475,18 +482,18 @@ fn transparent_material_changes_preserve_painter_order_and_split_adjacent_batche
     let mut items = vec![
         QueuedSpriteItem {
             material: material_key(),
-            image: Some(texture_a.clone()),
+            image: Some(PreparedTexture2d::Image(texture_a.clone())),
             ..queued_item(0)
         },
         QueuedSpriteItem {
             material: material_key(),
-            image: Some(texture_b.clone()),
+            image: Some(PreparedTexture2d::Image(texture_b.clone())),
             kind: SpriteBatchKind::Tilemap,
             ..queued_item(1)
         },
         QueuedSpriteItem {
             material: material_key(),
-            image: Some(texture_a.clone()),
+            image: Some(PreparedTexture2d::Image(texture_a.clone())),
             ..queued_item(2)
         },
     ];
@@ -508,7 +515,7 @@ fn transparent_material_changes_preserve_painter_order_and_split_adjacent_batche
                 batch
                     .image
                     .as_ref()
-                    .map(|snapshot| snapshot.identity().key())
+                    .map(|texture| texture.asset().unwrap().identity().key())
             })
             .collect::<Vec<_>>(),
         vec![
@@ -530,7 +537,7 @@ fn adjacent_instance_tints_share_one_batch_and_preserve_colors_and_order() {
         .into_iter()
         .enumerate()
         .map(|(index, color)| QueuedSpriteItem {
-            material: SpriteMaterialKey::from_material(SpriteMaterial::from_color(color)),
+            material: SpriteMaterialKey::from_material(&SpriteMaterial::from_color(color)),
             instance: SpriteInstance::axis_aligned(Vec2::new(index as f32, 0.0), Vec2::ONE, color),
             ..queued_item(index as u32)
         })
@@ -696,7 +703,7 @@ fn tilemap_extraction_context_is_scoped_to_each_map_and_frame() {
             )
             .with_sampler(samplers[0][index])
             .with_tint(tints[index])
-            .with_alpha_mode(AlphaMode2d::Opaque),
+            .with_alpha_mode(AlphaMode::Opaque),
         );
     }
     tilesets.insert(untextured, TileSet::new(Vec2::ONE));
@@ -775,9 +782,9 @@ fn tilemap_extraction_context_is_scoped_to_each_map_and_frame() {
                 SpriteMaterial::from_color(Color::WHITE)
             } else {
                 SpriteMaterial {
-                    image: Some(images[map_index]),
+                    texture: Some(nara_asset::TextureRef::handle(images[map_index])),
                     sampler: samplers[stage][map_index],
-                    alpha_mode: AlphaMode2d::Opaque,
+                    alpha_mode: AlphaMode::Opaque,
                     tint: tints[map_index],
                 }
             };
@@ -821,7 +828,7 @@ fn tilemap_extraction_context_is_scoped_to_each_map_and_frame() {
                         coord,
                         tile: TileIndex::new(tile),
                     },
-                    material,
+                    material: material.clone(),
                     normal_map: None,
                     material_extension: None,
                     texture_region,
@@ -951,6 +958,6 @@ fn prepared_image_snapshot() -> PreparedImageSnapshot {
 fn material_key() -> SpriteMaterialKey {
     SpriteMaterialKey {
         sampler: SamplerDescriptor::default(),
-        alpha_mode: AlphaMode2d::Blend,
+        alpha_mode: AlphaMode::Blend(nara_asset::BlendMode::Straight),
     }
 }

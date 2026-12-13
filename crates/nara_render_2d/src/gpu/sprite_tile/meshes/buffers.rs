@@ -181,7 +181,7 @@ impl NativeScene {
         let DrawPipelines { color, coverage } =
             self.pipelines
                 .stock(ctx.device, &self.textures.layout, key, self.frame)?;
-        let texture = self.textures.bind(
+        let texture = self.textures.bind_texture(
             ctx,
             mesh.image.as_ref(),
             SamplerDescriptor::LINEAR_CLAMP,

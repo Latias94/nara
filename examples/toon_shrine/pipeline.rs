@@ -1353,11 +1353,11 @@ impl ToonShrinePipeline {
             attachment_extent,
             scene_color_bounds: Vec4::new(min.x, min.y, max.x, max.y),
             sun_direction: preset.sun_dir,
-            sun_radiance: preset.sun_color,
-            ambient_color: preset.bounce_tint,
-            sky_horizon: preset.sky_horizon,
-            sky_zenith: preset.sky_zenith,
-            fog_color: preset.fog_color,
+            sun_radiance: preset.sun_color.into(),
+            ambient_color: preset.bounce_tint.into(),
+            sky_horizon: preset.sky_horizon.into(),
+            sky_zenith: preset.sky_zenith.into(),
+            fog_color: preset.fog_color.into(),
             fog_params: Vec4::new(0.0, 0.0, preset.fog_density, FOG_START),
             fog_mode: 2,
             temporal: nara::render_wgpu::ViewTemporalContext {
@@ -1397,7 +1397,7 @@ impl RenderViewPass for ToonShrinePipeline {
 
         for (mesh, transform, mat, vis) in world.iter_entities().filter_map(|e| {
             Some((
-                e.get::<Mesh3d>()?,
+                e.get::<Mesh3d>()?.0.inline_asset()?,
                 e.get::<GlobalTransform3d>()?,
                 e.get::<ToonMaterial>()?,
                 e.get::<InheritedVisibility>(),
@@ -1412,7 +1412,7 @@ impl RenderViewPass for ToonShrinePipeline {
             let shadow_lin = srgb_to_linear(mat.shadow_color);
             let outline_lin = srgb_to_linear(mat.outline_color);
             self.draws.push(CapturedDraw {
-                mesh: Arc::clone(&mesh.0),
+                mesh: Arc::clone(mesh),
                 record: ToonDrawRecord {
                     model: model.to_cols_array_2d(),
                     normal_matrix: normal_matrix.to_cols_array_2d(),

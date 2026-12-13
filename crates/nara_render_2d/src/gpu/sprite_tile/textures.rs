@@ -1,7 +1,9 @@
 use std::collections::HashMap;
 
 use crate::material::SamplerDescriptor;
-use crate::sprite_render::batching::NormalMapState;
+use crate::sprite_render::batching::{NormalMapState, PreparedTexture2d};
+use nara_asset::Handle;
+use nara_render_core::RenderImage2d;
 use nara_render_core::gpu::{
     RenderPassContext, WgpuRenderError, sampler_layout_entry, texture_layout_entry,
 };
@@ -12,7 +14,7 @@ const RETAIN_BINDING_FRAMES: u64 = 3;
 
 pub(super) struct SpriteTextureCache {
     pub(super) layout: wgpu::BindGroupLayout,
-    bindings: HashMap<Option<ImageContentHash>, ImageBindings>,
+    bindings: HashMap<TextureKey, ImageBindings>,
     flat_normal_linear: wgpu::TextureView,
     flat_normal_srgb: wgpu::TextureView,
 }
@@ -21,6 +23,12 @@ struct ImageBindings {
     view: wgpu::TextureView,
     bindings: HashMap<SamplerDescriptor, wgpu::BindGroup>,
     last_used: u64,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum TextureKey {
+    Image(Option<ImageContentHash>),
+    RenderTarget(Handle<RenderImage2d>),
 }
 
 impl SpriteTextureCache {
@@ -98,11 +106,67 @@ impl SpriteTextureCache {
             Some(snapshot) => Self::view(ctx, snapshot)?,
             None => ctx.white_image()?,
         };
-        if self.bindings.len() >= MAX_CACHED_IMAGES && !self.bindings.contains_key(&hash) {
-            self.bindings
-                .retain(|key, image| ctx.resident_image(*key) == Some(&image.view));
+        Ok(self.bind_view(ctx, TextureKey::Image(hash), view, sampler, frame))
+    }
+
+    pub(super) fn texture_view(
+        ctx: &mut RenderPassContext<'_>,
+        texture: &PreparedTexture2d,
+    ) -> Result<wgpu::TextureView, WgpuRenderError> {
+        match texture {
+            PreparedTexture2d::Image(image) | PreparedTexture2d::Product(_, image) => {
+                Self::view(ctx, image)
+            }
+            PreparedTexture2d::Inline(image) => ctx.sampled_prepared_image(image),
+            PreparedTexture2d::RenderTarget(target) => {
+                ctx.frame_image(*target)
+                    .cloned()
+                    .ok_or(WgpuRenderError::InvalidTarget(
+                        "2D material image was not produced in the frame",
+                    ))
+            }
         }
-        let image = self.bindings.entry(hash).or_insert_with(|| ImageBindings {
+    }
+
+    pub(super) fn bind_texture(
+        &mut self,
+        ctx: &mut RenderPassContext<'_>,
+        texture: Option<&PreparedTexture2d>,
+        sampler: SamplerDescriptor,
+        frame: u64,
+    ) -> Result<wgpu::BindGroup, WgpuRenderError> {
+        let (key, view) = match texture {
+            None => return self.bind(ctx, None, sampler, frame),
+            Some(PreparedTexture2d::Image(image) | PreparedTexture2d::Product(_, image)) => {
+                return self.bind(ctx, Some(image), sampler, frame);
+            }
+            Some(PreparedTexture2d::Inline(image)) => (
+                TextureKey::Image(Some(image.content_hash())),
+                ctx.sampled_prepared_image(image)?,
+            ),
+            Some(texture @ PreparedTexture2d::RenderTarget(target)) => (
+                TextureKey::RenderTarget(*target),
+                Self::texture_view(ctx, texture)?,
+            ),
+        };
+        Ok(self.bind_view(ctx, key, view, sampler, frame))
+    }
+
+    fn bind_view(
+        &mut self,
+        ctx: &mut RenderPassContext<'_>,
+        key: TextureKey,
+        view: wgpu::TextureView,
+        sampler: SamplerDescriptor,
+        frame: u64,
+    ) -> wgpu::BindGroup {
+        if self.bindings.len() >= MAX_CACHED_IMAGES && !self.bindings.contains_key(&key) {
+            self.bindings.retain(|key, image| match key {
+                TextureKey::Image(hash) => ctx.resident_image(*hash) == Some(&image.view),
+                TextureKey::RenderTarget(_) => image.last_used == frame,
+            });
+        }
+        let image = self.bindings.entry(key).or_insert_with(|| ImageBindings {
             view: view.clone(),
             bindings: HashMap::new(),
             last_used: frame,
@@ -129,7 +193,7 @@ impl SpriteTextureCache {
                 ],
             })
         });
-        Ok(binding.clone())
+        binding.clone()
     }
 }
 

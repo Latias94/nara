@@ -14,7 +14,7 @@ use nara_asset::{
 };
 use nara_core::{Color, Mat4, Vec3};
 use nara_ecs::{Schedule, World};
-use nara_pbr_shader::{Material3dShaderAssetError, Material3dShaderError, compile_material_3d};
+use nara_pbr_shader::{Material3dShaderAssetError, ShaderCompileError, compile_material_3d};
 use nara_render_3d::{
     Camera3d, Gpu3dPass, Material3d, Material3dOptions, Material3dShaderAsset, MaterialLayoutTier,
     Mesh3d, Projection3d, StandardMaterial,
@@ -95,7 +95,7 @@ fn live_material_asset_replacements_swap_color_and_depth_together() {
             .unwrap();
     live.set_uniform_bytes(bytemuck::bytes_of(&[1.0f32, 0.0, 0.0, 1.0]))
         .unwrap();
-    let mesh = Mesh3d(Arc::new(
+    let mesh = Mesh3d::from_mesh(Arc::new(
         MeshAsset::new(
             vec![
                 Vec3::new(-0.25, -0.25, 0.0),
@@ -108,7 +108,7 @@ fn live_material_asset_replacements_swap_color_and_depth_together() {
         )
         .unwrap(),
     ));
-    let stock = StandardMaterial(Arc::new(
+    let stock = StandardMaterial::from_asset(Arc::new(
         Material3dAsset::new(Material3dDescriptor {
             base_color: Color::WHITE,
             shading_model: ShadingModel3d::Unlit,
@@ -212,7 +212,7 @@ fn live_material_asset_replacements_swap_color_and_depth_together() {
         let error = reload(world, 1.0, source).unwrap_err();
         assert!(
             matches!(error, AssetLoadError::Decode { ref source, .. }
-            if matches!(source.downcast_ref::<Material3dShaderAssetError>(), Some(Material3dShaderAssetError::Shader(Material3dShaderError::Invalid(_))))),
+            if matches!(source.downcast_ref::<Material3dShaderAssetError>(), Some(Material3dShaderAssetError::Shader(ShaderCompileError::Invalid(_))))),
             "{error}"
         );
         let (_, event) = world.resource::<AssetEvents>().latest_reload().unwrap();

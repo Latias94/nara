@@ -6,7 +6,10 @@ use std::{
 };
 
 use bytemuck::{Pod, Zeroable};
-use nara_asset::model::{Material3dAsset, MeshAsset, MeshTopology};
+use nara_asset::{
+    AssetSnapshots,
+    model::{Material3dAsset, MeshAsset, MeshTopology},
+};
 use nara_core::{Aabb3d, Affine3A, Color, Mat4, Vec3, Vec4};
 use nara_ecs::{
     Entity, Ref, World,
@@ -25,7 +28,7 @@ use nara_scene::{
 use crate::{
     Lightmap3d, Lightmap3dSource, LightmapAtlas3d, LightmapUvRect, LightmapUvSet, LodGroup3d,
     Material3d, Material3dOptions, Mesh3d, MeshSkin3d, ModelNode3d, ModelScene3d, NotShadowCaster,
-    NotShadowReceiver, Outline3d, SkinnedMesh, material::LiveMaterialSnapshots,
+    NotShadowReceiver, Outline3d, SkinnedMesh, StandardMaterial, material::LiveMaterialSnapshots,
     model_scene::ModelMorphWeights, vfx::NotDecalReceiver,
 };
 
@@ -221,6 +224,8 @@ pub(super) struct InstanceTable {
     pub(super) live_materials: LiveMaterialSnapshots,
     pub(super) last_good: HashMap<Entity, Material3dOptions>,
     pub(super) joints: Vec<Matrix>,
+    mesh_snapshots: AssetSnapshots<MeshAsset>,
+    material_snapshots: AssetSnapshots<Material3dAsset>,
     pub(super) morph: MorphFrame,
     material_edits: Vec<(usize, Option<Arc<Material3dAsset>>)>,
     deformed_meshes: HashSet<MeshKey>,
@@ -334,12 +339,15 @@ impl InstanceTable {
         self.materials.refresh_images(world, since);
 
         for (entity, mesh, transform, visibility) in meshes.iter(world) {
-            if visibility.get() && !entity.contains::<LodGroup3d>() {
+            if visibility.get()
+                && !entity.contains::<LodGroup3d>()
+                && let Some(mesh) = self.mesh_snapshots.resolve(world, &mesh.0)
+            {
                 self.extract_draw(
                     world,
                     DrawSource {
                         entity,
-                        mesh: &mesh.0,
+                        mesh: &mesh,
                         transform: transform.affine(),
                         layers: entity.get::<RenderLayers>().copied().unwrap_or_default(),
                         request: DrawRequest::AUTHORED,
@@ -357,14 +365,13 @@ impl InstanceTable {
                 continue;
             }
             let layers = entity.get::<RenderLayers>().copied().unwrap_or_default();
-            let authored = entity.get::<Mesh3d>();
+            let authored = entity
+                .get::<Mesh3d>()
+                .and_then(|mesh| self.mesh_snapshots.resolve(world, &mesh.0));
             lods.prepare_group(world, views, entity, group, transform, layers);
             for &request in lods.requests() {
                 let selected = lods.draw(request.variant);
-                if let Some(mesh) = selected
-                    .map(|draw| &draw.mesh)
-                    .or_else(|| authored.map(|mesh| &mesh.0))
-                {
+                if let Some(mesh) = selected.map(|draw| &draw.mesh).or(authored.as_ref()) {
                     self.extract_draw(
                         world,
                         DrawSource {
@@ -374,9 +381,7 @@ impl InstanceTable {
                             layers,
                             request,
                             lod_group: true,
-                            override_material: selected.and_then(|draw| {
-                                draw.material.as_ref().map(|material| &material.0)
-                            }),
+                            override_material: selected.and_then(|draw| draw.material.as_ref()),
                             multi: None,
                         },
                     )?;
@@ -397,6 +402,8 @@ impl InstanceTable {
             }
         }
         self.finish_materials(world)?;
+        self.mesh_snapshots.prune();
+        self.material_snapshots.prune();
         self.live_materials.finish();
         self.skin_joint_ranges
             .retain(|mesh, _| self.deformed_meshes.contains(mesh));
@@ -455,10 +462,14 @@ impl InstanceTable {
             || mesh_changed
             || previous.and_then(|draw| draw.multi.and_then(|instance| instance.local_bounds))
                 != local_bounds;
+        let base = override_material.cloned().or_else(|| {
+            self.material_snapshots
+                .resolve(world, &entity.get::<StandardMaterial>()?.0)
+        });
         let shader = self
             .live_materials
             .resolve(world, entity.get::<Material3d>());
-        let material = MaterialInputs::get(entity, override_material, shader);
+        let material = MaterialInputs::new(base.as_ref(), shader);
         // Scene capture follows the last admitted scene-color route. Its replacement can
         // change that route only after the current submission has finished recording.
         let route = MaterialRoute::new(&material, self.last_good.get(&entity.id()).copied());
@@ -575,8 +586,7 @@ impl InstanceTable {
                 self.materials.release(self.draws[slot].material);
             }
             self.material_edits.try_reserve(1).map_err(|_| CAPACITY)?;
-            self.material_edits
-                .push((order, override_material.cloned()));
+            self.material_edits.push((order, base));
             (0, false)
         } else {
             let material = self.draws[slot.expect("retained material")].material;
@@ -639,7 +649,7 @@ impl InstanceTable {
             let shader = self
                 .live_materials
                 .resolve(world, entity.get::<Material3d>());
-            let inputs = MaterialInputs::get(entity, material.as_ref(), shader);
+            let inputs = MaterialInputs::new(material.as_ref(), shader);
             draw.material = self.materials.acquire(world, inputs)?;
             draw.double_sided =
                 self.materials.get(draw.material).double_sided || draw.uncertain_winding;

@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use nara::{
-    asset::model::MaterialAlphaMode,
+    asset::model::AlphaMode,
     core::Mat4,
     ecs::World,
     render_core::ExtractedView,
@@ -53,10 +53,7 @@ impl SomCapture {
         let wireframe = scene_meshes::wireframe(world, &view);
         let mut meshes = Vec::new();
         for mesh in self.scene.visible(world, &view) {
-            if mesh.unsupported_geometry
-                || mesh.alpha_mode != MaterialAlphaMode::Opaque
-                || wireframe
-            {
+            if mesh.unsupported_geometry || mesh.alpha_mode != AlphaMode::Opaque || wireframe {
                 coverage.approximate_meshes += 1;
             } else if mesh.uuid.is_some() {
                 meshes.push(mesh.clone());

@@ -167,7 +167,7 @@ fn expand(
         alpha: match entry.alpha {
             PsoAlphaMode::Opaque => Alpha::Opaque,
             PsoAlphaMode::Mask => Alpha::Mask,
-            PsoAlphaMode::Blend => Alpha::Blend,
+            PsoAlphaMode::Blend(mode) => Alpha::Blend(mode),
         },
         dithered: false,
         reflected: false,
@@ -200,7 +200,7 @@ fn expand(
                 if entry.passes.contains(PsoPassMask::DEPTH) {
                     add(DrawPass::Depth(samples, false), false);
                 }
-                if wireframe && mesh.alpha != Alpha::Blend {
+                if wireframe && mesh.alpha.blend().is_none() {
                     add(DrawPass::Depth(samples, true), false);
                 }
                 if entry.passes.contains(PsoPassMask::OUTLINE) {
@@ -223,7 +223,7 @@ fn expand(
         && entry.tier == super::MaterialLayoutTier::FullPbr
         && entry.custom_shader.is_none()
         && !entry.uses_scene_color
-        && mesh.alpha != Alpha::Blend
+        && mesh.alpha.blend().is_none()
     {
         let indirect_variants: Vec<_> = variants
             .iter()

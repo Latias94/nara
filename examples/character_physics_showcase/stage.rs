@@ -93,7 +93,7 @@ impl Kit {
         transform: Transform3d,
     ) -> Entity {
         let mut entity = world.spawn((
-            Mesh3d(self.0[shape as usize].clone()),
+            Mesh3d::from_mesh(self.0[shape as usize].clone()),
             finish.material(),
             transform,
         ));
@@ -446,7 +446,7 @@ pub(crate) fn build(world: &mut World, kit: &Kit, target: RenderTarget) -> DemoR
     ] {
         let material = Finish::Rock.material();
         world.spawn((
-            Mesh3d(mesa(spread, height)?),
+            Mesh3d::from_mesh(mesa(spread, height)?),
             material,
             Transform3d::from_translation(location),
             NotShadowCaster,
@@ -498,13 +498,14 @@ fn desert_floor(world: &mut World) -> DemoResult {
             ..Default::default()
         },
     )?;
-    let material = StandardMaterial(Arc::new(Material3dAsset::new(Material3dDescriptor {
-        roughness: 0.96,
-        use_vertex_colors: true,
-        ..Default::default()
-    })?));
+    let material =
+        StandardMaterial::from_asset(Arc::new(Material3dAsset::new(Material3dDescriptor {
+            roughness: 0.96,
+            use_vertex_colors: true,
+            ..Default::default()
+        })?));
     world.spawn((
-        Mesh3d(Arc::new(mesh)),
+        Mesh3d::from_mesh(Arc::new(mesh)),
         material,
         Transform3d::IDENTITY,
         NotShadowCaster,
@@ -593,7 +594,7 @@ pub(crate) fn label(
         }
     }
     let mut entity = world.spawn((
-        Mesh3d(Arc::new(MeshAsset::new(
+        Mesh3d::from_mesh(Arc::new(MeshAsset::new(
             positions,
             indices,
             MeshAttributes::default(),

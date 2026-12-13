@@ -1,13 +1,13 @@
 use nara_asset::{
     AssetProductRef, ImportError, ImporterRegistry, MATERIAL_3D_EXTENSIONS, MATERIAL_3D_IMPORTER,
-    NpakEntryKind,
+    NpakEntryKind, TextureRef,
     image::SamplerDescriptor,
     model::{
-        Material3dAsset, Material3dDescriptor, MaterialAlphaMode, MaterialTexture, ShadingModel3d,
+        AlphaMode, Material3dAsset, Material3dDescriptor, ShadingModel3d, TextureBinding3d,
         TextureUvSet, UvTransform2d,
     },
 };
-use nara_core::{Color, Vec2, Vec3};
+use nara_core::{Color, LinearRgb, Vec2};
 use serde::{Deserialize, Deserializer};
 
 use super::utf8;
@@ -51,59 +51,58 @@ struct Descriptor {
     base_color: Color,
     metallic: f32,
     roughness: f32,
-    emissive: Vec3,
+    emissive: LinearRgb,
     normal_scale: f32,
     occlusion_strength: f32,
-    #[serde(with = "AlphaMode")]
-    alpha_mode: MaterialAlphaMode,
+    alpha_mode: AlphaMode,
     double_sided: bool,
     clearcoat_factor: f32,
     clearcoat_roughness: f32,
     clearcoat_normal_scale: f32,
-    sheen_color: Vec3,
+    sheen_color: LinearRgb,
     sheen_roughness: f32,
     transmission_factor: f32,
     ior: f32,
     thickness_factor: f32,
     attenuation_distance: f32,
-    attenuation_color: Vec3,
+    attenuation_color: LinearRgb,
     subsurface_factor: f32,
-    subsurface_color: Vec3,
+    subsurface_color: LinearRgb,
     subsurface_radius: f32,
     anisotropy_strength: f32,
     anisotropy_rotation: f32,
     height_scale: f32,
     use_vertex_colors: bool,
     #[serde(deserialize_with = "texture")]
-    base_color_texture: Option<MaterialTexture>,
+    base_color_texture: Option<TextureBinding3d>,
     #[serde(deserialize_with = "texture")]
-    metallic_roughness_texture: Option<MaterialTexture>,
+    metallic_roughness_texture: Option<TextureBinding3d>,
     #[serde(deserialize_with = "texture")]
-    normal_texture: Option<MaterialTexture>,
+    normal_texture: Option<TextureBinding3d>,
     #[serde(deserialize_with = "texture")]
-    occlusion_texture: Option<MaterialTexture>,
+    occlusion_texture: Option<TextureBinding3d>,
     #[serde(deserialize_with = "texture")]
-    emissive_texture: Option<MaterialTexture>,
+    emissive_texture: Option<TextureBinding3d>,
     #[serde(deserialize_with = "texture")]
-    clearcoat_texture: Option<MaterialTexture>,
+    clearcoat_texture: Option<TextureBinding3d>,
     #[serde(deserialize_with = "texture")]
-    clearcoat_roughness_texture: Option<MaterialTexture>,
+    clearcoat_roughness_texture: Option<TextureBinding3d>,
     #[serde(deserialize_with = "texture")]
-    clearcoat_normal_texture: Option<MaterialTexture>,
+    clearcoat_normal_texture: Option<TextureBinding3d>,
     #[serde(deserialize_with = "texture")]
-    sheen_color_texture: Option<MaterialTexture>,
+    sheen_color_texture: Option<TextureBinding3d>,
     #[serde(deserialize_with = "texture")]
-    sheen_roughness_texture: Option<MaterialTexture>,
+    sheen_roughness_texture: Option<TextureBinding3d>,
     #[serde(deserialize_with = "texture")]
-    transmission_texture: Option<MaterialTexture>,
+    transmission_texture: Option<TextureBinding3d>,
     #[serde(deserialize_with = "texture")]
-    thickness_texture: Option<MaterialTexture>,
+    thickness_texture: Option<TextureBinding3d>,
     #[serde(deserialize_with = "texture")]
-    subsurface_texture: Option<MaterialTexture>,
+    subsurface_texture: Option<TextureBinding3d>,
     #[serde(deserialize_with = "texture")]
-    anisotropy_texture: Option<MaterialTexture>,
+    anisotropy_texture: Option<TextureBinding3d>,
     #[serde(deserialize_with = "texture")]
-    height_texture: Option<MaterialTexture>,
+    height_texture: Option<TextureBinding3d>,
 }
 
 #[derive(Deserialize)]
@@ -114,23 +113,20 @@ enum ShadingModel {
 }
 
 #[derive(Deserialize)]
-#[serde(remote = "MaterialAlphaMode")]
-enum AlphaMode {
-    Opaque,
-    Mask { cutoff: f32 },
-    Blend,
-}
-
-#[derive(Deserialize)]
-#[serde(remote = "MaterialTexture", deny_unknown_fields)]
+#[serde(remote = "TextureBinding3d", deny_unknown_fields)]
 struct Texture {
-    image: AssetProductRef,
+    #[serde(deserialize_with = "image_product")]
+    texture: TextureRef,
     #[serde(default)]
     sampler: SamplerDescriptor,
     #[serde(default, with = "UvSet")]
     uv_set: TextureUvSet,
     #[serde(default, with = "UvTransform")]
     uv_transform: UvTransform2d,
+}
+
+fn image_product<'de, D: Deserializer<'de>>(deserializer: D) -> Result<TextureRef, D::Error> {
+    AssetProductRef::deserialize(deserializer).map(TextureRef::product)
 }
 
 #[derive(Deserialize)]
@@ -154,10 +150,10 @@ struct UvTransform {
 
 fn texture<'de, D: Deserializer<'de>>(
     deserializer: D,
-) -> Result<Option<MaterialTexture>, D::Error> {
+) -> Result<Option<TextureBinding3d>, D::Error> {
     #[derive(Deserialize)]
     #[serde(transparent)]
-    struct AuthoredTexture(#[serde(with = "Texture")] MaterialTexture);
+    struct AuthoredTexture(#[serde(with = "Texture")] TextureBinding3d);
 
     Option::<AuthoredTexture>::deserialize(deserializer).map(|value| value.map(|entry| entry.0))
 }
