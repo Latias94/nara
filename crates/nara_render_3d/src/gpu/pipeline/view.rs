@@ -134,6 +134,11 @@ impl PbrViewLayoutKey {
     }
 }
 
+/// Entries of the scene lighting layout supplied to render features.
+pub fn scene_lighting_layout_entries() -> Vec<wgpu::BindGroupLayoutEntry> {
+    PbrViewLayoutKey::LIT.entries()
+}
+
 impl Pipelines {
     pub(in crate::gpu) fn view_layout(&self, key: PbrViewLayoutKey) -> &wgpu::BindGroupLayout {
         let index =

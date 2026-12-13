@@ -12,7 +12,10 @@ use nara_asset::{
 use nara_core::{Color, Diagnostic, DiagnosticSeverity, Vec3, Vec4};
 use nara_ecs::{Entity, EntityRef, Resource, World, bevy_ecs::entity::EntityHashSet};
 use nara_render_data::{AreaLight3d, LightCookie3d, RenderLayers};
-use nara_scene::spatial::{GlobalTransform3d, InheritedVisibility};
+use nara_scene::{
+    EntityIdentity, SceneMember,
+    spatial::{GlobalTransform3d, InheritedVisibility},
+};
 
 use crate::{AmbientLight, DirectionalLight, PointLight, ShadowBias3d, ShadowConfig3d, SpotLight};
 
@@ -35,7 +38,7 @@ pub(super) struct LightData {
     projector_up: [f32; 4],
     cookie_rect: [u32; 4],
     cookie_uv: [f32; 4],
-    uuid: [u32; 4],
+    shadowmask_key: [u32; 4],
 }
 
 impl LightData {
@@ -251,7 +254,7 @@ impl SceneLights {
                     layers: layers(&entity),
                     shadows: light.shadows_enabled,
                     data: LightData {
-                        uuid: light_uuid(&entity),
+                        shadowmask_key: light_shadowmask_key(&entity),
                         direction_outer: direction.extend(0.0).to_array(),
                         radiance: radiance.to_array(),
                         kind: LightData::DIRECTIONAL,
@@ -282,7 +285,7 @@ impl SceneLights {
                     layers: layers(&entity),
                     shadows: light.shadows_enabled,
                     data: LightData {
-                        uuid: light_uuid(&entity),
+                        shadowmask_key: light_shadowmask_key(&entity),
                         position_range: position.extend(light.range).to_array(),
                         radiance: radiance.to_array(),
                         kind: LightData::POINT,
@@ -314,7 +317,7 @@ impl SceneLights {
                     layers: layers(&entity),
                     shadows: light.shadows_enabled,
                     data: LightData {
-                        uuid: light_uuid(&entity),
+                        shadowmask_key: light_shadowmask_key(&entity),
                         position_range: position.extend(light.range).to_array(),
                         direction_outer: direction.extend(light.outer_angle.cos()).to_array(),
                         radiance: radiance.to_array(),
@@ -349,7 +352,7 @@ impl SceneLights {
                         .unwrap_or(light.layers),
                     shadows: false,
                     data: LightData {
-                        uuid: light_uuid(&entity),
+                        shadowmask_key: light_shadowmask_key(&entity),
                         position_range: rect.center.extend(light.range).to_array(),
                         direction_outer: rect
                             .normal
@@ -396,10 +399,11 @@ impl SceneLights {
     }
 }
 
-fn light_uuid(entity: &EntityRef<'_>) -> [u32; 4] {
-    entity
-        .get::<nara_scene::EntityIdentity>()
-        .map_or([0; 4], |identity| super::lightmap::uuid_words(identity.0))
+fn light_shadowmask_key(entity: &EntityRef<'_>) -> [u32; 4] {
+    entity.get::<EntityIdentity>().map_or([0; 4], |identity| {
+        let instance = entity.get::<SceneMember>().map(|member| member.0);
+        super::lightmap::shadowmask_key(instance, identity.0)
+    })
 }
 
 pub(super) struct ViewLights {

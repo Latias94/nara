@@ -7,7 +7,7 @@ use super::*;
 
 #[test]
 #[ignore = "requires a Vulkan WGPU adapter"]
-fn gpu_ddgi_preserves_the_other_three_phases_and_clears_entered_slabs() {
+fn gpu_ddgi_seeds_every_entered_slot_across_signed_scroll_and_full_wrap() {
     let gpu = GpuContext::request(
         wgpu::Instance::new(wgpu::InstanceDescriptor {
             backends: wgpu::Backends::VULKAN,
@@ -18,8 +18,8 @@ fn gpu_ddgi_preserves_the_other_three_phases_and_clears_entered_slabs() {
     .unwrap();
     let device = gpu.device();
     let queue = gpu.queue();
-    let pipeline = crate::compute_pipeline(device, UPDATE, shader::DDGI_UPDATE);
-    let counts = UVec3::new(4, 2, 2);
+    let pipeline = crate::compute_pipeline(device, UPDATE, shader::DDGI_UPDATE, &UPDATE_ENTRIES);
+    let counts = UVec3::new(4, 3, 3);
     let oct = 4;
     let layout = Layout {
         cascade: crate::DdgiCascade3d {
@@ -128,19 +128,22 @@ fn gpu_ddgi_preserves_the_other_three_phases_and_clears_entered_slabs() {
     });
     let mut previous = [seed.clone(), seed];
     let mut state = State::advance(layout, [0.0; 3], Vec3::ZERO, Vec3::ZERO, None, 0.0).0;
-    for frame in 0..6 {
-        let scroll = frame == 4;
-        let origin = if frame >= 4 {
-            [24.0, 0.0, 0.0]
-        } else {
-            [0.0; 3]
-        };
-        let eye = if frame >= 4 {
-            Vec3::new(-22.0, 0.0, 0.0)
-        } else {
-            Vec3::ZERO
-        };
-        let (current, lattice) = State::advance(layout, origin, eye, eye, Some(state), 0.0);
+    // Starting from toroidal slots [2, 3, 0, 1], move one cell forward, one back,
+    // then wrap a full lattice in each direction. A pure rebase leaves the cells unchanged.
+    let cases = [
+        (0.0, 0.0, 0b0000),
+        (0.0, 0.0, 0b0000),
+        (24.0, 0.0, 0b0000),
+        (24.0, 2.0, 0b0100),
+        (24.0, 0.0, 0b0100),
+        (24.0, 8.0, 0b1111),
+        (24.0, -2.0, 0b1111),
+        (24.0, -2.0, 0b0000),
+    ];
+    for (frame, (offset, x, entered)) in cases.into_iter().enumerate() {
+        let eye = Vec3::X * (x - offset as f32);
+        let (current, lattice) =
+            State::advance(layout, [offset, 0.0, 0.0], eye, eye, Some(state), 0.0);
         state = current;
         queue.write_buffer(
             &uniform,
@@ -199,7 +202,10 @@ fn gpu_ddgi_preserves_the_other_three_phases_and_clears_entered_slabs() {
                         let slot_x = x / oct;
                         let probe = (y / oct) * counts.x + slot_x;
                         let actual = data[x as usize];
-                        if probe % 4 == ((frame + 1) % 4) as u32 {
+                        // Coverage uses both alpha channels. An unseeded texel makes its
+                        // probe contribute nothing, even on a later lit resolve.
+                        assert_eq!(actual[3], 0x3c00, "map={map}, probe={probe}, frame={frame}");
+                        if (entered & (1 << slot_x)) != 0 || probe % 4 == ((frame + 1) % 4) as u32 {
                             if map == 0 {
                                 assert_eq!(actual, [0, 0, 0, 0x3c00]);
                             } else {
@@ -210,12 +216,10 @@ fn gpu_ddgi_preserves_the_other_three_phases_and_clears_entered_slabs() {
                                 assert_eq!(actual[2..], [0, 0x3c00]);
                             }
                         } else {
-                            let expected = if scroll && slot_x == 2 {
-                                [0; 4]
-                            } else {
-                                previous[index]
-                            };
-                            assert_eq!(actual, expected, "map={map}, probe={probe}, phase={frame}");
+                            assert_eq!(
+                                actual, previous[index],
+                                "map={map}, probe={probe}, frame={frame}"
+                            );
                         }
                         previous[index] = actual;
                     }

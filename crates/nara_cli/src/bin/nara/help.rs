@@ -120,11 +120,14 @@ Example: nara shot --scene main.scene.ron --out shot.png --cook --trusted
         "bake-lighting" => "Bake diffuse lighting from Cook into authored scene copies.
 
 Usage: nara bake-lighting [project | --project <dir>] [--scene <path|uuid>] [--samples <n>] [--bounces <n>]
-       [--atlas-size <n>] [--output-dir <dir>] [--include-direct] [--dry-run] [--json]
+       [--atlas-size <n>] [--output-dir <dir>] [--mode <indirect|static|mixed-shadowmask>]
+       [--directional] [--include-direct] [--dry-run] [--json]
 
 Outputs default to <assets>/baked-lighting. --dry-run computes coverage without writing files.
---include-direct removes supported static lights from the copy when the bake covers all their
-render layers. Lights spanning baked and uncovered layers fail the bake.
+Indirect mode bakes bounce lighting and retains live lights. Static mode strips baked lights
+when all their render layers are covered. --include-direct selects static mode.
+Mixed-shadowmask mode bakes static shadow visibility and retains live lights.
+--directional stores signed L1 directional lightmaps.
 Example: nara bake-lighting --scene main.scene.ron --dry-run --json
 ",
         _ => return None,

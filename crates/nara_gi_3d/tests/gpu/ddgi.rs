@@ -6,11 +6,10 @@ use nara_asset::{
 };
 use nara_core::{UVec3, Vec3};
 use nara_gi_3d::{DdgiCascade3d, DdgiVolume3d, SscsSettings, SsilSettings};
-use nara_render_3d::{Camera3d, CameraLightingCut3d, GtaoSettings, Material3d, MsaaSamples};
-use nara_scene::{
-    WorldOriginOffset3d, WorldWind3d,
-    spatial::{GlobalTransform3d, Transform3d},
+use nara_render_3d::{
+    Camera3d, CameraLightingCut3d, CameraShading3d, GtaoSettings, Material3d, MsaaSamples,
 };
+use nara_scene::WorldWind3d;
 use nara_world_3d::{
     FogGridDimensions, VolumetricClouds3d, VolumetricFog3d, install_world_3d_features,
 };
@@ -20,7 +19,7 @@ use super::{
     support::{Frame, RenderTest, cuboid},
 };
 
-fn volume() -> DdgiVolume3d {
+pub(super) fn volume() -> DdgiVolume3d {
     DdgiVolume3d {
         near: DdgiCascade3d {
             spacing: 1.5,
@@ -35,16 +34,17 @@ fn volume() -> DdgiVolume3d {
     }
 }
 
-fn sample_floor(frame: &Frame, offset: Vec3) -> f32 {
-    (-6..=6)
-        .flat_map(|x| {
-            (0..6).map(move |z| {
-                let p = Vec3::new(x as f32 * 0.25, 0.002, -1.65 + z as f32 * 0.18) + offset;
-                f32::from(frame.at(p)[0])
-            })
-        })
+pub(super) fn sample_floor(frame: &Frame, offset: Vec3) -> f32 {
+    floor_points()
+        .map(|p| f32::from(frame.at(p + offset)[0]))
         .sum::<f32>()
         / 78.0
+}
+
+fn floor_points() -> impl Iterator<Item = Vec3> {
+    (-6..=6).flat_map(|x| {
+        (0..6).map(move |z| Vec3::new(x as f32 * 0.25, 0.002, -1.65 + z as f32 * 0.18))
+    })
 }
 
 #[test]
@@ -85,19 +85,7 @@ fn ddgi_converges_after_lighting_cut_and_scrolls_across_a_rebase() {
         );
     }
     let shift = Vec3::new(-24.0, 0.0, 0.0);
-    let mut transforms = scene
-        .world
-        .query::<(&mut Transform3d, &mut GlobalTransform3d)>();
-    for (mut transform, mut global) in transforms.iter_mut(&mut scene.world) {
-        transform.translation += shift;
-        *global = GlobalTransform3d::from_transform(*transform);
-    }
-    scene.world.insert_resource(WorldOriginOffset3d {
-        accumulated_offset: (-shift).as_dvec3().to_array(),
-        generation: 1,
-        last_delta: -shift,
-    });
-    scene.pose.w_axis += shift.extend(0.0);
+    scene.rebase(shift);
     let rebased = scene.draw();
     let rebased_light = sample_floor(&rebased, shift);
     assert!(
@@ -113,6 +101,80 @@ fn ddgi_converges_after_lighting_cut_and_scrolls_across_a_rebase() {
         "DDGI floor red means off={baseline:.2}, reset={initial:.2}, warm={warmed:.2}, rebase={rebased_light:.2}, scroll={:.2}",
         sample_floor(&scrolled, shift)
     );
+}
+
+#[test]
+#[ignore = "requires a Vulkan WGPU adapter"]
+fn ddgi_full_wrap_keeps_bounce_coverage_in_both_directions() {
+    let mut scene = RenderTest::new(|_| {});
+    cornell(&mut scene.world);
+    let off = scene.draw();
+    let settings = DdgiVolume3d {
+        intensity: 3.0,
+        ..volume()
+    };
+    let stride = Vec3::X * settings.far.spacing * settings.far.counts.x as f32;
+    scene.world.entity_mut(scene.camera).insert(settings);
+    let first = scene.draw();
+    let lit_points: Vec<_> = floor_points()
+        .filter(|&p| first.at(p)[0] > off.at(p)[0].saturating_add(5))
+        .collect();
+    assert!(lit_points.len() >= 12, "{} lit samples", lit_points.len());
+
+    // A 24-unit move wraps both cascades without crossing the 32-unit camera cut threshold.
+    // Translate the room with the camera to keep the expected lighting at each sample.
+    for (delta, shift, label) in [
+        (stride, stride, "ddgi_full_wrap_forward"),
+        (-stride, Vec3::ZERO, "ddgi_full_wrap_backward"),
+    ] {
+        scene.translate(delta);
+        let frame = scene.draw();
+        for &p in &lit_points {
+            let expected = first.at(p)[0];
+            let actual = frame.at(p + shift)[0];
+            assert!(
+                actual.abs_diff(expected) <= 3,
+                "{label} at {p:?}: {actual} vs {expected}"
+            );
+        }
+        frame.save(label);
+    }
+}
+
+#[test]
+#[ignore = "requires a Vulkan WGPU adapter"]
+fn ddgi_starts_fresh_after_normals_debug_shading() {
+    let mut scene = RenderTest::new(|_| {});
+    cornell(&mut scene.world);
+    scene
+        .world
+        .entity_mut(scene.camera)
+        .insert((volume(), SsilSettings::default()));
+    let cold = scene.draw();
+    for _ in 0..12 {
+        scene.draw();
+    }
+    let warm = scene.draw();
+    assert!(sample_floor(&warm, Vec3::ZERO) > sample_floor(&cold, Vec3::ZERO) + 5.0);
+    assert!(scene.gi_status().diffuse_probes_active);
+
+    scene
+        .world
+        .get_mut::<Camera3d>(scene.camera)
+        .unwrap()
+        .shading = CameraShading3d::Normals;
+    let debug = scene.draw();
+    assert!(!debug.passes().contains(&"3d.shared_prepare"));
+    assert!(!debug.passes().contains(&"3d.opaque_history"));
+    assert!(!scene.gi_status().diffuse_probes_active);
+    scene
+        .world
+        .get_mut::<Camera3d>(scene.camera)
+        .unwrap()
+        .shading = CameraShading3d::Lit;
+    let lit = scene.draw();
+    assert!(scene.gi_status().diffuse_probes_active);
+    assert_eq!(lit.pixels, cold.pixels);
 }
 
 #[test]

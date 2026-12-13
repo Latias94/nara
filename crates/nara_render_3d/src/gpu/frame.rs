@@ -54,7 +54,7 @@ pub(super) struct PbrLightingBindings {
     pub(super) probes: ProbeBinding,
     pub(super) shadows: [wgpu::TextureView; 2],
     pub(super) lightmaps: wgpu::TextureView,
-    pub(super) ambient_visibility: wgpu::TextureView,
+    pub(super) screen_indirect_ao: wgpu::TextureView,
     pub(super) contact_shadows: wgpu::TextureView,
     pub(super) cloud_shadow: Option<wgpu::TextureView>,
 }
@@ -482,7 +482,7 @@ impl FrameData {
             ]);
             entries.extend(light.ibl.entries());
             if key.pass != PbrViewPass::Transmission {
-                entries.push(texture_binding(14, &light.ambient_visibility));
+                entries.push(texture_binding(14, &light.screen_indirect_ao));
             }
             if key.cloud_shadow {
                 let cloud = if let Some(cloud) = &light.cloud_shadow {

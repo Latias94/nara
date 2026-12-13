@@ -57,7 +57,7 @@ struct Light {
     projector_up: vec4f,
     cookie_rect: vec4u,
     cookie_uv: vec4f,
-    uuid: vec4u,
+    shadowmask_key: vec4u,
 };
 
 struct LocalShadowTile {

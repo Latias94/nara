@@ -264,6 +264,72 @@ pub(crate) struct VolumePass {
     draw: Option<wgpu::RenderPipeline>,
 }
 
+struct VolumeLayoutEntries {
+    raymarch: Vec<wgpu::BindGroupLayoutEntry>,
+    resolve: [wgpu::BindGroupLayoutEntry; 7],
+    composite: [wgpu::BindGroupLayoutEntry; 3],
+}
+
+fn layout_entries(raymarch_inputs: &[wgpu::BindGroupLayoutEntry]) -> VolumeLayoutEntries {
+    let compute = wgpu::ShaderStages::COMPUTE;
+    let fragment = wgpu::ShaderStages::FRAGMENT;
+    let depth = |stage| {
+        texture_layout(
+            1,
+            stage,
+            wgpu::TextureSampleType::Depth,
+            wgpu::TextureViewDimension::D2,
+        )
+    };
+    let sampled = |binding, stage| {
+        texture_layout(
+            binding,
+            stage,
+            wgpu::TextureSampleType::Float { filterable: false },
+            wgpu::TextureViewDimension::D2,
+        )
+    };
+    let uniform = |visibility| wgpu::BindGroupLayoutEntry {
+        visibility,
+        ..buffer_layout(0, wgpu::BufferBindingType::Uniform)
+    };
+    let mut raymarch_entries = vec![
+        uniform(compute),
+        depth(compute),
+        storage_image_layout(3),
+        storage_image_layout(6),
+        texture_layout(
+            12,
+            compute,
+            wgpu::TextureSampleType::Float { filterable: true },
+            wgpu::TextureViewDimension::D2,
+        ),
+    ];
+    raymarch_entries.extend_from_slice(raymarch_inputs);
+    VolumeLayoutEntries {
+        raymarch: raymarch_entries,
+        resolve: [
+            uniform(compute),
+            depth(compute),
+            sampled(2, compute),
+            storage_image_layout(3),
+            sampled(7, compute),
+            sampled(8, compute),
+            sampled(9, compute),
+        ],
+        composite: [uniform(fragment), depth(fragment), sampled(2, fragment)],
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn check_volume_layouts(name: &str, inputs: &[wgpu::BindGroupLayoutEntry]) {
+    use nara_render_3d::assert_webgpu_core_layout as check;
+    let entries = layout_entries(inputs);
+    check(&format!("{name} raymarch"), &[&entries.raymarch]);
+    check(&format!("{name} resolve"), &[&entries.resolve]);
+    check(&format!("{name} composite"), &[&entries.composite]);
+}
+
 impl VolumePass {
     pub(crate) fn new<T: Pod>(
         gpu: &mut RenderFeature3dPrepare<'_, '_>,
@@ -274,28 +340,6 @@ impl VolumePass {
         raymarch_inputs: &[wgpu::BindGroupLayoutEntry],
     ) -> Self {
         let device = gpu.device();
-        let compute = wgpu::ShaderStages::COMPUTE;
-        let fragment = wgpu::ShaderStages::FRAGMENT;
-        let depth = |stage| {
-            texture_layout(
-                1,
-                stage,
-                wgpu::TextureSampleType::Depth,
-                wgpu::TextureViewDimension::D2,
-            )
-        };
-        let sampled = |binding, stage| {
-            texture_layout(
-                binding,
-                stage,
-                wgpu::TextureSampleType::Float { filterable: false },
-                wgpu::TextureViewDimension::D2,
-            )
-        };
-        let uniform = |visibility| wgpu::BindGroupLayoutEntry {
-            visibility,
-            ..buffer_layout(0, wgpu::BufferBindingType::Uniform)
-        };
         let pipeline = |entry, entries| {
             let bindings = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
                 label: Some(entry),
@@ -311,32 +355,9 @@ impl VolumePass {
                 bindings,
             )
         };
-        let mut raymarch_entries = vec![
-            uniform(compute),
-            depth(compute),
-            storage_image_layout(3),
-            storage_image_layout(6),
-            texture_layout(
-                12,
-                compute,
-                wgpu::TextureSampleType::Float { filterable: true },
-                wgpu::TextureViewDimension::D2,
-            ),
-        ];
-        raymarch_entries.extend_from_slice(raymarch_inputs);
-        let (raymarch, raymarch_layout) = pipeline("raymarch", &raymarch_entries);
-        let (resolve, resolve_layout) = pipeline(
-            "resolve_history",
-            &[
-                uniform(compute),
-                depth(compute),
-                sampled(2, compute),
-                storage_image_layout(3),
-                sampled(7, compute),
-                sampled(8, compute),
-                sampled(9, compute),
-            ],
-        );
+        let entries = layout_entries(raymarch_inputs);
+        let (raymarch, raymarch_layout) = pipeline("raymarch", &entries.raymarch);
+        let (resolve, resolve_layout) = pipeline("resolve_history", &entries.resolve);
         let dummy_geometry = gpu
             .create_texture(&wgpu::TextureDescriptor {
                 label: Some("nara_volume_fallback_geometry"),
@@ -366,7 +387,7 @@ impl VolumePass {
                 device,
                 label,
                 shader,
-                &[uniform(fragment), depth(fragment), sampled(2, fragment)],
+                &entries.composite,
                 Some(blend),
                 None,
             ),

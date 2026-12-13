@@ -3,7 +3,12 @@ use nara_ecs::{EntityRef, World};
 use nara_render_data::{AmbientCubeGrid3d, RenderLayers};
 use nara_scene::{WorldOriginOffset3d, spatial::Frustum};
 
-use super::super::{CachedQuery, lighting::visible};
+use super::{
+    super::{CachedQuery, lighting::visible},
+    MAX_PROBE_BYTES,
+};
+
+pub(super) const CUBES_PER_VIEW: usize = 16;
 
 type GridQuery = (EntityRef<'static>, &'static AmbientCubeGrid3d);
 
@@ -19,6 +24,18 @@ pub(in crate::gpu) struct AmbientCube {
     pub(super) views: u32,
 }
 
+impl AmbientCube {
+    pub(super) fn byte_size(words: usize) -> usize {
+        3 * 16 + (words * size_of::<u32>()).next_multiple_of(16)
+    }
+}
+
+#[derive(Default)]
+pub(in crate::gpu) struct AmbientGridIssues {
+    pub(in crate::gpu) invalid: u32,
+    pub(in crate::gpu) capacity: u32,
+}
+
 impl AmbientExtractor {
     pub(in crate::gpu) fn capture(
         &mut self,
@@ -26,38 +43,55 @@ impl AmbientExtractor {
         origin: WorldOriginOffset3d,
         views: &[Option<(RenderLayers, Frustum)>],
         cubes: &mut Vec<AmbientCube>,
-    ) {
+    ) -> AmbientGridIssues {
         let mut grids = Vec::new();
+        let mut issues = AmbientGridIssues::default();
         for (entity, grid) in self.query.iter(world) {
-            if !grid.enabled || !visible(&entity) || !grid.is_valid() {
+            if !grid.enabled || !visible(&entity) {
                 continue;
             }
             let local = |point: Vec3| origin.world_f64_to_local(point.as_dvec3().to_array());
-            let Some(bounds) = Aabb3d::new(local(grid.min), local(grid.max)) else {
-                continue;
-            };
-            let size = bounds.max() - bounds.min();
-            if !size.cmpgt(Vec3::ZERO).all() {
-                continue;
-            }
+            let bounds = Aabb3d::new(local(grid.min), local(grid.max))
+                .filter(|bounds| (bounds.max() - bounds.min()).cmpgt(Vec3::ZERO).all());
             let layers = entity.get::<RenderLayers>().copied().unwrap_or_default();
             let mask = views.iter().enumerate().fold(0u32, |mask, (index, view)| {
                 mask | (u32::from(view.is_some_and(|(allow, frustum)| {
-                    allow.intersects(layers) && frustum.intersects_aabb(bounds)
+                    allow.intersects(layers)
+                        && bounds.is_none_or(|bounds| frustum.intersects_aabb(bounds))
                 })) << index)
             });
-            if mask != 0 {
+            if mask == 0 {
+                continue;
+            }
+            if let Some(bounds) = bounds.filter(|_| grid.is_valid()) {
+                let size = bounds.max().as_dvec3() - bounds.min().as_dvec3();
                 grids.push((size.x * size.y * size.z, entity.id(), bounds, mask, grid));
+            } else {
+                issues.invalid |= mask;
             }
         }
-        // The most local layer-matching grid wins per view.
+        // The shader takes the first covering grid for each shaded point.
         grids.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-        let mut covered = 0;
+        let mut counts = [0; nara_render_core::MAX_VIEWS_PER_TARGET];
+        let mut bytes = 0;
         cubes.clear();
         for (_, _, bounds, mask, grid) in grids {
-            let views = mask & !covered;
+            let size = AmbientCube::byte_size(grid.irradiance.0.len());
+            let mut views = 0;
+            for (i, count) in counts.iter_mut().enumerate() {
+                let bit = 1 << i;
+                if mask & bit == 0 {
+                    continue;
+                }
+                if *count == CUBES_PER_VIEW || bytes + size > MAX_PROBE_BYTES {
+                    issues.capacity |= bit;
+                } else {
+                    *count += 1;
+                    views |= bit;
+                }
+            }
             if views != 0 {
-                covered |= views;
+                bytes += size;
                 cubes.push(AmbientCube {
                     bounds,
                     resolution: grid.resolution.to_array(),
@@ -66,5 +100,6 @@ impl AmbientExtractor {
                 });
             }
         }
+        issues
     }
 }

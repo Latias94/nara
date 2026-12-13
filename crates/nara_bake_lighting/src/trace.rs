@@ -535,6 +535,7 @@ impl Tracer {
         grid: &mut AmbientCubeGrid3d,
         seed: u64,
         layers: RenderLayers,
+        stripped_layers: RenderLayers,
         environment: &Environment,
         stop: &impl Fn() -> bool,
     ) -> Result<(), BakeError> {
@@ -555,6 +556,7 @@ impl Tracer {
                         point,
                         seed.wrapping_mul(65_537).wrapping_add(index as u64),
                         layers,
+                        stripped_layers,
                         environment,
                         stop,
                     )?;
@@ -572,6 +574,7 @@ impl Tracer {
         point: Vec3,
         seed: u64,
         layers: RenderLayers,
+        stripped_layers: RenderLayers,
         environment: &Environment,
         stop: &impl Fn() -> bool,
     ) -> Result<[Vec3; 6], BakeError> {
@@ -586,30 +589,47 @@ impl Tracer {
                 * (4.0 / self.samples as f32);
             add_cube(&mut cube, direction, irradiance);
         }
-        if self.include_direct {
-            let ambient = self.ambient(layers);
-            for face in &mut cube {
-                *face += ambient;
-            }
-            for light in self
-                .lights
-                .iter()
-                .filter(|light| layers.intersects(light.layers))
-            {
-                for sample in light.samples_at(point) {
-                    if self.visible(
+        let (ambient, direct) = self.probe_direct(point, layers, stripped_layers);
+        for face in &mut cube {
+            *face += ambient;
+        }
+        for sample in direct {
+            add_cube(&mut cube, sample.direction, sample.radiance / PI);
+        }
+        Ok(cube)
+    }
+
+    fn probe_direct(
+        &self,
+        point: Vec3,
+        layers: RenderLayers,
+        stripped_layers: RenderLayers,
+    ) -> (Vec3, impl Iterator<Item = LightSample> + '_) {
+        let stripped = move |mask: RenderLayers| {
+            layers.intersects(mask) && mask.bits() & !stripped_layers.bits() == 0
+        };
+        let ambient = self
+            .ambient
+            .iter()
+            .filter(|(mask, _)| stripped(*mask))
+            .map(|(_, rgb)| *rgb)
+            .sum();
+        let direct = self
+            .lights
+            .iter()
+            .filter(move |light| stripped(light.layers))
+            .flat_map(move |light| {
+                light.samples_at(point).filter(move |sample| {
+                    self.visible(
                         point,
                         sample.direction,
                         sample.distance,
                         layers,
                         light.shadows_enabled,
-                    ) {
-                        add_cube(&mut cube, sample.direction, sample.radiance / PI);
-                    }
-                }
-            }
-        }
-        Ok(cube)
+                    )
+                })
+            });
+        (ambient, direct)
     }
 
     pub(super) fn probe(
@@ -617,33 +637,19 @@ impl Tracer {
         position: Vec3,
         seed: u64,
         layers: RenderLayers,
+        stripped_layers: RenderLayers,
         environment: &Environment,
         stop: &impl Fn() -> bool,
     ) -> Result<IrradianceSh3d, BakeError> {
         let mut bands = [Vec3::ZERO; 9];
-        if self.include_direct {
-            let [r, g, b] = self.ambient(layers).to_array();
-            add_sh(
-                &mut bands,
-                IrradianceSh3d::from_constant(nara_core::Color::rgb(r, g, b)),
-            );
-            for light in self
-                .lights
-                .iter()
-                .filter(|light| layers.intersects(light.layers))
-            {
-                for sample in light.samples_at(position) {
-                    if self.visible(
-                        position,
-                        sample.direction,
-                        sample.distance,
-                        layers,
-                        light.shadows_enabled,
-                    ) {
-                        project_radiance(&mut bands, sample.direction, sample.radiance);
-                    }
-                }
-            }
+        let (ambient, direct) = self.probe_direct(position, layers, stripped_layers);
+        let [r, g, b] = ambient.to_array();
+        add_sh(
+            &mut bands,
+            IrradianceSh3d::from_constant(nara_core::Color::rgb(r, g, b)),
+        );
+        for sample in direct {
+            project_radiance(&mut bands, sample.direction, sample.radiance);
         }
         for sample in 0..self.samples {
             if sample.is_multiple_of(64) && stop() {

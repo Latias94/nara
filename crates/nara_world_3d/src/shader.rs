@@ -27,6 +27,15 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "render")]
+    fn webgpu_core_cloud_and_godray_layouts() {
+        use crate::{clouds, godrays, gpu::check_volume_layouts};
+
+        check_volume_layouts("Clouds", &clouds::raymarch_inputs());
+        check_volume_layouts("Godrays", &godrays::raymarch_inputs());
+    }
+
+    #[test]
     fn builtin_float_literals_fit_f32() {
         for &(name, wgsl) in builtin::ALL_BUILTINS {
             nara_shader_build::assert_wgsl_float_literals_fit_f32(name, wgsl);

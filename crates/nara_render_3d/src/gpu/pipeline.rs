@@ -209,6 +209,7 @@ pub(super) use groups::{DrawPipeline, FrameMaterial};
 use groups::{GroupKey, MaterialState, TrackedGroup, ValidatedMaterial};
 pub use prewarm::{PsoPrewarmReport, PsoPrewarmTarget};
 pub(super) use requests::MaterialRequests;
+pub use view::scene_lighting_layout_entries;
 pub(super) use view::{PbrViewLayoutKey, PbrViewPass};
 
 pub(super) struct Pipelines {
@@ -244,64 +245,16 @@ pub(super) struct Pipelines {
 
 impl Pipelines {
     pub(super) fn new(device: &wgpu::Device, pipeline_cache: Option<wgpu::PipelineCache>) -> Self {
-        const BOTH: wgpu::ShaderStages = wgpu::ShaderStages::VERTEX_FRAGMENT;
-        const VERTEX: wgpu::ShaderStages = wgpu::ShaderStages::VERTEX;
-        const FRAGMENT: wgpu::ShaderStages = wgpu::ShaderStages::FRAGMENT;
         let layout = |label, entries: &[_]| {
             device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
                 label: Some(label),
                 entries,
             })
         };
-        let [_, specular, _, ibl_sampler] = VIEW_LAYOUT_ENTRIES;
-        let sky_view_layout = layout(
-            "nara_3d_sky_view",
-            &[
-                buffer_entry::<ViewData>(0, FRAGMENT, wgpu::BufferBindingType::Uniform),
-                texture_layout_entry(2),
-                sampler_layout_entry(3),
-                specular,
-                ibl_sampler,
-                storage_entry::<ProbeBufferLayout>(16, FRAGMENT),
-            ],
-        );
-        let atmospheric_sky_layout = layout(
-            "nara_3d_atmospheric_sky_view",
-            &[
-                buffer_entry::<ViewData>(0, FRAGMENT, wgpu::BufferBindingType::Uniform),
-                buffer_entry::<AtmosphereParams>(1, FRAGMENT, wgpu::BufferBindingType::Uniform),
-            ],
-        );
-        let geometry_layout = layout(
-            "nara_3d_geometry",
-            &[
-                storage_entry::<DrawData>(0, BOTH),
-                storage_entry::<[[f32; 4]; 4]>(1, VERTEX),
-                storage_entry::<u32>(2, VERTEX),
-                storage_entry::<SurfaceData>(3, FRAGMENT),
-                storage_entry::<u32>(4, VERTEX),
-            ],
-        );
-        let material_entries: [wgpu::BindGroupLayoutEntry; TEXTURE_SLOTS * 2] =
-            std::array::from_fn(|index| {
-                if index.is_multiple_of(2) {
-                    texture_layout_entry(index as u32)
-                } else {
-                    sampler_layout_entry(index as u32)
-                }
-            });
-        let material_layout = |label, tier: MaterialLayoutTier| {
-            let mut entries = material_entries[..tier.material_texture_slots() * 2].to_vec();
-            if tier == MaterialLayoutTier::FullPbr {
-                entries.retain(|entry| stock_texture_binding(tier, entry.binding));
-                entries[10].ty = wgpu::BindingType::Texture {
-                    sample_type: wgpu::TextureSampleType::Uint,
-                    view_dimension: wgpu::TextureViewDimension::D2Array,
-                    multisampled: false,
-                };
-            }
-            layout(label, &entries)
-        };
+        let sky_view_layout = layout("nara_3d_sky_view", &sky_entries());
+        let atmospheric_sky_layout = layout("nara_3d_atmospheric_sky_view", &atmosphere_entries());
+        let geometry_layout = layout("nara_3d_geometry", &geometry_entries());
+        let material_layout = |label, tier| layout(label, &stock_material_entries(tier));
         let material_full_layout =
             material_layout("nara_3d_material_full", MaterialLayoutTier::FullPbr);
         let material_lean_layout =
@@ -467,7 +420,7 @@ impl Pipelines {
                     self.device
                         .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
                             label: Some("nara_3d_stock_scene_color"),
-                            entries: &[texture_layout_entry(2)],
+                            entries: &TRANSMISSION_ENTRIES,
                         })
                 })
                 .clone();
@@ -508,6 +461,59 @@ impl Pipelines {
         );
         (pipeline, layout)
     }
+}
+
+const TRANSMISSION_ENTRIES: [wgpu::BindGroupLayoutEntry; 1] = [texture_layout_entry(2)];
+
+fn sky_entries() -> [wgpu::BindGroupLayoutEntry; 6] {
+    let [_, specular, _, ibl_sampler] = VIEW_LAYOUT_ENTRIES;
+    let fragment = wgpu::ShaderStages::FRAGMENT;
+    [
+        buffer_entry::<ViewData>(0, fragment, wgpu::BufferBindingType::Uniform),
+        texture_layout_entry(2),
+        sampler_layout_entry(3),
+        specular,
+        ibl_sampler,
+        storage_entry::<ProbeBufferLayout>(16, fragment),
+    ]
+}
+
+fn atmosphere_entries() -> [wgpu::BindGroupLayoutEntry; 2] {
+    let fragment = wgpu::ShaderStages::FRAGMENT;
+    let uniform = wgpu::BufferBindingType::Uniform;
+    [
+        buffer_entry::<ViewData>(0, fragment, uniform),
+        buffer_entry::<AtmosphereParams>(1, fragment, uniform),
+    ]
+}
+
+fn geometry_entries() -> [wgpu::BindGroupLayoutEntry; 5] {
+    let vertex = wgpu::ShaderStages::VERTEX;
+    [
+        storage_entry::<DrawData>(0, wgpu::ShaderStages::VERTEX_FRAGMENT),
+        storage_entry::<[[f32; 4]; 4]>(1, vertex),
+        storage_entry::<u32>(2, vertex),
+        storage_entry::<SurfaceData>(3, wgpu::ShaderStages::FRAGMENT),
+        storage_entry::<u32>(4, vertex),
+    ]
+}
+
+fn stock_material_entries(tier: MaterialLayoutTier) -> Vec<wgpu::BindGroupLayoutEntry> {
+    (0..(TEXTURE_SLOTS * 2) as u32)
+        .filter(|&binding| stock_texture_binding(tier, binding))
+        .map(|binding| match binding {
+            10 if tier == MaterialLayoutTier::FullPbr => wgpu::BindGroupLayoutEntry {
+                ty: wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Uint,
+                    view_dimension: wgpu::TextureViewDimension::D2Array,
+                    multisampled: false,
+                },
+                ..texture_layout_entry(binding)
+            },
+            _ if binding.is_multiple_of(2) => texture_layout_entry(binding),
+            _ => sampler_layout_entry(binding),
+        })
+        .collect()
 }
 
 fn create_custom_layout(
@@ -612,7 +618,7 @@ fn custom_entry(binding: u32, kind: Material3dBindingKind) -> wgpu::BindGroupLay
     }
 }
 
-fn depth_texture_entry(
+pub(super) fn depth_texture_entry(
     binding: u32,
     view_dimension: wgpu::TextureViewDimension,
 ) -> wgpu::BindGroupLayoutEntry {
@@ -636,7 +642,7 @@ fn storage_entry<T>(binding: u32, visibility: wgpu::ShaderStages) -> wgpu::BindG
     )
 }
 
-fn buffer_entry<T>(
+pub(super) fn buffer_entry<T>(
     binding: u32,
     visibility: wgpu::ShaderStages,
     ty: wgpu::BufferBindingType,

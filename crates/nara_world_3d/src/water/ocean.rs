@@ -109,22 +109,32 @@ pub(super) struct OceanCompute {
     update: [wgpu::ComputePipeline; 4],
 }
 
+fn layout_entries() -> [wgpu::BindGroupLayoutEntry; 5] {
+    let buffer = |binding, ty| wgpu::BindGroupLayoutEntry {
+        visibility: wgpu::ShaderStages::COMPUTE,
+        ..buffer_layout(binding, ty)
+    };
+    let storage = wgpu::BufferBindingType::Storage { read_only: false };
+    [
+        buffer(0, wgpu::BufferBindingType::Uniform),
+        buffer(1, storage),
+        buffer(2, storage),
+        array_storage_layout(3),
+        array_storage_layout(4),
+    ]
+}
+
+#[cfg(test)]
+#[test]
+fn webgpu_core_ocean_layout() {
+    nara_render_3d::assert_webgpu_core_layout(OCEAN_LABEL, &[&layout_entries()]);
+}
+
 impl OceanCompute {
     pub(super) fn new(device: &wgpu::Device) -> Self {
-        let buffer = |binding, ty| wgpu::BindGroupLayoutEntry {
-            visibility: wgpu::ShaderStages::COMPUTE,
-            ..buffer_layout(binding, ty)
-        };
-        let storage = wgpu::BufferBindingType::Storage { read_only: false };
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some(OCEAN_LABEL),
-            entries: &[
-                buffer(0, wgpu::BufferBindingType::Uniform),
-                buffer(1, storage),
-                buffer(2, storage),
-                array_storage_layout(3),
-                array_storage_layout(4),
-            ],
+            entries: &layout_entries(),
         });
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some(OCEAN_LABEL),

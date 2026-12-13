@@ -2,11 +2,11 @@ use std::collections::HashMap;
 
 use bytemuck::{Pod, Zeroable};
 use nara_core::{Mat4, Vec3};
-use nara_ecs::World;
+use nara_ecs::{Entity, World};
 use nara_render_3d::{
-    FeatureDescriptor, FeatureFlags, FeatureHook, FeatureTextureWrite, Render3dShared,
-    RenderFeature3d, RenderFeature3dPrepare, RenderFeature3dStage, RenderFeature3dView,
-    ScreenLightingFallbacks, ViewBlackboard,
+    Camera3d, CameraShading3d, FeatureDescriptor, FeatureFlags, FeatureHook, FeatureTextureWrite,
+    Render3dShared, RenderFeature3d, RenderFeature3dPrepare, RenderFeature3dStage,
+    RenderFeature3dView, ScreenLightingFallbacks, ViewBlackboard,
 };
 use nara_render_core::{
     ExtractedView, RenderFramePacket, RenderPresentationStamp, RenderTarget, RenderViewId,
@@ -17,9 +17,9 @@ use nara_render_core::{
 };
 
 use crate::{
-    DdgiVolume3d,
+    DdgiVolume3d, compute_entry, sampled,
     screen::{ScreenCamera, viewport_extent},
-    shader,
+    shader, storage, uniform,
 };
 
 mod lattice;
@@ -30,14 +30,43 @@ use lattice::{FORMAT, LatticeUniform, Layout, State};
 
 const UPDATE: &str = "nara_3d_ddgi_update";
 const RESOLVE: &str = "nara_3d_ddgi_resolve";
+const FLOAT: wgpu::BindingType = sampled(wgpu::TextureSampleType::Float { filterable: false });
+const DEPTH: wgpu::BindingType = sampled(wgpu::TextureSampleType::Depth);
+pub(super) const UPDATE_ENTRIES: [wgpu::BindGroupLayoutEntry; 8] = [
+    compute_entry(0, uniform::<Update>()),
+    compute_entry(1, FLOAT),
+    compute_entry(2, FLOAT),
+    compute_entry(3, storage(FORMAT)),
+    compute_entry(4, storage(FORMAT)),
+    compute_entry(5, DEPTH),
+    compute_entry(6, FLOAT),
+    compute_entry(7, FLOAT),
+];
+pub(super) const RESOLVE_ENTRIES: [wgpu::BindGroupLayoutEntry; 8] = [
+    compute_entry(0, uniform::<Resolve>()),
+    compute_entry(1, DEPTH),
+    compute_entry(2, FLOAT),
+    compute_entry(3, FLOAT),
+    compute_entry(4, FLOAT),
+    compute_entry(5, FLOAT),
+    compute_entry(6, FLOAT),
+    compute_entry(7, storage(FORMAT)),
+];
 type ViewKey = (RenderTarget, RenderViewId);
 
 #[derive(Default)]
 pub(super) struct DiffuseProbes {
     settings: HashMap<RenderViewId, DdgiVolume3d>,
-    committed: HashMap<ViewKey, (RenderPresentationStamp, [State; 2])>,
+    committed: HashMap<ViewKey, Committed>,
     pending: HashMap<ViewKey, [State; 2]>,
+    retired: Vec<(ViewKey, RenderPresentationStamp)>,
     gpu: Option<Pipelines>,
+}
+
+struct Committed {
+    camera: Entity,
+    stamp: RenderPresentationStamp,
+    states: [State; 2],
 }
 
 struct Pipelines {
@@ -89,10 +118,38 @@ impl RenderFeature3d for DiffuseProbes {
                 .iter()
                 .flat_map(|frame| frame.views())
                 .filter_map(|view| {
+                    if view.mapping_3d().is_none()
+                        || world
+                            .get::<Camera3d>(view.camera_entity)
+                            .is_some_and(|camera| camera.shading != CameraShading3d::Lit)
+                    {
+                        return None;
+                    }
                     let settings = world.get::<DdgiVolume3d>(view.camera_entity)?.sanitized();
                     (settings.enabled && settings.intensity > 0.0).then_some((view.id, settings))
                 }),
         );
+    }
+
+    fn begin_frame_extraction(
+        &mut self,
+        world: &World,
+        frames: &[&RenderFramePacket],
+        complete: bool,
+    ) {
+        self.pending.clear();
+        self.retired.clear();
+        self.retired
+            .extend(self.committed.iter().filter_map(|(&key, sample)| {
+                let (target, id) = key;
+                let missing = world.get_entity(sample.camera).is_err()
+                    || (complete
+                        && !frames.iter().any(|frame| {
+                            frame.temporal_target() == target
+                                && frame.views().iter().any(|view| view.id == id)
+                        }));
+                missing.then_some((key, sample.stamp))
+            }));
     }
 
     fn is_active_for_view(&self, view: &ExtractedView) -> bool {
@@ -119,13 +176,23 @@ impl RenderFeature3d for DiffuseProbes {
         gpu: &mut RenderFeature3dPrepare<'_, '_>,
         board: &mut ViewBlackboard<'_, '_>,
     ) -> Result<(), WgpuRenderError> {
-        let view = board.attachments();
+        let view = board.attachments().clone();
         let output = board.write(Render3dShared::SCREEN_INDIRECT)?.0;
         let volume = self.settings[&view.view.id];
         let key = (view.temporal.target, view.view.id);
         let pipelines = self.gpu.get_or_insert_with(|| Pipelines {
-            update: super::compute_pipeline(gpu.device(), UPDATE, shader::DDGI_UPDATE),
-            resolve: super::compute_pipeline(gpu.device(), RESOLVE, shader::DDGI_RESOLVE),
+            update: super::compute_pipeline(
+                gpu.device(),
+                UPDATE,
+                shader::DDGI_UPDATE,
+                &UPDATE_ENTRIES,
+            ),
+            resolve: super::compute_pipeline(
+                gpu.device(),
+                RESOLVE,
+                shader::DDGI_RESOLVE,
+                &RESOLVE_ENTRIES,
+            ),
             neutral: ScreenLightingFallbacks::new(gpu.device(), gpu.queue()),
         });
         let requests = textures(volume)
@@ -137,10 +204,11 @@ impl RenderFeature3d for DiffuseProbes {
                 history.map(|pair| pair.current.clone()),
             ),
             Err(WgpuRenderError::Capacity(_) | WgpuRenderError::TargetsBusy) => {
+                board.report_ddgi_history_budget(false);
                 return resolve(
                     gpu,
                     pipelines,
-                    view,
+                    &view,
                     output,
                     &[neutral; 4],
                     [LatticeUniform::zeroed(); 2],
@@ -149,9 +217,22 @@ impl RenderFeature3d for DiffuseProbes {
             }
             Err(error) => return Err(error),
         };
-        let scene_history = scene_history(gpu, view)?;
+        let scene_history = match scene_history(gpu, &view) {
+            Ok(history) => history,
+            Err(WgpuRenderError::Capacity(_) | WgpuRenderError::TargetsBusy) => {
+                board.report_ddgi_history_budget(true);
+                None
+            }
+            Err(error) => return Err(error),
+        };
         let layouts = Layout::pair(volume);
-        let committed = self.committed.get(&key).map(|(_, states)| states);
+        // Debug frames leave both probe and radiance slots unwritten. The core history
+        // pool requires consecutive writes, so returning to Lit starts fresh.
+        let committed = self
+            .committed
+            .get(&key)
+            .filter(|sample| sample.camera == view.view.camera_entity)
+            .map(|sample| &sample.states);
         let pairs = std::array::from_fn::<_, 2, _>(|index| {
             let valid = previous[index * 2..index * 2 + 2]
                 .iter()
@@ -180,7 +261,7 @@ impl RenderFeature3d for DiffuseProbes {
             update(
                 gpu,
                 pipelines,
-                view,
+                &view,
                 *lattice,
                 input,
                 scene_history.as_ref(),
@@ -192,7 +273,7 @@ impl RenderFeature3d for DiffuseProbes {
         resolve(
             gpu,
             pipelines,
-            view,
+            &view,
             output,
             &current.each_ref(),
             pairs.map(|(_, uniform)| uniform),
@@ -204,6 +285,11 @@ impl RenderFeature3d for DiffuseProbes {
 
     fn finish_target(&mut self, frame: &RenderFramePacket, submitted: bool) {
         let target = frame.temporal_target();
+        if submitted {
+            self.committed.retain(|&(other, id), _| {
+                other != target || frame.views().iter().any(|view| view.id == id)
+            });
+        }
         for view in frame.views() {
             let key = (target, view.id);
             if let Some(state) = self.pending.remove(&key)
@@ -211,27 +297,48 @@ impl RenderFeature3d for DiffuseProbes {
             {
                 self.committed
                     .retain(|&(other, id), _| id != view.id || other == target);
-                self.committed
-                    .insert(key, (frame.presentation_stamp(), state));
+                self.committed.insert(
+                    key,
+                    Committed {
+                        camera: view.camera_entity,
+                        stamp: frame.presentation_stamp(),
+                        states: state,
+                    },
+                );
             } else if submitted {
                 self.committed.remove(&key);
             }
         }
     }
 
-    fn finish_frame_extraction(&mut self, _: bool) {
-        self.pending.clear();
+    fn finish_frame_extraction(&mut self, submitted: bool) {
+        if submitted {
+            for &(key, stamp) in &self.retired {
+                if self
+                    .committed
+                    .get(&key)
+                    .is_some_and(|sample| sample.stamp == stamp)
+                {
+                    self.committed.remove(&key);
+                }
+            }
+        }
+        self.retired.clear();
+        if !submitted {
+            self.pending.clear();
+        }
     }
 
     fn retire_targets(&mut self, retired: &dyn Fn(RenderTarget, RenderPresentationStamp) -> bool) {
         self.committed
-            .retain(|&(target, _), (stamp, _)| !retired(target, *stamp));
+            .retain(|&(target, _), sample| !retired(target, sample.stamp));
     }
 
     fn clear_caches(&mut self) {
         self.gpu = None;
         self.pending.clear();
         self.committed.clear();
+        self.retired.clear();
     }
 }
 
@@ -246,18 +353,74 @@ fn scene_history(
     gpu: &mut RenderFeature3dPrepare<'_, '_>,
     view: &RenderFeature3dView<'_>,
 ) -> Result<Option<[wgpu::TextureView; 2]>, WgpuRenderError> {
+    let requests = Render3dShared::opaque_history_descriptors(view.attachment_extent)
+        .map(|(slot, descriptor)| (slot, descriptor, false));
+    let [radiance, depth] = gpu.prepare_history_group(view.view.id, requests)?;
     if view.temporal.reset_lighting {
         return Ok(None);
     }
-    let requests = Render3dShared::opaque_history_descriptors(view.attachment_extent)
-        .map(|(slot, descriptor)| (slot, descriptor, false));
-    match gpu.prepare_history_group(view.view.id, requests) {
-        Ok([radiance, depth]) => Ok(radiance
-            .prev
-            .zip(depth.prev)
-            .map(|(radiance, depth)| [radiance.clone(), depth.clone()])),
-        Err(WgpuRenderError::Capacity(_) | WgpuRenderError::TargetsBusy) => Ok(None),
-        Err(error) => Err(error),
+    Ok(radiance
+        .prev
+        .zip(depth.prev)
+        .map(|(radiance, depth)| [radiance.clone(), depth.clone()]))
+}
+
+#[cfg(test)]
+#[test]
+fn committed_probes_prune_destroyed_cameras_across_image_targets() {
+    use nara_core::Color;
+    use nara_render_3d::Projection3d;
+    use nara_render_core::{
+        Extent2d, ExtractedViews, RenderFrameSourceGeneration, RenderImage2d, RenderImagePacket,
+        ViewportRect, build_image_render_frame_packet,
+    };
+
+    let mut world = World::new();
+    let mut feature = DiffuseProbes::default();
+    let layout = Layout::pair(DdgiVolume3d::default());
+    let states =
+        layout.map(|layout| State::advance(layout, [0.0; 3], Vec3::ZERO, Vec3::ZERO, None, 0.9).0);
+    let generation = RenderFrameSourceGeneration::try_acquire().unwrap();
+    let extent = Extent2d::new(16, 16).unwrap();
+    let viewport = ViewportRect::from_extent(extent).unwrap();
+    let mut last_camera = None;
+    for i in 0..80 {
+        if let Some(camera) = last_camera {
+            world.despawn(camera);
+        }
+        let camera = world.spawn(Camera3d::default()).id();
+        let id = RenderViewId::try_acquire().unwrap();
+        let image =
+            RenderImagePacket::new(RenderImage2d::allocate_handle().unwrap(), extent).unwrap();
+        let target = RenderTarget::Image(image.image());
+        let mut views = ExtractedViews::default();
+        views.push(ExtractedView::from_camera(
+            id,
+            camera,
+            target,
+            viewport,
+            Projection3d::default()
+                .view_mapping(Mat4::IDENTITY, viewport)
+                .unwrap(),
+            0,
+            Some(Color::BLACK),
+        ));
+        let frame = build_image_render_frame_packet(generation, i, &views, image)
+            .unwrap()
+            .unwrap();
+        feature.begin_frame_extraction(&world, &[&frame], false);
+        feature.pending.insert((target, id), states);
+        feature.finish_frame_extraction(false);
+        assert!(feature.pending.is_empty());
+        assert_eq!(feature.committed.len(), usize::from(last_camera.is_some()));
+
+        feature.begin_frame_extraction(&world, &[&frame], false);
+        feature.pending.insert((target, id), states);
+        feature.finish_frame_extraction(true);
+        feature.finish_target(&frame, true);
+        assert_eq!(feature.committed.len(), 1);
+        assert_eq!(feature.committed[&(target, id)].camera, camera);
+        last_camera = Some(camera);
     }
 }
 
@@ -362,7 +525,7 @@ fn resolve(
         texture_binding(1, depth),
         texture_binding(
             2,
-            view.ambient_visibility
+            view.screen_indirect_ao
                 .unwrap_or(&pipelines.neutral.indirect),
         ),
         texture_binding(3, maps[0]),

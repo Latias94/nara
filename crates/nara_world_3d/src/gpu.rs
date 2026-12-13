@@ -18,6 +18,8 @@ pub(crate) use resources::{
     repeat_linear_sampler, sampler_entry, sampler_layout, storage_image_layout, texture_entry,
     texture_layout, uniform_buffer, uniform_entry,
 };
+#[cfg(test)]
+pub(crate) use volume::check_volume_layouts;
 pub(crate) use volume::{
     VolumeAtmospheres, VolumeInputs, VolumePass, VolumeView, VolumeWind,
     rebase_previous_raster_clip, volume_extent, volume_texture,

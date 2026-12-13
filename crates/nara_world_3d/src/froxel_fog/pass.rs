@@ -708,69 +708,123 @@ struct FogPipelines {
     white: wgpu::TextureView,
 }
 
+struct FogLayoutEntries {
+    inject: [wgpu::BindGroupLayoutEntry; 3],
+    light: [wgpu::BindGroupLayoutEntry; 4],
+    integrate: [wgpu::BindGroupLayoutEntry; 6],
+}
+
+fn fog_layout_entries() -> FogLayoutEntries {
+    use wgpu::{
+        BufferBindingType, SamplerBindingType,
+        TextureViewDimension::{D2, D3},
+    };
+    let uniform = |visibility| wgpu::BindGroupLayoutEntry {
+        visibility,
+        ..buffer_layout(0, BufferBindingType::Uniform)
+    };
+    let storage = |binding| wgpu::BindGroupLayoutEntry {
+        ty: wgpu::BindingType::StorageTexture {
+            access: wgpu::StorageTextureAccess::WriteOnly,
+            format: FORMAT,
+            view_dimension: D3,
+        },
+        ..storage_image_layout(binding)
+    };
+    let sample = |binding, stage, dimension| texture_layout(binding, stage, FILTERABLE, dimension);
+    let linear = |stage| sampler_layout(3, stage, SamplerBindingType::Filtering);
+    FogLayoutEntries {
+        inject: [
+            uniform(COMPUTE),
+            wgpu::BindGroupLayoutEntry {
+                visibility: COMPUTE,
+                ..buffer_layout(1, BufferBindingType::Storage { read_only: true })
+            },
+            storage(2),
+        ],
+        light: [
+            uniform(FRAGMENT),
+            sample(1, FRAGMENT, D3),
+            sample(2, FRAGMENT, D2),
+            linear(FRAGMENT),
+        ],
+        integrate: [
+            uniform(COMPUTE),
+            sample(1, COMPUTE, D2),
+            sample(2, COMPUTE, D3),
+            linear(COMPUTE),
+            storage(4),
+            storage(5),
+        ],
+    }
+}
+
+fn composite_entries(multisampled: bool) -> [wgpu::BindGroupLayoutEntry; 3] {
+    use wgpu::{
+        BufferBindingType, TextureSampleType,
+        TextureViewDimension::{D2, D3},
+    };
+    let uniform = |visibility| wgpu::BindGroupLayoutEntry {
+        visibility,
+        ..buffer_layout(0, BufferBindingType::Uniform)
+    };
+    [
+        uniform(FRAGMENT),
+        wgpu::BindGroupLayoutEntry {
+            ty: wgpu::BindingType::Texture {
+                sample_type: TextureSampleType::Depth,
+                view_dimension: D2,
+                multisampled,
+            },
+            ..texture_layout(1, FRAGMENT, TextureSampleType::Depth, D2)
+        },
+        wgpu::BindGroupLayoutEntry {
+            visibility: FRAGMENT,
+            ty: wgpu::BindingType::StorageTexture {
+                access: wgpu::StorageTextureAccess::ReadOnly,
+                format: FORMAT,
+                view_dimension: D3,
+            },
+            ..storage_image_layout(2)
+        },
+    ]
+}
+
+#[cfg(test)]
+#[test]
+fn webgpu_core_froxel_layouts() {
+    use nara_render_3d::assert_webgpu_core_layout as check;
+    let entries = fog_layout_entries();
+    check("Froxel inject", &[&entries.inject]);
+    check(
+        "Froxel light",
+        &[
+            &nara_render_3d::scene_lighting_layout_entries(),
+            &entries.light,
+        ],
+    );
+    check("Froxel integrate", &[&entries.integrate]);
+    for multisampled in [false, true] {
+        check("Froxel composite", &[&composite_entries(multisampled)]);
+    }
+}
+
 impl FogPipelines {
     fn new(
         device: &wgpu::Device,
         lighting: &wgpu::BindGroupLayout,
         white: wgpu::TextureView,
     ) -> Self {
-        use wgpu::{
-            BufferBindingType, SamplerBindingType, TextureSampleType,
-            TextureViewDimension::{D2, D3},
-        };
-
         let layout = |label, entries: &[_]| {
             device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
                 label: Some(label),
                 entries,
             })
         };
-        let uniform = |visibility| wgpu::BindGroupLayoutEntry {
-            visibility,
-            ..buffer_layout(0, BufferBindingType::Uniform)
-        };
-        let storage = |binding| wgpu::BindGroupLayoutEntry {
-            ty: wgpu::BindingType::StorageTexture {
-                access: wgpu::StorageTextureAccess::WriteOnly,
-                format: FORMAT,
-                view_dimension: D3,
-            },
-            ..storage_image_layout(binding)
-        };
-        let sample =
-            |binding, stage, dimension| texture_layout(binding, stage, FILTERABLE, dimension);
-        let linear = |stage| sampler_layout(3, stage, SamplerBindingType::Filtering);
-        let inject_layout = layout(
-            "froxel injection",
-            &[
-                uniform(COMPUTE),
-                wgpu::BindGroupLayoutEntry {
-                    visibility: COMPUTE,
-                    ..buffer_layout(1, BufferBindingType::Storage { read_only: true })
-                },
-                storage(2),
-            ],
-        );
-        let light_layout = layout(
-            "froxel lighting",
-            &[
-                uniform(FRAGMENT),
-                sample(1, FRAGMENT, D3),
-                sample(2, FRAGMENT, D2),
-                linear(FRAGMENT),
-            ],
-        );
-        let integrate_layout = layout(
-            "froxel integration",
-            &[
-                uniform(COMPUTE),
-                sample(1, COMPUTE, D2),
-                sample(2, COMPUTE, D3),
-                linear(COMPUTE),
-                storage(4),
-                storage(5),
-            ],
-        );
+        let entries = fog_layout_entries();
+        let inject_layout = layout("froxel injection", &entries.inject);
+        let light_layout = layout("froxel lighting", &entries.light);
+        let integrate_layout = layout("froxel integration", &entries.integrate);
         let pipeline_layout = |label, bind_group_layouts: &[Option<&wgpu::BindGroupLayout>]| {
             device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: Some(label),
@@ -820,29 +874,7 @@ impl FogPipelines {
         });
         let apply =
             [(false, FROXEL_APPLY), (true, FROXEL_APPLY_MSAA)].map(|(multisampled, source)| {
-                let group = layout(
-                    "froxel composite",
-                    &[
-                        uniform(FRAGMENT),
-                        wgpu::BindGroupLayoutEntry {
-                            ty: wgpu::BindingType::Texture {
-                                sample_type: TextureSampleType::Depth,
-                                view_dimension: D2,
-                                multisampled,
-                            },
-                            ..texture_layout(1, FRAGMENT, TextureSampleType::Depth, D2)
-                        },
-                        wgpu::BindGroupLayoutEntry {
-                            visibility: FRAGMENT,
-                            ty: wgpu::BindingType::StorageTexture {
-                                access: wgpu::StorageTextureAccess::ReadOnly,
-                                format: FORMAT,
-                                view_dimension: D3,
-                            },
-                            ..storage(2)
-                        },
-                    ],
-                );
+                let group = layout("froxel composite", &composite_entries(multisampled));
                 let pipeline = pipeline_layout("froxel composite", &[Some(&group)]);
                 (
                     group,

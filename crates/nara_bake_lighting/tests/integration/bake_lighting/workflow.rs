@@ -1,6 +1,8 @@
 use std::collections::BTreeSet;
 
-use nara_asset::model::{ModelAsset, ModelNode, ModelPrimitive};
+use nara_asset::model::{
+    ModelAsset, ModelLight, ModelLightKind, ModelLocalAxes, ModelNode, ModelPrimitive,
+};
 use nara_core::Affine3A;
 use nara_render_data::{AtmosphericSky3d, RenderLayers};
 use nara_scene::components::ModelScene3dSource;
@@ -390,6 +392,199 @@ fn repeated_model_draws_have_distinct_atlases_and_skipped_draws_have_no_binding(
         }
     }
     assert_eq!(atlases.len(), 2);
+}
+
+#[test]
+fn mixed_shadowmask_keeps_the_light_from_a_separate_light_only_model() {
+    let project = tempfile::tempdir().unwrap();
+    let root = project.path();
+    fixture(root);
+    let node = ModelNode {
+        id: entity(30),
+        name: "Root".into(),
+        parent: None,
+        local_transform: Affine3A::IDENTITY,
+        primitives: vec![],
+        skin: None,
+        morph_weights: None,
+        camera: None,
+        light: None,
+    };
+    let light = ModelAsset::new(vec![ModelNode {
+        light: Some(ModelLight {
+            name: Some("Baked sun".into()),
+            intensity: 8.0,
+            color: Vec3::ONE.into(),
+            kind: ModelLightKind::Directional,
+            local_axes: ModelLocalAxes {
+                right: Vec3::X,
+                up: Vec3::NEG_Z,
+                forward: Vec3::NEG_Y,
+            },
+        }),
+        ..node.clone()
+    }])
+    .unwrap();
+    let receiver = ModelAsset::new(vec![ModelNode {
+        primitives: vec![ModelPrimitive {
+            mesh: primary(1),
+            material: Some(primary(11)),
+        }],
+        ..node
+    }])
+    .unwrap();
+    for (id, model) in [(23, light), (24, receiver)] {
+        write_product(root, "model", id, &model.encode_cooked().unwrap());
+    }
+    edit_scene(&root.join("assets/box.scene.ron"), |scene| {
+        scene.entities.clear();
+        for id in [23, 24] {
+            let mut row = SceneEntity::new(entity(id), "Model instance");
+            row.set(&ModelScene3dSource {
+                model: primary(id),
+                material: None,
+                enable_cameras: false,
+                enable_shadows: true,
+                animation_root: None,
+                collider: "none".into(),
+            })
+            .unwrap();
+            if id == 24 {
+                row.set(&Lightmap3dSource::default()).unwrap();
+            }
+            scene.entities.push(row);
+        }
+    });
+    cook(root);
+    let report = json(run(
+        root,
+        BakeLightingOptions {
+            mode: BakeLightingMode::MixedShadowmask,
+            directional_lightmaps: true,
+            samples: 1,
+            atlas_size: 64,
+            ..Default::default()
+        },
+    ));
+    let bytes = read_output(root, &report);
+    let scene = CookedScene::parse(&bytes).unwrap();
+    let registry = registry();
+    let prepared = scene.prepare(&registry).unwrap();
+    let atlas = prepared
+        .rows()
+        .find_map(|row| row.get::<LightmapAtlas3d>())
+        .unwrap();
+    assert!(atlas.page_layout().directional);
+    assert_eq!(atlas.page_layout().pages_per_set(), 5);
+    assert_eq!(atlas.layer_count(), 5);
+    let [light] = atlas.page_layout().shadowmask_lights.as_slice() else {
+        panic!("expected one shadowmask light")
+    };
+    assert!(
+        prepared
+            .row(*light)
+            .unwrap()
+            .get::<DirectionalLight>()
+            .unwrap()
+            .shadows_enabled
+    );
+    assert!(
+        prepared
+            .row(entity(23))
+            .unwrap()
+            .get::<ModelScene3dSource>()
+            .is_none()
+    );
+    assert_delivered(
+        root,
+        report["scenes"][0]["baked_asset_id"].as_str().unwrap(),
+        &bytes,
+    );
+}
+
+#[test]
+fn static_without_lightmaps_keeps_direct_light_out_of_probe_and_grid() {
+    check_static_volume_lighting(false);
+}
+
+#[test]
+fn static_bakes_only_stripped_lights_into_probes_and_grids() {
+    check_static_volume_lighting(true);
+}
+
+fn check_static_volume_lighting(with_lightmap: bool) {
+    let project = tempfile::tempdir().unwrap();
+    let root = project.path();
+    fixture(root);
+    let masks = [
+        RenderLayers::DEFAULT,
+        RenderLayers::layer(1),
+        RenderLayers::from_layers(&[0, 1]),
+    ];
+    edit_scene(&root.join("assets/box.scene.ron"), |scene| {
+        scene
+            .entities
+            .retain(|row| with_lightmap && row.id == entity(1));
+        for (i, layers) in masks.into_iter().enumerate() {
+            let mut volume = SceneEntity::new(entity(30 + i as u8), "Lighting volume");
+            volume.set(&layers).unwrap();
+            volume.set(&AmbientCubeGrid3d::default()).unwrap();
+            volume.set(&IrradianceProbe3d::default()).unwrap();
+            scene.entities.push(volume);
+        }
+        for (i, color) in [Color::rgb(1.0, 0.0, 0.0), Color::rgb(0.0, 1.0, 0.0)]
+            .into_iter()
+            .enumerate()
+        {
+            let mut light = SceneEntity::new(entity(40 + i as u8), "Light");
+            light.set(&masks[i]).unwrap();
+            light
+                .set(&AmbientLight {
+                    color,
+                    intensity: 0.3,
+                })
+                .unwrap();
+            light
+                .set(&DirectionalLight {
+                    color,
+                    intensity: 4.0,
+                    shadows_enabled: false,
+                })
+                .unwrap();
+            scene.entities.push(light);
+        }
+    });
+    cook(root);
+    let report = json(run(
+        root,
+        BakeLightingOptions {
+            mode: BakeLightingMode::Static,
+            samples: 1,
+            bounces: 0,
+            atlas_size: 64,
+            ..Default::default()
+        },
+    ));
+    let bytes = read_output(root, &report);
+    let scene = CookedScene::parse(&bytes).unwrap();
+    let registry = registry();
+    let prepared = scene.prepare(&registry).unwrap();
+    for i in 0..3 {
+        let volume = prepared.row(entity(30 + i)).unwrap();
+        let probe = volume.get::<IrradianceProbe3d>().unwrap();
+        let rgb = probe.sh.evaluate(Vec3::Z);
+        let grid = volume.get::<AmbientCubeGrid3d>().unwrap();
+        assert_eq!(rgb.y, 0.0, "live green light leaked into probe {i}");
+        assert!(grid.irradiance.0.iter().all(|word| (word >> 9) & 511 == 0));
+        let baked = with_lightmap && i != 1;
+        assert_eq!(rgb.x > 0.1, baked);
+        assert_eq!(grid.irradiance.0.iter().any(|word| word & 511 != 0), baked);
+    }
+    for (id, live) in [(40, !with_lightmap), (41, true)] {
+        let light = prepared.row(entity(id)).unwrap();
+        assert_eq!(light.get::<AmbientLight>().is_some(), live);
+        assert_eq!(light.get::<DirectionalLight>().is_some(), live);
+    }
 }
 
 #[test]

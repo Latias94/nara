@@ -54,7 +54,7 @@ fn vs_shadow(base: Vertex, @builtin(vertex_index) vertex_index: u32, @builtin(in
 }
 
 @if(PBR_LIT && !PBR_TRANSMISSION)
-@group(0) @binding(14) var ambient_visibility: texture_2d<f32>;
+@group(0) @binding(14) var screen_indirect_ao: texture_2d<f32>;
 
 @if(PBR_LIT)
 @group(0) @binding(25) var sscs_mask: texture_storage_2d<r32float, read>;
@@ -72,13 +72,23 @@ fn specular_occlusion(no_v: f32, visibility: f32, roughness: f32) -> f32 {
     return clamp(pow(base, exp2(-16.0 * alpha - 1.0)) - 1.0 + visibility, 0.0, 1.0);
 }
 
-fn screen_indirect(pixel: vec2f, opaque_depth: bool) -> vec4f {
+fn load_screen_indirect_ao(pixel: vec2f, opaque_depth: bool) -> vec4f {
     // Resolved opaque depth does not describe translucent surfaces.
     @if(PBR_LIT && !PBR_TRANSMISSION) if opaque_depth {
-        let maximum = textureDimensions(ambient_visibility) - vec2u(1u);
-        return textureLoad(ambient_visibility, vec2i(min(vec2u(pixel), maximum)), 0);
+        let maximum = textureDimensions(screen_indirect_ao) - vec2u(1u);
+        return textureLoad(screen_indirect_ao, vec2i(min(vec2u(pixel), maximum)), 0);
     }
     return vec4f(0.0, 0.0, 0.0, 1.0);
+}
+
+@if(MATERIAL_HOOKS)
+fn nara_screen_indirect(input: LightingCustomInput) -> vec3f {
+    return input.screen_lighting.rgb;
+}
+
+@if(MATERIAL_HOOKS)
+fn nara_ambient_occlusion(input: LightingCustomInput) -> f32 {
+    return input.screen_lighting.a;
 }
 
 fn shade(input: Varyings, raw_uv: vec4f, stock: SurfaceData, surface: SurfaceOverrideOutput, g: MaterialGradients, front: bool, opaque_depth: bool) -> vec3f {
@@ -87,26 +97,34 @@ fn shade(input: Varyings, raw_uv: vec4f, stock: SurfaceData, surface: SurfaceOve
         return surface.base_color.rgb;
     }
     if shading == SHADING_AMBIENT_OCCLUSION {
-        return vec3f(clamp(surface.ao * screen_indirect(input.position.xy, opaque_depth).a, 0.0, 1.0));
+        return vec3f(clamp(surface.ao * load_screen_indirect_ao(input.position.xy, opaque_depth).a, 0.0, 1.0));
     }
     if shading == SHADING_NORMALS {
         return clamp(surface.world_normal * 0.5 + vec3f(0.5), vec3f(0.0), vec3f(1.0));
     }
 
+    let screen = load_screen_indirect_ao(input.position.xy, opaque_depth);
     let v = unit(select(-view.forward.xyz, -input.relative, view.eye.w != 0.0), surface.world_normal);
     @if(PBR_LIT) var shaded = surface.base_color.rgb;
     @if(PBR_LIT) if (stock.flags.w & MATERIAL_UNLIT) == 0u {
-        let lit = shade_lit(input, raw_uv, stock, surface, g, front, v, screen_indirect(input.position.xy, opaque_depth), opaque_depth);
+        let lit = shade_lit(input, raw_uv, stock, surface, g, front, v, screen, opaque_depth);
         @if(PBR_TRANSMISSION) return lit;
         @if(!PBR_TRANSMISSION) shaded = lit;
     }
     @if(!PBR_LIT) var shaded = surface.base_color.rgb + surface.emissive;
     @if(MATERIAL_HOOKS) let uv = clamp_scene_color_uv(input.position.xy * view.attachment_inverse_size.xy);
-    @if(MATERIAL_HOOKS) shaded = lighting_custom(LightingCustomInput(
-        input.world, surface.world_normal, v, raw_uv.xy, raw_uv.zw, surface.base_color.rgb,
-        surface.base_color.a, shaded, surface.roughness, surface.metallic, surface.ao, surface.emissive, uv,
-        view.globals.wind_motion.z, draws[input.draw_index].custom,
-    ));
+    @if(MATERIAL_HOOKS) {
+        // A custom hook can read the opaque surface's lighting underneath its fragment.
+        var hook_screen = screen;
+        if !opaque_depth {
+            hook_screen = load_screen_indirect_ao(input.position.xy, true);
+        }
+        shaded = lighting_custom(LightingCustomInput(
+            input.world, surface.world_normal, v, raw_uv.xy, raw_uv.zw, surface.base_color.rgb,
+            surface.base_color.a, shaded, surface.roughness, surface.metallic, surface.ao, surface.emissive, uv,
+            view.globals.wind_motion.z, draws[input.draw_index].custom, hook_screen,
+        ));
+    }
     return apply_fog(shaded, input.relative);
 }
 
@@ -220,7 +238,7 @@ fn shade_lit(input: Varyings, raw_uv: vec4f, stock: SurfaceData, surface: Surfac
                 } else if light.shadow_base != 0u {
                     visibility = local_shadow(light, input.relative, geometric, l.xyz, rotation, g);
                 }
-                visibility = min(visibility, mixed_shadow_visibility(draw, raw_uv.xy, raw_uv.zw, light.uuid));
+                visibility = min(visibility, mixed_shadow_visibility(draw, raw_uv.xy, raw_uv.zw, light.shadowmask_key));
                 if view.counts.z == index + 1u && opaque_depth {
                     visibility *= contact_visibility(input.position.xy);
                 }

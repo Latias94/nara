@@ -7,7 +7,7 @@ use nara_render_core::{RenderTarget, RenderViewId, ViewMapping3d, ViewportRect};
 const FIRST: GraphResourceKey = GraphResourceKey::new("test", "first");
 const SECOND: GraphResourceKey = GraphResourceKey::new("test", "second");
 
-struct Feature(FeatureDescriptor);
+struct Feature(FeatureDescriptor, Option<PooledTextureDescriptor>);
 
 impl RenderFeature3d for Feature {
     fn descriptor(&self) -> FeatureDescriptor {
@@ -19,28 +19,33 @@ impl RenderFeature3d for Feature {
         view: &ExtractedView,
         _: GraphResourceKey,
     ) -> Option<PooledTextureDescriptor> {
-        Some(PooledTextureDescriptor::target(
-            view.viewport.extent(),
-            wgpu::TextureFormat::Rgba16Float,
-        ))
+        self.1.or_else(|| {
+            Some(PooledTextureDescriptor::target(
+                view.viewport.extent(),
+                wgpu::TextureFormat::Rgba16Float,
+            ))
+        })
     }
 }
 
 fn plan(descriptors: &[FeatureDescriptor]) -> Result<SharedPlan, WgpuRenderError> {
     let mut stages: [Vec<Box<dyn RenderFeature3d>>; 4] = Default::default();
     for &descriptor in descriptors {
-        stages[descriptor.stage as usize].push(Box::new(Feature(descriptor)));
+        stages[descriptor.stage as usize].push(Box::new(Feature(descriptor, None)));
     }
-    let view = ExtractedView::from_camera(
+    SharedPlan::new(stages.each_ref().map(Vec::as_slice), &view(), true)
+}
+
+fn view() -> ExtractedView {
+    ExtractedView::from_camera(
         RenderViewId::try_acquire().unwrap(),
         Entity::PLACEHOLDER,
         RenderTarget::PrimaryWindow,
-        ViewportRect::new(0, 0, 16, 16).unwrap(),
+        ViewportRect::new(3, 6, 16, 16).unwrap(),
         ViewMapping3d::new(Mat4::IDENTITY).unwrap(),
         0,
         None,
-    );
-    SharedPlan::new(stages.each_ref().map(Vec::as_slice), &view, true)
+    )
 }
 
 fn assert_error(descriptors: &[FeatureDescriptor], kind: ErrorKind) -> FeatureTextureError {
@@ -136,4 +141,172 @@ fn compute_dependencies_reorder_producers_and_report_cycles() {
     assert_eq!(error.producer.unwrap().hook, FeatureHook::Compute);
     first.shared_reads = &[];
     assert_eq!(plan(&[second, first]).unwrap().order, [(0, 0), (3, 0)]);
+}
+
+#[test]
+fn screen_lighting_outputs_validate_producer_and_descriptor() {
+    use wgpu::{TextureDimension, TextureFormat, TextureUsages as Usage, TextureViewDimension};
+
+    let view = view();
+    let extent = nara_render_core::Extent2d::new(19, 22).unwrap();
+    for (compute, prepare, format, usage) in [
+        (
+            &[FeatureTextureWrite {
+                key: Render3dShared::CONTACT_SHADOWS,
+                hook: FeatureHook::Compute,
+            }][..],
+            &[FeatureTextureWrite {
+                key: Render3dShared::CONTACT_SHADOWS,
+                hook: FeatureHook::Prepare,
+            }][..],
+            TextureFormat::R32Float,
+            Usage::STORAGE_BINDING,
+        ),
+        (
+            &[FeatureTextureWrite {
+                key: Render3dShared::SCREEN_INDIRECT,
+                hook: FeatureHook::Compute,
+            }][..],
+            &[FeatureTextureWrite {
+                key: Render3dShared::SCREEN_INDIRECT,
+                hook: FeatureHook::Prepare,
+            }][..],
+            TextureFormat::Rgba16Float,
+            Usage::STORAGE_BINDING | Usage::TEXTURE_BINDING,
+        ),
+    ] {
+        let make = |desc, writes| {
+            let features: [Box<dyn RenderFeature3d>; 1] = [Box::new(Feature(
+                FeatureDescriptor {
+                    shared_writes: writes,
+                    ..FeatureDescriptor::new(RenderFeature3dStage::AfterOpaque)
+                },
+                Some(desc),
+            ))];
+            SharedPlan::new([&features, &[], &[], &[]], &view, false)
+        };
+        let valid = PooledTextureDescriptor {
+            usage,
+            ..PooledTextureDescriptor::target(extent, format)
+        };
+        assert!(make(valid, compute).is_ok());
+        if compute[0].key == Render3dShared::SCREEN_INDIRECT {
+            let srgb = PooledTextureDescriptor {
+                format: TextureFormat::Rgba8UnormSrgb,
+                ..valid
+            };
+            let Err(WgpuRenderError::Pass(error)) = make(srgb, compute) else {
+                panic!("sRGB output cannot be a storage texture")
+            };
+            assert_eq!(
+                error.downcast_ref::<FeatureTextureError>().unwrap().kind,
+                ErrorKind::InvalidUsage
+            );
+            assert!(
+                make(
+                    PooledTextureDescriptor {
+                        usage: Usage::TEXTURE_BINDING | Usage::RENDER_ATTACHMENT,
+                        ..srgb
+                    },
+                    compute
+                )
+                .is_ok()
+            );
+        }
+        let mut too_small = valid;
+        too_small.size.height -= 1;
+        let mut array = valid;
+        array.size.depth_or_array_layers = 2;
+        for (descriptor, writes, kind) in [
+            (valid, prepare, ErrorKind::InvalidWriteHook),
+            (
+                PooledTextureDescriptor {
+                    dimension: TextureDimension::D3,
+                    ..valid
+                },
+                compute,
+                ErrorKind::InvalidDimension,
+            ),
+            (
+                PooledTextureDescriptor {
+                    view_dimension: Some(TextureViewDimension::D2Array),
+                    ..valid
+                },
+                compute,
+                ErrorKind::InvalidDimension,
+            ),
+            (array, compute, ErrorKind::InvalidDimension),
+            (
+                PooledTextureDescriptor {
+                    sample_count: 4,
+                    ..valid
+                },
+                compute,
+                ErrorKind::InvalidSampleCount,
+            ),
+            (
+                PooledTextureDescriptor {
+                    mip_level_count: 2,
+                    ..valid
+                },
+                compute,
+                ErrorKind::InvalidMipCount,
+            ),
+            (
+                PooledTextureDescriptor {
+                    format: TextureFormat::Rgba8Uint,
+                    ..valid
+                },
+                compute,
+                ErrorKind::InvalidFormat,
+            ),
+            (
+                PooledTextureDescriptor {
+                    usage: Usage::TEXTURE_BINDING,
+                    ..valid
+                },
+                compute,
+                ErrorKind::InvalidUsage,
+            ),
+            (too_small, compute, ErrorKind::InvalidExtent),
+        ] {
+            let Err(WgpuRenderError::Pass(error)) = make(descriptor, writes) else {
+                panic!("expected {kind:?}")
+            };
+            let error = error.downcast_ref::<FeatureTextureError>().unwrap();
+            assert_eq!(error.key, compute[0].key);
+            assert_eq!(error.kind, kind);
+        }
+    }
+}
+
+#[test]
+fn compute_only_rejects_raster_flags_even_without_shadow_cascades() {
+    for flag in [
+        FeatureFlags::DEPTH_PREPASS,
+        FeatureFlags::CAST_SHADOWS,
+        FeatureFlags::SCENE_COLOR,
+        FeatureFlags::OPAQUE_DEPTH,
+        FeatureFlags::SCENE_LIGHTING,
+        FeatureFlags::DIRECTIONAL_COOKIES,
+        FeatureFlags::LATE_DRAW,
+    ] {
+        let descriptor = FeatureDescriptor {
+            flags: FeatureFlags::COMPUTE_ONLY | flag,
+            ..FeatureDescriptor::new(RenderFeature3dStage::AfterOpaque)
+        };
+        let features: [Box<dyn RenderFeature3d>; 1] = [Box::new(Feature(descriptor, None))];
+        let Err(WgpuRenderError::Pass(error)) =
+            SharedPlan::new([&features, &[], &[], &[]], &view(), false)
+        else {
+            panic!("accepted COMPUTE_ONLY with {flag:?}");
+        };
+        assert_eq!(
+            error
+                .downcast_ref::<crate::ComputeOnlyFeatureError>()
+                .unwrap()
+                .flags,
+            flag
+        );
+    }
 }

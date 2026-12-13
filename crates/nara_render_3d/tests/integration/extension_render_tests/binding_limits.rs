@@ -440,9 +440,7 @@ fn custom_material(
         shader.push_str("return input.shaded_color;\n}");
     } else {
         // Scene-color draws sit after opaque and see GTAO at the opaque surface below them.
-        shader.push_str(
-            "let ao = screen_indirect(input.screen_uv / view.attachment_inverse_size.xy, true).a;\n",
-        );
+        shader.push_str("let ao = nara_ambient_occlusion(input);\n");
         shader.push_str("return vec3f(input.shaded_color.r, ao, input.shaded_color.b);\n}");
     }
 

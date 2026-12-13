@@ -12,7 +12,10 @@ use nara_render_3d::{
 };
 use nara_render_data::LightmapPageLayout;
 use nara_scene::{
-    EntityIdentity,
+    EntityIdentity, SceneInstanceId, SceneMember,
+    authoring::{SceneDocument, SceneEntity},
+    cook::cook_flattened_scene,
+    cooked::{CookedRegistry, CookedScene},
     spatial::{GlobalTransform3d, Transform3d},
 };
 
@@ -179,6 +182,168 @@ fn mixed_shadowmask_affects_only_the_mapped_light_on_baked_receivers() {
     assert!(scene.world.despawn(blocker));
     assert_eq!(scene.draw().at(dynamic_center), unbaked);
     live.save("mixed_shadowmask_dynamic");
+}
+
+#[test]
+#[ignore = "requires a Vulkan WGPU adapter"]
+fn mixed_shadowmask_does_not_shadow_another_instance_of_the_same_scene() {
+    let mut scene = facade();
+    let receiver_id = "0193a100-1111-7000-8000-000000000011".parse().unwrap();
+    let light_id = "0193a100-1111-7000-8000-000000000012".parse().unwrap();
+    let mut document = SceneDocument::new("0193a100-1111-7000-8000-000000000013".parse().unwrap());
+    let mut key = SceneEntity::new(light_id, "Baked key");
+    key.set(&nara_render_3d::DirectionalLight {
+        intensity: 2.0,
+        ..Default::default()
+    })
+    .unwrap();
+    document
+        .entities
+        .extend([SceneEntity::new(receiver_id, "Receiver"), key]);
+    let bytes = cook_flattened_scene(&document, &Default::default())
+        .unwrap()
+        .bytes;
+    let cooked = CookedScene::parse(&bytes).unwrap();
+    let mut registry = CookedRegistry::new();
+    registry.register_builtins().unwrap();
+    let atlas = LightmapAtlas3d::from_gi_pages(
+        ImageExtent::new(4, 4),
+        LightmapPageLayout {
+            directional: false,
+            shadowmask_lights: vec![light_id],
+        },
+        vec![vec![[0.0, 0.0, 0.0, 1.0]; 16]; 2],
+    )
+    .unwrap();
+    let points = [-1.0, 1.0].map(|x| Vec3::new(x, 0.65, 0.1));
+    let receivers = [Color::rgb(1.0, 0.0, 0.0), Color::rgb(0.0, 1.0, 0.0)]
+        .into_iter()
+        .zip(points)
+        .enumerate()
+        .map(|(i, (color, point))| {
+            let entities = cooked.instantiate(&mut scene.world, &registry).unwrap();
+            let member = SceneMember(SceneInstanceId::from_raw(i as u64 + 1));
+            for &entity in entities.values() {
+                scene.world.entity_mut(entity).insert(member);
+            }
+            let receiver = entities[&receiver_id];
+            let transform = Transform3d::from_translation(point - Vec3::Z * 0.1);
+            scene.world.entity_mut(receiver).insert((
+                transform,
+                GlobalTransform3d::from_transform(transform),
+                Mesh3d::from_mesh(geometry::cuboid(Vec3::new(1.6, 1.7, 0.2)).unwrap()),
+                neutral(),
+            ));
+            let light = entities[&light_id];
+            scene
+                .world
+                .get_mut::<nara_render_3d::DirectionalLight>(light)
+                .unwrap()
+                .color = color;
+            scene
+                .world
+                .entity_mut(light)
+                .insert(GlobalTransform3d::IDENTITY);
+            receiver
+        })
+        .collect::<Vec<_>>();
+    let reference = scene.draw();
+    let unmasked = points.map(|point| reference.at(point));
+    for receiver in receivers {
+        let mut map = Lightmap3d::new(atlas.clone(), 0);
+        map.uv_set = LightmapUvSet::Uv0;
+        scene.world.entity_mut(receiver).insert(map);
+    }
+    let frame = scene.draw();
+    for (own, point) in points.into_iter().enumerate() {
+        let other = 1 - own;
+        let mask = frame.at(point);
+        assert!(
+            unmasked[own][own] > mask[own].saturating_add(40),
+            "{:?} vs {mask:?}",
+            unmasked[own]
+        );
+        assert!(
+            unmasked[own][other] > 40 && unmasked[own][other].abs_diff(mask[other]) <= 2,
+            "light from the other instance was shadowed: {:?} vs {mask:?}",
+            unmasked[own]
+        );
+    }
+    frame.save("mixed_shadowmask_instances");
+}
+
+#[test]
+#[ignore = "requires a Vulkan WGPU adapter"]
+fn ninth_irradiance_probe_lights_a_point_outside_the_first_eight_boxes() {
+    let mut scene = facade();
+    let point = Vec3::new(0.0, 0.65, 0.1);
+    cuboid(
+        &mut scene.world,
+        point - Vec3::Z * 0.1,
+        Vec3::new(2.0, 1.5, 0.2),
+        neutral(),
+    );
+    let dark = scene.draw().at(point);
+    let spawn = |scene: &mut RenderTest, probe, position| {
+        let transform = Transform3d::from_translation(position);
+        scene.world.spawn((
+            probe,
+            transform,
+            GlobalTransform3d::from_transform(transform),
+        ));
+    };
+    let mut covering = IrradianceProbe3d::new(
+        Vec3::splat(0.45),
+        IrradianceSh3d::from_constant(Color::rgb(0.1, 0.7, 0.2)),
+    );
+    covering.blend_distance = 0.0;
+    spawn(&mut scene, covering, point);
+    let expected = scene.draw().at(point);
+    assert!(expected[1] > dark[1].saturating_add(40));
+    for priority in 1..=8 {
+        let mut decoy = IrradianceProbe3d::new(
+            Vec3::new(2.0, 1.0, 0.1),
+            IrradianceSh3d::from_constant(Color::rgb(1.0, 0.0, 0.0)),
+        );
+        decoy.priority = priority;
+        spawn(&mut scene, decoy, point + Vec3::Z * 0.5);
+    }
+    assert_eq!(scene.draw().at(point), expected);
+}
+
+#[test]
+#[ignore = "requires a Vulkan WGPU adapter"]
+fn ambient_cube_grids_cover_separate_rooms_and_prefer_the_smallest_overlap() {
+    let mut scene = facade();
+    cuboid(
+        &mut scene.world,
+        Vec3::new(0.0, 0.65, 0.0),
+        Vec3::new(4.3, 1.4, 0.2),
+        neutral(),
+    );
+    for (left, right, rgb) in [
+        (-2.3, -0.1, Vec3::X),
+        (0.1, 2.3, Vec3::Z),
+        (-0.9, -0.1, Vec3::Y),
+    ] {
+        let mut grid = AmbientCubeGrid3d {
+            min: Vec3::new(left, -1.0, -1.0),
+            max: Vec3::new(right, 2.0, 1.0),
+            resolution: UVec3::ONE,
+            ..Default::default()
+        };
+        grid.irradiance.0 = vec![AmbientCubeGrid3d::pack_irradiance(rgb * 0.6); 6];
+        scene.world.spawn(grid);
+    }
+    let frame = scene.draw();
+    for (x, channel) in [(-1.5, 0), (-0.5, 1), (1.5, 2)] {
+        let pixel = frame.at(Vec3::new(x, 0.65, 0.1));
+        assert!(
+            pixel[channel] > 60 && (0..3).all(|i| i == channel || pixel[i] < 10),
+            "{x}: {pixel:?}"
+        );
+    }
+    frame.save("ambient_cube_rooms");
 }
 
 #[test]

@@ -42,6 +42,43 @@ fn vertex_displace(input: VertexDisplaceInput) -> vec3f {
 }
 
 #[test]
+fn lighting_hook_screen_indirect_and_ao_have_distinct_accessors() {
+    assert_eq!(MATERIAL_3D_HOOK_ABI_VERSION, 1);
+    let old = material(
+        r"
+fn lighting_custom(input: LightingCustomInput) -> vec3f {
+    return vec3f(textureLoad(ambient_visibility, vec2i(0), 0).r);
+}
+",
+    );
+    assert!(
+        matches!(old, Err(ShaderCompileError::Invalid(message)) if message.contains("ambient_visibility"))
+    );
+    for tier in [
+        MaterialLayoutTier::FullPbr,
+        MaterialLayoutTier::LeanPbr,
+        MaterialLayoutTier::UnlitCustom,
+    ] {
+        let compiled = compile_material_3d(
+            r"
+fn lighting_custom(input: LightingCustomInput) -> vec3f {
+    return input.shaded_color * nara_ambient_occlusion(input) + nara_screen_indirect(input);
+}
+",
+            None,
+            Material3dOptions {
+                tier,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(compiled.hooks().lighting_custom);
+        let source = compiled.gpu_source(false);
+        validate_wgsl(&parse_wgsl(&source).unwrap(), &source).unwrap();
+    }
+}
+
+#[test]
 fn compiles_each_hook_in_isolation_and_all_three_together_in_every_tier() {
     for tier in [
         MaterialLayoutTier::FullPbr,

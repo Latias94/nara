@@ -230,7 +230,7 @@ impl DeviceData {
         let fallback = self.screen_fallbacks.get_or_insert_with(|| {
             crate::ScreenLightingFallbacks::new(context.device, context.queue)
         });
-        let ambient_visibility = super::screen_lighting::indirect_key(graph)
+        let screen_indirect_ao = super::screen_lighting::indirect_key(graph)
             .map(|key| graph.read(key))
             .transpose()?
             .map_or(&fallback.indirect, |read| read.target.view)
@@ -249,7 +249,7 @@ impl DeviceData {
             probes,
             shadows: maps.map(wgpu::TextureView::clone),
             lightmaps: self.lightmaps.view(context, lit).0.clone(),
-            ambient_visibility,
+            screen_indirect_ao,
             contact_shadows,
             cloud_shadow,
         })
@@ -614,12 +614,11 @@ fn prepare_features(
     scene_lighting_layout: Option<&wgpu::BindGroupLayout>,
 ) -> Result<(), WgpuRenderError> {
     for (index, feature) in features.iter_mut().enumerate() {
-        if !schedule::feature_active(feature.as_ref(), view.view, view.shadow_cascades.is_some())
-            || feature
-                .descriptor()
-                .flags
-                .contains(crate::FeatureFlags::COMPUTE_ONLY)
-        {
+        if !schedule::raster_feature_active(
+            feature.as_ref(),
+            view.view,
+            view.shadow_cascades.is_some(),
+        ) {
             continue;
         }
         let scratch = graph
@@ -654,7 +653,7 @@ fn draw_features(
     metadata: &mut ViewMetadata,
 ) -> Result<(), WgpuRenderError> {
     for (index, feature) in features.iter_mut().enumerate().filter(|(_, f)| {
-        schedule::feature_active(f.as_ref(), view.view, view.shadow_cascades.is_some())
+        schedule::raster_feature_active(f.as_ref(), view.view, view.shadow_cascades.is_some())
     }) {
         set_viewport(pass, view.viewport);
         let mut board = ViewBlackboard::new(

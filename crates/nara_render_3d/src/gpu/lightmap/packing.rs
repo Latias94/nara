@@ -57,8 +57,9 @@ pub(super) fn pack(
                 )
             });
     let square = area.min(texels).isqrt().max(1) as u32;
-    let candidates = |start: u32, first: u32| {
-        let mut extents = [
+    let candidates = |start: u32, axis: fn(ImageExtent) -> u32| {
+        let first = axis(first.extent);
+        let mut extents = vec![
             first,
             start,
             start.saturating_add(start.div_ceil(8)).min(dimension),
@@ -66,21 +67,27 @@ pub(super) fn pack(
             square.max(first).min(dimension),
             dimension,
         ];
+        // Try exact side-by-side extents for the leading requests before padding to a heuristic.
+        extents.extend(
+            requests
+                .iter()
+                .filter(fits_alone)
+                .take(4)
+                .scan(0u32, |sum, item| {
+                    *sum = sum.saturating_add(axis(item.extent)).min(dimension);
+                    Some(*sum)
+                }),
+        );
         extents.sort_unstable();
+        extents.dedup();
         extents
     };
-    let widths = candidates(max_width, first.extent.width);
-    let heights = candidates(max_height, first.extent.height);
+    let widths = candidates(max_width, |extent| extent.width);
+    let heights = candidates(max_height, |extent| extent.height);
     let mut best = vec![None; requests.len()];
     let mut best_area = 0;
-    for (i, width) in widths.into_iter().enumerate() {
-        if i > 0 && widths[i - 1] == width {
-            continue;
-        }
-        for (j, height) in heights.into_iter().enumerate() {
-            if j > 0 && heights[j - 1] == height {
-                continue;
-            }
+    for width in widths {
+        for &height in &heights {
             let layer_area = u64::from(width) * u64::from(height);
             let capacity = (texels / layer_area).min(u64::from(layers)) as u32;
             if capacity == 0 || (layer_area > best_area && best.iter().all(Option::is_some)) {
@@ -276,5 +283,16 @@ mod tests {
         let (size, placed) = pack(&[set, set], 16, 5, 64 * 10);
         assert_eq!(size.depth_or_array_layers, 5);
         assert!(placed.iter().all(Option::is_some) && placed[0] != placed[1]);
+    }
+
+    #[test]
+    fn two_five_page_sets_fit_in_250_mib() {
+        let requests = [2048, 1152].map(|side| Footprint {
+            extent: ImageExtent::new(side, side),
+            layers: 5,
+        });
+        let (size, placed) = pack(&requests, 8192, 256, 256 * 1024 * 1024 / 8);
+        assert_eq!(placed, [Some((0, [0, 0])), Some((0, [0, 2048]))]);
+        assert_eq!(super::super::array_bytes(size), 250 * 1024 * 1024);
     }
 }

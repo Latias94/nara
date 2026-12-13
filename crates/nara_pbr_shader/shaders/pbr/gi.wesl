@@ -15,6 +15,7 @@ const HAS_SHADOWMASK = 16u;
 const SH_TERMS = 9u;
 // Inverse axes, center and blend, view mask, then one vec4 per RGB coefficient.
 const IRRADIANCE_STRIDE = 5u + SH_TERMS;
+const DIFFUSE_OVERFLOW = 0x80000000u;
 
 fn lightmap_uv(draw: DrawData, uv0: vec2f, uv1: vec2f) -> vec2f {
     let flags = draw.lightmap_meta.y;
@@ -45,12 +46,12 @@ fn sample_lightmap(draw: DrawData, uv: vec2f, normal: vec3f) -> vec3f {
     return irradiance * bitcast<f32>(draw.lightmap_meta.z);
 }
 
-fn mixed_shadow_visibility(draw: DrawData, uv0: vec2f, uv1: vec2f, uuid: vec4u) -> f32 {
-    if (draw.lightmap_meta.y & HAS_SHADOWMASK) == 0u || all(uuid == vec4u(0u)) {
+fn mixed_shadow_visibility(draw: DrawData, uv0: vec2f, uv1: vec2f, light_key: vec4u) -> f32 {
+    if (draw.lightmap_meta.y & HAS_SHADOWMASK) == 0u || all(light_key == vec4u(0u)) {
         return 1.0;
     }
     for (var channel = 0u; channel < 4u; channel += 1u) {
-        if all(draw.shadowmask_lights[channel] == uuid) {
+        if all(draw.shadowmask_lights[channel] == light_key) {
             let shift = select(1, 4, (draw.lightmap_meta.y & LIGHTMAP_DIRECTIONAL) != 0u);
             let uv = lightmap_uv(draw, uv0, uv1);
             let visibility = textureSampleLevel(lightmap_array, ibl_sampler, uv, i32(draw.lightmap_meta.x) + shift, 0.0);
@@ -81,7 +82,7 @@ fn irradiance_probe_weight(first: u32, world: vec3f, view_mask: u32) -> f32 {
 }
 
 fn has_spatial_irradiance() -> bool {
-    return probe_data.header.irradiance_clusters[view.reflection_view.x] != 0u
+    return (probe_data.header.irradiance_views & (1u << view.reflection_view.x)) != 0u
         || probe_data.header.ambient_cubes[view.reflection_view.x] != 0u;
 }
 
@@ -106,24 +107,30 @@ fn voxel_irradiance(base: u32, index: u32, normal: vec3f) -> vec3f {
 fn diffuse_fallback(world: vec3f, normal: vec3f) -> vec3f {
     let offset = probe_data.header.ambient_cubes[view.reflection_view.x];
     if offset != 0u {
-        let first = offset - 1u;
-        let lo = bitcast<vec3f>(probe_data.words[first].xyz);
-        let hi = bitcast<vec3f>(probe_data.words[first + 1u].xyz);
-        if all(world >= lo) && all(world <= hi) {
-            let size = probe_data.words[first + 2u].xyz;
-            let coord = clamp((world - lo) / (hi - lo), vec3f(0.0), vec3f(1.0)) * vec3f(size - vec3u(1u));
-            let a = vec3u(coord);
-            let b = min(a + vec3u(1u), size - vec3u(1u));
-            let fraction = fract(coord);
-            var sum = vec3f(0.0);
-            for (var i = 0u; i < 8u; i += 1u) {
-                let corner = vec3u(i & 1u, (i >> 1u) & 1u, i >> 2u) != vec3u(0u);
-                let p = select(a, b, corner);
-                let weights = select(1.0 - fraction, fraction, corner);
-                let index = p.x + size.x * (p.y + size.y * p.z);
-                sum += voxel_irradiance(first + 3u, index, normal) * weights.x * weights.y * weights.z;
+        for (var grid = 0u; grid < 16u; grid += 1u) {
+            let entry = probe_data.words[offset - 1u + grid / 4u][grid % 4u];
+            if entry == 0u {
+                break;
             }
-            return sum;
+            let first = entry - 1u;
+            let lo = bitcast<vec3f>(probe_data.words[first].xyz);
+            let hi = bitcast<vec3f>(probe_data.words[first + 1u].xyz);
+            if all(world >= lo) && all(world <= hi) {
+                let size = probe_data.words[first + 2u].xyz;
+                let coord = clamp((world - lo) / (hi - lo), vec3f(0.0), vec3f(1.0)) * vec3f(size - vec3u(1u));
+                let a = vec3u(coord);
+                let b = min(a + vec3u(1u), size - vec3u(1u));
+                let fraction = fract(coord);
+                var sum = vec3f(0.0);
+                for (var i = 0u; i < 8u; i += 1u) {
+                    let corner = vec3u(i & 1u, (i >> 1u) & 1u, i >> 2u) != vec3u(0u);
+                    let p = select(a, b, corner);
+                    let weights = select(1.0 - fraction, fraction, corner);
+                    let index = p.x + size.x * (p.y + size.y * p.z);
+                    sum += voxel_irradiance(first + 3u, index, normal) * weights.x * weights.y * weights.z;
+                }
+                return sum;
+            }
         }
     }
     if view.counts.y != 0u {
@@ -133,19 +140,28 @@ fn diffuse_fallback(world: vec3f, normal: vec3f) -> vec3f {
 }
 
 fn local_irradiance(pixel: vec2f, world: vec3f, normal: vec3f) -> vec3f {
-    let offset = probe_data.header.irradiance_clusters[view.reflection_view.x];
-    if offset == 0u {
+    let view_mask = 1u << view.reflection_view.x;
+    if (probe_data.header.irradiance_views & view_mask) == 0u {
         return diffuse_fallback(world, normal);
     }
-    let cell = offset - 1u + cluster_index(pixel, world) * 2u;
-    let view_mask = 1u << view.reflection_view.x;
+    let offset = probe_data.header.irradiance_clusters[view.reflection_view.x];
+    var cell = 0u;
+    var full_list = true;
+    if offset != 0u {
+        cell = offset - 1u + cluster_index(pixel, world) * 2u;
+        full_list = (probe_data.words[cell].x & DIFFUSE_OVERFLOW) != 0u;
+    }
     let basis = irradiance_basis(normal);
     var remaining = 1.0;
     var irradiance = vec3f(0.0);
-    for (var i = 0u; i < 8u; i += 1u) {
-        let candidate = probe_data.words[cell + i / 4u][i % 4u];
-        if candidate == 0u {
-            break;
+    let candidates = select(8u, probe_data.header.irradiance_count, full_list);
+    for (var i = 0u; i < candidates; i += 1u) {
+        var candidate = i + 1u;
+        if !full_list {
+            candidate = probe_data.words[cell + i / 4u][i % 4u];
+            if candidate == 0u {
+                break;
+            }
         }
         let first = probe_data.header.irradiance_offset + (candidate - 1u) * IRRADIANCE_STRIDE;
         let weight = irradiance_probe_weight(first, world, view_mask);

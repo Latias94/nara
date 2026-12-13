@@ -9,6 +9,8 @@ extern crate self as nara_render_3d;
 
 #[cfg(feature = "wgpu")]
 mod authored;
+#[cfg(feature = "wgpu")]
+mod binding_budget;
 #[cfg(feature = "runtime")]
 pub mod camera;
 #[cfg(feature = "wgpu")]
@@ -61,6 +63,8 @@ pub use wind::WindField3d;
 mod auto_exposure;
 #[cfg(feature = "wgpu")]
 pub use auto_exposure::AutoExposure3d;
+#[cfg(feature = "wgpu")]
+pub use binding_budget::assert_webgpu_core_layout;
 #[cfg(feature = "runtime")]
 pub use camera::{
     Camera3d, CameraCut3d, CameraLightingCut3d, CameraShading3d, CameraShotOverride3d,
@@ -83,8 +87,12 @@ pub use nara_render_data::{AlphaMode, BlendMode, StandardMaterial, TextureRef};
 #[cfg(feature = "runtime")]
 pub const RENDER_3D_CORE_PLUGIN_ID: nara_app::PluginId =
     nara_app::PluginId::new("nara.render.3d.core");
+#[cfg(feature = "wgpu")]
+pub use gpu::gi_status::{Gi3dIssue, Gi3dViewStatus};
 #[cfg(all(feature = "wgpu", any(unix, windows)))]
 pub use gpu::read_pso_manifest;
+#[cfg(feature = "wgpu")]
+pub use gpu::scene_lighting_layout_entries;
 #[cfg(feature = "wgpu")]
 pub use gpu::screen_lighting::{ScreenLightingFallbacks, contact_shadow_layout};
 #[cfg(feature = "wgpu")]
@@ -116,11 +124,11 @@ pub use motion::{ViewJitter3d, ViewJitters3d, halton_2_3};
 pub use nara_render_core::gpu::{ViewFrameContext3d, ViewTemporalContext};
 #[cfg(feature = "runtime")]
 pub use nara_render_data::{
-    AreaLight3d, DepthOfFieldSettings, GtaoSettings, LightCookie3d, MaterialInstanceData3d,
-    MotionBlurSettings, MotionVectors3d, MultiMesh3d, MultiMesh3dInstance, MultiMesh3dInstances,
-    MultiMesh3dInstancesError, OutlineSettings3d, ReflectionCapture3d, ReflectionCaptureError,
-    ReflectionCaptureMode, RenderLayers, SsrSettings, TaaSettings, TemporalJitter3d,
-    builtin_render_data_schemas,
+    AmbientCubeGrid3d, AreaLight3d, DepthOfFieldSettings, GtaoSettings, LightCookie3d,
+    MaterialInstanceData3d, MotionBlurSettings, MotionVectors3d, MultiMesh3d, MultiMesh3dInstance,
+    MultiMesh3dInstances, MultiMesh3dInstancesError, OutlineSettings3d, ReflectionCapture3d,
+    ReflectionCaptureError, ReflectionCaptureMode, RenderLayers, SsilSettings, SsrSettings,
+    TaaSettings, TemporalJitter3d, builtin_render_data_schemas,
 };
 #[cfg(feature = "wgpu")]
 pub use nara_scene::components::MeshColliderMode;
@@ -132,9 +140,9 @@ pub use reflection_probe::ReflectionProbe3d;
 pub use render_effects::{DecalTargets3d, EffectView3d, RenderEffects3d, SortedTransparency3d};
 #[cfg(feature = "wgpu")]
 pub use render_feature::{
-    AtmosphereLut, DirectionalShadowCaster3d, FeatureDescriptor, FeatureFlags, FeatureHook,
-    FeatureLocation, FeatureTextureError, FeatureTextureErrorKind, FeatureTextureRead,
-    FeatureTextureWrite, ProjectedLightMask, Render3dShared, RenderFeature3d,
+    AtmosphereLut, ComputeOnlyFeatureError, DirectionalShadowCaster3d, FeatureDescriptor,
+    FeatureFlags, FeatureHook, FeatureLocation, FeatureTextureError, FeatureTextureErrorKind,
+    FeatureTextureRead, FeatureTextureWrite, ProjectedLightMask, Render3dShared, RenderFeature3d,
     RenderFeature3dAppExt, RenderFeature3dCascades, RenderFeature3dLightCookies,
     RenderFeature3dLighting, RenderFeature3dPrepare, RenderFeature3dShadowCasterView,
     RenderFeature3dStage, RenderFeature3dView, ViewBlackboard, ViewMetadata,
@@ -149,20 +157,23 @@ pub use sky::{
 
 /// Common cameras, meshes, materials, lighting, and world-space effects for 3D scenes.
 pub mod prelude {
+    #[cfg(feature = "runtime")]
+    pub use crate::{AmbientCubeGrid3d, SsilSettings};
     #[cfg(feature = "wgpu")]
     pub use crate::{
         AmbientLight, AreaLight3d, AtmosphereLut, AtmosphericSky3d, AutoExposure3d,
         DayNightCycle3d, DayNightMoonLight, DayNightSample, DayNightSunLight, DirectionalLight,
         EnvironmentMap, EnvironmentSettings3d, FeatureDescriptor, FeatureFlags, Fog3d, FogMode3d,
         GtaoSettings, IrradianceProbe3d, IrradianceSh3d, LightCookie3d, Lightmap3d,
-        Lightmap3dSource, LightmapAtlas3d, LightmapUvRect, LightmapUvSet, LodGroup3d, LodLevel3d,
-        LodSettings3d, LodState, Material3d, Material3dOptions, Material3dShaderAsset,
-        MaterialInstanceData3d, MaterialLayoutTier, Mesh3d, MeshColliderMode, ModelAnimations,
-        ModelNode3d, ModelScene3d, ModelSceneOverrides, MorphTargetNames3d, MotionVectors3d,
-        MultiMesh3d, MultiMesh3dInstance, MultiMesh3dInstances, NotShadowCaster, NotShadowReceiver,
-        Outline3d, PointLight, ProceduralSky, ProjectedLightMask, ReflectionCapture3d,
-        ReflectionCaptureMode, ReflectionProbe3d, Render3dCorePlugin, Render3dShared,
-        RenderFeature3d, RenderFeature3dAppExt, RenderFeature3dCascades, RenderFeature3dLighting,
+        Lightmap3dSource, LightmapAtlas3d, LightmapPageLayout, LightmapUvRect, LightmapUvSet,
+        LodGroup3d, LodLevel3d, LodSettings3d, LodState, Material3d, Material3dOptions,
+        Material3dShaderAsset, MaterialInstanceData3d, MaterialLayoutTier, Mesh3d,
+        MeshColliderMode, ModelAnimations, ModelNode3d, ModelScene3d, ModelSceneOverrides,
+        MorphTargetNames3d, MotionVectors3d, MultiMesh3d, MultiMesh3dInstance,
+        MultiMesh3dInstances, NotShadowCaster, NotShadowReceiver, Outline3d, PointLight,
+        ProceduralSky, ProjectedLightMask, ReflectionCapture3d, ReflectionCaptureMode,
+        ReflectionProbe3d, Render3dCorePlugin, Render3dShared, RenderFeature3d,
+        RenderFeature3dAppExt, RenderFeature3dCascades, RenderFeature3dLighting,
         RenderFeature3dPrepare, RenderFeature3dStage, RenderFeature3dView, RenderLayers,
         SELECTION_OUTLINE_3D_PASS_ID, ShadowBias3d, ShadowConfig3d, ShadowLodPolicy, SkinnedMesh,
         Skybox, SpotLight, TemporalJitter3d, TextureRef, ViewBlackboard, ViewFrameContext3d,

@@ -29,10 +29,10 @@ pub use prepare::RenderFeature3dPrepare;
 pub struct Render3dShared;
 
 impl Render3dShared {
-    /// Early compute output consumed by the stock directional cascade caster.
+    /// Early compute R32Float storage output, covering the viewport in attachment coordinates.
     pub const CONTACT_SHADOWS: GraphResourceKey =
         GraphResourceKey::new("nara.3d", "3d.contact_shadows");
-    /// Optional early compute output replacing the filtered screen-space indirect attachment.
+    /// Early filterable float output (RGB irradiance and A visibility), covering the viewport.
     pub const SCREEN_INDIRECT: GraphResourceKey =
         GraphResourceKey::new("nara.3d", "3d.screen_indirect");
     /// Scene-linear opaque color and matching reverse-Z depth from the last committed frame.
@@ -155,6 +155,12 @@ pub enum FeatureTextureErrorKind {
     PrematureRead,
     Cycle,
     InvalidWriteHook,
+    InvalidDimension,
+    InvalidSampleCount,
+    InvalidFormat,
+    InvalidUsage,
+    InvalidExtent,
+    InvalidMipCount,
     UndeclaredAccess,
     UnavailableTexture,
 }
@@ -172,6 +178,15 @@ impl From<FeatureTextureError> for WgpuRenderError {
     fn from(error: FeatureTextureError) -> Self {
         Self::Pass(Arc::new(error))
     }
+}
+
+/// Raster hooks or attachment flags declared by a compute-only render feature.
+#[derive(Clone, Copy, Debug, thiserror::Error)]
+#[error("compute-only feature {feature} declares raster flags {flags:?} or hook {hook:?}")]
+pub struct ComputeOnlyFeatureError {
+    pub feature: &'static str,
+    pub flags: FeatureFlags,
+    pub hook: Option<FeatureHook>,
 }
 
 bitflags::bitflags! {
@@ -339,6 +354,11 @@ impl<'a, 'scope> ViewBlackboard<'a, 'scope> {
 
     pub fn attachments(&self) -> &RenderFeature3dView<'a> {
         self.attachments
+    }
+
+    /// Reports a DDGI history allocation fallback for this view.
+    pub fn report_ddgi_history_budget(&mut self, probes_available: bool) {
+        self.insert(crate::gpu::gi_status::DdgiHistoryBudget(probes_available));
     }
 
     /// Borrows a required input whose producer has already written it.
@@ -569,9 +589,9 @@ pub struct RenderFeature3dView<'a> {
     pub opaque_scene_color_residency: Option<GpuAllocationId>,
     pub opaque_depth_residency: Option<GpuAllocationId>,
     pub shadow_cascades_residency: Option<GpuAllocationId>,
-    /// Stock camera visibility, available to opaque feature shading when GTAO runs.
-    pub ambient_visibility: Option<&'a wgpu::TextureView>,
-    pub ambient_visibility_residency: Option<GpuAllocationId>,
+    /// Screen-space diffuse irradiance in RGB and ambient visibility in alpha, when available.
+    pub screen_indirect_ao: Option<&'a wgpu::TextureView>,
+    pub screen_indirect_ao_residency: Option<GpuAllocationId>,
     /// Screen-space contact mask for `directional_shadow_caster`.
     pub contact_shadows: Option<&'a wgpu::TextureView>,
     pub contact_shadows_residency: Option<GpuAllocationId>,
