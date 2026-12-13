@@ -313,7 +313,10 @@ mod native {
         }
 
         fn execute(&mut self, context: &mut RenderPassContext<'_>) -> Result<(), WgpuRenderError> {
-            assert!(context.frame.views().is_empty());
+            match context.frame.target() {
+                RenderFrameTarget::Window(_) => assert!(context.frame.views().is_empty()),
+                RenderFrameTarget::Image(_) => assert_eq!(context.frame.views().len(), 1),
+            }
             draw_panel(context)?;
             if matches!(context.frame.target(), RenderFrameTarget::Window(_)) {
                 let image = context.frame_image(self.image).expect("companion image");
