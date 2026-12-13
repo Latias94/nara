@@ -2,8 +2,7 @@ use std::{
     fs,
     io::Write,
     path::{Path, PathBuf},
-    thread,
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use nara_animation::{
@@ -137,19 +136,13 @@ fn version<T: Asset>(app: &App, handle: Handle<T>) -> u64 {
 }
 
 fn until(app: &mut App, predicate: impl Fn(&App) -> bool) {
-    let deadline = Instant::now() + Duration::from_secs(8);
-    loop {
-        app.update_with_delta(Duration::ZERO).unwrap();
-        if predicate(app) {
-            return;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "reload did not settle: {:?}",
-            app.world().resource::<AssetStates>()
-        );
-        thread::sleep(Duration::from_millis(4));
-    }
+    super::update_until(
+        app,
+        Some(Duration::ZERO),
+        Duration::from_secs(8),
+        "reload did not settle",
+        predicate,
+    );
 }
 
 fn failed<T: Asset>(app: &App, handle: Handle<T>) -> bool {

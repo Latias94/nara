@@ -1,0 +1,460 @@
+use super::*;
+
+#[test]
+fn wave6_loc_table_audiomix_and_nimg_v1_cook_and_pack_end_to_end() {
+    use nara_app::App;
+    use nara_asset::{
+        AssetAppExt, AssetPlugin, AssetStates, Assets, RuntimeAssetSource, load_asset_sync,
+    };
+    use nara_audio::{AudioMixAsset, AudioPlugin};
+    use nara_content::{
+        loc::{LocaleId, LocalizationCatalog, LocalizationPlugin},
+        table::{DataTableAsset, DataTablePlugin, TableKey},
+    };
+
+    const LOC_ID: &str = "0193a100-6666-7000-8000-000000000001";
+    const TABLE_ID: &str = "0193a100-6666-7000-8000-000000000002";
+    const MIX_ID: &str = "0193a100-6666-7000-8000-000000000003";
+    const ICON_ID: &str = "0193a100-6666-7000-8000-000000000004";
+
+    let temp = tempfile::tempdir().unwrap();
+    let project = temp.path();
+    let assets = project.join("assets");
+    fs::create_dir_all(&assets).unwrap();
+
+    fs::write(
+        assets.join("icon.png"),
+        include_bytes!("../../../../../reference-game/assets/power-cell.png"),
+    )
+    .unwrap();
+    fs::write(
+        assets.join("icon.png.meta"),
+        format!(r#"AssetMeta(id: "{ICON_ID}", importer: "nara.image", settings: ())"#),
+    )
+    .unwrap();
+
+    fs::write(
+        assets.join("en.loc.ron"),
+        r#"(
+    version: 1,
+    locale: "en-US",
+    fallbacks: [],
+    entries: {
+        "ui.hello": Text("Hello, {name}!"),
+    },
+)"#,
+    )
+    .unwrap();
+    fs::write(
+        assets.join("en.loc.ron.meta"),
+        format!(r#"AssetMeta(id: "{LOC_ID}", importer: "nara.localization", settings: ())"#),
+    )
+    .unwrap();
+
+    fs::write(
+        assets.join("items.table.ron"),
+        format!(
+            r#"(
+    version: 1,
+    table_id: "items",
+    primary_key: "id",
+    columns: [
+        (name: "id", kind: String),
+        (name: "icon", kind: AssetRef, required: true),
+    ],
+    rows: [
+        {{
+            "id": "cell",
+            "icon": "{ICON_ID}",
+        }},
+    ],
+)"#
+        ),
+    )
+    .unwrap();
+    fs::write(
+        assets.join("items.table.ron.meta"),
+        format!(r#"AssetMeta(id: "{TABLE_ID}", importer: "nara.data-table", settings: ())"#),
+    )
+    .unwrap();
+
+    fs::write(
+        assets.join("main.audiomix.ron"),
+        r#"AudioMixSource(
+    version: 1,
+    master_volume: 1.0,
+    master_limiter: Some((
+        ceiling_db: -0.5,
+        lookahead_ms: 5.0,
+        attack_ms: 2.0,
+        release_ms: 60.0,
+        enabled: true,
+    )),
+    master_effects: [],
+    sends: [
+        (name: "room", config: (feedback: 0.5, damping: 0.4, stereo_width: 1.0, pre_filter_hz: None, gain: 0.8)),
+    ],
+    buses: [
+        (name: "sfx", volume: 0.9, effects: [], send_levels: {"room": 0.25}, ducking: None),
+    ],
+    snapshots: {},
+)"#,
+    )
+    .unwrap();
+    fs::write(
+        assets.join("main.audiomix.ron.meta"),
+        format!(r#"AssetMeta(id: "{MIX_ID}", importer: "nara.audio-mix", settings: ())"#),
+    )
+    .unwrap();
+
+    fs::write(
+        project.join("nara.toml"),
+        format!(
+            "[project]\nname = \"Wave6Delivery\"\nversion = \"0.1.0\"\n[delivery]\nscenes = []\nassets = [\"{LOC_ID}\", \"{TABLE_ID}\", \"{MIX_ID}\"]\n"
+        ),
+    )
+    .unwrap();
+
+    let report = cook_project(project, ProjectTrust::Untrusted, || false, |_| {}).unwrap();
+    // Table pulls icon.png into the cooked archive automatically.
+    assert_eq!(report.assets, 4);
+    let archive = NpakArchive::open(&report.archive).unwrap();
+    let icon_bytes = archive
+        .read_kind(ICON_ID.parse().unwrap(), NpakEntryKind::Image)
+        .unwrap();
+    assert_eq!(&icon_bytes[..6], b"NIMG\x01\x00");
+
+    let loc_bytes = archive
+        .read_kind(LOC_ID.parse().unwrap(), NpakEntryKind::LocalizationCatalog)
+        .unwrap();
+    assert_eq!(&loc_bytes[..6], b"NLOC\x01\x00");
+    let loc = LocalizationCatalog::from_cooked(&loc_bytes).unwrap();
+    assert_eq!(loc.locale(), &LocaleId::parse("en-US").unwrap());
+
+    let mix_bytes = archive
+        .read_kind(MIX_ID.parse().unwrap(), NpakEntryKind::AudioMix)
+        .unwrap();
+    assert_eq!(&mix_bytes[..6], b"NAMX\x01\x00");
+    AudioMixAsset::from_cooked(&mix_bytes).unwrap();
+
+    let mut app = App::new();
+    app.add_plugins((
+        AssetPlugin,
+        LocalizationPlugin,
+        DataTablePlugin,
+        AudioPlugin::mock(),
+    ))
+    .unwrap();
+    app.set_asset_source(RuntimeAssetSource::from_npak_archive(archive.into()))
+        .unwrap();
+    let table_handle =
+        load_asset_sync::<DataTableAsset>(app.world_mut().unwrap(), TABLE_ID.parse().unwrap())
+            .unwrap();
+    let loc_handle =
+        load_asset_sync::<LocalizationCatalog>(app.world_mut().unwrap(), LOC_ID.parse().unwrap())
+            .unwrap();
+    let mix_handle =
+        load_asset_sync::<AudioMixAsset>(app.world_mut().unwrap(), MIX_ID.parse().unwrap())
+            .unwrap();
+    assert!(
+        app.world()
+            .resource::<Assets<LocalizationCatalog>>()
+            .get(loc_handle)
+            .is_some()
+    );
+    assert!(
+        app.world()
+            .resource::<Assets<AudioMixAsset>>()
+            .get(mix_handle)
+            .is_some()
+    );
+    let table = app
+        .world()
+        .resource::<Assets<DataTableAsset>>()
+        .get(table_handle)
+        .unwrap();
+    assert!(table.get(&TableKey::String("cell".into())).is_some());
+    let deps = app
+        .world()
+        .resource::<AssetStates>()
+        .state(table_handle.id())
+        .unwrap()
+        .dependencies();
+    assert_eq!(deps, &[AssetProductRef::primary(ICON_ID.parse().unwrap())]);
+}
+
+#[test]
+fn wave7_tileset_rules_mesh2d_nav2d_and_timeline_cook_and_pack_end_to_end() {
+    use std::sync::Arc;
+
+    use nara_animation::{
+        AnimationPlugin,
+        timeline::{TimelineAsset, TimelinePlugin},
+    };
+    use nara_app::App;
+    use nara_asset::{
+        AssetAppExt, AssetPlugin, AssetStates, Assets, RuntimeAssetSource, load_asset_sync,
+        tilemap::{TileIndex, TileSetAsset, TileSetLoader, TileTerrainId},
+    };
+    use nara_core::Vec2;
+    use nara_nav::{Nav2dPlugin, NavMesh2dAsset, NavMesh2dQuery, NavQueryFilter};
+    use nara_render_data::mesh2d::{Mesh2dAsset, Mesh2dLoader, Mesh2dSource};
+    use nara_scene::{authoring::SceneEntity, spatial::Transform2d};
+
+    const SCENE_ID: &str = "0193a100-7777-7000-8000-000000000001";
+    const MESH2D_ID: &str = "0193a100-7777-7000-8000-000000000002";
+    const ATLAS_ID: &str = "0193a100-7777-7000-8000-000000000003";
+    const TILESET_ID: &str = "0193a100-7777-7000-8000-000000000004";
+    const NAV2D_ID: &str = "0193a100-7777-7000-8000-000000000005";
+    const TIMELINE_ID: &str = "0193a100-7777-7000-8000-000000000006";
+    const SFX_ID: &str = "0193a100-7777-7000-8000-000000000007";
+    const ENTITY_ID: &str = "0193a100-7777-7000-8000-000000000011";
+
+    let temp = tempfile::tempdir().unwrap();
+    let project = temp.path();
+    let assets = project.join("assets");
+    fs::create_dir_all(&assets).unwrap();
+
+    fs::write(
+        assets.join("atlas.png"),
+        include_bytes!("../../../../../reference-game/assets/power-cell.png"),
+    )
+    .unwrap();
+    fs::write(
+        assets.join("atlas.png.meta"),
+        format!(r#"AssetMeta(id: "{ATLAS_ID}", importer: "nara.image", settings: ())"#),
+    )
+    .unwrap();
+
+    fs::write(
+        assets.join("cue.wav"),
+        include_bytes!("../../../../../examples/assets/pickup.wav"),
+    )
+    .unwrap();
+    fs::write(
+        assets.join("cue.wav.meta"),
+        format!(r#"AssetMeta(id: "{SFX_ID}", importer: "nara.audio", settings: ())"#),
+    )
+    .unwrap();
+
+    fs::write(
+        assets.join("ribbon.mesh2d.ron"),
+        r#"Mesh2d(
+    version: 1,
+    vertices: [
+        (position: (0.0, 0.0), uv: (0.0, 0.0), color: (1.0, 1.0, 1.0, 1.0)),
+        (position: (2.0, 0.0), uv: (1.0, 0.0), color: (1.0, 1.0, 1.0, 1.0)),
+        (position: (1.0, 2.0), uv: (0.5, 1.0), color: (1.0, 1.0, 1.0, 1.0)),
+    ],
+    indices: [0, 1, 2],
+)"#,
+    )
+    .unwrap();
+    fs::write(
+        assets.join("ribbon.mesh2d.ron.meta"),
+        format!(r#"AssetMeta(id: "{MESH2D_ID}", importer: "nara.mesh2d", settings: ())"#),
+    )
+    .unwrap();
+
+    let mut scene = SceneDocument::new(SCENE_ID.parse().unwrap());
+    let mut ribbon = SceneEntity::new(ENTITY_ID.parse().unwrap(), "Ribbon");
+    ribbon.set(&Transform2d::default()).unwrap();
+    ribbon
+        .set(&Mesh2dSource {
+            mesh: AssetProductRef::primary(MESH2D_ID.parse().unwrap()),
+            texture: Some(AssetProductRef::primary(ATLAS_ID.parse().unwrap())),
+            tint: nara_core::Color::WHITE,
+            alpha_mode: nara_render_data::AlphaMode::Blend(nara_asset::BlendMode::Straight),
+            z_order: 0.0,
+        })
+        .unwrap();
+    scene.entities.push(ribbon);
+    let schemas = crate::schema::scene_schemas(&ComponentSchemaCatalog::default()).unwrap();
+    fs::write(
+        assets.join("arena.scene.ron"),
+        scene.to_ron_with(&schemas).unwrap(),
+    )
+    .unwrap();
+    fs::write(
+        assets.join("arena.scene.ron.meta"),
+        format!(r#"AssetMeta(id: "{SCENE_ID}", importer: "nara.scene", settings: ())"#),
+    )
+    .unwrap();
+
+    fs::write(
+        assets.join("ground.tileset.ron"),
+        format!(
+            r#"TileSet(
+    image: "{ATLAS_ID}",
+    layout: TileAtlasLayout(tile_size: (16.0, 16.0), columns: 2, rows: 1),
+    tiles: [(), (solid: true)],
+    terrains: [(name: "grass", default_tile: (0))],
+    rules: [
+        (
+            terrain: (0),
+            priority: 10,
+            neighbors: (n: Empty),
+            candidates: [(tile: (1), weight: 1)],
+        ),
+    ],
+)"#
+        ),
+    )
+    .unwrap();
+    fs::write(
+        assets.join("ground.tileset.ron.meta"),
+        format!(r#"AssetMeta(id: "{TILESET_ID}", importer: "nara.tileset", settings: ())"#),
+    )
+    .unwrap();
+
+    fs::write(
+        assets.join("arena.nav2d.ron"),
+        r#"(
+    version: 1,
+    walkable: [[(0.0, 0.0), (10.0, 0.0), (10.0, 10.0), (0.0, 10.0)]],
+    settings: (agent_radius: 0.25),
+)"#,
+    )
+    .unwrap();
+    fs::write(
+        assets.join("arena.nav2d.ron.meta"),
+        format!(r#"AssetMeta(id: "{NAV2D_ID}", importer: "nara.nav-mesh-2d", settings: ())"#),
+    )
+    .unwrap();
+
+    fs::write(
+        assets.join("intro.timeline.ron"),
+        format!(
+            r#"(
+    version: 1,
+    duration: 2.0,
+    tracks: [
+        Signal(name: "beat", markers: [(time_secs: 0.5, name: "start")]),
+        AudioCue(markers: [
+            (
+                time_secs: 1.0,
+                clip: "{SFX_ID}",
+                bus: "sfx",
+                volume: 0.8,
+                pitch: 1.0,
+                target: SelfEntity,
+            ),
+        ]),
+    ],
+)"#
+        ),
+    )
+    .unwrap();
+    fs::write(
+        assets.join("intro.timeline.ron.meta"),
+        format!(r#"AssetMeta(id: "{TIMELINE_ID}", importer: "nara.timeline", settings: ())"#),
+    )
+    .unwrap();
+
+    fs::write(
+        project.join("nara.toml"),
+        format!(
+            "[project]\nname = \"Wave7Delivery\"\nversion = \"0.1.0\"\n[delivery]\nscenes = [\"{SCENE_ID}\"]\nassets = [\"{TILESET_ID}\", \"{NAV2D_ID}\", \"{TIMELINE_ID}\"]\n"
+        ),
+    )
+    .unwrap();
+
+    let report = cook_project(project, ProjectTrust::Untrusted, || false, |_| {}).unwrap();
+    // Scene pulls ribbon.mesh2d.ron + atlas.png; Timeline pulls cue.wav automatically.
+    assert_eq!(report.assets, 7);
+
+    let archive = NpakArchive::open(&report.archive).unwrap();
+    let mesh_bytes = archive
+        .read_kind(MESH2D_ID.parse().unwrap(), NpakEntryKind::Mesh2d)
+        .unwrap();
+    assert_eq!(&mesh_bytes[..8], b"NMS2\x01\x00\x00\x00");
+
+    let tileset_bytes = archive
+        .read_kind(TILESET_ID.parse().unwrap(), NpakEntryKind::TileSet)
+        .unwrap();
+    assert_eq!(&tileset_bytes[..6], b"NTLS\x01\x00");
+
+    let nav_bytes = archive
+        .read_kind(NAV2D_ID.parse().unwrap(), NpakEntryKind::NavMesh2d)
+        .unwrap();
+    assert_eq!(&nav_bytes[..12], b"NNAV\x01\0\0\0\x02\0\0\0");
+
+    let timeline_bytes = archive
+        .read_kind(TIMELINE_ID.parse().unwrap(), NpakEntryKind::Timeline)
+        .unwrap();
+    assert_eq!(&timeline_bytes[..6], b"NTML\x01\x00");
+    assert!(
+        archive
+            .read_kind(SFX_ID.parse().unwrap(), NpakEntryKind::Audio)
+            .is_ok()
+    );
+
+    let mut app = App::new();
+    app.add_plugins((
+        nara_reflect::ComponentRegistryPlugin,
+        AssetPlugin,
+        AnimationPlugin,
+        Nav2dPlugin,
+        TimelinePlugin,
+    ))
+    .unwrap();
+    app.register_asset_loader(Mesh2dLoader).unwrap();
+    app.register_asset_loader(TileSetLoader).unwrap();
+    app.set_asset_source(RuntimeAssetSource::from_npak_archive(archive.into()))
+        .unwrap();
+
+    let world = app.world_mut().unwrap();
+    let mesh_handle = load_asset_sync::<Mesh2dAsset>(world, MESH2D_ID.parse().unwrap()).unwrap();
+    let tileset_handle =
+        load_asset_sync::<TileSetAsset>(world, TILESET_ID.parse().unwrap()).unwrap();
+    let nav_handle = load_asset_sync::<NavMesh2dAsset>(world, NAV2D_ID.parse().unwrap()).unwrap();
+    let timeline_handle =
+        load_asset_sync::<TimelineAsset>(world, TIMELINE_ID.parse().unwrap()).unwrap();
+
+    let mesh = world
+        .resource::<Assets<Mesh2dAsset>>()
+        .get(mesh_handle)
+        .unwrap();
+    assert_eq!(mesh.vertices().len(), 3);
+    assert_eq!(mesh.indices(), &[0, 1, 2]);
+
+    let tileset = world
+        .resource::<Assets<TileSetAsset>>()
+        .get(tileset_handle)
+        .unwrap();
+    assert_eq!(tileset.terrains.len(), 1);
+    assert_eq!(tileset.rules.len(), 1);
+    assert_eq!(
+        tileset.resolve_rule_tile(TileTerrainId(0), [None; 8], 0),
+        Some(TileIndex(1))
+    );
+
+    let nav = world
+        .resource::<Assets<NavMesh2dAsset>>()
+        .get(nav_handle)
+        .unwrap();
+    let nav_query = NavMesh2dQuery::new(Arc::new(nav.clone())).unwrap();
+    let path = nav_query
+        .find_path(
+            Vec2::new(1.0, 1.0),
+            Vec2::new(9.0, 9.0),
+            &NavQueryFilter::default(),
+        )
+        .unwrap();
+    assert!(path.points().len() >= 2);
+
+    let timeline = world
+        .resource::<Assets<TimelineAsset>>()
+        .get(timeline_handle)
+        .unwrap();
+    assert_eq!(timeline.duration(), 2.0);
+    let timeline_deps = world
+        .resource::<AssetStates>()
+        .state(timeline_handle.id())
+        .unwrap()
+        .dependencies();
+    assert_eq!(
+        timeline_deps,
+        &[AssetProductRef::primary(SFX_ID.parse().unwrap())]
+    );
+}

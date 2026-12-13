@@ -125,13 +125,7 @@ use nara_window::{Window, WindowResolution};
 use std::{cell::Cell, rc::Rc, sync::mpsc, time::Duration};
 
 fn gpu() -> Renderer {
-    Renderer::new(
-        GpuContext::request(
-            wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env()),
-            None,
-        )
-        .unwrap(),
-    )
+    Renderer::new(crate::prepare_tests::gpu::shared_gpu(None))
 }
 
 fn window_camera_packet(

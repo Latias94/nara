@@ -1,4 +1,15 @@
+use std::time::Duration;
+
 use super::*;
+use crate::prepare_tests::gpu::{shared_gpu, wait_for_submission};
+
+const GPU_TIMEOUT: Duration = Duration::from_secs(5);
+
+fn wait_for_history(gpu: &GpuContext, resources: &GpuFrameResources) {
+    if let Some((_, submission)) = resources.in_flight_history.back() {
+        wait_for_submission(gpu, submission, GPU_TIMEOUT);
+    }
+}
 
 #[test]
 fn temporal_context_reprojects_and_resets_on_discontinuities() {
@@ -199,11 +210,7 @@ fn orthographic_camera_at_100m_has_exact_zero_relative_translation_error() {
 #[test]
 #[ignore = "requires a native WGPU adapter"]
 fn persistent_textures_flip_only_on_submission_and_reclaim_inactive_views() {
-    let gpu = GpuContext::request(
-        wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env()),
-        None,
-    )
-    .unwrap();
+    let gpu = shared_gpu(None);
     let mut resources = GpuFrameResources::new(&gpu);
     let key = PersistentTextureKey {
         view: RenderViewId::try_acquire().unwrap(),
@@ -218,8 +225,8 @@ fn persistent_textures_flip_only_on_submission_and_reclaim_inactive_views() {
         Extent2d::new(8, 8).unwrap(),
         wgpu::TextureFormat::Rgba8Unorm,
     );
-    let owner = gpu.owner().unwrap();
     let finish = |resources: &mut GpuFrameResources, commit| {
+        let owner = gpu.owner().unwrap();
         let ticket = if commit {
             let mut retained = Vec::new();
             resources.retain_transients(&mut retained);
@@ -311,10 +318,7 @@ fn persistent_textures_flip_only_on_submission_and_reclaim_inactive_views() {
             .unwrap();
     }
     finish(&mut resources, true);
-    gpu.device()
-        .poll(wgpu::PollType::wait_indefinitely())
-        .unwrap();
-    gpu.collect(&owner).unwrap();
+    wait_for_history(&gpu, &resources);
     let replacement = PersistentTextureKey {
         view: RenderViewId::try_acquire().unwrap(),
         slot: "test.pool_pressure",
@@ -331,11 +335,7 @@ fn persistent_textures_flip_only_on_submission_and_reclaim_inactive_views() {
 #[test]
 #[ignore = "requires a native WGPU adapter"]
 fn full_history_pool_can_replace_its_last_pending_view() {
-    let gpu = GpuContext::request(
-        wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env()),
-        None,
-    )
-    .unwrap();
+    let gpu = shared_gpu(None);
     let mut resources = GpuFrameResources::new(&gpu);
     let keys: [_; 64] = std::array::from_fn(|_| PersistentTextureKey {
         view: RenderViewId::try_acquire().unwrap(),
@@ -349,7 +349,6 @@ fn full_history_pool_can_replace_its_last_pending_view() {
         )
     };
     let mut work = WgpuNativeWorkStats::default();
-    let owner = gpu.owner().unwrap();
     for (width, reset) in [(4, false), (8, false), (8, true)] {
         resources.begin_frame(gpu.epoch());
         for (index, key) in keys.into_iter().enumerate() {
@@ -368,23 +367,18 @@ fn full_history_pool_can_replace_its_last_pending_view() {
         assert_eq!(resources.persistent_textures.residency().1, 128);
         let mut retained = Vec::new();
         resources.retain_transients(&mut retained);
+        let owner = gpu.owner().unwrap();
         let (ticket, _) = gpu.submit_owned(&owner, [], retained).unwrap();
         resources.end_frame(&gpu, &owner, Some(&ticket), None);
-        gpu.device()
-            .poll(wgpu::PollType::wait_indefinitely())
-            .unwrap();
-        gpu.collect(&owner).unwrap();
+        drop(owner);
+        wait_for_submission(&gpu, &ticket, GPU_TIMEOUT);
     }
 }
 
 #[test]
 #[ignore = "requires a native WGPU adapter"]
 fn overlapping_pending_submissions_preserve_ping_pong_history_and_advance_temporal_state() {
-    let gpu = GpuContext::request(
-        wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env()),
-        None,
-    )
-    .unwrap();
+    let gpu = shared_gpu(None);
     let mut resources = GpuFrameResources::new(&gpu);
     let view = RenderViewId::try_acquire().unwrap();
     let key = PersistentTextureKey {
@@ -453,10 +447,8 @@ fn overlapping_pending_submissions_preserve_ping_pong_history_and_advance_tempor
     }
     assert_eq!(written_views[0], written_views[2]);
     assert_ne!(written_views[0], written_views[1]);
-    gpu.device()
-        .poll(wgpu::PollType::wait_indefinitely())
-        .unwrap();
-    gpu.collect(&owner).unwrap();
+    drop(owner);
+    wait_for_history(&gpu, &resources);
     resources.begin_frame(gpu.epoch());
     assert!(resources.in_flight_history.is_empty());
 }
@@ -466,11 +458,7 @@ fn overlapping_pending_submissions_preserve_ping_pong_history_and_advance_tempor
 fn temporal_camera_resets_on_view_gaps_and_texture_gaps_only_reset_their_slot() {
     use crate::RenderImage2d;
 
-    let gpu = GpuContext::request(
-        wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env()),
-        None,
-    )
-    .unwrap();
+    let gpu = shared_gpu(None);
     let mut resources = GpuFrameResources::new(&gpu);
     let view = RenderViewId::try_acquire().unwrap();
     let extent = Extent2d::new(8, 8).unwrap();
@@ -580,8 +568,6 @@ fn temporal_camera_resets_on_view_gaps_and_texture_gaps_only_reset_their_slot() 
             .unwrap();
         resources.end_frame(&gpu, &owner, Some(&ticket), None);
     }
-    gpu.device()
-        .poll(wgpu::PollType::wait_indefinitely())
-        .unwrap();
-    gpu.collect(&owner).unwrap();
+    drop(owner);
+    wait_for_history(&gpu, &resources);
 }

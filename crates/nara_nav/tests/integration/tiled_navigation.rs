@@ -765,19 +765,6 @@ fn frame(app: &mut App) {
     }
 }
 
-#[cfg(feature = "bake-3d")]
-fn wait_for(app: &mut App, timeout: Duration, mut complete: impl FnMut(&App) -> bool) {
-    let deadline = std::time::Instant::now() + timeout;
-    while std::time::Instant::now() < deadline {
-        frame(app);
-        if complete(app) {
-            return;
-        }
-        std::thread::sleep(Duration::from_millis(1));
-    }
-    assert!(complete(app), "condition was not met within {timeout:?}");
-}
-
 fn set_pose(app: &mut App, entity: Entity, pose: Transform3d) {
     *app.world_mut()
         .unwrap()
@@ -838,8 +825,28 @@ fn rerecast_bakes_a_three_by_three_grid_with_world_clipped_tile_interiors() {
 #[cfg(feature = "bake-3d")]
 #[test]
 fn rerecast_obstacle_rebakes_only_overlapping_tiles_and_agents_replan_around_it() {
+    use std::{sync::mpsc, time::Instant};
+
+    struct ReportingBaker(RerecastTileBaker, mpsc::Sender<()>);
+
+    impl NavTileBaker for ReportingBaker {
+        fn bake(
+            &self,
+            coord: NavTileCoord,
+            request: NavTileBakeRequest,
+        ) -> Result<Option<NavMeshTile3d>, NavTileBakeError> {
+            let result = self.0.bake(coord, request);
+            let _ = self.1.send(());
+            result
+        }
+    }
+
     let baker = RerecastTileBaker::new(arena(), Default::default()).unwrap();
-    let grid = baker.bake_initial(baked_config()).unwrap();
+    let (baked, completed) = mpsc::channel();
+    let grid = baker
+        .bake_initial(baked_config())
+        .unwrap()
+        .with_baker(ReportingBaker(baker, baked));
     let originals: Vec<_> = (-1..=2)
         .flat_map(|x| (-1..=2).map(move |z| NavTileCoord::new(x, z)))
         .filter_map(|coord| {
@@ -911,10 +918,25 @@ fn rerecast_obstacle_rebakes_only_overlapping_tiles_and_agents_replan_around_it(
         }
     }
     assert!(app.world().get::<Transform3d>(obstacle).is_some());
-    wait_for(&mut app, Duration::from_secs(5), |app| {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut reported = 0;
+    loop {
+        frame(&mut app);
         let stats = app.world().resource::<TiledNavMeshStats>();
-        stats.dirty_queue_len == 0 && stats.in_flight_bakes == 0
-    });
+        if stats.dirty_queue_len == 0 && stats.in_flight_bakes == 0 {
+            break;
+        }
+        assert!(Instant::now() < deadline, "tile swaps did not publish");
+        if reported <= stats.completed_swaps {
+            completed
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .expect("the background tile bake did not complete");
+            reported += 1;
+        } else {
+            // The notification precedes the task returning its result to the dispatcher.
+            std::thread::yield_now();
+        }
+    }
     let after = app.world().resource::<TiledNavMeshStats>();
     assert_eq!(after.completed_swaps, 3);
     assert_eq!(after.dirty_queue_len, 0);

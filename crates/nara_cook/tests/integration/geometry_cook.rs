@@ -230,24 +230,19 @@ fn cooked_multi_material_cube_loads_as_solid_compounds_through_both_sources() {
         .unwrap();
     let direct = entities[&DIRECT_ENTITY.parse().unwrap()];
     let model = entities[&MODEL_ENTITY.parse().unwrap()];
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
-    loop {
-        app.update_with_delta(FixedTime::DEFAULT_TIMESTEP).unwrap();
-        if app
-            .world()
-            .resource::<PhysicsWorld3d>()
-            .compound_colliders()
-            .count()
-            == 2
-        {
-            break;
-        }
-        assert!(
-            std::time::Instant::now() < deadline,
-            "cooked colliders did not load"
-        );
-        std::thread::sleep(Duration::from_millis(2));
-    }
+    super::update_until(
+        &mut app,
+        Some(FixedTime::DEFAULT_TIMESTEP),
+        Duration::from_secs(5),
+        "cooked colliders did not load",
+        |app| {
+            app.world()
+                .resource::<PhysicsWorld3d>()
+                .compound_colliders()
+                .count()
+                == 2
+        },
+    );
     let physics = app.world().resource::<PhysicsWorld3d>();
     for (point, entity) in [(Vec3::new(1.75, 0.0, 0.0), direct), (model_point, model)] {
         let projection = physics

@@ -95,36 +95,22 @@ fn cache_identity_includes_layer_order_and_pixels() {
 mod native {
     use std::{sync::mpsc, time::Duration};
 
-    use crate::gpu::GpuDeviceErrors;
+    use crate::prepare_tests::{
+        gpu::shared_gpu,
+        gpu_fixtures::{lock_error_scopes, no_bc_gpu},
+    };
 
     use super::*;
-
-    struct ScopedErrors;
-
-    impl GpuDeviceErrors for ScopedErrors {
-        fn observe_error(&self, _: &mut u64) -> Option<String> {
-            None
-        }
-
-        fn on_device_lost(&self, _: &Arc<dyn Fn() + Send + Sync>) {}
-    }
-
-    fn request_gpu() -> GpuContext {
-        GpuContext::request(
-            wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env()),
-            None,
-        )
-        .unwrap()
-    }
 
     #[test]
     #[ignore = "requires a native non-OpenGL WGPU compute adapter"]
     fn one_layer_is_an_array_and_cached_queue_writes_need_no_upload_encoder() {
-        let gpu = request_gpu();
+        let gpu = shared_gpu(None);
         let mut cache = GpuImageCache::new(&gpu, "sampled array test", 1);
         let mut work = WgpuNativeWorkStats::default();
         let levels = [40, 80, 120];
         let layers = Arc::from([rgba(EXTENT, ImageColorSpace::Linear, &levels)]);
+        let _scopes = lock_error_scopes();
         let scope = gpu.device().push_error_scope(wgpu::ErrorFilter::Validation);
         let encoder = gpu.device().create_command_encoder(&Default::default());
         let view = cache.array_view(&gpu, &mut work, &layers, 1).unwrap();
@@ -157,19 +143,12 @@ mod native {
     #[test]
     #[ignore = "requires a native WGPU compute adapter"]
     fn bc_arrays_keep_all_layers_and_mips_through_strip_fallback() {
-        let native = request_gpu();
-        let (device, queue) =
-            pollster::block_on(native.adapter().request_device(&Default::default())).unwrap();
-        let fallback = GpuContext::from_shared(
-            native.instance().clone(),
-            native.adapter().clone(),
-            device,
-            queue,
-            Arc::new(ScopedErrors),
-        );
+        let native = shared_gpu(None);
+        let fallback = no_bc_gpu();
         let feature = wgpu::Features::TEXTURE_COMPRESSION_BC;
         assert!(!fallback.device().features().contains(feature));
         let native_bc = native.device().features().contains(feature);
+        let _scopes = lock_error_scopes();
         let scope_native = native
             .device()
             .push_error_scope(wgpu::ErrorFilter::Validation);

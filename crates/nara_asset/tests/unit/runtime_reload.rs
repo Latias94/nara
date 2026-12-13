@@ -264,13 +264,38 @@ fn compound_reload_preserves_both_values_on_decode_failure_and_recovers() {
 
 #[test]
 fn resolver_retries_a_failed_load_and_refreshes_the_same_handle() {
-    use std::time::{Duration, Instant};
+    use std::{
+        sync::mpsc,
+        time::{Duration, Instant},
+    };
 
     use crate::{AssetResolutionState, AssetResolver, AssetSlot};
     type Resolver = AssetResolver<Vec<u8>>;
 
+    struct ReportingLoader(mpsc::Sender<()>);
+
+    impl AssetLoader for ReportingLoader {
+        type Asset = Vec<u8>;
+        type Error = io::Error;
+
+        fn cooked_kind(&self) -> Option<NpakEntryKind> {
+            BytesLoader.cooked_kind()
+        }
+
+        fn load(
+            &self,
+            bytes: &[u8],
+            context: &mut AssetLoadContext<'_>,
+        ) -> Result<Vec<u8>, io::Error> {
+            let decoded = BytesLoader.load(bytes, context)?;
+            self.0.send(()).unwrap();
+            Ok(decoded)
+        }
+    }
+
     let (_directory, entry, source) = project(compound_registry(), b"broken");
-    let mut app = manual_reload_app(&source, BytesLoader);
+    let (decoded, completion) = mpsc::channel();
+    let mut app = manual_reload_app(&source, ReportingLoader(decoded));
     let id = ENTRY.parse().unwrap();
     let product = AssetProductRef::primary(id);
     let slot = AssetSlot::product(product);
@@ -296,6 +321,11 @@ fn resolver_retries_a_failed_load_and_refreshes_the_same_handle() {
         );
         assert_eq!(Resolver::request(world, &slot).unwrap(), Some(handle));
         let deadline = Instant::now() + Duration::from_secs(5);
+        app.update_with_delta(Duration::ZERO).unwrap();
+        completion
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .expect("asset retry did not decode");
+        // The loader has finished decoding. Let the app collect the returned task result.
         loop {
             app.update_with_delta(Duration::ZERO).unwrap();
             let resolved = Resolver::resolve(app.world(), Some(&slot));
@@ -305,7 +335,7 @@ fn resolver_retries_a_failed_load_and_refreshes_the_same_handle() {
                 break;
             }
             assert!(Instant::now() < deadline, "asset retry did not publish");
-            std::thread::sleep(Duration::from_millis(2));
+            std::thread::yield_now();
         }
     };
     recover(&mut app, b"first");
@@ -974,7 +1004,7 @@ fn watcher_prepares_on_io_workers_and_discards_superseded_outcomes() {
     };
 
     struct BlockingReload {
-        owner: thread::ThreadId,
+        owner: thread::Thread,
         started: mpsc::Sender<()>,
         release: Mutex<mpsc::Receiver<()>>,
         fail: bool,
@@ -990,7 +1020,7 @@ fn watcher_prepares_on_io_workers_and_discards_superseded_outcomes() {
 
         fn load(&self, bytes: &[u8], _: &mut AssetLoadContext<'_>) -> Result<Vec<u8>, io::Error> {
             if bytes == b"stale" {
-                assert_ne!(thread::current().id(), self.owner);
+                assert_ne!(thread::current().id(), self.owner.id());
                 self.started.send(()).unwrap();
                 self.release
                     .lock()
@@ -1000,6 +1030,9 @@ fn watcher_prepares_on_io_workers_and_discards_superseded_outcomes() {
                 if self.fail {
                     return Err(io::Error::other("outdated candidate failed"));
                 }
+            }
+            if bytes == b"latest" {
+                self.owner.unpark();
             }
             Ok(bytes.to_vec())
         }
@@ -1030,7 +1063,7 @@ fn watcher_prepares_on_io_workers_and_discards_superseded_outcomes() {
         let mut app = app(
             &source,
             BlockingReload {
-                owner,
+                owner: thread::current(),
                 started,
                 release: Mutex::new(release),
                 fail: remount,
@@ -1042,11 +1075,16 @@ fn watcher_prepares_on_io_workers_and_discards_superseded_outcomes() {
 
         fs::write(&entry, b"stale").unwrap();
         let deadline = Instant::now() + Duration::from_secs(5);
-        while worker_started.try_recv().is_err() {
+        loop {
             app.update_with_delta(Duration::ZERO).unwrap();
             assert_eq!(app.world().resource::<AssetEvents>().iter().len(), 0);
-            assert!(Instant::now() < deadline, "the reload worker did not start");
-            thread::sleep(Duration::from_millis(2));
+            match worker_started.recv_timeout(Duration::from_millis(1)) {
+                Ok(()) => break,
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    assert!(Instant::now() < deadline, "the reload worker did not start");
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => panic!("reload worker disconnected"),
+            }
         }
         assert_eq!(
             app.world()
@@ -1105,7 +1143,7 @@ fn watcher_prepares_on_io_workers_and_discards_superseded_outcomes() {
                 Instant::now() < deadline,
                 "the latest revision did not publish"
             );
-            thread::sleep(Duration::from_millis(2));
+            thread::park_timeout(Duration::from_millis(2));
         }
         let events = app
             .world_mut()

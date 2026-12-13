@@ -477,7 +477,7 @@ fn gpu_occlusion_retries_and_recovers_without_a_platform_callback() {
 #[ignore = "requires a native WGPU adapter"]
 fn a_lost_device_retires_its_epoch_without_closing_the_runtime() {
     let mut runtime = desktop_runtime(None, true);
-    let context = GpuContext::request(wgpu::Instance::default(), None).unwrap();
+    let context = crate::prepare_tests::gpu::isolated_gpu(None, Default::default());
     context.device().destroy();
     let mut driver = DesktopPresentationDriver {
         renderer: Some(Renderer::new(context)),
@@ -519,7 +519,7 @@ fn duplicate_late_registration_preserves_the_active_desktop_registry() {
         }
     }
 
-    let context = GpuContext::request(wgpu::Instance::default(), None).unwrap();
+    let context = crate::prepare_tests::gpu::shared_gpu(None);
     let mut renderer = Renderer::new(context);
     let id = PassId("test.original");
     renderer.passes_mut().register_overlay(id, Overlay).unwrap();

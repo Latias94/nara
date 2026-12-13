@@ -1,9 +1,4 @@
-use std::{
-    fs,
-    path::Path,
-    thread,
-    time::{Duration, Instant},
-};
+use std::{fs, path::Path, time::Duration};
 
 use nara_app::App;
 
@@ -218,23 +213,18 @@ fn preview_repairs_a_failed_scene_when_its_deferred_link_becomes_a_scene() {
         LoadState::Failed { .. }
     ));
     project.chunk("cell.scene.ron", CELL);
-    let deadline = Instant::now() + Duration::from_secs(5);
-    loop {
-        app.update_with_delta(Duration::ZERO).unwrap();
-        if app
-            .world()
-            .resource::<Assets<SceneAsset>>()
-            .get(handle)
-            .is_some()
-        {
-            break;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "failed owner was not retried when its target was repaired"
-        );
-        thread::sleep(Duration::from_millis(2));
-    }
+    super::update_until(
+        &mut app,
+        Some(Duration::ZERO),
+        Duration::from_secs(5),
+        "failed owner was not retried when its target was repaired",
+        |app| {
+            app.world()
+                .resource::<Assets<SceneAsset>>()
+                .get(handle)
+                .is_some()
+        },
+    );
     assert_eq!(
         app.world()
             .resource::<AssetStates>()

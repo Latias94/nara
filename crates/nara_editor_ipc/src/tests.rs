@@ -1,6 +1,7 @@
 use std::{
     fs,
     io::{Read as _, Write as _},
+    sync::mpsc::{self, RecvTimeoutError},
     thread,
 };
 
@@ -68,7 +69,7 @@ fn accept_handshake(server: &ControlTransport) -> Stream {
             Ok(stream) => break stream,
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
                 assert!(Instant::now() < deadline);
-                thread::sleep(Duration::from_millis(1));
+                thread::park_timeout(Duration::from_millis(1));
             }
             Err(error) => panic!("accept failed: {error}"),
         }
@@ -86,7 +87,10 @@ fn poll_until(server: &mut ControlTransport, condition: impl Fn(&ControlTranspor
             "transport did not reach expected state"
         );
         assert!(server.drain().is_empty());
-        thread::sleep(Duration::from_millis(1));
+        // The transport advances on explicit polls, including under a native event loop.
+        if !condition(server) {
+            thread::park_timeout(Duration::from_millis(1));
+        }
     }
 }
 
@@ -155,7 +159,8 @@ fn client_reuses_connection_and_reply_port_echoes_id() {
     let root = root.path();
     let mut server = bind(root, 27);
     thread::scope(|scope| {
-        let client = scope.spawn(|| {
+        let (finished, completion) = mpsc::channel();
+        let client = scope.spawn(move || {
             let mut client = EditorControlClient::connect(root, root).unwrap();
             for request_id in [5, 97, 100] {
                 let reply = client.request(ping(request_id)).unwrap();
@@ -168,10 +173,11 @@ fn client_reuses_connection_and_reply_port_echoes_id() {
                     }
                 );
             }
+            finished.send(()).unwrap();
         });
         let deadline = Instant::now() + FRAME_TIMEOUT;
         let mut seen = Vec::new();
-        while !client.is_finished() {
+        loop {
             assert!(Instant::now() < deadline);
             for (envelope, port) in server.drain() {
                 assert_eq!(envelope.request, EditorControlRequest::Ping);
@@ -181,7 +187,10 @@ fn client_reuses_connection_and_reply_port_echoes_id() {
                     protocol_version: EDITOR_IPC_PROTOCOL_VERSION,
                 });
             }
-            thread::sleep(Duration::from_millis(1));
+            match completion.recv_timeout(Duration::from_millis(1)) {
+                Ok(()) | Err(RecvTimeoutError::Disconnected) => break,
+                Err(RecvTimeoutError::Timeout) => {}
+            }
         }
         client.join().unwrap();
         assert_eq!(seen, [5, 97, 100]);

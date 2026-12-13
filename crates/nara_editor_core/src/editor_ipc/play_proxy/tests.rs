@@ -101,7 +101,7 @@ fn collect(proxy: &mut PlayProxy, play: &mut PlayModeSession) -> EditorControlRe
             return response;
         }
         assert!(Instant::now() < deadline, "Play sample was not delivered");
-        thread::sleep(Duration::from_millis(5));
+        thread::park_timeout(Duration::from_millis(1));
     }
 }
 
@@ -204,7 +204,7 @@ fn snapshot_uses_a_fresh_runtime_stamp_and_keeps_the_ordinary_read_ticket() {
             break;
         }
         assert!(Instant::now() < deadline, "ordinary Play reply was lost");
-        thread::sleep(Duration::from_millis(5));
+        thread::park_timeout(Duration::from_millis(1));
     }
 
     let matching = || PlayFence {
@@ -325,7 +325,7 @@ fn buffered_capabilities_after_exit_only_confirm_the_snapshot() {
                 result => panic!("unexpected Play state: {result:?}"),
             }
             assert!(Instant::now() < deadline);
-            thread::sleep(Duration::from_millis(5));
+            thread::park_timeout(Duration::from_millis(1));
         }
 
         let response = proxy.poll(Some(&mut fixture.play)).unwrap();
@@ -442,6 +442,7 @@ fn socket_reads_report_replacement_and_reject_a_previous_play_fence() {
     let (silenced, bridge_silent) = mpsc::channel();
     thread::scope(|scope| {
         let root = root.path();
+        let (finished, completion) = mpsc::channel();
         let client = scope.spawn(move || {
             let mut client = EditorControlClient::connect(root, root).unwrap();
             let mut request = |request_id, request| {
@@ -470,10 +471,11 @@ fn socket_reads_report_replacement_and_reject_a_previous_play_fence() {
             assert_eq!(PlayEpochFence { session_epoch: new.session_epoch, ..old }, new);
             let fresh = request(6, query(new));
             assert!(matches!(fresh, EditorControlResponse::LiveSnapshot { fence, .. } if fence == new));
+            finished.send(()).unwrap();
         });
         let mut use_replacement = false;
         let deadline = Instant::now() + TEST_TIMEOUT;
-        while !client.is_finished() {
+        loop {
             if silence_requested.try_recv().is_ok() {
                 previous.silence_bridge();
                 silenced.send(()).unwrap();
@@ -492,7 +494,10 @@ fn socket_reads_report_replacement_and_reject_a_previous_play_fence() {
                 Instant::now() < deadline,
                 "the editor control request was not delivered"
             );
-            thread::sleep(Duration::from_millis(5));
+            match completion.recv_timeout(Duration::from_millis(1)) {
+                Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+            }
         }
         client.join().unwrap();
     });

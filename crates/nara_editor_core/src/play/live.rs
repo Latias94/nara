@@ -522,4 +522,5 @@ pub(super) struct PendingLiveReply {
 }
 
 #[cfg(test)]
+#[path = "../../tests/unit/play/live/mod.rs"]
 mod tests;

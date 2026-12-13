@@ -17,9 +17,9 @@ use nara_render_core::{
     build_image_render_frame_packet,
     gpu::{
         ComputeBindGroup, ComputeBinding, ComputeBuffer, ComputePassSpec, ComputePingPongBuffer,
-        ComputePipelineSpec, GpuComputeGraph, GpuContext, GpuWorkStatus, OffscreenRunner,
-        PooledTextureDescriptor, RenderInput, Renderer, TextureCache, WgpuImageOutput,
-        WgpuRenderError, poll_gpu, readback_compute_buffer, readback_compute_buffer_async, wgpu,
+        ComputePipelineSpec, GpuComputeGraph, GpuContext, GpuWorkStatus, PooledTextureDescriptor,
+        RenderInput, Renderer, TextureCache, WgpuImageOutput, WgpuRenderError, poll_gpu,
+        readback_compute_buffer, readback_compute_buffer_async, wgpu,
     },
 };
 
@@ -297,7 +297,7 @@ fn vulkan_compute_retains_an_image_until_verified_consumer_completion() {
             .unwrap()
     };
     let (image, producer) = render(&mut renderer, 1, Color::rgb(1.0, 0.0, 0.0));
-    poll_gpu(&gpu, Some(producer.submission), GPU_TIMEOUT).unwrap();
+    crate::gpu::wait_for_submission(&gpu, &producer.ticket, GPU_TIMEOUT);
     assert_eq!(image.producer().unwrap().status(), GpuWorkStatus::Complete);
     let original = image.native_texture().unwrap().clone();
 
@@ -342,7 +342,7 @@ fn vulkan_compute_retains_an_image_until_verified_consumer_completion() {
         append(&unproduced),
         Err(WgpuRenderError::StaleSubmission)
     ));
-    let foreign = vulkan_gpu();
+    let foreign = crate::gpu::isolated_gpu(Some(wgpu::Backends::VULKAN), Default::default());
     let mut foreign_renderer = Renderer::new(foreign.clone());
     let (foreign_image, _) = render(&mut foreign_renderer, 1, Color::WHITE);
     assert!(matches!(
@@ -363,7 +363,7 @@ fn vulkan_compute_retains_an_image_until_verified_consumer_completion() {
         Err(WgpuRenderError::StaleSubmission)
     ));
     let first_consumer = graph.submit(&gpu).unwrap();
-    poll_gpu(&gpu, None, GPU_TIMEOUT).unwrap();
+    crate::gpu::wait_for_submission(&gpu, &first_consumer, GPU_TIMEOUT);
     assert_eq!(first_consumer.status(), GpuWorkStatus::Complete);
     let (intervening, _) = render(&mut renderer, 2, Color::BLACK);
     assert_ne!(intervening.native_texture(), Some(&original));
@@ -390,7 +390,7 @@ fn recreated_compute_particle_buffers_are_reported_once_on_the_owning_device() {
     use nara_render_core::RenderFrameBuilder;
 
     let gpu = vulkan_gpu();
-    let other_gpu = vulkan_gpu();
+    let other_gpu = crate::gpu::isolated_gpu(Some(wgpu::Backends::VULKAN), Default::default());
     let world = World::new();
     let mut renderer = Renderer::new(gpu.clone());
     let mut other_renderer = Renderer::new(other_gpu.clone());
@@ -563,7 +563,7 @@ fn vulkan_compute_checks_texture_aliases_per_subresource() {
     append(&write, described(&first), described(&layer_one)).unwrap();
     append(&read, described(&first), described(&first)).unwrap();
     let ticket = graph.submit(&gpu).unwrap();
-    poll_gpu(&gpu, None, GPU_TIMEOUT).unwrap();
+    crate::gpu::wait_for_submission(&gpu, &ticket, GPU_TIMEOUT);
     assert_eq!(ticket.status(), GpuWorkStatus::Complete);
 }
 
@@ -610,7 +610,7 @@ fn vulkan_ping_pong_passes_observe_previous_writes_in_an_existing_encoder() {
 #[ignore = "requires a native Vulkan adapter"]
 fn vulkan_rejects_invalid_bindings_writes_and_stale_epochs() {
     let gpu = vulkan_gpu();
-    let other_gpu = vulkan_gpu();
+    let other_gpu = crate::gpu::isolated_gpu(Some(wgpu::Backends::VULKAN), Default::default());
     let data = storage(&gpu, 16);
     for (offset, bytes) in [(2, &[0; 4][..]), (0, &[0; 2][..]), (16, &[0; 4][..])] {
         assert!(matches!(
@@ -714,7 +714,7 @@ fn storage_binding(binding: u32, buffer: &ComputeBuffer, read_only: bool) -> Com
 }
 
 fn vulkan_gpu() -> GpuContext {
-    let gpu = OffscreenRunner::request_gpu(Some(wgpu::Backends::VULKAN), None).unwrap();
+    let gpu = crate::gpu::shared_gpu(Some(wgpu::Backends::VULKAN));
     let info = gpu.adapter().get_info();
     assert_eq!(info.backend, wgpu::Backend::Vulkan);
     eprintln!("Compute adapter: {} ({:?})", info.name, info.device_type);

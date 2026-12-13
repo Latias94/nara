@@ -1,15 +1,16 @@
-use crate::gpu::GpuContext;
+use std::time::Duration;
+
+use crate::{
+    gpu::{GpuContext, GpuSubmission},
+    prepare_tests::gpu::wait_for_submission,
+};
 
 use super::*;
 
 const MIB: usize = 1024 * 1024;
 
 fn gpu() -> GpuContext {
-    GpuContext::request(
-        wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env()),
-        None,
-    )
-    .unwrap()
+    crate::prepare_tests::gpu::shared_gpu(None)
 }
 
 fn encoder(gpu: &GpuContext) -> wgpu::CommandEncoder {
@@ -20,9 +21,9 @@ fn submit(
     ring: &mut FrameRingBuffer,
     gpu: &GpuContext,
     encoder: wgpu::CommandEncoder,
-) -> wgpu::SubmissionIndex {
+) -> GpuSubmission {
     let owner = gpu.owner().unwrap();
-    let (_, submission, maps) = gpu
+    let (submission, _, maps) = gpu
         .submit_owned_with_staging(
             &owner,
             [encoder.finish()],
@@ -34,14 +35,8 @@ fn submit(
     submission
 }
 
-fn wait(gpu: &GpuContext, submission: wgpu::SubmissionIndex) {
-    gpu.device()
-        .poll(wgpu::PollType::Wait {
-            submission_index: Some(submission),
-            timeout: Some(std::time::Duration::from_secs(20)),
-        })
-        .unwrap();
-    gpu.poll().unwrap();
+fn wait(gpu: &GpuContext, submission: GpuSubmission) {
+    wait_for_submission(gpu, &submission, Duration::from_secs(20));
 }
 
 #[test]

@@ -186,14 +186,9 @@ fn post_process_waits_for_a_final_view_without_a_color_write() {
 #[test]
 #[ignore = "requires a native WGPU adapter"]
 fn classic_bloom_checks_metadata_backing_textures_and_aliases() {
-    use crate::gpu::GpuContext;
     use bloom::validate_classic_bloom;
 
-    let gpu = GpuContext::request(
-        wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env()),
-        None,
-    )
-    .unwrap();
+    let gpu = crate::prepare_tests::gpu::shared_gpu(None);
     let format = SceneComposite::FORMAT;
     let scene_extent = Extent2d::new(5, 3).unwrap();
     let half = Extent2d::new(3, 2).unwrap();

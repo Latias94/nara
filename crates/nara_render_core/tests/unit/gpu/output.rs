@@ -4,11 +4,7 @@ use crate::gpu::{PooledTextureDescriptor, TextureCache, WgpuNativeWorkStats};
 #[test]
 #[ignore = "requires a native WGPU adapter"]
 fn image_output_requires_exactly_one_mip_level() {
-    let context = GpuContext::request(
-        wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env()),
-        None,
-    )
-    .unwrap();
+    let context = crate::prepare_tests::gpu::shared_gpu(None);
     let cache = TextureCache::default();
     let mut work = WgpuNativeWorkStats::default();
     let extent = Extent2d::new(8, 8).unwrap();

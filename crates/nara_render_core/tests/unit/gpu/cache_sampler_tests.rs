@@ -5,11 +5,7 @@ use super::*;
 #[test]
 #[ignore = "requires a native WGPU adapter"]
 fn sampler_cache_uses_only_effective_anisotropy() {
-    let gpu = GpuContext::request(
-        wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env()),
-        None,
-    )
-    .unwrap();
+    let gpu = crate::prepare_tests::gpu::shared_gpu(None);
     let mut cache = SamplerCache::new(gpu.device());
     let linear = SamplerDescriptor::LINEAR_CLAMP;
     let anisotropic = SamplerDescriptor {

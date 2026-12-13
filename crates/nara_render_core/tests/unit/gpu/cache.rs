@@ -24,13 +24,7 @@ fn eviction_uses_frame_then_sequence_and_both_hit_paths_refresh_it() {
 #[test]
 #[ignore = "requires a native WGPU adapter"]
 fn white_fallback_outlives_asset_eviction_and_checks_the_device_on_hits() {
-    let request = || {
-        GpuContext::request(
-            wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env()),
-            None,
-        )
-        .unwrap()
-    };
+    let request = || crate::prepare_tests::gpu::shared_gpu(None);
     let gpu = request();
     let other = request();
     let [red, green] = [[255, 0, 0, 255], [0, 255, 0, 255]].map(|pixel| {

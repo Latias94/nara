@@ -1,0 +1,420 @@
+use super::*;
+
+#[test]
+fn cook_checks_manifest_labels_against_the_builtin_collision_width() {
+    let project = tempfile::tempdir().unwrap();
+    fs::write(project.path().join("nara.toml"),
+        "[project]\nname = 'Bit labels'\nversion = '0.1.0'\n[delivery]\n[bitmasks.collision_layers]\n32 = 'Too wide'\n",
+    ).unwrap();
+    let result = cook_project(project.path(), ProjectTrust::Untrusted, || false, |_| {});
+    assert!(
+        matches!(result, Err(DeliveryError::BitmaskLabels(BitmaskLabelError { registry, bit: 32, width: 32 })) if registry == "collision_layers")
+    );
+}
+
+#[test]
+fn default_registry_uses_the_authoring_table_for_registered_and_reserved_suffixes() {
+    use nara_asset::{
+        self as asset, AssetSourcePath, SuffixClassification, classify_authoring_suffix,
+    };
+
+    let registry = default_importers().unwrap();
+    let adapters = [
+        (
+            asset::ANIMATION_GRAPH_IMPORTER,
+            asset::ANIMATION_GRAPH_EXTENSIONS,
+        ),
+        (asset::AUDIO_IMPORTER, asset::AUDIO_EXTENSIONS),
+        (asset::AUDIO_MIX_IMPORTER, asset::AUDIO_MIX_EXTENSIONS),
+        (asset::DATA_TABLE_IMPORTER, asset::DATA_TABLE_EXTENSIONS),
+        (asset::FONT_IMPORTER, asset::FONT_EXTENSIONS),
+        (asset::HEIGHTFIELD_IMPORTER, asset::HEIGHTFIELD_EXTENSIONS),
+        (asset::LOCALIZATION_IMPORTER, asset::LOCALIZATION_EXTENSIONS),
+        (asset::MATERIAL_IMPORTER, asset::MATERIAL_EXTENSIONS),
+        (asset::MESH_2D_IMPORTER, asset::MESH_2D_EXTENSIONS),
+        (asset::TILESET_IMPORTER, asset::TILESET_EXTENSIONS),
+        (asset::TIMELINE_IMPORTER, asset::TIMELINE_EXTENSIONS),
+        (
+            asset::SPRITE_ANIMATION_IMPORTER,
+            asset::SPRITE_ANIMATION_EXTENSIONS,
+        ),
+        (
+            asset::PROPERTY_ANIMATION_IMPORTER,
+            asset::PROPERTY_ANIMATION_EXTENSIONS,
+        ),
+        (asset::NAV_MESH_2D_IMPORTER, asset::NAV_MESH_2D_EXTENSIONS),
+        (asset::NAV_MESH_3D_IMPORTER, asset::NAV_MESH_3D_EXTENSIONS),
+        (asset::SHADER_IMPORTER, asset::SHADER_EXTENSIONS),
+        (asset::WESL_SHADER_IMPORTER, asset::WESL_SHADER_EXTENSIONS),
+        (
+            asset::POST_PROCESS_SHADER_IMPORTER,
+            asset::POST_PROCESS_SHADER_EXTENSIONS,
+        ),
+        (asset::SHADER_3D_IMPORTER, asset::SHADER_3D_EXTENSIONS),
+        (
+            asset::FRET_DOCUMENT_IMPORTER,
+            asset::FRET_DOCUMENT_EXTENSIONS,
+        ),
+        (asset::FRET_ATLAS_IMPORTER, asset::FRET_ATLAS_EXTENSIONS),
+        (asset::FRET_SHADER_IMPORTER, asset::FRET_SHADER_EXTENSIONS),
+    ];
+    assert_eq!(
+        registry.get(asset::IMAGE_IMPORTER).unwrap().extensions(),
+        &["png"]
+    );
+    for (id, suffixes) in adapters {
+        assert_eq!(registry.get(id).unwrap().extensions(), suffixes, "{id}");
+    }
+    #[cfg(feature = "baozi-importer")]
+    assert_eq!(
+        registry.get(asset::MODEL_IMPORTER).unwrap().extensions(),
+        asset::MODEL_EXTENSIONS
+    );
+
+    for (importer_id, suffixes) in adapters.into_iter().chain([
+        (asset::IMAGE_IMPORTER, asset::IMAGE_EXTENSIONS),
+        (asset::SCENE_IMPORTER, asset::SCENE_EXTENSIONS),
+        (asset::PREFAB_IMPORTER, asset::PREFAB_EXTENSIONS),
+        (asset::MODEL_IMPORTER, asset::MODEL_EXTENSIONS),
+        (asset::MATERIAL_3D_IMPORTER, asset::MATERIAL_3D_EXTENSIONS),
+        (asset::SHADER_LIB_IMPORTER, asset::SHADER_LIB_EXTENSIONS),
+    ]) {
+        for &suffix in suffixes {
+            let path =
+                AssetSourcePath::new(format!("assets/sample.{}", suffix.to_ascii_uppercase()))
+                    .unwrap();
+            assert!(
+                matches!(
+                    classify_authoring_suffix(&path),
+                    Some(SuffixClassification::Importer { suffix: matched, importer, .. })
+                        if matched == suffix && importer == importer_id
+                ),
+                "{path}"
+            );
+            assert_eq!(
+                registry.match_importer_for_path(&path),
+                Some((suffix, importer_id)),
+                "{path}"
+            );
+            assert_eq!(
+                registry.importer_for_path(&path),
+                Some(importer_id),
+                "{path}"
+            );
+        }
+    }
+    for filename in ["binary.bin", "text.PO", "data.CSV"] {
+        let path = AssetSourcePath::new(filename).unwrap();
+        assert_eq!(registry.importer_for_path(&path), None, "{path}");
+    }
+    assert!(registry.get(asset::SHADER_LIB_IMPORTER).is_none());
+}
+
+#[test]
+fn cook_validates_and_caches_referenced_audio_and_font() {
+    use nara_reflect::{
+        AssetReferenceDemand, ComponentFieldId, ComponentFieldPath, ComponentFieldSchema,
+        ComponentValueShape,
+    };
+
+    const WAV: &[u8] = include_bytes!("../../../../../examples/assets/pickup.wav");
+    const FONT: &[u8] = include_bytes!("../../../../nara_ui/assets/FiraSans-Regular.ttf");
+    let clip = "0193a100-1111-7000-8000-000000000011".parse().unwrap();
+    let font = "0193a100-1111-7000-8000-000000000012".parse().unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let project = temp.path();
+    fixture(project);
+    let component = ComponentTypeId::new("fixture.Font");
+    let version = ComponentSchemaVersion::ONE;
+    let font_schema = ComponentSchema::new(component.clone(), "Font", version)
+        .with_capabilities(ComponentCapability::SCENE_AUTHORING)
+        .with_postcard_codec()
+        .with_fields([ComponentFieldSchema::required(
+            ComponentFieldId::new("font"),
+            "font",
+            ComponentFieldPath::from_fields(["font"]),
+            ComponentValueShape::stable_asset_ref(AssetReferenceDemand::Immediate),
+        )
+        .with_capabilities([ComponentCapability::Scene, ComponentCapability::AssetRef])]);
+    let audio_schema = AudioClipSource::type_schema().unwrap();
+    let prefab_path = project.join("assets/node.prefab.ron");
+    let mut prefab = SceneDocument::read(&prefab_path).unwrap();
+    let components = &mut prefab.entities[0].components;
+    components.insert(
+        audio_schema.id().clone(),
+        SceneComponent::known(
+            audio_schema.version(),
+            ComponentValue::map([("clip", ComponentValue::AssetReference(clip))]),
+        ),
+    );
+    components.insert(
+        component,
+        SceneComponent::known(
+            version,
+            ComponentValue::map([("font", ComponentValue::AssetReference(font))]),
+        ),
+    );
+    let catalog = ComponentSchemaCatalog::from_components([font_schema, audio_schema]).unwrap();
+    finish_refresh(
+        project,
+        ExitStatus::from_raw(0),
+        catalog.to_json_string().unwrap().as_bytes(),
+        || false,
+    )
+    .unwrap();
+    prefab
+        .write_with(&prefab_path, catalog.components())
+        .unwrap();
+    for (name, id, importer, bytes) in [
+        ("pickup.wav", clip, "nara.audio", WAV),
+        ("regular.ttf", font, "nara.font", FONT),
+    ] {
+        fs::write(project.join("assets").join(name), bytes).unwrap();
+        fs::write(
+            project.join("assets").join(format!("{name}.meta")),
+            format!(r#"AssetMeta(id: "{id}", importer: "{importer}", settings: ())"#),
+        )
+        .unwrap();
+    }
+    let cook = || cook_project(project, ProjectTrust::Untrusted, || false, |_| {});
+    let first = cook().unwrap();
+    assert_eq!((first.assets, first.cache_misses), (6, 6));
+    let bytes = fs::read(&first.archive).unwrap();
+    let archive = NpakArchive::from_bytes(bytes.clone()).unwrap();
+    let audio = archive.read_kind(clip, NpakEntryKind::Audio).unwrap();
+    assert_eq!(&audio[..4], b"NAUD");
+    assert_eq!(&audio[24..], WAV);
+    assert_eq!(
+        archive.entry(font).unwrap().compression,
+        NpakCompression::Lz4
+    );
+    assert_eq!(archive.read_kind(font, NpakEntryKind::Font).unwrap(), FONT);
+    let repeat = cook().unwrap();
+    assert_eq!((repeat.cache_hits, repeat.cache_misses), (6, 0));
+    assert_eq!(fs::read(&repeat.archive).unwrap(), bytes);
+
+    let sidecar = project.join("assets/pickup.wav.meta");
+    let original = fs::read_to_string(&sidecar).unwrap();
+    for wrong_importer in ["nara.raw", "nara.prefab", "fixture.audio"] {
+        fs::write(&sidecar, original.replace("nara.audio", wrong_importer)).unwrap();
+        let error = cook().unwrap_err();
+        match wrong_importer {
+            "nara.raw" => assert!(matches!(error, DeliveryError::WrongProductKind {
+                reference, expected: NpakEntryKind::Audio, actual: NpakEntryKind::Raw, ..
+            } if reference.source_id() == clip)),
+            _ => assert!(matches!(error, DeliveryError::Asset { id, path, .. }
+                if id == clip && path == "assets/pickup.wav")),
+        }
+        assert_eq!(fs::read(&repeat.archive).unwrap(), bytes);
+    }
+    fs::write(sidecar, original).unwrap();
+    assert_eq!(cook().unwrap().cache_hits, 6);
+
+    for (id, path, original) in [
+        (clip, "assets/pickup.wav", WAV),
+        (font, "assets/regular.ttf", FONT),
+    ] {
+        fs::write(project.join(path), b"invalid media").unwrap();
+        assert!(matches!(cook(), Err(DeliveryError::Asset { id: failed, .. }) if failed == id));
+        assert_eq!(fs::read(&repeat.archive).unwrap(), bytes);
+        fs::write(project.join(path), original).unwrap();
+    }
+}
+
+#[test]
+fn cook_includes_additional_asset_roots_and_caches_them() {
+    const FONT: &[u8] = include_bytes!("../../../../nara_ui/assets/FiraSans-Regular.ttf");
+    const FONT_ID: &str = "0193a100-1111-7000-8000-000000000031";
+    const LICENSE: &[u8] = b"Fixture font license\n";
+    const LICENSE_ID: &str = "0193a100-1111-7000-8000-000000000032";
+
+    let temp = tempfile::tempdir().unwrap();
+    let project = temp.path();
+    fixture(project);
+    let root = project.join("assets");
+    for (name, id, importer, bytes) in [
+        ("regular.ttf", FONT_ID, "nara.font", FONT),
+        ("license.txt", LICENSE_ID, "nara.raw", LICENSE),
+    ] {
+        fs::write(root.join(name), bytes).unwrap();
+        fs::write(
+            root.join(format!("{name}.meta")),
+            format!(r#"AssetMeta(id: "{id}", importer: "{importer}", settings: ())"#),
+        )
+        .unwrap();
+    }
+    let manifest_path = project.join("nara.toml");
+    let manifest = fs::read_to_string(&manifest_path).unwrap();
+    fs::write(
+        &manifest_path,
+        format!("{manifest}assets = ['{LICENSE_ID}', '{FONT_ID}', '{MATERIAL}', '{FONT_ID}']\n"),
+    )
+    .unwrap();
+
+    let cook = || cook_project(project, ProjectTrust::Untrusted, || false, |_| {});
+    let first = cook().unwrap();
+    assert_eq!(
+        (first.assets, first.cache_hits, first.cache_misses),
+        (6, 0, 6)
+    );
+    let bytes = fs::read(&first.archive).unwrap();
+    let archive = NpakArchive::from_bytes(bytes.clone()).unwrap();
+    let font = FONT_ID.parse().unwrap();
+    let license = LICENSE_ID.parse().unwrap();
+    assert_eq!(archive.read_kind(font, NpakEntryKind::Font).unwrap(), FONT);
+    assert_eq!(
+        archive.read_kind(license, NpakEntryKind::Raw).unwrap(),
+        LICENSE
+    );
+    assert!(archive.entry(UNUSED.parse().unwrap()).is_none());
+
+    fs::write(
+        &manifest_path,
+        format!("{manifest}assets = ['{FONT_ID}', '{LICENSE_ID}']\n"),
+    )
+    .unwrap();
+    let warm = cook().unwrap();
+    assert_eq!((warm.assets, warm.cache_hits, warm.cache_misses), (6, 6, 0));
+    assert_eq!(fs::read(&warm.archive).unwrap(), bytes);
+
+    fs::write(&manifest_path, manifest.replace(ENTRY, LICENSE_ID)).unwrap();
+    assert!(matches!(
+        cook(),
+        Err(DeliveryError::WrongProductKind { reference, expected: NpakEntryKind::Scene, actual: NpakEntryKind::Raw, .. })
+            if reference.source_id() == license
+    ));
+    assert_eq!(fs::read(&warm.archive).unwrap(), bytes);
+}
+
+#[test]
+fn cook_admits_unused_files_without_writing_sidecars() {
+    let temp = tempfile::tempdir().unwrap();
+    let project = temp.path();
+    fixture(project);
+    fs::write(project.join("Cargo.toml"), "[package]\nname = 'fixture'\n").unwrap();
+    let source = project.join("assets/unused.txt");
+    let sidecar = source.with_file_name("unused.txt.meta");
+    fs::remove_file(&sidecar).unwrap();
+    let cook = |trust| cook_project(project, trust, || false, |_| panic!("unexpected build"));
+
+    for trust in [ProjectTrust::Trusted, ProjectTrust::Untrusted] {
+        let report = cook(trust).unwrap();
+        assert_eq!(report.assets, 4);
+        assert!(!sidecar.exists());
+        assert_eq!(fs::read(&source).unwrap(), b"unused");
+    }
+
+    let manifest = project.join("nara.toml");
+    let delivery = fs::read_to_string(&manifest).unwrap();
+    fs::write(
+        manifest,
+        format!("{delivery}boot_assets = ['unused.txt']\n"),
+    )
+    .unwrap();
+    assert!(matches!(
+        cook(ProjectTrust::Trusted),
+        Err(DeliveryError::Project(
+            ProjectCheckError::UnknownDeliveryAsset { .. }
+        ))
+    ));
+    assert!(!sidecar.exists());
+}
+
+#[test]
+fn offline_cook_prefers_the_matching_release_catalog_regardless_of_mtime() {
+    let component_id = ComponentTypeId::new("fixture.Marker");
+    let version = ComponentSchemaVersion(2);
+    let temp = tempfile::tempdir().unwrap();
+    let project = temp.path();
+    fixture(project);
+    fs::write(project.join("Cargo.toml"), "[package]\nname = 'fixture'\n").unwrap();
+    fs::create_dir_all(project.join("src/bin")).unwrap();
+    fs::write(project.join("src/bin/nara_schema.rs"), "fn main() {}\n").unwrap();
+    let release_cache = project.join(schema_cache_path(
+        ExportTarget::Host,
+        "fixture",
+        "game",
+        &[],
+    ));
+    let other_release_cache = project.join(schema_cache_path(
+        ExportTarget::Host,
+        "fixture",
+        "game",
+        &["other"],
+    ));
+    let dev_cache = project.join(SCHEMA_CACHE_PATH);
+
+    let fresh = ComponentSchemaCatalog::from_components([ComponentSchema::new(
+        component_id.clone(),
+        "Marker",
+        version,
+    )
+    .with_capabilities(ComponentCapability::SCENE_AUTHORING)
+    .with_postcard_codec()])
+    .unwrap();
+    let fresh_json = fresh.to_json_string().unwrap();
+    fs::create_dir(project.join(PROJECT_STATE)).unwrap();
+    fs::write(other_release_cache, &fresh_json).unwrap();
+    let scene_path = project.join("assets/entry.scene.ron");
+    let mut scene = SceneDocument::read(&scene_path).unwrap();
+    scene.entities[0].components.insert(
+        component_id.clone(),
+        SceneComponent::known(version, ComponentValue::Map(Default::default())),
+    );
+    scene.write_with(&scene_path, fresh.components()).unwrap();
+    let cook = || {
+        cook_project(
+            project,
+            ProjectTrust::Untrusted,
+            || false,
+            |_| {
+                panic!("offline Cook must not run a build");
+            },
+        )
+    };
+    assert!(matches!(
+        cook(),
+        Err(DeliveryError::MissingComponentSchema { component, version: 2, .. })
+            if component == component_id.as_str()
+    ));
+
+    finish_refresh(
+        project,
+        ExitStatus::from_raw(0),
+        fresh_json.as_bytes(),
+        || false,
+    )
+    .unwrap();
+    let report = cook().unwrap();
+    assert_eq!(report.assets, 4);
+
+    let dev = ComponentSchemaCatalog::default();
+    fs::write(&release_cache, &fresh_json).unwrap();
+    fs::write(&dev_cache, dev.to_json_string().unwrap()).unwrap();
+    let set_modified = |path: &Path, time| {
+        fs::OpenOptions::new()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(time)
+            .unwrap();
+    };
+    let timestamp = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+    set_modified(&release_cache, timestamp);
+    for dev_time in [timestamp, timestamp + Duration::from_secs(4)] {
+        set_modified(&dev_cache, dev_time);
+        assert_eq!(cook().unwrap().cache_hits, 4);
+    }
+    assert_eq!(read_schema_cache(project).unwrap(), Some(dev));
+
+    fs::write(&dev_cache, b"invalid JSON").unwrap();
+    assert_eq!(cook().unwrap().cache_hits, 4);
+    fs::write(&dev_cache, fresh_json).unwrap();
+    fs::write(&release_cache, b"invalid JSON").unwrap();
+    assert!(matches!(
+        cook(),
+        Err(DeliveryError::SchemaCache(
+            SchemaCacheError::InvalidCatalog(_)
+        ))
+    ));
+}

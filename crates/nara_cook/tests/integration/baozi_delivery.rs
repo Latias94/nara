@@ -1,10 +1,4 @@
-use std::{
-    fs,
-    path::Path,
-    sync::Arc,
-    thread,
-    time::{Duration, Instant},
-};
+use std::{fs, path::Path, sync::Arc, time::Duration};
 
 use nara_animation::{
     KeyframeValue, PropertyAnimationClip, PropertyAnimationLoader, PropertyTrack,
@@ -482,19 +476,8 @@ fn development_watch_refreshes_resident_products_and_preserves_handles() {
     );
 }
 
-fn update_until(app: &mut App, description: &str, mut ready: impl FnMut(&App) -> bool) {
-    let deadline = Instant::now() + Duration::from_secs(5);
-    loop {
-        app.update().unwrap();
-        if ready(app) {
-            return;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "timed out waiting for {description}"
-        );
-        thread::sleep(Duration::from_millis(10));
-    }
+fn update_until(app: &mut App, description: &str, ready: impl FnMut(&App) -> bool) {
+    super::update_until(app, None, Duration::from_secs(5), description, ready);
 }
 
 struct GltfProducts {

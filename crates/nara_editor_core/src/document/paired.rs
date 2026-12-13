@@ -613,4 +613,5 @@ impl PrefabApplyWorkspace {
 }
 
 #[cfg(all(test, any(unix, windows)))]
+#[path = "../../tests/unit/document/paired.rs"]
 mod tests;

@@ -10,7 +10,10 @@ use nara_asset::{
 };
 
 use super::*;
-use crate::gpu::GpuDeviceErrors;
+use crate::prepare_tests::{
+    gpu::shared_gpu,
+    gpu_fixtures::{lock_error_scopes, no_bc_gpu},
+};
 
 const LEVELS: [[u8; 4]; 4] = [
     [64, 128, 192, 255],
@@ -31,16 +34,6 @@ fn main(@builtin(local_invocation_index) index: u32) {
     pixels[index] = textureLoad(image, edge, level);
 }
 ";
-
-struct ScopedErrors;
-
-impl GpuDeviceErrors for ScopedErrors {
-    fn observe_error(&self, _: &mut u64) -> Option<String> {
-        None
-    }
-
-    fn on_device_lost(&self, _: &Arc<dyn Fn() + Send + Sync>) {}
-}
 
 struct NoTransfers;
 
@@ -93,11 +86,8 @@ fn staging_contention_is_retryable_but_an_oversized_upload_is_not() {
 #[ignore = "requires a native WGPU adapter"]
 fn rgba8_images_and_arrays_fit_a_segmented_staging_budget_in_row_stripes() {
     const BUDGET: usize = 128 * 1024;
-    let gpu = GpuContext::request(
-        wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env()),
-        None,
-    )
-    .unwrap();
+    let gpu = shared_gpu(None);
+    let _scopes = lock_error_scopes();
     let scope = gpu.device().push_error_scope(wgpu::ErrorFilter::Validation);
     let backend = staging_backend(BUDGET);
     let source = RuntimeAssetSource::new(backend.clone());
@@ -131,27 +121,13 @@ fn rgba8_images_and_arrays_fit_a_segmented_staging_budget_in_row_stripes() {
 #[test]
 #[ignore = "requires a native WGPU adapter"]
 fn image_uploads_charge_exact_staging_bytes_and_release_the_lease() {
-    let instance =
-        wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
-    let native = GpuContext::request(instance.clone(), None).unwrap();
-    let (device, queue) = pollster::block_on(
-        native
-            .adapter()
-            .request_device(&wgpu::DeviceDescriptor::default()),
-    )
-    .unwrap();
+    let gpu = no_bc_gpu();
     assert!(
-        !device
+        !gpu.device()
             .features()
             .contains(wgpu::Features::TEXTURE_COMPRESSION_BC)
     );
-    let gpu = GpuContext::from_shared(
-        instance,
-        native.adapter().clone(),
-        device,
-        queue,
-        Arc::new(ScopedErrors),
-    );
+    let _scopes = lock_error_scopes();
     let scope = gpu.device().push_error_scope(wgpu::ErrorFilter::Validation);
     let no_staging = staging_backend(0);
     let denied = RuntimeAssetSource::new(no_staging.clone());
@@ -205,26 +181,12 @@ fn image_uploads_charge_exact_staging_bytes_and_release_the_lease() {
 #[test]
 #[ignore = "requires a native WGPU compute adapter"]
 fn bc_mips_sample_identically_on_native_and_fallback_devices() {
-    let instance =
-        wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
-    let native = GpuContext::request(instance.clone(), None).unwrap();
+    let native = shared_gpu(None);
     let bc = wgpu::Features::TEXTURE_COMPRESSION_BC;
     let has_bc = native.adapter().features().contains(bc);
     assert_eq!(native.device().features().contains(bc), has_bc);
-    let (device, queue) = pollster::block_on(
-        native
-            .adapter()
-            .request_device(&wgpu::DeviceDescriptor::default()),
-    )
-    .unwrap();
-    assert!(!device.features().contains(bc));
-    let fallback = GpuContext::from_shared(
-        instance,
-        native.adapter().clone(),
-        device,
-        queue,
-        Arc::new(ScopedErrors),
-    );
+    let fallback = no_bc_gpu();
+    assert!(!fallback.device().features().contains(bc));
     let expanded = sample_levels(&fallback, false);
     let direct = sample_levels(&native, has_bc);
     for (expanded, direct) in expanded.into_iter().zip(direct) {
@@ -238,6 +200,7 @@ fn bc_mips_sample_identically_on_native_and_fallback_devices() {
 
 fn sample_levels(gpu: &GpuContext, bc: bool) -> Vec<f32> {
     let device = gpu.device();
+    let _scopes = lock_error_scopes();
     let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
     let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: None,
@@ -386,27 +349,7 @@ fn sample_levels(gpu: &GpuContext, bc: bool) -> Vec<f32> {
 #[test]
 #[ignore = "requires a native WGPU adapter"]
 fn fallback_stages_all_mips_before_publication_and_retires_on_epoch_change() {
-    let native = GpuContext::request(
-        wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env()),
-        None,
-    )
-    .unwrap();
-    let (device, queue) = pollster::block_on(
-        native
-            .adapter()
-            .request_device(&wgpu::DeviceDescriptor::default()),
-    )
-    .unwrap();
-    let shared = || {
-        GpuContext::from_shared(
-            native.instance().clone(),
-            native.adapter().clone(),
-            device.clone(),
-            queue.clone(),
-            Arc::new(ScopedErrors),
-        )
-    };
-    let gpu = shared();
+    let gpu = no_bc_gpu();
     let image = |value: u8| {
         let pixels = (0..7_u8)
             .flat_map(|block| {
@@ -453,7 +396,7 @@ fn fallback_stages_all_mips_before_publication_and_retires_on_epoch_change() {
             Err(WgpuRenderError::TargetsBusy)
         ));
         assert_eq!(work, before);
-        queue.submit([]);
+        gpu.queue().submit([]);
     }
     let view = cache.view(&gpu, &mut work, &first, 4).unwrap();
     assert_eq!(cache.resident_view(hash), Some(&view));
@@ -466,9 +409,9 @@ fn fallback_stages_all_mips_before_publication_and_retires_on_epoch_change() {
         cache.view(&gpu, &mut work, &second, 5),
         Err(WgpuRenderError::TargetsBusy)
     ));
-    queue.submit([]);
+    gpu.queue().submit([]);
     assert_eq!(cache.pending.len(), 1);
-    let next = shared();
+    let next = no_bc_gpu();
     assert_ne!(next.epoch(), gpu.epoch());
     assert!(cache.view(&next, &mut work, &second, 6).is_err());
     assert!(cache.pending.is_empty());
@@ -478,7 +421,7 @@ fn fallback_stages_all_mips_before_publication_and_retires_on_epoch_change() {
         cache.view(&gpu, &mut work, &second, 7),
         Err(WgpuRenderError::TargetsBusy)
     ));
-    queue.submit([]);
+    gpu.queue().submit([]);
     gpu.owner().unwrap().close();
     assert!(matches!(
         cache.view(&gpu, &mut work, &second, 8),
@@ -591,7 +534,7 @@ fn verify_strip_pixels(gpu: &GpuContext, view: &wgpu::TextureView) {
 #[test]
 #[ignore = "requires a native WGPU adapter"]
 fn abandoned_upload_yields_the_only_pending_slot_to_a_new_image() {
-    let gpu = fallback_context();
+    let gpu = no_bc_gpu();
     let image = |value| {
         ImageAsset::new(
             ImageExtent::new(8, 8),
@@ -620,23 +563,6 @@ fn abandoned_upload_yields_the_only_pending_slot_to_a_new_image() {
     assert!(cache.view(&gpu, &mut work, &b, 3).is_ok());
     assert!(cache.resident_view(Some(a.content_hash())).is_none());
     gpu.queue().submit([]);
-}
-
-fn fallback_context() -> GpuContext {
-    let native = GpuContext::request(
-        wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env()),
-        None,
-    )
-    .unwrap();
-    let (device, queue) =
-        pollster::block_on(native.adapter().request_device(&Default::default())).unwrap();
-    GpuContext::from_shared(
-        native.instance().clone(),
-        native.adapter().clone(),
-        device,
-        queue,
-        Arc::new(ScopedErrors),
-    )
 }
 
 #[test]
@@ -689,7 +615,7 @@ fn uploading_window_defers_without_discarding_sibling_frames() {
         }
     }
 
-    let gpu = fallback_context();
+    let gpu = no_bc_gpu();
     let mut renderer = Renderer::new(gpu.clone());
     let world = World::new();
     let size = WindowResolution::new(4, 4);

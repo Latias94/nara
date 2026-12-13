@@ -29,9 +29,7 @@ fn post_process_presets_select_tone_mapping_and_default_effects() {
 }
 
 fn vulkan_renderer() -> Renderer {
-    let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle_from_env();
-    descriptor.backends = wgpu::Backends::VULKAN;
-    let context = GpuContext::request(wgpu::Instance::new(descriptor), None).unwrap();
+    let context = crate::gpu::shared_gpu(Some(wgpu::Backends::VULKAN));
     assert_eq!(context.adapter().get_info().backend, wgpu::Backend::Vulkan);
     Renderer::new(context)
 }
@@ -503,7 +501,7 @@ fn vignette_bounds_hdr_before_attenuating_it() {
 fn post_process_preserves_canvas_and_leased_image_targets() {
     const MAX_ACTIVE_TEXTURES: usize = nara_render_core::gpu::TextureCache::MAX_ACTIVE;
 
-    let mut renderer = gpu();
+    let mut renderer = Renderer::new(crate::gpu::isolated_gpu(None, Default::default()));
     let context = renderer.context().clone();
     let mut world = World::new();
     let camera = world
