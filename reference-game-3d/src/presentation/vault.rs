@@ -129,15 +129,15 @@ fn material(
     roughness: f32,
     emissive: Vec3,
 ) -> Result<StandardMaterial, nara::asset::model::Material3dAssetError> {
-    Ok(StandardMaterial::from_asset(Arc::new(Material3dAsset::new(
-        Material3dDescriptor {
+    Ok(StandardMaterial::from_asset(Arc::new(
+        Material3dAsset::new(Material3dDescriptor {
             base_color: Color::rgb(red, green, blue),
             metallic,
             roughness,
             emissive: emissive.into(),
             ..Default::default()
-        },
-    )?)))
+        })?,
+    )))
 }
 
 fn spawn_part(

@@ -6,6 +6,8 @@
 pub mod animation;
 #[cfg(feature = "runtime")]
 pub mod camera;
+#[cfg(all(feature = "debug-draw", feature = "sprite-render"))]
+pub mod debug_draw;
 #[cfg(feature = "wgpu")]
 pub mod gpu;
 #[cfg(feature = "sprite-render")]

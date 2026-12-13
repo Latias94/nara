@@ -10,6 +10,7 @@ use crate::{
 };
 
 mod simulation;
+pub use simulation::NavSteeringState2d;
 pub(crate) use simulation::update;
 
 /// Runs planning and motion in [`nara_app::FixedSimSet::NavPlan`].

@@ -34,35 +34,35 @@ impl Tweens {
         self
     }
 
-    pub fn add_2d(&mut self, mut tween: Tween2d) -> TweenId {
+    pub fn add_2d(&mut self, mut tween: Tween2d) {
         tween.core.clock = tween.clock;
-        self.add(None, tween.core)
+        self.slots.push(ConcurrentSlot {
+            name: None,
+            core: tween.core,
+        });
     }
 
-    pub fn add_3d(&mut self, mut tween: Tween3d) -> TweenId {
+    pub fn add_3d(&mut self, mut tween: Tween3d) {
         tween.core.clock = tween.clock;
-        self.add(None, tween.core)
+        self.slots.push(ConcurrentSlot {
+            name: None,
+            core: tween.core,
+        });
     }
 
     /// Inserts or replaces only the slot matching `name`, leaving other concurrent tweens intact.
-    pub fn set_named_2d(&mut self, name: impl Into<String>, mut tween: Tween2d) -> TweenId {
+    pub fn set_named_2d(&mut self, name: impl Into<String>, mut tween: Tween2d) {
         tween.core.clock = tween.clock;
         self.set_named(name.into(), tween.core)
     }
 
     /// Inserts or replaces only the slot matching `name`, leaving other concurrent tweens intact.
-    pub fn set_named_3d(&mut self, name: impl Into<String>, mut tween: Tween3d) -> TweenId {
+    pub fn set_named_3d(&mut self, name: impl Into<String>, mut tween: Tween3d) {
         tween.core.clock = tween.clock;
         self.set_named(name.into(), tween.core)
     }
 
-    fn add(&mut self, name: Option<String>, core: TweenCore) -> TweenId {
-        let id = core.life.id;
-        self.slots.push(ConcurrentSlot { name, core });
-        id
-    }
-
-    fn set_named(&mut self, name: String, core: TweenCore) -> TweenId {
+    fn set_named(&mut self, name: String, core: TweenCore) {
         if let Some(slot) = self
             .slots
             .iter_mut()
@@ -71,9 +71,11 @@ impl Tweens {
             slot.core.life.cancel(slot.core.clock);
             self.cancellations.append(&mut slot.core.life.cancellations);
             slot.core = core;
-            slot.core.life.id
         } else {
-            self.add(Some(name), core)
+            self.slots.push(ConcurrentSlot {
+                name: Some(name),
+                core,
+            });
         }
     }
 
@@ -83,7 +85,12 @@ impl Tweens {
 
     /// Stops a specific tween without disturbing the other slots.
     pub fn cancel(&mut self, id: TweenId) -> bool {
-        self.remove_slot(|slot| slot.core.life.id == id)
+        self.remove_slot(|slot| slot.core.life.id == Some(id))
+    }
+
+    /// IDs of runs that have reached their first scheduled update, in slot order.
+    pub fn ids(&self) -> impl Iterator<Item = TweenId> + '_ {
+        self.slots.iter().filter_map(|slot| slot.core.life.id)
     }
 
     fn remove_slot(&mut self, matches: impl Fn(&ConcurrentSlot) -> bool) -> bool {
@@ -246,7 +253,7 @@ impl TweenSequence {
     }
 
     #[must_use]
-    pub const fn id(&self) -> TweenId {
+    pub const fn id(&self) -> Option<TweenId> {
         self.life.id
     }
 

@@ -8,7 +8,7 @@ use std::{
 
 use nara_app::SimClock;
 use nara_asset::{AssetSlotRevision, Assets, Handle};
-use nara_ecs::{Component, DetectChangesMut, Entity, Local, Messages, QueryState, With, World};
+use nara_ecs::{Component, DetectChangesMut, Entity, Local, QueryState, With, World};
 use nara_reflect::Schema;
 
 use super::{
@@ -20,7 +20,7 @@ use super::{
     root_motion::{RootMotionContext, preserve_owner_plane},
 };
 use crate::{
-    ClockDeltas, KeyframeValue, PropertyAnimationClip, PropertyAnimationClipError,
+    AnimationIds, ClockDeltas, KeyframeValue, PropertyAnimationClip, PropertyAnimationClipError,
     PropertyAnimationError, PropertyMarker,
     clip::validate_markers,
     player::{
@@ -398,6 +398,8 @@ pub(crate) struct TickScratch {
     state_events: BinaryHeap<QueuedEvent<AnimationStateEvent>>,
     ordered_state_events: Vec<AnimationStateEvent>,
     state_event_order: usize,
+    clock: SimClock,
+    last_play_id: u64,
     samples: Vec<(usize, KeyframeValue)>,
     deferred_restores: Vec<usize>,
 }
@@ -481,6 +483,7 @@ impl TickScratch {
                 order,
                 event: AnimationStateEvent {
                     entity,
+                    clock: self.clock,
                     state: state.name.clone(),
                     kind,
                     name: name.clone(),
@@ -517,6 +520,7 @@ fn advance(
     let scratch = &mut *scratch;
     scratch.entities.clear();
     scratch.entities.extend(query.iter(world));
+    scratch.entities.sort_unstable();
     for index in 0..scratch.entities.len() {
         let entity = scratch.entities[index];
         let Some(player) = world.get::<AnimationGraphPlayer>(entity) else {
@@ -588,17 +592,22 @@ fn commit(
         return RootMotionDelta::IDENTITY;
     };
     player.bypass_change_detection().sampling = true;
+    let clock = player.clock;
     // A component hook can restart, replace, or remove the player during a prepared write.
-    if !commit_properties(world, tick.writes, |world| {
+    let result = commit_properties(world, tick.writes, false, |world| {
         world
             .get::<AnimationGraphPlayer>(entity)
-            .is_some_and(|player| player.sampling)
-    }) {
+            .is_some_and(|player| player.sampling && player.clock == clock && player.playing)
+    });
+    if !matches!(result, Ok(true)) {
         if let Some(mut player) = world.get_mut::<AnimationGraphPlayer>(entity)
             && player.sampling
         {
             player.sampling = false;
-            player.error = Some(AnimationGraphError::PoseCommitInterrupted);
+            player.error = Some(match result {
+                Err(error) => error.into(),
+                _ => AnimationGraphError::PoseCommitInterrupted,
+            });
         }
         return RootMotionDelta::IDENTITY;
     }
@@ -639,18 +648,19 @@ fn commit(
     });
     runtime.asset = tick.asset;
     std::mem::swap(&mut runtime.nodes, &mut scratch.nodes);
+    world.resource_mut::<AnimationIds>().graph[clock as usize] = scratch.last_play_id;
     while let Some(queued) = scratch.events.pop() {
         scratch.ordered_events.push(queued.event);
     }
-    world
-        .resource_mut::<Messages<AnimationEvent>>()
-        .write_batch(scratch.ordered_events.drain(..).rev());
+    for event in scratch.ordered_events.drain(..).rev() {
+        crate::events::emit(world, clock, event);
+    }
     while let Some(queued) = scratch.state_events.pop() {
         scratch.ordered_state_events.push(queued.event);
     }
-    world
-        .resource_mut::<Messages<AnimationStateEvent>>()
-        .write_batch(scratch.ordered_state_events.drain(..).rev());
+    for event in scratch.ordered_state_events.drain(..).rev() {
+        crate::events::emit(world, clock, event);
+    }
     tick.motion
 }
 
@@ -765,6 +775,8 @@ fn prepare(
 ) -> Result<PreparedTick, EvalError> {
     let data = &asset.graph.0;
     let swapping = installing && player.runtime.is_some();
+    scratch.clock = player.clock;
+    scratch.last_play_id = world.resource::<AnimationIds>().graph[player.clock as usize];
     scratch.pending_bindings.clear();
     scratch.state_events.clear();
     scratch.state_event_order = 0;

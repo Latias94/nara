@@ -2,7 +2,9 @@ use std::sync::Arc;
 
 use nara_app::{App, FixedTime};
 use nara_core::Quat;
-use nara_physics3d::{Physics3dPlugin, Sensor3d};
+use nara_physics3d::{
+    ColliderOffset3d, CompoundCollider3d, Physics3dPlugin, RigidBody3d, Sensor3d,
+};
 
 use crate::NavMesh3dQuery;
 
@@ -329,8 +331,8 @@ fn static_physics_restores_the_input_when_a_later_collider_exceeds_the_limit() {
     let mut app = App::new();
     app.add_plugin(Physics3dPlugin).unwrap();
     let world = app.world_mut().unwrap();
-    world.spawn(shape.clone());
-    world.spawn(shape.clone());
+    world
+        .spawn(CompoundCollider3d::new(vec![(PhysicsPose3d::IDENTITY, shape.clone()); 2]).unwrap());
     app.step_fixed(FixedTime::DEFAULT_TIMESTEP).unwrap();
 
     let mut geometry = NavBake3dGeometry::default();
@@ -346,4 +348,72 @@ fn static_physics_restores_the_input_when_a_later_collider_exceeds_the_limit() {
     ));
     assert_eq!(geometry.vertices, vertices);
     assert_eq!(geometry.indices.len(), count);
+}
+
+#[test]
+fn static_compound_bake_composes_body_collider_and_part_poses() {
+    let mut app = App::new();
+    app.add_plugin(Physics3dPlugin).unwrap();
+    let world = app.world_mut().unwrap();
+    let floor = Collider3d::Cuboid {
+        half_extents: Vec3::new(4.0, 0.25, 3.0),
+    };
+    let wall = Collider3d::Cuboid {
+        half_extents: Vec3::new(0.25, 2.0, 3.0),
+    };
+    let turn = Quat::from_rotation_y(std::f32::consts::FRAC_PI_2);
+    let parts = vec![
+        (PhysicsPose3d::IDENTITY, floor),
+        (PhysicsPose3d::new(Vec3::new(3.0, 1.0, 0.0), turn), wall),
+    ];
+    let compound = CompoundCollider3d::new(parts.clone()).unwrap();
+    let solid = world
+        .spawn((
+            compound.clone(),
+            Transform3d::from_translation(Vec3::new(3.0, 0.0, 4.0)),
+            ColliderOffset3d(PhysicsPose3d::new(Vec3::Y, turn)),
+        ))
+        .id();
+    world.spawn((compound.clone(), RigidBody3d::Dynamic));
+    world.spawn((compound, Sensor3d));
+    app.step_fixed(FixedTime::DEFAULT_TIMESTEP).unwrap();
+    // Query the committed type even if the authored ECS body has changed since that tick.
+    app.world_mut()
+        .unwrap()
+        .entity_mut(solid)
+        .insert(RigidBody3d::Dynamic);
+    let physics = app.world().resource::<PhysicsWorld3d>();
+    assert_eq!(
+        physics
+            .static_geometry()
+            .map(|part| (part.entity, part.part_index, part.body))
+            .collect::<Vec<_>>(),
+        [
+            (solid, 0, RigidBody3d::Static),
+            (solid, 1, RigidBody3d::Static)
+        ]
+    );
+    let mut actual = NavBake3dGeometry::default();
+    actual.extend_static_physics(physics).unwrap();
+    let mut expected = NavBake3dGeometry::default();
+    expected
+        .extend_collider(
+            &parts[0].1,
+            PhysicsPose3d::new(Vec3::new(3.0, 1.0, 4.0), turn),
+        )
+        .unwrap();
+    expected
+        .extend_collider(
+            &parts[1].1,
+            PhysicsPose3d::new(Vec3::new(3.0, 2.0, 1.0), turn * turn),
+        )
+        .unwrap();
+    assert_eq!(actual.indices, expected.indices);
+    assert!(
+        actual
+            .vertices
+            .iter()
+            .zip(expected.vertices)
+            .all(|(a, b)| a.abs_diff_eq(b, 1e-5))
+    );
 }

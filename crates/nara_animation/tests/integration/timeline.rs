@@ -215,11 +215,13 @@ mod playback {
         AnimationPlugin, KeyframeValue, PreparedPropertyWrite, PropertyAnimationClip,
         PropertyAnimationEvent, PropertyAppliers, PropertyTangents,
     };
-    use nara_app::{App, RuntimeTimeSettings, SimClock};
+    use nara_app::{
+        App, CoreStage, FixedMessage, FixedTime, FixedUpdateSet, RuntimeTimeSettings, SimClock,
+    };
     use nara_asset::{AssetPlugin, Assets, Handle, add_asset, allocate_anonymous_handle};
     use nara_ecs::{
-        Component, Disabled, Entity, Message, Messages, Resource, bevy_ecs::lifecycle::HookContext,
-        bevy_ecs::world::DeferredWorld,
+        Component, Disabled, Entity, IntoScheduleConfigs, Message, MessageReader, Messages, Query,
+        Res, ResMut, Resource, bevy_ecs::lifecycle::HookContext, bevy_ecs::world::DeferredWorld,
     };
     use nara_reflect::{ComponentRegistryPlugin, Schema};
     use nara_scene::{
@@ -598,13 +600,112 @@ mod playback {
                 .as_deref(),
             Some(payload.as_str())
         );
-        app.step_fixed_batch(Duration::from_secs(600), NonZeroU32::new(2).unwrap())
+    }
+
+    #[test]
+    fn fixed_message_budget_and_samples_match_across_display_frame_grouping() {
+        #[derive(Debug, PartialEq)]
+        struct Sample {
+            tick: u64,
+            position: f64,
+            depth: f32,
+            error: Option<String>,
+            events: Vec<(String, usize)>,
+        }
+
+        #[derive(Default, Resource)]
+        struct Samples(Vec<Sample>);
+
+        let run = |batched| {
+            let mut app = app();
+            app.init_resource::<Samples>().unwrap();
+            let handle = add(
+                &mut app,
+                1.0,
+                vec![
+                    property(
+                        TimelineTarget::SelfEntity,
+                        "nara.Transform2d",
+                        "z",
+                        vec![
+                            key(0.0, 0.0, TimelineInterpolation::Linear),
+                            key(1.0, 8.0, TimelineInterpolation::Linear),
+                        ],
+                    ),
+                    TimelineTrack::Signal {
+                        name: "markers".into(),
+                        markers: vec![SignalMarker {
+                            time_secs: 0.5,
+                            name: "large".into(),
+                            payload: Some("x".repeat(16 * 1024)),
+                        }],
+                    },
+                ],
+            );
+            let mut player = fixed(handle);
+            player.loop_mode = TimelineLoopMode::Loop;
+            let entity = app
+                .world_mut()
+                .unwrap()
+                .spawn((player, Transform2d::IDENTITY))
+                .id();
+            app.add_systems(
+                CoreStage::FixedUpdate,
+                (move |time: Res<FixedTime>,
+                       poses: Query<(&TimelinePlayer, &Transform2d)>,
+                       mut events: MessageReader<FixedMessage<TimelineSignalEvent>>,
+                       mut samples: ResMut<Samples>| {
+                    let (player, pose) = poses.get(entity).unwrap();
+                    samples.0.push(Sample {
+                        tick: time.tick(),
+                        position: player.position_secs(),
+                        depth: pose.z,
+                        error: player.error().map(ToString::to_string),
+                        events: events
+                            .read()
+                            .map(|event| {
+                                let marker = &event.0.marker;
+                                (marker.name.clone(), marker.payload.as_ref().unwrap().len())
+                            })
+                            .collect(),
+                    });
+                })
+                .in_set(FixedUpdateSet::Finalize),
+            )
             .unwrap();
-        assert_eq!(messages::<TimelineSignalEvent>(&mut app).len(), 600);
-        assert!(matches!(
-            read(&app, entity).error(),
-            Some(TimelinePlaybackError::MessageByteLimit)
-        ));
+            app.update_with_delta(Duration::ZERO).unwrap();
+            assert!(app.world().resource::<Samples>().0.is_empty());
+            let step = Duration::from_millis(600_125);
+            if batched {
+                app.step_fixed_batch(step, NonZeroU32::new(2).unwrap())
+                    .unwrap();
+            } else {
+                app.step_fixed(step).unwrap();
+                app.update_with_delta(Duration::ZERO).unwrap();
+                app.step_fixed(step).unwrap();
+            }
+            app.world_mut()
+                .unwrap()
+                .remove_resource::<Samples>()
+                .unwrap()
+                .0
+        };
+        let samples = run(false);
+        assert_eq!(samples, run(true));
+        assert_eq!(samples.len(), 2);
+        for (index, sample) in samples.iter().enumerate() {
+            assert_eq!(sample.tick, index as u64 + 1);
+            assert_eq!(sample.position, 0.125 * sample.tick as f64);
+            assert_eq!(sample.depth, sample.tick as f32);
+            assert!(sample.error.is_none());
+            assert_eq!(sample.events.len(), 600);
+            assert!(
+                sample
+                    .events
+                    .iter()
+                    .all(|(name, bytes)| name == "large" && *bytes == 16 * 1024)
+            );
+        }
     }
 
     #[derive(Clone, Copy)]

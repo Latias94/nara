@@ -15,6 +15,7 @@ pub struct DirtyNavTiles {
     fifo: BTreeSet<(u64, u64, NavTileCoord)>,
     delayed: BTreeSet<(u64, NavTileCoord)>,
     frame: u64,
+    last_fixed_tick: Option<u64>,
     source_to_local: DVec3,
 }
 
@@ -42,6 +43,10 @@ impl PendingTile {
 }
 
 impl DirtyNavTiles {
+    pub(super) fn enter_fixed_tick(&mut self, tick: u64) -> bool {
+        self.last_fixed_tick.replace(tick) != Some(tick)
+    }
+
     pub(super) fn set_source_to_local(&mut self, translation: DVec3) {
         self.source_to_local = translation;
         for pending in self.pending.values_mut() {

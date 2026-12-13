@@ -1,4 +1,7 @@
 //! Headless property animation over the same field paths used by scene authoring.
+//!
+//! Fixed systems read animation, tween and timeline events as `nara_app::FixedMessage<E>`.
+//! Frame systems read the event type `E` directly, including events from fixed ticks.
 
 #[cfg(all(test, feature = "runtime"))]
 extern crate self as nara_animation;
@@ -132,6 +135,18 @@ pub mod prelude {
         Easing, KeyframeValue, PropertyAnimationClip, PropertyAnimationClipError, PropertyKeyframe,
         PropertyMarker, PropertyPlaybackMode, PropertyTangents, PropertyTrack,
     };
+}
+
+#[cfg(feature = "runtime")]
+mod events;
+
+/// World-owned playback identity counters. Preserve this resource with animation state
+/// when restoring a simulation snapshot.
+#[cfg(feature = "runtime")]
+#[derive(Clone, Debug, Default, nara_ecs::Resource)]
+pub struct AnimationIds {
+    graph: [u64; 3],
+    tween: [u64; 3],
 }
 
 #[cfg(feature = "runtime")]

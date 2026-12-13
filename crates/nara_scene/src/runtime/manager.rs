@@ -341,6 +341,7 @@ pub struct SceneManager {
     preloads: BTreeMap<ScenePreloadId, Preload>,
     unload: BTreeSet<SceneInstanceId>,
     retiring: Retirement,
+    unfinished_unloads: BTreeMap<SceneInstanceId, Instance>,
     main: Option<SceneInstanceId>,
     switching: Option<SceneInstanceId>,
 }
@@ -1141,7 +1142,10 @@ fn rollback_staging(world: &mut World, instance: SceneInstanceId, retain_on_fail
         return;
     };
     let mut retirement = Retirement::default();
-    despawn_members(world, instance, &entry, &mut retirement);
+    let (_, complete) = despawn_members(world, instance, &entry, &mut retirement);
+    if !complete {
+        eprintln!("staged scene {instance:?} still has members after rollback cleanup");
+    }
     let mut manager = world.resource_mut::<SceneManager>();
     manager.remove_uuid_candidates(&entry.entities);
     manager.clear_retirement(retirement);
@@ -1158,29 +1162,32 @@ fn unload(world: &mut World, instance: SceneInstanceId) {
     while let Some(instance) = pending.pop() {
         let mut manager = world.resource_mut::<SceneManager>();
         manager.unload.remove(&instance);
-        let Some(entry) = manager.instances.remove(&instance) else {
+        let entry = if let Some(entry) = manager.instances.remove(&instance) {
+            if entry.state == SceneLoadState::Ready {
+                manager.world_revision = manager.world_revision.saturating_add(1);
+            }
+            manager.pending.remove(&instance);
+            if manager.main == Some(instance) {
+                manager.main = None;
+            }
+            if manager.switching == Some(instance) {
+                manager.switching = None;
+            }
+            entry
+        } else if let Some(entry) = manager.unfinished_unloads.remove(&instance) {
+            entry
+        } else {
             continue;
         };
-        if entry.state == SceneLoadState::Ready {
-            manager.world_revision = manager.world_revision.saturating_add(1);
+        let (dependents, complete) = despawn_members(world, instance, &entry, &mut newly_retiring);
+        pending.extend(dependents.into_iter().rev());
+        let mut manager = world.resource_mut::<SceneManager>();
+        manager.remove_uuid_candidates(&entry.entities);
+        if !complete {
+            manager.unfinished_unloads.insert(instance, entry);
+            manager.unload.insert(instance);
+            continue;
         }
-        manager.pending.remove(&instance);
-        if manager.main == Some(instance) {
-            manager.main = None;
-        }
-        if manager.switching == Some(instance) {
-            manager.switching = None;
-        }
-        if entry.state == SceneLoadState::Ready || !entry.entities.is_empty() {
-            pending.extend(
-                despawn_members(world, instance, &entry, &mut newly_retiring)
-                    .into_iter()
-                    .rev(),
-            );
-        }
-        world
-            .resource_mut::<SceneManager>()
-            .remove_uuid_candidates(&entry.entities);
         emit(
             world,
             SceneEvent::Unloaded {
@@ -1210,7 +1217,7 @@ fn despawn_members(
     instance: SceneInstanceId,
     entry: &Instance,
     newly_retiring: &mut Retirement,
-) -> BTreeSet<SceneInstanceId> {
+) -> (BTreeSet<SceneInstanceId>, bool) {
     // A staged rollback owns every allocation. A ready slot can have a new live owner.
     let transferred = |world: &World, entity| {
         entry.state == SceneLoadState::Ready
@@ -1237,7 +1244,7 @@ fn despawn_members(
     for _ in 0..MAX_CLEANUP_PASSES {
         owned.extend(scene_members(world, instance));
         if owned.is_empty() {
-            return dependents;
+            return (dependents, true);
         }
         dependents.extend(despawn_pass(
             world,
@@ -1251,10 +1258,7 @@ fn despawn_members(
         world.flush();
         owned.clear();
     }
-    if scene_members(world, instance).next().is_some() {
-        eprintln!("scene {instance:?} still has members after {MAX_CLEANUP_PASSES} cleanup passes");
-    }
-    dependents
+    (dependents, scene_members(world, instance).next().is_none())
 }
 
 fn scene_members(world: &World, instance: SceneInstanceId) -> impl Iterator<Item = Entity> + '_ {

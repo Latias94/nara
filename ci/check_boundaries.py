@@ -92,10 +92,22 @@ def check_core_dependency_boundaries():
     for package in ("nara_dev_protocol", "nara_editor_ipc"):
         check_dependencies(package, headless_tooling_bans, *all_configurations)
     for profile in SHIPPING_PROFILES:
+        extra_opposite = "|nara_post_process_3d" if profile in ("2d", "full-2d") else ""
         check_dependencies(
-            "nara", re.compile(rf"{TOOLING_PATTERN}|^(?:tempfile|nara_dev_protocol|nara_editor_ipc)$"),
+            "nara", re.compile(rf"{TOOLING_PATTERN}|^(?:tempfile|nara_dev_protocol|nara_editor_ipc{extra_opposite})$"),
             "--no-default-features", "--features", profile, "--target", "all",
         )
+
+
+def check_renderer_boundaries():
+    for renderer, banned in (
+        ("nara_render_core", "nara_ui|nara_render_2d|nara_render_3d|nara_post_process_3d"),
+        ("nara_render_2d", "nara_ui|nara_render_3d|nara_post_process_3d"),
+        ("nara_render_3d", "nara_ui|nara_render_2d"),
+        ("nara_post_process_3d", "nara_ui|nara_render_2d"),
+        ("nara_world_3d", "nara_ui|nara_render_2d|winit"),
+    ):
+        check_dependencies(renderer, re.compile(rf"^(?:{banned})$"), "--all-features", "--target", "all")
 
 
 def check_tooling_boundaries():
@@ -121,7 +133,9 @@ def check_navigation_boundaries():
     runtime_bans = (
         r"^(?:rerecast|spade|polyanya|geo|rayon|ron|serde|nara_physics[23]d|(?:rapier|parry)[23]d.*|zstd-sys)$"
     )
-    check_dependencies("nara_nav", re.compile(presentation), "--all-features", "--target", "all")
+    # The optional developer overlay shares the CPU drawing queues with other domains.
+    check_dependencies("nara_nav", re.compile(presentation), "--all-features", "--target", "all",
+                       allowed=("nara_render_core",))
     for features, banned, baker in (
         (("2d",), runtime_bans, None),
         (("3d",), runtime_bans, None),
@@ -653,7 +667,7 @@ if __name__ == "__main__":
         "nav-3d": SHIPPING_BANS.pattern,
     }
     for profile, other in (("2d", "3d"), ("3d", "2d")):
-        extra_opposite = "|nara_world_3d|nara_pbr_shader" if other == "3d" else ""
+        extra_opposite = "|nara_world_3d|nara_pbr_shader|nara_post_process_3d" if other == "3d" else ""
         opposite = rf"{export_assets.pattern}|^(?:nara_(?:render_|physics){other}|rapier{other}{extra_opposite})$"
         desktop = rf"^(?:winit|nara_ui|nara_audio|nara_nav|{native_devices})$"
         profile_bans[profile] = rf"{opposite}|{desktop}|{fret}"
@@ -746,10 +760,7 @@ if __name__ == "__main__":
         "--target",
         "all",
     )
-    for renderer in ("nara_render_core", "nara_render_2d"):
-        check_dependencies(renderer, re.compile(r"^nara_ui$"), "--all-features")
-    check_dependencies("nara_render_3d", re.compile(r"^(nara_ui|nara_render_2d)$"), "--all-features")
-    check_dependencies("nara_world_3d", re.compile(r"^(nara_ui|nara_render_2d|winit)$"), "--all-features")
+    check_renderer_boundaries()
     check_dependencies(
         "nara_editor_core",
         re.compile(rf"{EDITOR_PACKAGE_PATTERN}|(?:wgpu|winit|dockspace)(?:[-_]|$)"),

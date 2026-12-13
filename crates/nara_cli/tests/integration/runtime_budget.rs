@@ -1180,6 +1180,37 @@ fn cli_runs_only_trusted_budget_probes_and_requires_a_successful_capture() {
         "nara.verify.budget_helper_failed"
     );
     assert!(report.get("budget").is_none());
+
+    for (scene, exit, issue) in [
+        (Some(LIVE), 0, None),
+        (Some(FAILING), 1, Some("nara.verify.budget_scene_mismatch")),
+        (None, 1, Some("nara.verify.budget_scene_missing")),
+    ] {
+        let mut evidence = json!({
+            "schema_version": 1,
+            "skipped_component_count": 0,
+            "skipped_dependency_count": 0,
+            "snapshots": [serde_json::from_str::<Value>(SNAPSHOT).unwrap()],
+        });
+        if let Some(scene) = scene {
+            evidence["scene_id"] = json!(scene);
+        }
+        fs::write(
+            root.join("budget-probe-evidence.json"),
+            evidence.to_string(),
+        )
+        .unwrap();
+        for source in [
+            &["--helper", &helper_path, "--trusted"][..],
+            &["--budget-report", "budget-probe-evidence.json"],
+        ] {
+            let mut args = vec!["--budget", "--strict", "--scene", LIVE];
+            args.extend_from_slice(source);
+            let report = verify(root, &args, exit);
+            assert_eq!(report["budget"]["ok"], exit == 0);
+            assert_eq!(report["diagnostics"][0]["code"].as_str(), issue);
+        }
+    }
 }
 
 #[cfg(feature = "delivery")]

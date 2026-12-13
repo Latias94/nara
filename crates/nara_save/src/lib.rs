@@ -308,6 +308,13 @@ pub enum SaveError {
     Migration(String),
 }
 
+fn normalize_app_id(app: &str) -> Result<String, SaveError> {
+    if app.len() > 246 || !is_portable_id(app, b"_-.") {
+        return Err(SaveError::InvalidAppId(app.to_owned()));
+    }
+    Ok(app.to_ascii_lowercase())
+}
+
 fn is_portable_id(value: &str, punctuation: &[u8]) -> bool {
     !value.starts_with('.')
         && value

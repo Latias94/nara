@@ -296,7 +296,7 @@ fn observe(world: &World) -> Result<ReplayObservation, ReplaySampleError> {
         Phase::Escape => 2,
         Phase::Won => 3,
     });
-    for value in [run.grounded, run.running, run.paused]
+    for value in [run.grounded, run.running, run.paused, run.pending_jump]
         .into_iter()
         .chain(run.held_buttons)
     {

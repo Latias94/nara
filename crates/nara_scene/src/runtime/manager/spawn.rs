@@ -146,13 +146,17 @@ pub(super) fn validate_parent(
     if world.get_entity(parent).is_err() {
         return Err(SceneError::MissingParent { scene_id, parent });
     }
-    let retiring = &world.resource::<SceneManager>().retiring;
-    if (!retiring.entities.is_empty() || !retiring.instances.is_empty())
+    let manager = world.resource::<SceneManager>();
+    let retiring = &manager.retiring;
+    if (!retiring.entities.is_empty()
+        || !retiring.instances.is_empty()
+        || !manager.unfinished_unloads.is_empty())
         && ancestor_chain(world, parent).any(|entity| {
             retiring.entities.contains(&entity)
-                || world
-                    .get::<SceneMember>(entity)
-                    .is_some_and(|member| retiring.instances.contains(&member.0))
+                || world.get::<SceneMember>(entity).is_some_and(|member| {
+                    retiring.instances.contains(&member.0)
+                        || manager.unfinished_unloads.contains_key(&member.0)
+                })
         })
     {
         return Err(SceneError::RetiringParent { scene_id, parent });

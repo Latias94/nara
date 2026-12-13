@@ -110,6 +110,43 @@ fn renderer_rejects_a_pending_chain_at_the_wrong_rate_until_mixer_sync() {
 }
 
 #[test]
+fn automatic_dsp_sync_reports_the_first_failure_until_the_format_recovers() {
+    let mut mixer = AudioMixer::mock().unwrap();
+    let mix = AudioMixAsset::try_from(AudioMixSource {
+        master_effects: vec![BusEffectConfig::Delay {
+            delay_seconds: 1.0,
+            feedback: 0.0,
+            damping_hz: None,
+            mix: 1.0,
+        }],
+        ..Default::default()
+    })
+    .unwrap();
+    mixer.apply_mix(&mix).unwrap();
+    mixer
+        .backend
+        .mock_renderer()
+        .on_change_sample_rate(8_000_000);
+    mixer.advance_mock(Duration::ZERO);
+    let first = mixer.dsp_error().unwrap().to_owned();
+    assert!(first.contains("budget"));
+
+    mixer
+        .backend
+        .mock_renderer()
+        .on_change_sample_rate(9_000_000);
+    assert!(matches!(
+        mixer.sync_dsp(),
+        Err(AudioError::DspMemoryBudgetExceeded { .. })
+    ));
+    assert_eq!(mixer.dsp_error(), Some(first.as_str()));
+
+    mixer.backend.mock_renderer().on_change_sample_rate(48_000);
+    mixer.advance_mock(Duration::ZERO);
+    assert!(mixer.dsp_error().is_none());
+}
+
+#[test]
 fn high_pass_stays_bounded_when_swept_away_from_nyquist_at_32_khz() {
     let mut mixer = AudioMixer::mock().unwrap();
     mixer.backend.mock_renderer().on_change_sample_rate(32_000);

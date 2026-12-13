@@ -133,6 +133,7 @@ pub(crate) struct Run {
     pub(crate) paused: bool,
     vertical_speed: f32,
     held_buttons: [bool; PRESS_ACTIONS.len()],
+    pending_jump: bool,
     pulse: Option<ActivePulse>,
 }
 
@@ -146,6 +147,7 @@ impl Run {
             paused: false,
             vertical_speed: 0.0,
             held_buttons: [false; PRESS_ACTIONS.len()],
+            pending_jump: false,
             pulse: None,
         }
     }
@@ -468,7 +470,7 @@ fn advance_run(
         trace.events.clear();
         trace.velocity = Vec3::ZERO;
     }
-    // A frame with no fixed tick clears its edges. The next tick still sees held actions.
+    // Retain sampled button state across fixed steps and scripted input changes.
     let [jump, fire, terminal, pause, restart] = std::array::from_fn(|index| {
         let action = PRESS_ACTIONS[index];
         let held = input.button(action);
@@ -503,10 +505,16 @@ fn advance_run(
         let event = if run.paused { "paused" } else { "resumed" };
         ReplayTrace::event(trace.as_deref_mut(), event, PILOT, None);
     }
-    if run.paused || run.phase == Phase::Won || physics.body_pose(player).is_none() {
+    if run.paused || run.phase == Phase::Won {
         run.running = false;
         return Ok(());
     }
+    run.pending_jump |= jump;
+    if physics.body_pose(player).is_none() {
+        run.running = false;
+        return Ok(());
+    }
+    let jump = std::mem::take(&mut run.pending_jump);
     if let Some(pulse) = &mut run.pulse {
         pulse.remaining = pulse.remaining.saturating_sub(time.delta());
         if pulse.remaining.is_zero() {

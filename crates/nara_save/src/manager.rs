@@ -35,7 +35,7 @@ use nara_core::DocumentId;
 use nara_reflect::Schema;
 
 use crate::{
-    LoadedSaveSlot, SaveCommitRequest, SaveError, SaveOperationId, SaveSlotKey, is_portable_id,
+    LoadedSaveSlot, SaveCommitRequest, SaveError, SaveOperationId, SaveSlotKey, normalize_app_id,
 };
 
 #[cfg(any(unix, windows))]
@@ -98,11 +98,8 @@ impl<T: Clone> SaveManagerConfig<T> {
     /// Uses a portable application name such as `my-game` for the desktop directory and
     /// browser database. Application names are ASCII and case-insensitive.
     pub fn for_app(app: &str, slot: &str) -> Result<Self, SaveError> {
-        if app.len() > 246 || !is_portable_id(app, b"_-.") {
-            return Err(SaveError::InvalidAppId(app.to_owned()));
-        }
         Ok(Self::with_namespace(
-            app.to_ascii_lowercase().into(),
+            normalize_app_id(app)?.into(),
             SaveSlotKey::new(slot)?,
         ))
     }

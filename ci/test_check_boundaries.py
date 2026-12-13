@@ -80,6 +80,39 @@ class CoreDependencyTests(unittest.TestCase):
         "bake-3d": {"nara_nav": {"3d", "bake-3d"}, "rerecast": set()},
     }
 
+    def test_rejects_3d_post_process_from_2d_profiles(self):
+        for profile in ("2d", "full-2d"):
+            with self.subTest(profile=profile):
+                def graph(*args, edges):
+                    if args == ("-p", "nara", "--no-default-features", "--features", profile, "--target", "all"):
+                        return {"nara", "nara_post_process_3d"}
+                    return set()
+
+                with patch.object(check_boundaries, "packages", side_effect=graph):
+                    with self.assertRaisesRegex(SystemExit, "includes forbidden packages: nara_post_process_3d$"):
+                        check_boundaries.check_core_dependency_boundaries()
+
+    def test_renderer_graphs_reject_inverted_ui_and_dimension_edges(self):
+        for owner, forbidden in (
+            ("nara_render_core", "nara_ui"),
+            ("nara_render_core", "nara_render_2d"),
+            ("nara_render_2d", "nara_ui"),
+            ("nara_render_2d", "nara_post_process_3d"),
+            ("nara_render_3d", "nara_render_2d"),
+            ("nara_post_process_3d", "nara_ui"),
+            ("nara_post_process_3d", "nara_render_2d"),
+        ):
+            with self.subTest(owner=owner, forbidden=forbidden):
+                def graph(*args, edges):
+                    self.assertEqual(edges, "normal,build")
+                    if args == ("-p", owner, "--all-features", "--target", "all"):
+                        return {owner, forbidden}
+                    return set()
+
+                with patch.object(check_boundaries, "packages", side_effect=graph):
+                    with self.assertRaisesRegex(SystemExit, rf"includes forbidden packages: {forbidden}$"):
+                        check_boundaries.check_renderer_boundaries()
+
     def test_headless_physics_profiles_require_their_simulation_packages(self):
         profiles = (
             (check_boundaries.check_headless_physics_2d, {"nara_physics2d"}),

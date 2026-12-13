@@ -2,7 +2,6 @@ use std::f64::consts::FRAC_PI_2;
 
 use bevy_ecs::{
     change_detection::DetectChangesMut,
-    entity::EntityHashMap,
     prelude::{Entity, Query, With, Without},
     query::QueryData,
     system::SystemParam,
@@ -52,14 +51,17 @@ struct WheelInput {
 pub(crate) struct VehicleStep {
     wheels: Vec<WheelStep>,
     suspension: suspension::Solver,
-    supports: EntityHashMap<Support>,
     wake: Vec<RigidBodyHandle>,
     forces: Vec<ContactForce>,
     saved: Vec<(RigidBodyHandle, Wrench)>,
 }
 
 impl VehicleStep {
-    pub(crate) fn collect(&mut self, physics: &PhysicsWorld3d, inputs: &mut VehicleInputs) -> bool {
+    pub(crate) fn collect(
+        &mut self,
+        physics: &mut PhysicsWorld3d,
+        inputs: &mut VehicleInputs,
+    ) -> bool {
         self.wheels.clear();
         self.wake.clear();
         for mut wheel in &mut inputs.wheels {
@@ -84,7 +86,7 @@ impl VehicleStep {
                         ..Default::default()
                     },
                     patch: None,
-                    previous_support: self.supports.remove(&wheel.entity),
+                    support: physics.vehicle_supports.remove(&wheel.entity),
                 });
             } else {
                 wheel.state.set_if_neq(VehicleWheelState3d::default());
@@ -92,7 +94,7 @@ impl VehicleStep {
         }
         self.wheels
             .sort_unstable_by_key(|wheel| (wheel.chassis, wheel.settings.axle, wheel.entity));
-        for (_, support) in self.supports.drain() {
+        for (_, support) in physics.vehicle_supports.drain() {
             if support.ground.is_some() {
                 support.queue_wake(&mut self.wake);
             }
@@ -132,7 +134,7 @@ impl VehicleStep {
             let stop_share = 0.5 / loaded.max(1) as f64;
             for wheel in wheels {
                 let support = Support::from_wheel(&chassis, wheel);
-                let previous = wheel.previous_support;
+                let previous = wheel.support;
                 let changed = previous.is_some_and(|old| support.differs_from(old));
                 if changed || previous.is_none() && support.ground.is_some() {
                     support.queue_wake(&mut self.wake);
@@ -148,13 +150,18 @@ impl VehicleStep {
                 } else {
                     support
                 };
-                self.supports.insert(wheel.entity, support);
+                wheel.support = Some(support);
                 chassis.queue_forces(physics, wheel, stop_share, &mut self.forces);
                 if let Ok(mut input) = inputs.wheels.get_mut(wheel.entity) {
                     input.state.set_if_neq(wheel.state);
                 }
             }
         }
+        physics.vehicle_supports.extend(
+            self.wheels
+                .iter()
+                .filter_map(|wheel| wheel.support.map(|support| (wheel.entity, support))),
+        );
         self.wake
             .sort_unstable_by_key(|handle| handle.into_raw_parts());
         self.wake.dedup();
@@ -264,7 +271,7 @@ struct WheelStep {
     settings: VehicleWheel3d,
     state: VehicleWheelState3d,
     patch: Option<ContactPatch>,
-    previous_support: Option<Support>,
+    support: Option<Support>,
 }
 
 struct ContactPatch {
@@ -278,7 +285,7 @@ struct ContactPatch {
 }
 
 #[derive(Clone, Copy)]
-struct Support {
+pub(crate) struct Support {
     chassis: RigidBodyHandle,
     ground: Option<RigidBodyHandle>,
     ground_velocity: Vector,

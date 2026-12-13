@@ -65,6 +65,11 @@ impl Plugin for GamePlugin {
                     .after(Physics2dSet::Step)
                     .run_if(gameplay_active),
             )?;
+        #[cfg(any(feature = "desktop", all(test, not(target_arch = "wasm32"))))]
+        app.add_systems(
+            nara::app::FrameCleanup,
+            crate::campaign::checkpoint_progress,
+        )?;
         Ok(())
     }
 }
@@ -100,6 +105,11 @@ impl PilotInput {
         self.movement = actions.axis_2d_with_deadzone(Self::MOVE, RadialDeadZone::default());
         self.restart |= actions.just_pressed(Self::RESTART);
     }
+}
+
+#[cfg(feature = "desktop")]
+pub(crate) fn read_pilot_actions(input: Res<FixedActionState>, mut pilot: ResMut<PilotInput>) {
+    pilot.read_actions(&input);
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

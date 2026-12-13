@@ -354,6 +354,7 @@ fn pause_and_exact_step_require_distinct_full_paused_frames_and_wake_wait() {
     assert_eq!(
         counts(&session),
         FrameCounts {
+            tasks: paused.tasks + 1,
             fixed: paused.fixed + 1,
             ..paused
         }
@@ -367,7 +368,7 @@ fn pause_and_exact_step_require_distinct_full_paused_frames_and_wake_wait() {
     assert_eq!(
         counts(&session),
         FrameCounts {
-            tasks: paused.tasks + 1,
+            tasks: paused.tasks + 2,
             fixed: paused.fixed + 1,
             last: paused.last + 1,
         }
@@ -825,6 +826,7 @@ fn initially_paused_exact_step_cannot_authorize_capture_before_maintenance() {
     assert_eq!(
         counts(&session),
         FrameCounts {
+            tasks: 1,
             fixed: 1,
             ..FrameCounts::default()
         }
@@ -834,7 +836,7 @@ fn initially_paused_exact_step_cannot_authorize_capture_before_maintenance() {
     assert_eq!(
         counts(&session),
         FrameCounts {
-            tasks: 1,
+            tasks: 2,
             fixed: 1,
             last: 1,
         }

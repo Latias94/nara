@@ -6,8 +6,9 @@ fn main() {
         println!("nara-shot {}", env!("SHOT_TEST_VERSION"));
     } else if args.starts_with(&["--budget".into(), "--json".into(), "--scene".into()]) {
         assert_eq!(args.len(), 4);
-        fs::write("live-budget-probe-ran", args[3].to_str().unwrap()).unwrap();
-        println!(r#"{{"entity_count":11}}"#);
+        let scene = args[3].to_str().unwrap();
+        fs::write("live-budget-probe-ran", scene).unwrap();
+        println!(r#"{{"schema_version":1,"scene_id":"{scene}","snapshots":[{{"entity_count":11}}]}}"#);
     } else {
         let arg = |flag| Path::new(&args[args.iter().position(|value| value == flag).unwrap() + 1]);
         assert!(fs::read(arg("--archive")).unwrap().starts_with(b"NPAK"));

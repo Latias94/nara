@@ -145,6 +145,7 @@ pub struct PhysicsWorld2d {
     pub(super) one_way: OneWayState,
     bodies: EntityHashMap<BodyEntry>,
     collider_entities: HashMap<ColliderHandle, Entity>,
+    active_contacts: HashMap<(Entity, Entity, bool), nara_physics::ContactPair<Vec2>>,
     removed_colliders: Vec<ColliderHandle>,
     visual_bodies: Vec<Entity>,
     moving_bodies: Vec<Entity>,
@@ -265,6 +266,15 @@ impl PhysicsWorld2d {
 
     pub(super) fn collider_entity(&self, handle: ColliderHandle) -> Option<Entity> {
         self.collider_entities.get(&handle).copied()
+    }
+
+    #[cfg(feature = "debug-draw")]
+    pub(super) fn committed_collider(
+        &self,
+        entity: Entity,
+    ) -> Option<&rapier2d::prelude::Collider> {
+        let handle = self.bodies.get(&entity)?.collider.as_ref()?.handle;
+        self.native.colliders.get(handle)
     }
 
     pub(super) fn entity_order(&self, entity: Entity) -> EntityOrderKey {

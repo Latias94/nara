@@ -13,7 +13,7 @@ use nara_input::replay::{
     MAX_REPLAY_JSON_BYTES, NARA_REPLAY_LOG_ENV, NARA_REPLAY_REPORT_ENV,
     NARA_REPLAY_VERIFICATION_ENV, REPLAY_REPORT_SCHEMA_VERSION, ReplayDivergenceDetail,
     ReplayDivergenceKind, ReplayLog, ReplayVerificationReport, ReplayVerificationStatus,
-    ReplayVerificationTier,
+    ReplayVerificationTier, digest_hex, read_replay_json,
 };
 use serde::{Serialize, de::DeserializeOwned};
 
@@ -201,7 +201,7 @@ struct Baseline {
 
 impl Baseline {
     fn read(path: &Path) -> io::Result<Self> {
-        let bytes = read_json_bytes(path)?;
+        let bytes = read_replay_json(path)?;
         let log = decode_json(&bytes)?;
         Ok(Self { bytes, log })
     }
@@ -773,16 +773,6 @@ fn valid_report(
     }
 }
 
-fn digest_hex(digest: [u8; 32]) -> String {
-    use std::fmt::Write as _;
-    digest
-        .into_iter()
-        .fold(String::with_capacity(64), |mut hex, byte| {
-            write!(hex, "{byte:02x}").expect("writing to a string succeeds");
-            hex
-        })
-}
-
 fn valid_digest(digest: &str) -> bool {
     digest.len() == 64 && digest.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
@@ -815,7 +805,7 @@ fn invalid_log(path: &Path, error: &io::Error) -> Diagnostic {
 }
 
 fn read_json<T: DeserializeOwned>(path: &Path) -> io::Result<T> {
-    decode_json(&read_json_bytes(path)?)
+    decode_json(&read_replay_json(path)?)
 }
 
 fn decode_json<T: DeserializeOwned>(bytes: &[u8]) -> io::Result<T> {
@@ -849,17 +839,6 @@ fn open_exchange_input(path: &Path) -> io::Result<File> {
         return Err(exchange_size_error());
     }
     Ok(file)
-}
-
-fn read_json_bytes(path: &Path) -> io::Result<Vec<u8>> {
-    let mut bytes = Vec::new();
-    open_exchange_input(path)?
-        .take(MAX_JSON_BYTES + 1)
-        .read_to_end(&mut bytes)?;
-    if bytes.len() as u64 > MAX_JSON_BYTES {
-        return Err(exchange_size_error());
-    }
-    Ok(bytes)
 }
 
 #[cfg(test)]
@@ -1111,12 +1090,6 @@ mod tests {
         assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
         assert_eq!(
             read_json::<ReplayLog>(&fifo).unwrap_err().kind(),
-            io::ErrorKind::InvalidInput
-        );
-        assert_eq!(
-            nara_input::replay::read_replay_json(&fifo)
-                .unwrap_err()
-                .kind(),
             io::ErrorKind::InvalidInput
         );
     }

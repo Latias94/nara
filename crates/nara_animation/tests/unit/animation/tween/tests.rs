@@ -104,25 +104,34 @@ fn concurrent_slots_publish_individual_terminal_outcomes_once() {
     let step = Duration::from_millis(100);
     let clock = SimClock::Fixed;
     let mut tweens = Tweens::new();
-    let moved =
-        tweens.add_2d(Tween2d::new(step, Easing::Linear).with_translation(Vec2::ZERO, Vec2::X));
-    let scaled =
-        tweens.add_2d(Tween2d::new(step, Easing::Linear).with_scale(Vec2::ONE, Vec2::splat(2.0)));
-    let failed = tweens.add_2d(Tween2d::new(step, Easing::Linear).with_speed(f32::NAN));
-    let removed = tweens.set_named_2d("flash", Tween2d::new(step * 2, Easing::Linear));
+    tweens.add_2d(Tween2d::new(step * 2, Easing::Linear).with_translation(Vec2::ZERO, Vec2::X));
+    tweens.add_2d(Tween2d::new(step * 2, Easing::Linear).with_scale(Vec2::ONE, Vec2::splat(2.0)));
+    tweens.set_named_2d("flash", Tween2d::new(step * 3, Easing::Linear));
     let entity = app
         .world_mut()
         .unwrap()
         .spawn((Transform2d::IDENTITY, tweens))
         .id();
+    app.step_fixed(step).unwrap();
     let mut tweens = app.world_mut().unwrap().get_mut::<Tweens>(entity).unwrap();
+    let [moved, scaled, removed] = tweens.ids().collect::<Vec<_>>()[..] else {
+        panic!("all scheduled slots have an ID");
+    };
     assert!(tweens.remove_named("flash"));
     assert!(!tweens.cancel(removed));
+    tweens.add_2d(Tween2d::new(step, Easing::Linear).with_speed(f32::NAN));
     let mut cursor = app
         .world()
         .resource::<Messages<TweenEvent>>()
         .get_cursor_current();
     app.step_fixed(step).unwrap();
+    let failed = app
+        .world()
+        .get::<Tweens>(entity)
+        .unwrap()
+        .ids()
+        .last()
+        .unwrap();
     let messages = app.world().resource::<Messages<TweenEvent>>();
     assert_eq!(
         cursor.read(messages).cloned().collect::<Vec<_>>(),
@@ -156,6 +165,74 @@ fn concurrent_slots_publish_individual_terminal_outcomes_once() {
     app.world_mut().unwrap().despawn(entity);
     app.step_fixed(step).unwrap();
     assert_eq!(cursor.read(app.world().resource()).count(), 0);
+}
+
+#[test]
+fn cancellations_wait_for_the_clock_that_owns_the_run() {
+    use nara_app::FixedMessage;
+
+    let mut app = test_app();
+    let step = Duration::from_millis(100);
+    let entity = app
+        .world_mut()
+        .unwrap()
+        .spawn(
+            Tweens::new()
+                .with_named_2d("fixed", Tween2d::new(step * 10, Easing::Linear))
+                .with_named_2d(
+                    "real",
+                    Tween2d::new(step * 10, Easing::Linear).with_clock(SimClock::Real),
+                ),
+        )
+        .id();
+    app.update_with_delta(step).unwrap();
+    let mut cursor = app
+        .world()
+        .resource::<Messages<TweenEvent>>()
+        .get_cursor_current();
+    let mut tweens = app.world_mut().unwrap().get_mut::<Tweens>(entity).unwrap();
+    let [fixed, real] = tweens.ids().collect::<Vec<_>>()[..] else {
+        panic!("both clocks ran")
+    };
+    tweens.clear();
+
+    app.step_fixed(step).unwrap();
+    let cancellation = TweenEvent::Cancelled {
+        entity,
+        id: fixed,
+        clock: SimClock::Fixed,
+    };
+    assert_eq!(
+        cursor.read(app.world().resource()).collect::<Vec<_>>(),
+        [&cancellation]
+    );
+    let fixed_messages = app.world().resource::<Messages<FixedMessage<TweenEvent>>>();
+    assert_eq!(
+        fixed_messages
+            .get_cursor()
+            .read(fixed_messages)
+            .cloned()
+            .collect::<Vec<_>>(),
+        [FixedMessage(cancellation)]
+    );
+    app.update_with_delta(Duration::ZERO).unwrap();
+    assert_eq!(
+        cursor
+            .read(app.world().resource())
+            .cloned()
+            .collect::<Vec<_>>(),
+        [TweenEvent::Cancelled {
+            entity,
+            id: real,
+            clock: SimClock::Real
+        }]
+    );
+    assert_eq!(
+        app.world()
+            .resource::<Messages<FixedMessage<TweenEvent>>>()
+            .len(),
+        1
+    );
 }
 
 #[test]

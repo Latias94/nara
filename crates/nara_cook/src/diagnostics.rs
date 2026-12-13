@@ -1,6 +1,6 @@
 //! Versioned diagnostic data shared by the CLI and read-only workflow APIs.
 
-use std::path::Path;
+use std::{io, path::Path};
 
 use nara_asset::{
     AssetDatabaseError, AssetMetaError, AssetProductRef, AssetScanError, ImportError,
@@ -39,22 +39,19 @@ impl FailureKind {
 }
 
 pub fn import_tool_error(error: &nara_asset::ImportError) -> bool {
-    use nara_asset::ImportError;
-    use std::{error::Error, io};
+    use std::error::Error;
 
     match error {
         ImportError::UnknownImporter(_)
         | ImportError::NoProjectSource
-        | ImportError::NoDependencySource(_)
-        | ImportError::ReadDependency { .. } => true,
-        ImportError::ResolveDependency { source, .. } => {
-            source.kind() != io::ErrorKind::InvalidInput
-        }
+        | ImportError::NoDependencySource(_) => true,
+        ImportError::ResolveDependency { source, .. }
+        | ImportError::ReadDependency { source, .. } => is_import_io_failure(source),
         ImportError::Adapter(source) => {
             let mut cause: &dyn Error = source.as_ref();
             loop {
-                if cause.is::<io::Error>() {
-                    return true;
+                if let Some(error) = cause.downcast_ref::<io::Error>() {
+                    return is_import_io_failure(error);
                 }
                 let Some(next) = cause.source() else {
                     return false;
@@ -64,6 +61,14 @@ pub fn import_tool_error(error: &nara_asset::ImportError) -> bool {
         }
         _ => false,
     }
+}
+
+pub(crate) fn is_import_io_failure(error: &io::Error) -> bool {
+    // Asset source adapters also use io::Error to report invalid authored data and limits.
+    !matches!(
+        error.kind(),
+        io::ErrorKind::InvalidInput | io::ErrorKind::InvalidData | io::ErrorKind::FileTooLarge
+    )
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -542,7 +547,7 @@ impl From<&ImportError> for Diagnostic {
             ImportError::SourceTooLarge { .. } => "source_too_large",
             ImportError::ResolveDependency { .. } if import_tool_error(error) => "dependency_io",
             ImportError::ResolveDependency { .. } => "resolve_dependency",
-            ImportError::ReadDependency { .. } => "read_dependency",
+            ImportError::ReadDependency { .. } if import_tool_error(error) => "read_dependency",
             ImportError::NoProjectSource | ImportError::NoDependencySource(_) => {
                 "dependency_unavailable"
             }

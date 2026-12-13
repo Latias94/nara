@@ -20,6 +20,35 @@ pub(super) struct ProgressV2 {
 
 type Store = SaveStore<MemorySaveBackend>;
 
+#[cfg(any(unix, windows))]
+#[test]
+fn blocking_writes_replay_indeterminate_requests_once() {
+    let backend = MemorySaveBackend::default();
+    let store = Store::with_backend(backend.clone());
+    let mut fault = MemorySaveFault::Indeterminate;
+    for expected in [1, 4] {
+        backend.fail_next_commit(fault).unwrap();
+        let saved = store.save("slot", &Progress { checkpoint: 1 }).unwrap();
+        assert_eq!(saved.revision.revision, expected);
+
+        backend.fail_next_commit(fault).unwrap();
+        let overwritten = store
+            .overwrite("slot", &Progress { checkpoint: 2 })
+            .unwrap();
+        assert_eq!(overwritten.revision.revision, expected + 1);
+        assert_eq!(store.load::<Progress>("slot").unwrap().checkpoint, 2);
+
+        backend.fail_next_commit(fault).unwrap();
+        let deleted = store.delete("slot").unwrap();
+        assert_eq!(deleted.revision.revision, expected + 2);
+        assert!(matches!(
+            store.load::<Progress>("slot"),
+            Err(SaveError::NotFound(_))
+        ));
+        fault = MemorySaveFault::LoseReceiptAfterCommit;
+    }
+}
+
 #[test]
 fn golden_nsav_v1() {
     let unsupported = b"NSAV\x02\0\x01\0\0\0\0\0\x02\0\0\0\xfe\xf8\xf2\x92\xba\xcd\x3d\xfa\xe3\xe8\x18\x1c\x42\x85\x1f\xb5\x7d\x9c\xdb\x72\x67\xde\x83\x13\xff\x0c\x1e\x73\x64\xf0\xb5\xd8\x06\x65\xe7\xf0\x53\x7f\x1f\xa3\x51\x4c\x7e\x04\xe6\x4a\xf8\x70\x87\x02";

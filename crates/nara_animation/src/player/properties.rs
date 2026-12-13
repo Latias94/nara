@@ -261,10 +261,14 @@ pub(crate) fn apply_sample<'a>(
     world: &mut World,
     owner: Entity,
     samples: impl Iterator<Item = PropertySample<'a>>,
+    is_current: impl Fn(&mut World) -> bool,
 ) -> Result<bool, PropertyAnimationError> {
-    apply_properties(world, samples, |world, target| {
-        property_target(world, owner, target)
-    })
+    apply_properties(
+        world,
+        samples,
+        |world, target| property_target(world, owner, target),
+        is_current,
+    )
 }
 
 fn property_target(
@@ -301,14 +305,8 @@ impl PropertyAnimationClip {
         else {
             return Ok(false);
         };
-        // Every writer needs a restore before user callbacks can invalidate the owner.
-        if writes.iter().any(|write| !write.can_restore()) || !is_current(world) {
-            return Ok(false);
-        }
-        Ok(commit_properties(world, writes, |world| {
-            world.flush();
-            is_current(world)
-        }))
+        // A timeline publishes its controls and pose together, even for a single write.
+        commit_properties(world, writes, true, |world| is_current(world))
     }
 }
 
@@ -316,11 +314,12 @@ pub(super) fn apply_properties<'a, T: Copy>(
     world: &mut World,
     samples: impl Iterator<Item = PropertySample<'a, T>>,
     resolve_target: impl Fn(&World, T) -> Result<Option<Entity>, PropertyAnimationError>,
+    is_current: impl Fn(&mut World) -> bool,
 ) -> Result<bool, PropertyAnimationError> {
     let Some(writes) = stage_properties(world, samples, resolve_target, |_| false)? else {
         return Ok(false);
     };
-    Ok(commit_properties(world, writes, |_| true))
+    commit_properties(world, writes, false, is_current)
 }
 
 pub(crate) fn stage_properties<'a, T: Copy>(

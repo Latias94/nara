@@ -1,29 +1,8 @@
 use std::{cmp::Ordering, iter, ops::ControlFlow, time::Duration};
 
-use nara_asset::Handle;
-use nara_ecs::{Entity, Messages};
-
-use super::{PropertyAnimationClip, PropertyAnimationEvent, PropertyMarker, PropertyPlaybackMode};
+use super::{PropertyAnimationClip, PropertyMarker, PropertyPlaybackMode};
 
 const MARKER_LIMIT_PER_TICK: usize = 1024;
-
-pub(super) fn write_markers(
-    events: &mut Messages<PropertyAnimationEvent>,
-    entity: Entity,
-    clip_handle: Handle<PropertyAnimationClip>,
-    clip: &PropertyAnimationClip,
-    first: bool,
-    before: Duration,
-    after: Duration,
-) {
-    visit_markers(clip, clip.mode(), first, before, after, |_, marker| {
-        events.write(PropertyAnimationEvent::Marker {
-            entity,
-            clip: clip_handle,
-            name: marker.name.clone(),
-        });
-    });
-}
 
 pub(crate) fn visit_markers(
     clip: &PropertyAnimationClip,

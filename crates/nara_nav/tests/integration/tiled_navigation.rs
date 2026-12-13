@@ -388,7 +388,7 @@ fn tiled_bake_settings_respect_preinsertion_and_update_at_runtime() {
 }
 
 #[test]
-fn deterministic_dispatch_respects_focus_fifo_and_per_frame_limit() {
+fn deterministic_dispatch_respects_focus_fifo_and_per_tick_limit() {
     let left = NavTileCoord::new(0, 0);
     let right = NavTileCoord::new(2, 0);
     let middle = NavTileCoord::new(1, 0);
@@ -414,6 +414,8 @@ fn deterministic_dispatch_respects_focus_fifo_and_per_frame_limit() {
         .unwrap()
         .resource_mut::<nara_nav::NavTileBakeFocus>()
         .0 = Some(point(2.0, -2.0));
+    app.update_with_delta(Duration::ZERO).unwrap();
+    assert!(order.lock().unwrap().is_empty());
     frame(&mut app);
     assert_eq!(&*order.lock().unwrap(), &[middle]);
     assert_eq!(
@@ -424,9 +426,11 @@ fn deterministic_dispatch_respects_focus_fifo_and_per_frame_limit() {
         app.world().resource::<TiledNavMeshStats>().dirty_queue_len,
         2
     );
-    frame(&mut app);
-    assert_eq!(&*order.lock().unwrap(), &[middle, left]);
-    frame(&mut app);
+    app.step_fixed_batch(
+        Duration::from_millis(16),
+        std::num::NonZeroU32::new(2).unwrap(),
+    )
+    .unwrap();
     assert_eq!(&*order.lock().unwrap(), &[middle, left, right]);
 }
 
@@ -750,7 +754,15 @@ fn step(app: &mut App) {
 }
 
 fn frame(app: &mut App) {
-    app.update_with_delta(Duration::from_millis(1)).unwrap();
+    if app
+        .world()
+        .resource::<TiledNavMeshBakeSettings>()
+        .deterministic
+    {
+        app.step_fixed(Duration::from_millis(16)).unwrap();
+    } else {
+        app.update_with_delta(Duration::from_millis(1)).unwrap();
+    }
 }
 
 #[cfg(feature = "bake-3d")]
@@ -1541,6 +1553,8 @@ fn multi_rebase_keeps_resident_corridors_obstacles_and_arrival() {
         Transform3d::from_translation(point(base + 5.0, 3.0)),
     ));
     app.update_with_delta(Duration::ZERO).unwrap();
+    assert_eq!(calls.load(Ordering::Relaxed), 0);
+    step(&mut app);
     assert_eq!(calls.load(Ordering::Relaxed), 1);
     let agent = app
         .world_mut()

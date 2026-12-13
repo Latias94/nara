@@ -634,7 +634,6 @@ fn delayed_tween_completes_once_and_can_restart() {
                 .with_translation(Vec2::ZERO, Vec2::splat(8.0)),
         ))
         .id();
-    let id = app.world().get::<Tween2d>(entity).unwrap().id();
     let mut events = app
         .world()
         .resource::<Messages<TweenEvent>>()
@@ -646,6 +645,7 @@ fn delayed_tween_completes_once_and_can_restart() {
             Vec2::splat(expected)
         );
     }
+    let id = app.world().get::<Tween2d>(entity).unwrap().id().unwrap();
     assert_eq!(
         events
             .read(app.world().resource::<Messages<TweenEvent>>())
@@ -669,8 +669,12 @@ fn delayed_tween_completes_once_and_can_restart() {
         .get_mut::<Tween2d>(entity)
         .unwrap()
         .restart();
-    assert_ne!(app.world().get::<Tween2d>(entity).unwrap().id(), id);
+    assert_eq!(app.world().get::<Tween2d>(entity).unwrap().id(), None);
     app.step_fixed(STEP).unwrap();
+    assert_ne!(
+        app.world().get::<Tween2d>(entity).unwrap().id().unwrap(),
+        id
+    );
     app.step_fixed(STEP).unwrap();
     assert_eq!(
         app.world().get::<Transform2d>(entity).unwrap().translation,

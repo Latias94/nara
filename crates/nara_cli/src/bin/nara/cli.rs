@@ -267,7 +267,7 @@ fn execute(command: Command) -> Result<ExitCode, Box<dyn Error>> {
             json,
         } => {
             let mut diagnostics = Vec::new();
-            let catalog = if refresh {
+            if refresh {
                 let package = CargoPackage::read(&project)?;
                 let features: Vec<_> = package
                     .required_features(SCHEMA_BINARY)
@@ -291,38 +291,32 @@ fn execute(command: Command) -> Result<ExitCode, Box<dyn Error>> {
                         console.build(event)
                     },
                 );
+                if json {
+                    let result = match result {
+                        Ok(catalog) => show_schema_json(&catalog, &diagnostics),
+                        Err(error) => {
+                            diagnostics.insert(0, Diagnostic::from(&error));
+                            let failure = FailureKind::from_diagnostics(&diagnostics)
+                                .unwrap_or(FailureKind::Domain);
+                            write_report(&OperationStatus::new(&diagnostics), Some(failure))
+                                .map(|()| exit_code(Some(failure)))
+                                .map_err(Into::into)
+                        }
+                    };
+                    console.finish_bounded(&interrupted);
+                    return result;
+                }
                 console.finish(&interrupted);
-                match result {
-                    Err(error) if json => {
-                        diagnostics.insert(0, Diagnostic::from(&error));
-                        let failure = FailureKind::from_diagnostics(&diagnostics)
-                            .unwrap_or(FailureKind::Domain);
-                        return Ok(json_failure(&diagnostics, failure));
-                    }
-                    result => result?,
-                }
-            } else {
-                read_schema_cache(&project)?.ok_or_else(|| {
-                    format!("no Schema cache at {SCHEMA_CACHE_PATH}. Create it with `nara schema --trusted`")
-                })?
-            };
+                writeln!(io::stdout().lock(), "{}", result?.to_json_string()?)?;
+                return Ok(ExitCode::SUCCESS);
+            }
+            let catalog = read_schema_cache(&project)?.ok_or_else(|| {
+                format!(
+                    "no Schema cache at {SCHEMA_CACHE_PATH}. Create it with `nara schema --trusted`"
+                )
+            })?;
             if json {
-                let catalog: serde_json::Value = serde_json::from_str(&catalog.to_json_string()?)?;
-                let failure = FailureKind::from_diagnostics(&diagnostics);
-                #[derive(Serialize)]
-                struct SchemaOutput<'a> {
-                    #[serde(flatten)]
-                    status: OperationStatus<'a>,
-                    catalog: serde_json::Value,
-                }
-                write_report(
-                    &SchemaOutput {
-                        status: OperationStatus::new(&diagnostics),
-                        catalog,
-                    },
-                    failure,
-                )?;
-                return Ok(exit_code(failure));
+                return show_schema_json(&catalog, &diagnostics);
             }
             writeln!(io::stdout().lock(), "{}", catalog.to_json_string()?)?;
         }
@@ -509,6 +503,27 @@ fn show_replay(outcome: &ReplayOutcome, json: bool) -> Result<ExitCode, Box<dyn 
 
 fn exit_code(failure: Option<FailureKind>) -> ExitCode {
     ExitCode::from(failure.map_or(0, FailureKind::exit_code))
+}
+
+fn show_schema_json(
+    catalog: &nara_reflect::ComponentSchemaCatalog,
+    diagnostics: &[Diagnostic],
+) -> Result<ExitCode, Box<dyn Error>> {
+    #[derive(Serialize)]
+    struct SchemaOutput<'a> {
+        #[serde(flatten)]
+        status: OperationStatus<'a>,
+        catalog: serde_json::Value,
+    }
+    let failure = FailureKind::from_diagnostics(diagnostics);
+    write_report(
+        &SchemaOutput {
+            status: OperationStatus::new(diagnostics),
+            catalog: serde_json::from_str(&catalog.to_json_string()?)?,
+        },
+        failure,
+    )?;
+    Ok(exit_code(failure))
 }
 
 #[derive(Serialize)]
@@ -702,7 +717,21 @@ fn deliver(
         }
         console.build(event)
     });
+    if json {
+        let result = show_delivery(result, diagnostics, true);
+        console.finish_bounded(&interrupted);
+        return result;
+    }
     console.finish(&interrupted);
+    show_delivery(result, diagnostics, false)
+}
+
+#[cfg(feature = "delivery")]
+fn show_delivery(
+    result: Result<DeliveryReport, DeliveryError>,
+    mut diagnostics: Vec<Diagnostic>,
+    json: bool,
+) -> Result<ExitCode, Box<dyn Error>> {
     diagnostics.sort_unstable();
     let report = match result {
         Ok(report) => report,
@@ -710,7 +739,8 @@ fn deliver(
             diagnostics.insert(0, Diagnostic::from(&error));
             let kind = FailureKind::from_diagnostics(&diagnostics).unwrap_or(FailureKind::Domain);
             return if json {
-                Ok(json_failure(&diagnostics, kind))
+                write_report(&OperationStatus::new(&diagnostics), Some(kind))?;
+                Ok(exit_code(Some(kind)))
             } else {
                 print_diagnostics(&diagnostics)?;
                 Ok(exit_code(Some(kind)))

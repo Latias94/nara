@@ -11,7 +11,8 @@ use nara_reflect::{
 use super::{
     AnimationPlugin, KeyframeValue, MarkerBudget, MarkerTracks, PropertyAnimationClip,
     PropertyAnimationError, PropertyMarker, PropertyPlaybackMode, PropertySample,
-    read_rest_property, read_transform3d_rest, scan_markers, stage_properties, visit_markers,
+    commit_properties, read_rest_property, read_transform3d_rest, scan_markers, stage_properties,
+    visit_markers,
 };
 use nara_scene::{
     RegisterSceneComponent, ScenePlugin,
@@ -52,9 +53,7 @@ fn indexed_morph_staging_produces_one_commit_per_target_and_rejects_nonfinite_sa
         .unwrap();
     assert_eq!(writes.len(), 2);
     assert_eq!(world.get::<MorphWeights3d>(a).unwrap().weights, [0.0; 256]);
-    for mut write in writes {
-        assert!(write.commit(&mut world));
-    }
+    assert!(commit_properties(&mut world, writes, false, |_| true).unwrap());
     for entity in [a, b] {
         assert_eq!(
             world.get::<MorphWeights3d>(entity).unwrap().weights,

@@ -161,8 +161,9 @@ impl Tween2d {
         self.core.reset_progress();
     }
 
+    /// Assigned by the World on the first update of this run.
     #[must_use]
-    pub const fn id(&self) -> TweenId {
+    pub const fn id(&self) -> Option<TweenId> {
         self.core.life.id
     }
 
@@ -322,8 +323,9 @@ impl Tween3d {
         self.core.reset_progress();
     }
 
+    /// Assigned by the World on the first update of this run.
     #[must_use]
-    pub const fn id(&self) -> TweenId {
+    pub const fn id(&self) -> Option<TweenId> {
         self.core.life.id
     }
 

@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 
 use nara_ecs::{Component, DetectChangesMut, Entity, World, bevy_ecs::component::Mutable};
 use nara_reflect::{
@@ -22,12 +22,13 @@ pub(crate) struct CommitProperty {
     write: Option<CommitWrite>,
     restore_field: Option<CommitCallback>,
     restore_component: Option<RestoreComponent>,
+    unrestorable: Option<(ComponentTypeId, ComponentFieldPath)>,
 }
 
 enum CommitWrite {
     Callback(CheckedCallback),
     Transform3d(Entity, TransformWrite3d),
-    MorphWeights3d(Entity, HashMap<u32, f32>),
+    MorphWeights3d(Entity, BTreeMap<u32, f32>),
 }
 
 enum RestoreComponent {
@@ -52,6 +53,7 @@ impl CommitProperty {
             write: Some(write),
             restore_field: None,
             restore_component: Some(restore_component),
+            unrestorable: None,
         }
     }
 
@@ -60,6 +62,7 @@ impl CommitProperty {
             write: Some(CommitWrite::Callback(write)),
             restore_field,
             restore_component: None,
+            unrestorable: None,
         }
     }
 
@@ -72,6 +75,7 @@ impl CommitProperty {
             write: Some(CommitWrite::Callback(Box::new(write))),
             restore_field: Some(Box::new(restore_field)),
             restore_component: reinsert.map(RestoreComponent::Schema),
+            unrestorable: None,
         }
     }
 
@@ -80,14 +84,11 @@ impl CommitProperty {
             write: None,
             restore_field: None,
             restore_component: None,
+            unrestorable: None,
         }
     }
 
-    pub(super) fn can_restore(&self) -> bool {
-        self.restore_field.is_some() || self.restore_component.is_some()
-    }
-
-    pub(crate) fn commit(&mut self, world: &mut World) -> bool {
+    fn commit(&mut self, world: &mut World) -> bool {
         match self.write.take().expect("each prepared write commits once") {
             CommitWrite::Callback(write) => return write(world),
             CommitWrite::Transform3d(entity, write) => {
@@ -124,28 +125,49 @@ impl CommitProperty {
 pub(crate) fn commit_properties(
     world: &mut World,
     mut writes: Vec<CommitProperty>,
+    require_restore: bool,
     is_current: impl Fn(&mut World) -> bool,
-) -> bool {
+) -> Result<bool, PropertyAnimationError> {
+    world.flush();
+    if !is_current(world) {
+        return Ok(false);
+    }
+    if (require_restore || writes.len() > 1)
+        && let Some((component, path)) = writes.iter().find_map(|write| write.unrestorable.as_ref())
+    {
+        return Err(PropertyAnimationError::UnrestorableProperty {
+            component: component.clone(),
+            path: path.clone(),
+        });
+    }
     for (index, write) in writes.iter_mut().enumerate() {
         let applied = write.commit(world);
+        world.flush();
         let current = is_current(world);
         if !applied || !current {
-            // Undo applied writes first. Their hooks can touch targets that were never reached.
-            let pending = writes.split_off(index + usize::from(applied));
+            // A failed writer can have side effects. Restore its field as well, and restore
+            // captured components even when a hook touched one whose write was never reached.
+            let pending = writes.split_off(index + 1);
             let mut components = Vec::new();
-            for write in writes.into_iter().rev().chain(pending) {
+            for write in writes.into_iter().rev() {
                 if let Some(restore) = write.restore_field {
                     restore(world);
                 }
                 components.extend(write.restore_component);
             }
+            components.extend(
+                pending
+                    .into_iter()
+                    .filter_map(|write| write.restore_component),
+            );
             for restore in components {
                 restore.restore(world);
             }
-            return false;
+            world.flush();
+            return Ok(false);
         }
     }
-    true
+    Ok(true)
 }
 
 pub(super) fn restore_component<T: Component<Mutability = Mutable> + PartialEq>(
@@ -178,9 +200,9 @@ pub(crate) struct ValidatedSchemaSlot {
 
 #[derive(Default)]
 pub(super) struct PropertyBatch<'a> {
-    schema: HashMap<(Entity, &'a ComponentTypeId), SchemaStage>,
+    schema: BTreeMap<(Entity, &'a ComponentTypeId), SchemaStage>,
     writes: Vec<CommitProperty>,
-    morph_slots: HashMap<Entity, usize>,
+    morph_slots: BTreeMap<Entity, usize>,
 }
 
 impl<'a> PropertyBatch<'a> {
@@ -257,7 +279,7 @@ impl<'a> PropertyBatch<'a> {
         let slot = *self.morph_slots.entry(entity).or_insert_with(|| {
             let slot = self.writes.len();
             self.writes.push(CommitProperty::new(
-                CommitWrite::MorphWeights3d(entity, HashMap::new()),
+                CommitWrite::MorphWeights3d(entity, BTreeMap::new()),
                 RestoreComponent::MorphWeights3d(entity, morph.clone()),
             ));
             slot
@@ -302,14 +324,19 @@ fn checked_property<T>(
         };
     let after = sample.value.as_ref().clone();
     let path = sample.path.clone();
-    Ok(CommitProperty::callback(
+    let unrestorable = restore
+        .is_none()
+        .then(|| (sample.component.clone(), path.clone()));
+    let mut property = CommitProperty::callback(
         Box::new(move |world| {
             world.get_entity(entity).is_ok()
                 && apply_callback(world, prepare(world, entity, &path, &after))
                 && world.get_entity(entity).is_ok()
         }),
         restore,
-    ))
+    );
+    property.unrestorable = unrestorable;
+    Ok(property)
 }
 
 fn apply_callback(

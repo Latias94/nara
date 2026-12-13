@@ -5,7 +5,7 @@ use nara_reflect::ComponentTypeId;
 use super::*;
 use crate::{
     Easing, KeyframeValue as Value, PreparedPropertyWrite, PropertyAppliers, PropertyKeyframe,
-    player::{PropertySample, stage_properties},
+    player::{PropertySample, commit_properties, stage_properties},
 };
 
 struct Fixture {
@@ -86,9 +86,7 @@ impl Fixture {
         )
         .unwrap()
         .unwrap();
-        for mut write in writes {
-            assert!(write.commit(&mut self.world));
-        }
+        assert!(commit_properties(&mut self.world, writes, false, |_| true).unwrap());
         *self.world.get::<Transform3d>(self.entity).unwrap()
     }
 }

@@ -235,7 +235,11 @@ pub(super) fn run(
         Err(ProjectCheckError::Read { source, .. })
             if budget.report_file.is_some()
                 && source.kind() == io::ErrorKind::NotFound
-                && project.is_dir() =>
+                && project.is_dir()
+                && options
+                    .scene
+                    .as_deref()
+                    .is_none_or(|scene| scene.parse::<AssetId>().is_ok()) =>
         {
             None
         }
@@ -277,7 +281,7 @@ pub(super) fn run(
         }
     };
     let scene = if let Some(manifest) = &manifest
-        && matches!(source, EvidenceSource::Probe(_))
+        && (matches!(source, EvidenceSource::Probe(_)) || options.scene.is_some())
     {
         let mut diagnostics = Vec::new();
         let selection = crate::workflow::inspect::resolve_shot_scene(
@@ -297,7 +301,10 @@ pub(super) fn run(
             }
         }
     } else {
-        None
+        options
+            .scene
+            .as_deref()
+            .and_then(|scene| scene.parse().ok())
     };
     let bytes = match &source {
         EvidenceSource::Report(path) => {
@@ -319,6 +326,9 @@ pub(super) fn run(
             return;
         }
     };
+    if let Some(expected) = scene {
+        evidence.check_scene(expected);
+    }
     if budget.strict {
         let counts = evidence.capture.as_ref().and_then(|capture| {
             capture

@@ -17,6 +17,7 @@ pub(super) fn apply_blend<'a>(
     world: &mut World,
     owner: Entity,
     clips: impl Iterator<Item = (f64, &'a ClipStep)>,
+    is_current: impl Fn(&mut World) -> bool,
 ) -> Result<bool, PropertyAnimationError> {
     // Final UUIDs keep ordering stable even if instantiation allocates different entity IDs.
     let mut fields = BTreeMap::new();
@@ -54,7 +55,7 @@ pub(super) fn apply_blend<'a>(
             path,
             value: field.finish(),
         });
-    apply_properties(world, samples, |_, target| Ok(Some(target)))
+    apply_properties(world, samples, |_, target| Ok(Some(target)), is_current)
 }
 
 pub(crate) struct BlendValue<'a> {

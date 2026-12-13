@@ -14,8 +14,8 @@ use nara_asset::{
 use nara_core::EntityUuid;
 use nara_ecs::query_including_disabled;
 use nara_ecs::{
-    Component, Disabled, Entity, FromWorld, IntoScheduleConfigs, Local, Message, Messages, Mut,
-    QueryState, Resource, SystemSet, With, World, bevy_ecs::lifecycle::HookContext,
+    Component, Disabled, Entity, FromWorld, IntoScheduleConfigs, Local, Message, Mut, QueryState,
+    Resource, SystemSet, With, World, bevy_ecs::lifecycle::HookContext,
     bevy_ecs::world::DeferredWorld,
 };
 
@@ -331,17 +331,17 @@ impl Plugin for TimelinePlugin {
     }
 
     fn build(&self, app: &mut App) -> Result<(), PluginError> {
+        crate::events::register::<TimelineSignalEvent>(app)?;
+        crate::events::register::<TimelineAudioCueEvent>(app)?;
+        crate::events::register::<TimelineCameraCutEvent>(app)?;
+        crate::events::register::<TimelineActivationEvent>(app)?;
+        crate::events::register::<TimelineFinished>(app)?;
         app.register_asset_loader(TimelineLoader)?
             .init_resource::<TimelineRuntime>()?
             .init_resource::<DiscardedPlayers>()?
             .init_resource::<ActivationDisables>()?
             .add_observer(ActivationDisables::inserted)?
             .add_observer(ActivationDisables::removed)?
-            .add_message::<TimelineSignalEvent>()?
-            .add_message::<TimelineAudioCueEvent>()?
-            .add_message::<TimelineCameraCutEvent>()?
-            .add_message::<TimelineActivationEvent>()?
-            .add_message::<TimelineFinished>()?
             .configure_sets(
                 CoreStage::FixedUpdate,
                 (
@@ -400,8 +400,23 @@ struct TimelineRuntime {
     players: BTreeMap<Entity, RuntimePlayer>,
     activations: Activations,
     pending: Vec<PendingStep>,
-    message_frame: Option<u64>,
-    message_bytes: usize,
+    fixed_messages: MessageBudget,
+    frame_messages: MessageBudget,
+}
+
+#[derive(Default)]
+struct MessageBudget {
+    period: Option<u64>,
+    remaining: usize,
+}
+
+impl MessageBudget {
+    fn begin(&mut self, period: u64) {
+        if self.period != Some(period) {
+            self.period = Some(period);
+            self.remaining = MAX_MESSAGE_BYTES_PER_UPDATE;
+        }
+    }
 }
 
 struct RuntimePlayer {
@@ -570,16 +585,26 @@ impl FromWorld for Players {
 }
 
 fn prepare_fixed(world: &mut World, mut query: Local<Players>, scratch: Local<Vec<Entity>>) {
-    let delta = world.resource::<FixedTime>().delta().as_secs_f64();
-    prepare(world, &mut query.0, scratch, |clock| {
+    let time = world.resource::<FixedTime>();
+    let (tick, delta) = (time.tick(), time.delta().as_secs_f64());
+    world
+        .resource_mut::<TimelineRuntime>()
+        .fixed_messages
+        .begin(tick);
+    prepare(world, &mut query.0, scratch, true, |clock| {
         (clock == SimClock::Fixed).then_some(delta)
     });
 }
 
 fn prepare_frame(world: &mut World, mut query: Local<Players>, scratch: Local<Vec<Entity>>) {
     let virtual_delta = world.resource::<VirtualTime>().delta.as_secs_f64();
-    let real_delta = world.resource::<RealTime>().delta.as_secs_f64();
-    prepare(world, &mut query.0, scratch, |clock| match clock {
+    let real = world.resource::<RealTime>();
+    let (frame, real_delta) = (real.frame, real.delta.as_secs_f64());
+    world
+        .resource_mut::<TimelineRuntime>()
+        .frame_messages
+        .begin(frame);
+    prepare(world, &mut query.0, scratch, false, |clock| match clock {
         SimClock::Virtual => Some(virtual_delta),
         SimClock::Real => Some(real_delta),
         SimClock::Fixed => None,
@@ -590,18 +615,20 @@ fn prepare(
     world: &mut World,
     query: &mut QueryState<Entity, With<TimelinePlayer>>,
     mut scratch: Local<Vec<Entity>>,
+    fixed: bool,
     delta: impl Fn(SimClock) -> Option<f64>,
 ) {
     clean_up(world);
     scratch.clear();
     scratch.extend(query.iter(world));
     scratch.sort_unstable();
-    let frame = world.resource::<RealTime>().frame;
     world.resource_scope(|world, mut runtime: Mut<TimelineRuntime>| {
-        if runtime.message_frame != Some(frame) {
-            runtime.message_frame = Some(frame);
-            runtime.message_bytes = MAX_MESSAGE_BYTES_PER_UPDATE;
-        }
+        let runtime = &mut *runtime;
+        let budget = if fixed {
+            &mut runtime.fixed_messages
+        } else {
+            &mut runtime.frame_messages
+        };
         for &entity in scratch.iter() {
             let Some(player) = world.get::<TimelinePlayer>(entity) else {
                 continue;
@@ -624,7 +651,7 @@ fn prepare(
                     continue;
                 }
             };
-            let Some(remaining) = sample.remaining_message_bytes(runtime.message_bytes) else {
+            let Some(remaining) = sample.remaining_message_bytes(budget.remaining) else {
                 record_error(world, entity, TimelinePlaybackError::MessageByteLimit);
                 continue;
             };
@@ -644,7 +671,7 @@ fn prepare(
                 record_error(world, entity, error);
                 continue;
             }
-            runtime.message_bytes = remaining;
+            budget.remaining = remaining;
             if let Some(mut player) = world.get_mut::<TimelinePlayer>(entity) {
                 player.sampling = true;
             }
@@ -793,13 +820,15 @@ impl PendingStep {
             self.emit_crossing(world, crossing);
         }
         if self.step.finished {
-            world
-                .resource_mut::<Messages<TimelineFinished>>()
-                .write(TimelineFinished {
+            crate::events::emit(
+                world,
+                self.controls.clock,
+                TimelineFinished {
                     entity: self.entity,
                     timeline: self.controls.timeline,
                     time_secs: time,
-                });
+                },
+            );
         }
     }
 
@@ -811,16 +840,18 @@ impl PendingStep {
         time_secs: f64,
         active: bool,
     ) {
-        world
-            .resource_mut::<Messages<TimelineActivationEvent>>()
-            .write(TimelineActivationEvent {
+        crate::events::emit(
+            world,
+            self.controls.clock,
+            TimelineActivationEvent {
                 entity: self.entity,
                 timeline: self.controls.timeline,
                 track,
                 target,
                 time_secs,
                 active,
-            });
+            },
+        );
     }
 
     fn emit_crossing(&self, world: &mut World, crossing: Crossing) {
@@ -828,38 +859,44 @@ impl PendingStep {
         let timeline = self.controls.timeline;
         match (&self.asset.tracks()[crossing.track], crossing.kind) {
             (TimelineTrack::Signal { name, markers }, CrossingKind::Marker(index)) => {
-                world
-                    .resource_mut::<Messages<TimelineSignalEvent>>()
-                    .write(TimelineSignalEvent {
+                crate::events::emit(
+                    world,
+                    self.controls.clock,
+                    TimelineSignalEvent {
                         entity,
                         timeline,
                         track: name.clone(),
                         marker: markers[index].clone(),
-                    });
+                    },
+                );
             }
             (TimelineTrack::AudioCue { markers }, CrossingKind::Marker(index)) => {
                 let marker = markers[index].clone();
                 let target = resolve_target(world, entity, &marker.target);
-                world
-                    .resource_mut::<Messages<TimelineAudioCueEvent>>()
-                    .write(TimelineAudioCueEvent {
+                crate::events::emit(
+                    world,
+                    self.controls.clock,
+                    TimelineAudioCueEvent {
                         entity,
                         timeline,
                         target,
                         marker,
-                    });
+                    },
+                );
             }
             (TimelineTrack::CameraCut { markers }, CrossingKind::Marker(index)) => {
                 let marker = markers[index].clone();
                 let camera = resolve_target(world, entity, &marker.camera);
-                world
-                    .resource_mut::<Messages<TimelineCameraCutEvent>>()
-                    .write(TimelineCameraCutEvent {
+                crate::events::emit(
+                    world,
+                    self.controls.clock,
+                    TimelineCameraCutEvent {
                         entity,
                         timeline,
                         camera,
                         marker,
-                    });
+                    },
+                );
             }
             (TimelineTrack::Activation { target, .. }, CrossingKind::Activation(active)) => {
                 if let Some(target) = resolve_target(world, entity, target) {

@@ -233,6 +233,7 @@ pub struct AudioMixer {
     pub(super) random: AudioRandom,
     pub(super) bgm: Option<crate::StreamPlayback>,
     device_error: Option<String>,
+    dsp_error: Option<String>,
 }
 
 impl AudioMixer {
@@ -319,6 +320,7 @@ impl AudioMixer {
             random: AudioRandom::default(),
             bgm: None,
             device_error: None,
+            dsp_error: None,
         };
         for bus in DEFAULT_BUSES {
             mixer.add_bus(bus)?;

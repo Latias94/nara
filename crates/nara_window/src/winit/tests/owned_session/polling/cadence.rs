@@ -151,6 +151,7 @@ fn poll_to_wait_keeps_pending_control_and_the_following_original_paused_frame() 
             assert_eq!(
                 counts(&session),
                 FrameCounts {
+                    tasks: before.tasks + 1,
                     fixed: before.fixed + 1,
                     ..before
                 }
@@ -168,7 +169,7 @@ fn poll_to_wait_keeps_pending_control_and_the_following_original_paused_frame() 
         assert_eq!(
             counts(&session),
             FrameCounts {
-                tasks: before.tasks + 1,
+                tasks: before.tasks + 1 + u64::from(control == RuntimeControl::StepFixedTick),
                 fixed: before.fixed + u64::from(control == RuntimeControl::StepFixedTick),
                 last: before.last + 1,
             }

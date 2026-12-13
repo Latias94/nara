@@ -7,9 +7,9 @@ use std::{
 use nara_animation::PropertyAnimationClip;
 use nara_asset::{
     AssetMeta, AssetPathScope, AssetProductRef, AssetRecord, AssetReferenceDemand, AssetScanError,
-    AssetSourcePath, BAKED_SCENE_IMPORTER, ImportContext, ImportedBundle, ImportedProduct,
-    ImporterRegistry, PREFAB_IMPORTER, ProductCompression, ProjectAssetDatabase, RAW_IMPORTER,
-    SCENE_IMPORTER, SHADER_LIB_IMPORTER,
+    AssetSourcePath, BAKED_SCENE_IMPORTER, ImportContext, ImportError, ImportedBundle,
+    ImportedProduct, ImporterRegistry, PREFAB_IMPORTER, ProductCompression, ProjectAssetDatabase,
+    RAW_IMPORTER, SCENE_IMPORTER, SHADER_LIB_IMPORTER,
     convex_hull::{ConvexHullSetAsset, convex_collision_kind},
     cook::{
         ImportCache, ImportCacheError, ImportCacheGcPolicy, ImportCacheKey, ImportCacheOptions,
@@ -663,16 +663,14 @@ impl Cooker {
             Some(cache) => cache
                 .get_or_import_bundle_bounded(&self.importers, &bytes, &context, options)
                 .map_err(|error| match error {
-                    ImportCacheError::Io(error) if error.kind() == io::ErrorKind::Interrupted => {
-                        DeliveryError::Interrupted
-                    }
-                    error => asset.error(error),
+                    ImportCacheError::Io(error) => asset.cache_error(error),
+                    ImportCacheError::Produce(error) => asset.import_error(error),
                 })?,
             None => self
                 .importers
                 .import_with_dependencies(&bytes, &context)
                 .map(|(bundle, dependencies)| (bundle, dependencies, false))
-                .map_err(|error| asset.error(error))?,
+                .map_err(|error| asset.import_error(error))?,
         };
         if let Some(inputs) = inputs {
             inputs.record_dependencies(asset.record.path(), dependencies.as_ref());
@@ -1102,21 +1100,22 @@ impl Cooker {
         limit: usize,
         cook_inputs: Option<&mut CookInputs>,
     ) -> Result<Vec<u8>, DeliveryError> {
-        let read = || -> io::Result<Vec<u8>> {
-            let file = ProjectAssetSource::new(&self.source, &self.database)
-                .open_verified_asset(source.id)?;
-            let mut bytes = Vec::new();
-            file.take((limit as u64).saturating_add(1))
-                .read_to_end(&mut bytes)?;
-            if bytes.len() > limit {
-                return Err(io::Error::new(
-                    io::ErrorKind::FileTooLarge,
-                    format!("source exceeds {limit} bytes"),
-                ));
-            }
-            Ok(bytes)
-        };
-        let bytes = read().map_err(|error| source.error(error))?;
+        let file = ProjectAssetSource::new(&self.source, &self.database)
+            .open_verified_asset(source.id)
+            .map_err(|error| {
+                if crate::diagnostics::is_import_io_failure(&error) {
+                    source.io_error(error)
+                } else {
+                    source.error(error)
+                }
+            })?;
+        let mut bytes = Vec::new();
+        file.take((limit as u64).saturating_add(1))
+            .read_to_end(&mut bytes)
+            .map_err(|error| source.io_error(error))?;
+        if bytes.len() > limit {
+            return Err(source.error(format!("source exceeds {limit} bytes")));
+        }
         // A lighting bake reads geometry and image products. Its own generated scene can be
         // replaced between bakes without invalidating the inputs to those products.
         if let Some(cook_inputs) = cook_inputs
@@ -1166,10 +1165,7 @@ impl Cooker {
             Some(cache) => cache
                 .get_or_insert_bundle_bounded(key, produce, options)
                 .map_err(|error| match error {
-                    ImportCacheError::Io(error) if error.kind() == io::ErrorKind::Interrupted => {
-                        DeliveryError::Interrupted
-                    }
-                    ImportCacheError::Io(error) => asset.error(error),
+                    ImportCacheError::Io(error) => asset.cache_error(error),
                     ImportCacheError::Produce(error) => error,
                 })?,
             None => produce()?,
@@ -1441,6 +1437,35 @@ impl Source<'_> {
             id: self.id,
             path: self.record.path().to_string(),
             message: message.to_string(),
+        }
+    }
+
+    fn io_error(self, source: io::Error) -> DeliveryError {
+        DeliveryError::AssetIo {
+            id: self.id,
+            path: self.record.path().to_string(),
+            source,
+        }
+    }
+
+    fn cache_error(self, source: io::Error) -> DeliveryError {
+        match source.kind() {
+            io::ErrorKind::Interrupted => DeliveryError::Interrupted,
+            // The cache reader enforces the cook's product and byte budgets.
+            io::ErrorKind::FileTooLarge => self.error(source),
+            _ => self.io_error(source),
+        }
+    }
+
+    fn import_error(self, source: ImportError) -> DeliveryError {
+        if crate::diagnostics::import_tool_error(&source) {
+            DeliveryError::AssetImport {
+                id: self.id,
+                path: self.record.path().to_string(),
+                source: Box::new(source),
+            }
+        } else {
+            self.error(source)
         }
     }
 

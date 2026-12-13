@@ -50,6 +50,7 @@ pub struct PhysicsWorld3d {
     collider_entities: HashMap<ColliderHandle, Entity>,
     active_contacts: HashMap<(Entity, Entity, bool), ContactPair<Vec3>>,
     pending_rebase_contacts: Vec<(ContactPair<Vec3>, bool)>,
+    pub(super) vehicle_supports: EntityHashMap<crate::vehicle::Support>,
     removed_colliders: Vec<ColliderHandle>,
     visual_bodies: Vec<Entity>,
     moving_bodies: Vec<Entity>,
@@ -72,6 +73,8 @@ pub struct PhysicsWorld3d {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ColliderGeometry3d<'a> {
     pub entity: Entity,
+    /// Zero for a single-shape collider, or the index in the authored compound.
+    pub part_index: usize,
     pub body: RigidBody3d,
     pub shape: &'a Collider3d,
     pub pose: PhysicsPose3d,
@@ -152,11 +155,63 @@ impl PhysicsWorld3d {
             };
             Some(ColliderGeometry3d {
                 entity,
+                part_index: 0,
                 body,
                 shape: spec,
                 pose: PhysicsPose3d::from_native(collider.position()),
                 sensor: collider.is_sensor(),
             })
+        })
+    }
+
+    /// Iterates solid, committed static geometry in `(entity, part_index)` order.
+    /// Compound parts include both the committed collider pose and their local pose.
+    pub fn static_geometry(&self) -> impl Iterator<Item = ColliderGeometry3d<'_>> + '_ {
+        let mut colliders: Vec<_> = self
+            .bodies
+            .iter()
+            .filter_map(|(&entity, entry)| {
+                let attached = entry.collider.as_ref()?;
+                let collider = self.native.colliders.get(attached.handle)?;
+                (self.native.bodies[entry.handle].is_fixed() && !collider.is_sensor()).then_some((
+                    entity,
+                    &attached.spec,
+                    PhysicsPose3d::from_native(collider.position()),
+                ))
+            })
+            .collect();
+        colliders.sort_unstable_by_key(|&(entity, _, _)| entity);
+        colliders.into_iter().flat_map(|(entity, spec, pose)| {
+            let (primitive, parts) = match spec {
+                ColliderSpec::Primitive(shape) => (Some(shape), &[][..]),
+                ColliderSpec::Compound(compound) => (None, compound.parts()),
+            };
+            primitive
+                .into_iter()
+                .map(move |shape| ColliderGeometry3d {
+                    entity,
+                    part_index: 0,
+                    body: RigidBody3d::Static,
+                    shape,
+                    pose,
+                    sensor: false,
+                })
+                .chain(
+                    parts
+                        .iter()
+                        .enumerate()
+                        .map(move |(part_index, (local, shape))| ColliderGeometry3d {
+                            entity,
+                            part_index,
+                            body: RigidBody3d::Static,
+                            shape,
+                            pose: PhysicsPose3d::new(
+                                pose.translation + pose.rotation * local.translation,
+                                pose.rotation * crate::normalize_rotation(local.rotation),
+                            ),
+                            sensor: false,
+                        }),
+                )
         })
     }
 

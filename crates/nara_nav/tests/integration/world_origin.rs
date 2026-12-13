@@ -373,7 +373,7 @@ fn a_small_child_offset_does_not_rebake_but_motion_during_rebase_does() {
         },
     )
     .unwrap();
-    app.update_with_delta(Duration::ZERO).unwrap();
+    app.step_fixed(Duration::from_millis(16)).unwrap();
     let initial = current_grid(&app).tile_generation(TILE).unwrap();
     assert_eq!(
         app.world().resource::<TiledNavMeshStats>().completed_swaps,
@@ -386,7 +386,7 @@ fn a_small_child_offset_does_not_rebake_but_motion_during_rebase_does() {
         .unwrap()
         .translation = shift;
     app.update_with_delta(Duration::ZERO).unwrap();
-    app.update_with_delta(Duration::ZERO).unwrap();
+    app.step_fixed(Duration::from_millis(16)).unwrap();
     assert_eq!(current_grid(&app).tile_generation(TILE), Some(initial));
     assert_eq!(
         current_grid(&app).dirty_tiles().desired_generation(TILE),
@@ -404,7 +404,7 @@ fn a_small_child_offset_does_not_rebake_but_motion_during_rebase_does() {
         .translation = -shift;
     app.update_with_delta(Duration::ZERO).unwrap();
     assert_eq!(current_grid(&app).tile_generation(TILE), Some(initial));
-    app.update_with_delta(Duration::ZERO).unwrap();
+    app.step_fixed(Duration::from_millis(16)).unwrap();
     assert!(current_grid(&app).tile_generation(TILE).unwrap() > initial);
     assert_eq!(
         app.world().resource::<TiledNavMeshStats>().completed_swaps,

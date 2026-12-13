@@ -1,5 +1,6 @@
 use nara_app::App;
 use nara_core::{Vec2, Vec3};
+use nara_ecs::Messages;
 
 use super::*;
 use crate::{Easing, Tween2d, Tween3d, TweenPlugin};

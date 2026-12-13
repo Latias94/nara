@@ -237,7 +237,8 @@ jobs:
       - name: Test built-in schema round trips
         if: matrix.suite == 'core'
         run: >-
-          cargo nextest run --locked -p nara --features scene-cook,presentation-2d,presentation-ui,render-3d,physics-2d,physics-3d,audio
+          cargo nextest run --locked -p nara
+          --features scene-cook,presentation-2d,presentation-ui,render-3d,physics-2d,physics-3d,audio-occlusion-3d,camera-rig-2d,camera-rig-3d,picking-3d
           -E 'binary(=integration) & test(/^builtin_schema_round_trip::/)' --no-tests fail
       - name: Test offscreen capture helper without GPU
         if: matrix.suite == 'core'
@@ -312,7 +313,7 @@ jobs:
           for test in cooked_unbounded_lod_draws_the_cooked_mesh_in_a_far_view \
                       presented_lod_drives_native_world_ui_depth_clicks_and_rtt_picks; do
             cargo nextest run --locked -p nara \
-              --features scene-cook,presentation-2d,presentation-ui,render-3d,physics-2d,physics-3d,audio \
+              --features scene-cook,presentation-2d,presentation-ui,render-3d,physics-2d,physics-3d,audio-occlusion-3d,camera-rig-2d,camera-rig-3d,picking-3d \
               --run-ignored only -E "binary(=integration) & test(=builtin_schema_round_trip::$test)" --no-tests fail --test-threads 1
           done
       - name: Cook and verify mixed 2D and 3D rendering on software Vulkan

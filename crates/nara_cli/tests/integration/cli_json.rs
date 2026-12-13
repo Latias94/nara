@@ -1086,6 +1086,13 @@ fn delivery_json_preserves_missing_product_and_owner_coordinates() {
 #[cfg(feature = "delivery")]
 #[test]
 fn trusted_delivery_streams_logs_and_keeps_compiler_diagnostics_in_json() {
+    use std::{
+        io::Read,
+        process::Stdio,
+        thread,
+        time::{Duration, Instant},
+    };
+
     use nara_reflect::ComponentSchemaCatalog;
 
     const RAW: &str = "0193f300-657f-7000-8000-000000000104";
@@ -1124,7 +1131,14 @@ fn trusted_delivery_streams_logs_and_keeps_compiler_diagnostics_in_json() {
     fs::write(
         root.join("src/bin/nara_schema.rs"),
         format!(
-            r#"fn main() {{ eprintln!("schema exporter log"); println!("{{}}", {catalog:?}); }}"#
+            r#"fn main() {{
+                eprintln!("schema exporter log");
+                if std::env::var_os("NARA_TEST_NOISY_SCHEMA").is_some() {{
+                    let log_line = "schema exporter log ".repeat(400);
+                    for _ in 0..512 {{ eprintln!("{{log_line}}"); }}
+                }}
+                println!("{{}}", {catalog:?});
+            }}"#
         ),
     )
     .unwrap();
@@ -1186,6 +1200,40 @@ fn trusted_delivery_streams_logs_and_keeps_compiler_diagnostics_in_json() {
                 diagnostic["code"] == "nara.build.compiler_warning" && diagnostic["line"] == 1
             })
     );
+
+    for args in [
+        &["schema", ".", "--trusted", "--json"][..],
+        &["cook", ".", "--trusted", "--json"],
+        &["export", ".", "--trusted", "--json", "--out", "noisy-dist"],
+    ] {
+        let mut child = cli(root)
+            .env("CARGO_TARGET_DIR", fixture_target("cli-trusted-delivery"))
+            .env("NARA_TEST_NOISY_SCHEMA", "1")
+            .args(args)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stdout = child.stdout.take().unwrap();
+        let reader = thread::spawn(move || {
+            let mut bytes = Vec::new();
+            stdout.read_to_end(&mut bytes).unwrap();
+            bytes
+        });
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while child.try_wait().unwrap().is_none() {
+            if Instant::now() >= deadline {
+                child.kill().unwrap();
+                child.wait().unwrap();
+                panic!("{} blocked while stderr was unread", args[0]);
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        let mut output = child.wait_with_output().unwrap();
+        output.stdout = reader.join().unwrap();
+        assert_eq!(payload(&output, true)["ok"], true);
+        assert!(String::from_utf8_lossy(&output.stderr).contains("schema exporter log"));
+    }
 
     fs::write(
         &game,
