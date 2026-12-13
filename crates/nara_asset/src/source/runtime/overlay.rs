@@ -6,7 +6,9 @@ use super::{
     AssetLeaseRegistry, GpuStagingLease, RuntimeAssetBackend, RuntimeAssetMode,
     RuntimeAssetPayload, RuntimeAssetSource, check_read_kind, validate_kind, validate_product_kind,
 };
-use crate::{AssetError, AssetLoadError, AssetPath, AssetProductRef, NpakEntryKind};
+use crate::{
+    AssetError, AssetLoadError, AssetPath, AssetProductRef, AssetResidency, NpakEntryKind,
+};
 
 impl RuntimeAssetSource {
     /// Replaces exact products with cooked bytes and preserves this source's mode, paths, and
@@ -32,6 +34,7 @@ impl RuntimeAssetSource {
                 overrides,
                 fallback,
             }),
+            residency: Arc::default(),
             #[cfg(all(feature = "authoring", feature = "hot-reload", any(unix, windows)))]
             import_project,
             #[cfg(all(feature = "authoring", feature = "hot-reload", any(unix, windows)))]
@@ -61,12 +64,12 @@ impl ProductOverlay {
                 Err(error) => return Err(error),
                 Ok(None) => {}
             }
-            match primary.probe_resident(reference, None) {
-                Err(AssetLoadError::NotFound { reference: missing }) if missing == reference => {
+            match self.primary.residency(reference, None) {
+                AssetResidency::Missing(missing) if missing == reference => {
                     return Ok(fallback.backend());
                 }
-                Err(error) => return Err(error),
-                Ok(_) => {}
+                AssetResidency::Unknown | AssetResidency::Resident => {}
+                other => other.into_result(reference)?,
             }
         }
         Ok(primary)
@@ -102,6 +105,16 @@ impl ProductOverlay {
 impl RuntimeAssetBackend for ProductOverlay {
     fn mode(&self) -> RuntimeAssetMode {
         self.primary.backend().mode()
+    }
+
+    fn residency_generation(&self) -> Option<u64> {
+        let primary = self.primary.backend().residency_generation()?;
+        match &self.fallback {
+            Some(fallback) => {
+                Some(primary.wrapping_add(fallback.backend().residency_generation()?))
+            }
+            None => Some(primary),
+        }
     }
 
     fn attach_lease_registry(&self, leases: &Arc<AssetLeaseRegistry>) {
@@ -172,7 +185,11 @@ impl RuntimeAssetBackend for ProductOverlay {
             reference,
             expected,
             |_| (),
-            |backend| backend.probe_resident(reference, expected),
+            |backend| {
+                backend
+                    .residency(reference, expected)
+                    .into_result(reference)
+            },
         )
     }
 

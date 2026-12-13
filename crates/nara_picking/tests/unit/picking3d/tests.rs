@@ -1,4 +1,4 @@
-use std::time::Duration;
+use std::{collections::HashMap, time::Duration};
 
 use nara_app::RuntimeInstance;
 use nara_asset::AssetPlugin;
@@ -32,10 +32,13 @@ impl Fixture {
     }
 
     fn with_projection(projection: Mat4) -> Self {
+        Self::with_app(App::new(), projection)
+    }
+
+    fn with_app(mut app: App, projection: Mat4) -> Self {
         let runtime = RuntimeInstance::start(App::new()).unwrap();
         let generation = runtime.generation();
         runtime.finish().unwrap();
-        let mut app = App::new();
         app.add_plugins((AssetPlugin, Spatial3dPlugin, InputPlugin, RayPick3dPlugin))
             .unwrap();
         #[cfg(feature = "physics-3d")]
@@ -284,6 +287,100 @@ fn capture_loss_and_focus_loss_cancel_the_active_route_once() {
             matches!(result.as_slice(), [PointerPickEvent3d::Cancel { pick, button: MouseButton::Left }]
             if pick.hit.entity == fixture.mesh && pick.logical_position == outside),
             "{result:?}"
+        );
+    }
+}
+
+#[test]
+fn focus_changes_apply_in_input_order_after_window_ingress() {
+    use ButtonTransitionPhase::{Pressed, Released};
+    let mut app = App::new();
+    app.add_systems(
+        First,
+        (|mut windows: Query<&mut Window>| windows.single_mut().unwrap().focused = false)
+            .in_set(FrameIngress),
+    )
+    .unwrap();
+    let mut fixture = Fixture::with_app(app, Mat4::IDENTITY);
+    let events = fixture.send(
+        false,
+        [
+            button(Pressed, CENTER),
+            InputEdgeKind::Window(InputWindowEvent::Focused(false)),
+            button(Released, CENTER),
+            button(Pressed, CENTER),
+        ],
+    );
+    assert!(
+        matches!(
+            events.as_slice(),
+            [
+                PointerPickEvent3d::Over(_),
+                PointerPickEvent3d::Down { .. },
+                PointerPickEvent3d::Cancel { .. },
+                PointerPickEvent3d::Out(_),
+            ]
+        ),
+        "{events:?}"
+    );
+    assert!(
+        events
+            .iter()
+            .all(|event| event.pick().hit.entity == fixture.mesh)
+    );
+    let events = fixture.send(
+        true,
+        [
+            button(Pressed, CENTER),
+            button(Released, CENTER),
+            InputEdgeKind::Window(InputWindowEvent::Focused(true)),
+            button(Pressed, CENTER),
+            button(Released, CENTER),
+        ],
+    );
+    assert!(
+        matches!(
+            events.as_slice(),
+            [
+                PointerPickEvent3d::Over(_),
+                PointerPickEvent3d::Down { .. },
+                PointerPickEvent3d::Up { .. },
+                PointerPickEvent3d::Click { .. },
+            ]
+        ),
+        "{events:?}"
+    );
+}
+
+#[test]
+fn losing_a_camera_or_view_cancels_a_live_capture_once() {
+    use ButtonTransitionPhase::{Pressed, Released};
+    use nara_render_core::runtime_integration::clear_presented_world_frame;
+
+    let outside = Vec2::new(60.0, 25.0);
+    for lose_camera in [true, false] {
+        let mut fixture = Fixture::new();
+        let events = fixture.send(false, [button(Pressed, CENTER), pointer_move(outside)]);
+        assert!(matches!(
+            events.last(),
+            Some(PointerPickEvent3d::Drag { .. })
+        ));
+        let world = fixture.app.world_mut().unwrap();
+        if lose_camera {
+            assert!(world.despawn(fixture.camera));
+        } else {
+            clear_presented_world_frame(world);
+        }
+        let events = fixture.send(true, []);
+        assert!(
+            matches!(events.as_slice(), [PointerPickEvent3d::Cancel { pick, button: MouseButton::Left }]
+            if pick.hit.entity == fixture.mesh && pick.view == fixture.view && pick.logical_position == outside),
+            "{events:?}"
+        );
+        assert!(
+            fixture
+                .send(true, [pointer_move(outside), button(Released, outside)])
+                .is_empty()
         );
     }
 }

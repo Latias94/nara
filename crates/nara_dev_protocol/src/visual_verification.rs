@@ -161,7 +161,6 @@ pub struct CaptureSettings {
     pub height: u32,
     pub steps: u32,
     pub frames: u32,
-    pub fixed_dt_ms: Option<f64>,
     pub camera: Option<CameraOverride>,
     pub cameras: Vec<CameraTarget>,
     pub aovs: BTreeSet<Aov>,
@@ -171,6 +170,7 @@ pub struct CaptureSettings {
     pub backend: Backend,
     pub compare: Option<PathBuf>,
     pub budget: Budget,
+    fixed_dt: Option<(f64, u64)>,
     explicit_channel_tolerance: bool,
 }
 
@@ -181,7 +181,6 @@ impl Default for CaptureSettings {
             height: 720,
             steps: 1,
             frames: 1,
-            fixed_dt_ms: None,
             camera: None,
             cameras: Vec::new(),
             aovs: BTreeSet::new(),
@@ -196,19 +195,41 @@ impl Default for CaptureSettings {
                 max_mean_abs_error: None,
                 max_outlier_ratio: None,
             },
+            fixed_dt: None,
             explicit_channel_tolerance: false,
         }
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct InvalidCaptureDuration;
+
+impl std::fmt::Display for InvalidCaptureDuration {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("capture step must be a finite, positive duration representable in nanoseconds")
+    }
+}
+
+impl std::error::Error for InvalidCaptureDuration {}
+
 impl CaptureSettings {
     pub const MAX_CAMERAS: usize = 16;
     pub const DEFAULT_FIXED_DT_NS: u64 = 16_666_667;
 
+    pub fn set_fixed_dt_ms(&mut self, ms: f64) -> Result<(), InvalidCaptureDuration> {
+        let duration =
+            Duration::try_from_secs_f64(ms / 1000.0).map_err(|_| InvalidCaptureDuration)?;
+        let nanos = u64::try_from(duration.as_nanos()).map_err(|_| InvalidCaptureDuration)?;
+        if nanos == 0 {
+            return Err(InvalidCaptureDuration);
+        }
+        self.fixed_dt = Some((ms, nanos));
+        Ok(())
+    }
+
     pub fn fixed_dt_ns(&self) -> u64 {
-        self.fixed_dt_ms.map_or(Self::DEFAULT_FIXED_DT_NS, |ms| {
-            Duration::from_secs_f64(ms / 1000.0).as_nanos() as u64
-        })
+        self.fixed_dt
+            .map_or(Self::DEFAULT_FIXED_DT_NS, |(_, nanos)| nanos)
     }
 
     pub fn is_repeatable(flag: &str) -> bool {
@@ -291,7 +312,9 @@ impl CaptureSettings {
             "--height" => self.height = number_in(flag, value, 1, 4096)?,
             "--steps" => self.steps = number_in(flag, value, 0, 10_000)?,
             "--frames" => self.frames = number_in(flag, value, 1, 120)?,
-            "--fixed-dt-ms" => self.fixed_dt_ms = Some(number_in(flag, value, 0.1, 1000.0)?),
+            "--fixed-dt-ms" => self
+                .set_fixed_dt_ms(number_in(flag, value, 0.1, 1000.0)?)
+                .map_err(|error| error.to_string())?,
             "--camera" => {
                 if self.cameras.len() >= Self::MAX_CAMERAS {
                     return Err(format!(
@@ -397,7 +420,7 @@ impl CaptureSettings {
         value("--frames", self.frames.to_string());
         value("--color-conversion", self.conversion.name().into());
         value("--backend", self.backend.name().into());
-        if let Some(ms) = self.fixed_dt_ms {
+        if let Some((ms, _)) = self.fixed_dt {
             value("--fixed-dt-ms", ms.to_string());
         }
         if let Some(camera) = self.camera {
@@ -984,4 +1007,22 @@ where
     <String as serde::Deserialize>::deserialize(deserializer)?
         .parse()
         .map_err(serde::de::Error::custom)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fixed_step_rejects_invalid_and_unrepresentable_durations() {
+        let mut settings = CaptureSettings::default();
+        settings.set_fixed_dt_ms(7.5).unwrap();
+        for invalid in [f64::NAN, f64::INFINITY, -0.1, 0.0, 1e14, f64::MAX] {
+            assert_eq!(
+                settings.set_fixed_dt_ms(invalid),
+                Err(InvalidCaptureDuration)
+            );
+            assert_eq!(settings.fixed_dt_ns(), 7_500_000);
+        }
+    }
 }

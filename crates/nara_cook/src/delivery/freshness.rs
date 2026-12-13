@@ -257,16 +257,21 @@ impl CookReceipt {
     }
 }
 
-pub(super) fn verify(
-    project: &Path,
-    asset_root: &Path,
-    state: &SourceDirectory,
-) -> io::Result<File> {
+pub(super) fn open(state: &SourceDirectory) -> io::Result<(File, File)> {
     let file = state.open_file(ARCHIVE_RECEIPT).map_err(|error| {
         invalid(format!(
             "could not open the Cook freshness receipt ({error})"
         ))
     })?;
+    Ok((file, state.open_file(GAME_ARCHIVE)?))
+}
+
+pub(super) fn verify(
+    project: &Path,
+    asset_root: &Path,
+    file: File,
+    mut archive: File,
+) -> io::Result<File> {
     if file.metadata()?.len() > MAX_RECEIPT_BYTES {
         return Err(invalid("Cook freshness receipt is too large"));
     }
@@ -282,12 +287,10 @@ pub(super) fn verify(
         return Err(invalid("the asset root changed since Cook"));
     }
     let manifest = crate::project::read_manifest_config(project).map_err(io::Error::other)?;
-    receipt.cook.inputs.verify(
-        project,
-        root,
-        &crate::project::asset_scan_options(&manifest.paths),
-    )?;
-    let mut archive = state.open_file(GAME_ARCHIVE)?;
+    receipt
+        .cook
+        .inputs
+        .verify(project, root, &(&manifest.paths).into())?;
     if !receipt.archive.matches(&mut archive)? {
         return Err(invalid(
             "game.npak does not match its Cook freshness receipt",

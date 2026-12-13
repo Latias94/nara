@@ -5,13 +5,12 @@ mod schema;
 use std::{
     io::{self, Write as _},
     path::{Path, PathBuf},
-    time::{Duration, Instant},
 };
 
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 
-use super::{McpOptions, editor};
+use super::{McpOptions, ToolControl, editor};
 use nara_manifest::BudgetLimits;
 
 use crate::{
@@ -181,6 +180,7 @@ impl Tool {
         editor_ipc_dir: Option<&Path>,
         trusted: bool,
         args: Value,
+        control: &ToolControl<'_>,
     ) -> ToolOutput {
         match self {
             Self::InspectProject => with_args(args, |args| inspect_inventory(project, args)),
@@ -208,7 +208,7 @@ impl Tool {
                     |report| &report.diagnostics,
                 )
             }),
-            Self::SchemaRefresh => with_args(args, |_: EmptyArgs| refresh_schema(project)),
+            Self::SchemaRefresh => with_args(args, |_: EmptyArgs| refresh_schema(project, control)),
             Self::Check => with_args(args, |args: CheckArgs| {
                 if args.fix_sidecars && !trusted {
                     return self.trust_denial();
@@ -232,14 +232,18 @@ impl Tool {
                 } else {
                     ProjectTrust::Untrusted
                 };
-                verify(project, args, trust)
+                verify(project, args, trust, control)
             }),
             #[cfg(feature = "delivery")]
-            Self::Shot => with_args(args, |args| delivery::shot(project, args)),
+            Self::Shot => with_args(args, |args| {
+                delivery::shot(project, args, control.cancelled)
+            }),
             #[cfg(feature = "delivery")]
-            Self::Cook => with_args(args, |_: EmptyArgs| delivery::cook(project)),
+            Self::Cook => with_args(args, |_: EmptyArgs| delivery::cook(project, control)),
             #[cfg(feature = "delivery")]
-            Self::BakeLighting => with_args(args, |args| delivery::bake_lighting(project, args)),
+            Self::BakeLighting => {
+                with_args(args, |args| delivery::bake_lighting(project, args, control))
+            }
             #[cfg(not(feature = "delivery"))]
             Self::Shot | Self::Cook | Self::BakeLighting => ToolOutput::failed(Diagnostic::error(
                 "nara.mcp.feature_unavailable",
@@ -381,7 +385,12 @@ impl VerifyArgs {
     }
 }
 
-fn verify(project: &Path, args: VerifyArgs, trust: ProjectTrust) -> ToolOutput {
+fn verify(
+    project: &Path,
+    args: VerifyArgs,
+    trust: ProjectTrust,
+    control: &ToolControl<'_>,
+) -> ToolOutput {
     let budget = BudgetOptions {
         limits: args.budget_limits,
         report_file: args.budget_report.map(|path| project.join(path)),
@@ -406,7 +415,7 @@ fn verify(project: &Path, args: VerifyArgs, trust: ProjectTrust) -> ToolOutput {
             budget,
             ..VerifyOptions::default()
         },
-        || false,
+        || control.stop(),
         log_build,
         log_output,
     );
@@ -415,7 +424,7 @@ fn verify(project: &Path, args: VerifyArgs, trust: ProjectTrust) -> ToolOutput {
     output
 }
 
-fn refresh_schema(project: &Path) -> ToolOutput {
+fn refresh_schema(project: &Path, control: &ToolControl<'_>) -> ToolOutput {
     let package = match CargoPackage::read(project) {
         Ok(package) => package,
         Err(error) => return ToolOutput::failed(Diagnostic::from(&error)),
@@ -429,11 +438,10 @@ fn refresh_schema(project: &Path) -> ToolOutput {
         features: &features,
         ..BuildRequest::new(project, package.name(), SCHEMA_BINARY)
     };
-    let started = Instant::now();
     match refresh_schema_interruptible(
         &request,
         ProjectTrust::Trusted,
-        || started.elapsed() >= Duration::from_secs(300),
+        || control.stop(),
         log_build,
     ) {
         Ok(catalog) => ToolOutput::report(
@@ -559,6 +567,9 @@ impl ToolOutput {
                                 "nara.build.io"
                                     | "nara.editor_ipc.timeout"
                                     | "nara.mcp.cook_timeout"
+                                    | "nara.mcp.timeout"
+                                    | "nara.replay.probe_timeout"
+                                    | "nara.replay.probe_failed"
                                     | "nara.shot.helper_failed"
                                     | "nara.shot.helper_missing"
                                     | "nara.shot.helper_timeout"

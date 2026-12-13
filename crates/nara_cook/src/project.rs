@@ -1,22 +1,22 @@
 //! Project configuration and source asset resolution used by Cook and authoring tools.
 
 use std::{
-    io::{self, Read as _},
+    io,
     path::{Path, PathBuf},
 };
 
 use nara_asset::{
-    AssetId, AssetPathScope, AssetScanError, AssetScanOptions, AssetSourcePath,
-    ProjectAssetDatabase, source::SourceDirectory,
+    AssetId, AssetPathScope, AssetRecord, AssetScanError, AssetSourcePath, ProjectAssetDatabase,
+    source::SourceDirectory,
 };
 use nara_core::vfs::DirAssetSource;
-use nara_manifest::{DeliveryAsset, ProjectDelivery, ProjectManifest, ProjectPaths};
+use nara_manifest::{
+    DeliveryAsset, ManifestReadError, ProjectDelivery, ProjectManifest, ProjectPaths,
+};
 use serde::Deserialize;
 use thiserror::Error;
 
 pub const GAME_BINARY: &str = "game";
-
-const MANIFEST_BYTE_LIMIT: u64 = 256 * 1024;
 
 #[derive(Debug, Error)]
 pub enum ProjectCheckError {
@@ -58,21 +58,22 @@ pub enum ProjectCheckError {
     },
 }
 
-/// The scan policy shared by project tooling and authored runtime mounts.
-pub fn asset_scan_options(paths: &ProjectPaths) -> AssetScanOptions {
-    AssetScanOptions {
-        ignore_patterns: paths.ignore.clone(),
-    }
+/// A selector can name a stable ID, a project-relative path, or an asset-root-relative path.
+pub enum AssetSelection<'a> {
+    Missing,
+    Unique(&'a AssetRecord),
+    Ambiguous {
+        root: &'a AssetRecord,
+        scoped: &'a AssetRecord,
+    },
 }
 
-/// Resolves a delivery entry to an indexed asset within the declared path scope.
-pub fn resolve_delivery_asset(
-    database: &ProjectAssetDatabase,
+pub fn select_asset<'a>(
+    database: &'a ProjectAssetDatabase,
     scope: &AssetPathScope,
-    field: &'static str,
     asset: &DeliveryAsset,
-) -> Result<AssetId, ProjectCheckError> {
-    let record = match asset {
+) -> AssetSelection<'a> {
+    let unique = match asset {
         DeliveryAsset::Id(id) => database.record_for_stable_id(*id),
         DeliveryAsset::Path(path) => {
             let root = database.record_for_path(path);
@@ -82,23 +83,37 @@ pub fn resolve_delivery_asset(
             if let (Some(root), Some(scoped)) = (root, scoped)
                 && root.stable_id() != scoped.stable_id()
             {
-                return Err(ProjectCheckError::AmbiguousDeliveryPath {
-                    field,
-                    path: path.clone(),
-                    root_id: root.stable_id(),
-                    scoped_path: scoped.path().clone(),
-                    scoped_id: scoped.stable_id(),
-                });
+                return AssetSelection::Ambiguous { root, scoped };
             }
             root.or(scoped)
         }
     };
-    record
-        .map(nara_asset::AssetRecord::stable_id)
-        .ok_or_else(|| ProjectCheckError::UnknownDeliveryAsset {
+    unique.map_or(AssetSelection::Missing, AssetSelection::Unique)
+}
+
+/// Resolves a delivery entry to an indexed asset within the declared path scope.
+pub fn resolve_delivery_asset(
+    database: &ProjectAssetDatabase,
+    scope: &AssetPathScope,
+    field: &'static str,
+    asset: &DeliveryAsset,
+) -> Result<AssetId, ProjectCheckError> {
+    match select_asset(database, scope, asset) {
+        AssetSelection::Unique(record) => Ok(record.stable_id()),
+        AssetSelection::Missing => Err(ProjectCheckError::UnknownDeliveryAsset {
             field,
             reference: asset.clone(),
-        })
+        }),
+        AssetSelection::Ambiguous { root, scoped } => {
+            Err(ProjectCheckError::AmbiguousDeliveryPath {
+                field,
+                path: root.path().clone(),
+                root_id: root.stable_id(),
+                scoped_path: scoped.path().clone(),
+                scoped_id: scoped.stable_id(),
+            })
+        }
+    }
 }
 
 pub fn read_manifest_config(project_dir: &Path) -> Result<ProjectManifest, ProjectCheckError> {
@@ -124,7 +139,7 @@ pub(crate) fn delivery_source_index(
     let scan = ProjectAssetDatabase::scan_read_only_with_options(
         &directory,
         std::slice::from_ref(&root),
-        &asset_scan_options(paths),
+        &paths.into(),
     )?;
     Ok((scan.database, AssetPathScope::under(root)))
 }
@@ -279,35 +294,21 @@ fn read_manifest<T: serde::de::DeserializeOwned>(
     filename: &str,
 ) -> Result<T, ProjectCheckError> {
     let path = project_dir.join(filename);
-    let read = || {
-        let root = SourceDirectory::open_root(project_dir)?;
-        let file = root.open_file(filename)?;
-        let mut contents = String::new();
-        file.take(MANIFEST_BYTE_LIMIT + 1)
-            .read_to_string(&mut contents)?;
-        if contents.len() as u64 > MANIFEST_BYTE_LIMIT {
-            return Err(io::Error::new(
-                io::ErrorKind::FileTooLarge,
-                format!("manifest exceeds {MANIFEST_BYTE_LIMIT} bytes"),
-            ));
-        }
-        Ok(contents)
-    };
-    let contents = read().map_err(|source| ProjectCheckError::Read {
-        path: path.clone(),
-        source,
-    })?;
-    toml::from_str(&contents).map_err(|source| {
-        let line_column = source.span().and_then(|span| {
-            let prefix = contents.get(..span.start)?;
-            let line = prefix.bytes().filter(|byte| *byte == b'\n').count() + 1;
-            let column = prefix.rsplit('\n').next()?.chars().count() + 1;
-            Some((line, column))
-        });
-        ProjectCheckError::Parse {
+    let file = SourceDirectory::open_root(project_dir)
+        .and_then(|root| root.open_file(filename))
+        .map_err(|source| ProjectCheckError::Read {
+            path: path.clone(),
+            source,
+        })?;
+    nara_manifest::read_toml(file).map_err(|error| match error {
+        ManifestReadError::Read(source) => ProjectCheckError::Read { path, source },
+        ManifestReadError::Parse {
+            line_column,
+            source,
+        } => ProjectCheckError::Parse {
             path,
             line_column,
-            source: Box::new(source),
-        }
+            source,
+        },
     })
 }

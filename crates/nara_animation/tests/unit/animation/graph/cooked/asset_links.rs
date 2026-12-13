@@ -324,6 +324,205 @@ fn evicted_exact_clip_link_retries_once_and_reuses_its_handle_across_mounts() {
     }
 }
 
+#[test]
+fn both_players_recover_cold_products_on_the_same_mount_and_clock() {
+    use crate::AnimationPlayer;
+    use nara_app::SimClock;
+    use nara_asset::{AssetPlugin, LoadState};
+    use nara_scene::{components::AnimationSource, spatial::Spatial3dPlugin};
+
+    let dependency = AssetProductRef::named(CLIP.source_id(), "clip-data").unwrap();
+    struct ColdClip {
+        cold: Arc<AtomicUsize>,
+        reads: Arc<AtomicUsize>,
+        dependency: AssetProductRef,
+    }
+    impl RuntimeAssetBackend for ColdClip {
+        fn mode(&self) -> RuntimeAssetMode {
+            RuntimeAssetMode::Cooked
+        }
+
+        fn read_asset(
+            &self,
+            id: AssetId,
+            kind: Option<NpakEntryKind>,
+        ) -> Result<Vec<u8>, AssetLoadError> {
+            self.read_product(AssetProductRef::primary(id), kind)
+                .map(|product| product.bytes)
+        }
+
+        fn read_product(
+            &self,
+            reference: AssetProductRef,
+            kind: Option<NpakEntryKind>,
+        ) -> Result<RuntimeAssetPayload, AssetLoadError> {
+            if reference == CLIP {
+                self.reads.fetch_add(1, Ordering::Relaxed);
+            }
+            self.probe_resident(reference, kind)?;
+            Ok(RuntimeAssetPayload::new(
+                if reference == CLIP {
+                    moving_clip_wire()
+                } else {
+                    vec![1]
+                },
+                self.mode(),
+            ))
+        }
+
+        fn kind(&self, id: AssetId) -> Result<Option<NpakEntryKind>, AssetLoadError> {
+            Ok((id == CLIP.source_id()).then_some(NpakEntryKind::PropertyAnimation))
+        }
+
+        fn probe_resident(
+            &self,
+            reference: AssetProductRef,
+            _: Option<NpakEntryKind>,
+        ) -> Result<(), AssetLoadError> {
+            match (self.cold.load(Ordering::Acquire), reference) {
+                (1, CLIP) => Err(AssetLoadError::NotResident { reference }),
+                (2, product) if product == self.dependency => {
+                    Err(AssetLoadError::NotResident { reference })
+                }
+                (_, product) if product == CLIP || product == self.dependency => Ok(()),
+                _ => Err(AssetLoadError::NotFound { reference }),
+            }
+        }
+    }
+
+    struct ClipLoader(AssetProductRef);
+    impl AssetLoader for ClipLoader {
+        type Asset = PropertyAnimationClip;
+        type Error = AssetLoadError;
+
+        fn cooked_kind(&self) -> Option<NpakEntryKind> {
+            Some(NpakEntryKind::PropertyAnimation)
+        }
+
+        fn load(
+            &self,
+            bytes: &[u8],
+            context: &mut AssetLoadContext<'_>,
+        ) -> Result<Self::Asset, AssetLoadError> {
+            context.read_product_dependency(self.0, None)?;
+            PropertyAnimationClip::from_cooked(bytes)
+                .map_err(|error| std::io::Error::other(error).into())
+        }
+    }
+
+    for clock in [SimClock::Fixed, SimClock::Virtual] {
+        let cold = Arc::new(AtomicUsize::new(1));
+        let reads = Arc::new(AtomicUsize::new(0));
+        let mut app = App::new();
+        app.add_plugins((AssetPlugin, Spatial3dPlugin))
+            .unwrap()
+            .register_asset_loader(ClipLoader(dependency))
+            .unwrap()
+            .add_plugin(AnimationPlugin)
+            .unwrap()
+            .set_asset_source(RuntimeAssetSource::new(ColdClip {
+                cold: cold.clone(),
+                reads: reads.clone(),
+                dependency,
+            }))
+            .unwrap();
+        let world = app.world_mut().unwrap();
+        let handle = world
+            .resource_mut::<AssetServer>()
+            .reserve_product::<PropertyAnimationClip>(CLIP)
+            .unwrap();
+        let mount = world.resource::<AssetServer>().runtime_source_generation();
+        let graph = add_asset(
+            world,
+            AnimationGraph::from_cooked(&clip_wire(CLIP)).unwrap(),
+        )
+        .unwrap();
+        let mut graph_player = AnimationGraphPlayer::new(graph);
+        graph_player.clock = clock;
+        let graph_entity = world.spawn((Transform3d::IDENTITY, graph_player)).id();
+        let mut player = AnimationPlayer::new(handle);
+        player.clock = clock;
+        let clip_entity = world
+            .spawn((
+                Transform3d::IDENTITY,
+                AnimationSource {
+                    clip: CLIP.source_id(),
+                },
+                player,
+            ))
+            .id();
+        let step = |app: &mut App| match clock {
+            SimClock::Fixed => app.step_fixed(ms(10)).unwrap(),
+            _ => app.update_with_delta(ms(10)).unwrap(),
+        };
+        let drive = |app: &mut App, ready: &dyn Fn(&App) -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !ready(app) {
+                assert!(Instant::now() < deadline);
+                step(app);
+                std::thread::yield_now();
+            }
+        };
+        let poses = |app: &App| {
+            [
+                pose(app, graph_entity).translation.x,
+                pose(app, clip_entity).translation.x,
+            ]
+        };
+
+        for (index, (blocked, deferred)) in [(1, CLIP), (1, CLIP), (2, dependency)]
+            .into_iter()
+            .enumerate()
+        {
+            let held = poses(&app);
+            cold.store(blocked, Ordering::Release);
+            if index > 0 {
+                app.world_mut()
+                    .unwrap()
+                    .resource_mut::<Assets<PropertyAnimationClip>>()
+                    .remove(handle)
+                    .unwrap();
+            }
+            drive(&mut app, &|app| {
+                app.world()
+                    .resource::<AssetStates>()
+                    .state(handle.id())
+                    .is_some_and(|state| {
+                        state.load_state()
+                            == &LoadState::NotResident {
+                                reference: deferred,
+                            }
+                    })
+            });
+            for _ in 0..3 {
+                step(&mut app);
+                assert_eq!(poses(&app), held);
+            }
+            assert_eq!(reads.load(Ordering::Relaxed), index * 2 + 1);
+            cold.store(0, Ordering::Release);
+            drive(&mut app, &|app| {
+                app.world()
+                    .resource::<Assets<PropertyAnimationClip>>()
+                    .get(handle)
+                    .is_some()
+            });
+            step(&mut app);
+            assert_ne!(poses(&app)[0], held[0]);
+            assert_ne!(poses(&app)[1], held[1]);
+            assert_eq!(reads.load(Ordering::Relaxed), index * 2 + 2);
+            assert_eq!(
+                app.world()
+                    .resource::<AssetServer>()
+                    .runtime_source_generation(),
+                mount
+            );
+            for _ in 0..4 {
+                step(&mut app);
+            }
+        }
+    }
+}
+
 fn two_clip_graph(later: AssetProductRef, root: GraphNode) -> AnimationGraph {
     let mut writer = Writer(b"NAGR\x01\x00\x00\x00".to_vec());
     writer.index(2);

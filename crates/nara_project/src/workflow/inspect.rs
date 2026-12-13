@@ -283,6 +283,7 @@ pub(super) fn resolve_shot_scene(
     project_dir: &Path,
     manifest: &ProjectManifest,
     selector: Option<&str>,
+    standalone_archive: bool,
     diagnostics: &mut Vec<Diagnostic>,
 ) -> Result<AssetId, InspectError> {
     let configured;
@@ -298,22 +299,13 @@ pub(super) fn resolve_shot_scene(
                 &configured
             }
         };
-    if let Ok(id) = selector.parse() {
+    if standalone_archive && let Ok(id) = selector.parse() {
         return Ok(id);
     }
     let inspection = Inspection::scan(project_dir, manifest)?;
     let asset = inspection.resolve_scoped(selector)?;
     diagnostics.extend(inspection.path_diagnostics(asset.record().path()));
-    if asset.meta().importer() != nara_asset::SCENE_IMPORTER {
-        return Err(asset
-            .locate(Diagnostic::error(
-                "nara.scene.wrong_importer",
-                "scene",
-                "The selected asset is not a scene",
-            ))
-            .into());
-    }
-    Ok(asset.id())
+    Ok(inspection.select_scene(asset)?.delivery_product.source_id())
 }
 
 fn entry_scene(manifest: &ProjectManifest) -> Option<&DeliveryAsset> {

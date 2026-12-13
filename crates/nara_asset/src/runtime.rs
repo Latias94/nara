@@ -85,6 +85,10 @@ pub enum AssetLoadError {
     NotFound { reference: AssetProductRef },
     #[error("asset product '{reference}' is not resident; request it before loading")]
     NotResident { reference: AssetProductRef },
+    #[error("the runtime source cannot probe residency of '{reference}'")]
+    ResidencyUnknown { reference: AssetProductRef },
+    #[error(transparent)]
+    ResidencyProbe(Arc<AssetLoadError>),
     #[error("active GPU staging leases leave fewer than {requested} of {limit} bytes available")]
     GpuStagingBusy { requested: usize, limit: usize },
     #[cfg(feature = "cooked")]
@@ -369,6 +373,7 @@ struct Request {
     asset_type: TypeId,
     requested_at: u64,
     retry_failed: bool,
+    refresh: bool,
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -377,6 +382,7 @@ pub(crate) struct RuntimeLoading {
     source_generation: u64,
     registry: AssetLoaderRegistry,
     requests: BTreeMap<AssetHandleId, Request>,
+    rejected_links: std::collections::HashMap<(TypeId, AssetProductRef, NpakEntryKind), AssetError>,
 }
 
 /// Installs a byte source and registers typed loaders for an App with `AssetPlugin`.
@@ -429,7 +435,7 @@ impl AssetAppExt for App {
 /// loads can be requested against the new source using the same handles.
 pub fn set_runtime_asset_source(
     world: &mut World,
-    source: RuntimeAssetSource,
+    mut source: RuntimeAssetSource,
 ) -> Result<(), AssetLoadError> {
     let mut server = world
         .get_resource_mut::<AssetServer>()
@@ -437,6 +443,7 @@ pub fn set_runtime_asset_source(
     if server.runtime.source.as_ref() == Some(&source) {
         return Ok(());
     }
+    source.reset_residency_cache();
     let mount_leases = Arc::new(server.leases().clone());
     source.backend().attach_lease_registry(&mount_leases);
     server.mount_leases = Some(mount_leases);
@@ -452,6 +459,7 @@ pub fn set_runtime_asset_source(
     };
     server.runtime.source = Some(source.clone());
     server.runtime.source_generation = server.runtime.source_generation.wrapping_add(1);
+    server.runtime.rejected_links.clear();
     #[cfg(all(feature = "authoring", feature = "hot-reload", any(unix, windows)))]
     {
         if clear_project_imports
@@ -463,9 +471,27 @@ pub fn set_runtime_asset_source(
     }
     world.insert_resource(source);
     if world.contains_resource::<AssetStates>() {
-        world.resource_scope(|world, mut states: nara_ecs::Mut<AssetStates>| {
-            states.reset_unpublished_failures(|id| runtime_storage_contains(world, id));
+        let deferred = world.resource_scope(|world, mut states: nara_ecs::Mut<AssetStates>| {
+            states.reset_source_outcomes(|id| runtime_storage_contains(world, id))
         });
+        let mut server = world.resource_mut::<AssetServer>();
+        for handle in deferred {
+            if let (Some(reference), Some(asset_type)) =
+                (server.product(handle), server.claimed_type(handle))
+            {
+                server.runtime.requests.insert(
+                    handle,
+                    Request {
+                        reference,
+                        handle,
+                        asset_type,
+                        requested_at: AssetStates::removal_epoch(),
+                        retry_failed: false,
+                        refresh: true,
+                    },
+                );
+            }
+        }
     }
     #[cfg(all(feature = "tasks", not(target_arch = "wasm32")))]
     pending::restart(world);

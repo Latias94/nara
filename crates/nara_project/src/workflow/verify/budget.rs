@@ -288,6 +288,7 @@ pub(super) fn run(
             project,
             manifest,
             options.scene.as_deref(),
+            false,
             &mut diagnostics,
         );
         let valid = crate::workflow::diagnostics::diagnostics_ok(&diagnostics);

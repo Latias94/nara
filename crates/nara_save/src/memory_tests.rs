@@ -49,6 +49,88 @@ fn blocking_writes_replay_indeterminate_requests_once() {
     }
 }
 
+#[cfg(any(unix, windows))]
+#[test]
+fn receipt_confirmation_retries_without_replaying_a_published_write() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
+
+    #[derive(Default)]
+    struct Backend {
+        memory: MemorySaveBackend,
+        deny_confirmation: AtomicBool,
+        commits: AtomicUsize,
+    }
+
+    impl SaveBackend for Backend {
+        fn capabilities(&self) -> SaveCapabilities {
+            self.memory.capabilities()
+        }
+
+        fn load_slot<'a>(
+            &'a self,
+            key: &'a SaveSlotKey,
+        ) -> SaveFuture<'a, Result<Option<LoadedSaveSlot>, SaveError>> {
+            self.memory.load_slot(key)
+        }
+
+        fn commit(
+            &self,
+            request: SaveCommitRequest,
+        ) -> SaveFuture<'_, Result<SaveCommitReceipt, SaveError>> {
+            self.commits.fetch_add(1, Relaxed);
+            self.memory.commit(request)
+        }
+
+        fn inspect_operation<'a>(
+            &'a self,
+            key: &'a SaveSlotKey,
+            operation_id: SaveOperationId,
+        ) -> SaveFuture<'a, Result<Option<SaveCommitReceipt>, SaveError>> {
+            Box::pin(async move {
+                let receipt = self.memory.inspect_operation(key, operation_id).await?;
+                if receipt.is_some() && self.deny_confirmation.load(Relaxed) {
+                    return Err(SaveError::ReceiptPresentButUnconfirmed { operation_id });
+                }
+                Ok(receipt)
+            })
+        }
+    }
+
+    let store = SaveStore::with_backend(Backend::default());
+    let backend = store.backend();
+    let key = SaveSlotKey::new("slot").unwrap();
+    let first = store
+        .save(key.as_str(), &Progress { checkpoint: 1 })
+        .unwrap();
+    backend
+        .memory
+        .fail_next_commit(MemorySaveFault::LoseReceiptAfterCommit)
+        .unwrap();
+    backend.deny_confirmation.store(true, Relaxed);
+    let Err(SaveError::Indeterminate { operation_id }) =
+        store.save(key.as_str(), &Progress { checkpoint: 2 })
+    else {
+        panic!("the second receipt must remain unconfirmed");
+    };
+    assert!(matches!(
+        store.save(key.as_str(), &Progress { checkpoint: 3 }),
+        Err(SaveError::Indeterminate { operation_id: pending }) if pending == operation_id
+    ));
+    assert_eq!(backend.commits.load(Relaxed), 2);
+    assert_eq!(store.load::<Progress>(key.as_str()).unwrap().checkpoint, 2);
+    backend.deny_confirmation.store(false, Relaxed);
+    let next = store
+        .save(key.as_str(), &Progress { checkpoint: 3 })
+        .unwrap();
+    let recovered = block_on(store.inspect_operation_async(&key, operation_id))
+        .unwrap()
+        .unwrap();
+    assert_eq!(backend.commits.load(Relaxed), 3);
+    assert_eq!(recovered.revision.revision, first.revision.revision + 1);
+    assert_eq!(next.revision.revision, recovered.revision.revision + 1);
+    assert_eq!(store.load::<Progress>(key.as_str()).unwrap().checkpoint, 3);
+}
+
 #[test]
 fn golden_nsav_v1() {
     let unsupported = b"NSAV\x02\0\x01\0\0\0\0\0\x02\0\0\0\xfe\xf8\xf2\x92\xba\xcd\x3d\xfa\xe3\xe8\x18\x1c\x42\x85\x1f\xb5\x7d\x9c\xdb\x72\x67\xde\x83\x13\xff\x0c\x1e\x73\x64\xf0\xb5\xd8\x06\x65\xe7\xf0\x53\x7f\x1f\xa3\x51\x4c\x7e\x04\xe6\x4a\xf8\x70\x87\x02";

@@ -1,5 +1,8 @@
 //! Point and pointer picking through 2D and 3D scene views.
 
+#[cfg(any(feature = "2d", feature = "3d"))]
+mod focus;
+
 #[cfg(feature = "2d")]
 pub mod picking2d;
 #[cfg(feature = "3d")]

@@ -278,19 +278,7 @@ fn advance_brains(
     mut cuts: CameraCutReader,
     time: Res<VirtualTime>,
 ) {
-    cuts.for_each(|cut| {
-        for (_, _, _, mut brain, _) in &mut brains {
-            if let Some((entity, ..)) = shots
-                .iter()
-                .filter(|&item @ (entity, _, _, _, name, member)| {
-                    eligible(item, brain.channel) && cut.matches(entity, name, member)
-                })
-                .min_by_key(|(entity, ..)| entity.to_bits())
-            {
-                brain.blend_state_mut().queue_cut(entity, cut.duration());
-            }
-        }
-    });
+    queue_timeline_cuts::<false>(&mut brains, &shots, &mut cuts);
     for (camera, global, visibility, mut brain, mut timing) in &mut brains {
         if camera.enabled && visibility.get() {
             let fallback = CameraShot3d::new(global.affine(), camera.projection);
@@ -303,6 +291,34 @@ fn advance_brains(
             );
         }
     }
+}
+
+pub(super) fn queue_fixed_timeline_cuts(
+    mut brains: BrainCameras,
+    shots: VirtualCameras3d,
+    mut cuts: CameraCutReader,
+) {
+    queue_timeline_cuts::<true>(&mut brains, &shots, &mut cuts);
+}
+
+fn queue_timeline_cuts<const FIXED: bool>(
+    brains: &mut BrainCameras,
+    shots: &VirtualCameras3d,
+    cuts: &mut CameraCutReader,
+) {
+    cuts.for_each::<FIXED>(|cut| {
+        for (_, _, _, mut brain, _) in &mut *brains {
+            if let Some((entity, ..)) = shots
+                .iter()
+                .filter(|&item @ (entity, _, _, _, name, member)| {
+                    eligible(item, brain.channel) && cut.matches(entity, name, member)
+                })
+                .min_by_key(|(entity, ..)| entity.to_bits())
+            {
+                brain.blend_state_mut().queue_cut(entity, cut.duration());
+            }
+        }
+    });
 }
 
 pub(super) fn resample_active_brains(mut brains: BrainCameras, shots: VirtualCameras3d) {

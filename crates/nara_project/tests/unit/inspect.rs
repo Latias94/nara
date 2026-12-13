@@ -17,8 +17,14 @@ fn shot_uuid_and_configured_scene_skip_source_scan() {
     let absent_project = fixture.path().join("no-source-tree");
     let mut diagnostics = Vec::new();
     for selector in [None, Some(SCENE)] {
-        let scene =
-            resolve_shot_scene(&absent_project, &manifest(), selector, &mut diagnostics).unwrap();
+        let scene = resolve_shot_scene(
+            &absent_project,
+            &manifest(),
+            selector,
+            true,
+            &mut diagnostics,
+        )
+        .unwrap();
         assert_eq!(scene.to_string(), SCENE);
     }
     assert!(diagnostics.is_empty());
@@ -35,8 +41,14 @@ fn shot_path_selection_keeps_only_its_asset_diagnostics() {
     let manifest = manifest();
 
     let mut diagnostics = Vec::new();
-    let error =
-        resolve_shot_scene(root, &manifest, Some("scene.scene.ron"), &mut diagnostics).unwrap_err();
+    let error = resolve_shot_scene(
+        root,
+        &manifest,
+        Some("scene.scene.ron"),
+        false,
+        &mut diagnostics,
+    )
+    .unwrap_err();
     let [unresolved, missing] = error.diagnostics() else {
         panic!("unexpected diagnostics: {:?}", error.diagnostics());
     };
@@ -54,6 +66,7 @@ fn shot_path_selection_keeps_only_its_asset_diagnostics() {
         root,
         &manifest,
         Some("assets/scene.scene.ron"),
+        false,
         &mut diagnostics,
     )
     .unwrap();
@@ -61,4 +74,238 @@ fn shot_path_selection_keeps_only_its_asset_diagnostics() {
     assert!(diagnostics.is_empty());
     assert!(!assets.join("unrelated.bin.meta").exists());
     assert!(!root.join(".nara").exists());
+}
+
+fn scene_project(selector: &str) -> tempfile::TempDir {
+    let project = tempfile::tempdir().unwrap();
+    let root = project.path();
+    fs::create_dir_all(root.join("assets/assets")).unwrap();
+    fs::create_dir(root.join("src")).unwrap();
+    fs::write(root.join("src/main.rs"), "fn main() {}\n").unwrap();
+    fs::write(
+        root.join("Cargo.toml"),
+        "[package]\nname = 'scene-fixture'\nversion = '0.1.0'\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("nara.toml"),
+        format!(
+            "[project]\nname = 'Fixture'\nversion = '1.0.0'\n[delivery]\nscenes = ['{selector}']\n"
+        ),
+    )
+    .unwrap();
+    project
+}
+
+fn write_scene(path: &Path, asset: AssetId, scene: &nara_scene::authoring::SceneDocument) {
+    scene.write(path).unwrap();
+    fs::write(
+        path.with_extension("ron.meta"),
+        format!(r#"AssetMeta(id: "{asset}", importer: "nara.scene", settings: ())"#),
+    )
+    .unwrap();
+}
+
+#[test]
+fn baked_delivery_entry_resolves_to_authored_preview_snapshot_and_verification() {
+    use crate::{
+        play::ProjectTrust,
+        workflow::verify::{VerifyOptions, verify_project},
+    };
+    use nara_asset::cooked::NpakArchive;
+    use nara_cook::{
+        delivery::{cook_capture_archive, cook_project, open_project_archive},
+        preview::{mount_project_entry_scene, mount_scene_snapshot, project_scene_schemas},
+        source::{SceneProvenance, baked_scene_id},
+    };
+    use nara_reflect::ComponentSchemaCatalog;
+    use nara_scene::{
+        authoring::{SceneDocument, SceneEntity},
+        cook::cook_scene,
+    };
+
+    let fixture = scene_project("baked.nscn");
+    let root = fixture.path();
+    let authored = SCENE.parse().unwrap();
+    let baked = baked_scene_id(authored).unwrap();
+    let document = "f2ccaa32-1010-7000-8000-000000000002".parse().unwrap();
+    let entity = "f2ccaa32-1010-7000-8000-000000000003".parse().unwrap();
+    let mut scene = SceneDocument::new(document);
+    scene.entities.push(SceneEntity::new(entity, "Baked"));
+    let project_schemas = ComponentSchemaCatalog::default();
+    let catalog = project_scene_schemas(&project_schemas).unwrap();
+    let encode = |scene: &SceneDocument| {
+        cook_scene(scene, &catalog, |_| -> Result<_, std::io::Error> {
+            panic!("fixture has no prefabs")
+        })
+        .unwrap()
+        .bytes
+    };
+    let baked_bytes = encode(&scene);
+    fs::write(root.join("assets/baked.nscn"), &baked_bytes).unwrap();
+    fs::write(
+        root.join("assets/baked.nscn.meta"),
+        format!(r#"AssetMeta(id: "{baked}", importer: "nara.baked-scene", settings: (authored_scene: "{authored}"))"#),
+    )
+    .unwrap();
+    scene.entities[0].name = "Authored".into();
+    write_scene(&root.join("assets/level.scene.ron"), authored, &scene);
+    let authored_bytes = encode(&scene);
+    assert_ne!(authored_bytes, baked_bytes);
+
+    let index = Inspection::open(root).unwrap();
+    let selected = index.resolve_scene("baked.nscn").unwrap();
+    assert_eq!(selected.delivery_product, AssetProductRef::primary(baked));
+    assert_eq!(selected.authored_asset, authored);
+    assert_eq!(selected.provenance, SceneProvenance::Baked);
+    let (preview, entry) = mount_project_entry_scene(root, &project_schemas).unwrap();
+    assert_eq!(entry, authored);
+    assert_eq!(
+        preview
+            .backend()
+            .read_asset(entry, Some(NpakEntryKind::Scene))
+            .unwrap(),
+        authored_bytes
+    );
+    scene.entities[0].name = "Snapshot".into();
+    let snapshot = root.join("edits.scene.ron");
+    scene.write(&snapshot).unwrap();
+    let (preview, entry) = mount_scene_snapshot(root, &snapshot, &project_schemas).unwrap();
+    assert_eq!(entry, authored);
+    assert_eq!(
+        preview
+            .backend()
+            .read_asset(entry, Some(NpakEntryKind::Scene))
+            .unwrap(),
+        encode(&scene)
+    );
+
+    cook_project(root, ProjectTrust::Untrusted, || false, |_| {}).unwrap();
+    let archive = NpakArchive::from_file(open_project_archive(root).unwrap()).unwrap();
+    assert_eq!(archive.read(baked).unwrap(), baked_bytes);
+    let verify = verify_project(root, &VerifyOptions::default(), || false, |_| {}, |_| {});
+    assert!(verify.ok, "{:?}", verify.diagnostics);
+    let [verified] = verify.static_scenes.as_deref().unwrap() else {
+        panic!("expected one scene")
+    };
+    assert_eq!(
+        (verified.asset_id, verified.document_id),
+        (Some(authored), Some(document))
+    );
+    assert_eq!(
+        inspect_scene(root, "baked.nscn").unwrap().entities[0].name,
+        "Authored"
+    );
+
+    let manifest = read_manifest_config(root).unwrap();
+    let shot = resolve_shot_scene(root, &manifest, None, false, &mut Vec::new()).unwrap();
+    assert_eq!(shot, baked);
+    let archive = cook_capture_archive(
+        root,
+        manifest,
+        shot,
+        ProjectTrust::Untrusted,
+        || false,
+        |_| {},
+    )
+    .unwrap();
+    assert_eq!(
+        NpakArchive::open(&archive).unwrap().read(shot).unwrap(),
+        baked_bytes
+    );
+
+    use crate::workflow::{
+        shot::{ArchiveSelection, ShotOptions, capture_project},
+        verify::VerifySuite,
+    };
+    let perf = VerifyOptions {
+        suite: VerifySuite::Perf,
+        ..Default::default()
+    };
+    assert!(
+        verify_project(root, &perf, || false, |_| {}, |_| {})
+            .perf
+            .unwrap()
+            .cooked_products
+            .is_some()
+    );
+    fs::write(root.join(".nara/cook-pending"), b"interrupted").unwrap();
+    let verify = verify_project(root, &perf, || false, |_| {}, |_| {});
+    assert!(
+        verify
+            .diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.code == "nara.verify.archive_read")
+    );
+    assert!(verify.perf.unwrap().cooked_products.is_none());
+    let args = ShotOptions {
+        scene: None,
+        out: root.join("shot.png"),
+        archive: ArchiveSelection::Existing,
+        helper: None,
+        settings: Default::default(),
+        timeout: std::time::Duration::from_secs(1),
+    };
+    let report = capture_project(root, &args, || false, |_| {}, |_| {});
+    assert!(!report.ok);
+    assert_eq!(report.diagnostics[0].code, "nara.shot.invalid_archive");
+    assert!(report.diagnostics[0].message.contains("interrupted Cook"));
+}
+
+#[test]
+fn project_and_asset_root_paths_conflict_in_cook_inspect_shot_and_bake() {
+    use nara_bake_lighting::{BakeLightingOptions, bake_project_lighting};
+    use nara_cook::project::{ProjectCheckError, read_project_manifest};
+    use nara_scene::authoring::SceneDocument;
+
+    let selector = "assets/level.scene.ron";
+    let fixture = scene_project(selector);
+    let root = fixture.path();
+    for (path, id) in [
+        (selector, SCENE),
+        (
+            "assets/assets/level.scene.ron",
+            "f2ccaa32-1010-7000-8000-000000000002",
+        ),
+    ] {
+        write_scene(
+            &root.join(path),
+            id.parse().unwrap(),
+            &SceneDocument::new(id.parse().unwrap()),
+        );
+    }
+    assert!(matches!(
+        read_project_manifest(root),
+        Err(ProjectCheckError::AmbiguousDeliveryPath { .. })
+    ));
+    let manifest = read_manifest_config(root).unwrap();
+    let errors = [
+        inspect_scene(root, selector).unwrap_err(),
+        verify_static_spatial(root, Some(selector)).unwrap_err(),
+        resolve_shot_scene(root, &manifest, None, false, &mut Vec::new()).unwrap_err(),
+    ];
+    let bake = bake_project_lighting(
+        root,
+        &BakeLightingOptions {
+            dry_run: true,
+            ..Default::default()
+        },
+        || false,
+    );
+    assert!(!bake.ok);
+    for diagnostics in errors
+        .iter()
+        .map(InspectError::diagnostics)
+        .chain([bake.diagnostics.as_slice()])
+    {
+        assert_eq!(diagnostics[0].code, "nara.manifest.ambiguous_delivery_path");
+        assert!(
+            diagnostics[0]
+                .message
+                .contains("assets/assets/level.scene.ron")
+        );
+    }
+    let valid = inspect_scene(root, SCENE).unwrap();
+    assert_eq!(valid.asset_id.to_string(), SCENE);
+    assert_eq!(valid.path, selector);
 }

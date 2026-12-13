@@ -2,12 +2,58 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
+    io::{self, Read},
     num::NonZeroU32,
 };
 
 use nara_core::{AssetId, source::AssetSourcePath, vfs::VfsPath};
 use nara_reflect::{ComponentSchema, ComponentValueShape, validate_bitmask_registry_name};
 use serde::{Deserialize, Deserializer, de::Error as _};
+
+pub const MANIFEST_BYTE_LIMIT: u64 = 256 * 1024;
+
+#[derive(Debug, thiserror::Error)]
+pub enum ManifestReadError {
+    #[error(transparent)]
+    Read(#[from] io::Error),
+    #[error("{source}")]
+    Parse {
+        line_column: Option<(usize, usize)>,
+        #[source]
+        source: Box<toml::de::Error>,
+    },
+}
+
+/// Reads bounded project configuration and locates TOML errors in the original text.
+pub fn read_toml<T: serde::de::DeserializeOwned>(
+    reader: impl Read,
+) -> Result<T, ManifestReadError> {
+    let mut bytes = Vec::new();
+    reader
+        .take(MANIFEST_BYTE_LIMIT + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MANIFEST_BYTE_LIMIT {
+        return Err(io::Error::new(
+            io::ErrorKind::FileTooLarge,
+            format!("manifest exceeds {MANIFEST_BYTE_LIMIT} bytes"),
+        )
+        .into());
+    }
+    let text = std::str::from_utf8(&bytes)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+    toml::from_str(text).map_err(|source: toml::de::Error| {
+        let line_column = source.span().and_then(|span| {
+            let prefix = text.get(..span.start)?;
+            let line = prefix.bytes().filter(|&byte| byte == b'\n').count() + 1;
+            let column = prefix.rsplit('\n').next()?.chars().count() + 1;
+            Some((line, column))
+        });
+        ManifestReadError::Parse {
+            line_column,
+            source: Box::new(source),
+        }
+    })
+}
 
 impl BudgetLimits {
     /// Applies values supplied by a more specific configuration.
@@ -215,6 +261,15 @@ pub struct ProjectPaths {
     pub ignore: Vec<String>,
 }
 
+#[cfg(all(feature = "asset-scan", any(unix, windows)))]
+impl From<&ProjectPaths> for nara_asset::AssetScanOptions {
+    fn from(paths: &ProjectPaths) -> Self {
+        Self {
+            ignore_patterns: paths.ignore.clone(),
+        }
+    }
+}
+
 impl Default for ProjectPaths {
     fn default() -> Self {
         Self {
@@ -364,14 +419,21 @@ impl std::fmt::Display for DeliveryAsset {
     }
 }
 
-impl<'de> Deserialize<'de> for DeliveryAsset {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let value = String::deserialize(deserializer)?;
+impl std::str::FromStr for DeliveryAsset {
+    type Err = nara_core::source::AssetPathError;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
         if let Ok(id) = value.parse() {
             return Ok(Self::Id(id));
         }
-        AssetSourcePath::new(value)
-            .map(Self::Path)
+        AssetSourcePath::new(value).map(Self::Path)
+    }
+}
+
+impl<'de> Deserialize<'de> for DeliveryAsset {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        String::deserialize(deserializer)?
+            .parse()
             .map_err(D::Error::custom)
     }
 }

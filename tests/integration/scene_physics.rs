@@ -1,17 +1,28 @@
-#[cfg(feature = "runtime-2d")]
+#[cfg(all(
+    feature = "scene-cooked",
+    feature = "physics-2d",
+    feature = "runtime-2d"
+))]
 use std::sync::{
     Arc,
     atomic::{AtomicUsize, Ordering},
 };
-#[cfg(any(feature = "runtime-2d", feature = "scene-cook"))]
-use std::time::{Duration, Instant};
-
-#[cfg(any(feature = "runtime-2d", feature = "scene-cook"))]
-use nara::{
-    asset::source::{MemoryAssetSource, asset_id_path},
-    prelude::*,
+#[cfg(all(
+    feature = "scene-cooked",
+    feature = "physics-2d",
+    any(feature = "runtime-2d", feature = "scene-cook")
+))]
+use {
+    nara::asset::source::{MemoryAssetSource, asset_id_path},
+    std::time::{Duration, Instant},
 };
-#[cfg(feature = "runtime-2d")]
+
+use nara::prelude::*;
+#[cfg(all(
+    feature = "scene-cooked",
+    feature = "physics-2d",
+    feature = "runtime-2d"
+))]
 use nara::{
     asset::{
         AssetError, AssetLoadError, AssetStates, LoadState, NpakEntryKind, RuntimeAssetBackend,
@@ -20,7 +31,7 @@ use nara::{
     physics2d::{CompoundCollider2d, TilemapColliders2d},
     render2d::tilemap::TileChunkCoord,
 };
-#[cfg(all(feature = "runtime-2d", feature = "scene-cook"))]
+#[cfg(all(feature = "runtime-2d", feature = "scene-cook", feature = "physics-2d"))]
 use nara::{
     reflect::ComponentSchemaCatalog,
     scene::{
@@ -31,16 +42,51 @@ use nara::{
 
 #[cfg(all(
     feature = "scene-cook",
+    feature = "physics-2d",
     feature = "presentation-2d",
     feature = "render-wgpu",
-    not(target_family = "wasm"),
 ))]
 mod gpu;
 
-#[cfg(not(feature = "runtime-2d"))]
+#[cfg(all(
+    feature = "scene-cooked",
+    feature = "physics-2d",
+    not(feature = "runtime-2d")
+))]
 mod headless;
 
-#[cfg(all(feature = "runtime-2d", feature = "scene-cook"))]
+#[test]
+fn fixed_batch_polls_services_once_before_the_first_tick() {
+    #[derive(Default, Resource)]
+    struct Trace(Vec<&'static str>);
+
+    let mut app = App::new();
+    app.init_resource::<Trace>()
+        .unwrap()
+        .add_systems(CoreStage::TaskUpdate, |mut trace: ResMut<Trace>| {
+            trace.0.push("services")
+        })
+        .unwrap()
+        .add_systems(CoreStage::FixedUpdate, |mut trace: ResMut<Trace>| {
+            trace.0.push("tick")
+        })
+        .unwrap();
+    let step = FixedTime::DEFAULT_TIMESTEP;
+    let count = std::num::NonZeroU32::new(3).unwrap();
+    assert_eq!(
+        app.step_fixed_batch(step, count)
+            .unwrap()
+            .status
+            .fixed_steps,
+        3
+    );
+    assert_eq!(
+        app.world().resource::<Trace>().0,
+        ["services", "tick", "tick", "tick"]
+    );
+}
+
+#[cfg(all(feature = "runtime-2d", feature = "scene-cook", feature = "physics-2d"))]
 #[test]
 fn cooked_tiles_rebuild_only_dirty_render_chunks_and_generate_merged_colliders() {
     let scene_id = "0193f100-2222-7000-8000-000000000031".parse().unwrap();
@@ -184,12 +230,26 @@ fn cooked_tiles_rebuild_only_dirty_render_chunks_and_generate_merged_colliders()
     );
 }
 
-#[cfg(feature = "runtime-2d")]
+#[cfg(all(
+    feature = "scene-cooked",
+    feature = "physics-2d",
+    feature = "runtime-2d"
+))]
 #[test]
 fn tilemap_recovers_an_evicted_image_and_tileset_on_the_same_mount() {
+    use std::sync::{Mutex, mpsc};
+
+    struct ReadBarrier {
+        entered: mpsc::Sender<()>,
+        resume: mpsc::Receiver<()>,
+    }
+
     struct RequestCounter {
         source: RuntimeAssetSource,
+        tileset_id: AssetId,
         tileset_requests: Arc<AtomicUsize>,
+        tileset_reads: Arc<AtomicUsize>,
+        barrier: Arc<Mutex<Option<ReadBarrier>>>,
     }
 
     impl RuntimeAssetBackend for RequestCounter {
@@ -202,6 +262,16 @@ fn tilemap_recovers_an_evicted_image_and_tileset_on_the_same_mount() {
             id: AssetId,
             expected: Option<NpakEntryKind>,
         ) -> Result<Vec<u8>, AssetLoadError> {
+            let barrier = if id == self.tileset_id {
+                self.tileset_reads.fetch_add(1, Ordering::Relaxed);
+                self.barrier.lock().unwrap().take()
+            } else {
+                None
+            };
+            if let Some(ReadBarrier { entered, resume }) = barrier {
+                entered.send(()).unwrap();
+                resume.recv_timeout(Duration::from_secs(15)).unwrap();
+            }
             self.source.backend().read_asset(id, expected)
         }
 
@@ -239,11 +309,16 @@ fn tilemap_recovers_an_evicted_image_and_tileset_on_the_same_mount() {
         .unwrap();
     let source = RuntimeAssetSource::from_memory(RuntimeAssetMode::Cooked, files);
     let tileset_requests = Arc::new(AtomicUsize::new(0));
+    let tileset_reads = Arc::new(AtomicUsize::new(0));
+    let barrier = Arc::new(Mutex::new(None));
     let mut app = App::new();
     app.add_plugins(DefaultPlugins::headless()).unwrap();
     app.set_asset_source(RuntimeAssetSource::new(RequestCounter {
         source,
+        tileset_id,
         tileset_requests: tileset_requests.clone(),
+        tileset_reads: tileset_reads.clone(),
+        barrier: barrier.clone(),
     }))
     .unwrap();
     let world = app.world_mut().unwrap();
@@ -316,12 +391,31 @@ fn tilemap_recovers_an_evicted_image_and_tileset_on_the_same_mount() {
         &LoadState::Loaded
     );
     world.get_mut::<TilemapSource>(entity).unwrap().cells.0 = vec![1, 0];
+    let mount = world.resource::<AssetServer>().runtime_source_generation();
     let before = tileset_requests.load(Ordering::Relaxed);
+    let reads_before = tileset_reads.load(Ordering::Relaxed);
+    let (entered, waiting) = mpsc::channel();
+    let (release, resume) = mpsc::channel();
+    *barrier.lock().unwrap() = Some(ReadBarrier { entered, resume });
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        app.step_fixed(FixedTime::DEFAULT_TIMESTEP).unwrap();
+        match waiting.recv_timeout(Duration::from_millis(5)) {
+            Ok(()) => break,
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                assert!(Instant::now() < deadline, "tileset read did not begin");
+            }
+            Err(error) => panic!("tileset read barrier disconnected: {error}"),
+        }
+    }
     for _ in 0..3 {
         app.step_fixed(FixedTime::DEFAULT_TIMESTEP).unwrap();
+        assert_eq!(tileset_requests.load(Ordering::Relaxed), before + 1);
+        assert_eq!(tileset_reads.load(Ordering::Relaxed), reads_before + 1);
+        assert!(has_cell(&app, second));
+        assert!(!has_cell(&app, first));
     }
-    assert_eq!(tileset_requests.load(Ordering::Relaxed), before + 1);
-    assert!(has_cell(&app, second));
+    release.send(()).unwrap();
     drive_until_cell(&mut app, first);
     assert!(
         app.world()
@@ -329,12 +423,20 @@ fn tilemap_recovers_an_evicted_image_and_tileset_on_the_same_mount() {
             .get(tileset)
             .is_some()
     );
+    assert_eq!(
+        app.world()
+            .resource::<AssetServer>()
+            .runtime_source_generation(),
+        mount
+    );
+    assert_eq!(tileset_requests.load(Ordering::Relaxed), before + 1);
+    assert_eq!(tileset_reads.load(Ordering::Relaxed), reads_before + 1);
     let map = app.world().get::<Tilemap>(entity).unwrap();
     assert!(map.get_cell(second).is_none());
     assert_eq!(map.sort_key, 42);
 }
 
-#[cfg(feature = "scene-cook")]
+#[cfg(all(feature = "scene-cook", feature = "physics-2d"))]
 #[test]
 fn switching_scenes_retires_dynamic_bodies_and_keeps_new_roots_physical() {
     let first: AssetId = "0193f100-2222-7000-8000-000000000031".parse().unwrap();
@@ -400,7 +502,7 @@ fn switching_scenes_retires_dynamic_bodies_and_keeps_new_roots_physical() {
     assert_eq!(app.world().resource::<Assets<SceneAsset>>().len(), 2);
 }
 
-#[cfg(feature = "scene-cook")]
+#[cfg(all(feature = "scene-cook", feature = "physics-2d"))]
 fn add_body(app: &mut App, instance: SceneInstanceId) -> Entity {
     let world = app.world_mut().unwrap();
     let body = *world
@@ -418,7 +520,7 @@ fn add_body(app: &mut App, instance: SceneInstanceId) -> Entity {
     body
 }
 
-#[cfg(feature = "scene-cook")]
+#[cfg(all(feature = "scene-cook", feature = "physics-2d"))]
 fn assert_physics(app: &App, body: Entity) {
     let world = app.world();
     let physics = world.resource::<PhysicsWorld2d>();

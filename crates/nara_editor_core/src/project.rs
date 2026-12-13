@@ -8,14 +8,15 @@ use std::{
 
 use nara_asset::{
     AssetDatabaseError, AssetMeta, AssetMetaError, AssetRecord, AssetScanError, AssetScanMode,
-    AssetSourceKind, AssetSourcePath, MODEL_IMPORTER, ProjectAssetDatabase, RAW_IMPORTER,
-    model::is_model_extension,
+    AssetSourceKind, AssetSourcePath, IMAGE_IMPORTER, MODEL_IMPORTER, PREFAB_IMPORTER,
+    ProjectAssetDatabase, RAW_IMPORTER, SCENE_IMPORTER, SuffixClassification,
+    classify_authoring_filename, model::is_model_extension, source::SourceDirectory,
 };
 use nara_core::{
     AssetId, DocumentId, UuidIdError,
     vfs::{DirAssetSource, VfsPath, write_atomic},
 };
-use nara_manifest::{ProjectManifest, is_valid_plugin_id};
+use nara_manifest::{ManifestReadError, ProjectManifest, is_valid_plugin_id};
 use nara_reflect::{ComponentSchema, ComponentSchemaCatalog};
 use nara_scene::authoring::{
     SceneAssetRecord, SceneDocument, SceneDocumentError,
@@ -43,7 +44,9 @@ pub enum ProjectError {
     #[error(transparent)]
     Io(#[from] io::Error),
     #[error("invalid nara.toml: {0}")]
-    Manifest(String),
+    Manifest(#[from] ManifestReadError),
+    #[error("invalid project schema labels: {0}")]
+    BitmaskLabels(#[from] nara_manifest::BitmaskLabelError),
     #[error("invalid .nara.ron: {0}")]
     Settings(#[from] ron::error::SpannedError),
     #[error("could not serialize .nara.ron: {0}")]
@@ -148,8 +151,9 @@ struct Settings {
 impl EditorProject {
     pub fn open(directory: impl AsRef<Path>) -> Result<Self, ProjectError> {
         let directory = fs::canonicalize(directory)?;
-        let manifest = ProjectManifest::parse_toml(&read_small(&directory.join("nara.toml"))?)
-            .map_err(|error| ProjectError::Manifest(error.to_string()))?;
+        let manifest: ProjectManifest = nara_manifest::read_toml(
+            SourceDirectory::open_root(&directory)?.open_file("nara.toml")?,
+        )?;
         let asset_prefix = AssetSourcePath::new(manifest.paths.assets.as_str())
             .map_err(|_| ProjectError::AssetDirectory(manifest.paths.assets.clone()))?;
         let assets = directory.join(&manifest.paths.assets);
@@ -166,10 +170,11 @@ impl EditorProject {
         {
             return Err(ProjectError::NotScene(path.clone()));
         }
-        let database = ProjectAssetDatabase::scan(
+        let database = ProjectAssetDatabase::scan_with_options(
             &directory,
             std::slice::from_ref(&asset_prefix),
             AssetScanMode::Discover,
+            &(&manifest.paths).into(),
         )?;
         let mut project = Self {
             directory,
@@ -353,10 +358,11 @@ impl EditorProject {
     }
 
     fn scan(&self, mode: AssetScanMode) -> Result<ProjectAssetDatabase, ProjectError> {
-        Ok(ProjectAssetDatabase::scan(
+        Ok(ProjectAssetDatabase::scan_with_options(
             &self.directory,
             std::slice::from_ref(&self.asset_prefix),
             mode,
+            &(&self.manifest.paths).into(),
         )?)
     }
 
@@ -477,7 +483,7 @@ impl EditorProject {
         let source = self.asset_source()?;
         let (relative, path, meta) = match document_at(source.root(), &previous, asset, kind) {
             Some((path, meta)) => (previous.clone(), path, meta),
-            None => find_moved_document(source.root(), asset, kind)?,
+            None => self.find_moved_document(source.root(), asset, kind)?,
         };
         if SceneDocument::read(&path)?.id != document {
             return Err(ProjectError::DocumentChanged(document));
@@ -491,6 +497,33 @@ impl EditorProject {
             self.install_database(database)?;
         }
         Ok(path)
+    }
+
+    fn find_moved_document(
+        &self,
+        asset_root: &Path,
+        id: AssetId,
+        kind: AssetKind,
+    ) -> Result<(VfsPath, PathBuf, AssetMeta), ProjectError> {
+        let source = DirAssetSource::new(&self.directory)?;
+        let scan = ProjectAssetDatabase::scan_read_only_with_options(
+            &source,
+            std::slice::from_ref(&self.asset_prefix),
+            &(&self.manifest.paths).into(),
+        )?;
+        if scan.errors.iter().any(|error| matches!(error,
+            AssetScanError::Database(AssetDatabaseError::DuplicateStableId { stable_id, .. }) if *stable_id == id
+        )) {
+            return Err(ProjectError::AmbiguousDocument(id));
+        }
+        let relative = scan
+            .database
+            .record_for_stable_id(id)
+            .and_then(|record| self.relative_asset_path(record.path()))
+            .ok_or(ProjectError::MissingDocument(id))?;
+        let (path, meta) = document_at(asset_root, &relative, id, kind)
+            .ok_or(ProjectError::MissingDocument(id))?;
+        Ok((relative, path, meta))
     }
 
     /// Writes a new scene and its stable asset ID without discovering other sources.
@@ -630,7 +663,7 @@ impl EditorProject {
     fn validate_bitmask_labels(&self, schemas: &[ComponentSchema]) -> Result<(), ProjectError> {
         self.manifest
             .validate_bitmasks(schemas)
-            .map_err(|error| ProjectError::Manifest(error.to_string()))
+            .map_err(ProjectError::from)
     }
 
     fn load_prefabs_using(
@@ -907,43 +940,6 @@ fn is_exact_file(path: &Path) -> bool {
         && path.canonicalize().is_ok_and(|resolved| resolved == path)
 }
 
-fn find_moved_document(
-    root: &Path,
-    id: AssetId,
-    kind: AssetKind,
-) -> Result<(VfsPath, PathBuf, AssetMeta), ProjectError> {
-    let mut directories = vec![(String::new(), root.to_path_buf())];
-    let mut found = None;
-    while let Some((prefix, directory)) = directories.pop() {
-        for entry in fs::read_dir(directory)? {
-            let entry = entry?;
-            let name = entry.file_name();
-            let Some(name) = name.to_str().filter(|name| !name.starts_with('.')) else {
-                continue;
-            };
-            let file_type = entry.file_type()?;
-            if file_type.is_dir()
-                && entry
-                    .path()
-                    .canonicalize()
-                    .is_ok_and(|resolved| resolved == entry.path())
-            {
-                directories.push((format!("{prefix}{name}/"), entry.path()));
-            } else if file_type.is_file()
-                && let Some(base) = name.strip_suffix(".meta")
-                && let Ok(path) = VfsPath::new(format!("{prefix}{base}"))
-                && let Some((native, meta)) = document_at(root, &path, id, kind)
-            {
-                if found.is_some() {
-                    return Err(ProjectError::AmbiguousDocument(id));
-                }
-                found = Some((path, native, meta));
-            }
-        }
-    }
-    found.ok_or(ProjectError::MissingDocument(id))
-}
-
 fn prefab_references(document: &SceneDocument) -> impl Iterator<Item = AssetId> + '_ {
     document
         .entities
@@ -982,15 +978,20 @@ pub enum AssetKind {
 
 impl AssetKind {
     pub fn of(path: &VfsPath) -> Self {
-        let name = path.as_str().to_ascii_lowercase();
-        if name.ends_with(".scene.ron") {
-            Self::Scene
-        } else if name.ends_with(".prefab.ron") {
-            Self::Prefab
-        } else if name.ends_with(".png") {
-            Self::Image
-        } else {
-            Self::File
+        match classify_authoring_filename(path.as_str()) {
+            Some(SuffixClassification::Importer {
+                importer: SCENE_IMPORTER,
+                ..
+            }) => Self::Scene,
+            Some(SuffixClassification::Importer {
+                importer: PREFAB_IMPORTER,
+                ..
+            }) => Self::Prefab,
+            Some(SuffixClassification::Importer {
+                importer: IMAGE_IMPORTER,
+                ..
+            }) => Self::Image,
+            _ => Self::File,
         }
     }
 }

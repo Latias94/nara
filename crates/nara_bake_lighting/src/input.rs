@@ -47,6 +47,7 @@ pub(super) struct Products<'a> {
     pub(super) index: &'a Inspection,
     project: PathBuf,
     asset_root: PathBuf,
+    stop: &'a dyn Fn() -> bool,
     archive: Option<NpakArchive>,
     #[cfg(feature = "baozi-importer")]
     bundles: BTreeMap<AssetId, ImportedBundle>,
@@ -57,11 +58,12 @@ pub(super) struct Products<'a> {
 }
 
 impl<'a> Products<'a> {
-    pub(super) fn new(index: &'a Inspection, project: &Path) -> Self {
+    pub(super) fn new(index: &'a Inspection, project: &Path, stop: &'a dyn Fn() -> bool) -> Self {
         Self {
             index,
             project: project.to_path_buf(),
             asset_root: project.join(index.asset_root().as_str()),
+            stop,
             archive: None,
             #[cfg(feature = "baozi-importer")]
             bundles: BTreeMap::new(),
@@ -78,6 +80,9 @@ impl<'a> Products<'a> {
         kind: NpakEntryKind,
         decode: impl FnOnce(&[u8]) -> Result<T, BakeError>,
     ) -> Result<T, BakeError> {
+        if (self.stop)() {
+            return Err(BakeError::Interrupted);
+        }
         #[cfg(feature = "baozi-importer")]
         {
             let id = reference.source_id();
@@ -112,8 +117,18 @@ impl<'a> Products<'a> {
             }
         }
         if self.archive.is_none() {
-            let archive = nara_cook::delivery::verify_bake_archive(&self.project, &self.asset_root)
-                .map_err(BakeError::Archive)?;
+            let archive = nara_cook::delivery::verify_bake_archive_interruptible(
+                &self.project,
+                &self.asset_root,
+                self.stop,
+            )
+            .map_err(|error| {
+                if error.is_interrupted() {
+                    BakeError::Interrupted
+                } else {
+                    BakeError::Archive(error)
+                }
+            })?;
             self.archive = Some(archive);
         }
         let bytes = self

@@ -11,7 +11,11 @@ use nara_pbr_shader::{
     MaterialLayoutTier, PsoAlphaMode, PsoManifest, PsoManifestEntry, PsoPassMask,
 };
 use nara_scene::cooked::{CookedScene, boot};
-use std::sync::{Arc, Mutex};
+use std::{
+    sync::{Arc, Mutex},
+    thread,
+    time::Duration,
+};
 
 use super::*;
 use crate::delivery::assets::Payload;
@@ -425,10 +429,13 @@ fn failed_first_manifest_rename_leaves_no_desktop_archive() {
 
 #[test]
 fn pending_cook_restores_the_manifest_after_interrupted_rollback() {
+    use crate::delivery::open_project_archive;
+
     let project = tempfile::tempdir().unwrap();
     let root = project.path();
     let old = two_scene_pack(b"first scene");
     cook(&old, &scene_ids(), &[], root, &mut || false).unwrap();
+    let original_archive = open_project_archive(root).unwrap();
     let state_path = root.join(".nara");
     let state = SourceDirectory::open_root(&state_path).unwrap();
     let lock = state.lock_file(COOK_LOCK).unwrap();
@@ -436,6 +443,17 @@ fn pending_cook_restores_the_manifest_after_interrupted_rollback() {
     let original = read_generation(&state_path);
     let previous = ROLLBACK_FILES.map(|(name, backup)| backup_file(&state, name, backup).unwrap());
     publish_replacement(&state, previous, true);
+    lock.unlock().unwrap();
+    assert_eq!(
+        open_project_archive(root).unwrap_err().to_string(),
+        "an interrupted Cook needs recovery"
+    );
+    let original_archive = NpakArchive::from_file(original_archive).unwrap();
+    assert_eq!(
+        original_archive.read(key(1).source_id()).unwrap(),
+        b"first scene"
+    );
+    lock.lock().unwrap();
 
     // A previous recovery attempt put the old archive back before it was interrupted.
     let (name, backup) = ROLLBACK_FILES[0];
@@ -450,7 +468,16 @@ fn pending_cook_restores_the_manifest_after_interrupted_rollback() {
         fs::read(state_path.join(ASSET_BUILD_MANIFEST)).unwrap(),
         original[3].as_deref().unwrap()
     );
+    lock.unlock().unwrap();
+    assert_eq!(
+        open_project_archive(root).unwrap_err().to_string(),
+        "an interrupted Cook needs recovery"
+    );
+    lock.lock().unwrap();
     recover(&state).unwrap();
+    lock.unlock().unwrap();
+    let archive = NpakArchive::from_file(open_project_archive(root).unwrap()).unwrap();
+    assert_eq!(archive.read(key(1).source_id()).unwrap(), b"first scene");
     assert_eq!(read_generation(&state_path), original);
     for (_, backup) in ROLLBACK_FILES {
         assert!(!state_path.join(backup).exists());

@@ -1,6 +1,60 @@
 use super::*;
 
 #[test]
+fn simulation_digests_survive_opposite_completion_orders_and_batch_splits() {
+    use std::{
+        num::NonZeroU32,
+        sync::{Mutex, mpsc},
+        thread,
+    };
+
+    let simulate = |order: [u32; 2], batches: [u32; 2]| {
+        let mut app = fixture();
+        let (send, receive) = mpsc::channel();
+        let completions = Mutex::new(receive);
+        app.add_systems(CoreStage::TaskUpdate, move |mut score: ResMut<Score>| {
+            for result in completions.lock().unwrap().try_iter() {
+                score.0 = score.0 * 10 + result;
+            }
+        })
+        .unwrap();
+        app.add_systems(
+            CoreStage::FixedUpdate,
+            (|mut score: ResMut<Score>| score.0 += 1).in_set(FixedUpdateSet::Finalize),
+        )
+        .unwrap();
+        edit(&mut app).start_recording(digest);
+        for (completion, steps) in order.into_iter().zip(batches) {
+            let send = send.clone();
+            thread::spawn(move || send.send(completion).unwrap())
+                .join()
+                .unwrap();
+            app.step_fixed_simulation_batch(
+                FixedTime::DEFAULT_TIMESTEP,
+                NonZeroU32::new(steps).unwrap(),
+            )
+            .unwrap();
+        }
+        let trace = edit(&mut app).finish_recording().unwrap();
+        app.step_fixed(FixedTime::DEFAULT_TIMESTEP).unwrap();
+        assert_eq!(
+            app.world().resource::<Score>().0,
+            401 + order[0] * 10 + order[1]
+        );
+        trace
+            .ticks()
+            .iter()
+            .map(|tick| tick.digest)
+            .collect::<Vec<_>>()
+    };
+
+    let first = simulate([2, 7], [1, 3]);
+    let second = simulate([7, 2], [2, 2]);
+    assert_eq!(first, second);
+    assert!(first.iter().map(|digest| digest[0]).eq(1..=4));
+}
+
+#[test]
 fn app_replay_reproduces_fixed_work_and_boundaries_without_host_frame_deltas() {
     use nara_app::{FixedPreStep, FrameCleanup, RuntimeFrameStatus, VirtualTime};
 

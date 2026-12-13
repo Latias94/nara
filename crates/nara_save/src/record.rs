@@ -207,6 +207,13 @@ impl SaveSlotRecord {
         verified: Option<VerifiedSavePrimary>,
     ) -> Result<SaveCommitReceipt, SaveError> {
         let request = prepared.0;
+        if current
+            .as_ref()
+            .and_then(|record| record.inspect_operation(request.operation_id))
+            .is_some()
+        {
+            return Err(SaveError::OperationAlreadyCommitted(request.operation_id));
+        }
         let previous_revision = current.as_ref().map(Self::revision);
         let empty_revision = SaveRevision {
             incarnation,
@@ -240,13 +247,6 @@ impl SaveSlotRecord {
         } else {
             false
         };
-        if current
-            .as_ref()
-            .and_then(|record| record.inspect_operation(request.operation_id))
-            .is_some()
-        {
-            return Err(SaveError::OperationAlreadyCommitted(request.operation_id));
-        }
         let revision = SaveRevision {
             incarnation: previous_revision.map_or(incarnation, |previous| previous.incarnation),
             revision: previous_revision

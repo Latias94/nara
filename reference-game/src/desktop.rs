@@ -283,7 +283,7 @@ fn open_development_assets(
             &paths.assets,
             importers,
             "development",
-            nara_cook::project::asset_scan_options(&paths),
+            (&paths).into(),
         )?,
     )
 }

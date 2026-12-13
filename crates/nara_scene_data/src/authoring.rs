@@ -198,9 +198,13 @@ impl SceneDocument {
         schemas: &[ComponentSchema],
     ) -> Result<String, SceneDocumentError> {
         let kind = if path.file_name().is_some_and(|name| {
-            name.to_string_lossy()
-                .to_ascii_lowercase()
-                .ends_with(".prefab.ron")
+            matches!(
+                nara_asset::classify_authoring_filename(&name.to_string_lossy()),
+                Some(nara_asset::SuffixClassification::Importer {
+                    importer: nara_asset::PREFAB_IMPORTER,
+                    ..
+                })
+            )
         }) {
             wire::DocumentKind::Prefab
         } else {

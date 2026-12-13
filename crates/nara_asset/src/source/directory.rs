@@ -97,9 +97,11 @@ fn check_name(name: &str) -> io::Result<()> {
     Ok(())
 }
 
+/// A project source path violates the directory's policy on links.
+#[derive(Debug, thiserror::Error)]
+#[error("use a regular file or directory in place of the link")]
+pub struct LinkedSourceEntry;
+
 fn link_error() -> io::Error {
-    io::Error::new(
-        io::ErrorKind::PermissionDenied,
-        "use a regular file or directory in place of the link",
-    )
+    io::Error::new(io::ErrorKind::PermissionDenied, LinkedSourceEntry)
 }

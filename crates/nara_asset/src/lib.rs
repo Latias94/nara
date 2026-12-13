@@ -110,7 +110,8 @@ pub use serde as import_settings_serde;
 pub use server::{AssetError, AssetServer};
 #[cfg(feature = "runtime")]
 pub use source::{
-    GpuStagingLease, RuntimeAssetBackend, RuntimeAssetMode, RuntimeAssetPayload, RuntimeAssetSource,
+    AssetResidency, GpuStagingLease, RuntimeAssetBackend, RuntimeAssetMode, RuntimeAssetPayload,
+    RuntimeAssetSource,
 };
 #[cfg(all(feature = "runtime", feature = "cooked"))]
 pub use source::{

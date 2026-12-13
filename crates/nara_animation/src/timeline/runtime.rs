@@ -287,6 +287,8 @@ pub struct TimelineCameraCutEvent {
     pub timeline: Handle<TimelineAsset>,
     pub camera: Option<Entity>,
     pub marker: CameraCutMarker,
+    /// Fixed cuts are also published as `FixedMessage<Self>` during timeline commit.
+    pub clock: SimClock,
 }
 
 #[derive(Debug, Clone, Copy, Message)]
@@ -895,6 +897,7 @@ impl PendingStep {
                         timeline,
                         camera,
                         marker,
+                        clock: self.controls.clock,
                     },
                 );
             }

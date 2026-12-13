@@ -351,6 +351,7 @@ impl SaveBackend for FileSaveBackend {
                     let receipt = backend
                         .read_record(&path)?
                         .and_then(|record| record.inspect_operation(operation_id));
+                    verify_opened(parent_directory(&path), &directory, true)?;
                     if receipt.is_some_and(|receipt| receipt.durability == SaveDurability::Strict) {
                         #[cfg(unix)]
                         {
@@ -358,10 +359,12 @@ impl SaveBackend for FileSaveBackend {
                             backend
                                 .sync_ancestors(parent)
                                 .and_then(|()| backend.sync_directory(parent, &directory))
-                                .map_err(|_| SaveError::Indeterminate { operation_id })?;
+                                .map_err(|_| SaveError::ReceiptPresentButUnconfirmed {
+                                    operation_id,
+                                })?;
                         }
                         #[cfg(windows)]
-                        return Err(SaveError::Indeterminate { operation_id });
+                        return Err(SaveError::ReceiptPresentButUnconfirmed { operation_id });
                     }
                     drop(directory);
                     Ok(receipt)

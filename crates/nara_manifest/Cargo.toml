@@ -13,6 +13,12 @@ serde.workspace = true
 thiserror.workspace = true
 toml.workspace = true
 
+[target.'cfg(any(unix, windows))'.dependencies]
+nara_asset = { workspace = true, optional = true, features = ["authoring"] }
+
+[features]
+asset-scan = ["dep:nara_asset"]
+
 [dev-dependencies]
 nara_reflect = { workspace = true, features = ["postcard"] }
 serde_json.workspace = true

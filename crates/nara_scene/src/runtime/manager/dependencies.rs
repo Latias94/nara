@@ -8,8 +8,8 @@ use std::{
 use nara_asset::ProjectReloadBatch;
 use nara_asset::{
     AssetDependencyEdge, AssetDependencyKind, AssetError, AssetHandleId, AssetLease,
-    AssetLoadError, AssetProductRef, AssetServer, AssetSlotRevision, AssetStates, LoadState,
-    NpakEntryKind, RuntimeAssetRequest, RuntimeAssetSource, SegmentCancellation,
+    AssetLoadError, AssetProductRef, AssetResidency, AssetServer, AssetSlotRevision, AssetStates,
+    LoadState, NpakEntryKind, RuntimeAssetRequest, RuntimeAssetSource, SegmentCancellation,
     is_runtime_asset_resident, load_product_dependency_sync, runtime_asset_slot_revision,
 };
 use nara_core::AssetId;
@@ -186,8 +186,7 @@ impl SceneDependencies {
             } else {
                 world
                     .resource::<RuntimeAssetSource>()
-                    .backend()
-                    .probe_resident(reference, requirement.expected)?;
+                    .require_resident(reference, requirement.expected)?;
             }
             // A dependency can be visited again if an embedded edge acquires a typed link.
             let edges = batch.dependency_edges(world, reference).to_vec();
@@ -303,7 +302,10 @@ impl SceneDependencies {
                 let source = world
                     .get_resource::<RuntimeAssetSource>()
                     .ok_or(AssetError::MissingRuntimeSource)?;
-                source.is_resident(reference, requirement.expected)
+                matches!(
+                    source.residency(reference, requirement.expected),
+                    AssetResidency::Resident | AssetResidency::Unknown
+                )
             };
             if !resident {
                 return Err(SceneError::DependencyNotResident {
@@ -416,20 +418,23 @@ impl Requirement {
             let source = world
                 .get_resource::<RuntimeAssetSource>()
                 .ok_or(AssetError::MissingRuntimeSource)?;
-            return match (
-                source.backend().probe_resident(reference, self.expected),
-                prefetches,
-            ) {
-                (Err(AssetLoadError::NotResident { reference }), Some(prefetches)) => {
+            return match (source.residency(reference, self.expected), prefetches) {
+                (nara_asset::AssetResidency::Cold(reference), Some(prefetches)) => {
                     if prefetches.advance(world, reference)? {
-                        source.backend().probe_resident(reference, self.expected)?;
+                        source.require_resident(reference, self.expected)?;
                         Ok(true)
                     } else {
                         Ok(false)
                     }
                 }
+                (nara_asset::AssetResidency::Unknown, _) => {
+                    if self.expanded.is_none() {
+                        source.require_resident(reference, self.expected)?;
+                    }
+                    Ok(true)
+                }
                 (result, _) => {
-                    result?;
+                    result.into_result(reference)?;
                     Ok(true)
                 }
             };

@@ -826,6 +826,29 @@ fn live_timeline_cuts_use_named_cameras_bound_entities_and_blend_overrides() {
 }
 
 #[test]
+fn fixed_timeline_cut_survives_batches_without_3d_presentation() {
+    let mut app = app();
+    app.add_plugins((AnimationPlugin, TimelinePlugin)).unwrap();
+    let output = app
+        .world_mut()
+        .unwrap()
+        .spawn((camera(), CameraBrain3d::default()))
+        .id();
+    let preferred = spawn_shot(&mut app, 1, 4.0, 0.0, Projection3d::default());
+    let cut = spawn_shot(&mut app, 0, 10.0, 0.0, Projection3d::default());
+    super::cut_to_self(app.world_mut().unwrap(), cut);
+    advance(&mut app, 0);
+    assert_eq!(brain(&app, output).active(), Some(preferred));
+    super::batch_fixed_camera_cut(&mut app);
+    advance(&mut app, 0);
+    assert_eq!(brain(&app, output).active(), Some(cut));
+    assert_eq!(
+        mapping(&app, output).camera_world_position().unwrap(),
+        Vec3::X * 10.0
+    );
+}
+
+#[test]
 fn pausing_after_a_cut_does_not_reapply_the_consumed_event() {
     use nara_animation::timeline::TimelineCameraCutEvent;
 
@@ -846,6 +869,7 @@ fn pausing_after_a_cut_does_not_reapply_the_consumed_event() {
         entity: cut,
         timeline,
         camera: Some(cut),
+        clock: nara_app::SimClock::Virtual,
         marker: CameraCutMarker {
             time_secs: 0.0,
             camera: TimelineTarget::SelfEntity,

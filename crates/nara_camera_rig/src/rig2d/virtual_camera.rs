@@ -184,12 +184,12 @@ fn priority(&(entity, settings, ..): &Candidate<'_>) -> (std::cmp::Reverse<i32>,
     (std::cmp::Reverse(settings.priority), entity.to_bits())
 }
 
-pub(super) fn queue_timeline_cuts(
+pub(super) fn queue_timeline_cuts<const FIXED: bool>(
     mut brains: Query<&mut CameraBrain2d, With<Camera2d>>,
     shots: VirtualCameras2d,
     mut cuts: CameraCutReader,
 ) {
-    cuts.for_each(|cut| {
+    cuts.for_each::<FIXED>(|cut| {
         for mut brain in &mut brains {
             if let Some((entity, ..)) = shots
                 .iter()

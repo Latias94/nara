@@ -10,8 +10,8 @@ use nara_ecs::World;
 use nara_ecs::{Mut, Resource};
 
 use crate::{
-    Asset, AssetError, AssetHandleId, AssetPath, AssetProductRef, AssetServer, AssetStates, Assets,
-    Handle, LoadState, NpakEntryKind,
+    Asset, AssetError, AssetHandleId, AssetPath, AssetProductRef, AssetResidency, AssetServer,
+    AssetStates, Assets, Handle, LoadState, NpakEntryKind,
 };
 #[cfg(all(feature = "tasks", not(target_arch = "wasm32")))]
 use crate::{AssetVersion, RuntimeAssetSource};
@@ -71,8 +71,8 @@ impl AssetServer {
         state.deferred_product().is_some_and(|reference| {
             self.runtime.source.as_ref().is_some_and(|source| {
                 !matches!(
-                    source.backend().probe_resident(reference, None),
-                    Err(AssetLoadError::NotResident { .. })
+                    source.residency(reference, None),
+                    AssetResidency::Cold(_) | AssetResidency::Unknown
                 )
             })
         })
@@ -97,7 +97,21 @@ impl AssetServer {
         check_kind: bool,
         retry_failed: bool,
     ) -> Result<Handle<T>, AssetError> {
-        let mut retry_failed = retry_failed;
+        match self.product_request_status(reference, assets, states, retry_failed) {
+            Ok(handle) => Ok(handle),
+            Err(retry_failed) => self.enqueue_product(reference, check_kind, retry_failed),
+        }
+    }
+
+    /// Returns the existing handle when it settles this request, or the next attempt's retry flag.
+    pub(crate) fn product_request_status<T: Asset>(
+        &self,
+        reference: AssetProductRef,
+        assets: Option<&Assets<T>>,
+        states: Option<&AssetStates>,
+        explicit_retry: bool,
+    ) -> Result<Handle<T>, bool> {
+        let mut retry_failed = explicit_retry;
         if let Some(handle) = self.get_product_handle(reference) {
             let id = handle.id();
             let state = states.and_then(|states| states.state(id));
@@ -115,7 +129,7 @@ impl AssetServer {
                 Some(LoadState::Loading) => true,
                 Some(LoadState::Failed { .. }) => !retry_failed,
                 Some(state @ LoadState::NotResident { .. }) => {
-                    !self.can_resume_deferred_load(state)
+                    !explicit_retry && !self.can_resume_deferred_load(state)
                 }
                 Some(LoadState::Loaded) => !lost_value,
                 Some(LoadState::Removed) => false,
@@ -125,7 +139,7 @@ impl AssetServer {
                 return Ok(handle);
             }
         }
-        self.enqueue_product(reference, check_kind, retry_failed)
+        Err(retry_failed)
     }
 
     /// Queues an exact, typed link from an already decoded asset. The loader verifies the kind
@@ -169,6 +183,31 @@ impl AssetServer {
         self.validate_product_type::<T>(reference)
     }
 
+    pub(crate) fn validate_pending_link<T: Asset>(
+        &mut self,
+        reference: AssetProductRef,
+        expected: NpakEntryKind,
+    ) -> Result<(), AssetError> {
+        let key = (TypeId::of::<T>(), reference, expected);
+        if let Some(error) = self.runtime.rejected_links.get(&key) {
+            return Err(error.clone());
+        }
+        let result = self.validate_linked_product::<T>(reference, expected);
+        if let Err(
+            error @ (AssetError::WrongRuntimeProductKind { .. }
+            | AssetError::UnknownRuntimeProductKind(_)),
+        ) = &result
+            && self
+                .runtime
+                .source
+                .as_ref()
+                .is_some_and(|source| source.backend().mode() == crate::RuntimeAssetMode::Cooked)
+        {
+            self.runtime.rejected_links.insert(key, error.clone());
+        }
+        result
+    }
+
     fn enqueue_product<T: Asset>(
         &mut self,
         reference: AssetProductRef,
@@ -193,6 +232,14 @@ impl AssetServer {
                 .backend()
                 .validate_product_kind(reference, expected)?;
         }
+        self.enqueue_validated_product(reference, retry_failed)
+    }
+
+    pub(crate) fn enqueue_validated_product<T: Asset>(
+        &mut self,
+        reference: AssetProductRef,
+        retry_failed: bool,
+    ) -> Result<Handle<T>, AssetError> {
         let handle = self.reserve_product(reference)?;
         let retry_failed = retry_failed
             || self
@@ -200,6 +247,11 @@ impl AssetServer {
                 .requests
                 .get(&handle.id())
                 .is_some_and(|request| request.retry_failed);
+        let refresh = self
+            .runtime
+            .requests
+            .get(&handle.id())
+            .is_some_and(|request| request.refresh);
         self.runtime.requests.insert(
             handle.id(),
             Request {
@@ -208,6 +260,7 @@ impl AssetServer {
                 asset_type: TypeId::of::<T>(),
                 requested_at: AssetStates::removal_epoch(),
                 retry_failed,
+                refresh,
             },
         );
         Ok(handle)
@@ -327,13 +380,17 @@ pub(super) fn already_settled(
     request: Request,
     loader: &RegisteredLoader,
 ) -> Result<bool, AssetLoadError> {
+    if request.refresh {
+        return Ok(false);
+    }
     let Some(state) = world.resource::<AssetStates>().state(request.handle) else {
         return Ok(false);
     };
     if let LoadState::NotResident { reference } = state.load_state() {
-        return if world
-            .resource::<AssetServer>()
-            .can_resume_deferred_load(state.load_state())
+        return if request.retry_failed
+            || world
+                .resource::<AssetServer>()
+                .can_resume_deferred_load(state.load_state())
         {
             Ok(false)
         } else {

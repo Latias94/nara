@@ -255,7 +255,7 @@ impl SubmitProposalWire {
                 payload.0.extend_from_slice(&value.to_le_bytes());
             });
         });
-        blake3_hex(&payload.0)
+        blake3::hash(&payload.0).to_hex().to_string()
     }
 }
 
@@ -379,106 +379,6 @@ impl ProposalPayload {
             }
         }
     }
-}
-
-// The unkeyed 32-byte BLAKE3 mode from https://c2sp.org/BLAKE3. Keeping this one-shot
-// implementation private lets the wire digest work with nara_core's existing dependency set.
-fn blake3_hex(input: &[u8]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut hex = String::with_capacity(64);
-    for byte in blake3_subtree(input, 0, ROOT)
-        .into_iter()
-        .flat_map(u32::to_le_bytes)
-    {
-        hex.push(char::from(HEX[usize::from(byte >> 4)]));
-        hex.push(char::from(HEX[usize::from(byte & 15)]));
-    }
-    hex
-}
-
-const BLAKE3_IV: [u32; 8] = [
-    0x6A09E667, 0xBB67AE85, 0x3C6EF372, 0xA54FF53A, 0x510E527F, 0x9B05688C, 0x1F83D9AB, 0x5BE0CD19,
-];
-const ROOT: u32 = 1 << 3;
-
-fn blake3_subtree(input: &[u8], chunk_index: u64, root_flag: u32) -> [u32; 8] {
-    const CHUNK_BYTES: usize = 1024;
-    const BLOCK_BYTES: usize = 64;
-    const CHUNK_START: u32 = 1;
-    const CHUNK_END: u32 = 1 << 1;
-    const PARENT: u32 = 1 << 2;
-
-    let chunks = input.len().div_ceil(CHUNK_BYTES);
-    if chunks > 1 {
-        // A subtree's left branch is the largest complete power-of-two chunk tree it can hold.
-        let left_chunks = 1 << (chunks - 1).ilog2();
-        let (left, right) = input.split_at(left_chunks * CHUNK_BYTES);
-        let mut block = [0; 16];
-        block[..8].copy_from_slice(&blake3_subtree(left, chunk_index, 0));
-        block[8..].copy_from_slice(&blake3_subtree(right, chunk_index + left_chunks as u64, 0));
-        return blake3_compress(BLAKE3_IV, block, 64, 0, PARENT | root_flag);
-    }
-
-    let mut cv = BLAKE3_IV;
-    let mut start_flag = CHUNK_START;
-    let mut blocks = input.chunks(BLOCK_BYTES).peekable();
-    // The empty input still has one (zero-length) block.
-    loop {
-        let bytes = blocks.next().unwrap_or_default();
-        let mut block = [0; BLOCK_BYTES];
-        block[..bytes.len()].copy_from_slice(bytes);
-        let words =
-            std::array::from_fn(|index| u32::from_le_bytes(block.as_chunks::<4>().0[index]));
-        if blocks.peek().is_none() {
-            return blake3_compress(
-                cv,
-                words,
-                bytes.len() as u32,
-                chunk_index,
-                start_flag | CHUNK_END | root_flag,
-            );
-        }
-        cv = blake3_compress(cv, words, 64, chunk_index, start_flag);
-        start_flag = 0;
-    }
-}
-
-fn blake3_compress(
-    cv: [u32; 8],
-    mut message: [u32; 16],
-    len: u32,
-    counter: u64,
-    flags: u32,
-) -> [u32; 8] {
-    const PERMUTATION: [usize; 16] = [2, 6, 3, 10, 7, 0, 4, 13, 1, 11, 12, 5, 9, 14, 15, 8];
-    const MIX_LANES: [[usize; 4]; 8] = [
-        [0, 4, 8, 12],
-        [1, 5, 9, 13],
-        [2, 6, 10, 14],
-        [3, 7, 11, 15],
-        [0, 5, 10, 15],
-        [1, 6, 11, 12],
-        [2, 7, 8, 13],
-        [3, 4, 9, 14],
-    ];
-    let mut state = [0; 16];
-    state[..8].copy_from_slice(&cv);
-    state[8..12].copy_from_slice(&BLAKE3_IV[..4]);
-    state[12..].copy_from_slice(&[counter as u32, (counter >> 32) as u32, len, flags]);
-    for _ in 0..7 {
-        for ([a, b, c, d], &[x, y]) in MIX_LANES.into_iter().zip(message.as_chunks::<2>().0) {
-            state[a] = state[a].wrapping_add(state[b]).wrapping_add(x);
-            state[d] = (state[d] ^ state[a]).rotate_right(16);
-            state[c] = state[c].wrapping_add(state[d]);
-            state[b] = (state[b] ^ state[c]).rotate_right(12);
-            state[a] = state[a].wrapping_add(state[b]).wrapping_add(y);
-            state[d] = (state[d] ^ state[a]).rotate_right(8);
-            state[c] = state[c].wrapping_add(state[d]);
-            state[b] = (state[b] ^ state[c]).rotate_right(7);
-        }
-        message = PERMUTATION.map(|index| message[index]);
-    }
-    std::array::from_fn(|index| state[index] ^ state[index + 8])
 }
 
 /// Human review decision applied to a queued proposal in the editor.
@@ -1023,7 +923,11 @@ mod tests {
             ),
         ] {
             let input: Vec<_> = (0..len).map(|i| (i % 251) as u8).collect();
-            assert_eq!(blake3_hex(&input), expected, "input length {len}");
+            assert_eq!(
+                blake3::hash(&input).to_hex().as_str(),
+                expected,
+                "input length {len}"
+            );
         }
     }
 }

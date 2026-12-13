@@ -630,6 +630,7 @@ impl RuntimeInstance {
                                     step,
                                     count: NonZeroU32::MIN,
                                 },
+                                true,
                             )
                         });
                     let frame = self.finish_control(ticket, result)?;
@@ -648,6 +649,7 @@ impl RuntimeInstance {
                     time::FrameDrive::Elapsed {
                         paused: paused_interval,
                     },
+                    true,
                 );
                 let frame = result.map_err(|error| self.drive_error(error))?;
                 let state = if frame.status.simulation_paused {

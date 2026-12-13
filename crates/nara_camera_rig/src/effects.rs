@@ -1,4 +1,5 @@
 use nara_animation::timeline::{TimelineCameraCutEvent, TimelineTarget};
+use nara_app::{FixedMessage, SimClock};
 use nara_ecs::{
     Entity, Local, Query, Res, SystemParam,
     bevy_ecs::message::{MessageCursor, Messages},
@@ -10,17 +11,33 @@ use nara_scene::{Name, SceneMember};
 pub struct CameraCutReader<'w, 's> {
     messages: Option<Res<'w, Messages<TimelineCameraCutEvent>>>,
     cursor: Local<'s, MessageCursor<TimelineCameraCutEvent>>,
+    fixed_messages: Option<Res<'w, Messages<FixedMessage<TimelineCameraCutEvent>>>>,
+    fixed_cursor: Local<'s, MessageCursor<FixedMessage<TimelineCameraCutEvent>>>,
     members: Query<'w, 's, &'static SceneMember>,
 }
 
 impl CameraCutReader<'_, '_> {
-    pub fn for_each(&mut self, mut handle: impl FnMut(CameraCut<'_>)) {
-        if let Some(messages) = &self.messages {
-            for event in self.cursor.read(messages) {
-                handle(CameraCut {
-                    event,
-                    member: self.members.get(event.entity).ok(),
-                });
+    pub fn for_each<const FIXED: bool>(&mut self, mut handle: impl FnMut(CameraCut<'_>)) {
+        let members = &self.members;
+        let mut accept = |event: &TimelineCameraCutEvent| {
+            handle(CameraCut {
+                event,
+                member: members.get(event.entity).ok(),
+            });
+        };
+        if FIXED {
+            if let Some(messages) = &self.fixed_messages {
+                for event in self.fixed_cursor.read(messages) {
+                    accept(&event.0);
+                }
+            }
+        } else if let Some(messages) = &self.messages {
+            for event in self
+                .cursor
+                .read(messages)
+                .filter(|event| event.clock != SimClock::Fixed)
+            {
+                accept(event);
             }
         }
     }

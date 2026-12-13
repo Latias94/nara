@@ -1,13 +1,12 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 
 use nara_app::{
-    App, CoreStage::First, FrameIntent, Plugin, PluginCategory, PluginDeclaration, PluginError,
-    PluginId,
+    App, CoreStage::First, FrameIngress, FrameIntent, Plugin, PluginCategory, PluginDeclaration,
+    PluginError, PluginId,
 };
 use nara_core::{Ray3d, Vec2};
 use nara_ecs::{
-    Component, Entity, IntoScheduleConfigs, Local, Message, Query, Res, ResMut, Resource,
-    SystemParam,
+    Component, Entity, IntoScheduleConfigs, Message, Query, Res, ResMut, Resource, SystemParam,
 };
 use nara_input::{
     ButtonTransitionPhase, INPUT_PLUGIN_ID, InputEdgeKind, InputFrame, InputPointerId, InputSeatId,
@@ -25,6 +24,8 @@ use nara_render_data::RenderLayers;
 use nara_scene::spatial::InheritedVisibility;
 use nara_scene::{WorldOriginOffset3d, WorldOriginRebase, WorldOriginRebaseSet};
 use nara_window::{Window, WindowId};
+
+use crate::focus::WindowFocus;
 
 mod mesh;
 mod pointer;
@@ -317,7 +318,7 @@ impl Plugin for RayPick3dPlugin {
     fn build(&self, app: &mut App) -> Result<(), PluginError> {
         app.init_resource::<PresentedMeshes3d>()?
             .init_resource::<WorldPointerHits3d>()?
-            .init_resource::<StaleWindows>()?
+            .init_resource::<PickWindows3d>()?
             .init_resource::<PointerRoutes>()?
             .add_message::<PointerPickEvent3d>()?
             .add_systems(
@@ -327,6 +328,9 @@ impl Plugin for RayPick3dPlugin {
             .add_systems(
                 First,
                 (
+                    capture_window_focus
+                        .before(FrameIngress)
+                        .before(InputSet::ProjectInput),
                     query_world_pointer.in_set(InputSet::QueryWorldPointer),
                     dispatch_scene_picks.in_set(InputSet::PickWorld),
                 ),
@@ -334,6 +338,7 @@ impl Plugin for RayPick3dPlugin {
             .add_systems(
                 FrameIntent,
                 (
+                    capture_window_focus.before(InputSet::ProjectInput),
                     query_world_pointer.in_set(InputSet::QueryWorldPointer),
                     dispatch_scene_picks.in_set(InputSet::PickWorld),
                 ),
@@ -343,7 +348,20 @@ impl Plugin for RayPick3dPlugin {
 }
 
 #[derive(Default, Resource)]
-struct StaleWindows(BTreeMap<WindowId, RenderPresentationStamp>);
+struct PickWindows3d {
+    focus: WindowFocus,
+    stale: BTreeMap<WindowId, RenderPresentationStamp>,
+}
+
+fn capture_window_focus(
+    input: Res<InputFrame>,
+    windows: Query<(Entity, &Window)>,
+    mut state: ResMut<PickWindows3d>,
+) {
+    if !input.is_resolved() {
+        state.focus.capture(&windows);
+    }
+}
 
 #[derive(SystemParam)]
 struct PresentedScene<'w, 's> {
@@ -373,20 +391,17 @@ impl PresentedScene<'_, '_> {
 fn query_world_pointer(
     input: Res<InputFrame>,
     pointer: WorldPointer<'_, '_>,
-    windows: Query<&Window>,
     scene: PresentedScene<'_, '_>,
-    mut focus: Local<HashMap<WindowId, bool>>,
-    mut stale: ResMut<StaleWindows>,
+    mut windows: ResMut<PickWindows3d>,
     mut hits: ResMut<WorldPointerHits3d>,
 ) {
     if input.is_resolved() {
         return;
     }
-    stale
-        .0
+    windows
+        .stale
         .retain(|window, stamp| pointer.presentation_stamp(*window) == Some(*stamp));
     hits.begin_batch(input.edges().len());
-    focus.clear();
     let mut previous = None;
     for (index, edge) in input.edges().iter().enumerate() {
         let window = WindowId::new(edge.window.get());
@@ -394,14 +409,14 @@ fn query_world_pointer(
             if geometry_retired(event)
                 && let Some(stamp) = pointer.presentation_stamp(window)
             {
-                stale.0.insert(window, stamp);
+                windows.stale.insert(window, stamp);
             }
             if let InputWindowEvent::Focused(value) = event {
-                focus.insert(window, value);
+                windows.focus.set(window, value);
             }
             continue;
         }
-        if input.is_consumed(index) || stale.0.contains_key(&window) {
+        if input.is_consumed(index) || windows.stale.contains_key(&window) {
             continue;
         }
         let position = match edge.kind {
@@ -417,11 +432,7 @@ fn query_world_pointer(
             } => position,
             _ => continue,
         };
-        if !*focus.entry(window).or_insert_with(|| {
-            windows
-                .iter()
-                .any(|candidate| candidate.id == window && candidate.focused)
-        }) {
+        if !windows.focus.is_focused(window) {
             continue;
         }
         let key = (window, position);

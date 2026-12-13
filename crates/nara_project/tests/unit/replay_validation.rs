@@ -153,6 +153,78 @@ fn replay_keeps_a_one_shot_cancellation() {
 }
 
 #[test]
+fn native_probe_spawn_failure_has_a_stable_diagnostic() {
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path();
+    let log = root.join("input.json");
+    std::fs::write(&log, serde_json::to_vec(&journal(None, 0)).unwrap()).unwrap();
+    let baseline = Baseline::read(&log).unwrap();
+    let diagnostic = run_probe(
+        root,
+        &root.join("missing-probe"),
+        &baseline,
+        &[],
+        &ReplayVerification::BitExact,
+        || false,
+        |_| {},
+    )
+    .unwrap_err();
+    assert_eq!(diagnostic.code, "nara.replay.probe_failed");
+}
+
+#[test]
+fn cancelling_an_active_native_probe_releases_its_lock() {
+    use std::{cell::Cell, fs};
+
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path();
+    let log = root.join("input.json");
+    fs::write(&log, serde_json::to_vec(&journal(None, 0)).unwrap()).unwrap();
+    let baseline = Baseline::read(&log).unwrap();
+    let lock = fs::File::create(root.join("probe.lock")).unwrap();
+    let (_, module) = module_path!().split_once("::").unwrap();
+    let ready = Cell::new(false);
+    let started = Instant::now();
+    let diagnostic = run_probe(
+        root,
+        &std::env::current_exe().unwrap(),
+        &baseline,
+        &[
+            "--ignored".into(),
+            "--nocapture".into(),
+            "--exact".into(),
+            format!("{module}::native_probe_helper").into(),
+        ],
+        &ReplayVerification::BitExact,
+        || ready.get() || started.elapsed() >= Duration::from_secs(15),
+        |line| {
+            if line.text == "native probe ready" {
+                assert!(matches!(lock.try_lock(), Err(fs::TryLockError::WouldBlock)));
+                ready.set(true);
+            }
+        },
+    )
+    .unwrap_err();
+    assert!(ready.get(), "the probe did not signal readiness");
+    assert_eq!(diagnostic.code, "nara.replay.interrupted");
+    lock.try_lock()
+        .expect("replay must release the probe's lock");
+}
+
+#[test]
+#[ignore = "launched as a contained subprocess by the replay test"]
+fn native_probe_helper() {
+    let lock = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open("probe.lock")
+        .unwrap();
+    lock.lock().unwrap();
+    eprintln!("native probe ready");
+    std::thread::sleep(Duration::from_secs(30));
+}
+
+#[test]
 fn validation_rejects_contradictory_incomplete_and_exhausted_reports() {
     let log: ReplayLog = serde_json::from_value(serde_json::json!({"ticks": [{
         "tick": 1, "delta": {"secs": 0, "nanos": 16}, "digest": vec![0; 32],

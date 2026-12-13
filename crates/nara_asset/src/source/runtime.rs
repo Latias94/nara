@@ -2,9 +2,13 @@
 use crate::AssetSourcePath;
 #[cfg(all(feature = "authoring", any(unix, windows)))]
 use std::sync::{PoisonError, RwLock};
-use std::{collections::BTreeMap, fmt, sync::Arc};
 #[cfg(all(feature = "authoring", feature = "hot-reload", any(unix, windows)))]
 use std::{collections::BTreeSet, path::PathBuf};
+use std::{
+    collections::{BTreeMap, HashMap},
+    fmt,
+    sync::{Arc, Mutex},
+};
 
 use nara_core::{
     AssetId,
@@ -35,6 +39,42 @@ pub type RuntimeAssetRequest<'a> =
 pub enum RuntimeAssetMode {
     Source,
     Cooked,
+}
+
+/// A metadata-only observation of one exact product in a mounted source.
+#[derive(Debug, Clone)]
+pub enum AssetResidency {
+    Resident,
+    Cold(AssetProductRef),
+    Missing(AssetProductRef),
+    Error(Arc<AssetLoadError>),
+    Unknown,
+}
+
+impl AssetResidency {
+    pub fn into_result(self, reference: AssetProductRef) -> Result<(), AssetLoadError> {
+        match self {
+            Self::Resident => Ok(()),
+            Self::Cold(reference) => Err(AssetLoadError::NotResident { reference }),
+            Self::Missing(reference) => Err(AssetLoadError::NotFound { reference }),
+            Self::Error(error) => {
+                Err(Arc::try_unwrap(error).unwrap_or_else(AssetLoadError::ResidencyProbe))
+            }
+            Self::Unknown => Err(AssetLoadError::ResidencyUnknown { reference }),
+        }
+    }
+}
+
+impl From<Result<(), AssetLoadError>> for AssetResidency {
+    fn from(result: Result<(), AssetLoadError>) -> Self {
+        match result {
+            Ok(()) => Self::Resident,
+            Err(AssetLoadError::NotResident { reference }) => Self::Cold(reference),
+            Err(AssetLoadError::NotFound { reference }) => Self::Missing(reference),
+            Err(AssetLoadError::ResidencyUnknown { .. }) => Self::Unknown,
+            Err(error) => Self::Error(Arc::new(error)),
+        }
+    }
 }
 
 /// The selected product's bytes, format, and import-time dependencies.
@@ -111,22 +151,39 @@ pub trait RuntimeAssetBackend: Send + Sync + 'static {
         self.read_product(reference, expected)
     }
 
-    /// Checks local availability without fetching. Indexed backends use metadata and do not
-    /// verify payload readability. The fallback reads resident bytes. Project mounts also use
-    /// metadata for indexed files when no import is needed to resolve the product or kind.
+    /// Checks local availability without fetching or validating payload bytes.
     #[must_use]
     fn is_resident(&self, reference: AssetProductRef, expected: Option<NpakEntryKind>) -> bool {
-        self.probe_resident(reference, expected).is_ok()
+        matches!(
+            self.residency(reference, expected),
+            AssetResidency::Resident
+        )
     }
 
-    /// The detailed residency check. Indexed backends override this with a metadata lookup.
-    /// A cold product returns `NotResident` so overlays can distinguish it from an absent key.
-    fn probe_resident(
+    /// Observes resident metadata without opening the product payload.
+    fn residency(
         &self,
         reference: AssetProductRef,
         expected: Option<NpakEntryKind>,
+    ) -> AssetResidency {
+        self.probe_resident(reference, expected).into()
+    }
+
+    /// A metadata-only check. Return `NotResident` for a known cold product, `NotFound`
+    /// for an absent one, or `ResidencyUnknown` when local availability cannot be determined.
+    /// Backends that can return `NotResident` from a read should report when the product warms.
+    fn probe_resident(
+        &self,
+        reference: AssetProductRef,
+        _expected: Option<NpakEntryKind>,
     ) -> Result<(), AssetLoadError> {
-        self.read_resident(reference, expected).map(drop)
+        Err(AssetLoadError::ResidencyUnknown { reference })
+    }
+
+    /// Changes whenever the answers to `probe_resident` can change. Immutable backends can
+    /// return a constant. `None` leaves metadata lookups uncached.
+    fn residency_generation(&self) -> Option<u64> {
+        None
     }
 
     /// Associates a mount's pins with an evictable cache. Keep a weak reference so replacing
@@ -222,16 +279,24 @@ thread_local! {
 #[derive(Clone, Resource)]
 pub struct RuntimeAssetSource {
     backend: Arc<dyn RuntimeAssetBackend>,
+    residency: Arc<Mutex<ResidencyCache>>,
     #[cfg(all(feature = "authoring", feature = "hot-reload", any(unix, windows)))]
     import_project: Option<Arc<ProjectBackend>>,
     #[cfg(all(feature = "authoring", feature = "hot-reload", any(unix, windows)))]
     product_overrides: Arc<std::collections::BTreeSet<AssetProductRef>>,
 }
 
+#[derive(Default)]
+struct ResidencyCache {
+    generation: u64,
+    products: HashMap<(AssetProductRef, Option<NpakEntryKind>), AssetResidency>,
+}
+
 impl RuntimeAssetSource {
     pub fn new(backend: impl RuntimeAssetBackend) -> Self {
         Self {
             backend: Arc::new(backend),
+            residency: Arc::default(),
             #[cfg(all(feature = "authoring", feature = "hot-reload", any(unix, windows)))]
             import_project: None,
             #[cfg(all(feature = "authoring", feature = "hot-reload", any(unix, windows)))]
@@ -259,7 +324,56 @@ impl RuntimeAssetSource {
 
     #[must_use]
     pub fn is_resident(&self, reference: AssetProductRef, expected: Option<NpakEntryKind>) -> bool {
-        self.backend.is_resident(reference, expected)
+        matches!(
+            self.residency(reference, expected),
+            AssetResidency::Resident
+        )
+    }
+
+    /// Probes local availability without reading, importing, or downloading a payload.
+    #[must_use]
+    pub fn residency(
+        &self,
+        reference: AssetProductRef,
+        expected: Option<NpakEntryKind>,
+    ) -> AssetResidency {
+        let Some(generation) = self.backend.residency_generation() else {
+            return self.backend.residency(reference, expected);
+        };
+        let mut cache = self
+            .residency
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if cache.generation != generation {
+            cache.products.clear();
+            cache.generation = generation;
+        }
+        let key = (reference, expected);
+        if let Some(result) = cache.products.get(&key) {
+            return result.clone();
+        }
+        if cache.products.len() >= 4_096 {
+            cache.products.clear();
+        }
+        let result = self.backend.residency(reference, expected);
+        cache.products.insert(key, result.clone());
+        result
+    }
+
+    pub(crate) fn reset_residency_cache(&mut self) {
+        self.residency = Arc::default();
+    }
+
+    /// Validates bytes when an explicit load needs to check a dependency on an unindexed source.
+    pub fn require_resident(
+        &self,
+        reference: AssetProductRef,
+        expected: Option<NpakEntryKind>,
+    ) -> Result<(), AssetLoadError> {
+        match self.residency(reference, expected) {
+            AssetResidency::Unknown => self.backend.read_resident(reference, expected).map(drop),
+            result => result.into_result(reference),
+        }
     }
 
     /// Reserves upload bytes if the mounted backend tracks staging.
@@ -478,6 +592,7 @@ impl RuntimeAssetSource {
             let project = Arc::new(project);
             Ok(Self {
                 backend: project.clone(),
+                residency: Arc::default(),
                 import_project: Some(project),
                 product_overrides: Arc::default(),
             })
@@ -875,6 +990,10 @@ impl RuntimeAssetBackend for MemoryBackend {
         self.mode
     }
 
+    fn residency_generation(&self) -> Option<u64> {
+        Some(0)
+    }
+
     fn has_product_kind_index(&self) -> bool {
         !self.kinds.is_empty()
     }
@@ -967,6 +1086,10 @@ struct ArchiveBackend(Arc<crate::cooked::NpakArchive>);
 impl RuntimeAssetBackend for ArchiveBackend {
     fn mode(&self) -> RuntimeAssetMode {
         RuntimeAssetMode::Cooked
+    }
+
+    fn residency_generation(&self) -> Option<u64> {
+        Some(0)
     }
 
     fn resolve_path(&self, path: &AssetPath) -> Option<AssetId> {
@@ -1133,7 +1256,7 @@ impl RuntimeAssetBackend for ProjectBackend {
             .as_ref()
             .is_some_and(|imports| imports.handles(record));
         if uses_importer && (!reference.is_primary() || expected.is_some()) {
-            return self.read_resident(reference, expected).map(drop);
+            return Err(AssetLoadError::ResidencyUnknown { reference });
         }
         self.open_raw(reference, expected, &database).map(drop)
     }

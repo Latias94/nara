@@ -130,7 +130,7 @@ impl From<PresentedSpriteHit2d> for PointerPickEvent2d {
 }
 
 mod plugin {
-    use std::collections::{BTreeMap, HashMap};
+    use std::collections::BTreeMap;
 
     use nara_app::{
         App, CoreStage::First, FrameIngress, FrameIntent, Plugin, PluginCategory,
@@ -163,6 +163,7 @@ mod plugin {
         Pickable2d, PointerPickEvent2d, hit_order,
         mesh::{self, MeshPickItem},
     };
+    use crate::focus::WindowFocus;
 
     pub const RAY_PICK_2D_PLUGIN_ID: PluginId = PluginId::new("nara.picking-2d");
 
@@ -205,8 +206,7 @@ mod plugin {
 
     #[derive(Default, Resource)]
     struct PickWindows2d {
-        focus: HashMap<WindowId, bool>,
-        window_focus: HashMap<WindowId, (Entity, bool)>,
+        focus: WindowFocus,
         stale: BTreeMap<WindowId, RenderPresentationStamp>,
     }
 
@@ -219,22 +219,7 @@ mod plugin {
         if input.is_resolved() {
             return;
         }
-        // Capture before window ingress applies the batch of focus changes.
-        let state = &mut *state;
-        state.window_focus.retain(|id, (entity, _)| {
-            windows
-                .get(*entity)
-                .is_ok_and(|(_, window)| window.id == *id)
-        });
-        state
-            .focus
-            .retain(|id, _| state.window_focus.contains_key(id));
-        for (entity, window) in &windows {
-            let observed = (entity, window.focused);
-            if state.window_focus.insert(window.id, observed) != Some(observed) {
-                state.focus.insert(window.id, window.focused);
-            }
-        }
+        state.focus.capture(&windows);
     }
 
     type PickableSpriteQuery<'w, 's> = Query<
@@ -287,7 +272,7 @@ mod plugin {
                     state.stale.insert(window, stamp);
                 }
                 if let InputWindowEvent::Focused(value) = event {
-                    state.focus.insert(window, value);
+                    state.focus.set(window, value);
                 }
                 continue;
             }
@@ -307,7 +292,7 @@ mod plugin {
                 } => position,
                 _ => continue,
             };
-            if !state.focus.get(&window).copied().unwrap_or(false) {
+            if !state.focus.is_focused(window) {
                 continue;
             }
             let Some(projected) = pointer.point_2d(window, logical_position) else {

@@ -42,7 +42,7 @@ nara_audio = { workspace = true, features = ["authoring"] }
 nara_content = { workspace = true, features = ["authoring"] }
 nara_core = { workspace = true, features = ["serde"] }
 nara_import_baozi = { workspace = true, optional = true }
-nara_manifest.workspace = true
+nara_manifest = { workspace = true, features = ["asset-scan"] }
 nara_nav = { workspace = true, optional = true }
 nara_pbr_shader = { workspace = true, optional = true, features = ["authoring", "shader-wesl"] }
 nara_physics2d = { workspace = true, optional = true }

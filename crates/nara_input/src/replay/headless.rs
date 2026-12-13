@@ -108,7 +108,8 @@ impl ReplayAppError {
 /// [`super::FixedInputReplayPlugin`] installed. `FixedPreStep` publishes the recorded input and
 /// `FixedUpdate` runs the simulation. Fixed states and fixed messages advance once per tick.
 /// Recorded frame groups share one display state transition and cleanup. Empty display frames
-/// run with zero elapsed time and their recorded pause status.
+/// run with zero elapsed time and their recorded pause status. Replay uses committed service
+/// state and leaves asynchronous completions and saves for live updates.
 ///
 /// For a suffix starting inside a frame, restore the checkpoint from the preceding tick of the
 /// elapsed frame or exact batch. The checkpoint supplies the active cadence and remaining tick
@@ -171,7 +172,7 @@ pub fn run_app_replay(
         for (resuming, empty_frames, delta, steps) in frames {
             for frame in empty_frames {
                 if app
-                    .update_display_boundary(frame == ReplayEmptyFrame::Paused)?
+                    .advance_simulation_frame_boundary(frame == ReplayEmptyFrame::Paused)?
                     .exit
                     .is_some()
                 {
@@ -181,7 +182,7 @@ pub fn run_app_replay(
             let outcome = if resuming {
                 app.resume_fixed_frame(delta, steps)?
             } else {
-                app.step_fixed_batch(delta, steps)?
+                app.step_fixed_simulation_batch(delta, steps)?
             };
             if outcome.exit.is_some() {
                 return Ok(true);

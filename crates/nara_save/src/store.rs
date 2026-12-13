@@ -1,5 +1,8 @@
 #[cfg(any(unix, windows))]
-use std::{collections::BTreeMap, sync::Mutex};
+use std::{
+    collections::BTreeMap,
+    sync::{Arc, Mutex},
+};
 
 use nara_reflect::Schema;
 
@@ -246,7 +249,26 @@ impl<T> LoadedSave<Option<T>> {
 pub struct SaveStore<B> {
     backend: B,
     #[cfg(any(unix, windows))]
-    blocking_baselines: Mutex<BTreeMap<SaveSlotKey, BlockingBaseline>>,
+    blocking_baselines: Mutex<BTreeMap<SaveSlotKey, Arc<Mutex<BlockingBaseline>>>>,
+}
+
+enum OperationRecovery {
+    Confirmed(SaveCommitReceipt),
+    ReceiptPresentButUnconfirmed,
+    AbsentWithUnchangedBaseline,
+    Conflict(Option<SaveRevision>),
+}
+
+impl OperationRecovery {
+    fn into_result(self, operation_id: SaveOperationId) -> Result<SaveCommitReceipt, SaveError> {
+        match self {
+            Self::Confirmed(receipt) => Ok(receipt),
+            Self::ReceiptPresentButUnconfirmed | Self::AbsentWithUnchangedBaseline => {
+                Err(SaveError::Indeterminate { operation_id })
+            }
+            Self::Conflict(current_revision) => Err(SaveError::Conflict { current_revision }),
+        }
+    }
 }
 
 #[cfg(any(unix, windows))]
@@ -376,7 +398,12 @@ impl<B: SaveBackend> SaveStore<B> {
         key: &SaveSlotKey,
         operation_id: SaveOperationId,
     ) -> Result<Option<SaveCommitReceipt>, SaveError> {
-        self.backend.inspect_operation(key, operation_id).await
+        match self.backend.inspect_operation(key, operation_id).await {
+            Err(SaveError::ReceiptPresentButUnconfirmed { operation_id }) => {
+                Err(SaveError::Indeterminate { operation_id })
+            }
+            result => result,
+        }
     }
 
     /// Resolves an indeterminate operation using its original CAS baseline and operation ID.
@@ -390,8 +417,28 @@ impl<B: SaveBackend> SaveStore<B> {
         expected_revision: Option<SaveRevision>,
         operation_id: SaveOperationId,
     ) -> Result<SaveCommitReceipt, SaveError> {
-        if let Some(receipt) = self.inspect_operation_async(key, operation_id).await? {
-            return Ok(receipt);
+        self.observe_operation(key, expected_revision, operation_id)
+            .await?
+            .into_result(operation_id)
+    }
+
+    async fn observe_operation(
+        &self,
+        key: &SaveSlotKey,
+        expected_revision: Option<SaveRevision>,
+        operation_id: SaveOperationId,
+    ) -> Result<OperationRecovery, SaveError> {
+        let inspect = || async {
+            match self.backend.inspect_operation(key, operation_id).await {
+                Ok(receipt) => Ok(receipt.map(OperationRecovery::Confirmed)),
+                Err(SaveError::ReceiptPresentButUnconfirmed { .. }) => {
+                    Ok(Some(OperationRecovery::ReceiptPresentButUnconfirmed))
+                }
+                Err(error) => Err(error),
+            }
+        };
+        if let Some(recovery) = inspect().await? {
+            return Ok(recovery);
         }
         let current_revision = self.backend.load_slot(key).await?.map(|slot| slot.revision);
         let unchanged = match expected_revision {
@@ -399,11 +446,12 @@ impl<B: SaveBackend> SaveStore<B> {
             None => current_revision.is_none_or(|current| current.revision == 0),
         };
         if unchanged {
-            Err(SaveError::Indeterminate { operation_id })
-        } else if let Some(receipt) = self.inspect_operation_async(key, operation_id).await? {
-            Ok(receipt)
+            Ok(OperationRecovery::AbsentWithUnchangedBaseline)
         } else {
-            Err(SaveError::Conflict { current_revision })
+            // The original publication may have landed between the lookup and revision read.
+            Ok(inspect()
+                .await?
+                .unwrap_or(OperationRecovery::Conflict(current_revision)))
         }
     }
 
@@ -412,23 +460,23 @@ impl<B: SaveBackend> SaveStore<B> {
         request: &SaveCommitRequest,
     ) -> Result<SaveCommitReceipt, SaveError> {
         let recover = || {
-            self.recover_commit_async(
+            self.observe_operation(
                 &request.key,
                 request.expected_revision,
                 request.operation_id,
             )
         };
-        match recover().await {
-            Err(SaveError::Indeterminate { .. }) => {
+        match recover().await? {
+            OperationRecovery::AbsentWithUnchangedBaseline => {
                 // Publication can race this retry. The original ID and CAS protect both attempts.
                 match self.backend.commit(request.clone()).await {
                     Err(SaveError::Conflict { .. } | SaveError::OperationAlreadyCommitted(_)) => {
-                        recover().await
+                        recover().await?.into_result(request.operation_id)
                     }
                     result => result,
                 }
             }
-            result => result,
+            recovery => recovery.into_result(request.operation_id),
         }
     }
 
@@ -562,25 +610,22 @@ impl<B: SaveBackend> SaveStore<B> {
         recover: bool,
     ) -> Result<LoadedSave<T>, SaveError> {
         let key = SaveSlotKey::new(slot)?;
-        let mut baselines = self
-            .blocking_baselines
-            .lock()
-            .map_err(|_| SaveError::Aborted)?;
+        let baseline = self.slot_baseline(&key)?;
+        let mut baseline = baseline.lock().map_err(|_| SaveError::Aborted)?;
         let loaded = match nara_app::tasks::block_on(self.backend.load_slot(&key))? {
             Some(raw) => raw.decode_snapshot(recover)?,
             None => self.missing(),
         };
-        if let Some(baseline) = baselines
-            .get_mut(&key)
-            .filter(|entry| entry.unresolved.is_some())
-        {
-            baseline.revision = loaded.revision;
-        } else if let Some(revision) = loaded.revision {
-            baselines.insert(key.clone(), BlockingBaseline::confirmed(revision));
-        } else {
-            baselines.remove(&key);
-        }
+        baseline.revision = loaded.revision;
         loaded.require_value(&key)
+    }
+
+    fn slot_baseline(&self, key: &SaveSlotKey) -> Result<Arc<Mutex<BlockingBaseline>>, SaveError> {
+        let mut baselines = self
+            .blocking_baselines
+            .lock()
+            .map_err(|_| SaveError::Aborted)?;
+        Ok(Arc::clone(baselines.entry(key.clone()).or_default()))
     }
 
     fn blocking_write(
@@ -589,27 +634,23 @@ impl<B: SaveBackend> SaveStore<B> {
         observe_if_unknown: bool,
         request: impl FnOnce(SaveSlotKey, Option<SaveRevision>) -> Result<SaveCommitRequest, SaveError>,
     ) -> Result<SaveCommitReceipt, SaveError> {
-        let mut baselines = self
-            .blocking_baselines
-            .lock()
-            .map_err(|_| SaveError::Aborted)?;
+        let baseline = self.slot_baseline(&key)?;
+        let mut baseline = baseline.lock().map_err(|_| SaveError::Aborted)?;
         if observe_if_unknown
-            && baselines
-                .get(&key)
-                .is_none_or(|entry| entry.revision.is_none() && entry.unresolved.is_none())
+            && baseline.revision.is_none()
+            && baseline.unresolved.is_none()
             && let Some(raw) = nara_app::tasks::block_on(self.backend.load_slot(&key))?
         {
-            baselines.insert(key.clone(), BlockingBaseline::confirmed(raw.revision));
+            baseline.revision = Some(raw.revision);
         }
-        let baseline = baselines.entry(key.clone()).or_default();
         if baseline.unresolved.is_some() {
-            self.recover_blocking(baseline)?;
+            self.recover_blocking(&mut baseline)?;
         }
         let request = request(key, baseline.revision)?;
         match nara_app::tasks::block_on(self.backend.commit(request.clone())) {
             Err(SaveError::Indeterminate { .. } | SaveError::OperationAlreadyCommitted(_)) => {
                 baseline.unresolved = Some(request);
-                self.recover_blocking(baseline)
+                self.recover_blocking(&mut baseline)
             }
             result => {
                 let receipt = result?;

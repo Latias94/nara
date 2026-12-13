@@ -1,15 +1,12 @@
-use std::collections::{HashMap, HashSet};
-
 use nara_app::{App, CoreStage, FixedUpdateSet, PluginError};
 use nara_asset::{
-    AssetError, AssetLoadSet, AssetProductRef, AssetServer, AssetSlotRevision, AssetStates,
-    AssetVersion, Assets, Handle, LoadState, NpakEntryKind, RuntimeAssetSource,
-    tilemap::TileSetAsset,
+    AssetError, AssetLoadSet, AssetProductRef, AssetResolver, AssetServer, AssetSlot,
+    AssetSlotRevision, AssetStates, Assets, Handle, NpakEntryKind, tilemap::TileSetAsset,
 };
 use nara_core::{AssetId, EntityUuid};
 use nara_ecs::{
     Commands, Component, DetectChanges, Entity, IntoScheduleConfigs, Or, Query, Ref, Res, ResMut,
-    Resource, SystemSet, With, World,
+    SystemSet, With, World,
     bevy_ecs::{
         change_detection::Tick,
         error::{BevyError, warn},
@@ -61,28 +58,21 @@ impl TilemapAsset {
     }
 }
 
-#[derive(Default, Resource)]
-struct TilesetRequests {
-    used: HashSet<AssetId>,
-    sent: HashMap<AssetId, Request>,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct Request {
-    mount: u64,
-    version: AssetVersion,
-    resuming: bool,
-}
+#[derive(Default, nara_ecs::Resource)]
+struct TilemapResolutionInstalled;
 
 /// Installs shared tilemap resolution and scene validation once per app. Scene consumers can
 /// install this before or after `ScenePlugin`. Resolution runs when tileset storage is available.
 pub fn install_tilemap_resolution(app: &mut App) -> Result<(), PluginError> {
-    if app.world().contains_resource::<TilesetRequests>() {
+    if app
+        .world()
+        .contains_resource::<TilemapResolutionInstalled>()
+    {
         return Ok(());
     }
     register_scene_dependency_kinds(app, TilemapSource::visit_asset_links)?;
     register_scene_dependency_validator(app, validate_resident_tileset)?;
-    app.init_resource::<TilesetRequests>()?
+    app.init_resource::<TilemapResolutionInstalled>()?
         .configure_sets(
             CoreStage::FixedUpdate,
             ResolveTilemapAssets.in_set(FixedUpdateSet::Prepare),
@@ -142,29 +132,33 @@ fn resolve(
     mut server: ResMut<AssetServer>,
     tilesets: Res<Assets<TileSetAsset>>,
     states: Res<AssetStates>,
-    mount: Option<Res<RuntimeAssetSource>>,
-    mut requests: ResMut<TilesetRequests>,
     sources: Sources,
 ) {
-    let TilesetRequests { used, sent } = &mut *requests;
-    used.clear();
     for (entity, source, validated) in &sources {
         let Some(source) = source else {
             commands.entity(entity).try_remove::<TilemapAsset>();
             continue;
         };
         let id = source.tileset;
-        let handle = server.get_product_handle::<TileSetAsset>(AssetProductRef::primary(id));
+        let slot = AssetSlot::Product(AssetProductRef::primary(id));
+        let handle = match AssetResolver::request_from(
+            &slot,
+            &mut server,
+            Some(&states),
+            Some(&tilesets),
+            false,
+        ) {
+            Ok(handle) => handle,
+            Err(error) => {
+                if !matches!(error, AssetError::MissingRuntimeSource) {
+                    report(&mut commands, entity, error.to_string());
+                }
+                server.get_product_handle(AssetProductRef::primary(id))
+            }
+        };
         let Some((handle, tileset)) =
             handle.and_then(|handle| tilesets.get(handle).map(|tileset| (handle, tileset)))
         else {
-            used.insert(id);
-            if let Err(error) =
-                request_tileset(&mut server, &states, mount.as_deref(), sent, id, handle)
-                && !matches!(error, AssetError::MissingRuntimeSource)
-            {
-                report(&mut commands, entity, error.to_string());
-            }
             continue;
         };
         let revision = tilesets.slot_revision(handle);
@@ -183,46 +177,6 @@ fn resolve(
             valid: valid.is_ok(),
         });
     }
-    sent.retain(|id, _| used.contains(id));
-}
-
-fn request_tileset(
-    server: &mut AssetServer,
-    states: &AssetStates,
-    mount: Option<&RuntimeAssetSource>,
-    sent: &mut HashMap<AssetId, Request>,
-    id: AssetId,
-    handle: Option<Handle<TileSetAsset>>,
-) -> Result<(), AssetError> {
-    let version = if let Some(handle) = handle {
-        let Some(version) = states.missing_asset_load_version(handle.id()) else {
-            return Ok(());
-        };
-        version
-    } else {
-        AssetVersion::ZERO
-    };
-    let cold = handle
-        .and_then(|handle| states.state(handle.id()))
-        .and_then(|state| match state.load_state() {
-            LoadState::NotResident { reference } => Some(*reference),
-            _ => None,
-        });
-    if let Some(reference) = cold
-        && mount.is_none_or(|source| !source.is_resident(reference, None))
-    {
-        sent.remove(&id);
-        return Ok(());
-    }
-    let request = Request {
-        mount: server.runtime_source_generation(),
-        version,
-        resuming: cold.is_some(),
-    };
-    if sent.insert(id, request) != Some(request) {
-        server.load_id::<TileSetAsset>(id)?;
-    }
-    Ok(())
 }
 
 fn report(commands: &mut Commands, entity: Entity, error: String) {

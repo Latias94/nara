@@ -64,6 +64,7 @@ impl LoadState {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AssetState {
     version: AssetVersion,
+    // The latest attempt can fail or defer independently of the last publication.
     load_state: LoadState,
     published_slot: Option<AssetSlotRevision>,
     dependencies: Vec<crate::AssetProductRef>,
@@ -90,6 +91,12 @@ impl AssetState {
     #[must_use]
     pub const fn load_state(&self) -> &LoadState {
         &self.load_state
+    }
+
+    /// The product holding up the active candidate, including during a stale refresh.
+    #[must_use]
+    pub const fn deferred_product(&self) -> Option<crate::AssetProductRef> {
+        self.load_state.deferred_product()
     }
 
     /// Exact product dependencies recorded for the usable version.
@@ -217,11 +224,17 @@ impl AssetStates {
     }
 
     #[cfg(feature = "runtime")]
-    pub(crate) fn reset_unpublished_failures(
+    pub(crate) fn reset_source_outcomes(
         &mut self,
         mut is_resident: impl FnMut(AssetHandleId) -> bool,
-    ) {
+    ) -> Vec<AssetHandleId> {
+        let mut deferred = Vec::new();
         for (&id, state) in &mut self.states {
+            if state.deferred_product().is_some() {
+                deferred.push(id);
+                state.set_load_state(LoadState::Loading);
+                continue;
+            }
             if matches!(state.load_state, LoadState::Failed { .. })
                 && (state.published_slot.is_none() || !is_resident(id))
             {
@@ -229,6 +242,7 @@ impl AssetStates {
                 state.set_load_state(LoadState::Removed);
             }
         }
+        deferred
     }
 
     #[cfg(feature = "runtime")]
@@ -252,11 +266,7 @@ impl AssetStates {
     #[cfg(feature = "runtime")]
     pub(crate) fn defer_loading(&mut self, id: AssetHandleId, reference: crate::AssetProductRef) {
         if let Some(state) = self.state_mut(id) {
-            state.set_load_state(if state.published_slot.is_some() {
-                LoadState::Loaded
-            } else {
-                LoadState::NotResident { reference }
-            });
+            state.set_load_state(LoadState::NotResident { reference });
         }
     }
 

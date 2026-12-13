@@ -165,8 +165,19 @@ impl RuntimeAssetBackend for ColdTileset {
         }
     }
 
-    fn is_resident(&self, _: AssetProductRef, _: Option<NpakEntryKind>) -> bool {
-        self.resident.load(Ordering::Relaxed)
+    fn residency_generation(&self) -> Option<u64> {
+        Some(u64::from(self.resident.load(Ordering::Acquire)))
+    }
+
+    fn probe_resident(
+        &self,
+        reference: AssetProductRef,
+        expected: Option<NpakEntryKind>,
+    ) -> Result<(), AssetLoadError> {
+        if !self.resident.load(Ordering::Acquire) {
+            return Err(AssetLoadError::NotResident { reference });
+        }
+        self.source.backend().probe_resident(reference, expected)
     }
 
     fn kind(&self, id: AssetId) -> Result<Option<NpakEntryKind>, AssetLoadError> {
@@ -199,7 +210,7 @@ fn cold_tileset_resumes_after_prefetch_on_the_same_mount() {
     }
     assert_eq!(reads.load(Ordering::Relaxed), 1);
     assert!(app.world().get::<TilemapColliders2d>(entity).is_none());
-    resident.store(true, Ordering::Relaxed);
+    resident.store(true, Ordering::Release);
     drive_until(&mut app, |world| {
         world.get::<TilemapColliders2d>(entity).is_some()
     });

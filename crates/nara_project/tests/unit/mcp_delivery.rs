@@ -1,5 +1,11 @@
 use super::*;
 
+fn cook_with_timeout(project: &Path, timeout: Duration) -> ToolOutput {
+    let cancelled = AtomicBool::new(false);
+    let control = ToolControl::new(&cancelled, timeout);
+    control.finish(Tool::Cook, cook(project, &control))
+}
+
 #[test]
 fn expired_cook_reports_a_structured_timeout() {
     let project = tempfile::tempdir().unwrap();
@@ -15,6 +21,40 @@ fn expired_cook_reports_a_structured_timeout() {
         "nara.mcp.cook_timeout"
     );
     assert!(!project.path().join(".nara/game.npak").exists());
+}
+
+#[test]
+fn bake_deadline_interrupts_the_publication_lock_wait() {
+    use std::{fs, sync::mpsc, thread};
+
+    let project = tempfile::tempdir().unwrap();
+    let root = project.path();
+    fs::write(
+        root.join("nara.toml"),
+        "[project]\nname = 'Fixture'\nversion = '0.1.0'\n",
+    )
+    .unwrap();
+    let state = nara_asset::source::SourceDirectory::open_root(root)
+        .unwrap()
+        .ensure_dir(".nara")
+        .unwrap();
+    let lock = state.lock_file("bake-lighting.lock").unwrap();
+    lock.lock().unwrap();
+    let (send, receive) = mpsc::channel();
+    thread::scope(|scope| {
+        scope.spawn(move || {
+            let cancelled = AtomicBool::new(false);
+            let control = ToolControl::new(&cancelled, Duration::from_millis(300));
+            let output = bake_lighting(root, BakeLightingOptions::default(), &control);
+            let _ = send.send(control.finish(Tool::BakeLighting, output));
+        });
+        let result = receive.recv_timeout(Duration::from_secs(5));
+        drop(lock);
+        let result = result.expect("Bake must return before releasing the publication lock");
+        assert!(!result.ok);
+        assert_eq!(result.value["diagnostics"][0]["code"], "nara.mcp.timeout");
+        assert_eq!(result.value["interrupted"], true);
+    });
 }
 
 #[test]

@@ -72,6 +72,45 @@ fn resize(app: &mut App, window: Entity, width: u32, height: u32) {
 }
 
 #[test]
+fn fixed_timeline_cut_survives_batches_without_2d_presentation() {
+    use nara_animation::{AnimationPlugin, timeline::TimelinePlugin};
+    use nara_asset::AssetPlugin;
+    use nara_camera_rig::{CameraBrain2d, VirtualCamera2d};
+
+    let mut app = app(false);
+    app.add_plugins((AssetPlugin, AnimationPlugin, TimelinePlugin))
+        .unwrap();
+    let world = app.world_mut().unwrap();
+    let output = world
+        .spawn((image_camera(100.0), CameraBrain2d::default()))
+        .id();
+    let preferred = world
+        .spawn((
+            VirtualCamera2d {
+                priority: 1,
+                ..Default::default()
+            },
+            Transform2d::IDENTITY,
+        ))
+        .id();
+    let cut_position = Vec2::new(10.0, 20.0);
+    let cut = world
+        .spawn((
+            VirtualCamera2d::default(),
+            Transform2d::from_translation(cut_position),
+        ))
+        .id();
+    super::cut_to_self(world, cut);
+    let active = |app: &App| app.world().get::<CameraBrain2d>(output).unwrap().active();
+    advance(&mut app, 0);
+    assert_eq!(active(&app), Some(preferred));
+    super::batch_fixed_camera_cut(&mut app);
+    advance(&mut app, 0);
+    assert_eq!(active(&app), Some(cut));
+    assert!(center(&app, output).abs_diff_eq(cut_position, 1e-5));
+}
+
+#[test]
 fn same_frame_shake_reattachment_restarts_from_authored_trauma() {
     let mut app = app(false);
     let shake = CameraShake2d {

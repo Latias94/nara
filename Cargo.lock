@@ -2848,7 +2848,6 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
- "thiserror 2.0.21",
  "uuid",
 ]
 
@@ -2856,6 +2855,7 @@ dependencies = [
 name = "nara_dev_protocol"
 version = "0.1.0"
 dependencies = [
+ "blake3",
  "getrandom",
  "libc",
  "nara_core",
@@ -2981,6 +2981,7 @@ dependencies = [
 name = "nara_manifest"
 version = "0.1.0"
 dependencies = [
+ "nara_asset",
  "nara_core",
  "nara_reflect",
  "serde",
