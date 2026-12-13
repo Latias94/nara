@@ -821,7 +821,8 @@ impl Cooker {
             }
             NpakEntryKind::NavMesh3d => {
                 #[cfg(feature = "3d")]
-                nara_nav::NavMeshAsset::from_cooked(&bytes).map_err(|error| asset.error(error))?;
+                nara_nav::NavMesh3dAsset::from_cooked(&bytes)
+                    .map_err(|error| asset.error(error))?;
                 #[cfg(not(feature = "3d"))]
                 return Err(asset.error("3D navigation requires the `3d` Cook feature"));
             }

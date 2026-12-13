@@ -1,5 +1,8 @@
-use bevy_ecs::prelude::{Local, Query, Res, ResMut};
-use nara_physics::PhysicsMessages;
+use crate::ContactEvent3d;
+use bevy_ecs::{
+    message::{MessageCursor, Messages},
+    prelude::{Local, Query, Res, ResMut},
+};
 use nara_scene::{SpatialRoots3d, WorldOriginRebaseEvent, WorldOriginRebasePoses3d};
 use rapier3d::prelude::{
     ActiveHooks, EventHandler, ImpulseJointSet, PairFilterContext, PhysicsHooks, PhysicsWorld,
@@ -24,7 +27,7 @@ pub(crate) fn rebase_physics(
         Query<&mut ExternalImpulseAtPoint3d>,
     ),
     mut events: Local<RapierEvents>,
-    mut messages: PhysicsMessages<'_>,
+    mut messages: ResMut<Messages<ContactEvent3d>>,
 ) {
     let delta = -event.delta;
     let native_delta = native_vector(delta);
@@ -68,10 +71,12 @@ pub(crate) fn rebase_physics(
     for pair in physics.active_contacts.values_mut() {
         pair.point += delta;
     }
-    for contact in &mut physics.pending_rebase_contacts {
+    for (pair, _) in &mut physics.pending_rebase_contacts {
+        pair.point += delta;
+    }
+    for contact in MessageCursor::default().read_mut(&mut messages) {
         contact.point += delta;
     }
-    messages.rebase_3d_contact_points(delta);
     for mut wheel in &mut wheels {
         if let Some(contact) = &mut wheel.contact {
             contact.point += delta;

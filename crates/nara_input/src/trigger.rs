@@ -1,19 +1,8 @@
 use std::time::Duration;
 
-use crate::{ActionValue, InputBinding};
+use nara_app::SimClock;
 
-/// The source of elapsed time for a timed action trigger.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-pub enum TriggerClock {
-    /// Unscaled frame time, subject to the context's pause policy.
-    #[default]
-    Real,
-    /// Scaled simulation time at frame ingress.
-    Virtual,
-    /// Completed simulation time. Holds are also evaluated at every fixed tick.
-    Fixed,
-}
+use crate::{ActionValue, InputBinding};
 
 /// Controls the action context when simulation is paused or its time scale is zero.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -29,7 +18,8 @@ pub enum PausePolicy {
     Continue,
 }
 
-/// Controls when a binding contributes to its action.
+/// Controls when a binding contributes to its action. Real time follows the context's pause
+/// policy. Holds on [`SimClock::Fixed`] are also evaluated at each fixed tick.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(feature = "serde", serde(deny_unknown_fields))]
@@ -37,21 +27,18 @@ pub enum ActionTrigger {
     #[default]
     Down,
     /// Starts once at the threshold and stays active through release.
-    Hold {
-        duration: Duration,
-        clock: TriggerClock,
-    },
+    Hold { duration: Duration, clock: SimClock },
     /// Produces a frame pulse on a release at or before the deadline.
     Tap {
         max_duration: Duration,
-        clock: TriggerClock,
+        clock: SimClock,
     },
     /// Produces a frame pulse on the second valid release. The gap runs from the first release
     /// to the second press on the same control.
     DoubleTap {
         max_gap: Duration,
         max_tap_duration: Duration,
-        clock: TriggerClock,
+        clock: SimClock,
     },
     /// Requires all specified buttons to be held in the same window and seat.
     Chord { modifiers: Vec<InputBinding> },
@@ -75,7 +62,7 @@ impl ActionTrigger {
     }
 
     #[must_use]
-    pub const fn clock(&self) -> Option<TriggerClock> {
+    pub const fn clock(&self) -> Option<SimClock> {
         match *self {
             Self::Hold { clock, .. } | Self::Tap { clock, .. } | Self::DoubleTap { clock, .. } => {
                 Some(clock)

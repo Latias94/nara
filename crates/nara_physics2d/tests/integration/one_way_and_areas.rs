@@ -1,5 +1,3 @@
-use nara_physics::PhysicsDimension;
-
 use std::{f32::consts::FRAC_PI_2, time::Duration};
 
 use nara_app::App;
@@ -7,7 +5,7 @@ use nara_core::Vec2;
 use nara_ecs::{Entity, Messages, bevy_ecs::message::MessageCursor};
 use nara_physics2d::{
     Ccd2d, CharacterMotor2d, CharacterMovement2d, CharacterState2d, Collider2d, CompoundBox2d,
-    CompoundCollider2d, OneWayCollider2d, OneWayPassThrough2d, Physics2dPlugin, PhysicsError,
+    CompoundCollider2d, OneWayCollider2d, OneWayPassThrough2d, Physics2dPlugin, PhysicsError2d,
     PhysicsPose2d, PhysicsQueryFilter2d, PhysicsWorld2d, PlatformerAutostep, PlatformerCharacter,
     PlatformerConfig, RigidBody2d, Teleport2d, TopDownCharacter, Velocity2d,
 };
@@ -16,7 +14,7 @@ use nara_scene::{EntityIdentity, spatial::Transform2d};
 
 use nara_physics2d::{
     Buoyancy2d, CollisionGroups2d, CollisionLayerMask, Damping2d, ExternalForce2d, GravityScale2d,
-    MassProperties2d, PhysicsArea2d, PhysicsAreaEvent, PhysicsAreaOverrideMode as Mode,
+    MassProperties2d, PhysicsArea2d, PhysicsAreaEvent2d, PhysicsAreaOverrideMode as Mode,
     PointGravity2d, Sensor2d,
 };
 
@@ -784,7 +782,7 @@ fn an_invalid_one_way_normal_is_reported_and_a_live_edit_repairs_it() {
     step(&mut app, 1);
     assert_eq!(
         app.world().resource::<PhysicsWorld2d>().body_error(entity),
-        Some(PhysicsError::InvalidOneWayCollider)
+        Some(PhysicsError2d::InvalidOneWayCollider)
     );
     let surface = OneWayCollider2d {
         normal: Vec2::Y * 4.0,
@@ -812,9 +810,12 @@ fn area(app: &mut App, settings: PhysicsArea2d, center: Vec2, half_extents: Vec2
         .id()
 }
 
-fn area_events(app: &App, reader: &mut MessageCursor<PhysicsAreaEvent>) -> Vec<PhysicsAreaEvent> {
+fn area_events(
+    app: &App,
+    reader: &mut MessageCursor<PhysicsAreaEvent2d>,
+) -> Vec<PhysicsAreaEvent2d> {
     reader
-        .read(app.world().resource::<Messages<PhysicsAreaEvent>>())
+        .read(app.world().resource::<Messages<PhysicsAreaEvent2d>>())
         .copied()
         .collect()
 }
@@ -1119,11 +1120,7 @@ fn authored_damping_gravity_and_external_force_are_restored_bit_exactly_on_the_e
         step(&mut app, 1);
         assert_eq!(
             area_events(&app, &mut reader),
-            [PhysicsAreaEvent::Entered {
-                dimension: PhysicsDimension::TwoD,
-                area: field,
-                body
-            }]
+            [PhysicsAreaEvent2d::Entered { area: field, body }]
         );
         assert!(velocity(&app, body).linear.y > 0.0);
         assert!(velocity(&app, body).linear.x < 0.8);
@@ -1171,11 +1168,7 @@ fn authored_damping_gravity_and_external_force_are_restored_bit_exactly_on_the_e
         step(&mut app, 1);
         assert_eq!(
             area_events(&app, &mut reader),
-            [PhysicsAreaEvent::Exited {
-                dimension: PhysicsDimension::TwoD,
-                area: field,
-                body
-            }]
+            [PhysicsAreaEvent2d::Exited { area: field, body }]
         );
         assert_eq!(
             velocity_bits(velocity(&app, body)),
@@ -1220,16 +1213,8 @@ fn natural_motion_publishes_exit_on_the_crossing_tick() {
     assert_eq!(
         area_events(&app, &mut reader),
         [
-            PhysicsAreaEvent::Entered {
-                dimension: PhysicsDimension::TwoD,
-                area: field,
-                body
-            },
-            PhysicsAreaEvent::Exited {
-                dimension: PhysicsDimension::TwoD,
-                area: field,
-                body
-            },
+            PhysicsAreaEvent2d::Entered { area: field, body },
+            PhysicsAreaEvent2d::Exited { area: field, body },
         ]
     );
     let crossing_velocity = velocity_bits(velocity(&app, body));
@@ -1276,8 +1261,7 @@ fn wind_and_messages_follow_exact_sensor_overlap_and_membership() {
     let mut reader = MessageCursor::default();
     assert_eq!(
         area_events(&app, &mut reader),
-        [PhysicsAreaEvent::Entered {
-            dimension: PhysicsDimension::TwoD,
+        [PhysicsAreaEvent2d::Entered {
             area: field,
             body: included
         }]
@@ -1289,8 +1273,7 @@ fn wind_and_messages_follow_exact_sensor_overlap_and_membership() {
     step(&mut app, 1);
     assert_eq!(
         area_events(&app, &mut reader),
-        [PhysicsAreaEvent::Exited {
-            dimension: PhysicsDimension::TwoD,
+        [PhysicsAreaEvent2d::Exited {
             area: field,
             body: included
         }]
@@ -1350,7 +1333,7 @@ fn invalid_areas_report_diagnostics_and_repair_without_poisoning_the_world() {
     let physics = app.world().resource::<PhysicsWorld2d>();
     assert_eq!(
         physics.body_error(field),
-        Some(PhysicsError::InvalidPhysicsArea)
+        Some(PhysicsError2d::InvalidPhysicsArea)
     );
     assert_eq!(physics.body_error(auto_sensor), None);
     assert!(
@@ -1381,7 +1364,7 @@ fn invalid_areas_report_diagnostics_and_repair_without_poisoning_the_world() {
 
 #[test]
 fn overlapping_area_runs_repeat_bit_for_bit() {
-    fn run() -> Vec<([u32; 2], [u32; 3], Vec<PhysicsAreaEvent>)> {
+    fn run() -> Vec<([u32; 2], [u32; 3], Vec<PhysicsAreaEvent2d>)> {
         let mut app = app(Vec2::NEG_Y * 10.0);
         let mut reader = MessageCursor::default();
         for (priority, mode, acceleration) in [
@@ -1430,12 +1413,12 @@ fn overlapping_area_runs_repeat_bit_for_bit() {
     assert!(trajectory.iter().any(|(_, _, events)| {
         events
             .iter()
-            .any(|event| matches!(event, PhysicsAreaEvent::Entered { .. }))
+            .any(|event| matches!(event, PhysicsAreaEvent2d::Entered { .. }))
     }));
     assert!(trajectory.iter().any(|(_, _, events)| {
         events
             .iter()
-            .any(|event| matches!(event, PhysicsAreaEvent::Exited { .. }))
+            .any(|event| matches!(event, PhysicsAreaEvent2d::Exited { .. }))
     }));
     assert_eq!(trajectory, run());
 }

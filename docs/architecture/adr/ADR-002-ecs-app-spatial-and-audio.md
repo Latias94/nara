@@ -20,8 +20,10 @@ replaceable without changing game systems.
   component or `query_including_disabled` to build a query state without world default filters.
 - `nara_app` owns `App`, plugins, schedules, game states, `Time`, fixed simulation, and graceful
   `AppExit`. `App::run` uses the selected runner. `App::step_fixed` drives an exact headless step.
-  Frame updates use a configurable fixed-step catch-up policy. Both paths apply state transitions
-  before fixed simulation and age registered messages during frame cleanup.
+  Frame updates use a configurable fixed-step catch-up policy. Exact steps also run `TaskUpdate`
+  once per batch before frame intent, so headless runs can poll non-render services. Each state
+  boundary snapshots the pending requests at its cadence. Requests from lifecycle hooks take
+  effect at the next boundary for that state.
 - Configure nested plugin groups before dependency planning. Group order breaks ties among
   independent plugins. `PluginGroupBuilder::disable_id(PluginId)` removes a default subsystem so a
   project can install its replacement. The non-generic `AudioPlugin { device: bool }` uses one ID
@@ -46,23 +48,24 @@ replaceable without changing game systems.
   opt into CoreHaptics rumble.
 - `replay` supplies fixed-step input and compares a game-supplied digest after each completed step.
   `nara_core::DeterministicRng` provides a seeded deterministic stream for gameplay and authored
-  rules. Current 3D fixed-step physics runs character driving ahead of the Rapier step; Waves 7–8
-  consolidate simulation onto one ordered spine (`FixedStateCommit -> LogicalWorldEdits ->
-  ImmediateWorldSync -> RapierStep -> CharacterControllers -> PosePostProcess -> SpatialCommit`)
-  and replace remaining transient ECS `Entity` tie-breakers (such as navigation steering order)
-  with stable authored keys (`EntityUuid`, priorities, coordinates). `profiling` adds app-stage and
+  rules. `SimClock` selects the real, virtual, or fixed time domain. `FixedSimSet` orders input,
+  route planning, gameplay intent, character motors, physics, animation sampling, root motion,
+  and transform commit. Physics uses the pose available at the start of its stage. Fixed
+  animation and root motion can supply targets for the following tick. `profiling` adds app-stage and
   Bevy system spans. Use both reference games and the 100-line first-game example to qualify the
   public API. See [the replay contract](ADR-008-agent-tooling-and-verification-contract.md).
 
 ### Physics, navigation, and audio
 
 - `nara_physics2d` and `nara_physics3d` step Rapier `=0.36.1` in `FixedUpdate`. `nara_physics`
-  owns rigid-body modes, collision filters, and dimension-tagged collision, sensor, contact,
-  force, and area messages. `App::add_fixed_message` advances those buffers once per tick.
+  owns rigid-body modes, collision filters, and shared area and jump rules. Each dimension
+  owns its collision, sensor, contact, force, and area messages and their native vector types.
+  Sensor overlaps publish sensor edges. `App::add_fixed_message` advances the buffers per tick.
   Equal-priority areas, equal-distance hits, and floating-origin anchors order by authored UUID
   and fall back to ECS entity order for entities without an identity.
 - `nara_nav` loads `NavMesh2d` and `NavMesh3d` products under independent `2d` and `3d` features.
-  Each queries triangle portals and steers agents in its dimension. `bake-2d` adds Spade and
+  Each queries triangle portals and steers agents in its dimension. A fixed tick allows up to
+  32 path searches per dimension, served in entity order. `bake-2d` adds Spade and
   `bake-3d` adds Recast for Cook and explicit baker users.
 - `nara_audio` owns ECS playback, streams, mixer buses, spatial audio, and meters. Kira remains
   behind that API and supplies a headless mock backend. Native output uses CPAL, with ALSA via

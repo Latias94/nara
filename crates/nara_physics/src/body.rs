@@ -1,6 +1,8 @@
 use nara_core::{Affine2, Vec2};
 use nara_reflect::SchemaValue;
 
+use crate::PhysicsInterpolation;
+
 /// Motion authority shared by authored and live bodies in both dimensions.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, SchemaValue)]
 pub enum RigidBodyMode {
@@ -24,6 +26,25 @@ impl RigidBodyMode {
     #[must_use]
     pub const fn requires_root(self) -> bool {
         matches!(self, Self::Dynamic | Self::KinematicVelocity)
+    }
+
+    /// Whether to apply an immediate pose instead of a kinematic target or the solver pose.
+    /// `edited` compares translation and rotation against the last committed physics pose
+    /// after presentation interpolation has been restored. A motor target is a kinematic
+    /// target. Velocity kinematics and interpolated dynamics also accept external pose edits.
+    /// Dynamics with interpolation disabled require an explicit teleport after insertion.
+    #[must_use]
+    pub const fn should_reposition(
+        self,
+        edited: bool,
+        teleport: bool,
+        interpolation: PhysicsInterpolation,
+    ) -> bool {
+        teleport
+            || edited
+                && (matches!(self, Self::KinematicVelocity)
+                    || matches!(self, Self::Dynamic)
+                        && !matches!(interpolation, PhysicsInterpolation::None))
     }
 }
 

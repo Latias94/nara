@@ -85,15 +85,15 @@ fn cooks_and_loads_the_navigation_dimensions_enabled_by_the_profile() {
     #[cfg(feature = "3d")]
     {
         use nara_core::Vec3;
-        use nara_nav::{NavMeshAsset, NavMeshQuery};
+        use nara_nav::{NavMesh3dAsset, NavMesh3dQuery};
 
         let id = *ids.last().unwrap();
         let bytes = archive.read_kind(id, NpakEntryKind::NavMesh3d).unwrap();
         assert_eq!(&bytes[..12], b"NNAV\x01\0\0\0\x03\0\0\0");
         assert!(archive.read_kind(id, NpakEntryKind::NavMesh2d).is_err());
-        let asset = load_both::<NavMeshAsset>(&mut app, id);
+        let asset = load_both::<NavMesh3dAsset>(&mut app, id);
         assert_eq!(asset.encode_cooked(), bytes);
-        let query = NavMeshQuery::new(Arc::new(asset)).unwrap();
+        let query = NavMesh3dQuery::new(Arc::new(asset)).unwrap();
         let path = query.find_path(Vec3::NEG_X, Vec3::X, 0.3).unwrap();
         assert!(path.points()[0].abs_diff_eq(query.project(Vec3::NEG_X, 0.3).unwrap(), 0.001));
         assert!(

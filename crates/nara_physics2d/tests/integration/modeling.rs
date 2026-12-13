@@ -4,7 +4,7 @@ use nara_app::App;
 use nara_core::Vec2;
 use nara_physics2d::{
     Collider2d, ExternalForceAtPoint2d, ExternalImpulseAtPoint2d, MassProperties2d,
-    Physics2dPlugin, PhysicsError, PhysicsPose2d, PhysicsQueryFilter2d, PhysicsWorld2d,
+    Physics2dPlugin, PhysicsError2d, PhysicsPose2d, PhysicsQueryFilter2d, PhysicsWorld2d,
     RigidBody2d, TopDownCharacter, Velocity2d,
 };
 use nara_scene::spatial::Transform2d;
@@ -41,7 +41,7 @@ fn extended_shapes_participate_in_rays_sweeps_and_point_projections() {
     assert_eq!(hits[0].point, Vec2::new(-0.5, 0.0));
     assert_eq!(
         physics.body_error(malformed),
-        Some(PhysicsError::InvalidCollider)
+        Some(PhysicsError2d::InvalidCollider)
     );
 
     let hit = physics
@@ -64,7 +64,7 @@ fn extended_shapes_participate_in_rays_sweeps_and_point_projections() {
     assert!(point.is_inside && point.distance == 0.0);
     assert_eq!(
         physics.project_point(Vec2::splat(f32::NAN), false, filter),
-        Err(PhysicsError::InvalidQueryPoint)
+        Err(PhysicsError2d::InvalidQueryPoint)
     );
 }
 
@@ -117,7 +117,7 @@ fn degenerate_convex_polygons_return_invalid_collider_without_panicking() {
     let coincident = Collider2d::convex_polygon([Vec2::ZERO; 3]);
     assert_eq!(
         TopDownCharacter::new(coincident, 0.01).unwrap_err(),
-        PhysicsError::InvalidCollider
+        PhysicsError2d::InvalidCollider
     );
 
     let collinear = Collider2d::convex_polygon([
@@ -127,7 +127,7 @@ fn degenerate_convex_polygons_return_invalid_collider_without_panicking() {
     ]);
     assert_eq!(
         TopDownCharacter::new(collinear, 0.01).unwrap_err(),
-        PhysicsError::InvalidCollider
+        PhysicsError2d::InvalidCollider
     );
 
     let mut app = App::new();

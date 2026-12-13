@@ -6,7 +6,7 @@ use std::{
 use glam::{DVec2, DVec3, Vec3Swizzles};
 use nara_core::{Vec2, Vec3};
 
-use crate::{NavAreaId, NavMeshAsset, NavMeshError, asset::MAX_ROWS, filter::AREA_COUNT};
+use crate::{NavAreaId, NavMesh3dAsset, NavMeshError, asset::MAX_ROWS, filter::AREA_COUNT};
 
 use super::{NavMeshTile3d, seam::SeamSource};
 
@@ -300,7 +300,7 @@ impl TileRange {
 
 pub(super) fn split_mesh(
     config: NavTileConfig,
-    mesh: &NavMeshAsset,
+    mesh: &NavMesh3dAsset,
 ) -> Result<Vec<(NavTileCoord, NavMeshTile3d)>, NavTileError> {
     let mut tiles: BTreeMap<_, MeshBuilder> = BTreeMap::new();
     for (index, &area) in mesh.triangle_areas().iter().enumerate() {
@@ -337,7 +337,7 @@ pub(super) fn split_mesh(
 
 #[cfg(feature = "bake-3d")]
 pub(crate) fn clip_mesh(
-    mesh: &NavMeshAsset,
+    mesh: &NavMesh3dAsset,
     bounds: NavTileBounds,
 ) -> Result<Option<NavMeshTile3d>, NavTileError> {
     let mut builder = MeshBuilder::default();
@@ -464,7 +464,7 @@ struct SourceFace {
 }
 
 impl SourceFace {
-    fn new(mesh: &NavMeshAsset, index: usize) -> Self {
+    fn new(mesh: &NavMesh3dAsset, index: usize) -> Self {
         let indices = mesh.triangles()[index];
         Self {
             index,
@@ -540,11 +540,11 @@ impl MeshBuilder {
     fn finish(
         self,
         costs: [f32; AREA_COUNT],
-    ) -> Result<Option<(NavMeshAsset, SourceSeams)>, NavTileError> {
+    ) -> Result<Option<(NavMesh3dAsset, SourceSeams)>, NavTileError> {
         if self.faces.is_empty() {
             return Ok(None);
         }
-        let mesh = NavMeshAsset::new(self.vertices, self.faces)?.with_areas(self.areas, costs)?;
+        let mesh = NavMesh3dAsset::new(self.vertices, self.faces)?.with_areas(self.areas, costs)?;
         Ok(Some((mesh, self.seams)))
     }
 }

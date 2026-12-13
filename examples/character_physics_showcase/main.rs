@@ -63,7 +63,7 @@ fn setup(app: &mut App, target: RenderTarget, verify: bool) -> DemoResult<Arena>
         app.add_systems(Update, interactive_controls)?;
         app.add_systems(
             FixedUpdate,
-            navigation::patrol.after(nara::nav::NavUpdateSet),
+            navigation::patrol.after(nara::nav::Nav3dUpdateSet),
         )?;
     }
     Ok(arena)

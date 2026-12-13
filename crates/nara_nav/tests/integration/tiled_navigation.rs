@@ -8,14 +8,14 @@ use std::{
 
 #[cfg(feature = "bake-3d")]
 use glam::Vec3Swizzles;
-use nara_app::App;
+use nara_app::{App, CoreStage, FixedSimSet, FixedTime};
 use nara_asset::AssetPlugin;
 use nara_core::{Quat, Vec2, Vec3};
-use nara_ecs::Entity;
+use nara_ecs::{Component, Entity, IntoScheduleConfigs, Query, ResMut, Resource};
 #[cfg(feature = "bake-3d")]
 use nara_nav::RerecastTileBaker;
 use nara_nav::{
-    Nav3dPlugin, NavAgent3d, NavAreaId, NavAreaMask, NavMeshAsset, NavMeshQuery, NavMeshTile3d,
+    Nav3dPlugin, NavAgent3d, NavAreaId, NavAreaMask, NavMesh3dAsset, NavMesh3dQuery, NavMeshTile3d,
     NavObstacle3d, NavObstacleShape3d, NavQueryFilter, NavTileBakeError, NavTileBakeRequest,
     NavTileBaker, NavTileBounds, NavTileConfig, NavTileCoord, TiledNavMesh3d, TiledNavMesh3dPlugin,
     TiledNavMeshBakeSettings, TiledNavMeshStats, TiledNavRaycastOutcome,
@@ -26,16 +26,16 @@ fn point(x: f32, z: f32) -> Vec3 {
     Vec3::new(x, 0.0, z)
 }
 
-fn rectangle(min: Vec3, max: Vec3) -> NavMeshAsset {
-    NavMeshAsset::new(
+fn rectangle(min: Vec3, max: Vec3) -> NavMesh3dAsset {
+    NavMesh3dAsset::new(
         vec![min, point(max.x, min.z), max, point(min.x, max.z)],
         vec![[0, 1, 2], [0, 2, 3]],
     )
     .unwrap()
 }
 
-fn flat_rectangle(y: f32, min: Vec2, max: Vec2) -> NavMeshAsset {
-    NavMeshAsset::new(
+fn flat_rectangle(y: f32, min: Vec2, max: Vec2) -> NavMesh3dAsset {
+    NavMesh3dAsset::new(
         vec![
             Vec3::new(min.x, y, min.y),
             Vec3::new(max.x, y, min.y),
@@ -58,6 +58,117 @@ fn config() -> NavTileConfig {
 
 fn grid(app: &App) -> &TiledNavMesh3d {
     app.world().resource::<TiledNavMesh3d>()
+}
+
+#[test]
+fn path_search_budget_recovers_an_agent_after_it_enters_a_tile() {
+    let mut app = App::new();
+    let mesh = rectangle(point(0.0, 0.0), point(8.0, 4.0));
+    app.insert_resource(TiledNavMesh3d::from_mesh(config(), &mesh).unwrap())
+        .unwrap();
+    app.add_plugin(TiledNavMesh3dPlugin::default()).unwrap();
+    let start = point(-4.0, 2.0);
+    let goal = point(7.0, 2.0);
+    let entity = app
+        .world_mut()
+        .unwrap()
+        .spawn((
+            Transform3d::from_translation(start),
+            NavAgent3d::autonomous(goal).with_auto_repath(false),
+        ))
+        .id();
+    step(&mut app);
+    let waiting = app.world().get::<NavAgent3d>(entity).unwrap();
+    assert!(waiting.is_unreachable());
+    assert!(!waiting.has_path());
+    let entry = point(1.0, 2.0);
+    app.world_mut()
+        .unwrap()
+        .get_mut::<Transform3d>(entity)
+        .unwrap()
+        .translation = entry;
+    step(&mut app);
+    let recovered = app.world().get::<NavAgent3d>(entity).unwrap();
+    assert!(!recovered.is_unreachable());
+    assert!(recovered.has_path());
+    assert!(recovered.velocity().x > 0.0);
+    assert!(
+        app.world()
+            .get::<Transform3d>(entity)
+            .unwrap()
+            .translation
+            .x
+            > entry.x
+    );
+}
+
+#[test]
+fn path_searches_are_allocated_per_tick_at_every_frame_rate() {
+    #[derive(Component)]
+    struct AlternateArchetype;
+
+    #[derive(Default, Resource, Debug, PartialEq)]
+    struct Trace(Vec<Vec<(Entity, bool, Vec3, Vec3)>>);
+
+    fn build(step: Duration) -> App {
+        let mut app = App::new();
+        let mesh = rectangle(point(0.0, 0.0), point(8.0, 4.0));
+        app.insert_resource(TiledNavMesh3d::from_mesh(config(), &mesh).unwrap())
+            .unwrap();
+        app.add_plugin(TiledNavMesh3dPlugin::default()).unwrap();
+        app.insert_resource(FixedTime::new(step).unwrap()).unwrap();
+        app.init_resource::<Trace>().unwrap();
+        app.add_systems(
+            CoreStage::FixedUpdate,
+            (|mut trace: ResMut<Trace>, agents: Query<(Entity, &NavAgent3d, &Transform3d)>| {
+                let mut tick = agents
+                    .iter()
+                    .map(|(entity, agent, pose)| {
+                        (entity, agent.has_path(), pose.translation, agent.velocity())
+                    })
+                    .collect::<Vec<_>>();
+                tick.sort_unstable_by_key(|(entity, _, _, _)| *entity);
+                trace.0.push(tick);
+            })
+            .in_set(FixedSimSet::TransformCommit),
+        )
+        .unwrap();
+        for index in 0..70 {
+            let mut entity = app.world_mut().unwrap().spawn((
+                Transform3d::from_translation(point(1.0, 2.0)),
+                NavAgent3d::autonomous(point(7.0, 2.0)).with_radius(0.0),
+            ));
+            if index % 2 == 0 {
+                entity.insert(AlternateArchetype);
+            }
+        }
+        app
+    }
+
+    let step = FixedTime::DEFAULT_TIMESTEP;
+    let mut exact = build(step);
+    for _ in 0..6 {
+        exact.step_fixed(step).unwrap();
+    }
+    let expected = exact.world().resource::<Trace>();
+    for (tick, count) in expected.0.iter().zip([32, 64, 70, 70, 70, 70]) {
+        assert_eq!(
+            tick.iter().filter(|(_, planned, _, _)| *planned).count(),
+            count
+        );
+        assert!(tick[..count].iter().all(|(_, planned, _, _)| *planned));
+    }
+    for hz in [30, 60, 144] {
+        let mut app = build(step);
+        let frame = Duration::from_secs_f64(1.0 / f64::from(hz));
+        let mut remaining = 6 * step;
+        while remaining > Duration::ZERO {
+            let delta = remaining.min(frame);
+            app.update_with_delta(delta).unwrap();
+            remaining -= delta;
+        }
+        assert_eq!(app.world().resource::<Trace>(), expected, "{hz} Hz");
+    }
 }
 
 #[test]
@@ -99,7 +210,7 @@ fn split_and_offset_edges_stitch_only_the_overlapping_elevation_interval() {
     )
     .unwrap();
     let east = |x, z| Vec3::new(x, 0.125, z);
-    let east_tile = NavMeshAsset::new(
+    let east_tile = NavMesh3dAsset::new(
         vec![
             east(4.0005, 1.0),
             east(8.0, 1.0),
@@ -183,7 +294,7 @@ fn weighted_area_costs_choose_the_shortest_smooth_cross_tile_corridor() {
     }
     let mut costs = [1.0; 64];
     costs[1] = 50.0;
-    let mesh = NavMeshAsset::new(vertices, triangles)
+    let mesh = NavMesh3dAsset::new(vertices, triangles)
         .unwrap()
         .with_areas(areas, costs)
         .unwrap();
@@ -663,8 +774,8 @@ fn set_pose(app: &mut App, entity: Entity, pose: Transform3d) {
 }
 
 #[cfg(feature = "bake-3d")]
-fn arena() -> nara_nav::bake::NavBakeGeometry {
-    let mut geometry = nara_nav::bake::NavBakeGeometry::default();
+fn arena() -> nara_nav::bake::NavBake3dGeometry {
+    let mut geometry = nara_nav::bake::NavBake3dGeometry::default();
     geometry
         .extend_triangles(
             &[
@@ -870,7 +981,7 @@ fn assert_dirty(app: &App, changed: &[NavTileCoord], untouched: &[NavTileCoord])
 #[test]
 fn splitting_preserves_coincident_but_unlinked_source_edges() {
     for seam in [4.0, 16.0] {
-        let mesh = NavMeshAsset::new(
+        let mesh = NavMesh3dAsset::new(
             vec![
                 point(seam - 2.0, 1.0),
                 point(seam, 0.0),
@@ -894,7 +1005,7 @@ fn splitting_preserves_coincident_but_unlinked_source_edges() {
 
 #[test]
 fn clipping_keeps_a_thin_walkable_sliver_beyond_the_seam() {
-    let mesh = NavMeshAsset::new(
+    let mesh = NavMesh3dAsset::new(
         vec![point(14.0, 1.0), point(16.0005, 2.0), point(14.0, 3.0)],
         vec![[0, 1, 2]],
     )
@@ -934,7 +1045,7 @@ fn a_long_raised_seam_is_crossed_at_the_pulled_route_position() {
 #[test]
 fn a_goal_on_a_shared_vertex_accepts_either_incident_region() {
     let shared = point(4.0, 4.0);
-    let mesh = NavMeshAsset::new(
+    let mesh = NavMesh3dAsset::new(
         vec![
             shared,
             point(2.0, 4.0),
@@ -960,13 +1071,13 @@ fn a_goal_on_a_shared_vertex_accepts_either_incident_region() {
 fn raycast_at_large_x_rejects_off_surface_z_for_both_queries() {
     let mesh = rectangle(point(10_000_000.0, 4.0), point(10_000_008.0, 12.0));
     let grid = TiledNavMesh3d::from_mesh(Default::default(), &mesh).unwrap();
-    let standalone = nara_nav::NavMeshQuery::new(Arc::new(mesh)).unwrap();
+    let standalone = nara_nav::NavMesh3dQuery::new(Arc::new(mesh)).unwrap();
     let end = point(10_000_006.0, 5.0);
     for start in [point(10_000_002.0, 3.5), point(9_999_999.0, 6.0)] {
         assert_eq!(grid.raycast(start, end), TiledNavRaycastOutcome::NoSurface);
         assert_eq!(
             standalone.raycast_outcome(start, end),
-            nara_nav::NavRaycastOutcome::NoSurface
+            nara_nav::NavRaycastOutcome3d::NoSurface
         );
     }
 }
@@ -979,7 +1090,7 @@ fn tiled_agent_follows_the_planned_raised_branch_to_the_goal_surface() {
         NavMeshTile3d::new(rectangle(point(0.0, 0.0), point(16.0, 16.0))),
     )
     .unwrap();
-    let east = NavMeshAsset::new(
+    let east = NavMesh3dAsset::new(
         vec![
             point(16.0, 0.0),
             point(32.0, 0.0),
@@ -1032,7 +1143,7 @@ fn tiled_agent_follows_the_planned_raised_branch_to_the_goal_surface() {
 
 #[test]
 fn splitting_a_thin_diagonal_only_populates_tiles_along_the_triangle() {
-    let mesh = NavMeshAsset::new(
+    let mesh = NavMesh3dAsset::new(
         vec![
             point(1.0, 1.0),
             point(10_003.0, 10_002.5),
@@ -1076,7 +1187,7 @@ fn default_tiled_plugin_uses_single_mesh_until_tiles_are_available() {
     let mut app = App::new();
     app.add_plugins((AssetPlugin, Nav3dPlugin, TiledNavMesh3dPlugin::default()))
         .unwrap();
-    app.insert_resource(NavMeshQuery::new(Arc::new(mesh)).unwrap())
+    app.insert_resource(NavMesh3dQuery::new(Arc::new(mesh)).unwrap())
         .unwrap();
     let agent = app
         .world_mut()
@@ -1101,7 +1212,7 @@ fn default_tiled_plugin_uses_single_mesh_until_tiles_are_available() {
         .unwrap()
         .get_mut::<NavAgent3d>(agent)
         .unwrap()
-        .set_target(goal);
+        .set_destination(goal);
     step(&mut app);
     let state = app.world().get::<NavAgent3d>(agent).unwrap();
     assert!(state.has_path() && !state.tile_corridor().is_empty());
@@ -1226,7 +1337,7 @@ fn the_initial_vertical_approach_reaches_the_surface_before_arrival() {
 
 #[test]
 fn a_45_degree_ramp_keeps_the_world_speed_budget() {
-    let ramp = NavMeshAsset::new(
+    let ramp = NavMesh3dAsset::new(
         vec![
             Vec3::ZERO,
             Vec3::new(16.0, 16.0, 0.0),
@@ -1302,7 +1413,7 @@ fn external_vertical_displacement_limits_rebinding_to_the_old_floor() {
 fn standalone_carves_remain_active_alongside_tiled_steering() {
     let source = rectangle(point(0.0, 0.0), point(4.0, 4.0));
     let nav = TiledNavMesh3d::from_mesh(config(), &source).unwrap();
-    let query = NavMeshQuery::new(Arc::new(source)).unwrap();
+    let query = NavMesh3dQuery::new(Arc::new(source)).unwrap();
     let (start, goal) = (point(1.0, 1.0), point(3.0, 3.0));
     assert!(query.find_path(start, goal, 0.0).is_some());
     let mut app = App::new();
@@ -1323,7 +1434,7 @@ fn standalone_carves_remain_active_alongside_tiled_steering() {
     step(&mut app);
     assert!(
         app.world()
-            .resource::<NavMeshQuery>()
+            .resource::<NavMesh3dQuery>()
             .find_path(start, goal, 0.0)
             .is_none()
     );
@@ -1331,7 +1442,7 @@ fn standalone_carves_remain_active_alongside_tiled_steering() {
     step(&mut app);
     assert!(
         app.world()
-            .resource::<NavMeshQuery>()
+            .resource::<NavMesh3dQuery>()
             .find_path(start, goal, 0.0)
             .is_some()
     );
@@ -1379,7 +1490,7 @@ fn multi_rebase_keeps_resident_corridors_obstacles_and_arrival() {
     use nara_scene::{FloatingOrigin3d, WorldOriginOffset3d, spatial::Spatial3dPlugin};
 
     struct CountingBaker {
-        mesh: NavMeshAsset,
+        mesh: NavMesh3dAsset,
         calls: Arc<AtomicUsize>,
     }
     impl NavTileBaker for CountingBaker {
@@ -1419,7 +1530,7 @@ fn multi_rebase_keeps_resident_corridors_obstacles_and_arrival() {
     .unwrap();
     app.add_plugin(Spatial3dPlugin).unwrap();
     let world = app.world_mut().unwrap();
-    world.insert_resource(NavMeshQuery::new(Arc::new(mesh)).unwrap());
+    world.insert_resource(NavMesh3dQuery::new(Arc::new(mesh)).unwrap());
     let anchor = world.spawn(FloatingOrigin3d).id();
     world.spawn((
         NavObstacle3d {
@@ -1456,7 +1567,7 @@ fn multi_rebase_keeps_resident_corridors_obstacles_and_arrival() {
         app.update_with_delta(Duration::ZERO).unwrap();
         let agent = app.world().get::<NavAgent3d>(agent).unwrap();
         let goal = to - Vec3::X * accumulated;
-        assert_eq!(agent.target(), Some(goal));
+        assert_eq!(agent.destination(), Some(goal));
         assert_eq!(agent.tile_corridor(), corridor);
         assert_eq!(agent.remaining().last(), Some(&goal));
         let start = from - Vec3::X * accumulated;
@@ -1465,7 +1576,7 @@ fn multi_rebase_keeps_resident_corridors_obstacles_and_arrival() {
             TiledNavRaycastOutcome::Clear
         );
         assert_eq!(
-            app.world().resource::<NavMeshQuery>().project(goal, 0.01),
+            app.world().resource::<NavMesh3dQuery>().project(goal, 0.01),
             Some(goal)
         );
     }

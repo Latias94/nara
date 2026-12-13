@@ -1,5 +1,8 @@
-use super::{ConcurrentSlot, Tween2d, Tween3d, TweenCore, TweenRepeat, TweenSequence, Tweens};
-use crate::{AnimationClock, PropertyAnimationError};
+use super::{
+    ConcurrentSlot, Tween2d, Tween3d, TweenCore, TweenId, TweenLife, TweenRepeat, TweenSequence,
+    Tweens,
+};
+use crate::{PropertyAnimationError, SimClock};
 
 impl Tweens {
     #[must_use]
@@ -31,57 +34,78 @@ impl Tweens {
         self
     }
 
-    pub fn add_2d(&mut self, mut tween: Tween2d) {
+    pub fn add_2d(&mut self, mut tween: Tween2d) -> TweenId {
         tween.core.clock = tween.clock;
-        self.slots.push(ConcurrentSlot {
-            name: None,
-            core: tween.core,
-        });
+        self.add(None, tween.core)
     }
 
-    pub fn add_3d(&mut self, mut tween: Tween3d) {
+    pub fn add_3d(&mut self, mut tween: Tween3d) -> TweenId {
         tween.core.clock = tween.clock;
-        self.slots.push(ConcurrentSlot {
-            name: None,
-            core: tween.core,
-        });
+        self.add(None, tween.core)
     }
 
     /// Inserts or replaces only the slot matching `name`, leaving other concurrent tweens intact.
-    pub fn set_named_2d(&mut self, name: impl Into<String>, mut tween: Tween2d) {
+    pub fn set_named_2d(&mut self, name: impl Into<String>, mut tween: Tween2d) -> TweenId {
         tween.core.clock = tween.clock;
-        self.set_named(name.into(), tween.core);
+        self.set_named(name.into(), tween.core)
     }
 
     /// Inserts or replaces only the slot matching `name`, leaving other concurrent tweens intact.
-    pub fn set_named_3d(&mut self, name: impl Into<String>, mut tween: Tween3d) {
+    pub fn set_named_3d(&mut self, name: impl Into<String>, mut tween: Tween3d) -> TweenId {
         tween.core.clock = tween.clock;
-        self.set_named(name.into(), tween.core);
+        self.set_named(name.into(), tween.core)
     }
 
-    fn set_named(&mut self, name: String, core: TweenCore) {
+    fn add(&mut self, name: Option<String>, core: TweenCore) -> TweenId {
+        let id = core.life.id;
+        self.slots.push(ConcurrentSlot { name, core });
+        id
+    }
+
+    fn set_named(&mut self, name: String, core: TweenCore) -> TweenId {
         if let Some(slot) = self
             .slots
             .iter_mut()
             .find(|slot| slot.name.as_deref() == Some(name.as_str()))
         {
+            slot.core.life.cancel(slot.core.clock);
+            self.cancellations.append(&mut slot.core.life.cancellations);
             slot.core = core;
+            slot.core.life.id
         } else {
-            self.slots.push(ConcurrentSlot {
-                name: Some(name),
-                core,
-            });
+            self.add(Some(name), core)
         }
     }
 
     pub fn remove_named(&mut self, name: &str) -> bool {
-        let before = self.slots.len();
-        self.slots.retain(|slot| slot.name.as_deref() != Some(name));
-        self.slots.len() != before
+        self.remove_slot(|slot| slot.name.as_deref() == Some(name))
+    }
+
+    /// Stops a specific tween without disturbing the other slots.
+    pub fn cancel(&mut self, id: TweenId) -> bool {
+        self.remove_slot(|slot| slot.core.life.id == id)
+    }
+
+    fn remove_slot(&mut self, matches: impl Fn(&ConcurrentSlot) -> bool) -> bool {
+        let Some(index) = self.slots.iter().position(matches) else {
+            return false;
+        };
+        let mut slot = self.slots.remove(index);
+        slot.core.life.cancel(slot.core.clock);
+        self.cancellations.append(&mut slot.core.life.cancellations);
+        true
     }
 
     pub fn clear(&mut self) {
+        self.cancel_slots();
         self.slots.clear();
+    }
+
+    pub(super) fn cancel_slots(&mut self) {
+        for slot in &mut self.slots {
+            slot.core.life.cancel(slot.core.clock);
+            self.cancellations.append(&mut slot.core.life.cancellations);
+        }
     }
 
     #[must_use]
@@ -98,7 +122,7 @@ impl Tweens {
     pub fn all_finished(&self) -> bool {
         self.slots
             .iter()
-            .all(|slot| slot.core.finished || slot.core.error.is_some())
+            .all(|slot| slot.core.life.ended || slot.core.error.is_some())
     }
 
     #[must_use]
@@ -107,8 +131,10 @@ impl Tweens {
     }
 
     pub fn retain_active(&mut self) {
-        self.slots
-            .retain(|slot| !slot.core.finished && slot.core.error.is_none());
+        self.slots.retain_mut(|slot| {
+            self.cancellations.append(&mut slot.core.life.cancellations);
+            !slot.core.life.ended
+        });
     }
 }
 
@@ -120,8 +146,9 @@ impl Default for TweenSequence {
 
 impl TweenSequence {
     #[must_use]
-    pub const fn new() -> Self {
+    pub fn new() -> Self {
         Self {
+            life: TweenLife::new(),
             steps: Vec::new(),
             current: 0,
             reverse: false,
@@ -131,12 +158,12 @@ impl TweenSequence {
             paused: false,
             finished: false,
             error: None,
-            clock: AnimationClock::Fixed,
+            clock: SimClock::Fixed,
         }
     }
 
     #[must_use]
-    pub const fn with_clock(mut self, clock: AnimationClock) -> Self {
+    pub const fn with_clock(mut self, clock: SimClock) -> Self {
         self.clock = clock;
         self
     }
@@ -206,6 +233,7 @@ impl TweenSequence {
     }
 
     pub fn restart(&mut self) {
+        self.life.restart(self.clock);
         self.current = 0;
         self.reverse = false;
         self.completed_cycles = 0;
@@ -213,8 +241,18 @@ impl TweenSequence {
         self.finished = false;
         self.error = None;
         for step in &mut self.steps {
-            step.restart();
+            step.reset_progress();
         }
+    }
+
+    #[must_use]
+    pub const fn id(&self) -> TweenId {
+        self.life.id
+    }
+
+    /// Stops the sequence and queues a cancellation for the tween schedule.
+    pub fn cancel(&mut self) {
+        self.life.cancel(self.clock);
     }
 
     #[must_use]

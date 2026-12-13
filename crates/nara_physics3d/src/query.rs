@@ -10,7 +10,7 @@ use rapier3d::{
 };
 
 use crate::{
-    Collider3d, CollisionGroups3d, PhysicsError, PhysicsPose3d, PhysicsWorld3d,
+    Collider3d, CollisionGroups3d, PhysicsError3d, PhysicsPose3d, PhysicsWorld3d,
     collider::validate_shape_pose, native_vector, scene_vector, unit_vector,
 };
 
@@ -93,7 +93,7 @@ impl PhysicsWorld3d {
         direction: Vec3,
         max_distance: f32,
         filter: PhysicsQueryFilter3d,
-    ) -> Result<bool, PhysicsError> {
+    ) -> Result<bool, PhysicsError3d> {
         self.intersects_ray_with_predicate(origin, direction, max_distance, filter, |_| true)
     }
 
@@ -105,7 +105,7 @@ impl PhysicsWorld3d {
         max_distance: f32,
         filter: PhysicsQueryFilter3d,
         include: impl Fn(Entity) -> bool,
-    ) -> Result<bool, PhysicsError> {
+    ) -> Result<bool, PhysicsError3d> {
         let ray = validate_ray(origin, direction, max_distance)?;
         Ok(self.with_queries_matching(filter, include, |query| {
             query
@@ -123,7 +123,7 @@ impl PhysicsWorld3d {
         direction: Vec3,
         max_distance: f32,
         filter: PhysicsQueryFilter3d,
-    ) -> Result<Option<RayHit3d>, PhysicsError> {
+    ) -> Result<Option<RayHit3d>, PhysicsError3d> {
         let ray = validate_ray(origin, direction, max_distance)?;
         Ok(self.with_queries(filter, |query| {
             let (_, nearest) = query
@@ -144,7 +144,7 @@ impl PhysicsWorld3d {
         direction: Vec3,
         max_distance: f32,
         filter: PhysicsQueryFilter3d,
-    ) -> Result<Vec<RayHit3d>, PhysicsError> {
+    ) -> Result<Vec<RayHit3d>, PhysicsError3d> {
         let ray = validate_ray(origin, direction, max_distance)?;
         let mut hits: Vec<_> = self.with_queries(filter, |query| {
             query
@@ -164,9 +164,9 @@ impl PhysicsWorld3d {
         point: Vec3,
         solid: bool,
         filter: PhysicsQueryFilter3d,
-    ) -> Result<Option<PointProjection3d>, PhysicsError> {
+    ) -> Result<Option<PointProjection3d>, PhysicsError3d> {
         if !point.is_finite() {
-            return Err(PhysicsError::InvalidQueryPoint);
+            return Err(PhysicsError3d::InvalidQueryPoint);
         }
         Ok(self.with_queries(filter, |query| self.point_projection(query, point, solid)))
     }
@@ -222,7 +222,7 @@ impl PhysicsWorld3d {
         pose: PhysicsPose3d,
         displacement: Vec3,
         filter: PhysicsQueryFilter3d,
-    ) -> Result<Option<ShapeHit3d>, PhysicsError> {
+    ) -> Result<Option<ShapeHit3d>, PhysicsError3d> {
         self.with_queries(filter, |query| self.sweep(query, shape, pose, displacement))
     }
 
@@ -235,7 +235,7 @@ impl PhysicsWorld3d {
         displacement: Vec3,
         filter: PhysicsQueryFilter3d,
         include: impl Fn(Entity) -> bool,
-    ) -> Result<Option<ShapeHit3d>, PhysicsError> {
+    ) -> Result<Option<ShapeHit3d>, PhysicsError3d> {
         self.with_queries_matching(filter, include, |query| {
             self.sweep(query, shape, pose, displacement)
         })
@@ -247,7 +247,7 @@ impl PhysicsWorld3d {
         shape: &Collider3d,
         pose: PhysicsPose3d,
         displacement: Vec3,
-    ) -> Result<Option<ShapeHit3d>, PhysicsError> {
+    ) -> Result<Option<ShapeHit3d>, PhysicsError3d> {
         let shape = shape.native_shape()?;
         let pose = validate_sweep(&shape, pose, displacement)?;
         Ok(self.nearest_shape_hit(query, &shape, &pose, native_vector(displacement)))
@@ -320,7 +320,7 @@ impl PhysicsWorld3d {
         shape: &Collider3d,
         pose: PhysicsPose3d,
         filter: PhysicsQueryFilter3d,
-    ) -> Result<Vec<Entity>, PhysicsError> {
+    ) -> Result<Vec<Entity>, PhysicsError3d> {
         let shape = shape.native_shape()?;
         let pose = pose.native()?;
         validate_shape_pose(&shape, &pose)?;
@@ -359,14 +359,14 @@ pub(super) fn validate_ray(
     origin: Vec3,
     direction: Vec3,
     max_distance: f32,
-) -> Result<Ray, PhysicsError> {
-    let direction = unit_vector(direction).ok_or(PhysicsError::InvalidRay)?;
+) -> Result<Ray, PhysicsError3d> {
+    let direction = unit_vector(direction).ok_or(PhysicsError3d::InvalidRay)?;
     if !origin.is_finite()
         || !max_distance.is_finite()
         || max_distance < 0.0
         || !(origin + direction * max_distance).is_finite()
     {
-        return Err(PhysicsError::InvalidRay);
+        return Err(PhysicsError3d::InvalidRay);
     }
     Ok(Ray::new(native_vector(origin), native_vector(direction)))
 }
@@ -375,11 +375,11 @@ pub(super) fn validate_sweep(
     shape: &SharedShape,
     origin: PhysicsPose3d,
     displacement: Vec3,
-) -> Result<Pose, PhysicsError> {
+) -> Result<Pose, PhysicsError3d> {
     let pose = origin.native()?;
     let destination = origin.translation + displacement;
     if !displacement.length_squared().is_finite() || !destination.is_finite() {
-        return Err(PhysicsError::InvalidDisplacement);
+        return Err(PhysicsError3d::InvalidDisplacement);
     }
     validate_shape_pose(shape, &pose)?;
     let mut end = pose;

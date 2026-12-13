@@ -16,7 +16,7 @@ use nara_scene::spatial::{ChildOf, GlobalTransform2d, Transform2d};
 use nara_scene::{TilemapAsset, components::TilemapSource};
 
 use crate::{
-    CollisionGroups2d, CompoundBox2d, CompoundCollider2d, OneWayCollider2d, PhysicsError,
+    CollisionGroups2d, CompoundBox2d, CompoundCollider2d, OneWayCollider2d, PhysicsError2d,
     merge_solid_grid_rects, simulation::warn_rejection,
 };
 
@@ -258,7 +258,7 @@ fn spawn_colliders(
     source: GridSource,
     scale: Vec2,
     pixels_per_meter: f32,
-    result: Result<Vec<TileCollider>, PhysicsError>,
+    result: Result<Vec<TileCollider>, PhysicsError2d>,
 ) {
     let entities = match result {
         Ok(colliders) => colliders
@@ -324,9 +324,9 @@ fn build_colliders(
     tile_size: Vec2,
     cells: impl IntoIterator<Item = (i32, i32, TileCollision2d)>,
     scale: Vec2,
-) -> Result<Vec<TileCollider>, PhysicsError> {
+) -> Result<Vec<TileCollider>, PhysicsError2d> {
     if !tile_size.is_finite() || !tile_size.cmpgt(Vec2::ZERO).all() || scale == Vec2::ZERO {
-        return Err(PhysicsError::InvalidCollider);
+        return Err(PhysicsError2d::InvalidCollider);
     }
     let mut chunks = BTreeMap::<ChunkLayer, Vec<(u32, u32)>>::new();
     for (x, y, tile) in cells {
@@ -367,7 +367,7 @@ fn build_colliders(
             let position =
                 Vec2::new((chunk.x * CHUNK_SIDE) as f32, (chunk.y * CHUNK_SIDE) as f32) * tile_size;
             if !position.is_finite() {
-                return Err(PhysicsError::InvalidPose);
+                return Err(PhysicsError2d::InvalidPose);
             }
             Ok(TileCollider {
                 position,

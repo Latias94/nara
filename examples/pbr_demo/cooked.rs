@@ -84,7 +84,7 @@ pub(super) fn animate(
     runtime.with_driver_scope(|scope| {
         scope.with_world_mut(|world| {
             let mut player = AnimationPlayer::new(rest);
-            player.clock = AnimationClock::Virtual;
+            player.clock = SimClock::Virtual;
             player.cross_fade_to(travel, Duration::from_millis(50));
             world.entity_mut(joint).insert(player);
         })

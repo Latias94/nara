@@ -14,7 +14,7 @@ use rapier2d::{
 
 use crate::{
     CharacterMovement, Collider2d, ColliderShape2d, CollisionGroups2d, OneWayPassThrough2d,
-    PhysicsError, PhysicsPose2d, PhysicsWorld2d,
+    PhysicsError2d, PhysicsPose2d, PhysicsWorld2d,
     character::{sweep_character, top_down_controller},
     native_vector,
     one_way::CharacterPath,
@@ -74,13 +74,13 @@ pub struct TopDownCharacter {
 
 impl TopDownCharacter {
     /// Builds the shape and validates its separation margin once.
-    pub fn new(shape: impl Into<ColliderShape2d>, margin: f32) -> Result<Self, PhysicsError> {
+    pub fn new(shape: impl Into<ColliderShape2d>, margin: f32) -> Result<Self, PhysicsError2d> {
         if !positive_finite(margin) {
-            return Err(PhysicsError::InvalidMargin);
+            return Err(PhysicsError2d::InvalidMargin);
         }
         let shape = shape.into().native_shape()?;
         if !shape.is_convex() {
-            return Err(PhysicsError::ConcaveQueryShape);
+            return Err(PhysicsError2d::ConcaveQueryShape);
         }
         Ok(Self {
             shape,
@@ -100,7 +100,7 @@ impl PhysicsWorld2d {
         direction: Vec2,
         max_distance: f32,
         filter: PhysicsQueryFilter2d,
-    ) -> Result<Option<RayHit2d>, PhysicsError> {
+    ) -> Result<Option<RayHit2d>, PhysicsError2d> {
         let ray = validate_ray(origin, direction, max_distance)?;
         Ok(self.nearest_ray_hit(self.queries(filter), ray, max_distance))
     }
@@ -112,7 +112,7 @@ impl PhysicsWorld2d {
         direction: Vec2,
         max_distance: f32,
         filter: PhysicsQueryFilter2d,
-    ) -> Result<Vec<RayHit2d>, PhysicsError> {
+    ) -> Result<Vec<RayHit2d>, PhysicsError2d> {
         let ray = validate_ray(origin, direction, max_distance)?;
         let mut hits: Vec<_> = {
             let query = self.queries(filter);
@@ -133,9 +133,9 @@ impl PhysicsWorld2d {
         point: Vec2,
         solid: bool,
         filter: PhysicsQueryFilter2d,
-    ) -> Result<Option<PointProjection2d>, PhysicsError> {
+    ) -> Result<Option<PointProjection2d>, PhysicsError2d> {
         if !point.is_finite() {
-            return Err(PhysicsError::InvalidQueryPoint);
+            return Err(PhysicsError2d::InvalidQueryPoint);
         }
         Ok(self.point_projection(self.queries(filter), point, solid))
     }
@@ -207,7 +207,7 @@ impl PhysicsWorld2d {
         pose: PhysicsPose2d,
         displacement: Vec2,
         filter: PhysicsQueryFilter2d,
-    ) -> Result<Option<ShapeHit2d>, PhysicsError> {
+    ) -> Result<Option<ShapeHit2d>, PhysicsError2d> {
         let shape = shape.into().native_shape()?;
         let pose = validate_sweep(&shape, pose, displacement)?;
         Ok(self.nearest_shape_hit(
@@ -288,7 +288,7 @@ impl PhysicsWorld2d {
         shape: impl Into<ColliderShape2d>,
         pose: PhysicsPose2d,
         filter: PhysicsQueryFilter2d,
-    ) -> Result<Vec<Entity>, PhysicsError> {
+    ) -> Result<Vec<Entity>, PhysicsError2d> {
         let shape = shape.into().native_shape()?;
         let pose = pose.native()?;
         validate_shape_pose(&shape, &pose)?;
@@ -307,7 +307,7 @@ impl PhysicsWorld2d {
         center: Vec2,
         radius: f32,
         filter: PhysicsQueryFilter2d,
-    ) -> Result<Vec<Entity>, PhysicsError> {
+    ) -> Result<Vec<Entity>, PhysicsError2d> {
         self.overlap_shape(
             Collider2d::Circle { radius },
             PhysicsPose2d::new(center, 0.0),
@@ -326,7 +326,7 @@ impl PhysicsWorld2d {
         displacement: Vec2,
         delta: Duration,
         exclude: Option<Entity>,
-    ) -> Result<CharacterMovement, PhysicsError> {
+    ) -> Result<CharacterMovement, PhysicsError2d> {
         self.move_top_down_character_with_filter(
             character,
             pose,
@@ -350,7 +350,7 @@ impl PhysicsWorld2d {
         displacement: Vec2,
         delta: Duration,
         filter: PhysicsQueryFilter2d,
-    ) -> Result<CharacterMovement, PhysicsError> {
+    ) -> Result<CharacterMovement, PhysicsError2d> {
         self.sweep_top_down(character, pose, displacement, delta, filter, None)
             .map(|(movement, _)| movement)
     }
@@ -367,7 +367,7 @@ impl PhysicsWorld2d {
         delta: Duration,
         filter: PhysicsQueryFilter2d,
         pass: Option<&OneWayPassThrough2d>,
-    ) -> Result<CharacterMovement, PhysicsError> {
+    ) -> Result<CharacterMovement, PhysicsError2d> {
         let (movement, path) =
             self.sweep_top_down(character, pose, displacement, delta, filter, pass)?;
         self.track_character_passages(character.shape.as_ref(), &path, filter, pass);
@@ -382,7 +382,7 @@ impl PhysicsWorld2d {
         delta: Duration,
         filter: PhysicsQueryFilter2d,
         pass: Option<&OneWayPassThrough2d>,
-    ) -> Result<(CharacterMovement, CharacterPath), PhysicsError> {
+    ) -> Result<(CharacterMovement, CharacterPath), PhysicsError2d> {
         let pose = validate_sweep(&character.shape, pose, displacement)?;
         if self.one_way.has_surfaces() {
             return Ok(self.sweep_directional_top_down(
@@ -428,16 +428,16 @@ pub(super) fn validate_ray(
     origin: Vec2,
     direction: Vec2,
     max_distance: f32,
-) -> Result<Ray, PhysicsError> {
+) -> Result<Ray, PhysicsError2d> {
     let direction = (direction / direction.abs().max_element())
         .try_normalize()
-        .ok_or(PhysicsError::InvalidRay)?;
+        .ok_or(PhysicsError2d::InvalidRay)?;
     if !origin.is_finite()
         || !max_distance.is_finite()
         || max_distance < 0.0
         || !(origin + direction * max_distance).is_finite()
     {
-        return Err(PhysicsError::InvalidRay);
+        return Err(PhysicsError2d::InvalidRay);
     }
     Ok(Ray::new(native_vector(origin), native_vector(direction)))
 }
@@ -446,11 +446,11 @@ pub(super) fn validate_sweep(
     shape: &SharedShape,
     origin: PhysicsPose2d,
     displacement: Vec2,
-) -> Result<Pose, PhysicsError> {
+) -> Result<Pose, PhysicsError2d> {
     let pose = origin.native()?;
     let destination = origin.translation + displacement;
     if !displacement.is_finite() || !destination.is_finite() {
-        return Err(PhysicsError::InvalidDisplacement);
+        return Err(PhysicsError2d::InvalidDisplacement);
     }
     validate_shape_pose(shape, &pose)?;
     validate_shape_pose(

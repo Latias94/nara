@@ -10,8 +10,9 @@ use nara_asset::{
 use nara_core::{AssetId, Vec2};
 use nara_ecs::{Entity, Mut};
 use nara_nav::{
-    Nav2dPlugin, NavAgent2d, NavAreaId, NavAreaMask, NavMesh2dAsset, NavMesh2dQuery, NavMeshError,
-    NavObstacle2d, NavQueryFilter, NavRaycastOutcome2d, NavReachability, OffMeshLink2d,
+    MotionMode, Nav2dPlugin, NavAgent2d, NavAreaId, NavAreaMask, NavMesh2dAsset, NavMesh2dQuery,
+    NavMeshError, NavObstacle2d, NavQueryFilter, NavRaycastOutcome2d, NavReachability,
+    OffMeshLink2d,
 };
 use nara_scene::spatial::Transform2d;
 
@@ -273,6 +274,12 @@ fn position(app: &App, entity: Entity) -> Vec2 {
 
 #[test]
 fn xy_agents_replan_on_a_resident_replacement() {
+    for bind_handle in [false, true] {
+        check_resident_replacement(bind_handle);
+    }
+}
+
+fn check_resident_replacement(bind_handle: bool) {
     let mut app = App::new();
     app.add_plugins((AssetPlugin, Nav2dPlugin)).unwrap();
     let xy = "0193a100-1111-7000-8000-000000000001"
@@ -283,12 +290,18 @@ fn xy_agents_replan_on_a_resident_replacement() {
     let handle = load_asset_sync::<NavMesh2dAsset>(world, xy).unwrap();
     assert_eq!(load_dependency_sync(world, xy).unwrap(), handle.id());
     let product = AssetProductRef::primary(xy);
-    world.resource_scope(|world, mut nav: Mut<NavMesh2dQuery>| {
-        let assets = world.resource::<Assets<NavMesh2dAsset>>();
-        let server = world.resource::<AssetServer>();
-        assert!(nav.refresh_from_assets(product, server, assets).unwrap());
-        assert!(!nav.refresh_from_assets(product, server, assets).unwrap());
-    });
+    if bind_handle {
+        let mut nav = world.resource_mut::<NavMesh2dQuery>();
+        nav.bind_handle(handle);
+        assert!(nav.mesh().is_none());
+    } else {
+        world.resource_scope(|world, mut nav: Mut<NavMesh2dQuery>| {
+            let assets = world.resource::<Assets<NavMesh2dAsset>>();
+            let server = world.resource::<AssetServer>();
+            assert!(nav.refresh_from_assets(product, server, assets).unwrap());
+            assert!(!nav.refresh_from_assets(product, server, assets).unwrap());
+        });
+    }
     let start = Vec2::splat(0.5);
     let target = Vec2::new(3.5, 0.5);
     let agent = world
@@ -312,6 +325,45 @@ fn xy_agents_replan_on_a_resident_replacement() {
     let agent = app.world().get::<NavAgent2d>(agent).unwrap();
     assert!(agent.is_finished());
     assert!(!agent.is_partial());
+}
+
+#[test]
+fn agent_reprojects_after_entering_the_mesh() {
+    let mut app = App::new();
+    app.add_plugins((AssetPlugin, Nav2dPlugin)).unwrap();
+    app.insert_resource(query(grid(4, 2, |_, _| true))).unwrap();
+    let start = Vec2::new(-2.0, 0.5);
+    let goal = Vec2::new(3.5, 0.5);
+    let entity = app
+        .world_mut()
+        .unwrap()
+        .spawn((
+            Transform2d::from_translation(start),
+            NavAgent2d::autonomous(goal)
+                .with_arrival_distance(0.001)
+                .with_max_snap_distance(0.25)
+                .with_auto_repath(false),
+        ))
+        .id();
+    let step = Duration::from_millis(16);
+    app.step_fixed(step).unwrap();
+    let waiting = app.world().get::<NavAgent2d>(entity).unwrap();
+    assert_eq!(waiting.destination(), Some(goal));
+    assert!(!waiting.has_path());
+    assert_eq!(waiting.velocity(), Vec2::ZERO);
+    let entry = Vec2::splat(0.5);
+    app.world_mut()
+        .unwrap()
+        .get_mut::<Transform2d>(entity)
+        .unwrap()
+        .translation = entry;
+    app.step_fixed(step).unwrap();
+    assert!(app.world().get::<NavAgent2d>(entity).unwrap().has_path());
+    assert!(position(&app, entity).x > entry.x);
+    for _ in 0..40 {
+        app.step_fixed(step).unwrap();
+    }
+    assert!(position(&app, entity).abs_diff_eq(goal, 0.001));
 }
 
 #[test]
@@ -363,8 +415,10 @@ fn autonomous_disc_avoids_a_stationary_obstacle_while_manual_cursor_stays_put() 
     let path = nav
         .find_path(start, goal, &NavQueryFilter::default())
         .unwrap();
-    let mut manual = NavAgent2d::default().with_radius(0.3);
-    manual.set_path(path);
+    let mut manual = NavAgent2d::default()
+        .with_motion_mode(MotionMode::Manual)
+        .with_radius(0.3);
+    manual.follow_path(path);
     assert_eq!(manual.advance(start, 1.0), Vec2::new(1.5, 2.0));
     let world = app.world_mut().unwrap();
     world.insert_resource(nav);
@@ -418,10 +472,10 @@ fn auto_move_follows_an_explicit_path_like_a_target() {
             .with_radius(0.0)
             .with_arrival_distance(0.001)
     };
-    let mut explicit = agent().with_auto_move(true);
-    explicit.set_path(path);
-    let mut target = agent().with_auto_move(true);
-    target.set_target(goal);
+    let mut explicit = agent().with_motion_mode(MotionMode::Transform);
+    explicit.follow_path(path);
+    let mut target = agent().with_motion_mode(MotionMode::Transform);
+    target.set_destination(goal);
     let explicit = world.spawn(explicit).id();
     let target = world.spawn(target).id();
     for entity in [explicit, target] {
@@ -450,10 +504,12 @@ fn retargeting_a_physics_driven_agent_preserves_manual_motion() {
     let world = app.world_mut().unwrap();
     world.insert_resource(query(grid(4, 4, |_, _| true)));
     let start = Vec2::splat(0.5);
-    let mut agent = NavAgent2d::default().with_auto_move(false).with_radius(0.0);
-    agent.set_target(Vec2::new(2.5, 0.5));
-    agent.set_target(Vec2::new(3.5, 0.5));
-    assert!(!agent.auto_move_transform);
+    let mut agent = NavAgent2d::default()
+        .with_motion_mode(MotionMode::Velocity)
+        .with_radius(0.0);
+    agent.set_destination(Vec2::new(2.5, 0.5));
+    agent.set_destination(Vec2::new(3.5, 0.5));
+    assert_eq!(agent.motion_mode, MotionMode::Velocity);
     let entity = world
         .spawn((agent, Transform2d::from_translation(start)))
         .id();
@@ -482,9 +538,9 @@ fn explicit_auto_paths_reject_stale_queries_and_distant_entry_points() {
     let distant = Vec2::new(0.5, 3.5);
     let spawn = |world: &mut nara_ecs::World, path, origin| {
         let mut agent = NavAgent2d::default()
-            .with_auto_move(true)
+            .with_motion_mode(MotionMode::Transform)
             .with_max_snap_distance(0.25);
-        agent.set_path(path);
+        agent.follow_path(path);
         world
             .spawn((agent, Transform2d::from_translation(origin)))
             .id()

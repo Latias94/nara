@@ -5,7 +5,9 @@ use std::{
 
 use nara_core::Vec2;
 use nara_ecs::{Entity, Messages, Query};
-use nara_physics::{AreaOverlaps, AreaProperty, PhysicsDimension, submerged_fraction};
+use nara_physics::{
+    AreaOverlaps, AreaProperty, FluidEffects, point_acceleration, submerged_fraction,
+};
 use rapier2d::{
     math::Pose,
     parry::query::intersection_test,
@@ -18,9 +20,7 @@ use rapier2d::{
 use rapier2d::parry::bounding_volume::Aabb;
 
 use super::PhysicsWorld2d;
-use crate::{
-    PhysicsArea2d, PhysicsAreaEvent, PhysicsError, PointGravity2d, native_vector, scene_vector,
-};
+use crate::{PhysicsArea2d, PhysicsAreaEvent2d, PhysicsError2d, native_vector, scene_vector};
 
 pub(super) type AreaInputs<'w, 's> = Query<'w, 's, (Entity, &'static PhysicsArea2d)>;
 
@@ -30,7 +30,7 @@ pub(super) struct AreaState {
     applied: BTreeMap<Entity, BodyForces>,
     restore: Vec<(RigidBodyHandle, BodyForces)>,
     pub(super) moved_colliders: Vec<ColliderHandle>,
-    pub(super) errors: BTreeMap<Entity, PhysicsError>,
+    pub(super) errors: BTreeMap<Entity, PhysicsError2d>,
 }
 
 pub(super) struct ActiveArea<'a> {
@@ -49,7 +49,7 @@ impl PhysicsWorld2d {
             if !settings.is_valid() {
                 self.areas
                     .errors
-                    .insert(entity, PhysicsError::InvalidPhysicsArea);
+                    .insert(entity, PhysicsError2d::InvalidPhysicsArea);
                 continue;
             }
             let collider = self
@@ -61,7 +61,7 @@ impl PhysicsWorld2d {
             else {
                 self.areas
                     .errors
-                    .insert(entity, PhysicsError::AreaRequiresSensor);
+                    .insert(entity, PhysicsError2d::AreaRequiresSensor);
                 continue;
             };
             if settings.enabled {
@@ -84,7 +84,7 @@ impl PhysicsWorld2d {
     pub(super) fn apply_areas(
         &mut self,
         active: &[ActiveArea<'_>],
-        messages: &mut Messages<PhysicsAreaEvent>,
+        messages: &mut Messages<PhysicsAreaEvent2d>,
     ) {
         if active.is_empty() {
             self.areas.moved_colliders.clear();
@@ -103,7 +103,7 @@ impl PhysicsWorld2d {
             else {
                 self.areas
                     .errors
-                    .insert(entity, PhysicsError::InvalidAreaEffect);
+                    .insert(entity, PhysicsError2d::InvalidAreaEffect);
                 continue;
             };
             if effect != authored {
@@ -135,7 +135,7 @@ impl PhysicsWorld2d {
     pub(super) fn finish_areas(
         &mut self,
         active: &[ActiveArea<'_>],
-        messages: &mut Messages<PhysicsAreaEvent>,
+        messages: &mut Messages<PhysicsAreaEvent2d>,
     ) {
         self.sample_areas(active, messages);
     }
@@ -143,7 +143,7 @@ impl PhysicsWorld2d {
     fn sample_areas<'a>(
         &mut self,
         areas: &'a [ActiveArea<'a>],
-        messages: &mut Messages<PhysicsAreaEvent>,
+        messages: &mut Messages<PhysicsAreaEvent2d>,
     ) -> BodyAreas<'a> {
         let mut present = BTreeSet::new();
         let mut overlapping = BTreeMap::<_, (_, _, Vec<_>)>::new();
@@ -187,17 +187,9 @@ impl PhysicsWorld2d {
         }
         self.areas.overlaps.update(present, |area, body, entered| {
             messages.write(if entered {
-                PhysicsAreaEvent::Entered {
-                    dimension: PhysicsDimension::TwoD,
-                    area,
-                    body,
-                }
+                PhysicsAreaEvent2d::Entered { area, body }
             } else {
-                PhysicsAreaEvent::Exited {
-                    dimension: PhysicsDimension::TwoD,
-                    area,
-                    body,
-                }
+                PhysicsAreaEvent2d::Exited { area, body }
             });
         });
         overlapping
@@ -285,9 +277,7 @@ fn resolve_effects(
     let mut linear = AreaProperty::default();
     let mut angular = AreaProperty::default();
     let mut wind = Vec2::ZERO.as_dvec2();
-    let mut submerged_density = 0.0;
-    let mut linear_drag = 0.0;
-    let mut angular_drag = 0.0;
+    let mut fluid_effects = FluidEffects::default();
     let center = scene_vector(body.center_of_mass()).as_dvec2();
     for area in areas {
         let settings = area.settings;
@@ -306,7 +296,13 @@ fn resolve_effects(
                 let direction = radial_center - center;
                 let distance = direction.length();
                 if distance > 0.0 {
-                    acceleration += direction / distance * point_acceleration(point, distance);
+                    acceleration += direction / distance
+                        * point_acceleration(
+                            point.strength,
+                            point.unit_distance,
+                            point.min_distance,
+                            distance,
+                        );
                 }
             }
             gravity.contribute(settings.gravity_mode, acceleration);
@@ -327,52 +323,41 @@ fn resolve_effects(
                     .y
             });
             let fraction = submerged_fraction(body_bounds.mins.y, body_bounds.maxs.y, surface);
-            submerged_density += f64::from(fluid.fluid_density) * fraction;
-            linear_drag += f64::from(fluid.linear_drag) * fraction;
-            angular_drag += f64::from(fluid.angular_drag) * fraction;
+            fluid_effects.contribute(
+                fraction,
+                fluid.fluid_density,
+                fluid.linear_drag,
+                fluid.angular_drag,
+            );
         }
     }
 
     let baseline = scene_vector(native.gravity).as_dvec2() * f64::from(authored.gravity_scale);
     let resolved = gravity.resolve(baseline);
     let body_mass = f64::from(body.mass());
-    let mut force =
+    let force =
         scene_vector(authored.force).as_dvec2() + (resolved.unwrap_or_default() + wind) * body_mass;
-    if submerged_density > 0.0 {
-        // Unit-density mass is the body's area per unit depth. Displaced fluid mass is independent of
-        // the body's density, so bodies denser than the fluid can sink.
-        let volume = f64::from(body_collider.shape().mass_properties(1.0).mass());
-        force -= resolved.unwrap_or(baseline) * (volume * submerged_density);
-    }
+    // Unit-density mass measures displaced area or volume independently of body density.
+    let force = fluid_effects.apply_buoyancy(force, resolved.unwrap_or(baseline), || {
+        f64::from(body_collider.shape().mass_properties(1.0).mass())
+    });
+    let [linear_damping, angular_damping] = fluid_effects.resolve_damping(
+        linear,
+        angular,
+        [authored.linear_damping, authored.angular_damping],
+    );
     let effect = BodyForces {
         gravity_scale: if resolved.is_some() {
             0.0
         } else {
             authored.gravity_scale
         },
-        linear_damping: damping(linear, authored.linear_damping, linear_drag),
-        angular_damping: damping(angular, authored.angular_damping, angular_drag),
+        linear_damping,
+        angular_damping,
         force: native_vector(force.as_vec2()),
     };
     (effect.force.is_finite()
         && effect.linear_damping.is_finite()
         && effect.angular_damping.is_finite())
     .then_some(effect)
-}
-
-fn damping(property: AreaProperty<f64>, authored: f32, drag: f64) -> f32 {
-    match property.resolve(f64::from(authored)) {
-        None if drag == 0.0 => authored,
-        effective => (effective.unwrap_or(f64::from(authored)) + drag) as f32,
-    }
-}
-
-fn point_acceleration(point: PointGravity2d, distance: f64) -> f64 {
-    let strength = f64::from(point.strength);
-    if point.unit_distance == 0.0 {
-        strength
-    } else {
-        let ratio = f64::from(point.unit_distance) / distance.max(f64::from(point.min_distance));
-        strength * ratio * ratio
-    }
 }

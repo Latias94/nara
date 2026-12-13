@@ -15,7 +15,7 @@ use rapier3d::{
 use thiserror::Error;
 
 use crate::{
-    Collider3d, CompoundCollider3d, PhysicsError, PhysicsPose3d,
+    Collider3d, CompoundCollider3d, PhysicsError3d, PhysicsPose3d,
     collider::{collider_from_mesh, validate_shape_pose},
 };
 
@@ -42,7 +42,7 @@ pub enum CollisionError {
     InvalidRayHit(StaticColliderId),
     /// A shared physics shape, pose, or ray validation failed.
     #[error(transparent)]
-    Physics(#[from] PhysicsError),
+    Physics(#[from] PhysicsError3d),
 }
 
 /// Builds a standalone collider from Nara geometry and a rigid world pose.

@@ -5,7 +5,7 @@ use nara_core::{Quat, Vec3};
 use nara_physics3d::{
     Collider3d, ColliderOffset3d, CompoundCollider3d, ExternalForceAtPoint3d,
     ExternalImpulseAtPoint3d, Joint3d, JointKind3d, JointMotor3d, MassProperties3d,
-    Physics3dPlugin, PhysicsError, PhysicsPose3d, PhysicsQueryFilter3d, PhysicsWorld3d,
+    Physics3dPlugin, PhysicsError3d, PhysicsPose3d, PhysicsQueryFilter3d, PhysicsWorld3d,
     RigidBody3d, Sleeping3d, Velocity3d,
 };
 use nara_scene::spatial::Transform3d;
@@ -142,7 +142,7 @@ fn mass_and_center_of_mass_control_point_force_and_impulse_response() {
     app.step_fixed(STEP).unwrap();
     assert_eq!(
         app.world().resource::<PhysicsWorld3d>().body_error(actor),
-        Some(PhysicsError::InvalidMassProperties)
+        Some(PhysicsError3d::InvalidMassProperties)
     );
 }
 

@@ -3,7 +3,7 @@ use std::{collections::BTreeMap, sync::Mutex};
 use nara_core::{Affine3A, Quat, Vec2};
 
 use super::*;
-use crate::{NavMeshAsset, NavObstacleShape3d};
+use crate::{NavMesh3dAsset, NavObstacleShape3d};
 
 const WEST: NavTileCoord = NavTileCoord::new(0, 0);
 const EAST: NavTileCoord = NavTileCoord::new(1, 0);
@@ -19,7 +19,7 @@ fn tile(coord: NavTileCoord, height: f32) -> NavMeshTile3d {
 
 fn tile_in(NavTileBounds { min, max }: NavTileBounds, height: f32) -> NavMeshTile3d {
     NavMeshTile3d::new(
-        NavMeshAsset::new(
+        NavMesh3dAsset::new(
             vec![
                 Vec3::new(min.x, height, min.y),
                 Vec3::new(max.x, height, min.y),

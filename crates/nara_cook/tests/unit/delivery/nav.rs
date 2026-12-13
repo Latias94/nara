@@ -2,7 +2,7 @@ use std::{fs, sync::Arc};
 
 use nara_asset::{AssetScanMode, AssetSourcePath, ProjectAssetDatabase};
 use nara_core::{AssetId, Vec3};
-use nara_nav::{NavMeshAsset, NavMeshQuery};
+use nara_nav::{NavMesh3dAsset, NavMesh3dQuery};
 
 use super::{NpakArchive, NpakEntryKind, ProjectTrust, cook_project};
 
@@ -76,7 +76,7 @@ fn nav_recipe_cache_tracks_scene_and_prefab_source_changes() {
             .unwrap()
     };
     let route = |bytes: &[u8]| {
-        NavMeshQuery::new(Arc::new(NavMeshAsset::from_cooked(bytes).unwrap()))
+        NavMesh3dQuery::new(Arc::new(NavMesh3dAsset::from_cooked(bytes).unwrap()))
             .unwrap()
             .find_path(Vec3::NEG_X * 2.5, Vec3::X * 2.5, 0.3)
             .unwrap()

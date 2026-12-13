@@ -229,21 +229,21 @@ impl ActionBinding {
 
     #[must_use]
     pub fn with_hold(self, duration: Duration) -> Self {
-        self.with_hold_on(duration, crate::TriggerClock::Real)
+        self.with_hold_on(duration, nara_app::SimClock::Real)
     }
 
     #[must_use]
-    pub fn with_hold_on(self, duration: Duration, clock: crate::TriggerClock) -> Self {
+    pub fn with_hold_on(self, duration: Duration, clock: nara_app::SimClock) -> Self {
         self.with_trigger(ActionTrigger::Hold { duration, clock })
     }
 
     #[must_use]
     pub fn with_tap(self, max_duration: Duration) -> Self {
-        self.with_tap_on(max_duration, crate::TriggerClock::Real)
+        self.with_tap_on(max_duration, nara_app::SimClock::Real)
     }
 
     #[must_use]
-    pub fn with_tap_on(self, max_duration: Duration, clock: crate::TriggerClock) -> Self {
+    pub fn with_tap_on(self, max_duration: Duration, clock: nara_app::SimClock) -> Self {
         self.with_trigger(ActionTrigger::Tap {
             max_duration,
             clock,
@@ -252,7 +252,7 @@ impl ActionBinding {
 
     #[must_use]
     pub fn with_double_tap(self, max_gap: Duration, max_tap_duration: Duration) -> Self {
-        self.with_double_tap_on(max_gap, max_tap_duration, crate::TriggerClock::Real)
+        self.with_double_tap_on(max_gap, max_tap_duration, nara_app::SimClock::Real)
     }
 
     #[must_use]
@@ -260,7 +260,7 @@ impl ActionBinding {
         self,
         max_gap: Duration,
         max_tap_duration: Duration,
-        clock: crate::TriggerClock,
+        clock: nara_app::SimClock,
     ) -> Self {
         self.with_trigger(ActionTrigger::DoubleTap {
             max_gap,

@@ -23,7 +23,7 @@ use rerecast::{
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    NavAreaId, NavAreaMask, NavMeshAsset, NavMeshError,
+    NavAreaId, NavAreaMask, NavMesh3dAsset, NavMeshError,
     filter::{AREA_COUNT, DEFAULT_AREA_COSTS, valid_cost},
     query::LinkDeclaration,
 };
@@ -34,7 +34,7 @@ const MAX_COLUMNS: u32 = 1 << 20;
 /// Agent envelope used to select, erode, and connect the walkable surface.
 #[derive(Clone, Copy, Debug, PartialEq, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
-pub struct NavBakeSettings {
+pub struct NavBake3dSettings {
     pub agent_radius: f32,
     pub agent_height: f32,
     /// Maximum slope in degrees from horizontal, in `(0, 90)`.
@@ -43,7 +43,7 @@ pub struct NavBakeSettings {
     pub max_step_height: f32,
 }
 
-impl Default for NavBakeSettings {
+impl Default for NavBake3dSettings {
     fn default() -> Self {
         Self {
             agent_radius: 0.3,
@@ -56,7 +56,7 @@ impl Default for NavBakeSettings {
 
 /// Triangle input from static level geometry. Mesh winding is counterclockwise outwards.
 #[derive(Clone, Debug, Default)]
-pub struct NavBakeGeometry {
+pub struct NavBake3dGeometry {
     vertices: Vec<Vec3A>,
     indices: Vec<UVec3>,
     areas: BakeAreas,
@@ -156,12 +156,12 @@ pub enum NavBakeError {
         source: Box<dyn std::error::Error + Send + Sync>,
     },
     #[error(transparent)]
-    Collider(#[from] nara_physics3d::PhysicsError),
+    Collider(#[from] nara_physics3d::PhysicsError3d),
     #[error(transparent)]
     Asset(#[from] NavMeshError),
 }
 
-impl NavBakeGeometry {
+impl NavBake3dGeometry {
     /// Sets the annotations shared by standalone and tiled bakes of this geometry.
     pub fn with_areas(
         mut self,
@@ -318,13 +318,13 @@ impl NavBakeGeometry {
     }
 
     /// Generates an NNAV-ready walkable surface. Run this on a worker for large dynamic bakes.
-    pub fn bake(self, settings: NavBakeSettings) -> Result<NavMeshAsset, NavBakeError> {
+    pub fn bake(self, settings: NavBake3dSettings) -> Result<NavMesh3dAsset, NavBakeError> {
         self.bake_with_navigation(settings, Vec::new())
     }
 
     pub(super) fn build_polygons(
         self,
-        settings: NavBakeSettings,
+        settings: NavBake3dSettings,
     ) -> Result<PolygonNavmesh, NavBakeError> {
         if self.indices.is_empty() {
             return Err(NavBakeError::Empty);
@@ -371,9 +371,9 @@ impl NavBakeGeometry {
 
     fn bake_with_navigation(
         self,
-        settings: NavBakeSettings,
+        settings: NavBake3dSettings,
         links: Vec<LinkDeclaration>,
-    ) -> Result<NavMeshAsset, NavBakeError> {
+    ) -> Result<NavMesh3dAsset, NavBakeError> {
         let area_costs = self.areas.costs;
         let polygons = self.build_polygons(settings)?;
         polygon_asset(polygons, area_costs, links)
@@ -384,7 +384,7 @@ fn polygon_asset(
     polygons: PolygonNavmesh,
     area_costs: [f32; AREA_COUNT],
     links: Vec<LinkDeclaration>,
-) -> Result<NavMeshAsset, NavBakeError> {
+) -> Result<NavMesh3dAsset, NavBakeError> {
     let scale = Vec3::new(polygons.cell_size, polygons.cell_height, polygons.cell_size);
     let origin = Vec3::from_array(polygons.aabb.min.to_array());
     let vertices = polygons
@@ -440,9 +440,9 @@ fn build_polygons(
 pub fn bake_nav_mesh_from_heightfield(
     field: &Heightfield3dAsset,
     transform: Transform3d,
-    settings: NavBakeSettings,
-) -> Result<NavMeshAsset, NavBakeError> {
-    let mut geometry = NavBakeGeometry::default();
+    settings: NavBake3dSettings,
+) -> Result<NavMesh3dAsset, NavBakeError> {
+    let mut geometry = NavBake3dGeometry::default();
     geometry.extend_heightfield(field, transform)?;
     geometry.bake(settings)
 }
@@ -453,7 +453,7 @@ fn bake_faces(
     areas: &[AreaType],
     area_costs: [f32; AREA_COUNT],
     links: Vec<LinkDeclaration>,
-) -> Result<NavMeshAsset, NavBakeError> {
+) -> Result<NavMesh3dAsset, NavBakeError> {
     if faces.len() != areas.len() {
         return Err(NavMeshError::InvalidAreaCount.into());
     }
@@ -480,14 +480,14 @@ fn bake_faces(
     if triangles.is_empty() {
         return Err(NavBakeError::Empty);
     }
-    Ok(NavMeshAsset::new(vertices, triangles)?.with_navigation(
+    Ok(NavMesh3dAsset::new(vertices, triangles)?.with_navigation(
         triangle_areas,
         area_costs,
         links,
     )?)
 }
 
-impl NavBakeSettings {
+impl NavBake3dSettings {
     fn config(self, bounds: Aabb3d, tiled: bool) -> Result<Config, NavBakeError> {
         let Self {
             agent_radius,

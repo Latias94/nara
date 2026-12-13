@@ -1,8 +1,8 @@
 use std::time::Duration;
 
 use nara_app::{
-    App, CoreStage, FixedTime, FixedUpdateSet, Plugin, PluginCategory, PluginDeclaration,
-    PluginError, PluginId, VirtualTime,
+    App, CoreStage, FixedSimSet, FixedUpdateSet, Plugin, PluginCategory, PluginDeclaration,
+    PluginError, PluginId, SimClock,
 };
 use nara_asset::{
     ASSET_PLUGIN_ID, AssetError, AssetLoadSet, AssetProductRef, AssetServer, AssetSlotRevision,
@@ -22,8 +22,8 @@ use nara_scene::{
 };
 
 use super::{
-    AnimationTargetEntities, AnimationTargetScope, KeyframeValue, PropertyAnimationClip,
-    PropertyAnimationLoader, PropertyMarker, PropertyPlaybackMode,
+    AnimationTargetEntities, AnimationTargetScope, ClockDeltas, KeyframeValue,
+    PropertyAnimationClip, PropertyAnimationLoader, PropertyMarker, PropertyPlaybackMode,
     graph::{
         self, AnimationEvent, AnimationGraphAssetLoader, AnimationGraphPlayer, AnimationStateEvent,
     },
@@ -46,7 +46,7 @@ pub(super) use blend::BlendValue;
 #[cfg(test)]
 use markers::visit_markers;
 use markers::write_markers;
-pub(super) use markers::{MarkerBudget, scan_markers};
+pub(super) use markers::{MarkerBudget, MarkerTracks, scan_markers};
 use playback::Playback;
 use properties::{PrepareProperty, PropertyApplier};
 pub use properties::{
@@ -67,23 +67,15 @@ const ID: PluginId = PluginId::new("nara.property-animation");
 const DECLARATION: PluginDeclaration =
     PluginDeclaration::new(ID, PluginCategory::Runtime).requires_plugins(&[ASSET_PLUGIN_ID]);
 
-/// Which clock advances an animation. Fixed animation can drive simulation components.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum AnimationClock {
-    #[default]
-    Fixed,
-    Virtual,
-}
-
-/// Property animation and tweening run before step consumers or frame extraction.
+/// Property animation, graph sampling, and tweens for the fixed and frame schedules.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, SystemSet)]
 pub enum AnimationSet {
     Fixed,
-    Virtual,
+    Frame,
 }
 
 /// Hydrates authored players after scene and asset publication in `TaskUpdate`, and before
-/// sampling in the fixed prepare stage.
+/// fixed sampling.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, SystemSet)]
 pub struct AnimationHydrationSet;
 
@@ -104,7 +96,7 @@ pub enum PropertyAnimationEvent {
 #[derive(Component)]
 pub struct AnimationPlayer {
     playback: Playback,
-    pub clock: AnimationClock,
+    pub clock: SimClock,
     speed: f32,
     playing: bool,
     error: Option<PropertyAnimationError>,
@@ -120,7 +112,7 @@ impl AnimationPlayer {
     pub const fn new(clip: Handle<PropertyAnimationClip>) -> Self {
         Self {
             playback: Playback::new(clip),
-            clock: AnimationClock::Fixed,
+            clock: SimClock::Fixed,
             speed: 1.0,
             playing: true,
             error: None,
@@ -267,7 +259,7 @@ impl AnimationPlayer {
     }
 }
 
-#[derive(Debug, thiserror::Error)]
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum PropertyAnimationError {
     #[error("animation speed must be finite and nonnegative")]
     InvalidSpeed,
@@ -301,7 +293,7 @@ impl From<SchemaPropertyError> for PropertyAnimationError {
     }
 }
 
-/// Registers the property loader, field writers, and fixed and virtual clocks.
+/// Registers the animation loaders, field writers, and playback systems.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct AnimationPlugin;
 
@@ -328,10 +320,11 @@ impl Plugin for AnimationPlugin {
             .configure_sets(
                 CoreStage::FixedUpdate,
                 (
-                    AnimationSet::Fixed.in_set(FixedUpdateSet::Prepare),
+                    AnimationSet::Fixed.in_set(FixedSimSet::AnimationSample),
                     AnimationHydrationSet
                         .in_set(FixedUpdateSet::Prepare)
                         .before(AnimationSet::Fixed),
+                    graph::AnimationRootMotionSet.in_set(FixedSimSet::RootMotion),
                 ),
             )?
             .add_systems(
@@ -345,10 +338,14 @@ impl Plugin for AnimationPlugin {
                     .in_set(AnimationSet::Fixed),
             )?
             .add_systems(
+                CoreStage::FixedUpdate,
+                graph::publish_fixed_root_motion.in_set(graph::AnimationRootMotionSet),
+            )?
+            .add_systems(
                 CoreStage::Update,
-                (advance_virtual, graph::advance_virtual)
+                (advance_frame, graph::advance_frame)
                     .chain()
-                    .in_set(AnimationSet::Virtual),
+                    .in_set(AnimationSet::Frame),
             )?;
         Ok(())
     }
@@ -503,25 +500,24 @@ pub(super) fn advance_fixed(
     query: &mut ActivePlayers,
     scratch: Local<Vec<Entity>>,
 ) {
-    let delta = world.resource::<FixedTime>().delta();
-    advance_players(world, query, scratch, AnimationClock::Fixed, delta);
+    let deltas = ClockDeltas::fixed(world);
+    advance_players(world, query, scratch, deltas);
 }
 
-pub(super) fn advance_virtual(
+pub(super) fn advance_frame(
     world: &mut World,
     query: &mut ActivePlayers,
     scratch: Local<Vec<Entity>>,
 ) {
-    let delta = world.resource::<VirtualTime>().delta;
-    advance_players(world, query, scratch, AnimationClock::Virtual, delta);
+    let deltas = ClockDeltas::frame(world);
+    advance_players(world, query, scratch, deltas);
 }
 
 fn advance_players(
     world: &mut World,
     query: &mut ActivePlayers,
     mut scratch: Local<Vec<Entity>>,
-    clock: AnimationClock,
-    delta: Duration,
+    deltas: ClockDeltas,
 ) {
     scratch.clear();
     scratch.extend(query.iter(world));
@@ -529,9 +525,9 @@ fn advance_players(
         let Some(player) = world.get::<AnimationPlayer>(entity) else {
             continue;
         };
-        if !player.playing || player.clock != clock {
+        let Some(delta) = deltas.get(player.clock).filter(|_| player.playing) else {
             continue;
-        }
+        };
         let scaled_delta =
             Duration::try_from_secs_f64(delta.as_secs_f64() * f64::from(player.speed))
                 .unwrap_or(Duration::MAX);

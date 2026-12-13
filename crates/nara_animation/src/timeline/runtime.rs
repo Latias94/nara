@@ -4,8 +4,8 @@ use std::{
 };
 
 use nara_app::{
-    App, CoreStage, FixedTime, FixedUpdateSet, Plugin, PluginCategory, PluginDeclaration,
-    PluginError, PluginId, RealTime, VirtualTime,
+    App, CoreStage, FixedSimSet, FixedTime, FixedUpdateSet, Plugin, PluginCategory,
+    PluginDeclaration, PluginError, PluginId, RealTime, SimClock, VirtualTime,
 };
 use nara_asset::{
     AssetAppExt, AssetDependencyEdge, AssetDependencyKind, AssetLoadContext, AssetLoader,
@@ -136,14 +136,6 @@ pub enum TimelineLoopMode {
     PingPong,
 }
 
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-pub enum TimelineClock {
-    #[default]
-    Virtual,
-    Fixed,
-    Real,
-}
-
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum TimelinePlaybackError {
@@ -182,7 +174,7 @@ pub struct TimelinePlayer {
     pub time_secs: f32,
     pub speed: f32,
     pub loop_mode: TimelineLoopMode,
-    pub clock: TimelineClock,
+    pub clock: SimClock,
     cursor: Option<Cursor>,
     seek: Option<Seek>,
     revision: Option<(Handle<TimelineAsset>, AssetSlotRevision)>,
@@ -200,7 +192,7 @@ impl TimelinePlayer {
             time_secs: 0.0,
             speed: 1.0,
             loop_mode: TimelineLoopMode::Once,
-            clock: TimelineClock::Virtual,
+            clock: SimClock::Virtual,
             cursor: None,
             seek: None,
             revision: None,
@@ -354,19 +346,19 @@ impl Plugin for TimelinePlugin {
                 CoreStage::FixedUpdate,
                 (
                     TimelineUpdateSet::Prepare
-                        .in_set(FixedUpdateSet::Prepare)
+                        .in_set(FixedSimSet::AnimationSample)
                         .after(AnimationHydrationSet)
                         .before(AnimationSet::Fixed),
                     TimelineUpdateSet::Commit
-                        .in_set(FixedUpdateSet::Prepare)
+                        .in_set(FixedSimSet::AnimationSample)
                         .after(AnimationSet::Fixed),
                 ),
             )?
             .configure_sets(
                 CoreStage::Update,
                 (
-                    TimelineUpdateSet::Prepare.before(AnimationSet::Virtual),
-                    TimelineUpdateSet::Commit.after(AnimationSet::Virtual),
+                    TimelineUpdateSet::Prepare.before(AnimationSet::Frame),
+                    TimelineUpdateSet::Commit.after(AnimationSet::Frame),
                 ),
             )?
             .add_systems(
@@ -425,7 +417,7 @@ struct Controls {
     time_secs: f32,
     speed: f32,
     loop_mode: TimelineLoopMode,
-    clock: TimelineClock,
+    clock: SimClock,
 }
 
 impl From<&TimelinePlayer> for Controls {
@@ -580,7 +572,7 @@ impl FromWorld for Players {
 fn prepare_fixed(world: &mut World, mut query: Local<Players>, scratch: Local<Vec<Entity>>) {
     let delta = world.resource::<FixedTime>().delta().as_secs_f64();
     prepare(world, &mut query.0, scratch, |clock| {
-        (clock == TimelineClock::Fixed).then_some(delta)
+        (clock == SimClock::Fixed).then_some(delta)
     });
 }
 
@@ -588,9 +580,9 @@ fn prepare_frame(world: &mut World, mut query: Local<Players>, scratch: Local<Ve
     let virtual_delta = world.resource::<VirtualTime>().delta.as_secs_f64();
     let real_delta = world.resource::<RealTime>().delta.as_secs_f64();
     prepare(world, &mut query.0, scratch, |clock| match clock {
-        TimelineClock::Virtual => Some(virtual_delta),
-        TimelineClock::Real => Some(real_delta),
-        TimelineClock::Fixed => None,
+        SimClock::Virtual => Some(virtual_delta),
+        SimClock::Real => Some(real_delta),
+        SimClock::Fixed => None,
     });
 }
 
@@ -598,7 +590,7 @@ fn prepare(
     world: &mut World,
     query: &mut QueryState<Entity, With<TimelinePlayer>>,
     mut scratch: Local<Vec<Entity>>,
-    delta: impl Fn(TimelineClock) -> Option<f64>,
+    delta: impl Fn(SimClock) -> Option<f64>,
 ) {
     clean_up(world);
     scratch.clear();

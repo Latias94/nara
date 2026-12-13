@@ -1,195 +1,172 @@
 use std::time::Duration;
 
-use nara_ecs::{DetectChangesMut, Entity, Local, Messages, World};
+use nara_ecs::{Entity, Local, Messages, QueryState, With, World};
 
 use super::{
-    ActiveConcurrentTweens, ActiveTweenSequences, ActiveTweens2d, ActiveTweens3d, Tween2d, Tween3d,
-    TweenFinished, TweenRepeat, TweenSequence, Tweens,
+    ActiveConcurrentTweens, ActiveTweenSequences, SingleTween, TweenCore, TweenEvent, TweenId,
+    TweenRepeat, TweenSequence, TweenTracks, Tweens, lifecycle::publish_cancellations,
 };
-use crate::{AnimationClock, PropertyAnimationError, player::is_native_transform_track};
+use crate::{ClockDeltas, PropertyAnimationError, SimClock, player::is_native_transform_track};
 
 const MAX_SEQUENCE_STEPS_PER_UPDATE: usize = 256;
 
-pub(super) fn advance_tweens_2d(
-    world: &mut World,
-    query: &mut ActiveTweens2d,
-    mut scratch: Local<Vec<Entity>>,
-    clock: AnimationClock,
-    delta: Duration,
-) {
-    scratch.clear();
-    scratch.extend(query.iter(world));
-    for &entity in scratch.iter() {
-        let Some(mut tween) = world.get_mut::<Tween2d>(entity) else {
-            continue;
-        };
-        if tween.clock != clock
-            || tween.core.paused
-            || tween.core.finished
-            || tween.core.error.is_some()
-        {
-            continue;
+struct TweenSample {
+    id: TweenId,
+    elapsed: Duration,
+    progress: f32,
+    finished: bool,
+    tracks: TweenTracks,
+}
+
+impl TweenSample {
+    fn prepare(
+        core: &mut TweenCore,
+        entity: Entity,
+        clock: SimClock,
+        delta: Duration,
+    ) -> Result<Option<Self>, TweenEvent> {
+        if core.life.ended {
+            return Ok(None);
         }
-        let elapsed = tween
-            .core
-            .elapsed
-            .saturating_add(tween.core.scaled_delta(delta));
-        let Some((progress, finished)) = tween.core.evaluate(elapsed) else {
-            tween.core.elapsed = elapsed;
-            continue;
-        };
-        let tracks = tween.core.tracks.clone();
-        tween.bypass_change_detection().core.sampling = true;
-        let applied = tracks.apply(world, entity, progress);
-        let Some(mut tween) = world.get_mut::<Tween2d>(entity) else {
-            continue;
-        };
-        if !tween.core.sampling {
-            continue;
+        if let Some(error) = &core.error {
+            return Err(core.life.fail(entity, clock, error.clone()));
         }
-        tween.bypass_change_detection().core.sampling = false;
+        if core.paused {
+            return Ok(None);
+        }
+        let elapsed = core.elapsed.saturating_add(core.scaled_delta(delta));
+        let Some((progress, finished)) = core.evaluate(elapsed) else {
+            core.elapsed = elapsed;
+            return Ok(None);
+        };
+        Ok(Some(Self {
+            id: core.life.id,
+            elapsed,
+            progress,
+            finished,
+            tracks: core.tracks.clone(),
+        }))
+    }
+
+    fn commit(
+        self,
+        core: &mut TweenCore,
+        entity: Entity,
+        clock: SimClock,
+        applied: Result<bool, PropertyAnimationError>,
+    ) -> Option<TweenEvent> {
+        if core.life.id != self.id || core.life.ended {
+            return None;
+        }
         match applied {
-            Ok(true) => {}
-            Ok(false) => continue,
-            Err(error) => {
-                tween.core.error = Some(error);
-                continue;
+            Ok(true) => {
+                core.elapsed = self.elapsed;
+                core.finished = self.finished;
+                self.finished.then(|| core.life.finish(entity, clock))
             }
-        }
-        tween.core.elapsed = elapsed;
-        tween.core.finished = finished;
-        if finished {
-            world
-                .resource_mut::<Messages<TweenFinished>>()
-                .write(TweenFinished { entity });
+            Ok(false) => None,
+            Err(error) => {
+                core.error = Some(error.clone());
+                Some(core.life.fail(entity, clock, error))
+            }
         }
     }
 }
 
-pub(super) fn advance_tweens_3d(
+fn advance_slot(
     world: &mut World,
-    query: &mut ActiveTweens3d,
+    entity: Entity,
+    deltas: ClockDeltas,
+    get: impl Fn(&mut World) -> Option<(&mut TweenCore, SimClock)>,
+) {
+    let Some((core, clock)) = get(world) else {
+        return;
+    };
+    let cancellations = std::mem::take(&mut core.life.cancellations);
+    let prepared = deltas.get(clock).map_or(Ok(None), |delta| {
+        TweenSample::prepare(core, entity, clock, delta)
+    });
+    publish_cancellations(world, entity, cancellations);
+    let sample = match prepared {
+        Ok(Some(sample)) => sample,
+        Ok(None) => return,
+        Err(event) => {
+            world.resource_mut::<Messages<TweenEvent>>().write(event);
+            return;
+        }
+    };
+    let applied = sample.tracks.apply(world, entity, sample.progress);
+    if let Some((core, _)) = get(world)
+        && let Some(event) = sample.commit(core, entity, clock, applied)
+    {
+        world.resource_mut::<Messages<TweenEvent>>().write(event);
+    }
+}
+
+pub(super) fn advance_single<T: SingleTween>(
+    world: &mut World,
+    query: &mut QueryState<Entity, With<T>>,
     mut scratch: Local<Vec<Entity>>,
-    clock: AnimationClock,
-    delta: Duration,
+    deltas: ClockDeltas,
 ) {
     scratch.clear();
     scratch.extend(query.iter(world));
     for &entity in scratch.iter() {
-        let Some(mut tween) = world.get_mut::<Tween3d>(entity) else {
-            continue;
-        };
-        if tween.clock != clock
-            || tween.core.paused
-            || tween.core.finished
-            || tween.core.error.is_some()
-        {
-            continue;
-        }
-        let elapsed = tween
-            .core
-            .elapsed
-            .saturating_add(tween.core.scaled_delta(delta));
-        let Some((progress, finished)) = tween.core.evaluate(elapsed) else {
-            tween.core.elapsed = elapsed;
-            continue;
-        };
-        let tracks = tween.core.tracks.clone();
-        tween.bypass_change_detection().core.sampling = true;
-        let applied = tracks.apply(world, entity, progress);
-        let Some(mut tween) = world.get_mut::<Tween3d>(entity) else {
-            continue;
-        };
-        if !tween.core.sampling {
-            continue;
-        }
-        tween.bypass_change_detection().core.sampling = false;
-        match applied {
-            Ok(true) => {}
-            Ok(false) => continue,
-            Err(error) => {
-                tween.core.error = Some(error);
-                continue;
-            }
-        }
-        tween.core.elapsed = elapsed;
-        tween.core.finished = finished;
-        if finished {
-            world
-                .resource_mut::<Messages<TweenFinished>>()
-                .write(TweenFinished { entity });
-        }
+        advance_slot(world, entity, deltas, |world| {
+            let tween = world.get_mut::<T>(entity)?.into_inner();
+            let clock = tween.clock();
+            Some((tween.core_mut(), clock))
+        });
     }
+}
+
+#[derive(Default)]
+pub(super) struct ConcurrentScratch {
+    entities: Vec<Entity>,
+    ids: Vec<TweenId>,
 }
 
 pub(super) fn advance_concurrent_tweens(
     world: &mut World,
     query: &mut ActiveConcurrentTweens,
-    mut scratch: Local<Vec<Entity>>,
-    clock: AnimationClock,
-    delta: Duration,
+    mut scratch: Local<ConcurrentScratch>,
+    deltas: ClockDeltas,
 ) {
-    scratch.clear();
-    scratch.extend(query.iter(world));
-    for &entity in scratch.iter() {
-        let slot_count = world.get::<Tweens>(entity).map_or(0, |t| t.slots.len());
-        let mut any_finished = false;
-        for index in 0..slot_count {
-            let (elapsed, progress, finished, tracks) = {
-                let Some(mut tweens) = world.get_mut::<Tweens>(entity) else {
-                    break;
-                };
-                let Some(slot) = tweens.slots.get_mut(index) else {
-                    break;
-                };
-                if slot.core.clock != clock
-                    || slot.core.paused
-                    || slot.core.finished
-                    || slot.core.error.is_some()
+    let ConcurrentScratch { entities, ids } = &mut *scratch;
+    entities.clear();
+    entities.extend(query.iter(world));
+    for &entity in entities.iter() {
+        let Some(mut tweens) = world.get_mut::<Tweens>(entity) else {
+            continue;
+        };
+        ids.clear();
+        ids.extend(tweens.slots.iter().map(|slot| slot.core.life.id));
+        let cancellations = std::mem::take(&mut tweens.cancellations);
+        publish_cancellations(world, entity, cancellations);
+        for (index, &id) in ids.iter().enumerate() {
+            // A custom writer may remove, replace, or reorder slots during a sample.
+            advance_slot(world, entity, deltas, |world| {
+                let tweens = world.get_mut::<Tweens>(entity)?.into_inner();
+                let index = if tweens
+                    .slots
+                    .get(index)
+                    .is_some_and(|slot| slot.core.life.id == id)
                 {
-                    continue;
-                }
-                let elapsed = slot
-                    .core
-                    .elapsed
-                    .saturating_add(slot.core.scaled_delta(delta));
-                let Some((progress, finished)) = slot.core.evaluate(elapsed) else {
-                    slot.core.elapsed = elapsed;
-                    continue;
+                    index
+                } else {
+                    tweens
+                        .slots
+                        .iter()
+                        .position(|slot| slot.core.life.id == id)?
                 };
-                let tracks = slot.core.tracks.clone();
-                slot.core.sampling = true;
-                (elapsed, progress, finished, tracks)
-            };
-            let applied = tracks.apply(world, entity, progress);
-            let Some(mut tweens) = world.get_mut::<Tweens>(entity) else {
-                break;
-            };
-            let Some(slot) = tweens.slots.get_mut(index) else {
-                break;
-            };
-            if !slot.core.sampling {
-                continue;
-            }
-            slot.core.sampling = false;
-            match applied {
-                Ok(true) => {}
-                Ok(false) => continue,
-                Err(error) => {
-                    slot.core.error = Some(error);
-                    continue;
-                }
-            }
-            slot.core.elapsed = elapsed;
-            slot.core.finished = finished;
-            if finished {
-                any_finished = true;
-            }
+                let core = &mut tweens.slots[index].core;
+                let clock = core.clock;
+                Some((core, clock))
+            });
         }
-        if any_finished {
-            world
-                .resource_mut::<Messages<TweenFinished>>()
-                .write(TweenFinished { entity });
+        if let Some(mut tweens) = world.get_mut::<Tweens>(entity) {
+            let cancellations = std::mem::take(&mut tweens.cancellations);
+            publish_cancellations(world, entity, cancellations);
         }
     }
 }
@@ -275,18 +252,23 @@ pub(super) fn advance_tween_sequences(
     world: &mut World,
     query: &mut ActiveTweenSequences,
     mut scratch: Local<Vec<Entity>>,
-    clock: AnimationClock,
-    delta: Duration,
+    deltas: ClockDeltas,
 ) {
     scratch.clear();
     scratch.extend(query.iter(world));
     for &entity in scratch.iter() {
+        if let Some(mut seq) = world.get_mut::<TweenSequence>(entity) {
+            let cancellations = std::mem::take(&mut seq.life.cancellations);
+            publish_cancellations(world, entity, cancellations);
+        }
         let Some(seq) = world.get::<TweenSequence>(entity) else {
             continue;
         };
-        if seq.clock != clock || seq.paused || seq.finished || seq.error.is_some() {
+        let clock = seq.clock;
+        let Some(delta) = deltas.get(clock).filter(|_| !seq.paused && !seq.life.ended) else {
             continue;
-        }
+        };
+        let id = seq.life.id;
         let mut remaining = delta.saturating_add(seq.pending_delta);
         let mut period = None;
         let first = if seq.reverse {
@@ -319,7 +301,7 @@ pub(super) fn advance_tween_sequences(
                     seq.pending_delta = remaining;
                     break;
                 }
-                if seq.clock != clock || seq.paused || seq.finished || seq.error.is_some() {
+                if seq.clock != clock || seq.paused || seq.life.ended {
                     break;
                 }
                 let zero_limit = matches!(
@@ -328,23 +310,22 @@ pub(super) fn advance_tween_sequences(
                 );
                 if seq.steps.is_empty() || zero_limit {
                     seq.finished = true;
-                    world
-                        .resource_mut::<Messages<TweenFinished>>()
-                        .write(TweenFinished { entity });
+                    let event = seq.life.finish(entity, clock);
+                    world.resource_mut::<Messages<TweenEvent>>().write(event);
                     break;
                 }
                 let step_index = seq.current;
                 let reverse = seq.reverse;
                 let Some(step) = seq.steps.get_mut(step_index) else {
                     seq.finished = true;
+                    let event = seq.life.finish(entity, clock);
+                    world.resource_mut::<Messages<TweenEvent>>().write(event);
                     break;
                 };
-                if !step.valid {
-                    seq.error = Some(PropertyAnimationError::InvalidTweenEndpoints);
-                    break;
-                }
-                if step.error.is_some() {
-                    seq.error = step.error.take();
+                if let Some(error) = step.error.clone() {
+                    seq.error = Some(error.clone());
+                    let event = seq.life.fail(entity, clock, error);
+                    world.resource_mut::<Messages<TweenEvent>>().write(event);
                     break;
                 }
                 let scaled = step.scaled_delta(remaining);
@@ -384,7 +365,6 @@ pub(super) fn advance_tween_sequences(
                     raw_progress
                 };
                 let tracks = step.tracks.clone();
-                step.sampling = true;
                 (
                     step_index,
                     clamped_elapsed,
@@ -403,24 +383,26 @@ pub(super) fn advance_tween_sequences(
                 period = Some(
                     world
                         .get::<TweenSequence>(entity)
+                        .filter(|seq| seq.life.id == id && !seq.life.ended)
                         .and_then(|seq| SequencePeriod::detect(world, seq)),
                 );
             }
             let Some(mut seq) = world.get_mut::<TweenSequence>(entity) else {
                 break;
             };
+            if seq.life.id != id || seq.life.ended {
+                break;
+            }
             let Some(step) = seq.steps.get_mut(step_index) else {
                 break;
             };
-            if !step.sampling {
-                break;
-            }
-            step.sampling = false;
             match applied {
                 Ok(true) => {}
                 Ok(false) => break,
                 Err(error) => {
-                    seq.error = Some(error);
+                    seq.error = Some(error.clone());
+                    let event = seq.life.fail(entity, clock, error);
+                    world.resource_mut::<Messages<TweenEvent>>().write(event);
                     break;
                 }
             }
@@ -444,7 +426,7 @@ pub(super) fn advance_tween_sequences(
             };
             if let Some(next) = next_step {
                 seq.current = next;
-                seq.steps[next].restart();
+                seq.steps[next].reset_progress();
             } else {
                 seq.completed_cycles = seq.completed_cycles.saturating_add(1);
                 let repeat_again = match seq.repeat {
@@ -460,7 +442,7 @@ pub(super) fn advance_tween_sequences(
                     }
                     seq.current = if seq.reverse { seq.steps.len() - 1 } else { 0 };
                     let current = seq.current;
-                    seq.steps[current].restart();
+                    seq.steps[current].reset_progress();
                     if let Some(Some(period)) = &period {
                         let passes = sampled_passes.map_or(0, |passes| passes + 1);
                         if passes == period.passes {
@@ -472,9 +454,8 @@ pub(super) fn advance_tween_sequences(
                     }
                 } else {
                     seq.finished = true;
-                    world
-                        .resource_mut::<Messages<TweenFinished>>()
-                        .write(TweenFinished { entity });
+                    let event = seq.life.finish(entity, clock);
+                    world.resource_mut::<Messages<TweenEvent>>().write(event);
                     break;
                 }
             }

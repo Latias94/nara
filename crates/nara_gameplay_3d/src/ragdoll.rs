@@ -218,7 +218,8 @@ pub const RAGDOLL_3D_PLUGIN_ID: PluginId = PluginId::new("nara.gameplay.ragdoll-
 pub enum Ragdoll3dSet {
     /// Restores animation inputs before fixed or virtual animation. Undo later pose constraints first.
     RestorePose,
-    /// Reconciles proxies after fixed animation and character motion, before body synchronization.
+    /// Reconciles proxies before body synchronization, using current character motion and the
+    /// last committed animation pose.
     PrepareBodies,
     /// Publishes physics poses during fixed finalization and again in PostUpdate, before IK.
     ApplyPose,
@@ -249,13 +250,13 @@ impl Plugin for Ragdoll3dPlugin {
                     prepare_bodies
                         .in_set(Ragdoll3dSet::PrepareBodies)
                         .in_set(Physics3dSet::Step)
-                        .after(AnimationRetargetSet)
                         .after(Physics3dSet::DriveCharacters)
                         .before(Physics3dSet::SimulateBodies),
                     apply_pose
                         .in_set(Ragdoll3dSet::ApplyPose)
                         .in_set(FixedUpdateSet::Finalize)
                         .after(Physics3dSet::Step)
+                        .after(AnimationRetargetSet)
                         .before(SpatialSet::AfterFixed),
                 ),
             )?
@@ -263,7 +264,7 @@ impl Plugin for Ragdoll3dPlugin {
                 CoreStage::Update,
                 restore_pose
                     .in_set(Ragdoll3dSet::RestorePose)
-                    .before(AnimationSet::Virtual),
+                    .before(AnimationSet::Frame),
             )?
             .add_systems(
                 WorldOriginRebase,

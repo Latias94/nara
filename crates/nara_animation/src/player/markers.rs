@@ -1,4 +1,4 @@
-use std::{ops::ControlFlow, time::Duration};
+use std::{cmp::Ordering, iter, ops::ControlFlow, time::Duration};
 
 use nara_asset::Handle;
 use nara_ecs::{Entity, Messages};
@@ -35,7 +35,7 @@ pub(crate) fn visit_markers(
 ) {
     let mut budget = MarkerBudget::new(MARKER_LIMIT_PER_TICK, MARKER_LIMIT_PER_TICK);
     scan_markers(
-        clip,
+        MarkerTracks { clip, overlay: &[] },
         mode,
         first,
         before,
@@ -67,9 +67,14 @@ impl MarkerBudget {
     }
 }
 
+pub(crate) struct MarkerTracks<'a> {
+    pub clip: &'a PropertyAnimationClip,
+    pub overlay: &'a [PropertyMarker],
+}
+
 /// Visits crossed markers in clip traversal order. The visitor counts an emission or stops.
 pub(crate) fn scan_markers(
-    clip: &PropertyAnimationClip,
+    MarkerTracks { clip, overlay }: MarkerTracks<'_>,
     mode: PropertyPlaybackMode,
     first: bool,
     before: Duration,
@@ -77,8 +82,9 @@ pub(crate) fn scan_markers(
     budget: &mut MarkerBudget,
     mut visit: impl FnMut(u128, &PropertyMarker) -> ControlFlow<(), bool>,
 ) {
-    let markers = clip.markers();
-    if markers.is_empty() || !budget.available() {
+    let overlay = &overlay[..overlay.partition_point(|marker| marker.time <= clip.duration())];
+    let tracks = [clip.markers(), overlay];
+    if tracks.iter().all(|markers| markers.is_empty()) || !budget.available() {
         return;
     }
     let from = before.as_nanos();
@@ -107,8 +113,11 @@ pub(crate) fn scan_markers(
     for index in first_cycle..=final_cycle {
         let start = index * cycle;
         let forward = |marker: &PropertyMarker| start + marker.time.as_nanos();
-        let lower = markers.partition_point(|marker| !crosses_start(forward(marker)));
-        for marker in &markers[lower..] {
+        let [baked, overlay] = tracks.map(|markers| {
+            let lower = markers.partition_point(|marker| !crosses_start(forward(marker)));
+            markers[lower..].iter()
+        });
+        for marker in merge_markers(baked, overlay, Ord::cmp) {
             let offset = forward(marker);
             if offset > to {
                 break;
@@ -118,12 +127,15 @@ pub(crate) fn scan_markers(
             }
         }
         if mode == PropertyPlaybackMode::PingPong {
-            let interior_start = markers.partition_point(|marker| marker.time.is_zero());
-            let interior_end = markers.partition_point(|marker| marker.time < clip.duration());
-            let interior = &markers[interior_start..interior_end];
             let backward = |marker: &PropertyMarker| start + cycle - marker.time.as_nanos();
-            let upper = interior.partition_point(|marker| crosses_start(backward(marker)));
-            for marker in interior[..upper].iter().rev() {
+            let [baked, overlay] = tracks.map(|markers| {
+                let interior_start = markers.partition_point(|marker| marker.time.is_zero());
+                let interior_end = markers.partition_point(|marker| marker.time < clip.duration());
+                let interior = &markers[interior_start..interior_end];
+                let upper = interior.partition_point(|marker| crosses_start(backward(marker)));
+                interior[..upper].iter().rev()
+            });
+            for marker in merge_markers(baked, overlay, |left, right| right.cmp(left)) {
                 let offset = backward(marker);
                 if offset > to {
                     break;
@@ -134,4 +146,25 @@ pub(crate) fn scan_markers(
             }
         }
     }
+}
+
+fn merge_markers<'a>(
+    baked: impl Iterator<Item = &'a PropertyMarker>,
+    overlay: impl Iterator<Item = &'a PropertyMarker>,
+    order: impl Fn(&PropertyMarker, &PropertyMarker) -> Ordering,
+) -> impl Iterator<Item = &'a PropertyMarker> {
+    let mut baked = baked.peekable();
+    let mut overlay = overlay.peekable();
+    iter::from_fn(move || match (baked.peek(), overlay.peek()) {
+        (Some(left), Some(right)) => match order(left, right) {
+            Ordering::Less => baked.next(),
+            Ordering::Greater => overlay.next(),
+            Ordering::Equal => {
+                overlay.next();
+                baked.next()
+            }
+        },
+        (Some(_), None) => baked.next(),
+        (None, _) => overlay.next(),
+    })
 }

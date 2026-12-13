@@ -3,11 +3,11 @@ use std::sync::Arc;
 use nara_asset::{AssetProductRef, AssetServer, AssetSlotRevision, Assets};
 use nara_ecs::{DetectChangesMut, Res, ResMut};
 
-use crate::{NavMeshAsset, NavMeshError, NavMeshQuery};
+use crate::{NavMesh3dAsset, NavMesh3dQuery, NavMeshError};
 
 use crate::asset::AssetBinding;
 
-impl NavMeshQuery {
+impl NavMesh3dQuery {
     /// Installs a resident navigation product, or refreshes it if the slot revision changed.
     /// `Ok(true)` publishes a complete new surface. `Ok(false)` keeps the current surface and
     /// handles. On error the current query remains usable. A successful replacement keeps the
@@ -20,7 +20,7 @@ impl NavMeshQuery {
         &mut self,
         product: AssetProductRef,
         server: &AssetServer,
-        assets: &Assets<NavMeshAsset>,
+        assets: &Assets<NavMesh3dAsset>,
     ) -> Result<bool, NavMeshError> {
         let handle = server
             .get_product_handle(product)
@@ -57,9 +57,9 @@ impl NavMeshQuery {
 }
 
 pub(crate) fn refresh_bound_mesh(
-    mut query: ResMut<NavMeshQuery>,
+    mut query: ResMut<NavMesh3dQuery>,
     server: Res<AssetServer>,
-    assets: Res<Assets<NavMeshAsset>>,
+    assets: Res<Assets<NavMesh3dAsset>>,
 ) {
     let Some((product, _)) = query.asset_binding() else {
         return;

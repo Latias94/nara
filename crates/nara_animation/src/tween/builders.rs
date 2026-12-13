@@ -3,16 +3,16 @@ use std::time::Duration;
 use nara_core::{Color, Quat, Vec2, Vec3};
 use nara_reflect::{ComponentFieldPath, Schema};
 
-use super::{Tween2d, Tween3d, TweenCore, TweenRepeat};
-use crate::{AnimationClock, Easing, KeyframeValue, PropertyAnimationError, SPRITE_COMPONENT_ID};
+use super::{Tween2d, Tween3d, TweenCore, TweenId, TweenRepeat};
+use crate::{Easing, KeyframeValue, PropertyAnimationError, SPRITE_COMPONENT_ID, SimClock};
 use nara_scene::spatial::{Transform2d, Transform3d};
 
 impl Tween2d {
     #[must_use]
-    pub const fn new(duration: Duration, easing: Easing) -> Self {
+    pub fn new(duration: Duration, easing: Easing) -> Self {
         Self {
             core: TweenCore::new(duration, easing),
-            clock: AnimationClock::Fixed,
+            clock: SimClock::Fixed,
         }
     }
 
@@ -23,7 +23,7 @@ impl Tween2d {
     }
 
     #[must_use]
-    pub const fn with_clock(mut self, clock: AnimationClock) -> Self {
+    pub const fn with_clock(mut self, clock: SimClock) -> Self {
         self.clock = clock;
         self.core.clock = clock;
         self
@@ -157,16 +157,27 @@ impl Tween2d {
     }
 
     pub fn restart(&mut self) {
-        self.core.restart();
+        self.core.life.restart(self.clock);
+        self.core.reset_progress();
+    }
+
+    #[must_use]
+    pub const fn id(&self) -> TweenId {
+        self.core.life.id
+    }
+
+    /// Stops this run and queues a cancellation for the tween schedule.
+    pub fn cancel(&mut self) {
+        self.core.life.cancel(self.clock);
     }
 }
 
 impl Tween3d {
     #[must_use]
-    pub const fn new(duration: Duration, easing: Easing) -> Self {
+    pub fn new(duration: Duration, easing: Easing) -> Self {
         Self {
             core: TweenCore::new(duration, easing),
-            clock: AnimationClock::Fixed,
+            clock: SimClock::Fixed,
         }
     }
 
@@ -177,7 +188,7 @@ impl Tween3d {
     }
 
     #[must_use]
-    pub const fn with_clock(mut self, clock: AnimationClock) -> Self {
+    pub const fn with_clock(mut self, clock: SimClock) -> Self {
         self.clock = clock;
         self.core.clock = clock;
         self
@@ -307,6 +318,17 @@ impl Tween3d {
     }
 
     pub fn restart(&mut self) {
-        self.core.restart();
+        self.core.life.restart(self.clock);
+        self.core.reset_progress();
+    }
+
+    #[must_use]
+    pub const fn id(&self) -> TweenId {
+        self.core.life.id
+    }
+
+    /// Stops this run and queues a cancellation for the tween schedule.
+    pub fn cancel(&mut self) {
+        self.core.life.cancel(self.clock);
     }
 }

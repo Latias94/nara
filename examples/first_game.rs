@@ -71,7 +71,7 @@ template GameHud {
     world.spawn(floor);
     app.init_resource::<HudStats>()?
         .bind_ui_resource::<HudStats>(id, "game")?
-        .add_systems(FixedUpdate, play.in_set(FixedUpdateSet::Prepare))?;
+        .add_systems(FixedUpdate, play.in_set(FixedSimSet::GameplayIntent))?;
     Ok(())
 }
 

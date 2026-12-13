@@ -13,6 +13,19 @@ pub use continuation::{
     RuntimeTimeContinuation, RuntimeTimeContinuationError, RuntimeTimeContinuationRejection,
 };
 
+/// Selects the time domain for a simulation consumer.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum SimClock {
+    /// Unscaled frame time.
+    #[default]
+    Real,
+    /// Scaled frame time.
+    Virtual,
+    /// Time advanced by simulation ticks.
+    Fixed,
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Resource)]
 pub struct RealTime {
     pub delta: Duration,

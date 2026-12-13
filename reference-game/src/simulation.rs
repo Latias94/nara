@@ -214,7 +214,7 @@ impl Round {
 pub(crate) struct PilotCharacter(TopDownCharacter);
 
 impl PilotCharacter {
-    pub(crate) fn new(radius: f32) -> Result<Self, nara::physics2d::PhysicsError> {
+    pub(crate) fn new(radius: f32) -> Result<Self, nara::physics2d::PhysicsError2d> {
         Ok(Self(TopDownCharacter::new(
             Collider2d::Circle { radius },
             0.1,

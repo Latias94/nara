@@ -4,7 +4,7 @@ use nara_app::{App, FixedTime};
 use nara_core::Quat;
 use nara_physics3d::{Physics3dPlugin, Sensor3d};
 
-use crate::NavMeshQuery;
+use crate::NavMesh3dQuery;
 
 use super::*;
 
@@ -20,7 +20,7 @@ fn heightfield_geometry_keeps_the_source_diagonal_and_upward_winding() {
         Arc::from([0.0, 2.0, 1.0, 9.0]),
     )
     .unwrap();
-    let mut geometry = NavBakeGeometry::default();
+    let mut geometry = NavBake3dGeometry::default();
     geometry
         .extend_heightfield(&field, Transform3d::IDENTITY)
         .unwrap();
@@ -52,8 +52,8 @@ fn heightfield_geometry_keeps_the_source_diagonal_and_upward_winding() {
     }
 }
 
-fn obstacle() -> NavBakeGeometry {
-    let mut geometry = NavBakeGeometry::default();
+fn obstacle() -> NavBake3dGeometry {
+    let mut geometry = NavBake3dGeometry::default();
     for (center, half_extents) in [
         (Vec3::new(0.0, -0.1, 0.0), Vec3::new(4.0, 0.1, 4.0)),
         (Vec3::new(0.0, 0.7, 0.0), Vec3::new(0.65, 0.7, 1.2)),
@@ -112,7 +112,7 @@ fn loose_contour_faces_are_filtered_without_losing_shared_portals() {
 
 #[test]
 fn recast_cooks_a_deterministic_route_around_a_solid_obstacle() {
-    let settings = NavBakeSettings {
+    let settings = NavBake3dSettings {
         agent_radius: 0.25,
         agent_height: 0.8,
         ..Default::default()
@@ -123,7 +123,7 @@ fn recast_cooks_a_deterministic_route_around_a_solid_obstacle() {
         mesh.encode_cooked(),
         geometry.bake(settings).unwrap().encode_cooked()
     );
-    let nav = NavMeshQuery::new(Arc::new(mesh)).unwrap();
+    let nav = NavMesh3dQuery::new(Arc::new(mesh)).unwrap();
     let route = nav
         .find_path(Vec3::NEG_X * 2.5, Vec3::X * 2.5, 0.3)
         .unwrap();
@@ -141,7 +141,7 @@ fn recast_cooks_a_deterministic_route_around_a_solid_obstacle() {
 #[test]
 fn excessively_fine_voxels_are_rejected_before_building_the_heightfield() {
     assert!(matches!(
-        obstacle().bake(NavBakeSettings {
+        obstacle().bake(NavBake3dSettings {
             agent_radius: 1e-8,
             ..Default::default()
         }),
@@ -152,7 +152,7 @@ fn excessively_fine_voxels_are_rejected_before_building_the_heightfield() {
 #[test]
 fn a_thin_tall_agent_can_cross_every_region_portal_on_a_sloped_ramp() {
     // Two wide landings give the watershed separate regions on either side of the narrow ramp.
-    let mut geometry = NavBakeGeometry::default();
+    let mut geometry = NavBake3dGeometry::default();
     for (x0, x1, y0, y1, half_width) in [
         (-0.9, -0.3, 0.0, 0.0, 0.28),
         (-0.3, 0.3, 0.0, 0.24, 0.08),
@@ -171,7 +171,7 @@ fn a_thin_tall_agent_can_cross_every_region_portal_on_a_sloped_ramp() {
             )
             .unwrap();
     }
-    let settings = NavBakeSettings {
+    let settings = NavBake3dSettings {
         agent_radius: 0.02,
         agent_height: 1.75,
         ..Default::default()
@@ -200,7 +200,7 @@ fn a_thin_tall_agent_can_cross_every_region_portal_on_a_sloped_ramp() {
     assert!(crosses_region, "the ramp must join distinct Recast regions");
     assert_eq!(mesh.edges().filter(|(_, portal)| *portal).count(), portals);
 
-    let nav = NavMeshQuery::new(Arc::new(mesh)).unwrap();
+    let nav = NavMesh3dQuery::new(Arc::new(mesh)).unwrap();
     let low = Vec3::new(-0.7, 0.0, 0.0);
     let high = Vec3::new(0.7, 0.24, 0.0);
     for (from, to) in [(low, high), (high, low)] {
@@ -212,7 +212,7 @@ fn a_thin_tall_agent_can_cross_every_region_portal_on_a_sloped_ramp() {
 
 #[test]
 fn voxel_bounds_distinguish_empty_grids_from_elevation_overflow() {
-    let settings = NavBakeSettings {
+    let settings = NavBake3dSettings {
         agent_radius: 0.25,
         agent_height: 0.75,
         max_step_height: 0.25,
@@ -241,14 +241,14 @@ fn voxel_bounds_distinguish_empty_grids_from_elevation_overflow() {
 #[test]
 fn clearance_requires_three_voxels_and_a_step_below_agent_height() {
     let bounds = Aabb3d::new([0.0; 3], [1.0; 3]);
-    let settings = NavBakeSettings {
+    let settings = NavBake3dSettings {
         agent_radius: 0.25,
         agent_height: 3.0 / 16.0,
         max_step_height: 0.0,
         ..Default::default()
     };
     assert_eq!(settings.config(bounds, false).unwrap().walkable_height, 3);
-    let thin_agent = NavBakeSettings {
+    let thin_agent = NavBake3dSettings {
         agent_radius: 0.02,
         agent_height: 1.75,
         max_step_height: 1.7,
@@ -257,11 +257,11 @@ fn clearance_requires_three_voxels_and_a_step_below_agent_height() {
     let config = thin_agent.config(bounds, false).unwrap();
     assert!(u32::from(config.walkable_height) + u32::from(config.walkable_climb) <= 255);
     for invalid in [
-        NavBakeSettings {
+        NavBake3dSettings {
             agent_height: 2.0 / 16.0,
             ..settings
         },
-        NavBakeSettings {
+        NavBake3dSettings {
             max_step_height: settings.agent_height,
             ..settings
         },
@@ -333,7 +333,7 @@ fn static_physics_restores_the_input_when_a_later_collider_exceeds_the_limit() {
     world.spawn(shape.clone());
     app.step_fixed(FixedTime::DEFAULT_TIMESTEP).unwrap();
 
-    let mut geometry = NavBakeGeometry::default();
+    let mut geometry = NavBake3dGeometry::default();
     geometry
         .extend_collider(&shape, PhysicsPose3d::IDENTITY)
         .unwrap();

@@ -31,7 +31,7 @@ fn product() -> AssetProductRef {
     )
 }
 
-fn islands(tag: u32) -> NavMeshAsset {
+fn islands(tag: u32) -> NavMesh3dAsset {
     let vertices = [0.0, 5.0]
         .into_iter()
         .flat_map(|x| {
@@ -43,7 +43,7 @@ fn islands(tag: u32) -> NavMeshAsset {
             ]
         })
         .collect();
-    NavMeshAsset::new(vertices, vec![[0, 1, 2], [0, 2, 3], [4, 5, 6], [4, 6, 7]])
+    NavMesh3dAsset::new(vertices, vec![[0, 1, 2], [0, 2, 3], [4, 5, 6], [4, 6, 7]])
         .unwrap()
         .with_navigation(
             vec![NavAreaId(0); 4],
@@ -73,16 +73,16 @@ fn source(product: AssetProductRef, bytes: &[u8]) -> RuntimeAssetSource {
     )
 }
 
-fn bound_app(product: AssetProductRef, mesh: &NavMeshAsset) -> (App, Handle<NavMeshAsset>) {
+fn bound_app(product: AssetProductRef, mesh: &NavMesh3dAsset) -> (App, Handle<NavMesh3dAsset>) {
     let mut app = App::new();
     app.add_plugins((AssetPlugin, Nav3dPlugin)).unwrap();
     app.set_asset_source(source(product, &mesh.encode_cooked()))
         .unwrap();
     let world = app.world_mut().unwrap();
-    let handle = load_asset_product_sync::<NavMeshAsset>(world, product).unwrap();
-    world.resource_scope(|world, mut query: Mut<NavMeshQuery>| {
+    let handle = load_asset_product_sync::<NavMesh3dAsset>(world, product).unwrap();
+    world.resource_scope(|world, mut query: Mut<NavMesh3dQuery>| {
         let server = world.resource::<AssetServer>();
-        let assets = world.resource::<Assets<NavMeshAsset>>();
+        let assets = world.resource::<Assets<NavMesh3dAsset>>();
         assert!(query.refresh_from_assets(product, server, assets).unwrap());
         assert!(!query.refresh_from_assets(product, server, assets).unwrap());
     });
@@ -94,7 +94,7 @@ fn runtime_reload_preserves_last_good_link_and_invalidates_handles_on_commit() {
     let product = product();
     let initial = islands(10);
     let (mut app, handle) = bound_app(product, &initial);
-    let query = app.world().resource::<NavMeshQuery>();
+    let query = app.world().resource::<NavMesh3dQuery>();
     let (bound_product, old_revision) = query.asset_binding().unwrap();
     assert_eq!(bound_product, product);
     let old_revision = old_revision.clone();
@@ -102,7 +102,7 @@ fn runtime_reload_preserves_last_good_link_and_invalidates_handles_on_commit() {
     let old_link = old_path.links()[0];
     assert_eq!(old_link.tag, 10);
 
-    let other_query = NavMeshQuery::new(Arc::new(initial)).unwrap();
+    let other_query = NavMesh3dQuery::new(Arc::new(initial)).unwrap();
     assert!(!other_query.is_path_current(&old_path));
     assert_ne!(
         other_query.find_path(TAKEOFF, GOAL, 0.0).unwrap().links()[0].id,
@@ -115,10 +115,10 @@ fn runtime_reload_preserves_last_good_link_and_invalidates_handles_on_commit() {
     bad_link[start_x..start_x + 4].copy_from_slice(&100.0_f32.to_le_bytes());
     app.set_asset_source(source(product, &bad_link)).unwrap();
     let error =
-        reload_asset_product_sync::<NavMeshAsset>(app.world_mut().unwrap(), product).unwrap_err();
+        reload_asset_product_sync::<NavMesh3dAsset>(app.world_mut().unwrap(), product).unwrap_err();
     assert!(error.to_string().contains("off-mesh link 0"), "{error}");
     app.update_with_delta(Duration::ZERO).unwrap();
-    let query = app.world().resource::<NavMeshQuery>();
+    let query = app.world().resource::<NavMesh3dQuery>();
     assert_eq!(query.asset_binding(), Some((product, &old_revision)));
     assert!(query.is_path_current(&old_path));
 
@@ -139,11 +139,11 @@ fn runtime_reload_preserves_last_good_link_and_invalidates_handles_on_commit() {
     app.set_asset_source(source(product, &replacement)).unwrap();
     let world = app.world_mut().unwrap();
     assert_eq!(
-        reload_asset_product_sync::<NavMeshAsset>(world, product).unwrap(),
+        reload_asset_product_sync::<NavMesh3dAsset>(world, product).unwrap(),
         handle
     );
     let new_revision = world
-        .resource::<Assets<NavMeshAsset>>()
+        .resource::<Assets<NavMesh3dAsset>>()
         .slot_revision(handle);
     assert_ne!(old_revision, new_revision);
     app.step_fixed(step).unwrap();
@@ -154,7 +154,7 @@ fn runtime_reload_preserves_last_good_link_and_invalidates_handles_on_commit() {
     assert!(!app.world().get::<NavAgent3d>(walker).unwrap().has_path());
 
     let world = app.world_mut().unwrap();
-    let mut query = world.resource_mut::<NavMeshQuery>();
+    let mut query = world.resource_mut::<NavMesh3dQuery>();
     assert_eq!(query.asset_binding(), Some((product, &new_revision)));
     assert!(!query.is_path_current(&old_path));
     assert!(!query.remove_off_mesh_link(old_link.id));
@@ -172,7 +172,7 @@ fn reinserted_slot_reapplies_carves_and_preserves_filter_overrides() {
     let initial = islands(10);
     let (mut app, handle) = bound_app(product, &initial);
     let world = app.world_mut().unwrap();
-    let mut query = world.resource_mut::<NavMeshQuery>();
+    let mut query = world.resource_mut::<NavMesh3dQuery>();
     let mut filter = query.filter().clone();
     filter.set_area_cost(NavAreaId(4), 2.0).unwrap();
     query.set_filter(filter.clone());
@@ -184,12 +184,12 @@ fn reinserted_slot_reapplies_carves_and_preserves_filter_overrides() {
         height: 1.0
     }]));
     let removed = world
-        .resource_mut::<Assets<NavMeshAsset>>()
+        .resource_mut::<Assets<NavMesh3dAsset>>()
         .remove(handle)
         .unwrap();
-    world.resource_scope(|world, mut query: Mut<NavMeshQuery>| {
+    world.resource_scope(|world, mut query: Mut<NavMesh3dQuery>| {
         let server = world.resource::<AssetServer>();
-        let assets = world.resource::<Assets<NavMeshAsset>>();
+        let assets = world.resource::<Assets<NavMesh3dAsset>>();
         assert!(matches!(
             query.refresh_from_assets(product, server, assets),
             Err(NavMeshError::NotResident(reference)) if reference == product
@@ -197,10 +197,10 @@ fn reinserted_slot_reapplies_carves_and_preserves_filter_overrides() {
         assert_eq!(query.asset_binding(), Some((product, &old_revision)));
     });
     world
-        .resource_mut::<Assets<NavMeshAsset>>()
+        .resource_mut::<Assets<NavMesh3dAsset>>()
         .insert(handle, removed);
     app.update_with_delta(Duration::ZERO).unwrap();
-    let query = app.world().resource::<NavMeshQuery>();
+    let query = app.world().resource::<NavMesh3dQuery>();
     let new_revision = query.asset_binding().unwrap().1;
     assert!(!old_revision.same_generation(new_revision));
     assert!(!query.is_path_current(&old_path));
@@ -220,23 +220,23 @@ fn binding_a_new_query_and_reloading_at_an_existing_offset_are_idempotent() {
     app.update_with_delta(Duration::ZERO).unwrap();
 
     let world = app.world_mut().unwrap();
-    world.insert_resource(NavMeshQuery::default());
-    world.resource_scope(|world, mut query: Mut<NavMeshQuery>| {
+    world.insert_resource(NavMesh3dQuery::default());
+    world.resource_scope(|world, mut query: Mut<NavMesh3dQuery>| {
         let server = world.resource::<AssetServer>();
-        let assets = world.resource::<Assets<NavMeshAsset>>();
+        let assets = world.resource::<Assets<NavMesh3dAsset>>();
         assert!(query.refresh_from_assets(product, server, assets).unwrap());
     });
     app.update_with_delta(Duration::ZERO).unwrap();
-    let query = app.world().resource::<NavMeshQuery>();
+    let query = app.world().resource::<NavMesh3dQuery>();
     let path = query.find_path(TAKEOFF - shift, GOAL - shift, 0.0).unwrap();
     assert_eq!(path.links()[0].tag, 10);
 
     app.set_asset_source(source(product, &islands(20).encode_cooked()))
         .unwrap();
-    reload_asset_product_sync::<NavMeshAsset>(app.world_mut().unwrap(), product).unwrap();
+    reload_asset_product_sync::<NavMesh3dAsset>(app.world_mut().unwrap(), product).unwrap();
     app.step_fixed(Duration::from_millis(16)).unwrap();
     app.update_with_delta(Duration::ZERO).unwrap();
-    let query = app.world().resource::<NavMeshQuery>();
+    let query = app.world().resource::<NavMesh3dQuery>();
     let updated = query.find_path(TAKEOFF - shift, GOAL - shift, 0.0).unwrap();
     assert_eq!(updated.points().last(), Some(&(GOAL - shift)));
     assert_eq!(updated.links()[0].tag, 20);
@@ -262,7 +262,7 @@ fn a_published_link_declaration_round_trips_as_a_duplicate_after_rebasing() {
             }],
         )
         .unwrap();
-    let mut query = NavMeshQuery::new(Arc::new(mesh)).unwrap();
+    let mut query = NavMesh3dQuery::new(Arc::new(mesh)).unwrap();
     query.set_source_to_local(glam::DVec3::new(-50_000.0, 0.0, 0.0));
     let published = query.mesh().unwrap().off_mesh_links().next().unwrap();
     assert_ne!(published.start.x + 50_000.0, link.start.x);

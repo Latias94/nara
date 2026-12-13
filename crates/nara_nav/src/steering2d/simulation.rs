@@ -11,7 +11,7 @@ use nara_scene::spatial::Transform2d;
 use rstar::RTree;
 
 use crate::{
-    NavMesh2dQuery, NavQueryFilter, nonnegative,
+    MotionMode, NavMesh2dQuery, NavQueryFilter, RepathBudget, nonnegative,
     orca::{self, Body, Intent},
 };
 
@@ -117,6 +117,8 @@ pub(crate) struct Scratch {
     previous: HashMap<Entity, Vec2>,
     current: HashMap<Entity, Vec2>,
     poses: PoseCache,
+    budget: RepathBudget,
+    entities: Vec<Entity>,
 }
 
 pub(crate) fn update(
@@ -135,7 +137,10 @@ pub(crate) fn update(
         previous,
         current,
         poses: cache,
+        budget,
+        entities,
     } = &mut *scratch;
+    budget.begin_tick(time.tick());
     current.clear();
     cache.entries.clear();
     let mut crowd = Vec::new();
@@ -161,7 +166,11 @@ pub(crate) fn update(
                 });
             }
         }
-        for (entity, mut agent) in &mut agents {
+        entities.clear();
+        entities.extend(agents.iter().map(|(entity, _)| entity));
+        entities.sort_unstable();
+        let mut ordered = agents.iter_many_mut(entities.iter().copied());
+        while let Some(Ok((entity, mut agent))) = ordered.fetch_next() {
             let Some(pose) = agent
                 .enabled
                 .then(|| cache.resolve(entity, &poses))
@@ -172,23 +181,22 @@ pub(crate) fn update(
             };
             let position = pose.affine.translation;
             current.insert(entity, position);
+            let move_transform = agent.motion_mode == MotionMode::Transform;
             if let Some((applied, _)) = agent.motion_remainder
-                && (!agent.auto_move_transform
-                    || applied != position
-                    || !previous.contains_key(&entity))
+                && (!move_transform || applied != position || !previous.contains_key(&entity))
             {
                 agent.motion_remainder = None;
             }
             filter.area_mask = agent.area_mask;
-            let can_move = (agent.target().is_some()
-                || (agent.auto_move_transform && agent.has_path()))
-                && (!agent.auto_move_transform
+            let can_move = agent.motion_mode != MotionMode::Manual
+                && (agent.destination().is_some() || agent.has_path())
+                && (!move_transform
                     || cache
                         .parent(entity, &poses)
                         .and_then(|pose| inverse(pose.affine))
                         .is_some());
             let travel = if can_move {
-                agent.prepare(&nav, &filter, position, dt)
+                agent.prepare(&nav, &filter, position, dt, budget)
             } else {
                 None
             };
@@ -198,7 +206,7 @@ pub(crate) fn update(
                 position: agent.precise_position(position),
                 radius,
                 height_span: None,
-                velocity: if travel.is_some() && agent.auto_move_transform {
+                velocity: if travel.is_some() && move_transform {
                     agent.velocity.as_dvec2()
                 } else {
                     observed_velocity(previous, entity, position, dt)
@@ -262,7 +270,7 @@ pub(crate) fn update(
                 .unwrap_or((from, true))
         };
         agent.desired_velocity = travel.desired.as_vec2();
-        if agent.auto_move_transform {
+        if agent.motion_mode == MotionMode::Transform {
             agent.velocity = measured_velocity(from, to, dt);
             motions.push(Motion {
                 entity,

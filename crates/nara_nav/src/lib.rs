@@ -27,7 +27,7 @@ mod steering2d;
 mod tiled;
 
 #[cfg(feature = "3d")]
-pub use asset::NavMeshAsset;
+pub use asset::NavMesh3dAsset;
 pub use asset::NavMeshError;
 #[cfg(feature = "2d")]
 pub use asset::{NavMesh2dAsset, OffMeshLink2d};
@@ -40,14 +40,14 @@ pub use filter::{
 };
 #[cfg(feature = "3d")]
 pub use query::{
-    NavMeshQuery, NavPath3d, NavPathLink, NavPathResult, NavRaycastHit, NavRaycastOutcome,
+    NavMesh3dQuery, NavPath3d, NavPath3dResult, NavPathLink3d, NavRaycastHit3d, NavRaycastOutcome3d,
 };
 #[cfg(feature = "2d")]
 pub use query2d::{
     NavMesh2dQuery, NavPath2d, NavPath2dResult, NavPathLink2d, NavRaycastHit2d, NavRaycastOutcome2d,
 };
 #[cfg(feature = "3d")]
-pub use steering::{NavAgent3d, NavObstacle3d, NavUpdateSet};
+pub use steering::{Nav3dUpdateSet, NavAgent3d, NavObstacle3d};
 #[cfg(feature = "2d")]
 pub use steering2d::{Nav2dUpdateSet, NavAgent2d, NavObstacle2d};
 #[cfg(feature = "3d")]
@@ -66,10 +66,15 @@ pub mod prelude {
     };
     #[cfg(feature = "3d")]
     pub use crate::{
-        DirtyNavTiles, Nav3dPlugin, NavAgent3d, NavMeshAsset, NavMeshQuery, NavMeshTile3d,
-        NavObstacle3d, NavObstacleShape3d, NavPath3d, NavPathLink, NavPathResult, NavRaycastHit,
-        NavRaycastOutcome, NavTileBaker, NavTileConfig, NavTileCoord, NavUpdateSet, OffMeshLink3d,
-        TiledNavMesh3d, TiledNavMesh3dPlugin, TiledNavMeshBakeSettings,
+        DirtyNavTiles, Nav3dPlugin, Nav3dUpdateSet, NavAgent3d, NavMesh3dAsset, NavMesh3dQuery,
+        NavMeshTile3d, NavObstacle3d, NavObstacleShape3d, NavPath3d, NavPath3dResult,
+        NavPathLink3d, NavRaycastHit3d, NavRaycastOutcome3d, NavTileBaker, NavTileConfig,
+        NavTileCoord, OffMeshLink3d, TiledNavMesh3d, TiledNavMesh3dPlugin,
+        TiledNavMeshBakeSettings,
+    };
+    pub use crate::{
+        MotionMode, NavAreaId, NavAreaMask, NavMeshError, NavQueryError, NavQueryFilter,
+        NavReachability, OffMeshLinkId,
     };
     #[cfg(feature = "2d")]
     pub use crate::{
@@ -77,20 +82,15 @@ pub mod prelude {
         NavPath2d, NavPath2dResult, NavPathLink2d, NavRaycastHit2d, NavRaycastOutcome2d,
         OffMeshLink2d,
     };
-    pub use crate::{
-        NavAreaId, NavAreaMask, NavMeshError, NavQueryError, NavQueryFilter, NavReachability,
-        OffMeshLinkId,
-    };
     #[cfg(feature = "bake-3d")]
     pub use crate::{
         RerecastTileBaker,
-        bake::{NavBakeGeometry, NavBakeSettings},
+        bake::{NavBake3dGeometry, NavBake3dSettings},
     };
 }
 
 use nara_app::{
-    App, CoreStage, FixedUpdateSet, Plugin, PluginCategory, PluginDeclaration, PluginError,
-    PluginId,
+    App, CoreStage, FixedSimSet, Plugin, PluginCategory, PluginDeclaration, PluginError, PluginId,
 };
 #[cfg(feature = "3d")]
 use nara_app::{FrameIntent, FrameIntentSet};
@@ -124,8 +124,8 @@ impl Plugin for Nav3dPlugin {
         app.register_required_components::<NavObstacle3d, nara_scene::spatial::Transform3d>(
             Nav3dPlugin::declaration().id,
         )?;
-        app.register_asset_loader(NavMeshLoader)?
-            .init_resource::<NavMeshQuery>()?
+        app.register_asset_loader(NavMesh3dLoader)?
+            .init_resource::<NavMesh3dQuery>()?
             .add_systems(
                 CoreStage::TaskUpdate,
                 query::refresh_bound_mesh.after(origin::sync_navigation),
@@ -135,7 +135,7 @@ impl Plugin for Nav3dPlugin {
                 query::refresh_bound_mesh
                     .after(origin::sync_navigation)
                     .before(SolveNavigation)
-                    .in_set(NavUpdateSet),
+                    .in_set(Nav3dUpdateSet),
             )?;
         if !app.has_plugin(TiledNavMesh3dPlugin::declaration().id) {
             install_steering(app)?;
@@ -166,7 +166,7 @@ fn install_steering(app: &mut App) -> Result<(), PluginError> {
         )?
         .configure_sets(
             CoreStage::FixedUpdate,
-            NavUpdateSet.in_set(FixedUpdateSet::Simulate),
+            Nav3dUpdateSet.in_set(FixedSimSet::NavPlan),
         )?
         .add_systems(
             CoreStage::TaskUpdate,
@@ -184,17 +184,17 @@ fn install_steering(app: &mut App) -> Result<(), PluginError> {
             CoreStage::FixedUpdate,
             (origin::sync_navigation, steering.in_set(SolveNavigation))
                 .chain()
-                .in_set(NavUpdateSet),
+                .in_set(Nav3dUpdateSet),
         )?;
     Ok(())
 }
 
 #[cfg(feature = "3d")]
-struct NavMeshLoader;
+struct NavMesh3dLoader;
 
 #[cfg(feature = "3d")]
-impl AssetLoader for NavMeshLoader {
-    type Asset = NavMeshAsset;
+impl AssetLoader for NavMesh3dLoader {
+    type Asset = NavMesh3dAsset;
     type Error = NavMeshError;
 
     fn cooked_kind(&self) -> Option<NpakEntryKind> {
@@ -202,7 +202,7 @@ impl AssetLoader for NavMeshLoader {
     }
 
     fn load(&self, bytes: &[u8], _: &mut AssetLoadContext<'_>) -> Result<Self::Asset, Self::Error> {
-        NavMeshAsset::from_cooked(bytes)
+        NavMesh3dAsset::from_cooked(bytes)
     }
 
     fn equivalent_on_reload(&self, previous: &Self::Asset, candidate: &Self::Asset) -> bool {
@@ -229,7 +229,7 @@ impl Plugin for Nav2dPlugin {
             .init_resource::<NavMesh2dQuery>()?
             .configure_sets(
                 CoreStage::FixedUpdate,
-                Nav2dUpdateSet.in_set(FixedUpdateSet::Simulate),
+                Nav2dUpdateSet.in_set(FixedSimSet::NavPlan),
             )?
             .add_systems(
                 CoreStage::TaskUpdate,
@@ -263,6 +263,41 @@ impl AssetLoader for NavMesh2dLoader {
 
     fn equivalent_on_reload(&self, previous: &Self::Asset, candidate: &Self::Asset) -> bool {
         previous == candidate
+    }
+}
+
+/// Chooses how an agent's path becomes movement.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum MotionMode {
+    /// The caller advances a supplied path using the agent's waypoint cursor.
+    Manual,
+    /// Fixed-step steering publishes a velocity for an external controller.
+    #[default]
+    Velocity,
+    /// Fixed-step steering applies the solved motion to the entity's transform.
+    Transform,
+}
+
+#[derive(Default)]
+struct RepathBudget {
+    tick: Option<u64>,
+    remaining: usize,
+}
+
+impl RepathBudget {
+    fn begin_tick(&mut self, tick: u64) {
+        if self.tick != Some(tick) {
+            self.tick = Some(tick);
+            self.remaining = 32;
+        }
+    }
+
+    fn take(&mut self) -> bool {
+        let Some(remaining) = self.remaining.checked_sub(1) else {
+            return false;
+        };
+        self.remaining = remaining;
+        true
     }
 }
 

@@ -1,5 +1,5 @@
 use nara_physics3d::{
-    Collider3d, CollisionGroups3d, Physics3dPlugin, PhysicsError, PhysicsPose3d, PhysicsWorld3d,
+    Collider3d, CollisionGroups3d, Physics3dPlugin, PhysicsError3d, PhysicsPose3d, PhysicsWorld3d,
     RigidBody3d, Sensor3d,
 };
 
@@ -373,7 +373,7 @@ fn unrepresentable_sphere_bounds_at_a_distant_pivot_do_not_fault_the_rig() {
     let start = PhysicsPose3d::new(pivot, Quat::IDENTITY);
     assert_eq!(
         physics.cast_shape(&sphere, start, offset, Default::default()),
-        Err(PhysicsError::InvalidCollider)
+        Err(PhysicsError3d::InvalidCollider)
     );
     assert_vec(camera_at(&app, camera).translation, pivot + offset);
 }

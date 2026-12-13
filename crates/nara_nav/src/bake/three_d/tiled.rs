@@ -18,7 +18,7 @@ use crate::{
     },
 };
 
-use super::{NavBakeError, NavBakeGeometry, NavBakeSettings, build_polygons, polygon_asset};
+use super::{NavBake3dGeometry, NavBake3dSettings, NavBakeError, build_polygons, polygon_asset};
 
 type TriangleIndex = RTree<BakedTriangleBounds>;
 
@@ -36,18 +36,21 @@ impl RTreeObject for BakedTriangleBounds {
     }
 }
 
-/// Recast adapter for immutable world-space geometry. Populate [`NavBakeGeometry`] with indexed
+/// Recast adapter for immutable world-space geometry. Populate [`NavBake3dGeometry`] with indexed
 /// triangles, heightfields, static colliders, or authored meshes before building its spatial index.
 #[derive(Clone, Debug)]
 pub struct RerecastTileBaker {
-    geometry: Arc<NavBakeGeometry>,
+    geometry: Arc<NavBake3dGeometry>,
     triangles: Arc<TriangleIndex>,
-    settings: NavBakeSettings,
+    settings: NavBake3dSettings,
     cell_size: f32,
 }
 
 impl RerecastTileBaker {
-    pub fn new(geometry: NavBakeGeometry, settings: NavBakeSettings) -> Result<Self, NavBakeError> {
+    pub fn new(
+        geometry: NavBake3dGeometry,
+        settings: NavBake3dSettings,
+    ) -> Result<Self, NavBakeError> {
         let default_fraction = ConfigBuilder::default().cell_size_fraction;
         let cell_size = settings.agent_radius / default_fraction;
         let triangles = RTree::bulk_load(

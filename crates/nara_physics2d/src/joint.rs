@@ -1,7 +1,7 @@
 use nara_ecs::{Component, Entity};
 use rapier2d::prelude::{GenericJoint, JointAxesMask, JointAxis, SpringJoint};
 
-use crate::{PhysicsError, PhysicsPose2d, nonnegative_finite, positive_finite};
+use crate::{PhysicsError2d, PhysicsPose2d, nonnegative_finite, positive_finite};
 
 /// Connects two simulated bodies with one constraint. Each entity can own one joint.
 ///
@@ -35,15 +35,15 @@ impl Joint2d {
         }
     }
 
-    pub(super) fn native(self) -> Result<GenericJoint, PhysicsError> {
+    pub(super) fn native(self) -> Result<GenericJoint, PhysicsError2d> {
         let frame1 = self
             .first_frame
             .native()
-            .map_err(|_| PhysicsError::InvalidJoint)?;
+            .map_err(|_| PhysicsError2d::InvalidJoint)?;
         let frame2 = self
             .second_frame
             .native()
-            .map_err(|_| PhysicsError::InvalidJoint)?;
+            .map_err(|_| PhysicsError2d::InvalidJoint)?;
         let mut joint = match self.kind {
             JointKind2d::Fixed => GenericJoint::new(JointAxesMask::LOCKED_FIXED_AXES),
             JointKind2d::Revolute { limits } => {
@@ -64,7 +64,7 @@ impl Joint2d {
             {
                 SpringJoint::new(rest_length, stiffness, damping).data
             }
-            JointKind2d::Spring { .. } => return Err(PhysicsError::InvalidJoint),
+            JointKind2d::Spring { .. } => return Err(PhysicsError2d::InvalidJoint),
         };
         joint
             .set_local_frame1(frame1)
@@ -98,11 +98,11 @@ fn limited_joint(
     locked: JointAxesMask,
     axis: JointAxis,
     limits: Option<[f32; 2]>,
-) -> Result<GenericJoint, PhysicsError> {
+) -> Result<GenericJoint, PhysicsError2d> {
     let mut joint = GenericJoint::new(locked);
     if let Some([min, max]) = limits {
         if !min.is_finite() || !max.is_finite() || min > max {
-            return Err(PhysicsError::InvalidJoint);
+            return Err(PhysicsError2d::InvalidJoint);
         }
         joint.set_limits(axis, [min, max]);
     }

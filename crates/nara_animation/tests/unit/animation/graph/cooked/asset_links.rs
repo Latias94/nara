@@ -282,6 +282,7 @@ fn evicted_exact_clip_link_retries_once_and_reuses_its_handle_across_mounts() {
     assert_eq!(pose(&app, entity).translation.x, 2.0);
 
     for remount in [false, true] {
+        let held_pose = pose(&app, entity).translation.x;
         app.world_mut()
             .unwrap()
             .resource_mut::<Assets<PropertyAnimationClip>>()
@@ -296,9 +297,18 @@ fn evicted_exact_clip_link_retries_once_and_reuses_its_handle_across_mounts() {
         };
         let previous_reads = counts.reads.load(Ordering::Relaxed);
         let previous_checks = counts.checks.load(Ordering::Relaxed);
+        let mut samples = 0;
         for _ in 0..3 {
             app.step_fixed(ms(10)).unwrap();
-            assert_eq!(pose(&app, entity).translation.x, 2.0);
+            // An exact step now polls publications before sampling. Keep holding the old pose
+            // until the asset arrives, then restart the linked clip from its first tick.
+            let expected = if resident(&app) {
+                samples += 1;
+                1.0 + samples as f32
+            } else {
+                held_pose
+            };
+            assert_eq!(pose(&app, entity).translation.x, expected);
         }
         assert_eq!(counts.checks.load(Ordering::Relaxed), previous_checks + 1);
         wait_for(&mut app, resident);
@@ -310,7 +320,7 @@ fn evicted_exact_clip_link_retries_once_and_reuses_its_handle_across_mounts() {
                 .get_product_handle::<PropertyAnimationClip>(clip),
             Some(handle)
         );
-        assert_eq!(pose(&app, entity).translation.x, 2.0);
+        assert_eq!(pose(&app, entity).translation.x, 2.0 + samples as f32);
     }
 }
 

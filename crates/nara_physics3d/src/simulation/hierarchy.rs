@@ -8,7 +8,7 @@ use bevy_ecs::{
 use nara_core::{Quat, Vec3};
 use nara_scene::spatial::{ChildOf, Transform3d};
 
-use crate::{PhysicsError, normalize_rotation};
+use crate::{PhysicsError3d, normalize_rotation};
 
 pub(crate) type SpatialAncestors<'w, 's> =
     Query<'w, 's, (Option<&'static Transform3d>, Option<&'static ChildOf>)>;
@@ -47,9 +47,9 @@ pub(crate) fn composed_pose(
     parent: Option<&ChildOf>,
     ancestors: &SpatialAncestors,
     visited: &mut EntityHashSet,
-) -> Result<(Quat, HierarchyPosition), PhysicsError> {
+) -> Result<(Quat, HierarchyPosition), PhysicsError3d> {
     if !local.rotation.is_finite() || !local.translation.is_finite() {
-        return Err(PhysicsError::InvalidPose);
+        return Err(PhysicsError3d::InvalidPose);
     }
     let mut rotation = normalize_rotation(local.rotation);
     let mut translation = local.translation.as_dvec3();
@@ -59,14 +59,14 @@ pub(crate) fn composed_pose(
     let mut ancestor = parent.map(ChildOf::parent);
     while let Some(entity) = ancestor {
         if !visited.insert(entity) {
-            return Err(PhysicsError::InvalidPose);
+            return Err(PhysicsError3d::InvalidPose);
         }
         let (transform, parent) = ancestors
             .get(entity)
-            .map_err(|_| PhysicsError::InvalidPose)?;
+            .map_err(|_| PhysicsError3d::InvalidPose)?;
         if let Some(transform) = transform {
             if !transform.rotation.is_finite() {
-                return Err(PhysicsError::InvalidPose);
+                return Err(PhysicsError3d::InvalidPose);
             }
             rotation = transform.orientation() * rotation;
             translation = transform.affine().matrix3.as_dmat3() * translation

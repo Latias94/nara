@@ -4,7 +4,7 @@ use std::{
 };
 
 use nara_app::App;
-use nara_asset::{Handle, add_asset};
+use nara_asset::{Assets, Handle, add_asset};
 use nara_core::{EntityUuid, Quat, Vec2, Vec3};
 use nara_ecs::{Entity, Messages, World};
 use nara_reflect::Schema;
@@ -17,10 +17,10 @@ use nara_animation::graph::{
     StateAlias, StateMachineNode, StateTransition, TransitionSource,
 };
 use nara_animation::{
-    AnimationClock, AnimationTargetEntities, KeyframeValue as Value, PropertyAnimationClip,
-    PropertyAnimationError, PropertyAppliers,
+    AnimationTargetEntities, KeyframeValue as Value, PropertyAnimationClip, PropertyAnimationError,
+    PropertyAppliers, PropertyMarker,
     PropertyPlaybackMode::{Loop, Once},
-    PropertyTrack,
+    PropertyTrack, SimClock,
 };
 use nara_scene::spatial::{MorphWeights3d, Transform2d, Transform3d};
 
@@ -435,13 +435,137 @@ fn event(
     clip: Handle<PropertyAnimationClip>,
     time: u64,
     name: &str,
-) -> AnimationEvent {
-    AnimationEvent {
-        entity,
-        clip,
-        marker_name: name.into(),
-        time: ms(time),
-    }
+) -> (
+    Entity,
+    Handle<PropertyAnimationClip>,
+    Duration,
+    String,
+    SimClock,
+) {
+    (entity, clip, ms(time), name.into(), SimClock::Fixed)
+}
+
+fn marker_fields(
+    event: &AnimationEvent,
+) -> (
+    Entity,
+    Handle<PropertyAnimationClip>,
+    Duration,
+    String,
+    SimClock,
+) {
+    (
+        event.entity,
+        event.clip,
+        event.time,
+        event.marker_name.clone(),
+        event.clock,
+    )
+}
+
+#[test]
+fn overlay_markers_follow_layer_activations_without_editing_the_cooked_clip() {
+    let mut app = app();
+    let world = app.world_mut().unwrap();
+    let baked = clip(40, Once, [], &[(7, "baked"), (20, "ending")]);
+    let bytes = baked.encode_cooked().unwrap();
+    let handle = add_asset(world, PropertyAnimationClip::from_cooked(&bytes).unwrap()).unwrap();
+    let layered = graph(
+        world,
+        AnimationNode::AddLayer(AddLayerNode {
+            base: Box::new(ClipNode::new(handle).into()),
+            layer: Box::new(ClipNode::new(handle).into()),
+            mask: None,
+            mode: LayerMode::Additive,
+            weight: LayerWeight::Constant(1.0),
+        }),
+        [],
+    );
+    let plain = graph(world, ClipNode::new(handle).into(), []);
+    let mut fixed = AnimationGraphPlayer::new(layered);
+    fixed
+        .set_marker_overlay(
+            handle,
+            [(9, "overlay-end"), (7, "baked"), (4, "overlay-start")]
+                .map(|(time, name)| PropertyMarker {
+                    time: ms(time),
+                    name: name.into(),
+                })
+                .into(),
+        )
+        .unwrap();
+    let layered_owner = world.spawn(fixed).id();
+    let mut real = AnimationGraphPlayer::new(plain);
+    real.clock = SimClock::Real;
+    let plain_owner = world.spawn(real).id();
+    let mut cursor = messages(&app).get_cursor_current();
+
+    app.step_fixed(ms(10)).unwrap();
+    let first: Vec<_> = player(&app, layered_owner).clip_play_ids(handle).collect();
+    assert_eq!(first.len(), 2);
+    assert_ne!(first[0], first[1]);
+    let emitted: Vec<_> = cursor.read(messages(&app)).collect();
+    let expected: Vec<_> = [(4, "overlay-start"), (7, "baked"), (9, "overlay-end")]
+        .into_iter()
+        .flat_map(|(time, name)| first.iter().map(move |&id| (ms(time), name, id)))
+        .collect();
+    assert!(emitted.iter().all(|event| event.entity == layered_owner
+        && event.clip == handle
+        && event.clock == SimClock::Fixed));
+    assert_eq!(
+        emitted
+            .iter()
+            .map(|event| (event.time, event.marker_name.as_str(), event.play_id))
+            .collect::<Vec<_>>(),
+        expected
+    );
+
+    app.update_with_delta(ms(10)).unwrap();
+    let plain_play = player(&app, plain_owner)
+        .clip_play_ids(handle)
+        .next()
+        .unwrap();
+    assert_eq!(
+        cursor.read(messages(&app)).cloned().collect::<Vec<_>>(),
+        [AnimationEvent {
+            entity: plain_owner,
+            clip: handle,
+            clock: SimClock::Real,
+            play_id: plain_play,
+            marker_name: "baked".into(),
+            time: ms(7),
+        }]
+    );
+    app.world_mut()
+        .unwrap()
+        .get_mut::<AnimationGraphPlayer>(layered_owner)
+        .unwrap()
+        .restart();
+    app.step_fixed(ms(10)).unwrap();
+    let restarted: Vec<_> = player(&app, layered_owner).clip_play_ids(handle).collect();
+    assert_eq!(restarted.len(), 2);
+    assert!(
+        restarted
+            .iter()
+            .all(|id| !first.contains(id) && *id != plain_play)
+    );
+    let emitted: Vec<_> = cursor.read(messages(&app)).collect();
+    assert_eq!(emitted.len(), 6);
+    assert_eq!(
+        emitted
+            .iter()
+            .filter(|event| event.marker_name == "overlay-start")
+            .map(|event| event.play_id)
+            .collect::<Vec<_>>(),
+        restarted
+    );
+    let resident = app
+        .world()
+        .resource::<Assets<PropertyAnimationClip>>()
+        .get(handle)
+        .unwrap();
+    assert_eq!(resident, &baked);
+    assert_eq!(resident.encode_cooked().unwrap(), bytes);
 }
 
 #[test]
@@ -533,7 +657,7 @@ fn blend_2d_projects_to_the_hull_and_renormalizes_each_cooked_morph_field() {
         ],
     );
     let mut player = AnimationGraphPlayer::new(graph);
-    player.clock = AnimationClock::Virtual;
+    player.clock = SimClock::Virtual;
     let entity = world
         .spawn((
             Transform3d::IDENTITY,
@@ -726,7 +850,10 @@ fn a_phase_synchronized_exit_uses_the_cycles_already_played() {
     app.step_fixed(ms(200)).unwrap();
     assert_state(&app, entity, "done", 75);
     assert_eq!(
-        cursor.read(messages(&app)).cloned().collect::<Vec<_>>(),
+        cursor
+            .read(messages(&app))
+            .map(marker_fields)
+            .collect::<Vec<_>>(),
         [event(entity, fast, 250, "cycle-end")]
     );
 }
@@ -1554,7 +1681,10 @@ fn interrupted_fade_preserves_current_weights_clip_progress_and_markers() {
     // Idle resumes at 60 ms with weight 0.82. Run is at 30 ms with weight 0.18.
     assert!((pose(&app, entity).translation.x - 72.6).abs() < EPSILON);
     assert_eq!(
-        cursor.read(messages(&app)).cloned().collect::<Vec<_>>(),
+        cursor
+            .read(messages(&app))
+            .map(marker_fields)
+            .collect::<Vec<_>>(),
         [event(entity, idle, 52, "idle-kept")]
     );
     app.step_fixed(ms(90)).unwrap();
@@ -1805,14 +1935,20 @@ fn a_full_override_mutes_base_markers_while_its_clock_advances() {
     let mut cursor = messages(&app).get_cursor_current();
     app.step_fixed(ms(10)).unwrap();
     assert_eq!(
-        cursor.read(messages(&app)).cloned().collect::<Vec<_>>(),
+        cursor
+            .read(messages(&app))
+            .map(marker_fields)
+            .collect::<Vec<_>>(),
         [event(entity, overlay, 5, "override")]
     );
     set_parameter(&mut app, entity, "weight", AnimParam::Float(0.0));
     app.step_fixed(ms(10)).unwrap();
     assert_eq!(pose(&app, entity).translation, Vec3::X * 0.2);
     assert_eq!(
-        cursor.read(messages(&app)).cloned().collect::<Vec<_>>(),
+        cursor
+            .read(messages(&app))
+            .map(marker_fields)
+            .collect::<Vec<_>>(),
         [event(entity, base, 15, "unmuted")]
     );
 }
@@ -1844,7 +1980,10 @@ fn filtered_fade_markers_do_not_spend_the_event_budget() {
     let mut cursor = messages(&app).get_cursor_current();
     app.step_fixed(ms(1800)).unwrap();
     assert_eq!(
-        cursor.read(messages(&app)).cloned().collect::<Vec<_>>(),
+        cursor
+            .read(messages(&app))
+            .map(marker_fields)
+            .collect::<Vec<_>>(),
         [event(entity, incoming, 1500, "loud")]
     );
 }
@@ -1874,7 +2013,10 @@ fn capped_graph_markers_are_kept_in_crossing_order_across_branches() {
     // Uncompetitive markers in the first clip could exhaust the shared scan budget.
     app.step_fixed(ms(150_000)).unwrap();
     let mut emitted = cursor.read(messages(&app));
-    assert_eq!(emitted.next(), Some(&event(entity, b, 100, "early")));
+    assert_eq!(
+        emitted.next().map(marker_fields),
+        Some(event(entity, b, 100, "early"))
+    );
     let late: Vec<_> = emitted.map(|event| event.time).collect();
     assert_eq!(late.len(), 1023);
     assert_eq!(late.first(), Some(&ms(500)));
@@ -1917,7 +2059,10 @@ fn loop_markers_keep_their_authored_times_and_fire_once_per_crossing() {
             .map(|&(time, name)| event(entity, clip, time, name))
             .collect::<Vec<_>>();
         assert_eq!(
-            cursor.read(messages(&app)).cloned().collect::<Vec<_>>(),
+            cursor
+                .read(messages(&app))
+                .map(marker_fields)
+                .collect::<Vec<_>>(),
             expected
         );
     }
@@ -1980,8 +2125,8 @@ fn crossfade_markers_use_the_weight_at_each_crossing_and_skip_zero_weight() {
 
     let (default_events, any_positive_events): (Vec<_>, Vec<_>) = cursor
         .read(messages(&app))
-        .cloned()
-        .partition(|event| event.entity == default);
+        .map(marker_fields)
+        .partition(|event| event.0 == default);
     assert_eq!(
         default_events,
         [
@@ -2828,7 +2973,10 @@ fn incompatible_morph_target_withholds_pose_clock_markers_and_trigger_until_repa
     assert_state(&app, entity, "deform", 10);
     assert_eq!(weights(&app, entity), [0.75, 0.5]);
     assert_eq!(
-        cursor.read(messages(&app)).cloned().collect::<Vec<_>>(),
+        cursor
+            .read(messages(&app))
+            .map(marker_fields)
+            .collect::<Vec<_>>(),
         [event(entity, deform, 5, "deform")]
     );
 }

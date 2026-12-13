@@ -7,7 +7,7 @@ use crate::asset::{LinkBudget, LinkKey};
 use crate::search::{ArrivalId, DirectedLink, SearchQueue};
 
 use super::{
-    NavMeshAsset, NavQueryError, NavQueryFilter, OffMeshLink3d, OffMeshLinkId, Projection,
+    NavMesh3dAsset, NavQueryError, NavQueryFilter, OffMeshLink3d, OffMeshLinkId, Projection,
     ResolvedLink, SurfaceQuery,
 };
 
@@ -19,7 +19,7 @@ pub(super) struct OffMeshLinks {
     presented_keys: HashMap<LinkKey<3>, usize>,
 }
 
-fn midpoint(asset: &NavMeshAsset, id: usize) -> DVec3 {
+fn midpoint(asset: &NavMesh3dAsset, id: usize) -> DVec3 {
     let [a, b] = asset
         .edge(id)
         .map(|vertex| asset.source_vertices()[vertex as usize]);

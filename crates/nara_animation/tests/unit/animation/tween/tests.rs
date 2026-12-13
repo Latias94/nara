@@ -2,9 +2,10 @@ use std::time::Duration;
 
 use nara_app::{App, FixedTime};
 use nara_core::{Quat, Vec2, Vec3};
+use nara_ecs::Messages;
 
-use super::{Tween2d, Tween3d, TweenFinished, TweenPlugin, TweenRepeat, TweenSequence, Tweens};
-use crate::{AnimationClock, Easing};
+use super::{Tween2d, Tween3d, TweenEvent, TweenPlugin, TweenRepeat, TweenSequence, Tweens};
+use crate::{Easing, PropertyAnimationError, SimClock};
 use nara_scene::spatial::{Transform2d, Transform3d};
 
 fn test_app() -> App {
@@ -47,7 +48,7 @@ fn tween_3d_interpolates_translation_rotation_scale_and_overshoots_on_back_out()
     assert!(app.world().get::<Tween3d>(entity).unwrap().is_finished());
     assert_eq!(
         app.world()
-            .resource::<nara_ecs::Messages<TweenFinished>>()
+            .resource::<nara_ecs::Messages<TweenEvent>>()
             .len(),
         1
     );
@@ -98,6 +99,66 @@ fn concurrent_tweens_run_independently_and_named_replacement_preserves_siblings(
 }
 
 #[test]
+fn concurrent_slots_publish_individual_terminal_outcomes_once() {
+    let mut app = test_app();
+    let step = Duration::from_millis(100);
+    let clock = SimClock::Fixed;
+    let mut tweens = Tweens::new();
+    let moved =
+        tweens.add_2d(Tween2d::new(step, Easing::Linear).with_translation(Vec2::ZERO, Vec2::X));
+    let scaled =
+        tweens.add_2d(Tween2d::new(step, Easing::Linear).with_scale(Vec2::ONE, Vec2::splat(2.0)));
+    let failed = tweens.add_2d(Tween2d::new(step, Easing::Linear).with_speed(f32::NAN));
+    let removed = tweens.set_named_2d("flash", Tween2d::new(step * 2, Easing::Linear));
+    let entity = app
+        .world_mut()
+        .unwrap()
+        .spawn((Transform2d::IDENTITY, tweens))
+        .id();
+    let mut tweens = app.world_mut().unwrap().get_mut::<Tweens>(entity).unwrap();
+    assert!(tweens.remove_named("flash"));
+    assert!(!tweens.cancel(removed));
+    let mut cursor = app
+        .world()
+        .resource::<Messages<TweenEvent>>()
+        .get_cursor_current();
+    app.step_fixed(step).unwrap();
+    let messages = app.world().resource::<Messages<TweenEvent>>();
+    assert_eq!(
+        cursor.read(messages).cloned().collect::<Vec<_>>(),
+        [
+            TweenEvent::Cancelled {
+                id: removed,
+                entity,
+                clock
+            },
+            TweenEvent::Completed {
+                id: moved,
+                entity,
+                clock
+            },
+            TweenEvent::Completed {
+                id: scaled,
+                entity,
+                clock
+            },
+            TweenEvent::Failed {
+                id: failed,
+                entity,
+                clock,
+                error: PropertyAnimationError::InvalidSpeed
+            },
+        ]
+    );
+    let pose = app.world().get::<Transform2d>(entity).unwrap();
+    assert_eq!(pose.translation, Vec2::X);
+    assert_eq!(pose.scale, Vec2::splat(2.0));
+    app.world_mut().unwrap().despawn(entity);
+    app.step_fixed(step).unwrap();
+    assert_eq!(cursor.read(app.world().resource()).count(), 0);
+}
+
+#[test]
 fn tween_sequence_chains_steps_and_ping_pong_repeats() {
     let mut app = test_app();
     let entity = app
@@ -106,7 +167,7 @@ fn tween_sequence_chains_steps_and_ping_pong_repeats() {
         .spawn((
             Transform3d::IDENTITY,
             TweenSequence::new()
-                .with_clock(AnimationClock::Fixed)
+                .with_clock(SimClock::Fixed)
                 .then_3d(
                     Tween3d::new(Duration::from_millis(100), Easing::Linear)
                         .with_translation(Vec3::ZERO, Vec3::X * 5.0),
@@ -180,7 +241,7 @@ fn tween_sequence_chains_steps_and_ping_pong_repeats() {
         .spawn((
             Transform3d::IDENTITY,
             TweenSequence::new()
-                .with_clock(AnimationClock::Fixed)
+                .with_clock(SimClock::Fixed)
                 .with_repeat(TweenRepeat::ping_pong_times(2))
                 .then_3d(
                     Tween3d::new(Duration::from_millis(100), Easing::Linear)

@@ -6,28 +6,28 @@ use nara_core::Vec3;
 use rstar::AABB;
 
 use super::{
-    NavMeshQuery, NavQueryFilter, Projection, SurfaceIndex, SurfaceQuery, SurfaceTriangle,
+    NavMesh3dQuery, NavQueryFilter, Projection, SurfaceIndex, SurfaceQuery, SurfaceTriangle,
 };
 
 /// The first boundary of a connected walkable surface along an XZ segment.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct NavRaycastHit {
+pub struct NavRaycastHit3d {
     pub point: Vec3,
     /// Fraction along the segment in XZ, from zero to one.
     pub t: f32,
-    /// The walkable triangle at the boundary, indexed as in [`crate::NavMeshAsset::triangles`].
+    /// The walkable triangle at the boundary, indexed as in [`crate::NavMesh3dAsset::triangles`].
     pub triangle: u32,
 }
 
 /// Result of tracing between two XZ positions on one connected walkable surface.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub enum NavRaycastOutcome {
+pub enum NavRaycastOutcome3d {
     /// The start has no usable walkable surface, or the segment is not finite.
     NoSurface,
     /// The trace reached the end's XZ position.
     Clear,
     /// The trace stopped at a walkability boundary before reaching the end.
-    Hit(NavRaycastHit),
+    Hit(NavRaycastHit3d),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -37,12 +37,12 @@ pub(crate) struct Carve {
     pub(crate) height: f64,
 }
 
-impl NavMeshQuery {
+impl NavMesh3dQuery {
     /// Traces a segment in XZ from the floor nearest `start.y` at the start's XZ position.
     /// A boundary hit carries the surface height there. Use [`Self::raycast_outcome`] to also
     /// distinguish a clear segment from an unavailable start surface.
     #[must_use]
-    pub fn raycast(&self, start: Vec3, end: Vec3) -> Option<NavRaycastHit> {
+    pub fn raycast(&self, start: Vec3, end: Vec3) -> Option<NavRaycastHit3d> {
         self.raycast_with_filter(start, end, &self.filter)
     }
 
@@ -52,17 +52,17 @@ impl NavMeshQuery {
         start: Vec3,
         end: Vec3,
         filter: &NavQueryFilter,
-    ) -> Option<NavRaycastHit> {
+    ) -> Option<NavRaycastHit3d> {
         match self.raycast_outcome_with_filter(start, end, filter) {
-            NavRaycastOutcome::Hit(hit) => Some(hit),
-            NavRaycastOutcome::Clear | NavRaycastOutcome::NoSurface => None,
+            NavRaycastOutcome3d::Hit(hit) => Some(hit),
+            NavRaycastOutcome3d::Clear | NavRaycastOutcome3d::NoSurface => None,
         }
     }
 
     /// Traces between XZ positions through shared portals on the floor nearest `start.y`.
     /// The trace uses `end.x` and `end.z`. An off-mesh link does not extend the surface.
     #[must_use]
-    pub fn raycast_outcome(&self, start: Vec3, end: Vec3) -> NavRaycastOutcome {
+    pub fn raycast_outcome(&self, start: Vec3, end: Vec3) -> NavRaycastOutcome3d {
         self.raycast_outcome_with_filter(start, end, &self.filter)
     }
 
@@ -72,28 +72,28 @@ impl NavMeshQuery {
         start: Vec3,
         end: Vec3,
         filter: &NavQueryFilter,
-    ) -> NavRaycastOutcome {
+    ) -> NavRaycastOutcome3d {
         if !start.is_finite() || !end.is_finite() {
-            return NavRaycastOutcome::NoSurface;
+            return NavRaycastOutcome3d::NoSurface;
         }
         let Some(surface) = self.surface.as_ref() else {
-            return NavRaycastOutcome::NoSurface;
+            return NavRaycastOutcome3d::NoSurface;
         };
         let Some(origin) = surface
             .vertical_projection(start.as_dvec3(), filter)
             .filter(|origin| surface.walkable(origin.triangle, filter))
         else {
-            return NavRaycastOutcome::NoSurface;
+            return NavRaycastOutcome3d::NoSurface;
         };
         let (t, hit) = surface.trace(origin, (end.as_dvec3() - self.source_to_local).xz(), filter);
         if t < 1.0 {
-            NavRaycastOutcome::Hit(NavRaycastHit {
+            NavRaycastOutcome3d::Hit(NavRaycastHit3d {
                 point: surface.asset.local_point(hit.position),
                 t: t as f32,
                 triangle: hit.triangle,
             })
         } else {
-            NavRaycastOutcome::Clear
+            NavRaycastOutcome3d::Clear
         }
     }
 

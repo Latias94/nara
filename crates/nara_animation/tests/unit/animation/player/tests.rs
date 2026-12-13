@@ -9,9 +9,9 @@ use nara_reflect::{
 };
 
 use super::{
-    AnimationPlugin, KeyframeValue, MarkerBudget, PropertyAnimationClip, PropertyAnimationError,
-    PropertyMarker, PropertyPlaybackMode, PropertySample, read_rest_property,
-    read_transform3d_rest, scan_markers, stage_properties, visit_markers,
+    AnimationPlugin, KeyframeValue, MarkerBudget, MarkerTracks, PropertyAnimationClip,
+    PropertyAnimationError, PropertyMarker, PropertyPlaybackMode, PropertySample,
+    read_rest_property, read_transform3d_rest, scan_markers, stage_properties, visit_markers,
 };
 use nara_scene::{
     RegisterSceneComponent, ScenePlugin,
@@ -214,7 +214,10 @@ fn marker_scan_budgets_count_rejections_and_emissions_separately_across_calls() 
     let mut budget = MarkerBudget::new(2, 5);
     let mut offsets = Vec::new();
     scan_markers(
-        &clip,
+        MarkerTracks {
+            clip: &clip,
+            overlay: &[],
+        },
         clip.mode(),
         true,
         Duration::ZERO,
@@ -226,7 +229,10 @@ fn marker_scan_budgets_count_rejections_and_emissions_separately_across_calls() 
         },
     );
     scan_markers(
-        &clip,
+        MarkerTracks {
+            clip: &clip,
+            overlay: &[],
+        },
         clip.mode(),
         false,
         Duration::from_nanos(1),
@@ -242,7 +248,10 @@ fn marker_scan_budgets_count_rejections_and_emissions_separately_across_calls() 
     let mut budget = MarkerBudget::new(usize::MAX, 3);
     offsets.clear();
     scan_markers(
-        &clip,
+        MarkerTracks {
+            clip: &clip,
+            overlay: &[],
+        },
         clip.mode(),
         true,
         Duration::ZERO,
@@ -254,7 +263,10 @@ fn marker_scan_budgets_count_rejections_and_emissions_separately_across_calls() 
         },
     );
     scan_markers(
-        &clip,
+        MarkerTracks {
+            clip: &clip,
+            overlay: &[],
+        },
         clip.mode(),
         false,
         Duration::from_nanos(4),

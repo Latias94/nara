@@ -10,7 +10,7 @@ use rstar::{
     primitives::{GeomWithData, Rectangle},
 };
 
-use crate::NavMeshAsset;
+use crate::NavMesh3dAsset;
 
 use super::{NavTileBounds, NavTileCoord, NavTileError, TiledNavMesh3d};
 
@@ -18,7 +18,7 @@ use super::{NavTileBounds, NavTileCoord, NavTileError, TiledNavMesh3d};
 /// edges against the tile bounds and obtain its published generation.
 #[derive(Debug)]
 pub struct NavMeshTile3d {
-    pub(super) mesh: NavMeshAsset,
+    pub(super) mesh: NavMesh3dAsset,
     pub(super) generation: u64,
     pub(super) obstacle_revision: u64,
     pub(super) blocked: HashSet<u32>,
@@ -145,7 +145,7 @@ impl NavMeshTile3d {
     }
 
     #[must_use]
-    pub fn new(mesh: NavMeshAsset) -> Self {
+    pub fn new(mesh: NavMesh3dAsset) -> Self {
         mesh.surface_index();
         Self {
             mesh,
@@ -162,7 +162,7 @@ impl NavMeshTile3d {
     }
 
     pub(super) fn from_source(
-        mesh: NavMeshAsset,
+        mesh: NavMesh3dAsset,
         identity: Arc<()>,
         edges: Vec<[Option<SeamSource>; 3]>,
     ) -> Self {
@@ -174,7 +174,7 @@ impl NavMeshTile3d {
     }
 
     #[cfg(feature = "bake-3d")]
-    pub(super) fn clipped(mesh: NavMeshAsset) -> Self {
+    pub(super) fn clipped(mesh: NavMesh3dAsset) -> Self {
         Self {
             clipped: true,
             ..Self::new(mesh)
@@ -182,7 +182,7 @@ impl NavMeshTile3d {
     }
 
     #[must_use]
-    pub fn mesh(&self) -> &NavMeshAsset {
+    pub fn mesh(&self) -> &NavMesh3dAsset {
         &self.mesh
     }
 
@@ -259,7 +259,7 @@ impl NavMeshTile3d {
         }
         if vertices != self.mesh.source_vertices() {
             self.mesh =
-                NavMeshAsset::from_source_vertices(vertices, self.mesh.triangles().to_vec())?
+                NavMesh3dAsset::from_source_vertices(vertices, self.mesh.triangles().to_vec())?
                     .with_areas(self.mesh.triangle_areas().to_vec(), *self.mesh.area_costs())?;
             self.mesh.surface_index();
         }

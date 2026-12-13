@@ -7,7 +7,7 @@ use nara_nav::{
     NavAreaId, NavAreaMask, NavObstacle3d, NavObstacleShape3d, NavQueryFilter, NavTileBakeRequest,
     NavTileBaker, NavTileConfig, NavTileCoord, NavTileObstacle, RerecastTileBaker, TiledNavMesh3d,
     TiledNavMesh3dPlugin,
-    bake::{NavBakeGeometry, NavBakeRegion, NavBakeSettings},
+    bake::{NavBake3dGeometry, NavBake3dSettings, NavBakeRegion},
 };
 use nara_scene::spatial::Transform3d;
 
@@ -23,8 +23,8 @@ fn quad(min: f32, max: f32) -> [Vec3; 4] {
     ]
 }
 
-fn floor(min: f32, max: f32) -> NavBakeGeometry {
-    let mut geometry = NavBakeGeometry::default();
+fn floor(min: f32, max: f32) -> NavBake3dGeometry {
+    let mut geometry = NavBake3dGeometry::default();
     geometry
         .extend_triangles(&quad(min, max), &FACES, Affine3A::IDENTITY)
         .unwrap();
@@ -33,7 +33,7 @@ fn floor(min: f32, max: f32) -> NavBakeGeometry {
 
 #[test]
 fn a_two_centimeter_wall_between_voxel_centers_blocks_a_clearance_column() {
-    let settings = NavBakeSettings {
+    let settings = NavBake3dSettings {
         agent_radius: 0.375,
         ..Default::default()
     };
@@ -96,7 +96,7 @@ fn obstacle_rebakes_retain_authored_areas_override_order_and_costs() {
     costs[1] = 2.5;
     costs[2] = 3.5;
     let geometry = floor(0.0, 8.0).with_areas(regions.into(), costs).unwrap();
-    let settings = NavBakeSettings::default();
+    let settings = NavBake3dSettings::default();
     let cooked = geometry.clone().bake(settings).unwrap();
     let config = NavTileConfig {
         tile_size: 8.0,
@@ -162,13 +162,13 @@ fn sparse_platforms_only_bake_the_two_tiles_with_source_coverage() {
 
 #[test]
 fn tile_height_origins_ignore_unreferenced_vertices_and_remote_low_geometry() {
-    let mut geometry = NavBakeGeometry::default();
+    let mut geometry = NavBake3dGeometry::default();
     let mut upper = quad(2.0, 8.0).to_vec();
     upper.push(Vec3::new(4.0, -5_000.0, 4.0));
     geometry
         .extend_triangles(&upper, &FACES, Affine3A::IDENTITY)
         .unwrap();
-    assert!(geometry.clone().bake(NavBakeSettings::default()).is_ok());
+    assert!(geometry.clone().bake(NavBake3dSettings::default()).is_ok());
     // This low triangle's bounding box overlaps the upper tile's bake bounds.
     // Its nearest edge runs along x + z = 50, well outside the upper tile.
     let lowered = [
@@ -195,7 +195,7 @@ fn tile_height_origins_ignore_unreferenced_vertices_and_remote_low_geometry() {
 
 #[test]
 fn minimum_border_keeps_small_interior_tiles_on_continuous_ground() {
-    let settings = NavBakeSettings {
+    let settings = NavBake3dSettings {
         agent_radius: 0.375,
         ..Default::default()
     };
@@ -230,7 +230,7 @@ fn a_dense_tile_bakes_with_the_source_vertices_shared() {
             })
         })
         .collect();
-    let mut geometry = NavBakeGeometry::default();
+    let mut geometry = NavBake3dGeometry::default();
     geometry
         .extend_triangles(&vertices, &faces, Affine3A::IDENTITY)
         .unwrap();

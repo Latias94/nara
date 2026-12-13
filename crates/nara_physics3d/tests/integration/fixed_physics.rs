@@ -1,5 +1,3 @@
-use nara_physics::PhysicsDimension;
-
 use std::{f32::consts::FRAC_PI_2, time::Duration};
 
 use bevy_ecs::{
@@ -10,10 +8,10 @@ use nara_app::{App, CoreStage, FixedTime, SpatialDiscontinuity};
 use nara_asset::model::{MeshAsset, MeshAttributes};
 use nara_core::{Quat, Vec3};
 use nara_physics3d::{
-    Ccd3d, Collider3d, CollisionEvent, CollisionGroups3d, ExternalForce3d, ExternalImpulse3d,
+    Ccd3d, Collider3d, CollisionEvent3d, CollisionGroups3d, ExternalForce3d, ExternalImpulse3d,
     GravityScale3d, Joint3d, JointKind3d, LockedAxes3d, Physics3dPlugin, Physics3dSet,
-    PhysicsError, PhysicsPose3d, PhysicsQueryFilter3d, PhysicsWorld3d, RigidBody3d, Sensor3d,
-    Teleport3d, Velocity3d,
+    PhysicsError3d, PhysicsPose3d, PhysicsQueryFilter3d, PhysicsWorld3d, RigidBody3d, Sensor3d,
+    SensorEvent3d, Teleport3d, Velocity3d,
 };
 use nara_scene::components::{Collider3dSource, MeshCollider3d, MeshColliderMode};
 use nara_scene::spatial::{ChildOf, GlobalTransform3d, Transform3d};
@@ -331,7 +329,7 @@ fn teleports_advance_spatial_discontinuity_only_when_accepted() {
         tick(&mut app, 1);
         assert_eq!(
             physics(&app).body_error(entity),
-            Some(PhysicsError::InvalidCollider)
+            Some(PhysicsError3d::InvalidCollider)
         );
         assert!(app.world().get::<Teleport3d>(entity).is_some());
         assert!(app.world().get::<SpatialDiscontinuity>(entity).is_none());
@@ -361,10 +359,15 @@ fn teleports_advance_spatial_discontinuity_only_when_accepted() {
 }
 
 #[derive(Default, Resource)]
-struct CollisionLog(Vec<CollisionEvent>);
+struct CollisionLog(Vec<CollisionEvent3d>, Vec<SensorEvent3d>);
 
-fn collect_collisions(mut messages: MessageReader<CollisionEvent>, mut log: ResMut<CollisionLog>) {
+fn collect_collisions(
+    mut messages: MessageReader<CollisionEvent3d>,
+    mut sensors: MessageReader<SensorEvent3d>,
+    mut log: ResMut<CollisionLog>,
+) {
     log.0.extend(messages.read().copied());
+    log.1.extend(sensors.read().copied());
 }
 
 #[test]
@@ -428,9 +431,8 @@ fn parented_kinematic_pose_and_sensor_events_follow_native_lifetimes() {
 
     let (first, second) = (actor.min(sensor), actor.max(sensor));
     assert_eq!(
-        app.world().resource::<CollisionLog>().0,
-        [CollisionEvent::Started {
-            dimension: PhysicsDimension::ThreeD,
+        app.world().resource::<CollisionLog>().1,
+        [SensorEvent3d::Entered {
             a: first,
             b: second
         }]
@@ -443,19 +445,28 @@ fn parented_kinematic_pose_and_sensor_events_follow_native_lifetimes() {
         .id();
     tick(&mut app, 1);
     assert!(physics(&app).body_pose(sensor).is_none());
-    let events = &app.world().resource::<CollisionLog>().0;
-    assert_eq!(events.len(), 3, "{events:?}");
-    assert!(events[1..].contains(&CollisionEvent::Stopped {
-        dimension: PhysicsDimension::ThreeD,
-        a: first,
-        b: second
-    }));
+    let log = app.world().resource::<CollisionLog>();
+    assert_eq!(
+        log.1,
+        [
+            SensorEvent3d::Entered {
+                a: first,
+                b: second
+            },
+            SensorEvent3d::Exited {
+                a: first,
+                b: second
+            }
+        ]
+    );
     let (first, second) = (actor.min(replacement), actor.max(replacement));
-    assert!(events[1..].contains(&CollisionEvent::Started {
-        dimension: PhysicsDimension::ThreeD,
-        a: first,
-        b: second
-    }));
+    assert_eq!(
+        log.0,
+        [CollisionEvent3d::Started {
+            a: first,
+            b: second
+        }]
+    );
 
     app.world_mut()
         .unwrap()
@@ -465,8 +476,7 @@ fn parented_kinematic_pose_and_sensor_events_follow_native_lifetimes() {
     assert!(physics(&app).body_pose(actor).is_none());
     assert_eq!(
         app.world().resource::<CollisionLog>().0.last(),
-        Some(&CollisionEvent::Stopped {
-            dimension: PhysicsDimension::ThreeD,
+        Some(&CollisionEvent3d::Stopped {
             a: first,
             b: second
         })
@@ -499,7 +509,7 @@ fn invalid_body_keeps_its_impulse_queued_until_repaired() {
     tick(&mut app, 1);
     assert_eq!(
         physics(&app).body_error(body),
-        Some(PhysicsError::ParentedDynamic)
+        Some(PhysicsError3d::ParentedDynamic)
     );
     assert!(physics(&app).body_pose(body).is_none());
     assert_eq!(app.world().get::<ExternalImpulse3d>(body), Some(&impulse));
@@ -598,7 +608,7 @@ fn fixed_joint_holds_under_gravity_and_reconnects_after_body_recreation() {
     assert!(!physics(&app).contains_joint(joint));
     assert_eq!(
         physics(&app).joint_error(joint),
-        Some(PhysicsError::JointBodyUnavailable(anchor))
+        Some(PhysicsError3d::JointBodyUnavailable(anchor))
     );
     assert!(physics(&app).body_pose(ball).unwrap().translation.y < 1.8);
 

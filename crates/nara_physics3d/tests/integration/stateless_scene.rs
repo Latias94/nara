@@ -3,7 +3,7 @@ use std::sync::Arc;
 use nara_asset::model::{MeshAsset, MeshAttributes};
 use nara_core::{Affine3A, Mat3, Quat, Vec3};
 use nara_physics3d::{
-    Collider3d, PhysicsError, PhysicsPose3d,
+    Collider3d, PhysicsError3d, PhysicsPose3d,
     stateless::{
         CollisionError, StaticCollisionScene, StaticQueryFilter, mesh_collider,
         rapier::{
@@ -254,10 +254,10 @@ fn unknown_contacts_and_invalid_geometry_remain_explicit() {
     ));
     assert!(matches!(
         scene.cast_ray(Vec3::ZERO, Vec3::ZERO, 1.0, filter),
-        Err(CollisionError::Physics(PhysicsError::InvalidRay))
+        Err(CollisionError::Physics(PhysicsError3d::InvalidRay))
     ));
     assert!(matches!(
         shape_collider(&Collider3d::Sphere { radius: 0.0 }, PhysicsPose3d::IDENTITY),
-        Err(CollisionError::Physics(PhysicsError::InvalidCollider))
+        Err(CollisionError::Physics(PhysicsError3d::InvalidCollider))
     ));
 }

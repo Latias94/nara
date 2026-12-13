@@ -13,7 +13,7 @@ use nara_ecs::{
 use nara_scene::{WorldOriginOffset3d, WorldOriginRebaseEvent, WorldOriginRebasePoses3d};
 
 use crate::{
-    NavAgent3d, NavMeshQuery, NavObstacle3d, NavTileBakeFocus, TiledNavMesh3d,
+    NavAgent3d, NavMesh3dQuery, NavObstacle3d, NavTileBakeFocus, TiledNavMesh3d,
     steering::{
         SteeringScratch,
         pose::{PoseCache, PoseQuery, WorldPose},
@@ -60,7 +60,7 @@ pub(crate) fn rebase_obstacle_origins(
 
 pub(crate) fn sync_inserted_query(mut world: DeferredWorld<'_>, context: HookContext) {
     if let Some(origin) = world.get_resource::<WorldOriginOffset3d>().copied()
-        && let Some(mut query) = world.get_mut::<NavMeshQuery>(context.entity)
+        && let Some(mut query) = world.get_mut::<NavMesh3dQuery>(context.entity)
     {
         query.sync_world_origin(&origin);
     }
@@ -76,7 +76,7 @@ pub(crate) fn sync_inserted_grid(mut world: DeferredWorld<'_>, context: HookCont
 
 pub(crate) fn sync_navigation(
     origin: Option<Res<WorldOriginOffset3d>>,
-    mut query: ResMut<NavMeshQuery>,
+    mut query: ResMut<NavMesh3dQuery>,
     tiled: Option<ResMut<TiledNavMesh3d>>,
 ) {
     let Some(origin) = origin else {
@@ -103,7 +103,7 @@ pub(crate) fn rebase_navigation(world: &mut World) {
     let translation = -DVec3::from_array(event.accumulated_offset);
     let delta = -event.delta;
     world
-        .resource_mut::<NavMeshQuery>()
+        .resource_mut::<NavMesh3dQuery>()
         .set_source_to_local(translation);
     if let Some(mut tiled) = world.get_resource_mut::<TiledNavMesh3d>() {
         tiled.set_source_to_local(translation);

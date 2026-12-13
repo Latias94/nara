@@ -105,7 +105,7 @@ Relay Vault cooks and preloads Vorbis and Opus from the boot pack. [Relay Vault]
 
 To bake a 3D navigation surface, place a `.nav3d.ron` recipe in the asset directory and list it in
 `[delivery].assets` or `boot_assets`. Cook emits the NNAV product. With `nav-3d`, load it as
-`NavMeshAsset`, query a path through `NavMeshQuery`, and set the route on a `NavAgent3d`.
+`NavMesh3dAsset`, query a path through `NavMesh3dQuery`, and set the route on a `NavAgent3d`.
 [Relay Vault navigation recipe](../../reference-game-3d/assets/vault.nav3d.ron)
 
 ## Animate a rig and morph targets

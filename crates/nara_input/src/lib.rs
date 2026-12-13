@@ -85,7 +85,7 @@ pub use physical::{ButtonInput, ButtonTransition, PointerState};
 pub use plugin::{INPUT_PLUGIN_DECLARATION, INPUT_PLUGIN_ID, InputPlugin, InputSet};
 pub use rumble::{GamepadRumble, MAX_GAMEPAD_RUMBLE_DURATION};
 pub use state::{ActionMap, ActionMapInstallError, ActionMaps, MAX_SEAT_ACTION_MAPS};
-pub use trigger::{ActionTrigger, PausePolicy, TriggerClock};
+pub use trigger::{ActionTrigger, PausePolicy};
 
 /// Actions, physical controls, and the systems and events used by games.
 pub mod prelude {
@@ -106,7 +106,7 @@ pub mod prelude {
         KeyboardContext, MouseAxis, MouseButton, MouseWheel, MouseWheelUnit, PausePolicy,
         PointerCalibration, PointerState, RadialDeadZone, RebindOverrides, RebindPolicy,
         StickCalibration, StickCalibrationSession, TextInput, TouchInput, TouchPhase,
-        TriggerCalibration, TriggerClock,
+        TriggerCalibration,
     };
     #[cfg(all(
         feature = "gamepad",

@@ -15,7 +15,7 @@ use rapier2d::{
 };
 
 use crate::{
-    CharacterMovement, ColliderShape2d, OneWayPassThrough2d, PhysicsError, PhysicsPose2d,
+    CharacterMovement, ColliderShape2d, OneWayPassThrough2d, PhysicsError2d, PhysicsPose2d,
     PhysicsQueryFilter2d, PhysicsWorld2d, TopDownCharacter,
     character::sweep_character,
     native_vector, nonnegative_finite,
@@ -91,7 +91,7 @@ impl PlatformerConfig {
 #[derive(Component, Clone, Debug)]
 pub struct PlatformerCharacter {
     pub(super) shape: SharedShape,
-    config: PlatformerConfig,
+    pub(super) config: PlatformerConfig,
 }
 
 impl PlatformerCharacter {
@@ -99,17 +99,17 @@ impl PlatformerCharacter {
     pub fn new(
         shape: impl Into<ColliderShape2d>,
         mut config: PlatformerConfig,
-    ) -> Result<Self, PhysicsError> {
+    ) -> Result<Self, PhysicsError2d> {
         if !positive_finite(config.margin) {
-            return Err(PhysicsError::InvalidMargin);
+            return Err(PhysicsError2d::InvalidMargin);
         }
         config.up = (config.up / config.up.abs().max_element())
             .try_normalize()
-            .ok_or(PhysicsError::InvalidCharacterUp)?;
+            .ok_or(PhysicsError2d::InvalidCharacterUp)?;
         if !(0.0..=FRAC_PI_2).contains(&config.max_slope_climb_angle)
             || !(0.0..=FRAC_PI_2).contains(&config.min_slope_slide_angle)
         {
-            return Err(PhysicsError::InvalidSlopeAngle);
+            return Err(PhysicsError2d::InvalidSlopeAngle);
         }
         if config
             .snap_to_ground
@@ -118,11 +118,11 @@ impl PlatformerCharacter {
                 !positive_finite(step.max_height) || !nonnegative_finite(step.min_width)
             })
         {
-            return Err(PhysicsError::InvalidCharacterDistance);
+            return Err(PhysicsError2d::InvalidCharacterDistance);
         }
         let shape = shape.into().native_shape()?;
         if !shape.is_convex() {
-            return Err(PhysicsError::ConcaveQueryShape);
+            return Err(PhysicsError2d::ConcaveQueryShape);
         }
         Ok(Self { shape, config })
     }
@@ -179,7 +179,7 @@ impl PhysicsWorld2d {
         displacement: Vec2,
         delta: Duration,
         filter: PhysicsQueryFilter2d,
-    ) -> Result<PlatformerMovement, PhysicsError> {
+    ) -> Result<PlatformerMovement, PhysicsError2d> {
         let pose = validate_sweep(&character.shape, pose, displacement)?;
         self.with_platformer_sweep(
             &character.shape,
@@ -211,7 +211,7 @@ impl PhysicsWorld2d {
         delta: Duration,
         filter: PhysicsQueryFilter2d,
         pass: Option<&OneWayPassThrough2d>,
-    ) -> Result<PlatformerMovement, PhysicsError> {
+    ) -> Result<PlatformerMovement, PhysicsError2d> {
         let pose = validate_sweep(&character.shape, pose, displacement)?;
         let mut path = if self.one_way.has_surfaces() && filter.exclude.is_some() {
             CharacterPath::from_start(pose)
@@ -419,7 +419,7 @@ impl<'a> PlatformerSweep<'a> {
         desired: Vector,
         seconds: f32,
         path: &mut CharacterPath,
-    ) -> Result<PlatformerMovement, PhysicsError> {
+    ) -> Result<PlatformerMovement, PhysicsError2d> {
         let up = native_vector(self.config.up);
         let margin = self.config.margin;
         let probe = cast_options(
@@ -1045,55 +1045,5 @@ fn cast_options(margin: f32, distance: f32) -> ShapeCastOptions {
         stop_at_penetration: false,
         max_time_of_impact: distance,
         compute_impact_geometry_on_penetration: true,
-    }
-}
-
-/// Fixed-step grace periods for walking off an edge and pressing jump before landing.
-///
-/// Use [`Self::tick`] once per fixed step with the latest grounded state and the jump press edge.
-/// The timers depend only on the supplied inputs and elapsed durations.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct PlatformerJumpTimers {
-    coyote_time: Duration,
-    jump_buffer: Duration,
-    coyote_remaining: Duration,
-    buffer_remaining: Duration,
-}
-
-impl PlatformerJumpTimers {
-    /// Sets the grace period after support and the lifetime of a pending jump input.
-    #[must_use]
-    pub const fn new(coyote_time: Duration, jump_buffer: Duration) -> Self {
-        Self {
-            coyote_time,
-            jump_buffer,
-            coyote_remaining: Duration::ZERO,
-            buffer_remaining: Duration::ZERO,
-        }
-    }
-
-    /// Ages existing windows by `delta`, applies the current inputs, and returns a jump decision.
-    /// A window expires when its remaining duration reaches zero. A jump consumes both windows.
-    #[must_use]
-    pub fn tick(&mut self, delta: Duration, grounded: bool, jump_pressed: bool) -> bool {
-        self.coyote_remaining = if grounded {
-            self.coyote_time
-        } else {
-            self.coyote_remaining.saturating_sub(delta)
-        };
-        self.buffer_remaining = if jump_pressed {
-            self.jump_buffer
-        } else {
-            self.buffer_remaining.saturating_sub(delta)
-        };
-        if (grounded || !self.coyote_remaining.is_zero())
-            && (jump_pressed || !self.buffer_remaining.is_zero())
-        {
-            self.coyote_remaining = Duration::ZERO;
-            self.buffer_remaining = Duration::ZERO;
-            true
-        } else {
-            false
-        }
     }
 }

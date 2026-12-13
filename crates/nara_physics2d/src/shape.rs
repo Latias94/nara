@@ -5,7 +5,7 @@ use nara_ecs::Component;
 use nara_scene::spatial::Transform2d;
 use rapier2d::prelude::SharedShape;
 
-use crate::{Collider2d, PhysicsError, native_vector, positive_finite, validate_local_shape};
+use crate::{Collider2d, PhysicsError2d, native_vector, positive_finite, validate_local_shape};
 
 /// Local geometry for line colliders and convex polygons. The primitive variants of
 /// [`Collider2d`] are also accepted by queries that take this type.
@@ -61,7 +61,7 @@ impl ColliderShape2d {
         matches!(self, Self::Segment { .. } | Self::Polyline { .. })
     }
 
-    pub(super) fn native_shape(&self) -> Result<SharedShape, PhysicsError> {
+    pub(super) fn native_shape(&self) -> Result<SharedShape, PhysicsError2d> {
         let valid_edge = |a: Vec2, b: Vec2| positive_finite((b - a).length_squared());
         let shape = match self {
             Self::Primitive(shape) => return shape.native_shape(),
@@ -81,9 +81,9 @@ impl ColliderShape2d {
                     && has_nondegenerate_triangle(points) =>
             {
                 let points: Vec<_> = points.iter().copied().map(native_vector).collect();
-                SharedShape::convex_hull(&points).ok_or(PhysicsError::InvalidCollider)?
+                SharedShape::convex_hull(&points).ok_or(PhysicsError2d::InvalidCollider)?
             }
-            _ => return Err(PhysicsError::InvalidCollider),
+            _ => return Err(PhysicsError2d::InvalidCollider),
         };
         validate_local_shape(&shape)?;
         Ok(shape)

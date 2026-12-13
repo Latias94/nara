@@ -4,7 +4,9 @@ use std::{
     hash::Hash,
 };
 
-use nara_ecs::{Res, Resource, bevy_ecs::schedule::InternedScheduleLabel, schedule::ScheduleLabel};
+use nara_ecs::{
+    Res, Resource, World, bevy_ecs::schedule::InternedScheduleLabel, schedule::ScheduleLabel,
+};
 
 use crate::{App, AppRunError, PluginError};
 
@@ -60,7 +62,9 @@ pub struct OnEnter<S: States>(pub S);
 pub struct OnExit<S: States>(pub S);
 
 /// Prepares state changes before fixed simulation on unpaused frames and exact steps.
-/// After this schedule, the app applies pending changes in state registration order.
+/// After this schedule, the app snapshots all pending frame changes and applies them in state
+/// registration order. Changes queued by `OnExit` or `OnEnter` wait for the next boundary of
+/// their state's cadence.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, ScheduleLabel)]
 pub struct StateTransition;
 
@@ -70,12 +74,19 @@ pub(crate) enum StateCadence {
     Fixed,
 }
 
+trait PendingTransition {
+    fn apply(self: Box<Self>, app: &mut App) -> Result<(), AppRunError>;
+    fn restore(self: Box<Self>, world: &mut World);
+}
+
+struct StateChange<S>(S);
+
 pub(crate) struct StateDriver {
     state_type: TypeId,
     cadence: StateCadence,
     schedule_types: [TypeId; 2],
     enter_initial: fn(&mut App) -> Result<(), AppRunError>,
-    apply_pending: fn(&mut App) -> Result<(), AppRunError>,
+    snapshot_pending: fn(&mut World) -> Option<Box<dyn PendingTransition>>,
 }
 
 impl StateDriver {
@@ -142,7 +153,7 @@ impl App {
                 cadence,
                 schedule_types: [TypeId::of::<OnEnter<S>>(), TypeId::of::<OnExit<S>>()],
                 enter_initial: enter_initial::<S>,
-                apply_pending: apply_pending::<S>,
+                snapshot_pending: snapshot_pending::<S>,
             };
             for (label, execution) in &self.schedule_execution {
                 if driver.owns_schedule_type((**label).type_id()) {
@@ -164,10 +175,19 @@ impl App {
     }
 
     pub(crate) fn transition_states(&mut self, cadence: StateCadence) -> Result<(), AppRunError> {
-        for index in 0..self.state_drivers.len() {
-            let driver = &self.state_drivers[index];
-            if driver.cadence == cadence {
-                (driver.apply_pending)(self)?;
+        let pending: Vec<_> = self
+            .state_drivers
+            .iter()
+            .filter(|driver| driver.cadence == cadence)
+            .filter_map(|driver| (driver.snapshot_pending)(&mut self.world))
+            .collect();
+        let mut pending = pending.into_iter();
+        while let Some(change) = pending.next() {
+            if let Err(error) = change.apply(self) {
+                for unattempted in pending {
+                    unattempted.restore(&mut self.world);
+                }
+                return Err(error);
             }
         }
         Ok(())
@@ -181,33 +201,48 @@ fn enter_initial<S: States>(app: &mut App) -> Result<(), AppRunError> {
     Ok(())
 }
 
-fn apply_pending<S: States>(app: &mut App) -> Result<(), AppRunError> {
-    let Some(next) = app
-        .world
-        .get_resource_mut::<NextState<S>>()
-        .and_then(|mut pending| {
-            pending.0.as_ref()?;
-            pending.0.take()
-        })
-    else {
-        return Ok(());
-    };
-    let Some(current) = app.world.get_resource::<State<S>>() else {
-        return Ok(());
-    };
-    if current.0 == next {
-        return Ok(());
+fn snapshot_pending<S: States>(world: &mut World) -> Option<Box<dyn PendingTransition>> {
+    let mut pending = world.get_resource_mut::<NextState<S>>()?;
+    pending.0.as_ref()?;
+    Some(Box::new(StateChange(pending.0.take()?)))
+}
+
+impl<S: States> PendingTransition for StateChange<S> {
+    fn apply(self: Box<Self>, app: &mut App) -> Result<(), AppRunError> {
+        let Some(current) = app.world.get_resource::<State<S>>() else {
+            self.restore(&mut app.world);
+            return Ok(());
+        };
+        if current.0 == self.0 {
+            return Ok(());
+        }
+        if let Err(error) = app.frame_schedule(OnExit(current.0.clone())) {
+            self.restore(&mut app.world);
+            return Err(error);
+        }
+        app.world.insert_resource(State(self.0.clone()));
+        app.frame_schedule(OnEnter(self.0))
     }
-    app.frame_schedule(OnExit(current.0.clone()))?;
-    app.world.insert_resource(State(next.clone()));
-    app.frame_schedule(OnEnter(next))
+
+    fn restore(self: Box<Self>, world: &mut World) {
+        // Hooks may already have replaced this request with a newer one.
+        if let Some(mut pending) = world.get_resource_mut::<NextState<S>>()
+            && pending.0.is_none()
+        {
+            pending.0 = Some(self.0);
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use nara_ecs::{IntoScheduleConfigs, ResMut, Resource, Schedule, World};
+    use std::time::Duration;
 
-    use super::State;
+    use nara_ecs::{
+        IntoScheduleConfigs, ResMut, Resource, Schedule, World, bevy_ecs::error::BevyError,
+    };
+
+    use super::{App, NextState, OnExit, State};
     use crate::prelude::in_state;
 
     #[derive(Default, Resource)]
@@ -227,5 +262,36 @@ mod tests {
         world.insert_resource(State("play"));
         schedule.run(&mut world);
         assert_eq!(world.resource::<Runs>().0, 1);
+    }
+
+    #[test]
+    fn failed_exit_preserves_the_unapplied_snapshot() {
+        #[derive(Clone, Debug, Hash, PartialEq, Eq)]
+        struct First(u8);
+        #[derive(Clone, Debug, Hash, PartialEq, Eq)]
+        struct Second(u8);
+
+        let mut app = App::new();
+        app.insert_fixed_state(First(0)).unwrap();
+        app.insert_fixed_state(Second(0)).unwrap();
+        app.add_systems(OnExit(First(0)), || -> Result<(), BevyError> {
+            Err(BevyError::error(std::io::Error::other("exit hook failed")))
+        })
+        .unwrap();
+        let world = app.world_mut().unwrap();
+        world.resource_mut::<NextState<First>>().set(First(1));
+        world.resource_mut::<NextState<Second>>().set(Second(1));
+        assert!(app.step_fixed(Duration::from_millis(16)).is_err());
+        let world = app.world();
+        assert_eq!(world.resource::<State<First>>().get(), &First(0));
+        assert_eq!(world.resource::<State<Second>>().get(), &Second(0));
+        assert_eq!(
+            world.resource::<NextState<First>>().0.as_ref(),
+            Some(&First(1))
+        );
+        assert_eq!(
+            world.resource::<NextState<Second>>().0.as_ref(),
+            Some(&Second(1))
+        );
     }
 }

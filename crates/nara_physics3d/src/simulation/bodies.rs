@@ -22,7 +22,8 @@ use rapier3d::{
 
 use crate::{
     Ccd3d, Collider3d, ColliderOffset3d, CollisionGroups3d, CompoundCollider3d, MassProperties3d,
-    PhysicsError, PhysicsMaterial3d, PhysicsPose3d, RigidBody3d, Sensor3d, Sleeping3d, Teleport3d,
+    PhysicsError3d, PhysicsMaterial3d, PhysicsPose3d, RigidBody3d, Sensor3d, Sleeping3d,
+    Teleport3d,
     collider::{collider_from_mesh, native_groups, validate_shape_pose},
     dynamics::{ConsumedImpulses, DynamicsInput},
 };
@@ -68,7 +69,7 @@ impl BodyInputItem<'_, '_> {
         &self,
         ancestors: &SpatialAncestors,
         visited: &mut EntityHashSet,
-    ) -> Result<(PhysicsPose3d, Option<HierarchyPosition>), PhysicsError> {
+    ) -> Result<(PhysicsPose3d, Option<HierarchyPosition>), PhysicsError3d> {
         let Some(parent) = self.parent else {
             return Ok((
                 PhysicsPose3d::new(self.local.translation, self.local.rotation),
@@ -92,14 +93,14 @@ impl PhysicsWorld3d {
         ancestors: &SpatialAncestors,
         visited: &mut EntityHashSet,
         default_mode: PhysicsInterpolation,
-    ) -> Result<ConsumedImpulses, PhysicsError> {
+    ) -> Result<ConsumedImpulses, PhysicsError3d> {
         let entity = input.entity;
         let motion = input.kind.copied().unwrap_or_default().mode;
         if input.parent.is_some() && motion.requires_root() {
             return Err(if motion == RigidBodyMode::Dynamic {
-                PhysicsError::ParentedDynamic
+                PhysicsError3d::ParentedDynamic
             } else {
-                PhysicsError::ParentedVelocityKinematic
+                PhysicsError3d::ParentedVelocityKinematic
             });
         }
         let body_type = match motion {
@@ -114,17 +115,17 @@ impl PhysicsWorld3d {
                 .as_deref()
                 .is_some_and(Collider3d::is_concave)
         {
-            return Err(PhysicsError::ConcaveDynamicCollider);
+            return Err(PhysicsError3d::ConcaveDynamicCollider);
         }
         if input.collider.is_some() && input.compound.is_some() {
-            return Err(PhysicsError::ConflictingColliders);
+            return Err(PhysicsError3d::ConflictingColliders);
         }
         let generated = input
             .mesh_collider
             .as_ref()
             .filter(|_| input.collider.is_none() && input.compound.is_none());
         if body_type.is_dynamic() && generated.is_some() {
-            return Err(PhysicsError::DynamicMeshCollider);
+            return Err(PhysicsError3d::DynamicMeshCollider);
         }
         input.dynamics.validate()?;
         let mass = input.mass.copied();
@@ -148,10 +149,7 @@ impl PhysicsWorld3d {
         });
         let mode = input.interpolation.copied().unwrap_or(default_mode);
         let velocity_driven = motion == RigidBodyMode::KinematicVelocity;
-        let reposition = input.teleport
-            || (edited
-                && (velocity_driven
-                    || (body_type.is_dynamic() && mode != PhysicsInterpolation::None)));
+        let reposition = motion.should_reposition(edited, input.teleport, mode);
         let (pose, parented_position) = match prior_body {
             Some(body)
                 if body.body_type() == body_type

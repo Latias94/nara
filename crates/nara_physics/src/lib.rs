@@ -3,24 +3,37 @@
 mod area;
 mod body;
 mod collision_filter;
-mod events;
+mod jumping;
 mod provenance;
 mod static_query;
 
-pub use area::{AreaOverlaps, AreaProperty, PhysicsAreaOverrideMode, submerged_fraction};
+pub use area::{
+    AreaOverlaps, AreaProperty, FluidEffects, PhysicsAreaOverrideMode, point_acceleration,
+    submerged_fraction,
+};
 pub use body::{RigidBodyMode, parented_collider_rotation_2d};
 pub use collision_filter::{CollisionGroups2d, CollisionGroups3d, CollisionLayerMask};
-pub use events::{
-    CollisionEvent, ContactEvent, ContactForceEvent, ContactPair, PhysicsAreaEvent,
-    PhysicsDimension, PhysicsMessages, SensorEvent,
-};
+pub use jumping::{CoyoteTimer, JumpBuffer, JumpTimers};
 pub use provenance::PhysicsProvenance;
 pub use static_query::{
     StaticColliderId, StaticQueryFilter, StaticRayHit, StaticShapeContact, StaticShapeContacts,
 };
 
-use nara_app::{App, CoreStage, FixedUpdateSet, PluginError};
-use nara_ecs::{Component, IntoScheduleConfigs, Resource, SystemSet};
+use nara_app::{App, CoreStage, FixedSimSet, PluginError};
+use nara_ecs::{Component, Entity, IntoScheduleConfigs, Resource, SystemSet};
+
+/// Geometry for an active contact query. The point is in world space and the normal points
+/// from `a` to `b`. A zero normal indicates that geometry was unavailable for the overlap.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ContactPair<V> {
+    /// First collider in entity order.
+    pub a: Entity,
+    pub b: Entity,
+    pub point: V,
+    pub normal: V,
+    pub penetration: f32,
+    pub is_sensor: bool,
+}
 
 /// Per-entity visual transform interpolation mode between fixed physics steps.
 ///
@@ -81,7 +94,7 @@ impl PhysicsInterpolationSettings {
     }
 }
 
-/// Physics systems run in dimension order within [`FixedUpdateSet::Simulate`].
+/// Physics systems run in dimension order within [`FixedSimSet::PhysicsStep`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, SystemSet)]
 pub enum PhysicsStep {
     TwoD,
@@ -91,23 +104,17 @@ pub enum PhysicsStep {
 #[derive(Resource, Default)]
 struct SharedPhysicsInstalled;
 
-/// Installs shared physics messages and dimension order once. Read messages in fixed systems
-/// after the physics step so each tick is observed during catch-up.
-pub fn install_physics_events(app: &mut App) -> Result<(), PluginError> {
+/// Installs shared interpolation settings and physics dimension order once.
+pub fn install_physics_schedule(app: &mut App) -> Result<(), PluginError> {
     if app.world().contains_resource::<SharedPhysicsInstalled>() {
         return Ok(());
     }
-    app.add_fixed_message::<CollisionEvent>()?
-        .add_fixed_message::<SensorEvent>()?
-        .add_fixed_message::<ContactEvent>()?
-        .add_fixed_message::<ContactForceEvent>()?
-        .add_fixed_message::<PhysicsAreaEvent>()?
-        .init_resource::<PhysicsInterpolationSettings>()?
+    app.init_resource::<PhysicsInterpolationSettings>()?
         .configure_sets(
             CoreStage::FixedUpdate,
             (PhysicsStep::TwoD, PhysicsStep::ThreeD)
                 .chain()
-                .in_set(FixedUpdateSet::Simulate),
+                .in_set(FixedSimSet::PhysicsStep),
         )?
         .init_resource::<SharedPhysicsInstalled>()?;
     Ok(())

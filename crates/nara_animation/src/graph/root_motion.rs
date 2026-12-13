@@ -1,7 +1,7 @@
 use std::{mem, time::Duration};
 
 use nara_core::{EntityUuid, Mat3, Quat, Vec3, Vec4};
-use nara_ecs::{Component, Entity, World};
+use nara_ecs::{Component, DetectChangesMut, Entity, Query, SystemSet, World};
 use nara_reflect::{ComponentFieldPath, ComponentFieldPathSegment, ComponentTypeId, Schema};
 
 use crate::{
@@ -35,6 +35,7 @@ pub struct RootMotion3d {
     root: Option<EntityUuid>,
     mode: RootMotionMode,
     delta: RootMotionDelta,
+    pending_fixed: Option<RootMotionDelta>,
 }
 
 impl RootMotion3d {
@@ -45,6 +46,7 @@ impl RootMotion3d {
             root,
             mode: RootMotionMode::Full3d,
             delta: RootMotionDelta::IDENTITY,
+            pending_fixed: None,
         }
     }
 
@@ -80,6 +82,24 @@ impl RootMotion3d {
 
     pub(super) fn set_delta(&mut self, delta: RootMotionDelta) {
         self.delta = delta;
+    }
+
+    pub(super) fn stage_fixed(&mut self, delta: RootMotionDelta) {
+        self.pending_fixed = Some(delta);
+    }
+}
+
+/// Publishes fixed graph root motion inside [`nara_app::FixedSimSet::RootMotion`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, SystemSet)]
+pub struct AnimationRootMotionSet;
+
+pub(crate) fn publish_fixed_root_motion(mut roots: Query<&mut RootMotion3d>) {
+    for mut root in &mut roots {
+        if let Some(delta) = root.bypass_change_detection().pending_fixed.take()
+            && root.delta() != delta
+        {
+            root.set_delta(delta);
+        }
     }
 }
 

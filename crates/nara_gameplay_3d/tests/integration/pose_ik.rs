@@ -1,6 +1,6 @@
 use std::{f32::consts::FRAC_PI_2, sync::Arc, time::Duration};
 
-use nara_animation::{AnimationClock, AnimationPlugin, Easing, Tween3d, TweenPlugin};
+use nara_animation::{AnimationPlugin, Easing, SimClock, Tween3d, TweenPlugin};
 use nara_app::{App, CoreStage};
 use nara_asset::{
     AssetPlugin,
@@ -692,7 +692,7 @@ fn parent_look_at_propagates_before_child_look_at_independent_of_spawn_order() {
 
 #[test]
 fn animated_base_rotations_and_paused_animation_do_not_accumulate_ik() {
-    for clock in [AnimationClock::Fixed, AnimationClock::Virtual] {
+    for clock in [SimClock::Fixed, SimClock::Virtual] {
         let mut app = App::new();
         app.add_plugins((
             AssetPlugin,

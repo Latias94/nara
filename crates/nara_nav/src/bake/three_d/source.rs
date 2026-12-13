@@ -18,9 +18,9 @@ use nara_scene::{
 };
 use serde::Deserialize;
 
-use super::{NavBakeGeometry, NavBakeRegion, NavBakeSettings};
+use super::{NavBake3dGeometry, NavBake3dSettings, NavBakeRegion};
 use crate::{
-    NavAreaId, NavMeshAsset, OffMeshLink3d,
+    NavAreaId, NavMesh3dAsset, OffMeshLink3d,
     bake::recipe::{
         MAX_NAV_RECIPE_SOURCE_BYTES, OffMeshLinkSource, decode_area_costs, parse_recipe,
         recipe_version, validate_version,
@@ -92,7 +92,7 @@ pub fn bake_recipe_with_scene_overrides(
     bytes: &[u8],
     context: &ImportContext<'_>,
     scene_overrides: &[(&str, &SceneDocument)],
-) -> Result<NavMeshAsset, ImportError> {
+) -> Result<NavMesh3dAsset, ImportError> {
     let recipe: Recipe = parse_recipe(bytes)?;
     validate_version(recipe.version)?;
     bake_3d(recipe, context, scene_overrides)
@@ -102,7 +102,7 @@ fn bake_3d(
     recipe: Recipe,
     context: &ImportContext<'_>,
     scene_overrides: &[(&str, &SceneDocument)],
-) -> Result<NavMeshAsset, ImportError> {
+) -> Result<NavMesh3dAsset, ImportError> {
     if recipe.scenes.len() > MAX_RECIPE_SCENES {
         return Err(ImportError::adapter(format!(
             "navigation recipe lists {} scenes, exceeding the limit of {MAX_RECIPE_SCENES}",
@@ -141,7 +141,7 @@ fn bake_3d(
         io.invalidate_observations();
     }
 
-    let mut geometry = NavBakeGeometry::default();
+    let mut geometry = NavBake3dGeometry::default();
     for input in recipe.geometry {
         match input {
             Source::Cuboid {
@@ -279,7 +279,7 @@ struct Recipe {
     #[serde(default = "recipe_version")]
     version: u16,
     #[serde(default)]
-    settings: NavBakeSettings,
+    settings: NavBake3dSettings,
     #[serde(default)]
     scenes: Vec<String>,
     #[serde(default)]

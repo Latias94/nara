@@ -2635,6 +2635,7 @@ dependencies = [
  "bevy_tasks",
  "nara_core",
  "nara_ecs",
+ "serde",
  "thiserror 2.0.21",
  "tracing",
 ]

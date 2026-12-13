@@ -15,7 +15,7 @@ use rapier3d::{
     prelude::{Group, InteractionGroups, InteractionTestMode, SharedShape},
 };
 
-use crate::{PhysicsError, PhysicsPose3d, native_vector, nonnegative_finite, positive_finite};
+use crate::{PhysicsError3d, PhysicsPose3d, native_vector, nonnegative_finite, positive_finite};
 
 mod triangulate;
 
@@ -73,7 +73,7 @@ impl Collider3d {
         matches!(self, Self::TriMesh { .. } | Self::Heightfield { .. })
     }
 
-    pub(super) fn native_shape(&self) -> Result<SharedShape, PhysicsError> {
+    pub(super) fn native_shape(&self) -> Result<SharedShape, PhysicsError3d> {
         let shape = match self {
             Self::Cuboid { half_extents } if positive_vector(*half_extents) => {
                 SharedShape::cuboid(half_extents.x, half_extents.y, half_extents.z)
@@ -95,7 +95,7 @@ impl Collider3d {
                 if points.len() >= 4 && points.iter().all(|point| point.is_finite()) =>
             {
                 let points: Vec<_> = points.iter().copied().map(native_vector).collect();
-                SharedShape::convex_hull(&points).ok_or(PhysicsError::InvalidCollider)?
+                SharedShape::convex_hull(&points).ok_or(PhysicsError3d::InvalidCollider)?
             }
             Self::TriMesh { vertices, indices } => trimesh(vertices, indices)?,
             Self::Heightfield {
@@ -104,7 +104,7 @@ impl Collider3d {
                 heights,
                 scale,
             } => heightfield(*rows, *columns, heights, *scale)?,
-            _ => return Err(PhysicsError::InvalidCollider),
+            _ => return Err(PhysicsError3d::InvalidCollider),
         };
         validate_shape_pose(&shape, &Pose::IDENTITY)?;
         if !self.is_concave() {
@@ -115,7 +115,7 @@ impl Collider3d {
                 || !inertia.is_finite()
                 || inertia.min_element() <= 0.0
             {
-                return Err(PhysicsError::InvalidCollider);
+                return Err(PhysicsError3d::InvalidCollider);
             }
         }
         Ok(shape)
@@ -145,14 +145,16 @@ impl PartialEq for CompoundCollider3d {
 
 impl CompoundCollider3d {
     /// Validates and builds a nonempty compound from the parts' local poses and shapes.
-    pub fn new(parts: impl Into<Arc<[(PhysicsPose3d, Collider3d)]>>) -> Result<Self, PhysicsError> {
+    pub fn new(
+        parts: impl Into<Arc<[(PhysicsPose3d, Collider3d)]>>,
+    ) -> Result<Self, PhysicsError3d> {
         let parts = parts.into();
         if parts.is_empty() || u32::try_from(parts.len()).is_err() {
-            return Err(PhysicsError::InvalidCollider);
+            return Err(PhysicsError3d::InvalidCollider);
         }
         let native = parts.iter().map(|(local, part)| {
             if part.is_concave() {
-                return Err(PhysicsError::InvalidCollider);
+                return Err(PhysicsError3d::InvalidCollider);
             }
             let pose = local.native()?;
             let shape = part.native_shape()?;
@@ -168,7 +170,7 @@ impl CompoundCollider3d {
             || !inertia.is_finite()
             || inertia.min_element() <= 0.0
         {
-            return Err(PhysicsError::InvalidCollider);
+            return Err(PhysicsError3d::InvalidCollider);
         }
         Ok(Self { parts, shape })
     }
@@ -177,7 +179,7 @@ impl CompoundCollider3d {
     /// Recentering each part keeps the convex hull builder independent of distant mesh origins.
     pub fn from_hull_sets<'a>(
         sets: impl IntoIterator<Item = (&'a ConvexHullSetAsset, Affine3A)>,
-    ) -> Result<Self, PhysicsError> {
+    ) -> Result<Self, PhysicsError3d> {
         let parts: Arc<[_]> = sets
             .into_iter()
             .flat_map(|(set, affine)| {
@@ -208,9 +210,9 @@ impl CompoundCollider3d {
 pub(super) fn collider_from_mesh(
     source: &MeshCollider3d,
     residual: Mat3,
-) -> Result<(Collider3d, Pose), PhysicsError> {
+) -> Result<(Collider3d, Pose), PhysicsError3d> {
     if !residual.is_finite() {
-        return Err(PhysicsError::InvalidCollider);
+        return Err(PhysicsError3d::InvalidCollider);
     }
     let mesh = &source.mesh;
     match source.mode {
@@ -218,7 +220,7 @@ pub(super) fn collider_from_mesh(
             let bounds = mesh
                 .bounds()
                 .transformed(Affine3A::from_mat3(residual))
-                .ok_or(PhysicsError::InvalidCollider)?;
+                .ok_or(PhysicsError3d::InvalidCollider)?;
             // Keep zero-thickness source bounds queryable, including planar meshes.
             let half_extents = bounds.half_extents().max(Vec3::splat(0.0005));
             let offset = Pose::from_translation(native_vector(bounds.center()));
@@ -238,7 +240,7 @@ pub(super) fn collider_from_mesh(
                 let [va, vb, vc] = [a, b, c].map(|index| vertices[index as usize]);
                 let area_squared = (vb - va).cross(vc - va).length_squared();
                 if !area_squared.is_finite() {
-                    return Err(PhysicsError::InvalidCollider);
+                    return Err(PhysicsError3d::InvalidCollider);
                 }
                 if area_squared > 0.0 {
                     triangles.push(if reflected { [a, c, b] } else { [a, b, c] });
@@ -252,7 +254,7 @@ pub(super) fn collider_from_mesh(
                 Pose::IDENTITY,
             ))
         }
-        MeshColliderMode::TriMesh => Err(PhysicsError::InvalidCollider),
+        MeshColliderMode::TriMesh => Err(PhysicsError3d::InvalidCollider),
     }
 }
 
@@ -260,25 +262,25 @@ fn positive_vector(value: Vec3) -> bool {
     value.is_finite() && value.min_element() > 0.0
 }
 
-fn trimesh(vertices: &[Vec3], indices: &[[u32; 3]]) -> Result<SharedShape, PhysicsError> {
+fn trimesh(vertices: &[Vec3], indices: &[[u32; 3]]) -> Result<SharedShape, PhysicsError3d> {
     if indices.is_empty()
         || u32::try_from(indices.len()).is_err()
         || vertices.iter().any(|vertex| !vertex.is_finite())
     {
-        return Err(PhysicsError::InvalidCollider);
+        return Err(PhysicsError3d::InvalidCollider);
     }
     for &[a, b, c] in indices {
         let [Some(a), Some(b), Some(c)] =
             [a, b, c].map(|index| vertices.get(index as usize).copied())
         else {
-            return Err(PhysicsError::InvalidCollider);
+            return Err(PhysicsError3d::InvalidCollider);
         };
         if !positive_finite((b - a).cross(c - a).length_squared()) {
-            return Err(PhysicsError::InvalidCollider);
+            return Err(PhysicsError3d::InvalidCollider);
         }
     }
     let vertices = vertices.iter().copied().map(native_vector).collect();
-    SharedShape::trimesh(vertices, indices.to_vec()).map_err(|_| PhysicsError::InvalidCollider)
+    SharedShape::trimesh(vertices, indices.to_vec()).map_err(|_| PhysicsError3d::InvalidCollider)
 }
 
 fn heightfield(
@@ -286,7 +288,7 @@ fn heightfield(
     columns: usize,
     heights: &[f32],
     scale: Vec3,
-) -> Result<SharedShape, PhysicsError> {
+) -> Result<SharedShape, PhysicsError3d> {
     if rows < 2
         || columns < 2
         || rows.checked_mul(columns) != Some(heights.len())
@@ -294,17 +296,17 @@ fn heightfield(
         || !positive_vector(scale)
         || heights.iter().any(|height| !(height * scale.y).is_finite())
     {
-        return Err(PhysicsError::InvalidCollider);
+        return Err(PhysicsError3d::InvalidCollider);
     }
     let triangles = ((rows - 1) * (columns - 1)).checked_mul(2);
     if triangles.is_none_or(|count| u32::try_from(count).is_err()) {
-        return Err(PhysicsError::InvalidCollider);
+        return Err(PhysicsError3d::InvalidCollider);
     }
     let samples = Array2::from_fn(rows, columns, |z, x| heights[z * columns + x]);
     Ok(SharedShape::heightfield(samples, native_vector(scale)))
 }
 
-pub(super) fn validate_shape_pose(shape: &SharedShape, pose: &Pose) -> Result<(), PhysicsError> {
+pub(super) fn validate_shape_pose(shape: &SharedShape, pose: &Pose) -> Result<(), PhysicsError3d> {
     let bounds = shape.compute_aabb(pose);
     let extents = bounds.extents();
     let required_axes = if shape.is_convex() { 3 } else { 2 };
@@ -317,7 +319,7 @@ pub(super) fn validate_shape_pose(shape: &SharedShape, pose: &Pose) -> Result<()
     {
         Ok(())
     } else {
-        Err(PhysicsError::InvalidCollider)
+        Err(PhysicsError3d::InvalidCollider)
     }
 }
 
@@ -356,11 +358,11 @@ impl Default for PhysicsMaterial3d {
 }
 
 impl PhysicsMaterial3d {
-    pub(super) fn validate(self) -> Result<(), PhysicsError> {
+    pub(super) fn validate(self) -> Result<(), PhysicsError3d> {
         if nonnegative_finite(self.friction) && nonnegative_finite(self.restitution) {
             Ok(())
         } else {
-            Err(PhysicsError::InvalidMaterial)
+            Err(PhysicsError3d::InvalidMaterial)
         }
     }
 }

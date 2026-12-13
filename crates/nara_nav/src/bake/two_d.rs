@@ -1,7 +1,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use glam::DVec2;
+use nara_asset::tilemap::TileSetAsset;
 use nara_core::Vec2;
+use nara_scene::components::{TilemapSource, TilemapSourceError};
 use rstar::{AABB, RTree, RTreeObject};
 use serde::{Deserialize, Serialize};
 use spade::{
@@ -97,10 +99,19 @@ impl NavBake2dInput {
         )
     }
 
+    /// Appends a polygon obstacle in world XY. The bake validates its topology.
+    pub fn add_polygon_obstacle(&mut self, vertices: &[Vec2]) -> Result<&mut Self, NavBake2dError> {
+        self.add_obstacle(vertices.to_vec())
+    }
+
     fn add_obstacle(&mut self, vertices: Vec<Vec2>) -> Result<&mut Self, NavBake2dError> {
-        if vertices
-            .iter()
-            .any(|point| !valid_coordinate(point.as_dvec2()))
+        if vertices.len() > MAX_ROWS {
+            return Err(NavBake2dError::TooLarge);
+        }
+        if vertices.len() < 3
+            || vertices
+                .iter()
+                .any(|point| !valid_coordinate(point.as_dvec2()))
         {
             return Err(NavBake2dError::InvalidObstacle);
         }
@@ -118,13 +129,55 @@ impl NavBake2dInput {
         origin: Vec2,
         is_solid: impl Fn(usize, usize) -> bool,
     ) -> Result<Self, NavBake2dError> {
+        Self::from_grid(
+            width,
+            height,
+            Vec2::splat(tile_size),
+            origin.as_dvec2(),
+            is_solid,
+        )
+    }
+
+    /// Bakes in the authored tilemap's local XY coordinates. Occupied cells whose tiles are
+    /// ordinary solids block navigation. Empty cells and one-way platforms are walkable.
+    pub fn from_tilemap(
+        tilemap: &TilemapSource,
+        tileset: &TileSetAsset,
+    ) -> Result<Self, NavBake2dError> {
+        tilemap.validate()?;
+        tilemap.validate_tile_indices(tileset.tiles.len())?;
+        let width = tilemap.width as usize;
+        let tile_origin = DVec2::new(f64::from(tilemap.origin_x), f64::from(tilemap.origin_y));
+        Self::from_grid(
+            width,
+            tilemap.height as usize,
+            tilemap.tile_size,
+            tile_origin * tilemap.tile_size.as_dvec2(),
+            |column, row| {
+                tilemap.cells.0[row * width + column]
+                    .checked_sub(1)
+                    .is_some_and(|index| {
+                        let tile = tileset.tiles[usize::from(index)];
+                        tile.solid && !tile.one_way
+                    })
+            },
+        )
+    }
+
+    fn from_grid(
+        width: usize,
+        height: usize,
+        tile_size: Vec2,
+        origin: DVec2,
+        is_solid: impl Fn(usize, usize) -> bool,
+    ) -> Result<Self, NavBake2dError> {
         grid::check_size(width, height)?;
-        if !tile_size.is_finite() || tile_size <= 0.0 || !origin.is_finite() {
+        if !tile_size.is_finite() || tile_size.min_element() <= 0.0 || !origin.is_finite() {
             return Err(NavBake2dError::InvalidGrid);
         }
-        let axis = |start: f32, count| {
+        let axis = |start: f64, step: f32, count| {
             let coordinates: Vec<_> = (0..=count)
-                .map(|index| (f64::from(start) + index as f64 * f64::from(tile_size)) as f32)
+                .map(|index| (start + index as f64 * f64::from(step)) as f32)
                 .collect();
             (coordinates.windows(2).all(|pair| pair[0] < pair[1])
                 && coordinates
@@ -133,8 +186,8 @@ impl NavBake2dInput {
             .then_some(coordinates)
             .ok_or(NavBake2dError::InvalidGrid)
         };
-        let columns = axis(origin.x, width)?;
-        let rows = axis(origin.y, height)?;
+        let columns = axis(origin.x, tile_size.x, width)?;
+        let rows = axis(origin.y, tile_size.y, height)?;
         let rings = grid::extract(&columns, &rows, |column, row| !is_solid(column, row))?;
         Ok(Self {
             walkable: rings.filled,
@@ -181,6 +234,8 @@ pub enum NavBake2dError {
     InvalidObstacle,
     #[error("2D navigation grid needs positive dimensions and distinct finite tile lines")]
     InvalidGrid,
+    #[error(transparent)]
+    Tilemap(#[from] TilemapSourceError),
     #[error("2D navigation baking exceeds its contour or mesh row limit")]
     TooLarge,
     #[error("2D navigation baking found no walkable triangles")]
@@ -948,6 +1003,8 @@ fn triangulate(contours: &[Contour], edges: &RTree<Edge>) -> Result<BakedSurface
 mod tests {
     use std::sync::Arc;
 
+    use nara_asset::tilemap::{TileAtlasLayout, TileDefinition};
+
     use super::*;
     use crate::{NavMesh2dQuery, NavQueryFilter};
 
@@ -965,6 +1022,48 @@ mod tests {
             holes: vec![rectangle(4.0, 4.0, 6.0, 6.0)],
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn tilemap_and_polygon_obstacles_bake_in_the_same_xy_space() {
+        let image = "0193a100-1111-7000-8000-000000000001".parse().unwrap();
+        let tileset = TileSetAsset {
+            image,
+            layout: TileAtlasLayout::grid(Vec2::splat(16.0), 2, 1),
+            sampler: Default::default(),
+            tiles: vec![
+                TileDefinition {
+                    solid: true,
+                    ..Default::default()
+                },
+                TileDefinition {
+                    solid: true,
+                    one_way: true,
+                    ..Default::default()
+                },
+            ],
+            terrains: Vec::new(),
+            rules: Vec::new(),
+        };
+        let tilemap = TilemapSource {
+            tileset: image,
+            tile_size: Vec2::new(2.0, 3.0),
+            width: 4,
+            height: 3,
+            origin_x: -2,
+            origin_y: 1,
+            layer: 0,
+            cells: vec![0, 0, 0, 0, 0, 1, 2, 0, 0, 0, 0, 0].into(),
+        };
+        let mut input = NavBake2dInput::from_tilemap(&tilemap, &tileset).unwrap();
+        input
+            .add_polygon_obstacle(&polygon([[2.5, 7.0], [3.5, 7.0], [3.0, 8.0]]))
+            .unwrap();
+        let mesh = bake_nav_mesh_2d(input, NavBake2dSettings::default()).unwrap();
+        assert!(area_at(&mesh, Vec2::new(-1.0, 7.0)).is_none());
+        assert!(area_at(&mesh, Vec2::new(1.0, 7.0)).is_some());
+        assert!(area_at(&mesh, Vec2::new(3.0, 7.5)).is_none());
+        assert_eq!(total_area(&mesh, 0), 65.5);
     }
 
     fn area_at(mesh: &NavMesh2dAsset, point: Vec2) -> Option<NavAreaId> {

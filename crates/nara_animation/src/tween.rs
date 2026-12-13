@@ -1,12 +1,12 @@
 use std::{borrow::Cow, sync::Arc, time::Duration};
 
 use nara_app::{
-    App, CoreStage, FixedTime, FixedUpdateSet, Plugin, PluginCategory, PluginDeclaration,
-    PluginError, PluginId, VirtualTime,
+    App, CoreStage, FixedSimSet, Plugin, PluginCategory, PluginDeclaration, PluginError, PluginId,
+    SimClock,
 };
 use nara_core::Vec3;
 use nara_ecs::{
-    Component, Entity, IntoScheduleConfigs, Local, Message, Or, Query, QueryState, Res, With, World,
+    Component, Entity, IntoScheduleConfigs, Local, Or, Query, QueryState, Res, With, World,
 };
 use nara_reflect::{ComponentFieldPath, ComponentTypeId, Schema};
 
@@ -16,16 +16,21 @@ use nara_scene::{
 };
 
 use super::{
-    AnimationClock, AnimationSet, Easing, KeyframeValue, PropertyAnimationError, PropertyAppliers,
+    AnimationSet, ClockDeltas, Easing, KeyframeValue, PropertyAnimationError, PropertyAppliers,
     player::{PropertySample, TransformField3d, apply_sample},
 };
 
 mod builders;
 mod compose;
+mod lifecycle;
 mod systems;
 
+use lifecycle::{
+    Cancellation, SingleTween, TweenLife, discard_concurrent, discard_sequence, discard_single,
+};
+pub use lifecycle::{TweenEvent, TweenId};
 use systems::{
-    advance_concurrent_tweens, advance_tween_sequences, advance_tweens_2d, advance_tweens_3d,
+    ConcurrentScratch, advance_concurrent_tweens, advance_single, advance_tween_sequences,
 };
 
 const ID: PluginId = PluginId::new("nara.tween-2d");
@@ -34,7 +39,7 @@ const DECLARATION: PluginDeclaration = PluginDeclaration::new(ID, PluginCategory
 /// Controls how a tween behaves when it reaches its duration.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum TweenRepeat {
-    /// Runs once from start to end and emits [`TweenFinished`].
+    /// Runs once from start to end and emits [`TweenEvent::Completed`].
     #[default]
     Once,
     /// Restarts from the beginning after each pass. `None` repeats indefinitely; `Some(n)` runs
@@ -165,6 +170,7 @@ impl TweenTracks {
 }
 
 struct TweenCore {
+    life: TweenLife,
     tracks: TweenTracks,
     duration: Duration,
     delay: Duration,
@@ -176,13 +182,13 @@ struct TweenCore {
     finished: bool,
     valid: bool,
     error: Option<PropertyAnimationError>,
-    sampling: bool,
-    clock: AnimationClock,
+    clock: SimClock,
 }
 
 impl TweenCore {
-    const fn new(duration: Duration, easing: Easing) -> Self {
+    fn new(duration: Duration, easing: Easing) -> Self {
         Self {
+            life: TweenLife::new(),
             tracks: TweenTracks::new(),
             duration,
             delay: Duration::ZERO,
@@ -194,8 +200,7 @@ impl TweenCore {
             finished: false,
             valid: true,
             error: None,
-            sampling: false,
-            clock: AnimationClock::Fixed,
+            clock: SimClock::Fixed,
         }
     }
 
@@ -229,10 +234,9 @@ impl TweenCore {
         }
     }
 
-    fn restart(&mut self) {
+    fn reset_progress(&mut self) {
         self.elapsed = Duration::ZERO;
         self.finished = false;
-        self.sampling = false;
         if self.valid {
             self.error = None;
         }
@@ -339,20 +343,40 @@ impl TweenCore {
 }
 
 /// A 2D or generic property tween on this entity. Set up any number of fields and receive
-/// [`TweenFinished`] when it completes. A zero-duration tween writes its final values when its
+/// [`TweenEvent::Completed`] when it completes. A zero-duration tween writes its final values when its
 /// delay ends.
 #[derive(Component)]
+#[component(on_discard = discard_single::<Tween2d>)]
 pub struct Tween2d {
     core: TweenCore,
-    pub clock: AnimationClock,
+    pub clock: SimClock,
 }
 
 /// A 3D or generic property tween on this entity. Interpolates [`Transform3d`](nara_scene::spatial::Transform3d) translation,
 /// unit-quaternion rotation (shortest-arc slerp), scale, or any registered property path.
 #[derive(Component)]
+#[component(on_discard = discard_single::<Tween3d>)]
 pub struct Tween3d {
     core: TweenCore,
-    pub clock: AnimationClock,
+    pub clock: SimClock,
+}
+
+impl SingleTween for Tween2d {
+    fn core_mut(&mut self) -> &mut TweenCore {
+        &mut self.core
+    }
+    fn clock(&self) -> SimClock {
+        self.clock
+    }
+}
+
+impl SingleTween for Tween3d {
+    fn core_mut(&mut self) -> &mut TweenCore {
+        &mut self.core
+    }
+    fn clock(&self) -> SimClock {
+        self.clock
+    }
 }
 
 struct ConcurrentSlot {
@@ -363,14 +387,18 @@ struct ConcurrentSlot {
 /// Runs multiple independent tweens concurrently on one entity (for example, knockback movement
 /// alongside a hit-flash tint or scale punch) without overwriting each other.
 #[derive(Component, Default)]
+#[component(on_discard = discard_concurrent)]
 pub struct Tweens {
     slots: Vec<ConcurrentSlot>,
+    cancellations: Vec<Cancellation>,
 }
 
 /// Runs a sequence of tweens back-to-back on one entity (for example, pop-in -> hold -> fade-out).
 /// Long runs of non-skippable steps may carry unused time into the next update.
 #[derive(Component)]
+#[component(on_discard = discard_sequence)]
 pub struct TweenSequence {
+    life: TweenLife,
     steps: Vec<TweenCore>,
     current: usize,
     reverse: bool,
@@ -380,15 +408,10 @@ pub struct TweenSequence {
     paused: bool,
     finished: bool,
     error: Option<PropertyAnimationError>,
-    pub clock: AnimationClock,
+    pub clock: SimClock,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Message)]
-pub struct TweenFinished {
-    pub entity: Entity,
-}
-
-/// Runs code-first 2D, 3D, concurrent, and sequential tweens on fixed or virtual time.
+/// Runs code-first 2D, 3D, concurrent, and sequential tweens.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct TweenPlugin;
 
@@ -399,20 +422,20 @@ impl Plugin for TweenPlugin {
 
     fn build(&self, app: &mut App) -> Result<(), PluginError> {
         app.init_resource::<PropertyAppliers>()?
-            .add_message::<TweenFinished>()?
+            .add_message::<TweenEvent>()?
             .add_systems(
                 WorldOriginRebase,
                 rebase_tweens.in_set(WorldOriginRebaseSet),
             )?
             .configure_sets(
                 CoreStage::FixedUpdate,
-                AnimationSet::Fixed.in_set(FixedUpdateSet::Prepare),
+                AnimationSet::Fixed.in_set(FixedSimSet::AnimationSample),
             )?
             .add_systems(
                 CoreStage::FixedUpdate,
                 (
-                    fixed_tweens_2d,
-                    fixed_tweens_3d,
+                    fixed_single::<Tween2d>,
+                    fixed_single::<Tween3d>,
                     fixed_concurrent_tweens,
                     fixed_tween_sequences,
                 )
@@ -423,14 +446,14 @@ impl Plugin for TweenPlugin {
             .add_systems(
                 CoreStage::Update,
                 (
-                    virtual_tweens_2d,
-                    virtual_tweens_3d,
-                    virtual_concurrent_tweens,
-                    virtual_tween_sequences,
+                    frame_single::<Tween2d>,
+                    frame_single::<Tween3d>,
+                    frame_concurrent_tweens,
+                    frame_tween_sequences,
                 )
                     .chain()
-                    .in_set(AnimationSet::Virtual)
-                    .after(super::player::advance_virtual),
+                    .in_set(AnimationSet::Frame)
+                    .after(super::player::advance_frame),
             )?;
         Ok(())
     }
@@ -482,47 +505,43 @@ fn rebase_tweens(
     }
 }
 
-type ActiveTweens2d = QueryState<Entity, With<Tween2d>>;
-type ActiveTweens3d = QueryState<Entity, With<Tween3d>>;
 type ActiveConcurrentTweens = QueryState<Entity, With<Tweens>>;
 type ActiveTweenSequences = QueryState<Entity, With<TweenSequence>>;
 
-fn fixed_tweens_2d(world: &mut World, query: &mut ActiveTweens2d, scratch: Local<Vec<Entity>>) {
-    let delta = world.resource::<FixedTime>().delta();
-    advance_tweens_2d(world, query, scratch, AnimationClock::Fixed, delta);
+fn fixed_single<T: SingleTween>(
+    world: &mut World,
+    query: &mut QueryState<Entity, With<T>>,
+    scratch: Local<Vec<Entity>>,
+) {
+    let deltas = ClockDeltas::fixed(world);
+    advance_single(world, query, scratch, deltas);
 }
 
-fn virtual_tweens_2d(world: &mut World, query: &mut ActiveTweens2d, scratch: Local<Vec<Entity>>) {
-    let delta = world.resource::<VirtualTime>().delta;
-    advance_tweens_2d(world, query, scratch, AnimationClock::Virtual, delta);
-}
-
-fn fixed_tweens_3d(world: &mut World, query: &mut ActiveTweens3d, scratch: Local<Vec<Entity>>) {
-    let delta = world.resource::<FixedTime>().delta();
-    advance_tweens_3d(world, query, scratch, AnimationClock::Fixed, delta);
-}
-
-fn virtual_tweens_3d(world: &mut World, query: &mut ActiveTweens3d, scratch: Local<Vec<Entity>>) {
-    let delta = world.resource::<VirtualTime>().delta;
-    advance_tweens_3d(world, query, scratch, AnimationClock::Virtual, delta);
+fn frame_single<T: SingleTween>(
+    world: &mut World,
+    query: &mut QueryState<Entity, With<T>>,
+    scratch: Local<Vec<Entity>>,
+) {
+    let deltas = ClockDeltas::frame(world);
+    advance_single(world, query, scratch, deltas);
 }
 
 fn fixed_concurrent_tweens(
     world: &mut World,
     query: &mut ActiveConcurrentTweens,
-    scratch: Local<Vec<Entity>>,
+    scratch: Local<ConcurrentScratch>,
 ) {
-    let delta = world.resource::<FixedTime>().delta();
-    advance_concurrent_tweens(world, query, scratch, AnimationClock::Fixed, delta);
+    let deltas = ClockDeltas::fixed(world);
+    advance_concurrent_tweens(world, query, scratch, deltas);
 }
 
-fn virtual_concurrent_tweens(
+fn frame_concurrent_tweens(
     world: &mut World,
     query: &mut ActiveConcurrentTweens,
-    scratch: Local<Vec<Entity>>,
+    scratch: Local<ConcurrentScratch>,
 ) {
-    let delta = world.resource::<VirtualTime>().delta;
-    advance_concurrent_tweens(world, query, scratch, AnimationClock::Virtual, delta);
+    let deltas = ClockDeltas::frame(world);
+    advance_concurrent_tweens(world, query, scratch, deltas);
 }
 
 fn fixed_tween_sequences(
@@ -530,17 +549,17 @@ fn fixed_tween_sequences(
     query: &mut ActiveTweenSequences,
     scratch: Local<Vec<Entity>>,
 ) {
-    let delta = world.resource::<FixedTime>().delta();
-    advance_tween_sequences(world, query, scratch, AnimationClock::Fixed, delta);
+    let deltas = ClockDeltas::fixed(world);
+    advance_tween_sequences(world, query, scratch, deltas);
 }
 
-fn virtual_tween_sequences(
+fn frame_tween_sequences(
     world: &mut World,
     query: &mut ActiveTweenSequences,
     scratch: Local<Vec<Entity>>,
 ) {
-    let delta = world.resource::<VirtualTime>().delta;
-    advance_tween_sequences(world, query, scratch, AnimationClock::Virtual, delta);
+    let deltas = ClockDeltas::frame(world);
+    advance_tween_sequences(world, query, scratch, deltas);
 }
 
 #[cfg(test)]

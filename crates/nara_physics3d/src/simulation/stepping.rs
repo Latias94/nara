@@ -1,3 +1,4 @@
+use crate::events::PhysicsMessages3d;
 use bevy_ecs::{
     change_detection::DetectChanges,
     entity::EntityHashSet,
@@ -7,7 +8,7 @@ use bevy_ecs::{
     world::EntityWorldMut,
 };
 use nara_app::{FixedTime, SpatialDiscontinuity};
-use nara_physics::{PhysicsInterpolationSettings, PhysicsMessages};
+use nara_physics::PhysicsInterpolationSettings;
 use nara_scene::spatial::Transform3d;
 use rapier3d::prelude::RigidBodyType;
 
@@ -41,7 +42,7 @@ pub(crate) fn step_physics(
     ),
     ancestors: SpatialAncestors,
     joints: JointInputs,
-    mut messages: PhysicsMessages<'_>,
+    mut messages: PhysicsMessages3d<'_>,
     mut commands: Commands,
     (mut events, mut visited, mut vehicles): (
         Local<RapierEvents>,

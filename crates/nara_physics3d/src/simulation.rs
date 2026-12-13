@@ -6,7 +6,7 @@ use bevy_ecs::{
     prelude::{Entity, Resource},
 };
 use nara_core::{Mat3, Vec3};
-use nara_physics::{ContactEvent, ContactPair};
+use nara_physics::ContactPair;
 use nara_scene::EntityOrderKey;
 use rapier3d::{
     math::Pose,
@@ -14,7 +14,7 @@ use rapier3d::{
 };
 
 use crate::{
-    Collider3d, CompoundCollider3d, MassProperties3d, PhysicsError, PhysicsPose3d, RigidBody3d,
+    Collider3d, CompoundCollider3d, MassProperties3d, PhysicsError3d, PhysicsPose3d, RigidBody3d,
     Sleeping3d, Velocity3d, joint::JointState, native_vector, scene_vector,
 };
 
@@ -49,11 +49,11 @@ pub struct PhysicsWorld3d {
     bodies: EntityHashMap<BodyEntry>,
     collider_entities: HashMap<ColliderHandle, Entity>,
     active_contacts: HashMap<(Entity, Entity, bool), ContactPair<Vec3>>,
-    pending_rebase_contacts: Vec<ContactEvent>,
+    pending_rebase_contacts: Vec<(ContactPair<Vec3>, bool)>,
     removed_colliders: Vec<ColliderHandle>,
     visual_bodies: Vec<Entity>,
     moving_bodies: Vec<Entity>,
-    errors: EntityHashMap<PhysicsError>,
+    errors: EntityHashMap<PhysicsError3d>,
     joints: JointState,
     initialized: bool,
     awake: Vec<Entity>,
@@ -95,9 +95,9 @@ impl PhysicsWorld3d {
     }
 
     /// Sets finite gravity for the next tick and wakes sleeping bodies when it changes.
-    pub fn set_gravity(&mut self, gravity: Vec3) -> Result<(), PhysicsError> {
+    pub fn set_gravity(&mut self, gravity: Vec3) -> Result<(), PhysicsError3d> {
         if !gravity.is_finite() {
-            return Err(PhysicsError::InvalidGravity);
+            return Err(PhysicsError3d::InvalidGravity);
         }
         let gravity = native_vector(gravity);
         if self.native.gravity != gravity {
@@ -109,7 +109,7 @@ impl PhysicsWorld3d {
 
     /// Why the last step rejected a body or area input. Repairing its ECS inputs admits it on a later tick.
     #[must_use]
-    pub fn body_error(&self, entity: Entity) -> Option<PhysicsError> {
+    pub fn body_error(&self, entity: Entity) -> Option<PhysicsError3d> {
         self.errors
             .get(&entity)
             .or_else(|| self.areas.errors.get(&entity))
@@ -118,7 +118,7 @@ impl PhysicsWorld3d {
 
     /// Why the last step excluded the joint on this entity.
     #[must_use]
-    pub fn joint_error(&self, entity: Entity) -> Option<PhysicsError> {
+    pub fn joint_error(&self, entity: Entity) -> Option<PhysicsError3d> {
         self.joints.error(entity)
     }
 

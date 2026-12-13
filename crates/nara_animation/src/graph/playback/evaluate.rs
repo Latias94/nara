@@ -1,22 +1,23 @@
 use std::{ops::ControlFlow, time::Duration};
 
+use nara_app::SimClock;
 use nara_asset::{AssetStates, Assets, Handle, LoadState};
 use nara_core::Vec2;
 use nara_ecs::{Entity, World};
 
 use super::{AnimationGraphPlayer, EvalError, NodeState, QueuedEvent, ResolvedGraph, TickScratch};
 use crate::{
-    KeyframeValue, PropertyAnimationClip, PropertyPlaybackMode,
+    KeyframeValue, PropertyAnimationClip, PropertyMarker, PropertyPlaybackMode,
     graph::{
-        AnimParam, AnimationEvent, AnimationGraphError, BlendTimeSync, BoneMask, ClipNode,
-        LayerMode,
+        AnimParam, AnimationEvent, AnimationGraphError, AnimationPlayId, BlendTimeSync, BoneMask,
+        ClipNode, LayerMode,
         blend_space::weights_1d,
         definition::Weight,
         loader::{ClipLink, RuntimeGraph, RuntimeNode as Node},
         pose::{Bindings, MotionBlend, Pose, RootChannel, Sample, root_channel},
         root_motion::RootMotionContext,
     },
-    player::{MarkerBudget, sample_time, scan_markers, scene_target},
+    player::{MarkerBudget, MarkerTracks, sample_time, scan_markers, scene_target},
 };
 
 mod clock;
@@ -89,6 +90,9 @@ pub(super) struct Evaluation<'a, 's> {
     require_healthy_clips: bool,
     root: Option<RootMotionContext>,
     marker_threshold: f64,
+    clock: SimClock,
+    marker_overlays:
+        &'a std::collections::HashMap<Handle<PropertyAnimationClip>, Vec<PropertyMarker>>,
     bindings: &'a Bindings,
     scratch: &'s mut TickScratch,
     marker_budget: MarkerBudget,
@@ -116,6 +120,8 @@ impl<'a, 's> Evaluation<'a, 's> {
             }),
             root,
             marker_threshold: f64::from(player.marker_threshold),
+            clock: player.clock,
+            marker_overlays: &player.marker_overlays,
             bindings: &player.bindings,
             scratch,
             // The bounded queue enforces the emission limit in chronological order.
@@ -314,12 +320,14 @@ impl<'a, 's> Evaluation<'a, 's> {
     ) -> Result<Pose, EvalError> {
         let (handle, clip) = self.clip(node.clip)?;
         let revision = self.assets.slot_revision(handle);
-        let previous = match &self.scratch.nodes[slot] {
+        let (previous, play_id) = match &self.scratch.nodes[slot] {
             NodeState::Clip {
+                handle: previous_handle,
+                play_id,
                 elapsed,
                 revision: previous,
-            } if *previous == revision => Some(*elapsed),
-            _ => None,
+            } if *previous_handle == handle && *previous == revision => (Some(*elapsed), *play_id),
+            _ => (None, AnimationPlayId::allocate()),
         };
         let mode = node.mode.unwrap_or(clip.mode());
         let length = cycle_length(clip, mode);
@@ -477,6 +485,8 @@ impl<'a, 's> Evaluation<'a, 's> {
             pose.motion = Some(self.scratch.motions.sample(motion.delta, weights));
         }
         self.scratch.nodes[slot] = NodeState::Clip {
+            handle,
+            play_id,
             elapsed: after,
             revision,
         };
@@ -487,7 +497,10 @@ impl<'a, 's> Evaluation<'a, 's> {
             .product();
         if (first || before != after) && maximum > 0.0 && maximum >= self.marker_threshold {
             scan_markers(
-                clip,
+                MarkerTracks {
+                    clip,
+                    overlay: self.marker_overlays.get(&handle).map_or(&[], Vec::as_slice),
+                },
                 mode,
                 first,
                 before,
@@ -522,6 +535,8 @@ impl<'a, 's> Evaluation<'a, 's> {
                             event: AnimationEvent {
                                 entity: self.entity,
                                 clip: handle,
+                                clock: self.clock,
+                                play_id,
                                 marker_name: marker.name.clone(),
                                 time: marker.time,
                             },

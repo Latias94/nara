@@ -199,9 +199,10 @@ pub mod prelude {
         CoreStage::{
             Extract as RenderExtract, First, FixedUpdate, Last, PostUpdate, PreUpdate, Update,
         },
-        FixedPreStep, FixedTime, FixedUpdateSet, FrameIntent, FrameIntentSet, NextState, OnEnter,
-        OnExit, Plugin, PluginCategory, PluginDeclaration, PluginError, PluginGroup, PluginId,
-        RealTime, RenderTime, RuntimeInstance, RuntimeState, RuntimeTimeSettings, StartupStage,
+        FixedPreStep, FixedSimSet, FixedTime, FixedUpdateSet, FrameIntent, FrameIntentSet,
+        NextState, OnEnter, OnExit, Plugin, PluginCategory, PluginDeclaration, PluginError,
+        PluginGroup, PluginId, RealTime, RenderTime, RuntimeInstance, RuntimeState,
+        RuntimeTimeSettings, SimClock, StartupStage,
         StartupStage::Scene as Startup,
         State, StateTransition, States, VirtualTime, in_state,
     };

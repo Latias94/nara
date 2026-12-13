@@ -12,8 +12,8 @@ fn projected_ridge_endpoints_stay_on_the_portal_until_waypoint_emission() {
             Vec3::new(6., 0., 0.),
         ]
         .map(|p| p + base);
-        let query = NavMeshQuery::new(Arc::new(
-            NavMeshAsset::new(vertices.to_vec(), vec![[0, 1, 2], [0, 3, 1]]).unwrap(),
+        let query = NavMesh3dQuery::new(Arc::new(
+            NavMesh3dAsset::new(vertices.to_vec(), vec![[0, 1, 2], [0, 3, 1]]).unwrap(),
         ))
         .unwrap();
         for step in 1..=23 {
@@ -53,7 +53,7 @@ fn curved_hallway_follows_the_inner_arc_between_tangent_segments() {
         let goal = (vertices[2 * SECTIONS] + vertices[2 * SECTIONS + 1]) * 0.5;
         let inner: Vec<_> = vertices.iter().step_by(2).copied().collect();
         let query =
-            NavMeshQuery::new(Arc::new(NavMeshAsset::new(vertices, faces).unwrap())).unwrap();
+            NavMesh3dQuery::new(Arc::new(NavMesh3dAsset::new(vertices, faces).unwrap())).unwrap();
         for (from, to) in [(start, goal), (goal, start)] {
             let path = query.find_path(from, to, 0.001).unwrap();
             let points = path.points();
@@ -76,7 +76,7 @@ fn grounded_agent_follows_a_lifted_path_at_sixty_hz_and_respects_floor_height() 
     let start = Vec3::Y * 0.075;
     let corner = Vec3::new(1.0, 0.075, 0.0);
     let end = Vec3::new(1.0, 3.0, 1.0);
-    let mesh = NavMeshAsset::new(
+    let mesh = NavMesh3dAsset::new(
         vec![
             start - Vec3::Z,
             corner - Vec3::Z,
@@ -97,12 +97,12 @@ fn grounded_agent_follows_a_lifted_path_at_sixty_hz_and_respects_floor_height() 
         ],
     )
     .unwrap();
-    let route = NavMeshQuery::new(Arc::new(mesh))
+    let route = NavMesh3dQuery::new(Arc::new(mesh))
         .unwrap()
         .find_path(start, end, 0.0)
         .unwrap();
     assert_eq!(route.points(), &[start, corner, end]);
-    agent.set_path(route.clone());
+    agent.follow_path(route.clone());
     assert_eq!(agent.advance(route.points()[0], 0.0), route.points()[0]);
     assert_eq!(agent.advance_xz(Vec3::ZERO, 0.0, 0.1), Vec3::ZERO);
     assert_eq!(agent.remaining(), route.points());
@@ -134,8 +134,8 @@ fn diagonal_boundary_endpoints_work_at_large_world_coordinates() {
     ]
     .map(|p| base + p)
     .to_vec();
-    let query = NavMeshQuery::new(Arc::new(
-        NavMeshAsset::new(vertices, vec![[0, 1, 2], [1, 3, 2]]).unwrap(),
+    let query = NavMesh3dQuery::new(Arc::new(
+        NavMesh3dAsset::new(vertices, vec![[0, 1, 2], [1, 3, 2]]).unwrap(),
     ))
     .unwrap();
     let goal = base + Vec3::new(3.75, 0.0, 3.75);
@@ -168,7 +168,7 @@ fn stacked_gallery_revisits_the_same_corners_on_the_upper_floor() {
     let start = vertices[0];
     let goal = Vec3::new(2.0, 3.0, -2.0);
     let query =
-        NavMeshQuery::new(Arc::new(NavMeshAsset::new(vertices, triangles).unwrap())).unwrap();
+        NavMesh3dQuery::new(Arc::new(NavMesh3dAsset::new(vertices, triangles).unwrap())).unwrap();
     let path = query.find_path(start, goal, 0.0).unwrap();
     let points = path.points();
     let upper = points
@@ -202,9 +202,9 @@ fn overlapping_floors_keep_height_and_do_not_cross_without_a_portal() {
         .chain(ground.map(|point| point + Vec3::Y * 3.0))
         .collect();
     let asset =
-        NavMeshAsset::new(vertices, vec![[0, 1, 2], [0, 2, 3], [4, 5, 6], [4, 6, 7]]).unwrap();
-    let query = NavMeshQuery::new(Arc::new(
-        NavMeshAsset::from_cooked(&asset.encode_cooked()).unwrap(),
+        NavMesh3dAsset::new(vertices, vec![[0, 1, 2], [0, 2, 3], [4, 5, 6], [4, 6, 7]]).unwrap();
+    let query = NavMesh3dQuery::new(Arc::new(
+        NavMesh3dAsset::from_cooked(&asset.encode_cooked()).unwrap(),
     ))
     .unwrap();
     let start = Vec3::new(1.0, 2.95, 0.5);
@@ -224,7 +224,7 @@ fn overlapping_floors_keep_height_and_do_not_cross_without_a_portal() {
 #[test]
 fn an_oblique_crease_interpolates_the_height_at_the_crossed_edge_parameter() {
     let goal = Vec3::new(2.0, 0.0, 1.0);
-    let mesh = NavMeshAsset::new(
+    let mesh = NavMesh3dAsset::new(
         vec![
             Vec3::ZERO,
             Vec3::new(2.0, 0.0, 0.0),
@@ -234,7 +234,7 @@ fn an_oblique_crease_interpolates_the_height_at_the_crossed_edge_parameter() {
         vec![[0, 1, 2], [1, 3, 2]],
     )
     .unwrap();
-    let query = NavMeshQuery::new(Arc::new(mesh)).unwrap();
+    let query = NavMesh3dQuery::new(Arc::new(mesh)).unwrap();
     let route = query.find_path(Vec3::ZERO, goal, 0.0).unwrap();
     let [start, ridge, end] = route.points() else {
         panic!("{route:?}")
@@ -277,7 +277,8 @@ fn a_ramp_connects_stacked_floors_only_through_its_landing() {
     .collect();
     let start = Vec3::new(1.0, 0.0, 1.0);
     let goal = start + Vec3::Y * 3.0;
-    let query = NavMeshQuery::new(Arc::new(NavMeshAsset::new(vertices, faces).unwrap())).unwrap();
+    let query =
+        NavMesh3dQuery::new(Arc::new(NavMesh3dAsset::new(vertices, faces).unwrap())).unwrap();
     let route = query.find_path(start, goal, 0.01).unwrap();
     assert_eq!(route.points().first(), Some(&start));
     assert_eq!(route.points().last(), Some(&goal));
@@ -299,8 +300,8 @@ fn shared_ramp_preserves_exact_endpoint_height_and_steering_uses_remaining_dista
         Vec3::new(6.0, 2.0, 0.0),
         Vec3::new(6.0, 2.0, 2.0),
     ];
-    let query = NavMeshQuery::new(Arc::new(
-        NavMeshAsset::new(
+    let query = NavMesh3dQuery::new(Arc::new(
+        NavMesh3dAsset::new(
             vertices,
             vec![
                 [0, 2, 1],
@@ -339,7 +340,7 @@ fn shared_ramp_preserves_exact_endpoint_height_and_steering_uses_remaining_dista
         "{route:?}"
     );
     let mut agent = crate::NavAgent3d::default();
-    agent.set_path(route);
+    agent.follow_path(route);
     let first = agent.advance(start, 2.0);
     assert!(first.abs_diff_eq(
         Vec3::new(2.0, 0.0, 0.75) + Vec3::new(1.0, 1.0, 0.0).normalize() * 0.5,

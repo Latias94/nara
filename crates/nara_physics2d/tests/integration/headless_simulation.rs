@@ -1,13 +1,12 @@
-use nara_physics::PhysicsDimension;
-
 use std::time::Duration;
 
 use nara_app::{App, PluginCategory};
 use nara_core::Vec2;
 use nara_ecs::{Messages, bevy_ecs::message::MessageCursor};
 use nara_physics2d::{
-    Collider2d, OneWayCollider2d, Physics2dPlugin, PhysicsArea2d, PhysicsAreaEvent, PhysicsWorld2d,
-    RigidBody2d, TileCollision2d, TilemapColliderGrid2d, TilemapColliders2d, Velocity2d,
+    Collider2d, OneWayCollider2d, Physics2dPlugin, PhysicsArea2d, PhysicsAreaEvent2d,
+    PhysicsWorld2d, RigidBody2d, TileCollision2d, TilemapColliderGrid2d, TilemapColliders2d,
+    Velocity2d,
 };
 use nara_scene::spatial::Transform2d;
 
@@ -62,7 +61,7 @@ fn jump_through_tilemap() -> Vec<[u32; 3]> {
         ))
         .id();
 
-    let mut cursor = MessageCursor::<PhysicsAreaEvent>::default();
+    let mut cursor = MessageCursor::<PhysicsAreaEvent2d>::default();
     let mut area_events = Vec::new();
     let mut trace = Vec::new();
     let mut apex = f32::NEG_INFINITY;
@@ -71,7 +70,7 @@ fn jump_through_tilemap() -> Vec<[u32; 3]> {
         let world = app.world();
         area_events.extend(
             cursor
-                .read(world.resource::<Messages<PhysicsAreaEvent>>())
+                .read(world.resource::<Messages<PhysicsAreaEvent2d>>())
                 .copied(),
         );
         let position = world.get::<Transform2d>(body).unwrap().translation;
@@ -89,14 +88,7 @@ fn jump_through_tilemap() -> Vec<[u32; 3]> {
         panic!("expected one merged platform");
     };
     assert!(world.get::<OneWayCollider2d>(*platform).is_some());
-    assert_eq!(
-        area_events,
-        [PhysicsAreaEvent::Entered {
-            dimension: PhysicsDimension::TwoD,
-            area,
-            body
-        }]
-    );
+    assert_eq!(area_events, [PhysicsAreaEvent2d::Entered { area, body }]);
     assert!((1.5..3.0).contains(&apex), "{apex}");
     let landing = world.get::<Transform2d>(body).unwrap().translation;
     assert!(
