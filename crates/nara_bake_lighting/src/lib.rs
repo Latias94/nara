@@ -43,6 +43,18 @@ mod trace;
 
 pub use environment::UnbakedEnvironment;
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BakeLightingMode {
+    /// Bake diffuse bounce and retain live direct lighting.
+    #[default]
+    Indirect,
+    /// Bake diffuse bounce and direct diffuse light, then strip the baked lights.
+    Static,
+    /// Bake diffuse bounce and static visibility while retaining live direct lighting.
+    MixedShadowmask,
+}
+
 #[derive(Clone, Debug, serde::Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct BakeLightingOptions {
@@ -51,7 +63,10 @@ pub struct BakeLightingOptions {
     pub bounces: u32,
     pub atlas_size: u32,
     pub output_dir: Option<PathBuf>,
-    /// Bake direct diffuse lighting and remove the corresponding live lights in the scene copy.
+    pub mode: BakeLightingMode,
+    /// Store L0 and three signed L1 coefficients instead of a scalar irradiance page.
+    pub directional_lightmaps: bool,
+    /// Select static lighting when the mode is indirect. Used by the CLI's `--include-direct`.
     pub include_direct: bool,
     pub dry_run: bool,
 }
@@ -64,6 +79,8 @@ impl Default for BakeLightingOptions {
             bounces: 2,
             atlas_size: 256,
             output_dir: None,
+            mode: BakeLightingMode::Indirect,
+            directional_lightmaps: false,
             include_direct: false,
             dry_run: false,
         }
@@ -76,6 +93,8 @@ pub struct BakeLightingReport {
     pub ok: bool,
     pub interrupted: bool,
     pub dry_run: bool,
+    pub mode: BakeLightingMode,
+    pub directional_lightmaps: bool,
     pub include_direct: bool,
     pub samples: u32,
     pub bounces: u32,
@@ -175,12 +194,18 @@ pub fn bake_project_lighting(
     stop: impl Fn() -> bool,
 ) -> BakeLightingReport {
     let started = Instant::now();
+    let mode = match options.mode {
+        BakeLightingMode::Indirect if options.include_direct => BakeLightingMode::Static,
+        mode => mode,
+    };
     let mut report = BakeLightingReport {
         schema_version: DIAGNOSTICS_SCHEMA_VERSION,
         ok: false,
         interrupted: false,
         dry_run: options.dry_run,
-        include_direct: options.include_direct,
+        mode,
+        directional_lightmaps: options.directional_lightmaps,
+        include_direct: mode == BakeLightingMode::Static,
         samples: options.samples,
         bounces: options.bounces,
         atlas_size: options.atlas_size.clamp(64, 2048).next_power_of_two(),
@@ -398,13 +423,34 @@ fn bake_scene(
         pages,
         bindings,
         probes,
+        ambient_grids,
         views,
         ambient,
         light_rows,
     } = input::LightingInput::gather(&document, &frames, products, stop)?;
-    atlas::check_budget(report.atlas_size, pages.len())?;
+    let page_layouts: Vec<_> = pages
+        .values()
+        .map(|faces| {
+            let layers = faces.iter().fold(RenderLayers::NONE, |layers, face| {
+                layers.union(triangles[face.triangle].layers)
+            });
+            nara_render_data::LightmapPageLayout {
+                directional: report.directional_lightmaps,
+                shadowmask_lights: if report.mode == BakeLightingMode::MixedShadowmask {
+                    light::shadowmask_lights(&lights, layers)
+                } else {
+                    Vec::new()
+                },
+            }
+        })
+        .collect();
+    let atlas_pages = page_layouts
+        .iter()
+        .map(|layout| layout.pages_per_set() as usize)
+        .sum();
+    atlas::check_budget(report.atlas_size, atlas_pages)?;
     let mut summary = SceneBake {
-        atlas_pages: pages.len(),
+        atlas_pages,
         ..Default::default()
     };
     let mut environments = HashMap::new();
@@ -412,7 +458,10 @@ fn bake_scene(
         .values()
         .flatten()
         .map(|&(row, _)| frames[&document.entities[row].id].layers);
-    for layers in receiver_layers.chain(probes.iter().map(|probe| probe.layers)) {
+    for layers in receiver_layers
+        .chain(probes.iter().map(|probe| probe.layers))
+        .chain(ambient_grids.iter().map(|grid| grid.layers))
+    {
         if let std::collections::hash_map::Entry::Vacant(entry) = environments.entry(layers) {
             entry.insert(views.resolve(layers, products, &mut summary.unbaked_environments)?);
         }
@@ -431,13 +480,14 @@ fn bake_scene(
     );
     let mut bound = BTreeSet::new();
     let mut baked_layers = RenderLayers::NONE;
-    for (key, faces) in pages {
+    for ((key, faces), layout) in pages.into_iter().zip(page_layouts) {
         let baked = atlas::bake(
             &tracer,
             &faces,
             &environments,
             report.atlas_size,
             report.dry_run,
+            layout,
             stop,
         )?;
         summary.atlas_texel_coverage += baked.covered;
@@ -487,6 +537,20 @@ fn bake_scene(
         // A probe replaces the runtime environment within its bounds. Leave the
         // runtime environment active when its irradiance could not be baked.
         component.enabled = false;
+        document.entities[row].set(&component)?;
+    }
+    for input::AmbientGrid {
+        row,
+        layers,
+        mut component,
+    } in ambient_grids
+    {
+        let environment = &environments[&layers];
+        if environment.replaces_diffuse_ibl() {
+            tracer.bake_ambient_grid(&mut component, row as u64, layers, environment, stop)?;
+        } else {
+            component.enabled = false;
+        }
         document.entities[row].set(&component)?;
     }
     for input::Probe {

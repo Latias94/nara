@@ -2457,6 +2457,7 @@ dependencies = [
  "nara_content",
  "nara_core",
  "nara_ecs",
+ "nara_gi_3d",
  "nara_input",
  "nara_nav",
  "nara_pbr_shader",
@@ -2717,6 +2718,21 @@ dependencies = [
  "serde_json",
  "thiserror 2.0.21",
  "windows-sys 0.101.0",
+]
+
+[[package]]
+name = "nara_gi_3d"
+version = "0.1.0"
+dependencies = [
+ "bytemuck",
+ "nara_app",
+ "nara_core",
+ "nara_ecs",
+ "nara_render_3d",
+ "nara_render_core",
+ "nara_render_data",
+ "nara_shader_build",
+ "wgpu",
 ]
 
 [[package]]

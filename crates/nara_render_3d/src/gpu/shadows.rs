@@ -3,7 +3,10 @@ use nara_core::{
     Aabb3d, Affine3A, LinearRgb, Mat4, Vec2, Vec3, Vec4, camera::rh::view::look_to_mat4,
 };
 use nara_pbr_shader::PsoAlphaMode;
-use nara_render_core::{Extent2d, ViewMapping3d, gpu::PooledTextureDescriptor};
+use nara_render_core::{
+    Extent2d, ViewMapping3d,
+    gpu::{PooledTextureDescriptor, RenderPassContext},
+};
 use nara_render_data::RenderLayers;
 use nara_scene::spatial::Frustum;
 
@@ -193,6 +196,13 @@ impl Cascades {
         -self.light_direction
     }
 
+    pub(super) fn caster(&self) -> crate::DirectionalShadowCaster3d {
+        crate::DirectionalShadowCaster3d {
+            index: self.light as u32,
+            toward_light: self.toward_light(),
+        }
+    }
+
     pub(super) fn to_feature_cascades<'a>(
         &self,
         shadow_map: &'a wgpu::TextureView,
@@ -354,3 +364,34 @@ fn fit_cascade(
 #[cfg(test)]
 #[path = "../../tests/unit/gpu/shadows/inline_tests.rs"]
 mod tests;
+
+pub(super) struct ShadowFallback {
+    pub(super) cascades: wgpu::TextureView,
+    pub(super) atlas: wgpu::TextureView,
+}
+
+impl ShadowFallback {
+    pub(super) fn new(context: &mut RenderPassContext<'_>) -> Self {
+        let depth = context.create_texture(&wgpu::TextureDescriptor {
+            label: Some("nara_3d_shadow_fallback"),
+            size: wgpu::Extent3d {
+                width: 1,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: DEPTH_FORMAT,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        Self {
+            cascades: depth.create_view(&wgpu::TextureViewDescriptor {
+                dimension: Some(wgpu::TextureViewDimension::D2Array),
+                ..Default::default()
+            }),
+            atlas: depth.create_view(&wgpu::TextureViewDescriptor::default()),
+        }
+    }
+}

@@ -459,6 +459,7 @@ impl RenderViewPass for Gpu3dPass {
             || self.draws.uses_scene_color()
             || self.scene.views.values().any(|view| {
                 view.auto_exposure.is_some()
+                    || view.ssil.is_some()
                     || matches!(view.background, Some(Background::Atmosphere(_)))
             })
     }

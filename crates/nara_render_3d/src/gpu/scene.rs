@@ -1,12 +1,12 @@
 use std::{
     cell::OnceCell,
     collections::{HashMap, HashSet},
-    ops::{Deref, Range},
+    ops::Deref,
 };
 
 use bytemuck::{Pod, Zeroable};
-use nara_asset::{image::ImageAsset, model::VertexSkin};
-use nara_core::{Aabb3d, Affine3A, Color, Mat3, Mat4, Vec2, Vec3, Vec4};
+use nara_asset::image::ImageAsset;
+use nara_core::{Color, Mat3, Mat4, Vec2, Vec3, Vec4};
 use nara_ecs::{Entity, World};
 use nara_render_core::{
     Extent2d, ExtractedView, MAX_VIEWS_PER_TARGET, RenderFramePacket, RenderViewId, ViewLoadOp,
@@ -35,9 +35,15 @@ use super::{
     instances::{InstanceTable, pack_outline_color},
     lighting::{SceneLights, ViewLights},
     lod::LodViews,
-    reflections::{Environments, IrradianceExtractor, IrradianceProbe, Probe, ReflectionExtractor},
+    reflections::{
+        AmbientCube, AmbientExtractor, Environments, IrradianceExtractor, IrradianceProbe, Probe,
+        ReflectionExtractor,
+    },
     shadows::CASCADE_COUNT,
 };
+
+mod skinning;
+pub(super) use skinning::{SkinWinding, skin_joint_range, skinned_bounds};
 
 pub(super) type Matrix = [[f32; 4]; 4];
 
@@ -109,6 +115,7 @@ pub(super) struct Scene {
     light_scene: SceneLights,
     pub(super) reflection_extractor: ReflectionExtractor,
     irradiance_extractor: IrradianceExtractor,
+    ambient_extractor: AmbientExtractor,
 }
 
 #[derive(Default)]
@@ -123,6 +130,7 @@ pub(super) struct CapturedScene {
     environments: OnceCell<Environments>,
     pub(super) probes: Vec<Probe>,
     pub(super) irradiance_probes: Vec<IrradianceProbe>,
+    pub(super) ambient_cubes: Vec<AmbientCube>,
 }
 
 impl CapturedScene {
@@ -134,6 +142,7 @@ impl CapturedScene {
         self.environments.take();
         self.probes.clear();
         self.irradiance_probes.clear();
+        self.ambient_cubes.clear();
     }
 }
 
@@ -151,6 +160,7 @@ pub(super) struct ViewSettings {
     pub(super) background: Option<Background>,
     pub(super) camera_position: Option<Vec3>,
     pub(super) gtao: Option<GtaoSettings>,
+    pub(super) ssil: Option<nara_render_data::SsilSettings>,
     pub(super) layers: RenderLayers,
     pub(super) cut: Option<u64>,
     pub(super) lighting_cut: Option<u64>,
@@ -282,6 +292,11 @@ impl Scene {
                         .get::<GtaoSettings>(view.camera_entity)
                         .copied()
                         .filter(|settings| shading.uses_gtao() && settings.is_active()),
+                    ssil: world
+                        .get::<nara_render_data::SsilSettings>(view.camera_entity)
+                        .copied()
+                        .map(nara_render_data::SsilSettings::sanitized)
+                        .filter(|settings| shading == CameraShading3d::Lit && settings.is_active()),
                     fog: world.get::<Fog3d>(view.camera_entity).copied().or_else(|| {
                         world
                             .get::<Fog3d>(crate::sky::scene_environment(world)?)
@@ -405,6 +420,7 @@ impl Scene {
         self.target.environments.take();
         self.target.probes.clear();
         self.target.irradiance_probes.clear();
+        self.target.ambient_cubes.clear();
         let lit_views: [_; MAX_VIEWS_PER_TARGET] = std::array::from_fn(|index| {
             let &id = self.view_order.get(index)?;
             let view = draws.view(id).ok()?;
@@ -418,6 +434,12 @@ impl Scene {
                 world,
                 &lit_views,
                 &mut self.target.irradiance_probes,
+            );
+            self.ambient_extractor.capture(
+                world,
+                self.target.world_origin,
+                &lit_views,
+                &mut self.target.ambient_cubes,
             );
         }
     }
@@ -623,68 +645,6 @@ fn sky_color(color: Color) -> [f32; 4] {
         }
     });
     [r, g, b, a.min(1.0)]
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum SkinWinding {
-    Positive,
-    UniformReflection(usize),
-    Uncertain,
-}
-
-impl SkinWinding {
-    pub(super) fn from_palette(
-        palette: &[Mat4],
-        joint_range: impl FnOnce() -> Range<usize>,
-    ) -> Self {
-        let determinant = |pose: Mat4| Mat3::from_mat4(pose).as_dmat3().determinant();
-        if palette.iter().all(|&pose| determinant(pose) > 0.0) {
-            return Self::Positive;
-        }
-        let joints = joint_range();
-        let first_joint = joints.start;
-        if joints.is_empty() || first_joint >= palette.len() {
-            return Self::Positive;
-        }
-        // Reflected joints can blend into a positive determinant. Different translations can
-        // also change triangle edges, so require one affine transform for the entire draw.
-        if let Some([first, rest @ ..]) = palette.get(joints)
-            && determinant(*first) < 0.0
-            && rest.iter().all(|pose| pose == first)
-        {
-            return Self::UniformReflection(first_joint);
-        }
-        Self::Uncertain
-    }
-}
-
-pub(super) fn skin_joint_range(skin: &[VertexSkin]) -> Range<usize> {
-    let mut first = usize::MAX;
-    let mut end = 0;
-    for vertex in skin {
-        for (joint, weight) in vertex.joints.into_iter().zip(vertex.weights) {
-            if weight > 0.0 {
-                let joint = usize::from(joint);
-                first = first.min(joint);
-                end = end.max(joint + 1);
-            }
-        }
-    }
-    first.min(end)..end
-}
-
-pub(super) fn skinned_bounds(bounds: Aabb3d, model: Affine3A, palette: &[Mat4]) -> Option<Aabb3d> {
-    // Normalized nonnegative skin weights keep each vertex inside the union of the joint
-    // bounds. Include the bind pose for vertices whose palette entries are unavailable.
-    let bind_pose = bounds.transformed(model)?;
-    let mut min = bind_pose.min();
-    let mut max = bind_pose.max();
-    for joint in palette {
-        let posed = bounds.transformed(model * Affine3A::from_mat4(*joint))?;
-        min = min.min(posed.min());
-        max = max.max(posed.max());
-    }
-    Aabb3d::new(min, max)
 }
 
 /// Geometry of a reverse-Z view for depth sorting, projection, and clustered culling.

@@ -61,6 +61,7 @@ use frame::{FrameData, GeometryBindings, InstanceBuffer};
 pub use gpu_driven::GpuDrivenConfig;
 use gpu_driven::{GpuDriven, IndirectView};
 use gtao::GtaoPipelines;
+pub(super) mod screen_lighting;
 use ibl::IblCache;
 pub use lightmap::{LightAtlasAdmission, LightAtlasDrop, LightAtlasFallback, LightAtlasSource};
 use lightmap::{LightmapCache, LightmapViews};
@@ -76,11 +77,12 @@ use pso_delivery::StartupPrewarm;
 pub use pso_delivery::configure_pso_prewarm;
 #[cfg(any(unix, windows))]
 pub use pso_delivery::read_pso_manifest;
-use raster::{ColorBindings, ShadowFallback};
+use raster::ColorBindings;
 use reflections::ProbeBuffer;
 pub use scene::CameraGeometry3d;
 use scene::{Background, Scene};
 use shadow_pass::ShadowCommand;
+use shadows::ShadowFallback;
 use view_pass::TargetCaptures;
 
 /// Native metallic-roughness rendering for the host's ordered 3D views.
@@ -360,6 +362,7 @@ struct DeviceData {
     shadow_commands: Vec<ShadowCommand>,
     shadow_fallback: Option<ShadowFallback>,
     empty_froxel_lut: wgpu::TextureView,
+    screen_fallbacks: Option<screen_lighting::ScreenLightingFallbacks>,
     color_bindings: Option<ColorBindings>,
     ibl: IblCache,
     lightmaps: LightmapCache,
@@ -393,6 +396,7 @@ impl DeviceData {
             shadow_commands: Vec::new(),
             shadow_fallback: None,
             empty_froxel_lut: fog::empty_froxel_lut(device),
+            screen_fallbacks: None,
             color_bindings: None,
             ibl: IblCache::default(),
             lightmaps: LightmapCache::default(),
@@ -462,6 +466,9 @@ impl<'a> FeatureViewBase<'a> {
             shadow_cascades_residency: None,
             ambient_visibility: None,
             ambient_visibility_residency: None,
+            contact_shadows: None,
+            contact_shadows_residency: None,
+            directional_shadow_caster: self.active_cascades.map(shadows::Cascades::caster),
             fog_uniform: self.fog_uniform,
             eye: self.camera.eye,
             forward: self.camera.forward,
@@ -486,7 +493,7 @@ struct ViewRecord<'a> {
     after_transparent: bool,
     after_opaque_needs_cascades: bool,
     after_opaque: bool,
-    gtao: bool,
+    has_decals: bool,
     cloud_shadow: bool,
     surface_replay: bool,
     seed_prior: bool,

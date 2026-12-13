@@ -3,6 +3,8 @@
 use super::readback as common;
 include!("../../common/extensions.rs");
 
+#[path = "extension_render_tests/compute_csm.rs"]
+mod compute_csm;
 #[path = "extension_render_tests/private_audit.rs"]
 mod private_audit;
 #[path = "extension_render_tests/private_scale.rs"]

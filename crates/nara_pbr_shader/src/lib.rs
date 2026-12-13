@@ -7,6 +7,8 @@ pub mod builtin {
     include!(concat!(env!("OUT_DIR"), "/builtins.rs"));
 }
 
+#[doc(hidden)]
+pub mod binding_budget;
 mod material3d;
 pub mod pso_manifest;
 
@@ -33,3 +35,7 @@ pub use pso_manifest::{
     MAX_PSO_MANIFEST_COOKED_BYTES, PSO_MANIFEST, PSO_MANIFEST_COOKED, PsoAlphaMode, PsoManifest,
     PsoManifestEntry, PsoManifestError, PsoPassMask, stock_shader_digest,
 };
+
+#[cfg(test)]
+#[path = "../tests/unit/webgpu_budget.rs"]
+mod webgpu_budget;

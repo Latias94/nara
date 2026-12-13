@@ -21,8 +21,8 @@ use nara_core::AssetId;
 use nara_core::{Affine3A, EntityUuid, Vec2, Vec3, Vec4};
 use nara_reflect::Schema;
 use nara_render_data::{
-    AreaLight3d, IrradianceProbe3d, LightCookie3d, Lightmap3dSource, LightmapUvSet, LodGroup3d,
-    MultiMesh3d, NotShadowCaster, NotShadowReceiver, RenderLayers,
+    AmbientCubeGrid3d, AreaLight3d, IrradianceProbe3d, LightCookie3d, Lightmap3dSource,
+    LightmapUvSet, LodGroup3d, MultiMesh3d, NotShadowCaster, NotShadowReceiver, RenderLayers,
 };
 use nara_scene::{
     authoring::{SceneDocument, SceneEntity},
@@ -220,6 +220,12 @@ pub(super) struct Probe {
     pub(super) component: IrradianceProbe3d,
 }
 
+pub(super) struct AmbientGrid {
+    pub(super) row: usize,
+    pub(super) layers: RenderLayers,
+    pub(super) component: AmbientCubeGrid3d,
+}
+
 #[derive(Default)]
 pub(super) struct LightingInput {
     pub(super) triangles: Vec<Triangle>,
@@ -227,6 +233,7 @@ pub(super) struct LightingInput {
     pub(super) pages: BTreeMap<Page, Vec<UvTriangle>>,
     pub(super) bindings: BTreeMap<Page, Vec<(usize, Lightmap3dSource)>>,
     pub(super) probes: Vec<Probe>,
+    pub(super) ambient_grids: Vec<AmbientGrid>,
     pub(super) views: Views,
     pub(super) ambient: Vec<(RenderLayers, Vec3)>,
     pub(super) light_rows: Vec<(usize, RenderLayers, &'static str)>,
@@ -272,6 +279,16 @@ impl LightingInput {
                     position,
                     layers: frame.layers,
                     component: probe,
+                });
+            }
+            if let Some(component) = row
+                .typed::<AmbientCubeGrid3d>()?
+                .filter(|grid| grid.enabled)
+            {
+                input.ambient_grids.push(AmbientGrid {
+                    row: frame.row,
+                    layers: frame.layers,
+                    component,
                 });
             }
             input.lights(row, *frame, products)?;
@@ -395,8 +412,9 @@ impl LightingInput {
         } else {
             None
         };
-        let mut add = |light: Light, component| {
+        let mut add = |mut light: Light, component| {
             self.light_rows.push((frame.row, light.layers, component));
+            light.uuid = Some(row.id);
             self.lights.push(light);
         };
         if let Some((light, forward)) = directional {

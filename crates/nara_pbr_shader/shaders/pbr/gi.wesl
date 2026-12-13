@@ -1,4 +1,5 @@
 import package::pbr::bindings::{DrawData, view};
+import package::pbr::clusters::cluster_index;
 import package::pbr::ibl::diffuse_environment;
 import package::pbr::irradiance::irradiance_basis;
 import package::pbr::reflections::{ibl_sampler, probe_data};
@@ -9,11 +10,13 @@ import package::pbr::reflections::{ibl_sampler, probe_data};
 const HAS_LIGHTMAP = 1u;
 const USE_UV1 = 2u;
 const REPLACES_DIFFUSE_IBL = 4u;
+const LIGHTMAP_DIRECTIONAL = 8u;
+const HAS_SHADOWMASK = 16u;
 const SH_TERMS = 9u;
 // Inverse axes, center and blend, view mask, then one vec4 per RGB coefficient.
 const IRRADIANCE_STRIDE = 5u + SH_TERMS;
 
-fn sample_lightmap(draw: DrawData, uv0: vec2f, uv1: vec2f) -> vec3f {
+fn lightmap_uv(draw: DrawData, uv0: vec2f, uv1: vec2f) -> vec2f {
     let flags = draw.lightmap_meta.y;
     let scale = draw.lightmap_uv_rect.xy;
     let offset = draw.lightmap_uv_rect.zw;
@@ -27,9 +30,34 @@ fn sample_lightmap(draw: DrawData, uv0: vec2f, uv1: vec2f) -> vec3f {
     let valid = lo_px <= hi_px;
     let min_uv = select((center_px + 0.5) / dims, (lo_px + 0.5) / dims, valid);
     let max_uv = select((center_px + 0.5) / dims, (hi_px + 0.5) / dims, valid);
-    let clamped = clamp(uv, min_uv, max_uv);
-    return textureSampleLevel(lightmap_array, ibl_sampler, clamped, i32(draw.lightmap_meta.x), 0.0).rgb
-        * bitcast<f32>(draw.lightmap_meta.z);
+    return clamp(uv, min_uv, max_uv);
+}
+
+fn sample_lightmap(draw: DrawData, uv: vec2f, normal: vec3f) -> vec3f {
+    let page = i32(draw.lightmap_meta.x);
+    var irradiance = textureSampleLevel(lightmap_array, ibl_sampler, uv, page, 0.0).rgb;
+    if (draw.lightmap_meta.y & LIGHTMAP_DIRECTIONAL) != 0u {
+        let x = textureSampleLevel(lightmap_array, ibl_sampler, uv, page + 1, 0.0).rgb;
+        let y = textureSampleLevel(lightmap_array, ibl_sampler, uv, page + 2, 0.0).rgb;
+        let z = textureSampleLevel(lightmap_array, ibl_sampler, uv, page + 3, 0.0).rgb;
+        irradiance = max(irradiance + mat3x3f(x, y, z) * normal, vec3f(0.0));
+    }
+    return irradiance * bitcast<f32>(draw.lightmap_meta.z);
+}
+
+fn mixed_shadow_visibility(draw: DrawData, uv0: vec2f, uv1: vec2f, uuid: vec4u) -> f32 {
+    if (draw.lightmap_meta.y & HAS_SHADOWMASK) == 0u || all(uuid == vec4u(0u)) {
+        return 1.0;
+    }
+    for (var channel = 0u; channel < 4u; channel += 1u) {
+        if all(draw.shadowmask_lights[channel] == uuid) {
+            let shift = select(1, 4, (draw.lightmap_meta.y & LIGHTMAP_DIRECTIONAL) != 0u);
+            let uv = lightmap_uv(draw, uv0, uv1);
+            let visibility = textureSampleLevel(lightmap_array, ibl_sampler, uv, i32(draw.lightmap_meta.x) + shift, 0.0);
+            return visibility[channel];
+        }
+    }
+    return 1.0;
 }
 
 fn irradiance_probe_weight(first: u32, world: vec3f, view_mask: u32) -> f32 {
@@ -52,17 +80,74 @@ fn irradiance_probe_weight(first: u32, world: vec3f, view_mask: u32) -> f32 {
     return smoothstep(0.0, center_blend.w, min(distances.x, min(distances.y, distances.z)));
 }
 
-fn has_irradiance_probes() -> bool {
-    return (probe_data.header.irradiance_views & (1u << view.reflection_view.x)) != 0u;
+fn has_spatial_irradiance() -> bool {
+    return probe_data.header.irradiance_clusters[view.reflection_view.x] != 0u
+        || probe_data.header.ambient_cubes[view.reflection_view.x] != 0u;
 }
 
-fn local_irradiance(world: vec3f, normal: vec3f) -> vec3f {
+fn rgb9e5(word: u32) -> vec3f {
+    let rgb = vec3u(word, word >> 9u, word >> 18u) & vec3u(511u);
+    return vec3f(rgb) * exp2(f32(word >> 27u) - 24.0);
+}
+
+fn cube_face(offset: u32, index: u32) -> vec3f {
+    return rgb9e5(probe_data.words[offset + index / 4u][index % 4u]);
+}
+
+fn voxel_irradiance(base: u32, index: u32, normal: vec3f) -> vec3f {
+    let first = index * 6u;
+    let faces = select(vec3u(1u, 3u, 5u), vec3u(0u, 2u, 4u), normal >= vec3f(0.0));
+    let weights = normal * normal;
+    return cube_face(base, first + faces.x) * weights.x
+        + cube_face(base, first + faces.y) * weights.y
+        + cube_face(base, first + faces.z) * weights.z;
+}
+
+fn diffuse_fallback(world: vec3f, normal: vec3f) -> vec3f {
+    let offset = probe_data.header.ambient_cubes[view.reflection_view.x];
+    if offset != 0u {
+        let first = offset - 1u;
+        let lo = bitcast<vec3f>(probe_data.words[first].xyz);
+        let hi = bitcast<vec3f>(probe_data.words[first + 1u].xyz);
+        if all(world >= lo) && all(world <= hi) {
+            let size = probe_data.words[first + 2u].xyz;
+            let coord = clamp((world - lo) / (hi - lo), vec3f(0.0), vec3f(1.0)) * vec3f(size - vec3u(1u));
+            let a = vec3u(coord);
+            let b = min(a + vec3u(1u), size - vec3u(1u));
+            let fraction = fract(coord);
+            var sum = vec3f(0.0);
+            for (var i = 0u; i < 8u; i += 1u) {
+                let corner = vec3u(i & 1u, (i >> 1u) & 1u, i >> 2u) != vec3u(0u);
+                let p = select(a, b, corner);
+                let weights = select(1.0 - fraction, fraction, corner);
+                let index = p.x + size.x * (p.y + size.y * p.z);
+                sum += voxel_irradiance(first + 3u, index, normal) * weights.x * weights.y * weights.z;
+            }
+            return sum;
+        }
+    }
+    if view.counts.y != 0u {
+        return diffuse_environment(normal);
+    }
+    return vec3f(0.0);
+}
+
+fn local_irradiance(pixel: vec2f, world: vec3f, normal: vec3f) -> vec3f {
+    let offset = probe_data.header.irradiance_clusters[view.reflection_view.x];
+    if offset == 0u {
+        return diffuse_fallback(world, normal);
+    }
+    let cell = offset - 1u + cluster_index(pixel, world) * 2u;
     let view_mask = 1u << view.reflection_view.x;
     let basis = irradiance_basis(normal);
     var remaining = 1.0;
     var irradiance = vec3f(0.0);
-    for (var i = 0u; i < probe_data.header.irradiance_count; i += 1u) {
-        let first = probe_data.header.irradiance_offset + i * IRRADIANCE_STRIDE;
+    for (var i = 0u; i < 8u; i += 1u) {
+        let candidate = probe_data.words[cell + i / 4u][i % 4u];
+        if candidate == 0u {
+            break;
+        }
+        let first = probe_data.header.irradiance_offset + (candidate - 1u) * IRRADIANCE_STRIDE;
         let weight = irradiance_probe_weight(first, world, view_mask);
         if weight <= 0.0 {
             continue;
@@ -77,16 +162,13 @@ fn local_irradiance(world: vec3f, normal: vec3f) -> vec3f {
             return irradiance;
         }
     }
-    if view.counts.y != 0u {
-        irradiance += remaining * diffuse_environment(normal);
-    }
-    return irradiance;
+    return irradiance + remaining * diffuse_fallback(world, normal);
 }
 
-fn diffuse_gi(draw: DrawData, uv0: vec2f, uv1: vec2f, world: vec3f, normal: vec3f) -> vec3f {
+fn diffuse_gi(draw: DrawData, uv0: vec2f, uv1: vec2f, world: vec3f, normal: vec3f, pixel: vec2f) -> vec3f {
     let flags = draw.lightmap_meta.y;
     if (flags & HAS_LIGHTMAP) != 0u {
-        let baked = sample_lightmap(draw, uv0, uv1);
+        let baked = sample_lightmap(draw, lightmap_uv(draw, uv0, uv1), normal);
         if (flags & REPLACES_DIFFUSE_IBL) == 0u && view.counts.y != 0u {
             return baked + diffuse_environment(normal);
         }
@@ -96,11 +178,5 @@ fn diffuse_gi(draw: DrawData, uv0: vec2f, uv1: vec2f, world: vec3f, normal: vec3
     if (flags & REPLACES_DIFFUSE_IBL) != 0u {
         return vec3f(0.0);
     }
-    if has_irradiance_probes() {
-        return local_irradiance(world, normal);
-    }
-    if view.counts.y != 0u {
-        return diffuse_environment(normal);
-    }
-    return vec3f(0.0);
+    return local_irradiance(pixel, world, normal);
 }

@@ -8,14 +8,19 @@ use nara_asset::{
     image::{ImageAsset, ImageColorSpace, ImageExtent, ImageFormat},
     model::{Material3dAsset, Material3dDescriptor, MeshAsset, MeshAttributes},
 };
-use nara_bake_lighting::{BakeLightingOptions, BakeLightingReport, bake_project_lighting};
+use nara_bake_lighting::{
+    BakeLightingMode, BakeLightingOptions, BakeLightingReport, bake_project_lighting,
+};
 use nara_cook::{
     delivery::{cook_project_with_importers, default_importers},
     process::ProjectTrust,
     schema::builtin_subsystem_schemas,
 };
-use nara_core::{AssetId, Color, EntityUuid, Vec2, Vec3};
-use nara_render_data::{IrradianceProbe3d, Lightmap3dSource, LightmapAtlas3d, LightmapUvRect};
+use nara_core::{AssetId, Color, EntityUuid, UVec3, Vec2, Vec3};
+use nara_reflect::PackedU32;
+use nara_render_data::{
+    AmbientCubeGrid3d, IrradianceProbe3d, Lightmap3dSource, LightmapAtlas3d, LightmapUvRect,
+};
 use nara_scene::{
     authoring::{SceneDocument, SceneEntity, builtin_component_schemas},
     components::{
@@ -171,6 +176,94 @@ fn cornell_box_bakes_deterministic_hdr_atlas_and_directional_sh() {
         },
     ));
     assert_eq!(rebaked["scenes"], repeated["scenes"]);
+}
+
+#[test]
+fn mixed_bake_cooks_signed_lightmaps_and_ambient_cubes_with_live_lights() {
+    let project = tempfile::tempdir().unwrap();
+    let root = project.path();
+    fixture(root);
+    edit_scene(&root.join("assets/box.scene.ron"), |scene| {
+        let mut grid = SceneEntity::new(entity(13), "Room ambient grid");
+        grid.set(&AmbientCubeGrid3d {
+            min: Vec3::new(-1.2, 0.8, -0.5),
+            max: Vec3::new(1.2, 1.2, 0.5),
+            resolution: UVec3::new(2, 1, 1),
+            irradiance: PackedU32(vec![0; 12]),
+            ..Default::default()
+        })
+        .unwrap();
+        scene.entities.push(grid);
+        let point = scene
+            .entities
+            .iter_mut()
+            .find(|row| row.id == entity(8))
+            .unwrap();
+        let mut light = point.typed::<PointLight>().unwrap().unwrap();
+        light.shadows_enabled = true;
+        point.set(&light).unwrap();
+        scene.entities.reverse();
+    });
+    cook(root);
+    let options = BakeLightingOptions {
+        mode: BakeLightingMode::MixedShadowmask,
+        directional_lightmaps: true,
+        samples: 64,
+        atlas_size: 64,
+        ..Default::default()
+    };
+    let report = json(run(root, options.clone()));
+    assert_eq!(report["mode"], "mixed_shadowmask");
+    assert_eq!(report["include_direct"], false);
+    let bytes = read_output(root, &report);
+    let (atlas, _) = decode_components(&bytes);
+    assert_eq!(atlas.layer_count(), 5);
+    assert!(atlas.page_layout().directional);
+    assert_eq!(
+        atlas.page_layout().shadowmask_lights,
+        [entity(6), entity(8)]
+    );
+    assert!((1..4).any(|page| atlas.half_pixels(page).iter().any(|px| px[0] > 0x8000)));
+    let mask = atlas.half_pixels(4);
+    assert!(half(mask[32 * 64 + 32][0]) < 0.1);
+    assert!(half(mask[32 * 64 + 46][0]) > 0.9);
+
+    let scene = CookedScene::parse(&bytes).unwrap();
+    let registry = registry();
+    let prepared = scene.prepare(&registry).unwrap();
+    let sun = prepared
+        .row(entity(6))
+        .unwrap()
+        .get::<DirectionalLight>()
+        .unwrap();
+    let point = prepared
+        .row(entity(8))
+        .unwrap()
+        .get::<PointLight>()
+        .unwrap();
+    assert!(sun.shadows_enabled && point.shadows_enabled);
+    let grid = prepared
+        .row(entity(13))
+        .unwrap()
+        .get::<AmbientCubeGrid3d>()
+        .unwrap();
+    assert!(grid.enabled && grid.is_valid());
+    let (left, right) = grid.irradiance.0.split_at(6);
+    assert!(left.iter().any(|&face| face != 0) && right.iter().any(|&face| face != 0));
+    assert_ne!(left, right);
+
+    let report = json(run(
+        root,
+        BakeLightingOptions {
+            mode: BakeLightingMode::Indirect,
+            ..options
+        },
+    ));
+    let (indirect, _) = decode_components(&read_output(root, &report));
+    assert_eq!(indirect.layer_count(), 4);
+    for page in 0..4 {
+        assert_eq!(atlas.half_pixels(page), indirect.half_pixels(page));
+    }
 }
 
 #[test]
@@ -338,6 +431,7 @@ fn decode_components(bytes: &[u8]) -> (LightmapAtlas3d, Option<IrradianceProbe3d
 fn registry() -> CookedRegistry {
     let mut registry = CookedRegistry::new();
     registry.register_builtins().unwrap();
+    registry.register::<AmbientCubeGrid3d>().unwrap();
     registry
         .register::<LightmapAtlas3d>()
         .unwrap()

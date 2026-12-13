@@ -12,8 +12,8 @@ mod scene_color;
 mod shared_textures;
 mod wind;
 
-// GPU DrawData, including the per-instance RGBA tint.
-const DRAW_DATA_BYTES: u64 = 192;
+// GPU DrawData, including the per-instance tint and four shadowmask light UUIDs.
+const DRAW_DATA_BYTES: u64 = 256;
 
 #[test]
 #[ignore = "requires a native WGPU adapter"]

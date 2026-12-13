@@ -50,6 +50,8 @@ pub(in crate::gpu) struct SharedPlan {
     pub(in crate::gpu) metadata: crate::ViewMetadata,
     pub(in crate::gpu) order: Vec<(usize, usize)>,
     pub(in crate::gpu) stages: [StageNeeds; 4],
+    pub(in crate::gpu) screen_depth: bool,
+    pub(in crate::gpu) opaque_history: bool,
 }
 
 impl SharedPlan {
@@ -70,6 +72,8 @@ impl SharedPlan {
                     continue;
                 }
                 let declared = feature.descriptor();
+                plan.screen_depth |= declared.flags.contains(FeatureFlags::SCREEN_DEPTH);
+                plan.opaque_history |= declared.flags.contains(FeatureFlags::OPAQUE_HISTORY);
                 let location = |hook| FeatureLocation {
                     feature: feature.name(),
                     stage: declared.stage,
@@ -242,7 +246,11 @@ impl SharedPlan {
             .metadata
             .get::<crate::ProjectedLightMask>()
             .is_some_and(|mask| mask.texture == key);
-        cloud
+        (cloud
+            || matches!(
+                key,
+                Render3dShared::CONTACT_SHADOWS | Render3dShared::SCREEN_INDIRECT
+            ))
             && (COLOR_STEPS.contains(&step)
                 || matches!(
                     step,
@@ -296,7 +304,13 @@ impl StageNeeds {
         let mut active = false;
         let flags = features
             .iter()
-            .filter(|feature| feature_active(feature.as_ref(), view, has_csm))
+            .filter(|feature| {
+                feature_active(feature.as_ref(), view, has_csm)
+                    && !feature
+                        .descriptor()
+                        .flags
+                        .contains(FeatureFlags::COMPUTE_ONLY)
+            })
             .fold(FeatureFlags::empty(), |flags, feature| {
                 active = true;
                 flags | feature.descriptor().flags

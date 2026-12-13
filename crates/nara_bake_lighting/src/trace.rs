@@ -8,12 +8,12 @@ use nara_asset::{
     model::{AlphaMode, TextureUvSet, UvTransform2d},
 };
 use nara_core::{Vec2, Vec3, Vec4};
-use nara_render_data::{IrradianceSh3d, RenderLayers};
+use nara_render_data::{AmbientCubeGrid3d, IrradianceSh3d, LightmapPageLayout, RenderLayers};
 
 use super::{
     BakeError,
     environment::Environment,
-    light::{Light, limit},
+    light::{Light, LightSample, limit},
     texture::sample,
 };
 
@@ -317,15 +317,25 @@ impl Tracer {
         layers: RenderLayers,
         receives_shadows: bool,
     ) -> Vec3 {
+        self.direct_samples(origin, geometric, layers, receives_shadows)
+            .map(|sample| sample.radiance * (normal.dot(sample.direction).max(0.0) / PI))
+            .sum()
+    }
+
+    fn direct_samples(
+        &self,
+        origin: Vec3,
+        geometric: Vec3,
+        layers: RenderLayers,
+        receives_shadows: bool,
+    ) -> impl Iterator<Item = LightSample> + '_ {
         let start = offset(origin, geometric);
         self.lights
             .iter()
-            .filter(|light| layers.intersects(light.layers))
-            .flat_map(|light| light.samples_at(origin).map(move |sample| (light, sample)))
-            .filter_map(|(light, sample)| {
-                let cosine = normal.dot(sample.direction);
-                (cosine > 0.0
-                    && geometric.dot(sample.direction) > 0.0
+            .filter(move |light| layers.intersects(light.layers))
+            .flat_map(move |light| light.samples_at(origin).map(move |sample| (light, sample)))
+            .filter_map(move |(light, sample)| {
+                (geometric.dot(sample.direction) > 0.0
                     && self.visible(
                         start,
                         sample.direction,
@@ -333,9 +343,8 @@ impl Tracer {
                         layers,
                         receives_shadows && light.shadows_enabled,
                     ))
-                .then_some(sample.radiance * (cosine / PI))
+                .then_some(sample)
             })
-            .sum()
     }
 
     fn ambient(&self, layers: RenderLayers) -> Vec3 {
@@ -439,39 +448,168 @@ impl Tracer {
         bary: Vec2,
         seed: u64,
         environment: &Environment,
+        layout: &LightmapPageLayout,
         stop: &impl Fn() -> bool,
-    ) -> Result<Vec3, BakeError> {
+    ) -> Result<TexelLighting, BakeError> {
         let triangle = &self.triangles[index];
         let [a, b, c] = triangle.positions.map(Vec3::as_dvec3);
         let point = (a + (b - a) * f64::from(bary.x) + (c - a) * f64::from(bary.y)).as_vec3();
         let normal = triangle.normal_at(bary);
         let start = offset(point, triangle.normal);
-        let mut incoming = Vec3::ZERO;
+        let mut coefficients = [Vec3::ZERO; 4];
         for sample in 0..self.samples {
             if sample.is_multiple_of(64) && stop() {
                 return Err(BakeError::Interrupted);
             }
             let mut sampler = Sampler::new(seed, sample);
-            let direction = hemisphere(normal, sampler.stratified(sample, self.samples));
+            let uv = sampler.stratified(sample, self.samples);
+            let direction = if layout.directional {
+                // Uniform solid-angle sampling of the geometric hemisphere bounds SH variance.
+                hemisphere(triangle.normal, Vec2::new(1.0 - (1.0 - uv.x).powi(2), uv.y))
+            } else {
+                hemisphere(normal, uv)
+            };
             if direction.dot(triangle.normal) > 0.0 {
-                incoming +=
+                let radiance =
                     self.incoming(start, direction, &mut sampler, triangle.layers, environment);
+                if layout.directional {
+                    add_l1(
+                        &mut coefficients,
+                        direction,
+                        radiance * (2.0 / self.samples as f32),
+                    );
+                } else {
+                    coefficients[0] += radiance;
+                }
             }
         }
-        Ok(limit(
-            (if self.include_direct {
-                self.ambient(triangle.layers)
-                    + self.direct(
+        if !layout.directional {
+            coefficients[0] /= self.samples as f32;
+        }
+        if self.include_direct {
+            coefficients[0] += self.ambient(triangle.layers);
+            for sample in self.direct_samples(
+                point,
+                triangle.normal,
+                triangle.layers,
+                triangle.receives_shadows,
+            ) {
+                let irradiance = sample.radiance / PI;
+                if layout.directional {
+                    add_l1(&mut coefficients, sample.direction, irradiance);
+                } else {
+                    coefficients[0] += irradiance * normal.dot(sample.direction).max(0.0);
+                }
+            }
+        }
+        let mut shadowmask = [1.0; 4];
+        if triangle.receives_shadows {
+            for (value, &uuid) in shadowmask.iter_mut().zip(&layout.shadowmask_lights) {
+                if let Some(light) = self.lights.iter().find(|light| {
+                    light.uuid == Some(uuid) && light.layers.intersects(triangle.layers)
+                }) {
+                    *value = u8::from(light.samples_at(point).all(|sample| {
+                        self.visible(
+                            start,
+                            sample.direction,
+                            sample.distance,
+                            triangle.layers,
+                            true,
+                        )
+                    })) as f32;
+                }
+            }
+        }
+        coefficients[0] = limit(coefficients[0]);
+        for coefficient in &mut coefficients[1..] {
+            *coefficient = coefficient.clamp(Vec3::splat(-65_504.0), Vec3::splat(65_504.0));
+        }
+        Ok(TexelLighting {
+            coefficients,
+            shadowmask,
+        })
+    }
+
+    pub(super) fn bake_ambient_grid(
+        &self,
+        grid: &mut AmbientCubeGrid3d,
+        seed: u64,
+        layers: RenderLayers,
+        environment: &Environment,
+        stop: &impl Fn() -> bool,
+    ) -> Result<(), BakeError> {
+        let mut index = 0;
+        let span = grid.max - grid.min;
+        for z in 0..grid.resolution.z {
+            for y in 0..grid.resolution.y {
+                for x in 0..grid.resolution.x {
+                    let fraction = Vec3::from_array([x, y, z].map(|n| n as f32));
+                    let width = (grid.resolution - nara_core::UVec3::ONE).as_vec3();
+                    let fraction = Vec3::select(
+                        width.cmpgt(Vec3::ZERO),
+                        fraction / width.max(Vec3::ONE),
+                        Vec3::splat(0.5),
+                    );
+                    let point = grid.min + span * fraction;
+                    let cube = self.ambient_cube(
                         point,
-                        normal,
-                        triangle.normal,
-                        triangle.layers,
-                        triangle.receives_shadows,
-                    )
-            } else {
-                Vec3::ZERO
-            }) + incoming / self.samples as f32,
-        ))
+                        seed.wrapping_mul(65_537).wrapping_add(index as u64),
+                        layers,
+                        environment,
+                        stop,
+                    )?;
+                    grid.irradiance.0[index * 6..(index + 1) * 6]
+                        .copy_from_slice(&cube.map(AmbientCubeGrid3d::pack_irradiance));
+                    index += 1;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn ambient_cube(
+        &self,
+        point: Vec3,
+        seed: u64,
+        layers: RenderLayers,
+        environment: &Environment,
+        stop: &impl Fn() -> bool,
+    ) -> Result<[Vec3; 6], BakeError> {
+        let mut cube = [Vec3::ZERO; 6];
+        for sample in 0..self.samples {
+            if sample.is_multiple_of(64) && stop() {
+                return Err(BakeError::Interrupted);
+            }
+            let mut sampler = Sampler::new(seed, sample);
+            let direction = sphere(sampler.stratified(sample, self.samples));
+            let irradiance = self.incoming(point, direction, &mut sampler, layers, environment)
+                * (4.0 / self.samples as f32);
+            add_cube(&mut cube, direction, irradiance);
+        }
+        if self.include_direct {
+            let ambient = self.ambient(layers);
+            for face in &mut cube {
+                *face += ambient;
+            }
+            for light in self
+                .lights
+                .iter()
+                .filter(|light| layers.intersects(light.layers))
+            {
+                for sample in light.samples_at(point) {
+                    if self.visible(
+                        point,
+                        sample.direction,
+                        sample.distance,
+                        layers,
+                        light.shadows_enabled,
+                    ) {
+                        add_cube(&mut cube, sample.direction, sample.radiance / PI);
+                    }
+                }
+            }
+        }
+        Ok(cube)
     }
 
     pub(super) fn probe(
@@ -512,11 +650,7 @@ impl Tracer {
                 return Err(BakeError::Interrupted);
             }
             let mut sampler = Sampler::new(seed, sample);
-            let uv = sampler.stratified(sample, self.samples);
-            let y = 1.0 - 2.0 * uv.x;
-            let (sin, cos) = (TAU * uv.y).sin_cos();
-            let r = (1.0 - y * y).max(0.0).sqrt();
-            let direction = Vec3::new(r * cos, y, r * sin);
+            let direction = sphere(sampler.stratified(sample, self.samples));
             let rgb = self.incoming(position, direction, &mut sampler, layers, environment)
                 * (4.0 * PI / self.samples as f32);
             project_radiance(&mut bands, direction, rgb);
@@ -525,6 +659,34 @@ impl Tracer {
             bands.map(|band| band.to_array()),
         ))
     }
+}
+
+pub(super) struct TexelLighting {
+    pub(super) coefficients: [Vec3; 4],
+    pub(super) shadowmask: [f32; 4],
+}
+
+fn add_l1(coefficients: &mut [Vec3; 4], direction: Vec3, irradiance: Vec3) {
+    // Real SH through L1, pre-multiplied by basis normalization at evaluation and
+    // the Lambertian cosine kernel. The result evaluates as L0 + L1 · normal.
+    coefficients[0] += irradiance * 0.25;
+    for (band, axis) in coefficients[1..].iter_mut().zip(direction.to_array()) {
+        *band += irradiance * (0.5 * axis);
+    }
+}
+
+fn add_cube(cube: &mut [Vec3; 6], direction: Vec3, irradiance: Vec3) {
+    for (axis, cosine) in direction.to_array().into_iter().enumerate() {
+        let face = axis * 2 + usize::from(cosine < 0.0);
+        cube[face] += irradiance * cosine.abs();
+    }
+}
+
+fn sphere(uv: Vec2) -> Vec3 {
+    let y = 1.0 - 2.0 * uv.x;
+    let (sin, cos) = (TAU * uv.y).sin_cos();
+    let r = (1.0 - y * y).max(0.0).sqrt();
+    Vec3::new(r * cos, y, r * sin)
 }
 
 fn project_radiance(sum: &mut [Vec3; 9], direction: Vec3, integrated: Vec3) {

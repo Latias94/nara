@@ -84,6 +84,7 @@ impl PbrViewLayoutKey {
                     ..texture_layout_entry(15)
                 },
                 storage_entry::<ProbeBufferLayout>(16, FRAGMENT),
+                crate::contact_shadow_layout(25),
             ]);
             if self.pass != PbrViewPass::Transmission {
                 entries.push(texture_layout_entry(14));

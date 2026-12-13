@@ -16,6 +16,17 @@ mod tests {
     use super::builtin;
 
     #[test]
+    fn webgpu_core_world_binding_budget() {
+        for &(name, wgsl) in builtin::ALL_BUILTINS {
+            for (entry, counts) in
+                nara_pbr_shader::binding_budget::assert_webgpu_core(name, wgsl, false)
+            {
+                eprintln!("{entry} {counts:?}");
+            }
+        }
+    }
+
+    #[test]
     fn builtin_float_literals_fit_f32() {
         for &(name, wgsl) in builtin::ALL_BUILTINS {
             nara_shader_build::assert_wgsl_float_literals_fit_f32(name, wgsl);

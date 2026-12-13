@@ -1,3 +1,4 @@
+use nara_asset::model::VertexSkin;
 use nara_scene::spatial::InheritedVisibility;
 
 use super::*;
@@ -21,6 +22,7 @@ fn orthographic_post_projection_measures_depth_from_the_camera_origin() {
         background: None,
         camera_position: Some(origin),
         gtao: None,
+        ssil: None,
         layers: RenderLayers::default(),
         cut: None,
         lighting_cut: None,

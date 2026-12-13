@@ -21,17 +21,13 @@ use nara_ecs::{
 use nara_render_core::RenderViewId;
 use nara_render_data::NotDecalReceiver;
 use nara_render_data::{MaterialInstanceData3d, MultiMesh3dInstance, RenderLayers};
-use nara_scene::{
-    LiveEntityAddress, SceneManager, SceneMember,
-    spatial::{ChildOf, GlobalTransform3d, InheritedVisibility, MorphWeights3d},
-};
+use nara_scene::spatial::{GlobalTransform3d, InheritedVisibility, MorphWeights3d};
 
 use nara_animation::MeshSkin3d;
 
 use crate::{
-    Lightmap3d, Lightmap3dSource, LightmapAtlas3d, LightmapUvRect, LightmapUvSet, LodGroup3d,
-    Material3d, Material3dOptions, Mesh3d, ModelNode3d, ModelScene3d, NotShadowCaster,
-    NotShadowReceiver, Outline3d, SkinnedMesh, StandardMaterial, material::LiveMaterialSnapshots,
+    LodGroup3d, Material3d, Material3dOptions, Mesh3d, NotShadowCaster, NotShadowReceiver,
+    Outline3d, SkinnedMesh, StandardMaterial, material::LiveMaterialSnapshots,
     model_scene::ModelMorphWeights,
 };
 
@@ -42,8 +38,12 @@ use super::{
     scene::{Matrix, SkinWinding, skin_joint_range, skinned_bounds},
 };
 
+mod lightmap;
 mod materials;
 mod multi;
+
+use lightmap::draw_lightmap;
+pub(super) use lightmap::{DrawLightmap, has_lightmaps};
 pub(super) use materials::Material;
 use materials::{MaterialInputs, MaterialRoute, MaterialTable};
 use multi::{MultiDraw, MultiExtractor, MultiSource};
@@ -86,6 +86,7 @@ pub(super) struct DrawData {
     pub(super) lightmap_uv_rect: [f32; 4],
     pub(super) lightmap_meta: [u32; 3],
     outline_color: u32,
+    pub(super) shadowmask_lights: [[u32; 4]; 4],
     custom: [u32; 4],
     instance_color: [f32; 4],
 }
@@ -538,6 +539,7 @@ impl InstanceTable {
             data.surface_index = previous.surface_index;
             data.lightmap_uv_rect = previous.lightmap_uv_rect;
             data.lightmap_meta = previous.lightmap_meta;
+            data.shadowmask_lights = previous.shadowmask_lights;
             data.outline_color = previous.outline_color;
         }
         let mesh = MeshKey(Arc::clone(mesh));
@@ -773,65 +775,4 @@ impl InstanceTable {
             bounds,
         })
     }
-}
-
-pub(super) struct DrawLightmap {
-    pub(super) atlas: LightmapAtlas3d,
-    pub(super) layer: u32,
-    pub(super) uv_rect: LightmapUvRect,
-    pub(super) uv_set: LightmapUvSet,
-    pub(super) intensity: f32,
-    pub(super) replaces_diffuse_ibl: bool,
-}
-
-pub(super) fn has_lightmaps(world: &World) -> bool {
-    world.component_id::<Lightmap3d>().is_some()
-        || world.component_id::<Lightmap3dSource>().is_some()
-}
-
-fn draw_lightmap(world: &World, entity: EntityRef<'_>) -> Option<DrawLightmap> {
-    if let Some(lightmap) = bound_lightmap(world, entity) {
-        return Some(lightmap);
-    }
-    let mut parent = entity.get::<ChildOf>();
-    for _ in 0..world.entities().len() {
-        let ancestor = parent?.parent();
-        let ancestor = world.get_entity(ancestor).ok()?;
-        if (ancestor.contains::<ModelNode3d>() || ancestor.contains::<ModelScene3d>())
-            && let Some(lightmap) = bound_lightmap(world, ancestor)
-        {
-            return Some(lightmap);
-        }
-        parent = ancestor.get::<ChildOf>();
-    }
-    None
-}
-
-fn bound_lightmap(world: &World, entity: EntityRef<'_>) -> Option<DrawLightmap> {
-    if let Some(map) = entity.get::<Lightmap3d>() {
-        return Some(DrawLightmap {
-            atlas: map.atlas.as_ref().clone(),
-            layer: map.layer,
-            uv_rect: map.uv_rect,
-            uv_set: map.uv_set,
-            intensity: map.intensity,
-            replaces_diffuse_ibl: map.replaces_diffuse_ibl,
-        });
-    }
-    let map = entity.get::<Lightmap3dSource>()?;
-    let address = LiveEntityAddress {
-        instance: entity.get::<SceneMember>()?.0,
-        entity: map.atlas?,
-    };
-    let atlas = world
-        .get_resource::<SceneManager>()?
-        .resolve_live_entity(world, address)?;
-    Some(DrawLightmap {
-        atlas: world.get::<LightmapAtlas3d>(atlas)?.clone(),
-        layer: map.layer,
-        uv_rect: map.uv_rect,
-        uv_set: map.uv_set,
-        intensity: map.intensity,
-        replaces_diffuse_ibl: map.replaces_diffuse_ibl,
-    })
 }

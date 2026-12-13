@@ -117,8 +117,9 @@ pub(crate) fn shadow_view<'a>(
 struct WorldLightingEntry {
     shadow: wgpu::TextureView,
     ao: wgpu::TextureView,
+    contact_shadows: wgpu::TextureView,
     cloud_shadow: wgpu::TextureView,
-    residency: [Option<GpuAllocationId>; 5],
+    residency: [Option<GpuAllocationId>; 6],
     cookies: Option<CookieBindingKey>,
     group: wgpu::BindGroup,
 }
@@ -154,6 +155,7 @@ pub(crate) struct WorldLighting {
     comparison: wgpu::Sampler,
     linear_clamp: wgpu::Sampler,
     fallback: wgpu::TextureView,
+    screen_fallbacks: Option<nara_render_3d::ScreenLightingFallbacks>,
     bindings: VecDeque<WorldLightingEntry>,
     directional_cookies: bool,
     used: bool,
@@ -179,7 +181,7 @@ impl WorldLighting {
             ),
             sampler_layout(1, fragment, wgpu::SamplerBindingType::Comparison),
             texture_layout(
-                2,
+                14,
                 fragment,
                 wgpu::TextureSampleType::Float { filterable: false },
                 wgpu::TextureViewDimension::D2,
@@ -191,6 +193,7 @@ impl WorldLighting {
                 wgpu::TextureViewDimension::D2,
             ),
             sampler_layout(4, fragment, wgpu::SamplerBindingType::Filtering),
+            nara_render_3d::contact_shadow_layout(25),
         ];
         if directional_cookies {
             entries.extend([
@@ -247,6 +250,7 @@ impl WorldLighting {
             comparison,
             linear_clamp,
             fallback,
+            screen_fallbacks: None,
             bindings: VecDeque::new(),
             directional_cookies,
             used: false,
@@ -295,10 +299,17 @@ impl WorldLighting {
         let shadow = view
             .shadow_cascades
             .map_or(&self.fallback, |csm| csm.shadow_map);
-        let ao = match view.ambient_visibility {
-            Some(ao) => ao.clone(),
-            None => gpu.white_image()?,
-        };
+        let fallback = self.screen_fallbacks.get_or_insert_with(|| {
+            nara_render_3d::ScreenLightingFallbacks::new(gpu.device(), gpu.queue())
+        });
+        let ao = view
+            .ambient_visibility
+            .unwrap_or(&fallback.indirect)
+            .clone();
+        let contact_shadows = view
+            .contact_shadows
+            .unwrap_or(&fallback.contact_shadows)
+            .clone();
         let (cloud_shadow, cloud_token) = match board.optional_read(crate::CLOUD_LIGHT_MASK)? {
             Some((tex, token)) => (tex.clone(), Some(token)),
             None => (gpu.white_image()?, None),
@@ -306,6 +317,7 @@ impl WorldLighting {
         let residency = [
             view.shadow_cascades_residency,
             view.ambient_visibility_residency,
+            view.contact_shadows_residency,
             cloud_token,
             cookies.map(|cookie| cookie.atlas_residency),
             cookies.map(|cookie| cookie.buffer_residency),
@@ -316,6 +328,7 @@ impl WorldLighting {
             .position(|entry| {
                 entry.shadow == *shadow
                     && entry.ao == ao
+                    && entry.contact_shadows == contact_shadows
                     && entry.cloud_shadow == cloud_shadow
                     && entry.cookies == cookie_key
                     && entry.residency == residency
@@ -325,9 +338,10 @@ impl WorldLighting {
                 let mut entries = vec![
                     texture_entry(0, shadow),
                     sampler_entry(1, &self.comparison),
-                    texture_entry(2, &ao),
+                    texture_entry(14, &ao),
                     texture_entry(3, &cloud_shadow),
                     sampler_entry(4, &self.linear_clamp),
+                    texture_entry(25, &contact_shadows),
                 ];
                 if let Some(cookies) = cookies {
                     entries.extend([
@@ -350,6 +364,7 @@ impl WorldLighting {
                 WorldLightingEntry {
                     shadow: shadow.clone(),
                     ao,
+                    contact_shadows,
                     cloud_shadow,
                     residency,
                     cookies: cookie_key,

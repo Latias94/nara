@@ -13,13 +13,13 @@ use crate::{
 };
 
 use super::{
-    DeviceData, DrawPass, FeatureSlice, FeatureViewBase, MsaaPipelines, ViewRecord,
+    DeviceData, DrawPass, FeatureSlice, FeatureViewBase, MsaaPipelines, ShadowFallback, ViewRecord,
     batch::DrawBatch,
     color_load,
     custom_bindings::SceneColorViews,
     frame::{PbrLightingBindings, PbrViewGroups},
     ibl::IblBindings,
-    pipeline::{DEPTH_FORMAT, PbrViewLayoutKey, Pipelines},
+    pipeline::{PbrViewLayoutKey, Pipelines},
     reflections::ProbeBinding,
     scene::Background,
     schedule::{self, texture},
@@ -64,7 +64,7 @@ impl DeviceData {
             load,
             record.after_opaque,
         )?;
-        attachments.preserve_color = later_color;
+        attachments.preserve_color = later_color || record.has_decals;
         let viewport_clear = match record.view.load {
             ViewLoadOp::ClearViewport(color) => Some(
                 self.msaa
@@ -89,9 +89,12 @@ impl DeviceData {
             || feature_lighting
             || matches!(record.background, Some(Background::Skybox { .. }))
         {
-            let probes = self
-                .probe_buffer
-                .upload(context, &mut self.ibl, record.scene)?;
+            let probes = self.probe_buffer.upload(
+                context,
+                &mut self.ibl,
+                record.scene,
+                &record.data.irradiance_grids,
+            )?;
             let ibl = self
                 .ibl
                 .bindings(context, record.background.and_then(Background::ibl_source))?;
@@ -173,11 +176,7 @@ impl DeviceData {
             if feature_shadow_map.is_some() {
                 view.shadow_cascades_residency = graph.read(texture::CSM)?.allocation_id;
             }
-            if record.gtao {
-                let ao = graph.read(texture::GTAO)?;
-                view.ambient_visibility = Some(ao.target.view);
-                view.ambient_visibility_residency = ao.allocation_id;
-            }
+            super::screen_lighting::feature_inputs(&mut view, graph)?;
             Some(view)
         } else {
             None
@@ -214,7 +213,6 @@ impl DeviceData {
         let lit = record.batches.needs_lighting();
         let has_csm = !record.data.cascades(record.view.id).is_empty();
         let has_atlas = lit && record.data.local_atlas(record.view.id).is_some();
-        let has_gtao = record.gtao;
         let csm = has_csm.then(|| graph.read(texture::CSM)).transpose()?;
         let atlas = has_atlas.then(|| graph.read(texture::ATLAS)).transpose()?;
         let maps = match (csm, atlas) {
@@ -229,17 +227,30 @@ impl DeviceData {
                 ]
             }
         };
-        let ambient_visibility = if has_gtao {
-            graph.read(texture::GTAO)?.target.view.clone()
+        let fallback = self.screen_fallbacks.get_or_insert_with(|| {
+            crate::ScreenLightingFallbacks::new(context.device, context.queue)
+        });
+        let ambient_visibility = super::screen_lighting::indirect_key(graph)
+            .map(|key| graph.read(key))
+            .transpose()?
+            .map_or(&fallback.indirect, |read| read.target.view)
+            .clone();
+        let contact_shadows = if graph.has_read(crate::Render3dShared::CONTACT_SHADOWS) {
+            graph
+                .read(crate::Render3dShared::CONTACT_SHADOWS)?
+                .target
+                .view
         } else {
-            context.white_image()?
-        };
+            &fallback.contact_shadows
+        }
+        .clone();
         Ok(PbrLightingBindings {
             ibl,
             probes,
             shadows: maps.map(wgpu::TextureView::clone),
             lightmaps: self.lightmaps.view(context, lit).0.clone(),
             ambient_visibility,
+            contact_shadows,
             cloud_shadow,
         })
     }
@@ -579,10 +590,7 @@ pub(super) fn record_feature_stage(
     view.opaque_scene_color_residency = color.and_then(|texture| texture.allocation_id);
     view.opaque_depth_residency = depth.and_then(|texture| texture.allocation_id);
     view.shadow_cascades_residency = shadow.and_then(|texture| texture.allocation_id);
-    if let Some(ao) = snapshot(texture::GTAO) {
-        view.ambient_visibility = Some(ao.target.view);
-        view.ambient_visibility_residency = ao.allocation_id;
-    }
+    super::screen_lighting::feature_inputs(&mut view, graph)?;
     view.scene_lighting_group = stage.scene_lighting.map(|(_, group)| group);
     view.light_cookies = stage.light_cookies;
     prepare_features(
@@ -606,7 +614,12 @@ fn prepare_features(
     scene_lighting_layout: Option<&wgpu::BindGroupLayout>,
 ) -> Result<(), WgpuRenderError> {
     for (index, feature) in features.iter_mut().enumerate() {
-        if !schedule::feature_active(feature.as_ref(), view.view, view.shadow_cascades.is_some()) {
+        if !schedule::feature_active(feature.as_ref(), view.view, view.shadow_cascades.is_some())
+            || feature
+                .descriptor()
+                .flags
+                .contains(crate::FeatureFlags::COMPUTE_ONLY)
+        {
             continue;
         }
         let scratch = graph
@@ -758,36 +771,5 @@ impl<'a> ColorAttachments<'a> {
                 wgpu::StoreOp::Store,
             )),
         )
-    }
-}
-
-pub(super) struct ShadowFallback {
-    pub(super) cascades: wgpu::TextureView,
-    pub(super) atlas: wgpu::TextureView,
-}
-
-impl ShadowFallback {
-    pub(super) fn new(context: &mut RenderPassContext<'_>) -> Self {
-        let depth = context.create_texture(&wgpu::TextureDescriptor {
-            label: Some("nara_3d_shadow_fallback"),
-            size: wgpu::Extent3d {
-                width: 1,
-                height: 1,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: DEPTH_FORMAT,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
-            view_formats: &[],
-        });
-        Self {
-            cascades: depth.create_view(&wgpu::TextureViewDescriptor {
-                dimension: Some(wgpu::TextureViewDimension::D2Array),
-                ..Default::default()
-            }),
-            atlas: depth.create_view(&wgpu::TextureViewDescriptor::default()),
-        }
     }
 }

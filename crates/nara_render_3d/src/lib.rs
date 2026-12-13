@@ -86,6 +86,8 @@ pub const RENDER_3D_CORE_PLUGIN_ID: nara_app::PluginId =
 #[cfg(all(feature = "wgpu", any(unix, windows)))]
 pub use gpu::read_pso_manifest;
 #[cfg(feature = "wgpu")]
+pub use gpu::screen_lighting::{ScreenLightingFallbacks, contact_shadow_layout};
+#[cfg(feature = "wgpu")]
 pub use gpu::{
     CameraGeometry3d, Gpu3dPass, GpuDrivenConfig, GpuDrivenMode, GpuDrivenStats,
     LightAtlasAdmission, LightAtlasDrop, LightAtlasFallback, LightAtlasSource, PsoPrewarmReport,
@@ -130,12 +132,12 @@ pub use reflection_probe::ReflectionProbe3d;
 pub use render_effects::{DecalTargets3d, EffectView3d, RenderEffects3d, SortedTransparency3d};
 #[cfg(feature = "wgpu")]
 pub use render_feature::{
-    AtmosphereLut, FeatureDescriptor, FeatureFlags, FeatureHook, FeatureLocation,
-    FeatureTextureError, FeatureTextureErrorKind, FeatureTextureRead, FeatureTextureWrite,
-    ProjectedLightMask, Render3dShared, RenderFeature3d, RenderFeature3dAppExt,
-    RenderFeature3dCascades, RenderFeature3dLightCookies, RenderFeature3dLighting,
-    RenderFeature3dPrepare, RenderFeature3dShadowCasterView, RenderFeature3dStage,
-    RenderFeature3dView, ViewBlackboard, ViewMetadata,
+    AtmosphereLut, DirectionalShadowCaster3d, FeatureDescriptor, FeatureFlags, FeatureHook,
+    FeatureLocation, FeatureTextureError, FeatureTextureErrorKind, FeatureTextureRead,
+    FeatureTextureWrite, ProjectedLightMask, Render3dShared, RenderFeature3d,
+    RenderFeature3dAppExt, RenderFeature3dCascades, RenderFeature3dLightCookies,
+    RenderFeature3dLighting, RenderFeature3dPrepare, RenderFeature3dShadowCasterView,
+    RenderFeature3dStage, RenderFeature3dView, ViewBlackboard, ViewMetadata,
 };
 #[cfg(feature = "wgpu")]
 pub use shadow::{NotShadowCaster, NotShadowReceiver, ShadowBias3d, ShadowConfig3d};

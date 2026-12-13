@@ -59,6 +59,7 @@ members = [
     "crates/nara_render_settings",
     "crates/nara_render_2d",
     "crates/nara_render_3d",
+    "crates/nara_gi_3d",
     "crates/nara_save",
     "crates/nara_scene",
     "crates/nara_scene_data",
@@ -109,6 +110,7 @@ nara_reflect = { path = "crates/nara_reflect" }
 nara_reflect_derive = { path = "crates/nara_reflect_derive" }
 nara_render_2d = { path = "crates/nara_render_2d" }
 nara_render_3d = { path = "crates/nara_render_3d", default-features = false }
+nara_gi_3d = { path = "crates/nara_gi_3d" }
 nara_render_core = { path = "crates/nara_render_core" }
 nara_shader_build = { path = "crates/nara_shader_build" }
 nara_render_data = { path = "crates/nara_render_data" }
@@ -201,6 +203,7 @@ nara_physics3d = { workspace = true, optional = true }
 nara_reflect = { workspace = true, optional = true }
 nara_render_2d = { workspace = true, optional = true, features = ["runtime"] }
 nara_render_3d = { workspace = true, optional = true }
+nara_gi_3d = { workspace = true, optional = true }
 nara_render_core = { workspace = true, optional = true, features = ["runtime"] }
 nara_render_data = { workspace = true, optional = true }
 nara_save = { workspace = true, optional = true }
@@ -229,7 +232,7 @@ net-rollback = ["net", "runtime-input", "nara_net/rollback"]
 2d = ["physics-2d", "render-2d", "camera-rig-2d", "picking-2d", "scene-cooked", "content"]
 3d = ["physics-3d", "render-3d", "camera-rig-3d", "picking-3d", "ragdoll", "scene-cooked", "content"]
 full-2d = ["2d", "nav-2d", "audio-device", "desktop-winit", "gamepad", "presentation-ui", "replay", "web-save"]
-full-3d = ["3d", "world-3d", "nav-3d", "audio-device", "audio-occlusion-3d", "desktop-winit", "gamepad", "presentation-ui", "replay", "web-save"]
+full-3d = ["3d", "world-3d", "gi-3d", "nav-3d", "audio-device", "audio-occlusion-3d", "desktop-winit", "gamepad", "presentation-ui", "replay", "web-save"]
 dev-2d = ["full-2d", "nav-bake-2d", "asset-image-import", "shader-wesl", "debug-hud"]
 dev-3d = ["full-3d", "nav-bake-3d", "asset-image-import", "shader-wesl", "debug-hud"]
 runtime-core = [
@@ -280,6 +283,7 @@ audio-occlusion-3d = ["audio", "physics-3d", "nara_audio/occlusion-3d"]
 world-3d-sim = ["scene-3d", "dep:nara_render_data", "dep:nara_world_3d"]
 render-3d = ["animation-3d", "render-wgpu", "dep:nara_pbr_shader", "dep:nara_post_process_3d", "nara_render_3d/wgpu", "nara_vfx_3d/wgpu"]
 world-3d = ["render-3d", "world-3d-sim", "nara_world_3d/render"]
+gi-3d = ["render-3d", "dep:nara_gi_3d"]
 runtime-ui = ["runtime-input", "runtime-window", "dep:nara_render_data", "dep:nara_ui"]
 presentation-ui = ["runtime-ui", "render-wgpu", "nara_render_core/image-runtime", "nara_ui/wgpu"]
 ui-authoring = ["runtime-ui", "nara_ui/fret-authoring"]

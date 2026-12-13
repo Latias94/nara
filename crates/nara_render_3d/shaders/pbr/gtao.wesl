@@ -11,11 +11,38 @@ struct GtaoView {
     orthographic_view_intensity: vec4f,
     radius: f32,
     world_to_view_normal: mat3x3f,
+    relative_to_prev: mat4x4f,
+    prev_clip_to_relative: mat4x4f,
+    ssil: vec4f,
+    origin: vec3f,
+    bounce_limit: f32,
 }
 
 @group(0) @binding(0) var<uniform> gtao_view: GtaoView;
 @group(0) @binding(1) var view_depth: texture_depth_2d;
 @group(0) @binding(2) var raw_visibility: texture_2d<f32>;
+@group(0) @binding(3) var prev_radiance: texture_2d<f32>;
+@group(0) @binding(4) var prev_depth: texture_2d<f32>;
+@group(0) @binding(5) var prev_indirect: texture_2d<f32>;
+@group(0) @binding(6) var opaque_color: texture_2d<f32>;
+@group(0) @binding(7) var<uniform> normalization: vec4f;
+
+const NEUTRAL = vec4f(0.0, 0.0, 0.0, 1.0);
+
+struct OpaqueHistory {
+    @location(0) radiance: vec4f,
+    @location(1) depth: f32,
+    @location(2) indirect: vec4f,
+}
+
+@fragment
+fn fs_opaque_history(@builtin(position) fragment: vec4f) -> OpaqueHistory {
+    let pixel = vec2i(fragment.xy);
+    let depth = textureLoad(view_depth, pixel, 0);
+    let prior = textureLoad(raw_visibility, min(pixel, vec2i(textureDimensions(raw_visibility)) - 1), 0);
+    let radiance = clamp(textureLoad(opaque_color, pixel, 0).rgb * normalization.x, vec3f(0.0), vec3f(65504.0));
+    return OpaqueHistory(vec4f(radiance, 1.0), depth, prior);
+}
 
 @vertex
 fn vs_fullscreen(@builtin(vertex_index) index: u32) -> @builtin(position) vec4f {
@@ -144,17 +171,70 @@ fn horizon_sample(
     return mix(open_horizon, cosine, 1.0 - smoothstep(0.5, 1.0, distance));
 }
 
+fn history_pixel(relative: vec3f) -> vec2i {
+    let clip = gtao_view.relative_to_prev * vec4f(relative, 1.0);
+    if clip.w <= 0.0 {
+        return vec2i(-1);
+    }
+    let ndc = clip.xyz / clip.w;
+    let uv = ndc.xy * vec2f(0.5, -0.5) + 0.5;
+    if any(uv < vec2f(0.0)) || any(uv >= vec2f(1.0)) || ndc.z <= 0.0 || ndc.z > 1.0 {
+        return vec2i(-1);
+    }
+    let pixel = vec2i(gtao_view.viewport.xy) + vec2i(uv * vec2f(gtao_view.viewport.zw));
+    let depth = textureLoad(prev_depth, pixel, 0).r;
+    if depth <= 0.0 {
+        return vec2i(-1);
+    }
+    let expected = gtao_view.prev_clip_to_relative * vec4f(ndc, 1.0);
+    let raster = gtao_view.prev_clip_to_relative * vec4f(ndc.xy, depth, 1.0);
+    let point = expected.xyz / expected.w;
+    let separation = length(point - raster.xyz / raster.w);
+    if !(separation <= min(0.08 * gtao_view.ssil.x, 0.006 + 0.008 * length(point))) {
+        return vec2i(-1);
+    }
+    return pixel;
+}
+
+fn bounce(pixel: vec2i, center: vec3f, normal: vec3f, toward_camera: vec3f) -> vec4f {
+    let depth = depth_at(pixel);
+    if depth <= 0.0 {
+        return vec4f(0.0, 0.0, 0.0, -1.0);
+    }
+    let position = position_at(pixel, depth);
+    let delta = position - center;
+    let distance = length(delta);
+    let radius = gtao_view.ssil.x;
+    if !(distance > 0.0001 && distance < radius) {
+        return vec4f(0.0, 0.0, 0.0, -1.0);
+    }
+    let direction = delta / distance;
+    let cosine = dot(normal, direction);
+    if cosine <= 0.05 {
+        return vec4f(0.0, 0.0, 0.0, -1.0);
+    }
+    let prior = history_pixel(position);
+    if prior.x < 0 {
+        return vec4f(0.0, 0.0, 0.0, -1.0);
+    }
+    let incoming = textureLoad(prev_radiance, prior, 0).rgb;
+    let feedback = min(incoming, textureLoad(prev_indirect, prior, 0).rgb);
+    let radiance = min(incoming - feedback * (1.0 - gtao_view.bounce_limit), vec3f(gtao_view.ssil.z));
+    let weight = cosine * (1.0 - smoothstep(0.25, 1.0, distance / radius));
+    return vec4f(radiance * weight, dot(direction, toward_camera));
+}
+
 // Analytic cosine-weighted visibility integral from the view ray to one signed horizon.
 fn horizon_integral(horizon: f32, normal_angle: f32, normal_cos: f32, normal_sin: f32) -> f32 {
     return 0.25 * (normal_cos + 2.0 * horizon * normal_sin - cos(2.0 * horizon - normal_angle));
 }
 
 @fragment
-fn fs_gtao(@builtin(position) fragment: vec4f) -> @location(0) f32 {
+fn fs_gtao(@builtin(position) fragment: vec4f) -> @location(0) vec4f {
     let pixel = vec2i(fragment.xy);
     let depth = depth_at(pixel);
     if depth == 0.0 {
-        return 1.0;
+        return NEUTRAL;
     }
 
     let homogeneous = homogeneous_position(pixel, depth);
@@ -164,7 +244,7 @@ fn fs_gtao(@builtin(position) fragment: vec4f) -> @location(0) f32 {
     let down = pixel_tangent(homogeneous, 1u, -2.0 / f32(gtao_view.viewport.w));
     var normal = surface_normal(pixel, center, depth, right, down);
     if all(normal == vec3f(0.0)) {
-        return 1.0;
+        return NEUTRAL;
     }
     if dot(normal, toward_camera) < 0.0 {
         normal = -normal;
@@ -176,6 +256,7 @@ fn fs_gtao(@builtin(position) fragment: vec4f) -> @location(0) f32 {
     let radius = gtao_view.radius;
     var open_total = 0.0;
     var occluded = 0.0;
+    var indirect = vec3f(0.0);
     for (var slice = 0u; slice < SLICE_COUNT; slice += 1u) {
         let angle = (f32(slice) + rotation) * (PI / f32(SLICE_COUNT));
         let screen_direction = vec2f(cos(angle), sin(angle));
@@ -201,12 +282,22 @@ fn fs_gtao(@builtin(position) fragment: vec4f) -> @location(0) f32 {
         var horizons = open_horizons;
 
         let screen_radius = min(MAX_RADIUS_PIXELS, radius / world_per_pixel);
+        let bounce_radius = min(MAX_RADIUS_PIXELS, gtao_view.ssil.x / world_per_pixel);
         let jitter = fract(rotation + f32(slice) * 0.61803398875);
         var previous_offset = vec2i(0);
+        var near_bounce = vec4f(0.0, 0.0, 0.0, open_horizons.x);
+        var far_bounce = vec4f(0.0, 0.0, 0.0, open_horizons.y);
         for (var step = 0u; step < STEP_COUNT; step += 1u) {
             let fraction = (f32(step) + jitter) / f32(STEP_COUNT);
+            if gtao_view.ssil.y > 0.0 {
+                let tap = vec2i(round(screen_direction * max(1.0, bounce_radius * fraction * fraction)));
+                let a = bounce(pixel - tap, center, normal, toward_camera);
+                let b = bounce(pixel + tap, center, normal, toward_camera);
+                near_bounce = select(near_bounce, a, a.w > near_bounce.w);
+                far_bounce = select(far_bounce, b, b.w > far_bounce.w);
+            }
             let offset = vec2i(round(screen_direction * max(1.0, screen_radius * fraction * fraction)));
-            if all(offset == previous_offset) {
+            if radius <= 0.0 || all(offset == previous_offset) {
                 continue;
             }
             previous_offset = offset;
@@ -217,6 +308,7 @@ fn fs_gtao(@builtin(position) fragment: vec4f) -> @location(0) f32 {
                 pixel + offset, center, normal, toward_camera, radius, open_horizons.y,
             ));
         }
+        indirect += near_bounce.rgb + far_bounce.rgb;
 
         if any(horizons > open_horizons) {
             let negative = -acos(clamp(horizons.x, -1.0, 1.0));
@@ -228,15 +320,24 @@ fn fs_gtao(@builtin(position) fragment: vec4f) -> @location(0) f32 {
     }
 
     let fraction = clamp(occluded / max(open_total, 1e-6), 0.0, 1.0);
-    return clamp(1.0 - gtao_view.orthographic_view_intensity.w * fraction, 0.0, 1.0);
+    let visibility = clamp(1.0 - gtao_view.orthographic_view_intensity.w * fraction, 0.0, 1.0);
+    indirect *= gtao_view.ssil.y / f32(2u * SLICE_COUNT);
+    if gtao_view.ssil.y > 0.0 && any(indirect > vec3f(0.0)) {
+        let prior = history_pixel(center);
+        if prior.x >= 0 {
+            let history = min(textureLoad(prev_indirect, prior, 0).rgb, indirect * 2.0);
+            indirect = mix(indirect, history, gtao_view.ssil.w);
+        }
+    }
+    return vec4f(indirect, visibility);
 }
 
 @fragment
-fn fs_gtao_blur(@builtin(position) fragment: vec4f) -> @location(0) f32 {
+fn fs_gtao_blur(@builtin(position) fragment: vec4f) -> @location(0) vec4f {
     let pixel = vec2i(fragment.xy);
     let depth = depth_at(pixel);
     if depth == 0.0 {
-        return 1.0;
+        return NEUTRAL;
     }
 
     let homogeneous = homogeneous_position(pixel, depth);
@@ -244,12 +345,12 @@ fn fs_gtao_blur(@builtin(position) fragment: vec4f) -> @location(0) f32 {
     let right = pixel_tangent(homogeneous, 0u, 2.0 / f32(gtao_view.viewport.z));
     let down = pixel_tangent(homogeneous, 1u, -2.0 / f32(gtao_view.viewport.w));
     let normal = surface_normal(pixel, center, depth, right, down);
-    var sum = textureLoad(raw_visibility, pixel, 0).r;
+    var sum = textureLoad(raw_visibility, pixel, 0);
     if all(normal == vec3f(0.0)) {
         return sum;
     }
     let pixel_width = max(length(right), length(down));
-    let plane_sigma = max(1e-5, min(1.5 * pixel_width, 0.125 * gtao_view.radius));
+    let plane_sigma = max(1e-5, min(1.5 * pixel_width, 0.125 * max(gtao_view.radius, gtao_view.ssil.x)));
 
     var weight_sum = 1.0;
     // Weight a two-pixel diamond by screen distance and separation from the center tangent plane.
@@ -267,7 +368,7 @@ fn fs_gtao_blur(@builtin(position) fragment: vec4f) -> @location(0) f32 {
             let delta = position_at(neighbor, neighbor_depth) - center;
             let plane_distance = abs(dot(delta, normal)) / plane_sigma;
             let weight = exp2(-0.5 * f32(x * x + y * y) - 2.0 * plane_distance * plane_distance);
-            sum += weight * textureLoad(raw_visibility, neighbor, 0).r;
+            sum += weight * textureLoad(raw_visibility, neighbor, 0);
             weight_sum += weight;
         }
     }

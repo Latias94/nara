@@ -259,6 +259,13 @@ impl ViewDraws {
             batches.feature_lighting =
                 before.scene_lighting || composite.scene_lighting || after.scene_lighting;
             active |= opaque.active || before.active || composite.active || after.active;
+            active |= stages.into_iter().flatten().any(|feature| {
+                feature
+                    .descriptor()
+                    .flags
+                    .contains(crate::FeatureFlags::OPAQUE_HISTORY)
+                    && super::schedule::feature_active(feature.as_ref(), view, has_csm)
+            });
         }
         active
     }

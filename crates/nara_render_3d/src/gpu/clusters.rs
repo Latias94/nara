@@ -12,7 +12,7 @@ use super::scene::Camera;
 const COLUMNS: usize = 16;
 const ROWS: usize = 9;
 const SLICES: usize = 24;
-const CELLS: usize = COLUMNS * ROWS * SLICES;
+pub(super) const CELLS: usize = COLUMNS * ROWS * SLICES;
 const HEADER_WORDS: usize = CELLS + 1;
 const ROUNDING_SLACK: f64 = 2.0e-6;
 
@@ -175,7 +175,7 @@ pub struct ClusterSpan {
 }
 
 impl ClusterSpan {
-    fn cells(&self) -> impl Iterator<Item = usize> + '_ {
+    pub(super) fn cells(&self) -> impl Iterator<Item = usize> + '_ {
         self.slices.clone().flat_map(move |slice| {
             self.rows.clone().flat_map(move |row| {
                 let start = (slice * ROWS + row) * COLUMNS;
