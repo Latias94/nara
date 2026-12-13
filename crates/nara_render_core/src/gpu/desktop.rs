@@ -67,8 +67,6 @@ pub struct DesktopPresentation {
     latest: Option<DesktopPresentedFrame>,
     windows: BTreeMap<WindowId, DesktopPresentedFrame>,
     last_error: Option<String>,
-    #[cfg(feature = "gpu-timestamps")]
-    gpu_timing: Option<super::GpuFrameTiming>,
 }
 
 impl DesktopPresentation {
@@ -82,11 +80,6 @@ impl DesktopPresentation {
 
     pub fn presented_in(&self, window: WindowId) -> Option<DesktopPresentedFrame> {
         self.windows.get(&window).copied()
-    }
-
-    #[cfg(feature = "gpu-timestamps")]
-    pub const fn latest_gpu_timing(&self) -> Option<super::GpuFrameTiming> {
-        self.gpu_timing
     }
 }
 
@@ -218,12 +211,6 @@ impl DesktopPresentationDriver {
                 Ok(_) | Err(WgpuRenderError::GpuBoundaryBusy) => {}
                 Err(error) => return Err(desktop_error(error)),
             }
-            #[cfg(feature = "gpu-timestamps")]
-            if let Some(timing) = renderer.latest_gpu_timing() {
-                world
-                    .get_resource_or_init::<DesktopPresentation>()
-                    .gpu_timing = Some(timing);
-            }
             #[cfg(feature = "render-diagnostics")]
             if let Some(mut diagnostics) = world.get_resource_mut::<super::RenderDiagnostics>() {
                 diagnostics.collect_timings(renderer);
@@ -240,9 +227,13 @@ impl DesktopPresentationDriver {
                 || self.next_retry().is_some_and(|deadline| now >= deadline)
                 || !redraw_targets.is_empty())
         {
-            self.last_frame = self
-                .draw_frame(world, handles, generation, index, now, &redraw_targets)?
-                .then_some(index);
+            let drawn = self.draw_frame(world, handles, generation, index, now, &redraw_targets);
+            if let Some(renderer) = &self.renderer {
+                renderer.publish_telemetry(world);
+            }
+            self.last_frame = drawn?.then_some(index);
+        } else if let Some(renderer) = &self.renderer {
+            renderer.publish_telemetry(world);
         }
         let next_wake = self.next_retry();
         #[cfg(not(target_arch = "wasm32"))]
@@ -731,6 +722,7 @@ impl DesktopPresentationDriver {
         if let Some(passes) = self.recovery_passes.take() {
             *renderer.passes_mut() = passes;
         }
+        // The driver receives the world only after RuntimeInstance::start runs Startup.
         renderer.adopt_passes(world).map_err(desktop_error)?;
         self.renderer = Some(renderer);
         Ok(true)
@@ -788,10 +780,8 @@ impl DesktopPresentationDriver {
         }
         observation.windows.clear();
         observation.latest = None;
-        #[cfg(feature = "gpu-timestamps")]
-        {
-            observation.gpu_timing = None;
-        }
+        world.insert_resource(super::GpuTelemetry::default());
+        world.insert_resource(super::RenderShaderErrors::default());
         clear_presented_world_frame(world);
         if let Some(renderer) = &mut self.renderer {
             renderer.on_surface_detached(world);
@@ -885,6 +875,8 @@ impl DesktopPresentationDriver {
             renderer.passes_mut().revoke_image_presentations(world);
             renderer.retire_lost()
         });
+        world.insert_resource(super::GpuTelemetry::default());
+        world.insert_resource(super::RenderShaderErrors::default());
         self.device.restart(epoch);
         self.last_frame = None;
         Ok(())

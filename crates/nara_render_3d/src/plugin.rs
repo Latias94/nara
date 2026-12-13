@@ -28,11 +28,15 @@ pub const SELECTION_OUTLINE_3D_PASS_ID: PassId = PassId("3d.selection_outline");
 /// Composites the colored mesh mask using each camera's [`OutlineSettings3d`].
 pub fn selection_outline_3d() -> SelectionOutline {
     SelectionOutline::from_colored_view_mask(Outline3d::MASK_LABEL, |world, view| {
-        world
+        let settings = world
             .get::<OutlineSettings3d>(view.camera_entity)
             .copied()
-            .unwrap_or_default()
-            .width_px
+            .unwrap_or_default();
+        if settings.is_active() {
+            settings.width_px
+        } else {
+            0.0
+        }
     })
 }
 

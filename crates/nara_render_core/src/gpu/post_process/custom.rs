@@ -11,22 +11,23 @@ use std::{
 use bytemuck::NoUninit;
 use nara_app::{App, PluginError, PluginId};
 use nara_asset::{AssetSlotRevision, Assets, Handle, image::SamplerDescriptor};
-use nara_ecs::{Component, World};
+use nara_ecs::{Component, Entity, World};
 
 use crate::{
-    ExtractedView, RenderFramePacket, RenderViewId, ViewDimension,
+    ExtractedView, RenderFramePacket, RenderTarget, RenderViewId, ViewDimension,
     gpu::{
         GpuAllocationId, GpuCallbackHub, GpuContext, GraphPass, GraphTexture,
         PooledTextureDescriptor, RenderPassContext, RenderPassRegistry, RenderPipelineCache,
         WgpuRenderError, sampler_layout_entry, texture_layout_entry,
     },
-    graph::{GraphError, PassId},
+    graph::PassId,
     material::{MaterialDeclarationError, MaterialParameterLayout, MaterialParameters},
     shader::{PostProcessSceneInputs, PostProcessShaderAsset, ShaderAssetFailure, builtin},
 };
 
 use super::{
-    PostProcessPass, PostProcessStage, PostProcessViewScope,
+    MOTION_VECTORS_DEMAND, PostProcessInvocation, PostProcessPass, PostProcessStage,
+    PostProcessViewScope,
     pipeline::{BindingCache, bind_group, binding, buffer_layout, create_fullscreen_pipeline},
 };
 use scene::SceneBindings;
@@ -44,10 +45,10 @@ const MAX_MATERIAL_PROGRAMS: usize = 256;
 /// Shader source for one fullscreen material component.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum FullscreenShader {
-    /// Validated once per resident program, from plain WGSL.
+    /// Plain WGSL validated when the material type is registered.
     Wgsl(&'static str),
-    /// The current revision of a loaded or cooked post-process asset.
-    Asset(Handle<PostProcessShaderAsset>),
+    /// Use the current revision of the asset returned by [`FullscreenMaterial::shader_asset`].
+    Asset,
 }
 
 /// A camera component that draws one fullscreen pass using typed uniform data.
@@ -59,10 +60,19 @@ pub enum FullscreenShader {
 /// linear RGBA and receives full-raster pixel coordinates in `fs_main`.
 pub trait FullscreenMaterial: Component {
     const STAGE: PostProcessStage;
+    const SHADER: FullscreenShader;
     type Uniform: NoUninit;
 
-    fn shader(&self) -> FullscreenShader;
+    /// Supplies the instance's shader when [`Self::SHADER`] is [`FullscreenShader::Asset`].
+    fn shader_asset(&self) -> Option<Handle<PostProcessShaderAsset>> {
+        None
+    }
+
     fn uniform(&self) -> Self::Uniform;
+
+    fn enabled(&self) -> bool {
+        true
+    }
 }
 
 /// Registers camera material types during app setup or on a later frame.
@@ -88,12 +98,9 @@ impl RenderPassRegistry {
     /// Registers a typed camera effect in this renderer's pass order.
     pub fn register_fullscreen_material<M: FullscreenMaterial>(
         &mut self,
-    ) -> Result<(), GraphError> {
-        self.register_post_process(
-            PassId(type_name::<M>()),
-            M::STAGE,
-            MaterialPass::typed::<M>(),
-        )
+    ) -> Result<(), WgpuRenderError> {
+        let pass = MaterialPass::typed::<M>()?;
+        Ok(self.register_post_process(PassId(type_name::<M>()), M::STAGE, pass)?)
     }
 
     /// Returns the latest GPU or uniform validation failure for this camera effect.
@@ -106,11 +113,22 @@ impl RenderPassRegistry {
             pipeline.is_none() && *id == CustomPostProcess::pass_id(effect.stage)
         })?;
         let pass = (pass as &dyn std::any::Any).downcast_ref::<MaterialPass>()?;
-        let key = ProgramKey {
-            shader: FullscreenShader::Asset(effect.shader),
-            camera: Some(view),
-        };
-        pass.programs.borrow().get(&key)?.last_error.clone()
+        pass.errors
+            .borrow()
+            .iter()
+            .find(|error| error.view == view && error.shader == Some(effect.shader))
+            .map(|error| error.error.clone())
+    }
+
+    pub(in crate::gpu) fn collect_post_process_errors(
+        &self,
+        errors: &mut Vec<PostProcessShaderDiagnostic>,
+    ) {
+        for (_, _, _, _, pass) in self.post_processes() {
+            if let Some(pass) = (pass as &dyn std::any::Any).downcast_ref::<MaterialPass>() {
+                errors.extend(pass.errors.borrow().iter().cloned());
+            }
+        }
     }
 }
 
@@ -119,8 +137,8 @@ impl RenderPassRegistry {
 /// Bindings 0 and 1 supply scene color and a linear sampler. Binding 2 accepts parameters.
 /// Bindings 3 through 6 optionally supply reverse-Z depth, view-space normals, unjittered
 /// current-minus-previous viewport UV velocity, and the 128-byte `nara::post::PostProcessView`
-/// uniform. Cameras without requested scene attachments skip the effect. Attach
-/// `MotionVectors3d` to publish velocity. A pending or rejected shader revision retains the
+/// uniform. Binding 6 works on 2D and 3D cameras. Bindings 3 through 5 require 3D;
+/// declaring binding 5 requests motion vectors. A pending or rejected shader revision retains the
 /// latest validated effect while its asset generation remains resident.
 #[derive(Clone, Component)]
 pub struct CustomPostProcess {
@@ -189,6 +207,24 @@ impl CustomPostProcess {
     }
 }
 
+/// Ordered asset-backed effects on one camera. Stages run in graph order, and entries
+/// within a stage run in vector order, after a standalone [`CustomPostProcess`] if present.
+#[derive(Clone, Default, Component)]
+pub struct CustomPostProcessStack(pub Vec<CustomPostProcess>);
+
+/// Latest validation failure for one camera and fullscreen effect invocation.
+#[derive(Clone, Debug)]
+pub struct PostProcessShaderDiagnostic {
+    pub target: RenderTarget,
+    pub view: RenderViewId,
+    pub camera: Entity,
+    pub pass: PassId,
+    pub stage: PostProcessStage,
+    pub invocation: usize,
+    pub shader: Option<Handle<PostProcessShaderAsset>>,
+    pub error: WgpuRenderError,
+}
+
 #[derive(Clone)]
 struct Parameters {
     layout: Arc<MaterialParameterLayout>,
@@ -211,47 +247,88 @@ impl UniformContract {
                     .is_none_or(|provided| layouts_match(layout, provided))
         })
     }
+
+    fn validate(&self, shader: &PostProcessShaderAsset) -> Result<(), WgpuRenderError> {
+        let expected = shader.parameter_layout();
+        if !self.matches(expected) {
+            return Err(WgpuRenderError::Validation(format!(
+                "fullscreen material binding 2 expects {expected:?}, received {} bytes and {:?}",
+                self.size, self.layout,
+            )));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum ShaderSource {
+    Wgsl,
+    Asset(Handle<PostProcessShaderAsset>),
+}
+
+impl ShaderSource {
+    fn asset(self) -> Option<Handle<PostProcessShaderAsset>> {
+        match self {
+            Self::Wgsl => None,
+            Self::Asset(handle) => Some(handle),
+        }
+    }
 }
 
 struct MaterialSource {
-    shader: FullscreenShader,
+    shader: ShaderSource,
     uniform: UniformContract,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 struct ProgramKey {
-    shader: FullscreenShader,
+    shader: ShaderSource,
     // Dynamic parameter layouts can change independently on each camera.
     camera: Option<RenderViewId>,
+    invocation: usize,
+}
+
+enum MaterialKind {
+    Typed {
+        shader: Option<PostProcessShaderAsset>,
+        source: fn(&World, Entity) -> Option<ShaderSource>,
+        uniform_size: usize,
+        encode: fn(&World, Entity, &mut Vec<u8>),
+    },
+    Custom,
 }
 
 pub(in crate::gpu) struct MaterialPass {
+    id: PassId,
     stage: PostProcessStage,
-    dynamic: bool,
-    source: fn(&World, &ExtractedView, PostProcessStage) -> Option<MaterialSource>,
-    encode: fn(&World, &ExtractedView, &mut Vec<u8>),
+    kind: MaterialKind,
     programs: RefCell<HashMap<ProgramKey, CustomState>>,
+    errors: RefCell<Vec<PostProcessShaderDiagnostic>>,
     last_inputs: Cell<PostProcessSceneInputs>,
     prepared: Option<ProgramKey>,
     bytes: Vec<u8>,
-    // Only reflected, mutable parameters need a per-camera fallback during a layout edit.
+    // Only reflected, mutable parameters need a per-invocation fallback during a layout edit.
     last_uniform: HashMap<ProgramKey, Vec<u8>>,
     frame: u64,
 }
 
+fn custom_effects(world: &World, camera: Entity) -> impl Iterator<Item = &CustomPostProcess> {
+    world.get::<CustomPostProcess>(camera).into_iter().chain(
+        world
+            .get::<CustomPostProcessStack>(camera)
+            .into_iter()
+            .flat_map(|stack| &stack.0),
+    )
+}
+
 impl MaterialPass {
-    fn new(
-        stage: PostProcessStage,
-        dynamic: bool,
-        source: fn(&World, &ExtractedView, PostProcessStage) -> Option<MaterialSource>,
-        encode: fn(&World, &ExtractedView, &mut Vec<u8>),
-    ) -> Self {
+    fn new(id: PassId, stage: PostProcessStage, kind: MaterialKind) -> Self {
         Self {
+            id,
             stage,
-            dynamic,
-            source,
-            encode,
+            kind,
             programs: RefCell::default(),
+            errors: RefCell::default(),
             last_inputs: Cell::default(),
             prepared: None,
             bytes: Vec::new(),
@@ -260,63 +337,88 @@ impl MaterialPass {
         }
     }
 
-    fn typed<M: FullscreenMaterial>() -> Self {
-        Self::new(
+    fn typed<M: FullscreenMaterial>() -> Result<Self, WgpuRenderError> {
+        let uniform = UniformContract {
+            size: size_of::<M::Uniform>(),
+            layout: None,
+        };
+        let shader = match M::SHADER {
+            FullscreenShader::Wgsl(wgsl) => {
+                let shader = PostProcessShaderAsset::from_wgsl(wgsl)
+                    .map_err(|error| WgpuRenderError::Validation(error.to_string()))?;
+                uniform.validate(&shader)?;
+                Some(shader)
+            }
+            FullscreenShader::Asset => None,
+        };
+        Ok(Self::new(
+            PassId(type_name::<M>()),
             M::STAGE,
-            false,
-            |world, view, _| {
-                let material = world.get::<M>(view.camera_entity)?;
-                Some(MaterialSource {
-                    shader: material.shader(),
-                    uniform: UniformContract {
-                        size: size_of::<M::Uniform>(),
-                        layout: None,
-                    },
-                })
+            MaterialKind::Typed {
+                shader,
+                source: |world, camera| {
+                    let material = world
+                        .get::<M>(camera)
+                        .filter(|material| material.enabled())?;
+                    match M::SHADER {
+                        FullscreenShader::Wgsl(_) => Some(ShaderSource::Wgsl),
+                        FullscreenShader::Asset => material.shader_asset().map(ShaderSource::Asset),
+                    }
+                },
+                uniform_size: uniform.size,
+                encode: |world, camera, output| {
+                    if let Some(material) = world.get::<M>(camera) {
+                        output.extend_from_slice(bytemuck::bytes_of(&material.uniform()));
+                    }
+                },
             },
-            |world, view, output| {
-                if let Some(material) = world.get::<M>(view.camera_entity) {
-                    output.extend_from_slice(bytemuck::bytes_of(&material.uniform()));
-                }
-            },
-        )
+        ))
     }
 
     pub(in crate::gpu) fn custom(stage: PostProcessStage) -> Self {
         Self::new(
+            CustomPostProcess::pass_id(stage),
             stage,
-            true,
-            |world, view, stage| {
-                let material = world
-                    .get::<CustomPostProcess>(view.camera_entity)
-                    .filter(|material| material.enabled && material.stage == stage)?;
-                let uniform = material.parameters.as_ref().map_or_else(
-                    UniformContract::default,
-                    |parameters| UniformContract {
-                        size: parameters.bytes.len(),
-                        layout: Some(Arc::clone(&parameters.layout)),
-                    },
-                );
-                Some(MaterialSource {
-                    shader: FullscreenShader::Asset(material.shader),
-                    uniform,
-                })
-            },
-            |world, view, output| {
-                if let Some(parameters) = world
-                    .get::<CustomPostProcess>(view.camera_entity)
-                    .and_then(|effect| effect.parameters.as_ref())
-                {
-                    output.extend_from_slice(parameters.bytes.as_ref());
-                }
-            },
+            MaterialKind::Custom,
         )
     }
 
-    fn key(&self, view: &ExtractedView, shader: FullscreenShader) -> ProgramKey {
+    fn source(&self, world: &World, camera: Entity, invocation: usize) -> Option<MaterialSource> {
+        match &self.kind {
+            MaterialKind::Typed {
+                source,
+                uniform_size,
+                ..
+            } => Some(MaterialSource {
+                shader: source(world, camera)?,
+                uniform: UniformContract {
+                    size: *uniform_size,
+                    layout: None,
+                },
+            }),
+            MaterialKind::Custom => {
+                let effect = custom_effects(world, camera)
+                    .nth(invocation)
+                    .filter(|effect| effect.enabled && effect.stage == self.stage)?;
+                Some(MaterialSource {
+                    shader: ShaderSource::Asset(effect.shader),
+                    uniform: effect.parameters.as_ref().map_or_else(
+                        UniformContract::default,
+                        |parameters| UniformContract {
+                            size: parameters.bytes.len(),
+                            layout: Some(Arc::clone(&parameters.layout)),
+                        },
+                    ),
+                })
+            }
+        }
+    }
+
+    fn key(&self, view: &ExtractedView, shader: ShaderSource, invocation: usize) -> ProgramKey {
         ProgramKey {
             shader,
-            camera: self.dynamic.then_some(view.id),
+            camera: matches!(self.kind, MaterialKind::Custom).then_some(view.id),
+            invocation,
         }
     }
 
@@ -342,15 +444,19 @@ impl MaterialPass {
         }
         state.last_used = self.frame;
         let shader = match source.shader {
-            FullscreenShader::Wgsl(wgsl) => state
-                .static_shader
-                .get_or_insert_with(|| {
-                    PostProcessShaderAsset::from_wgsl(wgsl).map_err(|error| error.to_string())
-                })
-                .as_ref()
-                .map_err(|message| WgpuRenderError::Validation(message.clone()))?
-                .clone(),
-            FullscreenShader::Asset(handle) => {
+            ShaderSource::Wgsl => {
+                let MaterialKind::Typed {
+                    shader: Some(shader),
+                    ..
+                } = &self.kind
+                else {
+                    return Err(WgpuRenderError::Validation(
+                        "missing registered fullscreen shader".into(),
+                    ));
+                };
+                shader.clone()
+            }
+            ShaderSource::Asset(handle) => {
                 let Some(assets) = world.get_resource::<Assets<PostProcessShaderAsset>>() else {
                     state.clear_shader();
                     return Ok(None);
@@ -378,12 +484,12 @@ impl MaterialPass {
         };
         let key = (shader.content_hash(), format);
         let inputs = shader.scene_inputs();
+        if view.dimension() == ViewDimension::TwoD && inputs.textures.into_iter().any(|used| used) {
+            return Err(WgpuRenderError::InvalidTarget(
+                "2D post-process cannot bind 3D scene textures (depth, normals, velocity)",
+            ));
+        }
         let result = validate_uniform(&source.uniform, &shader, device).and_then(|()| {
-            if view.dimension() != ViewDimension::ThreeD
-                && inputs != PostProcessSceneInputs::default()
-            {
-                return Ok(false);
-            }
             if let Some(rejected) = &state.rejected
                 && rejected.key == key
                 && &rejected.device == device
@@ -423,7 +529,7 @@ impl MaterialPass {
             .map(|active| active.scene_inputs)
             .filter(|inputs| {
                 view.dimension() == ViewDimension::ThreeD
-                    || *inputs == PostProcessSceneInputs::default()
+                    || !inputs.textures.into_iter().any(|used| used)
             }))
     }
 }
@@ -436,22 +542,39 @@ impl PostProcessPass for MaterialPass {
                 .views()
                 .iter()
                 .filter_map(|view| {
-                    if (self.source)(world, view, self.stage).is_some() {
-                        return Some(view.id);
-                    }
-                    // A disabled component can be reenabled while the simulation is paused.
-                    if self.dynamic
-                        && let Some(effect) = world.get::<CustomPostProcess>(view.camera_entity)
-                        && effect.stage == self.stage
-                        && let Some(program) = programs
-                            .get_mut(&self.key(view, FullscreenShader::Asset(effect.shader)))
-                    {
-                        program.last_used = self.frame;
-                    }
-                    None
+                    let active = match self.kind {
+                        MaterialKind::Typed { source, .. } => {
+                            source(world, view.camera_entity).is_some()
+                        }
+                        MaterialKind::Custom => {
+                            let mut active = false;
+                            for (index, effect) in
+                                custom_effects(world, view.camera_entity).enumerate()
+                            {
+                                if effect.stage == self.stage {
+                                    active |= effect.enabled;
+                                    // A disabled effect can be reenabled while the simulation is paused.
+                                    let key =
+                                        self.key(view, ShaderSource::Asset(effect.shader), index);
+                                    if let Some(program) = programs.get_mut(&key) {
+                                        program.last_used = self.frame;
+                                    }
+                                }
+                            }
+                            active
+                        }
+                    };
+                    active.then_some(view.id)
                 })
                 .collect(),
         )
+    }
+
+    fn invocation_count(&self, world: &World, view: Option<&ExtractedView>) -> usize {
+        view.map_or(0, |view| match self.kind {
+            MaterialKind::Typed { .. } => 1,
+            MaterialKind::Custom => custom_effects(world, view.camera_entity).count(),
+        })
     }
 
     fn plan_view_with_gpu(
@@ -460,16 +583,16 @@ impl PostProcessPass for MaterialPass {
         frame: &RenderFramePacket,
         output: PooledTextureDescriptor,
         gpu: &GpuContext,
-        view: Option<&ExtractedView>,
+        invocation: PostProcessInvocation<'_>,
     ) -> Result<Option<Vec<PooledTextureDescriptor>>, WgpuRenderError> {
         self.last_inputs.set(PostProcessSceneInputs::default());
-        let Some(view) = view else {
+        let Some(view) = invocation.view else {
             return Ok(None);
         };
-        let Some(source) = (self.source)(world, view, self.stage) else {
+        let Some(source) = self.source(world, view.camera_entity, invocation.index) else {
             return Ok(None);
         };
-        let key = self.key(view, source.shader);
+        let key = self.key(view, source.shader, invocation.index);
         let mut programs = self.programs.borrow_mut();
         if programs.len() == MAX_MATERIAL_PROGRAMS && !programs.contains_key(&key) {
             // Earlier invocations in this batch still need their planned programs for recording.
@@ -481,15 +604,26 @@ impl PostProcessPass for MaterialPass {
                 .ok_or(WgpuRenderError::Capacity("fullscreen material programs"))?;
             programs.remove(&oldest);
         }
-        let inputs = self.plan_material(
-            world,
-            frame,
-            gpu,
-            view,
-            source,
-            programs.entry(key).or_default(),
-            output.format,
-        )?;
+        let program = programs.entry(key).or_default();
+        let result = self.plan_material(world, frame, gpu, view, source, program, output.format);
+        let target = frame.logical_target();
+        let mut errors = self.errors.borrow_mut();
+        errors.retain(|error| {
+            (error.target, error.view, error.invocation) != (target, view.id, invocation.index)
+        });
+        if let Some(error) = result.as_ref().err().or(program.last_error.as_ref()) {
+            errors.push(PostProcessShaderDiagnostic {
+                target,
+                view: view.id,
+                camera: view.camera_entity,
+                pass: self.id,
+                stage: self.stage,
+                invocation: invocation.index,
+                shader: key.shader.asset(),
+                error: error.clone(),
+            });
+        }
+        let inputs = result?;
         self.last_inputs.set(inputs.unwrap_or_default());
         Ok(inputs.map(|_| Vec::new()))
     }
@@ -498,7 +632,18 @@ impl PostProcessPass for MaterialPass {
         scene::labels(self.last_inputs.get())
     }
 
+    fn view_demands(&self) -> &'static [&'static str] {
+        if self.last_inputs.get().textures
+            [crate::shader::PostProcessSceneTexture::Velocity as usize]
+        {
+            &[MOTION_VECTORS_DEMAND]
+        } else {
+            &[]
+        }
+    }
+
     fn begin_planning(&mut self) {
+        self.errors.get_mut().clear();
         self.frame = self.frame.saturating_add(1);
         let programs = self.programs.get_mut();
         programs.retain(|_, program| {
@@ -513,16 +658,22 @@ impl PostProcessPass for MaterialPass {
             .retain(|key, _| programs.contains_key(key));
     }
 
-    fn prepare_view(&mut self, world: &World, _: &RenderFramePacket, view: Option<&ExtractedView>) {
+    fn prepare_view(
+        &mut self,
+        world: &World,
+        _: &RenderFramePacket,
+        invocation: PostProcessInvocation<'_>,
+    ) {
         self.prepared = None;
         self.bytes.clear();
-        let Some(view) = view else {
+        let Some(view) = invocation.view else {
             return;
         };
-        let Some(source) = (self.source)(world, view, self.stage) else {
+        let camera = view.camera_entity;
+        let Some(source) = self.source(world, camera, invocation.index) else {
             return;
         };
-        let key = self.key(view, source.shader);
+        let key = self.key(view, source.shader, invocation.index);
         let Some(active) = self
             .programs
             .get_mut()
@@ -532,11 +683,19 @@ impl PostProcessPass for MaterialPass {
             return;
         };
         if source.uniform.matches(active.parameter_layout.as_ref()) {
-            (self.encode)(world, view, &mut self.bytes);
-            if self.dynamic {
-                let saved = self.last_uniform.entry(key).or_default();
-                saved.clear();
-                saved.extend_from_slice(&self.bytes);
+            match self.kind {
+                MaterialKind::Typed { encode, .. } => encode(world, camera, &mut self.bytes),
+                MaterialKind::Custom => {
+                    if let Some(parameters) = custom_effects(world, camera)
+                        .nth(invocation.index)
+                        .and_then(|effect| effect.parameters.as_ref())
+                    {
+                        self.bytes.extend_from_slice(&parameters.bytes);
+                    }
+                    let saved = self.last_uniform.entry(key).or_default();
+                    saved.clear();
+                    saved.extend_from_slice(&self.bytes);
+                }
             }
         } else if let Some(saved) = self.last_uniform.get(&key) {
             self.bytes.extend_from_slice(saved);
@@ -560,9 +719,7 @@ impl PostProcessPass for MaterialPass {
         let (Some(gpu), Some(active)) = (&mut state.gpu, &state.active) else {
             return Ok(());
         };
-        let Some(scene) = scene::bindings(active.scene_inputs, context, pass)? else {
-            return Ok(());
-        };
+        let scene = scene::bindings(active.scene_inputs, context, pass)?;
         let expected_size = active
             .parameter_layout
             .as_ref()
@@ -591,6 +748,7 @@ impl PostProcessPass for MaterialPass {
 
     fn clear_caches(&mut self) {
         self.programs.get_mut().clear();
+        self.errors.get_mut().clear();
         self.last_uniform.clear();
         self.prepared = None;
     }
@@ -608,12 +766,7 @@ fn validate_uniform(
     let inputs = shader.scene_inputs();
     scene::validate(inputs, device)?;
     let expected = shader.parameter_layout();
-    if !uniform.matches(expected) {
-        return Err(WgpuRenderError::Validation(format!(
-            "fullscreen material binding 2 expects {expected:?}, received {} bytes and {:?}",
-            uniform.size, uniform.layout,
-        )));
-    }
+    uniform.validate(shader)?;
     let limits = device.limits();
     if let Some(layout) = expected
         && (u64::from(layout.byte_size()) > limits.max_uniform_buffer_binding_size
@@ -635,7 +788,6 @@ struct ActiveEffect {
 #[derive(Default)]
 struct CustomState {
     revision: Option<AssetSlotRevision>,
-    static_shader: Option<Result<PostProcessShaderAsset, String>>,
     last_used: u64,
     gpu: Option<CustomGpu>,
     pending: Option<CustomGpu>,

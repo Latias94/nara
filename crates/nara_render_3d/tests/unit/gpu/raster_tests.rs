@@ -414,7 +414,6 @@ fn split_screen_x4_clear_viewport_preserves_quadrants_and_supplies_feature_snaps
 
         fn prepare(
             &mut self,
-            _frame: &crate::ViewFrameContext3d,
             _gpu: &mut RenderFeature3dPrepare<'_, '_>,
             board: &mut crate::ViewBlackboard<'_, '_>,
         ) -> Result<(), WgpuRenderError> {
@@ -432,7 +431,6 @@ fn split_screen_x4_clear_viewport_preserves_quadrants_and_supplies_feature_snaps
 
         fn draw(
             &mut self,
-            _frame: &crate::ViewFrameContext3d,
             _pass: &mut wgpu::RenderPass<'_>,
             _board: &mut crate::ViewBlackboard<'_, '_>,
         ) -> Result<(), WgpuRenderError> {
@@ -631,7 +629,6 @@ fn fs_main() -> @location(0) vec4f {
 
         fn prepare(
             &mut self,
-            _frame: &crate::ViewFrameContext3d,
             gpu: &mut RenderFeature3dPrepare<'_, '_>,
             board: &mut crate::ViewBlackboard<'_, '_>,
         ) -> Result<(), WgpuRenderError> {
@@ -763,7 +760,6 @@ fn fs_main() -> @location(0) vec4f {
 
         fn draw(
             &mut self,
-            _frame: &crate::ViewFrameContext3d,
             pass: &mut wgpu::RenderPass<'_>,
             _board: &mut crate::ViewBlackboard<'_, '_>,
         ) -> Result<(), WgpuRenderError> {

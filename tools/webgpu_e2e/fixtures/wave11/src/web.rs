@@ -4,13 +4,10 @@ use nara::{
     asset::web::{wasm_bindgen, wasm_bindgen_futures},
     ecs::{Local, Single, With},
     prelude::*,
-    render_core::{RenderFrameTarget, ViewDimension, image::ImagePreparePlugin},
-    render_wgpu::{
-        GpuDeviceRequirements, RenderPassRegistry, RenderReport, WgpuRenderError,
-        wgpu,
-    },
+    render_core::{RenderFrameTarget, ViewPipelineId, image::ImagePreparePlugin},
+    render_wgpu::{GpuDeviceRequirements, RenderReport, WgpuRenderError, wgpu},
     render2d::sprite_render::SpriteRenderPlugin,
-    render3d::{Gpu3dPass, ViewJitters3d},
+    render3d::ViewJitters3d,
 };
 
 use super::{canvas, gallery::Gallery, panel::Hinge};
@@ -78,12 +75,7 @@ pub async fn nara_segmented_start() -> Result<(), wasm_bindgen::JsValue> {
         crate::gallery::populate(world)?;
         crate::panel::populate(world)?;
         let jitters = world.resource::<ViewJitters3d>().clone();
-        world
-            .non_send_mut::<RenderPassRegistry>()
-            .view_pass_mut::<Gpu3dPass>(nara::render_core::ViewPipelineId::RENDER_3D)
-            .ok_or("missing 3D renderer")?
-            .register_feature(ViewWitness { jitters },
-            );
+        app.add_render_feature_3d(ViewPipelineId::RENDER_3D, ViewWitness { jitters })?;
         app.add_systems(Update, animate)?;
         canvas::start(
             app,
@@ -167,13 +159,14 @@ impl RenderFeature3d for ViewWitness {
     fn descriptor(&self) -> nara::render3d::FeatureDescriptor {
         nara::render3d::FeatureDescriptor {
             flags: nara::render3d::FeatureFlags::SHADOW_CASCADES,
-            ..nara::render3d::FeatureDescriptor::new(nara::render3d::RenderFeature3dStage::AfterTransparent)
+            ..nara::render3d::FeatureDescriptor::new(
+                nara::render3d::RenderFeature3dStage::AfterTransparent,
+            )
         }
     }
 
     fn draw(
         &mut self,
-        _frame: &nara::render3d::ViewFrameContext3d,
         _: &mut wgpu::RenderPass<'_>,
         board: &mut nara::render3d::ViewBlackboard<'_, '_>,
     ) -> Result<(), WgpuRenderError> {

@@ -181,8 +181,11 @@ mod native {
 
     fn nested_timing(features: wgpu::Features) {
         let mut renderer = Renderer::new(gpu(features));
-        renderer.set_gpu_scope_profiling(true);
-        let world = World::new();
+        let mut world = World::new();
+        world.insert_resource(GpuProfilerConfig {
+            scope_profiling: true,
+            ..Default::default()
+        });
         let source = RenderFrameSourceGeneration::try_acquire().unwrap();
         let rejected = image();
         let accepted = image();
@@ -357,22 +360,23 @@ mod native {
             cache: None,
         });
         let mut renderer = Renderer::new(context);
+        let mut config = GpuProfilerConfig::default();
         let one = NonZeroU32::MIN;
         let count = NonZeroU32::new(GPU_COUNTER_COUNT as u32 - 1).unwrap();
-        let invocations = renderer.reserve_gpu_counters("invocations", one).unwrap();
-        let sums = renderer.reserve_gpu_counters("sums", count).unwrap();
+        let invocations = config.reserve_gpu_counters("invocations", one).unwrap();
+        let sums = config.reserve_gpu_counters("sums", count).unwrap();
         assert_eq!(invocations.indices(), 0..1);
         assert_eq!(sums.indices(), 1..GPU_COUNTER_COUNT as u32);
         assert_eq!(
-            renderer.reserve_gpu_counters("invocations", one).unwrap(),
+            config.reserve_gpu_counters("invocations", one).unwrap(),
             invocations
         );
         assert!(matches!(
-            renderer.reserve_gpu_counters("invocations", count),
+            config.reserve_gpu_counters("invocations", count),
             Err(GpuCounterReservationError::SizeMismatch { existing: 1, .. })
         ));
         assert!(matches!(
-            renderer.reserve_gpu_counters("another", one),
+            config.reserve_gpu_counters("another", one),
             Err(GpuCounterReservationError::Capacity { remaining: 0, .. })
         ));
         renderer
@@ -385,7 +389,8 @@ mod native {
                 },
             )
             .unwrap();
-        let world = World::new();
+        let mut world = World::new();
+        world.insert_resource(config);
         let source = RenderFrameSourceGeneration::try_acquire().unwrap();
         let image = image();
         let views = ExtractedViews::default();
@@ -410,6 +415,11 @@ mod native {
             assert_eq!(values[0], frame as u32);
             assert_eq!(values[values.len() - 1], (frame * (frame - 1) / 2) as u32);
             assert!(values[1..values.len() - 1].iter().all(|&value| value == 0));
+            renderer.publish_telemetry(&mut world);
+            let telemetry = world.resource::<crate::gpu::GpuTelemetry>();
+            let sample = telemetry.counters.as_ref().unwrap();
+            assert_eq!(sample.ticket, ticket);
+            assert_eq!(sample.read(invocations), &[frame as u32]);
             tickets.push(ticket);
         }
         let (expired, retained) = tickets.split_at(tickets.len() - SLOT_COUNT);

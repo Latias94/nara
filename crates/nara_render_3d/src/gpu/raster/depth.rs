@@ -74,7 +74,7 @@ impl DeviceData {
                     index,
                     FeatureHook::DepthPrepare,
                 );
-                feature.prepare_depth_prepass(view.frame, &mut gpu, &mut board)?;
+                feature.prepare_depth_prepass(&mut gpu, &mut board)?;
             }
         }
         let load = if clear.is_some() || recovery {
@@ -142,7 +142,7 @@ impl DeviceData {
                     index,
                     FeatureHook::DepthDraw,
                 );
-                feature.depth_prepass(view.frame, &mut pass, &mut board)?;
+                feature.depth_prepass(&mut pass, &mut board)?;
             }
         }
         drop(pass);

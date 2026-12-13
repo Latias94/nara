@@ -62,6 +62,7 @@ pub fn spawn(
 ) -> Result<Gallery, Box<dyn Error>> {
     // Render3dPlugin provides SsrPass. Only the main camera needs reflectance attachments.
     world.entity_mut(camera).insert(SsrSettings {
+        enabled: true,
         max_steps: 80,
         thickness: 0.16,
         max_distance: 16.0,

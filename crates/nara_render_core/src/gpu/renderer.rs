@@ -23,9 +23,9 @@ use super::timing::{
     TimestampRecording,
 };
 use super::{
-    GpuContext, GpuFrameResources, GpuSubmission, PooledTextureDescriptor, RenderPassContext,
-    RenderPassRegistry, RenderTargetView, TextureCache, TextureCacheStats, WgpuImageOutput,
-    WgpuNativeWorkStats, WgpuRenderError,
+    GpuContext, GpuFrameResources, GpuSubmission, GpuTelemetry, PooledTextureDescriptor,
+    RenderPassContext, RenderPassRegistry, RenderShaderErrors, RenderTargetView, TextureCache,
+    TextureCacheStats, WgpuImageOutput, WgpuNativeWorkStats, WgpuRenderError,
     canvas::CanvasPipelines,
     frame_graph::{FrameDeclaration, FrameNode, FramePlan, GraphBindings},
     post_process::{CameraPostProcess, SceneComposite},
@@ -243,8 +243,6 @@ pub struct Renderer {
     #[cfg(feature = "gpu-timestamps")]
     timing: Option<super::GpuTimestampProfiler>,
     #[cfg(feature = "gpu-timestamps")]
-    profile_gpu_scopes: bool,
-    #[cfg(feature = "gpu-timestamps")]
     counters: Option<GpuCounterPool>,
     error_cursor: u64,
     resources: GpuFrameResources,
@@ -264,8 +262,6 @@ impl Renderer {
         Self {
             #[cfg(feature = "gpu-timestamps")]
             timing: super::GpuTimestampProfiler::new(&context),
-            #[cfg(feature = "gpu-timestamps")]
-            profile_gpu_scopes: false,
             #[cfg(feature = "gpu-timestamps")]
             counters: None,
             context,
@@ -358,41 +354,26 @@ impl Renderer {
         self.timing.as_ref()?.latest_passes()
     }
 
-    /// Requests nested scopes independently of the world's render diagnostics resource.
-    #[cfg(feature = "gpu-timestamps")]
-    pub fn set_gpu_scope_profiling(&mut self, enabled: bool) {
-        self.profile_gpu_scopes = enabled;
-    }
-
     /// The full scope tree of the latest completed sample, when requested.
     #[cfg(feature = "gpu-timestamps")]
     pub fn latest_gpu_scope_timings(&self) -> Option<&GpuScopeTimings> {
         Some(self.latest_gpu_pass_timings()?.scopes())
     }
 
-    /// Preallocates the counter banks for this renderer's epoch. Repeated calls reuse them.
-    #[cfg(feature = "gpu-timestamps")]
-    pub fn enable_gpu_counters(&mut self) -> Result<(), WgpuRenderError> {
-        if self.counters.is_none() {
-            self.counters = Some(GpuCounterPool::new(&self.context)?);
-        }
-        Ok(())
-    }
-
-    /// Reserves named, non-overlapping `u32` indices for this device epoch. Repeat a name
-    /// with the same size to retrieve its range. These indices address both the shader buffer
-    /// and the completed sample returned by [`Self::gpu_counters_for_submission`].
-    #[cfg(feature = "gpu-timestamps")]
-    pub fn reserve_gpu_counters(
-        &mut self,
-        name: &'static str,
-        count: std::num::NonZeroU32,
-    ) -> Result<super::GpuCounterRange, super::GpuCounterReservationError> {
-        self.enable_gpu_counters()?;
-        self.counters
-            .as_mut()
-            .expect("counter banks enabled")
-            .reserve(name, count)
+    /// Publishes the same ECS snapshot for window and offscreen hosts. A manual host can
+    /// call this after a submission attempt and after servicing GPU completion callbacks.
+    pub fn publish_telemetry(&self, world: &mut World) {
+        world.init_resource::<GpuTelemetry>();
+        world.resource_scope(|world, mut telemetry: nara_ecs::Mut<GpuTelemetry>| {
+            #[cfg(feature = "gpu-timestamps")]
+            {
+                telemetry.frame_timing = self.latest_gpu_timing();
+                telemetry.pass_timings = self.latest_gpu_pass_timings().cloned();
+                telemetry.counters = self.counters.as_ref().and_then(GpuCounterPool::latest);
+            }
+            let mut errors = world.get_resource_or_init::<RenderShaderErrors>();
+            self.passes.collect_telemetry(&mut telemetry, &mut errors);
+        });
     }
 
     /// Returns a completed counter sample after polling. The slot retains its values until
@@ -813,11 +794,15 @@ impl Renderer {
                         view.map(|index| frame.camera_post_process(index)),
                     )?;
                 }
-                FrameNode::Effect { index, view } => {
+                FrameNode::Effect {
+                    index,
+                    invocation,
+                    view,
+                } => {
                     context
                         .set_effect_target(pass.write(0)?.target, view.map(|index| views[index]));
                     self.passes
-                        .record_post_process(index, world, context, pass)?;
+                        .record_post_process(index, invocation, world, context, pass)?;
                 }
                 FrameNode::BlitScene => {
                     context.set_node(pass.write(0)?.target, None, None, None);
@@ -851,6 +836,14 @@ impl Renderer {
         selected_images: Option<&HashSet<Handle<RenderImage2d>>>,
     ) -> Result<RenderFrameOutput, WgpuRenderError> {
         self.check_errors()?;
+        #[cfg(feature = "gpu-timestamps")]
+        if self.counters.is_none()
+            && world
+                .get_resource::<super::GpuProfilerConfig>()
+                .is_some_and(super::GpuProfilerConfig::uses_counters)
+        {
+            self.counters = Some(GpuCounterPool::new(&self.context)?);
+        }
         let submission_id = next_presentation_id()?;
         let context = self.context.clone();
         let owner = context.owner()?;
@@ -973,29 +966,29 @@ impl Renderer {
                     label: Some("nara_frame"),
                 });
         #[cfg(feature = "gpu-timestamps")]
-        let profile_scopes = self.profile_gpu_scopes || {
-            #[cfg(feature = "render-diagnostics")]
-            {
-                world
-                    .get_resource::<super::RenderDiagnostics>()
-                    .is_some_and(super::RenderDiagnostics::is_enabled)
-            }
-            #[cfg(not(feature = "render-diagnostics"))]
-            {
-                false
-            }
-        };
+        let profiling = world.get_resource::<super::GpuProfilerConfig>();
         #[cfg(feature = "gpu-timestamps")]
         let mut timing = jobs.first().and_then(|(frame, _)| {
+            let pass_profiling = profiling.is_some_and(|config| config.pass_profiling);
+            #[cfg(feature = "render-diagnostics")]
+            let pass_profiling = pass_profiling
+                || world
+                    .get_resource::<super::RenderDiagnostics>()
+                    .is_some_and(super::RenderDiagnostics::is_enabled);
             self.timing
                 .as_ref()?
-                .begin_recording(&mut encoder, profile_scopes)
+                .begin_recording(
+                    &mut encoder,
+                    pass_profiling,
+                    profiling.is_some_and(|config| config.scope_profiling),
+                )
                 .map(|recording| (recording, frame.packet()))
         });
         #[cfg(feature = "gpu-timestamps")]
         let mut counters = self
             .counters
             .as_mut()
+            .filter(|_| profiling.is_some_and(super::GpuProfilerConfig::uses_counters))
             .and_then(|pool| pool.begin(context.epoch()));
         self.resources
             .set_asset_source(world.get_resource::<RuntimeAssetSource>());

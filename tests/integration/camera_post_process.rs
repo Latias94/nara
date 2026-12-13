@@ -31,6 +31,7 @@ fn desktop_default_plugins_render_camera_components_without_pass_setup() {
                 .with_clear_color(Color::WHITE),
             BloomSettings::default(),
             ScreenFadeSettings {
+                enabled: true,
                 color: Color::rgb(1.0, 0.0, 0.0),
                 alpha: 1.0,
             },
@@ -54,6 +55,7 @@ fn desktop_default_plugins_render_camera_components_without_pass_setup() {
             Camera3d::default().with_target(RenderTarget::Image(primary.image())),
             BloomSettings::default(),
             ScreenFadeSettings {
+                enabled: true,
                 color: Color::rgb(0.0, 1.0, 0.0),
                 alpha: 1.0,
             },

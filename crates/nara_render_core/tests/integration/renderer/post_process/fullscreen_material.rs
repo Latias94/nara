@@ -11,11 +11,8 @@ struct Tint([f32; 4]);
 
 impl FullscreenMaterial for Tint {
     const STAGE: PostProcessStage = PostProcessStage::AfterToneMapping;
-    type Uniform = [f32; 4];
-
-    fn shader(&self) -> FullscreenShader {
-        FullscreenShader::Wgsl(
-            r"
+    const SHADER: FullscreenShader = FullscreenShader::Wgsl(
+        r"
             @group(0) @binding(0) var source: texture_2d<f32>;
             @group(0) @binding(1) var linear_sampler: sampler;
             struct Tint { color: vec4f };
@@ -24,8 +21,8 @@ impl FullscreenMaterial for Tint {
                 return textureLoad(source, vec2i(pixel.xy), 0) * tint.color;
             }
         ",
-        )
-    }
+    );
+    type Uniform = [f32; 4];
 
     fn uniform(&self) -> Self::Uniform {
         self.0
@@ -168,25 +165,40 @@ fn typed_material_binds_its_uniform_range_in_an_oversized_pool_buffer() {
 }
 
 #[test]
-#[ignore = "requires a native Vulkan adapter"]
-fn invalid_shader_errors_in_both_camera_orders_with_missing_scene_inputs() {
+fn wrong_uniform_abi_is_rejected_at_registration() {
     #[derive(Component)]
-    struct CameraMaterial(&'static str);
+    struct WrongUniform;
 
-    impl FullscreenMaterial for CameraMaterial {
+    impl FullscreenMaterial for WrongUniform {
         const STAGE: PostProcessStage = PostProcessStage::AfterView;
+        const SHADER: FullscreenShader = Tint::SHADER;
         type Uniform = ();
 
-        fn shader(&self) -> FullscreenShader {
-            FullscreenShader::Wgsl(self.0)
-        }
         fn uniform(&self) -> Self::Uniform {}
     }
 
+    let mut registry = RenderPassRegistry::default();
+    assert!(matches!(
+        registry.register_fullscreen_material::<WrongUniform>(),
+        Err(WgpuRenderError::Validation(message)) if message.contains("binding 2")
+    ));
+}
+
+#[test]
+#[ignore = "requires a native Vulkan adapter"]
+fn two_dimensional_camera_reports_an_unsupported_scene_texture() {
+    use nara_asset::{Assets, allocate_anonymous_handle};
+    use nara_render_core::gpu::{CustomPostProcess, RenderShaderErrors};
+    use nara_render_core::shader::PostProcessShaderAsset;
+
     let mut world = World::new();
-    let wants_depth = world
-        .spawn(CameraMaterial(
-            r"
+    let shader = allocate_anonymous_handle().unwrap();
+    world
+        .get_resource_or_init::<Assets<PostProcessShaderAsset>>()
+        .insert(
+            shader,
+            PostProcessShaderAsset::from_wgsl(
+                r"
         @group(0) @binding(0) var source: texture_2d<f32>;
         @group(0) @binding(1) var linear_sampler: sampler;
         @group(0) @binding(3) var depth: texture_depth_2d;
@@ -195,42 +207,39 @@ fn invalid_shader_errors_in_both_camera_orders_with_missing_scene_inputs() {
             return textureLoad(source, pixel, 0) * textureLoad(depth, pixel, 0);
         }
     ",
-        ))
-        .id();
-    let invalid = world
-        .spawn(CameraMaterial("invalid fullscreen shader"))
-        .id();
-    let mut renderer = vulkan_renderer();
-    renderer
-        .passes_mut()
-        .register_fullscreen_material::<CameraMaterial>()
-        .unwrap();
-    let extent = Extent2d::new(16, 8).unwrap();
-    let image = RenderImagePacket::new(RenderImage2d::allocate_handle().unwrap(), extent).unwrap();
-    let source = RenderFrameSourceGeneration::try_acquire().unwrap();
-    for (index, cameras) in [[wants_depth, invalid], [invalid, wants_depth]]
-        .into_iter()
-        .enumerate()
-    {
-        let mut views = ExtractedViews::default();
-        for (order, camera) in cameras.into_iter().enumerate() {
-            views.push(ExtractedView::from_camera(
-                RenderViewId::try_acquire().unwrap(),
-                camera,
-                RenderTarget::Image(image.image()),
-                ViewportRect::new(order as u32 * 8, 0, 8, 8).unwrap(),
-                nara_render_core::ViewMapping3d::new(nara_core::Mat4::IDENTITY).unwrap(),
-                order as i32,
-                Some(Color::WHITE),
-            ));
-        }
-        let packet =
-            nara_render_core::build_image_render_frame_packet(source, index as u64, &views, image)
-                .unwrap()
-                .unwrap();
-        let result = renderer.render_to_image(&world, &RenderInput::capture(&world, packet));
-        assert!(
-            matches!(result, Err(WgpuRenderError::Validation(message)) if message.contains("invalid fullscreen shader"))
+            )
+            .unwrap(),
         );
-    }
+    let stage = PostProcessStage::AfterView;
+    let camera = world.spawn(CustomPostProcess::new(shader, stage)).id();
+    let mut renderer = vulkan_renderer();
+    let extent = Extent2d::new(8, 8).unwrap();
+    let image = RenderImagePacket::new(RenderImage2d::allocate_handle().unwrap(), extent).unwrap();
+    let packet = window_camera_packet(extent, None, Color::WHITE, camera)
+        .with_image_target(image)
+        .unwrap();
+    let view = packet.views()[0].id;
+    let result = renderer.render_to_image(&world, &RenderInput::capture(&world, packet.clone()));
+    assert!(
+        matches!(result, Err(WgpuRenderError::InvalidTarget(message)) if message.contains("2D post-process"))
+    );
+    renderer.publish_telemetry(&mut world);
+    assert!(
+        world
+            .resource::<RenderShaderErrors>()
+            .custom_post_process_error(view, stage, shader)
+            .is_some()
+    );
+
+    world.get_mut::<CustomPostProcess>(camera).unwrap().enabled = false;
+    renderer
+        .render_to_image(&world, &RenderInput::capture(&world, packet))
+        .unwrap();
+    renderer.publish_telemetry(&mut world);
+    assert!(
+        world
+            .resource::<RenderShaderErrors>()
+            .custom_post_process_errors
+            .is_empty()
+    );
 }

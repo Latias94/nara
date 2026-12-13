@@ -1,5 +1,5 @@
 use nara_render_core::gpu::{
-    BloomSettings, PostProcessSettings, RenderViewPass, ScreenFadeSettings, VignetteSettings,
+    BloomSettings, RenderViewPass, ScreenFadeSettings, SharpenSettings, VignetteSettings,
     premultiplied_clear_color,
 };
 
@@ -25,7 +25,7 @@ fn post_process_presets_select_tone_mapping_and_default_effects() {
         assert_eq!(hdr.tone_mapping, tone_mapping);
     }
     assert_eq!(BloomSettings::default().mode, BloomMode::MipChain);
-    assert_eq!(PostProcessSettings::default().sharpen_strength, 0.0);
+    assert_eq!(SharpenSettings::default().sharpen_strength, 0.0);
 }
 
 fn vulkan_renderer() -> Renderer {
@@ -197,6 +197,8 @@ fn post_process_pixels_and_steady_state_allocations() {
     let packet = window_camera_packet(extent, None, Color::rgba(0.125, 0.125, 0.125, 0.5), camera);
     let absent = RenderInput::capture(&world, packet.clone());
     let bloom = BloomSettings {
+        enabled: true,
+        soft_knee: 0.0,
         mode: BloomMode::Classic,
         threshold: 1.0,
         intensity: 4.0,
@@ -212,6 +214,7 @@ fn post_process_pixels_and_steady_state_allocations() {
             ..Default::default()
         },
         ScreenFadeSettings {
+            enabled: true,
             color: Color::WHITE,
             alpha: 0.0,
         },
@@ -316,6 +319,8 @@ fn mip_bloom_spreads_light_and_reuses_its_single_scratch_texture() {
     let without_bloom = RenderInput::capture(&world, packet.clone());
     let [local, wide] = [0.0, 16.0].map(|radius| {
         world.entity_mut(camera).insert(BloomSettings {
+            enabled: true,
+            soft_knee: 0.0,
             mode: BloomMode::MipChain,
             threshold: 1.0,
             intensity: 1.0,
@@ -508,6 +513,7 @@ fn post_process_preserves_canvas_and_leased_image_targets() {
                 ..Default::default()
             },
             ScreenFadeSettings {
+                enabled: true,
                 color: Color::rgba(0.0, 1.0, 0.0, 0.5),
                 alpha: 0.5,
             },

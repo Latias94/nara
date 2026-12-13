@@ -9,8 +9,8 @@ use crate::{
 };
 
 use super::{
-    GpuContext, PooledTextureDescriptor, PostProcessStage, RenderInput, RenderPassRegistry,
-    RenderTargetView, TextureLease, WgpuImageOutput, WgpuRenderError,
+    GpuContext, PooledTextureDescriptor, PostProcessInvocation, PostProcessStage, RenderInput,
+    RenderPassRegistry, RenderTargetView, TextureLease, WgpuImageOutput, WgpuRenderError,
     post_process::{
         COLOR_GRADING_PASS, CameraPostProcess, FXAA_PASS, PostProcessStep, SceneComposite,
         VELOCITY_LABEL,
@@ -39,6 +39,7 @@ pub(super) enum FrameNode {
     },
     Effect {
         index: usize,
+        invocation: usize,
         view: Option<usize>,
     },
     BlitScene,
@@ -520,6 +521,7 @@ fn declare_one_view(
 
 struct PlannedEffect {
     index: usize,
+    invocation: usize,
     id: PassId,
     stage: PostProcessStage,
     output: PooledTextureDescriptor,
@@ -529,6 +531,7 @@ struct PlannedEffect {
 
 pub(super) struct EffectCandidate {
     index: usize,
+    invocation: usize,
     id: PassId,
     stage: PostProcessStage,
     output: PooledTextureDescriptor,
@@ -558,6 +561,7 @@ impl EffectCandidate {
         };
         Ok(Some(PlannedEffect {
             index: self.index,
+            invocation: self.invocation,
             id: self.id,
             stage: self.stage,
             output: self.output,
@@ -618,30 +622,37 @@ pub(super) fn plan_effects(
             {
                 continue;
             }
-            let scratch = pass
-                .plan_view_with_gpu(
-                    world,
-                    packet,
-                    output,
-                    gpu,
-                    view.map(|index| &packet.views()[index]),
-                )
-                .transpose();
-            if let Some(scratch) = scratch {
-                effects.push(EffectCandidate {
-                    index,
-                    id,
-                    stage,
-                    output,
-                    view,
-                    labels: pass.required_view_transients().to_vec(),
-                    view_demands: if scratch.is_ok() {
-                        pass.view_demands()
-                    } else {
-                        &[]
-                    },
-                    scratch,
-                });
+            let extracted = view.map(|index| &packet.views()[index]);
+            for invocation in 0..pass.invocation_count(world, extracted) {
+                let scratch = pass
+                    .plan_view_with_gpu(
+                        world,
+                        packet,
+                        output,
+                        gpu,
+                        PostProcessInvocation {
+                            view: extracted,
+                            index: invocation,
+                        },
+                    )
+                    .transpose();
+                if let Some(scratch) = scratch {
+                    effects.push(EffectCandidate {
+                        index,
+                        invocation,
+                        id,
+                        stage,
+                        output,
+                        view,
+                        labels: pass.required_view_transients().to_vec(),
+                        view_demands: if scratch.is_ok() {
+                            pass.view_demands()
+                        } else {
+                            &[]
+                        },
+                        scratch,
+                    });
+                }
             }
         }
     }
@@ -815,6 +826,7 @@ fn append_effect(
         effect.id,
         FrameNode::Effect {
             index: effect.index,
+            invocation: effect.invocation,
             view,
         },
         &reads,

@@ -159,7 +159,6 @@ fn prepare_extracts_ecs_state_for_both_feature_stages() {
 
         fn draw(
             &mut self,
-            _frame: &crate::ViewFrameContext3d,
             _pass: &mut wgpu::RenderPass<'_>,
             _board: &mut crate::ViewBlackboard<'_, '_>,
         ) -> Result<(), WgpuRenderError> {

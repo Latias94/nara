@@ -23,6 +23,7 @@ struct Settings {
     velocity_offset: vec2f,
     final_output: u32,
     finish_camera: u32,
+    bloom_soft_knee: f32,
 };
 
 @group(0) @binding(0) var source: texture_2d<f32>;
@@ -47,7 +48,11 @@ fn highlight(pixel: vec2i) -> vec3f {
     let raster = pixel + vec2i(settings.view_rect.xy);
     let rgb = sanitize_post_color(textureLoad(source, view_pixel(raster), 0), 0.0).rgb;
     let peak = max(rgb.r, max(rgb.g, rgb.b));
-    return rgb * (max(peak - settings.bloom_threshold, 0.0) / max(peak, 0.00001));
+    let excess = peak - settings.bloom_threshold;
+    let knee = settings.bloom_soft_knee;
+    let transition = clamp(excess + knee, 0.0, 2.0 * knee);
+    let soft = transition * transition / max(4.0 * knee, 0.00001);
+    return rgb * (max(excess, soft) / max(peak, 0.00001));
 }
 
 @fragment

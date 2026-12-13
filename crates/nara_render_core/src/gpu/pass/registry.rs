@@ -283,6 +283,7 @@ impl RenderPassRegistry {
     pub(in crate::gpu) fn record_post_process(
         &mut self,
         index: usize,
+        invocation: usize,
         world: &World,
         context: &mut RenderPassContext<'_>,
         bindings: GraphPass<'_>,
@@ -293,9 +294,14 @@ impl RenderPassRegistry {
             .ok_or(WgpuRenderError::InvalidTarget(
                 "unregistered post-process pass in the frame plan",
             ))?;
-        entry
-            .pass
-            .prepare_view(world, context.frame, context.active_view());
+        entry.pass.prepare_view(
+            world,
+            context.frame,
+            crate::gpu::PostProcessInvocation {
+                view: context.active_view(),
+                index: invocation,
+            },
+        );
         entry.pass.record(context, bindings)
     }
 
@@ -365,6 +371,20 @@ impl RenderPassRegistry {
                 pass.prepare(world, frame);
             }
         }
+    }
+
+    pub(in crate::gpu) fn collect_telemetry(
+        &self,
+        telemetry: &mut crate::gpu::GpuTelemetry,
+        errors: &mut crate::gpu::RenderShaderErrors,
+    ) {
+        telemetry.gpu_driven_stats.clear();
+        errors.material_pipeline_errors.clear();
+        errors.custom_post_process_errors.clear();
+        for pass in self.views.values() {
+            pass.collect_telemetry(telemetry, errors);
+        }
+        self.collect_post_process_errors(&mut errors.custom_post_process_errors);
     }
 
     pub(in crate::gpu) fn extract_views(

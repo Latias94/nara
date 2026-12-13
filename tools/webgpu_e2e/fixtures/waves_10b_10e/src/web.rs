@@ -5,15 +5,14 @@ use nara::{
     },
     ecs::{Local, Single, With, Without},
     prelude::*,
-    render_core::{RenderFramePacket, shader::PostProcessShaderAsset},
+    render_core::{RenderFramePacket, ViewPipelineId, shader::PostProcessShaderAsset},
     render_data::gpu_particles3d::GpuParticleSpawnClock,
-    render_wgpu::{
-        CustomPostProcess, PostProcessStage, RenderPassRegistry, WgpuRenderError, wgpu,
-    },
+    render_wgpu::{CustomPostProcess, PostProcessStage, WgpuRenderError, wgpu},
     render3d::{
-        Gpu3dPass, RenderFeature3d,
+        FeatureDescriptor, FeatureHook, FeatureTextureRead, ProjectedLightMask, RenderFeature3d,
+        RenderFeature3dStage, ViewBlackboard, WindField3d,
     },
-    world3d::Terrain3d,
+    world3d::{CLOUD_LIGHT_MASK, Terrain3d},
 };
 
 pub(super) const CAMERA_CUT_FRAME: u32 = 30;
@@ -70,11 +69,10 @@ pub async fn nara_segmented_start() -> Result<(), wasm_bindgen::JsValue> {
             world,
             PostProcessShaderAsset::from_wgsl(include_str!("amber.wgsl"))?,
         )?;
-        world.entity_mut(left).insert(CustomPostProcess::new(shader, PostProcessStage::AfterBloom));
-        world.non_send_mut::<RenderPassRegistry>()
-            .view_pass_mut::<Gpu3dPass>(nara::render_core::ViewPipelineId::RENDER_3D)
-            .ok_or("missing 3D renderer")?
-            .register_feature(HistoryWitness { left, emitter });
+        world
+            .entity_mut(left)
+            .insert(CustomPostProcess::new(shader, PostProcessStage::AfterBloom));
+        app.add_render_feature_3d(ViewPipelineId::RENDER_3D, HistoryWitness { left, emitter })?;
         app.add_systems(Update, animate)?;
         app.add_systems(Update, walk)?;
         crate::canvas::start(
@@ -156,14 +154,18 @@ struct HistoryWitness {
 }
 
 impl RenderFeature3d for HistoryWitness {
-    fn descriptor(&self) -> nara::render3d::FeatureDescriptor {
-        nara::render3d::FeatureDescriptor {
-            shared_reads: &[nara::world3d::CLOUD_LIGHT_MASK],
-            ..nara::render3d::FeatureDescriptor::new(nara::render3d::RenderFeature3dStage::AfterTransparent)
+    fn descriptor(&self) -> FeatureDescriptor {
+        FeatureDescriptor {
+            shared_reads: &[FeatureTextureRead {
+                key: CLOUD_LIGHT_MASK,
+                hook: FeatureHook::Draw,
+                optional: true,
+            }],
+            ..FeatureDescriptor::new(RenderFeature3dStage::AfterTransparent)
         }
     }
 
-    fn extract(&mut self, world: &World, _: &RenderFramePacket) {
+    fn extract(&mut self, world: &World, _: &[&RenderFramePacket]) {
         if let (Some(emitter), Some(clock)) = (
             world.get::<GpuParticleEmitter3d>(self.emitter),
             world.get::<GpuParticleSpawnClock>(self.emitter),
@@ -180,17 +182,15 @@ impl RenderFeature3d for HistoryWitness {
             light_sample(cycle.time_of_day_hours, cycle.evaluate().sun_elevation_rad);
         }
     }
-
-
-
     fn draw(
         &mut self,
-        _frame: &nara::render3d::ViewFrameContext3d,
         _: &mut wgpu::RenderPass<'_>,
-        board: &mut nara::render3d::ViewBlackboard<'_, '_>,
+        board: &mut ViewBlackboard<'_, '_>,
     ) -> Result<(), WgpuRenderError> {
         let view = board.attachments();
-        let wind = board.get::<nara::render3d::WindField3d>().expect("wind field published for the view");
+        let wind = board
+            .get::<WindField3d>()
+            .expect("wind field published for the view");
         let temporal = view.temporal;
         view_sample(
             u32::from(view.view.viewport.physical_x > 0),
@@ -198,7 +198,8 @@ impl RenderFeature3d for HistoryWitness {
             temporal.reset_geometry,
             &view.view_proj.to_cols_array(),
             &temporal.prev_world_to_clip.to_cols_array(),
-            board.texture(nara::world3d::CLOUD_LIGHT_MASK).is_some() && board.get::<nara::render3d::ProjectedLightMask>().copied().is_some(),
+            board.optional_read(CLOUD_LIGHT_MASK)?.is_some()
+                && board.get::<ProjectedLightMask>().is_some(),
             wind.noise_residency.is_live() && wind.params.speed == 11.0,
         );
         Ok(())

@@ -1,5 +1,5 @@
 use super::schedule::texture;
-use nara_render_core::gpu::GpuAllocationId;
+use nara_render_core::gpu::{GpuAllocationId, mesh_asset::MeshKey};
 use std::{collections::HashMap, ops::Range, sync::Arc};
 
 use bytemuck::{Pod, Zeroable};
@@ -16,7 +16,7 @@ use nara_render_core::{
 use crate::{CameraShading3d, MsaaSamples, ViewJitter3d, ViewTemporalContext, WorldWind3d};
 
 use super::{
-    DeviceData, DrawPass, MeshKey, ViewDraws, ViewRecord,
+    DeviceData, DrawPass, ViewDraws, ViewRecord,
     batch::DrawBatch,
     custom_bindings::PreparedResourceKey,
     frame::{Binding, append, append_storage, nonempty},

@@ -4,14 +4,18 @@ use std::sync::Arc;
 use nara_asset::{
     Handle,
     image::{ImageAsset, ImageContentHash, SamplerDescriptor},
+    model::MeshAsset,
 };
 
 use crate::{
     Color, ExtractedView, RenderFramePacket, RenderImage2d, RenderImagePacket, RenderViewId,
     ViewportRect,
     gpu::{
-        GpuContext, GpuEpoch, GraphPass, GraphTexture, RenderTargetView, ViewFrameContext3d,
-        WgpuImageOutput, WgpuNativeWorkStats, WgpuRenderError, premultiplied_clear_color,
+        GpuContext, GpuEpoch, GpuMesh, GpuMeshCache, GpuMeshIndexBuffer, GraphPass, GraphTexture,
+        RenderTargetView, ResidencyBindGroupCache, ViewFrameContext3d, WgpuImageOutput,
+        WgpuNativeWorkStats, WgpuRenderError,
+        mesh_asset::{MeshKey, mesh_upload, pack_vertices, upload_wireframe_indices},
+        premultiplied_clear_color,
     },
 };
 
@@ -102,13 +106,20 @@ impl<'a> RenderPassContext<'a> {
 
     /// Groups the feature's commands and records a nested CPU/GPU interval when sampling.
     /// The closure can return a `Result` and can open further nested scopes.
-    #[cfg(feature = "gpu-timestamps")]
     pub fn record_scope<R>(
         &mut self,
         label: &'static str,
         record: impl FnOnce(&mut Self) -> R,
     ) -> R {
-        timing::record_scope(self, GpuScopeKind::Subpass(label), record)
+        #[cfg(feature = "gpu-timestamps")]
+        {
+            timing::record_scope(self, GpuScopeKind::Subpass(label), record)
+        }
+        #[cfg(not(feature = "gpu-timestamps"))]
+        {
+            let _ = label;
+            record(self)
+        }
     }
 
     pub(in crate::gpu) fn record_profiled<R>(
@@ -129,9 +140,15 @@ impl<'a> RenderPassContext<'a> {
     /// Binds the submission's shared `array<atomic<u32>>` counter bank. The first access
     /// clears it on the encoder. Passes in the submission coordinate their counter indices.
     /// Returns `None` while counters are disabled or all three readbacks are in flight.
-    #[cfg(feature = "gpu-timestamps")]
     pub fn gpu_counter_buffer(&mut self) -> Option<&wgpu::Buffer> {
-        Some(self.counters.as_deref_mut()?.buffer(self.encoder))
+        #[cfg(feature = "gpu-timestamps")]
+        {
+            Some(self.counters.as_deref_mut()?.buffer(self.encoder))
+        }
+        #[cfg(not(feature = "gpu-timestamps"))]
+        {
+            None
+        }
     }
 
     /// Returns an overlay scratch attachment declared by [`RenderPass::scratch_textures`](super::RenderPass::scratch_textures).
@@ -185,6 +202,56 @@ impl<'a> RenderPassContext<'a> {
         self.frame_images.iter().find_map(|(packet, output)| {
             (packet.image() == image && output.0.is_live_on(self.gpu)).then_some(output)
         })
+    }
+
+    /// Shares the stock packed mesh buffers with other passes on this renderer.
+    /// Bind the vertices using [`crate::gpu::mesh_asset::Vertex::LAYOUT`]. The immutable
+    /// source allocation is the cache key, so an edited asset is uploaded separately.
+    pub fn mesh_buffers(&mut self, mesh: &Arc<MeshAsset>) -> Result<GpuMesh, WgpuRenderError> {
+        let key = MeshKey(Arc::clone(mesh));
+        let frame = self.resources.frame;
+        if let Some(buffers) = self
+            .resources
+            .meshes
+            .as_mut()
+            .and_then(|cache| cache.resident(&key, frame))
+        {
+            return Ok(buffers);
+        }
+        let mut vertices = std::mem::take(&mut self.resources.mesh_vertices);
+        pack_vertices(mesh, &mut vertices);
+        let upload = mesh_upload(mesh, &vertices);
+        let mut cache = self
+            .resources
+            .meshes
+            .take()
+            .unwrap_or_else(|| GpuMeshCache::new(self.device, 1024));
+        let result = cache.get_or_upload(self, key, upload, frame);
+        self.resources.meshes = Some(cache);
+        self.resources.mesh_vertices = vertices;
+        result
+    }
+
+    /// Returns line indices sharing a mesh's vertex residency. Call [`Self::mesh_buffers`] first.
+    pub fn mesh_wireframe_indices(
+        &mut self,
+        mesh: &Arc<MeshAsset>,
+    ) -> Result<GpuMeshIndexBuffer, WgpuRenderError> {
+        let key = MeshKey(Arc::clone(mesh));
+        let frame = self.resources.frame;
+        let mut cache = self.resources.meshes.take().ok_or_else(|| {
+            WgpuRenderError::Validation("wireframe requires a resident mesh".into())
+        })?;
+        let result = cache.wireframe_indices(self, &key, frame, |context, gpu| {
+            upload_wireframe_indices(context, mesh, gpu)
+        });
+        self.resources.meshes = Some(cache);
+        result
+    }
+
+    /// Shared groups indexed by the layout and their bound allocation identities.
+    pub fn residency_bind_groups(&mut self) -> &mut ResidencyBindGroupCache {
+        &mut self.resources.residency_bind_groups
     }
 
     pub fn sampled_image(

@@ -484,7 +484,7 @@ fn surface_override(input: SurfaceOverrideInput) -> SurfaceOverrideOutput {
 
 #[test]
 #[ignore = "requires a native WGPU adapter"]
-fn late_velocity_effect_only_runs_for_views_that_publish_motion() {
+fn late_velocity_effect_requests_motion_unless_the_camera_disables_it() {
     use nara_asset::{Assets, allocate_anonymous_handle};
     use nara_render_core::{prelude::CustomPostProcess, shader::PostProcessShaderAsset};
 
@@ -492,14 +492,14 @@ fn late_velocity_effect_only_runs_for_views_that_publish_motion() {
     let image = image_target(32, 16);
     let mut world = scene_world();
     let moving = world
+        .spawn((Camera3d::default(), HdrSettings::linear()))
+        .id();
+    let still = world
         .spawn((
             HdrSettings::linear(),
             Camera3d::default(),
-            nara_render_3d::MotionVectors3d::default(),
+            nara_render_3d::MotionVectors3d { enabled: false },
         ))
-        .id();
-    let still = world
-        .spawn((Camera3d::default(), HdrSettings::linear()))
         .id();
     let views = [(moving, 0), (still, 16)].map(|(camera, x)| {
         let viewport = ViewportRect::new(x, 0, 16, 16).unwrap();

@@ -208,11 +208,10 @@ mod native {
 
         fn prepare(
             &mut self,
-            frame: &nara_render_3d::ViewFrameContext3d,
             gpu: &mut RenderFeature3dPrepare<'_, '_>,
             board: &mut nara_render_3d::ViewBlackboard<'_, '_>,
         ) -> Result<(), WgpuRenderError> {
-            self.water.prepare(frame, gpu, board)?;
+            self.water.prepare(gpu, board)?;
             let mut capture = self.capture.lock().unwrap();
             if let Some(entity) = capture.requested.take() {
                 capture.ocean = self.water.ocean_maps(entity).map(|(displacement, normal)| {
@@ -231,11 +230,10 @@ mod native {
 
         fn draw(
             &mut self,
-            frame: &nara_render_3d::ViewFrameContext3d,
             pass: &mut wgpu::RenderPass<'_>,
             board: &mut nara_render_3d::ViewBlackboard<'_, '_>,
         ) -> Result<(), WgpuRenderError> {
-            self.water.draw(frame, pass, board)
+            self.water.draw(pass, board)
         }
     }
 

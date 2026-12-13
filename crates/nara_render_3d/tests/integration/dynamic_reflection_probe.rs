@@ -171,6 +171,7 @@ fn dynamic_probe_keeps_six_face_and_on_demand_captures_across_rebases() {
             emissive(Vec3::Y).double_sided(true),
             // Capture radiance must bypass camera effects even if the probe carries them.
             ScreenFadeSettings {
+                enabled: true,
                 color: Color::BLACK,
                 alpha: 1.0,
             },

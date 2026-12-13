@@ -1,5 +1,5 @@
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     sync::{
         LazyLock, RwLock,
         atomic::{AtomicU64, Ordering},
@@ -7,6 +7,7 @@ use std::{
 };
 
 static NEXT_ALLOCATION: AtomicU64 = AtomicU64::new(1);
+static RETIREMENTS: AtomicU64 = AtomicU64::new(0);
 static LIVE_ALLOCATIONS: LazyLock<RwLock<HashSet<GpuAllocationId>>> =
     LazyLock::new(|| RwLock::new(HashSet::new()));
 
@@ -51,5 +52,62 @@ impl GpuAllocation {
 impl Drop for GpuAllocation {
     fn drop(&mut self) {
         LIVE_ALLOCATIONS.write().unwrap().remove(&self.0);
+        RETIREMENTS.fetch_add(1, Ordering::Release);
+    }
+}
+
+/// Reuses bind groups while every bound allocation remains resident.
+///
+/// A layout and its sequence of allocation IDs identify the bindings. Include every resource
+/// that can vary, in binding order, and use a dedicated layout for a different subresource,
+/// buffer region, or binding configuration with the same IDs. A request with an untracked
+/// allocation is created without caching.
+#[derive(Default)]
+pub struct ResidencyBindGroupCache {
+    layouts: HashMap<wgpu::BindGroupLayout, HashMap<Vec<GpuAllocationId>, wgpu::BindGroup>>,
+    retirements: u64,
+}
+
+impl ResidencyBindGroupCache {
+    pub fn get_or_create(
+        &mut self,
+        layout: &wgpu::BindGroupLayout,
+        allocations: &[GpuAllocationId],
+        create: impl FnOnce() -> wgpu::BindGroup,
+    ) -> wgpu::BindGroup {
+        self.prune();
+        if allocations.is_empty() || !allocations.iter().all(|id| id.is_live()) {
+            return create();
+        }
+        if let Some(group) = self
+            .layouts
+            .get(layout)
+            .and_then(|groups| groups.get(allocations))
+        {
+            return group.clone();
+        }
+        let group = create();
+        self.layouts
+            .entry(layout.clone())
+            .or_default()
+            .insert(allocations.to_vec(), group.clone());
+        group
+    }
+
+    pub(super) fn prune(&mut self) {
+        let retirements = RETIREMENTS.load(Ordering::Acquire);
+        if self.retirements != retirements {
+            let live = LIVE_ALLOCATIONS.read().unwrap();
+            self.layouts.retain(|_, groups| {
+                groups.retain(|ids, _| ids.iter().all(|id| live.contains(id)));
+                !groups.is_empty()
+            });
+            self.retirements = retirements;
+        }
+    }
+
+    /// Releases all cached bind groups.
+    pub fn clear(&mut self) {
+        self.layouts.clear();
     }
 }

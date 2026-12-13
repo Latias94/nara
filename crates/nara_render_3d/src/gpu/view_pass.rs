@@ -10,8 +10,8 @@ use nara_render_core::{
     ExtractedView, RenderFramePacket, RenderFrameTarget, RenderImage2d, RenderPresentationStamp,
     RenderTarget, RenderViewId,
     gpu::{
-        GpuContext, RenderPassContext, RenderPresentationHook, RenderViewPass, ViewGraph,
-        ViewPassResources, WgpuRenderError,
+        GpuContext, GpuTelemetry, RenderPassContext, RenderPresentationHook, RenderShaderErrors,
+        RenderViewPass, ViewGraph, ViewPassResources, WgpuRenderError,
     },
 };
 use nara_render_data::RenderLayers;
@@ -22,7 +22,7 @@ use super::{
     DecalScene, Gpu3dPass, GpuDriven, GpuDrivenConfig, InstanceBuffer, MaterialRequests, MeshPool,
     ViewDraws,
     batch::CullAdmission,
-    frame_images, ibl, motion, presentation,
+    frame_images, motion, presentation,
     scene::{Background, CapturedScene},
     schedule, vfx,
 };
@@ -247,6 +247,20 @@ impl Gpu3dPass {
 }
 
 impl RenderViewPass for Gpu3dPass {
+    fn collect_telemetry(&self, telemetry: &mut GpuTelemetry, errors: &mut RenderShaderErrors) {
+        telemetry
+            .gpu_driven_stats
+            .extend(self.driven.published_stats());
+        if let Some(gpu) = &self.gpu {
+            for (entity, error) in gpu.pipelines.rejections() {
+                errors
+                    .material_pipeline_errors
+                    .entry(entity)
+                    .or_insert_with(|| error.clone());
+            }
+        }
+    }
+
     fn prepare_device(&mut self, gpu: &GpuContext) {
         self.reset_device_epoch(gpu);
         self.shadow_texture_limit = Some(gpu.device().limits().max_texture_dimension_2d);
@@ -340,13 +354,6 @@ impl RenderViewPass for Gpu3dPass {
         self.driven.begin_frame();
         if let Some(gpu) = &mut self.gpu {
             gpu.pipelines.begin_frame(self.frame);
-            // A probe-only mesh may be visible on just one face of an amortized cycle.
-            let mesh_grace = if self.lod_views.probes.is_empty() {
-                3
-            } else {
-                u64::from(ibl::CUBE_LAYERS)
-            };
-            gpu.meshes.prune(self.frame, mesh_grace);
             gpu.geometry.begin_frame(self.frame);
             gpu.motion.prune(self.frame);
             gpu.normal.prune(self.frame);

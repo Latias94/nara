@@ -1,6 +1,4 @@
-use nara_render_core::gpu::mesh_asset::{
-    PooledMesh, index_ranges, mesh_upload, pack_vertices, upload_wireframe_indices,
-};
+use nara_render_core::gpu::mesh_asset::{PooledMesh, index_ranges};
 use std::ops::Range;
 
 use nara_render_core::gpu::{GpuMesh, RenderPassContext, WgpuRenderError};
@@ -63,21 +61,9 @@ impl DeviceData {
         let mesh = if let Some(mesh) = pooled {
             CommandMesh::Pooled(mesh)
         } else {
-            let mut mesh = if let Some(mesh) = self.meshes.resident(&draw.mesh, frame) {
-                mesh
-            } else {
-                pack_vertices(&draw.mesh.0, &mut self.vertex_scratch);
-                let upload = mesh_upload(&draw.mesh.0, &self.vertex_scratch);
-                self.meshes
-                    .get_or_upload(context, draw.mesh.clone(), upload, frame)?
-            };
+            let mut mesh = context.mesh_buffers(&draw.mesh.0)?;
             if wireframe_edges && mesh.wireframe_indices.is_none() {
-                mesh.wireframe_indices = Some(self.meshes.wireframe_indices(
-                    context,
-                    &draw.mesh,
-                    frame,
-                    |context, mesh| upload_wireframe_indices(context, &draw.mesh.0, mesh),
-                )?);
+                mesh.wireframe_indices = Some(context.mesh_wireframe_indices(&draw.mesh.0)?);
             }
             CommandMesh::Standalone(mesh)
         };

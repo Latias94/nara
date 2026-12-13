@@ -3,8 +3,7 @@ use nara_ecs::World;
 use crate::{ExtractedView, ViewDimension};
 
 use super::{
-    BloomSettings, HdrSettings, PostProcessSettings, ScreenFadeSettings, ToneMapping,
-    VignetteSettings,
+    BloomSettings, HdrSettings, ScreenFadeSettings, SharpenSettings, ToneMapping, VignetteSettings,
 };
 
 #[derive(Clone, Copy)]
@@ -44,17 +43,18 @@ impl CameraPostProcess {
             bloom: world
                 .get::<BloomSettings>(camera)
                 .copied()
-                .filter(|bloom| nonnegative(bloom.intensity) > 0.0),
+                .filter(|bloom| bloom.enabled && nonnegative(bloom.intensity) > 0.0),
             vignette: world
                 .get::<VignetteSettings>(camera)
                 .copied()
-                .filter(|vignette| unit(vignette.intensity) > 0.0),
+                .filter(|vignette| vignette.enabled && unit(vignette.intensity) > 0.0),
             fade: world
                 .get::<ScreenFadeSettings>(camera)
                 .copied()
-                .filter(|fade| opacity(*fade) > 0.0),
+                .filter(|fade| fade.enabled && opacity(*fade) > 0.0),
             sharpen_strength: world
-                .get::<PostProcessSettings>(camera)
+                .get::<SharpenSettings>(camera)
+                .filter(|settings| settings.enabled)
                 .map_or(0.0, |settings| unit(settings.sharpen_strength)),
         }
     }

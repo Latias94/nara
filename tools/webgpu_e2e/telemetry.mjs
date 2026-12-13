@@ -482,7 +482,7 @@ export function installTelemetry(scenario, baselineFrame) {
     wrap(devicePrototype, "createBindGroup", (native) => function (descriptor) {
       const group = native.call(this, descriptor);
       const label = descriptor.layout?.label === "nara_3d_stock_scene_color" ? descriptor.layout.label : descriptor.label;
-      if (["nara_camera_post", "nara_3d_view", "nara_skin_2d_palette", "nara_3d_stock_scene_color"].includes(label)) {
+      if (["nara_camera_post", "nara_3d_pbr_view", "nara_skin_2d_palette", "nara_3d_stock_scene_color"].includes(label)) {
         bindGroups.set(group, { label,
           entries: new Map(Array.from(descriptor.entries, ({ binding, resource }) => [binding, resource])) });
       }
@@ -564,8 +564,11 @@ export function installTelemetry(scenario, baselineFrame) {
       const clusterWords = cluster.byteLength / 4;
       const firstIndex = cluster.getUint32(0, true);
       if (firstIndex < 2 || firstIndex >= clusterWords) return;
+      // The last light header marks the end of the light indices, before any probe table.
+      const endIndex = cluster.getUint32((firstIndex - 1) * 4, true);
+      if (endIndex <= firstIndex || endIndex > clusterWords) return;
       const clusteredKinds = new Set();
-      for (let index = firstIndex; index < clusterWords; index += 1) {
+      for (let index = firstIndex; index < endIndex; index += 1) {
         const light = records[cluster.getUint32(index * 4, true)];
         if (!light) return;
         clusteredKinds.add(light.kind);

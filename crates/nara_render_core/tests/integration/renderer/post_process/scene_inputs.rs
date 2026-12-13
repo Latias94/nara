@@ -190,14 +190,13 @@ fn custom_post_process_binds_3d_depth_normals_and_distinct_view_uniforms() {
                 .unwrap()
                 .into()
         };
+        let mut camera = world.spawn(HdrSettings::linear());
+        if index < 2 {
+            camera.insert(CustomPostProcess::new(shader, PostProcessStage::AfterView));
+        }
         views.push(ExtractedView {
             id,
-            camera_entity: world
-                .spawn((
-                    HdrSettings::linear(),
-                    CustomPostProcess::new(shader, PostProcessStage::AfterView),
-                ))
-                .id(),
+            camera_entity: camera.id(),
             target: RenderTarget::Image(image.image()),
             order: index as i32,
             viewport,
@@ -245,4 +244,112 @@ fn custom_post_process_binds_3d_depth_normals_and_distinct_view_uniforms() {
         );
     }
     write_readback_proof("custom-post-process-3d-scene.png", extent, &[&pixels]);
+}
+
+#[test]
+#[ignore = "requires a native Vulkan adapter"]
+fn two_dimensional_stack_reads_view_uniforms_and_runs_in_vector_order() {
+    use nara_app::VirtualTime;
+    use nara_render_core::{gpu::CustomPostProcessStack, material::MaterialParameters};
+
+    #[derive(MaterialParameters)]
+    struct Adjustment {
+        factors: Vec4,
+    }
+
+    let mut world = World::new();
+    world.insert_resource(VirtualTime {
+        elapsed: std::time::Duration::from_millis(250),
+        ..Default::default()
+    });
+    let shader = PostProcessShaderAsset::from_wesl(WeslSource::new(
+        "stack.post.wesl",
+        r"
+        import nara::post::{PostProcessView, post_pixel};
+        @group(0) @binding(0) var scene: texture_2d<f32>;
+        @group(0) @binding(1) var linear_sampler: sampler;
+        struct Adjustment { factors: vec4f }
+        @group(0) @binding(2) var<uniform> adjustment: Adjustment;
+        @group(0) @binding(6) var<uniform> view: PostProcessView;
+        @fragment fn fs_main(@builtin(position) p: vec4f) -> @location(0) vec4f {
+            let color = textureLoad(scene, post_pixel(p), 0);
+            let context = vec3f(view.time_seconds, f32(view.viewport_rect.x) / 32.0,
+                view.inv_view_proj[3].x * 0.125);
+            return vec4f(color.rgb * adjustment.factors.x + context * adjustment.factors.y, color.a);
+        }
+        ",
+    )).unwrap();
+    let handle = allocate_anonymous_handle().unwrap();
+    world
+        .get_resource_or_init::<Assets<PostProcessShaderAsset>>()
+        .insert(handle, shader);
+    let stage = PostProcessStage::AfterToneMapping;
+    let effect = |scale, offset| {
+        CustomPostProcess::new(handle, stage)
+            .with_parameters(&Adjustment {
+                factors: Vec4::new(scale, offset, 0.0, 0.0),
+            })
+            .unwrap()
+    };
+    let mut disabled = effect(0.0, 0.0);
+    disabled.enabled = false;
+    let camera = world
+        .spawn(CustomPostProcessStack(vec![
+            effect(0.0, 1.0),
+            effect(0.5, 0.0),
+            disabled,
+        ]))
+        .id();
+    let extent = Extent2d::new(16, 8).unwrap();
+    let viewport = ViewportRect::new(8, 0, 8, 8).unwrap();
+    let mut views = ExtractedViews::default();
+    let image = RenderImagePacket::new(RenderImage2d::allocate_handle().unwrap(), extent).unwrap();
+    let target = RenderTarget::Image(image.image());
+    views.push(ExtractedView::from_camera(
+        RenderViewId::try_acquire().unwrap(),
+        camera,
+        target,
+        viewport,
+        ViewMapping2d::orthographic(Mat3::from_translation(Vec2::new(2.0, 0.0)), 2.0, viewport)
+            .unwrap(),
+        0,
+        Some(Color::BLACK),
+    ));
+    let packet = build_image_render_frame_packet(
+        RenderFrameSourceGeneration::try_acquire().unwrap(),
+        1,
+        &views,
+        image,
+    )
+    .unwrap()
+    .unwrap();
+    let mut renderer = vulkan_renderer();
+    let (output, report) = renderer
+        .render_to_image(&world, &RenderInput::capture(&world, packet))
+        .unwrap();
+    assert_eq!(
+        report
+            .pass_ids(RenderFrameTarget::Image(image))
+            .iter()
+            .filter(|&&id| id == CustomPostProcess::pass_id(stage))
+            .count(),
+        2
+    );
+    let gpu = renderer.context();
+    let pixels = read(
+        gpu.device(),
+        gpu.queue(),
+        output.native_texture().unwrap(),
+        extent,
+    );
+    for row in pixels.chunks_exact(16) {
+        for pixel in &row[8..] {
+            assert!(
+                pixel[..3].iter().all(|&channel| channel.abs_diff(99) <= 1),
+                "{pixel:?}"
+            );
+            assert_eq!(pixel[3], 255);
+        }
+    }
+    write_readback_proof("custom-post-process-2d-stack.png", extent, &[&pixels]);
 }

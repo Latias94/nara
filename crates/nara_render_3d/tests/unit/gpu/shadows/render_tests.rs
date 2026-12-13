@@ -176,7 +176,6 @@ fn shadow_feature_receives_the_native_relative_cascade_projection() {
 
         fn draw(
             &mut self,
-            _frame: &crate::ViewFrameContext3d,
             _: &mut wgpu::RenderPass<'_>,
             _board: &mut crate::ViewBlackboard<'_, '_>,
         ) -> Result<(), WgpuRenderError> {

@@ -12,9 +12,11 @@ use nara_asset::RuntimeAssetSource;
 use crate::{Extent2d, RenderFrameSourceGeneration, RenderTarget, RenderViewId, ViewportRect};
 
 use crate::gpu::{
-    FrameRingBuffer, GpuContext, GpuEpoch, GpuImageCache, GpuSubmission, GpuWorkStatus,
-    PooledTextureDescriptor, SamplerCache, TextureCache, TextureLease, ViewFrameContext3d,
-    WgpuNativeWorkStats, WgpuRenderError, work::GpuBoundary,
+    FrameRingBuffer, GpuContext, GpuEpoch, GpuImageCache, GpuMeshCache, GpuSubmission,
+    GpuWorkStatus, PooledTextureDescriptor, ResidencyBindGroupCache, SamplerCache, TextureCache,
+    TextureLease, ViewFrameContext3d, WgpuNativeWorkStats, WgpuRenderError,
+    mesh_asset::{MeshKey, Vertex},
+    work::GpuBoundary,
 };
 
 const HISTORY_IDLE_FRAMES: u64 = 4;
@@ -261,6 +263,9 @@ pub struct GpuFrameResources {
     pub(super) uploads: FrameRingBuffer,
     pub(super) images: GpuImageCache,
     pub(super) samplers: SamplerCache,
+    pub(super) meshes: Option<GpuMeshCache<MeshKey>>,
+    pub(super) mesh_vertices: Vec<Vertex>,
+    pub(super) residency_bind_groups: ResidencyBindGroupCache,
     pub(super) frame: u64,
     pub(in crate::gpu) view_frame_context_3d: HashMap<RenderViewId, ViewFrameContext3d>,
     pub(in crate::gpu) textures: TextureCache,
@@ -281,6 +286,9 @@ impl GpuFrameResources {
             uploads: FrameRingBuffer::default(),
             images: GpuImageCache::new(context, "nara_sampled_image", 1024),
             samplers: SamplerCache::new(context.device()),
+            meshes: None,
+            mesh_vertices: Vec::new(),
+            residency_bind_groups: ResidencyBindGroupCache::default(),
             frame: 0,
             view_frame_context_3d: HashMap::new(),
             textures: frame_texture_cache(context.adapter().get_info().backend),
@@ -307,6 +315,11 @@ impl GpuFrameResources {
         self.frame = self.frame.saturating_add(1);
         self.images
             .retain(|_, used_at| self.frame.saturating_sub(used_at) <= 3);
+        if let Some(meshes) = &mut self.meshes {
+            // A probe-only mesh can be visible in just one face of an amortized cube capture.
+            meshes.prune(self.frame, 6);
+        }
+        self.residency_bind_groups.prune();
         self.uploads.begin_frame(epoch);
     }
 
@@ -341,6 +354,9 @@ impl GpuFrameResources {
     pub(in crate::gpu) fn discard_caches(&mut self) {
         self.images.clear();
         self.samplers.clear();
+        self.meshes = None;
+        self.mesh_vertices = Vec::new();
+        self.residency_bind_groups.clear();
         self.uploads = FrameRingBuffer::default();
         self.textures.reset();
         self.persistent_textures.reset();

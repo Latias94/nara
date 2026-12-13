@@ -366,7 +366,6 @@ impl RenderFeature3d for TerrainFeature3d {
 
     fn prepare_depth_prepass(
         &mut self,
-        _frame: &nara_render_3d::ViewFrameContext3d,
         gpu: &mut RenderFeature3dPrepare<'_, '_>,
         board: &mut nara_render_3d::ViewBlackboard<'_, '_>,
     ) -> Result<(), WgpuRenderError> {
@@ -376,11 +375,10 @@ impl RenderFeature3d for TerrainFeature3d {
 
     fn depth_prepass(
         &mut self,
-        frame: &nara_render_3d::ViewFrameContext3d,
         pass: &mut wgpu::RenderPass<'_>,
         board: &mut nara_render_3d::ViewBlackboard<'_, '_>,
     ) -> Result<(), WgpuRenderError> {
-        self.draw(frame, pass, board)
+        self.draw(pass, board)
     }
 
     fn prepare_shadow_cascade(
@@ -404,7 +402,6 @@ impl RenderFeature3d for TerrainFeature3d {
 
     fn prepare(
         &mut self,
-        _frame: &nara_render_3d::ViewFrameContext3d,
         gpu: &mut RenderFeature3dPrepare<'_, '_>,
         board: &mut nara_render_3d::ViewBlackboard<'_, '_>,
     ) -> Result<(), WgpuRenderError> {
@@ -414,7 +411,6 @@ impl RenderFeature3d for TerrainFeature3d {
 
     fn draw(
         &mut self,
-        _frame: &nara_render_3d::ViewFrameContext3d,
         pass: &mut wgpu::RenderPass<'_>,
         _board: &mut nara_render_3d::ViewBlackboard<'_, '_>,
     ) -> Result<(), WgpuRenderError> {

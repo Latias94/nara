@@ -308,7 +308,6 @@ fn shared_local_shadow_coverage_is_independent_of_taa_camera_order() {
             Camera3d::default(),
             HdrSettings::linear(),
             TaaSettings {
-                blend_factor: 0.0,
                 sharpen_strength: 0.0,
                 ..Default::default()
             },

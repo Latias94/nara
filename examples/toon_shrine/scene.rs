@@ -282,6 +282,8 @@ pub fn setup_shrine(
     let mut main_cam = world.spawn((
         Name::new("ShrineMainCamera"),
         BloomSettings {
+            enabled: true,
+            soft_knee: 0.0,
             mode: BloomMode::MipChain,
             threshold: 1.15,
             intensity: BLOOM_INTENSITY,

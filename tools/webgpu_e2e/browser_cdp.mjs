@@ -216,9 +216,23 @@ function launch(executable, profile, overrides, stderrFile) {
       stderrTruncated = true;
     }
   });
-  child.on("error", (error) => { spawnError = error; });
-  const exited = new Promise((resolve) => child.once("close", resolve));
-  const exitedWithinGracePeriod = () => deadline(exited, 1500, "graceful browser exit").then(() => true, () => false);
+  const exited = new Promise((resolve) => {
+    child.once("exit", resolve);
+    child.on("error", (error) => {
+      spawnError = error;
+      if (!child.pid) resolve();
+    });
+  });
+  // Edge subprocesses can inherit stderr and hold the pipe after the browser PID exits.
+  const stderrDrained = finished(child.stderr, { cleanup: true }).catch(() => {});
+  const windowsPidExited = () => {
+    if (!windows || !child.pid) return false;
+    try { process.kill(child.pid, 0); }
+    catch (error) { return error.code === "ESRCH"; }
+    return false;
+  };
+  const exitedWithinGracePeriod = () =>
+    deadline(exited, 1500, "graceful browser exit").then(() => true, windowsPidExited);
   const raw = stderrFile && createWriteStream(stderrFile, { flags: "wx" });
   const rawFinished = raw && finished(raw).then(() => null, (error) => error);
   if (raw) child.stderr.pipe(raw);
@@ -249,28 +263,36 @@ function launch(executable, profile, overrides, stderrFile) {
           browser.close();
         }
         if (await exitedWithinGracePeriod()) return;
-        let killError;
         if (child.pid && windows) {
           const killer = spawn("taskkill.exe", ["/PID", String(child.pid), "/T", "/F"], { windowsHide: true, stdio: "ignore" });
+          let taskkillError;
           try {
-            const [code, signal] = await deadline(once(killer, "close"), 5000, "taskkill");
-            if (code !== 0 && !(code === 128 && await exitedWithinGracePeriod())) {
-              throw new Error(`taskkill exited with ${code ?? signal}`);
-            }
+            const [code, signal] = await deadline(once(killer, "exit"), 5000, "taskkill");
+            if (code !== 0) throw new Error(`taskkill exited with ${code ?? signal}`);
+            await deadline(exited, 5000, "browser exit after taskkill");
           } catch (error) {
-            killError = error;
-            killer.kill();
-            child.kill();
+            taskkillError = error;
           } finally {
+            if (killer.pid && killer.exitCode === null && killer.signalCode === null) killer.kill();
             killer.unref();
+          }
+          // Browser.close can finish while taskkill is looking up the PID. If it is
+          // still alive, terminate our child directly and wait for its process handle.
+          if (taskkillError && !await exitedWithinGracePeriod()) {
+            child.kill();
+            await deadline(exited, 10_000, "browser exit after direct termination").catch((error) => {
+              if (!windowsPidExited()) {
+                throw new Error(`${taskkillError.message}; ${error.message}`, { cause: taskkillError });
+              }
+            });
           }
         } else if (child.pid) {
           try { process.kill(-child.pid, "SIGKILL"); }
-          catch (error) { if (error.code !== "ESRCH") killError = error; }
+          catch (error) { if (error.code !== "ESRCH") throw error; }
+          await deadline(exited, 5000, "browser process group exit");
         }
-        await deadline(exited, 5000, "browser process tree exit");
-        if (killError) throw killError;
       } finally {
+        await deadline(stderrDrained, 1000, "browser stderr drain").catch(() => {});
         child.stderr.destroy();
         child.unref();
         if (raw) {

@@ -297,7 +297,6 @@ impl RenderFeature3d for LightingProbe {
 
     fn prepare(
         &mut self,
-        _frame: &nara_render_3d::ViewFrameContext3d,
         gpu: &mut RenderFeature3dPrepare<'_, '_>,
         board: &mut nara_render_3d::ViewBlackboard<'_, '_>,
     ) -> Result<(), WgpuRenderError> {
@@ -346,7 +345,6 @@ impl RenderFeature3d for LightingProbe {
 
     fn draw(
         &mut self,
-        _frame: &nara_render_3d::ViewFrameContext3d,
         pass: &mut wgpu::RenderPass<'_>,
         board: &mut nara_render_3d::ViewBlackboard<'_, '_>,
     ) -> Result<(), WgpuRenderError> {
@@ -421,7 +419,6 @@ impl RenderFeature3d for Producer {
 
     fn compute(
         &mut self,
-        _frame: &nara_render_3d::ViewFrameContext3d,
         gpu: &mut RenderFeature3dPrepare<'_, '_>,
         board: &mut nara_render_3d::ViewBlackboard<'_, '_>,
     ) -> Result<(), WgpuRenderError> {
@@ -456,7 +453,6 @@ impl RenderFeature3d for Producer {
 
     fn draw(
         &mut self,
-        _frame: &nara_render_3d::ViewFrameContext3d,
         _: &mut wgpu::RenderPass<'_>,
         _board: &mut nara_render_3d::ViewBlackboard<'_, '_>,
     ) -> Result<(), WgpuRenderError> {
@@ -498,7 +494,6 @@ impl RenderFeature3d for Consumer {
 
     fn compute(
         &mut self,
-        _frame: &nara_render_3d::ViewFrameContext3d,
         _gpu: &mut RenderFeature3dPrepare<'_, '_>,
         board: &mut nara_render_3d::ViewBlackboard<'_, '_>,
     ) -> Result<(), WgpuRenderError> {
@@ -508,7 +503,6 @@ impl RenderFeature3d for Consumer {
 
     fn prepare(
         &mut self,
-        _frame: &nara_render_3d::ViewFrameContext3d,
         gpu: &mut RenderFeature3dPrepare<'_, '_>,
         board: &mut nara_render_3d::ViewBlackboard<'_, '_>,
     ) -> Result<(), WgpuRenderError> {
@@ -539,7 +533,6 @@ impl RenderFeature3d for Consumer {
 
     fn draw(
         &mut self,
-        _frame: &nara_render_3d::ViewFrameContext3d,
         pass: &mut wgpu::RenderPass<'_>,
         board: &mut nara_render_3d::ViewBlackboard<'_, '_>,
     ) -> Result<(), WgpuRenderError> {

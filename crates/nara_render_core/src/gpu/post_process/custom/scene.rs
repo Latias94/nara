@@ -1,6 +1,10 @@
 use std::mem::size_of;
 
+use nara_app::VirtualTime;
+use nara_core::{Mat4, Vec4};
+
 use crate::{
+    ViewMapping2d, ViewportRect,
     gpu::{
         GpuAllocationId, GraphPass, RenderPassContext, ViewFrameContext3d, WgpuRenderError,
         texture_layout_entry,
@@ -56,16 +60,23 @@ pub(super) fn bindings(
     inputs: PostProcessSceneInputs,
     context: &mut RenderPassContext<'_>,
     pass: GraphPass<'_>,
-) -> Result<Option<SceneBindings>, WgpuRenderError> {
+) -> Result<SceneBindings, WgpuRenderError> {
     let mut bindings = SceneBindings::default();
     if inputs.view_uniform {
-        let Some(metadata) = context
-            .active_view_id()
-            .and_then(|view| context.view_frame_context_3d(view))
-        else {
-            return Ok(None);
+        let view = context.active_view().ok_or(WgpuRenderError::InvalidTarget(
+            "fullscreen view uniform requires a camera-scoped pass",
+        ))?;
+        let uniform = if let Some(mapping) = view.mapping_2d() {
+            ViewUniform::from_2d(mapping, view.viewport, context.frame.virtual_time())
+        } else {
+            let metadata =
+                context
+                    .view_frame_context_3d(view.id)
+                    .ok_or(WgpuRenderError::InvalidTarget(
+                        "3D view pass did not publish fullscreen view metadata",
+                    ))?;
+            ViewUniform::from(metadata)
         };
-        let uniform = ViewUniform::from(metadata);
         // The frame ring records an ordered copy and keeps inputs distinct across views.
         bindings.view_uniform = Some(context.upload_buffer_with_allocation(
             LABEL,
@@ -82,7 +93,7 @@ pub(super) fn bindings(
             ))?;
         bindings.textures[texture as usize] = Some((resource.target.view.clone(), allocation));
     }
-    Ok(Some(bindings))
+    Ok(bindings)
 }
 
 pub(super) fn append_layout(
@@ -168,10 +179,40 @@ struct ViewUniform {
 
 const _: () = assert!(size_of::<ViewUniform>() == POST_VIEW_SIZE as usize);
 
+impl ViewUniform {
+    fn from_2d(mapping: ViewMapping2d, viewport: ViewportRect, time: Option<VirtualTime>) -> Self {
+        let inverse = mapping.clip_to_world_matrix();
+        let affine_xy = |column: nara_core::Vec3, w| column.truncate().extend(0.0).extend(w);
+        let inv_view_proj = Mat4::from_cols(
+            affine_xy(inverse.x_axis, 0.0),
+            affine_xy(inverse.y_axis, 0.0),
+            Vec4::Z,
+            affine_xy(inverse.z_axis, 1.0),
+        );
+        Self {
+            inv_view_proj: inv_view_proj.to_cols_array_2d(),
+            projection_params: [1.0, 0.0, 0.0, 1.0],
+            camera_position: inverse.z_axis.truncate().extend(0.0).to_array(),
+            time_seconds: time.map_or(0.0, |time| time.elapsed_seconds() as f32),
+            sun_direction: [0.0; 3],
+            _padding: 0.0,
+            viewport_rect: physical_rect(viewport),
+        }
+    }
+}
+
+fn physical_rect(viewport: ViewportRect) -> [u32; 4] {
+    [
+        viewport.physical_x,
+        viewport.physical_y,
+        viewport.physical_width,
+        viewport.physical_height,
+    ]
+}
+
 impl From<&ViewFrameContext3d> for ViewUniform {
     fn from(metadata: &ViewFrameContext3d) -> Self {
         let projection = metadata.projection;
-        let viewport = metadata.viewport;
         Self {
             inv_view_proj: metadata.inv_view_proj.to_cols_array_2d(),
             projection_params: [
@@ -184,12 +225,7 @@ impl From<&ViewFrameContext3d> for ViewUniform {
             time_seconds: metadata.temporal.time_seconds,
             sun_direction: metadata.sun_direction.to_array(),
             _padding: 0.0,
-            viewport_rect: [
-                viewport.physical_x,
-                viewport.physical_y,
-                viewport.physical_width,
-                viewport.physical_height,
-            ],
+            viewport_rect: physical_rect(metadata.viewport),
         }
     }
 }

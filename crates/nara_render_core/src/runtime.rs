@@ -71,7 +71,10 @@ impl Plugin for RenderPlugin {
             app.insert_resource(canvas)?;
         }
         #[cfg(feature = "wgpu")]
-        app.init_resource::<crate::gpu::GpuDeviceRequirements>()?;
+        {
+            app.init_resource::<crate::gpu::GpuDeviceRequirements>()?;
+            crate::gpu::telemetry::init_resources(app)?;
+        }
         app.init_resource::<ClearColor>()?
             .init_resource::<AdditionalViews>()?
             .init_resource::<ExtractedViews>()?

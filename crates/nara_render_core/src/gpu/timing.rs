@@ -7,6 +7,7 @@ use std::{
 };
 
 use nara_app::profiling::{ChromeTraceRecorder, GpuTraceSpan, TraceInstant};
+use nara_ecs::Resource;
 
 use crate::{
     RenderFramePacket, RenderFrameSourceGeneration, RenderTarget, RenderViewId, graph::PassId,
@@ -262,6 +263,7 @@ pub(super) struct TimestampRecording {
     queries: wgpu::QuerySet,
     scopes: Vec<GpuTimingScope>,
     active: Option<u16>,
+    profile_subpasses: bool,
 }
 
 impl TimestampRecording {
@@ -341,7 +343,11 @@ pub(super) fn record_scope<T: ScopeContext, R>(
     // The frame's timestamp interval can span several command buffers. Its debug groups
     // open and close in the command buffers that contain the work.
     let index = timing
-        .filter(|timing| kind != GpuScopeKind::Frame && timing.active.is_some())
+        .filter(|timing| {
+            kind != GpuScopeKind::Frame
+                && timing.active.is_some()
+                && (timing.profile_subpasses || !matches!(kind, GpuScopeKind::Subpass(_)))
+        })
         .and_then(|timing| timing.begin_scope(encoder, kind));
     let guard = ScopeGuard { context, index };
     record(guard.context)
@@ -416,7 +422,8 @@ impl GpuTimestampProfiler {
     pub(super) fn begin_recording(
         &self,
         encoder: &mut wgpu::CommandEncoder,
-        profile_scopes: bool,
+        profile_passes: bool,
+        profile_subpasses: bool,
     ) -> Option<TimestampRecording> {
         let index = self.slots.iter().position(|slot| slot.pending.is_none())?;
         let mut recording = TimestampRecording {
@@ -425,8 +432,9 @@ impl GpuTimestampProfiler {
             queries: self.slots[index].queries.clone(),
             scopes: Vec::new(),
             active: None,
+            profile_subpasses,
         };
-        if profile_scopes {
+        if profile_passes || profile_subpasses {
             recording.begin_scope(encoder, GpuScopeKind::Frame);
         } else {
             recording.write_timestamp(encoder, 0);
@@ -634,8 +642,77 @@ pub enum GpuCounterReservationError {
         requested: u32,
         remaining: u32,
     },
-    #[error(transparent)]
-    Gpu(#[from] WgpuRenderError),
+}
+
+/// Profiling options sampled from ECS on each render submission.
+#[derive(Debug, Default, Resource)]
+pub struct GpuProfilerConfig {
+    /// Records graph passes and their containing target and view intervals.
+    pub pass_profiling: bool,
+    /// Records nested feature scopes in addition to graph passes.
+    pub scope_profiling: bool,
+    ranges: HashMap<&'static str, GpuCounterRange>,
+    next_counter: u32,
+}
+
+impl GpuProfilerConfig {
+    /// Reserves stable, non-overlapping indices in the submission's `array<atomic<u32>>`.
+    /// Reserving the same name and size returns the same range and enables GPU readback.
+    pub fn reserve_gpu_counters(
+        &mut self,
+        name: &'static str,
+        count: NonZeroU32,
+    ) -> Result<GpuCounterRange, GpuCounterReservationError> {
+        let requested = count.get();
+        if let Some(&range) = self.ranges.get(name) {
+            return if range.count == count {
+                Ok(range)
+            } else {
+                Err(GpuCounterReservationError::SizeMismatch {
+                    name,
+                    existing: range.count.get(),
+                    requested,
+                })
+            };
+        }
+        let remaining = GPU_COUNTER_COUNT as u32 - self.next_counter;
+        if requested > remaining {
+            return Err(GpuCounterReservationError::Capacity {
+                name,
+                requested,
+                remaining,
+            });
+        }
+        let range = GpuCounterRange {
+            start: self.next_counter,
+            count,
+        };
+        self.next_counter += requested;
+        self.ranges.insert(name, range);
+        Ok(range)
+    }
+
+    pub fn counter_range(&self, name: &str) -> Option<GpuCounterRange> {
+        self.ranges.get(name).copied()
+    }
+
+    pub(super) fn uses_counters(&self) -> bool {
+        self.next_counter > 0
+    }
+}
+
+/// Latest completed counter bank and the submission whose commands wrote it.
+#[derive(Clone, Debug)]
+pub struct GpuCounterSample {
+    pub ticket: SubmissionTicket,
+    pub values: [u32; GPU_COUNTER_COUNT],
+}
+
+impl GpuCounterSample {
+    pub fn read(&self, range: GpuCounterRange) -> &[u32] {
+        let indices = range.indices();
+        &self.values[indices.start as usize..indices.end as usize]
+    }
 }
 
 /// GPU-writable counter banks and their readbacks, owned by one device epoch.
@@ -643,8 +720,6 @@ pub(super) struct GpuCounterPool {
     epoch: GpuEpoch,
     slots: [CounterSlot; SLOT_COUNT],
     next_slot: usize,
-    ranges: HashMap<&'static str, GpuCounterRange>,
-    next_counter: u32,
 }
 
 struct CounterSlot {
@@ -711,43 +786,7 @@ impl GpuCounterPool {
             epoch: context.epoch(),
             slots,
             next_slot: 0,
-            ranges: HashMap::new(),
-            next_counter: 0,
         })
-    }
-
-    pub(super) fn reserve(
-        &mut self,
-        name: &'static str,
-        count: NonZeroU32,
-    ) -> Result<GpuCounterRange, GpuCounterReservationError> {
-        let requested = count.get();
-        if let Some(&range) = self.ranges.get(name) {
-            return if range.count == count {
-                Ok(range)
-            } else {
-                Err(GpuCounterReservationError::SizeMismatch {
-                    name,
-                    existing: range.count.get(),
-                    requested,
-                })
-            };
-        }
-        let remaining = GPU_COUNTER_COUNT as u32 - self.next_counter;
-        if requested > remaining {
-            return Err(GpuCounterReservationError::Capacity {
-                name,
-                requested,
-                remaining,
-            });
-        }
-        let range = GpuCounterRange {
-            start: self.next_counter,
-            count,
-        };
-        self.next_counter += requested;
-        self.ranges.insert(name, range);
-        Ok(range)
     }
 
     pub(super) fn begin(&mut self, epoch: GpuEpoch) -> Option<CounterRecording> {
@@ -811,6 +850,18 @@ impl GpuCounterPool {
                 slot.completed = Some((map.ticket(), values));
             }
         }
+    }
+
+    pub(super) fn latest(&self) -> Option<GpuCounterSample> {
+        let (ticket, values) = self
+            .slots
+            .iter()
+            .filter_map(|slot| slot.completed.as_ref())
+            .max_by_key(|(ticket, _)| ticket.serial)?;
+        Some(GpuCounterSample {
+            ticket: *ticket,
+            values: *values,
+        })
     }
 
     pub(super) fn for_submission(&self, ticket: SubmissionTicket) -> Option<&[u32]> {

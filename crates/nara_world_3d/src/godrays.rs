@@ -160,7 +160,6 @@ impl RenderFeature3d for VolumetricGodraysFeature3d {
 
     fn prepare(
         &mut self,
-        _frame: &nara_render_3d::ViewFrameContext3d,
         gpu: &mut RenderFeature3dPrepare<'_, '_>,
         board: &mut nara_render_3d::ViewBlackboard<'_, '_>,
     ) -> Result<(), WgpuRenderError> {
@@ -246,7 +245,6 @@ impl RenderFeature3d for VolumetricGodraysFeature3d {
 
     fn draw(
         &mut self,
-        _frame: &nara_render_3d::ViewFrameContext3d,
         pass: &mut wgpu::RenderPass<'_>,
         _board: &mut nara_render_3d::ViewBlackboard<'_, '_>,
     ) -> Result<(), WgpuRenderError> {

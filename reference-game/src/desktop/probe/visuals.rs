@@ -380,6 +380,7 @@ mod tests {
     fn fade_requires_visible_then_absent_on_matched_presents() {
         let mut evidence = Evidence::default();
         let visible = ScreenFadeSettings {
+            enabled: true,
             color: Color::rgb(0.01, 0.02, 0.03),
             alpha: 0.5,
         };

@@ -323,6 +323,8 @@ pub fn setup_foundry(
         Name::new("FoundryMainCamera"),
         MainCamera,
         BloomSettings {
+            enabled: true,
+            soft_knee: 0.0,
             mode: BloomMode::MipChain,
             threshold: 1.05,
             intensity: BLOOM_INTENSITY,
@@ -330,6 +332,7 @@ pub fn setup_foundry(
         },
         FxaaSettings::default(),
         VignetteSettings {
+            enabled: true,
             intensity: 0.28,
             smoothness: 0.62,
             roundness: 0.35,

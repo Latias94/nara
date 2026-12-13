@@ -65,16 +65,21 @@ fn beacon(world: &mut World, source: &str) -> Result<Entity, Box<dyn std::error:
 
 ## Post-processing
 
-Insert `FxaaSettings` and `ColorGradingSettings` on a camera to enable the stock passes.
-`HdrSettings` selects tone mapping. A 3D camera without it uses AgX.
-`PostProcessSettings` holds bloom, vignette, and fade. Choose `BloomSettings.mode` for the
-bloom algorithm and `VignetteSettings.roundness` for the shape. Use `OutlineSettings3d` for
-outline color and width and `Outline3d::with_color` for individual objects.
+Insert the component for each effect on its camera. `HdrSettings` selects tone mapping. A 3D
+camera without it uses AgX. Use `BloomSettings::hdr()` for HDR highlights or
+`BloomSettings::soft_2d()` for bright sprites with ordinary linear colors. Set
+`VignetteSettings.roundness` to shape the vignette, `ScreenFadeSettings.alpha` to blend the fade,
+and `SharpenSettings.sharpen_strength` to sharpen the image. `FxaaSettings` and
+`ColorGradingSettings` add antialiasing and color grading. Use `OutlineSettings3d` for outline
+color and width and `Outline3d::with_color` for individual objects. Each effect runs only when
+`enabled` is true and its settings produce an effect.
 
 Save this custom effect as `scan.post.wesl`. Declare just the scene inputs it needs. Binding 3
 is reverse-Z depth with zero for background. Binding 4 holds view-space normals with coverage
-in alpha. Binding 5 holds current minus previous viewport UV in XY and requires
-`MotionVectors3d` on the camera. Binding 6 uses the embedded view uniform.
+in alpha. Binding 5 holds current minus previous viewport UV in XY and automatically requests
+motion vectors. Binding 6 supplies `PostProcessView` on 2D and 3D cameras. Its `time_seconds`
+follows virtual time, `viewport_rect` uses physical pixels, and `inv_view_proj` maps clip XY to
+world XY on a 2D view. The renderer reports an error when a 2D effect requests bindings 3–5.
 
 ```wesl
 import nara::post::{PostProcessView, post_pixel, post_viewport_uv};
@@ -100,10 +105,10 @@ import nara::post::{PostProcessView, post_pixel, post_viewport_uv};
 ```
 
 Load or cook `scan.post.wesl` as a `PostProcessShaderAsset`. Insert `CustomPostProcess` on each
-camera that should run it. `AfterView` uses that view's scene inputs before tone mapping. The
-shader interface scopes this effect to 3D and binds the declared inputs. A view skips the effect
-when a requested attachment is absent. Keep scene color premultiplied and linear. To create the
-asset from plain WGSL, use `PostProcessShaderAsset::from_wgsl`.
+camera that should run it. `AfterView` uses that view's scene inputs before tone mapping. To
+chain several effects, insert `CustomPostProcessStack(vec![...])`. The renderer follows stage
+order and runs the entries in vector order within each stage. Keep scene color premultiplied and
+linear. To create the asset from plain WGSL, use `PostProcessShaderAsset::from_wgsl`.
 
 ```rust
 use nara::prelude::*;
@@ -111,39 +116,39 @@ use nara::render_core::shader::PostProcessShaderAsset;
 use nara::render_wgpu::{CustomPostProcess, PostProcessStage};
 
 fn install_scan(world: &mut World, camera: Entity, shader: Handle<PostProcessShaderAsset>) {
-    world.entity_mut(camera).insert((
-        MotionVectors3d::default(),
-        CustomPostProcess::new(shader, PostProcessStage::AfterView),
-    ));
+    world.entity_mut(camera).insert(CustomPostProcess::new(shader, PostProcessStage::AfterView));
 }
 ```
 
 Use `FullscreenMaterial` for an effect with typed per-camera parameters. Register the component
-type once and insert an instance on each participating camera. The uniform layout must match
-binding 2. For a shader with no parameter binding, use `()` as the uniform type.
+type once and insert an instance on each participating camera. Registration validates static
+WGSL and checks the size of the Rust uniform against binding 2. Match the WGSL field order and
+padding when using a Rust `#[repr(C)]` uniform with `nara::NoUninit` or `nara::Pod`. For a shader
+with no parameter binding, use `()` as the uniform type. Override `enabled` to toggle an effect
+from its camera component. Use `FullscreenShader::Asset` and implement `shader_asset` to use a
+hot-reloadable shader.
 
 ```rust
 use nara::prelude::*;
-use nara::render_wgpu::{FullscreenMaterial, FullscreenMaterialAppExt, FullscreenShader, PostProcessStage};
+use nara::render_core::Extent2d;
+use nara::render_wgpu::{FullscreenMaterial, FullscreenMaterialAppExt, FullscreenShader, PostProcessStage, wgpu};
 
 #[derive(Component)]
 struct Tint([f32; 4]);
 
 impl FullscreenMaterial for Tint {
     const STAGE: PostProcessStage = PostProcessStage::AfterToneMapping;
-    type Uniform = [f32; 4];
-
-    fn shader(&self) -> FullscreenShader {
-        FullscreenShader::Wgsl(r"
+    const SHADER: FullscreenShader = FullscreenShader::Wgsl(r"
             @group(0) @binding(0) var scene: texture_2d<f32>;
             @group(0) @binding(1) var linear_sampler: sampler;
-            @group(0) @binding(2) var<uniform> tint: vec4f;
+            struct TintParams { color: vec4f }
+            @group(0) @binding(2) var<uniform> tint: TintParams;
 
             @fragment fn fs_main(@builtin(position) p: vec4f) -> @location(0) vec4f {
-                return textureLoad(scene, vec2i(p.xy), 0) * tint;
+                return textureLoad(scene, vec2i(p.xy), 0) * tint.color;
             }
-        ")
-    }
+        ");
+    type Uniform = [f32; 4];
 
     fn uniform(&self) -> Self::Uniform {
         self.0
@@ -152,9 +157,22 @@ impl FullscreenMaterial for Tint {
 
 # fn main() -> Result<(), Box<dyn std::error::Error>> {
 let mut app = App::new();
+app.add_plugins(DefaultPlugins::headless())?;
+app.add_plugins(RenderPlugin::default())?;
 app.register_fullscreen_material::<Tint>()?;
-let mut camera = app.world_mut()?.spawn(Camera3d::default());
-camera.insert(Tint([0.9, 0.95, 1.0, 1.0]));
+# if std::env::var("WGPU_BACKEND").as_deref() != Ok("vulkan") { return Ok(()); }
+let gpu = OffscreenRunner::request_gpu(Some(wgpu::Backends::VULKAN), None)?;
+let mut builder = OffscreenRunner::builder(gpu, app, Extent2d::new(8, 8).unwrap(), Default::default())?;
+let image = builder.primary_image().image();
+builder.app_mut().world_mut()?.spawn((
+    Camera3d::default().with_target(RenderTarget::Image(image)).with_clear_color(Color::WHITE),
+    HdrSettings::linear(),
+    Tint([0.0, 0.0, 1.0, 1.0]),
+));
+let mut runner = builder.start()?;
+let frame = runner.step(std::time::Duration::ZERO)?;
+assert_eq!(runner.readback_primary(&frame)?, [0, 0, 255, 255].repeat(64));
+runner.finish()?;
 # Ok(())
 # }
 ```
@@ -167,21 +185,25 @@ alone for the stock draws without camera effects. To install the camera effects 
 registering that pass. TAA and motion blur request velocity when their passes are active. An
 explicit `MotionVectors3d` component controls velocity for independent consumers.
 
-Extend a `Gpu3dPass` with `register_feature`. Its `FeatureDescriptor` declares the stage,
+Extend a `Gpu3dPass` with `app.add_render_feature_3d` during setup. Its `FeatureDescriptor` declares the stage,
 attachment flags, and which hook first writes or reads each shared texture. A producer supplies
 the allocation through `texture_descriptor` and initializes it via `ViewBlackboard::write`.
 Consumers use `read` for required inputs or `optional_read` when they can draw without the
 producer. Both return typed errors for access outside the declared hook. A required input's
 producer must be active and write before the read, including reads from features that only draw.
+`board.attachments()` supplies view metadata and textures. In preparation, use `mesh_buffers` and
+`sampled_image` to reuse renderer-owned resources. Use `residency_bind_groups` with the allocation
+IDs returned by the renderer for shared bindings.
 
 ```rust
+use nara::app::{App, PluginError};
 use nara::render3d::{
-    FeatureDescriptor, FeatureFlags, FeatureHook, FeatureTextureRead, Gpu3dPass, RenderFeature3d,
-    RenderFeature3dStage, ViewBlackboard,
+    FeatureDescriptor, FeatureFlags, FeatureHook, FeatureTextureRead, RenderFeature3d,
+    RenderFeature3dAppExt, RenderFeature3dStage, ViewBlackboard,
 };
 use nara::render_core::ViewPipelineId;
 use nara::render_wgpu::{
-    GraphResourceKey, RenderPassRegistry, ViewFrameContext3d, WgpuRenderError, wgpu,
+    GraphResourceKey, WgpuRenderError, wgpu,
 };
 
 const LIGHT_MASK: GraphResourceKey = GraphResourceKey::new("game.lighting", "mask");
@@ -203,7 +225,6 @@ impl RenderFeature3d for MaskConsumer {
 
     fn draw(
         &mut self,
-        _: &ViewFrameContext3d,
         _: &mut wgpu::RenderPass<'_>,
         board: &mut ViewBlackboard<'_, '_>,
     ) -> Result<(), WgpuRenderError> {
@@ -214,12 +235,17 @@ impl RenderFeature3d for MaskConsumer {
     }
 }
 
-fn install_feature(passes: &mut RenderPassRegistry) -> Option<()> {
-    let pass = passes.view_pass_mut::<Gpu3dPass>(ViewPipelineId::RENDER_3D)?;
-    pass.register_feature(MaskConsumer);
-    Some(())
+fn install_feature(app: &mut App) -> Result<(), PluginError> {
+    app.add_render_feature_3d(ViewPipelineId::RENDER_3D, MaskConsumer)?;
+    Ok(())
 }
 ```
+
+Desktop and offscreen hosts adopt passes after `Startup`. With `gpu-timestamps`, use the ECS
+resource `GpuProfilerConfig` to enable pass or scope profiling and reserve named GPU counter
+ranges. In a feature's prepare hook, `record_scope` names nested work and `gpu_counter_buffer`
+provides the shared shader counter buffer. Inspect `GpuTelemetry` for completed samples and
+trace spans, and `RenderShaderErrors` for active pipeline and fullscreen shader errors.
 
 Register a `RenderViewPass` under its own `ViewPipelineId` to own a view pipeline. Insert the ID
 on the camera to select that pipeline. `extract` captures ECS data from the target packet before

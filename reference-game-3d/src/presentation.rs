@@ -69,6 +69,8 @@ pub(crate) fn install_camera(app: &mut App, target: RenderTarget) -> GameResult<
             Name::new("Vault survey camera"),
             HdrSettings::aces(),
             BloomSettings {
+                enabled: true,
+                soft_knee: 0.0,
                 threshold: 1.2,
                 intensity: 0.17,
                 radius: 5.0,

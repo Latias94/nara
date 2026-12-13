@@ -2,9 +2,7 @@ use std::sync::Arc;
 
 use nara::{
     ecs::World,
-    render_core::{
-        Extent2d, ExtractedView, RenderFramePacket, RenderFrameTarget, ViewDimension, graph::PassId,
-    },
+    render_core::{Extent2d, RenderFramePacket, RenderFrameTarget, ViewDimension, graph::PassId},
     render_wgpu::{
         GraphPass, GraphTexture, PooledTextureDescriptor, PostProcessPass, PostProcessViewScope,
         RenderPassContext, WgpuRenderError, begin_color_pass, wgpu,
@@ -137,8 +135,13 @@ impl PostProcessPass for CapturePass {
         self.outputs.clear();
     }
 
-    fn prepare_view(&mut self, world: &World, _: &RenderFramePacket, view: Option<&ExtractedView>) {
-        if let (Some(som), Some(&view)) = (&mut self.som, view) {
+    fn prepare_view(
+        &mut self,
+        world: &World,
+        _: &RenderFramePacket,
+        invocation: nara::render_wgpu::PostProcessInvocation<'_>,
+    ) {
+        if let (Some(som), Some(&view)) = (&mut self.som, invocation.view) {
             som.prepare(world, view);
         }
     }

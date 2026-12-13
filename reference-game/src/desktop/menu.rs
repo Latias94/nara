@@ -607,6 +607,7 @@ mod tests {
         let mut app = App::new();
         app.insert_resource(PilotInput::default()).unwrap();
         let fade = ScreenFadeSettings {
+            enabled: true,
             color: Color::BLACK,
             alpha: 1.0,
         };

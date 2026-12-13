@@ -49,12 +49,13 @@ mod scene_color_mips;
     )
 ))]
 mod surface;
+pub(crate) mod telemetry;
 mod texture_cache;
 #[cfg(feature = "gpu-timestamps")]
 mod timing;
 mod work;
 
-pub use allocation::{GpuAllocation, GpuAllocationId};
+pub use allocation::{GpuAllocation, GpuAllocationId, ResidencyBindGroupCache};
 pub use cache::{
     GpuImageCache, GpuMesh, GpuMeshCache, GpuMeshIndexBuffer, GpuMeshUpload, RenderPipelineCache,
     SamplerCache,
@@ -103,9 +104,10 @@ pub use pass::{
 pub use pipeline_cache::PersistentPipelineCache;
 pub use post_process::{
     BloomMode, BloomSettings, ColorGradingLut, ColorGradingLutError, ColorGradingSettings,
-    CustomPostProcess, FullscreenMaterial, FullscreenMaterialAppExt, FullscreenShader,
-    FxaaSettings, HdrSettings, LutDomain, PostProcessPass, PostProcessSettings, PostProcessStage,
-    PostProcessViewScope, ScreenFadeSettings, SelectionOutline, ToneMapping, VignetteSettings,
+    CustomPostProcess, CustomPostProcessStack, FullscreenMaterial, FullscreenMaterialAppExt,
+    FullscreenShader, FxaaSettings, HdrSettings, LutDomain, PostProcessInvocation, PostProcessPass,
+    PostProcessShaderDiagnostic, PostProcessStage, PostProcessViewScope, ScreenFadeSettings,
+    SelectionOutline, SharpenSettings, ToneMapping, VignetteSettings,
 };
 pub use readback::{ReadbackError, encode_rgba8_png};
 #[cfg(not(target_family = "wasm"))]
@@ -122,12 +124,13 @@ pub use scene_color_mips::SceneColorMips;
 pub use surface::{
     DesktopSurface, SurfaceAcquisition, SurfaceError, SurfaceFrame, SurfaceFrameView,
 };
+pub use telemetry::{GpuDrivenMode, GpuDrivenStats, GpuTelemetry, RenderShaderErrors};
 pub use texture_cache::{PooledTextureDescriptor, TextureCache, TextureCacheStats, TextureLease};
 #[cfg(feature = "gpu-timestamps")]
 pub use timing::{
-    GPU_COUNTER_COUNT, GpuCounterRange, GpuCounterReservationError, GpuFrameTiming, GpuPassTiming,
-    GpuPassTimings, GpuScopeKind, GpuScopeTimings, GpuTimestampProfiler, GpuTimingScope,
-    MAX_PROFILED_SCOPES,
+    GPU_COUNTER_COUNT, GpuCounterRange, GpuCounterReservationError, GpuCounterSample,
+    GpuFrameTiming, GpuPassTiming, GpuPassTimings, GpuProfilerConfig, GpuScopeKind,
+    GpuScopeTimings, GpuTimestampProfiler, GpuTimingScope, MAX_PROFILED_SCOPES,
 };
 pub use work::{
     DeviceLifecycle, DeviceLifecycleState, GpuCallbackHub, GpuEpoch, GpuMap, GpuSubmission,

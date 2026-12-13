@@ -60,6 +60,48 @@ impl PostProcessPass for ProbeBloom {
 }
 
 #[test]
+#[ignore = "requires a native Vulkan adapter"]
+fn soft_2d_bloom_spreads_a_highlight_below_the_hard_cutoff() {
+    let extent = Extent2d::new(17, 17).unwrap();
+    let mut world = World::new();
+    let camera = world.spawn_empty().id();
+    let packet = window_camera_packet(extent, None, Color::BLACK, camera);
+    let mut renderer = vulkan_renderer();
+    install_highlight(&mut renderer, Color::rgb(0.65, 0.25, 0.0));
+    let target = ReadbackTarget::new(&renderer, extent, wgpu::TextureFormat::Rgba8UnormSrgb);
+    let soft = BloomSettings::soft_2d();
+    let [off, hdr, hard_cutoff, glow] = [
+        BloomSettings {
+            enabled: false,
+            ..soft
+        },
+        BloomSettings::hdr(),
+        BloomSettings {
+            soft_knee: 0.0,
+            ..soft
+        },
+        soft,
+    ]
+    .map(|settings| {
+        world.entity_mut(camera).insert(settings);
+        let (pixels, report) =
+            target.draw(&mut renderer, &RenderInput::capture(&world, packet.clone()));
+        assert_eq!(
+            report
+                .pass_ids(packet.target())
+                .contains(&PassId("nara.bloom.extract")),
+            settings.enabled
+        );
+        pixels
+    });
+    assert_eq!(off, hdr);
+    assert_eq!(off, hard_cutoff);
+    let neighbor = 8 * 17 + 9;
+    assert!(glow[neighbor][0] > off[neighbor][0]);
+    write_readback_proof("post-process-soft-2d-bloom.png", extent, &[&off, &glow]);
+}
+
+#[test]
 #[ignore = "requires a native Vulkan WGPU adapter"]
 fn after_bloom_reads_hdr_glow_and_feeds_tone_mapping() {
     let extent = Extent2d::new(17, 17).unwrap();
@@ -102,6 +144,7 @@ fn after_bloom_reads_hdr_glow_and_feeds_tone_mapping() {
                 threshold: 1.0,
                 intensity: 12.0,
                 radius: 8.0,
+                ..BloomSettings::hdr()
             });
         } else {
             entity.remove::<BloomSettings>();
@@ -203,6 +246,8 @@ fn fused_bloom_applies_exposure_before_materializing_half_float_radiance() {
         .spawn((
             HdrSettings::linear(),
             BloomSettings {
+                enabled: true,
+                soft_knee: 0.0,
                 mode: BloomMode::MipChain,
                 threshold: 0.0,
                 intensity: 14.0,

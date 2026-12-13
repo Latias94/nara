@@ -521,6 +521,14 @@ fn shared_rejected_unlit_candidate_keeps_the_pbr_members_shadow_inputs() {
     let view = pass.draws.view(packet.views()[0].id).unwrap();
     assert_eq!(view.opaque().len(), 2);
     assert!(view.cascades(&pass.scene, 128).is_some());
+    renderer.publish_telemetry(&mut world);
+    let errors = world.resource::<nara_render_core::gpu::RenderShaderErrors>();
+    for entity in entities {
+        assert!(matches!(
+            errors.material_pipeline_error(entity),
+            Some(WgpuRenderError::Validation(message)) if message == "candidate failure"
+        ));
+    }
     let pixels = ImageReadback::new(&gpu, image.extent()).read(&gpu, &output);
     assert!(pixels.iter().any(|pixel| pixel[0] > 200 && pixel[1] < 10));
     assert!(pixels.iter().any(|pixel| pixel[1] > 100 && pixel[2] < 100));

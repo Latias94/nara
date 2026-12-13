@@ -131,10 +131,10 @@ pub use reflection_probe::ReflectionProbe3d;
 pub use render_feature::{
     AtmosphereLut, FeatureDescriptor, FeatureFlags, FeatureHook, FeatureLocation,
     FeatureTextureError, FeatureTextureErrorKind, FeatureTextureRead, FeatureTextureWrite,
-    ProjectedLightMask, Render3dShared, RenderFeature3d, RenderFeature3dCascades,
-    RenderFeature3dLightCookies, RenderFeature3dLighting, RenderFeature3dPrepare,
-    RenderFeature3dShadowCasterView, RenderFeature3dStage, RenderFeature3dView, ViewBlackboard,
-    ViewMetadata,
+    ProjectedLightMask, Render3dShared, RenderFeature3d, RenderFeature3dAppExt,
+    RenderFeature3dCascades, RenderFeature3dLightCookies, RenderFeature3dLighting,
+    RenderFeature3dPrepare, RenderFeature3dShadowCasterView, RenderFeature3dStage,
+    RenderFeature3dView, ViewBlackboard, ViewMetadata,
 };
 #[cfg(feature = "wgpu")]
 pub use shadow::{NotShadowCaster, NotShadowReceiver, ShadowBias3d, ShadowConfig3d};
@@ -169,11 +169,12 @@ pub mod prelude {
         MultiMesh3dInstance, MultiMesh3dInstances, NotShadowCaster, NotShadowReceiver, Outline3d,
         PointLight, ProceduralSky, ProjectedLightMask, ReflectionCapture3d, ReflectionCaptureMode,
         ReflectionProbe3d, Render3dCorePlugin, Render3dShared, RenderFeature3d,
-        RenderFeature3dCascades, RenderFeature3dLighting, RenderFeature3dPrepare,
-        RenderFeature3dStage, RenderFeature3dView, RenderLayers, SELECTION_OUTLINE_3D_PASS_ID,
-        ShadowBias3d, ShadowConfig3d, ShadowLodPolicy, SkinnedMesh, Skybox, SpotLight,
-        TemporalJitter3d, ViewBlackboard, ViewFrameContext3d, ViewMetadata, ViewTemporalContext,
-        WindField3d, WorldWind3d, WorldWindState3d, geometry, set_weight_by_name,
+        RenderFeature3dAppExt, RenderFeature3dCascades, RenderFeature3dLighting,
+        RenderFeature3dPrepare, RenderFeature3dStage, RenderFeature3dView, RenderLayers,
+        SELECTION_OUTLINE_3D_PASS_ID, ShadowBias3d, ShadowConfig3d, ShadowLodPolicy, SkinnedMesh,
+        Skybox, SpotLight, TemporalJitter3d, ViewBlackboard, ViewFrameContext3d, ViewMetadata,
+        ViewTemporalContext, WindField3d, WorldWind3d, WorldWindState3d, geometry,
+        set_weight_by_name,
     };
     #[cfg(feature = "runtime")]
     pub use crate::{
@@ -183,7 +184,7 @@ pub mod prelude {
     };
     #[cfg(feature = "wgpu")]
     pub use nara_render_core::prelude::{
-        ColorGradingLut, ColorGradingSettings, FxaaSettings, HdrSettings, PostProcessSettings,
+        ColorGradingLut, ColorGradingSettings, FxaaSettings, HdrSettings, SharpenSettings,
     };
     #[cfg(feature = "runtime")]
     pub use nara_scene::spatial::{GlobalTransform3d, Transform3d, Visibility};

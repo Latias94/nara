@@ -9,7 +9,8 @@ use crate::{
 
 use super::{
     ColorGradingSettings, FxaaSettings, GraphPass, LutDomain, PooledTextureDescriptor,
-    PostProcessPass, PostProcessViewScope, RenderPassContext, SceneComposite, WgpuRenderError,
+    PostProcessInvocation, PostProcessPass, PostProcessViewScope, RenderPassContext,
+    SceneComposite, WgpuRenderError,
     pipeline::{BindingCache, FullscreenPipeline, bind_group, binding, buffer_layout},
     scene_effects::{finite_or, unit},
 };
@@ -55,7 +56,9 @@ impl PostProcessPass for Fxaa {
         cameras(frame, |view| {
             world
                 .get::<FxaaSettings>(view.camera_entity)
-                .is_some_and(|settings| settings.enabled)
+                .is_some_and(|settings| {
+                    settings.enabled && finite_or(settings.max_span_px, 8.0) > 0.0
+                })
         })
     }
 
@@ -63,8 +66,14 @@ impl PostProcessPass for Fxaa {
         self.effect.begin_frame();
     }
 
-    fn prepare_view(&mut self, world: &World, _: &RenderFramePacket, view: Option<&ExtractedView>) {
-        self.settings = view
+    fn prepare_view(
+        &mut self,
+        world: &World,
+        _: &RenderFramePacket,
+        invocation: PostProcessInvocation<'_>,
+    ) {
+        self.settings = invocation
+            .view
             .and_then(|view| world.get::<FxaaSettings>(view.camera_entity))
             .copied()
             .unwrap_or_default();
@@ -165,7 +174,15 @@ impl PostProcessPass for ColorGrading {
         cameras(frame, |view| {
             world
                 .get::<ColorGradingSettings>(view.camera_entity)
-                .is_some_and(|settings| settings.enabled)
+                .is_some_and(|settings| {
+                    settings.enabled
+                        && (settings.lut.is_some()
+                            || finite_or(settings.exposure, 0.0) != 0.0
+                            || finite_or(settings.contrast, 1.0) != 1.0
+                            || finite_or(settings.saturation, 1.0) != 1.0
+                            || finite_or(settings.temperature, 0.0) != 0.0
+                            || finite_or(settings.tint, 0.0) != 0.0)
+                })
         })
     }
 
@@ -175,9 +192,10 @@ impl PostProcessPass for ColorGrading {
         _: &RenderFramePacket,
         _: PooledTextureDescriptor,
         gpu: &super::GpuContext,
-        view: Option<&ExtractedView>,
+        invocation: PostProcessInvocation<'_>,
     ) -> Result<Option<Vec<PooledTextureDescriptor>>, WgpuRenderError> {
-        let lut = view
+        let lut = invocation
+            .view
             .and_then(|view| world.get::<ColorGradingSettings>(view.camera_entity))
             .and_then(|settings| settings.lut.as_ref());
         if lut.is_some_and(|lut| lut.size() > gpu.device().limits().max_texture_dimension_3d) {
@@ -192,8 +210,14 @@ impl PostProcessPass for ColorGrading {
             .retain(|_, (_, used)| self.effect.frame.saturating_sub(*used) <= 2);
     }
 
-    fn prepare_view(&mut self, world: &World, _: &RenderFramePacket, view: Option<&ExtractedView>) {
-        self.settings = view
+    fn prepare_view(
+        &mut self,
+        world: &World,
+        _: &RenderFramePacket,
+        invocation: PostProcessInvocation<'_>,
+    ) {
+        self.settings = invocation
+            .view
             .and_then(|view| world.get::<ColorGradingSettings>(view.camera_entity))
             .cloned()
             .unwrap_or_default();
@@ -396,13 +420,13 @@ impl PostProcessPass for SelectionOutline {
         &mut self,
         world: &World,
         frame: &RenderFramePacket,
-        view: Option<&ExtractedView>,
+        invocation: PostProcessInvocation<'_>,
     ) {
         if let MaskSource::External(mask) = &self.source {
             self.mask = mask(world, frame);
         }
         if let MaskSource::ColoredView(_, width) = self.source
-            && let Some(view) = view
+            && let Some(view) = invocation.view
         {
             self.width_px = finite_or(width(world, view), 1.0).clamp(1.0, 8.0);
         }
