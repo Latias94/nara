@@ -166,11 +166,8 @@ impl TiledNavMesh3d {
             watch.endpoints =
                 [start, goal].map(|point| self.projection_range(point, max_snap_distance));
         }
-        let start = self.project(start, max_snap_distance, filter, false)?;
+        let start = self.path_start(start, max_snap_distance, filter)?;
         let goals = self.goal_faces(goal, max_snap_distance, filter)?;
-        if !self.walkable(start.face, filter) {
-            return None;
-        }
         let position = goals.first()?.position;
         let end_face = |face| goals.binary_search_by_key(&face, |goal| goal.face).ok();
         let minimum = self.minimum_cost(filter);
@@ -452,6 +449,21 @@ impl TiledNavMesh3d {
 
     fn triangle(&self, face: FaceId) -> SurfaceTriangle {
         SurfaceTriangle::new(&self.tiles[&face.tile].mesh, face.triangle)
+    }
+
+    pub(crate) fn can_project_start(
+        &self,
+        point: Vec3,
+        snap: f32,
+        filter: &NavQueryFilter,
+    ) -> bool {
+        self.path_start(point.as_dvec3() - self.source_to_local, snap, filter)
+            .is_some()
+    }
+
+    fn path_start(&self, point: DVec3, snap: f32, filter: &NavQueryFilter) -> Option<Projection> {
+        self.project(point, snap, filter, false)
+            .filter(|start| self.walkable(start.face, filter))
     }
 
     fn project(
@@ -796,7 +808,7 @@ fn midpoint([first, second]: [DVec3; 2]) -> DVec3 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{NavMeshAsset, NavMeshTile3d};
+    use crate::{NavMesh3dAsset, NavMeshTile3d};
 
     #[test]
     fn minimum_cost_uses_only_resident_area_ids_including_filter_overrides() {
@@ -809,7 +821,7 @@ mod tests {
             let mut costs = [4.0; 64];
             costs[63] = 0.125;
             NavMeshTile3d::new(
-                NavMeshAsset::new(
+                NavMesh3dAsset::new(
                     vec![origin, origin + Vec3::X, origin + Vec3::Z],
                     vec![[0, 1, 2]],
                 )

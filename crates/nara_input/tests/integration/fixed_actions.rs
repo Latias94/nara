@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use nara_app::{App, CoreStage, FixedTime, RuntimeTimeSettings};
+use nara_app::{App, CoreStage, FixedTime, RuntimeTimeSettings, SimClock};
 use nara_core::Vec2;
 use nara_ecs::{Res, ResMut, Resource};
 use nara_input::prelude::*;
@@ -228,7 +228,7 @@ fn gameplay_builder_compiles_mixed_device_bindings_and_validates_names() {
     );
 }
 
-fn charging_app(policy: PausePolicy, clock: TriggerClock) -> App {
+fn charging_app(policy: PausePolicy, clock: SimClock) -> App {
     let mut app = App::new();
     app.add_plugin(InputPlugin).unwrap();
     let mut map = ActionMapBuilder::gameplay();
@@ -263,11 +263,7 @@ fn charge_partially(app: &mut App) {
 
 #[test]
 fn freeze_preserves_partial_charge_and_jump_buffer_across_pause() {
-    for clock in [
-        TriggerClock::Real,
-        TriggerClock::Virtual,
-        TriggerClock::Fixed,
-    ] {
+    for clock in [SimClock::Real, SimClock::Virtual, SimClock::Fixed] {
         let mut app = charging_app(PausePolicy::Freeze, clock);
         charge_partially(&mut app);
         assert_eq!(
@@ -321,7 +317,7 @@ fn freeze_preserves_partial_charge_and_jump_buffer_across_pause() {
 #[test]
 fn pause_can_continue_real_triggers_or_discard_gameplay_input() {
     for policy in [PausePolicy::Continue, PausePolicy::Discard] {
-        let mut app = charging_app(policy, TriggerClock::Real);
+        let mut app = charging_app(policy, SimClock::Real);
         charge_partially(&mut app);
         app.world_mut()
             .unwrap()
@@ -355,7 +351,7 @@ fn pause_can_continue_real_triggers_or_discard_gameplay_input() {
 
 #[test]
 fn fixed_hold_crosses_threshold_inside_a_catch_up_frame() {
-    let mut app = charging_app(PausePolicy::Freeze, TriggerClock::Fixed);
+    let mut app = charging_app(PausePolicy::Freeze, SimClock::Fixed);
     #[derive(Default, Resource)]
     struct ChargeTicks(Vec<(u64, bool)>);
     app.init_resource::<ChargeTicks>()

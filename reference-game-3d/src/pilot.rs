@@ -2,15 +2,14 @@ use std::{collections::HashSet, time::Duration};
 
 use nara::{
     animation::{
-        AnimationSet, PropertyAnimationClip, PropertyAnimationClipError, PropertyMarker,
-        PropertyPlaybackMode,
+        AnimationSet, PropertyAnimationClip, PropertyMarker, PropertyPlaybackMode,
         graph::{
             AnimCondition, AnimParam, AnimParameter, AnimationEvent, AnimationGraph,
             AnimationGraphError, AnimationGraphPlayer, AnimationNode, AnimationState, ClipNode,
             StateMachineNode, StateTransition, TransitionSource,
         },
     },
-    app::{App, CoreStage, FixedUpdateSet},
+    app::{App, CoreStage, FixedSimSet, FixedUpdateSet},
     asset::{
         Assets, Handle, add_asset,
         image::{AnisotropyClamp, ImageFormat},
@@ -91,20 +90,19 @@ pub(crate) fn install(app: &mut App) -> GameResult<()> {
             .ok_or_else(|| format!("Relay Vault's model has no {name} clip"))
     };
     let (idle, run, jump) = (clip("Idle")?, clip("Run")?, clip("Jump")?);
-    let run = world
+    world
         .resource::<Assets<PropertyAnimationClip>>()
         .get(run)
         .ok_or("the cooked Run clip is missing")?;
-    let marked_run = with_footsteps(run)?;
-    let run_clip = add_asset(world, marked_run)?;
-    let graph = pilot_graph(idle, run_clip, jump)?;
-    let player = AnimationGraphPlayer::new(add_asset(world, graph)?);
+    let graph = pilot_graph(idle, run, jump)?;
+    let mut player = AnimationGraphPlayer::new(add_asset(world, graph)?);
+    player.set_marker_overlay(run, footstep_markers())?;
     world.entity_mut(visuals).insert(player);
     world.insert_resource(PilotRig {
         player: visuals,
         joints,
         visor,
-        run_clip,
+        run_clip: run,
     });
     install_animation_tick(app)?;
     Ok(())
@@ -132,26 +130,19 @@ pub(crate) fn install_footstep_audio(app: &mut App) -> GameResult<()> {
     app.add_systems(
         CoreStage::FixedUpdate,
         play_footsteps
-            .in_set(FixedUpdateSet::Prepare)
+            .in_set(FixedSimSet::RootMotion)
             .after(AnimationSet::Fixed),
     )?;
     Ok(())
 }
 
-fn with_footsteps(
-    clip: &PropertyAnimationClip,
-) -> Result<PropertyAnimationClip, PropertyAnimationClipError> {
-    let mut markers = clip.markers().to_vec();
-    markers.extend(FOOTSTEPS.map(|(time, name)| PropertyMarker {
-        time,
-        name: name.into(),
-    }));
-    PropertyAnimationClip::new(
-        clip.duration(),
-        clip.mode(),
-        clip.tracks().to_vec(),
-        markers,
-    )
+fn footstep_markers() -> Vec<PropertyMarker> {
+    FOOTSTEPS
+        .map(|(time, name)| PropertyMarker {
+            time,
+            name: name.into(),
+        })
+        .into()
 }
 
 fn play_footsteps(
@@ -348,11 +339,12 @@ mod tests {
             )?)
         };
         let idle = add_asset(world, make_clip(0.0, Duration::from_secs(1))?)?;
-        let run = with_footsteps(&make_clip(2.0, Duration::from_millis(720))?)?;
+        let run = make_clip(2.0, Duration::from_millis(720))?;
         let run_clip = add_asset(world, run)?;
         let jump = add_asset(world, make_clip(1.0, Duration::from_secs(1))?)?;
         let graph = add_asset(world, pilot_graph(idle, run_clip, jump)?)?;
-        let player = AnimationGraphPlayer::new(graph);
+        let mut player = AnimationGraphPlayer::new(graph);
+        player.set_marker_overlay(run_clip, footstep_markers())?;
         let entity = world.spawn((Transform3d::default(), player)).id();
         world.insert_resource(PilotRig {
             player: entity,

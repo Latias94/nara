@@ -1,26 +1,28 @@
 use std::{
     borrow::Cow,
     cmp::Ordering,
-    collections::{BTreeMap, BinaryHeap, HashSet},
+    collections::{BTreeMap, BinaryHeap, HashMap, HashSet},
     sync::Arc,
     time::Duration,
 };
 
-use nara_app::{FixedTime, VirtualTime};
+use nara_app::SimClock;
 use nara_asset::{AssetSlotRevision, Assets, Handle};
 use nara_ecs::{Component, DetectChangesMut, Entity, Local, Messages, QueryState, With, World};
 use nara_reflect::Schema;
 
 use super::{
-    AnimParam, AnimationEvent, AnimationGraph, AnimationGraphError, AnimationStateEvent,
-    AnimationStateEventKind, RootMotion3d, RootMotionDelta,
+    AnimParam, AnimationEvent, AnimationGraph, AnimationGraphError, AnimationPlayId,
+    AnimationStateEvent, AnimationStateEventKind, RootMotion3d, RootMotionDelta,
     definition::State,
     loader::RuntimeNode as Node,
     pose::{Bindings, Motion, MotionScratch, Pose, PoseScratch, Sample},
     root_motion::{RootMotionContext, preserve_owner_plane},
 };
 use crate::{
-    AnimationClock, KeyframeValue, PropertyAnimationClip, PropertyAnimationError,
+    ClockDeltas, KeyframeValue, PropertyAnimationClip, PropertyAnimationClipError,
+    PropertyAnimationError, PropertyMarker,
+    clip::validate_markers,
     player::{
         CommitProperty, PropertySample, commit_properties, read_rest_property, scene_target,
         stage_properties,
@@ -46,9 +48,10 @@ const STATE_EVENTS_PER_TICK: usize = 1024;
 #[derive(Component)]
 pub struct AnimationGraphPlayer {
     graph: Handle<AnimationGraph>,
-    pub clock: AnimationClock,
+    pub clock: SimClock,
     parameters: BTreeMap<String, AnimParam>,
     marker_threshold: f32,
+    marker_overlays: HashMap<Handle<PropertyAnimationClip>, Vec<PropertyMarker>>,
     playing: bool,
     sampling: bool,
     runtime: Option<Playback>,
@@ -64,12 +67,13 @@ pub struct AnimationGraphPlayer {
 
 impl AnimationGraphPlayer {
     #[must_use]
-    pub const fn new(graph: Handle<AnimationGraph>) -> Self {
+    pub fn new(graph: Handle<AnimationGraph>) -> Self {
         Self {
             graph,
-            clock: AnimationClock::Fixed,
+            clock: SimClock::Fixed,
             parameters: BTreeMap::new(),
             marker_threshold: 0.5,
+            marker_overlays: HashMap::new(),
             playing: true,
             sampling: false,
             runtime: None,
@@ -149,6 +153,41 @@ impl AnimationGraphPlayer {
         }
         self.marker_threshold = weight;
         Ok(())
+    }
+
+    /// Replaces this player's runtime marker track for `clip`. Every activation of that clip
+    /// visits the combined tracks on its own clock and with its own play ID. Equal markers
+    /// appear once. Markers beyond the resident clip's duration are skipped, including after
+    /// reload. Replacing the overlay takes effect on the next sample at the current playhead.
+    pub fn set_marker_overlay(
+        &mut self,
+        clip: Handle<PropertyAnimationClip>,
+        mut markers: Vec<PropertyMarker>,
+    ) -> Result<(), PropertyAnimationClipError> {
+        validate_markers(&mut markers, Duration::from_nanos(u64::MAX))?;
+        if markers.is_empty() {
+            self.marker_overlays.remove(&clip);
+        } else {
+            self.marker_overlays.insert(clip, markers);
+        }
+        Ok(())
+    }
+
+    /// Returns the play IDs of the clip nodes with committed samples for this activation.
+    /// A graph can play the same clip on several layers at once.
+    pub fn clip_play_ids(
+        &self,
+        clip: Handle<PropertyAnimationClip>,
+    ) -> impl Iterator<Item = AnimationPlayId> + '_ {
+        self.runtime
+            .iter()
+            .flat_map(|runtime| &runtime.nodes)
+            .filter_map(move |node| match node {
+                NodeState::Clip {
+                    handle, play_id, ..
+                } if *handle == clip => Some(*play_id),
+                _ => None,
+            })
     }
 
     /// Sets the duration of the next graph reload's pose offset. Zero applies an immediate cut.
@@ -236,6 +275,8 @@ enum NodeState {
     #[default]
     New,
     Clip {
+        handle: Handle<PropertyAnimationClip>,
+        play_id: AnimationPlayId,
         elapsed: Duration,
         revision: AssetSlotRevision,
     },
@@ -254,7 +295,14 @@ impl Clone for NodeState {
     fn clone(&self) -> Self {
         match self {
             Self::New => Self::New,
-            Self::Clip { elapsed, revision } => Self::Clip {
+            Self::Clip {
+                handle,
+                play_id,
+                elapsed,
+                revision,
+            } => Self::Clip {
+                handle: *handle,
+                play_id: *play_id,
                 elapsed: *elapsed,
                 revision: revision.clone(),
             },
@@ -447,25 +495,24 @@ pub(crate) fn advance_fixed(
     query: &mut ActiveGraphs,
     scratch: Local<TickScratch>,
 ) {
-    let delta = world.resource::<FixedTime>().delta();
-    advance(world, query, scratch, AnimationClock::Fixed, delta);
+    let deltas = ClockDeltas::fixed(world);
+    advance(world, query, scratch, deltas);
 }
 
-pub(crate) fn advance_virtual(
+pub(crate) fn advance_frame(
     world: &mut World,
     query: &mut ActiveGraphs,
     scratch: Local<TickScratch>,
 ) {
-    let delta = world.resource::<VirtualTime>().delta;
-    advance(world, query, scratch, AnimationClock::Virtual, delta);
+    let deltas = ClockDeltas::frame(world);
+    advance(world, query, scratch, deltas);
 }
 
 fn advance(
     world: &mut World,
     query: &mut ActiveGraphs,
     mut scratch: Local<TickScratch>,
-    clock: AnimationClock,
-    delta: Duration,
+    deltas: ClockDeltas,
 ) {
     let scratch = &mut *scratch;
     scratch.entities.clear();
@@ -475,9 +522,10 @@ fn advance(
         let Some(player) = world.get::<AnimationGraphPlayer>(entity) else {
             continue;
         };
-        if player.clock != clock {
+        let clock = player.clock;
+        let Some(delta) = deltas.get(clock) else {
             continue;
-        }
+        };
 
         scratch.despawned_targets.clear();
         scratch
@@ -520,10 +568,12 @@ fn advance(
             }
             scratch.pending_bindings.clear();
         }
-        if let Some(mut root) = world.get_mut::<RootMotion3d>(entity)
-            && root.delta() != motion
-        {
-            root.set_delta(motion);
+        if let Some(mut root) = world.get_mut::<RootMotion3d>(entity) {
+            if clock == SimClock::Fixed {
+                root.bypass_change_detection().stage_fixed(motion);
+            } else if root.delta() != motion {
+                root.set_delta(motion);
+            }
         }
     }
 }

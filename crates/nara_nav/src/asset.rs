@@ -43,7 +43,7 @@ pub(crate) const MAX_LINKS_PER_FACE: usize = 64;
 /// A walkable triangle surface in scene units. Full XYZ vertex identity keeps overlapping
 /// floors separate. Triangles sharing an indexed edge share a navigation portal.
 #[derive(Clone, Debug)]
-pub struct NavMeshAsset {
+pub struct NavMesh3dAsset {
     source_vertices: Arc<[DVec3]>,
     source_to_local: DVec3,
     local_vertices: OnceLock<Arc<[Vec3]>>,
@@ -56,7 +56,7 @@ pub struct NavMeshAsset {
 }
 
 #[cfg(feature = "3d")]
-impl PartialEq for NavMeshAsset {
+impl PartialEq for NavMesh3dAsset {
     fn eq(&self, other: &Self) -> bool {
         self.source_vertices == other.source_vertices
             && self.source_to_local == other.source_to_local
@@ -118,7 +118,7 @@ pub enum NavMeshError {
 }
 
 #[cfg(feature = "3d")]
-impl NavMeshAsset {
+impl NavMesh3dAsset {
     /// Validates a walkable triangle mesh. Winding is normalized to counterclockwise in XZ.
     /// Use the same vertex indices on both sides of a traversable edge.
     pub fn new(vertices: Vec<Vec3>, triangles: Vec<[u32; 3]>) -> Result<Self, NavMeshError> {

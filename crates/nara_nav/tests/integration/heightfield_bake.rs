@@ -3,8 +3,8 @@ use std::sync::Arc;
 use nara_asset::Heightfield3dAsset;
 use nara_core::{Quat, Vec2, Vec3};
 use nara_nav::{
-    NavMeshAsset, NavMeshQuery, NavReachability,
-    bake::{NavBakeError, NavBakeGeometry, NavBakeSettings, bake_nav_mesh_from_heightfield},
+    NavMesh3dAsset, NavMesh3dQuery, NavReachability,
+    bake::{NavBake3dGeometry, NavBake3dSettings, NavBakeError, bake_nav_mesh_from_heightfield},
 };
 use nara_scene::spatial::Transform3d;
 
@@ -22,10 +22,11 @@ fn gentle_hill_bakes_a_connected_walkable_surface() {
     let crest = transform.transform_point(local_surface(0.0));
     let high = transform.transform_point(local_surface(6.0));
     let mesh =
-        bake_nav_mesh_from_heightfield(&hill, transform, NavBakeSettings::default()).unwrap();
+        bake_nav_mesh_from_heightfield(&hill, transform, NavBake3dSettings::default()).unwrap();
     let cooked = mesh.encode_cooked();
     assert_eq!(&cooked[..6], b"NNAV\x01\x00");
-    let query = NavMeshQuery::new(Arc::new(NavMeshAsset::from_cooked(&cooked).unwrap())).unwrap();
+    let query =
+        NavMesh3dQuery::new(Arc::new(NavMesh3dAsset::from_cooked(&cooked).unwrap())).unwrap();
     assert!(query.project(crest, 0.35).is_some());
     for (from, to) in [(low, crest), (crest, high)] {
         let path = query.find_path(from, to, 0.35).unwrap();
@@ -42,9 +43,9 @@ fn steep_cliff_separates_two_individually_walkable_plateaus() {
     })
     .unwrap();
     let mesh =
-        bake_nav_mesh_from_heightfield(&cliff, Transform3d::IDENTITY, NavBakeSettings::default())
+        bake_nav_mesh_from_heightfield(&cliff, Transform3d::IDENTITY, NavBake3dSettings::default())
             .unwrap();
-    let query = NavMeshQuery::new(Arc::new(mesh)).unwrap();
+    let query = NavMesh3dQuery::new(Arc::new(mesh)).unwrap();
     let low = Vec3::new(-4.0, 0.0, 0.0);
     let high = Vec3::new(4.0, 6.0, 0.0);
     for point in [low, high] {
@@ -61,8 +62,8 @@ fn steep_cliff_separates_two_individually_walkable_plateaus() {
 #[test]
 fn heightfield_append_rejects_invalid_transforms_and_oversized_grids_atomically() {
     let field = Heightfield3dAsset::flat(3, 3, Vec2::splat(8.0), 0.0).unwrap();
-    let settings = NavBakeSettings::default();
-    let mut geometry = NavBakeGeometry::default();
+    let settings = NavBake3dSettings::default();
+    let mut geometry = NavBake3dGeometry::default();
     geometry
         .extend_heightfield(&field, Transform3d::IDENTITY)
         .unwrap();

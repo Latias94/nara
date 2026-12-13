@@ -66,8 +66,8 @@ pub use states::{NextState, OnEnter, OnExit, State, StateTransition, States, in_
 pub use time::{
     FixedCatchUpPolicy, FixedTime, FixedTimeError, FrameExecutionStart, RealTime, RenderTime,
     RuntimeFrameStatus, RuntimeTimeContinuation, RuntimeTimeContinuationError,
-    RuntimeTimeContinuationRejection, RuntimeTimeSettings, TimeFrameError, TimeSettingsError,
-    VirtualTime,
+    RuntimeTimeContinuationRejection, RuntimeTimeSettings, SimClock, TimeFrameError,
+    TimeSettingsError, VirtualTime,
 };
 
 /// Common app, schedule, state, and time imports for game code.
@@ -75,8 +75,8 @@ pub mod prelude {
     pub use crate::{
         App, AppExit, AppExitRequests, CoreStage,
         CoreStage::{First, FixedUpdate, Last, PostUpdate, PreUpdate, Update},
-        FixedPreStep, FixedTime, FixedUpdateSet, NextState, OnEnter, OnExit, Plugin, RealTime,
-        StartupStage,
+        FixedPreStep, FixedSimSet, FixedTime, FixedUpdateSet, NextState, OnEnter, OnExit, Plugin,
+        RealTime, SimClock, StartupStage,
         StartupStage::Scene as Startup,
         State, StateTransition, States, VirtualTime, in_state,
     };
@@ -158,6 +158,7 @@ impl StartupStage {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, ScheduleLabel)]
 pub enum CoreStage {
     First,
+    /// Poll non-render services once per frame, including exact headless frames.
     TaskUpdate,
     PreUpdate,
     FixedUpdate,
@@ -215,11 +216,34 @@ fn is_built_in_schedule(label: InternedScheduleLabel) -> bool {
     built_in_schedules().any(|built_in| built_in == label)
 }
 
+/// Broad fixed-update phases for plugins that span multiple simulation stages.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, SystemSet)]
 pub enum FixedUpdateSet {
     Prepare,
     Simulate,
     Finalize,
+}
+
+/// Ordered simulation stages inside [`CoreStage::FixedUpdate`]. Tick clocks, fixed input
+/// publication, and fixed state transitions are ready before `Input`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, SystemSet)]
+pub enum FixedSimSet {
+    /// Prepare tick input for simulation systems.
+    Input,
+    /// Resolve routes and publish steering.
+    NavPlan,
+    /// Decide and submit gameplay motion and forces.
+    GameplayIntent,
+    /// Solve character movement and submit kinematic targets.
+    CharacterMotor,
+    /// Synchronize and advance physics and publish its results.
+    PhysicsStep,
+    /// Evaluate animation and stage root motion.
+    AnimationSample,
+    /// Publish and consume the sampled root motion.
+    RootMotion,
+    /// Propagate committed local poses and update spatial state.
+    TransformCommit,
 }
 
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
@@ -481,6 +505,23 @@ impl App {
                 .chain(),
         );
         schedules.configure_sets(
+            CoreStage::FixedUpdate,
+            (
+                FixedSimSet::Input.in_set(FixedUpdateSet::Prepare),
+                (
+                    FixedSimSet::NavPlan,
+                    FixedSimSet::GameplayIntent,
+                    FixedSimSet::CharacterMotor,
+                    FixedSimSet::PhysicsStep,
+                    FixedSimSet::AnimationSample,
+                    FixedSimSet::RootMotion,
+                )
+                    .chain()
+                    .in_set(FixedUpdateSet::Simulate),
+                FixedSimSet::TransformCommit.in_set(FixedUpdateSet::Finalize),
+            ),
+        );
+        schedules.configure_sets(
             FrameIntent,
             (FrameIntentSet::Prepare, FrameIntentSet::Collect).chain(),
         );
@@ -553,15 +594,16 @@ impl App {
         self.drive_headless(Duration::ZERO, FrameDrive::DisplayBoundary { paused })
     }
 
-    /// Runs one fixed tick with intent, state transitions, and frame cleanup.
+    /// Runs one fixed tick with service polling, intent, state transitions, and frame cleanup.
     /// Any elapsed-time debt is preserved.
     pub fn step_fixed(&mut self, delta: Duration) -> Result<AppFrameOutcome, AppRunError> {
         self.step_fixed_batch(delta, NonZeroU32::MIN)
     }
 
     /// Runs exact fixed steps as one headless frame, preserving elapsed-time debt.
-    /// Frame intent, frame state transitions, and frame cleanup run once. Fixed states and
-    /// messages advance per tick. An exit request stops the batch after the current tick.
+    /// [`CoreStage::TaskUpdate`], frame intent, frame state transitions, and frame cleanup
+    /// run once. Fixed states and messages advance per tick. An exit request stops the batch
+    /// after the current tick.
     ///
     /// The batch runs [`FixedPreStep`] and [`CoreStage::FixedUpdate`] without `PreUpdate` or
     /// `Update`. Use [`Self::add_fixed_message`] and [`Self::insert_fixed_state`] for gameplay
@@ -1205,7 +1247,10 @@ impl App {
         let status = if time.resuming {
             self.run_fixed_ticks(&mut time, false)?
         } else if time.is_exact() {
-            if let Err(error) = self.frame_schedule(FrameIntent) {
+            if let Err(error) = self
+                .poll_headless_services()
+                .and_then(|()| self.frame_schedule(FrameIntent))
+            {
                 let _ = time.settle(&mut self.world);
                 return Err(error);
             }
@@ -1232,6 +1277,10 @@ impl App {
         self.check_health()
             .map_err(|fault| AppRunError::managed_runtime_fault(&fault))?;
         Ok(AppFrameOutcome { exit, status })
+    }
+
+    fn poll_headless_services(&mut self) -> Result<(), AppRunError> {
+        self.frame_schedule(CoreStage::TaskUpdate)
     }
 
     fn run_fixed_ticks(

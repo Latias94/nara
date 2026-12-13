@@ -2,7 +2,7 @@ use std::{fmt::Debug, num::NonZeroU32, time::Duration};
 
 use nara::{
     app::{CoreStage, FixedTime, FixedUpdateSet},
-    ecs::{IntoScheduleConfigs, Message, MessageReader, Messages, World},
+    ecs::{IntoScheduleConfigs, Message, MessageReader, Messages, SystemParam, World},
     prelude::*,
 };
 
@@ -11,11 +11,16 @@ const STEP: Duration = Duration::from_millis(10);
 #[derive(Debug, PartialEq)]
 struct TickEvents {
     tick: u64,
-    collisions: Vec<CollisionEvent>,
-    sensors: Vec<SensorEvent>,
-    contacts: Vec<ContactEvent>,
-    forces: Vec<ContactForceEvent>,
-    areas: Vec<PhysicsAreaEvent>,
+    collisions2d: Vec<CollisionEvent2d>,
+    sensors2d: Vec<SensorEvent2d>,
+    contacts2d: Vec<ContactEvent2d>,
+    forces2d: Vec<ContactForceEvent2d>,
+    areas2d: Vec<PhysicsAreaEvent2d>,
+    collisions3d: Vec<CollisionEvent3d>,
+    sensors3d: Vec<SensorEvent3d>,
+    contacts3d: Vec<ContactEvent3d>,
+    forces3d: Vec<ContactForceEvent3d>,
+    areas3d: Vec<PhysicsAreaEvent3d>,
 }
 
 #[derive(Resource, Default)]
@@ -112,22 +117,33 @@ fn spawn_fixture(world: &mut World) -> Fixture {
     }
 }
 
-fn record_tick(
-    time: Res<FixedTime>,
-    mut trace: ResMut<EventTrace>,
-    mut collisions: MessageReader<CollisionEvent>,
-    mut sensors: MessageReader<SensorEvent>,
-    mut contacts: MessageReader<ContactEvent>,
-    mut forces: MessageReader<ContactForceEvent>,
-    mut areas: MessageReader<PhysicsAreaEvent>,
-) {
+#[derive(SystemParam)]
+struct PhysicsReaders<'w, 's> {
+    collisions2d: MessageReader<'w, 's, CollisionEvent2d>,
+    sensors2d: MessageReader<'w, 's, SensorEvent2d>,
+    contacts2d: MessageReader<'w, 's, ContactEvent2d>,
+    forces2d: MessageReader<'w, 's, ContactForceEvent2d>,
+    areas2d: MessageReader<'w, 's, PhysicsAreaEvent2d>,
+    collisions3d: MessageReader<'w, 's, CollisionEvent3d>,
+    sensors3d: MessageReader<'w, 's, SensorEvent3d>,
+    contacts3d: MessageReader<'w, 's, ContactEvent3d>,
+    forces3d: MessageReader<'w, 's, ContactForceEvent3d>,
+    areas3d: MessageReader<'w, 's, PhysicsAreaEvent3d>,
+}
+
+fn record_tick(time: Res<FixedTime>, mut trace: ResMut<EventTrace>, mut readers: PhysicsReaders) {
     trace.0.push(TickEvents {
         tick: time.tick(),
-        collisions: collisions.read().copied().collect(),
-        sensors: sensors.read().copied().collect(),
-        contacts: contacts.read().copied().collect(),
-        forces: forces.read().copied().collect(),
-        areas: areas.read().copied().collect(),
+        collisions2d: readers.collisions2d.read().copied().collect(),
+        sensors2d: readers.sensors2d.read().copied().collect(),
+        contacts2d: readers.contacts2d.read().copied().collect(),
+        forces2d: readers.forces2d.read().copied().collect(),
+        areas2d: readers.areas2d.read().copied().collect(),
+        collisions3d: readers.collisions3d.read().copied().collect(),
+        sensors3d: readers.sensors3d.read().copied().collect(),
+        contacts3d: readers.contacts3d.read().copied().collect(),
+        forces3d: readers.forces3d.read().copied().collect(),
+        areas3d: readers.areas3d.read().copied().collect(),
     });
 }
 
@@ -170,18 +186,23 @@ fn run_batched(ticks_per_frame: u32) -> (Fixture, Vec<TickEvents>) {
             .unwrap();
         let world = app.world();
         let latest = world.resource::<EventTrace>().0.last().unwrap();
-        assert_retained(world, &latest.collisions);
-        assert_retained(world, &latest.sensors);
-        assert_retained(world, &latest.contacts);
-        assert_retained(world, &latest.forces);
-        assert_retained(world, &latest.areas);
+        assert_retained(world, &latest.collisions2d);
+        assert_retained(world, &latest.sensors2d);
+        assert_retained(world, &latest.contacts2d);
+        assert_retained(world, &latest.forces2d);
+        assert_retained(world, &latest.areas2d);
+        assert_retained(world, &latest.collisions3d);
+        assert_retained(world, &latest.sensors3d);
+        assert_retained(world, &latest.contacts3d);
+        assert_retained(world, &latest.forces3d);
+        assert_retained(world, &latest.areas3d);
     }
     let trace = std::mem::take(&mut app.world_mut().unwrap().resource_mut::<EventTrace>().0);
     (fixture, trace)
 }
 
 #[test]
-fn shared_physics_events_are_equivalent_across_fixed_step_batches() {
+fn typed_physics_events_are_equivalent_across_fixed_step_batches() {
     let (fixture, trace) = run_batched(1);
     assert_eq!(run_batched(2).1, trace);
     assert_eq!(run_batched(4).1, trace);
@@ -192,95 +213,106 @@ fn shared_physics_events_are_equivalent_across_fixed_step_batches() {
     let (floor_a, floor_b) = pair(fixture.floor, fixture.resting);
     let (area_a, area_b) = pair(fixture.area, fixture.occupant);
     let (gate_a, gate_b) = pair(fixture.gate, fixture.shot);
-    let dimensions = [PhysicsDimension::TwoD, PhysicsDimension::ThreeD];
-    assert_eq!(
-        first.sensors,
-        dimensions.map(|dimension| SensorEvent::Entered {
-            dimension,
-            a: area_a,
-            b: area_b
-        })
-    );
-    assert_eq!(
-        first.areas,
-        dimensions.map(|dimension| PhysicsAreaEvent::Entered {
-            dimension,
-            area: fixture.area,
-            body: fixture.occupant
-        })
-    );
-    assert_eq!(
-        crossing.sensors,
-        dimensions
-            .into_iter()
-            .flat_map(|dimension| [
-                SensorEvent::Entered {
-                    dimension,
-                    a: gate_a,
-                    b: gate_b
-                },
-                SensorEvent::Exited {
-                    dimension,
-                    a: gate_a,
-                    b: gate_b
-                },
-            ])
-            .collect::<Vec<_>>()
-    );
-    assert_eq!(
-        despawn.sensors,
-        dimensions.map(|dimension| SensorEvent::Exited {
-            dimension,
-            a: area_a,
-            b: area_b
-        })
-    );
-    assert_eq!(
-        despawn.collisions,
-        dimensions.map(|dimension| CollisionEvent::Stopped {
-            dimension,
-            a: area_a,
-            b: area_b
-        })
-    );
-    assert_eq!(
-        despawn.areas,
-        dimensions.map(|dimension| PhysicsAreaEvent::Exited {
-            dimension,
-            area: fixture.area,
-            body: fixture.occupant
-        })
-    );
-    assert!(
-        settled.collisions.is_empty()
-            && settled.sensors.is_empty()
-            && settled.contacts.is_empty()
-            && settled.areas.is_empty()
-    );
-
-    for dimension in dimensions {
-        let entered = first
-            .contacts
-            .iter()
-            .find(|event| event.dimension == dimension && (event.a, event.b) == (area_a, area_b))
-            .unwrap();
-        assert!(entered.started && entered.is_sensor && entered.penetration > 0.0);
-        assert!(despawn.contacts.contains(&ContactEvent {
-            started: false,
-            ..*entered
-        }));
-        for tick in &trace {
-            assert!(
-                tick.forces.iter().any(|event| event.dimension == dimension
-                    && (event.a, event.b) == (floor_a, floor_b)
-                    && event.total_force_magnitude > 0.0),
-                "{dimension:?} tick {tick:?}"
+    macro_rules! check_dimension {
+        ($collisions:ident, $sensors:ident, $contacts:ident, $forces:ident, $areas:ident, $collision:ident, $sensor:ident, $area:ident, $point:ty) => {
+            assert_eq!(
+                first.$sensors,
+                [$sensor::Entered {
+                    a: area_a,
+                    b: area_b
+                }]
             );
-        }
+            assert_eq!(
+                first.$areas,
+                [$area::Entered {
+                    area: fixture.area,
+                    body: fixture.occupant
+                }]
+            );
+            assert_eq!(
+                crossing.$sensors,
+                [
+                    $sensor::Entered {
+                        a: gate_a,
+                        b: gate_b
+                    },
+                    $sensor::Exited {
+                        a: gate_a,
+                        b: gate_b
+                    },
+                ]
+            );
+            assert_eq!(
+                despawn.$sensors,
+                [$sensor::Exited {
+                    a: area_a,
+                    b: area_b
+                }]
+            );
+            assert_eq!(
+                despawn.$areas,
+                [$area::Exited {
+                    area: fixture.area,
+                    body: fixture.occupant
+                }]
+            );
+            assert_eq!(
+                first.$collisions,
+                [$collision::Started {
+                    a: floor_a,
+                    b: floor_b
+                }]
+            );
+            assert_eq!(
+                first.$collisions[0].other(fixture.floor),
+                Some(fixture.resting)
+            );
+            assert!(crossing.$collisions.is_empty());
+            assert!(despawn.$collisions.is_empty());
+            assert_eq!(first.$contacts.len(), 1);
+            let entered = first.$contacts[0];
+            assert!(entered.started);
+            assert_eq!((entered.a, entered.b), (floor_a, floor_b));
+            let point: $point = entered.point;
+            assert!(point.is_finite() && entered.normal.is_finite());
+            assert!(crossing.$contacts.is_empty() && despawn.$contacts.is_empty());
+            assert!(
+                settled.$collisions.is_empty()
+                    && settled.$sensors.is_empty()
+                    && settled.$contacts.is_empty()
+                    && settled.$areas.is_empty()
+            );
+            for tick in &trace {
+                assert!(
+                    tick.$forces
+                        .iter()
+                        .any(|event| (event.a, event.b) == (floor_a, floor_b)
+                            && event.total_force_magnitude > 0.0),
+                    "{tick:?}"
+                );
+            }
+        };
     }
-    for event in trace.iter().flat_map(|tick| &tick.contacts) {
-        if event.dimension == PhysicsDimension::TwoD {
-            assert_eq!((event.point.z, event.normal.z), (0.0, 0.0));
-        }
-    }
+    check_dimension!(
+        collisions2d,
+        sensors2d,
+        contacts2d,
+        forces2d,
+        areas2d,
+        CollisionEvent2d,
+        SensorEvent2d,
+        PhysicsAreaEvent2d,
+        Vec2
+    );
+    check_dimension!(
+        collisions3d,
+        sensors3d,
+        contacts3d,
+        forces3d,
+        areas3d,
+        CollisionEvent3d,
+        SensorEvent3d,
+        PhysicsAreaEvent3d,
+        Vec3
+    );
 }

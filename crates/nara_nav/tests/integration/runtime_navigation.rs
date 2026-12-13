@@ -5,8 +5,9 @@ use nara_asset::AssetPlugin;
 use nara_core::{Quat, Vec3};
 use nara_ecs::Entity;
 use nara_nav::{
-    Nav3dPlugin, NavAgent3d, NavAreaId, NavAreaMask, NavMeshAsset, NavMeshQuery, NavObstacle3d,
-    NavQueryError, NavQueryFilter, NavRaycastOutcome, NavReachability, OffMeshLink3d,
+    MotionMode, Nav3dPlugin, NavAgent3d, NavAreaId, NavAreaMask, NavMesh3dAsset, NavMesh3dQuery,
+    NavObstacle3d, NavQueryError, NavQueryFilter, NavRaycastOutcome3d, NavReachability,
+    OffMeshLink3d,
 };
 use nara_scene::spatial::{ChildOf, GlobalTransform3d, Spatial3dPlugin, Transform3d};
 
@@ -16,7 +17,7 @@ fn ground(x: f32, z: f32) -> Vec3 {
     Vec3::new(x, 0.0, z)
 }
 
-fn rectangles(tiles: &[(Vec3, Vec3)]) -> NavMeshAsset {
+fn rectangles(tiles: &[(Vec3, Vec3)]) -> NavMesh3dAsset {
     let mut vertices = Vec::new();
     let mut triangles = Vec::new();
     for &(lo, hi) in tiles {
@@ -29,10 +30,10 @@ fn rectangles(tiles: &[(Vec3, Vec3)]) -> NavMeshAsset {
         ]);
         triangles.extend([[first, first + 1, first + 2], [first, first + 2, first + 3]]);
     }
-    NavMeshAsset::new(vertices, triangles).unwrap()
+    NavMesh3dAsset::new(vertices, triangles).unwrap()
 }
 
-fn grid(width: u32, depth: u32, keep: impl Fn(u32, u32) -> bool) -> NavMeshAsset {
+fn grid(width: u32, depth: u32, keep: impl Fn(u32, u32) -> bool) -> NavMesh3dAsset {
     let vertices = (0..=depth)
         .flat_map(|z| (0..=width).map(move |x| ground(x as f32, z as f32)))
         .collect();
@@ -48,14 +49,14 @@ fn grid(width: u32, depth: u32, keep: impl Fn(u32, u32) -> bool) -> NavMeshAsset
             }
         }
     }
-    NavMeshAsset::new(vertices, triangles).unwrap()
+    NavMesh3dAsset::new(vertices, triangles).unwrap()
 }
 
-fn query(mesh: NavMeshAsset) -> NavMeshQuery {
-    NavMeshQuery::new(Arc::new(mesh)).unwrap()
+fn query(mesh: NavMesh3dAsset) -> NavMesh3dQuery {
+    NavMesh3dQuery::new(Arc::new(mesh)).unwrap()
 }
 
-fn app(nav: NavMeshQuery) -> App {
+fn app(nav: NavMesh3dQuery) -> App {
     let mut app = App::new();
     app.add_plugin(AssetPlugin).unwrap();
     app.add_plugin(Nav3dPlugin).unwrap();
@@ -75,8 +76,8 @@ fn agent(app: &App, entity: Entity) -> &NavAgent3d {
     app.world().get::<NavAgent3d>(entity).unwrap()
 }
 
-fn nav(app: &App) -> &NavMeshQuery {
-    app.world().resource::<NavMeshQuery>()
+fn nav(app: &App) -> &NavMesh3dQuery {
+    app.world().resource::<NavMesh3dQuery>()
 }
 
 fn spawn(app: &mut App, start: Vec3, agent: NavAgent3d) -> Entity {
@@ -304,17 +305,17 @@ fn typed_spatial_queries_distinguish_missing_blocked_and_clear_surfaces() {
     let start = ground(0.25, 0.25);
     let across_portal = ground(0.75, 0.75);
     let outside = ground(1.75, 0.25);
-    let empty = NavMeshQuery::default();
+    let empty = NavMesh3dQuery::default();
     assert_eq!(
         empty.raycast_outcome(start, across_portal),
-        NavRaycastOutcome::NoSurface
+        NavRaycastOutcome3d::NoSurface
     );
     assert_eq!(
         empty.reachability(start, across_portal, 0.0),
         NavReachability::Unknown
     );
 
-    let mesh = NavMeshAsset::new(
+    let mesh = NavMesh3dAsset::new(
         vec![Vec3::ZERO, Vec3::X, Vec3::Z, Vec3::X + Vec3::Z],
         vec![[0, 2, 1], [1, 3, 2]],
     )
@@ -323,7 +324,7 @@ fn typed_spatial_queries_distinguish_missing_blocked_and_clear_surfaces() {
     let nav = query(mesh);
     assert_eq!(
         nav.raycast_outcome(start, across_portal),
-        NavRaycastOutcome::Clear
+        NavRaycastOutcome3d::Clear
     );
     assert!(nav.raycast(start, across_portal).is_none());
     assert!(matches!(
@@ -332,7 +333,7 @@ fn typed_spatial_queries_distinguish_missing_blocked_and_clear_surfaces() {
     ));
     assert_eq!(
         nav.raycast_outcome(outside, start),
-        NavRaycastOutcome::NoSurface
+        NavRaycastOutcome3d::NoSurface
     );
     assert!(nav.raycast(outside, start).is_none());
     assert_eq!(
@@ -346,7 +347,7 @@ fn typed_spatial_queries_distinguish_missing_blocked_and_clear_surfaces() {
     let hit = nav.raycast(start, outside).unwrap();
     assert_eq!(
         nav.raycast_outcome(start, outside),
-        NavRaycastOutcome::Hit(hit)
+        NavRaycastOutcome3d::Hit(hit)
     );
     assert!(hit.point.abs_diff_eq(ground(1.0, 0.25), 1e-6));
 
@@ -354,7 +355,7 @@ fn typed_spatial_queries_distinguish_missing_blocked_and_clear_surfaces() {
     blocked.area_mask = NavAreaMask::NONE;
     assert_eq!(
         nav.raycast_outcome_with_filter(start, across_portal, &blocked),
-        NavRaycastOutcome::NoSurface
+        NavRaycastOutcome3d::NoSurface
     );
     assert_eq!(
         nav.reachability_with_filter(start, across_portal, 0.0, &blocked),
@@ -448,8 +449,8 @@ fn fixed_step_accelerates_turns_slows_and_leaves_manual_agents_alone() {
     let manual_start = ground(1.5, 5.0);
     let manual_goal = ground(7.5, 5.0);
     let route = nav.find_path(manual_start, manual_goal, 0.0).unwrap();
-    let mut manual = NavAgent3d::default();
-    manual.set_path(route.clone());
+    let mut manual = NavAgent3d::default().with_motion_mode(MotionMode::Manual);
+    manual.follow_path(route.clone());
     let mut app = app(nav);
     let manual = spawn(&mut app, manual_start, manual);
     let entity = spawn(
@@ -492,20 +493,50 @@ fn fixed_step_accelerates_turns_slows_and_leaves_manual_agents_alone() {
     let reroute = ground(8.5, 4.0);
     let world = app.world_mut().unwrap();
     let mut steering = world.get_mut::<NavAgent3d>(entity).unwrap();
-    steering.set_target(reroute);
-    steering.auto_move_transform = false;
+    steering.set_destination(reroute);
+    steering.motion_mode = MotionMode::Velocity;
     tick(&mut app);
-    assert_eq!(agent(&app, entity).target(), Some(reroute));
+    assert_eq!(agent(&app, entity).destination(), Some(reroute));
     assert!(agent(&app, entity).velocity().length() > 0.0);
     assert!(pose(&app, entity).translation.abs_diff_eq(goal, 1e-4));
     app.world_mut()
         .unwrap()
         .get_mut::<NavAgent3d>(entity)
         .unwrap()
-        .clear_target();
+        .stop();
     tick(&mut app);
     assert!(agent(&app, entity).is_finished());
     assert_eq!(agent(&app, entity).velocity(), Vec3::ZERO);
+}
+
+#[test]
+fn agent_reprojects_after_entering_the_mesh() {
+    let mut app = app(query(grid(6, 4, |_, _| true)));
+    let start = ground(-3.0, 1.5);
+    let goal = ground(4.0, 1.5);
+    let entity = spawn(
+        &mut app,
+        start,
+        NavAgent3d::autonomous(goal).with_auto_repath(false),
+    );
+    tick(&mut app);
+    let waiting = agent(&app, entity);
+    assert_eq!(waiting.destination(), Some(goal));
+    assert!(!waiting.has_path());
+    assert_eq!(waiting.velocity(), Vec3::ZERO);
+    let entry = ground(1.0, 1.5);
+    app.world_mut()
+        .unwrap()
+        .get_mut::<Transform3d>(entity)
+        .unwrap()
+        .translation = entry;
+    tick(&mut app);
+    assert!(agent(&app, entity).has_path());
+    assert!(pose(&app, entity).translation.x > entry.x);
+    for _ in 0..40 {
+        tick(&mut app);
+    }
+    assert!(pose(&app, entity).translation.abs_diff_eq(goal, 0.001));
 }
 
 #[test]
@@ -727,7 +758,7 @@ fn disabled_repath_stops_an_invalid_route_and_lower_carves_spare_the_upper_floor
     for floor in [low, high] {
         app.world_mut()
             .unwrap()
-            .resource_mut::<NavMeshQuery>()
+            .resource_mut::<NavMesh3dQuery>()
             .add_off_mesh_link(link(from + floor, to + floor, 1.0, NavAreaId(0), 10), 0.0)
             .unwrap();
     }
@@ -780,7 +811,7 @@ fn the_plugin_crosses_a_link_and_finishes_a_committed_crossing_after_removal() {
                 assert!(
                     app.world_mut()
                         .unwrap()
-                        .resource_mut::<NavMeshQuery>()
+                        .resource_mut::<NavMesh3dQuery>()
                         .remove_off_mesh_link(id)
                 );
             }

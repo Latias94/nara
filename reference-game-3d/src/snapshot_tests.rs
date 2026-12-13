@@ -192,7 +192,7 @@ fn snapshot_mount_imports_project_products_without_an_archive() -> GameResult<()
     let scene = product(&source, VAULT_SCENE, NpakEntryKind::Scene)?;
     assert!(scene.starts_with(b"NSCN"));
     let nav = product(&source, drone::VAULT_NAV, NpakEntryKind::NavMesh3d)?;
-    assert!(!NavMeshAsset::from_cooked(&nav)?.triangles().is_empty());
+    assert!(!NavMesh3dAsset::from_cooked(&nav)?.triangles().is_empty());
     assert!(!root.join(".nara").exists());
     let app = room_app(&source)?;
     assert_eq!(patrol_leg(&app).len(), 2);
@@ -874,7 +874,7 @@ fn assert_cell(app: &App, center: Vec3) {
 
 fn patrol_leg(app: &App) -> Vec<Vec3> {
     app.world()
-        .resource::<NavMeshQuery>()
+        .resource::<NavMesh3dQuery>()
         .find_path(drone::STOPS[1], drone::STOPS[2], 0.26)
         .expect("the maintenance drone must still reach both stops")
         .points()

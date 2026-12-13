@@ -18,10 +18,10 @@ use nara::{
         replay::ReplayCausalEvent,
     },
     physics3d::{
-        Ccd3d, CharacterConfig3d, CharacterController3d, Collider3d, CollisionEvent,
-        CollisionGroups3d, Damping3d, ExternalForce3d, GravityScale3d, Joint3d, JointKind3d,
-        Physics3dSet, PhysicsDimension, PhysicsPose3d, PhysicsQueryFilter3d, PhysicsWorld3d,
-        RigidBody3d, Sensor3d, Teleport3d, Velocity3d,
+        Ccd3d, CharacterConfig3d, CharacterController3d, Collider3d, CollisionGroups3d, Damping3d,
+        ExternalForce3d, GravityScale3d, Joint3d, JointKind3d, Physics3dSet, PhysicsPose3d,
+        PhysicsQueryFilter3d, PhysicsWorld3d, RigidBody3d, Sensor3d, SensorEvent3d, Teleport3d,
+        Velocity3d,
     },
     scene::{
         SceneManager,
@@ -252,7 +252,7 @@ pub(crate) fn install(app: &mut App) -> GameResult<()> {
         )?
         .add_systems(
             CoreStage::FixedUpdate,
-            resolve_collisions.in_set(FixedUpdateSet::Finalize),
+            resolve_sensor_overlaps.in_set(FixedUpdateSet::Finalize),
         )?;
     Ok(())
 }
@@ -614,17 +614,16 @@ fn release_gate(commands: &mut Commands, run: &mut Run, hinge: &mut Joint3d) {
     run.phase = Phase::Escape;
 }
 
-fn started(a: Entity, b: Entity) -> CollisionEvent {
-    CollisionEvent::Started {
-        dimension: PhysicsDimension::ThreeD,
+fn started(a: Entity, b: Entity) -> SensorEvent3d {
+    SensorEvent3d::Entered {
         a: a.min(b),
         b: a.max(b),
     }
 }
 
-fn resolve_collisions(
+fn resolve_sensor_overlaps(
     mut commands: Commands,
-    mut collisions: MessageReader<CollisionEvent>,
+    mut sensors: MessageReader<SensorEvent3d>,
     mut trace: Option<ResMut<ReplayTrace>>,
     mut run: ResMut<Run>,
     mut joints: Query<&mut Joint3d>,
@@ -637,7 +636,7 @@ fn resolve_collisions(
         exit,
         station: _,
     } = run.actors;
-    for &event in collisions.read() {
+    for &event in sensors.read() {
         if run.paused {
             continue;
         }
@@ -769,17 +768,16 @@ fn prove_route(app: &mut App) -> GameResult<()> {
         .ok_or("the charged shot did not create a pulse")?;
     let mut events = app
         .world()
-        .resource::<Messages<CollisionEvent>>()
+        .resource::<Messages<SensorEvent3d>>()
         .get_cursor_current();
     send_key(app, KeyE, Released)?;
     step(app, 1)?;
     let started = started(pulse.entity, actors.relay);
-    let stopped = CollisionEvent::Stopped {
-        dimension: PhysicsDimension::ThreeD,
+    let stopped = SensorEvent3d::Exited {
         a: pulse.entity.min(actors.relay),
         b: pulse.entity.max(actors.relay),
     };
-    let messages = app.world().resource::<Messages<CollisionEvent>>();
+    let messages = app.world().resource::<Messages<SensorEvent3d>>();
     require(
         app,
         events

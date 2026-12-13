@@ -1,7 +1,7 @@
 use std::{collections::HashMap, sync::Arc};
 
 use glam::DVec2;
-use nara_asset::{AssetProductRef, AssetServer, AssetSlotRevision, Assets};
+use nara_asset::{AssetProductRef, AssetServer, AssetSlotRevision, Assets, Handle};
 use nara_core::Vec2;
 use nara_ecs::{DetectChangesMut, Res, ResMut, Resource};
 
@@ -15,7 +15,7 @@ mod funnel;
 pub(crate) mod surface;
 
 pub use surface::{NavRaycastHit2d, NavRaycastOutcome2d};
-use surface::{Triangle, walkable};
+use surface::{Projection, Triangle, walkable};
 
 /// World-space XY waypoints and the off-mesh segments between them.
 #[derive(Clone, Debug)]
@@ -67,6 +67,7 @@ pub struct NavMesh2dQuery {
     link_bound: f64,
     generation: Arc<()>,
     binding: Option<AssetBinding>,
+    bound_handle: Option<(Handle<NavMesh2dAsset>, Option<AssetSlotRevision>)>,
 }
 
 impl NavMesh2dQuery {
@@ -101,6 +102,36 @@ impl NavMesh2dQuery {
     #[must_use]
     pub fn mesh(&self) -> Option<&NavMesh2dAsset> {
         self.mesh.as_deref()
+    }
+
+    /// Follows a typed asset slot. The plugin installs the mesh when it is resident and
+    /// refreshes it on publication. Unavailable or invalid replacements keep the current mesh.
+    pub fn bind_handle(&mut self, handle: Handle<NavMesh2dAsset>) {
+        if self
+            .bound_handle
+            .as_ref()
+            .is_none_or(|(bound, _)| *bound != handle)
+        {
+            self.bound_handle = Some((handle, None));
+        }
+        self.binding = None;
+    }
+
+    fn refresh_handle(&mut self, assets: &Assets<NavMesh2dAsset>) -> Result<bool, NavMeshError> {
+        let Some((handle, previous)) = &self.bound_handle else {
+            return Ok(false);
+        };
+        let Some(asset) = assets.get(*handle) else {
+            return Ok(false);
+        };
+        let revision = assets.slot_revision(*handle);
+        if previous.as_ref() == Some(&revision) {
+            return Ok(false);
+        }
+        let mut replacement = Self::new(Arc::new(asset.clone()))?;
+        replacement.bound_handle = Some((*handle, Some(revision)));
+        *self = replacement;
+        Ok(true)
     }
 
     /// Refreshes a resident product. Missing products leave the current surface usable.
@@ -200,13 +231,7 @@ impl NavMesh2dQuery {
         if !goal.is_finite() {
             return None;
         }
-        let project = |point| {
-            mesh.surface_index()
-                .project(point, max_snap_distance, |id| {
-                    Some(walkable(mesh, id, filter))
-                })
-                .filter(|hit| walkable(mesh, hit.triangle, filter))
-        };
+        let project = |point| project_endpoint(mesh, point, max_snap_distance, filter);
         let start = project(start)?;
         let end = project(goal);
         if !allow_partial {
@@ -324,6 +349,16 @@ impl NavMesh2dQuery {
         &self.generation
     }
 
+    pub(crate) fn can_project_start(
+        &self,
+        point: Vec2,
+        snap: f32,
+        filter: &NavQueryFilter,
+    ) -> bool {
+        self.mesh()
+            .is_some_and(|mesh| project_endpoint(mesh, point, snap, filter).is_some())
+    }
+
     fn crossing<'a>(
         &self,
         mesh: &'a NavMesh2dAsset,
@@ -374,19 +409,30 @@ impl NavMesh2dQuery {
     }
 }
 
+fn project_endpoint(
+    mesh: &NavMesh2dAsset,
+    point: Vec2,
+    snap: f32,
+    filter: &NavQueryFilter,
+) -> Option<Projection> {
+    mesh.surface_index()
+        .project(point, snap, |id| Some(walkable(mesh, id, filter)))
+        .filter(|hit| walkable(mesh, hit.triangle, filter))
+}
+
 pub(crate) fn refresh_bound_mesh(
     mut query: ResMut<NavMesh2dQuery>,
     server: Res<AssetServer>,
     assets: Res<Assets<NavMesh2dAsset>>,
 ) {
-    let Some((product, _)) = query.asset_binding() else {
-        return;
+    let changed = if let Some((product, _)) = query.asset_binding() {
+        query
+            .bypass_change_detection()
+            .refresh_from_assets(product, &server, &assets)
+    } else {
+        query.bypass_change_detection().refresh_handle(&assets)
     };
-    if query
-        .bypass_change_detection()
-        .refresh_from_assets(product, &server, &assets)
-        .is_ok_and(|changed| changed)
-    {
+    if changed.is_ok_and(|changed| changed) {
         query.set_changed();
     }
 }

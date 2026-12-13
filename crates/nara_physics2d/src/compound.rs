@@ -5,7 +5,7 @@ use nara_ecs::Component;
 use nara_scene::spatial::Transform2d;
 use rapier2d::{math::Pose, prelude::SharedShape};
 
-use crate::{Collider2d, PhysicsError, native_vector, validate_local_shape, validate_shape_pose};
+use crate::{Collider2d, PhysicsError2d, native_vector, validate_local_shape, validate_shape_pose};
 
 /// One axis-aligned box in a compound collider's local space, in scene units.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -27,10 +27,10 @@ pub struct CompoundCollider2d {
 
 impl CompoundCollider2d {
     /// Validates nonempty local geometry and builds its reusable collision shape.
-    pub fn new(boxes: impl Into<Arc<[CompoundBox2d]>>) -> Result<Self, PhysicsError> {
+    pub fn new(boxes: impl Into<Arc<[CompoundBox2d]>>) -> Result<Self, PhysicsError2d> {
         let boxes = boxes.into();
         if boxes.is_empty() {
-            return Err(PhysicsError::InvalidCollider);
+            return Err(PhysicsError2d::InvalidCollider);
         }
         let mut parts = Vec::with_capacity(boxes.len());
         for part in boxes.iter() {

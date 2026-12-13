@@ -7,15 +7,15 @@ use std::{
 };
 
 use nara_app::{
-    AddPluginsError, App, AppExit, AppExitRequests, CoreStage, FixedCatchUpPolicy, FixedTime,
-    FixedUpdateSet, FrameCleanup, FrameIntent, Plugin, PluginCategory, PluginDeclaration,
-    PluginDefinition, PluginDefinitionId, PluginError, PluginGroup, PluginGroupBuilder, PluginId,
-    PluginPlanError, PluginPreflightContext, PluginSchemaProviderId, RealTime, RenderTime,
-    RuntimeCandidateRetirementState, RuntimeCloseContext, RuntimeCloseParticipant,
-    RuntimeCloseParticipantError, RuntimeCloseParticipantId, RuntimeClosePolicy,
-    RuntimeCloseProgress, RuntimeControl, RuntimeControlRequestResult, RuntimeFault,
-    RuntimeFaultKind, RuntimeFaultReporter, RuntimeInstance, RuntimeStartError, RuntimeState,
-    RuntimeTimeSettings, StartupStage,
+    AddPluginsError, App, AppExit, AppExitRequests, CoreStage, FixedCatchUpPolicy, FixedSimSet,
+    FixedTime, FixedUpdateSet, FrameCleanup, FrameIntent, Plugin, PluginCategory,
+    PluginDeclaration, PluginDefinition, PluginDefinitionId, PluginError, PluginGroup,
+    PluginGroupBuilder, PluginId, PluginPlanError, PluginPreflightContext, PluginSchemaProviderId,
+    RealTime, RenderTime, RuntimeCandidateRetirementState, RuntimeCloseContext,
+    RuntimeCloseParticipant, RuntimeCloseParticipantError, RuntimeCloseParticipantId,
+    RuntimeClosePolicy, RuntimeCloseProgress, RuntimeControl, RuntimeControlRequestResult,
+    RuntimeFault, RuntimeFaultKind, RuntimeFaultReporter, RuntimeInstance, RuntimeStartError,
+    RuntimeState, RuntimeTimeSettings, StartupStage,
 };
 use nara_ecs::{Commands, Res, ResMut, Resource, World, schedule::IntoScheduleConfigs};
 
@@ -31,6 +31,10 @@ fn headless_startup_and_exact_steps_share_the_same_world() {
     app.init_resource::<Trace>().unwrap();
     app.add_systems(StartupStage::Scene, |mut trace: ResMut<Trace>| {
         trace.0.push("startup")
+    })
+    .unwrap();
+    app.add_systems(CoreStage::TaskUpdate, |mut trace: ResMut<Trace>| {
+        trace.0.push("services")
     })
     .unwrap();
     app.add_systems(FrameIntent, |mut trace: ResMut<Trace>| {
@@ -65,11 +69,42 @@ fn headless_startup_and_exact_steps_share_the_same_world() {
     assert_eq!(
         app.world().resource::<Trace>().0,
         [
-            "startup", "intent", "fixed", "cleanup", "intent", "fixed", "cleanup"
+            "startup", "services", "intent", "fixed", "cleanup", "services", "intent", "fixed",
+            "cleanup"
         ]
     );
     assert_eq!(app.run().unwrap(), AppExit::Requested);
     app.finish().unwrap();
+}
+
+#[test]
+fn exact_and_elapsed_steps_share_the_ordered_simulation_stages() {
+    let stages = [
+        (FixedSimSet::Input, "input"),
+        (FixedSimSet::NavPlan, "nav"),
+        (FixedSimSet::GameplayIntent, "gameplay"),
+        (FixedSimSet::CharacterMotor, "motor"),
+        (FixedSimSet::PhysicsStep, "physics"),
+        (FixedSimSet::AnimationSample, "animation"),
+        (FixedSimSet::RootMotion, "root motion"),
+        (FixedSimSet::TransformCommit, "transform"),
+    ];
+    for drive in [App::step_fixed, App::update_with_delta] {
+        let mut app = App::new();
+        app.init_resource::<Trace>().unwrap();
+        for (stage, label) in stages.into_iter().rev() {
+            app.add_systems(
+                CoreStage::FixedUpdate,
+                (move |mut trace: ResMut<Trace>| trace.0.push(label)).in_set(stage),
+            )
+            .unwrap();
+        }
+        drive(&mut app, FixedTime::DEFAULT_TIMESTEP).unwrap();
+        assert_eq!(
+            app.world().resource::<Trace>().0,
+            stages.map(|(_, label)| label)
+        );
+    }
 }
 
 #[test]

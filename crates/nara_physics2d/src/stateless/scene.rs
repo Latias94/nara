@@ -11,7 +11,7 @@ use rapier2d::{
     },
 };
 
-use crate::{PhysicsError, query::validate_ray, scene_vector};
+use crate::{PhysicsError2d, query::validate_ray, scene_vector};
 
 use super::{
     CollisionError, StaticColliderId, StaticQueryFilter, StaticRayHit, StaticShapeContact,
@@ -169,12 +169,12 @@ impl StaticCollisionScene {
             return Err(CollisionError::InvalidClearance);
         }
         if !valid_pose(&pose) {
-            return Err(PhysicsError::InvalidPose.into());
+            return Err(PhysicsError2d::InvalidPose.into());
         }
         let bounds = shape.compute_aabb(&pose);
         let size = bounds.extents().max_element();
         if !finite_bounds(&bounds) || size <= 0.0 {
-            return Err(PhysicsError::InvalidCollider.into());
+            return Err(PhysicsError2d::InvalidCollider.into());
         }
         let search_bounds = bounds.loosened(max_clearance);
         if !finite_bounds(&search_bounds) {

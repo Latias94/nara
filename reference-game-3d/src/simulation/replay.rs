@@ -26,7 +26,7 @@ use super::{
     App, BevyError, CoreStage, Duration, FixedTime, FixedUpdateSet, GameResult,
     IntoScheduleConfigs, Joint3d, Phase, Query, ReplayTrace, Res, Run, RuntimeAssetSource,
     Transform3d, VAULT_SCENE, Vec3, Velocity3d, World, headless_app, prove_route, require,
-    resolve_collisions,
+    resolve_sensor_overlaps,
 };
 
 pub(super) const COOK_DIGEST_DOMAIN: &str = "nara.replay.npak.v1";
@@ -156,7 +156,7 @@ pub(crate) fn verify(source: &RuntimeAssetSource, metadata: &ReplayMetadata) -> 
     playback.add_systems(
         CoreStage::FixedUpdate,
         check_checkpoint
-            .after(resolve_collisions)
+            .after(resolve_sensor_overlaps)
             .in_set(FixedUpdateSet::Finalize),
     )?;
     let (actual, replay_time) = play(playback, &expected, metadata)?;

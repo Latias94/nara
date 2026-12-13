@@ -6,8 +6,8 @@
 //! transforms, and dynamic velocities from the latest step.
 //! [`Joint2d`] connects simulated bodies. [`Ccd2d`] enables continuous collision detection for
 //! fast dynamic bodies.
-//! Add [`CharacterMotor2d`] alongside a [`TopDownCharacter`] or [`PlatformerCharacter`] to drive
-//! a root kinematic body from ECS. Read the result in [`CharacterState2d`].
+//! Add [`CharacterMotor2d`] and a [`Collider2d`] to drive a root kinematic body. Read the
+//! result in [`CharacterState2d`]. Read fixed messages after [`nara_app::FixedSimSet::PhysicsStep`].
 //! Use [`PhysicsInterpolation`] to smooth local transforms for rendering. Fixed gameplay can read
 //! committed poses through [`PhysicsWorld2d::body_pose`] or author motion in fixed preparation,
 //! after [`Physics2dSet::RestoreTransforms`].
@@ -46,6 +46,7 @@ mod debug_draw;
 #[cfg(test)]
 mod determinism_tests;
 mod dynamics;
+mod events;
 mod joint;
 mod motor;
 mod one_way;
@@ -61,8 +62,8 @@ mod ergonomics_tests;
 pub mod stateless;
 
 use nara_app::{
-    App, CoreStage, FixedUpdateSet, Plugin, PluginCategory, PluginDeclaration, PluginError,
-    PluginId,
+    App, CoreStage, FixedSimSet, FixedUpdateSet, Plugin, PluginCategory, PluginDeclaration,
+    PluginError, PluginId,
 };
 use nara_core::Vec2;
 #[cfg(feature = "scene-runtime")]
@@ -89,17 +90,18 @@ pub use dynamics::{
     ExternalImpulse2d, ExternalImpulseAtPoint2d, GravityScale2d, LockedAxes2d, MassProperties2d,
     PhysicsMaterial2d, Velocity2d,
 };
+pub use events::{
+    CollisionEvent2d, ContactEvent2d, ContactForceEvent2d, PhysicsAreaEvent2d, SensorEvent2d,
+};
 pub use joint::{Joint2d, JointKind2d};
-pub use motor::{CharacterMotor2d, CharacterMovement2d, CharacterState2d};
+pub use motor::{CharacterMotor2d, CharacterMotorMode2d, CharacterMovement2d, CharacterState2d};
 pub use nara_physics::{
-    CollisionEvent, CollisionGroups2d, CollisionLayerMask, ContactEvent, ContactForceEvent,
-    ContactPair, PhysicsAreaEvent, PhysicsAreaOverrideMode, PhysicsDimension, PhysicsInterpolation,
-    PhysicsInterpolationSettings, RigidBodyMode, SensorEvent,
+    CollisionGroups2d, CollisionLayerMask, ContactPair, CoyoteTimer, JumpBuffer, JumpTimers,
+    PhysicsAreaOverrideMode, PhysicsInterpolation, PhysicsInterpolationSettings, RigidBodyMode,
 };
 pub use one_way::{OneWayCollider2d, OneWayPassThrough2d};
 pub use platformer::{
-    PlatformerAutostep, PlatformerCharacter, PlatformerConfig, PlatformerJumpTimers,
-    PlatformerMovement,
+    PlatformerAutostep, PlatformerCharacter, PlatformerConfig, PlatformerMovement,
 };
 pub use query::{PhysicsQueryFilter2d, PointProjection2d, RayHit2d, ShapeHit2d, TopDownCharacter};
 pub use shape::ColliderShape2d;
@@ -114,19 +116,20 @@ pub use tilemap::{
 /// Bodies, colliders, controllers, and queries for fixed-step 2D gameplay.
 pub mod prelude {
     pub use crate::{
-        Buoyancy2d, Ccd2d, CharacterMotor2d, CharacterMovement, CharacterMovement2d,
-        CharacterState2d, Collider2d, ColliderShape2d, CollisionEvent, CollisionGroups2d,
-        CollisionLayerMask, CompoundBox2d, CompoundCollider2d, ContactEvent, ContactForceEvent,
-        ContactPair, Damping2d, Dominance2d, ExternalForce2d, ExternalForceAtPoint2d,
-        ExternalImpulse2d, ExternalImpulseAtPoint2d, GravityScale2d, Joint2d, JointKind2d,
-        LockedAxes2d, MassProperties2d, OneWayCollider2d, OneWayPassThrough2d, Physics2dConfig,
-        Physics2dPlugin, Physics2dSet, PhysicsArea2d, PhysicsAreaEvent, PhysicsAreaOverrideMode,
-        PhysicsDimension, PhysicsInterpolation, PhysicsInterpolationSettings, PhysicsMaterial2d,
-        PhysicsPose2d, PhysicsQueryFilter2d, PhysicsWorld2d, PlatformerAutostep,
-        PlatformerCharacter, PlatformerConfig, PlatformerJumpTimers, PlatformerMovement,
-        PointGravity2d, PointProjection2d, RayHit2d, RigidBody2d, RigidBodyMode, Sensor2d,
-        SensorEvent, ShapeHit2d, TILEMAP_ONE_WAY_GROUP, TILEMAP_SOLID_GROUP, Teleport2d,
-        TileCollision2d, TilemapColliderGrid2d, TilemapColliders2d, TopDownCharacter, Velocity2d,
+        Buoyancy2d, Ccd2d, CharacterMotor2d, CharacterMotorMode2d, CharacterMovement,
+        CharacterMovement2d, CharacterState2d, Collider2d, ColliderShape2d, CollisionEvent2d,
+        CollisionGroups2d, CollisionLayerMask, CompoundBox2d, CompoundCollider2d, ContactEvent2d,
+        ContactForceEvent2d, ContactPair, CoyoteTimer, Damping2d, Dominance2d, ExternalForce2d,
+        ExternalForceAtPoint2d, ExternalImpulse2d, ExternalImpulseAtPoint2d, GravityScale2d,
+        Joint2d, JointKind2d, JumpBuffer, JumpTimers, LockedAxes2d, MassProperties2d,
+        OneWayCollider2d, OneWayPassThrough2d, Physics2dConfig, Physics2dPlugin, Physics2dSet,
+        PhysicsArea2d, PhysicsAreaEvent2d, PhysicsAreaOverrideMode, PhysicsError2d,
+        PhysicsInterpolation, PhysicsInterpolationSettings, PhysicsMaterial2d, PhysicsPose2d,
+        PhysicsQueryFilter2d, PhysicsWorld2d, PlatformerAutostep, PlatformerCharacter,
+        PlatformerConfig, PlatformerMovement, PointGravity2d, PointProjection2d, RayHit2d,
+        RigidBody2d, RigidBodyMode, Sensor2d, SensorEvent2d, ShapeHit2d, TILEMAP_ONE_WAY_GROUP,
+        TILEMAP_SOLID_GROUP, Teleport2d, TileCollision2d, TilemapColliderGrid2d,
+        TilemapColliders2d, TopDownCharacter, Velocity2d,
     };
     #[cfg(feature = "debug-draw")]
     pub use crate::{PhysicsDebugDraw2dConfig, PhysicsDebugDraw2dPlugin};
@@ -145,11 +148,15 @@ const PHYSICS_2D_DECLARATION: PluginDeclaration =
 pub enum Physics2dSet {
     /// Restores authoritative local poses before fixed-step gameplay prepares motion.
     RestoreTransforms,
-    /// Synchronizes ECS inputs, steps physics, and publishes dynamic poses and velocities.
+    /// Drives characters, steps physics, and publishes results.
     Step,
+    /// Solves character motion against the previous tick's colliders.
+    DriveCharacters,
+    /// Synchronizes ECS inputs, steps Rapier, and publishes poses, velocities, and messages.
+    SimulateBodies,
 }
 
-/// Installs fixed-step physics and the shared [`CollisionEvent`] message stream.
+/// Installs fixed-step physics and the [`CollisionEvent2d`] message stream.
 ///
 /// The plugin handles spatial propagation before and after its fixed step. Games that change
 /// transforms in frame schedules can also run [`propagate_spatial`] in `PostUpdate`.
@@ -162,7 +169,8 @@ impl Plugin for Physics2dPlugin {
     }
 
     fn build(&self, app: &mut App) -> Result<(), PluginError> {
-        nara_physics::install_physics_events(app)?;
+        events::install_messages(app)?;
+        nara_physics::install_physics_schedule(app)?;
         #[cfg(feature = "scene-runtime")]
         nara_scene::install_tilemap_resolution(app)?;
         app.init_resource::<Physics2dConfig>()?
@@ -171,7 +179,13 @@ impl Plugin for Physics2dPlugin {
                 CoreStage::FixedUpdate,
                 (
                     Physics2dSet::RestoreTransforms.before(FixedUpdateSet::Prepare),
-                    Physics2dSet::Step.in_set(nara_physics::PhysicsStep::TwoD),
+                    Physics2dSet::Step.in_set(FixedUpdateSet::Simulate),
+                    Physics2dSet::DriveCharacters
+                        .in_set(Physics2dSet::Step)
+                        .in_set(FixedSimSet::CharacterMotor),
+                    Physics2dSet::SimulateBodies
+                        .in_set(Physics2dSet::Step)
+                        .in_set(nara_physics::PhysicsStep::TwoD),
                 ),
             )?
             .add_systems(
@@ -189,8 +203,11 @@ impl Plugin for Physics2dPlugin {
             )?
             .add_systems(
                 CoreStage::FixedUpdate,
+                motor::drive_characters.in_set(Physics2dSet::DriveCharacters),
+            )?
+            .add_systems(
+                CoreStage::FixedUpdate,
                 (
-                    motor::drive_characters,
                     propagate_physics_spatial,
                     tilemap::retire_disabled_tilemap_colliders,
                     tilemap::hydrate_live_tilemap_colliders,
@@ -204,7 +221,7 @@ impl Plugin for Physics2dPlugin {
                     propagate_physics_spatial,
                 )
                     .chain()
-                    .in_set(Physics2dSet::Step),
+                    .in_set(Physics2dSet::SimulateBodies),
             )?;
         register_spatial(app.world_mut()?);
         register_schemas(app)
@@ -274,6 +291,9 @@ fn propagate_physics_spatial(spatial: SpatialPropagation) {
 }
 
 /// The motion authority of a planar body. Use the same component in scenes and ECS.
+/// Position kinematics read `Transform2d` as their target. Velocity kinematics and dynamics
+/// write back the solver pose. Use [`Teleport2d`] to reposition a dynamic body explicitly.
+/// With interpolation enabled, external pose edits also reposition dynamics and reset history.
 #[derive(Component, Clone, Copy, Debug, Default, PartialEq, Eq, Schema)]
 #[require(Transform2d)]
 #[schema(
@@ -357,7 +377,7 @@ impl Collider2d {
         }
     }
 
-    fn native_shape(self) -> Result<SharedShape, PhysicsError> {
+    fn native_shape(self) -> Result<SharedShape, PhysicsError2d> {
         let shape = match self {
             Self::Box { half_extents }
                 if half_extents.is_finite() && half_extents.min_element() > 0.0 =>
@@ -377,7 +397,7 @@ impl Collider2d {
             } if positive_finite(half_height) && positive_finite(radius) => {
                 SharedShape::capsule_x(half_height, radius)
             }
-            _ => return Err(PhysicsError::InvalidCollider),
+            _ => return Err(PhysicsError2d::InvalidCollider),
         };
         validate_local_shape(&shape)?;
         Ok(shape)
@@ -427,9 +447,9 @@ impl PhysicsPose2d {
         }
     }
 
-    fn native(self) -> Result<Pose, PhysicsError> {
+    fn native(self) -> Result<Pose, PhysicsError2d> {
         if !self.translation.is_finite() || !self.rotation.is_finite() {
-            return Err(PhysicsError::InvalidPose);
+            return Err(PhysicsError2d::InvalidPose);
         }
         Ok(Pose::new(native_vector(self.translation), self.rotation))
     }
@@ -441,7 +461,7 @@ impl PhysicsPose2d {
 
 /// An invalid simulation input or spatial query.
 #[derive(Debug, Error, Clone, Copy, PartialEq, Eq)]
-pub enum PhysicsError {
+pub enum PhysicsError2d {
     #[error("a dynamic rigid body must be a scene root")]
     ParentedDynamic,
     #[error("a velocity-driven kinematic body must be a scene root")]
@@ -461,9 +481,11 @@ pub enum PhysicsError {
     #[error("the query point must be finite")]
     InvalidQueryPoint,
     #[error(
-        "an ECS character needs a transform, motor state, one controller, and a root position-based kinematic body"
+        "an ECS character needs a transform, motor state, and a root position-based kinematic body, with at most one explicit controller"
     )]
     InvalidCharacterBody,
+    #[error("a character motor needs a collider or an explicit character controller")]
+    MissingCharacterCollider,
     #[error("a one-way collider needs a finite nonzero normal and finite nonnegative tolerance")]
     InvalidOneWayCollider,
     #[error("a drop-through timer must be finite")]
@@ -526,7 +548,7 @@ fn nonnegative_finite(value: f32) -> bool {
     value.is_finite() && value >= 0.0
 }
 
-fn validate_local_shape(shape: &SharedShape) -> Result<(), PhysicsError> {
+fn validate_local_shape(shape: &SharedShape) -> Result<(), PhysicsError2d> {
     validate_shape_pose(shape, &Pose::IDENTITY)?;
     if shape.as_segment().is_some() || shape.as_polyline().is_some() {
         return Ok(());
@@ -535,11 +557,11 @@ fn validate_local_shape(shape: &SharedShape) -> Result<(), PhysicsError> {
     if positive_finite(mass.mass()) && positive_finite(mass.principal_inertia()) {
         Ok(())
     } else {
-        Err(PhysicsError::InvalidCollider)
+        Err(PhysicsError2d::InvalidCollider)
     }
 }
 
-fn validate_shape_pose(shape: &SharedShape, pose: &Pose) -> Result<(), PhysicsError> {
+fn validate_shape_pose(shape: &SharedShape, pose: &Pose) -> Result<(), PhysicsError2d> {
     let bounds = shape.compute_aabb(pose);
     let extents = bounds.extents();
     let line = shape.as_segment().is_some() || shape.as_polyline().is_some();
@@ -550,7 +572,7 @@ fn validate_shape_pose(shape: &SharedShape, pose: &Pose) -> Result<(), PhysicsEr
     {
         Ok(())
     } else {
-        Err(PhysicsError::InvalidCollider)
+        Err(PhysicsError2d::InvalidCollider)
     }
 }
 

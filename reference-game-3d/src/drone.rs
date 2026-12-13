@@ -29,8 +29,8 @@ impl Patrol {
     fn start(&self) -> (MaintenanceDrone, NavAgent3d, Transform3d) {
         let first = &self.0[0];
         let point = first.points()[0];
-        let mut agent = NavAgent3d::default();
-        agent.set_path(first.clone());
+        let mut agent = NavAgent3d::default().with_motion_mode(MotionMode::Manual);
+        agent.follow_path(first.clone());
         let pose = Transform3d {
             translation: point + HOVER,
             scale: Vec3::new(1.0, 0.50, 1.12),
@@ -48,12 +48,12 @@ pub(crate) struct MaintenanceDrone {
 
 pub(crate) fn install(app: &mut App) -> GameResult<()> {
     let world = app.world_mut()?;
-    let handle = load_asset_sync::<NavMeshAsset>(world, VAULT_NAV.parse()?)?;
+    let handle = load_asset_sync::<NavMesh3dAsset>(world, VAULT_NAV.parse()?)?;
     let mesh = world
-        .resource::<Assets<NavMeshAsset>>()
+        .resource::<Assets<NavMesh3dAsset>>()
         .get(handle)
         .ok_or("the cooked maintenance mesh did not load")?;
-    let navigation = NavMeshQuery::new(Arc::new(mesh.clone()))?;
+    let navigation = NavMesh3dQuery::new(Arc::new(mesh.clone()))?;
     let mut routes = Vec::with_capacity(STOPS.len());
     for (index, start) in STOPS.into_iter().enumerate() {
         let end = STOPS[(index + 1) % STOPS.len()];
@@ -105,7 +105,7 @@ fn patrol(
     for (mut drone, mut agent, mut pose) in &mut drones {
         if agent.remaining().is_empty() {
             drone.leg = (drone.leg + 1) % routes.0.len();
-            agent.set_path(routes.0[drone.leg].clone());
+            agent.follow_path(routes.0[drone.leg].clone());
         }
         let next = agent.advance(drone.point, time.delta().as_secs_f32() * PATROL_SPEED);
         let heading = next - drone.point;

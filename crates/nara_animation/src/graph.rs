@@ -20,8 +20,13 @@ mod source;
 mod state_machine;
 
 #[cfg(feature = "runtime")]
-use std::time::Duration;
+use std::{
+    sync::atomic::{AtomicU64, Ordering},
+    time::Duration,
+};
 
+#[cfg(feature = "runtime")]
+use nara_app::SimClock;
 #[cfg(feature = "runtime")]
 use nara_asset::Handle;
 #[cfg(feature = "runtime")]
@@ -42,20 +47,40 @@ pub use loader::{AnimationGraph, AnimationGraphAssetLoader, AnimationGraphLoader
 #[cfg(feature = "runtime")]
 pub use playback::AnimationGraphPlayer;
 #[cfg(feature = "runtime")]
-pub use root_motion::{RootMotion3d, RootMotionDelta, RootMotionMode};
+pub use root_motion::{AnimationRootMotionSet, RootMotion3d, RootMotionDelta, RootMotionMode};
 #[cfg(feature = "authoring")]
 pub use source::{AnimationGraphSource, MAX_ANIMATION_GRAPH_SOURCE_BYTES};
 pub use state_machine::StateMachineBuilder;
 
 #[cfg(feature = "runtime")]
-pub(super) use playback::{advance_fixed, advance_virtual};
+pub(super) use playback::{advance_fixed, advance_frame};
+#[cfg(feature = "runtime")]
+pub(super) use root_motion::publish_fixed_root_motion;
 
-/// An authored clip marker crossed by an active graph node.
+/// Identifies one activation of a clip node in an animation graph player.
+#[cfg(feature = "runtime")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct AnimationPlayId(u64);
+
+#[cfg(feature = "runtime")]
+impl AnimationPlayId {
+    fn allocate() -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        Self(
+            NEXT.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
+                .expect("animation play IDs exhausted"),
+        )
+    }
+}
+
+/// A baked or overlay clip marker crossed by an active graph node.
 #[cfg(feature = "runtime")]
 #[derive(Clone, Debug, PartialEq, Eq, Message)]
 pub struct AnimationEvent {
     pub entity: Entity,
     pub clip: Handle<PropertyAnimationClip>,
+    pub clock: SimClock,
+    pub play_id: AnimationPlayId,
     pub marker_name: String,
     /// The marker's authored time within the clip.
     pub time: Duration,

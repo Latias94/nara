@@ -2,7 +2,7 @@ use nara_app::{App, FixedTime};
 use nara_core::{Quat, Vec3};
 use nara_physics3d::{
     CharacterConfig3d, CharacterController3d, Collider3d, CollisionGroups3d, Physics3dPlugin,
-    PhysicsError, PhysicsPose3d, PhysicsQueryFilter3d, PhysicsWorld3d, RigidBody3d, Sensor3d,
+    PhysicsError3d, PhysicsPose3d, PhysicsQueryFilter3d, PhysicsWorld3d, RigidBody3d, Sensor3d,
 };
 use nara_scene::spatial::Transform3d;
 
@@ -152,7 +152,7 @@ fn ray_and_shape_sweeps_return_hits_from_the_committed_world() {
     );
     assert_eq!(
         physics.cast_ray(Vec3::ZERO, Vec3::ZERO, 10.0, default),
-        Err(PhysicsError::InvalidRay)
+        Err(PhysicsError3d::InvalidRay)
     );
     assert_eq!(
         physics.cast_shape(
@@ -161,7 +161,7 @@ fn ray_and_shape_sweeps_return_hits_from_the_committed_world() {
             Vec3::splat(f32::NAN),
             default
         ),
-        Err(PhysicsError::InvalidDisplacement)
+        Err(PhysicsError3d::InvalidDisplacement)
     );
 }
 
@@ -253,7 +253,7 @@ fn every_collider_shape_is_queryable_and_bad_mesh_indices_are_reported() {
     let physics = app.world().resource::<PhysicsWorld3d>();
     assert_eq!(
         physics.body_error(mesh),
-        Some(PhysicsError::InvalidCollider)
+        Some(PhysicsError3d::InvalidCollider)
     );
     assert!(physics.body_pose(mesh).is_none());
     assert!(

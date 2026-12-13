@@ -3,9 +3,9 @@ use std::time::Duration;
 use nara_app::{App, FixedTime};
 use nara_core::{Quat, Vec3};
 use nara_physics3d::{
-    CharacterConfig3d, CharacterController3d, CharacterJumpTimers3d, CharacterMotor3d,
-    CharacterState3d, Collider3d, ColliderOffset3d, Physics3dPlugin, PhysicsPose3d,
-    PhysicsQueryFilter3d, PhysicsWorld3d, RigidBody3d, Velocity3d,
+    CharacterConfig3d, CharacterController3d, CharacterMotor3d, CharacterState3d, Collider3d,
+    ColliderOffset3d, JumpTimers, Physics3dPlugin, PhysicsPose3d, PhysicsQueryFilter3d,
+    PhysicsWorld3d, RigidBody3d, Velocity3d,
 };
 use nara_scene::spatial::Transform3d;
 
@@ -286,7 +286,7 @@ fn motor_derives_its_shape_and_lands_with_gravity_and_a_collider_offset() {
             ColliderOffset3d(PhysicsPose3d::new(Vec3::Y * 0.25, Quat::IDENTITY)),
             CharacterMotor3d::default().with_gravity_scale(1.0),
             Transform3d::from_xyz(0.0, 2.0, 0.0),
-            CharacterJumpTimers3d::new(STEP, STEP),
+            JumpTimers::new(STEP, STEP),
         ))
         .id();
     assert!(world.get::<CharacterController3d>(actor).is_none());
@@ -419,7 +419,7 @@ fn motor_keeps_tangential_gravity_along_floors_and_ceilings() {
 #[test]
 fn jumps_use_coyote_and_buffer_windows_once() {
     let step = Duration::from_millis(10);
-    let mut timers = CharacterJumpTimers3d::new(step * 3, step * 3);
+    let mut timers = JumpTimers::new(step * 3, step * 3);
     assert!(!timers.tick(step, true, false));
     assert!(timers.tick(step, false, true));
     assert!(!timers.tick(step, false, true));

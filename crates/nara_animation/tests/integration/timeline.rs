@@ -215,7 +215,7 @@ mod playback {
         AnimationPlugin, KeyframeValue, PreparedPropertyWrite, PropertyAnimationClip,
         PropertyAnimationEvent, PropertyAppliers, PropertyTangents,
     };
-    use nara_app::{App, RuntimeTimeSettings};
+    use nara_app::{App, RuntimeTimeSettings, SimClock};
     use nara_asset::{AssetPlugin, Assets, Handle, add_asset, allocate_anonymous_handle};
     use nara_ecs::{
         Component, Disabled, Entity, Message, Messages, Resource, bevy_ecs::lifecycle::HookContext,
@@ -260,7 +260,7 @@ mod playback {
 
     fn fixed(timeline: Handle<TimelineAsset>) -> TimelinePlayer {
         let mut player = TimelinePlayer::new(timeline);
-        player.clock = TimelineClock::Fixed;
+        player.clock = SimClock::Fixed;
         player
     }
 
@@ -1099,7 +1099,7 @@ mod playback {
         let world = app.world_mut().unwrap();
         let virtual_entity = world.spawn(TimelinePlayer::new(handle)).id();
         let mut real = TimelinePlayer::new(handle);
-        real.clock = TimelineClock::Real;
+        real.clock = SimClock::Real;
         let real_entity = world.spawn(real).id();
         app.update_with_delta(Duration::from_millis(250)).unwrap();
         assert_eq!(read(&app, virtual_entity).position_secs(), 0.125);

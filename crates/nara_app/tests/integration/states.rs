@@ -177,6 +177,78 @@ fn record(label: &'static str) -> impl Fn(Res<State<Flow>>, ResMut<Trace>) {
     move |state, mut trace| trace.0.push((label, *state.get()))
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct Mode(u8);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct Overlay(bool);
+
+#[test]
+fn state_hooks_queue_changes_for_the_next_boundary_at_either_cadence() {
+    for fixed in [false, true] {
+        let mut app = App::new();
+        if fixed {
+            app.insert_fixed_state(Flow::Title).unwrap();
+            app.insert_fixed_state(Mode(0)).unwrap();
+            app.insert_fixed_state(Overlay(false)).unwrap();
+        } else {
+            app.insert_state(Flow::Title).unwrap();
+            app.insert_state(Mode(0)).unwrap();
+            app.insert_state(Overlay(false)).unwrap();
+        }
+        app.init_resource::<Trace>()
+            .unwrap()
+            .add_systems(OnExit(Flow::Title), |mut next: ResMut<NextState<Mode>>| {
+                next.set(Mode(2))
+            })
+            .unwrap()
+            .add_systems(
+                OnEnter(Flow::Playing),
+                |mut flow: ResMut<NextState<Flow>>, mut overlay: ResMut<NextState<Overlay>>| {
+                    flow.set(Flow::Finished);
+                    overlay.set(Overlay(true));
+                },
+            )
+            .unwrap()
+            .add_systems(OnEnter(Mode(1)), record("mode 1"))
+            .unwrap()
+            .add_systems(OnEnter(Mode(2)), record("mode 2"))
+            .unwrap()
+            .add_systems(OnEnter(Overlay(true)), record("overlay"))
+            .unwrap();
+        let world = app.world_mut().unwrap();
+        world.resource_mut::<NextState<Flow>>().set(Flow::Playing);
+        world.resource_mut::<NextState<Mode>>().set(Mode(1));
+
+        let step = Duration::from_millis(16);
+        app.step_fixed(step).unwrap();
+        assert_eq!(app.world().resource::<State<Mode>>().get(), &Mode(1));
+        assert_eq!(
+            app.world().resource::<State<Overlay>>().get(),
+            &Overlay(false)
+        );
+        assert_eq!(
+            app.world().resource::<Trace>().0,
+            [("mode 1", Flow::Playing)]
+        );
+
+        app.step_fixed(step).unwrap();
+        assert_eq!(app.world().resource::<State<Mode>>().get(), &Mode(2));
+        assert_eq!(
+            app.world().resource::<State<Overlay>>().get(),
+            &Overlay(true)
+        );
+        assert_eq!(
+            app.world().resource::<Trace>().0,
+            [
+                ("mode 1", Flow::Playing),
+                ("mode 2", Flow::Finished),
+                ("overlay", Flow::Finished),
+            ]
+        );
+    }
+}
+
 #[test]
 fn cross_cadence_registration_preserves_the_original_state_and_pending_change() {
     for fixed_first in [false, true] {

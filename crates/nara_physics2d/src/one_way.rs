@@ -22,7 +22,7 @@ use rapier2d::{
 };
 
 use crate::{
-    PhysicsError, PhysicsQueryFilter2d, PhysicsWorld2d, native_vector, nonnegative_finite,
+    PhysicsError2d, PhysicsQueryFilter2d, PhysicsWorld2d, native_vector, nonnegative_finite,
 };
 
 const VELOCITY_EPSILON: f32 = 1.0e-5;
@@ -60,10 +60,10 @@ impl OneWayCollider2d {
         }
     }
 
-    pub(super) fn surface(self) -> Result<OneWaySurface, PhysicsError> {
+    pub(super) fn surface(self) -> Result<OneWaySurface, PhysicsError2d> {
         let scale = self.normal.abs().max_element();
         if !self.normal.is_finite() || scale == 0.0 || !nonnegative_finite(self.surface_tolerance) {
-            return Err(PhysicsError::InvalidOneWayCollider);
+            return Err(PhysicsError2d::InvalidOneWayCollider);
         }
         Ok(OneWaySurface {
             normal: native_vector((self.normal / scale).normalize()),

@@ -9,7 +9,7 @@ use rapier3d::{
     },
 };
 
-use crate::{PhysicsError, native_vector, nonnegative_finite, positive_finite, scene_vector};
+use crate::{PhysicsError3d, native_vector, nonnegative_finite, positive_finite, scene_vector};
 
 /// World-space velocity input for dynamic and velocity-driven kinematic bodies.
 ///
@@ -246,14 +246,14 @@ impl MassProperties3d {
         self
     }
 
-    pub(super) fn validate(self) -> Result<(), PhysicsError> {
+    pub(super) fn validate(self) -> Result<(), PhysicsError3d> {
         let (ColliderMass3d::Mass(value) | ColliderMass3d::Density(value)) = self.mass;
         if !positive_finite(value)
             || self
                 .center_of_mass
                 .is_some_and(|center| !center.is_finite())
         {
-            return Err(PhysicsError::InvalidMassProperties);
+            return Err(PhysicsError3d::InvalidMassProperties);
         }
         Ok(())
     }
@@ -262,7 +262,7 @@ impl MassProperties3d {
         self,
         shape: &dyn Shape,
         local_pose: &Pose,
-    ) -> Result<MassProperties, PhysicsError> {
+    ) -> Result<MassProperties, PhysicsError3d> {
         let mut mass = match self.mass {
             ColliderMass3d::Mass(value) => {
                 let mut properties = shape.mass_properties(1.0);
@@ -280,7 +280,7 @@ impl MassProperties3d {
             || !inertia.is_finite()
             || inertia.min_element() <= 0.0
         {
-            return Err(PhysicsError::InvalidMassProperties);
+            return Err(PhysicsError3d::InvalidMassProperties);
         }
         Ok(mass)
     }
@@ -363,48 +363,48 @@ pub(super) struct DynamicsInput {
 }
 
 impl DynamicsInputItem<'_, '_> {
-    pub(super) fn validate(&self) -> Result<(), PhysicsError> {
+    pub(super) fn validate(&self) -> Result<(), PhysicsError3d> {
         if let Some(velocity) = self.velocity
             && (!velocity.linear.is_finite() || !velocity.angular.is_finite())
         {
-            return Err(PhysicsError::InvalidVelocity);
+            return Err(PhysicsError3d::InvalidVelocity);
         }
         if let Some(force) = self.force
             && (!force.force.is_finite() || !force.torque.is_finite())
         {
-            return Err(PhysicsError::InvalidForce);
+            return Err(PhysicsError3d::InvalidForce);
         }
         if let Some(force) = self.step_force
             && (!force.force.is_finite() || !force.torque.is_finite())
         {
-            return Err(PhysicsError::InvalidForce);
+            return Err(PhysicsError3d::InvalidForce);
         }
         if let Some(impulse) = self.impulse
             && (!impulse.impulse.is_finite() || !impulse.torque_impulse.is_finite())
         {
-            return Err(PhysicsError::InvalidImpulse);
+            return Err(PhysicsError3d::InvalidImpulse);
         }
         if self
             .force_at_point
             .is_some_and(|force| !force.force.is_finite() || !force.point.is_finite())
         {
-            return Err(PhysicsError::InvalidForce);
+            return Err(PhysicsError3d::InvalidForce);
         }
         if self
             .impulse_at_point
             .is_some_and(|impulse| !impulse.impulse.is_finite() || !impulse.point.is_finite())
         {
-            return Err(PhysicsError::InvalidImpulse);
+            return Err(PhysicsError3d::InvalidImpulse);
         }
         if let Some(damping) = self.damping
             && (!nonnegative_finite(damping.linear) || !nonnegative_finite(damping.angular))
         {
-            return Err(PhysicsError::InvalidDamping);
+            return Err(PhysicsError3d::InvalidDamping);
         }
         if let Some(scale) = self.gravity_scale
             && !scale.0.is_finite()
         {
-            return Err(PhysicsError::InvalidGravityScale);
+            return Err(PhysicsError3d::InvalidGravityScale);
         }
         Ok(())
     }
@@ -415,7 +415,7 @@ impl DynamicsInputItem<'_, '_> {
         handle: RigidBodyHandle,
         mass_changed: bool,
         last_velocity: Option<Velocity3d>,
-    ) -> Result<ConsumedImpulses, PhysicsError> {
+    ) -> Result<ConsumedImpulses, PhysicsError3d> {
         let body = &mut native.bodies[handle];
         let dominance = self.dominance.copied().unwrap_or_default().0;
         if body.dominance_group() != dominance {
@@ -463,7 +463,7 @@ impl DynamicsInputItem<'_, '_> {
         let torque = native_vector(force.torque + step_force.torque)
             + lever.cross(native_vector(force_at_point.force));
         if !linear_force.is_finite() || !torque.is_finite() {
-            return Err(PhysicsError::InvalidForce);
+            return Err(PhysicsError3d::InvalidForce);
         }
         if body.locked_axes() != axes {
             body.set_locked_axes(axes, true);
@@ -501,7 +501,7 @@ impl DynamicsInputItem<'_, '_> {
             let vector = native_vector(impulse.impulse);
             let lever = point - body.center_of_mass();
             if !lever.cross(vector).is_finite() {
-                return Err(PhysicsError::InvalidImpulse);
+                return Err(PhysicsError3d::InvalidImpulse);
             }
             body.apply_impulse_at_point(vector, point, true);
         }

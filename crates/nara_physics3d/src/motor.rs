@@ -12,7 +12,7 @@ use nara_scene::spatial::{ChildOf, Transform3d};
 
 use crate::{
     CharacterConfig3d, CharacterController3d, CharacterMovement3d, Collider3d, ColliderOffset3d,
-    CollisionGroups3d, PhysicsBodyOwner3d, PhysicsError, PhysicsPose3d, PhysicsQueryFilter3d,
+    CollisionGroups3d, PhysicsBodyOwner3d, PhysicsError3d, PhysicsPose3d, PhysicsQueryFilter3d,
     PhysicsWorld3d, RigidBody3d,
 };
 
@@ -51,7 +51,7 @@ impl CharacterMotor3d {
 /// yet to run. Read this after [`crate::Physics3dSet::Step`].
 #[derive(Component, Clone, Copy, Debug, Default, PartialEq)]
 pub struct CharacterState3d {
-    pub movement: Option<Result<CharacterMovement3d, PhysicsError>>,
+    pub movement: Option<Result<CharacterMovement3d, PhysicsError3d>>,
     gravity_velocity: Vec3,
 }
 
@@ -95,7 +95,7 @@ pub(super) struct MotorInput {
 pub(super) struct DerivedController {
     collider_tick: Tick,
     config: CharacterConfig3d,
-    controller: Result<CharacterController3d, PhysicsError>,
+    controller: Result<CharacterController3d, PhysicsError3d>,
 }
 
 pub(super) fn drive_characters(
@@ -149,9 +149,9 @@ fn sweep_motor(
     entity: Entity,
     delta: Duration,
     include: impl Fn(Entity) -> bool,
-) -> Result<(CharacterMovement3d, Vec3), PhysicsError> {
+) -> Result<(CharacterMovement3d, Vec3), PhysicsError3d> {
     if input.parented || input.kind != Some(&RigidBody3d::KinematicPosition) {
-        return Err(PhysicsError::InvalidCharacterBody);
+        return Err(PhysicsError3d::InvalidCharacterBody);
     }
     let motor = input.motor;
     let (controller, origin) = if let Some(controller) = input.controller {
@@ -160,7 +160,7 @@ fn sweep_motor(
         let collider = input
             .collider
             .as_ref()
-            .ok_or(PhysicsError::MissingCharacterCollider)?;
+            .ok_or(PhysicsError3d::MissingCharacterCollider)?;
         let cached = derived.entry(entity).or_insert_with(|| DerivedController {
             collider_tick: collider.last_changed(),
             config: motor.config,
@@ -181,7 +181,7 @@ fn sweep_motor(
     };
     let seconds = delta.as_secs_f32();
     let gravity_velocity = match motor.gravity_scale {
-        Some(scale) if !scale.is_finite() => return Err(PhysicsError::InvalidGravityScale),
+        Some(scale) if !scale.is_finite() => return Err(PhysicsError3d::InvalidGravityScale),
         Some(scale) if scale != 0.0 => {
             input.result.gravity_velocity + physics.gravity() * scale * seconds
         }

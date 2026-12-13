@@ -3,8 +3,8 @@ use nara_input::replay::CanonicalDigest;
 use nara_scene::spatial::Transform2d;
 
 use crate::{
-    App, Collider2d, Physics2dPlugin, PhysicsError, PhysicsMaterial2d, PhysicsWorld2d, RigidBody2d,
-    Vec2, Velocity2d,
+    App, Collider2d, Physics2dPlugin, PhysicsError2d, PhysicsMaterial2d, PhysicsWorld2d,
+    RigidBody2d, Vec2, Velocity2d,
 };
 
 fn simulate(columns: u8, height: u8) -> Vec<[u8; 32]> {
@@ -116,7 +116,7 @@ fn pixel_world_configures_gravity_and_rejects_invalid_scales() {
     for scale in [0.0, -1.0, f32::NAN, f32::INFINITY, f32::MAX] {
         assert!(matches!(
             crate::Physics2dConfig::with_pixels_per_meter(scale),
-            Err(PhysicsError::InvalidPixelsPerMeter)
+            Err(PhysicsError2d::InvalidPixelsPerMeter)
         ));
     }
 }

@@ -1,6 +1,6 @@
 use nara_app::{
-    App, CoreStage, FixedUpdateSet, Plugin, PluginCategory, PluginDeclaration, PluginError,
-    PluginId, StartupStage,
+    App, CoreStage, FixedSimSet, FixedUpdateSet, Plugin, PluginCategory, PluginDeclaration,
+    PluginError, PluginId, StartupStage,
 };
 use nara_ecs::{
     IntoScheduleConfigs, SystemSet,
@@ -117,7 +117,7 @@ fn install_pass(
             propagate(SpatialSet::BeforeFixed).in_set(SpatialSet::BeforeFixed),
             propagate(SpatialSet::AfterFixed)
                 .in_set(SpatialSet::AfterFixed)
-                .in_set(FixedUpdateSet::Finalize),
+                .in_set(FixedSimSet::TransformCommit),
         ),
     )?
     .add_systems(

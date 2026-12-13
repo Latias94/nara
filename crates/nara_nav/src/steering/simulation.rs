@@ -1,14 +1,15 @@
 use std::collections::HashMap;
 
 use glam::{DVec3, Vec3Swizzles};
-use nara_app::{FixedTime, RealTime};
+use nara_app::FixedTime;
 use nara_core::Vec3;
 use nara_ecs::{DetectChangesMut, Entity, ParamSet, Query, Res, ResMut, Resource, With};
 use nara_scene::{WorldOriginRebasePoses3d, spatial::Transform3d};
 use rstar::{AABB, RTree};
 
 use crate::{
-    NavAreaMask, NavMeshQuery, NavTileObstacle, TiledNavMesh3d, nonnegative,
+    MotionMode, NavAreaMask, NavMesh3dQuery, NavTileObstacle, RepathBudget, TiledNavMesh3d,
+    nonnegative,
     orca::{self, Body, Intent, ShapeBody},
     origin::ObstacleOrigins,
     query::Carve,
@@ -20,7 +21,7 @@ use crate::{
 
 use super::{
     NavAgent3d, NavObstacle3d,
-    planner::{RepathBudget, Steering, Travel},
+    planner::{Steering, Travel},
     pose::{self, PoseCache, PoseQuery},
 };
 
@@ -59,6 +60,7 @@ pub(crate) struct SteeringScratch {
     current: HashMap<Entity, Vec3>,
     poses: PoseCache,
     budget: RepathBudget,
+    entities: Vec<Entity>,
 }
 
 impl SteeringScratch {
@@ -71,8 +73,8 @@ impl SteeringScratch {
 }
 
 pub(crate) fn update(
-    (time, real, origins): (Res<FixedTime>, Res<RealTime>, Res<ObstacleOrigins>),
-    mut nav: ResMut<NavMeshQuery>,
+    (time, origins): (Res<FixedTime>, Res<ObstacleOrigins>),
+    mut nav: ResMut<NavMesh3dQuery>,
     tiled: Option<Res<TiledNavMesh3d>>,
     mut transforms: TransformAccess<'_, '_>,
     mut agents: Query<(Entity, &mut NavAgent3d), With<Transform3d>>,
@@ -88,8 +90,9 @@ pub(crate) fn update(
         current,
         poses: cache,
         budget,
+        entities,
     } = &mut *scratch;
-    budget.begin_frame(real.frame);
+    budget.begin_tick(time.tick());
     current.clear();
     let mut crowd = Vec::new();
     let mut moving = Vec::new();
@@ -164,7 +167,11 @@ pub(crate) fn update(
             nav.set_changed();
         }
 
-        for (entity, mut agent) in &mut agents {
+        entities.clear();
+        entities.extend(agents.iter().map(|(entity, _)| entity));
+        entities.sort_unstable();
+        let mut ordered = agents.iter_many_mut(entities.iter().copied());
+        while let Some(Ok((entity, mut agent))) = ordered.fetch_next() {
             let placement = agent
                 .enabled
                 .then(|| cache.resolve(entity, &poses))
@@ -175,16 +182,16 @@ pub(crate) fn update(
             };
             let position = Vec3::from(world.affine.translation);
             current.insert(entity, position);
+            let move_transform = agent.motion_mode == MotionMode::Transform;
             if let Some((applied, _)) = agent.motion_remainder
-                && (!agent.auto_move_transform
-                    || applied != position
-                    || !previous.contains_key(&entity))
+                && (!move_transform || applied != position || !previous.contains_key(&entity))
             {
                 agent.motion_remainder = None;
             }
             filter.area_mask = NavAreaMask(default_mask & agent.area_mask.0);
-            let can_move = agent.target.is_some()
-                && (!agent.auto_move_transform
+            let can_move = agent.motion_mode != MotionMode::Manual
+                && (agent.target.is_some() || agent.has_path())
+                && (!move_transform
                     || cache
                         .parent(entity, &poses)
                         .and_then(|parent| pose::inverse(parent.affine))
@@ -198,7 +205,7 @@ pub(crate) fn update(
             let height = nonnegative(agent.height);
             let precise_position = agent.precise_position(position);
             let body = (radius > 0.0 && height > 0.0).then(|| {
-                let velocity = if steering.is_some() && agent.auto_move_transform {
+                let velocity = if steering.is_some() && move_transform {
                     agent.velocity.as_dvec3()
                 } else {
                     measured_velocity(previous, entity, position, dt)
@@ -277,7 +284,8 @@ pub(crate) fn update(
         } else {
             (destination, None, false)
         };
-        let solved = if agent.auto_move_transform {
+        let move_transform = agent.motion_mode == MotionMode::Transform;
+        let solved = if move_transform {
             destination
         } else {
             destination.as_vec3().as_dvec3()
@@ -289,7 +297,7 @@ pub(crate) fn update(
         } else {
             Vec3::ZERO
         };
-        if agent.auto_move_transform {
+        if move_transform {
             motions.push(Motion {
                 entity,
                 depth: frame.depth,

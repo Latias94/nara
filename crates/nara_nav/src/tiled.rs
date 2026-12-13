@@ -11,7 +11,7 @@ use nara_ecs::Resource;
 use nara_scene::WorldOriginOffset3d;
 use rstar::RTree;
 
-use crate::{NavMeshAsset, NavPath3d, NavQueryFilter};
+use crate::{NavMesh3dAsset, NavPath3d, NavQueryFilter};
 
 mod dispatch;
 pub(crate) mod grid;
@@ -129,8 +129,8 @@ impl TiledNavMesh3d {
     }
 
     /// Splits the walkable triangles of a cooked mesh in source coordinates.
-    /// Authored off-mesh links belong to the standalone [`crate::NavMeshQuery`].
-    pub fn from_mesh(config: NavTileConfig, mesh: &NavMeshAsset) -> Result<Self, NavTileError> {
+    /// Authored off-mesh links belong to the standalone [`crate::NavMesh3dQuery`].
+    pub fn from_mesh(config: NavTileConfig, mesh: &NavMesh3dAsset) -> Result<Self, NavTileError> {
         let mut grid = Self::new(config)?;
         for (coord, tile) in grid::split_mesh(config, mesh)? {
             grid.insert_tile(coord, tile)?;

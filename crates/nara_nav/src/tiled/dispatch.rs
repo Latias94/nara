@@ -16,7 +16,7 @@ use nara_ecs::{
 use nara_scene::spatial::Transform3d;
 
 use crate::{
-    Nav3dPlugin, NavMeshQuery, NavObstacle3d, origin,
+    Nav3dPlugin, NavMesh3dQuery, NavObstacle3d, origin,
     steering::pose::{PoseCache, PoseQuery, pose_query_builder},
 };
 
@@ -191,7 +191,7 @@ impl Plugin for TiledNavMesh3dPlugin {
             })?;
         }
         app.init_resource::<TiledNavMesh3d>()?
-            .init_resource::<NavMeshQuery>()?
+            .init_resource::<NavMesh3dQuery>()?
             .init_resource::<TiledNavMeshStats>()?
             .init_resource::<NavTileBakeFocus>()?
             .add_systems(

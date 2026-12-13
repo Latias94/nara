@@ -1,8 +1,8 @@
 use std::{collections::BTreeMap, f32::consts::FRAC_PI_2, sync::Arc, time::Duration};
 
 use nara_animation::{
-    AnimationClock, Easing, KeyframeValue, PropertyAnimationClip, PropertyKeyframe,
-    PropertyPlaybackMode, PropertyTrack,
+    Easing, KeyframeValue, PropertyAnimationClip, PropertyKeyframe, PropertyPlaybackMode,
+    PropertyTrack, SimClock,
 };
 use nara_app::App;
 use nara_asset::{
@@ -512,7 +512,7 @@ fn bind_failure_reports_the_missing_name_once_per_map_and_skeleton_revision() {
 
 #[cfg(feature = "physics")]
 #[test]
-fn fixed_animation_retargets_into_the_ragdoll_proxy_on_each_step() {
+fn fixed_animation_retargets_each_tick_and_drives_the_next_physics_step() {
     use std::num::NonZeroU32;
 
     use nara_animation::{
@@ -602,35 +602,46 @@ fn fixed_animation_retargets_into_the_ragdoll_proxy_on_each_step() {
             PhysicalBoneShape3d::Sphere { radius: 0.2 },
         ));
 
-        for (ticks, distance) in [(1, 1.0), (2, 3.0), (1, 4.0)] {
-            app.step_fixed_batch(STEP, NonZeroU32::new(ticks).unwrap())
-                .unwrap();
-            let world = app.world();
+        let proxy_translation = |world: &nara_ecs::World| {
             let body = world
                 .resource::<RagdollBodies3d>()
                 .body(target_bone)
                 .unwrap();
-            let pose = world.resource::<PhysicsWorld3d>().body_pose(body).unwrap();
+            world
+                .resource::<PhysicsWorld3d>()
+                .body_pose(body)
+                .unwrap()
+                .translation
+        };
+        for (ticks, distance) in [(1, 1.0), (2, 3.0), (1, 4.0)] {
+            app.step_fixed_batch(STEP, NonZeroU32::new(ticks).unwrap())
+                .unwrap();
+            let world = app.world();
             let expected = Vec3::X * distance;
             assert_eq!(
                 world.get::<Transform3d>(source_bone).unwrap().translation,
                 expected,
                 "source sample with graph={graph}"
             );
+            assert_vec(
+                world.get::<Transform3d>(target_bone).unwrap().translation,
+                expected,
+            );
+            let proxy = proxy_translation(world);
             assert!(
-                pose.translation.abs_diff_eq(expected, 1e-5),
-                "proxy with graph={graph}: {pose:?}"
+                proxy.abs_diff_eq(Vec3::X * (distance - 1.0), 1e-5),
+                "proxy with graph={graph}: {proxy:?}"
             );
         }
 
         let world = app.world_mut().unwrap();
         if graph {
             let mut player = world.get_mut::<AnimationGraphPlayer>(source).unwrap();
-            player.clock = AnimationClock::Virtual;
+            player.clock = SimClock::Virtual;
             player.restart();
         } else {
             let mut player = world.get_mut::<AnimationPlayer>(source).unwrap();
-            player.clock = AnimationClock::Virtual;
+            player.clock = SimClock::Virtual;
             player.restart();
         }
         world
@@ -638,6 +649,7 @@ fn fixed_animation_retargets_into_the_ragdoll_proxy_on_each_step() {
             .unwrap()
             .translation = Vec3::ZERO;
         app.step_fixed(STEP).unwrap();
+        assert_vec(proxy_translation(app.world()), Vec3::X * 4.0);
         assert_vec(
             app.world()
                 .get::<Transform3d>(target_bone)
@@ -662,23 +674,11 @@ fn mapped_joint_uses_fixed_retargeting_only_when_all_its_drivers_are_fixed() {
 
     for (player, tween, should_run_fixed) in [
         (None, None, false),
-        (None, Some(AnimationClock::Fixed), true),
-        (Some(AnimationClock::Fixed), None, true),
-        (
-            Some(AnimationClock::Fixed),
-            Some(AnimationClock::Fixed),
-            true,
-        ),
-        (
-            Some(AnimationClock::Fixed),
-            Some(AnimationClock::Virtual),
-            false,
-        ),
-        (
-            Some(AnimationClock::Virtual),
-            Some(AnimationClock::Fixed),
-            false,
-        ),
+        (None, Some(SimClock::Fixed), true),
+        (Some(SimClock::Fixed), None, true),
+        (Some(SimClock::Fixed), Some(SimClock::Fixed), true),
+        (Some(SimClock::Fixed), Some(SimClock::Virtual), false),
+        (Some(SimClock::Virtual), Some(SimClock::Fixed), false),
     ] {
         let mut app = App::new();
         app.add_plugins((Spatial3dPlugin, AnimationRetargetPlugin))
@@ -1028,7 +1028,7 @@ fn multi_skin_retarget_retries_repaired_hierarchies_and_preserves_local_rest_pre
 
 #[test]
 fn playing_clip_advances_and_loops_on_the_selected_clock() {
-    for clock in [AnimationClock::Fixed, AnimationClock::Virtual] {
+    for clock in [SimClock::Fixed, SimClock::Virtual, SimClock::Real] {
         let mut app = App::new();
         app.add_plugins((Spatial3dPlugin, AnimationRetargetPlugin))
             .unwrap();
@@ -1080,7 +1080,7 @@ fn playing_clip_advances_and_loops_on_the_selected_clock() {
             AnimationRetargetClock(clock),
         ));
 
-        if clock == AnimationClock::Virtual {
+        if clock != SimClock::Fixed {
             app.step_fixed(STEP).unwrap();
             assert_rotation(
                 app.world().get::<Transform3d>(bone).unwrap().rotation,
@@ -1089,10 +1089,10 @@ fn playing_clip_advances_and_loops_on_the_selected_clock() {
         }
         for (delta, phase) in [(STEP, 0.25), (STEP * 2, 0.75), (STEP, 0.0), (STEP, 0.25)] {
             match clock {
-                AnimationClock::Fixed => {
+                SimClock::Fixed => {
                     app.step_fixed(delta).unwrap();
                 }
-                AnimationClock::Virtual => {
+                SimClock::Virtual | SimClock::Real => {
                     app.update_with_delta(delta).unwrap();
                 }
             }
@@ -1130,7 +1130,7 @@ fn overlapping_live_input_and_output_palettes_cannot_feed_retargeted_poses_back(
     }
     world
         .entity_mut(left)
-        .insert(AnimationRetargetClock(AnimationClock::Fixed));
+        .insert(AnimationRetargetClock(SimClock::Fixed));
     app.step_fixed(STEP).unwrap();
     assert_eq!(app.world().get::<Transform3d>(left_bone), Some(&left_pose));
     for _ in 0..8 {
@@ -1267,7 +1267,7 @@ fn samples_a_cooked_npan_clip_through_a_shared_map_without_source_entities() {
             target: None,
             map_asset: Some(map_handle),
         },
-        AnimationRetargetClock(AnimationClock::Fixed),
+        AnimationRetargetClock(SimClock::Fixed),
     ));
     app.step_fixed(STEP).unwrap();
     assert_eq!(app.world().get::<Transform3d>(bone), Some(&result));

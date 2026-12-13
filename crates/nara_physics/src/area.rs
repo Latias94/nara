@@ -1,4 +1,7 @@
-use std::{collections::BTreeSet, ops::Add};
+use std::{
+    collections::BTreeSet,
+    ops::{Add, Mul, Sub},
+};
 
 use nara_ecs::Entity;
 use nara_reflect::SchemaValue;
@@ -93,5 +96,67 @@ pub fn submerged_fraction(bottom: f32, top: f32, surface: f32) -> f64 {
         1.0
     } else {
         (f64::from(surface) - f64::from(bottom)) / (f64::from(top) - f64::from(bottom))
+    }
+}
+
+/// Evaluates radial gravity at the center-of-mass distance from the area's gravity source.
+pub fn point_acceleration(
+    strength: f32,
+    unit_distance: f32,
+    min_distance: f32,
+    distance: f64,
+) -> f64 {
+    let strength = f64::from(strength);
+    if unit_distance == 0.0 {
+        strength
+    } else {
+        let ratio = f64::from(unit_distance) / distance.max(f64::from(min_distance));
+        strength * ratio * ratio
+    }
+}
+
+/// Additive fluid effects accumulated from all overlapping areas using the submerged fraction.
+#[derive(Default)]
+pub struct FluidEffects {
+    density: f64,
+    linear_drag: f64,
+    angular_drag: f64,
+}
+
+impl FluidEffects {
+    pub fn contribute(&mut self, fraction: f64, density: f32, linear_drag: f32, angular_drag: f32) {
+        self.density += f64::from(density) * fraction;
+        self.linear_drag += f64::from(linear_drag) * fraction;
+        self.angular_drag += f64::from(angular_drag) * fraction;
+    }
+
+    pub fn apply_buoyancy<V>(&self, force: V, gravity: V, volume: impl FnOnce() -> f64) -> V
+    where
+        V: Sub<Output = V> + Mul<f64, Output = V>,
+    {
+        if self.density > 0.0 {
+            force - gravity * (volume() * self.density)
+        } else {
+            force
+        }
+    }
+
+    pub fn resolve_damping(
+        &self,
+        linear: AreaProperty<f64>,
+        angular: AreaProperty<f64>,
+        authored: [f32; 2],
+    ) -> [f32; 2] {
+        [
+            damping(linear, authored[0], self.linear_drag),
+            damping(angular, authored[1], self.angular_drag),
+        ]
+    }
+}
+
+fn damping(property: AreaProperty<f64>, authored: f32, drag: f64) -> f32 {
+    match property.resolve(f64::from(authored)) {
+        None if drag == 0.0 => authored,
+        effective => (effective.unwrap_or(f64::from(authored)) + drag) as f32,
     }
 }

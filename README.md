@@ -149,7 +149,7 @@ gamepads, and IndexedDB saves.
 | `presentation-ui` | Built-in WGPU HUD presentation |
 | `shader-wesl` | Development and code-first compilation of modular WESL shaders |
 | `nav-2d` | Cooked 2D navigation with `NavMesh2dAsset`, `NavMesh2dQuery`, and `NavAgent2d` |
-| `nav-3d` | Cooked 3D navigation with `NavMeshAsset`, `NavMeshQuery`, and `NavAgent3d` |
+| `nav-3d` | Cooked 3D navigation with `NavMesh3dAsset`, `NavMesh3dQuery`, and `NavAgent3d` |
 | `nav-bake-2d` | Spade baking for 2D contours, grids, rectangles, and circles with `bake_nav_mesh_2d` |
 | `nav-bake-3d` | Recast baking for 3D colliders and meshes, including tiles |
 
@@ -173,8 +173,8 @@ and module edits. The `shader-authoring` feature also exposes
 
 Add `.nav2d.ron` or `.nav3d.ron` recipes to the delivery assets for the selected dimension. Cook
 stores NNAV products with distinct `NavMesh2d` and `NavMesh3d` archive kinds. In 2D, load
-`NavMesh2dAsset` and query it with `NavMesh2dQuery`. In 3D, load `NavMeshAsset`, build a
-`NavMeshQuery`, and pass the resulting paths to `NavAgent3d`. The Relay Vault recipe defines agent
+`NavMesh2dAsset` and query it with `NavMesh2dQuery`. In 3D, load `NavMesh3dAsset`, build a
+`NavMesh3dQuery`, and pass the resulting paths to `NavAgent3d`. The Relay Vault recipe defines agent
 clearance and static geometry. [Relay Vault recipe](reference-game-3d/assets/vault.nav3d.ron)
 
 ## Quick Start

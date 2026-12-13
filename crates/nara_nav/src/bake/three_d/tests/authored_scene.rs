@@ -14,8 +14,8 @@ use nara_scene::{
 };
 
 use crate::{
-    NavAreaId, NavAreaMask, NavMeshAsset, NavMeshQuery, NavQueryFilter, NavRaycastOutcome,
-    bake::{NavBakeError, NavBakeGeometry, NavBakeSettings, bake_recipe_with_scene_overrides},
+    NavAreaId, NavAreaMask, NavMesh3dAsset, NavMesh3dQuery, NavQueryFilter, NavRaycastOutcome3d,
+    bake::{NavBake3dGeometry, NavBake3dSettings, NavBakeError, bake_recipe_with_scene_overrides},
 };
 
 fn row(index: u8) -> SceneEntity {
@@ -80,7 +80,7 @@ fn scene_geometry_matches_physics_under_scaled_and_reflected_ancestors() {
         child.parent = Some(group.id);
         child.set(&child_transform).unwrap();
 
-        let mut actual = NavBakeGeometry::default();
+        let mut actual = NavBake3dGeometry::default();
         actual
             .extend_scene_document(&scene([child, group, parent]))
             .unwrap();
@@ -96,7 +96,7 @@ fn scene_geometry_matches_physics_under_scaled_and_reflected_ancestors() {
         let pose = physics.colliders().next().unwrap().pose;
         assert!(pose.translation.abs_diff_eq(center, 1e-5));
 
-        let mut expected = NavBakeGeometry::default();
+        let mut expected = NavBake3dGeometry::default();
         expected.extend_static_physics(physics).unwrap();
         assert_eq!(actual.vertices, expected.vertices);
         assert_eq!(actual.indices, expected.indices);
@@ -127,9 +127,9 @@ fn only_default_and_explicit_static_solid_colliders_contribute() {
         rows[index].set(&body).unwrap();
     }
 
-    let mut actual = NavBakeGeometry::default();
+    let mut actual = NavBake3dGeometry::default();
     actual.extend_scene_document(&scene(rows)).unwrap();
-    let mut expected = NavBakeGeometry::default();
+    let mut expected = NavBake3dGeometry::default();
     for center in [Vec3::X * 3.0, Vec3::X * 6.0] {
         expected
             .extend_collider(
@@ -189,7 +189,7 @@ fn malformed_trimesh_sources_are_component_errors_not_unsupported_shapes() {
     for invalid in [bad_indices, extraneous_mesh] {
         let invalid_id = invalid.id;
         assert!(matches!(
-            NavBakeGeometry::default().extend_scene_document(&scene([invalid])),
+            NavBake3dGeometry::default().extend_scene_document(&scene([invalid])),
             Err(NavBakeError::SceneComponent { entity, source })
                 if entity == invalid_id && matches!(source.as_ref(), SceneComponentError::Codec(_))
         ));
@@ -210,7 +210,7 @@ fn an_opaque_sensor_cannot_silently_exclude_a_collider() {
     );
     let id = entity.id;
     assert!(matches!(
-        NavBakeGeometry::default().extend_scene_document(&scene([entity])),
+        NavBake3dGeometry::default().extend_scene_document(&scene([entity])),
         Err(NavBakeError::SceneComponent { entity, source })
             if entity == id
                 && matches!(source.as_ref(), SceneComponentError::Opaque { component } if component == &sensor)
@@ -223,7 +223,7 @@ fn scene_bake_rejects_cycles_and_non_finite_world_transforms() {
     let mut child = cuboid(1, Vec3::ZERO, Vec3::ONE);
     child.parent = Some(parent.id);
     parent.parent = Some(child.id);
-    let mut geometry = NavBakeGeometry::default();
+    let mut geometry = NavBake3dGeometry::default();
     assert!(matches!(
         geometry.extend_scene_document(&scene([child.clone(), parent.clone()])),
         Err(NavBakeError::Scene(_))
@@ -253,10 +253,10 @@ fn moving_an_authored_obstacle_changes_the_cooked_mesh_and_forces_a_detour() {
         cuboid(2, Vec3::new(0.0, 0.7, -2.5), Vec3::new(0.65, 0.7, 1.2)),
     ]);
     let bake = |document: &SceneDocument| {
-        let mut geometry = NavBakeGeometry::default();
+        let mut geometry = NavBake3dGeometry::default();
         geometry.extend_scene_document(document).unwrap();
         geometry
-            .bake(NavBakeSettings {
+            .bake(NavBake3dSettings {
                 agent_radius: 0.25,
                 agent_height: 0.8,
                 ..Default::default()
@@ -272,7 +272,7 @@ fn moving_an_authored_obstacle_changes_the_cooked_mesh_and_forces_a_detour() {
 
     let (start, end) = (Vec3::NEG_X * 2.5, Vec3::X * 2.5);
     let route = |mesh| {
-        NavMeshQuery::new(Arc::new(mesh))
+        NavMesh3dQuery::new(Arc::new(mesh))
             .unwrap()
             .find_path(start, end, 0.3)
             .unwrap()
@@ -320,7 +320,7 @@ fn authored_regions_and_weighted_directed_links_survive_cook() {
     };
     let bytes = bake();
     assert_eq!(bake(), bytes);
-    let mesh = NavMeshAsset::from_cooked(&bytes).unwrap();
+    let mesh = NavMesh3dAsset::from_cooked(&bytes).unwrap();
     assert_eq!(mesh.area_cost(NavAreaId(63)), Some(2.5));
     assert!(mesh.triangle_areas().contains(&NavAreaId(63)));
     assert!(mesh.triangle_areas().contains(&NavAreaId(0)));
@@ -331,11 +331,11 @@ fn authored_regions_and_weighted_directed_links_survive_cook() {
         [41, 42]
     );
 
-    let query = NavMeshQuery::new(Arc::new(mesh)).unwrap();
+    let query = NavMesh3dQuery::new(Arc::new(mesh)).unwrap();
     let (start, goal) = (Vec3::ZERO, Vec3::X * 12.0);
     assert_eq!(
         query.raycast_outcome(start, Vec3::X * 2.5),
-        NavRaycastOutcome::Clear
+        NavRaycastOutcome3d::Clear
     );
     let chosen = |from, to, filter| {
         query

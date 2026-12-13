@@ -90,7 +90,7 @@ pub(crate) fn install(app: &mut App, deterministic: bool) -> DemoResult {
         tile_border: BAKE_CLEARANCE + 1.0 / BAKE_GRID,
         ..Default::default()
     };
-    let mesh = NavMeshAsset::new(
+    let mesh = NavMesh3dAsset::new(
         vec![
             Vec3::new(0.0, Y, 0.0),
             Vec3::new(0.0, Y, 9.0),
@@ -168,7 +168,7 @@ impl NavTileBaker for CourtyardBaker {
         if triangles.is_empty() {
             return Ok(None);
         }
-        let mesh = NavMeshAsset::new(positions, triangles).map_err(NavTileError::from)?;
+        let mesh = NavMesh3dAsset::new(positions, triangles).map_err(NavTileError::from)?;
         Ok(Some(NavMeshTile3d::new(mesh)))
     }
 
@@ -463,6 +463,6 @@ pub(crate) fn patrol(mut agents: Query<(&Transform3d, &mut NavAgent3d)>, arena: 
         } else {
             GOAL
         };
-        agent.set_target(next);
+        agent.set_destination(next);
     }
 }

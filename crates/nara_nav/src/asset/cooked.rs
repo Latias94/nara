@@ -4,7 +4,7 @@ use nara_core::Vec2;
 use nara_core::Vec3;
 
 #[cfg(feature = "3d")]
-use super::NavMeshAsset;
+use super::NavMesh3dAsset;
 use super::{MAX_ROWS, NavMeshError, validate_counts};
 #[cfg(feature = "2d")]
 use super::{NavMesh2dAsset, OffMeshLink2d};
@@ -48,7 +48,7 @@ const fn link_bytes(axes: usize) -> usize {
 }
 
 #[cfg(feature = "3d")]
-impl NavMeshAsset {
+impl NavMesh3dAsset {
     /// Encodes a 3D product in little-endian NNAV v1 using the source coordinates.
     ///
     /// The header is `NNAV` followed by five u32 values (version, dimension, vertex count,
@@ -321,7 +321,7 @@ mod tests {
 
     #[test]
     fn signed_zero_has_one_encoding_and_subnormal_xz_area_is_rejected() {
-        let make = |a, b| NavMeshAsset::new(vec![a, b, Vec3::Z], vec![[0, 1, 2]]);
+        let make = |a, b| NavMesh3dAsset::new(vec![a, b, Vec3::Z], vec![[0, 1, 2]]);
         assert_eq!(
             make(-Vec3::ZERO, Vec3::X).unwrap().encode_cooked(),
             make(Vec3::ZERO, Vec3::X).unwrap().encode_cooked()
@@ -362,26 +362,26 @@ mod tests {
         for cost in DEFAULT_AREA_COSTS {
             wire.extend_from_slice(&cost.to_le_bytes());
         }
-        let mesh = NavMeshAsset::from_cooked(&wire).unwrap();
+        let mesh = NavMesh3dAsset::from_cooked(&wire).unwrap();
         assert_eq!(mesh.triangle_areas(), &[NavAreaId(0)]);
         assert_eq!(mesh.area_cost(NavAreaId(0)), Some(1.0));
         assert_eq!(mesh.off_mesh_links().len(), 0);
         assert_eq!(mesh.encode_cooked(), wire);
         assert!(matches!(
-            NavMeshAsset::from_cooked(&wire[..wire.len() - 1]),
+            NavMesh3dAsset::from_cooked(&wire[..wire.len() - 1]),
             Err(NavMeshError::InvalidCooked)
         ));
         wire[12..16].copy_from_slice(&u32::MAX.to_le_bytes());
         assert!(matches!(
-            NavMeshAsset::from_cooked(&wire),
+            NavMesh3dAsset::from_cooked(&wire),
             Err(NavMeshError::InvalidCount)
         ));
         assert!(matches!(
-            NavMeshAsset::new(mesh.vertices().into(), vec![[0, 1, 3]]),
+            NavMesh3dAsset::new(mesh.vertices().into(), vec![[0, 1, 3]]),
             Err(NavMeshError::InvalidTriangle(0))
         ));
         assert!(matches!(
-            NavMeshAsset::new(mesh.vertices().into(), vec![[0, 1, 2], [0, 2, 1]]),
+            NavMesh3dAsset::new(mesh.vertices().into(), vec![[0, 1, 2], [0, 2, 1]]),
             Err(NavMeshError::InvalidEdge(_))
         ));
     }
@@ -416,11 +416,11 @@ mod tests {
             )
         };
         assert!(matches!(
-            NavMeshAsset::from_cooked(&cooked(2, |_| 0)),
+            NavMesh3dAsset::from_cooked(&cooked(2, |_| 0)),
             Err(NavMeshError::DuplicateLink(1))
         ));
-        let mesh = NavMeshAsset::from_cooked(&cooked(64, |tag| tag)).unwrap();
-        let mut nav = crate::NavMeshQuery::new(std::sync::Arc::new(mesh)).unwrap();
+        let mesh = NavMesh3dAsset::from_cooked(&cooked(64, |tag| tag)).unwrap();
+        let mut nav = crate::NavMesh3dQuery::new(std::sync::Arc::new(mesh)).unwrap();
         let mut probe = OffMeshLink3d {
             start: vertices[3],
             end: vertices[0],
@@ -441,7 +441,7 @@ mod tests {
             Err(crate::NavQueryError::DuplicateLink)
         );
         assert!(matches!(
-            NavMeshAsset::from_cooked(&cooked(65, |tag| tag)),
+            NavMesh3dAsset::from_cooked(&cooked(65, |tag| tag)),
             Err(NavMeshError::LinkDegree(_))
         ));
     }
@@ -450,7 +450,7 @@ mod tests {
     fn v1_roundtrips_annotations_and_rejects_malformed_values() {
         let mut costs = DEFAULT_AREA_COSTS;
         costs[3] = 2.5;
-        let mesh = NavMeshAsset::new(vec![Vec3::ZERO, Vec3::X, Vec3::Z], vec![[0, 1, 2]])
+        let mesh = NavMesh3dAsset::new(vec![Vec3::ZERO, Vec3::X, Vec3::Z], vec![[0, 1, 2]])
             .unwrap()
             .with_navigation(
                 vec![NavAreaId(3)],
@@ -473,16 +473,16 @@ mod tests {
         let mut unsupported = wire.clone();
         unsupported[4..8].copy_from_slice(&2_u32.to_le_bytes());
         assert!(matches!(
-            NavMeshAsset::from_cooked(&unsupported),
+            NavMesh3dAsset::from_cooked(&unsupported),
             Err(NavMeshError::UnsupportedVersion(2))
         ));
-        assert_eq!(NavMeshAsset::from_cooked(&wire).unwrap(), mesh);
+        assert_eq!(NavMesh3dAsset::from_cooked(&wire).unwrap(), mesh);
         assert_eq!(
-            NavMeshAsset::from_cooked(&wire).unwrap().encode_cooked(),
+            NavMesh3dAsset::from_cooked(&wire).unwrap().encode_cooked(),
             wire
         );
         assert!(matches!(
-            NavMeshAsset::from_cooked(&wire[..wire.len() - 1]),
+            NavMesh3dAsset::from_cooked(&wire[..wire.len() - 1]),
             Err(NavMeshError::InvalidCooked)
         ));
 
@@ -490,21 +490,21 @@ mod tests {
         let area = HEADER_BYTES + TRIANGLE_BYTES * 4;
         invalid[area] = 64;
         assert!(matches!(
-            NavMeshAsset::from_cooked(&invalid),
+            NavMesh3dAsset::from_cooked(&invalid),
             Err(NavMeshError::InvalidTriangleArea { triangle: 0, .. })
         ));
         let mut invalid = wire.clone();
         let cost = area + 1 + 3 * 4;
         invalid[cost..cost + 4].copy_from_slice(&f32::NAN.to_le_bytes());
         assert!(matches!(
-            NavMeshAsset::from_cooked(&invalid),
+            NavMesh3dAsset::from_cooked(&invalid),
             Err(NavMeshError::InvalidAreaCost(NavAreaId(3)))
         ));
         let mut invalid = wire;
         let snap_distance = invalid.len() - link_bytes(3) + 7 * 4;
         invalid[snap_distance..snap_distance + 4].copy_from_slice(&0.0_f32.to_le_bytes());
         assert!(matches!(
-            NavMeshAsset::from_cooked(&invalid),
+            NavMesh3dAsset::from_cooked(&invalid),
             Err(NavMeshError::InvalidLink { index: 0, .. })
         ));
     }

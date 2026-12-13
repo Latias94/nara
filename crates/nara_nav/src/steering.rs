@@ -6,16 +6,16 @@ use nara_ecs::{Component, SystemSet};
 use nara_scene::spatial::Transform3d;
 
 use crate::tiled::query::{CorridorCursor, SearchWatch};
-use crate::{NavAreaMask, NavObstacleShape3d, NavPath3d};
+use crate::{MotionMode, NavAreaMask, NavObstacleShape3d, NavPath3d};
 
 mod planner;
 pub(crate) mod pose;
 mod simulation;
 pub(crate) use simulation::{SteeringScratch, update};
 
-/// Runs the carve, planning, avoidance, and motion phases in `FixedUpdateSet::Simulate`.
+/// Runs carving, planning, avoidance, and motion in [`nara_app::FixedSimSet::NavPlan`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, SystemSet)]
-pub struct NavUpdateSet;
+pub struct Nav3dUpdateSet;
 
 /// An obstacle participating in avoidance and, when `carve` is set, mesh updates.
 ///
@@ -59,9 +59,9 @@ impl NavObstacle3d {
 
 /// A manual waypoint cursor or an autonomous fixed-step agent.
 ///
-/// [`Self::set_target`] starts autonomous planning. The plugin reads the world-space origin of
-/// the entity's `Transform3d` as the agent's feet. With `auto_move_transform` disabled, a
-/// controller can consume the solved [`Self::velocity`] and apply it to the pose itself.
+/// [`Self::set_destination`] requests planning. The plugin reads the world-space origin of
+/// the entity's `Transform3d` as the agent's feet. In [`MotionMode::Velocity`], a controller
+/// can consume the solved [`Self::velocity`] and apply it to the pose itself.
 /// Surface steps follow shared portals and use the mesh height. A committed off-mesh crossing
 /// interpolates between the anchors, then resumes surface steering. XZ crowd avoidance uses
 /// overlapping height spans and yields to the walkable surface boundary.
@@ -86,7 +86,7 @@ pub struct NavAgent3d {
     /// Combined with the active query's default area mask.
     pub area_mask: NavAreaMask,
     pub enabled: bool,
-    pub auto_move_transform: bool,
+    pub motion_mode: MotionMode,
     /// Higher values take a smaller share of the correction when both agents can steer.
     pub avoidance_priority: u8,
     /// XZ neighbor range. Overlapping cylinders also qualify.
@@ -123,6 +123,7 @@ struct StandalonePlan {
     area_mask: NavAreaMask,
     max_snap_distance: f32,
     auto_repath: bool,
+    waiting_for_surface: bool,
 }
 
 #[derive(Debug)]
@@ -135,6 +136,7 @@ struct TiledPlan {
     auto_repath: bool,
     watch: SearchWatch,
     needs_search: bool,
+    waiting_for_surface: bool,
 }
 
 impl Default for NavAgent3d {
@@ -149,7 +151,7 @@ impl Default for NavAgent3d {
             auto_repath: true,
             area_mask: NavAreaMask::ALL,
             enabled: true,
-            auto_move_transform: false,
+            motion_mode: MotionMode::default(),
             avoidance_priority: 50,
             neighbor_distance: 5.0,
             time_horizon: 2.0,
@@ -186,18 +188,19 @@ impl NavAgent3d {
 
     #[must_use]
     pub fn autonomous(target: Vec3) -> Self {
-        let mut agent = Self::default();
-        agent.set_target(target);
+        let mut agent = Self::default().with_motion_mode(MotionMode::Transform);
+        agent.set_destination(target);
         agent
     }
 
-    /// Installs a path for manual advancement and clears the autonomous target.
-    pub fn set_path(&mut self, path: NavPath3d) {
-        self.clear();
+    /// Installs a path and clears the destination. Fixed steering uses the active mesh.
+    pub fn follow_path(&mut self, path: NavPath3d) {
+        self.stop();
         self.path = Some(path);
     }
 
-    pub fn clear(&mut self) {
+    /// Clears the destination, path, and published velocity.
+    pub fn stop(&mut self) {
         self.target = None;
         self.plan = None;
         self.reset_route();
@@ -205,30 +208,29 @@ impl NavAgent3d {
         self.desired_velocity = Vec3::ZERO;
     }
 
-    /// Enables automatic transform motion and requests a world-space destination. Use
-    /// [`Self::with_auto_move_transform`] or the field of the same name for external motion.
-    /// A nonfinite destination clears the target.
-    pub fn set_target(&mut self, target: Vec3) {
+    /// Requests a world-space destination without changing [`Self::motion_mode`].
+    /// A nonfinite destination stops the agent.
+    pub fn set_destination(&mut self, target: Vec3) {
         if !target.is_finite() {
-            self.clear_target();
+            self.stop();
             return;
         }
-        if self.target() != Some(target) {
+        if self.destination() != Some(target) {
             self.target = Some(target.as_dvec3());
             self.plan = None;
             self.reset_route();
         }
-        self.auto_move_transform = true;
     }
 
-    pub fn clear_target(&mut self) {
+    /// Requests a fresh route to the current destination on a subsequent fixed tick.
+    pub fn request_repath(&mut self) {
         if self.target.is_some() {
-            self.clear();
+            self.plan = None;
         }
     }
 
     #[must_use]
-    pub fn target(&self) -> Option<Vec3> {
+    pub fn destination(&self) -> Option<Vec3> {
         self.target.map(DVec3::as_vec3)
     }
 
@@ -422,8 +424,8 @@ impl NavAgent3d {
     }
 
     #[must_use]
-    pub fn with_auto_move_transform(mut self, auto_move_transform: bool) -> Self {
-        self.auto_move_transform = auto_move_transform;
+    pub fn with_motion_mode(mut self, mode: MotionMode) -> Self {
+        self.motion_mode = mode;
         self
     }
 
@@ -457,19 +459,20 @@ mod tests {
     use std::sync::Arc;
 
     use super::*;
-    use crate::{NavMeshAsset, NavMeshQuery};
+    use crate::{NavMesh3dAsset, NavMesh3dQuery};
 
     #[test]
     fn extreme_finite_positions_advance_without_overflow_or_skipping_waypoints() {
-        let mesh = NavMeshAsset::new(vec![Vec3::ZERO, Vec3::X, Vec3::Z], vec![[0, 1, 2]]).unwrap();
-        let route = NavMeshQuery::new(Arc::new(mesh))
+        let mesh =
+            NavMesh3dAsset::new(vec![Vec3::ZERO, Vec3::X, Vec3::Z], vec![[0, 1, 2]]).unwrap();
+        let route = NavMesh3dQuery::new(Arc::new(mesh))
             .unwrap()
             .find_path(Vec3::ZERO, Vec3::X, 0.0)
             .unwrap();
         let start = Vec3::X * f32::MAX;
         let step = f32::MAX * 0.5;
         let mut agent = NavAgent3d::default();
-        agent.set_path(route.clone());
+        agent.follow_path(route.clone());
         assert_eq!(agent.advance(start, step), Vec3::X * step);
         assert_eq!(agent.advance_xz(start, step, 0.1), Vec3::X * step);
         assert_eq!(agent.remaining(), route.points());

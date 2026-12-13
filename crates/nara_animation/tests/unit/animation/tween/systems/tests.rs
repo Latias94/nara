@@ -2,7 +2,7 @@ use nara_app::App;
 use nara_core::{Vec2, Vec3};
 
 use super::*;
-use crate::{Easing, TweenPlugin};
+use crate::{Easing, Tween2d, Tween3d, TweenPlugin};
 use nara_scene::spatial::{Transform2d, Transform3d};
 
 #[test]
@@ -89,11 +89,14 @@ fn nanosecond_sequences_reduce_cycles_and_finish_at_the_correct_endpoint() {
             translation
         );
     }
-    let messages = app.world().resource::<Messages<TweenFinished>>();
+    let messages = app.world().resource::<Messages<TweenEvent>>();
     let finished: Vec<_> = messages
         .get_cursor()
         .read(messages)
-        .map(|event| event.entity)
+        .map(|event| match event {
+            TweenEvent::Completed { entity, .. } => *entity,
+            event => panic!("unexpected tween event {event:?}"),
+        })
         .collect();
     assert_eq!(finished.len(), 2);
     assert!(finished.contains(&entities[2]));
@@ -236,7 +239,7 @@ fn bounded_repeats_finish_and_carry_unused_time_to_the_next_step() {
             .unwrap()
             .is_finished()
     }));
-    assert_eq!(app.world().resource::<Messages<TweenFinished>>().len(), 2);
+    assert_eq!(app.world().resource::<Messages<TweenEvent>>().len(), 2);
 }
 
 #[test]

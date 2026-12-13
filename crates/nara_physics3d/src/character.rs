@@ -19,7 +19,7 @@ use rapier3d::{
 };
 
 use crate::{
-    Collider3d, PhysicsError, PhysicsPose3d, PhysicsQueryFilter3d, PhysicsWorld3d, native_vector,
+    Collider3d, PhysicsError3d, PhysicsPose3d, PhysicsQueryFilter3d, PhysicsWorld3d, native_vector,
     nonnegative_finite, positive_finite, query::validate_sweep, scene_vector, unit_vector,
 };
 
@@ -81,18 +81,18 @@ pub struct CharacterController3d {
 
 impl CharacterController3d {
     /// Validates the shape and config and prepares a reusable controller.
-    pub fn new(shape: &Collider3d, config: CharacterConfig3d) -> Result<Self, PhysicsError> {
+    pub fn new(shape: &Collider3d, config: CharacterConfig3d) -> Result<Self, PhysicsError3d> {
         if shape.is_concave() {
-            return Err(PhysicsError::ConcaveQueryShape);
+            return Err(PhysicsError3d::ConcaveQueryShape);
         }
         if !positive_finite(config.margin) {
-            return Err(PhysicsError::InvalidMargin);
+            return Err(PhysicsError3d::InvalidMargin);
         }
-        let up = unit_vector(config.up).ok_or(PhysicsError::InvalidCharacterUp)?;
+        let up = unit_vector(config.up).ok_or(PhysicsError3d::InvalidCharacterUp)?;
         if !(0.0..=FRAC_PI_2).contains(&config.max_slope_climb_angle)
             || !(0.0..=FRAC_PI_2).contains(&config.min_slope_slide_angle)
         {
-            return Err(PhysicsError::InvalidSlopeAngle);
+            return Err(PhysicsError3d::InvalidSlopeAngle);
         }
         if config
             .snap_to_ground
@@ -101,13 +101,13 @@ impl CharacterController3d {
                 !positive_finite(step.max_height) || !nonnegative_finite(step.min_width)
             })
         {
-            return Err(PhysicsError::InvalidCharacterDistance);
+            return Err(PhysicsError3d::InvalidCharacterDistance);
         }
         if config
             .character_mass
             .is_some_and(|mass| !positive_finite(mass))
         {
-            return Err(PhysicsError::InvalidCharacterMass);
+            return Err(PhysicsError3d::InvalidCharacterMass);
         }
         let shape = shape.native_shape()?;
         let push_mass = config.push_dynamic_bodies.then(|| {
@@ -174,7 +174,7 @@ impl PhysicsWorld3d {
         displacement: Vec3,
         delta: Duration,
         filter: PhysicsQueryFilter3d,
-    ) -> Result<CharacterMovement3d, PhysicsError> {
+    ) -> Result<CharacterMovement3d, PhysicsError3d> {
         let pose = validate_sweep(&character.shape, pose, displacement)?;
         self.with_queries(filter, |queries| {
             character.sweep(
@@ -196,7 +196,7 @@ impl PhysicsWorld3d {
         displacement: Vec3,
         delta: Duration,
         filter: PhysicsQueryFilter3d,
-    ) -> Result<CharacterMovement3d, PhysicsError> {
+    ) -> Result<CharacterMovement3d, PhysicsError3d> {
         self.move_character_and_push_matching(character, pose, displacement, delta, filter, |_| {
             true
         })
@@ -210,12 +210,12 @@ impl PhysicsWorld3d {
         delta: Duration,
         filter: PhysicsQueryFilter3d,
         include: impl Fn(Entity) -> bool,
-    ) -> Result<CharacterMovement3d, PhysicsError> {
+    ) -> Result<CharacterMovement3d, PhysicsError3d> {
         let pose = validate_sweep(&character.shape, pose, displacement)?;
         let seconds = delta.as_secs_f32();
         let mass = character.push_mass.filter(|_| !delta.is_zero());
         if mass.is_some() && !(displacement / seconds).length_squared().is_finite() {
-            return Err(PhysicsError::InvalidDisplacement);
+            return Err(PhysicsError3d::InvalidDisplacement);
         }
         let mut hits = Vec::new();
         let movement = self.with_queries_matching(filter, &include, |queries| {
@@ -298,7 +298,7 @@ impl CharacterController3d {
         desired: Vector,
         seconds: f32,
         mut on_hit: impl FnMut(CharacterCollision),
-    ) -> Result<CharacterMovement3d, PhysicsError> {
+    ) -> Result<CharacterMovement3d, PhysicsError3d> {
         let up = self.native.up;
         let mut movement = CharacterMovement3d::default();
         let mut sweep_segment = |query: &QueryPipeline, pose: &Pose, desired| {
@@ -494,50 +494,5 @@ impl CharacterController3d {
             }
         }
         ground
-    }
-}
-
-/// Fixed-step grace windows for leaving the ground and pressing jump before landing.
-#[derive(Component, Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct CharacterJumpTimers3d {
-    coyote_time: Duration,
-    jump_buffer: Duration,
-    coyote_remaining: Duration,
-    buffer_remaining: Duration,
-}
-
-impl CharacterJumpTimers3d {
-    #[must_use]
-    pub const fn new(coyote_time: Duration, jump_buffer: Duration) -> Self {
-        Self {
-            coyote_time,
-            jump_buffer,
-            coyote_remaining: Duration::ZERO,
-            buffer_remaining: Duration::ZERO,
-        }
-    }
-
-    /// Ages the windows and consumes both when a buffered or new jump is allowed.
-    #[must_use]
-    pub fn tick(&mut self, delta: Duration, grounded: bool, jump_pressed: bool) -> bool {
-        self.coyote_remaining = if grounded {
-            self.coyote_time
-        } else {
-            self.coyote_remaining.saturating_sub(delta)
-        };
-        self.buffer_remaining = if jump_pressed {
-            self.jump_buffer
-        } else {
-            self.buffer_remaining.saturating_sub(delta)
-        };
-        if (grounded || !self.coyote_remaining.is_zero())
-            && (jump_pressed || !self.buffer_remaining.is_zero())
-        {
-            self.coyote_remaining = Duration::ZERO;
-            self.buffer_remaining = Duration::ZERO;
-            true
-        } else {
-            false
-        }
     }
 }

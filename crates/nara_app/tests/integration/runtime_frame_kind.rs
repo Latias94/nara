@@ -93,6 +93,7 @@ fn running_paused_and_exact_step_outcomes_retain_their_original_frame_kind() {
     assert_eq!(
         *runtime.world().resource::<Runs>(),
         Runs {
+            tasks: paused_runs.tasks + 1,
             fixed: paused_runs.fixed + 1,
             ..paused_runs
         }
@@ -106,7 +107,7 @@ fn running_paused_and_exact_step_outcomes_retain_their_original_frame_kind() {
     assert_eq!(
         *runtime.world().resource::<Runs>(),
         Runs {
-            tasks: 3,
+            tasks: 4,
             fixed: 2,
             render: 3,
             cleanup: 3,

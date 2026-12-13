@@ -1,6 +1,6 @@
 use std::{f32::consts::FRAC_PI_2, sync::Arc, time::Duration};
 
-use nara_animation::{AnimationClock, Easing, Tween3d, TweenPlugin};
+use nara_animation::{Easing, SimClock, Tween3d, TweenPlugin};
 use nara_app::{App, CoreStage, FixedTime, SpatialDiscontinuity};
 use nara_asset::model::{SkeletonAsset, SkeletonJoint};
 use nara_core::{Mat4, Quat, Vec3};
@@ -680,7 +680,7 @@ fn native_joint_limits_enforce_the_spherical_cone_and_hinge() {
 
 #[test]
 fn blended_pose_keeps_its_animation_base_across_fixed_and_virtual_frames() {
-    for clock in [AnimationClock::Fixed, AnimationClock::Virtual] {
+    for clock in [SimClock::Fixed, SimClock::Virtual] {
         let mut app = app(Vec3::ZERO);
         app.add_plugins((TweenPlugin, PosePostProcessPlugin))
             .unwrap();

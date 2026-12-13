@@ -290,10 +290,10 @@ mod native {
     #[cfg(feature = "gameplay-3d")]
     #[test]
     fn gameplay_facade_exposes_the_fixed_animation_clock() {
-        use nara::{animation, gameplay3d::AnimationRetargetClock, prelude::AnimationClock};
+        use nara::{animation, gameplay3d::AnimationRetargetClock, prelude::SimClock};
 
-        let clock = AnimationRetargetClock(animation::AnimationClock::Fixed);
-        assert_eq!(clock.0, AnimationClock::Fixed);
+        let clock = AnimationRetargetClock(animation::SimClock::Fixed);
+        assert_eq!(clock.0, SimClock::Fixed);
     }
 
     #[cfg(feature = "supervised-play")]

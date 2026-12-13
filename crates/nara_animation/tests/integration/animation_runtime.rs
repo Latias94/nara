@@ -6,9 +6,9 @@ use std::{
 use nara_animation::{
     AnimationPlayer, AnimationPlugin, Easing, KeyframeValue, PropertyAnimationClip,
     PropertyAnimationEvent, PropertyKeyframe, PropertyMarker, PropertyPlaybackMode, PropertyTrack,
-    Tween2d, TweenFinished, TweenPlugin,
+    Tween2d, TweenEvent, TweenPlugin,
 };
-use nara_app::App;
+use nara_app::{App, SimClock};
 use nara_asset::{
     AssetAppExt, AssetPlugin, Assets, NpakEntryKind, RuntimeAssetMode, RuntimeAssetSource,
     add_asset,
@@ -634,9 +634,10 @@ fn delayed_tween_completes_once_and_can_restart() {
                 .with_translation(Vec2::ZERO, Vec2::splat(8.0)),
         ))
         .id();
+    let id = app.world().get::<Tween2d>(entity).unwrap().id();
     let mut events = app
         .world()
-        .resource::<Messages<TweenFinished>>()
+        .resource::<Messages<TweenEvent>>()
         .get_cursor_current();
     for expected in [0.0, 0.0, 2.0, 8.0] {
         app.step_fixed(STEP).unwrap();
@@ -647,15 +648,19 @@ fn delayed_tween_completes_once_and_can_restart() {
     }
     assert_eq!(
         events
-            .read(app.world().resource::<Messages<TweenFinished>>())
-            .copied()
+            .read(app.world().resource::<Messages<TweenEvent>>())
+            .cloned()
             .collect::<Vec<_>>(),
-        [TweenFinished { entity }]
+        [TweenEvent::Completed {
+            id,
+            entity,
+            clock: SimClock::Fixed
+        }]
     );
     app.step_fixed(STEP).unwrap();
     assert_eq!(
         events
-            .read(app.world().resource::<Messages<TweenFinished>>())
+            .read(app.world().resource::<Messages<TweenEvent>>())
             .count(),
         0
     );
@@ -664,6 +669,7 @@ fn delayed_tween_completes_once_and_can_restart() {
         .get_mut::<Tween2d>(entity)
         .unwrap()
         .restart();
+    assert_ne!(app.world().get::<Tween2d>(entity).unwrap().id(), id);
     app.step_fixed(STEP).unwrap();
     app.step_fixed(STEP).unwrap();
     assert_eq!(

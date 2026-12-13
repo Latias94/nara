@@ -4,7 +4,7 @@ use rapier3d::{
     parry::shape::{HeightField, TypedShape},
 };
 
-use crate::{Collider3d, PhysicsError, PhysicsPose3d, scene_vector};
+use crate::{Collider3d, PhysicsError3d, PhysicsPose3d, scene_vector};
 
 /// Indexed world-space surface of a collider. Curved shapes use a fixed tessellation.
 #[derive(Clone, Debug, PartialEq)]
@@ -15,7 +15,7 @@ pub struct ColliderMesh3d {
 
 impl Collider3d {
     /// Tessellates the collider at a physics world pose for baking and visualization.
-    pub fn triangulate(&self, pose: PhysicsPose3d) -> Result<ColliderMesh3d, PhysicsError> {
+    pub fn triangulate(&self, pose: PhysicsPose3d) -> Result<ColliderMesh3d, PhysicsError3d> {
         let pose = pose.native()?;
         let shape = self.native_shape()?;
         super::validate_shape_pose(&shape, &pose)?;
@@ -27,7 +27,7 @@ impl Collider3d {
             TypedShape::ConvexPolyhedron(shape) => shape.to_trimesh(),
             TypedShape::TriMesh(shape) => (shape.vertices().to_vec(), shape.indices().to_vec()),
             TypedShape::HeightField(shape) => indexed_heightfield(shape),
-            _ => return Err(PhysicsError::InvalidCollider),
+            _ => return Err(PhysicsError3d::InvalidCollider),
         };
         let vertices = vertices
             .into_iter()

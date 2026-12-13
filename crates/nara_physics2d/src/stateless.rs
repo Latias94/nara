@@ -49,7 +49,7 @@ pub use nara_physics::{
 pub use rapier2d as rapier;
 pub use scene::StaticCollisionScene;
 
-use crate::PhysicsError;
+use crate::PhysicsError2d;
 use thiserror::Error;
 
 /// A stateless collision operation could not build valid geometry or complete a query.
@@ -81,7 +81,7 @@ pub enum CollisionError {
     InvalidMovement,
     /// A shared physics shape, pose, or ray validation failed.
     #[error(transparent)]
-    Physics(#[from] PhysicsError),
+    Physics(#[from] PhysicsError2d),
 }
 
 fn pose_is_finite(pose: &rapier::math::Pose) -> bool {

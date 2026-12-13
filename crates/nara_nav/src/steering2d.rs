@@ -5,12 +5,14 @@ use nara_core::Vec2;
 use nara_ecs::{Component, SystemSet};
 use nara_scene::spatial::Transform2d;
 
-use crate::{NavAreaMask, NavMesh2dQuery, NavPath2d, NavQueryFilter, nonnegative};
+use crate::{
+    MotionMode, NavAreaMask, NavMesh2dQuery, NavPath2d, NavQueryFilter, RepathBudget, nonnegative,
+};
 
 mod simulation;
 pub(crate) use simulation::update;
 
-/// Runs planning and motion in `FixedUpdateSet::Simulate`.
+/// Runs planning and motion in [`nara_app::FixedSimSet::NavPlan`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, SystemSet)]
 pub struct Nav2dUpdateSet;
 
@@ -58,7 +60,7 @@ pub struct NavAgent2d {
     pub area_mask: NavAreaMask,
     pub max_snap_distance: f32,
     pub auto_repath: bool,
-    pub auto_move_transform: bool,
+    pub motion_mode: MotionMode,
     pub enabled: bool,
     pub neighbor_distance: f32,
     pub time_horizon: f32,
@@ -79,6 +81,7 @@ struct Plan {
     area_mask: NavAreaMask,
     snap: f32,
     auto_repath: bool,
+    waiting_for_surface: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -100,7 +103,7 @@ impl Default for NavAgent2d {
             area_mask: NavAreaMask::ALL,
             max_snap_distance: 16.0,
             auto_repath: true,
-            auto_move_transform: false,
+            motion_mode: MotionMode::default(),
             enabled: true,
             neighbor_distance: 96.0,
             time_horizon: 2.0,
@@ -120,30 +123,34 @@ impl Default for NavAgent2d {
 impl NavAgent2d {
     #[must_use]
     pub fn autonomous(target: Vec2) -> Self {
-        let mut agent = Self::default().with_auto_move(true);
-        agent.set_target(target);
+        let mut agent = Self::default().with_motion_mode(MotionMode::Transform);
+        agent.set_destination(target);
         agent
     }
 
-    /// Sets the route goal without changing who applies the solved movement.
-    pub fn set_target(&mut self, target: Vec2) {
+    /// Requests a world-space destination without changing [`Self::motion_mode`].
+    /// A nonfinite destination stops the agent.
+    pub fn set_destination(&mut self, target: Vec2) {
         if !target.is_finite() {
-            self.clear_target();
+            self.stop();
             return;
         }
         if self.target != Some(target) {
-            self.clear();
             self.target = Some(target);
+            self.plan = None;
+            self.reset_route();
         }
     }
 
-    pub fn clear_target(&mut self) {
+    /// Requests a fresh route to the current destination on a subsequent fixed tick.
+    pub fn request_repath(&mut self) {
         if self.target.is_some() {
-            self.clear();
+            self.plan = None;
         }
     }
 
-    pub fn clear(&mut self) {
+    /// Clears the destination, path, and published velocity.
+    pub fn stop(&mut self) {
         self.target = None;
         self.plan = None;
         self.reset_route();
@@ -151,15 +158,14 @@ impl NavAgent2d {
         self.desired_velocity = Vec2::ZERO;
     }
 
-    /// Installs a route for manual advancement or fixed-step steering with auto move enabled.
-    /// Use a path from the active [`NavMesh2dQuery`] so movement stays on its walkable surface.
-    pub fn set_path(&mut self, path: NavPath2d) {
-        self.clear();
+    /// Installs a path and clears the destination. Fixed steering uses the active mesh.
+    pub fn follow_path(&mut self, path: NavPath2d) {
+        self.stop();
         self.path = Some(path);
     }
 
     #[must_use]
-    pub fn target(&self) -> Option<Vec2> {
+    pub fn destination(&self) -> Option<Vec2> {
         self.target
     }
 
@@ -251,8 +257,8 @@ impl NavAgent2d {
     }
 
     #[must_use]
-    pub fn with_auto_move(mut self, enabled: bool) -> Self {
-        self.auto_move_transform = enabled;
+    pub fn with_motion_mode(mut self, mode: MotionMode) -> Self {
+        self.motion_mode = mode;
         self
     }
 
@@ -308,6 +314,7 @@ impl NavAgent2d {
         filter: &NavQueryFilter,
         position: Vec2,
         target: Vec2,
+        budget: &mut RepathBudget,
     ) {
         let snap = nonnegative(self.max_snap_distance) as f32;
         let changed = self.plan.as_ref().is_none_or(|plan| {
@@ -316,15 +323,25 @@ impl NavAgent2d {
                 || plan.snap != snap
                 || (!plan.auto_repath && self.auto_repath)
         });
-        if changed {
-            let replan = self.plan.is_none() || self.auto_repath;
+        let waiting = self
+            .plan
+            .as_ref()
+            .is_some_and(|plan| plan.waiting_for_surface);
+        if changed || waiting {
+            let replan = waiting || self.plan.is_none() || self.auto_repath;
+            let waiting_for_surface = replan && !nav.can_project_start(position, snap, filter);
             self.reset_route();
-            if replan
-                && let Some(result) =
+            if replan && !waiting_for_surface {
+                if !budget.take() {
+                    self.plan = None;
+                    return;
+                }
+                if let Some(result) =
                     nav.find_path_with_options(position, target, snap, filter, true)
-            {
-                self.path = Some(result.path);
-                self.partial = result.is_partial;
+                {
+                    self.path = Some(result.path);
+                    self.partial = result.is_partial;
+                }
             }
             // Stay unstamped until the first mesh arrives, even when auto_repath is disabled.
             self.plan = nav.mesh().map(|_| Plan {
@@ -332,6 +349,7 @@ impl NavAgent2d {
                 area_mask: self.area_mask,
                 snap,
                 auto_repath: self.auto_repath,
+                waiting_for_surface,
             });
         }
         if let Some(plan) = self.plan.as_mut() {
@@ -345,9 +363,10 @@ impl NavAgent2d {
         filter: &NavQueryFilter,
         position: Vec2,
         dt: f64,
+        budget: &mut RepathBudget,
     ) -> Option<Travel> {
         if let Some(target) = self.target {
-            self.refresh_plan(nav, filter, position, target);
+            self.refresh_plan(nav, filter, position, target, budget);
         }
         let position = self.precise_position(position);
         if self.target.is_none() {

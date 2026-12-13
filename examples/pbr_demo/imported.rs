@@ -63,7 +63,7 @@ pub(super) fn verify(
     let mut changed = 0;
     if let Some(&first) = clips.first() {
         let mut player = AnimationPlayer::new(first);
-        player.clock = AnimationClock::Virtual;
+        player.clock = SimClock::Virtual;
         if let Some(&second) = clips.get(1) {
             player.cross_fade_to(second, Duration::from_millis(150));
         }

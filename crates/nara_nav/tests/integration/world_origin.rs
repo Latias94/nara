@@ -4,9 +4,9 @@ use nara_app::{App, CoreStage, FixedUpdateSet};
 use nara_core::{Vec2, Vec3};
 use nara_ecs::{Component, IntoScheduleConfigs, Query, ResMut};
 use nara_nav::{
-    NavAgent3d, NavMeshAsset, NavMeshQuery, NavMeshTile3d, NavObstacle3d, NavObstacleShape3d,
-    NavRaycastOutcome, NavTileBakeError, NavTileBakeRequest, NavTileBaker, NavTileBounds,
-    NavTileConfig, NavTileCoord, NavTileError, TiledNavMesh3d, TiledNavMesh3dPlugin,
+    MotionMode, NavAgent3d, NavMesh3dAsset, NavMesh3dQuery, NavMeshTile3d, NavObstacle3d,
+    NavObstacleShape3d, NavRaycastOutcome3d, NavTileBakeError, NavTileBakeRequest, NavTileBaker,
+    NavTileBounds, NavTileConfig, NavTileCoord, NavTileError, TiledNavMesh3d, TiledNavMesh3dPlugin,
     TiledNavMeshStats, TiledNavRaycastOutcome,
 };
 use nara_scene::{
@@ -23,8 +23,8 @@ fn offset(translation: Vec3) -> WorldOriginOffset3d {
     }
 }
 
-fn rectangle(NavTileBounds { min, max }: NavTileBounds, y: f32) -> NavMeshAsset {
-    NavMeshAsset::new(
+fn rectangle(NavTileBounds { min, max }: NavTileBounds, y: f32) -> NavMesh3dAsset {
+    NavMesh3dAsset::new(
         vec![
             Vec3::new(min.x, y, min.y),
             Vec3::new(max.x, y, min.y),
@@ -49,7 +49,7 @@ fn rounded_local_views_never_damage_a_thin_surface_or_its_tile_seam() {
         },
         2.0,
     );
-    let mut query = NavMeshQuery::new(Arc::new(mesh.clone())).unwrap();
+    let mut query = NavMesh3dQuery::new(Arc::new(mesh.clone())).unwrap();
     let mut grid = TiledNavMesh3d::from_mesh(
         NavTileConfig {
             tile_size: 4.0,
@@ -78,7 +78,7 @@ fn rounded_local_views_never_damage_a_thin_surface_or_its_tile_seam() {
         let to = goal - shift;
         assert_eq!(query.project(to + Vec3::Y, 1.01), Some(to));
         assert_eq!(grid.find_nearest_point(to + Vec3::Y, 1.01), Some(to));
-        assert_eq!(query.raycast_outcome(from, to), NavRaycastOutcome::Clear);
+        assert_eq!(query.raycast_outcome(from, to), NavRaycastOutcome3d::Clear);
         assert_eq!(grid.raycast(from, to), TiledNavRaycastOutcome::Clear);
         assert_eq!(
             query.find_path(from, to, 0.001).unwrap().points(),
@@ -184,8 +184,8 @@ fn custom_disabled_agents_rebase_and_an_active_child_resolves_its_hidden_parent(
     let grid = TiledNavMesh3d::from_mesh(config, &mesh).unwrap();
     let start = source + Vec3::new(2.0, 0.0, 2.0);
     let goal = source + Vec3::new(10.0, 0.0, 2.0);
-    let mut manual = NavAgent3d::default();
-    manual.set_path(grid.find_path(start, goal, 0.0).unwrap());
+    let mut manual = NavAgent3d::default().with_motion_mode(MotionMode::Manual);
+    manual.follow_path(grid.find_path(start, goal, 0.0).unwrap());
     let mut app = App::new();
     app.world_mut()
         .unwrap()
@@ -202,7 +202,7 @@ fn custom_disabled_agents_rebase_and_an_active_child_resolves_its_hidden_parent(
         .spawn((
             ChildOf(parent),
             Transform3d::from_translation(start - source),
-            NavAgent3d::autonomous(goal).with_auto_move_transform(false),
+            NavAgent3d::autonomous(goal).with_motion_mode(MotionMode::Velocity),
         ))
         .id();
     let paused = world.spawn((Hidden, NavAgent3d::autonomous(goal))).id();
@@ -219,7 +219,7 @@ fn custom_disabled_agents_rebase_and_an_active_child_resolves_its_hidden_parent(
     world.entity_mut(paused).remove::<Hidden>();
     world.entity_mut(manual).remove::<Hidden>();
     assert_eq!(
-        world.get::<NavAgent3d>(paused).unwrap().target(),
+        world.get::<NavAgent3d>(paused).unwrap().destination(),
         Some(goal - source)
     );
     assert_eq!(
@@ -251,10 +251,10 @@ fn replacements_use_the_existing_offset_before_frame_and_fixed_consumers() {
     let fixed_mesh = Arc::clone(&mesh);
     app.add_systems(
         CoreStage::FixedUpdate,
-        (move |mut grid: ResMut<TiledNavMesh3d>, mut query: ResMut<NavMeshQuery>| {
+        (move |mut grid: ResMut<TiledNavMesh3d>, mut query: ResMut<NavMesh3dQuery>| {
             if let Some(replacement) = fixed_grid.take() {
                 *grid = replacement;
-                *query = NavMeshQuery::new(Arc::clone(&fixed_mesh)).unwrap();
+                *query = NavMesh3dQuery::new(Arc::clone(&fixed_mesh)).unwrap();
             }
         })
         .in_set(FixedUpdateSet::Prepare),
@@ -268,7 +268,7 @@ fn replacements_use_the_existing_offset_before_frame_and_fixed_consumers() {
     let goal = Vec3::new(10.0, 0.0, 2.0);
     let world = app.world_mut().unwrap();
     world.insert_resource(TiledNavMesh3d::from_mesh(config, &mesh).unwrap());
-    world.insert_resource(NavMeshQuery::new(mesh).unwrap());
+    world.insert_resource(NavMesh3dQuery::new(mesh).unwrap());
     assert_eq!(
         world
             .resource::<TiledNavMesh3d>()
@@ -276,7 +276,7 @@ fn replacements_use_the_existing_offset_before_frame_and_fixed_consumers() {
         Some(start)
     );
     assert_eq!(
-        world.resource::<NavMeshQuery>().project(goal, 0.0),
+        world.resource::<NavMesh3dQuery>().project(goal, 0.0),
         Some(goal)
     );
     app.update_with_delta(Duration::ZERO).unwrap();
@@ -285,7 +285,7 @@ fn replacements_use_the_existing_offset_before_frame_and_fixed_consumers() {
         Some(start)
     );
     assert_eq!(
-        app.world().resource::<NavMeshQuery>().project(goal, 0.0),
+        app.world().resource::<NavMesh3dQuery>().project(goal, 0.0),
         Some(goal)
     );
     let frame_generation = current_grid(&app).tile_generation(TILE);
@@ -309,7 +309,7 @@ fn replacements_use_the_existing_offset_before_frame_and_fixed_consumers() {
             > start.x
     );
     assert_eq!(
-        app.world().resource::<NavMeshQuery>().project(goal, 0.0),
+        app.world().resource::<NavMesh3dQuery>().project(goal, 0.0),
         Some(goal)
     );
     app.update_with_delta(Duration::ZERO).unwrap();

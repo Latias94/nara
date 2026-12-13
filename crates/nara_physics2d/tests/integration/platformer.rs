@@ -7,10 +7,10 @@ use std::{
 use nara_app::{App, FixedTime};
 use nara_core::Vec2;
 use nara_physics2d::{
-    Collider2d, CollisionGroups2d, CompoundBox2d, CompoundCollider2d, GridRect, OneWayCollider2d,
-    Physics2dPlugin, PhysicsError, PhysicsPose2d, PhysicsQueryFilter2d, PhysicsWorld2d,
-    PlatformerAutostep, PlatformerCharacter, PlatformerConfig, PlatformerJumpTimers,
-    PlatformerMovement, RigidBody2d, merge_solid_grid_rects,
+    Collider2d, CollisionGroups2d, CompoundBox2d, CompoundCollider2d, GridRect, JumpTimers,
+    OneWayCollider2d, Physics2dPlugin, PhysicsError2d, PhysicsPose2d, PhysicsQueryFilter2d,
+    PhysicsWorld2d, PlatformerAutostep, PlatformerCharacter, PlatformerConfig, PlatformerMovement,
+    RigidBody2d, merge_solid_grid_rects,
 };
 use nara_scene::spatial::{ChildOf, Transform2d};
 
@@ -222,7 +222,7 @@ fn compound_geometry_uses_parent_pose_and_updates_the_committed_world() {
     let physics = app.world().resource::<PhysicsWorld2d>();
     assert_eq!(
         physics.body_error(entity),
-        Some(PhysicsError::ConflictingColliders)
+        Some(PhysicsError2d::ConflictingColliders)
     );
     assert_eq!(physics.compound_colliders().count(), 0);
     app.world_mut()
@@ -314,7 +314,7 @@ fn platformer_launch_step_does_not_refresh_coyote_time() {
     let physics = app.world().resource::<PhysicsWorld2d>();
 
     for (step, speed) in [(STEP, 0.006), (Duration::from_nanos(8_333_333), 5.0)] {
-        let mut timers = PlatformerJumpTimers::new(step * 4, step * 2);
+        let mut timers = JumpTimers::new(step * 4, step * 2);
         assert!(timers.tick(step, standing.grounded, true));
         let launch = physics
             .move_platformer(
@@ -1098,7 +1098,7 @@ fn merged_floor_supports_motion_across_tile_boundaries() {
 #[test]
 fn jump_timers_expire_consume_all_windows_and_replay_deterministically() {
     let step = Duration::from_millis(10);
-    let mut timers = PlatformerJumpTimers::new(step * 3, step * 2);
+    let mut timers = JumpTimers::new(step * 3, step * 2);
     let inputs = [
         (true, false),
         (false, true),
@@ -1113,7 +1113,7 @@ fn jump_timers_expire_consume_all_windows_and_replay_deterministically() {
         (false, false),
         (true, false),
     ];
-    let replay = |timers: &mut PlatformerJumpTimers| {
+    let replay = |timers: &mut JumpTimers| {
         inputs.map(|(grounded, pressed)| timers.tick(step, grounded, pressed))
     };
     let mut second = timers;
@@ -1125,7 +1125,7 @@ fn jump_timers_expire_consume_all_windows_and_replay_deterministically() {
             false, true, false, true, false, false, false, false, false, false, false, false
         ]
     );
-    let mut disabled = PlatformerJumpTimers::default();
+    let mut disabled = JumpTimers::default();
     assert!(!disabled.tick(step, false, true));
     assert!(!disabled.tick(step, true, false));
     assert!(disabled.tick(step, true, true));

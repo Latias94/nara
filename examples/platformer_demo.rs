@@ -8,7 +8,7 @@ use nara::{app::FrameExecutionStart, prelude::*, render_wgpu::desktop::DesktopPr
 #[derive(Component)]
 struct Jumper {
     controller: PlatformerCharacter,
-    timers: PlatformerJumpTimers,
+    timers: JumpTimers,
     speed: f32,
     grounded: bool,
 }
@@ -158,8 +158,8 @@ fn setup(world: &mut World) -> SystemResult {
     Ok(())
 }
 
-fn jump_timers() -> PlatformerJumpTimers {
-    PlatformerJumpTimers::new(Duration::from_millis(110), Duration::from_millis(120))
+fn jump_timers() -> JumpTimers {
+    JumpTimers::new(Duration::from_millis(110), Duration::from_millis(120))
 }
 
 fn exit_on_escape(actions: Res<ActionState>, mut exit: ResMut<AppExitRequests>) {
@@ -219,30 +219,19 @@ fn jump(
 
 fn collect_coins(
     mut commands: Commands,
-    mut events: MessageReader<SensorEvent>,
+    mut events: MessageReader<SensorEvent2d>,
     player: Single<Entity, With<Jumper>>,
     coins: Query<(), With<Coin>>,
     mut demo: Option<ResMut<DemoRun>>,
 ) {
     for &event in events.read() {
-        if let SensorEvent::Entered {
-            dimension: PhysicsDimension::TwoD,
-            a: first,
-            b: second,
-        } = event
+        if matches!(event, SensorEvent2d::Entered { .. })
+            && let Some(coin) = event.other(*player)
+            && coins.contains(coin)
         {
-            let coin = if first == *player {
-                second
-            } else if second == *player {
-                first
-            } else {
-                continue;
-            };
-            if coins.contains(coin) {
-                commands.entity(coin).despawn();
-                if let Some(demo) = demo.as_deref_mut() {
-                    demo.picked_up = true;
-                }
+            commands.entity(coin).despawn();
+            if let Some(demo) = demo.as_deref_mut() {
+                demo.picked_up = true;
             }
         }
     }

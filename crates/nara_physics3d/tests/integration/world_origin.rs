@@ -8,9 +8,9 @@ use bevy_ecs::{
 use nara_app::App;
 use nara_core::{Quat, Vec3};
 use nara_physics3d::{
-    Buoyancy3d, Collider3d, CollisionEvent, ContactEvent, ExternalForceAtPoint3d,
-    ExternalImpulseAtPoint3d, MassProperties3d, Physics3dPlugin, PhysicsArea3d, PhysicsDimension,
-    PhysicsWorld3d, RayHit3d, RigidBody3d, Sensor3d, SensorEvent, VehicleWheelState3d, Velocity3d,
+    Buoyancy3d, Collider3d, CollisionEvent3d, ContactEvent3d, ExternalForceAtPoint3d,
+    ExternalImpulseAtPoint3d, MassProperties3d, Physics3dPlugin, PhysicsArea3d, PhysicsWorld3d,
+    RayHit3d, RigidBody3d, Sensor3d, SensorEvent3d, VehicleWheelState3d, Velocity3d,
 };
 use nara_scene::{
     FloatingOrigin3d, WorldOriginOffset3d,
@@ -89,9 +89,9 @@ fn check_last_substep_edges(is_sensor: bool) {
     let mut app = app(Vec3::ZERO);
     let (target, actor) = spawn_pair(&mut app, is_sensor, Vec3::X * FAR, Vec3::Z * 2.0);
     let (first, second) = pair(target, actor);
-    let mut contacts = MessageCursor::<ContactEvent>::default();
-    let mut collisions = MessageCursor::<CollisionEvent>::default();
-    let mut sensors = MessageCursor::<SensorEvent>::default();
+    let mut contacts = MessageCursor::<ContactEvent3d>::default();
+    let mut collisions = MessageCursor::<CollisionEvent3d>::default();
+    let mut sensors = MessageCursor::<SensorEvent3d>::default();
     let velocity = |app: &mut App, linear| {
         *app.world_mut()
             .unwrap()
@@ -125,22 +125,25 @@ fn check_last_substep_edges(is_sensor: bool) {
     rebase(&mut app, Vec3::X * -8192.0);
     velocity(&mut app, Vec3::ZERO);
     step(&mut app);
-    let [start]: [_; 1] = read(&app, &mut contacts).try_into().unwrap();
-    assert!(start.started);
-    assert_eq!(start.is_sensor, is_sensor);
-    assert_eq!((start.a, start.b), (first, second));
-    assert_eq!(start.point - Vec3::X * 8192.0, Vec3::Z * 0.25);
-    assert_eq!(physics(&app).contacts_with(actor).len(), 1);
+    let starts = read(&app, &mut contacts);
+    assert_eq!(starts.len(), usize::from(!is_sensor));
+    for start in &starts {
+        assert!(start.started);
+        assert_eq!((start.a, start.b), (first, second));
+        assert_eq!(start.point - Vec3::X * 8192.0, Vec3::Z * 0.25);
+    }
+    let overlaps = physics(&app).contacts_with(actor);
+    assert_eq!(overlaps.len(), 1);
+    assert_eq!(overlaps[0].is_sensor, is_sensor);
+    assert_eq!(overlaps[0].point - Vec3::X * 8192.0, Vec3::Z * 0.25);
     assert_eq!(
         read(&app, &mut collisions),
-        [CollisionEvent::Started {
-            dimension: PhysicsDimension::ThreeD,
+        &[CollisionEvent3d::Started {
             a: first,
             b: second
-        }]
+        }][..usize::from(!is_sensor)]
     );
-    let entries = [SensorEvent::Entered {
-        dimension: PhysicsDimension::ThreeD,
+    let entries = [SensorEvent3d::Entered {
         a: first,
         b: second,
     }];
@@ -165,22 +168,23 @@ fn check_last_substep_edges(is_sensor: bool) {
     step(&mut app);
     assert_eq!(
         read(&app, &mut contacts),
-        [ContactEvent {
-            point: start.point - Vec3::X * 8192.0,
-            started: false,
-            ..start
-        }]
+        starts
+            .into_iter()
+            .map(|start| ContactEvent3d {
+                point: start.point - Vec3::X * 8192.0,
+                started: false,
+                ..start
+            })
+            .collect::<Vec<_>>()
     );
     assert_eq!(
         read(&app, &mut collisions),
-        [CollisionEvent::Stopped {
-            dimension: PhysicsDimension::ThreeD,
+        &[CollisionEvent3d::Stopped {
             a: first,
             b: second
-        }]
+        }][..usize::from(!is_sensor)]
     );
-    let exits = [SensorEvent::Exited {
-        dimension: PhysicsDimension::ThreeD,
+    let exits = [SensorEvent3d::Exited {
         a: first,
         b: second,
     }];
@@ -208,24 +212,24 @@ fn rebase_translates_the_latest_tick_contacts_without_republishing() {
     let center = Vec3::new(FAR, 2048.0, 4096.0);
     spawn_pair(&mut app, false, center + Vec3::Y * 3.0, Vec3::Z * 0.5);
     step(&mut app);
-    let (target, actor) = spawn_pair(&mut app, true, center, Vec3::Z * 0.25);
+    let (target, actor) = spawn_pair(&mut app, false, center, Vec3::Z * 0.25);
     step(&mut app);
 
     let collect = |app: &App| {
         MessageCursor::default()
-            .read_with_id(messages::<ContactEvent>(app))
+            .read_with_id(messages::<ContactEvent3d>(app))
             .map(|(event, id)| (*event, id))
             .collect::<Vec<_>>()
     };
     let before = collect(&app);
     assert_eq!(before.len(), 1);
     assert_eq!(
-        messages::<ContactEvent>(&app)
+        messages::<ContactEvent3d>(&app)
             .iter_current_update_messages()
             .count(),
         0
     );
-    let mut caught_up = messages::<ContactEvent>(&app).get_cursor_current();
+    let mut caught_up = messages::<ContactEvent3d>(&app).get_cursor_current();
     let mut shifted = before.clone();
     for delta in [center, Vec3::new(-8192.0, 2048.0, 4096.0)] {
         rebase(&mut app, delta);
@@ -239,14 +243,14 @@ fn rebase_translates_the_latest_tick_contacts_without_republishing() {
     let entered = shifted
         .into_iter()
         .map(|(event, _)| event)
-        .find(|event| event.is_sensor)
+        .find(|event| (event.a, event.b) == pair(target, actor))
         .unwrap();
     assert!(app.world_mut().unwrap().despawn(target));
     step(&mut app);
     assert_eq!((entered.a, entered.b), pair(target, actor));
     assert_eq!(
         read(&app, &mut caught_up),
-        [ContactEvent {
+        [ContactEvent3d {
             started: false,
             ..entered
         }]

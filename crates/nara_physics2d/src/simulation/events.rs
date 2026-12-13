@@ -15,9 +15,8 @@ use rapier2d::{
 
 use super::PhysicsWorld2d;
 use crate::scene_vector;
-use nara_physics::{
-    ContactEvent, ContactForceEvent, ContactPair, PhysicsDimension, PhysicsMessages,
-};
+use crate::{ContactForceEvent2d, events::PhysicsMessages2d};
+use nara_physics::ContactPair;
 
 #[derive(Clone, Copy, Default)]
 struct ContactGeometry {
@@ -164,8 +163,8 @@ pub(crate) struct RapierEvents {
     collision_recv: mpsc::Receiver<Collision>,
     contact_force_recv: mpsc::Receiver<RapierContactForceEvent>,
     active: HashMap<(Entity, Entity, bool), ContactPair<Vec2>>,
-    contacts: Vec<ContactEvent>,
-    forces: Vec<ContactForceEvent>,
+    contacts: Vec<(ContactPair<Vec2>, bool)>,
+    forces: Vec<ContactForceEvent2d>,
 }
 
 impl Default for RapierEvents {
@@ -191,7 +190,11 @@ impl RapierEvents {
         &self.collector
     }
 
-    pub(super) fn publish(&mut self, physics: &PhysicsWorld2d, messages: &mut PhysicsMessages<'_>) {
+    pub(super) fn publish(
+        &mut self,
+        physics: &PhysicsWorld2d,
+        messages: &mut PhysicsMessages2d<'_>,
+    ) {
         for (event, geometry) in self.collision_recv.try_iter() {
             let is_sensor = event.sensor();
             let Some(mut pair) =
@@ -207,19 +210,10 @@ impl RapierEvents {
             } else {
                 pair = self.active.remove(&key).unwrap_or(pair);
             }
-            self.contacts.push(ContactEvent {
-                dimension: PhysicsDimension::TwoD,
-                a,
-                b,
-                point: pair.point.extend(0.0),
-                normal: pair.normal.extend(0.0),
-                penetration: pair.penetration,
-                is_sensor,
-                started,
-            });
+            self.contacts.push((pair, started));
         }
         // CCD may emit several transitions for a pair in one tick. Keep their temporal order.
-        self.contacts.sort_by_key(|event| (event.a, event.b));
+        self.contacts.sort_by_key(|(pair, _)| (pair.a, pair.b));
         messages.write_contacts(self.contacts.drain(..));
 
         self.forces
@@ -227,14 +221,12 @@ impl RapierEvents {
                 let a = physics.collider_entity(force.collider1)?;
                 let b = physics.collider_entity(force.collider2)?;
                 let sign = if a <= b { 1.0 } else { -1.0 };
-                Some(ContactForceEvent {
-                    dimension: PhysicsDimension::TwoD,
+                Some(ContactForceEvent2d {
                     a: a.min(b),
                     b: a.max(b),
-                    total_force: (scene_vector(force.total_force) * sign).extend(0.0),
+                    total_force: scene_vector(force.total_force) * sign,
                     total_force_magnitude: force.total_force_magnitude,
-                    max_force_direction: (scene_vector(force.max_force_direction) * sign)
-                        .extend(0.0),
+                    max_force_direction: scene_vector(force.max_force_direction) * sign,
                     max_force_magnitude: force.max_force_magnitude,
                 })
             }));
@@ -246,12 +238,11 @@ impl RapierEvents {
 #[cfg(test)]
 mod tests {
     use nara_app::App;
-    use nara_core::Vec3;
     use nara_ecs::{World, bevy_ecs::system::SystemState};
     use rapier2d::geometry::CollisionEventFlags;
 
+    use crate::{CollisionEvent2d, ContactEvent2d, SensorEvent2d};
     use nara_ecs::{Message, Messages, ResMut};
-    use nara_physics::{CollisionEvent, SensorEvent};
 
     use super::*;
     use crate::Physics2dPlugin;
@@ -274,7 +265,7 @@ mod tests {
 
         let mut events = RapierEvents::default();
         {
-            let mut state = SystemState::<(ResMut<PhysicsWorld2d>, PhysicsMessages)>::new(world);
+            let mut state = SystemState::<(ResMut<PhysicsWorld2d>, PhysicsMessages2d)>::new(world);
             let (mut physics, mut messages) = state.get_mut(world).unwrap();
             // Queue pairs in reverse order and send their collider handles in the opposite orientation.
             for (index, &(a, b)) in pairs.iter().enumerate().rev() {
@@ -325,70 +316,43 @@ mod tests {
             events.publish(&physics, &mut messages);
         }
 
+        let solids = [pairs[1], pairs[3]];
         assert_eq!(
-            drain::<CollisionEvent>(world),
-            pairs
+            drain::<CollisionEvent2d>(world),
+            solids
                 .map(|(a, b)| [
-                    CollisionEvent::Started {
-                        dimension: PhysicsDimension::TwoD,
-                        a,
-                        b
-                    },
-                    CollisionEvent::Stopped {
-                        dimension: PhysicsDimension::TwoD,
-                        a,
-                        b
-                    },
-                    CollisionEvent::Started {
-                        dimension: PhysicsDimension::TwoD,
-                        a,
-                        b
-                    }
+                    CollisionEvent2d::Started { a, b },
+                    CollisionEvent2d::Stopped { a, b },
+                    CollisionEvent2d::Started { a, b }
                 ])
                 .concat()
         );
         assert_eq!(
-            drain::<SensorEvent>(world),
+            drain::<SensorEvent2d>(world),
             [pairs[0], pairs[2]]
                 .map(|(a, b)| [
-                    SensorEvent::Entered {
-                        dimension: PhysicsDimension::TwoD,
-                        a,
-                        b
-                    },
-                    SensorEvent::Exited {
-                        dimension: PhysicsDimension::TwoD,
-                        a,
-                        b
-                    },
-                    SensorEvent::Entered {
-                        dimension: PhysicsDimension::TwoD,
-                        a,
-                        b
-                    }
+                    SensorEvent2d::Entered { a, b },
+                    SensorEvent2d::Exited { a, b },
+                    SensorEvent2d::Entered { a, b }
                 ])
                 .concat()
         );
-        let contacts = drain::<ContactEvent>(world);
-        assert_eq!(contacts.len(), pairs.len() * 3);
-        for (index, ((a, b), transitions)) in
-            pairs.into_iter().zip(contacts.chunks_exact(3)).enumerate()
-        {
-            let start = ContactEvent {
-                dimension: PhysicsDimension::TwoD,
+        let contacts = drain::<ContactEvent2d>(world);
+        assert_eq!(contacts.len(), solids.len() * 3);
+        for ((a, b), transitions) in solids.into_iter().zip(contacts.chunks_exact(3)) {
+            let start = ContactEvent2d {
                 a,
                 b,
-                point: Vec3::Y,
-                normal: Vec3::NEG_X,
+                point: Vec2::Y,
+                normal: Vec2::NEG_X,
                 penetration: 0.25,
-                is_sensor: index % 2 == 0,
                 started: true,
             };
             assert_eq!(
                 transitions,
                 [
                     start,
-                    ContactEvent {
+                    ContactEvent2d {
                         started: false,
                         ..start
                     },
@@ -397,10 +361,10 @@ mod tests {
             );
         }
         assert_eq!(
-            drain::<ContactForceEvent>(world)
+            drain::<ContactForceEvent2d>(world)
                 .into_iter()
                 .map(|event| {
-                    assert_eq!(event.total_force, Vec3::NEG_X);
+                    assert_eq!(event.total_force, Vec2::NEG_X);
                     (event.a, event.b)
                 })
                 .collect::<Vec<_>>(),

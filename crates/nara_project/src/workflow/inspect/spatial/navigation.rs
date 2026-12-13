@@ -50,7 +50,7 @@ mod available {
     use nara_asset::{AssetPathScope, ImportContext, NAV_MESH_3D_IMPORTER};
     use nara_core::Vec3;
     use nara_nav::{
-        NavMeshQuery, NavRaycastOutcome, NavReachability,
+        NavMesh3dQuery, NavRaycastOutcome3d, NavReachability,
         bake::{MAX_NAV_RECIPE_SOURCE_BYTES, bake_recipe_with_scene_overrides},
     };
 
@@ -164,9 +164,9 @@ mod available {
             SpatialQuerySpec::NavRaycast { start, end, .. } => {
                 let outcome =
                     match query.raycast_outcome(Vec3::from_array(*start), Vec3::from_array(*end)) {
-                        NavRaycastOutcome::NoSurface => SpatialNavRaycast::NoSurface,
-                        NavRaycastOutcome::Clear => SpatialNavRaycast::Clear,
-                        NavRaycastOutcome::Hit(hit) => SpatialNavRaycast::Hit {
+                        NavRaycastOutcome3d::NoSurface => SpatialNavRaycast::NoSurface,
+                        NavRaycastOutcome3d::Clear => SpatialNavRaycast::Clear,
+                        NavRaycastOutcome3d::Hit(hit) => SpatialNavRaycast::Hit {
                             point: hit.point.to_array(),
                             t: hit.t,
                             triangle: hit.triangle,
@@ -228,7 +228,7 @@ mod available {
         asset: &IndexedAsset<'_>,
         digests: &mut BTreeMap<AssetId, String>,
         diagnostics: &mut Vec<Diagnostic>,
-    ) -> Option<NavMeshQuery> {
+    ) -> Option<NavMesh3dQuery> {
         if asset.meta().importer() != NAV_MESH_3D_IMPORTER {
             diagnostics.push(recipe_error(
                 scene,
@@ -274,7 +274,7 @@ mod available {
             (code, error.to_string())
         })
         .and_then(|asset| {
-            NavMeshQuery::new(Arc::new(asset))
+            NavMesh3dQuery::new(Arc::new(asset))
                 .map_err(|error| ("nara.spatial.navmesh_invalid", error.to_string()))
         });
         match result {

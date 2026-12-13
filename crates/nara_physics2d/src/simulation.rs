@@ -31,7 +31,7 @@ use rapier2d::prelude::{
 use crate::{
     Ccd2d, Collider2d, ColliderShape2d, CollisionGroups2d, CompoundBox2d, CompoundCollider2d,
     ExternalImpulse2d, ExternalImpulseAtPoint2d, Joint2d, MassProperties2d, OneWayCollider2d,
-    OneWayPassThrough2d, PhysicsError, PhysicsMaterial2d, PhysicsPose2d, RigidBody2d, Sensor2d,
+    OneWayPassThrough2d, PhysicsError2d, PhysicsMaterial2d, PhysicsPose2d, RigidBody2d, Sensor2d,
     Teleport2d, Velocity2d,
     dynamics::{ConsumedImpulses, DynamicsInput},
     native_groups, native_vector,
@@ -45,10 +45,10 @@ mod events;
 use areas::{AreaInputs, AreaState};
 mod interpolation;
 
+use crate::events::PhysicsMessages2d;
 use events::RapierEvents;
 use interpolation::PreviousPhysicsPose2d;
 pub(crate) use interpolation::{interpolate_physics_transforms, restore_physics_transforms};
-use nara_physics::PhysicsMessages;
 
 const GRAVITY_METERS_PER_SECOND_SQUARED: f32 = 9.81;
 
@@ -69,11 +69,11 @@ impl Default for Physics2dConfig {
 }
 
 impl Physics2dConfig {
-    pub fn with_pixels_per_meter(pixels_per_meter: f32) -> Result<Self, PhysicsError> {
+    pub fn with_pixels_per_meter(pixels_per_meter: f32) -> Result<Self, PhysicsError2d> {
         if !positive_finite(pixels_per_meter)
             || !(GRAVITY_METERS_PER_SECOND_SQUARED * pixels_per_meter).is_finite()
         {
-            return Err(PhysicsError::InvalidPixelsPerMeter);
+            return Err(PhysicsError2d::InvalidPixelsPerMeter);
         }
         Ok(Self { pixels_per_meter })
     }
@@ -148,9 +148,9 @@ pub struct PhysicsWorld2d {
     removed_colliders: Vec<ColliderHandle>,
     visual_bodies: Vec<Entity>,
     moving_bodies: Vec<Entity>,
-    errors: EntityHashMap<PhysicsError>,
+    errors: EntityHashMap<PhysicsError2d>,
     joints: EntityHashMap<JointEntry>,
-    joint_errors: EntityHashMap<PhysicsError>,
+    joint_errors: EntityHashMap<PhysicsError2d>,
 }
 
 /// Primitive shape data for drawing world-space debug outlines from the last completed step.
@@ -192,9 +192,9 @@ impl PhysicsWorld2d {
     }
 
     /// Sets finite gravity for the next tick and wakes sleeping bodies when it changes.
-    pub fn set_gravity(&mut self, gravity: Vec2) -> Result<(), PhysicsError> {
+    pub fn set_gravity(&mut self, gravity: Vec2) -> Result<(), PhysicsError2d> {
         if !gravity.is_finite() {
-            return Err(PhysicsError::InvalidGravity);
+            return Err(PhysicsError2d::InvalidGravity);
         }
         self.custom_gravity = true;
         let gravity = native_vector(gravity);
@@ -207,7 +207,7 @@ impl PhysicsWorld2d {
 
     /// Reports why the last step rejected a body or area input. Repairing ECS inputs admits it on a later tick.
     #[must_use]
-    pub fn body_error(&self, entity: Entity) -> Option<PhysicsError> {
+    pub fn body_error(&self, entity: Entity) -> Option<PhysicsError2d> {
         self.errors
             .get(&entity)
             .or_else(|| self.areas.errors.get(&entity))
@@ -216,7 +216,7 @@ impl PhysicsWorld2d {
 
     /// Reports why a joint owner was excluded by the last step. Physics retries it each tick.
     #[must_use]
-    pub fn joint_error(&self, owner: Entity) -> Option<PhysicsError> {
+    pub fn joint_error(&self, owner: Entity) -> Option<PhysicsError2d> {
         self.joint_errors.get(&owner).copied()
     }
 
@@ -314,18 +314,18 @@ impl PhysicsWorld2d {
         &mut self,
         input: BodyInputItem<'_, '_>,
         default_mode: PhysicsInterpolation,
-    ) -> Result<ConsumedImpulses, PhysicsError> {
+    ) -> Result<ConsumedImpulses, PhysicsError2d> {
         let entity = input.entity;
         let (local, global) = input
             .local
             .zip(input.global)
-            .ok_or(PhysicsError::MissingBodyTransform)?;
+            .ok_or(PhysicsError2d::MissingBodyTransform)?;
         let motion = input.kind.copied().unwrap_or_default().mode;
         if input.parented && motion.requires_root() {
             return Err(if motion == RigidBodyMode::Dynamic {
-                PhysicsError::ParentedDynamic
+                PhysicsError2d::ParentedDynamic
             } else {
-                PhysicsError::ParentedVelocityKinematic
+                PhysicsError2d::ParentedVelocityKinematic
             });
         }
         let body_type = match motion {
@@ -341,7 +341,7 @@ impl PhysicsWorld2d {
             mass.validate()?;
         }
         if body_type.is_dynamic() && input.extended.is_some_and(ColliderShape2d::is_line) {
-            return Err(PhysicsError::MasslessDynamicCollider);
+            return Err(PhysicsError2d::MasslessDynamicCollider);
         }
         let material = input.material.copied().unwrap_or_default();
         material.validate()?;
@@ -365,10 +365,7 @@ impl PhysicsWorld2d {
         });
         let mode = input.interpolation.copied().unwrap_or(default_mode);
         let velocity_driven = motion == RigidBodyMode::KinematicVelocity;
-        let reposition = input.teleport
-            || (edited
-                && (velocity_driven
-                    || (body_type.is_dynamic() && mode != PhysicsInterpolation::None)));
+        let reposition = motion.should_reposition(edited, input.teleport, mode);
         let pose = match prior_body {
             Some(body)
                 if body.body_type() == body_type
@@ -386,7 +383,7 @@ impl PhysicsWorld2d {
             input.collider.is_some() || input.extended.is_some() || input.compound.is_some();
         let replacement = match (input.collider, input.extended, input.compound) {
             (Some(_), Some(_), _) | (_, Some(_), Some(_)) | (Some(_), _, Some(_)) => {
-                return Err(PhysicsError::ConflictingColliders);
+                return Err(PhysicsError2d::ConflictingColliders);
             }
             (Some(spec), None, None) if !matches!(prior_spec, Some(ColliderSpec::Primitive(previous)) if spec == previous) => {
                 Some((ColliderSpec::Primitive(*spec), spec.native_shape()?))
@@ -525,16 +522,16 @@ impl PhysicsWorld2d {
         }
     }
 
-    fn insert_joint(&mut self, joint: Joint2d) -> Result<JointEntry, PhysicsError> {
+    fn insert_joint(&mut self, joint: Joint2d) -> Result<JointEntry, PhysicsError2d> {
         if joint.first == joint.second {
-            return Err(PhysicsError::JointSameBody);
+            return Err(PhysicsError2d::JointSameBody);
         }
         let first = self
             .body_handle(joint.first)
-            .ok_or(PhysicsError::JointBodyUnavailable(joint.first))?;
+            .ok_or(PhysicsError2d::JointBodyUnavailable(joint.first))?;
         let second = self
             .body_handle(joint.second)
-            .ok_or(PhysicsError::JointBodyUnavailable(joint.second))?;
+            .ok_or(PhysicsError2d::JointBodyUnavailable(joint.second))?;
         let handle = self
             .native
             .insert_impulse_joint(first, second, joint.native()?);
@@ -656,15 +653,15 @@ impl BodyInputItem<'_, '_> {
         &self,
         local: &Transform2d,
         global: &GlobalTransform2d,
-    ) -> Result<PhysicsPose2d, PhysicsError> {
+    ) -> Result<PhysicsPose2d, PhysicsError2d> {
         if !self.parented {
             return Ok(PhysicsPose2d::from_transform(local));
         }
         if !local.translation.is_finite() || !local.rotation.is_finite() {
-            return Err(PhysicsError::InvalidPose);
+            return Err(PhysicsError2d::InvalidPose);
         }
         let rotation = parented_collider_rotation_2d(global.affine(), local.scale)
-            .ok_or(PhysicsError::InvalidPose)?;
+            .ok_or(PhysicsError2d::InvalidPose)?;
         Ok(PhysicsPose2d::new(global.translation(), rotation))
     }
 }
@@ -734,7 +731,7 @@ fn entity_order(entity: &Entity) -> (u32, u64) {
     (entity.index_u32(), entity.to_bits())
 }
 
-pub(super) fn warn_rejection(entity: Entity, kind: &str, error: PhysicsError) {
+pub(super) fn warn_rejection(entity: Entity, kind: &str, error: PhysicsError2d) {
     emit_diagnostic_to_tracing(&Diagnostic {
         severity: DiagnosticSeverity::Warning,
         code: Some("physics2d.rejected-input".into()),
@@ -747,7 +744,7 @@ pub(super) fn warn_rejection(entity: Entity, kind: &str, error: PhysicsError) {
 pub(super) struct RejectionWarnings(pub(super) EntityHashSet);
 
 impl RejectionWarnings {
-    pub(super) fn report(&mut self, entity: Entity, kind: &str, error: PhysicsError) {
+    pub(super) fn report(&mut self, entity: Entity, kind: &str, error: PhysicsError2d) {
         if self.0.insert(entity) {
             warn_rejection(entity, kind, error);
         }
@@ -763,7 +760,7 @@ pub(super) fn step_physics(
         Query<(Entity, &mut OneWayPassThrough2d)>,
     ),
     joints: Query<(Entity, &Joint2d)>,
-    mut messages: PhysicsMessages<'_>,
+    mut messages: PhysicsMessages2d<'_>,
     mut commands: Commands,
     (mut events, mut ordered, mut warnings, entities): (
         Local<RapierEvents>,
@@ -841,7 +838,7 @@ pub(super) fn step_physics(
             physics
                 .errors
                 .entry(entity)
-                .or_insert(PhysicsError::InvalidOneWayPassThrough);
+                .or_insert(PhysicsError2d::InvalidOneWayPassThrough);
             pass.remaining_seconds = 0.0;
         }
         let remaining = (pass.remaining_seconds - dt).max(0.0);

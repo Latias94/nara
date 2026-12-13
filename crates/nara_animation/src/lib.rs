@@ -15,20 +15,24 @@ pub mod timeline;
 mod tween;
 
 pub use clip::*;
+#[cfg(feature = "runtime")]
+pub use nara_app::SimClock;
 #[cfg(any(feature = "authoring", feature = "cooked"))]
 pub use nara_scene_data::AnimationTargetBindings;
 #[cfg(feature = "runtime")]
 pub use nara_scene_data::AnimationTargetScope;
 #[cfg(feature = "runtime")]
 pub use player::{
-    AnimationClock, AnimationHydrationSet, AnimationPlayer, AnimationPlugin, AnimationSet,
-    PreparedPropertyWrite, PropertyAnimationError, PropertyAnimationEvent, PropertyAppliers,
-    ReadPropertyRest, SPRITE_COMPONENT_ID, validate_prepared_animation, validate_schema_keyframe,
+    AnimationHydrationSet, AnimationPlayer, AnimationPlugin, AnimationSet, PreparedPropertyWrite,
+    PropertyAnimationError, PropertyAnimationEvent, PropertyAppliers, ReadPropertyRest,
+    SPRITE_COMPONENT_ID, validate_prepared_animation, validate_schema_keyframe,
 };
 #[cfg(feature = "runtime")]
 pub use targets::AnimationTargetEntities;
 #[cfg(feature = "runtime")]
-pub use tween::{Tween2d, Tween3d, TweenFinished, TweenPlugin, TweenRepeat, TweenSequence, Tweens};
+pub use tween::{
+    Tween2d, Tween3d, TweenEvent, TweenId, TweenPlugin, TweenRepeat, TweenSequence, Tweens,
+};
 
 /// Common types for authoring clips, graphs, tweens, and timelines.
 pub mod prelude {
@@ -38,17 +42,18 @@ pub mod prelude {
     };
     #[cfg(feature = "runtime")]
     pub use crate::{
-        AnimationClock, AnimationPlayer, AnimationPlugin, AnimationTargetEntities,
-        AnimationTargetScope, PropertyAnimationEvent, Tween2d, Tween3d, TweenFinished, TweenPlugin,
-        TweenRepeat, TweenSequence, Tweens,
+        AnimationHydrationSet, AnimationPlayer, AnimationPlugin, AnimationSet,
+        AnimationTargetEntities, AnimationTargetScope, PropertyAnimationEvent, SimClock, Tween2d,
+        Tween3d, TweenEvent, TweenId, TweenPlugin, TweenRepeat, TweenSequence, Tweens,
         graph::{
-            AnimationEvent, AnimationGraph, AnimationGraphPlayer, AnimationStateEvent,
-            AnimationStateEventKind, RootMotion3d, RootMotionDelta, RootMotionMode,
+            AnimationEvent, AnimationGraph, AnimationGraphPlayer, AnimationPlayId,
+            AnimationRootMotionSet, AnimationStateEvent, AnimationStateEventKind, RootMotion3d,
+            RootMotionDelta, RootMotionMode,
         },
         timeline::{
             TimelineActivationEvent, TimelineAudioCueEvent, TimelineBindings,
-            TimelineCameraCutEvent, TimelineClock, TimelineFinished, TimelineLoopMode,
-            TimelinePlaybackState, TimelinePlayer, TimelinePlugin, TimelineSignalEvent,
+            TimelineCameraCutEvent, TimelineFinished, TimelineLoopMode, TimelinePlaybackState,
+            TimelinePlayer, TimelinePlugin, TimelineSignalEvent, TimelineUpdateSet,
         },
     };
     #[cfg(any(feature = "authoring", feature = "cooked"))]
@@ -65,4 +70,37 @@ pub mod prelude {
         Easing, KeyframeValue, PropertyAnimationClip, PropertyAnimationClipError, PropertyKeyframe,
         PropertyMarker, PropertyPlaybackMode, PropertyTangents, PropertyTrack,
     };
+}
+
+#[cfg(feature = "runtime")]
+#[derive(Clone, Copy)]
+enum ClockDeltas {
+    Fixed(std::time::Duration),
+    Frame {
+        real: std::time::Duration,
+        virtual_time: std::time::Duration,
+    },
+}
+
+#[cfg(feature = "runtime")]
+impl ClockDeltas {
+    fn fixed(world: &nara_ecs::World) -> Self {
+        Self::Fixed(world.resource::<nara_app::FixedTime>().delta())
+    }
+
+    fn frame(world: &nara_ecs::World) -> Self {
+        Self::Frame {
+            real: world.resource::<nara_app::RealTime>().delta,
+            virtual_time: world.resource::<nara_app::VirtualTime>().delta,
+        }
+    }
+
+    fn get(self, clock: SimClock) -> Option<std::time::Duration> {
+        match (self, clock) {
+            (Self::Fixed(delta), SimClock::Fixed) => Some(delta),
+            (Self::Frame { real, .. }, SimClock::Real) => Some(real),
+            (Self::Frame { virtual_time, .. }, SimClock::Virtual) => Some(virtual_time),
+            _ => None,
+        }
+    }
 }

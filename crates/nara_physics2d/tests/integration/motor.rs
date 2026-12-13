@@ -3,8 +3,8 @@ use std::time::Duration;
 use nara_app::{App, FixedTime};
 use nara_core::Vec2;
 use nara_physics2d::{
-    CharacterMotor2d, CharacterMovement2d, CharacterState2d, Collider2d, Physics2dPlugin,
-    PhysicsInterpolation, PhysicsWorld2d, PlatformerCharacter, PlatformerConfig, TopDownCharacter,
+    CharacterMotor2d, CharacterMotorMode2d, CharacterMovement2d, CharacterState2d, Collider2d,
+    Physics2dPlugin, PhysicsInterpolation, PhysicsWorld2d, PlatformerCharacter, PlatformerConfig,
 };
 use nara_scene::spatial::Transform2d;
 
@@ -21,12 +21,7 @@ fn both_ecs_controllers_submit_and_publish_kinematic_motion() {
         ..Default::default()
     };
     let top_down = world
-        .spawn((
-            TopDownCharacter::new(circle, 0.01).unwrap(),
-            motor,
-            circle,
-            PhysicsInterpolation::Interpolate,
-        ))
+        .spawn((motor, circle, PhysicsInterpolation::Interpolate))
         .id();
     let platformer = world
         .spawn((
@@ -81,4 +76,48 @@ fn both_ecs_controllers_submit_and_publish_kinematic_motion() {
         world.get::<Transform2d>(top_down).unwrap().translation,
         pose.translation
     );
+}
+
+#[test]
+fn motor_uses_the_live_collider_and_reports_resolved_motion() {
+    let mut app = App::new();
+    app.add_plugin(Physics2dPlugin).unwrap();
+    let world = app.world_mut().unwrap();
+    world.spawn((
+        Collider2d::rect(Vec2::new(6.0, 1.0)),
+        Transform2d::from_xy(0.0, -0.5),
+    ));
+    world.spawn((
+        Collider2d::rect(Vec2::new(1.0, 6.0)),
+        Transform2d::from_xy(2.5, 2.0),
+    ));
+    let character = world
+        .spawn((
+            Collider2d::circle(0.5),
+            CharacterMotor2d::default()
+                .with_mode(CharacterMotorMode2d::Platformer(PlatformerConfig::default())),
+            Transform2d::from_xy(0.0, 0.52),
+        ))
+        .id();
+    let step = Duration::from_millis(100);
+    app.step_fixed(step).unwrap();
+    let world = app.world_mut().unwrap();
+    world
+        .get_mut::<CharacterMotor2d>(character)
+        .unwrap()
+        .velocity = Vec2::new(30.0, -0.5);
+    app.step_fixed(step).unwrap();
+    let pose = app.world().get::<Transform2d>(character).unwrap();
+    let state = app.world().get::<CharacterState2d>(character).unwrap();
+    assert!(state.is_grounded());
+    assert!(state.on_wall());
+    assert!(state.wall_normal().unwrap().dot(Vec2::NEG_X) > 0.99);
+    assert!((1.4..1.5).contains(&pose.translation.x), "{pose:?}");
+    assert!(state.velocity().x > 0.0 && state.velocity().x < 30.0);
+
+    let world = app.world_mut().unwrap();
+    world.entity_mut(character).insert(Collider2d::circle(0.25));
+    app.step_fixed(step).unwrap();
+    let pose = app.world().get::<Transform2d>(character).unwrap();
+    assert!((1.65..1.75).contains(&pose.translation.x), "{pose:?}");
 }

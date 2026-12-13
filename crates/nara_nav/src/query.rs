@@ -7,7 +7,7 @@ use nara_scene::WorldOriginOffset3d;
 use rstar::{AABB, PointDistance, RTree, RTreeObject};
 
 use crate::{
-    NavAreaId, NavAreaMask, NavMeshAsset, NavMeshError, NavReachability,
+    NavAreaId, NavAreaMask, NavMesh3dAsset, NavMeshError, NavReachability,
     asset::AssetBinding,
     asset::LinkKey,
     filter::{NavQueryError, NavQueryFilter, OffMeshLink3d, OffMeshLinkId},
@@ -23,7 +23,7 @@ mod surface;
 pub(crate) use binding::refresh_bound_mesh;
 use corridor::{Corridor, OffMeshLinks};
 pub(crate) use surface::{Carve, horizontal_rounding, signed_distance};
-pub use surface::{NavRaycastHit, NavRaycastOutcome};
+pub use surface::{NavRaycastHit3d, NavRaycastOutcome3d};
 
 /// Terrain-height waypoints and any off-mesh crossings between them.
 #[derive(Clone, Debug, PartialEq)]
@@ -31,7 +31,7 @@ pub struct NavPath3d {
     points: Vec<Vec3>,
     source_points: Arc<[DVec3]>,
     source_to_local: DVec3,
-    links: Vec<NavPathLink>,
+    links: Vec<NavPathLink3d>,
     triangles: Vec<u32>,
     surface_generation: Arc<()>,
     tile_corridor: Vec<NavTileRevision>,
@@ -54,7 +54,7 @@ impl NavPath3d {
 
     /// The off-mesh segments, in travel order. Each uses two consecutive waypoints.
     #[must_use]
-    pub fn links(&self) -> &[NavPathLink] {
+    pub fn links(&self) -> &[NavPathLink3d] {
         &self.links
     }
 
@@ -94,7 +94,7 @@ impl NavPath3d {
 
 /// A directed off-mesh crossing in a returned path.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct NavPathLink {
+pub struct NavPathLink3d {
     pub id: OffMeshLinkId,
     pub tag: u32,
     /// Index of the entry waypoint in [`NavPath3d::points`]. The exit is the next waypoint.
@@ -102,7 +102,7 @@ pub struct NavPathLink {
 }
 
 #[derive(Clone, Debug, PartialEq)]
-pub struct NavPathResult {
+pub struct NavPath3dResult {
     pub path: NavPath3d,
     /// The last waypoint is the closest reachable position to the requested goal.
     pub is_partial: bool,
@@ -113,7 +113,7 @@ pub struct NavPathResult {
 /// and links. Runtime edits and obstacle carves belong to the query.
 #[derive(Debug, Default, Resource)]
 #[component(on_insert = crate::origin::sync_inserted_query)]
-pub struct NavMeshQuery {
+pub struct NavMesh3dQuery {
     surface: Option<SurfaceQuery>,
     binding: Option<AssetBinding>,
     source_to_local: DVec3,
@@ -124,7 +124,7 @@ pub struct NavMeshQuery {
 
 #[derive(Debug)]
 struct SurfaceQuery {
-    asset: Arc<NavMeshAsset>,
+    asset: Arc<NavMesh3dAsset>,
     links: OffMeshLinks,
     generation: Arc<()>,
     areas: Vec<NavAreaId>,
@@ -132,7 +132,7 @@ struct SurfaceQuery {
     carves: Vec<Carve>,
 }
 
-impl NavMeshQuery {
+impl NavMesh3dQuery {
     /// Matches this query to the active world origin without changing geometry or path identity.
     /// A world with an origin resource automatically synchronizes inserted queries. Use this
     /// explicitly when querying a standalone value in a rebased coordinate system.
@@ -156,7 +156,7 @@ impl NavMeshQuery {
         self.source_to_local
     }
 
-    pub fn new(asset: Arc<NavMeshAsset>) -> Result<Self, NavMeshError> {
+    pub fn new(asset: Arc<NavMesh3dAsset>) -> Result<Self, NavMeshError> {
         let source_to_local = asset.source_to_local();
         Ok(Self {
             surface: Some(SurfaceQuery::new(asset)?),
@@ -166,7 +166,7 @@ impl NavMeshQuery {
     }
 
     #[must_use]
-    pub fn mesh(&self) -> Option<&NavMeshAsset> {
+    pub fn mesh(&self) -> Option<&NavMesh3dAsset> {
         self.surface.as_ref().map(|surface| surface.asset.as_ref())
     }
 
@@ -183,7 +183,7 @@ impl NavMeshQuery {
         }
     }
 
-    /// Labels a triangle using its index in [`NavMeshAsset::triangles`].
+    /// Labels a triangle using its index in [`NavMesh3dAsset::triangles`].
     pub fn set_triangle_area(
         &mut self,
         triangle: u32,
@@ -326,7 +326,7 @@ impl NavMeshQuery {
         max_snap_distance: f32,
         filter: &NavQueryFilter,
         allow_partial: bool,
-    ) -> Option<NavPathResult> {
+    ) -> Option<NavPath3dResult> {
         let surface = self.surface.as_ref()?;
         let start = start.as_dvec3() - self.source_to_local;
         let goal = goal.as_dvec3() - self.source_to_local;
@@ -335,9 +335,7 @@ impl NavMeshQuery {
         }
         let preference = |id| Some(surface.walkable(id, filter));
         let index = surface.asset.surface_index();
-        let start = index
-            .project(start, max_snap_distance, preference)
-            .filter(|start| surface.walkable(start.triangle, filter))?;
+        let start = surface.path_start(start, max_snap_distance, filter)?;
         let snapped_goal = index
             .project(goal, max_snap_distance, preference)
             .filter(|goal| surface.walkable(goal.triangle, filter));
@@ -351,6 +349,19 @@ impl NavMeshQuery {
 
     pub(crate) fn carve_revision(&self) -> &Arc<()> {
         &self.carve_revision
+    }
+
+    pub(crate) fn can_project_start(
+        &self,
+        point: Vec3,
+        snap: f32,
+        filter: &NavQueryFilter,
+    ) -> bool {
+        self.surface.as_ref().is_some_and(|surface| {
+            surface
+                .path_start(point.as_dvec3() - self.source_to_local, snap, filter)
+                .is_some()
+        })
     }
 
     /// Checks whether a path belongs to this mesh generation and all its link handles still
@@ -416,7 +427,14 @@ pub(crate) struct Projection {
 }
 
 impl SurfaceQuery {
-    fn new(asset: Arc<NavMeshAsset>) -> Result<Self, NavQueryError> {
+    fn path_start(&self, point: DVec3, snap: f32, filter: &NavQueryFilter) -> Option<Projection> {
+        self.asset
+            .surface_index()
+            .project(point, snap, |id| Some(self.walkable(id, filter)))
+            .filter(|hit| self.walkable(hit.triangle, filter))
+    }
+
+    fn new(asset: Arc<NavMesh3dAsset>) -> Result<Self, NavQueryError> {
         let mut links = OffMeshLinks::default();
         for &link in asset.resolved_links() {
             links.add_link(link, asset.source_to_local())?;
@@ -443,7 +461,7 @@ impl SurfaceQuery {
         SurfaceTriangle::new(&self.asset, index)
     }
 
-    fn make_path(&self, start: Projection, corridor: Corridor) -> NavPathResult {
+    fn make_path(&self, start: Projection, corridor: Corridor) -> NavPath3dResult {
         let mut points = vec![start.position];
         let mut triangles = vec![start.triangle];
         let mut links = Vec::new();
@@ -466,7 +484,7 @@ impl SurfaceQuery {
                             .into_iter()
                             .skip(1),
                     );
-                    links.push(NavPathLink {
+                    links.push(NavPathLink3d {
                         id: key.id,
                         tag: link.tag,
                         start_index: points.len() - 1,
@@ -484,7 +502,7 @@ impl SurfaceQuery {
                 .into_iter()
                 .skip(1),
         );
-        NavPathResult {
+        NavPath3dResult {
             path: NavPath3d {
                 points: local_waypoints(&points, self.asset.source_to_local()),
                 source_points: points.into(),
@@ -577,7 +595,7 @@ impl ResolvedLink {
 pub(crate) struct SurfaceIndex(RTree<SurfaceTriangle>);
 
 impl SurfaceIndex {
-    pub(crate) fn new(asset: &NavMeshAsset) -> Self {
+    pub(crate) fn new(asset: &NavMesh3dAsset) -> Self {
         Self(RTree::bulk_load(
             (0..asset.triangles().len() as u32)
                 .map(|index| SurfaceTriangle::new(asset, index))
@@ -655,7 +673,7 @@ pub(crate) struct SurfaceTriangle {
 }
 
 impl SurfaceTriangle {
-    pub(crate) fn new(asset: &NavMeshAsset, index: u32) -> Self {
+    pub(crate) fn new(asset: &NavMesh3dAsset, index: u32) -> Self {
         Self {
             index,
             points: asset.triangles()[index as usize]

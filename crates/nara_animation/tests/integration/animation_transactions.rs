@@ -10,14 +10,14 @@ use nara_animation::{
     AnimationPlayer, AnimationPlugin, AnimationTargetEntities, Easing, KeyframeValue,
     PreparedPropertyWrite, PropertyAnimationClip, PropertyAnimationError, PropertyAnimationEvent,
     PropertyAppliers, PropertyKeyframe, PropertyMarker, PropertyPlaybackMode, PropertyTrack,
-    SPRITE_COMPONENT_ID, Tween2d, TweenFinished, TweenPlugin,
+    SPRITE_COMPONENT_ID, Tween2d, TweenEvent, TweenPlugin,
     graph::{
         AnimationEvent, AnimationGraph, AnimationGraphError, AnimationGraphPlayer, AnimationNode,
         AnimationState, AnimationStateEvent, ClipNode, StateMachineNode,
     },
     validate_prepared_animation,
 };
-use nara_app::App;
+use nara_app::{App, SimClock};
 use nara_asset::{
     AssetAppExt, AssetError, AssetEvents, AssetLoadError, AssetPlugin, AssetStates, Assets,
     NpakEntryKind, RuntimeAssetBackend, RuntimeAssetMode, RuntimeAssetSource, add_asset,
@@ -802,13 +802,27 @@ fn a_prepared_writer_replacing_a_tween_keeps_the_replacement_and_its_timing() {
             Tween2d::new(STEP, Easing::Linear).with_tint(Color::WHITE, Color::WHITE),
         ))
         .id();
+    let original = app.world().get::<Tween2d>(entity).unwrap().id();
     let mut events = app
         .world()
-        .resource::<Messages<TweenFinished>>()
+        .resource::<Messages<TweenEvent>>()
         .get_cursor_current();
     app.step_fixed(STEP).unwrap();
-    assert_eq!(events.read(app.world().resource()).count(), 0);
-    assert!(!app.world().get::<Tween2d>(entity).unwrap().is_finished());
+    assert_eq!(
+        events
+            .read(app.world().resource())
+            .cloned()
+            .collect::<Vec<_>>(),
+        [TweenEvent::Cancelled {
+            id: original,
+            entity,
+            clock: SimClock::Fixed
+        },]
+    );
+    let replacement = app.world().get::<Tween2d>(entity).unwrap();
+    assert!(!replacement.is_finished());
+    let id = replacement.id();
+    assert_ne!(id, original);
     app.step_fixed(STEP).unwrap();
     assert_eq!(
         app.world()
@@ -821,9 +835,13 @@ fn a_prepared_writer_replacing_a_tween_keeps_the_replacement_and_its_timing() {
     assert_eq!(
         events
             .read(app.world().resource())
-            .copied()
+            .cloned()
             .collect::<Vec<_>>(),
-        [TweenFinished { entity }]
+        [TweenEvent::Completed {
+            id,
+            entity,
+            clock: SimClock::Fixed
+        }]
     );
 }
 
@@ -968,7 +986,7 @@ impl RuntimeAssetBackend for CountingClipSource {
 }
 
 #[test]
-fn a_removed_slot_is_requested_once_before_task_update_consumes_the_request() {
+fn a_removed_slot_is_requested_once_across_exact_steps_and_service_polls() {
     let mut app = app();
     let id = asset_id(1);
     let requests = Arc::new(AtomicUsize::new(0));
@@ -999,15 +1017,29 @@ fn a_removed_slot_is_requested_once_before_task_update_consumes_the_request() {
             });
         },
     );
-    for _ in 0..4 {
+    let mut resident_ticks = 0;
+    for tick in 0..4 {
         app.step_fixed(STEP).unwrap();
         assert_eq!(requests.load(Ordering::Relaxed), before + 1);
+        let resident = app
+            .world()
+            .resource::<Assets<PropertyAnimationClip>>()
+            .get(clip)
+            .is_some();
+        if tick == 0 {
+            assert!(
+                !resident,
+                "the first exact step queues the request after polling"
+            );
+        }
+        resident_ticks += u32::from(resident);
+        // Keep the last committed sample while evicted, then play from the first sample again.
         assert_eq!(
             app.world()
                 .get::<AnimationPlayer>(entity)
                 .unwrap()
                 .elapsed(),
-            STEP
+            STEP * resident_ticks.clamp(1, 2)
         );
     }
     app.update_with_delta(Duration::ZERO).unwrap();

@@ -1,11 +1,11 @@
 use std::{sync::Arc, time::Duration};
 
 use nara_animation::{
-    AnimationClock, AnimationPlayer, AnimationSet, Tween3d, graph::AnimationGraphPlayer,
+    AnimationPlayer, AnimationSet, SimClock, Tween3d, graph::AnimationGraphPlayer,
 };
 use nara_app::{
-    App, CoreStage, FixedTime, FixedUpdateSet, Plugin, PluginCategory, PluginDeclaration,
-    PluginError, PluginId, VirtualTime,
+    App, CoreStage, FixedSimSet, FixedTime, Plugin, PluginCategory, PluginDeclaration, PluginError,
+    PluginId, RealTime, VirtualTime,
 };
 use nara_asset::{AssetSlotRevision, Assets, Handle, model::SkeletonAsset};
 use nara_ecs::{
@@ -81,7 +81,7 @@ impl AnimationRetarget3d {
 /// fixed retargeting requires the detected players and `Tween3d`s on mapped joints to all use
 /// the fixed clock. All other inputs default to the virtual clock.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Component)]
-pub struct AnimationRetargetClock(pub AnimationClock);
+pub struct AnimationRetargetClock(pub SimClock);
 
 /// Reported once per driver and input version when the map cannot bind to the two skeletons.
 #[derive(Debug, Message)]
@@ -120,7 +120,7 @@ impl Plugin for AnimationRetargetPlugin {
             .configure_sets(
                 CoreStage::FixedUpdate,
                 AnimationRetargetSet
-                    .in_set(FixedUpdateSet::Prepare)
+                    .in_set(FixedSimSet::AnimationSample)
                     .after(AnimationSet::Fixed),
             )?
             .add_systems(
@@ -135,7 +135,7 @@ impl Plugin for AnimationRetargetPlugin {
             )?
             .add_systems(
                 CoreStage::PostUpdate,
-                apply_virtual_retarget.in_set(AnimationRetargetSet),
+                apply_frame_retarget.in_set(AnimationRetargetSet),
             )?;
         self.finish(app)
     }
@@ -202,27 +202,25 @@ struct StagedJob {
 
 fn apply_fixed_retarget(world: &mut World, drivers: &mut Drivers, clips: &mut ClipDrivers) {
     let delta = world.resource::<FixedTime>().delta();
-    advance_clips(world, clips, AnimationClock::Fixed, delta);
-    apply_retarget(world, drivers, AnimationClock::Fixed);
+    advance_clips(world, clips, SimClock::Fixed, delta);
+    apply_retarget(world, drivers, SimClock::Fixed);
 }
 
-fn apply_virtual_retarget(world: &mut World, drivers: &mut Drivers, clips: &mut ClipDrivers) {
+fn apply_frame_retarget(world: &mut World, drivers: &mut Drivers, clips: &mut ClipDrivers) {
+    let real_delta = world.resource::<RealTime>().delta;
     let delta = world.resource::<VirtualTime>().delta;
-    advance_clips(world, clips, AnimationClock::Virtual, delta);
-    apply_retarget(world, drivers, AnimationClock::Virtual);
+    advance_clips(world, clips, SimClock::Real, real_delta);
+    advance_clips(world, clips, SimClock::Virtual, delta);
+    apply_retarget(world, drivers, SimClock::Real);
+    apply_retarget(world, drivers, SimClock::Virtual);
 }
 
-fn advance_clips(
-    world: &mut World,
-    clips: &mut ClipDrivers,
-    clock: AnimationClock,
-    delta: Duration,
-) {
+fn advance_clips(world: &mut World, clips: &mut ClipDrivers, clock: SimClock, delta: Duration) {
     if delta.is_zero() {
         return;
     }
     for (mut driver, selected) in clips.iter_mut(world) {
-        if selected.map_or(AnimationClock::Virtual, |clock| clock.0) == clock
+        if selected.map_or(SimClock::Virtual, |clock| clock.0) == clock
             && let AnimationRetargetSource::PlayingClip { clip, elapsed } = driver.source
         {
             let next = elapsed.saturating_add(delta);
@@ -236,18 +234,13 @@ fn advance_clips(
     }
 }
 
-fn apply_retarget(world: &mut World, drivers: &mut Drivers, clock: AnimationClock) {
+fn apply_retarget(world: &mut World, drivers: &mut Drivers, clock: SimClock) {
     world.resource_scope(|world, mut frame: Mut<FrameJobs>| {
         apply_jobs(world, drivers, &mut frame, clock);
     });
 }
 
-fn apply_jobs(
-    world: &mut World,
-    drivers: &mut Drivers,
-    frame: &mut FrameJobs,
-    clock: AnimationClock,
-) {
+fn apply_jobs(world: &mut World, drivers: &mut Drivers, frame: &mut FrameJobs, clock: SimClock) {
     frame.writers.clear();
     frame.rigs.begin();
     frame
@@ -407,17 +400,12 @@ impl<'a> JobInput<'a> {
             .or_insert_with(bind)
     }
 
-    fn clock(
-        &self,
-        world: &World,
-        owner: Entity,
-        binding: &BoundAnimationRetargetMap,
-    ) -> AnimationClock {
+    fn clock(&self, world: &World, owner: Entity, binding: &BoundAnimationRetargetMap) -> SimClock {
         if let Some(clock) = world.get::<AnimationRetargetClock>(owner) {
             return clock.0;
         }
         let SourcePose::Live(entity, rig) = &self.source else {
-            return AnimationClock::Virtual;
+            return SimClock::Virtual;
         };
         if let Some(clock) =
             player_clock(world, *entity).or_else(|| player_clock(world, rig.model_root?))
@@ -438,12 +426,12 @@ impl<'a> JobInput<'a> {
             .into_iter()
             .flatten()
         });
-        if clocks.next() == Some(AnimationClock::Fixed)
-            && clocks.all(|clock| clock == AnimationClock::Fixed)
+        if let Some(first) = clocks.next()
+            && clocks.all(|clock| clock == first)
         {
-            AnimationClock::Fixed
+            first
         } else {
-            AnimationClock::Virtual
+            SimClock::Virtual
         }
     }
 
@@ -470,7 +458,7 @@ impl<'a> JobInput<'a> {
     }
 }
 
-fn player_clock(world: &World, entity: Entity) -> Option<AnimationClock> {
+fn player_clock(world: &World, entity: Entity) -> Option<SimClock> {
     world
         .get::<AnimationGraphPlayer>(entity)
         .map(|player| player.clock)

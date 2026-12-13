@@ -361,7 +361,6 @@ impl PropertyAnimationClip {
             return Err(PropertyAnimationClipError::InvalidDuration);
         }
         check_limit("tracks", tracks.len(), MAX_PROPERTY_ANIMATION_TRACKS)?;
-        check_limit("markers", markers.len(), MAX_MARKERS)?;
         let keyframe_count = tracks.iter().map(|track| track.keyframes.len()).sum();
         check_limit(
             "clip keyframes",
@@ -390,22 +389,13 @@ impl PropertyAnimationClip {
                 ));
             }
         }
-        for marker in &markers {
-            if marker.time > duration || marker.name.is_empty() {
-                return Err(PropertyAnimationClipError::InvalidMarker);
-            }
-            check_limit("marker name bytes", marker.name.len(), MAX_MARKER_BYTES)?;
-        }
+        validate_markers(&mut markers, duration)?;
         tracks.sort_unstable_by(|left, right| left.target().cmp(&right.target()));
         if tracks
             .windows(2)
             .any(|pair| pair[0].target() == pair[1].target())
         {
             return Err(PropertyAnimationClipError::DuplicateTrack);
-        }
-        markers.sort_unstable();
-        if markers.windows(2).any(|pair| pair[0] == pair[1]) {
-            return Err(PropertyAnimationClipError::DuplicateMarker);
         }
         Ok(Self(Arc::new(ClipData {
             duration,
@@ -440,6 +430,24 @@ impl PropertyAnimationClip {
     pub fn markers(&self) -> &[PropertyMarker] {
         &self.0.markers
     }
+}
+
+pub(crate) fn validate_markers(
+    markers: &mut [PropertyMarker],
+    duration: Duration,
+) -> Result<(), PropertyAnimationClipError> {
+    check_limit("markers", markers.len(), MAX_MARKERS)?;
+    for marker in markers.iter() {
+        if marker.time > duration || marker.name.is_empty() {
+            return Err(PropertyAnimationClipError::InvalidMarker);
+        }
+        check_limit("marker name bytes", marker.name.len(), MAX_MARKER_BYTES)?;
+    }
+    markers.sort_unstable();
+    if markers.windows(2).any(|pair| pair[0] == pair[1]) {
+        return Err(PropertyAnimationClipError::DuplicateMarker);
+    }
+    Ok(())
 }
 
 pub(super) fn sample_time(

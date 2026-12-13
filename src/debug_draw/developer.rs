@@ -10,7 +10,7 @@ use super::{Color, Vec3};
 use nara_ecs::Entity;
 #[cfg(feature = "nav-3d")]
 use nara_nav::{
-    NavAgent3d, NavMeshQuery, NavObstacle3d, NavObstacleShape3d, NavTileObstacle, OffMeshLink3d,
+    NavAgent3d, NavMesh3dQuery, NavObstacle3d, NavObstacleShape3d, NavTileObstacle, OffMeshLink3d,
     TiledNavMesh3d,
 };
 #[cfg(feature = "nav-3d")]
@@ -74,7 +74,7 @@ fn navigation(draw: &mut super::DebugDraw3d, world: &World) {
             }
         }
     }
-    let mut draw_edges = |mesh: &nara_nav::NavMeshAsset| {
+    let mut draw_edges = |mesh: &nara_nav::NavMesh3dAsset| {
         for ([a, b], portal) in mesh.edges() {
             let color = if portal {
                 Color::rgb(0.08, 0.56, 0.54)
@@ -90,8 +90,8 @@ fn navigation(draw: &mut super::DebugDraw3d, world: &World) {
             draw_edges(tile.mesh());
         }
     } else if let Some(mesh) = world
-        .get_resource::<NavMeshQuery>()
-        .and_then(NavMeshQuery::mesh)
+        .get_resource::<NavMesh3dQuery>()
+        .and_then(NavMesh3dQuery::mesh)
     {
         draw_edges(mesh);
     }

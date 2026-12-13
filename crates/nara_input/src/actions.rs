@@ -5,7 +5,8 @@ use std::{
 };
 
 use nara_app::{
-    FixedTime, FrameExecutionStart, RealTime, RuntimeFrameStatus, RuntimeTimeSettings, VirtualTime,
+    FixedTime, FrameExecutionStart, RealTime, RuntimeFrameStatus, RuntimeTimeSettings, SimClock,
+    VirtualTime,
 };
 use nara_core::Vec2;
 use nara_ecs::{Res, ResMut, Resource, SystemParam};
@@ -13,7 +14,7 @@ use nara_ecs::{Res, ResMut, Resource, SystemParam};
 use crate::{
     ActionBinding, ActionBuffer, ActionContext, ActionId, ActionMap, ActionMaps, ActionPhase,
     ActionTransform, ActionTrigger, ActionValue, ActionValueKind, AxisValue, ButtonTransitionPhase,
-    InputBinding, InputFrame, InputSeatId, PausePolicy, RadialDeadZone, TriggerClock,
+    InputBinding, InputFrame, InputSeatId, PausePolicy, RadialDeadZone,
     calibration::pipeline::{CalibratedEdge, CalibratedInput, CalibratedSample},
     control::Control,
     fixed::{MAX_FIXED_EDGES, RecordedActions},
@@ -905,10 +906,10 @@ struct TriggerTimes {
 impl TriggerTimes {
     fn now(&self, trigger: &ActionTrigger, policy: PausePolicy) -> Duration {
         match trigger.clock() {
-            Some(TriggerClock::Real) if policy == PausePolicy::Continue => self.real,
-            Some(TriggerClock::Real) => self.unpaused_real,
-            Some(TriggerClock::Virtual) => self.virtual_time,
-            Some(TriggerClock::Fixed) => self.fixed,
+            Some(SimClock::Real) if policy == PausePolicy::Continue => self.real,
+            Some(SimClock::Real) => self.unpaused_real,
+            Some(SimClock::Virtual) => self.virtual_time,
+            Some(SimClock::Fixed) => self.fixed,
             None => Duration::ZERO,
         }
     }
@@ -1105,7 +1106,7 @@ impl ActionState {
             let mut sampled = false;
             held.contributions.retain(|_, contribution| {
                 if let Some(binding) = map.binding_at(contribution.slot)
-                    && binding.trigger().clock() == Some(TriggerClock::Fixed)
+                    && binding.trigger().clock() == Some(SimClock::Fixed)
                     && !(contribution.pulse && contribution.value.is_active())
                 {
                     contribution.advance(binding.trigger(), now);

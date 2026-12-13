@@ -2,7 +2,7 @@ use std::time::Duration;
 
 use nara_app::RuntimeTimeSettings;
 use nara_core::{Affine3A, Quat};
-use nara_nav::{NavMeshAsset, NavMeshTile3d, NavTileCoord, TiledNavMesh3d};
+use nara_nav::{NavMesh3dAsset, NavMeshTile3d, NavTileCoord, TiledNavMesh3d};
 use nara_scene::spatial::Transform3d;
 
 use super::super::DebugDraw3d;
@@ -13,7 +13,7 @@ fn navigation_layer_draws_resident_tiles_and_falls_back_to_standalone() {
     use std::sync::Arc;
 
     let square = |origin| {
-        NavMeshAsset::new(
+        NavMesh3dAsset::new(
             [Vec3::ZERO, Vec3::X, Vec3::X + Vec3::Z, Vec3::Z]
                 .map(|corner| origin + corner)
                 .to_vec(),
@@ -25,7 +25,7 @@ fn navigation_layer_draws_resident_tiles_and_falls_back_to_standalone() {
     app.add_plugins(crate::DefaultPlugins::headless()).unwrap();
     let world = app.world_mut().unwrap();
     world.resource_mut::<DebugDrawLayers>().navigation = true;
-    world.insert_resource(NavMeshQuery::new(Arc::new(square(Vec3::Y))).unwrap());
+    world.insert_resource(NavMesh3dQuery::new(Arc::new(square(Vec3::Y))).unwrap());
     let extract = |app: &mut App| {
         app.update_with_delta(Duration::ZERO).unwrap();
         app.world()

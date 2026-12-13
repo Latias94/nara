@@ -9,9 +9,9 @@ use nara_scene::{
     spatial::Transform3d,
 };
 
-use super::{NavBakeError, NavBakeGeometry};
+use super::{NavBake3dGeometry, NavBakeError};
 
-impl NavBakeGeometry {
+impl NavBake3dGeometry {
     /// Appends the solid static colliders of a flattened scene in entity UUID order.
     ///
     /// As in fixed physics, the world affine positions the collider and the authored orientations
