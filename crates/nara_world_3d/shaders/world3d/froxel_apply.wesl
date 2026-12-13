@@ -26,9 +26,18 @@ fn composite(position: vec4f, depth: f32) -> vec4f {
 }
 
 @if(!FROXEL_MSAA) @fragment fn fs_main(@builtin(position) position: vec4f) -> @location(0) vec4f {
-    return composite(position, textureLoad(opaque_depth, vec2i(position.xy), 0));
+    let color = composite(position, textureLoad(opaque_depth, vec2i(position.xy), 0));
+    // Skip ROP blending on fog-free pixels to save bandwidth and avoid sRGB round-trip drift on software Vulkan.
+    if color.a <= 0.0 && all(color.rgb <= vec3f(0.0)) {
+        discard;
+    }
+    return color;
 }
 
 @if(FROXEL_MSAA) @fragment fn fs_main(@builtin(position) position: vec4f, @builtin(sample_index) index: u32) -> @location(0) vec4f {
-    return composite(position, textureLoad(opaque_depth_msaa, vec2i(position.xy), i32(index)));
+    let color = composite(position, textureLoad(opaque_depth_msaa, vec2i(position.xy), i32(index)));
+    if color.a <= 0.0 && all(color.rgb <= vec3f(0.0)) {
+        discard;
+    }
+    return color;
 }

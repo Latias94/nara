@@ -146,37 +146,14 @@ mod native {
         }
 
         fn assert_region_equals(&self, other: &Self, x: Range<u32>, y: Range<u32>) {
-            // Active volumetric fog routes the camera through `composite.wesl`, which applies
-            // triangular +-1 LSB sRGB dithering on 8-bit outputs; direct-output `clear` frames
-            // bypass dithering. Allow <= 1 LSB per RGB channel while keeping alpha exact and
-            // bounding the mean region drift well below 0.5 LSB so real fog bleed still fails.
-            let mut sum_diff = [0u64; 3];
-            let mut count = 0u64;
             for row in y {
                 for column in x.clone() {
-                    let a = self.pixel(column, row);
-                    let b = other.pixel(column, row);
                     assert_eq!(
-                        a[3], b[3],
-                        "alpha mismatch at ({column}, {row}): {a:?} vs {b:?}"
+                        self.pixel(column, row),
+                        other.pixel(column, row),
+                        "({column}, {row})"
                     );
-                    for c in 0..3 {
-                        let diff = a[c].abs_diff(b[c]);
-                        assert!(
-                            diff <= 1,
-                            "({column}, {row}) channel {c} differed by {diff}: {a:?} vs {b:?}"
-                        );
-                        sum_diff[c] += u64::from(diff);
-                    }
-                    count += 1;
                 }
-            }
-            for c in 0..3 {
-                assert!(
-                    sum_diff[c] * 2 <= count,
-                    "region channel {c} mean drift exceeded 0.5 LSB: {} / {count}",
-                    sum_diff[c]
-                );
             }
         }
 
