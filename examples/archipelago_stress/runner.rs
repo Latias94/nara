@@ -18,6 +18,7 @@ use nara::{
 use crate::{
     DemoResult,
     scene::{self, Ocean, Preset, SceneHandles},
+    showcase_verify::submission_timeout,
     verification::{verify_origin_rebase, verify_temporal_shimmer},
 };
 
@@ -143,7 +144,7 @@ pub fn offscreen_scene(
     let config = OffscreenRunnerConfig {
         warmup_frames: WARMUP_FRAMES,
         assert_zero_steady_allocations: true,
-        gpu_timeout: GPU_TIMEOUT,
+        gpu_timeout: submission_timeout(gpu.adapter().get_info().device_type, GPU_TIMEOUT),
         diagnostics,
         ..Default::default()
     };

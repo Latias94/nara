@@ -71,6 +71,10 @@ pub(crate) fn run(output_dir: Option<&Path>) -> DemoResult {
         OffscreenRunnerConfig {
             warmup_frames: WARMUP,
             assert_zero_steady_allocations: true,
+            gpu_timeout: crate::showcase_verify::submission_timeout(
+                adapter.device_type,
+                OffscreenRunnerConfig::default().gpu_timeout,
+            ),
             ..Default::default()
         },
     )?;

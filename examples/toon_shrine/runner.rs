@@ -103,7 +103,10 @@ fn run_offscreen_session(
     let config = OffscreenRunnerConfig {
         warmup_frames: WARMUP_FRAMES,
         assert_zero_steady_allocations: true,
-        gpu_timeout: Duration::from_secs(10),
+        gpu_timeout: crate::showcase_verify::submission_timeout(
+            info.device_type,
+            Duration::from_secs(10),
+        ),
         diagnostics: true,
         ..Default::default()
     };

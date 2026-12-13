@@ -1,0 +1,39 @@
+[graph]
+all-features = true
+
+[advisories]
+yanked = "deny"
+unmaintained = "all"
+ignore = [
+    # Winit's Wayland decorations pull in ab_glyph / owned_ttf_parser.
+    { id = "RUSTSEC-2026-0192", reason = "ttf-parser is transitive through Winit's Wayland decorations and has no maintained compatible release" },
+]
+
+[licenses]
+allow = [
+    "Apache-2.0",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "BSL-1.0",
+    "CC0-1.0",
+    "ISC",
+    "MIT",
+    "MIT-0",
+    "MPL-2.0",
+    "Unicode-3.0",
+    "Zlib",
+]
+exceptions = [{ crate = "target-lexicon", allow = ["Apache-2.0 WITH LLVM-exception"] }]
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+# Allow unversioned local paths for private packages and dev-dependencies.
+allow-wildcard-paths = true
+# Runtime-profile-only dependency bans are enforced by ci/check_boundaries.py.
+deny = [{ crate = "dockspace" }]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-git = ["https://github.com/fret-ui/fret"]

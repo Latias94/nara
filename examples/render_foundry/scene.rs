@@ -944,9 +944,9 @@ pub fn setup_foundry(
         .count();
     let mut initial_hud = FoundryHudState {
         mode: if custom_pipeline {
-            "NEON FOUNDRY v2  /  L4 CUSTOM TOON".to_owned()
+            "NEON FOUNDRY  /  L4 CUSTOM TOON".to_owned()
         } else {
-            "NEON FOUNDRY v2  /  PRODUCTION PBR".to_owned()
+            "NEON FOUNDRY  /  PRODUCTION PBR".to_owned()
         },
         stats: String::new(),
         toggles: if custom_pipeline {

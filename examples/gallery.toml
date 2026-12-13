@@ -1,0 +1,150 @@
+# Entries appear in file order. Values use the JSON-compatible subset of TOML so the
+# gallery tools can read this manifest on Python 3.9 as well as newer versions.
+# Captures live at <captures-dir>/<slug>/<filename>. Automated entries are captured
+# with --verify. Other entries can use screenshots supplied at the same paths.
+# web_export marks entries eligible for a link when a Nara Web export is supplied.
+schema_version = 1
+
+[[example]]
+slug = "first_game"
+title = "First Game"
+category = "WebGPU"
+description = "The first Nara game brings together a tilemap, a two-frame sprite, a wall collider, and a Fret HUD."
+run = "cargo run --locked --example first_game --no-default-features --features full-2d"
+features = ["full-2d"]
+primary_capture = "first_game.png"
+secondary_captures = []
+capture_size = [1280, 720]
+automated = false
+web_export = true
+
+[[example]]
+slug = "render_foundry"
+title = "Neon Foundry"
+category = "3D & PBR"
+description = "A neon-lit industrial floor with layered PBR materials, volumetric light, and a live security feed."
+run = "cargo run --locked --example render_foundry --no-default-features --features dev-3d"
+features = ["dev-3d"]
+primary_capture = "foundry_pbr.png"
+secondary_captures = ["foundry_custom_toon.png", "foundry_rtt.png", "foundry_ssr_off.png", "foundry_refraction_off.png", "foundry_fog_off.png", "foundry_shaft_off.png", "foundry_cookie_off.png", "foundry_softbox_off.png"]
+capture_size = [1280, 720]
+automated = true
+web_export = false
+
+[[example]]
+slug = "archipelago_stress"
+title = "Tropical Archipelago"
+category = "World & Atmosphere"
+description = "Sail past a volcanic coast as FFT waves, wind-driven foliage, and volumetric clouds change with the sun."
+run = "cargo run --locked --example archipelago_stress --no-default-features --features dev-3d"
+features = ["dev-3d"]
+primary_capture = "archipelago_sunset_godrays.png"
+secondary_captures = ["archipelago_dawn.png", "archipelago_noon.png", "archipelago_starry_night.png", "archipelago_gerstner_ocean.png", "archipelago_taa_current_only.png", "archipelago_taa_resolved.png", "archipelago_rebase_before.png", "archipelago_rebase_after.png"]
+capture_size = [1280, 720]
+automated = true
+web_export = false
+
+[[example]]
+slug = "painterly_world"
+title = "Painterly World"
+category = "World & Atmosphere"
+description = "Compare five treatments of the same summer valley, including cel shading, impasto oil, and watercolor."
+run = "cargo run --locked --example painterly_world --no-default-features --features dev-3d"
+features = ["dev-3d"]
+primary_capture = "painterly_impasto_oil.png"
+secondary_captures = ["painterly_pbr.png", "painterly_ghibli_toon.png", "painterly_watercolor.png", "painterly_night_cafe.png", "painterly_split_compare.png"]
+capture_size = [1280, 720]
+automated = true
+web_export = false
+
+[[example]]
+slug = "toon_shrine"
+title = "Sky Shrine"
+category = "3D & PBR"
+description = "A hilltop shrine rendered with a custom cel-shaded pipeline, ink outlines, and a comic halftone pass."
+run = "cargo run --locked --example toon_shrine --no-default-features --features dev-3d"
+features = ["dev-3d"]
+primary_capture = "toon_sunset.png"
+secondary_captures = ["toon_noon.png", "toon_night.png", "toon_halftone.png"]
+capture_size = [1280, 720]
+automated = true
+web_export = false
+
+[[example]]
+slug = "character_physics_showcase"
+title = "Kinetic Field Lab"
+category = "Character & Physics"
+description = "Five camera views show ragdolls, foot IK, a navigation course, vehicle suspension, and spatial audio."
+run = "cargo run --locked --example character_physics_showcase --no-default-features --features dev-3d"
+features = ["dev-3d"]
+primary_capture = "overview_arena.png"
+secondary_captures = ["acoustic_baffle.png", "ragdoll_and_ik_closeup.png", "vehicle_and_nav_course.png", "buggy_suspension_closeup.png"]
+capture_size = [1280, 720]
+automated = true
+web_export = false
+
+[[example]]
+slug = "platformer_demo"
+title = "Platformer Demo"
+category = "2D"
+description = "A cooked tilemap course with grounded movement, jumps, and collision on 2D platforms."
+run = "cargo run --locked --example platformer_demo --no-default-features --features scene-cooked,physics-2d,render-2d,desktop-winit"
+features = ["scene-cooked", "physics-2d", "render-2d", "desktop-winit"]
+primary_capture = "platformer_demo.png"
+secondary_captures = []
+capture_size = [1280, 720]
+automated = false
+web_export = false
+
+[[example]]
+slug = "pbr_demo"
+title = "PBR Materials"
+category = "3D & PBR"
+description = "Inspect physically based materials and lighting, with probes for reflections, MSAA, and local shadows."
+run = "cargo run --locked --example pbr_demo --features render-3d,desktop-winit"
+features = ["render-3d", "desktop-winit"]
+primary_capture = "pbr_demo.png"
+secondary_captures = ["pbr_materials.png"]
+capture_size = [1280, 720]
+automated = false
+web_export = false
+
+[[example]]
+slug = "game_ui"
+title = "Game UI"
+category = "UI & Audio"
+description = "A retained Fret menu with an ECS-bound callsign, CJK text input, gamepad navigation, and audio cues."
+run = "cargo run --locked --example game_ui --features desktop-winit,debug-hud,audio-device,gamepad"
+features = ["desktop-winit", "debug-hud", "audio-device", "gamepad"]
+primary_capture = "game_ui.png"
+secondary_captures = []
+capture_size = [640, 400]
+automated = false
+web_export = false
+
+[[example]]
+slug = "night_relay"
+title = "Night Relay"
+category = "2D"
+description = "Fly a courier through a relay station, collect power cells, and reach the gate before your shields run out."
+run = "cargo run --locked --manifest-path reference-game/Cargo.toml --features desktop,hot-reload --bin game"
+features = ["desktop", "hot-reload"]
+primary_capture = "night_relay.png"
+secondary_captures = ["night_relay_sector_2.png"]
+capture_size = [1280, 720]
+automated = false
+web_export = true
+
+[[example]]
+slug = "relay_vault"
+title = "Relay Vault"
+category = "3D & PBR"
+description = "Guide a maintenance robot through a sealed 3D vault using a relay pulse, a hinged gate, and a world-space terminal."
+prepare = "cargo run --locked -p nara_cli --bin nara -- cook reference-game-3d --trusted"
+run = "cargo run --locked --manifest-path reference-game-3d/Cargo.toml --no-default-features --features desktop --bin relay-vault -- --project reference-game-3d"
+features = ["desktop"]
+primary_capture = "relay_vault.png"
+secondary_captures = ["relay_vault_terminal.png"]
+capture_size = [1280, 720]
+automated = false
+web_export = true

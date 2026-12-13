@@ -399,7 +399,7 @@ pub fn verify_origin_rebase(
     }
     println!("Rebase readback reused one staging buffer allocated before the measurement");
     runner.finish()?;
-    trace.finish(out_dir)
+    trace.finish(out_dir, gpu.adapter().get_info().device_type)
 }
 
 fn verify_rebase_image(
