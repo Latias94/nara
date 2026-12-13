@@ -177,20 +177,19 @@ fn native_meshes_read_each_render_target_before_the_window_draw() {
     harness.renderer.check_errors().unwrap();
 }
 
-#[cfg(feature = "picking-input")]
 #[test]
 #[ignore = "requires a native WGPU adapter"]
 fn presented_pointer_presses_follow_interleaved_mesh_and_sprite_draws() {
-    use crate::{
-        Camera2d, Camera2dPlugin, PointerPickEvent2d, RayPick2d, RayPick2dPlugin,
-        sprite_render::SpriteRenderPlugin,
-    };
+    use crate::{Camera2d, Camera2dPlugin, sprite_render::SpriteRenderPlugin};
     use nara_app::App;
     use nara_ecs::bevy_ecs::message::Messages;
     use nara_input::{
         ButtonTransitionPhase, InputEdge, InputEdgeKind, InputPlugin, InputPointerId, InputSeatId,
         InputWindowId, MouseButton,
     };
+    use nara_picking::PointerPickEvent2d;
+    use nara_picking::RayPick2d;
+    use nara_picking::RayPick2dPlugin;
     use nara_render_core::{
         RenderFrameBuilder, RenderPlugin, WorldInputMapping2d, image::ImagePreparePlugin,
         runtime_integration::publish_presented_world_frame,

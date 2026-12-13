@@ -38,14 +38,14 @@ pub use hot_reload::{SceneHotReloadEvent, SceneHotReloadPlugin};
 pub(crate) use manager::SceneRetryStamp;
 pub use manager::{
     LiveEntityAddress, PrefabCommandsExt, PrefabInstantiateOptions, PrefabMember, PrefabOrigin,
-    PrefabParentUnloadPolicy, PrefabReady, PrefabSpawnOutcome, SceneError, SceneEvent,
-    SceneInstanceId, SceneInstantiateOptions, SceneLoadProgress, SceneLoadState, SceneManager,
-    SceneMember, ScenePreloadId, SceneSpawnOptions, SceneSpawnOutcome, SceneTransition,
-    SceneTransitionClock, SceneTransitionEvent, SceneTransitionKind, SceneTransitionPhase,
-    SceneTransitionRequest, instantiate_prefab_asset_sync, instantiate_prefab_sync,
-    instantiate_scene_asset_sync, instantiate_scene_sync, load_scene_path, switch_scene_asset_sync,
-    switch_scene_asset_sync_with_options, switch_scene_path, switch_scene_path_sync,
-    switch_scene_sync,
+    PrefabParentUnloadPolicy, PrefabReady, PrefabSpawnOutcome, SceneEntityRef, SceneError,
+    SceneEvent, SceneInstanceId, SceneInstantiateOptions, SceneLoadProgress, SceneLoadState,
+    SceneManager, SceneMember, ScenePreloadId, SceneSpawnOptions, SceneSpawnOutcome,
+    SceneTransition, SceneTransitionClock, SceneTransitionEvent, SceneTransitionKind,
+    SceneTransitionPhase, SceneTransitionRequest, instantiate_prefab_asset_sync,
+    instantiate_prefab_sync, instantiate_scene_asset_sync, instantiate_scene_sync, load_scene_path,
+    switch_scene_asset_sync, switch_scene_asset_sync_with_options, switch_scene_path,
+    switch_scene_path_sync, switch_scene_sync,
 };
 pub use prefab_asset::{PrefabAsset, PrefabAssetLoader};
 
@@ -483,7 +483,8 @@ pub struct ScenePlugin;
 
 pub const SCENE_PLUGIN_ID: PluginId = PluginId::new("nara.scene");
 
-/// Advances scene preloads and applies scene activations and unloads during `TaskUpdate`.
+/// Advances scene preloads, activations, and unloads during `TaskUpdate`, including the service
+/// poll in [`App::step_fixed`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, SystemSet)]
 pub struct SceneUpdateSet;
 
@@ -523,6 +524,7 @@ impl Plugin for ScenePlugin {
             .and_then(|app| app.ensure_schema::<AudioReverbZone3d>())
             .and_then(|app| app.ensure_schema::<AudioVelocity3d>())
             .and_then(|app| app.ensure_schema::<SpatialAudio3d>())
+            .and_then(|app| app.ensure_schema::<crate::WorldWind3d>())
             .and_then(|app| app.ensure_schema::<crate::spatial::FloatingOrigin3d>())
             .and_then(|app| app.ensure_schema::<crate::spatial::StreamingSource3d>())
             .and_then(|app| app.ensure_schema::<crate::spatial::StreamingVolume3d>())

@@ -254,8 +254,6 @@ pub enum SceneError {
     RetiringParent { scene_id: AssetId, parent: Entity },
     #[error("prefab would reuse the UUID of a live entity: {0}")]
     PrefabUuidInUse(EntityUuid),
-    #[error("could not generate a prefab instance UUID: {0}")]
-    PrefabUuidGeneration(#[source] std::io::Error),
     #[error("scene '{scene_id}' was cancelled during activation")]
     ActivationCancelled { scene_id: AssetId },
     #[error("scene preload {preload:?} is unknown, cancelled, or already consumed")]
@@ -311,11 +309,27 @@ struct Retirement {
     instances: BTreeSet<SceneInstanceId>,
 }
 
+/// A scene-local authored identity or an entity in the current runtime world.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum SceneEntityRef {
+    Local(EntityUuid),
+    Runtime(Entity),
+}
+
+struct PrefabInstanceIds(nara_core::DeterministicRng);
+
+impl Default for PrefabInstanceIds {
+    fn default() -> Self {
+        Self(nara_core::DeterministicRng::from_seed(0).fork_label("nara.scene.prefab"))
+    }
+}
+
 /// Loads independent instances and manages one main scene. A switch commits after the new scene's
 /// dependencies and native component codecs have passed validation.
 #[derive(Default, Resource)]
 pub struct SceneManager {
     next: u64,
+    prefab_ids: PrefabInstanceIds,
     world: Option<WorldId>,
     world_revision: u64,
     lease_graph_revision: u64,
@@ -332,6 +346,44 @@ pub struct SceneManager {
 }
 
 impl SceneManager {
+    /// Captures the ID generator for rollback or replay. Generated prefab attempts advance it.
+    #[must_use]
+    pub const fn prefab_instance_rng(&self) -> nara_core::DeterministicRng {
+        self.prefab_ids.0
+    }
+
+    /// Restores a saved generator or selects a deterministic seed for a new simulation.
+    pub fn set_prefab_instance_rng(&mut self, rng: nara_core::DeterministicRng) {
+        self.prefab_ids.0 = rng;
+    }
+
+    fn next_prefab_uuid(&mut self) -> EntityUuid {
+        let rng = &mut self.prefab_ids.0;
+        let bits = (u128::from(rng.next_u64()) << 64) | u128::from(rng.next_u64());
+        let uuid = uuid::Builder::from_custom_bytes(bits.to_be_bytes()).into_uuid();
+        EntityUuid::try_from_uuid(uuid).expect("UUID version bits make the identity non-nil")
+    }
+
+    /// Resolves a live entity. Local references use the supplied instance's UUID mapping.
+    #[must_use]
+    pub fn resolve_entity_ref(
+        &self,
+        world: &World,
+        instance: SceneInstanceId,
+        reference: SceneEntityRef,
+    ) -> Option<Entity> {
+        match reference {
+            SceneEntityRef::Local(uuid) => self.resolve_live_entity(
+                world,
+                LiveEntityAddress {
+                    instance,
+                    entity: uuid,
+                },
+            ),
+            SceneEntityRef::Runtime(entity) => world.get_entity(entity).ok().map(|_| entity),
+        }
+    }
+
     /// Queues an additive scene instance to activate as soon as its assets pass validation.
     pub fn load_scene(&mut self, scene_id: AssetId) -> SceneInstanceId {
         let instance = self.reserve_instance(scene_id);

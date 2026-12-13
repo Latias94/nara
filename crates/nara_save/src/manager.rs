@@ -2,8 +2,9 @@
 //!
 //! Register named slots with [`SaveAppExt::register_save_slot`]. Each save schema gets its own
 //! [`SaveManager<T>`] resource. Storage is polled during `CoreStage::TaskUpdate`, including
-//! while gameplay is paused. Read the latest verified `snapshot()` and submit a complete snapshot
-//! with `checkpoint(value)`. Use `status()` for startup and `last_receipt()` for confirmation.
+//! during [`nara_app::App::step_fixed`] and while gameplay is paused. Read the latest verified
+//! `snapshot()` and submit a complete snapshot with `checkpoint(value)`. Use `status()` for
+//! startup and `last_receipt()` for confirmation.
 //! Desktop writes can complete during the call. Browser writes complete after polling.
 //!
 //! ```

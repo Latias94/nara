@@ -154,7 +154,7 @@ fn link_lines(start: Vec3, end: Vec3, mut line: impl FnMut(Vec3, Vec3)) {
 
 #[cfg(feature = "render-3d")]
 fn skeletons(draw: &mut super::DebugDraw3d, world: &World) {
-    use nara_render_3d::MeshSkin3d;
+    use nara_animation::MeshSkin3d;
     use nara_scene::spatial::{GlobalTransform3d, InheritedVisibility};
 
     let Some(mut meshes) = world.try_query::<(&MeshSkin3d, Option<&InheritedVisibility>)>() else {

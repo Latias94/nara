@@ -250,7 +250,8 @@ fn lighting_custom(input: LightingCustomInput) -> vec3f {
 #[test]
 #[ignore = "requires a native WGPU adapter"]
 fn local_shadow_displacement_uses_the_same_wind_and_instance_inputs() {
-    use nara_render_3d::{PointLight, WorldWind3d};
+    use nara_render_3d::PointLight;
+    use nara_scene::WorldWind3d;
 
     let gpu = request_gpu();
     let image = image_target(128, 128).with_post_process_mode(PostProcessMode::Disabled);

@@ -1,26 +1,22 @@
-//! Orthographic camera tracking and presentation effects.
+//! Orthographic cameras and viewpoint extraction.
 
 #[cfg(feature = "camera-scene")]
 mod authored;
 mod extract;
-pub(crate) mod parallax;
-mod rig;
-mod virtual_camera;
+pub mod parallax;
 #[cfg(feature = "camera-scene")]
 pub use authored::CameraSourceHydrationSet;
-pub(crate) use extract::CameraLayers2d;
-pub use extract::{CAMERA_2D_PLUGIN_ID, Camera2dPlugin};
-pub use nara_render_data::{
-    CameraBounds2d, CameraFraming2d, CameraRig2d, CameraShake2d, ParallaxLayer2d,
+pub use extract::{
+    CAMERA_2D_PLUGIN_ID, Camera2dExtractSet, Camera2dPlugin, CameraLayers2d, CameraShotOverrides2d,
+    CameraViews2d,
 };
-pub use rig::{CameraShake2dState, CameraTarget2d, CameraTargetGroup2d, CameraTracking2d};
-pub use virtual_camera::{CameraBrain2d, VirtualCamera2d};
+pub use nara_render_data::ParallaxLayer2d;
 
-use nara_app::{App, Plugin, PluginCategory, PluginDeclaration, PluginError, PluginId};
-use nara_core::{Color, Vec2};
+use nara_core::{Affine2, Color, Vec2};
 use nara_ecs::Component;
 use nara_render_core::{
-    NormalizedViewport, RenderTarget, ViewMapping2d, ViewportRect, view::CameraViewIdentity,
+    NormalizedViewport, RenderTarget, ViewMapping2d, ViewportRect,
+    view::{CameraViewIdentity, orthographic_half_extents},
     viewport_clip_to_physical, viewport_physical_to_clip,
 };
 use nara_scene::spatial::{GlobalTransform2d, Transform2d};
@@ -149,32 +145,36 @@ impl Camera2d {
         transform: &GlobalTransform2d,
         viewport: ViewportRect,
     ) -> Option<ViewMapping2d> {
-        let shot = virtual_camera::CameraShot2d::new(transform.affine(), self);
-        ViewMapping2d::from_orthographic_half_extents(transform.matrix(), shot.half_view(viewport)?)
+        CameraShot2d::new(transform.affine(), self).mapping(viewport)
     }
 }
 
-const ID: PluginId = PluginId::new("nara.camera-rig-2d");
-const DECLARATION: PluginDeclaration =
-    PluginDeclaration::new(ID, PluginCategory::Render).requires_plugins(&[CAMERA_2D_PLUGIN_ID]);
+/// An orthographic view pose and lens, in world space.
+#[derive(Clone, Copy, Debug)]
+pub struct CameraShot2d {
+    pub pose: Affine2,
+    pub viewport_height: f32,
+    pub zoom: f32,
+}
 
-/// Enables rig tracking, shake, and virtual cameras during view extraction.
-/// With `camera-scene` it also hydrates
-/// authored cameras in `TaskUpdate` after ready scene switches.
-/// Later source edits update camera fields that still match their last applied values.
-#[derive(Debug, Default, Clone, Copy)]
-pub struct CameraRig2dPlugin;
-
-impl Plugin for CameraRig2dPlugin {
-    fn declaration() -> &'static PluginDeclaration {
-        &DECLARATION
+impl CameraShot2d {
+    #[must_use]
+    pub const fn new(pose: Affine2, camera: &Camera2d) -> Self {
+        Self {
+            pose,
+            viewport_height: camera.viewport_height,
+            zoom: camera.zoom,
+        }
     }
 
-    fn build(&self, app: &mut App) -> Result<(), PluginError> {
-        app.init_resource::<rig::CameraRigsEnabled>()?;
-        extract::install_brains(app)?;
-        #[cfg(feature = "camera-scene")]
-        authored::install(app)?;
-        Ok(())
+    #[must_use]
+    pub fn half_view(self, viewport: ViewportRect) -> Option<Vec2> {
+        (self.zoom.is_finite() && self.zoom > 0.0).then_some(())?;
+        orthographic_half_extents(self.viewport_height / self.zoom, viewport)
+    }
+
+    #[must_use]
+    pub fn mapping(self, viewport: ViewportRect) -> Option<ViewMapping2d> {
+        ViewMapping2d::from_orthographic_half_extents(self.pose.into(), self.half_view(viewport)?)
     }
 }

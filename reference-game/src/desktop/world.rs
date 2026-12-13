@@ -1,11 +1,11 @@
 use std::{f32::consts::FRAC_PI_2, time::Duration};
 
 use nara::{
+    camera_rig::{CameraBounds2d, CameraRig2d, CameraShake2d, CameraShake2dState, CameraTarget2d},
     ecs::bevy_ecs::{error::Result as SystemResult, message::MessageWriter, query::Without},
     prelude::*,
     render_wgpu::{BloomSettings, ScreenFadeSettings},
     render2d::{
-        camera::{CameraBounds2d, CameraRig2d, CameraShake2d, CameraShake2dState, CameraTarget2d},
         lighting::{
             LightOccluder2d, LightOccluderShape2d, LightShadow2d, Lighting2d, PointLight2d,
         },

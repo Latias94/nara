@@ -5,6 +5,7 @@ use nara_render_core::{
     Extent2d, ExtractedViews, RenderFrameBuilder, RenderFrameSourceGeneration, RenderImage2d,
     RenderImagePacket, RenderImageTargets, ViewMapping2d, ViewportRect,
 };
+use nara_render_core::{PresentedSpritePicks2d, RenderTarget};
 use std::sync::Arc;
 
 #[test]
@@ -57,14 +58,14 @@ fn registered_image_picks_are_revoked_with_their_producer_epoch() {
         |stamp| picks.pick_target_pixel(target, stamp, view.id, Vec2::splat(4.0), world.entities());
     let epoch: Arc<PickLiveness> = Arc::new(|| true);
     let (packet, capture, old_stamp, registration) = snapshot(1, &epoch);
-    picks.publish(&packet, Some(capture));
+    picks.publish(&packet, Some(Box::new(capture)));
     assert_eq!(pick(old_stamp).unwrap().entity, entity);
     drop(epoch);
     assert!(registration.is_live());
     assert!(pick(old_stamp).is_none());
     let epoch: Arc<PickLiveness> = Arc::new(|| true);
     let (packet, capture, new_stamp, _) = snapshot(2, &epoch);
-    picks.publish(&packet, Some(capture));
+    picks.publish(&packet, Some(Box::new(capture)));
     assert!(pick(old_stamp).is_none());
     assert_eq!(pick(new_stamp).unwrap().entity, entity);
 }

@@ -1,5 +1,6 @@
 use std::{collections::BTreeSet, ops::Range};
 
+use nara_animation::{BoneSocket, BoneSocketTarget};
 use nara_asset::{
     NpakEntryKind,
     model::{
@@ -7,10 +8,7 @@ use nara_asset::{
     },
 };
 use nara_core::{AssetId, Color, EntityUuid};
-use nara_render_data::{
-    BoneSocket, BoneSocketTarget, Lightmap3dSource, NotShadowCaster, NotShadowReceiver,
-    RenderLayers,
-};
+use nara_render_data::{Lightmap3dSource, NotShadowCaster, NotShadowReceiver, RenderLayers};
 use nara_scene::{
     authoring::{SceneDocument, SceneEntity},
     components::{

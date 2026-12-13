@@ -4,16 +4,16 @@ use nara_app::{App, RuntimeTimeSettings};
 use nara_asset::{AssetPlugin, Handle, add_asset};
 use nara_core::{Affine2, Color, RenderLayerMask, Vec2};
 use nara_ecs::{Component, Entity, World, bevy_ecs::entity_disabling::Disabled};
+use nara_picking::{RayPick2d, pick_mesh_2d};
 use nara_render_2d::{
     Bone2d, Camera2d, Camera2dPlugin, CanvasGroup2d, ClipMask2d, GpuParticleEmitter2d,
-    GpuParticlePlayback, GpuParticleSpawnShape2d, MeshSkin2d, Pickable2d, RayPick2d, RenderLayers,
-    Skeleton2d, SkinWeight2d,
+    GpuParticlePlayback, GpuParticleSpawnShape2d, MeshSkin2d, Pickable2d, RenderLayers, Skeleton2d,
+    SkinWeight2d,
     camera::ParallaxLayer2d,
     gpu::SpriteTilePass,
     lighting::{LightOccluder2d, LightShadow2d, Lighting2d, PointLight2d, SpotLight2d},
     material::AlphaMode,
     mesh2d::{Mesh2d, Mesh2dAsset, Mesh2dPlugin, Mesh2dVertex},
-    pick_mesh_2d,
     sprite::{Sprite, TextureRegion},
     sprite_render::SpriteRenderPlugin,
 };

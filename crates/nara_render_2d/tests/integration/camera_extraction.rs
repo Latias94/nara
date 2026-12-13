@@ -4,6 +4,7 @@ use nara_app::{
     App, CoreStage, FixedTime, FixedUpdateSet, RealTime, RuntimeControl,
     RuntimeControlRequestResult, RuntimeInstance, RuntimeTimeSettings,
 };
+use nara_camera_rig::CameraBrain2d;
 use nara_core::{Mat4, Vec2};
 use nara_ecs::{
     Commands, Entity, IntoScheduleConfigs, Query, ResMut, World,
@@ -13,7 +14,7 @@ use nara_ecs::{
         schedule::{LogLevel, ScheduleBuildSettings},
     },
 };
-use nara_render_2d::{Camera2d, Camera2dPlugin, camera::CameraBrain2d};
+use nara_render_2d::{Camera2d, Camera2dPlugin};
 use nara_render_core::{
     ClearColor, Color, Extent2d, ExtractedView, ExtractedViews, RenderFramePacket,
     RenderFrameTarget, RenderImage2d, RenderImagePacket, RenderPlugin, RenderTarget, RenderViewId,
@@ -620,7 +621,7 @@ fn normalized_layouts_follow_window_raster_and_clear_only_their_viewports() {
 
 #[test]
 fn group_framing_smooths_zoom_and_keeps_the_view_inside_camera_bounds() {
-    use nara_render_2d::camera::{
+    use nara_camera_rig::{
         CameraBounds2d, CameraFraming2d, CameraRig2d, CameraRig2dPlugin, CameraTargetGroup2d,
     };
 
@@ -690,8 +691,7 @@ fn group_framing_smooths_zoom_and_keeps_the_view_inside_camera_bounds() {
 
 fn virtual_camera_fixture() -> App {
     let mut app = app(false);
-    app.add_plugin(nara_render_2d::camera::CameraRig2dPlugin)
-        .unwrap();
+    app.add_plugin(nara_camera_rig::CameraRig2dPlugin).unwrap();
     strict_extract(&mut app);
     app
 }
@@ -721,7 +721,7 @@ fn virtual_camera_view(app: &App, entity: Entity) -> ViewMapping2d {
 #[test]
 fn virtual_camera_priority_and_lens_blend_retarget_from_the_last_displayed_shot() {
     use nara_animation::Easing;
-    use nara_render_2d::camera::VirtualCamera2d;
+    use nara_camera_rig::VirtualCamera2d;
 
     let mut app = virtual_camera_fixture();
     let world = app.world_mut().unwrap();
@@ -869,7 +869,7 @@ fn timeline_markers_cut_by_name_and_blend_to_a_bound_entity() {
         TimelineTarget, TimelineTrack,
     };
     use nara_asset::{AssetPlugin, add_asset};
-    use nara_render_2d::camera::VirtualCamera2d;
+    use nara_camera_rig::VirtualCamera2d;
     use nara_scene::Name;
 
     let mut app = virtual_camera_fixture();
@@ -959,9 +959,7 @@ fn timeline_markers_cut_by_name_and_blend_to_a_bound_entity() {
 
 #[test]
 fn extreme_valid_v1_framing_zoom_preserves_validated_camera_shot() {
-    use nara_render_2d::camera::{
-        CameraFraming2d, CameraRig2d, CameraRig2dPlugin, CameraTargetGroup2d,
-    };
+    use nara_camera_rig::{CameraFraming2d, CameraRig2d, CameraRig2dPlugin, CameraTargetGroup2d};
 
     let mut app = App::new();
     app.add_plugins((

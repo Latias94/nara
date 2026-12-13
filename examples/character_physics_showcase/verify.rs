@@ -4,8 +4,8 @@ use nara::{
     audio::AudioOutput,
     core::Mat4,
     ecs::IntoScheduleConfigs,
-    gameplay3d::Ragdoll3dSet,
     nav::{TiledNavMeshStats, TiledNavRaycastOutcome},
+    physics3d::ragdoll::Ragdoll3dSet,
     prelude::*,
     render_core::RenderFrameTarget,
     render_wgpu::{

@@ -4,8 +4,8 @@ use nara_app::VirtualTime;
 use nara_asset::Handle;
 use nara_ecs::World;
 use nara_render_core::{
-    Color, Extent2d, ExtractedView, RenderFramePacket, RenderFrameTarget, RenderImage2d,
-    RenderPresentationStamp, RenderTarget, ViewLoadOp,
+    Color, Extent2d, ExtractedView, PresentedSpritePicks2d, RenderFramePacket, RenderFrameTarget,
+    RenderImage2d, RenderPresentationStamp, RenderTarget, ViewLoadOp,
     gpu::{
         GpuContext, GraphResourceKey, PooledTextureDescriptor, RenderPassContext,
         RenderPresentationHook, RenderViewPass, ViewGraph, ViewPassResources, ViewStepId,
@@ -20,7 +20,7 @@ use crate::{
     material::AlphaMode,
     sprite_render::{
         batching::SpriteBatches,
-        presentation::{PresentedPick2d, PresentedSpritePicks2d, PresentedTarget2d},
+        presentation::{PresentedPick2d, PresentedTarget2d},
     },
 };
 
@@ -149,7 +149,7 @@ impl RenderViewPass for SpriteTilePass {
             .or_else(|| world.get_resource::<VirtualTime>().copied())
             .unwrap_or_default();
         self.globals = nara_render_data::GlobalShaderParams::new(
-            nara_render_data::WorldWind3d::from_world(world).unwrap_or_default(),
+            nara_scene::WorldWind3d::from_world(world).unwrap_or_default(),
             self.particle_time.elapsed_seconds() as f32,
             [0.0; 3],
         );
@@ -657,7 +657,7 @@ impl RenderViewPass for SpriteTilePass {
 impl SpriteTilePass {
     fn publish_picks(world: &World, frame: &RenderFramePacket, capture: Option<PresentedTarget2d>) {
         if let Some(presented) = world.get_resource::<PresentedSpritePicks2d>() {
-            presented.publish(frame, capture);
+            presented.publish(frame, capture.map(|snapshot| Box::new(snapshot) as _));
         }
     }
 }

@@ -1,0 +1,102 @@
+use nara_asset::Assets;
+use nara_core::{Affine2, Vec2};
+use nara_ecs::{Entity, With, World};
+use nara_render_core::ExtractedView;
+use nara_render_data::{Pickable2d, RenderLayers};
+use nara_scene::spatial::{GlobalTransform2d, InheritedVisibility};
+
+use nara_render_2d::{
+    camera::{CameraLayers2d, parallax},
+    mesh2d::{
+        Mesh2d, Mesh2dAsset, mesh_contains_point,
+        skin::{SkinPalette, world_palette},
+    },
+    sprite::PainterOrder,
+};
+
+use super::{hierarchy_order, in_viewport};
+
+/// Returns the topmost pickable mesh at a point on the world plane after spatial propagation.
+#[must_use]
+pub fn pick_mesh_2d(world: &World, position: Vec2, layers: RenderLayers) -> Option<Entity> {
+    pick_mesh(world, position, layers, |_| None).map(|(entity, _)| entity)
+}
+
+/// Picks using the view's camera transform, including parallax and the camera's render layers.
+#[must_use]
+pub fn pick_mesh_pointer_2d(world: &World, view: &ExtractedView, position: Vec2) -> Option<Entity> {
+    in_viewport(view, position)?;
+    let mapping = view.mapping_2d()?;
+    let layers = CameraLayers2d::for_view(world.get_resource(), view, |entity| {
+        world.get::<RenderLayers>(entity).copied()
+    });
+    pick_mesh(world, view.viewport_to_world(position)?, layers, |entity| {
+        parallax::world_placement(world, entity, mapping).map(|placement| placement.presented)
+    })
+    .map(|(entity, _)| entity)
+}
+
+pub(crate) type MeshPickItem<'a> = (
+    Entity,
+    &'a Mesh2d,
+    &'a GlobalTransform2d,
+    Option<&'a InheritedVisibility>,
+    Option<&'a RenderLayers>,
+);
+
+pub(crate) fn pick_mesh(
+    world: &World,
+    position: Vec2,
+    layers: RenderLayers,
+    translation: impl Fn(Entity) -> Option<Vec2>,
+) -> Option<(Entity, PainterOrder)> {
+    if !position.is_finite() || layers.is_empty() {
+        return None;
+    }
+    let meshes = world.get_resource::<Assets<Mesh2dAsset>>()?;
+    // Read optional components directly so unregistered layer overrides still use the default.
+    let mut query =
+        world.try_query_filtered::<(Entity, &Mesh2d, &GlobalTransform2d), With<Pickable2d>>()?;
+    let pose = world_palette(world);
+    query
+        .iter(world)
+        .filter_map(|(entity, mesh, global)| {
+            let item = (entity, mesh, global, world.get(entity), world.get(entity));
+            hit_order(meshes, item, position, layers, &translation, &pose)
+        })
+        .max_by(
+            |(left_entity, left), (right_entity, right): &(Entity, PainterOrder)| {
+                left.compare(right).then_with(|| {
+                    hierarchy_order(world, *left_entity).cmp(&hierarchy_order(world, *right_entity))
+                })
+            },
+        )
+}
+
+pub(crate) fn hit_order(
+    meshes: &Assets<Mesh2dAsset>,
+    (entity, instance, global, visibility, rendered_layers): MeshPickItem<'_>,
+    position: Vec2,
+    layers: RenderLayers,
+    translation: impl FnOnce(Entity) -> Option<Vec2>,
+    pose: impl FnOnce(Entity, Affine2, &Mesh2dAsset) -> Option<SkinPalette>,
+) -> Option<(Entity, PainterOrder)> {
+    if visibility.is_some_and(|visibility| !visibility.get())
+        || !layers.intersects(rendered_layers.copied().unwrap_or_default())
+        || !instance.tint_is_finite()
+    {
+        return None;
+    }
+    let order = instance.painter_order(global)?;
+    let mut affine = global.affine();
+    let mesh = meshes.get(instance.mesh)?;
+    let palette = if mesh.skin_weights().is_some() {
+        Some(pose(entity, affine, mesh)?)
+    } else {
+        None
+    };
+    if let Some(translation) = translation(entity) {
+        affine.translation = translation;
+    }
+    mesh_contains_point(mesh, affine, position, palette.as_deref()).then_some((entity, order))
+}

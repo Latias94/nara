@@ -1,6 +1,6 @@
 use bytemuck::{Pod, Zeroable};
 
-use crate::WorldWind3d;
+use nara_scene::WorldWind3d;
 
 /// Common uniform block for 2D and 3D shaders. It can be embedded in a view uniform to
 /// share a binding with the view data on devices with limited binding budgets.

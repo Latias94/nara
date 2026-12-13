@@ -4,6 +4,7 @@ use std::{
     sync::Arc,
 };
 
+use nara_animation::BoneSocket;
 use nara_asset::{
     AssetProductRef, NpakEntryKind,
     cooked::NpakArchive,
@@ -20,8 +21,8 @@ use nara_core::AssetId;
 use nara_core::{Affine3A, EntityUuid, Vec2, Vec3, Vec4};
 use nara_reflect::Schema;
 use nara_render_data::{
-    AreaLight3d, BoneSocket, IrradianceProbe3d, LightCookie3d, Lightmap3dSource, LightmapUvSet,
-    LodGroup3d, MultiMesh3d, NotShadowCaster, NotShadowReceiver, RenderLayers,
+    AreaLight3d, IrradianceProbe3d, LightCookie3d, Lightmap3dSource, LightmapUvSet, LodGroup3d,
+    MultiMesh3d, NotShadowCaster, NotShadowReceiver, RenderLayers,
 };
 use nara_scene::{
     authoring::{SceneDocument, SceneEntity},

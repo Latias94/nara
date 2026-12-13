@@ -20,7 +20,13 @@ mod dsp;
 mod handoff;
 mod mix_asset;
 mod mixer;
+#[cfg(feature = "occlusion-3d")]
+pub mod occlusion_3d;
+mod occlusion_probe;
 mod one_shot;
+#[cfg(feature = "occlusion-3d")]
+pub use occlusion_3d::{AUDIO_OCCLUSION_3D_PLUGIN_ID, AudioOcclusion3dPlugin};
+pub use occlusion_probe::AudioOcclusionProbe3d;
 mod player;
 mod plugin;
 mod source;
@@ -70,6 +76,9 @@ pub use stream::{
 
 /// Common imports for clip and stream playback, mixing, spatial audio, and audio authoring.
 pub mod prelude {
+    #[cfg(feature = "occlusion-3d")]
+    pub use crate::AudioOcclusion3dPlugin;
+    pub use crate::AudioOcclusionProbe3d;
     pub use crate::{
         AttenuationModel, AudioAttenuation, AudioBusId, AudioBusMeter, AudioBusSettings, AudioClip,
         AudioClipBank, AudioClipError, AudioClipSource, AudioClockMode, AudioCodec, AudioCone3d,

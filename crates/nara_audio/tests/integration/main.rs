@@ -1,5 +1,9 @@
+#[cfg(feature = "occlusion-3d")]
+mod audio_occlusion;
 mod doppler_clocks;
 mod dsp_and_mix;
+#[cfg(feature = "occlusion-3d")]
+mod headless_simulation;
 mod mix_assets;
 mod mock_audio;
 #[cfg(not(target_family = "wasm"))]

@@ -185,7 +185,7 @@ impl Sprite {
         self
     }
 
-    pub(crate) fn local_center(&self) -> Vec2 {
+    pub fn local_center(&self) -> Vec2 {
         -self.anchor.normalized * self.size
     }
 
@@ -205,7 +205,7 @@ pub(crate) fn sanitize_normal_scale(scale: f32) -> f32 {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub(crate) struct PainterOrder {
+pub struct PainterOrder {
     pub layer: i32,
     pub z: f32,
     pub sort_key: i32,
@@ -213,7 +213,7 @@ pub(crate) struct PainterOrder {
 }
 
 impl PainterOrder {
-    pub(crate) fn cmp(&self, other: &Self) -> Ordering {
+    pub fn compare(&self, other: &Self) -> Ordering {
         self.layer
             .cmp(&other.layer)
             .then_with(|| (self.z + 0.0).total_cmp(&(other.z + 0.0)))
@@ -227,3 +227,6 @@ pub(crate) fn compare_world_sort_y(left: f32, right: f32) -> Ordering {
     let right = if right == 0.0 { 0.0 } else { right };
     right.total_cmp(&left)
 }
+
+mod hierarchy;
+pub use hierarchy::painter_hierarchy_root;

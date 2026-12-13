@@ -1,5 +1,5 @@
-use nara_render_3d::WorldWind3d;
 use nara_render_core::gpu::GpuAllocationId;
+use nara_scene::WorldWind3d;
 
 use super::*;
 

@@ -1,7 +1,5 @@
 #[cfg(feature = "runtime")]
 mod camera_extraction;
-#[cfg(feature = "runtime")]
-mod camera_rig;
 #[cfg(feature = "animation")]
 mod clip;
 #[cfg(feature = "material")]

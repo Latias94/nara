@@ -6,7 +6,10 @@
     feature = "render-3d",
     feature = "physics-2d",
     feature = "physics-3d",
-    feature = "audio",
+    feature = "audio-occlusion-3d",
+    feature = "camera-rig-2d",
+    feature = "camera-rig-3d",
+    feature = "picking-3d",
 ))]
 mod builtin_schema_round_trip;
 #[cfg(all(

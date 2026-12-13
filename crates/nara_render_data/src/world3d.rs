@@ -1,9 +1,10 @@
 //! Shared world authoring data and CPU surface evaluation.
-use crate::{GpuParticleEmitter3d, GpuParticleSpawnShape3d, RenderLayers, WorldWind3d};
+use crate::{GpuParticleEmitter3d, GpuParticleSpawnShape3d, RenderLayers};
 use bytemuck::{Pod, Zeroable};
 use nara_core::{Affine3A, Color, Vec2, Vec3};
 use nara_ecs::{Component, Entity, Resource};
 use nara_reflect::{Schema, SchemaValue};
+use nara_scene::WorldWind3d;
 use nara_scene::{
     WorldOriginOffset3d,
     spatial::{GlobalTransform3d, Transform3d},

@@ -595,6 +595,32 @@ mod native {
     }
 
     #[test]
+    fn exact_step_polls_a_pending_checkpoint() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("saves");
+        std::fs::write(&path, b"blocked").unwrap();
+        let mut slot = ManagedSaveSlot::with_store(config(), SaveStore::in_dir(&path));
+        let progress = Progress::new(3, 1);
+        assert!(slot.checkpoint(progress.clone()).is_err());
+        assert!(slot.has_pending_write());
+        std::fs::remove_file(&path).unwrap();
+
+        let mut app = App::new();
+        app.add_plugin(SavePlugin::default().with_slots::<Progress>())
+            .unwrap();
+        app.world_mut()
+            .unwrap()
+            .resource_mut::<SaveManager<Progress>>()
+            .try_insert(slot)
+            .unwrap();
+        app.step_fixed(RETRY_INTERVAL).unwrap();
+        let manager = app.world().resource::<SaveManager<Progress>>();
+        let slot = manager.get("progress").unwrap();
+        assert_eq!(slot.snapshot(), Some(&progress));
+        assert!(!slot.has_pending_write());
+    }
+
+    #[test]
     fn independent_modules_register_each_schema_once() {
         use bevy_ecs::schedule::Schedules;
 

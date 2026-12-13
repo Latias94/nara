@@ -1,5 +1,6 @@
 use nara_asset::{Assets, allocate_anonymous_handle};
-use nara_render_3d::{DirectionalLight, NotShadowCaster, WorldWind3d};
+use nara_render_3d::{DirectionalLight, NotShadowCaster};
+use nara_scene::WorldWind3d;
 use nara_scene::{FloatingOrigin3d, FloatingOriginSettings3d, spatial::ChildOf};
 
 use super::*;

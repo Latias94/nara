@@ -15,14 +15,7 @@ pub mod material;
 #[cfg(feature = "sprites")]
 pub mod mesh2d;
 #[cfg(feature = "sprites")]
-#[path = "picking/mesh.rs"]
-mod mesh_picking;
-#[cfg(feature = "sprites")]
 pub mod particles;
-#[cfg(feature = "sprites")]
-pub mod picking;
-#[cfg(feature = "sprites")]
-pub use mesh_picking::{pick_mesh_2d, pick_mesh_pointer_2d};
 #[cfg(feature = "sprites")]
 pub mod sprite;
 #[cfg(feature = "sprite-render")]
@@ -42,10 +35,6 @@ pub use nara_render_data::{
     MultiMesh2dInstance, MultiMesh2dInstances, MultiMesh2dInstancesError, Pickable2d, RenderLayers,
     Skeleton2d, SkeletonEntity2d, SkinWeight2d, Trail2d,
 };
-#[cfg(feature = "sprites")]
-pub use picking::{PointerPickEvent2d, RayPick2d, pick_2d};
-#[cfg(feature = "picking-input")]
-pub use picking::{RAY_PICK_2D_PLUGIN_ID, RayPick2dPlugin};
 #[cfg(feature = "sprite-render")]
 pub use trail::Trail2dState;
 
@@ -53,19 +42,13 @@ pub use trail::Trail2dState;
 pub mod prelude {
     #[cfg(all(feature = "sprite-render", feature = "wgpu"))]
     pub use crate::GpuParticlePlayback;
-    #[cfg(feature = "picking-input")]
-    pub use crate::RayPick2dPlugin;
     #[cfg(feature = "animation")]
     pub use crate::animation::{
         Clip, Frame, PlaybackMode, SpriteAnimationClock, SpriteAnimationEvent,
         SpriteAnimationPlugin, SpriteAnimationSet, SpriteAnimator,
     };
     #[cfg(feature = "runtime")]
-    pub use crate::camera::{
-        Camera2d, Camera2dPlugin, CameraBounds2d, CameraBrain2d, CameraFraming2d, CameraRig2d,
-        CameraRig2dPlugin, CameraShake2d, CameraShake2dState, CameraTarget2d, CameraTargetGroup2d,
-        CameraTracking2d, ParallaxLayer2d, VirtualCamera2d,
-    };
+    pub use crate::camera::{Camera2d, Camera2dPlugin, ParallaxLayer2d};
     #[cfg(feature = "material")]
     pub use crate::material::SamplerDescriptor;
     #[cfg(all(feature = "sprites", feature = "image-runtime"))]
@@ -86,18 +69,6 @@ pub mod prelude {
         MultiMesh2dInstances, Pickable2d, RenderLayers, Skeleton2d, SkeletonEntity2d, SkinWeight2d,
         Trail2d,
     };
-    #[cfg(feature = "sprites")]
-    pub use crate::{
-        PointerPickEvent2d, RayPick2d,
-        mesh2d::{Mesh2d, Mesh2dAsset, Mesh2dError, Mesh2dPlugin, Mesh2dSource, Mesh2dVertex},
-        particles::{
-            EmissionShape2d, ParticleClock2d, ParticleColorRamp2d, ParticleColorStop2d,
-            ParticleEmitter2d, ParticleEmitterConfig, ParticleEmitterState2d, ParticlePlugin,
-            ParticleRange2d, ParticleSizeRamp2d, ParticleSizeStop2d,
-        },
-        pick_2d, pick_mesh_2d, pick_mesh_pointer_2d,
-        sprite::{NineSlice, Sprite, SpriteMaterial, SpriteScaleMode},
-    };
     #[cfg(feature = "sprite-render")]
     pub use crate::{
         Trail2dState,
@@ -107,12 +78,22 @@ pub mod prelude {
         },
         sprite_render::{SpriteRenderPlugin, SpriteRenderStats},
     };
+    #[cfg(feature = "sprites")]
+    pub use crate::{
+        mesh2d::{Mesh2d, Mesh2dAsset, Mesh2dError, Mesh2dPlugin, Mesh2dSource, Mesh2dVertex},
+        particles::{
+            EmissionShape2d, ParticleClock2d, ParticleColorRamp2d, ParticleColorStop2d,
+            ParticleEmitter2d, ParticleEmitterConfig, ParticleEmitterState2d, ParticlePlugin,
+            ParticleRange2d, ParticleSizeRamp2d, ParticleSizeStop2d,
+        },
+        sprite::{NineSlice, Sprite, SpriteMaterial, SpriteScaleMode},
+    };
     #[cfg(feature = "image")]
     pub use nara_render_core::image::ImageAsset;
     pub use nara_render_data::{AlphaMode, SpriteAnchor, TextureRegion};
 }
 
-#[cfg(feature = "runtime")]
+#[cfg(feature = "sprites")]
 fn register_resetting_state<T, R>(
     app: &mut nara_app::App,
     plugin: nara_app::PluginId,

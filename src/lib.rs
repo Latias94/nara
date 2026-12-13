@@ -24,10 +24,10 @@ pub use live_bridge_plugin::LiveBridgePlugin;
 pub use nara_asset::watch as asset_watch;
 #[cfg(feature = "audio")]
 pub use nara_audio as audio;
+#[cfg(any(feature = "camera-rig-2d", feature = "camera-rig-3d"))]
+pub use nara_camera_rig as camera_rig;
 #[cfg(feature = "content")]
 pub use nara_content as content;
-#[cfg(feature = "gameplay-3d")]
-pub use nara_gameplay_3d as gameplay3d;
 #[cfg(feature = "runtime-input")]
 pub use nara_input as input;
 #[cfg(any(feature = "nav-2d", feature = "nav-3d"))]
@@ -38,9 +38,11 @@ pub use nara_pbr_shader as pbr_shader;
 pub use nara_physics2d as physics2d;
 #[cfg(feature = "physics-3d")]
 pub use nara_physics3d as physics3d;
+#[cfg(any(feature = "picking-2d", feature = "picking-3d"))]
+pub use nara_picking as picking;
 #[cfg(any(feature = "runtime-2d", feature = "material-authoring"))]
 pub use nara_render_2d as render2d;
-#[cfg(feature = "render-3d")]
+#[cfg(any(feature = "render-3d", feature = "camera-rig-3d"))]
 pub mod render3d;
 #[cfg(feature = "render-3d")]
 pub use nara_post_process_3d as post_process3d;
@@ -49,7 +51,9 @@ pub use nara_post_process_3d as post_process3d;
     feature = "runtime-2d",
     feature = "presentation-ui",
     feature = "render-wgpu",
-    feature = "shader-wesl"
+    feature = "shader-wesl",
+    feature = "camera-rig-3d",
+    feature = "picking-3d"
 ))]
 pub use nara_render_core as render_core;
 #[cfg(feature = "render-wgpu")]
@@ -63,7 +67,8 @@ pub use nara_render_core::gpu as render_wgpu;
 pub use nara_render_core::{NoUninit, Pod, Zeroable};
 #[cfg(any(
     feature = "runtime-2d",
-    feature = "gameplay-3d",
+    feature = "camera-rig-3d",
+    feature = "picking-3d",
     feature = "world-3d-sim",
     feature = "render-3d",
     feature = "runtime-ui",
@@ -164,7 +169,7 @@ pub use {
 #[cfg(any(
     feature = "scene-authoring",
     feature = "scene-cooked",
-    feature = "gameplay-3d"
+    feature = "animation-3d"
 ))]
 pub use nara_animation::{self as animation, timeline};
 
@@ -187,10 +192,10 @@ pub use plugins::{DefaultPlugins, MinimalPlugins};
 pub mod prelude {
     #[cfg(feature = "debug-draw")]
     pub use crate::debug_draw::{self, DebugDraw2d, DebugDraw3d, DebugDrawPlugin};
-    #[cfg(feature = "render-3d")]
+    #[cfg(any(feature = "render-3d", feature = "camera-rig-3d"))]
     pub use crate::render3d::prelude::*;
     pub use crate::{DefaultPlugins, MinimalPlugins};
-    #[cfg(any(feature = "scene-cooked", feature = "gameplay-3d"))]
+    #[cfg(any(feature = "scene-cooked", feature = "animation-3d"))]
     pub use nara_animation::{
         graph::StateTransition as AnimStateTransition, prelude::*, timeline::TimelineUpdateSet,
     };
@@ -224,6 +229,8 @@ pub mod prelude {
     pub use nara_asset::{export_mesh_to_glb, export_scene_to_glb};
     #[cfg(feature = "audio")]
     pub use nara_audio::{builtin_audio_schemas, prelude::*};
+    #[cfg(any(feature = "camera-rig-2d", feature = "camera-rig-3d"))]
+    pub use nara_camera_rig::*;
     #[cfg(feature = "content")]
     pub use nara_content::prelude::*;
     #[cfg(all(feature = "content", feature = "scene-authoring"))]
@@ -235,8 +242,6 @@ pub mod prelude {
         RenderLayerMask, Stopwatch, Timer, TimerMode, UVec2, Vec2, Vec3, Vec4,
     };
     pub use nara_ecs::prelude::*;
-    #[cfg(feature = "gameplay-3d")]
-    pub use nara_gameplay_3d::prelude::*;
     #[cfg(feature = "runtime-input")]
     pub use nara_input::prelude::*;
     #[cfg(feature = "replay")]
@@ -249,6 +254,8 @@ pub mod prelude {
     pub use nara_physics2d::{builtin_physics2d_schemas, prelude::*};
     #[cfg(feature = "physics-3d")]
     pub use nara_physics3d::{builtin_physics3d_schemas, prelude::*};
+    #[cfg(any(feature = "picking-2d", feature = "picking-3d"))]
+    pub use nara_picking::*;
     pub use nara_reflect::{RegisterSchema, Schema, SchemaValue, prelude::*};
     #[cfg(feature = "runtime-2d")]
     pub use nara_render_2d::prelude::*;
@@ -284,7 +291,8 @@ pub mod prelude {
     pub use nara_render_core::{ViewportRect, prelude::*};
     #[cfg(any(
         feature = "runtime-2d",
-        feature = "gameplay-3d",
+        feature = "camera-rig-3d",
+        feature = "picking-3d",
         feature = "world-3d-sim",
         feature = "render-3d",
         feature = "runtime-ui",
@@ -294,7 +302,8 @@ pub mod prelude {
     pub use nara_render_data::{AlphaMode, RenderLayers, builtin_render_data_schemas};
     #[cfg(any(
         feature = "runtime-2d",
-        feature = "gameplay-3d",
+        feature = "camera-rig-3d",
+        feature = "picking-3d",
         feature = "world-3d-sim",
         feature = "render-3d",
         feature = "runtime-ui"
@@ -307,7 +316,7 @@ pub mod prelude {
     #[cfg(feature = "scene-3d")]
     pub use nara_scene::{
         FloatingOrigin3d, FloatingOriginSettings3d, Spline3d, WorldOriginOffset3d,
-        WorldOriginRebase, WorldOriginRebaseEvent, WorldOriginRebaseSet,
+        WorldOriginRebase, WorldOriginRebaseEvent, WorldOriginRebaseSet, WorldWind3d,
         spatial::{Frustum, MorphWeights3d, ViewVisibility},
     };
     #[cfg(feature = "scene-cooked")]

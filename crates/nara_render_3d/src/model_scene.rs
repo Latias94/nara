@@ -117,7 +117,7 @@ pub struct ModelNode3d(pub EntityUuid);
 #[derive(Clone, Copy, Component)]
 pub(crate) struct ModelMorphWeights(pub(crate) Entity);
 
-pub use nara_render_data::ModelInstance3d;
+use nara_animation::ModelInstance3d;
 
 /// Cooked property animation handles for this model in their authored order.
 #[derive(Debug, Clone, Component)]
@@ -175,7 +175,7 @@ pub enum ModelSceneError {
     #[error(transparent)]
     Load(#[from] AssetLoadError),
     #[error(transparent)]
-    Skin(#[from] crate::MeshSkinError),
+    Skin(#[from] nara_animation::MeshSkinError),
     #[error(transparent)]
     Mesh(#[from] nara_asset::model::MeshAssetError),
     #[error(transparent)]

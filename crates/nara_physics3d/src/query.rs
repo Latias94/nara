@@ -124,8 +124,20 @@ impl PhysicsWorld3d {
         max_distance: f32,
         filter: PhysicsQueryFilter3d,
     ) -> Result<Option<RayHit3d>, PhysicsError3d> {
+        self.cast_ray_with_predicate(origin, direction, max_distance, filter, |_| true)
+    }
+
+    /// Finds the nearest solid hit among colliders accepted by an ECS entity predicate.
+    pub fn cast_ray_with_predicate(
+        &self,
+        origin: Vec3,
+        direction: Vec3,
+        max_distance: f32,
+        filter: PhysicsQueryFilter3d,
+        include: impl Fn(Entity) -> bool,
+    ) -> Result<Option<RayHit3d>, PhysicsError3d> {
         let ray = validate_ray(origin, direction, max_distance)?;
-        Ok(self.with_queries(filter, |query| {
+        Ok(self.with_queries_matching(filter, include, |query| {
             let (_, nearest) = query
                 .cast_ray_and_get_normal(&ray, max_distance.next_up(), true)
                 .filter(|(_, hit)| hit.time_of_impact <= max_distance)?;

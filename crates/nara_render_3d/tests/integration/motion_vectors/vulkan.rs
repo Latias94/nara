@@ -1,5 +1,6 @@
 use std::{cell::RefCell, rc::Rc, sync::Arc, time::Duration};
 
+use nara_animation::MeshSkin3d;
 use nara_app::{App, FixedTime};
 use nara_asset::{
     AssetPlugin,
@@ -12,10 +13,10 @@ use nara_core::{Affine3A, Mat4, Quat, Vec2, Vec3, Vec4};
 use nara_ecs::{Entity, World};
 use nara_render_3d::{
     Camera3d, CameraLightingCut3d, Gpu3dPass, Material3d, Material3dOptions, MaterialLayoutTier,
-    Mesh3d, MeshSkin3d, MotionVectors3d, MsaaSamples, MultiMesh3d, MultiMesh3dInstance,
-    MultiMesh3dInstances, Projection3d, Render3dCorePlugin, Render3dShared, RenderFeature3d,
-    RenderFeature3dPrepare, RenderLayers, SkinnedMesh, StandardMaterial, TemporalJitter3d,
-    ViewJitter3d, ViewJitters3d, geometry, halton_2_3,
+    Mesh3d, MotionVectors3d, MsaaSamples, MultiMesh3d, MultiMesh3dInstance, MultiMesh3dInstances,
+    Projection3d, Render3dCorePlugin, Render3dShared, RenderFeature3d, RenderFeature3dPrepare,
+    RenderLayers, SkinnedMesh, StandardMaterial, TemporalJitter3d, ViewJitter3d, ViewJitters3d,
+    geometry, halton_2_3,
 };
 use nara_render_core::{
     Extent2d, ExtractedView, RenderFrameTarget, RenderImage2d, RenderImagePacket,

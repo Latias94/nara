@@ -61,7 +61,7 @@ struct DrawOrder {
 
 impl DrawOrder {
     fn cmp(self, other: Self, hierarchy: &HierarchyOrders) -> std::cmp::Ordering {
-        self.painter.cmp(&other.painter).then_with(|| {
+        self.painter.compare(&other.painter).then_with(|| {
             self.entity
                 .map(|entity| hierarchy.order(entity))
                 .cmp(&other.entity.map(|entity| hierarchy.order(entity)))

@@ -13,7 +13,8 @@ use nara_render_core::{
     },
 };
 
-use crate::{CameraShading3d, MsaaSamples, ViewJitter3d, ViewTemporalContext, WorldWind3d};
+use crate::{CameraShading3d, MsaaSamples, ViewJitter3d, ViewTemporalContext};
+use nara_scene::WorldWind3d;
 
 use super::{
     DeviceData, DrawPass, ViewDraws, ViewRecord,

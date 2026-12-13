@@ -1,0 +1,837 @@
+use std::time::Duration;
+
+use nara_app::RuntimeInstance;
+use nara_asset::AssetPlugin;
+use nara_core::{Mat4, Vec3};
+use nara_ecs::Messages;
+use nara_input::{InputEdge, InputPlugin, InputWindowId};
+use nara_render_core::{
+    Color, ExtractedView, ExtractedViews, RenderFrameSourceGeneration, RenderTarget, ViewLoadOp,
+    ViewMapping3d, ViewportRect, WorldInputMapping2d, build_render_frame_packet_with_world_canvas,
+    runtime_integration::publish_presented_world_frame,
+};
+use nara_scene::spatial::{Spatial3dPlugin, Transform3d};
+use nara_window::WindowResolution;
+
+use super::mesh::tests::test_cuboid;
+use nara_render_data::Mesh3d;
+
+use super::*;
+
+struct Fixture {
+    app: App,
+    mesh: Entity,
+    camera: Entity,
+    view: RenderViewId,
+    presentation: RenderPresentationStamp,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        Self::with_projection(Mat4::IDENTITY)
+    }
+
+    fn with_projection(projection: Mat4) -> Self {
+        let runtime = RuntimeInstance::start(App::new()).unwrap();
+        let generation = runtime.generation();
+        runtime.finish().unwrap();
+        let mut app = App::new();
+        app.add_plugins((AssetPlugin, Spatial3dPlugin, InputPlugin, RayPick3dPlugin))
+            .unwrap();
+        #[cfg(feature = "physics-3d")]
+        app.add_plugin(nara_physics3d::Physics3dPlugin).unwrap();
+        app.add_systems(
+            First,
+            consume_screen_pointer_moves.in_set(InputSet::RouteUi),
+        )
+        .unwrap();
+        let world = app.world_mut().unwrap();
+        let window = Window {
+            resolution: WindowResolution::new(100, 100).with_scale_factor(2.0),
+            focused: true,
+            ..Default::default()
+        };
+        world.spawn(window.clone());
+        let mesh = world
+            .spawn((
+                Mesh3d::from_mesh(test_cuboid(Vec3::splat(0.5))),
+                Pickable3d::Triangles,
+                Transform3d::from_translation(Vec3::Z * 0.5),
+            ))
+            .id();
+        let camera = world.spawn(RayPick3d::default()).id();
+        let view = RenderViewId::try_acquire().unwrap();
+        let mut views = ExtractedViews::default();
+        views.push(ExtractedView {
+            id: view,
+            camera_entity: camera,
+            target: RenderTarget::PrimaryWindow,
+            viewport: ViewportRect::new(0, 0, 100, 100).unwrap(),
+            mapping: ViewMapping3d::new(projection).unwrap().into(),
+            order: 0,
+            load: ViewLoadOp::Clear(Color::BLACK),
+        });
+        let packet = build_render_frame_packet_with_world_canvas(
+            generation,
+            1,
+            Some(window.id),
+            [&window],
+            &views,
+            None,
+        )
+        .unwrap()
+        .unwrap();
+        publish_presented_world_frame(world, &packet, Some(WorldInputMapping2d::identity()));
+        app.step_fixed(Duration::from_millis(17)).unwrap();
+        Self {
+            app,
+            mesh,
+            camera,
+            view,
+            presentation: packet.presentation_stamp(),
+        }
+    }
+
+    fn present_depth_panel(&mut self) {
+        PresentedDepthPanels::publish(
+            self.app.world_mut().unwrap(),
+            WindowId::PRIMARY,
+            self.presentation,
+            [self.view],
+        );
+    }
+
+    fn hits(&self) -> &WorldPointerHits3d {
+        self.app.world().resource::<WorldPointerHits3d>()
+    }
+
+    fn move_mesh_to_z(&mut self, depth: f32) {
+        let world = self.app.world_mut().unwrap();
+        world
+            .entity_mut(self.mesh)
+            .insert(Transform3d::from_translation(Vec3::Z * depth));
+        self.app.step_fixed(Duration::from_millis(17)).unwrap();
+    }
+
+    fn send(
+        &mut self,
+        exact: bool,
+        kinds: impl IntoIterator<Item = InputEdgeKind>,
+    ) -> Vec<PointerPickEvent3d> {
+        self.app
+            .world_mut()
+            .unwrap()
+            .resource_mut::<Messages<InputEdge>>()
+            .write_batch(
+                kinds
+                    .into_iter()
+                    .map(|kind| InputEdge::new(InputWindowId::PRIMARY, InputSeatId::PRIMARY, kind)),
+            );
+        if exact {
+            self.app.step_fixed(Duration::from_millis(17)).unwrap();
+        } else {
+            self.app
+                .update_with_delta(Duration::from_millis(17))
+                .unwrap();
+        }
+        self.app
+            .world_mut()
+            .unwrap()
+            .resource_mut::<Messages<PointerPickEvent3d>>()
+            .drain()
+            .collect()
+    }
+}
+
+const CENTER: Vec2 = Vec2::splat(25.0);
+const SCREEN: Vec2 = Vec2::splat(24.0);
+
+fn consume_screen_pointer_moves(mut input: ResMut<InputFrame>) {
+    if input.edges().first().is_some_and(|edge| {
+        matches!(edge.kind, InputEdgeKind::PointerMoved { position, .. } if position == SCREEN)
+    }) {
+        for index in 0..input.edges().len() {
+            input.consume(index);
+        }
+    }
+}
+
+fn pointer_move(position: Vec2) -> InputEdgeKind {
+    InputEdgeKind::PointerMoved {
+        pointer: InputPointerId::PRIMARY,
+        position,
+    }
+}
+
+fn button(phase: ButtonTransitionPhase, position: Vec2) -> InputEdgeKind {
+    InputEdgeKind::PointerButton {
+        pointer: InputPointerId::PRIMARY,
+        button: MouseButton::Left,
+        phase,
+        position: Some(position),
+    }
+}
+
+#[test]
+fn projected_mesh_click_and_captured_drag_have_ordered_world_hits() {
+    use ButtonTransitionPhase::{Pressed, Released};
+    let mut fixture = Fixture::new();
+    let events = fixture.send(
+        false,
+        [
+            pointer_move(CENTER),
+            button(Pressed, CENTER),
+            button(Released, CENTER),
+        ],
+    );
+    assert!(
+        matches!(
+            events.as_slice(),
+            [
+                PointerPickEvent3d::Over(_),
+                PointerPickEvent3d::Down { .. },
+                PointerPickEvent3d::Up { .. },
+                PointerPickEvent3d::Click { .. },
+            ]
+        ),
+        "{events:?}"
+    );
+    for event in &events {
+        let pick = event.pick();
+        assert_eq!(
+            (pick.view, pick.camera, pick.hit.entity),
+            (fixture.view, fixture.camera, fixture.mesh)
+        );
+        assert_eq!(pick.hit.point, Vec3::Z * 0.75);
+        assert_eq!(pick.hit.normal, Vec3::Z);
+        assert_eq!(pick.hit.distance, 0.25);
+    }
+
+    let outside = Vec2::new(46.0, 25.0);
+    let events = fixture.send(
+        true,
+        [
+            button(Pressed, CENTER),
+            pointer_move(outside),
+            button(Released, outside),
+        ],
+    );
+    assert!(
+        matches!(
+            events.as_slice(),
+            [
+                PointerPickEvent3d::Down { .. },
+                PointerPickEvent3d::Out(_),
+                PointerPickEvent3d::Drag { .. },
+                PointerPickEvent3d::Up { .. },
+            ]
+        ),
+        "{events:?}"
+    );
+    assert_eq!(events[2].pick().hit.entity, fixture.mesh);
+    assert_eq!(events[2].pick().logical_position, outside);
+}
+
+#[test]
+fn despawning_a_pressed_target_cancels_outside_drag_and_release() {
+    use ButtonTransitionPhase::{Pressed, Released};
+
+    let outside = Vec2::new(60.0, 25.0);
+    for despawn in [false, true] {
+        let mut fixture = Fixture::new();
+        let pressed = fixture.send(false, [button(Pressed, CENTER), pointer_move(outside)]);
+        assert!(matches!(
+            pressed.last(),
+            Some(PointerPickEvent3d::Drag { .. })
+        ));
+        if despawn {
+            assert!(fixture.app.world_mut().unwrap().despawn(fixture.mesh));
+        }
+        let released = fixture.send(true, [button(Released, outside)]);
+        if despawn {
+            assert!(released.is_empty(), "{released:?}");
+        } else {
+            assert!(
+                matches!(released.as_slice(), [PointerPickEvent3d::Up { pick, .. }]
+                if pick.hit.entity == fixture.mesh && pick.logical_position == outside)
+            );
+        }
+    }
+}
+
+#[test]
+fn capture_loss_and_focus_loss_cancel_the_active_route_once() {
+    use ButtonTransitionPhase::{Pressed, Released};
+    let outside = Vec2::new(60.0, 25.0);
+    for cancel in [
+        InputEdgeKind::PointerCaptureLost {
+            pointer: InputPointerId::PRIMARY,
+        },
+        InputEdgeKind::Window(InputWindowEvent::Focused(false)),
+    ] {
+        let mut fixture = Fixture::new();
+        let pressed = fixture.send(false, [button(Pressed, CENTER), pointer_move(outside)]);
+        assert!(matches!(
+            pressed.last(),
+            Some(PointerPickEvent3d::Drag { .. })
+        ));
+
+        let result = fixture.send(
+            true,
+            [cancel, pointer_move(outside), button(Released, outside)],
+        );
+        assert!(
+            matches!(result.as_slice(), [PointerPickEvent3d::Cancel { pick, button: MouseButton::Left }]
+            if pick.hit.entity == fixture.mesh && pick.logical_position == outside),
+            "{result:?}"
+        );
+    }
+}
+
+#[test]
+fn captured_drag_and_hover_exit_report_current_coordinates_after_a_fixed_rebase() {
+    use ButtonTransitionPhase::{Pressed, Released};
+    use nara_scene::{FloatingOrigin3d, WorldOriginOffset3d};
+
+    let base = 10_000.0;
+    let mut fixture = Fixture::with_projection(Mat4::from_translation(Vec3::NEG_X * base));
+    fixture
+        .app
+        .world_mut()
+        .unwrap()
+        .entity_mut(fixture.mesh)
+        .insert(Transform3d::from_xyz(base, 0.0, 0.5));
+    fixture.app.step_fixed(Duration::from_millis(17)).unwrap();
+    let pressed = fixture.send(false, [pointer_move(CENTER), button(Pressed, CENTER)]);
+    assert_eq!(pressed.len(), 2);
+    assert_eq!(pressed[1].pick().hit.point, Vec3::new(base, 0.0, 0.75));
+
+    fixture
+        .app
+        .world_mut()
+        .unwrap()
+        .spawn((FloatingOrigin3d, Transform3d::from_xyz(base, 0.0, 0.0)));
+    fixture.app.step_fixed(Duration::from_millis(17)).unwrap();
+    let origin = fixture.app.world().resource::<WorldOriginOffset3d>();
+    assert_eq!(origin.accumulated_offset, [f64::from(base), 0.0, 0.0]);
+
+    let outside = Vec2::new(46.0, 25.0);
+    let events = fixture.send(true, [pointer_move(outside), button(Released, outside)]);
+    assert!(
+        matches!(
+            events.as_slice(),
+            [
+                PointerPickEvent3d::Out(_),
+                PointerPickEvent3d::Drag { .. },
+                PointerPickEvent3d::Up { .. },
+            ]
+        ),
+        "{events:?}"
+    );
+    for event in events {
+        assert_eq!(event.pick().hit.entity, fixture.mesh);
+        assert_eq!(event.pick().hit.point, Vec3::Z * 0.75);
+        assert_eq!(event.pick().hit.distance, 0.25);
+    }
+}
+
+#[test]
+fn submitted_mesh_uses_the_frozen_ray_but_reports_the_current_world_basis() {
+    use nara_asset::model::AlphaMode;
+    use nara_core::Affine3A;
+    use nara_ecs::bevy_ecs::system::RunSystemOnce;
+    use nara_render_core::{PresentedMeshDraw, PresentedMeshes3d, TargetMeshes};
+    use nara_scene::{FloatingOrigin3d, WorldOriginOffset3d};
+
+    let base = 10_000.0;
+    let mut fixture = Fixture::new();
+    let world = fixture.app.world_mut().unwrap();
+    let world_origin_offset = [3.0e9, 0.0, 0.0];
+    world
+        .resource_mut::<WorldOriginOffset3d>()
+        .accumulated_offset = world_origin_offset;
+    let target = RenderTarget::Window(WindowId::PRIMARY);
+    let presentation = RenderPresentationStamp {
+        submission_id: Some(1.try_into().unwrap()),
+        ..fixture.presentation
+    };
+    let mesh = PresentedMeshDraw::new(
+        fixture.mesh,
+        test_cuboid(Vec3::splat(0.5)),
+        Affine3A::from_translation(Vec3::new(base, 0.0, 0.5)),
+        RenderLayers::DEFAULT,
+        AlphaMode::Opaque,
+        false,
+        0.0,
+    );
+    world.resource::<PresentedMeshes3d>().publish(
+        target,
+        TargetMeshes::new(
+            presentation,
+            world_origin_offset,
+            HashMap::from([(fixture.view, vec![mesh])]),
+            || true,
+        ),
+    );
+    world.spawn((FloatingOrigin3d, Transform3d::from_xyz(base, 0.0, 0.0)));
+    fixture.app.step_fixed(Duration::from_millis(17)).unwrap();
+
+    let ray = PresentedRay3d {
+        window: WindowId::PRIMARY,
+        frame_index: presentation.frame_index,
+        presentation,
+        target,
+        camera: fixture.camera,
+        view: fixture.view,
+        ray: Ray3d::new(Vec3::new(base, 0.0, 1.0), Vec3::NEG_Z).unwrap(),
+        raster_position: CENTER,
+        far_distance: Some(1.0),
+    };
+    let (hit, occluder) = fixture
+        .app
+        .world_mut()
+        .unwrap()
+        .run_system_once(move |query: RayPickQuery3d| {
+            (
+                query.cast_presented(ray, RayPick3d::default(), RenderLayers::DEFAULT),
+                query.occluder_distance(ray, RenderLayers::DEFAULT),
+            )
+        })
+        .unwrap();
+    let hit = hit.unwrap();
+    assert_eq!(hit.entity, fixture.mesh);
+    assert_eq!(hit.point, Vec3::Z * 0.75);
+    assert_eq!(hit.distance, 0.25);
+    assert_eq!(occluder, Some(0.25));
+}
+
+#[test]
+fn consumed_edges_and_retired_geometry_do_not_pick_the_scene() {
+    use ButtonTransitionPhase::{Pressed, Released};
+    let mut fixture = Fixture::new();
+    let events = fixture.send(
+        false,
+        [
+            pointer_move(SCREEN),
+            button(Pressed, SCREEN),
+            button(Released, SCREEN),
+        ],
+    );
+    assert!(events.is_empty());
+    let events = fixture.send(
+        false,
+        [
+            InputEdgeKind::Window(InputWindowEvent::Resized {
+                logical_size: Vec2::splat(50.0),
+            }),
+            button(Pressed, CENTER),
+            button(Released, CENTER),
+        ],
+    );
+    assert!(events.is_empty());
+    assert!(
+        fixture
+            .send(true, [button(Pressed, CENTER), button(Released, CENTER)])
+            .is_empty()
+    );
+}
+
+#[test]
+fn unmarked_wall_occludes_button_edges_without_a_pick_camera_and_after_camera_despawn() {
+    use ButtonTransitionPhase::{Pressed, Released};
+    let mut fixture = Fixture::new();
+    let world = fixture.app.world_mut().unwrap();
+    world.entity_mut(fixture.mesh).remove::<Pickable3d>();
+    world.entity_mut(fixture.camera).remove::<RayPick3d>();
+    fixture.present_depth_panel();
+
+    for exact in [false, true] {
+        if exact {
+            fixture
+                .app
+                .world_mut()
+                .unwrap()
+                .entity_mut(fixture.camera)
+                .despawn();
+        }
+        let events = fixture.send(exact, [button(Pressed, CENTER), button(Released, CENTER)]);
+        assert!(events.is_empty());
+        for index in 0..2 {
+            let (ray, scene_hit) = fixture.hits().get(index).unwrap();
+            assert_eq!((ray.camera, ray.view), (fixture.camera, fixture.view));
+            assert_eq!(scene_hit, None);
+            assert_eq!(fixture.hits().occluder_distance(index), Some(0.25));
+        }
+    }
+}
+
+#[test]
+fn short_gameplay_range_and_presented_far_clip_bound_their_own_queries() {
+    use ButtonTransitionPhase::{Pressed, Released};
+    let mut fixture = Fixture::new();
+    let world = fixture.app.world_mut().unwrap();
+    world
+        .get_mut::<RayPick3d>(fixture.camera)
+        .unwrap()
+        .max_distance = 0.125;
+    fixture.present_depth_panel();
+    // The orthographic ray runs from z=1 to z=0 and the box extends 0.25 toward the camera.
+    for (center_z, expected) in [(0.5, Some(0.25)), (-0.25, Some(1.0)), (-0.5, None)] {
+        fixture.move_mesh_to_z(center_z);
+        let events = fixture.send(true, [button(Pressed, CENTER), button(Released, CENTER)]);
+        assert!(events.is_empty());
+        for index in 0..2 {
+            let (ray, scene_hit) = fixture.hits().get(index).unwrap();
+            assert_eq!(ray.far_distance, Some(1.0));
+            assert_eq!(scene_hit, None);
+            assert_eq!(fixture.hits().occluder_distance(index), expected);
+        }
+    }
+}
+
+#[test]
+fn infinite_projection_occludes_beyond_the_default_gameplay_range() {
+    let projection =
+        nara_core::camera::rh::proj::directx::perspective_infinite_reverse(1.0, 1.0, 1.0);
+    let mut fixture = Fixture::with_projection(projection);
+    fixture.present_depth_panel();
+    fixture.move_mesh_to_z(-4096.0);
+    assert!(fixture.send(false, [pointer_move(CENTER)]).is_empty());
+    let (ray, scene_hit) = fixture.hits().get(0).unwrap();
+    assert_eq!(ray.far_distance, None);
+    assert_eq!(scene_hit, None);
+    assert_eq!(fixture.hits().occluder_distance(0), Some(4094.75));
+}
+
+#[test]
+fn panel_registrations_are_scoped_to_a_presented_window_frame_and_view() {
+    let mut fixture = Fixture::new();
+    let primary = WindowId::PRIMARY;
+    let other = WindowId::new(7);
+    let view = fixture.view;
+    let stamp = fixture.presentation;
+    let world = fixture.app.world_mut().unwrap();
+    PresentedDepthPanels::publish(world, other, stamp, [view]);
+    for (presentation, registered, expected) in [
+        (stamp, view.subview(2), None),
+        (
+            RenderPresentationStamp {
+                frame_index: 2,
+                ..stamp
+            },
+            view,
+            None,
+        ),
+        (
+            RenderPresentationStamp {
+                source_generation: RenderFrameSourceGeneration::try_acquire().unwrap(),
+                ..stamp
+            },
+            view,
+            None,
+        ),
+        (stamp, view, Some(0.25)),
+    ] {
+        PresentedDepthPanels::publish(
+            fixture.app.world_mut().unwrap(),
+            primary,
+            presentation,
+            [registered],
+        );
+        fixture.send(true, [pointer_move(CENTER)]);
+        assert_eq!(
+            fixture.hits().get(0).unwrap().1.unwrap().entity,
+            fixture.mesh
+        );
+        assert_eq!(fixture.hits().occluder_distance(0), expected);
+    }
+    let world = fixture.app.world_mut().unwrap();
+    PresentedDepthPanels::publish(world, primary, stamp, []);
+    assert!(
+        world
+            .resource::<PresentedDepthPanels>()
+            .contains(other, stamp, view)
+    );
+    PresentedDepthPanels::clear(world, other);
+    assert!(
+        !world
+            .resource::<PresentedDepthPanels>()
+            .contains(other, stamp, view)
+    );
+    fixture.send(true, [pointer_move(CENTER)]);
+    assert_eq!(fixture.hits().occluder_distance(0), None);
+}
+
+#[cfg(feature = "physics-3d")]
+#[test]
+fn panel_depth_uses_the_nearest_mesh_or_solid_and_gameplay_can_pick_a_sensor() {
+    use nara_physics3d::{Collider3d, Sensor3d};
+
+    let mut fixture = Fixture::new();
+    fixture.present_depth_panel();
+    let world = fixture.app.world_mut().unwrap();
+    let sensor = world
+        .spawn((
+            Collider3d::Cuboid {
+                half_extents: Vec3::splat(0.03125),
+            },
+            Transform3d::from_translation(Vec3::Z * 0.9375),
+            Sensor3d,
+        ))
+        .id();
+    world.spawn((
+        Collider3d::Cuboid {
+            half_extents: Vec3::splat(0.125),
+        },
+        Transform3d::from_translation(Vec3::Z * 0.5),
+    ));
+    world.entity_mut(fixture.camera).insert(RayPick3d {
+        max_distance: 0.125,
+        meshes: false,
+        physics: Some(PhysicsQueryFilter3d {
+            include_sensors: true,
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+    fixture.app.step_fixed(Duration::from_millis(17)).unwrap();
+    fixture.send(false, [pointer_move(CENTER)]);
+    let hit = fixture.hits().get(0).unwrap().1.unwrap();
+    assert_eq!((hit.entity, hit.distance), (sensor, 0.03125));
+    assert_eq!(fixture.hits().occluder_distance(0), Some(0.25));
+
+    let world = fixture.app.world_mut().unwrap();
+    world.entity_mut(fixture.mesh).despawn();
+    world.get_mut::<RayPick3d>(fixture.camera).unwrap().physics = None;
+    fixture.send(true, [pointer_move(CENTER)]);
+    assert_eq!(fixture.hits().get(0).unwrap().1, None);
+    assert_eq!(fixture.hits().occluder_distance(0), Some(0.375));
+}
+
+#[cfg(feature = "physics-3d")]
+#[test]
+fn old_presentation_queries_rebased_colliders_and_authored_meshes_without_hitting_a_decoy() {
+    use nara_physics3d::Collider3d;
+    use nara_scene::{FloatingOrigin3d, WorldOriginOffset3d};
+
+    let base = 10_000.0;
+    let mut fixture = Fixture::with_projection(Mat4::from_translation(Vec3::NEG_X * base));
+    fixture.present_depth_panel();
+    let world = fixture.app.world_mut().unwrap();
+    world
+        .entity_mut(fixture.mesh)
+        .insert(Transform3d::from_xyz(base, 0.0, 0.5));
+    let shape = Collider3d::Cuboid {
+        half_extents: Vec3::splat(0.03125),
+    };
+    let collider = world
+        .spawn((shape.clone(), Transform3d::from_xyz(base, 0.0, 0.875)))
+        .id();
+    world.spawn((shape, Transform3d::from_xyz(2.0 * base, 0.0, 0.9375)));
+    fixture.app.step_fixed(Duration::from_millis(17)).unwrap();
+    fixture.send(false, [pointer_move(CENTER)]);
+    assert_eq!(fixture.hits().get(0).unwrap().1.unwrap().entity, collider);
+
+    fixture
+        .app
+        .world_mut()
+        .unwrap()
+        .spawn((FloatingOrigin3d, Transform3d::from_xyz(base, 0.0, 0.0)));
+    fixture.app.step_fixed(Duration::from_millis(17)).unwrap();
+    let origin = fixture.app.world().resource::<WorldOriginOffset3d>();
+    assert_eq!(origin.accumulated_offset, [f64::from(base), 0.0, 0.0]);
+
+    fixture.send(false, [pointer_move(CENTER)]);
+    let (ray, hit) = fixture.hits().get(0).unwrap();
+    let hit = hit.unwrap();
+    assert_eq!(ray.presentation, fixture.presentation);
+    assert_eq!(ray.ray.origin(), Vec3::new(base, 0.0, 1.0));
+    assert_eq!(hit.entity, collider);
+    assert_eq!(hit.point, Vec3::Z * 0.90625);
+    assert_eq!(fixture.hits().occluder_distance(0), Some(0.09375));
+
+    fixture.app.world_mut().unwrap().despawn(collider);
+    fixture.app.step_fixed(Duration::from_millis(17)).unwrap();
+    fixture.send(false, [pointer_move(CENTER)]);
+    let hit = fixture.hits().get(0).unwrap().1.unwrap();
+    assert_eq!(hit.entity, fixture.mesh);
+    assert_eq!(hit.point, Vec3::Z * 0.75);
+    assert_eq!(fixture.hits().occluder_distance(0), Some(0.25));
+}
+
+#[cfg(feature = "physics-3d")]
+#[test]
+fn panel_clicks_use_the_nearest_visible_solid_on_the_camera_layers() {
+    use ButtonTransitionPhase::{Pressed, Released};
+    use nara_physics3d::Collider3d;
+    use nara_scene::spatial::Visibility;
+
+    let mut fixture = Fixture::new();
+    fixture.present_depth_panel();
+    let camera_layers = RenderLayers::layer(3);
+    let shape = Collider3d::Cuboid {
+        half_extents: Vec3::splat(0.03125),
+    };
+    let world = fixture.app.world_mut().unwrap();
+    world.despawn(fixture.mesh);
+    world
+        .entity_mut(fixture.camera)
+        .remove::<RayPick3d>()
+        .insert(camera_layers);
+    world.spawn((
+        shape.clone(),
+        Transform3d::from_translation(Vec3::Z * 0.875),
+    ));
+    world.spawn((
+        shape.clone(),
+        Transform3d::from_translation(Vec3::Z * 0.75),
+        camera_layers,
+        Visibility::Hidden,
+    ));
+    fixture.app.step_fixed(Duration::from_millis(17)).unwrap();
+
+    let click = || [button(Pressed, CENTER), button(Released, CENTER)];
+    fixture.send(false, click());
+    for index in 0..2 {
+        assert_eq!(fixture.hits().get(index).unwrap().0.view, fixture.view);
+        assert_eq!(fixture.hits().occluder_distance(index), None);
+    }
+
+    // This solid is in front of the panel at z=0.25, behind both rejected colliders.
+    fixture.app.world_mut().unwrap().spawn((
+        shape,
+        Transform3d::from_translation(Vec3::Z * 0.5),
+        camera_layers,
+    ));
+    fixture.app.step_fixed(Duration::from_millis(17)).unwrap();
+    fixture.send(true, click());
+    for index in 0..2 {
+        assert_eq!(fixture.hits().occluder_distance(index), Some(0.46875));
+    }
+}
+
+#[cfg(feature = "physics-3d")]
+#[test]
+fn collider_pick_skips_hidden_hierarchy_and_other_layers_before_choosing_the_nearest_hit() {
+    use nara_physics3d::Collider3d;
+    use nara_scene::spatial::{ChildOf, Visibility};
+
+    let mut fixture = Fixture::new();
+    let layers = RenderLayers::layer(3);
+    let world = fixture.app.world_mut().unwrap();
+    world.despawn(fixture.mesh);
+    world.entity_mut(fixture.camera).insert(layers);
+    let parent = world
+        .spawn((Transform3d::IDENTITY, Visibility::Hidden))
+        .id();
+    let shape = Collider3d::Cuboid {
+        half_extents: Vec3::splat(0.03125),
+    };
+    world.spawn((shape.clone(), Transform3d::from_xyz(0.0, 0.0, 0.125)));
+    world.spawn((
+        shape.clone(),
+        Transform3d::from_xyz(0.0, 0.0, 0.25),
+        layers,
+        ChildOf(parent),
+    ));
+    let visible = world
+        .spawn((shape, Transform3d::from_xyz(0.0, 0.0, 0.5), layers))
+        .id();
+    fixture.app.step_fixed(Duration::from_millis(17)).unwrap();
+
+    let events = fixture.send(true, [button(ButtonTransitionPhase::Pressed, CENTER)]);
+    assert!(
+        matches!(events.last(), Some(PointerPickEvent3d::Down { pick, .. }) if pick.hit.entity == visible)
+    );
+}
+
+#[test]
+fn picking_and_panel_occlusion_respect_camera_render_layers() {
+    use nara_render_data::RenderLayers;
+
+    let mut fixture = Fixture::new();
+    fixture.present_depth_panel();
+
+    // Put mesh on layer 1 while camera views default layer 0: must neither pick nor occlude.
+    fixture
+        .app
+        .world_mut()
+        .unwrap()
+        .entity_mut(fixture.mesh)
+        .insert(RenderLayers::layer(1));
+    fixture.send(true, [pointer_move(CENTER)]);
+    assert_eq!(fixture.hits().get(0).unwrap().1, None);
+    assert_eq!(fixture.hits().occluder_distance(0), None);
+
+    fixture
+        .app
+        .world_mut()
+        .unwrap()
+        .entity_mut(fixture.mesh)
+        .insert(RenderLayers::layer(0));
+    fixture.send(true, [pointer_move(CENTER)]);
+    assert_eq!(
+        fixture.hits().get(0).unwrap().1.unwrap().entity,
+        fixture.mesh
+    );
+    assert_eq!(fixture.hits().occluder_distance(0), Some(0.25));
+}
+
+#[test]
+fn presented_picking_never_falls_back_to_the_authored_mesh_of_a_culled_lod() {
+    let mut fixture = Fixture::new();
+    fixture.present_depth_panel();
+    fixture.send(true, [pointer_move(CENTER)]);
+    assert_eq!(
+        fixture.hits().get(0).unwrap().1.unwrap().entity,
+        fixture.mesh
+    );
+    let world = fixture.app.world_mut().unwrap();
+    world
+        .entity_mut(fixture.mesh)
+        .insert(nara_render_data::LodGroup3d {
+            levels: vec![nara_render_data::LodLevel3d {
+                max_distance: Some(0.1),
+                mesh: nara_asset::AssetProductRef::primary(
+                    "d88675b4-cfe8-43fa-86e6-b37035ea5541".parse().unwrap(),
+                )
+                .into(),
+                material: None,
+            }],
+            ..Default::default()
+        });
+    fixture.send(true, [pointer_move(CENTER)]);
+    assert_eq!(fixture.hits().get(0).unwrap().1, None);
+    assert_eq!(fixture.hits().occluder_distance(0), None);
+}
+
+#[test]
+fn multimesh_from_mesh_supports_ray_picking() {
+    use nara_core::Affine3A;
+    use nara_render_data::{MultiMesh3d, MultiMesh3dInstance, MultiMesh3dInstances};
+
+    let mut fixture = Fixture::new();
+    let world = fixture.app.world_mut().unwrap();
+    world.despawn(fixture.mesh);
+    let instances = MultiMesh3dInstances::new(vec![MultiMesh3dInstance {
+        transform: Affine3A::from_translation(Vec3::Z * 0.5),
+        ..Default::default()
+    }])
+    .unwrap();
+    let multi_entity = world
+        .spawn((
+            MultiMesh3d::from_mesh(test_cuboid(Vec3::splat(0.5)), instances),
+            Pickable3d::Triangles,
+            Transform3d::IDENTITY,
+        ))
+        .id();
+    fixture.app.step_fixed(Duration::from_millis(17)).unwrap();
+    fixture.send(true, [pointer_move(CENTER)]);
+    let hit = fixture
+        .hits()
+        .get(0)
+        .unwrap()
+        .1
+        .expect("MultiMesh3d::from_mesh entity should be ray-pickable");
+    assert_eq!(hit.entity, multi_entity);
+}

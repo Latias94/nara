@@ -6,7 +6,7 @@ use nara::{
         SkeletonJoint, VertexSkin,
     },
     core::{Affine3A, Vec4},
-    gameplay3d::RagdollBodies3d,
+    physics3d::ragdoll::RagdollBodies3d,
     prelude::*,
 };
 
@@ -838,7 +838,7 @@ pub(crate) fn spawn_dummy(world: &mut World, kit: &Kit) -> DemoResult<Dummy> {
 #[cfg(test)]
 mod tests {
     use nara::{
-        ecs::IntoScheduleConfigs, gameplay3d::Ragdoll3dPlugin, physics3d::Physics3dPlugin,
+        ecs::IntoScheduleConfigs, physics3d::Physics3dPlugin, physics3d::ragdoll::Ragdoll3dPlugin,
         scene::spatial::Spatial3dPlugin,
     };
 

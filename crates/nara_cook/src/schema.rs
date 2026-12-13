@@ -28,6 +28,10 @@ pub const SCHEMA_CACHE_PATH: &str = ".nara/schema_cache.json";
 pub fn builtin_subsystem_schemas() -> Result<Vec<ComponentSchema>, ComponentCodecError> {
     let mut schemas = nara_render_data::builtin_render_data_schemas()?;
     schemas.extend(nara_audio::builtin_audio_schemas()?);
+    #[cfg(any(feature = "schema-2d", feature = "schema-3d"))]
+    schemas.extend(nara_camera_rig::builtin_camera_rig_schemas()?);
+    #[cfg(feature = "schema-3d")]
+    schemas.extend(nara_animation::builtin_pose_schemas()?);
     #[cfg(feature = "schema-2d")]
     schemas.extend(nara_physics2d::builtin_physics2d_schemas()?);
     #[cfg(feature = "schema-3d")]

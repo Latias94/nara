@@ -487,7 +487,7 @@ fn capture_admits_live_effects_only_on_active_layers() {
 
 #[test]
 fn world_vfx_samples_the_post_ik_socket_hierarchy_in_the_same_frame() {
-    use nara_gameplay_3d::{BoneSocket, BoneSocketTarget, LookAtIk3d, PosePostProcessPlugin};
+    use nara_animation::{BoneSocket, BoneSocketTarget, LookAtIk3d, PosePostProcessPlugin};
     use nara_scene::spatial::{ChildOf, SpatialPlugin};
 
     let mut app = App::new();

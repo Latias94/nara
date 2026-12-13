@@ -41,8 +41,8 @@ mod audio_occlusion_tests {
     use nara::{
         DefaultPlugins,
         app::{AddPluginsError, App, FixedTime, PluginGroup, PluginGroupBuilder, PluginPlanError},
+        audio::{AUDIO_OCCLUSION_3D_PLUGIN_ID, AudioOcclusion3dPlugin},
         audio::{AudioOcclusion3d, AudioPlugin, SpatialAudio3d},
-        gameplay3d::{AUDIO_OCCLUSION_3D_PLUGIN_ID, AudioOcclusion3dPlugin},
         physics3d::Physics3dPlugin,
         scene::spatial::Spatial3dPlugin,
     };

@@ -2953,21 +2953,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "nara_animation"
-version = "0.1.0"
-dependencies = [
- "nara_app",
- "nara_asset",
- "nara_core",
- "nara_ecs",
- "nara_reflect",
- "nara_scene",
- "nara_scene_data",
- "thiserror 2.0.21",
- "uuid",
-]
-
-[[package]]
 name = "nara_app"
 version = "0.1.0"
 dependencies = [
@@ -3121,7 +3106,6 @@ name = "nara_render_data"
 version = "0.1.0"
 dependencies = [
  "bytemuck",
- "nara_animation",
  "nara_app",
  "nara_asset",
  "nara_core",

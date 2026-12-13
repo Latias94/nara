@@ -137,6 +137,58 @@ fn until<T>(app: &mut App, mut ready: impl FnMut(&App) -> Option<T>) -> T {
 }
 
 #[test]
+fn exact_steps_commit_main_and_partition_scenes_without_update_or_extract() {
+    use nara_app::{CoreStage, FixedTime};
+    use nara_asset::load_asset_sync;
+    use nara_scene::SceneAsset;
+
+    let main = id(7).parse().unwrap();
+    let chunk = id(8).parse().unwrap();
+    let run = || {
+        let mut app = partition_app([main, chunk]);
+        for stage in [CoreStage::Update, CoreStage::Extract] {
+            app.add_systems(stage, || {
+                panic!("exact steps must only poll services and run fixed schedules")
+            })
+            .unwrap();
+        }
+        let world = app.world_mut().unwrap();
+        for scene in [main, chunk] {
+            load_asset_sync::<SceneAsset>(world, scene).unwrap();
+        }
+        let main_instance = world.resource_mut::<SceneManager>().switch_scene(main);
+        world.insert_resource(WorldPartitionGrid {
+            cells: vec![WorldPartitionCell {
+                scene: chunk,
+                coord: [0; 3],
+                bounds: None,
+                priority: 0,
+            }],
+            ..Default::default()
+        });
+        world.spawn((StreamingSource3d::default(), Transform3d::IDENTITY));
+        app.step_fixed(FixedTime::DEFAULT_TIMESTEP).unwrap();
+        assert_eq!(
+            app.world().resource::<SceneManager>().main_instance(),
+            Some(main_instance)
+        );
+        for tick in 2..=6 {
+            app.step_fixed(FixedTime::DEFAULT_TIMESTEP).unwrap();
+            if let Some(instance) = chunk_instance(&app, chunk) {
+                let entities = app
+                    .world()
+                    .resource::<SceneManager>()
+                    .entities(instance)
+                    .unwrap();
+                return (tick, instance, entities.keys().copied().collect::<Vec<_>>());
+            }
+        }
+        panic!("the resident partition scene must activate during service polls");
+    };
+    assert_eq!(run(), run());
+}
+
+#[test]
 #[ignore = "Release idle-frame benchmark"]
 fn idle_partition_100k_cells_four_sources() {
     let scene_id = |index| {

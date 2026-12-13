@@ -882,7 +882,7 @@ mod wind_render_tests {
     use nara_ecs::World;
     use nara_render_3d::{
         AmbientLight, Camera3d, DirectionalLight, Gpu3dPass, Mesh3d, MsaaSamples, NotShadowCaster,
-        Projection3d, ShadowConfig3d, WorldWind3d,
+        Projection3d, ShadowConfig3d,
     };
     use nara_render_core::{
         Extent2d, ExtractedView, ExtractedViews, PostProcessMode, RenderFrameSourceGeneration,
@@ -890,6 +890,7 @@ mod wind_render_tests {
         build_image_render_frame_packet,
         gpu::{GpuContext, RenderInput, Renderer, readback_rgba8, write_rgba8_png},
     };
+    use nara_scene::WorldWind3d;
     use nara_scene::spatial::{GlobalTransform3d, Transform3d};
     use std::time::Duration;
 

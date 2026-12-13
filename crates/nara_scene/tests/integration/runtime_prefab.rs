@@ -284,6 +284,63 @@ fn nested_source(cooked: CookedPrefabOutput) -> RuntimeAssetSource {
 }
 
 #[test]
+fn prefab_instance_ids_replay_in_spawn_order_and_restore_from_a_checkpoint() {
+    use nara_scene::SceneEntityRef;
+
+    let spawn = |app: &mut App| {
+        let world = app.world_mut().unwrap();
+        let outcome =
+            instantiate_prefab_sync(world, asset(PREFAB), PrefabInstantiateOptions::default())
+                .unwrap();
+        let manager = world.resource::<SceneManager>();
+        assert_eq!(
+            manager.resolve_entity_ref(
+                world,
+                outcome.instance,
+                SceneEntityRef::Runtime(outcome.root)
+            ),
+            Some(outcome.root)
+        );
+        for (&uuid, &entity) in &outcome.entities {
+            assert_eq!(
+                manager.resolve_entity_ref(world, outcome.instance, SceneEntityRef::Local(uuid)),
+                Some(entity)
+            );
+        }
+        (
+            outcome.root_uuid,
+            outcome.entities.into_keys().collect::<Vec<_>>(),
+        )
+    };
+    let mut first = app(nested_source(cook_nested(&nested_prefabs())));
+    let mut replay = app(nested_source(cook_nested(&nested_prefabs())));
+    let first_ids = spawn(&mut first);
+    let checkpoint = first
+        .world()
+        .resource::<SceneManager>()
+        .prefab_instance_rng();
+    let second_ids = spawn(&mut first);
+    let third_ids = spawn(&mut first);
+    assert_ne!(first_ids, second_ids);
+    assert_ne!(second_ids, third_ids);
+    assert_eq!(
+        [first_ids, second_ids.clone(), third_ids.clone()],
+        [spawn(&mut replay), spawn(&mut replay), spawn(&mut replay)]
+    );
+
+    let mut restored = app(nested_source(cook_nested(&nested_prefabs())));
+    restored
+        .world_mut()
+        .unwrap()
+        .resource_mut::<SceneManager>()
+        .set_prefab_instance_rng(checkpoint);
+    assert_eq!(
+        [second_ids, third_ids],
+        [spawn(&mut restored), spawn(&mut restored)]
+    );
+}
+
+#[test]
 fn prefab_source_loader_shares_the_live_scene_schema_catalog() {
     let prefabs = nested_prefabs();
     let mut files = MemoryAssetSource::new();

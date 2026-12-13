@@ -940,7 +940,7 @@ fn budget_boundary_pixels_keep_visible_lights_and_shadow_blockers() {
 #[test]
 #[ignore = "requires a native WGPU adapter"]
 fn rtt_picking_is_revoked_by_the_device_loss_callback_before_cache_clear() {
-    use crate::sprite_render::presentation::PresentedSpritePicks2d;
+    use nara_render_core::PresentedSpritePicks2d;
     use nara_render_data::Pickable2d;
 
     let (mut app, image) = lighting_fixture(16, 16, Color::WHITE);

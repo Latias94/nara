@@ -1,10 +1,10 @@
 use nara_asset::{Assets, allocate_anonymous_handle};
 use nara_core::Vec2;
 use nara_ecs::World;
+use nara_picking::pick_mesh_2d;
 use nara_render_2d::{
     Pickable2d, RenderLayers,
     mesh2d::{Mesh2d, Mesh2dAsset},
-    pick_mesh_2d,
 };
 use nara_scene::spatial::{GlobalTransform2d, Transform2d};
 
@@ -44,7 +44,8 @@ fn picking_uses_transformed_triangles_instead_of_their_bounds() {
 #[test]
 fn default_picking_arbitrates_mesh_triangles_and_sprite_quads() {
     use nara_core::Color;
-    use nara_render_2d::{pick_2d, sprite::Sprite};
+    use nara_picking::pick_2d;
+    use nara_render_2d::sprite::Sprite;
 
     let handle = allocate_anonymous_handle().unwrap();
     let mut assets = Assets::default();

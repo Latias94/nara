@@ -114,7 +114,8 @@ pub(crate) fn install(app: &mut App) -> Result<(), PluginError> {
             (advance_particles, record_trails, gpu_particles::advance)
                 .after(SpatialSet::PostUpdate)
                 .after(WorldOriginRebaseSet)
-                .in_set(VfxSimulationSet),
+                .in_set(VfxSimulationSet)
+                .after(nara_animation::PosePostProcessSet::SyncSockets),
         )?;
     Ok(())
 }

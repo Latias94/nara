@@ -131,7 +131,7 @@ pub(crate) struct VfxQueries {
 #[derive(Default)]
 pub struct Gpu3dPass {
     frame: u64,
-    wind: crate::WorldWind3d,
+    wind: nara_scene::WorldWind3d,
     wind_authored: bool,
     wind_noise: Option<crate::wind::WindNoise>,
     extraction_started: bool,

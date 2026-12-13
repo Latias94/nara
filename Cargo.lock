@@ -2580,18 +2580,19 @@ dependencies = [
  "nara_app",
  "nara_asset",
  "nara_audio",
+ "nara_camera_rig",
  "nara_content",
  "nara_cook",
  "nara_core",
  "nara_ecs",
  "nara_editor_core",
- "nara_gameplay_3d",
  "nara_input",
  "nara_manifest",
  "nara_nav",
  "nara_pbr_shader",
  "nara_physics2d",
  "nara_physics3d",
+ "nara_picking",
  "nara_post_process_3d",
  "nara_reflect",
  "nara_render_2d",
@@ -2676,10 +2677,16 @@ dependencies = [
  "bevy_ecs",
  "cpal",
  "kira",
+ "nara_animation",
  "nara_app",
  "nara_asset",
+ "nara_camera_rig",
  "nara_core",
+ "nara_ecs",
+ "nara_input",
+ "nara_physics3d",
  "nara_reflect",
+ "nara_render_3d",
  "nara_scene",
  "ron",
  "send_wrapper",
@@ -2697,6 +2704,7 @@ name = "nara_bake_lighting"
 version = "0.1.0"
 dependencies = [
  "blake3",
+ "nara_animation",
  "nara_asset",
  "nara_cook",
  "nara_core",
@@ -2708,6 +2716,26 @@ dependencies = [
  "serde_json",
  "tempfile",
  "thiserror 2.0.21",
+]
+
+[[package]]
+name = "nara_camera_rig"
+version = "0.1.0"
+dependencies = [
+ "nara_animation",
+ "nara_app",
+ "nara_asset",
+ "nara_core",
+ "nara_ecs",
+ "nara_input",
+ "nara_physics3d",
+ "nara_reflect",
+ "nara_render_2d",
+ "nara_render_3d",
+ "nara_render_core",
+ "nara_render_data",
+ "nara_scene",
+ "nara_window",
 ]
 
 [[package]]
@@ -2763,6 +2791,7 @@ dependencies = [
  "nara_app",
  "nara_asset",
  "nara_audio",
+ "nara_camera_rig",
  "nara_content",
  "nara_core",
  "nara_ecs",
@@ -2885,27 +2914,6 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "windows-sys 0.101.0",
-]
-
-[[package]]
-name = "nara_gameplay_3d"
-version = "0.1.0"
-dependencies = [
- "nara_animation",
- "nara_app",
- "nara_asset",
- "nara_audio",
- "nara_core",
- "nara_ecs",
- "nara_input",
- "nara_physics3d",
- "nara_reflect",
- "nara_render_3d",
- "nara_render_core",
- "nara_render_data",
- "nara_scene",
- "nara_window",
- "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -3037,9 +3045,11 @@ name = "nara_physics3d"
 version = "0.1.0"
 dependencies = [
  "bevy_ecs",
+ "nara_animation",
  "nara_app",
  "nara_asset",
  "nara_core",
+ "nara_ecs",
  "nara_input",
  "nara_physics",
  "nara_reflect",
@@ -3047,6 +3057,24 @@ dependencies = [
  "nara_scene",
  "rapier3d",
  "thiserror 2.0.21",
+]
+
+[[package]]
+name = "nara_picking"
+version = "0.1.0"
+dependencies = [
+ "nara_app",
+ "nara_asset",
+ "nara_core",
+ "nara_ecs",
+ "nara_input",
+ "nara_physics2d",
+ "nara_physics3d",
+ "nara_render_2d",
+ "nara_render_core",
+ "nara_render_data",
+ "nara_scene",
+ "nara_window",
 ]
 
 [[package]]
@@ -3143,9 +3171,11 @@ dependencies = [
  "nara_animation",
  "nara_app",
  "nara_asset",
+ "nara_camera_rig",
  "nara_core",
  "nara_ecs",
  "nara_input",
+ "nara_picking",
  "nara_reflect",
  "nara_render_core",
  "nara_render_data",
@@ -3171,12 +3201,13 @@ dependencies = [
  "nara_animation",
  "nara_app",
  "nara_asset",
+ "nara_camera_rig",
  "nara_core",
  "nara_ecs",
- "nara_gameplay_3d",
  "nara_input",
  "nara_pbr_shader",
  "nara_physics3d",
+ "nara_picking",
  "nara_post_process_3d",
  "nara_render_core",
  "nara_render_data",
@@ -3223,7 +3254,6 @@ name = "nara_render_data"
 version = "0.1.0"
 dependencies = [
  "bytemuck",
- "nara_animation",
  "nara_app",
  "nara_asset",
  "nara_core",

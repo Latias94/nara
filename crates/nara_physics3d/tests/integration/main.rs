@@ -7,6 +7,10 @@ mod interpolation;
 mod modeling;
 mod physics_areas;
 mod queries;
+#[cfg(feature = "ragdoll")]
+mod ragdoll;
+#[cfg(feature = "ragdoll")]
+mod retarget;
 mod stateless_scene;
 mod vehicle;
 mod world_origin;

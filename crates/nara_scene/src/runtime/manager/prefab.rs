@@ -39,7 +39,7 @@ pub struct PrefabInstantiateOptions {
     pub transform_2d: Option<Transform2d>,
     /// Composed onto the existing root transform, or used directly if none is authored.
     pub transform_3d: Option<Transform3d>,
-    /// Defaults to a fresh random UUID. A supplied UUID cannot collide with a live entity.
+    /// Defaults to the next deterministic ID from [`SceneManager`]. A supplied ID skips the generator.
     pub instance_uuid: Option<EntityUuid>,
     pub parent_unload_policy: PrefabParentUnloadPolicy,
     pub unknown_components: UnknownComponentPolicy,
@@ -155,8 +155,7 @@ fn instantiate_prefab_asset(
     let prefab = CookedPrefab::parse(asset.bytes())?;
     let root_uuid = match options.instance_uuid {
         Some(id) => id,
-        None => EntityUuid::try_random()
-            .map_err(|error| SceneError::PrefabUuidGeneration(std::io::Error::other(error)))?,
+        None => world.resource_mut::<SceneManager>().next_prefab_uuid(),
     };
     let (mut prepared, prefab_targets) = prefab
         .prepare_with_policy(

@@ -1,6 +1,8 @@
 use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
 
-use nara_app::{App, CoreStage, Plugin, PluginCategory, PluginDeclaration, PluginError, PluginId};
+use nara_app::{
+    App, CoreStage, FixedTime, Plugin, PluginCategory, PluginDeclaration, PluginError, PluginId,
+};
 use nara_asset::{AssetServer, AssetStates};
 use nara_core::{AssetId, Mat3};
 use nara_ecs::{
@@ -10,11 +12,12 @@ use nara_ecs::{
 
 use crate::{
     SCENE_PLUGIN_ID, SceneInstanceId, SceneLoadProgress, SceneLoadState, SceneManager,
-    ScenePreloadId, WorldOriginRebaseSet,
+    ScenePreloadId, SceneUpdateSet, WorldOriginRebaseSet,
     runtime::SceneRetryStamp,
     spatial::{
         GlobalTransform3d, SPATIAL_3D_PLUGIN_ID, StreamingSource3d, StreamingVolume3d,
         StreamingVolumeShape3d, WorldOriginOffset3d, WorldPartitionGrid, WorldPartitionGridSource,
+        propagate_spatial_3d,
     },
 };
 
@@ -42,6 +45,13 @@ impl Plugin for WorldPartitionPlugin {
             .add_systems(
                 CoreStage::PostUpdate,
                 stream_chunks.after(WorldOriginRebaseSet),
+            )?
+            .add_systems(
+                CoreStage::TaskUpdate,
+                (propagate_spatial_3d, stream_chunks)
+                    .chain()
+                    .after(SceneUpdateSet)
+                    .run_if(|time: Res<FixedTime>| time.is_exact_frame()),
             )?;
         Ok(())
     }

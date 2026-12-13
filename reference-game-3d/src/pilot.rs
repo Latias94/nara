@@ -1,5 +1,7 @@
 use std::{collections::HashSet, time::Duration};
 
+use nara::animation::{MeshSkin3d, ModelInstance3d};
+
 use nara::{
     animation::{
         AnimationSet, PropertyAnimationClip, PropertyMarker, PropertyPlaybackMode,
@@ -22,9 +24,7 @@ use nara::{
         Entity, Query, Res, Resource, World, bevy_ecs::error::BevyError,
         bevy_ecs::message::MessageReader, schedule::IntoScheduleConfigs,
     },
-    render3d::{
-        MeshSkin3d, ModelAnimations, ModelInstance3d, ModelScene3d, StandardMaterial,
-    },
+    render3d::{ModelAnimations, ModelScene3d, StandardMaterial},
     scene::{
         Name,
         spatial::{ChildOf, Children, MorphWeights3d, Transform3d},

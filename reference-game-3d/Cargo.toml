@@ -43,7 +43,7 @@ editor-play = [
 bytemuck = "1"
 nara = { path = "..", default-features = false, features = [
     "3d",
-    "audio",
+    "audio-occlusion-3d",
     "desktop-winit",
     "nav-3d",
     "presentation-ui",

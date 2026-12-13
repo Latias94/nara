@@ -2272,13 +2272,14 @@ dependencies = [
  "nara_app",
  "nara_asset",
  "nara_audio",
+ "nara_camera_rig",
  "nara_content",
  "nara_core",
  "nara_ecs",
- "nara_gameplay_3d",
  "nara_input",
  "nara_physics2d",
  "nara_physics3d",
+ "nara_picking",
  "nara_reflect",
  "nara_render_2d",
  "nara_render_3d",
@@ -2368,6 +2369,7 @@ dependencies = [
  "nara_app",
  "nara_asset",
  "nara_core",
+ "nara_ecs",
  "nara_reflect",
  "nara_scene",
  "ron",
@@ -2379,6 +2381,22 @@ dependencies = [
  "thiserror 2.0.21",
  "wasm-bindgen",
  "web-sys",
+]
+
+[[package]]
+name = "nara_camera_rig"
+version = "0.1.0"
+dependencies = [
+ "nara_animation",
+ "nara_app",
+ "nara_core",
+ "nara_ecs",
+ "nara_input",
+ "nara_reflect",
+ "nara_render_2d",
+ "nara_render_core",
+ "nara_scene",
+ "nara_window",
 ]
 
 [[package]]
@@ -2407,6 +2425,7 @@ dependencies = [
  "nara_animation",
  "nara_asset",
  "nara_audio",
+ "nara_camera_rig",
  "nara_content",
  "nara_core",
  "nara_manifest",
@@ -2467,26 +2486,6 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 2.0.119",
-]
-
-[[package]]
-name = "nara_gameplay_3d"
-version = "0.1.0"
-dependencies = [
- "nara_animation",
- "nara_app",
- "nara_asset",
- "nara_audio",
- "nara_core",
- "nara_ecs",
- "nara_input",
- "nara_reflect",
- "nara_render_3d",
- "nara_render_core",
- "nara_render_data",
- "nara_scene",
- "nara_window",
- "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -2603,6 +2602,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "nara_picking"
+version = "0.1.0"
+dependencies = [
+ "nara_app",
+ "nara_asset",
+ "nara_core",
+ "nara_ecs",
+ "nara_input",
+ "nara_physics2d",
+ "nara_render_2d",
+ "nara_render_core",
+ "nara_render_data",
+ "nara_scene",
+ "nara_window",
+]
+
+[[package]]
 name = "nara_reflect"
 version = "0.1.0"
 dependencies = [
@@ -2641,7 +2657,6 @@ dependencies = [
  "nara_asset",
  "nara_core",
  "nara_ecs",
- "nara_input",
  "nara_render_core",
  "nara_render_data",
  "nara_scene",
@@ -2656,16 +2671,7 @@ dependencies = [
 name = "nara_render_3d"
 version = "0.1.0"
 dependencies = [
- "nara_app",
- "nara_asset",
- "nara_core",
- "nara_ecs",
  "nara_pbr_shader",
- "nara_render_core",
- "nara_render_data",
- "nara_scene",
- "nara_window",
- "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -2702,7 +2708,6 @@ name = "nara_render_data"
 version = "0.1.0"
 dependencies = [
  "bytemuck",
- "nara_animation",
  "nara_app",
  "nara_asset",
  "nara_core",

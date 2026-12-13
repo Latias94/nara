@@ -32,9 +32,9 @@ pub(crate) fn entity_transform(
 }
 
 #[derive(Clone, Copy)]
-pub(crate) struct ParallaxPlacement {
+pub struct ParallaxPlacement {
     pub(crate) authored: Vec2,
-    pub(crate) presented: Vec2,
+    pub presented: Vec2,
 }
 
 impl ParallaxPlacement {
@@ -50,7 +50,7 @@ struct Node {
     layer: Option<ParallaxLayer2d>,
 }
 
-pub(crate) fn world_placement(
+pub fn world_placement(
     world: &World,
     entity: Entity,
     mapping: ViewMapping2d,
@@ -152,7 +152,6 @@ fn placement(
     })
 }
 
-#[cfg(any(feature = "sprite-render", feature = "picking-input"))]
 mod ecs {
     use nara_ecs::{
         Has, Query, SystemParam, With, Without,
@@ -176,18 +175,18 @@ mod ecs {
     >;
 
     #[derive(SystemParam)]
-    pub(crate) struct ParallaxScene<'w, 's> {
+    pub struct ParallaxScene<'w, 's> {
         layers: Query<'w, 's, (), (With<ParallaxLayer2d>, Without<Camera2d>)>,
         nodes: Nodes<'w, 's>,
         entities: &'w Entities,
     }
 
     impl ParallaxScene<'_, '_> {
-        pub(crate) fn is_empty(&self) -> bool {
+        pub fn is_empty(&self) -> bool {
             self.layers.is_empty()
         }
 
-        pub(crate) fn placement(
+        pub fn placement(
             &self,
             entity: Entity,
             mapping: ViewMapping2d,
@@ -212,8 +211,7 @@ mod ecs {
     }
 }
 
-#[cfg(any(feature = "sprite-render", feature = "picking-input"))]
-pub(crate) use ecs::ParallaxScene;
+pub use ecs::ParallaxScene;
 
 #[cfg(test)]
 #[path = "../../tests/unit/camera/parallax/tests.rs"]

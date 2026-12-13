@@ -84,7 +84,7 @@ class CoreDependencyTests(unittest.TestCase):
         profiles = (
             (check_boundaries.check_headless_physics_2d, {"nara_physics2d"}),
             (check_boundaries.check_headless_3d_simulation,
-             {"nara_physics3d", "nara_gameplay_3d", "nara_world_3d"}),
+             {"nara_physics3d", "nara_animation", "nara_world_3d"}),
         )
         for check, required in profiles:
             for missing in sorted(required):
@@ -336,12 +336,12 @@ class Dev3dFeatureTests(unittest.TestCase):
         with Path("Cargo.toml").open("rb") as manifest:
             features = check_boundaries.tomllib.load(manifest)["features"]
         self.assertEqual(features["dev-2d"], [
-            "desktop-winit", "render-2d", "physics-2d", "nav-2d", "nav-bake-2d", "audio-device", "gamepad",
+            "desktop-winit", "2d", "nav-2d", "nav-bake-2d", "audio-device", "gamepad",
             "scene-cooked", "content", "replay", "presentation-ui", "asset-image-import", "shader-wesl",
             "gpu-timestamps", "debug-hud", "save",
         ])
         self.assertEqual(features["dev-3d"], [
-            "desktop-winit", "world-3d", "physics-3d", "nav-bake-3d", "audio-device", "gamepad",
+            "desktop-winit", "3d", "world-3d", "audio-occlusion-3d", "nav-bake-3d", "audio-device", "gamepad",
             "scene-cooked", "content", "replay", "presentation-ui", "asset-image-import", "shader-wesl",
             "gpu-timestamps", "debug-hud", "save",
         ])
@@ -388,20 +388,27 @@ class HeadlessPhysics2dGraphTests(unittest.TestCase):
 
 
 class PbrBoundaryTests(unittest.TestCase):
-    def test_headless_interaction_checks_requested_features_and_requires_renderer_runtime(self):
-        runtime = {"nara", "nara_input", "nara_gameplay_3d", "nara_render_3d"}
+    def test_headless_interaction_checks_both_dimensions(self):
+        runtime = {"nara", "nara_input", "nara_camera_rig", "nara_picking", "nara_render_2d", "nara_render_3d"}
         with patch.object(check_boundaries, "packages", return_value=runtime) as graph:
-            check_boundaries.check_headless_3d_interaction()
-        graph.assert_any_call(
-            "-p", "nara", "--no-default-features", "--features", "headless,gameplay-3d,runtime-input",
-            "--target", "all", edges="normal,build",
-        )
-        for package in ("wgpu", "winit", "nara_pbr_shader"):
-            with self.subTest(package=package), patch.object(
-                check_boundaries, "packages", return_value=runtime | {package},
-            ):
-                with self.assertRaisesRegex(SystemExit, rf"includes forbidden packages: {package}$"):
-                    check_boundaries.check_headless_3d_interaction()
+            check_boundaries.check_camera_and_picking_boundaries()
+        for dimension in ("2d", "3d"):
+            graph.assert_any_call(
+                "-p", "nara", "--no-default-features", "--features",
+                f"headless,camera-rig-{dimension},picking-{dimension}", "--target", "all",
+                edges="normal,build",
+            )
+        for crate in ("nara_camera_rig", "nara_picking"):
+            graph.assert_any_call("-p", crate, "--all-features", "--target", "all", edges="normal,build,dev")
+            for forbidden in ("wgpu", "winit", "nara_pbr_shader"):
+                def packages(*args, edges):
+                    return {forbidden} if args[1] == crate else runtime
+
+                with self.subTest(crate=crate, forbidden=forbidden), patch.object(
+                    check_boundaries, "packages", side_effect=packages,
+                ):
+                    with self.assertRaisesRegex(SystemExit, rf"includes forbidden packages: {forbidden}$"):
+                        check_boundaries.check_camera_and_picking_boundaries()
 
     def test_core_rejects_retired_3d_features_and_pbr_sources(self):
         with tempfile.TemporaryDirectory() as directory:
