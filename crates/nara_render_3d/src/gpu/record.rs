@@ -1,3 +1,4 @@
+use crate::{DecalTargets3d, EffectView3d};
 use nara_render_core::gpu::ViewStepId;
 use nara_render_core::{
     ExtractedView, ViewLoadOp,
@@ -10,9 +11,7 @@ use crate::{FeatureHook, MsaaSamples, ProjectedLightMask, ViewBlackboard, WindFi
 
 use super::{
     FeatureViewBase, FrameData, Gpu3dPass, GtaoPipelines, MsaaPipelines, ViewRecord, auto_exposure,
-    begin_depth_pass, begin_depth_pass_with_load, color_load,
-    decals::DecalTargets,
-    feature_csm_requested, motion,
+    begin_depth_pass, begin_depth_pass_with_load, color_load, feature_csm_requested, motion,
     raster::{self, DepthPhase},
     reflectance::SurfaceReplay,
     schedule::{self, texture},
@@ -61,7 +60,7 @@ impl Gpu3dPass {
         let lighting = self.scene.feature_lighting(view.id);
         let (fog_color, fog_params, fog_mode) =
             self.scene.view_fog(view.id, camera).metadata_fields();
-        let origin = camera.relative_origin(settings);
+        let origin = camera.relative_origin(settings.and_then(|settings| settings.camera_position));
         let projection = jitter.raster_clip(camera.post_projection(settings));
         let current = jitter.raster_clip(camera.relative_clip(origin));
         let delta = (origin.as_dvec3() - temporal.prev_origin.as_dvec3()).as_vec3();
@@ -207,8 +206,7 @@ impl Gpu3dPass {
         let batches = self.draws.view(view.id)?;
         let settings = self.scene.target.views.get(&view.id);
         let samples = settings.map_or(MsaaSamples::Off, |view| view.samples);
-        let transparent =
-            !batches.transparent().is_empty() || self.vfx_scene.has_layers(batches.layers);
+        let transparent = self.has_transparency(batches);
         let csm_consumer =
             self.csm_views.contains(&view.id) || feature_csm_requested(self.feature_stages(), view);
         let active_cascades = batches.cascades_for(
@@ -221,6 +219,11 @@ impl Gpu3dPass {
             .get(&view.id)
             .ok_or(WgpuRenderError::InvalidTarget("missing 3D view plan"))?;
         let [opaque, before, composite, after] = shared_plan.stages;
+        let decals = batches.has_decal_receivers(opaque.active)
+            && self
+                .effects
+                .as_ref()
+                .is_some_and(|effects| effects.has_decals(batches.layers, &batches.frustum));
         let before_transparent = before.active || composite.active;
         let after_transparent = after.active;
         let feature_depth = opaque.depth_prepass
@@ -271,12 +274,17 @@ impl Gpu3dPass {
                 .then(|| pass.write(texture::RESOLVE_COLOR))
                 .transpose()?
                 .map(|output| output.target);
-            return self.decals.record(
+            let effects = self.effects.as_mut().expect("planned decal effects");
+            return effects.record_decals(
                 context,
-                &self.decal_scene,
-                (view, batches.layers, jitter),
-                self.scene.view_fog(view.id, batches.camera),
-                DecalTargets {
+                EffectView3d {
+                    view,
+                    layers: batches.layers,
+                    jitter,
+                    fog: self.scene.view_fog(view.id, batches.camera),
+                    frame: self.frame,
+                },
+                DecalTargets3d {
                     depth: pass.read(texture::DEPTH)?.target,
                     color: pass.write(texture::COLOR)?.target,
                     resolve,
@@ -287,7 +295,6 @@ impl Gpu3dPass {
                         .transpose()?
                         .map(|read| read.target),
                 },
-                self.frame,
             );
         }
         let background = settings.and_then(|view| view.background.as_ref());
@@ -321,9 +328,11 @@ impl Gpu3dPass {
             view,
             frame_context: &metadata,
             raster_relative_world_to_clip: jitter.raster_clip(
-                batches
-                    .camera
-                    .relative_clip(batches.camera.relative_origin(settings)),
+                batches.camera.relative_clip(
+                    batches
+                        .camera
+                        .relative_origin(settings.and_then(|settings| settings.camera_position)),
+                ),
             ),
             prev_raster_relative_world_to_clip: nara_core::Mat4::from_translation(
                 jitter.previous_ndc.extend(0.0),
@@ -425,7 +434,6 @@ impl Gpu3dPass {
                 &mut shared_plan.metadata,
             );
         }
-        let decals = schedule::has_decals(&self.decal_scene, batches, opaque.active);
         let gpu = self.gpu.as_mut().expect("3D device data initialized");
 
         match step {
@@ -716,15 +724,25 @@ impl Gpu3dPass {
             }
             schedule::SCENE_COLOR_OPAQUE => gpu.record_scene_color_opaque(context, record, pass),
             schedule::TRANSPARENT => {
-                let vfx = self.vfx.prepare(
-                    context,
-                    &self.vfx_scene,
-                    (view, batches.layers, jitter),
-                    pass,
-                    self.scene.view_fog(view.id, batches.camera),
-                    self.frame,
-                )?;
-                gpu.record_transparent(context, record, pass, vfx)
+                let effects = if let Some(effects) = &mut self.effects
+                    && effects.has_transparency(batches.layers)
+                {
+                    effects.prepare_transparency(
+                        context,
+                        EffectView3d {
+                            view,
+                            layers: batches.layers,
+                            jitter,
+                            fog: self.scene.view_fog(view.id, batches.camera),
+                            frame: self.frame,
+                        },
+                        pass.write(texture::COLOR)?.target,
+                        pass.read(texture::DEPTH)?.target,
+                    )?
+                } else {
+                    None
+                };
+                gpu.record_transparent(context, record, pass, effects)
             }
             _ => Err(WgpuRenderError::InvalidTarget("unknown 3D graph step")),
         }

@@ -6,18 +6,12 @@ use nara::{
     asset::model::{AlphaMode, Material3dAsset, Material3dDescriptor},
     ecs::{IntoScheduleConfigs, Or, With, Without},
     prelude::*,
-    render_core::{Extent2d, RenderImage2d, RenderImagePacket, RenderTarget},
+    render_core::{RenderImage2d, RenderImagePacket, RenderTarget},
     render_wgpu::{
         BloomSettings, FxaaSettings, PostProcessStage, RenderPassRegistry, VignetteSettings,
         post_process::BloomMode,
     },
-    render3d::{
-        Gpu3dPass, geometry,
-        vfx::{
-            Decal3d, DecalCoverage3d, LifetimeCurve, ParticleEmitter3d, ParticleSettings3d,
-            ParticleShape3d, Trail3d, TrailSettings3d,
-        },
-    },
+    render3d::{Gpu3dPass, geometry},
     ui::{
         Ui, UiDocument, UiSurfaceMode, UiValue, WorldUiMount,
         binding::{UiBindable, UiBindingAppExt},

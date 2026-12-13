@@ -1,5 +1,6 @@
+import package::core::scattering::henyey_greenstein;
 import package::core::global_shader_params::GlobalShaderParams;
-import package::core::math::{PI, unit};
+import package::core::math::unit;
 import package::world3d::light_cookies::{world_cookie_view, world_directional_radiance};
 import package::world3d::lighting::{
     WorldView, sky_radiance, to_eye, world_ao, world_cloud_visibility, world_fog,
@@ -167,18 +168,12 @@ fn trample(blade: Blade, up: vec3f) -> vec4f {
         t, blade.tint, select(side, 0.0, t == 1.0), across);
 }
 
-fn henyey_greenstein(cos_theta: f32) -> f32 {
-    let g = 0.45;
-    let k = 1.0 + g * g - 2.0 * g * clamp(cos_theta, -1.0, 1.0);
-    return (1.0 - g * g) / (4.0 * PI * k * sqrt(k));
-}
-
 fn blade_light(base: vec3f, n: vec3f, facing: vec3f, terrain_normal: vec3f, v: vec3f, t: f32, light: vec3f) -> vec3f {
     let diffuse = max(dot(n, light), 0.0) * 0.46 + 0.13 * max(dot(terrain_normal, light), 0.0);
     let h = unit(light + v, n);
     let specular = pow(max(dot(n, h), 0.0), 24.0) * diffuse * 0.15;
     let backlight = max(-dot(facing, light), 0.0);
-    let scattering = henyey_greenstein(dot(-light, v)) * backlight * (0.17 + 0.83 * t);
+    let scattering = henyey_greenstein(dot(-light, v), 0.45) * backlight * (0.17 + 0.83 * t);
     return base * diffuse + specular + grass.colors[3].rgb * scattering;
 }
 

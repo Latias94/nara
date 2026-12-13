@@ -9,8 +9,17 @@ use std::{
 
 use super::{GpuMesh, GpuMeshIndexBuffer, GpuMeshUpload, RenderPassContext, WgpuRenderError};
 use bytemuck::{Pod, Zeroable};
-use nara_asset::model::{Indices, MeshAsset};
+use nara_asset::model::{Indices, MeshAsset, MeshTopology};
 use nara_core::{Vec2, Vec3, Vec4};
+
+/// Maps the topology of a packed mesh to its raster topology.
+pub fn primitive_topology(topology: MeshTopology) -> wgpu::PrimitiveTopology {
+    match topology {
+        MeshTopology::TriangleList => wgpu::PrimitiveTopology::TriangleList,
+        MeshTopology::LineList => wgpu::PrimitiveTopology::LineList,
+        MeshTopology::PointList => wgpu::PrimitiveTopology::PointList,
+    }
+}
 
 // The key keeps the immutable allocation alive, so its address cannot be recycled for a
 // different asset while the GPU cache owns it. Cloning and editing an asset gives it a new key.

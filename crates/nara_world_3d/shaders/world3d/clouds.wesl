@@ -1,5 +1,5 @@
+import package::core::scattering::henyey_greenstein;
 import package::pbr::fog_profile::{ViewFog, fog_path};
-import package::core::math::PI;
 import package::post::fullscreen::fullscreen_position;
 
 // The two volumes share depth sampling, camera-relative rays, and temporal reconstruction.
@@ -80,11 +80,6 @@ public fn volume_end(ray: VolumeRay, depth: f32, distance_cap: f32) -> f32 {
 public fn volume_jitter(view: VolumeView, pixel: vec2i) -> f32 {
     let phase = dot(vec2f(pixel) - view.viewport.xy, vec2f(0.06711056, 0.00583715));
     return fract(52.9829189 * fract(phase) + f32(view.temporal.x & 1023u) * 0.61803398875);
-}
-
-public fn henyey_greenstein(cos_theta: f32, g: f32) -> f32 {
-    let factor = max(1.0 + g * g - 2.0 * g * clamp(cos_theta, -1.0, 1.0), 0.001);
-    return (1.0 - g * g) / (4.0 * PI * factor * sqrt(factor));
 }
 
 // Logarithmic axial depths retain precision in half floats even at planetary distances.

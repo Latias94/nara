@@ -23,7 +23,7 @@ use nara_scene::spatial::{Transform3d, propagate_spatial_3d, register_spatial_3d
 use nara_render_3d::{
     Camera3d, CameraShading3d, Gpu3dPass, Mesh3d, MsaaSamples, Outline3d,
     Projection3d, Render3dShared, RenderFeature3d, RenderFeature3dPrepare, RenderFeature3dStage,
-    StandardMaterial, vfx::Billboard3d,
+    StandardMaterial,
 };
 
 use self::common::{ImageReadback, wait_for_submission};

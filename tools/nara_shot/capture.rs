@@ -58,10 +58,7 @@ use nara::{
         sprite_render::SpriteRenderPlugin,
         tilemap::TilemapSourceHydrationPlugin,
     },
-    render3d::{
-        GpuParticleEmitter3d, ModelScene3d, ModelSceneError, Render3dPlugin,
-        vfx::{ParticleEmitter3d, Trail3d},
-    },
+    render3d::{ModelScene3d, ModelSceneError, Render3dPlugin},
     scene::{
         SceneAsset, SceneError, SceneSpawnOptions, SceneSpawnOutcome,
         components::{ModelScene3dSource, ParticleEmitter3dSource, Trail3dSource},
@@ -70,6 +67,7 @@ use nara::{
         switch_scene_asset_sync_with_options,
     },
     ui::UiPlugin,
+    vfx3d::{GpuParticleEmitter3d, ParticleEmitter3d, Trail3d},
     world3d::World3dPlugin,
 };
 use nara_dev_protocol::visual_verification::{

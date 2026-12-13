@@ -6,7 +6,9 @@ import package::pbr::cookie_projection::cookie_modulation;
 import package::pbr::fog_profile::apply_fog_with;
 import package::pbr::fragment::toward_light_relative;
 import package::pbr::irradiance::{IRRADIANCE_TERMS, irradiance_basis};
-import package::pbr::reflections::{ProbeData, ReflectionProbeData, box_project};
+import package::pbr::reflection_probe::{
+    ProbeData, REFLECTION_PROBE_WORDS, box_project, decode_reflection_probe, reflection_probe_weight,
+};
 import package::pbr::shadows::point_shadow_face;
 import package::pbr::view_lighting::{
     DirectionalCascades, cloud_shadow_visibility, comparison_footprint_bias, directional_visibility,
@@ -567,22 +569,17 @@ fn water_reflection(ray: vec3f, roughness: f32, pixel: vec2f, relative: vec3f) -
     var remaining = 1.0;
     var radiance = vec3f(0.0);
     for (var i = first; i < end && remaining > 0.0; i += 1u) {
-        let base = cluster_words[i] * 5u;
-        let probe = ReflectionProbeData(
-            mat3x4f(bitcast<vec4f>(probes.words[base]),
-                bitcast<vec4f>(probes.words[base + 1u]), bitcast<vec4f>(probes.words[base + 2u])),
-            bitcast<vec4f>(probes.words[base + 3u]), probes.words[base + 4u],
+        let base = cluster_words[i] * REFLECTION_PROBE_WORDS;
+        let probe = decode_reflection_probe(
+            probes.words[base], probes.words[base + 1u], probes.words[base + 2u],
+            probes.words[base + 3u], probes.words[base + 4u],
         );
         let center = probe.center_blend.xyz - pbr_view.camera_world_origin.xyz;
         let origin_offset = relative - center;
         let local = (probe.world_to_box * origin_offset).xyz;
-        let edge = 1.0 - max(abs(local.x), max(abs(local.y), abs(local.z)));
-        if edge <= 0.0 {
+        let weight = reflection_probe_weight(local, probe.center_blend.w);
+        if weight == 0.0 {
             continue;
-        }
-        var weight = 1.0;
-        if probe.center_blend.w > 0.0 {
-            weight = smoothstep(0.0, probe.center_blend.w, edge);
         }
         let projected = box_project(probe, local, origin_offset, ray);
         let contribution = min(weight, remaining);

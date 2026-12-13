@@ -120,7 +120,7 @@ impl MotionInputs {
     ) -> Self {
         Self {
             camera,
-            origin: camera.relative_origin(settings),
+            origin: camera.relative_origin(settings.and_then(|settings| settings.camera_position)),
             jitter,
             temporal,
             wind,

@@ -2452,6 +2452,7 @@ dependencies = [
  "nara_save",
  "nara_scene",
  "nara_ui",
+ "nara_vfx_3d",
  "nara_window",
  "nara_world_3d",
 ]
@@ -3124,6 +3125,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "nara_vfx_3d"
+version = "0.1.0"
+dependencies = [
+ "bytemuck",
+ "nara_animation",
+ "nara_app",
+ "nara_asset",
+ "nara_core",
+ "nara_ecs",
+ "nara_pbr_shader",
+ "nara_render_3d",
+ "nara_render_core",
+ "nara_render_data",
+ "nara_scene",
+ "nara_shader_build",
+ "thiserror 2.0.21",
+ "wgpu",
+]
+
+[[package]]
 name = "nara_window"
 version = "0.1.0"
 dependencies = [
@@ -3148,14 +3169,20 @@ dependencies = [
 name = "nara_world_3d"
 version = "0.1.0"
 dependencies = [
+ "bytemuck",
  "nara_app",
  "nara_asset",
  "nara_core",
  "nara_ecs",
+ "nara_pbr_shader",
  "nara_physics3d",
+ "nara_render_3d",
+ "nara_render_core",
  "nara_render_data",
  "nara_scene",
+ "nara_shader_build",
  "thiserror 2.0.21",
+ "wgpu",
 ]
 
 [[package]]

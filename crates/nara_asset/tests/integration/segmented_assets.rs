@@ -1,4 +1,10 @@
-use std::{sync::atomic::Ordering, task::Poll};
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    task::Poll,
+};
 
 use nara_app::App;
 use nara_asset as asset_api;
@@ -6,7 +12,8 @@ use nara_asset::{
     AssetAppExt, AssetLoadContext, AssetLoadError, AssetLoader, AssetPlugin, AssetServer,
     AssetSourcePath, AssetStates, Assets, LoadState, NpakEntryKind, RuntimeAssetBackend,
     RuntimeAssetMode, RuntimeAssetSource, SegmentBudgetConfig, SegmentCancellation, SegmentError,
-    SegmentHttpResponse, SegmentMemory, SegmentedAssetBackend,
+    SegmentGet, SegmentHttpResponse, SegmentMemory, SegmentSink, SegmentTransport,
+    SegmentedAssetBackend,
     cooked::{
         AssetBuildManifest, AssetBuildManifestError, NpakCompression, NpakInput, SegmentId,
         encode_npak_with_paths,
@@ -486,4 +493,76 @@ fn wrong_typed_load_cannot_claim_an_uncached_slot() {
     feed(&manual, &later, SegmentHttpResponse::Full);
     assert_eq!(poll(request.as_mut()), Poll::Ready(Ok(())));
     assert!(load_asset_sync::<TestAsset<Raw>>(world, key(2).source_id()).is_ok());
+}
+
+#[test]
+fn transport_start_keeps_the_handle_while_the_first_chunk_is_copying() {
+    use std::sync::{Barrier, mpsc};
+
+    struct Transfer(Arc<AtomicBool>);
+
+    impl Drop for Transfer {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Release);
+        }
+    }
+
+    struct OverlappingStart {
+        sink: mpsc::Sender<SegmentSink>,
+        copying: Arc<Barrier>,
+        dropped: Arc<AtomicBool>,
+    }
+
+    impl SegmentTransport for OverlappingStart {
+        fn get(
+            &self,
+            _: SegmentGet,
+            sink: SegmentSink,
+        ) -> Result<Box<dyn Send + Sync>, SegmentError> {
+            self.sink.send(sink).unwrap();
+            self.copying.wait();
+            Ok(Box::new(Transfer(self.dropped.clone())))
+        }
+    }
+
+    let boot = pack(key(1), BOOT_BYTES);
+    let later = pack(key(2), LATER_BYTES);
+    let (sink, copy_sink) = mpsc::channel::<SegmentSink>();
+    let copying = Arc::new(Barrier::new(2));
+    let release = Barrier::new(2);
+    let dropped = Arc::new(AtomicBool::new(false));
+    let backend = SegmentedAssetBackend::new(
+        manifest(&boot, &later),
+        OverlappingStart {
+            sink,
+            copying: copying.clone(),
+            dropped: dropped.clone(),
+        },
+        SegmentBudgetConfig::default(),
+    );
+    let cancel = SegmentCancellation::default();
+    let mut request = std::pin::pin!(backend.request_segment(LATER, &cancel));
+    std::thread::scope(|scope| {
+        let copying = &copying;
+        let release = &release;
+        let worker = scope.spawn(move || {
+            let sink = copy_sink.recv().unwrap();
+            sink.response(SegmentHttpResponse::Full).unwrap();
+            sink.copy_chunk(later.len(), |output| {
+                copying.wait();
+                release.wait();
+                output.copy_from_slice(&later);
+            })
+            .unwrap();
+            sink.complete(Ok(()));
+        });
+        let pending = poll(request.as_mut());
+        let dropped_during_copy = dropped.load(Ordering::Acquire);
+        release.wait();
+        worker.join().unwrap();
+        assert!(pending.is_pending());
+        assert!(!dropped_during_copy);
+    });
+    assert_eq!(poll(request.as_mut()), Poll::Ready(Ok(())));
+    assert!(dropped.load(Ordering::Acquire));
 }

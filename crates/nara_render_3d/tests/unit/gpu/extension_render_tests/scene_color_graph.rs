@@ -51,7 +51,7 @@ impl RenderViewPass for SceneColorGraphProbe {
     ) -> Result<(), WgpuRenderError> {
         let batches = self.renderer.draws.view(view.id)?;
         let multisampled = self.renderer.scene.views[&view.id].samples == MsaaSamples::X4;
-        let decals = crate::gpu::schedule::has_decals(&self.renderer.decal_scene, batches, false);
+        let decals = self.renderer.has_decals(batches, false);
         if step == SCENE_COLOR_COPY
             || (multisampled && (step == DECALS || step == OPAQUE && !decals))
         {

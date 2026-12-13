@@ -147,7 +147,7 @@ impl From<FeatureTextureError> for WgpuRenderError {
 }
 
 bitflags::bitflags! {
-    /// Scene attachments and auxiliary draws requested by a feature.
+    /// Scene attachments, auxiliary draws, and execution options for a feature.
     #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
     pub struct FeatureFlags: u16 {
         const SCENE_COLOR = 1 << 0;
@@ -159,6 +159,8 @@ bitflags::bitflags! {
         const DEPTH_PREPASS = 1 << 6;
         const CAST_SHADOWS = 1 << 7;
         const EARLY_COMPUTE = 1 << 8;
+        /// Run after ordinary features in the same stage, in registration order.
+        const LATE_DRAW = 1 << 9;
     }
 }
 

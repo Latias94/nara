@@ -1,3 +1,4 @@
+use crate::SortedTransparency3d;
 use nara_render_core::{
     ViewLoadOp,
     gpu::{
@@ -23,7 +24,6 @@ use super::{
     scene::Background,
     schedule::{self, texture},
     set_viewport,
-    vfx::VfxDraws,
 };
 
 #[cfg(all(test, not(target_family = "wasm")))]
@@ -276,7 +276,7 @@ impl DeviceData {
         context: &mut RenderPassContext<'_>,
         record: ViewRecord<'_>,
         graph: ViewPassResources<'_>,
-        mut vfx: Option<VfxDraws<'_>>,
+        mut vfx: Option<&mut (dyn SortedTransparency3d + 'static)>,
     ) -> Result<(), WgpuRenderError> {
         let mut bindings = self
             .color_bindings
@@ -355,7 +355,7 @@ impl DeviceData {
                         &mut bindings,
                         ColorLayer::Transparent {
                             batches: before,
-                            vfx: vfx.as_mut(),
+                            vfx: vfx.as_deref_mut(),
                             until: sort_depth(&glass[0]).0,
                             scene_color: (snapshot, None),
                         },
@@ -403,7 +403,7 @@ impl DeviceData {
             &mut bindings,
             ColorLayer::Transparent {
                 batches,
-                vfx: vfx.as_mut(),
+                vfx: vfx.as_deref_mut(),
                 until: f32::NEG_INFINITY,
                 scene_color: (snapshot, None),
             },
@@ -423,7 +423,7 @@ impl DeviceData {
         record: ViewRecord<'_>,
         attachments: ColorAttachments<'_>,
         bindings: &mut ColorBindings,
-        mut layer: ColorLayer<'_, '_>,
+        mut layer: ColorLayer<'_>,
         mut features: Option<(
             FeatureSlice<'_>,
             RenderFeature3dView<'_>,
@@ -648,7 +648,7 @@ fn draw_features(
     Ok(())
 }
 
-enum ColorLayer<'a, 'vfx> {
+enum ColorLayer<'a> {
     Opaque {
         viewport_clear: Option<(&'a wgpu::RenderPipeline, &'a wgpu::BindGroup)>,
         sky: Option<(&'a wgpu::RenderPipeline, &'a wgpu::BindGroup)>,
@@ -656,7 +656,7 @@ enum ColorLayer<'a, 'vfx> {
     SceneColorOpaque(SceneColorViews<'a>),
     Transparent {
         batches: &'a [DrawBatch],
-        vfx: Option<&'a mut VfxDraws<'vfx>>,
+        vfx: Option<&'a mut (dyn SortedTransparency3d + 'static)>,
         until: f32,
         scene_color: SceneColorViews<'a>,
     },

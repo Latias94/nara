@@ -71,11 +71,11 @@ pub(super) mod texture {
         GraphResourceKey::new("nara.3d", "3d.feature_scratch");
 }
 
+pub(super) use attachments::needs_gtao;
 use attachments::{
     depth_descriptor, plan_attachment, plan_depth, plan_depth_resolve, plan_motion, plan_normals,
     plan_outline, plan_reflectance, plan_shading_normals,
 };
-pub(super) use attachments::{has_decals, needs_gtao};
 use features::with_feature_scratch;
 pub(super) use features::{SharedPlan, StageNeeds, feature_active, feature_stage};
 
@@ -160,9 +160,9 @@ pub(super) fn plan(
             .iter()
             .any(|stage| stage.depth_prepass),
     );
-    let needs_decals = has_decals(&renderer.decal_scene, batches, opaque.active);
-    let needs_vfx = renderer.vfx_scene.has_layers(batches.layers);
-    let transparent = !batches.transparent().is_empty() || needs_vfx;
+    let needs_decals = renderer.has_decals(batches, opaque.active);
+    let transparency_effects = renderer.has_transparency_effects(batches);
+    let transparent = !batches.transparent().is_empty() || transparency_effects;
     let after_opaque = opaque.active;
     let before_transparent = before.active || composite.active;
     let after_transparent = after.active;
@@ -210,7 +210,7 @@ pub(super) fn plan(
     renderer.plan_probe_capture(graph, view.id, PROBE_CAPTURE)?;
     if batches.is_empty()
         && background.is_none()
-        && !needs_vfx
+        && !transparency_effects
         && !after_opaque
         && !before_transparent
         && !after_transparent
@@ -330,7 +330,7 @@ pub(super) fn plan(
             || resolve_final
             || needs_gtao
             || needs_decals
-            || needs_vfx
+            || transparency_effects
             || feature_needs_opaque_depth
             || composite.active
             || publish_depth

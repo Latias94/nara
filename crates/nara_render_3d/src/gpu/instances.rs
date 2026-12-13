@@ -19,6 +19,7 @@ use nara_ecs::{
     },
 };
 use nara_render_core::RenderViewId;
+use nara_render_data::NotDecalReceiver;
 use nara_render_data::{MaterialInstanceData3d, MultiMesh3dInstance, RenderLayers};
 use nara_scene::{
     LiveEntityAddress, SceneManager, SceneMember,
@@ -31,7 +32,7 @@ use crate::{
     Lightmap3d, Lightmap3dSource, LightmapAtlas3d, LightmapUvRect, LightmapUvSet, LodGroup3d,
     Material3d, Material3dOptions, Mesh3d, ModelNode3d, ModelScene3d, NotShadowCaster,
     NotShadowReceiver, Outline3d, SkinnedMesh, StandardMaterial, material::LiveMaterialSnapshots,
-    model_scene::ModelMorphWeights, vfx::NotDecalReceiver,
+    model_scene::ModelMorphWeights,
 };
 
 use super::{

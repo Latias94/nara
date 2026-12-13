@@ -554,4 +554,5 @@ pub enum ImportCacheError<E> {
 }
 
 #[cfg(test)]
+#[path = "../../tests/unit/cache_codec.rs"]
 mod tests;

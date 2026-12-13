@@ -10,6 +10,7 @@ use super::ImageFormat;
 use super::{ImageAsset, ImageAssetCreateError, ImageColorSpace, ImageExtent, ImageFlags};
 
 #[cfg(test)]
+#[path = "../../tests/unit/mipmap.rs"]
 mod tests;
 
 impl ImageAsset {

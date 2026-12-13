@@ -723,4 +723,5 @@ fn finish(
     feature = "hot-reload",
     any(unix, windows)
 ))]
+#[path = "../tests/unit/runtime_reload.rs"]
 mod tests;

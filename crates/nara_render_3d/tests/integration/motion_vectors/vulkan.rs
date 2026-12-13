@@ -214,6 +214,8 @@ impl Fixture {
             Spatial3dPlugin,
             RenderPlugin::default(),
             Render3dCorePlugin,
+            nara_vfx_3d::Vfx3dSimulationPlugin,
+            nara_vfx_3d::Vfx3dRenderPlugin,
             nara_post_process_3d::PostProcess3dPlugin,
         ))
         .unwrap();
@@ -475,8 +477,9 @@ fn spawn_mesh(world: &mut World, mesh: Arc<MeshAsset>, position: Vec3) -> Entity
 #[ignore = "requires native Vulkan"]
 fn floating_origin_keeps_motion_taa_lit_color_and_live_gpu_particles() {
     use nara_core::Color;
-    use nara_render_3d::{AmbientLight, DirectionalLight, GpuParticleEmitter3d, TaaSettings};
+    use nara_render_3d::{AmbientLight, DirectionalLight, TaaSettings};
     use nara_scene::{FloatingOrigin3d, FloatingOriginSettings3d, WorldOriginOffset3d};
+    use nara_vfx_3d::GpuParticleEmitter3d;
 
     let base = Vec3::X * 10_000.0;
     let render = |rebase: bool| {

@@ -16,15 +16,14 @@ use nara_render_core::{
 };
 use nara_render_data::RenderLayers;
 
-use crate::{Render3dShared, RenderFeature3dStage, vfx::VfxScene};
+use crate::{Render3dShared, RenderFeature3dStage};
 
 use super::{
-    DecalScene, Gpu3dPass, GpuDriven, GpuDrivenConfig, InstanceBuffer, MaterialRequests, MeshPool,
-    ViewDraws,
+    Gpu3dPass, GpuDriven, GpuDrivenConfig, InstanceBuffer, MaterialRequests, MeshPool, ViewDraws,
     batch::CullAdmission,
     frame_images, motion, presentation,
     scene::{Background, CapturedScene},
-    schedule, vfx,
+    schedule,
 };
 
 #[derive(Default)]
@@ -42,8 +41,6 @@ struct CapturedTarget {
     outlines: bool,
     scene: CapturedScene,
     draws: ViewDraws,
-    vfx: VfxScene,
-    decals: DecalScene,
     material_requests: MaterialRequests,
     shared_plans: HashMap<RenderViewId, schedule::SharedPlan>,
     csm_views: Vec<RenderViewId>,
@@ -120,8 +117,6 @@ impl Gpu3dPass {
                 let capture = &mut self.target_captures.targets[index];
                 swap(&mut capture.scene, &mut self.scene.target);
                 swap(&mut capture.draws, &mut self.draws);
-                swap(&mut capture.vfx, &mut self.vfx_scene);
-                swap(&mut capture.decals, &mut self.decal_scene);
                 swap(
                     &mut capture.material_requests,
                     self.material_requests.get_mut(),
@@ -203,28 +198,29 @@ impl Gpu3dPass {
                 self.normal_views.push(view.id);
             }
         }
-        let layers = self
-            .scene
-            .views
-            .values()
-            .fold(RenderLayers::NONE, |layers, view| layers.union(view.layers));
-        self.vfx_scene
-            .capture_with_queries(world, layers, &mut self.vfx_queries);
         self.active_features_for_target = self.capture_features(frame, |view| {
             has_consumer(view.id, Render3dShared::CSM_LABEL)
         });
         self.scene.capture_probes(world, &self.draws);
-        let decal_frusta = frame.views().iter().filter_map(|view| {
-            let batches = self.draws.view(view.id).ok()?;
-            let after_opaque = self.features[RenderFeature3dStage::AfterOpaque as usize]
-                .iter()
-                .any(|feature| feature.is_active_for_view(view));
-            if !batches.has_decal_receivers(after_opaque) {
-                return None;
-            }
-            Some((batches.layers, batches.frustum))
-        });
-        self.decal_scene.capture(world, decal_frusta);
+        if let Some(effects) = &mut self.effects {
+            let layers = self
+                .scene
+                .views
+                .values()
+                .fold(RenderLayers::NONE, |layers, view| layers.union(view.layers));
+            let mut receivers = frame.views().iter().filter_map(|view| {
+                let batches = self.draws.view(view.id).ok()?;
+                let after_opaque = self.features[RenderFeature3dStage::AfterOpaque as usize]
+                    .iter()
+                    .any(|feature| feature.is_active_for_view(view));
+                batches
+                    .has_decal_receivers(after_opaque)
+                    .then_some((batches.layers, batches.frustum))
+            });
+            let target = frame.target().logical_id();
+            effects.extract(world, target, layers, &mut receivers);
+            effects.select_target(target);
+        }
     }
 
     fn capture_features(
@@ -312,8 +308,6 @@ impl RenderViewPass for Gpu3dPass {
             self.scene.reset(instances);
             self.draws = ViewDraws::default();
             self.target_captures = TargetCaptures::default();
-            self.vfx_scene = VfxScene::default();
-            self.decal_scene = DecalScene::default();
             self.upload_bytes = Vec::new();
             self.uploaded = None;
             if let Some(gpu) = &mut self.gpu {
@@ -340,17 +334,15 @@ impl RenderViewPass for Gpu3dPass {
             self.lod_views.capture(world, frames, false);
             self.scene.instances.begin_extraction();
         }
-        if !self.gpu_particles_installed {
-            self.register_feature(vfx::gpu_particles::GpuParticles::default());
-            self.gpu_particles_installed = true;
-        }
         for feature in self.features_mut() {
             feature.extract(world, frames);
         }
 
         self.mesh_presentation.abort_recording();
         self.uploaded = None;
-        self.vfx.begin_frame(self.frame);
+        if let Some(effects) = &mut self.effects {
+            effects.begin_frame(self.frame, frames);
+        }
         self.driven.begin_frame();
         if let Some(gpu) = &mut self.gpu {
             gpu.pipelines.begin_frame(self.frame);
@@ -375,6 +367,9 @@ impl RenderViewPass for Gpu3dPass {
         }
         self.uploaded = None;
         self.selected_for_target = false;
+        if let Some(effects) = &mut self.effects {
+            effects.select_target(target.logical_id());
+        }
         if let Some(gpu) = &mut self.gpu {
             gpu.probe_buffer.clear_target();
         }
@@ -402,7 +397,9 @@ impl RenderViewPass for Gpu3dPass {
         self.target_captures.clear();
         *self.material_requests.get_mut() = MaterialRequests::default();
         self.uploaded = None;
-        self.vfx.abort_frame();
+        if let Some(effects) = &mut self.effects {
+            effects.abort_frame();
+        }
         self.driven.abort_frame();
         if let Some(gpu) = &mut self.gpu {
             gpu.ibl.abort_frame();
@@ -508,8 +505,9 @@ impl RenderViewPass for Gpu3dPass {
         self.pipeline_cache = None;
         self.uploaded = None;
         self.driven = GpuDriven::default();
-        self.vfx.clear_caches();
-        self.decals.clear_caches();
+        if let Some(effects) = &mut self.effects {
+            effects.clear_caches();
+        }
         self.clear_feature_caches();
     }
 }

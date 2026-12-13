@@ -21,6 +21,7 @@ mod source;
 #[path = "../tests/unit/model_scene/tests.rs"]
 mod tests;
 
+#[cfg(test)]
 pub(crate) use assets::share;
 use assets::{AssetSnapshot, LoadMode};
 use prepare::PreparedModel;

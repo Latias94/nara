@@ -76,39 +76,6 @@ const SHADERS: &[BuiltinShader] = &[
         features: &motion_features(true),
         ..BuiltinShader::stock("MOTION_MESH_MSAA", "pbr::motion_mesh")
     },
-    BuiltinShader::stock("GPU_PARTICLES", "pbr::gpu_particles"),
-    BuiltinShader {
-        name: "PBR_VFX",
-        entry: "pbr::vfx",
-        hooks: &[],
-        hook_metadata: HookMetadata::None,
-        features: &[("VFX_MSAA", false)],
-        capabilities: BuiltinCapabilities::Default,
-    },
-    BuiltinShader {
-        name: "PBR_VFX_MSAA",
-        entry: "pbr::vfx",
-        hooks: &[],
-        hook_metadata: HookMetadata::None,
-        features: &[("VFX_MSAA", true)],
-        capabilities: BuiltinCapabilities::Default,
-    },
-    BuiltinShader {
-        name: "DECALS",
-        entry: "pbr::decals",
-        hooks: &[],
-        hook_metadata: HookMetadata::None,
-        features: &[("DECAL_MSAA", false)],
-        capabilities: BuiltinCapabilities::Default,
-    },
-    BuiltinShader {
-        name: "DECALS_MSAA",
-        entry: "pbr::decals",
-        hooks: &[],
-        hook_metadata: HookMetadata::None,
-        features: &[("DECAL_MSAA", true)],
-        capabilities: BuiltinCapabilities::Default,
-    },
 ];
 
 fn main() -> Result<(), Box<dyn Error>> {

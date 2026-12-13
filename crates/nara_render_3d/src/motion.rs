@@ -65,14 +65,14 @@ impl ViewJitter3d {
         }
     }
 
-    pub(crate) fn raster_clip(self, unjittered: Mat4) -> Mat4 {
+    pub fn raster_clip(self, unjittered: Mat4) -> Mat4 {
         if self.current_ndc == Vec2::ZERO {
             return unjittered;
         }
         Mat4::from_translation(self.current_ndc.extend(0.0)) * unjittered
     }
 
-    pub(crate) fn raster_clip_inverse(self, unjittered_inverse: Mat4) -> Mat4 {
+    pub fn raster_clip_inverse(self, unjittered_inverse: Mat4) -> Mat4 {
         if self.current_ndc == Vec2::ZERO {
             return unjittered_inverse;
         }

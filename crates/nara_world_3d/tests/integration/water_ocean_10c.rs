@@ -52,9 +52,9 @@ mod native {
     use nara_core::{Color, Quat};
     use nara_ecs::{ChildOf, Entity, World};
     use nara_render_3d::{
-        Camera3d, CameraCut3d, DirectionalLight, Fog3d, FogMode3d, Gpu3dPass,
-        GpuParticleSpawnShape3d, Mesh3d, MsaaSamples, Projection3d, Render3dCorePlugin,
-        RenderFeature3d, RenderFeature3dPrepare, StandardMaterial, geometry,
+        Camera3d, CameraCut3d, DirectionalLight, Fog3d, FogMode3d, Gpu3dPass, Mesh3d, MsaaSamples,
+        Projection3d, Render3dCorePlugin, RenderFeature3d, RenderFeature3dPrepare,
+        StandardMaterial, geometry,
     };
     use nara_render_core::{
         CapturedRenderTime, Extent2d, ExtractedView, ExtractedViews, PostProcessMode,
@@ -70,6 +70,7 @@ mod native {
         FloatingOrigin3d, FloatingOriginSettings3d, WorldOriginOffset3d,
         spatial::{GlobalTransform3d, Spatial3dPlugin, SpatialPlugin, Transform3d},
     };
+    use nara_vfx_3d::{GpuParticleSpawnShape3d, Vfx3dSimulationPlugin, install_vfx_3d};
     use nara_world_3d::{
         InteractorShape3d, WaterFeature3d, World3dPlugin, WorldInteractor3d, WorldInteractorState3d,
     };
@@ -334,6 +335,7 @@ mod native {
                 water: WaterFeature3d::default(),
                 capture: Arc::clone(&capture),
             });
+            install_vfx_3d(&mut pass);
             renderer
                 .passes_mut()
                 .register_view_pass(nara_render_core::ViewPipelineId::RENDER_3D, pass)
@@ -441,6 +443,7 @@ mod native {
             SpatialPlugin,
             Spatial3dPlugin,
             Render3dCorePlugin,
+            Vfx3dSimulationPlugin,
             World3dPlugin,
         ))
         .unwrap();

@@ -7,6 +7,7 @@ mod scene;
 mod schema_example;
 mod spatial;
 #[cfg(all(test, feature = "delivery"))]
+#[path = "../../tests/unit/inspect.rs"]
 mod tests;
 
 use std::{collections::BTreeMap, path::Path};

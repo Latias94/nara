@@ -323,7 +323,8 @@ impl FrameData {
             let local_lights = &lights.data[lights.directional_count..];
             let local_shadows = batches.local_shadows(scene, view.id, max_dimension);
             let settings = scene.views.get(&view.id);
-            let origin = camera.relative_origin(settings);
+            let origin =
+                camera.relative_origin(settings.and_then(|settings| settings.camera_position));
             let key = (
                 origin.to_array().map(f32::to_bits),
                 batches.layers,

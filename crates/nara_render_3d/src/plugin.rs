@@ -1,6 +1,6 @@
 use crate::{
     DayNightCycle3d, Gpu3dPass, GpuDrivenConfig, Material3dShaderAsset, Outline3d,
-    OutlineSettings3d, ShadowConfig3d, ViewJitters3d, authored, lod, model_scene, sky, vfx,
+    OutlineSettings3d, ShadowConfig3d, ViewJitters3d, authored, lod, model_scene, sky,
 };
 
 use nara_app::{App, CoreStage, Plugin, PluginCategory, PluginDeclaration, PluginError};
@@ -62,7 +62,6 @@ impl Plugin for Render3dCorePlugin {
         model_scene::install(app)?;
         crate::camera::install_camera3d_extraction(app)?;
         lod::install(app)?;
-        vfx::install(app)?;
         app.register_required_components::<DayNightCycle3d, InheritedVisibility>(
             RENDER_3D_CORE_PLUGIN_ID,
         )?;

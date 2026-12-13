@@ -13,6 +13,8 @@ impl nara_app::PluginGroup for Render3dPlugin {
     fn build(self) -> nara_app::PluginGroupBuilder {
         nara_app::PluginGroupBuilder::new()
             .add_default::<Render3dCorePlugin>()
+            .add_default::<nara_vfx_3d::Vfx3dSimulationPlugin>()
+            .add_default::<nara_vfx_3d::Vfx3dRenderPlugin>()
             .add_default::<PostProcess3dPlugin>()
     }
 }

@@ -6,8 +6,8 @@ use nara_render_core::{
 };
 use nara_window::{Window, WindowResolution};
 
-use nara_render_3d::vfx::{Decal3d, DecalCoverage3d};
 use nara_render_core::gpu::TextureCache;
+use nara_vfx_3d::{Decal3d, DecalCoverage3d};
 
 use super::*;
 use crate::common::capture_pixels;
@@ -221,6 +221,7 @@ fn decals_project_on_after_opaque_receivers_without_stock_meshes() {
         single_target(image, [full_view(image, camera, Mat4::IDENTITY)]),
     );
     let mut pass = Gpu3dPass::default();
+    install_vfx_3d(&mut pass);
     pass.register_feature(FeatureQuad::new(
         RenderFeature3dStage::AfterOpaque,
         [-0.8, -0.8, 0.8, 0.8],

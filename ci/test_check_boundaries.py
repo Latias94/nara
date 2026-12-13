@@ -80,17 +80,33 @@ class CoreDependencyTests(unittest.TestCase):
         "bake-3d": {"nara_nav": {"3d", "bake-3d"}, "rerecast": set()},
     }
 
-    def test_rejects_3d_post_process_from_2d_profiles(self):
+    def test_rejects_3d_render_extensions_from_2d_profiles(self):
         for profile in ("2d", "full-2d"):
-            with self.subTest(profile=profile):
-                def graph(*args, edges):
-                    if args == ("-p", "nara", "--no-default-features", "--features", profile, "--target", "all"):
-                        return {"nara", "nara_post_process_3d"}
-                    return set()
+            for package in ("nara_post_process_3d", "nara_vfx_3d"):
+                with self.subTest(profile=profile, package=package):
+                    def graph(*args, edges):
+                        if args == ("-p", "nara", "--no-default-features", "--features", profile, "--target", "all"):
+                            return {"nara", package}
+                        return set()
 
-                with patch.object(check_boundaries, "packages", side_effect=graph):
-                    with self.assertRaisesRegex(SystemExit, "includes forbidden packages: nara_post_process_3d$"):
-                        check_boundaries.check_core_dependency_boundaries()
+                    with patch.object(check_boundaries, "packages", side_effect=graph):
+                        with self.assertRaisesRegex(SystemExit, f"includes forbidden packages: {package}$"):
+                            check_boundaries.check_core_dependency_boundaries()
+
+    def test_vfx_runtime_checks_normal_and_build_edges_on_all_targets(self):
+        runtime = {"nara_vfx_3d", "nara_app", "nara_render_data", "nara_scene"}
+        with patch.object(check_boundaries, "packages", return_value=runtime) as graph:
+            check_boundaries.check_vfx_3d_runtime()
+        graph.assert_called_once_with(
+            "-p", "nara_vfx_3d", "--no-default-features", "--features", "runtime", "--target", "all",
+            edges="normal,build",
+        )
+        for package in ("wgpu", "winit", "nara_render_3d", "nara_shader_build", "wesl"):
+            with self.subTest(package=package), patch.object(
+                check_boundaries, "packages", return_value=runtime | {package},
+            ):
+                with self.assertRaisesRegex(SystemExit, f"includes forbidden packages: {package}$"):
+                    check_boundaries.check_vfx_3d_runtime()
 
     def test_renderer_graphs_reject_inverted_ui_and_dimension_edges(self):
         for owner, forbidden in (
@@ -99,6 +115,8 @@ class CoreDependencyTests(unittest.TestCase):
             ("nara_render_2d", "nara_ui"),
             ("nara_render_2d", "nara_post_process_3d"),
             ("nara_render_3d", "nara_render_2d"),
+            ("nara_render_3d", "nara_vfx_3d"),
+            ("nara_vfx_3d", "winit"),
             ("nara_post_process_3d", "nara_ui"),
             ("nara_post_process_3d", "nara_render_2d"),
         ):
@@ -246,9 +264,12 @@ class ShippingProfileSelectionTests(unittest.TestCase):
 
     def test_compares_default_and_explicit_packages_and_features_on_host_and_wasm(self):
         for profile in check_boundaries.SHIPPING_PROFILES:
+            graph = self.graph
+            if profile in ("3d", "full-3d"):
+                graph = graph | {"nara_vfx_3d": {"runtime", "wgpu"}}
             for target in ((), ("--target", "wasm32-unknown-unknown")):
                 with self.subTest(profile=profile, target=target), patch.object(
-                    check_boundaries, "resolved_features", return_value=self.graph,
+                    check_boundaries, "resolved_features", return_value=graph,
                 ) as resolve:
                     check_boundaries.check_shipping_profile_selection(
                         profile, check_boundaries.SHIPPING_ASSET_BANS, *target,
@@ -257,6 +278,22 @@ class ShippingProfileSelectionTests(unittest.TestCase):
                     self.assertEqual(resolve.call_count, 2)
                     resolve.assert_any_call(*options)
                     resolve.assert_any_call("-p", "nara", *options)
+
+    def test_3d_profiles_require_the_vfx_renderer(self):
+        for profile in ("3d", "full-3d"):
+            with self.subTest(profile=profile), patch.object(
+                check_boundaries, "resolved_features", return_value=self.graph | {"nara_vfx_3d": {"runtime"}},
+            ):
+                with self.assertRaisesRegex(SystemExit, "must include 3D VFX simulation and rendering"):
+                    check_boundaries.check_shipping_profile_selection(profile, check_boundaries.SHIPPING_BANS)
+
+    def test_shipping_desktop_rejects_the_debug_graph(self):
+        for feature in ("debug-draw", "gpu-timestamps"):
+            with self.subTest(feature=feature), patch.object(
+                check_boundaries, "resolved_features", return_value=self.graph | {"nara_render_core": {feature}},
+            ):
+                with self.assertRaisesRegex(SystemExit, f"Unexpected debug features.*{feature}"):
+                    check_boundaries.check_play_features("--features", "desktop")
 
     def test_rejects_package_and_feature_differences_even_without_a_banned_dependency(self):
         extra = self.graph | {"nara_input": set()}
@@ -364,21 +401,25 @@ class SourceSizeTests(unittest.TestCase):
                 check_boundaries.check_source_size(root)
 
 
-class Dev3dFeatureTests(unittest.TestCase):
+class ProfileFeatureTests(unittest.TestCase):
     def test_manifest_declares_the_dev_aliases_outside_shipping_profiles(self):
         with Path("Cargo.toml").open("rb") as manifest:
             features = check_boundaries.tomllib.load(manifest)["features"]
-        self.assertEqual(features["dev-2d"], [
-            "desktop-winit", "2d", "nav-2d", "nav-bake-2d", "audio-device", "gamepad",
-            "scene-cooked", "content", "replay", "presentation-ui", "asset-image-import", "shader-wesl",
-            "gpu-timestamps", "debug-hud", "save",
-        ])
-        self.assertEqual(features["dev-3d"], [
-            "desktop-winit", "3d", "world-3d", "audio-occlusion-3d", "nav-bake-3d", "audio-device", "gamepad",
-            "scene-cooked", "content", "replay", "presentation-ui", "asset-image-import", "shader-wesl",
-            "gpu-timestamps", "debug-hud", "save",
-        ])
+        for dimension in ("2d", "3d"):
+            with self.subTest(dimension=dimension):
+                self.assertTrue({"scene-cooked", "content"} <= set(features[dimension]))
+                self.assertIn(dimension, features[f"full-{dimension}"])
+                self.assertEqual(set(features[f"dev-{dimension}"]), {
+                    f"full-{dimension}", f"nav-bake-{dimension}", "asset-image-import", "shader-wesl", "debug-hud",
+                })
         check_boundaries.check_shipping_profile_features(features)
+
+    def test_reference_game_3d_opts_in_to_debug_hud(self):
+        with Path("reference-game-3d/Cargo.toml").open("rb") as manifest:
+            features = check_boundaries.tomllib.load(manifest)["features"]
+        self.assertEqual(features["desktop"], ["nara/full-3d"])
+        self.assertEqual(set(features["debug-hud"]), {"desktop", "nara/debug-hud"})
+        self.assertNotIn("debug-hud", features["default"])
 
     def test_rejects_direct_and_transitive_inclusions_in_each_shipping_profile(self):
         for dev_profile in ("dev-2d", "dev-3d"):
@@ -483,7 +524,7 @@ class Dev2dGraphTests(unittest.TestCase):
         "nara": "dev-2d",
         "nara_render_2d": "sprite-render",
         "nara_physics2d": "",
-        "nara_nav": "2d",
+        "nara_nav": "2d,bake-2d",
         "nara_audio": "device",
         "nara_input": "gamepad,replay",
         "nara_scene": "runtime",
@@ -516,6 +557,7 @@ class Dev3dGraphTests(unittest.TestCase):
     runtime = {
         "nara": "dev-3d",
         "nara_world_3d": "",
+        "nara_vfx_3d": "runtime,wgpu",
         "nara_physics3d": "",
         "nara_nav": "3d,bake-3d",
         "nara_audio": "device",

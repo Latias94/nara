@@ -51,6 +51,9 @@ nara_physics3d.workspace = true
 nara_post_process_3d.workspace = true
 nara_shader_build.workspace = true
 
+[target.'cfg(not(target_family = "wasm"))'.dev-dependencies]
+nara_vfx_3d = { workspace = true, features = ["wgpu"] }
+
 [build-dependencies]
 nara_shader_build = { workspace = true, features = ["wesl"], optional = true }
 wesl = { workspace = true, optional = true }

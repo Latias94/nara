@@ -2,8 +2,8 @@ use std::{collections::BTreeSet, marker::PhantomData};
 
 use nara_app::{App, PluginError};
 use nara_asset::{
-    Asset, AssetProductRef, AssetResolver, AssetServer, AssetSlot, Handle, TextureRef,
-    image::ImageAsset, model::Material3dAsset,
+    Asset, AssetResolver, AssetServer, AssetSlot, TextureRef, image::ImageAsset,
+    model::Material3dAsset,
 };
 use nara_ecs::{
     Component, Entity, World,
@@ -11,19 +11,16 @@ use nara_ecs::{
 };
 use nara_scene::{
     components::{
-        Billboard3dSource, Camera3dSource, EnvironmentMapSource, Fog3dSource, ModelScene3dSource,
-        ParticleEmitter3dSource, Projection3dSource, ReflectionProbe3dSource, SceneAssetLinks,
-        SkyboxSource, Trail3dSource,
+        Camera3dSource, EnvironmentMapSource, Fog3dSource, ModelScene3dSource, Projection3dSource,
+        ReflectionProbe3dSource, SceneAssetLinks, SkyboxSource,
     },
     register_scene_dependency_kinds,
 };
 
 use crate::{
     Camera3d, EnvironmentMap, Fog3d, LightCookie3d, Mesh3d, MsaaSamples, MultiMesh3d,
-    ProceduralSky, Projection3d, ReflectionProbe3d, Skybox, StandardMaterial, model_scene::share,
+    ProceduralSky, Projection3d, ReflectionProbe3d, Skybox, StandardMaterial,
 };
-
-mod effects;
 
 pub(super) fn register_dependency_kinds(app: &mut App) -> Result<(), PluginError> {
     register_scene_dependency_kinds(app, SkyboxSource::visit_asset_links)?;
@@ -31,17 +28,13 @@ pub(super) fn register_dependency_kinds(app: &mut App) -> Result<(), PluginError
     register_scene_dependency_kinds(app, ReflectionProbe3dSource::visit_asset_links)?;
     register_scene_dependency_kinds(app, Mesh3d::visit_asset_links)?;
     register_scene_dependency_kinds(app, StandardMaterial::visit_asset_links)?;
-    register_scene_dependency_kinds(app, ModelScene3dSource::visit_asset_links)?;
-    register_scene_dependency_kinds(app, Billboard3dSource::visit_asset_links)?;
-    register_scene_dependency_kinds(app, ParticleEmitter3dSource::visit_asset_links)?;
-    register_scene_dependency_kinds(app, Trail3dSource::visit_asset_links)
+    register_scene_dependency_kinds(app, ModelScene3dSource::visit_asset_links)
 }
 
 #[derive(Component)]
 struct Hydrated<S: Component>(PhantomData<S>);
 
 pub(crate) fn hydrate(world: &mut World) {
-    effects::hydrate(world);
     hydrate_cameras(world);
     sync_source(world, |world, entity, source: Fog3dSource| {
         let fog = Fog3d::from_source(&source);
@@ -240,17 +233,4 @@ fn publish<S: Component, T: Component>(world: &mut World, entity: Entity, value:
         }
         entity.insert(value);
     }
-}
-
-pub(crate) fn resident_handle<T: Asset>(
-    world: &mut World,
-    reference: AssetProductRef,
-) -> Option<Handle<T>> {
-    let slot = AssetSlot::product(reference);
-    let resolved = AssetResolver::resolve(world, Some(&slot));
-    if resolved.value.is_some() {
-        return resolved.handle;
-    }
-    let _ = AssetResolver::<T>::request(world, &slot);
-    None
 }

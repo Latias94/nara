@@ -1,3 +1,4 @@
+use nara_vfx_3d::{Decal3d, install_vfx_3d};
 use std::{f32::consts::FRAC_PI_2, sync::Arc};
 
 use nara_asset::{
@@ -25,7 +26,6 @@ use nara_scene::spatial::{MorphWeights3d, Transform3d, propagate_spatial_3d, reg
 use nara_render_3d::{
     Camera3d, CameraShading3d, DirectionalLight, Fog3d, FogMode3d, Gpu3dPass, GtaoSettings, Mesh3d,
     MsaaSamples, Outline3d, PointLight, Projection3d, SkinnedMesh, StandardMaterial, geometry,
-    vfx::Decal3d,
 };
 
 use crate::common::{read_image, wait_for_submission};
@@ -584,10 +584,11 @@ impl Probe {
         let mut renderer = Renderer::new(gpu.clone());
         renderer
             .passes_mut()
-            .register_view_pass(
-                nara_render_core::ViewPipelineId::RENDER_3D,
-                Gpu3dPass::default(),
-            )
+            .register_view_pass(nara_render_core::ViewPipelineId::RENDER_3D, {
+                let mut pass = Gpu3dPass::default();
+                install_vfx_3d(&mut pass);
+                pass
+            })
             .unwrap();
         Self {
             renderer,

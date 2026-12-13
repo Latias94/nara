@@ -1,10 +1,8 @@
 use nara_asset::image::{ImageAsset, ImageColorSpace, ImageExtent, ImageFormat, SamplerDescriptor};
 use nara_render_data::RenderLayers;
+use nara_vfx_3d::{Decal3d, DecalCoverage3d};
 
-use nara_render_3d::{
-    Material3d, Material3dOptions, MaterialLayoutTier,
-    vfx::{Decal3d, DecalCoverage3d},
-};
+use nara_render_3d::{Material3d, Material3dOptions, MaterialLayoutTier};
 
 use super::*;
 use crate::common::capture_pixels;
@@ -226,10 +224,11 @@ fn lighting_custom(input: LightingCustomInput) -> vec3f {
     let mut renderer = Renderer::new(gpu.clone());
     renderer
         .passes_mut()
-        .register_view_pass(
-            nara_render_core::ViewPipelineId::RENDER_3D,
-            Gpu3dPass::default(),
-        )
+        .register_view_pass(nara_render_core::ViewPipelineId::RENDER_3D, {
+            let mut pass = Gpu3dPass::default();
+            install_vfx_3d(&mut pass);
+            pass
+        })
         .unwrap();
     for samples in SAMPLE_MODES {
         world.get_mut::<Camera3d>(left).unwrap().msaa = samples;

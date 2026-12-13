@@ -1,9 +1,11 @@
+use std::sync::{Arc, Mutex};
+
 use nara_asset::{
     AssetError, AssetLoadError, AssetProductRef, NpakEntryKind,
     NpakEntryKind::{Image, Raw, Scene},
-    RuntimeAssetMode,
+    RuntimeAssetBackend, RuntimeAssetMode,
     RuntimeAssetMode::{Cooked, Source},
-    RuntimeAssetSource,
+    RuntimeAssetPayload, RuntimeAssetSource,
     source::{MemoryAssetSource, asset_product_path},
 };
 use nara_core::AssetId;
@@ -175,4 +177,99 @@ fn fallback_supplies_absent_products_and_preserves_primary_io_errors() {
         Err(AssetLoadError::Read { id: actual, source })
             if actual == id && source.kind() == io::ErrorKind::NotFound
     ));
+}
+
+struct Backend {
+    calls: Arc<Mutex<Vec<(&'static str, bool)>>>,
+    name: &'static str,
+    uncached: AssetProductRef,
+}
+
+impl RuntimeAssetBackend for Backend {
+    fn mode(&self) -> RuntimeAssetMode {
+        RuntimeAssetMode::Cooked
+    }
+
+    fn read_asset(
+        &self,
+        id: AssetId,
+        kind: Option<NpakEntryKind>,
+    ) -> Result<Vec<u8>, AssetLoadError> {
+        self.read_product(AssetProductRef::primary(id), kind)
+            .map(|payload| payload.bytes)
+    }
+
+    fn read_product(
+        &self,
+        _: AssetProductRef,
+        _: Option<NpakEntryKind>,
+    ) -> Result<RuntimeAssetPayload, AssetLoadError> {
+        self.calls.lock().unwrap().push((self.name, false));
+        Ok(RuntimeAssetPayload::new(b"ordinary".to_vec(), self.mode()))
+    }
+
+    fn read_resident(
+        &self,
+        reference: AssetProductRef,
+        _: Option<NpakEntryKind>,
+    ) -> Result<RuntimeAssetPayload, AssetLoadError> {
+        self.calls.lock().unwrap().push((self.name, true));
+        if self.name == "fallback" {
+            Ok(RuntimeAssetPayload::new(b"resident".to_vec(), self.mode()))
+        } else if reference == self.uncached {
+            Err(AssetLoadError::NotResident { reference })
+        } else {
+            Err(AssetLoadError::NotFound { reference })
+        }
+    }
+}
+
+#[test]
+fn overlay_forwards_resident_reads_and_falls_back_only_for_missing_keys() {
+    let [overridden, absent, uncached] = [
+        "0193a100-1111-7000-8000-000000000001",
+        "0193a100-1111-7000-8000-000000000002",
+        "0193a100-1111-7000-8000-000000000003",
+    ]
+    .map(|id| AssetProductRef::primary(id.parse().unwrap()));
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let source = |name| {
+        RuntimeAssetSource::new(Backend {
+            calls: calls.clone(),
+            name,
+            uncached,
+        })
+    };
+    let overlay = source("primary").with_product_overrides(
+        [(overridden, NpakEntryKind::Raw, b"override".to_vec())],
+        Some(source("fallback")),
+    );
+    let backend = overlay.backend();
+    assert_eq!(
+        backend
+            .read_resident(overridden, Some(NpakEntryKind::Raw))
+            .unwrap()
+            .bytes,
+        b"override"
+    );
+    assert_eq!(
+        backend.read_resident(absent, None).unwrap().bytes,
+        b"resident"
+    );
+    assert!(
+        matches!(backend.read_resident(uncached, None), Err(AssetLoadError::NotResident { reference }) if reference == uncached)
+    );
+    assert_eq!(
+        backend.read_product(absent, None).unwrap().bytes,
+        b"ordinary"
+    );
+    assert_eq!(
+        *calls.lock().unwrap(),
+        [
+            ("primary", true),
+            ("fallback", true),
+            ("primary", true),
+            ("primary", false)
+        ]
+    );
 }
