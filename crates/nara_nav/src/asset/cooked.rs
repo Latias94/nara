@@ -1,31 +1,26 @@
-use nara_core::{Vec2, Vec3};
+#[cfg(feature = "2d")]
+use nara_core::Vec2;
+#[cfg(feature = "3d")]
+use nara_core::Vec3;
 
-use super::{MAX_ROWS, NavMesh2dAsset, NavMeshAsset, NavMeshError, OffMeshLink2d, validate_counts};
-use crate::query::{AREA_COUNT, LinkDeclaration, NavAreaId, OffMeshLink3d};
+#[cfg(feature = "3d")]
+use super::NavMeshAsset;
+use super::{MAX_ROWS, NavMeshError, validate_counts};
+#[cfg(feature = "2d")]
+use super::{NavMesh2dAsset, OffMeshLink2d};
+use crate::filter::{AREA_COUNT, NavAreaId};
+#[cfg(feature = "3d")]
+use crate::{OffMeshLink3d, query::LinkDeclaration};
 
 const MAGIC: &[u8; 4] = b"NNAV";
 const VERSION: u32 = 1;
+#[cfg(feature = "2d")]
 const DIMENSION_2D: u32 = 2;
+#[cfg(feature = "3d")]
 const DIMENSION_3D: u32 = 3;
 const HEADER_BYTES: usize = 24;
 const TRIANGLE_BYTES: usize = 12;
 const COST_BYTES: usize = AREA_COUNT * 4;
-
-/// The coordinate layout of a validated NNAV v1 product.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum NavMeshDimension {
-    TwoD,
-    ThreeD,
-}
-
-/// Validates a complete NNAV v1 product using the decoder for its declared dimension.
-pub fn validate_cooked_nav_mesh(bytes: &[u8]) -> Result<NavMeshDimension, NavMeshError> {
-    match header(bytes)?.0[0] {
-        DIMENSION_2D => NavMesh2dAsset::from_cooked(bytes).map(|_| NavMeshDimension::TwoD),
-        DIMENSION_3D => NavMeshAsset::from_cooked(bytes).map(|_| NavMeshDimension::ThreeD),
-        dimension => Err(NavMeshError::UnsupportedDimension(dimension)),
-    }
-}
 
 fn header(bytes: &[u8]) -> Result<([u32; 4], &[u8]), NavMeshError> {
     let bytes = bytes
@@ -52,6 +47,7 @@ const fn link_bytes(axes: usize) -> usize {
     4 * (2 * axes + 5)
 }
 
+#[cfg(feature = "3d")]
 impl NavMeshAsset {
     /// Encodes a 3D product in little-endian NNAV v1 using the source coordinates.
     ///
@@ -114,9 +110,9 @@ impl NavMeshAsset {
     }
 }
 
+#[cfg(feature = "2d")]
 impl NavMesh2dAsset {
-    /// Encodes an XY product in NNAV v1, using the same layout as
-    /// [`NavMeshAsset::encode_cooked`] with two f32 coordinates per vertex and link endpoint.
+    /// Encodes an NNAV v1 product with two f32 coordinates per vertex and link endpoint.
     #[must_use]
     pub fn encode_cooked(&self) -> Vec<u8> {
         encode(
@@ -318,10 +314,10 @@ impl<const AXES: usize> LinkRow<AXES> {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "3d"))]
 mod tests {
     use super::*;
-    use crate::query::DEFAULT_AREA_COSTS;
+    use crate::filter::DEFAULT_AREA_COSTS;
 
     #[test]
     fn signed_zero_has_one_encoding_and_subnormal_xz_area_is_rejected() {
@@ -445,7 +441,7 @@ mod tests {
             Err(crate::NavQueryError::DuplicateLink)
         );
         assert!(matches!(
-            validate_cooked_nav_mesh(&cooked(65, |tag| tag)),
+            NavMeshAsset::from_cooked(&cooked(65, |tag| tag)),
             Err(NavMeshError::LinkDegree(_))
         ));
     }

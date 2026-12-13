@@ -1,3 +1,5 @@
+use nara_physics::PhysicsDimension;
+
 use std::{f32::consts::FRAC_PI_2, time::Duration};
 
 use bevy_ecs::{
@@ -13,9 +15,7 @@ use nara_physics3d::{
     PhysicsError, PhysicsPose3d, PhysicsQueryFilter3d, PhysicsWorld3d, RigidBody3d, Sensor3d,
     Teleport3d, Velocity3d,
 };
-use nara_scene::components::{
-    Collider3dSource, MeshCollider3d, MeshColliderMode, RigidBody3dSource,
-};
+use nara_scene::components::{Collider3dSource, MeshCollider3d, MeshColliderMode};
 use nara_scene::spatial::{ChildOf, GlobalTransform3d, Transform3d};
 
 const STEP: Duration = FixedTime::DEFAULT_TIMESTEP;
@@ -114,9 +114,7 @@ fn authored_collision_and_motion_are_applied_before_the_first_step_and_removed_o
         .world_mut()
         .unwrap()
         .spawn((
-            RigidBody3dSource {
-                mode: "kinematic".into(),
-            },
+            RigidBody3d::KinematicPosition,
             Collider3dSource {
                 shape: "sphere".into(),
                 radius: 0.75,
@@ -132,13 +130,13 @@ fn authored_collision_and_motion_are_applied_before_the_first_step_and_removed_o
     assert!(geometry.sensor);
     assert_eq!(
         app.world().get::<RigidBody3d>(entity),
-        Some(&RigidBody3d::Kinematic)
+        Some(&RigidBody3d::KinematicPosition)
     );
 
     app.world_mut()
         .unwrap()
         .entity_mut(entity)
-        .remove::<(RigidBody3dSource, Collider3dSource)>();
+        .remove::<(RigidBody3d, Collider3dSource)>();
     tick(&mut app, 1);
     assert!(physics(&app).body_pose(entity).is_none());
     assert!(physics(&app).colliders().next().is_none());
@@ -150,7 +148,7 @@ fn authored_body_mode_edits_while_disabled_apply_on_reenable() {
     let entity = app
         .world_mut()
         .unwrap()
-        .spawn((RigidBody3dSource::default(), BALL))
+        .spawn((RigidBody3d::default(), BALL))
         .id();
     tick(&mut app, 1);
     assert_eq!(
@@ -158,12 +156,10 @@ fn authored_body_mode_edits_while_disabled_apply_on_reenable() {
         RigidBody3d::Static
     );
 
-    app.world_mut().unwrap().entity_mut(entity).insert((
-        Disabled,
-        RigidBody3dSource {
-            mode: "kinematic".into(),
-        },
-    ));
+    app.world_mut()
+        .unwrap()
+        .entity_mut(entity)
+        .insert((Disabled, RigidBody3d::KinematicPosition));
     tick(&mut app, 2);
     assert!(physics(&app).colliders().next().is_none());
 
@@ -174,7 +170,7 @@ fn authored_body_mode_edits_while_disabled_apply_on_reenable() {
     tick(&mut app, 1);
     let collider = physics(&app).colliders().next().unwrap();
     assert_eq!(collider.entity, entity);
-    assert_eq!(collider.body, RigidBody3d::Kinematic);
+    assert_eq!(collider.body, RigidBody3d::KinematicPosition);
 }
 
 #[test]
@@ -213,29 +209,23 @@ fn authored_inline_collider_edits_while_disabled_apply_on_reenable() {
 }
 
 #[test]
-fn invalid_authored_edits_remove_stale_body_and_collider_components() {
+fn removed_body_mode_and_invalid_collider_edits_clear_stale_physics_state() {
     let mut app = physics_app();
     let entity = app
         .world_mut()
         .unwrap()
-        .spawn((
-            RigidBody3dSource {
-                mode: "kinematic".into(),
-            },
-            Collider3dSource::default(),
-        ))
+        .spawn((RigidBody3d::KinematicPosition, Collider3dSource::default()))
         .id();
     tick(&mut app, 1);
     assert_eq!(
         physics(&app).colliders().next().unwrap().body,
-        RigidBody3d::Kinematic
+        RigidBody3d::KinematicPosition
     );
 
     app.world_mut()
         .unwrap()
-        .get_mut::<RigidBody3dSource>(entity)
-        .unwrap()
-        .mode = "invalid".into();
+        .entity_mut(entity)
+        .remove::<RigidBody3d>();
     tick(&mut app, 1);
     assert!(app.world().get::<RigidBody3d>(entity).is_none());
     assert_eq!(
@@ -325,7 +315,7 @@ fn teleports_advance_spatial_discontinuity_only_when_accepted() {
     for kind in [
         None,
         Some(RigidBody3d::Static),
-        Some(RigidBody3d::Kinematic),
+        Some(RigidBody3d::KinematicPosition),
         Some(RigidBody3d::KinematicVelocity),
         Some(RigidBody3d::Dynamic),
     ] {
@@ -397,7 +387,7 @@ fn parented_kinematic_pose_and_sensor_events_follow_native_lifetimes() {
     let actor = world
         .spawn((
             BALL,
-            RigidBody3d::Kinematic,
+            RigidBody3d::KinematicPosition,
             Transform3d {
                 rotation: local_rotation,
                 scale: Vec3::ZERO,
@@ -439,7 +429,11 @@ fn parented_kinematic_pose_and_sensor_events_follow_native_lifetimes() {
     let (first, second) = (actor.min(sensor), actor.max(sensor));
     assert_eq!(
         app.world().resource::<CollisionLog>().0,
-        [CollisionEvent::Started(first, second)]
+        [CollisionEvent::Started {
+            dimension: PhysicsDimension::ThreeD,
+            a: first,
+            b: second
+        }]
     );
 
     let world = app.world_mut().unwrap();
@@ -451,9 +445,17 @@ fn parented_kinematic_pose_and_sensor_events_follow_native_lifetimes() {
     assert!(physics(&app).body_pose(sensor).is_none());
     let events = &app.world().resource::<CollisionLog>().0;
     assert_eq!(events.len(), 3, "{events:?}");
-    assert!(events[1..].contains(&CollisionEvent::Stopped(first, second)));
+    assert!(events[1..].contains(&CollisionEvent::Stopped {
+        dimension: PhysicsDimension::ThreeD,
+        a: first,
+        b: second
+    }));
     let (first, second) = (actor.min(replacement), actor.max(replacement));
-    assert!(events[1..].contains(&CollisionEvent::Started(first, second)));
+    assert!(events[1..].contains(&CollisionEvent::Started {
+        dimension: PhysicsDimension::ThreeD,
+        a: first,
+        b: second
+    }));
 
     app.world_mut()
         .unwrap()
@@ -463,7 +465,11 @@ fn parented_kinematic_pose_and_sensor_events_follow_native_lifetimes() {
     assert!(physics(&app).body_pose(actor).is_none());
     assert_eq!(
         app.world().resource::<CollisionLog>().0.last(),
-        Some(&CollisionEvent::Stopped(first, second))
+        Some(&CollisionEvent::Stopped {
+            dimension: PhysicsDimension::ThreeD,
+            a: first,
+            b: second
+        })
     );
 }
 
@@ -531,7 +537,7 @@ fn ccd_checks_motion_through_a_thin_wall() {
     // Fast dynamic bodies sweep static colliders automatically in Rapier 0.36; use a kinematic
     // thin obstacle so Ccd3d distinguishes continuous vs discrete stepping.
     world.spawn((
-        RigidBody3d::Kinematic,
+        RigidBody3d::KinematicPosition,
         Collider3d::Cuboid {
             half_extents: Vec3::new(0.025, 1.0, 5.0),
         },

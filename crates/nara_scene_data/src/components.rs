@@ -367,7 +367,7 @@ macro_rules! builtin_components {
             Decal3dSource => initial,
             ParticleEmitter3dSource => initial,
             Trail3dSource => initial,
-            RigidBody3dSource => initial,
+            RigidBody3d => initial,
             Collider3dSource => initial,
             Sensor3d => initial,
             AudioListener3d => initial,

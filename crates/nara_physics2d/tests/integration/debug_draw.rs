@@ -320,7 +320,7 @@ fn sensors_and_body_activation_use_distinct_configured_colors() {
     let kinematic = world
         .spawn((
             Transform2d::from_xy(0.0, 0.0),
-            RigidBody2d::Kinematic,
+            RigidBody2d::KinematicPosition,
             shape,
         ))
         .id();
@@ -328,7 +328,7 @@ fn sensors_and_body_activation_use_distinct_configured_colors() {
     let sensor = world
         .spawn((
             Transform2d::from_xy(20.0, 0.0),
-            RigidBody2d::Kinematic,
+            RigidBody2d::KinematicPosition,
             shape,
             Sensor2d,
         ))

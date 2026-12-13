@@ -5,7 +5,7 @@ use nara_physics3d::{Collider3d, PhysicsPose3d};
 use nara_reflect::{ComponentTypeId, Schema};
 use nara_scene::{
     authoring::{SceneDocument, SceneEntity},
-    components::{Collider3dSource, RigidBody3dSource, Sensor3d},
+    components::{Collider3dSource, RigidBody3d, Sensor3d},
     spatial::Transform3d,
 };
 
@@ -49,7 +49,7 @@ impl NavBakeGeometry {
         if typed::<Sensor3d>(row)?.is_some() {
             return Ok(());
         }
-        if typed::<RigidBody3dSource>(row)?.is_some_and(|body| body.mode != "static") {
+        if typed::<RigidBody3d>(row)?.unwrap_or_default() != RigidBody3d::Static {
             return Ok(());
         }
         let Some(source) = typed::<Collider3dSource>(row)? else {

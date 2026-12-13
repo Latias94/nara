@@ -22,7 +22,7 @@ fn built_in_wire_tags_remain_stable() {
         FretBundle,
         FretAtlas,
         FretShader,
-        NavMesh,
+        NavMesh3d,
         Prefab,
         AnimationGraph,
         Material3dShader,
@@ -32,14 +32,15 @@ fn built_in_wire_tags_remain_stable() {
         Mesh2d,
         AudioMix,
         Heightfield,
+        NavMesh2d,
     ];
-    for (tag, kind) in (1..=28).zip(builtin) {
+    for (tag, kind) in (1..=29).zip(builtin) {
         assert_eq!(kind.to_wire(), tag);
         assert_eq!(kind.checked_to_wire(), Some(tag));
         assert_eq!(NpakEntryKind::from_wire(tag), Some(kind));
         assert_eq!(NpakEntryKind::custom_raw(tag), None);
     }
-    for tag in [0, 29, 100, CUSTOM_TAG_BIT - 1] {
+    for tag in [0, 30, 100, CUSTOM_TAG_BIT - 1] {
         assert_eq!(NpakEntryKind::from_wire(tag), None);
         assert_eq!(NpakEntryKind::custom_raw(tag), None);
     }
@@ -50,6 +51,8 @@ fn built_in_wire_tags_remain_stable() {
         (Mesh2d, "mesh2d"),
         (AudioMix, "audio_mix"),
         (Heightfield, "heightfield"),
+        (NavMesh2d, "nav_mesh2d"),
+        (NavMesh3d, "nav_mesh3d"),
     ] {
         assert_eq!(kind.builtin_name(), Some(name));
     }

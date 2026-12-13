@@ -21,7 +21,7 @@ use crate::{
 /// in fixed preparation. The motor sweeps against the latest committed colliders, then submits
 /// the result as this step's kinematic target.
 #[derive(Component, Clone, Copy, Debug, Default, PartialEq)]
-#[require(RigidBody3d = RigidBody3d::Kinematic, CharacterState3d)]
+#[require(RigidBody3d = RigidBody3d::KinematicPosition, CharacterState3d)]
 pub struct CharacterMotor3d {
     /// World-space scene units per second. The motor integrates it over the fixed delta.
     pub velocity: Vec3,
@@ -150,7 +150,7 @@ fn sweep_motor(
     delta: Duration,
     include: impl Fn(Entity) -> bool,
 ) -> Result<(CharacterMovement3d, Vec3), PhysicsError> {
-    if input.parented || input.kind != Some(&RigidBody3d::Kinematic) {
+    if input.parented || input.kind != Some(&RigidBody3d::KinematicPosition) {
         return Err(PhysicsError::InvalidCharacterBody);
     }
     let motor = input.motor;

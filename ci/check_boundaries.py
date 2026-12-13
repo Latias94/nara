@@ -36,6 +36,7 @@ SHIPPING_ASSET_BANS = re.compile(
     rf"{SHIPPING_BANS.pattern}|^(?:notify|png|ron|image|block_compression|serde_json|rerecast)$"
 )
 RUNTIME_WESL = re.compile(r"^(?:wesl(?:-.*)?|wgsl-parse|wgsl-types)$")
+PHYSICS_3D_PACKAGES = r"^(?:nara_physics3d|(?:rapier|parry)3d.*|rerecast)$"
 TOOL_COMMAND_DOCS = (
     "README.md",
     "docs/guides/first-2d-game.md",
@@ -83,6 +84,10 @@ def check_core_dependency_boundaries():
         edges="normal,build,dev",
     )
     check_dependencies("nara_scene", re.compile(r"^nara_(?:content|save)$"), *all_configurations)
+    check_dependencies(
+        "nara_physics", re.compile(r"^(?:wgpu|winit|(?:rapier|parry).*|rerecast)$"),
+        *all_configurations,
+    )
     headless_tooling_bans = re.compile(rf"{EDITOR_PACKAGE_PATTERN}|^(?:wgpu|winit)$")
     for package in ("nara_dev_protocol", "nara_editor_ipc"):
         check_dependencies(package, headless_tooling_bans, *all_configurations)
@@ -105,10 +110,33 @@ def check_tooling_boundaries():
     )
     check_dependencies(
         "nara_cook",
-        re.compile(r"^(?:wgpu|winit|rapier3d.*|rerecast|nara_bake_lighting|nara_pbr_shader)$"),
+        re.compile(rf"{PHYSICS_3D_PACKAGES}|^(?:wgpu|winit|nara_bake_lighting|nara_pbr_shader)$"),
         "--no-default-features", "--features", "2d", "--target", "all",
-        required=("nara_physics2d", "nara_render_2d"),
+        required=("nara_nav", "nara_physics2d", "nara_render_2d"),
     )
+
+
+def check_navigation_boundaries():
+    presentation = r"fret(?:[-_]|$)|^(?:wgpu|winit|nara_ui|nara_render_.*)$"
+    runtime_bans = (
+        r"^(?:rerecast|spade|polyanya|geo|rayon|ron|serde|nara_physics[23]d|(?:rapier|parry)[23]d.*|zstd-sys)$"
+    )
+    check_dependencies("nara_nav", re.compile(presentation), "--all-features", "--target", "all")
+    for features, banned, baker in (
+        (("2d",), runtime_bans, None),
+        (("3d",), runtime_bans, None),
+        (("2d", "bake-2d"), PHYSICS_3D_PACKAGES, "spade"),
+        (("3d", "bake-3d"), r"^(?:nara_physics2d|(?:rapier|parry)2d.*|spade)$", "rerecast"),
+    ):
+        profile = features[-1]
+        options = ("--no-default-features", "--features", profile, "--target", "all")
+        graph = resolved_features("-p", "nara_nav", *options)
+        actual = graph.get("nara_nav", set())
+        if actual != set(features):
+            raise SystemExit(f"nara_nav {profile} resolves features {sorted(actual)}, expected {sorted(features)}")
+        check_dependency_bans("nara_nav", graph, re.compile(rf"{presentation}|{banned}"), options)
+        if baker and baker not in graph:
+            raise SystemExit(f"nara_nav {profile} is missing required package {baker}")
 
 
 def check_shipping_profile_features(features):
@@ -147,7 +175,7 @@ def check_dev_2d():
     check_dev_profile("dev-2d", {
         "nara_render_2d": {"sprite-render"},
         "nara_physics2d": set(),
-        "nara_nav": set(),
+        "nara_nav": {"2d"},
         "nara_audio": {"device"},
         "nara_input": {"gamepad", "replay"},
         "nara_scene": {"runtime"},
@@ -166,7 +194,7 @@ def check_dev_3d():
     check_dev_profile("dev-3d", {
         "nara_world_3d": set(),
         "nara_physics3d": set(),
-        "nara_nav": {"nav-bake"},
+        "nara_nav": {"3d", "bake-3d"},
         "nara_audio": {"device"},
         "nara_input": {"gamepad", "replay"},
         "nara_scene": {"runtime"},
@@ -606,6 +634,7 @@ def check_linux_audio():
 if __name__ == "__main__":
     check_core_dependency_boundaries()
     check_tooling_boundaries()
+    check_navigation_boundaries()
     check_headless_physics_2d()
     check_headless_3d_simulation()
     check_headless_3d_interaction()
@@ -657,11 +686,6 @@ if __name__ == "__main__":
             raise SystemExit(f"{profile} must include cooked navigation")
         if profile == "full-3d" and "nara_world_3d" not in navigation:
             raise SystemExit("full-3d must include nara_world_3d")
-    nav_presentation = rf"{fret}|^(?:wgpu|winit|nara_ui|nara_render_.*)$"
-    check_dependencies("nara_nav", re.compile(nav_presentation), "--all-features")
-    check_dependencies("nara_nav", re.compile(
-        rf"{nav_presentation}|^(?:rerecast|spade|polyanya|geo|rayon|ron|serde|nara_physics3d|zstd-sys)$"
-    ))
     for game in ("reference-game", "reference-game-3d"):
         package = f"nara-{game}"
         manifest = ("--manifest-path", f"{game}/Cargo.toml", "--no-default-features")

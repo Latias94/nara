@@ -8,9 +8,7 @@ use nara_scene::spatial::Transform3d;
 use crate::tiled::query::{CorridorCursor, SearchWatch};
 use crate::{NavAreaMask, NavObstacleShape3d, NavPath3d};
 
-pub(crate) mod orca;
 mod planner;
-pub(crate) use planner::nonnegative;
 pub(crate) mod pose;
 mod simulation;
 pub(crate) use simulation::{SteeringScratch, update};

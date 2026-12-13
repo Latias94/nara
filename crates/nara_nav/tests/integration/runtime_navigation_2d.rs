@@ -7,12 +7,11 @@ use nara_asset::{
     reload_asset_product_sync,
     source::{MemoryAssetSource, asset_product_path},
 };
-use nara_core::{AssetId, Vec2, Vec3};
+use nara_core::{AssetId, Vec2};
 use nara_ecs::{Entity, Mut};
 use nara_nav::{
-    Nav2dPlugin, Nav3dPlugin, NavAgent2d, NavAreaId, NavAreaMask, NavMesh2dAsset, NavMesh2dQuery,
-    NavMeshAsset, NavMeshDimension, NavMeshError, NavObstacle2d, NavQueryFilter,
-    NavRaycastOutcome2d, NavReachability, OffMeshLink2d, validate_cooked_nav_mesh,
+    Nav2dPlugin, NavAgent2d, NavAreaId, NavAreaMask, NavMesh2dAsset, NavMesh2dQuery, NavMeshError,
+    NavObstacle2d, NavQueryFilter, NavRaycastOutcome2d, NavReachability, OffMeshLink2d,
 };
 use nara_scene::spatial::Transform2d;
 
@@ -48,30 +47,6 @@ fn nnav_v1_uses_xy_vertices_and_rejects_the_wrong_dimension() {
     assert_eq!(&bytes[..12], b"NNAV\x01\0\0\0\x02\0\0\0");
     assert_eq!(bytes.len(), 24 + 3 * 8 + 12 + 1 + 64 * 4);
     assert_eq!(NavMesh2dAsset::from_cooked(&bytes).unwrap(), mesh);
-    assert_eq!(
-        validate_cooked_nav_mesh(&bytes).unwrap(),
-        NavMeshDimension::TwoD
-    );
-    assert!(matches!(
-        NavMeshAsset::from_cooked(&bytes),
-        Err(NavMeshError::DimensionMismatch {
-            expected: 3,
-            actual: 2
-        })
-    ));
-    let xyz = NavMeshAsset::new(vec![Vec3::ZERO, Vec3::X, Vec3::Z], vec![[0, 1, 2]]).unwrap();
-    let xyz = xyz.encode_cooked();
-    assert_eq!(
-        validate_cooked_nav_mesh(&xyz).unwrap(),
-        NavMeshDimension::ThreeD
-    );
-    assert!(matches!(
-        NavMesh2dAsset::from_cooked(&xyz),
-        Err(NavMeshError::DimensionMismatch {
-            expected: 2,
-            actual: 3
-        })
-    ));
     assert!(matches!(
         NavMesh2dAsset::new(vertices, vec![[0, 1, 2], [0, 2, 1]]),
         Err(NavMeshError::InvalidEdge(_))
@@ -82,14 +57,13 @@ fn nnav_v1_uses_xy_vertices_and_rejects_the_wrong_dimension() {
         NavMesh2dAsset::from_cooked(&trailing),
         Err(NavMeshError::InvalidCooked)
     ));
+    trailing[8..12].copy_from_slice(&3_u32.to_le_bytes());
     assert!(matches!(
-        validate_cooked_nav_mesh(&trailing),
-        Err(NavMeshError::InvalidCooked)
-    ));
-    trailing[8..12].copy_from_slice(&4_u32.to_le_bytes());
-    assert!(matches!(
-        validate_cooked_nav_mesh(&trailing),
-        Err(NavMeshError::UnsupportedDimension(4))
+        NavMesh2dAsset::from_cooked(&trailing),
+        Err(NavMeshError::DimensionMismatch {
+            expected: 2,
+            actual: 3
+        })
     ));
 }
 
@@ -282,7 +256,7 @@ fn set_meshes(app: &mut App, meshes: impl IntoIterator<Item = (AssetId, Vec<u8>)
         .map(|(id, bytes)| {
             let product = AssetProductRef::primary(id);
             files.insert(&asset_product_path(product), bytes).unwrap();
-            (product, NpakEntryKind::NavMesh)
+            (product, NpakEntryKind::NavMesh2d)
         })
         .collect();
     app.set_asset_source(RuntimeAssetSource::from_memory_products(
@@ -298,30 +272,16 @@ fn position(app: &App, entity: Entity) -> Vec2 {
 }
 
 #[test]
-fn both_plugins_load_and_xy_agents_replan_on_a_resident_replacement() {
+fn xy_agents_replan_on_a_resident_replacement() {
     let mut app = App::new();
-    app.add_plugins((AssetPlugin, Nav2dPlugin, Nav3dPlugin))
-        .unwrap();
+    app.add_plugins((AssetPlugin, Nav2dPlugin)).unwrap();
     let xy = "0193a100-1111-7000-8000-000000000001"
         .parse::<AssetId>()
         .unwrap();
-    let xyz = "0193a100-1111-7000-8000-000000000002"
-        .parse::<AssetId>()
-        .unwrap();
-    let flat = NavMeshAsset::new(vec![Vec3::ZERO, Vec3::X, Vec3::Z], vec![[0, 1, 2]]).unwrap();
-    set_meshes(
-        &mut app,
-        [
-            (xy, grid(4, 1, |x, _| x != 2).encode_cooked()),
-            (xyz, flat.encode_cooked()),
-        ],
-    );
+    set_meshes(&mut app, [(xy, grid(4, 1, |x, _| x != 2).encode_cooked())]);
     let world = app.world_mut().unwrap();
     let handle = load_asset_sync::<NavMesh2dAsset>(world, xy).unwrap();
-    assert_eq!(
-        load_dependency_sync(world, xyz).unwrap(),
-        load_asset_sync::<NavMeshAsset>(world, xyz).unwrap().id()
-    );
+    assert_eq!(load_dependency_sync(world, xy).unwrap(), handle.id());
     let product = AssetProductRef::primary(xy);
     world.resource_scope(|world, mut nav: Mut<NavMesh2dQuery>| {
         let assets = world.resource::<Assets<NavMesh2dAsset>>();

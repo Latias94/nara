@@ -62,16 +62,15 @@ Build the command line with `cargo build --locked -p nara_cli --bin nara` and th
 `cargo build --locked -p nara_shot --bin nara-shot`. `nara shot` dispatches the version-matched helper as a child
 process. The shipping profiles exclude project tooling.
 
-`nara_cook` supports `2d`, `3d`, and `baozi-importer`. The `2d` feature alone includes 2D schemas,
-sprite shaders, and Cook and Export without Rapier 3D, Recast, or the PBR shader crate. The `3d`
-feature adds 3D schemas, PBR shader import, and pipeline manifests. The authored navigation importer
-currently comes from the combined `nara_nav/nav-bake` feature, selected by `3d`. Both configurations
-can validate cooked navigation products.
+`nara_cook` supports `2d`, `3d`, and `baozi-importer`. `2d` cooks 2D schemas, sprite shaders, and
+`.nav2d.ron` recipes through `nara_nav/bake-2d` without Rapier 3D, Recast, or the PBR shader crate.
+`3d` cooks 3D schemas, PBR shaders, pipeline manifests, and `.nav3d.ron` recipes through
+`nara_nav/bake-3d`. Each configuration validates its corresponding cooked navigation kind.
 
 Cook reads authoring files and product dependencies through the canonical `nara_asset` suffix
 table, reuses verified import bundles from the project-local `NIC1` cache
 (`nara.import-cache.codec.v1` / `nara.cooked-products.v1`), and writes cooked payloads into NPAK
-v1. All built-in `NpakEntryKind` tags `1..=28` are deliverable (`Raw` tag `5` is checked against
+v1. Built-in `NpakEntryKind` tags `1..=29` are deliverable (`Raw` tag `5` is checked against
 archive size bounds; typed tags carry format-specific delivery validators). The cooked UI
 document (`NUID`) and cooked UI atlas (`NUIA`) carry typed resource links. The runtime loads the
 same cooked product interfaces from archives and from development mounts.

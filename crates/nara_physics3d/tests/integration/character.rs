@@ -119,7 +119,7 @@ fn an_idle_character_reports_angle_on_a_rotated_slope() {
 
 #[test]
 fn idle_characters_follow_kinematic_and_dynamic_platforms() {
-    for kind in [RigidBody3d::Kinematic, RigidBody3d::Dynamic] {
+    for kind in [RigidBody3d::KinematicPosition, RigidBody3d::Dynamic] {
         let mut app = app();
         let platform = app
             .world_mut()
@@ -135,7 +135,7 @@ fn idle_characters_follow_kinematic_and_dynamic_platforms() {
             ))
             .id();
         app.step_fixed(STEP).unwrap();
-        if kind == RigidBody3d::Kinematic {
+        if kind == RigidBody3d::KinematicPosition {
             app.world_mut()
                 .unwrap()
                 .get_mut::<Transform3d>(platform)
@@ -292,7 +292,7 @@ fn motor_derives_its_shape_and_lands_with_gravity_and_a_collider_offset() {
     assert!(world.get::<CharacterController3d>(actor).is_none());
     assert_eq!(
         world.get::<RigidBody3d>(actor),
-        Some(&RigidBody3d::Kinematic)
+        Some(&RigidBody3d::KinematicPosition)
     );
     for _ in 0..90 {
         app.step_fixed(STEP).unwrap();

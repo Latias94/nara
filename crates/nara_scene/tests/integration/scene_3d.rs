@@ -3,11 +3,12 @@ use nara_core::{EntityUuid, Vec3};
 use nara_ecs::World;
 use nara_reflect::ComponentSchemaCatalog;
 use nara_scene::{
+    EntityIdentity,
     authoring::SceneDocument,
     components::{
         AmbientLight, AudioListener3d, Camera3dSource, Collider3dSource, DirectionalLight,
         EnvironmentMapSource, Fog3dSource, Mesh3dSource, ModelScene3dSource, PointLight,
-        Projection3dSource, ReflectionProbe3dSource, RigidBody3dSource, Sensor3d, SkyboxSource,
+        Projection3dSource, ReflectionProbe3dSource, RigidBody3d, Sensor3d, SkyboxSource,
         SpatialAudio3d, SpotLight, StandardMaterialSource, Transform3d,
     },
     cook::{CookSceneError, cook_scene},
@@ -59,7 +60,7 @@ const SCENE: &str = r#"Scene(
             components: {
                 "nara.Mesh3dSource": (mesh: "product:@robot/0193f990-1111-7000-8000-000000000020"),
                 "nara.StandardMaterialSource": (material: "product:@robot/0193f990-1111-7000-8000-000000000021"),
-                "nara.RigidBody3dSource": (mode: "kinematic"),
+                "nara.RigidBody3d": (mode: {"KinematicPosition": ()}),
                 "nara.Collider3dSource": (half_extents: (0.5, 1.0, 2.0)),
                 "nara.Sensor3d": (),
                 "nara.SpatialAudio3d": (max_distance: 25.0),
@@ -131,6 +132,10 @@ fn authored_3d_scene_prefab_and_exact_products_round_trip_through_nscn() {
         .unwrap();
     let robot = world.entity(entities[&entity(10)]);
     assert_eq!(
+        robot.get::<EntityIdentity>(),
+        Some(&EntityIdentity(entity(10)))
+    );
+    assert_eq!(
         robot.get::<Transform3d>().unwrap().translation,
         Vec3::new(2.0, 3.0, 4.0)
     );
@@ -156,8 +161,8 @@ fn authored_3d_scene_prefab_and_exact_products_round_trip_through_nscn() {
         material
     );
     assert_eq!(
-        geometry.get::<RigidBody3dSource>().unwrap().mode,
-        "kinematic"
+        geometry.get::<RigidBody3d>(),
+        Some(&RigidBody3d::KinematicPosition)
     );
     assert_eq!(
         geometry.get::<Collider3dSource>().unwrap().half_extents,
@@ -172,6 +177,13 @@ fn authored_3d_scene_prefab_and_exact_products_round_trip_through_nscn() {
     let probe = lights.get::<ReflectionProbe3dSource>().unwrap();
     assert_eq!(probe.image, sky);
     assert_eq!(probe.priority, -4);
+}
+
+#[test]
+fn rigid_body_schema_v1_rejects_an_unknown_mode() {
+    let invalid = SCENE.replace("KinematicPosition", "UnknownMode");
+    let error = SceneDocument::parse(&invalid).unwrap_err();
+    assert!(error.to_string().contains("UnknownMode"), "{error}");
 }
 
 #[test]

@@ -278,7 +278,7 @@ impl ArenaPlan {
                 ));
                 if let Some(collider) = row.collider {
                     let body = match role {
-                        Actor::Pilot | Actor::Drone(_) => RigidBody2d::Kinematic,
+                        Actor::Pilot | Actor::Drone(_) => RigidBody2d::KinematicPosition,
                         Actor::Cell(_) | Actor::Gate => RigidBody2d::Static,
                     };
                     entity.insert((collider, body, Sensor2d));

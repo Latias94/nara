@@ -5,7 +5,7 @@ use std::{
 
 use nara_core::Vec2;
 use nara_ecs::{Entity, Messages, Query};
-use nara_physics::{AreaOverlaps, AreaProperty, submerged_fraction};
+use nara_physics::{AreaOverlaps, AreaProperty, PhysicsDimension, submerged_fraction};
 use rapier2d::{
     math::Pose,
     parry::query::intersection_test,
@@ -19,7 +19,7 @@ use rapier2d::parry::bounding_volume::Aabb;
 
 use super::PhysicsWorld2d;
 use crate::{
-    PhysicsArea2d, PhysicsAreaEvent2d, PhysicsError, PointGravity2d, native_vector, scene_vector,
+    PhysicsArea2d, PhysicsAreaEvent, PhysicsError, PointGravity2d, native_vector, scene_vector,
 };
 
 pub(super) type AreaInputs<'w, 's> = Query<'w, 's, (Entity, &'static PhysicsArea2d)>;
@@ -72,14 +72,19 @@ impl PhysicsWorld2d {
                 });
             }
         }
-        areas.sort_unstable_by_key(|area| (Reverse(area.settings.priority), area.entity));
+        areas.sort_unstable_by_key(|area| {
+            (
+                Reverse(area.settings.priority),
+                self.entity_order(area.entity),
+            )
+        });
         areas
     }
 
     pub(super) fn apply_areas(
         &mut self,
         active: &[ActiveArea<'_>],
-        messages: &mut Messages<PhysicsAreaEvent2d>,
+        messages: &mut Messages<PhysicsAreaEvent>,
     ) {
         if active.is_empty() {
             self.areas.moved_colliders.clear();
@@ -130,7 +135,7 @@ impl PhysicsWorld2d {
     pub(super) fn finish_areas(
         &mut self,
         active: &[ActiveArea<'_>],
-        messages: &mut Messages<PhysicsAreaEvent2d>,
+        messages: &mut Messages<PhysicsAreaEvent>,
     ) {
         self.sample_areas(active, messages);
     }
@@ -138,7 +143,7 @@ impl PhysicsWorld2d {
     fn sample_areas<'a>(
         &mut self,
         areas: &'a [ActiveArea<'a>],
-        messages: &mut Messages<PhysicsAreaEvent2d>,
+        messages: &mut Messages<PhysicsAreaEvent>,
     ) -> BodyAreas<'a> {
         let mut present = BTreeSet::new();
         let mut overlapping = BTreeMap::<_, (_, _, Vec<_>)>::new();
@@ -182,9 +187,17 @@ impl PhysicsWorld2d {
         }
         self.areas.overlaps.update(present, |area, body, entered| {
             messages.write(if entered {
-                PhysicsAreaEvent2d::Entered { area, body }
+                PhysicsAreaEvent::Entered {
+                    dimension: PhysicsDimension::TwoD,
+                    area,
+                    body,
+                }
             } else {
-                PhysicsAreaEvent2d::Exited { area, body }
+                PhysicsAreaEvent::Exited {
+                    dimension: PhysicsDimension::TwoD,
+                    area,
+                    body,
+                }
             });
         });
         overlapping

@@ -7,6 +7,7 @@ pub mod authoring;
 #[cfg(any(feature = "authoring", feature = "cooked"))]
 pub mod components;
 mod easing;
+mod entity_identity;
 mod lifecycle;
 mod name;
 #[cfg(any(feature = "authoring", feature = "cooked"))]
@@ -18,6 +19,7 @@ pub use animation_targets::AnimationTargetBindings;
 #[cfg(feature = "runtime")]
 pub use animation_targets::AnimationTargetScope;
 pub use easing::Easing;
+pub use entity_identity::{EntityIdentity, EntityOrderKey};
 pub use lifecycle::{DespawnAfter, Tags};
 pub use name::Name;
 pub use nara_app::SpatialDiscontinuity;

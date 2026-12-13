@@ -95,7 +95,7 @@ impl WorldShape {
         self.basis * point + direction.normalize_or_zero() * self.padding
     }
 
-    #[cfg(feature = "nav-bake")]
+    #[cfg(feature = "bake-3d")]
     pub(crate) fn intersects_box(self, lower: DVec3, upper: DVec3) -> bool {
         let center = lower.midpoint(upper);
         let offset = self.center - center;
@@ -286,7 +286,7 @@ mod tests {
         assert!((distance - 0.4).abs() < 1e-8);
     }
 
-    #[cfg(feature = "nav-bake")]
+    #[cfg(feature = "bake-3d")]
     #[test]
     fn a_flattened_spheres_padding_has_world_units_in_every_direction() {
         let sphere = obstacle(

@@ -288,7 +288,7 @@ fn character_sweep_lands_and_slides_along_a_wall() {
     let actor = world
         .spawn((
             shape.clone(),
-            RigidBody3d::Kinematic,
+            RigidBody3d::KinematicPosition,
             Transform3d::from_translation(start),
         ))
         .id();

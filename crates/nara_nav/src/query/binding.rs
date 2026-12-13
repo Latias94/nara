@@ -5,11 +5,7 @@ use nara_ecs::{DetectChangesMut, Res, ResMut};
 
 use crate::{NavMeshAsset, NavMeshError, NavMeshQuery};
 
-#[derive(Debug)]
-pub(crate) struct AssetBinding {
-    pub(crate) product: AssetProductRef,
-    pub(crate) revision: AssetSlotRevision,
-}
+use crate::asset::AssetBinding;
 
 impl NavMeshQuery {
     /// Installs a resident navigation product, or refreshes it if the slot revision changed.

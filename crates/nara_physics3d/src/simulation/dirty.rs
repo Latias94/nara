@@ -9,6 +9,7 @@ use bevy_ecs::{
     system::{SystemChangeTick, SystemParam, SystemState},
 };
 use nara_scene::{
+    EntityIdentity,
     components::MeshCollider3d,
     spatial::{ChildOf, Children, GlobalTransform3d, Transform3d},
 };
@@ -155,6 +156,7 @@ type TransformFilter = Or<(
 #[derive(SystemParam)]
 pub(crate) struct BodyEdits<'w, 's> {
     rigid_body: Edits<'w, 's, RigidBody3d>,
+    identity: Edits<'w, 's, EntityIdentity>,
     collider: Edits<'w, 's, Collider3d>,
     compound: Edits<'w, 's, CompoundCollider3d>,
     offset: Edits<'w, 's, ColliderOffset3d>,
@@ -226,6 +228,7 @@ impl BodyEdits<'_, '_> {
         }
         let mut missed = [
             self.rigid_body.collect(ticks, &mut scans, dirty),
+            self.identity.collect(ticks, &mut scans, dirty),
             self.collider.collect(ticks, &mut scans, dirty),
             self.compound.collect(ticks, &mut scans, dirty),
             self.offset.collect(ticks, &mut scans, dirty),

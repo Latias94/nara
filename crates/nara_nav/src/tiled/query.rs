@@ -9,10 +9,11 @@ use nara_core::Vec3;
 use crate::{
     NavAreaId, NavPath3d, NavQueryFilter, NavReachability,
     query::{
-        SearchQueue, SurfaceTriangle,
+        SurfaceTriangle,
         funnel::{self, PortalEdge},
         horizontal_rounding, signed_distance,
     },
+    search::SearchQueue,
 };
 
 use super::{
@@ -263,7 +264,12 @@ impl TiledNavMesh3d {
     }
 
     #[must_use]
-    pub fn reachability(&self, start: Vec3, goal: Vec3, max_snap_distance: f32) -> NavReachability {
+    pub fn reachability(
+        &self,
+        start: Vec3,
+        goal: Vec3,
+        max_snap_distance: f32,
+    ) -> NavReachability<NavPath3d> {
         if self.tiles.is_empty() {
             NavReachability::Unknown
         } else {

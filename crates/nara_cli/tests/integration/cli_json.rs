@@ -258,16 +258,16 @@ fn verify_checks_every_associated_navigation_recipe() {
     );
     write_verify_asset(
         root,
-        "floor.nav.ron",
+        "floor.nav3d.ron",
         VERIFY_DEPENDENCY,
-        "nara.nav-mesh",
+        "nara.nav-mesh-3d",
         "(geometry: [Cuboid(center: (0.0, -0.15, 0.0), half_extents: (4.0, 0.15, 4.0))])",
     );
     write_verify_asset(
         root,
-        "islands.nav.ron",
+        "islands.nav3d.ron",
         ISLANDS,
-        "nara.nav-mesh",
+        "nara.nav-mesh-3d",
         "(geometry: [Cuboid(center: (0.0, -0.15, 0.0), half_extents: (4.0, 0.15, 4.0)), Cuboid(center: (14.0, -0.15, 0.0), half_extents: (2.0, 0.15, 2.0))])",
     );
 
@@ -289,7 +289,7 @@ fn verify_checks_every_associated_navigation_recipe() {
         "floor".into(),
         SceneAssetRecord {
             id: floor,
-            hint: VfsPath::new("floor.nav.ron").unwrap(),
+            hint: VfsPath::new("floor.nav3d.ron").unwrap(),
         },
     );
     fs::write(root.join("assets/main.scene.ron"), scene.to_ron().unwrap()).unwrap();
@@ -329,9 +329,9 @@ fn verify_reports_a_navigation_scene_read_failure_as_a_tool_error() {
     );
     write_verify_asset(
         root,
-        "floor.nav.ron",
+        "floor.nav3d.ron",
         VERIFY_DEPENDENCY,
-        "nara.nav-mesh",
+        "nara.nav-mesh-3d",
         r#"(scenes: ["missing.scene.ron"])"#,
     );
 

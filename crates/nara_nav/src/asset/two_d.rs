@@ -9,7 +9,7 @@ use super::{
 };
 use crate::{
     NavAreaId, NavAreaMask, NavQueryError,
-    query::{AREA_COUNT, DEFAULT_AREA_COSTS, valid_cost},
+    filter::{AREA_COUNT, DEFAULT_AREA_COSTS, valid_cost},
     query2d::surface::{AnchorFeature, SurfaceIndex, orient},
 };
 

@@ -285,7 +285,7 @@ fn install_test_patrol(app: &mut App) -> GameResult<Entity> {
     app.set_asset_source(RuntimeAssetSource::from_memory_with_kinds(
         RuntimeAssetMode::Cooked,
         files,
-        [(id, NpakEntryKind::NavMesh)],
+        [(id, NpakEntryKind::NavMesh3d)],
     ))?;
     drone::install(app)?;
     let world = app.world_mut()?;

@@ -362,7 +362,8 @@ impl BoneProxy {
             material: input.spec.material,
             animated: input.animated,
             discontinuity: input.discontinuity,
-            kinematic_velocity: (input.kind == RigidBody3d::Kinematic).then(Velocity3d::default),
+            kinematic_velocity: (input.kind == RigidBody3d::KinematicPosition)
+                .then(Velocity3d::default),
             auto_joint: None,
             saved: None,
         }
@@ -373,7 +374,7 @@ impl BoneProxy {
         let Ok(mut proxy) = world.get_entity_mut(self.entity) else {
             return;
         };
-        let kinematic = input.kind == RigidBody3d::Kinematic;
+        let kinematic = input.kind == RigidBody3d::KinematicPosition;
         let snapped = self.discontinuity != input.discontinuity;
         let continuous = self.kinematic_velocity.filter(|_| !snapped);
         let velocity = continuous.map_or_else(Velocity3d::default, |last| {
@@ -586,7 +587,7 @@ fn prepare_bodies(
             kind: if owner.mode.weight() > 0.0 {
                 RigidBody3d::Dynamic
             } else {
-                RigidBody3d::Kinematic
+                RigidBody3d::KinematicPosition
             },
             groups: CollisionGroups3d::new(
                 groups.memberships.0,

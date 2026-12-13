@@ -36,7 +36,7 @@ pub enum NpakEntryKind {
     /// A complete cooked WGSL module with Fret's `QUAD_SHADER_PRELUDE` prepended.
     FretShader,
     /// An indexed walkable 3D surface encoded as NNAV.
-    NavMesh,
+    NavMesh3d,
     /// A pre-flattened runtime-instantiable prefab encoded as NPRF.
     Prefab,
     /// A baked 3D animation state/blend graph encoded as NAGR.
@@ -55,6 +55,8 @@ pub enum NpakEntryKind {
     AudioMix,
     /// A cooked NTER terrain heightfield.
     Heightfield,
+    /// An indexed walkable XY surface encoded as NNAV.
+    NavMesh2d,
     /// An extension-defined wire tag with [`CUSTOM_TAG_BIT`] set.
     Custom(u64),
 }
@@ -112,7 +114,7 @@ impl NpakEntryKind {
             Self::FretBundle => 16,
             Self::FretAtlas => 17,
             Self::FretShader => 18,
-            Self::NavMesh => 19,
+            Self::NavMesh3d => 19,
             Self::Prefab => 20,
             Self::AnimationGraph => 21,
             Self::Material3dShader => 22,
@@ -122,6 +124,7 @@ impl NpakEntryKind {
             Self::Mesh2d => 26,
             Self::AudioMix => 27,
             Self::Heightfield => 28,
+            Self::NavMesh2d => 29,
             Self::Custom(tag) => tag | CUSTOM_TAG_BIT,
         }
     }
@@ -157,7 +160,7 @@ impl NpakEntryKind {
             16 => Some(Self::FretBundle),
             17 => Some(Self::FretAtlas),
             18 => Some(Self::FretShader),
-            19 => Some(Self::NavMesh),
+            19 => Some(Self::NavMesh3d),
             20 => Some(Self::Prefab),
             21 => Some(Self::AnimationGraph),
             22 => Some(Self::Material3dShader),
@@ -167,6 +170,7 @@ impl NpakEntryKind {
             26 => Some(Self::Mesh2d),
             27 => Some(Self::AudioMix),
             28 => Some(Self::Heightfield),
+            29 => Some(Self::NavMesh2d),
             _ => Self::custom_raw(tag),
         }
     }
@@ -191,7 +195,7 @@ impl NpakEntryKind {
             Self::FretBundle => "fret_bundle",
             Self::FretAtlas => "fret_atlas",
             Self::FretShader => "fret_shader",
-            Self::NavMesh => "nav_mesh",
+            Self::NavMesh3d => "nav_mesh3d",
             Self::Prefab => "prefab",
             Self::AnimationGraph => "animation_graph",
             Self::Material3dShader => "material3d_shader",
@@ -201,6 +205,7 @@ impl NpakEntryKind {
             Self::Mesh2d => "mesh2d",
             Self::AudioMix => "audio_mix",
             Self::Heightfield => "heightfield",
+            Self::NavMesh2d => "nav_mesh2d",
             Self::Custom(_) => return None,
         })
     }

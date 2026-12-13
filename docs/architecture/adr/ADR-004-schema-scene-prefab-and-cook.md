@@ -71,7 +71,7 @@ store the codec actually used.
 | `NMAT` | PBR and unlit shading, clearcoat, sheen, and each texture slot's effective UV set and affine transform. |
 | `NIMG`, `NTLS` | Image and tileset. Images carry explicit mip counts and tightly packed levels. Tilesets and 3D materials preserve mip selection and the 1× to 16× sampler anisotropy limit. |
 | `NPAN`, `NSAN`, `NAUD` | Property animation, sprite animation, and cooked audio. |
-| `NNAV` | Bakes `.nav.ron` into little-endian 2D XY (`spade` CDT) or 3D XYZ (Recast) vertices and triangle indices with shared-edge walkable portals. `NavMeshAsset` / `NavMesh2dAsset` load the result. |
+| `NNAV` | Bakes `.nav2d.ron` to XY vertices and `.nav3d.ron` to XYZ vertices with indexed triangles and shared-edge walkable portals. NPAK v1 uses `NavMesh2d` (tag 29) and `NavMesh3d` (tag 19). |
 | `NUID`, `NUIA` | The cooked UI document (`NUID`) and cooked UI atlas (`NUIA`) carry typed resource links. |
 
 - NSCN loads typed components directly into ECS. Derived Schema declares the native Postcard

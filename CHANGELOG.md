@@ -8,8 +8,8 @@ Changes are grouped by release using [Keep a Changelog](https://keepachangelog.c
 
 - The `0.1.0` engine suite and the `headless`, `2d`, `3d`, `full-2d`, and `full-3d` profiles.
 - Fixed-step 2D and 3D runtimes with Rapier, replay, and Night Relay and Relay Vault reference games.
-- Interpolated physics poses, ECS character motors, and detailed contact and sensor events in 2D
-  and 3D. `ActionTrigger` recognizes holds, taps, and chords, and `ActionBuffer` retains presses
+- Interpolated physics poses, ECS character motors, and dimension-tagged physics events delivered
+  on fixed ticks. `ActionTrigger` recognizes holds, taps, and chords, and `ActionBuffer` retains presses
   per seat. ECS window settings synchronize with Winit at runtime.
 - A shared compiled render graph, 2D lights and particles, and 3D metallic-roughness PBR. The 3D
   path includes HDR IBL, directional cascades and local shadow atlases, 4× MSAA, skinning, custom
@@ -36,9 +36,9 @@ Changes are grouped by release using [Keep a Changelog](https://keepachangelog.c
 - Enable `debug-hud` and add `UiDebugHudPlugin` for F3 frame and GPU pass metrics and F12 inspection of game UI geometry.
 - Orbit, fly, and spring-arm cameras, with sphere-sweep collision for third-person follow. `RayPick3d`
   routes pointer input through the presented Fret overlays before collider and opt-in mesh picks.
-- `nav-3d` loads cooked NNAV surfaces, projects onto overlapping floors in 3D, and finds any-angle
-  paths. Agents support RVO avoidance, dynamic obstacles, and off-mesh links. Cook bakes `.nav.ron`
-  recipes, and `nav-bake` exposes collider and mesh baking in Rust.
+- `nav-2d` and `nav-3d` load dimension-specific NNAV surfaces for any-angle paths. Agents support
+  RVO avoidance, dynamic obstacles, and off-mesh links. Cook bakes `.nav2d.ron` and `.nav3d.ron`
+  recipes. `nav-bake-2d` and `nav-bake-3d` expose the bakers in Rust.
 - Relay Vault exercises world-terminal input, visor morphs, spatial footsteps, a navigation patrol,
   and objective outlines, fog, GTAO, decals, and pulse particles.
 
@@ -52,6 +52,11 @@ Changes are grouped by release using [Keep a Changelog](https://keepachangelog.c
   directly when assembling a custom plugin group.
 - Enable `save` explicitly when using cooked scenes in a minimal profile. Both full profiles
   include `save` and expose `IndexedDbSaveBackend` on browser Wasm.
+- In scenes and prefabs, use `nara.RigidBody2d` or `nara.RigidBody3d` with a shared `mode` field.
+  The modes are `Static`, `Dynamic`, `KinematicPosition`, and `KinematicVelocity`. For example,
+  a position-driven body is authored as `(mode: {"KinematicPosition": ()})`.
+- Read collision, sensor, contact, force, and area messages during fixed simulation. Use
+  `PhysicsDimension` to select events when both physics plugins are active.
 - Build synthetic input with `InputEdge::new` or `InputEdge::primary`. Use `with_keyboard_context`
   to record layout information when forwarding native key events or their paired text.
 - Declare custom `RenderPass::scratch_textures` from its world and frame packet before preparation.

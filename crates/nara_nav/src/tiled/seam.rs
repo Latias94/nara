@@ -173,7 +173,7 @@ impl NavMeshTile3d {
         }
     }
 
-    #[cfg(feature = "nav-bake")]
+    #[cfg(feature = "bake-3d")]
     pub(super) fn clipped(mesh: NavMeshAsset) -> Self {
         Self {
             clipped: true,

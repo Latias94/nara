@@ -1,13 +1,10 @@
 use std::{collections::BTreeSet, ops::Add};
 
-use nara_ecs::{
-    Entity,
-    bevy_ecs::{self, message::Message},
-};
+use nara_ecs::Entity;
 use nara_reflect::SchemaValue;
 
 /// How a physics area contributes to one property. Evaluate areas from highest to lowest
-/// priority, with ascending Bevy entity order breaking ties.
+/// priority, with ascending entity UUID breaking ties. Areas without a UUID follow in entity order.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, SchemaValue)]
 pub enum PhysicsAreaOverrideMode {
     /// Add to the property's base and any other combined contributions.
@@ -23,22 +20,6 @@ pub enum PhysicsAreaOverrideMode {
     #[schema(discriminant = 2)]
     ReplaceAndStop,
 }
-
-macro_rules! area_event {
-    ($name:ident, $dimension:literal) => {
-        #[doc = concat!("A dynamic body entered or left an enabled ", $dimension, " physics area.")]
-        /// Transitions at each fixed-step boundary are ordered by area and body entity. Exit
-        /// events can refer to entities that have already been despawned.
-        #[derive(Message, Clone, Copy, Debug, PartialEq, Eq)]
-        pub enum $name {
-            Entered { area: Entity, body: Entity },
-            Exited { area: Entity, body: Entity },
-        }
-    };
-}
-
-area_event!(PhysicsAreaEvent2d, "2D");
-area_event!(PhysicsAreaEvent3d, "3D");
 
 /// Resolves a single property from contributions submitted in descending priority order.
 pub struct AreaProperty<T> {

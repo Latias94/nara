@@ -32,7 +32,7 @@ editor-play = [
     "dep:nara_manifest",
     "nara/asset-image-import",
     "nara/audio-authoring",
-    "nara/nav-bake",
+    "nara/nav-bake-3d",
     "nara/scene-cook",
     "nara/shader-authoring",
     "nara/supervised-play",

@@ -495,9 +495,9 @@ impl RagdollProof {
             distinct_bodies: 0,
             joints: 0,
             was_dynamic: false,
-            was_kinematic: bodies
-                .iter()
-                .all(|&body| world.get::<RigidBody3d>(body) == Some(&RigidBody3d::Kinematic)),
+            was_kinematic: bodies.iter().all(|&body| {
+                world.get::<RigidBody3d>(body) == Some(&RigidBody3d::KinematicPosition)
+            }),
             rest_start: None,
             rest_drift: 0.0,
             rest_rotation: 0.0,
@@ -650,9 +650,9 @@ impl RagdollProof {
             .proxy_bodies(world)
             .ok_or("missing reset ragdoll proxy")?;
         let reused = reset_bodies == self.bodies
-            && reset_bodies
-                .into_iter()
-                .all(|body| world.get::<RigidBody3d>(body) == Some(&RigidBody3d::Kinematic));
+            && reset_bodies.into_iter().all(|body| {
+                world.get::<RigidBody3d>(body) == Some(&RigidBody3d::KinematicPosition)
+            });
         println!(
             "Ragdoll | {} distinct bodies, {} distinct joints | minimum inherited speed {:.6} m/s, spin {:.6} rad/s | max handoff error {:.8} m/s, {:.8} rad/s",
             self.distinct_bodies,

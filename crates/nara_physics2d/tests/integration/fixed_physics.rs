@@ -1,3 +1,5 @@
+use nara_physics::PhysicsDimension;
+
 use std::{f32::consts::FRAC_PI_2, time::Duration};
 
 use nara_app::{App, CoreStage, FixedTime};
@@ -105,7 +107,11 @@ fn dynamics_use_the_fixed_delta_and_resolve_contacts_before_writing_back() {
     let (first, second) = pair(floor, ball);
     assert_eq!(
         app.world().resource::<CollisionLog>().0,
-        [CollisionEvent::Started(first, second)]
+        [CollisionEvent::Started {
+            dimension: PhysicsDimension::TwoD,
+            a: first,
+            b: second
+        }]
     );
 
     app.world_mut()
@@ -118,8 +124,16 @@ fn dynamics_use_the_fixed_delta_and_resolve_contacts_before_writing_back() {
     assert_eq!(
         app.world().resource::<CollisionLog>().0,
         [
-            CollisionEvent::Started(first, second),
-            CollisionEvent::Stopped(first, second)
+            CollisionEvent::Started {
+                dimension: PhysicsDimension::TwoD,
+                a: first,
+                b: second
+            },
+            CollisionEvent::Stopped {
+                dimension: PhysicsDimension::TwoD,
+                a: first,
+                b: second
+            }
         ],
     );
 }
@@ -136,7 +150,7 @@ fn kinematic_targets_follow_the_propagated_parent_and_receive_sensor_events() {
         .world_mut()
         .unwrap()
         .spawn((
-            RigidBody2d::Kinematic,
+            RigidBody2d::KinematicPosition,
             CIRCLE,
             Transform2d::from_xy(1.0, 0.0),
             ChildOf(parent),
@@ -184,7 +198,11 @@ fn kinematic_targets_follow_the_propagated_parent_and_receive_sensor_events() {
     let (first, second) = pair(actor, sensor);
     assert_eq!(
         app.world().resource::<CollisionLog>().0,
-        [CollisionEvent::Started(first, second)]
+        [CollisionEvent::Started {
+            dimension: PhysicsDimension::TwoD,
+            a: first,
+            b: second
+        }]
     );
     assert!(app.world_mut().unwrap().despawn(sensor));
     let replacement = app
@@ -196,12 +214,70 @@ fn kinematic_targets_follow_the_propagated_parent_and_receive_sensor_events() {
     let events = &app.world().resource::<CollisionLog>().0;
     let (replaced_first, replaced_second) = pair(actor, replacement);
     assert_eq!(events.len(), 3);
-    assert!(events[1..].contains(&CollisionEvent::Stopped(first, second)));
-    assert!(events[1..].contains(&CollisionEvent::Started(replaced_first, replaced_second)));
+    assert!(events[1..].contains(&CollisionEvent::Stopped {
+        dimension: PhysicsDimension::TwoD,
+        a: first,
+        b: second
+    }));
+    assert!(events[1..].contains(&CollisionEvent::Started {
+        dimension: PhysicsDimension::TwoD,
+        a: replaced_first,
+        b: replaced_second
+    }));
 }
 
 #[test]
-fn collision_messages_survive_every_fixed_tick_of_a_catch_up_frame() {
+fn velocity_kinematic_schema_v1_drives_root_poses() {
+    let mode = ComponentValue::map([(
+        "mode",
+        ComponentValue::map([("KinematicVelocity", ComponentValue::Null)]),
+    )]);
+    assert_eq!(RigidBody2d::type_schema().unwrap().version().0, 1);
+    let body = RigidBody2d::decode_component((&mode).into()).unwrap();
+    assert_eq!(body, RigidBody2d::KinematicVelocity);
+
+    let mut app = physics_app();
+    let world = app.world_mut().unwrap();
+    let velocity = Velocity2d {
+        linear: Vec2::X * 5.0,
+        angular: 2.0,
+    };
+    let parent = world.spawn(Transform2d::default()).id();
+    let actor = world.spawn((body, CIRCLE, velocity, ChildOf(parent))).id();
+    let step = Duration::from_millis(10);
+    app.step_fixed(step).unwrap();
+    assert_eq!(
+        app.world().resource::<PhysicsWorld2d>().body_error(actor),
+        Some(PhysicsError::ParentedVelocityKinematic)
+    );
+
+    app.world_mut()
+        .unwrap()
+        .entity_mut(actor)
+        .remove::<ChildOf>();
+    app.step_fixed(step).unwrap();
+    let pose = *app.world().get::<Transform2d>(actor).unwrap();
+    assert!(
+        pose.translation
+            .abs_diff_eq(velocity.linear * step.as_secs_f32(), 1.0e-5)
+    );
+    // The solver linearizes rotation over its substeps.
+    let angle = velocity.angular * step.as_secs_f32();
+    assert!((pose.rotation - angle).abs() < 1.0e-5, "{pose:?}");
+    assert_eq!(app.world().get::<Velocity2d>(actor), Some(&velocity));
+
+    app.world_mut()
+        .unwrap()
+        .entity_mut(actor)
+        .remove::<Velocity2d>();
+    app.step_fixed(step).unwrap();
+    let stopped = app.world().get::<Transform2d>(actor).unwrap();
+    assert!(stopped.translation.abs_diff_eq(pose.translation, 1.0e-5));
+    assert!((stopped.rotation - pose.rotation).abs() < 1.0e-5);
+}
+
+#[test]
+fn collision_readers_observe_every_tick_and_queues_expire_during_catch_up() {
     let mut app = physics_app();
     let timestep = Duration::from_millis(10);
     app.insert_resource(
@@ -215,7 +291,7 @@ fn collision_messages_survive_every_fixed_tick_of_a_catch_up_frame() {
     let actor = app
         .world_mut()
         .unwrap()
-        .spawn((RigidBody2d::Kinematic, CIRCLE))
+        .spawn((RigidBody2d::KinematicPosition, CIRCLE))
         .id();
     let (first, second) = pair(actor, sensor);
     app.add_systems(
@@ -238,9 +314,17 @@ fn collision_messages_survive_every_fixed_tick_of_a_catch_up_frame() {
         CoreStage::FixedUpdate,
         (move |time: Res<FixedTime>, mut events: MessageReader<nara_physics::CollisionEvent>| {
             let expected = if time.tick() % 2 == 1 {
-                CollisionEvent::Started(first, second)
+                CollisionEvent::Started {
+                    dimension: PhysicsDimension::TwoD,
+                    a: first,
+                    b: second,
+                }
             } else {
-                CollisionEvent::Stopped(first, second)
+                CollisionEvent::Stopped {
+                    dimension: PhysicsDimension::TwoD,
+                    a: first,
+                    b: second,
+                }
             };
             let mut observed = events.read().copied();
             assert_eq!(observed.next(), Some(expected));
@@ -252,10 +336,26 @@ fn collision_messages_survive_every_fixed_tick_of_a_catch_up_frame() {
 
     app.update_with_delta(timestep * 4).unwrap();
     let expected = [
-        CollisionEvent::Started(first, second),
-        CollisionEvent::Stopped(first, second),
-        CollisionEvent::Started(first, second),
-        CollisionEvent::Stopped(first, second),
+        CollisionEvent::Started {
+            dimension: PhysicsDimension::TwoD,
+            a: first,
+            b: second,
+        },
+        CollisionEvent::Stopped {
+            dimension: PhysicsDimension::TwoD,
+            a: first,
+            b: second,
+        },
+        CollisionEvent::Started {
+            dimension: PhysicsDimension::TwoD,
+            a: first,
+            b: second,
+        },
+        CollisionEvent::Stopped {
+            dimension: PhysicsDimension::TwoD,
+            a: first,
+            b: second,
+        },
     ];
     let buffered = |app: &App| {
         MessageCursor::default()
@@ -266,18 +366,15 @@ fn collision_messages_survive_every_fixed_tick_of_a_catch_up_frame() {
             .copied()
             .collect::<Vec<_>>()
     };
-    assert_eq!(buffered(&app), expected);
+    assert_eq!(buffered(&app), expected[3..]);
     assert_eq!(app.world().resource::<CollisionLog>().0, expected);
 
     app.update_with_delta(Duration::ZERO).unwrap();
-    assert_eq!(buffered(&app), expected);
+    assert_eq!(buffered(&app), expected[3..]);
     app.step_fixed(timestep).unwrap();
-    assert_eq!(
-        buffered(&app),
-        [expected.as_slice(), &expected[..1]].concat()
-    );
+    assert_eq!(buffered(&app), expected[..1]);
     app.step_fixed(timestep).unwrap();
-    assert_eq!(buffered(&app), expected[..2]);
+    assert_eq!(buffered(&app), expected[1..2]);
 }
 
 #[test]
@@ -286,7 +383,7 @@ fn ccd_can_be_enabled_and_removed_on_a_live_projectile() {
     // Fast dynamic bodies sweep static colliders automatically in Rapier 0.36; use a kinematic
     // thin obstacle so toggling Ccd2d distinguishes continuous vs discrete stepping.
     app.world_mut().unwrap().spawn((
-        RigidBody2d::Kinematic,
+        RigidBody2d::KinematicPosition,
         Collider2d::Box {
             half_extents: Vec2::new(0.025, 2.0),
         },
@@ -504,10 +601,10 @@ fn joints_retry_missing_bodies_and_discard_errors_when_the_owner_despawns() {
 fn changing_joint_contacts_refreshes_an_existing_collider_pair() {
     let mut app = physics_app();
     let world = app.world_mut().unwrap();
-    let left = world.spawn((RigidBody2d::Kinematic, CIRCLE)).id();
+    let left = world.spawn((RigidBody2d::KinematicPosition, CIRCLE)).id();
     let right = world
         .spawn((
-            RigidBody2d::Kinematic,
+            RigidBody2d::KinematicPosition,
             CIRCLE,
             Transform2d::from_xy(0.4, 0.0),
         ))
@@ -526,9 +623,21 @@ fn changing_joint_contacts_refreshes_an_existing_collider_pair() {
     assert_eq!(
         app.world().resource::<CollisionLog>().0,
         [
-            CollisionEvent::Started(first, second),
-            CollisionEvent::Stopped(first, second),
-            CollisionEvent::Started(first, second),
+            CollisionEvent::Started {
+                dimension: PhysicsDimension::TwoD,
+                a: first,
+                b: second
+            },
+            CollisionEvent::Stopped {
+                dimension: PhysicsDimension::TwoD,
+                a: first,
+                b: second
+            },
+            CollisionEvent::Started {
+                dimension: PhysicsDimension::TwoD,
+                a: first,
+                b: second
+            },
         ]
     );
 }
@@ -554,7 +663,7 @@ fn native_queries_use_the_committed_world_and_apply_entity_and_sensor_filters() 
     let actor = app
         .world_mut()
         .unwrap()
-        .spawn((CIRCLE, RigidBody2d::Kinematic))
+        .spawn((CIRCLE, RigidBody2d::KinematicPosition))
         .id();
     let solids = PhysicsQueryFilter2d {
         exclude: Some(actor),
@@ -737,7 +846,7 @@ fn bilateral_masks_update_contacts_and_committed_queries() {
         .world_mut()
         .unwrap()
         .spawn((
-            RigidBody2d::Kinematic,
+            RigidBody2d::KinematicPosition,
             CIRCLE,
             Transform2d::from_xy(2.0, 0.0),
             actor_groups,
@@ -800,7 +909,11 @@ fn bilateral_masks_update_contacts_and_committed_queries() {
     let (first, second) = pair(actor, wall);
     assert_eq!(
         app.world().resource::<CollisionLog>().0,
-        [CollisionEvent::Started(first, second)]
+        [CollisionEvent::Started {
+            dimension: PhysicsDimension::TwoD,
+            a: first,
+            b: second
+        }]
     );
 
     app.world_mut()
@@ -826,8 +939,16 @@ fn bilateral_masks_update_contacts_and_committed_queries() {
     assert_eq!(
         app.world().resource::<CollisionLog>().0,
         [
-            CollisionEvent::Started(first, second),
-            CollisionEvent::Stopped(first, second),
+            CollisionEvent::Started {
+                dimension: PhysicsDimension::TwoD,
+                a: first,
+                b: second
+            },
+            CollisionEvent::Stopped {
+                dimension: PhysicsDimension::TwoD,
+                a: first,
+                b: second
+            },
         ]
     );
 
@@ -839,7 +960,11 @@ fn bilateral_masks_update_contacts_and_committed_queries() {
     assert_eq!(ray(&app, filter), Some(wall));
     assert_eq!(
         app.world().resource::<CollisionLog>().0.last(),
-        Some(&CollisionEvent::Started(first, second))
+        Some(&CollisionEvent::Started {
+            dimension: PhysicsDimension::TwoD,
+            a: first,
+            b: second
+        })
     );
 }
 

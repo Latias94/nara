@@ -83,8 +83,10 @@ pub(in crate::delivery) fn registry() -> Result<ImporterRegistry, ImportError> {
     #[cfg(feature = "3d")]
     material3d::register(&mut importers)?;
     nara_ui::authoring::register_fret_importers(&mut importers)?;
+    #[cfg(feature = "2d")]
+    nara_nav::bake::register_nav_2d_importer(&mut importers)?;
     #[cfg(feature = "3d")]
-    nara_nav::bake::register_nav_importers(&mut importers)?;
+    nara_nav::bake::register_nav_3d_importer(&mut importers)?;
     register_audio_importer(&mut importers)?;
     nara_audio::register_audio_mix_importer(&mut importers)?;
     nara_content::loc::register_localization_importer(&mut importers)?;

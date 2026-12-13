@@ -6,6 +6,8 @@ use bevy_ecs::{
     prelude::{Entity, Resource},
 };
 use nara_core::{Mat3, Vec3};
+use nara_physics::{ContactEvent, ContactPair};
+use nara_scene::EntityOrderKey;
 use rapier3d::{
     math::Pose,
     prelude::{ColliderHandle, PhysicsWorld, RigidBodyHandle, RigidBodyType},
@@ -29,8 +31,6 @@ mod tests;
 
 use areas::AreaState;
 pub(crate) use dirty::{collect_body_edits, register_structural_edits};
-pub(crate) use events::advance_contact_events;
-pub use events::{ContactEvent3d, ContactForceEvent3d, ContactPair3d};
 use hierarchy::HierarchyPosition;
 pub(super) use hierarchy::{SpatialAncestors, composed_pose, spatial_ancestors};
 use interpolation::PreviousPhysicsPose3d;
@@ -48,7 +48,8 @@ pub struct PhysicsWorld3d {
     areas: AreaState,
     bodies: EntityHashMap<BodyEntry>,
     collider_entities: HashMap<ColliderHandle, Entity>,
-    active_contacts: HashMap<(Entity, Entity, bool), ContactPair3d>,
+    active_contacts: HashMap<(Entity, Entity, bool), ContactPair<Vec3>>,
+    pending_rebase_contacts: Vec<ContactEvent>,
     removed_colliders: Vec<ColliderHandle>,
     visual_bodies: Vec<Entity>,
     moving_bodies: Vec<Entity>,
@@ -146,7 +147,7 @@ impl PhysicsWorld3d {
             let body = match self.native.bodies[entry.handle].body_type() {
                 RigidBodyType::Fixed => RigidBody3d::Static,
                 RigidBodyType::Dynamic | RigidBodyType::SoftFrame => RigidBody3d::Dynamic,
-                RigidBodyType::KinematicPositionBased => RigidBody3d::Kinematic,
+                RigidBodyType::KinematicPositionBased => RigidBody3d::KinematicPosition,
                 RigidBodyType::KinematicVelocityBased => RigidBody3d::KinematicVelocity,
             };
             Some(ColliderGeometry3d {
@@ -180,6 +181,10 @@ impl PhysicsWorld3d {
         self.collider_entities.get(&handle).copied()
     }
 
+    pub(super) fn entity_order(&self, entity: Entity) -> EntityOrderKey {
+        self.bodies[&entity].order
+    }
+
     pub(super) fn body_handle(&self, entity: Entity) -> Option<RigidBodyHandle> {
         self.bodies.get(&entity).map(|entry| entry.handle)
     }
@@ -202,6 +207,7 @@ struct BodyEntry {
     handle: RigidBodyHandle,
     collider: Option<BodyCollider>,
     pose: PreviousPhysicsPose3d,
+    order: EntityOrderKey,
     // The last authored target in the physics basis, with the child offset retained.
     parented_position: Option<HierarchyPosition>,
     transform_written: Option<Tick>,

@@ -81,7 +81,8 @@ fn default_registry_uses_the_authoring_table_for_registered_and_reserved_suffixe
             asset::PROPERTY_ANIMATION_IMPORTER,
             asset::PROPERTY_ANIMATION_EXTENSIONS,
         ),
-        (asset::NAV_MESH_IMPORTER, asset::NAV_MESH_EXTENSIONS),
+        (asset::NAV_MESH_2D_IMPORTER, asset::NAV_MESH_2D_EXTENSIONS),
+        (asset::NAV_MESH_3D_IMPORTER, asset::NAV_MESH_3D_EXTENSIONS),
         (asset::SHADER_IMPORTER, asset::SHADER_EXTENSIONS),
         (asset::WESL_SHADER_IMPORTER, asset::WESL_SHADER_EXTENSIONS),
         (
@@ -2795,7 +2796,7 @@ fn wave7_tileset_rules_mesh2d_nav2d_and_timeline_cook_and_pack_end_to_end() {
         tilemap::{TileIndex, TileSetAsset, TileSetLoader, TileTerrainId},
     };
     use nara_core::Vec2;
-    use nara_nav::{Nav2dPlugin, NavMesh2dAsset, NavMesh2dQuery, NavMeshDimension, NavQueryFilter};
+    use nara_nav::{Nav2dPlugin, NavMesh2dAsset, NavMesh2dQuery, NavQueryFilter};
     use nara_render_data::mesh2d::{Mesh2dAsset, Mesh2dLoader, Mesh2dSource};
     use nara_scene::{authoring::SceneEntity, spatial::Transform2d};
 
@@ -2906,19 +2907,17 @@ fn wave7_tileset_rules_mesh2d_nav2d_and_timeline_cook_and_pack_end_to_end() {
     .unwrap();
 
     fs::write(
-        assets.join("arena2d.nav.ron"),
+        assets.join("arena.nav2d.ron"),
         r#"(
     version: 1,
-    two_d: Some((
-        walkable: [[(0.0, 0.0), (10.0, 0.0), (10.0, 10.0), (0.0, 10.0)]],
-        settings: (agent_radius: 0.25),
-    )),
+    walkable: [[(0.0, 0.0), (10.0, 0.0), (10.0, 10.0), (0.0, 10.0)]],
+    settings: (agent_radius: 0.25),
 )"#,
     )
     .unwrap();
     fs::write(
-        assets.join("arena2d.nav.ron.meta"),
-        format!(r#"AssetMeta(id: "{NAV2D_ID}", importer: "nara.nav-mesh", settings: ())"#),
+        assets.join("arena.nav2d.ron.meta"),
+        format!(r#"AssetMeta(id: "{NAV2D_ID}", importer: "nara.nav-mesh-2d", settings: ())"#),
     )
     .unwrap();
 
@@ -2975,13 +2974,9 @@ fn wave7_tileset_rules_mesh2d_nav2d_and_timeline_cook_and_pack_end_to_end() {
     assert_eq!(&tileset_bytes[..6], b"NTLS\x01\x00");
 
     let nav_bytes = archive
-        .read_kind(NAV2D_ID.parse().unwrap(), NpakEntryKind::NavMesh)
+        .read_kind(NAV2D_ID.parse().unwrap(), NpakEntryKind::NavMesh2d)
         .unwrap();
-    assert_eq!(&nav_bytes[..4], b"NNAV");
-    assert_eq!(
-        nara_nav::validate_cooked_nav_mesh(&nav_bytes).unwrap(),
-        NavMeshDimension::TwoD
-    );
+    assert_eq!(&nav_bytes[..12], b"NNAV\x01\0\0\0\x02\0\0\0");
 
     let timeline_bytes = archive
         .read_kind(TIMELINE_ID.parse().unwrap(), NpakEntryKind::Timeline)

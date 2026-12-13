@@ -17,7 +17,7 @@ use nara::{
         authoring::{
             SceneAssetRecord, SceneComponent, SceneDocument, SceneEntity, builtin_component_schemas,
         },
-        components::{Collider3dSource, ModelScene3dSource, RigidBody3dSource},
+        components::{Collider3dSource, ModelScene3dSource, RigidBody3d},
     },
 };
 use nara_cook::{delivery::cook_project, process::ProjectTrust};
@@ -191,7 +191,7 @@ fn snapshot_mount_imports_project_products_without_an_archive() -> GameResult<()
 
     let scene = product(&source, VAULT_SCENE, NpakEntryKind::Scene)?;
     assert!(scene.starts_with(b"NSCN"));
-    let nav = product(&source, drone::VAULT_NAV, NpakEntryKind::NavMesh)?;
+    let nav = product(&source, drone::VAULT_NAV, NpakEntryKind::NavMesh3d)?;
     assert!(!NavMeshAsset::from_cooked(&nav)?.triangles().is_empty());
     assert!(!root.join(".nara").exists());
     let app = room_app(&source)?;
@@ -465,7 +465,7 @@ fn unsaved_room_edits_drive_snapshot_play_and_match_the_shipping_archive() -> Ga
         let unflattened = editor_play::mount_snapshot(root, &scene_path, None)?;
         for (id, kind) in [
             (VAULT_SCENE, NpakEntryKind::Scene),
-            (drone::VAULT_NAV, NpakEntryKind::NavMesh),
+            (drone::VAULT_NAV, NpakEntryKind::NavMesh3d),
         ] {
             assert_eq!(product(&unflattened, id, kind)?, product(&base, id, kind)?);
         }
@@ -483,7 +483,7 @@ fn unsaved_room_edits_drive_snapshot_play_and_match_the_shipping_archive() -> Ga
         assert_eq!(phase(&baseline), Phase::ChargeGate);
         (
             straight,
-            product(&base, drone::VAULT_NAV, NpakEntryKind::NavMesh)?,
+            product(&base, drone::VAULT_NAV, NpakEntryKind::NavMesh3d)?,
         )
     };
 
@@ -498,7 +498,7 @@ fn unsaved_room_edits_drive_snapshot_play_and_match_the_shipping_archive() -> Ga
         assert_detour(&app, &straight, &detour)?;
         (
             detour,
-            product(&preview, drone::VAULT_NAV, NpakEntryKind::NavMesh)?,
+            product(&preview, drone::VAULT_NAV, NpakEntryKind::NavMesh3d)?,
         )
     };
     assert_ne!(base_nav, moved_nav);
@@ -509,7 +509,7 @@ fn unsaved_room_edits_drive_snapshot_play_and_match_the_shipping_archive() -> Ga
         let preview = mount(&session, &prefabs, root, &snapshot_path)?;
         assert_eq!(fs::read(&scene_path)?, saved_source);
         assert_eq!(
-            product(&preview, drone::VAULT_NAV, NpakEntryKind::NavMesh)?,
+            product(&preview, drone::VAULT_NAV, NpakEntryKind::NavMesh3d)?,
             moved_nav
         );
         (
@@ -537,7 +537,7 @@ fn unsaved_room_edits_drive_snapshot_play_and_match_the_shipping_archive() -> Ga
         preview_scene
     );
     assert_eq!(
-        product(&shipping, drone::VAULT_NAV, NpakEntryKind::NavMesh)?,
+        product(&shipping, drone::VAULT_NAV, NpakEntryKind::NavMesh3d)?,
         moved_nav
     );
     let shipping_pickup = verify_moved_room(&shipping, old_station, old_cell, &detour)?;
@@ -705,13 +705,8 @@ fn malformed_snapshots_report_room_contract_violations() -> GameResult<()> {
         reject_room(&scaled, &format!("resize via Collider3dSource.{size}"))?;
 
         let mut dynamic = document.clone();
-        authored_row(&mut dynamic, id).set(&RigidBody3dSource {
-            mode: "dynamic".into(),
-        })?;
-        reject_room(
-            &dynamic,
-            &format!("{name} must use a static RigidBody3dSource"),
-        )?;
+        authored_row(&mut dynamic, id).set(&RigidBody3d::Dynamic)?;
+        reject_room(&dynamic, &format!("{name} must use a static RigidBody3d"))?;
 
         let mut missing = document.clone();
         missing.entities.retain(|row| row.id != id);

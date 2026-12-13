@@ -9,7 +9,7 @@ use nara_scene::{
     authoring::{
         RawRon, SceneComponent, SceneComponentError, SceneDocument, SceneEntity, UnknownComponent,
     },
-    components::{Collider3dSource, RigidBody3dSource, Sensor3d},
+    components::{Collider3dSource, RigidBody3d, Sensor3d},
     spatial::{ChildOf, Transform3d},
 };
 
@@ -119,10 +119,12 @@ fn only_default_and_explicit_static_solid_colliders_contribute() {
         .map(|index| cuboid(index, Vec3::X * f32::from(index) * 3.0, Vec3::ONE))
         .collect();
     rows[2].set(&Sensor3d).unwrap();
-    for (index, mode) in [(1, "static"), (3, "dynamic"), (4, "kinematic")] {
-        rows[index]
-            .set(&RigidBody3dSource { mode: mode.into() })
-            .unwrap();
+    for (index, body) in [
+        (1, RigidBody3d::Static),
+        (3, RigidBody3d::Dynamic),
+        (4, RigidBody3d::KinematicPosition),
+    ] {
+        rows[index].set(&body).unwrap();
     }
 
     let mut actual = NavBakeGeometry::default();
@@ -289,7 +291,7 @@ fn moving_an_authored_obstacle_changes_the_cooked_mesh_and_forces_a_detour() {
 
 fn recipe_meta() -> AssetMeta {
     AssetMeta::from_ron(
-        r#"AssetMeta(id: "0193f300-657f-7000-8000-000000000042", importer: "nara.nav-mesh", settings: ())"#,
+        r#"AssetMeta(id: "0193f300-657f-7000-8000-000000000042", importer: "nara.nav-mesh-3d", settings: ())"#,
     )
     .unwrap()
 }

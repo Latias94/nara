@@ -97,7 +97,7 @@ projectile triggers the relay through the shared collision event stream and rele
 joint. An oriented camera supplies the spatial audio listener. The Vorbis and Opus music tracks
 crossfade when the gate opens, and pausing suspends the master bus.
 
-The maintenance drone follows Polyanya routes over the cooked `vault.nav.ron` surface. Its patrol
+The maintenance drone follows Polyanya routes over the cooked `vault.nav3d.ron` surface. Its patrol
 stays on the near side of the movable gate and routes around the static maintenance station.
 
 To regenerate the original game assets, run `python reference-game-3d/tools/generate_assets.py`

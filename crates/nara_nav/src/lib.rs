@@ -1,41 +1,56 @@
 //! Cooked walkable surfaces, any-angle paths, and fixed-step crowd steering.
 //!
-//! For XY games, install [`Nav2dPlugin`] and use a [`NavMesh2dQuery`] to find paths for
-//! [`NavAgent2d`]. With `nav-bake`, `bake_nav_mesh_2d` builds the
-//! mesh from code-first obstacles, tile grids, or authored contours.
-//!
-//! For 3D games, install [`Nav3dPlugin`] and insert a [`NavMeshQuery`] built from a cooked
-//! mesh. Bind a resident product with [`NavMeshQuery::refresh_from_assets`] to follow reloads.
-//! Use [`NavAgent3d::autonomous`] to drive a transform, or advance a path manually with
-//! [`NavAgent3d::set_path`] and [`NavAgent3d::advance`]. [`TiledNavMesh3dPlugin`] adds streamed
-//! tile updates and dynamic carving, with live [`TiledNavMeshBakeSettings`].
+//! Enable `2d` for XY navigation or `3d` for XYZ navigation and streamed tiles.
+//! `bake-2d` adds contour and tile-grid baking. `bake-3d` adds Recast baking and
+//! dynamic tile carving. Install `Nav2dPlugin` or `Nav3dPlugin` to load cooked products
+//! and run fixed-step steering.
+
+#![cfg(any(feature = "2d", feature = "3d"))]
 
 mod asset;
-#[cfg(feature = "nav-bake")]
+#[cfg(any(feature = "bake-2d", feature = "bake-3d"))]
 pub mod bake;
+mod filter;
+mod orca;
+#[cfg(feature = "3d")]
 mod origin;
+#[cfg(feature = "3d")]
 mod query;
+#[cfg(feature = "2d")]
 mod query2d;
+mod search;
+#[cfg(feature = "3d")]
 mod steering;
+#[cfg(feature = "2d")]
 mod steering2d;
+#[cfg(feature = "3d")]
 mod tiled;
 
-pub use asset::{
-    NavMesh2dAsset, NavMeshAsset, NavMeshDimension, NavMeshError, OffMeshLink2d,
-    validate_cooked_nav_mesh,
-};
-#[cfg(feature = "nav-bake")]
+#[cfg(feature = "3d")]
+pub use asset::NavMeshAsset;
+pub use asset::NavMeshError;
+#[cfg(feature = "2d")]
+pub use asset::{NavMesh2dAsset, OffMeshLink2d};
+#[cfg(feature = "bake-3d")]
 pub use bake::RerecastTileBaker;
-pub use query::{
-    NavAreaId, NavAreaMask, NavMeshQuery, NavPath3d, NavPathLink, NavPathResult, NavQueryError,
-    NavQueryFilter, NavRaycastHit, NavRaycastOutcome, NavReachability, OffMeshLink3d,
-    OffMeshLinkId,
+#[cfg(feature = "3d")]
+pub use filter::OffMeshLink3d;
+pub use filter::{
+    NavAreaId, NavAreaMask, NavQueryError, NavQueryFilter, NavReachability, OffMeshLinkId,
 };
+#[cfg(feature = "3d")]
+pub use query::{
+    NavMeshQuery, NavPath3d, NavPathLink, NavPathResult, NavRaycastHit, NavRaycastOutcome,
+};
+#[cfg(feature = "2d")]
 pub use query2d::{
     NavMesh2dQuery, NavPath2d, NavPath2dResult, NavPathLink2d, NavRaycastHit2d, NavRaycastOutcome2d,
 };
+#[cfg(feature = "3d")]
 pub use steering::{NavAgent3d, NavObstacle3d, NavUpdateSet};
+#[cfg(feature = "2d")]
 pub use steering2d::{Nav2dUpdateSet, NavAgent2d, NavObstacle2d};
+#[cfg(feature = "3d")]
 pub use tiled::{
     DirtyNavTiles, NavMeshTile3d, NavObstacleShape3d, NavTileBakeError, NavTileBakeFocus,
     NavTileBakeRequest, NavTileBaker, NavTileBounds, NavTileConfig, NavTileCoord, NavTileError,
@@ -43,47 +58,60 @@ pub use tiled::{
     TiledNavMeshBakeSettings, TiledNavMeshStats, TiledNavRaycastHit, TiledNavRaycastOutcome,
 };
 
-/// Path queries, steering, and navigation plugins for XY and three-dimensional worlds.
+/// Path queries, steering, and plugins for the selected navigation dimensions.
 pub mod prelude {
-    pub use crate::{
-        DirtyNavTiles, Nav2dPlugin, Nav2dUpdateSet, Nav3dPlugin, NavAgent2d, NavAgent3d, NavAreaId,
-        NavAreaMask, NavMesh2dAsset, NavMesh2dQuery, NavMeshAsset, NavMeshDimension, NavMeshError,
-        NavMeshQuery, NavMeshTile3d, NavObstacle2d, NavObstacle3d, NavObstacleShape3d, NavPath2d,
-        NavPath2dResult, NavPath3d, NavPathLink, NavPathLink2d, NavPathResult, NavQueryError,
-        NavQueryFilter, NavRaycastHit, NavRaycastHit2d, NavRaycastOutcome, NavRaycastOutcome2d,
-        NavReachability, NavTileBaker, NavTileConfig, NavTileCoord, NavUpdateSet, OffMeshLink2d,
-        OffMeshLink3d, OffMeshLinkId, TiledNavMesh3d, TiledNavMesh3dPlugin,
-        TiledNavMeshBakeSettings,
+    #[cfg(feature = "bake-2d")]
+    pub use crate::bake::{
+        NavAreaPolygon2d, NavBake2dError, NavBake2dInput, NavBake2dSettings, bake_nav_mesh_2d,
     };
-    #[cfg(feature = "nav-bake")]
+    #[cfg(feature = "3d")]
+    pub use crate::{
+        DirtyNavTiles, Nav3dPlugin, NavAgent3d, NavMeshAsset, NavMeshQuery, NavMeshTile3d,
+        NavObstacle3d, NavObstacleShape3d, NavPath3d, NavPathLink, NavPathResult, NavRaycastHit,
+        NavRaycastOutcome, NavTileBaker, NavTileConfig, NavTileCoord, NavUpdateSet, OffMeshLink3d,
+        TiledNavMesh3d, TiledNavMesh3dPlugin, TiledNavMeshBakeSettings,
+    };
+    #[cfg(feature = "2d")]
+    pub use crate::{
+        Nav2dPlugin, Nav2dUpdateSet, NavAgent2d, NavMesh2dAsset, NavMesh2dQuery, NavObstacle2d,
+        NavPath2d, NavPath2dResult, NavPathLink2d, NavRaycastHit2d, NavRaycastOutcome2d,
+        OffMeshLink2d,
+    };
+    pub use crate::{
+        NavAreaId, NavAreaMask, NavMeshError, NavQueryError, NavQueryFilter, NavReachability,
+        OffMeshLinkId,
+    };
+    #[cfg(feature = "bake-3d")]
     pub use crate::{
         RerecastTileBaker,
-        bake::{
-            NavAreaPolygon2d, NavBake2dError, NavBake2dInput, NavBake2dSettings, NavBakeGeometry,
-            NavBakeSettings, bake_nav_mesh_2d,
-        },
+        bake::{NavBakeGeometry, NavBakeSettings},
     };
 }
 
 use nara_app::{
-    App, CoreStage, FixedUpdateSet, FrameIntent, FrameIntentSet, Plugin, PluginCategory,
-    PluginDeclaration, PluginError, PluginId,
+    App, CoreStage, FixedUpdateSet, Plugin, PluginCategory, PluginDeclaration, PluginError,
+    PluginId,
 };
-use nara_asset::{
-    AssetAppExt, AssetError, AssetLoadContext, AssetLoadSet, AssetLoader, NpakEntryKind,
-};
+#[cfg(feature = "3d")]
+use nara_app::{FrameIntent, FrameIntentSet};
+use nara_asset::{AssetAppExt, AssetLoadContext, AssetLoadSet, AssetLoader, NpakEntryKind};
+use nara_ecs::IntoScheduleConfigs;
+#[cfg(feature = "3d")]
 use nara_ecs::{
-    IntoScheduleConfigs, SystemSet,
+    SystemSet,
     bevy_ecs::system::{ParamBuilder, ParamSetBuilder, SystemParamBuilder},
 };
 
+#[cfg(feature = "3d")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, SystemSet)]
 struct SolveNavigation;
 
+#[cfg(feature = "3d")]
 /// Registers the cooked asset loader, an initially empty query, and fixed-step navigation.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Nav3dPlugin;
 
+#[cfg(feature = "3d")]
 impl Plugin for Nav3dPlugin {
     fn declaration() -> &'static PluginDeclaration {
         const DECLARATION: PluginDeclaration =
@@ -116,6 +144,7 @@ impl Plugin for Nav3dPlugin {
     }
 }
 
+#[cfg(feature = "3d")]
 fn install_steering(app: &mut App) -> Result<(), PluginError> {
     use nara_scene::{WorldOriginRebase, WorldOriginRebaseSet};
     let steering = (
@@ -160,14 +189,16 @@ fn install_steering(app: &mut App) -> Result<(), PluginError> {
     Ok(())
 }
 
+#[cfg(feature = "3d")]
 struct NavMeshLoader;
 
+#[cfg(feature = "3d")]
 impl AssetLoader for NavMeshLoader {
     type Asset = NavMeshAsset;
     type Error = NavMeshError;
 
     fn cooked_kind(&self) -> Option<NpakEntryKind> {
-        Some(NpakEntryKind::NavMesh)
+        Some(NpakEntryKind::NavMesh3d)
     }
 
     fn load(&self, bytes: &[u8], _: &mut AssetLoadContext<'_>) -> Result<Self::Asset, Self::Error> {
@@ -179,10 +210,12 @@ impl AssetLoader for NavMeshLoader {
     }
 }
 
+#[cfg(feature = "2d")]
 /// Installs typed cooked XY loading and fixed-step steering.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Nav2dPlugin;
 
+#[cfg(feature = "2d")]
 impl Plugin for Nav2dPlugin {
     fn declaration() -> &'static PluginDeclaration {
         const DECLARATION: PluginDeclaration =
@@ -212,38 +245,31 @@ impl Plugin for Nav2dPlugin {
     }
 }
 
-/// Loads a 2D navigation product via `load_asset_sync::<NavMesh2dAsset>` or its async equivalent.
-/// Kind-only dependency lookup remains registered to the 3D loader. Select the 2D loader by type.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct NavMesh2dLoader;
+#[cfg(feature = "2d")]
+struct NavMesh2dLoader;
 
-#[derive(Debug, thiserror::Error)]
-#[non_exhaustive]
-pub enum NavMesh2dLoadError {
-    #[error(transparent)]
-    Asset(#[from] AssetError),
-    #[error(transparent)]
-    Mesh(#[from] NavMeshError),
-}
-
+#[cfg(feature = "2d")]
 impl AssetLoader for NavMesh2dLoader {
     type Asset = NavMesh2dAsset;
-    type Error = NavMesh2dLoadError;
+    type Error = NavMeshError;
 
     fn cooked_kind(&self) -> Option<NpakEntryKind> {
-        None
+        Some(NpakEntryKind::NavMesh2d)
     }
 
-    fn load(
-        &self,
-        bytes: &[u8],
-        context: &mut AssetLoadContext<'_>,
-    ) -> Result<Self::Asset, Self::Error> {
-        context.validate_product_dependency_kind(context.reference(), NpakEntryKind::NavMesh)?;
-        Ok(NavMesh2dAsset::from_cooked(bytes)?)
+    fn load(&self, bytes: &[u8], _: &mut AssetLoadContext<'_>) -> Result<Self::Asset, Self::Error> {
+        NavMesh2dAsset::from_cooked(bytes)
     }
 
     fn equivalent_on_reload(&self, previous: &Self::Asset, candidate: &Self::Asset) -> bool {
         previous == candidate
+    }
+}
+
+pub(crate) fn nonnegative(value: f32) -> f64 {
+    if value.is_finite() && value > 0.0 {
+        f64::from(value)
+    } else {
+        0.0
     }
 }

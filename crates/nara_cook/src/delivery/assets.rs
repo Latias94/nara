@@ -801,8 +801,18 @@ impl Cooker {
                         .map(|&clip| (clip, NpakEntryKind::PropertyAnimation)),
                 );
             }
-            NpakEntryKind::NavMesh => {
-                nara_nav::validate_cooked_nav_mesh(&bytes).map_err(|error| asset.error(error))?;
+            NpakEntryKind::NavMesh2d => {
+                #[cfg(feature = "2d")]
+                nara_nav::NavMesh2dAsset::from_cooked(&bytes)
+                    .map_err(|error| asset.error(error))?;
+                #[cfg(not(feature = "2d"))]
+                return Err(asset.error("2D navigation requires the `2d` Cook feature"));
+            }
+            NpakEntryKind::NavMesh3d => {
+                #[cfg(feature = "3d")]
+                nara_nav::NavMeshAsset::from_cooked(&bytes).map_err(|error| asset.error(error))?;
+                #[cfg(not(feature = "3d"))]
+                return Err(asset.error("3D navigation requires the `3d` Cook feature"));
             }
             NpakEntryKind::Heightfield => {
                 nara_asset::Heightfield3dAsset::from_cooked(&bytes)

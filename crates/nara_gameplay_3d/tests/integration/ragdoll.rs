@@ -102,7 +102,7 @@ fn kinematic_handoff_keeps_world_linear_and_angular_velocity() {
     assert!(app.world().get::<RigidBody3d>(bone).is_none());
     assert_eq!(
         app.world().get::<RigidBody3d>(body),
-        Some(&RigidBody3d::Kinematic)
+        Some(&RigidBody3d::KinematicPosition)
     );
     let first = physics(app.world()).body_pose(body).unwrap();
     assert_vec(first.translation, parent.transform_point(base.translation));
@@ -336,7 +336,7 @@ fn teleport_on_a_joint_ancestor_does_not_feed_handoff_velocity() {
         let mut app = app(Vec3::ZERO);
         let world = app.world_mut().unwrap();
         let owner = world
-            .spawn((Ragdoll3d::default(), RigidBody3d::Kinematic))
+            .spawn((Ragdoll3d::default(), RigidBody3d::KinematicPosition))
             .id();
         let bone = world
             .spawn((PhysicalBone3d::new(owner, BALL), ChildOf(owner)))
@@ -755,7 +755,7 @@ fn blended_pose_keeps_its_animation_base_across_fixed_and_virtual_frames() {
         let world = app.world();
         assert_eq!(
             world.get::<RigidBody3d>(body),
-            Some(&RigidBody3d::Kinematic)
+            Some(&RigidBody3d::KinematicPosition)
         );
         assert_vec(local(world, bone).translation, animated.translation);
         assert_rotation(local(world, bone).rotation, animated.rotation);

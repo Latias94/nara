@@ -6,13 +6,13 @@ use std::{
     time::Duration,
 };
 
-#[cfg(feature = "nav-bake")]
+#[cfg(feature = "bake-3d")]
 use glam::Vec3Swizzles;
 use nara_app::App;
 use nara_asset::AssetPlugin;
 use nara_core::{Quat, Vec2, Vec3};
 use nara_ecs::Entity;
-#[cfg(feature = "nav-bake")]
+#[cfg(feature = "bake-3d")]
 use nara_nav::RerecastTileBaker;
 use nara_nav::{
     Nav3dPlugin, NavAgent3d, NavAreaId, NavAreaMask, NavMeshAsset, NavMeshQuery, NavMeshTile3d,
@@ -642,7 +642,7 @@ fn frame(app: &mut App) {
     app.update_with_delta(Duration::from_millis(1)).unwrap();
 }
 
-#[cfg(feature = "nav-bake")]
+#[cfg(feature = "bake-3d")]
 fn wait_for(app: &mut App, timeout: Duration, mut complete: impl FnMut(&App) -> bool) {
     let deadline = std::time::Instant::now() + timeout;
     while std::time::Instant::now() < deadline {
@@ -662,7 +662,7 @@ fn set_pose(app: &mut App, entity: Entity, pose: Transform3d) {
         .unwrap() = pose;
 }
 
-#[cfg(feature = "nav-bake")]
+#[cfg(feature = "bake-3d")]
 fn arena() -> nara_nav::bake::NavBakeGeometry {
     let mut geometry = nara_nav::bake::NavBakeGeometry::default();
     geometry
@@ -680,7 +680,7 @@ fn arena() -> nara_nav::bake::NavBakeGeometry {
     geometry
 }
 
-#[cfg(feature = "nav-bake")]
+#[cfg(feature = "bake-3d")]
 fn baked_config() -> NavTileConfig {
     NavTileConfig {
         tile_border: 0.75,
@@ -688,7 +688,7 @@ fn baked_config() -> NavTileConfig {
     }
 }
 
-#[cfg(feature = "nav-bake")]
+#[cfg(feature = "bake-3d")]
 #[test]
 fn rerecast_bakes_a_three_by_three_grid_with_world_clipped_tile_interiors() {
     let baker = RerecastTileBaker::new(arena(), Default::default()).unwrap();
@@ -712,7 +712,7 @@ fn rerecast_bakes_a_three_by_three_grid_with_world_clipped_tile_interiors() {
     );
 }
 
-#[cfg(feature = "nav-bake")]
+#[cfg(feature = "bake-3d")]
 #[test]
 fn rerecast_obstacle_rebakes_only_overlapping_tiles_and_agents_replan_around_it() {
     let baker = RerecastTileBaker::new(arena(), Default::default()).unwrap();

@@ -7,26 +7,21 @@ use nara_scene::WorldOriginOffset3d;
 use rstar::{AABB, PointDistance, RTree, RTreeObject};
 
 use crate::{
-    NavMeshAsset, NavMeshError,
+    NavAreaId, NavAreaMask, NavMeshAsset, NavMeshError, NavReachability,
+    asset::AssetBinding,
     asset::LinkKey,
+    filter::{NavQueryError, NavQueryFilter, OffMeshLink3d, OffMeshLinkId},
+    search::ArrivalId,
     tiled::{NavTileRevision, query::TiledCorridor},
 };
 
 mod binding;
 mod corridor;
-mod filter;
 pub(crate) mod funnel;
-mod search;
 mod surface;
 
-pub(crate) use binding::AssetBinding;
 pub(crate) use binding::refresh_bound_mesh;
 use corridor::{Corridor, OffMeshLinks};
-pub(crate) use filter::{AREA_COUNT, DEFAULT_AREA_COSTS, valid_cost};
-pub use filter::{
-    NavAreaId, NavAreaMask, NavQueryError, NavQueryFilter, OffMeshLink3d, OffMeshLinkId,
-};
-pub(crate) use search::{ArrivalId, DirectedLink, SearchQueue};
 pub(crate) use surface::{Carve, horizontal_rounding, signed_distance};
 pub use surface::{NavRaycastHit, NavRaycastOutcome};
 
@@ -111,19 +106,6 @@ pub struct NavPathResult {
     pub path: NavPath3d,
     /// The last waypoint is the closest reachable position to the requested goal.
     pub is_partial: bool,
-}
-
-/// Reachability on the selected navigation mesh.
-#[derive(Clone, Debug, PartialEq)]
-pub enum NavReachability<P = NavPath3d> {
-    /// A complete path to the projected destination.
-    Reachable(P),
-    /// The path to the closest reachable point to the requested destination.
-    Partial(P),
-    /// A mesh is installed, but no walkable start or route is available for the input.
-    Unreachable,
-    /// No navigation mesh is installed.
-    Unknown,
 }
 
 /// Any-angle navigation over a cooked 3D mesh. Endpoint heights distinguish overlapping floors.
@@ -290,7 +272,12 @@ impl NavMeshQuery {
 
     /// Distinguishes complete and partial paths, an unreachable start, and an absent mesh.
     #[must_use]
-    pub fn reachability(&self, start: Vec3, goal: Vec3, max_snap_distance: f32) -> NavReachability {
+    pub fn reachability(
+        &self,
+        start: Vec3,
+        goal: Vec3,
+        max_snap_distance: f32,
+    ) -> NavReachability<NavPath3d> {
         self.reachability_with_filter(start, goal, max_snap_distance, &self.filter)
     }
 
@@ -301,7 +288,7 @@ impl NavMeshQuery {
         goal: Vec3,
         max_snap_distance: f32,
         filter: &NavQueryFilter,
-    ) -> NavReachability {
+    ) -> NavReachability<NavPath3d> {
         if self.surface.is_none() {
             return NavReachability::Unknown;
         }

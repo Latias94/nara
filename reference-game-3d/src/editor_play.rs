@@ -53,7 +53,7 @@ impl SupervisedPlayHooks for RelayVaultHooks {
     }
 }
 
-const RECIPE: &str = "vault.nav.ron";
+const RECIPE: &str = "vault.nav3d.ron";
 const ROOM: &str = "vault-lighting.scene.ron";
 
 pub(super) fn project_root(snapshot: &Path, archive: Option<&Path>) -> GameResult<PathBuf> {
@@ -63,7 +63,7 @@ pub(super) fn project_root(snapshot: &Path, archive: Option<&Path>) -> GameResul
     let current = std::env::current_dir().ok();
     find_project_root(configured.as_deref(), &snapshot, current.as_deref(), archive.as_deref())
         .ok_or_else(|| {
-            "could not find a Relay Vault project with nara.toml and a registered asset directory containing vault.nav.ron; set NARA_PROJECT_ROOT"
+            "could not find a Relay Vault project with nara.toml and a registered asset directory containing vault.nav3d.ron; set NARA_PROJECT_ROOT"
                 .into()
         })
 }
@@ -127,7 +127,7 @@ pub(super) fn mount_snapshot_with_identity(
     let recipe_meta = database
         .record_for_stable_id(nav_id)
         .and_then(|row| row.meta())
-        .filter(|meta| meta.importer() == "nara.nav-mesh")
+        .filter(|meta| meta.importer() == "nara.nav-mesh-3d")
         .ok_or("the vault navigation recipe is missing its registered sidecar")?;
     let sources = ProjectAssetSource::new(&directory, &database);
     let context = ImportContext::new(recipe_meta, "snapshot")
@@ -159,7 +159,7 @@ pub(super) fn mount_snapshot_with_identity(
         ),
         (
             AssetProductRef::primary(nav_id),
-            NpakEntryKind::NavMesh,
+            NpakEntryKind::NavMesh3d,
             nav.encode_cooked(),
         ),
     ];

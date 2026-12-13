@@ -185,7 +185,7 @@ fn descendant_poses_follow_moving_reparented_and_detached_branches() {
     let child = world
         .spawn((
             BALL,
-            RigidBody3d::Kinematic,
+            RigidBody3d::KinematicPosition,
             ChildOf(branch),
             Transform3d::from_translation(Vec3::Z),
         ))
@@ -236,7 +236,7 @@ fn component_removals_retire_only_the_affected_handles() {
     let mut app = app();
     let world = app.world_mut().unwrap();
     let body_only = world.spawn((RigidBody3d::Static, BALL)).id();
-    let collider_only = world.spawn((RigidBody3d::Kinematic, BALL)).id();
+    let collider_only = world.spawn((RigidBody3d::KinematicPosition, BALL)).id();
     let despawned = world.spawn(BALL).id();
     tick(&mut app);
     let body_handle = physics(&app).body_handle(body_only).unwrap();
@@ -512,7 +512,7 @@ fn ccd_tracks_body_type_with_the_marker_retained() {
 
     for (kind, enabled) in [
         (RigidBody3d::Dynamic, true),
-        (RigidBody3d::Kinematic, false),
+        (RigidBody3d::KinematicPosition, false),
         (RigidBody3d::Dynamic, true),
         (RigidBody3d::Static, false),
         (RigidBody3d::Dynamic, true),

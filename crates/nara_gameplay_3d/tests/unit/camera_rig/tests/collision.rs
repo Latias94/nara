@@ -122,7 +122,7 @@ fn default_sweep_skips_target_and_descendants_but_hits_the_parent_platform() {
     let world = app.world_mut().unwrap();
     let platform = world
         .spawn((
-            RigidBody3d::Kinematic,
+            RigidBody3d::KinematicPosition,
             Transform3d::from_translation(Vec3::Z * 4.0),
             Collider3d::Cuboid {
                 half_extents: Vec3::new(1.0, 1.0, 0.25),

@@ -54,7 +54,7 @@ pub struct TiledNavMesh3d {
     obstacles: obstacle::ObstacleTracking,
     baker: Option<dispatch::BakeSource>,
     baker_generation: u64,
-    minimum_area_costs: [BTreeMap<u32, usize>; crate::query::AREA_COUNT],
+    minimum_area_costs: [BTreeMap<u32, usize>; crate::filter::AREA_COUNT],
     filter: NavQueryFilter,
     identity: Arc<()>,
     filter_revision: Arc<()>,

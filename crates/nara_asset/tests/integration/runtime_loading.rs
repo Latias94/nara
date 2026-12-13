@@ -787,8 +787,13 @@ fn project_source_rejects_unmapped_importers_when_a_kind_is_expected() {
         ),
         (
             "0193a100-1111-7000-8000-000000000045",
-            "map.nav.ron",
-            "nara.nav-mesh",
+            "map.nav2d.ron",
+            "nara.nav-mesh-2d",
+        ),
+        (
+            "0193a100-1111-7000-8000-000000000047",
+            "map.nav3d.ron",
+            "nara.nav-mesh-3d",
         ),
         (
             "0193a100-1111-7000-8000-000000000046",

@@ -33,11 +33,11 @@ use nara_app::{
     PluginId,
 };
 use nara_core::{Quat, Vec3, Vec4};
-use nara_physics::{PhysicsStep, install_collision_events};
+use nara_physics::{PhysicsStep, install_physics_events};
 use nara_reflect::Schema;
 use nara_scene::{
     SpatialSet, WorldOriginRebase, WorldOriginRebaseSet,
-    spatial::{SpatialPropagation3d, Transform3d, propagate_spatial_3d, register_spatial_3d},
+    spatial::{SpatialPropagation3d, propagate_spatial_3d, register_spatial_3d},
 };
 use rapier3d::math::{Pose, Rotation, Vector};
 use thiserror::Error;
@@ -48,8 +48,7 @@ pub use character::{
     CharacterMovement3d,
 };
 pub use collider::{
-    Collider3d, ColliderMesh3d, ColliderOffset3d, CollisionGroups3d, CompoundCollider3d,
-    PhysicsMaterial3d,
+    Collider3d, ColliderMesh3d, ColliderOffset3d, CompoundCollider3d, PhysicsMaterial3d,
 };
 #[cfg(feature = "debug-draw")]
 pub use debug_draw::{PhysicsDebugDraw3dConfig, PhysicsDebugDraw3dPlugin, draw_physics_world_3d};
@@ -61,15 +60,13 @@ pub use dynamics::{
 pub use joint::{Joint3d, JointKind3d, JointMotor3d};
 pub use motor::{CharacterMotor3d, CharacterState3d};
 pub use nara_physics::{
-    CollisionEvent, CollisionLayerMask, PhysicsAreaEvent3d, PhysicsAreaOverrideMode,
-    PhysicsInterpolation, PhysicsInterpolationSettings, SensorEvent,
+    CollisionEvent, CollisionGroups3d, CollisionLayerMask, ContactEvent, ContactForceEvent,
+    ContactPair, PhysicsAreaEvent, PhysicsAreaOverrideMode, PhysicsDimension, PhysicsInterpolation,
+    PhysicsInterpolationSettings, RigidBodyMode, SensorEvent,
 };
-pub use nara_scene::components::Sensor3d;
+pub use nara_scene::components::{RigidBody3d, Sensor3d};
 pub use query::{PhysicsQueryFilter3d, PointProjection3d, RayHit3d, ShapeHit3d};
-pub use simulation::{
-    ColliderGeometry3d, CompoundColliderGeometry3d, ContactEvent3d, ContactForceEvent3d,
-    ContactPair3d, PhysicsWorld3d,
-};
+pub use simulation::{ColliderGeometry3d, CompoundColliderGeometry3d, PhysicsWorld3d};
 pub use vehicle::{RaycastVehicle3d, VehicleInput3d, VehicleWheel3d, VehicleWheelState3d};
 
 /// Common components, queries, and events for fixed-step 3D physics.
@@ -79,14 +76,15 @@ pub mod prelude {
         CharacterJumpTimers3d, CharacterMotor3d, CharacterMovement3d, CharacterState3d, Collider3d,
         ColliderGeometry3d, ColliderMass3d, ColliderMesh3d, ColliderOffset3d, CollisionEvent,
         CollisionGroups3d, CollisionLayerMask, CompoundCollider3d, CompoundColliderGeometry3d,
-        ContactEvent3d, ContactForceEvent3d, ContactPair3d, Damping3d, Dominance3d,
-        ExternalForce3d, ExternalForceAtPoint3d, ExternalImpulse3d, ExternalImpulseAtPoint3d,
-        GravityScale3d, Joint3d, JointKind3d, JointMotor3d, LockedAxes3d, MassProperties3d,
-        Physics3dPlugin, Physics3dSet, PhysicsArea3d, PhysicsAreaEvent3d, PhysicsAreaOverrideMode,
-        PhysicsBodyOwner3d, PhysicsInterpolation, PhysicsInterpolationSettings, PhysicsMaterial3d,
+        ContactEvent, ContactForceEvent, ContactPair, Damping3d, Dominance3d, ExternalForce3d,
+        ExternalForceAtPoint3d, ExternalImpulse3d, ExternalImpulseAtPoint3d, GravityScale3d,
+        Joint3d, JointKind3d, JointMotor3d, LockedAxes3d, MassProperties3d, Physics3dPlugin,
+        Physics3dSet, PhysicsArea3d, PhysicsAreaEvent, PhysicsAreaOverrideMode, PhysicsBodyOwner3d,
+        PhysicsDimension, PhysicsInterpolation, PhysicsInterpolationSettings, PhysicsMaterial3d,
         PhysicsPose3d, PhysicsQueryFilter3d, PhysicsWorld3d, PointGravity3d, PointProjection3d,
-        RayHit3d, RaycastVehicle3d, RigidBody3d, Sensor3d, SensorEvent, ShapeHit3d, Sleeping3d,
-        StepForce3d, Teleport3d, VehicleInput3d, VehicleWheel3d, VehicleWheelState3d, Velocity3d,
+        RayHit3d, RaycastVehicle3d, RigidBody3d, RigidBodyMode, Sensor3d, SensorEvent, ShapeHit3d,
+        Sleeping3d, StepForce3d, Teleport3d, VehicleInput3d, VehicleWheel3d, VehicleWheelState3d,
+        Velocity3d,
     };
     #[cfg(feature = "debug-draw")]
     pub use crate::{PhysicsDebugDraw3dConfig, PhysicsDebugDraw3dPlugin};
@@ -126,15 +124,12 @@ impl Plugin for Physics3dPlugin {
     }
 
     fn build(&self, app: &mut App) -> Result<(), PluginError> {
-        install_collision_events(app)?;
+        install_physics_events(app)?;
         app.init_resource::<PhysicsWorld3d>()?
             .add_systems(
                 WorldOriginRebase,
                 simulation::rebase_physics.in_set(WorldOriginRebaseSet),
             )?
-            .init_resource::<bevy_ecs::message::Messages<ContactEvent3d>>()?
-            .init_resource::<bevy_ecs::message::Messages<ContactForceEvent3d>>()?
-            .init_resource::<bevy_ecs::message::Messages<PhysicsAreaEvent3d>>()?
             .configure_sets(
                 CoreStage::FixedUpdate,
                 (
@@ -147,12 +142,7 @@ impl Plugin for Physics3dPlugin {
             )?
             .add_systems(
                 CoreStage::FixedUpdate,
-                (
-                    simulation::restore_physics_transforms.in_set(Physics3dSet::RestoreTransforms),
-                    simulation::advance_contact_events
-                        .in_set(nara_physics::PhysicsStep::ThreeD)
-                        .before(Physics3dSet::Step),
-                ),
+                simulation::restore_physics_transforms.in_set(Physics3dSet::RestoreTransforms),
             )?
             .add_systems(
                 CoreStage::PostUpdate,
@@ -161,9 +151,7 @@ impl Plugin for Physics3dPlugin {
             .add_systems(
                 CoreStage::FixedUpdate,
                 (
-                    (authored::hydrate_bodies, motor::drive_characters)
-                        .chain()
-                        .in_set(Physics3dSet::DriveCharacters),
+                    motor::drive_characters.in_set(Physics3dSet::DriveCharacters),
                     (
                         propagate_physics_spatial,
                         (
@@ -277,31 +265,12 @@ fn propagate_physics_spatial(spatial: SpatialPropagation3d) {
     propagate_spatial_3d(spatial);
 }
 
-/// Determines which system controls an entity's position and orientation.
-#[derive(Component, Clone, Copy, Debug, Default, PartialEq, Eq)]
-#[component(summary_tick)]
-#[require(Transform3d)]
-pub enum RigidBody3d {
-    /// The scene supplies the pose at the start of each step. A lone collider is also static.
-    #[default]
-    Static,
-    /// The scene supplies the target pose each tick. Use a sweep to constrain authored motion.
-    Kinematic,
-    /// Physics integrates the root body's world-space [`Velocity3d`] each tick.
-    KinematicVelocity,
-    /// The scene supplies the initial pose. Physics writes subsequent poses on this scene root.
-    /// An attached convex collider supplies its mass.
-    /// Use [`Teleport3d`] for immediate placement with any interpolation mode. When smoothing is
-    /// enabled, edits to the local pose also request immediate placement.
-    Dynamic,
-}
-
 /// Associates a separate body entity with the character or rig that owns it.
 /// The automatic character motor excludes bodies tagged with its own entity.
 #[derive(Component, Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PhysicsBodyOwner3d(pub Entity);
 
-/// Use the authored [`Transform3d`] as an immediate pose once, before the next physics step.
+/// Use the authored [`nara_scene::spatial::Transform3d`] as an immediate pose once, before the next physics step.
 ///
 /// Insert alongside a transform edit. Physics removes the marker when it accepts the pose.
 /// A teleported dynamic body keeps its velocities and can move again during that step.

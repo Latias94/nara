@@ -5,6 +5,7 @@ use nara_asset::{
     tilemap::{MAX_TILESET_SOURCE_BYTES, TileSetAsset},
 };
 use nara_core::{Affine2, EntityUuid, Vec2};
+use nara_physics::{RigidBodyMode, parented_collider_rotation_2d};
 use nara_physics2d::{
     Collider2d, GravityScale2d, PhysicsPose2d, RigidBody2d, Sensor2d, merge_solid_grid_rects,
     stateless::{rapier::prelude::Collider, shape_collider},
@@ -87,7 +88,7 @@ pub(in super::super) fn gather_2d(
                 let collider = build_collider(scene, row.id, source, frame);
                 result.record(scene, diagnostics, row.id, motion, collider);
             }
-            Ok(None) if matches!(motion, Motion::Static) => {}
+            Ok(None) if motion.mode == RigidBodyMode::Static => {}
             Ok(None) => result.problem(
                 scene,
                 diagnostics,
@@ -104,18 +105,9 @@ pub(in super::super) fn gather_2d(
 }
 
 fn motion(row: &SceneEntity) -> Result<Motion, GeometryProblem> {
-    Ok(match typed::<RigidBody2d>(row)?.unwrap_or_default() {
-        RigidBody2d::Static => Motion::Static,
-        RigidBody2d::Kinematic => Motion::Kinematic,
-        RigidBody2d::Dynamic => {
-            if row.parent.is_some() {
-                return Err(GeometryProblem::invalid::<RigidBody2d>(
-                    "A dynamic 2D body must be a scene root.",
-                ));
-            }
-            let gravity = typed::<GravityScale2d>(row)?.unwrap_or_default().0;
-            Motion::Dynamic { gravity }
-        }
+    let mode = typed::<RigidBody2d>(row)?.unwrap_or_default().mode;
+    Motion::from_scene::<RigidBody2d>(row, mode, || {
+        Ok(typed::<GravityScale2d>(row)?.unwrap_or_default().0)
     })
 }
 
@@ -133,15 +125,7 @@ fn build_collider(
     let rotation = if row.parent.is_none() {
         local.rotation
     } else {
-        let right = frame.matrix2.x_axis * local.scale.x.signum();
-        let up = frame.matrix2.y_axis * local.scale.y.signum();
-        if right != Vec2::ZERO {
-            right.y.atan2(right.x)
-        } else if up != Vec2::ZERO {
-            (-up.x).atan2(up.y)
-        } else {
-            return Err(invalid_pose());
-        }
+        parented_collider_rotation_2d(frame, local.scale).ok_or_else(invalid_pose)?
     };
     let shape = match source.radius {
         Some(radius) => Collider2d::Circle { radius },

@@ -6,7 +6,7 @@ use std::{
 use glam::{DVec2, DVec3, Vec3Swizzles};
 use nara_core::{Vec2, Vec3};
 
-use crate::{NavAreaId, NavMeshAsset, NavMeshError, asset::MAX_ROWS, query::AREA_COUNT};
+use crate::{NavAreaId, NavMeshAsset, NavMeshError, asset::MAX_ROWS, filter::AREA_COUNT};
 
 use super::{NavMeshTile3d, seam::SeamSource};
 
@@ -335,7 +335,7 @@ pub(super) fn split_mesh(
     Ok(output)
 }
 
-#[cfg(feature = "nav-bake")]
+#[cfg(feature = "bake-3d")]
 pub(crate) fn clip_mesh(
     mesh: &NavMeshAsset,
     bounds: NavTileBounds,

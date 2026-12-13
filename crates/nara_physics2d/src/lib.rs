@@ -67,7 +67,7 @@ use nara_app::{
 use nara_core::Vec2;
 #[cfg(feature = "scene-runtime")]
 use nara_ecs::resource_exists;
-use nara_ecs::{Component, Entity, IntoScheduleConfigs, Messages, SystemSet};
+use nara_ecs::{Component, Entity, IntoScheduleConfigs, SystemSet};
 use nara_reflect::Schema;
 use nara_scene::{
     SpatialSet,
@@ -92,8 +92,9 @@ pub use dynamics::{
 pub use joint::{Joint2d, JointKind2d};
 pub use motor::{CharacterMotor2d, CharacterMovement2d, CharacterState2d};
 pub use nara_physics::{
-    CollisionEvent, CollisionLayerMask, PhysicsAreaEvent2d, PhysicsAreaOverrideMode,
-    PhysicsInterpolation, PhysicsInterpolationSettings, SensorEvent,
+    CollisionEvent, CollisionGroups2d, CollisionLayerMask, ContactEvent, ContactForceEvent,
+    ContactPair, PhysicsAreaEvent, PhysicsAreaOverrideMode, PhysicsDimension, PhysicsInterpolation,
+    PhysicsInterpolationSettings, RigidBodyMode, SensorEvent,
 };
 pub use one_way::{OneWayCollider2d, OneWayPassThrough2d};
 pub use platformer::{
@@ -103,8 +104,7 @@ pub use platformer::{
 pub use query::{PhysicsQueryFilter2d, PointProjection2d, RayHit2d, ShapeHit2d, TopDownCharacter};
 pub use shape::ColliderShape2d;
 pub use simulation::{
-    ColliderGeometry2d, CompoundColliderGeometry2d, ContactEvent2d, ContactForceEvent2d,
-    ContactPair2d, Physics2dConfig, PhysicsWorld2d,
+    ColliderGeometry2d, CompoundColliderGeometry2d, Physics2dConfig, PhysicsWorld2d,
 };
 pub use tilemap::{
     TILEMAP_ONE_WAY_GROUP, TILEMAP_SOLID_GROUP, TileCollision2d, TilemapColliderGrid2d,
@@ -116,17 +116,17 @@ pub mod prelude {
     pub use crate::{
         Buoyancy2d, Ccd2d, CharacterMotor2d, CharacterMovement, CharacterMovement2d,
         CharacterState2d, Collider2d, ColliderShape2d, CollisionEvent, CollisionGroups2d,
-        CollisionLayerMask, CompoundBox2d, CompoundCollider2d, ContactEvent2d, ContactForceEvent2d,
-        ContactPair2d, Damping2d, Dominance2d, ExternalForce2d, ExternalForceAtPoint2d,
+        CollisionLayerMask, CompoundBox2d, CompoundCollider2d, ContactEvent, ContactForceEvent,
+        ContactPair, Damping2d, Dominance2d, ExternalForce2d, ExternalForceAtPoint2d,
         ExternalImpulse2d, ExternalImpulseAtPoint2d, GravityScale2d, Joint2d, JointKind2d,
         LockedAxes2d, MassProperties2d, OneWayCollider2d, OneWayPassThrough2d, Physics2dConfig,
-        Physics2dPlugin, Physics2dSet, PhysicsArea2d, PhysicsAreaEvent2d, PhysicsAreaOverrideMode,
-        PhysicsInterpolation, PhysicsInterpolationSettings, PhysicsMaterial2d, PhysicsPose2d,
-        PhysicsQueryFilter2d, PhysicsWorld2d, PlatformerAutostep, PlatformerCharacter,
-        PlatformerConfig, PlatformerJumpTimers, PlatformerMovement, PointGravity2d,
-        PointProjection2d, RayHit2d, RigidBody2d, Sensor2d, SensorEvent, ShapeHit2d,
-        TILEMAP_ONE_WAY_GROUP, TILEMAP_SOLID_GROUP, Teleport2d, TileCollision2d,
-        TilemapColliderGrid2d, TilemapColliders2d, TopDownCharacter, Velocity2d,
+        Physics2dPlugin, Physics2dSet, PhysicsArea2d, PhysicsAreaEvent, PhysicsAreaOverrideMode,
+        PhysicsDimension, PhysicsInterpolation, PhysicsInterpolationSettings, PhysicsMaterial2d,
+        PhysicsPose2d, PhysicsQueryFilter2d, PhysicsWorld2d, PlatformerAutostep,
+        PlatformerCharacter, PlatformerConfig, PlatformerJumpTimers, PlatformerMovement,
+        PointGravity2d, PointProjection2d, RayHit2d, RigidBody2d, RigidBodyMode, Sensor2d,
+        SensorEvent, ShapeHit2d, TILEMAP_ONE_WAY_GROUP, TILEMAP_SOLID_GROUP, Teleport2d,
+        TileCollision2d, TilemapColliderGrid2d, TilemapColliders2d, TopDownCharacter, Velocity2d,
     };
     #[cfg(feature = "debug-draw")]
     pub use crate::{PhysicsDebugDraw2dConfig, PhysicsDebugDraw2dPlugin};
@@ -162,14 +162,11 @@ impl Plugin for Physics2dPlugin {
     }
 
     fn build(&self, app: &mut App) -> Result<(), PluginError> {
-        nara_physics::install_collision_events(app)?;
+        nara_physics::install_physics_events(app)?;
         #[cfg(feature = "scene-runtime")]
         nara_scene::install_tilemap_resolution(app)?;
         app.init_resource::<Physics2dConfig>()?
             .init_resource::<PhysicsWorld2d>()?
-            .init_resource::<Messages<ContactEvent2d>>()?
-            .init_resource::<Messages<ContactForceEvent2d>>()?
-            .init_resource::<Messages<PhysicsAreaEvent2d>>()?
             .configure_sets(
                 CoreStage::FixedUpdate,
                 (
@@ -180,16 +177,11 @@ impl Plugin for Physics2dPlugin {
             .add_systems(
                 CoreStage::FixedUpdate,
                 (
-                    (
-                        simulation::configure_world,
-                        simulation::restore_physics_transforms,
-                    )
-                        .chain()
-                        .in_set(Physics2dSet::RestoreTransforms),
-                    simulation::advance_contact_events
-                        .in_set(nara_physics::PhysicsStep::TwoD)
-                        .before(Physics2dSet::Step),
-                ),
+                    simulation::configure_world,
+                    simulation::restore_physics_transforms,
+                )
+                    .chain()
+                    .in_set(Physics2dSet::RestoreTransforms),
             )?
             .add_systems(
                 CoreStage::PostUpdate,
@@ -281,7 +273,7 @@ fn propagate_physics_spatial(spatial: SpatialPropagation) {
     propagate_spatial(spatial);
 }
 
-/// The authority for an entity's planar position and rotation.
+/// The motion authority of a planar body. Use the same component in scenes and ECS.
 #[derive(Component, Clone, Copy, Debug, Default, PartialEq, Eq, Schema)]
 #[require(Transform2d)]
 #[schema(
@@ -289,22 +281,24 @@ fn propagate_physics_spatial(spatial: SpatialPropagation) {
     version = 1,
     group = "Physics",
     default,
-    authoring_initial
+    authoring_initial,
+    alias = "Rigid Body 2D"
 )]
-pub enum RigidBody2d {
-    /// The scene supplies the pose. A collider without a body is also static.
-    #[default]
-    #[schema(discriminant = 0)]
-    Static,
-    /// The scene supplies the target pose every tick. Use a sweep to constrain authored motion.
-    #[schema(discriminant = 1)]
-    Kinematic,
-    /// The scene supplies the initial pose. Physics then writes back position and rotation.
-    /// A dynamic body belongs on a scene root. Its collider supplies its mass.
-    /// Use [`Teleport2d`] for immediate placement with any interpolation mode. When smoothing is
-    /// enabled, edits to the local pose also request immediate placement.
-    #[schema(discriminant = 2)]
-    Dynamic,
+pub struct RigidBody2d {
+    pub mode: RigidBodyMode,
+}
+
+#[allow(non_upper_case_globals)]
+impl RigidBody2d {
+    pub const Static: Self = Self::new(RigidBodyMode::Static);
+    pub const Dynamic: Self = Self::new(RigidBodyMode::Dynamic);
+    pub const KinematicPosition: Self = Self::new(RigidBodyMode::KinematicPosition);
+    pub const KinematicVelocity: Self = Self::new(RigidBodyMode::KinematicVelocity);
+
+    #[must_use]
+    pub const fn new(mode: RigidBodyMode) -> Self {
+        Self { mode }
+    }
 }
 
 /// One collision shape centered on its entity. Sizes are explicit scene units.
@@ -390,52 +384,12 @@ impl Collider2d {
     }
 }
 
-/// Collider layer membership and interaction masks. A pair interacts when both masks agree.
-/// A collider without this component uses [`Self::ALL`].
-#[derive(Component, Schema, Clone, Copy, Debug, PartialEq, Eq)]
-#[schema(
-    crate = "nara_reflect",
-    id = "nara.CollisionGroups2d",
-    version = 1,
-    default,
-    authoring_initial,
-    group = "Physics",
-    alias = "Collision Groups 2D",
-    component_capabilities(scene, inspect, edit),
-    field_capabilities(scene, inspect, edit)
-)]
-pub struct CollisionGroups2d {
-    /// Layers this collider belongs to, one bit per layer.
-    pub memberships: CollisionLayerMask,
-    /// Layers this collider accepts, one bit per layer.
-    pub filters: CollisionLayerMask,
-}
-
-impl CollisionGroups2d {
-    /// Participates in and accepts every layer.
-    pub const ALL: Self = Self::new(u32::MAX, u32::MAX);
-
-    #[must_use]
-    pub const fn new(memberships: u32, filters: u32) -> Self {
-        Self {
-            memberships: CollisionLayerMask(memberships),
-            filters: CollisionLayerMask(filters),
-        }
-    }
-
-    fn native(self) -> InteractionGroups {
-        InteractionGroups::new(
-            Group::from_bits_retain(self.memberships.0),
-            Group::from_bits_retain(self.filters.0),
-            InteractionTestMode::And,
-        )
-    }
-}
-
-impl Default for CollisionGroups2d {
-    fn default() -> Self {
-        Self::ALL
-    }
+fn native_groups(groups: CollisionGroups2d) -> InteractionGroups {
+    InteractionGroups::new(
+        Group::from_bits_retain(groups.memberships.0),
+        Group::from_bits_retain(groups.filters.0),
+        InteractionTestMode::And,
+    )
 }
 
 /// Makes an entity's collider detect intersections without applying contact forces.
@@ -490,6 +444,8 @@ impl PhysicsPose2d {
 pub enum PhysicsError {
     #[error("a dynamic rigid body must be a scene root")]
     ParentedDynamic,
+    #[error("a velocity-driven kinematic body must be a scene root")]
+    ParentedVelocityKinematic,
     #[error("the planar pose must have a finite translation and rotation")]
     InvalidPose,
     #[error("a simulated body requires Transform2d and GlobalTransform2d")]

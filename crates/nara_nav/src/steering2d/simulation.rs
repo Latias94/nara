@@ -11,11 +11,8 @@ use nara_scene::spatial::Transform2d;
 use rstar::RTree;
 
 use crate::{
-    NavMesh2dQuery, NavQueryFilter,
-    steering::{
-        nonnegative,
-        orca::{self, Body, Intent},
-    },
+    NavMesh2dQuery, NavQueryFilter, nonnegative,
+    orca::{self, Body, Intent},
 };
 
 use super::{NavAgent2d, NavObstacle2d, Travel};

@@ -2,6 +2,7 @@ use glam::DVec2;
 use nara_ecs::Entity;
 use rstar::{AABB, RTree, RTreeObject};
 
+#[cfg(feature = "3d")]
 use crate::tiled::shape::WorldShape;
 
 #[derive(Clone, Copy, Debug)]
@@ -36,6 +37,7 @@ fn search_envelope(center: DVec2, radius: f64) -> AABB<[f64; 2]> {
     AABB::from_corners((center - extent).to_array(), (center + extent).to_array())
 }
 
+#[cfg(feature = "2d")]
 /// Optimal reciprocal collision avoidance for moving discs. Build a permitted half-plane from
 /// each truncated relative velocity obstacle, then solve for the closest feasible velocity.
 pub(crate) fn solve(
@@ -46,9 +48,19 @@ pub(crate) fn solve(
     dt: f64,
     crowd: &RTree<Body>,
 ) -> DVec2 {
-    solve_with_shapes(body, preferred, speed, waypoint_speed, dt, crowd, None)
+    solve_with_shapes(
+        body,
+        preferred,
+        speed,
+        waypoint_speed,
+        dt,
+        crowd,
+        #[cfg(feature = "3d")]
+        None,
+    )
 }
 
+#[cfg(feature = "3d")]
 #[derive(Clone, Copy)]
 pub(super) struct ShapeBody {
     pub(super) entity: Entity,
@@ -58,6 +70,7 @@ pub(super) struct ShapeBody {
     pub(super) height: [f64; 2],
 }
 
+#[cfg(feature = "3d")]
 impl RTreeObject for ShapeBody {
     type Envelope = AABB<[f64; 2]>;
 
@@ -73,7 +86,7 @@ pub(super) fn solve_with_shapes(
     waypoint_speed: f64,
     dt: f64,
     crowd: &RTree<Body>,
-    shapes: Option<&RTree<ShapeBody>>,
+    #[cfg(feature = "3d")] shapes: Option<&RTree<ShapeBody>>,
 ) -> DVec2 {
     let Some(intent) = body.intent else {
         return preferred;
@@ -144,7 +157,11 @@ pub(super) fn solve_with_shapes(
             direction: line.direction,
         });
     }
+    #[cfg(feature = "3d")]
     let mut slide = DVec2::ZERO;
+    #[cfg(not(feature = "3d"))]
+    let slide = DVec2::ZERO;
+    #[cfg(feature = "3d")]
     if let Some(shapes) = shapes {
         // A pulled route can turn at the next corner. Predicting straight beyond that
         // waypoint can hold the agent back from an otherwise clear approach to it.

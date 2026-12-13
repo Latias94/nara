@@ -76,7 +76,7 @@ impl NavQueryFilter {
     }
 
     /// Returns the explicit override, or one for an area without an override. During a query,
-    /// areas without an override use the value from [`crate::NavMeshAsset::area_cost`].
+    /// areas without an override use the cooked value.
     #[must_use]
     pub fn area_cost(&self, area: NavAreaId) -> Option<f32> {
         self.overrides
@@ -97,6 +97,7 @@ impl NavQueryFilter {
             .fold(f64::INFINITY, f64::min)
     }
 
+    #[cfg(feature = "3d")]
     pub(crate) fn minimum_present_cost(&self, cooked: &[f32; AREA_COUNT]) -> f64 {
         cooked
             .iter()
@@ -109,6 +110,7 @@ impl NavQueryFilter {
     }
 }
 
+#[cfg(feature = "3d")]
 /// A world-space crossing between two mesh locations, for example a jump or ladder.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct OffMeshLink3d {
@@ -122,6 +124,7 @@ pub struct OffMeshLink3d {
     pub tag: u32,
 }
 
+#[cfg(feature = "3d")]
 impl OffMeshLink3d {
     pub(crate) fn validate(self) -> Result<(), NavQueryError> {
         if !NavAreaMask::ALL.contains(self.area) {
@@ -171,4 +174,17 @@ pub enum NavQueryError {
     LinkDegree(u32),
     #[error("navigation link identifiers are exhausted")]
     LinkLimit,
+}
+
+/// Reachability on the selected navigation mesh.
+#[derive(Clone, Debug, PartialEq)]
+pub enum NavReachability<P> {
+    /// A complete path to the projected destination.
+    Reachable(P),
+    /// The path to the closest reachable point to the requested destination.
+    Partial(P),
+    /// A mesh is installed, but no walkable start or route is available for the input.
+    Unreachable,
+    /// No navigation mesh is installed.
+    Unknown,
 }

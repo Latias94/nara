@@ -10,7 +10,7 @@ use nara_render_data::{
     AreaLight3d, LightCookie3d, MultiMesh3d, MultiMesh3dInstance, MultiMesh3dInstances,
     NotShadowCaster, NotShadowReceiver, RenderLayers,
 };
-use nara_scene::{components::RigidBody3dSource, spatial::Visibility};
+use nara_scene::{components::RigidBody3d, spatial::Visibility};
 
 use super::*;
 
@@ -418,9 +418,7 @@ fn shadows_respect_layers_visibility_static_eligibility_and_flags_far_from_origi
                 }
                 3 => {
                     scene.entities[card]
-                        .set(&RigidBody3dSource {
-                            mode: "kinematic".into(),
-                        })
+                        .set(&RigidBody3d::KinematicPosition)
                         .unwrap();
                 }
                 4 => {
